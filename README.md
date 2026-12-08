@@ -61,9 +61,9 @@ Measured on a **MacBook Pro M1 Pro** (macOS 15+, **2560×1440 @ 160 Hz**). Full 
 | **Call of Duty** (2003) | Steam · Offline | **159–160 FPS** (`GLDirect → mtld3d`) | Custom GLDirect → Metal renderer |
 | **United Offensive** (2004) | Steam · Offline | **Up to 160 FPS** (`GLDirect → mtld3d`) | Installs into CoD 1 folder via Steam |
 | **Call of Duty 2** (2005) | Steam · Offline | **160 FPS** (`mtld3d`, up to 307 uncapped) | Fullscreen & controller support |
-| **Call of Duty 4** (2007) | Steam · **CoD4X** · Offline | **144–160 FPS** (`mtld3d`) | Optional **IW3SP-MOD** for Campaign |
+| **Call of Duty 4** (2007) | Steam · **CoD4X** · Offline | **144–160 FPS** (`mtld3d`) | **IW3SP-MOD** & **Bot Warfare** built in |
 | **World at War** (2008) | **Plutonium (T4)** · Steam | **143–160 FPS** (`mtld3d`) | Optional **T4Me** for Steam SP/ZM |
-| **Modern Warfare 2** (2009) | **IW4X** · Steam · Offline | **155–160 FPS** (`mtld3d`) | **IW-Pad v0.1.3** (32 & 64-bit) |
+| **Modern Warfare 2** (2009) | **IW4X** · Steam · Offline | **155–160 FPS** (`mtld3d`) | **IW-Pad v0.1.3** & **Bot Warfare** built in |
 | **Black Ops** (2010) | **Plutonium (T5)** · Steam | **145–160 FPS** (`mtld3d`) | ~91 FPS Steam MP (game cap) |
 | **Modern Warfare 3** (2011) | **Plutonium (IW5)** · Steam · Offline | **148–160 FPS** (`mtld3d`) | Plutonium requires 32-bit files; **IW-Pad** |
 | **Black Ops II** (2012) | **Plutonium (T6)** · Steam · Offline | **158–160 FPS** (`DXMT`) | **T6SP-Mod** & **Zombies Declassified** built in |
@@ -144,7 +144,7 @@ Builds `dist/Siliconium.app`. Engine build scripts live in [`engine/`](engine/),
 <summary><b>Credits & Third-Party Components</b></summary>
 
 - **Clients:** **Plutonium**, **IW4X** (GPL-3.0), **CoD4X** ([cod4x.ovh](https://cod4x.ovh)), **Ezz / BOIII** ([boiii-free](https://github.com/Ezz-lol/boiii-free), built on momo5502's BOIII), **CBServers** ([IW7-Mod](https://github.com/CBServers/iw7-mod), fork of AuroraMod's IW7-Mod, GPL-3.0).
-- **Optional fixes** *(downloaded on demand from authors, never shipped)*: **JerryALT** ([IW3SP-MOD](https://gitea.com/JerryALT/iw3sp_mod)), **JBShady** ([T4M Enhanced](https://github.com/JBShady/T4M-Enhanced)), **GalvarinoDev** ([IW-Pad](https://github.com/GalvarinoDev/IW-Pad)), **Rattpak** ([T6SP-Mod](https://github.com/Rattpak/T6SP-Mod-Release)), **nxghtwolf** ([Clean Ops](https://cleanops.dev)), **project-bo4** ([Shield](https://github.com/project-bo4/shield-development); Build R2 by **Scroptss**), **Logo-2K** ([Zombies Declassified](https://github.com/Logo-2K/zombies-declassified)).
+- **Optional fixes** *(downloaded on demand from authors, never shipped)*: **JerryALT** ([IW3SP-MOD](https://gitea.com/JerryALT/iw3sp_mod)), **JBShady** ([T4M Enhanced](https://github.com/JBShady/T4M-Enhanced)), **GalvarinoDev** ([IW-Pad](https://github.com/GalvarinoDev/IW-Pad)), **Rattpak** ([T6SP-Mod](https://github.com/Rattpak/T6SP-Mod-Release)), **nxghtwolf** ([Clean Ops](https://cleanops.dev)), **project-bo4** ([Shield](https://github.com/project-bo4/shield-development); Build R2 by **Scroptss**), **Logo-2K** ([Zombies Declassified](https://github.com/Logo-2K/zombies-declassified)), **ineedbots** ([IW3 Bot Warfare](https://github.com/ineedbots/iw3_bot_warfare), [IW4 Bot Warfare](https://github.com/ineedbots/iw4_bot_warfare)).
 - **Graphics, Wine & Emulation:** **athei** ([mtld3d](https://github.com/athei/mtld3d), [x87sidecar](https://github.com/athei/x87sidecar)), **Lifeisawful** ([rosettax87](https://github.com/Lifeisawful/rosettax87)), **3Shain** ([DXMT](https://github.com/3Shain/dxmt)), **DXVK** (Philip Rebohle & contributors), **Sporif** (dxvk-async), **Khronos** (MoltenVK), **The Wine Project**, **CodeWeavers** (open-source CrossOver Wine), **WineHQ** (Mono, Gecko), **Sikarugir** (Gcenx & contributors), **GStreamer**, **SciTech Software / MrRendroc / Brian Paul** (GLDirect 5 / Mesa 6.0, MIT).
 - **BO3 Mac & Testing:** **Emma / InvoxiPlayGames** and **Anthony / serious** (BO3MacFix), **T7Patch** authors, **kopyl**, **cothromachd**, and **Andytizer**.
 

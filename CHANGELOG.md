@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.5: Bot Warfare for CoD4X & IW4X
+
+**New**
+- **Bot Warfare for CoD4X (Call of Duty 4):** install [IW3 Bot Warfare](https://github.com/ineedbots/iw3_bot_warfare) (`v2.2.0`) and the CoD4x local server straight from the CoD4X tab (SHA-256 verified, ~8.5 MB, Steam files stay untouched). Pick any of the 20 stock maps and game modes on the card and hit **Play with Bots**. Siliconium starts the local server, connects you automatically, lets you change maps mid-game (`Esc → Call Vote` or `/rcon`), and closes the server when you quit.
+- **Bot Warfare for IW4X (Modern Warfare 2):** install [IW4 Bot Warfare](https://github.com/ineedbots/iw4_bot_warfare) (`v2.3.0`, SHA-256 verified, ~2.5 MB) straight from the IW4X tab and launch straight into it with **Play with Bots** (or through **Mods → `mp_bots`**) for Private Match with bots.
+
 ## 1.4.4 — Smoother 60–160 Hz Frame Pacing, Mouse Fix, 5 New Offline Campaigns & Fixes
 
 **New**

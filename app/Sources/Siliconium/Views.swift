@@ -409,6 +409,7 @@ struct PlutoniumGameView: View {
         VStack(alignment: .leading, spacing: 18) {
             content
             if game == .bo2 && state.isReady(game) { DeclassifiedCard() }
+            if (game == .cod4x || game == .iw4) && state.isReady(game) { BotWarfareCard(game: game) }
             if state.folder(for: game) != nil || state.engineInstalled {
                 Button { confirmRemove = true } label: {
                     Label("Remove setup…", systemImage: "trash").font(.system(size: 11, weight: .medium))
@@ -598,6 +599,157 @@ struct DeclassifiedCard: View {
     private var statusText: String {
         if let v = state.zdInstalled { return "Installed (\(v)): BO1 and World at War zombies maps in Black Ops II" }
         return "BO1 and World at War zombies maps in Black Ops II · about 9 GB"
+    }
+}
+
+struct BotWarfareCard: View {
+    @EnvironmentObject var state: AppState
+    let game: Game
+    @State private var confirmInstall = false
+    @State private var confirmRemove = false
+
+    private static let cod4Maps: [(id: String, name: String)] = [
+        ("mp_crash", "Crash"),
+        ("mp_shipment", "Shipment"),
+        ("mp_killhouse", "Killhouse"),
+        ("mp_crossfire", "Crossfire"),
+        ("mp_strike", "Strike"),
+        ("mp_backlot", "Backlot"),
+        ("mp_vacant", "Vacant"),
+        ("mp_overgrown", "Overgrown"),
+        ("mp_broadcast", "Broadcast"),
+        ("mp_convoy", "Ambush"),
+        ("mp_bloc", "Bloc"),
+        ("mp_bog", "Bog"),
+        ("mp_carentan", "Chinatown"),
+        ("mp_countdown", "Countdown"),
+        ("mp_creek", "Creek"),
+        ("mp_citystreets", "District"),
+        ("mp_farm", "Downpour"),
+        ("mp_pipeline", "Pipeline"),
+        ("mp_showdown", "Showdown"),
+        ("mp_cargoship", "Wet Work"),
+    ]
+    private static let cod4Modes: [(id: String, name: String)] = [
+        ("war", "Team Deathmatch"),
+        ("dm", "Free-for-All"),
+        ("dom", "Domination"),
+        ("sd", "Search & Destroy"),
+        ("koth", "Headquarters"),
+        ("sab", "Sabotage"),
+    ]
+
+    private var installed: String? { state.bwInstalled(for: game) }
+    private var latest: String? { state.bwLatest(for: game) }
+    private var isCod4x: Bool { game == .cod4x }
+    private var selectedMapName: String {
+        Self.cod4Maps.first { $0.id == state.cod4xBotsMap }?.name ?? state.cod4xBotsMap
+    }
+    private var selectedModeName: String {
+        Self.cod4Modes.first { $0.id == state.cod4xBotsMode }?.name ?? state.cod4xBotsMode
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: "cpu.fill").font(.system(size: 22)).foregroundStyle(.white).frame(width: 30)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text("Bot Warfare").font(.system(size: 14, weight: .bold))
+                        InfoButton(text: infoText)
+                    }
+                    Text(statusText).font(.system(size: 11)).opacity(0.75)
+                }
+                .foregroundStyle(.white)
+                Spacer()
+                HStack(spacing: 8) {
+                    if installed == nil {
+                        Button("Install…") { confirmInstall = true }
+                    } else {
+                        if let l = latest, l != installed { Button("Update to \(l)…") { confirmInstall = true } }
+                        Button("Play with Bots") {
+                            state.play(game, mode: PlayMode(id: "bots", title: "Play with Bots", symbol: "cpu.fill"))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("Remove…") { confirmRemove = true }
+                    }
+                }
+                .disabled(state.progress != nil || state.running != nil)
+            }
+            if isCod4x && installed != nil {
+                HStack(spacing: 10) {
+                    Spacer().frame(width: 34)
+                    Menu {
+                        ForEach(Self.cod4Maps, id: \.id) { m in
+                            Button {
+                                state.setCod4xBotsMap(m.id)
+                            } label: {
+                                if state.cod4xBotsMap == m.id { Label(m.name, systemImage: "checkmark") }
+                                else { Text(m.name) }
+                            }
+                        }
+                    } label: {
+                        Label("Map: \(selectedMapName)", systemImage: "map")
+                    }
+                    .fixedSize()
+                    Menu {
+                        ForEach(Self.cod4Modes, id: \.id) { m in
+                            Button {
+                                state.setCod4xBotsMode(m.id)
+                            } label: {
+                                if state.cod4xBotsMode == m.id { Label(m.name, systemImage: "checkmark") }
+                                else { Text(m.name) }
+                            }
+                        }
+                    } label: {
+                        Label(selectedModeName, systemImage: "flag.2.crossed")
+                    }
+                    .fixedSize()
+                    Spacer()
+                }
+                .disabled(state.progress != nil || state.running != nil)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: 620, alignment: .leading)
+        .background(.black.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
+        .confirmationDialog("Install Bot Warfare for \(game.client)?", isPresented: $confirmInstall) {
+            Button("Install") { state.botWarfare("install", for: game) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(installMessage)
+        }
+        .confirmationDialog("Remove Bot Warfare?", isPresented: $confirmRemove) {
+            Button("Remove", role: .destructive) { state.botWarfare("remove", for: game) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Moves Bot Warfare's files to the Trash. Your game files are not touched.")
+        }
+        .task(id: state.refreshToken) { state.refreshBotWarfare(for: game) }
+    }
+
+    private var statusText: String {
+        if let v = installed {
+            return isCod4x
+                ? "Installed (\(v)): local bot server · Bot menu: both Grenade keys · Change map: Esc → Call Vote"
+                : "Installed (\(v)): Combat Training AI bots for Private Match · Menu: press 5 (WASD / Space)"
+        }
+        return isCod4x
+            ? "Combat Training AI bots for Call of Duty 4 (local CoD4x server) · about 8.5 MB"
+            : "Combat Training AI bots for Modern Warfare 2 (Private Match & Mods) · about 2.5 MB"
+    }
+
+    private var installMessage: String {
+        isCod4x
+            ? "Downloads IW3 Bot Warfare and the official CoD4x local server (about 8.5 MB total, SHA-256 verified) into Siliconium's mods folder. Steam's files are never touched."
+            : "Downloads IW4 Bot Warfare (about 2.5 MB, SHA-256 verified) into your IW4X folder's mods/mp_bots folder. Your game files are never modified."
+    }
+
+    private var infoText: String {
+        if isCod4x {
+            return "IW3 Bot Warfare by ineedbots (github.com/ineedbots/iw3_bot_warfare) adds full Combat Training AI bots to Call of Duty 4 Multiplayer: objectives, killstreaks, classes, waypoints for every map, and an in-game bot menu.\n\nPick a starting map and mode right on the card before pressing Play with Bots. While playing, you can switch maps or gametypes live via Esc → Call Vote, or in the console (~): /rcon login bots followed by /rcon map mp_shipment.\n\nIn-game bot menu: press Primary Grenade + Secondary Grenade together (ADS/Fire to navigate, Melee to select)."
+        }
+        return "IW4 Bot Warfare by ineedbots (github.com/ineedbots/iw4_bot_warfare) adds full Combat Training AI bots to Modern Warfare 2 (IW4X): objectives, killstreaks, custom classes, waypoints for stock and custom maps, and an in-game bot menu.\n\nDownloaded from GitHub and verified against its SHA-256 into mods/mp_bots without touching any game files.\n\nPress Play with Bots to launch IW4X with the mod already loaded (or choose Mods → mp_bots → Launch from the main menu), then start a Private Match. In-game bot menu: press 5 (Action Slot 2), WASD to navigate, Space to select."
     }
 }
 

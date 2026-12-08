@@ -90,7 +90,7 @@ steam_gldirect() {
 }
 
 # Every 32-bit executable of the section: x87 maths goes to the accelerator
-steam_x87_programs=CoDSP.exe:CoDMP.exe:CoDUOSP.exe:CoDUOMP.exe:CoD2SP_s.exe:CoD2MP_s.exe:iw3sp.exe:iw3mp.exe:CoDWaW.exe:CoDWaWmp.exe:BlackOps.exe:BlackOpsMP.exe:t6mp.exe:t6zm.exe
+steam_x87_programs=CoDSP.exe:CoDMP.exe:CoDUOSP.exe:CoDUOMP.exe:CoD2SP_s.exe:CoD2MP_s.exe:iw3sp.exe:iw3mp.exe:cod4x18_dedrun.exe:CoDWaW.exe:CoDWaWmp.exe:BlackOps.exe:BlackOpsMP.exe:t6mp.exe:t6zm.exe
 
 # Modern Warfare 2 and 3 on Steam are 64-bit Direct3D 9 games. The engine's
 # DXVK is 32-bit, and Wine's own Direct3D 9 (OpenGL) is slow. Our 64-bit

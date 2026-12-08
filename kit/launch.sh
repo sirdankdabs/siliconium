@@ -216,7 +216,7 @@ restore_display() { "$kit/tools/displaymode" restore >> "$home/logs/displaymode.
 
 game=${1:-}; mode=${2:-}
 [ "$game:$mode" = stop:iw6 ] && { WINEPREFIX="$home/prefix-iw6" stop_all; restore_display; exit 0; }
-[ "$game" = stop ] && { rm -f "$home/cache/.sil-prewarmed"; stop_all
+[ "$game" = stop ] && { rm -f "$home/cache/.sil-prewarmed"; pkill -f 'cod4x18_dedrun\.exe' 2>/dev/null || true; stop_all
   for pfx in "$home/prefix-bo2c" "$home/prefix-steam" "$home/prefix-battlenet" "$home/prefix-iw6"; do
     WINEPREFIX="$pfx" "$WINESERVER" -k 2>/dev/null
     reap_orphan_winedevices "$pfx"
@@ -319,7 +319,13 @@ case "$game:$mode" in
   bo1:online|bo1:zombies|bo1:campaign|bo1:mp) dir=${BO1_DIR:-} t=t5 ;;
   bo2:online|bo2:zombies|bo2:mp|bo2:declassified) dir=${BO2_DIR:-${OWN_BO2_DIR:-}} t=t6 ;;
   iw5:online|iw5:mp) dir=${IW5_DIR:-${OWN_MW3_DIR:-}} t=iw5 ;;
-  iw4:play|iw4:launcher) dir=${IW4_DIR:-${OWN_MW2_DIR:-}} t=iw4 ;;
+  iw4:play|iw4:launcher|iw4:bots) dir=${IW4_DIR:-${OWN_MW2_DIR:-}} t=iw4
+    iw4_bots=0
+    if [ "$mode" = bots ]; then
+      [ -n "$dir" ] && [ -f "$dir/mods/mp_bots/z_svr_bots.iwd" ] ||
+        die "Bot Warfare is not installed for IW4X yet. Install it first."
+      iw4_bots=1
+    fi ;;
   iw6:play) dir=${IW6_DIR:-} t=iw6 ;;
   boiii:play) dir=${BOIII_DIR:-} t=t7 GAME_ARGS=${GAME_ARGS---launch} ;;
   boiii:launcher) dir=${BOIII_DIR:-} t=t7 ;;
@@ -349,14 +355,37 @@ case "$game:$mode" in
   # CoD4X (tools/cod4x.sh): Call of Duty 4 multiplayer with the Steam Library's
   # setup for it (steam cod4-mp) from CoD4X's own folder (a copy of Steam's
   # download, or the folder the player chose), started without Steam
-  cod4x:play)
+  cod4x:play|cod4x:bots)
     . "$kit/tools/steam-games.sh"
     s_id=cod4 s_part=mp
     steam_title cod4 mp || die "unknown Steam Library game: cod4-mp"
     s_own=0 s_client=cod4x s_name=CoD4X
     . "$kit/tools/cod4x.sh"
     sil_cod4x_prepare "${COD4X_DIR:-${OWN_COD4_DIR:-}}" || die "$c4_error"
-    dir=$c4_dir t=steam ;;
+    dir=$c4_dir t=steam cod4x_bots=0
+    if [ "$mode" = bots ]; then
+      bw_c4="$home/mods/botwarfare/cod4x"
+      [ -f "$bw_c4/cod4x18_dedrun.exe" ] && [ -f "$bw_c4/mods/mp_bots/z_svr_bots.iwd" ] ||
+        die "Bot Warfare is not installed for CoD4X yet. Install it first."
+      cod4x_bots=1
+      # Disable macOS Game Mode for cod4x:bots so gamepolicyd does not throttle
+      # the local cod4x18_dedrun.exe server to background QoS (pri=20 -> 3-5 s
+      # server hitches / "Connection Interrupted"). CoD4X on mtld3d + x87sidecar
+      # easily holds 160 FPS without Game Mode.
+      GAME_MODE=0
+      use_wine "$plain_wine"
+      mkdir -p "$dir/mods" "$dir/main" || die "Could not prepare Bot Warfare folders in $dir"
+      cmp -s "$bw_c4/cod4x18_dedrun.exe" "$dir/cod4x18_dedrun.exe" || cp -f "$bw_c4/cod4x18_dedrun.exe" "$dir/cod4x18_dedrun.exe"
+      if [ ! -f "$dir/mods/mp_bots/z_svr_bots.iwd" ] || ! cmp -s "$bw_c4/mods/mp_bots/z_svr_bots.iwd" "$dir/mods/mp_bots/z_svr_bots.iwd"; then
+        rm -rf "$dir/mods/mp_bots"
+        cp -Rp "$bw_c4/mods/mp_bots" "$dir/mods/mp_bots"
+      fi
+      [ -f "$bw_c4/main/localbotserver.cfg" ] &&
+        { cmp -s "$bw_c4/main/localbotserver.cfg" "$dir/main/localbotserver.cfg" || cp -f "$bw_c4/main/localbotserver.cfg" "$dir/main/localbotserver.cfg"; }
+      if [ -f "$home/mods/cod4x/cod4x_patchv2.ff" ] && [ ! -f "$dir/usermaps/cod4x_patchv2/cod4x_patchv2.ff" ]; then
+        mkdir -p "$dir/usermaps/cod4x_patchv2" && cp -f "$home/mods/cod4x/cod4x_patchv2.ff" "$dir/usermaps/cod4x_patchv2/cod4x_patchv2.ff"
+      fi
+    fi ;;
   # IW7-Mod (tools/iw7mod.sh): Infinite Warfare with the Steam Library's setup
   # for it (steam iw-sp: AW's DXMT fixes, 1x display mode, resolution and
   # refresh rate in its profile) from the folder the player chose, or from its
@@ -415,7 +444,7 @@ case "$game:$mode" in
     bnet_title "$mode" || die "unknown Battle.net game: $mode"
     dir=$(bnet_gamedir "$b_id") t=bnet
     [ -n "$dir" ] || die "$b_name is not installed in Battle.net yet: press Install in the Battle.net section, then Play" ;;
-  *) die "usage: launch.sh waw|bo1|bo2|iw5 online|zombies|campaign|mp [name], launch.sh iw4 play|launcher, launch.sh iw6 play, launch.sh boiii play|launcher, launch.sh steam <game>-<sp|mp|zm>, launch.sh own <cod1|uo|cod2|cod4|mw2|mw3|bo2|ghosts|aw|wwii>-<sp|mp|zm>, launch.sh cod4x play, launch.sh iw7mod play, launch.sh battlenet <game>, or launch.sh stop" ;;
+  *) die "usage: launch.sh waw|bo1|bo2|iw5 online|zombies|campaign|mp [name], launch.sh iw4 play|launcher|bots, launch.sh iw6 play, launch.sh boiii play|launcher, launch.sh steam <game>-<sp|mp|zm>, launch.sh own <cod1|uo|cod2|cod4|mw2|mw3|bo2|ghosts|aw|wwii>-<sp|mp|zm>, launch.sh cod4x play|bots, launch.sh iw7mod play, launch.sh battlenet <game>, or launch.sh stop" ;;
 esac
 # (a client's copy was made above: Steam's files leave it after this start)
 [ -n "${sil_copy_dir:-}" ] && trap copy_release EXIT
@@ -2534,7 +2563,7 @@ if [ "$t" = steam ]; then
   use_steam=1
   if [ -n "${s_client:-}" ]; then
     use_steam=0
-    [ "$s_client" = cod4x ] && on COD4X_STEAM && [ -f "$steamdir/Steam.exe" ] &&
+    [ "${cod4x_bots:-0}" != 1 ] && [ "$s_client" = cod4x ] && on COD4X_STEAM && [ -f "$steamdir/Steam.exe" ] &&
       grep -q '^"AutoLoginUser"="[^"]' "$WINEPREFIX/user.reg" 2>/dev/null && use_steam=1
   fi
   if [ "$use_steam" = 1 ]; then
@@ -2570,7 +2599,7 @@ if [ "$t" = steam ]; then
   steam_cleanup() {
     [ -n "${guard_pid:-}" ] && kill "$guard_pid" 2>/dev/null || true
     [ -n "${focus_pid:-}" ] && kill "$focus_pid" 2>/dev/null || true
-    pkill -f 'dialog-guard\.exe|pad-mapper\.exe' 2>/dev/null || true
+    pkill -f 'dialog-guard\.exe|pad-mapper\.exe|cod4x18_dedrun\.exe' 2>/dev/null || true
     mtld3d_save_cache
     if [ -z "${s_client:-}" ] || [ "${s_client:-}" = own ]; then steam_mod_remove "$dir"; fi
     copy_release
@@ -2620,6 +2649,43 @@ if [ "$t" = steam ]; then
              env -u WINELOADER "$plain_wine" "$kit/payload/steam/pad-mapper.exe" 21600 $pad_ads > /dev/null 2>&1 &
            fi ;;
   esac
+  if [ "${cod4x_bots:-0}" = 1 ]; then
+    pkill -f 'cod4x18_dedrun\.exe' 2>/dev/null || true
+    # Prevent macOS App Nap from pausing the background Wine server window
+    defaults write com.codeweavers.CrossOver.wineloader NSAppSleepDisabled -bool YES 2>/dev/null || true
+    bw_map=${COD4X_BOTS_MAP:-mp_crash}
+    [[ $bw_map =~ ^[A-Za-z0-9_]+$ ]] || bw_map=mp_crash
+    bw_mode=${COD4X_BOTS_MODE:-war}
+    case "$bw_mode" in war|dm|dom|sd|koth|sab) ;; *) bw_mode=war ;; esac
+    bw_rot="map $bw_map"
+    for _m in mp_crash mp_shipment mp_killhouse mp_crossfire mp_strike mp_backlot mp_vacant mp_overgrown mp_broadcast; do
+      [ "$_m" = "$bw_map" ] || bw_rot="$bw_rot map $_m"
+    done
+    printf '==> %s\n' "Starting local Bot Warfare server ($bw_map)…"
+    (cd "$dir" && env -u WINELOADER "$plain_wine" ./cod4x18_dedrun.exe \
+      +set dedicated 1 +set sv_lanonly 1 +set net_port 28965 \
+      +set sv_maxclients 18 +set com_hunkmegs 256 +set sv_fps 20 +set fs_game mods/mp_bots \
+      +exec localbotserver.cfg +set g_allowVote 1 +set rcon_password bots \
+      +set g_gametype "$bw_mode" +set sv_mapRotation "$bw_rot" +map "$bw_map" \
+      > "$home/logs/cod4x-bots-server.log" 2>&1 &)
+    /usr/bin/python3 -I - <<'PY' || true
+import socket, time
+for _ in range(35):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(0.8)
+    try:
+        s.sendto(b"\xff\xff\xff\xffgetinfo sil\n", ("127.0.0.1", 28965))
+        data, _ = s.recvfrom(4096)
+        if b"infoResponse" in data:
+            break
+    except Exception:
+        time.sleep(1)
+    finally:
+        s.close()
+PY
+    s_argv+=(+connect 127.0.0.1:28965)
+    printf '%s\n' "--- $(date) CoD4X local Bot Warfare server started (127.0.0.1:28965)" >> "$log"
+  fi
   if [ "$s_own" = 1 ]; then
     # this start is Steam's own: the in-game switch relay (tools/steam-relay.sh) lets it through
     mkdir -p "$WINEPREFIX/drive_c/users/Public/Siliconium/relay" &&
@@ -3750,6 +3816,9 @@ if [ "$t" = iw4 ]; then
   # __<exe> files), left by a game stopped from the app or a crash.
   rm -f -- __iw4x __iw4mp __iw4x-sp __iw4sp
   iw4_args=(--arch x86 --no-self-update --no-shortcuts --game-args -stdout --game-args -nointro)
+  if [ "${iw4_bots:-0}" = 1 ]; then
+    iw4_args+=(--game-args +set --game-args fs_game --game-args mods/mp_bots)
+  fi
   # GAME_ARGS (e.g. "+devmap mp_rust") are handed to the game too
   # shellcheck disable=SC2206
   for a in ${GAME_ARGS:-}; do iw4_args+=(--game-args "$a"); done
@@ -3793,10 +3862,12 @@ if [ "$t" = iw4 ]; then
     printf '==> %s\n' "Starting IW4X (offline)…"
     printf '\nOffline: starting the installed IW4X client directly.\n' >> "$log"
     # shellcheck disable=SC2086
+    iw4_offline_bots=()
+    [ "${iw4_bots:-0}" = 1 ] && iw4_offline_bots=(+set fs_game mods/mp_bots)
     if [ "${prewarm_active:-0}" = 1 ]; then
-      "$wine" iw4x.exe -stdout -nointro ${GAME_ARGS:-} >> "$log" 2>&1
+      "$wine" iw4x.exe -stdout -nointro ${iw4_offline_bots[@]+"${iw4_offline_bots[@]}"} ${GAME_ARGS:-} >> "$log" 2>&1
     else
-      exec "$wine" iw4x.exe -stdout -nointro ${GAME_ARGS:-} >> "$log" 2>&1
+      exec "$wine" iw4x.exe -stdout -nointro ${iw4_offline_bots[@]+"${iw4_offline_bots[@]}"} ${GAME_ARGS:-} >> "$log" 2>&1
     fi
   else
     sil_iw4x_stop_watch

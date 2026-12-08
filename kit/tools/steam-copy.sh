@@ -44,7 +44,7 @@ sil_copy_tm=62706C69737430305F1011636F6D2E6170706C652E6261636B757064080000000000
 sil_copy_own() {   # <client> <path in the copy>
   case "$2" in .siliconium-*) return 0 ;; esac
   case "$1" in
-    cod4x) case "$2" in iw3mp.exe|mss32.dll|miles32.dll|players/*|__*|*.log) return 0 ;; esac ;;
+    cod4x) case "$2" in iw3mp.exe|mss32.dll|miles32.dll|players/*|__*|*.log|cod4x18_dedrun.exe|mods/mp_bots/*|main/localbotserver.cfg|usermaps/cod4x_patchv2/*) return 0 ;; esac ;;
     iw7mod) case "$2" in iw7-mod.exe|iw7-mod.exe.old|iw7-mod/*|players2/*|minidumps/*|*.log) return 0 ;; esac ;;
   esac
   return 1

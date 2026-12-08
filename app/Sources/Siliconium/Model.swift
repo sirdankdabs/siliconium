@@ -133,6 +133,7 @@ final class AppState: ObservableObject {
     @Published var bo3Latest: String?
     @Published var bo3: [String: String] = [:]   // bo3.sh status: game, state, installed
     @Published var zd: [String: String] = [:]    // zombies-declassified.sh status: installed, latest
+    @Published var bw: [Game: [String: String]] = [:] // bot-warfare.sh status per game (.cod4x, .iw4)
     @Published var settingsGame: Game?           // the settings panel shown over the window
     @Published var x87Latest: String?
     @Published var refreshToken = 0           // bumped to re-read statuses
@@ -965,6 +966,50 @@ final class AppState: ObservableObject {
             }
             let status = d
             await MainActor.run { self.zd = status }
+        }
+    }
+
+    // Bot Warfare (CoD4X and IW4X AI bots mod)
+    func bwInstalled(for game: Game) -> String? {
+        let v = bw[game]?["installed"] ?? ""
+        return v.isEmpty ? nil : v
+    }
+    func bwLatest(for game: Game) -> String? {
+        let v = bw[game]?["latest"] ?? ""
+        return v.isEmpty ? nil : v
+    }
+    var cod4xBotsMap: String { settings["COD4X_BOTS_MAP"] ?? "mp_crash" }
+    func setCod4xBotsMap(_ map: String) {
+        settings["COD4X_BOTS_MAP"] = map
+        settings.save()
+        refreshToken += 1
+    }
+    var cod4xBotsMode: String { settings["COD4X_BOTS_MODE"] ?? "war" }
+    func setCod4xBotsMode(_ mode: String) {
+        settings["COD4X_BOTS_MODE"] = mode
+        settings.save()
+        refreshToken += 1
+    }
+    func botWarfare(_ action: String, for game: Game) {
+        guard game == .cod4x || game == .iw4 else { return }
+        let label = game == .cod4x ? "CoD4X" : "IW4X"
+        let titles = ["install": "Installing Bot Warfare for \(label)",
+                      "remove": "Removing Bot Warfare for \(label)"]
+        runScript("bot-warfare.sh", [action, game.rawValue], title: titles[action]) { [weak self] in
+            self?.refreshBotWarfare(for: game)
+        }
+    }
+    func refreshBotWarfare(for game: Game) {
+        guard game == .cod4x || game == .iw4 else { return }
+        let arg = game.rawValue
+        Task.detached {
+            var d: [String: String] = [:]
+            for line in Self.capture("bot-warfare.sh", ["status", arg]).split(separator: "\n") {
+                let p = line.split(separator: "=", maxSplits: 1)
+                d[String(p[0])] = p.count == 2 ? String(p[1]) : ""
+            }
+            let status = d
+            await MainActor.run { self.bw[game] = status }
         }
     }
 
