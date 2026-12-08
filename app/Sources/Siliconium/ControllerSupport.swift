@@ -51,6 +51,37 @@ enum BluetoothControllerAccess {
             NSWorkspace.shared.open(url)
         }
     }
+
+    /// Third-party apps currently holding an active (filtering) CGEventTap on
+    /// left/right mouse-drag events (`kCGSessionEventTap` or `kCGHIDEventTap`).
+    /// Such taps (e.g. window switchers or mouse gesture utilities) can stall
+    /// 1000 Hz ADS + shoot drag streams by 50–100 ms unless Siliconium reads
+    /// raw mouse deltas directly from IOHIDManager (which requires Input
+    /// Monitoring). Querying `CGGetEventTapList` needs no permission.
+    static func conflictingMouseTapApps() -> [String] {
+        var count: UInt32 = 0
+        guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return [] }
+        var taps = Array(repeating: CGEventTapInformation(), count: Int(count))
+        guard CGGetEventTapList(count, &taps, &count) == .success else { return [] }
+
+        let dragMask: UInt64 = (1 << CGEventType.leftMouseDragged.rawValue)
+                             | (1 << CGEventType.rightMouseDragged.rawValue)
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        var names: [String] = []
+        for tap in taps.prefix(Int(count)) {
+            guard tap.enabled,
+                  tap.options == .defaultTap,
+                  tap.tapPoint == .cgSessionEventTap || tap.tapPoint == .cghidEventTap,
+                  (tap.eventsOfInterest & dragMask) != 0,
+                  tap.tappingProcess != myPid
+            else { continue }
+            guard let app = NSRunningApplication(processIdentifier: tap.tappingProcess) else { continue }
+            if let bid = app.bundleIdentifier, bid.hasPrefix("com.apple.") { continue }
+            let name = app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent ?? "A mouse utility"
+            if !names.contains(name) { names.append(name) }
+        }
+        return names.sorted()
+    }
 }
 
 extension AppState {
@@ -82,22 +113,42 @@ extension AppState {
         }
 
         let controllers = BluetoothControllerAccess.connected()
-        guard force || !controllers.isEmpty else { return }
+        let mouseTaps = BluetoothControllerAccess.conflictingMouseTapApps()
+        guard force || !controllers.isEmpty || !mouseTaps.isEmpty else { return }
         // Ask once per app run; the Settings button can ask again.
         guard force || !didOfferBluetoothAccess else { return }
         didOfferBluetoothAccess = true
         didRequestBluetoothAccess = true
 
-        let name = controllers.first
         let alert = NSAlert()
-        alert.icon = NSImage(systemSymbolName: "gamecontroller.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 44, weight: .regular))
-        alert.messageText = name.map { "Use your \($0) with Siliconium?" } ?? "Use a Bluetooth controller"
-        alert.informativeText = """
-            macOS needs your OK once so Siliconium and its games can read wireless controllers (Input Monitoring). Wired and USB-dongle controllers don't need it.
+        if let name = controllers.first {
+            alert.icon = NSImage(systemSymbolName: "gamecontroller.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 44, weight: .regular))
+            alert.messageText = "Use your \(name) with Siliconium?"
+            alert.informativeText = """
+                macOS needs your OK once so Siliconium and its games can read wireless controllers (Input Monitoring). Wired and USB-dongle controllers don't need it.
 
-            Click Allow. If System Settings opens, turn on Siliconium there: Siliconium reopens by itself, ready to play.
-            """
+                Click Allow. If System Settings opens, turn on Siliconium there: Siliconium reopens by itself, ready to play.
+                """
+        } else if let tapApp = mouseTaps.first {
+            alert.icon = NSImage(systemSymbolName: "computermouse.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 44, weight: .regular))
+            alert.messageText = "Prevent mouse jumps with \(tapApp)?"
+            alert.informativeText = """
+                \(tapApp) intercepts mouse drag events, which can make aiming jump during fast aim + shoot.
+
+                Allow Input Monitoring once so Siliconium reads your mouse directly from USB/HID (bypassing \(tapApp)), or turn off mouse-drag / window-switching hooks in \(tapApp).
+                """
+        } else {
+            alert.icon = NSImage(systemSymbolName: "gamecontroller.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 44, weight: .regular))
+            alert.messageText = "Use a Bluetooth controller"
+            alert.informativeText = """
+                macOS needs your OK once so Siliconium and its games can read wireless controllers (Input Monitoring). Wired and USB-dongle controllers don't need it.
+
+                Click Allow. If System Settings opens, turn on Siliconium there: Siliconium reopens by itself, ready to play.
+                """
+        }
         alert.addButton(withTitle: "Allow")
         alert.addButton(withTitle: "Not Now")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -165,9 +216,9 @@ extension AppState {
         UserDefaults.standard.removeObject(forKey: "siliconiumBluetoothPermissionGranted")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             let alert = NSAlert()
-            alert.messageText = "Bluetooth controller ready"
+            alert.messageText = "Input Monitoring is on"
             alert.informativeText = """
-                Input Monitoring is on. Start a game with the controller connected.
+                Input Monitoring is on. Start a game to use wireless controllers and direct raw USB mouse input.
 
                 Wired and USB-dongle controllers work as before.
                 """

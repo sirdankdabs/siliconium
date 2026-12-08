@@ -14,11 +14,9 @@ def main():
         if not isinstance(config, dict):
             return 1
 
-        token = config.get("token")
-        if not isinstance(token, str) or not token.strip():
-            return 1
         if action == "signed-in":
-            return 0
+            token = config.get("token")
+            return 0 if isinstance(token, str) and token.strip() else 1
 
         game, folder, *mode = args
         key = game + "Path"

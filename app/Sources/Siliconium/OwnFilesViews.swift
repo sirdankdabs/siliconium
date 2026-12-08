@@ -2,9 +2,10 @@ import AppKit
 import SwiftUI
 
 /// The "Your Own Game Files" section under Offline: play the campaigns of
-/// Call of Duty 4, Modern Warfare 2, Modern Warfare 3, Black Ops II and Ghosts
-/// from your own Windows game folders (disc / retail / offline copies) without
-/// Steam, with Siliconium's patches and the Steam Library's community fixes.
+/// Call of Duty, United Offensive, Call of Duty 2, Call of Duty 4, Modern
+/// Warfare 2, Modern Warfare 3, Black Ops II, Ghosts, Advanced Warfare and
+/// WWII from your own Windows game folders (disc / retail / offline copies)
+/// without Steam, with Siliconium's patches and community fixes.
 struct OwnFilesView: View {
     @EnvironmentObject var state: AppState
 

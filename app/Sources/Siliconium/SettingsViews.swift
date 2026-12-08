@@ -115,7 +115,7 @@ struct SettingsView: View {
                     Text("Call of Duty 4 has no controller support on PC: Siliconium plays your controller as keyboard and mouse, as for Steam's Call of Duty 4 (the keyboard keeps your own bindings).")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else if game == .ownFiles {
-                    Text("Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 use Siliconium's controller mapping automatically (or native controller support with IW3SP-MOD / IW-Pad). Black Ops II and Ghosts use native controller support with console aim.")
+                    Text("Call of Duty, United Offensive, Call of Duty 2, Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 use Siliconium's controller mapping automatically (or native controller support with IW3SP-MOD / IW-Pad). Black Ops II, Ghosts, Advanced Warfare and WWII use native controller support.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                     HStack {
                         Text("Stick deadzone (Black Ops II)")

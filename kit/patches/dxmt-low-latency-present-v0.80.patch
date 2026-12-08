@@ -1,0 +1,925 @@
+DXMT v0.80 low-latency presentation & phase-locked CPU frame pacing for macOS.
+
+Applies on top of the 5 base Siliconium DXMT v0.80 patches:
+  1. dxmt-async-pipeline-v0.80.patch
+  2. dxmt-render-targets-v0.80.patch
+  3. dxmt-msaa-clamp-v0.80.patch
+  4. dxmt-command-msl31-v0.80.patch
+  5. dxmt-airconv-ts-workloads-v0.80.patch
+
+Changes:
+  - Exposes CAMetalLayer.maximumDrawableCount, displaySyncEnabled, framebufferOnly,
+    backing-layer clearing for direct display eligibility, and presentation timing
+    telemetry (DXMT_LATENCY_LOG=1) across winemetal_unix / thunks / Metal.hpp.
+  - Adds d3d11.maxFrameLatency, d3d11.maximumDrawableCount (-1 = auto: 2 at <=90 Hz
+    paced, 3 at >90 Hz or uncapped), d3d11.displaySyncEnabled, d3d11.framebufferOnly,
+    and d3d11.presentSyncMode (1 = phase-locked steady CPU frame pacer with damped
+    nextDrawable() wait feedback; eliminates 92 ms -> 37 ms Present->Glass queue
+    bloat at 60 Hz with 0 drops and 0 mouse-sweep jitter, while holding 160.00 FPS
+    flat at 160 Hz 1x and sleeping 0 ms when GPU-bound).
+  - Applies a 0.5 ms VBlank guard on presentDrawableAfterMinimumDuration to prevent
+    59.94 vs 60.00 Hz clock-beat frame drops.
+
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 5e9404d..00a2283 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -759,22 +759,53 @@ public:
+       return hr;
+     }
+ 
+-    double vsync_duration =
+-        std::max(SyncInterval * 1.0 /
+-                     (preferred_max_frame_rate ? preferred_max_frame_rate
+-                                               : init_refresh_rate_),
+-                 preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
++    bool want_sync = (SyncInterval > 0 || preferred_max_frame_rate > 0);
++    presenter->setDisplaySyncEnabled(want_sync);
++
++    double target_fps = 0.0;
++    if (SyncInterval > 0 && preferred_max_frame_rate > 0) {
++      target_fps = std::min<double>(preferred_max_frame_rate, init_refresh_rate_ / SyncInterval);
++    } else if (preferred_max_frame_rate > 0) {
++      target_fps = static_cast<double>(preferred_max_frame_rate);
++    } else if (SyncInterval > 0 && init_refresh_rate_ < 10000.0) {
++      target_fps = init_refresh_rate_ / SyncInterval;
++    }
++
++    presenter->setDesiredDrawableCount((want_sync && target_fps > 0.0 && target_fps <= 90.0) ? 2 : 3);
++
++    double vsync_duration = 0.0;
++    if (presenter->isDisplaySyncEnabled()) {
++      /* Hardware VBlank paces natively when matching monitor refresh; avoid 59.94 vs 60.00 drift */
++      if (SyncInterval <= 1 && (preferred_max_frame_rate <= 0 || init_refresh_rate_ > 10000.0 ||
++                                preferred_max_frame_rate >= init_refresh_rate_ - 1.5)) {
++        vsync_duration = 0.0;
++      } else if (target_fps > 0.0) {
++        vsync_duration = std::max(0.0, (1.0 / target_fps) - 0.0005);
++      }
++    } else {
++      double raw_duration =
++          std::max(SyncInterval * 1.0 /
++                       (preferred_max_frame_rate ? preferred_max_frame_rate
++                                                 : init_refresh_rate_),
++                   preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
++      /* Subtract 0.5 ms guard so 59.94 vs 60.00 Hz clock drift never beats past a VBlank
++         deadline while staying well above half a refresh period so CoreAnimation paces cleanly. */
++      vsync_duration = (raw_duration > 0.002) ? (raw_duration - 0.0005) : raw_duration;
++    }
+ 
+     auto &cmd_queue = device_->GetDXMTDevice().queue();
+     auto chunk = cmd_queue.CurrentChunk();
+-    chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
++    uint64_t current_frame_seq = cmd_queue.CurrentFrameSeq();
++    uint64_t submit_time_ns =
++        cmd_queue.LatencyLogEnabled() ? WMTGetPresentationTiming(nullptr, nullptr, nullptr) : 0;
++    chunk->signal_frame_latency_fence_ = current_frame_seq;
+     if (target_) {
+       auto output = static_cast<MTLDXGIOutput *>(target_.ptr());
+       presenter->changeGammaRamp(output->GetGammaRamp());
+     }
+     if constexpr (EnableMetalFX) {
+       chunk->emitcc([
+-        this, vsync_duration, backbuffer = backbuffer_->texture(),
++        this, vsync_duration, current_frame_seq, submit_time_ns, backbuffer = backbuffer_->texture(),
+         sync_state = SyncFrame(++presentation_count_),
+         upscaled = upscaled_backbuffer_->texture(),
+         scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties()
+@@ -786,17 +817,17 @@ public:
+         scaler_info.output_width = upscaled->width();
+         scaler_info.output_height = upscaled->height();
+         ctx.upscale(backbuffer, upscaled, scaler);
+-        ctx.present(upscaled, presenter, vsync_duration, state.metadata);
++        ctx.present(upscaled, presenter, vsync_duration, state.metadata, current_frame_seq, submit_time_ns);
+         ReleaseSemaphore(present_semaphore_, 1, nullptr);
+         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
+       });
+     } else {
+       chunk->emitcc([
+-        this, vsync_duration, state = presenter->synchronizeLayerProperties(),
++        this, vsync_duration, current_frame_seq, submit_time_ns, state = presenter->synchronizeLayerProperties(),
+         sync_state = SyncFrame(++presentation_count_),
+         backbuffer = backbuffer_->texture()
+       ](ArgumentEncodingContext &ctx) mutable {
+-        ctx.present(backbuffer, presenter, vsync_duration, state.metadata);
++        ctx.present(backbuffer, presenter, vsync_duration, state.metadata, current_frame_seq, submit_time_ns);
+         ReleaseSemaphore(present_semaphore_, 1, nullptr);
+         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
+       });
+@@ -805,7 +836,7 @@ public:
+ 
+     lock.unlock(); // since PresentBoundary() will and should only stall current thread
+ 
+-    cmd_queue.PresentBoundary();
++    cmd_queue.PresentBoundary(want_sync, target_fps);
+ 
+     return hr;
+   };
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 565a801..1b3e3b3 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -1,9 +1,12 @@
+ #include "dxmt_command_queue.hpp"
+ #include "Metal.hpp"
++#include "config/config.hpp"
+ #include "dxmt_statistics.hpp"
+ #include "util_env.hpp"
+ #include "util_win32_compat.h"
++#include <algorithm>
+ #include <atomic>
++#include <cmath>
+ 
+ #define ASYNC_ENCODING 1
+ 
+@@ -41,6 +44,16 @@ CommandQueue::CommandQueue(WMT::Device device) :
+     chunk.reset();
+   };
+   event = device.newSharedEvent();
++  presented_event = device.newSharedEvent();
++
++  auto &cfg = Config::getInstance();
++  int32_t cfg_lat = cfg.getOption<int32_t>("d3d11.maxFrameLatency", 0);
++  if (cfg_lat >= 1 && cfg_lat <= 16) {
++    max_latency_override_ = static_cast<uint32_t>(cfg_lat);
++    max_latency_ = max_latency_override_;
++  }
++  present_sync_mode_ = cfg.getOption<int32_t>("d3d11.presentSyncMode", 0);
++  latency_log_enabled_ = (env::getEnvVar("DXMT_LATENCY_LOG") == "1");
+ 
+   std::string env = env::getEnvVar("DXMT_CAPTURE_FRAME");
+ 
+@@ -55,6 +68,10 @@ CommandQueue::CommandQueue(WMT::Device device) :
+ CommandQueue::~CommandQueue() {
+   TRACE("Destructing command queue");
+   stopped.store(true);
++  drawable_acquired_fence_.signal(~0ull);
++  if (presented_event) {
++    presented_event.signalValue(~0ull);
++  }
+   ready_for_encode++;
+   ready_for_encode.notify_one();
+   ready_for_commit++;
+@@ -204,6 +221,92 @@ CommandQueue::WaitForFinishThread() {
+   return 0;
+ }
+ 
++void
++CommandQueue::PresentBoundary(bool paced, double target_fps) {
++  statistics.compute(frame_count);
++  frame_count++;
++  statistics.at(frame_count).reset();
++
++  uint32_t eff_latency = GetMaxLatency();
++  if (eff_latency < 1)
++    eff_latency = 1;
++
++  /* At >90 Hz (120/160 Hz) or uncapped, keep GPU completion depth >= 2 so CPU
++     and GPU stay 100% overlapped while drawable_acquired_fence_ bounds the
++     presentation queue cleanly. At <=90 Hz paced (e.g. 60 Hz), keep eff_latency (1). */
++  uint32_t gpu_depth = (!paced || target_fps > 90.0) ? std::max<uint32_t>(eff_latency, 2) : eff_latency;
++
++  auto t0 = clock::now();
++  if (paced && present_sync_mode_ == 2) {
++    /* Direct drawable-acquired fence wait (A/B diagnostic mode) */
++    drawable_acquired_fence_.wait(frame_count);
++  } else if (paced && present_sync_mode_ >= 3 && presented_event) {
++    /* Diagnostic mode: wait on addPresentedHandler event */
++    if (frame_count > gpu_depth) {
++      presented_event.waitUntilSignaledValue(frame_count - gpu_depth, 100);
++    }
++  }
++
++  /* Ensure GPU draw completion fence for chunk/allocator retirement */
++  if (likely(frame_count > gpu_depth)) {
++    frame_latency_fence_.wait(frame_count - gpu_depth);
++  }
++
++  if (paced && present_sync_mode_ == 1 && target_fps > 1.0) {
++    /* Phase-locked steady CPU frame pacer (RTSS / Reflex-style metronome):
++       - Delivers rock-solid sub-0.2ms frame-to-frame cadence to game simulation
++         and mouse input sampling, completely immune to WindowServer nextDrawable()
++         wakeup jitter (no 26/8 ms ringing during rapid mouse movement).
++       - Softly phase-locks to the hardware VBlank crystal via damped feedback
++         on EncodeThread's nextDrawable() wait duration, draining queue depth to
++         ~1-2 ms without ever catching up in a burst after a heavy frame.
++       - Zero overhead when GPU-bound below target_fps (sleeps 0 ms). */
++    auto now = clock::now();
++    int64_t period_ns = static_cast<int64_t>(1e9 / target_fps);
++    int64_t bias_ns = std::min<int64_t>(50000, period_ns / 300);
++    int64_t target_wait_ns = std::min<int64_t>(1000000, period_ns / 16);
++    int64_t max_nudge_ns = std::min<int64_t>(250000, period_ns / 64);
++
++    if (!pacer_active_ || std::abs(target_fps - pacer_fps_) > 0.5) {
++      pacer_active_ = true;
++      pacer_fps_ = target_fps;
++      pacer_next_tp_ = now;
++    } else {
++      int64_t wait_ns = static_cast<int64_t>(last_drawable_wait_ns_.load(std::memory_order_relaxed));
++      int64_t nudge_ns = 0;
++      if (wait_ns > target_wait_ns) {
++        nudge_ns = std::min<int64_t>(max_nudge_ns, (wait_ns - target_wait_ns) / 16);
++      }
++      auto candidate = pacer_next_tp_ + std::chrono::nanoseconds(period_ns - bias_ns + nudge_ns);
++      if (now >= candidate) {
++        pacer_next_tp_ = now;
++      } else {
++        pacer_next_tp_ = candidate;
++        for (;;) {
++          auto cur = clock::now();
++          if (cur >= pacer_next_tp_)
++            break;
++          int64_t rem_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(pacer_next_tp_ - cur).count();
++          if (rem_ns > 2500000) {
++            DWORD sleep_ms = static_cast<DWORD>((rem_ns - 2000000) / 1000000);
++            if (sleep_ms > 0)
++              Sleep(sleep_ms);
++          } else if (rem_ns > 150000) {
++            SwitchToThread();
++          } else {
++            YieldProcessor();
++          }
++        }
++      }
++    }
++  } else {
++    pacer_active_ = false;
++  }
++  auto t1 = clock::now();
++  statistics.at(frame_count).present_latency_interval += (t1 - t0);
++  statistics.at(frame_count).latency = gpu_depth;
++}
++
+ void CommandQueue::Retain(uint64_t seq, Allocation* allocation) {
+   auto &chunk = chunks[seq % kCommandChunkCount];
+   auto &tracker = chunk.ref_tracker;
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index 61a5c12..6e4e564 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -145,12 +145,20 @@ private:
+   std::atomic_uint64_t chunk_ongoing = 0;
+   CpuFence cpu_coherent;
+   CpuFence frame_latency_fence_;
++  CpuFence drawable_acquired_fence_;
+   std::atomic_bool stopped;
+ 
+   std::array<CommandChunk, kCommandChunkCount> chunks;
+   uint64_t encoder_seq = 1;
+   uint64_t frame_count = 0;
++  std::atomic_uint64_t last_drawable_wait_ns_ = 0;
++  clock::time_point pacer_next_tp_ = {};
++  double pacer_fps_ = 0.0;
++  bool pacer_active_ = false;
+   uint32_t max_latency_ = 3;
++  uint32_t max_latency_override_ = 0;
++  int32_t present_sync_mode_ = 0;
++  bool latency_log_enabled_ = false;
+ 
+   dxmt::thread encodeThread;
+   dxmt::thread finishThread;
+@@ -177,6 +185,7 @@ public:
+   InternalCommandLibrary cmd_library;
+   ArgumentEncodingContext argument_encoding_ctx;
+   WMT::Reference<WMT::SharedEvent> event;
++  WMT::Reference<WMT::SharedEvent> presented_event;
+   std::uint64_t current_event_seq_id = 0;
+   FrameStatisticsContainer statistics;
+   ResourceInitializer initializer;
+@@ -236,24 +245,22 @@ public:
+     return statistics.at(frame_count);
+   }
+ 
+-  void
+-  PresentBoundary() {
+-    statistics.compute(frame_count);
+-    frame_count++;
+-    statistics.at(frame_count).reset();
+-    // After present N-th frame (N starts from 1), wait for (N - max_latency)-th frame to finish rendering 
+-    if (likely(frame_count > max_latency_)) {
+-      auto t0 = clock::now();
+-      frame_latency_fence_.wait(frame_count - max_latency_);
+-      auto t1 = clock::now();
+-      statistics.at(frame_count).present_latency_interval += (t1 - t0);
+-    }
+-    statistics.at(frame_count).latency = max_latency_;
++  void PresentBoundary(bool paced = false, double target_fps = 0.0);
++
++  void SignalDrawableAcquired(uint64_t seq, uint64_t wait_ns = 0) {
++    last_drawable_wait_ns_.store(wait_ns, std::memory_order_relaxed);
++    drawable_acquired_fence_.signal(seq);
+   }
+ 
+-  uint32_t GetMaxLatency() { return max_latency_; }
++  uint32_t GetMaxLatency() { return max_latency_override_ ? max_latency_override_ : max_latency_; }
++
++  void SetMaxLatency(uint32_t value) {
++    max_latency_ = value;
++  };
++
++  int32_t PresentSyncMode() const { return present_sync_mode_; }
+ 
+-  void SetMaxLatency(uint32_t value) { max_latency_ = value; };
++  bool LatencyLogEnabled() const { return latency_log_enabled_; }
+ 
+   void
+   WaitCPUFence(uint64_t seq) {
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 6181fe4..ff15296 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -462,7 +462,10 @@ ArgumentEncodingContext::resolveTexture(
+ };
+ 
+ void
+-ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata) {
++ArgumentEncodingContext::present(
++    Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata,
++    uint64_t frame_seq, uint64_t submit_time_ns
++) {
+   assert(!encoder_current);
+   auto encoder_info = allocate<PresentData>();
+   encoder_info->type = EncoderType::Present;
+@@ -472,6 +475,8 @@ ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter,
+   encoder_info->presenter = presenter;
+   encoder_info->after = after;
+   encoder_info->metadata = metadata;
++  encoder_info->frame_seq = frame_seq;
++  encoder_info->submit_time_ns = submit_time_ns;
+ 
+   encoder_current = encoder_info;
+   encoder_info->backbuffer = access(texture, texture->fullView, ResourceAccess::Read).texture;
+@@ -1027,11 +1032,29 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+           }
+       );
+       auto t1 = clock::now();
+-      currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
+-      if (data->after > 0)
+-        cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
+-      else
+-        cmdbuf.presentDrawable(drawable);
++      auto drawable_wait = t1 - t0;
++      currentFrameStatistics().drawable_blocking_interval += drawable_wait;
++      if (data->frame_seq > 0) {
++        queue_.SignalDrawableAcquired(
++            data->frame_seq,
++            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(drawable_wait).count())
++        );
++      }
++      bool need_handler = (data->frame_seq > 0) && queue_.presented_event &&
++                          (queue_.LatencyLogEnabled() || queue_.PresentSyncMode() >= 3);
++      if (drawable) {
++        if (need_handler) {
++          uint64_t encode_time_ns = WMTGetPresentationTiming(nullptr, nullptr, nullptr);
++          drawable.addPresentedHandler(queue_.presented_event, data->frame_seq, data->submit_time_ns, encode_time_ns);
++        }
++        if (data->after > 0)
++          cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
++        else
++          cmdbuf.presentDrawable(drawable);
++      } else if (need_handler) {
++        uint64_t encode_time_ns = WMTGetPresentationTiming(nullptr, nullptr, nullptr);
++        MetalDrawable_addPresentedHandler(NULL_OBJECT_HANDLE, queue_.presented_event.handle, data->frame_seq, data->submit_time_ns, encode_time_ns);
++      }
+       data->~PresentData();
+       break;
+     }
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index 87624a8..a8da6e0 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -1,6 +1,7 @@
+ 
+ #include <algorithm>
+ #include "Metal.hpp"
++#include "config/config.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "util_likely.hpp"
+@@ -13,12 +14,21 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
+     layer_(layer),
+     lib_(lib),
+     sample_count_(sample_count) {
++  auto &cfg = Config::getInstance();
++  display_sync_mode_ = cfg.getOption<int32_t>("d3d11.displaySyncEnabled", 0);
++  bool framebuffer_only = cfg.getOption<bool>("d3d11.framebufferOnly", false);
++  max_drawables_mode_ = cfg.getOption<int32_t>("d3d11.maximumDrawableCount", 0);
++
+   layer_.getProps(layer_props_);
+   layer_props_.device = device;
+   layer_props_.opaque = true;
+-  layer_props_.display_sync_enabled = false;
+-  layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
++  layer_props_.display_sync_enabled = (display_sync_mode_ > 0);
++  layer_props_.framebuffer_only = framebuffer_only;
+   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
++  if (max_drawables_mode_ == 2 || max_drawables_mode_ == 3) {
++    current_max_drawables_ = static_cast<uint32_t>(max_drawables_mode_);
++    layer_.setMaximumDrawableCount(static_cast<uint64_t>(current_max_drawables_));
++  }
+ 
+   WMTTextureInfo texture_info;
+   texture_info.type = WMTTextureType2D;
+@@ -34,6 +44,28 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
+   gamma_lut_texture_ = device.newTexture(texture_info);
+ }
+ 
++void
++Presenter::setDisplaySyncEnabled(bool enabled) {
++  if (display_sync_mode_ >= 0)
++    return;
++  if (layer_props_.display_sync_enabled != enabled) {
++    layer_props_.display_sync_enabled = enabled;
++    layer_.setProps(layer_props_);
++  }
++}
++
++void
++Presenter::setDesiredDrawableCount(uint32_t count) {
++  if (max_drawables_mode_ >= 0)
++    return;
++  if (count < 2) count = 2;
++  if (count > 3) count = 3;
++  if (current_max_drawables_ != count) {
++    current_max_drawables_ = count;
++    layer_.setMaximumDrawableCount(static_cast<uint64_t>(count));
++  }
++}
++
+ bool
+ Presenter::changeLayerProperties(
+     WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
+@@ -157,6 +189,8 @@ Presenter::encodeCommands(
+     std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+ ) {
+   auto drawable = layer_.nextDrawable();
++  if (unlikely(!drawable))
++    return drawable;
+ 
+   WMTRenderPassInfo info;
+   WMT::InitializeRenderPassInfo(info);
+diff --git a/src/dxmt/dxmt_presenter.hpp b/src/dxmt/dxmt_presenter.hpp
+index 77eb35c..98289d2 100644
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -33,6 +33,11 @@ public:
+       WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
+   );
+ 
++  void setDisplaySyncEnabled(bool enabled);
++  bool isDisplaySyncEnabled() const { return layer_props_.display_sync_enabled; }
++
++  void setDesiredDrawableCount(uint32_t count);
++
+   bool changeLayerColorSpace(WMTColorSpace colorspace);
+ 
+   void changeHDRMetadata(const WMTHDRMetadata *metadata);
+@@ -95,5 +100,8 @@ private:
+   std::atomic_flag pso_valid = 0;
+   uint64_t frame_requested_ = 0;
+   CpuFence frame_presented_ = 0;
++  int32_t display_sync_mode_ = 0;
++  int32_t max_drawables_mode_ = 0;
++  uint32_t current_max_drawables_ = 3;
+ };
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index 3d3aa98..1210509 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -537,6 +537,11 @@ public:
+   texture() {
+     return Texture{MetalDrawable_texture(handle)};
+   };
++
++  void
++  addPresentedHandler(SharedEvent shared_event, uint64_t value, uint64_t submit_time_ns, uint64_t encode_time_ns) {
++    MetalDrawable_addPresentedHandler(handle, shared_event.handle, value, submit_time_ns, encode_time_ns);
++  };
+ };
+ 
+ class MetalLayer : public Object {
+@@ -546,6 +551,11 @@ public:
+     return MetalDrawable{MetalLayer_nextDrawable(handle)};
+   };
+ 
++  void
++  setMaximumDrawableCount(uint64_t count) {
++    MetalLayer_setMaximumDrawableCount(handle, count);
++  };
++
+   void
+   setProps(const WMTLayerProps &props) {
+     MetalLayer_setProps(handle, &props);
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 4744692..919d8b2 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1,5 +1,8 @@
+ #include <stdatomic.h>
+ #include <dlfcn.h>
++#include <os/lock.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #import <Cocoa/Cocoa.h>
+ #import <ColorSync/ColorSync.h>
+ #import <CoreFoundation/CFRunLoop.h>
+@@ -1511,6 +1514,111 @@ _MTLDevice_supportsFXTemporalScaler(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++static os_unfair_lock g_layer_view_lock = OS_UNFAIR_LOCK_INIT;
++#define MAX_LAYER_VIEWS 16
++static struct {
++  obj_handle_t layer;
++  NSView *view;
++} g_layer_views[MAX_LAYER_VIEWS];
++
++static void
++dxmt_register_layer_view(obj_handle_t layer, obj_handle_t view) {
++  os_unfair_lock_lock(&g_layer_view_lock);
++  int empty = -1;
++  for (int i = 0; i < MAX_LAYER_VIEWS; i++) {
++    if (g_layer_views[i].layer == layer) {
++      g_layer_views[i].view = (NSView *)view;
++      os_unfair_lock_unlock(&g_layer_view_lock);
++      return;
++    }
++    if (empty < 0 && g_layer_views[i].layer == 0) empty = i;
++  }
++  if (empty >= 0) {
++    g_layer_views[empty].layer = layer;
++    g_layer_views[empty].view = (NSView *)view;
++  }
++  os_unfair_lock_unlock(&g_layer_view_lock);
++}
++
++static NSView *
++dxmt_lookup_layer_view(CAMetalLayer *layer) {
++  NSView *v = nil;
++  os_unfair_lock_lock(&g_layer_view_lock);
++  for (int i = 0; i < MAX_LAYER_VIEWS; i++) {
++    if (g_layer_views[i].layer == (obj_handle_t)layer) {
++      v = g_layer_views[i].view;
++      break;
++    }
++  }
++  os_unfair_lock_unlock(&g_layer_view_lock);
++  if (v) return v;
++  id del = layer.delegate;
++  if ([del isKindOfClass:[NSView class]]) return (NSView *)del;
++  CALayer *sup = layer.superlayer;
++  if (sup && [sup.delegate isKindOfClass:[NSView class]]) return (NSView *)sup.delegate;
++  return nil;
++}
++
++static void
++dxmt_unregister_view(obj_handle_t view) {
++  os_unfair_lock_lock(&g_layer_view_lock);
++  for (int i = 0; i < MAX_LAYER_VIEWS; i++) {
++    if ((obj_handle_t)g_layer_views[i].view == view) {
++      g_layer_views[i].layer = 0;
++      g_layer_views[i].view = nil;
++    }
++  }
++  os_unfair_lock_unlock(&g_layer_view_lock);
++}
++
++static int dxmt_latency_log_enabled(void);
++
++static void
++dxmt_clear_backing_for_direct_display(CAMetalLayer *layer) {
++  NSView *view = dxmt_lookup_layer_view(layer);
++  if (!view) {
++    if (dxmt_latency_log_enabled())
++      fprintf(stderr, "dxmt-d2d: no view for layer %p (del=%p sup=%p)\n", layer, layer.delegate, layer.superlayer);
++    return;
++  }
++  NSWindow *window = view.window;
++  if (!window) {
++    if (dxmt_latency_log_enabled())
++      fprintf(stderr, "dxmt-d2d: view %p has no window\n", view);
++    return;
++  }
++  NSView *content = window.contentView;
++  NSView *frameView = content.superview;
++  if (!content || !frameView)
++    return;
++  NSRect viewRect = [view convertRect:view.visibleRect toView:nil];
++  NSRect frameRect = [frameView convertRect:frameView.bounds toView:nil];
++  const CGFloat slack = 1.0 / 64.0;
++  BOOL covered = !(NSMinX(viewRect) > NSMinX(frameRect) + slack ||
++                   NSMinY(viewRect) > NSMinY(frameRect) + slack ||
++                   NSMaxX(viewRect) < NSMaxX(frameRect) - slack ||
++                   NSMaxY(viewRect) < NSMaxY(frameRect) - slack);
++  if (dxmt_latency_log_enabled()) {
++    fprintf(stderr, "dxmt-d2d: covered=%d view=(%.0f,%.0f %.0fx%.0f) frame=(%.0f,%.0f %.0fx%.0f) scale=%.2f drawable=(%.0fx%.0f) fbo=%d sync=%d\n",
++            covered, viewRect.origin.x, viewRect.origin.y, viewRect.size.width, viewRect.size.height,
++            frameRect.origin.x, frameRect.origin.y, frameRect.size.width, frameRect.size.height,
++            layer.contentsScale, layer.drawableSize.width, layer.drawableSize.height,
++            layer.framebufferOnly, layer.displaySyncEnabled);
++  }
++  if (!covered)
++    return;
++  CALayer *contentLayer = content.layer;
++  CALayer *frameLayer = frameView.layer;
++  if (frameLayer && frameLayer.backgroundColor != NULL) {
++    frameLayer.backgroundColor = NULL;
++    if (dxmt_latency_log_enabled()) fprintf(stderr, "dxmt-d2d: cleared frameLayer.backgroundColor\n");
++  }
++  if (contentLayer && contentLayer.contents != nil) {
++    contentLayer.contents = nil;
++    if (dxmt_latency_log_enabled()) fprintf(stderr, "dxmt-d2d: cleared contentLayer.contents\n");
++  }
++}
++
+ static NTSTATUS
+ _MetalLayer_setProps(void *obj) {
+   struct unixcall_generic_obj_constptr_noret *params = obj;
+@@ -1524,6 +1632,9 @@ _MetalLayer_setProps(void *obj) {
+     layer.displaySyncEnabled = props->display_sync_enabled;
+     layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);
+     layer.pixelFormat = to_metal_pixel_format(props->pixel_format);
++    if (props->framebuffer_only && props->opaque) {
++      dxmt_clear_backing_for_direct_display(layer);
++    }
+   });
+   return STATUS_SUCCESS;
+ }
+@@ -1602,6 +1713,9 @@ _CreateMetalViewFromHWND(void *obj) {
+     params->ret_view = (obj_handle_t)view;
+     if (view) {
+       params->ret_layer = (obj_handle_t)pfn_macdrv_view_get_metal_layer(view);
++      if (params->ret_layer) {
++        dxmt_register_layer_view(params->ret_layer, (obj_handle_t)view);
++      }
+     }
+     pfn_release_win_data(win_data);
+   }
+@@ -1622,8 +1736,10 @@ _ReleaseMetalView(void *obj) {
+     pfn_macdrv_view_release_metal_view = dlsym(RTLD_DEFAULT, "macdrv_view_release_metal_view");
+   }
+ 
+-  if (pfn_macdrv_view_release_metal_view)
++  if (pfn_macdrv_view_release_metal_view) {
++    dxmt_unregister_view(params->handle);
+     pfn_macdrv_view_release_metal_view((macdrv_metal_view)params->handle);
++  }
+ 
+   return STATUS_SUCCESS;
+ }
+@@ -2826,6 +2942,119 @@ NTSTATUS _CacheWriter_alloc_init(void *obj);
+ NTSTATUS _CacheWriter_set(void *obj);
+ NTSTATUS _WMTSetMetalShaderCachePath(void *obj);
+ 
++static os_unfair_lock g_present_timing_lock = OS_UNFAIR_LOCK_INIT;
++static uint64_t g_last_glass_ns = 0;
++static uint64_t g_display_period_ns = 0;
++static uint64_t g_e2g_ema_ns = 0;
++static int g_dxmt_latency_log = -1;
++
++static int
++dxmt_latency_log_enabled(void) {
++  if (g_dxmt_latency_log < 0) {
++    const char *e = getenv("DXMT_LATENCY_LOG");
++    g_dxmt_latency_log = (e && e[0] == '1') ? 1 : 0;
++  }
++  return g_dxmt_latency_log;
++}
++
++static NTSTATUS
++_MetalLayer_setMaximumDrawableCount(void *obj) {
++  struct unixcall_generic_obj_uint64_noret *params = obj;
++  CAMetalLayer *layer = (CAMetalLayer *)params->handle;
++  NSUInteger count = (NSUInteger)params->arg;
++  if (count < 2) count = 2;
++  if (count > 3) count = 3;
++  execute_on_main(^{
++    layer.maximumDrawableCount = count;
++  });
++  return STATUS_SUCCESS;
++}
++
++static void
++dxmt_signal_shared_event_monotonic(id<MTLSharedEvent> ev, uint64_t value) {
++  if (!ev)
++    return;
++  os_unfair_lock_lock(&g_present_timing_lock);
++  if (value > ev.signaledValue) {
++    ev.signaledValue = value;
++  }
++  os_unfair_lock_unlock(&g_present_timing_lock);
++}
++
++static NTSTATUS
++_MetalDrawable_addPresentedHandler(void *obj) {
++  struct unixcall_metaldrawable_addpresentedhandler *params = obj;
++  id<MTLDrawable> drawable = (id<MTLDrawable>)params->drawable;
++  id<MTLSharedEvent> ev = (id<MTLSharedEvent>)params->shared_event;
++  uint64_t value = params->value;
++  uint64_t submit_ns = params->submit_time_ns;
++  uint64_t encode_ns = params->encode_time_ns;
++
++  if (!drawable) {
++    dxmt_signal_shared_event_monotonic(ev, value);
++    return STATUS_SUCCESS;
++  }
++
++  int log_lat = dxmt_latency_log_enabled();
++  [drawable addPresentedHandler:^(id<MTLDrawable> d) {
++    CFTimeInterval glass_s = d.presentedTime;
++    uint64_t iv_ns = 0;
++    uint64_t glass_ns = 0;
++    os_unfair_lock_lock(&g_present_timing_lock);
++    if (glass_s > 0.0) {
++      glass_ns = (uint64_t)(glass_s * 1e9);
++      if (g_last_glass_ns > 0 && glass_ns > g_last_glass_ns) {
++        iv_ns = glass_ns - g_last_glass_ns;
++        /* Track actual hardware VBlank period (2 ms..50 ms = 20..500 Hz) */
++        if (iv_ns >= 2000000ULL && iv_ns <= 50000000ULL) {
++          if (g_display_period_ns == 0) {
++            g_display_period_ns = iv_ns;
++          } else if (iv_ns < g_display_period_ns + g_display_period_ns / 4) {
++            /* Smoothly follow refresh rate while ignoring dropped-frame 2x spikes */
++            g_display_period_ns = (g_display_period_ns * 7 + iv_ns) / 8;
++          } else if (iv_ns < g_display_period_ns / 2) {
++            g_display_period_ns = iv_ns;
++          }
++        }
++      }
++      if (glass_ns > g_last_glass_ns) {
++        g_last_glass_ns = glass_ns;
++      }
++      if (encode_ns > 0 && glass_ns > encode_ns) {
++        uint64_t e2g_ns = glass_ns - encode_ns;
++        if (e2g_ns < 200000000ULL) {
++          g_e2g_ema_ns = (g_e2g_ema_ns == 0) ? e2g_ns : (g_e2g_ema_ns * 7 + e2g_ns) / 8;
++        }
++      }
++    }
++    if (ev && value > ev.signaledValue) {
++      ev.signaledValue = value;
++    }
++    os_unfair_lock_unlock(&g_present_timing_lock);
++
++    if (log_lat && glass_ns > 0) {
++      double s2g = submit_ns > 0 ? ((double)((int64_t)(glass_ns - submit_ns)) / 1e6) : 0.0;
++      double e2g = encode_ns > 0 ? ((double)((int64_t)(glass_ns - encode_ns)) / 1e6) : 0.0;
++      double iv_ms = (double)iv_ns / 1e6;
++      fprintf(stderr, "dxmt-lat: frame=%llu s2g=%.2f e2g=%.2f iv=%.2f\n",
++              (unsigned long long)value, s2g, e2g, iv_ms);
++    }
++  }];
++  return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_WMTGetPresentationTiming(void *obj) {
++  struct unixcall_get_presentation_timing *params = obj;
++  params->ret_now_ns = (uint64_t)(CACurrentMediaTime() * 1e9);
++  os_unfair_lock_lock(&g_present_timing_lock);
++  params->ret_last_glass_ns = g_last_glass_ns;
++  params->ret_period_ns = g_display_period_ns;
++  params->ret_e2g_ns = g_e2g_ema_ns;
++  os_unfair_lock_unlock(&g_present_timing_lock);
++  return STATUS_SUCCESS;
++}
++
+ const void *__wine_unix_call_funcs[] = {
+     &_NSObject_retain,
+     &_NSObject_release,
+@@ -2959,6 +3188,9 @@ const void *__wine_unix_call_funcs[] = {
+     &_MTLCommandBuffer_blitCommandEncoderWithSampleBuffers,
+     &_MTLCommandBuffer_property,
+     &_MTLDevice_newTileRenderPipelineState,
++    &_MetalLayer_setMaximumDrawableCount,
++    &_MetalDrawable_addPresentedHandler,
++    &_WMTGetPresentationTiming,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -3095,5 +3327,8 @@ const void *__wine_unix_call_wow64_funcs[] = {
+     &_MTLCommandBuffer_blitCommandEncoderWithSampleBuffers,
+     &_MTLCommandBuffer_property,
+     &_MTLDevice_newTileRenderPipelineState,
++    &_MetalLayer_setMaximumDrawableCount,
++    &_MetalDrawable_addPresentedHandler,
++    &_WMTGetPresentationTiming,
+ };
+ #endif
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 92740e3..bfdb0d4 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1924,4 +1924,14 @@ WINEMETAL_API obj_handle_t MTLDevice_newTileRenderPipelineState(
+     obj_handle_t device, const struct WMTTileRenderPipelineInfo *info, obj_handle_t *err_out
+ );
+ 
++WINEMETAL_API void MetalLayer_setMaximumDrawableCount(obj_handle_t layer, uint64_t count);
++
++WINEMETAL_API void MetalDrawable_addPresentedHandler(
++    obj_handle_t drawable, obj_handle_t shared_event, uint64_t value, uint64_t submit_time_ns, uint64_t encode_time_ns
++);
++
++WINEMETAL_API uint64_t WMTGetPresentationTiming(
++    uint64_t *out_last_glass_ns, uint64_t *out_period_ns, uint64_t *out_e2g_ns
++);
++
+ #endif
+\ No newline at end of file
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index af3166e..2b48f74 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1179,3 +1179,41 @@ MTLDevice_newTileRenderPipelineState(
+     *err_out = params.ret_error;
+   return params.ret_pso;
+ }
++
++WINEMETAL_API void
++MetalLayer_setMaximumDrawableCount(obj_handle_t layer, uint64_t count) {
++  struct unixcall_generic_obj_uint64_noret params;
++  params.handle = layer;
++  params.arg = count;
++  UNIX_CALL(132, &params);
++}
++
++WINEMETAL_API void
++MetalDrawable_addPresentedHandler(
++    obj_handle_t drawable, obj_handle_t shared_event, uint64_t value, uint64_t submit_time_ns, uint64_t encode_time_ns
++) {
++  struct unixcall_metaldrawable_addpresentedhandler params;
++  params.drawable = drawable;
++  params.shared_event = shared_event;
++  params.value = value;
++  params.submit_time_ns = submit_time_ns;
++  params.encode_time_ns = encode_time_ns;
++  UNIX_CALL(133, &params);
++}
++
++WINEMETAL_API uint64_t
++WMTGetPresentationTiming(uint64_t *out_last_glass_ns, uint64_t *out_period_ns, uint64_t *out_e2g_ns) {
++  struct unixcall_get_presentation_timing params;
++  params.ret_now_ns = 0;
++  params.ret_last_glass_ns = 0;
++  params.ret_period_ns = 0;
++  params.ret_e2g_ns = 0;
++  UNIX_CALL(134, &params);
++  if (out_last_glass_ns)
++    *out_last_glass_ns = params.ret_last_glass_ns;
++  if (out_period_ns)
++    *out_period_ns = params.ret_period_ns;
++  if (out_e2g_ns)
++    *out_e2g_ns = params.ret_e2g_ns;
++  return params.ret_now_ns;
++}
+diff --git a/src/winemetal/winemetal_thunks.h b/src/winemetal/winemetal_thunks.h
+index 9397d13..503c5f6 100644
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -371,6 +371,21 @@ struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers {
+   obj_handle_t ret;
+ };
+ 
++struct unixcall_metaldrawable_addpresentedhandler {
++  obj_handle_t drawable;
++  obj_handle_t shared_event;
++  uint64_t value;
++  uint64_t submit_time_ns;
++  uint64_t encode_time_ns;
++};
++
++struct unixcall_get_presentation_timing {
++  uint64_t ret_now_ns;
++  uint64_t ret_last_glass_ns;
++  uint64_t ret_period_ns;
++  uint64_t ret_e2g_ns;
++};
++
+ #pragma pack(pop)
+ 
+ #endif
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -224,6 +224,8 @@
+   Rc<Presenter> presenter;
+   double after;
+   DXMTPresentMetadata metadata;
++  uint64_t frame_seq;
++  uint64_t submit_time_ns;
+ };
+ 
+ struct SpatialUpscaleData : EncoderData {
+@@ -599,7 +601,10 @@
+     return (new (allocate_cpu_heap(sizeof(T), alignof(T))) T());
+   };
+ 
+-  void present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata);
++  void present(
++      Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata,
++      uint64_t frame_seq = 0, uint64_t submit_time_ns = 0
++  );
+ 
+   void upscale(Rc<Texture> &texture, Rc<Texture> &upscaled, Rc<SpatialScaler> &scaler);
+ 

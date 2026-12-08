@@ -32,9 +32,10 @@ enum GameTab: String, CaseIterable, Identifiable {
         // only an explanation: AlterWare's Ghosts client cannot sign in online
         // under Rosetta 2 and its Advanced Warfare client was discontinued
         case .alterware: [.alterware]
-        // Offline games live inside "Your Own Game Files" (Campaign for CoD 4,
-        // MW2, MW3, Black Ops II and Ghosts from user-chosen Windows folders,
-        // without Steam or a separate manual prefix).
+        // Offline games live inside "Your Own Game Files" (Campaign for CoD 1,
+        // United Offensive, CoD 2, CoD 4, MW2, MW3, Black Ops II, Ghosts,
+        // Advanced Warfare and WWII from user-chosen Windows folders, without
+        // Steam or a separate manual prefix).
         case .others: [.ownFiles]
         case .steam: [.steam]
         case .battlenet: [.battlenet]
@@ -99,7 +100,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .bo2: "2012"
         case .iw5: "2011"
         case .iw4: "2009"
-        case .ownFiles: "5"
+        case .ownFiles: "\(OwnGameTitle.catalog.count)"
         case .alterware: "–"
         case .bo3, .boiii: "2015"
         case .steam: "10"
@@ -421,16 +422,17 @@ struct BattleNetTitle: Identifiable {
 /// A game under Offline -> "Your Own Game Files" (disc / retail / offline
 /// Windows folders chosen by the player; Campaign only, same catalog names,
 /// row design and community fixes as the Steam Library, launched directly
-/// without Steam via `launch.sh own`).
+/// without Steam via `launch.sh own`). Only checks for the game's executable
+/// so differing retail/offline folder layouts are always accepted.
 struct OwnGameTitle: Identifiable {
-    let id: String              // cod4 | mw2 | mw3 | bo2 | ghosts
+    let id: String              // cod1 | uo | cod2 | cod4 | mw2 | mw3 | bo2 | ghosts | aw | wwii
     let title: String
     let year: String
     let badge: String
     let colors: [Color]
     let folderKey: String       // settings.conf OWN_<ID>_DIR
     var legacyFolderKey: String? = nil
-    let requiredDirs: [String]  // e.g. ["main", "zone"] or ["zone"]
+    var altExes: [String] = []  // optional alternative executable names in retail/offline copies
     var avoid: String? = nil
     var known: String? = nil
     let mode: SteamTitle.Mode   // Campaign only
@@ -438,35 +440,59 @@ struct OwnGameTitle: Identifiable {
     /// Default fix when the player has not explicitly chosen one (nil = None)
     var defaultModId: String? = nil
 
+    var candidateExes: [String] { [mode.exe] + altExes }
+
     static let catalog: [OwnGameTitle] = [
+        .init(id: "cod1", title: "Call of Duty", year: "2003", badge: "CoD",
+              colors: [Color(red: 0.55, green: 0.47, blue: 0.33), Color(red: 0.14, green: 0.11, blue: 0.07)],
+              folderKey: "OWN_COD1_DIR",
+              mode: .init(id: "sp", title: "Campaign", exe: "CoDSP.exe")),
+        .init(id: "uo", title: "Call of Duty: United Offensive", year: "2004", badge: "UO",
+              colors: [Color(red: 0.58, green: 0.36, blue: 0.24), Color(red: 0.15, green: 0.08, blue: 0.05)],
+              folderKey: "OWN_UO_DIR",
+              mode: .init(id: "sp", title: "Campaign", exe: "CoDUOSP.exe")),
+        .init(id: "cod2", title: "Call of Duty 2", year: "2005", badge: "CoD2",
+              colors: [Color(red: 0.50, green: 0.52, blue: 0.48), Color(red: 0.12, green: 0.13, blue: 0.12)],
+              folderKey: "OWN_COD2_DIR", altExes: ["CoD2SP.exe"],
+              mode: .init(id: "sp", title: "Campaign", exe: "CoD2SP_s.exe")),
         .init(id: "cod4", title: "Call of Duty 4: Modern Warfare", year: "2007", badge: "IW3",
               colors: [Color(red: 0.36, green: 0.50, blue: 0.30), Color(red: 0.08, green: 0.13, blue: 0.07)],
-              folderKey: "OWN_COD4_DIR", requiredDirs: ["main", "zone"],
+              folderKey: "OWN_COD4_DIR",
               mode: .init(id: "sp", title: "Campaign", exe: "iw3sp.exe"),
               mods: [SteamTitle.iw3spmod]),
         .init(id: "mw2", title: "Modern Warfare 2", year: "2009", badge: "IW4",
               colors: Game.iw4.colors,
-              folderKey: "OWN_MW2_DIR", requiredDirs: ["main", "zone"],
+              folderKey: "OWN_MW2_DIR",
               known: "Known issue: the cutscene videos sometimes show colored blocks for a moment. Gameplay is not affected.",
               mode: .init(id: "sp", title: "Campaign", exe: "iw4sp.exe"),
               mods: [SteamTitle.iwPad]),
         .init(id: "mw3", title: "Modern Warfare 3", year: "2011", badge: "IW5",
               colors: Game.iw5.colors,
-              folderKey: "OWN_MW3_DIR", requiredDirs: ["main", "zone"],
+              folderKey: "OWN_MW3_DIR",
               known: "Known issue: the cutscene videos sometimes show colored blocks for a moment. Gameplay is not affected.",
               mode: .init(id: "sp", title: "Campaign", exe: "iw5sp.exe"),
               mods: [SteamTitle.iwPad]),
         .init(id: "bo2", title: "Black Ops II", year: "2012", badge: "T6",
               colors: Game.bo2.colors,
-              folderKey: "OWN_BO2_DIR", requiredDirs: ["zone"],
+              folderKey: "OWN_BO2_DIR",
               avoid: "Keep Depth of Field off in the game's options: on a Mac it makes the game lag badly.",
               mode: .init(id: "sp", title: "Campaign", exe: "t6sp.exe"),
               mods: [SteamTitle.t6spmod], defaultModId: "t6spmod"),
         .init(id: "ghosts", title: "Ghosts", year: "2013", badge: "IW6",
               colors: SteamTitle.ghostsColors,
-              folderKey: "OWN_GHOSTS_DIR", legacyFolderKey: "IW6_DIR", requiredDirs: ["zone"],
+              folderKey: "OWN_GHOSTS_DIR", legacyFolderKey: "IW6_DIR",
               avoid: "Keep Ambient Occlusion (SSAO) and Tessellation off in the game's options: on a Mac they freeze the GPU within minutes. Siliconium turns them off at every start.",
               mode: .init(id: "sp", title: "Campaign", exe: "iw6sp64_ship.exe")),
+        .init(id: "aw", title: "Advanced Warfare", year: "2014", badge: "S1",
+              colors: [Color(red: 0.85, green: 0.70, blue: 0.25), Color(red: 0.22, green: 0.16, blue: 0.04)],
+              folderKey: "OWN_AW_DIR",
+              known: "Entering a mission takes a while: after its intro video the game preloads its shaders (about 1-2 minutes). The first time is longer while Siliconium builds its shader cache; later loads are faster.",
+              mode: .init(id: "sp", title: "Campaign", exe: "s1_sp64_ship.exe")),
+        .init(id: "wwii", title: "WWII", year: "2017", badge: "S2",
+              colors: [Color(red: 0.62, green: 0.55, blue: 0.36), Color(red: 0.16, green: 0.14, blue: 0.08)],
+              folderKey: "OWN_WWII_DIR",
+              known: "Loading a campaign mission takes about 2-3 minutes.",
+              mode: .init(id: "sp", title: "Campaign", exe: "s2_sp64_ship.exe")),
     ]
 }
 

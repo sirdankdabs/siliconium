@@ -21,7 +21,7 @@
 
 ---
 
-**Siliconium** is a self-contained macOS app (`~111 MB`) with its own open-source engine built specifically for Call of Duty on Apple silicon. Sign in to **Steam** or **Battle.net**, or point it at your own game folders for **Plutonium**, **IW4X**, **CoD4X**, **BOIII**, **IW7-Mod**, or **Offline campaigns**, then press **Play**. No CrossOver, no Wine setup, no config editing.
+**Siliconium** is a self-contained macOS app (`~108 MB`) with its own open-source engine built specifically for Call of Duty on Apple silicon. Sign in to **Steam** or **Battle.net**, or point it at your own game folders for **Plutonium**, **IW4X**, **CoD4X**, **BOIII**, **IW7-Mod**, or **Offline campaigns**, then press **Play**. No CrossOver, no Wine setup, no config editing.
 
 <p align="center">
   <a href="docs/assets/showcase.mp4"><img src="docs/assets/showcase-poster.jpg" width="820" alt="Siliconium showcase video"></a><br>
@@ -46,9 +46,9 @@
 
 ## Why Siliconium
 
-- **Direct-to-Metal graphics:** all classic 32-bit Direct3D 9 Call of Duty titles — including CoD 2 and CoD 1 / United Offensive (via patched GLDirect) — translate straight to Metal via [`mtld3d`](https://github.com/athei/mtld3d) (**150–160 FPS** at 1440p), and Direct3D 11 runs on unified tessellation-fixed [`DXMT`](https://github.com/3Shain/dxmt).
+- **Direct-to-Metal graphics:** all classic 32-bit Direct3D 9 Call of Duty titles — including CoD 2 and CoD 1 / United Offensive (via patched GLDirect) — translate straight to Metal via [`mtld3d`](https://github.com/athei/mtld3d) (**150–160 FPS** at 1440p), and Direct3D 11 runs on unified low-latency [`DXMT`](https://github.com/3Shain/dxmt) with smooth 60–160 Hz frame pacing.
 - **Built for Apple silicon:** native ARM x87 acceleration ([`x87sidecar`](https://github.com/athei/x87sidecar)), custom **SSE2 + SIMD 32-bit audio** (`dsound.dll`, **7.1× faster** mixing), pre-warmed Wine launches (~4 s faster), and automatic shader caching.
-- **Native macOS polish:** **macOS Game Mode** on every title, **Smart HiDPI** (zero mode switch on `mtld3d` & BO2), true monitor refresh rates, instant `Cmd+Tab`, fullscreen screenshots/recording (`Cmd+Shift+3/4/5`), and live download speed + ETA.
+- **Native macOS polish:** **macOS Game Mode** on every title, **Smart HiDPI** (zero mode switch on `mtld3d` & BO2), true monitor refresh rates, direct HID mouse input, instant `Cmd+Tab`, fullscreen screenshots/recording (`Cmd+Shift+3/4/5`), and live download speed + ETA.
 - **Plug-and-play controllers:** Xbox, DualSense, DualShock 4, Switch Pro, Joy-Con and 8BitDo (wired or Bluetooth), with built-in gamepad mapping for older PC titles, console aim assist, and one-click community fixes (**IW-Pad v0.1.3**, **IW3SP-MOD**, **T6SP-Mod**, **T4Me**, **Clean Ops**, **Shield**).
 - **Hands-off & self-updating:** keeps the app, engine, Plutonium, IW4X, CoD4X, BOIII and `x87sidecar` up to date automatically, and never alters your Steam game files.
 
@@ -58,9 +58,9 @@ Measured on a **MacBook Pro M1 Pro** (macOS 15+, **2560×1440 @ 160 Hz**). Full 
 
 | Game | Sources & Clients | Performance (1440p) | Notes |
 |---|---|---|---|
-| **Call of Duty** (2003) | Steam Library | **159–160 FPS** (`GLDirect → mtld3d`) | Custom GLDirect → Metal renderer |
-| **United Offensive** (2004) | Steam Library | **Up to 160 FPS** (`GLDirect → mtld3d`) | Installs into CoD 1 folder via Steam |
-| **Call of Duty 2** (2005) | Steam Library | **160 FPS** (`mtld3d`, up to 307 uncapped) | Fullscreen & controller support |
+| **Call of Duty** (2003) | Steam · Offline | **159–160 FPS** (`GLDirect → mtld3d`) | Custom GLDirect → Metal renderer |
+| **United Offensive** (2004) | Steam · Offline | **Up to 160 FPS** (`GLDirect → mtld3d`) | Installs into CoD 1 folder via Steam |
+| **Call of Duty 2** (2005) | Steam · Offline | **160 FPS** (`mtld3d`, up to 307 uncapped) | Fullscreen & controller support |
 | **Call of Duty 4** (2007) | Steam · **CoD4X** · Offline | **144–160 FPS** (`mtld3d`) | Optional **IW3SP-MOD** for Campaign |
 | **World at War** (2008) | **Plutonium (T4)** · Steam | **143–160 FPS** (`mtld3d`) | Optional **T4Me** for Steam SP/ZM |
 | **Modern Warfare 2** (2009) | **IW4X** · Steam · Offline | **155–160 FPS** (`mtld3d`) | **IW-Pad v0.1.3** (32 & 64-bit) |
@@ -68,10 +68,10 @@ Measured on a **MacBook Pro M1 Pro** (macOS 15+, **2560×1440 @ 160 Hz**). Full 
 | **Modern Warfare 3** (2011) | **Plutonium (IW5)** · Steam · Offline | **148–160 FPS** (`mtld3d`) | Plutonium requires 32-bit files; **IW-Pad** |
 | **Black Ops II** (2012) | **Plutonium (T6)** · Steam · Offline | **158–160 FPS** (`DXMT`) | **T6SP-Mod** & **Zombies Declassified** built in |
 | **Ghosts** (2013) | Steam · Offline | **150–154 FPS** (`DXMT`) | Campaign only (AlterWare blocked by Rosetta 2) |
-| **Advanced Warfare** (2014) | Steam Library | **108 FPS** avg (`DXMT`) | Campaign playable; online MP/Exo blocked |
+| **Advanced Warfare** (2014) | Steam · Offline | **108 FPS** avg (`DXMT`) | Campaign playable; online MP/Exo blocked |
 | **Black Ops III** (2015) | **Ezz (BOIII)** · Steam · Mod Tools | **71–81 FPS** (80% scale) | **Clean Ops** & full **BO3 Mod Tools** supported |
 | **Infinite Warfare** (2016) | **IW7-Mod (CBServers)** · Steam | **55–70 FPS** (`DXMT`) | Custom maps supported via `usermaps/` |
-| **WWII** (2017) | Steam Library | **70–78 FPS** (`DXMT`) | Campaign, Multiplayer & Nazi Zombies |
+| **WWII** (2017) | Steam · Offline | **70–78 FPS** (`DXMT`) | Campaign, Multiplayer & Nazi Zombies |
 | **Black Ops 4** (2018) | **Battle.net** · **Shield (Project-BO4)** | **~62 FPS** (1080p scale) | Offline Zombies/MP/Blackout via **Shield** |
 
 > **Black Ops III for Mac (Steam):** also supported via BO3 Mac Client + BO3MacFix (hidden by default in favor of Ezz / BOIII). Enable under **View → Show Black Ops III for Mac (Steam)**.
@@ -96,7 +96,7 @@ Measured on a **MacBook Pro M1 Pro** (macOS 15+, **2560×1440 @ 160 Hz**). Full 
 | Modern Warfare 2 (IW4X) | `main/`, `zone/` *(Siliconium fetches `iw4x-launcher.exe`)* |
 | Call of Duty 4 (CoD4X) | `iw3mp.exe`, `main/`, `zone/` |
 | Infinite Warfare (IW7-Mod) | `iw7_ship.exe`, `common.ff`, `main/` |
-| Ghosts (Offline) | `iw6sp64_ship.exe`, `zone/prologue.ff`, `bink2w64.dll`, `steam_api64.dll` |
+| Offline Campaigns (*Your Own Game Files*) | Only the game's campaign `.exe` (`CoDSP.exe`, `CoDUOSP.exe`, `CoD2SP_s.exe`, `iw3sp.exe`, `iw4sp.exe`, `iw5sp.exe`, `t6sp.exe`, `iw6sp64_ship.exe`, `s1_sp64_ship.exe`, or `s2_sp64_ship.exe`) |
 | Black Ops III (BOIII / Ezz) | `BlackOps3.exe`, `zone/` *(pick **Beta** in Ezz's launcher)* |
 
 Steam downloads are automatically detected by IW4X, CoD4X, BOIII and IW7-Mod without touching Steam's files (CoD4X and IW7-Mod run from zero-extra-space APFS clones).

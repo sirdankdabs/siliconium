@@ -11,7 +11,7 @@ Apply after wine-winemac-reapply-gamma.patch.
 
 --- a/dlls/winemac.drv/cocoa_app.m
 +++ b/dlls/winemac.drv/cocoa_app.m
-@@ -134,6 +134,148 @@
+@@ -134,6 +134,173 @@
      NSApp.presentationOptions = NSApplicationPresentationHideDock |
                                  NSApplicationPresentationHideMenuBar |
                                  NSApplicationPresentationDisableCursorLocationAssistance;
@@ -203,7 +203,7 @@ Apply after wine-winemac-reapply-gamma.patch.
      }
  
      - (void)applicationDidChangeScreenParameters:(NSNotification *)notification
-@@ -2682,20 +2850,33 @@
+@@ -2682,21 +2850,34 @@
  
          [self invalidateGotFocusEvents];
  
@@ -277,7 +277,7 @@ Apply after wine-winemac-reapply-gamma.patch.
  
 --- a/dlls/winemac.drv/window.c
 +++ b/dlls/winemac.drv/window.c
-@@ -1670,6 +1670,22 @@
+@@ -1670,6 +1670,20 @@
      return TRUE;
  }
  
@@ -311,7 +311,7 @@ Apply after wine-winemac-reapply-gamma.patch.
          if (data->cocoa_window)
          {
              if (!data->on_screen || (swp_flags & (SWP_FRAMECHANGED|SWP_STATECHANGED)))
-@@ -1883,10 +1905,36 @@
+@@ -1883,10 +1905,33 @@
   *
   * Handler for APP_ACTIVATED events.
   */

@@ -16,6 +16,7 @@ struct StatusSnapshot: Equatable, Sendable {
     var prefixReady = false
     var steamPrefixReady = false
     var plutoniumInstalled = false
+    var plutoniumSignedIn = false
     var plutoniumPaths: [String: String] = [:]
     var crossOverVersion: String? = nil
     var rosettaInstalled = false
@@ -45,15 +46,18 @@ struct StatusSnapshot: Equatable, Sendable {
         }
         let p = Paths.plutonium
         if fm.fileExists(atPath: p.appendingPathComponent("bin/plutonium-launcher-win32.exe").path),
-           fm.fileExists(atPath: p.appendingPathComponent("bin/plutonium-bootstrapper-win32.exe").path),
-           let data = try? Data(contentsOf: p.appendingPathComponent("config.json")),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let token = json["token"] as? String,
-           !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           fm.fileExists(atPath: p.appendingPathComponent("bin/plutonium-bootstrapper-win32.exe").path) {
             snap.plutoniumInstalled = true
-            for id in ["t4", "t5", "t6", "iw5"] {
-                if let win = json["\(id)Path"] as? String, let mac = Paths.macPath(ofWindowsPath: win) {
-                    snap.plutoniumPaths[id] = mac
+            if let data = try? Data(contentsOf: p.appendingPathComponent("config.json")),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let token = json["token"] as? String,
+                   !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    snap.plutoniumSignedIn = true
+                }
+                for id in ["t4", "t5", "t6", "iw5"] {
+                    if let win = json["\(id)Path"] as? String, let mac = Paths.macPath(ofWindowsPath: win) {
+                        snap.plutoniumPaths[id] = mac
+                    }
                 }
             }
         }
@@ -281,6 +285,7 @@ final class AppState: ObservableObject {
     var engineInfo: [String: String] { snapshot.engineInfo }
     var prefixReady: Bool { snapshot.prefixReady }
     var plutoniumInstalled: Bool { snapshot.plutoniumInstalled }
+    var plutoniumSignedIn: Bool { snapshot.plutoniumSignedIn }
     func plutoniumLinked(_ game: Game) -> Bool {
         guard let id = game.plutoniumID, let folder = folder(for: game) else { return false }
         return snapshot.plutoniumPaths[id] == folder.standardizedFileURL.path
@@ -735,15 +740,18 @@ final class AppState: ObservableObject {
         return nil
     }
 
-    nonisolated static func checkOwnFolderProblem(_ title: OwnGameTitle, _ url: URL) -> String? {
-        for req in title.requiredDirs {
-            guard resolveEntryCaseInsensitive(req, in: url, directory: true) != nil else {
-                let reqList = title.requiredDirs.map { "\($0)/" }.joined(separator: " and ")
-                return "That is not a Windows \(title.title) folder: \(req)/ is missing (choose the folder with \(reqList))."
+    nonisolated static func resolveOwnExecutable(_ title: OwnGameTitle, in url: URL) -> String? {
+        for candidate in title.candidateExes {
+            if let found = resolveEntryCaseInsensitive(candidate, in: url) {
+                return found.lastPathComponent
             }
         }
-        guard resolveEntryCaseInsensitive(title.mode.exe, in: url) != nil else {
-            return "That is not a Windows \(title.title) campaign folder: \(title.mode.exe) is missing."
+        return nil
+    }
+
+    nonisolated static func checkOwnFolderProblem(_ title: OwnGameTitle, _ url: URL) -> String? {
+        guard resolveOwnExecutable(title, in: url) != nil else {
+            return "That is not a Windows \(title.title) folder: \(title.mode.exe) is missing."
         }
         return nil
     }
@@ -782,8 +790,7 @@ final class AppState: ObservableObject {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.prompt = "Choose"
-        let reqList = title.requiredDirs.map { "\($0)/" }.joined(separator: ", ")
-        panel.message = "Choose your \(title.title) Windows folder with \(reqList) and \(title.mode.exe)."
+        panel.message = "Choose your \(title.title) Windows folder containing \(title.mode.exe)."
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         panel.directoryURL = ownFolder(for: title) ?? downloads
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -792,8 +799,20 @@ final class AppState: ObservableObject {
             return
         }
         settings[title.folderKey] = url.path
-        settings.save()
         snapshot.ownFolders[title.id] = url
+        // CoD 1 and United Offensive normally live in the same Windows folder:
+        // if the chosen folder also contains the companion executable and that
+        // slot is not configured yet, link it automatically for convenience.
+        if title.id == "cod1" || title.id == "uo" {
+            let siblingId = title.id == "cod1" ? "uo" : "cod1"
+            if let sibling = OwnGameTitle.catalog.first(where: { $0.id == siblingId }),
+               (settings[sibling.folderKey]?.isEmpty ?? true),
+               ownFolderProblem(sibling, url) == nil {
+                settings[sibling.folderKey] = url.path
+                snapshot.ownFolders[sibling.id] = url
+            }
+        }
+        settings.save()
         refreshStatusSnapshot()
         refreshToken += 1
         detectOwnFoldersForClients()
@@ -820,14 +839,17 @@ final class AppState: ObservableObject {
         settings["LAST_GAME"] = Game.ownFiles.rawValue
         settings.save()
         let modId = ownMod(title)?.id
+        let resolvedExe = ownFolder(for: title).flatMap { Self.resolveOwnExecutable(title, in: $0) } ?? title.mode.exe
         let exe: String
         switch modId {
         case "iw3spmod": exe = "iw3sp_mod.exe"
         case "t6spmod": exe = "T6SP-Mod.exe"
-        default: exe = title.mode.exe
+        default: exe = resolvedExe
         }
         runScript("launch.sh", ["own", "\(title.id)-\(title.mode.id)"], title: "Loading…",
-                  gameWindow: .init(executable: exe, acceptsFullscreenWindows: title.id == "ghosts")) { [weak self] in
+                  gameWindow: .init(executable: exe,
+                                    acceptsFullscreenWindows: title.id == "ghosts" || title.id == "aw",
+                                    acceptsRaisedWindows: title.id == "cod1" || title.id == "uo" || title.id == "cod2" || title.id == "wwii")) { [weak self] in
             self?.running = nil
             self?.prewarmWine(delay: .seconds(2))
         }
@@ -838,10 +860,10 @@ final class AppState: ObservableObject {
     func isReady(_ game: Game) -> Bool {
         switch game {
         case .plutonium:
-            engineInstalled && prefixReady && plutoniumInstalled
+            engineInstalled && prefixReady && plutoniumSignedIn
                 && Game.plutoniumGames.contains { folderUsable(for: $0) }
         case .waw, .bo1, .bo2, .iw5:
-            engineInstalled && prefixReady && folderUsable(for: game) && plutoniumInstalled
+            engineInstalled && prefixReady && folderUsable(for: game) && plutoniumSignedIn
         case .iw4: engineInstalled && prefixReady && folderUsable(for: .iw4)
         case .boiii: engineInstalled && prefixReady && folderUsable(for: .boiii)
         case .cod4x: engineInstalled && folderUsable(for: .cod4x)
@@ -899,13 +921,17 @@ final class AppState: ObservableObject {
     }
     func importPrefix(_ url: URL) { runScript("setup-prefix.sh", ["import", url.path], title: "Importing your Plutonium setup", stepAside: true) }
 
-    /// Installs Plutonium and signs in (works even before any game folder is chosen).
+    /// Installs Plutonium (or signs back in if already installed) without ever re-downloading
+    /// an already-installed Plutonium binary set.
     func setupPlutonium(_ game: Game? = nil) {
         let chosenGame = game ?? Game.plutoniumGames.first { folderUsable(for: $0) }
         if let g = chosenGame, let id = g.plutoniumID, let folder = folder(for: g), folderUsable(for: g) {
-            let needsSignIn = !plutoniumInstalled
+            let needsSignIn = !plutoniumSignedIn
+            let title = !plutoniumInstalled ? "Setting up Plutonium" : (needsSignIn ? "Signing in to Plutonium" : "Linking the game folder")
             runScript("setup-prefix.sh", ["setup", id, folder.path, folder.path],
-                      title: needsSignIn ? "Setting up Plutonium" : "Linking the game folder", stepAside: needsSignIn)
+                      title: title, stepAside: needsSignIn)
+        } else if plutoniumInstalled && !plutoniumSignedIn {
+            runScript("setup-prefix.sh", ["sign-in"], title: "Signing in to Plutonium", stepAside: true)
         } else {
             runScript("setup-prefix.sh", ["plutonium"], title: "Setting up Plutonium", stepAside: true)
         }

@@ -657,17 +657,19 @@ struct SetupChecklist: View {
                         .disabled(!state.engineInstalled || state.progress != nil)
                 }
             } else {
-                Check(done: state.plutoniumInstalled,
-                      title: "Plutonium setup",
-                      detail: state.plutoniumInstalled
+                Check(done: state.plutoniumSignedIn,
+                      title: state.plutoniumInstalled ? "Plutonium sign-in" : "Plutonium setup",
+                      detail: state.plutoniumSignedIn
                           ? "Signed in. Every Plutonium game uses this session."
-                          : "Sign in once in Plutonium. Siliconium closes it after sign-in and links this game folder.") {
+                          : (state.plutoniumInstalled
+                              ? "Plutonium is installed, but signed out. Open it to sign back in — Siliconium closes it automatically when you are in."
+                              : "Sign in once in Plutonium. Siliconium closes it after sign-in and links this game folder.")) {
                     HStack {
                         if !state.prefixReady {
                             Button("Import…") { state.choosePrefixToImport() }
                                 .disabled(!state.engineInstalled || state.progress != nil || state.running != nil)
                         }
-                        Button("Install") { state.setupPlutonium(game) }
+                        Button(state.plutoniumInstalled ? "Sign in" : "Install") { state.setupPlutonium(game) }
                             .disabled(!state.engineInstalled || !state.folderUsable(for: game) ||
                                       state.progress != nil || state.running != nil)
                     }

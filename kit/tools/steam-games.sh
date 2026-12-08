@@ -124,13 +124,14 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
       # Q3/IW2 integer-ms com_maxfps quantisation (holds 160.0 FPS 1% low flat).
       if [ "$s_api" = d3d9 ]; then
         if [ -n "$hz" ]; then
-          if [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ]; then
+          if [ "${maxfps:-0}" != 0 ]; then
             s_argv+=(+set r_displayRefresh "$hz Hz" +set com_maxfps 0)
           else
             s_argv+=(+set r_displayRefresh "$hz Hz" +set com_maxfps "$hz")
           fi
         fi
         s_argv+=(+set r_swapInterval 0)
+        if [ "${SKIP_INTRO:-1}" != 0 ]; then s_argv+=(+set com_introPlayed 1); else s_argv+=(+set com_introPlayed 0); fi
         [ "$first" = 1 ] && s_argv+=(+set r_aaSamples 4 +set r_textureMode trilinear)
       else
         if [ -n "$hz" ]; then
@@ -153,10 +154,11 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
         s_argv+=(+set com_introPlayed 0 +set com_startupIntroPlayed 0)
       fi
       [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode "${w}x$h")
-      # the frame-rate cap at the refresh rate (under mtld3d, let present.maxFps
-      # pace at sub-ms precision instead of the engine's integer-ms com_maxfps)
+      # the frame-rate cap at the refresh rate (under mtld3d or DXVK D3D9, let
+      # present.maxFps / d3d9.maxFrameRate pace at sub-ms precision instead of
+      # fighting the engine's integer-ms com_maxfps — matches steam_config)
       if [ -n "$hz" ]; then
-        if [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ]; then
+        if [ "${maxfps:-0}" != 0 ] && { [ "${mtld3d_active:-0}" = 1 ] || [ "$s_api" = d3d9 ] || [ "$s_api" = d3d9x64 ]; }; then
           s_argv+=(+set r_displayRefresh "$hz Hz" +set com_maxfps 0)
         else
           s_argv+=(+set r_displayRefresh "$hz Hz" +set com_maxfps "$(steam_maxfps "$hz")")
@@ -230,8 +232,18 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
 # Optimal Settings?", no intro; every time: the display's refresh rate and a
 # resolution no larger than the display. What the player sets in the game
 # otherwise stays. Prints nothing; the files are created when missing.
+# Resolve an existing subdirectory case-insensitively (e.g. main vs Main, uo vs
+# UO, players2 vs Players2) so retail/offline folders on case-sensitive volumes
+# never end up with duplicate directories.
+steam_subdir() {   # <parent> <preferred name>
+  local parent=$1 want=$2 found
+  if [ -d "$parent/$want" ]; then printf '%s' "$parent/$want"; return 0; fi
+  found=$(find "$parent" -maxdepth 1 -mindepth 1 -type d -iname "$want" -print -quit 2>/dev/null || true)
+  if [ -n "$found" ]; then printf '%s' "$found"; else printf '%s' "$parent/$want"; fi
+}
+
 steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
-  local dir=$1 w=$2 h=$3 hz=$4 marks=$5 files=() f p
+  local dir=$1 w=$2 h=$3 hz=$4 marks=$5 files=() f p sub
   case "$s_id" in
     cod4|waw)
       # World at War reads its profiles from AppData (Activision\CoDWaW, made
@@ -243,22 +255,25 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
         [ -n "$dir" ] && [ -f "$dir/players/profiles/active.txt" ] || return 0
       fi
       # profiles: the active one, else a "Player" profile made for it
-      p=$(tr -d '\r\n' < "$dir/players/profiles/active.txt" 2>/dev/null)
-      if [ -z "$p" ]; then p=Player; mkdir -p "$dir/players/profiles/$p"; printf '%s' "$p" > "$dir/players/profiles/active.txt"; fi
-      mkdir -p "$dir/players/profiles/$p"
-      files=("$dir/players/profiles/$p/config.cfg" "$dir/players/profiles/$p/config_mp.cfg") ;;
-    mw2|bo1) mkdir -p "$dir/players";  files=("$dir/players/config.cfg" "$dir/players/config_mp.cfg") ;;
-    mw3)     mkdir -p "$dir/players2"; files=("$dir/players2/config.cfg" "$dir/players2/config_mp.cfg") ;;
-    cod1)    mkdir -p "$dir/Main"; files=("$dir/Main/config.cfg" "$dir/Main/config_mp.cfg") ;;
-    uo)      mkdir -p "$dir/uo";   files=("$dir/uo/uoconfig.cfg" "$dir/uo/uoconfig_mp.cfg") ;;
+      sub=$(steam_subdir "$dir" players)
+      p=$(tr -d '\r\n' < "$sub/profiles/active.txt" 2>/dev/null)
+      if [ -z "$p" ]; then p=Player; mkdir -p "$sub/profiles/$p"; printf '%s' "$p" > "$sub/profiles/active.txt"; fi
+      mkdir -p "$sub/profiles/$p"
+      files=("$sub/profiles/$p/config.cfg" "$sub/profiles/$p/config_mp.cfg") ;;
+    mw2|bo1) sub=$(steam_subdir "$dir" players);  mkdir -p "$sub"; files=("$sub/config.cfg" "$sub/config_mp.cfg") ;;
+    mw3)     sub=$(steam_subdir "$dir" players2); mkdir -p "$sub"; files=("$sub/config.cfg" "$sub/config_mp.cfg") ;;
+    cod1)    sub=$(steam_subdir "$dir" Main);     mkdir -p "$sub"; files=("$sub/config.cfg" "$sub/config_mp.cfg") ;;
+    uo)      sub=$(steam_subdir "$dir" uo);       mkdir -p "$sub"; files=("$sub/uoconfig.cfg" "$sub/uoconfig_mp.cfg") ;;
     cod2)
       # Call of Duty 2: the active profile's files (main/players/<profile>,
       # made by the game on its first start); its settings load after the
       # command line, so without this a new profile played at 640x480/60 Hz
+      sub=$(steam_subdir "$dir" main)
+      sub=$(steam_subdir "$sub" players)
       p=
-      [ -f "$dir/main/players/active.txt" ] && p=$(tr -d '\r\n' < "$dir/main/players/active.txt" 2>/dev/null)
-      [ -n "$p" ] && [ -d "$dir/main/players/$p" ] || return 0
-      files=("$dir/main/players/$p/config.cfg" "$dir/main/players/$p/config_mp.cfg")
+      [ -f "$sub/active.txt" ] && p=$(tr -d '\r\n' < "$sub/active.txt" 2>/dev/null)
+      [ -n "$p" ] && [ -d "$sub/$p" ] || return 0
+      files=("$sub/$p/config.cfg" "$sub/$p/config_mp.cfg")
       mkdir -p "$marks"
       for f in "${files[@]}"; do
         [ -f "$f" ] || continue
@@ -277,7 +292,7 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
         fi
         if [ -n "$hz" ]; then
           cod2_pairs+=("r_displayRefresh=$hz Hz")
-          if [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ]; then
+          if [ "${maxfps:-0}" != 0 ]; then
             cod2_pairs+=(com_maxfps=0)
           else
             cod2_pairs+=("com_maxfps=$hz")
@@ -300,8 +315,9 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       # and automatic texture sizing off the first time only. The multiplayer
       # (iw6mp64_ship.exe: same renderer and setting names) keeps its own in
       # players2/config_mp.cfg (its strings: players2, config_mp.cfg)
-      case "$s_part" in sp) f="$dir/players2/config.cfg" ;; mp) f="$dir/players2/config_mp.cfg" ;; *) return 0 ;; esac
-      mkdir -p "$dir/players2" "$marks" && { [ -f "$f" ] || : > "$f"; } || return 0
+      sub=$(steam_subdir "$dir" players2)
+      case "$s_part" in sp) f="$sub/config.cfg" ;; mp) f="$sub/config_mp.cfg" ;; *) return 0 ;; esac
+      mkdir -p "$sub" "$marks" && { [ -f "$f" ] || : > "$f"; } || return 0
       local ghosts_pairs=()
       if ! grep -Eiq '^[[:space:]]*seta[[:space:]]+r_displayMode[[:space:]]+"windowed( \(no border\))?"' "$f"; then
         ghosts_pairs+=(com_recommendedSet=1 "r_displayMode=windowed (no border)" r_monitor=0)
@@ -330,8 +346,9 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       # desktop's size and held rate; once: fullscreen, 16x anisotropy, VSync off,
       # Apple-tuned AO/SSS/motion-blur defaults (same Sledgehammer family verified
       # on WWII), and safe video-memory budget to avoid swap thrashing on 8-16 GB Macs.
-      case "$s_part" in sp) f="$dir/players2/config.cfg" ;; mp) f="$dir/players2/config_mp.cfg" ;; *) return 0 ;; esac
-      mkdir -p "$dir/players2" "$marks" && { [ -f "$f" ] || : > "$f"; } || return 0
+      sub=$(steam_subdir "$dir" players2)
+      case "$s_part" in sp) f="$sub/config.cfg" ;; mp) f="$sub/config_mp.cfg" ;; *) return 0 ;; esac
+      mkdir -p "$sub" "$marks" && { [ -f "$f" ] || : > "$f"; } || return 0
       local aw_pairs=()
       [ -n "$w" ] && [ -n "$h" ] && aw_pairs+=("r_mode=${w}x$h")
       [ -n "$hz" ] && aw_pairs+=("r_refreshRate=$hz.00 Hz")
@@ -392,25 +409,25 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
     iw)
       # Infinite Warfare: one profile for every mode, players2/config_mp.cfg
       # (Steam Cloud's list names it too). Its settings are saved by hash, not
-      # by name (`setcl <hash> "value"`), so only two values are written, each
-      # identified on this Mac (session 20): 1984923617 = the resolution
-      # ("1920x1080" on its first start; the game replaces a size the display
-      # has no mode for) and -1226230005 = the refresh rate ("60.00 Hz", the
-      # only Hz value, AW's r_refreshRate format). Left alone it starts in
-      # exclusive fullscreen at what it saved. Every start (IW7_SCREEN): the
-      # desktop's size and the rate of the mode launch.sh holds.
+      # by name (`setcl <hash> "value"`), so only three values are written, each
+      # verified on this Mac:
+      #   1924964882  = r_monitor (macOS NSScreen.localizedName; prevents dual-
+      #                 monitor setups from opening on the built-in Mac display
+      #                 when an external display is set as primary)
+      #   1984923617  = r_mode ("1920x1080")
+      #   -1226230005 = r_refreshRate ("60.00 Hz", AW/WWII format)
+      # Every start (IW7_SCREEN): active primary monitor, size, and held rate.
       f="$dir/players2/config_mp.cfg"
       on IW7_SCREEN || return 0
       mkdir -p "$dir/players2" && { [ -f "$f" ] || : > "$f"; } || return 0
       if [ "${s_client:-}" = iw7mod ]; then
-        # IW7-Mod knows these two dvars' names and saves them by name (its
-        # profile after its first start, 2026-11-21: seta r_mode "2560x1440",
-        # seta r_refreshRate "160.00 Hz"); the hashed lines (from the game's
-        # own profile, copied the first time) go
+        # IW7-Mod knows these dvars' names and saves them by name; remove hashed lines.
+        [ -n "${SIL_MAIN_MONITOR:-}" ] && steam_iw7_seta "$f" r_monitor "$SIL_MAIN_MONITOR" 1924964882
         [ -n "$w" ] && [ -n "$h" ] && steam_iw7_seta "$f" r_mode "${w}x$h" 1984923617
         [ -n "$hz" ] && steam_iw7_seta "$f" r_refreshRate "$hz.00 Hz" -1226230005
         return 0
       fi
+      [ -n "${SIL_MAIN_MONITOR:-}" ] && steam_setcl "$f" 1924964882 "$SIL_MAIN_MONITOR"
       [ -n "$w" ] && [ -n "$h" ] && steam_setcl "$f" 1984923617 "${w}x$h"
       [ -n "$hz" ] && steam_setcl "$f" -1226230005 "$hz.00 Hz"
       return 0 ;;
@@ -424,15 +441,17 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       # first start, 2026-11-22: r_mode "1280x720", our r_refreshRate kept,
       # com_maxfps "85"); it takes r_mode from its encrypted system_config_mp.cfg
       # instead, so steam_args puts that on the command line.
-      case "$s_part" in sp) f="$dir/players2/user_config.cfg" ;; mp|zm) f="$dir/players2/user_config_mp.cfg" ;; *) return 0 ;; esac
-      mkdir -p "$dir/players2" "$marks" && { [ -f "$f" ] || : > "$f"; } || return 0
+      sub=$(steam_subdir "$dir" players2)
+      case "$s_part" in sp) f="$sub/user_config.cfg" ;; mp|zm) f="$sub/user_config_mp.cfg" ;; *) return 0 ;; esac
+      mkdir -p "$sub" "$marks" && { [ -f "$f" ] || : > "$f"; } || return 0
       local ww2_pairs=()
       [ -n "$w" ] && [ -n "$h" ] && ww2_pairs+=("r_mode=${w}x$h")
       [ -n "$hz" ] && ww2_pairs+=("r_refreshRate=$hz.00 Hz")
       # Fullscreen every start: the multiplayer profile had r_fullscreen "0".
-      # WW2_SCREEN=0 keeps a window the player chose in the game's options.
+      # WW2_SCREEN=0 keeps a window/monitor the player chose in the game's options.
       if [ "${WW2_SCREEN:-${STEAM_SCREEN:-1}}" != 0 ]; then
         ww2_pairs+=(r_fullscreen=1 r_fullscreenWindow=0)
+        [ -n "${SIL_MAIN_MONITOR:-}" ] && ww2_pairs+=("r_monitor=$SIL_MAIN_MONITOR")
       fi
       # First-start Apple Silicon defaults (live-verified +18% FPS, -62.5% p99
       # frame spikes, -280 MB RAM on WWII): VSync off so DXMT preferredMaxFrameRate
@@ -494,7 +513,7 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
     # under mtld3d let present.maxFps pace at sub-ms precision cleanly)
     if [ -n "$hz" ]; then
       iw_pairs+=("r_displayRefresh=$hz Hz")
-      if [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ]; then
+      if [ "${maxfps:-0}" != 0 ] && { [ "${mtld3d_active:-0}" = 1 ] || [ "$s_api" = d3d9 ] || [ "$s_api" = d3d9x64 ]; }; then
         iw_pairs+=(com_maxfps=0)
       else
         iw_pairs+=("com_maxfps=$(steam_maxfps "$hz")")
@@ -607,6 +626,7 @@ steam_cfg_batch() {   # <cfg> key=value ...: single-pass awk replacement
   local f=$1 tmp
   shift
   [ $# -gt 0 ] || return 0
+  [ -f "$f" ] && [ ! -w "$f" ] && chmod u+w "$f" 2>/dev/null || true
   tmp=$(mktemp "$f.XXXXXX") || return 0
   if awk -v n="$#" '
     BEGIN {

@@ -29,6 +29,7 @@
 // Wine also changes the display's mode for fullscreen games and does not put
 // it back when its processes are killed (a crash, "Close BO1"), which left a
 // 320 Hz monitor at 60 Hz: the restore at the end covers that.
+import AppKit
 import CoreGraphics
 import CoreVideo
 import Foundation
@@ -41,6 +42,15 @@ let allOpts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFD
 let allModes = CGDisplayCopyAllDisplayModes(display, allOpts) as? [CGDisplayMode] ?? []
 
 func say(_ s: String) { print("displaymode: \(s)"); fflush(stdout) }
+func mainDisplayName() -> String {
+  for screen in NSScreen.screens {
+    if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+       CGDirectDisplayID(num.uint32Value) == display {
+      return screen.localizedName
+    }
+  }
+  return ""
+}
 func apply(_ mode: CGDisplayMode, _ option: CGConfigureOption) -> Bool {
   var config: CGDisplayConfigRef?
   guard CGBeginDisplayConfiguration(&config) == .success else { return false }
@@ -151,6 +161,10 @@ if args.count == 2 && args[1] == "current" {
   print("\(original.width) \(original.height) \(hz(original))")
   exit(0)
 }
+if args.count == 2 && args[1] == "name" {
+  print(mainDisplayName())
+  exit(0)
+}
 if args.count == 2 && args[1] == "restore" {
   guard FileManager.default.fileExists(atPath: stateFile) else { exit(0) }
   // A hold that is still on has the lock and puts the mode back itself.
@@ -216,6 +230,7 @@ if args.count == 2 && args[1] == "info" {
     game_pixel_height=\(mode.pixelHeight)
     game_hz=\(hz(mode))
     plan=\(kind)
+    main_name=\(mainDisplayName())
     """)
   exit(0)
 }
@@ -228,7 +243,7 @@ if args.count == 5 && args[1] == "set", let w = Int(args[2]), let h = Int(args[3
 }
 guard args.count == 4, let w = Int(args[1]), let h = Int(args[2]), let pid = Int32(args[3]) else {
   FileHandle.standardError.write(
-    "usage: displaymode <width> <height> <pid> | current | restore | plan [<width> <height>] | info | best <width> <height> | set <width> <height> <hz>\n"
+    "usage: displaymode <width> <height> <pid> | current | name | restore | plan [<width> <height>] | info | best <width> <height> | set <width> <height> <hz>\n"
       .data(using: .utf8)!)
   exit(2)
 }

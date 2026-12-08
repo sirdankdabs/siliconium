@@ -58,7 +58,7 @@ Each entry: symptom, what is proven, what is not. Evidence details: the private 
 - Frame pacing: when the GPU cannot keep up with the display's refresh rate, frames stay on screen for 1 to 4 refreshes (on a 160 Hz display: 6.25 to 25 ms), so motion is less even than the average frame rate suggests.
 - On a scaled desktop (held in a 1x mode while the game runs), leaving the game (Cmd-Tab) switches the display from the game's 1x mode back to the desktop's and back again: an external monitor goes black for a moment both ways. On an unscaled HiDPI desktop the mode is kept (no switch; not tested with this game).
 - Changing Render Resolution in its options stops drawing for about a minute while the game rebuilds its buffers (it comes back).
-- Its settings file (`players2/config_mp.cfg`) stores settings by hash (`setcl <number> "value"`), not by name; Siliconium writes only the resolution and the refresh rate.
+- Its settings file (`players2/config_mp.cfg`) stores settings by hash (`setcl <number> "value"`), not by name; Siliconium writes only the active primary monitor (`r_monitor`), resolution, and refresh rate.
 - It asks "You have a Gamepad attached…" at every start while a controller is connected and the keyboard scheme is chosen.
 
 ### WWII (Steam)

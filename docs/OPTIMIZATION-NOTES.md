@@ -183,3 +183,64 @@ not see this.
 - Alternatives checked (2026-11): FEX + ARM64 Wine (CrossOver Preview, macOS 26.5+,
   testing-only, no D3DMetal, x87sidecar not applicable); D3DMetal is proprietary. Rosetta
   full through macOS 27, reduced subset from macOS 28.
+
+## 2026-11-28 — Presentation Latency, Frame Pacing & Tearing Deep Dive (All Backends)
+
+### Root Causes Proven
+1. **DXMT v0.80 (`winemetal.so`, `d3d11.dll`, `winemetal.dll` — BO2, BO3, BO4, Ghosts, AW, IW, WWII):**
+   - Stock DXMT signals `frame_latency_fence_` when `MTLCommandBuffer.waitUntilCompleted()` finishes (~2 ms GPU draw end) rather than when the frame is actually presented (`[MTLDrawable addPresentedHandler:]`).
+   - With `max_latency_=3`, `maximumDrawableCount=3`, `displaySyncEnabled=NO`, and `framebufferOnly=NO`, enabling either Frame Pacing (`preferredMaxFrameRate`) or in-game VSync (`SyncInterval >= 1`) causes the CPU to outrun CoreAnimation until all 3 Metal drawables AND 3–4 `CommandQueue` chunks back up behind `[CAMetalLayer nextDrawable]` (~16 ms stall every frame). Measured `Present1 -> Glass` latency: **88.7–110.9 ms** at 60 Hz (~5.3–6.7 frames queued), and elevated queueing even on 120 Hz / 160 Hz panels.
+   - Turning Frame Pacing & VSync OFF leaves `displaySyncEnabled=NO` + `minimal-duration=0`; an integer-ms in-game 60 FPS cap beats asynchronously against 60 Hz VBlank (26% frames >20 ms, `std 21.29 ms`, `p99 84.73 ms`, dropped drawables, plus tearing).
+2. **`mtld3d` v0.15.5 (D3D9 → Metal — MW2 IW4X, MW3 IW5, BO1, WaW, CoD4, CoD1/2):**
+   - `present.maxFrameLatency` defaulted to `auto` (`3`), queuing 2–3 frames ahead (`Queued PE->glass avg=2.11, max=3`, 120 `nextDrawable` stalls/5 s at 12.34 ms median on 60 Hz).
+3. **DXVK + MoltenVK fallback (`d3d9.dll` — Steam 64-bit MW2/MW3 & `D3D9_MTLD3D=0`):**
+   - `d3d9.numBackBuffers = 3` without `d3d9.maxFrameLatency = 1`, and Steam `steam-games.sh` set integer-ms `com_maxfps` simultaneously with `d3d9.maxFrameRate`.
+4. **BO2 / Multi-Monitor Config Interactions:**
+   - BO2 first-start defaults wrote `r_vsync 1` while forcing `com_maxfps 0` even when `BO2_FRAME_PACING=0`.
+   - On scaled 5K HiDPI (`2560x1440` logical on 4K panel with `KEEP_HIDPI=2`), macOS WindowServer composites every Metal layer (`WindowServerGPU ~600/5s`), imposing a 2-VBlank (~24–31 ms at 60 Hz) physical compositor floor.
+   - `displaymode` queries `CGMainDisplayID()`, so an external 120 Hz monitor kept as secondary behind a 60 Hz primary display inherits a 60 Hz cap.
+
+### Fixes Implemented (Final — Verified in Live 60 Hz & 160 Hz Play)
+- **DXMT (`kit/patches/dxmt-low-latency-present-v0.80.patch` + rebuilt `winemetal.so`, 32/64-bit `winemetal.dll` & `d3d11.dll`, `aw-d3d11.dll`, `bo3-modtools/d3d11.dll`):**
+  - **Live 60 Hz blind A/B isolation findings (BO2 Town `zm_transit`, 500 Hz mouse-sweep + human feel):**
+    - Waiting directly on `[MTLDrawable addPresentedHandler:]` (`A2` / earlier `presentSyncMode=3`) introduced ±2.5–6 ms jitter into CPU `Present1` return intervals (`req_dt` 14–20 ms), causing visible 30 Hz camera-velocity oscillation during mouse turns.
+    - Enabling `CAMetalLayer.displaySyncEnabled = YES` (`A3`) yielded zero latency reduction while widening `req_dt` and causing right-click ADS + shoot mouse input to stick (matching `mtld3d`'s explicit `displaySyncEnabled = false`).
+    - Waiting directly on `drawable_acquired_fence_` (`B1`) dropped `s2g` to `45.1 ms` still, but passed WindowServer's 4–9 ms `nextDrawable()` wakeup jitter during mouse bursts straight into the game's frame `dt` (`sub_dt` ringing `26.2 / 7.8 / 24.6 / 12.1 ms`).
+    - `CAMetalDisplayLink` (`preferredFrameLatency=1`) was prototyped head-to-head: measured `32.11 ms`, required dedicated `NSRunLoop` ownership and forbade `nextDrawable()` — rejected.
+  - **Final architecture (`presentSyncMode=1`, `maximumDrawableCount=-1`, `displaySyncEnabled=0`, `maxFrameLatency=1`, `framebufferOnly=True`):**
+    - Exposes `CAMetalLayer.maximumDrawableCount`, `displaySyncEnabled`, `framebufferOnly`, host-layer backing cleanup for direct display eligibility, and `DXMT_LATENCY_LOG=1` presentation timing across `winemetal_unix` / thunks / `Metal.hpp`.
+    - `d3d11.maximumDrawableCount=-1` (auto) selects `2` drawables at ≤90 Hz paced (e.g. 60 Hz) and `3` drawables at >90 Hz (120/160 Hz) or uncapped.
+    - `-0.5 ms` VBlank guard on `presentDrawableAfterMinimumDuration` prevents 59.94 vs 60.00 Hz clock-beat frame drops (`0` drops).
+    - `CommandQueue::PresentBoundary()` (`presentSyncMode=1`) runs a **phase-locked steady CPU frame pacer** (hybrid `Sleep` + sub-ms spin) with heavily damped feedback on `EncodeThread`'s `nextDrawable()` wait duration (`max_nudge <= 0.25 ms/frame`, zero catch-up bursts after heavy frames, 0 ms sleep when GPU-bound). Completely immune to WindowServer `nextDrawable()` wakeup jitter while draining queue depth to ~1.8 ms.
+    - `kit/launch.sh`: `install_own_winemetal()` atomically syncs all 5 engine DXMT files on existing v0.80 engines (verified by Mach-O `LC_UUID` + SHA-256, reversible via `DXMT_LATENCY_FIX=0`); applied universally across all D3D11 games (BO2, BO3/BOIII, Ghosts, AW, IW/IW7-Mod, WWII, BO4, BO3 Mod Tools, and direct `Open Plutonium` launches).
+- **`mtld3d` (`kit/launch.sh`):** Added `present.maxFrameLatency=${MTLD3D_MAX_LATENCY:-1}`, plus `r_multiGpu 1` and `in_gpuSync 0` for IW4X under `mtld3d` (matching Steam MW2).
+- **DXVK (`kit/launch.sh`, `kit/tools/steam-games.sh`):** `d3d9.numBackBuffers = 2` + `d3d9.maxFrameLatency = 1`; avoid double-capping `com_maxfps` on both profile and CLI (`steam_args`) when `d3d9.maxFrameRate` / `present.maxFps` is active.
+- **BO2 defaults (`kit/launch.sh`):** First-start default `r_vsync 0`; only force `com_maxfps 0` when `BO2_FRAME_PACING` is enabled.
+
+### Before / After Benchmarks (M1 Pro)
+- **BO2 Zombies Town (`zm_transit`, real 3D gameplay, 60 Hz HiDPI, 500 Hz mouse sweep):**
+  - Stock-equivalent DXMT (`maxLat=3, maxDrw=3, sync=0`): `59.99 FPS`, `0` drops, `Present1->Glass` **`92.39 ms`**, `enc_wait = 43.5 ms`.
+  - Patched DXMT v3 (`presentSyncMode=1` PLL pacer, `maximumDrawableCount=-1` → 2, `displaySyncEnabled=0`, `framebufferOnly=True`): **`59.99 FPS`**, **`0/481` drops**, `iv_std = 0.00 ms`, `Present1->Glass` **`37.22 ms`** (**−55.17 ms / −59.7%**), **`0` mouse-sweep janks** (`sub_dt std = 0.46 ms`); confirmed smooth and responsive in live 60 Hz human play (`59.99 FPS`, `s2g = 36.3–38.8 ms`, `0` janks over 33 s).
+- **BO2 Zombies Town (`zm_transit`, real 3D gameplay, 160 Hz 1x):**
+  - Stock DXMT paced: `140.35 FPS`, `std 2.17 ms`, `Present1->Glass` `19.30 ms` (`p99 23.23 ms`).
+  - Patched DXMT v3 (`presentSyncMode=1`, `maximumDrawableCount=-1` → 3): **`160.00 FPS` (+14.0%)** still (`0/962` drops, `p99_iv = 6.25 ms`), **`159.38 FPS`** under 500 Hz mouse sweep (`p99_iv = 6.25 ms`, `s2g = 22.02 ms`).
+- **Fullscreen (`r_fullscreen=1`) vs Borderless (`r_fullscreen=2`) in BO2 Town (160 Hz):**
+  - Fullscreen: `151.01 FPS`, `p99_iv = 12.50 ms`, `s2g = 14.82 ms`.
+  - Borderless: `146.07 FPS` (−3.3%), `p99_iv = 18.75 ms`, `s2g = 15.08 ms`.
+- **MW2 IW4X (`mp_rust`, `mtld3d` v0.15.5, 60 Hz):**
+  - Default `maxFrameLatency=auto (3)`: `Queued PE->glass avg=2.11, max=3`, `ndWaits = 120 (med 12.34 ms)`, `std 8.81 ms`.
+  - `present.maxFrameLatency=1` + `r_multiGpu=1`: `Queued PE->glass avg=0.96, max=1`, **`ndWaits = 0`**, steady gameplay locked `16.666 ms` (`60.00 FPS`).
+- **MW2 IW4X (`mp_rust`, DXVK+MoltenVK fallback, 60 Hz):**
+  - Stock `numBackBuffers=3`: `38.64 FPS`, `std 18.19 ms`, `p99 66.91 ms`.
+  - Patched `numBackBuffers=2` + `maxFrameLatency=1`: **47.22 FPS (+22%)**, `std 13.90 ms`, `p99 54.18 ms`.
+
+## 2026-12-07 — Fast ADS + Shoot Mouse Jumps (`winemac.drv` IOHIDManager Bypass)
+- **Root Cause (proven with simultaneous 4-layer capture: `IOHIDManager` + `kCGHIDEventTap` + `kCGAnnotatedSessionEventTap` + `winemac.so` in BO2 Town):**
+  - Third-party macOS mouse/window utilities holding an active filtering `kCGSessionEventTap` on `LeftMouseDragged` / `RightMouseDragged` (e.g. `LinearMouse Extras 1.0.1` `FrontWindowSwitcher` / `extrasWindowSwitching`, `mask=0xde`) froze `kCGAnnotatedSessionEventTap` for `23.5–99.2 ms` (`54 / 2142` active 10 ms windows dead), re-stamped button releases by up to `+68 ms`, and burst-dumped queued drag deltas right after a direction reversal (`4/4` wrong-direction camera teleports, up to `600 px` and `-82 ms` out-of-order timestamps).
+  - Crucially, Apple's `GCMouse` (`GameController.framework`) was also tested live and proven to sit **downstream** of `kCGSessionEventTap` on macOS 27 (suffering the exact same 54 freezes and 4/4 wrong-direction teleports), whereas **`IOHIDManager`** (`IOKit.framework`) and `kCGHIDEventTap` had **`0.0%` freezes**.
+- **Fix:**
+  - `kit/patches/wine-winemac-mouselook-hid.patch` → `kit/payload/x86_64-unix/winemac.so` (`minos 14.0`, zero new frameworks, zero path leaks): when `CGPreflightListenEventAccess()` is already granted (zero TCC prompts otherwise), reads `IOHIDElementIsRelative` `X`/`Y` deltas directly from `IOHIDManager` on a dedicated `QOS_CLASS_USER_INTERACTIVE` thread/CFRunLoop during `mouseLook`, suppressing duplicate/stale `NSEvent` relative deltas (with automatic `250 ms` fallback for trackpads/synthetic CGEvents; opt-out `WINE_MAC_HIDMOUSE=0`).
+  - `app/Sources/Siliconium/ControllerSupport.swift`: `conflictingMouseTapApps()` queries `CGGetEventTapList` (zero permissions required) and only prompts to enable Input Monitoring when a third-party filtering `Left/RightMouseDragged` tap is actively running.
+- **Live Verified in BO2 Town (with `LinearMouse Extras` still active):** `p99 |dx|` `237 → 51 px` (−78%), out-of-order timestamps `13 → 0`, median queue age `7 → 2 ms`, `dt_med` `6.0 → 3.0 ms`, zero wrong-direction jumps confirmed live.
+
+

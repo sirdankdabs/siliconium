@@ -10,7 +10,7 @@ struct PlutoniumLauncherView: View {
     @State private var confirmRemoveAll = false
 
     private var plutoniumReady: Bool {
-        state.engineInstalled && state.prefixReady && state.plutoniumInstalled
+        state.engineInstalled && state.prefixReady && state.plutoniumSignedIn
     }
 
     var body: some View {
@@ -23,17 +23,19 @@ struct PlutoniumLauncherView: View {
                           detail: "Downloads our engine, built from open source, and adds our patches. About 330 MB.") {
                         Button("Install") { state.installEngine() }.disabled(state.progress != nil)
                     }
-                    Check(done: state.plutoniumInstalled && state.prefixReady,
-                          title: "Plutonium setup",
-                          detail: state.plutoniumInstalled
+                    Check(done: state.plutoniumSignedIn && state.prefixReady,
+                          title: state.plutoniumInstalled ? "Plutonium sign-in" : "Plutonium setup",
+                          detail: state.plutoniumSignedIn
                               ? "Signed in. Every Plutonium game uses this session."
-                              : "Downloads Plutonium and opens its window to sign in once. Siliconium closes it automatically when you are in.") {
+                              : (state.plutoniumInstalled
+                                  ? "Plutonium is installed, but signed out. Open it to sign back in — Siliconium closes it automatically when you are in."
+                                  : "Downloads Plutonium and opens its window to sign in once. Siliconium closes it automatically when you are in.")) {
                         HStack {
                             if !state.prefixReady {
                                 Button("Import…") { state.choosePrefixToImport() }
                                     .disabled(!state.engineInstalled || state.progress != nil || state.running != nil)
                             }
-                            Button("Install") { state.setupPlutonium() }
+                            Button(state.plutoniumInstalled ? "Sign in" : "Install") { state.setupPlutonium() }
                                 .disabled(!state.engineInstalled || state.progress != nil || state.running != nil)
                         }
                     }
@@ -212,7 +214,10 @@ struct PlutoniumGameRow: View {
     private var statusText: String {
         if isPlaying { return "Playing" }
         if problem != nil { return "Folder issue" }
-        if folderUsable { return plutoniumReady ? "Ready" : "Plutonium setup required" }
+        if folderUsable {
+            if plutoniumReady { return "Ready" }
+            return state.plutoniumInstalled ? "Sign in required" : "Plutonium setup required"
+        }
         return "Folder not set"
     }
 

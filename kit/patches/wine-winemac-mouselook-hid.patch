@@ -1,0 +1,339 @@
+Read raw 1000 Hz relative mouse deltas directly from IOHIDManager during
+mouseLook when macOS Input Monitoring is already granted
+(CGPreflightListenEventAccess() == true; never triggers a permission prompt
+when not granted).
+- Runs on a dedicated QOS_CLASS_USER_INTERACTIVE thread with its own CFRunLoop,
+  completely above WindowServer and third-party kCGSessionEventTap hooks
+  (e.g. LinearMouse Extras, BetterMouse, window switchers) that can freeze
+  Left/RightMouseDragged for 50-100 ms and cause wrong-direction camera jumps
+  during fast ADS + shoot.
+- Checks IOHIDElementIsRelative() so absolute tablets/pointers are ignored.
+- Suppresses duplicate/stale NSEvent relative deltas while IOHIDManager is
+  actively delivering motion, with automatic 250 ms fallback to NSEvent for
+  trackpads or synthetic CGEvents.
+- Opt-out via WINE_MAC_HIDMOUSE=0.
+Apply after wine-winemac-mouselook-input.patch.
+
+diff -ruN winemac.drv.orig/cocoa_app.h src/dlls/winemac.drv/cocoa_app.h
+--- a/dlls/winemac.drv/cocoa_app.h	2026-12-08 00:32:23
++++ b/dlls/winemac.drv/cocoa_app.h	2026-12-08 00:43:20
+@@ -19,6 +19,7 @@
+  */
+ 
+ #import <AppKit/AppKit.h>
++#include <pthread.h>
+ 
+ #include "macdrv_cocoa.h"
+ 
+@@ -88,6 +89,17 @@
+     BOOL        mouseLook;      /* mouse detached from the hidden cursor; moves sent as deltas */
+     BOOL        mouseLookPendingWarp;
+     CGFloat     mouseLookWarpDeltaX, mouseLookWarpDeltaY;
++
++    /* Direct IOHIDManager raw mouse delta path during mouseLook (active only when
++       Input Monitoring is already granted; bypasses kCGSessionEventTap stalls). */
++    pthread_mutex_t hidMouseLock;
++    pthread_t   hidMouseThread;
++    CFRunLoopRef hidMouseRunLoop;
++    BOOL        hidMouseLockInit;
++    BOOL        hidMouseThreadRunning;
++    BOOL        hidMouseActive;
++    WineWindow* hidMouseTargetWindow;
++    NSTimeInterval lastHIDMouseTime;
+ 
+     id<WineClipCursorHandler> clipCursorHandler;
+ 
+diff -ruN winemac.drv.orig/cocoa_app.m src/dlls/winemac.drv/cocoa_app.m
+--- a/dlls/winemac.drv/cocoa_app.m	2026-12-08 00:32:23
++++ b/dlls/winemac.drv/cocoa_app.m	2026-12-08 00:43:20
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include <limits.h>
++#include <IOKit/hid/IOHIDManager.h>
+ #import "cocoa_app.h"
+ #import "cocoa_cursorclipping.h"
+ #import "cocoa_event.h"
+@@ -412,6 +413,9 @@
+ 
+             windowsBeingDragged = [[NSMutableSet alloc] init];
+ 
++            if (pthread_mutex_init(&hidMouseLock, NULL) == 0)
++                hidMouseLockInit = TRUE;
++
+             if (!requests || !requestsManipQueue || !eventQueues || !eventQueuesLock ||
+                 !keyWindows || !originalDisplayModes || !latentDisplayModes)
+             {
+@@ -420,6 +424,7 @@
+             }
+ 
+             [self setupObservations];
++            [self setupHIDMouse];
+ 
+             if (use_transparent_cursor())
+             {
+@@ -437,6 +442,22 @@
+ 
+     - (void) dealloc
+     {
++        if (hidMouseLockInit)
++        {
++            CFRunLoopRef rl = NULL;
++            BOOL join = FALSE;
++            pthread_mutex_lock(&hidMouseLock);
++            hidMouseActive = FALSE;
++            [hidMouseTargetWindow release];
++            hidMouseTargetWindow = nil;
++            rl = hidMouseRunLoop;
++            join = hidMouseThreadRunning;
++            pthread_mutex_unlock(&hidMouseLock);
++            if (rl) CFRunLoopStop(rl);
++            if (join) pthread_join(hidMouseThread, NULL);
++            pthread_mutex_destroy(&hidMouseLock);
++            hidMouseLockInit = FALSE;
++        }
+         [windowsBeingDragged release];
+         [cursor release];
+         [screenFrameCGRects release];
+@@ -1539,6 +1560,131 @@
+         return keep;
+     }
+ 
++    /* WINE_MAC_HIDMOUSE=0 turns off direct IOHIDManager mouse reads during mouseLook.
++       When macOS Input Monitoring is already granted (CGPreflightListenEventAccess == true;
++       never prompts otherwise), reading relative X/Y directly from IOHIDManager on a
++       USER_INTERACTIVE thread completely bypasses WindowServer and third-party
++       kCGSessionEventTap stalls (LinearMouse, BetterMouse, etc.) during ADS + shoot. */
++    static BOOL mouselook_hidmouse_enabled(void)
++    {
++        static int enabled = -1;
++        if (enabled < 0)
++        {
++            const char *v = getenv("WINE_MAC_HIDMOUSE");
++            enabled = !(v && v[0] == '0');
++        }
++        return enabled;
++    }
++
++    static void hid_mouse_value_cb(void *ctx, IOReturn res, void *sender, IOHIDValueRef val)
++    {
++        WineApplicationController *ctrl = (WineApplicationController *)ctx;
++        IOHIDElementRef elem;
++        uint32_t page, usage;
++        CFIndex delta;
++
++        if (!ctrl || !val) return;
++        elem = IOHIDValueGetElement(val);
++        if (!elem) return;
++        page = IOHIDElementGetUsagePage(elem);
++        if (page != kHIDPage_GenericDesktop) return;
++        usage = IOHIDElementGetUsage(elem);
++        if (usage != kHIDUsage_GD_X && usage != kHIDUsage_GD_Y) return;
++        if (!IOHIDElementIsRelative(elem)) return;
++
++        delta = IOHIDValueGetIntegerValue(val);
++        if (delta == 0) return;
++
++        @autoreleasepool
++        {
++            pthread_mutex_lock(&ctrl->hidMouseLock);
++            if (!ctrl->hidMouseActive || !ctrl->hidMouseTargetWindow)
++            {
++                pthread_mutex_unlock(&ctrl->hidMouseLock);
++                return;
++            }
++
++            NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
++            ctrl->lastHIDMouseTime = now;
++
++            WineWindow *target = ctrl->hidMouseTargetWindow;
++            macdrv_event *event = macdrv_create_event(MOUSE_MOVED_RELATIVE, target);
++            event->mouse_moved.x = (usage == kHIDUsage_GD_X) ? (int)delta : 0;
++            event->mouse_moved.y = (usage == kHIDUsage_GD_Y) ? (int)delta : 0;
++            event->mouse_moved.time_ms = [ctrl ticksForEventTime:now];
++            event->mouse_moved.drag = FALSE;
++            [target.queue postEvent:event];
++            macdrv_release_event(event);
++            pthread_mutex_unlock(&ctrl->hidMouseLock);
++        }
++    }
++
++    static void *hid_mouse_thread_main(void *arg)
++    {
++        WineApplicationController *ctrl = (WineApplicationController *)arg;
++        IOHIDManagerRef mgr;
++        int page = kHIDPage_GenericDesktop, usage = kHIDUsage_GD_Mouse;
++        CFStringRef keys[2] = { CFSTR(kIOHIDDeviceUsagePageKey), CFSTR(kIOHIDDeviceUsageKey) };
++        CFNumberRef vals[2];
++        CFDictionaryRef match;
++        IOReturn ret;
++
++        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++
++        mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
++        if (!mgr) return NULL;
++
++        vals[0] = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
++        vals[1] = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
++        match = CFDictionaryCreate(kCFAllocatorDefault, (const void **)keys, (const void **)vals, 2,
++                                   &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++        CFRelease(vals[0]);
++        CFRelease(vals[1]);
++        IOHIDManagerSetDeviceMatching(mgr, match);
++        CFRelease(match);
++
++        IOHIDManagerRegisterInputValueCallback(mgr, hid_mouse_value_cb, ctrl);
++        IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
++        ret = IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone);
++        if (ret != kIOReturnSuccess)
++        {
++            IOHIDManagerUnscheduleFromRunLoop(mgr, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
++            CFRelease(mgr);
++            return NULL;
++        }
++
++        pthread_mutex_lock(&ctrl->hidMouseLock);
++        ctrl->hidMouseRunLoop = (CFRunLoopRef)CFRetain(CFRunLoopGetCurrent());
++        pthread_mutex_unlock(&ctrl->hidMouseLock);
++
++        CFRunLoopRun();
++
++        pthread_mutex_lock(&ctrl->hidMouseLock);
++        if (ctrl->hidMouseRunLoop)
++        {
++            CFRelease(ctrl->hidMouseRunLoop);
++            ctrl->hidMouseRunLoop = NULL;
++        }
++        pthread_mutex_unlock(&ctrl->hidMouseLock);
++
++        IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
++        IOHIDManagerUnscheduleFromRunLoop(mgr, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
++        CFRelease(mgr);
++        return NULL;
++    }
++
++    - (void) setupHIDMouse
++    {
++        if (!mouselook_enabled() || !mouselook_hidmouse_enabled() || !hidMouseLockInit)
++            return;
++        /* Only open IOHIDManager if Input Monitoring is ALREADY granted (zero prompt). */
++        if (!CGPreflightListenEventAccess())
++            return;
++
++        if (pthread_create(&hidMouseThread, NULL, hid_mouse_thread_main, self) == 0)
++            hidMouseThreadRunning = TRUE;
++    }
++
+     - (BOOL) mouseLookKeepsPosition
+     {
+         return mouseLook && mouselook_keeps_position();
+@@ -1550,6 +1696,14 @@
+         {
+             mouseLook = FALSE;
+             mouseLookPendingWarp = FALSE;
++            if (hidMouseLockInit)
++            {
++                pthread_mutex_lock(&hidMouseLock);
++                hidMouseActive = FALSE;
++                [hidMouseTargetWindow release];
++                hidMouseTargetWindow = nil;
++                pthread_mutex_unlock(&hidMouseLock);
++            }
+             [NSEvent setMouseCoalescingEnabled:YES];
+             CGAssociateMouseAndMouseCursorPosition(true);
+             forceNextMouseMoveAbsolute = TRUE;
+@@ -1624,6 +1778,23 @@
+                 [queue resetMouseEventPositions:pos];
+             }
+             [eventQueuesLock unlock];
++
++            if (mouseLook && hidMouseThreadRunning && hidMouseLockInit)
++            {
++                WineWindow* tw = mouseCaptureWindow ? mouseCaptureWindow :
++                                 (lastTargetWindow ? lastTargetWindow : [self frontWineWindow]);
++                if ([tw isKindOfClass:[WineWindow class]])
++                {
++                    pthread_mutex_lock(&hidMouseLock);
++                    if (hidMouseTargetWindow != tw)
++                    {
++                        [hidMouseTargetWindow release];
++                        hidMouseTargetWindow = [tw retain];
++                    }
++                    hidMouseActive = TRUE;
++                    pthread_mutex_unlock(&hidMouseLock);
++                }
++            }
+         }
+ 
+         return ret;
+@@ -1710,6 +1881,17 @@
+ 
+     - (void) windowWillOrderOut:(WineWindow*)window
+     {
++        if (hidMouseLockInit)
++        {
++            pthread_mutex_lock(&hidMouseLock);
++            if (window == hidMouseTargetWindow)
++            {
++                hidMouseActive = FALSE;
++                [hidMouseTargetWindow release];
++                hidMouseTargetWindow = nil;
++            }
++            pthread_mutex_unlock(&hidMouseLock);
++        }
+         if ([windowsBeingDragged containsObject:window])
+         {
+             [self window:window isBeingDragged:NO];
+@@ -1914,6 +2096,34 @@
+             }
+             else
+             {
++                if (mouseLook && hidMouseThreadRunning && hidMouseLockInit)
++                {
++                    NSTimeInterval hidTime;
++                    pthread_mutex_lock(&hidMouseLock);
++                    if (hidMouseTargetWindow != targetWindow)
++                    {
++                        [hidMouseTargetWindow release];
++                        hidMouseTargetWindow = [targetWindow retain];
++                    }
++                    hidMouseActive = TRUE;
++                    hidTime = lastHIDMouseTime;
++                    pthread_mutex_unlock(&hidMouseLock);
++
++                    /* Drop NSEvent relative delta when direct IOHIDManager already
++                       delivered raw motion around or after this event's timestamp
++                       (even if a third-party CGEventTap delayed NSEvent by 100+ ms). */
++                    if (hidTime > 0 &&
++                        ([anEvent timestamp] <= hidTime + 0.15 ||
++                         [[NSProcessInfo processInfo] systemUptime] - hidTime < 0.25))
++                    {
++                        mouseLookPendingWarp = FALSE;
++                        lastTargetWindow = targetWindow;
++                        if (!cursorIsCurrent)
++                            [self updateCursor:FALSE];
++                        return;
++                    }
++                }
++
+                 double scale = retina_on ? 2 : 1;
+                 double dx = [anEvent deltaX];
+                 double dy = [anEvent deltaY];
+@@ -2389,6 +2599,17 @@
+             [keyWindows removeObjectIdenticalTo:window];
+             if (window == lastTargetWindow)
+                 lastTargetWindow = nil;
++            if (hidMouseLockInit)
++            {
++                pthread_mutex_lock(&hidMouseLock);
++                if (window == hidMouseTargetWindow)
++                {
++                    hidMouseActive = FALSE;
++                    [hidMouseTargetWindow release];
++                    hidMouseTargetWindow = nil;
++                }
++                pthread_mutex_unlock(&hidMouseLock);
++            }
+             if (window == self.mouseCaptureWindow)
+                 self.mouseCaptureWindow = nil;
+             if ([window isKindOfClass:[WineWindow class]] && [(WineWindow*)window isFullscreen])

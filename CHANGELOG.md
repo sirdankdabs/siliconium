@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.4.4 — Smoother 60–160 Hz Frame Pacing, Mouse Fix, 5 New Offline Campaigns & Fixes
+
+**New**
+- **5 new games in Offline → Your Own Game Files**: added **Call of Duty (2003)**, **United Offensive (2004)**, **Call of Duty 2 (2005)**, **Advanced Warfare (2014)**, and **WWII (2017)** (10 offline campaigns total), all with Siliconium's full patches.
+- **Easier offline folder selection**: **Your Own Game Files** now only checks for the game's `.exe`, so different retail/offline folder layouts work out of the box (and CoD 1 + United Offensive auto-link if they share a folder).
+
+**Improved**
+- **Much smoother 60 Hz & 120–160 Hz gameplay**: lower input latency and steadier frame pacing across every Direct3D 11 and Direct3D 9 game (up to **~60% less input lag at 60 Hz** and smoother aiming with high-polling-rate mice).
+- **Direct HID mouse input**: eliminates camera jumps when aiming and shooting rapidly if third-party mouse/window apps are running on macOS, with an automatic in-app helper if a conflict is detected.
+- **Plutonium Online launcher**: launching directly from Plutonium's own window now gets the same fixes (Cmd+Tab, mouse, pacing, fullscreen, and audio).
+
+**Fixed**
+- **Call of Duty (2003) & United Offensive black screen on fresh installs**: now automatically fetches Microsoft's native `d3dx9_43.dll` and `d3dcompiler_43.dll` (falls back to Apple OpenGL if offline).
+- **Black Ops (Plutonium / external folders) missing gunfire audio**: now automatically fetches Microsoft's native `xaudio2_7.dll` when the game folder doesn't include a DirectX redistributable.
+- **Plutonium logout loop**: signing out of Plutonium now simply asks you to sign in again instead of marking it as missing and re-downloading it.
+- **Dual-monitor setups (Infinite Warfare & WWII)**: games now open on your chosen macOS primary display instead of forcing the built-in screen.
+
 ## 1.4.3 — Native Metal for CoD 1, UO & CoD 2, Steam Ownership & Forced IW4X Updates
 
 **New**

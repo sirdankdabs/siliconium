@@ -143,6 +143,7 @@ plain_wine="$engine/lib/wine/x86_64-unix/wine"
 wine="$plain_wine"
 plutonium="$WINEPREFIX/drive_c/users/crossover/AppData/Local/Plutonium"
 mkdir -p "$home/logs" "$home/cache"
+. "$kit/tools/dx-redist.sh"
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 # log_cap <log>: the logs every start appends to (Steam Library games, CoD4X,
@@ -290,6 +291,28 @@ case "$game:$mode" in
         /usr/bin/python3 -I "$kit/tools/plutonium-config.py" link "$pl_root/config.json" "$pl_id" "$(sil_winpath "$pl_dir")" || true
       fi
     done
+    # Apply core macOS/DXMT/mtld3d/audio environment so games started directly
+    # from Plutonium's own window also get Cmd+Tab hide, low-latency pacing,
+    # non-captured fullscreen, and native XAudio2_7 when enabled.
+    [ "${HIDE_ON_CMDTAB:-1}" != 0 ] && export SIL_HIDE_ON_DEACTIVATE=1
+    [ "${CURSOR_FIX:-1}" != 0 ] && [ "$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)" -ge 26 ] 2>/dev/null && export SIL_BO2_TRANSPARENT_CURSOR=1
+    export WINE_MAC_MOUSELOOK="${WINE_MAC_MOUSELOOK:-2}"
+    export CX_GRAPHICS_BACKEND=dxmt
+    pl_hz=$("$kit/tools/displaymode" current 2>/dev/null | awk '{print $3}')
+    pl_cap=${MAXFPS:-${pl_hz:-0}}
+    pl_dxmt="d3d11.asyncPipelineCompile=True;"
+    [[ ${pl_cap:-0} =~ ^[1-9][0-9]*$ ]] && [ "${BO2_FRAME_PACING:-1}" != 0 ] && pl_dxmt="d3d11.preferredMaxFrameRate=$pl_cap;$pl_dxmt"
+    [ "${DXMT_LATENCY_FIX:-1}" != 0 ] &&
+      pl_dxmt="${pl_dxmt}d3d11.displaySyncEnabled=${DXMT_DISPLAY_SYNC:-0};d3d11.maxFrameLatency=${DXMT_MAX_LATENCY:-1};d3d11.maximumDrawableCount=${DXMT_MAX_DRAWABLES:--1};d3d11.presentSyncMode=${DXMT_PRESENT_SYNC:-1};d3d11.framebufferOnly=True;"
+    export DXMT_CONFIG="$pl_dxmt"
+    if { [ "${BO1_XAUDIO:-1}" != 0 ] || [ "${BO2_XAUDIO:-1}" != 0 ]; } &&
+       sil_dx_ensure xaudio2_7 "${BO1_DIR:-}" "${BO2_DIR:-${OWN_BO2_DIR:-}}"; then
+      cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" ||
+        cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll"
+      "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-bootstrapper-win32.exe\DllOverrides' /v xaudio2_7 /d native /f > /dev/null 2>&1 || true
+    fi
+    "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-launcher-win32.exe\Direct3D' /v renderer /d gl /f > /dev/null 2>&1 || true
+    "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-bootstrapper-win32.exe\Mac Driver' /v CaptureDisplaysForFullscreen /d n /f > /dev/null 2>&1 || true
     cd "$pl_bin" || exit 1
     exec "$wine" "$pl_bin/plutonium-launcher-win32.exe" > "$home/logs/plutonium-online.log" 2>&1 ;;
   waw:online|waw:zombies|waw:campaign|waw:mp) dir=${WAW_DIR:-} t=t4 ;;
@@ -357,11 +380,16 @@ case "$game:$mode" in
     . "$kit/tools/steam-games.sh"
     s_id=${mode%-*} s_part=${mode#*-}
     case "$s_id:$s_part" in
-      cod4:sp|cod4:mp) dir=${OWN_COD4_DIR:-} ;;
-      mw2:sp|mw2:mp)   dir=${OWN_MW2_DIR:-} ;;
-      mw3:sp|mw3:mp)   dir=${OWN_MW3_DIR:-} ;;
-      bo2:sp|bo2:mp|bo2:zm) dir=${OWN_BO2_DIR:-} ;;
-      ghosts:sp)       dir=${OWN_GHOSTS_DIR:-${IW6_DIR:-}} ;;
+      cod1:sp|cod1:mp)         dir=${OWN_COD1_DIR:-} ;;
+      uo:sp|uo:mp)             dir=${OWN_UO_DIR:-} ;;
+      cod2:sp|cod2:mp)         dir=${OWN_COD2_DIR:-} ;;
+      cod4:sp|cod4:mp)         dir=${OWN_COD4_DIR:-} ;;
+      mw2:sp|mw2:mp)           dir=${OWN_MW2_DIR:-} ;;
+      mw3:sp|mw3:mp)           dir=${OWN_MW3_DIR:-} ;;
+      bo2:sp|bo2:mp|bo2:zm)    dir=${OWN_BO2_DIR:-} ;;
+      ghosts:sp)               dir=${OWN_GHOSTS_DIR:-${IW6_DIR:-}} ;;
+      aw:sp|aw:mp)             dir=${OWN_AW_DIR:-} ;;
+      wwii:sp|wwii:mp|wwii:zm) dir=${OWN_WWII_DIR:-} ;;
       *) die "unknown offline game: $mode" ;;
     esac
     steam_title "$s_id" "$s_part" || die "unknown offline game: $mode"
@@ -369,6 +397,9 @@ case "$game:$mode" in
       die "Choose your $s_name folder in Your Own Game Files first"
     if [ ! -f "$dir/$s_exe" ]; then
       own_match=$(find "$dir" -maxdepth 1 -iname "$s_exe" -print -quit 2>/dev/null || true)
+      if [ -z "$own_match" ] && [ "$s_id:$s_part" = cod2:sp ]; then
+        own_match=$(find "$dir" -maxdepth 1 -iname "CoD2SP.exe" -print -quit 2>/dev/null || true)
+      fi
       [ -n "$own_match" ] && s_exe=${own_match##*/}
     fi
     [ -f "$dir/$s_exe" ] ||
@@ -384,7 +415,7 @@ case "$game:$mode" in
     bnet_title "$mode" || die "unknown Battle.net game: $mode"
     dir=$(bnet_gamedir "$b_id") t=bnet
     [ -n "$dir" ] || die "$b_name is not installed in Battle.net yet: press Install in the Battle.net section, then Play" ;;
-  *) die "usage: launch.sh waw|bo1|bo2|iw5 online|zombies|campaign|mp [name], launch.sh iw4 play|launcher, launch.sh iw6 play, launch.sh boiii play|launcher, launch.sh steam <game>-<sp|mp|zm>, launch.sh own <cod4|mw2|mw3|bo2|ghosts>-<sp|mp|zm>, launch.sh cod4x play, launch.sh iw7mod play, launch.sh battlenet <game>, or launch.sh stop" ;;
+  *) die "usage: launch.sh waw|bo1|bo2|iw5 online|zombies|campaign|mp [name], launch.sh iw4 play|launcher, launch.sh iw6 play, launch.sh boiii play|launcher, launch.sh steam <game>-<sp|mp|zm>, launch.sh own <cod1|uo|cod2|cod4|mw2|mw3|bo2|ghosts|aw|wwii>-<sp|mp|zm>, launch.sh cod4x play, launch.sh iw7mod play, launch.sh battlenet <game>, or launch.sh stop" ;;
 esac
 # (a client's copy was made above: Steam's files leave it after this start)
 [ -n "${sil_copy_dir:-}" ] && trap copy_release EXIT
@@ -467,6 +498,11 @@ if [ -f "$home/cache/.sil-prewarmed" ] && [ "$mode" != online ] &&
     for m in ntdll.so winebus.so winecoreaudio.so winemac.so; do
       [ ! -f "$kit/payload/x86_64-unix/$m" ] || cmp -s "$engine/lib/wine/x86_64-unix/$m" "$kit/payload/x86_64-unix/$m" || { mods_match=0; break; }
     done
+    if [ "$mods_match" = 1 ] && [ "${WINEMETAL_FIX:-1}" != 0 ] && [ "${DXMT_LATENCY_FIX:-1}" != 0 ]; then
+      for rel in x86_64-unix/winemetal.so x86_64-windows/winemetal.dll x86_64-windows/d3d11.dll i386-windows/winemetal.dll i386-windows/d3d11.dll; do
+        [ ! -f "$kit/payload/dxmt/$rel" ] || cmp -s "$engine/lib/wine/$rel" "$kit/payload/dxmt/$rel" || { mods_match=0; break; }
+      done
+    fi
     [ ! -f "$kit/payload/lib64/libMoltenVK.dylib" ] || [ ! -f "$engine/lib64/libMoltenVK.real.dylib" ] ||
       cmp -s "$engine/lib64/libMoltenVK.dylib" "$kit/payload/lib64/libMoltenVK.dylib" || mods_match=0
     if [ "$mods_match" = 1 ]; then
@@ -584,27 +620,42 @@ install_own_engine_module winecoreaudio.so \
   fb6c9d52aefb1180e4c716c52f873929f91e6e0290a6955f23fe69cf7ab85c8d \
   ac720fac925251b1d22065cca7c7f7c73e16d4610edc4ec6c393e3d16f7f4744 ||
   printf '%s\n' 'Warning: could not install the audio driver update.' >&2
-# Unified DXMT winemetal.so (v0.80 + patches/dxmt-airconv-ts-workloads-v0.80.patch):
-# eliminates the duplicate 32 MB AW/IW translator and persistent aw-engine clone.
-# Verifies v0.80 ABI via winemetal.dll and checks Mach-O LC_UUID (survives
-# codesign -fs - across macOS versions, zero Xcode CLT dependency).
-# WINEMETAL_FIX=0 restores .sil-original if present.
+# Unified DXMT v0.80 (patches/dxmt-airconv-ts-workloads-v0.80.patch +
+# patches/dxmt-low-latency-present-v0.80.patch): atomically updates winemetal.so
+# and the 32/64-bit winemetal.dll + d3d11.dll pair on existing Siliconium v0.80
+# engines. Checks winemetal.so Mach-O LC_UUID (survives ad-hoc codesign) and
+# winemetal.dll SHA-256. WINEMETAL_FIX=0 or DXMT_LATENCY_FIX=0 restores
+# .sil-original backups when present.
 install_own_winemetal() {
-  local driver="$engine/lib/wine/x86_64-unix/winemetal.so"
-  local patched="$kit/payload/dxmt/x86_64-unix/winemetal.so"
-  local want_dll="$kit/payload/dxmt/x86_64-windows/winemetal.dll"
-  local have_dll="$engine/lib/wine/x86_64-windows/winemetal.dll"
-  local have_uuid staged
-  [ -f "$patched" ] && [ -f "$driver" ] && [ -f "$want_dll" ] && cmp -s "$have_dll" "$want_dll" || return 0
-  if [ "${WINEMETAL_FIX:-1}" = 0 ]; then
-    if [ -f "$driver.sil-original" ] && ! cmp -s "$driver" "$driver.sil-original"; then
-      staged=$(mktemp "$driver.XXXXXX") || return 1
-      cp -p "$driver.sil-original" "$staged" && mv -f "$staged" "$driver" || { rm -f "$staged"; return 1; }
-    fi
+  local so_drv="$engine/lib/wine/x86_64-unix/winemetal.so"
+  local so_new="$kit/payload/dxmt/x86_64-unix/winemetal.so"
+  local dll64="$engine/lib/wine/x86_64-windows/winemetal.dll"
+  local rel drv src have_uuid dll_sha staged
+  local files=(
+    x86_64-unix/winemetal.so
+    x86_64-windows/winemetal.dll
+    x86_64-windows/d3d11.dll
+    i386-windows/winemetal.dll
+    i386-windows/d3d11.dll
+  )
+  [ -f "$so_new" ] && [ -f "$so_drv" ] && [ -f "$dll64" ] || return 0
+  if [ "${WINEMETAL_FIX:-1}" = 0 ] || [ "${DXMT_LATENCY_FIX:-1}" = 0 ]; then
+    for rel in "${files[@]}"; do
+      drv="$engine/lib/wine/$rel"
+      if [ -f "$drv.sil-original" ] && ! cmp -s "$drv" "$drv.sil-original"; then
+        staged=$(mktemp "$drv.XXXXXX") || return 1
+        cp -p "$drv.sil-original" "$staged" && mv -f "$staged" "$drv" || { rm -f "$staged"; return 1; }
+      fi
+    done
     return 0
   fi
-  cmp -s "$driver" "$patched" && return 0
-  have_uuid=$(/usr/bin/python3 -I - "$driver" <<'PY' 2>/dev/null
+  local all_match=1
+  for rel in "${files[@]}"; do
+    [ -f "$kit/payload/dxmt/$rel" ] && [ -f "$engine/lib/wine/$rel" ] || return 0
+    cmp -s "$engine/lib/wine/$rel" "$kit/payload/dxmt/$rel" || all_match=0
+  done
+  [ "$all_match" = 1 ] && return 0
+  have_uuid=$(/usr/bin/python3 -I - "$so_drv" <<'PY' 2>/dev/null
 import struct, sys
 try:
     b = open(sys.argv[1], "rb").read(8192)
@@ -622,17 +673,27 @@ except Exception:
 PY
   )
   case "$have_uuid" in
-    dcb7ddb5ac5937bfbd4005a8f8c416b6|97b23dea742633d680d5b929673bd44a) ;;
+    dcb7ddb5ac5937bfbd4005a8f8c416b6|97b23dea742633d680d5b929673bd44a|6aadcfdf34d0392a894df4c0b2972826) ;;
     *) return 0 ;;
   esac
-  staged=$(mktemp "$driver.XXXXXX") || return 1
-  if ! cp -p "$patched" "$staged" ||
-     { ! codesign -v "$staged" 2>/dev/null && ! codesign -fs - "$staged" 2>/dev/null; } ||
-     { [ ! -e "$driver.sil-original" ] && ! ln "$driver" "$driver.sil-original"; } ||
-     ! mv -f "$staged" "$driver"; then
-    rm -f "$staged"
-    return 1
-  fi
+  dll_sha=$(shasum -a 256 < "$dll64" 2>/dev/null) || return 1
+  case "${dll_sha%% *}" in
+    514245d533c750599614311a792c45ed600aef52948571d98c0fc70fd3df16e0|3903396d4107935e758535395937de30f04eaf4d1334babfc46a07c34783af81) ;;
+    *) return 0 ;;
+  esac
+  for rel in "${files[@]}"; do
+    drv="$engine/lib/wine/$rel"
+    src="$kit/payload/dxmt/$rel"
+    cmp -s "$drv" "$src" && continue
+    staged=$(mktemp "$drv.XXXXXX") || return 1
+    if ! cp -p "$src" "$staged" ||
+       { [ "$rel" = x86_64-unix/winemetal.so ] && ! codesign -v "$staged" 2>/dev/null && ! codesign -fs - "$staged" 2>/dev/null; } ||
+       { [ ! -e "$drv.sil-original" ] && ! ln "$drv" "$drv.sil-original"; } ||
+       ! mv -f "$staged" "$drv"; then
+      rm -f "$staged"
+      return 1
+    fi
+  done
 }
 install_own_winemetal ||
   printf '%s\n' 'Warning: could not install the unified DXMT translator update.' >&2
@@ -710,7 +771,8 @@ install_own_engine_module winemac.so \
   4e621b5de62d1f4e9f26d3c6219693298ec4edb23f3a693ab793232bb2106137 \
   96033465f2e08f71281d46e7a97b44545a05b182290e3992c47945c17b8a09b7 \
   c730b0cefc86a1654bea4c42a18a537a18dbf134b904d4536c2cdab5078e427e \
-  23f4edc1dd8364a7a20c63a51a3c361a9404ab8d846ef6536bfb073057200ae9 ||
+  23f4edc1dd8364a7a20c63a51a3c361a9404ab8d846ef6536bfb073057200ae9 \
+  a366206465593aa556e7545e06318385afd1f97d35085e877f599bb5a6a40cfa ||
   printf '%s\n' 'Warning: could not install the Mac window driver update (mouse, cursor, Cmd-Tab).' >&2
 # (exported here for the games started from this script, Ghosts included; the
 # prefix's copy for programs that a launcher starts is set further down)
@@ -747,7 +809,7 @@ stop_displaymode() {
 # with the one in its binary hardware profile, and a different r_fullscreen
 # in the .cfg only applied once the game restarted its renderer, so it
 # switched modes while it ran (2026-11-24).
-fullscreen_cfg() { [ "$t" = t6 ] && return 0; [ "${CAPTURE_DISPLAY:-1}" != 0 ] && [ -f "$1" ] && sed -i '' 's/^seta r_fullscreen "2"/seta r_fullscreen "1"/' "$1"; return 0; }
+fullscreen_cfg() { [ "$t" = t6 ] && return 0; [ "${CAPTURE_DISPLAY:-0}" != 0 ] && [ -f "$1" ] && sed -i '' 's/^seta r_fullscreen "2"/seta r_fullscreen "1"/' "$1"; return 0; }
 # bo2_hw_screen <players folder> <cfg|-> <chp>...: Black Ops II starts with the
 # resolution in its binary hardware profile, not the .cfg's r_mode (that one
 # only applies when the game restarts its renderer): after the Mac's
@@ -903,6 +965,11 @@ desktop_rate=0
 case "$t:${s_kind:-}" in iw6:*|steam:iw6) desktop_rate=1 ;; esac
 # Single displaymode call replaces separate current + plan invocations.
 read -r dw dh hz _ _ plan_hz plan_kind < <(SIL_KEEP_UNSCALED=$(keep_hidpi) "$kit/tools/displaymode" plan-full 2>/dev/null || true)
+SIL_MAIN_MONITOR=
+if [ "$t" = steam ] && { [ "${s_kind:-}" = iw7 ] || [ "${s_kind:-}" = s2 ]; }; then
+  SIL_MAIN_MONITOR=$("$kit/tools/displaymode" name 2>/dev/null || true)
+fi
+export SIL_MAIN_MONITOR
 if [ "$desktop_rate" = 0 ] && on DISPLAY_MODE && [ -n "${dw:-}" ] && [ -n "${dh:-}" ]; then
   [[ ${plan_hz:-} =~ ^[1-9][0-9]*$ ]] && hz=$plan_hz
   printf 'Siliconium: display %sx%s, %s Hz while the game runs (%s)\n' "$dw" "$dh" "${hz:-?}" "${plan_kind:-?}" >&2
@@ -1281,6 +1348,18 @@ dxmt_config() {
   if [ "$cap" != 0 ] && on "${settings}_FRAME_PACING"; then
     config="d3d11.preferredMaxFrameRate=$cap;$config"
   fi
+  # Low-latency presentation & phase-locked CPU frame pacing
+  # (patches/dxmt-low-latency-present-v0.80.patch):
+  # - displaySyncEnabled=0 avoids macOS WindowServer/input contention with mouse look
+  #   while presentDrawableAfterMinimumDuration (-0.5 ms VBlank guard) stays tear-free.
+  # - maximumDrawableCount=-1 (auto): 2 drawables at <=90 Hz paced, 3 at >90 Hz / uncapped.
+  # - presentSyncMode=1: phase-locked steady CPU frame pacer with damped feedback on
+  #   nextDrawable() wait (cuts 60 Hz Present->Glass from ~92 ms to ~37 ms with 0 drops
+  #   and 0 mouse-sweep jitter, while holding 160.00 FPS flat at 160 Hz 1x).
+  # DXMT_LATENCY_FIX=0 restores stock DXMT.
+  if [ "${DXMT_LATENCY_FIX:-1}" != 0 ]; then
+    config="${config}d3d11.displaySyncEnabled=${DXMT_DISPLAY_SYNC:-0};d3d11.maxFrameLatency=${DXMT_MAX_LATENCY:-1};d3d11.maximumDrawableCount=${DXMT_MAX_DRAWABLES:--1};d3d11.presentSyncMode=${DXMT_PRESENT_SYNC:-1};d3d11.framebufferOnly=True;"
+  fi
   # Optional DXMT spatial upscale factor (opt-in only via DXMT_UPSCALE_FACTOR,
   # e.g. 1.3334 when running a game at 1080p on a 1440p monitor; DXMT upscales
   # the swapchain UP from the game's resolution, unlike mtld3d's render.scale).
@@ -1569,7 +1648,7 @@ if [ "$t" = iw5 ] || [ "$t" = iw4 ] || [ "$t" = steam ]; then
   mkdir -p "$dxvk_config_dir" || die "Could not create the $game graphics cache directory."
   dxvk_config="$dxvk_config_dir/dxvk.conf"
   {
-    printf '%s\n' 'd3d9.numBackBuffers = 3' "dxvk.numCompilerThreads = $dxvk_threads" "dxvk.numAsyncThreads = $dxvk_threads"
+    printf '%s\n' 'd3d9.numBackBuffers = 2' 'd3d9.maxFrameLatency = 1' "dxvk.numCompilerThreads = $dxvk_threads" "dxvk.numAsyncThreads = $dxvk_threads"
     if [ "$maxfps" != 0 ]; then printf 'd3d9.maxFrameRate = %s\n' "$maxfps"; fi
   } > "$dxvk_config" || die "Could not write the $game graphics configuration."
   set_env DXVK_CONFIG_FILE "Z:${dxvk_config//\//\\}"
@@ -1643,7 +1722,7 @@ fi
 if [ "$mtld3d_active" = 1 ]; then
   mtld3d_logs="$home/logs/mtld3d"
   mkdir -p "$mtld3d_logs" 2>/dev/null || true
-  mtld3d_cfg="log.dir=\"Z:${mtld3d_logs//\//\\}\";present.maxFps=$maxfps;color.hdr.enable=false;query.eventImmediate=true"
+  mtld3d_cfg="log.dir=\"Z:${mtld3d_logs//\//\\}\";present.maxFps=$maxfps;present.maxFrameLatency=${MTLD3D_MAX_LATENCY:-1};color.hdr.enable=false;query.eventImmediate=true"
   # WaW and BO1 (Treyarch T4/T5 engine) poll occlusion queries with
   # D3DGETDATA_FLUSH (sun flares, spotlights, fire); answering immediately avoids
   # mid-frame Metal command-buffer flushes and periodic sawtooth frame spikes.
@@ -1721,6 +1800,14 @@ fi
 # Advanced/dev callers can still set DXMT_UPSCALE_FACTOR explicitly.
 bo3_win_w=${dw:-} bo3_win_h=${dh:-} bo3_metalfx_active=0
 export SIL_BO3_WIN_W="$bo3_win_w" SIL_BO3_WIN_H="$bo3_win_h" SIL_BO3_METALFX="$bo3_metalfx_active"
+if [ "${s_client:-}" = own ]; then
+  # In "Your Own Game Files", Settings exposes shared DXMT toggles (BO2_ASYNC /
+  # BO2_FRAME_PACING): let Ghosts, AW and WWII inherit them when no per-title
+  # override is set in settings.conf.
+  : "${IW6_ASYNC:=${BO2_ASYNC:-1}}" "${IW6_FRAME_PACING:=${BO2_FRAME_PACING:-1}}"
+  : "${AW_ASYNC:=${BO2_ASYNC:-1}}"  "${AW_FRAME_PACING:=${BO2_FRAME_PACING:-1}}"
+  : "${WW2_ASYNC:=${BO2_ASYNC:-1}}" "${WW2_FRAME_PACING:=${BO2_FRAME_PACING:-1}}"
+fi
 set_env DXMT_CONFIG "$(dxmt_config BO2 "$maxfps")"
 if [ "$t" = steam ] && [ "$s_kind" = iw6 ]; then
   steam_ids=; on IW6_GPU_ID && steam_ids="dxgi.customVendorId=1002;dxgi.customDeviceId=67df;"
@@ -2214,22 +2301,13 @@ if [ "$t" = steam ]; then
   esac
   if [ -n "$xa_dll" ]; then
     xa_lc=$(printf '%s' "$xa_dll" | tr '[:upper:]' '[:lower:]')
-    xa="$WINEPREFIX/$xa_lc.native.dll"
-    xa_more=()   # Black Ops / Black Ops II: the same Jun2010 cab from the other one or Plutonium's folders
-    case "$xa_on" in BO1_XAUDIO|BO2_XAUDIO)
-      xa_more=(${BO1_DIR:+"$BO1_DIR/redist/DirectX/$xa_cab"} ${BO2_DIR:+"$BO2_DIR/redist/DirectX/$xa_cab"}
-               "$WINEPREFIX/drive_c/Program Files (x86)/Steam/steamapps/common/Call of Duty Black Ops/redist/DirectX/$xa_cab"
-               "$WINEPREFIX/drive_c/Program Files (x86)/Steam/steamapps/common/Call of Duty Black Ops II/redist/DirectX/$xa_cab") ;;
-    esac
-    for cab in "$dir/redist/DirectX/$xa_cab" "$dir/DirectX/$xa_cab" ${xa_more[@]+"${xa_more[@]}"}; do   # Steam's WaW: DirectX/
-      [ ! -f "$xa" ] && [ -f "$cab" ] || continue
-      tmp=$(mktemp -d)
-      bsdtar -xf "$cab" -C "$tmp" "$xa_dll.dll" 2>/dev/null && cp "$tmp/$xa_dll.dll" "$xa"
-      rm -rf "$tmp"
-    done
-    if on "$xa_on" && [ -f "$xa" ]; then
-      cmp -s "$xa" "$WINEPREFIX/drive_c/windows/syswow64/$xa_lc.dll" || cp "$xa" "$WINEPREFIX/drive_c/windows/syswow64/$xa_lc.dll"
+    if on "$xa_on" && sil_dx_ensure "$xa_lc" "$dir"; then
+      cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/$xa_lc.dll" ||
+        cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/$xa_lc.dll"
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v "$xa_lc" /d native /f
+    elif on "$xa_on"; then
+      printf '%s\n' "Warning: $xa_dll.dll could not be obtained (offline and no local DirectX redist found); audio may be missing." >> "$log"
+      reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v "$xa_lc" /f
     else
       reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v "$xa_lc" /f
     fi
@@ -2313,11 +2391,43 @@ if [ "$t" = steam ]; then
   # United Offensive (UO_GLDIRECT): the same engine in the same folder, its own
   # two executables (CoDUOSP.exe / CoDUOMP.exe) get the same override
   if [ "$s_id" = cod1 ] || [ "$s_id" = uo ]; then
+    gld_ready=0
     if steam_gldirect && [ -f "$kit/payload/steam/cod1-gl/opengl32.dll" ]; then
+      # GLDirect 5 imports d3dx9_43.dll and compiles fx_2_0 HLSL effects via
+      # d3dcompiler_43.dll. Wine 8.16's builtin d3dcompiler_43 (vkd3d) cannot
+      # compile fx_2_0 effects, leaving fresh prefixes (without a newer DirectX
+      # June 2010 game installed) at a 100% black screen while audio/input work.
+      # Ensure Microsoft's verified native DLLs before activating GLDirect.
+      gld_d3dx9= gld_d3dc=
+      if sil_dx_ensure d3dx9_43 "$dir"; then gld_d3dx9=$SIL_DX_DLL; fi
+      if sil_dx_ensure d3dcompiler_43 "$dir"; then gld_d3dc=$SIL_DX_DLL; fi
+      if [ -n "$gld_d3dx9" ] && [ -n "$gld_d3dc" ]; then
+        cmp -s "$gld_d3dx9" "$WINEPREFIX/drive_c/windows/syswow64/d3dx9_43.dll" ||
+          cp "$gld_d3dx9" "$WINEPREFIX/drive_c/windows/syswow64/d3dx9_43.dll"
+        cmp -s "$gld_d3dc" "$WINEPREFIX/drive_c/windows/syswow64/d3dcompiler_43.dll" ||
+          cp "$gld_d3dc" "$WINEPREFIX/drive_c/windows/syswow64/d3dcompiler_43.dll"
+        gld_ready=1
+      else
+        printf '%s\n' "Warning: native d3dx9_43.dll / d3dcompiler_43.dll unavailable (offline); falling back to Apple OpenGL so $s_name does not render black." >> "$log"
+        mtld3d_active=0
+        mtld3d_engine=
+      fi
+    fi
+    if [ "$gld_ready" = 1 ]; then
       for f in opengl32.dll gldirect.ini; do
-        cmp -s "$kit/payload/steam/cod1-gl/$f" "$dir/$f" || cp "$kit/payload/steam/cod1-gl/$f" "$dir/$f"
+        [ -f "$dir/$f" ] && [ ! -w "$dir/$f" ] && chmod u+w "$dir/$f" 2>/dev/null || true
+        if ! cmp -s "$kit/payload/steam/cod1-gl/$f" "$dir/$f"; then
+          if ! cp -f "$kit/payload/steam/cod1-gl/$f" "$dir/$f" 2>/dev/null; then
+            printf '%s\n' "Warning: could not write $f to $dir; falling back to Apple OpenGL." >> "$log"
+            gld_ready=0; mtld3d_active=0; mtld3d_engine=; break
+          fi
+        fi
       done
+    fi
+    if [ "$gld_ready" = 1 ]; then
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v opengl32 /d native /f
+      reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3dx9_43 /d native /f
+      reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3dcompiler_43 /d native /f
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v renderer /d no3d /f
       # GLDirect builds a Direct3D effect (HLSL) per OpenGL state it meets;
       # compiled once, each is kept in the game's cache (fx_2_0 binaries,
@@ -2343,6 +2453,8 @@ if [ "$t" = steam ]; then
         [ -f "$dir/$f" ] && [ -f "$kit/payload/steam/cod1-gl/$f" ] && cmp -s "$kit/payload/steam/cod1-gl/$f" "$dir/$f" && rm -f "$dir/$f"
       done
       reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v opengl32 /f
+      reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3dx9_43 /f
+      reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3dcompiler_43 /f
       reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v renderer /f
     fi
   fi
@@ -2489,17 +2601,21 @@ if [ "$t" = steam ]; then
              elif [ "$s_id" = cod1 ]; then
                # Call of Duty: the same keys, its own commands (X also holds F11)
                pad_ads="keys q3"
-               for c in "$dir/Main/config.cfg" "$dir/Main/config_mp.cfg"; do steam_pad_binds "$c"; done
+               cod1_main=$(steam_subdir "$dir" Main)
+               for c in "$cod1_main/config.cfg" "$cod1_main/config_mp.cfg"; do steam_pad_binds "$c"; done
              elif [ "$s_id" = uo ]; then
                # United Offensive: as Call of Duty, its settings in uo/
                pad_ads="keys q3"
-               for c in "$dir/uo/uoconfig.cfg" "$dir/uo/uoconfig_mp.cfg"; do steam_pad_binds "$c"; done
+               uo_dir=$(steam_subdir "$dir" uo)
+               for c in "$uo_dir/uoconfig.cfg" "$uo_dir/uoconfig_mp.cfg"; do steam_pad_binds "$c"; done
              elif [ "$s_id" = cod2 ]; then
                # Call of Duty 2: as Call of Duty; its settings are in the
                # profiles it makes on the first start (main/players)
                pad_ads="keys q3"
+               cod2_main=$(steam_subdir "$dir" main)
+               cod2_players=$(steam_subdir "$cod2_main" players)
                while IFS= read -r c; do steam_pad_binds "$c"; done \
-                 < <(find "$dir/main/players" -maxdepth 3 -name 'config*.cfg' 2>/dev/null)
+                 < <(find "$cod2_players" -maxdepth 3 -name 'config*.cfg' 2>/dev/null)
              fi
              env -u WINELOADER "$plain_wine" "$kit/payload/steam/pad-mapper.exe" 21600 $pad_ads > /dev/null 2>&1 &
            fi ;;
@@ -2538,9 +2654,9 @@ if [ "$t" = steam ]; then
       if [ ! -f "$mtld3d_target" ]; then
         mtld3d_seeds=()
         case "$s_id" in
-          cod1) mtld3d_seeds=("$home/cache/steam-cod1/sp-mtld3d_shaders.bin" "$home/cache/steam-cod1/mp-mtld3d_shaders.bin" "$home/cache/steam-uo/sp-mtld3d_shaders.bin" "$home/cache/steam-uo/mp-mtld3d_shaders.bin") ;;
-          uo)   mtld3d_seeds=("$home/cache/steam-uo/sp-mtld3d_shaders.bin" "$home/cache/steam-uo/mp-mtld3d_shaders.bin" "$home/cache/steam-cod1/sp-mtld3d_shaders.bin" "$home/cache/steam-cod1/mp-mtld3d_shaders.bin") ;;
-          cod2) mtld3d_seeds=("$home/cache/steam-cod2/sp-mtld3d_shaders.bin" "$home/cache/steam-cod2/mp-mtld3d_shaders.bin") ;;
+          cod1) mtld3d_seeds=("$home/cache/steam-cod1/sp-mtld3d_shaders.bin" "$home/cache/steam-cod1/mp-mtld3d_shaders.bin" "$home/cache/own-cod1/sp-mtld3d_shaders.bin" "$home/cache/steam-uo/sp-mtld3d_shaders.bin" "$home/cache/steam-uo/mp-mtld3d_shaders.bin" "$home/cache/own-uo/sp-mtld3d_shaders.bin") ;;
+          uo)   mtld3d_seeds=("$home/cache/steam-uo/sp-mtld3d_shaders.bin" "$home/cache/steam-uo/mp-mtld3d_shaders.bin" "$home/cache/own-uo/sp-mtld3d_shaders.bin" "$home/cache/steam-cod1/sp-mtld3d_shaders.bin" "$home/cache/steam-cod1/mp-mtld3d_shaders.bin" "$home/cache/own-cod1/sp-mtld3d_shaders.bin") ;;
+          cod2) mtld3d_seeds=("$home/cache/steam-cod2/sp-mtld3d_shaders.bin" "$home/cache/steam-cod2/mp-mtld3d_shaders.bin" "$home/cache/own-cod2/sp-mtld3d_shaders.bin") ;;
           cod4) mtld3d_seeds=("$home/cache/steam-cod4/sp-mtld3d_shaders.bin" "$home/cache/steam-cod4/mp-mtld3d_shaders.bin" "$home/cache/steam-cod4/cod4x-mtld3d_shaders.bin" "$home/cache/own-cod4/sp-mtld3d_shaders.bin") ;;
           waw)  mtld3d_seeds=("$home/cache/t4/mtld3d_shaders.bin" "$home/cache/steam-waw/sp-mtld3d_shaders.bin" "$home/cache/steam-waw/mp-mtld3d_shaders.bin") ;;
           bo1)  mtld3d_seeds=("$home/cache/bo1/mtld3d_shaders.bin" "$home/cache/bo1-mp/mtld3d_shaders.bin" "$home/cache/steam-bo1/sp-mtld3d_shaders.bin" "$home/cache/steam-bo1/mp-mtld3d_shaders.bin") ;;
@@ -3115,7 +3231,7 @@ defaults_once() {   # defaults_once <cfg> <marker> name value ...
 common_cvars() {
   local cfg=$1 tmp fs_fix=0 msaa_fix=0 raw_in=0 c_aim=0 intro_val=0 do_startup=1
   [ -f "$cfg" ] || : > "$cfg"
-  [ "$t" != t6 ] && [ "${CAPTURE_DISPLAY:-1}" != 0 ] && fs_fix=1
+  [ "$t" != t6 ] && [ "${CAPTURE_DISPLAY:-0}" != 0 ] && fs_fix=1
   on MSAA_FIX && msaa_fix=1
   [ "${RAW_INPUT:-1}" = 1 ] && raw_in=1
   [ "${CONSOLE_AIM:-1}" != 0 ] && c_aim=1
@@ -3322,26 +3438,21 @@ if [ "$t" = t5 ]; then
   done
   gamecfg="$players/config.cfg"; [ "$mode" = mp ] && gamecfg="$players/config_mp.cfg"
   # DXVK reads dxvk.conf from the working directory
-  dxvk="d3d9.numBackBuffers = 3"$'\n'"dxvk.numCompilerThreads = $dxvk_threads"$'\n'"dxvk.numAsyncThreads = $dxvk_threads"$'\n'
+  dxvk="d3d9.numBackBuffers = 2"$'\n'"d3d9.maxFrameLatency = 1"$'\n'"dxvk.numCompilerThreads = $dxvk_threads"$'\n'"dxvk.numAsyncThreads = $dxvk_threads"$'\n'
   [ "$maxfps" != 0 ] && dxvk+="d3d9.maxFrameRate = $maxfps"$'\n'
   for d in "$dir" "$plutonium" "$plutonium/bin"; do [ -d "$d" ] && printf '%s' "$dxvk" > "$d/dxvk.conf"; done
-  # XAudio2 2.7 from BO1's redist: Wine's leaves BO1's gunfire silent. A BO1
-  # folder copied without its redist: the same cab from Black Ops II's folder
-  # or from Black Ops / Black Ops II in Siliconium's Steam Library (as for BO2)
-  xa="$WINEPREFIX/xaudio2_7.native.dll"
-  steam_common="$home/prefix-steam/drive_c/Program Files (x86)/Steam/steamapps/common"
-  xa_cabs=("$dir" ${BO2_DIR:+"$BO2_DIR"} "$steam_common/Call of Duty Black Ops" "$steam_common/Call of Duty Black Ops II")
-  for cab in "${xa_cabs[@]/%//redist/DirectX/Jun2010_XAudio_x86.cab}"; do
-    [ ! -f "$xa" ] && [ -f "$cab" ] || continue
-    tmp=$(mktemp -d)
-    bsdtar -xf "$cab" -C "$tmp" XAudio2_7.dll 2>/dev/null && cp "$tmp/XAudio2_7.dll" "$xa"
-    rm -rf "$tmp"
-  done
+  # XAudio2 2.7: Wine's builtin leaves BO1's gunfire silent. Search local
+  # folders/prefixes first, then fetch Microsoft's official Jun2010 redist once
+  # so standalone / "Own game file source" installs without redist/ work too.
   if ! on BO1_XAUDIO; then
     reg delete "$bootstrapper\\DllOverrides" /v xaudio2_7 /f
-  elif [ -f "$xa" ]; then
-    cmp -s "$xa" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" || cp "$xa" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll"
+  elif sil_dx_ensure xaudio2_7 "$dir"; then
+    cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" ||
+      cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll"
     reg add "$bootstrapper\\DllOverrides" /v xaudio2_7 /d native /f
+  else
+    printf '%s\n' "Warning: XAudio2_7.dll could not be obtained (offline and no local DirectX redist found); Black Ops gunfire audio may be silent." >&2
+    reg delete "$bootstrapper\\DllOverrides" /v xaudio2_7 /f
   fi
 elif [ "$t" = t4 ]; then
   # World at War: Direct3D 9 like Black Ops, so the same DXVK setup (background
@@ -3392,24 +3503,17 @@ elif [ "$t" = t4 ]; then
     if on WAW_WARM; then set_or_add "$f" r_shaderWarming 1; else set_or_add "$f" r_shaderWarming 0; fi
   done
   gamecfg="$players/profiles/\$\$\$/config.cfg"; [ "$mode" = mp ] && gamecfg="$players/profiles/\$\$\$/config_mp.cfg"
-  dxvk="d3d9.numBackBuffers = 3"$'\n'"dxvk.numCompilerThreads = $dxvk_threads"$'\n'"dxvk.numAsyncThreads = $dxvk_threads"$'\n'
+  dxvk="d3d9.numBackBuffers = 2"$'\n'"d3d9.maxFrameLatency = 1"$'\n'"dxvk.numCompilerThreads = $dxvk_threads"$'\n'"dxvk.numAsyncThreads = $dxvk_threads"$'\n'
   [ "$maxfps" != 0 ] && dxvk+="d3d9.maxFrameRate = $maxfps"$'\n'
   for d in "$dir" "$plutonium" "$plutonium/bin"; do [ -d "$d" ] && printf '%s' "$dxvk" > "$d/dxvk.conf"; done
   # World at War's audio is XAudio2 2.0, and Wine's builtin xaudio2_0 (FAudio)
   # leaves the game's streamed music/2D sounds silent here (the round-change
-  # music, the power-up jingles, the Mystery Box). WaW ships its own native
-  # XAudio2_0 in its redist, exactly as BO1 ships XAudio2_7 (see the t5 block);
-  # use it for T4 only, since the bootstrapper key is shared with the others.
-  xa0="$WINEPREFIX/xaudio2_0.native.dll"
-  if on WAW_XAUDIO && [ ! -f "$xa0" ] && [ -f "$dir/redist/DirectX/Mar2008_XAudio_x86.cab" ]; then
-    tmp=$(mktemp -d)
-    bsdtar -xf "$dir/redist/DirectX/Mar2008_XAudio_x86.cab" -C "$tmp" XAudio2_0.dll 2>/dev/null &&
-      cp "$tmp/XAudio2_0.dll" "$xa0"
-    rm -rf "$tmp"
-  fi
-  if on WAW_XAUDIO && [ -f "$xa0" ]; then
-    cmp -s "$xa0" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_0.dll" ||
-      cp "$xa0" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_0.dll"
+  # music, the power-up jingles, the Mystery Box). Use Microsoft's verified
+  # native XAudio2_0 (from local redist or one-time official DirectX Jun2010
+  # download) for T4 only, since the bootstrapper key is shared with the others.
+  if on WAW_XAUDIO && sil_dx_ensure xaudio2_0 "$dir"; then
+    cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_0.dll" ||
+      cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_0.dll"
     reg add "$bootstrapper\\DllOverrides" /v xaudio2_0 /d native /f
   else
     reg delete "$bootstrapper\\DllOverrides" /v xaudio2_0 /f
@@ -3446,9 +3550,9 @@ elif [ "$t" = iw5 ]; then
   # decodes on one CPU thread under Rosetta (85-95 % busy, GPU idle) and only
   # reached ~27 of its 30 FPS, so the movie skipped frames.
   if on SKIP_INTRO; then set_or_add "$cfg" intro 0; else set_or_add "$cfg" intro 1; fi
-  # Real fullscreen: a borderless window becomes real fullscreen (no display
-  # capture: see the Wine settings). A windowed mode the player picked is left alone.
-  on CAPTURE_DISPLAY && sed -i '' -E 's/^seta r_displayMode "windowed \(no border\)"/seta r_displayMode "fullscreen"/' "$cfg"
+  # Real fullscreen when CAPTURE_DISPLAY is explicitly enabled; default (0) keeps
+  # borderless/windowed modes chosen by the player in-game.
+  [ "${CAPTURE_DISPLAY:-0}" != 0 ] && sed -i '' -E 's/^seta r_displayMode "windowed \(no border\)"/seta r_displayMode "fullscreen"/' "$cfg"
   # Let DXVK's d3d9.maxFrameRate handle sub-ms frame pacing cleanly without
   # fighting the engine's integer-ms com_maxfps (matching BO1, WaW, IW4X, BO2).
   if [ "$maxfps" != 0 ]; then set_or_add "$cfg" com_maxfps 0
@@ -3482,6 +3586,11 @@ elif [ "$t" = iw4 ]; then
   set_or_add "$cfg" com_maxfps 0
   # Avoid Vulkan FIFO + DXVK maxFrameRate double-throttling (IW4_VSYNC=1 keeps VSync).
   if [ "$maxfps" != 0 ] && [ "${IW4_VSYNC:-0}" != 1 ]; then set_or_add "$cfg" r_vsync 0; fi
+  # Allow CPU/GPU frame overlap without engine sync stalls under mtld3d (matches Steam MW2).
+  if [ "$mtld3d_active" = 1 ]; then
+    set_or_add "$cfg" r_multiGpu 1
+    set_or_add "$cfg" in_gpuSync 0
+  fi
   # IW4X's "Set Optimal Settings?" question waits for a click before the game
   # window opens (it sat hidden behind other windows, so MW2 looked frozen)
   # and would rewrite the settings above: mark the detection as done.
@@ -3513,31 +3622,23 @@ else
   if on BO2_MOUSE_LAG_FIX; then mouse_lag_fix=1; fi
   for c in plutonium_zm.cfg plutonium_mp.cfg; do
     defaults_once "$players/$c" "$players/.sil-defaults-$c" r_fullscreen 1 r_mode "${desktop:-1920x1080}" \
-      r_vsync 1 r_monitor 0 r_picmip_manual 0 r_texFilterAnisoMax 16 r_aaSamples 1
+      r_vsync 0 r_monitor 0 r_picmip_manual 0 r_texFilterAnisoMax 16 r_aaSamples 1
     common_cvars "$players/$c"
     set_or_add "$players/$c" fix_mouse_lag "$mouse_lag_fix"
-    set_or_add "$players/$c" com_maxfps 0
+    if [ "$maxfps" != 0 ] && on BO2_FRAME_PACING; then
+      set_or_add "$players/$c" com_maxfps 0
+    fi
   done
   bo2_hw_screen "$players" "$players/plutonium_zm.cfg" "$players/hardware_zm.chp"
   bo2_hw_screen "$players" "$players/plutonium_mp.cfg" "$players/hardware_mp.chp"
   gamecfg="$players/plutonium_zm.cfg"; [ "$mode" = mp ] && gamecfg="$players/plutonium_mp.cfg"
   # Black Ops II creates XAudio2 2.7 like Black Ops (the same COM class), and
   # Wine's builtin left its gunfire and most weapon sounds silent on some Macs
-  # (GitHub issue #2; not on every Mac). BO2's redist carries the same Microsoft XAudio2_7 as Black Ops'
-  # (see the t5 block): use it for T6 only, the bootstrapper key is shared.
-  # A BO2 folder copied without its redist: the same cab from Black Ops' folder
-  # or from Black Ops / Black Ops II in Siliconium's Steam Library.
-  xa="$WINEPREFIX/xaudio2_7.native.dll"
-  steam_common="$home/prefix-steam/drive_c/Program Files (x86)/Steam/steamapps/common"
-  xa_cabs=("$dir" ${BO1_DIR:+"$BO1_DIR"} "$steam_common/Call of Duty Black Ops II" "$steam_common/Call of Duty Black Ops")
-  for cab in "${xa_cabs[@]/%//redist/DirectX/Jun2010_XAudio_x86.cab}"; do
-    on BO2_XAUDIO && [ ! -f "$xa" ] && [ -f "$cab" ] || continue
-    tmp=$(mktemp -d)
-    bsdtar -xf "$cab" -C "$tmp" XAudio2_7.dll 2>/dev/null && cp "$tmp/XAudio2_7.dll" "$xa"
-    rm -rf "$tmp"
-  done
-  if on BO2_XAUDIO && [ -f "$xa" ]; then
-    cmp -s "$xa" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" || cp "$xa" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll"
+  # (GitHub issue #2). Use Microsoft's verified native XAudio2_7 (from local
+  # redist or one-time official DirectX Jun2010 download).
+  if on BO2_XAUDIO && sil_dx_ensure xaudio2_7 "$dir"; then
+    cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" ||
+      cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll"
     reg add "$bootstrapper\\DllOverrides" /v xaudio2_7 /d native /f
   else
     reg delete "$bootstrapper\\DllOverrides" /v xaudio2_7 /f

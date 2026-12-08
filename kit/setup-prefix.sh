@@ -33,9 +33,13 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [ -x "$wine" ] || die "install the engine first"
 mkdir -p "$home/logs"
 
-plutonium_ready() {
+plutonium_binaries_installed() {
   [ -f "$plutonium/bin/plutonium-launcher-win32.exe" ] &&
-    [ -f "$plutonium/bin/plutonium-bootstrapper-win32.exe" ] &&
+    [ -f "$plutonium/bin/plutonium-bootstrapper-win32.exe" ]
+}
+
+plutonium_ready() {
+  plutonium_binaries_installed &&
     /usr/bin/python3 -I "$kit/tools/plutonium-config.py" signed-in "$cfg"
 }
 
@@ -67,9 +71,47 @@ fetch_plutonium() {
   mv -f "$tmp" "$out"
 }
 
+signin_plutonium() {
+  init_prefix
+  plutonium_binaries_installed || die "Plutonium is not installed yet"
+  # Keep the launcher on OpenGL (launch.sh sets this too) and reuse the existing
+  # installed Plutonium binaries without re-downloading plutonium.exe.
+  "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-launcher-win32.exe\Direct3D' /v renderer /d gl /f > /dev/null 2>&1 || true
+  step "Plutonium is already installed — opening it to sign in (Siliconium closes it automatically when you are in)"
+  (cd "$plutonium/bin" && exec "$wine" "$plutonium/bin/plutonium-launcher-win32.exe") > "$home/logs/plutonium-signin.log" 2>&1 &
+  local launcher=$! token= quiet= i
+  for i in $(seq 1 300); do
+    if plutonium_ready; then token=1; break; fi
+    if pgrep -f 'plutonium-(launcher|bootstrapper)-win32\.exe' >/dev/null 2>&1; then
+      quiet=0
+    else
+      quiet=$((quiet + 1))
+      [ "$quiet" -ge 5 ] && break
+    fi
+    sleep 1
+  done
+  if [ -n "$token" ]; then
+    step "Signed in to Plutonium; closing it"
+    sleep 1   # let the launcher flush config.json
+  fi
+  "$WINESERVER" -k 2>/dev/null
+  "$WINESERVER" -w 2>/dev/null
+  wait "$launcher" 2>/dev/null || true
+  plutonium_ready ||
+    die "You did not finish signing in to Plutonium. Press Sign in again and log in to your account; Siliconium closes it automatically when you are in."
+  step "Signed in to Plutonium"
+}
+
 install_plutonium() {
   local game=${1:-}
   init_prefix
+  # If Plutonium's binaries are already installed in the prefix (e.g. the user
+  # logged out of Plutonium and restarted), never wipe or re-download plutonium.exe:
+  # open the installed launcher directly so they can sign back in.
+  if plutonium_binaries_installed && [ "${FORCE_REINSTALL:-0}" != 1 ]; then
+    signin_plutonium
+    return $?
+  fi
   # Run the installer from a copy in Siliconium's own folder: Plutonium's
   # installer is a .NET program, and .NET cannot open a file below a folder
   # whose name Windows does not allow (a trailing space, as in "CoD ", or a
@@ -189,7 +231,10 @@ import)
 plutonium)
   install_plutonium "${2:-}"
   ;;
+sign-in)
+  signin_plutonium
+  ;;
 *)
-  die "usage: setup-prefix.sh init | init-iw6 | setup <game> <folder> [installer folder] | import <prefix>"
+  die "usage: setup-prefix.sh init | init-iw6 | setup <game> <folder> [installer folder] | import <prefix> | plutonium | sign-in"
   ;;
 esac

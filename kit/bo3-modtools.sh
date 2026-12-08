@@ -169,6 +169,8 @@ start)
   fi
   dxmt="d3d11.asyncPipelineCompile=True;"
   case "${hz:-}" in [1-9][0-9]*) dxmt="d3d11.preferredMaxFrameRate=$hz;$dxmt" ;; esac
+  [ "${DXMT_LATENCY_FIX:-1}" != 0 ] &&
+    dxmt="${dxmt}d3d11.displaySyncEnabled=${DXMT_DISPLAY_SYNC:-0};d3d11.maxFrameLatency=${DXMT_MAX_LATENCY:-1};d3d11.maximumDrawableCount=${DXMT_MAX_DRAWABLES:--1};d3d11.presentSyncMode=${DXMT_PRESENT_SYNC:-1};d3d11.framebufferOnly=True;"
   # The tools' database of assets (gdtdb/gdt.db, the player's own file) keeps
   # the path each source file had: when the workspace's Windows path changes,
   # every asset showed up twice ("Duplicate ... asset"). It is rebuilt then

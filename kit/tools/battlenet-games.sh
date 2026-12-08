@@ -122,6 +122,8 @@ bnet_engine_prepare() {
     "$engine/lib/wine/x86_64-unix/winecoreaudio.so" \
     "$engine/lib/wine/x86_64-unix/winebus.so" \
     "$engine/lib/wine/x86_64-unix/winemetal.so" \
+    "$engine/lib/wine/x86_64-windows/winemetal.dll" \
+    "$engine/lib/wine/x86_64-windows/d3d11.dll" \
     "$kit/payload/battlenet/ntdll.so" \
     "$kit/payload/battlenet/win32u.so" 2>/dev/null | tr '\n' ';')
   if [ -x "$bnet_engine/lib/wine/x86_64-unix/wine" ] && [ -f "$stamp" ] &&
