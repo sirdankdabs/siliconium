@@ -1,0 +1,758 @@
+diff --git a/src/core/api/fixed_attrib.mm b/src/core/api/fixed_attrib.mm
+index efb5d3a..8a3de2c 100644
+--- a/src/core/api/fixed_attrib.mm
++++ b/src/core/api/fixed_attrib.mm
+@@ -248,6 +248,7 @@ void PopAttrib(Context& ctx) {
+     restore(frame.mask, frame.state, ctx.state);
+     trackColorMaterial(ctx);  // a restored material or colour: tracked parameters follow the current colour
+     ++ctx.state.fixed.version;
++    ++ctx.state.fixed.alphaVersion;
+     ctx.markDirty(kDirtyAll);
+ }
+ 
+diff --git a/src/core/api/fixed_state.mm b/src/core/api/fixed_state.mm
+index eb416d2..8e34106 100644
+--- a/src/core/api/fixed_state.mm
++++ b/src/core/api/fixed_state.mm
+@@ -143,7 +143,7 @@ void MatrixMode(Context& ctx, GLenum mode) {
+     if (mode != GL_MODELVIEW && mode != GL_PROJECTION && mode != GL_TEXTURE && mode != GL_COLOR && !programMatrix)
+         return ctx.setError(GL_INVALID_ENUM);
+     if (mode == GL_TEXTURE && ctx.state.activeTexture >= FixedState::kTextureUnits) return ctx.setError(GL_INVALID_OPERATION);
+-    fixedState(ctx).matrixMode = mode;
++    ctx.state.fixed.matrixMode = mode;
+ }
+ 
+ void LoadIdentity(Context& ctx) { load(ctx, Mat4()); }
+@@ -296,8 +296,12 @@ int lightParamCount(GLenum pname) {
+ }
+ 
+ bool getLight(Context& ctx, GLenum light, GLenum pname, float* out) {
+-    FixedState::Light* l = lightOrError(ctx, light);
+-    if (!l) return false;
++    if (!compatOnly(ctx)) return false;
++    if (light < GL_LIGHT0 || light >= GL_LIGHT0 + FixedState::kLights) {
++        ctx.setError(GL_INVALID_ENUM);
++        return false;
++    }
++    const FixedState::Light* l = &ctx.state.fixed.lights[light - GL_LIGHT0];
+     switch (pname) {
+     case GL_AMBIENT: std::copy(l->ambient, l->ambient + 4, out); return true;
+     case GL_DIFFUSE: std::copy(l->diffuse, l->diffuse + 4, out); return true;
+@@ -356,9 +360,12 @@ void GetLightiv(Context& ctx, GLenum light, GLenum pname, GLint* params) {
+ 
+ void setLightModel(Context& ctx, GLenum pname, const float* v) {
+     if (!compatOnly(ctx)) return;
+-    FixedState& f = fixedState(ctx);
++    FixedState& f = ctx.state.fixed;
+     switch (pname) {
+-    case GL_LIGHT_MODEL_AMBIENT: std::copy(v, v + 4, f.lightModelAmbient); return;
++    case GL_LIGHT_MODEL_AMBIENT:
++        std::copy(v, v + 4, f.lightModelAmbient);
++        ++f.version;
++        return;
+     case GL_LIGHT_MODEL_LOCAL_VIEWER: f.lightModelLocalViewer = v[0] != 0; return;
+     case GL_LIGHT_MODEL_TWO_SIDE: f.lightModelTwoSide = v[0] != 0; return;
+     case GL_LIGHT_MODEL_COLOR_CONTROL:
+@@ -462,7 +469,7 @@ void ColorMaterial(Context& ctx, GLenum face, GLenum mode) {
+         (mode != GL_EMISSION && mode != GL_AMBIENT && mode != GL_DIFFUSE && mode != GL_SPECULAR &&
+          mode != GL_AMBIENT_AND_DIFFUSE))
+         return ctx.setError(GL_INVALID_ENUM);
+-    FixedState& f = fixedState(ctx);
++    FixedState& f = ctx.state.fixed;
+     f.colorMaterialFace = face;
+     f.colorMaterialMode = mode;
+     trackColorMaterial(ctx);
+@@ -495,7 +502,7 @@ void trackColorMaterial(Context& ctx) {
+ void ShadeModel(Context& ctx, GLenum mode) {
+     if (!compatOnly(ctx)) return;
+     if (mode != GL_FLAT && mode != GL_SMOOTH) return ctx.setError(GL_INVALID_ENUM);
+-    fixedState(ctx).shadeModel = mode;
++    ctx.state.fixed.shadeModel = mode;
+ }
+ 
+ // ------------------------------------------------- texture environment
+@@ -508,7 +515,7 @@ void ShadeModel(Context& ctx, GLenum mode) {
+         ctx.setError(GL_INVALID_OPERATION);
+         return nullptr;
+     }
+-    return &fixedState(ctx).texEnv[ctx.state.activeTexture];
++    return &ctx.state.fixed.texEnv[ctx.state.activeTexture];
+ }
+ 
+ bool validCombine(GLenum mode, bool rgb) {
+@@ -544,6 +551,7 @@ void setTexEnv(Context& ctx, GLenum target, GLenum pname, const float* v, bool f
+         return;
+     case GL_TEXTURE_ENV_COLOR:
+         for (int i = 0; i < 4; ++i) e->color[i] = fromInt ? v[i] : std::clamp(v[i], 0.0f, 1.0f);
++        ++ctx.state.fixed.version;
+         return;
+     case GL_COMBINE_RGB:
+         if (!validCombine(value, true)) return ctx.setError(GL_INVALID_ENUM);
+@@ -642,7 +650,7 @@ void setTexGen(Context& ctx, GLenum coord, GLenum pname, const double* v) {
+     if (!compatOnly(ctx)) return;
+     if (coord < GL_S || coord > GL_Q) return ctx.setError(GL_INVALID_ENUM);
+     if (ctx.state.activeTexture >= FixedState::kTextureUnits) return ctx.setError(GL_INVALID_OPERATION);
+-    FixedState& f = fixedState(ctx);
++    FixedState& f = ctx.state.fixed;
+     FixedState::TexGen& g = f.texGen[ctx.state.activeTexture];
+     const int c = static_cast<int>(coord - GL_S);
+     switch (pname) {
+@@ -657,6 +665,7 @@ void setTexGen(Context& ctx, GLenum coord, GLenum pname, const double* v) {
+     }
+     case GL_OBJECT_PLANE:
+         for (int i = 0; i < 4; ++i) g.objectPlane[c][i] = static_cast<float>(v[i]);
++        ++f.version;
+         return;
+     case GL_EYE_PLANE: {
+         // p' = p * inverse(modelview) (GL 3.3 compatibility section 2.12.4).
+@@ -666,6 +675,7 @@ void setTexGen(Context& ctx, GLenum coord, GLenum pname, const double* v) {
+             for (int k = 0; k < 4; ++k) sum += v[k] * inv.m[col * 4 + k];
+             g.eyePlane[c][col] = static_cast<float>(sum);
+         }
++        ++f.version;
+         return;
+     }
+     default: ctx.setError(GL_INVALID_ENUM);
+@@ -723,7 +733,7 @@ void GetTexGeniv(Context& ctx, GLenum coord, GLenum pname, GLint* params) {
+ 
+ void setFog(Context& ctx, GLenum pname, const float* v) {
+     if (!compatOnly(ctx)) return;
+-    FixedState& f = fixedState(ctx);
++    FixedState& f = ctx.state.fixed;
+     switch (pname) {
+     case GL_FOG_MODE: {
+         const GLenum mode = static_cast<GLenum>(v[0]);
+@@ -734,10 +744,14 @@ void setFog(Context& ctx, GLenum pname, const float* v) {
+     case GL_FOG_DENSITY:
+         if (v[0] < 0) return ctx.setError(GL_INVALID_VALUE);
+         f.fogDensity = v[0];
++        ++f.version;
++        return;
++    case GL_FOG_START: f.fogStart = v[0]; ++f.version; return;
++    case GL_FOG_END: f.fogEnd = v[0]; ++f.version; return;
++    case GL_FOG_COLOR:
++        for (int i = 0; i < 4; ++i) f.fogColor[i] = std::clamp(v[i], 0.0f, 1.0f);
++        ++f.version;
+         return;
+-    case GL_FOG_START: f.fogStart = v[0]; return;
+-    case GL_FOG_END: f.fogEnd = v[0]; return;
+-    case GL_FOG_COLOR: for (int i = 0; i < 4; ++i) f.fogColor[i] = std::clamp(v[i], 0.0f, 1.0f); return;
+     case GL_FOG_COORD_SRC: {
+         const GLenum src = static_cast<GLenum>(v[0]);
+         if (src != GL_FOG_COORD && src != GL_FRAGMENT_DEPTH) return ctx.setError(GL_INVALID_ENUM);
+@@ -772,9 +786,13 @@ void Fogi(Context& ctx, GLenum pname, GLint param) {
+ void AlphaFunc(Context& ctx, GLenum func, GLfloat ref) {
+     if (!compatOnly(ctx)) return;
+     if (func < GL_NEVER || func > GL_ALWAYS) return ctx.setError(GL_INVALID_ENUM);
+-    FixedState& f = fixedState(ctx);
+-    f.alphaFunc = func;
+-    f.alphaRef = std::clamp(ref, 0.0f, 1.0f);
++    FixedState& f = ctx.state.fixed;
++    const float clamped = std::clamp(ref, 0.0f, 1.0f);
++    if (f.alphaFunc != func || f.alphaRef != clamped) {
++        f.alphaFunc = func;
++        f.alphaRef = clamped;
++        ++f.alphaVersion;
++    }
+ }
+ 
+ void ClipPlane(Context& ctx, GLenum plane, const GLdouble* equation) {
+@@ -797,7 +815,7 @@ void GetClipPlane(Context& ctx, GLenum plane, GLdouble* equation) {
+ 
+ void LineStipple(Context& ctx, GLint factor, GLushort pattern) {
+     if (!compatOnly(ctx)) return;
+-    FixedState& f = fixedState(ctx);
++    FixedState& f = ctx.state.fixed;
+     f.lineStippleFactor = std::clamp(factor, 1, 256);
+     f.lineStipplePattern = pattern;
+ }
+@@ -862,7 +880,6 @@ bool setFixedCapability(Context& ctx, GLenum cap, bool on) {
+         if (unit >= FixedState::kTextureUnits) return ctx.setError(GL_INVALID_OPERATION);
+         f.textureEnables[unit] = on ? (f.textureEnables[unit] | bit) : (f.textureEnables[unit] & ~bit);
+     };
+-    ++f.version;
+     switch (cap) {
+     case GL_LIGHTING: f.lighting = on; return true;
+     case GL_COLOR_MATERIAL:
+@@ -872,7 +889,12 @@ bool setFixedCapability(Context& ctx, GLenum cap, bool on) {
+     case GL_NORMALIZE: f.normalize = on; return true;
+     case GL_RESCALE_NORMAL: f.rescaleNormal = on; return true;
+     case GL_FOG: f.fog = on; return true;
+-    case GL_ALPHA_TEST: f.alphaTest = on; return true;
++    case GL_ALPHA_TEST:
++        if (f.alphaTest != on) {
++            f.alphaTest = on;
++            ++f.alphaVersion;
++        }
++        return true;
+     case GL_COLOR_SUM: f.colorSum = on; return true;
+     case GL_POINT_SPRITE: f.pointSprite = on; return true;
+     case GL_POINT_SMOOTH: f.pointSmooth = on; return true;
+diff --git a/src/core/api/texture.mm b/src/core/api/texture.mm
+index f5cf5ca..a773e31 100644
+--- a/src/core/api/texture.mm
++++ b/src/core/api/texture.mm
+@@ -12,6 +12,7 @@
+ #include <vector>
+ 
+ #include "core/context.h"
++#include "core/surface.h"
+ #include "core/draw.h"
+ #include "core/format/bc_transcode.h"
+ #include "core/format/bptc_decode.h"
+@@ -1758,6 +1759,8 @@ void TexSubImage1D(Context& ctx, GLenum target, GLint level, GLint xoffset, GLsi
+ 
+ void TexSubImage2D(Context& ctx, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+                    GLsizei height, GLenum format, GLenum type, const void* pixels) {
++    if (width >= 256 && height >= 256)
++        g_silCineFrame.store(g_silFrameNo.load(std::memory_order_relaxed), std::memory_order_relaxed);
+     texSubImage(ctx, 2, target, level, xoffset, yoffset, 0, width, height, 1, format, type, pixels);
+ }
+ 
+diff --git a/src/core/compat/fixed_function.mm b/src/core/compat/fixed_function.mm
+index 84e152f..23d0e62 100644
+--- a/src/core/compat/fixed_function.mm
++++ b/src/core/compat/fixed_function.mm
+@@ -88,10 +88,14 @@ bool packMatrices(const FixedState& f, Context::FixedFunctionBlockCache& cache)
+     std::vector<uint8_t>& d = cache.data;
+     const bool same = cache.matricesValid;
+     bool changed = false;
+-    if (!same || std::memcmp(mv.m, cache.modelview.m, kMat4) || std::memcmp(proj.m, cache.projection.m, kMat4)) {
++    const bool mvChanged = !same || std::memcmp(mv.m, cache.modelview.m, kMat4) != 0;
++    const bool projChanged = !same || std::memcmp(proj.m, cache.projection.m, kMat4) != 0;
++    if (mvChanged || projChanged) {
+         changed = true;
+         const Mat4 mvp = proj * mv;
+-        const Mat4 mvInv = mv.inverse(), projInv = proj.inverse(), mvpInv = mvp.inverse();
++        const Mat4 mvInv = mvChanged ? mv.inverse() : cache.modelviewInverse;
++        const Mat4 projInv = projChanged ? proj.inverse() : cache.projectionInverse;
++        const Mat4 mvpInv = mvp.inverse();
+         putMat4(d, kMV, mv);
+         putMat4(d, kP, proj);
+         putMat4(d, kMVP, mvp);
+@@ -112,6 +116,7 @@ bool packMatrices(const FixedState& f, Context::FixedFunctionBlockCache& cache)
+         cache.modelview = mv;
+         cache.projection = proj;
+         cache.modelviewInverse = mvInv;
++        cache.projectionInverse = projInv;
+     }
+     for (int u = 0; u < FixedState::kTextureUnits; ++u) {
+         const Mat4& tex = f.texture[static_cast<size_t>(u)].back();
+@@ -136,7 +141,7 @@ float normalScale(const Mat4& mvInv) {
+ }
+ 
+ // The block from gl_NormalScale on, into `out`.
+-void packTail(const ContextState& st, const Mat4& mvInv, std::vector<uint8_t>& out) {
++void packTail(const ContextState& st, const Mat4& mvInv, std::vector<uint8_t>& out, size_t& alphaOffset) {
+     const FixedState& f = st.fixed;
+     Std140 b(out);
+     b.scalar(normalScale(mvInv));
+@@ -215,6 +220,8 @@ void packTail(const ContextState& st, const Mat4& mvInv, std::vector<uint8_t>& o
+     b.scalar(f.fogEnd != f.fogStart ? 1.0f / (f.fogEnd - f.fogStart) : 0.0f);
+     b.endStruct();
+     // wmgl_AlphaTest: function code (GL_NEVER..GL_ALWAYS -> 1..8, 0 = disabled) and reference.
++    b.align(16);
++    alphaOffset = out.size();
+     b.vec4(f.alphaTest ? static_cast<float>(f.alphaFunc - GL_NEVER + 1) : 0.0f, f.alphaRef, 0, 0);
+     // wmgl_LineParams: half the line width and half the viewport size (window pixels per NDC unit).
+     b.vec4(std::clamp(st.lineWidth, 1.0f, kMaxLineWidth) * 0.5f, std::max(1.0f, st.viewports[0][2]) * 0.5f,
+@@ -358,6 +365,10 @@ uint8_t materialCode(GLenum mode) {
+ Texture* unitTexture(Context& ctx, int unit, uint8_t& target) {
+     const FixedState& f = ctx.state.fixed;
+     const uint8_t enables = f.textureEnables[static_cast<size_t>(unit)];
++    if (!enables) {
++        target = kTargetNone;
++        return nullptr;
++    }
+     struct Choice { uint8_t bit; int index; uint8_t code; };
+     const Choice order[] = {{FixedState::kTexCube, kTexCubeMap, kTargetCube}, {FixedState::kTex3D, kTex3D, kTarget3D},
+                             {FixedState::kTexRect, kTexRectangle, kTargetRect}, {FixedState::kTex2D, kTex2D, kTarget2D},
+@@ -748,7 +759,7 @@ bool needsNormal(const Key& k) {
+         const bool first = cache.data.size() < kTailOffset;
+         if (first) cache.data.assign(kTailOffset, 0);
+         bool changed = packMatrices(st.fixed, cache) || first || !cache.generation;
+-        packTail(st, cache.modelviewInverse, cache.tail);
++        packTail(st, cache.modelviewInverse, cache.tail, cache.alphaOffset);
+         if (cache.data.size() != kTailOffset + cache.tail.size() ||
+             std::memcmp(cache.data.data() + kTailOffset, cache.tail.data(), cache.tail.size())) {
+             cache.data.resize(kTailOffset + cache.tail.size());
+@@ -757,19 +768,36 @@ bool needsNormal(const Key& k) {
+         }
+         cache.version = st.fixed.version;
+         cache.matrixVersion = st.fixed.matrixVersion;
++        cache.alphaVersion = st.fixed.alphaVersion;
+         cache.pointSize = st.pointSize;
+         cache.fade = st.pointFadeThresholdSize;
+         cache.lineWidth = st.lineWidth;
+         std::copy(st.viewports[0], st.viewports[0] + 4, cache.viewport);
+         if (changed) cache.generation = ++generations;
+-    } else if (cache.matrixVersion != st.fixed.matrixVersion) {
+-        // Only matrices changed: their section and gl_NormalScale.
+-        if (packMatrices(st.fixed, cache)) {
+-            const float scale = normalScale(cache.modelviewInverse);
+-            std::memcpy(cache.data.data() + kTailOffset, &scale, sizeof(scale));
+-            cache.generation = ++generations;
++    } else if (cache.matrixVersion != st.fixed.matrixVersion || cache.alphaVersion != st.fixed.alphaVersion) {
++        bool changed = false;
++        if (cache.matrixVersion != st.fixed.matrixVersion) {
++            // Only matrices changed: their section and gl_NormalScale.
++            if (packMatrices(st.fixed, cache)) {
++                const float scale = normalScale(cache.modelviewInverse);
++                std::memcpy(cache.data.data() + kTailOffset, &scale, sizeof(scale));
++                changed = true;
++            }
++            cache.matrixVersion = st.fixed.matrixVersion;
+         }
+-        cache.matrixVersion = st.fixed.matrixVersion;
++        if (cache.alphaVersion != st.fixed.alphaVersion) {
++            // Only alpha test changed: patch wmgl_AlphaTest in place.
++            const float alpha[4] = {
++                st.fixed.alphaTest ? static_cast<float>(st.fixed.alphaFunc - GL_NEVER + 1) : 0.0f,
++                st.fixed.alphaRef, 0.0f, 0.0f};
++            uint8_t* dst = cache.data.data() + kTailOffset + cache.alphaOffset;
++            if (std::memcmp(dst, alpha, sizeof(alpha)) != 0) {
++                std::memcpy(dst, alpha, sizeof(alpha));
++                changed = true;
++            }
++            cache.alphaVersion = st.fixed.alphaVersion;
++        }
++        if (changed) cache.generation = ++generations;
+     }
+     generation = cache.generation;
+     return cache.data;
+@@ -880,22 +908,42 @@ bool fixedFunctionWritesPointSize(Context& ctx) {
+ 
+ Program* fixedFunctionProgram(Context& ctx, GLenum mode) {
+     const Key key = buildKey(ctx, mode);
++    static_assert(sizeof(Key) <= sizeof(Context::FixedFunctionProgramCache::Entry::key), "Key fits in cache");
++    auto& fast = ctx.fixedFunctionProgramCache;
++    for (int i = 0; i < Context::FixedFunctionProgramCache::kEntries; ++i) {
++        auto& e = fast.entries[i];
++        if (e.keySize == sizeof(Key) && std::memcmp(e.key, &key, sizeof(Key)) == 0) {
++            if (i > 0) std::swap(fast.entries[0], e);
++            return fast.entries[0].program;
++        }
++    }
+     const std::string bytes = key.bytes();
+     auto& cache = ctx.share().fixedFunctionPrograms;
+     auto it = cache.find(bytes);
+-    if (it != cache.end()) return it->second.get();
+-    const std::string vs = vertexSource(key), fs = fragmentSource(key);
+-    std::string log;
+-    RefPtr<Program> program = linkInternalProgram(vs, fs, "ff_tex", log);
+-    if (!program) {
+-        WMGL_ERR(Shader, "fixed-function program failed to link:\n%s\n--- vertex\n%s--- fragment\n%s", log.c_str(),
+-                 vs.c_str(),
+-                 fs.c_str());
++    Program* raw = nullptr;
++    if (it != cache.end()) {
++        raw = it->second.get();
+     } else {
+-        WMGL_TRACE(Shader, "fixed-function program %zu built", cache.size() + 1);
++        const std::string vs = vertexSource(key), fs = fragmentSource(key);
++        std::string log;
++        RefPtr<Program> program = linkInternalProgram(vs, fs, "ff_tex", log);
++        if (!program) {
++            WMGL_ERR(Shader, "fixed-function program failed to link:\n%s\n--- vertex\n%s--- fragment\n%s", log.c_str(),
++                     vs.c_str(),
++                     fs.c_str());
++        } else {
++            WMGL_TRACE(Shader, "fixed-function program %zu built", cache.size() + 1);
++        }
++        raw = program.get();
++        cache.emplace(bytes, std::move(program));  // failures are cached too (logged once)
++    }
++    if (raw) {
++        auto& slot = fast.entries[fast.nextSlot];
++        std::memcpy(slot.key, &key, sizeof(Key));
++        slot.keySize = sizeof(Key);
++        slot.program = raw;
++        fast.nextSlot = (fast.nextSlot + 1) % Context::FixedFunctionProgramCache::kEntries;
+     }
+-    Program* raw = program.get();
+-    cache.emplace(bytes, std::move(program));  // failures are cached too (logged once)
+     return raw;
+ }
+ 
+diff --git a/src/core/compat/fixed_state.h b/src/core/compat/fixed_state.h
+index 8ddf4d7..85d683d 100644
+--- a/src/core/compat/fixed_state.h
++++ b/src/core/compat/fixed_state.h
+@@ -151,6 +151,9 @@ struct FixedState {
+     // drawable, and repacking the whole block each time doubled the cost of
+     // OpenMW's glCallList (issue #42).
+     uint64_t matrixVersion = 1;
++    // Siliconium: bumped only when alphaTest/alphaFunc/alphaRef changes, so
++    // toggling alpha test patches wmgl_AlphaTest in place without repacking the block.
++    uint64_t alphaVersion = 1;
+ 
+     FixedState() {
+         stipple.fill(~0u);
+diff --git a/src/core/context.h b/src/core/context.h
+index ad7a769..f5fb71b 100644
+--- a/src/core/context.h
++++ b/src/core/context.h
+@@ -192,15 +192,27 @@ public:
+     // (compat/fixed_function.h), immediate mode (compat/immediate.h) and
+     // display list compilation (compat/display_list.h).
+     struct FixedFunctionBlockCache {
+-        uint64_t version = 0, matrixVersion = 0, generation = 0;
++        uint64_t version = 0, matrixVersion = 0, alphaVersion = 0, generation = 0;
++        size_t alphaOffset = 0;
+         float pointSize = -1, fade = -1, lineWidth = -1;
+         GLfloat viewport[4] = {};
+         std::vector<uint8_t> data;
+         std::vector<uint8_t> tail;  // packTail's buffer (capacity kept): compared with the block's tail
+         // The matrices the block's matrix section was computed from.
+         bool matricesValid = false;
+-        Mat4 modelview, projection, modelviewInverse, texture[FixedState::kTextureUnits];
++        Mat4 modelview, projection, modelviewInverse, projectionInverse, texture[FixedState::kTextureUnits];
+     } fixedFunctionBlockCache;
++    // Siliconium: small flat cache of recent fixed-function programs (avoids per-draw std::string + map lookup).
++    struct FixedFunctionProgramCache {
++        static constexpr int kEntries = 8;
++        struct Entry {
++            uint8_t key[256] = {};
++            size_t keySize = 0;
++            Program* program = nullptr;
++        };
++        Entry entries[kEntries];
++        int nextSlot = 0;
++    } fixedFunctionProgramCache;
+     // glPushAttrib / glPushClientAttrib (api/fixed_attrib.mm): the mask and
+     // a copy of the state it covers.
+     struct AttribFrame {
+diff --git a/src/core/draw.mm b/src/core/draw.mm
+index 52cb1bd..cb8024e 100644
+--- a/src/core/draw.mm
++++ b/src/core/draw.mm
+@@ -23,6 +23,7 @@
+ #include "core/metal/pixel_format.h"
+ #include "core/program.h"
+ #include "core/query.h"
++#include "core/surface.h"
+ #include "core/texture_storage.h"
+ #include "core/util/log.h"
+ #include "gl_api.gen.h"
+@@ -5137,7 +5138,102 @@ uint64_t mdiPatchVertices(const uint32_t* c, uint64_t elementCount, uint32_t pat
+     return true;
+ }
+ 
++namespace {
++
++// Siliconium (SIL_COD1_CINEMATIC_FIX=1): on non-4:3 displays Call of Duty draws an opaque
++// black fullscreen quad (<=8x8 white texture, black vertices, depth test on) over its own
++// intro movies. While a movie is streaming (TexSubImage2D >=256x256 in the last 60 frames),
++// drop exactly that quad; zero cost during normal gameplay.
++bool shouldDropCod1CinematicBlackQuad(const Context& ctx, GLenum mode, GLsizei count, GLint first,
++                                      const uint8_t* idxSource, size_t idxSize, GLint baseVertex) {
++    static const bool enabled = [] {
++        const char* v = std::getenv("SIL_COD1_CINEMATIC_FIX");
++        return v && std::atoi(v) > 0;
++    }();
++    if (!enabled) return false;
++    const uint64_t frame = g_silFrameNo.load(std::memory_order_relaxed);
++    const uint64_t cine = g_silCineFrame.load(std::memory_order_relaxed);
++    if (frame < cine || frame - cine > 60) return false;
++    if (mode != GL_TRIANGLES || count != 6) return false;
++    const ContextState& st = ctx.state;
++    if (!st.depthTest || st.program || st.programPipeline) return false;
++    if (st.fixed.textureEnables[0] != FixedState::kTex2D) return false;
++    for (int u = 1; u < FixedState::kTextureUnits; ++u)
++        if (st.fixed.textureEnables[static_cast<size_t>(u)] != 0) return false;
++    const Texture* tex = st.textureUnits[0].bound[kTex2D].get();
++    if (!tex || tex->baseImage().width > 8 || tex->baseImage().height > 8) return false;
++    const VertexArray* vao = st.vertexArray.get();
++    if (!vao) return false;
++    const VertexAttrib& vaPos = vao->attribs[kConvVertex];
++    if (!vaPos.enabled || vaPos.type != GL_FLOAT || vaPos.size < 2) return false;
++    const uint8_t* posBase = vaPos.buffer ? vaPos.buffer->contents() : nullptr;
++    if (vaPos.buffer && !posBase) return false;
++    posBase += vaPos.offset;
++    if (!posBase) return false;
++    const size_t posStride = static_cast<size_t>(vaPos.effectiveStride());
++    const VertexAttrib& vaCol = vao->attribs[kConvColor];
++    const uint8_t* colBase = nullptr;
++    size_t colStride = 0;
++    if (vaCol.enabled) {
++        colBase = vaCol.buffer ? vaCol.buffer->contents() : nullptr;
++        if (vaCol.buffer && !colBase) return false;
++        colBase += vaCol.offset;
++        if (!colBase) return false;
++        colStride = static_cast<size_t>(vaCol.effectiveStride());
++    } else {
++        const float* cc = st.genericAttribs[kConvColor].value.f;
++        if (cc[0] > 0.005f || cc[1] > 0.005f || cc[2] > 0.005f || cc[3] < 0.99f) return false;
++    }
++    const Mat4 mvp = st.fixed.projection.back() * st.fixed.modelview.back();
++    float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
++    for (GLsizei k = 0; k < 6; ++k) {
++        uint32_t v = 0;
++        if (idxSource) {
++            if (idxSize == 1) v = idxSource[k];
++            else if (idxSize == 2) { uint16_t t; std::memcpy(&t, idxSource + k * 2, 2); v = t; }
++            else { std::memcpy(&v, idxSource + k * 4, 4); }
++            v = static_cast<uint32_t>(static_cast<int64_t>(v) + baseVertex);
++        } else {
++            v = static_cast<uint32_t>(first + k);
++        }
++        if (vaCol.enabled) {
++            const uint8_t* cp = colBase + static_cast<size_t>(v) * colStride;
++            if (vaCol.type == GL_UNSIGNED_BYTE) {
++                if (cp[0] != 0 || cp[1] != 0 || cp[2] != 0 || (vaCol.size >= 4 && cp[3] != 255)) return false;
++            } else if (vaCol.type == GL_FLOAT) {
++                float c[4] = {0, 0, 0, 1};
++                std::memcpy(c, cp, static_cast<size_t>(std::min(vaCol.size, 4)) * sizeof(float));
++                if (c[0] > 0.005f || c[1] > 0.005f || c[2] > 0.005f || c[3] < 0.99f) return false;
++            } else {
++                return false;
++            }
++        }
++        float p[4] = {0, 0, 0, 1};
++        std::memcpy(p, posBase + static_cast<size_t>(v) * posStride, static_cast<size_t>(std::min(vaPos.size, 4)) * sizeof(float));
++        float clip[4];
++        mvp.transform(p, clip);
++        if (std::fabs(clip[3]) < 1e-6f) return false;
++        const float nx = clip[0] / clip[3], ny = clip[1] / clip[3];
++        if (nx < minX) minX = nx;
++        if (nx > maxX) maxX = nx;
++        if (ny < minY) minY = ny;
++        if (ny > maxY) maxY = ny;
++    }
++    if (minX <= -0.99f && maxX >= 0.99f && minY <= -0.99f && maxY >= 0.99f) {
++        static bool logged = false;
++        if (!logged) {
++            logged = true;
++            WMGL_INFO(Draw, "Siliconium: dropped CoD1 black fullscreen quad over 16:9 cinematic");
++        }
++        return true;
++    }
++    return false;
++}
++
++}  // namespace
++
+ void DrawState::drawArrays(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
++    if (shouldDropCod1CinematicBlackQuad(ctx_, mode, count, first, nullptr, 0, 0)) return;
+     ImageShadowScope shadows(*this);
+     beginDraw(mode);
+     if (first < 0 || count < 0 || instances < 0) {
+@@ -5238,6 +5334,7 @@ void scanIndexRange(const uint8_t* p, GLsizei count, uint32_t& lo, uint32_t& hi)
+         }
+         source = static_cast<const uint8_t*>(indices);
+     }
++    if (shouldDropCod1CinematicBlackQuad(ctx_, mode, count, 0, source, indexSize, baseVertex)) return;
+     const ContextState& st = ctx_.state;
+     const uint32_t restartIndex = st.primitiveRestartFixedIndex
+                                       ? (type == GL_UNSIGNED_BYTE ? 0xffu : type == GL_UNSIGNED_SHORT ? 0xffffu : 0xffffffffu)
+diff --git a/src/core/metal/utility_shaders.h b/src/core/metal/utility_shaders.h
+index 10a6c41..49bb71c 100644
+--- a/src/core/metal/utility_shaders.h
++++ b/src/core/metal/utility_shaders.h
+@@ -32,6 +32,17 @@ fragment float4 wmgl_copy_fs(FullscreenOut in [[stage_in]], texture2d<float> sou
+     return source.sample(s, in.uv);
+ }
+ 
++// Siliconium: fullscreen present pass with 256-entry RGB gamma LUT (keeps macOS display gamma untouched).
++fragment float4 wmgl_copy_gamma_fs(FullscreenOut in [[stage_in]], texture2d<float> source [[texture(0)]],
++                                   texture2d<float> lut [[texture(1)]], sampler s [[sampler(0)]],
++                                   sampler lutSampler [[sampler(1)]]) {
++    float4 c = source.sample(s, in.uv);
++    float r = lut.sample(lutSampler, float2(c.r * (255.0f / 256.0f) + (0.5f / 256.0f), 0.5f)).r;
++    float g = lut.sample(lutSampler, float2(c.g * (255.0f / 256.0f) + (0.5f / 256.0f), 0.5f)).g;
++    float b = lut.sample(lutSampler, float2(c.b * (255.0f / 256.0f) + (0.5f / 256.0f), 0.5f)).b;
++    return float4(r, g, b, c.a);
++}
++
+ // Clear one colour attachment to a value (used for clears that cannot be a load action).
+ struct ClearOut {
+     float4 position [[position]];
+diff --git a/src/core/surface.h b/src/core/surface.h
+index fd06b92..61029d6 100644
+--- a/src/core/surface.h
++++ b/src/core/surface.h
+@@ -15,6 +15,7 @@
+ #import <Metal/Metal.h>
+ #import <QuartzCore/CAMetalLayer.h>
+ 
++#include <atomic>
+ #include <condition_variable>
+ #include <memory>
+ #include <mutex>
+@@ -27,6 +28,10 @@
+ 
+ namespace wmgl {
+ 
++// Siliconium (SIL_COD1_CINEMATIC_FIX): frame counter & last streamed cinematic upload frame.
++extern std::atomic<uint64_t> g_silFrameNo;
++extern std::atomic<uint64_t> g_silCineFrame;
++
+ class CommandStream;
+ struct RenderTargetDesc;
+ 
+@@ -114,6 +119,12 @@ private:
+     std::mutex pipelineMutex_;
+     id<MTLRenderPipelineState> presentPipeline_ = nil;
+     id<MTLSamplerState> presentSampler_ = nil;
++    // Siliconium: GPU gamma LUT present pipeline (SIL_WMGL_GAMMA_FILE).
++    id<MTLRenderPipelineState> presentGammaPipeline_ = nil;
++    id<MTLSamplerState> gammaLutSampler_ = nil;
++    id<MTLTexture> gammaLutTexture_ = nil;
++    std::mutex gammaMutex_;
++    uint32_t gammaLutGen_ = 0;
+     // MetalFX spatial upscaling of the back buffer into a drawable `upscale_`
+     // times its output size (metalFxFactor; 1: off), through `upscaled_`.
+     float upscale_ = 1.0f;
+diff --git a/src/core/surface.mm b/src/core/surface.mm
+index 83e48a0..84234d6 100644
+--- a/src/core/surface.mm
++++ b/src/core/surface.mm
+@@ -8,13 +8,18 @@
+ #define WMGL_METALFX 0
+ #endif
+ #include <dlfcn.h>
++#include <fcntl.h>
+ #include <mach/mach_time.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
+ #include <algorithm>
+ #include <climits>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <string>
+ 
+ #include "core/metal/command_stream.h"
+@@ -26,8 +31,46 @@
+ 
+ namespace wmgl {
+ 
++std::atomic<uint64_t> g_silFrameNo{1000};
++std::atomic<uint64_t> g_silCineFrame{0};
++
+ namespace {
+ 
++// Siliconium: shared-memory gamma LUT populated by opengl32.dll's SetDeviceGammaRamp hook.
++constexpr uint32_t kSilGammaMagic = 0x53474C31u;  // "SGL1"
++struct SilGammaShm {
++    uint32_t magic;
++    uint32_t gen;
++    uint32_t nonIdentity;
++    uint32_t pad;
++    uint16_t ramp[3][256];
++};
++
++const SilGammaShm* silGammaShm() {
++    static const SilGammaShm* const shm = []() -> const SilGammaShm* {
++        const char* path = std::getenv("SIL_WMGL_GAMMA_FILE");
++        if (!path || !*path) return nullptr;
++        int fd = ::open(path, O_RDWR | O_CREAT, 0600);
++        if (fd >= 0) {
++            struct stat st{};
++            if (::fstat(fd, &st) == 0 && st.st_size < 4096) (void)::ftruncate(fd, 4096);
++        } else {
++            fd = ::open(path, O_RDONLY);
++        }
++        if (fd < 0) return nullptr;
++        struct stat st{};
++        if (::fstat(fd, &st) != 0 || static_cast<size_t>(st.st_size) < sizeof(SilGammaShm)) {
++            ::close(fd);
++            return nullptr;
++        }
++        void* p = ::mmap(nullptr, 4096, PROT_READ, MAP_SHARED, fd, 0);
++        ::close(fd);
++        if (p == MAP_FAILED) return nullptr;
++        return static_cast<const SilGammaShm*>(p);
++    }();
++    return shm;
++}
++
+ bool metalFxSupported() {
+ #if WMGL_METALFX
+     return [MTLFXSpatialScalerDescriptor supportsDevice:Device::get().mtl()];
+@@ -473,6 +516,26 @@ void dumpFrame(CommandStream& stream, id<MTLTexture> color, int width, int heigh
+     // drawable (the same pixels when the sizes match).
+     s.minFilter = s.magFilter = MTLSamplerMinMagFilterLinear;
+     presentSampler_ = [Device::get().mtl() newSamplerStateWithDescriptor:s];
++    if (silGammaShm()) {
++        MTLRenderPipelineDescriptor* gdesc = [MTLRenderPipelineDescriptor new];
++        gdesc.vertexFunction = [library newFunctionWithName:@"wmgl_fullscreen_vs"];
++        gdesc.fragmentFunction = [library newFunctionWithName:@"wmgl_copy_gamma_fs"];
++        gdesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++        NSError* gerr = nil;
++        presentGammaPipeline_ = [Device::get().mtl() newRenderPipelineStateWithDescriptor:gdesc error:&gerr];
++        if (!presentGammaPipeline_) WMGL_ERR(Pipeline, "present gamma pipeline: %s", gerr.localizedDescription.UTF8String);
++        MTLSamplerDescriptor* ls = [MTLSamplerDescriptor new];
++        ls.minFilter = ls.magFilter = MTLSamplerMinMagFilterLinear;
++        ls.sAddressMode = ls.tAddressMode = MTLSamplerAddressModeClampToEdge;
++        gammaLutSampler_ = [Device::get().mtl() newSamplerStateWithDescriptor:ls];
++        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                      width:256
++                                                                                     height:1
++                                                                                  mipmapped:NO];
++        td.storageMode = MTLStorageModeShared;
++        td.usage = MTLTextureUsageShaderRead;
++        gammaLutTexture_ = [Device::get().mtl() newTextureWithDescriptor:td];
++    }
+ }
+ 
+ void Surface::encodePresent(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, id<MTLTexture> target) {
+@@ -505,18 +568,54 @@ void dumpFrame(CommandStream& stream, id<MTLTexture> color, int width, int heigh
+         [encoder setViewport:(MTLViewport){static_cast<double>((drawableWidth - width) / 2),
+                                            static_cast<double>((drawableHeight - height) / 2), static_cast<double>(width),
+                                            static_cast<double>(height), 0.0, 1.0}];
+-    [encoder setRenderPipelineState:presentPipeline_];
++    bool useGamma = false;
++    if (const SilGammaShm* shm = silGammaShm()) {
++        uint32_t gen = __atomic_load_n(&shm->gen, __ATOMIC_ACQUIRE);
++        if (shm->magic == kSilGammaMagic && __atomic_load_n(&shm->nonIdentity, __ATOMIC_RELAXED) &&
++            presentGammaPipeline_ && gammaLutTexture_ && gammaLutSampler_) {
++            useGamma = true;
++            if (gen != gammaLutGen_) {
++                std::lock_guard<std::mutex> lock(gammaMutex_);
++                gen = __atomic_load_n(&shm->gen, __ATOMIC_ACQUIRE);
++                if (gen != gammaLutGen_) {
++                    uint16_t ramp[3][256];
++                    std::memcpy(ramp, shm->ramp, sizeof(ramp));
++                    uint8_t rgba[256 * 4];
++                    for (int i = 0; i < 256; ++i) {
++                        const uint32_t r = (static_cast<uint32_t>(ramp[0][i]) + 128u) >> 8;
++                        const uint32_t g = (static_cast<uint32_t>(ramp[1][i]) + 128u) >> 8;
++                        const uint32_t b = (static_cast<uint32_t>(ramp[2][i]) + 128u) >> 8;
++                        rgba[i * 4 + 0] = static_cast<uint8_t>(r > 255u ? 255u : r);
++                        rgba[i * 4 + 1] = static_cast<uint8_t>(g > 255u ? 255u : g);
++                        rgba[i * 4 + 2] = static_cast<uint8_t>(b > 255u ? 255u : b);
++                        rgba[i * 4 + 3] = 255u;
++                    }
++                    [gammaLutTexture_ replaceRegion:MTLRegionMake2D(0, 0, 256, 1)
++                                        mipmapLevel:0
++                                          withBytes:rgba
++                                        bytesPerRow:256 * 4];
++                    gammaLutGen_ = gen;
++                }
++            }
++        }
++    }
++    [encoder setRenderPipelineState:(useGamma ? presentGammaPipeline_ : presentPipeline_)];
+     // No flip in the shader: the drawable's top row samples the back buffer's
+     // last row, which is GL's top row (GL row 0 = Metal row 0 = window bottom).
+     const float params[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+     [encoder setVertexBytes:params length:sizeof(params) atIndex:0];
+     [encoder setFragmentTexture:source atIndex:0];
+     [encoder setFragmentSamplerState:presentSampler_ atIndex:0];
++    if (useGamma) {
++        [encoder setFragmentTexture:gammaLutTexture_ atIndex:1];
++        [encoder setFragmentSamplerState:gammaLutSampler_ atIndex:1];
++    }
+     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+     [encoder endEncoding];
+ }
+ 
+ bool Surface::swap(CommandStream& stream) {
++    g_silFrameNo.fetch_add(1, std::memory_order_relaxed);
+     stats::Timer presentTimer(&stats::Frame::presentNanos);
+     resolveForRead(stream);
+     dumpFrame(stream, resolvedColor(), width_, height_);

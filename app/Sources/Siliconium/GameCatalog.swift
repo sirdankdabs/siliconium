@@ -842,10 +842,13 @@ struct SteamTitlePatch: Identifiable {
 
         switch titleId {
         case "cod1", "uo":
+            let wmglKey = titleId == "cod1" ? "COD1_WINEMETALGL" : "UO_WINEMETALGL"
             let gldKey = titleId == "cod1" ? "COD1_GLDIRECT" : "UO_GLDIRECT"
             return [
-                SteamTitlePatch(key: gldKey, title: "GLDirect Metal/D3D9 renderer",
-                    info: "Routes Call of Duty's OpenGL renderer through Siliconium's patched GLDirect 5 (Direct3D 9 → Metal/DXVK) with 16x anisotropic filtering, fixed 24-bit menu/lightmap textures and the widescreen intro-movie fix, instead of slow Apple OpenGL."),
+                SteamTitlePatch(key: wmglKey, title: "WineMetalGL native Metal OpenGL",
+                    info: "Translates Call of Duty's OpenGL renderer directly to Metal (macOS 15+) with hardware GPU VBOs, GPU gamma LUT (keeps macOS desktop brightness untouched), and the widescreen intro-movie fix — up to 3x faster than GLDirect. Turn off to fall back to GLDirect → mtld3d."),
+                SteamTitlePatch(key: gldKey, title: "GLDirect Metal/D3D9 fallback",
+                    info: "Fallback when WineMetalGL is turned off: routes Call of Duty's OpenGL renderer through Siliconium's patched GLDirect 5 (Direct3D 9 → Metal/DXVK) instead of Apple OpenGL."),
                 mtld3d, x87, screen, displayMode, hideCmdTab, skipIntro, cursorFix, controllerMap,
                 asyncShaders, shaderCache, dsoundSSE
             ]

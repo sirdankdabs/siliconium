@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.1 — Faster Call of Duty (2003) & United Offensive (Direct OpenGL → Metal)
+
+**Improved**
+- **Call of Duty (2003) & United Offensive now run directly on Metal (WineMetalGL 4.6.0):** replaces the GLDirect → D3D9 hop on macOS 15+ with direct OpenGL → Metal, hardware GPU VBOs, and a persistent shader/pipeline cache. On an M1 Pro (1080p, 17-player Timedemo1), averages jump from **61 FPS to 186 FPS (~3x)**. You can still switch back to GLDirect anytime from per-game settings.
+- **250 FPS option for CoD 1 / COD1Plus:** added `250 (max COD1Plus)` to per-game settings, and choosing `No cap` with COD1Plus now uses 250 FPS (the competitive ruleset limit) instead of falling back to your monitor's refresh rate.
+
+**Fixed**
+- **Settings Save button hidden below scroll:** pinned the `Cancel` / `Save` bar to the bottom of the Settings sheets so it stays visible without scrolling.
+
 ## 1.5.0 - MWR (Horizon MW), MW2 Remastered, MW 2019 (IW8-Mod), App Shortcuts & More
 
 **New**

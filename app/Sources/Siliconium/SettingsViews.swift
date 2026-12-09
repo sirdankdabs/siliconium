@@ -27,6 +27,13 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
             form
+            Divider()
+            HStack {
+                Spacer()
+                Button("Cancel", action: close)
+                Button("Save") { save(); close() }.keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 12)
         }
         .frame(width: 540, height: 560)
         .onAppear(perform: load)
@@ -157,11 +164,6 @@ struct SettingsView: View {
                     .disabled(state.running != nil || state.progress != nil)
                 }
             }
-            HStack {
-                Spacer()
-                Button("Cancel", action: close)
-                Button("Save") { save(); close() }.keyboardShortcut(.defaultAction)
-            }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
@@ -216,6 +218,13 @@ struct SteamTitleSettingsView: View {
             }
             .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
             form
+            Divider()
+            HStack {
+                Spacer()
+                Button("Cancel", action: close)
+                Button("Save") { save(); close() }.keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 12)
         }
         .frame(width: 540, height: 560)
         .onAppear(perform: load)
@@ -242,6 +251,7 @@ struct SteamTitleSettingsView: View {
                     } else {
                         Text("Monitor's refresh rate").tag("global")
                     }
+                    if isQ3Title { Text("250 (max COD1Plus)").tag("250") }
                     Text("240").tag("240")
                     Text("160").tag("160")
                     if isQ3Title { Text("125 (classic Q3)").tag("125") }
@@ -251,7 +261,7 @@ struct SteamTitleSettingsView: View {
                     Text("No cap").tag("0")
                 }
                 if target.id == "cod1" {
-                    Text("When COD1Plus (1.6X) is selected, competitive rulesets clamp com_maxfps to 43–250 (125 or your display's refresh rate is recommended).")
+                    Text("When COD1Plus (1.6X) is selected, competitive rulesets clamp com_maxfps to 43–250 (250 or No cap runs at the maximum 250 FPS; 125 or your display's refresh rate is also supported).")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
@@ -283,11 +293,6 @@ struct SteamTitleSettingsView: View {
                 Button("Bluetooth controller help…") { state.checkBluetoothController(force: true) }
                     .buttonStyle(.link)
                     .font(.system(size: 11))
-            }
-            HStack {
-                Spacer()
-                Button("Cancel", action: close)
-                Button("Save") { save(); close() }.keyboardShortcut(.defaultAction)
             }
         }
         .formStyle(.grouped)

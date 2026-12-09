@@ -85,9 +85,19 @@ steam_title() {
   esac
 }
 
-# Call of Duty and United Offensive (OpenGL) draw through our GLDirect
-# (OpenGL on Direct3D 9, launch.sh); COD1_GLDIRECT / UO_GLDIRECT=0: Apple's
-# OpenGL instead
+# Call of Duty and United Offensive (OpenGL) draw through WineMetalGL 4.6.0
+# (direct OpenGL -> Metal with GPU VBOs, GPU gamma LUT, and 16:9 cinematic fix,
+# macOS 15+) by default; COD1_WINEMETALGL / UO_WINEMETALGL=0 falls back to
+# GLDirect 5 (-> mtld3d / DXVK), and COD1_GLDIRECT / UO_GLDIRECT=0 falls back
+# to Apple's OpenGL.
+steam_winemetalgl() {
+  [ "${macos_major:-15}" -ge 15 ] 2>/dev/null || return 1
+  case "${s_id:-}" in
+    cod1) [ "${COD1_WINEMETALGL:-1}" = 1 ] ;;
+    uo)   [ "${UO_WINEMETALGL:-1}" = 1 ] ;;
+    *)    return 1 ;;
+  esac
+}
 steam_gldirect() {
   case "${s_id:-}" in
     cod1) [ "${COD1_GLDIRECT:-1}" = 1 ] ;;
@@ -151,19 +161,26 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
           if [ "${m_mod:-none}" = cod1plus ]; then
             # COD1Plus runs its own locked QPC frame limiter reading com_maxfps
             # and competitive 1.6X/PB rulesets require 43..250 (never 0).
+            # If the player explicitly chose "No cap" (MAXFPS=0), raise to 250.
             local c1p_cap=${maxfps:-$hz}
-            [ "${c1p_cap:-0}" -le 0 ] 2>/dev/null && c1p_cap=$hz
+            if [ "${MAXFPS:-}" = 0 ]; then c1p_cap=250
+            elif [ "${c1p_cap:-0}" -le 0 ] 2>/dev/null; then c1p_cap=$hz; fi
             [ "${c1p_cap:-125}" -lt 43 ] 2>/dev/null && c1p_cap=125
             [ "${c1p_cap:-125}" -gt 250 ] 2>/dev/null && c1p_cap=250
             s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps "$c1p_cap")
-          elif [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ]; then
+          elif { [ "${wmgl_active:-0}" = 1 ] || [ "${mtld3d_active:-0}" = 1 ]; } && [ "${maxfps:-0}" != 0 ]; then
+            s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps 0)
+          elif [ "${wmgl_active:-0}" = 1 ] && [ "${MAXFPS:-}" = 0 ]; then
             s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps 0)
           else
             s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps "$hz")
           fi
         fi
         s_argv+=(+set r_swapInterval 0)
-        [ "$first" = 1 ] && s_argv+=(+set com_hunkmegs 256 +set r_picmip 0 +set r_picmip2 0 +set r_texturebits 32 +set r_texturemode GL_LINEAR_MIPMAP_LINEAR +set r_ext_texture_filter_anisotropic 1 +set r_lodbias 0)
+        if [ "$first" = 1 ]; then
+          s_argv+=(+set com_hunkmegs 256 +set r_picmip 0 +set r_picmip2 0 +set r_texturebits 32 +set r_texturemode GL_LINEAR_MIPMAP_LINEAR +set r_ext_texture_filter_anisotropic 1 +set r_lodbias 0)
+          [ "${wmgl_active:-0}" = 1 ] && s_argv+=(+set r_vbo_interleave 1 +set r_vbo_stream_draw 1 +set r_vbo_smc_static_draw 1 +set cod1x_static_flatlight 0)
+        fi
       fi ;;
     iw)
       s_argv+=(+set com_recommendedSet 1 +set r_fullscreen 1)
@@ -786,9 +803,10 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
 # multiplayer locks cg_fov). Every time: the display's refresh rate, the frame
 # cap at it and no vsync (the cap paces the frames).
 steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
-  local f=$1 w=$2 h=$3 hz=$4 marks=$5 m qm fov cur q3_pairs=()
+  local f=$1 w=$2 h=$3 hz=$4 marks=$5 m qm wm fov cur q3_pairs=()
   m="$marks/.config-$(basename "$f")"
   qm="$marks/.q3-quality-v1-$(basename "$f")"
+  wm="$marks/.q3-wmgl-v1-$(basename "$f")"
   if [ ! -f "$m" ]; then
     q3_pairs+=(com_recommendedSet=1 r_fullscreen=1 com_hunkmegs=256 r_picmip=0 r_picmip2=0 r_lodbias=0 r_texturebits=32 r_texturemode=GL_LINEAR_MIPMAP_LINEAR r_ext_texture_filter_anisotropic=1)
     if [ -n "$w" ] && [ -n "$h" ]; then
@@ -808,6 +826,15 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
     q3_pairs+=(com_recommendedSet=1 com_hunkmegs=256 r_picmip=0 r_picmip2=0 r_lodbias=0 r_texturebits=32 r_texturemode=GL_LINEAR_MIPMAP_LINEAR r_ext_texture_filter_anisotropic=1)
     : > "$qm"
   fi
+  if [ "${wmgl_active:-0}" = 1 ] && [ ! -f "$wm" ]; then
+    # One-time GPU VBO tuning for WineMetalGL (all 100% legal under COD1Plus
+    # competitive rulesets; cod1x_static_flatlight 0 keeps Cached[0xd] GPU VBOs).
+    q3_pairs+=(r_vbo_interleave=1 r_vbo_stream_draw=1 r_vbo_smc_static_draw=1 r_lodbias=0 cod1x_static_flatlight=0)
+    if [ "${m_mod:-none}" = cod1plus ]; then
+      q3_pairs+=(rate=25000 cl_maxpackets=125 snaps=40)
+    fi
+    : > "$wm"
+  fi
   # a custom size larger than the display comes back to the display's
   if [ -n "$w" ] && [ -n "$h" ]; then
     cur=$(sed -n -E 's/^seta r_customwidth "([0-9]+)".*/\1/p' "$f" | tail -1)
@@ -819,11 +846,14 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
     q3_pairs+=("r_displayRefresh=$hz")
     if [ "${m_mod:-none}" = cod1plus ]; then
       local c1p_cap=${maxfps:-$hz}
-      [ "${c1p_cap:-0}" -le 0 ] 2>/dev/null && c1p_cap=$hz
+      if [ "${MAXFPS:-}" = 0 ]; then c1p_cap=250
+      elif [ "${c1p_cap:-0}" -le 0 ] 2>/dev/null; then c1p_cap=$hz; fi
       [ "${c1p_cap:-125}" -lt 43 ] 2>/dev/null && c1p_cap=125
       [ "${c1p_cap:-125}" -gt 250 ] 2>/dev/null && c1p_cap=250
       q3_pairs+=("com_maxfps=$c1p_cap")
-    elif [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ]; then
+    elif { [ "${wmgl_active:-0}" = 1 ] || [ "${mtld3d_active:-0}" = 1 ]; } && [ "${maxfps:-0}" != 0 ]; then
+      q3_pairs+=(com_maxfps=0)
+    elif [ "${wmgl_active:-0}" = 1 ] && [ "${MAXFPS:-}" = 0 ]; then
       q3_pairs+=(com_maxfps=0)
     else
       q3_pairs+=("com_maxfps=$hz")

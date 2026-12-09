@@ -945,16 +945,30 @@ mtld3d_active=0
 mtld3d_engine=
 mtld3d_cache_file=
 mtld3d_plut_bin=
-if on D3D9_MTLD3D && [ "${macos_major:-15}" -ge 15 ] 2>/dev/null &&
+wmgl_active=0
+wmgl_engine=
+wmgl_gamma_file=
+if [ "$t" = steam ] && { [ "${s_id:-}" = cod1 ] || [ "${s_id:-}" = uo ]; } &&
+   [ "${s_own:-0}" = 0 ] && [ "${macos_major:-15}" -ge 15 ] 2>/dev/null &&
+   [ -f "$kit/payload/steam/cod1-wmgl/libwinemetalgl.dylib" ] &&
+   [ -f "$kit/payload/steam/cod1-wmgl/winemetalgl.so" ] &&
+   steam_winemetalgl; then
+  # CoD 1 / UO direct OpenGL -> Metal via WineMetalGL 4.6.0 (native GPU VBOs,
+  # zero-overhead GPU gamma LUT, 16:9 intro cinematic fix, Smart HiDPI).
+  # COD1_WINEMETALGL=0 / UO_WINEMETALGL=0 falls back to GLDirect -> mtld3d.
+  wmgl_active=1
+fi
+if [ "$wmgl_active" = 0 ] && on D3D9_MTLD3D && [ "${macos_major:-15}" -ge 15 ] 2>/dev/null &&
    [ -f "$kit/payload/mtld3d/x86_64-unix/mtld3d.so" ] &&
    [ "${s_own:-0}" = 0 ]; then
   case "$t:${s_id:-}" in
     t4:*|t5:*|iw5:*|iw4:*|steam:cod4|steam:waw|steam:bo1|steam:cod2)
       mtld3d_active=1 ;;
     steam:cod1|steam:uo)
-      # CoD 1 / UO via GLDirect 5 -> D3D9 -> Metal (mtld3d): keeps GLDirect's
-      # HLSL alpha-test/fog/gamma fixes, unlocks Direct presentation + Smart HiDPI,
-      # and falls back to DXVK with D3D9_MTLD3D=0 (or Apple GL with *_GLDIRECT=0).
+      # CoD 1 / UO fallback via GLDirect 5 -> D3D9 -> Metal (mtld3d): keeps
+      # GLDirect's HLSL alpha-test/fog/gamma fixes, unlocks Direct presentation
+      # + Smart HiDPI, and falls back to DXVK with D3D9_MTLD3D=0 (or Apple GL
+      # with *_GLDIRECT=0).
       steam_gldirect && mtld3d_active=1 ;;
     steam:mw2|steam:mw3)
       # 32-bit retail/offline MW2 & MW3 use the verified IW4/IW5 mtld3d D3D9 path;
@@ -973,7 +987,7 @@ keep_hidpi() {
     0) echo 0 ;;
     2) echo 2 ;;
     *)
-      if [ "$mtld3d_active" = 1 ] || [ "$t" = t6 ] || [ "$t" = t6s ] ||
+      if [ "$wmgl_active" = 1 ] || [ "$mtld3d_active" = 1 ] || [ "$t" = t6 ] || [ "$t" = t6s ] ||
          { [ "$t" = steam ] && [ "${s_kind:-}" = t6 ]; }; then
         echo 3
       else
@@ -1646,13 +1660,14 @@ esac
 #   brightness on Cmd+Tab away and on exit so desktop apps never stay washed
 #   out, and winemac re-applies the game's ramp when Cmd+Tabbing back in.
 # - SIL_REAPPLY_GAMMA (Call of Duty 1 / United Offensive, Apple OpenGL fallback only):
-#   With GLDirect active (default), opengl32.dll intercepts SetDeviceGammaRamp and
-#   applies the game's 256-entry RGB gamma LUT purely in a GPU shader pass before
-#   Present(), so macOS display gamma is NEVER modified at all. Only when running on
-#   Apple OpenGL (COD1_GLDIRECT=0 / UO_GLDIRECT=0) or GLD_SOFTWARE_GAMMA=0 do we
-#   need winemac/iw6-focus to manage macOS hardware gamma on Cmd+Tab.
+#   With WineMetalGL (default) or GLDirect active, opengl32.dll intercepts
+#   SetDeviceGammaRamp and applies the game's 256-entry RGB gamma LUT purely on
+#   the GPU, so macOS display gamma is NEVER modified at all. Only when running on
+#   Apple OpenGL (*_WINEMETALGL=0 and *_GLDIRECT=0) or software gamma disabled do
+#   we need winemac/iw6-focus to manage macOS hardware gamma on Cmd+Tab.
 if [ "$t" = steam ] && { [ "${s_id:-}" = cod1 ] || [ "${s_id:-}" = uo ]; } &&
-   { ! steam_gldirect || [ "${GLD_SOFTWARE_GAMMA:-1}" = 0 ]; }; then
+   { { [ "$wmgl_active" = 1 ] && [ "${WMGL_SOFTWARE_GAMMA:-1}" = 0 ]; } ||
+     { [ "$wmgl_active" = 0 ] && { ! steam_gldirect || [ "${GLD_SOFTWARE_GAMMA:-1}" = 0 ]; }; }; }; then
   export SIL_REAPPLY_GAMMA=1
   set_env __CX_UNIX_SIL_REAPPLY_GAMMA 1
 else
@@ -2196,6 +2211,54 @@ prepare_mtld3d_engine() {
   return 1
 }
 
+# Direct OpenGL -> Metal (patched WineMetalGL 4.6.0, macOS 15+) in its own
+# persistent stamped APFS engine clone so the base engine and mtld3d-engine
+# stay cleanly isolated for instant fallback (COD1_WINEMETALGL=0).
+prepare_wmgl_engine() {
+  local src="$kit/payload/steam/cod1-wmgl" persist="$home/cache/wmgl-engine" new sig entry
+  [ -f "$src/libwinemetalgl.dylib" ] && [ -f "$src/winemetalgl.so" ] &&
+    [ -f "$src/winemetalgl.dll" ] && [ -f "$src/opengl32.dll" ] || return 1
+  sig=$(stat -f '%m:%z' \
+    "$engine/siliconium.version" \
+    "$engine/lib/wine/x86_64-unix/winemac.so" \
+    "$engine/lib/wine/x86_64-unix/winecoreaudio.so" \
+    "$engine/lib/wine/x86_64-unix/ntdll.so" \
+    "$engine/lib/wine/x86_64-unix/winebus.so" \
+    "$engine/lib/wine/i386-windows/xinput1_3.dll" \
+    "$engine/lib/wine/i386-windows/dsound.dll" \
+    "$src/libwinemetalgl.dylib" \
+    "$src/winemetalgl.so" \
+    "$src/winemetalgl.dll" \
+    "$src/opengl32.dll" 2>/dev/null | tr '\n' ';')
+  if [ -x "$persist/lib/wine/x86_64-unix/wine" ] &&
+     [ -f "$persist/lib/wine/x86_64-unix/winemetalgl.so" ] &&
+     [ -f "$persist/lib/wine/x86_64-unix/libwinemetalgl.dylib" ] &&
+     [ "$(cat "$persist/.sil-stamp" 2>/dev/null)" = "$sig" ]; then
+    wmgl_engine=$persist
+    return 0
+  fi
+  new="$persist.new"
+  rm -rf "$new"
+  mkdir -p "$new/lib" || return 1
+  for entry in "$engine"/*; do
+    [ "${entry##*/}" = lib ] || ln -s "$entry" "$new/" || { rm -rf "$new"; return 1; }
+  done
+  for entry in "$engine/lib"/*; do
+    [ "${entry##*/}" = wine ] || ln -s "$entry" "$new/lib/" || { rm -rf "$new"; return 1; }
+  done
+  if cp -cRp "$engine/lib/wine" "$new/lib/wine" &&
+     cp "$src/winemetalgl.dll" "$new/lib/wine/i386-windows/" &&
+     cp "$src/winemetalgl.so" "$src/libwinemetalgl.dylib" "$new/lib/wine/x86_64-unix/" &&
+     codesign -fs - "$new/lib/wine/x86_64-unix/winemetalgl.so" "$new/lib/wine/x86_64-unix/libwinemetalgl.dylib" 2>/dev/null &&
+     printf '%s' "$sig" > "$new/.sil-stamp" &&
+     { rm -rf "$persist" && mv "$new" "$persist"; }; then
+    wmgl_engine=$persist
+    return 0
+  fi
+  rm -rf "$new"
+  return 1
+}
+
 # Keep each D3D9 game's mtld3d_shaders.bin isolated under cache/<game>/
 # (Plutonium shares plutonium/bin across T4/T5/T5 MP/IW5; Steam game folders stay clean).
 mtld3d_save_cache() {
@@ -2235,6 +2298,15 @@ mtld3d_stage_cache() {   # mtld3d_stage_cache <per-game cache file> [run_dir] [c
 # and the 1x display mode) signs in by itself and starts the game: as its own
 # Steam app when the part has one, else its executable with Steam's app ID.
 if [ "$t" = steam ]; then
+  if [ "$wmgl_active" = 1 ]; then
+    if ! prepare_wmgl_engine; then
+      wmgl_active=0
+      wmgl_engine=
+      if on D3D9_MTLD3D && steam_gldirect && [ -f "$kit/payload/mtld3d/x86_64-unix/mtld3d.so" ]; then
+        mtld3d_active=1
+      fi
+    fi
+  fi
   if [ "$mtld3d_active" = 1 ]; then
     if ! prepare_mtld3d_engine; then
       mtld3d_active=0
@@ -2575,75 +2647,95 @@ if [ "$t" = steam ]; then
   # United Offensive (UO_GLDIRECT): the same engine in the same folder, its own
   # two executables (CoDUOSP.exe / CoDUOMP.exe) get the same override
   if [ "$s_id" = cod1 ] || [ "$s_id" = uo ]; then
+    wmgl_ready=0
     gld_ready=0
-    if steam_gldirect && [ -f "$kit/payload/steam/cod1-gl/opengl32.dll" ]; then
-      # GLDirect 5 imports d3dx9_43.dll and compiles fx_2_0 HLSL effects via
-      # d3dcompiler_43.dll. Wine 8.16's builtin d3dcompiler_43 (vkd3d) cannot
-      # compile fx_2_0 effects, leaving fresh prefixes (without a newer DirectX
-      # June 2010 game installed) at a 100% black screen while audio/input work.
-      # Ensure Microsoft's verified native DLLs before activating GLDirect.
-      gld_d3dx9= gld_d3dc=
-      if sil_dx_ensure d3dx9_43 "$dir"; then gld_d3dx9=$SIL_DX_DLL; fi
-      if sil_dx_ensure d3dcompiler_43 "$dir"; then gld_d3dc=$SIL_DX_DLL; fi
-      if [ -n "$gld_d3dx9" ] && [ -n "$gld_d3dc" ]; then
-        cmp -s "$gld_d3dx9" "$WINEPREFIX/drive_c/windows/syswow64/d3dx9_43.dll" ||
-          cp "$gld_d3dx9" "$WINEPREFIX/drive_c/windows/syswow64/d3dx9_43.dll"
-        cmp -s "$gld_d3dc" "$WINEPREFIX/drive_c/windows/syswow64/d3dcompiler_43.dll" ||
-          cp "$gld_d3dc" "$WINEPREFIX/drive_c/windows/syswow64/d3dcompiler_43.dll"
-        gld_ready=1
-      else
-        printf '%s\n' "Warning: native d3dx9_43.dll / d3dcompiler_43.dll unavailable (offline); falling back to Apple OpenGL so $s_name does not render black." >> "$log"
-        mtld3d_active=0
-        mtld3d_engine=
-      fi
-    fi
-    if [ "$gld_ready" = 1 ]; then
-      for f in opengl32.dll gldirect.ini; do
+    if [ "$wmgl_active" = 1 ] && [ -n "${wmgl_engine:-}" ]; then
+      wmgl_ready=1
+      for f in opengl32.dll winemetalgl.dll; do
         [ -f "$dir/$f" ] && [ ! -w "$dir/$f" ] && chmod u+w "$dir/$f" 2>/dev/null || true
-        if ! cmp -s "$kit/payload/steam/cod1-gl/$f" "$dir/$f"; then
-          if ! cp -f "$kit/payload/steam/cod1-gl/$f" "$dir/$f" 2>/dev/null; then
-            printf '%s\n' "Warning: could not write $f to $dir; falling back to Apple OpenGL." >> "$log"
-            gld_ready=0; mtld3d_active=0; mtld3d_engine=; break
+        if ! cmp -s "$kit/payload/steam/cod1-wmgl/$f" "$dir/$f"; then
+          if ! cp -f "$kit/payload/steam/cod1-wmgl/$f" "$dir/$f" 2>/dev/null; then
+            printf '%s\n' "Warning: could not write WineMetalGL $f to $dir; falling back." >> "$log"
+            wmgl_ready=0; wmgl_active=0; wmgl_engine=; break
           fi
         fi
       done
     fi
-    if [ "$gld_ready" = 1 ]; then
+    if [ "$wmgl_ready" = 1 ]; then
+      # Remove stale GLDirect config when WineMetalGL is active
+      [ -f "$dir/gldirect.ini" ] && [ -f "$kit/payload/steam/cod1-gl/gldirect.ini" ] &&
+        cmp -s "$kit/payload/steam/cod1-gl/gldirect.ini" "$dir/gldirect.ini" && rm -f "$dir/gldirect.ini"
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v opengl32 /d native /f
-      reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3dx9_43 /d native /f
-      reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3dcompiler_43 /d native /f
-      reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v renderer /d no3d /f
-      # GLDirect builds a Direct3D effect (HLSL) per OpenGL state it meets;
-      # compiled once, each is kept in the game's cache (fx_2_0 binaries,
-      # named by the state + this build) so later starts draw without the
-      # ~100 ms compile hitches. United Offensive shares Call of Duty's cache:
-      # a file is named by the whole effect state (+ this build), so the same
-      # state is the same effect in either game, and the expansion starts with
-      # Call of Duty's effects already compiled
-      mkdir -p "$home/cache/steam-cod1/gld"
-      gld_cache="$home/cache/steam-cod1/gld"
-      export GLD_SHADER_CACHE="Z:${gld_cache//\//\\}"
-      # an effect not in the cache yet is compiled on a worker thread (what
-      # it draws appears a few frames late the first time) instead of
-      # stopping the game: timedemo with an empty cache, worst frame
-      # 220 -> 37 ms, 1 % low 19 -> 53 fps. GLD_ASYNC_EFFECTS=0: in-line
-      export GLD_ASYNC_EFFECTS="${GLD_ASYNC_EFFECTS:-1}"
-      # the intro movies: on a display that is not 4:3 the game draws an
-      # opaque black quad over them (black screen, with Apple's OpenGL too);
-      # while a movie streams GLDirect drops exactly that quad
-      export GLD_CINEMATIC_FIX="${GLD_CINEMATIC_FIX:-1}"
-      # GPU LUT gamma pass inside GLDirect (keeps macOS display gamma untouched)
-      export GLD_SOFTWARE_GAMMA="${GLD_SOFTWARE_GAMMA:-1}"
-    else
-      export SIL_REAPPLY_GAMMA=1
-      set_env __CX_UNIX_SIL_REAPPLY_GAMMA 1
-      for f in opengl32.dll gldirect.ini; do
-        [ -f "$dir/$f" ] && [ -f "$kit/payload/steam/cod1-gl/$f" ] && cmp -s "$kit/payload/steam/cod1-gl/$f" "$dir/$f" && rm -f "$dir/$f"
-      done
-      reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v opengl32 /f
+      reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v winemetalgl /d builtin /f
       reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3dx9_43 /f
       reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3dcompiler_43 /f
-      reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v renderer /f
+      reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v renderer /d no3d /f
+      if [ "${WMGL_SOFTWARE_GAMMA:-1}" != 0 ]; then
+        mkdir -p "$home/cache/steam-$s_id"
+        wmgl_gamma_file="$home/cache/steam-$s_id/wmgl-gamma-$$.bin"
+        dd if=/dev/zero of="$wmgl_gamma_file" bs=4096 count=1 2>/dev/null || wmgl_gamma_file=
+      fi
+    else
+      # Clean up any staged WineMetalGL files before falling back to GLDirect or Apple OpenGL
+      for f in opengl32.dll winemetalgl.dll; do
+        [ -f "$dir/$f" ] && [ -f "$kit/payload/steam/cod1-wmgl/$f" ] &&
+          cmp -s "$kit/payload/steam/cod1-wmgl/$f" "$dir/$f" && rm -f "$dir/$f"
+      done
+      reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v winemetalgl /f
+      if steam_gldirect && [ -f "$kit/payload/steam/cod1-gl/opengl32.dll" ]; then
+        # GLDirect 5 imports d3dx9_43.dll and compiles fx_2_0 HLSL effects via
+        # d3dcompiler_43.dll. Wine 8.16's builtin d3dcompiler_43 (vkd3d) cannot
+        # compile fx_2_0 effects, leaving fresh prefixes (without a newer DirectX
+        # June 2010 game installed) at a 100% black screen while audio/input work.
+        # Ensure Microsoft's verified native DLLs before activating GLDirect.
+        gld_d3dx9= gld_d3dc=
+        if sil_dx_ensure d3dx9_43 "$dir"; then gld_d3dx9=$SIL_DX_DLL; fi
+        if sil_dx_ensure d3dcompiler_43 "$dir"; then gld_d3dc=$SIL_DX_DLL; fi
+        if [ -n "$gld_d3dx9" ] && [ -n "$gld_d3dc" ]; then
+          cmp -s "$gld_d3dx9" "$WINEPREFIX/drive_c/windows/syswow64/d3dx9_43.dll" ||
+            cp "$gld_d3dx9" "$WINEPREFIX/drive_c/windows/syswow64/d3dx9_43.dll"
+          cmp -s "$gld_d3dc" "$WINEPREFIX/drive_c/windows/syswow64/d3dcompiler_43.dll" ||
+            cp "$gld_d3dc" "$WINEPREFIX/drive_c/windows/syswow64/d3dcompiler_43.dll"
+          gld_ready=1
+        else
+          printf '%s\n' "Warning: native d3dx9_43.dll / d3dcompiler_43.dll unavailable (offline); falling back to Apple OpenGL so $s_name does not render black." >> "$log"
+          mtld3d_active=0
+          mtld3d_engine=
+        fi
+      fi
+      if [ "$gld_ready" = 1 ]; then
+        for f in opengl32.dll gldirect.ini; do
+          [ -f "$dir/$f" ] && [ ! -w "$dir/$f" ] && chmod u+w "$dir/$f" 2>/dev/null || true
+          if ! cmp -s "$kit/payload/steam/cod1-gl/$f" "$dir/$f"; then
+            if ! cp -f "$kit/payload/steam/cod1-gl/$f" "$dir/$f" 2>/dev/null; then
+              printf '%s\n' "Warning: could not write $f to $dir; falling back to Apple OpenGL." >> "$log"
+              gld_ready=0; mtld3d_active=0; mtld3d_engine=; break
+            fi
+          fi
+        done
+      fi
+      if [ "$gld_ready" = 1 ]; then
+        reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v opengl32 /d native /f
+        reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3dx9_43 /d native /f
+        reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3dcompiler_43 /d native /f
+        reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v renderer /d no3d /f
+        mkdir -p "$home/cache/steam-cod1/gld"
+        gld_cache="$home/cache/steam-cod1/gld"
+        export GLD_SHADER_CACHE="Z:${gld_cache//\//\\}"
+        export GLD_ASYNC_EFFECTS="${GLD_ASYNC_EFFECTS:-1}"
+        export GLD_CINEMATIC_FIX="${GLD_CINEMATIC_FIX:-1}"
+        export GLD_SOFTWARE_GAMMA="${GLD_SOFTWARE_GAMMA:-1}"
+      else
+        export SIL_REAPPLY_GAMMA=1
+        set_env __CX_UNIX_SIL_REAPPLY_GAMMA 1
+        for f in opengl32.dll gldirect.ini; do
+          [ -f "$dir/$f" ] && [ -f "$kit/payload/steam/cod1-gl/$f" ] && cmp -s "$kit/payload/steam/cod1-gl/$f" "$dir/$f" && rm -f "$dir/$f"
+        done
+        reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v opengl32 /f
+        reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3dx9_43 /f
+        reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3dcompiler_43 /f
+        reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v renderer /f
+      fi
     fi
   fi
   # Wine's mouse look (winemac patch) keeps the Mac cursor detached while the
@@ -2854,6 +2946,7 @@ if [ "$t" = steam ]; then
   fi
   fi
   printf '%s\n' "--- $(date) $s_name: ${s_argv[*]:-}" >> "$log"
+  [ "$wmgl_active" = 1 ] && printf '%s\n' "Siliconium: WineMetalGL 4.6.0 active (direct OpenGL -> Metal${wmgl_gamma_file:+, GPU gamma LUT})" >> "$log"
   [ -n "${c1p_ver:-}" ] && printf '%s\n' "Siliconium: COD1Plus $c1p_ver active (APFS clone: $dir)" >> "$log"
   [ -n "${m2e_ver:-}" ] && printf '%s\n' "Siliconium: MW2 Enhanced $m2e_ver active${m_start:+ (combined with IW-Pad)}" >> "$log"
   [ -n "${m_iwpad_warn:-}" ] && printf '%s\n' "Siliconium: $m_iwpad_warn" >> "$log"
@@ -2869,6 +2962,13 @@ if [ "$t" = steam ]; then
       "$kit/tools/displaymode" restore-gamma 2>/dev/null || true
     fi
     [ "${m_mod:-none}" = cod1plus ] && [ -s "$dir/cod1reloaded.log" ] && cp -f "$dir/cod1reloaded.log" "$home/logs/cod1plus.log" 2>/dev/null || true
+    [ -n "${wmgl_gamma_file:-}" ] && rm -f "$wmgl_gamma_file" 2>/dev/null || true
+    if [ "${wmgl_active:-0}" = 1 ] && [ -n "${dir:-}" ]; then
+      for f in opengl32.dll winemetalgl.dll; do
+        [ -f "$dir/$f" ] && [ -f "$kit/payload/steam/cod1-wmgl/$f" ] &&
+          cmp -s "$kit/payload/steam/cod1-wmgl/$f" "$dir/$f" && rm -f "$dir/$f" 2>/dev/null || true
+      done
+    fi
     mtld3d_save_cache
     if [ -z "${s_client:-}" ] || [ "${s_client:-}" = own ]; then steam_mod_remove "$dir"; fi
     copy_release
@@ -2973,6 +3073,22 @@ PY
     # engine clone: each uses its own Game Mode bundle, never the main engine's WINELOADER)
     if [ -n "${aw_engine:-}" ]; then
       game_wine="$aw_engine/lib/wine/x86_64-unix/wine"
+      if [ -n "${WINELOADER:-}" ] && gb=$(game_bundle "$game_wine"); then
+        game_wine=$gb; steam_env+=(WINELOADER="$gb")
+      else game_unset=1; fi
+    elif [ -n "${wmgl_engine:-}" ]; then
+      game_wine="$wmgl_engine/lib/wine/x86_64-unix/wine"
+      wmgl_fps=${maxfps:-0}
+      [ "${m_mod:-none}" = cod1plus ] && wmgl_fps=0
+      steam_env+=(CX_ROOT="$wmgl_engine"
+                  WINEDLLPATH="$wmgl_engine/lib/wine/x86_64-windows:$wmgl_engine/lib/wine/i386-windows:$wmgl_engine/lib/wine/x86_64-unix"
+                  WINEDLLOVERRIDES="${WINEDLLOVERRIDES};opengl32=n;winemetalgl=b"
+                  WINEMETALGL_ARGUMENT_SAMPLERS=1
+                  WINEMETALGL_THREAD_QOS=1
+                  WINEMETALGL_X87=0
+                  WINEMETALGL_MAX_FRAME_RATE="$wmgl_fps"
+                  SIL_COD1_CINEMATIC_FIX="${WMGL_CINEMATIC_FIX:-1}")
+      [ -n "${wmgl_gamma_file:-}" ] && steam_env+=(SIL_WMGL_GAMMA_FILE="$wmgl_gamma_file")
       if [ -n "${WINELOADER:-}" ] && gb=$(game_bundle "$game_wine"); then
         game_wine=$gb; steam_env+=(WINELOADER="$gb")
       else game_unset=1; fi
