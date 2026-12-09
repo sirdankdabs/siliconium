@@ -114,9 +114,25 @@ struct BattleNetTitleRow: View {
             Button { state.playBattleNet(title) } label: { Label("Play", systemImage: "play.fill") }
                 .buttonStyle(.borderedProminent)
                 .disabled(state.running != nil || state.progress != nil)
-                .help(state.bnetMod(title).map { "Starts \(title.title) with \($0.title), without Battle.net, with Siliconium's settings. Choose Zombies, Multiplayer or Blackout in the game's menu." }
-                      ?? "Starts \(title.title) through Battle.net, with Siliconium's settings. Choose Zombies, Multiplayer or Blackout in the game's menu.")
+                .help(state.bnetMod(title).map { "Starts \(title.title) with \($0.title), without Battle.net, with Siliconium's settings." }
+                      ?? "Starts \(title.title) through Battle.net, with Siliconium's settings.")
+            Button {
+                state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: false, folderPath: folder.isEmpty ? nil : folder)
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+            }
+            .buttonStyle(.bordered)
+            .help("\(title.title) settings (frame-rate cap and patches)")
             Menu {
+                Button("Settings…") {
+                    state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: false, folderPath: folder.isEmpty ? nil : folder)
+                }
+                Divider()
+                let activeFix = state.bnetMod(title)?.id
+                let target = LaunchTarget(source: .battlenet, gameId: title.id, modeId: "play", fixOverride: activeFix)
+                Button("Create App Shortcut…") { ShortcutCreator.promptCreateApp(for: target, state: state) }
+                Button("Copy Launch Link") { ShortcutCreator.copyLink(for: target, state: state) }
+                Divider()
                 if !folder.isEmpty {
                     Button("Show the game's folder") { NSWorkspace.shared.open(URL(fileURLWithPath: folder)) }
                 }
@@ -130,7 +146,7 @@ struct BattleNetTitleRow: View {
             Button("Install") { state.downloadBattleNetGame(title.id) }
                 .buttonStyle(.borderedProminent)
                 .disabled(!ready || state.progress != nil)
-                .help("Opens \(title.title) in Battle.net: press Install there (your account must own it). It needs a lot of disk space: Black Ops 4 with every mode is about 152 GB (November 2026).")
+                .help("Opens \(title.title) in Battle.net: press Install there (your Battle.net account must own it).")
         }
     }
 

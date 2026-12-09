@@ -1,0 +1,1029 @@
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+index dcd7cb3e..e1d4d366 100644
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -174,8 +174,9 @@ MTLD3D12CommandAllocatorImpl::GPURecordsFor(EncoderData *Root) {
+ MTLD3D12CommandAllocatorImpl::~MTLD3D12CommandAllocatorImpl() {
+   // what no submitted list still runs goes to the device's pool
+   if (!pending) {
+-    for (auto &[key, unused] : icb_pool_)
+-      device_->indirect_command_buffers.Give(std::move(unused));
++    for (auto &[key, bucket] : icb_pool_)
++      for (auto &unused : bucket)
++        device_->indirect_command_buffers.Give(std::move(unused));
+     for (auto &used : icb_)
+       device_->indirect_command_buffers.Give(std::move(used));
+   }
+@@ -420,11 +421,13 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
+ 
+   // the pool keeps only what the last use made, so it grows with a use and never past it; what that use left unused
+   // goes to the device's, for another allocator
+-  for (auto &[key, unused] : icb_pool_)
+-    device_->indirect_command_buffers.Give(std::move(unused));
+-  icb_pool_.clear();
++  for (auto &[key, bucket] : icb_pool_) {
++    for (auto &unused : bucket)
++      device_->indirect_command_buffers.Give(std::move(unused));
++    bucket.clear();
++  }
+   for (auto &used : icb_)
+-    icb_pool_.emplace(used.key, std::move(used));
++    icb_pool_[used.key].push_back(std::move(used));
+   icb_.clear();
+   sparse_clear_texels_.clear();
+   // the lists that counted in the windows have completed (Reset): Metal has stored their counts
+@@ -528,13 +531,19 @@ MTLD3D12CommandAllocatorImpl::AcquireICB(WMTIndirectCommandBufferInfo &info, uin
+   key ^= (capacity * 0x9e3779b97f4a7c15ull) ^ (uint64_t(options) << 56);
+   PooledICB entry;
+   bool pooled = false;
+-  for (auto [it, end] = icb_pool_.equal_range(key); it != end; ++it)
+-    if (it->second.Is(key, kind, capacity, options)) {
+-      entry = std::move(it->second);
+-      icb_pool_.erase(it);
+-      pooled = true;
+-      break;
++  if (auto it = icb_pool_.find(key); it != icb_pool_.end()) {
++    auto &bucket = it->second;
++    for (size_t i = bucket.size(); i > 0; --i) {
++      if (bucket[i - 1].Is(key, kind, capacity, options)) {
++        entry = std::move(bucket[i - 1]);
++        if (i < bucket.size())
++          bucket[i - 1] = std::move(bucket.back());
++        bucket.pop_back();
++        pooled = true;
++        break;
++      }
+     }
++  }
+   if (!pooled)
+     pooled = device_->indirect_command_buffers.Take(key, kind, capacity, options, entry);
+   if (!pooled) {
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 8cd3c227..8023267b 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -256,7 +256,7 @@ private:
+   // still holds at the next reset, and both when the allocator is destroyed, go to the device's
+   using PooledICB = MTLD3D12Device::IndirectCommandBuffers::Pooled;
+   small_vector<PooledICB, 4> icb_;
+-  std::unordered_multimap<uint64_t, PooledICB> icb_pool_;
++  std::unordered_map<uint64_t, std::vector<PooledICB>> icb_pool_;
+   WMT::IndirectCommandBuffer AcquireICB(WMTIndirectCommandBufferInfo &info, uint64_t count, WMTResourceOptions options);
+   uint64_t visibility_address_ = 0;
+   size_t visibility_used_ = kVisibilityWindow;
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 629d540f..bc54082a 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -4879,6 +4879,7 @@ public:
+     // resolver writing an indirect command buffer in a compute pass before this one, and the buffers stay bound. an
+     // indexed command stays with the resolver, which keeps its indices inside the view (D3D11.3 8.19.2), and Metal
+     // takes the arguments at a multiple of four bytes only
++    static const bool fast_indirect_indexed = env::getEnvVar("MULLION_D3D12_FAST_INDIRECT_INDEXED") == "1";
+     if (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW && !encode_binding && !CountBufferAddress &&
+         !predication_region_ && active_statistics_.empty() && !diag::errors &&
+         MaxCommandCount <= kIndirectDrawsInPlace && !(ArgBufferOffset % sizeof(UINT))) {
+@@ -4891,6 +4892,23 @@ public:
+       }
+       return;
+     }
++    if (fast_indirect_indexed && sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED &&
++        !encode_binding && !(pso_graphics_ && pso_graphics_->stream_output) && !CountBufferAddress &&
++        !predication_region_ && active_statistics_.empty() && !diag::errors && index_buffer &&
++        MaxCommandCount <= kIndirectDrawsInPlace && !(ArgBufferOffset % sizeof(UINT)) &&
++        (MaxCommandCount <= 1 || !(sig->ByteStride % sizeof(UINT)))) {
++      for (UINT i = 0; i < MaxCommandCount; i++) {
++        auto &draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed_indirect>();
++        draw.type = WMTRenderCommandDrawIndexedIndirect;
++        draw.primitive_type = primitive_type;
++        draw.index_type = index_type;
++        draw.index_buffer = index_buffer;
++        draw.index_buffer_offset = index_offset;
++        draw.indirect_args_buffer = arg_buffer->buffer->current()->buffer();
++        draw.indirect_args_offset = ArgBufferOffset + uint64_t(i) * sig->ByteStride;
++      }
++      return;
++    }
+ 
+     uint64_t statistics = 0, pixel_statistics = 0;
+     if (!active_statistics_.empty() && MaxCommandCount) {
+@@ -4910,10 +4928,13 @@ public:
+       auto [first, step] = get_primitive_vertex_count(topology_);
+       statistics_cuts = step != first && pso_graphics_->strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+     }
++    auto pipeline = Pipeline();
++    if (!pipeline)
++      return;
+     // a count buffer and predication change the count on the GPU, and an indexed signature's extras add to it
+     bool runs_max_count =
+         !CountBufferAddress && !predication_region_ && sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+-    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), Pipeline(), MaxCommandCount,
++    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), pipeline, MaxCommandCount,
+                                                        tessellation, statistics_cuts, runs_max_count);
+     ForgetBuffers();
+     cmd->statistics = statistics;
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index ba8a24fe..b50ec869 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -563,6 +563,89 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     uint32_t scissors = 0, viewports = 0;
+   };
+ 
++  // MULLION_D3D12_FOLD_CROSS_LIST_CLEARS (on unless 0): clear overrides folded from immediately preceding
++  // EncoderType::Clear passes (often recorded in a separate command list) into a Render pass's load actions.
++  struct FoldedClear {
++    uint8_t color_mask = 0;
++    bool depth = false;
++    bool stencil = false;
++    WMTClearColor clear_colors[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
++    double clear_depth = 0.0;
++    uint32_t clear_stencil = 0;
++  };
++
++  static bool
++  FoldCrossListClears() {
++    static const bool on = env::getEnvVar("MULLION_D3D12_FOLD_CROSS_LIST_CLEARS") != "0";
++    return on;
++  }
++
++  static bool
++  TryAbsorbClear(const RenderEncoderData *c, const RenderEncoderData *r, FoldedClear &out) {
++    if (c->render_target_width != r->render_target_width || c->render_target_height != r->render_target_height ||
++        c->render_target_array_length != r->render_target_array_length)
++      return false;
++    FoldedClear next = out;
++    bool any = false;
++    for (unsigned i = 0; i < c->colors.size(); i++) {
++      auto &cc = c->colors[i];
++      if (!cc.attachment)
++        continue;
++      any = true;
++      if (cc.load_action != WMTLoadActionClear || cc.store_action != WMTStoreActionStore || cc.resolve_attachment)
++        return false;
++      bool matched = false;
++      for (unsigned j = 0; j < r->colors.size(); j++) {
++        auto &rc = r->colors[j];
++        if (!rc.attachment || (next.color_mask & (1u << j)))
++          continue;
++        if (rc.attachment == cc.attachment && rc.level == cc.level && rc.slice == cc.slice &&
++            rc.depth_plane == cc.depth_plane && rc.load_action != WMTLoadActionClear &&
++            rc.store_action != WMTStoreActionDontCare) {
++          next.color_mask |= uint8_t(1u << j);
++          next.clear_colors[j] = cc.clear_color;
++          matched = true;
++          break;
++        }
++      }
++      if (!matched)
++        return false;
++    }
++    if (c->depth.attachment || c->stencil.attachment) {
++      /* Match intra-list PendingClear: a load-action clear only clears tile memory and is NOT
++       * visible to shaders sampling a read-only DSV attachment in the same pass. */
++      if (r->dsv_readonly_flags)
++        return false;
++    }
++    if (c->depth.attachment) {
++      any = true;
++      if (next.depth || c->depth.load_action != WMTLoadActionClear || c->depth.store_action != WMTStoreActionStore ||
++          !r->depth.attachment || r->depth.attachment != c->depth.attachment ||
++          r->depth.level != c->depth.level || r->depth.slice != c->depth.slice ||
++          r->depth.depth_plane != c->depth.depth_plane || r->depth.load_action == WMTLoadActionClear ||
++          r->depth.store_action == WMTStoreActionDontCare)
++        return false;
++      next.depth = true;
++      next.clear_depth = c->depth.clear_depth;
++    }
++    if (c->stencil.attachment) {
++      any = true;
++      if (next.stencil || c->stencil.load_action != WMTLoadActionClear ||
++          c->stencil.store_action != WMTStoreActionStore || !r->stencil.attachment ||
++          r->stencil.attachment != c->stencil.attachment ||
++          r->stencil.level != c->stencil.level || r->stencil.slice != c->stencil.slice ||
++          r->stencil.depth_plane != c->stencil.depth_plane || r->stencil.load_action == WMTLoadActionClear ||
++          r->stencil.store_action == WMTStoreActionDontCare)
++        return false;
++      next.stencil = true;
++      next.clear_stencil = c->stencil.clear_stencil;
++    }
++    if (!any)
++      return false;
++    out = next;
++    return true;
++  }
++
+   // whether render pass `b`, a list's first, goes on in the encoder of `a`, the last of the list before, as one pass
+   // of Metal's: their draws may run in order in one ("the second command list (D) may begin executing work before all
+   // work from the first (C) has finished", ID3D12CommandQueue::ExecuteCommandLists), and Metal then neither stores
+@@ -1751,6 +1834,90 @@ public:
+         scissors += static_cast<RenderEncoderData *>(last)->scissors,
+             viewports += static_cast<RenderEncoderData *>(last)->viewports;
+     }
++    // Cross-list Clear -> Render folding: absorb immediately preceding EncoderType::Clear passes into the next
++    // Render pass's load actions so Metal clears in tile memory instead of running separate Clear->Store + Load passes.
++    std::vector<const EncoderData *> skipped_clears;
++    std::vector<std::pair<const EncoderData *, FoldedClear>> folded_clears;
++    if (FoldCrossListClears() && !isolate && !record_totals_) {
++      std::vector<const RenderEncoderData *> pending_clears;
++      auto shares_tex = [](const RenderEncoderData *a, const RenderEncoderData *b) {
++        auto has = [](const RenderEncoderData *p, obj_handle_t h) {
++          if (!h) return false;
++          for (auto &c : p->colors)
++            if (c.attachment && c.attachment.texture().handle == h) return true;
++          if (p->depth.attachment && p->depth.attachment.texture().handle == h) return true;
++          if (p->stencil.attachment && p->stencil.attachment.texture().handle == h) return true;
++          return false;
++        };
++        for (auto &c : a->colors)
++          if (c.attachment && has(b, c.attachment.texture().handle)) return true;
++        if (a->depth.attachment && has(b, a->depth.attachment.texture().handle)) return true;
++        if (a->stencil.attachment && has(b, a->stencil.attachment.texture().handle)) return true;
++        return false;
++      };
++      for (size_t i = 0; i < recorded.size(); i++) {
++        for (auto pass = recorded[i]; pass; pass = pass->next) {
++          if (pass->type == EncoderType::Null) {
++            if (pass->stamps)
++              pending_clears.clear();
++            continue;
++          }
++          if (pass->type == EncoderType::Clear) {
++            auto cd = static_cast<const RenderEncoderData *>(pass);
++            if (!pass->stamps && !cd->before_head.next.ptr && !cd->omitted) {
++              for (auto prev : pending_clears) {
++                if (shares_tex(prev, cd)) {
++                  pending_clears.clear();
++                  break;
++                }
++              }
++              if (pending_clears.size() < 8)
++                pending_clears.push_back(cd);
++            } else {
++              pending_clears.clear();
++            }
++            continue;
++          }
++          if (pass->type == EncoderType::Render && !pending_clears.empty()) {
++            auto rd = static_cast<const RenderEncoderData *>(pass);
++            bool is_joined_cont = i > 0 && joins[i] && pass == ends[i].first;
++            bool joined_has_before = false;
++            if (!is_joined_cont && pass == ends[i].second) {
++              for (size_t k = i + 1; k < recorded.size() && joins[k] &&
++                                     (k == i + 1 || ends[k - 1].first == ends[k - 1].second); k++) {
++                if (static_cast<const RenderEncoderData *>(ends[k].first)->before_head.next.ptr) {
++                  joined_has_before = true;
++                  break;
++                }
++              }
++            }
++            if (!is_joined_cont && !rd->rasterless && !rd->before_head.next.ptr && !joined_has_before && !rd->omitted) {
++              FoldedClear fc{};
++              bool any = false;
++              for (auto cd : pending_clears) {
++                if (TryAbsorbClear(cd, rd, fc)) {
++                  skipped_clears.push_back(cd);
++                  any = true;
++                }
++              }
++              if (any)
++                folded_clears.emplace_back(pass, fc);
++            }
++          }
++          pending_clears.clear();
++        }
++      }
++    }
++    auto is_skipped_clear = [&](const EncoderData *pass) {
++      return !skipped_clears.empty() &&
++             std::ranges::find(skipped_clears, pass) != skipped_clears.end();
++    };
++    auto find_folded_clear = [&](const EncoderData *pass) -> const FoldedClear * {
++      for (auto &[target, fc] : folded_clears)
++        if (target == pass)
++          return &fc;
++      return nullptr;
++    };
+     OpenPass open;
+     // a list's passes, and those of the list the queue records on. `kept` goes on in the next list's first
+     auto encode = [&](auto &encode, EncoderData *current, MTLD3D12CommandAllocator *allocator,
+@@ -1797,6 +1964,12 @@ public:
+       };
+       const uint32_t *decided = nullptr;
+       while (current) {
++        if (is_skipped_clear(current)) {
++          if (current->overlap == PassOverlap::Ordered)
++            order_next_ = true;
++          current = current->next;
++          continue;
++        }
+         // with MULLION_D3D12_ISOLATE set every pass is a command buffer that is waited for, and the trace names each:
+         // the last one named is the one the GPU does not finish
+         if (isolate) {
+@@ -1886,7 +2059,7 @@ public:
+         case EncoderType::ComputeParts:
+         case EncoderType::Resolve:
+           if (!EncodePass(cmdbuf, current, attachment, sparse_mappings, *scope.inflight, records, sync, open,
+-                          current == kept && unresolved_.empty(), joined))
++                          current == kept && unresolved_.empty(), joined, find_folded_clear(current)))
+             return;
+           // its encoder began with an aliasing barrier the queue carried (OrderAliases)
+           order_aliases_ = false;
+@@ -2130,7 +2303,7 @@ public:
+           last != passes.rend())
+         kept[passes.rend() - last - 1] = false;
+       if (commands >= kParallelCommands && passes.size() > 1) {
+-        if (!EncodeParallel(scope, passes, kept, commands, sparse_mappings))
++        if (!EncodeParallel(scope, passes, kept, commands, sparse_mappings, skipped_clears, folded_clears))
+           return;
+         cmdbuf = scope.inflight->cmdbuf;
+         i = j;
+@@ -2155,7 +2328,7 @@ public:
+   EncodePass(
+       MetalCommandBuffer cmdbuf, EncoderData *current, WMTSampleBufferAttachmentInfo &attachment,
+       WMT::Buffer sparse_mappings, InflightCommandBuffer &inflight, const GPUListRecords *records, const PassSync &sync,
+-      OpenPass &open, bool keep, std::span<EncoderData *const> joined = {}
++      OpenPass &open, bool keep, std::span<EncoderData *const> joined = {}, const FoldedClear *folded = nullptr
+   ) {
+     auto wait = [&](auto &encoder) { encoder.waitForFences(sync.waits, sync.wait_count); };
+     // a Metal 4 pass of compute or blit work with no fence of its own is a segment of the buffer's one compute
+@@ -2196,15 +2369,16 @@ public:
+           if (!color_data.attachment)
+             continue;
+           auto &color_info = render_pass_info.colors[i];
++          bool fc = folded && (folded->color_mask & (1u << i));
+           color_info.texture = color_data.attachment.texture();
+-          color_info.load_action = color_data.load_action;
++          color_info.load_action = fc ? WMTLoadActionClear : color_data.load_action;
+           color_info.store_action = color_data.store_action;
+           if (memoryless_report::Enabled())
+-            memoryless_report::Observe(color_data.attachment.texture(), color_data.load_action, color_data.store_action);
++            memoryless_report::Observe(color_data.attachment.texture(), color_info.load_action, color_data.store_action);
+           color_info.level = color_data.level;
+           color_info.slice = color_data.slice;
+           color_info.depth_plane = color_data.depth_plane;
+-          color_info.clear_color = color_data.clear_color;
++          color_info.clear_color = fc ? folded->clear_colors[i] : color_data.clear_color;
+           color_info.resolve_texture = color_data.resolve_attachment.texture();
+           color_info.resolve_level = color_data.resolve_level;
+           color_info.resolve_slice = color_data.resolve_slice;
+@@ -2213,26 +2387,28 @@ public:
+         if (data->depth.attachment) {
+           auto &depth_info = render_pass_info.depth;
+           auto &depth_data = data->depth;
++          bool fd = folded && folded->depth;
+           depth_info.texture = depth_data.attachment.texture();
+-          depth_info.load_action = depth_data.load_action;
++          depth_info.load_action = fd ? WMTLoadActionClear : depth_data.load_action;
+           depth_info.store_action = depth_data.store_action;
+           if (memoryless_report::Enabled())
+-            memoryless_report::Observe(depth_data.attachment.texture(), depth_data.load_action, depth_data.store_action);
++            memoryless_report::Observe(depth_data.attachment.texture(), depth_info.load_action, depth_data.store_action);
+           depth_info.level = depth_data.level;
+           depth_info.slice = depth_data.slice;
+           depth_info.depth_plane = depth_data.depth_plane;
+-          depth_info.clear_depth = depth_data.clear_depth;
++          depth_info.clear_depth = fd ? folded->clear_depth : depth_data.clear_depth;
+         }
+         if (data->stencil.attachment) {
+           auto &stencil_info = render_pass_info.stencil;
+           auto &stencil_data = data->stencil;
++          bool fs = folded && folded->stencil;
+           stencil_info.texture = stencil_data.attachment.texture();
+-          stencil_info.load_action = stencil_data.load_action;
++          stencil_info.load_action = fs ? WMTLoadActionClear : stencil_data.load_action;
+           stencil_info.store_action = stencil_data.store_action;
+           stencil_info.level = stencil_data.level;
+           stencil_info.slice = stencil_data.slice;
+           stencil_info.depth_plane = stencil_data.depth_plane;
+-          stencil_info.clear_stencil = stencil_data.clear_stencil;
++          stencil_info.clear_stencil = fs ? folded->clear_stencil : stencil_data.clear_stencil;
+         }
+         render_pass_info.default_raster_sample_count = data->default_raster_sample_count;
+         render_pass_info.programmed_samples = data->programmed_samples;
+@@ -2482,8 +2658,19 @@ public:
+   bool
+   EncodeParallel(
+       CommittingScope &scope, const std::vector<std::pair<EncoderData *, uint64_t>> &passes,
+-      const std::vector<char> &kept, uint64_t commands, WMT::Buffer sparse_mappings
++      const std::vector<char> &kept, uint64_t commands, WMT::Buffer sparse_mappings,
++      const std::vector<const EncoderData *> &skipped_clears = {},
++      const std::vector<std::pair<const EncoderData *, FoldedClear>> &folded_clears = {}
+   ) {
++    auto is_skipped = [&](const EncoderData *pass) {
++      return !skipped_clears.empty() && std::ranges::find(skipped_clears, pass) != skipped_clears.end();
++    };
++    auto find_folded = [&](const EncoderData *pass) -> const FoldedClear * {
++      for (auto &[target, fc] : folded_clears)
++        if (target == pass)
++          return &fc;
++      return nullptr;
++    };
+     auto parts = unsigned(std::min<uint64_t>({EncodeThreads(), commands / std::max<uint64_t>(kChunkCommands, 1), passes.size()}));
+     if (encode_threads_.size() + 1 < parts) {
+       std::lock_guard<mullion::mutex> lock(encode_mutex_);
+@@ -2508,6 +2695,12 @@ public:
+     going = false;
+     for (size_t i = 0; i < passes.size(); i++) {
+       auto pass = passes[i].first;
++      if (is_skipped(pass)) {
++        if (pass->overlap == PassOverlap::Ordered)
++          order_next_ = true;
++        syncs.push_back(PassSync{});
++        continue;
++      }
+       syncs.push_back(going ? PassSync{} : NextSync(pass));
+       if (pass->type == EncoderType::Render)
+         going = kept[i];
+@@ -2524,7 +2717,7 @@ public:
+       for (auto i = bounds[k]; i < bounds[k + 1]; i++)
+         if (passes[i].first->type == EncoderType::Settle)
+           carried[k + 1] = carried[k + 1] || mapped;
+-        else if (passes[i].first->type != EncoderType::Null)
++        else if (passes[i].first->type != EncoderType::Null && !is_skipped(passes[i].first))
+           carried[k + 1] = false;
+     }
+     // a part's command buffer is the slot's after the one before, which commits it next
+@@ -2555,18 +2748,20 @@ public:
+       std::vector<EncoderData *> chain;
+       auto &open = k ? groups[k] : scope.inflight->groups;
+       for (auto i = bounds[k]; i < bounds[k + 1] && !lost; i++) {
++        if (is_skipped(passes[i].first))
++          continue;
+         if (diag::events && !render.encoder.handle)
+           open.Enter(buffers[k], queue_events_ + (passes[i].first->event_path ? passes[i].first->event_path : ""));
+         // the passes that go on in one this opens: the next of each kept pass
+         chain.clear();
+         for (auto q = i + 1; kept[i] && !render.encoder.handle && q < bounds[k + 1]; q++)
+-          if (passes[q].first->type != EncoderType::Null) {
++          if (passes[q].first->type != EncoderType::Null && !is_skipped(passes[q].first)) {
+             chain.push_back(passes[q].first);
+             if (!kept[q])
+               break;
+           }
+         if (!EncodePass(buffers[k], passes[i].first, unsampled, sparse_mappings, unused, nullptr, syncs[i], render,
+-                        kept[i], chain))
++                        kept[i], chain, find_folded(passes[i].first)))
+           lost = true;
+       }
+     };
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 08b3a4c5..049f8822 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -712,6 +712,26 @@ public:
+     h.update(key);
+     h.update(uint32_t(shader_flags_));
+     h.update(UsesMetal4());
++    if (!FloatBlendInShader())
++      h.update(uint8_t(1));
++    static const std::string airconv_skip = [] {
++      auto v = env::getEnvVar("MULLION_AIRCONV_SKIP");
++      return v.empty() ? env::getEnvVar("DXMT_AIRCONV_SKIP") : v;
++    }();
++    static const std::string airconv_hoist = env::getEnvVar("MULLION_AIRCONV_HOIST_LOADS");
++    static const std::string airconv_o2 = env::getEnvVar("DXMT_TEMP_O2");
++    if (!airconv_skip.empty()) {
++      h.update(uint8_t(2));
++      h.update(airconv_skip.data(), airconv_skip.size());
++    }
++    if (!airconv_hoist.empty()) {
++      h.update(uint8_t(3));
++      h.update(airconv_hoist.data(), airconv_hoist.size());
++    }
++    if (!airconv_o2.empty()) {
++      h.update(uint8_t(4));
++      h.update(airconv_o2.data(), airconv_o2.size());
++    }
+     return h.final();
+   }
+ 
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 1d463167..b3c032e0 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -958,13 +958,20 @@ public:
+     Take(uint64_t key, const WMTIndirectCommandBufferInfo &kind, uint64_t capacity, WMTResourceOptions options,
+          Pooled &out) {
+       std::lock_guard lock(mutex);
+-      for (auto it = entries.begin(); it != entries.end(); ++it)
+-        if (it->Is(key, kind, capacity, options)) {
+-          out = std::move(*it);
++      auto found = buckets.find(key);
++      if (found == buckets.end())
++        return false;
++      auto &vec = found->second;
++      for (size_t i = vec.size(); i > 0; --i) {
++        if (vec[i - 1].Is(key, kind, capacity, options)) {
++          out = std::move(vec[i - 1]);
+           commands -= out.capacity;
+-          entries.erase(it);
++          if (i < vec.size())
++            vec[i - 1] = std::move(vec.back());
++          vec.pop_back();
+           return true;
+         }
++      }
+       return false;
+     }
+     void
+@@ -972,18 +979,31 @@ public:
+       if (!pooled.icb || pooled.capacity > kCommands)
+         return;
+       std::lock_guard lock(mutex);
++      uint64_t k = pooled.key;
+       commands += pooled.capacity;
+-      entries.push_back(std::move(pooled));
+-      while (commands > kCommands) {
+-        commands -= entries.front().capacity;
+-        entries.pop_front();
++      buckets[k].push_back(std::move(pooled));
++      order.push_back(k);
++      while (commands > kCommands && !order.empty()) {
++        uint64_t old_k = order.front();
++        order.pop_front();
++        auto it = buckets.find(old_k);
++        if (it != buckets.end() && !it->second.empty()) {
++          commands -= it->second.front().capacity;
++          it->second.erase(it->second.begin());
++        }
++      }
++      if (order.size() > (kCommands * 2)) {
++        order.clear();
++        for (auto &[bk, vec] : buckets)
++          for (size_t i = 0; i < vec.size(); ++i)
++            order.push_back(bk);
+       }
+     }
+ 
+   private:
+     mullion::mutex mutex;
+-    // oldest first
+-    std::deque<Pooled> entries;
++    std::unordered_map<uint64_t, std::vector<Pooled>> buckets;
++    std::deque<uint64_t> order;
+     uint64_t commands = 0;
+   } indirect_command_buffers;
+ 
+diff --git a/src/mullion/mullion_info.cpp b/src/mullion/mullion_info.cpp
+index e261481e..d7c57fce 100644
+--- a/src/mullion/mullion_info.cpp
++++ b/src/mullion/mullion_info.cpp
+@@ -100,8 +100,10 @@ GPUShaderFlags(WMT::Device device) {
+     flags |= SM50_SHADER_FLAG_NO_ATOMIC_MINMAX64;
+   // a NaN texture coordinate is 0 once it is snapped to fixed point (D3D11.3 3.2.4.1), so a sample reads the first
+   // texel of that axis; what Metal's sampler reads for a NaN is not defined. MULLION_SHADER_FLAGS without the flag,
+-  // or d3d11.sampleNaNToZero = False, leaves coordinates as they are
+-  flags |= SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO;
++  // MULLION_SAMPLE_NAN_TO_ZERO=0, or d3d11.sampleNaNToZero = False, leaves coordinates as they are
++  static const bool sample_nan_to_zero = env::getEnvVar("MULLION_SAMPLE_NAN_TO_ZERO") != "0";
++  if (sample_nan_to_zero)
++    flags |= SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO;
+   if (!device.supportsFamily(WMTGPUFamilyApple9))
+     flags |= SM50_SHADER_FLAG_COLLAPSE_CULLED_LINES | SM50_SHADER_FLAG_COHERENT_GROUP_SYNC;
+   return SM50_SHADER_FLAG(flags | SwitchedShaderFlags());
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index ec0b1cea..30d6d78c 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -382,6 +382,12 @@ _CacheReader_get(void *obj) {
+   const char *hoist = getenv("MULLION_AIRCONV_HOIST_LOADS");
+   if (hoist)
+     [key appendBytes:hoist length:strlen(hoist)];
++  const char *temp_o2 = getenv("DXMT_TEMP_O2");
++  if (temp_o2 && *temp_o2) {
++    const char tag = '\x04';
++    [key appendBytes:&tag length:1];
++    [key appendBytes:temp_o2 length:strlen(temp_o2)];
++  }
+   CacheReader *reader = (CacheReader *)params->cache;
+   params->ret_data = (obj_handle_t)[reader get:key];
+   [key release];
+@@ -409,6 +415,12 @@ _CacheWriter_set(void *obj) {
+   const char *hoist = getenv("MULLION_AIRCONV_HOIST_LOADS");
+   if (hoist)
+     [key appendBytes:hoist length:strlen(hoist)];
++  const char *temp_o2 = getenv("DXMT_TEMP_O2");
++  if (temp_o2 && *temp_o2) {
++    const char tag = '\x04';
++    [key appendBytes:&tag length:1];
++    [key appendBytes:temp_o2 length:strlen(temp_o2)];
++  }
+   CacheWriter *writer = (CacheWriter *)params->cache;
+   [writer set:key value:(dispatch_data_t)params->value_data];
+   [key release];
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 016a586f..5405f906 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -6229,6 +6229,169 @@ enum {
+   Metal4BindingStageCount
+ };
+ 
++#define MULLION_PTRSET_TOMBSTONE ((id)(uintptr_t)1)
++
++typedef struct {
++  id *slots;
++  uint32_t cap;
++  uint32_t count;
++  uint32_t used;
++} MullionPtrSet;
++
++static inline uint32_t
++mullion_ptrset_hash(id obj) {
++  uint64_t h = (uint64_t)(uintptr_t)obj;
++  h ^= h >> 16;
++  h *= 0x9e3779b97f4a7c15ULL;
++  return (uint32_t)(h >> 32);
++}
++
++static bool
++mullion_ptrset_init(MullionPtrSet *s, uint32_t cap) {
++  uint32_t c = 64;
++  while (c < cap)
++    c <<= 1;
++  s->slots = calloc(c, sizeof(id));
++  if (!s->slots) {
++    s->cap = s->count = s->used = 0;
++    return false;
++  }
++  s->cap = c;
++  s->count = 0;
++  s->used = 0;
++  return true;
++}
++
++static bool
++mullion_ptrset_grow(MullionPtrSet *s, uint32_t new_cap) {
++  id *ns = calloc(new_cap, sizeof(id));
++  if (!ns)
++    return false;
++  uint32_t mask = new_cap - 1;
++  for (uint32_t i = 0; i < s->cap; i++) {
++    id v = s->slots[i];
++    if (!v || v == MULLION_PTRSET_TOMBSTONE)
++      continue;
++    uint32_t idx = mullion_ptrset_hash(v) & mask;
++    while (ns[idx])
++      idx = (idx + 1) & mask;
++    ns[idx] = v;
++  }
++  free(s->slots);
++  s->slots = ns;
++  s->cap = new_cap;
++  s->used = s->count;
++  return true;
++}
++
++static inline bool
++mullion_ptrset_contains(const MullionPtrSet *s, id obj) {
++  if (!s->cap)
++    return false;
++  uint32_t mask = s->cap - 1;
++  uint32_t idx = mullion_ptrset_hash(obj) & mask;
++  for (;;) {
++    id v = s->slots[idx];
++    if (!v)
++      return false;
++    if (v == obj)
++      return true;
++    idx = (idx + 1) & mask;
++  }
++}
++
++static bool
++mullion_ptrset_ensure_space(MullionPtrSet *s) {
++  if (!s->cap)
++    return mullion_ptrset_init(s, 256);
++  if ((s->used + 1) * 4 >= s->cap * 3) {
++    uint32_t next_cap = (s->count * 2 >= s->cap) ? (s->cap << 1) : s->cap;
++    return mullion_ptrset_grow(s, next_cap);
++  }
++  return true;
++}
++
++// Caller must have ensured obj is not already present and ensured space.
++static inline void
++mullion_ptrset_insert_unchecked(MullionPtrSet *s, id obj) {
++  uint32_t mask = s->cap - 1;
++  uint32_t idx = mullion_ptrset_hash(obj) & mask;
++  for (;;) {
++    id v = s->slots[idx];
++    if (!v) {
++      s->slots[idx] = obj;
++      s->count++;
++      s->used++;
++      return;
++    }
++    if (v == MULLION_PTRSET_TOMBSTONE) {
++      s->slots[idx] = obj;
++      s->count++;
++      return;
++    }
++    idx = (idx + 1) & mask;
++  }
++}
++
++// Removes obj from s without releasing it (transfers retain ownership to caller).
++static inline bool
++mullion_ptrset_take(MullionPtrSet *s, id obj) {
++  if (!s->count)
++    return false;
++  uint32_t mask = s->cap - 1;
++  uint32_t idx = mullion_ptrset_hash(obj) & mask;
++  for (;;) {
++    id v = s->slots[idx];
++    if (!v)
++      return false;
++    if (v == obj) {
++      s->slots[idx] = MULLION_PTRSET_TOMBSTONE;
++      s->count--;
++      return true;
++    }
++    idx = (idx + 1) & mask;
++  }
++}
++
++static inline void
++mullion_ptrset_remove_release(MullionPtrSet *s, id obj) {
++  if (mullion_ptrset_take(s, obj))
++    [obj release];
++}
++
++static void
++mullion_ptrset_release_all(MullionPtrSet *s) {
++  if (s->slots) {
++    for (uint32_t i = 0; i < s->cap; i++) {
++      id v = s->slots[i];
++      if (v && v != MULLION_PTRSET_TOMBSTONE)
++        [v release];
++    }
++    free(s->slots);
++  }
++  s->slots = NULL;
++  s->cap = s->count = s->used = 0;
++}
++
++static void
++mullion_ptrset_union_move(MullionPtrSet *dst, MullionPtrSet *src) {
++  if (!src->slots)
++    return;
++  for (uint32_t i = 0; i < src->cap; i++) {
++    id v = src->slots[i];
++    if (!v || v == MULLION_PTRSET_TOMBSTONE)
++      continue;
++    if (mullion_ptrset_contains(dst, v) || !mullion_ptrset_ensure_space(dst)) {
++      [v release];
++    } else {
++      mullion_ptrset_insert_unchecked(dst, v);
++    }
++  }
++  free(src->slots);
++  src->slots = NULL;
++  src->cap = src->count = src->used = 0;
++}
++
+ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
+ @public
+   id<MTLDevice> device;
+@@ -6243,15 +6406,17 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Buffer : NSObject {
+   // buffers, drawables' textures and uploaded bytes that passes use beside them. `recent` is the allocations last
+   // asked about, by address: a pass binds the same few for each of its draws
+   id<MTLResidencySet> residency;
+-  NSMutableSet *allocations;
++  MullionPtrSet allocations;
+   // what the set holds from the buffer it last served (MullionMetal4Parts): the passes of a frame use much the same
+   // allocations as the last frame's, so the set keeps them, and the commit removes only those this buffer didn't use.
+   // that commit then weighs the change, not the whole set: emptying it and adding everything again cost each buffer
+   // as much as all its draws took to encode. `transient` is what must not outlast the buffer: a drawable's texture,
+   // which its layer takes back only once nothing holds it (and a texture of any IOSurface, as one may be)
+-  NSMutableSet *carried;
++  MullionPtrSet carried;
++  id<MTLAllocation> *pending_add;
++  uint32_t pending_add_count, pending_add_cap;
+   NSMutableArray *transient;
+-  id recent[512];
++  id recent[2048];
+   NSMutableSet *objects;
+   id<MTLBuffer> bytes;
+   uint64_t bytes_used;
+@@ -6323,7 +6488,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
+ @public
+   id<MTLResidencySet> residency;
+   // what `residency` holds, kept alive until a buffer takes the set (MullionMetal4Buffer's `carried`)
+-  NSMutableSet *carried;
++  MullionPtrSet carried;
+   id<MTL4ArgumentTable> tables[Metal4BindingStageCount];
+   // what the tables were made for
+   struct WMTMetal4BindingCounts bindings;
+@@ -6334,7 +6499,7 @@ API_AVAILABLE(macos(26.0)) @interface MullionMetal4Parts : NSObject {
+ - (void)dealloc {
+   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
+     [tables[i] release];
+-  [carried release];
++  mullion_ptrset_release_all(&carried);
+   [residency release];
+   [super dealloc];
+ }
+@@ -6402,7 +6567,7 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
+ - (void)dealloc {
+   dispatch_release(feedback_ready);
+   // the GPU is done with the commands once the buffer's feedback came, and never had those of one not committed
+-  bool done = finished || feedback.status < WMTCommandBufferStatusCommitted;
++  bool done = (finished || feedback.status < WMTCommandBufferStatusCommitted) && pending_add_count == 0;
+   MullionMetal4Parts *parts = done && residency ? [[MullionMetal4Parts alloc] init] : nil;
+   if (parts) {
+     // the next buffer's passes start as with new tables, as a render pass leaves them (MTL4CommandEncoder_endEncoding)
+@@ -6425,17 +6590,28 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
+     }
+     // the set keeps what the buffer used for the next one to take (`carried`), all but what must not outlast it. what
+     // it carried and never committed, when it failed before its commit, is still in it
+-    if (carried)
+-      [allocations unionSet:carried];
++    if (carried.count)
++      mullion_ptrset_union_move(&allocations, &carried);
++    else
++      mullion_ptrset_release_all(&carried);
+     if (transient.count) {
+-      for (id resource in transient)
+-        [residency removeAllocation:resource];
++      NSUInteger tc = transient.count;
++      id<MTLAllocation> *tbuf = malloc(tc * sizeof(*tbuf));
++      if (tbuf) {
++        for (NSUInteger i = 0; i < tc; i++)
++          tbuf[i] = [transient objectAtIndex:i];
++        [residency removeAllocations:tbuf count:tc];
++        free(tbuf);
++      } else {
++        for (id resource in transient)
++          [residency removeAllocation:resource];
++      }
+       [residency commit];
+       for (id resource in transient)
+-        [allocations removeObject:resource];
++        mullion_ptrset_remove_release(&allocations, resource);
+     }
+     parts->carried = allocations;
+-    allocations = nil;
++    allocations = (MullionPtrSet){0};
+     parts->residency = residency;
+     residency = nil;
+     parts->bindings = bindings;
+@@ -6448,8 +6624,11 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
+   for (unsigned i = 0; i < Metal4BindingStageCount; i++)
+     [tables[i] release];
+   [objects release];
+-  [allocations release];
+-  [carried release];
++  mullion_ptrset_release_all(&allocations);
++  mullion_ptrset_release_all(&carried);
++  free(pending_add);
++  pending_add = NULL;
++  pending_add_count = pending_add_cap = 0;
+   [transient release];
+   [buffer release];
+   if (allocator && done) {
+@@ -6475,26 +6654,36 @@ API_AVAILABLE(macos(26.0)) metal4_parts(id<MTL4CommandQueue> queue) {
+ // after (metal4_release_carried): the set may have it until then
+ static void
+ API_AVAILABLE(macos(26.0)) metal4_drop_carried(MullionMetal4Buffer *state) {
+-  NSUInteger count = state->carried.count;
++  if (state->pending_add_count) {
++    [state->residency addAllocations:state->pending_add count:state->pending_add_count];
++    state->pending_add_count = 0;
++  }
++  uint32_t count = state->carried.count;
+   if (count) {
+     id<MTLAllocation> *stale = malloc(count * sizeof(*stale));
+     if (stale) {
+       NSUInteger n = 0;
+-      for (id resource in state->carried)
+-        stale[n++] = resource;
+-      [state->residency removeAllocations:stale count:n];
++      for (uint32_t i = 0; i < state->carried.cap; i++) {
++        id v = state->carried.slots[i];
++        if (v && v != MULLION_PTRSET_TOMBSTONE)
++          stale[n++] = v;
++      }
++      if (n)
++        [state->residency removeAllocations:stale count:n];
+       free(stale);
+     } else {
+-      for (id resource in state->carried)
+-        [state->residency removeAllocation:resource];
++      for (uint32_t i = 0; i < state->carried.cap; i++) {
++        id v = state->carried.slots[i];
++        if (v && v != MULLION_PTRSET_TOMBSTONE)
++          [state->residency removeAllocation:v];
++      }
+     }
+   }
+ }
+ 
+ static void
+ API_AVAILABLE(macos(26.0)) metal4_release_carried(MullionMetal4Buffer *state) {
+-  [state->carried release];
+-  state->carried = nil;
++  mullion_ptrset_release_all(&state->carried);
+ }
+ 
+ static void
+@@ -6502,21 +6691,37 @@ API_AVAILABLE(macos(26.0)) metal4_resident(MullionMetal4Buffer *state, id<MTLAll
+   if (!resource)
+     return;
+   uintptr_t h = (uintptr_t)resource;
+-  id *recent = &state->recent[((h >> 4) ^ (h >> 13)) & 511];
++  id *recent = &state->recent[((h >> 4) ^ (h >> 15)) & 2047];
+   if (*recent == resource)
+     return;
+   *recent = resource;
+-  if (![state->allocations containsObject:resource]) {
+-    [state->allocations addObject:resource];
+-    if (state->carried && [state->carried containsObject:resource]) {
+-      // in the set since the buffer before: it stays
+-      [state->carried removeObject:resource];
+-      return;
++  if (mullion_ptrset_contains(&state->allocations, resource))
++    return;
++  if (!mullion_ptrset_ensure_space(&state->allocations)) {
++    [state fail:nil];
++    return;
++  }
++  if (mullion_ptrset_take(&state->carried, resource)) {
++    // in the set since the buffer before: transfer ownership with zero retain/release traffic
++    mullion_ptrset_insert_unchecked(&state->allocations, resource);
++    return;
++  }
++  [resource retain];
++  mullion_ptrset_insert_unchecked(&state->allocations, resource);
++  if (state->pending_add_count == state->pending_add_cap) {
++    uint32_t next_cap = state->pending_add_cap ? (state->pending_add_cap << 1) : 64;
++    id<MTLAllocation> *next = realloc(state->pending_add, next_cap * sizeof(*next));
++    if (next) {
++      state->pending_add = next;
++      state->pending_add_cap = next_cap;
+     }
+-    [state->residency addAllocation:resource];
+-    if ([resource respondsToSelector:@selector(iosurface)] && [(id<MTLTexture>)resource iosurface])
+-      [state->transient addObject:resource];
+   }
++  if (state->pending_add_count < state->pending_add_cap)
++    state->pending_add[state->pending_add_count++] = resource;
++  else
++    [state->residency addAllocation:resource];
++  if ([resource respondsToSelector:@selector(iosurface)] && [(id<MTLTexture>)resource iosurface])
++    [state->transient addObject:resource];
+ }
+ 
+ static MTLGPUAddress
+@@ -6652,7 +6857,6 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
+     state->event = [(id<MTLSharedEvent>)p->event retain];
+     state->value = p->value;
+     state->bindings = p->bindings;
+-    state->allocations = [[NSMutableSet alloc] init];
+     state->transient = [[NSMutableArray alloc] init];
+     state->objects = [[NSMutableSet alloc] init];
+     state->feedback_ready = dispatch_group_create();
+@@ -6668,18 +6872,20 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
+       state->residency = parts->residency;
+       parts->residency = nil;
+       state->carried = parts->carried;
+-      parts->carried = nil;
++      parts->carried = (MullionPtrSet){0};
+       for (unsigned i = 0; i < Metal4BindingStageCount; i++) {
+         state->tables[i] = parts->tables[i];
+         parts->tables[i] = nil;
+       }
+     }
+     [parts release];
++    uint32_t init_cap = state->carried.cap > 256 ? state->carried.cap : 256;
++    bool alloc_ok = mullion_ptrset_init(&state->allocations, init_cap);
+     if (!state->residency)
+       state->residency =
+           [state->device newResidencySetWithDescriptor:[[[MTLResidencySetDescriptor alloc] init] autorelease]
+                                                  error:nil];
+-    if (!state->buffer || !state->allocator || !state->residency || !state->objects || !state->allocations ||
++    if (!state->buffer || !state->allocator || !state->residency || !state->objects || !alloc_ok ||
+         !state->transient) {
+       [state fail:nil];
+       p->ret = (obj_handle_t)state;
+@@ -7618,12 +7824,16 @@ API_AVAILABLE(macos(26.0)) metal4_render(MullionMetal4Encoder *state, const stru
+     }
+     case WMTRenderCommandDrawIndexedIndirect: {
+       struct wmtcmd_render_draw_indexed_indirect *body = (struct wmtcmd_render_draw_indexed_indirect *)next;
+-      metal4_resident(state->owner, (id<MTLAllocation>)body->index_buffer);
++      if (body->index_buffer != last_ib) {
++        last_ib = body->index_buffer;
++        last_ib_addr = metal4_address(state->owner, last_ib);
++        last_ib_len = [(id<MTLBuffer>)last_ib length];
++      }
+       [encoder
+           drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
+                       indexType:(MTLIndexType)body->index_type
+-                    indexBuffer:metal4_address(state->owner, body->index_buffer) + body->index_buffer_offset
+-              indexBufferLength:[(id<MTLBuffer>)body->index_buffer length] - body->index_buffer_offset
++                    indexBuffer:last_ib_addr + body->index_buffer_offset
++              indexBufferLength:last_ib_len - body->index_buffer_offset
+                  indirectBuffer:metal4_address(state->owner, body->indirect_args_buffer) + body->indirect_args_offset];
+       break;
+     }

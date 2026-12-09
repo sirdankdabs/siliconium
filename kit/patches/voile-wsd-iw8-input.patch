@@ -1,0 +1,441 @@
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -13,11 +13,14 @@
+  */
+ #import <Cocoa/Cocoa.h>
+ #import <Metal/Metal.h>
++#import <MetalFX/MetalFX.h>
+ #import <QuartzCore/QuartzCore.h>
+ #import <Carbon/Carbon.h> /* kVK_* */
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <os/lock.h>
++#include <pthread.h>
+ #include <signal.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+@@ -27,6 +30,7 @@
+ #include <unistd.h>
+ 
+ #include <AudioToolbox/AudioToolbox.h>
++#include <IOKit/hid/IOHIDManager.h>
+ #include <IOKit/pwr_mgt/IOPMLib.h>
+ #include <stdatomic.h>
+ #include "wsd_protocol.h"
+@@ -66,10 +70,38 @@
+ static BOOL g_terminate_pending;   /* a logout, restart or shutdown waits for the clients to leave */
+ static id<NSObject> g_app_nap_off;  /* the activity that keeps App Nap off for as long as wsd runs */
+ 
++/* Siliconium IW8 input + MetalFX Spatial extensions:
++ * - WSD_HIDMOUSE (default 1): direct IOHIDManager relative mouse deltas on a USER_INTERACTIVE thread when
++ *   Input Monitoring is already granted (CGPreflightListenEventAccess == true; never prompts), bypassing
++ *   WindowServer / third-party kCGSessionEventTap stalls (LinearMouse, BetterMouse, etc.).
++ * - WSD_MOUSE_COALESCE_US (default 4000 = 250 Hz, 0 disables): lossless coalescing of high-polling-rate
++ *   (1000 Hz) relative mouse deltas so wsd.sock & wineserver are not flooded by 2,000 IPC/s (which starves
++ *   WASD key events). Flushed with 0 ms latency before any key/button/wheel event.
++ * - WSD_METALFX (default 0): optional MetalFX Spatial upscaling when input buffer is smaller than the
++ *   layer's native Retina backing resolution (clamped to <=2x per axis), preserving framebufferOnly = YES.
++ */
++static BOOL g_metalfx_enabled;
++static BOOL g_hid_enabled = YES;
++static uint32_t g_mouse_coalesce_us = 4000;
++static os_unfair_lock g_rel_lock = OS_UNFAIR_LOCK_INIT;
++static __weak id g_rel_target;       /* WsdWindow currently capturing relative mouse */
++static BOOL g_hid_active;
++static atomic_bool g_hid_thread_running;
++static double g_rel_acc_x, g_rel_acc_y;
++static uint32_t g_rel_acc_flags;
++static uint64_t g_rel_acc_ns;
++static uint64_t g_hid_last_ns;
++static BOOL g_rel_flush_scheduled;
++static uint64_t g_rel_last_send_ns;
++
++static void rel_sync_target(id target);
++static void rel_flush_now(void);
++
+ /* A window holding the pointer that shows no new frame for this long gives it back (see -checkStalled:). */
+ #define STALL_NS (5 * NSEC_PER_SEC)
+ 
+ static void restore_input_state(void) {
++  rel_sync_target(nil);
+   if (g_relative_global) {
+     CGAssociateMouseAndMouseCursorPosition(true);
+     g_relative_global = NO;
+@@ -228,6 +260,11 @@
+ @property BOOL topmost; /* WSD_STYLE_TOPMOST (HWND_TOPMOST): above the windows that are not */
+ /* the mac keycodes the client was last told are down */
+ @property(strong) NSMutableIndexSet *heldKeys;
++/* cached MetalFX Spatial scaler + private output texture (used only when WSD_METALFX=1) */
++@property(strong) id fxScaler;
++@property(strong) id<MTLTexture> fxOutputTex;
++@property uint32_t fxInW, fxInH, fxOutW, fxOutH;
++@property MTLPixelFormat fxFmt;
+ - (void)sendEvent:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra;
+ - (void)noteKey:(uint32_t)code down:(BOOL)down;
+ - (NSWindowLevel)levelForActive:(BOOL)active;
+@@ -241,7 +278,154 @@
+ @end
+ 
+ static __weak WsdWindow *g_focus_wanted; /* WINDOW_FOCUS while wsd was not active: made key once it is */
++
++static void rel_flush_now(void) {
++  double dx = 0.0, dy = 0.0;
++  uint32_t flags = 0;
++  uint64_t ts = 0;
++  WsdWindow *target = nil;
++
++  os_unfair_lock_lock(&g_rel_lock);
++  dx = g_rel_acc_x;
++  dy = g_rel_acc_y;
++  flags = g_rel_acc_flags;
++  ts = g_rel_acc_ns;
++  target = (WsdWindow *)g_rel_target;
++  g_rel_acc_x = 0.0;
++  g_rel_acc_y = 0.0;
++  g_rel_acc_flags = 0;
++  g_rel_flush_scheduled = NO;
++  if (dx != 0.0 || dy != 0.0) g_rel_last_send_ns = now_ns();
++  os_unfair_lock_unlock(&g_rel_lock);
++
++  if (target && !target.stalled && target.relative && (dx != 0.0 || dy != 0.0)) {
++    struct wsd_ev_relative r = {target.windowId, flags, (float)dx, (float)dy, ts ?: now_ns()};
++    [target sendEvent:WSD_EV_RELATIVE payload:&r len:sizeof(r) extra:nil];
++  }
++}
++
++static void rel_sync_target(id target) {
++  rel_flush_now();
++  os_unfair_lock_lock(&g_rel_lock);
++  g_rel_target = target;
++  g_hid_active = (target != nil);
++  g_rel_acc_x = 0.0;
++  g_rel_acc_y = 0.0;
++  g_rel_acc_flags = 0;
++  os_unfair_lock_unlock(&g_rel_lock);
++}
++
++static void rel_enqueue(WsdWindow *w, double dx, double dy, uint32_t flags, uint64_t ts_ns, BOOL from_hid) {
++  if (dx == 0.0 && dy == 0.0) return;
++  uint64_t now = now_ns();
++  uint64_t interval_ns = (uint64_t)g_mouse_coalesce_us * 1000ULL;
++  BOOL schedule = NO;
++  uint64_t delay_ns = 0;
++
++  os_unfair_lock_lock(&g_rel_lock);
++  if (from_hid) {
++    if (!g_hid_active) {
++      os_unfair_lock_unlock(&g_rel_lock);
++      return;
++    }
++    g_hid_last_ns = now;
++  } else {
++    if (g_rel_target != w) {
++      g_rel_target = w;
++      g_rel_acc_x = 0.0;
++      g_rel_acc_y = 0.0;
++      g_rel_acc_flags = 0;
++    }
++  }
++  g_rel_acc_x += dx;
++  g_rel_acc_y += dy;
++  g_rel_acc_flags |= flags;
++  g_rel_acc_ns = ts_ns ?: now;
++  if (!g_rel_flush_scheduled) {
++    uint64_t elapsed = (now > g_rel_last_send_ns) ? (now - g_rel_last_send_ns) : interval_ns;
++    g_rel_flush_scheduled = YES;
++    schedule = YES;
++    if (interval_ns > 0 && elapsed < interval_ns)
++      delay_ns = interval_ns - elapsed;
++  }
++  os_unfair_lock_unlock(&g_rel_lock);
++
++  if (!schedule) return;
++  if (delay_ns == 0) {
++    if (from_hid)
++      dispatch_async(dispatch_get_main_queue(), ^{ rel_flush_now(); });
++    else
++      rel_flush_now();
++  } else {
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay_ns), dispatch_get_main_queue(), ^{
++      rel_flush_now();
++    });
++  }
++}
++
++static void hid_mouse_value_cb(void *ctx, IOReturn res, void *sender, IOHIDValueRef val) {
++  (void)ctx; (void)res; (void)sender;
++  if (!val) return;
++  IOHIDElementRef elem = IOHIDValueGetElement(val);
++  if (!elem) return;
++  if (IOHIDElementGetUsagePage(elem) != kHIDPage_GenericDesktop) return;
++  uint32_t usage = IOHIDElementGetUsage(elem);
++  if (usage != kHIDUsage_GD_X && usage != kHIDUsage_GD_Y) return;
++  if (!IOHIDElementIsRelative(elem)) return;
++  CFIndex delta = IOHIDValueGetIntegerValue(val);
++  if (delta == 0) return;
++  double dx = (usage == kHIDUsage_GD_X) ? (double)delta : 0.0;
++  double dy = (usage == kHIDUsage_GD_Y) ? (double)delta : 0.0;
++  rel_enqueue(nil, dx, dy, 0, now_ns(), YES);
++}
++
++static void *hid_mouse_thread_main(void *arg) {
++  (void)arg;
++  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++  IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
++  if (!mgr) return NULL;
++  int page = kHIDPage_GenericDesktop, usage = kHIDUsage_GD_Mouse;
++  CFStringRef keys[2] = {CFSTR(kIOHIDDeviceUsagePageKey), CFSTR(kIOHIDDeviceUsageKey)};
++  CFNumberRef vals[2] = {
++      CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page),
++      CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage),
++  };
++  CFDictionaryRef match = CFDictionaryCreate(kCFAllocatorDefault, (const void **)keys, (const void **)vals, 2,
++                                             &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++  CFRelease(vals[0]);
++  CFRelease(vals[1]);
++  IOHIDManagerSetDeviceMatching(mgr, match);
++  CFRelease(match);
++  IOHIDManagerRegisterInputValueCallback(mgr, hid_mouse_value_cb, NULL);
++  CFRunLoopRef rl = CFRunLoopGetCurrent();
++  IOHIDManagerScheduleWithRunLoop(mgr, rl, kCFRunLoopDefaultMode);
++  IOReturn ret = IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone);
++  if (ret != kIOReturnSuccess) {
++    LOG("IOHIDManager mouse open failed (0x%x), using NSEvent relative deltas", (unsigned)ret);
++    IOHIDManagerUnscheduleFromRunLoop(mgr, rl, kCFRunLoopDefaultMode);
++    CFRelease(mgr);
++    return NULL;
++  }
++  atomic_store_explicit(&g_hid_thread_running, true, memory_order_release);
++  LOG("direct IOHIDManager relative mouse active (coalesce %u us)", g_mouse_coalesce_us);
++  CFRunLoopRun();
++  atomic_store_explicit(&g_hid_thread_running, false, memory_order_release);
++  IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
++  CFRelease(mgr);
++  return NULL;
++}
+ 
++static void setup_hid_mouse(void) {
++  if (!g_hid_enabled) return;
++  if (!CGPreflightListenEventAccess()) {
++    LOG("Input Monitoring not granted; using coalesced NSEvent relative mouse (%u us)", g_mouse_coalesce_us);
++    return;
++  }
++  pthread_t th;
++  if (pthread_create(&th, NULL, hid_mouse_thread_main, NULL) == 0)
++    pthread_detach(th);
++}
++
+ /* How long a started output stream waits for its device before the clock reads its ring: longer than a device that
+  * is ready takes to start a unit, shorter than a game waits for its sound to move (see audio_clock_tick). */
+ #define AUDIO_PATIENCE_NS (100 * NSEC_PER_MSEC)
+@@ -772,6 +956,9 @@
+   return type && KBGetLayoutType((int16_t)type) == kKeyboardISO ? WSD_KEY_ISO : 0;
+ }
+ - (void)key:(NSEvent *)e down:(BOOL)down {
++  /* Suppress redundant macOS auto-repeat keyDown flood during FPS relative capture (holding WASD). */
++  if (down && e.isARepeat && self.ww.relative) return;
++  rel_flush_now();
+   struct wsd_ev_key k = {self.ww.windowId,
+                          (down ? WSD_KEY_DOWN : 0) | (e.isARepeat ? WSD_KEY_REPEAT : 0) | [self iso:e] | [self synth],
+                          e.keyCode, (uint32_t)(e.modifierFlags >> 16), [self evNs:e]};
+@@ -782,6 +969,7 @@
+ - (void)keyDown:(NSEvent *)e { [self key:e down:YES]; }
+ - (void)keyUp:(NSEvent *)e { [self key:e down:NO]; }
+ - (void)flagsChanged:(NSEvent *)e {
++  rel_flush_now();
+   NSEventModifierFlags bit = 0;
+   switch (e.keyCode) {
+   case kVK_Shift: case kVK_RightShift: bit = NSEventModifierFlagShift; break;
+@@ -798,6 +986,7 @@
+   [self.ww sendEvent:WSD_EV_KEY payload:&k len:sizeof(k) extra:nil];
+ }
+ - (void)button:(NSEvent *)e which:(uint32_t)b down:(BOOL)down {
++  rel_flush_now();
+   struct wsd_ev_button m = {self.ww.windowId, b, down, (uint32_t)(e.modifierFlags >> 16), 0, 0, [self evNs:e]};
+   [self pixelPoint:e x:&m.x y:&m.y];
+   [self.ww sendEvent:WSD_EV_BUTTON payload:&m len:sizeof(m) extra:nil];
+@@ -818,6 +1007,16 @@
+   }
+   if (w.relative) {
+     if (w.stalled) return; /* the user's pointer, not the game's camera: a stopped game would get it all at once */
++    if (!g_injecting && atomic_load_explicit(&g_hid_thread_running, memory_order_acquire)) {
++      uint64_t last_hid = 0;
++      BOOL active = NO;
++      os_unfair_lock_lock(&g_rel_lock);
++      active = g_hid_active && (g_rel_target == w);
++      last_hid = g_hid_last_ns;
++      os_unfair_lock_unlock(&g_rel_lock);
++      if (active && last_hid && (now_ns() - last_hid < 250000000ULL))
++        return; /* IOHIDManager already delivered raw relative deltas without kCGSessionEventTap stalls */
++    }
+     double dx = e.deltaX, dy = e.deltaY;
+     if (fabs(dx - jump.x) + fabs(dy - jump.y) < fabs(dx) + fabs(dy)) { /* never for a zero jump */
+       LOG("window %u: first move after a pointer warp (%.0f,%.0f) taken as (%.0f,%.0f)", w.windowId, dx, dy,
+@@ -825,8 +1024,7 @@
+       dx -= jump.x;
+       dy -= jump.y;
+     }
+-    struct wsd_ev_relative r = {w.windowId, [self synth], (float)dx, (float)dy, [self evNs:e]};
+-    [w sendEvent:WSD_EV_RELATIVE payload:&r len:sizeof(r) extra:nil];
++    rel_enqueue(w, dx, dy, [self synth], [self evNs:e], NO);
+     return;
+   }
+   /* the mouse moves macOS queued before a CURSOR_WARP still carry the place the pointer left */
+@@ -862,6 +1060,7 @@
+ - (void)otherMouseDragged:(NSEvent *)e { [self motion:e]; }
+ - (void)cursorUpdate:(NSEvent *)e { [shown_cursor() set]; }
+ - (void)scrollWheel:(NSEvent *)e {
++  rel_flush_now();
+   uint32_t flags = e.hasPreciseScrollingDeltas ? WSD_WHEEL_PRECISE : 0;
+   if (flags) {
+     if (e.phase != NSEventPhaseNone) flags |= WSD_WHEEL_GESTURE;
+@@ -965,6 +1164,7 @@
+   if (self.relative && !g_relative_global && !self.stalled) {
+     CGError e = CGAssociateMouseAndMouseCursorPosition(false);
+     g_relative_global = (e == kCGErrorSuccess);
++    if (g_relative_global) rel_sync_target(self);
+     LOG("window %u: focus back, relative mouse resumed (%d)", self.windowId, e);
+   }
+   struct wsd_window_flag f = {self.windowId, 1};
+@@ -979,6 +1179,7 @@
+    * user their cursor back at once, whatever the game does with the focus event (2026-10-03 session: the cursor
+    * stayed captured and the user had to kill wsd). */
+   if (self.relative && g_relative_global) {
++    rel_sync_target(nil);
+     CGAssociateMouseAndMouseCursorPosition(true);
+     g_relative_global = NO;
+     LOG("window %u: focus lost, relative mouse suspended", self.windowId);
+@@ -995,6 +1196,7 @@
+   if (self.stalled || !self.shownNs || now - self.shownNs < STALL_NS || (!self.relative && !self.clip)) return;
+   self.stalled = YES;
+   if (self.relative && g_relative_global) {
++    rel_sync_target(nil);
+     CGAssociateMouseAndMouseCursorPosition(true);
+     g_relative_global = NO;
+   }
+@@ -1012,6 +1214,7 @@
+   if (take) {
+     e = CGAssociateMouseAndMouseCursorPosition(false);
+     g_relative_global = (e == kCGErrorSuccess);
++    if (g_relative_global) rel_sync_target(self);
+   }
+   sync_cursor();
+   if (take)
+@@ -1181,16 +1384,80 @@
+   if (redisplay) self.redisplay = NO;
+   else { self.pendingBuffer = nil; self.lastBuffer = b; self.redisplayTries = 0; self.overlayGone = NO; }
+   CGSize want = CGSizeMake(b.width, b.height);
++  id<MTLTexture> srcTex = b.texture;
++  BOOL useFX = NO;
++  if (g_metalfx_enabled) {
++    if (@available(macOS 13.0, *)) {
++      if ([MTLFXSpatialScalerDescriptor class] && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev]) {
++        NSScreen *scr = self.window.screen ?: primary_screen();
++        CGFloat sf = scr ? scr.backingScaleFactor : 1.0;
++        CGSize bs = self.layer.bounds.size;
++        uint32_t outW = (uint32_t)llround(bs.width * sf);
++        uint32_t outH = (uint32_t)llround(bs.height * sf);
++        if (outW > b.width * 2) outW = b.width * 2;
++        if (outH > b.height * 2) outH = b.height * 2;
++        if (outW > b.width && outH > b.height && b.width >= 320 && b.height >= 240) {
++          if (!self.fxScaler || self.fxInW != b.width || self.fxInH != b.height ||
++              self.fxOutW != outW || self.fxOutH != outH || self.fxFmt != b.texture.pixelFormat) {
++            MTLFXSpatialScalerDescriptor *fd = [MTLFXSpatialScalerDescriptor new];
++            fd.colorTextureFormat = b.texture.pixelFormat;
++            fd.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
++            fd.inputWidth = b.width;
++            fd.inputHeight = b.height;
++            fd.outputWidth = outW;
++            fd.outputHeight = outH;
++            fd.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
++            id<MTLFXSpatialScaler> sc = [fd newSpatialScalerWithDevice:g_dev];
++            id<MTLTexture> fxTex = nil;
++            if (sc) {
++              MTLTextureDescriptor *otd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                             width:outW height:outH mipmapped:NO];
++              otd.storageMode = MTLStorageModePrivate;
++              otd.usage = sc.outputTextureUsage | MTLTextureUsageShaderRead;
++              fxTex = [g_dev newTextureWithDescriptor:otd];
++            }
++            if (sc && fxTex) {
++              self.fxScaler = sc;
++              self.fxOutputTex = fxTex;
++              self.fxInW = b.width; self.fxInH = b.height;
++              self.fxOutW = outW; self.fxOutH = outH;
++              self.fxFmt = b.texture.pixelFormat;
++              LOG("window %u %s: MetalFX Spatial active %ux%u -> %ux%u", self.windowId,
++                  self.isOverlay ? "overlay" : "base", b.width, b.height, outW, outH);
++            } else {
++              self.fxScaler = nil;
++              self.fxOutputTex = nil;
++            }
++          }
++          if (self.fxScaler && self.fxOutputTex) {
++            want = CGSizeMake(self.fxOutW, self.fxOutH);
++            useFX = YES;
++          }
++        }
++      }
++    }
++  }
+   if (!CGSizeEqualToSize(self.layer.drawableSize, want)) self.layer.drawableSize = want;
+ 
++  id<MTLCommandBuffer> cb = [g_queue commandBuffer];
++  if (useFX) {
++    if (@available(macOS 13.0, *)) {
++      id<MTLFXSpatialScaler> sc = (id<MTLFXSpatialScaler>)self.fxScaler;
++      sc.colorTexture = b.texture;
++      sc.inputContentWidth = b.width;
++      sc.inputContentHeight = b.height;
++      sc.outputTexture = self.fxOutputTex;
++      [sc encodeToCommandBuffer:cb];
++      srcTex = self.fxOutputTex;
++    }
++  }
+   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+   rp.colorAttachments[0].texture = d.texture;
+   rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+-  id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+   id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+   [enc setRenderPipelineState:g_pipe];
+-  [enc setFragmentTexture:b.texture atIndex:0];
++  [enc setFragmentTexture:srcTex atIndex:0];
+   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+   [enc endEncoding];
+ 
+@@ -1878,6 +2145,7 @@
+       if (e != kCGErrorSuccess) { [self error:type code:e]; break; }
+       w.relative = on;
+       g_relative_global = on;
++      rel_sync_target(on ? w : nil);
+     }
+     break;
+   }
+@@ -2528,6 +2796,17 @@
+     setvbuf(stderr, NULL, _IOLBF, 0);
+     if (render_percent) g_render_percent = parse_render_percent(render_percent);
+     g_probe_enabled = getenv("WSD_LATENCY_PROBE") != NULL;
++    {
++      const char *v;
++      if ((v = getenv("WSD_METALFX")) && v[0] == '1') g_metalfx_enabled = YES;
++      if ((v = getenv("WSD_HIDMOUSE")) && v[0] == '0') g_hid_enabled = NO;
++      if ((v = getenv("WSD_MOUSE_COALESCE_US")) && *v) {
++        long us = strtol(v, NULL, 10);
++        if (us < 0) us = 0;
++        if (us > 16000) us = 16000;
++        g_mouse_coalesce_us = (uint32_t)us;
++      }
++    }
+ 
+     g_dev = MTLCreateSystemDefaultDevice();
+     g_queue = [g_dev newCommandQueue];
+@@ -2632,6 +2911,7 @@
+     LOG("render percent: requested %s, applied %d; the screen's scale %.3f reaches the clients as %.3f (desktop %ux%u px)",
+         render_percent ?: "none", g_render_percent, primary_screen().backingScaleFactor, backing_scale(nil),
+         shown.display_width_px, shown.display_height_px);
++    setup_hid_mouse();
+     [NSApp run];
+   }
+   return 0;

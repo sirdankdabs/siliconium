@@ -234,6 +234,10 @@ if args.count == 2 && args[1] == "info" {
     """)
   exit(0)
 }
+if args.count == 2 && args[1] == "restore-gamma" {
+  CGDisplayRestoreColorSyncSettings()
+  exit(0)
+}
 if args.count == 5 && args[1] == "set", let w = Int(args[2]), let h = Int(args[3]), let hz = Double(args[4]) {
   guard let mode = oneX(w, h).min(by: { abs($0.refreshRate - hz) < abs($1.refreshRate - hz) }) else {
     say("no 1x \(w)x\(h) mode"); exit(1)

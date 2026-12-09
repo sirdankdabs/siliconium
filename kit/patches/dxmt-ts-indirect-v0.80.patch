@@ -1,0 +1,143 @@
+DXMT v0.80 (589adb7) indirect tessellation/GS marshaling + maxTessFactor fixes,
+built into kit/payload/steam/aw-d3d11.dll (on top of the 6 existing DXMT v0.80
+patches including dxmt-mesh-no-ps-v0.80.patch).
+
+Three upstream DXMT fixes (3Shain/dxmt after v0.80):
+1. aadf0fb (src/dxmt/dxmt_command.metal): ts_draw_arguments_marshal and
+   gs_draw_arguments_marshal were missing `index++` in their `for (;;)` loop,
+   dropping/corrupting all subsequent draws in multi-draw indirect tessellation
+   batches (caused missing rectangular terrain patches in MW2 Remastered).
+2. 46911d7 (src/dxmt/dxmt_command.metal + src/d3d11/d3d11_context_impl.cpp):
+   GPU-culled indirect tessellation draws with `draw_arguments.x == 0` underflowed
+   `(patch_count_per_instance - 1u)` to `0xFFFFFFFF` -> dispatched 2,147,483,648
+   object threadgroups -> hundreds of `kIOGPUCommandBufferCallbackErrorOutOfMemory`
+   errors per session in MW2 Remastered (`tsIdxInd` ~1,200/120 commits). Also
+   guards `x * y` overflow with 64-bit multiply and skips 0-count `Draw` /
+   `DrawInstanced` / `DrawIndexed` / `DrawIndexedInstanced` calls early.
+3. ef11653 (src/d3d11/d3d11_pipeline_ts.cpp): implements `d3d11.maxTessFactor`
+   (1..64, opt-in; default 0 leaves stock clamping untouched). Setting
+   `d3d11.maxTessFactor=4` for MW2 Remastered (H2_TESS_FACTOR=4) preserves 3D
+   terrain displacement while cutting GPU time by ~17% (93.3 -> 101.0 FPS on M1 Pro).
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1238,6 +1238,8 @@ public:
+   void
+   STDMETHODCALLTYPE
+   Draw(UINT VertexCount, UINT StartVertexLocation) override {
++    if (unlikely(!VertexCount))
++      return;
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+     WMTPrimitiveType Primitive;
+@@ -1269,10 +1271,10 @@ public:
+   void
+   STDMETHODCALLTYPE
+   DrawIndexed(UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation) override {
++    if (unlikely(!IndexCount))
++      return;
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+-    if (!IndexCount)
+-      return;
+     WMTPrimitiveType Primitive;
+     uint32_t ControlPointCount;
+     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
+@@ -1312,6 +1314,8 @@ public:
+   DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
+                 UINT StartInstanceLocation) override {
++    if (unlikely(!VertexCountPerInstance || !InstanceCount))
++      return;
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+     WMTPrimitiveType Primitive;
+@@ -1351,10 +1355,10 @@ public:
+   DrawIndexedInstanced(UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation,
+                        INT BaseVertexLocation, UINT StartInstanceLocation) override {
++    if (unlikely(!IndexCountPerInstance || !InstanceCount))
++      return;
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+-    if (!IndexCountPerInstance || !InstanceCount)
+-      return;
+     WMTPrimitiveType Primitive;
+     uint32_t ControlPointCount;
+     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -1,5 +1,6 @@
+ #include "Metal.hpp"
+ #include "airconv_public.h"
++#include "config/config.hpp"
+ #include "d3d11_device.hpp"
+ #include "d3d11_pipeline.hpp"
+ #include "d3d11_shader.hpp"
+@@ -37,8 +38,14 @@ public:
+       // indeed this value might be too conservative
+       max_potential_factor = std::min(8u, max_potential_factor);
+     }
+-    if ((float)max_potential_factor < hull_reflection.Tessellator.MaxFactor) {
+-      WARN("maxtessfactor(", hull_reflection.Tessellator.MaxFactor,
++    auto expected_tess_factor = hull_reflection.Tessellator.MaxFactor;
++    if (uint32_t tess_factor_config = Config::getInstance().getOption<int32_t>("d3d11.maxTessFactor", 0);
++        tess_factor_config >= 1 && tess_factor_config <= 64) {
++      expected_tess_factor = (float)tess_factor_config;
++      max_potential_factor = std::min(tess_factor_config, max_potential_factor);
++    }
++    if ((float)max_potential_factor < expected_tess_factor) {
++      WARN("maxtessfactor(", expected_tess_factor,
+            ") is too large for a mesh pipeline. Clamping to ",
+            max_potential_factor);
+     }
+diff --git a/src/dxmt/dxmt_command.metal b/src/dxmt/dxmt_command.metal
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -382,9 +382,10 @@ struct DXMTTSDispatchMarshal {
+ 
+     device DXMTDispatchArguments& output = task.dispatch_arguments_out;
+ 
+-    uint patch_count_per_instance = task.draw_arguments.x / (uint)task.control_point_count;
+-    uint x = (patch_count_per_instance - 1) / task.patch_per_group + 1;
+-    if (x * task.draw_arguments.y > task.max_object_threadgroups) {
++    uint patch_count_per_instance = task.control_point_count ? (task.draw_arguments.x / (uint)task.control_point_count) : 0u;
++    uint x = patch_count_per_instance ? ((patch_count_per_instance - 1u) / task.patch_per_group + 1u) : 0u;
++    if (patch_count_per_instance == 0u || task.draw_arguments.y == 0u ||
++        (ulong)x * (ulong)task.draw_arguments.y > task.max_object_threadgroups) {
+       output.x = 0;
+       output.y = 0;
+       output.z = 0;
+@@ -396,11 +397,12 @@ struct DXMTTSDispatchMarshal {
+ 
+     if (task.end_of_command)
+       break;
++    index++;
+   };
+ }
+ 
+ struct DXMTGSDispatchMarshal {
+-  constant uint2& draw_arguments; // (vertex|index_count, index_count)
++  constant uint2& draw_arguments; // (vertex|index_count, instance_count)
+   device DXMTDispatchArguments& dispatch_arguments_out;
+   ulong max_object_threadgroups;
+   uint vertex_count_per_warp;
+@@ -416,8 +418,9 @@ struct DXMTGSDispatchMarshal {
+ 
+     device DXMTDispatchArguments& output = task.dispatch_arguments_out;
+ 
+-    uint x = (task.draw_arguments.x - 1) / task.vertex_count_per_warp + 1;
+-    if (x * task.draw_arguments.y > task.max_object_threadgroups) {
++    uint x = task.draw_arguments.x ? ((task.draw_arguments.x - 1u) / task.vertex_count_per_warp + 1u) : 0u;
++    if (task.draw_arguments.x == 0u || task.draw_arguments.y == 0u ||
++        (ulong)x * (ulong)task.draw_arguments.y > task.max_object_threadgroups) {
+       output.x = 0;
+       output.y = 0;
+       output.z = 0;
+@@ -429,6 +432,7 @@ struct DXMTGSDispatchMarshal {
+ 
+     if (task.end_of_command)
+       break;
++    index++;
+   };
+ }

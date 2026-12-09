@@ -40,7 +40,7 @@ struct SettingsView: View {
                         Text(folder.path).font(.system(size: 11)).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                         Spacer()
-                        if game.usesPlutonium || game == .iw4 || game == .cod4x || game == .iw7mod || game == .boiii {
+                        if game.usesPlutonium || game == .iw4 || game == .cod4x || game == .iw7mod || game == .horizonmw || game == .iw8mod || game == .boiii {
                             Button("Change…") {
                                 state.chooseFolder(for: game)
                                 close()
@@ -52,7 +52,7 @@ struct SettingsView: View {
                 }
             }
             Section("Play") {
-                if !game.usesPlutonium && game != .cod4x && game != .iw7mod && game != .ownFiles {
+                if !game.usesPlutonium && game != .cod4x && game != .iw7mod && game != .horizonmw && game != .iw8mod && game != .ownFiles {
                     TextField("Player name (offline)", text: $name)
                 }
                 Picker("Frame-rate cap", selection: $fps) {
@@ -111,11 +111,17 @@ struct SettingsView: View {
                 } else if game == .iw7mod {
                     Text("Infinite Warfare has its own controller support: it asks to switch to the gamepad when one is connected, and keeps its controller settings in the game (Options → Controls).")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
+                } else if game == .horizonmw {
+                    Text("Modern Warfare Remastered (Horizon MW) has native controller support: connect an Xbox or PlayStation controller and configure its settings in-game (Options → Controls).")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                } else if game == .iw8mod {
+                    Text("Modern Warfare (2019) via IW8-Mod has native controller support: connect an Xbox or PlayStation controller and select Controller as your aiming input device in-game.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else if game == .cod4x {
                     Text("Call of Duty 4 has no controller support on PC: Siliconium plays your controller as keyboard and mouse, as for Steam's Call of Duty 4 (the keyboard keeps your own bindings).")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else if game == .ownFiles {
-                    Text("Call of Duty, United Offensive, Call of Duty 2, Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 use Siliconium's controller mapping automatically (or native controller support with IW3SP-MOD / IW-Pad). Black Ops II, Ghosts, Advanced Warfare and WWII use native controller support.")
+                    Text("Call of Duty, United Offensive, Call of Duty 2, Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 use Siliconium's controller mapping automatically (or native controller support with IW3SP-MOD / IW-Pad). Black Ops II, Ghosts, Advanced Warfare, Modern Warfare Remastered, WWII and Modern Warfare 2 Remastered use native controller support.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                     HStack {
                         Text("Stick deadzone (Black Ops II)")
@@ -176,6 +182,175 @@ struct SettingsView: View {
         state.settings["STICK_DEADZONE"] = String(format: "%.2f", deadzone)
         state.settings["PLAYER_NAME"] = name
         state.settings["BO2_MODS"] = mods
+        state.settings.save()
+        state.refreshStatusSnapshot()
+    }
+}
+
+/// Per-title settings panel for Steam Library and Offline ("Your Own Game Files") games.
+struct SteamTitleSettingsView: View {
+    @EnvironmentObject var state: AppState
+    let target: SteamSettingsTarget
+    var close: () -> Void
+    @State private var fps = "global"
+    @State private var patches: [String: Bool] = [:]
+
+    private var titlePatches: [SteamTitlePatch] {
+        SteamTitlePatch.forTitle(target.id, isOffline: target.isOffline)
+    }
+    private var maxFpsKey: String { "STEAM_\(target.id.uppercased())_MAXFPS" }
+    private var globalMaxFps: String? { state.settings["MAXFPS"] }
+    private var isQ3Title: Bool { target.id == "cod1" || target.id == "uo" || target.id == "cod2" }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("\(target.title) settings").font(.system(size: 15, weight: .bold))
+                Spacer()
+                Button(action: close) {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Close without saving")
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
+            form
+        }
+        .frame(width: 540, height: 560)
+        .onAppear(perform: load)
+    }
+
+    private var form: some View {
+        Form {
+            if let path = target.folderPath, !path.isEmpty {
+                let folder = URL(fileURLWithPath: path)
+                Section("Game folder") {
+                    HStack {
+                        Text(folder.path).font(.system(size: 11)).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        Spacer()
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+                    }
+                }
+            }
+            Section("Play") {
+                Picker("Frame-rate cap", selection: $fps) {
+                    if let g = globalMaxFps {
+                        Text("Global default (\(g == "0" ? "No cap" : "\(g) FPS"))").tag("global")
+                        Text("Monitor's refresh rate").tag("auto")
+                    } else {
+                        Text("Monitor's refresh rate").tag("global")
+                    }
+                    Text("240").tag("240")
+                    Text("160").tag("160")
+                    if isQ3Title { Text("125 (classic Q3)").tag("125") }
+                    Text("120").tag("120")
+                    Text("80").tag("80")
+                    Text("60").tag("60")
+                    Text("No cap").tag("0")
+                }
+                if target.id == "cod1" {
+                    Text("When COD1Plus (1.6X) is selected, competitive rulesets clamp com_maxfps to 43–250 (125 or your display's refresh rate is recommended).")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            }
+            Section {
+                ForEach(titlePatches) { patch in
+                    HStack(spacing: 6) {
+                        Toggle(patch.title, isOn: Binding(get: { patches[patch.key] ?? patch.defaultOn },
+                                                         set: { patches[patch.key] = $0 }))
+                        InfoButton(text: patch.info)
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Patches")
+                    Spacer()
+                    Button("Reset to defaults") {
+                        fps = "global"
+                        for p in titlePatches { patches[p.key] = fallbackState(for: p, in: state.settings) }
+                    }
+                    .buttonStyle(.link).font(.system(size: 11))
+                }
+            } footer: {
+                Text("Changes apply to \(target.title) on the next launch. Per-game toggles override global defaults only when changed.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            Section("Controller") {
+                Text(controllerNote)
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                Button("Bluetooth controller help…") { state.checkBluetoothController(force: true) }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", action: close)
+                Button("Save") { save(); close() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+    }
+
+    private var controllerNote: String {
+        switch target.id {
+        case "cod1", "uo", "cod2":
+            "This title has no native gamepad support on PC: Siliconium maps Xbox and PlayStation controllers to keyboard and mouse automatically."
+        case "cod4":
+            "Call of Duty 4 uses Siliconium's controller mapping by default, or native gamepad support with aim assist when IW3SP-MOD is selected for Campaign."
+        case "mw2", "mw3":
+            "Uses Siliconium's controller mapping by default, or native gamepad support with aim assist when IW-Pad is selected for Campaign."
+        default:
+            "\(target.title) has native controller support: connect an Xbox or PlayStation controller and configure gamepad options inside the game."
+        }
+    }
+
+    private func isOn(_ value: String?, for patch: SteamTitlePatch) -> Bool {
+        guard let value else { return patch.defaultOn }
+        return value != patch.offValue
+    }
+
+    private func fallbackState(for patch: SteamTitlePatch, in s: Settings) -> Bool {
+        guard let fb = patch.fallbackKey else { return patch.defaultOn }
+        return isOn(s[fb], for: patch)
+    }
+
+    private func load() {
+        let s = state.settings
+        if let v = s[maxFpsKey] {
+            fps = (v == "auto" && globalMaxFps == nil) ? "global" : v
+        } else {
+            fps = "global"
+        }
+        for p in titlePatches {
+            if let explicit = s[p.key] {
+                patches[p.key] = isOn(explicit, for: p)
+            } else {
+                patches[p.key] = fallbackState(for: p, in: s)
+            }
+        }
+    }
+
+    private func save() {
+        let s = state.settings
+        if fps == "global" {
+            state.settings[maxFpsKey] = nil
+        } else if fps == "auto" {
+            state.settings[maxFpsKey] = globalMaxFps != nil ? "auto" : nil
+        } else {
+            state.settings[maxFpsKey] = fps
+        }
+        for p in titlePatches {
+            let desired = patches[p.key] ?? p.defaultOn
+            let inherited = fallbackState(for: p, in: s)
+            if desired == inherited {
+                state.settings[p.key] = nil
+            } else {
+                state.settings[p.key] = desired ? p.onValue : p.offValue
+            }
+        }
         state.settings.save()
         state.refreshStatusSnapshot()
     }

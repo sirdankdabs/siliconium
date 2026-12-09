@@ -46,6 +46,8 @@ sil_copy_own() {   # <client> <path in the copy>
   case "$1" in
     cod4x) case "$2" in iw3mp.exe|mss32.dll|miles32.dll|players/*|__*|*.log|cod4x18_dedrun.exe|mods/mp_bots/*|main/localbotserver.cfg|usermaps/cod4x_patchv2/*) return 0 ;; esac ;;
     iw7mod) case "$2" in iw7-mod.exe|iw7-mod.exe.old|iw7-mod/*|players2/*|minidumps/*|*.log) return 0 ;; esac ;;
+    horizonmw) case "$2" in hmw-mod.exe|hmw-mod.exe.old|hmw-mod/*|hmw-usermaps/*|players2/*|minidumps/*|imgui.ini|*.log) return 0 ;; esac ;;
+    cod1plus) case "$2" in mss32.dll|mss32_original.dll|cod1reloaded.ini|cod1reloaded.log|cod1reloaded.gammadesk|rulesets/*|__rPAM*/*|main/zz_cod1x_ui.pk3|Main/zz_cod1x_ui.pk3|main/config_mp.cfg|Main/config_mp.cfg|main/demos/*|Main/demos/*|main/screenshots/*|Main/screenshots/*|__*|*.log) return 0 ;; esac ;;
   esac
   return 1
 }
@@ -55,7 +57,7 @@ sil_copy_own() {   # <client> <path in the copy>
 sil_copy_exe() {
   local l
   case "$1" in
-    cod4x) echo 'iw3mp\.exe' ;; iw7mod) echo 'iw7-mod\.exe' ;;
+    cod4x) echo 'iw3mp\.exe' ;; iw7mod) echo 'iw7-mod\.exe' ;; horizonmw) echo 'hmw-mod\.exe' ;; cod1plus) echo '[Cc]o[Dd][Mm][Pp]\.exe' ;;
     bo3-modtools)
       l=$(sil_copy_drive "$sil_copy_home/bo3-modtools/Call of Duty Black Ops III")
       if [ -n "$l" ]; then
@@ -71,7 +73,7 @@ sil_copy_drive() {
     l=${d##*/}; printf '%s' "${l%:}"; return 0
   done
 }
-sil_copy_main() { case "$1" in cod4x) echo iw3mp.exe ;; iw7mod) echo iw7_ship.exe ;; bo3-modtools) echo BlackOps3.exe ;; esac; }
+sil_copy_main() { case "$1" in cod4x) echo iw3mp.exe ;; iw7mod) echo iw7_ship.exe ;; horizonmw) echo h1_mp64_ship.exe ;; cod1plus) echo CoDMP.exe ;; bo3-modtools) echo BlackOps3.exe ;; esac; }
 # Folders kept in a copy between sessions even when empty (the Mac folder of
 # the player's Mod Tools work links to them)
 sil_copy_keep_dirs() {
@@ -131,7 +133,7 @@ sil_copy_busy() {    # <client> <copy>
 # Steam's folder an older Siliconium's copy came from, when the game is there
 sil_copy_source() {  # <client> <copy>
   local name=${2##*/} key s
-  case "$1" in cod4x) key=COD4X_DIR ;; iw7mod) key=IW7MOD_DIR ;; *) return 1 ;; esac
+  case "$1" in cod4x) key=COD4X_DIR ;; iw7mod) key=IW7MOD_DIR ;; horizonmw) key=HMW_DIR ;; cod1plus) key=OWN_COD1_DIR ;; *) return 1 ;; esac
   for s in "$(sed -n "s/^$key=//p" "$sil_copy_home/settings.conf" 2> /dev/null | tail -1)" \
            "$sil_copy_home/prefix-steam/drive_c/Program Files (x86)/Steam/steamapps/common/$name"; do
     [ -n "$s" ] && [ "${s##*/}" = "$name" ] && [ -f "$s/$(sil_copy_main "$1")" ] || continue
@@ -265,13 +267,13 @@ PY
 sil_copy_make() {
   local client=$1 src=$2 dst=$3 over=${4:-} part="$3.part" old="$3.old" full=
   sil_copy_error= sil_copy_dir= sil_copy_gen=
-  case "$dst" in "$sil_copy_home/cod4x/"?*|"$sil_copy_home/iw7mod/"?*|"$sil_copy_home/bo3-modtools/"?*) ;; *) sil_copy_error="unexpected copy folder: $dst"; return 1 ;; esac
+  case "$dst" in "$sil_copy_home/cod4x/"?*|"$sil_copy_home/iw7mod/"?*|"$sil_copy_home/horizonmw/"?*|"$sil_copy_home/cod1plus/"?*|"$sil_copy_home/bo3-modtools/"?*) ;; *) sil_copy_error="unexpected copy folder: $dst"; return 1 ;; esac
   mkdir -p "$(dirname "$dst")" || return 1
   sil_copy_lock "$dst" || { sil_copy_error="Siliconium is still updating its copy of the game: press Play again in a moment."; return 1; }
   sil_copy_recover "$dst"
   if ! if [ -n "$over" ]; then sil_copy_merge "$src" "$over" "$part"; else cp -cRp "$src" "$part" 2> /dev/null; fi; then
     rm -rf "$part"
-    if [ "$client" != cod4x ]; then sil_copy_error=clones; sil_copy_unlock "$dst"; return 1; fi
+    if [ "$client" != cod4x ] && [ "$client" != cod1plus ]; then sil_copy_error=clones; sil_copy_unlock "$dst"; return 1; fi
     if [ -f "$dst/.siliconium-full-copy" ]; then   # kept between games: brought up to date
       sil_copy_sync_full "$client" "$src" "$dst" || { sil_copy_unlock "$dst"; return 1; }
       printf '%s\n' "$src" > "$dst/.siliconium-full-copy"
@@ -279,7 +281,11 @@ sil_copy_make() {
       sil_copy_unlock "$dst"
       return 0
     fi
-    printf '==> %s\n' "Copying Call of Duty 4 for CoD4X (Steam's library is on another disk: Steam's files stay untouched)"
+    if [ "$client" = cod1plus ]; then
+      printf '==> %s\n' "Copying Call of Duty for COD1Plus (game folder is on another disk: original files stay untouched)"
+    else
+      printf '==> %s\n' "Copying Call of Duty 4 for CoD4X (Steam's library is on another disk: Steam's files stay untouched)"
+    fi
     cp -Rp "$src" "$part" || { rm -rf "$part"; sil_copy_unlock "$dst"; return 1; }
     full=1
   fi
@@ -339,7 +345,7 @@ sil_copy_release() {
 
 sil_copy_tidy() {    # [client]: every copy (of that client)
   local client c base
-  for client in ${1:-cod4x iw7mod bo3-modtools}; do
+  for client in ${1:-cod4x iw7mod horizonmw cod1plus bo3-modtools}; do
     for c in "$sil_copy_home/$client"/*; do
       [ -d "$c" ] || continue
       case "${c##*/}" in

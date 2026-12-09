@@ -56,13 +56,18 @@ struct OwnGameRow: View {
 
     private var folder: URL? { state.ownFolder(for: title) }
     private var isReady: Bool { state.engineInstalled && folder != nil }
-    private var applicableMods: [SteamTitle.Mod] { state.ownApplicableMods(title) }
+    private var hasCoD1MP: Bool { title.id == "cod1" && folder.map { state.ownHasExecutable("CoDMP.exe", in: $0) } == true }
+    private var applicableMods: [SteamTitle.Mod] {
+        let mods = state.ownApplicableMods(title)
+        return title.id == "cod1" ? (hasCoD1MP ? mods : []) : mods
+    }
     private var linkedClient: Game? {
         switch title.id {
         case "mw2": .iw4
         case "cod4": .cod4x
         case "bo2": .bo2
         case "mw3": .iw5
+        case "mwr": .horizonmw
         default: nil
         }
     }
@@ -117,10 +122,88 @@ struct OwnGameRow: View {
     @ViewBuilder private var actions: some View {
         if let folder {
             if !applicableMods.isEmpty { modPicker }
-            Button { state.playOwn(title) } label: { Label(title.mode.title, systemImage: title.mode.symbol) }
-                .buttonStyle(.borderedProminent)
-                .disabled(!isReady || state.running != nil || state.progress != nil)
+            let cod1PlusSelected = hasCoD1MP && state.ownMod(title)?.id == "cod1plus"
+            if cod1PlusSelected {
+                Button { state.playOwn(title) } label: { Label(title.mode.title, systemImage: title.mode.symbol) }
+                    .buttonStyle(.bordered)
+                    .disabled(true)
+                    .help("COD1Plus (1.6X) is Multiplayer-only. Choose None in the fix menu to play Campaign.")
+            } else {
+                Button { state.playOwn(title) } label: { Label(title.mode.title, systemImage: title.mode.symbol) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!isReady || state.running != nil || state.progress != nil)
+            }
+            if hasCoD1MP {
+                if cod1PlusSelected {
+                    Button {
+                        state.playOwn(title, mode: SteamTitle.Mode(id: "mp", title: "Multiplayer", exe: "CoDMP.exe"))
+                    } label: {
+                        Label("Multiplayer", systemImage: "person.3.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!isReady || state.running != nil || state.progress != nil)
+                } else {
+                    Button {
+                        state.playOwn(title, mode: SteamTitle.Mode(id: "mp", title: "Multiplayer", exe: "CoDMP.exe"))
+                    } label: {
+                        Label("Multiplayer", systemImage: "person.3.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                    .disabled(!isReady || state.running != nil || state.progress != nil)
+                }
+            }
+            if title.id == "mwr" {
+                Button { state.openHorizonMW(fromOwnFolder: folder.path) } label: {
+                    Label("Multiplayer (HMW)", systemImage: "person.3.fill")
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+                .help("Open Horizon MW for Modern Warfare Remastered Multiplayer")
+            }
+            Button {
+                state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: true, folderPath: folder.path)
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+            }
+            .buttonStyle(.bordered)
+            .help("\(title.title) settings (frame-rate cap and patches)")
             Menu {
+                Button("Settings…") {
+                    state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: true, folderPath: folder.path)
+                }
+                if isReady {
+                    let activeMod = state.ownMod(title)
+                    Divider()
+                    if hasCoD1MP {
+                        let spFix = activeMod.flatMap { LaunchTarget.fixApplies($0, toMode: "sp", titleId: title.id) ? $0 : nil }
+                        let mpFix = activeMod.flatMap { LaunchTarget.fixApplies($0, toMode: "mp", titleId: title.id) ? $0 : nil }
+                        let spTarget = LaunchTarget(source: .own, gameId: title.id, modeId: "sp", fixOverride: spFix?.id)
+                        let mpTarget = LaunchTarget(source: .own, gameId: title.id, modeId: "mp", fixOverride: mpFix?.id)
+                        Menu("Create App Shortcut…") {
+                            Button(spFix.map { "Campaign (\($0.title))" } ?? "Campaign") {
+                                ShortcutCreator.promptCreateApp(for: spTarget, state: state)
+                            }
+                            Button(mpFix.map { "Multiplayer (\($0.title))" } ?? "Multiplayer") {
+                                ShortcutCreator.promptCreateApp(for: mpTarget, state: state)
+                            }
+                        }
+                        Menu("Copy Launch Link") {
+                            Button(spFix.map { "Campaign (\($0.title))" } ?? "Campaign") {
+                                ShortcutCreator.copyLink(for: spTarget, state: state)
+                            }
+                            Button(mpFix.map { "Multiplayer (\($0.title))" } ?? "Multiplayer") {
+                                ShortcutCreator.copyLink(for: mpTarget, state: state)
+                            }
+                        }
+                    } else {
+                        let spFix = activeMod.flatMap { LaunchTarget.fixApplies($0, toMode: title.mode.id, titleId: title.id) ? $0.id : nil }
+                        let target = LaunchTarget(source: .own, gameId: title.id, modeId: title.mode.id, fixOverride: spFix)
+                        Button("Create App Shortcut…") { ShortcutCreator.promptCreateApp(for: target, state: state) }
+                        Button("Copy Launch Link") { ShortcutCreator.copyLink(for: target, state: state) }
+                    }
+                    Divider()
+                }
                 Button("Change folder…") { state.chooseOwnFolder(for: title) }
                     .disabled(state.running != nil || state.progress != nil)
                 Button("Show the game's folder") { NSWorkspace.shared.open(folder) }
@@ -139,6 +222,14 @@ struct OwnGameRow: View {
             .buttonStyle(.borderedProminent)
             .disabled(state.running != nil || state.progress != nil)
             .help("Choose your \(title.title) Windows game folder")
+            if title.id == "mwr" {
+                Button { state.openHorizonMW(fromOwnFolder: nil) } label: {
+                    Label("Multiplayer (HMW)", systemImage: "person.3.fill")
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+                .help("Open Horizon MW for Modern Warfare Remastered Multiplayer")
+            }
         }
     }
 

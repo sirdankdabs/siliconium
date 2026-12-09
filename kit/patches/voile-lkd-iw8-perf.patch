@@ -1,0 +1,2639 @@
+diff --git a/fexdarwin/include/DarwinSyscallHandler.h b/fexdarwin/include/DarwinSyscallHandler.h
+index 798c8e5..eff925d 100644
+--- a/fexdarwin/include/DarwinSyscallHandler.h
++++ b/fexdarwin/include/DarwinSyscallHandler.h
+@@ -17,9 +17,7 @@ public:
+   bool NeedsCodeValidation(uint64_t Start, uint64_t Length) override;
+   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) override;
+-  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddr) override {
+-    return std::nullopt;
+-  }
++  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddr) override;
+   void SleepThread(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) override;
+   bool CanReadGuestCode(uint64_t Start, uint64_t Length) override;
+   bool GuardedCodeViews(uint64_t HostPage, const uint8_t* Views[4]) override;
+diff --git a/fexdarwin/src/CodeValidation.cpp b/fexdarwin/src/CodeValidation.cpp
+index bb9c73d..0ea1239 100644
+--- a/fexdarwin/src/CodeValidation.cpp
++++ b/fexdarwin/src/CodeValidation.cpp
+@@ -8,10 +8,14 @@
+ namespace CodeValidation {
+ namespace {
+ constexpr uint64_t HostPageSize = 16384;
+-// 128 faults in 100 ms: a page has to take more than 1,280 write faults per second, for 100 ms, to leave write tracking.
+-// Measured: the EAC module's page takes ~33,000 per second; Rocket League in a match takes about 4 per 10 s in all.
++// Burst: 128 faults in 100 ms (>1,280/s).
++// Sustained: 96 faults in 2 s (>48/s): catches false-sharing pages (mutable data sharing a 16 KiB host page with hot
++// code, e.g. 1 fault per frame at 60 FPS) that otherwise stay on stop-the-world write tracking forever, while leaving
++// normal games (~4 faults per 10 s) on write tracking.
+ constexpr uint32_t ValidateAfter = 128;
+ constexpr uint64_t WindowNs = 100'000'000;
++constexpr uint32_t SustainedAfter = 96;
++constexpr uint64_t SustainedWindowNs = 2'000'000'000;
+ 
+ // Open addressing on the page, never deleted until exec. A full neighbourhood leaves the page on write tracking.
+ constexpr unsigned Slots = 4096;
+@@ -20,6 +24,8 @@ struct Slot {
+   std::atomic<uint64_t> Key; // page | 1; 0 = empty
+   std::atomic<uint64_t> WindowStart;
+   std::atomic<uint32_t> Count;
++  std::atomic<uint64_t> SustainedStart;
++  std::atomic<uint32_t> SustainedCount;
+   std::atomic<bool> On;
+ };
+ Slot Table[Slots];
+@@ -63,12 +69,22 @@ bool NoteWriteFault(uint64_t HostPage) {
+     return false;
+   }
+   const uint64_t Now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++  bool Promote = false;
+   if (Now - S->WindowStart.load(std::memory_order_relaxed) > WindowNs) {
+     S->WindowStart.store(Now, std::memory_order_relaxed);
+     S->Count.store(1, std::memory_order_relaxed);
+-    return false;
++  } else if (S->Count.fetch_add(1, std::memory_order_relaxed) + 1 >= ValidateAfter) {
++    Promote = true;
++  }
++  if (!Promote) {
++    if (Now - S->SustainedStart.load(std::memory_order_relaxed) > SustainedWindowNs) {
++      S->SustainedStart.store(Now, std::memory_order_relaxed);
++      S->SustainedCount.store(1, std::memory_order_relaxed);
++    } else if (S->SustainedCount.fetch_add(1, std::memory_order_relaxed) + 1 >= SustainedAfter) {
++      Promote = true;
++    }
+   }
+-  if (S->Count.fetch_add(1, std::memory_order_relaxed) + 1 < ValidateAfter) {
++  if (!Promote) {
+     return false;
+   }
+   bool Was = false;
+@@ -101,6 +117,8 @@ void Reset() {
+     S.On.store(false, std::memory_order_relaxed);
+     S.Count.store(0, std::memory_order_relaxed);
+     S.WindowStart.store(0, std::memory_order_relaxed);
++    S.SustainedCount.store(0, std::memory_order_relaxed);
++    S.SustainedStart.store(0, std::memory_order_relaxed);
+     S.Key.store(0, std::memory_order_release);
+   }
+ }
+diff --git a/fexdarwin/src/DarwinSyscallHandler.cpp b/fexdarwin/src/DarwinSyscallHandler.cpp
+index e9b607e..236274c 100644
+--- a/fexdarwin/src/DarwinSyscallHandler.cpp
++++ b/fexdarwin/src/DarwinSyscallHandler.cpp
+@@ -8,6 +8,7 @@
+ #include "LkdGlue.h"
+ 
+ #include <FEXCore/Core/X86Enums.h>
++#include <FEXCore/HLE/SourcecodeResolver.h>
+ 
+ #include <algorithm>
+ #include <cerrno>
+@@ -15,6 +16,9 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <fcntl.h>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
+ #include <sys/mman.h>
+ #include <sys/random.h>
+ #include <sys/stat.h>
+@@ -200,6 +204,8 @@ void DarwinSyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
+ }
+ 
+ extern "C" int fexdarwin_lkd_vma_at(uint64_t gva, uint64_t* start, uint64_t* end, uint32_t* prot);
++extern "C" int fexdarwin_lkd_vma_describe(lkd_task* t, uint64_t gva, uint64_t* start, uint64_t* end, uint32_t* prot, uint64_t* off,
++                                          char* name, unsigned long name_len);
+ extern "C" int fexdarwin_lkd_watch_code(uint64_t gva, uint64_t len);
+ extern "C" int fexdarwin_lkd_code_watched(uint64_t gva);
+ 
+@@ -310,6 +316,50 @@ FEXCore::HLE::ExecutableRangeInfo DarwinSyscallHandler::QueryGuestExecutableRang
+   return {R.Base, R.Size, R.Writable};
+ }
+ 
++namespace {
++std::mutex FileInfoLock;
++std::unordered_map<std::string, FEXCore::ExecutableFileInfo*>* FileInfoTable() {
++  static auto* Table = new std::unordered_map<std::string, FEXCore::ExecutableFileInfo*>();
++  return Table;
++}
++const int FileInfoAtFork = pthread_atfork([] { FileInfoLock.lock(); }, [] { FileInfoLock.unlock(); }, [] { FileInfoLock.unlock(); });
++
++uint64_t HashPathFNV1a(const char* S) {
++  uint64_t H = 14695981039346656037ULL;
++  for (const unsigned char* P = reinterpret_cast<const unsigned char*>(S); *P; ++P) {
++    H ^= *P;
++    H *= 1099511628211ULL;
++  }
++  return H ? H : 1;
++}
++} // namespace
++
++std::optional<FEXCore::ExecutableFileSectionInfo>
++DarwinSyscallHandler::LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t GuestAddr) {
++  if (!LkdEnabled()) return std::nullopt;
++  lkd_task* T = lkd_current();
++  if (!T) return std::nullopt;
++  uint64_t Start = 0, End = 0, Off = 0;
++  uint32_t Prot = 0;
++  char Name[512];
++  Name[0] = 0;
++  if (fexdarwin_lkd_vma_describe(T, GuestAddr, &Start, &End, &Prot, &Off, Name, sizeof Name) != 0) return std::nullopt;
++  if (Name[0] != '/' || Start <= Off) return std::nullopt;
++  const FEXCore::ExecutableFileInfo* Info = nullptr;
++  {
++    std::lock_guard<std::mutex> Lk(FileInfoLock);
++    auto& Slot = (*FileInfoTable())[Name];
++    if (!Slot) {
++      Slot = new FEXCore::ExecutableFileInfo();
++      Slot->FileId = HashPathFNV1a(Name);
++      Slot->Filename = Name;
++    }
++    Info = Slot;
++  }
++  return FEXCore::ExecutableFileSectionInfo {*Info, static_cast<uintptr_t>(Start - Off), static_cast<uintptr_t>(Start),
++                                             static_cast<uintptr_t>(End)};
++}
++
+ void DarwinSyscallHandler::SleepThread(FEXCore::Context::Context*, FEXCore::Core::CpuStateFrame*) {
+   // The pause/stop machinery that calls this is not used by the host yet.
+   TraceLog("[fexdarwin] SleepThread called, not supported");
+diff --git a/fexdarwin/src/GuestThread.cpp b/fexdarwin/src/GuestThread.cpp
+index 4c09ea9..96f2e16 100644
+--- a/fexdarwin/src/GuestThread.cpp
++++ b/fexdarwin/src/GuestThread.cpp
+@@ -10,6 +10,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <pthread/qos.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
+@@ -108,6 +109,13 @@ void ForEachThread(void (*Fn)(GuestThread*, void*), void* Arg) {
+ 
+ void RunGuestThread(GuestThread* T) {
+   namespace X = FEXCore::X86State;
++  static const bool InteractiveQos = [] {
++    const char* E = getenv("FEXDARWIN_QOS_INTERACTIVE");
++    return E && *E == '1';
++  }();
++  if (InteractiveQos) {
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++  }
+   G->Signals->RegisterThread(T);
+   auto& St = T->State->CurrentFrame->State;
+   St.rip = T->StartRip;
+diff --git a/fexdarwin/src/LkdGlue.cpp b/fexdarwin/src/LkdGlue.cpp
+index a3b7aa6..c5ef7a0 100644
+--- a/fexdarwin/src/LkdGlue.cpp
++++ b/fexdarwin/src/LkdGlue.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/Utils/GuestBase.h>
++#include <FEXCore/Utils/IntervalList.h>
+ #include <FEXCore/Utils/JITWriteScope.h>
+ 
+ #include <cerrno>
+@@ -64,6 +65,11 @@ GuestThread* GT(lkd_task* t) {
+ }
+ 
+ // ---- registers ----
++uint64_t GetRip(lkd_task* t) {
++  auto* T = GT(t);
++  return T ? T->State->CurrentFrame->State.rip : 0;
++}
++
+ int GetRegs(lkd_task* t, lkd_regs* R) {
+   auto* T = GT(t);
+   if (!T) return -LX_ESRCH;
+@@ -381,7 +387,7 @@ void* SupervisorWatchThread(void*) {
+     usleep(getenv("FEXDARWIN_REGION_LOG") ? 50 * 1000 : 500 * 1000);
+     MaybeDumpThreads();
+     static const bool LogRegions = getenv("FEXDARWIN_REGION_LOG") != nullptr;
+-    if (LogRegions || (Tick & 3) == 0) {
++    if (LogRegions || (Tick % 60) == 0) {
+       const uint64_t N = CountOwnRegions(MaxRegions + 1);
+       if (LogRegions) {
+         char B[96];
+@@ -489,6 +495,167 @@ void InvalidateCode(uint64_t Gva, uint64_t Len) {
+   G->Signals->InvalidateGuestCodeRange(T ? T->State : nullptr, Gva, Len);
+ }
+ 
++// Opt-in per-module Non-TSO ranges (FEXDARWIN_NOTSO_MODULES=mod1.dll,mod2.exe):
++// disables scalar TSO emulation (LDAPUR/STLUR) inside matched PE images while keeping LOCK
++// atomics, XCHG, fences, and all Wine/Neptune/libc modules at full TSO.
++std::atomic<bool> HasNonTsoRanges {false};
++std::mutex NonTsoLock;
++std::vector<std::pair<uint64_t, uint64_t>> NonTsoRanges;
++
++bool NonTsoContainsLocked(uint64_t Start, uint64_t End) {
++  for (const auto& R : NonTsoRanges) {
++    if (R.first <= Start && End <= R.second) return true;
++  }
++  return false;
++}
++
++void NonTsoInsertLocked(uint64_t Start, uint64_t End) {
++  std::vector<std::pair<uint64_t, uint64_t>> Out;
++  Out.reserve(NonTsoRanges.size() + 1);
++  bool Placed = false;
++  for (const auto& R : NonTsoRanges) {
++    if (R.second < Start) {
++      Out.push_back(R);
++    } else if (End < R.first) {
++      if (!Placed) {
++        Out.emplace_back(Start, End);
++        Placed = true;
++      }
++      Out.push_back(R);
++    } else {
++      Start = std::min(Start, R.first);
++      End = std::max(End, R.second);
++    }
++  }
++  if (!Placed) Out.emplace_back(Start, End);
++  NonTsoRanges.swap(Out);
++  HasNonTsoRanges.store(!NonTsoRanges.empty(), std::memory_order_release);
++}
++
++bool NonTsoSubtractLocked(uint64_t Start, uint64_t End) {
++  bool Overlapped = false;
++  std::vector<std::pair<uint64_t, uint64_t>> Out;
++  Out.reserve(NonTsoRanges.size() + 1);
++  for (const auto& R : NonTsoRanges) {
++    if (R.second <= Start || End <= R.first) {
++      Out.push_back(R);
++      continue;
++    }
++    Overlapped = true;
++    if (R.first < Start) Out.emplace_back(R.first, Start);
++    if (End < R.second) Out.emplace_back(End, R.second);
++  }
++  if (Overlapped) {
++    NonTsoRanges.swap(Out);
++    HasNonTsoRanges.store(!NonTsoRanges.empty(), std::memory_order_release);
++  }
++  return Overlapped;
++}
++
++const std::vector<std::string>& NonTsoModuleList() {
++  static const std::vector<std::string> List = [] {
++    std::vector<std::string> Out;
++    const char* Env = getenv("FEXDARWIN_NOTSO_MODULES");
++    if (!Env || !*Env) return Out;
++    const char* P = Env;
++    while (*P) {
++      while (*P == ',' || *P == ' ' || *P == '\t') ++P;
++      const char* Start = P;
++      while (*P && *P != ',') ++P;
++      const char* End = P;
++      while (End > Start && (End[-1] == ' ' || End[-1] == '\t')) --End;
++      if (End > Start) {
++        std::string S(Start, static_cast<size_t>(End - Start));
++        for (char& C : S) {
++          if (C >= 'A' && C <= 'Z') C = static_cast<char>(C - 'A' + 'a');
++        }
++        Out.push_back(std::move(S));
++      }
++    }
++    return Out;
++  }();
++  return List;
++}
++
++bool MatchesNonTsoModule(const char* GuestPath) {
++  const auto& List = NonTsoModuleList();
++  if (List.empty() || !GuestPath || !*GuestPath) return false;
++  const char* Base = GuestPath;
++  for (const char* P = GuestPath; *P; ++P) {
++    if (*P == '/' || *P == '\\') Base = P + 1;
++  }
++  if (!*Base) return false;
++  std::string Lower(Base);
++  for (char& C : Lower) {
++    if (C >= 'A' && C <= 'Z') C = static_cast<char>(C - 'A' + 'a');
++  }
++  for (const auto& Entry : List) {
++    if (Lower == Entry) return true;
++  }
++  return false;
++}
++
++void OnFileMmap(uint64_t Gva, uint64_t Len, const char* GuestPath, uint64_t FileOff, int HostFd) {
++  if (!G || !G->CTX || !G->Signals || !Len || !MatchesNonTsoModule(GuestPath)) return;
++  uint64_t Span = Len;
++  if (FileOff == 0) {
++    uint8_t Hdr[4096];
++    ssize_t Got = -1;
++    if (HostFd >= 0) {
++      Got = pread(HostFd, Hdr, sizeof(Hdr), 0);
++    } else if (Len >= 0x100) {
++      const size_t Want = Len < sizeof(Hdr) ? static_cast<size_t>(Len) : sizeof(Hdr);
++      if (ReadGuest(Gva, Hdr, Want)) Got = static_cast<ssize_t>(Want);
++    }
++    if (Got >= 0x100 && Hdr[0] == 'M' && Hdr[1] == 'Z') {
++      uint32_t PeOff = 0;
++      memcpy(&PeOff, Hdr + 0x3c, sizeof(PeOff));
++      if (PeOff <= static_cast<uint64_t>(Got) - 0x58 &&
++          Hdr[PeOff] == 'P' && Hdr[PeOff + 1] == 'E' && Hdr[PeOff + 2] == 0 && Hdr[PeOff + 3] == 0) {
++        uint16_t Magic = 0;
++        memcpy(&Magic, Hdr + PeOff + 0x18, sizeof(Magic));
++        if (Magic == 0x20b) { // PE32+
++          uint32_t ImgSize = 0;
++          memcpy(&ImgSize, Hdr + PeOff + 0x50, sizeof(ImgSize));
++          if (ImgSize >= 4096 && static_cast<uint64_t>(ImgSize) <= (2048ULL << 20)) {
++            uint64_t Aligned = (static_cast<uint64_t>(ImgSize) + 4095ULL) & ~4095ULL;
++            if (Aligned > Span) Span = Aligned;
++          }
++        }
++      }
++    }
++  }
++  if (Span > UINT64_MAX - Gva) Span = UINT64_MAX - Gva;
++  const uint64_t End = Gva + Span;
++  {
++    std::lock_guard<std::mutex> Lk(NonTsoLock);
++    if (NonTsoContainsLocked(Gva, End)) return;
++  }
++  GuestThread* T = CurrentGuestThread;
++  G->Signals->InvalidateGuestCodeRange(T ? T->State : nullptr, Gva, Span, [End](uint64_t S, uint64_t L) {
++    FEXCore::IntervalList<uint64_t> Ranges;
++    Ranges.Insert({S, S + L});
++    G->CTX->AddForceTSOInformation(Ranges, {});
++    std::lock_guard<std::mutex> Lk(NonTsoLock);
++    NonTsoInsertLocked(S, End);
++  });
++  fprintf(stderr, "[fexdarwin] Non-TSO range [%#llx, %#llx) (%llu KiB) for %s\n",
++          (unsigned long long)Gva, (unsigned long long)End, (unsigned long long)(Span >> 10), GuestPath);
++}
++
++void OnMunmap(uint64_t Gva, uint64_t Len) {
++  if (!HasNonTsoRanges.load(std::memory_order_acquire) || !G || !G->CTX || !G->Signals || !Len) return;
++  const uint64_t End = (Len > UINT64_MAX - Gva) ? UINT64_MAX : Gva + Len;
++  {
++    std::lock_guard<std::mutex> Lk(NonTsoLock);
++    if (!NonTsoSubtractLocked(Gva, End)) return;
++  }
++  GuestThread* T = CurrentGuestThread;
++  G->Signals->InvalidateGuestCodeRange(T ? T->State : nullptr, Gva, Len, [](uint64_t S, uint64_t L) {
++    G->CTX->RemoveForceTSOInformation(S, L);
++  });
++}
++
+ // ---- signal frames ----
+ int FrameBuild(lkd_task* t, const lkd_delivery* D) {
+   auto* T = GT(t);
+@@ -617,7 +784,14 @@ int ExecImage(lkd_task* t, const struct lkd_exec_image* Img) {
+   auto* T = GT(t);
+   auto* Th = T->State;
+   // Nothing translated from the old image may run again.
+-  G->Signals->InvalidateGuestCodeRange(Th, 0, 1ULL << 47);
++  if (HasNonTsoRanges.load(std::memory_order_acquire)) {
++    std::lock_guard<std::mutex> Lk(NonTsoLock);
++    NonTsoRanges.clear();
++    HasNonTsoRanges.store(false, std::memory_order_release);
++  }
++  G->Signals->InvalidateGuestCodeRange(Th, 0, 1ULL << 47, [](uint64_t S, uint64_t L) {
++    G->CTX->RemoveForceTSOInformation(S, L);
++  });
+   CodeValidation::Reset();
+   GuardedLoadPatch::Reset();
+ 
+@@ -655,12 +829,14 @@ int ExecImage(lkd_task* t, const struct lkd_exec_image* Img) {
+ 
+ // Host fork keeps only the calling thread: hold the engine locks across it so the child never inherits one in use.
+ void ForkPrepare(lkd_task* t) {
++  NonTsoLock.lock();
+   G->ThreadsLock.lock();
+   G->CTX->LockBeforeFork(GT(t)->State);
+ }
+ void ForkParent(lkd_task* t, pid_t) {
+   G->CTX->UnlockAfterFork(GT(t)->State, false);
+   G->ThreadsLock.unlock();
++  NonTsoLock.unlock();
+ }
+ void ForkChild(lkd_task* t) {
+   // macOS starts the child's thread with the MAP_JIT write state this thread had at its last context switch, not the
+@@ -675,6 +851,7 @@ void ForkChild(lkd_task* t) {
+   T->KickRequested.store(false);
+   G->Threads.assign(1, T);
+   G->ThreadsLock.unlock();
++  NonTsoLock.unlock();
+   {
+     // The parent's dead threads have no host thread in this process: drop the list without joining (leaked here).
+     std::lock_guard<std::mutex> Lk(DeadLock);
+@@ -739,6 +916,9 @@ const lkd_engine_ops Ops = {
+   .fork_child = ForkChild,
+   .set_single_step = nullptr,
+   .sud_shortcut = SudShortcut,
++  .get_rip = GetRip,
++  .on_file_mmap = OnFileMmap,
++  .on_munmap = OnMunmap,
+ };
+ } // namespace
+ 
+diff --git a/fexdarwin/src/main.cpp b/fexdarwin/src/main.cpp
+index 651ec93..f7cb375 100644
+--- a/fexdarwin/src/main.cpp
++++ b/fexdarwin/src/main.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Core/Context.h>
++#include <FEXCore/Core/DiskCacheFileMapper.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/Threads.h>
+ 
+@@ -82,6 +83,12 @@ fextl::unique_ptr<FEXCore::Threads::Thread> CreateFexThread(FEXCore::Threads::Th
+ }
+ void CleanupAfterFork() {}
+ 
++void* DarwinDiskCacheFileMapper(FEXCore::File::File::FileHandleType Handle, uint64_t MapSize) {
++  if (Handle < 0 || !MapSize) return nullptr;
++  void* Result = mmap(nullptr, MapSize, PROT_READ, MAP_SHARED, Handle, 0);
++  return Result == MAP_FAILED ? nullptr : Result;
++}
++
+ void Usage() {
+   fprintf(stderr,
+           "usage: fexdarwin-run [options] [--env K=V ...] ELF [args...]\n"
+@@ -313,6 +320,33 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+     Task = lkd_task_create_main(&Spec);
+     if (!Task) { fprintf(stderr, "[fexdarwin] lkd_task_create_main failed: %s\n", strerror(errno)); return 70; }
+   }
++  // FEXDARWIN_DISKCACHE_MATCH=<text>: keep DISKCACHE enabled only for guest programs whose arguments contain <text>
++  // (avoids loading a large game cache index into shell wrappers and short-lived Wine helper processes).
++  // Optional FEXDARWIN_DISKCACHE_ELF=<text> further restricts DiskCache to ELF loaders whose path contains <text>
++  // (e.g. "preloader" so /bin/sh and the transient wine launcher wrapper skip loading the index before exec).
++  if (const char* Match = getenv("FEXDARWIN_DISKCACHE_MATCH"); Match && *Match) {
++    bool Matched = false;
++    auto EndsWith = [](const std::string& S, const char* Suffix) {
++      size_t N = strlen(Suffix);
++      return S.size() >= N && S.compare(S.size() - N, N, Suffix) == 0;
++    };
++    bool IsShellWrapper = (EndsWith(ElfPath, "/sh") || EndsWith(ElfPath, "/dash") || EndsWith(ElfPath, "/bash")) &&
++                          ElfPath.find(Match) == std::string::npos;
++    if (!IsShellWrapper) {
++      const char* ElfMatch = getenv("FEXDARWIN_DISKCACHE_ELF");
++      if (!ElfMatch || !*ElfMatch || ElfPath.find(ElfMatch) != std::string::npos) {
++        for (auto& Arg : GuestArgv) {
++          if (Arg.find(Match) != std::string::npos) {
++            Matched = true;
++            break;
++          }
++        }
++      }
++    }
++    if (!Matched) {
++      FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, "0");
++    }
++  }
+   // FEXDARWIN_SMC_FULL_MATCH=<text>: full self-modifying code checks (--smc=full) for the guest programs whose
+   // arguments contain <text> only, the rest keeping their mode: a diagnostic for one program among many.
+   if (const char* Match = getenv("FEXDARWIN_SMC_FULL_MATCH"); Match && *Match && G->Opt.SmcMode != "full") {
+@@ -479,6 +513,10 @@ int main(int argc, char** argv) {
+       if (!Found) { fprintf(stderr, "unknown FEXCore option %s\n", Name.c_str()); return 2; }
+     }
+   }
++  if (const char* DCP = getenv("FEXDARWIN_DISKCACHE_PATH"); DCP && *DCP) {
++    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPATH, DCP);
++  }
++  FEXCore::DiskCache::SetFileMapper(DarwinDiskCacheFileMapper);
+ 
+   // ---- LKD mode: the Linux kernel layer owns the guest address space, files, processes and signals ----
+   if (LkdEnabled()) {
+diff --git a/lkd/include/lkd/lkd.h b/lkd/include/lkd/lkd.h
+index 2f3c7f4..c301141 100644
+--- a/lkd/include/lkd/lkd.h
++++ b/lkd/include/lkd/lkd.h
+@@ -169,6 +169,15 @@ typedef struct lkd_engine_ops {
+      * would (registers set, RIP left after the syscall instruction): no signal is sent and lkd_syscall
+      * returns LKD_CONTEXT_REPLACED. Return 0 to have SIGSYS sent. [owner] */
+     int (*sud_shortcut)(lkd_task *t, uint64_t nr);
++
++    /* Optional: fast read of the calling task's current RIP (avoids copying all registers and
++     * reconstructing compacted EFLAGS in syscall_user_dispatch on every syscall). [owner] */
++    uint64_t (*get_rip)(lkd_task *t);
++
++    /* Optional: notify the engine when a file is mapped or an address range is unmapped (used for
++     * per-module Non-TSO ranges). Called with no LKD mm lock held. [owner] */
++    void (*on_file_mmap)(uint64_t gva, uint64_t len, const char *guest_path, uint64_t file_off, int host_fd);
++    void (*on_munmap)(uint64_t gva, uint64_t len);
+ } lkd_engine_ops;
+ 
+ /* ---- 4. Setup --------------------------------------------------------------------------------- */
+diff --git a/lkd/src/core/dispatch.c b/lkd/src/core/dispatch.c
+index 1a9e986..4b45ece 100644
+--- a/lkd/src/core/dispatch.c
++++ b/lkd/src/core/dispatch.c
+@@ -107,9 +107,16 @@ void lkd_core_register_syscalls(void)
+ static int user_dispatch(lkd_task *t, uint64_t nr)
+ {
+     const lkd_engine_ops *ops = lkd_engine();
+-    lkd_regs r;
+-    if (!ops || !ops->get_regs || ops->get_regs(t, &r) < 0) return 0;
+-    if (r.rip - t->sud_offset < t->sud_len) return 0; /* the address after the syscall instruction */
++    uint64_t rip;
++    if (!ops) return 0;
++    if (ops->get_rip) {
++        rip = ops->get_rip(t);
++    } else {
++        lkd_regs r;
++        if (!ops->get_regs || ops->get_regs(t, &r) < 0) return 0;
++        rip = r.rip;
++    }
++    if (rip - t->sud_offset < t->sud_len) return 0; /* the address after the syscall instruction */
+     if (t->sud_selector) {
+         uint8_t state;
+         if (lkd_user_read(t->sud_selector, &state, 1)) { lkd_sig_force_exit(t, LX_SIGSEGV); return 1; }
+@@ -117,7 +124,7 @@ static int user_dispatch(lkd_task *t, uint64_t nr)
+         if (state != 1) { lkd_sig_force_exit(t, LX_SIGSYS); return 1; }
+     }
+     if (ops->sud_shortcut && !(atomic_load(&t->ptrace.flags) & LKD_PT_TRACED) && ops->sud_shortcut(t, nr)) return 2;
+-    lkd_sig_user_dispatch(t, r.rip, (int)nr);
++    lkd_sig_user_dispatch(t, rip, (int)nr);
+     return 1;
+ }
+ 
+@@ -132,6 +139,9 @@ lkd_disp lkd_syscall(lkd_task *t, const lkd_sysreq *in, int64_t *rax)
+             return LKD_RETURN;
+         }
+     }
++    if (t->yield_streak && in->nr != LKD_NR_sched_yield && in->nr != LKD_NR_getrusage)
++        t->yield_streak = 0;
++
+     lkd_sysreq rq = *in;
+     uint64_t orig_nr = in->nr;
+     lkd_disp disp = LKD_RETURN;
+diff --git a/lkd/src/core/stubs_ptrace.c b/lkd/src/core/stubs_ptrace.c
+index c9571ba..75898ca 100644
+--- a/lkd/src/core/stubs_ptrace.c
++++ b/lkd/src/core/stubs_ptrace.c
+@@ -8,6 +8,7 @@ LKD_WEAK int lkd_ptrace_syscall_enter(lkd_task *t, lkd_sysreq *rq, int64_t *skip
+ LKD_WEAK void lkd_ptrace_syscall_exit(lkd_task *t, int64_t *ret) { (void)t; (void)ret; }
+ LKD_WEAK void lkd_ptrace_syscall_exit_replaced(lkd_task *t) { (void)t; }
+ LKD_WEAK int lkd_ptrace_signal_stop(lkd_task *t, int signo, struct lx_siginfo *info) { (void)t; (void)info; return signo; }
++LKD_WEAK int lkd_ptrace_refresh_traced(lkd_task *t) { (void)t; return 0; }
+ LKD_WEAK int lkd_ptrace_event(lkd_task *t, int event, uint64_t msg) { (void)t; (void)event; (void)msg; return 0; }
+ LKD_WEAK void lkd_ptrace_task_init(lkd_task *child, lkd_task *parent, uint64_t clone_flags)
+ { (void)child; (void)parent; (void)clone_flags; }
+diff --git a/lkd/src/core/stubs_sig.c b/lkd/src/core/stubs_sig.c
+index 8470c62..848981a 100644
+--- a/lkd/src/core/stubs_sig.c
++++ b/lkd/src/core/stubs_sig.c
+@@ -15,6 +15,8 @@ LKD_WEAK void lkd_sig_send_task(lkd_task *target, int signo, const struct lx_sig
+     atomic_fetch_or(&target->pending.bits, LX_SIGBIT(signo));
+     atomic_fetch_or(&target->flags, LKD_TF_SIGPENDING);
+     lkd_task_wake(target); } }
++LKD_WEAK void lkd_sig_discard_task_stop(lkd_task *target)
++{ if (target) atomic_fetch_and(&target->pending.bits, ~LX_SIGBIT(LX_SIGSTOP)); }
+ LKD_WEAK int lkd_sig_child_event(int32_t pp, int32_t cp, uint32_t uid, int code, int status)
+ { (void)pp; (void)cp; (void)uid; (void)code; (void)status; return 0; }
+ 
+diff --git a/lkd/src/core/stubs_task.c b/lkd/src/core/stubs_task.c
+index c548f64..a72ba98 100644
+--- a/lkd/src/core/stubs_task.c
++++ b/lkd/src/core/stubs_task.c
+@@ -198,6 +198,17 @@ LKD_WEAK int lkd_tid_lookup(int32_t tid, lkd_tid_info *out)
+     return r;
+ }
+ 
++LKD_WEAK int lkd_tid_host_pid(int32_t tgid, int32_t tid, int32_t *out_host_pid)
++{
++    lkd_tid_info ti;
++    if (lkd_tid_lookup(tid, &ti) < 0) return -LX_ENOENT;
++    if (tgid > 0 && ti.tgid != tgid) return -LX_ESRCH;
++    lkd_proc_info pi;
++    int e = lkd_proc_lookup(ti.tgid, &pi);
++    *out_host_pid = e == 0 ? pi.host_pid : getpid();
++    return 0;
++}
++
+ LKD_WEAK int lkd_proc_list(lkd_proc_info *out, int max)
+ {
+     int n = 0;
+diff --git a/lkd/src/fs/fdtable.c b/lkd/src/fs/fdtable.c
+index 19c6bac..bcca462 100644
+--- a/lkd/src/fs/fdtable.c
++++ b/lkd/src/fs/fdtable.c
+@@ -18,6 +18,7 @@ struct lkd_fdtable {
+     pthread_mutex_t lock;       /* LKD_RANK_FDTAB */
+     struct fdent *e;
+     int cap;
++    int next_free;              /* lowest possibly-free fd hint (always <= actual lowest free) */
+     struct lkd_fdtable *next, *prev; /* registry of live tables (fork hooks) */
+ };
+ 
+@@ -37,6 +38,8 @@ lkd_fdobj *lkd_fdobj_new(lkd_fd_kind kind, const lkd_fd_ops *ops, int host_fd, u
+     o->host_fd = host_fd;
+     o->notify_fd = -1;
+     atomic_init(&o->status_flags, status_flags);
++    atomic_init(&o->ep_refs, 0);
++    atomic_init(&o->host_cloexec, -1);
+     pthread_mutex_init(&o->lock, NULL);
+     o->priv = priv;
+     o->ino = atomic_fetch_add(&g_obj_ino, 1);
+@@ -105,6 +108,7 @@ lkd_fdtable *lkd_fdtable_clone(lkd_fdtable *parent, uint64_t clone_flags)
+     pthread_mutex_init(&c->lock, NULL);
+     pthread_mutex_lock(&parent->lock);
+     c->cap = parent->cap;
++    c->next_free = parent->next_free;
+     c->e = calloc((size_t)c->cap, sizeof *c->e);
+     if (c->e)
+         for (int i = 0; i < parent->cap; i++)
+@@ -154,7 +158,11 @@ static int grow(lkd_fdtable *tab, int need)
+ 
+ static void mirror_cloexec(lkd_fdobj *o, int cloexec)
+ {
+-    if (o->host_fd >= 0) fcntl(o->host_fd, F_SETFD, cloexec ? FD_CLOEXEC : 0);
++    if (o->host_fd < 0) return;
++    int8_t want = cloexec ? 1 : 0;
++    if (atomic_load_explicit(&o->host_cloexec, memory_order_relaxed) == want) return;
++    fcntl(o->host_fd, F_SETFD, want ? FD_CLOEXEC : 0);
++    atomic_store_explicit(&o->host_cloexec, want, memory_order_relaxed);
+ }
+ 
+ /* Linux alloc_fd (fs/file.c): lowest free >= min_fd below the limit, else EMFILE. */
+@@ -166,7 +174,7 @@ int lkd_fd_alloc(lkd_task *t, lkd_fdobj *o, int min_fd, int cloexec)
+     int limit = fs_fd_limit(t);
+     if (min_fd >= limit) return -LX_EMFILE;
+     pthread_mutex_lock(&tab->lock);
+-    int fd = min_fd;
++    int fd = min_fd > tab->next_free ? min_fd : tab->next_free;
+     for (; fd < limit; fd++) {
+         if (fd >= tab->cap) {
+             int rc = grow(tab, fd);
+@@ -177,6 +185,7 @@ int lkd_fd_alloc(lkd_task *t, lkd_fdobj *o, int min_fd, int cloexec)
+     if (fd >= limit) { pthread_mutex_unlock(&tab->lock); return -LX_EMFILE; }
+     tab->e[fd].obj = lkd_fdobj_ref(o);
+     tab->e[fd].cloexec = cloexec ? 1 : 0;
++    if (min_fd <= tab->next_free) tab->next_free = fd + 1;
+     pthread_mutex_unlock(&tab->lock);
+     mirror_cloexec(o, cloexec);
+     return fd;
+@@ -228,7 +237,11 @@ int lkd_fd_close(lkd_task *t, int fd)
+     if (!tab || fd < 0) return -LX_EBADF;
+     pthread_mutex_lock(&tab->lock);
+     lkd_fdobj *o = fd < tab->cap ? tab->e[fd].obj : NULL;
+-    if (o) { tab->e[fd].obj = NULL; tab->e[fd].cloexec = 0; }
++    if (o) {
++        tab->e[fd].obj = NULL;
++        tab->e[fd].cloexec = 0;
++        if (fd < tab->next_free) tab->next_free = fd;
++    }
+     pthread_mutex_unlock(&tab->lock);
+     if (!o) return -LX_EBADF;
+     lkd_fdobj_put(o);
+@@ -287,6 +300,7 @@ int fs_fdtable_close_range(lkd_task *t, unsigned first, unsigned last, int mode)
+             batch[nb++] = tab->e[i].obj;
+             tab->e[i].obj = NULL;
+             tab->e[i].cloexec = 0;
++            if ((int)i < tab->next_free) tab->next_free = (int)i;
+         }
+         pthread_mutex_unlock(&tab->lock);
+         for (int k = 0; k < nb; k++) lkd_fdobj_put(batch[k]);
+diff --git a/lkd/src/fs/pipe.c b/lkd/src/fs/pipe.c
+index 6ffe671..73d2807 100644
+--- a/lkd/src/fs/pipe.c
++++ b/lkd/src/fs/pipe.c
+@@ -196,6 +196,7 @@ int lkd_fs_pipe_adopt(int host_fd, uint32_t status_flags, lkd_fdobj **out)
+     fcntl(host_fd, F_SETNOSIGPIPE, 1);
+     lkd_fdobj *o = lkd_fdobj_new(LKD_FD_PIPE, &fs_pipe_ops, host_fd, status_flags, NULL);
+     if (!o) return -LX_ENFILE;
++    atomic_store_explicit(&o->host_cloexec, 1, memory_order_relaxed);
+     o->ino = (uint64_t)st.st_ino;
+     *out = o;
+     return 0;
+@@ -222,6 +223,8 @@ int fs_pipe_create(int nonblock, lkd_fdobj **rd, lkd_fdobj **wr)
+     }
+     if (ino) { r->ino = ino; w->ino = ino; }
+     else w->ino = r->ino;
++    atomic_store_explicit(&r->host_cloexec, 1, memory_order_relaxed);
++    atomic_store_explicit(&w->host_cloexec, 1, memory_order_relaxed);
+     *rd = r;
+     *wr = w;
+     return 0;
+diff --git a/lkd/src/fs/sys_rw.c b/lkd/src/fs/sys_rw.c
+index c112f37..4b1a959 100644
+--- a/lkd/src/fs/sys_rw.c
++++ b/lkd/src/fs/sys_rw.c
+@@ -127,6 +127,7 @@ static int64_t do_rwv(lkd_task *t, int fd, uint64_t iov_gva, int64_t iovcnt, con
+     lkd_fdobj *o = lkd_fd_get(t, fd, NULL);
+     if (!o) return -LX_EBADF;
+     int64_t ret = 0;
++    struct lx_iovec iov_stack[16];
+     struct lx_iovec *iov = NULL;
+     int64_t off = offp ? *offp : 0;
+     int have_off = offp != NULL;
+@@ -134,7 +135,7 @@ static int64_t do_rwv(lkd_task *t, int fd, uint64_t iov_gva, int64_t iovcnt, con
+     if (have_off && !seekable(o)) { ret = -LX_ESPIPE; goto out; }
+     if (have_off && off < 0) { ret = -LX_EINVAL; goto out; }
+     if (iovcnt == 0) goto out;
+-    iov = malloc((size_t)iovcnt * sizeof *iov);
++    iov = iovcnt <= 16 ? iov_stack : malloc((size_t)iovcnt * sizeof *iov);
+     if (!iov) { ret = -LX_ENOMEM; goto out; }
+     if (lkd_user_read(iov_gva, iov, (size_t)iovcnt * sizeof *iov) < 0) { ret = -LX_EFAULT; goto out; }
+     uint64_t total = 0;
+@@ -150,7 +151,8 @@ static int64_t do_rwv(lkd_task *t, int fd, uint64_t iov_gva, int64_t iovcnt, con
+     }
+     int nowait = (rwf & LX_RWF_NOWAIT) != 0;
+     if (o->ops == &fs_pipe_ops && total <= 65536 && iovcnt > 1) {
+-        char *buf = malloc(total ? total : 1);
++        char buf_stack[4096];
++        char *buf = total <= sizeof buf_stack ? buf_stack : malloc(total ? total : 1);
+         if (!buf) { ret = -LX_ENOMEM; goto out; }
+         if (is_write) {
+             size_t p = 0;
+@@ -168,7 +170,7 @@ static int64_t do_rwv(lkd_task *t, int fd, uint64_t iov_gva, int64_t iovcnt, con
+                 p += n;
+             }
+         }
+-        free(buf);
++        if (buf != buf_stack) free(buf);
+         goto sync;
+     }
+     int64_t done = 0;
+@@ -190,7 +192,7 @@ sync:
+         if (s < 0 && s != -LX_EINVAL) ret = s;
+     }
+ out:
+-    free(iov);
++    if (iov != iov_stack) free(iov);
+     lkd_fdobj_put(o);
+     return ret;
+ }
+diff --git a/lkd/src/include/fd.h b/lkd/src/include/fd.h
+index a6bd907..c348813 100644
+--- a/lkd/src/include/fd.h
++++ b/lkd/src/include/fd.h
+@@ -69,6 +69,8 @@ struct lkd_fdobj {
+                                          with kqueue and calls ops->poll for the truth. */
+     _Atomic uint32_t status_flags;    /* Linux O_* status flags (access mode, O_APPEND, O_NONBLOCK...).
+                                          For host-backed objects F_GETFL re-reads the host flags. */
++    _Atomic int ep_refs;              /* number of epoll items currently watching this object */
++    _Atomic int8_t host_cloexec;      /* cached FD_CLOEXEC state on host_fd: -1 unknown, 0 clear, 1 set */
+     pthread_mutex_t lock;             /* LKD_RANK_FDOBJ: object-private state, never held across a wait */
+     uint64_t ino;                     /* identity for pipe:[ino], socket:[ino], locks, procfs */
+     uint64_t dev;
+diff --git a/lkd/src/include/ptrace.h b/lkd/src/include/ptrace.h
+index a218f9a..efcabd2 100644
+--- a/lkd/src/include/ptrace.h
++++ b/lkd/src/include/ptrace.h
+@@ -51,6 +51,8 @@ void lkd_ptrace_syscall_exit_replaced(lkd_task *t);
+  * rewritten by the tracer (SETSIGINFO). Returns the signal to deliver (0 = suppressed by CONT(0)),
+  * or -1 if the task was killed while stopped. Not called for untraced tasks (returns signo). */
+ int lkd_ptrace_signal_stop(lkd_task *t, int signo, struct lx_siginfo *info);
++/* Re-check the shared ptrace table when LKD_PT_TRACED is clear (closes the attach -> SIGSTOP race). */
++int lkd_ptrace_refresh_traced(lkd_task *t);
+ /* PTRACE_EVENT_* stop (fork, vfork, clone, exec, vfork_done, exit) if the matching PTRACE_O_TRACE*
+  * option is set; msg is the value PTRACE_GETEVENTMSG returns. Returns 1 if a stop happened. */
+ int lkd_ptrace_event(lkd_task *t, int event, uint64_t msg);
+diff --git a/lkd/src/include/sig.h b/lkd/src/include/sig.h
+index 494f189..c3afd79 100644
+--- a/lkd/src/include/sig.h
++++ b/lkd/src/include/sig.h
+@@ -34,6 +34,10 @@ int lkd_sig_send_pgrp(lkd_task *sender, int32_t pgrp, int signo, const struct lx
+  * thread of the parent, SIGALRM from a timer, the fault path. thread_directed selects t's own pending
+  * set instead of the process set. */
+ void lkd_sig_send_task(lkd_task *target, int signo, const struct lx_siginfo *info, int thread_directed);
++/* Discard a pending thread-directed SIGSTOP (used by ptrace when detaching before attach's SIGSTOP ran). */
++void lkd_sig_discard_task_stop(lkd_task *target);
++/* Internal si_errno tag on synthetic PTRACE_ATTACH SIGSTOP (cleared before delivery/GETSIGINFO). */
++#define LKD_SI_PTRACE_ATTACH 0x50544154
+ 
+ /* SIGCHLD to the parent of a child whose state changed (code is a CLD_*, status the exit status or
+  * signal). Honors SA_NOCLDSTOP, SA_NOCLDWAIT and SIG_IGN for the parent (which can make the child
+diff --git a/lkd/src/include/task.h b/lkd/src/include/task.h
+index a27a055..47e5ea5 100644
+--- a/lkd/src/include/task.h
++++ b/lkd/src/include/task.h
+@@ -144,6 +144,7 @@ struct lkd_task {
+     struct { int64_t (*fn)(lkd_task *t); uint64_t arg[6]; } restart;
+ 
+     struct lkd_ptrace_task ptrace; /* ptrace link, see ptrace.h */
++    uint32_t yield_streak;         /* consecutive sched_yield calls without other syscalls */
+     int exit_code;                 /* argument of sys_exit for this thread */
+ };
+ 
+@@ -221,6 +222,9 @@ lkd_task *lkd_task_lookup(int32_t tid);
+ /* Any process of the family. Returns 0 and fills *out, or -LX_ESRCH. */
+ int lkd_proc_lookup(int32_t pid, lkd_proc_info *out);
+ int lkd_tid_lookup(int32_t tid, lkd_tid_info *out);
++/* Fast host_pid resolution for (tgid, tid); cached per family seq. Returns 0, -LX_ESRCH, or -LX_ENOENT
++ * when tid is not in the family table. */
++int lkd_tid_host_pid(int32_t tgid, int32_t tid, int32_t *out_host_pid);
+ /* All processes (live and zombie), ascending pid; fills up to max entries, returns the count. */
+ int lkd_proc_list(lkd_proc_info *out, int max);
+ /* tids of the threads of process tgid, ascending; returns the count or -LX_ESRCH. */
+diff --git a/lkd/src/mm/mm.c b/lkd/src/mm/mm.c
+index e5271d6..b50fab8 100644
+--- a/lkd/src/mm/mm.c
++++ b/lkd/src/mm/mm.c
+@@ -33,11 +33,13 @@ void mm_guard_gen_bump(lkd_mm *mm, uint64_t s, uint64_t e)
+ void mm_wlock(lkd_mm *mm)
+ {
+     mrw_wrlock(&mm->vlock);
++    atomic_fetch_add_explicit(&mm->vma_gen, 1, memory_order_release);
+     mm_guard_gen_bump_all(mm);
+ }
+ void mm_wunlock(lkd_mm *mm)
+ {
+     mm_guard_gen_bump_all(mm);
++    atomic_fetch_add_explicit(&mm->vma_gen, 1, memory_order_release);
+     mrw_wrunlock(&mm->vlock);
+ }
+ /* The same for a change confined to [s, e): only the generations of its host pages move, so the load stubs of other
+@@ -45,15 +47,25 @@ void mm_wunlock(lkd_mm *mm)
+ void mm_wlock_range(lkd_mm *mm, uint64_t s, uint64_t e)
+ {
+     mrw_wrlock(&mm->vlock);
++    atomic_fetch_add_explicit(&mm->vma_gen, 1, memory_order_release);
+     mm_guard_gen_bump(mm, s, e);
+ }
+ void mm_wunlock_range(lkd_mm *mm, uint64_t s, uint64_t e)
+ {
+     mm_guard_gen_bump(mm, s, e);
++    atomic_fetch_add_explicit(&mm->vma_gen, 1, memory_order_release);
++    mrw_wrunlock(&mm->vlock);
++}
++void mm_wlock_same(lkd_mm *mm)
++{
++    mrw_wrlock(&mm->vlock);
++    atomic_fetch_add_explicit(&mm->vma_gen, 1, memory_order_release);
++}
++void mm_wunlock_same(lkd_mm *mm)
++{
++    atomic_fetch_add_explicit(&mm->vma_gen, 1, memory_order_release);
+     mrw_wrunlock(&mm->vlock);
+ }
+-void mm_wlock_same(lkd_mm *mm) { mrw_wrlock(&mm->vlock); }
+-void mm_wunlock_same(lkd_mm *mm) { mrw_wrunlock(&mm->vlock); }
+ lkd_mm *mm_of(lkd_task *t) { return t ? t->mm : NULL; }
+ 
+ int mm_capable(lkd_task *t, int cap)
+@@ -1001,20 +1013,52 @@ int mm_check_range_mm(lkd_mm *mm, uint64_t gva, uint64_t len, int need_write, in
+     if (len == 0) return 0;
+     uint64_t end = gva + len;
+     if (end < gva) return -LX_EFAULT;
++    static _Thread_local struct {
++        uint64_t mm_id, gen, start, end;
++        uint32_t prot;
++    } vc[2];
++    static _Thread_local unsigned vc_next;
++    if (!force) {
++        uint64_t g1 = atomic_load_explicit(&mm->vma_gen, memory_order_acquire);
++        if ((g1 & 1) == 0) {
++            uint64_t id = mm->identity;
++            for (int i = 0; i < 2; i++) {
++                if (vc[i].mm_id == id && vc[i].gen == g1 && gva >= vc[i].start && end <= vc[i].end &&
++                    (need_write ? (vc[i].prot & LX_PROT_WRITE) : (vc[i].prot != 0))) {
++                    atomic_thread_fence(memory_order_acquire);
++                    if (atomic_load_explicit(&mm->vma_gen, memory_order_relaxed) == g1) return 0;
++                    break;
++                }
++            }
++        }
++    }
+     int r = 0;
+     mrw_rdlock(&mm->vlock);
+     uint64_t cur = gva;
++    mm_vma *single = NULL;
+     while (cur < end) {
+         mm_vma *v = vt_find(&mm->vt, cur);
+         if (!v) { r = -LX_EFAULT; break; }
+         if (!force) {
+             if (need_write ? !(v->prot & LX_PROT_WRITE) : !v->prot) { r = -LX_EFAULT; break; }
++            if (cur == gva && v->end >= end) single = v;
+         } else if (need_write && (v->vflags & VF_SHARED) && !(v->vflags & VF_MAYWRITE)) {
+             r = -LX_EFAULT; /* FOLL_FORCE cannot write a read-only shared mapping */
+             break;
+         }
+         cur = v->end;
+     }
++    if (r == 0 && single) {
++        uint64_t g = atomic_load_explicit(&mm->vma_gen, memory_order_acquire);
++        if ((g & 1) == 0) {
++            unsigned slot = (vc_next++) & 1u;
++            vc[slot].mm_id = mm->identity;
++            vc[slot].gen = g;
++            vc[slot].start = single->start;
++            vc[slot].end = single->end;
++            vc[slot].prot = single->prot;
++        }
++    }
+     mrw_rdunlock(&mm->vlock);
+     return r;
+ }
+@@ -1546,6 +1590,7 @@ void lkd_mm_fork_child(lkd_task *t)
+      * the VMA lock is one word: its waiters' counts go with their threads. */
+     mm_watch_fork_child();
+     atomic_store(&mm->vlock.w, 0);
++    atomic_store(&mm->vma_gen, 0);
+     lkd_fork_reinit_mutex(&mm->lock, 0);
+     atomic_store(&mm->refs, 1);
+     mm->identity = new_identity();
+diff --git a/lkd/src/mm/mm_priv.h b/lkd/src/mm/mm_priv.h
+index b56b02e..150702f 100644
+--- a/lkd/src/mm/mm_priv.h
++++ b/lkd/src/mm/mm_priv.h
+@@ -226,6 +226,7 @@ struct lkd_mm {
+     _Atomic int refs;
+     pthread_mutex_t lock;        /* mmap_lock, LKD_RANK_MM */
+     mm_rwlock vlock;             /* VMA leaf lock, LKD_RANK_VMA: tree readers vs writers */
++    _Atomic uint64_t vma_gen;    /* seqlock counter: odd while VMA tree is being mutated, even when stable */
+     /* What the engine caches about a guarded host page (lkd_mm_guard_aliases) is valid while the generation of that
+      * page keeps the value read with the cache. It changes when a protection in the page may have changed
+      * (mm_host_refresh over it), and for every page when a mapping may have (mm_wlock, mm_wunlock). One counter per
+diff --git a/lkd/src/mm/sys.c b/lkd/src/mm/sys.c
+index 61e2903..a7dfa5e 100644
+--- a/lkd/src/mm/sys.c
++++ b/lkd/src/mm/sys.c
+@@ -274,6 +274,22 @@ LKD_SYSCALL(mmap)
+     int64_t r = do_mmap(t, mm, addr, len, prot, flags, f, off, NULL, &iv);
+     mm_unlock(mm);
+     mm_inval_flush(&iv);
++    if (r >= 0 && f) {
++        const lkd_engine_ops *ops = lkd_engine();
++        if (ops && ops->on_file_mmap) {
++            const char *path = f->gpath;
++            char pbuf[512];
++            if (!path && f->ops && f->ops->describe) {
++                int pn = f->ops->describe(f, pbuf, sizeof pbuf);
++                if (pn > 0) {
++                    pbuf[pn < (int)sizeof pbuf ? pn : (int)sizeof pbuf - 1] = 0;
++                    path = pbuf;
++                }
++            }
++            int hfd = (f->ops && f->ops->mmap_fd) ? f->ops->mmap_fd(f) : -1;
++            if (path && *path) ops->on_file_mmap((uint64_t)r, GP_ALIGN(len), path, off, hfd);
++        }
++    }
+     if (f) lkd_fdobj_put(f);
+     return r;
+ }
+@@ -292,6 +308,10 @@ int lkd_mm_unmap(lkd_mm *mm, uint64_t addr, uint64_t len)
+     int r = mm_unmap_locked(mm, addr, end, &iv);
+     mm_unlock(mm);
+     mm_inval_flush(&iv);
++    if (r == 0) {
++        const lkd_engine_ops *ops = lkd_engine();
++        if (ops && ops->on_munmap) ops->on_munmap(addr, end - addr);
++    }
+     return r;
+ }
+ 
+diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
+index bdc8e30..0313baa 100644
+--- a/lkd/src/mm/watch.c
++++ b/lkd/src/mm/watch.c
+@@ -37,6 +37,8 @@ static _Atomic uint64_t *wbits;
+ static uint64_t wbits_bytes;
+ static pthread_mutex_t wlk;
+ static int wlk_ready;
++static _Atomic int guard_any_open;
++static _Thread_local int guard_open_n;
+ 
+ static void wlk_init(void)
+ {
+@@ -54,6 +56,7 @@ void mm_watch_fork_child(void)
+ {
+     lkd_fork_reinit_mutex(&wlk, 1);
+     wlk_ready = 1;
++    atomic_store_explicit(&guard_any_open, guard_open_n, memory_order_relaxed);
+ }
+ 
+ void mm_watch_lock(void) { if (wlk_ready) pthread_mutex_lock(&wlk); }
+@@ -448,14 +451,17 @@ void lkd_mm_file_written(struct lkd_fdobj *file, uint64_t off, uint64_t len)
+ 
+ #define GUARD_OPEN_MAX 16
+ static _Thread_local uint64_t guard_open[GUARD_OPEN_MAX];
+-static _Thread_local int guard_open_n;
+ static _Thread_local uint64_t guard_last_page = ~0ull;
+ static _Thread_local int guard_last_count;
+ 
+ static void guard_forget(uint64_t p)
+ {
+     for (int i = 0; i < guard_open_n; i++)
+-        if (guard_open[i] == p) { guard_open[i] = guard_open[--guard_open_n]; return; }
++        if (guard_open[i] == p) {
++            guard_open[i] = guard_open[--guard_open_n];
++            atomic_fetch_sub_explicit(&guard_any_open, 1, memory_order_relaxed);
++            return;
++        }
+ }
+ 
+ /* A full list closes its oldest page first: an operation still using it faults and opens it again. */
+@@ -464,6 +470,7 @@ static void guard_note_open(uint64_t p)
+     for (int i = 0; i < guard_open_n; i++) if (guard_open[i] == p) return;
+     if (guard_open_n == GUARD_OPEN_MAX) lkd_mm_guard_close(guard_open[0]);
+     guard_open[guard_open_n++] = p;
++    atomic_fetch_add_explicit(&guard_any_open, 1, memory_order_relaxed);
+ }
+ 
+ /* The whole file of a guarded page's pieces, mapped read-only and shared: it shows what the guest's shared pieces hold
+@@ -612,7 +619,8 @@ void lkd_mm_guard_close(uint64_t page)
+ 
+ void lkd_mm_guard_close_all(void)
+ {
+-    while (guard_open_n > 0) lkd_mm_guard_close(guard_open[--guard_open_n]);
++    if (!atomic_load_explicit(&guard_any_open, memory_order_relaxed)) return;
++    while (guard_open_n > 0) lkd_mm_guard_close(guard_open[guard_open_n - 1]);
+ }
+ 
+ /* LKD copies of [gva, gva+len): open the guarded pages for the duration of the syscall. */
+diff --git a/lkd/src/net/epoll.c b/lkd/src/net/epoll.c
+index 44903b6..53607f5 100644
+--- a/lkd/src/net/epoll.c
++++ b/lkd/src/net/epoll.c
+@@ -32,6 +32,7 @@
+ #define EP_LEVEL_MASK (LX_EPOLLERR | LX_EPOLLHUP)
+ #define EP_MAX_EVENTS (INT32_MAX / 12)
+ #define EP_KEV_BATCH 64
++#define EP_WAKE_UDATA UINT64_MAX
+ #define EP_ALLOWED_MASK (LX_EPOLLIN | LX_EPOLLPRI | LX_EPOLLOUT | LX_EPOLLERR | LX_EPOLLHUP | LX_EPOLLRDNORM | \
+                          LX_EPOLLRDBAND | LX_EPOLLWRNORM | LX_EPOLLWRBAND | LX_EPOLLMSG | LX_EPOLLRDHUP | \
+                          LX_EPOLLEXCLUSIVE | LX_EPOLLWAKEUP | LX_EPOLLONESHOT | LX_EPOLLET)
+@@ -41,6 +42,7 @@ struct ep_item {
+     lkd_fdobj *obj;                          /* weak: removed by lkd_net_object_released */
+     uint32_t events;                         /* as registered, with ERR|HUP added */
+     uint64_t data;
++    uint32_t slot;                           /* index in ep->slots[] */
+     uint32_t gen;                            /* slot generation, 0 = free slot */
+     int regs;                                /* bit 0: READ registered, bit 1: WRITE registered, bit 2: READ is edge-triggered */
+     int hfd;                                 /* wait source registered with the kqueue, -1 if none */
+@@ -59,6 +61,10 @@ struct ep {
+     uint32_t *freelist;
+     uint32_t nfree;
+     uint32_t count;
++    _Atomic uint32_t poll_only_count;        /* count of items with poll_only != 0 */
++    int32_t wake_tid;                        /* single-waiter task tid whose wake_rd is armed on ep_kq */
++    int wake_fd;                             /* registered wake_rd fd on ep_kq, or -1 */
++    _Atomic int wake_shared;                 /* 1: multiple waiters or polled/nested -> use lkd_block_wait_fd */
+     struct net_kqobj kq;
+ };
+ 
+@@ -80,8 +86,28 @@ static struct ep_item *ep_find(struct ep *ep, int fd, lkd_fdobj *obj)
+ 
+ static int slot_of(struct ep *ep, struct ep_item *it)
+ {
+-    for (uint32_t i = 0; i < ep->nslots; i++) if (ep->slots[i] == it) return (int)i;
+-    return -1;
++    (void)ep;
++    return (int)it->slot;
++}
++
++static void ep_disable_direct_locked(struct ep *ep, lkd_fdobj *self)
++{
++    if (ep->wake_fd >= 0) {
++        int kq = self ? ep_kq(self) : -1;
++        /* Only EV_DELETE if the owning task is still alive with the same wake_rd fd.
++         * If the task already exited and closed its wake_rd, Darwin removed the knote on
++         * close and another open()/socket() may have reused the same host fd number. */
++        lkd_task *wt = ep->wake_tid > 0 ? lkd_task_lookup(ep->wake_tid) : NULL;
++        if (kq >= 0 && wt && wt->wake_rd == ep->wake_fd) {
++            struct kevent d;
++            EV_SET(&d, ep->wake_fd, EVFILT_READ, EV_DELETE, 0, 0, 0);
++            kevent(kq, &d, 1, NULL, 0, NULL);
++        }
++        if (wt) lkd_task_put(wt);
++        ep->wake_fd = -1;
++        ep->wake_tid = 0;
++    }
++    atomic_store_explicit(&ep->wake_shared, 1, memory_order_release);
+ }
+ 
+ static struct ep_item *ep_alloc(struct ep *ep, uint32_t *slot)
+@@ -102,7 +128,10 @@ static struct ep_item *ep_alloc(struct ep *ep, uint32_t *slot)
+         }
+         *slot = ep->nslots++;
+     }
+-    it->gen = ++ep->next_gen ? ep->next_gen : (ep->next_gen = 1);
++    uint32_t g = ++ep->next_gen;
++    if (g == 0 || g == UINT32_MAX) g = ep->next_gen = 1;
++    it->gen = g;
++    it->slot = *slot;
+     ep->slots[*slot] = it;
+     ep->count++;
+     return it;
+@@ -119,11 +148,16 @@ static void ep_free_item(struct ep *ep, lkd_fdobj *self, struct ep_item *it)
+         if (it->regs & 2) EV_SET(&kev[n++], it->hfd, EVFILT_WRITE, EV_DELETE, 0, 0, 0);
+         for (int i = 0; i < n; i++) kevent(kq, &kev[i], 1, NULL, 0, NULL);   /* ENOENT when already gone */
+     }
++    if (it->poll_only) {
++        uint32_t c = atomic_load_explicit(&ep->poll_only_count, memory_order_relaxed);
++        if (c > 0) atomic_store_explicit(&ep->poll_only_count, c - 1, memory_order_release);
++    }
++    if (it->obj) atomic_fetch_sub_explicit(&it->obj->ep_refs, 1, memory_order_release);
+     struct ep_item **pp = &ep->hash[(unsigned)it->fd & 255];
+     while (*pp && *pp != it) pp = &(*pp)->hnext;
+     if (*pp) *pp = it->hnext;
+-    int s = slot_of(ep, it);
+-    if (s >= 0) { ep->slots[s] = NULL; ep->freelist[ep->nfree++] = (uint32_t)s; }
++    uint32_t s = it->slot;
++    if (s < ep->nslots && ep->slots[s] == it) { ep->slots[s] = NULL; ep->freelist[ep->nfree++] = s; }
+     ep->count--;
+     free(it);
+ }
+@@ -136,14 +170,20 @@ static int wants_write(uint32_t ev) { return (ev & (LX_EPOLLOUT | LX_EPOLLWRNORM
+ /* (Re)register the item's filters. Returns 0 or -errno. */
+ static int ep_arm(lkd_fdobj *self, struct ep_item *it, uint32_t slot, int rebuild)
+ {
++    struct ep *ep = self->priv;
+     int kq = ep_kq(self);
+     int hfd;
+     short hev;
++    int old_po = it->poll_only;
+     it->poll_only = 0;
+     if (!net_obj_waitsrc(it->obj, it->events, &hfd, &hev)) {
+         it->hfd = -1;
+         it->regs = 0;
+         it->poll_only = 1;                   /* nothing can wake us: scanned at every wait */
++        if (!old_po) {
++            uint32_t c = atomic_load_explicit(&ep->poll_only_count, memory_order_relaxed);
++            atomic_store_explicit(&ep->poll_only_count, c + 1, memory_order_release);
++        }
+         return 0;
+     }
+     int rd = wants_read(it->events), wr = wants_write(it->events);
+@@ -152,6 +192,13 @@ static int ep_arm(lkd_fdobj *self, struct ep_item *it, uint32_t slot, int rebuil
+         rd = 1;                              /* the notify pipe is read-only */
+         if (wr) it->poll_only = 1;           /* OUT cannot be signalled by the pipe */
+     }
++    if (it->poll_only && !old_po) {
++        uint32_t c = atomic_load_explicit(&ep->poll_only_count, memory_order_relaxed);
++        atomic_store_explicit(&ep->poll_only_count, c + 1, memory_order_release);
++    } else if (!it->poll_only && old_po) {
++        uint32_t c = atomic_load_explicit(&ep->poll_only_count, memory_order_relaxed);
++        if (c > 0) atomic_store_explicit(&ep->poll_only_count, c - 1, memory_order_release);
++    }
+     if (!rd && !wr) rd = 1;                  /* ERR|HUP only: the read filter reports EOF */
+     uint16_t add = EV_ADD | EV_ENABLE | ((it->events & LX_EPOLLET) ? EV_CLEAR : 0);
+     /* A read filter that only watches for hangup (no EPOLLIN/EPOLLRDNORM: events 0, or EPOLLRDHUP alone) must not
+@@ -192,6 +239,11 @@ static uint32_t ep_poll(lkd_fdobj *o, uint32_t want)
+     struct ep *ep = EP(o);
+     (void)want;
+     if (!ep) return 0;
++    if (!atomic_load_explicit(&ep->wake_shared, memory_order_acquire)) {
++        net_lock();
++        ep_disable_direct_locked(ep, o);
++        net_unlock();
++    }
+     static __thread int depth;
+     if (depth >= EP_MAX_NESTS) return 0;
+     depth++;
+@@ -226,6 +278,10 @@ static void ep_release(lkd_fdobj *o)
+     if (ep->prev) ep->prev->next = ep->next;
+     else if (g_eps == ep) g_eps = ep->next;
+     if (ep->next) ep->next->prev = ep->prev;
++    for (uint32_t i = 0; i < ep->nslots; i++) {
++        struct ep_item *it = ep->slots[i];
++        if (it && it->obj) atomic_fetch_sub_explicit(&it->obj->ep_refs, 1, memory_order_release);
++    }
+     net_unlock();
+     net_kqobj_del(&ep->kq);
+     for (uint32_t i = 0; i < ep->nslots; i++) free(ep->slots[i]);
+@@ -277,15 +333,21 @@ static void ep_rebuild(lkd_fdobj *o)
+     int kq = kqueue();
+     if (kq < 0) return;
+     fcntl(kq, F_SETFD, FD_CLOEXEC);
++    atomic_store_explicit(&o->host_cloexec, 1, memory_order_relaxed);
+     o->host_fd = kq;                          /* the inherited number is dead (EBADF, MESURE) */
++    ep->wake_fd = -1;
++    ep->wake_tid = 0;
++    atomic_store_explicit(&ep->wake_shared, 0, memory_order_release);
++    atomic_store_explicit(&ep->poll_only_count, 0, memory_order_release);
+     for (uint32_t i = 0; i < ep->nslots; i++) {
+         struct ep_item *it = ep->slots[i];
+-        if (it) ep_arm(o, it, i, 1);
++        if (it) { it->poll_only = 0; ep_arm(o, it, i, 1); }
+     }
+ }
+ 
+ void net_epoll_forget_object(lkd_fdobj *o)
+ {
++    if (!o || atomic_load_explicit(&o->ep_refs, memory_order_acquire) == 0) return;
+     net_lock();
+     for (struct ep *ep = g_eps; ep; ep = ep->next) {
+         for (uint32_t i = 0; i < ep->nslots; i++) {
+@@ -308,7 +370,9 @@ static int64_t do_create(lkd_task *t, int flags)
+     fcntl(kq, F_SETFD, FD_CLOEXEC);
+     lkd_fdobj *o = lkd_fdobj_new(LKD_FD_EPOLL, &net_epoll_ops, kq, LX_O_RDWR, ep);
+     if (!o) { close(kq); free(ep); return -LX_ENOMEM; }
++    atomic_store_explicit(&o->host_cloexec, 1, memory_order_relaxed);
+     ep->self = o;
++    ep->wake_fd = -1;
+     ep->kq.o = o;
+     ep->kq.order = 1;
+     ep->kq.rebuild = ep_rebuild;
+@@ -401,6 +465,8 @@ LKD_SYSCALL(epoll_ctl)
+         if (!it) { net_unlock(); r = -LX_ENOMEM; goto out; }
+         it->fd = fd;
+         it->obj = o;
++        atomic_fetch_add_explicit(&o->ep_refs, 1, memory_order_relaxed);
++        if (EP(o)) ep_disable_direct_locked(EP(o), o);
+         it->events = events;
+         it->data = ev.data;
+         it->hfd = -1;
+@@ -440,53 +506,28 @@ out:
+ 
+ struct ready { uint32_t events; uint64_t data; };
+ 
+-/* One pass: collect up to max ready events into out (host memory). Returns the count. */
+-static int ep_collect(lkd_fdobj *eo, struct ready *out, int max)
++static int ep_process_kevents(lkd_fdobj *eo, struct ep *ep, const struct kevent *kev, int kn,
++                              struct ready *out, int n, int max, lkd_task *wake_task, int *saw_wake)
+ {
+-    struct ep *ep = eo->priv;
+-    int n = 0;
+-    struct kevent kev[EP_KEV_BATCH];
+     struct { uint32_t slot, gen; } cand[EP_KEV_BATCH + 1];
+-
+-    /* 1. items the wait source cannot signal completely */
+-    net_lock();
+-    for (uint32_t i = 0; i < ep->nslots && n < max; i++) {
+-        struct ep_item *it = ep->slots[i];
+-        if (!it || !it->poll_only || it->disabled) continue;
+-        lkd_fdobj *ob = it->obj;
+-        uint32_t ev = it->events, flags = ev;
+-        uint64_t data = it->data;
+-        int rc = atomic_load(&ob->refs);
+-        while (rc > 0 && !atomic_compare_exchange_weak(&ob->refs, &rc, rc + 1)) { }
+-        if (rc <= 0) continue;
+-        net_unlock();
+-        uint32_t r = net_obj_revents(ob, ev, 0, 0) & (ev | EP_LEVEL_MASK);
+-        lkd_fdobj_put(ob);
+-        net_lock();
+-        if (!r) continue;
+-        out[n].events = r;
+-        out[n].data = data;
+-        n++;
+-        if (flags & LX_EPOLLONESHOT) {
+-            struct ep_item *cur = i < ep->nslots ? ep->slots[i] : NULL;
+-            if (cur == it) it->disabled = 1;
+-        }
+-    }
+-    net_unlock();
+-    if (n >= max) return n;
+-
+-    /* 2. kqueue candidates */
+-    struct timespec zero = { 0, 0 };
+-    int kn = kevent(ep_kq(eo), NULL, 0, kev, EP_KEV_BATCH, &zero);
+-    if (kn <= 0) return n;
++    int ncand = 0;
+     for (int k = 0; k < kn && n < max; k++) {
+         if (kev[k].flags & EV_ERROR) continue;
+         uint64_t ud = (uint64_t)(uintptr_t)kev[k].udata;
++        if (ud == EP_WAKE_UDATA) {
++            if (wake_task && wake_task->wake_rd >= 0) {
++                char buf[64];
++                while (read(wake_task->wake_rd, buf, sizeof buf) > 0) { }
++            }
++            if (saw_wake) *saw_wake = 1;
++            continue;
++        }
+         uint32_t slot = (uint32_t)ud, gen = (uint32_t)(ud >> 32);
+         int dup = 0;
+-        for (int j = 0; j < k; j++) if (cand[j].slot == slot && cand[j].gen == gen) dup = 1;
+-        cand[k].slot = slot;
+-        cand[k].gen = gen;
++        for (int j = 0; j < ncand; j++) if (cand[j].slot == slot && cand[j].gen == gen) { dup = 1; break; }
++        cand[ncand].slot = slot;
++        cand[ncand].gen = gen;
++        ncand++;
+         if (dup) continue;
+         net_lock();
+         struct ep_item *it = slot < ep->nslots ? ep->slots[slot] : NULL;
+@@ -498,7 +539,18 @@ static int ep_collect(lkd_fdobj *eo, struct ready *out, int max)
+         while (rc > 0 && !atomic_compare_exchange_weak(&ob->refs, &rc, rc + 1)) { }
+         net_unlock();
+         if (rc <= 0) continue;
+-        uint32_t r = net_obj_revents(ob, ev, 0, 0) & (ev | EP_LEVEL_MASK);
++        uint32_t r;
++        if (ob->kind == LKD_FD_PIPE && kev[k].filter == EVFILT_READ &&
++            (atomic_load_explicit(&ob->status_flags, memory_order_relaxed) & LX_O_ACCMODE) == LX_O_RDONLY) {
++            /* Fast path for pipe read-ends (wineserver request pipes): kqueue already gives exact readable
++             * bytes (kev.data) and EOF (EV_EOF), avoiding a redundant poll() syscall per ready event. */
++            r = 0;
++            if (kev[k].data > 0) r |= LX_POLLIN | LX_POLLRDNORM;
++            if (kev[k].flags & EV_EOF) r |= LX_POLLHUP;
++            r &= (ev | EP_LEVEL_MASK);
++        } else {
++            r = net_obj_revents(ob, ev, 0, 0) & (ev | EP_LEVEL_MASK);
++        }
+         lkd_fdobj_put(ob);
+         if (!r) continue;
+         out[n].events = r;
+@@ -521,30 +573,181 @@ static int ep_collect(lkd_fdobj *eo, struct ready *out, int max)
+     return n;
+ }
+ 
++/* One pass: collect up to max ready events into out (host memory). Returns the count. */
++static int ep_collect(lkd_fdobj *eo, struct ready *out, int max, lkd_task *wake_task, int *saw_wake)
++{
++    struct ep *ep = eo->priv;
++    int n = 0;
++    struct kevent kev[EP_KEV_BATCH];
++
++    /* 1. items the wait source cannot signal completely */
++    if (atomic_load_explicit(&ep->poll_only_count, memory_order_acquire) > 0) {
++        net_lock();
++        for (uint32_t i = 0; i < ep->nslots && n < max; i++) {
++            struct ep_item *it = ep->slots[i];
++            if (!it || !it->poll_only || it->disabled) continue;
++            lkd_fdobj *ob = it->obj;
++            uint32_t ev = it->events, flags = ev;
++            uint64_t data = it->data;
++            int rc = atomic_load(&ob->refs);
++            while (rc > 0 && !atomic_compare_exchange_weak(&ob->refs, &rc, rc + 1)) { }
++            if (rc <= 0) continue;
++            net_unlock();
++            uint32_t r = net_obj_revents(ob, ev, 0, 0) & (ev | EP_LEVEL_MASK);
++            lkd_fdobj_put(ob);
++            net_lock();
++            if (!r) continue;
++            out[n].events = r;
++            out[n].data = data;
++            n++;
++            if (flags & LX_EPOLLONESHOT) {
++                struct ep_item *cur = i < ep->nslots ? ep->slots[i] : NULL;
++                if (cur == it) it->disabled = 1;
++            }
++        }
++        net_unlock();
++        if (n >= max) return n;
++    }
++
++    /* 2. kqueue candidates */
++    struct timespec zero = { 0, 0 };
++    int kn = kevent(ep_kq(eo), NULL, 0, kev, EP_KEV_BATCH, &zero);
++    if (kn <= 0) return n;
++    return ep_process_kevents(eo, ep, kev, kn, out, n, max, wake_task, saw_wake);
++}
++
++static int ep_try_arm_direct(lkd_fdobj *eo, struct ep *ep, lkd_task *t)
++{
++    if (t->wake_rd < 0 || atomic_load_explicit(&eo->ep_refs, memory_order_acquire) != 0)
++        return 0;
++    net_lock();
++    if (atomic_load_explicit(&ep->wake_shared, memory_order_acquire) ||
++        atomic_load_explicit(&ep->poll_only_count, memory_order_acquire) > 0) {
++        net_unlock();
++        return 0;
++    }
++    if (ep->wake_fd == t->wake_rd && ep->wake_tid == t->tid) {
++        net_unlock();
++        return 1;
++    }
++    if (ep->wake_fd < 0 && ep->wake_tid == 0) {
++        struct kevent wk;
++        EV_SET(&wk, t->wake_rd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, (void *)(uintptr_t)EP_WAKE_UDATA);
++        if (kevent(ep_kq(eo), &wk, 1, NULL, 0, NULL) == 0) {
++            ep->wake_fd = t->wake_rd;
++            ep->wake_tid = t->tid;
++            net_unlock();
++            return 1;
++        }
++        net_unlock();
++        return 0;
++    }
++    /* A second distinct task is waiting on the same epoll: permanently fall back to lkd_block_wait_fd. */
++    ep_disable_direct_locked(ep, eo);
++    net_unlock();
++    return 0;
++}
++
++static int64_t ep_write_events(uint64_t evp, const struct ready *rd, int n)
++{
++    struct lx_epoll_event ev_stack[128];
++    struct lx_epoll_event *evs = n <= 128 ? ev_stack : malloc((size_t)n * sizeof *evs);
++    if (!evs) return -LX_ENOMEM;
++    for (int i = 0; i < n; i++) {
++        evs[i].events = rd[i].events;
++        evs[i].data = rd[i].data;
++    }
++    int r = lkd_user_write(evp, evs, (size_t)n * sizeof *evs);
++    if (evs != ev_stack) free(evs);
++    if (r < 0) {
++        for (int i = 0; i < n; i++) {
++            struct lx_epoll_event ev = { rd[i].events, rd[i].data };
++            if (lkd_user_write(evp + (uint64_t)i * sizeof ev, &ev, sizeof ev) < 0)
++                return i ? i : -LX_EFAULT;
++        }
++    }
++    return n;
++}
++
+ static int64_t do_wait(lkd_task *t, int epfd, uint64_t evp, int maxevents, int64_t deadline, int masked)
+ {
+     if (maxevents <= 0 || maxevents > EP_MAX_EVENTS) return -LX_EINVAL;
+     if (lkd_mm_check_range(evp, (size_t)maxevents * sizeof(struct lx_epoll_event), 1) < 0) return -LX_EFAULT;
+     lkd_fdobj *eo = lkd_fd_get(t, epfd, NULL);
+     if (!eo) return -LX_EBADF;
+-    if (!EP(eo)) { lkd_fdobj_put(eo); return -LX_EINVAL; }
++    struct ep *ep = EP(eo);
++    if (!ep) { lkd_fdobj_put(eo); return -LX_EINVAL; }
+     int cap = maxevents < 1024 ? maxevents : 1024;
+-    struct ready *rd = malloc((size_t)cap * sizeof *rd);
++    struct ready rd_stack[128];
++    struct ready *rd = cap <= 128 ? rd_stack : malloc((size_t)cap * sizeof *rd);
+     if (!rd) { lkd_fdobj_put(eo); return -LX_ENOMEM; }
++    int direct = ep_try_arm_direct(eo, ep, t);
+     int64_t ret;
+     for (;;) {
+-        int n = ep_collect(eo, rd, cap);
+-        if (n > 0) {
+-            for (int i = 0; i < n; i++) {
+-                struct lx_epoll_event ev = { rd[i].events, rd[i].data };
+-                if (lkd_user_write(evp + (uint64_t)i * sizeof ev, &ev, sizeof ev) < 0) {
+-                    ret = i ? i : -LX_EFAULT;
++        if (direct && atomic_load_explicit(&ep->poll_only_count, memory_order_acquire) == 0 &&
++            !atomic_load_explicit(&ep->wake_shared, memory_order_acquire)) {
++            struct timespec ts_val, *tsp = NULL;
++            int blocking = 1;
++            int sig_pending = 0;
++            if (deadline == 0) {
++                ts_val.tv_sec = 0; ts_val.tv_nsec = 0;
++                tsp = &ts_val;
++                blocking = 0;
++            } else if (lkd_sig_interrupted(t)) {
++                /* Still deliver already-ready events before reporting EINTR, matching Linux do_epoll_wait. */
++                ts_val.tv_sec = 0; ts_val.tv_nsec = 0;
++                tsp = &ts_val;
++                blocking = 0;
++                sig_pending = 1;
++            } else if (deadline > 0) {
++                int64_t left = deadline - lkd_host_mono_ns();
++                if (left <= 0) {
++                    ts_val.tv_sec = 0; ts_val.tv_nsec = 0;
++                    blocking = 0;
++                } else {
++                    ts_val.tv_sec = left / 1000000000ll;
++                    ts_val.tv_nsec = left % 1000000000ll;
++                }
++                tsp = &ts_val;
++            }
++            struct kevent kev[EP_KEV_BATCH];
++            uint32_t prev_flags = 0;
++            if (blocking) prev_flags = atomic_fetch_or(&t->flags, LKD_TF_IN_BLOCK);
++            int kn = kevent(ep_kq(eo), NULL, 0, kev, EP_KEV_BATCH, tsp);
++            int ke_err = kn < 0 ? errno : 0;
++            if (blocking && !(prev_flags & LKD_TF_IN_BLOCK)) atomic_fetch_and(&t->flags, ~LKD_TF_IN_BLOCK);
++            if (kn < 0) {
++                if (ke_err == EINTR) {
++                    if (lkd_sig_interrupted(t)) { ret = masked ? -LX_ERESTARTNOHAND : -LX_EINTR; goto done; }
++                    continue;
++                }
++                errno = ke_err;
++                ret = LKD_HOST_ERR();
++                goto done;
++            }
++            if (kn > 0) {
++                int saw_wake = 0;
++                int n = ep_process_kevents(eo, ep, kev, kn, rd, 0, cap, t, &saw_wake);
++                if (n > 0) {
++                    ret = ep_write_events(evp, rd, n);
++                    goto done;
++                }
++                if ((saw_wake || sig_pending) && lkd_sig_interrupted(t)) {
++                    ret = masked ? -LX_ERESTARTNOHAND : -LX_EINTR;
+                     goto done;
+                 }
+             }
+-            ret = n;
++            if (sig_pending) { ret = masked ? -LX_ERESTARTNOHAND : -LX_EINTR; goto done; }
++            if (deadline == 0 || (deadline > 0 && lkd_host_mono_ns() >= deadline)) { ret = 0; goto done; }
++            continue;
++        }
++        int saw_wake = 0;
++        int n = ep_collect(eo, rd, cap, t, &saw_wake);
++        if (n > 0) {
++            ret = ep_write_events(evp, rd, n);
+             goto done;
+         }
++        if (saw_wake && lkd_sig_interrupted(t)) { ret = masked ? -LX_ERESTARTNOHAND : -LX_EINTR; goto done; }
+         if (deadline == 0 || (deadline > 0 && lkd_host_mono_ns() >= deadline)) { ret = 0; goto done; }
+         int w = lkd_block_wait_fd(t, ep_kq(eo), POLLIN, deadline);
+         if (w == -LX_ERESTARTSYS) { ret = masked ? -LX_ERESTARTNOHAND : -LX_EINTR; goto done; }
+@@ -552,7 +755,7 @@ static int64_t do_wait(lkd_task *t, int epfd, uint64_t evp, int maxevents, int64
+         if (w == 0) deadline = 0;               /* timed out: one last scan */
+     }
+ done:
+-    free(rd);
++    if (rd != rd_stack) free(rd);
+     lkd_fdobj_put(eo);
+     return ret;
+ }
+diff --git a/lkd/src/ptrace/pt_priv.h b/lkd/src/ptrace/pt_priv.h
+index 14f3b83..d172182 100644
+--- a/lkd/src/ptrace/pt_priv.h
++++ b/lkd/src/ptrace/pt_priv.h
+@@ -46,6 +46,7 @@ struct pt_slot {
+     int32_t tracer_host;
+     uint32_t uid;                /* tracee uid (siginfo, wait) */
+     uint32_t seized;
++    uint32_t attach_stop_pending;/* PTRACE_ATTACH sent SIGSTOP; flush if detached before delivery */
+     uint32_t options;            /* PTRACE_O_* */
+     uint32_t mode;               /* PM_* of the last resume */
+     uint32_t step;               /* single-step requested at the last resume */
+@@ -78,6 +79,7 @@ struct pt_slot {
+ 
+ int pt_table_attach(void);                 /* map the family table (create it in the first process) */
+ int pt_table_ready(void);
++int pt_has_active_slots(void);
+ struct pt_slot *pt_slot_at(int i);
+ void pt_lock(void);
+ void pt_unlock(void);
+diff --git a/lkd/src/ptrace/request.c b/lkd/src/ptrace/request.c
+index 4ea5fcb..4fd028c 100644
+--- a/lkd/src/ptrace/request.c
++++ b/lkd/src/ptrace/request.c
+@@ -116,6 +116,13 @@ static int64_t do_attach(lkd_task *t, int64_t req, int32_t pid, uint64_t addr, u
+     if (state == LKD_PS_ZOMBIE || state == LKD_PS_DEAD) return -LX_EPERM; /* task->exit_state */
+     int i = pt_link(pid, tgid, host, uid, t->proc->pid, t->tid, getpid(), opts, seize);
+     if (i < 0) return i;
++    if (!seize) {
++        pt_lock();
++        struct pt_slot *s = pt_slot_at(i);
++        if (atomic_load(&s->tid) == pid && atomic_load(&s->link) == PL_ATTACHED)
++            s->attach_stop_pending = 1;
++        pt_unlock();
++    }
+     atomic_fetch_or(&t->ptrace.flags, LKD_PT_TRACER);
+     /* the tracee re-reads its slot (flags) before it can see the SIGSTOP */
+     (void)pt_wake_tracee(tgid, pid, PT_WAKE_SYNC | PT_WAKE_KICK);
+@@ -124,6 +131,7 @@ static int64_t do_attach(lkd_task *t, int64_t req, int32_t pid, uint64_t addr, u
+         memset(&si, 0, sizeof si);
+         si.si_signo = LX_SIGSTOP;
+         si.si_code = LX_SI_KERNEL; /* send_sig_info(SIGSTOP, SEND_SIG_PRIV, task) */
++        si.si_errno = LKD_SI_PTRACE_ATTACH; /* private marker; cleared before tracer/user sees siginfo */
+         (void)lkd_sig_send_tid(NULL, tgid, pid, LX_SIGSTOP, &si);
+     }
+     return 0;
+@@ -282,6 +290,15 @@ static int64_t do_resume(lkd_task *t, int32_t pid, int64_t req, uint64_t data)
+         }
+     }
+     if (r) { pt_unlock(); return r; }
++    if (s->attach_stop_pending == 2) {
++        s->attach_stop_pending = 0;
++        /* Wine's sigchld_callback() passes a late PTRACE_ATTACH SIGSTOP back via PTRACE_CONT(SIGSTOP)
++         * after its 2s waitpid watchdog aborts; never deliver that synthetic SIGSTOP as a group stop. */
++        if (req == LX_PTRACE_CONT && data == LX_SIGSTOP) {
++            lkd_log_once("ptrace: suppressed bounced PTRACE_ATTACH SIGSTOP in PTRACE_CONT");
++            data = 0;
++        }
++    }
+     s->mode = req == LX_PTRACE_SYSCALL ? PM_SYSCALL
+             : (req == LX_PTRACE_SYSEMU || req == LX_PTRACE_SYSEMU_SINGLESTEP) ? PM_SYSEMU : PM_CONT;
+     s->step = (uint32_t)step;
+@@ -586,6 +603,24 @@ LKD_SYSCALL(ptrace)
+     default: break;
+     }
+     /* every other request needs a stopped tracee of this thread */
++    if (req == LX_PTRACE_DETACH && data == 0) {
++        int di = check_attach(t, pid, 1);
++        if (di >= 0) {
++            struct pt_slot *ds = pt_slot_at(di);
++            if (!ds->stopped && !ds->seized && ds->attach_stop_pending == 1) {
++                /* Tracer aborted PTRACE_ATTACH (e.g. wineserver 2s watchdog during cold disk/shader I/O)
++                 * before the tracee reached its attach SIGSTOP. Detach cleanly now so the slot does not
++                 * leak and wineserver does not mark the thread dead (ESRCH) or bounce SIGSTOP later. */
++                int32_t dtgid = ds->tgid;
++                ds->attach_stop_pending = 0;
++                pt_free_locked(di);
++                pt_unlock();
++                (void)pt_wake_tracee(dtgid, pid, PT_WAKE_SYNC);
++                return 0;
++            }
++            pt_unlock();
++        }
++    }
+     int i = check_attach(t, pid, 0);
+     if (i < 0) return i;
+     pt_unlock();
+diff --git a/lkd/src/ptrace/stop.c b/lkd/src/ptrace/stop.c
+index 312f301..f97be55 100644
+--- a/lkd/src/ptrace/stop.c
++++ b/lkd/src/ptrace/stop.c
+@@ -200,10 +200,13 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
+     pt_lock();
+     struct pt_slot *s = pt_slot_at(i);
+     if (atomic_load(&s->link) != PL_ATTACHED || atomic_load(&s->tid) != t->tid || s->gen != gen) {
++        int drop_attach_stop = (rq->kind == PK_SIGNAL && rq->code == LX_SIGSTOP &&
++                                atomic_load(&s->tid) == t->tid && s->gen == gen && s->attach_stop_pending);
++        if (drop_attach_stop) s->attach_stop_pending = 0;
+         pt_unlock();
+         free(xs);
+         pt_sync_flags(t);
+-        return 0;
++        return drop_attach_stop ? 1 : 0;
+     }
+     s->kind = (uint32_t)rq->kind;
+     s->code = rq->code;
+@@ -241,6 +244,8 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
+         }
+     }
+     s->resume_sig = 0;
++    if (rq->kind == PK_SIGNAL && rq->code == LX_SIGSTOP)
++        s->attach_stop_pending = (s->attach_stop_pending == 1) ? 2 : 0;
+     s->seq++;
+     s->reported = 0;
+     s->stopped = 1;
+@@ -261,6 +266,7 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
+     int fx_dirty = 0, xs_dirty = 0, mask_dirty = 0;
+     uint64_t newmask = 0;
+     size_t nxlen = 0;
++    int flush_attach_stop = 0;
+     int result = 1;
+     for (;;) {
+         pt_lock();
+@@ -303,6 +309,8 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
+                     s->xs_dirty = 0;
+                 }
+                 if (s->mask_dirty) { newmask = s->sigmask; mask_dirty = 1; s->mask_dirty = 0; }
++                if (detached && s->attach_stop_pending == 1) { flush_attach_stop = 1; s->attach_stop_pending = 0; }
++                else if (detached) { s->attach_stop_pending = 0; }
+                 if (detached && atomic_load(&s->link) == PL_DETACHED) pt_free_locked(i);
+             }
+             pt_unlock();
+@@ -320,7 +328,10 @@ int pt_do_stop(lkd_task *t, const struct pt_stop_req *rq, struct pt_resume *out)
+     apply_resume(t, L, out, nfx, fx_dirty, nxs, nxlen, xs_dirty, newmask, mask_dirty);
+     free(nfx);
+     free(nxs);
+-    if (out->detached) L->slot = -1;
++    if (out->detached) {
++        L->slot = -1;
++        if (flush_attach_stop) lkd_sig_discard_task_stop(t);
++    }
+     pt_sync_flags(t);
+     lkd_registry_publish(t);
+     return 1;
+@@ -416,6 +427,14 @@ void lkd_ptrace_syscall_exit_replaced(lkd_task *t)
+     if (r > 0 && rs.sig) pt_requeue_signal(t, rs.sig);
+ }
+ 
++int lkd_ptrace_refresh_traced(lkd_task *t)
++{
++    if (!pt_has_active_slots()) return 0;
++    if (pt_my_slot(t) < 0) return 0;
++    pt_sync_flags(t);
++    return (atomic_load(&t->ptrace.flags) & LKD_PT_TRACED) != 0;
++}
++
+ int lkd_ptrace_signal_stop(lkd_task *t, int signo, struct lx_siginfo *info)
+ {
+     if (!(atomic_load(&t->ptrace.flags) & LKD_PT_TRACED)) return signo;
+diff --git a/lkd/src/ptrace/transport.c b/lkd/src/ptrace/transport.c
+index 44ae1d0..35c4f3a 100644
+--- a/lkd/src/ptrace/transport.c
++++ b/lkd/src/ptrace/transport.c
+@@ -29,7 +29,7 @@
+ #define OP_WAKE (LKD_FAMSVC_OP_PTRACE_FIRST + 0)
+ #define OP_NOTIFY (LKD_FAMSVC_OP_PTRACE_FIRST + 1)
+ 
+-struct pt_hdr { uint64_t magic; uint32_t version, nslots, stride, hdr; };
++struct pt_hdr { uint64_t magic; uint32_t version, nslots, stride, hdr; _Atomic uint32_t active_slots; };
+ 
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;      /* rank LKD_RANK_PTRACE */
+ static pthread_mutex_t g_attach_mu = PTHREAD_MUTEX_INITIALIZER;
+@@ -43,6 +43,13 @@ static size_t table_size(void) { return PT_HDR + PT_SLOTS * stride(); }
+ 
+ int pt_table_ready(void) { return g_map != NULL; }
+ 
++int pt_has_active_slots(void)
++{
++    if (!g_map) return 0;
++    const struct pt_hdr *h = (const struct pt_hdr *)g_map;
++    return atomic_load_explicit(&h->active_slots, memory_order_acquire) != 0;
++}
++
+ struct pt_slot *pt_slot_at(int i)
+ {
+     return (struct pt_slot *)(g_map + PT_HDR + (size_t)i * stride());
+@@ -136,6 +143,7 @@ int pt_alloc_locked(void)
+         atomic_store(&s->tracer_pid, 0);
+         atomic_store(&s->tracer_tid, 0);
+         s->sys_nr = -1;
++        atomic_fetch_add_explicit(&((struct pt_hdr *)g_map)->active_slots, 1, memory_order_release);
+         atomic_store(&s->link, PL_ATTACHED);
+         return i;
+     }
+@@ -162,12 +170,17 @@ void pt_free_locked(int i)
+     atomic_store(&s->tracer_pid, 0);
+     atomic_store(&s->tracer_tid, 0);
+     s->stopped = 0;
+-    atomic_store(&s->link, PL_FREE);
++    uint32_t prev = atomic_exchange(&s->link, PL_FREE);
++    if (prev != PL_FREE && g_map) {
++        _Atomic uint32_t *ac = &((struct pt_hdr *)g_map)->active_slots;
++        uint32_t cur = atomic_load_explicit(ac, memory_order_relaxed);
++        while (cur > 0 && !atomic_compare_exchange_weak_explicit(ac, &cur, cur - 1, memory_order_release, memory_order_relaxed)) { }
++    }
+ }
+ 
+ int pt_find_tracee(int32_t tid)
+ {
+-    if (!g_map || tid <= 0) return -1;
++    if (!g_map || tid <= 0 || !pt_has_active_slots()) return -1;
+     for (int i = 0; i < PT_SLOTS; i++) {
+         struct pt_slot *s = pt_slot_at(i);
+         uint32_t l = atomic_load(&s->link);
+diff --git a/lkd/src/sig/deliver.c b/lkd/src/sig/deliver.c
+index b91683f..6be77db 100644
+--- a/lkd/src/sig/deliver.c
++++ b/lkd/src/sig/deliver.c
+@@ -32,10 +32,28 @@ int lkd_signal_pending(const lkd_task *t)
+ 
+ void lkd_sig_set_mask(lkd_task *t, uint64_t mask)
+ {
+-    struct lkd_sigproc *sp = sig_proc(t->proc);
+-    struct sig_wakeset ws = { 0 };
++    mask &= ~LX_SIG_UNBLOCKABLE;
++    uint64_t old = atomic_load_explicit(&t->sigmask, memory_order_relaxed);
++    if (mask == old) return;
++    /* Lock-free fast path (Dekker seq_cst against sig_generate_locked): store the new mask first,
++     * then observe pending bitmaps and LKD_TF_SIGPENDING. When nothing is pending in the thread or
++     * process (the 99.99% case during Wine syscall wrappers), skip the process-wide sig_lock mutex
++     * and the 4 KiB sig_wakeset stack zeroing. Any concurrent sig_generate_locked that already set
++     * pending bits is observed here and falls back to the locked path with the saved `old` mask. */
++    atomic_store_explicit(&t->sigmask, mask, memory_order_seq_cst);
++    struct lkd_sigproc *sp = __atomic_load_n(&t->proc->sigproc, __ATOMIC_SEQ_CST);
++    uint64_t pend = atomic_load_explicit(&t->pending.bits, memory_order_seq_cst);
++    uint64_t shd = sp ? atomic_load_explicit(&sp->shared_bits, memory_order_seq_cst) : 0;
++    uint32_t fl = atomic_load_explicit(&t->flags, memory_order_seq_cst);
++    if ((pend | shd) == 0 && !(fl & LKD_TF_SIGPENDING))
++        return;
++
++    sp = sig_proc(t->proc);
++    struct sig_wakeset ws;
++    ws.n = 0;
++    ws.kick_self = 0;
+     sig_lock(sp);
+-    sig_set_blocked_locked(t, sp, mask, &ws);
++    sig_set_blocked_from_locked(t, sp, old, mask, &ws);
+     sig_unlock(sp);
+     sig_wakeset_run(&ws);
+ }
+@@ -305,10 +323,15 @@ int lkd_signal_next(lkd_task *t)
+         sig_recalc_locked(t, sp);
+         sig_unlock(sp);
+ 
+-        if ((atomic_load(&t->ptrace.flags) & LKD_PT_TRACED) && sig != LX_SIGKILL) {
++        int is_attach_stop = (sig == LX_SIGSTOP && info.si_code == LX_SI_KERNEL &&
++                              info.si_errno == LKD_SI_PTRACE_ATTACH);
++        if (is_attach_stop) info.si_errno = 0;
++        if (((atomic_load(&t->ptrace.flags) & LKD_PT_TRACED) || lkd_ptrace_refresh_traced(t)) && sig != LX_SIGKILL) {
+             int ns = lkd_ptrace_signal_stop(t, sig, &info);
+             if (ns < 0) { atomic_fetch_or(&t->flags, LKD_TF_FATAL); return die(t); }
+             if (ns == 0) continue;
++            /* Never let an orphaned or tracer-bounced PTRACE_ATTACH SIGSTOP trigger a process-wide group stop. */
++            if (is_attach_stop && ns == LX_SIGSTOP) continue;
+             if (ns != sig) {
+                 /* ptrace_signal: a new signal from the tracer gets a fresh SI_USER siginfo */
+                 memset(&info, 0, sizeof info);
+@@ -324,6 +347,9 @@ int lkd_signal_next(lkd_task *t)
+                 sig_send_task_full(t, sig, &info, 1, 0);
+                 continue;
+             }
++        } else if (is_attach_stop) {
++            /* PTRACE_ATTACH detached before this synthetic SIGSTOP arrived: drop instead of group-stopping. */
++            continue;
+         }
+ 
+         sig_lock(sp);
+diff --git a/lkd/src/sig/famsvc.c b/lkd/src/sig/famsvc.c
+index 11c0c0d..bfcda04 100644
+--- a/lkd/src/sig/famsvc.c
++++ b/lkd/src/sig/famsvc.c
+@@ -61,7 +61,7 @@ static int g_atexit_done;
+ static _Thread_local int g_in_service;
+ 
+ static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+-static struct { pid_t pid; int fd; int tmo; } g_pool[FS_POOL];
++static struct { pid_t pid; int fd; int tmo; int64_t last_used_ns; } g_pool[FS_POOL];
+ static int g_pool_n;
+ static _Atomic uint32_t g_seq;
+ 
+@@ -602,28 +602,49 @@ void lkd_famsvc_shutdown(void)
+ 
+ static int pool_take(pid_t pid, int *tmo)
+ {
+-    int fd = -1;
+-    pthread_mutex_lock(&g_pool_lock);
+-    for (int i = g_pool_n - 1; i >= 0; i--) {
+-        if (g_pool[i].pid != pid) continue;
+-        int c = g_pool[i].fd;
+-        int ct = g_pool[i].tmo;
+-        g_pool[i] = g_pool[--g_pool_n];
+-        /* An idle connection never has data: a readable one was closed by the server. */
+-        char b;
+-        if (recv(c, &b, 1, MSG_PEEK | MSG_DONTWAIT) >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) { close(c); continue; }
+-        fd = c;
+-        *tmo = ct;
+-        break;
++    int64_t now = 0;
++    for (;;) {
++        int fd = -1;
++        int64_t last_ns = 0;
++        pthread_mutex_lock(&g_pool_lock);
++        for (int i = g_pool_n - 1; i >= 0; i--) {
++            if (g_pool[i].pid != pid) continue;
++            fd = g_pool[i].fd;
++            *tmo = g_pool[i].tmo;
++            last_ns = g_pool[i].last_used_ns;
++            g_pool[i] = g_pool[--g_pool_n];
++            break;
++        }
++        pthread_mutex_unlock(&g_pool_lock);
++        if (fd < 0) return -1;
++        if (!now) now = lkd_host_mono_ns();
++        /* Fast path: recently used pooled connections (< 50 ms) skip MSG_PEEK.
++         * Older idle connections verify the peer has not closed the socket so recv_msg
++         * never fails with spurious -ESRCH after a buffered send_msg. */
++        if (now - last_ns > 50000000ll) {
++            char b;
++            ssize_t r = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
++            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
++                close(fd);
++                continue;
++            }
++        }
++        return fd;
+     }
+-    pthread_mutex_unlock(&g_pool_lock);
+-    return fd;
+ }
+ 
+ static void pool_put(pid_t pid, int fd, int tmo)
+ {
++    int64_t now = lkd_host_mono_ns();
+     pthread_mutex_lock(&g_pool_lock);
+-    if (g_pool_n < FS_POOL) { g_pool[g_pool_n].pid = pid; g_pool[g_pool_n].fd = fd; g_pool[g_pool_n].tmo = tmo; g_pool_n++; fd = -1; }
++    if (g_pool_n < FS_POOL) {
++        g_pool[g_pool_n].pid = pid;
++        g_pool[g_pool_n].fd = fd;
++        g_pool[g_pool_n].tmo = tmo;
++        g_pool[g_pool_n].last_used_ns = now;
++        g_pool_n++;
++        fd = -1;
++    }
+     pthread_mutex_unlock(&g_pool_lock);
+     if (fd >= 0) close(fd);
+ }
+diff --git a/lkd/src/sig/futex.c b/lkd/src/sig/futex.c
+index 60d54bc..bfbe779 100644
+--- a/lkd/src/sig/futex.c
++++ b/lkd/src/sig/futex.c
+@@ -142,23 +142,57 @@ static struct fx_tab *shm_tab(void)
+     return g_shm ? &g_stab : NULL;
+ }
+ 
++#define SPIN_WAITER 0x80000000u
++
+ static void spin_lock(_Atomic uint32_t *l)
+ {
+-    uint32_t me = mypid();
++    uint32_t me = mypid() & ~SPIN_WAITER;
++    if (!me) me = 1;
++    uint32_t z = 0;
++    if (atomic_compare_exchange_weak_explicit(l, &z, me, memory_order_acquire, memory_order_relaxed))
++        return;
++
++    /* Short TTAS spin keeps the cache line shared on Apple Silicon before parking in the kernel. */
++    uint32_t want_me = me;
+     for (unsigned n = 0;; n++) {
+-        uint32_t z = 0;
+-        if (atomic_compare_exchange_weak(l, &z, me)) return;
+-        if (n < 128) continue;
+-        if ((n & 1023) == 1023 && z && z != me && kill((pid_t)z, 0) < 0 && errno == ESRCH) {
+-            /* the holder died inside a critical section: take the lock over */
+-            if (atomic_compare_exchange_strong(l, &z, me)) return;
++        uint32_t cur = atomic_load_explicit(l, memory_order_relaxed);
++        if (cur == 0) {
++            if (atomic_compare_exchange_weak_explicit(l, &cur, want_me, memory_order_acquire, memory_order_relaxed))
++                return;
++            continue;
++        }
++        if (n < 64) {
++#if defined(__aarch64__)
++            __asm__ volatile("yield" ::: "memory");
++#endif
++            continue;
++        }
++        uint32_t pid = cur & ~SPIN_WAITER;
++        if (pid && pid != me && kill((pid_t)pid, 0) < 0 && errno == ESRCH) {
++            /* The holder died inside a critical section: take the lock over. */
++            uint32_t take = me | (cur & SPIN_WAITER) | (want_me & SPIN_WAITER);
++            if (atomic_compare_exchange_strong_explicit(l, &cur, take, memory_order_acquire, memory_order_relaxed))
++                return;
++            continue;
+         }
+-        if (n < 4096) sched_yield();
+-        else usleep(50);
++        want_me = me | SPIN_WAITER;
++        uint32_t marked = cur | SPIN_WAITER;
++        if (!(cur & SPIN_WAITER)) {
++            if (!atomic_compare_exchange_weak_explicit(l, &cur, marked, memory_order_relaxed, memory_order_relaxed))
++                continue;
++        }
++        (void)os_sync_wait_on_address_with_timeout((void *)l, marked, sizeof(uint32_t),
++                                                   OS_SYNC_WAIT_ON_ADDRESS_SHARED,
++                                                   OS_CLOCK_MACH_ABSOLUTE_TIME, 5000000ull);
+     }
+ }
+ 
+-static void spin_unlock(_Atomic uint32_t *l) { atomic_store_explicit(l, 0, memory_order_release); }
++static void spin_unlock(_Atomic uint32_t *l)
++{
++    uint32_t old = atomic_exchange_explicit(l, 0, memory_order_release);
++    if (old & SPIN_WAITER)
++        (void)os_sync_wake_by_address_any((void *)l, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
++}
+ 
+ static void bucket_lock(struct fx_tab *T, uint32_t i)
+ {
+@@ -286,6 +320,11 @@ static void sleeper_wake(struct fx_sleeper *s, uint32_t value)
+ 
+ static int fx_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline);
+ 
++int sig_shared_sleeper_ready(void)
++{
++    return shm_tab() != NULL;
++}
++
+ struct fx_sleeper *sig_shared_sleeper_get(lkd_task *t)
+ {
+     if (!shm_tab()) return NULL;
+@@ -306,6 +345,23 @@ void sig_shared_sleeper_wake(uint32_t index)
+     sleeper_wake(&g_shm->s[index - 1], 1);
+ }
+ 
++void *sig_shared_sleeper_mark(uint32_t index)
++{
++    if (!index || index > FX_SHM_SLEEPERS || !shm_tab()) return NULL;
++    struct fx_sleeper *s = &g_shm->s[index - 1];
++    uint64_t w = atomic_load(&s->word);
++    for (;;) {
++        if ((uint32_t)w) return NULL;
++        if (atomic_compare_exchange_weak(&s->word, &w, (w & 0xffffffff00000000ull) | 1u)) break;
++    }
++    return (void *)&s->word;
++}
++
++void sig_shared_sleeper_kick(void *addr)
++{
++    if (addr) (void)os_sync_wake_by_address_any(addr, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
++}
++
+ int sig_shared_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline) { return fx_sleep(t, s, deadline); }
+ 
+ void sig_shared_sleeper_put(struct fx_sleeper *s) { atomic_store(&s->used, 0); }
+diff --git a/lkd/src/sig/ntsync.c b/lkd/src/sig/ntsync.c
+index 6fbf681..54b9e4d 100644
+--- a/lkd/src/sig/ntsync.c
++++ b/lkd/src/sig/ntsync.c
+@@ -40,6 +40,7 @@
+ #include <stddef.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "ntsync.h"
+@@ -95,19 +96,27 @@ struct nt_hent { uint64_t ino; uint32_t slot, _pad; };
+ 
+ struct nt_shm {
+     _Atomic uint32_t lock;
+-    uint32_t high, free_head, nactive, whint, _pad;
++    uint32_t high, free_head, nactive, whint, nactive_all;
+     uint32_t active[NT_WAITERS];      /* queued waiters (index + 1), oldest first */
+     struct nt_hent hash[NT_HASH];
+     struct nt_obj o[NT_OBJS];
+     struct nt_waiter w[NT_WAITERS];
+ };
+ 
+-struct nt_file { uint32_t slot, gen; pid_t pid; int anchor; struct nt_file *prev, *next; };
++struct nt_file { uint32_t slot, gen; pid_t pid; int anchor; uint8_t exported; struct nt_file *prev, *next; };
+ 
+ static struct nt_shm *g_nt;
+ /* The descriptors of this host process, released at its exit (sig_ntsync_host_exit). */
+ static pthread_mutex_t g_files_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct nt_file *g_files;
++/* Pool of recycled anchors from unexported objects whose slot was freed (zero syscalls on create+close). */
++#define NT_ANCHOR_POOL_MAX 64u
++static struct { int fd; uint64_t ino; } g_anchor_pool[NT_ANCHOR_POOL_MAX];
++static uint32_t g_anchor_pool_n;
++/* Short-lived cache of live remote waiter PIDs (avoid kill(pid, 0) under the global spinlock). */
++#define NT_ALIVE_CACHE_SZ 8u
++static struct { int32_t pid; uint64_t ok_until_ns; } g_alive_cache[NT_ALIVE_CACHE_SZ];
++static uint32_t g_alive_cache_next;
+ static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
+ static const lkd_fd_ops g_dev_ops, g_obj_ops;
+ 
+@@ -185,9 +194,18 @@ static void hash_del(uint64_t ino, uint32_t slot)
+     g_nt->hash[i].slot = 0;
+ }
+ 
+-/* A new anchor: the read end of a pipe whose write end is closed. */
++/* A new anchor: the read end of a pipe whose write end is closed (or a recycled unexported anchor). */
+ static int anchor_new(uint64_t *ino)
+ {
++    pthread_mutex_lock(&g_files_lock);
++    if (g_anchor_pool_n > 0) {
++        g_anchor_pool_n--;
++        int fd = g_anchor_pool[g_anchor_pool_n].fd;
++        *ino = g_anchor_pool[g_anchor_pool_n].ino;
++        pthread_mutex_unlock(&g_files_lock);
++        return fd;
++    }
++    pthread_mutex_unlock(&g_files_lock);
+     int p[2];
+     if (pipe(p) < 0) return (int)LKD_HOST_ERR();
+     close(p[1]);
+@@ -200,7 +218,7 @@ static int anchor_new(uint64_t *ino)
+ 
+ /* ---- slots (locked) ----------------------------------------------------------------------------- */
+ 
+-static void slot_put(uint32_t s);
++static int slot_put(uint32_t s);
+ 
+ /* The anchor of a new slot is open, and macOS gives a pipe's inode again once the pipe is closed: a slot that
+  * still names this inode lost every descriptor with references left (a process that died without releasing its
+@@ -235,16 +253,17 @@ static uint32_t slot_alloc(uint32_t type, uint64_t ino)
+     return s;
+ }
+ 
+-static void slot_put(uint32_t s)
++static int slot_put(uint32_t s)
+ {
+     struct nt_obj *o = obj(s);
+-    if (o->type == NT_FREE || !o->refs || --o->refs) return;
++    if (o->type == NT_FREE || !o->refs || --o->refs) return 0;
+     hash_del(o->ino, s);
+     uint32_t dev = o->dev;
+     o->type = NT_FREE;
+     o->next_free = g_nt->free_head;
+     g_nt->free_head = s;
+     if (dev) slot_put(dev);
++    return 1;
+ }
+ 
+ /* The live object of slot/gen with the expected type (NT_DEV, an object type, or 0 for any object). */
+@@ -306,6 +325,7 @@ static void waiter_free(uint32_t wi)
+     struct nt_waiter *w = waiter(wi);
+     for (uint32_t i = 0; i < w->count; i++) { obj(w->obj[i])->nwait--; slot_put(w->obj[i]); }
+     if (w->alert) { obj(w->alert)->nwait--; slot_put(w->alert); }
++    if (w->all && g_nt->nactive_all) g_nt->nactive_all--;
+     for (uint32_t k = 0; k < g_nt->nactive; k++)
+         if (g_nt->active[k] == wi) {
+             memmove(&g_nt->active[k], &g_nt->active[k + 1], (g_nt->nactive - k - 1) * sizeof g_nt->active[0]);
+@@ -319,17 +339,43 @@ static void waiter_free(uint32_t wi)
+ static int waiter_alive(uint32_t wi)
+ {
+     struct nt_waiter *w = waiter(wi);
+-    if (w->pid == (int32_t)getpid() || kill((pid_t)w->pid, 0) == 0 || errno != ESRCH) return 1;
++    int32_t pid = w->pid;
++    if (pid == (int32_t)getpid()) return 1;
++    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    for (uint32_t i = 0; i < NT_ALIVE_CACHE_SZ; i++) {
++        if (g_alive_cache[i].pid == pid && now < g_alive_cache[i].ok_until_ns) return 1;
++    }
++    if (kill((pid_t)pid, 0) == 0 || errno != ESRCH) {
++        uint32_t slot = (g_alive_cache_next++) & (NT_ALIVE_CACHE_SZ - 1);
++        g_alive_cache[slot].pid = pid;
++        g_alive_cache[slot].ok_until_ns = now + 25000000ull; /* 25 ms */
++        return 1;
++    }
+     waiter_free(wi);
+     return 0;
+ }
+ 
+-static void finish(struct nt_waiter *w, uint32_t index, int32_t err)
++#define NT_WAKE_BATCH 64u
++struct nt_wake_batch {
++    void *addrs[NT_WAKE_BATCH];
++    uint32_t n;
++};
++
++static void wake_batch_flush(struct nt_wake_batch *wb)
++{
++    for (uint32_t i = 0; i < wb->n; i++) sig_shared_sleeper_kick(wb->addrs[i]);
++    wb->n = 0;
++}
++
++static void finish(struct nt_waiter *w, uint32_t index, int32_t err, struct nt_wake_batch *wb)
+ {
+     w->done = 1;
+     w->index = index;
+     w->err = err;
+-    sig_shared_sleeper_wake(w->sleeper);
++    void *addr = sig_shared_sleeper_mark(w->sleeper);
++    if (!addr) return;
++    if (wb && wb->n < NT_WAKE_BATCH) wb->addrs[wb->n++] = addr;
++    else sig_shared_sleeper_kick(addr);
+ }
+ 
+ static int names(const struct nt_waiter *w, uint32_t s)
+@@ -340,7 +386,7 @@ static int names(const struct nt_waiter *w, uint32_t s)
+ }
+ 
+ /* try_wake_all: every object signaled for the owner, then all are acquired at once. */
+-static int try_wake_all(uint32_t wi)
++static int try_wake_all(uint32_t wi, struct nt_wake_batch *wb)
+ {
+     struct nt_waiter *w = waiter(wi);
+     for (uint32_t i = 0; i < w->count; i++)
+@@ -348,37 +394,44 @@ static int try_wake_all(uint32_t wi)
+     if (!waiter_alive(wi)) return 1;
+     int32_t err = 0;
+     for (uint32_t i = 0; i < w->count; i++) acquire(obj(w->obj[i]), w->owner, &err);
+-    finish(w, 0, err);
++    finish(w, 0, err, wb);
+     return 1;
+ }
+ 
+ /* Object s changed: hand it to the waiters it satisfies, WAIT_ALL ones first, oldest first. The active list
+  * shrinks when a dead waiter is dropped: walk it again from the start then (done waiters are skipped). */
+-static void wake_obj(uint32_t s)
++static void wake_obj(uint32_t s, struct nt_wake_batch *wb)
+ {
+     struct nt_obj *o = obj(s);
+     if (!o->nwait) return;
++    if (g_nt->nactive_all) {
+ again_all:
+-    for (uint32_t k = 0; k < g_nt->nactive; k++) {
+-        uint32_t wi = g_nt->active[k];
+-        struct nt_waiter *w = waiter(wi);
+-        if (!w->all || w->done || names(w, s) < 0) continue;
+-        uint32_t before = g_nt->nactive;
+-        try_wake_all(wi);
+-        if (g_nt->nactive != before) goto again_all;
++        for (uint32_t k = 0; k < g_nt->nactive; k++) {
++            uint32_t wi = g_nt->active[k];
++            struct nt_waiter *w = waiter(wi);
++            if (!w->all || w->done || names(w, s) < 0) continue;
++            uint32_t before = g_nt->nactive;
++            try_wake_all(wi, wb);
++            if (g_nt->nactive != before) goto again_all;
++            if ((o->type == NT_SEM && o->a == 0) || (o->type == NT_EVENT && !o->b)) return;
++        }
+     }
+ again_any:
+     for (uint32_t k = 0; k < g_nt->nactive && o->nwait; k++) {
+         uint32_t wi = g_nt->active[k];
+         struct nt_waiter *w = waiter(wi);
+         if (w->done) continue;
+-        int pos = w->all ? -1 : names(w, s);
++        int pos;
++        if (w->all) pos = -1;
++        else if (w->count == 1) pos = (w->obj[0] == s) ? 0 : -1;
++        else pos = names(w, s);
+         if (pos < 0 && w->alert == s) pos = (int)w->count;
+         if (pos < 0 || !is_signaled(o, w->owner)) continue;
+         if (!waiter_alive(wi)) goto again_any;
+         int32_t err = 0;
+         acquire(o, w->owner, &err);
+-        finish(w, (uint32_t)pos, err);
++        finish(w, (uint32_t)pos, err, wb);
++        if ((o->type == NT_SEM && o->a == 0) || (o->type == NT_EVENT && !o->b)) break;
+     }
+ }
+ 
+@@ -412,6 +465,7 @@ static lkd_fdobj *file_new(uint32_t slot, uint32_t gen, uint64_t ino, int anchor
+     f->gen = gen;
+     f->pid = getpid();
+     f->anchor = anchor;
++    f->exported = 0;
+     lkd_fdobj *o = lkd_fdobj_new(LKD_FD_DEV, dev ? &g_dev_ops : &g_obj_ops, -1, LX_O_RDWR, f);
+     if (!o) { free(f); return NULL; }
+     pthread_mutex_lock(&g_files_lock);
+@@ -450,13 +504,21 @@ static void nt_release(lkd_fdobj *o)
+     if (f->prev) f->prev->next = f->next;
+     else if (g_files == f) g_files = f->next;
+     if (f->next) f->next->prev = f->prev;
++    int freed = 0;
+     if (f->pid == getpid() && nt_map()) {
+         lock();
+-        if (f->slot && f->slot <= NT_OBJS && obj(f->slot)->gen == f->gen) slot_put(f->slot);
++        if (f->slot && f->slot <= NT_OBJS && obj(f->slot)->gen == f->gen) freed = slot_put(f->slot);
+         unlock();
+     }
++    int anchor = f->anchor;
++    if (freed && !f->exported && anchor >= 0 && g_anchor_pool_n < NT_ANCHOR_POOL_MAX) {
++        g_anchor_pool[g_anchor_pool_n].fd = anchor;
++        g_anchor_pool[g_anchor_pool_n].ino = o->ino;
++        g_anchor_pool_n++;
++        anchor = -1;
++    }
+     pthread_mutex_unlock(&g_files_lock);
+-    close(f->anchor);
++    if (anchor >= 0) close(anchor);
+     free(f);
+     o->priv = NULL;
+ }
+@@ -534,8 +596,7 @@ static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all
+         deadline = left > INT64_MAX / 2 ? -1 : lkd_host_mono_ns() + left;
+     }
+ 
+-    struct fx_sleeper *sl = sig_shared_sleeper_get(t);
+-    if (!sl) return -LX_ENOMEM;
++    if (!sig_shared_sleeper_ready()) return -LX_ENOMEM;
+     lock();
+     int64_t ret = 0;
+     for (uint32_t i = 0; i < a.count && !ret; i++) {
+@@ -549,21 +610,23 @@ static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all
+         if (!o || o->dev != dev->slot) ret = -LX_EINVAL;
+     }
+     if (!live(dev->slot, dev->gen, NT_DEV)) ret = -LX_EINVAL;
+-    if (ret) { unlock(); sig_shared_sleeper_put(sl); return ret; }
++    if (ret) { unlock(); return ret; }
+ 
+     uint32_t index = 0;
+     int32_t err = 0;
+     if (try_now(all, s, a.count, alert, a.owner, &index, &err)) {
+         unlock();
+-        sig_shared_sleeper_put(sl);
+         if (lkd_user_write(arg + offsetof(struct nt_wait_args, index), &index, sizeof index) < 0) return -LX_EFAULT;
+         return err;
+     }
+-    if (deadline >= 0 && lkd_host_mono_ns() >= deadline) { unlock(); sig_shared_sleeper_put(sl); return -LX_ETIMEDOUT; }
++    if (deadline >= 0 && lkd_host_mono_ns() >= deadline) { unlock(); return -LX_ETIMEDOUT; }
++    struct fx_sleeper *sl = sig_shared_sleeper_get(t);
++    if (!sl) { unlock(); return -LX_ENOMEM; }
+     uint32_t wi = waiter_alloc();
+     if (!wi) { unlock(); sig_shared_sleeper_put(sl); return -LX_ENOMEM; }
+     struct nt_waiter *w = waiter(wi);
+     w->all = all;
++    if (all) g_nt->nactive_all++;
+     w->count = a.count;
+     w->alert = alert;
+     w->owner = a.owner;
+@@ -629,6 +692,7 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
+         if (lkd_user_read(arg, v, 8) < 0) return -LX_EFAULT;
+     }
+     if ((cmd == NTSYNC_IOC_MUTEX_UNLOCK || cmd == NTSYNC_IOC_MUTEX_KILL) && !v[0]) return -LX_EINVAL; /* owner 0 */
++    struct nt_wake_batch wb = { .n = 0 };
+     lock();
+     struct nt_obj *o = live(f->slot, f->gen, type);
+     int64_t ret = 0;
+@@ -639,7 +703,7 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
+         out[0] = o->a;
+         nout = 1;
+         o->a += v[0];
+-        wake_obj(f->slot);
++        wake_obj(f->slot, &wb);
+         break;
+     case NTSYNC_IOC_MUTEX_UNLOCK:
+         if (o->a != v[0]) { ret = -LX_EPERM; break; }
+@@ -647,14 +711,14 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
+         out[1] = o->b;
+         nout = 2;
+         if (!--o->b) o->a = 0;
+-        wake_obj(f->slot);
++        wake_obj(f->slot, &wb);
+         break;
+     case NTSYNC_IOC_MUTEX_KILL:
+         if (o->a != v[0]) { ret = -LX_EPERM; break; }
+         o->c = 1;
+         o->a = 0;
+         o->b = 0;
+-        wake_obj(f->slot);
++        wake_obj(f->slot, &wb);
+         break;
+     case NTSYNC_IOC_EVENT_SET:
+     case NTSYNC_IOC_EVENT_RESET:
+@@ -662,7 +726,7 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
+         out[0] = o->b;
+         nout = 1;
+         o->b = cmd != NTSYNC_IOC_EVENT_RESET;
+-        if (o->b) wake_obj(f->slot);
++        if (o->b) wake_obj(f->slot, &wb);
+         if (cmd == NTSYNC_IOC_EVENT_PULSE) o->b = 0;
+         break;
+     case NTSYNC_IOC_SEM_READ: out[0] = o->a; out[1] = o->b; nout = 2; break;
+@@ -675,6 +739,7 @@ static int64_t obj_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
+     case NTSYNC_IOC_EVENT_READ: out[0] = o->a; out[1] = o->b; nout = 2; break;
+     }
+     unlock();
++    if (wb.n) wake_batch_flush(&wb);
+     if (nout && (ret == 0 || ret == -LX_EOWNERDEAD) && lkd_user_write(arg, out, (size_t)nout * 4) < 0) return -LX_EFAULT;
+     return ret;
+ }
+@@ -719,6 +784,7 @@ int lkd_ntsync_export(lkd_fdobj *o, int *hfds, int cap)
+     if (o->ops != &g_dev_ops && o->ops != &g_obj_ops) return 0;
+     if (cap < 1) return -LX_ETOOMANYREFS;
+     struct nt_file *f = o->priv;
++    f->exported = 1;
+     hfds[0] = fcntl(f->anchor, F_DUPFD_CLOEXEC, 0);
+     return hfds[0] < 0 ? (int)LKD_HOST_ERR() : 1;
+ }
+@@ -767,8 +833,14 @@ void sig_ntsync_host_exit(void)
+         f->pid = 0;
+     }
+     unlock();
++    while (g_anchor_pool_n > 0) close(g_anchor_pool[--g_anchor_pool_n].fd);
+     pthread_mutex_unlock(&g_files_lock);
+ }
+ 
+ /* In a fork child: the list lock may have been held by a thread that does not exist here. */
+-void sig_ntsync_fork_child(void) { pthread_mutex_init(&g_files_lock, NULL); }
++void sig_ntsync_fork_child(void)
++{
++    pthread_mutex_init(&g_files_lock, NULL);
++    g_anchor_pool_n = 0;
++    memset(g_alive_cache, 0, sizeof g_alive_cache);
++}
+diff --git a/lkd/src/sig/queue.c b/lkd/src/sig/queue.c
+index 3fb5e45..f1f05f8 100644
+--- a/lkd/src/sig/queue.c
++++ b/lkd/src/sig/queue.c
+@@ -261,10 +261,9 @@ int sig_peek_locked(lkd_task *t, struct lkd_sigproc *sp, uint64_t allowed)
+     return sig_next_signal(atomic_load(&sp->shared_bits) & allowed);
+ }
+ 
+-void sig_set_blocked_locked(lkd_task *t, struct lkd_sigproc *sp, uint64_t mask, struct sig_wakeset *ws)
++void sig_set_blocked_from_locked(lkd_task *t, struct lkd_sigproc *sp, uint64_t old, uint64_t mask, struct sig_wakeset *ws)
+ {
+     mask &= ~LX_SIG_UNBLOCKABLE;
+-    uint64_t old = atomic_load(&t->sigmask);
+     uint64_t newly = mask & ~old;
+     uint64_t shared = atomic_load(&sp->shared_bits) & newly;
+     atomic_store(&t->sigmask, mask);
+@@ -284,6 +283,11 @@ void sig_set_blocked_locked(lkd_task *t, struct lkd_sigproc *sp, uint64_t mask,
+     sig_recalc_locked(t, sp);
+ }
+ 
++void sig_set_blocked_locked(lkd_task *t, struct lkd_sigproc *sp, uint64_t mask, struct sig_wakeset *ws)
++{
++    sig_set_blocked_from_locked(t, sp, atomic_load(&t->sigmask), mask, ws);
++}
++
+ void sig_force_locked(lkd_task *t, struct lkd_sigproc *sp, int sig, const struct lx_siginfo *info, struct sig_wakeset *ws)
+ {
+     struct lkd_sighand *h = sig_hand(t);
+@@ -314,6 +318,18 @@ void sig_send_task_full(lkd_task *target, int sig, const struct lx_siginfo *info
+     lkd_net_signal_queued(target);
+ }
+ 
++void lkd_sig_discard_task_stop(lkd_task *target)
++{
++    if (!target || !target->proc) return;
++    struct lkd_sigproc *sp = sig_proc(target->proc);
++    sig_lock(sp);
++    struct sig_task *st = sig_task_of(target);
++    sq_flush(&st->q, LX_SIGBIT(LX_SIGSTOP), &sp->queued);
++    atomic_fetch_and(&target->pending.bits, ~LX_SIGBIT(LX_SIGSTOP));
++    sig_recalc_locked(target, sp);
++    sig_unlock(sp);
++}
++
+ void lkd_sig_send_task(lkd_task *target, int signo, const struct lx_siginfo *info, int thread_directed)
+ {
+     sig_send_task_full(target, signo, info, thread_directed, 0);
+diff --git a/lkd/src/sig/send.c b/lkd/src/sig/send.c
+index a76d795..c512015 100644
+--- a/lkd/src/sig/send.c
++++ b/lkd/src/sig/send.c
+@@ -173,14 +173,10 @@ static int send_to_pid(const struct sig_sender *s, int32_t pid, int sig, const s
+ static int send_to_tid(const struct sig_sender *s, int32_t tgid, int32_t tid, int sig, const struct lx_siginfo *info)
+ {
+     if (tid <= 0) return -LX_ESRCH;
+-    lkd_tid_info ti;
+-    if (lkd_tid_lookup(tid, &ti) < 0) return deliver_local(s, MODE_TID, tgid, tid, sig, info);
+-    if (tgid > 0 && ti.tgid != tgid) return -LX_ESRCH;
+-    lkd_proc_info *pi = malloc(sizeof *pi);
+-    if (!pi) return -LX_ENOMEM;
+-    int e = lkd_proc_lookup(ti.tgid, pi);
+-    int32_t host = e == 0 ? pi->host_pid : getpid();
+-    free(pi);
++    int32_t host = 0;
++    int r = lkd_tid_host_pid(tgid, tid, &host);
++    if (r == -LX_ENOENT) return deliver_local(s, MODE_TID, tgid, tid, sig, info);
++    if (r < 0) return r;
+     if (host == getpid()) return deliver_local(s, MODE_TID, tgid, tid, sig, info);
+     return send_remote(host, s, MODE_TID, tgid, tid, sig, info);
+ }
+diff --git a/lkd/src/sig/sig_priv.h b/lkd/src/sig/sig_priv.h
+index fe99176..da139b5 100644
+--- a/lkd/src/sig/sig_priv.h
++++ b/lkd/src/sig/sig_priv.h
+@@ -86,9 +86,12 @@ struct sig_wakeset { int n; int kick_self; lkd_task *t[SIG_WAKESET_MAX]; };
+  * -1 none), -1 interrupted. The spin lock holds the holder's host pid and is taken over from a dead
+  * holder. */
+ struct fx_sleeper;
++int sig_shared_sleeper_ready(void);
+ struct fx_sleeper *sig_shared_sleeper_get(lkd_task *t);   /* NULL: no family file or no free sleeper */
+ uint32_t sig_shared_sleeper_index(struct fx_sleeper *s); /* 1-based */
+ void sig_shared_sleeper_wake(uint32_t index);
++void *sig_shared_sleeper_mark(uint32_t index);
++void sig_shared_sleeper_kick(void *addr);
+ int sig_shared_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline);
+ void sig_shared_sleeper_put(struct fx_sleeper *s);
+ /* Forget a wake, keep the ring count: the owner sleeps again on s. The caller knows the wake was stray. */
+@@ -135,6 +138,7 @@ void sig_flush_process_locked(struct lkd_proc *p, struct lkd_sigproc *sp, uint64
+ /* Change the blocked mask of t (SIGKILL/SIGSTOP removed); hands process signals that t now blocks to
+  * another thread. */
+ void sig_set_blocked_locked(lkd_task *t, struct lkd_sigproc *sp, uint64_t mask, struct sig_wakeset *ws);
++void sig_set_blocked_from_locked(lkd_task *t, struct lkd_sigproc *sp, uint64_t old, uint64_t mask, struct sig_wakeset *ws);
+ /* Recompute LKD_TF_SIGPENDING for t. */
+ void sig_recalc_locked(lkd_task *t, struct lkd_sigproc *sp);
+ int sig_is_ignored_locked(lkd_task *t, int sig);
+diff --git a/lkd/src/task/clone.c b/lkd/src/task/clone.c
+index ad743aa..52d94fb 100644
+--- a/lkd/src/task/clone.c
++++ b/lkd/src/task/clone.c
+@@ -67,6 +67,7 @@ void lkd_task_fork_child(lkd_task *t)
+             r->info.host_pid = p->host_pid;
+             atomic_fetch_and(&r->flags, ~RF_COHOSTED);
+             p->wait->rec = r;
++            fam_bump();
+         }
+         fam_unlock();
+         g_fctx.active = 0;
+@@ -103,7 +104,7 @@ void lkd_task_fork_child(lkd_task *t)
+     struct fam_proc *r = fam_proc_find(pid);
+     if (!r) proc_register_locked(np, t, pid, t->comm, creator);
+     r = fam_proc_find(pid);
+-    if (r) { np->wait->rec = r; r->info.host_pid = np->host_pid; }
++    if (r) { np->wait->rec = r; r->info.host_pid = np->host_pid; fam_bump(); }
+     if (!fam_tid_find(pid)) fam_tid_new(pid, pid);
+     task_publish_locked(t);
+     fam_unlock();
+diff --git a/lkd/src/task/exec.c b/lkd/src/task/exec.c
+index d73c3a5..ca8877b 100644
+--- a/lkd/src/task/exec.c
++++ b/lkd/src/task/exec.c
+@@ -488,7 +488,7 @@ static int64_t do_execve(lkd_task *t, int dirfd, uint64_t path_gva, uint64_t arg
+             task_set_xflags(t, LT_MIGRATED, 0);
+             fam_lock();
+             struct fam_proc *r = fam_proc_find(t->proc->pid);
+-            if (r) { r->info.host_pid = hp; atomic_fetch_or(&r->flags, RF_VFORK_DONE); atomic_fetch_and(&r->flags, ~RF_COHOSTED); }
++            if (r) { r->info.host_pid = hp; atomic_fetch_or(&r->flags, RF_VFORK_DONE); atomic_fetch_and(&r->flags, ~RF_COHOSTED); fam_bump(); }
+             int32_t ppid = r ? r->info.ppid : 0;
+             fam_unlock();
+             if (ppid) lkd_task_wake_waiters(ppid);
+diff --git a/lkd/src/task/family.c b/lkd/src/task/family.c
+index 56909df..e3047b4 100644
+--- a/lkd/src/task/family.c
++++ b/lkd/src/task/family.c
+@@ -37,6 +37,17 @@ static size_t g_size;
+ static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_mutex_t g_create_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
++/* Process-local tid -> (tgid, host_pid) cache invalidated whenever g_hdr->seq changes.
++ * Avoids 4 fcntl file-lock syscalls and 2 linear scans on every wineserver tgkill. */
++#define TID_HOST_CACHE_SZ 64
++struct tid_host_slot {
++    int32_t tid, tgid, host_pid;
++};
++static pthread_mutex_t g_thc_lock = PTHREAD_MUTEX_INITIALIZER;
++static uint32_t g_thc_seq;
++static int g_thc_valid;
++static struct tid_host_slot g_thc[TID_HOST_CACHE_SZ];
++
+ static size_t layout(size_t *off_procs, size_t *off_tids)
+ {
+     size_t h = (sizeof(struct fam_hdr) + 63) & ~(size_t)63;
+@@ -187,6 +198,7 @@ struct fam_proc *fam_proc_new(int32_t pid)
+         if (g_procs[i].info.pid == 0) {
+             memset(&g_procs[i], 0, sizeof g_procs[i]);
+             g_procs[i].info.pid = pid;
++            fam_bump();
+             return &g_procs[i];
+         }
+     return NULL;
+@@ -199,6 +211,7 @@ void fam_proc_free(struct fam_proc *r)
+     for (int i = 0; i < FAM_MAX_TIDS; i++)
+         if (g_tids[i].info.tid && g_tids[i].info.tgid == pid) memset(&g_tids[i], 0, sizeof g_tids[i]);
+     memset(r, 0, sizeof *r);
++    fam_bump();
+ }
+ 
+ struct fam_tid *fam_tid_find(int32_t tid)
+@@ -220,6 +233,7 @@ struct fam_tid *fam_tid_new(int32_t tid, int32_t tgid)
+             g_tids[i].info.tid = tid;
+             g_tids[i].info.tgid = tgid;
+             g_tids[i].info.syscall_nr = -1;
++            fam_bump();
+             return &g_tids[i];
+         }
+     return NULL;
+@@ -227,7 +241,7 @@ struct fam_tid *fam_tid_new(int32_t tid, int32_t tgid)
+ 
+ void fam_tid_free(struct fam_tid *r)
+ {
+-    if (r) memset(r, 0, sizeof *r);
++    if (r) { memset(r, 0, sizeof *r); fam_bump(); }
+ }
+ 
+ int fam_count_children(int32_t ppid)
+@@ -251,10 +265,12 @@ const char *fam_domainname(void) { return g_hdr ? g_hdr->domainname : "(none)";
+ 
+ /* Fork: only the local mutex can be held by another thread; the fcntl lock is never held across a
+  * call that can fork and is not inherited by the child anyway. */
+-void fam_fork_prepare(void) { pthread_mutex_lock(&g_create_mutex); pthread_mutex_lock(&g_mutex); }
+-void fam_fork_parent(void) { pthread_mutex_unlock(&g_mutex); pthread_mutex_unlock(&g_create_mutex); }
++void fam_fork_prepare(void) { pthread_mutex_lock(&g_create_mutex); pthread_mutex_lock(&g_mutex); pthread_mutex_lock(&g_thc_lock); }
++void fam_fork_parent(void) { pthread_mutex_unlock(&g_thc_lock); pthread_mutex_unlock(&g_mutex); pthread_mutex_unlock(&g_create_mutex); }
+ void fam_fork_child(void)
+ {
++    lkd_fork_reinit_mutex(&g_thc_lock, 0);
++    g_thc_valid = 0;
+     lkd_fork_reinit_mutex(&g_mutex, 0);
+     lkd_fork_reinit_mutex(&g_create_mutex, 0);
+ }
+@@ -290,6 +306,52 @@ int lkd_tid_lookup(int32_t tid, lkd_tid_info *out)
+     return r;
+ }
+ 
++int lkd_tid_host_pid(int32_t tgid, int32_t tid, int32_t *out_host_pid)
++{
++    if (tid <= 0 || fam_ready() < 0) return -LX_ENOENT;
++    uint32_t seq = fam_seq();
++    unsigned idx = (unsigned)tid & (TID_HOST_CACHE_SZ - 1);
++    pthread_mutex_lock(&g_thc_lock);
++    if (g_thc_valid && g_thc_seq == seq && g_thc[idx].tid == tid) {
++        int32_t c_tgid = g_thc[idx].tgid;
++        int32_t c_host = g_thc[idx].host_pid;
++        pthread_mutex_unlock(&g_thc_lock);
++        if (tgid > 0 && c_tgid != tgid) return -LX_ESRCH;
++        *out_host_pid = c_host;
++        return 0;
++    }
++    pthread_mutex_unlock(&g_thc_lock);
++
++    int32_t found_tgid = 0, host = 0;
++    int found = 0;
++    fam_lock();
++    uint32_t locked_seq = fam_seq();
++    struct fam_tid *tr = fam_tid_find(tid);
++    if (tr) {
++        found = 1;
++        found_tgid = tr->info.tgid;
++        struct fam_proc *pr = fam_proc_find(found_tgid);
++        host = (pr && pr->info.host_pid > 0) ? pr->info.host_pid : getpid();
++    }
++    fam_unlock();
++    if (!found) return -LX_ENOENT;
++
++    pthread_mutex_lock(&g_thc_lock);
++    if (!g_thc_valid || g_thc_seq != locked_seq) {
++        memset(g_thc, 0, sizeof g_thc);
++        g_thc_seq = locked_seq;
++        g_thc_valid = 1;
++    }
++    g_thc[idx].tid = tid;
++    g_thc[idx].tgid = found_tgid;
++    g_thc[idx].host_pid = host;
++    pthread_mutex_unlock(&g_thc_lock);
++
++    if (tgid > 0 && found_tgid != tgid) return -LX_ESRCH;
++    *out_host_pid = host;
++    return 0;
++}
++
+ static int cmp_pid(const void *a, const void *b)
+ {
+     int32_t x = (*(const lkd_proc_info *const *)a)->pid, y = (*(const lkd_proc_info *const *)b)->pid;
+diff --git a/lkd/src/task/sys.c b/lkd/src/task/sys.c
+index 8754713..c0f097f 100644
+--- a/lkd/src/task/sys.c
++++ b/lkd/src/task/sys.c
+@@ -367,7 +367,34 @@ LKD_SYSCALL(sched_setaffinity)
+     return r;
+ }
+ 
+-LKD_SYSCALL(sched_yield) { sched_yield(); return 0; }
++static int yield_backoff_us(void)
++{
++    static _Atomic int cached = -1;
++    int v = atomic_load_explicit(&cached, memory_order_relaxed);
++    if (v >= 0) return v;
++    const char *e = getenv("LKD_YIELD_BACKOFF_US");
++    int parsed = 0;
++    if (e && *e) {
++        long n = strtol(e, NULL, 10);
++        if (n > 0) parsed = n > 1000 ? 1000 : (int)n;
++    }
++    atomic_store_explicit(&cached, parsed, memory_order_relaxed);
++    return parsed;
++}
++
++LKD_SYSCALL(sched_yield)
++{
++    int us = yield_backoff_us();
++    if (us > 0) {
++        if (++t->yield_streak >= 32) {
++            struct timespec ts = { 0, (long)us * 1000L };
++            nanosleep(&ts, NULL);
++            return 0;
++        }
++    }
++    sched_yield();
++    return 0;
++}
+ 
+ static int valid_policy(int pol)
+ {

@@ -13,6 +13,11 @@
 #   uninstall.sh iw7mod forget the Infinite Warfare (IW7-Mod) folder and its
 #                       switches; IW7-Mod's copy of a Steam download goes to
 #                       the Trash (its profile and saves are kept)
+#   uninstall.sh horizonmw forget the Horizon MW folder and its switches; its
+#                       copy of a Steam download goes to the Trash (its profile
+#                       is kept)
+#   uninstall.sh iw8mod forget the IW8-Mod (Modern Warfare 2019) folder and its
+#                       switches, and trash its prefix-iw8 and iw8 engine clone
 #   uninstall.sh iw6    forget the Ghosts folder and trash its campaign prefix
 #   uninstall.sh boiii  forget the Black Ops III (Windows) folder
 #   uninstall.sh bo2s   Black Ops II campaign through Steam: Steam's prefix
@@ -148,6 +153,35 @@ iw7mod)
   for c in "$home/iw7mod"/*; do [ "${c##*/}" = kept ] || trash "$c"; done
   step "IW7-Mod can be set up again"
   ;;
+horizonmw)
+  stop_games
+  step "Removing the Horizon MW setup"
+  forget HMW_DIR HMW_DXMT_FIX HMW_SCREEN HMW_DISPLAY_MODE HMW_ASYNC HMW_FRAME_PACING
+  bash "$kit/tools/steam-copy.sh" release-all horizonmw > /dev/null 2>&1
+  trash "$home/mods/horizonmw"
+  for c in "$home/horizonmw"/*; do
+    [ -d "$c/players2" ] || continue
+    mkdir -p "$home/horizonmw/kept/${c##*/}" && trash "$home/horizonmw/kept/${c##*/}/players2" &&
+      mv "$c/players2" "$home/horizonmw/kept/${c##*/}/players2"
+  done
+  for c in "$home/horizonmw"/*; do [ "${c##*/}" = kept ] || trash "$c"; done
+  step "Horizon MW can be set up again"
+  ;;
+iw8mod)
+  [ ! -d "$home/prefix-iw8" ] ||
+    WINEPREFIX="$home/prefix-iw8" "$home/engine/bin/wineserver" -k 2>/dev/null
+  pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
+  pkill -TERM -f 'iw8-fex-engine/MetalSharp-Wine\.app' 2>/dev/null || true
+  step "Removing the IW8-Mod setup"
+  forget IW8MOD_DIR IW8MOD_FEX IW8MOD_RETINA_SCALE IW8MOD_PERF_TUNE IW8MOD_BORDERLESS IW8MOD_HIDE_CONSOLE IW8MOD_VRAM_BUDGET IW8MOD_RENDER_PERCENT IW8MOD_NOP_FIX IW8MOD_D3DMETAL IW8MOD_AVX IW8MOD_DISPLAY_MODE
+  trash "$home/prefix-iw8"
+  trash "$home/cache/iw8-engine"
+  trash "$home/prefix-iw8-fex"
+  trash "$home/prefix-iw8-fex.linuxhost-home"
+  trash "$home/cache/iw8-fex-engine"
+  trash "$home/logs/iw8-linuxhost"
+  step "IW8-Mod can be set up again"
+  ;;
 iw6)
   [ ! -d "$home/prefix-iw6" ] ||
     WINEPREFIX="$home/prefix-iw6" "$home/engine/bin/wineserver" -k 2>/dev/null
@@ -193,6 +227,6 @@ bo3)
   step "BO3 Mac Client removed"
   ;;
 *)
-  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw7mod | iw6 | bo2s | bo2c | boiii | all | bo3"
+  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw7mod | horizonmw | iw8mod | iw6 | bo2s | bo2c | boiii | all | bo3"
   ;;
 esac

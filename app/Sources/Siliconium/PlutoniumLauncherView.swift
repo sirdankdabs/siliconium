@@ -186,6 +186,25 @@ struct PlutoniumGameRow: View {
                         }
                     }
                     .disabled(!canPlay)
+                    Divider()
+                    if game.modes.count == 1, let mode = game.modes.first {
+                        let target = LaunchTarget(source: .plutonium, gameId: game.rawValue, modeId: mode.id)
+                        Button("Create App Shortcut…") { ShortcutCreator.promptCreateApp(for: target, state: state) }
+                        Button("Copy Launch Link") { ShortcutCreator.copyLink(for: target, state: state) }
+                    } else {
+                        Menu("Create App Shortcut…") {
+                            ForEach(game.modes) { mode in
+                                let target = LaunchTarget(source: .plutonium, gameId: game.rawValue, modeId: mode.id)
+                                Button(mode.title) { ShortcutCreator.promptCreateApp(for: target, state: state) }
+                            }
+                        }
+                        Menu("Copy Launch Link") {
+                            ForEach(game.modes) { mode in
+                                let target = LaunchTarget(source: .plutonium, gameId: game.rawValue, modeId: mode.id)
+                                Button(mode.title) { ShortcutCreator.copyLink(for: target, state: state) }
+                            }
+                        }
+                    }
                 }
                 if game == .waw || game == .bo1 {
                     Button("Prepare all maps (shaders)") { state.prepareShaders(game) }

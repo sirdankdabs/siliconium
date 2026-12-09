@@ -19,12 +19,24 @@ swiftc -O -o "$build/make-icon" "$root/app/make-icon.swift"
 "$build/make-icon" "$build/AppIcon.iconset"
 iconutil -c icns -o "$build/AppIcon.icns" "$build/AppIcon.iconset"
 
+echo "==> Compiling the shortcut launcher"
+clang -O2 -fobjc-arc -mmacosx-version-min=15.0 -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -framework AppKit -o "$build/ShortcutLauncher" "$root/app/shortcut-launcher.m"
+strip -S "$build/ShortcutLauncher"
+
 echo "==> Assembling $app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/Siliconium"
 strip -S "$app/Contents/MacOS/Siliconium"   # no build paths in the app
+# Xcode 26's MetalToolchain mounts under $HOME/Library/Developer/DVTDownloads
+# and injects an LC_RPATH pointing there; strip any user-home LC_RPATH.
+while IFS= read -r rp; do
+  [ -n "$rp" ] && install_name_tool -delete_rpath "$rp" "$app/Contents/MacOS/Siliconium" 2>/dev/null || true
+done < <(otool -l "$app/Contents/MacOS/Siliconium" | awk '/cmd LC_RPATH/{f=1;next} f && /path /{print $2; f=0}' | grep -F "$HOME/" || true)
 cp "$build/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+cp "$build/ShortcutLauncher" "$app/Contents/Resources/ShortcutLauncher"
+chmod 755 "$app/Contents/Resources/ShortcutLauncher"
 cp "$root/CHANGELOG.md" "$app/Contents/Resources/CHANGELOG.md"   # "What's new" after an update
 ditto "$root/kit" "$app/Contents/Resources/kit"
 # Finder metadata must not end up in the app (or its release zip)
@@ -51,6 +63,16 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Asked once for all your games: their voice chat (multiplayer, zombies) uses the microphone. Siliconium will not ask again.</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>io.github.siliconium.url</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>siliconium</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 EOF

@@ -10,7 +10,7 @@ sil_legacy_name() { printf '%s %s %s' Black Ops Mac; }
 
 # Wine strips trailing dots and spaces from every Windows path component
 # (RtlDosPathNameToNtPathName_U), so if $HOME itself has a component ending in
-# "." or " " (e.g. /Users/name.), Wine fails with "could not load kernel32.dll,
+# "." or " " (e.g. /Users/<name>.), Wine fails with "could not load kernel32.dll,
 # status c0000135" on every prefix/engine call (and symlinks still fail because
 # Wine calls realpath()). Use a private 0700 folder outside $HOME automatically.
 if [ -z "${SIL_HOME:-}" ]; then

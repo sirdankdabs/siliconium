@@ -7,6 +7,7 @@
 bnet_catalog() {
   cat <<'EOF'
 bo4 viper VIPR BlackOps4.exe Call of Duty: Black Ops 4
+mw2r lazr LAZR MW2CR.exe Call of Duty: Modern Warfare 2 Campaign Remastered
 EOF
 }
 # bnet_field <id> <n>: a catalog column (5 = the name, which has spaces)
@@ -45,11 +46,17 @@ bnet_macpath() {
   [ -e "$WINEPREFIX/dosdevices/$d:" ] || return 0
   printf '%s\n' "$(cd "$WINEPREFIX/dosdevices/$d:" 2> /dev/null && pwd -P)$rest"
 }
+bnet_product_line() {
+  local uid=$1
+  bnet_products | awk -F'|' -v u="$uid" '
+    $1 == u || (u == "lazr" && ($1 == "lazarus" || tolower($1) == "lazr")) { print; exit }
+  '
+}
 bnet_gamedir() {
   local uid exe line path
   uid=$(bnet_field "$1" 2) exe=$(bnet_field "$1" 4)
   [ -n "$uid" ] || return 0
-  line=$(bnet_products | awk -F'|' -v u="$uid" '$1 == u' | head -1)
+  line=$(bnet_product_line "$uid")
   [ -n "$line" ] || return 0
   path=$(bnet_macpath "$(printf '%s' "$line" | cut -d'|' -f2)")
   [ -n "$path" ] && [ -f "$path/$exe" ] && echo "$path"
@@ -67,7 +74,7 @@ bnet_gamedir() {
 bnet_state() {
   local uid line
   uid=$(bnet_field "$1" 2)
-  line=$(bnet_products | awk -F'|' -v u="$uid" '$1 == u' | head -1)
+  line=$(bnet_product_line "$uid")
   [ -n "$line" ] || { echo missing; return; }
   if { [ "$(printf '%s' "$line" | cut -d'|' -f4)" = 1 ] \
        || { [ "$(printf '%s' "$line" | cut -d'|' -f3)" = 1 ] && [ -n "$(printf '%s' "$line" | cut -d'|' -f5)" ]; }; } \
@@ -189,7 +196,7 @@ bnet_title() {
   line=$(bnet_catalog | awk -v id="$1" '$1 == id') || return 1
   [ -n "$line" ] || return 1
   b_id=$1 b_uid=$(bnet_field "$1" 2) b_code=$(bnet_field "$1" 3) b_exe=$(bnet_field "$1" 4) b_name=$(bnet_field "$1" 5)
-  case "$1" in bo4) b_dxmt=BO4 ;; *) b_dxmt=BNET ;; esac
+  case "$1" in bo4) b_dxmt=BO4 ;; mw2r) b_dxmt=H2 ;; *) b_dxmt=BNET ;; esac
 }
 # bnet_play: launch.sh's start of a Battle.net game (everything it set up above
 # is in this shell: the environment, reg/reg_flush, the 1x display mode hold).
@@ -197,11 +204,50 @@ bnet_title() {
 # again here, it and the game it starts get this environment. Returns when the
 # game has quit; Battle.net stays open in the background (downloads, friends).
 bnet_play() {
-  local log="$home/logs/battlenet-$b_id.log" capture game_pid cpu pid
+  local log="$home/logs/battlenet-$b_id.log" capture game_pid cpu pid orig_dir=$dir
   log_cap "$log"
+  # A community fix chosen in the app (settings.conf STEAM_MOD_<GAME>, the
+  # Steam Library's fixes: tools/steam-mods.sh): checked and put into the
+  # game's folder only while it runs, taken out when it quits (or, after a
+  # crash, at its next start). Shield and H2-Mod start the game directly
+  # without Battle.net.
+  local s_id=$b_id s_part=all s_exe=$b_exe s_argv=()
+  m_mod=none m_error= m_dir=
+  if . "$kit/tools/steam-mods.sh"; then
+    steam_mod_prepare "$orig_dir" || die "$m_error"
+    if [ -n "${m_dir:-}" ]; then
+      dir=$m_dir
+      b_exe=$s_exe
+    fi
+    steam_mod_args "$dir"
+  fi
   # no display capture (launch.sh, Wine settings; CAPTURE_DISPLAY=2: as before)
   if [ "${CAPTURE_DISPLAY:-0}" = 2 ]; then capture=y; else capture=n; fi
   reg add "HKCU\\Software\\Wine\\AppDefaults\\$b_exe\\Mac Driver" /v CaptureDisplaysForFullscreen /d "$capture" /f
+  # Modern Warfare 2 Campaign Remastered (mw2r): depth-only tessellation mesh
+  # pipelines need aw-d3d11.dll (dxmt-mesh-no-ps-v0.80.patch) for MW2CR.exe /
+  # h2-mod.exe alone; when running through H2-Mod, h2-dwmapi.dll also guards
+  # MW2CR.exe's Arxan TLS callback during Rosetta 2 unpacking.
+  if [ "$b_id" = mw2r ]; then
+    local s32="$WINEPREFIX/drive_c/windows/system32"
+    if on H2_DXMT_FIX && [ -f "$kit/payload/steam/aw-d3d11.dll" ]; then
+      cmp -s "$kit/payload/steam/aw-d3d11.dll" "$s32/d3d11.dll" ||
+        cp "$kit/payload/steam/aw-d3d11.dll" "$s32/d3d11.dll"
+      reg add "HKCU\\Software\\Wine\\AppDefaults\\$b_exe\\DllOverrides" /v d3d11 /d native /f
+    else
+      reg add "HKCU\\Software\\Wine\\AppDefaults\\$b_exe\\DllOverrides" /v d3d11 /d builtin /f
+    fi
+    if [ "$b_exe" = h2-mod.exe ]; then
+      local dw_src="$engine/lib/wine/x86_64-windows/dwmapi.dll"
+      if on H2_TLS_FIX && [ -f "$kit/payload/steam/h2-dwmapi.dll" ] && [ -f "$dw_src" ] &&
+         { cmp -s "$dw_src" "$s32/dwmapi_wine.dll" || cp "$dw_src" "$s32/dwmapi_wine.dll"; } &&
+         { cmp -s "$kit/payload/steam/h2-dwmapi.dll" "$s32/dwmapi.dll" || cp "$kit/payload/steam/h2-dwmapi.dll" "$s32/dwmapi.dll"; }; then
+        reg add "HKCU\\Software\\Wine\\AppDefaults\\$b_exe\\DllOverrides" /v dwmapi /d native /f
+      else
+        reg add "HKCU\\Software\\Wine\\AppDefaults\\$b_exe\\DllOverrides" /v dwmapi /d builtin /f
+      fi
+    fi
+  fi
   reg_flush
   # Wine's mouse look as for the Steam Library's Black Ops III (the game draws
   # its own menu pointer: 2 keeps Wine's cursor where it was)
@@ -213,24 +259,12 @@ bnet_play() {
   bnet_use_engine
   [ -n "${BNET_ENGINE:-}" ] && printf 'Engine under test: %s\n' "$BNET_ENGINE" >> "$log"
   printf '\n--- %s: Battle.net start for %s\n' "$(date)" "$b_name" >> "$log"
-  # Black Ops 4 leaves BlackOps4.start behind when it does not quit normally
-  # (seen 2026-11-22, as Black Ops III's BlackOps3.start): the next start would
-  # offer Safe Mode, which lowers the graphics settings. The app starts the
-  # game only when it is not running, so the marker is stale here.
+  # Clear stale "did not quit normally" markers so the game never offers Safe
+  # Mode (which lowers every graphics setting).
   [ "$b_id" = bo4 ] && rm -f "$dir/BlackOps4.start"
+  [ "$b_id" = mw2r ] && rm -f "$dir/__h2Exe" "$dir/__MW2CR"
   bnet_config "$dir" "${dw:-}" "${dh:-}" "${hz:-}" "${maxfps:-${hz:-}}"
   bnet_prefix_settings
-  # A community fix chosen in the app (settings.conf STEAM_MOD_<GAME>, the
-  # Steam Library's fixes: tools/steam-mods.sh): checked and put into the
-  # game's folder only while it runs, taken out when it quits (or, after a
-  # crash, at its next start). Shield starts the game itself, below.
-  local s_id=$b_id s_part=all s_exe=$b_exe s_argv=()
-  m_mod=none m_error=
-  if . "$kit/tools/steam-mods.sh"; then
-    steam_mod_prepare "$dir" || die "$m_error"
-    steam_mod_args "$dir"
-    reg_flush
-  fi
   local mark="$home/cache/.battlenet-start"
   : > "$mark"
   # macOS Game Mode for the game Battle.net starts: our ntdll.so
@@ -240,7 +274,7 @@ bnet_play() {
   # Game Mode can be on while the game plays fullscreen (WWII's campaign: +40 %
   # FPS with it, 2026-11-23). Battle.net passes its environment to the game.
   if [ "${GAME_MODE:-1}" != 0 ]; then export SIL_GAME_EXES="$b_exe"; else unset SIL_GAME_EXES; fi
-  if [ "$m_mod" != shield ]; then
+  if [ "$m_mod" != shield ] && [ "$m_mod" != h2mod ]; then
     # In the background, as Steam (-silent): --autostarted is what Windows' log-in
     # start passes, and Battle.net then keeps its window minimized when its "start
     # minimized" setting is on (its default, Client.AutoStartMinimized)
@@ -269,6 +303,11 @@ bnet_play() {
     printf 'Fix %s: %s started directly, without Battle.net\n' "$m_mod" "$b_exe" >> "$log"
     (cd "$dir" && WINE_SIMULATE_WRITECOPY=${WINE_SIMULATE_WRITECOPY:-1} \
       nohup "$wine" "$b_exe" >> "$log" 2>&1 &)
+  elif [ "$m_mod" = h2mod ]; then
+    # H2-Mod: offline Campaign without Battle.net (-singleplayer skips MSHTML UI)
+    printf 'Fix %s: %s -singleplayer started directly, without Battle.net\n' "$m_mod" "$b_exe" >> "$log"
+    (cd "$dir" && WINE_SIMULATE_WRITECOPY=${WINE_SIMULATE_WRITECOPY:-1} \
+      nohup "$wine" "$b_exe" -singleplayer >> "$log" 2>&1 &)
   else
     bnet_cmd --exec="launch $b_code"
     printf 'Asked Battle.net: --exec="launch %s"\n' "$b_code" >> "$log"
@@ -284,9 +323,9 @@ bnet_play() {
     sleep 0.25
   done
   if [ -z "$game_pid" ]; then
-    if [ "$m_mod" = shield ]; then
-      steam_mod_remove "$dir"
-      die "$b_name did not start with Shield: choose No fix in its Fixes menu to play through Battle.net"
+    if [ "$m_mod" = shield ] || [ "$m_mod" = h2mod ]; then
+      steam_mod_remove "$orig_dir"
+      die "$b_name did not start with $m_mod: choose No fix in its Fixes menu to play through Battle.net"
     fi
     bnet_cmd
     die "Battle.net did not start $b_name: look at Battle.net's window (an update, a question, or the licence)"
@@ -307,7 +346,7 @@ bnet_play() {
   fi
   while [ -n "$(bnet_game_pids)" ]; do sleep 2; done
   [ -n "$focus_pid" ] && kill "$focus_pid" 2> /dev/null
-  [ "$m_mod" = none ] || steam_mod_remove "$dir"   # the fix's files go with the game
+  [ "$m_mod" = none ] || steam_mod_remove "$orig_dir"   # the fix's files go with the game
   printf -- '--- %s: %s quit\n' "$(date)" "$b_name" >> "$log"
   return 0
 }
@@ -417,6 +456,113 @@ bnet_config() {
         bnet_ini_batch "$f" "${pairs[@]}"
       done < <(find "$dir/players" -maxdepth 3 -name config.ini 2> /dev/null)
       ;;
+    mw2r)
+      # Modern Warfare 2 Campaign Remastered (H2 engine): applies the exact same
+      # Apple Silicon VRAM-safe & GPU performance tuning as Offline H2-Mod
+      # (steam-games.sh). Vanilla MW2CR.exe uses players2/config.cfg with hashed
+      # dvar names; H2-Mod uses players2/h2-mod/config.cfg with unhashed core names.
+      mkdir -p "$marks"
+      local p2="$dir/players2" use_h2mod=0
+      [ "${m_mod:-none}" = h2mod ] && use_h2mod=1
+      if [ "$use_h2mod" = 1 ]; then
+        mkdir -p "$p2/h2-mod" || return 0
+        f="$p2/h2-mod/config.cfg"
+      else
+        mkdir -p "$p2" || return 0
+        f="$p2/config.cfg"
+      fi
+      [ -f "$f" ] || : > "$f"
+      local k_mode=0x118929AD k_vsync=0x6012A6FF k_aniso=0x168987A1
+      local k_prepass=0xA42A64D5 k_aa=0x2CF72D9E k_sun=0x99435B40 k_spot=0xAA43BEFB
+      local mark_name=".defaults-bnet-mw2r-v3"
+      if [ "$use_h2mod" = 1 ]; then
+        k_mode=r_mode k_vsync=r_vsync k_aniso=r_texFilterAnisoMax
+        k_prepass=r_depthPrepass k_aa=r_postAA k_sun=sm_cacheSunShadow k_spot=sm_cacheSpotShadows
+        mark_name=".defaults-bnet-mw2r-h2mod-v3"
+      fi
+      pairs=()
+      if [ "${STEAM_SCREEN:-1}" != 0 ]; then
+        [ -n "${SIL_MAIN_MONITOR:-}" ] && pairs+=("0x5BFB3A52=$SIL_MAIN_MONITOR")
+        if [ -n "$w" ] && [ -n "$h" ] && ! grep -q "^seta $k_mode \"[0-9]" "$f" 2>/dev/null; then
+          pairs+=("$k_mode=${w}x$h")
+        fi
+        [ -n "$hz" ] && pairs+=("0xDB27C739=$hz.00 Hz")
+        pairs+=(0x72C6D8D9=1 0x6613E175=1)
+      fi
+      if [ "${MW2R_PRELOAD:-0}" = 1 ]; then
+        pairs+=(0x2950CB6D=1 0x8BF035B2=0)
+      else
+        pairs+=(0x2950CB6D=0 0x8BF035B2=0)
+      fi
+      [ "$use_h2mod" = 1 ] && [ "${MW2R_AUTO_UPDATE:-0}" != 1 ] && pairs+=(cg_auto_update=0)
+      pairs+=(0x2F6F0B0F=0)
+      if [ ! -f "$marks/$mark_name" ]; then
+        local h2_vmem=0.70 h2_picmip=0 h2_shadow=Normal h2_ssao=1 h2_scale=1.0 h2_native=1 h2_mp=""
+        if [ "${SIL_RAM_GB:-16}" -le 8 ]; then
+          h2_vmem=0.45 h2_picmip=2 h2_shadow=Low h2_ssao=0
+        elif [ "${SIL_RAM_GB:-16}" -le 18 ]; then
+          h2_vmem=0.55 h2_picmip=1 h2_shadow=Normal
+          [ "${SIL_GPU_CORES:-16}" -le 10 ] && h2_ssao=0
+        fi
+        if [ -n "$w" ] && [ -n "$h" ]; then
+          pairs+=("$k_mode=${w}x$h")
+          if [ "${w:-0}" -ge 3200 ] && [ "${SIL_GPU_CORES:-16}" -le 20 ]; then
+            h2_scale=0.65 h2_native=0
+          elif [ "${w:-0}" -ge 2000 ] && [ "${SIL_GPU_CORES:-16}" -le 20 ]; then
+            h2_scale=0.75 h2_native=0
+          elif [ "${w:-0}" -ge 1900 ] && [ "${SIL_GPU_CORES:-16}" -le 10 ]; then
+            h2_scale=0.85 h2_native=0
+          fi
+          h2_mp=$(awk -v w="$w" -v h="$h" -v s="$h2_scale" 'BEGIN { printf "%.4f", (w * s * h * s) / 1000000.0 }')
+          [ -n "$h2_mp" ] && pairs+=("0x2A70F30B=$h2_native" "0x4675958A=$h2_mp")
+        fi
+        pairs+=("$k_vsync=0" "$k_aniso=8"
+                "$k_prepass=All" "$k_aa=FXAA"
+                "$k_sun=Disabled" "$k_spot=Disabled"
+                0xED3C2D60=0 0x559BE264=4
+                "0xE6D365B0=$h2_shadow" "0x4996A1BD=$h2_ssao"
+                0xBC06745C=0 0x78FF9C00=0 0x7B0FAEDC=0 0x4A2D6B61=0
+                "0xE6B7FE18=$h2_picmip" "0x74AC4725=$h2_picmip" "0x5AC2DFA2=$h2_picmip"
+                "0xFD7E2506=$h2_vmem")
+        [ "$use_h2mod" = 1 ] && pairs+=(com_maxfps=0)
+        : > "$marks/$mark_name"
+      fi
+      bnet_cfg_batch "$f" "${pairs[@]}"
+      ;;
   esac
   return 0
+}
+# bnet_cfg_batch <file> key=value ...: single-pass awk update of IW/H2
+# `seta key "value"` config files.
+bnet_cfg_batch() {
+  local f=$1 tmp
+  shift
+  [ $# -gt 0 ] || return 0
+  tmp=$(mktemp "$f.XXXXXX") || return 0
+  if awk -v n="$#" '
+    BEGIN {
+      for (i = 1; i <= n; i++) {
+        kv = ARGV[i]; ARGV[i] = ""
+        p = index(kv, "=")
+        k = substr(kv, 1, p - 1); v = substr(kv, p + 1)
+        order[i] = k; want[k] = v
+      }
+    }
+    $1 == "seta" && ($2 in want) {
+      k = $2
+      if (!(k in seen)) { printf "seta %s \"%s\"\n", k, want[k]; seen[k] = 1 }
+      next
+    }
+    { print }
+    END {
+      for (i = 1; i <= n; i++) {
+        k = order[i]
+        if (!(k in seen)) { printf "seta %s \"%s\"\n", k, want[k]; seen[k] = 1 }
+      }
+    }
+  ' "$@" "$f" > "$tmp"; then
+    cmp -s "$tmp" "$f" && rm -f "$tmp" || mv -f "$tmp" "$f"
+  else
+    rm -f "$tmp"
+  fi
 }

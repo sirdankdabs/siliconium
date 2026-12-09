@@ -4,6 +4,8 @@ import Combine
 
 @main
 struct SiliconiumApp: App {
+    @NSApplicationDelegateAdaptor(SiliconiumAppDelegate.self) private var appDelegate
+
     init() {
         // The window is designed dark (white labels on a dark sidebar and a
         // dark blue detail gradient). In light mode the sidebar's vibrancy
@@ -24,13 +26,14 @@ struct SiliconiumApp: App {
     // line, a status refresh) would rebuild the whole scene and the menu bar,
     // which made the menus stutter. The window's view observes it instead.
     var body: some Scene {
-        WindowGroup("Siliconium") {
+        Window("Siliconium", id: "main") {
             RootView()
                 .frame(minWidth: 1080, minHeight: 640)
                 .preferredColorScheme(.dark)
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
+        .handlesExternalEvents(matching: ["*"])
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { AppState.shared.checkForAppUpdate(manual: true) }
@@ -45,6 +48,7 @@ struct SiliconiumApp: App {
 
 struct RootView: View {
     @ObservedObject private var state = AppState.shared
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         ContentView()
@@ -54,12 +58,12 @@ struct RootView: View {
             // chrome: in Light Mode the sidebar's vibrancy material turned
             // white under the white labels. Set the window itself dark too.
             .background(DarkWindowAppearance())
-            .sheet(isPresented: Binding(get: { state.whatsNew != nil }, set: { if !$0 { state.whatsNew = nil } })) {
+            .sheet(isPresented: Binding(get: { !state.isDirectLaunchSession && state.whatsNew != nil }, set: { if !$0 { state.whatsNew = nil } })) {
                 WhatsNewView(version: state.appVersion, notes: state.whatsNew ?? "") { state.whatsNew = nil }
             }
             // The display's settings changed (or are new): what the games get
             // on it, shown once; the sidebar's Display line shows it again.
-            .sheet(isPresented: Binding(get: { state.showDisplayInfo && state.whatsNew == nil && state.display != nil },
+            .sheet(isPresented: Binding(get: { !state.isDirectLaunchSession && state.showDisplayInfo && state.whatsNew == nil && state.display != nil },
                                         set: { if !$0 { state.showDisplayInfo = false } })) {
                 if let info = state.display { DisplayInfoView(info: info) { state.showDisplayInfo = false } }
             }
@@ -74,21 +78,40 @@ struct RootView: View {
                 guard state.running == nil else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { state.refreshDisplay() }
             }
+            .onOpenURL { url in
+                AppState.shared.handleIncomingURL(url, coldLaunch: AppState.shared.isWithinColdStartupWindow)
+            }
             .onAppear {
-                state.showWhatsNewAfterUpdate()
-                state.checkUpdates()
-                state.refreshInstalledFiles()
-                state.tidyCopies()
-                state.checkForAppUpdate(manual: false)
-                state.checkBluetoothController()
-                state.confirmBluetoothPermissionAfterRelaunch()
-                state.askMicrophoneOnce()
+                state.openMainWindowAction = { openWindow(id: "main") }
+                if state.isDirectLaunchSession {
+                    state.hideMainWindowForDirectLaunch()
+                    state.askMicrophoneOnce()
+                } else {
+                    // Brief grace window so a cold siliconium:// AppleEvent arriving right after
+                    // launch never collides with startup sheets or kit updates.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        guard !state.isDirectLaunchSession else {
+                            state.hideMainWindowForDirectLaunch()
+                            return
+                        }
+                        state.userSawMainWindow = true
+                        state.showWhatsNewAfterUpdate()
+                        state.checkUpdates()
+                        state.refreshInstalledFiles()
+                        state.tidyCopies()
+                        state.checkForAppUpdate(manual: false)
+                        state.checkBluetoothController()
+                        state.confirmBluetoothPermissionAfterRelaunch()
+                        state.askMicrophoneOnce()
+                    }
+                }
                 // The window is created around the first layout pass: set its
                 // appearance once it exists (see DarkWindowAppearance).
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                     NSApp.appearance = NSAppearance(named: .darkAqua)
                     for window in NSApp.windows where !(window is NSPanel) {
                         window.appearance = NSAppearance(named: .darkAqua)
+                        if state.isDirectLaunchSession { window.orderOut(nil) }
                     }
                 }
             }
@@ -122,6 +145,9 @@ private struct DarkWindowAppearance: NSViewRepresentable {
     private func apply(to view: NSView) {
         DispatchQueue.main.async {
             view.window?.appearance = NSAppearance(named: .darkAqua)
+            if AppState.shared.isDirectLaunchSession {
+                view.window?.orderOut(nil)
+            }
         }
     }
 }
@@ -193,12 +219,47 @@ struct ContentView: View {
                         .onExitCommand { state.settingsGame = nil }
                 }
                 .transition(.opacity)
+            } else if let target = state.steamSettingsTarget {
+                ZStack {
+                    Color.black.opacity(0.4).ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture { state.steamSettingsTarget = nil }
+                    SteamTitleSettingsView(target: target) { state.steamSettingsTarget = nil }
+                        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .shadow(radius: 30)
+                        .onExitCommand { state.steamSettingsTarget = nil }
+                }
+                .transition(.opacity)
             }
         }
         .animation(.easeOut(duration: 0.15), value: state.settingsGame)
+        .animation(.easeOut(duration: 0.15), value: state.steamSettingsTarget)
+        .overlay(alignment: .bottom) {
+            if let toast = state.toast {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(Color(red: 0.30, green: 0.82, blue: 0.48))
+                    Text(toast)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                .background(.ultraThinMaterial, in: Capsule())
+                .background(Color.black.opacity(0.6), in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+                .padding(.bottom, 18)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: state.toast)
         .onChange(of: selection) {
             if !Paths.isCustomHome { UserDefaults.standard.set(selection.rawValue, forKey: "lastSelectedGame") }
             state.settingsGame = nil
+            state.steamSettingsTarget = nil
             if selection == .steam { state.refreshSteamLibrary() }
             if selection == .battlenet { state.refreshBattleNet() }
         }
@@ -374,7 +435,7 @@ struct GameDetail: View {
                 }
                 switch game {
                 case .plutonium: PlutoniumLauncherView()
-                case .waw, .bo1, .bo2, .iw5, .iw4, .boiii, .cod4x, .iw7mod: PlutoniumGameView(game: game)
+                case .waw, .bo1, .bo2, .iw5, .iw4, .boiii, .cod4x, .iw7mod, .horizonmw, .iw8mod: PlutoniumGameView(game: game)
                 case .ownFiles: OwnFilesView()
                 case .alterware: AlterWareInfoView()
                 case .bo3: BO3View()
@@ -430,6 +491,10 @@ struct PlutoniumGameView: View {
                  ? "Modern Warfare 3 setup: forgets the 32-bit game folder. Your game files are not touched.\n\nEverything: also moves the engine and the Wine prefix (Plutonium and its login) to the Trash, so every Plutonium game is set up again from the start."
                  : game == .iw7mod
                  ? "Infinite Warfare (IW7-Mod) setup: forgets the game folder and its IW7-Mod switches, and moves IW7-Mod's download and its copy of a Steam download to the Trash (Play makes it again). Steam's Infinite Warfare and IW7-Mod's profile and saves are kept; a Steam download is found again by itself.\n\nEverything: also moves the engine and the Plutonium prefix to the Trash."
+                 : game == .horizonmw
+                 ? "Horizon MW setup: forgets the game folder and its Horizon MW switches, and moves Horizon MW's launcher cache and any Steam copy to the Trash (your own Modern Warfare Remastered folder and players2 profile are not touched).\n\nEverything: also moves the engine and the shared Wine prefix to the Trash."
+                 : game == .iw8mod
+                 ? "IW8-Mod setup: forgets the Modern Warfare (2019) folder and its switches, and moves IW8-Mod's isolated Wine prefix and engine clone to the Trash. Your game files are not touched.\n\nEverything: also moves the engine and the shared Wine prefix to the Trash."
                  : game == .cod4x
                  ? "Call of Duty 4 (CoD4X) setup: forgets the game folder and moves CoD4X's copy of a Steam download to the Trash (Play makes it again). Steam's Call of Duty 4 and your CoD4X profile are not touched.\n\nEverything: also moves the engine and the shared Wine prefix (Plutonium, its login and any other game settings) to the Trash."
                  : game == .iw4
@@ -449,6 +514,15 @@ struct PlutoniumGameView: View {
     @ViewBuilder private var content: some View {
         if state.isReady(game) {
             VStack(alignment: .leading, spacing: 14) {
+                if game == .horizonmw {
+                    HStack(spacing: 12) {
+                        Button { state.openHMWLauncher() } label: {
+                            Label("Open HMW Launcher", systemImage: "arrow.down.circle")
+                        }
+                        .disabled(state.running != nil || state.progress != nil)
+                        .help("Open the latest HMW Launcher (horizonmw.org) to update, verify or launch Horizon MW.")
+                    }
+                }
                 HStack(spacing: 12) {
                     ForEach(modes) { mode in
                         BigButton(title: mode.title, symbol: mode.symbol, primary: mode.id == modes.first?.id) {
@@ -462,6 +536,46 @@ struct PlutoniumGameView: View {
                         BigButton(title: "Plutonium", symbol: "person.crop.circle", outlined: true) { state.openPlutonium(game) }
                             .help("Open Plutonium to manage your sign-in.")
                             .disabled(state.progress != nil || state.running != nil)
+                    }
+                }
+                if !game.usesPlutonium, let firstMode = modes.first {
+                    let baseTarget = LaunchTarget(source: .client, gameId: game.rawValue, modeId: firstMode.id)
+                    let hasBots = (game == .cod4x || game == .iw4) && state.bwInstalled(for: game) != nil
+                    HStack(spacing: 10) {
+                        Menu {
+                            if hasBots {
+                                let botsTarget = LaunchTarget(
+                                    source: .client, gameId: game.rawValue, modeId: "bots",
+                                    botsMap: game == .cod4x ? state.cod4xBotsMap : nil,
+                                    botsMode: game == .cod4x ? state.cod4xBotsMode : nil
+                                )
+                                Menu("Create App Shortcut…") {
+                                    Button(firstMode.title) { ShortcutCreator.promptCreateApp(for: baseTarget, state: state) }
+                                    Button("Play with Bots (Bot Warfare)") { ShortcutCreator.promptCreateApp(for: botsTarget, state: state) }
+                                }
+                                Menu("Copy Launch Link") {
+                                    Button(firstMode.title) { ShortcutCreator.copyLink(for: baseTarget, state: state) }
+                                    Button("Play with Bots (Bot Warfare)") { ShortcutCreator.copyLink(for: botsTarget, state: state) }
+                                }
+                            } else if game == .horizonmw {
+                                let launcherTarget = LaunchTarget(source: .client, gameId: "horizonmw", modeId: "launcher")
+                                Menu("Create App Shortcut…") {
+                                    Button("Multiplayer") { ShortcutCreator.promptCreateApp(for: baseTarget, state: state) }
+                                    Button("HMW Launcher") { ShortcutCreator.promptCreateApp(for: launcherTarget, state: state) }
+                                }
+                                Menu("Copy Launch Link") {
+                                    Button("Multiplayer") { ShortcutCreator.copyLink(for: baseTarget, state: state) }
+                                    Button("HMW Launcher") { ShortcutCreator.copyLink(for: launcherTarget, state: state) }
+                                }
+                            } else {
+                                Button("Create App Shortcut…") { ShortcutCreator.promptCreateApp(for: baseTarget, state: state) }
+                                Button("Copy Launch Link") { ShortcutCreator.copyLink(for: baseTarget, state: state) }
+                            }
+                        } label: {
+                            Label("Shortcut", systemImage: "arrow.up.forward.app")
+                        }
+                        .fixedSize()
+                        .help("Create a standalone macOS .app shortcut or copy a siliconium:// link for Apple Shortcuts / Spotlight")
                     }
                 }
                 if state.running == game {
@@ -517,6 +631,68 @@ struct PlutoniumGameView: View {
                           systemImage: "info.circle")
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
                         .frame(maxWidth: 560, alignment: .leading)
+                }
+                if game == .horizonmw && state.folderIsSteamLibrary(.horizonmw) {
+                    Label("Detected automatically from the Steam Library: Horizon MW plays from its own APFS copy in Siliconium's folder (no extra disk space) so Steam's files stay untouched.",
+                          systemImage: "checkmark.seal.fill")
+                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85))
+                        .frame(maxWidth: 560, alignment: .leading)
+                }
+                if game == .horizonmw {
+                    HStack(spacing: 10) {
+                        Button { state.openHMWLauncher(forceUpdate: true) } label: {
+                            Label("Update Horizon MW", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        InfoButton(text: "Downloads the latest HMW Launcher directly from horizonmw.org (replacing any older cached launcher) and opens it pre-pointed at your Modern Warfare Remastered folder so you can update/verify Horizon MW files for current online servers, or launch Multiplayer straight from it.")
+                    }
+                    .buttonStyle(.bordered).tint(.white)
+                    .disabled(state.running != nil || state.progress != nil)
+                    if !state.hmwInstalled {
+                        Label("hmw-mod.exe was not found in the selected folder yet. Click Open HMW Launcher above to install or verify Horizon MW files, then press Multiplayer.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11)).foregroundStyle(.orange)
+                            .frame(maxWidth: 560, alignment: .leading)
+                    } else {
+                        Label("Launches Horizon MW (hmw-mod.exe -multiplayer -nosteam) in borderless fullscreen with Siliconium's DXMT tessellation fix, 1x display mode and native controller support. If servers do not appear or refuse connection, click Update Horizon MW to update via the latest HMW Launcher.",
+                              systemImage: "info.circle")
+                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
+                            .frame(maxWidth: 560, alignment: .leading)
+                    }
+                }
+                if game == .iw8mod {
+                    let useFex = state.settings["IW8MOD_FEX"] != "0"
+                    if !useFex && !state.iw8HasD3DMetal {
+                        Label("DirectX 12 via Apple D3DMetal was not detected. Install CrossOver in /Applications/CrossOver.app or turn on Fast startup via FEX + Mullion in Fixes.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11)).foregroundStyle(.orange)
+                            .frame(maxWidth: 560, alignment: .leading)
+                    }
+                    if state.iw8HasBrynhildr {
+                        Label("brynhildr.sys (Ricochet kernel anti-cheat, MW 2019 v1.50+/v1.67) was detected in this folder. macOS and Wine cannot load Windows Ring-0 kernel drivers (\\??\\Brynhildr), so v1.67 closes after unpacking. For IW8-Mod Warzone with bots on Mac, use a pre-Ricochet MW (2019) build (v1.46 or earlier, such as v1.38 or v1.44).",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11)).foregroundStyle(.orange)
+                            .frame(maxWidth: 580, alignment: .leading)
+                    }
+                    if useFex {
+                        Label("Startup takes ~1 minute while the game unpacks. The first launch (or after a Mac restart) may take longer while shaders preload; later launches load much faster.",
+                              systemImage: "info.circle")
+                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
+                            .frame(maxWidth: 560, alignment: .leading)
+                    } else {
+                        Label("Startup takes ~8-10 minutes under Rosetta 2 while the game unpacks. The first launch may also take longer while shaders preload.",
+                              systemImage: "info.circle")
+                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
+                            .frame(maxWidth: 560, alignment: .leading)
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Label("Tested with Modern Warfare (2019) v1.44 and Nebula's IW8-Mod. Setup info is on our Discord.",
+                              systemImage: "bubble.left.and.bubble.right")
+                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
+                        Button("Open Discord") { state.openDiscord() }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .frame(maxWidth: 560, alignment: .leading)
                 }
                 if game == .cod4x {
                     // the original 1.7 executable CoD4X needs asks for the game's key
@@ -792,11 +968,22 @@ struct SetupChecklist: View {
                     Button("Create") { state.createEmptyPrefix() }
                         .disabled(!state.engineInstalled || state.progress != nil)
                 }
-            } else if game == .cod4x || game == .iw7mod {
+            } else if game == .cod4x || game == .iw7mod || game == .horizonmw || game == .iw8mod {
                 // Steam's prefix is made by Play when missing (launch.sh), without Steam
                 Check(done: state.folderUsable(for: game), title: "\(game.title) game folder",
                       detail: state.folderDetail(for: game)) {
                     Button("Choose…") { state.chooseFolder(for: game) }
+                }
+                if game == .iw8mod {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Label("Tested with Modern Warfare (2019) v1.44 and Nebula's IW8-Mod (v1.50+/v1.67 use Ricochet's kernel driver and cannot run on macOS). Setup info is on our Discord.",
+                              systemImage: "bubble.left.and.bubble.right")
+                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
+                        Button("Open Discord") { state.openDiscord() }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .padding(.top, 2)
                 }
             } else if game == .iw4 {
                 Check(done: state.folderUsable(for: .iw4), title: "\(game.title) game folder",
@@ -913,6 +1100,24 @@ struct BO3View: View {
                     .disabled(state.progress != nil)
                 BigButton(title: updateAvailable ? "Update" : "Reinstall", symbol: "arrow.down.circle") { confirmInstall = true }
                     .disabled(state.progress != nil || state.bo3GameState != "ready")
+            }
+            HStack(spacing: 10) {
+                Menu {
+                    let serversTarget = LaunchTarget(source: .bo3mac, gameId: "bo3", modeId: "servers")
+                    let steamTarget = LaunchTarget(source: .bo3mac, gameId: "bo3", modeId: "steam")
+                    Menu("Create App Shortcut…") {
+                        Button("Community Servers") { ShortcutCreator.promptCreateApp(for: serversTarget, state: state) }
+                        Button("Play on Steam") { ShortcutCreator.promptCreateApp(for: steamTarget, state: state) }
+                    }
+                    Menu("Copy Launch Link") {
+                        Button("Community Servers") { ShortcutCreator.copyLink(for: serversTarget, state: state) }
+                        Button("Play on Steam") { ShortcutCreator.copyLink(for: steamTarget, state: state) }
+                    }
+                } label: {
+                    Label("Shortcut", systemImage: "arrow.up.forward.app")
+                }
+                .fixedSize()
+                .help("Create a standalone macOS .app shortcut or copy a siliconium:// link")
             }
             Text(versionText).font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
             spoofToggle
@@ -1136,14 +1341,24 @@ struct SteamTitleRow: View {
                         .help("Downloads the parts not in Steam yet (if your account owns them)")
                 }
                 if !title.mods.isEmpty { modPicker }
+                let cod1PlusSelected = title.id == "cod1" && state.steamMod(title)?.id == "cod1plus"
                 ForEach(Array(title.modes.enumerated()), id: \.element.id) { index, mode in
-                    if index == 0 {
+                    let blockedByMod = cod1PlusSelected && mode.id != "mp"
+                    let partMissing = isModeMissing(mode)
+                    let prominent = cod1PlusSelected ? (mode.id == "mp") : (!partMissing && (index == 0 || isModeMissing(title.modes[0])))
+                    let disabled = blockedByMod || partMissing || state.running != nil || state.progress != nil
+                    let helpText = blockedByMod
+                        ? "COD1Plus (1.6X) is Multiplayer-only. Choose None in the fix menu to play Campaign."
+                        : (partMissing ? "\(mode.title) is not downloaded in Steam yet. Press Download the rest to install it." : "")
+                    if prominent {
                         Button { state.playSteam(title, mode) } label: { Label(mode.title, systemImage: mode.symbol) }
                             .buttonStyle(.borderedProminent)
-                            .disabled(state.running != nil || state.progress != nil)
+                            .disabled(disabled)
+                            .help(helpText)
                     } else {
                         Button { state.playSteam(title, mode) } label: { Label(mode.title, systemImage: mode.symbol) }
-                            .disabled(state.running != nil || state.progress != nil)
+                            .disabled(disabled)
+                            .help(helpText)
                     }
                 }
                 if title.workshop {
@@ -1152,11 +1367,64 @@ struct SteamTitleRow: View {
                 }
                 if title.tools != nil { toolsButton }
                 if let label = title.linkedButton, let game = title.linked, let folder = entry?.folder, !folder.isEmpty {
+                    let linkedNeedsMP = title.id == "mwr" && entry?.parts.first(where: { $0.name == "Multiplayer" })?.state == "missing"
                     Button { state.openInLinkedGame(game, folder) } label: { Label(label, systemImage: game.symbol) }
-                        .help("Opens the \(game.title) tab (\(game.client)'s client). With no game folder of its own it uses this Steam download.")
-                        .disabled(state.running != nil || state.progress != nil)
+                        .help(linkedNeedsMP
+                              ? "Download Multiplayer (Download the rest) to play with \(game.client)."
+                              : "Opens the \(game.title) tab (\(game.client)'s client). With no game folder of its own it uses this Steam download.")
+                        .disabled(linkedNeedsMP || state.running != nil || state.progress != nil)
                 }
+                Button {
+                    state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: false, folderPath: entry?.folder)
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .buttonStyle(.bordered)
+                .help("\(title.title) settings (frame-rate cap and patches)")
                 Menu {
+                    Button("Settings…") {
+                        state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: false, folderPath: entry?.folder)
+                    }
+                    let readyModes = title.modes.filter { !isModeMissing($0) }
+                    let activeMod = state.steamMod(title)
+                    if !readyModes.isEmpty {
+                        Divider()
+                        if readyModes.count == 1 && toolsState != "installed" {
+                            let mode = readyModes[0]
+                            let modeFix = activeMod.flatMap { LaunchTarget.fixApplies($0, toMode: mode.id, titleId: title.id) ? $0.id : nil }
+                            let target = LaunchTarget(source: .steam, gameId: title.id, modeId: mode.id, fixOverride: modeFix)
+                            Button("Create App Shortcut…") { ShortcutCreator.promptCreateApp(for: target, state: state) }
+                            Button("Copy Launch Link") { ShortcutCreator.copyLink(for: target, state: state) }
+                        } else {
+                            Menu("Create App Shortcut…") {
+                                ForEach(readyModes) { mode in
+                                    let modeFix = activeMod.flatMap { LaunchTarget.fixApplies($0, toMode: mode.id, titleId: title.id) ? $0 : nil }
+                                    let target = LaunchTarget(source: .steam, gameId: title.id, modeId: mode.id, fixOverride: modeFix?.id)
+                                    let label = modeFix.map { "\(mode.title) (\($0.title))" } ?? mode.title
+                                    Button(label) { ShortcutCreator.promptCreateApp(for: target, state: state) }
+                                }
+                                if toolsState == "installed" {
+                                    Button("Mod Tools") {
+                                        ShortcutCreator.promptCreateApp(for: LaunchTarget(source: .steam, gameId: title.id, modeId: "modtools"), state: state)
+                                    }
+                                }
+                            }
+                            Menu("Copy Launch Link") {
+                                ForEach(readyModes) { mode in
+                                    let modeFix = activeMod.flatMap { LaunchTarget.fixApplies($0, toMode: mode.id, titleId: title.id) ? $0 : nil }
+                                    let target = LaunchTarget(source: .steam, gameId: title.id, modeId: mode.id, fixOverride: modeFix?.id)
+                                    let label = modeFix.map { "\(mode.title) (\($0.title))" } ?? mode.title
+                                    Button(label) { ShortcutCreator.copyLink(for: target, state: state) }
+                                }
+                                if toolsState == "installed" {
+                                    Button("Mod Tools") {
+                                        ShortcutCreator.copyLink(for: LaunchTarget(source: .steam, gameId: title.id, modeId: "modtools"), state: state)
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                    }
                     if let f = entry?.folder, !f.isEmpty {
                         Button("Show the game's folder") { NSWorkspace.shared.open(URL(fileURLWithPath: f)) }
                     }
@@ -1263,6 +1531,18 @@ struct SteamTitleRow: View {
         case "downloading": Color(red: 0.35, green: 0.75, blue: 1)
         default: notOwned ? .white.opacity(0.20) : .white.opacity(0.35)
         }
+    }
+
+    private func isModeMissing(_ mode: SteamTitle.Mode) -> Bool {
+        guard let parts = entry?.parts, parts.count > 1 else { return false }
+        let partName: String
+        switch mode.id {
+        case "sp": partName = "Campaign"
+        case "mp": partName = "Multiplayer"
+        case "zm": partName = parts.contains(where: { $0.name == "Zombies" }) ? "Zombies" : "Multiplayer"
+        default: return false
+        }
+        return parts.first(where: { $0.name == partName })?.state == "missing"
     }
 }
 

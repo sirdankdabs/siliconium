@@ -64,6 +64,12 @@ let isGhosts = args.count == 4 || args[4].lowercased().hasPrefix("iw6")
 // a ':' list: a fix's executable or the game's own)
 let restoreTarget: String? = args.count == 5 ? (args[4].contains(":") ? (windowsProgram(gamePID) ?? String(args[4].split(separator: ":").last!)) : args[4]) : nil
 let workspace = NSWorkspace.shared
+// Initialize AppKit's connection to WindowServer as a background-only helper so
+// NSWorkspace.didActivateApplicationNotification is delivered reliably.
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+}
 var pending: DispatchWorkItem?
 // The restore helper runs on Wine's own loader, not on the copy inside the
 // Game Mode bundle (tools/game-bundle.sh) that the caller passes: a program
@@ -156,10 +162,20 @@ let resident: Process? = {
 
 // The game has been the active app at least once (its first frames drawn)
 var wasFront = false
+// SIL_RESTORE_GAMMA_ON_DEACTIVATE=1 (Call of Duty 1 / United Offensive):
+// id Tech 3 sets a ~2x overbright hardware gamma ramp via SetDeviceGammaRamp
+// once at startup. Without display capture (CaptureDisplaysForFullscreen=n),
+// macOS never resets ColorSync gamma when the player Cmd-Tabs away or the
+// game exits, leaving all macOS apps washed out / overly bright. Restore
+// macOS ColorSync settings whenever another app takes focus or the game ends;
+// winemac's SIL_REAPPLY_GAMMA=1 re-applies the game's ramp on Cmd-Tab back.
+let restoreGammaOnDeactivate = ProcessInfo.processInfo.environment["SIL_RESTORE_GAMMA_ON_DEACTIVATE"] == "1"
+var gammaRestored = false
 let updateVisibility: @MainActor @Sendable () -> Void = {
     let front = workspace.frontmostApplication
     if front?.processIdentifier == gamePID {
         wasFront = true
+        gammaRestored = false
         restoreOnActivation()
     } else if isSystemOverlay(front) || isScreenCaptureActive() {
         // Keep the fullscreen game visible and un-minimized while the user
@@ -167,6 +183,10 @@ let updateVisibility: @MainActor @Sendable () -> Void = {
         pending?.cancel()
     } else {
         pending?.cancel()
+        if restoreGammaOnDeactivate && !gammaRestored {
+            CGDisplayRestoreColorSyncSettings()
+            gammaRestored = true
+        }
         // As Windows does with a fullscreen game on Alt-Tab: the game goes
         // out of the way when the player switches to another app. Left on
         // screen, its fullscreen window stayed above the desktop, black,
@@ -281,13 +301,32 @@ let observer = workspace.notificationCenter.addObserver(
 ) { _ in
     MainActor.assumeIsolated { updateVisibility() }
 }
-let checkGame = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-    if kill(gamePID, 0) != 0 { CFRunLoopStop(CFRunLoopGetMain()) }
+let checkGame = Timer.scheduledTimer(withTimeInterval: restoreGammaOnDeactivate ? 0.25 : 1.0, repeats: true) { _ in
+    if kill(gamePID, 0) != 0 {
+        CFRunLoopStop(CFRunLoopGetMain())
+        return
+    }
+    if restoreGammaOnDeactivate {
+        MainActor.assumeIsolated { updateVisibility() }
+    }
+}
+var sigSources: [DispatchSourceSignal] = []
+for sig in [SIGTERM, SIGINT] {
+    signal(sig, SIG_IGN)
+    let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+    src.setEventHandler {
+        if restoreGammaOnDeactivate { CGDisplayRestoreColorSyncSettings() }
+        CFRunLoopStop(CFRunLoopGetMain())
+    }
+    src.resume()
+    sigSources.append(src)
 }
 MainActor.assumeIsolated { updateVisibility() }
 CFRunLoopRun()
+if restoreGammaOnDeactivate { CGDisplayRestoreColorSyncSettings() }
 pending?.cancel()
 try? residentInput.fileHandleForWriting.close()
 bringFront?.invalidate()
 checkGame.invalidate()
+sigSources.forEach { $0.cancel() }
 workspace.notificationCenter.removeObserver(observer)

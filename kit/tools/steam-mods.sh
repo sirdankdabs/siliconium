@@ -44,11 +44,18 @@
 #   md_appid  the Steam app the game must run as for the fix (its server
 #             checks the game's Steam ticket): the Mod Tools then run as that
 #             app, so their map tests do too (bo3-modtools.sh)
-steam_mod_all="iw3spmod iwpad t4me t6spmod t7patch bo1pad cleanops shield"
+steam_mod_all="cod1plus iw3spmod iwpad mw2enhanced mw2enhanced_iwpad t4me t6spmod t7patch bo1pad cleanops shield h2mod"
 steam_mod_def() {
   md_game= md_parts= md_base= md_zip=() md_exe= md_start= md_extra= md_pad= md_dlls= md_conf= md_keep= md_args=()
   md_load= md_self= md_selfid= md_state= md_tools= md_appid=
   case "$1" in
+    # COD1Plus (1.6X / cod1reloaded, github.com/cod1plus/client): Call of Duty
+    # Multiplayer community client (modern server browser, competitive rulesets,
+    # in-game Ctrl+M settings menu, widescreen/FOV, PAM & workshop downloads,
+    # low-latency frame pacing). Auto-updates from its official GitHub release
+    # on every launch and runs in a zero-space APFS clone (tools/cod1plus.sh) so
+    # Steam's Call of Duty folder and Campaign stay untouched.
+    cod1plus) md_game=cod1 md_parts=mp md_dlls=mss32 ;;
     # T4Me (T4M Enhanced, JBShady; no licence, so downloaded from its GitHub
     # release): World at War's campaign and Zombies with higher engine limits,
     # unlocked field of view, controller menu navigation and gamepad auto-aim,
@@ -72,9 +79,26 @@ steam_mod_def() {
     # settings (gpad_* and BUTTON_* binds) stay in the player's config.cfg: the
     # game without it never reads them.
     iwpad) md_game="mw2 mw3" md_parts=sp md_start=iw-pad.exe md_pad=native
-           md_extra="noship_create_steam_appid.txt steam_appid.txt iw-pad.log"
+           md_extra="noship_create_steam_appid.txt steam_appid.txt iw-pad.log iw-pad.old.log"
            md_zip=(https://github.com/GalvarinoDev/IW-Pad/releases/download/v0.1.3/iw-pad.zip
                    85c420909d11e1ab0e1863eaa49b3e3f0b98e35376e1b34929fcd1431b28877e .) ;;
+    # Modern Warfare 2 Enhanced (stxlvn, MIT / GPL-3.0-or-later;
+    # github.com/stxlvn/mw2_enhanced): 2-player online & split-screen campaign
+    # co-op, developer console (~), cg_weaponFov, raw mouse input, font/text
+    # fixes, borderless fullscreen and experimental DX11/DX12 renderers for
+    # Steam's Modern Warfare 2 (2009). Loaded via winmm.dll proxy + mw2coop/
+    # (tools/mw2enhanced.sh); md_pad=native keeps pad-mapper.exe out of the way
+    # so split-screen gamepads never collide with keyboard input.
+    mw2enhanced) md_game=mw2 md_parts=sp md_dlls=winmm md_pad=native ;;
+    # Modern Warfare 2 Enhanced + IW-Pad combined: loads MW2 Enhanced
+    # (winmm.dll + mw2coop/, with [native] padwidth=0 so IW-Pad's R_TextWidth
+    # hook succeeds cleanly) alongside IW-Pad v0.1.3 (iw-pad.exe -> iw-pad.dll)
+    # for native analog controller support, console aim assist and Xbox/PS
+    # button prompts in Solo Campaign and Online Co-op.
+    mw2enhanced_iwpad) md_game=mw2 md_parts=sp md_dlls=winmm md_start=iw-pad.exe md_pad=native
+                       md_extra="noship_create_steam_appid.txt steam_appid.txt iw-pad.log iw-pad.old.log"
+                       md_zip=(https://github.com/GalvarinoDev/IW-Pad/releases/download/v0.1.3/iw-pad.zip
+                               85c420909d11e1ab0e1863eaa49b3e3f0b98e35376e1b34929fcd1431b28877e .) ;;
     # T6SP-Mod (Rattpak; closed source, no licence, so downloaded from its
     # GitHub release): Black Ops II's campaign with a developer console,
     # unlocked settings (field of view above 90), gamepad aim assist
@@ -165,11 +189,16 @@ steam_mod_def() {
     # (players/bnet-<id>), left in place.
     shield) md_game=bo4 md_parts=all md_dlls=xinput9_1_0 md_state="project-bo4 project-bo4.json project-bo4.log"
             md_base=https://github.com/Scroptss/shield-development/releases/download/XInput9_1_0.dll/ ;;
+    # H2-Mod (alicealys, GPL-3.0; github.com/alicealys/h2-mod): runs Battle.net's
+    # Modern Warfare 2 Campaign Remastered offline without Battle.net via a
+    # zero-space symlink staging folder (tools/h2mod.sh) so Battle.net's files
+    # stay completely untouched.
+    h2mod) md_game=mw2r md_parts=all ;;
     *) return 1 ;;
   esac
 }
 
-m_mod=none m_error= m_start=
+m_mod=none m_error= m_start= m_iwpad_warn= m_dir=
 m_store="$home/mods"
 steam_mod_for() { case " $md_game " in *" $1 "*) return 0 ;; esac; return 1; }
 if [ "${s_client:-}" = own ]; then m_record="$home/cache/own-${s_id:-x}/mod-installed.list"
@@ -209,12 +238,42 @@ steam_mod_self_ok() {   # <copy> <the fix's internal name>
 }
 steam_mod_le() { od -An -t "u$2" -j "$3" -N "$2" "$1" 2> /dev/null | tr -d ' \n'; }   # <file> <bytes> <offset>
 
+# Check whether $dir/$s_exe is one of the PE builds IW-Pad v0.1.3 supports
+# (TimeDateStamp + SizeOfImage). On AlterWare host exes (iw5-mod.exe /
+# iw4x-sp.exe), iw-pad.exe launches that host exe instead of iw5sp/iw4sp.exe.
+steam_mod_iwpad_check() {   # <game folder>
+  local dir=$1 f o ts sz hex_ts hex_sz
+  if [ "$s_id" = mw3 ] && [ -f "$dir/iw5-mod.exe" ]; then
+    s_exe=iw5-mod.exe
+    return 0
+  elif [ "$s_id" = mw2 ] && [ -f "$dir/iw4x-sp.exe" ]; then
+    s_exe=iw4x-sp.exe
+    return 0
+  fi
+  f="$dir/$s_exe"
+  [ -f "$f" ] && [ "$(head -c 2 "$f" 2> /dev/null)" = MZ ] || return 0
+  o=$(steam_mod_le "$f" 4 60)
+  [ -n "$o" ] || return 0
+  ts=$(steam_mod_le "$f" 4 $((o + 8)))
+  sz=$(steam_mod_le "$f" 4 $((o + 24 + 56)))
+  [ -n "$ts" ] && [ -n "$sz" ] || return 0
+  hex_ts=$(printf '%08x' "$ts")
+  hex_sz=$(printf '%x' "$sz")
+  case "$s_id:$hex_ts:$hex_sz" in
+    mw3:6a743a58:44be000|mw3:50b8e96c:2444000) return 0 ;;
+    mw2:6aaaa257:4942000|mw2:4b7215e1:2150000|mw2:4af4bdcc:2153000) return 0 ;;
+  esac
+  m_iwpad_warn="IW-Pad v0.1.3 does not support this $s_exe build (PE timestamp 0x$hex_ts, imageSize 0x$hex_sz); falling back to Siliconium's controller mapper."
+  return 1
+}
+
 # The fix chosen for this game and part (m_mod; none when there is none),
 # downloaded and put into the game's folder. Returns 1 with m_error set.
 # m_tools=1 (bo3-modtools.sh): only a fix that is also for a map test from the
 # game's Mod Tools (md_tools); any other is left out there
 steam_mod_prepare() {   # <game folder>
   local dir=$1 key want
+  m_dir=
   steam_mod_remove "$dir"   # what a crash left behind
   if [ "${s_client:-}" = own ]; then
     key="OWN_MOD_$(printf '%s' "$s_id" | tr '[:lower:]' '[:upper:]')"
@@ -233,15 +292,80 @@ steam_mod_prepare() {   # <game folder>
   case " $md_parts " in *" $s_part "*) ;; *) return 0 ;; esac
   [ -n "${m_tools:-}" ] && [ -z "$md_tools" ] && return 0
   m_mod=$want
+  if [ "$m_mod" = cod1plus ]; then
+    . "$kit/tools/cod1plus.sh"
+    if ! sil_cod1plus_prepare "$dir"; then
+      m_error=$c1p_error
+      m_mod=none
+      return 1
+    fi
+    m_dir=$c1p_dir
+    return 0
+  fi
+  if [ "$m_mod" = h2mod ]; then
+    . "$kit/tools/h2mod.sh"
+    if ! sil_h2mod_prepare "$dir"; then
+      m_error=$h2_error
+      m_mod=none
+      return 1
+    fi
+    m_dir=$h2_dir
+    s_exe=h2-mod.exe
+    return 0
+  fi
+  if [ "$m_mod" = mw2enhanced ]; then
+    . "$kit/tools/mw2enhanced.sh"
+    if ! sil_mw2enhanced_prepare "$dir" 0; then
+      m_error=$m2e_error
+      m_mod=none
+      return 1
+    fi
+    [ "$md_pad" = native ] && s_pad=native
+    return 0
+  fi
+  if [ "$m_mod" = mw2enhanced_iwpad ]; then
+    . "$kit/tools/mw2enhanced.sh"
+    if steam_mod_iwpad_check "$dir"; then
+      steam_mod_fetch iwpad || return 1
+      steam_mod_install "$dir" iwpad || return 1
+      if ! sil_mw2enhanced_prepare "$dir" 1 append; then
+        steam_mod_remove "$dir"
+        m_error=$m2e_error
+        m_mod=none
+        return 1
+      fi
+      m_start=$md_start
+      [ "$md_pad" = native ] && s_pad=native
+      return 0
+    fi
+    # Build unsupported by IW-Pad: fall back to MW2 Enhanced alone.
+    m_mod=mw2enhanced
+    if ! sil_mw2enhanced_prepare "$dir" 0; then
+      m_error=$m2e_error
+      m_mod=none
+      return 1
+    fi
+    s_pad=native
+    return 0
+  fi
+  if [ "$m_mod" = iwpad ]; then
+    if ! steam_mod_iwpad_check "$dir"; then
+      m_mod=none
+      return 0
+    fi
+  fi
   steam_mod_fetch "$m_mod" || return 1
   steam_mod_install "$dir" || return 1
   [ -n "$md_exe" ] && s_exe=$md_exe
   m_start=$md_start
   [ "$md_pad" = native ] && s_pad=native
-  # a fix that starts the game its own way: the x87 sidecar's list names it
-  # (one that only adds files leaves the game's start as it was: Black Ops
-  # III, 64-bit, is not in that list)
-  [ -n "$md_exe$md_start" ] && steam_x87_programs="$steam_x87_programs:$s_exe"
+  # a fix that starts a 32-bit game its own way: the x87 sidecar's list names
+  # it. Never add 64-bit games (d3d9x64 / d3d11x64, e.g. Steam MW2/MW3 with
+  # IW-Pad): x87sidecar is for 32-bit x87 games only and wrapping 64-bit
+  # iw5sp.exe interfered with IW-Pad's injection.
+  case "${s_api:-}" in
+    gl|d3d9|d3d11) [ -n "$md_exe$md_start" ] && steam_x87_programs="$steam_x87_programs:$s_exe" ;;
+  esac
   return 0
 }
 
@@ -406,10 +530,11 @@ steam_mod_fetch_zip() {   # <mod> <file list>
 
 # Into the game's folder: only names the game does not have (or ours, the same
 # bytes); each file and each folder made is written down for steam_mod_remove
-steam_mod_install() {   # <game folder>
-  local dir=$1 sum size path src dst sub d kind n
+steam_mod_install() {   # <game folder> [file_mod]
+  local dir=$1 fmod=${2:-$m_mod} sum size path src dst sub d kind n
   mkdir -p "$(dirname "$m_record")"
   printf 'mod %s\n' "$m_mod" > "$m_record"
+  [ "$fmod" != "$m_mod" ] && printf 'fmod %s\n' "$fmod" >> "$m_record"
   # the names starting like a file the fix updates itself that the folder
   # has already: steam_mod_remove leaves them
   for path in $md_self; do
@@ -418,14 +543,14 @@ steam_mod_install() {   # <game folder>
   done
   while read -r sum size path; do
     case "$sum" in ''|\#*) continue ;; esac
-    src="$m_store/$m_mod/files/$path" dst="$dir/$path" kind=f
+    src="$m_store/$fmod/files/$path" dst="$dir/$path" kind=f
     # a settings file: the player's own copy once there is one
     case " $md_conf " in
-      *" $path "*) kind=c; [ -f "$m_store/$m_mod/${path##*/}" ] && src="$m_store/$m_mod/${path##*/}" ;;
+      *" $path "*) kind=c; [ -f "$m_store/$fmod/${path##*/}" ] && src="$m_store/$fmod/${path##*/}" ;;
     esac
     # a file the fix updates itself: its newest copy once there is one
     case " $md_self " in
-      *" $path "*) kind=u; steam_mod_self_ok "$m_store/$m_mod/self/$path" "$md_selfid" && src="$m_store/$m_mod/self/$path" ;;
+      *" $path "*) kind=u; steam_mod_self_ok "$m_store/$fmod/self/$path" "$md_selfid" && src="$m_store/$fmod/self/$path" ;;
     esac
     if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
       steam_mod_remove "$dir"
@@ -443,7 +568,7 @@ steam_mod_install() {   # <game folder>
     done
     [ -e "$dst" ] || cp "$src" "$dst" || { steam_mod_remove "$dir"; m_error="Could not copy $path into the game's folder."; return 1; }
     printf '%s %s\n' "$kind" "$path" >> "$m_record"
-  done < "$kit/payload/steam/mods/$m_mod.files"
+  done < "$kit/payload/steam/mods/$fmod.files"
   for path in $md_extra; do [ -e "$dir/$path" ] || printf 'x %s\n' "$path" >> "$m_record"; done
   # its state (folders, files): the player's, from Siliconium's folder (one
   # the game's folder has already is the player's own: used, and left there)
@@ -478,16 +603,23 @@ steam_mod_install() {   # <game folder>
 # What steam_mod_install put into the game's folder goes: files still the
 # fix's (same bytes as Siliconium's copy), then the folders it made, if empty
 steam_mod_remove() {   # <game folder>
-  local dir=$1 kind path mod= dirs=() keep=() selfs=() i n k x id
+  local dir=$1 kind path mod= fmod= e_arch=x64 has_m2e=0 dirs=() keep=() selfs=() i n k x id
   [ -f "$m_record" ] || return 0
   while read -r kind path; do
     case "$kind" in
-      mod) mod=$path ;;
-      f) [ -n "$mod" ] && [ -f "$dir/$path" ] && cmp -s "$m_store/$mod/files/$path" "$dir/$path" && rm -f "$dir/$path" ;;
+      mod) mod=$path; [ -n "$fmod" ] || fmod=$path ;;
+      fmod) fmod=$path ;;
+      f) [ -n "$fmod" ] && [ -f "$dir/$path" ] && cmp -s "$m_store/$fmod/files/$path" "$dir/$path" && rm -f "$dir/$path" ;;
       # a settings file the fix may have changed: kept in Siliconium's folder
-      c) [ -n "$mod" ] && [ -f "$dir/$path" ] && cp "$dir/$path" "$m_store/$mod/${path##*/}" && rm -f "$dir/$path" ;;
+      c) [ -n "$fmod" ] && [ -f "$dir/$path" ] && cp "$dir/$path" "$m_store/$fmod/${path##*/}" && rm -f "$dir/$path" ;;
+      e_arch) e_arch=$path ;;
+      e_dll|e_dir) has_m2e=1 ;;
       d) dirs+=("$path") ;;
-      x) rm -f "$dir/$path" ;;   # made because of the fix (the folder had none)
+      x) if [ "$path" = iw-pad.log ] && [ -s "$dir/$path" ]; then
+           mkdir -p "$home/logs" 2>/dev/null || true
+           cp -f "$dir/$path" "$home/logs/iw-pad-${s_id:-game}.log" 2>/dev/null || true
+         fi
+         rm -f "$dir/$path" ;;   # made because of the fix (the folder had none)
       # a file the fix updates itself: out, whatever it holds (the folder had
       # none); a copy its updater changed is kept for the next start
       u) if [ -n "$mod" ] && [ -f "$dir/$path" ]; then
@@ -519,6 +651,10 @@ steam_mod_remove() {   # <game folder>
     done
   done
   for (( i=${#dirs[@]}-1; i>=0; i-- )); do rmdir "$dir/${dirs[$i]}" 2>/dev/null; done
+  if [ "$has_m2e" = 1 ] && [ -f "$kit/tools/mw2enhanced.sh" ]; then
+    . "$kit/tools/mw2enhanced.sh"
+    sil_mw2enhanced_remove "$dir" "$e_arch"
+  fi
   rm -f "$m_record"
   return 0
 }

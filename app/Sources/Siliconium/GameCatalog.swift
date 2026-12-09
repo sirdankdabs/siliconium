@@ -5,8 +5,8 @@ import SwiftUI
 
 /// The sidebar's tabs and the games in each, in order.
 enum GameTab: String, CaseIterable, Identifiable {
-    // (the sidebar's order: Steam, Battle.net, Plutonium, CoD4X, IW4X, BOIII/EZZ, IW7-Mod, AlterWare, Offline)
-    case steam, battlenet, plutonium, cod4x, iw4x, bo3, iw7mod, alterware, others
+    // (the sidebar's order: Steam, Battle.net, Plutonium, CoD4X, IW4X, BOIII/EZZ, IW7-Mod, Horizon MW, IW8-Mod, AlterWare, Offline)
+    case steam, battlenet, plutonium, cod4x, iw4x, bo3, iw7mod, horizonmw, iw8mod, alterware, others
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -16,6 +16,8 @@ enum GameTab: String, CaseIterable, Identifiable {
         case .iw4x: "IW4X"
         // (CBServers' fork of AuroraMod's IW7-Mod)
         case .iw7mod: "IW7-Mod (CBServers)"
+        case .horizonmw: "Horizon MW"
+        case .iw8mod: "IW8-Mod"
         case .alterware: "AlterWare"
         case .others: "Offline"
         case .steam: "Steam"
@@ -29,13 +31,15 @@ enum GameTab: String, CaseIterable, Identifiable {
         case .cod4x: [.cod4x]
         case .iw4x: [.iw4]
         case .iw7mod: [.iw7mod]
+        case .horizonmw: [.horizonmw]
+        case .iw8mod: [.iw8mod]
         // only an explanation: AlterWare's Ghosts client cannot sign in online
         // under Rosetta 2 and its Advanced Warfare client was discontinued
         case .alterware: [.alterware]
         // Offline games live inside "Your Own Game Files" (Campaign for CoD 1,
         // United Offensive, CoD 2, CoD 4, MW2, MW3, Black Ops II, Ghosts,
-        // Advanced Warfare and WWII from user-chosen Windows folders, without
-        // Steam or a separate manual prefix).
+        // Advanced Warfare, Modern Warfare Remastered, WWII and MW2 Remastered
+        // from user-chosen Windows folders, without Steam or a separate manual prefix).
         case .others: [.ownFiles]
         case .steam: [.steam]
         case .battlenet: [.battlenet]
@@ -48,7 +52,7 @@ enum GameTab: String, CaseIterable, Identifiable {
 }
 
 enum Game: String, CaseIterable, Identifiable {
-    case plutonium, waw, bo1, bo2, iw5, iw4, ownFiles, bo3, boiii, steam, battlenet, cod4x, iw7mod, alterware
+    case plutonium, waw, bo1, bo2, iw5, iw4, ownFiles, bo3, boiii, steam, battlenet, cod4x, iw7mod, horizonmw, iw8mod, alterware
     var id: String { rawValue }
 
     /// The four games managed inside the unified Plutonium Launcher section.
@@ -81,6 +85,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .battlenet: "Battle.net"
         case .cod4x: "Call of Duty 4"
         case .iw7mod: "Infinite Warfare"
+        case .horizonmw: "Modern Warfare Remastered"
+        case .iw8mod: "Modern Warfare"
         case .alterware: "Ghosts, Advanced Warfare"
         }
     }
@@ -103,10 +109,12 @@ enum Game: String, CaseIterable, Identifiable {
         case .ownFiles: "\(OwnGameTitle.catalog.count)"
         case .alterware: "–"
         case .bo3, .boiii: "2015"
-        case .steam: "10"
-        case .battlenet: "1"
+        case .steam: "\(SteamTitle.catalog.count)"
+        case .battlenet: "\(BattleNetTitle.catalog.count)"
         case .cod4x: "2007"
         case .iw7mod: "2016"
+        case .horizonmw: "2016"
+        case .iw8mod: "2019"
         }
     }
     /// Who runs it, under the code on the game's tile.
@@ -121,6 +129,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .battlenet: "Battle.net"
         case .cod4x: "CoD4X"
         case .iw7mod: "IW7-Mod (CBServers)"
+        case .horizonmw: "Horizon MW"
+        case .iw8mod: "IW8-Mod"
         case .alterware: "AlterWare"
         }
     }
@@ -139,9 +149,11 @@ enum Game: String, CaseIterable, Identifiable {
         case .boiii: "BOIII · Ezz community servers"
         case .waw: "Plutonium · Zombies, Campaign, Multiplayer"
         case .steam: "Steam for Windows · download your Call of Duty games"
-        case .battlenet: "Battle.net for Windows · Black Ops 4"
+        case .battlenet: "Battle.net for Windows · Black Ops 4, MW2 Remastered"
         case .cod4x: "CoD4X · Multiplayer"
         case .iw7mod: "IW7-Mod (CBServers) · Campaign, Multiplayer, Zombies, custom maps"
+        case .horizonmw: "Horizon MW · Multiplayer"
+        case .iw8mod: "IW8-Mod · Warzone (Bots)"
         case .alterware: "AlterWare · not available on Apple silicon"
         }
     }
@@ -160,6 +172,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .battlenet: "bolt.horizontal.fill"
         case .cod4x: "scope"
         case .iw7mod: "sparkles"
+        case .horizonmw: "globe"
+        case .iw8mod: "scope"
         case .alterware: "info.circle"
         }
     }
@@ -179,6 +193,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .battlenet: "Bn"
         case .cod4x: "IW3"
         case .iw7mod: "IW7"
+        case .horizonmw: "H1"
+        case .iw8mod: "IW8"
         }
     }
     var colors: [Color] {
@@ -195,6 +211,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .battlenet: [Color(red: 0.00, green: 0.56, blue: 0.94), Color(red: 0.02, green: 0.09, blue: 0.22)]
         case .cod4x: [Color(red: 0.36, green: 0.50, blue: 0.30), Color(red: 0.08, green: 0.13, blue: 0.07)]
         case .iw7mod: [Color(red: 0.32, green: 0.46, blue: 0.62), Color(red: 0.06, green: 0.09, blue: 0.15)]
+        case .horizonmw: [Color(red: 0.22, green: 0.58, blue: 0.44), Color(red: 0.05, green: 0.15, blue: 0.11)]
+        case .iw8mod: [Color(red: 0.24, green: 0.44, blue: 0.56), Color(red: 0.05, green: 0.11, blue: 0.17)]
         case .alterware: [Color(white: 0.36), Color(white: 0.12)]
         }
     }
@@ -209,6 +227,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .boiii: "BOIII_DIR"
         case .cod4x: "COD4X_DIR"
         case .iw7mod: "IW7MOD_DIR"
+        case .horizonmw: "HMW_DIR"
+        case .iw8mod: "IW8MOD_DIR"
         default: nil
         }
     }
@@ -235,6 +255,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw4: [PlayMode(id: "play", title: "Play IW4X", symbol: "play.fill")]
         case .cod4x: [PlayMode(id: "play", title: "Play CoD4X", symbol: "play.fill")]
         case .iw7mod: [PlayMode(id: "play", title: "Play IW7-Mod", symbol: "play.fill")]
+        case .horizonmw: [PlayMode(id: "play", title: "Multiplayer", symbol: "person.3.fill")]
+        case .iw8mod: [PlayMode(id: "warzone", title: "Warzone", symbol: "play.fill")]
         case .boiii: [PlayMode(id: "launcher", title: "Open BOIII", symbol: "play.fill")]
         default: []
         }
@@ -288,6 +310,11 @@ struct SteamTitle: Identifiable {
 
     static let ghostsColors: [Color] = [Color(white: 0.47), Color(white: 0.15)]
 
+    /// Call of Duty Multiplayer community client (github.com/cod1plus/client)
+    static let cod1plus = Mod(id: "cod1plus", title: "COD1Plus (1.6X)", parts: "Multiplayer",
+        about: "Community multiplayer client for Call of Duty (cod1plus / 1.6X by wsx): modern server browser, competitive 1.6X rulesets, in-game settings menu (Ctrl+M), widescreen & FOV fixes, automatic PAM/workshop downloads, and low-latency frame pacing. Siliconium checks github.com/cod1plus/client on every launch and automatically updates it whenever a new release is published (falling back to the cached version offline). Plays from an APFS clone in Siliconium's folder so your Call of Duty folder and Campaign stay completely untouched.",
+        source: "https://github.com/cod1plus/client", license: "Open source (github.com/cod1plus/client)")
+
     /// Call of Duty 4 campaign fix (used in Steam Library and Your Own Game Files)
     static let iw3spmod = Mod(id: "iw3spmod", title: "IW3SP-MOD", parts: "Campaign",
         about: "The campaign with real controller support (analog sticks, console aim assist, controller button prompts and menus), no frame-rate cap, raw mouse input and many fixes. Siliconium downloads it from its author the first time (about 14 MB), keeps its updater off, and takes its files out of the game's folder when the game quits: the game's own files are never changed.",
@@ -302,6 +329,16 @@ struct SteamTitle: Identifiable {
     static let iwPad = Mod(id: "iwpad", title: "IW-Pad", parts: "Campaign",
         about: "Real controller support for the campaign (analog sticks, console aim assist, controller button prompts and menu navigation) in place of Siliconium's keyboard-and-mouse controller mapping; the mouse keeps working. Supports both 64-bit Steam copies and standard 32-bit retail/offline builds (it checks the build automatically). Siliconium downloads it from its GitHub release the first time and takes its files out of the game's folder when the game quits.",
         source: "https://github.com/GalvarinoDev/IW-Pad", license: "GPL-3.0 (by GalvarinoDev)")
+
+    /// Modern Warfare 2 (2009) Steam: Modern Warfare 2 Enhanced (github.com/stxlvn/mw2_enhanced)
+    static let mw2Enhanced = Mod(id: "mw2enhanced", title: "MW2 Enhanced", parts: "Campaign",
+        about: "Modern Warfare 2 Enhanced by stxlvn: full two-player online and split-screen campaign co-op (with checkpoints, revives, markers and Steam invites), developer console (~), cg_weaponFov, raw mouse input, font/text fixes, borderless fullscreen, and built-in multi-gamepad support for Split Screen. Siliconium checks github.com/stxlvn/mw2_enhanced on every launch, verifies its SHA-256, keeps your settings and co-op saves in Siliconium's folder, and removes winmm.dll and mw2coop/ when the game quits so Steam's files stay untouched.",
+        source: "https://github.com/stxlvn/mw2_enhanced", license: "MIT / GPL-3.0-or-later (by stxlvn)")
+
+    /// Modern Warfare 2 (2009) Steam: MW2 Enhanced combined with IW-Pad
+    static let mw2EnhancedIwPad = Mod(id: "mw2enhanced_iwpad", title: "MW2 Enhanced + IW-Pad", parts: "Campaign",
+        about: "Combines Modern Warfare 2 Enhanced (online co-op campaign, developer console, cg_weaponFov, raw mouse and fixes) with IW-Pad v0.1.3 for native analog controller support, console aim assist, menu navigation and Xbox/PlayStation button prompts in Solo Campaign and Online Co-op. For local Split Screen with multiple controllers, choose standalone MW2 Enhanced (which handles split-screen gamepads itself). Steam's files stay untouched when the game quits.",
+        source: "https://github.com/stxlvn/mw2_enhanced", license: "MIT / GPL-3.0 (stxlvn + GalvarinoDev)")
 
     /// The multiplayer community clients, each in its own tab (as Ezz's BOIII for
     /// Black Ops III): choosing one opens that tab, which plays this same Steam
@@ -321,7 +358,8 @@ struct SteamTitle: Identifiable {
     static let catalog: [SteamTitle] = [
         .init(id: "cod1", title: "Call of Duty", year: "2003", badge: "CoD",
               colors: [Color(red: 0.55, green: 0.47, blue: 0.33), Color(red: 0.14, green: 0.11, blue: 0.07)],
-              modes: [.init(id: "sp", title: "Campaign", exe: "CoDSP.exe"), .init(id: "mp", title: "Multiplayer", exe: "CoDMP.exe")]),
+              modes: [.init(id: "sp", title: "Campaign", exe: "CoDSP.exe"), .init(id: "mp", title: "Multiplayer", exe: "CoDMP.exe")],
+              mods: [cod1plus]),
         .init(id: "uo", title: "Call of Duty: United Offensive", year: "2004", badge: "UO",
               colors: [Color(red: 0.58, green: 0.36, blue: 0.24), Color(red: 0.15, green: 0.08, blue: 0.05)],
               modes: [.init(id: "sp", title: "Campaign", exe: "CoDUOSP.exe"), .init(id: "mp", title: "Multiplayer", exe: "CoDUOMP.exe")]),
@@ -343,7 +381,7 @@ struct SteamTitle: Identifiable {
               colors: Game.iw4.colors, linked: .iw4,
               known: "Known issue: the cutscene videos sometimes show colored blocks for a moment. Gameplay is not affected.",
               modes: [.init(id: "sp", title: "Campaign", exe: "iw4sp.exe"), .init(id: "mp", title: "Multiplayer", exe: "iw4mp.exe")],
-              mods: [iwPad, iw4x]),
+              mods: [iwPad, mw2Enhanced, mw2EnhancedIwPad, iw4x]),
         .init(id: "bo1", title: "Black Ops", year: "2010", badge: "T5",
               colors: Game.bo1.colors, linked: .bo1,
               modes: [.init(id: "sp", title: "Campaign & Zombies", exe: "BlackOps.exe"), .init(id: "mp", title: "Multiplayer", exe: "BlackOpsMP.exe")]),
@@ -382,6 +420,10 @@ struct SteamTitle: Identifiable {
               known: "The first start prepares the game's shaders once (\"Preloading Shaders\", a few minutes). Later starts reach the menu in seconds.",
               modes: [.init(id: "sp", title: "Play", exe: "iw7_ship.exe")],
               mods: [iw7mod]),
+        .init(id: "mwr", title: "Call of Duty: Modern Warfare Remastered", year: "2016", badge: "H1",
+              colors: Game.horizonmw.colors, linked: .horizonmw, linkedButton: "Play with Horizon MW",
+              known: "Shader preloading is skipped at startup for faster launch (set MWR_PRELOAD=1 in settings.conf to enable it). For active community servers, use Play with Horizon MW (your Steam files stay untouched).",
+              modes: [.init(id: "sp", title: "Campaign", exe: "h1_sp64_ship.exe"), .init(id: "mp", title: "Multiplayer", exe: "h1_mp64_ship.exe")]),
         .init(id: "wwii", title: "WWII", year: "2017", badge: "S2",
               colors: [Color(red: 0.62, green: 0.55, blue: 0.36), Color(red: 0.16, green: 0.14, blue: 0.08)],
               known: "Loading a campaign mission takes about 2-3 minutes. The first time Multiplayer or Nazi Zombies opens, Activision's license appears in the game.",
@@ -412,10 +454,20 @@ struct BattleNetTitle: Identifiable {
         source: "https://github.com/project-bo4/shield-development", license: "GPL-3.0 (project-bo4; Build R2 by Scroptss)",
         warning: "Unofficial: a community client, not Activision's or Blizzard's. Build R2 comes from a fork whose update project-bo4 has not merged yet.")
 
+    /// Modern Warfare 2 Campaign Remastered: H2-Mod (offline client without Battle.net)
+    static let h2mod = SteamTitle.Mod(id: "h2mod", title: "H2-Mod (Offline)", parts: "Campaign",
+        about: "Plays your Battle.net Modern Warfare 2 Remastered install offline via H2-Mod (h2-mod.exe -singleplayer) without starting Battle.net: adds FOV slider, developer console, and offline launch with Siliconium's Apple silicon TLS fix. Runs from a zero-space symlink folder in Siliconium's mods directory so Battle.net's own files stay completely untouched.",
+        source: "https://github.com/alicealys/h2-mod", license: "GPL-3.0 (alicealys / H2-Mod)")
+
     static let catalog: [BattleNetTitle] = [
         .init(id: "bo4", title: "Black Ops 4", year: "2018", badge: "T8",
               colors: [Color(red: 0.95, green: 0.42, blue: 0.12), Color(red: 0.26, green: 0.08, blue: 0.03)],
               exe: "BlackOps4.exe", modes: "Zombies, Multiplayer, Blackout", mods: [shield]),
+        .init(id: "mw2r", title: "Modern Warfare 2 Remastered", year: "2020", badge: "H2",
+              colors: [Color(red: 0.88, green: 0.48, blue: 0.18), Color(red: 0.24, green: 0.10, blue: 0.03)],
+              exe: "MW2CR.exe", modes: "Campaign · Battle.net exclusive on PC",
+              known: "Runs through Battle.net with Siliconium's DXMT tessellation fix and Apple Silicon memory/GPU tuning, or choose H2-Mod in the fix menu to play offline without Battle.net.",
+              mods: [h2mod]),
     ]
 }
 
@@ -425,7 +477,7 @@ struct BattleNetTitle: Identifiable {
 /// without Steam via `launch.sh own`). Only checks for the game's executable
 /// so differing retail/offline folder layouts are always accepted.
 struct OwnGameTitle: Identifiable {
-    let id: String              // cod1 | uo | cod2 | cod4 | mw2 | mw3 | bo2 | ghosts | aw | wwii
+    let id: String              // cod1 | uo | cod2 | cod4 | mw2 | mw3 | bo2 | ghosts | aw | mwr | wwii | mw2r
     let title: String
     let year: String
     let badge: String
@@ -446,7 +498,8 @@ struct OwnGameTitle: Identifiable {
         .init(id: "cod1", title: "Call of Duty", year: "2003", badge: "CoD",
               colors: [Color(red: 0.55, green: 0.47, blue: 0.33), Color(red: 0.14, green: 0.11, blue: 0.07)],
               folderKey: "OWN_COD1_DIR",
-              mode: .init(id: "sp", title: "Campaign", exe: "CoDSP.exe")),
+              mode: .init(id: "sp", title: "Campaign", exe: "CoDSP.exe"),
+              mods: [SteamTitle.cod1plus]),
         .init(id: "uo", title: "Call of Duty: United Offensive", year: "2004", badge: "UO",
               colors: [Color(red: 0.58, green: 0.36, blue: 0.24), Color(red: 0.15, green: 0.08, blue: 0.05)],
               folderKey: "OWN_UO_DIR",
@@ -488,11 +541,21 @@ struct OwnGameTitle: Identifiable {
               folderKey: "OWN_AW_DIR",
               known: "Entering a mission takes a while: after its intro video the game preloads its shaders (about 1-2 minutes). The first time is longer while Siliconium builds its shader cache; later loads are faster.",
               mode: .init(id: "sp", title: "Campaign", exe: "s1_sp64_ship.exe")),
+        .init(id: "mwr", title: "Call of Duty 4: Modern Warfare Remastered", year: "2016", badge: "H1",
+              colors: Game.horizonmw.colors,
+              folderKey: "OWN_MWR_DIR",
+              known: "Shader preloading is skipped at startup for faster launch (set MWR_PRELOAD=1 in settings.conf to enable it). Multiplayer plays through Horizon MW.",
+              mode: .init(id: "sp", title: "Campaign", exe: "h1_sp64_ship.exe")),
         .init(id: "wwii", title: "WWII", year: "2017", badge: "S2",
               colors: [Color(red: 0.62, green: 0.55, blue: 0.36), Color(red: 0.16, green: 0.14, blue: 0.08)],
               folderKey: "OWN_WWII_DIR",
               known: "Loading a campaign mission takes about 2-3 minutes.",
               mode: .init(id: "sp", title: "Campaign", exe: "s2_sp64_ship.exe")),
+        .init(id: "mw2r", title: "Modern Warfare 2 Remastered", year: "2020", badge: "H2",
+              colors: [Color(red: 0.88, green: 0.48, blue: 0.18), Color(red: 0.24, green: 0.10, blue: 0.03)],
+              folderKey: "OWN_MW2R_DIR", altExes: ["h2_sp64_bnet_ship.exe"],
+              known: "Launched offline via H2-Mod (h2-mod.exe) with Siliconium's Apple silicon TLS fix. The first launch downloads H2-Mod (~8 MB) and takes ~15-20 s to unpack before opening; your game folder stays untouched.",
+              mode: .init(id: "sp", title: "Campaign", exe: "MW2CR.exe")),
     ]
 }
 
@@ -522,10 +585,10 @@ extension Patch {
               games: [.waw, .bo1, .bo2, .iw5, .iw4, .ownFiles]),
         Patch(key: "EXEC_ON_DEMAND", title: "Fast code execution",
               info: "Plutonium turns off DEP, so Wine would make the game's whole memory executable at once, which makes Rosetta re-check it constantly (BO2 ran in slow motion). Our engine makes each page executable only when it is first run.",
-              games: [.waw, .bo1, .bo2, .iw5, .iw4, .ownFiles, .boiii]),
+              games: [.waw, .bo1, .bo2, .iw5, .iw4, .horizonmw, .ownFiles, .boiii]),
         Patch(key: "RUMBLE_FIX", title: "Controller vibration without input delay",
               info: "Every vibration command is a round trip to the controller, and Wine made the controller's input wait for it twice: in XInput (the game waited too) and in its HID bus driver (winebus), which held the device lock during the write and so held back every stick and button report. Aiming and shooting lagged whenever the controller rumbled. Ours sends vibration from its own thread and writes it without blocking input.",
-              games: [.waw, .bo1, .bo2, .iw5, .iw4, .ownFiles, .boiii]),
+              games: [.waw, .bo1, .bo2, .iw5, .iw4, .horizonmw, .iw8mod, .ownFiles, .boiii]),
         Patch(key: "RAW_INPUT", title: "Raw mouse input",
               info: "Reads the mouse directly, without macOS pointer acceleration or smoothing, so aim follows your hand 1:1.",
               games: [.waw, .bo1, .bo2, .ownFiles]),
@@ -537,7 +600,7 @@ extension Patch {
               games: [.waw, .bo1, .bo2, .iw5, .iw4, .cod4x, .ownFiles, .boiii]),
         Patch(key: "HIDE_ON_CMDTAB", title: "Hide fullscreen game on Cmd+Tab",
               info: "Automatically hides fullscreen games when you switch to another app so your desktop stays clean. Turn off if you want to capture or stream the game window directly in Discord's Applications tab or OBS.",
-              games: [.waw, .bo1, .bo2, .iw5, .iw4, .cod4x, .iw7mod, .ownFiles, .boiii]),
+              games: [.waw, .bo1, .bo2, .iw5, .iw4, .cod4x, .iw7mod, .horizonmw, .iw8mod, .ownFiles, .boiii]),
         Patch(key: "D3D9_MTLD3D", title: "Direct Metal renderer (mtld3d)",
               info: "Translates Direct3D 9 straight to Apple Metal instead of Vulkan/MoltenVK (patched mtld3d v0.15.5, macOS 15+). Uses up to 45% less memory, loads shader caches in under a second, keeps HiDPI sharp on scaled displays, and reduces GPU frame times. Turn off to fall back to DXVK + MoltenVK.",
               games: [.waw, .bo1, .iw5, .iw4, .cod4x, .ownFiles]),
@@ -625,9 +688,18 @@ extension Patch {
               games: [.waw, .bo1, .iw5, .iw4]),
         Patch(key: "CURSOR_FIX", title: "Smooth frame rate with fast mice (macOS 26+)",
               info: "On macOS 26 and later, hiding the cursor makes every frame wait on mouse movement, so a 1000 Hz mouse lowered the frame rate. Black Ops II's invisible-cursor fix is applied to this game too. No effect on macOS 15.",
-              games: [.waw, .bo1, .iw5, .iw4, .ownFiles, .boiii]),
+              games: [.waw, .bo1, .iw5, .iw4, .horizonmw, .iw8mod, .ownFiles, .boiii]),
         Patch(key: "IW6_TUNE", title: "Apple GPU tuning (Ghosts)",
               info: "Ghosts never loads NVIDIA's HBAO+, TXAA and APEX libraries (NVIDIA-only), and starts once with tessellation and motion blur off, the heaviest work for Apple GPUs. The game's options can turn them back on.",
+              games: [.ownFiles]),
+        Patch(key: "H1_DXMT_FIX", title: "Modern Warfare Remastered DXMT fix",
+              info: "Modern Warfare Remastered creates depth-only tessellation pipelines that abort stock DXMT. Siliconium's unified DXMT carries the tessellation translator fix, and this switch adds the mesh-pipeline Direct3D 11 DLL fix for h1_sp64_ship.exe.",
+              games: [.ownFiles]),
+        Patch(key: "H2_DXMT_FIX", title: "MW2 Remastered DXMT fix",
+              info: "Modern Warfare 2 Remastered creates depth-only tessellation pipelines that abort stock DXMT. This switch applies Siliconium's mesh-pipeline Direct3D 11 DLL fix to h2-mod.exe.",
+              games: [.ownFiles]),
+        Patch(key: "H2_TLS_FIX", title: "MW2 Remastered H2-Mod TLS fix",
+              info: "Under Rosetta 2, H2-Mod's background startup thread can detach while MW2CR.exe is still unpacking and re-enter its Arxan TLS callback, crashing at 0x180264B30. Siliconium loads a small dwmapi shim for h2-mod.exe alone to guard the TLS callback until unpacking completes.",
               games: [.ownFiles]),
         // Black Ops III (Windows)
         Patch(key: "BOIII_GRAPHICS", title: "Full-detail first start",
@@ -656,10 +728,270 @@ extension Patch {
         Patch(key: "IW7MOD_FRAME_PACING", title: "Frame pacing",
               info: "DXMT spaces frames evenly at the frame-rate cap (your display's refresh rate by default).",
               games: [.iw7mod]),
+        // Horizon MW (Modern Warfare Remastered Multiplayer)
+        Patch(key: "HMW_DXMT_FIX", title: "Modern Warfare Remastered DXMT fixes",
+              info: "Modern Warfare Remastered creates depth-only tessellation pipelines that abort stock DXMT. Siliconium's unified DXMT already carries the tessellation translator fix, and this switch adds the mesh-pipeline Direct3D 11 DLL fix for Horizon MW.",
+              games: [.horizonmw]),
+        Patch(key: "HMW_SCREEN", title: "Fit the display",
+              info: "Runs Horizon MW in borderless fullscreen (clean Cmd+Tab, screenshots and screen recording) on your primary monitor at your display's refresh rate, preserving the resolution you choose in-game (players2/config_mp.cfg). Off: the game keeps what it saved.",
+              games: [.horizonmw]),
+        Patch(key: "HMW_DISPLAY_MODE", title: "Native display mode in fullscreen",
+              info: "While Horizon MW runs, the display uses a 1x mode of your desktop's size at its best refresh rate (a scaled HiDPI desktop is otherwise slower and capped lower); your desktop's mode comes back when the game ends.",
+              games: [.horizonmw]),
+        Patch(key: "HMW_ASYNC", title: "Background shader compilation",
+              info: "New shaders are compiled in the background instead of stopping the frame (fewer hitches the first time an effect or map loads).",
+              games: [.horizonmw]),
+        Patch(key: "HMW_FRAME_PACING", title: "Frame pacing",
+              info: "DXMT spaces frames evenly at the frame-rate cap (your display's refresh rate by default).",
+              games: [.horizonmw]),
+        // IW8-Mod (Modern Warfare 2019 Warzone)
+        Patch(key: "IW8MOD_FEX", title: "Fast startup via FEX + Mullion (IW8-Mod only)",
+              info: "Runs Modern Warfare (2019) in its own strictly isolated FEX + Mullion DirectX 12 runtime (MetalSharp-Wine 14.0 plus Siliconium's FEX, Mullion, and wsd performance patches, downloaded on demand into cache/iw8-fex-engine with SHA-256 verification) along with Siliconium's Neptune GetCachedBlob shim. Cuts Arxan startup from ~10 min to ~1 min and caches translated code and shaders across launches without affecting any other game. Turn off to fall back to Rosetta 2 + Apple D3DMetal.",
+              games: [.iw8mod]),
+        Patch(key: "IW8MOD_RETINA_SCALE", title: "1x logical resolution on Retina displays (FEX)",
+              info: "Passes --render-percent 50 to wsd on 2x Retina displays so the game sees your desktop's 1x resolution (e.g. 1920x1080 on a 4K screen) with crisp 100% Render Resolution instead of 4x Retina pixels. Greatly improves FPS and cuts swapchain VRAM by 4x.",
+              games: [.iw8mod]),
+        Patch(key: "IW8MOD_PERF_TUNE", title: "Apple Silicon performance & VRAM tuning (FEX)",
+              info: "Adapts automatically to your Mac's RAM (8 GB to 192 GB), GPU core count, P-cores, and display resolution: enables Mullion Metal 4 parallel encoding (scaled to P-cores), hardware lossy FP16/FP32 textures (M2+), disabled timestamp pass splits, unified-memory VRAM budgeting (prevents swap thrashing on 8–18 GB Macs), and a hardware-matched initial graphics preset while preserving later in-game tweaks.",
+              games: [.iw8mod]),
+        Patch(key: "IW8MOD_BORDERLESS", title: "Borderless fullscreen & Game Mode (FEX)",
+              info: "Uses Modern Warfare's exact Fullscreen borderless window mode so macOS enables Game Mode, low-latency Direct scanout, and clean window switching.",
+              games: [.iw8mod]),
+        Patch(key: "IW8MOD_HIDE_CONSOLE", title: "Auto-hide IW8-Mod console for Dock restore (FEX)",
+              info: "Automatically hides the secondary iw8-mod console window once Modern Warfare's 3D window opens so macOS Direct scanout works and clicking IW8-Mod in the Dock always restores a minimized game window.",
+              games: [.iw8mod]),
+        Patch(key: "IW8MOD_NOP_FIX", title: "Rosetta 2 HINT_NOP & D3DMetal timing fix (fallback)",
+              info: "Used when FEX mode is turned off. Installs lightweight dwmapi/hid VEH shims inside prefix-iw8 (without modifying game files) that advance past Rosetta 2 HINT_NOP faults (0xC000001D) and guard against integer divide-by-zero (0xC0000094) when Apple D3DMetal returns 0 for GetTimestampFrequency().",
+              games: [.iw8mod]),
+        Patch(key: "IW8MOD_D3DMETAL", title: "DirectX 12 via Apple D3DMetal (fallback)",
+              info: "Used when FEX mode is turned off. Overlays CrossOver's Apple D3DMetal libraries (d3d12.dll, dxgi.dll, D3DMetal.framework) into IW8-Mod's Rosetta engine clone so DX12 translates to Metal.",
+              games: [.iw8mod]),
+        Patch(key: "IW8MOD_AVX", title: "Advertise AVX to Rosetta 2 (fallback)",
+              info: "Used when FEX mode is turned off. Sets ROSETTA_ADVERTISE_AVX=1 so ModernWarfare.exe and IW8-Mod's version.dll can execute AVX/AVX2 instructions on Apple silicon.",
+              games: [.iw8mod]),
+        Patch(key: "IW8MOD_DISPLAY_MODE", title: "Native display mode in fullscreen (fallback)",
+              info: "Used when FEX mode is turned off. Holds a 1x display mode of your desktop's size at its best refresh rate while Modern Warfare runs on Rosetta 2; your desktop's mode comes back when the game ends.",
+              games: [.iw8mod]),
         Patch(key: "BOIII_SAFE_LUA", title: "Ask before unsafe Lua",
               info: "Some Workshop mods and modded servers use \"unsafe\" Lua functions: reading and writing files, running system commands, loading DLLs. boiii asks first (\"Unsafe Lua Function Called\"). If a mod needs them and the question gets in its way, turn this off: boiii then starts with -unsafe-lua and lets them run without asking. The risk: any mod from any server can then use them, and under Wine that reaches your whole Mac (drive Z:). Only turn it off if you trust the servers and mods you play.",
               games: [.boiii]),
     ]
 
     static func `for`(_ game: Game) -> [Patch] { all.filter { $0.games.contains(game) } }
+}
+
+// MARK: - Per-Game Steam / Offline Settings
+
+/// Target for the per-title settings overlay in Steam Library and Offline ("Your Own Game Files").
+struct SteamSettingsTarget: Identifiable, Equatable {
+    let id: String          // cod1 | uo | cod2 | cod4 | waw | mw2 | bo1 | mw3 | bo2 | ghosts | aw | bo3 | iw | wwii | mwr | mw2r
+    let title: String
+    let isOffline: Bool
+    let folderPath: String?
+}
+
+/// A per-game fix toggle for a Steam Library or Offline title.
+/// `key` is written to settings.conf (either a title-native switch such as
+/// `COD1_GLDIRECT` or a per-title override such as `STEAM_COD1_D3D9_MTLD3D`).
+/// When `fallbackKey` is non-nil and `key` is unset, the toggle inherits the
+/// global value of `fallbackKey` (or `defaultOn` when both are unset).
+struct SteamTitlePatch: Identifiable {
+    let key: String
+    var fallbackKey: String? = nil
+    var offValue = "0"
+    var onValue = "1"
+    var defaultOn = true
+    let title: String
+    let info: String
+    var id: String { key }
+
+    static func forTitle(_ titleId: String, isOffline: Bool = false) -> [SteamTitlePatch] {
+        let pfx = "STEAM_\(titleId.uppercased())_"
+        func override(_ globalKey: String, title: String, info: String, offValue: String = "0", onValue: String = "1", defaultOn: Bool = true) -> SteamTitlePatch {
+            SteamTitlePatch(key: "\(pfx)\(globalKey)", fallbackKey: globalKey,
+                            offValue: offValue, onValue: onValue, defaultOn: defaultOn,
+                            title: title, info: info)
+        }
+
+        let mtld3d = override("D3D9_MTLD3D", title: "Direct Metal renderer (mtld3d)",
+            info: "Translates Direct3D 9 straight to Apple Metal instead of Vulkan/MoltenVK (macOS 15+). Uses less memory, loads shaders faster, keeps HiDPI sharp on scaled displays, and reduces GPU frame times. Turn off to fall back to DXVK + MoltenVK.")
+        let x87 = override("X87", title: "x87 acceleration",
+            info: "Runs old 32-bit x87 floating-point maths as native ARM code via x87sidecar instead of Rosetta's slower emulation.")
+        let screen = override("STEAM_SCREEN", title: "Fullscreen at display resolution",
+            info: "Starts fullscreen at your display's size and refresh rate every launch. Turn off to keep a windowed mode chosen in the game's options.")
+        let displayMode = override("DISPLAY_MODE", title: "Smart display mode in fullscreen",
+            info: "Keeps your sharp HiDPI desktop on mtld3d and Black Ops II; switches scaled displays to 1x for heavy D3D11 titles and DXVK fallback so macOS does not composite at 5K.")
+        let hideCmdTab = override("HIDE_ON_CMDTAB", title: "Hide fullscreen game on Cmd+Tab",
+            info: "Automatically hides fullscreen games when you switch to another app so your desktop stays clean. Turn off if you want to capture the game window in Discord or OBS.")
+        let skipIntro = override("SKIP_INTRO", title: "Skip intro movies",
+            info: "Goes straight to the menu instead of playing publisher and studio intro videos at startup.")
+        let cursorFix = override("CURSOR_FIX", title: "Transparent cursor fix",
+            info: "Hides Wine's re-centered Mac cursor while the game draws its own pointer, and prevents mouse-movement frame drops on macOS 26+.")
+        let controllerMap = override("CONTROLLER_MAP", title: "Controller to keyboard/mouse mapping",
+            info: "Maps an Xbox or PlayStation controller to keyboard and mouse automatically for older PC Call of Duty titles without native gamepad support. Ignored when IW-Pad or IW3SP-MOD is active.")
+        let consoleAim = override("CONSOLE_AIM", title: "Console controller aim",
+            info: "Applies console-style stick turn acceleration, turn rates and aim assist for native controller support. Mouse aim is unaffected.")
+        let rumbleFix = override("RUMBLE_FIX", title: "Controller vibration without input delay",
+            info: "Sends controller rumble from a background thread so vibration never stalls stick or button input.")
+        let asyncShaders = override("STEAM_ASYNC", title: "Background shader compilation",
+            info: "Compiles new shaders on background threads instead of freezing the frame that first uses them.")
+        let shaderCache = override("STEAM_SHADER_CACHE", title: "Persistent shader caches",
+            info: "Keeps compiled shaders on disk between launches so previously played maps load and run smoothly.")
+        let dsoundSSE = override("DSOUND_SSE", title: "Fast SSE2 DirectSound mixer",
+            info: "Uses Siliconium's SIMD-accelerated 32-bit DirectSound mixer for lower Rosetta CPU usage and dropout-free audio.")
+
+        switch titleId {
+        case "cod1", "uo":
+            let gldKey = titleId == "cod1" ? "COD1_GLDIRECT" : "UO_GLDIRECT"
+            return [
+                SteamTitlePatch(key: gldKey, title: "GLDirect Metal/D3D9 renderer",
+                    info: "Routes Call of Duty's OpenGL renderer through Siliconium's patched GLDirect 5 (Direct3D 9 → Metal/DXVK) with 16x anisotropic filtering, fixed 24-bit menu/lightmap textures and the widescreen intro-movie fix, instead of slow Apple OpenGL."),
+                mtld3d, x87, screen, displayMode, hideCmdTab, skipIntro, cursorFix, controllerMap,
+                asyncShaders, shaderCache, dsoundSSE
+            ]
+        case "cod2":
+            return [mtld3d, x87, screen, displayMode, hideCmdTab, skipIntro, cursorFix, controllerMap, asyncShaders, shaderCache, dsoundSSE]
+        case "cod4":
+            return [mtld3d, x87, screen, displayMode, hideCmdTab, skipIntro, cursorFix, controllerMap, rumbleFix, asyncShaders, shaderCache, dsoundSSE]
+        case "waw":
+            return [
+                mtld3d, x87,
+                SteamTitlePatch(key: "WAW_XAUDIO", title: "Original music & sound fix (XAudio2 2.0)",
+                    info: "Uses native XAudio2 2.0 from the DirectX redistributable so round music, power-ups and the Mystery Box are not silent."),
+                SteamTitlePatch(key: "WAW_PIPELINES", title: "Shipped shader pipeline cache (DXVK)",
+                    info: "Merges Siliconium's pre-collected World at War pipeline list when running on DXVK fallback."),
+                screen, displayMode, hideCmdTab, skipIntro, consoleAim, rumbleFix, cursorFix, asyncShaders, shaderCache
+            ]
+        case "mw2", "mw3":
+            var list: [SteamTitlePatch] = []
+            if isOffline {
+                list.append(mtld3d)
+                list.append(x87)
+            }
+            list.append(contentsOf: [screen, displayMode, hideCmdTab, skipIntro, cursorFix, controllerMap, rumbleFix, asyncShaders, shaderCache])
+            return list
+        case "bo1":
+            return [
+                mtld3d, x87,
+                SteamTitlePatch(key: "BO1_XAUDIO", title: "Gunfire sound fix (XAudio2 2.7)",
+                    info: "Uses native XAudio2 2.7 from the DirectX redistributable so gunfire sounds play properly."),
+                SteamTitlePatch(key: "BO1_VIDMEM", title: "Full video memory (4 GB)",
+                    info: "Reports 4 GB of video memory to DirectDraw instead of Wine's 128 MB so textures stay full resolution."),
+                SteamTitlePatch(key: "BO1_WARM", title: "Compile shaders while map loads (DXVK)",
+                    info: "Runs Black Ops' shader warming pass during map loading when using DXVK fallback."),
+                SteamTitlePatch(key: "BO1_MP_FAST_LOAD", title: "Faster Multiplayer map loading (DXVK)",
+                    info: "Compiles Multiplayer shaders in parallel during loading when using DXVK fallback."),
+                SteamTitlePatch(key: "BO1_SKIP_INTRO", offValue: "1", onValue: "0", title: "Play the intro movie",
+                    info: "Plays Black Ops' startup intro movie. Turn off to skip straight to the menu."),
+                screen, displayMode, hideCmdTab, consoleAim, rumbleFix, cursorFix, asyncShaders, shaderCache
+            ]
+        case "bo2":
+            return [
+                x87,
+                SteamTitlePatch(key: "BO2_HW_PROFILE", title: "Safe hardware profile",
+                    info: "Starts Black Ops II with an Apple GPU-safe hardware profile (avoids unsupported 8x MSAA)."),
+                SteamTitlePatch(key: "BO2_XAUDIO", title: "Gunfire sound fix (Zombies & MP)",
+                    info: "Uses native XAudio2 2.7 so gunfire and weapon sounds play reliably on every Mac."),
+                SteamTitlePatch(key: "BO2_SHARED_CACHE", title: "Share DXMT shader cache with Plutonium",
+                    info: "Reuses compiled DXMT shaders between Steam's Black Ops II and Plutonium so maps do not start cold."),
+                SteamTitlePatch(key: "BO2_ASYNC", title: "Background shader compilation (DXMT)",
+                    info: "DXMT compiles new Metal pipelines on background threads instead of hitching."),
+                SteamTitlePatch(key: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
+                    info: "DXMT paces frames evenly at your frame-rate cap."),
+                screen, displayMode, hideCmdTab, rumbleFix
+            ]
+        case "ghosts":
+            return [
+                SteamTitlePatch(key: "IW6_TUNE", title: "Apple GPU tuning",
+                    info: "Disables NVIDIA-only HBAO+/TXAA/APEX libraries plus SSAO and tessellation (which page-fault Apple GPUs under DXMT), and starts with motion blur off."),
+                SteamTitlePatch(key: "IW6_GPU_ID", title: "AMD GPU ID compatibility",
+                    info: "Reports a standard AMD GPU device ID to Ghosts so it enables full graphics presets cleanly."),
+                SteamTitlePatch(key: "IW6_ASYNC", fallbackKey: "BO2_ASYNC", title: "Background shader compilation (DXMT)",
+                    info: "DXMT compiles new Metal pipelines on background threads."),
+                SteamTitlePatch(key: "IW6_FRAME_PACING", fallbackKey: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
+                    info: "DXMT paces frames evenly at your frame-rate cap."),
+                hideCmdTab, rumbleFix
+            ]
+        case "aw":
+            return [
+                SteamTitlePatch(key: "AW_DXMT_FIX", title: "Tessellation & mesh-pipeline DXMT fix",
+                    info: "Loads Siliconium's patched D3D11 DLL for depth-only tessellation pipelines so Advanced Warfare does not abort after the opening cutscene."),
+                SteamTitlePatch(key: "AW_NETSTATE", title: "Cached network state fix (MP/Zombies)",
+                    info: "Caches Wine's InternetGetConnectedState calls instead of enumerating all Mac network adapters every frame."),
+                SteamTitlePatch(key: "AW_ASYNC", fallbackKey: "BO2_ASYNC", title: "Background shader compilation (DXMT)",
+                    info: "DXMT compiles new Metal pipelines on background threads."),
+                SteamTitlePatch(key: "AW_FRAME_PACING", fallbackKey: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
+                    info: "DXMT paces frames evenly at your frame-rate cap."),
+                displayMode, hideCmdTab, rumbleFix
+            ]
+        case "bo3":
+            return [
+                SteamTitlePatch(key: "BO2_ASYNC", title: "Background shader compilation (DXMT)",
+                    info: "DXMT compiles new Metal pipelines on background threads."),
+                SteamTitlePatch(key: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
+                    info: "DXMT paces frames evenly at your frame-rate cap."),
+                screen, displayMode, hideCmdTab, cursorFix, rumbleFix
+            ]
+        case "iw":
+            return [
+                SteamTitlePatch(key: "IW7_DXMT_FIX", title: "Tessellation & mesh-pipeline DXMT fix",
+                    info: "Loads Siliconium's patched D3D11 DLL for depth-only tessellation pipelines so Infinite Warfare does not crash after the brightness screen."),
+                SteamTitlePatch(key: "IW7_SCREEN", title: "Fit display resolution & refresh rate",
+                    info: "Writes your display's size and held refresh rate into players2/config_mp.cfg on launch."),
+                SteamTitlePatch(key: "IW7_ASYNC", title: "Background shader compilation (DXMT)",
+                    info: "DXMT compiles new Metal pipelines on background threads."),
+                SteamTitlePatch(key: "IW7_FRAME_PACING", title: "Frame pacing (DXMT)",
+                    info: "DXMT paces frames evenly at your frame-rate cap."),
+                displayMode, hideCmdTab, cursorFix, rumbleFix
+            ]
+        case "wwii":
+            return [
+                SteamTitlePatch(key: "WW2_NETSTATE", title: "Cached network state fix (MP/Zombies)",
+                    info: "Caches InternetGetConnectedState calls every second instead of stalling ~10 ms every frame online."),
+                SteamTitlePatch(key: "WW2_SCREEN", fallbackKey: "STEAM_SCREEN", title: "Fit display resolution",
+                    info: "Passes your desktop resolution at startup so WWII Multiplayer/Zombies does not reset to 1280×720."),
+                SteamTitlePatch(key: "WW2_ASYNC", fallbackKey: "BO2_ASYNC", title: "Background shader compilation (DXMT)",
+                    info: "DXMT compiles new Metal pipelines on background threads."),
+                SteamTitlePatch(key: "WW2_FRAME_PACING", fallbackKey: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
+                    info: "DXMT paces frames evenly at your frame-rate cap."),
+                displayMode, hideCmdTab, cursorFix, rumbleFix
+            ]
+        case "mwr":
+            return [
+                SteamTitlePatch(key: "H1_DXMT_FIX", title: "Tessellation & mesh-pipeline DXMT fix",
+                    info: "Loads Siliconium's patched D3D11 DLL for Modern Warfare Remastered's depth-only tessellation pipelines."),
+                SteamTitlePatch(key: "H1_ASYNC", fallbackKey: "BO2_ASYNC", title: "Background shader compilation (DXMT)",
+                    info: "DXMT compiles new Metal pipelines on background threads."),
+                SteamTitlePatch(key: "H1_FRAME_PACING", fallbackKey: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
+                    info: "DXMT paces frames evenly at your frame-rate cap."),
+                screen, displayMode, hideCmdTab, cursorFix, rumbleFix
+            ]
+        case "bo4":
+            return [
+                SteamTitlePatch(key: "BO4_GRAPHICS", title: "Apple Silicon graphics preset",
+                    info: "Applies Siliconium's verified Black Ops 4 first-start config (threaded_rendering=0, balanced VRAM/render scale, shadows and lighting tuned for Apple GPUs)."),
+                SteamTitlePatch(key: "BO4_SCREEN", title: "Fullscreen at display resolution",
+                    info: "Sets fullscreen mode, resolution, refresh rate and frame cap on launch."),
+                SteamTitlePatch(key: "BO4_ASYNC", fallbackKey: "BO2_ASYNC", title: "Background shader compilation (DXMT)",
+                    info: "DXMT compiles new Metal pipelines on background threads."),
+                SteamTitlePatch(key: "BO4_FRAME_PACING", fallbackKey: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
+                    info: "DXMT paces frames evenly at your frame-rate cap."),
+                displayMode, hideCmdTab, skipIntro, cursorFix, rumbleFix
+            ]
+        case "mw2r":
+            return [
+                SteamTitlePatch(key: "H2_DXMT_FIX", title: "Tessellation & mesh-pipeline DXMT fix",
+                    info: "Loads Siliconium's patched D3D11 DLL for MW2 Campaign Remastered's tessellation pipelines."),
+                SteamTitlePatch(key: "H2_TLS_FIX", title: "H2-Mod Rosetta 2 TLS startup fix",
+                    info: "Guards MW2CR.exe's Arxan TLS callback during unpacking under Rosetta 2 to prevent startup crashes at 0x180264B30."),
+                SteamTitlePatch(key: "H2_ASYNC", fallbackKey: "BO2_ASYNC", title: "Background shader compilation (DXMT)",
+                    info: "DXMT compiles new Metal pipelines on background threads."),
+                SteamTitlePatch(key: "H2_FRAME_PACING", fallbackKey: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
+                    info: "DXMT paces frames evenly at your frame-rate cap."),
+                screen, displayMode, hideCmdTab, cursorFix, rumbleFix
+            ]
+        default:
+            return [screen, displayMode, hideCmdTab, cursorFix, rumbleFix]
+        }
+    }
 }

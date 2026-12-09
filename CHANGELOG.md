@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.5.0 - MWR (Horizon MW), MW2 Remastered, MW 2019 (IW8-Mod), App Shortcuts & More
+
+**New**
+- **Modern Warfare Remastered (2016) & Horizon MW:** added to Steam Library (Campaign and Multiplayer), Offline (Your Own Game Files), and a dedicated **Horizon MW** tab. Includes the built-in HMW Launcher 2.x updater, automatic Steam detection with zero-space APFS copies (Steam files stay untouched), borderless fullscreen, and Siliconium's DXMT tessellation fixes.
+- **Modern Warfare 2 Campaign Remastered (2020):** added to **Battle.net** (with optional **H2-Mod** fix for offline play without Battle.net) and **Offline -> Your Own Game Files** (via H2-Mod without touching your game folder). Includes Siliconium's Rosetta 2 Arxan TLS startup fix (`h2-dwmapi.dll`), Apple silicon VRAM/GPU tuning, and DXMT indirect tessellation fixes (`dxmt-ts-indirect-v0.80.patch`) for missing terrain patches and Metal memory errors.
+- **Modern Warfare (2019) via IW8-Mod (Warzone with bots):** new dedicated **IW8-Mod** tab using an isolated FEX + Mullion DX12 runtime (MetalSharp-Wine 14.0 plus Siliconium's FEX, Mullion, and wsd performance/input patches downloaded on demand with SHA-256 verification). Includes automatic VRAM/graphics tuning for your Mac, Retina resolution scaling, persistent shader and FEX code caches, direct HID mouse input with lossless 250 Hz coalescing, and a Rosetta 2 + D3DMetal fallback. Tested with MW (2019) v1.44 and Nebula's IW8-Mod (builds v1.50+/v1.67 include Ricochet's kernel driver and cannot run on macOS/Wine). Setup info is available on our [Discord](https://discord.gg/4hpEXFqvNR).
+- **macOS App Shortcuts, Launch Links & Dock Quick Play:** create standalone `.app` shortcuts with custom icons for your Dock, Spotlight, or Launchpad from any game menu, copy `siliconium://play/...` links for Apple Shortcuts or CLI (`--play`), or right-click Siliconium in the Dock to launch any installed game directly with a minimal floating HUD.
+- **Per-game settings for Steam, Battle.net & Offline:** every title row now has its own settings button to override the frame-rate cap (including 125 FPS for CoD 1, UO, and CoD 2) and toggle patches individually without changing your global defaults.
+- **COD1Plus (1.6X) for Call of Duty (2003):** added to the Fixes menu for Call of Duty Multiplayer (Steam and Offline folders with `CoDMP.exe`). Auto-updates from GitHub and runs in an APFS clone so your original files and Campaign stay untouched.
+- **MW2 Enhanced (and MW2 Enhanced + IW-Pad) for Modern Warfare 2 (2009):** added to Steam MW2's Fixes menu for 2-player online and split-screen campaign co-op, developer console, weapon FOV, and raw mouse input, with optional IW-Pad controller support combined. Auto-updates with SHA-256 verification and cleans up on exit.
+
+**Fixed & Improved**
+- **Black Ops III (BOIII / Ezz) custom maps & Workshop not showing (#6):** fixed the Steam drive mapping (`winpath.sh`) so BOIII can resolve `steamapps/workshop/content/311210` while keeping BO2's short-path fix intact, and automatically migrates existing setups from 1.4.2-1.4.5.
+- **Call of Duty (2003) & United Offensive graphics and brightness:** GLDirect now applies in-game gamma in a GPU shader pass instead of changing macOS display gamma (no more washed-out desktop or other apps), fixes black 24-bit menu/lightmap textures under `mtld3d`, enables 16x anisotropic filtering, and prevents first-run auto-detect from lowering texture quality.
+- **Automatic Steam CD key registration:** CoD 1, United Offensive, and CoD 2 now automatically register your Steam CD key into the prefix on first launch if it is missing.
+- **Partial Steam installs:** multi-part games like MWR can now be played as soon as one part is installed (for example, Multiplayer only for Horizon MW).
+- **IW-Pad 64-bit reliability:** checks the executable build before injecting and no longer wraps 64-bit Steam MW2/MW3 with `x87sidecar`.
+
 ## 1.4.5: Bot Warfare for CoD4X & IW4X
 
 **New**
@@ -45,7 +63,7 @@
 - **User privacy in logs**: automatically redacts the user's macOS home directory and username (both Unix `/Users/<name>` and Wine `Z:\Users\<name>` paths) before displaying or copying logs, and removes full paths from engine install messages.
 
 **Fixed**
-- **macOS home folders ending in a dot or space (e.g. `/Users/name.`)**: Wine strips trailing dots and spaces from path components, which broke every prefix, Steam, and Plutonium launch with `could not load kernel32.dll, status c0000135`. Siliconium now automatically detects this and uses a private `0700` Wine-safe data directory outside the user's home folder, migrating any already-downloaded engine automatically.
+- **macOS home folders ending in a dot or space (e.g. `/Users/<name>.`)**: Wine strips trailing dots and spaces from path components, which broke every prefix, Steam, and Plutonium launch with `could not load kernel32.dll, status c0000135`. Siliconium now automatically detects this and uses a private `0700` Wine-safe data directory outside the user's home folder, migrating any already-downloaded engine automatically.
 
 ## 1.4.0 — Native Metal D3D9, SIMD Audio & Lighter App
 

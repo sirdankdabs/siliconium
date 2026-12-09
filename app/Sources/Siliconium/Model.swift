@@ -25,6 +25,10 @@ struct StatusSnapshot: Equatable, Sendable {
     var folders: [Game: URL] = [:]
     var folderProblems: [Game: String] = [:]
     var boiiiInstalled = false
+    var hmwInstalled = false
+    var iw8HasD3DMetal = false
+    var iw8HasBrynhildr = false
+    var iw8BatName: String? = nil
     var ownFolders: [String: URL] = [:]
 
     /// Instant lightweight seed for Frame 1 (no recursive directory scans).
@@ -65,16 +69,36 @@ struct StatusSnapshot: Equatable, Sendable {
         if let d = NSDictionary(contentsOf: plist) {
             snap.crossOverVersion = d["CFBundleShortVersionString"] as? String
         }
+        let gptkCandidates = [
+            "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk/external/libd3dshared.dylib",
+            FileManager.default.homeDirectoryForCurrentUser.path + "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk/external/libd3dshared.dylib",
+        ]
+        snap.iw8HasD3DMetal = gptkCandidates.contains { fm.fileExists(atPath: $0) }
         for game in Game.allCases {
             guard let key = game.folderKey, let path = settings[key], !path.isEmpty else { continue }
             let url = URL(fileURLWithPath: path)
-            let marker = game == .iw7mod ? "iw7_ship.exe" : "zone"
+            let marker = game == .iw7mod ? "iw7_ship.exe" : game == .horizonmw ? "h1_mp64_ship.exe" : game == .iw8mod ? "ModernWarfare.exe" : "zone"
             if fm.fileExists(atPath: url.appendingPathComponent(marker).path) {
                 snap.folders[game] = url
             }
         }
         if let f = snap.folders[.boiii] {
             snap.boiiiInstalled = fm.fileExists(atPath: f.appendingPathComponent("boiii.exe").path)
+        }
+        if let f = snap.folders[.horizonmw] {
+            snap.hmwInstalled = fm.fileExists(atPath: f.appendingPathComponent("hmw-mod.exe").path)
+        }
+        if let f = snap.folders[.iw8mod] {
+            let items = (try? fm.contentsOfDirectory(atPath: f.path)) ?? []
+            snap.iw8HasBrynhildr = items.contains { $0.lowercased() == "brynhildr.sys" }
+            if let bat = items.first(where: { $0.lowercased() == "_startgame.bat" }) ?? items.first(where: { $0.lowercased().hasSuffix(".bat") }) {
+                snap.iw8BatName = bat
+                if !snap.iw8HasBrynhildr,
+                   let txt = try? String(contentsOf: f.appendingPathComponent(bat), encoding: .utf8),
+                   txt.lowercased().contains("brynhildr") {
+                    snap.iw8HasBrynhildr = true
+                }
+            }
         }
         for title in OwnGameTitle.catalog {
             let path = [title.folderKey, title.legacyFolderKey]
@@ -135,12 +159,29 @@ final class AppState: ObservableObject {
     @Published var zd: [String: String] = [:]    // zombies-declassified.sh status: installed, latest
     @Published var bw: [Game: [String: String]] = [:] // bot-warfare.sh status per game (.cod4x, .iw4)
     @Published var settingsGame: Game?           // the settings panel shown over the window
+    @Published var steamSettingsTarget: SteamSettingsTarget?  // per-game settings panel for Steam / Offline titles
     @Published var x87Latest: String?
     @Published var refreshToken = 0           // bumped to re-read statuses
+    @Published var toast: String?             // brief confirmation banner (copied link, created shortcut)
     /// The Bluetooth/Input Monitoring explanation was shown in this run.
     var didOfferBluetoothAccess = false
     var didRequestBluetoothAccess = false
     var didRelaunchForBluetooth = false
+    /// Direct launch via `siliconium://` URL or `--play` CLI arguments.
+    let appLaunchDate = Date()
+    var userSawMainWindow = false
+    var openMainWindowAction: (() -> Void)?
+    private(set) var isDirectLaunchSession = false
+
+    var isWithinColdStartupWindow: Bool {
+        !userSawMainWindow && Date().timeIntervalSince(appLaunchDate) < 5.0
+    }
+    private var directLaunchAutoClose = false
+    private var pendingExternalCommand: LaunchCommand?
+    private var lastExternalURL: (url: URL, at: Date)?
+    private var directLaunchHUD: NSPanel?
+    private var directLaunchHUDModel: DirectLaunchHUDModel?
+    private var toastTask: Task<Void, Never>?
 
     private var checkedForAppUpdateOnLaunch = false
     private var checkingForAppUpdate = false
@@ -185,11 +226,13 @@ final class AppState: ObservableObject {
     /// when the last-played game used `prefix-steam`, otherwise `prefix`).
     func prewarmWine(delay: Duration = .zero) {
         let lastGame = settings["LAST_GAME"] ?? ""
-        let useSteamPrefix = (lastGame == "ownFiles" || lastGame == "cod4x" || lastGame == "iw7mod") && snapshot.steamPrefixReady
+        let useSteamPrefix = (lastGame == "ownFiles" || lastGame == "cod4x" || lastGame == "iw7mod" || lastGame == "horizonmw") && snapshot.steamPrefixReady
         guard engineInstalled, (useSteamPrefix ? snapshot.steamPrefixReady : prefixReady) else { return }
         Task.detached(priority: .utility) {
             if delay > .zero { try? await Task.sleep(for: delay) }
-            let busy = await MainActor.run { AppState.shared.running != nil || AppState.shared.progress != nil }
+            let busy = await MainActor.run {
+                AppState.shared.running != nil || AppState.shared.progress != nil || AppState.shared.isDirectLaunchSession
+            }
             guard !busy, !Self.engineRunning else { return }
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -306,6 +349,18 @@ final class AppState: ObservableObject {
             }
             return nil
         }
+        if game == .horizonmw {
+            guard has("h1_mp64_ship.exe"), (has("main") || has("zone")) else {
+                return "That is not a Windows Modern Warfare Remastered Multiplayer folder: choose the one with h1_mp64_ship.exe."
+            }
+            return nil
+        }
+        if game == .iw8mod {
+            guard has("ModernWarfare.exe") else {
+                return "That is not a Windows Modern Warfare (2019) folder: choose the one with ModernWarfare.exe."
+            }
+            return nil
+        }
         let zone = url.appendingPathComponent("zone")
         guard fm.fileExists(atPath: zone.path) else {
             return "That folder has no zone folder: choose the \(game.title) game folder."
@@ -356,7 +411,7 @@ final class AppState: ObservableObject {
             guard has("iw3mp.exe"), has("main"), has("zone") else {
                 return "That is not a Windows Call of Duty 4 folder: choose the one with iw3mp.exe, main/ and zone/."
             }
-        case .plutonium, .iw7mod, .ownFiles, .bo3, .steam, .battlenet, .alterware:
+        case .plutonium, .iw7mod, .horizonmw, .iw8mod, .ownFiles, .bo3, .steam, .battlenet, .alterware:
             return nil
         }
         return nil
@@ -421,6 +476,8 @@ final class AppState: ObservableObject {
         case .boiii: "The Windows game's folder, with BlackOps3.exe and zone/ inside."
         case .cod4x: "Choose the Call of Duty 4 folder (Windows game files, with iw3mp.exe, main/ and zone/). Siliconium installs CoD4X, which then keeps itself up to date. Steam's own download is never changed: CoD4X plays from its own copy of it."
         case .iw7mod: "Choose the Infinite Warfare folder (Windows game files, with iw7_ship.exe, common.ff and main/). Siliconium installs IW7-Mod, which then keeps itself up to date. A Steam download is found by itself and never changed: IW7-Mod plays from its own copy of it."
+        case .horizonmw: "Choose your Modern Warfare Remastered Multiplayer folder (Windows game files, with h1_mp64_ship.exe; if Horizon MW is already installed with hmw-mod.exe it launches right away, otherwise open HMW Launcher from this tab to install or verify it)."
+        case .iw8mod: "Choose your Modern Warfare (2019) folder containing ModernWarfare.exe and IW8-Mod (_StartGame.bat / version.dll). Tested with v1.44 and Nebula's IW8-Mod (setup info is on our Discord)."
         default: ""
         }
     }
@@ -440,6 +497,10 @@ final class AppState: ObservableObject {
     var bo3Installed: Bool { !(bo3["installed"] ?? "").isEmpty }
     var bo3Version: String? { bo3Installed ? bo3["installed"] : nil }
     var boiiiInstalled: Bool { snapshot.boiiiInstalled }
+    var hmwInstalled: Bool { snapshot.hmwInstalled }
+    var iw8HasD3DMetal: Bool { snapshot.iw8HasD3DMetal }
+    var iw8HasBrynhildr: Bool { snapshot.iw8HasBrynhildr }
+    var iw8BatName: String? { snapshot.iw8BatName }
 
     /// Loads every map of a Direct3D 9 game once, offline, so its shaders are
     /// compiled before the first real visit (kit/prepare-shaders.sh).
@@ -540,27 +601,41 @@ final class AppState: ObservableObject {
     func downloadSteamGame(_ id: String) {
         runScript("steam.sh", ["download", id], title: nil) { [weak self] in self?.refreshSteamLibrary() }
     }
-    func playSteam(_ title: SteamTitle, _ mode: SteamTitle.Mode) {
+    func playSteam(_ title: SteamTitle, _ mode: SteamTitle.Mode, modOverride: String? = nil) {
         guard progress == nil, running == nil else { return }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { _ in
-                Task { @MainActor in self.playSteam(title, mode) }
+                Task { @MainActor in self.playSteam(title, mode, modOverride: modOverride) }
             }
             return
         }
         running = .steam
-        let modId = steamMod(title)?.id
+        var env: [String: String] = [:]
+        var effectiveModId: String?
+        if let modOverride {
+            env["STEAM_MOD_\(title.id.uppercased())"] = modOverride
+            effectiveModId = modOverride == "none" ? nil : modOverride
+        } else {
+            effectiveModId = steamMod(title)?.id
+        }
+        // COD1Plus is Multiplayer-only: if launching Campaign while COD1Plus is selected,
+        // override to none for this launch so Campaign shortcuts always work cleanly.
+        if title.id == "cod1" && mode.id == "sp" && effectiveModId == "cod1plus" {
+            env["STEAM_MOD_COD1"] = "none"
+            effectiveModId = nil
+        }
         let exe: String
-        switch (title.id, mode.id, modId) {
+        switch (title.id, mode.id, effectiveModId) {
         case ("iw", _, "iw7mod"): exe = "iw7-mod.exe"
         case ("cod4", "sp", "iw3spmod"): exe = "iw3sp_mod.exe"
         case ("bo2", "sp", "t6spmod"): exe = "T6SP-Mod.exe"
         default: exe = mode.exe
         }
-        runScript("launch.sh", ["steam", "\(title.id)-\(mode.id)"], title: "Loading…",
-                  gameWindow: .init(executable: exe, acceptsFullscreenWindows: title.id == "ghosts" || title.id == "aw" || title.id == "iw",
+        runScript("launch.sh", ["steam", "\(title.id)-\(mode.id)"], title: "Loading…", env: env,
+                  gameWindow: .init(executable: exe, acceptsFullscreenWindows: title.id == "ghosts" || title.id == "aw" || title.id == "iw" || title.id == "mwr",
                                     acceptsRaisedWindows: title.id == "cod1" || title.id == "uo" || title.id == "cod2" || title.id == "wwii")) { [weak self] in
             self?.running = nil
+            self?.finishDirectLaunchIfNeeded()
         }
     }
     func downloadAllSteamGames() {
@@ -578,6 +653,7 @@ final class AppState: ObservableObject {
         runScript("bo3-modtools.sh", ["start"], title: "Opening Mod Tools…",
                   gameWindow: .init(executable: "modlauncher.exe")) { [weak self] in
             self?.running = nil
+            self?.finishDirectLaunchIfNeeded()
         }
     }
     func showBO3ModToolsWork() {
@@ -601,14 +677,15 @@ final class AppState: ObservableObject {
         detectSteamFolder("10190", for: .iw4)
         detectSteamFolder("7940", for: .cod4x)
         detectSteamFolder("292730", for: .iw7mod)
+        detectSteamFolder("393100", for: .horizonmw)
     }
     /// Automatically links Your Own Game Files folders to IW4X (MW2), CoD4X
-    /// (CoD 4), and Plutonium (BO2 & 32-bit MW3) when those clients do not
-    /// already have a usable folder set.
+    /// (CoD 4), Horizon MW (MWR), and Plutonium (BO2 & 32-bit MW3) when those
+    /// clients do not already have a usable folder set.
     func detectOwnFoldersForClients() {
         let currentSettings = settings
         Task.detached(priority: .utility) {
-            let pairs: [(String, Game)] = [("mw2", .iw4), ("cod4", .cod4x), ("bo2", .bo2), ("mw3", .iw5)]
+            let pairs: [(String, Game)] = [("mw2", .iw4), ("cod4", .cod4x), ("bo2", .bo2), ("mw3", .iw5), ("mwr", .horizonmw)]
             var updates: [(String, String)] = []
             for (ownId, client) in pairs {
                 guard let title = OwnGameTitle.catalog.first(where: { $0.id == ownId }),
@@ -677,6 +754,42 @@ final class AppState: ObservableObject {
         goTo = game.usesPlutonium ? .plutonium : game
     }
 
+    /// Jumps to the Horizon MW tab from "Your Own Game Files" -> Multiplayer (HMW).
+    /// If HMW_DIR is not yet configured and the own-files MWR folder also has
+    /// Multiplayer files (h1_mp64_ship.exe), links it automatically; otherwise
+    /// still navigates straight to the Horizon MW tab (SP and MP often live in
+    /// separate folders).
+    func openHorizonMW(fromOwnFolder path: String?) {
+        if let path, !path.isEmpty,
+           (settings["HMW_DIR"]?.isEmpty ?? true) || !folderUsable(for: .horizonmw) {
+            let url = URL(fileURLWithPath: path)
+            if gameFolderProblem(.horizonmw, url) == nil {
+                settings["HMW_DIR"] = url.path
+                settings.save()
+                snapshot.folders[.horizonmw] = url
+                snapshot.folderProblems[.horizonmw] = nil
+                refreshStatusSnapshot()
+                refreshToken += 1
+            }
+        }
+        goTo = .horizonmw
+    }
+
+    /// Opens the latest HMW Launcher 2.x (pre-pointed at HMW_DIR) so players
+    /// can install, update, verify or launch Horizon MW directly (like BOIII).
+    func openHMWLauncher(forceUpdate: Bool = false) {
+        guard progress == nil, running == nil else { return }
+        running = .horizonmw
+        let mode = forceUpdate ? "update" : "launcher"
+        let title = forceUpdate ? "Updating HMW Launcher…" : "Opening HMW Launcher…"
+        runScript("launch.sh", ["horizonmw", mode], title: title,
+                  gameWindow: .init(executable: "HMW Launcher.exe")) { [weak self] in
+            self?.running = nil
+            self?.refreshStatusSnapshot()
+            self?.finishDirectLaunchIfNeeded()
+        }
+    }
+
     // MARK: Battle.net (battlenet.sh)
 
     @Published var battlenet: [String: String] = [:]
@@ -704,18 +817,28 @@ final class AppState: ObservableObject {
     func downloadBattleNetGame(_ id: String) {
         runScript("battlenet.sh", ["download", id], title: nil) { [weak self] in self?.refreshBattleNet() }
     }
-    func playBattleNet(_ title: BattleNetTitle) {
+    func playBattleNet(_ title: BattleNetTitle, modOverride: String? = nil) {
         guard progress == nil, running == nil else { return }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { _ in
-                Task { @MainActor in self.playBattleNet(title) }
+                Task { @MainActor in self.playBattleNet(title, modOverride: modOverride) }
             }
             return
         }
         running = .battlenet
-        runScript("launch.sh", ["battlenet", title.id], title: "Loading…",
-                  gameWindow: .init(executable: title.exe, acceptsFullscreenWindows: true)) { [weak self] in
+        var env: [String: String] = [:]
+        let effectiveModId: String?
+        if let modOverride {
+            env["STEAM_MOD_\(title.id.uppercased())"] = modOverride
+            effectiveModId = modOverride == "none" ? nil : modOverride
+        } else {
+            effectiveModId = bnetMod(title)?.id
+        }
+        let exe = (title.id == "mw2r" && effectiveModId == "h2mod") ? "h2-mod.exe" : title.exe
+        runScript("launch.sh", ["battlenet", title.id], title: "Loading…", env: env,
+                  gameWindow: .init(executable: exe, acceptsFullscreenWindows: true)) { [weak self] in
             self?.running = nil
+            self?.finishDirectLaunchIfNeeded()
         }
     }
 
@@ -828,31 +951,64 @@ final class AppState: ObservableObject {
         refreshToken += 1
     }
 
-    func playOwn(_ title: OwnGameTitle) {
+    func ownHasExecutable(_ name: String, in folder: URL) -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: folder.appendingPathComponent(name).path) { return true }
+        let want = name.lowercased()
+        let items = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+        return items.contains { $0.lowercased() == want }
+    }
+
+    func playOwn(_ title: OwnGameTitle, mode overrideMode: SteamTitle.Mode? = nil, modOverride: String? = nil) {
         guard progress == nil, running == nil else { return }
         if title.id != "ghosts" && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { _ in
-                Task { @MainActor in self.playOwn(title) }
+                Task { @MainActor in self.playOwn(title, mode: overrideMode, modOverride: modOverride) }
             }
             return
         }
+        let activeMode = overrideMode ?? title.mode
         running = .ownFiles
         settings["LAST_GAME"] = Game.ownFiles.rawValue
         settings.save()
-        let modId = ownMod(title)?.id
-        let resolvedExe = ownFolder(for: title).flatMap { Self.resolveOwnExecutable(title, in: $0) } ?? title.mode.exe
-        let exe: String
-        switch modId {
-        case "iw3spmod": exe = "iw3sp_mod.exe"
-        case "t6spmod": exe = "T6SP-Mod.exe"
-        default: exe = resolvedExe
+        var env: [String: String] = [:]
+        var effectiveModId: String?
+        if let modOverride {
+            env["OWN_MOD_\(title.id.uppercased())"] = modOverride
+            effectiveModId = modOverride == "none" ? nil : modOverride
+        } else {
+            effectiveModId = ownMod(title)?.id
         }
-        runScript("launch.sh", ["own", "\(title.id)-\(title.mode.id)"], title: "Loading…",
+        if title.id == "cod1" && activeMode.id == "sp" && effectiveModId == "cod1plus" {
+            env["OWN_MOD_COD1"] = "none"
+            effectiveModId = nil
+        }
+        let resolvedExe: String
+        if let overrideMode {
+            resolvedExe = overrideMode.exe
+        } else {
+            resolvedExe = ownFolder(for: title).flatMap { Self.resolveOwnExecutable(title, in: $0) } ?? title.mode.exe
+        }
+        let exe: String
+        if title.id == "mw2r" {
+            exe = "h2-mod.exe"
+        } else {
+            switch (activeMode.id, effectiveModId) {
+            case ("sp", "iw3spmod"): exe = "iw3sp_mod.exe"
+            case ("sp", "t6spmod"): exe = "T6SP-Mod.exe"
+            default: exe = resolvedExe
+            }
+        }
+        runScript("launch.sh", ["own", "\(title.id)-\(activeMode.id)"], title: "Loading…", env: env,
                   gameWindow: .init(executable: exe,
-                                    acceptsFullscreenWindows: title.id == "ghosts" || title.id == "aw",
+                                    acceptsFullscreenWindows: title.id == "ghosts" || title.id == "aw" || title.id == "mwr" || title.id == "mw2r",
                                     acceptsRaisedWindows: title.id == "cod1" || title.id == "uo" || title.id == "cod2" || title.id == "wwii")) { [weak self] in
             self?.running = nil
-            self?.prewarmWine(delay: .seconds(2))
+            if self?.directLaunchAutoClose == true {
+                self?.finishDirectLaunchIfNeeded()
+            } else {
+                self?.prewarmWine(delay: .seconds(2))
+            }
         }
     }
 
@@ -869,6 +1025,8 @@ final class AppState: ObservableObject {
         case .boiii: engineInstalled && prefixReady && folderUsable(for: .boiii)
         case .cod4x: engineInstalled && folderUsable(for: .cod4x)
         case .iw7mod: engineInstalled && folderUsable(for: .iw7mod)
+        case .horizonmw: engineInstalled && folderUsable(for: .horizonmw)
+        case .iw8mod: (settings["IW8MOD_FEX"] != "0" || engineInstalled) && folderUsable(for: .iw8mod)
         case .alterware: false
         case .bo3: bo3Installed
         case .steam: engineInstalled && steamCampaign["steam"] == "installed"
@@ -894,6 +1052,8 @@ final class AppState: ObservableObject {
         case .boiii: panel.message = "Choose the Windows Black Ops III folder: BlackOps3.exe and zone/."
         case .cod4x: panel.message = "Choose the Call of Duty 4 folder with iw3mp.exe, main/ and zone/ (Siliconium installs CoD4X)."
         case .iw7mod: panel.message = "Choose the Infinite Warfare folder with iw7_ship.exe, common.ff and main/ (Siliconium installs IW7-Mod; a Steam download is never changed)."
+        case .horizonmw: panel.message = "Choose your Modern Warfare Remastered Multiplayer folder (with h1_mp64_ship.exe; Steam downloads stay untouched)."
+        case .iw8mod: panel.message = "Choose your Modern Warfare (2019) folder containing ModernWarfare.exe and _StartGame.bat / version.dll."
         default: panel.message = "Choose the \(game.title) game folder."
         }
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -946,7 +1106,9 @@ final class AppState: ObservableObject {
                   gameWindow: .init(executable: "bo3macclient", startsOutsideScript: true))
     }
     func playBO3OnSteam() {
-        runScript("bo3.sh", ["steam"], title: "Loading…", gameWindow: .game(.bo3, mode: "steam"))
+        runScript("bo3.sh", ["steam"], title: "Loading…", gameWindow: .game(.bo3, mode: "steam")) { [weak self] in
+            self?.finishDirectLaunchIfNeeded()
+        }
     }
 
     // Zombies Declassified (Black Ops II mod)
@@ -1040,6 +1202,8 @@ final class AppState: ObservableObject {
         let titles = ["waw": "Removing the World at War setup", "bo1": "Removing the Black Ops setup", "bo2": "Removing the Black Ops II setup",
                       "iw5": "Removing the Modern Warfare 3 setup", "iw4": "Removing the Modern Warfare 2 setup",
                       "cod4x": "Removing the CoD4X setup", "iw7mod": "Removing the IW7-Mod setup",
+                      "horizonmw": "Removing the Horizon MW setup",
+                      "iw8mod": "Removing the IW8-Mod setup",
                       "all": "Removing the engine and Plutonium", "bo3": "Removing BO3 Mac Client"]
         running = nil
         runScript("uninstall.sh", [what], title: titles[what] ?? "Removing") { [weak self] in
@@ -1110,11 +1274,11 @@ final class AppState: ObservableObject {
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
     }
 
-    func play(_ game: Game, mode: PlayMode, lan: Bool = false) {
+    func play(_ game: Game, mode: PlayMode, lan: Bool = false, envOverrides: [String: String] = [:]) {
         guard progress == nil, running == nil else { return }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { _ in
-                Task { @MainActor in self.play(game, mode: mode, lan: lan) }
+                Task { @MainActor in self.play(game, mode: mode, lan: lan, envOverrides: envOverrides) }
             }
             return
         }
@@ -1123,7 +1287,7 @@ final class AppState: ObservableObject {
         settings.save()
         let name = settings["PLAYER_NAME"] ?? "Player"
         let args = [game.rawValue, mode.id, name] + (lan ? ["--lan"] : [])
-        runScript("launch.sh", args, title: "Loading…", gameWindow: .game(game, mode: mode.id)) { [weak self] in
+        runScript("launch.sh", args, title: "Loading…", env: envOverrides, gameWindow: .game(game, mode: mode.id)) { [weak self] in
             self?.watchUntilStopped()
         }
     }
@@ -1139,7 +1303,7 @@ final class AppState: ObservableObject {
     nonisolated static var engineRunning: Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-if", #"t4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe([[:space:]]|$)"#]
+        p.arguments = ["-if", #"t4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|iw7-mod\.exe|iw7_ship\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|h2-mod\.exe|mw2cr\.exe|modernwarfare\.exe([[:space:]]|$)|metalsharp-apps/iw8-mod"#]
         p.standardOutput = Pipe()
         try? p.run()
         p.waitUntilExit()
@@ -1151,7 +1315,11 @@ final class AppState: ObservableObject {
             while Self.engineRunning { try? await Task.sleep(for: .seconds(2)) }
             await MainActor.run {
                 self.running = nil
-                self.prewarmWine(delay: .seconds(2))
+                if self.directLaunchAutoClose {
+                    self.finishDirectLaunchIfNeeded()
+                } else {
+                    self.prewarmWine(delay: .seconds(2))
+                }
             }
         }
     }
@@ -1435,9 +1603,616 @@ final class AppState: ObservableObject {
 
     private func mainWindow() -> NSWindow? { NSApp.windows.first { !($0 is NSPanel) } }
 
+    func showToast(_ message: String) {
+        toastTask?.cancel()
+        toast = message
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            self?.toast = nil
+        }
+    }
+
+    // MARK: External Launch (siliconium:// URLs, CLI --play & Dock Quick Play)
+
+    func handleIncomingURL(_ url: URL, coldLaunch: Bool = false, processImmediately: Bool = true) {
+        let now = Date()
+        if let last = lastExternalURL, last.url == url, now.timeIntervalSince(last.at) < 2.0 {
+            return
+        }
+        lastExternalURL = (url, now)
+        guard let cmd = LaunchCommandParser.parse(url: url) else { return }
+        enqueueExternalCommand(cmd, coldLaunch: coldLaunch)
+        if processImmediately {
+            processPendingExternalCommand()
+        }
+    }
+
+    func enqueueExternalCommand(_ command: LaunchCommand, coldLaunch: Bool) {
+        pendingExternalCommand = command
+        switch command {
+        case .play(let target):
+            if coldLaunch {
+                isDirectLaunchSession = true
+                directLaunchAutoClose = (target.stayOpen != true)
+                hideMainWindowForDirectLaunch()
+            } else if target.stayOpen == false {
+                directLaunchAutoClose = true
+            }
+        case .playShorthand(_, _, _, _, _, _, let stayOpen):
+            if coldLaunch {
+                isDirectLaunchSession = true
+                directLaunchAutoClose = (stayOpen != true)
+                hideMainWindowForDirectLaunch()
+            } else if stayOpen == false {
+                directLaunchAutoClose = true
+            }
+        case .openTab:
+            break
+        }
+    }
+
+    func hideMainWindowForDirectLaunch() {
+        for window in NSApp.windows where !(window is NSPanel) {
+            window.orderOut(nil)
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isDirectLaunchSession else { return }
+            for window in NSApp.windows where !(window is NSPanel) {
+                window.orderOut(nil)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.isDirectLaunchSession else { return }
+            for window in NSApp.windows where !(window is NSPanel) {
+                window.orderOut(nil)
+            }
+        }
+    }
+
+    func promoteDirectLaunchToFullWindow() {
+        isDirectLaunchSession = false
+        directLaunchAutoClose = false
+        userSawMainWindow = true
+        dismissDirectLaunchHUD()
+        showMainWindow()
+    }
+
+    private func showDirectLaunchHUD(title: String, subtitle: String, badge: String, colors: [Color], status: String) {
+        dismissDirectLaunchHUD()
+        let model = DirectLaunchHUDModel(title: title, subtitle: subtitle, badge: badge, colors: colors, status: status)
+        directLaunchHUDModel = model
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 74),
+                            styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovableByWindowBackground = true
+        panel.contentView = NSHostingView(rootView: DirectLaunchHUDView(
+            model: model,
+            openSiliconium: { [weak self] in self?.promoteDirectLaunchToFullWindow() },
+            cancel: { [weak self] in
+                guard let self else { return }
+                let shouldQuit = self.directLaunchAutoClose
+                self.directLaunchAutoClose = false
+                self.isDirectLaunchSession = false
+                self.dismissDirectLaunchHUD()
+                self.stop()
+                if shouldQuit {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }
+                } else {
+                    self.showMainWindow()
+                }
+            }
+        ))
+        if let screen = NSScreen.main {
+            let f = screen.visibleFrame
+            panel.setFrameOrigin(NSPoint(x: f.midX - 210, y: f.maxY - 74 - 28))
+        }
+        panel.orderFrontRegardless()
+        directLaunchHUD = panel
+    }
+
+    private func dismissDirectLaunchHUD() {
+        directLaunchHUD?.orderOut(nil)
+        directLaunchHUD = nil
+        directLaunchHUDModel = nil
+    }
+
+    private func failDirectLaunch(_ message: String, goTo targetGame: Game? = nil) {
+        isDirectLaunchSession = false
+        directLaunchAutoClose = false
+        userSawMainWindow = true
+        dismissDirectLaunchHUD()
+        if let targetGame { goTo = targetGame }
+        showMainWindow()
+        error = message
+    }
+
+    private func finishDirectLaunchIfNeeded() {
+        guard directLaunchAutoClose else { return }
+        if error != nil {
+            isDirectLaunchSession = false
+            directLaunchAutoClose = false
+            userSawMainWindow = true
+            dismissDirectLaunchHUD()
+            showMainWindow()
+            return
+        }
+        guard running == nil, progress == nil else { return }
+        dismissDirectLaunchHUD()
+        let autoClose = directLaunchAutoClose
+        directLaunchAutoClose = false
+        isDirectLaunchSession = false
+        if autoClose {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                if AppState.shared.running == nil && AppState.shared.progress == nil && AppState.shared.error == nil {
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+    }
+
+    func processPendingExternalCommand() {
+        guard let command = pendingExternalCommand else { return }
+        pendingExternalCommand = nil
+        Task { @MainActor [weak self] in
+            await self?.runExternalCommand(command)
+        }
+    }
+
+    private func runExternalCommand(_ command: LaunchCommand) async {
+        switch command {
+        case .openTab(let game):
+            goTo = game
+            promoteDirectLaunchToFullWindow()
+            return
+        case .play, .playShorthand:
+            break
+        }
+
+        if running != nil || progress != nil {
+            failDirectLaunch("Another game or setup task is already running. Finish or stop it before launching another game.")
+            return
+        }
+
+        if isDirectLaunchSession {
+            hideMainWindowForDirectLaunch()
+            if case .play(let t) = command {
+                let p = t.presentation(state: self)
+                showDirectLaunchHUD(title: p.gameTitle, subtitle: p.modeTitle, badge: p.badge, colors: p.colors, status: "Preparing…")
+            } else {
+                showDirectLaunchHUD(title: "Siliconium", subtitle: "Direct Launch", badge: "Si",
+                                    colors: [Color(red: 0.25, green: 0.45, blue: 0.80), Color(red: 0.08, green: 0.12, blue: 0.24)],
+                                    status: "Preparing…")
+            }
+        }
+
+        // Ensure complete folder validation is ready before checking launch readiness.
+        let currentSettings = settings
+        let computed = await Task.detached(priority: .userInitiated) {
+            StatusSnapshot.computeFull(settings: currentSettings)
+        }.value
+        self.snapshot = computed
+
+        // If Siliconium was just updated and the kit needs refreshing, update engine files first.
+        if engineInstalled, let kit = kitVersion, engineInfo["kit"] != kit {
+            directLaunchHUDModel?.status = "Updating game files…"
+            let ok = await runKitRefreshAsync()
+            if !ok {
+                failDirectLaunch("Could not update Siliconium's engine files before launching.")
+                return
+            }
+        }
+
+        let target: LaunchTarget
+        switch command {
+        case .play(let explicit):
+            target = explicit
+        case .playShorthand(let game, let mode, let fixOverride, let lan, let botsMap, let botsMode, let stayOpen):
+            guard let resolved = await resolveShorthand(game: game, mode: mode, fixOverride: fixOverride,
+                                                        lan: lan, botsMap: botsMap, botsMode: botsMode, stayOpen: stayOpen) else {
+                failDirectLaunch("Unknown game shortcut \"\(game)\". Create a shortcut from Siliconium's game menu to get the exact link.")
+                return
+            }
+            target = resolved
+        case .openTab:
+            return
+        }
+
+        if isDirectLaunchSession {
+            let p = target.presentation(state: self)
+            showDirectLaunchHUD(title: p.gameTitle, subtitle: p.modeTitle, badge: p.badge, colors: p.colors, status: "Checking setup…")
+        }
+
+        await executeLaunchTarget(target)
+    }
+
+    private func runKitRefreshAsync() async -> Bool {
+        await withCheckedContinuation { cont in
+            runScript("install-engine.sh", [], title: "Updating the game files") { [weak self] in
+                let ok = (self?.error == nil)
+                cont.resume(returning: ok)
+            }
+        }
+    }
+
+    private func fetchSteamLibraryAsync() async {
+        let (status, lib) = await Task.detached(priority: .userInitiated) {
+            var st: [String: String] = [:]
+            for line in Self.capture("steam.sh", ["status"]).split(separator: "\n") {
+                let p = line.split(separator: "=", maxSplits: 1)
+                if p.count == 2 { st[String(p[0])] = String(p[1]) }
+            }
+            var d: [String: SteamEntry] = [:]
+            func pairs(_ field: String) -> [(name: String, state: String)] {
+                field.split(separator: ",").compactMap { part -> (name: String, state: String)? in
+                    let kv = part.split(separator: ":", maxSplits: 1).map(String.init)
+                    return kv.count == 2 ? (kv[0], kv[1]) : nil
+                }
+            }
+            for line in Self.capture("steam.sh", ["library"]).split(separator: "\n") {
+                let p = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+                guard p.count >= 5 else { continue }
+                var tools: [String: String] = [:]
+                if p.count >= 6 { for t in pairs(p[5]) { tools[t.name] = t.state } }
+                let owned: Bool? = p.count >= 7 ? (p[6] == "yes" ? true : (p[6] == "no" ? false : nil)) : nil
+                d[p[0]] = SteamEntry(state: p[1], folder: p[2], parts: pairs(p[3]), dlc: Int(p[4]) ?? 0, tools: tools, owned: owned)
+            }
+            return (st, d)
+        }.value
+        self.steamCampaign = status
+        self.steamLibrary = lib
+    }
+
+    private func fetchBattleNetAsync() async {
+        let (status, lib) = await Task.detached(priority: .userInitiated) {
+            var st: [String: String] = [:]
+            for line in Self.capture("battlenet.sh", ["status"]).split(separator: "\n") {
+                let p = line.split(separator: "=", maxSplits: 1)
+                if p.count == 2 { st[String(p[0])] = String(p[1]) }
+            }
+            var l: [String: (state: String, folder: String)] = [:]
+            for line in Self.capture("battlenet.sh", ["library"]).split(separator: "\n") {
+                let p = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+                if p.count >= 3 { l[p[0]] = (p[1], p[2]) }
+            }
+            return (st, l)
+        }.value
+        self.battlenet = status
+        self.battlenetLibrary = lib
+    }
+
+    private func fetchBO3MacAsync() async {
+        let status = await Task.detached(priority: .userInitiated) {
+            var d: [String: String] = [:]
+            for line in Self.capture("bo3.sh", ["status"]).split(separator: "\n") {
+                let p = line.split(separator: "=", maxSplits: 1)
+                d[String(p[0])] = p.count == 2 ? String(p[1]) : ""
+            }
+            return d
+        }.value
+        self.bo3 = status
+    }
+
+    private func fetchBotWarfareAsync(for game: Game) async {
+        let arg = game.rawValue
+        let status = await Task.detached(priority: .userInitiated) {
+            var d: [String: String] = [:]
+            for line in Self.capture("bot-warfare.sh", ["status", arg]).split(separator: "\n") {
+                let p = line.split(separator: "=", maxSplits: 1)
+                d[String(p[0])] = p.count == 2 ? String(p[1]) : ""
+            }
+            return d
+        }.value
+        self.bw[game] = status
+    }
+
+    private func resolveShorthand(game: String, mode: String?, fixOverride: String?, lan: Bool,
+                                  botsMap: String?, botsMode: String?, stayOpen: Bool?) async -> LaunchTarget? {
+        let m = mode?.lowercased()
+        switch game {
+        case "bo2":
+            if m == "sp" || m == "campaign" {
+                if let own = OwnGameTitle.catalog.first(where: { $0.id == "bo2" }), ownFolder(for: own) != nil {
+                    return LaunchTarget(source: .own, gameId: "bo2", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+                }
+                await fetchSteamLibraryAsync()
+                if steamLibrary["bo2"]?.state == "installed" {
+                    return LaunchTarget(source: .steam, gameId: "bo2", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+                }
+                return LaunchTarget(source: .own, gameId: "bo2", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            let isZM = (m == "zombies" || m == "zm")
+            if isReady(.bo2) || folderUsable(for: .bo2) {
+                return LaunchTarget(source: .plutonium, gameId: "bo2", modeId: isZM ? "zombies" : "mp", lan: lan, stayOpen: stayOpen)
+            }
+            await fetchSteamLibraryAsync()
+            if steamLibrary["bo2"]?.state == "installed" {
+                return LaunchTarget(source: .steam, gameId: "bo2", modeId: isZM ? "zm" : "mp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            return LaunchTarget(source: .plutonium, gameId: "bo2", modeId: isZM ? "zombies" : "mp", lan: lan, stayOpen: stayOpen)
+
+        case "waw", "bo1":
+            let plutGame: Game = game == "waw" ? .waw : .bo1
+            let isMP = (m == "mp" || m == "multiplayer")
+            if isReady(plutGame) || folderUsable(for: plutGame) {
+                return LaunchTarget(source: .plutonium, gameId: game, modeId: isMP ? "mp" : "zombies", lan: lan, stayOpen: stayOpen)
+            }
+            await fetchSteamLibraryAsync()
+            if steamLibrary[game]?.state == "installed" {
+                return LaunchTarget(source: .steam, gameId: game, modeId: isMP ? "mp" : "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            return LaunchTarget(source: .plutonium, gameId: game, modeId: isMP ? "mp" : "zombies", lan: lan, stayOpen: stayOpen)
+
+        case "mw3":
+            if m == "sp" || m == "campaign" {
+                await fetchSteamLibraryAsync()
+                if steamLibrary["mw3"]?.state == "installed" {
+                    return LaunchTarget(source: .steam, gameId: "mw3", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+                }
+                return LaunchTarget(source: .own, gameId: "mw3", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            if isReady(.iw5) || folderUsable(for: .iw5) {
+                return LaunchTarget(source: .plutonium, gameId: "iw5", modeId: "mp", lan: lan, stayOpen: stayOpen)
+            }
+            await fetchSteamLibraryAsync()
+            if steamLibrary["mw3"]?.state == "installed" {
+                return LaunchTarget(source: .steam, gameId: "mw3", modeId: "mp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            return LaunchTarget(source: .plutonium, gameId: "iw5", modeId: "mp", lan: lan, stayOpen: stayOpen)
+
+        case "mw2":
+            if m == "mp" || m == "multiplayer" || m == "bots" {
+                if isReady(.iw4) || folderUsable(for: .iw4) {
+                    return LaunchTarget(source: .client, gameId: "iw4", modeId: m == "bots" ? "bots" : "play", stayOpen: stayOpen)
+                }
+                return LaunchTarget(source: .steam, gameId: "mw2", modeId: "mp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            // MW2 Enhanced mods target Steam MW2
+            if fixOverride == "mw2enhanced" || fixOverride == "mw2enhanced_iwpad" {
+                return LaunchTarget(source: .steam, gameId: "mw2", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            await fetchSteamLibraryAsync()
+            if steamLibrary["mw2"]?.state == "installed" {
+                return LaunchTarget(source: .steam, gameId: "mw2", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            if let own = OwnGameTitle.catalog.first(where: { $0.id == "mw2" }), ownFolder(for: own) != nil {
+                return LaunchTarget(source: .own, gameId: "mw2", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            return LaunchTarget(source: .steam, gameId: "mw2", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+
+        case "cod4":
+            if m == "mp" || m == "multiplayer" || m == "bots" {
+                if isReady(.cod4x) || folderUsable(for: .cod4x) {
+                    return LaunchTarget(source: .client, gameId: "cod4x", modeId: m == "bots" ? "bots" : "play",
+                                        botsMap: botsMap, botsMode: botsMode, stayOpen: stayOpen)
+                }
+                return LaunchTarget(source: .steam, gameId: "cod4", modeId: "mp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            await fetchSteamLibraryAsync()
+            if steamLibrary["cod4"]?.state == "installed" {
+                return LaunchTarget(source: .steam, gameId: "cod4", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            return LaunchTarget(source: .own, gameId: "cod4", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+
+        case "bo3":
+            if m == "modtools" || m == "tools" {
+                return LaunchTarget(source: .steam, gameId: "bo3", modeId: "modtools", stayOpen: stayOpen)
+            }
+            if m == "steam" {
+                return LaunchTarget(source: .steam, gameId: "bo3", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            if isReady(.boiii) || folderUsable(for: .boiii) {
+                return LaunchTarget(source: .client, gameId: "boiii", modeId: "launcher", stayOpen: stayOpen)
+            }
+            return LaunchTarget(source: .steam, gameId: "bo3", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+
+        case "bo4":
+            return LaunchTarget(source: .battlenet, gameId: "bo4", modeId: "play", fixOverride: fixOverride, stayOpen: stayOpen)
+
+        case "mw2r":
+            if let own = OwnGameTitle.catalog.first(where: { $0.id == "mw2r" }), ownFolder(for: own) != nil, fixOverride == nil {
+                return LaunchTarget(source: .own, gameId: "mw2r", modeId: "sp", stayOpen: stayOpen)
+            }
+            return LaunchTarget(source: .battlenet, gameId: "mw2r", modeId: "play", fixOverride: fixOverride, stayOpen: stayOpen)
+
+        case "iw":
+            if isReady(.iw7mod) && fixOverride == nil {
+                return LaunchTarget(source: .client, gameId: "iw7mod", modeId: "play", stayOpen: stayOpen)
+            }
+            return LaunchTarget(source: .steam, gameId: "iw", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+
+        case "mwr":
+            if m == "mp" || m == "multiplayer" {
+                if isReady(.horizonmw) || folderUsable(for: .horizonmw) {
+                    return LaunchTarget(source: .client, gameId: "horizonmw", modeId: "play", stayOpen: stayOpen)
+                }
+                return LaunchTarget(source: .steam, gameId: "mwr", modeId: "mp", stayOpen: stayOpen)
+            }
+            await fetchSteamLibraryAsync()
+            if steamLibrary["mwr"]?.state == "installed" {
+                return LaunchTarget(source: .steam, gameId: "mwr", modeId: "sp", stayOpen: stayOpen)
+            }
+            return LaunchTarget(source: .own, gameId: "mwr", modeId: "sp", stayOpen: stayOpen)
+
+        default:
+            if SteamTitle.catalog.contains(where: { $0.id == game }) {
+                let steamMode = (m == "mp" || m == "multiplayer") ? "mp" : ((m == "zm" || m == "zombies") ? "zm" : "sp")
+                await fetchSteamLibraryAsync()
+                if steamLibrary[game]?.state == "installed" {
+                    return LaunchTarget(source: .steam, gameId: game, modeId: steamMode, fixOverride: fixOverride, stayOpen: stayOpen)
+                }
+                if let own = OwnGameTitle.catalog.first(where: { $0.id == game }), ownFolder(for: own) != nil {
+                    let ownMode = (game == "cod1" && steamMode == "mp") ? "mp" : "sp"
+                    return LaunchTarget(source: .own, gameId: game, modeId: ownMode, fixOverride: fixOverride, stayOpen: stayOpen)
+                }
+                return LaunchTarget(source: .steam, gameId: game, modeId: steamMode, fixOverride: fixOverride, stayOpen: stayOpen)
+            }
+            return nil
+        }
+    }
+
+    private func executeLaunchTarget(_ target: LaunchTarget) async {
+        switch target.source {
+        case .plutonium:
+            guard let game = Game(rawValue: target.gameId), game.usesPlutonium else {
+                failDirectLaunch("Unknown Plutonium game.", goTo: .plutonium)
+                return
+            }
+            guard engineInstalled else {
+                failDirectLaunch("Install the Siliconium engine first before launching \(game.title).", goTo: .plutonium)
+                return
+            }
+            guard prefixReady && plutoniumSignedIn else {
+                failDirectLaunch("Sign in to Plutonium in Siliconium first, then launch \(game.title) again.", goTo: .plutonium)
+                return
+            }
+            guard folderUsable(for: game) else {
+                failDirectLaunch(folderProblem(for: game) ?? "Choose your \(game.title) game folder in Siliconium first.", goTo: .plutonium)
+                return
+            }
+            let mode = game.modes.first { $0.id == target.modeId } ?? game.modes[0]
+            play(game, mode: mode, lan: target.lan)
+
+        case .steam:
+            guard let title = SteamTitle.catalog.first(where: { $0.id == target.gameId }) else {
+                failDirectLaunch("Unknown Steam game \"\(target.gameId)\".", goTo: .steam)
+                return
+            }
+            guard engineInstalled else {
+                failDirectLaunch("Install the Siliconium engine first before launching \(title.title).", goTo: .steam)
+                return
+            }
+            await fetchSteamLibraryAsync()
+            guard steamCampaign["steam"] == "installed" else {
+                failDirectLaunch("Install Steam for Windows in Siliconium first.", goTo: .steam)
+                return
+            }
+            let entry = steamLibrary[title.id]
+            guard entry?.state == "installed" else {
+                failDirectLaunch("\(title.title) is not downloaded in Siliconium's Steam Library yet.", goTo: .steam)
+                return
+            }
+            if target.modeId == "modtools" {
+                guard entry?.tools["ModTools"] == "installed" else {
+                    failDirectLaunch("Black Ops III Mod Tools is not installed in Steam yet.", goTo: .steam)
+                    return
+                }
+                openBO3ModTools()
+                return
+            }
+            let mode = title.modes.first { $0.id == target.modeId } ?? title.modes[0]
+            if let parts = entry?.parts, parts.count > 1 {
+                let partName: String = mode.id == "sp" ? "Campaign"
+                    : mode.id == "mp" ? "Multiplayer"
+                    : (parts.contains(where: { $0.name == "Zombies" }) ? "Zombies" : "Multiplayer")
+                if parts.first(where: { $0.name == partName })?.state == "missing" {
+                    failDirectLaunch("\(title.title) \(mode.title) is not downloaded in Steam yet. Press Download the rest in Steam Library.", goTo: .steam)
+                    return
+                }
+            }
+            playSteam(title, mode, modOverride: target.fixOverride)
+
+        case .battlenet:
+            guard let title = BattleNetTitle.catalog.first(where: { $0.id == target.gameId }) else {
+                failDirectLaunch("Unknown Battle.net game \"\(target.gameId)\".", goTo: .battlenet)
+                return
+            }
+            guard engineInstalled else {
+                failDirectLaunch("Install the Siliconium engine first before launching \(title.title).", goTo: .battlenet)
+                return
+            }
+            await fetchBattleNetAsync()
+            guard battlenet["battlenet"] == "installed" else {
+                failDirectLaunch("Install Battle.net in Siliconium first.", goTo: .battlenet)
+                return
+            }
+            guard battlenetLibrary[title.id]?.state == "installed" else {
+                failDirectLaunch("\(title.title) is not installed in Battle.net yet.", goTo: .battlenet)
+                return
+            }
+            playBattleNet(title, modOverride: target.fixOverride)
+
+        case .own:
+            guard let title = OwnGameTitle.catalog.first(where: { $0.id == target.gameId }) else {
+                failDirectLaunch("Unknown offline game \"\(target.gameId)\".", goTo: .ownFiles)
+                return
+            }
+            guard engineInstalled else {
+                failDirectLaunch("Install the Siliconium engine first before launching \(title.title).", goTo: .ownFiles)
+                return
+            }
+            guard let folder = ownFolder(for: title) else {
+                failDirectLaunch("Choose your \(title.title) folder under Offline → Your Own Game Files first.", goTo: .ownFiles)
+                return
+            }
+            if target.modeId == "mp" && title.id == "cod1" {
+                guard ownHasExecutable("CoDMP.exe", in: folder) else {
+                    failDirectLaunch("CoDMP.exe was not found in your Call of Duty folder.", goTo: .ownFiles)
+                    return
+                }
+                playOwn(title, mode: SteamTitle.Mode(id: "mp", title: "Multiplayer", exe: "CoDMP.exe"), modOverride: target.fixOverride)
+            } else {
+                playOwn(title, mode: nil, modOverride: target.fixOverride)
+            }
+
+        case .client:
+            guard let game = Game(rawValue: target.gameId) else {
+                failDirectLaunch("Unknown client \"\(target.gameId)\".")
+                return
+            }
+            guard isReady(game) else {
+                failDirectLaunch(folderProblem(for: game) ?? "Finish setting up \(game.title) (\(game.client)) in Siliconium first.", goTo: game)
+                return
+            }
+            if game == .horizonmw && target.modeId == "launcher" {
+                openHMWLauncher()
+                return
+            }
+            if target.modeId == "bots" && (game == .cod4x || game == .iw4) {
+                await fetchBotWarfareAsync(for: game)
+                guard bwInstalled(for: game) != nil else {
+                    failDirectLaunch("Install Bot Warfare on the \(game.client) tab first.", goTo: game)
+                    return
+                }
+                var env: [String: String] = [:]
+                if game == .cod4x {
+                    if let m = target.botsMap, !m.isEmpty { env["COD4X_BOTS_MAP"] = m }
+                    if let gt = target.botsMode, !gt.isEmpty { env["COD4X_BOTS_MODE"] = gt }
+                }
+                play(game, mode: PlayMode(id: "bots", title: "Play with Bots", symbol: "cpu.fill"), envOverrides: env)
+                return
+            }
+            guard let mode = game.modes.first(where: { $0.id == target.modeId }) ?? game.modes.first else {
+                failDirectLaunch("No launch mode available for \(game.title).", goTo: game)
+                return
+            }
+            play(game, mode: mode)
+
+        case .bo3mac:
+            await fetchBO3MacAsync()
+            guard bo3Installed else {
+                failDirectLaunch("Install BO3 Mac Client in Siliconium first.", goTo: .bo3)
+                return
+            }
+            if target.modeId == "steam" {
+                playBO3OnSteam()
+            } else {
+                openBO3()
+            }
+        }
+    }
+
     private func showMainWindow() {
         dismissSetupNote()
-        mainWindow()?.makeKeyAndOrderFront(nil)
+        if let win = mainWindow() {
+            win.makeKeyAndOrderFront(nil)
+        } else {
+            openMainWindowAction?()
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -1452,6 +2227,7 @@ final class AppState: ObservableObject {
                 if let pid = await target.visiblePID(excludingConsoles: existingConsoles), !Task.isCancelled,
                    process.isRunning || (target.startsOutsideScript && process.terminationStatus == 0) {
                     self?.progress = nil
+                    self?.dismissDirectLaunchHUD()
                     self?.mainWindow()?.orderOut(nil)
                     if target.acceptsRaisedWindows, let game = NSRunningApplication(processIdentifier: pid) {
                         NSApp.yieldActivation(to: game)
@@ -1462,12 +2238,22 @@ final class AppState: ObservableObject {
                         while !Task.isCancelled && kill(pid, 0) == 0 {
                             try? await Task.sleep(for: .seconds(1))
                         }
-                        if !Task.isCancelled { self?.showMainWindow() }
+                        if !Task.isCancelled {
+                            if self?.directLaunchAutoClose == true {
+                                self?.finishDirectLaunchIfNeeded()
+                            } else {
+                                self?.showMainWindow()
+                            }
+                        }
                     }
                     return
                 }
                 if target.startsOutsideScript && ContinuousClock.now >= deadline {
                     self?.progress = nil
+                    self?.dismissDirectLaunchHUD()
+                    self?.directLaunchAutoClose = false
+                    self?.isDirectLaunchSession = false
+                    self?.showMainWindow()
                     self?.error = "The game window hasn't opened yet. Check the launcher for prompts."
                     return
                 }
@@ -1512,6 +2298,7 @@ final class AppState: ObservableObject {
                 if let step = lastStep {
                     if self.progress != step { self.progress = step }
                     if self.setupNoteModel?.step != step { self.setupNoteModel?.step = step }
+                    if self.directLaunchHUDModel?.status != step { self.directLaunchHUDModel?.status = step }
                 }
                 if let err = lastErr { self.error = err }
             }
@@ -1530,7 +2317,15 @@ final class AppState: ObservableObject {
                     self?.gameWindowTask = nil
                 }
                 if title != nil && !waitingForExternalGame { self?.progress = nil }
-                if stepAside || (gameWindow != nil && !waitingForExternalGame) { self?.showMainWindow() }
+                let hadError = self?.error != nil
+                if hadError {
+                    self?.dismissDirectLaunchHUD()
+                    self?.isDirectLaunchSession = false
+                    self?.directLaunchAutoClose = false
+                }
+                if stepAside || (gameWindow != nil && !waitingForExternalGame && (self?.directLaunchAutoClose != true || hadError)) {
+                    self?.showMainWindow()
+                }
                 self?.refreshStatusSnapshot()
                 self?.refreshToken += 1
                 done?()
@@ -1546,6 +2341,9 @@ final class AppState: ObservableObject {
             if let gameWindow { watchForGameWindow(gameWindow, launch: p) }
         } catch {
             if let activity { ProcessInfo.processInfo.endActivity(activity) }
+            dismissDirectLaunchHUD()
+            isDirectLaunchSession = false
+            directLaunchAutoClose = false
             if stepAside || gameWindow != nil { showMainWindow() }
             if gameWindow != nil { running = nil }
             self.error = "Cannot run \(script): \(error.localizedDescription)"

@@ -74,6 +74,13 @@ steam_title() {
     # Nazi Zombies: the multiplayer executable with +zombiesMode 1 (as Steam's
     # own Zombies launch option and the campaign's Nazi Zombies button ask)
     wwii:zm)  s_exe=s2_mp64_ship.exe  s_app=476620 s_api=d3d11x64 s_own=0 s_kind=s2 s_pad=native s_name="WWII Nazi Zombies" ;;
+    # Call of Duty 4: Modern Warfare Remastered (Raven/Sledgehammer h1 engine):
+    # Campaign (h1_sp64_ship.exe) and Multiplayer / Horizon MW (h1_mp64_ship.exe / hmw-mod.exe)
+    mwr:sp)   s_exe=h1_sp64_ship.exe  s_app=393080 s_api=d3d11x64 s_own=0 s_kind=h1 s_pad=native s_name="Modern Warfare Remastered" ;;
+    mwr:mp)   s_exe=h1_mp64_ship.exe  s_app=393100 s_api=d3d11x64 s_own=0 s_kind=h1 s_pad=native s_name="Modern Warfare Remastered Multiplayer" ;;
+    # Modern Warfare 2 Campaign Remastered (Beenox/Raven h2 engine, launched
+    # offline via h2-mod.exe -singleplayer)
+    mw2r:sp)  s_exe=MW2CR.exe         s_app=0      s_api=d3d11x64 s_own=0 s_kind=h2 s_pad=native s_name="Modern Warfare 2 Remastered" ;;
     *) return 1 ;;
   esac
 }
@@ -134,14 +141,29 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
         if [ "${SKIP_INTRO:-1}" != 0 ]; then s_argv+=(+set com_introPlayed 1); else s_argv+=(+set com_introPlayed 0); fi
         [ "$first" = 1 ] && s_argv+=(+set r_aaSamples 4 +set r_textureMode trilinear)
       else
+        # Call of Duty / United Offensive: com_recommendedSet 1 stops the game's
+        # configure.csv / configure_mp.csv hardware auto-detect (which sees
+        # sys_vidMB 128 under GLDirect) from downgrading textures to picmip 1 /
+        # bilinear on first start.
+        s_argv+=(+set com_recommendedSet 1)
+        if [ "${SKIP_INTRO:-1}" != 0 ]; then s_argv+=(+set com_introPlayed 1); else s_argv+=(+set com_introPlayed 0); fi
         if [ -n "$hz" ]; then
-          if [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ]; then
+          if [ "${m_mod:-none}" = cod1plus ]; then
+            # COD1Plus runs its own locked QPC frame limiter reading com_maxfps
+            # and competitive 1.6X/PB rulesets require 43..250 (never 0).
+            local c1p_cap=${maxfps:-$hz}
+            [ "${c1p_cap:-0}" -le 0 ] 2>/dev/null && c1p_cap=$hz
+            [ "${c1p_cap:-125}" -lt 43 ] 2>/dev/null && c1p_cap=125
+            [ "${c1p_cap:-125}" -gt 250 ] 2>/dev/null && c1p_cap=250
+            s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps "$c1p_cap")
+          elif [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ]; then
             s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps 0)
           else
             s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps "$hz")
           fi
         fi
         s_argv+=(+set r_swapInterval 0)
+        [ "$first" = 1 ] && s_argv+=(+set com_hunkmegs 256 +set r_picmip 0 +set r_picmip2 0 +set r_texturebits 32 +set r_texturemode GL_LINEAR_MIPMAP_LINEAR +set r_ext_texture_filter_anisotropic 1 +set r_lodbias 0)
       fi ;;
     iw)
       s_argv+=(+set com_recommendedSet 1 +set r_fullscreen 1)
@@ -194,6 +216,41 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
       # steam_config writes it into the profile)
       [ "$s_part" = zm ] && s_argv+=(+zombiesMode 1)
       [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode "${w}x$h") ;;
+    h1)
+      # Horizon MW (hmw-mod.exe) & MWR SP (h1_sp64_ship.exe): run in Borderless
+      # Fullscreen (0x72C6D8D9=1, 0x6613E175=1) so Cmd+Tab, macOS screenshots
+      # and screen recording never trigger Wine's display-capture shielding
+      # window. Pass r_mode only when no valid saved resolution exists yet.
+      if [ "${s_client:-}" = horizonmw ]; then
+        if on H1_SCREEN; then
+          s_argv+=(+set 0x72C6D8D9 1 +set 0x6613E175 1)
+          [ -n "${SIL_MAIN_MONITOR:-}" ] && s_argv+=(+set r_monitor "$SIL_MAIN_MONITOR")
+          [ -n "$hz" ] && s_argv+=(+set 0xDB27C739 "$hz.00 Hz")
+          if [ "$first" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then
+            s_argv+=(+set r_mode "${w}x$h")
+          fi
+        fi
+      elif [ "${STEAM_SCREEN:-1}" != 0 ]; then
+        s_argv+=(+set 0x72C6D8D9 1 +set 0x6613E175 1)
+        [ -n "${SIL_MAIN_MONITOR:-}" ] && s_argv+=(+set 0x5BFB3A52 "$SIL_MAIN_MONITOR")
+        [ -n "$hz" ] && s_argv+=(+set 0xDB27C739 "$hz.00 Hz")
+        if [ "$first" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then
+          s_argv+=(+set 0x118929AD "${w}x$h")
+        fi
+      fi ;;
+    h2)
+      # Modern Warfare 2 Campaign Remastered (H2-Mod): Borderless Fullscreen
+      # (0x72C6D8D9=1, 0x6613E175=1) keeps Cmd+Tab, screenshots and screen
+      # recording working cleanly; r_mode is only passed on first launch so
+      # in-game resolution changes (e.g. 2560x1440) stay saved.
+      if [ "${STEAM_SCREEN:-1}" != 0 ]; then
+        s_argv+=(+set 0x72C6D8D9 1 +set 0x6613E175 1)
+        [ -n "$hz" ] && s_argv+=(+set 0xDB27C739 "$hz.00 Hz")
+        if [ "$first" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then
+          s_argv+=(+set r_mode "${w}x$h")
+        fi
+      fi
+      [ "${MW2R_AUTO_UPDATE:-0}" != 1 ] && s_argv+=(+set cg_auto_update 0) ;;
   esac
   # The games' own controller support (World at War, Black Ops): on, with
   # console aim as Siliconium sets it for Plutonium (CONSOLE_AIM=0: off)
@@ -431,6 +488,152 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       [ -n "$w" ] && [ -n "$h" ] && steam_setcl "$f" 1984923617 "${w}x$h"
       [ -n "$hz" ] && steam_setcl "$f" -1226230005 "$hz.00 Hz"
       return 0 ;;
+    mwr)
+      # Call of Duty 4: Modern Warfare Remastered (h1 engine):
+      #   - Vanilla SP (h1_sp64_ship.exe): players2/config.cfg, hashed seta 0x...
+      #     0x5BFB3A52 = r_monitor          0x118929AD = r_mode ("1920x1080")
+      #     0xDB27C739 = r_refreshRate      0x72C6D8D9 = r_fullscreen
+      #     0x6613E175 = r_fullscreenWindow 0x2950CB6D = r_preloadShaders
+      #     0x8BF035B2 = r_preloadShadersAfterCinematic
+      #     0x6012A6FF = r_vsync            0x168987A1 = r_texFilterAnisoMax
+      #   - Horizon MW (hmw-mod.exe): players2/user/config_mp.cfg, resolves
+      #     r_monitor, r_mode, r_preloadShaders, r_vsync, r_texFilterAnisoMax,
+      #     com_maxfps by name and the rest by the h1 hashes above.
+      sub=$(steam_subdir "$dir" players2)
+      if [ "${s_client:-}" = horizonmw ]; then
+        on H1_SCREEN || return 0
+        mkdir -p "$sub" "$marks" || return 0
+        f="$sub/config_mp.cfg"
+        [ -f "$f" ] || : > "$f"
+        local hmw_pairs=()
+        [ -n "${SIL_MAIN_MONITOR:-}" ] && hmw_pairs+=("r_monitor=$SIL_MAIN_MONITOR")
+        if [ -n "$w" ] && [ -n "$h" ]; then
+          hmw_pairs+=("r_mode=${w}x$h")
+        fi
+        [ -n "$hz" ] && hmw_pairs+=("0xDB27C739=$hz.00 Hz")
+        hmw_pairs+=(0x72C6D8D9=1 0x6613E175=1)
+        if [ "${MWR_PRELOAD:-0}" = 1 ]; then
+          hmw_pairs+=(r_preloadShaders=1 0x8BF035B2=0)
+        else
+          hmw_pairs+=(r_preloadShaders=0 0x8BF035B2=0)
+        fi
+        if [ ! -f "$marks/.defaults-horizonmw" ]; then
+          hmw_pairs+=(r_vsync=0 r_texFilterAnisoMax=16 com_maxfps=0)
+          : > "$marks/.defaults-horizonmw"
+        fi
+        steam_cfg_batch "$f" "${hmw_pairs[@]}"
+        return 0
+      fi
+      mkdir -p "$sub" "$marks" || return 0
+      case "$s_part" in mp) f="$sub/config_mp.cfg" ;; *) f="$sub/config.cfg" ;; esac
+      [ -f "$f" ] || : > "$f"
+      local h1_pairs=()
+      if [ "${STEAM_SCREEN:-1}" != 0 ]; then
+        [ -n "${SIL_MAIN_MONITOR:-}" ] && h1_pairs+=("0x5BFB3A52=$SIL_MAIN_MONITOR")
+        if [ -n "$w" ] && [ -n "$h" ]; then
+          h1_pairs+=("0x118929AD=${w}x$h")
+        fi
+        [ -n "$hz" ] && h1_pairs+=("0xDB27C739=$hz.00 Hz")
+        h1_pairs+=(0x72C6D8D9=1 0x6613E175=1)
+      fi
+      if [ "${MWR_PRELOAD:-0}" = 1 ]; then
+        h1_pairs+=(0x2950CB6D=1 0x8BF035B2=0)
+      else
+        h1_pairs+=(0x2950CB6D=0 0x8BF035B2=0)
+      fi
+      if [ ! -f "$marks/.defaults-mwr-$s_part-v2" ]; then
+        local h1_vmem=0.80 h1_picmip=0
+        if [ "${SIL_RAM_GB:-16}" -le 8 ]; then
+          h1_vmem=0.60 h1_picmip=1
+        fi
+        h1_pairs+=(0x6012A6FF=0 0x168987A1=8
+                   0xA42A64D5=All 0xAA43BEFB=Disabled 0x99435B40=Disabled
+                   0x2CF72D9E=FXAA 0xED3C2D60=0 0x559BE264=4
+                   0x4A2D6B61=0 0x7B0FAEDC=0 0x2F6F0B0F=0
+                   "0xFD7E2506=$h1_vmem")
+        [ "$h1_picmip" != 0 ] && h1_pairs+=("0xE6B7FE18=$h1_picmip" "0x74AC4725=$h1_picmip" "0x5AC2DFA2=$h1_picmip")
+        : > "$marks/.defaults-mwr-$s_part-v2"
+      fi
+      steam_cfg_batch "$f" "${h1_pairs[@]}"
+      return 0 ;;
+    mw2r)
+      # Modern Warfare 2 Campaign Remastered via H2-Mod (h2 engine): H2-Mod
+      # keeps its profile in players2/h2-mod/config.cfg, resolving r_mode /
+      # r_vsync / r_depthPrepass / r_postAA / sm_cacheSunShadow / com_maxfps by
+      # name and the remaining Sledgehammer/Beenox H2 dvars by hash:
+      #   0x5BFB3A52 = r_monitor          0xDB27C739 = r_refreshRate
+      #   0x72C6D8D9 = r_fullscreen       0x6613E175 = r_fullscreenWindow
+      #   0x2950CB6D = r_preloadShaders   0x8BF035B2 = r_preloadShadersAfterCinematic
+      #   0x2A70F30B = r_renderResolutionNative  0x4675958A = r_renderResolution
+      #   0xFD7E2506 = r_videoMemoryScale 0xED3C2D60 = r_uav_overlap
+      #   0xE6B7FE18 = r_picmip           0x74AC4725 = r_picmip_bump
+      #   0x5AC2DFA2 = r_picmip_spec      0x2F6F0B0F = r_fill_texture_memory
+      #   0x4996A1BD = r_ssaoLimit        0xBC06745C = r_mdaoLimit
+      #   0x78FF9C00 = r_sssLimit         0x7B0FAEDC = r_mbLimit
+      #   0x4A2D6B61 = r_dof_limit        0x559BE264 = r_dlightForceLimit
+      #   0xE6D365B0 = sm_tileResolution
+      # Adapts to the player's desktop resolution ($w x $h) in Borderless
+      # Fullscreen (0x6613E175=1) for reliable Cmd+Tab, screenshots and screen
+      # recording. On unified-memory Macs (<=18 GB), caps r_videoMemoryScale,
+      # disables cached sun shadows (which bloated VRAM by ~2 GB and caused
+      # Metal kIOGPUCommandBufferCallbackErrorOutOfMemory failures), enables
+      # early-Z depth prepass (r_depthPrepass=All), disables UAV overlap and
+      # heavy post-processing (SMAA/DoF/MDAO/SSS), and uses High textures
+      # (picmip=1) so FPS matches MWR/Horizon MW smoothly with zero OOMs.
+      sub=$(steam_subdir "$dir" players2)
+      mkdir -p "$sub/h2-mod" "$marks" || return 0
+      f="$sub/h2-mod/config.cfg"
+      [ -f "$f" ] || : > "$f"
+      local h2_pairs=()
+      if [ "${STEAM_SCREEN:-1}" != 0 ]; then
+        [ -n "${SIL_MAIN_MONITOR:-}" ] && h2_pairs+=("0x5BFB3A52=$SIL_MAIN_MONITOR")
+        if [ -n "$w" ] && [ -n "$h" ] && ! grep -q '^seta r_mode "[0-9]' "$f" 2>/dev/null; then
+          h2_pairs+=("r_mode=${w}x$h")
+        fi
+        [ -n "$hz" ] && h2_pairs+=("0xDB27C739=$hz.00 Hz")
+        h2_pairs+=(0x72C6D8D9=1 0x6613E175=1)
+      fi
+      if [ "${MW2R_PRELOAD:-0}" = 1 ]; then
+        h2_pairs+=(0x2950CB6D=1 0x8BF035B2=0)
+      else
+        h2_pairs+=(0x2950CB6D=0 0x8BF035B2=0)
+      fi
+      if [ "${MW2R_AUTO_UPDATE:-0}" != 1 ]; then
+        h2_pairs+=(cg_auto_update=0)
+      fi
+      h2_pairs+=(0x2F6F0B0F=0)
+      if [ ! -f "$marks/.defaults-mw2r-sp-v3" ]; then
+        local h2_vmem=0.70 h2_picmip=0 h2_shadow=Normal h2_ssao=1 h2_scale=1.0 h2_native=1 h2_mp=""
+        if [ "${SIL_RAM_GB:-16}" -le 8 ]; then
+          h2_vmem=0.45 h2_picmip=2 h2_shadow=Low h2_ssao=0
+        elif [ "${SIL_RAM_GB:-16}" -le 18 ]; then
+          h2_vmem=0.55 h2_picmip=1 h2_shadow=Normal
+          [ "${SIL_GPU_CORES:-16}" -le 10 ] && h2_ssao=0
+        fi
+        if [ -n "$w" ] && [ -n "$h" ]; then
+          h2_pairs+=("r_mode=${w}x$h")
+          if [ "${w:-0}" -ge 3200 ] && [ "${SIL_GPU_CORES:-16}" -le 20 ]; then
+            h2_scale=0.65 h2_native=0
+          elif [ "${w:-0}" -ge 2000 ] && [ "${SIL_GPU_CORES:-16}" -le 20 ]; then
+            h2_scale=0.75 h2_native=0
+          elif [ "${w:-0}" -ge 1900 ] && [ "${SIL_GPU_CORES:-16}" -le 10 ]; then
+            h2_scale=0.85 h2_native=0
+          fi
+          h2_mp=$(awk -v w="$w" -v h="$h" -v s="$h2_scale" 'BEGIN { printf "%.4f", (w * s * h * s) / 1000000.0 }')
+          [ -n "$h2_mp" ] && h2_pairs+=("0x2A70F30B=$h2_native" "0x4675958A=$h2_mp")
+        fi
+        h2_pairs+=(r_vsync=0 r_texFilterAnisoMax=8 com_maxfps=0
+                   r_depthPrepass=All r_postAA=FXAA
+                   sm_cacheSunShadow=Disabled sm_cacheSpotShadows=Disabled
+                   0xED3C2D60=0 0x559BE264=4
+                   "0xE6D365B0=$h2_shadow" "0x4996A1BD=$h2_ssao"
+                   0xBC06745C=0 0x78FF9C00=0 0x7B0FAEDC=0 0x4A2D6B61=0
+                   "0xE6B7FE18=$h2_picmip" "0x74AC4725=$h2_picmip" "0x5AC2DFA2=$h2_picmip"
+                   "0xFD7E2506=$h2_vmem")
+        : > "$marks/.defaults-mw2r-sp-v3"
+      fi
+      steam_cfg_batch "$f" "${h2_pairs[@]}"
+      return 0 ;;
     wwii)
       # WWII: the campaign's profile is players2/user_config.cfg (made on its
       # first start, 2026-11-22: seta r_mode "1280x720", seta r_refreshRate
@@ -583,10 +786,11 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
 # multiplayer locks cg_fov). Every time: the display's refresh rate, the frame
 # cap at it and no vsync (the cap paces the frames).
 steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
-  local f=$1 w=$2 h=$3 hz=$4 marks=$5 m fov cur q3_pairs=()
+  local f=$1 w=$2 h=$3 hz=$4 marks=$5 m qm fov cur q3_pairs=()
   m="$marks/.config-$(basename "$f")"
+  qm="$marks/.q3-quality-v1-$(basename "$f")"
   if [ ! -f "$m" ]; then
-    q3_pairs+=(r_fullscreen=1 com_hunkmegs=256 r_picmip=0 r_texturebits=32 r_texturemode=GL_LINEAR_MIPMAP_LINEAR)
+    q3_pairs+=(com_recommendedSet=1 r_fullscreen=1 com_hunkmegs=256 r_picmip=0 r_picmip2=0 r_lodbias=0 r_texturebits=32 r_texturemode=GL_LINEAR_MIPMAP_LINEAR r_ext_texture_filter_anisotropic=1)
     if [ -n "$w" ] && [ -n "$h" ]; then
       q3_pairs+=(r_mode=-1 "r_customwidth=$w" "r_customheight=$h")
       if [ "$(basename "$f")" = config.cfg ] || [ "$(basename "$f")" = uoconfig.cfg ]; then
@@ -596,6 +800,13 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
       fi
     fi
     : > "$m"
+    : > "$qm"
+  elif [ ! -f "$qm" ]; then
+    # One-time upgrade for installs previously downgraded by CoD1/UO's first-run
+    # configure.csv (sys_vidMB 128 -> picmip 1, picmip2 1, texturebits 0,
+    # bilinear, no anisotropy).
+    q3_pairs+=(com_recommendedSet=1 com_hunkmegs=256 r_picmip=0 r_picmip2=0 r_lodbias=0 r_texturebits=32 r_texturemode=GL_LINEAR_MIPMAP_LINEAR r_ext_texture_filter_anisotropic=1)
+    : > "$qm"
   fi
   # a custom size larger than the display comes back to the display's
   if [ -n "$w" ] && [ -n "$h" ]; then
@@ -606,14 +817,21 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
   fi
   if [ -n "$hz" ]; then
     q3_pairs+=("r_displayRefresh=$hz")
-    if [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ]; then
+    if [ "${m_mod:-none}" = cod1plus ]; then
+      local c1p_cap=${maxfps:-$hz}
+      [ "${c1p_cap:-0}" -le 0 ] 2>/dev/null && c1p_cap=$hz
+      [ "${c1p_cap:-125}" -lt 43 ] 2>/dev/null && c1p_cap=125
+      [ "${c1p_cap:-125}" -gt 250 ] 2>/dev/null && c1p_cap=250
+      q3_pairs+=("com_maxfps=$c1p_cap")
+    elif [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ]; then
       q3_pairs+=(com_maxfps=0)
     else
       q3_pairs+=("com_maxfps=$hz")
     fi
   fi
   # no vsync (frame cap paces cleanly) and raw mouse defaults
-  q3_pairs+=(r_swapInterval=0 m_filter=0 cl_mouseAccel=0)
+  if [ "${SKIP_INTRO:-1}" != 0 ]; then q3_pairs+=(com_introPlayed=1); else q3_pairs+=(com_introPlayed=0); fi
+  q3_pairs+=(com_recommendedSet=1 r_swapInterval=0 m_filter=0 cl_mouseAccel=0)
   steam_cfg_batch "$f" "${q3_pairs[@]}"
 }
 

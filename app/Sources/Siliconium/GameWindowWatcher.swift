@@ -8,6 +8,7 @@ struct GameWindowTarget {
     var plutoniumMode: String? = nil
     var startsOutsideScript = false
     var isBOIII = false
+    var isIW8 = false
     var acceptsFullscreenWindows = false
     /// Call of Duty / United Offensive / Call of Duty 2 / WWII (Steam, campaign and multiplayer): their
     /// fullscreen window sits at a raised level (21; CoD2 captured: shielding
@@ -31,6 +32,8 @@ struct GameWindowTarget {
         // IW7-Mod maps the game into its own process (iw7-mod.exe), which
         // opens the game's exclusive-fullscreen window (as Steam's iw7_ship.exe)
         case .iw7mod: .init(executable: "iw7-mod.exe", acceptsFullscreenWindows: true)
+        case .horizonmw: .init(executable: "hmw-mod.exe", acceptsFullscreenWindows: true)
+        case .iw8mod: .init(executable: "ModernWarfare.exe", isIW8: true, acceptsFullscreenWindows: true, acceptsRaisedWindows: true)
         case .plutonium, .ownFiles, .alterware: .init(executable: "")
         }
     }
@@ -92,6 +95,18 @@ struct GameWindowTarget {
                              parts[1].lowercased().hasSuffix("plutonium-bootstrapper-win32.exe") else { return false }
                        return Self.isPlutoniumMode(plutoniumMode, pid: owner)
                    }) { return pid }
+            }
+        }
+        if isIW8 {
+            // Under MetalSharp-Wine linuxhost (wsd), the game window's owner
+            // is "IW8-Mod" (skip the ~658x400 iw8-mod console; wait for the
+            // main 3D renderer window >= 800 px wide).
+            for window in visibleWindows {
+                guard (window[kCGWindowOwnerName as String] as? String) == "IW8-Mod",
+                      let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                      (bounds["Width"] ?? 0) >= 800,
+                      let pid = window[kCGWindowOwnerPID as String] as? Int32 else { continue }
+                return pid
             }
         }
         let owners = Set(visibleWindows.compactMap { $0[kCGWindowOwnerPID as String] as? Int32 })
@@ -420,7 +435,7 @@ struct DisplayInfo: Equatable {
     var whyText: String {
         if !holds { return "Display mode switching is off in Settings (DISPLAY_MODE=0): games use the desktop's mode as it is." }
         if isSmartHiDPI {
-            return "Smart HiDPI is active on your scaled desktop: Direct3D 9 games on mtld3d (CoD 1, UO, CoD 2, CoD4, WaW, BO1, MW2, MW3) and Black Ops II keep your sharp HiDPI desktop at full \(runHz) Hz with no mode switch. Heavy Direct3D 11 games (BO3, AW, IW, WWII, BO4) and DXVK fallback switch to 1x so macOS doesn't render them at \(pixelWidth)×\(pixelHeight); your mode comes back when the game ends."
+            return "Smart HiDPI is active on your scaled desktop: Direct3D 9 games on mtld3d (CoD 1, UO, CoD 2, CoD4, WaW, BO1, MW2, MW3) and Black Ops II keep your sharp HiDPI desktop at full \(runHz) Hz with no mode switch. Heavy Direct3D 11/12 games (BO3, AW, IW, MWR, WWII, BO4, MW2R, MW 2019) and DXVK fallback switch to 1x so macOS doesn't render them at \(pixelWidth)×\(pixelHeight); your mode comes back when the game ends."
         }
         switch plan {
         case "kept":

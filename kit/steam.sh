@@ -63,6 +63,7 @@ ghosts 209160:Campaign 209170:Multiplayer
 aw 209650:Campaign 209660:Multiplayer
 bo3 311210:Game
 iw 292730:Game
+mwr 393080:Campaign 393100:Multiplayer
 wwii 476600:Campaign 476620:Multiplayer
 EOF
 }
@@ -152,15 +153,24 @@ dlc_count() {
     sed -n -E 's/^[[:space:]]*"dlcappid"[[:space:]]*"([0-9]+)"/\1/p' "$m"
   done | sort -u | grep -c .
 }
-# A game is installed when its main app is and none of its other apps is
-# still downloading; apps the account does not own are never downloaded
+# A game is installed when any of its apps is installed and none is still
+# downloading (e.g. a player who only downloaded MWR Multiplayer for Horizon MW
+# can play it right away and still gets "Download the rest" for Campaign).
 game_state() {
-  local main extra s
-  read -r main extra <<< "$(apps_of "$1")"
-  s=$(app_state "$main")
-  [ "$s" = installed ] || { echo "$s"; return; }
-  for a in $extra; do [ "$(app_state "$a")" = downloading ] && { echo downloading; return; }; done
-  echo installed
+  local a s any_inst=0
+  for a in $(apps_of "$1"); do
+    s=$(app_state "$a")
+    [ "$s" = downloading ] && { echo downloading; return; }
+    [ "$s" = installed ] && any_inst=1
+  done
+  [ "$any_inst" = 1 ] && echo installed || echo missing
+}
+game_dir() {
+  local a d
+  for a in $(apps_of "$1"); do
+    d=$(gamedir "$a")
+    [ -n "$d" ] && { echo "$d"; return; }
+  done
 }
 
 # Steam's web windows draw with the engine's steamwebhelper fix (ntdll); the
@@ -184,7 +194,7 @@ overlay_off() {
 # that part itself: Steam's launch options of these apps put silrelay.exe in
 # front, and tools/steam-relay.sh (beside Steam) starts the part through
 # launch.sh, with Siliconium's settings and fixes (tools/silrelay.c).
-relay_apps="209650 209660 202970 202990 212910 42700 42710 10180 10190 42680 42690 209160 209170"
+relay_apps="209650 209660 202970 202990 212910 42700 42710 10180 10190 42680 42690 209160 209170 393080 393100"
 relay_setup() {
   local pub="$WINEPREFIX/drive_c/users/Public/Siliconium"
   mkdir -p "$pub/relay" || return 1
@@ -294,7 +304,7 @@ library)
     for p in $parts; do list+="${p#*:}:$(app_state "${p%%:*}"),"; done
     # (6th field: the game's tools, as <name>:<state>; 7th: ownership yes|no|unknown)
     for p in $(tools | awk -v id="$id" '$1 == id { $1 = ""; print }'); do tl+="${p#*:}:$(app_state "${p%%:*}"),"; done
-    printf '%s|%s|%s|%s|%s|%s|%s\n' "$id" "$st" "$(gamedir "$main")" "${list%,}" "$(dlc_count "$id")" "${tl%,}" "$own"
+    printf '%s|%s|%s|%s|%s|%s|%s\n' "$id" "$st" "$(game_dir "$id")" "${list%,}" "$(dlc_count "$id")" "${tl%,}" "$own"
   done
   ;;
 setup)

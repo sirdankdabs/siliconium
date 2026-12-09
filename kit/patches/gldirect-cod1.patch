@@ -1,28 +1,3 @@
-GLDirect 5 (github.com/MrRendroc/gldirect, commit 69ed709; SciTech Software's
-GLDirect, MIT, with Mesa 6.0, MIT) as Siliconium builds it for Call of Duty
-(Steam): kit/payload/steam/cod1-gl/opengl32.dll, OpenGL 1.x on Direct3D 9,
-which DXVK then runs on Vulkan/Metal.
-
-- mingw-w64 port: include paths with forward slashes, SEH compatibility and
-  static declarations (src/mingw_compat.h, forced in with -include).
-- Mesa extension strings and S3TC (DXT1/3/5 compressed textures) in the driver:
-  Call of Duty needs them to draw its world.
-- Compiled-effect cache through d3dcompiler_43 (Wine's D3DX effect compiler
-  lacks fx_2_0 in D3DCompile), effects compiled on a worker thread, fewer effect
-  variants (disabled texture units and lights out of the key, sampler states set
-  on the device), effect table bound (a full table crashed).
-- Direct glDrawElements path, lit-without-lights HLSL fix, intro movies visible
-  on non-4:3 displays.
-- GL alpha test and GL fog done in the generated pixel shader (clip / lerp)
-  instead of by Direct3D's alpha test and fog stage (through DXVK and MoltenVK
-  those drew United Offensive's pines without branches, its treeline cards
-  opaque and distant scenery without fog); directional lights in eye
-  coordinates as GL defines them (models were lit from the wrong side).
-  GLD_SHADER_ALPHATEST=0 / GLD_SHADER_FOG=0 / GLD_LIGHT_EYEDIR=0: as before.
-- src/gld_prof.c: optional sampling profiler (off unless GLD_PROFILE is set).
-
-Build: see TESTING.md ("GLDirect"). Apply with `git apply` on 69ed709.
-
 diff --git a/mesa/include/GL/wmesa.h b/mesa/include/GL/wmesa.h
 index dc1ec89..f94c952 100644
 --- a/mesa/include/GL/wmesa.h
@@ -36,6 +11,24 @@ index dc1ec89..f94c952 100644
  
  #pragma warning (disable:4273)
  #pragma warning( disable : 4244 ) /* '=' : conversion from 'const double ' to 'float ', possible loss of data */
+diff --git a/src/dll_main.c b/src/dll_main.c
+index bef4dd6..af0375a 100644
+--- a/src/dll_main.c
++++ b/src/dll_main.c
+@@ -722,6 +722,13 @@ int WINAPI DllMain(
+ 		// Init defaults
+ 		gldInitGlobals();
+ 
++		// Siliconium: intercept SetDeviceGammaRamp/GetDeviceGammaRamp so CoD1/UO
++		// apply brightness in GPU shader without modifying macOS display gamma.
++		{
++			extern void gldInstallGammaHook(void);
++			gldInstallGammaHook();
++		}
++
+         // Defer rest of DLL initialization to 1st WGL function call
+ 		break;
+ 
 diff --git a/src/dx9/gld5_driver.c b/src/dx9/gld5_driver.c
 index a6eb8e8..371cdd7 100644
 --- a/src/dx9/gld5_driver.c
@@ -117,7 +110,7 @@ index a6eb8e8..371cdd7 100644
      ctx->Driver.CopyTexImage1D          = gldCopyTexImage1D_DX9; //NULL;
      ctx->Driver.CopyTexImage2D          = gldCopyTexImage2D_DX9; //NULL;
 diff --git a/src/dx9/gld5_extensions.c b/src/dx9/gld5_extensions.c
-index d184e9f..984866f 100644
+index d184e9f..9be3edc 100644
 --- a/src/dx9/gld5_extensions.c
 +++ b/src/dx9/gld5_extensions.c
 @@ -145,6 +145,18 @@ GLD_extension GLD_extList[] = {
@@ -139,7 +132,7 @@ index d184e9f..984866f 100644
      {	(PROC)glLockArraysEXT,			"glLockArraysEXT"			},
      {	(PROC)glUnlockArraysEXT,		"glUnlockArraysEXT"			},
  	{	NULL,							"\0"						}
-@@ -296,6 +308,10 @@ void gldEnableExtensions_DX9(
+@@ -296,6 +308,11 @@ void gldEnableExtensions_DX9(
  	const char *gld_enable_extensions[] = {
  		"GL_EXT_texture_env_add",	// Quake 3
  		"GL_ARB_texture_env_add",	// Quake 3
@@ -147,14 +140,28 @@ index d184e9f..984866f 100644
 +		// otherwise): DXT blocks go to Direct3D's DXT textures as they are
 +		"GL_ARB_texture_compression",
 +		"GL_EXT_texture_compression_s3tc",
++		"GL_EXT_texture_filter_anisotropic",
  		NULL
  	};
  	
 diff --git a/src/dx9/gld5_texture.c b/src/dx9/gld5_texture.c
-index dfc84a0..cacf9ea 100644
+index dfc84a0..d2773fc 100644
 --- a/src/dx9/gld5_texture.c
 +++ b/src/dx9/gld5_texture.c
-@@ -573,6 +573,21 @@ D3DFORMAT _gldGLFormatToD3DFormat(
+@@ -560,7 +560,11 @@ D3DFORMAT _gldGLFormatToD3DFormat(
+ 	case GL_RGB10:
+ 	case GL_RGB12:
+ 	case GL_RGB16:
+-		return D3DFMT_R8G8B8;
++		// D3DFMT_X8R8G8B8 instead of D3DFMT_R8G8B8: DXVK rejected R8G8B8 and fell back
++		// to X8R8G8B8, while mtld3d accepts R8G8B8 (24-bit) where Mesa 6.0's
++		// _mesa_transfer_teximage leaves GL_RGBA->MESA_FORMAT_RGB888 zeroed (black),
++		// blanking every GL_RGB8 texture (CoD1 MP menu background, lightmaps, UI).
++		return D3DFMT_X8R8G8B8;
+ 	case GL_RGBA4:
+ 		return D3DFMT_A4R4G4B4;
+ 	case 4:
+@@ -573,6 +577,21 @@ D3DFORMAT _gldGLFormatToD3DFormat(
  		return D3DFMT_A8R8G8B8;
  	case GL_RGB5_A1:
  		return D3DFMT_A1R5G5B5;
@@ -176,7 +183,16 @@ index dfc84a0..cacf9ea 100644
  	}
  
  	// Return an acceptable default
-@@ -1477,6 +1492,19 @@ const struct gl_texture_format* gld_ChooseTextureFormat_DX9(
+@@ -1373,7 +1392,7 @@ void _gldAllocateTexture(
+ 		D3DSURFACE_DESC d3dsd;
+ 		_GLD_DX9_TEX(GetLevelDesc(pTex, 0, &d3dsd));
+ 		// Release existing texture if not compatible
+-		if ((d3dsd.Width == texImage->Width) || 
++		if ((d3dsd.Width == texImage->Width) && 
+ 			(d3dsd.Height == texImage->Height))
+ 		{
+ 			return; // Keep the existing texture
+@@ -1477,6 +1496,19 @@ const struct gl_texture_format* gld_ChooseTextureFormat_DX9(
  		return &_mesa_texformat_argb8888;
  	case GL_RGB5_A1:
  		return &_mesa_texformat_argb1555;
@@ -196,7 +212,7 @@ index dfc84a0..cacf9ea 100644
  	default:
  		_mesa_problem(NULL, "unexpected format in fxDDChooseTextureFormat");
  		return NULL;
-@@ -1641,6 +1669,9 @@ void gld_TexImage2D_DX9(
+@@ -1641,6 +1673,9 @@ void gld_TexImage2D_DX9(
  	if (!tObj || !texImage)
  		return;
  
@@ -206,7 +222,7 @@ index dfc84a0..cacf9ea 100644
  	// GLQUAKE FIX
  	// Test for input alpha data with non-alpha internalformat
  	if (((internalFormat==3) || (internalFormat==GL_RGB)) && (format==GL_RGBA)) {
-@@ -1873,6 +1904,21 @@ void gld_TexSubImage2D_DX9( GLcontext *ctx, GLenum target, GLint level,
+@@ -1873,6 +1908,21 @@ void gld_TexSubImage2D_DX9( GLcontext *ctx, GLenum target, GLint level,
  	if (!tObj || !texImage)
  		return;
  
@@ -228,7 +244,7 @@ index dfc84a0..cacf9ea 100644
  	pTex = (IDirect3DTexture9*)tObj->DriverData;
  	if (!pTex)
  		return; // Texture has not been created
-@@ -1927,6 +1973,170 @@ void gld_TexSubImage1D_DX9( GLcontext *ctx, GLenum target, GLint level,
+@@ -1927,6 +1977,170 @@ void gld_TexSubImage1D_DX9( GLcontext *ctx, GLenum target, GLint level,
  	gld_TexSubImage2D_DX9(ctx, target, level, xoffset, 0, width, 1, format, type, pixels, packing, texObj, texImage);
  }
  
@@ -399,11 +415,46 @@ index dfc84a0..cacf9ea 100644
  //---------------------------------------------------------------------------
  
  void gld_DeleteTexture_DX9(
+@@ -2027,9 +2241,13 @@ void gldUpdateTextureUnit(
+ 	}
+ 
+ 	// Texture parameters
++	DWORD aniso = (tObj->MaxAnisotropy >= 2.0f) ? (DWORD)(tObj->MaxAnisotropy + 0.5f) : 1;
++	if (aniso > 16) aniso = 16;
+ 	_gldConvertMinFilter(tObj->MinFilter, &minfilter, &mipfilter);
++	if (aniso > 1 && minfilter == D3DTEXF_LINEAR) minfilter = D3DTEXF_ANISOTROPIC;
+ 	_GLD_DX9_DEV(SetSamplerState(gld->pDev, unit, D3DSAMP_MINFILTER, minfilter));
+ 	_GLD_DX9_DEV(SetSamplerState(gld->pDev, unit, D3DSAMP_MIPFILTER, mipfilter));
++	_GLD_DX9_DEV(SetSamplerState(gld->pDev, unit, D3DSAMP_MAXANISOTROPY, aniso));
+ 	_GLD_DX9_DEV(SetSamplerState(gld->pDev, unit, D3DSAMP_MAGFILTER, _gldConvertMagFilter(tObj->MagFilter)));
+ 	_GLD_DX9_DEV(SetSamplerState(gld->pDev, unit, D3DSAMP_ADDRESSU, _gldConvertWrap(tObj->WrapS)));
+ 	_GLD_DX9_DEV(SetSamplerState(gld->pDev, unit, D3DSAMP_ADDRESSV, _gldConvertWrap(tObj->WrapT)));
 diff --git a/src/dx9/gld5_wgl.c b/src/dx9/gld5_wgl.c
-index 070451d..0033e92 100644
+index 070451d..acde971 100644
 --- a/src/dx9/gld5_wgl.c
 +++ b/src/dx9/gld5_wgl.c
-@@ -627,7 +627,7 @@ BOOL gldResizeDrawable_DX(
+@@ -39,6 +39,7 @@
+ #include "gld_driver.h"
+ #include "gld_dxerr9.h"
+ #include "gldirect5.h"
++#include <d3dcommon.h>
+ 
+ // Copied from gld_context.c
+ #define GLDERR_NONE     0
+@@ -56,6 +57,7 @@ extern char *szLameWarning;
+ 
+ extern void _gld_mesa_warning(GLcontext *, char *);
+ extern void _gld_mesa_fatal(GLcontext *, char *);
++static void _gldReleaseGammaResources(GLD_driver_dx9 *gld);
+ 
+ HRESULT _gldDrawPixels(
+ 	GLcontext *ctx,
+@@ -623,11 +625,12 @@ BOOL gldResizeDrawable_DX(
+ 	}
+ 
+ 	// Release POOL_DEFAULT objects before Reset()
++	_gldReleaseGammaResources(gld);
+ 	_gldDestroyPrimitiveBuffer(gld);
  
  	// Notify Effects of impending Reset
  	for (i=0; i<gld->nEffects; i++) {
@@ -412,7 +463,7 @@ index 070451d..0033e92 100644
  	}
  
  	// Clear the presentation parameters (sets all members to zero)
-@@ -729,7 +729,7 @@ BOOL gldResizeDrawable_DX(
+@@ -729,7 +732,7 @@ BOOL gldResizeDrawable_DX(
  
  	// Notify Effects that Reset has been called
  	for (i=0; i<gld->nEffects; i++) {
@@ -421,10 +472,315 @@ index 070451d..0033e92 100644
  	}
  
  	// Necessary for D3D HW TnL resize when normals not present.(DaveM)
-@@ -1195,6 +1195,11 @@ BOOL gldInitialiseMesa_DX(
+@@ -774,6 +777,7 @@ BOOL gldDestroyDrawable_DX(
+ 	lpCtx = (GLD_driver_dx9*)ctx->glPriv;
+ 
+ 	// Release buffers used to build up and render primitives
++	_gldReleaseGammaResources(lpCtx);
+ 	_gldDestroyPrimitiveBuffer(lpCtx);
+ 
+ 	// Release vertex declaration
+@@ -1195,6 +1199,308 @@ BOOL gldInitialiseMesa_DX(
  
  //---------------------------------------------------------------------------
  
++// Siliconium: in-process gdi32 gamma ramp hook + D3D9 GPU LUT post-pass.
++// CoD1 / United Offensive set a ~2x overbright hardware ramp via SetDeviceGammaRamp
++// which on macOS (without Display Capture) washes out the entire desktop and other apps.
++// Intercepting SetDeviceGammaRamp/GetDeviceGammaRamp and applying the 256-entry RGB LUT
++// in a single fullscreen pixel-shader quad before Present() keeps authentic in-game
++// overbright lighting and live r_gamma brightness while NEVER touching macOS display gamma.
++static CRITICAL_SECTION	g_gldGammaCS;
++static BOOL				g_gldGammaHooked = FALSE;
++static BOOL				g_gldGammaSet = FALSE;
++static volatile BOOL	g_gldGammaNonIdentity = FALSE;
++static volatile LONG	g_gldGammaGen = 0;
++static WORD				g_gldGammaRamp[3][256];
++
++typedef HRESULT (WINAPI *GLD_PFN_D3DCOMPILE_GAMMA)(
++	const void *, SIZE_T, const char *, const void *, void *,
++	const char *, const char *, UINT, UINT, ID3D10Blob **, ID3D10Blob **);
++
++static BOOL WINAPI gld_hook_SetDeviceGammaRamp(HDC hdc, LPVOID lpRamp)
++{
++	const WORD *src = (const WORD *)lpRamp;
++	BOOL nonId = FALSE;
++	int c, i;
++	(void)hdc;
++	if (!src)
++		return FALSE;
++	for (c = 0; c < 3 && !nonId; c++) {
++		for (i = 0; i < 256; i++) {
++			int diff = (int)src[c * 256 + i] - (i * 257);
++			if (diff > 512 || diff < -512) {
++				nonId = TRUE;
++				break;
++			}
++		}
++	}
++	EnterCriticalSection(&g_gldGammaCS);
++	memcpy(g_gldGammaRamp, src, sizeof(g_gldGammaRamp));
++	g_gldGammaSet = TRUE;
++	g_gldGammaNonIdentity = nonId;
++	InterlockedIncrement(&g_gldGammaGen);
++	LeaveCriticalSection(&g_gldGammaCS);
++	return TRUE;
++}
++
++static BOOL WINAPI gld_hook_GetDeviceGammaRamp(HDC hdc, LPVOID lpRamp)
++{
++	WORD *dst = (WORD *)lpRamp;
++	int c, i;
++	(void)hdc;
++	if (!dst)
++		return FALSE;
++	EnterCriticalSection(&g_gldGammaCS);
++	if (g_gldGammaSet) {
++		memcpy(dst, g_gldGammaRamp, sizeof(g_gldGammaRamp));
++	} else {
++		for (c = 0; c < 3; c++)
++			for (i = 0; i < 256; i++)
++				dst[c * 256 + i] = (WORD)(i * 257);
++	}
++	LeaveCriticalSection(&g_gldGammaCS);
++	return TRUE;
++}
++
++static BOOL _gldPatchJmp5(void *target, void *dest)
++{
++	BYTE *p = (BYTE *)target;
++	DWORD oldProt = 0;
++	INT_PTR rel;
++	if (!p || !dest)
++		return FALSE;
++	if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &oldProt))
++		return FALSE;
++	rel = (BYTE *)dest - (p + 5);
++	p[0] = 0xE9;
++	*(DWORD *)(p + 1) = (DWORD)rel;
++	VirtualProtect(p, 5, oldProt, &oldProt);
++	FlushInstructionCache(GetCurrentProcess(), p, 5);
++	return TRUE;
++}
++
++void gldInstallGammaHook(void)
++{
++	const char *env;
++	HMODULE hGdi;
++	void *pSet, *pGet;
++	int c, i;
++
++	if (g_gldGammaHooked)
++		return;
++	env = getenv("GLD_SOFTWARE_GAMMA");
++	if (env && env[0] == '0')
++		return;
++
++	hGdi = GetModuleHandleA("gdi32.dll");
++	if (!hGdi)
++		return;
++	pSet = (void *)GetProcAddress(hGdi, "SetDeviceGammaRamp");
++	pGet = (void *)GetProcAddress(hGdi, "GetDeviceGammaRamp");
++	if (!pSet || !pGet)
++		return;
++
++	InitializeCriticalSection(&g_gldGammaCS);
++	for (c = 0; c < 3; c++)
++		for (i = 0; i < 256; i++)
++			g_gldGammaRamp[c][i] = (WORD)(i * 257);
++
++	if (_gldPatchJmp5(pSet, (void *)gld_hook_SetDeviceGammaRamp) &&
++	    _gldPatchJmp5(pGet, (void *)gld_hook_GetDeviceGammaRamp)) {
++		g_gldGammaHooked = TRUE;
++	}
++}
++
++static void _gldReleaseGammaResources(GLD_driver_dx9 *gld)
++{
++	if (!gld)
++		return;
++	SAFE_RELEASE(gld->pGammaCopyTex);
++	SAFE_RELEASE(gld->pGammaLutTex);
++	SAFE_RELEASE(gld->pGammaPS);
++	SAFE_RELEASE(gld->pGammaSB);
++	gld->dwGammaCopyW = 0;
++	gld->dwGammaCopyH = 0;
++	gld->fmtGammaCopy = D3DFMT_UNKNOWN;
++	gld->lGammaGen = -1;
++	gld->bGammaInitTried = FALSE;
++}
++
++static void _gldApplyGammaPass(GLD_driver_dx9 *gld)
++{
++	static const char szGammaHLSL[] =
++		"sampler2D sFrame : register(s0);\n"
++		"sampler2D sLut   : register(s1);\n"
++		"float4 main(float2 uv : TEXCOORD0) : COLOR0 {\n"
++		"    float4 c = tex2D(sFrame, uv);\n"
++		"    float r = tex2D(sLut, float2(c.r * (255.0/256.0) + (0.5/256.0), 0.5)).r;\n"
++		"    float g = tex2D(sLut, float2(c.g * (255.0/256.0) + (0.5/256.0), 0.5)).g;\n"
++		"    float b = tex2D(sLut, float2(c.b * (255.0/256.0) + (0.5/256.0), 0.5)).b;\n"
++		"    return float4(r, g, b, c.a);\n"
++		"}\n";
++	IDirect3DSurface9 *pBack = NULL;
++	IDirect3DSurface9 *pCopySurf = NULL;
++	D3DSURFACE_DESC desc;
++	D3DVIEWPORT9 vp;
++	LONG curGen;
++	struct { float x, y, z, rhw, u, v; } verts[4];
++	HRESULT hr;
++
++	if (!g_gldGammaHooked || !g_gldGammaNonIdentity || !gld || !gld->pDev)
++		return;
++
++	if (!gld->pGammaPS) {
++		HMODULE hComp;
++		GLD_PFN_D3DCOMPILE_GAMMA pCompile;
++		ID3D10Blob *pCode = NULL, *pErr = NULL;
++		if (gld->bGammaInitTried)
++			return;
++		gld->bGammaInitTried = TRUE;
++		gld->lGammaGen = -1;
++		hComp = LoadLibraryA("d3dcompiler_43.dll");
++		if (!hComp)
++			return;
++		pCompile = (GLD_PFN_D3DCOMPILE_GAMMA)GetProcAddress(hComp, "D3DCompile");
++		if (!pCompile)
++			return;
++		hr = pCompile(szGammaHLSL, sizeof(szGammaHLSL) - 1, NULL, NULL, NULL,
++		              "main", "ps_2_0", 0, 0, &pCode, &pErr);
++		if (pErr) pErr->lpVtbl->Release(pErr);
++		if (FAILED(hr) || !pCode)
++			return;
++		hr = IDirect3DDevice9_CreatePixelShader(gld->pDev,
++			(const DWORD *)pCode->lpVtbl->GetBufferPointer(pCode), &gld->pGammaPS);
++		pCode->lpVtbl->Release(pCode);
++		if (FAILED(hr) || !gld->pGammaPS)
++			return;
++		hr = IDirect3DDevice9_CreateTexture(gld->pDev, 256, 1, 1, 0,
++			D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &gld->pGammaLutTex, NULL);
++		if (FAILED(hr) || !gld->pGammaLutTex) {
++			SAFE_RELEASE(gld->pGammaPS);
++			return;
++		}
++		hr = IDirect3DDevice9_CreateStateBlock(gld->pDev, D3DSBT_ALL, &gld->pGammaSB);
++		if (FAILED(hr) || !gld->pGammaSB) {
++			SAFE_RELEASE(gld->pGammaLutTex);
++			SAFE_RELEASE(gld->pGammaPS);
++			return;
++		}
++	}
++
++	curGen = g_gldGammaGen;
++	if (gld->lGammaGen != curGen) {
++		WORD ramp[3][256];
++		D3DLOCKED_RECT lr;
++		EnterCriticalSection(&g_gldGammaCS);
++		memcpy(ramp, g_gldGammaRamp, sizeof(ramp));
++		curGen = g_gldGammaGen;
++		LeaveCriticalSection(&g_gldGammaCS);
++		if (SUCCEEDED(IDirect3DTexture9_LockRect(gld->pGammaLutTex, 0, &lr, NULL, 0))) {
++			DWORD *px = (DWORD *)lr.pBits;
++			int i;
++			for (i = 0; i < 256; i++) {
++				DWORD r = ((DWORD)ramp[0][i] + 128u) >> 8;
++				DWORD g = ((DWORD)ramp[1][i] + 128u) >> 8;
++				DWORD b = ((DWORD)ramp[2][i] + 128u) >> 8;
++				if (r > 255) r = 255;
++				if (g > 255) g = 255;
++				if (b > 255) b = 255;
++				px[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
++			}
++			IDirect3DTexture9_UnlockRect(gld->pGammaLutTex, 0);
++			gld->lGammaGen = curGen;
++		}
++	}
++
++	if (FAILED(IDirect3DDevice9_GetBackBuffer(gld->pDev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &pBack)) || !pBack)
++		return;
++	if (FAILED(IDirect3DSurface9_GetDesc(pBack, &desc))) {
++		IDirect3DSurface9_Release(pBack);
++		return;
++	}
++
++	if (!gld->pGammaCopyTex ||
++	    gld->dwGammaCopyW != desc.Width ||
++	    gld->dwGammaCopyH != desc.Height ||
++	    gld->fmtGammaCopy != desc.Format) {
++		SAFE_RELEASE(gld->pGammaCopyTex);
++		hr = IDirect3DDevice9_CreateTexture(gld->pDev, desc.Width, desc.Height, 1,
++			D3DUSAGE_RENDERTARGET, desc.Format, D3DPOOL_DEFAULT, &gld->pGammaCopyTex, NULL);
++		if (FAILED(hr) || !gld->pGammaCopyTex) {
++			IDirect3DSurface9_Release(pBack);
++			return;
++		}
++		gld->dwGammaCopyW = desc.Width;
++		gld->dwGammaCopyH = desc.Height;
++		gld->fmtGammaCopy = desc.Format;
++	}
++
++	if (FAILED(IDirect3DTexture9_GetSurfaceLevel(gld->pGammaCopyTex, 0, &pCopySurf)) || !pCopySurf) {
++		IDirect3DSurface9_Release(pBack);
++		return;
++	}
++
++	hr = IDirect3DDevice9_StretchRect(gld->pDev, pBack, NULL, pCopySurf, NULL, D3DTEXF_POINT);
++	if (SUCCEEDED(hr) && SUCCEEDED(IDirect3DDevice9_BeginScene(gld->pDev))) {
++		IDirect3DStateBlock9_Capture(gld->pGammaSB);
++
++		vp.X = 0; vp.Y = 0; vp.Width = desc.Width; vp.Height = desc.Height; vp.MinZ = 0.0f; vp.MaxZ = 1.0f;
++		IDirect3DDevice9_SetViewport(gld->pDev, &vp);
++		IDirect3DDevice9_SetRenderState(gld->pDev, D3DRS_ZENABLE, FALSE);
++		IDirect3DDevice9_SetRenderState(gld->pDev, D3DRS_ZWRITEENABLE, FALSE);
++		IDirect3DDevice9_SetRenderState(gld->pDev, D3DRS_ALPHABLENDENABLE, FALSE);
++		IDirect3DDevice9_SetRenderState(gld->pDev, D3DRS_ALPHATESTENABLE, FALSE);
++		IDirect3DDevice9_SetRenderState(gld->pDev, D3DRS_SCISSORTESTENABLE, FALSE);
++		IDirect3DDevice9_SetRenderState(gld->pDev, D3DRS_FOGENABLE, FALSE);
++		IDirect3DDevice9_SetRenderState(gld->pDev, D3DRS_LIGHTING, FALSE);
++		IDirect3DDevice9_SetRenderState(gld->pDev, D3DRS_CULLMODE, D3DCULL_NONE);
++		IDirect3DDevice9_SetRenderState(gld->pDev, D3DRS_STENCILENABLE, FALSE);
++		IDirect3DDevice9_SetRenderState(gld->pDev, D3DRS_SRGBWRITEENABLE, FALSE);
++		IDirect3DDevice9_SetRenderState(gld->pDev, D3DRS_COLORWRITEENABLE, 0x0Fu);
++
++		IDirect3DDevice9_SetVertexShader(gld->pDev, NULL);
++		IDirect3DDevice9_SetPixelShader(gld->pDev, gld->pGammaPS);
++		IDirect3DDevice9_SetFVF(gld->pDev, D3DFVF_XYZRHW | D3DFVF_TEX1);
++		IDirect3DDevice9_SetTexture(gld->pDev, 0, (IDirect3DBaseTexture9 *)gld->pGammaCopyTex);
++		IDirect3DDevice9_SetTexture(gld->pDev, 1, (IDirect3DBaseTexture9 *)gld->pGammaLutTex);
++
++		IDirect3DDevice9_SetSamplerState(gld->pDev, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
++		IDirect3DDevice9_SetSamplerState(gld->pDev, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
++		IDirect3DDevice9_SetSamplerState(gld->pDev, 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
++		IDirect3DDevice9_SetSamplerState(gld->pDev, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
++		IDirect3DDevice9_SetSamplerState(gld->pDev, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
++		IDirect3DDevice9_SetSamplerState(gld->pDev, 0, D3DSAMP_SRGBTEXTURE, FALSE);
++
++		IDirect3DDevice9_SetSamplerState(gld->pDev, 1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
++		IDirect3DDevice9_SetSamplerState(gld->pDev, 1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
++		IDirect3DDevice9_SetSamplerState(gld->pDev, 1, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
++		IDirect3DDevice9_SetSamplerState(gld->pDev, 1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
++		IDirect3DDevice9_SetSamplerState(gld->pDev, 1, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
++		IDirect3DDevice9_SetSamplerState(gld->pDev, 1, D3DSAMP_SRGBTEXTURE, FALSE);
++
++		verts[0].x = -0.5f;                    verts[0].y = -0.5f;                     verts[0].z = 0.0f; verts[0].rhw = 1.0f; verts[0].u = 0.0f; verts[0].v = 0.0f;
++		verts[1].x = (float)desc.Width - 0.5f; verts[1].y = -0.5f;                     verts[1].z = 0.0f; verts[1].rhw = 1.0f; verts[1].u = 1.0f; verts[1].v = 0.0f;
++		verts[2].x = -0.5f;                    verts[2].y = (float)desc.Height - 0.5f; verts[2].z = 0.0f; verts[2].rhw = 1.0f; verts[2].u = 0.0f; verts[2].v = 1.0f;
++		verts[3].x = (float)desc.Width - 0.5f; verts[3].y = (float)desc.Height - 0.5f; verts[3].z = 0.0f; verts[3].rhw = 1.0f; verts[3].u = 1.0f; verts[3].v = 1.0f;
++
++		IDirect3DDevice9_DrawPrimitiveUP(gld->pDev, D3DPT_TRIANGLESTRIP, 2, verts, sizeof(verts[0]));
++
++		IDirect3DStateBlock9_Apply(gld->pGammaSB);
++		if (gld->pVB)
++			_GLD_DX9_DEV(SetStreamSource(gld->pDev, 0, gld->pVB, 0, GLD_4D_VERTEX_SIZE));
++		if (gld->pVertDecl)
++			_GLD_DX9_DEV(SetVertexDeclaration(gld->pDev, gld->pVertDecl));
++		IDirect3DDevice9_EndScene(gld->pDev);
++	}
++
++	IDirect3DSurface9_Release(pCopySurf);
++	IDirect3DSurface9_Release(pBack);
++}
++
 +// Siliconium diagnostics: GLD_TRACE_FRAME=<n>: frame n's clears and draws in the log
 +int gldFrameNo, gldTraceThisFrame;
 +int gldCineFrame = -1000;	// last frame that uploaded a cinematic frame (gld5_texture.c)
@@ -433,7 +789,16 @@ index 070451d..0033e92 100644
  BOOL gldSwapBuffers_DX(
  	GLD_ctx *ctx,
  	HDC hDC,
-@@ -1244,6 +1249,11 @@ BOOL gldSwapBuffers_DX(
+@@ -1230,6 +1536,8 @@ BOOL gldSwapBuffers_DX(
+ 	// Determine if device is valid
+ 	hr = IDirect3DDevice9_TestCooperativeLevel(gld->pDev);
+ 	if (SUCCEEDED(hr)) {
++		// Siliconium: apply game's SetDeviceGammaRamp LUT purely on the GPU backbuffer
++		_gldApplyGammaPass(gld);
+ 		// Swap the buffers. hWnd may override the hWnd used for CreateDevice()
+ 		hr = IDirect3DDevice9_Present(gld->pDev, NULL, NULL, hWnd, NULL);
+ 		if (FAILED(hr))
+@@ -1244,6 +1552,11 @@ BOOL gldSwapBuffers_DX(
  
  	IDirect3DDevice9_BeginScene(gld->pDev);
  	ctx->bSceneStarted = TRUE;
@@ -459,7 +824,7 @@ index 7bf125d..db7ea1a 100644
  {
  	GLD_context				*gldCtx	= GLD_GET_CONTEXT(ctx);
 diff --git a/src/dx9/gld_shaders.c b/src/dx9/gld_shaders.c
-index 9f10c90..0baa35e 100644
+index 9f10c90..9b1cd57 100644
 --- a/src/dx9/gld_shaders.c
 +++ b/src/dx9/gld_shaders.c
 @@ -42,6 +42,8 @@
@@ -1144,13 +1509,13 @@ index 9f10c90..0baa35e 100644
 +void gldApplySamplers(
 +	GLD_driver_dx9 *gld)
 +{
-+	static const D3DSAMPLERSTATETYPE type[5] = {
-+		D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER, D3DSAMP_MAGFILTER, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV };
++	static const D3DSAMPLERSTATETYPE type[6] = {
++		D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER, D3DSAMP_MAGFILTER, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAXANISOTROPY };
 +	int i, k;
 +	for (i=0; i<GLD_MAX_TEXTURE_UNITS_DX9; i++) {
 +		if (!(gld->SamplerUnits & (1u << i)))
 +			continue;
-+		for (k=0; k<5; k++)
++		for (k=0; k<6; k++)
 +			IDirect3DDevice9_SetSamplerState(gld->pDev, i, type[k], gld->SamplerState[i][k]);
 +	}
 +}
@@ -1194,7 +1559,7 @@ index 9f10c90..0baa35e 100644
  				// Obtain pointers
  				const struct gl_texture_unit *glUnit	= &ctx->Texture.Unit[i];
  				GLD_effect_texunit *gldUnit				= &gldES.Texture.Unit[i];
-@@ -1699,16 +2223,27 @@ void gldUpdateShaders(
+@@ -1699,16 +2223,31 @@ void gldUpdateShaders(
  					gldUnit->_GenBitQ		= glUnit->_GenBitQ;
  				}
  				gldUnit->TexGenEnabled	= glUnit->TexGenEnabled;
@@ -1208,12 +1573,16 @@ index 9f10c90..0baa35e 100644
 -					gldUnit->WrapT			= glUnit->_Current->WrapT;
 +					const struct gl_texture_object *tObj = glUnit->_Current;
 +					D3DTEXTUREFILTERTYPE minf, mipf;
++					DWORD aniso = (tObj->MaxAnisotropy >= 2.0f) ? (DWORD)(tObj->MaxAnisotropy + 0.5f) : 1;
++					if (aniso > 16) aniso = 16;
 +					_gldConvertMinFilter(tObj->MinFilter, &minf, &mipf);
++					if (aniso > 1 && minf == D3DTEXF_LINEAR) minf = D3DTEXF_ANISOTROPIC;
 +					gld->SamplerState[i][0] = minf;
 +					gld->SamplerState[i][1] = mipf;
 +					gld->SamplerState[i][2] = (tObj->MagFilter == GL_LINEAR) ? D3DTEXF_LINEAR : D3DTEXF_POINT;
 +					gld->SamplerState[i][3] = _gldSamplerWrap(tObj->WrapS);
 +					gld->SamplerState[i][4] = _gldSamplerWrap(tObj->WrapT);
++					gld->SamplerState[i][5] = aniso;
 +					uiSamplerUnits |= UnitMask;
  				}
  			}
@@ -1226,7 +1595,7 @@ index 9f10c90..0baa35e 100644
  	//
  	// Fog
  	//
-@@ -1726,13 +2261,17 @@ void gldUpdateShaders(
+@@ -1726,13 +2265,17 @@ void gldUpdateShaders(
  		gldES.Light.TwoSide					= ctx->Light.Model.TwoSide;
  		for (i=0; i<GLD_MAX_LIGHTS_DX9; i++) {
  			gldES.Light.Light[i].Enabled	= ctx->Light.Light[i].Enabled;
@@ -1246,7 +1615,7 @@ index 9f10c90..0baa35e 100644
  	if (i < 0) {
  		gldLogMessage(GLDLOG_ERROR, "FindEffect failed\n");
  		return;
-@@ -1742,6 +2281,8 @@ void gldUpdateShaders(
+@@ -1742,6 +2285,8 @@ void gldUpdateShaders(
  	gld->iCurEffect = i;
  
  	pGLDEffect = &gld->Effects[i];
@@ -1255,7 +1624,7 @@ index 9f10c90..0baa35e 100644
  	pEffect = pGLDEffect->pEffect;
  
  	// Sanity Check
-@@ -1772,6 +2313,30 @@ void gldUpdateShaders(
+@@ -1772,6 +2317,30 @@ void gldUpdateShaders(
  
  	pHandles = &pGLDEffect->Handles;
  
@@ -1286,7 +1655,7 @@ index 9f10c90..0baa35e 100644
  	// matWorldViewProject must be set in all vertex shaders, otherwise the input vertex cannot be transformed!
  	ASSERT(pHandles->matWorldViewProject); // Sanity test in DEBUG builds
  	if (pHandles->matWorldViewProject)
-@@ -1828,6 +2393,13 @@ void gldUpdateShaders(
+@@ -1828,6 +2397,13 @@ void gldUpdateShaders(
  					gl4fToVec4(&Light.Direction, glLit->EyeDirection);
  				} else if (glLit->_Flags & LIGHT_POSITIONAL) {
  					gl4fToVec4(&Light.Position, glLit->_Position);
@@ -1300,7 +1669,7 @@ index 9f10c90..0baa35e 100644
  				} else {
  					Light.Direction = gld->LightDir[i];
  				}
-@@ -1904,6 +2476,7 @@ void gldReleaseShaders(
+@@ -1904,6 +2480,7 @@ void gldReleaseShaders(
  {
  	int i;
  
@@ -1308,7 +1677,7 @@ index 9f10c90..0baa35e 100644
  	SAFE_RELEASE(gld->pEffectPool);
  
  	for (i=0; i<gld->nEffects; i++) {
-@@ -1944,6 +2517,7 @@ void gldBeginEffect(
+@@ -1944,6 +2521,7 @@ void gldBeginEffect(
  	ID3DXEffect_Begin(pGLDEffect->pEffect, &uPasses, dwFlags);
  	ASSERT(uPasses == 1);
  	ID3DXEffect_BeginPass(pGLDEffect->pEffect, 0);
@@ -1613,7 +1982,7 @@ index 8c6511a..00689bd 100644
  	_mesa_install_exec_vtxfmt(ctx, vf);
  
 diff --git a/src/dx9/gldirect5.h b/src/dx9/gldirect5.h
-index 39c51cd..94ee2f2 100644
+index 39c51cd..391ae74 100644
 --- a/src/dx9/gldirect5.h
 +++ b/src/dx9/gldirect5.h
 @@ -269,6 +269,9 @@ typedef struct {
@@ -1648,20 +2017,37 @@ index 39c51cd..94ee2f2 100644
  } GLD_effect;
  
  //---------------------------------------------------------------------------
-@@ -439,7 +450,11 @@ typedef struct {
+@@ -439,13 +450,28 @@ typedef struct {
  	int							iLastEffect;	// Index of previous effect (or -1)
  	int							iCurEffect;		// Index of current effect (or -1)
  	int							nEffects;		// Count of current effects
 -	GLD_effect					Effects[100];	// TODO: Use linked list
 +	// Siliconium: sampler states (MIN, MIP, MAG, ADDRESSU, ADDRESSV) per unit, set on the
 +	// device instead of inside each effect (they multiplied the effects to compile)
-+	DWORD						SamplerState[GLD_MAX_TEXTURE_UNITS_DX9][5];
++	DWORD						SamplerState[GLD_MAX_TEXTURE_UNITS_DX9][6];
 +	GLuint						SamplerUnits;	// units whose SamplerState is valid
 +	GLD_effect					Effects[GLD_MAX_EFFECTS];	// Siliconium: was 100 with no bound check
  
  	// Keep track of direction of directional lights.
  	D3DXVECTOR4					LightDir[GLD_MAX_LIGHTS_DX9];
-@@ -486,6 +501,8 @@ void							gld_Bitmap_DX9(GLcontext *ctx, GLint x, GLint y, GLsizei width, GLsiz
+ 
+ 	// Viewport adjustment hack
+ 	float						fViewportY;
++
++	// Siliconium: software GPU gamma LUT pass (keeps macOS display gamma untouched)
++	IDirect3DTexture9			*pGammaCopyTex;
++	DWORD						dwGammaCopyW;
++	DWORD						dwGammaCopyH;
++	D3DFORMAT					fmtGammaCopy;
++	IDirect3DTexture9			*pGammaLutTex;
++	IDirect3DPixelShader9		*pGammaPS;
++	IDirect3DStateBlock9		*pGammaSB;
++	LONG						lGammaGen;
++	BOOL						bGammaInitTried;
+ } GLD_driver_dx9;
+ 
+ #define GLD_GET_DX9_DRIVER(c) (GLD_driver_dx9*)(c)->glPriv
+@@ -486,6 +512,8 @@ void							gld_Bitmap_DX9(GLcontext *ctx, GLint x, GLint y, GLsizei width, GLsiz
  const struct gl_texture_format*	gld_ChooseTextureFormat_DX9(GLcontext *ctx, GLint internalFormat, GLenum srcFormat, GLenum srcType);
  void							gld_TexImage2D_DX9(GLcontext *ctx, GLenum target, GLint level, GLint internalFormat, GLint width, GLint height, GLint border, GLenum format, GLenum type, const GLvoid *pixels, const struct gl_pixelstore_attrib *packing, struct gl_texture_object *tObj, struct gl_texture_image *texImage);
  void							gld_TexImage1D_DX9(GLcontext *ctx, GLenum target, GLint level, GLint internalFormat, GLint width, GLint border, GLenum format, GLenum type, const GLvoid *pixels, const struct gl_pixelstore_attrib *packing, struct gl_texture_object *texObj, struct gl_texture_image *texImage );
@@ -1670,11 +2056,12 @@ index 39c51cd..94ee2f2 100644
  void							gld_TexSubImage2D_DX9( GLcontext *ctx, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels, const struct gl_pixelstore_attrib *packing, struct gl_texture_object *texObj, struct gl_texture_image *texImage );
  void							gld_TexSubImage1D_DX9(GLcontext *ctx, GLenum target, GLint level, GLint xoffset, GLsizei width, GLenum format, GLenum type, const GLvoid *pixels, const struct gl_pixelstore_attrib *packing, struct gl_texture_object *texObj, struct gl_texture_image *texImage);
  void							gld_DeleteTexture_DX9(GLcontext *ctx, struct gl_texture_object *tObj);
-@@ -502,6 +519,11 @@ void							gldUpdateShaders(GLcontext *ctx);
+@@ -502,6 +530,12 @@ void							gldUpdateShaders(GLcontext *ctx);
  void							gldReleaseShaders(GLD_driver_dx9 *gld);
  void							gldBeginEffect(GLD_driver_dx9 *gld, int iEffect);
  void							gldEndEffect(GLD_driver_dx9 *gld, int iEffect);
 +void							gldApplySamplers(GLD_driver_dx9 *gld);
++void							gldInstallGammaHook(void);
 +BOOL							gldShaderAlphaTest(void);
 +BOOL							gldShaderFog(void);
 +// Siliconium diagnostics switch (GLD_TRACE_VP), read once
@@ -1748,34 +2135,6 @@ index 9da1f20..67431b9 100644
  	default:
  		return NULL; // Mesa will "fill in blanks" if we return NULL.
  	}
-diff --git a/src/gld_wgl.h b/src/gld_wgl.h
-index 703ef7e..2a7a9fb 100644
---- a/src/gld_wgl.h
-+++ b/src/gld_wgl.h
-@@ -46,7 +46,7 @@
- #define WIN32_LEAN_AND_MEAN
- 
- #include <windows.h>
--#include <GL\gl.h>
-+#include <GL/gl.h>
- 
- #include "gld_context.h"
- #include "gld_globals.h"
-diff --git a/src/mingw_compat.h b/src/mingw_compat.h
-new file mode 100644
-index 0000000..f61e09c
---- /dev/null
-+++ b/src/mingw_compat.h
-@@ -0,0 +1,9 @@
-+/* mingw port: GCC has no MSVC structured exception handling; the __try blocks
-+   only guard clean-up at DLL unload, so they run unguarded. */
-+#ifndef MINGW_COMPAT_H
-+#define MINGW_COMPAT_H
-+#ifdef __GNUC__
-+#define __try if (1)
-+#define __except(x) else if (0)
-+#endif
-+#endif
 diff --git a/src/gld_prof.c b/src/gld_prof.c
 new file mode 100644
 index 0000000..be4245d
@@ -1879,3 +2238,31 @@ index 0000000..be4245d
 +		THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
 +	CloseHandle(CreateThread(NULL, 0, sampler, NULL, 0, NULL));
 +}
+diff --git a/src/gld_wgl.h b/src/gld_wgl.h
+index 703ef7e..2a7a9fb 100644
+--- a/src/gld_wgl.h
++++ b/src/gld_wgl.h
+@@ -46,7 +46,7 @@
+ #define WIN32_LEAN_AND_MEAN
+ 
+ #include <windows.h>
+-#include <GL\gl.h>
++#include <GL/gl.h>
+ 
+ #include "gld_context.h"
+ #include "gld_globals.h"
+diff --git a/src/mingw_compat.h b/src/mingw_compat.h
+new file mode 100644
+index 0000000..f61e09c
+--- /dev/null
++++ b/src/mingw_compat.h
+@@ -0,0 +1,9 @@
++/* mingw port: GCC has no MSVC structured exception handling; the __try blocks
++   only guard clean-up at DLL unload, so they run unguarded. */
++#ifndef MINGW_COMPAT_H
++#define MINGW_COMPAT_H
++#ifdef __GNUC__
++#define __try if (1)
++#define __except(x) else if (0)
++#endif
++#endif
