@@ -195,14 +195,21 @@ struct SteamTitleSettingsView: View {
     let target: SteamSettingsTarget
     var close: () -> Void
     @State private var fps = "global"
+    @State private var q3Res = "native"
+    @State private var customWidth = ""
+    @State private var customHeight = ""
+    @State private var wmglStretch = "1"
     @State private var patches: [String: Bool] = [:]
 
     private var titlePatches: [SteamTitlePatch] {
         SteamTitlePatch.forTitle(target.id, isOffline: target.isOffline)
     }
     private var maxFpsKey: String { "STEAM_\(target.id.uppercased())_MAXFPS" }
+    private var q3ResKey: String { "STEAM_\(target.id.uppercased())_Q3_RES" }
+    private var wmglStretchKey: String { "STEAM_\(target.id.uppercased())_WMGL_STRETCH" }
     private var globalMaxFps: String? { state.settings["MAXFPS"] }
     private var isQ3Title: Bool { target.id == "cod1" || target.id == "uo" || target.id == "cod2" }
+    private var isCoD1GLTitle: Bool { target.id == "cod1" || target.id == "uo" }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -264,6 +271,36 @@ struct SteamTitleSettingsView: View {
                     Text("When COD1Plus (1.6X) is selected, competitive rulesets clamp com_maxfps to 43–250 (250 or No cap runs at the maximum 250 FPS; 125 or your display's refresh rate is also supported).")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
+                if isCoD1GLTitle {
+                    Picker("Resolution", selection: $q3Res) {
+                        Text("Native (display size)").tag("native")
+                        Text("1440×1080 (4:3)").tag("1440x1080")
+                        Text("1280×960 (4:3)").tag("1280x960")
+                        Text("1024×768 (4:3)").tag("1024x768")
+                        Text("Custom…").tag("custom")
+                    }
+                    if q3Res == "custom" {
+                        HStack(spacing: 8) {
+                            Text("Custom size")
+                            Spacer()
+                            TextField("Width", text: $customWidth)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 74)
+                            Text("×").foregroundStyle(.secondary)
+                            TextField("Height", text: $customHeight)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 74)
+                        }
+                        Text("Enter any width × height (e.g. 1440 × 1080), or leave blank to keep whatever you set in-game or in config_mp.cfg.")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    if q3Res != "native" {
+                        Picker("4:3 scaling", selection: $wmglStretch) {
+                            Text("Stretched (fullscreen)").tag("1")
+                            Text("Black bars (keep aspect)").tag("0")
+                        }
+                    }
+                }
             }
             Section {
                 ForEach(titlePatches) { patch in
@@ -279,6 +316,10 @@ struct SteamTitleSettingsView: View {
                     Spacer()
                     Button("Reset to defaults") {
                         fps = "global"
+                        q3Res = "native"
+                        customWidth = ""
+                        customHeight = ""
+                        wmglStretch = "1"
                         for p in titlePatches { patches[p.key] = fallbackState(for: p, in: state.settings) }
                     }
                     .buttonStyle(.link).font(.system(size: 11))
@@ -329,6 +370,27 @@ struct SteamTitleSettingsView: View {
         } else {
             fps = "global"
         }
+        if isCoD1GLTitle {
+            let savedRes = s[q3ResKey] ?? ""
+            switch savedRes {
+            case "", "native":
+                q3Res = "native"; customWidth = ""; customHeight = ""
+            case "1440x1080", "1280x960", "1024x768":
+                q3Res = savedRes; customWidth = ""; customHeight = ""
+            case "custom":
+                q3Res = "custom"; customWidth = ""; customHeight = ""
+            default:
+                let parts = savedRes.split(separator: "x", maxSplits: 1)
+                if parts.count == 2, Int(parts[0]) != nil, Int(parts[1]) != nil {
+                    q3Res = "custom"
+                    customWidth = String(parts[0])
+                    customHeight = String(parts[1])
+                } else {
+                    q3Res = "native"; customWidth = ""; customHeight = ""
+                }
+            }
+            wmglStretch = s[wmglStretchKey] == "0" ? "0" : "1"
+        }
         for p in titlePatches {
             if let explicit = s[p.key] {
                 patches[p.key] = isOn(explicit, for: p)
@@ -346,6 +408,25 @@ struct SteamTitleSettingsView: View {
             state.settings[maxFpsKey] = globalMaxFps != nil ? "auto" : nil
         } else {
             state.settings[maxFpsKey] = fps
+        }
+        if isCoD1GLTitle {
+            switch q3Res {
+            case "native":
+                state.settings[q3ResKey] = nil
+                state.settings[wmglStretchKey] = nil
+            case "custom":
+                let w = Int(customWidth.trimmingCharacters(in: .whitespaces)) ?? 0
+                let h = Int(customHeight.trimmingCharacters(in: .whitespaces)) ?? 0
+                if w >= 320 && h >= 240 && w <= 7680 && h <= 4320 {
+                    state.settings[q3ResKey] = "\(w)x\(h)"
+                } else {
+                    state.settings[q3ResKey] = "custom"
+                }
+                state.settings[wmglStretchKey] = wmglStretch == "0" ? "0" : nil
+            default:
+                state.settings[q3ResKey] = q3Res
+                state.settings[wmglStretchKey] = wmglStretch == "0" ? "0" : nil
+            }
         }
         for p in titlePatches {
             let desired = patches[p.key] ?? p.defaultOn

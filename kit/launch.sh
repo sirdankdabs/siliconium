@@ -506,7 +506,7 @@ esac
 if { [ "$t" = steam ] && [ -n "${s_id:-}" ]; } || { [ "$t" = bnet ] && [ -n "${b_id:-}" ]; }; then
   _sid_raw=${s_id:-${b_id:-}}
   _sid=$(printf '%s' "$_sid_raw" | tr '[:lower:]' '[:upper:]')
-  for _k in MAXFPS D3D9_MTLD3D X87 DISPLAY_MODE KEEP_HIDPI HIDE_ON_CMDTAB CURSOR_FIX CONTROLLER_MAP CONSOLE_AIM SKIP_INTRO STEAM_SCREEN STEAM_ASYNC STEAM_SHADER_CACHE RUMBLE_FIX DSOUND_SSE DXMT_LATENCY_FIX WINEMETAL_FIX; do
+  for _k in MAXFPS D3D9_MTLD3D X87 DISPLAY_MODE KEEP_HIDPI HIDE_ON_CMDTAB CURSOR_FIX CONTROLLER_MAP CONSOLE_AIM SKIP_INTRO STEAM_SCREEN STEAM_ASYNC STEAM_SHADER_CACHE RUMBLE_FIX DSOUND_SSE DXMT_LATENCY_FIX WINEMETAL_FIX Q3_RES WMGL_STRETCH; do
     _pk="STEAM_${_sid}_${_k}"
     if [ -n "${!_pk+x}" ]; then
       if [ "$_k" = MAXFPS ] && [ "${!_pk}" = auto ]; then unset MAXFPS
@@ -2949,7 +2949,8 @@ if [ "$t" = steam ]; then
   [ "$wmgl_active" = 1 ] && printf '%s\n' "Siliconium: WineMetalGL 4.6.0 active (direct OpenGL -> Metal${wmgl_gamma_file:+, GPU gamma LUT})" >> "$log"
   [ -n "${c1p_ver:-}" ] && printf '%s\n' "Siliconium: COD1Plus $c1p_ver active (APFS clone: $dir)" >> "$log"
   [ -n "${m2e_ver:-}" ] && printf '%s\n' "Siliconium: MW2 Enhanced $m2e_ver active${m_start:+ (combined with IW-Pad)}" >> "$log"
-  [ -n "${m_iwpad_warn:-}" ] && printf '%s\n' "Siliconium: $m_iwpad_warn" >> "$log"
+  [ -n "${m_iwpad_warn:-}" ] && { printf '%s\n' "Siliconium: $m_iwpad_warn" >> "$log"; printf '==> %s\n' "$m_iwpad_warn"; }
+  [ "${m_iwpad_auto:-0}" = 1 ] && printf '%s\n' "Siliconium: IW-Pad MW3 32-bit auto-scanner enabled (iw-pad32-auto.dll)" >> "$log"
   # "Set Optimal Settings?" / "Run In Safe Mode?": answered No as they appear
   # (kit/tools/dialog-guard.c), so the settings are never replaced
   guard="$kit/payload/steam/dialog-guard.exe"
@@ -2995,7 +2996,7 @@ if [ "$t" = steam ]; then
                # Steam block with "bad substitution" in 1.1.0 and 1.1.1)
                while IFS= read -r c; do steam_pad_binds "$c"; done \
                  < <(if [ -n "${c4_home:-}" ]; then find "$c4_home/players" -maxdepth 3 -name 'config*.cfg' 2>/dev/null
-                     else find "$dir/players" "$dir/players2" -maxdepth 3 -name 'config*.cfg' 2>/dev/null; fi)
+                     else find "$(steam_subdir "$dir" players)" "$(steam_subdir "$dir" players2)" -maxdepth 3 -name 'config*.cfg' 2>/dev/null; fi)
              elif [ "$s_id" = cod1 ]; then
                # Call of Duty: the same keys, its own commands (X also holds F11)
                pad_ads="keys q3"
@@ -3087,7 +3088,9 @@ PY
                   WINEMETALGL_THREAD_QOS=1
                   WINEMETALGL_X87=0
                   WINEMETALGL_MAX_FRAME_RATE="$wmgl_fps"
-                  SIL_COD1_CINEMATIC_FIX="${WMGL_CINEMATIC_FIX:-1}")
+                  SIL_COD1_CINEMATIC_FIX="${WMGL_CINEMATIC_FIX:-1}"
+                  SIL_WMGL_ALLOW_CUSTOM_MODES=1
+                  SIL_WMGL_STRETCH="${WMGL_STRETCH:-1}")
       [ -n "${wmgl_gamma_file:-}" ] && steam_env+=(SIL_WMGL_GAMMA_FILE="$wmgl_gamma_file")
       if [ -n "${WINELOADER:-}" ] && gb=$(game_bundle "$game_wine"); then
         game_wine=$gb; steam_env+=(WINELOADER="$gb")
@@ -4213,7 +4216,7 @@ if [ "$t" = iw4 ]; then
   # retry once after clearing a potentially stale cache/iw4x.db before failing.
   : > "$log"
   iw4_first=0
-  if [ ! -f iw4x.exe ] || [ ! -d iw4x ]; then
+  if [ ! -f iw4x.exe ] || { [ ! -d iw4x ] && [ ! -d main/iw4x ]; }; then
     iw4_first=1
     printf '==> %s\n' "Setting up IW4X (first start downloads ~3 GB of maps and assets, please wait)…"
   else

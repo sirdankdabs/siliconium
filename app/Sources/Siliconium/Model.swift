@@ -873,6 +873,52 @@ final class AppState: ObservableObject {
         return nil
     }
 
+    /// Checks whether the MW2/MW3 executable in `folder` matches a PE build
+    /// supported by IW-Pad v0.1.3 (TimeDateStamp + SizeOfImage), mirroring
+    /// `steam_mod_iwpad_check` in `kit/tools/steam-mods.sh`. Returns `nil` when
+    /// compatible (or not applicable), or a user-facing explanation with the
+    /// exact PE build signature when IW-Pad v0.1.3 cannot hook this executable.
+    nonisolated static func iwPadIncompatibilityMessage(for gameId: String, in folder: URL) -> String? {
+        guard gameId == "mw2" || gameId == "mw3" else { return nil }
+        let hostExe = gameId == "mw3" ? "iw5-mod.exe" : "iw4x-sp.exe"
+        if resolveEntryCaseInsensitive(hostExe, in: folder) != nil { return nil }
+        let exeName = gameId == "mw3" ? "iw5sp.exe" : "iw4sp.exe"
+        guard let exeURL = resolveEntryCaseInsensitive(exeName, in: folder),
+              let fh = try? FileHandle(forReadingFrom: exeURL) else { return nil }
+        defer { try? fh.close() }
+        guard let data = try? fh.read(upToCount: 4096), data.count >= 64,
+              data[0] == 0x4D, data[1] == 0x5A else { return nil }
+        let peOff = Int(data[60]) | (Int(data[61]) << 8) | (Int(data[62]) << 16) | (Int(data[63]) << 24)
+        guard peOff >= 0, peOff + 24 + 60 <= data.count,
+              data[peOff] == 0x50, data[peOff + 1] == 0x45,
+              data[peOff + 2] == 0, data[peOff + 3] == 0 else { return nil }
+        func readLE32(_ offset: Int) -> UInt32 {
+            UInt32(data[offset])
+                | (UInt32(data[offset + 1]) << 8)
+                | (UInt32(data[offset + 2]) << 16)
+                | (UInt32(data[offset + 3]) << 24)
+        }
+        let magic = UInt16(data[peOff + 24]) | (UInt16(data[peOff + 25]) << 8)
+        let ts = readLE32(peOff + 8)
+        let sz = readLE32(peOff + 24 + 56)
+        let supported: Bool
+        if gameId == "mw3" {
+            // Steam x64 build + any 32-bit PE32 MW3 build (auto-detected at runtime by iw-pad32-auto.dll).
+            supported = (ts == 0x6A743A58 && sz == 0x044BE000) || (magic == 0x010B)
+        } else {
+            supported = (ts == 0x6AAAA257 && sz == 0x04942000)
+                     || (ts == 0x4B7215E1 && sz == 0x02150000)
+                     || (ts == 0x4AF4BDCC && sz == 0x02153000)
+        }
+        if supported { return nil }
+        let hexTs = String(format: "%08x", ts)
+        let hexSz = String(format: "%x", sz)
+        let needed = gameId == "mw3"
+            ? "Steam 64-bit, any 32-bit build, or AlterWare iw5-mod"
+            : "Steam 64-bit, Steam 32-bit, or AlterWare iw4x-sp"
+        return "IW-Pad v0.1.3 does not support this \(exeURL.lastPathComponent) build (0x\(hexTs) / 0x\(hexSz)) — requires \(needed). Siliconium will fall back to its controller mapper."
+    }
+
     nonisolated static func checkOwnFolderProblem(_ title: OwnGameTitle, _ url: URL) -> String? {
         guard resolveOwnExecutable(title, in: url) != nil else {
             return "That is not a Windows \(title.title) folder: \(title.mode.exe) is missing."

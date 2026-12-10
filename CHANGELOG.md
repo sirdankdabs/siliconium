@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.2 — CoD 1 Custom Resolutions & Stutter Fix, Universal 32-bit MW3 IW-Pad & IW4X Fixes
+
+**New**
+- **CoD 1 & United Offensive custom/4:3 resolutions:** choose `Native`, `1440×1080`, `1280×960`, `1024×768`, or a custom size with `Stretched` or `Black bars` scaling in per-game settings.
+- **Universal 32-bit MW3 support in IW-Pad:** automatically detects and hooks older/offline 32-bit `iw5sp.exe` builds (`1.4.382`–`1.9.461`, `iw5-mod.exe`), alongside Steam 64-bit.
+
+**Fixed**
+- **CoD 1 & UO mid-match stutters (WineMetalGL `4.6.0-sil2`):** eliminated shader compilation hitches from dynamic lights and fog.
+- **IW4X (`r5510`) fastfile conversion loop:** automatically quarantines corrupted legacy `oilrig_load.ff` files from old MW2 packs and fixes the false `"first start"` status on every launch.
+- **IW-Pad build warnings:** displays a clear warning if an unsupported MW2/MW3 build is detected instead of silently falling back.
+
 ## 1.5.1 — Faster Call of Duty (2003) & United Offensive (Direct OpenGL → Metal)
 
 **Improved**

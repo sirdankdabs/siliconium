@@ -81,6 +81,41 @@ sil_iw4x_install_launcher() {   # <game folder> <tag> <url> <sha_or_->
   return 1
 }
 
+# Quarantine signed IW4 fastfiles (IWff0100 v276) in zone/dlc or
+# zone/iw4x/x86/dlc whose SHA-256 block-0 hash is provably invalid and that are
+# superseded by IW4X's own patch fastfile (e.g. old 2022 repack oilrig_load.ff).
+# Without this, IW4X's Unlinker.exe fails on every launch and leaves the
+# fastfile conversion popup stuck retrying the corrupt file forever.
+sil_iw4x_quarantine_corrupt_ff() {   # <game folder>
+  local dir=$1 sub f base sz stored actual qdir
+  for sub in zone/dlc zone/iw4x/x86/dlc; do
+    [ -d "$dir/$sub" ] || continue
+    for f in "$dir/$sub"/*.ff; do
+      [ -f "$f" ] || continue
+      base=${f##*/}
+      # Only inspect files superseded by an IW4X patch fastfile (or known oilrig_load.ff)
+      if [ "$base" != oilrig_load.ff ] &&
+         [ ! -f "$dir/zone/patch/$base" ] &&
+         [ ! -f "$dir/zone/iw4x/x86/patch/$base" ]; then
+        continue
+      fi
+      sz=$(stat -f %z "$f" 2>/dev/null || echo 0)
+      [ "$sz" -ge 16405 ] || continue
+      [ "$(head -c 8 "$f" 2>/dev/null)" = "IWff0100" ] || continue
+      [ "$(od -An -t u4 -j 8 -N 4 "$f" 2>/dev/null | tr -d ' \n')" = "276" ] || continue
+      [ "$(dd if="$f" bs=1 skip=21 count=8 2>/dev/null)" = "IWffs100" ] || continue
+      stored=$(od -An -tx1 -j 8213 -N 32 "$f" 2>/dev/null | tr -d ' \n')
+      actual=$(tail -c +16406 "$f" 2>/dev/null | head -c 8192 | shasum -a 256 | cut -d' ' -f1)
+      if [ -n "$stored" ] && [ -n "$actual" ] && [ "$stored" != "$actual" ]; then
+        qdir="$dir/.sil-corrupt-fastfiles/$sub"
+        if mkdir -p "$qdir" && mv -f "$f" "$qdir/$base"; then
+          printf '==> %s\n' "Removed corrupt leftover $sub/$base (invalid hash; superseded by IW4X patch)"
+        fi
+      fi
+    done
+  done
+}
+
 sil_iw4x_prepare() {   # <game folder> [force]
   local dir=$1 force=${2:-} tag= url= sha= saved_tag= saved_sha= cur_sha= need_dl=0
   iw4x_online=0
@@ -120,6 +155,7 @@ sil_iw4x_prepare() {   # <game folder> [force]
   if [ ! -e "$dir/iw4mp.exe" ] && [ -f "$dir/iw4x.exe" ]; then
     cp -p "$dir/iw4x.exe" "$dir/iw4mp.exe" && : > "$dir/.sil-iw4mp-from-iw4x"
   fi
+  sil_iw4x_quarantine_corrupt_ff "$dir"
   return 0
 }
 
@@ -168,7 +204,7 @@ sil_iw4x_parse_log() {   # <log_file> -> emits "kind|pct|frac|spd|comp"
         kind = "dl"
       }
     }
-    /Launching IW4x|Starting IW4x|launching game|starting game/ {
+    /Launching IW4x|Starting IW4x|launching game|starting game|launching native game process/ {
       kind = "run"
     }
     END {

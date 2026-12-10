@@ -198,7 +198,7 @@ steam_mod_def() {
   esac
 }
 
-m_mod=none m_error= m_start= m_iwpad_warn= m_dir=
+m_mod=none m_error= m_start= m_iwpad_warn= m_iwpad_auto=0 m_dir=
 m_store="$home/mods"
 steam_mod_for() { case " $md_game " in *" $1 "*) return 0 ;; esac; return 1; }
 if [ "${s_client:-}" = own ]; then m_record="$home/cache/own-${s_id:-x}/mod-installed.list"
@@ -238,22 +238,37 @@ steam_mod_self_ok() {   # <copy> <the fix's internal name>
 }
 steam_mod_le() { od -An -t "u$2" -j "$3" -N "$2" "$1" 2> /dev/null | tr -d ' \n'; }   # <file> <bytes> <offset>
 
-# Check whether $dir/$s_exe is one of the PE builds IW-Pad v0.1.3 supports
-# (TimeDateStamp + SizeOfImage). On AlterWare host exes (iw5-mod.exe /
-# iw4x-sp.exe), iw-pad.exe launches that host exe instead of iw5sp/iw4sp.exe.
+# Check whether $dir/$s_exe is supported by IW-Pad v0.1.3 (known TimeDateStamp +
+# SizeOfImage, or any 32-bit PE32 MW3 build via iw-pad32-auto.dll's runtime
+# signature scanner). On AlterWare host exes (iw5-mod.exe / iw4x-sp.exe),
+# iw-pad.exe launches that host exe instead of iw5sp/iw4sp.exe.
 steam_mod_iwpad_check() {   # <game folder>
-  local dir=$1 f o ts sz hex_ts hex_sz
-  if [ "$s_id" = mw3 ] && [ -f "$dir/iw5-mod.exe" ]; then
-    s_exe=iw5-mod.exe
-    return 0
-  elif [ "$s_id" = mw2 ] && [ -f "$dir/iw4x-sp.exe" ]; then
-    s_exe=iw4x-sp.exe
-    return 0
+  local dir=$1 f o magic ts sz hex_ts hex_sz match
+  m_iwpad_warn=
+  m_iwpad_auto=0
+  if [ "$s_id" = mw3 ]; then
+    match=$(find "$dir" -maxdepth 1 -iname 'iw5-mod.exe' -print -quit 2>/dev/null || true)
+    if [ -n "$match" ]; then
+      s_exe=${match##*/}
+      [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] && m_iwpad_auto=1
+      return 0
+    fi
+  elif [ "$s_id" = mw2 ]; then
+    match=$(find "$dir" -maxdepth 1 -iname 'iw4x-sp.exe' -print -quit 2>/dev/null || true)
+    if [ -n "$match" ]; then
+      s_exe=${match##*/}
+      return 0
+    fi
   fi
   f="$dir/$s_exe"
+  if [ ! -f "$f" ]; then
+    match=$(find "$dir" -maxdepth 1 -iname "$s_exe" -print -quit 2>/dev/null || true)
+    [ -n "$match" ] && f=$match
+  fi
   [ -f "$f" ] && [ "$(head -c 2 "$f" 2> /dev/null)" = MZ ] || return 0
   o=$(steam_mod_le "$f" 4 60)
   [ -n "$o" ] || return 0
+  magic=$(steam_mod_le "$f" 2 $((o + 24)))
   ts=$(steam_mod_le "$f" 4 $((o + 8)))
   sz=$(steam_mod_le "$f" 4 $((o + 24 + 56)))
   [ -n "$ts" ] && [ -n "$sz" ] || return 0
@@ -263,6 +278,13 @@ steam_mod_iwpad_check() {   # <game folder>
     mw3:6a743a58:44be000|mw3:50b8e96c:2444000) return 0 ;;
     mw2:6aaaa257:4942000|mw2:4b7215e1:2150000|mw2:4af4bdcc:2153000) return 0 ;;
   esac
+  # Any other 32-bit PE32 MW3 SP build (1.4.382, 1.5.387, 1.9.433, 1.9.446,
+  # cracked/unpacked 1.9.461, retail DVD, etc.): use iw-pad32-auto.dll which
+  # dynamically resolves all engine addresses via runtime AOB/string signatures.
+  if [ "$s_id" = mw3 ] && [ "${magic:-0}" = 267 ] && [ -f "$kit/payload/steam/iw-pad32-auto.dll" ]; then
+    m_iwpad_auto=1
+    return 0
+  fi
   m_iwpad_warn="IW-Pad v0.1.3 does not support this $s_exe build (PE timestamp 0x$hex_ts, imageSize 0x$hex_sz); falling back to Siliconium's controller mapper."
   return 1
 }
@@ -544,6 +566,14 @@ steam_mod_install() {   # <game folder> [file_mod]
   while read -r sum size path; do
     case "$sum" in ''|\#*) continue ;; esac
     src="$m_store/$fmod/files/$path" dst="$dir/$path" kind=f
+    # Unknown 32-bit MW3 builds (1.4.382..1.9.461 cracked/retail/iw5-mod):
+    # use our GPL-3.0 auto-scanning iw-pad32.dll (recorded as 'x' so
+    # steam_mod_remove always deletes it cleanly on quit or crash recovery).
+    if [ "${m_iwpad_auto:-0}" = 1 ] && [ "$fmod" = iwpad ] && [ "$path" = iw-pad32.dll ] &&
+       [ -f "$kit/payload/steam/iw-pad32-auto.dll" ]; then
+      src="$kit/payload/steam/iw-pad32-auto.dll"
+      kind=x
+    fi
     # a settings file: the player's own copy once there is one
     case " $md_conf " in
       *" $path "*) kind=c; [ -f "$m_store/$fmod/${path##*/}" ] && src="$m_store/$fmod/${path##*/}" ;;

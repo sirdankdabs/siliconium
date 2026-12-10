@@ -132,9 +132,21 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
   case "$s_kind" in
     q3)
       s_argv+=(+set r_fullscreen 1)
-      if [ -n "$w" ] && [ -n "$h" ]; then
-        if [ "$s_api" = gl ]; then s_argv+=(+set r_mode -1 +set r_customwidth "$w" +set r_customheight "$h")
-        else s_argv+=(+set r_mode "${w}x$h"); fi
+      if [ "$s_api" = gl ]; then
+        case "${Q3_RES:-}" in
+          custom)
+            # Player manages r_mode / r_customwidth / r_customheight in config or console.
+            ;;
+          [0-9]*x[0-9]*)
+            local cw=${Q3_RES%x*} ch=${Q3_RES#*x}
+            s_argv+=(+set r_mode -1 +set r_customwidth "$cw" +set r_customheight "$ch")
+            ;;
+          *)
+            [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode -1 +set r_customwidth "$w" +set r_customheight "$h")
+            ;;
+        esac
+      else
+        [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode "${w}x$h")
       fi
       # Call of Duty 2 (Direct3D 9) and Call of Duty / UO (GLDirect 5 -> D3D9):
       # under mtld3d, let present.maxFps pace at sub-ms precision instead of the
@@ -811,7 +823,7 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
     q3_pairs+=(com_recommendedSet=1 r_fullscreen=1 com_hunkmegs=256 r_picmip=0 r_picmip2=0 r_lodbias=0 r_texturebits=32 r_texturemode=GL_LINEAR_MIPMAP_LINEAR r_ext_texture_filter_anisotropic=1)
     if [ -n "$w" ] && [ -n "$h" ]; then
       q3_pairs+=(r_mode=-1 "r_customwidth=$w" "r_customheight=$h")
-      if [ "$(basename "$f")" = config.cfg ] || [ "$(basename "$f")" = uoconfig.cfg ]; then
+      if [ -z "${Q3_RES:-}" ] && { [ "$(basename "$f")" = config.cfg ] || [ "$(basename "$f")" = uoconfig.cfg ]; }; then
         fov=$(awk -v w="$w" -v h="$h" 'BEGIN { pi = atan2(0, -1); t = sin(40 * pi / 180) / cos(40 * pi / 180) * (w / h) * 0.75
                                                printf "%d", 2 * atan2(t, 1) * 180 / pi + 0.5 }')
         [ "${fov:-0}" -gt 80 ] 2>/dev/null && q3_pairs+=("cg_fov=$fov")
@@ -835,13 +847,24 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
     fi
     : > "$wm"
   fi
-  # a custom size larger than the display comes back to the display's
-  if [ -n "$w" ] && [ -n "$h" ]; then
-    cur=$(sed -n -E 's/^seta r_customwidth "([0-9]+)".*/\1/p' "$f" | tail -1)
-    [ -n "$cur" ] && [ "$cur" -gt "$w" ] && q3_pairs+=("r_customwidth=$w")
-    cur=$(sed -n -E 's/^seta r_customheight "([0-9]+)".*/\1/p' "$f" | tail -1)
-    [ -n "$cur" ] && [ "$cur" -gt "$h" ] && q3_pairs+=("r_customheight=$h")
-  fi
+  case "${Q3_RES:-}" in
+    custom)
+      # Keep the player's own r_mode / r_customwidth / r_customheight untouched.
+      ;;
+    [0-9]*x[0-9]*)
+      local cw=${Q3_RES%x*} ch=${Q3_RES#*x}
+      q3_pairs+=(r_mode=-1 "r_customwidth=$cw" "r_customheight=$ch")
+      ;;
+    *)
+      # a custom size larger than the display comes back to the display's
+      if [ -n "$w" ] && [ -n "$h" ]; then
+        cur=$(sed -n -E 's/^seta r_customwidth "([0-9]+)".*/\1/p' "$f" | tail -1)
+        [ -n "$cur" ] && [ "$cur" -gt "$w" ] && q3_pairs+=("r_customwidth=$w")
+        cur=$(sed -n -E 's/^seta r_customheight "([0-9]+)".*/\1/p' "$f" | tail -1)
+        [ -n "$cur" ] && [ "$cur" -gt "$h" ] && q3_pairs+=("r_customheight=$h")
+      fi
+      ;;
+  esac
   if [ -n "$hz" ]; then
     q3_pairs+=("r_displayRefresh=$hz")
     if [ "${m_mod:-none}" = cod1plus ]; then

@@ -1323,6 +1323,16 @@ struct SteamTitleRow: View {
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if gameState == "installed",
+                   let folderPath = entry?.folder, !folderPath.isEmpty,
+                   let modId = state.steamMod(title)?.id,
+                   (modId == "iwpad" || modId == "mw2enhanced_iwpad"),
+                   let iwPadWarn = AppState.iwPadIncompatibilityMessage(for: title.id, in: URL(fileURLWithPath: folderPath)) {
+                    Label(iwPadWarn, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if gameState == "installed", let known = title.known {
                     Label(known, systemImage: "info.circle")
                         .font(.system(size: 10))

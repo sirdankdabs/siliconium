@@ -109,6 +109,15 @@ struct OwnGameRow: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let folder,
+               let modId = state.ownMod(title)?.id,
+               (modId == "iwpad" || modId == "mw2enhanced_iwpad"),
+               let iwPadWarn = AppState.iwPadIncompatibilityMessage(for: title.id, in: folder) {
+                Label(iwPadWarn, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if folder != nil, let known = title.known {
                 Label(known, systemImage: "info.circle")
                     .font(.system(size: 10))

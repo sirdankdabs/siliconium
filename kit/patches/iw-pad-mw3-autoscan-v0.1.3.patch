@@ -1,0 +1,652 @@
+diff --git a/src/iw-pad.cpp b/src/iw-pad.cpp
+index 56e4bb0..74ce914 100644
+--- a/src/iw-pad.cpp
++++ b/src/iw-pad.cpp
+@@ -2368,7 +2368,8 @@ void hk_CL_MouseMove(uint8_t* cmd, float frametime) {
+     return apply_look(q3_aim(frametime), *reinterpret_cast<int*>(cmd + 4), frametime, pitch, yaw);
+   }
+ #endif
+-  apply_look(Aim{at<uint8_t*>(g->aaGlob)}, *reinterpret_cast<int*>(cmd + 4), frametime, pitch, yaw);
++  static uint8_t dummyAa[0xF00]{};
++  apply_look(Aim{g->aaGlob ? at<uint8_t*>(g->aaGlob) : dummyAa}, *reinterpret_cast<int*>(cmd + 4), frametime, pitch, yaw);
+ }
+ 
+ // While a Predator is steered, CL_CreateCmd calls the remote control move instead of CL_MouseMove. It reads only the
+@@ -3037,22 +3038,637 @@ bool patch_call(uintptr_t site, uintptr_t expected, void* hook) {
+   }
+ }
+ 
++#ifndef _WIN64
++// Runtime AOB / string-xref resolver for unknown 32-bit MW3 SP (iw5sp.exe) builds (1.4.382, 1.5.387, 1.9.433,
++// 1.9.446, cracked/unpacked 1.9.461, retail DVD, etc.). Runs only when (TimeDateStamp, SizeOfImage) is not in
++// kGames[] (or when IWPAD_FORCE_SCAN=1). Aborts cleanly without patching a single byte if any core symbol fails.
++Game gAutoMw3;
++
++bool resolve_mw3_x86(uint8_t* exe, IMAGE_NT_HEADERS* nt, Game& out) {
++  if (!nt || nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
++    return false;
++  const uintptr_t imgBase = uintptr_t(exe);
++  const uintptr_t imgEnd = imgBase + nt->OptionalHeader.SizeOfImage;
++  const uintptr_t imgSlide = imgBase - kBase;
++  auto to_game = [&](uintptr_t live) -> uintptr_t { return live ? live - imgSlide : 0; };
++  auto in_image = [&](uintptr_t va) -> bool { return va >= imgBase && va < imgEnd; };
++
++  struct Span { const uint8_t* ptr; size_t len; };
++  Span allSpans[128], codeSpans[64];
++  size_t nAll = 0, nCode = 0;
++  constexpr DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
++                              PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++  auto* sec = IMAGE_FIRST_SECTION(nt);
++  for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
++    if (!memcmp(sec->Name, ".rsrc", 5) || !memcmp(sec->Name, ".reloc", 6) || !memcmp(sec->Name, ".tls", 4))
++      continue;
++    uintptr_t sStart = imgBase + sec->VirtualAddress;
++    size_t sLen = std::max<size_t>(sec->Misc.VirtualSize, sec->SizeOfRawData);
++    if (sStart >= imgEnd || !sLen) continue;
++    if (sLen > imgEnd - sStart) sLen = imgEnd - sStart;
++    bool isCode = (sec->Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE)) != 0;
++    MEMORY_BASIC_INFORMATION mbi;
++    for (uintptr_t p = sStart; p < sStart + sLen && VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof mbi);) {
++      uintptr_t regEnd = uintptr_t(mbi.BaseAddress) + mbi.RegionSize;
++      uintptr_t segEnd = std::min(regEnd, sStart + sLen);
++      if (mbi.State == MEM_COMMIT && (mbi.Protect & kReadable) && !(mbi.Protect & PAGE_GUARD) && segEnd > p) {
++        Span sp{reinterpret_cast<const uint8_t*>(p), segEnd - p};
++        if (nAll < std::size(allSpans)) allSpans[nAll++] = sp;
++        if (isCode && nCode < std::size(codeSpans)) codeSpans[nCode++] = sp;
++      }
++      if (regEnd <= p) break;
++      p = regEnd;
++    }
++  }
++  if (!nAll) return false;
++  if (!nCode) {
++    for (size_t i = 0; i < nAll && nCode < std::size(codeSpans); i++) codeSpans[nCode++] = allSpans[i];
++  }
++
++  auto in_spans = [](const Span* sp, size_t n, uintptr_t va, size_t len) -> bool {
++    for (size_t i = 0; i < n; i++) {
++      uintptr_t b = uintptr_t(sp[i].ptr);
++      if (va >= b && va <= b + sp[i].len && len <= (b + sp[i].len) - va) return true;
++    }
++    return false;
++  };
++  auto in_code = [&](uintptr_t va) { return in_spans(codeSpans, nCode, va, 1); };
++  auto code_range = [&](uintptr_t va, size_t len) { return in_spans(codeSpans, nCode, va, len); };
++  auto rd_u32 = [&](uintptr_t va) -> uint32_t {
++    uint32_t v = 0;
++    if (in_spans(allSpans, nAll, va, 4)) memcpy(&v, reinterpret_cast<const void*>(va), 4);
++    return v;
++  };
++  auto call_target = [&](uintptr_t site) -> uintptr_t {
++    if (!code_range(site, 5) || *reinterpret_cast<const uint8_t*>(site) != 0xE8) return 0;
++    int32_t rel = 0;
++    memcpy(&rel, reinterpret_cast<const void*>(site + 1), 4);
++    uintptr_t dst = site + 5 + rel;
++    return in_code(dst) ? dst : 0;
++  };
++
++  constexpr int16_t W = -1;
++  auto aob_range = [](const uint8_t* buf, size_t len, const int16_t* pat, size_t plen, uintptr_t* dst, size_t maxOut) -> size_t {
++    if (len < plen || !plen) return 0;
++    size_t found = 0;
++    for (size_t i = 0; i + plen <= len; i++) {
++      if (pat[0] >= 0) {
++        auto* q = static_cast<const uint8_t*>(memchr(buf + i, pat[0], len - plen + 1 - i));
++        if (!q) break;
++        i = size_t(q - buf);
++      }
++      bool ok = true;
++      for (size_t j = 1; j < plen; j++)
++        if (pat[j] >= 0 && buf[i + j] != uint8_t(pat[j])) { ok = false; break; }
++      if (ok) {
++        if (found < maxOut) dst[found] = uintptr_t(buf + i);
++        found++;
++        if (found >= maxOut) return found;
++      }
++    }
++    return found;
++  };
++  auto aob_code = [&](const int16_t* pat, size_t plen, uintptr_t* dst, size_t maxOut) -> size_t {
++    size_t total = 0;
++    for (size_t i = 0; i < nCode && total < maxOut; i++)
++      total += aob_range(codeSpans[i].ptr, codeSpans[i].len, pat, plen, dst + total, maxOut - total);
++    return total;
++  };
++  auto unique_code = [&](const int16_t* pat, size_t plen) -> uintptr_t {
++    uintptr_t hits[2];
++    return aob_code(pat, plen, hits, 2) == 1 ? hits[0] : 0;
++  };
++  auto find_cstr = [&](const char* s, uintptr_t* dst, size_t maxOut) -> size_t {
++    size_t slen = strlen(s) + 1, total = 0;
++    for (size_t i = 0; i < nAll && total < maxOut; i++) {
++      const uint8_t* b = allSpans[i].ptr;
++      size_t n = allSpans[i].len;
++      for (size_t off = 0; off + slen <= n && total < maxOut;) {
++        auto* q = static_cast<const uint8_t*>(memchr(b + off, uint8_t(s[0]), n - slen + 1 - off));
++        if (!q) break;
++        off = size_t(q - b);
++        if ((off == 0 || b[off - 1] == 0) && memcmp(b + off, s, slen) == 0) dst[total++] = uintptr_t(b + off);
++        off++;
++      }
++    }
++    return total;
++  };
++  auto find_push = [&](uintptr_t va, uintptr_t* dst, size_t maxOut) -> size_t {
++    int16_t pat[5] = { 0x68, int16_t(va & 0xFF), int16_t((va >> 8) & 0xFF), int16_t((va >> 16) & 0xFF), int16_t((va >> 24) & 0xFF) };
++    return aob_code(pat, 5, dst, maxOut);
++  };
++  auto find_calls_to = [&](uintptr_t target, uintptr_t* dst, size_t maxOut) -> size_t {
++    size_t total = 0;
++    for (size_t i = 0; i < nCode && total < maxOut; i++) {
++      const uint8_t* b = codeSpans[i].ptr;
++      size_t n = codeSpans[i].len;
++      for (size_t off = 0; off + 5 <= n && total < maxOut;) {
++        auto* q = static_cast<const uint8_t*>(memchr(b + off, 0xE8, n - 4 - off));
++        if (!q) break;
++        off = size_t(q - b);
++        int32_t rel = 0;
++        memcpy(&rel, b + off + 1, 4);
++        if (uintptr_t(b + off + 5 + rel) == target) dst[total++] = uintptr_t(b + off);
++        off++;
++      }
++    }
++    return total;
++  };
++  auto find_dvar_reg = [&](const char* name, uintptr_t* outFn, uintptr_t* outSlot) -> bool {
++    uintptr_t svas[2], refs[2];
++    if (find_cstr(name, svas, 2) != 1 || find_push(svas[0], refs, 2) != 1) return false;
++    uintptr_t ref = refs[0];
++    if (!code_range(ref, 0x30)) return false;
++    const uint8_t* w = reinterpret_cast<const uint8_t*>(ref);
++    uintptr_t cva = 0, fn = 0;
++    for (size_t i = 5; i + 5 <= 0x30; i++) {
++      if (w[i] == 0xE8 && w[i - 1] != 0xD9) {
++        if (uintptr_t t = call_target(ref + i)) { cva = ref + i; fn = t; break; }
++      }
++    }
++    if (!fn) return false;
++    if (outFn) *outFn = fn;
++    if (outSlot) {
++      *outSlot = 0;
++      if (!code_range(cva + 5, 0x38)) return false;
++      const uint8_t* after = reinterpret_cast<const uint8_t*>(cva + 5);
++      for (size_t j = 0; j + 5 <= 0x38; j++) {
++        if (after[j] == 0xE8 && (j == 0 || after[j - 1] != 0xD9) && call_target(cva + 5 + j)) break;
++        if (after[j] == 0xA3) {
++          uintptr_t cand = rd_u32(cva + 5 + j + 1);
++          if (in_image(cand)) { *outSlot = cand; break; }
++        }
++        if (j + 6 <= 0x38 && after[j] == 0x89 && after[j + 1] == 0x05) {
++          uintptr_t cand = rd_u32(cva + 5 + j + 2);
++          if (in_image(cand)) { *outSlot = cand; break; }
++        }
++      }
++      if (!*outSlot) return false;
++    }
++    return true;
++  };
++
++  // Start from the IW5 x86 layout constants (unchanged across 1.4.382..1.9.461).
++  out = Game{};
++  out.name = "MW3 SP x86 (auto-detected)";
++  out.timestamp = nt->FileHeader.TimeDateStamp;
++  out.imageSize = nt->OptionalHeader.SizeOfImage;
++  out.cmdForward = 0x1c;
++  out.keyStride = 0xC;
++  out.aaShift = 8;
++  out.aaAutoMeleeState = 0xE44;
++  out.aaLockOnTarget = 0xE5C;
++  out.mw3Regs = true;
++  out.dvarValue = 0xC;
++  out.menus = &kIw5Menus86;
++  out.cameraMove = true;
++  out.iw5 = true;
++
++  // 1. CL_CreateCmd -> callRemoteMove/remoteMove (optional) + callMouseMove/mouseMove (core)
++  uintptr_t cc = 0, callRemoteMove = 0, remoteMove = 0, callMouseMove = 0, mouseMove = 0;
++  {
++    static constexpr int16_t kCreateCmd[] = {
++      0xF7, W, 0x94, 0x10, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x74, W, 0x8B, 0xC3, 0xE8, W, W, W, W, 0x8B, 0xC3, 0xE8
++    };
++    static constexpr int16_t kCreateCmdAlt[] = { 0xF7, W, 0x94, 0x10, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00 };
++    if ((cc = unique_code(kCreateCmd, std::size(kCreateCmd)))) {
++      callRemoteMove = cc + 14;
++      remoteMove = call_target(callRemoteMove);
++      if (!remoteMove) callRemoteMove = 0;
++    } else {
++      cc = unique_code(kCreateCmdAlt, std::size(kCreateCmdAlt));
++    }
++    if (cc && code_range(cc, 0xA0)) {
++      static constexpr int16_t kCallMouse[] = { 0xD9, 0x5C, 0x24, W, 0xD9, 0x44, 0x24, W, 0xD9, 0x1C, 0x24, 0xE8 };
++      uintptr_t mm[2];
++      if (aob_range(reinterpret_cast<const uint8_t*>(cc), 0xA0, kCallMouse, std::size(kCallMouse), mm, 2) == 1) {
++        callMouseMove = mm[0] + 11;
++        mouseMove = call_target(callMouseMove);
++      }
++    }
++  }
++
++  // 2. Inside CL_MouseMove -> frameMsec, snapFlags, noLookFlags, viewYaw, viewPitch
++  uintptr_t frameMsec = 0, snapFlags = 0, noLookFlags = 0, viewYaw = 0, viewPitch = 0;
++  if (mouseMove && code_range(mouseMove, 0x480)) {
++    const uint8_t* mmb = reinterpret_cast<const uint8_t*>(mouseMove);
++    auto unique_u32_in_mm = [&](const int16_t* pat, size_t plen, size_t off, auto pred) -> uintptr_t {
++      uintptr_t hits[8];
++      size_t n = aob_range(mmb, 0x480, pat, plen, hits, std::size(hits));
++      uintptr_t val = 0;
++      for (size_t i = 0; i < n; i++) {
++        if (!pred(hits[i])) continue;
++        uintptr_t cand = rd_u32(hits[i] + off);
++        if (!in_image(cand)) continue;
++        if (!val) val = cand;
++        else if (val != cand) return 0;
++      }
++      return val;
++    };
++    auto any = [](uintptr_t) { return true; };
++    static constexpr int16_t kFm1[] = { 0x83, 0x3D, W, W, W, W, 0x00, 0x0F, 0x86 };
++    static constexpr int16_t kFm2[] = { 0x83, 0x3D, W, W, W, W, 0x00, 0x76 };
++    frameMsec = unique_u32_in_mm(kFm1, std::size(kFm1), 2, any);
++    if (!frameMsec) frameMsec = unique_u32_in_mm(kFm2, std::size(kFm2), 2, any);
++
++    static constexpr int16_t kSf1[] = { 0xF7, 0x05, W, W, W, W, 0x00, 0x08, 0x00, 0x00, 0x0F, 0x85 };
++    static constexpr int16_t kSf2[] = { 0xF7, 0x05, W, W, W, W, 0x00, 0x08, 0x00, 0x00, 0x75 };
++    snapFlags = unique_u32_in_mm(kSf1, std::size(kSf1), 2, any);
++    if (!snapFlags) snapFlags = unique_u32_in_mm(kSf2, std::size(kSf2), 2, any);
++
++    static constexpr int16_t kNlf1[] = { 0x84, W, W, W, W, W, 0x0F, 0x85 };
++    static constexpr int16_t kNlf2[] = { 0xF6, 0x05, W, W, W, W, 0x01, 0x0F, 0x85 };
++    noLookFlags = unique_u32_in_mm(kNlf1, std::size(kNlf1), 2, [](uintptr_t h) {
++      return (*reinterpret_cast<const uint8_t*>(h + 1) & 0xC7) == 0x05;
++    });
++    if (!noLookFlags) noLookFlags = unique_u32_in_mm(kNlf2, std::size(kNlf2), 2, any);
++
++    static constexpr int16_t kYaw[] = { 0xD9, 0x05, W, W, W, W, 0xD9, 0x44, 0x24, W, 0xD9, 0xC0, 0xDE, 0xEA, 0xD9, 0xC9, 0xD9, 0x1D };
++    static constexpr int16_t kPit[] = { 0xD9, 0x05, W, W, W, W, 0xD9, 0x44, 0x24, W, 0xD9, 0xC0, 0xDE, 0xC2, 0xD9, 0xC9, 0xD9, 0x1D };
++    viewYaw = unique_u32_in_mm(kYaw, std::size(kYaw), 2, [&](uintptr_t h) { return rd_u32(h + 2) == rd_u32(h + 18); });
++    viewPitch = unique_u32_in_mm(kPit, std::size(kPit), 2, [&](uintptr_t h) { return rd_u32(h + 2) == rd_u32(h + 18); });
++    if (viewYaw && viewPitch && viewYaw != viewPitch + 4) viewYaw = viewPitch = 0;
++  }
++
++  // 3. Com_EventLoop -> eventLoop, keyEvent, keyCatchers, callEventLoop[0..1], sysMilliseconds
++  uintptr_t eventLoop = 0, keyEvent = 0, keyCatchers = 0, callEventLoop[2] = {}, sysMilliseconds = 0;
++  {
++    static constexpr int16_t kEv[] = {
++      0x83, 0xEC, W, 0x56, 0x57, 0x8D, 0x44, 0x24, W, 0x50, 0xE8, W, W, W, W,
++      0x8B, 0xF0, 0xB9, 0x07, 0x00, 0x00, 0x00, 0x8D, 0x7C, 0x24, W, 0xF3, 0xA5,
++      0x8B, 0x44, 0x24, W, 0x83, 0xC4, 0x04, 0x83, 0xF8, 0x03, 0x77
++    };
++    eventLoop = unique_code(kEv, std::size(kEv));
++    if (eventLoop && code_range(eventLoop, 0x90)) {
++      static constexpr int16_t kKeyEv[] = { 0x51, 0x52, 0x50, 0x6A, 0x00, 0xE8, W, W, W, W, 0x83, 0xC4, 0x10 };
++      uintptr_t ke[2];
++      if (aob_range(reinterpret_cast<const uint8_t*>(eventLoop), 0x90, kKeyEv, std::size(kKeyEv), ke, 2) == 1)
++        keyEvent = call_target(ke[0] + 5);
++    }
++    if (keyEvent && code_range(keyEvent, 0x240)) {
++      static constexpr int16_t kKc[] = { 0x8B, W, W, W, W, W, 0xA8, 0x21, 0x75, W, 0xA8, 0x10, 0x0F, 0x84 };
++      uintptr_t kc[4];
++      size_t n = aob_range(reinterpret_cast<const uint8_t*>(keyEvent), 0x240, kKc, std::size(kKc), kc, 4);
++      for (size_t i = 0; i < n; i++) {
++        if ((*reinterpret_cast<const uint8_t*>(kc[i] + 1) & 0xC0) != 0x80) continue;
++        uintptr_t cand = rd_u32(kc[i] + 2);
++        if (!in_image(cand)) continue;
++        if (!keyCatchers) keyCatchers = cand;
++        else if (keyCatchers != cand) { keyCatchers = 0; break; }
++      }
++    }
++    if (eventLoop) {
++      uintptr_t calls[64];
++      size_t nc = find_calls_to(eventLoop, calls, std::size(calls));
++      size_t pairs = 0;
++      for (size_t i = 0; i + 1 < nc; i++) {
++        uintptr_t d = calls[i + 1] - calls[i];
++        uintptr_t ms = (d >= 0x80 && d <= 0x600) ? call_target(calls[i] + 5) : 0;
++        if (ms) {
++          callEventLoop[0] = calls[i];
++          callEventLoop[1] = calls[i + 1];
++          sysMilliseconds = ms;
++          pairs++;
++        }
++      }
++      if (pairs != 1) callEventLoop[0] = callEventLoop[1] = sysMilliseconds = 0;
++    }
++  }
++
++  // 4. Cbuf_AddText
++  uintptr_t cbuf = 0;
++  {
++    static constexpr int16_t kCbuf[] = {
++      0x6A, 0x1F, 0xE8, W, W, W, W, 0x8B, 0x44, 0x24, W, 0x8A, 0x08, 0x83, 0xC4, 0x04,
++      0x80, 0xF9, 0x70, 0x74, W, 0x80, 0xF9, 0x50, 0x75, W, 0x8A, 0x48, 0x01,
++      0x80, 0xF9, 0x30, 0x7C, W, 0x80, 0xF9, 0x31, 0x7D
++    };
++    cbuf = unique_code(kCbuf, std::size(kCbuf));
++  }
++
++  // 5. Key_GetCommandAssignment -> hintFunc, keyBindIdx, hintCalls[0..2]
++  uintptr_t hintFunc = 0, keyBindIdx = 0, hintCalls[3] = {};
++  int hintCount = 0;
++  {
++    static constexpr int16_t kHint[] = {
++      0x56, 0x57, 0x50, 0x8B, 0xF9, 0xC7, 0x43, 0x04, 0xFF, 0xFF, 0xFF, 0xFF,
++      0xC7, 0x03, 0xFF, 0xFF, 0xFF, 0xFF, 0x33, 0xF6, 0xE8, W, W, W, W,
++      0x83, 0xC4, 0x04, 0x85, 0xC0, 0x75, W, 0x5F, 0x5E, 0xC3,
++      0x69, 0xFF, 0x28, 0x0D, 0x00, 0x00, 0x33, 0xC9, 0x81, 0xC7
++    };
++    if ((hintFunc = unique_code(kHint, std::size(kHint)))) {
++      uintptr_t kb = rd_u32(hintFunc + 45);
++      if (in_image(kb)) keyBindIdx = kb;
++      uintptr_t hc[8];
++      size_t nh = find_calls_to(hintFunc, hc, std::size(hc));
++      if (nh >= 1 && nh <= 3) {
++        hintCount = int(nh);
++        for (size_t i = 0; i < nh; i++) hintCalls[i] = hc[i];
++      }
++    }
++  }
++
++  // 5b. Key_WriteBindings via 'bind %s "%s"\n' -> bindCommands, keynumToString (and fallback keyBindIdx)
++  uintptr_t bindCommands = 0, keynumToString = 0;
++  {
++    uintptr_t svas[2], refs[2];
++    if (find_cstr("bind %s \"%s\"\n", svas, 2) == 1 && find_push(svas[0], refs, 2) == 1 &&
++        refs[0] > 0x60 && code_range(refs[0] - 0x60, 0x60)) {
++      const uint8_t* w = reinterpret_cast<const uint8_t*>(refs[0] - 0x50);
++      static constexpr int16_t kBc[] = { 0x8B, 0x04, 0x85, W, W, W, W, 0x50, 0x6A, 0x00, W, 0xE8 };
++      uintptr_t bc[2];
++      if (aob_range(w, 0x50, kBc, std::size(kBc), bc, 2) == 1) {
++        uintptr_t cand = rd_u32(bc[0] + 3);
++        if (in_image(cand)) bindCommands = cand;
++        keynumToString = call_target(bc[0] + 11);
++      }
++      if (!keyBindIdx) {
++        static constexpr int16_t kStride[] = { 0x69, 0xC0, 0x28, 0x0D, 0x00, 0x00 };
++        uintptr_t st[2];
++        if (aob_range(reinterpret_cast<const uint8_t*>(refs[0] - 0x60), 0x60, kStride, std::size(kStride), st, 2) == 1) {
++          const uint8_t* s2 = reinterpret_cast<const uint8_t*>(st[0] + 6);
++          for (size_t j = 0; j + 5 <= 20; j++) {
++            if (s2[j] == 0x05) {
++              uintptr_t cand = rd_u32(st[0] + 6 + j + 1) + 8;
++              if (in_image(cand)) { keyBindIdx = cand; break; }
++            }
++          }
++        }
++      }
++    }
++  }
++
++  // 6. localizedKeyNames (table of {const char* name, int keynum} starting with KEY_TAB, KEY_ENTER, KEY_ESCAPE)
++  uintptr_t localizedKeyNames = 0;
++  {
++    uintptr_t ktab[4], kent[4], kesc[4];
++    size_t nt1 = find_cstr("KEY_TAB", ktab, 4);
++    size_t nt2 = find_cstr("KEY_ENTER", kent, 4);
++    size_t nt3 = find_cstr("KEY_ESCAPE", kesc, 4);
++    auto has = [](const uintptr_t* a, size_t n, uintptr_t v) {
++      for (size_t i = 0; i < n; i++) if (a[i] == v) return true;
++      return false;
++    };
++    if (nt1 && nt2 && nt3) {
++      size_t hits = 0;
++      for (size_t i = 0; i < nAll && hits < 2; i++) {
++        const uint8_t* b = allSpans[i].ptr;
++        size_t n = allSpans[i].len;
++        size_t off = (4 - (uintptr_t(b) & 3)) & 3;
++        for (; off + 20 <= n && hits < 2; off += 4) {
++          uint32_t a0, a1, a2;
++          memcpy(&a0, b + off, 4);
++          if (!has(ktab, nt1, a0)) continue;
++          memcpy(&a1, b + off + 8, 4);
++          memcpy(&a2, b + off + 16, 4);
++          if (has(kent, nt2, a1) && has(kesc, nt3, a2)) {
++            localizedKeyNames = uintptr_t(b + off);
++            hits++;
++          }
++        }
++      }
++      if (hits != 1) localizedKeyNames = 0;
++    }
++  }
++
++  // 7. dvarBool, dvarFloat, safeArea[0..1], useHoldTime
++  uintptr_t dvarBool = 0, dvarFloat = 0, dvarFloat2 = 0, safeArea0 = 0, safeArea1 = 0, useHoldTime = 0;
++  find_dvar_reg("cl_freelook", &dvarBool, nullptr);
++  find_dvar_reg("safeArea_adjusted_horizontal", &dvarFloat, &safeArea0);
++  if (!find_dvar_reg("safeArea_adjusted_vertical", &dvarFloat2, &safeArea1) || dvarFloat2 != dvarFloat)
++    safeArea0 = safeArea1 = 0;
++  find_dvar_reg("g_useholdtime", nullptr, &useHoldTime);
++
++  // Core verification gate: refuse to patch if ANY required symbol is missing!
++  if (!callMouseMove || !mouseMove || !callEventLoop[0] || !callEventLoop[1] || !eventLoop || !keyEvent ||
++      !cbuf || !sysMilliseconds || !keynumToString || !dvarBool || !dvarFloat || !keyCatchers ||
++      !viewPitch || !viewYaw || !frameMsec || !snapFlags || !keyBindIdx || !bindCommands || !localizedKeyNames) {
++    logmsg("auto-scan MW3 x86 failed (ts %08lx, size %lx): mm=%x/%x ev=%x/%x/%x ke=%x cb=%x ms=%x kts=%x dv=%x/%x kc=%x vp=%x/%x fm=%x sf=%x kb=%x bc=%x lkn=%x",
++           nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage,
++           unsigned(callMouseMove), unsigned(mouseMove), unsigned(callEventLoop[0]), unsigned(callEventLoop[1]),
++           unsigned(eventLoop), unsigned(keyEvent), unsigned(cbuf), unsigned(sysMilliseconds), unsigned(keynumToString),
++           unsigned(dvarBool), unsigned(dvarFloat), unsigned(keyCatchers), unsigned(viewPitch), unsigned(viewYaw),
++           unsigned(frameMsec), unsigned(snapFlags), unsigned(keyBindIdx), unsigned(bindCommands), unsigned(localizedKeyNames));
++    return false;
++  }
++
++  // 8. AimAssist_Init -> aaGlob, aaGraphs (optional; dummy zero buffer used if missing)
++  uintptr_t aaGlob = 0, aaGraphs = 0;
++  {
++    static constexpr int16_t kAa[] = {
++      0x69, 0xC0, 0x60, 0x0E, 0x00, 0x00, 0x56, 0x57, 0x68, 0x60, 0x0E, 0x00, 0x00,
++      0x05, W, W, W, W, 0x6A, 0x00, 0x50, 0xE8, W, W, W, W, 0x83, 0xC4, 0x0C, 0x33, 0xFF, 0xBE
++    };
++    if (uintptr_t m = unique_code(kAa, std::size(kAa))) {
++      uintptr_t g1 = rd_u32(m + 14), g2 = rd_u32(m + 32);
++      if (in_image(g1) && in_image(g2)) { aaGlob = g1; aaGraphs = g2; }
++    }
++  }
++
++  // 9. uiContext via "ui/menus.txt" (optional)
++  uintptr_t uiContext = 0;
++  {
++    uintptr_t svas[2], refs[8];
++    if (find_cstr("ui/menus.txt", svas, 2) == 1) {
++      size_t nr = find_push(svas[0], refs, std::size(refs));
++      for (size_t i = 0; i < nr; i++) {
++        if (!code_range(refs[i], 0x24)) continue;
++        const uint8_t* w = reinterpret_cast<const uint8_t*>(refs[i]);
++        for (size_t j = 5; j + 10 <= 0x24; j++) {
++          if (w[j] == 0x68 && w[j + 5] == 0xE8 && call_target(refs[i] + j + 5)) {
++            uintptr_t cand = rd_u32(refs[i] + j + 1);
++            if (in_image(cand)) {
++              if (!uiContext) uiContext = cand;
++              else if (uiContext != cand) { uiContext = 0; i = nr; }
++              break;
++            }
++          }
++        }
++      }
++    }
++  }
++
++  // 10. iconLookupCall -> iconLookup -> findAsset (optional)
++  uintptr_t iconLookupCall = 0, iconLookup = 0, findAsset = 0;
++  {
++    static constexpr int16_t kIlc[] = {
++      0x8D, W, 0x24, W, 0x6A, 0x07, W, 0xC6, 0x44, W, W, 0x00, 0xE8, W, W, W, W, 0x83, 0xC4, W, W, 0x85, 0xC0, 0x74
++    };
++    if (uintptr_t m = unique_code(kIlc, std::size(kIlc))) {
++      uintptr_t c = m + 12, fn = call_target(c);
++      static const uint8_t kIlHead[10] = { 0x8B, 0x44, 0x24, 0x04, 0x6A, 0x01, 0x50, 0x6A, 0x05, 0xE8 };
++      static const uint8_t kIlTail[3] = { 0x83, 0xC4, 0x0C };
++      if (fn && code_range(fn, 17) && !memcmp(reinterpret_cast<const void*>(fn), kIlHead, 10) &&
++          !memcmp(reinterpret_cast<const void*>(fn + 14), kIlTail, 3)) {
++        if (uintptr_t fa = call_target(fn + 9)) {
++          iconLookupCall = c;
++          iconLookup = fn;
++          findAsset = fa;
++        }
++      }
++    }
++  }
++
++  // 11. textWidth[0] -> readChar (optional; required together with iconLookup/findAsset for textIcons)
++  uintptr_t textWidth0 = 0, readChar = 0;
++  {
++    static constexpr int16_t kTw[] = {
++      0x51, 0x53, 0x57, 0x33, 0xDB, 0x33, 0xFF, 0x39, 0x5C, 0x24, 0x14, 0x7F, W, 0xC7, 0x44, 0x24, 0x14, 0xFF, 0xFF, 0xFF, 0x7F
++    };
++    static constexpr int16_t kRc[] = {
++      0x6A, 0x00, W, 0xE8, W, W, W, W, 0x83, 0xC4, 0x0C, 0x83, 0xF8, 0x0D, 0x74, W, 0x83, 0xF8, 0x0A, 0x74
++    };
++    static constexpr int16_t kCol[] = { 0x80, 0xF9, 0x5E, 0x74, W, 0x80, 0xF9, 0x30, 0x7C, W, 0x80, 0xF9, 0x3B };
++    uintptr_t cands[8];
++    size_t nc = aob_code(kTw, std::size(kTw), cands, std::size(cands));
++    size_t valid = 0;
++    for (size_t i = 0; i < nc; i++) {
++      if (!code_range(cands[i], 0x90)) continue;
++      const uint8_t* w = reinterpret_cast<const uint8_t*>(cands[i]);
++      uintptr_t rc[2], col[2];
++      if (aob_range(w, 0x90, kRc, std::size(kRc), rc, 2) == 1 && aob_range(w, 0x90, kCol, std::size(kCol), col, 2) >= 1) {
++        if (uintptr_t rfn = call_target(rc[0] + 3)) { textWidth0 = cands[i]; readChar = rfn; valid++; }
++      }
++    }
++    if (valid != 1) textWidth0 = readChar = 0;
++  }
++
++  // 12. slotAlpha (optional, console HUD)
++  uintptr_t slotAlpha = 0;
++  {
++    static constexpr int16_t kSa[] = {
++      0xD9, 0xE8, 0xD9, 0x5C, 0x24, 0x2C, 0xEB, W, 0xD9, 0xEE, 0xD8, 0x5C, 0x24, 0x2C, 0xDF, 0xE0, 0xF6, 0xC4, 0x44, 0x0F, 0x8B
++    };
++    slotAlpha = unique_code(kSa, std::size(kSa));
++  }
++
++  // 13. drawText (optional, AlterWare watermark hook only)
++  uintptr_t drawText = 0;
++  {
++    static constexpr int16_t kDt[] = {
++      0x8B, 0x44, 0x24, 0x04, 0x80, 0x38, 0x00, 0x0F, 0x84, W, W, 0x00, 0x00,
++      0x8D, 0x50, 0x01, 0x8A, 0x08, 0x40, 0x84, 0xC9, 0x75, 0xF9
++    };
++    static constexpr int16_t kDtBody[] = {
++      0x8B, 0x31, 0xD9, 0x44, 0x24, 0x1C, 0x03, 0xF2, 0x89, 0x71, 0x0C, 0x03, 0xD0, 0x89, 0x51, 0x04
++    };
++    uintptr_t cands[8];
++    size_t nc = aob_code(kDt, std::size(kDt), cands, std::size(cands));
++    size_t valid = 0;
++    for (size_t i = 0; i < nc; i++) {
++      uintptr_t b[2];
++      if (code_range(cands[i], 0x70) && aob_range(reinterpret_cast<const uint8_t*>(cands[i]), 0x70, kDtBody, std::size(kDtBody), b, 2) == 1) {
++        drawText = cands[i];
++        valid++;
++      }
++    }
++    if (valid != 1) drawText = 0;
++  }
++
++  // Populate resolved Game struct (preferred-base VAs).
++  out.callMouseMove = to_game(callMouseMove);
++  out.mouseMove = to_game(mouseMove);
++  out.callEventLoop[0] = to_game(callEventLoop[0]);
++  out.callEventLoop[1] = to_game(callEventLoop[1]);
++  out.eventLoop = to_game(eventLoop);
++  out.keyEvent = to_game(keyEvent);
++  out.cbuf = to_game(cbuf);
++  out.sysMilliseconds = to_game(sysMilliseconds);
++  out.keynumToString = to_game(keynumToString);
++  out.dvarBool = to_game(dvarBool);
++  out.dvarFloat = to_game(dvarFloat);
++  out.keyCatchers = to_game(keyCatchers);
++  out.viewPitch = to_game(viewPitch);
++  out.viewYaw = to_game(viewYaw);
++  out.frameMsec = to_game(frameMsec);
++  out.snapFlags = to_game(snapFlags);
++  out.noLookFlags = to_game(noLookFlags);
++  out.keyBindIdx = to_game(keyBindIdx);
++  out.bindCommands = to_game(bindCommands);
++  out.localizedKeyNames = to_game(localizedKeyNames);
++  if (hintFunc && hintCount > 0) {
++    out.hintFunc = to_game(hintFunc);
++    for (int i = 0; i < hintCount; i++) out.hintCalls[i] = to_game(hintCalls[i]);
++  }
++  out.aaGlob = to_game(aaGlob);
++  out.aaGraphs = to_game(aaGraphs);
++  out.drawText = to_game(drawText);
++  out.useHoldTime = to_game(useHoldTime);
++  out.uiContext = to_game(uiContext);
++  out.findAsset = to_game(findAsset);
++  out.callRemoteMove = to_game(callRemoteMove);
++  out.remoteMove = to_game(remoteMove);
++  if (findAsset && iconLookupCall && iconLookup && textWidth0 && readChar) {
++    out.textIcons = true;
++    out.textWidth[0] = to_game(textWidth0);
++    out.readChar = to_game(readChar);
++    out.iconLookupCall = to_game(iconLookupCall);
++    out.iconLookup = to_game(iconLookup);
++  }
++  if (findAsset && safeArea0 && safeArea1) {
++    out.safeArea[0] = to_game(safeArea0);
++    out.safeArea[1] = to_game(safeArea1);
++    out.slotAlpha = to_game(slotAlpha);
++  }
++
++  logmsg("auto-scan MW3 x86 OK (ts %08lx, size %lx): mm=%x/%x ev=%x/%x/%x ke=%x cb=%x ms=%x kts=%x dv=%x/%x kc=%x view=%x/%x fm=%x sf=%x nlf=%x kb=%x bc=%x lkn=%x",
++         out.timestamp, out.imageSize,
++         unsigned(out.callMouseMove), unsigned(out.mouseMove), unsigned(out.callEventLoop[0]), unsigned(out.callEventLoop[1]),
++         unsigned(out.eventLoop), unsigned(out.keyEvent), unsigned(out.cbuf), unsigned(out.sysMilliseconds), unsigned(out.keynumToString),
++         unsigned(out.dvarBool), unsigned(out.dvarFloat), unsigned(out.keyCatchers), unsigned(out.viewPitch), unsigned(out.viewYaw),
++         unsigned(out.frameMsec), unsigned(out.snapFlags), unsigned(out.noLookFlags), unsigned(out.keyBindIdx),
++         unsigned(out.bindCommands), unsigned(out.localizedKeyNames));
++  logmsg("auto-scan optional: aim=%x/%x rem=%x/%x hint=%x(%d) hold=%x ui=%x asset=%x icons=%d(%x/%x tw=%x rc=%x) hud=%x/%x sa=%x dt=%x",
++         unsigned(out.aaGlob), unsigned(out.aaGraphs), unsigned(out.callRemoteMove), unsigned(out.remoteMove),
++         unsigned(out.hintFunc), hintCount, unsigned(out.useHoldTime), unsigned(out.uiContext), unsigned(out.findAsset),
++         int(out.textIcons), unsigned(out.iconLookupCall), unsigned(out.iconLookup), unsigned(out.textWidth[0]), unsigned(out.readChar),
++         unsigned(out.safeArea[0]), unsigned(out.safeArea[1]), unsigned(out.slotAlpha), unsigned(out.drawText));
++  return true;
++}
++#endif
++
+ DWORD WINAPI init(void*) {
+   // The game is the main exe, or (under an AlterWare host like iw5-mod) an image mapped at the default base.
+   uint8_t* exe = nullptr;
+   IMAGE_NT_HEADERS* nt = nullptr;
++#ifndef _WIN64
++  char forceScan[8] = {};
++  bool forceAuto = GetEnvironmentVariableA("IWPAD_FORCE_SCAN", forceScan, sizeof forceScan) == 1 && forceScan[0] == '1';
++#endif
+   for (auto cand : { reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr)), reinterpret_cast<uint8_t*>(kBase) }) {
+     MEMORY_BASIC_INFORMATION mbi;
+     if (!VirtualQuery(cand, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || *reinterpret_cast<WORD*>(cand) != IMAGE_DOS_SIGNATURE)
+       continue;
+     exe = cand;
+     nt = reinterpret_cast<IMAGE_NT_HEADERS*>(exe + reinterpret_cast<IMAGE_DOS_HEADER*>(exe)->e_lfanew);
++#ifndef _WIN64
++    if (!forceAuto)
++#endif
+     for (auto& game : kGames)
+       for (auto id : { std::array<DWORD, 2>{game.timestamp, game.imageSize}, {game.altIds[0][0], game.altIds[0][1]},
+                        {game.altIds[1][0], game.altIds[1][1]} })
+         if (id[0] && nt->FileHeader.TimeDateStamp == id[0] && nt->OptionalHeader.SizeOfImage == id[1]) g = &game;
+     if (g) break;
+   }
++#ifndef _WIN64
++  if (!g) {
++    uint8_t* tried = nullptr;
++    for (auto cand : { reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr)), reinterpret_cast<uint8_t*>(kBase) }) {
++      if (cand == tried) continue;
++      tried = cand;
++      MEMORY_BASIC_INFORMATION mbi;
++      if (!VirtualQuery(cand, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || *reinterpret_cast<WORD*>(cand) != IMAGE_DOS_SIGNATURE)
++        continue;
++      auto* candNt = reinterpret_cast<IMAGE_NT_HEADERS*>(cand + reinterpret_cast<IMAGE_DOS_HEADER*>(cand)->e_lfanew);
++      if (resolve_mw3_x86(cand, candNt, gAutoMw3)) {
++        exe = cand;
++        nt = candNt;
++        g = &gAutoMw3;
++        break;
++      }
++    }
++  }
++#endif
+   if (!g) {
+     if (!nt) { logmsg("no game image found; controller support disabled"); return 0; }
+     logmsg("unsupported game build (timestamp %08lx, size %lx); controller support disabled",
