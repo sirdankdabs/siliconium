@@ -36,7 +36,7 @@ sil_hmw_clone() {   # <Steam's folder> <copy>
   [ -d "$2" ] || printf '==> %s\n' "Making Horizon MW's own copy of Modern Warfare Remastered (Steam's files stay untouched)"
   sil_copy_make horizonmw "$1" "$2" && return 0
   case "$sil_copy_error" in
-    clones) hmw_error="Could not make Horizon MW's copy of Modern Warfare Remastered: it needs Siliconium's folder and Steam's library on the same APFS volume." ;;
+    clones) hmw_error="Could not make Horizon MW's copy of Modern Warfare Remastered: format the external drive as APFS (or move the game to an APFS drive) for zero-space clones." ;;
     ?*) hmw_error=$sil_copy_error ;;
     *) hmw_error="Could not update Horizon MW's copy of Modern Warfare Remastered." ;;
   esac
@@ -51,8 +51,8 @@ sil_hmw_target_dir() {   # <game folder> -> sets hmw_dir (even before hmw-mod.ex
     return 1
   fi
   if sil_hmw_is_steam "$src"; then
-    dir="$hmw_copies/$(basename "$src")"
-    sil_hmw_clone "$src" "$dir" || { hmw_error=${hmw_error:-"Could not make Horizon MW's copy in $hmw_copies."}; return 1; }
+    dir=$(sil_copy_target_dir horizonmw "$src")
+    sil_hmw_clone "$src" "$dir" || { hmw_error=${hmw_error:-"Could not make Horizon MW's copy in $dir."}; return 1; }
   else
     dir=$src
   fi

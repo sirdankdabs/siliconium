@@ -50,6 +50,21 @@ struct RootView: View {
     @ObservedObject private var state = AppState.shared
     @Environment(\.openWindow) private var openWindow
 
+    private var whatsNewPresented: Binding<Bool> {
+        Binding(get: { !state.isDirectLaunchSession && state.whatsNew != nil },
+                set: { if !$0 { state.whatsNew = nil } })
+    }
+
+    private var appUpdatePresented: Binding<Bool> {
+        Binding(get: { !state.isDirectLaunchSession && state.showAppUpdateSheet && state.availableAppUpdate != nil },
+                set: { if !$0 { state.showAppUpdateSheet = false } })
+    }
+
+    private var displayInfoPresented: Binding<Bool> {
+        Binding(get: { !state.isDirectLaunchSession && state.showDisplayInfo && state.whatsNew == nil && state.display != nil },
+                set: { if !$0 { state.showDisplayInfo = false } })
+    }
+
     var body: some View {
         ContentView()
             .environmentObject(state)
@@ -58,13 +73,20 @@ struct RootView: View {
             // chrome: in Light Mode the sidebar's vibrancy material turned
             // white under the white labels. Set the window itself dark too.
             .background(DarkWindowAppearance())
-            .sheet(isPresented: Binding(get: { !state.isDirectLaunchSession && state.whatsNew != nil }, set: { if !$0 { state.whatsNew = nil } })) {
+            .sheet(isPresented: whatsNewPresented) {
                 WhatsNewView(version: state.appVersion, notes: state.whatsNew ?? "") { state.whatsNew = nil }
+            }
+            .sheet(isPresented: appUpdatePresented) {
+                if let release = state.availableAppUpdate {
+                    AppUpdateSheet(release: release, currentVersion: state.appVersion,
+                                   busy: state.running != nil || state.progress != nil,
+                                   onLater: { state.showAppUpdateSheet = false },
+                                   onInstall: { state.installAvailableAppUpdate() })
+                }
             }
             // The display's settings changed (or are new): what the games get
             // on it, shown once; the sidebar's Display line shows it again.
-            .sheet(isPresented: Binding(get: { !state.isDirectLaunchSession && state.showDisplayInfo && state.whatsNew == nil && state.display != nil },
-                                        set: { if !$0 { state.showDisplayInfo = false } })) {
+            .sheet(isPresented: displayInfoPresented) {
                 if let info = state.display { DisplayInfoView(info: info) { state.showDisplayInfo = false } }
             }
             // Resolution, refresh rate, HiDPI or a display connected: read it
@@ -458,6 +480,21 @@ struct GameDetail: View {
             .padding([.top, .horizontal], 32)
             .padding(.bottom, game == .steam || game == .battlenet || game == .plutonium || game == .ownFiles ? 0 : 32)
         }
+        .overlay(alignment: .topTrailing) { updateOverlay }
+    }
+
+    @ViewBuilder private var updateOverlay: some View {
+        if let release = state.availableAppUpdate,
+           !state.isInstallingAppUpdate,
+           !state.isDirectLaunchSession,
+           state.dismissedAppUpdateVersion != release.version {
+            UpdateAvailablePill(version: release.version,
+                                onOpen: { state.openAppUpdatePrompt() },
+                                onDismiss: { state.dismissAppUpdatePill() })
+                .padding(.top, 16)
+                .padding(.trailing, 24)
+                .transition(.move(edge: .top).combined(with: .opacity))
+        }
     }
 }
 
@@ -585,8 +622,7 @@ struct PlutoniumGameView: View {
                 if game == .boiii {
                     // the folder is Steam's own download (found on its own when Black
                     // Ops III was installed in the Steam Library, or chosen there)
-                    if let folder = state.folder(for: .boiii),
-                       folder.path.contains("/prefix-steam/drive_c/Program Files (x86)/Steam/steamapps/common/") {
+                    if state.folderIsSteamLibrary(.boiii) {
                         Label("Detected automatically from the Steam Library: BOIII plays the Black Ops III you downloaded there.",
                               systemImage: "checkmark.seal.fill")
                             .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85))
@@ -1189,6 +1225,7 @@ struct BO3View: View {
 /// there. Steam runs them from its own (original) files.
 struct SteamLibraryView: View {
     @EnvironmentObject var state: AppState
+    @State private var showStorageSheet = false
 
     private var steamInstalled: Bool { state.steamCampaign["steam"] == "installed" }
     private var signedIn: Bool { state.steamCampaign["signedin"] == "yes" }
@@ -1214,7 +1251,7 @@ struct SteamLibraryView: View {
                 .padding(18)
                 .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
             } else {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Button { state.openSteamLibrary() } label: {
                         Label("Open Steam", systemImage: "arrow.up.forward.app")
                     }
@@ -1223,6 +1260,13 @@ struct SteamLibraryView: View {
                     }
                     .disabled(state.running != nil || state.progress != nil)
                     .help("Re-sync owned games with Steam (use after buying, refunding, or switching Steam accounts)")
+                    Button {
+                        state.refreshSteamStorage()
+                        showStorageSheet = true
+                    } label: {
+                        Label("External Drives…", systemImage: "externaldrive")
+                    }
+                    .help("Install or detect Steam games on an external SSD or another folder")
                     if SteamTitle.catalog.contains(where: {
                         let e = state.steamLibrary[$0.id]
                         return (e?.state ?? "missing") == "missing" && e?.owned != false
@@ -1236,7 +1280,29 @@ struct SteamLibraryView: View {
                     }
                     Text("Downloads keep going while Steam is open in the background.")
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+                        .lineLimit(1)
                 }
+            }
+
+            if !state.disconnectedSteamLibraries.isEmpty {
+                let names = state.disconnectedSteamLibraries.map(\.label).joined(separator: ", ")
+                HStack(spacing: 10) {
+                    Image(systemName: "externaldrive.badge.exclamationmark")
+                        .foregroundStyle(.orange)
+                    Text("External drive disconnected (\(names)): plug it back in to see and play games stored on it.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Manage…") {
+                        state.refreshSteamStorage()
+                        showStorageSheet = true
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
             }
 
             ScrollView {
@@ -1247,6 +1313,10 @@ struct SteamLibraryView: View {
                 }
                 .padding(.bottom, 32)   // the last row can scroll clear of the edge
             }
+        }
+        .sheet(isPresented: $showStorageSheet) {
+            SteamStorageSheet(close: { showStorageSheet = false })
+                .environmentObject(state)
         }
         .task {
             // Steam's downloads move on their own: keep the states current
@@ -1297,6 +1367,18 @@ struct SteamTitleRow: View {
                 HStack(spacing: 5) {
                     Circle().fill(dotColor).frame(width: 6, height: 6)
                     Text(statusText).font(.system(size: 11)).opacity(0.65)
+                    if gameState == "installed",
+                       let folderPath = entry?.folder,
+                       let driveName = state.steamStorageLabel(for: folderPath) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "externaldrive.fill").font(.system(size: 8.5))
+                            Text(driveName).font(.system(size: 10, weight: .medium)).lineLimit(1)
+                        }
+                        .foregroundStyle(.white.opacity(0.75))
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .background(.white.opacity(0.10), in: Capsule())
+                        .help("Installed on external drive \"\(driveName)\"")
+                    }
                 }
                 if let parts = entry?.parts, parts.count > 1 || (entry?.dlc ?? 0) > 0 {
                     HStack(spacing: 5) {
@@ -1556,6 +1638,220 @@ struct SteamTitleRow: View {
     }
 }
 
+/// Sheet for managing Steam storage libraries and external drives.
+struct SteamStorageSheet: View {
+    @EnvironmentObject var state: AppState
+    let close: () -> Void
+    @State private var libraryToRemove: AppState.SteamStorageLibrary? = nil
+
+    private var busy: Bool { state.running != nil || state.progress != nil }
+
+    /// Mounted external drives that do not already have a registered Steam library on them.
+    private var unregisteredDrives: [AppState.ExternalDriveInfo] {
+        state.externalDrives.filter { drive in
+            let mp = drive.mountPoint.hasSuffix("/") ? drive.mountPoint : drive.mountPoint + "/"
+            return !state.steamStorage.contains { lib in
+                lib.macPath == drive.mountPoint || lib.macPath.hasPrefix(mp)
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "externaldrive.fill.badge.plus")
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.42, green: 0.78, blue: 1.0))
+                    .frame(width: 38, height: 38)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Steam Storage & External Drives")
+                        .font(.system(size: 18, weight: .bold))
+                    Text("Install or detect Steam games on an external SSD. Siliconium maps your drive for Steam automatically.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("STEAM LIBRARIES")
+                            .font(.system(size: 10.5, weight: .semibold)).kerning(0.6)
+                            .foregroundStyle(.secondary)
+                        ForEach(state.steamStorage) { lib in
+                            libraryRow(lib)
+                        }
+                    }
+
+                    if !unregisteredDrives.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("CONNECTED EXTERNAL DRIVES")
+                                .font(.system(size: 10.5, weight: .semibold)).kerning(0.6)
+                                .foregroundStyle(.secondary)
+                            ForEach(unregisteredDrives) { drive in
+                                HStack(spacing: 10) {
+                                    Image(systemName: "externaldrive.fill")
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(Color(red: 0.42, green: 0.78, blue: 1.0))
+                                        .frame(width: 24)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(drive.name).font(.system(size: 13, weight: .semibold))
+                                            Text(drive.letter)
+                                                .font(.system(size: 10, weight: .semibold).monospaced())
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
+                                            if !drive.formattedFS.isEmpty {
+                                                Text(drive.formattedFS)
+                                                    .font(.system(size: 10, weight: .medium))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Text(drive.freeSpaceText.isEmpty ? drive.mountPoint : "\(drive.freeSpaceText) available · \(drive.mountPoint)")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1).truncationMode(.middle)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Button("Add to Steam") {
+                                        state.addConnectedDriveToSteam(drive)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(busy)
+                                }
+                                .padding(10)
+                                .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.10), lineWidth: 1))
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("When you press Download on any game, Steam's install window lets you pick your external drive from the \"Install to\" dropdown. To make it your default drive, open Steam → Settings → Storage → ⋯ → Make Default.", systemImage: "arrow.down.circle")
+                        Label("Already have a Windows SteamLibrary folder on an external drive? Click Choose Drive or Folder… and select it — existing Call of Duty installs are detected automatically without re-downloading.", systemImage: "folder.badge.gearshape")
+                        Label("Recommended format: APFS (fastest on Mac, and enables zero-extra-space clones for CoD4X, IW7-Mod, Horizon MW and BO3 Mod Tools). exFAT also works; NTFS is read-only on macOS.", systemImage: "info.circle")
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(11)
+                    .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
+
+            if let p = state.progress {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(p).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
+            } else if state.running != nil {
+                Label("Quit the running game before changing Steam storage libraries.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11)).foregroundStyle(.orange)
+            }
+
+            HStack(spacing: 10) {
+                Button("Open Steam") { state.openSteamLibrary() }
+                Button {
+                    state.refreshSteamStorage()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .help("Rescan connected external drives and Steam libraries")
+                Spacer()
+                Button("Choose Drive or Folder…") {
+                    state.chooseAndAddSteamLibrary()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(busy)
+                Button("Done", action: close)
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 610, height: 500)
+        .confirmationDialog("Remove \"\(libraryToRemove?.label ?? "")\" from Steam?",
+                            isPresented: Binding(get: { libraryToRemove != nil }, set: { if !$0 { libraryToRemove = nil } })) {
+            Button("Remove from Steam", role: .destructive) {
+                if let lib = libraryToRemove { state.removeSteamLibrary(lib) }
+                libraryToRemove = nil
+            }
+            Button("Cancel", role: .cancel) { libraryToRemove = nil }
+        } message: {
+            Text("Unregisters this library from Steam's settings. Your downloaded game files on the drive are not deleted.")
+        }
+        .onAppear { state.refreshSteamStorage() }
+    }
+
+    private func libraryRow(_ lib: AppState.SteamStorageLibrary) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: lib.isExternal ? "externaldrive.fill" : "internaldrive.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(lib.connected ? Color(red: 0.30, green: 0.82, blue: 0.48) : Color.orange)
+                .frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(lib.label).font(.system(size: 13, weight: .semibold))
+                    if !lib.driveLetter.isEmpty {
+                        Text(lib.driveLetter)
+                            .font(.system(size: 10, weight: .semibold).monospaced())
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    if lib.isBuiltIn {
+                        Text("Built-in")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    } else if !lib.connected {
+                        Text("Disconnected")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.orange)
+                    } else if !lib.formattedFS.isEmpty {
+                        Text(lib.formattedFS)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                let subtitle: String = {
+                    if !lib.connected { return "\(lib.winPath) · Plug the drive back in to use" }
+                    let space = lib.freeSpaceText.isEmpty ? "" : "\(lib.freeSpaceText) free · "
+                    return "\(space)\(lib.winPath)"
+                }()
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(lib.macPath.isEmpty ? lib.winPath : lib.macPath)
+            }
+            Spacer(minLength: 8)
+            if lib.connected && !lib.macPath.isEmpty {
+                Button {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: lib.macPath))
+                } label: {
+                    Image(systemName: "folder")
+                }
+                .buttonStyle(.borderless)
+                .help("Show folder in Finder")
+            }
+            if !lib.isBuiltIn {
+                Button {
+                    libraryToRemove = lib
+                } label: {
+                    Image(systemName: "minus.circle")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .disabled(busy)
+                .help("Remove from Steam (keeps files on disk)")
+            }
+        }
+        .padding(10)
+        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.10), lineWidth: 1))
+    }
+}
+
 /// The ⓘ of a Steam game's fixes: what each does, its author's page and licence.
 struct SteamModInfo: View {
     let title: SteamTitle
@@ -1635,6 +1931,145 @@ struct WhatsNewView: View {
             .font(.system(size: 13))
         } else {
             Text(inline(text)).font(.system(size: 14)).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
+        }
+    }
+
+    private func inline(_ s: String) -> AttributedString {
+        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(s)
+    }
+}
+
+/// Subtle top-right pill shown when a newer Siliconium release is available.
+/// Never auto-installs or restarts the app without the player's confirmation.
+struct UpdateAvailablePill: View {
+    let version: String
+    let onOpen: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: onOpen) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.42, green: 0.78, blue: 1.0))
+                    Text("Update \(version)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.leading, 11)
+                .padding(.trailing, 8)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Siliconium \(version) is available — click to view changes and install")
+
+            Rectangle()
+                .fill(.white.opacity(0.14))
+                .frame(width: 1, height: 14)
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Hide update notice for now")
+        }
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(Color(red: 0.10, green: 0.22, blue: 0.36).opacity(0.55), in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 1))
+        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+    }
+}
+
+/// Confirmation sheet for installing a newer Siliconium release.
+struct AppUpdateSheet: View {
+    let release: AppState.Release
+    let currentVersion: String
+    let busy: Bool
+    let onLater: () -> Void
+    let onInstall: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(LinearGradient(colors: [Color(red: 0.16, green: 0.17, blue: 0.20), Color(red: 0.06, green: 0.06, blue: 0.08)],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.16)))
+                    Text("Si")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(LinearGradient(colors: [Color(red: 0.62, green: 0.86, blue: 1), Color(red: 0.76, green: 0.70, blue: 1)],
+                                                        startPoint: .topLeading, endPoint: .bottomTrailing))
+                }
+                .frame(width: 40, height: 40)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Siliconium \(release.version) is available")
+                        .font(.system(size: 18, weight: .bold))
+                    Text("You are currently on \(currentVersion). Updating downloads the signed release, verifies its SHA-256 hash, and relaunches Siliconium.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if !release.notes.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(release.notes.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                            noteLine(line)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                }
+                .padding(12)
+                .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.10), lineWidth: 1))
+            }
+
+            if busy {
+                Label("Finish the current setup or quit the running game before installing.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+            }
+
+            HStack {
+                Button("View on GitHub") { NSWorkspace.shared.open(release.releaseURL) }
+                    .buttonStyle(.link)
+                    .font(.system(size: 12))
+                Spacer()
+                Button("Later", action: onLater)
+                    .keyboardShortcut(.cancelAction)
+                Button("Install & Relaunch", action: onInstall)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(busy)
+            }
+        }
+        .padding(22)
+        .frame(width: 560, height: release.notes.isEmpty ? 210 : 440)
+    }
+
+    @ViewBuilder private func noteLine(_ line: String) -> some View {
+        let text = line.trimmingCharacters(in: .whitespaces)
+        if text.isEmpty {
+            Color.clear.frame(height: 4)
+        } else if text.hasPrefix("- ") {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("•")
+                Text(inline(String(text.dropFirst(2)))).fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.system(size: 12.5))
+        } else {
+            Text(inline(text)).font(.system(size: 13.5)).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
         }
     }
 
@@ -1780,8 +2215,14 @@ struct EngineFooter: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Divider()
-            Text("Siliconium \(state.appVersion)")
-                .font(.system(size: 10)).foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Text("Siliconium \(state.appVersion)")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                if let release = state.availableAppUpdate, !state.isInstallingAppUpdate {
+                    Button("Update to \(release.version)") { state.openAppUpdatePrompt() }
+                        .font(.system(size: 10)).buttonStyle(.link)
+                }
+            }
             if state.engineInstalled {
                 let info = state.engineInfo
                 let engine = (info["base"] ?? info["crossover"].map { "CrossOver \($0)" } ?? "?")

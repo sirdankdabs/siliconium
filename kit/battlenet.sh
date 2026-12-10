@@ -17,6 +17,9 @@
 #                                installer, installs Battle.net (its window) and
 #                                opens it to sign in
 #   battlenet.sh open            opens Battle.net's window (sign in, installs)
+#   battlenet.sh drives          lists mounted external drives & their Wine letters:
+#                                <letter>|<mountpoint>|<name>|<fstype>|<free_bytes>|<total_bytes>
+#   battlenet.sh map-drive <dir> maps a drive/folder as a fixed Windows drive in Battle.net
 #   battlenet.sh download <id>   opens the game's page in Battle.net (Install there)
 #   battlenet.sh start           starts Battle.net in the background if it isn't open
 #   battlenet.sh wait            waits (up to 3 minutes) until Battle.net is signed in
@@ -30,6 +33,7 @@ set -uo pipefail
 kit=$(cd -- "$(dirname -- "$0")" && pwd)
 home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
 . "$kit/tools/migrate.sh"   # an install of the previous name
+. "$kit/tools/external-drives.sh"
 engine="$home/engine"
 export WINEPREFIX="$home/prefix-battlenet" WINEMSYNC=1 WINEDEBUG=${WINEDEBUG:--all} CX_ROOT="$engine"
 # Battle.net stays open in the background: its Wine server runs through a link
@@ -66,6 +70,7 @@ setup)
     [ -f "$WINEPREFIX/system.reg" ] || die "Wine could not create Battle.net's prefix (see logs/battlenet-wineboot.log)"
   fi
   bnet_prefix_settings
+  sil_ext_sync_prefix "$WINEPREFIX" "$wine"
   if ! bnet_installed; then
     mkdir -p "$downloads"
     step "Downloading Battle.net for Windows (Blizzard)"
@@ -93,17 +98,64 @@ setup)
 open)
   bnet_installed || die "Battle.net is not installed: press Install Battle.net first"
   bnet_prefix_settings
+  sil_ext_sync_prefix "$WINEPREFIX" "$wine"
   if bnet_running; then bnet_cmd; else bnet_start_client; fi
+  ;;
+drives)
+  [ -d "$WINEPREFIX/dosdevices" ] && sil_ext_sync_prefix "$WINEPREFIX" ""
+  mounted_lines=$(sil_ext_list_mounted_external)
+  [ -n "$mounted_lines" ] || exit 0
+  while IFS=$'\t' read -r mp fs; do
+    [ -n "$mp" ] || continue
+    l=$(sil_ext_letter_for "$mp" "$WINEPREFIX" 2>/dev/null || true)
+    [ -n "$l" ] || continue
+    win_l=$(printf '%s' "$l" | tr 'a-z' 'A-Z')
+    name=$(basename -- "$mp"); name=${name//|/ }
+    free_b=0 total_b=0
+    mi=$(sil_ext_mount_info "$mp" 2>/dev/null || true)
+    [ -n "$mi" ] && IFS='|' read -r _ _ _ total_b free_b _ <<< "$mi"
+    printf '%s:|%s|%s|%s|%s|%s\n' "$win_l" "$mp" "$name" "$fs" "${free_b:-0}" "${total_b:-0}"
+  done <<< "$mounted_lines"
+  ;;
+map-drive)
+  bnet_installed || die "Battle.net is not installed: press Install Battle.net first"
+  raw=${2:-}
+  [ -n "$raw" ] && [ -d "$raw" ] || die "choose an existing drive or folder for Battle.net games"
+  raw=$(cd -P -- "$raw" 2>/dev/null && pwd -P) || raw=${raw%/}
+  mi=$(sil_ext_mount_info "$raw") ||
+    die "Could not inspect this drive: make sure it is connected and try again."
+  IFS='|' read -r m_mp m_fs m_ro m_tot m_avail m_ext <<< "$mi"
+  if [ "$m_ro" = 1 ]; then
+    if [ "$m_fs" = ntfs ]; then
+      die "This drive is formatted as NTFS, which is read-only on macOS. Format it as APFS in Disk Utility (back up your files first) or choose an APFS / exFAT drive."
+    fi
+    die "This drive is read-only. Choose a writable drive (APFS or exFAT)."
+  fi
+  probe="$raw/.siliconium-write-test.$$"
+  if ! : > "$probe" 2>/dev/null; then
+    die "Siliconium cannot write to \"$raw\". Allow Siliconium under System Settings → Privacy & Security → Files and Folders (Removable Volumes), then try again."
+  fi
+  rm -f "$probe"
+  target=$raw
+  [ "$m_ext" = 1 ] && target=$m_mp
+  step "Mapping the drive for Battle.net"
+  letter=$(sil_ext_letter_for "$target" "$WINEPREFIX") || die "Could not assign a Windows drive letter to this drive."
+  sil_ext_link_drive "$WINEPREFIX" "$letter" "$target" "$wine" || die "Could not map drive in Battle.net."
+  [ -d "$home/prefix-steam/dosdevices" ] && sil_ext_link_drive "$home/prefix-steam" "$letter" "$target" "" || true
+  win_l=$(printf '%s' "$letter" | tr 'a-z' 'A-Z')
+  step "Mapped as ${win_l}:\\ in Battle.net (choose ${win_l}:\\ when installing a game)"
   ;;
 download)
   bnet_installed || die "Battle.net is not installed: press Install Battle.net first"
   code=$(bnet_field "${2:-}" 3); [ -n "$code" ] || die "unknown game: ${2:-}"
+  sil_ext_sync_prefix "$WINEPREFIX" "$wine"
   bnet_ensure_running
   bnet_cmd --game="$(bnet_field "$2" 2)"
   ;;
 start)
   bnet_installed || die "Battle.net is not installed: press Install Battle.net first"
   bnet_prefix_settings
+  sil_ext_sync_prefix "$WINEPREFIX" "$wine"
   # in the background (its window stays minimized), as Steam's -silent
   bnet_running || bnet_start_client --autostarted
   ;;
@@ -119,6 +171,6 @@ launch)
   ;;
 stop) "$WINESERVER" -k 2> /dev/null; "$WINESERVER" -w 2> /dev/null; true ;;
 *)
-  die "usage: battlenet.sh status | library | setup | open | download <id> | start | wait | gamedir <id> | state <id> | launch <id> | stop"
+  die "usage: battlenet.sh status | library | drives | map-drive <dir> | setup | open | download <id> | start | wait | gamedir <id> | state <id> | launch <id> | stop"
   ;;
 esac

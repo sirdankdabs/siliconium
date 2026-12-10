@@ -118,7 +118,7 @@ sil_cod1plus_prepare() {   # <Call of Duty folder>
   sil_cod1plus_fetch || return 1
 
   . "$kit/tools/steam-copy.sh"
-  dst="$home/cod1plus/$(basename "$src")"
+  dst=$(sil_copy_target_dir cod1plus "$src")
   if ! sil_copy_make cod1plus "$src" "$dst"; then
     c1p_error="${sil_copy_error:-Could not prepare the COD1Plus copy of Call of Duty.}"
     return 1

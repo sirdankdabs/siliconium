@@ -8,6 +8,7 @@ import SwiftUI
 /// through Battle.net with Siliconium's settings (launch.sh battlenet <id>).
 struct BattleNetView: View {
     @EnvironmentObject var state: AppState
+    @State private var showDrivesSheet = false
 
     private var installed: Bool { state.battlenet["battlenet"] == "installed" }
     private var signedIn: Bool { state.battlenet["signedin"] == "yes" }
@@ -33,12 +34,20 @@ struct BattleNetView: View {
                 .padding(18)
                 .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
             } else {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Button { state.openBattleNet() } label: {
                         Label("Open Battle.net", systemImage: "arrow.up.forward.app")
                     }
+                    Button {
+                        state.refreshBattleNetDrives()
+                        showDrivesSheet = true
+                    } label: {
+                        Label("External Drives…", systemImage: "externaldrive")
+                    }
+                    .help("View or add external drives mapped as D:\\, E:\\… for Battle.net installs")
                     Text("Installs keep going while Battle.net is open in the background.")
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+                        .lineLimit(1)
                 }
             }
 
@@ -55,6 +64,10 @@ struct BattleNetView: View {
                 }
                 .padding(.bottom, 32)   // the last row can scroll clear of the edge
             }
+        }
+        .sheet(isPresented: $showDrivesSheet) {
+            BattleNetDrivesSheet(close: { showDrivesSheet = false })
+                .environmentObject(state)
         }
         .task {
             // Battle.net's installs move on their own: keep the states current
@@ -95,6 +108,19 @@ struct BattleNetTitleRow: View {
             HStack(spacing: 5) {
                 Circle().fill(dotColor).frame(width: 6, height: 6)
                 Text(statusText).font(.system(size: 11)).opacity(0.65)
+                if gameState == "installed", folder.hasPrefix("/Volumes/") {
+                    let vol = String(folder.dropFirst("/Volumes/".count).split(separator: "/").first ?? "")
+                    if !vol.isEmpty {
+                        HStack(spacing: 3) {
+                            Image(systemName: "externaldrive.fill").font(.system(size: 8.5))
+                            Text(vol).font(.system(size: 10, weight: .medium)).lineLimit(1)
+                        }
+                        .foregroundStyle(.white.opacity(0.75))
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .background(.white.opacity(0.10), in: Capsule())
+                        .help("Installed on external drive \"\(vol)\"")
+                    }
+                }
             }
             Text(title.modes).font(.system(size: 10)).opacity(0.5)
             if gameState == "installed", let known = title.known {
@@ -194,5 +220,120 @@ struct BattleNetTitleRow: View {
         case "downloading": Color(red: 0.35, green: 0.75, blue: 1)
         default: .white.opacity(0.35)
         }
+    }
+}
+
+/// Sheet showing external drives mapped for Battle.net (D:\, E:\…) so players
+/// can install Black Ops 4 or MW2 Remastered onto an external SSD.
+struct BattleNetDrivesSheet: View {
+    @EnvironmentObject var state: AppState
+    let close: () -> Void
+
+    private var busy: Bool { state.running != nil || state.progress != nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "externaldrive.fill.badge.plus")
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.42, green: 0.78, blue: 1.0))
+                    .frame(width: 38, height: 38)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Battle.net External Drives")
+                        .font(.system(size: 18, weight: .bold))
+                    Text("Siliconium automatically maps connected external drives as Windows drive letters so Battle.net can install games onto them.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if state.battlenetDrives.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("No writable external drives detected right now.", systemImage: "externaldrive.badge.questionmark")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("Plug in an external SSD formatted as APFS or exFAT (NTFS is read-only on macOS), then press Refresh or click Choose Drive or Folder… below.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(state.battlenetDrives) { drive in
+                            HStack(spacing: 10) {
+                                Image(systemName: "externaldrive.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(Color(red: 0.30, green: 0.82, blue: 0.48))
+                                    .frame(width: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(drive.name).font(.system(size: 13, weight: .semibold))
+                                        Text("\(drive.letter)\\")
+                                            .font(.system(size: 10.5, weight: .semibold).monospaced())
+                                            .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                            .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                                        if !drive.formattedFS.isEmpty {
+                                            Text(drive.formattedFS)
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Text(drive.freeSpaceText.isEmpty ? drive.mountPoint : "\(drive.freeSpaceText) free · \(drive.mountPoint)")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer(minLength: 8)
+                                Button {
+                                    NSWorkspace.shared.open(URL(fileURLWithPath: drive.mountPoint))
+                                } label: {
+                                    Image(systemName: "folder")
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Show drive in Finder")
+                            }
+                            .padding(10)
+                            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.10), lineWidth: 1))
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Label("When installing a game in Battle.net, click Change next to Install Location and pick your drive letter (for example, D:\\).", systemImage: "arrow.down.circle")
+                Label("Already have Black Ops 4 or MW2 Remastered on that drive? In Battle.net click Locate the game and select its folder on D:\\.", systemImage: "folder.badge.gearshape")
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(11)
+            .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+
+            HStack(spacing: 10) {
+                Button("Open Battle.net") { state.openBattleNet() }
+                Button {
+                    state.refreshBattleNetDrives()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .help("Rescan connected external drives")
+                Spacer()
+                Button("Choose Drive or Folder…") {
+                    state.chooseAndMapBattleNetDrive()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(busy)
+                Button("Done", action: close)
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 560, height: 390)
+        .onAppear { state.refreshBattleNetDrives() }
     }
 }

@@ -48,7 +48,12 @@ game=$(bash "$kit/steam.sh" gamedir 311210)
 tools=$(bash "$kit/steam.sh" gamedir "$app")
 state=$(bash "$kit/steam.sh" state "$app")
 [ -n "$game" ] || state=missing
-ws="$home/bo3-modtools/Call of Duty Black Ops III"
+. "$kit/tools/steam-copy.sh"
+if [ -n "$game" ] && [ -d "$game" ]; then
+  ws=$(sil_copy_target_dir bo3-modtools "$game")
+else
+  ws="$home/bo3-modtools/Call of Duty Black Ops III"
+fi
 # The player's work in the workspace (fixed paths below its root, as the tools
 # and the launcher build them): map sources (map_source/<xx>/<map>.map), the
 # maps and mods being built (usermaps, mods), the assets made for them
@@ -116,8 +121,7 @@ start)
   [ -f "$tools/$launcher" ] || die "the Mod Tools launcher ($launcher) is not in Steam's download: let Steam verify the Mod Tools"
   mkdir -p "$home/cache"
   . "$kit/tools/winpath.sh"
-  . "$kit/tools/steam-copy.sh"
-  pgrep -f "$(sil_copy_exe bo3-modtools)" > /dev/null && die "the Mod Tools are already open"
+  pgrep -f "$(sil_copy_exe bo3-modtools "$ws")" > /dev/null && die "the Mod Tools are already open"
   # Steam in the background: the launcher signs in to it (Workshop publishing)
   # and a map test starts the game, which needs it
   step "Starting Steam"
@@ -127,8 +131,8 @@ start)
   over=; [ "$tools" != "$game" ] && over=$tools
   sil_copy_make bo3-modtools "$game" "$ws" "$over" || {
     [ "$sil_copy_error" = clones ] &&
-      die "the Mod Tools need Black Ops III and the Mod Tools in Steam's library on this Mac's disk (APFS): Siliconium puts them together without copying them"
-    die "${sil_copy_error:-could not prepare the Mod Tools workspace in $home/bo3-modtools}"; }
+      die "the Mod Tools need Black Ops III and the Mod Tools on the same APFS drive (your Mac's disk or an APFS external SSD): Siliconium merges them without copying them"
+    die "${sil_copy_error:-could not prepare the Mod Tools workspace in $ws}"; }
   # a minute after the tools close, Steam's files leave the workspace; the
   # game's community fix (below) leaves it at once
   trap '{ declare -F steam_mod_remove > /dev/null && steam_mod_remove "$ws"; }
@@ -176,6 +180,7 @@ start)
   # every asset showed up twice ("Duplicate ... asset"). It is rebuilt then
   # (gdtdb /update, ~20 s at the launcher's start)
   if [ "$(cat "$home/bo3-modtools/.root" 2> /dev/null)" != "$root" ]; then
+    mkdir -p "$home/bo3-modtools"
     rm -f "$ws/gdtdb/gdt.db" "$ws/gdtdb/gdt.db-wal" "$ws/gdtdb/gdt.db-shm"
     printf '%s' "$root" > "$home/bo3-modtools/.root"
   fi
@@ -508,7 +513,7 @@ start)
   (cd "$ws" && env "${gm_env[@]}" SteamAppId=$mt_app SteamGameId=$mt_app "$mt_wine" "${root}bin\\modlauncher.exe" >> "$log" 2>&1 &)
   # Every tool runs from the workspace (bin\…), and a map test is the game
   # from there: wait until none of them is left
-  tools_re=$(sil_copy_exe bo3-modtools)
+  tools_re=$(sil_copy_exe bo3-modtools "$ws")
   for _ in $(seq 1 60); do pgrep -f "$tools_re" > /dev/null && break; sleep 1; done
   pgrep -f "$tools_re" > /dev/null || die "the Mod Tools did not start (see logs/bo3-modtools.log)"
   # (mt_watch matches the game by its process name, "P:\\BlackOps3.exe": the helpers name it without a folder)

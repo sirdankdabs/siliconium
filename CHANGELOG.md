@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.3 — External Drive Support & Update Prompt
+
+**New**
+- **External drives for Steam & Battle.net:** connected external SSDs/drives are now automatically mapped to persistent drive letters (`D:`, `E:`, etc.) so Steam and Battle.net can see them and install games there.
+- **External Drives manager:** added an **External Drives…** button in both Steam Library and Battle.net to add or remove external Steam libraries, map drives, check free space, and warn when a drive is unplugged. Community clients (`CoD4X`, `COD1Plus`, `IW7-Mod`, `Horizon MW`, `BO3 Mod Tools`) keep their zero-space copies on the same external drive.
+
+**Changed**
+- **Updates now ask before installing:** Siliconium checks for new releases quietly and shows a small `Update` pill in the top-right corner with the release notes and an **Install & Relaunch** button, instead of updating and restarting on its own.
+
 ## 1.5.2 — CoD 1 Custom Resolutions & Stutter Fix, Universal 32-bit MW3 IW-Pad & IW4X Fixes
 
 **New**

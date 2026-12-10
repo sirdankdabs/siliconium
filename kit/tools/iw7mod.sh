@@ -75,7 +75,7 @@ sil_iw7mod_clone() {   # <Steam's folder> <copy>
   [ -d "$2" ] || printf '==> %s\n' "Making IW7-Mod's own copy of Infinite Warfare (Steam's files stay untouched)"
   sil_copy_make iw7mod "$1" "$2" && return 0
   case "$sil_copy_error" in
-    clones) i7_error="Could not make IW7-Mod's copy of Infinite Warfare: it needs Siliconium's folder and Steam's library on the same APFS volume (a full copy would take about 100 GB)." ;;
+    clones) i7_error="Could not make IW7-Mod's copy of Infinite Warfare: format the external drive as APFS (or move the game to an APFS drive) for zero-space clones." ;;
     ?*) i7_error=$sil_copy_error ;;
     *) i7_error="Could not update IW7-Mod's copy of Infinite Warfare." ;;
   esac
@@ -90,8 +90,8 @@ sil_iw7mod_prepare() {   # <game folder>
     return 1
   fi
   if sil_iw7mod_is_steam "$src"; then
-    dir="$i7_copies/$(basename "$src")"
-    sil_iw7mod_clone "$src" "$dir" || { i7_error=${i7_error:-"Could not make IW7-Mod's copy of Infinite Warfare in $i7_copies."}; return 1; }
+    dir=$(sil_copy_target_dir iw7mod "$src")
+    sil_iw7mod_clone "$src" "$dir" || { i7_error=${i7_error:-"Could not make IW7-Mod's copy of Infinite Warfare in $dir."}; return 1; }
   else
     dir=$src
   fi

@@ -13,6 +13,12 @@
 #   steam.sh setup             creates prefix-steam, installs Steam for Windows
 #                              (Valve's installer) and opens it to sign in
 #   steam.sh open              opens Steam's window (sign in, downloads)
+#   steam.sh storage           lists Steam libraries (built-in + external drives):
+#                              <win_path>|<mac_path>|<label>|<connected>|<fstype>|<free_bytes>|<total_bytes>|<builtin>|<external>
+#   steam.sh drives            lists mounted external drives & their Wine letters:
+#                              <letter>|<mountpoint>|<name>|<fstype>|<free_bytes>|<total_bytes>
+#   steam.sh add-library <dir> maps a drive/folder into Wine and adds it to Steam
+#   steam.sh remove-library <win_path>  removes an extra library from Steam (keeps files)
 #   steam.sh download <id>     opens Steam's install dialog for a catalog game
 #                              (each of its Steam apps: campaign, multiplayer…)
 #   steam.sh download-all      the same for every catalog game not downloaded yet
@@ -31,6 +37,7 @@ set -uo pipefail
 kit=$(cd -- "$(dirname -- "$0")" && pwd)
 home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
 . "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/tools/migrate.sh"   # an install of the previous name
+. "$kit/tools/external-drives.sh"
 engine="$home/engine"
 export WINEPREFIX="$home/prefix-steam" WINEMSYNC=1 WINEDEBUG=${WINEDEBUG:--all} CX_ROOT="$engine"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml,winemenubuilder.exe=}"
@@ -86,14 +93,20 @@ signed_in() {
 }
 running() { pgrep -f 'Program Files \(x86\)\\Steam\\[Ss]team\.exe' >/dev/null 2>&1; }
 
-# Steam's libraries: its own folder and any other the player added
+# Steam's libraries: its own folder and any other the player added (on C:,
+# external drives D:/E:/..., or Z:\Volumes\...)
 libraries() {
-  local lib
-  { printf '%s\n' "C:\\\\Program Files (x86)\\\\Steam"
-    sed -n -E 's/^[[:space:]]*"path"[[:space:]]*"(.*)"/\1/p' "$steamdir/steamapps/libraryfolders.vdf" 2>/dev/null
+  local lib mac vdf
+  { printf '%s\n' 'C:\Program Files (x86)\Steam'
+    for vdf in "$steamdir/config/libraryfolders.vdf" "$steamdir/steamapps/libraryfolders.vdf"; do
+      [ -f "$vdf" ] || continue
+      /usr/bin/sed -n -E 's/^[[:space:]]*"path"[[:space:]]*"(.*)"/\1/p' "$vdf" 2>/dev/null
+    done
   } | while IFS= read -r lib; do
-    lib=${lib//\\\\/\\}; lib=${lib#[Cc]:}; echo "$WINEPREFIX/drive_c${lib//\\//}"
-  done | awk '!seen[$0]++'
+    [ -n "$lib" ] || continue
+    mac=$(sil_ext_win_to_mac "$WINEPREFIX" "$lib") || continue
+    [ -n "$mac" ] && printf '%s\n' "$mac"
+  done | /usr/bin/awk '!seen[$0]++'
 }
 # An app's manifest: the library holding it
 manifest() {
@@ -237,6 +250,7 @@ refresh_packageinfo_if_stale() {
   fi
 }
 start_steam() {
+  sil_ext_sync_prefix "$WINEPREFIX" "$wine"
   . "$kit/tools/configure-ds4.sh"
   configure_ds4_xinput || printf '%s\n' 'Warning: could not set up PlayStation controller XInput mapping.' >&2
   overlay_off
@@ -316,6 +330,7 @@ setup)
     "$WINESERVER" -w
     [ -f "$WINEPREFIX/system.reg" ] || die "Wine could not create Steam's prefix (see logs/steam-wineboot.log)"
   fi
+  sil_ext_sync_prefix "$WINEPREFIX" "$wine"
   if [ ! -f "$steamdir/Steam.exe" ]; then
     step "Downloading Steam for Windows (Valve)"
     curl -fsSL --retry 3 -o "$downloads/SteamSetup.exe.part" \
@@ -335,11 +350,161 @@ setup)
   ;;
 open)
   need_steam
+  sil_ext_sync_prefix "$WINEPREFIX" "$wine"
   if running; then steam_cmd steam://open/main; else start_steam; fi
+  ;;
+storage)
+  [ -d "$WINEPREFIX" ] || exit 0
+  vdf_lines=$(sil_ext_vdf_list "$steamdir")
+  while IFS='|' read -r idx win_p lbl cid; do
+    [ -n "$win_p" ] || continue
+    mac_p=$(sil_ext_win_to_mac "$WINEPREFIX" "$win_p" 2>/dev/null || true)
+    win_lc=$(printf '%s' "$win_p" | tr 'A-Z/' 'a-z\\')
+    while [ "${#win_lc}" -gt 3 ] && [ "${win_lc%\\}" != "$win_lc" ]; do win_lc=${win_lc%\\}; done
+    builtin=no
+    [ "$win_lc" = 'c:\program files (x86)\steam' ] && builtin=yes
+    conn=no fs=unknown free_b=0 total_b=0 ext=no
+    if [ -n "$mac_p" ] && [ -d "$mac_p" ]; then
+      conn=yes
+      mi=$(sil_ext_mount_info "$mac_p" 2>/dev/null || true)
+      if [ -n "$mi" ]; then
+        IFS='|' read -r m_mp m_fs m_ro m_tot m_avail m_ext <<< "$mi"
+        fs=$m_fs free_b=$m_avail total_b=$m_tot
+        [ "$m_ext" = 1 ] && ext=yes
+        if [ -z "$lbl" ]; then
+          if [ "$m_ext" = 1 ]; then lbl=$(basename -- "$m_mp")
+          elif [ "$builtin" = yes ]; then lbl="Mac Internal Drive"
+          else lbl=$(basename -- "$mac_p"); fi
+        fi
+      fi
+    else
+      case "$mac_p" in /Volumes/*)
+        ext=yes
+        if [ -z "$lbl" ]; then
+          vol=${mac_p#/Volumes/}; lbl=${vol%%/*}
+        fi ;;
+      esac
+    fi
+    [ -n "$lbl" ] || lbl="Steam Library"
+    # Sanitize pipe characters just in case a volume name contains '|'
+    lbl=${lbl//|/ }
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$win_p" "$mac_p" "$lbl" "$conn" "$fs" "$free_b" "$total_b" "$builtin" "$ext"
+  done <<< "$vdf_lines"
+  ;;
+drives)
+  [ -d "$WINEPREFIX/dosdevices" ] && sil_ext_sync_prefix "$WINEPREFIX" ""
+  mounted_lines=$(sil_ext_list_mounted_external)
+  [ -n "$mounted_lines" ] || exit 0
+  while IFS=$'\t' read -r mp fs; do
+    [ -n "$mp" ] || continue
+    l=$(sil_ext_letter_for "$mp" "$WINEPREFIX" 2>/dev/null || true)
+    [ -n "$l" ] || continue
+    win_l=$(printf '%s' "$l" | tr 'a-z' 'A-Z')
+    name=$(basename -- "$mp"); name=${name//|/ }
+    free_b=0 total_b=0
+    mi=$(sil_ext_mount_info "$mp" 2>/dev/null || true)
+    [ -n "$mi" ] && IFS='|' read -r _ _ _ total_b free_b _ <<< "$mi"
+    printf '%s:|%s|%s|%s|%s|%s\n' "$win_l" "$mp" "$name" "$fs" "${free_b:-0}" "${total_b:-0}"
+  done <<< "$mounted_lines"
+  ;;
+add-library)
+  need_steam
+  raw=${2:-}
+  [ -n "$raw" ] && [ -d "$raw" ] || die "choose an existing drive or folder for your Steam library"
+  raw=$(cd -P -- "$raw" 2>/dev/null && pwd -P) || raw=${raw%/}
+  steam_real=$(cd -P -- "$steamdir" 2>/dev/null && pwd -P) || steam_real=$steamdir
+  case "$raw/" in
+    "$steam_real/"*) die "That folder is already inside Steam's built-in library on your Mac." ;;
+  esac
+  mi=$(sil_ext_mount_info "$raw") ||
+    die "Could not inspect this drive: make sure it is connected and try again."
+  IFS='|' read -r m_mp m_fs m_ro m_tot m_avail m_ext <<< "$mi"
+  if [ "$m_ro" = 1 ]; then
+    if [ "$m_fs" = ntfs ]; then
+      die "This drive is formatted as NTFS, which is read-only on macOS. Format it as APFS in Disk Utility (back up your files first) or choose an APFS / exFAT drive."
+    fi
+    die "This drive is read-only. Choose a writable drive (APFS or exFAT)."
+  fi
+  lib=$(sil_ext_normalize_steam_dir "$raw") || die "Could not prepare that folder for Steam."
+  if ! mkdir -p "$lib/steamapps/common" 2>/dev/null; then
+    die "Siliconium cannot write to \"$lib\". Allow Siliconium under System Settings → Privacy & Security → Files and Folders (Removable Volumes), then try again."
+  fi
+  probe="$lib/.siliconium-write-test.$$"
+  if ! : > "$probe" 2>/dev/null; then
+    die "Siliconium cannot write to \"$lib\". Check drive permissions (System Settings → Privacy & Security → Files and Folders) and try again."
+  fi
+  rm -f "$probe"
+  was_running=0
+  if running; then
+    was_running=1
+    step "Closing Steam briefly to register the new drive"
+    steam_cmd -shutdown
+    for _ in $(seq 1 40); do running || break; sleep 0.5; done
+    if running; then
+      "$WINESERVER" -k 2>/dev/null || true
+      for _ in $(seq 1 10); do running || break; sleep 0.5; done
+    fi
+  fi
+  step "Mapping the drive for Steam"
+  sil_ext_sync_prefix "$WINEPREFIX" "$wine"
+  mapped=$(sil_ext_map_steam_dir "$WINEPREFIX" "$lib" "$wine") ||
+    die "Could not assign a Windows drive letter to this folder."
+  IFS='|' read -r letter win_path mp <<< "$mapped"
+  if [ "$m_ext" = 1 ]; then label=$(basename -- "$m_mp"); else label=$(basename -- "$lib"); fi
+  cid=$(sil_ext_ensure_libraryfolder_vdf "$lib" "$label") ||
+    die "Could not create libraryfolder.vdf in $lib."
+  apps_tmp=$(mktemp "$home/cache/.steam-apps.XXXXXX" 2>/dev/null || mktemp "/tmp/.steam-apps.XXXXXX")
+  sil_ext_scan_library_apps "$lib" > "$apps_tmp" 2>/dev/null || true
+  step "Adding $win_path to Steam's storage libraries"
+  mkdir -p "$steamdir/config" "$steamdir/steamapps"
+  # Keep config/ and steamapps/ libraryfolders.vdf in sync: Steam reads config/
+  # first on startup and mirrors it to steamapps/.
+  if [ ! -s "$steamdir/config/libraryfolders.vdf" ] && [ -s "$steamdir/steamapps/libraryfolders.vdf" ]; then
+    cp -f "$steamdir/steamapps/libraryfolders.vdf" "$steamdir/config/libraryfolders.vdf"
+  fi
+  sil_ext_vdf_add "$steamdir/config/libraryfolders.vdf" "$win_path" "$label" "$cid" "${m_tot:-0}" "$apps_tmp" ||
+    { rm -f "$apps_tmp"; die "Could not update Steam's config/libraryfolders.vdf."; }
+  cp -f "$steamdir/config/libraryfolders.vdf" "$steamdir/steamapps/libraryfolders.vdf" 2>/dev/null ||
+    sil_ext_vdf_add "$steamdir/steamapps/libraryfolders.vdf" "$win_path" "$label" "$cid" "${m_tot:-0}" "$apps_tmp" || true
+  rm -f "$apps_tmp"
+  if [ "$was_running" = 1 ]; then
+    step "Reopening Steam in the background"
+    start_steam -silent
+    sleep 2
+  fi
+  step "Added Steam library ($win_path)"
+  ;;
+remove-library)
+  need_steam
+  win_path=${2:-}
+  [ -n "$win_path" ] || die "missing library path"
+  win_lc=$(printf '%s' "$win_path" | tr 'A-Z/' 'a-z\\')
+  while [ "${#win_lc}" -gt 3 ] && [ "${win_lc%\\}" != "$win_lc" ]; do win_lc=${win_lc%\\}; done
+  [ "$win_lc" = 'c:\program files (x86)\steam' ] && die "Steam's built-in Mac library cannot be removed."
+  was_running=0
+  if running; then
+    was_running=1
+    step "Closing Steam briefly to update storage libraries"
+    steam_cmd -shutdown
+    for _ in $(seq 1 40); do running || break; sleep 0.5; done
+    if running; then
+      "$WINESERVER" -k 2>/dev/null || true
+      for _ in $(seq 1 10); do running || break; sleep 0.5; done
+    fi
+  fi
+  [ -s "$steamdir/config/libraryfolders.vdf" ] && sil_ext_vdf_remove "$steamdir/config/libraryfolders.vdf" "$win_path"
+  [ -s "$steamdir/steamapps/libraryfolders.vdf" ] && sil_ext_vdf_remove "$steamdir/steamapps/libraryfolders.vdf" "$win_path"
+  if [ "$was_running" = 1 ]; then
+    step "Reopening Steam in the background"
+    start_steam -silent
+    sleep 2
+  fi
+  step "Removed library from Steam (your files were kept)"
   ;;
 download)
   need_steam
   apps=$(apps_of "${2:-}"); [ -n "$apps" ] || die "unknown game: ${2:-}"
+  sil_ext_sync_prefix "$WINEPREFIX" "$wine"
   ensure_running
   for a in $apps; do
     [ "$(app_state "$a")" = missing ] || continue
@@ -348,6 +513,7 @@ download)
   ;;
 download-all)
   need_steam
+  sil_ext_sync_prefix "$WINEPREFIX" "$wine"
   ensure_running
   load_owned
   # Steam queues the downloads; its install dialogs come one after another
@@ -367,6 +533,7 @@ download-all)
 download-tool)
   need_steam
   a=$(tool_of "${2:-}"); [ -n "$a" ] || die "no tools for: ${2:-}"
+  sil_ext_sync_prefix "$WINEPREFIX" "$wine"
   ensure_running
   if [ "$(app_state "$a")" = missing ]; then request_download "$a"; fi
   ;;
@@ -425,6 +592,6 @@ gamedir) gamedir "${2:?appid}" ;;
 state) app_state "${2:?appid}" ;;
 launch) steam_cmd -applaunch "${2:?appid}" ;;
 *)
-  die "usage: steam.sh status | library | setup | open | download <id> | download-all | download-tool <id> | store <id> | workshop <id> | sync-ownership | start | wait | gamedir <appid> | state <appid> | launch <appid>"
+  die "usage: steam.sh status | library | storage | drives | add-library <dir> | remove-library <win_path> | setup | open | download <id> | download-all | download-tool <id> | store <id> | workshop <id> | sync-ownership | start | wait | gamedir <appid> | state <appid> | launch <appid>"
   ;;
 esac

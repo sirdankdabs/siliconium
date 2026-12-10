@@ -154,6 +154,10 @@ final class AppState: ObservableObject {
     }
     @Published var errorLog: String?          // a file under Paths.home the last error named
     @Published var whatsNew: String?          // this version's release notes, once after an update
+    @Published var availableAppUpdate: Release?  // newer GitHub release waiting for user confirmation
+    @Published var showAppUpdateSheet = false    // shows release notes + Install & Relaunch confirmation
+    @Published var dismissedAppUpdateVersion: String? // hides the top-right pill for this session
+    @Published var isInstallingAppUpdate = false
     @Published var bo3Latest: String?
     @Published var bo3: [String: String] = [:]   // bo3.sh status: game, state, installed
     @Published var zd: [String: String] = [:]    // zombies-declassified.sh status: installed, latest
@@ -566,9 +570,90 @@ final class AppState: ObservableObject {
         /// nil = unknown (Steam not synced yet), true = owned in Steam, false = not in Steam library
         var owned: Bool? = nil
     }
+    struct SteamStorageLibrary: Identifiable, Equatable, Sendable {
+        let winPath: String
+        let macPath: String
+        let label: String
+        let connected: Bool
+        let fsType: String
+        let freeBytes: Int64
+        let totalBytes: Int64
+        let isBuiltIn: Bool
+        let isExternal: Bool
+
+        var id: String { winPath.lowercased() }
+        var driveLetter: String {
+            let chars = Array(winPath)
+            guard chars.count >= 2, chars[1] == ":" else { return "" }
+            return "\(chars[0].uppercased()):"
+        }
+        var formattedFS: String {
+            switch fsType.lowercased() {
+            case "apfs": return "APFS"
+            case "exfat": return "exFAT"
+            case "hfs": return "Mac OS Extended"
+            case "msdos": return "FAT32"
+            case "ntfs": return "NTFS"
+            default: return fsType.isEmpty || fsType == "unknown" ? "" : fsType.uppercased()
+            }
+        }
+        var freeSpaceText: String {
+            guard freeBytes > 0 else { return "" }
+            return ByteCountFormatter.string(fromByteCount: freeBytes, countStyle: .file)
+        }
+        var totalSpaceText: String {
+            guard totalBytes > 0 else { return "" }
+            return ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+        }
+    }
+    struct ExternalDriveInfo: Identifiable, Equatable, Sendable {
+        let letter: String
+        let mountPoint: String
+        let name: String
+        let fsType: String
+        let freeBytes: Int64
+        let totalBytes: Int64
+
+        var id: String { mountPoint }
+        var formattedFS: String {
+            switch fsType.lowercased() {
+            case "apfs": return "APFS"
+            case "exfat": return "exFAT"
+            case "hfs": return "Mac OS Extended"
+            case "msdos": return "FAT32"
+            case "ntfs": return "NTFS"
+            default: return fsType.uppercased()
+            }
+        }
+        var freeSpaceText: String {
+            guard freeBytes > 0 else { return "" }
+            return ByteCountFormatter.string(fromByteCount: freeBytes, countStyle: .file)
+        }
+    }
     @Published var steamLibrary: [String: SteamEntry] = [:]
+    @Published var steamStorage: [SteamStorageLibrary] = []
+    @Published var externalDrives: [ExternalDriveInfo] = []
+    var disconnectedSteamLibraries: [SteamStorageLibrary] {
+        steamStorage.filter { !$0.connected && !$0.isBuiltIn }
+    }
+    func steamStorageLabel(for folderPath: String) -> String? {
+        guard !folderPath.isEmpty else { return nil }
+        let clean = folderPath.hasSuffix("/") ? String(folderPath.dropLast()) : folderPath
+        for lib in steamStorage where !lib.isBuiltIn && !lib.macPath.isEmpty {
+            let base = lib.macPath.hasSuffix("/") ? String(lib.macPath.dropLast()) : lib.macPath
+            if clean == base || clean.hasPrefix(base + "/") {
+                return lib.label
+            }
+        }
+        if clean.hasPrefix("/Volumes/") {
+            let tail = clean.dropFirst("/Volumes/".count)
+            if let vol = tail.split(separator: "/").first { return String(vol) }
+        }
+        return nil
+    }
     func refreshSteamLibrary() {
         refreshSteamCampaign()
+        refreshSteamStorage()
         Task.detached {
             var d: [String: SteamEntry] = [:]
             func pairs(_ field: String) -> [(name: String, state: String)] {
@@ -587,6 +672,135 @@ final class AppState: ObservableObject {
             }
             let result = d
             await MainActor.run { self.steamLibrary = result }
+        }
+    }
+    func refreshSteamStorage() {
+        Task.detached(priority: .utility) {
+            var libs: [SteamStorageLibrary] = []
+            for line in Self.capture("steam.sh", ["storage"]).split(separator: "\n") {
+                let p = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+                guard p.count >= 9 else { continue }
+                libs.append(SteamStorageLibrary(
+                    winPath: p[0],
+                    macPath: p[1],
+                    label: p[2],
+                    connected: p[3] == "yes",
+                    fsType: p[4],
+                    freeBytes: Int64(p[5]) ?? 0,
+                    totalBytes: Int64(p[6]) ?? 0,
+                    isBuiltIn: p[7] == "yes",
+                    isExternal: p[8] == "yes"
+                ))
+            }
+            var drives: [ExternalDriveInfo] = []
+            for line in Self.capture("steam.sh", ["drives"]).split(separator: "\n") {
+                let p = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+                guard p.count >= 6 else { continue }
+                drives.append(ExternalDriveInfo(
+                    letter: p[0],
+                    mountPoint: p[1],
+                    name: p[2],
+                    fsType: p[3],
+                    freeBytes: Int64(p[4]) ?? 0,
+                    totalBytes: Int64(p[5]) ?? 0
+                ))
+            }
+            let finalLibs = libs, finalDrives = drives
+            await MainActor.run {
+                if self.steamStorage != finalLibs { self.steamStorage = finalLibs }
+                if self.externalDrives != finalDrives { self.externalDrives = finalDrives }
+            }
+        }
+    }
+    /// Checks volume writability and format before registering an external drive.
+    /// Returns false if read-only (e.g. NTFS) or if the user cancels on a non-APFS warning.
+    private func confirmWritableDrive(_ url: URL, forBattleNet: Bool = false) -> Bool {
+        let vals = try? url.resourceValues(forKeys: [
+            .volumeIsReadOnlyKey,
+            .volumeLocalizedFormatDescriptionKey,
+            .volumeSupportsFileCloningKey,
+        ])
+        let fmt = vals?.volumeLocalizedFormatDescription ?? ""
+        if vals?.volumeIsReadOnly == true {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            if fmt.localizedCaseInsensitiveContains("ntfs") {
+                alert.messageText = "This drive is formatted as NTFS (read-only on macOS)"
+                alert.informativeText = "macOS cannot write to NTFS drives natively, so games cannot be downloaded or saved on it.\n\nFormat the drive as APFS in Disk Utility (back up your files first) or choose an APFS / exFAT drive."
+            } else {
+                alert.messageText = "This drive is read-only"
+                alert.informativeText = "Siliconium cannot install games on a read-only volume. Choose a writable drive formatted as APFS or exFAT."
+            }
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+            return false
+        }
+        if vals?.volumeSupportsFileCloning == false {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            let fmtLabel = fmt.isEmpty ? "a non-APFS format" : fmt
+            alert.messageText = "This drive uses \(fmtLabel)"
+            alert.informativeText = forBattleNet
+                ? "Battle.net games work on \(fmtLabel), though APFS is faster and more reliable on macOS.\n\nDo you want to use this drive?"
+                : "Steam games, Plutonium, IW4X, BOIII, IW7-Mod, Horizon MW and Offline campaigns work on \(fmtLabel), though APFS is faster and recommended on Mac (and is required for Black Ops III Mod Tools).\n\nDo you want to use this drive?"
+            alert.addButton(withTitle: "Use This Drive")
+            alert.addButton(withTitle: "Cancel")
+            return alert.runModal() == .alertFirstButtonReturn
+        }
+        return true
+    }
+    private func defaultVolumesDirectoryURL() -> URL {
+        if let first = externalDrives.first ?? battlenetDrives.first {
+            return URL(fileURLWithPath: first.mountPoint)
+        }
+        let volumes = URL(fileURLWithPath: "/Volumes")
+        return FileManager.default.fileExists(atPath: volumes.path)
+            ? volumes
+            : FileManager.default.homeDirectoryForCurrentUser
+    }
+    func chooseAndAddSteamLibrary(startingAt initialURL: URL? = nil) {
+        guard running == nil, progress == nil else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = initialURL ?? defaultVolumesDirectoryURL()
+        panel.prompt = "Add to Steam"
+        panel.message = "Choose your external drive or an existing SteamLibrary folder. Siliconium maps it automatically so Steam can install and detect your games there."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard confirmWritableDrive(url) else { return }
+        runAddSteamLibrary(url)
+    }
+    func addConnectedDriveToSteam(_ drive: ExternalDriveInfo) {
+        guard running == nil, progress == nil else { return }
+        let url = URL(fileURLWithPath: drive.mountPoint)
+        guard confirmWritableDrive(url) else { return }
+        if !FileManager.default.isWritableFile(atPath: url.path) {
+            // macOS may need an explicit Finder grant for this removable volume
+            chooseAndAddSteamLibrary(startingAt: url)
+            return
+        }
+        runAddSteamLibrary(url)
+    }
+    private func runAddSteamLibrary(_ url: URL) {
+        let name = url.lastPathComponent
+        runScript("steam.sh", ["add-library", url.path], title: "Adding \(name) to Steam") { [weak self] in
+            guard let self else { return }
+            self.refreshSteamLibrary()
+            self.detectSteamDownloads()
+            if self.error == nil {
+                self.showToast("Added \(name) to Steam storage")
+            }
+        }
+    }
+    func removeSteamLibrary(_ lib: SteamStorageLibrary) {
+        guard running == nil, progress == nil, !lib.isBuiltIn else { return }
+        runScript("steam.sh", ["remove-library", lib.winPath], title: "Updating Steam storage") { [weak self] in
+            guard let self else { return }
+            self.refreshSteamLibrary()
+            if self.error == nil {
+                self.showToast("Removed \(lib.label) from Steam (files kept)")
+            }
         }
     }
     func setupSteam() {
@@ -739,7 +953,14 @@ final class AppState: ObservableObject {
         }
     }
     func folderIsSteamLibrary(_ game: Game) -> Bool {
-        folder(for: game)?.path.contains("/prefix-steam/drive_c/Program Files (x86)/Steam/steamapps/common/") == true
+        guard let path = folder(for: game)?.path else { return false }
+        if path.contains("/prefix-steam/drive_c/Program Files (x86)/Steam/steamapps/common/") { return true }
+        let lc = path.lowercased()
+        if lc.contains("/steamapps/common/") {
+            if steamStorage.isEmpty { return true }
+            return steamStorage.contains { !$0.macPath.isEmpty && path.hasPrefix($0.macPath + "/") }
+        }
+        return false
     }
     func useSteamFolder(_ game: Game, _ path: String) {
         guard let key = game.folderKey, !path.isEmpty else { return }
@@ -794,7 +1015,9 @@ final class AppState: ObservableObject {
 
     @Published var battlenet: [String: String] = [:]
     @Published var battlenetLibrary: [String: (state: String, folder: String)] = [:]
+    @Published var battlenetDrives: [ExternalDriveInfo] = []
     func refreshBattleNet() {
+        refreshBattleNetDrives()
         Task.detached {
             var status: [String: String] = [:]
             for line in Self.capture("battlenet.sh", ["status"]).split(separator: "\n") {
@@ -808,6 +1031,47 @@ final class AppState: ObservableObject {
             }
             let s = status, l = library
             await MainActor.run { self.battlenet = s; self.battlenetLibrary = l }
+        }
+    }
+    func refreshBattleNetDrives() {
+        Task.detached(priority: .utility) {
+            var drives: [ExternalDriveInfo] = []
+            for line in Self.capture("battlenet.sh", ["drives"]).split(separator: "\n") {
+                let p = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+                guard p.count >= 6 else { continue }
+                drives.append(ExternalDriveInfo(
+                    letter: p[0],
+                    mountPoint: p[1],
+                    name: p[2],
+                    fsType: p[3],
+                    freeBytes: Int64(p[4]) ?? 0,
+                    totalBytes: Int64(p[5]) ?? 0
+                ))
+            }
+            let finalDrives = drives
+            await MainActor.run {
+                if self.battlenetDrives != finalDrives { self.battlenetDrives = finalDrives }
+            }
+        }
+    }
+    func chooseAndMapBattleNetDrive(startingAt initialURL: URL? = nil) {
+        guard running == nil, progress == nil else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = initialURL ?? defaultVolumesDirectoryURL()
+        panel.prompt = "Map Drive"
+        panel.message = "Choose your external drive so Battle.net sees it as a Windows drive (e.g. D:\\) when installing Black Ops 4 or MW2 Remastered."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard confirmWritableDrive(url, forBattleNet: true) else { return }
+        let name = url.lastPathComponent
+        runScript("battlenet.sh", ["map-drive", url.path], title: "Mapping \(name) for Battle.net") { [weak self] in
+            guard let self else { return }
+            self.refreshBattleNet()
+            if self.error == nil {
+                self.showToast("Mapped \(name) for Battle.net")
+            }
         }
     }
     func setupBattleNet() {
@@ -1406,14 +1670,16 @@ final class AppState: ObservableObject {
     }
     var kitVersion: String? { snapshot.kitVersion }
 
-    struct Release: Sendable {
+    struct Release: Sendable, Equatable {
         let version: String
+        let notes: String
         let download: URL
         let digest: String
+        let releaseURL: URL
     }
 
     func checkForAppUpdate(manual: Bool) {
-        guard !checkingForAppUpdate else { return }
+        guard !checkingForAppUpdate, !isInstallingAppUpdate else { return }
         if !manual {
             guard !checkedForAppUpdateOnLaunch else { return }
             checkedForAppUpdateOnLaunch = true
@@ -1424,6 +1690,7 @@ final class AppState: ObservableObject {
             do {
                 let release = try await Self.latestRelease()
                 guard Self.isNewer(release.version, than: appVersion) else {
+                    availableAppUpdate = nil
                     if manual {
                         let alert = NSAlert()
                         alert.messageText = "You're up to date"
@@ -1432,14 +1699,38 @@ final class AppState: ObservableObject {
                     }
                     return
                 }
-                guard running == nil, progress == nil, task?.isRunning != true else {
-                    if manual { error = "Finish the current setup or quit the game, then check for updates again." }
-                    return
+                availableAppUpdate = release
+                if manual {
+                    dismissedAppUpdateVersion = nil
+                    showAppUpdateSheet = true
                 }
-                await installUpdate(release)
             } catch {
                 if manual { self.error = "Couldn't check for updates. Check your internet connection and try again." }
             }
+        }
+    }
+
+    func openAppUpdatePrompt() {
+        guard availableAppUpdate != nil, !isInstallingAppUpdate else { return }
+        dismissedAppUpdateVersion = nil
+        showAppUpdateSheet = true
+    }
+
+    func dismissAppUpdatePill() {
+        dismissedAppUpdateVersion = availableAppUpdate?.version
+    }
+
+    func installAvailableAppUpdate() {
+        guard let release = availableAppUpdate, !isInstallingAppUpdate else { return }
+        guard running == nil, progress == nil, task?.isRunning != true else {
+            error = "Finish the current setup or quit the game, then install the update."
+            return
+        }
+        showAppUpdateSheet = false
+        isInstallingAppUpdate = true
+        Task {
+            await installUpdate(release)
+            isInstallingAppUpdate = false
         }
     }
 
@@ -1459,7 +1750,24 @@ final class AppState: ObservableObject {
               digest.range(of: #"^sha256:[0-9a-f]{64}$"#, options: .regularExpression) != nil else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        return Release(version: version, download: download, digest: String(digest.dropFirst("sha256:".count)))
+        let rawBody = (json["body"] as? String) ?? ""
+        let notes = Self.cleanReleaseNotes(rawBody)
+        let htmlLink = (json["html_url"] as? String).flatMap(URL.init(string:))
+            ?? URL(string: "https://github.com/\(repository)/releases/tag/\(tag)")!
+        return Release(version: version, notes: notes, download: download,
+                       digest: String(digest.dropFirst("sha256:".count)), releaseURL: htmlLink)
+    }
+
+    /// Strips the boilerplate Install / Full details footer from a GitHub Release body
+    /// so the in-app update sheet displays only the changelog highlights.
+    nonisolated static func cleanReleaseNotes(_ body: String) -> String {
+        var out: [String] = []
+        for raw in body.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed == "**Install**" || trimmed.hasPrefix("Full details:") { break }
+            out.append(raw)
+        }
+        return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     nonisolated static func isNewer(_ a: String, than b: String) -> Bool {

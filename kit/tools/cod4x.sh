@@ -152,8 +152,8 @@ sil_cod4x_prepare() {   # <game folder>
   c4_home="$users/CallofDuty4MW"
   sil_cod4x_fetch || return 1
   if sil_cod4x_uses_copy "$src"; then
-    c4_dir="$home/cod4x/$(basename "$src")"
-    sil_cod4x_clone "$src" "$c4_dir" || { c4_error=${sil_copy_error:-"Could not make CoD4X's copy of Call of Duty 4 in $home/cod4x."}; return 1; }
+    c4_dir=$(sil_copy_target_dir cod4x "$src")
+    sil_cod4x_clone "$src" "$c4_dir" || { c4_error=${sil_copy_error:-"Could not make CoD4X's copy of Call of Duty 4 in $c4_dir."}; return 1; }
   else
     c4_dir=$src
   fi
