@@ -17,7 +17,7 @@ enum GameTab: String, CaseIterable, Identifiable {
         // (CBServers' fork of AuroraMod's IW7-Mod)
         case .iw7mod: "IW7-Mod (CBServers)"
         case .horizonmw: "Horizon MW"
-        case .iw8mod: "IW8-Mod"
+        case .iw8mod: "IW8-Mod (Warzone)"
         case .alterware: "AlterWare"
         case .others: "Offline"
         case .steam: "Steam"
@@ -86,7 +86,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .cod4x: "Call of Duty 4"
         case .iw7mod: "Infinite Warfare"
         case .horizonmw: "Modern Warfare Remastered"
-        case .iw8mod: "Modern Warfare"
+        case .iw8mod: "MW2019 Warzone"
         case .alterware: "Ghosts, Advanced Warfare"
         }
     }
@@ -130,13 +130,19 @@ enum Game: String, CaseIterable, Identifiable {
         case .cod4x: "CoD4X"
         case .iw7mod: "IW7-Mod (CBServers)"
         case .horizonmw: "Horizon MW"
-        case .iw8mod: "IW8-Mod"
+        case .iw8mod: "IW8-Mod (Warzone)"
         case .alterware: "AlterWare"
         }
     }
     /// The client's name on the game's tile (it has room for one short word:
     /// "IW7-MOD (CBSERVERS)" was cut off)
-    var tileClient: String { self == .iw7mod ? "CBServers" : client }
+    var tileClient: String {
+        switch self {
+        case .iw7mod: "CBServers"
+        case .iw8mod: "IW8-Mod"
+        default: client
+        }
+    }
     var subtitle: String {
         switch self {
         case .plutonium: "Plutonium · World at War, Black Ops, Black Ops II and Modern Warfare 3"
@@ -292,10 +298,19 @@ struct SteamTitle: Identifiable {
         let id: String       // sp | mp | zm
         let title: String
         let exe: String
-        var symbol: String { id == "mp" ? "person.3.fill" : id == "zm" ? "hand.raised.fill" : "figure.walk" }
+        var symbol: String {
+            switch id {
+            case "mp": "person.3.fill"
+            case "zm": "hand.raised.fill"
+            case "kronos", "play": "play.fill"
+            default: "figure.walk"
+            }
+        }
     }
     /// Community fixes the player can choose for this game (kit/tools/steam-mods.sh, same ids)
     var mods: [Mod] = []
+    /// Black Ops 7 uses Kronos Depot Downloader + Kronos Launcher (Native Rosetta 2 + Apple GPTK 4)
+    var isBO7Kronos = false
     struct Mod: Identifiable {
         let id: String       // settings.conf STEAM_MOD_<GAME>=<id>
         let title: String
@@ -315,6 +330,11 @@ struct SteamTitle: Identifiable {
         about: "Community multiplayer client for Call of Duty (cod1plus / 1.6X by wsx): modern server browser, competitive 1.6X rulesets, in-game settings menu (Ctrl+M), widescreen & FOV fixes, automatic PAM/workshop downloads, and low-latency frame pacing. Siliconium checks github.com/cod1plus/client on every launch and automatically updates it whenever a new release is published (falling back to the cached version offline). Plays from an APFS clone in Siliconium's folder so your Call of Duty folder and Campaign stay completely untouched.",
         source: "https://github.com/cod1plus/client", license: "Open source (github.com/cod1plus/client)")
 
+    /// Call of Duty (2003): COD1Plus (1.6X) for Multiplayer combined with IW-Pad for Campaign
+    static let cod1plusIwPad = Mod(id: "cod1plus_iwpad", title: "COD1Plus+IWPad", parts: "Campaign & Multiplayer",
+        about: "Combines COD1Plus (1.6X) for Multiplayer with IW-Pad v0.1.3 for Campaign in one selection. Multiplayer runs CoDMP.exe inside an isolated APFS clone with all COD1Plus features, 250 FPS rulesets, and performance optimizations, while Campaign runs CoDSP.exe with IW-Pad's native analog sticks, console aim assist, Xbox/PlayStation button prompts, menu navigation, and sensitivity/deadzone controls (Options > Controls > Look). Neither mod's DLLs, packs, or hooks enter the other mode, and your original game folder stays untouched when the game quits.",
+        source: "https://github.com/cod1plus/client", license: "Open source / GPL-3.0 (wsx + GalvarinoDev)")
+
     /// Call of Duty 4 campaign fix (used in Steam Library and Your Own Game Files)
     static let iw3spmod = Mod(id: "iw3spmod", title: "IW3SP-MOD", parts: "Campaign",
         about: "The campaign with real controller support (analog sticks, console aim assist, controller button prompts and menus), no frame-rate cap, raw mouse input and many fixes. Siliconium downloads it from its author the first time (about 14 MB), keeps its updater off, and takes its files out of the game's folder when the game quits: the game's own files are never changed.",
@@ -325,10 +345,10 @@ struct SteamTitle: Identifiable {
         source: "https://github.com/Rattpak/T6SP-Mod-Release", license: "Closed source: downloaded from its author, never shipped",
         warning: "Antivirus tools flag it because it injects a DLL into the game (that is how it works).")
 
-    /// Modern Warfare 2 and 3 (64-bit and 32-bit campaigns): one fix for both
+    /// Classic, WaW, MW2 and MW3 campaigns: one fix for all supported titles
     static let iwPad = Mod(id: "iwpad", title: "IW-Pad", parts: "Campaign",
-        about: "Real controller support for the campaign (analog sticks, console aim assist, controller button prompts and menu navigation) in place of Siliconium's keyboard-and-mouse controller mapping; the mouse keeps working. Supports both 64-bit Steam copies and standard 32-bit retail/offline builds (it checks the build automatically). Siliconium downloads it from its GitHub release the first time and takes its files out of the game's folder when the game quits.",
-        source: "https://github.com/GalvarinoDev/IW-Pad", license: "GPL-3.0 (by GalvarinoDev)")
+        about: "Real controller support for the campaign (analog sticks, console aim assist, Xbox/PlayStation button prompts, menu navigation, and sensitivity/deadzone settings under Options > Controls > Look) in place of Siliconium's keyboard-and-mouse controller mapping; keyboard and mouse keep working. Supports wired and Bluetooth controllers on CoD1 (1.1/1.5), United Offensive (1.41), CoD2 (1.3), 64-bit/32-bit MW2 & MW3, plus standalone retail World at War 1.0 builds via Siliconium's adapted 32-bit auto-scanner. Siliconium downloads it from its GitHub release the first time and takes its files out of the game's folder when the game quits.",
+        source: "https://github.com/GalvarinoDev/IW-Pad", license: "GPL-3.0 (by GalvarinoDev, adapted for WaW/MW3 x86 by Siliconium)")
 
     /// Modern Warfare 2 (2009) Steam: Modern Warfare 2 Enhanced (github.com/stxlvn/mw2_enhanced)
     static let mw2Enhanced = Mod(id: "mw2enhanced", title: "MW2 Enhanced", parts: "Campaign",
@@ -359,13 +379,15 @@ struct SteamTitle: Identifiable {
         .init(id: "cod1", title: "Call of Duty", year: "2003", badge: "CoD",
               colors: [Color(red: 0.55, green: 0.47, blue: 0.33), Color(red: 0.14, green: 0.11, blue: 0.07)],
               modes: [.init(id: "sp", title: "Campaign", exe: "CoDSP.exe"), .init(id: "mp", title: "Multiplayer", exe: "CoDMP.exe")],
-              mods: [cod1plus]),
+              mods: [cod1plus, iwPad, cod1plusIwPad]),
         .init(id: "uo", title: "Call of Duty: United Offensive", year: "2004", badge: "UO",
               colors: [Color(red: 0.58, green: 0.36, blue: 0.24), Color(red: 0.15, green: 0.08, blue: 0.05)],
-              modes: [.init(id: "sp", title: "Campaign", exe: "CoDUOSP.exe"), .init(id: "mp", title: "Multiplayer", exe: "CoDUOMP.exe")]),
+              modes: [.init(id: "sp", title: "Campaign", exe: "CoDUOSP.exe"), .init(id: "mp", title: "Multiplayer", exe: "CoDUOMP.exe")],
+              mods: [iwPad]),
         .init(id: "cod2", title: "Call of Duty 2", year: "2005", badge: "CoD2",
               colors: [Color(red: 0.50, green: 0.52, blue: 0.48), Color(red: 0.12, green: 0.13, blue: 0.12)],
-              modes: [.init(id: "sp", title: "Campaign", exe: "CoD2SP_s.exe"), .init(id: "mp", title: "Multiplayer", exe: "CoD2MP_s.exe")]),
+              modes: [.init(id: "sp", title: "Campaign", exe: "CoD2SP_s.exe"), .init(id: "mp", title: "Multiplayer", exe: "CoD2MP_s.exe")],
+              mods: [iwPad]),
         .init(id: "cod4", title: "Call of Duty 4: Modern Warfare", year: "2007", badge: "IW3",
               colors: [Color(red: 0.36, green: 0.50, blue: 0.30), Color(red: 0.08, green: 0.13, blue: 0.07)],
               linked: .cod4x,
@@ -428,6 +450,58 @@ struct SteamTitle: Identifiable {
               colors: [Color(red: 0.62, green: 0.55, blue: 0.36), Color(red: 0.16, green: 0.14, blue: 0.08)],
               known: "Loading a campaign mission takes about 2-3 minutes. The first time Multiplayer or Nazi Zombies opens, Activision's license appears in the game.",
               modes: [.init(id: "sp", title: "Campaign", exe: "s2_sp64_ship.exe"), .init(id: "mp", title: "Multiplayer", exe: "s2_mp64_ship.exe"), .init(id: "zm", title: "Nazi Zombies", exe: "s2_mp64_ship.exe")]),
+        .init(id: "bo7", title: "Call of Duty: Black Ops 7", year: "2025", badge: "BO7",
+              colors: [Color(red: 0.96, green: 0.36, blue: 0.08), Color(red: 0.14, green: 0.05, blue: 0.02)],
+              known: "Runs natively via Rosetta 2 + Wine 11.0 + Apple GPTK 4 (Metal 3 + MetalFX Temporal) + Bridgeplay 2x Frame Generation, automatically restoring your HiDPI desktop on exit. Requires Apple Game Porting Toolkit 4.",
+              modes: [.init(id: "kronos", title: "Play", exe: "cod25-cod.exe")],
+              isBO7Kronos: true),
+    ]
+}
+
+/// Modular Kronos Depot Downloader packs for Call of Duty: Black Ops 7 (AppID 1938090).
+struct BO7Pack: Identifiable, Equatable {
+    let id: String          // everything | zombies | multiplayer | campaign | warzone
+    let title: String
+    let subtitle: String
+    let symbol: String
+    let depotCount: Int
+
+    static let everything = BO7Pack(
+        id: "everything",
+        title: "Download Everything",
+        subtitle: "Warzone + Campaign + Multiplayer + Zombies",
+        symbol: "square.stack.3d.up.fill",
+        depotCount: 16
+    )
+
+    static let corePacks: [BO7Pack] = [
+        BO7Pack(id: "zombies", title: "Zombies", subtitle: "Round-based Zombies mode", symbol: "hand.raised.fill", depotCount: 5),
+        BO7Pack(id: "multiplayer", title: "Multiplayer", subtitle: "Multiplayer maps & modes", symbol: "person.3.fill", depotCount: 5),
+        BO7Pack(id: "campaign", title: "Campaign", subtitle: "Single-player / Co-op Campaign", symbol: "figure.walk", depotCount: 5),
+        BO7Pack(id: "warzone", title: "Warzone", subtitle: "Warzone base content", symbol: "scope", depotCount: 1),
+    ]
+}
+
+/// Extra language depot packs from Kronos Depot Downloader (install_EXTRA LANGS.bat).
+struct BO7Language: Identifiable, Equatable {
+    let id: String          // matches bo7-depot.py LANGUAGES keys
+    let title: String
+
+    static let all: [BO7Language] = [
+        .init(id: "italian", title: "Italian"),
+        .init(id: "spanish_eu", title: "Spanish (EU)"),
+        .init(id: "spanish_latam", title: "Spanish (LATAM)"),
+        .init(id: "french", title: "French"),
+        .init(id: "german", title: "German"),
+        .init(id: "polish", title: "Polish"),
+        .init(id: "portuguese_br", title: "Portuguese (BR)"),
+        .init(id: "russian", title: "Russian"),
+        .init(id: "arabic", title: "Arabic"),
+        .init(id: "korean", title: "Korean"),
+        .init(id: "japanese", title: "Japanese"),
+        .init(id: "chinese_simplified", title: "Chinese (Simplified)"),
+        .init(id: "chinese_traditional", title: "Chinese (Traditional)"),
+        .init(id: "thai", title: "Thai"),
     ]
 }
 
@@ -477,7 +551,7 @@ struct BattleNetTitle: Identifiable {
 /// without Steam via `launch.sh own`). Only checks for the game's executable
 /// so differing retail/offline folder layouts are always accepted.
 struct OwnGameTitle: Identifiable {
-    let id: String              // cod1 | uo | cod2 | cod4 | mw2 | mw3 | bo2 | ghosts | aw | mwr | wwii | mw2r
+    let id: String              // cod1 | uo | cod2 | cod4 | waw | mw2 | mw3 | bo2 | ghosts | aw | mwr | wwii | mw19 | mw2r
     let title: String
     let year: String
     let badge: String
@@ -499,20 +573,27 @@ struct OwnGameTitle: Identifiable {
               colors: [Color(red: 0.55, green: 0.47, blue: 0.33), Color(red: 0.14, green: 0.11, blue: 0.07)],
               folderKey: "OWN_COD1_DIR",
               mode: .init(id: "sp", title: "Campaign", exe: "CoDSP.exe"),
-              mods: [SteamTitle.cod1plus]),
+              mods: [SteamTitle.cod1plus, SteamTitle.iwPad, SteamTitle.cod1plusIwPad]),
         .init(id: "uo", title: "Call of Duty: United Offensive", year: "2004", badge: "UO",
               colors: [Color(red: 0.58, green: 0.36, blue: 0.24), Color(red: 0.15, green: 0.08, blue: 0.05)],
               folderKey: "OWN_UO_DIR",
-              mode: .init(id: "sp", title: "Campaign", exe: "CoDUOSP.exe")),
+              mode: .init(id: "sp", title: "Campaign", exe: "CoDUOSP.exe"),
+              mods: [SteamTitle.iwPad]),
         .init(id: "cod2", title: "Call of Duty 2", year: "2005", badge: "CoD2",
               colors: [Color(red: 0.50, green: 0.52, blue: 0.48), Color(red: 0.12, green: 0.13, blue: 0.12)],
               folderKey: "OWN_COD2_DIR", altExes: ["CoD2SP.exe"],
-              mode: .init(id: "sp", title: "Campaign", exe: "CoD2SP_s.exe")),
+              mode: .init(id: "sp", title: "Campaign", exe: "CoD2SP_s.exe"),
+              mods: [SteamTitle.iwPad]),
         .init(id: "cod4", title: "Call of Duty 4: Modern Warfare", year: "2007", badge: "IW3",
               colors: [Color(red: 0.36, green: 0.50, blue: 0.30), Color(red: 0.08, green: 0.13, blue: 0.07)],
               folderKey: "OWN_COD4_DIR",
               mode: .init(id: "sp", title: "Campaign", exe: "iw3sp.exe"),
               mods: [SteamTitle.iw3spmod]),
+        .init(id: "waw", title: "World at War", year: "2008", badge: "T4",
+              colors: Game.waw.colors,
+              folderKey: "OWN_WAW_DIR",
+              mode: .init(id: "sp", title: "Campaign", exe: "CoDWaW.exe"),
+              mods: [SteamTitle.iwPad]),
         .init(id: "mw2", title: "Modern Warfare 2", year: "2009", badge: "IW4",
               colors: Game.iw4.colors,
               folderKey: "OWN_MW2_DIR",
@@ -551,6 +632,11 @@ struct OwnGameTitle: Identifiable {
               folderKey: "OWN_WWII_DIR",
               known: "Loading a campaign mission takes about 2-3 minutes.",
               mode: .init(id: "sp", title: "Campaign", exe: "s2_sp64_ship.exe")),
+        .init(id: "mw19", title: "Call of Duty: Modern Warfare", year: "2019", badge: "MW",
+              colors: [Color(red: 0.22, green: 0.48, blue: 0.62), Color(red: 0.04, green: 0.10, blue: 0.16)],
+              folderKey: "OWN_MW19_DIR",
+              known: "Runs in its own isolated Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (D3DMetal 4) prefix with hardware-adaptive tuning and Siliconium's Bink2 cutscene fix. Campaign and Multiplayer are launched from the single Play button; your game folder stays untouched.",
+              mode: .init(id: "play", title: "Play", exe: "ModernWarfare.exe")),
         .init(id: "mw2r", title: "Modern Warfare 2 Remastered", year: "2020", badge: "H2",
               colors: [Color(red: 0.88, green: 0.48, blue: 0.18), Color(red: 0.24, green: 0.10, blue: 0.03)],
               folderKey: "OWN_MW2R_DIR", altExes: ["h2_sp64_bnet_ship.exe"],
@@ -744,8 +830,14 @@ extension Patch {
         Patch(key: "HMW_FRAME_PACING", title: "Frame pacing",
               info: "DXMT spaces frames evenly at the frame-rate cap (your display's refresh rate by default).",
               games: [.horizonmw]),
-        // IW8-Mod (Modern Warfare 2019 Warzone)
-        Patch(key: "IW8MOD_FEX", title: "Fast startup via FEX + Mullion (IW8-Mod only)",
+        // IW8-Mod (MW2019 Warzone)
+        Patch(key: "IW8MOD_GPTK4", title: "Native Rosetta 2 + Apple GPTK 4 (when GPTK 4 is imported)",
+              info: "When Apple Game Porting Toolkit 4 (D3DMetal 4) is imported into Siliconium, runs IW8-Mod (Warzone) on Native Rosetta 2 + Wine 11.0 + D3DMetal 4 + MetalFX with Siliconium's fast POSIX HINT_NOP interposer and Bink2 cutscene fix. Automatically falls back to FEX + Mullion if GPTK 4 is not imported or if this switch is turned off.",
+              games: [.iw8mod]),
+        Patch(key: "IW8MOD_BINK_FIX", title: "Bink2 cutscene corruption fix (GPTK 4)",
+              info: "Patches bink2w64.dll in memory at runtime (never modifies game files) when running on GPTK 4 to use synchronous CPU decoding, eliminating pixelated colored macroblocks in intro and loading videos.",
+              games: [.iw8mod]),
+        Patch(key: "IW8MOD_FEX", title: "Fast startup via FEX + Mullion (fallback when GPTK 4 is off)",
               info: "Runs Modern Warfare (2019) in its own strictly isolated FEX + Mullion DirectX 12 runtime (MetalSharp-Wine 14.0 plus Siliconium's FEX, Mullion, and wsd performance patches, downloaded on demand into cache/iw8-fex-engine with SHA-256 verification) along with Siliconium's Neptune GetCachedBlob shim. Cuts Arxan startup from ~10 min to ~1 min and caches translated code and shaders across launches without affecting any other game. Turn off to fall back to Rosetta 2 + Apple D3DMetal.",
               games: [.iw8mod]),
         Patch(key: "IW8MOD_RETINA_SCALE", title: "1x logical resolution on Retina displays (FEX)",
@@ -857,14 +949,17 @@ struct SteamTitlePatch: Identifiable {
         case "cod4":
             return [mtld3d, x87, screen, displayMode, hideCmdTab, skipIntro, cursorFix, controllerMap, rumbleFix, asyncShaders, shaderCache, dsoundSSE]
         case "waw":
-            return [
+            var list: [SteamTitlePatch] = [
                 mtld3d, x87,
                 SteamTitlePatch(key: "WAW_XAUDIO", title: "Original music & sound fix (XAudio2 2.0)",
                     info: "Uses native XAudio2 2.0 from the DirectX redistributable so round music, power-ups and the Mystery Box are not silent."),
                 SteamTitlePatch(key: "WAW_PIPELINES", title: "Shipped shader pipeline cache (DXVK)",
                     info: "Merges Siliconium's pre-collected World at War pipeline list when running on DXVK fallback."),
-                screen, displayMode, hideCmdTab, skipIntro, consoleAim, rumbleFix, cursorFix, asyncShaders, shaderCache
+                screen, displayMode, hideCmdTab, skipIntro, consoleAim
             ]
+            if isOffline { list.append(controllerMap) }
+            list.append(contentsOf: [rumbleFix, cursorFix, asyncShaders, shaderCache])
+            return list
         case "mw2", "mw3":
             var list: [SteamTitlePatch] = []
             if isOffline {
@@ -992,6 +1087,31 @@ struct SteamTitlePatch: Identifiable {
                 SteamTitlePatch(key: "H2_FRAME_PACING", fallbackKey: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
                     info: "DXMT paces frames evenly at your frame-rate cap."),
                 screen, displayMode, hideCmdTab, cursorFix, rumbleFix
+            ]
+        case "mw19":
+            return [
+                SteamTitlePatch(key: "MW19_METALFX", defaultOn: true, title: "MetalFX Upscaling (D3DMetal 4)",
+                    info: "Enables Apple MetalFX upscaling (D3DM_ENABLE_METALFX=1) via Apple GPTK 4 for sharper visuals and higher frame rates across Apple Silicon Macs."),
+                SteamTitlePatch(key: "MW19_BINK_FIX", defaultOn: true, title: "Bink2 cutscene corruption fix",
+                    info: "Patches bink2w64.dll in memory at runtime (never modifies game files) to use synchronous CPU decoding instead of BinkGPU, eliminating pixelated red/blue/white macroblock artifacts in intro and campaign cutscenes."),
+                SteamTitlePatch(key: "MW19_D3DM_FAST_IR", defaultOn: false, title: "Experimental fast D3DMetal IR (may flicker)",
+                    info: "Disables D3DMetal shader bounds, position-invariance, and NaN/Inf clamping passes for slightly higher GPU FPS. Leave off (recommended) to prevent in-map texture flickering and shiny black/cyan pixel blocks on faces and bright lights."),
+                SteamTitlePatch(key: "MW19_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
+                    info: "Automatically tunes VideoMemoryScale, RendererWorkerCount, borderless fullscreen, texture/shadow budgets, and disables unsupported DXR/tessellation for your Mac's chip, GPU cores, and unified memory while preserving your edits on the same Mac."),
+                SteamTitlePatch(key: "MW19_HUD", defaultOn: false, title: "Metal Performance HUD",
+                    info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Call of Duty: Modern Warfare."),
+                displayMode
+            ]
+        case "bo7":
+            return [
+                SteamTitlePatch(key: "BO7_FRAMEGEN", offValue: "0", onValue: "2", defaultOn: false, title: "Bridgeplay 2x Frame Generation (Auto on M3+/M4+/M5+ Pro & Max/Ultra)",
+                    info: "Native Metal optical-flow 2x Frame Generation. Auto-adapts by Apple Silicon tier (off by default on M1/M2 base/Pro for lowest latency and highest real FPS; on by default on M3 Pro 18c+, M4/M5 Pro, and Max/Ultra Macs). Toggle to force on or off."),
+                SteamTitlePatch(key: "BO7_METALFX", defaultOn: true, title: "MetalFX Temporal Upscaling (D3DMetal 4)",
+                    info: "Enables Apple MetalFX Temporal upscaling (D3DM_ENABLE_METALFX=1) via Apple GPTK 4 for crisp visuals and higher base FPS."),
+                SteamTitlePatch(key: "BO7_USE_LAUNCHER", defaultOn: true, title: "Open Kronos Launcher UI before game",
+                    info: "Opens KronosLauncher.exe first (mods, Carry-Forward, player name, updates). Clicking Play inside Kronos launches cod25-cod.exe with full Siliconium optimizations (auto 1x display switch + HiDPI restore and Bridgeplay 2x FrameGen). Turn off to launch cod25-cod.exe directly."),
+                SteamTitlePatch(key: "BO7_HUD", defaultOn: false, title: "Metal Performance HUD",
+                    info: "Shows Apple's live Metal FPS and frame-time overlay while playing Black Ops 7.")
             ]
         default:
             return [screen, displayMode, hideCmdTab, cursorFix, rumbleFix]

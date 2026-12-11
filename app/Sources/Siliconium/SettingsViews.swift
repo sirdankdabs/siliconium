@@ -128,10 +128,10 @@ struct SettingsView: View {
                     Text("Call of Duty 4 has no controller support on PC: Siliconium plays your controller as keyboard and mouse, as for Steam's Call of Duty 4 (the keyboard keeps your own bindings).")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else if game == .ownFiles {
-                    Text("Call of Duty, United Offensive, Call of Duty 2, Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 use Siliconium's controller mapping automatically (or native controller support with IW3SP-MOD / IW-Pad). Black Ops II, Ghosts, Advanced Warfare, Modern Warfare Remastered, WWII and Modern Warfare 2 Remastered use native controller support.")
+                    Text("Call of Duty, United Offensive, Call of Duty 2, Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 use Siliconium's controller mapping automatically (or native controller support with IW3SP-MOD / IW-Pad). World at War uses native controller support on patched 1.2+/1.7 builds, and Siliconium's controller mapping (or native controller support with console aim assist via IW-Pad) on original 1.0 retail builds. Black Ops II, Ghosts, Advanced Warfare, Modern Warfare Remastered, WWII, Modern Warfare (2019) and Modern Warfare 2 Remastered use native controller support.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                     HStack {
-                        Text("Stick deadzone (Black Ops II)")
+                        Text("Stick deadzone (World at War, Black Ops II)")
                         Slider(value: $deadzone, in: 0.02...0.25, step: 0.01)
                         Text(String(format: "%.2f", deadzone)).monospacedDigit().frame(width: 36)
                     }
@@ -233,8 +233,11 @@ struct SteamTitleSettingsView: View {
             }
             .padding(.horizontal, 20).padding(.vertical, 12)
         }
-        .frame(width: 540, height: 560)
-        .onAppear(perform: load)
+        .frame(width: 540, height: (target.id == "bo7" || target.id == "mw19") ? 640 : 560)
+        .onAppear {
+            load()
+            if target.id == "bo7" || target.id == "mw19" { state.refreshBO7Status() }
+        }
     }
 
     private var form: some View {
@@ -247,9 +250,22 @@ struct SteamTitleSettingsView: View {
                             .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                         Spacer()
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+                        if target.id == "bo7" {
+                            Button("Change…") { state.locateBO7Folder() }
+                        }
                     }
                 }
             }
+            if target.id == "bo7" {
+                Section("Apple Game Porting Toolkit 4 (D3DMetal 4)") {
+                    BO7GPTK4Card(compact: true)
+                }
+            } else if target.id == "mw19" {
+                Section("Apple Game Porting Toolkit 4 (D3DMetal 4)") {
+                    BO7GPTK4Card(compact: true, gameLabel: "Call of Duty: Modern Warfare")
+                }
+            }
+            if target.id != "bo7" {
             Section("Play") {
                 Picker("Frame-rate cap", selection: $fps) {
                     if let g = globalMaxFps {
@@ -268,7 +284,7 @@ struct SteamTitleSettingsView: View {
                     Text("No cap").tag("0")
                 }
                 if target.id == "cod1" {
-                    Text("When COD1Plus (1.6X) is selected, competitive rulesets clamp com_maxfps to 43–250 (250 or No cap runs at the maximum 250 FPS; 125 or your display's refresh rate is also supported).")
+                    Text("When COD1Plus (1.6X) or COD1Plus+IWPad is selected for Multiplayer, competitive rulesets clamp com_maxfps to 43–250 (250 or No cap runs at the maximum 250 FPS; 125 or your display's refresh rate is also supported).")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 if isCoD1GLTitle {
@@ -301,6 +317,7 @@ struct SteamTitleSettingsView: View {
                         }
                     }
                 }
+            }
             }
             Section {
                 ForEach(titlePatches) { patch in
@@ -335,6 +352,27 @@ struct SteamTitleSettingsView: View {
                     .buttonStyle(.link)
                     .font(.system(size: 11))
             }
+            if target.id == "bo7" {
+                Section("Black Ops 7 Runtime") {
+                    Text("Runs in its own isolated Native Rosetta 2 + Wine 11.0 prefix (prefix-bo7-native) with Apple GPTK 4 (D3DMetal 4) and Bridgeplay 2x Frame Generation, without touching Modern Warfare (2019), IW8-Mod, Steam, or Plutonium.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    Button("Reset BO7 Wine Prefix…", role: .destructive) {
+                        state.resetBO7Runtime()
+                        close()
+                    }
+                    .disabled(state.running != nil || state.progress != nil)
+                }
+            } else if target.id == "mw19" {
+                Section("Modern Warfare (2019) Runtime") {
+                    Text("Runs in its own isolated Native Rosetta 2 + Wine 11.0 prefix (prefix-mw19-native) with Apple GPTK 4 (D3DMetal 4) and Siliconium's Rosetta 2 HINT_NOP & Bink2 cutscene fixes, completely isolated from Black Ops 7, IW8-Mod (Warzone), Steam, and Plutonium. Your game folder is never modified.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    Button("Reset MW2019 Wine Prefix…", role: .destructive) {
+                        state.resetMW19Runtime()
+                        close()
+                    }
+                    .disabled(state.running != nil || state.progress != nil)
+                }
+            }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
@@ -343,9 +381,11 @@ struct SteamTitleSettingsView: View {
     private var controllerNote: String {
         switch target.id {
         case "cod1", "uo", "cod2":
-            "This title has no native gamepad support on PC: Siliconium maps Xbox and PlayStation controllers to keyboard and mouse automatically."
+            "Uses Siliconium's controller mapping by default, or native gamepad support with console aim assist, button prompts, and controller settings (Options > Controls > Look) when IW-Pad is selected for Campaign."
         case "cod4":
             "Call of Duty 4 uses Siliconium's controller mapping by default, or native gamepad support with aim assist when IW3SP-MOD is selected for Campaign."
+        case "waw" where target.isOffline:
+            "World at War uses native controller support on patched 1.2+/1.7 builds, and Siliconium's controller mapping — or native controller support with console aim assist when IW-Pad is selected — on original retail 1.0 builds."
         case "mw2", "mw3":
             "Uses Siliconium's controller mapping by default, or native gamepad support with aim assist when IW-Pad is selected for Campaign."
         default:

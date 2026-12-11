@@ -140,6 +140,19 @@ struct LaunchTarget: Equatable, Sendable {
                     availableFixes: []
                 )
             }
+            if gameId == "bo7" {
+                return Presentation(
+                    gameTitle: gameTitle,
+                    modeTitle: "Kronos Launcher",
+                    year: year,
+                    badge: badge,
+                    iconSublabel: "KRONOS",
+                    colors: colors,
+                    defaultAppName: "Black Ops 7 (Kronos)",
+                    activeFixTitle: nil,
+                    availableFixes: []
+                )
+            }
             let mode = title?.modes.first { $0.id == modeId }
             let modeTitle = mode?.title ?? (modeId == "mp" ? "Multiplayer" : modeId == "zm" ? "Zombies" : "Campaign")
             let fixes = (title?.mods ?? []).filter { !$0.opensLinked && Self.fixApplies($0, toMode: modeId, titleId: gameId) }
@@ -206,7 +219,7 @@ struct LaunchTarget: Equatable, Sendable {
                 guard let t = title, let chosen = state.ownMod(t) else { return nil }
                 return fixes.contains(where: { $0.id == chosen.id }) ? chosen : nil
             }()
-            let shortMode = modeId == "mp" ? "MP" : "CAMPAIGN"
+            let shortMode = modeId == "mp" ? "MP" : (modeId == "play" ? "OFFLINE" : "CAMPAIGN")
             let sublabel = effectiveFix.map { Self.shortFixLabel($0.id) } ?? shortMode
             let fixSuffix = effectiveFix.map { " (\($0.title))" } ?? ""
             return Presentation(
@@ -274,6 +287,7 @@ struct LaunchTarget: Equatable, Sendable {
         case "t6spmod": return "T6SP"
         case "t4me": return "T4ME"
         case "cod1plus": return "COD1+"
+        case "cod1plus_iwpad": return "COD1+ + PAD"
         case "cleanops": return "CLEAN OPS"
         case "iw7mod": return "IW7-MOD"
         case "shield": return "SHIELD"
@@ -285,6 +299,7 @@ struct LaunchTarget: Equatable, Sendable {
     static func fixApplies(_ mod: SteamTitle.Mod, toMode modeId: String, titleId: String) -> Bool {
         switch mod.id {
         case "cod1plus": return modeId == "mp"
+        case "cod1plus_iwpad": return modeId == "sp" || modeId == "mp"
         case "iw3spmod", "t6spmod", "t4me", "iwpad", "mw2enhanced", "mw2enhanced_iwpad": return modeId == "sp"
         case "cleanops", "iw7mod", "shield", "h2mod": return true
         default: return true
@@ -440,7 +455,7 @@ enum LaunchCommandParser {
             guard let rawGame = t1 else { return nil }
             let game = normalizeCatalogId(rawGame)
             guard ownIds.contains(game) else { return nil }
-            let mode = (game == "cod1" && (t2 == "mp" || t2 == "multiplayer")) ? "mp" : "sp"
+            let mode = game == "mw19" ? "play" : ((game == "cod1" && (t2 == "mp" || t2 == "multiplayer")) ? "mp" : "sp")
             return .play(LaunchTarget(source: .own, gameId: game, modeId: mode, fixOverride: fixOverride, stayOpen: stayOpen))
 
         case "iw4x", "iw4":
@@ -455,7 +470,8 @@ enum LaunchCommandParser {
             return .play(LaunchTarget(source: .client, gameId: "boiii", modeId: "launcher", stayOpen: stayOpen))
 
         case "iw7mod", "iw7":
-            return .play(LaunchTarget(source: .client, gameId: "iw7mod", modeId: "play", stayOpen: stayOpen))
+            let mode = t1 == "launcher" ? "launcher" : "play"
+            return .play(LaunchTarget(source: .client, gameId: "iw7mod", modeId: mode, stayOpen: stayOpen))
 
         case "horizonmw", "hmw":
             let mode = t1 == "launcher" ? "launcher" : "play"
@@ -508,6 +524,8 @@ enum LaunchCommandParser {
         case "s2", "ww2": return "wwii"
         case "t8": return "bo4"
         case "h2", "mw2cr": return "mw2r"
+        case "mw2019": return "mw19"
+        case "cod25", "kronos": return "bo7"
         default: return raw.lowercased()
         }
     }
@@ -531,10 +549,12 @@ enum LaunchCommandParser {
     }
 
     private static func normalizeSteamMode(_ raw: String?, game: String) -> String {
+        if game == "bo7" { return "kronos" }
         switch raw?.lowercased() {
         case "mp", "multiplayer": return "mp"
         case "zm", "zombies": return "zm"
         case "modtools", "tools": return "modtools"
+        case "kronos": return "kronos"
         case "sp", "campaign", "play", nil: return "sp"
         default: return "sp"
         }
@@ -1208,7 +1228,9 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Offline ("Your Own Game Files") ready games
-        let ownReady = OwnGameTitle.catalog.filter { state.engineInstalled && state.ownFolder(for: $0) != nil }
+        let ownReady = OwnGameTitle.catalog.filter {
+            state.engineInstalled && state.ownFolder(for: $0) != nil && ($0.id != "mw19" || state.bo7Status.gptk4Installed)
+        }
         if !ownReady.isEmpty {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             let sub = NSMenu(title: "Offline Campaigns")

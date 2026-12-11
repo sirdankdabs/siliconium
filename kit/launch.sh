@@ -224,14 +224,26 @@ restore_display() { "$kit/tools/displaymode" restore >> "$home/logs/displaymode.
 
 game=${1:-}; mode=${2:-}
 [ "$game:$mode" = stop:iw6 ] && { WINEPREFIX="$home/prefix-iw6" stop_all; restore_display; exit 0; }
+[ "$game:$mode" = stop:iw7mod ] && {
+  pkill -TERM -if 'iw7-mod\.exe|iw7_ship\.exe' 2>/dev/null || true
+  for _i in $(seq 1 15); do pgrep -if 'iw7-mod\.exe|iw7_ship\.exe' >/dev/null 2>&1 || break; sleep 0.2; done
+  pkill -KILL -if 'iw7-mod\.exe|iw7_ship\.exe' 2>/dev/null || true
+  pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+  restore_display; exit 0; }
 [ "$game" = stop ] && { rm -f "$home/cache/.sil-prewarmed"; pkill -f 'cod4x18_dedrun\.exe' 2>/dev/null || true; stop_all
   pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
+  pkill -TERM -f 'KronosLauncher\.exe' 2>/dev/null || true
+  pkill -TERM -f 'cod25-cod\.exe' 2>/dev/null || true
+  pkill -TERM -if 'C:\\mw2019\\ModernWarfare\.exe' 2>/dev/null || true
+  pkill -TERM -if 'C:\\iw8mod\\ModernWarfare\.exe' 2>/dev/null || true
   pkill -TERM -f 'iw8-fex-engine/MetalSharp-Wine\.app' 2>/dev/null || true
-  for pfx in "$home/prefix-bo2c" "$home/prefix-steam" "$home/prefix-battlenet" "$home/prefix-iw6" "$home/prefix-iw8"; do
+  for pfx in "$home/prefix-bo2c" "$home/prefix-steam" "$home/prefix-battlenet" "$home/prefix-iw6" "$home/prefix-iw8" "$home/prefix-bo7-native" "$home/prefix-mw19-native"; do
     WINEPREFIX="$pfx" "$WINESERVER" -k 2>/dev/null
     reap_orphan_winedevices "$pfx"
   done
   log_cap_sweep
+  pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+  for _i in $(seq 1 25); do pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break; sleep 0.15; done
   "$kit/tools/displaymode" restore-gamma 2>/dev/null || true
   restore_display; exit 0; }
 if [ "$game" = prewarm ]; then
@@ -242,7 +254,7 @@ if [ "$game" = prewarm ]; then
   fi
   [ -x "$plain_wine" ] && [ -x "$WINESERVER" ] && [ -d "$WINEPREFIX/drive_c" ] || exit 0
   # Only pre-warm when idle (no game running and no wineserver already up).
-  sil_wine_running 't4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|h2-mod\.exe|mw2cr\.exe|hmw launcher\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe' && exit 0
+  sil_wine_running 't4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|h2-mod\.exe|mw2cr\.exe|hmw launcher\.exe|cb-launcher\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe' && exit 0
   pgrep -f "$engine/bin/wineserver" >/dev/null 2>&1 && exit 0
   "$WINESERVER" -p 120 >/dev/null 2>&1 </dev/null || exit 0
   env -u WINELOADER "$plain_wine" cmd /c exit 0 >/dev/null 2>&1 </dev/null || true
@@ -266,16 +278,28 @@ wait_wine_exit() {   # wait_wine_exit <eregex> [wait_for_spawn:0|1]
   fi
   [ -n "${focus_pid:-}" ] && { kill "$focus_pid" 2>/dev/null; wait "$focus_pid" 2>/dev/null; } || true
 }
-# IW8-Mod (Modern Warfare 2019 Warzone) default FEX + Mullion lane: strictly
-# isolated from Siliconium's Rosetta engine, prefixes, and displaymode hold.
-# When IW8MOD_FEX=0 (or IW8MOD_ENGINE=rosetta), launch.sh falls through to the
-# existing Rosetta 2 + CrossOver D3DMetal lane unchanged.
-if [ "$game" = iw8mod ] && { [ "$mode" = warzone ] || [ "$mode" = play ]; } &&
-   [ "${IW8MOD_FEX:-1}" != 0 ] && [ "${IW8MOD_ENGINE:-fex}" != rosetta ]; then
+# IW8-Mod (MW2019 Warzone): uses Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 when
+# GPTK 4 is imported and IW8MOD_GPTK4 != 0; otherwise automatically runs the isolated
+# FEX + Mullion lane (or legacy CrossOver D3DMetal fallback when IW8MOD_FEX=0).
+if [ "$game" = iw8mod ] && { [ "$mode" = warzone ] || [ "$mode" = play ]; }; then
   . "$kit/tools/iw8mod.sh"
-  sil_iw8_use "${IW8MOD_DIR:-}" || die "$iw8_error"
-  sil_iw8_fex_play
-  exit $?
+  if sil_iw8_use_gptk4; then
+    sil_iw8_use "${IW8MOD_DIR:-}" || die "$iw8_error"
+    sil_iw8_gptk4_play
+    exit $?
+  elif sil_iw8_use_fex; then
+    sil_iw8_use "${IW8MOD_DIR:-}" || die "$iw8_error"
+    sil_iw8_fex_play
+    exit $?
+  fi
+fi
+# Call of Duty: Black Ops 7 via Kronos Launcher (isolated Kronos Wine 11.21 + FEX + Mullion/VKD3D)
+if [ "$game" = bo7 ] || [ "$game:$mode" = steam:bo7-kronos ]; then
+  exec /bin/bash "$kit/bo7-kronos.sh" launch
+fi
+# Call of Duty: Modern Warfare (2019) under Your Own Game Files (isolated Native Rosetta 2 + Wine 11.0 + Apple GPTK 4)
+if [ "$game" = mw19 ] || [ "$game:$mode" = own:mw19-play ] || [ "$game:$mode" = own:mw19-sp ]; then
+  exec /bin/bash "$kit/mw19.sh" launch
 fi
 [ -x "$wine" ] || die "the engine is not installed"
 # CoD4X, IW7-Mod or Your Own Game Files without the Steam Library set up yet:
@@ -374,6 +398,10 @@ case "$game:$mode" in
     if [ "$s_id" = iw ] && [ "${STEAM_MOD_IW:-}" = iw7mod ]; then
       . "$kit/tools/iw7mod.sh"
       sil_iw7mod_use "$dir" || die "$i7_error"
+      if [ -f "$kit/tools/cblauncher.sh" ]; then
+        . "$kit/tools/cblauncher.sh"
+        sil_cbl_sync_iw7_path "$dir"
+      fi
       dir=$i7_dir
     fi ;;
   # CoD4X (tools/cod4x.sh): Call of Duty 4 multiplayer with the Steam Library's
@@ -422,7 +450,23 @@ case "$game:$mode" in
     . "$kit/tools/steam-games.sh"
     . "$kit/tools/iw7mod.sh"
     sil_iw7mod_use "${IW7MOD_DIR:-}" || die "$i7_error"
+    if [ -f "$kit/tools/cblauncher.sh" ]; then
+      . "$kit/tools/cblauncher.sh"
+      sil_cbl_sync_iw7_path "${IW7MOD_DIR:-}"
+    fi
     dir=$i7_dir t=steam ;;
+  iw7mod:launcher)
+    . "$kit/tools/cblauncher.sh"
+    sil_cbl_open "${IW7MOD_DIR:-}" || die "$cbl_error"
+    exit 0 ;;
+  iw7mod:launcher-update)
+    . "$kit/tools/cblauncher.sh"
+    sil_cbl_fetch 1 || die "$cbl_error"
+    exit 0 ;;
+  iw7mod:launcher-stop)
+    . "$kit/tools/cblauncher.sh"
+    sil_cbl_stop
+    exit 0 ;;
   # Horizon MW (tools/horizonmw.sh): Call of Duty 4: Modern Warfare Remastered
   # Multiplayer (hmw-mod.exe -multiplayer -nosteam) and official HMW Launcher 2.x
   # (Avalonia/.NET 8, with DOTNET_EnableWriteXorExecute=0 and full h1 DXMT /
@@ -459,6 +503,7 @@ case "$game:$mode" in
       uo:sp|uo:mp)             dir=${OWN_UO_DIR:-} ;;
       cod2:sp|cod2:mp)         dir=${OWN_COD2_DIR:-} ;;
       cod4:sp|cod4:mp)         dir=${OWN_COD4_DIR:-} ;;
+      waw:sp)                  dir=${OWN_WAW_DIR:-} ;;
       mw2:sp|mw2:mp)           dir=${OWN_MW2_DIR:-} ;;
       mw3:sp|mw3:mp)           dir=${OWN_MW3_DIR:-} ;;
       bo2:sp|bo2:mp|bo2:zm)    dir=${OWN_BO2_DIR:-} ;;
@@ -490,6 +535,14 @@ case "$game:$mode" in
     if [ "$s_api" = d3d9x64 ] && file -b "$dir/$s_exe" 2>/dev/null | grep -qiE 'PE32 executable|Intel 80386'; then
       s_api=d3d9
     fi
+    # Standalone World at War retail 1.0 builds predate PC Xbox 360 gamepad
+    # support (no gpad_enabled / XInput); fall back to Siliconium's controller
+    # mapper automatically while keeping native XInput on patched 1.2+/1.7 builds.
+    waw_has_gpad=1
+    if [ "$s_id" = waw ] && ! LC_ALL=C grep -qF 'gpad_enabled' "$dir/$s_exe" 2>/dev/null; then
+      waw_has_gpad=0
+      s_pad=map
+    fi
     s_own=0 s_client=own t=steam ;;
   # The Battle.net section (battlenet.sh, tools/battlenet-games.sh): Battle.net's
   # own files, started by Battle.net (bnet_play, below)
@@ -498,7 +551,7 @@ case "$game:$mode" in
     bnet_title "$mode" || die "unknown Battle.net game: $mode"
     dir=$(bnet_gamedir "$b_id") t=bnet
     [ -n "$dir" ] || die "$b_name is not installed in Battle.net yet: press Install in the Battle.net section, then Play" ;;
-  *) die "usage: launch.sh waw|bo1|bo2|iw5 online|zombies|campaign|mp [name], launch.sh iw4 play|launcher|bots, launch.sh iw6 play, launch.sh boiii play|launcher, launch.sh steam <game>-<sp|mp|zm>, launch.sh own <cod1|uo|cod2|cod4|mw2|mw3|bo2|ghosts|aw|mwr|wwii|mw2r>-<sp|mp|zm>, launch.sh cod4x play|bots, launch.sh iw7mod play, launch.sh horizonmw play|launcher|update, launch.sh iw8mod warzone, launch.sh battlenet <game>, or launch.sh stop" ;;
+  *) die "usage: launch.sh waw|bo1|bo2|iw5 online|zombies|campaign|mp [name], launch.sh iw4 play|launcher|bots, launch.sh iw6 play, launch.sh boiii play|launcher, launch.sh steam <game>-<sp|mp|zm>, launch.sh own <cod1|uo|cod2|cod4|waw|mw2|mw3|bo2|ghosts|aw|mwr|wwii|mw2r>-<sp|mp|zm>, launch.sh cod4x play|bots, launch.sh iw7mod play, launch.sh horizonmw play|launcher|update, launch.sh iw8mod warzone, launch.sh battlenet <game>, or launch.sh stop" ;;
 esac
 # Per-game Steam Library / Offline / Battle.net overrides (STEAM_<ID>_<KEY> in
 # settings.conf): lets each title toggle patches or cap FPS independently while
@@ -987,8 +1040,14 @@ keep_hidpi() {
     0) echo 0 ;;
     2) echo 2 ;;
     *)
-      if [ "$wmgl_active" = 1 ] || [ "$mtld3d_active" = 1 ] || [ "$t" = t6 ] || [ "$t" = t6s ] ||
-         { [ "$t" = steam ] && [ "${s_kind:-}" = t6 ]; }; then
+      # World at War (Plutonium T4 & standalone Campaign) has 1700-2100 draw
+      # calls/frame (2x-3x CoD4/BO1): use mode 1 so unscaled HiDPI stays sharp
+      # while scaled 5K displays switch to 1x Direct scanout (eliminating
+      # WindowServer 5K compositing overhead) and restore cleanly on exit.
+      if [ "$t" = t4 ] || { [ "${s_client:-}" = own ] && [ "${s_id:-}" = waw ]; }; then
+        echo 1
+      elif [ "$wmgl_active" = 1 ] || [ "$mtld3d_active" = 1 ] || [ "$t" = t6 ] || [ "$t" = t6s ] ||
+           { [ "$t" = steam ] && [ "${s_kind:-}" = t6 ]; }; then
         echo 3
       else
         echo 1
@@ -1864,8 +1923,16 @@ if [ "$mtld3d_active" = 1 ]; then
   mtld3d_logs="$home/logs/mtld3d"
   mkdir -p "$mtld3d_logs" 2>/dev/null || true
   mtld3d_fps=$maxfps
-  [ "${m_mod:-none}" = cod1plus ] && mtld3d_fps=0
-  mtld3d_cfg="log.dir=\"Z:${mtld3d_logs//\//\\}\";present.maxFps=$mtld3d_fps;present.maxFrameLatency=${MTLD3D_MAX_LATENCY:-1};color.hdr.enable=false;query.eventImmediate=true"
+  if [ "${m_mod:-none}" = cod1plus ] || { [ "${m_mod:-none}" = cod1plus_iwpad ] && [ "${s_part:-}" = mp ]; }; then mtld3d_fps=0; fi
+  mtld3d_lat=${MTLD3D_MAX_LATENCY:-1}
+  # World at War (Plutonium T4 & standalone Campaign) overlaps heavy
+  # Backend/mtld3d-encoder draw submission (~1700-2100 draws/frame) with GPU
+  # execution: maxFrameLatency=2 avoids FrameSignal::wait stalls that serialized
+  # CPU + GPU to ~100 FPS.
+  if [ -z "${MTLD3D_MAX_LATENCY:-}" ] && { [ "$t" = t4 ] || { [ "${s_client:-}" = own ] && [ "${s_id:-}" = waw ]; }; }; then
+    mtld3d_lat=2
+  fi
+  mtld3d_cfg="log.dir=\"Z:${mtld3d_logs//\//\\}\";present.maxFps=$mtld3d_fps;present.maxFrameLatency=$mtld3d_lat;color.hdr.enable=false;query.eventImmediate=true"
   # WaW and BO1 (Treyarch T4/T5 engine) poll occlusion queries with
   # D3DGETDATA_FLUSH (sun flares, spotlights, fire); answering immediately avoids
   # mid-frame Metal command-buffer flushes and periodic sawtooth frame spikes.
@@ -2266,7 +2333,7 @@ mtld3d_save_cache() {
     mkdir -p "$(dirname -- "$mtld3d_cache_file")" 2>/dev/null || true
     cp -f "$mtld3d_plut_bin" "${mtld3d_cache_file}.tmp" 2>/dev/null &&
       mv -f "${mtld3d_cache_file}.tmp" "$mtld3d_cache_file" 2>/dev/null || true
-    [ "${mtld3d_cache_clean:-0}" = 1 ] && rm -f "$mtld3d_plut_bin" "${mtld3d_plut_bin}.tmp" 2>/dev/null || true
+    [ "${mtld3d_cache_clean:-0}" = 1 ] && rm -f "$mtld3d_plut_bin" "${mtld3d_plut_bin}.tmp" "${mtld3d_plut_bin}.lock" 2>/dev/null || true
   fi
 }
 mtld3d_stage_cache() {   # mtld3d_stage_cache <per-game cache file> [run_dir] [clean]
@@ -2525,14 +2592,15 @@ if [ "$t" = steam ]; then
   # both parts (Plutonium's T4 multiplayer uses the same cache), Black Ops'
   # for the campaign/Zombies only (its multiplayer learns its own)
   if [ "$mtld3d_active" = 0 ]; then
-    case "$s_exe" in
-      BlackOps.exe) on BO1_SHADER_CACHE && merge_statecache \
-        "$home/cache/steam-bo1/BlackOps.dxvk-cache" "$kit/payload/bo1/pipelines.dxvk-cache" \
+    case "$s_id:$s_exe" in
+      *:BlackOps.exe) on BO1_SHADER_CACHE && merge_statecache \
+        "$home/cache/$steam_cache_tag/BlackOps.dxvk-cache" "$kit/payload/bo1/pipelines.dxvk-cache" \
         "$home/cache/bo1/plutonium-bootstrapper-win32.dxvk-cache" \
         "$home/cache/plutonium-bootstrapper-win32.dxvk-cache" ;;
-      CoDWaW.exe|CoDWaWmp.exe) on WAW_PIPELINES && merge_statecache \
-        "$home/cache/steam-waw/${s_exe%.exe}.dxvk-cache" "$kit/payload/waw/pipelines.dxvk-cache" \
-        "$home/cache/t4/plutonium-bootstrapper-win32.dxvk-cache" ;;
+      waw:*|*:CoDWaW.exe|*:CoDWaWmp.exe) on WAW_PIPELINES && merge_statecache \
+        "$home/cache/$steam_cache_tag/${s_exe%.exe}.dxvk-cache" "$kit/payload/waw/pipelines.dxvk-cache" \
+        "$home/cache/t4/plutonium-bootstrapper-win32.dxvk-cache" \
+        "$home/cache/steam-waw/CoDWaW.dxvk-cache" ;;
     esac
   fi
   # Black Ops, Black Ops II Zombies/Multiplayer and World at War: their own
@@ -2542,14 +2610,14 @@ if [ "$t" = steam ]; then
   # 128 MB and caps the textures to it). Per executable. BO2's campaign
   # (t6sp.exe, shared with the Black Ops II Campaign tile) keeps Wine's.
   xa_dll= xa_cab= xa_on=
-  case "$s_exe" in
-    t6zm.exe|t6mp.exe) xa_dll=XAudio2_7 xa_cab=Jun2010_XAudio_x86.cab xa_on=BO2_XAUDIO ;;
-    BlackOps.exe|BlackOpsMP.exe)
+  case "$s_id:$s_exe" in
+    *:t6zm.exe|*:t6mp.exe) xa_dll=XAudio2_7 xa_cab=Jun2010_XAudio_x86.cab xa_on=BO2_XAUDIO ;;
+    *:BlackOps.exe|*:BlackOpsMP.exe)
       xa_dll=XAudio2_7 xa_cab=Jun2010_XAudio_x86.cab xa_on=BO1_XAUDIO
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v renderer /d no3d /f
       if on BO1_VIDMEM; then reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v VideoMemorySize /d 4096 /f
       else reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v VideoMemorySize /f; fi ;;
-    CoDWaW.exe|CoDWaWmp.exe) xa_dll=XAudio2_0 xa_cab=Mar2008_XAudio_x86.cab xa_on=WAW_XAUDIO ;;
+    waw:*|*:CoDWaW.exe|*:CoDWaWmp.exe) xa_dll=XAudio2_0 xa_cab=Mar2008_XAudio_x86.cab xa_on=WAW_XAUDIO ;;
   esac
   if [ -n "$xa_dll" ]; then
     xa_lc=$(printf '%s' "$xa_dll" | tr '[:upper:]' '[:lower:]')
@@ -2831,8 +2899,13 @@ if [ "$t" = steam ]; then
   fi
   reg_flush
   # A Steam opened meanwhile (the app's Open Steam) would not have this
-  # environment: close it, Steam starts again below
-  "$WINESERVER" -k 2>/dev/null; "$WINESERVER" -w 2>/dev/null
+  # environment: close it, Steam starts again below. Keep CB Launcher alive
+  # when launching IW7-Mod so the shared wineserver named pipe stays connected.
+  if [ "${s_client:-}" = iw7mod ] && sil_wine_running 'cb-launcher\.exe'; then
+    :
+  else
+    "$WINESERVER" -k 2>/dev/null; "$WINESERVER" -w 2>/dev/null
+  fi
   console=/nonexistent cseen=0
   # Steam for Windows starts the Steam Library's games; the community clients
   # (s_client) start their own executable without it. CoD4X too, but a CoD4X
@@ -2950,7 +3023,7 @@ if [ "$t" = steam ]; then
   [ -n "${c1p_ver:-}" ] && printf '%s\n' "Siliconium: COD1Plus $c1p_ver active (APFS clone: $dir)" >> "$log"
   [ -n "${m2e_ver:-}" ] && printf '%s\n' "Siliconium: MW2 Enhanced $m2e_ver active${m_start:+ (combined with IW-Pad)}" >> "$log"
   [ -n "${m_iwpad_warn:-}" ] && { printf '%s\n' "Siliconium: $m_iwpad_warn" >> "$log"; printf '==> %s\n' "$m_iwpad_warn"; }
-  [ "${m_iwpad_auto:-0}" = 1 ] && printf '%s\n' "Siliconium: IW-Pad MW3 32-bit auto-scanner enabled (iw-pad32-auto.dll)" >> "$log"
+  [ "${m_iwpad_auto:-0}" = 1 ] && printf '%s\n' "Siliconium: IW-Pad 32-bit auto-scanner enabled (iw-pad32-auto.dll)" >> "$log"
   # "Set Optimal Settings?" / "Run In Safe Mode?": answered No as they appear
   # (kit/tools/dialog-guard.c), so the settings are never replaced
   guard="$kit/payload/steam/dialog-guard.exe"
@@ -2962,7 +3035,7 @@ if [ "$t" = steam ]; then
     if [ "${SIL_REAPPLY_GAMMA:-0}" = 1 ] || [ "${s_id:-}" = cod1 ] || [ "${s_id:-}" = uo ]; then
       "$kit/tools/displaymode" restore-gamma 2>/dev/null || true
     fi
-    [ "${m_mod:-none}" = cod1plus ] && [ -s "$dir/cod1reloaded.log" ] && cp -f "$dir/cod1reloaded.log" "$home/logs/cod1plus.log" 2>/dev/null || true
+    { [ "${m_mod:-none}" = cod1plus ] || { [ "${m_mod:-none}" = cod1plus_iwpad ] && [ "${s_part:-}" = mp ]; }; } && [ -s "$dir/cod1reloaded.log" ] && cp -f "$dir/cod1reloaded.log" "$home/logs/cod1plus.log" 2>/dev/null || true
     [ -n "${wmgl_gamma_file:-}" ] && rm -f "$wmgl_gamma_file" 2>/dev/null || true
     if [ "${wmgl_active:-0}" = 1 ] && [ -n "${dir:-}" ]; then
       for f in opengl32.dll winemetalgl.dll; do
@@ -2996,6 +3069,9 @@ if [ "$t" = steam ]; then
                # Steam block with "bad substitution" in 1.1.0 and 1.1.1)
                while IFS= read -r c; do steam_pad_binds "$c"; done \
                  < <(if [ -n "${c4_home:-}" ]; then find "$c4_home/players" -maxdepth 3 -name 'config*.cfg' 2>/dev/null
+                     elif [ "$s_id" = waw ]; then
+                       waw_appdata=$(ls -d "$WINEPREFIX"/drive_c/users/*/AppData/Local/Activision/CoDWaW/players 2>/dev/null | head -1)
+                       [ -n "$waw_appdata" ] && find "$waw_appdata" -maxdepth 3 -name 'config*.cfg' 2>/dev/null
                      else find "$(steam_subdir "$dir" players)" "$(steam_subdir "$dir" players2)" -maxdepth 3 -name 'config*.cfg' 2>/dev/null; fi)
              elif [ "$s_id" = cod1 ]; then
                # Call of Duty: the same keys, its own commands (X also holds F11)
@@ -3068,7 +3144,11 @@ PY
     # SteamAppId/SteamGameId so retail/disc/offline folders work cleanly.
     steam_env=()
     [ "${s_client:-}" != own ] && steam_env=(SteamAppId="$s_app" SteamGameId="$s_app")
+    [ "${m_start:-}" = iw-pad.exe ] && [ "$s_id" = waw ] && steam_env+=(IWPAD_EXE="$s_exe")
     [ "$s_kind" = q3 ] && steam_env+=(WINEPATH='C:\Program Files (x86)\Steam')
+    # IW-Pad launcher (iw-pad.exe) picks CoDUOSP.exe over CoDSP.exe when both
+    # share a folder (Steam / Deluxe Edition) unless IWPAD_EXE names the exe.
+    [ "${m_start:-}" = iw-pad.exe ] && [ "$s_kind" = q3 ] && steam_env+=(IWPAD_EXE="$s_exe")
     game_wine=$wine game_unset=
     # (Advanced Warfare / Infinite Warfare's engine clone, or mtld3d's D3D9->Metal
     # engine clone: each uses its own Game Mode bundle, never the main engine's WINELOADER)
@@ -3080,7 +3160,7 @@ PY
     elif [ -n "${wmgl_engine:-}" ]; then
       game_wine="$wmgl_engine/lib/wine/x86_64-unix/wine"
       wmgl_fps=${maxfps:-0}
-      [ "${m_mod:-none}" = cod1plus ] && wmgl_fps=0
+      if [ "${m_mod:-none}" = cod1plus ] || { [ "${m_mod:-none}" = cod1plus_iwpad ] && [ "${s_part:-}" = mp ]; }; then wmgl_fps=0; fi
       steam_env+=(CX_ROOT="$wmgl_engine"
                   WINEDLLPATH="$wmgl_engine/lib/wine/x86_64-windows:$wmgl_engine/lib/wine/i386-windows:$wmgl_engine/lib/wine/x86_64-unix"
                   WINEDLLOVERRIDES="${WINEDLLOVERRIDES};opengl32=n;winemetalgl=b"
@@ -3112,7 +3192,7 @@ PY
           uo)   mtld3d_seeds=("$home/cache/steam-uo/sp-mtld3d_shaders.bin" "$home/cache/steam-uo/mp-mtld3d_shaders.bin" "$home/cache/own-uo/sp-mtld3d_shaders.bin" "$home/cache/steam-cod1/sp-mtld3d_shaders.bin" "$home/cache/steam-cod1/mp-mtld3d_shaders.bin" "$home/cache/own-cod1/sp-mtld3d_shaders.bin") ;;
           cod2) mtld3d_seeds=("$home/cache/steam-cod2/sp-mtld3d_shaders.bin" "$home/cache/steam-cod2/mp-mtld3d_shaders.bin" "$home/cache/own-cod2/sp-mtld3d_shaders.bin") ;;
           cod4) mtld3d_seeds=("$home/cache/steam-cod4/sp-mtld3d_shaders.bin" "$home/cache/steam-cod4/mp-mtld3d_shaders.bin" "$home/cache/steam-cod4/cod4x-mtld3d_shaders.bin" "$home/cache/own-cod4/sp-mtld3d_shaders.bin") ;;
-          waw)  mtld3d_seeds=("$home/cache/t4/mtld3d_shaders.bin" "$home/cache/steam-waw/sp-mtld3d_shaders.bin" "$home/cache/steam-waw/mp-mtld3d_shaders.bin") ;;
+          waw)  mtld3d_seeds=("$home/cache/t4/mtld3d_shaders.bin" "$home/cache/steam-waw/sp-mtld3d_shaders.bin" "$home/cache/steam-waw/mp-mtld3d_shaders.bin" "$home/cache/own-waw/sp-mtld3d_shaders.bin") ;;
           bo1)  mtld3d_seeds=("$home/cache/bo1/mtld3d_shaders.bin" "$home/cache/bo1-mp/mtld3d_shaders.bin" "$home/cache/steam-bo1/sp-mtld3d_shaders.bin" "$home/cache/steam-bo1/mp-mtld3d_shaders.bin") ;;
           mw2)  mtld3d_seeds=("$home/cache/iw4/mtld3d_shaders.bin" "$home/cache/steam-mw2/$s_part-mtld3d_shaders.bin" "$home/cache/own-mw2/sp-mtld3d_shaders.bin") ;;
           mw3)  mtld3d_seeds=("$home/cache/iw5/mtld3d_shaders.bin" "$home/cache/steam-mw3/$s_part-mtld3d_shaders.bin" "$home/cache/own-mw3/sp-mtld3d_shaders.bin") ;;
@@ -3926,13 +4006,23 @@ elif [ "$t" = t4 ]; then
     "$t4_cache/plutonium-bootstrapper-win32.dxvk-cache" \
     "$kit/payload/waw/pipelines.dxvk-cache" \
     "$dir/plutonium-bootstrapper-win32.dxvk-cache"
+  t4_aa=4
+  if [ "${sil_ram_gb:-16}" -le 8 ]; then t4_aa=0
+  elif [ "${dw:-0}" -ge 2000 ]; then t4_aa=2; fi
   for f in "$players"/config.cfg "$players"/config_mp.cfg "$offline/config.cfg" "$offline/config_mp.cfg" \
            "$players"/profiles/*/config.cfg "$players"/profiles/*/config_mp.cfg; do
     case "$f" in *'*'*) continue ;; esac
     defaults_once "$f" "$(dirname "$f")/.sil-defaults-$(basename "$f")" r_fullscreen 1 r_mode "${desktop:-1920x1080}" \
-      r_vsync 1 r_picmip_manual 0 r_texFilterAnisoMax 16 r_aaSamples 4 r_aspectRatio auto \
+      r_vsync 1 r_picmip_manual 0 r_texFilterAnisoMax 16 r_aaSamples "$t4_aa" r_aspectRatio auto \
       com_recommendedSet 1
+    if [ "${WAW_PERF_TUNE:-1}" != 0 ]; then
+      defaults_once "$f" "$(dirname "$f")/.sil-perf-waw-v1-$(basename "$f")" \
+        sm_maxLights 1 r_blur_allowed 0 r_distortion 0 r_motionblur_enable 0 \
+        r_zFeather 0 r_gfxopt_water_simulation 0 r_gfxopt_dynamic_foliage 0 \
+        r_aaSamples "$t4_aa"
+    fi
     common_cvars "$f"
+    [ "${WAW_PERF_TUNE:-1}" != 0 ] && set_or_add "$f" snd_losOcclusion 0
     # WaW's "Set Optimal Settings?" detection is what left the first profile at
     # the panel's 3840x2160 (not the desktop's 1920x1080), vsync off, 4x
     # anisotropy and an 85 FPS cap, rewriting the settings this script writes:
@@ -4180,7 +4270,7 @@ if [ -n "$mtld3d_engine" ]; then
     if [ ! -f "$dxvk_cache/mtld3d_shaders.bin" ]; then
       plut_mtld3d_seeds=()
       case "$t" in
-        t4)  plut_mtld3d_seeds=("$home/cache/steam-waw/sp-mtld3d_shaders.bin" "$home/cache/steam-waw/mp-mtld3d_shaders.bin") ;;
+        t4)  plut_mtld3d_seeds=("$home/cache/steam-waw/sp-mtld3d_shaders.bin" "$home/cache/steam-waw/mp-mtld3d_shaders.bin" "$home/cache/own-waw/sp-mtld3d_shaders.bin") ;;
         t5)  plut_mtld3d_seeds=("$home/cache/bo1/mtld3d_shaders.bin" "$home/cache/steam-bo1/sp-mtld3d_shaders.bin" "$home/cache/steam-bo1/mp-mtld3d_shaders.bin") ;;
         iw5) plut_mtld3d_seeds=("$home/cache/own-mw3/sp-mtld3d_shaders.bin" "$home/cache/steam-mw3/mp-mtld3d_shaders.bin") ;;
       esac

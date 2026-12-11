@@ -7,9 +7,10 @@
 #
 #   steam.sh status            steam=installed|missing  signedin=yes|no  running=yes|no
 #   steam.sh library           one line per game in the catalog:
-#                              <id>|<state>|<folder>|<part>:<state>,...|<DLC installed>|<tool>:<state>,...|<owned>
+#                              <id>|<state>|<folder>|<part>:<state>,...|<DLC installed>|<tool>:<state>,...|<owned>|<progress>
 #                              state: installed|downloading|missing; owned: yes|no|unknown
-#                              (from Steam's local appcache/packageinfo.vdf)
+#                              progress (when downloading): <bytes_down>:<bytes_total>:<bytes_staged>:<bytes_to_stage>:<phase>
+#                              (from Steam's local appcache/packageinfo.vdf & appmanifest_*.acf)
 #   steam.sh setup             creates prefix-steam, installs Steam for Windows
 #                              (Valve's installer) and opens it to sign in
 #   steam.sh open              opens Steam's window (sign in, downloads)
@@ -21,6 +22,9 @@
 #   steam.sh remove-library <win_path>  removes an extra library from Steam (keeps files)
 #   steam.sh download <id>     opens Steam's install dialog for a catalog game
 #                              (each of its Steam apps: campaign, multiplayer…)
+#   steam.sh cancel-download <id>  cancels an in-progress / queued Steam download
+#                              for a catalog game (removes its downloading cache
+#                              and incomplete manifest)
 #   steam.sh download-all      the same for every catalog game not downloaded yet
 #   steam.sh download-tool <id>  the same for a game's tools (Black Ops III:
 #                              Mod Tools), never part of download / download-all
@@ -135,10 +139,36 @@ app_exes() {
   awk -v a="$1" '$1 == a {print $2}' <<< "$app_exe_table" | sort -u
 }
 app_state() {
-  local m flags dir exes e
+  local m flags dir exes e lib bt bts
   m=$(manifest "$1"); [ -n "$m" ] || { echo missing; return; }
   flags=$(sed -n -E 's/^[[:space:]]*"StateFlags"[[:space:]]*"([0-9]+)"/\1/p' "$m")
-  [ "$flags" = 4 ] || { echo downloading; return; }
+  flags=${flags:-0}
+  if [ "$flags" != 4 ]; then
+    # Check whether Steam actually has an active/paused/allocating/staging
+    # download rather than a stale "UpdateRequired" (StateFlags=6) manifest left
+    # behind after a game's files were deleted.
+    lib=$(dirname "$m")
+    bt=$(sed -n -E 's/^[[:space:]]*"BytesToDownload"[[:space:]]*"([0-9]+)"/\1/p' "$m")
+    bts=$(sed -n -E 's/^[[:space:]]*"BytesToStage"[[:space:]]*"([0-9]+)"/\1/p' "$m")
+    if [ $((flags & 462592)) -ne 0 ] || [ "${bt:-0}" -gt 0 ] || [ "${bts:-0}" -gt 0 ] || [ -d "$lib/downloading/$1" ]; then
+      # 462592 = 256 (Updating) | 512 (Preallocating) | 1024 (UpdateRunning) | 2048 (UpdatePaused) | 65536 (Staging) | 131072 (Committing) | 262144 (UpdateStopping)
+      echo downloading
+      return
+    fi
+    # Stale StateFlags=6 (Installed + UpdateRequired) with no active download:
+    # if the game's executable is missing, treat it as missing instead of stuck queued.
+    dir=$(gamedir "$1")
+    [ -n "$dir" ] || { echo missing; return; }
+    exes=$(app_exes "$1")
+    if [ -n "$exes" ]; then
+      while IFS= read -r e; do [ -f "$dir/$e" ] && { echo downloading; return; }; done <<< "$exes"
+      echo missing; return
+    elif [ -n "$(find "$dir" -maxdepth 2 -iname '*.exe' -print -quit 2>/dev/null)" ]; then
+      echo downloading; return
+    else
+      echo missing; return
+    fi
+  fi
   dir=$(gamedir "$1")
   [ -n "$dir" ] || { echo missing; return; }
   exes=$(app_exes "$1")
@@ -184,6 +214,205 @@ game_dir() {
     d=$(gamedir "$a")
     [ -n "$d" ] && { echo "$d"; return; }
   done
+}
+# Aggregate live download / staging progress across a game's active appmanifests:
+# prints <bytes_down>:<bytes_total>:<bytes_staged>:<bytes_to_stage>:<phase>
+# Steam only flushes BytesDownloaded/BytesStaged into appmanifest_*.acf periodically
+# (often only between depots), while writing chunks continuously into
+# steamapps/downloading/<appid>/. Measuring allocated disk blocks (st_blocks * 512)
+# on sparse APFS volumes (plus content_log.txt state/stats) tracks Steam's live
+# download progress smoothly every 2 seconds.
+game_progress() {
+  local apps_list="" a m
+  for a in $(apps_of "$1"); do
+    m=$(manifest "$a")
+    [ -n "$m" ] && apps_list="${apps_list}${a}|${m}"$'\n'
+  done
+  [ -n "$apps_list" ] || { printf '0:0:0:0:queued\n'; return 0; }
+  /usr/bin/python3 -I - "$steamdir/logs/content_log.txt" "$apps_list" <<'PY' 2>/dev/null || printf '0:0:0:0:queued\n'
+import ctypes, os, re, sys
+
+content_log = sys.argv[1]
+entries = [line.split("|", 1) for line in sys.argv[2].splitlines() if "|" in line]
+
+def get_fstype(path):
+    try:
+        # macOS struct statfs: f_fstypename is char[16] at offset 88 on 64-bit Darwin
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        buf = ctypes.create_string_buffer(4096)
+        if libc.statfs(os.fsencode(path), buf) == 0:
+            raw = buf.raw[88:104]
+            return raw.split(b"\x00", 1)[0].decode("ascii", "ignore").lower()
+    except Exception:
+        pass
+    return ""
+
+def scan_downloading_dir(path):
+    disk_bytes = 0
+    logical_bytes = 0
+    file_count = 0
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for ent in it:
+                    try:
+                        if ent.is_dir(follow_symlinks=False):
+                            stack.append(ent.path)
+                        elif ent.is_file(follow_symlinks=False):
+                            st = ent.stat(follow_symlinks=False)
+                            disk_bytes += st.st_blocks * 512
+                            logical_bytes += st.st_size
+                            file_count += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return disk_bytes, logical_bytes, file_count
+
+def parse_content_log_tail(log_path, app_ids):
+    """Read tail of Steam's content_log.txt for live update phase and downloaded bytes."""
+    phases = {}
+    log_dl = {}
+    if not log_path or not os.path.isfile(log_path):
+        return phases, log_dl
+    try:
+        sz = os.path.getsize(log_path)
+        with open(log_path, "rb") as f:
+            if sz > 262144:
+                f.seek(sz - 262144)
+            txt = f.read().decode("utf-8", "replace")
+    except OSError:
+        return phases, log_dl
+
+    wanted = set(app_ids)
+    cur_app = None
+    for line in txt.splitlines():
+        m = re.search(r"AppID (\d+) App update changed : (.*)", line)
+        if m and m.group(1) in wanted:
+            aid = m.group(1)
+            cur_app = aid
+            states = m.group(2)
+            if "Committing" in states:
+                phases[aid] = "committing"
+            elif "Preallocating" in states:
+                phases[aid] = "allocating"
+            elif "Verifying" in states or "Validating" in states:
+                phases[aid] = "verifying"
+            elif "Downloading" in states:
+                phases[aid] = "downloading"
+            elif "Staging" in states:
+                phases[aid] = "staging"
+            elif "None" in states:
+                phases.pop(aid, None)
+                if cur_app == aid:
+                    cur_app = None
+            continue
+        m = re.search(r"AppID (\d+) finished update", line)
+        if m and m.group(1) in wanted:
+            aid = m.group(1)
+            phases.pop(aid, None)
+            log_dl.pop(aid, None)
+            if cur_app == aid:
+                cur_app = None
+            continue
+        m = re.search(r"AppID (\d+) update started : download (\d+)/(\d+)", line)
+        if m and m.group(1) in wanted:
+            aid = m.group(1)
+            cur_app = aid
+            log_dl[aid] = int(m.group(2))
+            continue
+        m = re.search(r"stats: \(Invalid, 0\) : (\d+) Bytes", line)
+        if m and cur_app in wanted:
+            log_dl[cur_app] = log_dl.get(cur_app, 0) + int(m.group(1))
+    return phases, log_dl
+
+app_ids = [a for a, _ in entries]
+log_phases, log_dl = parse_content_log_tail(content_log, app_ids)
+
+sum_bd = sum_bt = sum_bs = sum_bts = 0
+any_paused = any_alloc = any_verify = any_commit = any_dl = any_stage = False
+
+for aid, mpath in entries:
+    try:
+        txt = open(mpath, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        continue
+    def get_int(key):
+        m = re.search(rf'"{key}"\s+"(\d+)"', txt)
+        return int(m.group(1)) if m else 0
+    flags = get_int("StateFlags")
+    if flags == 4:
+        continue
+    bd = get_int("BytesDownloaded")
+    bt = get_int("BytesToDownload")
+    bs = get_int("BytesStaged")
+    bts = get_int("BytesToStage")
+
+    steamapps_dir = os.path.dirname(mpath)
+    dl_dir = os.path.join(steamapps_dir, "downloading", aid)
+    if os.path.isdir(dl_dir) and bts > 0:
+        disk_b, logical_b, fcnt = scan_downloading_dir(dl_dir)
+        fstype = get_fstype(dl_dir)
+        # APFS preallocates sparse files (st_blocks == 0 until chunks are written), so
+        # disk_b accurately tracks real-time staged bytes written to disk. Guard against
+        # non-sparse filesystems (e.g. exFAT) where preallocation immediately allocates
+        # 100% of blocks while manifest BytesDownloaded is still 0.
+        is_sparse_live = (fstype == "apfs") or (logical_b > 0 and 0 < disk_b < int(logical_b * 0.98))
+        if fcnt > 0 and is_sparse_live:
+            eff_bs = max(bs, min(bts, disk_b))
+            bs = eff_bs
+            if bt > 0:
+                est_bd = int((eff_bs * bt) // bts)
+                bd = max(bd, min(bt, est_bd))
+    if aid in log_dl and bt > 0:
+        bd = max(bd, min(bt, log_dl[aid]))
+
+    sum_bd += bd
+    sum_bt += bt
+    sum_bs += bs
+    sum_bts += bts
+
+    # Steam EAppState flags:
+    #   256=UpdateRunning, 512=UpdatePaused, 131072=Validating,
+    #   524288=Preallocating, 1048576=Downloading, 2097152=Staging, 4194304=Committing
+    lphase = log_phases.get(aid)
+    if (flags & 512) and not (flags & 256):
+        any_paused = True
+    elif lphase == "committing" or (flags & 4194304):
+        any_commit = True
+    elif lphase == "allocating" or (flags & 524288):
+        any_alloc = True
+    elif lphase == "verifying" or (flags & 131072):
+        any_verify = True
+    elif lphase == "downloading" or (flags & 1048576):
+        any_dl = True
+    elif lphase == "staging" or (flags & 2097152):
+        any_stage = True
+
+phase = "queued"
+if any_paused:
+    phase = "paused"
+elif any_commit:
+    phase = "committing"
+elif any_alloc and sum_bd == 0:
+    phase = "allocating"
+elif any_verify and sum_bd == 0:
+    phase = "verifying"
+elif (any_dl or sum_bt > 0) and sum_bd < sum_bt:
+    phase = "downloading"
+elif (any_stage or sum_bts > 0) and sum_bs < sum_bts:
+    phase = "staging"
+elif any_verify:
+    phase = "verifying"
+elif any_alloc:
+    phase = "allocating"
+elif sum_bt > 0:
+    phase = "downloading"
+
+print(f"{sum_bd}:{sum_bt}:{sum_bs}:{sum_bts}:{phase}")
+PY
 }
 
 # Steam's web windows draw with the engine's steamwebhelper fix (ntdll); the
@@ -266,7 +495,9 @@ ensure_running() {
   running && return 0
   local seen
   seen=$(wc -l < "$steamdir/logs/connection_log.txt" 2>/dev/null | tr -d ' '); seen=${seen:-0}
+  step "Starting Steam for Windows…"
   start_steam
+  step "Waiting for Steam to sign in…"
   for _ in $(seq 1 360); do
     tail -n +$((seen + 1)) "$steamdir/logs/connection_log.txt" 2>/dev/null | grep -q '\[Logged On,' && break
     sleep 0.5
@@ -312,13 +543,14 @@ status)
 library)
   load_owned
   catalog | while read -r id parts; do
-    main=${parts%%:*} list= tl= st= own=
+    main=${parts%%:*} list= tl= st= own= prog=
     st=$(game_state "$id")
     own=$(game_owned "$id" "$st")
     for p in $parts; do list+="${p#*:}:$(app_state "${p%%:*}"),"; done
-    # (6th field: the game's tools, as <name>:<state>; 7th: ownership yes|no|unknown)
+    # (6th field: the game's tools, as <name>:<state>; 7th: ownership yes|no|unknown; 8th: live download progress)
     for p in $(tools | awk -v id="$id" '$1 == id { $1 = ""; print }'); do tl+="${p#*:}:$(app_state "${p%%:*}"),"; done
-    printf '%s|%s|%s|%s|%s|%s|%s\n' "$id" "$st" "$(game_dir "$id")" "${list%,}" "$(dlc_count "$id")" "${tl%,}" "$own"
+    [ "$st" = downloading ] && prog=$(game_progress "$id")
+    printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$id" "$st" "$(game_dir "$id")" "${list%,}" "$(dlc_count "$id")" "${tl%,}" "$own" "$prog"
   done
   ;;
 setup)
@@ -506,10 +738,64 @@ download)
   apps=$(apps_of "${2:-}"); [ -n "$apps" ] || die "unknown game: ${2:-}"
   sil_ext_sync_prefix "$WINEPREFIX" "$wine"
   ensure_running
+  step "Opening Steam install dialog…"
   for a in $apps; do
     [ "$(app_state "$a")" = missing ] || continue
     request_download "$a"; sleep 2
   done
+  ;;
+cancel-download)
+  need_steam
+  raw_id=${2:-}
+  if [[ "$raw_id" == *:tool ]]; then
+    base_id=${raw_id%:tool}
+    apps=$(tool_of "$base_id")
+  else
+    apps=$(apps_of "$raw_id")
+  fi
+  [ -n "$apps" ] || die "unknown game: $raw_id"
+  cancel_apps=()
+  for a in $apps; do
+    m=$(manifest "$a")
+    st=$(app_state "$a")
+    if [ "$st" = downloading ] || { [ -n "$m" ] && [ "$st" != installed ]; }; then
+      cancel_apps+=("$a")
+    else
+      while IFS= read -r lib; do
+        [ -d "$lib/steamapps/downloading/$a" ] && { cancel_apps+=("$a"); break; }
+      done < <(libraries)
+    fi
+  done
+  if [ "${#cancel_apps[@]}" -eq 0 ]; then
+    step "No active Steam download to cancel"
+    exit 0
+  fi
+  was_running=0
+  if running; then
+    was_running=1
+    step "Stopping Steam download…"
+    steam_cmd -shutdown
+    for _ in $(seq 1 30); do running || break; sleep 0.5; done
+    if running; then
+      "$WINESERVER" -k 2>/dev/null || true
+      for _ in $(seq 1 10); do running || break; sleep 0.5; done
+    fi
+  fi
+  step "Cleaning up incomplete download files…"
+  for a in "${cancel_apps[@]}"; do
+    while IFS= read -r lib; do
+      [ -d "$lib/steamapps" ] || continue
+      rm -f "$lib/steamapps/appmanifest_${a}.acf" 2>/dev/null || true
+      rm -rf "$lib/steamapps/downloading/${a}" "$lib/steamapps/temp/${a}" 2>/dev/null || true
+      rm -f "$lib/steamapps/downloading/state_${a}_"* 2>/dev/null || true
+    done < <(libraries)
+  done
+  if [ "$was_running" = 1 ]; then
+    step "Reopening Steam in the background…"
+    start_steam -silent
+    sleep 2
+  fi
+  step "Cancelled Steam download"
   ;;
 download-all)
   need_steam
@@ -535,11 +821,16 @@ download-tool)
   a=$(tool_of "${2:-}"); [ -n "$a" ] || die "no tools for: ${2:-}"
   sil_ext_sync_prefix "$WINEPREFIX" "$wine"
   ensure_running
+  step "Opening Steam install dialog for Mod Tools…"
   if [ "$(app_state "$a")" = missing ]; then request_download "$a"; fi
   ;;
 store)
   need_steam
-  read -r main _ <<< "$(apps_of "${2:-}")"; [ -n "${main:-}" ] || die "unknown game: ${2:-}"
+  if [ "${2:-}" = "bo7" ]; then
+    main=1938090
+  else
+    read -r main _ <<< "$(apps_of "${2:-}")"; [ -n "${main:-}" ] || die "unknown game: ${2:-}"
+  fi
   ensure_running
   steam_cmd "steam://store/$main"
   ;;
@@ -592,6 +883,6 @@ gamedir) gamedir "${2:?appid}" ;;
 state) app_state "${2:?appid}" ;;
 launch) steam_cmd -applaunch "${2:?appid}" ;;
 *)
-  die "usage: steam.sh status | library | storage | drives | add-library <dir> | remove-library <win_path> | setup | open | download <id> | download-all | download-tool <id> | store <id> | workshop <id> | sync-ownership | start | wait | gamedir <appid> | state <appid> | launch <appid>"
+  die "usage: steam.sh status | library | storage | drives | add-library <dir> | remove-library <win_path> | setup | open | download <id> | cancel-download <id> | download-all | download-tool <id> | store <id> | workshop <id> | sync-ownership | start | wait | gamedir <appid> | state <appid> | launch <appid>"
   ;;
 esac

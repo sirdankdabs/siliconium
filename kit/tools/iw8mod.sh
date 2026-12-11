@@ -44,6 +44,12 @@
 # folder is never modified.
 
 iw8_engine="$home/cache/iw8-engine"
+iw8_gptk4_dir="$home/cache/gptk4"
+iw8_gptk4_fw="$iw8_gptk4_dir/D3DMetal.framework"
+iw8_gptk4_engine="$home/cache/iw8-gptk4-engine"
+iw8_gptk4_cache="$home/cache/iw8-gptk4"
+iw8_gptk4_prefix="$home/prefix-iw8"
+iw8_gptk4_logs="$home/logs/iw8-gptk4"
 iw8_fex_dir="$home/cache/iw8-fex-engine"
 iw8_fex_app="$iw8_fex_dir/MetalSharp-Wine.app"
 iw8_fex_bin="$iw8_fex_app/Contents/MacOS/wine-linuxhost"
@@ -65,22 +71,33 @@ iw8_gptk=
 iw8_has_brynhildr=0
 iw8_error=
 
-sil_iw8_use_fex() {
-  [ "${IW8MOD_FEX:-1}" != 0 ] && [ "${IW8MOD_ENGINE:-fex}" != rosetta ]
+sil_iw8_has_gptk4() {
+  { [ -f "$iw8_gptk4_fw/Versions/A/D3DMetal" ] || [ -f "$iw8_gptk4_fw/D3DMetal" ]; } &&
+    [ -f "$iw8_gptk4_dir/external/libd3dshared.dylib" ] &&
+    [ -f "$iw8_gptk4_dir/wine/x86_64-windows/d3d12.dll" ] &&
+    [ -f "$kit/payload/bo7/native-wine/x86_64-unix/ntdll.so" ]
 }
 
-sil_iw8_find_file_ci() {   # <dir> <lowercase filename> -> prints matching path
-  local d=$1 want=$2 f base low
+sil_iw8_use_gptk4() {
+  [ "${IW8MOD_GPTK4:-1}" != 0 ] && [ "${IW8MOD_ENGINE:-auto}" != fex ] && sil_iw8_has_gptk4
+}
+
+sil_iw8_use_fex() {
+  ! sil_iw8_use_gptk4 && [ "${IW8MOD_FEX:-1}" != 0 ] && [ "${IW8MOD_ENGINE:-fex}" != rosetta ]
+}
+
+sil_iw8_find_file_ci() {   # <dir> <filename> -> prints matching path (fast even with 50k+ .ff files)
+  local d=$1 want=$2 found=""
   [ -d "$d" ] || return 1
-  for f in "$d"/*; do
-    [ -f "$f" ] || continue
-    base=${f##*/}
-    low=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
-    if [ "$low" = "$want" ]; then
-      printf '%s\n' "$f"
-      return 0
-    fi
-  done
+  if [ -f "$d/$want" ]; then
+    printf '%s\n' "$d/$want"
+    return 0
+  fi
+  found=$(/usr/bin/find "$d" -maxdepth 1 -type f -iname "$want" -print -quit 2>/dev/null || true)
+  if [ -n "$found" ]; then
+    printf '%s\n' "$found"
+    return 0
+  fi
   return 1
 }
 
@@ -88,6 +105,7 @@ sil_iw8_find_gptk() {
   local cand
   for cand in \
     "${IW8MOD_GPTK_DIR:-}" \
+    "$iw8_gptk4_dir" \
     "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk" \
     "$HOME/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk"
   do
@@ -163,7 +181,7 @@ sil_iw8_use() {   # <game folder>
   fi
   iw8_dir=$src
   sil_iw8_parse_bat "$iw8_dir"
-  if sil_iw8_use_fex; then
+  if sil_iw8_use_gptk4 || sil_iw8_use_fex; then
     return 0
   fi
   DISPLAY_MODE=${IW8MOD_DISPLAY_MODE:-1}
@@ -920,6 +938,476 @@ open(p, "w").write("\n".join(out) + "\n")
     die "Modern Warfare (2019) v1.50+/v1.67 closed after startup because it requires Activision's Windows kernel anti-cheat driver brynhildr.sys (\\??\\Brynhildr), which macOS and Wine cannot load. Use a pre-Ricochet MW (2019) build (v1.46 or earlier, such as v1.38 or v1.44) with IW8-Mod on Mac (see logs/iw8mod.log)."
   fi
   return "$rc"
+}
+
+# Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (D3DMetal 4) lane for IW8-Mod (Warzone):
+# Reuses Siliconium's proven MW2019 GPTK 4 engine architecture (kit/payload/bo7/native-wine/
+# + user-imported $home/cache/gptk4 + kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib)
+# inside an isolated staged engine ($home/cache/iw8-gptk4-engine) and $home/prefix-iw8,
+# keeping FEX + Mullion ($home/prefix-iw8-fex / sil_iw8_fex_play) 100% untouched as fallback.
+sil_iw8_gptk4_ensure_engine() {
+  local base="$home/engine"
+  if [ ! -x "$base/lib/wine/x86_64-unix/wine" ] || [ ! -x "$base/bin/wineserver" ]; then
+    printf '==> %s\n' "Installing Siliconium Wine engine (one-time setup)"
+    /bin/bash "$kit/install-engine.sh" || die "Could not install Siliconium Wine engine."
+  fi
+
+  local native_payload="$kit/payload/bo7/native-wine"
+  local shared_lib="$iw8_gptk4_dir/external/libd3dshared.dylib"
+  local sig
+  sig=$({
+    cat "$base/siliconium.version" 2>/dev/null || true
+    cat "$iw8_gptk4_dir/VERSION" 2>/dev/null || true
+    printf '%s\n%s\n' "$base" "$iw8_gptk4_dir"
+    /usr/bin/shasum -a 256 \
+      "$base/lib/wine/x86_64-unix/wine" \
+      "$native_payload/x86_64-unix"/* \
+      "$native_payload/x86_64-windows"/* \
+      "$shared_lib" \
+      "$iw8_gptk4_dir/wine/x86_64-windows"/*.dll 2>/dev/null || true
+  } | /usr/bin/shasum -a 256 | awk '{print $1}')
+
+  if [ -x "$iw8_gptk4_engine/lib/wine/x86_64-unix/wine" ] &&
+     [ "$(cat "$iw8_gptk4_engine/.sil-iw8-gptk4-sig" 2>/dev/null || true)" = "$sig" ]; then
+    return 0
+  fi
+
+  printf '==> %s\n' "Staging Native Rosetta 2 Wine 11.0 + Apple GPTK 4 engine for IW8-Mod (Warzone)"
+  local stage="$iw8_gptk4_engine.tmp.$$"
+  rm -rf "$stage"
+  mkdir -p "$stage/lib/wine/x86_64-unix" "$stage/lib/wine/x86_64-windows" ||
+    die "Could not create IW8-Mod GPTK 4 engine staging folder."
+
+  ln -sfn "$base/bin" "$stage/bin"
+  ln -sfn "$base/lib64" "$stage/lib64"
+  [ -e "$base/licenses" ] && ln -sfn "$base/licenses" "$stage/licenses"
+  [ -e "$base/share" ] && ln -sfn "$base/share" "$stage/share"
+  [ -e "$base/lib/wine/i386-windows" ] && ln -sfn "$base/lib/wine/i386-windows" "$stage/lib/wine/i386-windows"
+
+  local f bn
+  for f in "$base/lib/wine/x86_64-unix"/*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    bn=$(basename "$f")
+    ln -sfn "$f" "$stage/lib/wine/x86_64-unix/$bn"
+  done
+  for f in "$base/lib/wine/x86_64-windows"/*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    bn=$(basename "$f")
+    ln -sfn "$f" "$stage/lib/wine/x86_64-windows/$bn"
+  done
+
+  rm -f "$stage/lib/wine/x86_64-unix/wine"
+  cp -f "$base/lib/wine/x86_64-unix/wine" "$stage/lib/wine/x86_64-unix/wine"
+  chmod 755 "$stage/lib/wine/x86_64-unix/wine"
+
+  for f in "$native_payload/x86_64-unix"/*; do
+    [ -f "$f" ] || continue
+    bn=$(basename "$f")
+    rm -f "$stage/lib/wine/x86_64-unix/$bn"
+    cp -f "$f" "$stage/lib/wine/x86_64-unix/$bn"
+    chmod 755 "$stage/lib/wine/x86_64-unix/$bn"
+  done
+  for f in "$native_payload/x86_64-windows"/*; do
+    [ -f "$f" ] || continue
+    bn=$(basename "$f")
+    rm -f "$stage/lib/wine/x86_64-windows/$bn"
+    cp -f "$f" "$stage/lib/wine/x86_64-windows/$bn"
+  done
+
+  for f in "$iw8_gptk4_dir/wine/x86_64-windows"/*.dll; do
+    [ -f "$f" ] || continue
+    bn=$(basename "$f")
+    rm -f "$stage/lib/wine/x86_64-windows/$bn"
+    cp -f "$f" "$stage/lib/wine/x86_64-windows/$bn"
+  done
+  if [ -f "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" ]; then
+    rm -f "$stage/lib/wine/x86_64-windows/nvngx.dll" "$stage/lib/wine/x86_64-windows/_nvngx.dll"
+    cp -f "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$stage/lib/wine/x86_64-windows/nvngx.dll"
+    cp -f "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$stage/lib/wine/x86_64-windows/_nvngx.dll"
+  fi
+  for bn in d3d10.so d3d11.so d3d12.so d3d12core.so dxgi.so nvapi64.so nvngx.so nvngx-on-metalfx.so; do
+    ln -sfn "$shared_lib" "$stage/lib/wine/x86_64-unix/$bn"
+  done
+
+  xattr -dr com.apple.quarantine "$stage" 2>/dev/null || true
+  printf '%s\n' "$sig" > "$stage/.sil-iw8-gptk4-sig"
+  rm -rf "$iw8_gptk4_engine"
+  mv -f "$stage" "$iw8_gptk4_engine" || { rm -rf "$stage"; die "Could not finalize IW8-Mod GPTK 4 engine."; }
+  return 0
+}
+
+sil_iw8_gptk4_play() {
+  if [ ! -f "/Library/Apple/usr/libexec/oah/libRosettaRuntime" ]; then
+    die "Rosetta 2 is required for Native Apple GPTK 4 mode. Install Rosetta 2 or turn off Native Rosetta 2 + Apple GPTK 4 in Fixes to use FEX + Mullion."
+  fi
+  sil_iw8_gptk4_ensure_engine || die "Could not prepare Native Rosetta 2 + Apple GPTK 4 engine for IW8-Mod."
+  mkdir -p "$iw8_gptk4_prefix" "$iw8_gptk4_cache" "$iw8_gptk4_logs" "$home/logs"
+
+  unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE CX_ROOT
+
+  export WINEPREFIX="$iw8_gptk4_prefix"
+  export WINELOADER="$iw8_gptk4_engine/lib/wine/x86_64-unix/wine"
+  export WINESERVER="$iw8_gptk4_engine/bin/wineserver"
+  export WINEDLLPATH="$iw8_gptk4_engine/lib/wine"
+  export WINEARCH=win64
+  export WINEESYNC=1
+  export WINEMSYNC=1
+  if [ "${IW8MOD_AVX:-1}" != 0 ]; then
+    export ROSETTA_ADVERTISE_AVX=1
+  fi
+  export WINE_MAC_MOUSELOOK="${WINE_MAC_MOUSELOOK:-2}"
+  export GST_PLUGIN_SYSTEM_PATH_1_0="$iw8_gptk4_engine/lib64/gstreamer-1.0"
+  export GST_PLUGIN_PATH_1_0=""
+  export GST_REGISTRY_1_0="$iw8_gptk4_cache/gstreamer-registry.bin"
+  export WINEDLLOVERRIDES="winemenubuilder.exe=d;dxdiag.exe=d;ci=n;version=n,b;discord_game_sdk=n,b;steam_api64=n,b;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,dxgi=b"
+  export WINEDEBUG="${WINEDEBUG:--all}"
+
+  if [ ! -f "$iw8_gptk4_prefix/system.reg" ] || [ ! -d "$iw8_gptk4_prefix/drive_c/windows/system32" ]; then
+    printf '==> %s\n' "Preparing Wine prefix for IW8-Mod (Warzone · Apple GPTK 4)"
+    WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
+      "$WINELOADER" wineboot --init < /dev/null > "$home/logs/iw8mod-gptk4-wineboot.log" 2>&1 ||
+      die "Failed to initialize IW8-Mod Wine prefix (see logs/iw8mod-gptk4-wineboot.log)."
+    "$WINESERVER" -w 2>/dev/null || true
+  fi
+
+  local udir docs_dir
+  for udir in "$iw8_gptk4_prefix/drive_c/users"/*; do
+    [ -d "$udir" ] || continue
+    case "${udir##*/}" in Public) continue ;; esac
+    docs_dir="$udir/Documents"
+    if [ -L "$docs_dir" ]; then
+      rm -f "$docs_dir" && mkdir -p "$docs_dir/iw8-mod" "$docs_dir/Call of Duty Modern Warfare/players"
+      if [ -f "$HOME/Documents/iw8-mod/storage.ini" ] && [ ! -f "$docs_dir/iw8-mod/storage.ini" ]; then
+        cp "$HOME/Documents/iw8-mod/storage.ini" "$docs_dir/iw8-mod/storage.ini" 2>/dev/null || true
+      fi
+    else
+      mkdir -p "$docs_dir/iw8-mod" "$docs_dir/Call of Duty Modern Warfare/players"
+    fi
+  done
+
+  ln -sfn "$iw8_dir" "$iw8_gptk4_prefix/drive_c/iw8mod"
+
+  local sys32="$iw8_gptk4_prefix/drive_c/windows/system32"
+  mkdir -p "$sys32"
+  if [ -f "$iw8_gptk4_engine/lib/wine/x86_64-windows/dwmapi.dll" ]; then
+    cmp -s "$iw8_gptk4_engine/lib/wine/x86_64-windows/dwmapi.dll" "$sys32/dwmapi.dll" 2>/dev/null ||
+      cp -f "$iw8_gptk4_engine/lib/wine/x86_64-windows/dwmapi.dll" "$sys32/dwmapi.dll"
+  fi
+  if [ -f "$iw8_gptk4_engine/lib/wine/x86_64-windows/hid.dll" ]; then
+    cmp -s "$iw8_gptk4_engine/lib/wine/x86_64-windows/hid.dll" "$sys32/hid.dll" 2>/dev/null ||
+      cp -f "$iw8_gptk4_engine/lib/wine/x86_64-windows/hid.dll" "$sys32/hid.dll"
+  fi
+  local ci_src="$kit/payload/bo7/native-wine/x86_64-windows/ci.dll"
+  [ -f "$ci_src" ] && { cmp -s "$ci_src" "$sys32/ci.dll" 2>/dev/null || cp -f "$ci_src" "$sys32/ci.dll"; }
+  local dll bn
+  for dll in "$iw8_gptk4_dir/wine/x86_64-windows"/*.dll; do
+    [ -f "$dll" ] || continue
+    bn=$(basename "$dll")
+    [ "$bn" = "nvngx-on-metalfx.dll" ] && continue
+    cmp -s "$dll" "$sys32/$bn" 2>/dev/null || cp -f "$dll" "$sys32/$bn"
+  done
+  if [ -f "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" ]; then
+    cmp -s "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$sys32/nvngx.dll" 2>/dev/null ||
+      cp -f "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$sys32/nvngx.dll"
+    cmp -s "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$sys32/_nvngx.dll" 2>/dev/null ||
+      cp -f "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$sys32/_nvngx.dll"
+  fi
+
+  local reg_file="$iw8_gptk4_prefix/drive_c/iw8-gptk4-setup.reg"
+  cat > "$reg_file" <<'REG'
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Wine\Mac Driver]
+"AllowSetGamma"=dword:00000000
+"CaptureDisplaysForFullscreen"="n"
+"RetinaMode"="n"
+
+[HKEY_CURRENT_USER\Software\Wine\DllOverrides]
+"ci"="native"
+"d3d10"="builtin"
+"d3d11"="builtin"
+"d3d12"="builtin"
+"d3d12core"="builtin"
+"dxgi"="builtin"
+"nvapi64"="builtin"
+"nvngx"="builtin"
+"_nvngx"="builtin"
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion]
+"CurrentBuild"="19045"
+"CurrentBuildNumber"="19045"
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\GraphicsDrivers]
+"HwSchMode"=dword:00000002
+"TdrDelay"=dword:0000001e
+"TdrDdiDelay"=dword:0000001e
+REG
+  local reg_sig
+  reg_sig=$(/usr/bin/shasum -a 256 "$reg_file" | awk '{print $1}')
+  if [ "$(cat "$iw8_gptk4_prefix/.sil-iw8-gptk4-reg-sig" 2>/dev/null || true)" != "$reg_sig" ]; then
+    WINEDEBUG="-all,+err" "$WINELOADER" regedit 'C:\iw8-gptk4-setup.reg' < /dev/null >> "$home/logs/iw8mod-gptk4-wineboot.log" 2>&1 || true
+    printf '%s\n' "$reg_sig" > "$iw8_gptk4_prefix/.sil-iw8-gptk4-reg-sig"
+  fi
+  rm -f "$reg_file"
+
+  local mem_gb gpu_cores pcores cpu_brand chip_gen gpu_weight gpu_score gpu_tier
+  mem_gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 17179869184) / 1073741824 ))
+  case "$mem_gb" in ''|*[!0-9]*) mem_gb=16 ;; esac
+  gpu_cores=$(ioreg -rd1 -c AGXAccelerator 2>/dev/null | awk -F= '/"gpu-core-count"/ {gsub(/[^0-9]/,"",$2); print $2; exit}')
+  case "$gpu_cores" in ''|*[!0-9]*) gpu_cores=16 ;; esac
+  pcores=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.physicalcpu 2>/dev/null || echo 8)
+  case "$pcores" in ''|*[!0-9]*) pcores=8 ;; esac
+  cpu_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Apple M1")
+  chip_gen=$(printf '%s\n' "$cpu_brand" | sed -nE 's/.*Apple M([0-9]+).*/\1/p')
+  case "$chip_gen" in ''|*[!0-9]*) chip_gen=1 ;; esac
+  if [ "$chip_gen" -ge 6 ]; then gpu_weight=22
+  elif [ "$chip_gen" -eq 5 ]; then gpu_weight=19
+  elif [ "$chip_gen" -eq 4 ]; then gpu_weight=16
+  elif [ "$chip_gen" -eq 3 ]; then gpu_weight=14
+  elif [ "$chip_gen" -eq 2 ]; then gpu_weight=12
+  else gpu_weight=10; fi
+  gpu_score=$(( gpu_cores * gpu_weight ))
+  if [ "$gpu_score" -ge 650 ]; then gpu_tier=4
+  elif [ "$gpu_score" -ge 420 ]; then gpu_tier=3
+  elif [ "$gpu_score" -ge 240 ]; then gpu_tier=2
+  else gpu_tier=1; fi
+
+  local dm_bin="$kit/tools/displaymode"
+  if [ -x "$dm_bin" ]; then
+    pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+    sleep 0.2
+    env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
+  fi
+  local cur_w=1920 cur_h=1080 cur_hz=60
+  if [ -x "$dm_bin" ]; then
+    read -r cur_w cur_h cur_hz < <("$dm_bin" current 2>/dev/null || echo "1920 1080 60")
+    case "$cur_w" in ''|*[!0-9]*) cur_w=1920 ;; esac
+    case "$cur_h" in ''|*[!0-9]*) cur_h=1080 ;; esac
+    case "$cur_hz" in ''|*[!0-9]*) cur_hz=60 ;; esac
+  fi
+
+  local target_res="" cfg_w="$cur_w" cfg_h="$cur_h"
+  if [ "${IW8MOD_DISPLAY_MODE:-1}" = 0 ]; then
+    target_res="none"
+  else
+    if [ "$gpu_tier" -lt 2 ] && [ "$cur_w" -gt 1920 ]; then
+      cfg_w=1920; cfg_h=1080
+    elif [ "$gpu_tier" -lt 4 ] && [ "$cur_w" -gt 2560 ]; then
+      cfg_w=2560; cfg_h=1440
+    elif [ "$cur_w" -gt 3840 ]; then
+      cfg_w=3840; cfg_h=2160
+    fi
+    target_res="$cfg_w $cfg_h"
+  fi
+
+  local workers vram_scale tex_res shadow_res render_res hw_sig
+  if [ "$pcores" -ge 12 ]; then workers=8
+  elif [ "$pcores" -ge 8 ]; then workers=6
+  elif [ "$pcores" -ge 6 ]; then workers=4
+  elif [ "$pcores" -ge 4 ]; then workers=3
+  else workers=2; fi
+  [ -n "${IW8MOD_WORKERS:-}" ] && workers="$IW8MOD_WORKERS"
+  if [ "$mem_gb" -le 12 ]; then vram_scale="0.55"; tex_res="2"; shadow_res="Low"; render_res="85"
+  elif [ "$mem_gb" -le 20 ]; then
+    vram_scale="0.65"; tex_res="1"
+    if [ "$gpu_cores" -le 10 ] && [ "$chip_gen" -le 2 ]; then shadow_res="Low"; render_res="85"
+    else shadow_res="Normal"; render_res="100"; fi
+  elif [ "$mem_gb" -le 36 ]; then
+    vram_scale="0.75"; render_res="100"
+    if [ "$mem_gb" -ge 32 ] && [ "$gpu_tier" -ge 2 ]; then tex_res="0"; shadow_res="High"
+    else tex_res="1"; shadow_res="Normal"; fi
+  else vram_scale="0.85"; tex_res="0"; shadow_res="High"; render_res="100"; fi
+  hw_sig="iw8-gptk4-v1:M${chip_gen}:${mem_gb}g:${gpu_cores}g:t${gpu_tier}:${pcores}p:w${workers}:${cfg_w}x${cfg_h}:${tex_res}:${shadow_res}:${render_res}"
+
+  local pdir cfg
+  for pdir in "$iw8_gptk4_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/players; do
+    [ -d "$pdir" ] || continue
+    cfg="$pdir/config.cfg"
+    if [ "${IW8MOD_PERF_TUNE:-1}" != 0 ] && [ "$(cat "$pdir/.sil-iw8-gptk4-hw" 2>/dev/null || true)" != "$hw_sig" ]; then
+      cat > "$pdir/adv_options.ini" <<ADVEOF
+// generated by Infinity Ward
+version = 1
+VideoMemoryScale = $vram_scale
+RendererWorkerCount = $workers
+ConfigCloudStorageEnabled = 0
+ADVEOF
+      if [ -f "$cfg" ]; then
+        /usr/bin/python3 -I - "$cfg" "$cfg_w" "$cfg_h" "$render_res" "$tex_res" "$shadow_res" <<'PY' 2>/dev/null || true
+import sys
+p, w, h, render_res, tex_res, shadow_res = sys.argv[1:7]
+lines = open(p, "r", errors="replace").read().splitlines()
+updates = {
+    "-1492172900": "Fullscreen borderless window",
+    "895653276": f"{w}x{h}",
+    "-1202901244": render_res,
+    "1950622058": render_res,
+    "-2010075995": "TEXTURE_FILTER_ANISO16X",
+    "1659218611": tex_res,
+    "-1457215672": shadow_res,
+    "-653426476": "0_Off",
+    "1389640589": "Off",
+    "1607162157": "Off",
+    "-1534246785": "Off",
+}
+out, seen = [], set()
+for l in lines:
+    parts = l.split(" ", 2)
+    if len(parts) == 3 and parts[0] == "setcl" and parts[1] in updates:
+        out.append(f'setcl {parts[1]} "{updates[parts[1]]}"')
+        seen.add(parts[1])
+    else:
+        out.append(l)
+for k, v in updates.items():
+    if k not in seen:
+        out.append(f'setcl {k} "{v}"')
+open(p, "w").write("\n".join(out) + "\n")
+PY
+        printf '%s\n' "$hw_sig" > "$pdir/.sil-iw8-gptk4-hw"
+      fi
+    fi
+    if [ "${IW8MOD_BORDERLESS:-1}" != 0 ] && [ -f "$cfg" ]; then
+      /usr/bin/python3 -I - "$cfg" <<'PY' 2>/dev/null || true
+import sys
+p = sys.argv[1]
+orig = open(p, "r", errors="replace").read()
+new = orig.replace('setcl -1492172900 "Fullscreen"', 'setcl -1492172900 "Fullscreen borderless window"')
+new = new.replace('setcl -1492172900 "Fullscreen Borderless"', 'setcl -1492172900 "Fullscreen borderless window"')
+if new != orig:
+    open(p, "w").write(new)
+PY
+    fi
+  done
+
+  rm -f -- "$iw8_dir/__ModernWarfare" \
+    "$iw8_gptk4_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/report/~crash 2>/dev/null || true
+
+  local dm_pid="" drv_name="" has_bryn=0
+  cleanup_iw8_gptk4() {
+    unset DYLD_INSERT_LIBRARIES
+    if [ "$has_bryn" = 1 ] && [ -n "$drv_name" ]; then
+      "$WINELOADER" sc stop "$drv_name" >/dev/null 2>&1 || true
+      sleep 0.2
+    fi
+    "$WINESERVER" -k 2>/dev/null || true
+    rm -f -- "$iw8_dir/__ModernWarfare" \
+      "$iw8_gptk4_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/report/~crash 2>/dev/null || true
+    if [ -n "${dm_pid:-}" ] && kill -0 "$dm_pid" 2>/dev/null; then
+      kill -TERM "$dm_pid" 2>/dev/null || true
+      wait "$dm_pid" 2>/dev/null || true
+    fi
+    if [ -x "$dm_bin" ]; then
+      pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+      local _ri
+      for _ri in $(seq 1 25); do
+        pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
+        sleep 0.15
+      done
+      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
+      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
+    fi
+  }
+  trap cleanup_iw8_gptk4 EXIT INT TERM
+
+  if [ -x "$dm_bin" ] && [ "$target_res" != "none" ]; then
+    env -u DYLD_INSERT_LIBRARIES SIL_KEEP_UNSCALED=0 "$dm_bin" $target_res $$ >> "$home/logs/displaymode.log" 2>&1 &
+    dm_pid=$!
+    local _dm_i
+    for _dm_i in $(seq 1 30); do
+      if env -u DYLD_INSERT_LIBRARIES "$dm_bin" info 2>/dev/null | grep -q 'desktop_kind=1x'; then
+        break
+      fi
+      sleep 0.1
+    done
+  fi
+
+  "$WINESERVER" -p 60 2>/dev/null || true
+  local bryn_path
+  bryn_path=$(sil_iw8_find_file_ci "$iw8_dir" "brynhildr.sys" 2>/dev/null || true)
+  if [ -n "$bryn_path" ] && [ -f "$bryn_path" ]; then
+    has_bryn=1
+    drv_name="atvi-brynhildr_steam_iw8"
+    local bdata
+    bdata=$(sil_iw8_find_file_ci "$iw8_dir" "bootstrap.data.bin" 2>/dev/null || true)
+    if [ -n "$bdata" ] && [ -f "$bdata" ]; then
+      local parsed_drv
+      parsed_drv=$(/usr/bin/strings "$bdata" 2>/dev/null | grep -oE 'atvi-brynhildr[A-Za-z0-9_-]*' | head -1 || true)
+      [ -n "$parsed_drv" ] && drv_name="$parsed_drv"
+    fi
+    local win_bryn="C:\\iw8mod\\${bryn_path##*/}"
+    if ! "$WINELOADER" sc query "$drv_name" >/dev/null 2>&1; then
+      "$WINELOADER" sc create "$drv_name" type= kernel start= demand binPath= "$win_bryn" >/dev/null 2>&1 || true
+    else
+      "$WINELOADER" sc config "$drv_name" binPath= "$win_bryn" >/dev/null 2>&1 || true
+    fi
+    if ! "$WINELOADER" sc query "$drv_name" 2>/dev/null | grep -q "RUNNING"; then
+      "$WINELOADER" sc start "$drv_name" >/dev/null 2>&1 || true
+      sleep 1
+    fi
+  fi
+
+  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
+  export CX_APPLEGPTK_LIBD3DSHARED_PATH="$iw8_gptk4_dir/external/libd3dshared.dylib"
+  export D3DM_MTL4="${IW8MOD_D3DM_MTL4:-0}"
+  export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
+  export D3DM_ENABLE_METALFX="${IW8MOD_METALFX:-1}"
+  export D3DM_NVNGX_PATH="C:\\windows\\system32"
+  if [ "${IW8MOD_D3DM_FAST_IR:-0}" != "0" ]; then
+    export D3DM_BOUNDS_CHECK="${IW8MOD_D3DM_BOUNDS_CHECK:-0}"
+    export D3DM_SAMPLE_NAN_TO_ZERO="${IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO:-0}"
+    export D3DM_FLUSH_POS_INF_TO_NAN="${IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN:-0}"
+    export D3DM_POSITION_INVARIANCE="${IW8MOD_D3DM_POSITION_INVARIANCE:-0}"
+    export MW19_FLUSH_FRAG_NAN="${MW19_FLUSH_FRAG_NAN:-0}"
+  else
+    export D3DM_BOUNDS_CHECK="${IW8MOD_D3DM_BOUNDS_CHECK:-0}"
+    export D3DM_SAMPLE_NAN_TO_ZERO="${IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO:-0}"
+    export D3DM_FLUSH_POS_INF_TO_NAN="${IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN:-0}"
+    export D3DM_POSITION_INVARIANCE="${IW8MOD_D3DM_POSITION_INVARIANCE:-1}"
+    export MW19_FLUSH_FRAG_NAN="${MW19_FLUSH_FRAG_NAN:-1}"
+  fi
+  unset D3DM_EXE_OVERRIDE
+  export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${IW8MOD_HUD:-0}}"
+  export MW19_BINK_FIX="${IW8MOD_BINK_FIX:-1}"
+  export MW19_SKIP_TESS="${IW8MOD_SKIP_TESS:-1}"
+  if [ "$MW19_SKIP_TESS" != "0" ]; then
+    local iw8_d3dm_cache
+    iw8_d3dm_cache="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)d3dm/ModernWarfare.exe/shaders.cache"
+    if [ -d "$iw8_d3dm_cache" ] && [ ! -f "$iw8_d3dm_cache/.sil-skip-tess-v1" ]; then
+      rm -f "$iw8_d3dm_cache"/*/pipeline_cache.bin 2>/dev/null || true
+      : > "$iw8_d3dm_cache/.sil-skip-tess-v1" 2>/dev/null || true
+    fi
+  fi
+
+  if [ -n "${GAME_ARGS:-}" ]; then
+    # shellcheck disable=SC2206
+    iw8_args+=($GAME_ARGS)
+  fi
+
+  local iw8_log="$home/logs/iw8mod.log"
+  log_cap "$iw8_log" 2>/dev/null || true
+  local session_log="$iw8_gptk4_logs/$(date +%Y%m%dT%H%M%S)-$$.log"
+  local gptk4_ver
+  gptk4_ver=$(tr -d '\r\n' < "$iw8_gptk4_dir/VERSION" 2>/dev/null || echo "D3DMetal-4")
+  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (${gptk4_ver})] dir=$iw8_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} metalfx=${D3DM_ENABLE_METALFX} binkfix=${MW19_BINK_FIX} args=${iw8_args[*]}" >> "$iw8_log"
+  printf 'session log: %s\n' "$session_log" >> "$iw8_log"
+
+  printf '==> %s\n' "Starting MW2019 Warzone (IW8-Mod · Native Rosetta 2 + Apple GPTK 4)…"
+  local nop_dylib="$kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib"
+  local rc=0
+  cd "$iw8_gptk4_prefix/drive_c/iw8mod" || die "Could not enter IW8-Mod game folder."
+  if [ "${IW8MOD_NOP_FIX:-1}" != 0 ] && [ -f "$nop_dylib" ]; then
+    DYLD_INSERT_LIBRARIES="$nop_dylib" \
+      "$WINELOADER" "C:\\iw8mod\\ModernWarfare.exe" "${iw8_args[@]}" > "$session_log" 2>&1 || rc=$?
+  else
+    "$WINELOADER" "C:\\iw8mod\\ModernWarfare.exe" "${iw8_args[@]}" > "$session_log" 2>&1 || rc=$?
+  fi
+
+  cleanup_iw8_gptk4
+  trap - EXIT INT TERM
+
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 137 ] && [ "$rc" -ne 143 ]; then
+    die "IW8-Mod (Warzone) exited unexpectedly (code $rc). See logs/iw8-gptk4/$(basename "$session_log")."
+  fi
+  return 0
 }
 
 sil_iw8_engine_prepare() {

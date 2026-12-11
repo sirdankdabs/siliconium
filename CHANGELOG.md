@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.4 - Black Ops 7 (Kronos), MW2019 Offline & World at War Updates
+
+**New**
+- **Black Ops 7 (Kronos):** Added to Steam Library with Kronos Depot Downloader and Kronos Launcher built in. You can download packs individually (Campaign, Multiplayer, Zombies, Warzone, or Everything) plus extra languages, and install straight to an external drive. Runs with Rosetta 2, Wine 11.0, your imported Apple GPTK 4 (D3DMetal 4), Bridgeplay 2x Frame Generation, and MetalFX, with automatic HiDPI desktop restore on exit. Note: Warzone may crash.
+- **Modern Warfare (2019) Offline:** Added to Offline -> Your Own Game Files using Rosetta 2, Wine 11.0, and Apple GPTK 4 (D3DMetal 4). IW8-Mod (Warzone) now supports Apple GPTK 4 too. Note: Offline Multiplayer in MW2019 may crash right now, still working on it.
+- **World at War Offline & 1.0 controller support:** Added to Offline -> Your Own Game Files with a 32-bit IW-Pad auto-scanner so retail 1.0 copies get native controller support and aim assist, plus smoother Metal D3D9 frame pacing.
+
+**Improved & Fixed**
+- **Call of Duty (2003) & United Offensive:** Added a combined `COD1Plus+IWPad` option (COD1Plus for Multiplayer, IW-Pad for Campaign), fixed a WineMetalGL VBO crash/stutter, and added classic UI packs for CoD 1, UO, and CoD 2.
+- **Infinite Warfare (IW7-Mod):** Integrated CB Launcher for accounts and friends.
+- **Display restore:** More reliable HiDPI restore when games exit or launch scripts close.
+
 ## 1.5.3 — External Drive Support & Update Prompt
 
 **New**

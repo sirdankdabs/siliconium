@@ -44,7 +44,7 @@
 #   md_appid  the Steam app the game must run as for the fix (its server
 #             checks the game's Steam ticket): the Mod Tools then run as that
 #             app, so their map tests do too (bo3-modtools.sh)
-steam_mod_all="cod1plus iw3spmod iwpad mw2enhanced mw2enhanced_iwpad t4me t6spmod t7patch bo1pad cleanops shield h2mod"
+steam_mod_all="cod1plus cod1plus_iwpad iw3spmod iwpad mw2enhanced mw2enhanced_iwpad t4me t6spmod t7patch bo1pad cleanops shield h2mod"
 steam_mod_def() {
   md_game= md_parts= md_base= md_zip=() md_exe= md_start= md_extra= md_pad= md_dlls= md_conf= md_keep= md_args=()
   md_load= md_self= md_selfid= md_state= md_tools= md_appid=
@@ -56,6 +56,20 @@ steam_mod_def() {
     # on every launch and runs in a zero-space APFS clone (tools/cod1plus.sh) so
     # Steam's Call of Duty folder and Campaign stay untouched.
     cod1plus) md_game=cod1 md_parts=mp md_dlls=mss32 ;;
+    # COD1Plus+IWPad: combines COD1Plus (1.6X, CoDMP.exe in an isolated APFS
+    # clone with mss32.dll proxy) for Multiplayer with IW-Pad v0.1.3
+    # (iw-pad.exe -> iw-pad32.dll + Main/z_iwpad.pk3 on untouched CoDSP.exe)
+    # for Campaign. Neither mod's DLLs, packs or hooks enter the other mode.
+    cod1plus_iwpad)
+      md_game=cod1 md_parts="sp mp"
+      if [ "${s_part:-}" = mp ]; then
+        md_dlls=mss32
+      else
+        md_start=iw-pad.exe md_pad=native
+        md_extra="iw-pad.log iw-pad.old.log"
+        md_zip=(https://github.com/GalvarinoDev/IW-Pad/releases/download/v0.1.3/iw-pad.zip
+                85c420909d11e1ab0e1863eaa49b3e3f0b98e35376e1b34929fcd1431b28877e .)
+      fi ;;
     # T4Me (T4M Enhanced, JBShady; no licence, so downloaded from its GitHub
     # release): World at War's campaign and Zombies with higher engine limits,
     # unlocked field of view, controller menu navigation and gamepad auto-aim,
@@ -70,15 +84,16 @@ steam_mod_def() {
           md_zip=(https://github.com/JBShady/T4M-Enhanced/releases/download/r49/d3d9.7z
                   c635e1de283d36a71f91c1ebc7fc1ab74b8017b1544ea6df13a9145123f0ce50 .) ;;
     # IW-Pad v0.1.3 (GalvarinoDev, GPL-3.0): controller support with console aim
-    # assist, button prompts and menu navigation for the campaigns of both
-    # 64-bit (iw-pad.dll) and 32-bit (iw-pad32.dll) Modern Warfare 2 and 3 (it
-    # checks the executable's build and does nothing on an unknown build).
-    # iw-pad.exe starts the game with its arguments and loads the matching DLL
-    # into it; its flag file makes the game write steam_appid.txt, so it is not
-    # restarted through Steam; iw-pad.log is the DLL's own log. Its controller
-    # settings (gpad_* and BUTTON_* binds) stay in the player's config.cfg: the
-    # game without it never reads them.
-    iwpad) md_game="mw2 mw3" md_parts=sp md_start=iw-pad.exe md_pad=native
+    # assist, button prompts and menu navigation for the campaigns of Call of
+    # Duty (2003), United Offensive, Call of Duty 2, and 64-bit/32-bit Modern
+    # Warfare 2 and 3 (it checks the executable's build and does nothing on an
+    # unknown build). iw-pad.exe starts the game with its arguments and loads
+    # the matching DLL into it (plus the classic UI/glyph pack for CoD1/UO/CoD2);
+    # its flag file makes MW2/MW3 write steam_appid.txt, so it is not restarted
+    # through Steam; iw-pad.log is the DLL's own log. Its controller settings
+    # (gpad_* and BUTTON_* / AUX* binds) stay in the player's config: the game
+    # without it ignores them.
+    iwpad) md_game="cod1 uo cod2 waw mw2 mw3" md_parts=sp md_start=iw-pad.exe md_pad=native
            md_extra="noship_create_steam_appid.txt steam_appid.txt iw-pad.log iw-pad.old.log"
            md_zip=(https://github.com/GalvarinoDev/IW-Pad/releases/download/v0.1.3/iw-pad.zip
                    85c420909d11e1ab0e1863eaa49b3e3f0b98e35376e1b34929fcd1431b28877e .) ;;
@@ -275,9 +290,27 @@ steam_mod_iwpad_check() {   # <game folder>
   hex_ts=$(printf '%08x' "$ts")
   hex_sz=$(printf '%x' "$sz")
   case "$s_id:$hex_ts:$hex_sz" in
+    cod1:3f80eabf:146289e|cod1:40443fda:1467000|cod1:40443fda:146b000|cod1:40443fda:146389e) return 0 ;;
+    uo:412653f0:452a000|uo:412653f0:4524000) return 0 ;;
+    cod2:442ca3f7:18cc000|cod2:442ca3f7:18ca000|cod2:00564544:18c4a46) return 0 ;;
     mw3:6a743a58:44be000|mw3:50b8e96c:2444000) return 0 ;;
     mw2:6aaaa257:4942000|mw2:4b7215e1:2150000|mw2:4af4bdcc:2153000) return 0 ;;
   esac
+  # Standalone 32-bit World at War retail builds without native PC XInput
+  # (e.g. retail 1.0/1.1 lacking gpad_enabled): use our adapted GPL-3.0
+  # iw-pad32-auto.dll (T4 SP auto-scanner + AimAssistGlobals adapter).
+  if [ "$s_id" = waw ]; then
+    if [ "${magic:-0}" = 267 ] && [ -f "$kit/payload/steam/iw-pad32-auto.dll" ]; then
+      if LC_ALL=C grep -qF 'gpad_enabled' "$f" 2>/dev/null; then
+        m_iwpad_warn="This $s_exe build already includes World at War's native controller support; using native gamepad support instead of IW-Pad."
+        return 1
+      fi
+      m_iwpad_auto=1
+      return 0
+    fi
+    m_iwpad_warn="IW-Pad does not support this $s_exe build (PE timestamp 0x$hex_ts, imageSize 0x$hex_sz); falling back to Siliconium's controller mapper."
+    return 1
+  fi
   # Any other 32-bit PE32 MW3 SP build (1.4.382, 1.5.387, 1.9.433, 1.9.446,
   # cracked/unpacked 1.9.461, retail DVD, etc.): use iw-pad32-auto.dll which
   # dynamically resolves all engine addresses via runtime AOB/string signatures.
@@ -322,6 +355,30 @@ steam_mod_prepare() {   # <game folder>
       return 1
     fi
     m_dir=$c1p_dir
+    return 0
+  fi
+  if [ "$m_mod" = cod1plus_iwpad ]; then
+    if [ "$s_part" = mp ]; then
+      . "$kit/tools/cod1plus.sh"
+      if ! sil_cod1plus_prepare "$dir"; then
+        m_error=$c1p_error
+        m_mod=none
+        return 1
+      fi
+      m_dir=$c1p_dir
+      return 0
+    fi
+    if ! steam_mod_iwpad_check "$dir"; then
+      m_mod=none
+      return 0
+    fi
+    steam_mod_fetch iwpad || return 1
+    steam_mod_install "$dir" iwpad || return 1
+    m_start=$md_start
+    [ "$md_pad" = native ] && s_pad=native
+    case "${s_api:-}" in
+      gl|d3d9|d3d11) [ -n "$md_exe$md_start" ] && steam_x87_programs="$steam_x87_programs:$s_exe" ;;
+    esac
     return 0
   fi
   if [ "$m_mod" = h2mod ]; then
@@ -565,9 +622,13 @@ steam_mod_install() {   # <game folder> [file_mod]
   done
   while read -r sum size path; do
     case "$sum" in ''|\#*) continue ;; esac
+    # IW-Pad's classic/ UI + glyph packs are copied into each classic game's
+    # own data subfolder below (Main/, uo/, main/), never into a classic/ dir.
+    case "$fmod:$path" in iwpad:classic/*) continue ;; esac
     src="$m_store/$fmod/files/$path" dst="$dir/$path" kind=f
-    # Unknown 32-bit MW3 builds (1.4.382..1.9.461 cracked/retail/iw5-mod):
-    # use our GPL-3.0 auto-scanning iw-pad32.dll (recorded as 'x' so
+    # Unknown 32-bit MW3 builds (1.4.382..1.9.461 cracked/retail/iw5-mod) and
+    # standalone 32-bit World at War retail builds (1.0/1.1 without native XInput):
+    # use our GPL-3.0 auto-scanning iw-pad32-auto.dll (recorded as 'x' so
     # steam_mod_remove always deletes it cleanly on quit or crash recovery).
     if [ "${m_iwpad_auto:-0}" = 1 ] && [ "$fmod" = iwpad ] && [ "$path" = iw-pad32.dll ] &&
        [ -f "$kit/payload/steam/iw-pad32-auto.dll" ]; then
@@ -599,6 +660,32 @@ steam_mod_install() {   # <game folder> [file_mod]
     [ -e "$dst" ] || cp "$src" "$dst" || { steam_mod_remove "$dir"; m_error="Could not copy $path into the game's folder."; return 1; }
     printf '%s %s\n' "$kind" "$path" >> "$m_record"
   done < "$kit/payload/steam/mods/$fmod.files"
+  # Install IW-Pad's classic UI + button-glyph archive into the matching
+  # subfolder (CoD1 -> Main/z_iwpad.pk3, UO -> uo/zz_iwpad.pk3, CoD2 -> main/zz_iwpad.iwd).
+  if [ "$fmod" = iwpad ]; then
+    local csrc= csub= cfile= cdir= crel=
+    case "${s_id:-}" in
+      cod1) csrc="classic/z_iwpad.pk3"  csub=Main cfile=z_iwpad.pk3 ;;
+      uo)   csrc="classic/zz_iwpad.pk3" csub=uo   cfile=zz_iwpad.pk3 ;;
+      cod2) csrc="classic/zz_iwpad.iwd" csub=main cfile=zz_iwpad.iwd ;;
+    esac
+    if [ -n "$csrc" ]; then
+      src="$m_store/$fmod/files/$csrc"
+      cdir=$(steam_subdir "$dir" "$csub")
+      crel="${cdir#"$dir/"}/$cfile"
+      dst="$cdir/$cfile"
+      if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
+        steam_mod_remove "$dir"
+        m_error="The game's folder already has a $crel that is not this fix's: Siliconium leaves the game's files alone (choose None)."
+        return 1
+      fi
+      if [ ! -d "$cdir" ]; then
+        mkdir -p "$cdir" && printf 'd %s\n' "${cdir#"$dir/"}" >> "$m_record" || { steam_mod_remove "$dir"; return 1; }
+      fi
+      [ -e "$dst" ] || cp "$src" "$dst" || { steam_mod_remove "$dir"; m_error="Could not copy $cfile into the game's folder."; return 1; }
+      printf 'x %s\n' "$crel" >> "$m_record"
+    fi
+  fi
   for path in $md_extra; do [ -e "$dir/$path" ] || printf 'x %s\n' "$path" >> "$m_record"; done
   # its state (folders, files): the player's, from Siliconium's folder (one
   # the game's folder has already is the player's own: used, and left there)

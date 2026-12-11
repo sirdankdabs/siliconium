@@ -1,5 +1,8 @@
-# IW-Pad v0.1.3 (GalvarinoDev, GPL-3.0: github.com/GalvarinoDev/IW-Pad), universal x64 + x86 build for 64-bit and 32-bit MW2/MW3 campaigns
+# IW-Pad v0.1.3 (GalvarinoDev, GPL-3.0: github.com/GalvarinoDev/IW-Pad), universal x64 + x86 build for CoD1, UO, CoD2, MW2 and MW3 campaigns
 # zip https://github.com/GalvarinoDev/IW-Pad/releases/download/v0.1.3/iw-pad.zip sha256 85c420909d11e1ab0e1863eaa49b3e3f0b98e35376e1b34929fcd1431b28877e
 540c816edef51e0026be9b0a8b077fff76c4def73b08bd64e6f12ebcdcfe1b8a 243712 iw-pad.dll
 0607f3b4081b73a2da197658f6f6a03b4d2f5500ad549b4ceac6db9c24fa0730 274432 iw-pad32.dll
 a7fe70f84f5989b18059fcc0671e7c91676513552cf342662632be2e275e44fb 336896 iw-pad.exe
+b011c99ac167e3f0936b68cbc4c7db8c352e60170510050ba05d29dc5ac9176e 58465 classic/z_iwpad.pk3
+5fa48772db03108c04a52e505557df5e491cca1467b692ad2b63c43f0bfc0b7c 58466 classic/zz_iwpad.pk3
+075cb13b6553593bf0190301ef8c946c1bd999e6c173cd74c9d41207d31ee656 62433 classic/zz_iwpad.iwd

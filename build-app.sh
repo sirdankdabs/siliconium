@@ -24,6 +24,33 @@ clang -O2 -fobjc-arc -mmacosx-version-min=15.0 -fmacro-prefix-map="$root=." -fde
   -framework AppKit -o "$build/ShortcutLauncher" "$root/app/shortcut-launcher.m"
 strip -S "$build/ShortcutLauncher"
 
+echo "==> Compiling BO7 Bridgeplay Metal Frame Generation shim"
+clang -O2 -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -Wno-deprecated-declarations -Wno-unused-function -fno-objc-arc \
+  -install_name "@rpath/libbo7-framegen-x86_64.dylib" \
+  -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics \
+  -o "$root/kit/payload/bo7/libbo7-framegen-x86_64.dylib" \
+  "$root/kit/tools/bo7-framegen/overlay_shim.m"
+strip -x "$root/kit/payload/bo7/libbo7-framegen-x86_64.dylib"
+
+echo "==> Compiling BO7 Rosetta 2 3D audio listener workaround"
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/libbo7-rosetta-audio-x86_64.dylib" \
+  -o "$root/kit/payload/bo7/libbo7-rosetta-audio-x86_64.dylib" \
+  "$root/kit/tools/bo7-rosetta-audio.c"
+strip -x "$root/kit/payload/bo7/libbo7-rosetta-audio-x86_64.dylib"
+
+echo "==> Compiling MW (2019) Rosetta 2 HINT_NOP & Bink2 cutscene interposer"
+mkdir -p "$root/kit/payload/mw19"
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/libmw19-rosetta-nop-x86_64.dylib" \
+  -o "$root/kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib" \
+  "$root/kit/tools/mw19-rosetta-nop.c"
+strip -x "$root/kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib"
+
 echo "==> Assembling $app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

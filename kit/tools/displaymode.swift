@@ -51,22 +51,138 @@ func mainDisplayName() -> String {
   }
   return ""
 }
-func apply(_ mode: CGDisplayMode, _ option: CGConfigureOption) -> Bool {
+func apply(_ mode: CGDisplayMode, _ option: CGConfigureOption, on targetDisplay: CGDirectDisplayID = display) -> (Bool, CGError) {
   var config: CGDisplayConfigRef?
-  guard CGBeginDisplayConfiguration(&config) == .success else { return false }
-  CGConfigureDisplayWithDisplayMode(config, display, mode, nil)
-  return CGCompleteDisplayConfiguration(config, option) == .success
+  let beginErr = CGBeginDisplayConfiguration(&config)
+  guard beginErr == .success, let cfg = config else { return (false, beginErr) }
+  let cfgErr = CGConfigureDisplayWithDisplayMode(cfg, targetDisplay, mode, nil)
+  if cfgErr != .success {
+    CGCancelDisplayConfiguration(cfg)
+    return (false, cfgErr)
+  }
+  let doneErr = CGCompleteDisplayConfiguration(cfg, option)
+  return (doneErr == .success, doneErr)
+}
+func modesMatch(_ a: CGDisplayMode, _ b: CGDisplayMode) -> Bool {
+  if a.ioDisplayModeID == b.ioDisplayModeID { return true }
+  return a.width == b.width && a.height == b.height
+    && a.pixelWidth == b.pixelWidth && a.pixelHeight == b.pixelHeight
+    && abs(a.refreshRate - b.refreshRate) < 0.75
 }
 // Wait (up to 3 s) until the display reports that mode: launch.sh reads the
 // desktop's size and rate right after a restore, and read during the switch
 // it got the old mode's 160 Hz for a desktop at 144 Hz (Modern Warfare 3 then
 // ran capped at 160 against a 144 Hz vsync, 2026-11-24).
-func settled(on mode: CGDisplayMode) -> Bool {
-  for _ in 0..<30 {
-    if let now = CGDisplayCopyDisplayMode(display), now.ioDisplayModeID == mode.ioDisplayModeID { return true }
+func settled(on mode: CGDisplayMode, on targetDisplay: CGDirectDisplayID = display, tries: Int = 30) -> Bool {
+  for _ in 0..<tries {
+    if let now = CGDisplayCopyDisplayMode(targetDisplay), modesMatch(now, mode) { return true }
     usleep(100_000)
   }
-  return true   // switched; the display just has not said so yet
+  if let now = CGDisplayCopyDisplayMode(targetDisplay), modesMatch(now, mode) { return true }
+  return false
+}
+func displayUUID(_ id: CGDirectDisplayID) -> String {
+  guard let cf = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return "" }
+  return (CFUUIDCreateString(nil, cf) as String?) ?? ""
+}
+func resolveDisplay(uuid: String?, fallbackID: CGDirectDisplayID?) -> CGDirectDisplayID {
+  var online = [CGDirectDisplayID](repeating: 0, count: 16)
+  var count: UInt32 = 0
+  if CGGetOnlineDisplayList(UInt32(online.count), &online, &count) == .success {
+    let active = Array(online.prefix(Int(count)))
+    if let uuid = uuid, !uuid.isEmpty {
+      for id in active where displayUUID(id) == uuid { return id }
+    }
+    if let fid = fallbackID, active.contains(fid) { return fid }
+  }
+  return display
+}
+struct ModeSpec {
+  let modeID: Int32
+  let width: Int
+  let height: Int
+  let pixelWidth: Int
+  let pixelHeight: Int
+  let hzMilli: Int
+  let ioFlags: UInt32
+  init(from m: CGDisplayMode) {
+    modeID = m.ioDisplayModeID
+    width = m.width
+    height = m.height
+    pixelWidth = m.pixelWidth
+    pixelHeight = m.pixelHeight
+    hzMilli = Int((m.refreshRate * 1000.0).rounded())
+    ioFlags = m.ioFlags
+  }
+  init?(modeID: Int32, parts: [Substring]) {
+    guard parts.count >= 6,
+          let w = Int(parts[0]), let h = Int(parts[1]),
+          let pw = Int(parts[2]), let ph = Int(parts[3]),
+          let hzm = Int(parts[4]), let fl = UInt32(parts[5]) else { return nil }
+    self.modeID = modeID
+    width = w; height = h; pixelWidth = pw; pixelHeight = ph
+    hzMilli = hzm; ioFlags = fl
+  }
+  var serialized: String { "\(width) \(height) \(pixelWidth) \(pixelHeight) \(hzMilli) \(ioFlags)" }
+  var hz: Double { Double(hzMilli) / 1000.0 }
+  func matches(_ m: CGDisplayMode) -> Bool {
+    if m.ioDisplayModeID == modeID && m.width == width && m.height == height
+        && m.pixelWidth == pixelWidth && m.pixelHeight == pixelHeight { return true }
+    return m.width == width && m.height == height
+      && m.pixelWidth == pixelWidth && m.pixelHeight == pixelHeight
+      && abs(m.refreshRate - hz) < 0.75
+  }
+}
+func findFreshMode(for targetDisplay: CGDirectDisplayID, id: Int32, spec: ModeSpec?) -> CGDisplayMode? {
+  let fresh = CGDisplayCopyAllDisplayModes(targetDisplay, allOpts) as? [CGDisplayMode] ?? []
+  if let spec = spec {
+    if let exact = fresh.first(where: { $0.ioDisplayModeID == id && $0.width == spec.width && $0.height == spec.height && $0.pixelWidth == spec.pixelWidth && $0.pixelHeight == spec.pixelHeight }) {
+      return exact
+    }
+    let sameDims = fresh.filter { $0.width == spec.width && $0.height == spec.height && $0.pixelWidth == spec.pixelWidth && $0.pixelHeight == spec.pixelHeight }
+    let usableSame = sameDims.filter { $0.isUsableForDesktopGUI() }
+    let pool = usableSame.isEmpty ? sameDims : usableSame
+    if let byHz = pool.filter({ abs($0.refreshRate - spec.hz) < 0.75 }).min(by: { abs($0.refreshRate - spec.hz) < abs($1.refreshRate - spec.hz) }) {
+      return byHz
+    }
+    if let closest = pool.min(by: { abs($0.refreshRate - spec.hz) < abs($1.refreshRate - spec.hz) }) {
+      return closest
+    }
+  }
+  return fresh.first(where: { $0.ioDisplayModeID == id })
+}
+func restoreModeReliable(on targetDisplay: CGDirectDisplayID, id: Int32, spec: ModeSpec?, fallbackMode: CGDisplayMode? = nil) -> (Bool, CGDisplayMode?, String) {
+  let delays: [useconds_t] = [150_000, 250_000, 350_000, 500_000, 500_000]
+  var lastDetail = ""
+  var resolved: CGDisplayMode? = fallbackMode
+  for attempt in 0..<6 {
+    guard let fresh = findFreshMode(for: targetDisplay, id: id, spec: spec) ?? fallbackMode else {
+      lastDetail = "mode id \(id) not found"
+      if attempt < delays.count { usleep(delays[attempt]); continue }
+      return (false, nil, lastDetail)
+    }
+    resolved = fresh
+    if let now = CGDisplayCopyDisplayMode(targetDisplay), modesMatch(now, fresh) {
+      return (true, fresh, "already matched")
+    }
+    let (ok, err) = apply(fresh, .forSession, on: targetDisplay)
+    if ok && settled(on: fresh, on: targetDisplay, tries: 15) {
+      return (true, fresh, "")
+    }
+    lastDetail = "forSession err=\(err.rawValue)"
+    if attempt >= 2 {
+      let directErr = CGDisplaySetDisplayMode(targetDisplay, fresh, nil)
+      if directErr == .success && settled(on: fresh, on: targetDisplay, tries: 15) {
+        return (true, fresh, "via CGDisplaySetDisplayMode")
+      }
+      lastDetail += " direct err=\(directErr.rawValue)"
+    }
+    if attempt < delays.count { usleep(delays[attempt]) }
+  }
+  if let fresh = resolved, let now = CGDisplayCopyDisplayMode(targetDisplay), modesMatch(now, fresh) {
+    return (true, fresh, "")
+  }
+  return (false, resolved, lastDetail)
 }
 func oneX(_ w: Int, _ h: Int) -> [CGDisplayMode] {
   allModes.filter { $0.width == w && $0.height == h && $0.pixelWidth == w && $0.pixelHeight == h }
@@ -137,11 +253,51 @@ let home = ProcessInfo.processInfo.environment["SIL_HOME"] ??
   (NSHomeDirectory() + "/Library/Application Support/Siliconium")
 let stateFile = home + "/cache/displaymode-desktop"
 let lockFile = home + "/cache/displaymode.lock"
-// The record: the desktop's mode, then the held one, one mode ID per line
-// (Siliconium 1.3.0 wrote the desktop's only).
-func readRecord() -> [Int32] {
-  guard let text = try? String(contentsOfFile: stateFile, encoding: .utf8) else { return [] }
-  return text.split(whereSeparator: \.isNewline).compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
+struct SavedRecord {
+  let origID: Int32
+  let heldID: Int32?
+  let displayUUID: String?
+  let displayID: CGDirectDisplayID?
+  let origSpec: ModeSpec?
+  let heldSpec: ModeSpec?
+}
+// The record: line 1 = desktop's mode ID, line 2 = held mode ID (kept for winemac.so fscanf("%d %d")),
+// followed by optional key=value metadata (display UUID/ID and full mode geometry/refresh/flags).
+func readSavedRecord() -> SavedRecord? {
+  guard let text = try? String(contentsOfFile: stateFile, encoding: .utf8) else { return nil }
+  let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+  guard let first = lines.first, let origID = Int32(first) else { return nil }
+  let heldID: Int32? = lines.count > 1 ? Int32(lines[1]) : nil
+  var uuid: String? = nil
+  var dispID: CGDirectDisplayID? = nil
+  var origSpec: ModeSpec? = nil
+  var heldSpec: ModeSpec? = nil
+  for line in lines.dropFirst(2) {
+    if line.hasPrefix("display_uuid=") {
+      uuid = String(line.dropFirst("display_uuid=".count))
+    } else if line.hasPrefix("display_id="), let v = UInt32(line.dropFirst("display_id=".count)) {
+      dispID = CGDirectDisplayID(v)
+    } else if line.hasPrefix("orig_mode=") {
+      origSpec = ModeSpec(modeID: origID, parts: line.dropFirst("orig_mode=".count).split(separator: " "))
+    } else if line.hasPrefix("held_mode="), let hid = heldID {
+      heldSpec = ModeSpec(modeID: hid, parts: line.dropFirst("held_mode=".count).split(separator: " "))
+    }
+  }
+  return SavedRecord(origID: origID, heldID: heldID, displayUUID: uuid, displayID: dispID, origSpec: origSpec, heldSpec: heldSpec)
+}
+func writeSavedRecord(orig: CGDisplayMode, held: CGDisplayMode, on targetDisplay: CGDirectDisplayID) {
+  let oSpec = ModeSpec(from: orig)
+  let hSpec = ModeSpec(from: held)
+  let uuid = displayUUID(targetDisplay)
+  let content = """
+    \(orig.ioDisplayModeID)
+    \(held.ioDisplayModeID)
+    display_uuid=\(uuid)
+    display_id=\(targetDisplay)
+    orig_mode=\(oSpec.serialized)
+    held_mode=\(hSpec.serialized)
+    """
+  try? (content + "\n").write(toFile: stateFile, atomically: true, encoding: .utf8)
 }
 // The hold's lock, kept (open) until this process ends.
 var lockFD: Int32 = -1
@@ -167,20 +323,31 @@ if args.count == 2 && args[1] == "name" {
 }
 if args.count == 2 && args[1] == "restore" {
   guard FileManager.default.fileExists(atPath: stateFile) else { exit(0) }
-  // A hold that is still on has the lock and puts the mode back itself.
-  guard takeLock(tries: 1) else { exit(0) }
-  let record = readRecord()
-  if let id = record.first, let saved = allModes.first(where: { $0.ioDisplayModeID == id }),
-     original.ioDisplayModeID != saved.ioDisplayModeID {
-    let held = record.count > 1 ? original.ioDisplayModeID == record[1]
-                                : original.pixelWidth == original.width && original.pixelHeight == original.height
+  // Wait briefly if a hold is currently finishing its own restore; if it is still
+  // actively watching a live game, leave it alone.
+  guard takeLock(tries: 30) else { exit(0) }
+  // Re-check after acquiring lock: the exiting hold may have already cleaned up stateFile.
+  guard let rec = readSavedRecord() else { exit(0) }
+  let targetDisp = resolveDisplay(uuid: rec.displayUUID, fallbackID: rec.displayID)
+  guard let now = CGDisplayCopyDisplayMode(targetDisp) else { exit(1) }
+  let alreadyOrig: Bool = {
+    if let os = rec.origSpec { return os.matches(now) }
+    return now.ioDisplayModeID == rec.origID
+  }()
+  if !alreadyOrig {
+    let held: Bool = {
+      if let hs = rec.heldSpec { return hs.matches(now) }
+      if let hid = rec.heldID { return now.ioDisplayModeID == hid }
+      return now.pixelWidth == now.width && now.pixelHeight == now.height
+    }()
     if held {
-      let ok = apply(saved, .forSession) && settled(on: saved)
-      say("restored \(saved.width)x\(saved.height) \(Int(saved.refreshRate)) Hz (left by a hold that did not end normally)"
-          + (ok ? "" : " FAILED"))
-      if !ok { exit(1) }   // (the record stays: the next restore tries again)
+      let (ok, saved, detail) = restoreModeReliable(on: targetDisp, id: rec.origID, spec: rec.origSpec)
+      let desc = saved.map { "\($0.width)x\($0.height) \(hz($0)) Hz" } ?? "id \(rec.origID)"
+      let suffix = ok ? (detail.isEmpty ? "" : " (\(detail))") : " FAILED (\(detail))"
+      say("restored \(desc) (left by a hold that did not end normally)\(suffix)")
+      if !ok { exit(1) }   // keep stateFile so the next restore tries again
     } else {
-      say("record of an earlier hold dropped: the display is in another mode now (\(original.width)x\(original.height))")
+      say("record of an earlier hold dropped: the display is in another mode now (\(now.width)x\(now.height))")
     }
   }
   try? FileManager.default.removeItem(atPath: stateFile)
@@ -242,7 +409,8 @@ if args.count == 5 && args[1] == "set", let w = Int(args[2]), let h = Int(args[3
   guard let mode = oneX(w, h).min(by: { abs($0.refreshRate - hz) < abs($1.refreshRate - hz) }) else {
     say("no 1x \(w)x\(h) mode"); exit(1)
   }
-  guard apply(mode, .forSession) else { say("could not switch mode"); exit(1) }
+  let (ok, err) = apply(mode, .forSession)
+  guard ok else { say("could not switch mode (err=\(err.rawValue))"); exit(1) }
   say("set \(w)x\(h) at 1x, \(Int(mode.refreshRate)) Hz"); exit(0)
 }
 guard args.count == 4, let w = Int(args[1]), let h = Int(args[2]), let pid = Int32(args[3]) else {
@@ -259,10 +427,12 @@ _ = takeLock(tries: 30)
 // The desktop's mode: the one at the start, or, when the display is already in
 // the 1x mode and a hold left its record behind, the mode that hold recorded.
 var desktop = original
+var desktopSpec = ModeSpec(from: original)
 if original.pixelWidth == w && original.pixelHeight == h && original.width == w && original.height == h,
-   let id = readRecord().first,
-   let saved = allModes.first(where: { $0.ioDisplayModeID == id }) {
+   let rec = readSavedRecord(),
+   let saved = findFreshMode(for: display, id: rec.origID, spec: rec.origSpec) {
   desktop = saved
+  desktopSpec = rec.origSpec ?? ModeSpec(from: saved)
 }
 
 // What decide() chose for this hold (set below; restore() needs it).
@@ -284,10 +454,15 @@ func restore() {
     try? FileManager.default.removeItem(atPath: stateFile)
     return
   }
-  if now.ioDisplayModeID != desktop.ioDisplayModeID || now.refreshRate != desktop.refreshRate {
-    // (settled: launch.sh stops an earlier hold, then reads the desktop's mode)
-    let ok = apply(desktop, .forSession) && settled(on: desktop)
-    say("restored \(desktop.width)x\(desktop.height) \(hz(desktop)) Hz" + (ok ? "" : " FAILED"))
+  if !modesMatch(now, desktop) {
+    // Re-lookup freshly and retry to ride out transient WindowServer/BetterDisplay races.
+    let (ok, _, detail) = restoreModeReliable(on: display, id: desktop.ioDisplayModeID, spec: desktopSpec, fallbackMode: desktop)
+    let suffix = ok ? (detail.isEmpty ? "" : " (\(detail))") : " FAILED (\(detail))"
+    say("restored \(desktop.width)x\(desktop.height) \(hz(desktop)) Hz\(suffix)")
+    if !ok {
+      // NEVER delete stateFile on failure: let cleanup / next Siliconium launch recover it!
+      return
+    }
   }
   try? FileManager.default.removeItem(atPath: stateFile)
 }
@@ -310,12 +485,14 @@ case "kept":
   say("kept the desktop's \(w)x\(h) mode (HiDPI at \(original.pixelWidth)x\(original.pixelHeight), "
       + "\(hz(original)) Hz); watching pid \(pid)")
 case "1x":
-  try? "\(desktop.ioDisplayModeID)\n\(target.ioDisplayModeID)\n".write(toFile: stateFile, atomically: true, encoding: .utf8)
-  if apply(target, .forSession) {
+  writeSavedRecord(orig: desktop, held: target, on: display)
+  let (ok, err) = apply(target, .forSession)
+  if ok {
     _ = settled(on: target)
     say("\(w)x\(h) at 1x, \(hz(target)) Hz, until pid \(pid) ends")
   } else {
-    say("could not switch mode")
+    say("could not switch mode (err=\(err.rawValue))")
+    try? FileManager.default.removeItem(atPath: stateFile)
   }
 default:
   say("no 1x \(w)x\(h) mode; watching pid \(pid)")

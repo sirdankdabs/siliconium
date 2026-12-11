@@ -9,6 +9,8 @@ struct GameWindowTarget {
     var startsOutsideScript = false
     var isBOIII = false
     var isIW8 = false
+    var isBO7Kronos = false
+    var isMW19Native = false
     var acceptsFullscreenWindows = false
     /// Call of Duty / United Offensive / Call of Duty 2 / WWII (Steam, campaign and multiplayer): their
     /// fullscreen window sits at a raised level (21; CoD2 captured: shielding
@@ -108,6 +110,55 @@ struct GameWindowTarget {
                       let pid = window[kCGWindowOwnerPID as String] as? Int32 else { continue }
                 return pid
             }
+            // Under Native Rosetta 2 + Apple GPTK 4, wait for ModernWarfare.exe's
+            // main 3D window (>= 1000 px wide) so the 853x480 splash is skipped.
+            let largeOwners = Set(visibleWindows.compactMap { window -> Int32? in
+                guard let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                      (bounds["Width"] ?? 0) >= 1000,
+                      (bounds["Height"] ?? 0) >= 600 else { return nil }
+                return window[kCGWindowOwnerPID as String] as? Int32
+            })
+            if !largeOwners.isEmpty {
+                let ids = largeOwners.map(String.init).joined(separator: ",")
+                for line in Self.ps(["-ww", "-p", ids, "-o", "pid=,comm="]).split(separator: "\n") {
+                    let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                    guard parts.count == 2, let pid = Int32(parts[0]),
+                          let name = parts[1].lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { continue }
+                    if name == "modernwarfare.exe" { return pid }
+                }
+            }
+            return nil
+        }
+        if isBO7Kronos {
+            // Native Rosetta 2 + Apple GPTK 4 runs cod25-cod.exe directly; FEX fallback
+            // runs Kronos Launcher & BO7 under the "Kronos BO7" window server bundle.
+            for window in visibleWindows {
+                let owner = (window[kCGWindowOwnerName as String] as? String) ?? ""
+                if (owner == "Kronos BO7" || owner.lowercased() == "cod25-cod.exe" || owner.lowercased() == "kronoslauncher.exe"),
+                   let pid = window[kCGWindowOwnerPID as String] as? Int32 {
+                    return pid
+                }
+            }
+        }
+        if isMW19Native {
+            // Wait for ModernWarfare.exe's main 3D renderer window (>= 1000 px wide),
+            // skipping its 853x480 splash screen and any auxiliary conhost console window.
+            let largeOwners = Set(visibleWindows.compactMap { window -> Int32? in
+                guard let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                      (bounds["Width"] ?? 0) >= 1000,
+                      (bounds["Height"] ?? 0) >= 600 else { return nil }
+                return window[kCGWindowOwnerPID as String] as? Int32
+            })
+            if !largeOwners.isEmpty {
+                let ids = largeOwners.map(String.init).joined(separator: ",")
+                for line in Self.ps(["-ww", "-p", ids, "-o", "pid=,comm="]).split(separator: "\n") {
+                    let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                    guard parts.count == 2, let pid = Int32(parts[0]),
+                          let name = parts[1].lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { continue }
+                    if name == "modernwarfare.exe" { return pid }
+                }
+            }
+            return nil
         }
         let owners = Set(visibleWindows.compactMap { $0[kCGWindowOwnerPID as String] as? Int32 })
         guard !owners.isEmpty else { return nil }
@@ -118,6 +169,7 @@ struct GameWindowTarget {
             guard parts.count == 2, let pid = Int32(parts[0]),
                   let name = parts[1].lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { continue }
             if name == targetExe || (plutoniumMode != nil && name == "plutonium-launcher-win32.exe") { return pid }
+            if isBO7Kronos && (name == "cod25-cod.exe" || name == "kronoslauncher.exe") { return pid }
             if isBOIII && (name == "blackops3.exe" || (name.hasPrefix("boiii-") && name.hasSuffix(".exe"))) {
                 return pid
             }

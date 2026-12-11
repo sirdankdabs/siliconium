@@ -70,6 +70,7 @@ struct StatusSnapshot: Equatable, Sendable {
             snap.crossOverVersion = d["CFBundleShortVersionString"] as? String
         }
         let gptkCandidates = [
+            Paths.home.appendingPathComponent("cache/gptk4/external/libd3dshared.dylib").path,
             "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk/external/libd3dshared.dylib",
             FileManager.default.homeDirectoryForCurrentUser.path + "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk/external/libd3dshared.dylib",
         ]
@@ -569,6 +570,185 @@ final class AppState: ObservableObject {
         var tools: [String: String] = [:]
         /// nil = unknown (Steam not synced yet), true = owned in Steam, false = not in Steam library
         var owned: Bool? = nil
+        var bytesDownloaded: Int64 = 0
+        var bytesToDownload: Int64 = 0
+        var bytesStaged: Int64 = 0
+        var bytesToStage: Int64 = 0
+        var downloadPhase: String = ""
+
+        /// 0.0...1.0 when Steam reports download or staging byte totals; nil while queued/allocating.
+        var downloadFraction: Double? {
+            if downloadPhase == "staging", bytesToStage > 0 {
+                return min(1.0, max(0.0, Double(bytesStaged) / Double(bytesToStage)))
+            }
+            if bytesToDownload > 0 {
+                return min(1.0, max(0.0, Double(bytesDownloaded) / Double(bytesToDownload)))
+            }
+            if bytesToStage > 0 {
+                return min(1.0, max(0.0, Double(bytesStaged) / Double(bytesToStage)))
+            }
+            return nil
+        }
+
+        /// Human-readable live download status shown directly inside Siliconium.
+        /// Uses binary 1024-based GB/MB units (matching Steam's Downloads page 1:1).
+        var downloadProgressText: String {
+            func fmt(_ b: Int64) -> String {
+                let d = Double(max(0, b))
+                let gib = 1024.0 * 1024.0 * 1024.0
+                let mib = 1024.0 * 1024.0
+                if d >= gib { return String(format: "%.1f GB", d / gib) }
+                if d >= mib { return String(format: "%.1f MB", d / mib) }
+                if d >= 1024.0 { return String(format: "%.0f KB", d / 1024.0) }
+                return "\(max(0, b)) B"
+            }
+            switch downloadPhase {
+            case "paused":
+                if let frac = downloadFraction {
+                    return "Paused in Steam · \(Int((frac * 100).rounded()))%"
+                }
+                return "Paused in Steam"
+            case "committing":
+                return "Finishing install in Steam…"
+            case "staging":
+                if bytesToStage > 0 {
+                    let pct = Int((Double(bytesStaged) / Double(bytesToStage) * 100).rounded())
+                    return "Updating files · \(pct)% (\(fmt(bytesStaged)) / \(fmt(bytesToStage)))"
+                }
+                return "Updating files in Steam…"
+            case "allocating":
+                return "Allocating disk space in Steam…"
+            case "verifying":
+                return "Verifying files in Steam…"
+            case "downloading":
+                if bytesToDownload > 0 {
+                    let pct = Int((Double(bytesDownloaded) / Double(bytesToDownload) * 100).rounded())
+                    return "Downloading · \(pct)% (\(fmt(bytesDownloaded)) / \(fmt(bytesToDownload)))"
+                }
+                return "Downloading in Steam…"
+            default:
+                if bytesToDownload > 0 {
+                    let pct = Int((Double(bytesDownloaded) / Double(bytesToDownload) * 100).rounded())
+                    return "Downloading · \(pct)% (\(fmt(bytesDownloaded)) / \(fmt(bytesToDownload)))"
+                }
+                return "Queued in Steam…"
+            }
+        }
+    }
+
+    struct BO7Status: Equatable, Sendable {
+        var installed = false
+        var folder = ""
+        var gameDir = ""
+        var everythingInstalled = false
+        var packs: [String: String] = [
+            "Campaign": "missing",
+            "Multiplayer": "missing",
+            "Zombies": "missing",
+            "Warzone": "missing",
+        ]
+        var installedLanguages: Set<String> = []
+        var cachedUser = ""
+        var hasSavedToken = false
+        var depotDownloaderInstalled = false
+        var kronosWineInstalled = false
+        var gptk4Installed = false
+        var gptk4Version = ""
+        var graphicsSetting = "auto"
+        var defaultDir = ""
+
+        var orderedParts: [(name: String, state: String)] {
+            ["Campaign", "Multiplayer", "Zombies", "Warzone"].map { ($0, packs[$0] ?? "missing") }
+        }
+        var installedCorePackCount: Int {
+            orderedParts.filter { $0.state == "installed" }.count
+        }
+        func isPackInstalled(_ packId: String) -> Bool {
+            switch packId {
+            case "everything": return everythingInstalled
+            case "campaign": return packs["Campaign"] == "installed"
+            case "multiplayer": return packs["Multiplayer"] == "installed"
+            case "zombies": return packs["Zombies"] == "installed"
+            case "warzone": return packs["Warzone"] == "installed"
+            default: return false
+            }
+        }
+    }
+
+    struct BO7DownloadProgress: Equatable, Sendable {
+        var packId: String
+        var packTitle: String
+        var depotIndex: Int = 0
+        var depotTotal: Int = 0
+        var depotId: String = ""
+        var overallPercent: Double = 0
+        var depotPercent: Double = 0
+        var currentFile: String = "Preparing Kronos Depot Downloader…"
+        var speedMBps: Double = 0
+        var bytesTransferred: Int64 = 0
+        var depotTotalBytes: Int64 = 0
+        var etaSeconds: Int = -1
+        var phase: String = ""
+
+        /// Best real-time percentage for the active depot (prefers exact byte-level
+        /// progress from Steam manifest metadata when available, else DepotDownloader's % output).
+        var displayDepotPercent: Double {
+            if depotTotalBytes > 0 && phase == "downloading" && bytesTransferred > 0 {
+                return max(depotPercent, min(99.9, (Double(bytesTransferred) / Double(depotTotalBytes)) * 100.0))
+            }
+            return depotPercent
+        }
+
+        var formattedETA: String? {
+            guard etaSeconds > 0 else { return nil }
+            if etaSeconds < 60 { return "<1 min left" }
+            let mins = (etaSeconds + 30) / 60
+            if mins < 60 { return "~\(mins) min left" }
+            let hrs = mins / 60
+            let rem = mins % 60
+            return rem > 0 ? "~\(hrs)h \(rem)m left" : "~\(hrs)h left"
+        }
+
+        var liveStatsText: String? {
+            let doneStr = ByteCountFormatter.string(fromByteCount: bytesTransferred, countStyle: .file)
+            switch phase {
+            case "downloading":
+                var parts: [String] = []
+                if depotTotalBytes > 0 {
+                    let totStr = ByteCountFormatter.string(fromByteCount: depotTotalBytes, countStyle: .file)
+                    parts.append("\(doneStr) / \(totStr)")
+                } else if bytesTransferred > 0 {
+                    parts.append("\(doneStr) downloaded")
+                }
+                if speedMBps >= 0.05 {
+                    parts.append(String(format: "%.1f MB/s", speedMBps))
+                }
+                if let eta = formattedETA {
+                    parts.append(eta)
+                }
+                return parts.isEmpty ? nil : parts.joined(separator: " · ")
+            case "validating":
+                if bytesTransferred > 0 {
+                    if depotTotalBytes > 0 {
+                        let totStr = ByteCountFormatter.string(fromByteCount: depotTotalBytes, countStyle: .file)
+                        return "Validating · \(doneStr) / \(totStr)"
+                    }
+                    return speedMBps >= 1.0
+                        ? String(format: "Validating · %@ checked (%.0f MB/s)", doneStr, speedMBps)
+                        : "Validating · \(doneStr) checked"
+                }
+                return nil
+            default:
+                return nil
+            }
+        }
+    }
+
+    enum BO7AuthPrompt: Equatable, Sendable {
+        case qr(width: Int, height: Int, bits: String)
+        case mobileApproval(String)
+        case code(String)
+        case password(String)
     }
     struct SteamStorageLibrary: Identifiable, Equatable, Sendable {
         let winPath: String
@@ -633,6 +813,466 @@ final class AppState: ObservableObject {
     @Published var steamLibrary: [String: SteamEntry] = [:]
     @Published var steamStorage: [SteamStorageLibrary] = []
     @Published var externalDrives: [ExternalDriveInfo] = []
+    /// Steam game IDs currently launching Steam / opening install dialog (for immediate row loading feedback).
+    @Published var steamDownloadLaunching: Set<String> = []
+    private var steamDownloadProcesses: [String: Process] = [:]
+    /// Steam game IDs currently cancelling an active Steam download.
+    @Published var steamDownloadCancelling: Set<String> = []
+    private var steamLibraryRefreshing = false
+    private var steamStorageRefreshing = false
+    private var bo7StatusRefreshing = false
+    /// Call of Duty: Black Ops 7 (Kronos Depot Downloader + Kronos Launcher) state.
+    @Published var bo7Status = BO7Status()
+    @Published var bo7Download: BO7DownloadProgress? = nil
+    @Published var bo7AuthPrompt: BO7AuthPrompt? = nil
+    @Published var bo7DownloadError: String? = nil
+    @Published var showBO7DownloadSheet = false
+    @Published var showBO7GPTK4Sheet = false
+    @Published var bo7GPTK4Importing = false
+    @Published var bo7GPTK4Error: String? = nil
+    private var bo7DownloadProcess: Process? = nil
+    private var bo7DownloadInput: Pipe? = nil
+
+    nonisolated private static func parseSteamLibraryLine(_ line: Substring) -> (String, SteamEntry)? {
+        func pairs(_ field: String) -> [(name: String, state: String)] {
+            field.split(separator: ",").compactMap { part -> (name: String, state: String)? in
+                let kv = part.split(separator: ":", maxSplits: 1).map(String.init)
+                return kv.count == 2 ? (kv[0], kv[1]) : nil
+            }
+        }
+        let p = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard p.count >= 5 else { return nil }
+        var tools: [String: String] = [:]
+        if p.count >= 6 { for t in pairs(p[5]) { tools[t.name] = t.state } }
+        let owned: Bool? = p.count >= 7 ? (p[6] == "yes" ? true : (p[6] == "no" ? false : nil)) : nil
+        var bd: Int64 = 0, bt: Int64 = 0, bs: Int64 = 0, bts: Int64 = 0
+        var phase = ""
+        if p.count >= 8, !p[7].isEmpty {
+            let pr = p[7].split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            if pr.count >= 5 {
+                bd = Int64(pr[0]) ?? 0
+                bt = Int64(pr[1]) ?? 0
+                bs = Int64(pr[2]) ?? 0
+                bts = Int64(pr[3]) ?? 0
+                phase = pr[4]
+            }
+        }
+        return (p[0], SteamEntry(state: p[1], folder: p[2], parts: pairs(p[3]), dlc: Int(p[4]) ?? 0,
+                                 tools: tools, owned: owned, bytesDownloaded: bd, bytesToDownload: bt,
+                                 bytesStaged: bs, bytesToStage: bts, downloadPhase: phase))
+    }
+
+    nonisolated private static func parseBO7StatusOutput(_ raw: String) -> BO7Status {
+        var kv: [String: String] = [:]
+        for line in raw.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                kv[String(parts[0])] = String(parts[1])
+            }
+        }
+        var st = BO7Status()
+        st.installed = kv["state"] == "installed"
+        st.folder = kv["folder"] ?? ""
+        st.gameDir = kv["gamedir"] ?? ""
+        st.everythingInstalled = kv["everything"] == "yes"
+        if let packsStr = kv["packs"] {
+            for item in packsStr.split(separator: ",") {
+                let pair = item.split(separator: ":", maxSplits: 1).map(String.init)
+                if pair.count == 2 { st.packs[pair[0]] = pair[1] }
+            }
+        }
+        if let langsStr = kv["langs"], !langsStr.isEmpty {
+            st.installedLanguages = Set(langsStr.split(separator: ",").map(String.init))
+        }
+        st.cachedUser = kv["cached_user"] ?? ""
+        st.hasSavedToken = kv["has_saved_token"] == "yes"
+        st.depotDownloaderInstalled = kv["depot_downloader"] == "installed"
+        st.kronosWineInstalled = kv["kronos_wine"] == "installed"
+        st.gptk4Installed = kv["gptk4"] == "installed"
+        st.gptk4Version = kv["gptk4_version"] ?? ""
+        st.graphicsSetting = kv["graphics"] ?? "auto"
+        st.defaultDir = kv["default_dir"] ?? ""
+        return st
+    }
+
+    func refreshBO7Status() {
+        guard !bo7StatusRefreshing else { return }
+        bo7StatusRefreshing = true
+        Task.detached(priority: .utility) {
+            let raw = Self.capture("bo7-kronos.sh", ["status"])
+            let status = Self.parseBO7StatusOutput(raw)
+            await MainActor.run {
+                self.bo7StatusRefreshing = false
+                if self.bo7Status != status { self.bo7Status = status }
+            }
+        }
+    }
+
+    func startBO7Download(packId: String, packTitle: String, installDir: String,
+                          authMode: String, username: String, password: String,
+                          noMobile: Bool, revalidate: Bool = false) {
+        guard bo7DownloadProcess == nil else { return }
+        bo7DownloadError = nil
+        bo7AuthPrompt = nil
+        bo7Download = BO7DownloadProgress(packId: packId, packTitle: packTitle,
+                                          currentFile: "Preparing Kronos Depot Downloader…")
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        var args = [Paths.kit.appendingPathComponent("bo7-kronos.sh").path, "download", packId, installDir,
+                    "--auth", authMode]
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedUser.isEmpty {
+            args.append(contentsOf: ["--username", trimmedUser])
+        }
+        if noMobile { args.append("--no-mobile") }
+        if revalidate { args.append("--revalidate") }
+        p.arguments = args
+
+        var extraEnv: [String: String] = [:]
+        if !password.isEmpty {
+            extraEnv["SIL_BO7_PASSWORD"] = password
+        }
+        p.environment = Paths.processEnvironment(merging: extraEnv)
+        p.qualityOfService = .userInitiated
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = outPipe
+        p.standardError = outPipe
+
+        bo7DownloadProcess = p
+        bo7DownloadInput = inPipe
+        logStore.append("— Black Ops 7 Kronos Depot Downloader: \(packTitle)")
+
+        final class LineBuffer: @unchecked Sendable {
+            var pending = ""
+        }
+        let lineBuf = LineBuffer()
+
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let data = h.availableData
+            if data.isEmpty { return }
+            let chunk = String(decoding: data, as: UTF8.self)
+            lineBuf.pending += chunk
+            var completed: [String] = []
+            while let nl = lineBuf.pending.firstIndex(of: "\n") {
+                let line = String(lineBuf.pending[..<nl]).trimmingCharacters(in: .whitespacesAndNewlines)
+                lineBuf.pending = String(lineBuf.pending[lineBuf.pending.index(after: nl)...])
+                if !line.isEmpty { completed.append(line) }
+            }
+            guard !completed.isEmpty else { return }
+            let batch = completed
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for line in batch {
+                    if line.hasPrefix("BO7_EVENT|") {
+                        self.handleBO7Event(line)
+                    } else if line.hasPrefix("BO7_LOG|") {
+                        self.logStore.append(String(line.dropFirst(8)))
+                    } else if line.hasPrefix("==> ") {
+                        let msg = String(line.dropFirst(4))
+                        self.logStore.append(line)
+                        if var dl = self.bo7Download, dl.depotTotal == 0 {
+                            dl.currentFile = msg
+                            self.bo7Download = dl
+                        }
+                    } else if line.hasPrefix("ERROR: ") {
+                        let msg = String(line.dropFirst(7))
+                        self.logStore.append(line)
+                        self.bo7DownloadError = msg
+                    } else {
+                        self.logStore.append(line)
+                    }
+                }
+            }
+        }
+
+        p.terminationHandler = { [weak self] proc in
+            Task { @MainActor [weak self] in
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                guard let self else { return }
+                let wasCancelled = (self.bo7DownloadProcess == nil)
+                self.bo7DownloadProcess = nil
+                self.bo7DownloadInput = nil
+                self.bo7AuthPrompt = nil
+                let finishedPack = self.bo7Download?.packTitle ?? packTitle
+                self.bo7Download = nil
+                self.settings = Settings.load()
+                self.refreshBO7Status()
+                if !wasCancelled && proc.terminationStatus == 0 && self.bo7DownloadError == nil {
+                    self.showToast("Black Ops 7 (\(finishedPack)) downloaded")
+                } else if !wasCancelled && proc.terminationStatus != 0 && self.bo7DownloadError == nil {
+                    self.bo7DownloadError = "Download stopped unexpectedly (code \(proc.terminationStatus)). Check Show log for details."
+                }
+            }
+        }
+
+        do {
+            try p.run()
+        } catch {
+            bo7DownloadProcess = nil
+            bo7DownloadInput = nil
+            bo7Download = nil
+            bo7DownloadError = "Could not start Depot Downloader: \(error.localizedDescription)"
+        }
+    }
+
+    private func handleBO7Event(_ line: String) {
+        let parts = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2 else { return }
+        switch parts[1] {
+        case "QR":
+            if parts.count >= 5, let w = Int(parts[2]), let h = Int(parts[3]) {
+                bo7AuthPrompt = .qr(width: w, height: h, bits: parts[4])
+            }
+        case "AUTH_MOBILE":
+            let msg = parts.count >= 3 ? parts[2] : "Approve sign-in in your Steam Mobile App"
+            bo7AuthPrompt = .mobileApproval(msg)
+        case "AUTH_CODE":
+            let msg = parts.count >= 3 ? parts[2] : "Enter your Steam Guard code"
+            bo7AuthPrompt = .code(msg)
+        case "AUTH_PASSWORD":
+            let msg = parts.count >= 3 ? parts[2] : "Enter your Steam password"
+            bo7AuthPrompt = .password(msg)
+        case "AUTH_OK":
+            bo7AuthPrompt = nil
+        case "PROGRESS":
+            if parts.count >= 9, var dl = bo7Download {
+                let newDepotIdx = Int(parts[3]) ?? dl.depotIndex
+                let newDepotId = parts[5]
+                if newDepotIdx != dl.depotIndex || (!newDepotId.isEmpty && newDepotId != dl.depotId) {
+                    // Reset per-depot counters cleanly when advancing to the next depot
+                    dl.bytesTransferred = 0
+                    dl.depotTotalBytes = 0
+                    dl.etaSeconds = -1
+                    dl.depotPercent = 0
+                }
+                dl.depotIndex = newDepotIdx
+                dl.depotTotal = Int(parts[4]) ?? dl.depotTotal
+                dl.depotId = newDepotId
+                dl.overallPercent = Double(parts[6]) ?? dl.overallPercent
+                dl.depotPercent = Double(parts[7]) ?? dl.depotPercent
+                dl.currentFile = parts[8]
+                bo7Download = dl
+            }
+        case "SPEED":
+            // Format: BO7_EVENT|SPEED|<mbps>|<bytes_done>|<depot_total_bytes>|<depot_pct_live>|<eta_sec>|<phase>
+            if parts.count >= 8, var dl = bo7Download {
+                dl.speedMBps = Double(parts[2]) ?? dl.speedMBps
+                dl.bytesTransferred = Int64(parts[3]) ?? dl.bytesTransferred
+                dl.depotTotalBytes = Int64(parts[4]) ?? dl.depotTotalBytes
+                if let livePct = Double(parts[5]), livePct >= 0 {
+                    dl.depotPercent = max(dl.depotPercent, livePct)
+                }
+                dl.etaSeconds = Int(parts[6]) ?? -1
+                dl.phase = parts[7]
+                bo7Download = dl
+            }
+        case "PACK_DONE":
+            bo7AuthPrompt = nil
+            refreshBO7Status()
+        default:
+            break
+        }
+    }
+
+    func submitBO7AuthInput(_ text: String) {
+        guard let pipe = bo7DownloadInput else { return }
+        let payload = (text.trimmingCharacters(in: .newlines) + "\n").data(using: .utf8) ?? Data()
+        try? pipe.fileHandleForWriting.write(contentsOf: payload)
+        if case .code = bo7AuthPrompt { bo7AuthPrompt = nil }
+        if case .password = bo7AuthPrompt { bo7AuthPrompt = nil }
+    }
+
+    func cancelBO7Download() {
+        let proc = bo7DownloadProcess
+        bo7DownloadProcess = nil
+        bo7DownloadInput = nil
+        proc?.terminate()
+        bo7AuthPrompt = nil
+        bo7Download = nil
+        bo7DownloadError = nil
+        refreshBO7Status()
+    }
+
+    func locateBO7Folder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        panel.prompt = "Select BO7 Folder"
+        panel.message = "Choose your existing Call of Duty: Black Ops 7 folder (containing cod25/ or cod25-cod.exe)."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        runScript("bo7-kronos.sh", ["locate", url.path], title: "Linking Black Ops 7 folder") { [weak self] in
+            guard let self else { return }
+            self.settings = Settings.load()
+            self.refreshBO7Status()
+            if self.error == nil {
+                self.showToast("Linked Black Ops 7 folder")
+            }
+        }
+    }
+
+    func clearBO7SavedAuth() {
+        runScript("bo7-kronos.sh", ["clear-auth"], title: nil) { [weak self] in
+            self?.refreshBO7Status()
+            self?.showToast("Cleared saved Steam login for Depot Downloader")
+        }
+    }
+
+    func openAppleGPTK4DownloadPage() {
+        if let url = URL(string: "https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func promptImportBO7GPTK4(trashAfterImport: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.diskImage, .framework]
+        panel.allowsOtherFileTypes = true
+        panel.prompt = "Import GPTK 4"
+        panel.message = "Select Game_Porting_Toolkit_4.0*.dmg (from Apple Developer), Evaluation environment for Windows games 4.0*.dmg, or D3DMetal.framework."
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        if let downloads, FileManager.default.fileExists(atPath: downloads.path) {
+            panel.directoryURL = downloads
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        importBO7GPTK4(url: url, trashAfterImport: trashAfterImport)
+    }
+
+    func importBO7GPTK4(url: URL, trashAfterImport: Bool) {
+        guard !bo7GPTK4Importing else { return }
+        bo7GPTK4Importing = true
+        bo7GPTK4Error = nil
+        let sourcePath = url.path
+        let isDmg = url.pathExtension.lowercased() == "dmg"
+        logStore.append("— Importing Apple GPTK 4 from \(url.lastPathComponent)")
+
+        Task.detached(priority: .userInitiated) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/bash")
+            p.arguments = [Paths.kit.appendingPathComponent("bo7-kronos.sh").path, "gptk-import", sourcePath]
+            p.environment = Paths.processEnvironment()
+            p.standardInput = FileHandle.nullDevice
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            var exitCode: Int32 = -1
+            var output = ""
+            do {
+                try p.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                exitCode = p.terminationStatus
+                output = String(data: data, encoding: .utf8) ?? ""
+            } catch {
+                output = error.localizedDescription
+            }
+
+            var trashed = false
+            if exitCode == 0 && trashAfterImport && isDmg {
+                do {
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                    trashed = true
+                } catch {
+                    trashed = false
+                }
+            }
+
+            let rawStatus = Self.capture("bo7-kronos.sh", ["status"])
+            let newStatus = Self.parseBO7StatusOutput(rawStatus)
+            let newSettings = Settings.load()
+            let finalExit = exitCode
+            let finalOutput = output
+            let finalTrashed = trashed
+
+            await MainActor.run {
+                self.bo7GPTK4Importing = false
+                self.settings = newSettings
+                self.bo7Status = newStatus
+                for line in finalOutput.split(separator: "\n") {
+                    self.logStore.append(String(line))
+                }
+                if finalExit == 0 {
+                    self.bo7GPTK4Error = nil
+                    let ver = newStatus.gptk4Version.isEmpty ? "D3DMetal 4" : newStatus.gptk4Version
+                    if finalTrashed {
+                        self.showToast("Apple GPTK 4 ready (\(ver)) · .dmg moved to Trash")
+                    } else {
+                        self.showToast("Apple GPTK 4 ready (\(ver))")
+                    }
+                } else {
+                    let errLine = finalOutput
+                        .split(separator: "\n")
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .last(where: { $0.hasPrefix("ERROR:") })
+                        .map { String($0.dropFirst("ERROR:".count)).trimmingCharacters(in: .whitespaces) }
+                        ?? finalOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.bo7GPTK4Error = errLine.isEmpty ? "Could not import Apple GPTK 4 (code \(finalExit))." : errLine
+                }
+            }
+        }
+    }
+
+    func removeBO7GPTK4() {
+        guard !bo7GPTK4Importing, running == nil else { return }
+        bo7GPTK4Error = nil
+        runScript("bo7-kronos.sh", ["gptk-remove"], title: nil) { [weak self] in
+            guard let self else { return }
+            self.settings = Settings.load()
+            self.refreshBO7Status()
+            if self.error == nil {
+                self.showToast("Removed Apple GPTK 4")
+            }
+        }
+    }
+
+    func playBO7Kronos() {
+        guard progress == nil, running == nil else { return }
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in
+                Task { @MainActor in self.playBO7Kronos() }
+            }
+            return
+        }
+        running = .steam
+        runScript("launch.sh", ["bo7", "kronos"], title: "Opening Black Ops 7…",
+                  gameWindow: .init(executable: "cod25-cod.exe", isBO7Kronos: true,
+                                    acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+            self?.running = nil
+            Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
+            self?.finishDirectLaunchIfNeeded()
+        }
+    }
+
+    func resetBO7Runtime() {
+        guard running == nil, progress == nil else { return }
+        runScript("uninstall.sh", ["bo7"], title: "Resetting Black Ops 7 runtime") { [weak self] in
+            guard let self else { return }
+            self.settings = Settings.load()
+            self.refreshBO7Status()
+            if self.error == nil {
+                self.showToast("Reset Black Ops 7 Wine prefixes (your game files were kept)")
+            }
+        }
+    }
+
+    func resetMW19Runtime() {
+        guard running == nil, progress == nil else { return }
+        runScript("uninstall.sh", ["mw19"], title: "Resetting Modern Warfare (2019) runtime") { [weak self] in
+            guard let self else { return }
+            self.settings = Settings.load()
+            self.refreshStatusSnapshot()
+            if self.error == nil {
+                self.showToast("Reset Modern Warfare (2019) Wine prefix (your game files were kept)")
+            }
+        }
+    }
     var disconnectedSteamLibraries: [SteamStorageLibrary] {
         steamStorage.filter { !$0.connected && !$0.isBuiltIn }
     }
@@ -652,29 +1292,28 @@ final class AppState: ObservableObject {
         return nil
     }
     func refreshSteamLibrary() {
+        refreshBO7Status()
+        guard !steamLibraryRefreshing else { return }
+        steamLibraryRefreshing = true
         refreshSteamCampaign()
         refreshSteamStorage()
         Task.detached {
             var d: [String: SteamEntry] = [:]
-            func pairs(_ field: String) -> [(name: String, state: String)] {
-                field.split(separator: ",").compactMap { part -> (name: String, state: String)? in
-                    let kv = part.split(separator: ":", maxSplits: 1).map(String.init)
-                    return kv.count == 2 ? (kv[0], kv[1]) : nil
+            for line in Self.capture("steam.sh", ["library"]).split(separator: "\n") {
+                if let (id, entry) = Self.parseSteamLibraryLine(line) {
+                    d[id] = entry
                 }
             }
-            for line in Self.capture("steam.sh", ["library"]).split(separator: "\n") {
-                let p = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-                guard p.count >= 5 else { continue }
-                var tools: [String: String] = [:]
-                if p.count >= 6 { for t in pairs(p[5]) { tools[t.name] = t.state } }
-                let owned: Bool? = p.count >= 7 ? (p[6] == "yes" ? true : (p[6] == "no" ? false : nil)) : nil
-                d[p[0]] = SteamEntry(state: p[1], folder: p[2], parts: pairs(p[3]), dlc: Int(p[4]) ?? 0, tools: tools, owned: owned)
-            }
             let result = d
-            await MainActor.run { self.steamLibrary = result }
+            await MainActor.run {
+                self.steamLibraryRefreshing = false
+                self.steamLibrary = result
+            }
         }
     }
     func refreshSteamStorage() {
+        guard !steamStorageRefreshing else { return }
+        steamStorageRefreshing = true
         Task.detached(priority: .utility) {
             var libs: [SteamStorageLibrary] = []
             for line in Self.capture("steam.sh", ["storage"]).split(separator: "\n") {
@@ -707,6 +1346,7 @@ final class AppState: ObservableObject {
             }
             let finalLibs = libs, finalDrives = drives
             await MainActor.run {
+                self.steamStorageRefreshing = false
                 if self.steamStorage != finalLibs { self.steamStorage = finalLibs }
                 if self.externalDrives != finalDrives { self.externalDrives = finalDrives }
             }
@@ -813,9 +1453,51 @@ final class AppState: ObservableObject {
         }
     }
     func downloadSteamGame(_ id: String) {
-        runScript("steam.sh", ["download", id], title: nil) { [weak self] in self?.refreshSteamLibrary() }
+        if id == "bo7" {
+            refreshBO7Status()
+            showBO7DownloadSheet = true
+            return
+        }
+        guard !steamDownloadLaunching.contains(id) else { return }
+        let name = SteamTitle.catalog.first { $0.id == id }?.title ?? id.uppercased()
+        steamDownloadLaunching.insert(id)
+        runScript("steam.sh", ["download", id], title: "Opening Steam for \(name)…", trackSteamKey: id) { [weak self] in
+            self?.steamDownloadProcesses.removeValue(forKey: id)
+            self?.steamDownloadLaunching.remove(id)
+            self?.refreshSteamLibrary()
+        }
+    }
+    func cancelSteamDownload(_ id: String) {
+        if id == "bo7" {
+            cancelBO7Download()
+            return
+        }
+        // If still waiting for Steam to open / launch the install dialog, terminate immediately.
+        if let proc = steamDownloadProcesses.removeValue(forKey: id) {
+            proc.terminate()
+            steamDownloadLaunching.remove(id)
+            progress = nil
+            showToast("Cancelled opening Steam download")
+            refreshSteamLibrary()
+            return
+        }
+        guard !steamDownloadCancelling.contains(id), running == nil, progress == nil else { return }
+        let baseId = id.hasSuffix(":tool") ? String(id.dropLast(5)) : id
+        let name = SteamTitle.catalog.first { $0.id == baseId }?.title ?? baseId.uppercased()
+        steamDownloadCancelling.insert(id)
+        runScript("steam.sh", ["cancel-download", id], title: "Cancelling \(name) download…") { [weak self] in
+            self?.steamDownloadCancelling.remove(id)
+            self?.refreshSteamLibrary()
+            if self?.error == nil {
+                self?.showToast("Cancelled \(name) download")
+            }
+        }
     }
     func playSteam(_ title: SteamTitle, _ mode: SteamTitle.Mode, modOverride: String? = nil) {
+        if title.isBO7Kronos {
+            playBO7Kronos()
+            return
+        }
         guard progress == nil, running == nil else { return }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { _ in
@@ -859,7 +1541,14 @@ final class AppState: ObservableObject {
     }
     func openSteamStore(_ id: String) { runScript("steam.sh", ["store", id], title: nil) }
     func downloadSteamTool(_ id: String) {
-        runScript("steam.sh", ["download-tool", id], title: nil) { [weak self] in self?.refreshSteamLibrary() }
+        let key = "\(id):tool"
+        guard !steamDownloadLaunching.contains(key) else { return }
+        steamDownloadLaunching.insert(key)
+        runScript("steam.sh", ["download-tool", id], title: "Opening Steam for Mod Tools…", trackSteamKey: key) { [weak self] in
+            self?.steamDownloadProcesses.removeValue(forKey: key)
+            self?.steamDownloadLaunching.remove(key)
+            self?.refreshSteamLibrary()
+        }
     }
     func openBO3ModTools() {
         guard progress == nil, running == nil else { return }
@@ -892,14 +1581,38 @@ final class AppState: ObservableObject {
         detectSteamFolder("7940", for: .cod4x)
         detectSteamFolder("292730", for: .iw7mod)
         detectSteamFolder("393100", for: .horizonmw)
+        detectSteamFolderForOwn("2000950", ownId: "mw19")
+    }
+
+    /// Automatically links a Steam-installed title to Your Own Game Files when
+    /// no usable folder has been chosen yet (preserves explicitly chosen folders).
+    func detectSteamFolderForOwn(_ app: String, ownId: String) {
+        guard let title = OwnGameTitle.catalog.first(where: { $0.id == ownId }) else { return }
+        let key = title.folderKey
+        Task.detached(priority: .utility) {
+            let state = Self.capture("steam.sh", ["state", app]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let dir = Self.capture("steam.sh", ["gamedir", app]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard state == "installed", !dir.isEmpty else { return }
+            let url = URL(fileURLWithPath: dir)
+            guard Self.checkOwnFolderProblem(title, url) == nil else { return }
+            await MainActor.run {
+                if let current = self.settings[key], !current.isEmpty,
+                   Self.checkOwnFolderProblem(title, URL(fileURLWithPath: current)) == nil { return }
+                self.settings[key] = dir
+                self.settings.save()
+                self.snapshot.ownFolders[title.id] = url
+                self.refreshStatusSnapshot()
+                self.refreshToken += 1
+            }
+        }
     }
     /// Automatically links Your Own Game Files folders to IW4X (MW2), CoD4X
-    /// (CoD 4), Horizon MW (MWR), and Plutonium (BO2 & 32-bit MW3) when those
-    /// clients do not already have a usable folder set.
+    /// (CoD 4), Horizon MW (MWR), and Plutonium (WaW 1.7, BO2 & 32-bit MW3)
+    /// when those clients do not already have a usable folder set.
     func detectOwnFoldersForClients() {
         let currentSettings = settings
         Task.detached(priority: .utility) {
-            let pairs: [(String, Game)] = [("mw2", .iw4), ("cod4", .cod4x), ("bo2", .bo2), ("mw3", .iw5), ("mwr", .horizonmw)]
+            let pairs: [(String, Game)] = [("waw", .waw), ("mw2", .iw4), ("cod4", .cod4x), ("bo2", .bo2), ("mw3", .iw5), ("mwr", .horizonmw)]
             var updates: [(String, String)] = []
             for (ownId, client) in pairs {
                 guard let title = OwnGameTitle.catalog.first(where: { $0.id == ownId }),
@@ -912,6 +1625,12 @@ final class AppState: ObservableObject {
                 if let current = currentSettings[key], !current.isEmpty,
                    Self.checkGameFolderProblem(client, URL(fileURLWithPath: current)) == nil { continue }
                 guard Self.checkGameFolderProblem(client, ownDir) == nil else { continue }
+                // Plutonium T4 requires World at War patch 1.7 (main/iw_27.iwd); never
+                // auto-link an unpatched retail 1.0 folder into Plutonium.
+                if client == .waw {
+                    guard let mainDir = Self.resolveEntryCaseInsensitive("main", in: ownDir, directory: true),
+                          Self.resolveEntryCaseInsensitive("iw_27.iwd", in: mainDir) != nil else { continue }
+                }
                 updates.append((key, ownDir.path))
             }
             guard !updates.isEmpty else { return }
@@ -1008,6 +1727,237 @@ final class AppState: ObservableObject {
             self?.running = nil
             self?.refreshStatusSnapshot()
             self?.finishDirectLaunchIfNeeded()
+        }
+    }
+
+    // MARK: CB Servers Launcher (IW7-Mod)
+
+    enum CBLauncherUpdateState: Equatable {
+        case idle
+        case checking
+        case upToDate
+        case updateAvailable
+        case updating
+        case notInstalled
+        case error(String)
+    }
+
+    @Published var cbLauncherInstalled = false
+    @Published var cbLauncherRunning = false
+    @Published var cbLauncherBusy = false
+    @Published var cbLauncherUpdateState: CBLauncherUpdateState = .idle
+    @Published var cbLauncherStatusNote: String? = nil
+    private var cbLauncherWatcherTask: Task<Void, Never>?
+
+    nonisolated private static func runCBScript(_ script: String, _ args: [String], onProgress: (@Sendable (String) -> Void)? = nil) -> (status: Int32, output: String, error: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = [Paths.kit.appendingPathComponent(script).path] + args
+        var env = ProcessInfo.processInfo.environment
+        env["SILICONIUM_HOME"] = Paths.home.path
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        p.environment = env
+        let outPipe = Pipe(), errPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        let outBox = LockedData(), errBox = LockedData()
+        outPipe.fileHandleForReading.readabilityHandler = { fh in
+            let chunk = fh.availableData
+            guard !chunk.isEmpty else { return }
+            outBox.append(chunk)
+            if let onProgress, let text = String(data: chunk, encoding: .utf8) {
+                for line in text.split(separator: "\n") {
+                    if line.hasPrefix("==> ") {
+                        onProgress(String(line.dropFirst(4)))
+                    }
+                }
+            }
+        }
+        errPipe.fileHandleForReading.readabilityHandler = { fh in
+            let chunk = fh.availableData
+            guard !chunk.isEmpty else { return }
+            errBox.append(chunk)
+        }
+        do { try p.run() } catch {
+            return (1, "", error.localizedDescription)
+        }
+        p.waitUntilExit()
+        outPipe.fileHandleForReading.readabilityHandler = nil
+        errPipe.fileHandleForReading.readabilityHandler = nil
+        outBox.append(outPipe.fileHandleForReading.readDataToEndOfFile())
+        errBox.append(errPipe.fileHandleForReading.readDataToEndOfFile())
+        let outStr = String(data: outBox.data, encoding: .utf8) ?? ""
+        let errStr = String(data: errBox.data, encoding: .utf8) ?? ""
+        return (p.terminationStatus, outStr, errStr)
+    }
+
+    private final class LockedData: @unchecked Sendable {
+        private let lock = NSLock()
+        private var buf = Data()
+        func append(_ d: Data) { lock.lock(); buf.append(d); lock.unlock() }
+        var data: Data { lock.lock(); defer { lock.unlock() }; return buf }
+    }
+
+    nonisolated private static func parseKeyValues(_ text: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                out[String(parts[0])] = String(parts[1])
+            }
+        }
+        return out
+    }
+
+    nonisolated private static func extractCBError(_ err: String, fallback: String) -> String {
+        for line in err.split(separator: "\n").reversed() {
+            if line.hasPrefix("ERROR: ") {
+                return String(line.dropFirst(7))
+            }
+        }
+        let trimmed = err.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    func refreshCBLauncherStatus(autoCheckUpdates: Bool = false) {
+        Task.detached(priority: .utility) {
+            let res = Self.runCBScript("tools/cblauncher.sh", ["status"])
+            let kv = Self.parseKeyValues(res.output)
+            let installed = kv["installed"] == "1"
+            let running = kv["running"] == "1"
+            await MainActor.run {
+                self.cbLauncherInstalled = installed
+                self.cbLauncherRunning = running
+                if running { self.startCBLauncherWatcher() }
+                if autoCheckUpdates && installed && self.cbLauncherUpdateState == .idle && !self.cbLauncherBusy {
+                    self.checkCBLauncherUpdates(manual: false)
+                }
+            }
+        }
+    }
+
+    private func startCBLauncherWatcher() {
+        cbLauncherWatcherTask?.cancel()
+        cbLauncherWatcherTask = Task.detached(priority: .utility) {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                let res = Self.runCBScript("tools/cblauncher.sh", ["status"])
+                let kv = Self.parseKeyValues(res.output)
+                let stillRunning = kv["running"] == "1"
+                let installed = kv["installed"] == "1"
+                await MainActor.run {
+                    self.cbLauncherInstalled = installed
+                    self.cbLauncherRunning = stillRunning
+                }
+                if !stillRunning { break }
+            }
+        }
+    }
+
+    /// Open CB Launcher independently (or bring its existing window to the front).
+    /// Safe to invoke before, during, or without launching Infinite Warfare.
+    func openCBLauncher() {
+        guard !cbLauncherBusy else { return }
+        cbLauncherBusy = true
+        cbLauncherStatusNote = cbLauncherRunning ? "Bringing CB Launcher to front…" : "Opening CB Launcher…"
+        if case .error = cbLauncherUpdateState { cbLauncherUpdateState = .idle }
+        Task.detached {
+            let res = Self.runCBScript("launch.sh", ["iw7mod", "launcher"]) { msg in
+                Task { @MainActor in self.cbLauncherStatusNote = msg }
+            }
+            let statusRes = Self.runCBScript("tools/cblauncher.sh", ["status"])
+            let kv = Self.parseKeyValues(statusRes.output)
+            let installed = kv["installed"] == "1"
+            let running = kv["running"] == "1"
+            await MainActor.run {
+                self.cbLauncherBusy = false
+                self.cbLauncherInstalled = installed
+                self.cbLauncherRunning = running
+                if res.status == 0 {
+                    self.cbLauncherStatusNote = nil
+                    if self.cbLauncherUpdateState == .notInstalled {
+                        self.cbLauncherUpdateState = .upToDate
+                    }
+                    if running { self.startCBLauncherWatcher() }
+                } else {
+                    let msg = Self.extractCBError(res.error, fallback: "Could not open CB Launcher.")
+                    self.cbLauncherUpdateState = .error(msg)
+                    self.cbLauncherStatusNote = msg
+                }
+            }
+        }
+    }
+
+    /// Check CBServers' official manifest (cb-launcher.json) for a newer CB Launcher build.
+    func checkCBLauncherUpdates(manual: Bool) {
+        guard !cbLauncherBusy else { return }
+        if manual {
+            cbLauncherUpdateState = .checking
+            cbLauncherStatusNote = "Checking CB Servers for CB Launcher updates…"
+        }
+        Task.detached(priority: manual ? .userInitiated : .utility) {
+            let res = Self.runCBScript("tools/cblauncher.sh", ["check"])
+            let kv = Self.parseKeyValues(res.output)
+            let stateStr = kv["state"] ?? "offline"
+            let installed = kv["installed"] == "1"
+            let running = kv["running"] == "1"
+            await MainActor.run {
+                self.cbLauncherInstalled = installed
+                self.cbLauncherRunning = running
+                if running { self.startCBLauncherWatcher() }
+                switch stateStr {
+                case "up-to-date":
+                    self.cbLauncherUpdateState = .upToDate
+                    if manual { self.cbLauncherStatusNote = "CB Launcher is up to date." }
+                case "update-available":
+                    self.cbLauncherUpdateState = .updateAvailable
+                    self.cbLauncherStatusNote = "A newer CB Launcher version is available."
+                case "not-installed":
+                    self.cbLauncherUpdateState = .notInstalled
+                    if manual { self.cbLauncherStatusNote = "CB Launcher is not installed yet. Click Open CB Launcher to install it." }
+                default:
+                    if manual {
+                        let msg = "Could not reach CB Servers to check for updates. Check your internet connection."
+                        self.cbLauncherUpdateState = .error(msg)
+                        self.cbLauncherStatusNote = msg
+                    } else if self.cbLauncherUpdateState == .checking {
+                        self.cbLauncherUpdateState = .idle
+                    }
+                }
+            }
+        }
+    }
+
+    /// Safely download, SHA-1 verify, and atomically update CB Launcher while
+    /// preserving user accounts, friends, identity keys, and settings.
+    func updateCBLauncher() {
+        guard !cbLauncherBusy else { return }
+        let wasRunning = cbLauncherRunning
+        cbLauncherBusy = true
+        cbLauncherUpdateState = .updating
+        cbLauncherStatusNote = "Downloading and verifying CB Launcher update…"
+        Task.detached {
+            let res = Self.runCBScript("launch.sh", ["iw7mod", "launcher-update"]) { msg in
+                Task { @MainActor in self.cbLauncherStatusNote = msg }
+            }
+            let statusRes = Self.runCBScript("tools/cblauncher.sh", ["status"])
+            let kv = Self.parseKeyValues(statusRes.output)
+            let installed = kv["installed"] == "1"
+            let running = kv["running"] == "1"
+            await MainActor.run {
+                self.cbLauncherBusy = false
+                self.cbLauncherInstalled = installed
+                self.cbLauncherRunning = running
+                if res.status == 0 {
+                    self.cbLauncherUpdateState = .upToDate
+                    self.cbLauncherStatusNote = "CB Launcher updated. Accounts, friends, and settings were preserved."
+                    if wasRunning { self.openCBLauncher() }
+                } else {
+                    let msg = Self.extractCBError(res.error, fallback: "CB Launcher update failed. Your existing installation was kept.")
+                    self.cbLauncherUpdateState = .error(msg)
+                    self.cbLauncherStatusNote = msg
+                }
+            }
         }
     }
 
@@ -1137,17 +2087,45 @@ final class AppState: ObservableObject {
         return nil
     }
 
-    /// Checks whether the MW2/MW3 executable in `folder` matches a PE build
-    /// supported by IW-Pad v0.1.3 (TimeDateStamp + SizeOfImage), mirroring
+    /// Checks whether the campaign executable in `folder` matches a PE build
+    /// supported by IW-Pad v0.1.3 (TimeDateStamp + SizeOfImage, or Siliconium's
+    /// 32-bit auto-scanner for MW3 and retail 1.0 World at War), mirroring
     /// `steam_mod_iwpad_check` in `kit/tools/steam-mods.sh`. Returns `nil` when
-    /// compatible (or not applicable), or a user-facing explanation with the
-    /// exact PE build signature when IW-Pad v0.1.3 cannot hook this executable.
+    /// compatible (or not applicable), or a user-facing explanation when IW-Pad
+    /// is not needed or cannot hook this executable.
     nonisolated static func iwPadIncompatibilityMessage(for gameId: String, in folder: URL) -> String? {
-        guard gameId == "mw2" || gameId == "mw3" else { return nil }
-        let hostExe = gameId == "mw3" ? "iw5-mod.exe" : "iw4x-sp.exe"
-        if resolveEntryCaseInsensitive(hostExe, in: folder) != nil { return nil }
-        let exeName = gameId == "mw3" ? "iw5sp.exe" : "iw4sp.exe"
-        guard let exeURL = resolveEntryCaseInsensitive(exeName, in: folder),
+        guard gameId == "cod1" || gameId == "uo" || gameId == "cod2" || gameId == "waw" || gameId == "mw2" || gameId == "mw3" else { return nil }
+        if gameId == "waw" {
+            guard let exeURL = resolveEntryCaseInsensitive("CoDWaW.exe", in: folder),
+                  let fh = try? FileHandle(forReadingFrom: exeURL) else { return nil }
+            defer { try? fh.close() }
+            guard let hdr = try? fh.read(upToCount: 4096), hdr.count >= 64,
+                  hdr[0] == 0x4D, hdr[1] == 0x5A else { return nil }
+            let peOff = Int(hdr[60]) | (Int(hdr[61]) << 8) | (Int(hdr[62]) << 16) | (Int(hdr[63]) << 24)
+            guard peOff >= 0, peOff + 26 <= hdr.count,
+                  hdr[peOff] == 0x50, hdr[peOff + 1] == 0x45,
+                  hdr[peOff + 2] == 0, hdr[peOff + 3] == 0 else { return nil }
+            let magic = UInt16(hdr[peOff + 24]) | (UInt16(hdr[peOff + 25]) << 8)
+            guard magic == 0x010B else {
+                return "IW-Pad only supports 32-bit World at War executables. Siliconium will fall back to its controller mapper."
+            }
+            if let full = try? Data(contentsOf: exeURL, options: .mappedIfSafe),
+               full.range(of: Data("gpad_enabled".utf8)) != nil {
+                return "This \(exeURL.lastPathComponent) build already includes World at War's native controller support — IW-Pad is not needed. Choose None to use native gamepad support."
+            }
+            return nil
+        }
+        if gameId == "mw3", resolveEntryCaseInsensitive("iw5-mod.exe", in: folder) != nil { return nil }
+        if gameId == "mw2", resolveEntryCaseInsensitive("iw4x-sp.exe", in: folder) != nil { return nil }
+        let exeURL: URL?
+        switch gameId {
+        case "cod1": exeURL = resolveEntryCaseInsensitive("CoDSP.exe", in: folder)
+        case "uo":   exeURL = resolveEntryCaseInsensitive("CoDUOSP.exe", in: folder)
+        case "cod2": exeURL = resolveEntryCaseInsensitive("CoD2SP_s.exe", in: folder) ?? resolveEntryCaseInsensitive("CoD2SP.exe", in: folder)
+        case "mw3":  exeURL = resolveEntryCaseInsensitive("iw5sp.exe", in: folder)
+        default:     exeURL = resolveEntryCaseInsensitive("iw4sp.exe", in: folder)
+        }
+        guard let exeURL,
               let fh = try? FileHandle(forReadingFrom: exeURL) else { return nil }
         defer { try? fh.close() }
         guard let data = try? fh.read(upToCount: 4096), data.count >= 64,
@@ -1166,20 +2144,32 @@ final class AppState: ObservableObject {
         let ts = readLE32(peOff + 8)
         let sz = readLE32(peOff + 24 + 56)
         let supported: Bool
-        if gameId == "mw3" {
+        let needed: String
+        switch gameId {
+        case "cod1":
+            supported = (ts == 0x3F80EABF && sz == 0x0146289E)
+                     || (ts == 0x40443FDA && (sz == 0x01467000 || sz == 0x0146B000 || sz == 0x0146389E))
+            needed = "Call of Duty 1.1 or 1.5 (Steam, CD, or Deluxe Edition)"
+        case "uo":
+            supported = ts == 0x412653F0 && (sz == 0x0452A000 || sz == 0x04524000)
+            needed = "United Offensive 1.41 (Steam, CD, or Deluxe Edition)"
+        case "cod2":
+            supported = (ts == 0x442CA3F7 && (sz == 0x018CC000 || sz == 0x018CA000))
+                     || (ts == 0x00564544 && sz == 0x018C4A46)
+            needed = "Call of Duty 2 1.3 (Steam or patched 1.3)"
+        case "mw3":
             // Steam x64 build + any 32-bit PE32 MW3 build (auto-detected at runtime by iw-pad32-auto.dll).
             supported = (ts == 0x6A743A58 && sz == 0x044BE000) || (magic == 0x010B)
-        } else {
+            needed = "Steam 64-bit, any 32-bit build, or AlterWare iw5-mod"
+        default:
             supported = (ts == 0x6AAAA257 && sz == 0x04942000)
                      || (ts == 0x4B7215E1 && sz == 0x02150000)
                      || (ts == 0x4AF4BDCC && sz == 0x02153000)
+            needed = "Steam 64-bit, Steam 32-bit, or AlterWare iw4x-sp"
         }
         if supported { return nil }
         let hexTs = String(format: "%08x", ts)
         let hexSz = String(format: "%x", sz)
-        let needed = gameId == "mw3"
-            ? "Steam 64-bit, any 32-bit build, or AlterWare iw5-mod"
-            : "Steam 64-bit, Steam 32-bit, or AlterWare iw4x-sp"
         return "IW-Pad v0.1.3 does not support this \(exeURL.lastPathComponent) build (0x\(hexTs) / 0x\(hexSz)) — requires \(needed). Siliconium will fall back to its controller mapper."
     }
 
@@ -1300,6 +2290,16 @@ final class AppState: ObservableObject {
             resolvedExe = ownFolder(for: title).flatMap { Self.resolveOwnExecutable(title, in: $0) } ?? title.mode.exe
         }
         let exe: String
+        if title.id == "mw19" {
+            runScript("launch.sh", ["own", "mw19-play"], title: "Opening Call of Duty: Modern Warfare…", env: env,
+                      gameWindow: .init(executable: "ModernWarfare.exe", isMW19Native: true,
+                                        acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+                self?.running = nil
+                Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
+                self?.finishDirectLaunchIfNeeded()
+            }
+            return
+        }
         if title.id == "mw2r" {
             exe = "h2-mod.exe"
         } else {
@@ -1603,17 +2603,22 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
+        let stoppingGame = running
         gameWindowTask?.cancel()
         if gameWindowTask != nil { progress = nil }
         task?.terminate()
-        runScript("launch.sh", ["stop"], title: nil)
+        if stoppingGame == .iw7mod && cbLauncherRunning {
+            runScript("launch.sh", ["stop", "iw7mod"], title: nil)
+        } else {
+            runScript("launch.sh", ["stop"], title: nil)
+        }
         running = nil
     }
 
     nonisolated static var engineRunning: Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-if", #"t4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|iw7-mod\.exe|iw7_ship\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|h2-mod\.exe|mw2cr\.exe|modernwarfare\.exe([[:space:]]|$)|metalsharp-apps/iw8-mod"#]
+        p.arguments = ["-if", #"t4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|iw7-mod\.exe|iw7_ship\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|h2-mod\.exe|mw2cr\.exe|modernwarfare\.exe([[:space:]]|$)|metalsharp-apps/iw8-mod|kronoslauncher\.exe|cod25-cod\.exe|metalsharp-apps/kronos-bo7"#]
         p.standardOutput = Pipe()
         try? p.run()
         p.waitUntilExit()
@@ -2194,31 +3199,24 @@ final class AppState: ObservableObject {
     }
 
     private func fetchSteamLibraryAsync() async {
-        let (status, lib) = await Task.detached(priority: .userInitiated) {
+        let (status, lib, bo7) = await Task.detached(priority: .userInitiated) {
             var st: [String: String] = [:]
             for line in Self.capture("steam.sh", ["status"]).split(separator: "\n") {
                 let p = line.split(separator: "=", maxSplits: 1)
                 if p.count == 2 { st[String(p[0])] = String(p[1]) }
             }
             var d: [String: SteamEntry] = [:]
-            func pairs(_ field: String) -> [(name: String, state: String)] {
-                field.split(separator: ",").compactMap { part -> (name: String, state: String)? in
-                    let kv = part.split(separator: ":", maxSplits: 1).map(String.init)
-                    return kv.count == 2 ? (kv[0], kv[1]) : nil
+            for line in Self.capture("steam.sh", ["library"]).split(separator: "\n") {
+                if let (id, entry) = Self.parseSteamLibraryLine(line) {
+                    d[id] = entry
                 }
             }
-            for line in Self.capture("steam.sh", ["library"]).split(separator: "\n") {
-                let p = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-                guard p.count >= 5 else { continue }
-                var tools: [String: String] = [:]
-                if p.count >= 6 { for t in pairs(p[5]) { tools[t.name] = t.state } }
-                let owned: Bool? = p.count >= 7 ? (p[6] == "yes" ? true : (p[6] == "no" ? false : nil)) : nil
-                d[p[0]] = SteamEntry(state: p[1], folder: p[2], parts: pairs(p[3]), dlc: Int(p[4]) ?? 0, tools: tools, owned: owned)
-            }
-            return (st, d)
+            let bo7Raw = Self.capture("bo7-kronos.sh", ["status"])
+            return (st, d, Self.parseBO7StatusOutput(bo7Raw))
         }.value
         self.steamCampaign = status
         self.steamLibrary = lib
+        self.bo7Status = bo7
     }
 
     private func fetchBattleNetAsync() async {
@@ -2299,6 +3297,10 @@ final class AppState: ObservableObject {
             if steamLibrary[game]?.state == "installed" {
                 return LaunchTarget(source: .steam, gameId: game, modeId: isMP ? "mp" : "sp", fixOverride: fixOverride, stayOpen: stayOpen)
             }
+            if game == "waw", !isMP,
+               let own = OwnGameTitle.catalog.first(where: { $0.id == "waw" }), ownFolder(for: own) != nil {
+                return LaunchTarget(source: .own, gameId: "waw", modeId: "sp", fixOverride: fixOverride, stayOpen: stayOpen)
+            }
             return LaunchTarget(source: .plutonium, gameId: game, modeId: isMP ? "mp" : "zombies", lan: lan, stayOpen: stayOpen)
 
         case "mw3":
@@ -2367,6 +3369,9 @@ final class AppState: ObservableObject {
         case "bo4":
             return LaunchTarget(source: .battlenet, gameId: "bo4", modeId: "play", fixOverride: fixOverride, stayOpen: stayOpen)
 
+        case "bo7":
+            return LaunchTarget(source: .steam, gameId: "bo7", modeId: "kronos", stayOpen: stayOpen)
+
         case "mw2r":
             if let own = OwnGameTitle.catalog.first(where: { $0.id == "mw2r" }), ownFolder(for: own) != nil, fixOverride == nil {
                 return LaunchTarget(source: .own, gameId: "mw2r", modeId: "sp", stayOpen: stayOpen)
@@ -2434,6 +3439,15 @@ final class AppState: ObservableObject {
         case .steam:
             guard let title = SteamTitle.catalog.first(where: { $0.id == target.gameId }) else {
                 failDirectLaunch("Unknown Steam game \"\(target.gameId)\".", goTo: .steam)
+                return
+            }
+            if title.isBO7Kronos {
+                await fetchSteamLibraryAsync()
+                guard bo7Status.installed else {
+                    failDirectLaunch("Black Ops 7 is not downloaded yet. Download it via Kronos Depot Downloader in Steam Library first.", goTo: .steam)
+                    return
+                }
+                playBO7Kronos()
                 return
             }
             guard engineInstalled else {
@@ -2524,6 +3538,10 @@ final class AppState: ObservableObject {
             }
             if game == .horizonmw && target.modeId == "launcher" {
                 openHMWLauncher()
+                return
+            }
+            if game == .iw7mod && target.modeId == "launcher" {
+                openCBLauncher()
                 return
             }
             if target.modeId == "bots" && (game == .cod4x || game == .iw4) {
@@ -2620,7 +3638,9 @@ final class AppState: ObservableObject {
     /// redraws per log line); "==> " lines update progress, "ERROR: " lines alert.
     func runScript(_ script: String, _ args: [String], title: String?, env: [String: String] = [:],
                    stepAside: Bool = false, noteHint: String? = nil,
-                   gameWindow: GameWindowTarget? = nil, done: (() -> Void)? = nil) {
+                   gameWindow: GameWindowTarget? = nil,
+                   trackSteamKey: String? = nil,
+                   done: (() -> Void)? = nil) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
         p.arguments = [Paths.kit.appendingPathComponent(script).path] + args
@@ -2691,6 +3711,7 @@ final class AppState: ObservableObject {
                 showSetupNote(hint: noteHint)
             }
             try p.run()
+            if let trackSteamKey { steamDownloadProcesses[trackSteamKey] = p }
             if title == nil || script == "launch.sh" || gameWindow != nil { task = p }
             if let gameWindow { watchForGameWindow(gameWindow, launch: p) }
         } catch {

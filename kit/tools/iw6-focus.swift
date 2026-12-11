@@ -214,7 +214,7 @@ let updateVisibility: @MainActor @Sendable () -> Void = {
 // 5 minutes after its window was found), whichever app is in front then: the
 // player started it from Siliconium (owner, 2026-11-24: "No pasaba en la
 // 1.0.0"). Until then a player who went to another app while the game loaded
-// got it left behind ("game left behind another app"): Black Ops' exclusive
+// got it left behind: Black Ops' exclusive
 // fullscreen draws nothing while it is not the active app, so the intro and
 // menu stayed black until a click (1.0.0's captured display had kept the game
 // above everything). The names only say, in the log, where it came from.

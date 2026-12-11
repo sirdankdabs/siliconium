@@ -173,14 +173,47 @@ iw8mod)
   pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
   pkill -TERM -f 'iw8-fex-engine/MetalSharp-Wine\.app' 2>/dev/null || true
   step "Removing the IW8-Mod setup"
-  forget IW8MOD_DIR IW8MOD_FEX IW8MOD_RETINA_SCALE IW8MOD_PERF_TUNE IW8MOD_BORDERLESS IW8MOD_HIDE_CONSOLE IW8MOD_VRAM_BUDGET IW8MOD_RENDER_PERCENT IW8MOD_NOP_FIX IW8MOD_D3DMETAL IW8MOD_AVX IW8MOD_DISPLAY_MODE
+  forget IW8MOD_DIR IW8MOD_GPTK4 IW8MOD_BINK_FIX IW8MOD_D3DM_FAST_IR IW8MOD_HUD IW8MOD_FEX IW8MOD_RETINA_SCALE IW8MOD_PERF_TUNE IW8MOD_BORDERLESS IW8MOD_HIDE_CONSOLE IW8MOD_VRAM_BUDGET IW8MOD_RENDER_PERCENT IW8MOD_NOP_FIX IW8MOD_D3DMETAL IW8MOD_AVX IW8MOD_DISPLAY_MODE
   trash "$home/prefix-iw8"
   trash "$home/cache/iw8-engine"
+  trash "$home/cache/iw8-gptk4-engine"
+  trash "$home/cache/iw8-gptk4"
+  trash "$home/logs/iw8-gptk4"
   trash "$home/prefix-iw8-fex"
   trash "$home/prefix-iw8-fex.linuxhost-home"
   trash "$home/cache/iw8-fex-engine"
   trash "$home/logs/iw8-linuxhost"
   step "IW8-Mod can be set up again"
+  ;;
+bo7)
+  [ ! -d "$home/prefix-bo7-native" ] ||
+    WINEPREFIX="$home/prefix-bo7-native" "$home/engine/bin/wineserver" -k 2>/dev/null
+  pkill -TERM -f 'metalsharp-apps/Kronos-BO7' 2>/dev/null || true
+  pkill -TERM -f 'bo7-kronos-wine' 2>/dev/null || true
+  pkill -TERM -f 'KronosLauncher\.exe' 2>/dev/null || true
+  pkill -TERM -f 'cod25-cod\.exe' 2>/dev/null || true
+  step "Removing the Black Ops 7 runtime setup"
+  forget BO7_DIR BO7_GRAPHICS BO7_ENGINE BO7_FRAMEGEN BO7_FG_QUALITY BO7_RES BO7_HUD BO7_USE_LAUNCHER BO7_RETINA_SCALE BO7_METALFX BO7_FEX_DISKCACHE BO7_WINEHAGS BO7_HIDMOUSE
+  trash "$home/prefix-bo7-native"
+  trash "$home/cache/bo7-native-engine"
+  trash "$home/cache/bo7-native"
+  trash "$home/prefix-bo7-fex"
+  trash "$home/prefix-bo7-fex.linuxhost-home"
+  trash "$home/cache/bo7-kronos-wine"
+  trash "$home/logs/bo7-kronos"
+  step "Black Ops 7 runtime can be set up again (game files were kept)"
+  ;;
+mw19)
+  [ ! -d "$home/prefix-mw19-native" ] ||
+    WINEPREFIX="$home/prefix-mw19-native" "$home/engine/bin/wineserver" -k 2>/dev/null
+  pkill -TERM -f 'C:\\mw2019\\ModernWarfare\.exe' 2>/dev/null || true
+  step "Removing the Modern Warfare (2019) runtime setup"
+  forget MW19_METALFX MW19_BINK_FIX MW19_D3DM_FAST_IR MW19_PERF_TUNE MW19_HUD MW19_RES MW19_WORKERS MW19_VRAM_SCALE MW19_MAX_FPS MW19_D3DM_MTL4
+  trash "$home/prefix-mw19-native"
+  trash "$home/cache/mw19-native-engine"
+  trash "$home/cache/mw19-native"
+  trash "$home/logs/mw19"
+  step "Modern Warfare (2019) runtime can be set up again (game files were kept)"
   ;;
 iw6)
   [ ! -d "$home/prefix-iw6" ] ||
@@ -227,6 +260,6 @@ bo3)
   step "BO3 Mac Client removed"
   ;;
 *)
-  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw7mod | horizonmw | iw8mod | iw6 | bo2s | bo2c | boiii | all | bo3"
+  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw7mod | horizonmw | iw8mod | bo7 | mw19 | iw6 | bo2s | bo2c | boiii | all | bo3"
   ;;
 esac

@@ -170,7 +170,7 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
         s_argv+=(+set com_recommendedSet 1)
         if [ "${SKIP_INTRO:-1}" != 0 ]; then s_argv+=(+set com_introPlayed 1); else s_argv+=(+set com_introPlayed 0); fi
         if [ -n "$hz" ]; then
-          if [ "${m_mod:-none}" = cod1plus ]; then
+          if [ "${m_mod:-none}" = cod1plus ] || { [ "${m_mod:-none}" = cod1plus_iwpad ] && [ "${s_part:-}" = mp ]; }; then
             # COD1Plus runs its own locked QPC frame limiter reading com_maxfps
             # and competitive 1.6X/PB rulesets require 43..250 (never 0).
             # If the player explicitly chose "No cap" (MAXFPS=0), raise to 250.
@@ -216,7 +216,33 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
         fi
       fi
       case "$s_exe" in iw4sp.exe|iw4mp.exe|iw5sp.exe|iw5mp.exe)
-        if [ "${SKIP_INTRO:-1}" != 0 ]; then s_argv+=(+set intro 0); else s_argv+=(+set intro 1); fi ;; esac ;;
+        if [ "${SKIP_INTRO:-1}" != 0 ]; then s_argv+=(+set intro 0); else s_argv+=(+set intro 1); fi ;; esac
+      # Standalone World at War ("Your Own Game Files"): apply verified Apple
+      # Silicon mtld3d/mouse/quality defaults on the command line too so even
+      # the very first launch (before an AppData profile exists) gets smooth
+      # frame pacing, raw-like mouse input, and crisp textures.
+      if [ "${s_client:-}" = own ] && [ "$s_id" = waw ]; then
+        s_argv+=(+set r_aspectRatio auto +set m_filter 0 +set cl_mouseAccel 0)
+        if [ "${WAW_PERF_TUNE:-1}" != 0 ]; then
+          s_argv+=(+set snd_losOcclusion 0)
+        fi
+        if [ "${mtld3d_active:-0}" = 1 ]; then
+          s_argv+=(+set r_multiGpu 1)
+          [ "${maxfps:-0}" != 0 ] && s_argv+=(+set r_vsync 0)
+        elif [ "${maxfps:-0}" != 0 ]; then
+          s_argv+=(+set r_vsync 0)
+        fi
+        if [ "$first" = 1 ]; then
+          local waw_aa=4
+          if [ "${SIL_RAM_GB:-16}" -le 8 ]; then waw_aa=0
+          elif [ "${w:-0}" -ge 2000 ]; then waw_aa=2; fi
+          s_argv+=(+set r_picmip_manual 0 +set r_texFilterAnisoMax 16 +set r_aaSamples "$waw_aa")
+          if [ "${WAW_PERF_TUNE:-1}" != 0 ]; then
+            s_argv+=(+set sm_maxLights 1 +set r_blur_allowed 0 +set r_distortion 0 +set r_motionblur_enable 0
+                     +set r_zFeather 0 +set r_gfxopt_water_simulation 0 +set r_gfxopt_dynamic_foliage 0)
+          fi
+        fi
+      fi ;;
     t6) s_argv+=(+set com_recommendedSet 1 +set com_introPlayed 1) ;;
     iw6)
       # As for Ghosts' campaign (launch.sh, IW6_TUNE): borderless at the
@@ -281,10 +307,22 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
       fi
       [ "${MW2R_AUTO_UPDATE:-0}" != 1 ] && s_argv+=(+set cg_auto_update 0) ;;
   esac
-  # The games' own controller support (World at War, Black Ops): on, with
-  # console aim as Siliconium sets it for Plutonium (CONSOLE_AIM=0: off)
-  case "$s_exe" in
-    CoDWaW.exe|CoDWaWmp.exe|BlackOps.exe|BlackOpsMP.exe)
+  # The games' own controller support (World at War 1.2+/1.7, Black Ops): on,
+  # with console aim as Siliconium sets it for Plutonium (CONSOLE_AIM=0: off).
+  # Standalone retail 1.0 World at War has no gpad_enabled (waw_has_gpad=0) and
+  # uses Siliconium's controller mapper instead.
+  case "$s_id:$s_exe" in
+    waw:*|*:CoDWaW.exe|*:CoDWaWmp.exe)
+      if [ "${waw_has_gpad:-1}" = 1 ]; then
+        s_argv+=(+set gpad_enabled 1 +set gpad_stick_deadzone_min "${STICK_DEADZONE:-0.08}")
+        if [ "${CONSOLE_AIM:-1}" != 0 ]; then
+          s_argv+=(+set aim_accel_turnrate_enabled 1 +set aim_accel_turnrate_lerp 1200 +set aim_input_graph_enabled 1
+                   +set aim_input_graph_index 3 +set aim_scale_view_axis 1 +set aim_turnrate_yaw 260 +set aim_turnrate_pitch 90
+                   +set aim_turnrate_yaw_ads 90 +set aim_turnrate_pitch_ads 55 +set aim_autoaim_enabled 1
+                   +set aim_lockon_enabled 1 +set aim_slowdown_enabled 1)
+        fi
+      fi ;;
+    *:BlackOps.exe|*:BlackOpsMP.exe)
       s_argv+=(+set gpad_enabled 1 +set gpad_stick_deadzone_min "${STICK_DEADZONE:-0.08}")
       if [ "${CONSOLE_AIM:-1}" != 0 ]; then
         s_argv+=(+set aim_accel_turnrate_enabled 1 +set aim_accel_turnrate_lerp 1200 +set aim_input_graph_enabled 1
@@ -300,9 +338,9 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
   # afterwards the player's choice stays. The multiplayer (CoDWaWmp.exe) has
   # the same default and the same layouts (main/iw_00.iwd) and keeps its
   # bindings in the same profile's config_mp.cfg
-  if [ "$s_exe" = CoDWaW.exe ] || [ "$s_exe" = CoDWaWmp.exe ]; then
+  if { [ "$s_id" = waw ] || [ "$s_exe" = CoDWaW.exe ] || [ "$s_exe" = CoDWaWmp.exe ]; } && [ "${waw_has_gpad:-1}" = 1 ]; then
     local wp p wc=config.cfg
-    [ "$s_exe" = CoDWaWmp.exe ] && wc=config_mp.cfg
+    [ "$s_part" = mp ] || [ "$s_exe" = CoDWaWmp.exe ] && wc=config_mp.cfg
     wp=$(ls -d "$WINEPREFIX"/drive_c/users/*/AppData/Local/Activision/CoDWaW/players/profiles 2>/dev/null | head -1)
     p=$(tr -d '\r\n' 2>/dev/null < "$wp/active.txt")
     if ! grep -q '^bind BUTTON_' "$wp/$p/$wc" 2>/dev/null; then
@@ -761,6 +799,40 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       iw_pairs+=(r_multiGpu=1)
       if [ "${WAW_WARM:-1}" != 0 ]; then iw_pairs+=(r_shaderWarming=1); else iw_pairs+=(r_shaderWarming=0); fi
     fi
+    # Standalone World at War ("Your Own Game Files"): match Plutonium T4's
+    # verified Apple Silicon first-start quality defaults, mouse precision,
+    # aspect ratio, VSync off when frame-capped, 4x MSAA cap, and Campaign
+    # CPU/draw-call tuning (WAW_PERF_TUNE=0 leaves all graphics/audio options untouched).
+    if [ "${s_client:-}" = own ] && [ "$s_id" = waw ]; then
+      local waw_aa=4
+      if [ "${SIL_RAM_GB:-16}" -le 8 ]; then waw_aa=0
+      elif [ "${w:-0}" -ge 2000 ]; then waw_aa=2; fi
+      if [ ! -f "$marks/.defaults-waw-$(basename "$f")" ]; then
+        iw_pairs+=(r_picmip_manual=0 r_texFilterAnisoMax=16 "r_aaSamples=$waw_aa" r_aspectRatio=auto)
+        : > "$marks/.defaults-waw-$(basename "$f")"
+      fi
+      if [ "${WAW_PERF_TUNE:-1}" != 0 ] && [ ! -f "$marks/.perf-waw-v1-$(basename "$f")" ]; then
+        # Cut WaW Campaign's ~1700-2100 draw calls / 19-22 render passes per frame
+        # (sm_maxLights=4 + full-res MSAA post-processing blits + Pacific water/foliage sim)
+        # while preserving real sun/primary shadows and crisp textures; user can still
+        # override any option in-game afterwards.
+        iw_pairs+=(sm_maxLights=1 r_blur_allowed=0 r_distortion=0 r_motionblur_enable=0
+                   r_zFeather=0 r_gfxopt_water_simulation=0 r_gfxopt_dynamic_foliage=0
+                   "r_aaSamples=$waw_aa")
+        : > "$marks/.perf-waw-v1-$(basename "$f")"
+      fi
+      if [ "${WAW_PERF_TUNE:-1}" != 0 ]; then
+        # Stop WaW's audio LOS occlusion thread from burning ~41% of a P-core on
+        # continuous BSP raycasts while keeping full 3D stereo/spatial audio.
+        iw_pairs+=(snd_losOcclusion=0)
+      fi
+      iw_pairs+=(m_filter=0 cl_mouseAccel=0)
+      [ "${STEAM_SCREEN:-1}" != 0 ] && iw_pairs+=(r_aspectRatio=auto)
+      [ "${maxfps:-0}" != 0 ] && [ "${WAW_VSYNC:-0}" != 1 ] && iw_pairs+=(r_vsync=0)
+      if grep -Eq '^seta r_aaSamples "(8|16|32)"' "$f" 2>/dev/null; then
+        iw_pairs+=(r_aaSamples=4)
+      fi
+    fi
     # CoD4, MW2 and MW3: preload map shaders on the loading screen under mtld3d
     # (IW_PRELOAD=0 disables) so first-visit map entry avoids shader-compile hitches.
     # Also disable CPU/GPU sync stalls on CoD4/MW2 under mtld3d (eliminates the
@@ -842,7 +914,7 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
     # One-time GPU VBO tuning for WineMetalGL (all 100% legal under COD1Plus
     # competitive rulesets; cod1x_static_flatlight 0 keeps Cached[0xd] GPU VBOs).
     q3_pairs+=(r_vbo_interleave=1 r_vbo_stream_draw=1 r_vbo_smc_static_draw=1 r_lodbias=0 cod1x_static_flatlight=0)
-    if [ "${m_mod:-none}" = cod1plus ]; then
+    if [ "${m_mod:-none}" = cod1plus ] || { [ "${m_mod:-none}" = cod1plus_iwpad ] && [ "${s_part:-}" = mp ]; }; then
       q3_pairs+=(rate=25000 cl_maxpackets=125 snaps=40)
     fi
     : > "$wm"
@@ -867,7 +939,7 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
   esac
   if [ -n "$hz" ]; then
     q3_pairs+=("r_displayRefresh=$hz")
-    if [ "${m_mod:-none}" = cod1plus ]; then
+    if [ "${m_mod:-none}" = cod1plus ] || { [ "${m_mod:-none}" = cod1plus_iwpad ] && [ "${s_part:-}" = mp ]; }; then
       local c1p_cap=${maxfps:-$hz}
       if [ "${MAXFPS:-}" = 0 ]; then c1p_cap=250
       elif [ "${c1p_cap:-0}" -le 0 ] 2>/dev/null; then c1p_cap=$hz; fi
@@ -891,7 +963,7 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
 # The game's frame cap: the refresh rate, or none for Black Ops and World at
 # War, as with Plutonium (their cap stopped at 120; DXVK caps them instead)
 steam_maxfps() {   # <hz>
-  case "$s_exe" in BlackOps*|CoDWaW*) echo 0 ;; *) echo "$1" ;; esac
+  case "$s_id:$s_exe" in bo1:*|waw:*|*:BlackOps*|*:CoDWaW*) echo 0 ;; *) echo "$1" ;; esac
 }
 steam_cfg_batch() {   # <cfg> key=value ...: single-pass awk replacement
   local f=$1 tmp

@@ -1,0 +1,915 @@
+--- a/src/iw-pad.cpp
++++ b/src/iw-pad.cpp
+@@ -57,6 +57,18 @@
+ uintptr_t iwpad_draw_text_resume;
+ void stub_uo_keys_refilled();
+ void iwpad_hint_keys_refilled();
++// World at War (T4 SP x86) usercall adapters:
++//   CL_MouseMove(eax = client, [esp+4] = usercmd*), Cbuf_AddText(ecx = client, eax = text),
++//   Key_KeynumToString(eax = key, edi = translate),
++//   Dvar_RegisterBool(edi = name, al = val, flags, desc),
++//   Dvar_RegisterFloat(edi = name, xmm0 = val, min, max, flags, desc).
++void iwpad_mouse_move_waw(int client, uint8_t* cmd);
++void stub_mouse_move_waw();
++void call_mouse_move_waw(uintptr_t fn, int client, uint8_t* cmd);
++void call_cbuf_waw(uintptr_t fn, int client, const char* text);
++const char* call_keynum_to_string_waw(uintptr_t fn, int key, int translate);
++uint8_t* call_dvar_bool_waw(uintptr_t fn, const char* name, bool val, unsigned flags, const char* desc);
++uint8_t* call_dvar_float_waw(uintptr_t fn, const char* name, float val, float min, float max, unsigned flags, const char* desc);
+ }
+ asm(R"(
+ .text
+@@ -220,6 +232,53 @@
+ .globl _stub_uo_keys_refilled
+ .globl _stub_mouse_move_q3, _call_key_event_q3, _call_key_event_uo, _call_item_set_focus_uo, _call_cbuf_q3, _call_sight_trace_q3, _call_sight_trace_uo
+ .globl _stub_mouse_move_mw3, _stub_key_get_command_assignment_mw3, _call_mouse_move_mw3, _call_key_get_command_assignment_mw3
++_stub_mouse_move_waw:                 # eax = client, 4(esp) = cmd
++  pushl 4(%esp)
++  pushl %eax
++  call _iwpad_mouse_move_waw
++  addl $8, %esp
++  ret
++_call_mouse_move_waw:                 # (fn, client, cmd)
++  movl 8(%esp), %eax
++  pushl 12(%esp)
++  call *8(%esp)
++  addl $4, %esp
++  ret
++_call_cbuf_waw:                       # (fn, client, text)
++  movl 8(%esp), %ecx
++  movl 12(%esp), %eax
++  call *4(%esp)
++  ret
++_call_keynum_to_string_waw:           # (fn, key, translate)
++  pushl %edi
++  movl 12(%esp), %eax
++  movl 16(%esp), %edi
++  call *8(%esp)
++  popl %edi
++  ret
++_call_dvar_bool_waw:                  # (fn, name, val, flags, desc)
++  pushl %edi
++  movl 12(%esp), %edi
++  movzbl 16(%esp), %eax
++  pushl 24(%esp)
++  pushl 24(%esp)
++  call *16(%esp)
++  addl $8, %esp
++  popl %edi
++  ret
++_call_dvar_float_waw:                 # (fn, name, val, min, max, flags, desc)
++  pushl %edi
++  movl 12(%esp), %edi
++  movss 16(%esp), %xmm0
++  pushl 32(%esp)
++  pushl 32(%esp)
++  pushl 32(%esp)
++  pushl 32(%esp)
++  call *24(%esp)
++  addl $16, %esp
++  popl %edi
++  ret
++.globl _stub_mouse_move_waw, _call_mouse_move_waw, _call_cbuf_waw, _call_keynum_to_string_waw, _call_dvar_bool_waw, _call_dvar_float_waw
+ )");
+ #endif
+ 
+@@ -324,6 +383,12 @@
+   uintptr_t cvarGet = 0, cvarSet = 0;              // Q3 string cvars (CoD1/UO): Cvar_Get(name, str, flags), Cvar_Set(name, str, force);
+                                                    // value float at dvarValue (+0x1c), integer at +0x20
+   int keyNameCount = 96;                           // key name table entries incl. the NULL end (localized table follows)
++  bool waw = false;                                // World at War (T4 SP x86) usercall & AimAssistGlobals layout
++  uintptr_t wawPs = 0;                             // playerState_t (velocity +0x2c, weapFlags +0xcc, weaponState +0x108)
++  uintptr_t wawTimeBase = 0;                       // sys_timeBase for Sys_Milliseconds = timeGetTime() - *wawTimeBase
++  uintptr_t wawFreezeState = 0;                    // cl.snap.ps.weaponState (skip look when == 0x1a)
++  uintptr_t wawBgWeaponDefs = 0;                   // bg_weaponDefs[] table
++  uintptr_t wawGetVmWeapon = 0;                    // BG_GetViewmodelWeaponIndex(ps, localClientNum)
+ };
+ 
+ // Quake 3 family aim data (all x86, all static addresses)
+@@ -656,7 +721,10 @@
+ 
+ // --- dvars (dvar_t current value at g->dvarValue)
+ uint8_t* own_aim_dvars[AIM_DVAR_COUNT];
+-uint8_t* aim_dvar(AimDvar d) { return g->aimDvarSlots ? *at<uint8_t**>(g->aimDvarSlots[d]) : own_aim_dvars[d]; }
++uint8_t* aim_dvar(AimDvar d) {
++  if (g->aimDvarSlots) return g->aimDvarSlots[d] ? *at<uint8_t**>(g->aimDvarSlots[d]) : nullptr;
++  return own_aim_dvars[d];
++}
+ float dvf(AimDvar d, float def) { auto p = aim_dvar(d); return p ? *reinterpret_cast<float*>(p + g->dvarValue) : def; }
+ // Q3 cvars (g->cvarGet) keep the value as a float plus an int at +0x20. dvars keep bools as a byte
+ int dv_int(uint8_t* p) { return g->cvarGet ? *reinterpret_cast<int*>(p + 0x20) : *reinterpret_cast<int*>(p + g->dvarValue); }
+@@ -675,10 +743,16 @@
+ }
+ uint8_t* reg_bool(const char* name, bool v, unsigned flags, const char* desc) {
+   if (g->cvarGet) return at<Cvar_Get_t>(g->cvarGet)(name, v ? "1" : "0", flags);
++#ifndef _WIN64
++  if (g->waw) return call_dvar_bool_waw(g->dvarBool + slide, name, v, flags, desc);
++#endif
+   return at<Dvar_RegisterBool_t>(g->dvarBool)(name, v, flags, desc);
+ }
+ uint8_t* reg_float(const char* name, float v, float min, float max, unsigned flags, const char* desc) {
+   if (g->cvarGet) { char s[32]; snprintf(s, sizeof s, "%g", v); return at<Cvar_Get_t>(g->cvarGet)(name, s, flags); }
++#ifndef _WIN64
++  if (g->waw) return call_dvar_float_waw(g->dvarFloat + slide, name, v, min, max, flags, desc);
++#endif
+   return at<Dvar_RegisterFloat_t>(g->dvarFloat)(name, v, min, max, flags, desc);
+ }
+ 
+@@ -864,7 +938,12 @@
+ 
+ struct BtnState { int sentKey; int nextRepeat; } btn[BTN_COUNT];
+ 
+-int now_ms() { return at<Sys_Milliseconds_t>(g->sysMilliseconds)(); }
++int now_ms() {
++#ifndef _WIN64
++  if (g->waw && g->wawTimeBase) return int(timeGetTime() - *at<uint32_t*>(g->wawTimeBase));
++#endif
++  return at<Sys_Milliseconds_t>(g->sysMilliseconds)();
++}
+ 
+ #ifndef _WIN64
+ // UO's Item_SetFocus only focuses a text item while the mouse cursor is inside it, and the menus' own up/down
+@@ -1009,6 +1088,7 @@
+ void cbuf(const char* text) {
+ #ifndef _WIN64
+   if (g->q3) return call_cbuf_q3(g->cbuf + slide, text);
++  if (g->waw) return call_cbuf_waw(g->cbuf + slide, 0, text);
+ #endif
+   at<Cbuf_AddText_t>(g->cbuf)(0, text);
+ }
+@@ -1197,6 +1277,9 @@
+   for (int i = 0; i < int(std::size(kDefaultBinds)); i++) {
+     snprintf(cmd, sizeof cmd, "bind %s \"%s\"\n", kPadKeyName[i], g->q3 ? g->q3->binds[i] : kDefaultBinds[i]);
+     cbuf(cmd);
++  }
++  if (g->waw) {
++    cbuf("bind2 BUTTON_RTRIG \"+gas\"\nbind2 BUTTON_LTRIG \"+reverse\"\nbind2 BUTTON_B \"+handbrake\"\n");
+   }
+   logmsg("default controller binds applied");
+ }
+@@ -1261,6 +1344,9 @@
+ 
+ uint8_t* weapon_def(int weapon) {
+   if (g->q3) return weapon > 0 && g->q3->weaponDefs ? at<uint8_t**>(g->q3->weaponDefs)[weapon] : nullptr;
++#ifndef _WIN64
++  if (g->waw) return weapon > 0 && weapon < 128 && g->wawBgWeaponDefs ? at<uint8_t**>(g->wawBgWeaponDefs)[weapon] : nullptr;
++#endif
+   return at<BG_GetWeaponDef_t>(g->getWeaponDef)(weapon);
+ }
+ 
+@@ -1268,7 +1354,8 @@
+ // slowdownAimRange, slowdownAimRangeAds), console leftovers no PC code reads.
+ float assist_range(const Aim& aa) {
+   float scale = dvf(RANGE_SCALE, 1.0f);
+-  if (!g->getWeaponDef && (!g->q3 || !g->q3->weaponDefs)) return ownf(gpad_aim_range, 3200.0f) * scale;  // UO: defs unmapped
++  if (!g->getWeaponDef && (!g->q3 || !g->q3->weaponDefs) && (!g->waw || !g->wawBgWeaponDefs))
++    return ownf(gpad_aim_range, 3200.0f) * scale;  // UO: defs unmapped
+   auto wd = weapon_def(aa.weapon());
+   if (!wd) return 0;
+   auto r = reinterpret_cast<float*>(wd + g->wdAutoAimRange);
+@@ -1276,7 +1363,7 @@
+ }
+ float auto_aim_range(const Aim& aa) {
+   float scale = dvf(AUTO_RANGE_SCALE, 1.0f);
+-  if (!g->getWeaponDef && !g->q3) return ownf(gpad_autoaim_range, 1200.0f) * scale;
++  if (!g->getWeaponDef && !g->q3 && (!g->waw || !g->wawBgWeaponDefs)) return ownf(gpad_autoaim_range, 1200.0f) * scale;
+   auto wd = weapon_def(aa.weapon());
+   float r = wd ? *reinterpret_cast<float*>(wd + g->wdAutoAimRange) : 0;
+   if (g->q3 && !g->q3->weaponDefs) return ownf(gpad_aim_range, 3200.0f) * scale;  // UO: defs unmapped, fights at 1300+
+@@ -1685,8 +1772,15 @@
+   if (strcmp(names[0], "TAB") || strcmp(localized[0], "KEY_TAB")) { logmsg("key name table not found, pad keys unnamed"); return; }
+   rename_aux(names, false);
+   rename_aux(localized, true);
+-  if (g->keynumToString)
+-    logmsg("pad key names: %s", at<Key_KeynumToString_t>(g->keynumToString)(kPadKey[LT], 0));  // expect BUTTON_LTRIG
++  if (g->keynumToString) {
++#ifndef _WIN64
++    const char* kn = g->waw ? call_keynum_to_string_waw(g->keynumToString + slide, kPadKey[LT], 0)
++                            : at<Key_KeynumToString_t>(g->keynumToString)(kPadKey[LT], 0);
++#else
++    const char* kn = at<Key_KeynumToString_t>(g->keynumToString)(kPadKey[LT], 0);
++#endif
++    logmsg("pad key names: %s", kn);  // expect BUTTON_LTRIG
++  }
+ }
+ 
+ // Hints ("Press [{+usereload}]") show the first two keys bound to a command, in key order, so
+@@ -1735,7 +1829,19 @@
+ #else
+   return (g->mw3Regs ? call_key_get_command_assignment_mw3 : call_key_get_command_assignment)(g->hintFunc + slide, client, cmd, keys);
+ #endif
++}
++
++#ifndef _WIN64
++// World at War (T4 SP): Key_GetCommandAssignment(int client, const char* cmd, int* keys, int bindNum) is cdecl
++using Key_GetCommandAssignmentWaw_t = int (*)(int client, const char* cmd, int* keys, int bindNum);
++int hk_Key_GetCommandAssignment_waw(int client, const char* cmd, int* keys, int bindNum) {
++  if (bindNum == 0) {
++    int pk[2] = {-1, -1};
++    if (int n = hint_pad_keys(cmd, pk)) { keys[0] = pk[0]; keys[1] = pk[1]; return n; }
++  }
++  return at<Key_GetCommandAssignmentWaw_t>(g->hintFunc)(client, cmd, keys, bindNum);
+ }
++#endif
+ 
+ // MW3: the key search is inlined into CL_GetKeyBinding(client, cmd, char out[2][0x80]), so replace it whole.
+ using CL_GetKeyBinding_t = int (*)(int client, const char* cmd, char* out);
+@@ -2370,8 +2476,82 @@
+ #endif
+   static uint8_t dummyAa[0xF00]{};
+   apply_look(Aim{g->aaGlob ? at<uint8_t*>(g->aaGlob) : dummyAa}, *reinterpret_cast<int*>(cmd + 4), frametime, pitch, yaw);
++}
++
++#ifndef _WIN64
++// World at War (T4 SP x86) AimAssistGlobals adapter: reads WaW's live T4 AimAssistGlobals and playerState_t
++// (strictly read-only on WaW's structs) into an Aim buffer matching IW-Pad's MW2 layout (aaShift = 0).
++Aim waw_aim() {
++  alignas(16) static uint8_t buf[0xE80];
++  static bool initState = false;
++  float pitchDelta = initState ? field<float>(buf, 0x12c) : 0.0f;
++  float yawDelta = initState ? field<float>(buf, 0x130) : 0.0f;
++  int lockOnTarget = initState ? field<int>(buf, 0xE70) : AIM_TARGET_INVALID;
++  initState = true;
++  memset(buf, 0, sizeof buf);
++  field<float>(buf, 0x12c) = pitchDelta;
++  field<float>(buf, 0x130) = yawDelta;
++  field<int>(buf, 0xE70) = lockOnTarget;
++
++  if (!g->aaGlob || !g->wawPs) return Aim{buf};
++  auto aa = at<uint8_t*>(g->aaGlob);
++  auto ps = at<uint8_t*>(g->wawPs);
++  if (!aa[0]) return Aim{buf};  // AimAssistGlobals.initialized
++
++  memcpy(buf + 0x00, ps + 0x2c, 12);                  // velocity[3]
++  field<int>(buf, 0x18) = field<int>(ps, 0xcc);       // weapFlags
++  field<int>(buf, 0x1c) = field<int>(ps, 0x108);      // weaponState
++  using GetVmWeap_t = int (*)(uint8_t* ps, int localClientNum);
++  int weap = g->wawGetVmWeapon ? at<GetVmWeap_t>(g->wawGetVmWeapon)(ps, 0) : field<int>(ps, 0x104);
++  field<int>(buf, 0x24) = weap;                       // weapon
++  field<uint8_t>(buf, 0x28) = (weap > 0) ? 1 : 0;     // hasAmmo
++  field<uint8_t>(buf, 0xb0) = 1;                      // initialized
++
++  field<float>(buf, 0xb8) = field<float>(aa, 0x04);   // slowW
++  field<float>(buf, 0xbc) = field<float>(aa, 0x08);   // slowH
++  field<float>(buf, 0xc0) = field<float>(aa, 0x0c);   // autoW
++  field<float>(buf, 0xc4) = field<float>(aa, 0x10);   // autoH
++  field<float>(buf, 0xd0) = field<float>(aa, 0x1c);   // lockW
++  field<float>(buf, 0xd4) = field<float>(aa, 0x20);   // lockH
++  memcpy(buf + 0xe4, aa + 0x24, 12);                  // viewOrigin[3]
++  memcpy(buf + 0xf0, aa + 0x30, 12);                  // viewAngles[3]
++  memcpy(buf + 0xfc, aa + 0x3c, 36);                  // viewAxis[3][3]
++  field<float>(buf, 0x120) = field<float>(aa, 0x60);  // fovTurnRateScale
++  field<float>(buf, 0x124) = field<float>(aa, 0x64);  // fovScaleInv
++  field<float>(buf, 0x128) = field<float>(aa, 0x68);  // adsLerp
++
++  int count = field<int>(aa, 0xdfc);
++  if (count < 0) count = 0;
++  if (count > 64) count = 64;
++  field<int>(buf, 0xe3c) = count;
++  if (count > 0) memcpy(buf + 0x13c, aa + 0xfc, size_t(count) * sizeof(AimScreenTarget));
++
++  field<int>(buf, 0xE58) = aa[0xe24] ? 2 : 0;         // autoMeleeActive -> autoMeleeState == 2
++  return Aim{buf};
+ }
+ 
++void hk_CL_MouseMove_waw(int client, uint8_t* cmd) {
++  call_mouse_move_waw(g->mouseMove + slide, client, cmd);
++  if (client != 0 || !pad.connected || !ownb(gpad_enabled, true) ||
++      (*at<int*>(g->keyCatchers) & (g->keyCatchUi | KEYCATCH_CONSOLE)))
++    return;
++
++  auto clamp_move = [](int v) { return v > 127 ? 127 : v < -127 ? -127 : v; };
++  auto fwd = reinterpret_cast<int8_t*>(cmd + g->cmdForward), right = fwd + 1;
++  *fwd = int8_t(clamp_move(*fwd + int(std::lround(pad.ly * 127))));
++  *right = int8_t(clamp_move(*right + int(std::lround(pad.lx * 127))));
++
++  int fm = *at<int*>(g->frameMsec);
++  if (fm <= 0 || (*at<unsigned*>(g->snapFlags) & g->noLookMask)) return;
++  if (g->wawFreezeState && *at<int*>(g->wawFreezeState) == 0x1a) return;
++  float frametime = fm * 0.001f;
++  if (frametime > 0.1f) frametime = 0.1f;
++  float& pitch = *at<float*>(g->viewPitch);
++  float& yaw = *at<float*>(g->viewYaw);
++  apply_look(waw_aim(), *reinterpret_cast<int*>(cmd + 4), frametime, pitch, yaw);
++}
++#endif
++
+ // While a Predator is steered, CL_CreateCmd calls the remote control move instead of CL_MouseMove. It reads only the
+ // mouse into usercmd.remoteControlAngles (pitch, yaw: -127..127, mouse right/up is negative), at cmdForward + 0x22 in
+ // every build. Either stick steers. The player can't walk meanwhile.
+@@ -3623,6 +3803,576 @@
+          unsigned(out.hintFunc), hintCount, unsigned(out.useHoldTime), unsigned(out.uiContext), unsigned(out.findAsset),
+          int(out.textIcons), unsigned(out.iconLookupCall), unsigned(out.iconLookup), unsigned(out.textWidth[0]), unsigned(out.readChar),
+          unsigned(out.safeArea[0]), unsigned(out.safeArea[1]), unsigned(out.slotAlpha), unsigned(out.drawText));
++  return true;
++}
++
++// Runtime AOB / string-xref resolver for standalone 32-bit World at War SP (CoDWaW.exe) retail builds without
++// native XInput (e.g. retail 1.0/1.1 lacking gpad_enabled). Aborts cleanly without patching a single byte if any
++// core symbol fails or if the executable already ships native gpad_enabled (1.2+/1.7).
++Game gAutoWaw;
++uintptr_t gWawAimDvarSlots[AIM_DVAR_COUNT];
++
++bool resolve_waw_x86(uint8_t* exe, IMAGE_NT_HEADERS* nt, Game& out) {
++  if (!nt || nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
++    return false;
++  const uintptr_t imgBase = uintptr_t(exe);
++  const uintptr_t imgEnd = imgBase + nt->OptionalHeader.SizeOfImage;
++  const uintptr_t imgSlide = imgBase - kBase;
++  auto to_game = [&](uintptr_t live) -> uintptr_t { return live ? live - imgSlide : 0; };
++  auto in_image = [&](uintptr_t va) -> bool { return va >= imgBase && va < imgEnd; };
++
++  struct Span { const uint8_t* ptr; size_t len; };
++  Span allSpans[128], codeSpans[64];
++  size_t nAll = 0, nCode = 0;
++  constexpr DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
++                              PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++  auto* sec = IMAGE_FIRST_SECTION(nt);
++  for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
++    if (!memcmp(sec->Name, ".rsrc", 5) || !memcmp(sec->Name, ".reloc", 6) || !memcmp(sec->Name, ".tls", 4))
++      continue;
++    uintptr_t sStart = imgBase + sec->VirtualAddress;
++    size_t sLen = std::max<size_t>(sec->Misc.VirtualSize, sec->SizeOfRawData);
++    if (sStart >= imgEnd || !sLen) continue;
++    if (sLen > imgEnd - sStart) sLen = imgEnd - sStart;
++    bool isCode = (sec->Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE)) != 0;
++    MEMORY_BASIC_INFORMATION mbi;
++    for (uintptr_t p = sStart; p < sStart + sLen && VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof mbi);) {
++      uintptr_t regEnd = uintptr_t(mbi.BaseAddress) + mbi.RegionSize;
++      uintptr_t segEnd = std::min(regEnd, sStart + sLen);
++      if (mbi.State == MEM_COMMIT && (mbi.Protect & kReadable) && !(mbi.Protect & PAGE_GUARD) && segEnd > p) {
++        Span sp{reinterpret_cast<const uint8_t*>(p), segEnd - p};
++        if (nAll < std::size(allSpans)) allSpans[nAll++] = sp;
++        if (isCode && nCode < std::size(codeSpans)) codeSpans[nCode++] = sp;
++      }
++      if (regEnd <= p) break;
++      p = regEnd;
++    }
++  }
++  if (!nAll) return false;
++  if (!nCode) {
++    for (size_t i = 0; i < nAll && nCode < std::size(codeSpans); i++) codeSpans[nCode++] = allSpans[i];
++  }
++
++  auto in_spans = [](const Span* sp, size_t n, uintptr_t va, size_t len) -> bool {
++    for (size_t i = 0; i < n; i++) {
++      uintptr_t b = uintptr_t(sp[i].ptr);
++      if (va >= b && va <= b + sp[i].len && len <= (b + sp[i].len) - va) return true;
++    }
++    return false;
++  };
++  auto in_code = [&](uintptr_t va) { return in_spans(codeSpans, nCode, va, 1); };
++  auto code_range = [&](uintptr_t va, size_t len) { return in_spans(codeSpans, nCode, va, len); };
++  auto rd_u32 = [&](uintptr_t va) -> uint32_t {
++    uint32_t v = 0;
++    if (in_spans(allSpans, nAll, va, 4)) memcpy(&v, reinterpret_cast<const void*>(va), 4);
++    return v;
++  };
++  auto call_target = [&](uintptr_t site) -> uintptr_t {
++    if (!code_range(site, 5) || *reinterpret_cast<const uint8_t*>(site) != 0xE8) return 0;
++    int32_t rel = 0;
++    memcpy(&rel, reinterpret_cast<const void*>(site + 1), 4);
++    uintptr_t dst = site + 5 + rel;
++    return in_code(dst) ? dst : 0;
++  };
++
++  constexpr int16_t W = -1;
++  auto aob_range = [](const uint8_t* buf, size_t len, const int16_t* pat, size_t plen, uintptr_t* dst, size_t maxOut) -> size_t {
++    if (len < plen || !plen) return 0;
++    size_t found = 0;
++    for (size_t i = 0; i + plen <= len; i++) {
++      if (pat[0] >= 0) {
++        auto* q = static_cast<const uint8_t*>(memchr(buf + i, pat[0], len - plen + 1 - i));
++        if (!q) break;
++        i = size_t(q - buf);
++      }
++      bool ok = true;
++      for (size_t j = 1; j < plen; j++)
++        if (pat[j] >= 0 && buf[i + j] != uint8_t(pat[j])) { ok = false; break; }
++      if (ok) {
++        if (found < maxOut) dst[found] = uintptr_t(buf + i);
++        found++;
++        if (found >= maxOut) return found;
++      }
++    }
++    return found;
++  };
++  auto aob_code = [&](const int16_t* pat, size_t plen, uintptr_t* dst, size_t maxOut) -> size_t {
++    size_t total = 0;
++    for (size_t i = 0; i < nCode && total < maxOut; i++)
++      total += aob_range(codeSpans[i].ptr, codeSpans[i].len, pat, plen, dst + total, maxOut - total);
++    return total;
++  };
++  auto find_cstr = [&](const char* s, uintptr_t* dst, size_t maxOut) -> size_t {
++    size_t slen = strlen(s) + 1, total = 0;
++    for (size_t i = 0; i < nAll && total < maxOut; i++) {
++      const uint8_t* b = allSpans[i].ptr;
++      size_t n = allSpans[i].len;
++      for (size_t off = 0; off + slen <= n && total < maxOut;) {
++        auto* q = static_cast<const uint8_t*>(memchr(b + off, uint8_t(s[0]), n - slen + 1 - off));
++        if (!q) break;
++        off = size_t(q - b);
++        if ((off == 0 || b[off - 1] == 0) && memcmp(b + off, s, slen) == 0) dst[total++] = uintptr_t(b + off);
++        off++;
++      }
++    }
++    return total;
++  };
++  auto find_push = [&](uintptr_t va, uintptr_t* dst, size_t maxOut) -> size_t {
++    int16_t pat[5] = { 0x68, int16_t(va & 0xFF), int16_t((va >> 8) & 0xFF), int16_t((va >> 16) & 0xFF), int16_t((va >> 24) & 0xFF) };
++    return aob_code(pat, 5, dst, maxOut);
++  };
++  auto find_mov_edi = [&](uintptr_t va, uintptr_t* dst, size_t maxOut) -> size_t {
++    int16_t pat[5] = { 0xBF, int16_t(va & 0xFF), int16_t((va >> 8) & 0xFF), int16_t((va >> 16) & 0xFF), int16_t((va >> 24) & 0xFF) };
++    return aob_code(pat, 5, dst, maxOut);
++  };
++  auto find_calls_to = [&](uintptr_t target, uintptr_t* dst, size_t maxOut) -> size_t {
++    size_t total = 0;
++    for (size_t i = 0; i < nCode && total < maxOut; i++) {
++      const uint8_t* b = codeSpans[i].ptr;
++      size_t n = codeSpans[i].len;
++      for (size_t off = 0; off + 5 <= n && total < maxOut;) {
++        auto* q = static_cast<const uint8_t*>(memchr(b + off, 0xE8, n - 4 - off));
++        if (!q) break;
++        off = size_t(q - b);
++        int32_t rel = 0;
++        memcpy(&rel, b + off + 1, 4);
++        if (uintptr_t(b + off + 5 + rel) == target) dst[total++] = uintptr_t(b + off);
++        off++;
++      }
++    }
++    return total;
++  };
++
++  // Gate: must be World at War SP (not MP, not already carrying native gpad_enabled).
++  {
++    uintptr_t tmp[2];
++    if (find_cstr("\\Activision\\CoDWaW", tmp, 2) == 0 && find_cstr("aim_autobayonet_range", tmp, 2) == 0) return false;
++    if (find_cstr("gpad_enabled", tmp, 2) != 0) {
++      logmsg("World at War build already includes native gpad_enabled; IW-Pad skipped");
++      return false;
++    }
++  }
++
++  // Helper: WaW Dvar_Register*(edi = name, ...) followed by scheduled `mov ds:[slot], eax` (0xA3).
++  auto find_waw_dvar_reg = [&](const char* name, uintptr_t* outFn, uintptr_t* outSlot, uintptr_t* outRef = nullptr) -> bool {
++    uintptr_t svas[2], refs[2];
++    if (find_cstr(name, svas, 2) != 1 || find_mov_edi(svas[0], refs, 2) != 1) return false;
++    uintptr_t ref = refs[0];
++    if (outRef) *outRef = ref;
++    if (!code_range(ref, 0x20)) return false;
++    const uint8_t* w = reinterpret_cast<const uint8_t*>(ref);
++    uintptr_t cva = 0, fn = 0;
++    for (size_t i = 5; i + 5 <= 0x20; i++) {
++      if (w[i] == 0xE8 && w[i - 1] != 0xD9) {
++        if (uintptr_t t = call_target(ref + i)) { cva = ref + i; fn = t; break; }
++      }
++    }
++    if (!fn) return false;
++    if (outFn) *outFn = fn;
++    if (outSlot) {
++      *outSlot = 0;
++      if (!code_range(cva + 5, 0x50)) return false;
++      const uint8_t* after = reinterpret_cast<const uint8_t*>(cva + 5);
++      for (size_t j = 0; j + 5 <= 0x50; j++) {
++        if (after[j] == 0xE8 && (j == 0 || after[j - 1] != 0xD9) && call_target(cva + 5 + j)) break;
++        if (after[j] == 0xA3) {
++          uintptr_t cand = rd_u32(cva + 5 + j + 1);
++          if (in_image(cand)) { *outSlot = cand; break; }
++        }
++        if (j + 6 <= 0x50 && after[j] == 0x89 && after[j + 1] == 0x05) {
++          uintptr_t cand = rd_u32(cva + 5 + j + 2);
++          if (in_image(cand)) { *outSlot = cand; break; }
++        }
++      }
++      if (!*outSlot) return false;
++    }
++    return true;
++  };
++
++  // 1. Dvar_RegisterBool, Dvar_RegisterFloat, m_filter, g_useholdtime
++  uintptr_t dvarBool = 0, dvarFloat = 0, mFilterSlot = 0, useHoldTime = 0;
++  find_waw_dvar_reg("m_filter", &dvarBool, &mFilterSlot);
++  find_waw_dvar_reg("aim_turnrate_pitch", &dvarFloat, nullptr);
++  find_waw_dvar_reg("g_useholdtime", nullptr, &useHoldTime);
++
++  // 2. CL_GetMouseMove -> CL_MouseMove -> callMouseMove + frameMsec/snapFlags/viewPitch/viewYaw/wawPs/aimUpdateMouse
++  uintptr_t mouseMove = 0, callMouseMove = 0, frameMsec = 0, snapFlags = 0, wawFreezeState = 0;
++  uintptr_t viewPitch = 0, viewYaw = 0, wawPs = 0, aimUpdateMouse = 0;
++  if (mFilterSlot) {
++    int16_t mfPat[10] = {
++      0x8B, 0x0D, int16_t(mFilterSlot & 0xFF), int16_t((mFilterSlot >> 8) & 0xFF),
++      int16_t((mFilterSlot >> 16) & 0xFF), int16_t((mFilterSlot >> 24) & 0xFF),
++      0x80, 0x79, 0x0C, 0x00
++    };
++    uintptr_t mfHits[4];
++    if (aob_code(mfPat, std::size(mfPat), mfHits, std::size(mfHits)) == 1) {
++      uintptr_t getMouseMove = mfHits[0];
++      uintptr_t gmmCalls[8];
++      size_t ngmm = find_calls_to(getMouseMove, gmmCalls, std::size(gmmCalls));
++      static constexpr int16_t kSfCheck[] = { 0xF7, 0x05, W, W, W, W, 0x00, 0x08, 0x00, 0x00, 0x0F, 0x85 };
++      size_t mmFound = 0;
++      for (size_t gi = 0; gi < ngmm; gi++) {
++        if (gmmCalls[gi] <= 0x30) continue;
++        // Scan backward up to 0x30 bytes for CL_MouseMove entry (`sub esp, imm8; push ebx` = 83 EC .. 53)
++        for (size_t back = 8; back <= 0x30; back++) {
++          uintptr_t p = gmmCalls[gi] - back;
++          if (code_range(p, 0x400) && *reinterpret_cast<const uint8_t*>(p) == 0x83 &&
++              *reinterpret_cast<const uint8_t*>(p + 1) == 0xEC &&
++              *reinterpret_cast<const uint8_t*>(p + 3) == 0x53) {
++            uintptr_t sfHit[2];
++            if (aob_range(reinterpret_cast<const uint8_t*>(p), 0x200, kSfCheck, std::size(kSfCheck), sfHit, 2) == 1) {
++              mouseMove = p;
++              mmFound++;
++            }
++            break;
++          }
++        }
++      }
++      if (mmFound != 1) mouseMove = 0;
++    }
++    if (mouseMove) {
++      uintptr_t mmCalls[4];
++      if (find_calls_to(mouseMove, mmCalls, std::size(mmCalls)) == 1) callMouseMove = mmCalls[0];
++    }
++    if (mouseMove && code_range(mouseMove, 0x400)) {
++      const uint8_t* mmb = reinterpret_cast<const uint8_t*>(mouseMove);
++      auto unique_u32 = [&](const int16_t* pat, size_t plen, size_t off) -> uintptr_t {
++        uintptr_t hits[4];
++        if (aob_range(mmb, 0x400, pat, plen, hits, std::size(hits)) != 1) return 0;
++        uintptr_t v = rd_u32(hits[0] + off);
++        return in_image(v) ? v : 0;
++      };
++      static constexpr int16_t kFm[] = { 0x8B, 0x35, W, W, W, W, 0x85, 0xF6, 0x0F, 0x86 };
++      static constexpr int16_t kSf[] = { 0xF7, 0x05, W, W, W, W, 0x00, 0x08, 0x00, 0x00, 0x0F, 0x85 };
++      static constexpr int16_t kFr[] = { 0x83, 0x3D, W, W, W, W, 0x1A, 0x0F, 0x84 };
++      static constexpr int16_t kYaw[] = { 0xF3, 0x0F, 0x10, 0x05, W, W, W, W, 0xF3, 0x0F, 0x5C, 0xC2, 0xF3, 0x0F, 0x11, 0x05 };
++      static constexpr int16_t kPit[] = { 0xF3, 0x0F, 0x10, 0x15, W, W, W, W, 0xF3, 0x0F, 0x58, 0xD0, 0xF3, 0x0F, 0x11, 0x15 };
++      static constexpr int16_t kPs[] = { 0xC7, 0x44, 0x24, W, W, W, W, W, 0xE8 };
++      frameMsec = unique_u32(kFm, std::size(kFm), 2);
++      snapFlags = unique_u32(kSf, std::size(kSf), 2);
++      wawFreezeState = unique_u32(kFr, std::size(kFr), 2);
++      viewYaw = unique_u32(kYaw, std::size(kYaw), 4);
++      viewPitch = unique_u32(kPit, std::size(kPit), 4);
++      if (viewYaw && viewPitch && viewYaw != viewPitch + 4) viewYaw = viewPitch = 0;
++      uintptr_t psHits[4];
++      size_t nPs = aob_range(mmb, 0x400, kPs, std::size(kPs), psHits, std::size(psHits));
++      for (size_t i = 0; i < nPs; i++) {
++        uintptr_t candPs = rd_u32(psHits[i] + 4);
++        uintptr_t candFn = call_target(psHits[i] + 8);
++        if (in_image(candPs) && candFn) { wawPs = candPs; aimUpdateMouse = candFn; break; }
++      }
++    }
++  }
++
++  // 3. Com_EventLoop -> eventLoop, keyEvent, cbuf, keyCatchers, callEventLoop[0..1], wawTimeBase
++  uintptr_t eventLoop = 0, keyEvent = 0, cbuf = 0, keyCatchers = 0, callEventLoop[2] = {}, wawTimeBase = 0;
++  {
++    uintptr_t svas[2], refs[2];
++    if (find_cstr("\x15" "Com_EventLoop: bad event type %i", svas, 2) == 1 &&
++        find_push(svas[0], refs, 2) == 1 && refs[0] > 0xC0) {
++      for (size_t back = 0x20; back <= 0xC0; back++) {
++        uintptr_t p = refs[0] - back;
++        if (code_range(p, 6) && !memcmp(reinterpret_cast<const void*>(p), "\x55\x8B\xEC\x83\xE4\xF8", 6)) {
++          eventLoop = p;
++          break;
++        }
++      }
++    }
++    if (eventLoop && code_range(eventLoop, 0xC0)) {
++      const uint8_t* evb = reinterpret_cast<const uint8_t*>(eventLoop);
++      static constexpr int16_t kKe[] = { 0x51, 0x52, 0x50, 0x6A, 0x00, 0xE8, W, W, W, W, 0x83, 0xC4, 0x10 };
++      static constexpr int16_t kCb[] = { 0x33, 0xC9, 0xE8 };
++      uintptr_t ke[2], cb[4];
++      if (aob_range(evb, 0xC0, kKe, std::size(kKe), ke, 2) == 1) keyEvent = call_target(ke[0] + 5);
++      size_t ncb = aob_range(evb, 0xC0, kCb, std::size(kCb), cb, std::size(cb));
++      if (ncb >= 1) {
++        uintptr_t t0 = call_target(cb[0] + 2);
++        bool allSame = t0 != 0;
++        for (size_t i = 1; i < ncb; i++) if (call_target(cb[i] + 2) != t0) allSame = false;
++        if (allSame) cbuf = t0;
++      }
++    }
++    if (keyEvent && code_range(keyEvent, 0x120)) {
++      static constexpr int16_t kKc[] = { 0x8A, 0x15, W, W, W, W, 0x84, 0xD0 };
++      uintptr_t kc[2];
++      if (aob_range(reinterpret_cast<const uint8_t*>(keyEvent), 0x120, kKc, std::size(kKc), kc, 2) == 1) {
++        uintptr_t cand = rd_u32(kc[0] + 2);
++        if (in_image(cand)) keyCatchers = cand;
++      }
++    }
++    if (eventLoop) {
++      uintptr_t calls[16];
++      size_t nc = find_calls_to(eventLoop, calls, std::size(calls));
++      for (size_t i = 0; i + 1 < nc; i++) {
++        uintptr_t d = calls[i + 1] - calls[i];
++        if (d < 0x80 || d > 0x200 || !code_range(calls[i] + 5, 0x30)) continue;
++        // Look for Sys_Milliseconds inline: `mov ds:timeBase, eax` (A3) + `sub eax, ds:timeBase` (2B 05)
++        const uint8_t* w = reinterpret_cast<const uint8_t*>(calls[i] + 5);
++        uintptr_t tb = 0;
++        for (size_t j = 0; j + 5 <= 0x28; j++) {
++          if (w[j] == 0xA3) {
++            uintptr_t cand = rd_u32(calls[i] + 5 + j + 1);
++            if (in_image(cand)) {
++              for (size_t k = j + 5; k + 6 <= 0x30; k++) {
++                if (w[k] == 0x2B && w[k + 1] == 0x05 && rd_u32(calls[i] + 5 + k + 2) == cand) { tb = cand; break; }
++              }
++            }
++            if (tb) break;
++          }
++        }
++        if (tb) {
++          callEventLoop[0] = calls[i];
++          callEventLoop[1] = calls[i + 1];
++          wawTimeBase = tb;
++          break;
++        }
++      }
++    }
++  }
++
++  // 4. localizedKeyNames (table starting with KEY_TAB, KEY_ENTER, KEY_ESCAPE, 96 entries after TAB)
++  uintptr_t localizedKeyNames = 0;
++  {
++    uintptr_t ktab[4], kent[4], kesc[4];
++    size_t nt1 = find_cstr("KEY_TAB", ktab, 4);
++    size_t nt2 = find_cstr("KEY_ENTER", kent, 4);
++    size_t nt3 = find_cstr("KEY_ESCAPE", kesc, 4);
++    auto has = [](const uintptr_t* a, size_t n, uintptr_t v) {
++      for (size_t i = 0; i < n; i++) if (a[i] == v) return true;
++      return false;
++    };
++    if (nt1 && nt2 && nt3) {
++      size_t hits = 0;
++      for (size_t i = 0; i < nAll && hits < 2; i++) {
++        const uint8_t* b = allSpans[i].ptr;
++        size_t n = allSpans[i].len;
++        size_t off = (4 - (uintptr_t(b) & 3)) & 3;
++        for (; off + 20 <= n && hits < 2; off += 4) {
++          uint32_t a0, a1, a2;
++          memcpy(&a0, b + off, 4);
++          if (!has(ktab, nt1, a0)) continue;
++          memcpy(&a1, b + off + 8, 4);
++          memcpy(&a2, b + off + 16, 4);
++          if (has(kent, nt2, a1) && has(kesc, nt3, a2)) {
++            localizedKeyNames = uintptr_t(b + off);
++            hits++;
++          }
++        }
++      }
++      if (hits != 1) localizedKeyNames = 0;
++    }
++  }
++
++  // 5. Key_WriteBindings via "unbindall\n" -> keyBindStr (playerKeys + 8, stride 0x10), keynumToString
++  uintptr_t keyBindStr = 0, keynumToString = 0;
++  {
++    uintptr_t svas[2], refs[2];
++    if (find_cstr("unbindall\n", svas, 2) == 1 && find_push(svas[0], refs, 2) == 1 && code_range(refs[0], 0x30)) {
++      static constexpr int16_t kKwbCall[] = { 0x8D, 0x4C, 0x24, W, 0x51, 0xE8 };
++      uintptr_t kc[2];
++      if (aob_range(reinterpret_cast<const uint8_t*>(refs[0]), 0x30, kKwbCall, std::size(kKwbCall), kc, 2) == 1) {
++        uintptr_t kwb = call_target(kc[0] + 5);
++        if (kwb && code_range(kwb, 0x70)) {
++          const uint8_t* wb = reinterpret_cast<const uint8_t*>(kwb);
++          static constexpr int16_t kPk[] = { 0x69, 0xC0, 0x28, 0x11, 0x00, 0x00 };
++          static constexpr int16_t kKts[] = { 0x33, 0xFF, 0xE8 };
++          uintptr_t pk[2], kts[2];
++          if (aob_range(wb, 0x20, kPk, std::size(kPk), pk, 2) == 1) {
++            for (size_t j = 6; j + 5 <= 0x20; j++) {
++              if (wb[j] == 0x05) {
++                uintptr_t cand = rd_u32(kwb + j + 1);
++                if (in_image(cand)) { keyBindStr = cand + 8; break; }
++              }
++            }
++          }
++          if (aob_range(wb, 0x70, kKts, std::size(kKts), kts, 2) == 1) keynumToString = call_target(kts[0] + 2);
++        }
++      }
++    }
++  }
++
++  // 6. CL_GetKeyBinding -> hintCalls[0], hintFunc (Key_GetCommandAssignment)
++  uintptr_t hintFunc = 0, hintCall = 0;
++  {
++    uintptr_t svas[2];
++    if (find_cstr("KEY_UNBOUND", svas, 2) == 1) {
++      int16_t pat[14] = {
++        0xE8, W, W, W, W, 0x8B, 0xF8, 0x83, 0xC4, 0x10, 0x85, 0xFF, 0x75, W
++      };
++      uintptr_t hits[8];
++      size_t nh = aob_code(pat, std::size(pat), hits, std::size(hits));
++      for (size_t i = 0; i < nh; i++) {
++        if (!code_range(hits[i], 0x24)) continue;
++        // Check `movq xmm0, ds:KEY_UNBOUND` (F3 0F 7E 05 <svas[0]>) immediately after `jne`
++        uintptr_t after = hits[i] + 14;
++        if (!memcmp(reinterpret_cast<const void*>(after), "\xF3\x0F\x7E\x05", 4) &&
++            rd_u32(after + 4) == svas[0]) {
++          uintptr_t fn = call_target(hits[i]);
++          if (fn) { hintCall = hits[i]; hintFunc = fn; break; }
++        }
++      }
++    }
++  }
++
++  // Core verification gate: refuse to patch if ANY required symbol is missing!
++  if (!callMouseMove || !mouseMove || !callEventLoop[0] || !callEventLoop[1] || !eventLoop || !keyEvent ||
++      !cbuf || !wawTimeBase || !keynumToString || !dvarBool || !dvarFloat || !keyCatchers ||
++      !viewPitch || !viewYaw || !frameMsec || !snapFlags || !keyBindStr || !localizedKeyNames) {
++    logmsg("auto-scan WaW x86 failed (ts %08lx, size %lx): mm=%x/%x ev=%x/%x/%x ke=%x cb=%x tb=%x kts=%x dv=%x/%x kc=%x vp=%x/%x fm=%x sf=%x kbs=%x lkn=%x",
++           nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage,
++           unsigned(callMouseMove), unsigned(mouseMove), unsigned(callEventLoop[0]), unsigned(callEventLoop[1]),
++           unsigned(eventLoop), unsigned(keyEvent), unsigned(cbuf), unsigned(wawTimeBase), unsigned(keynumToString),
++           unsigned(dvarBool), unsigned(dvarFloat), unsigned(keyCatchers), unsigned(viewPitch), unsigned(viewYaw),
++           unsigned(frameMsec), unsigned(snapFlags), unsigned(keyBindStr), unsigned(localizedKeyNames));
++    return false;
++  }
++
++  // 7. Optional AimAssist: aaGlob, wawGetVmWeapon, wawBgWeaponDefs, aaGraphs, native aim_* dvar slots
++  uintptr_t aaGlob = 0, aaGraphs = 0, wawGetVmWeapon = 0, wawBgWeaponDefs = 0;
++  if (aimUpdateMouse && code_range(aimUpdateMouse, 0x70)) {
++    const uint8_t* amb = reinterpret_cast<const uint8_t*>(aimUpdateMouse);
++    static constexpr int16_t kAaGlob[] = { 0x80, 0xB8, W, W, W, W, 0x00, 0x74 };
++    uintptr_t ag[2];
++    if (aob_range(amb, 0x40, kAaGlob, std::size(kAaGlob), ag, 2) == 1) {
++      uintptr_t cand = rd_u32(ag[0] + 2);
++      if (in_image(cand)) aaGlob = cand;
++    }
++    static constexpr int16_t kAmCall[] = { 0x57, 0x56, 0xE8 };
++    uintptr_t amc[4];
++    if (aob_range(amb, 0x70, kAmCall, std::size(kAmCall), amc, std::size(amc)) >= 1) {
++      uintptr_t applyAutoMelee = call_target(amc[0] + 2);
++      if (applyAutoMelee && code_range(applyAutoMelee, 0x40)) {
++        static constexpr int16_t kWeap[] = { 0xE8, W, W, W, W, 0x8B, 0x0C, 0x85 };
++        uintptr_t wh[2];
++        if (aob_range(reinterpret_cast<const uint8_t*>(applyAutoMelee), 0x40, kWeap, std::size(kWeap), wh, 2) == 1) {
++          uintptr_t fn = call_target(wh[0]);
++          uintptr_t tbl = rd_u32(wh[0] + 8);
++          if (fn && in_image(tbl)) { wawGetVmWeapon = fn; wawBgWeaponDefs = tbl; }
++        }
++      }
++    }
++  }
++
++  memset(gWawAimDvarSlots, 0, sizeof gWawAimDvarSlots);
++  struct { AimDvar d; const char* name; } kWawAimNames[] = {
++    {GRAPH_ENABLED, "aim_input_graph_enabled"}, {GRAPH_INDEX, "aim_input_graph_index"},
++    {RATE_PITCH, "aim_turnrate_pitch"}, {RATE_PITCH_ADS, "aim_turnrate_pitch_ads"},
++    {RATE_YAW, "aim_turnrate_yaw"}, {RATE_YAW_ADS, "aim_turnrate_yaw_ads"},
++    {ACCEL_ENABLED, "aim_accel_turnrate_enabled"}, {ACCEL_LERP, "aim_accel_turnrate_lerp"},
++    {SLOW_ENABLED, "aim_slowdown_enabled"},
++    {SLOW_PITCH, "aim_slowdown_pitch_scale"}, {SLOW_PITCH_ADS, "aim_slowdown_pitch_scale_ads"},
++    {SLOW_YAW, "aim_slowdown_yaw_scale"}, {SLOW_YAW_ADS, "aim_slowdown_yaw_scale_ads"},
++    {AUTO_ENABLED, "aim_autoaim_enabled"}, {AUTO_LERP, "aim_autoaim_lerp"},
++    {LOCK_ENABLED, "aim_lockon_enabled"}, {LOCK_DEFLECTION, "aim_lockon_deflection"},
++    {LOCK_STRENGTH, "aim_lockon_strength"}, {SCALE_VIEW_AXIS, "aim_scale_view_axis"},
++  };
++  int aimDvarsFound = 0;
++  uintptr_t regDvarsRef = 0;
++  for (auto& e : kWawAimNames) {
++    uintptr_t slot = 0, ref = 0;
++    if (find_waw_dvar_reg(e.name, nullptr, &slot, &ref)) {
++      gWawAimDvarSlots[e.d] = to_game(slot);
++      aimDvarsFound++;
++      if (e.d == GRAPH_ENABLED) regDvarsRef = ref;
++    }
++  }
++  if (regDvarsRef && regDvarsRef > 0x20) {
++    // AimAssist_RegisterDvars starts at `push edi` (0x57) just before aim_input_graph_enabled
++    uintptr_t regDvarsFn = 0;
++    for (size_t back = 1; back <= 0x20; back++) {
++      uintptr_t p = regDvarsRef - back;
++      if (code_range(p, 2) && *reinterpret_cast<const uint8_t*>(p) == 0x57 &&
++          *reinterpret_cast<const uint8_t*>(p + 1) == 0x68) {
++        regDvarsFn = p;
++        break;
++      }
++    }
++    if (regDvarsFn) {
++      uintptr_t rc[4];
++      if (find_calls_to(regDvarsFn, rc, std::size(rc)) == 1 && code_range(rc[0] + 5, 16)) {
++        const uint8_t* after = reinterpret_cast<const uint8_t*>(rc[0] + 5);
++        if (after[0] == 0xBB) {
++          uintptr_t cand = rd_u32(rc[0] + 6);
++          if (in_image(cand)) aaGraphs = cand;
++        }
++      }
++    }
++  }
++
++  // WeaponDef::autoAimRange offset via "autoAimRange" field table entry (offset at +4)
++  int wdAutoAimRange = 0x4e8;
++  {
++    uintptr_t svas[2];
++    if (find_cstr("autoAimRange", svas, 2) == 1) {
++      for (size_t i = 0; i < nAll; i++) {
++        const uint8_t* b = allSpans[i].ptr;
++        size_t n = allSpans[i].len;
++        for (size_t off = (4 - (uintptr_t(b) & 3)) & 3; off + 12 <= n; off += 4) {
++          uint32_t p0, offVal, typ;
++          memcpy(&p0, b + off, 4);
++          if (p0 != svas[0]) continue;
++          memcpy(&offVal, b + off + 4, 4);
++          memcpy(&typ, b + off + 8, 4);
++          if (offVal >= 0x100 && offVal < 0x1000 && typ == 6) { wdAutoAimRange = int(offVal); break; }
++        }
++      }
++    }
++  }
++
++  // Populate resolved Game struct (preferred-base VAs).
++  out = Game{};
++  out.name = "World at War SP x86 (CoDWaW.exe, auto-detected)";
++  out.timestamp = nt->FileHeader.TimeDateStamp;
++  out.imageSize = nt->OptionalHeader.SizeOfImage;
++  out.waw = true;
++  out.cmdForward = 0x16;
++  out.keyStride = 0x10;
++  out.dvarValue = 0xC;
++  out.aaShift = 0;
++  out.aaAutoMeleeState = 0xE58;
++  out.aaLockOnTarget = 0xE70;
++  out.wdAutoAimRange = wdAutoAimRange;
++  out.callMouseMove = to_game(callMouseMove);
++  out.mouseMove = to_game(mouseMove);
++  out.callEventLoop[0] = to_game(callEventLoop[0]);
++  out.callEventLoop[1] = to_game(callEventLoop[1]);
++  out.eventLoop = to_game(eventLoop);
++  out.keyEvent = to_game(keyEvent);
++  out.cbuf = to_game(cbuf);
++  out.keynumToString = to_game(keynumToString);
++  out.dvarBool = to_game(dvarBool);
++  out.dvarFloat = to_game(dvarFloat);
++  out.keyCatchers = to_game(keyCatchers);
++  out.viewPitch = to_game(viewPitch);
++  out.viewYaw = to_game(viewYaw);
++  out.frameMsec = to_game(frameMsec);
++  out.snapFlags = to_game(snapFlags);
++  out.keyBindStr = to_game(keyBindStr);
++  out.localizedKeyNames = to_game(localizedKeyNames);
++  if (hintFunc && hintCall) {
++    out.hintFunc = to_game(hintFunc);
++    out.hintCalls[0] = to_game(hintCall);
++  }
++  out.aaGlob = to_game(aaGlob);
++  out.aaGraphs = to_game(aaGraphs);
++  if (aimDvarsFound >= 15) out.aimDvarSlots = gWawAimDvarSlots;
++  out.useHoldTime = to_game(useHoldTime);
++  out.wawPs = to_game(wawPs);
++  out.wawTimeBase = to_game(wawTimeBase);
++  out.wawFreezeState = to_game(wawFreezeState);
++  out.wawBgWeaponDefs = to_game(wawBgWeaponDefs);
++  out.wawGetVmWeapon = to_game(wawGetVmWeapon);
++
++  logmsg("auto-scan WaW x86 OK (ts %08lx, size %lx): mm=%x/%x ev=%x/%x/%x ke=%x cb=%x tb=%x kts=%x dv=%x/%x kc=%x view=%x/%x fm=%x sf=%x fr=%x kbs=%x lkn=%x",
++         out.timestamp, out.imageSize,
++         unsigned(out.callMouseMove), unsigned(out.mouseMove), unsigned(out.callEventLoop[0]), unsigned(out.callEventLoop[1]),
++         unsigned(out.eventLoop), unsigned(out.keyEvent), unsigned(out.cbuf), unsigned(out.wawTimeBase), unsigned(out.keynumToString),
++         unsigned(out.dvarBool), unsigned(out.dvarFloat), unsigned(out.keyCatchers), unsigned(out.viewPitch), unsigned(out.viewYaw),
++         unsigned(out.frameMsec), unsigned(out.snapFlags), unsigned(out.wawFreezeState), unsigned(out.keyBindStr), unsigned(out.localizedKeyNames));
++  logmsg("auto-scan WaW aim: aa=%x graphs=%x ps=%x vmw=%x wdefs=%x wdOff=%x dvars=%d/19 hint=%x/%x hold=%x",
++         unsigned(out.aaGlob), unsigned(out.aaGraphs), unsigned(out.wawPs), unsigned(out.wawGetVmWeapon),
++         unsigned(out.wawBgWeaponDefs), out.wdAutoAimRange, aimDvarsFound,
++         unsigned(out.hintCalls[0]), unsigned(out.hintFunc), unsigned(out.useHoldTime));
+   return true;
+ }
+ #endif
+@@ -3660,6 +4410,12 @@
+       if (!VirtualQuery(cand, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || *reinterpret_cast<WORD*>(cand) != IMAGE_DOS_SIGNATURE)
+         continue;
+       auto* candNt = reinterpret_cast<IMAGE_NT_HEADERS*>(cand + reinterpret_cast<IMAGE_DOS_HEADER*>(cand)->e_lfanew);
++      if (resolve_waw_x86(cand, candNt, gAutoWaw)) {
++        exe = cand;
++        nt = candNt;
++        g = &gAutoWaw;
++        break;
++      }
+       if (resolve_mw3_x86(cand, candNt, gAutoMw3)) {
+         exe = cand;
+         nt = candNt;
+@@ -3695,12 +4451,15 @@
+ #else
+   iwpad_remote_move = g->remoteMove + slide;
+   void* remote = reinterpret_cast<void*>(g->mw3Regs ? stub_remote_move_mw3 : stub_remote_move);
+-  void* hint = reinterpret_cast<void*>(g->q3 ? reinterpret_cast<void*>(hk_q3_get_key_binding)
++  void* hint = reinterpret_cast<void*>(g->waw ? reinterpret_cast<void*>(hk_Key_GetCommandAssignment_waw)
++                                     : g->q3 ? reinterpret_cast<void*>(hk_q3_get_key_binding)
+                                      : g->mw3Regs ? reinterpret_cast<void*>(stub_key_get_command_assignment_mw3)
+                                                   : reinterpret_cast<void*>(stub_key_get_command_assignment));
+   if (g->q3 && g->q3->refDrawText)  // pad key names become icon markers (see hk_re_draw_text)
+     for (int b = 0; b <= START; b++) { buttonText[b][0] = ICON; buttonText[b][1] = char('A' + b); buttonText[b][2] = 0; }
+-  void* mouse = reinterpret_cast<void*>(g->q3 ? stub_mouse_move_q3 : g->mw3Regs ? stub_mouse_move_mw3 : stub_mouse_move);
++  void* mouse = reinterpret_cast<void*>(g->waw ? stub_mouse_move_waw
++                                      : g->q3 ? stub_mouse_move_q3
++                                      : g->mw3Regs ? stub_mouse_move_mw3 : stub_mouse_move);
+ #endif
+   bool ok = true;
+   ok &= patch_call(g->callMouseMove, g->mouseMove, mouse);
+@@ -3716,6 +4475,7 @@
+ 
+ #ifndef _WIN64
+ extern "C" void iwpad_mouse_move(uint8_t* cmd, float frametime) { hk_CL_MouseMove(cmd, frametime); }
++extern "C" void iwpad_mouse_move_waw(int client, uint8_t* cmd) { hk_CL_MouseMove_waw(client, cmd); }
+ extern "C" void iwpad_remote_steer(uint8_t* cmd) { remote_steer(cmd); }
+ extern "C" int iwpad_key_get_command_assignment(int client, const char* cmd, int* keys) {
+   return hk_Key_GetCommandAssignment(client, cmd, keys);
