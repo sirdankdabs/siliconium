@@ -348,92 +348,9 @@ bo7_ensure_native_engine() {
   fi
 
   local native_payload="$kit/payload/bo7/native-wine"
-  local shared_lib="$bo7_gptk4_dir/external/libd3dshared.dylib"
-  local sig
-  sig=$({
-    cat "$base/siliconium.version" 2>/dev/null || true
-    cat "$bo7_gptk4_dir/VERSION" 2>/dev/null || true
-    printf '%s\n%s\n' "$base" "$bo7_gptk4_dir"
-    /usr/bin/shasum -a 256 \
-      "$base/lib/wine/x86_64-unix/wine" \
-      "$native_payload/x86_64-unix"/* \
-      "$native_payload/x86_64-windows"/* \
-      "$shared_lib" \
-      "$bo7_gptk4_dir/wine/x86_64-windows"/*.dll 2>/dev/null || true
-  } | /usr/bin/shasum -a 256 | awk '{print $1}')
-
-  if [ -x "$bo7_native_engine/lib/wine/x86_64-unix/wine" ] &&
-     [ "$(cat "$bo7_native_engine/.sil-native-sig" 2>/dev/null || true)" = "$sig" ]; then
-    return 0
-  fi
-
-  step "Staging Native Rosetta 2 Wine 11.0 + Apple GPTK 4 engine for Black Ops 7"
-  local stage="$bo7_native_engine.tmp.$$"
-  rm -rf "$stage"
-  mkdir -p "$stage/lib/wine/x86_64-unix" "$stage/lib/wine/x86_64-windows" ||
-    die "Could not create BO7 native engine staging folder."
-
-  ln -sfn "$base/bin" "$stage/bin"
-  ln -sfn "$base/lib64" "$stage/lib64"
-  [ -e "$base/licenses" ] && ln -sfn "$base/licenses" "$stage/licenses"
-  [ -e "$base/share" ] && ln -sfn "$base/share" "$stage/share"
-  [ -e "$base/lib/wine/i386-windows" ] && ln -sfn "$base/lib/wine/i386-windows" "$stage/lib/wine/i386-windows"
-
-  local f bn
-  for f in "$base/lib/wine/x86_64-unix"/*; do
-    [ -e "$f" ] || [ -L "$f" ] || continue
-    bn=$(basename "$f")
-    ln -sfn "$f" "$stage/lib/wine/x86_64-unix/$bn"
-  done
-  for f in "$base/lib/wine/x86_64-windows"/*; do
-    [ -e "$f" ] || [ -L "$f" ] || continue
-    bn=$(basename "$f")
-    ln -sfn "$f" "$stage/lib/wine/x86_64-windows/$bn"
-  done
-
-  # Copy the 14 KB wine loader itself so realpath(argv[0]) stays inside bo7-native-engine
-  # and loads our patched ntdll.so / winecoreaudio.so instead of the base engine's copy.
-  rm -f "$stage/lib/wine/x86_64-unix/wine"
-  cp -f "$base/lib/wine/x86_64-unix/wine" "$stage/lib/wine/x86_64-unix/wine"
-  chmod 755 "$stage/lib/wine/x86_64-unix/wine"
-
-  # Overlay open-source BO7-patched Wine 11.0 modules (TASK_VM_INFO phys_footprint fix,
-  # Randgrid/ci support, user32/ntoskrnl/winhttp/coreaudio patches).
-  for f in "$native_payload/x86_64-unix"/*; do
-    [ -f "$f" ] || continue
-    bn=$(basename "$f")
-    rm -f "$stage/lib/wine/x86_64-unix/$bn"
-    cp -f "$f" "$stage/lib/wine/x86_64-unix/$bn"
-    chmod 755 "$stage/lib/wine/x86_64-unix/$bn"
-  done
-  for f in "$native_payload/x86_64-windows"/*; do
-    [ -f "$f" ] || continue
-    bn=$(basename "$f")
-    rm -f "$stage/lib/wine/x86_64-windows/$bn"
-    cp -f "$f" "$stage/lib/wine/x86_64-windows/$bn"
-  done
-
-  # Overlay user's locally imported Apple GPTK 4 DLLs and libd3dshared.dylib symlinks.
-  for f in "$bo7_gptk4_dir/wine/x86_64-windows"/*.dll; do
-    [ -f "$f" ] || continue
-    bn=$(basename "$f")
-    rm -f "$stage/lib/wine/x86_64-windows/$bn"
-    cp -f "$f" "$stage/lib/wine/x86_64-windows/$bn"
-  done
-  if [ -f "$bo7_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" ]; then
-    rm -f "$stage/lib/wine/x86_64-windows/nvngx.dll" "$stage/lib/wine/x86_64-windows/_nvngx.dll"
-    cp -f "$bo7_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$stage/lib/wine/x86_64-windows/nvngx.dll"
-    cp -f "$bo7_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$stage/lib/wine/x86_64-windows/_nvngx.dll"
-  fi
-  for bn in d3d10.so d3d11.so d3d12.so d3d12core.so dxgi.so nvapi64.so nvngx.so nvngx-on-metalfx.so; do
-    ln -sfn "$shared_lib" "$stage/lib/wine/x86_64-unix/$bn"
-  done
-
-  xattr -dr com.apple.quarantine "$stage" 2>/dev/null || true
-  printf '%s\n' "$sig" > "$stage/.sil-native-sig"
-  rm -rf "$bo7_native_engine"
-  mv -f "$stage" "$bo7_native_engine" || { rm -rf "$stage"; die "Could not finalize BO7 native engine."; }
-  return 0
+  . "$kit/tools/native-wine.sh" || die "Missing native Wine helpers."
+  sil_native_prepare "$base" "$native_payload" "$bo7_gptk4_dir" "$bo7_native_engine" \
+    ".sil-native-sig" "Black Ops 7" || die "Could not prepare the Black Ops 7 engine."
 }
 
 bo7_sync_shadercache_dir() {   # <cod25_root> <gfx_backend>
@@ -559,13 +476,7 @@ Windows Registry Editor Version 5.00
 "TdrDelay"=dword:0000001e
 "TdrDdiDelay"=dword:0000001e
 REG
-  local reg_sig
-  reg_sig=$(/usr/bin/shasum -a 256 "$reg_file" | awk '{print $1}')
-  if [ "$(cat "$bo7_native_prefix/.sil-bo7-native-reg-sig" 2>/dev/null || true)" != "$reg_sig" ]; then
-    WINEDEBUG="-all,+err" "$WINELOADER" regedit 'C:\bo7-native-setup.reg' < /dev/null >> "$home/logs/bo7-native-wineboot.log" 2>&1 || true
-    printf '%s\n' "$reg_sig" > "$bo7_native_prefix/.sil-bo7-native-reg-sig"
-  fi
-  rm -f "$reg_file"
+  sil_native_registry "$reg_file" "$bo7_native_prefix/.sil-bo7-native-reg-sig" "bo7-native-wineboot.log"
 
   # 4. Hardware detection (Apple Silicon gen + GPU cores + RAM + P-cores) + display policy
   #    (NEVER 1280x720; ALWAYS auto-restore exact original display/HiDPI mode on exit!)
@@ -818,8 +729,13 @@ PY
       }'
   }
 
-  local dm_pid="" dm_watch_pid=""
+  local dm_pid="" dm_watch_pid="" party_pid=""
   cleanup_native_display() {
+    if [ -n "${party_pid:-}" ]; then
+      kill -TERM "$party_pid" 2>/dev/null || true
+      wait "$party_pid" 2>/dev/null || true
+      party_pid=""
+    fi
     if [ -n "${dm_watch_pid:-}" ] && kill -0 "$dm_watch_pid" 2>/dev/null; then
       kill -TERM "$dm_watch_pid" 2>/dev/null || true
       wait "$dm_watch_pid" 2>/dev/null || true
@@ -898,7 +814,8 @@ PY
   fi
 
   # 7. Start persistent wineserver & Randgrid kernel driver service (clean env, BEFORE FrameGen)
-  "$WINESERVER" -p 60 2>/dev/null || true
+  # Wine parses a separate number as a positional argument, leaving -p unlimited.
+  "$WINESERVER" -p60 2>/dev/null || true
   if [ -n "$randgrid_sys" ]; then
     local win_randgrid="Z:${randgrid_sys//\//\\}"
     if ! "$WINELOADER" sc query lumen_randgrid_sat >/dev/null 2>&1; then
@@ -979,6 +896,15 @@ PY
     step "Opening Kronos Launcher (Native Rosetta 2 + GPTK 4 + Bridgeplay ${fg_label})…"
     rm -f "$cod25_root/__cod25-cod" "$bo7_dir/__cod25-cod"
     cd "$bo7_dir" || exit 1
+    # Observe only normal Kronos Play. The helper is optional, read-only and
+    # outside the updater's game tree. Never pass the game overlays to it.
+    local monitor="$kit/payload/bo7/party-check"
+    if [ "${BO7_PARTY_LOG:-1}" = 1 ] && [ ! -e "$home/bo7-party.off" ] && [ -x "$monitor" ]; then
+      env -u DYLD_INSERT_LIBRARIES -u NOTPROTON_FRAMEGEN "$monitor" \
+        -game "$cod25_root" -parent "$$" -wine-log "$session_log" \
+        -out "$bo7_logs/party" -gptk "$gptk4_ver" </dev/null >>"$bo7_log" 2>&1 &
+      party_pid=$!
+    fi
     "$WINELOADER" "Z:${bo7_dir//\//\\}\\KronosLauncher.exe" > "$session_log" 2>&1 || rc=$?
     # If Kronos Launcher exits while cod25-cod.exe is still launching or running, keep
     # Randgrid, wineserver, and the displaymode watcher alive until the game finishes.

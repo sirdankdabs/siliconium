@@ -277,9 +277,10 @@ Apply after wine-winemac-reapply-gamma.patch.
  
 --- a/dlls/winemac.drv/window.c
 +++ b/dlls/winemac.drv/window.c
-@@ -1670,6 +1670,20 @@
+@@ -1669,7 +1669,21 @@
      return TRUE;
  }
++
  
 +static HWND sil_left_foreground;
 +static HWND sil_last_main_window;
@@ -294,6 +295,7 @@ Apply after wine-winemac-reapply-gamma.patch.
 +    }
 +    return enabled;
 +}
+-
 +
  /***********************************************************************
   *              WindowPosChanged   (MACDRV.@)

@@ -15,7 +15,7 @@
  *   Start          menu (Esc)              Back          scores / objectives (Tab)
  *   In menus the right stick moves the pointer and RT clicks.
  *
- *   pad-mapper.exe <seconds> [keys|ads-key]   runs that long (the app ends it with the game)
+ *   pad-mapper.exe <seconds> [keys [q3 [cod1-mp]]|ads-key]   runs that long (the app ends it with the game)
  *
  * keys (Call of Duty 4, Modern Warfare 2 and 3): every button holds a numpad
  * key of its own, which launch.sh binds in the game's settings to the exact
@@ -33,7 +33,7 @@
  * keys q3 (Call of Duty): the same keys, and X also holds F11: the game has
  * no "+usereload", so launch.sh binds X's numpad key to
  * "+reload" and F11 to "+activate" (the other commands differ too, see
- * steam_pad_binds).
+ * steam_pad_binds). Only CoD1 Multiplayer adds cod1-mp for its look curve.
  *
  * ads-key: LT holds numpad 0 (KP_INS), which launch.sh binds to "+speed_throw"
  * (aim while held): the games bind the right mouse button to toggle aiming,
@@ -42,11 +42,14 @@
  * release, so the toggle follows the trigger. Without either LT is the right
  * mouse button.
  *
- * Built with: zig cc -target x86-windows-gnu -O2 -s -Wl,--subsystem,windows -o pad-mapper.exe pad-mapper.c -luser32 -lwinmm
+ * Build in kit/tools: i686-w64-mingw32-gcc -std=c11 -O2 -static -s -mwindows -Wl,--no-insert-timestamp -o ../payload/steam/pad-mapper.exe pad-mapper.c -luser32 -lwinmm
  */
 #include <windows.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include "cod1-mp-stick.h"
 
 typedef struct { WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; } PAD;
 typedef struct { DWORD packet; PAD pad; } PADSTATE;
@@ -143,6 +146,21 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
     int seconds = atoi(command_line);
     int keys = strstr(command_line, "keys") != NULL;
     int q3 = keys && strstr(command_line, "q3") != NULL;
+    const char *cod1_mp = q3 ? strstr(command_line, "cod1-mp") : NULL;
+    Cod1MPProfile profile = {0};
+    Cod1MPStick *stick = NULL;
+    HANDLE owner = NULL;
+    DWORD started = GetTickCount();
+    int reported = 0;
+    if (cod1_mp) {
+        profile = cod1_mp_profile(cod1_mp + strlen("cod1-mp"));
+        char name[96];
+        DWORD length = GetEnvironmentVariableA("SIL_COD1_MP_STICK", name, sizeof(name));
+        if (length && length < sizeof(name)) {
+            stick = cod1_mp_map(name, &profile, &owner);
+            if (!stick) fprintf(stderr, "Siliconium: CoD1 MP stick sharing unavailable, using mouse events.\n");
+        }
+    }
     int ads_key = keys || strstr(command_line, "ads-key") != NULL;
     int ads_toggle = !ads_key && strstr(command_line, "ads-toggle") != NULL;
     if (seconds <= 0) seconds = 21600;
@@ -156,9 +174,13 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
     int connected = 0;
     DWORD connected_at = 0;
     double fx = 0, fy = 0, vx = 0, vy = 0;
-    /* XInput through Wine is not free: 125 updates a second while the
-       controller is in use, 30 while it rests (sticks centred, nothing held) */
-    const int tick = 8;
+    /* CoD1 MP samples more often to keep up with high refresh rates.
+       Preserve the previous polling and look response for all other games. */
+    const int tick = cod1_mp ? 4 : 8;
+    const int idle_tick = cod1_mp ? 8 : 33;
+    Cod1MPLook look = {0};
+    LARGE_INTEGER frequency = {0}, last = {0};
+    if (cod1_mp) QueryPerformanceFrequency(&frequency);
     DWORD last_packet = 0, idle_since = GetTickCount();
 
     while ((LONG)(end - GetTickCount()) > 0) {
@@ -167,12 +189,20 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         for (; pad < 4; pad++) if (get(pad, &st) == 0) break;
         if (pad == 4) {   /* no controller: let go of everything */
             memset(&st, 0, sizeof st);
+            if (stick) cod1_mp_publish(stick, 0, 0, 0);
             Sleep(250);
         }
         /* a controller that has just connected reports stale sticks for a
            moment (a jolt of the view): ignore it for half a second */
         if (pad != 4 && !connected) { connected = 1; connected_at = GetTickCount(); }
-        if (pad == 4) connected = 0;
+        if (pad == 4) {
+            connected = 0;
+            if (cod1_mp) {
+                rest_x = rest_y = 0;
+                look = (Cod1MPLook){0};
+                last.QuadPart = 0;
+            }
+        }
         if (connected && GetTickCount() - connected_at < 500) { memset(&st.pad, 0, sizeof st.pad); still_since = GetTickCount(); }
         PAD p = st.pad;
         WORD bt = p.buttons;
@@ -186,39 +216,66 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         releases_due(&w, &a, &s, &d);
 
         /* aim: the right stick as mouse movement, curved for precision */
-        /* drift: a stick resting off centre (worn sticks) would turn the view
-           by itself. When it has stayed still, a little off centre, for 3 s,
-           that point becomes its centre; then a radial dead zone. */
-        DWORD tnow = GetTickCount();
-        if (abs(p.rx - last_rx) > 700 || abs(p.ry - last_ry) > 700) { last_rx = p.rx; last_ry = p.ry; still_since = tnow; }
-        double rawx = (p.rx - rest_x) / 32767.0, rawy = (p.ry - rest_y) / 32767.0;
-        if (tnow - still_since > 3000 && sqrt((p.rx / 32767.0) * (p.rx / 32767.0) + (p.ry / 32767.0) * (p.ry / 32767.0)) < 0.15) {
-            rest_x = p.rx; rest_y = p.ry; rawx = rawy = 0;
+        int aiming;
+        if (stick) cod1_mp_publish(stick, p.rx, p.ry, p.lt > 63);
+        /* Never feed the same movement through both paths. If this launch
+           cannot use WineMetalGL, retain controller support via SendInput. */
+        if (stick && (stick->reading || GetTickCount() - started < 10000)) {
+            aiming = hypot(p.rx, p.ry) > profile.deadzone * 32767.0;
+            if (stick->reading && reported != 1) {
+                fprintf(stderr, "Siliconium: CoD1 MP reading right stick per frame. Mouse events off.\n");
+                reported = 1;
+            }
+        } else if (cod1_mp) {
+            if (stick && !reported) {
+                fprintf(stderr, "Siliconium: CoD1 MP waiting for game input, using mouse events.\n");
+                reported = 2;
+            }
+            LARGE_INTEGER now = {0};
+            double dt = tick * 0.001;
+            if (frequency.QuadPart > 0 && QueryPerformanceCounter(&now) && last.QuadPart)
+                dt = (double)(now.QuadPart - last.QuadPart) / frequency.QuadPart;
+            last = now;
+            int dx, dy;
+            cod1_mp_look(&look, &profile, p.rx / 32767.0, p.ry / 32767.0, p.lt > 63, dt, &dx, &dy);
+            aiming = look.moving;
+            if (dx || dy) mouse(MOUSEEVENTF_MOVE, dx, dy, 0);
+        } else {
+            /* drift: a stick resting off centre (worn sticks) would turn the view
+               by itself. When it has stayed still, a little off centre, for 3 s,
+               that point becomes its centre; then a radial dead zone. */
+            DWORD tnow = GetTickCount();
+            if (abs(p.rx - last_rx) > 700 || abs(p.ry - last_ry) > 700) { last_rx = p.rx; last_ry = p.ry; still_since = tnow; }
+            double rawx = (p.rx - rest_x) / 32767.0, rawy = (p.ry - rest_y) / 32767.0;
+            if (tnow - still_since > 3000 && sqrt((p.rx / 32767.0) * (p.rx / 32767.0) + (p.ry / 32767.0) * (p.ry / 32767.0)) < 0.15) {
+                rest_x = p.rx; rest_y = p.ry; rawx = rawy = 0;
+            }
+            double rmag = sqrt(rawx * rawx + rawy * rawy), rx = 0, ry = 0;
+            if (rmag > 0.16) {
+                double scaled = fmin(1.0, (rmag - 0.16) / (1 - 0.16));
+                rx = rawx / rmag * scaled; ry = rawy / rmag * scaled;
+            }
+            double cx = rx * fabs(rx), cy = ry * fabs(ry);
+            /* acceleration as on the consoles: the aim speed builds up to the
+               stick's instead of jumping to it (about 0.15 s), slows down at once,
+               and held at full tilt the turn speeds up by half over 0.4 s */
+            DWORD now = GetTickCount();
+            double mag = sqrt(rx * rx + ry * ry);
+            if (mag > 0.93) { if (!edge_since) edge_since = now; } else edge_since = 0;
+            double boost = edge_since ? 1.0 + 0.5 * fmin(1.0, (now - edge_since) / 400.0) : 1.0;
+            double tx = cx * boost, ty = cy * boost;
+            vx += (fabs(tx) > fabs(vx) && tx * vx >= 0) ? (tx - vx) * 0.12 : (tx - vx) * 0.6;
+            vy += (fabs(ty) > fabs(vy) && ty * vy >= 0) ? (ty - vy) * 0.12 : (ty - vy) * 0.6;
+            if (!rx && fabs(vx) < 0.01) vx = 0;
+            if (!ry && fabs(vy) < 0.01) vy = 0;
+            fx += vx * 22.0;          /* counts per 8 ms tick at full tilt (~260 degrees/s at sensitivity 5) */
+            fy += -vy * 11.0;         /* up/down slower, as on the consoles */
+            LONG mx = (LONG)fx, my = (LONG)fy;
+            if (mx || my) { mouse(MOUSEEVENTF_MOVE, mx, my, 0); fx -= mx; fy -= my; }
+            aiming = rx || ry;
         }
-        double rmag = sqrt(rawx * rawx + rawy * rawy), rx = 0, ry = 0;
-        if (rmag > 0.16) {
-            double scaled = fmin(1.0, (rmag - 0.16) / (1 - 0.16));
-            rx = rawx / rmag * scaled; ry = rawy / rmag * scaled;
-        }
-        double cx = rx * fabs(rx), cy = ry * fabs(ry);
-        /* acceleration as on the consoles: the aim speed builds up to the
-           stick's instead of jumping to it (about 0.15 s), slows down at once,
-           and held at full tilt the turn speeds up by half over 0.4 s */
-        DWORD now = GetTickCount();
-        double mag = sqrt(rx * rx + ry * ry);
-        if (mag > 0.93) { if (!edge_since) edge_since = now; } else edge_since = 0;
-        double boost = edge_since ? 1.0 + 0.5 * fmin(1.0, (now - edge_since) / 400.0) : 1.0;
-        double tx = cx * boost, ty = cy * boost;
-        vx += (fabs(tx) > fabs(vx) && tx * vx >= 0) ? (tx - vx) * 0.12 : (tx - vx) * 0.6;
-        vy += (fabs(ty) > fabs(vy) && ty * vy >= 0) ? (ty - vy) * 0.12 : (ty - vy) * 0.6;
-        if (!rx && fabs(vx) < 0.01) vx = 0;
-        if (!ry && fabs(vy) < 0.01) vy = 0;
-        fx += vx * 22.0;          /* counts per 8 ms tick at full tilt (~260 degrees/s at sensitivity 5) */
-        fy += -vy * 11.0;         /* up/down slower, as on the consoles */
-        LONG mx = (LONG)fx, my = (LONG)fy;
-        if (mx || my) { mouse(MOUSEEVENTF_MOVE, mx, my, 0); fx -= mx; fy -= my; }
 
-        int rt = p.rt > 40, lt = p.lt > 40;
+        int rt = p.rt > 40, lt = p.lt > (cod1_mp ? 63 : 40);
         if (rt != fire) { mouse(rt ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP, 0, 0, 0); fire = rt; }
         if (lt != ads) {
             if (ads_key) { key(SC_KP0, lt); if (!lt) release_again(SC_KP0); }
@@ -269,11 +326,16 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         }
 
         if (pad != 4) {
-            int busy = bt || p.lt > 40 || p.rt > 40 || lx || ly || rx || ry || st.packet != last_packet;
+            int busy = bt || p.lt > 40 || p.rt > 40 || lx || ly || aiming || st.packet != last_packet;
             last_packet = st.packet;
             if (busy) idle_since = GetTickCount();
-            Sleep(GetTickCount() - idle_since > 500 ? 33 : tick);
+            Sleep(GetTickCount() - idle_since > 500 ? idle_tick : tick);
         }
+    }
+    if (stick) {
+        cod1_mp_publish(stick, 0, 0, 0);
+        UnmapViewOfFile(stick);
+        CloseHandle(owner);
     }
     timeEndPeriod(1);
     return 0;

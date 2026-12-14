@@ -1,0 +1,40 @@
+zm_transit:transit:zclassic TranZit
+zm_transit:town:zstandard Town (Survival)
+zm_transit:farm:zstandard Farm (Survival)
+zm_transit:transit:zstandard Bus Depot (Survival)
+zm_nuked:nuked:zstandard Nuketown Zombies
+zm_highrise:rooftop:zclassic Die Rise
+zm_prison:prison:zclassic Mob of the Dead
+zm_buried:processing:zclassic Buried
+zm_tomb:tomb:zclassic Origins
+mp_la Aftermath
+mp_dockside Cargo
+mp_carrier Carrier
+mp_drone Drone
+mp_express Express
+mp_hijacked Hijacked
+mp_meltdown Meltdown
+mp_overflow Overflow
+mp_nightclub Plaza
+mp_raid Raid
+mp_slums Slums
+mp_village Standoff
+mp_turbine Turbine
+mp_socotra Yemen
+mp_nuketown_2020 Nuketown 2025
+mp_downhill Downhill
+mp_mirage Mirage
+mp_hydro Hydro
+mp_skate Grind
+mp_concert Encore
+mp_magma Magma
+mp_vertigo Vertigo
+mp_studio Studio
+mp_uplink Uplink
+mp_bridge Detour
+mp_castaway Cove
+mp_paintball Rush
+mp_dig Dig
+mp_frostbite Frost
+mp_pod Pod
+mp_takeoff Takeoff

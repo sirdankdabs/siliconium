@@ -1,0 +1,23 @@
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -1136,11 +1136,4 @@
+ }
+ 
+-static UINT buf_ptr_diff(UINT left, UINT right, UINT bufsize)
+-{
+-    if(left <= right)
+-        return right - left;
+-    return bufsize - (left - right);
+-}
+-
+ /* place data from cap_buffer into provided AudioBufferList */
+ static OSStatus feed_cb(AudioConverterRef converter, UInt32 *nframes, AudioBufferList *data,
+@@ -1228,6 +1221,6 @@
+         stream->wri_offs_frames %= stream->bufsize_frames;
+         if(stream->held_frames + wanted_frames > stream->bufsize_frames){
+-            stream->lcl_offs_frames += buf_ptr_diff(stream->lcl_offs_frames, stream->wri_offs_frames,
+-                                                    stream->bufsize_frames);
++            /* A full ring starts at the next write position, already normalized. */
++            stream->lcl_offs_frames = stream->wri_offs_frames;
+             stream->held_frames = stream->bufsize_frames;
+         }else

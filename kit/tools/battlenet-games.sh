@@ -34,7 +34,7 @@ bnet_signed_in() {
 }
 
 # The Agent's database of installed games (ProgramData/Battle.net/Agent/product.db):
-# <uid>|<install folder (Windows)>|<installed 0/1>|<playable 0/1>, one per game
+# <uid>|<install folder (Windows)>|<installed 0/1>|<playable 0/1>|<installed version>, one per game
 bnet_products() {
   [ -f "$bnet_data/Agent/product.db" ] || return 0
   /usr/bin/python3 -I "$kit/tools/battlenet-products.py" "$bnet_data/Agent/product.db" 2> /dev/null
@@ -46,41 +46,48 @@ bnet_macpath() {
   [ -e "$WINEPREFIX/dosdevices/$d:" ] || return 0
   printf '%s\n' "$(cd "$WINEPREFIX/dosdevices/$d:" 2> /dev/null && pwd -P)$rest"
 }
-bnet_product_line() {
-  local uid=$1
-  bnet_products | awk -F'|' -v u="$uid" '
-    $1 == u || (u == "lazr" && ($1 == "lazarus" || tolower($1) == "lazr")) { print; exit }
-  '
-}
-bnet_gamedir() {
-  local uid exe line path
-  uid=$(bnet_field "$1" 2) exe=$(bnet_field "$1" 4)
-  [ -n "$uid" ] || return 0
-  line=$(bnet_product_line "$uid")
-  [ -n "$line" ] || return 0
-  path=$(bnet_macpath "$(printf '%s' "$line" | cut -d'|' -f2)")
-  [ -n "$path" ] && [ -f "$path/$exe" ] && echo "$path"
-}
 # installed = its download finished (Battle.net recorded the installed version)
 # and the game's program is in its folder; downloading = it is in Battle.net's
 # list but its first download has not finished.
-# Not Battle.net's "playable" flag: under Wine the Agent clears it at every
+# The "playable" flag alone is insufficient: under Wine the Agent clears it at every
 # start after the install, "Build marked non-playable for viper: Permissions
 # check failure (2123)" (it cannot check or fix the folder's permissions: its
 # helper service fails, "validate_helper_service … Failed Install Handler -
 # 2110"), with the game complete and current (local_version = current_version);
 # Battle.net still starts it (`--exec="launch VIPR"`, measured 2026-11-22). The
 # version stays empty during the first download (Agent log: local_version "").
-bnet_state() {
-  local uid line
-  uid=$(bnet_field "$1" 2)
-  line=$(bnet_product_line "$uid")
-  [ -n "$line" ] || { echo missing; return; }
-  if { [ "$(printf '%s' "$line" | cut -d'|' -f4)" = 1 ] \
-       || { [ "$(printf '%s' "$line" | cut -d'|' -f3)" = 1 ] && [ -n "$(printf '%s' "$line" | cut -d'|' -f5)" ]; }; } \
-     && [ -n "$(bnet_gamedir "$1")" ]; then echo installed
-  else echo downloading; fi
+# Resolve both columns against the same Agent snapshot. product.db can
+# change between polls, including during the first download.
+bnet_read_product() {
+  local uid=$1 exe=$2 products=$3 key win installed playable version path
+  bnet_status=missing bnet_folder=
+  while IFS='|' read -r key win installed playable version; do
+    case "$uid:$key" in
+      lazr:lazarus|lazr:[Ll][Aa][Zz][Rr]|"$uid:$uid") ;;
+      *) continue ;;
+    esac
+    bnet_status=downloading
+    path=$(bnet_macpath "$win")
+    if [ -n "$path" ] && [ -f "$path/$exe" ]; then
+      bnet_folder=$path
+      if [ "$playable" = 1 ] || { [ "$installed" = 1 ] && [ -n "$version" ]; }; then
+        bnet_status=installed
+      fi
+    fi
+    break
+  done <<< "$products"
 }
+bnet_lookup() {
+  local id uid code exe name
+  bnet_status=missing bnet_folder=
+  while read -r id uid code exe name; do
+    [ "$id" = "$1" ] || continue
+    bnet_read_product "$uid" "$exe" "$(bnet_products)"
+    break
+  done < <(bnet_catalog)
+}
+bnet_state() { bnet_lookup "$1"; echo "$bnet_status"; }
+bnet_gamedir() { bnet_lookup "$1"; if [ -n "$bnet_folder" ]; then printf '%s\n' "$bnet_folder"; fi; }
 
 # Battle.net's app: Battle.net.exe in its folder starts the newest version it
 # keeps beside it (Battle.net.<build>\Battle.net.exe; 2.53.8, 32-bit, with

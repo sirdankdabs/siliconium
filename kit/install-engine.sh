@@ -17,7 +17,7 @@
 #  - our xinput1_3.dll: controller vibration without input delay;
 #  - Khronos' MoltenVK (1.4.2 on macOS 26+, 1.4.1 before) behind our
 #    persistent shader cache (mvkcache);
-#  - athei's x87sidecar, its latest release (fast x87 maths under Rosetta);
+#  - athei's x87sidecar, bundled patched build or a newer installed release (fast x87 maths under Rosetta);
 #  - Wine's loader declared a game, so macOS turns Game Mode on.
 #
 # Environment: SIL_HOME (default: ~/Library/Application Support/Siliconium),
@@ -33,7 +33,14 @@ cx_zip_url="https://media.codeweavers.com/pub/crossover/cxmac/demo/crossover-$cx
 cx_zip_sha256=8688e0848c4e5f79f1cc351cb52d32447da00c6c00cfd3b4bb2d164d44589a26
 engine="$home/engine"
 downloads="$home/downloads"
-trap 'rmdir "$downloads" 2> /dev/null || true' EXIT   # (left empty: nothing is kept there)
+mkdir -p "$home"
+# Only one installer may own engine.new or the shared download staging area.
+# shlock also recovers locks left by a process that no longer exists.
+install_lock="$home/.engine-install.pid"
+/usr/bin/shlock -p $$ -f "$install_lock" ||
+  { echo "ERROR: Cannot lock the engine installer. Check for another install or a read-only data folder." >&2; exit 1; }
+x87_tmp=
+trap 'if [ -n "$x87_tmp" ]; then rm -rf "$x87_tmp"; fi; rm -f "$install_lock"; rmdir "$downloads" 2> /dev/null || true' EXIT
 cx_version_wanted=26.3
 engine_version=0.2.3
 # published as an asset of the Siliconium 1.0.0 release; that release must stay
@@ -51,13 +58,16 @@ x87_fallback_sha=e18d1c2443f1440ae5a8e137dd0c85ec33e53506b6760467582609412210661
 
 step() { printf '==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+. "$kit/tools/digest.sh"
+sha() { sil_digest_file "$1"; }
 fetch() { # url file sha256
-  if [ ! -f "$2" ] || [ "$(sha "$2")" != "$3" ]; then
-    curl -fsSL --retry 3 -o "$2.part" "$1" || { rm -f "$2.part"; die "cannot download $1"; }
-    mv -f "$2.part" "$2"
+  if [ -f "$2" ] && [ "$(sha "$2")" = "$3" ]; then return 0; fi
+  curl -fsSL --retry 3 -o "$2.part" "$1" || { rm -f "$2.part"; die "cannot download $1"; }
+  if [ "$(sha "$2.part")" != "$3" ]; then
+    rm -f "$2.part"
+    die "$(basename "$2"): SHA-256 does not match"
   fi
-  [ "$(sha "$2")" = "$3" ] || die "$(basename "$2"): SHA-256 does not match"
+  mv -f "$2.part" "$2"
 }
 
 x87_is_newer() { # true if $1 > $2 numerically (ignoring leading 'v')
@@ -71,43 +81,60 @@ sys.exit(0 if a > b else 1)
 PY
 }
 
-x87_install() { # into $1/bin: newest of bundled patched x87sidecar or athei's latest release
-  local dest=$1 tag sha url tmp json bundled="$kit/payload/x87/x87sidecar" bundled_ver=""
+x87_install() { # into $1/bin; only an explicit update may select a new upstream binary
+  local dest=$1 tag= sha= url tmp json bundled="$kit/payload/x87/x87sidecar" bundled_ver="" installed=
   [ -x "$bundled" ] && [ -f "$kit/payload/x87/VERSION" ] && bundled_ver=$(tr -d '\r\n' < "$kit/payload/x87/VERSION")
-  json=$(curl -fsSL https://api.github.com/repos/athei/x87sidecar/releases/latest 2>/dev/null || true)
-  tag=$(printf '%s' "$json" | /usr/bin/python3 -I -c 'import json,sys
-try: print(json.load(sys.stdin)["tag_name"])
-except Exception: pass' 2>/dev/null)
-  sha=$(printf '%s' "$json" | /usr/bin/python3 -I -c 'import json,sys
+  if [ -x "$engine/bin/x87sidecar" ] && [ -f "$engine/x87sidecar.version" ]; then
+    installed=$(cat "$engine/x87sidecar.version")
+  fi
+  if [ "${2:-}" = --update-x87 ]; then
+    json=$(curl -fsSL --connect-timeout 5 --max-time 20 https://api.github.com/repos/athei/x87sidecar/releases/latest 2>/dev/null || true)
+    read -r tag sha < <(printf '%s' "$json" | /usr/bin/python3 -I -c 'import json, re, sys
 try:
     r = json.load(sys.stdin)
-    print(next(a["digest"].split(":")[1] for a in r["assets"] if a["name"] == "x87sidecar.tar.xz"))
-except Exception: pass' 2>/dev/null)
-  tmp=$(mktemp -d)
-  # Prefer Siliconium's bundled patched build (PR #54/#57 fixes) unless upstream
-  # published a strictly newer official release.
+    tag = r["tag_name"]
+    digest = next(a["digest"] for a in r["assets"] if a["name"] == "x87sidecar.tar.xz")
+    if re.fullmatch(r"v[0-9]+(?:\.[0-9]+)+", tag) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        print(tag, digest[7:])
+except (ValueError, KeyError, TypeError, StopIteration):
+    pass' 2>/dev/null) || die "could not verify the x87 release metadata; the installed version is unchanged"
+  fi
+  # Preserve a newer existing accelerator during repairs and when offline.
   if [ -n "$bundled_ver" ] && { [ -z "$tag" ] || ! x87_is_newer "$tag" "$bundled_ver"; }; then
     tag=$bundled_ver
+  fi
+  if [ -n "$installed" ] && { [ -z "$tag" ] || x87_is_newer "$installed" "$tag"; }; then
+    tag=$installed
+  fi
+  if [ "$dest" = "$engine" ] && [ -n "$installed" ] && [ "$installed" = "$tag" ]; then
+    step "x87sidecar $tag is already installed"
+    return 0
+  fi
+  tmp=$(mktemp -d "$dest/.x87.XXXXXX")
+  x87_tmp=$tmp
+  if [ -n "$bundled_ver" ] && [ "$tag" = "$bundled_ver" ]; then
     cp -p "$bundled" "$tmp/x87sidecar"
-  elif [ -x "$engine/bin/x87sidecar" ] && [ -f "$engine/x87sidecar.version" ] &&
-       { [ -z "$tag" ] || [ "$tag" = "$(cat "$engine/x87sidecar.version")" ]; }; then
-    tag=$(cat "$engine/x87sidecar.version")
+  elif [ -n "$installed" ] && [ "$tag" = "$installed" ]; then
     cp -p "$engine/bin/x87sidecar" "$tmp/x87sidecar"
   else
-    if [ -z "$tag" ] || [ -z "$sha" ]; then tag=$x87_fallback_tag sha=$x87_fallback_sha; fi
+    if [ -z "$tag" ]; then tag=$x87_fallback_tag sha=$x87_fallback_sha; fi
     url="https://github.com/athei/x87sidecar/releases/download/$tag/x87sidecar.tar.xz"
     fetch "$url" "$downloads/x87sidecar-$tag.tar.xz" "$sha"
     tar -xJf "$downloads/x87sidecar-$tag.tar.xz" -C "$tmp"
     rm -f "$downloads/x87sidecar-$tag.tar.xz"
   fi
+  [ -x "$tmp/x87sidecar" ] && [ ! -L "$tmp/x87sidecar" ] || die "invalid x87 accelerator"
   xattr -d com.apple.quarantine "$tmp/x87sidecar" 2>/dev/null || true
   if ! "$tmp/x87sidecar" --probe > /dev/null 2>&1; then
+    [ "${2:-}" != --update-x87 ] || die "x87sidecar $tag failed its probe. Keeping the installed version."
     echo "note: x87sidecar $tag does not support this Rosetta; the games will run without x87 acceleration" >&2
   fi
   mkdir -p "$dest/bin"
   mv -f "$tmp/x87sidecar" "$dest/bin/x87sidecar"
   rm -rf "$tmp"
-  echo "$tag" > "$dest/x87sidecar.version"
+  x87_tmp=
+  echo "$tag" > "$dest/x87sidecar.version.new"
+  mv -f "$dest/x87sidecar.version.new" "$dest/x87sidecar.version"
   step "x87sidecar $tag installed"
 }
 
@@ -115,7 +142,13 @@ except Exception: pass' 2>/dev/null)
 if [ "${1:-}" = --update-x87 ]; then
   [ -d "$engine/lib/wine" ] || die "the engine is not installed yet"
   mkdir -p "$downloads"
-  x87_install "$engine"
+  x87_install "$engine" --update-x87
+  tag=$(cat "$engine/x87sidecar.version")
+  if [ -f "$engine/siliconium.version" ]; then
+    awk -v tag="$tag" '/^x87sidecar=/{found=1; print "x87sidecar=" tag; next} {print}
+      END {if (!found) print "x87sidecar=" tag}' "$engine/siliconium.version" > "$engine/siliconium.version.new"
+    mv -f "$engine/siliconium.version.new" "$engine/siliconium.version"
+  fi
   exit 0
 fi
 
@@ -125,6 +158,8 @@ step "Checking this Mac"
 /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null ||
   die "Rosetta 2 is missing. Install it with: softwareupdate --install-rosetta --agree-to-license"
 mkdir -p "$home" "$downloads"
+. "$kit/tools/engine-swap.sh"
+sil_recover_engine "$engine" || die "cannot restore the previous engine"
 new="$engine.new"
 rm -rf "$new"
 
@@ -132,22 +167,27 @@ rm -rf "$new"
 . "$kit/tools/dl-progress.sh"
 own=
 archive=${SIL_ENGINE_ARCHIVE:-"$downloads/siliconium-engine-$engine_version.tar.xz"}
-if [ ! -f "$archive" ] || [ "$(sha "$archive")" != "$engine_sha" ]; then
+archive_ready=0
+if [ -f "$archive" ] && [ "$(sha "$archive")" = "$engine_sha" ]; then
+  archive_ready=1
+else
   step "Downloading the Siliconium engine $engine_version (~130 MB)"
-  if sil_curl_progress "Downloading Siliconium engine $engine_version" 130 "$archive.part" -fsSL --retry 3 "$engine_url"; then
+  if sil_curl_progress "Downloading Siliconium engine $engine_version" 130 "$archive.part" -fsSL --retry 3 "$engine_url" &&
+     [ "$(sha "$archive.part")" = "$engine_sha" ]; then
     mv -f "$archive.part" "$archive"
+    archive_ready=1
   fi
   rm -f "$archive.part"
   # (the archive is not kept after an install: an update downloads it again)
   # An update that cannot download it keeps the installed engine of this
   # version as it is, rather than switching it to CrossOver's runtime
-  if { [ ! -f "$archive" ] || [ "$(sha "$archive")" != "$engine_sha" ]; } &&
+  if [ "$archive_ready" = 0 ] &&
      grep -qx "base=own $engine_version" "$engine/siliconium.version" 2>/dev/null; then
     rm -rf "$new"
     die "could not download the Siliconium engine (check your internet connection and try again); the installed engine stays as it is"
   fi
 fi
-if [ -f "$archive" ] && [ "$(sha "$archive")" = "$engine_sha" ]; then
+if [ "$archive_ready" = 1 ]; then
   step "Unpacking the engine"
   tmp=$(mktemp -d)
   tar -xJf "$archive" -C "$tmp" || die "cannot unpack the engine"
@@ -173,13 +213,13 @@ if ! cx_ok "$cx_app"; then
   cx_app="$downloads/CrossOver-$cx_zip_version.app"
   if ! cx_ok "$cx_app"; then
     zip="$downloads/crossover-$cx_zip_version.zip"
-    if [ ! -f "$zip" ] || [ "$(shasum -a 256 "$zip" | cut -d' ' -f1)" != "$cx_zip_sha256" ]; then
+    if [ ! -f "$zip" ] || [ "$(sha "$zip")" != "$cx_zip_sha256" ]; then
       step "Downloading CrossOver $cx_zip_version's runtime from CodeWeavers (~390 MB)"
       sil_curl_progress "Downloading CrossOver $cx_zip_version runtime" 390 "$zip.part" -fsSL -C - --retry 3 "$cx_zip_url" ||
         sil_curl_progress "Downloading CrossOver $cx_zip_version runtime" 390 "$zip.part" -fsSL --retry 3 "$cx_zip_url" || die "could not download CrossOver from codeweavers.com"
+      [ "$(sha "$zip.part")" = "$cx_zip_sha256" ] || { rm -f "$zip.part"; die "the CrossOver download is damaged; try again"; }
       mv -f "$zip.part" "$zip"
     fi
-    [ "$(shasum -a 256 "$zip" | cut -d' ' -f1)" = "$cx_zip_sha256" ] || { rm -f "$zip"; die "the CrossOver download is damaged; try again"; }
     step "Unpacking the runtime"
     rm -rf "$downloads/cx.tmp"; mkdir -p "$downloads/cx.tmp"
     ditto -x -k "$zip" "$downloads/cx.tmp" || die "cannot unpack the CrossOver download"
@@ -303,17 +343,14 @@ EOF
 # writes: Gatekeeper then stops Wine from loading the engine's libraries
 # ("winemetal.so Not Opened"). The engine is Siliconium's own: clear the flag.
 xattr -dr com.apple.quarantine "$new" 2>/dev/null || true
-rm -rf "$engine.old"
-[ -d "$engine" ] && mv "$engine" "$engine.old"
-mv "$new" "$engine"
-rm -rf "$engine.old"
+sil_replace_engine "$engine" "$new" || die "could not switch to the new engine; the previous installation was preserved"
 # Nothing the install downloaded is kept (an update takes Wine Gecko, MoltenVK
 # and the x87 accelerator from this engine and downloads the engine again),
 # nor what earlier builds kept there (Steam's installer). A CrossOver the
 # player installed is never touched: only Siliconium's own download of it.
 rm -f "$downloads"/siliconium-engine-*.tar.xz "$downloads"/wine-gecko-*.tar.xz \
   "$downloads"/MoltenVK-macos-*.tar "$downloads"/x87sidecar-*.tar.xz \
-  "$downloads"/SteamSetup.exe "$downloads"/*.part
+  "$downloads"/SteamSetup.exe
 rm -rf "$downloads"/CrossOver-*.app "$downloads/cx.tmp"
 rmdir "$downloads" 2>/dev/null || true
 step "Engine ready"

@@ -73,23 +73,3 @@
      free( nt_name.Buffer );
      return status;
  }
-@@ -2273,6 +2318,19 @@
-                 return STATUS_INVALID_PARAMETER;
-             }
-             execute_flags = *(ULONG *)info;
-+#ifdef __APPLE__
-+            {
-+                /* bo: under Rosetta, make pages executable when code runs from
-+                 * them instead of all at once (BO_EXEC_ON_DEMAND=0: all at once) */
-+                const char *env = getenv( "BO_EXEC_ON_DEMAND" );
-+                if (enable && is_wow64() && (!env || *env != '0'))
-+                {
-+                    virtual_set_exec_on_demand( TRUE );
-+                    break;
-+                }
-+                virtual_set_exec_on_demand( FALSE );
-+            }
-+#endif
-             virtual_set_force_exec( enable );
-         }
-         break;

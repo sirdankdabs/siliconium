@@ -210,7 +210,7 @@ struct LaunchTarget: Equatable, Sendable {
             let year = title?.year ?? ""
             let badge = title?.badge ?? "Own"
             let colors = title?.colors ?? Game.ownFiles.colors
-            let modeTitle = modeId == "mp" ? "Multiplayer" : (title?.mode.title ?? "Campaign")
+            let modeTitle = title?.additionalModes.first { $0.id == modeId }?.title ?? title?.mode.title ?? "Campaign"
             let fixes = (title?.mods ?? []).filter { Self.fixApplies($0, toMode: modeId, titleId: gameId) }
             let effectiveFix: SteamTitle.Mod? = {
                 if let ov = fixOverride {
@@ -289,6 +289,7 @@ struct LaunchTarget: Equatable, Sendable {
         case "cod1plus": return "COD1+"
         case "cod1plus_iwpad": return "COD1+ + PAD"
         case "cleanops": return "CLEAN OPS"
+        case "t7patch": return "T7 PATCH"
         case "iw7mod": return "IW7-MOD"
         case "shield": return "SHIELD"
         case "h2mod": return "H2-MOD"
@@ -299,6 +300,7 @@ struct LaunchTarget: Equatable, Sendable {
     static func fixApplies(_ mod: SteamTitle.Mod, toMode modeId: String, titleId: String) -> Bool {
         switch mod.id {
         case "cod1plus": return modeId == "mp"
+        case "t7patch": return titleId == "bo3" && modeId == "sp"
         case "cod1plus_iwpad": return modeId == "sp" || modeId == "mp"
         case "iw3spmod", "t6spmod", "t4me", "iwpad", "mw2enhanced", "mw2enhanced_iwpad": return modeId == "sp"
         case "cleanops", "iw7mod", "shield", "h2mod": return true
@@ -316,7 +318,6 @@ enum LaunchCommand: Equatable {
 
 enum LaunchCommandParser {
     private static let steamIds = Set(SteamTitle.catalog.map(\.id))
-    private static let ownIds = Set(OwnGameTitle.catalog.map(\.id))
     private static let bnetIds = Set(BattleNetTitle.catalog.map(\.id))
     private static let plutoniumIds: Set<String> = ["waw", "bo1", "bo2", "iw5"]
 
@@ -454,8 +455,9 @@ enum LaunchCommandParser {
         case "own", "offline":
             guard let rawGame = t1 else { return nil }
             let game = normalizeCatalogId(rawGame)
-            guard ownIds.contains(game) else { return nil }
-            let mode = game == "mw19" ? "play" : ((game == "cod1" && (t2 == "mp" || t2 == "multiplayer")) ? "mp" : "sp")
+            guard let title = OwnGameTitle.catalog.first(where: { $0.id == game }) else { return nil }
+            let requested = normalizeSteamMode(t2, game: game)
+            let mode = title.additionalModes.first { $0.id == requested }?.id ?? title.mode.id
             return .play(LaunchTarget(source: .own, gameId: game, modeId: mode, fixOverride: fixOverride, stayOpen: stayOpen))
 
         case "iw4x", "iw4":
@@ -1208,7 +1210,8 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             let sub = NSMenu(title: "Steam Library")
             for title in steamReady {
-                for mode in title.modes {
+                let fix = state.steamMod(title)?.id
+                for mode in title.modes where SteamTitle.modeRestriction(title.id, mode.id, fix: fix) == nil {
                     let label = title.modes.count > 1 ? "\(title.title) — \(mode.title)" : title.title
                     addItem(label, target: LaunchTarget(source: .steam, gameId: title.id, modeId: mode.id), to: sub)
                 }
@@ -1230,6 +1233,7 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
         // Offline ("Your Own Game Files") ready games
         let ownReady = OwnGameTitle.catalog.filter {
             state.engineInstalled && state.ownFolder(for: $0) != nil && ($0.id != "mw19" || state.bo7Status.gptk4Installed)
+                && SteamTitle.modeRestriction($0.id, $0.mode.id, fix: state.ownMod($0)?.id) == nil
         }
         if !ownReady.isEmpty {
             if !menu.items.isEmpty { menu.addItem(.separator()) }

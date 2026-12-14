@@ -23,8 +23,9 @@ step() { printf '==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 fetch() {  # fetch <url> <file> <sha256>
   [ -f "$2" ] && [ "$(shasum -a 256 "$2" | cut -d' ' -f1)" = "$3" ] && return 0
-  curl -fL --retry 3 -o "$2.part" "$1" && mv -f "$2.part" "$2"
-  [ "$(shasum -a 256 "$2" | cut -d' ' -f1)" = "$3" ] || die "checksum mismatch: $2"
+  curl -fL --retry 3 -o "$2.part" "$1" || die "download failed: $2"
+  [ "$(shasum -a 256 "$2.part" | cut -d' ' -f1)" = "$3" ] || die "checksum mismatch: $2"
+  mv -f "$2.part" "$2"
 }
 
 cx_src_url=https://media.codeweavers.com/pub/crossover/source/crossover-sources-26.3.0.tar.gz
@@ -36,26 +37,39 @@ mono_sha=a16606ef0724202e6a6848ece6e0cbba64d11e2f11aefe744af1d93c6d9f99bb
 
 mkdir -p "$work/downloads"
 cd "$work"
+work=$PWD
 step "Downloading sources"
 fetch "$cx_src_url" downloads/crossover-sources-26.3.0.tar.gz "$cx_src_sha"
 fetch "$tpl_url" downloads/Template-1.0.24.tar.xz "$tpl_sha"
 fetch "$mono_url" downloads/wine-mono-10.4.1-x86.tar.xz "$mono_sha"
 
+# A changed patch set cannot reuse a stale source tree or object files.
+# Keep older caches intact for incremental builds and rollback.
+key=$(bash "$root/engine/wine-patches.sh" --digest)
+[[ "$key" =~ ^[0-9a-f]{64}$ ]] || die "invalid source cache key"
+downloads="$work/downloads"
+work="$work/builds/$key"
+mkdir -p "$work"
+cd "$work"
 if [ ! -f src/.patched ]; then
   step "Unpacking Wine and applying our patches"
-  rm -rf src unpack; mkdir unpack
-  tar -xzf downloads/crossover-sources-26.3.0.tar.gz -C unpack
-  mv "$(find unpack -maxdepth 3 -type f -name configure.ac -path '*wine*' -exec dirname {} \; | head -1)" src
-  rm -rf unpack
-  for p in "$root"/kit/patches/wine-*.patch; do
-    (cd src && patch -p1 < "$p") > /dev/null || die "patch failed: $p"
-  done
-  touch src/.patched
+  unpack=$(mktemp -d "$work/unpack.XXXXXX")
+  trap 'rm -rf "$unpack"' EXIT
+  tar -xzf "$downloads/crossover-sources-26.3.0.tar.gz" -C "$unpack"
+  bash "$root/engine/wine-patches.sh" "$unpack/sources/wine"
+  touch "$unpack/sources/wine/.patched"
+  [ ! -e src ] || die "source tree already exists"
+  mv "$unpack/sources/wine" src
+  rm -rf "$unpack"
+  trap - EXIT
 fi
 if [ ! -d template ]; then
-  mkdir template; tar -xJf downloads/Template-1.0.24.tar.xz -C template
+  tmp=$(mktemp -d "$work/template.XXXXXX")
+  tar -xJf "$downloads/Template-1.0.24.tar.xz" -C "$tmp"
+  mv "$tmp" template
 fi
 F=$(find "$work/template" -maxdepth 3 -type d -name Frameworks -path '*Contents*' | head -1)
+[ -n "$F" ] || die "cannot locate template frameworks"
 
 step "Configuring"
 export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -78,7 +92,7 @@ ln -sfn "$F" lib64; ln -sf "$F/libfreetype.dylib" libfreetype.dylib
 step "Compiling (about 30 minutes)"
 make -j"$(sysctl -n hw.ncpu)" > ../make.log 2>&1 || die "build failed (see $work/make.log)"
 cd ..
-"$root/engine/pack-engine.sh" "$work/obj" "$F" downloads/wine-mono-10.4.1-x86.tar.xz \
+"$root/engine/pack-engine.sh" "$work/obj" "$F" "$downloads/wine-mono-10.4.1-x86.tar.xz" \
   "$root/dist/siliconium-engine-$version.tar.xz"
 
 # winegstreamer (Media Foundation's decoders, kit/payload) is built apart:

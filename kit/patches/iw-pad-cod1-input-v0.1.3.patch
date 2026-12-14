@@ -1,0 +1,212 @@
+--- a/src/iw-pad.cpp
++++ b/src/iw-pad.cpp
+@@ -15,6 +15,7 @@
+ #include <cstdarg>
+ #include <cstring>
+ #include <iterator>
++#include "iw-pad-cod1-input.hpp"
+ 
+ #ifndef _WIN64
+ // x86 is MSVC usercall in two places, with different registers per game:
+@@ -658,6 +659,25 @@
+ };
+ const Game* g;
+ 
++bool cod1_sp() {
++#ifndef _WIN64
++  return g->q3 == &kCod1 || g->q3 == &kCod1_15;
++#else
++  return false;
++#endif
++}
++
++cod1_input::LookClock cod1Clock;
++float cod1_frame_seconds(int engineMs) {
++  static const int64_t frequency = [] {
++    LARGE_INTEGER f{};
++    return QueryPerformanceFrequency(&f) ? f.QuadPart : 0LL;
++  }();
++  LARGE_INTEGER now{};
++  QueryPerformanceCounter(&now);
++  return cod1Clock.seconds(now.QuadPart, frequency, engineMs);
++}
++
+ constexpr int K_ENTER = 13, K_ESCAPE = 27, K_UP = 154, K_DOWN = 155, K_LEFT = 156, K_RIGHT = 157, K_MOUSE1 = 200,
+   K_MOUSE2 = 201;
+ constexpr int KEYCATCH_CONSOLE = 0x1;
+@@ -923,6 +943,7 @@
+   switch (b) {
+     case A: return K_ENTER;
+     case B: case START: return K_ESCAPE;
++    case BACK: return cod1_sp() ? K_ESCAPE : 0;
+     case DUP: case LUP: return K_UP;
+     case DDOWN: case LDOWN: return K_DOWN;
+     case DLEFT: case LLEFT: return K_LEFT;
+@@ -970,10 +991,14 @@
+   for (int i = *reinterpret_cast<int*>(ui(m.count)) - 1; i >= 0 && !menu; i--)
+     if (stack[i] && (field<unsigned>(stack[i], m.flags) & 6) == 6) menu = stack[i];
+   if (!menu) { if (dir == 0) logmsg("menu focus: no focused menu"); return false; }
++  auto cursor = reinterpret_cast<int*>(dc + m.cursorOff);
++  const int oldX = cursor[0], oldY = cursor[1];
+   auto items = reinterpret_cast<uint8_t**>(menu + m.items);
+   int n = field<int>(menu, m.itemCount), cur = field<int>(menu, m.cursorItem), focused = -1;
++  const unsigned focusMask = cod1_sp() ? 6u : 2u;  // CoD1 retains focus flags on hidden items
+   for (int i = 0; i < n; i++)
+-    if (items[i] && (field<unsigned>(items[i], m.flags) & 2)) cur = focused = i;
++    if (items[i] && (field<unsigned>(items[i], m.flags) & focusMask) == focusMask) cur = focused = i;
++  if (cod1_sp() && focused < 0) cur = -1;
+   bool first = dir == 0;  // just make sure something has focus (ENTER only acts on the focused item)
+   if (first) {
+     if (focused >= 0) return true;
+@@ -986,7 +1011,6 @@
+     auto r = reinterpret_cast<float*>(field<int>(it, m.type) == 0 ? it + m.textRect : it);
+     float x = r[0] + r[2] * 0.5f, y = field<int>(it, m.type) == 0 ? r[1] - r[3] * 0.5f : r[1] + r[3] * 0.5f;
+     if (r[2] <= 0 || r[3] <= 0) return false;  // not laid out (never drawn)
+-    auto cursor = reinterpret_cast<int*>(dc + m.cursorOff);
+     cursor[0] = int(x); cursor[1] = int(y);
+     auto& vm = *at<void**>(m.currentVm);
+     void* saved = vm;
+@@ -1016,6 +1040,10 @@
+     if (try_item(menu, (raw % n + n) % n)) return true;
+   }
+   if (dir == 0 || first) logmsg("menu focus: nothing focusable (%d items)", n);
++  if (cod1_sp()) {
++    cursor[0] = oldX; cursor[1] = oldY;
++    return false;  // let the engine handle lists and custom menus
++  }
+   return !first;  // up/down with nothing focusable: swallowed like the stock menus do
+ }
+ 
+@@ -1069,6 +1097,27 @@
+ 
+ void send_key(int key, bool down) {
+ #ifndef _WIN64
++  if (cod1_sp() && key >= K_UP && key <= K_RIGHT) {
++    // Pair every forwarded key-down with its key-up, even across a menu change.
++    static bool forwarded[4]{};
++    bool& sent = forwarded[key - K_UP];
++    if (!down) {
++      if (!sent) return;
++      sent = false;
++    } else {
++      if (*at<int*>(g->keyCatchers) & g->keyCatchUi) {
++        if (key == K_UP || key == K_DOWN) {
++          if (q3_menu_step(key == K_DOWN ? 1 : -1)) return;
++        } else {
++          int r = q3_menu_adjust(key == K_RIGHT ? 1 : -1);
++          if (r == 2) send_key(K_ENTER, true), send_key(K_ENTER, false);
++          if (r) return;
++        }
++      }
++      sent = true;
++    }
++    return call_key_event_uo(g->keyEvent + slide, key, down, now_ms());
++  }
+   if (g->q3 && g->q3->menus && (key == K_UP || key == K_DOWN) && (*at<int*>(g->keyCatchers) & g->keyCatchUi)) {
+     if (!down) return;
+     if (q3_menu_step(key == K_DOWN ? 1 : -1)) return;
+@@ -1193,9 +1242,15 @@
+   int catchers = *at<int*>(g->keyCatchers);
+   bool console = catchers & KEYCATCH_CONSOLE, menu = catchers & g->keyCatchUi;
+   int now = now_ms();
++  static cod1_input::Direction stickDirection = cod1_input::neutral;
++  const bool cod1Menu = cod1_sp() && menu && !console && pad.connected && ownb(gpad_enabled, true);
++  if (cod1_sp() && (menu || console || !pad.connected || !ownb(gpad_enabled, true))) cod1Clock.last = 0;
++  stickDirection = cod1Menu ? cod1_input::navigate(stickDirection, pad.lx, pad.ly, pad.rx, pad.ry,
++      btn_down(DUP) || btn_down(DDOWN) || btn_down(DLEFT) || btn_down(DRIGHT)) : cod1_input::neutral;
+   for (int b = 0; b < BTN_COUNT; b++) {
+     auto& s = btn[b];
+     bool down = !console && ownb(gpad_enabled, true) && btn_down(b);
++    if (cod1Menu && b >= LUP) down = stickDirection == cod1_input::up + (b - LUP);
+     if (!menu && !s.sentKey && (q3_quick_grenade(b, down, now) || q3_hold_button(b, down, now))) continue;
+     int want = down ? (menu ? menu_key(b) : game_key(b)) : 0;
+     // a "Click to ..." screen (CoD2 pregame: one full-screen button) takes a click anywhere
+@@ -1385,9 +1440,9 @@
+   if (dvb(GRAPH_ENABLED, true)) {
+     int gi = dvi(GRAPH_INDEX, 3);
+     float defl = std::fmin(1.0f, std::sqrt(px * px + yx * yx));
+-    if (gi >= 0 && gi < 4) { float s = graph_eval(gi, defl); px *= s; yx *= s; }
++    if (gi >= 0 && gi < 4) { float s = cod1_sp() ? cod1_input::response(defl) : graph_eval(gi, defl); px *= s; yx *= s; }
+   }
+-  if (dvb(SCALE_VIEW_AXIS, true)) {
++  if (!cod1_sp() && dvb(SCALE_VIEW_AXIS, true)) {
+     float ap = std::fabs(px), ay = std::fabs(yx);
+     if (ap <= ay) px *= 1.0f - (ay - ap); else yx *= 1.0f - (ap - ay);
+   }
+@@ -1408,7 +1463,7 @@
+   float dP = std::fabs(px) * rateP, dY = std::fabs(yx) * rateY;
+   float& pd = aa.pitchDelta();
+   float& yd = aa.yawDelta();
+-  if (dvb(ACCEL_ENABLED, true)) {
++  if (!cod1_sp() && dvb(ACCEL_ENABLED, true)) {
+     float accel = dvf(ACCEL_LERP, 1200) * sens;
+     pd = dP <= pd ? dP : linear_track(dP, pd, accel, dt);
+     yd = dY <= yd ? dY : linear_track(dY, yd, accel, dt);
+@@ -2494,13 +2549,19 @@
+   }
+ 
+   // CL_MouseMove skips look on these conditions too
+-  if (*at<int*>(g->frameMsec) == 0 || (*at<unsigned*>(g->snapFlags) & g->noLookMask)) return;
++  if (*at<unsigned*>(g->snapFlags) & g->noLookMask) {
++    if (cod1_sp()) cod1Clock.last = 0;
++    return;
++  }
++  if (!cod1_sp() && *at<int*>(g->frameMsec) == 0) return;
+   if (g->noLookFlags && (*at<unsigned*>(g->noLookFlags) & 1)) return;
+   float& pitch = *at<float*>(g->viewPitch);
+   float& yaw = *at<float*>(g->viewYaw);
+ #ifndef _WIN64
+   if (g->q3) {
+-    frametime = *at<int*>(g->frameMsec) * 0.001f;
++    const int engineMs = *at<int*>(g->frameMsec);
++    frametime = cod1_sp() ? cod1_frame_seconds(engineMs) : engineMs * 0.001f;
++    if (cod1_sp() && frametime <= 0) return;
+     return apply_look(q3_aim(frametime), *reinterpret_cast<int*>(cmd + 4), frametime, pitch, yaw);
+   }
+ #endif
+@@ -2823,7 +2884,7 @@
+   // the rows go right after Look's last row in the item list, which is also the d-pad order
+   int at = 0;
+   for (int j = 0; j < count; j++) if (std::fabs(field<float>(src[j], L.rectY) - lastRow) < 5) at = j + 1;
+-  uint8_t *added[40], *beforeSlider[1];
++  uint8_t *added[40], *beforeSlider[1]{};
+   int c = 0, nAdded = 0, nBefore = 0, s = 0;
+   p->nBars = p->nValues = 0;
+   auto copy = [&](uint8_t* from, float dy) {  // copy of from, moved down by dy
+@@ -3274,6 +3335,7 @@
+   static bool first = true;
+   if (first) {
+     first = false; register_dvars(); logmsg("dvars registered");
++    if (cod1_sp()) logmsg("CoD1: controller menu navigation and high-resolution look enabled");
+     load_our_zone();
+     make_glyphs();
+ #ifndef _WIN64
+@@ -3321,9 +3383,17 @@
+   }
+ #endif
+   if (set != glyphSet) { show_glyph_set(set); glyphSet = set; }
+-  at<Com_EventLoop_t>(g->eventLoop)();
++  if (!cod1_sp()) at<Com_EventLoop_t>(g->eventLoop)();
+ }
+ 
++// CoD1 consumes the event timestamp. Process queued mouse motion first so
++// it can't undo a controller step in this frame. Preserve the return value.
++int cod1_event_loop() {
++  int time = at<int (*)()>(g->eventLoop)();
++  hk_Com_EventLoop();
++  return time;
++}
++
+ // rel32 calls can only reach +-2GB, so route them through an absolute jump placed near the exe
+ // (x86: everything is in reach, call the hook directly)
+ void* near_jump(uintptr_t addr, void* target) {
+@@ -4653,7 +4723,8 @@
+   bool ok = true;
+   ok &= patch_call(g->callMouseMove, g->mouseMove, mouse);
+   ok &= patch_call(g->callRemoteMove, g->remoteMove, remote);
+-  for (auto site : g->callEventLoop) ok &= patch_call(site, g->eventLoop, reinterpret_cast<void*>(hk_Com_EventLoop));
++  auto loop = cod1_sp() ? reinterpret_cast<void*>(cod1_event_loop) : reinterpret_cast<void*>(hk_Com_EventLoop);
++  for (auto site : g->callEventLoop) ok &= patch_call(site, g->eventLoop, loop);
+   for (auto site : g->hintCalls) ok &= patch_call(site, g->hintFunc, hint);
+   patch_key_names();
+   logmsg(ok ? "hooks installed" : "some hooks failed");

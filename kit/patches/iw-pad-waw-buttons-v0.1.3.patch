@@ -1,0 +1,85 @@
+--- a/src/iw-pad.cpp
++++ b/src/iw-pad.cpp
+@@ -1173,6 +1173,13 @@
+ }
+ 
+ const char* binding_of(int k);
++// T4 x86 has two binding slots at offsets 8 and 12 in each 16-byte key.
++// Treat any occupied secondary slot as the player's vehicle binding.
++bool waw_has_secondary(int k) {
++  return *at<uint32_t*>(g->keyBindStr + k * g->keyStride + 4) != 0;
++}
++#include "iw-pad-waw-buttons.hpp"
++
+ // CoD1 / UO tap-or-hold buttons (console style), while still on their default binds: B tap = togglecrouch, hold =
+ // goprone (no +stance in these games). X tap = reload, hold = use (+activate held, so "hold to swap" works).
+ bool q3_hold_button(int b, bool down, int now) {
+@@ -1239,6 +1246,7 @@
+ 
+ int clickPromptMs = -100000;  // when a "Click to ..." prompt was last drawn (pad_prompt)
+ void update_buttons() {
++  static waw_buttons::Buttons wawButtons;
+   int catchers = *at<int*>(g->keyCatchers);
+   bool console = catchers & KEYCATCH_CONSOLE, menu = catchers & g->keyCatchUi;
+   int now = now_ms();
+@@ -1269,8 +1277,8 @@
+     }
+ #endif
+     if (s.sentKey && s.sentKey != want) {
+-      send_key(s.sentKey, false);
+-      if (b == LT || b == RT) set_key_down(b == LT ? K_MOUSE1 : K_MOUSE2, false);
++      if (!g->waw || !wawButtons.dispatch(b, s.sentKey, false, now)) send_key(s.sentKey, false);
++      if (!g->waw && (b == LT || b == RT)) set_key_down(b == LT ? K_MOUSE1 : K_MOUSE2, false);
+       s.sentKey = 0;
+     }
+     if (!want) continue;
+@@ -1278,11 +1286,12 @@
+       // CoD1 / UO console feel: sprint from crouch / prone stands up first (pm_flags 1 prone, 2 crouched)
+       if (!menu && g->q3 && b < START && (field<int>(at<uint8_t*>(g->q3->ps), 0xc) & 3))
+         if (auto bind = binding_of(want); bind && !strcmp(bind, "+sprint")) cbuf("+gostand\n-gostand\n");
+-      send_key(want, true); s.sentKey = want; s.nextRepeat = now + 400;
++      if (!g->waw || menu || !wawButtons.dispatch(b, want, true, now)) send_key(want, true);
++      s.sentKey = want; s.nextRepeat = now + 400;
+       if (menu && g->q3) q3_cursor_to_focus();
+       // PC scripts read the mouse buttons raw (MW2 _climb.gsc ice picks, af_chase knife crawl: mouse1 = left
+       // arm, mouse2 = right arm), so mirror LT/RT into mouse1/mouse2 without firing the mouse binds.
+-      if (b == LT || b == RT) set_key_down(b == LT ? K_MOUSE1 : K_MOUSE2, true);
++      if (!g->waw && (b == LT || b == RT)) set_key_down(b == LT ? K_MOUSE1 : K_MOUSE2, true);
+     } else if (menu && (want == K_UP || want == K_DOWN || want == K_LEFT || want == K_RIGHT) && now >= s.nextRepeat) {
+       send_key(want, false); send_key(want, true); s.nextRepeat = now + 120;
+       q3_cursor_to_focus();
+@@ -1334,9 +1343,6 @@
+     snprintf(cmd, sizeof cmd, "bind %s \"%s\"\n", kPadKeyName[i], g->q3 ? g->q3->binds[i] : kDefaultBinds[i]);
+     cbuf(cmd);
+   }
+-  if (g->waw) {
+-    cbuf("bind2 BUTTON_RTRIG \"+gas\"\nbind2 BUTTON_LTRIG \"+reverse\"\nbind2 BUTTON_B \"+handbrake\"\n");
+-  }
+   logmsg("default controller binds applied");
+ }
+ 
+@@ -1856,8 +1862,10 @@
+ 
+ int pad_keys_for(const char* cmd, int* keys) {
+   int n = 0;
+-  for (int i = 0; i <= START; i++)
+-    if (int k = pad_key(i); n < 2 && binding_of(k) && !_stricmp(binding_of(k), cmd)) keys[n++] = k;
++  for (int i = 0; i <= START && n < 2; i++) {
++    auto bind = g->waw ? waw_buttons::prompt(i) : binding_of(pad_key(i));
++    if (bind && !_stricmp(bind, cmd)) keys[n++] = pad_key(i);
++  }
+   return n;
+ }
+ 
+@@ -3347,7 +3355,10 @@
+ #endif
+   poll_pad();
+   update_in_use();
+-  if (pad.connected) ensure_binds();
++  if (g->waw) {
++    static waw_buttons::Bindings wawBindings;
++    wawBindings.check(GetTickCount(), pad.connected && ownb(gpad_enabled, true));
++  } else if (pad.connected) ensure_binds();
+   // Console-style use: with the pad in use, +usereload has to be held to pick up/use (a tap reloads).
+   // PC default g_useholdtime is 0, so a press uses at once. Keyboard/mouse keep that (like IW4x).
+   // Written directly (it's a server dvar, and MW3 has no messages to confirm a "set" went through).

@@ -1,0 +1,272 @@
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 2170ccf..c331568 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4693,6 +4693,7 @@ public:
+     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
+       auto render_encoder = enc.currentRenderEncoder();
+       render_encoder->use_tessellation = 1;
++      render_encoder->pending_restore = nullptr;
+       render_encoder->skip_draw = false;
+       MTL_COMPILED_TESSELLATION_MESH_PIPELINE GraphicsPipeline{};
+       pso->GetPipeline(&GraphicsPipeline); // may block
+@@ -4742,6 +4743,7 @@ public:
+     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+       auto render_encoder = enc.currentRenderEncoder();
+       render_encoder->use_geometry = 1;
++      render_encoder->pending_restore = nullptr;
+       render_encoder->skip_draw = false;
+       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+       pso->GetPipeline(&GraphicsPipeline); // may block
+@@ -4800,17 +4802,30 @@ public:
+     device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
+     static const bool async_pipeline =
+         dxmt::Config::getInstance().getOption<bool>("d3d11.asyncPipelineCompile", false);
++    static const bool defer_binds =
++        dxmt::Config::getInstance().getOption<bool>("d3d11.deferPipelineBinds", false);
+     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+-      // With asyncPipelineCompile, skip draws until the PSO is compiled instead of blocking
++      enc.currentRenderEncoder()->pending_restore = nullptr;
+       if (async_pipeline && !pso->GetIsDone()) {
++        if (defer_binds) {
++          enc.deferPipelineBind(pso, [](void *ptr) -> obj_handle_t {
++            MTL_COMPILED_GRAPHICS_PIPELINE result{};
++            static_cast<MTLCompiledGraphicsPipeline *>(ptr)->GetPipeline(&result);
++            return result.PipelineState;
++          });
++          return;
++        }
+         enc.currentRenderEncoder()->skip_draw = true;
+         return;
+       }
+       enc.currentRenderEncoder()->skip_draw = false;
+       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+       pso->GetPipeline(&GraphicsPipeline); // may block
+-      if (!GraphicsPipeline.PipelineState)
++      if (!GraphicsPipeline.PipelineState) {
++        if (defer_binds)
++          enc.currentRenderEncoder()->skip_draw = true;
+         return;
++      }
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+       cmd.type = WMTRenderCommandSetPSO;
+       cmd.pso = GraphicsPipeline.PipelineState;
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index ec17d04..286f57b 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -5,6 +5,7 @@
+ #include "d3d11_pipeline.hpp"
+ #include "dxmt_shader_cache.hpp"
+ #include "dxmt_tasks.hpp"
++#include "config/config.hpp"
+ #include "log/log.hpp"
+ #include "sha1/sha1_util.hpp"
+ #include "../d3d10/d3d10_shader.hpp"
+@@ -450,6 +451,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ public:
+   PipelineCache(MTLD3D11Device *pDevice) :
+       scache_(ShaderCache::getInstance(pDevice->GetDXMTDevice().metalVersion())),
++      scheduler_(Config::getInstance().getOption<bool>("d3d11.deferPipelineBinds", false)),
+       device(pDevice),
+       blend_states(pDevice),
+       so_layouts(pDevice) {};
+diff --git a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
+index 20f544f..ac94192 100644
+--- a/src/dxmt/dxmt_command.cpp
++++ b/src/dxmt/dxmt_command.cpp
+@@ -713,7 +713,9 @@ TileBarrierContext::dispatch() {
+     cmd_dispatch.width = kBarrierTileSize;
+     cmd_dispatch.height = kBarrierTileSize;
+ 
+-    if (auto pso_recover = ctx_.currentRenderEncoder()->last_pso) {
++    if (auto *pending = ctx_.currentRenderEncoder()->pending_restore) {
++      ctx_.deferPipelineBind(pending->pipeline, pending->resolve);
++    } else if (auto pso_recover = ctx_.currentRenderEncoder()->last_pso) {
+       auto &cmd_recover = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
+       cmd_recover.type = WMTRenderCommandSetPSO;
+       cmd_recover.pso = pso_recover;
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index ff15296..134b33e 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -795,6 +795,29 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id
+   frame_id_ = frame_id;
+ }
+ 
++void
++RenderEncoderData::resolvePipelineBinds() {
++  for (auto *bind = pending_head; bind; bind = bind->next) {
++    auto *cmd = bind->command;
++    cmd->pso = bind->resolve(bind->pipeline);
++    if (cmd->pso)
++      continue;
++    // A failed compile cannot be bound. Never draw with the preceding PSO.
++    cmd->type = WMTRenderCommandNop;
++    for (auto *op = static_cast<wmtcmd_base *>(cmd->next.get());
++         op && op->type != WMTRenderCommandSetPSO; op = static_cast<wmtcmd_base *>(op->next.get())) {
++      switch (op->type) {
++      case WMTRenderCommandDraw:
++      case WMTRenderCommandDrawIndexed:
++      case WMTRenderCommandDrawIndirect:
++      case WMTRenderCommandDrawIndexedIndirect:
++        op->type = WMTRenderCommandNop;
++        break;
++      }
++    }
++  }
++}
++
+ constexpr unsigned kEncoderOptimizerThreshold = 64;
+ 
+ QueryReadbacks
+@@ -980,6 +1003,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+             WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageObject
+         );
+       }
++      // Leave compilation running throughout command recording and pass merging.
++      if (data->pending_head)
++        data->resolvePipelineBinds();
+       encoder.encodeCommands(&data->cmd_head);
+       data->fence_update_vertex.forEach(
+           data->fence_update, // if a fence is updated at fragment, no need to update again pre-raster
+@@ -1355,6 +1381,13 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+         r0->cmd_head.next.set(nullptr);
+         r0->cmd_tail = (wmtcmd_base *)&r0->cmd_head;
+       }
++      // The optimizer prepended r0's commands to r1. Splice their fixups too.
++      if (r0->pending_head) {
++        r0->pending_tail->next = r1->pending_head;
++        r1->pending_head = r0->pending_head;
++        if (!r1->pending_tail)
++          r1->pending_tail = r0->pending_tail;
++      }
+       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
+       r1->use_geometry = r0->use_geometry || r1->use_geometry;
+       std::move(
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 0e5ad51..75feed9 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -156,7 +156,20 @@ struct RenderEncoderStencilAttachmentData {
+   uint8_t clear_stencil;
+ };
+ 
++// The device pipeline cache owns the PSO through submission. Only the CPU
++// command arena holds these links. No pointers cross the Wine/Metal ABI.
++struct DeferredPipelineBind {
++  void *pipeline;
++  obj_handle_t (*resolve)(void *);
++  wmtcmd_render_setpso *command;
++  DeferredPipelineBind *next;
++};
++
+ struct RenderEncoderData : EncoderData {
++  DeferredPipelineBind *pending_head = nullptr;
++  DeferredPipelineBind *pending_tail = nullptr;
++  DeferredPipelineBind *pending_restore = nullptr;
++  void resolvePipelineBinds();
+   std::array<RenderEncoderColorAttachmentData, 8> colors;
+   RenderEncoderDepthAttachmentData depth;
+   RenderEncoderStencilAttachmentData stencil;
+@@ -544,6 +557,23 @@ public:
+     return *storage;
+   }
+ 
++  void
++  deferPipelineBind(void *pipeline, obj_handle_t (*resolve)(void *)) {
++    auto *pass = currentRenderEncoder();
++    auto &cmd = encodeRenderCommand<wmtcmd_render_setpso>();
++    cmd.type = WMTRenderCommandSetPSO;
++    cmd.pso = 0;
++    auto *bind = allocate<DeferredPipelineBind>();
++    *bind = {pipeline, resolve, &cmd, nullptr};
++    if (pass->pending_tail)
++      pass->pending_tail->next = bind;
++    else
++      pass->pending_head = bind;
++    pass->pending_tail = pass->pending_restore = bind;
++    pass->last_pso = {};
++    pass->skip_draw = false;
++  }
++
+   void
+   encodeGSDispatchArgumentsMarshal(
+       WMT::Buffer draw_args, uint64_t draw_args_resource_id, uint32_t draw_args_offset, uint32_t vertex_count_per_warp,
+diff --git a/src/dxmt/dxmt_tasks.hpp b/src/dxmt/dxmt_tasks.hpp
+index 6762d47..ba7c921 100644
+--- a/src/dxmt/dxmt_tasks.hpp
++++ b/src/dxmt/dxmt_tasks.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include "thread.hpp"
+ #include "util_win32_compat.h"
++#include <algorithm>
+ #include <atomic>
+ #include <queue>
+ #include <unordered_map>
+@@ -18,7 +19,7 @@ template <typename Task> class task_scheduler {
+ public:
+   void submit(Task task);
+ 
+-  task_scheduler();
++  explicit task_scheduler(bool early_workers = false);
+   ~task_scheduler();
+ 
+   uint64_t
+@@ -45,10 +46,14 @@ private:
+   uint64_t max_threads;
+ };
+ 
+-template <typename Task> task_scheduler<Task>::task_scheduler() {
++template <typename Task> task_scheduler<Task>::task_scheduler(bool early_workers) {
+   max_threads = dxmt::thread::hardware_concurrency() * 2;
+   workers_.reserve(max_threads);
+   threads = 2;
++  // A burst can arrive before either initial worker enters its loop.
++  // Start a bounded group at device creation, off the first draw path.
++  if (early_workers)
++    threads = std::clamp<uint64_t>((max_threads + 2) / 4, 2, 8);
+ 
+   for (unsigned i = 0; i < threads; i++) {
+     workers_.emplace_back([this]() { worker_func(); });
+diff --git a/src/util/config/config.cpp b/src/util/config/config.cpp
+index de8d775..65bf681 100644
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -21,6 +21,10 @@
+ #include "../log/log.hpp"
+ 
+ #include "../util_env.hpp"
++#ifdef _WIN32
++#include <windows.h>
++#include <shellapi.h>
++#endif
+ 
+ namespace dxmt {
+ 
+@@ -324,6 +328,24 @@ namespace dxmt {
+ 
+ 
+   Config Config::getAppConfig(const std::string& appName) {
++#ifdef _WIN32
++    // Plutonium also runs other games. Match only the first game argument.
++    const auto exe = env::getExeName();
++    bool bo2 = !_stricmp(exe.c_str(), "t6mp.exe") || !_stricmp(exe.c_str(), "t6zm.exe") ||
++               !_stricmp(exe.c_str(), "t6sp.exe") || !_stricmp(exe.c_str(), "t6sp-mod.exe");
++    if (!_stricmp(exe.c_str(), "plutonium-bootstrapper-win32.exe")) {
++      int argc = 0;
++      auto args = CommandLineToArgvW(GetCommandLineW(), &argc);
++      if (args) {
++        bo2 = argc > 1 && (!_wcsicmp(args[1], L"t6mp") || !_wcsicmp(args[1], L"t6zm"));
++        LocalFree(args);
++      }
++    }
++    if (bo2) {
++      Logger::info("BO2 pipeline profile: deferred graphics binds");
++      return Config(OptionMap{{"d3d11.deferPipelineBinds", "True"}});
++    }
++#endif
+     const Config* config = nullptr;
+ 
+     if (!config)

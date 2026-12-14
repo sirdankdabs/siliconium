@@ -93,6 +93,21 @@ struct SettingsView: View {
                 Text("All patches are on by default. Changes apply the next time the game starts.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
+            if game == .bo2 {
+                Section("Shaders") {
+                    HStack {
+                        Text("Open one map offline in Plutonium to cache common shaders. The game closes automatically. New areas and effects may still flash briefly.")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                        Spacer()
+                        BO2ShaderMenu(folder: state.folder(for: game)) { map in
+                            save()
+                            close()
+                            state.prepareShaders(.bo2, map: map)
+                        }
+                        .disabled(!state.plutoniumInstalled || !state.engineInstalled || state.running != nil || state.progress != nil)
+                    }
+                }
+            }
             if game == .waw || game == .bo1 || game == .iw4 {
                 Section("Shaders") {
                     HStack {
@@ -111,6 +126,9 @@ struct SettingsView: View {
             Section("Controller") {
                 if game == .iw5 {
                     Text("Plutonium supports Xbox controllers. Modern Warfare 3 keeps its stick settings in the game (Options → Controls → Gamepad).")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                } else if game == .boiii {
+                    Text("Connect the controller before starting BOIII. For Bluetooth, including Switch Pro, check Input Monitoring using the link below.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else if game == .iw4 {
                     Text("Modern Warfare 2 keeps its controller settings in the game (Options → Controls).")
@@ -199,6 +217,7 @@ struct SteamTitleSettingsView: View {
     @State private var customWidth = ""
     @State private var customHeight = ""
     @State private var wmglStretch = "1"
+    @State private var wawIcons = "auto"
     @State private var patches: [String: Bool] = [:]
 
     private var titlePatches: [SteamTitlePatch] {
@@ -346,6 +365,13 @@ struct SteamTitleSettingsView: View {
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
             Section("Controller") {
+                if target.id == "waw" {
+                    Picker("IW-Pad button icons", selection: $wawIcons) {
+                        Text("Automatic").tag("auto")
+                        Text("Xbox").tag("xbox")
+                        Text("PlayStation").tag("playstation")
+                    }
+                }
                 Text(controllerNote)
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                 Button("Bluetooth controller help…") { state.checkBluetoothController(force: true) }
@@ -384,8 +410,10 @@ struct SteamTitleSettingsView: View {
             "Uses Siliconium's controller mapping by default, or native gamepad support with console aim assist, button prompts, and controller settings (Options > Controls > Look) when IW-Pad is selected for Campaign."
         case "cod4":
             "Call of Duty 4 uses Siliconium's controller mapping by default, or native gamepad support with aim assist when IW3SP-MOD is selected for Campaign."
-        case "waw" where target.isOffline:
-            "World at War uses native controller support on patched 1.2+/1.7 builds, and Siliconium's controller mapping — or native controller support with console aim assist when IW-Pad is selected — on original retail 1.0 builds."
+        case "waw":
+            "Button icons apply to IW-Pad in Campaign and Zombies on compatible older builds. Connect your controller before launch for automatic detection. Multiplayer and builds with built-in controller support use their usual prompts."
+        case "bo3":
+            "Connect your controller before opening Steam. For a Bluetooth Switch Pro, Xbox or PlayStation controller, check Input Monitoring using the link below. If input doubles, check whether Steam Input is also mapping the controller."
         case "mw2", "mw3":
             "Uses Siliconium's controller mapping by default, or native gamepad support with aim assist when IW-Pad is selected for Campaign."
         default:
@@ -405,6 +433,9 @@ struct SteamTitleSettingsView: View {
 
     private func load() {
         let s = state.settings
+        if target.id == "waw" {
+            wawIcons = s["WAW_IWPAD_ICONS"] ?? "auto"
+        }
         if let v = s[maxFpsKey] {
             fps = (v == "auto" && globalMaxFps == nil) ? "global" : v
         } else {
@@ -442,6 +473,9 @@ struct SteamTitleSettingsView: View {
 
     private func save() {
         let s = state.settings
+        if target.id == "waw" {
+            state.settings["WAW_IWPAD_ICONS"] = wawIcons == "auto" ? nil : wawIcons
+        }
         if fps == "global" {
             state.settings[maxFpsKey] = nil
         } else if fps == "auto" {
@@ -591,11 +625,7 @@ struct LogView: View {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)
                 }
-                Button("Open Logs Folder") {
-                    let logs = Paths.home.appendingPathComponent("logs")
-                    try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
-                    NSWorkspace.shared.open(logs)
-                }
+                Button("Open Logs Folder") { Paths.showLogs() }
                 Spacer()
                 Button("Close") { dismiss() }.keyboardShortcut(.defaultAction)
             }
@@ -609,6 +639,7 @@ struct LogView: View {
 
 struct SetupNoteView: View {
     @ObservedObject var model: SetupNoteModel
+    var heightChanged: (CGFloat) -> Void
     var showApp: () -> Void
 
     var body: some View {
@@ -619,11 +650,11 @@ struct SetupNoteView: View {
                 Text(model.step)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(3)
                 Text(model.hint)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(3)
                 Button("Show Siliconium", action: showApp)
                     .buttonStyle(.link)
                     .font(.system(size: 10.5))
@@ -631,6 +662,72 @@ struct SetupNoteView: View {
         }
         .padding(14)
         .frame(width: 360, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heightChanged($0) }
+    }
+}
+
+/// Only scan when the BO2 settings are open. The shell launcher uses the
+/// same list of fastfiles and Zombies launch parameters.
+private struct BO2ShaderMenu: View {
+    let folder: URL?
+    let prepare: (String) -> Void
+    private struct Map: Identifiable, Sendable {
+        let id: String
+        let title: String
+    }
+    @State private var maps: [Map] = []
+
+    var body: some View {
+        Menu("Prepare a map") {
+            ForEach(["mp_", "zm_"], id: \.self) { prefix in
+                let choices = maps.filter { $0.id.hasPrefix(prefix) }
+                if !choices.isEmpty {
+                    Menu(prefix == "mp_" ? "Multiplayer" : "Zombies") {
+                        ForEach(choices) { map in
+                            Button(map.title) { prepare(map.id) }
+                        }
+                    }
+                }
+            }
+        }
+        .fixedSize()
+        .disabled(maps.isEmpty)
+        .task(id: folder) {
+            guard let folder else { maps = []; return }
+            let found = await Task.detached(priority: .utility) {
+                Self.installedMaps(in: folder)
+            }.value
+            if !Task.isCancelled { maps = found }
+        }
+    }
+
+    nonisolated private static func installedMaps(in folder: URL) -> [Map] {
+        let fm = FileManager.default
+        let list = Paths.kit.appendingPathComponent("tools/bo2-maps.txt")
+        guard let text = try? String(contentsOf: list, encoding: .utf8) else { return [] }
+        var files = Set<String>()
+        for root in [folder, Paths.plutonium.appendingPathComponent("storage/t6")] {
+            let zone = root.appendingPathComponent("zone")
+            let entries = (try? fm.contentsOfDirectory(at: zone, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+            for entry in entries {
+                if entry.pathExtension == "ff" {
+                    files.insert(entry.lastPathComponent)
+                } else if (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    files.formUnion((try? fm.contentsOfDirectory(atPath: entry.path)) ?? [])
+                }
+            }
+        }
+        var result: [Map] = []
+        for line in text.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: " ", maxSplits: 1)
+            guard parts.count == 2, let id = parts[0].split(separator: ":").first,
+                  files.contains("\(id).ff") else { continue }
+            // TranZit and the Survival starts share one fastfile. Keep
+            // the location and mode in the selection sent to the launcher.
+            result.append(Map(id: String(parts[0]), title: String(parts[1])))
+        }
+        return result.sorted { $0.title < $1.title }
     }
 }

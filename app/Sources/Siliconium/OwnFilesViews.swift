@@ -63,14 +63,7 @@ struct OwnGameRow: View {
     private var isMW19: Bool { title.id == "mw19" }
     private var mw19MissingGPTK4: Bool { isMW19 && !state.bo7Status.gptk4Installed }
     private var isReady: Bool { state.engineInstalled && folder != nil && !mw19MissingGPTK4 }
-    private var hasCoD1MP: Bool { title.id == "cod1" && folder.map { state.ownHasExecutable("CoDMP.exe", in: $0) } == true }
-    private var applicableMods: [SteamTitle.Mod] {
-        let mods = state.ownApplicableMods(title)
-        if title.id == "cod1" && !hasCoD1MP {
-            return mods.filter { $0.id != "cod1plus" && $0.id != "cod1plus_iwpad" }
-        }
-        return mods
-    }
+    private var applicableMods: [SteamTitle.Mod] { state.ownApplicableMods(title) }
     private var linkedClient: Game? {
         switch title.id {
         case "waw": .waw
@@ -145,10 +138,21 @@ struct OwnGameRow: View {
         .foregroundStyle(.white)
     }
 
+    private func shortcut(_ part: SteamTitle.Mode, mod: SteamTitle.Mod?, create: Bool) -> some View {
+        let fix = mod.flatMap { LaunchTarget.fixApplies($0, toMode: part.id, titleId: title.id) ? $0 : nil }
+        let target = LaunchTarget(source: .own, gameId: title.id, modeId: part.id, fixOverride: fix?.id)
+        return Button(fix.map { "\(part.title) (\($0.title))" } ?? part.title) {
+            if create { ShortcutCreator.promptCreateApp(for: target, state: state) }
+            else { ShortcutCreator.copyLink(for: target, state: state) }
+        }
+    }
+
     @ViewBuilder private var actions: some View {
         if let folder {
             if !applicableMods.isEmpty { modPicker }
-            let cod1PlusSelected = hasCoD1MP && state.ownMod(title)?.id == "cod1plus"
+            let otherModes = title.additionalModes.filter { state.ownHasExecutable($0.exe, in: folder) }
+            let chosenFix = state.ownMod(title)?.id
+            let restriction = SteamTitle.modeRestriction(title.id, title.mode.id, fix: chosenFix)
             if mw19MissingGPTK4 {
                 Button { state.showBO7GPTK4Sheet = true } label: {
                     Label("Import GPTK 4…", systemImage: "shippingbox.and.arrow.backward.fill")
@@ -157,34 +161,27 @@ struct OwnGameRow: View {
                 .tint(.orange)
                 .disabled(state.running != nil || state.progress != nil)
                 .help("Import Apple Game Porting Toolkit 4 (D3DMetal 4) from your Apple Developer .dmg to run Call of Duty: Modern Warfare")
-            } else if cod1PlusSelected {
+            } else if let restriction {
                 Button { state.playOwn(title) } label: { Label(title.mode.title, systemImage: title.mode.symbol) }
                     .buttonStyle(.bordered)
                     .disabled(true)
-                    .help("COD1Plus (1.6X) is Multiplayer-only. Choose None in the fix menu to play Campaign.")
+                    .help(restriction)
             } else {
                 Button { state.playOwn(title) } label: { Label(title.mode.title, systemImage: title.mode.symbol) }
                     .buttonStyle(.borderedProminent)
                     .disabled(!isReady || state.running != nil || state.progress != nil)
             }
-            if hasCoD1MP {
-                if cod1PlusSelected {
-                    Button {
-                        state.playOwn(title, mode: SteamTitle.Mode(id: "mp", title: "Multiplayer", exe: "CoDMP.exe"))
-                    } label: {
-                        Label("Multiplayer", systemImage: "person.3.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!isReady || state.running != nil || state.progress != nil)
+            if let part = otherModes.first {
+                let reason = SteamTitle.modeRestriction(title.id, part.id, fix: chosenFix)
+                let play = Button { state.playOwn(title, mode: part) } label: {
+                    Label(part.title, systemImage: part.symbol)
+                }
+                .disabled(reason != nil || !isReady || state.running != nil || state.progress != nil)
+                .help(reason ?? "")
+                if restriction != nil {
+                    play.buttonStyle(.borderedProminent)
                 } else {
-                    Button {
-                        state.playOwn(title, mode: SteamTitle.Mode(id: "mp", title: "Multiplayer", exe: "CoDMP.exe"))
-                    } label: {
-                        Label("Multiplayer", systemImage: "person.3.fill")
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
-                    .disabled(!isReady || state.running != nil || state.progress != nil)
+                    play.buttonStyle(.bordered).tint(.white)
                 }
             }
             if title.id == "mwr" {
@@ -209,25 +206,18 @@ struct OwnGameRow: View {
                 if isReady {
                     let activeMod = state.ownMod(title)
                     Divider()
-                    if hasCoD1MP {
-                        let spFix = activeMod.flatMap { LaunchTarget.fixApplies($0, toMode: "sp", titleId: title.id) ? $0 : nil }
-                        let mpFix = activeMod.flatMap { LaunchTarget.fixApplies($0, toMode: "mp", titleId: title.id) ? $0 : nil }
-                        let spTarget = LaunchTarget(source: .own, gameId: title.id, modeId: "sp", fixOverride: spFix?.id)
-                        let mpTarget = LaunchTarget(source: .own, gameId: title.id, modeId: "mp", fixOverride: mpFix?.id)
+                    if !otherModes.isEmpty {
+                        let parts = ([title.mode] + otherModes).filter {
+                            SteamTitle.modeRestriction(title.id, $0.id, fix: chosenFix) == nil
+                        }
                         Menu("Create App Shortcut…") {
-                            Button(spFix.map { "Campaign (\($0.title))" } ?? "Campaign") {
-                                ShortcutCreator.promptCreateApp(for: spTarget, state: state)
-                            }
-                            Button(mpFix.map { "Multiplayer (\($0.title))" } ?? "Multiplayer") {
-                                ShortcutCreator.promptCreateApp(for: mpTarget, state: state)
+                            ForEach(parts) { part in
+                                shortcut(part, mod: activeMod, create: true)
                             }
                         }
                         Menu("Copy Launch Link") {
-                            Button(spFix.map { "Campaign (\($0.title))" } ?? "Campaign") {
-                                ShortcutCreator.copyLink(for: spTarget, state: state)
-                            }
-                            Button(mpFix.map { "Multiplayer (\($0.title))" } ?? "Multiplayer") {
-                                ShortcutCreator.copyLink(for: mpTarget, state: state)
+                            ForEach(parts) { part in
+                                shortcut(part, mod: activeMod, create: false)
                             }
                         }
                     } else {

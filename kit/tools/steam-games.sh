@@ -123,6 +123,65 @@ steam_dxvk64() {   # <prefix> <kit>
   cmp -s "$dll" "$sys32/d3d9.dll" || cp "$dll" "$sys32/d3d9.dll"
 }
 
+# Standalone packs can hold a library per mode. Never replace the active
+# library when switching back from SP unless it still matches the SP copy.
+steam_bo2_library() {   # <game directory> <sp|mp|zm>
+  local active="$1/steam_api.dll" source tmp
+  [ ! -L "$active" ] || return 0
+  case "$2" in
+    sp) source="${active}_sp" ;;
+    mp|zm) source="${active}_zmp"; cmp -s "${active}_sp" "$active" || return 0 ;;
+    *) return 0 ;;
+  esac
+  [ -s "$source" ] && ! cmp -s "$source" "$active" || return 0
+  if [ -f "$active" ] && ! cmp -s "$active" "${active}_zmp" && ! cmp -s "$active" "${active}_sp"; then
+    # Preserve the original on initial setup. Respect a later custom DLL.
+    [ ! -e "$active.sil-orig" ] && cp -p "$active" "$active.sil-orig" || return 0
+  fi
+  tmp=$(mktemp "$active.XXXXXX") || return 0
+  if cp -p "$source" "$tmp" && mv -f "$tmp" "$active"; then
+    printf 'Siliconium: selected the BO2 %s library.\n' "$2" >> "$log"
+  else
+    rm -f "$tmp"
+  fi
+}
+
+# Probe in the selected engine, with the same prefix as the game. Use
+# command-line settings on the first start, even without a profile yet.
+steam_miles_audio() {   # <Wine invocation...>
+  case "$s_id" in cod1|uo) ;; *) return 0 ;; esac
+  [ "${MILES_AUDIO_FALLBACK:-1}" != 0 ] || return 0
+  [[ "${s_argv[*]:-}" != *[sS]_[kK][hH][zZ]* ]] || return 0
+  if [ "$s_id" = uo ]; then miles_cfg="$(steam_subdir "$dir" uo)/uoconfig"
+  else miles_cfg="$(steam_subdir "$dir" Main)/config"; fi
+  [ "$s_part" = mp ] && miles_cfg="${miles_cfg}_mp"
+  miles_cfg="$miles_cfg.cfg"
+  miles_prior=$(/usr/bin/python3 -I "$kit/tools/miles-audio.py" probe "$miles_cfg" \
+    "$@" "$kit/payload/steam/miles-waveout.exe" 2>> "$log") || miles_prior=
+  if [ -n "$miles_prior" ]; then
+    printf '%s\n' 'Siliconium: Miles 44.1 kHz failed, using 22.05 kHz for this launch.' >> "$log"
+    s_argv+=(+set s_khz 22)
+  fi
+}
+
+steam_waw_profile() {
+  local wp p wc=config.cfg
+  [ "$s_part" = mp ] && wc=config_mp.cfg
+  for wp in "$WINEPREFIX"/drive_c/users/*/AppData/Local/Activision/CoDWaW/players/profiles; do
+    [ -f "$wp/active.txt" ] || continue
+    p=$(tr -d '\r\n' < "$wp/active.txt")
+    case "$p" in ''|.|..|*/*) continue ;; esac
+    printf '%s\n' "$wp/$p/$wc"
+    break
+  done
+}
+
+steam_waw_mapper_layout() {
+  if LC_ALL=C grep -Eiq '^bind[[:space:]]+KP_INS[[:space:]]+"\+speed_throw"' "$(steam_waw_profile)" 2>/dev/null; then
+    printf 'keys'
+  fi
+}
+
 # The command line (array s_argv): fullscreen at the display's size and
 # refresh rate, no intro movies, and never the "Set Optimal Settings?" /
 # safe-mode questions (com_recommendedSet 1: the detection already ran).
@@ -170,7 +229,7 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
         s_argv+=(+set com_recommendedSet 1)
         if [ "${SKIP_INTRO:-1}" != 0 ]; then s_argv+=(+set com_introPlayed 1); else s_argv+=(+set com_introPlayed 0); fi
         if [ -n "$hz" ]; then
-          if [ "${m_mod:-none}" = cod1plus ] || { [ "${m_mod:-none}" = cod1plus_iwpad ] && [ "${s_part:-}" = mp ]; }; then
+          if [ "${m_mod:-none}" = cod1plus ]; then
             # COD1Plus runs its own locked QPC frame limiter reading com_maxfps
             # and competitive 1.6X/PB rulesets require 43..250 (never 0).
             # If the player explicitly chose "No cap" (MAXFPS=0), raise to 250.
@@ -339,12 +398,15 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
   # the same default and the same layouts (main/iw_00.iwd) and keeps its
   # bindings in the same profile's config_mp.cfg
   if { [ "$s_id" = waw ] || [ "$s_exe" = CoDWaW.exe ] || [ "$s_exe" = CoDWaWmp.exe ]; } && [ "${waw_has_gpad:-1}" = 1 ]; then
-    local wp p wc=config.cfg
-    [ "$s_part" = mp ] || [ "$s_exe" = CoDWaWmp.exe ] && wc=config_mp.cfg
-    wp=$(ls -d "$WINEPREFIX"/drive_c/users/*/AppData/Local/Activision/CoDWaW/players/profiles 2>/dev/null | head -1)
-    p=$(tr -d '\r\n' 2>/dev/null < "$wp/active.txt")
-    if ! grep -q '^bind BUTTON_' "$wp/$p/$wc" 2>/dev/null; then
-      s_argv+=(+set gpad_sticksConfig thumbstick_default +exec thumbstick_default +exec buttons_default_alt)
+    local profile
+    profile=$(steam_waw_profile)
+    # Button and stick bindings are independent. Repair only a missing
+    # group, including profiles with old IW-Pad buttons but no native axes.
+    if ! LC_ALL=C grep -Eiq '^[[:space:]]*bindaxis[[:space:]]' "$profile" 2>/dev/null; then
+      s_argv+=(+set gpad_sticksConfig thumbstick_default +exec thumbstick_default)
+    fi
+    if ! LC_ALL=C grep -Eiq '^[[:space:]]*bind[[:space:]]+"?(BUTTON_|DPAD_)' "$profile" 2>/dev/null; then
+      s_argv+=(+exec buttons_default_alt)
     fi
   fi
   return 0
@@ -366,6 +428,51 @@ steam_subdir() {   # <parent> <preferred name>
   if [ -n "$found" ]; then printf '%s' "$found"; else printf '%s' "$parent/$want"; fi
 }
 
+steam_cod1_profile() {   # <game folder>
+  local sub
+  sub=$(steam_subdir "$1" Main)
+  if [ "$s_part" = mp ]; then printf '%s/config_mp.cfg\n' "$sub"
+  else printf '%s/config.cfg\n' "$sub"; fi
+}
+
+# CoD1 MP uses mouse counts, IW-Pad SP uses degrees. Read only the saved
+# controller settings from Campaign and the mouse scale from the MP copy.
+# Never source config files, copy bindings, or change the player's mouse.
+steam_cod1_mapper_layout() {   # <original folder> <active folder>
+  if [ "$s_part" != mp ]; then printf 'keys q3\n'; return; fi
+  local sp mp
+  sp="$(steam_subdir "$1" Main)/config.cfg"
+  mp="$(steam_cod1_profile "$2")"
+  [ -f "$sp" ] && [ -r "$sp" ] || sp=/dev/null
+  [ -f "$mp" ] && [ -r "$mp" ] || mp=/dev/null
+  LC_ALL=C awk '
+    function setting(key, def, low, high) {
+      return (key in values && values[key] >= low && values[key] <= high) ? values[key] : def
+    }
+    function scale(axis,    n) {
+      n = setting(axis, .022, -1, 1)
+      return (n > -.001 && n < .001) ? .022 : n
+    }
+    tolower($1) ~ /^seta?$/ {
+      key = tolower($2)
+      if (mode == "sp" && key !~ /^(gpad_(deadzone|sensitivity|invert)|aim_turnrate_(pitch|yaw)(_ads)?)$/) next
+      if (mode == "mp" && key !~ /^(sensitivity|m_yaw|m_pitch)$/) next
+      v = $3
+      sub(/\r$/, "", v)
+      if (v ~ /^"[^"]*"$/) v = substr(v, 2, length(v)-2)
+      if (length(v) <= 20 && v ~ /^-?([0-9]+([.][0-9]*)?|[.][0-9]+)$/) values[key] = v + 0
+    }
+    END {
+      factor = setting("gpad_sensitivity", 1, .1, 5) / setting("sensitivity", 5, .1, 100)
+      x = factor / scale("m_yaw")
+      y = factor / scale("m_pitch") * (setting("gpad_invert", 0, 0, 1) ? -1 : 1)
+      printf "keys q3 cod1-mp %.9g %.9g %.9g %.9g %.9g\n", setting("gpad_deadzone", .2, 0, .9),
+        x * setting("aim_turnrate_yaw", 260, 0, 1080), y * setting("aim_turnrate_pitch", 90, 0, 1080),
+        x * setting("aim_turnrate_yaw_ads", 90, 0, 1080), y * setting("aim_turnrate_pitch_ads", 55, 0, 1080)
+    }
+  ' mode=sp "$sp" mode=mp "$mp" || printf 'keys q3 cod1-mp\n'
+}
+
 steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
   local dir=$1 w=$2 h=$3 hz=$4 marks=$5 files=() f p sub
   case "$s_id" in
@@ -375,18 +482,21 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       # changed nothing and left a players folder in the game's folder. Before
       # its first start (no AppData profile yet) its command line does it all.
       if [ "$s_id" = waw ]; then
-        dir=$(ls -d "$WINEPREFIX"/drive_c/users/*/AppData/Local/Activision/CoDWaW 2>/dev/null | head -1)
-        [ -n "$dir" ] && [ -f "$dir/players/profiles/active.txt" ] || return 0
-      fi
-      # profiles: the active one, else a "Player" profile made for it
-      sub=$(steam_subdir "$dir" players)
-      p=$(tr -d '\r\n' < "$sub/profiles/active.txt" 2>/dev/null)
-      if [ -z "$p" ]; then p=Player; mkdir -p "$sub/profiles/$p"; printf '%s' "$p" > "$sub/profiles/active.txt"; fi
-      mkdir -p "$sub/profiles/$p"
-      files=("$sub/profiles/$p/config.cfg" "$sub/profiles/$p/config_mp.cfg") ;;
+        local profile
+        profile=$(steam_waw_profile)
+        [ -n "$profile" ] || return 0
+        files=("${profile%/*}/config.cfg" "${profile%/*}/config_mp.cfg")
+      else
+        # CoD4 profiles: the active one, else a "Player" profile made for it
+        sub=$(steam_subdir "$dir" players)
+        p=$(tr -d '\r\n' < "$sub/profiles/active.txt" 2>/dev/null)
+        if [ -z "$p" ]; then p=Player; mkdir -p "$sub/profiles/$p"; printf '%s' "$p" > "$sub/profiles/active.txt"; fi
+        mkdir -p "$sub/profiles/$p"
+        files=("$sub/profiles/$p/config.cfg" "$sub/profiles/$p/config_mp.cfg")
+      fi ;;
     mw2|bo1) sub=$(steam_subdir "$dir" players);  mkdir -p "$sub"; files=("$sub/config.cfg" "$sub/config_mp.cfg") ;;
     mw3)     sub=$(steam_subdir "$dir" players2); mkdir -p "$sub"; files=("$sub/config.cfg" "$sub/config_mp.cfg") ;;
-    cod1)    sub=$(steam_subdir "$dir" Main);     mkdir -p "$sub"; files=("$sub/config.cfg" "$sub/config_mp.cfg") ;;
+    cod1)    files=("$(steam_cod1_profile "$dir")"); mkdir -p "$(dirname "${files[0]}")" ;;
     uo)      sub=$(steam_subdir "$dir" uo);       mkdir -p "$sub"; files=("$sub/uoconfig.cfg" "$sub/uoconfig_mp.cfg") ;;
     cod2)
       # Call of Duty 2: the active profile's files (main/players/<profile>,
@@ -888,6 +998,8 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
 # cap at it and no vsync (the cap paces the frames).
 steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
   local f=$1 w=$2 h=$3 hz=$4 marks=$5 m qm wm fov cur q3_pairs=()
+  # COD1Plus uses a separate Multiplayer profile inside the copy.
+  if [ "${m_mod:-none}" = cod1plus ]; then marks="$marks/cod1plus"; mkdir -p "$marks"; fi
   m="$marks/.config-$(basename "$f")"
   qm="$marks/.q3-quality-v1-$(basename "$f")"
   wm="$marks/.q3-wmgl-v1-$(basename "$f")"
@@ -914,7 +1026,7 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
     # One-time GPU VBO tuning for WineMetalGL (all 100% legal under COD1Plus
     # competitive rulesets; cod1x_static_flatlight 0 keeps Cached[0xd] GPU VBOs).
     q3_pairs+=(r_vbo_interleave=1 r_vbo_stream_draw=1 r_vbo_smc_static_draw=1 r_lodbias=0 cod1x_static_flatlight=0)
-    if [ "${m_mod:-none}" = cod1plus ] || { [ "${m_mod:-none}" = cod1plus_iwpad ] && [ "${s_part:-}" = mp ]; }; then
+    if [ "${m_mod:-none}" = cod1plus ]; then
       q3_pairs+=(rate=25000 cl_maxpackets=125 snaps=40)
     fi
     : > "$wm"
@@ -939,7 +1051,7 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
   esac
   if [ -n "$hz" ]; then
     q3_pairs+=("r_displayRefresh=$hz")
-    if [ "${m_mod:-none}" = cod1plus ] || { [ "${m_mod:-none}" = cod1plus_iwpad ] && [ "${s_part:-}" = mp ]; }; then
+    if [ "${m_mod:-none}" = cod1plus ]; then
       local c1p_cap=${maxfps:-$hz}
       if [ "${MAXFPS:-}" = 0 ]; then c1p_cap=250
       elif [ "${c1p_cap:-0}" -le 0 ] 2>/dev/null; then c1p_cap=$hz; fi

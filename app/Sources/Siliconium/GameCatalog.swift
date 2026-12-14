@@ -260,7 +260,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw5: [PlayMode(id: "mp", title: "Multiplayer", symbol: "person.3.fill")]
         case .iw4: [PlayMode(id: "play", title: "Play IW4X", symbol: "play.fill")]
         case .cod4x: [PlayMode(id: "play", title: "Play CoD4X", symbol: "play.fill")]
-        case .iw7mod: [PlayMode(id: "play", title: "Play IW7-Mod", symbol: "play.fill")]
+        case .iw7mod: [PlayMode(id: "play", title: "Play via CB Launcher", symbol: "play.fill")]
         case .horizonmw: [PlayMode(id: "play", title: "Multiplayer", symbol: "person.3.fill")]
         case .iw8mod: [PlayMode(id: "warzone", title: "Warzone", symbol: "play.fill")]
         case .boiii: [PlayMode(id: "launcher", title: "Open BOIII", symbol: "play.fill")]
@@ -323,6 +323,22 @@ struct SteamTitle: Identifiable {
         var opensLinked = false
     }
 
+    /// One choice in the picker, one active fix per executable.
+    static func modeRestriction(_ game: String, _ mode: String, fix: String?) -> String? {
+        switch (game, mode, fix) {
+        case ("cod1", "mp", "iwpad"):
+            return "IW-Pad supports Campaign only. Choose COD1Plus + IW-Pad or None to play Multiplayer."
+        case ("cod1", "sp", "cod1plus"):
+            return "COD1Plus supports Multiplayer only. Choose COD1Plus + IW-Pad or None to play Campaign."
+        default: return nil
+        }
+    }
+
+    static func launchFix(_ game: String, _ mode: String, fix: String?) -> String? {
+        guard game == "cod1", fix == "cod1plus_iwpad" else { return fix }
+        return mode == "mp" ? "cod1plus" : "iwpad"
+    }
+
     static let ghostsColors: [Color] = [Color(white: 0.47), Color(white: 0.15)]
 
     /// Call of Duty Multiplayer community client (github.com/cod1plus/client)
@@ -331,8 +347,8 @@ struct SteamTitle: Identifiable {
         source: "https://github.com/cod1plus/client", license: "Open source (github.com/cod1plus/client)")
 
     /// Call of Duty (2003): COD1Plus (1.6X) for Multiplayer combined with IW-Pad for Campaign
-    static let cod1plusIwPad = Mod(id: "cod1plus_iwpad", title: "COD1Plus+IWPad", parts: "Campaign & Multiplayer",
-        about: "Combines COD1Plus (1.6X) for Multiplayer with IW-Pad v0.1.3 for Campaign in one selection. Multiplayer runs CoDMP.exe inside an isolated APFS clone with all COD1Plus features, 250 FPS rulesets, and performance optimizations, while Campaign runs CoDSP.exe with IW-Pad's native analog sticks, console aim assist, Xbox/PlayStation button prompts, menu navigation, and sensitivity/deadzone controls (Options > Controls > Look). Neither mod's DLLs, packs, or hooks enter the other mode, and your original game folder stays untouched when the game quits.",
+    static let cod1plusIwPad = Mod(id: "cod1plus_iwpad", title: "COD1Plus + IW-Pad", parts: "Campaign & Multiplayer",
+        about: "Campaign uses IW-Pad. Adjust the right stick under Options → Controls → Look. Multiplayer runs COD1Plus (1.6X) in a separate folder and uses your saved Campaign sensitivity, deadzone and invert settings. Press Ctrl+M for COD1Plus settings.",
         source: "https://github.com/cod1plus/client", license: "Open source / GPL-3.0 (wsx + GalvarinoDev)")
 
     /// Call of Duty 4 campaign fix (used in Steam Library and Your Own Game Files)
@@ -347,7 +363,7 @@ struct SteamTitle: Identifiable {
 
     /// Classic, WaW, MW2 and MW3 campaigns: one fix for all supported titles
     static let iwPad = Mod(id: "iwpad", title: "IW-Pad", parts: "Campaign",
-        about: "Real controller support for the campaign (analog sticks, console aim assist, Xbox/PlayStation button prompts, menu navigation, and sensitivity/deadzone settings under Options > Controls > Look) in place of Siliconium's keyboard-and-mouse controller mapping; keyboard and mouse keep working. Supports wired and Bluetooth controllers on CoD1 (1.1/1.5), United Offensive (1.41), CoD2 (1.3), 64-bit/32-bit MW2 & MW3, plus standalone retail World at War 1.0 builds via Siliconium's adapted 32-bit auto-scanner. Siliconium downloads it from its GitHub release the first time and takes its files out of the game's folder when the game quits.",
+        about: "Real controller support for the campaign (analog sticks, console aim assist, Xbox/PlayStation button prompts, menu navigation, and sensitivity/deadzone settings under Options > Controls > Look) in place of Siliconium's keyboard-and-mouse controller mapping; keyboard and mouse keep working. Supports wired and Bluetooth controllers on CoD1 (1.1/1.5), United Offensive (1.41), CoD2 (1.3), 64-bit/32-bit MW2 & MW3, plus compatible 32-bit World at War campaign and Zombies builds. World at War uses native controller support when present. Multiplayer uses its own input path. Siliconium downloads it from its GitHub release the first time and takes its files out of the game's folder when the game quits.",
         source: "https://github.com/GalvarinoDev/IW-Pad", license: "GPL-3.0 (by GalvarinoDev, adapted for WaW/MW3 x86 by Siliconium)")
 
     /// Modern Warfare 2 (2009) Steam: Modern Warfare 2 Enhanced (github.com/stxlvn/mw2_enhanced)
@@ -373,7 +389,7 @@ struct SteamTitle: Identifiable {
     /// it is (launch.sh steam iw-sp with STEAM_MOD_IW=iw7mod = the IW7-Mod tab's
     /// Play on this download); None: Steam's game exactly as before
     static let iw7mod = Mod(id: "iw7mod", title: "IW7-Mod (CBServers)", parts: "Every mode",
-        about: "CBServers' fork of AuroraMod's IW7-Mod community client: Play starts it instead of the game as it is (CBServers' servers and server browser, bots, Zombies and the campaign, custom maps from the game folder's usermaps; no Steam needed), with the same Siliconium setup and the same shader caches. Steam's own files are never changed: IW7-Mod plays from its own copy of this download in Siliconium's folder (APFS clones: no extra disk space) and keeps its own profile and saves there. Choose None to play the normal game again. Siliconium downloads it from CBServers the first time; it then keeps itself up to date (the first start also downloads its data, about 400 MB). The IW7-Mod (CBServers) tab plays the same copy.",
+        about: "Play starts IW7-Mod through CB Launcher. Sign in there for friends and invites. Campaign, Multiplayer, Zombies and custom maps use the same copy and saves as the IW7-Mod tab. Your Steam files stay untouched. Choose None to play the original game.",
         source: "https://github.com/CBServers/iw7-mod", license: "GPL-3.0 (CBServers' fork of AuroraMod's IW7-Mod)")
     static let catalog: [SteamTitle] = [
         .init(id: "cod1", title: "Call of Duty", year: "2003", badge: "CoD",
@@ -396,7 +412,7 @@ struct SteamTitle: Identifiable {
         .init(id: "waw", title: "World at War", year: "2008", badge: "T4",
               colors: Game.waw.colors, linked: .waw,
               modes: [.init(id: "sp", title: "Campaign & Zombies", exe: "CoDWaW.exe"), .init(id: "mp", title: "Multiplayer", exe: "CoDWaWmp.exe")],
-              mods: [.init(id: "t4me", title: "T4Me", parts: "Campaign & Zombies",
+              mods: [iwPad, .init(id: "t4me", title: "T4Me", parts: "Campaign & Zombies",
                            about: "T4M Enhanced: higher engine limits (fewer missing textures and crashes with big maps and mods), an unlocked field of view, controller navigation in menus and gamepad auto-aim, and a HUD-scale fix. Drawing stays on Siliconium's own DXVK and audio on the game's own; it never patches the game's executable. Siliconium downloads it from its GitHub release the first time and takes its files out of the game's folder when the game quits.",
                            source: "https://github.com/JBShady/T4M-Enhanced", license: "No licence: downloaded from its author, never shipped")]),
         .init(id: "mw2", title: "Modern Warfare 2", year: "2009", badge: "IW4",
@@ -434,6 +450,10 @@ struct SteamTitle: Identifiable {
                            about: "The community patch for Black Ops III's Multiplayer: protection against exploits, crashes and remote attacks, its own cheater blacklist (listed players are kicked from lobbies with a Clean Ops player), peer-to-peer hosting with its own server browser and lobby tools, and an in-game menu that opens by itself when the game starts. That menu's key is Insert, which Mac keyboards lack: choose End (fn+→ on a Mac keyboard) as its Menu Hotkey there, once. It loads in every mode, and in the map tests the Mod Tools start. It updates itself from its author's GitHub when the game starts; Siliconium keeps its newest copy and its settings for the next game. Siliconium downloads it from its author the first time and takes it out of the game's folder when the game quits: the game's own files are never changed.",
                            source: "https://cleanops.dev", license: "Closed source: downloaded from its author, never shipped",
                            warning: "Closed source and packed, so antivirus tools may flag it. At every start it sends your Steam ID and IP address to its own server, and shares your IP with other Clean Ops players when you host."),
+                     .init(id: "t7patch", title: "T7 Patch", parts: "Every mode",
+                           about: "Scroptss’s update of shiversoftdev’s patch adds network and crash fixes to Steam BO3. Play checks GitHub for new stable releases. Siliconium enables the patch’s friends-only option by default. After the first game, use Show T7 Patch Settings to change your name or network password.",
+                           source: "https://github.com/Scroptss/T7Patch", license: "Downloaded from GitHub",
+                           warning: "Experimental on Wine. Steam may install DirectX the first time you play. If BO3 crashes and exits during startup, Siliconium can retry once with T7 Patch. Mod Tools and BOIII run separately."),
                      .init(id: "boiii", title: "Ezz (BOIII)", parts: "Its own tab",
                            about: "Not a fix: opens the Black Ops III tab, where Ezz's BOIII client plays this same Steam download.",
                            source: "https://github.com/Ezz-lol/boiii-free", license: "GPL-3.0", opensLinked: true)]),
@@ -561,7 +581,13 @@ struct OwnGameTitle: Identifiable {
     var altExes: [String] = []  // optional alternative executable names in retail/offline copies
     var avoid: String? = nil
     var known: String? = nil
-    let mode: SteamTitle.Mode   // Campaign only
+    let mode: SteamTitle.Mode
+    // Only CoD 1 offers a second executable in Your Own Game Files.
+    // Remastered has a separate Horizon MW action and MW2019 uses Play.
+    var additionalModes: [SteamTitle.Mode] {
+        guard id == "cod1" else { return [] }
+        return SteamTitle.catalog.first { $0.id == id }?.modes.filter { $0.id == "mp" } ?? []
+    }
     var mods: [SteamTitle.Mod] = []
     /// Default fix when the player has not explicitly chosen one (nil = None)
     var defaultModId: String? = nil
@@ -665,6 +691,8 @@ struct Patch: Identifiable {
 }
 
 extension Patch {
+    static let smartDisplayInfo = "Smart HiDPI keeps your desktop sharp for BO2 and most games on mtld3d or WineMetalGL. On scaled displays, DXVK and demanding Direct3D 11 and 12 games use 1x to reduce GPU load. Your display mode returns when you quit."
+
     static let all: [Patch] = [
         Patch(key: "X87", title: "x87 acceleration",
               info: "Runs the games' old x87 floating-point maths as native ARM code with athei's x87sidecar (based on Lifeisawful's rosettax87), instead of Rosetta's slow emulation. The biggest frame-rate gain.",
@@ -682,7 +710,7 @@ extension Patch {
               info: "Makes the controller aim like on the consoles: turn acceleration, the console's turn speeds (slower up/down and while aiming down sights) and aim assist (slowdown and lock-on over targets). Applies to zombies, campaign and multiplayer; mouse aim is not affected.",
               games: [.waw, .bo1, .bo2, .ownFiles]),
         Patch(key: "DISPLAY_MODE", title: "Smart display mode in fullscreen",
-              info: "D3D9 games on mtld3d and Black Ops II keep your sharp HiDPI desktop at full refresh rate with no mode switch. Heavy D3D11 games and DXVK fallback switch to a 1x mode on scaled displays so macOS does not draw every frame at 5K.",
+              info: smartDisplayInfo,
               games: [.waw, .bo1, .bo2, .iw5, .iw4, .cod4x, .ownFiles, .boiii]),
         Patch(key: "HIDE_ON_CMDTAB", title: "Hide fullscreen game on Cmd+Tab",
               info: "Automatically hides fullscreen games when you switch to another app so your desktop stays clean. Turn off if you want to capture or stream the game window directly in Discord's Applications tab or OBS.",
@@ -912,7 +940,7 @@ struct SteamTitlePatch: Identifiable {
         let screen = override("STEAM_SCREEN", title: "Fullscreen at display resolution",
             info: "Starts fullscreen at your display's size and refresh rate every launch. Turn off to keep a windowed mode chosen in the game's options.")
         let displayMode = override("DISPLAY_MODE", title: "Smart display mode in fullscreen",
-            info: "Keeps your sharp HiDPI desktop on mtld3d and Black Ops II; switches scaled displays to 1x for heavy D3D11 titles and DXVK fallback so macOS does not composite at 5K.")
+            info: Patch.smartDisplayInfo)
         let hideCmdTab = override("HIDE_ON_CMDTAB", title: "Hide fullscreen game on Cmd+Tab",
             info: "Automatically hides fullscreen games when you switch to another app so your desktop stays clean. Turn off if you want to capture the game window in Discord or OBS.")
         let skipIntro = override("SKIP_INTRO", title: "Skip intro movies",

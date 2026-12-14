@@ -1,0 +1,233 @@
+--- a/src/iw-pad.cpp
++++ b/src/iw-pad.cpp
+@@ -384,6 +384,7 @@
+                                                    // value float at dvarValue (+0x1c), integer at +0x20
+   int keyNameCount = 96;                           // key name table entries incl. the NULL end (localized table follows)
+   bool waw = false;                                // World at War (T4 SP x86) usercall & AimAssistGlobals layout
++  uintptr_t wawWhite = 0;                          // UI white material slot for T4 button icons
+   uintptr_t wawPs = 0;                             // playerState_t (velocity +0x2c, weapFlags +0xcc, weaponState +0x108)
+   uintptr_t wawTimeBase = 0;                       // sys_timeBase for Sys_Milliseconds = timeGetTime() - *wawTimeBase
+   uintptr_t wawFreezeState = 0;                    // cl.snap.ps.weaponState (skip look when == 0x1a)
+@@ -1839,7 +1840,36 @@
+     int pk[2] = {-1, -1};
+     if (int n = hint_pad_keys(cmd, pk)) { keys[0] = pk[0]; keys[1] = pk[1]; return n; }
+   }
+-  return at<Key_GetCommandAssignmentWaw_t>(g->hintFunc)(client, cmd, keys, bindNum);
++  // IW-Pad sends Escape directly for Start, so it has no saved binding.
++  if (!bindNum && pad_in_use && cmd && !_stricmp(cmd, "togglemenu")) {
++    keys[0] = pad_key(START); keys[1] = -1;
++    return 1;
++  }
++  int n = at<Key_GetCommandAssignmentWaw_t>(g->hintFunc)(client, cmd, keys, bindNum);
++  // T4 returns up to two keys in ascending order. On keyboard, BUTTON_A
++  // must not displace Space or appear alongside it as a second binding.
++  if (client || !cmd || n < 1 || n > 2) return n;
++  auto isPad = [](int k) {
++    return std::find(std::begin(kPadKey), std::end(kPadKey), k) != std::end(kPadKey);
++  };
++  // The secondary (vehicle) bindings use a separate table. Keep the
++  // matching input device when the game returns both kinds of key.
++  if (bindNum && n == 2 && isPad(keys[0]) != isPad(keys[1])) {
++    if (isPad(keys[1]) == pad_in_use) keys[0] = keys[1];
++    keys[1] = -1;
++    return 1;
++  }
++  if (pad_in_use || bindNum) return n;
++  int last = keys[n - 1], kept = 0;
++  for (int i = 0; i < n; ++i)
++    if (!isPad(keys[i])) keys[kept++] = keys[i];
++  if (kept == n) return n;
++  // If T4 hit its two-key limit, look for any remaining keyboard bindings.
++  if (n == 2)
++    for (int k = last + 1; k < 256 && kept < 2; ++k)
++      if (auto text = binding_of(k); text && !isPad(k) && !_stricmp(text, cmd)) keys[kept++] = k;
++  std::fill(keys + kept, keys + 2, -1);
++  return kept;
+ }
+ #endif
+ 
+@@ -3109,9 +3139,137 @@
+     auto cut = key - s.stock >= 2 && key[-2] == '^' ? key - 2 : key;
+     snprintf(s.text, sizeof s.text, "%.*s%s^7%s", int(cut - s.stock), s.stock, buttonText[s.button], key + strlen(s.key));
+     *entry = pad_in_use ? s.text : s.stock;
++  }
++}
++
++#ifndef _WIN64
++// T4 SP uses the same inline text icon command as IW4 x86. The material,
++// texture definition and image layouts differ. Build independent UI resources
++// from the engine's live white material, leaving the renderer itself untouched.
++namespace waw_icons {
++constexpr int count = kGlyphSets * kGlyphCount;
++struct Slot {
++  alignas(4) uint8_t material[0x70], definition[0x10], image[0x24];
++  char name[12];
++  uint8_t padding[0x50];
++};
++static_assert(sizeof(Slot) == 0x100);
++Slot* slots;
++IDirect3DTexture9* textures[count];
++uint8_t* lastWhite;
++void* lastTexture;
++char labels[sizeof buttonText];
++
++// A per-launch override leaves the archived in-game preference intact.
++int selectedSet() {
++  static int overrideSet = -2;
++  if (overrideSet == -2) {
++    char value[16]{};
++    auto n = GetEnvironmentVariableA("WAW_IWPAD_ICONS", value, sizeof value);
++    overrideSet = -1;
++    if (n && n < sizeof value) {
++      if (!strcmp(value, "playstation")) overrideSet = 1;
++      if (!strcmp(value, "xbox")) overrideSet = 0;
++    }
+   }
++  return overrideSet < 0 ? int(ownb(gpad_ps_glyphs, false)) : overrideSet;
+ }
+ 
++bool create(uint8_t* white, uint8_t* def, uint8_t* image, IDirect3DDevice9* device) {
++  // The material address travels through a C string. All four bytes must
++  // survive T4's localization and color parsing without escapes or NULs.
++  for (uintptr_t b = 0x41410000; !slots && b <= 0x57570000; b += 0x01010000)
++    if (auto mem = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(b),
++             0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)))
++      slots = reinterpret_cast<Slot*>(mem + 0x3040);
++  if (!slots) return false;
++
++  const unsigned char* px = kGlyphPixels;
++  for (int i = 0; i < count; ++i) {
++    if (std::end(kGlyphPixels) - px < 4) return false;
++    int w = px[2], h = px[3];
++    if (!w || !h || (std::end(kGlyphPixels) - px - 4) < w * h * 4) return false;
++    auto& texture = textures[i];
++    if (FAILED(device->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, nullptr))) return false;
++    D3DLOCKED_RECT lock;
++    if (FAILED(texture->LockRect(0, &lock, nullptr, 0))) return false;
++    for (int y = 0; y < h; ++y)
++      memcpy(static_cast<uint8_t*>(lock.pBits) + y * lock.Pitch, px + 4 + y * w * 4, w * 4);
++    if (FAILED(texture->UnlockRect(0))) return false;
++
++    auto& s = slots[i];
++    memcpy(s.material, white, sizeof s.material);
++    memcpy(s.definition, def, sizeof s.definition);
++    memcpy(s.image, image, sizeof s.image);
++    snprintf(s.name, sizeof s.name, "iwpad%02d", i);
++    field<const char*>(s.material, 0) = s.name;
++    field<uint8_t*>(s.material, 0x64) = s.definition;
++    field<uint8_t*>(s.definition, 0x0c) = s.image;
++    field<IDirect3DTexture9*>(s.image, 4) = texture;
++    field<uint16_t>(s.image, 0x18) = uint16_t(w);
++    field<uint16_t>(s.image, 0x1a) = uint16_t(h);
++    field<const char*>(s.image, 0x20) = s.name;
++    glyphs[i / kGlyphCount][i % kGlyphCount] = {char(px[0]), char(px[1]), s.material};
++    px += 4 + w * h * 4;
++  }
++  return true;
++}
++
++void clear() {
++  memcpy(buttonText, labels, sizeof labels);
++  memset(glyphs, 0, sizeof glyphs);
++  for (auto& texture : textures) {
++    if (texture) texture->Release();
++    texture = nullptr;
++  }
++}
++
++void unavailable() {
++  if (lastWhite) clear();
++  lastWhite = nullptr;
++  lastTexture = nullptr;
++}
++
++void refresh(int set) {
++  if (!g->wawWhite) return;
++  // Check for a new device after a video restart. Never install a partial set
++  // or keep the old device's resources if the new layout is unsupported.
++  static DWORD lastCheck;
++  DWORD now = GetTickCount();
++  if (lastCheck && now - lastCheck < 1000) return;
++  lastCheck = now;
++  auto white = *at<uint8_t**>(g->wawWhite);
++  if (!readable(white, 0x70)) return unavailable();
++  auto name = field<const char*>(white, 0);
++  if (!readable(name, 6) || memcmp(name, "white", 6) || white[0x5b] != 1) return unavailable();
++  auto def = field<uint8_t*>(white, 0x64);
++  if (!readable(def, 0x10)) return unavailable();
++  auto image = field<uint8_t*>(def, 0x0c);
++  if (!readable(image, 0x24)) return unavailable();
++  auto imageName = field<const char*>(image, 0x20);
++  if (!readable(imageName, 7) || memcmp(imageName, "$white", 7)) return unavailable();
++  auto base = field<IDirect3DBaseTexture9*>(image, 4);
++  if (white == lastWhite && base == lastTexture) return;
++  if (!readable(base, sizeof(void*)) || !in_d3d9(base)) return unavailable();
++  IDirect3DDevice9* device = nullptr;
++  if (FAILED(base->GetDevice(&device)) || !device) return unavailable();
++  if (!lastWhite) memcpy(labels, buttonText, sizeof labels);
++  else clear();
++  lastWhite = white;
++  lastTexture = base;
++  bool ok = create(white, def, image, device);
++  device->Release();
++  if (!ok) {
++    clear();
++    logmsg("WaW: could not create button icons, keeping button names");
++    return;
++  }
++  show_glyph_set(set);
++  logmsg("WaW: controller button icons ready (%s)", set ? "PlayStation" : "Xbox");
++}
++} // namespace waw_icons
++#endif
++
+ void hk_Com_EventLoop() {
+   static bool first = true;
+   if (first) {
+@@ -3155,7 +3313,14 @@
+   console_hud();
+   swap_pad_strings();
+   static int glyphSet = -1;
+-  if (int set = ownb(gpad_ps_glyphs, false); set != glyphSet) { show_glyph_set(set); glyphSet = set; }
++  int set = ownb(gpad_ps_glyphs, false);
++#ifndef _WIN64
++  if (g->waw) {
++    set = waw_icons::selectedSet();
++    waw_icons::refresh(set);
++  }
++#endif
++  if (set != glyphSet) { show_glyph_set(set); glyphSet = set; }
+   at<Com_EventLoop_t>(g->eventLoop)();
+ }
+ 
+@@ -4353,6 +4518,30 @@
+     out.hintFunc = to_game(hintFunc);
+     out.hintCalls[0] = to_game(hintCall);
+   }
++  // Optional T4 inline icons. Require the native draw path (signed width,
++  // height, material at +3) and a unique UI registration of "white".
++  // Unsupported renderers retain the ordinary controller labels.
++  if (out.hintFunc) {
++    constexpr int16_t icon[] = {0x8b,0x48,0x04,0x0f,0xbe,0x46,0x01,0x83,0xe8,0x10,0x0f,0xaf,0xc1};
++    constexpr int16_t material[] = {0x8b,0x46,0x03,0xd9,0x5c,0x24,0x20};
++    uintptr_t draw[2], read[2], names[2], sites[16];
++    if (aob_code(icon, std::size(icon), draw, 2) == 1 && code_range(draw[0], 0x80) &&
++        aob_range(reinterpret_cast<const uint8_t*>(draw[0]), 0x80, material, std::size(material), read, 2) == 1 &&
++        find_cstr("white", names, 2) == 1) {
++      size_t n = find_push(names[0], sites, std::size(sites));
++      for (size_t i = 0; i < n; i++) {
++        auto p = reinterpret_cast<const uint8_t*>(sites[i]);
++        if (!code_range(sites[i] - 2, 0x19) || p[-2] != 0x6a || p[-1] != 3 ||
++            memcmp(p + 5, "\xff\xd0\x8b\x0d", 4) || p[13] != 0xa3 ||
++            memcmp(p + 18, "\x83\xc4\x08", 3)) continue;
++        uintptr_t slot = rd_u32(sites[i] + 14);
++        if (!in_spans(allSpans, nAll, slot, sizeof(void*)) || in_code(slot)) continue;
++        if (out.wawWhite) { out.wawWhite = 0; break; }
++        out.wawWhite = to_game(slot);
++      }
++    }
++  }
++  if (!out.wawWhite) logmsg("WaW: inline icons unavailable, keeping button names");
+   out.aaGlob = to_game(aaGlob);
+   out.aaGraphs = to_game(aaGraphs);
+   if (aimDvarsFound >= 15) out.aimDvarSlots = gWawAimDvarSlots;

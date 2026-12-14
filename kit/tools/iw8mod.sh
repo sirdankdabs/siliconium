@@ -953,87 +953,9 @@ sil_iw8_gptk4_ensure_engine() {
   fi
 
   local native_payload="$kit/payload/bo7/native-wine"
-  local shared_lib="$iw8_gptk4_dir/external/libd3dshared.dylib"
-  local sig
-  sig=$({
-    cat "$base/siliconium.version" 2>/dev/null || true
-    cat "$iw8_gptk4_dir/VERSION" 2>/dev/null || true
-    printf '%s\n%s\n' "$base" "$iw8_gptk4_dir"
-    /usr/bin/shasum -a 256 \
-      "$base/lib/wine/x86_64-unix/wine" \
-      "$native_payload/x86_64-unix"/* \
-      "$native_payload/x86_64-windows"/* \
-      "$shared_lib" \
-      "$iw8_gptk4_dir/wine/x86_64-windows"/*.dll 2>/dev/null || true
-  } | /usr/bin/shasum -a 256 | awk '{print $1}')
-
-  if [ -x "$iw8_gptk4_engine/lib/wine/x86_64-unix/wine" ] &&
-     [ "$(cat "$iw8_gptk4_engine/.sil-iw8-gptk4-sig" 2>/dev/null || true)" = "$sig" ]; then
-    return 0
-  fi
-
-  printf '==> %s\n' "Staging Native Rosetta 2 Wine 11.0 + Apple GPTK 4 engine for IW8-Mod (Warzone)"
-  local stage="$iw8_gptk4_engine.tmp.$$"
-  rm -rf "$stage"
-  mkdir -p "$stage/lib/wine/x86_64-unix" "$stage/lib/wine/x86_64-windows" ||
-    die "Could not create IW8-Mod GPTK 4 engine staging folder."
-
-  ln -sfn "$base/bin" "$stage/bin"
-  ln -sfn "$base/lib64" "$stage/lib64"
-  [ -e "$base/licenses" ] && ln -sfn "$base/licenses" "$stage/licenses"
-  [ -e "$base/share" ] && ln -sfn "$base/share" "$stage/share"
-  [ -e "$base/lib/wine/i386-windows" ] && ln -sfn "$base/lib/wine/i386-windows" "$stage/lib/wine/i386-windows"
-
-  local f bn
-  for f in "$base/lib/wine/x86_64-unix"/*; do
-    [ -e "$f" ] || [ -L "$f" ] || continue
-    bn=$(basename "$f")
-    ln -sfn "$f" "$stage/lib/wine/x86_64-unix/$bn"
-  done
-  for f in "$base/lib/wine/x86_64-windows"/*; do
-    [ -e "$f" ] || [ -L "$f" ] || continue
-    bn=$(basename "$f")
-    ln -sfn "$f" "$stage/lib/wine/x86_64-windows/$bn"
-  done
-
-  rm -f "$stage/lib/wine/x86_64-unix/wine"
-  cp -f "$base/lib/wine/x86_64-unix/wine" "$stage/lib/wine/x86_64-unix/wine"
-  chmod 755 "$stage/lib/wine/x86_64-unix/wine"
-
-  for f in "$native_payload/x86_64-unix"/*; do
-    [ -f "$f" ] || continue
-    bn=$(basename "$f")
-    rm -f "$stage/lib/wine/x86_64-unix/$bn"
-    cp -f "$f" "$stage/lib/wine/x86_64-unix/$bn"
-    chmod 755 "$stage/lib/wine/x86_64-unix/$bn"
-  done
-  for f in "$native_payload/x86_64-windows"/*; do
-    [ -f "$f" ] || continue
-    bn=$(basename "$f")
-    rm -f "$stage/lib/wine/x86_64-windows/$bn"
-    cp -f "$f" "$stage/lib/wine/x86_64-windows/$bn"
-  done
-
-  for f in "$iw8_gptk4_dir/wine/x86_64-windows"/*.dll; do
-    [ -f "$f" ] || continue
-    bn=$(basename "$f")
-    rm -f "$stage/lib/wine/x86_64-windows/$bn"
-    cp -f "$f" "$stage/lib/wine/x86_64-windows/$bn"
-  done
-  if [ -f "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" ]; then
-    rm -f "$stage/lib/wine/x86_64-windows/nvngx.dll" "$stage/lib/wine/x86_64-windows/_nvngx.dll"
-    cp -f "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$stage/lib/wine/x86_64-windows/nvngx.dll"
-    cp -f "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$stage/lib/wine/x86_64-windows/_nvngx.dll"
-  fi
-  for bn in d3d10.so d3d11.so d3d12.so d3d12core.so dxgi.so nvapi64.so nvngx.so nvngx-on-metalfx.so; do
-    ln -sfn "$shared_lib" "$stage/lib/wine/x86_64-unix/$bn"
-  done
-
-  xattr -dr com.apple.quarantine "$stage" 2>/dev/null || true
-  printf '%s\n' "$sig" > "$stage/.sil-iw8-gptk4-sig"
-  rm -rf "$iw8_gptk4_engine"
-  mv -f "$stage" "$iw8_gptk4_engine" || { rm -rf "$stage"; die "Could not finalize IW8-Mod GPTK 4 engine."; }
-  return 0
+  . "$kit/tools/native-wine.sh" || die "Missing native Wine helpers."
+  sil_native_prepare "$base" "$native_payload" "$iw8_gptk4_dir" "$iw8_gptk4_engine" \
+    ".sil-iw8-gptk4-sig" "IW8-Mod (Warzone)" || die "Could not prepare the IW8-Mod (Warzone) engine."
 }
 
 sil_iw8_gptk4_play() {
@@ -1142,13 +1064,7 @@ Windows Registry Editor Version 5.00
 "TdrDelay"=dword:0000001e
 "TdrDdiDelay"=dword:0000001e
 REG
-  local reg_sig
-  reg_sig=$(/usr/bin/shasum -a 256 "$reg_file" | awk '{print $1}')
-  if [ "$(cat "$iw8_gptk4_prefix/.sil-iw8-gptk4-reg-sig" 2>/dev/null || true)" != "$reg_sig" ]; then
-    WINEDEBUG="-all,+err" "$WINELOADER" regedit 'C:\iw8-gptk4-setup.reg' < /dev/null >> "$home/logs/iw8mod-gptk4-wineboot.log" 2>&1 || true
-    printf '%s\n' "$reg_sig" > "$iw8_gptk4_prefix/.sil-iw8-gptk4-reg-sig"
-  fi
-  rm -f "$reg_file"
+  sil_native_registry "$reg_file" "$iw8_gptk4_prefix/.sil-iw8-gptk4-reg-sig" "iw8mod-gptk4-wineboot.log"
 
   local mem_gb gpu_cores pcores cpu_brand chip_gen gpu_weight gpu_score gpu_tier
   mem_gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 17179869184) / 1073741824 ))

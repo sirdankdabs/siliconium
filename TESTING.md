@@ -11,6 +11,80 @@
 - Window-only screenshots (`screencapture -l <windowid>`), never the full screen.
 - Launching from a terminal makes macOS ask the terminal for the microphone; that prompt steals focus (~61 FPS cap).
 
+## IW4X Zombies
+
+Run `/usr/bin/python3 -IB tests/iw4x-zombies.py` on macOS. Set `KIT=/Applications/Siliconium.app/Contents/Resources/kit` to test the installed helpers. The tests simulate a first download during play, a partial transfer, a new revision, deletion and reinstallation, and an upstream fix. They also check that the watcher exits with the launch script.
+
+For a live check, join a server running `mods/mw2r_iw4x_zombies` through Play IW4X. Check `iw4-play.log` for compatibility updates and compare the server IWD's SHA-256 before and after. Siliconium writes only `zzz_iw4x_zombies_compat.iwd` in that mod folder. If IW4X already loaded the old files, reload the mod before rejoining. Once the server provides integer values in all affected fields, the generated IWD should disappear.
+
+## Call of Duty (2003) and Plutonium
+
+Run `bash tests/cod1-modes.sh` against disposable Steam and offline folders. This covers both play buttons for every fix, the Multiplayer copy, profile isolation, and simulated stick movement. Run `bash tests/steam-first-run.sh` for registration and reconnect behavior with simulated Steam and Wine.
+
+In a packaged build, check Campaign with IW-Pad alone and with COD1Plus + IW-Pad. Navigate the main menu, pause menu and settings using the D-pad and each stick. Test slow and full turns at 60 Hz and at the display's highest refresh rate. Check that Multiplayer is disabled with IW-Pad alone and that the combined selection starts Multiplayer with only COD1Plus.
+
+For CoD1 Multiplayer, save the controller sensitivity, deadzone and invert preference in Campaign under Options → Controls → Look. Exit Campaign and launch COD1Plus with WineMetalGL and controller support enabled. Move the right stick and check the latest launch in `steam-cod1-mp.log` or `own-cod1-mp.log` for both `reading right stick per frame` and `received right-stick movement in game coordinates`. The first message confirms that the mapper stopped sending mouse movement. The second confirms that a game cursor read received a nonzero stick delta. A line with only `keys q3 cod1-mp` confirms the selected profile, not delivery. Compare small movements, mid-stick turns, full turns, immediate stops, focus loss and unplugging. Check that mouse input still works and the Multiplayer profile's mouse settings remain unchanged. Original Multiplayer and other renderers retain the mouse mapper.
+
+Rebuild the pair with `bash kit/patches/build-cod1-stick.sh`. For the offline Wine test, build `tests/cod1-stick-probe.c` with `i686-w64-mingw32-gcc -O2 -static -o CoDMP.exe tests/cod1-stick-probe.c -luser32` in a scratch directory using an absolute source path. Use a separate prefix and WineMetalGL engine copy. Put the rebuilt DLL in both the engine's i386-windows folder and the scratch directory, as the launcher does. Set `WINEDLLOVERRIDES=winemetalgl=b`, `SIL_WMGL_ALLOW_CUSTOM_MODES=1` and a unique `SIL_COD1_MP_STICK` value. Run the probe and then run a copy named `unrelated.exe` with the argument `unrelated`. The probe checks the library's cursor read and replays synthetic axes through the reader with simulated focus. It does not run the game or send input to the desktop.
+
+Run `bash tests/plutonium-setup.sh` and `/usr/bin/python3 -B tests/setup-note.py` for the installer and panel simulations. For a live check, choose Install on a second display. The note should fit its text and retain the top-right corner as the message wraps or shortens and when Plutonium takes focus. Check Show Siliconium and confirm that completion or a failed download returns to the main window.
+
+## World at War controller icons
+
+For a compatible retail build, select IW-Pad, connect one controller and launch Campaign or Zombies. Under **World at War settings → Controller → IW-Pad button icons**, test Automatic, Xbox and PlayStation across launches. Check an interaction hint, switch to keyboard and back, and check again after a map change. The keyboard should show the actual configured key. The controller should show a button image. Confirm the selected family in `iw-pad-waw.log` after exit. Multiplayer and builds with native controller support should keep their usual input path.
+
+Run `bash tests/compatibility.sh` to check adapter selection, installation and removal. Rebuild the bundled 32-bit adapter with `bash kit/patches/build-iw-pad.sh` using MinGW-w64 GCC 16. The script verifies the pinned IW-Pad v0.1.3 archive and applies the MW3, WaW and CoD1 patches in order.
+
+## Crash reports
+
+Open **Siliconium → Show Logs**, directly below **Check for Updates…**. The command opens the active data folder's `logs` directory, including when using `SIL_HOME`. Each new crash report has a name starting with `Crash-`. Existing launcher logs remain separate. Reports stay local. Share only the relevant crash report after reviewing it.
+
+Run the macOS tests against the helper in a built app.
+
+```sh
+/usr/bin/python3 tests/crash-monitor.py dist/Siliconium.app/Contents/Helpers/SiliconiumCrashMonitor
+```
+
+The suite uses temporary folders, sample Wine output and disposable processes. It checks fatal signals, fresh and reused game logs, split debugger output, privacy, duplicate handling and monitor shutdown. Normal exits, nonzero return codes, Stop, Force Quit, launcher errors, handled exceptions and old log entries must produce zero new crash reports. A crash without a fatal signal on a watched process or attributable Wine exception output can go unreported.
+
+## Native Wine for MW2019, Black Ops 7 and IW8-Mod
+
+Set `export KIT="$PWD/dist/Siliconium.app/Contents/Resources/kit"` to check a built bundle. Run `python3 engine/native-wine-compat.py "$KIT"` and `bash tests/native-wine.sh`. The first checks the original Wine module and the three fallbacks. The second stages each launcher with simulated OS versions and a stub loader, including cache repair, OS changes and a failed registry import. These checks leave player prefixes alone.
+
+The pre-27 module reuses Wine's existing pipe and close-on-exec code. A weak import for pipe2 remains in the symbol table. The check disassembles the code to rule out calls. Regenerate only from the pinned input with `python3 engine/native-wine-compat.py kit --generate`. For a new Wine build, apply `kit/patches/wine-ntdll-pipe2.patch` in the source and review the verification step before updating the payload.
+
+Run `bash tests/bo7-party.sh "$KIT"` to check Play, shutdown, log filtering, offline mode and opt-out with a fake launcher. For the bundled Wine 11 capture driver, run `clang -arch x86_64 -O2 -framework AudioToolbox tests/bo7-capture.c -o .build/bo7-capture` and `.build/bo7-capture "$KIT/payload/bo7/native-wine/x86_64-unix/winecoreaudio.so"`. The fixture depends on this driver's private layout. Review the indices and offsets before using it with another driver.
+
+For release validation on macOS 15, 26 and 27, use isolated test prefixes and each launcher's staged loader, server and DLL path. Verify first-run Wine initialization, `cmd.exe /d /c ver`, `sc.exe query RpcSs`, a test registry import and readback. Record host OS separately from the selected module. Confirm each game reaches its menu on systems with the game installed.
+
+## Black Ops II checks
+
+Run `bash tests/bo2-cache.sh`, `bash tests/bo2-launch.sh` and `bash tests/bo2-preparation.sh` on macOS. Set `KIT="$PWD/dist/Siliconium.app/Contents/Resources/kit"` in the environment to exercise a built bundle. The tests use temporary caches and launch stubs. They do not start a game.
+
+### BO2 pipeline regression
+
+Compile the offscreen test with `i686-w64-mingw32-g++ -std=c++17 -O2 -static -o bo2-draws.exe tests/bo2-draws.cpp -ld3d11 -ld3dcompiler`. Use an isolated Wine prefix, the kit's 32-bit D3D11 renderer and a fresh temporary `DXMT_SHADER_CACHE_PATH` for each run. Check the effective DXMT config in the log. A stale Wine HKCU environment entry can override the shell. Do not clear existing player caches.
+
+Use `DXMT_CONFIG='d3d11.asyncPipelineCompile=True;d3d11.deferPipelineBinds=True;d3d11.maxFrameLatency=1;'` for the positive case. Set `BO2_TEST_TEXTURE=1` to sample a texture with six draw paths. Leave it unset for direct draws only. Use a fresh `BO2_TEST_BLUE` value from 1 to 255 for each new set of shaders, alternating order with the control where only `deferPipelineBinds` is False. The test compares each pixel to its expected value on the first batch and 100 repeats. Exit 0 means all 2,424 checks passed. Exit 1 indicates missing or incorrect pixels. Exit 2 indicates a setup or D3D11 failure. A warm control can pass. The first readback includes compilation cost. This test does not measure gameplay FPS.
+
+The 32-bit profile selects t6mp, t6zm, t6sp and t6sp-mod by executable name. For the shared Plutonium bootstrapper it also checks that the first argument is t6mp or t6zm. Check for `BO2 pipeline profile` in a BO2 launch log. Other Plutonium games must leave the profile inactive. `BO2_DEFER_BINDS=0` selects the prior async behavior for comparison. `BO2_ASYNC=0` keeps the original blocking path.
+
+For gameplay, record the Mac, macOS, display refresh rate, HiDPI scale, game resolution, quality settings, client, mode and map. Keep foreground focus, player count, spawn, camera path, and background load consistent. Separate launch, loading, spawn, and movement. Compare a first visit against the same route a second time. Keep existing caches intact and label a run cold only if the relevant caches were empty. Test Plutonium Multiplayer and Zombies separately from Steam campaign, Multiplayer, and Zombies. Stop after a hang or display failure and preserve the logs before another launch.
+
+For an instrumented run, use the Metal HUD variables below. Copy only consecutive in-map HUD rows from the game log in `logs/` into a separate file. Unified logs may redact the pairs. Run `python3 tests/bo2-frametimes.py gameplay.log --hz 144` with the actual refresh rate. The tool uses nearest-rank percentiles and computes each low as 1000 divided by the mean of the slowest fraction of frame intervals, rounded up to a whole frame. Counts over 1.5 refresh periods describe long intervals. They do not identify the cause. Record loading time, app CPU and memory, system GPU load, visible artifacts and input behavior separately.
+
+Check **Settings → Shaders → Prepare a map** with one installed map. For Town, select **Zombies → Town (Survival)**. The corresponding CLI argument is `zm_transit:town:zstandard`. The plain `zm_transit` argument still selects TranZit. Check for the Town fastfile, connection, a nonzero Zombies server LUI checksum and cache activity. A normal match ending after the in-map wait is distinct from a failed connection. Confirm Steam stays open and record any overlapping download or verification. Background Steam status polling should resume when Siliconium is active.
+
+The optional offline pass waits for first-use pipelines. Expect hitches during this pass. Time ordinary gameplay separately, with the user's usual background compilation setting. A successful preparation only covers views and effects shown during that visit. Inspect previously unseen areas during movement.
+
+## Black Ops III with T7 Patch
+
+1. Choose **T7 Patch** below **Clean Ops** during a Steam download. Expect **Finish installing Black Ops III** and no change to the previous selection. A shortcut requesting T7 should also stop before any patch download.
+2. Once Steam finishes, select **T7 Patch** on a fresh install with no `players` or `LPC` directory. Press **Play**. Allow Steam to complete any pending first-time setup. Verify the patch version on the title screen and continue to the main menu. Check that a second launch leaves the running game and its DLLs alone.
+3. Select **Play Offline** and start a solo Zombies map. Confirm that the first round starts and that movement, pause and resume work. End the game and quit from the main menu.
+4. Check that Siliconium removed the three DLLs it installed, retained `t7patch.conf` and ignored any old crash dumps. Repeat with **Play** and a T7 shortcut. Check the version on screen after each launch.
+5. Run `tests/t7patch.py` to replay Steam setup, a Windows fail-fast exit, an access violation, an ordinary quit and a new crash dump. Only a confirmed early crash after the game process exits can trigger a retry, at most once and with T7 still selected.
+
 ## Tools
 
 - `MVKCACHE_FPS=1` (settings.conf): `[fps] avg / median / 1% low / worst` every 5 s in `logs/<game>-<mode>.log` for D3D9/DXVK games. OpenGL games (CoD1): Wine's `+fps` channel (`WINEDEBUG=-all,+fps`, set by launch.sh when `MVKCACHE_FPS` is on).
@@ -33,6 +107,7 @@
 
 - **32-bit DXVK** (`payload/i386-windows/d3d9.dll`, and `payload/steam/cod2-d3d9.dll`): base = CrossOver 26.3 sources `sources/dxvk` + `src/dxvk/dxvk_pipecompiler.{cpp,h}` from Gcenx DXVK-macOS commit `9c00fdf9` ("[dxvk] async"); then `patches/dxvk-d3d9.patch` applies cleanly (`patch -p1`). Build: `CXXFLAGS="-include cstdint" meson setup build32 --cross-file build-win32.txt --buildtype release` (no `b_ndebug`: the payload keeps libstdc++ assertions), `ninja -C build32 src/d3d9/d3d9.dll`, `i686-w64-mingw32-strip`. Verified: same size (3 358 720) and strings as the payload. For the engine copy write `"Wine builtin DLL\0"` at offset 64; a **native** copy must not carry that mark. CoD2's variant: also `patches/dxvk-d3d9-sm1-samplers.patch`.
 - **64-bit DXVK** (`payload/dxvk64/d3d9.dll`): Gcenx DXVK-macOS 1.10.3-20230507 + `dxvk-d3d9-x64.patch` + `dxvk-x64-async2.patch`; `meson setup build64 --cross-file build-win64.txt --buildtype release -Db_ndebug=true`, `ninja -C build64 src/d3d9/d3d9.dll`, strip. x64 DXVK knows only async 1 and (with our patch) 2.
+- **DXMT i386 BO2 renderer** uses 3Shain/dxmt v0.80 at 589adb7 with submodules. Apply the v0.80 patches in order with `patch -p1` for async-pipeline, render-targets, msaa-clamp, command-msl31, airconv-ts-workloads, low-latency-present and defer-pipeline-binds. Use the PE build below with build-win32.txt and i686-w64-mingw32 tools. Strip d3d11.dll and apply Wine's builtin DLL marker. Only ship the 32-bit d3d11.dll from this variant. The Unix translator, Winemetal ABI, DXGI and shader cache keys are unchanged. The local build linked against the shipped winemetal.dll exports using dlltool and reused the existing dxmt_command.metallib (SHA-256 `057463548dc89b5ba83f0de372a19b197df81dc31cd50fa25defab06324427fb`). Test the resulting DLL with the original winemetal.dll and dxgi.dll.
 - **DXMT x64 PE side** (`payload/dxmt/x86_64-windows/d3d11.dll`, and `payload/steam/aw-d3d11.dll`): github 3Shain/dxmt tag `v0.80` (589adb7) + `git submodule update --init --recursive`; `patch -p1` in this order: `dxmt-async-pipeline`, `dxmt-render-targets`, `dxmt-command-msl31`, `dxmt-msaa-clamp` (`-v0.80.patch`); AW's variant also `dxmt-mesh-no-ps-v0.80.patch`. `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` (Xcode with the Metal toolchain), `meson setup build64 --cross-file build-win64.txt --buildtype release -Dnative_llvm_path=<any dir with include/ and lib/> -Dwine_install_path=<DXMT CI's wine v8.16-3shain>` (only to configure: the unix side and airconv are not built), `ninja -C build64 src/d3d11/d3d11.dll` (Homebrew mingw-w64, GCC 16.2.0), `x86_64-w64-mingw32-strip`. Verified: same size (3 723 264) and identical code to the payload (disassembly differs only in addresses into `.data`, which is 0x80 bytes smaller because the embedded Metal library was compiled by Metal 32023.864 instead of 32023.922). The native AW copy keeps the DOS stub (no builtin mark). - **DXMT unix side** (`winemetal.so` with airconv): LLVM `llvmorg-15.0.7` built with DXMT CI's flags (`-DCMAKE_OSX_ARCHITECTURES=x86_64 -DLLVM_HOST_TRIPLE=x86_64-apple-darwin -DLLVM_ENABLE_ASSERTIONS=On -DLLVM_ENABLE_ZSTD=Off -DCMAKE_BUILD_TYPE=Release -DLLVM_TARGETS_TO_BUILD="" -DLLVM_BUILD_TOOLS=Off`, plus `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` for CMake 4), then `meson setup … -Dnative_llvm_path=<llvm install> -Dwine_install_path=<wine v8.16-3shain>`, `ninja src/winemetal/unix/winemetal.so`, `strip -x`. Check: an unchanged v0.80 build has the same linkage, minos and all 40 DXMT/Wine interface exports as the release's winemetal.so (only LLVM/libc++ internals differ). The engine's copy is re-signed by install-engine, so compare the PE `winemetal.dll` to pair builds. `launch.sh` runs Advanced Warfare from a clone of the engine's `lib/wine` with its own translator (`kit/payload/steam/aw-winemetal.so` = v0.80 + `dxmt-airconv-ts-workloads-v0.80.patch`; `AW_DXMT_DIR=<dir>` for a whole build under test; `SIL_DXMT_SO=<winemetal.so> SIL_DXMT_CACHE=<absolute dir>` for any Steam D3D11 game). A translator change needs its own `DXMT_SHADER_CACHE_PATH` (DXMT keys translations by shader and variant only). GPU faults with no address: create command buffers with `MTLCommandBufferErrorOptionEncoderExecutionStatus` and label encoders / insert debug signposts in `winemetal_unix.c`; the error's `MTLCommandBufferEncoderInfoErrorKey` then lists each encoder's state (how the AW tessellation overflow was found).
 - **Black Ops III Mod Tools' Direct3D 11** (`payload/bo3-modtools/d3d11.dll`, Radiant only): the DXMT x64 PE build above (same tag, same four patches in the same order) plus `dxmt-discard-flush-v0.80.patch` last; same `meson setup` / `ninja -C build64 src/d3d11/d3d11.dll` / strip (3 723 264 bytes). The patch adds `d3d11.discardRenamesPerFlush` (0 = off) and turns it on (1024) by DXMT's own app profile for `Radiant_modtools.exe` only. Check after a change: Radiant's Light step (`-ledSilent … P:/map_source/mp/<map>.map`) under a memory watchdog keeps a flat footprint; with the engine's DXMT it grows by 250-400 MB/s once "Probes...." starts. Diagnosis counters used to find it (Map types, renames, commits, draws, caller stack): private notes. The other Mod Tools files: `msvcr110.dll` from `tools/msvcr110-forward.c` + `.def` (also serializes the Concurrency Runtime's `FlushProcessWriteBuffers`), `embree64r.dll` from `tools/embree-forward.c` + `.def` (forwards to Steam's Embree, copied beside it as `embree64r_steam.dll`; working `SetThreadIdealProcessorEx`), both `x86_64-w64-mingw32-gcc -shared -O2 -s -nostdlib -Wl,--entry,DllMain -o <dll> <c> <def> -lkernel32`; `windowscodecs.dll` = Wine's with `patches/wine-windowscodecs-64bpprgba.patch`. `msvcr110-x86.dll` (the asset database's 32-bit tray, installed by the kit as Steam's prefix `syswow64\msvcr110.dll`) = the same `msvcr110-forward.c` built 32-bit: `i686-w64-mingw32-gcc -shared -O2 -s -nostdlib -Wl,--entry,_DllMain@12 -o msvcr110-x86.dll msvcr110-forward.c msvcr110-forward-x86.def -lkernel32` (the x86 `.def` = every export of Microsoft's 32-bit msvcr110, same ordinals). Check after a change to either: Radiant's Light step headless finishes ("All Probes Done", "Export Done") several runs in a row and Radiant then exits by itself with exit code 0; no "GdtDBTray.0.tmp has encountered a serious problem" window, and `bin\GdtDbTray.log` ends with "… gdtDb.exe /verbose /update] (…) - Process terminated" without "ReadDirectoryChangesW failed" lines.
 - Advanced Warfare on DXVK instead of DXMT (development only): `AW_D3D=dxvk AW_DXVK_DIR=<folder with a 64-bit DXVK d3d11.dll and dxgi.dll>` makes them native for AW's exe from `prefix-steam/drive_c/windows/system32` (Gcenx DXVK-macOS 1.10.3-20230507 creates a feature level 11_0 device; MoltenVK then fails on AW's tessellation control shaders). A normal AW start removes the dxgi override again. `<GAME>_TESS_FACTOR=4..64` passes `d3d11.maxTessFactor` to DXMT builds that read it (upstream ef11653; none shipped).
@@ -52,3 +127,52 @@
 ## Verified results
 
 See COMPATIBILITY.md (per game) and KNOWN_ISSUES.md (open problems with their evidence).
+
+## Offline launcher and engine checks
+
+Build with `bash build-app.sh`. If the default Command Line Tools SDK cannot
+load SwiftUI macros, select a compatible installed SDK just for these commands.
+The release build was checked with `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk`
+exported in the build shell. Keep the deployment target at macOS 15.
+
+Run from the project root on Apple Silicon. The BO3 test requires Rosetta
+and uses a synthetic Intel child inside a temporary directory. The test
+suite below does not open Steam, a real Wine prefix or a game.
+
+```bash
+export KIT="$PWD/dist/Siliconium.app/Contents/Resources/kit"
+codesign --verify --strict --deep dist/Siliconium.app
+/usr/bin/python3 -B tests/library.py -v
+bash tests/steam-first-run.sh
+bash tests/cod1-modes.sh
+bash tests/plutonium-setup.sh
+/usr/bin/python3 -B tests/setup-note.py
+bash tests/catalog.sh
+bash tests/engine-install.sh
+bash tests/native-wine.sh
+/usr/bin/python3 -IB tests/t7patch.py
+/usr/bin/python3 -B tests/bo3-host.py "$KIT/payload/bo3/1 - Install/BO3MacFix"
+/usr/bin/python3 -B tests/architecture.py dist/Siliconium.app
+/usr/bin/python3 -B tests/steam-minimize.py
+tmp=$(mktemp -d)
+swiftc app/Sources/Siliconium/ProcessOutput.swift tests/process-output.swift -o "$tmp/check"
+"$tmp/check"
+```
+
+Use `bash tests/wine-patches.sh path/to/crossover-sources-26.3.0.tar.gz`
+with a local copy of the pinned source to verify the base series and the
+isolated Steam experiment. The base engine build excludes the experiment.
+
+## Open Steam regression
+
+Only test while idle, outside a game session. Build the two passive window
+probes with `swiftc tests/steam-windows.swift -o "$tmp/mac-probe"` and
+`x86_64-w64-mingw32-gcc -O2 tests/steam-windows.c -o "$tmp/win-probe.exe"`.
+Run the macOS probe and the Win32 probe under the Steam prefix's own Wine
+loader for the same interval. Each takes a duration of 1–180 seconds.
+The native log emits changes. Compare timestamps, process, window ID and
+bounds across minimize, Dock restore and Exit. Check pixels, activation,
+background activity and the Dock tile separately. A correct minimize must
+leave no visible or clickable residual window. Check rapid restores, a
+second Steam window, other Spaces, Stage Manager, and an ordinary Steam
+game launch in a separate session. Stop if any unrelated window is affected.

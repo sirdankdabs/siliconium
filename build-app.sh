@@ -10,8 +10,10 @@ app="$root/dist/Siliconium.app"
 build="$root/.build"
 
 echo "==> Compiling the app"
-swift build -c release -Xswiftc -file-prefix-map -Xswiftc "$root=." --package-path "$root/app" --scratch-path "$build/swift" >/dev/null
-bin=$(swift build -c release -Xswiftc -file-prefix-map -Xswiftc "$root=." --package-path "$root/app" --scratch-path "$build/swift" --show-bin-path)/Siliconium
+swift_args=(-c release -Xswiftc -file-prefix-map -Xswiftc "$root=." --package-path "$root/app" --scratch-path "$build/swift")
+if [ -n "${SDKROOT:-}" ]; then swift_args+=(--sdk "$SDKROOT"); fi
+swift build "${swift_args[@]}"
+bin=$(swift build "${swift_args[@]}" --show-bin-path)/Siliconium
 
 echo "==> Drawing the icon"
 rm -rf "$build/AppIcon.iconset"
@@ -30,42 +32,67 @@ clang -O2 -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
   -Wno-deprecated-declarations -Wno-unused-function -fno-objc-arc \
   -install_name "@rpath/libbo7-framegen-x86_64.dylib" \
   -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics \
-  -o "$root/kit/payload/bo7/libbo7-framegen-x86_64.dylib" \
+  -o "$build/libbo7-framegen-x86_64.dylib" \
   "$root/kit/tools/bo7-framegen/overlay_shim.m"
-strip -x "$root/kit/payload/bo7/libbo7-framegen-x86_64.dylib"
+strip -x "$build/libbo7-framegen-x86_64.dylib"
 
 echo "==> Compiling BO7 Rosetta 2 3D audio listener workaround"
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/libbo7-rosetta-audio-x86_64.dylib" \
-  -o "$root/kit/payload/bo7/libbo7-rosetta-audio-x86_64.dylib" \
+  -o "$build/libbo7-rosetta-audio-x86_64.dylib" \
   "$root/kit/tools/bo7-rosetta-audio.c"
-strip -x "$root/kit/payload/bo7/libbo7-rosetta-audio-x86_64.dylib"
+strip -x "$build/libbo7-rosetta-audio-x86_64.dylib"
 
 echo "==> Compiling MW (2019) Rosetta 2 HINT_NOP & Bink2 cutscene interposer"
-mkdir -p "$root/kit/payload/mw19"
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/libmw19-rosetta-nop-x86_64.dylib" \
-  -o "$root/kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib" \
+  -o "$build/libmw19-rosetta-nop-x86_64.dylib" \
   "$root/kit/tools/mw19-rosetta-nop.c"
-strip -x "$root/kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib"
+strip -x "$build/libmw19-rosetta-nop-x86_64.dylib"
 
 echo "==> Assembling $app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/Siliconium"
-strip -S "$app/Contents/MacOS/Siliconium"   # no build paths in the app
+mkdir -p "$app/Contents/Helpers"
+cp "${bin%/*}/SiliconiumCrashMonitor" "$app/Contents/Helpers/SiliconiumCrashMonitor"
 # Xcode 26's MetalToolchain mounts under $HOME/Library/Developer/DVTDownloads
 # and injects an LC_RPATH pointing there; strip any user-home LC_RPATH.
-while IFS= read -r rp; do
-  [ -n "$rp" ] && install_name_tool -delete_rpath "$rp" "$app/Contents/MacOS/Siliconium" 2>/dev/null || true
-done < <(otool -l "$app/Contents/MacOS/Siliconium" | awk '/cmd LC_RPATH/{f=1;next} f && /path /{print $2; f=0}' | grep -F "$HOME/" || true)
+for executable in "$app/Contents/MacOS/Siliconium" "$app/Contents/Helpers/SiliconiumCrashMonitor"; do
+  strip -S "$executable"
+  while IFS= read -r rp; do
+    [ -n "$rp" ] && install_name_tool -delete_rpath "$rp" "$executable" 2>/dev/null || true
+  done < <(otool -l "$executable" | awk '/cmd LC_RPATH/{f=1;next} f && /path /{print $2; f=0}' | grep -F "$HOME/" || true)
+done
 cp "$build/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 cp "$build/ShortcutLauncher" "$app/Contents/Resources/ShortcutLauncher"
 chmod 755 "$app/Contents/Resources/ShortcutLauncher"
 cp "$root/CHANGELOG.md" "$app/Contents/Resources/CHANGELOG.md"   # "What's new" after an update
 ditto "$root/kit" "$app/Contents/Resources/kit"
+# Build into scratch space. Packaging must not rewrite the checked-in payloads.
+mkdir -p "$app/Contents/Resources/kit/payload/mw19"
+cp "$build"/libbo7-{framegen,rosetta-audio}-x86_64.dylib "$app/Contents/Resources/kit/payload/bo7/"
+cp "$build/libmw19-rosetta-nop-x86_64.dylib" "$app/Contents/Resources/kit/payload/mw19/"
+bo3_hosts="$app/Contents/Resources/kit/payload/bo3/1 - Install/BO3MacFix"
+bash "$root/bo3/BO3MacFix/scripts/host-tools.sh" "$bo3_hosts"
+# BO2 preparation and cache migration must work without a source checkout.
+for resource in launch.sh prepare-shaders.sh tools/bo2-{cache.sh,maps.txt,map-state.awk,wine-load.awk} \
+                payload/dxmt/i386-windows/{d3d11,dxgi,winemetal}.dll payload/dxmt/x86_64-unix/winemetal.so; do
+  [ -s "$root/kit/$resource" ] && cmp -s "$root/kit/$resource" "$app/Contents/Resources/kit/$resource" ||
+    { echo "Missing or mismatched BO2 resource $resource" >&2; exit 1; }
+done
+LC_ALL=C grep -aFq 'BO2 pipeline profile' "$app/Contents/Resources/kit/payload/dxmt/i386-windows/d3d11.dll" ||
+  { echo "Missing BO2 renderer profile" >&2; exit 1; }
+# Deployment targets alone cannot catch unguarded weak imports in Wine.
+native_kit="$app/Contents/Resources/kit"
+/usr/bin/python3 -I "$root/engine/native-wine-compat.py" "$native_kit"
+for resource in tools/{native-wine,digest,engine-swap}.sh payload/bo7/party-check payload/bo7/native-wine/x86_64-unix/winecoreaudio.so; do
+  [ -s "$native_kit/$resource" ] && cmp -s "$root/kit/$resource" "$native_kit/$resource" ||
+    { echo "Missing or mismatched native Wine resource $resource" >&2; exit 1; }
+done
+[ -x "$native_kit/payload/bo7/party-check" ] || exit 1
 # Finder metadata must not end up in the app (or its release zip)
 find "$app" -name '.DS_Store' -delete
 find "$app" -name '._*' -delete
@@ -164,4 +191,5 @@ if [ -z "${SIL_SIGN_IDENTITY:-}" ]; then
   codesign -dr - "$app" 2>&1 | grep -q 'designated => identifier "io.github.siliconium"' ||
     { echo "the app's designated requirement was not set" >&2; exit 1; }
 fi
+(cd "$bo3_hosts" && /usr/bin/shasum -a 256 -c SHA256SUMS)
 echo "==> Built $app ($(du -sh "$app" | cut -f1))"

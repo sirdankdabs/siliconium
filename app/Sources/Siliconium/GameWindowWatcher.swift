@@ -91,12 +91,7 @@ struct GameWindowTarget {
                       !existingConsoles.contains(id), let pid = window[kCGWindowOwnerPID as String] as? Int32 else { continue }
                 if (window[kCGWindowName as String] as? String)?.hasPrefix("Plutonium ") == true { return pid }
                 if (window[kCGWindowName as String] as? String ?? "").isEmpty,
-                   Self.ps(["-ww", "-A", "-o", "pid=,comm="]).split(separator: "\n").contains(where: { line in
-                       let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-                       guard parts.count == 2, let owner = Int32(parts[0]),
-                             parts[1].lowercased().hasSuffix("plutonium-bootstrapper-win32.exe") else { return false }
-                       return Self.isPlutoniumMode(plutoniumMode, pid: owner)
-                   }) { return pid }
+                   Self.bootstrapperPID(plutoniumMode) != nil { return pid }
             }
         }
         if isIW8 {
@@ -179,6 +174,32 @@ struct GameWindowTarget {
         return nil
     }
 
+    // A window can belong to a console or launcher. Only follow the game's
+    // process for crash reporting, without changing which window gets focus.
+    func crashOwner(_ windowPID: Int32) -> (Int32, String)? {
+        if let mode = plutoniumMode {
+            guard let pid = Self.bootstrapperPID(mode) else { return nil }
+            return (pid, "plutonium-bootstrapper-win32.exe")
+        }
+        if isBO7Kronos || isBOIII || isIW8 {
+            let command = Self.ps(["-ww", "-p", String(windowPID), "-o", "comm="])
+            guard let name = command.trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { return nil }
+            return (windowPID, String(name))
+        }
+        return (windowPID, executable)
+    }
+
+    private static func bootstrapperPID(_ mode: String) -> Int32? {
+        for line in ps(["-ww", "-A", "-o", "pid=,comm="]).split(separator: "\n") {
+            let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard parts.count == 2, let owner = Int32(parts[0]),
+                  parts[1].lowercased().hasSuffix("plutonium-bootstrapper-win32.exe") else { continue }
+            if isPlutoniumMode(mode, pid: owner) { return owner }
+        }
+        return nil
+    }
+
     private static func isPlutoniumMode(_ mode: String, pid: Int32) -> Bool {
         ps(["-ww", "-p", String(pid), "-o", "args="]).lowercased().split(whereSeparator: \.isWhitespace)
             .contains { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"")) == mode }
@@ -188,13 +209,7 @@ struct GameWindowTarget {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
         process.arguments = args
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return "" }
-        let output = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return String(decoding: output, as: UTF8.self)
+        return ProcessOutput.capture(process)
     }
 }
 
@@ -206,6 +221,13 @@ enum Paths {
         if let custom = ProcessInfo.processInfo.environment["SIL_HOME"], !custom.isEmpty { return true }
         return false
     }()
+    // A fresh-profile preview can have an empty temporary Downloads directory.
+    // Only the file picker needs a starting location outside that profile.
+    static var previewPickerFolder: URL? {
+        guard isCustomHome, let path = ProcessInfo.processInfo.environment["SIL_PICKER_DOWNLOADS"],
+              path.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
     /// True when any component of a Unix path ends with "." or " " (Windows/Wine
     /// strips trailing dots/spaces in RtlDosPathNameToNtPathName_U, causing
     /// kernel32.dll status c0000135 on every Wine launch).
@@ -428,7 +450,7 @@ final class LogStore: ObservableObject {
 @MainActor
 final class SetupNoteModel: ObservableObject {
     @Published var step = "Starting…"
-    @Published var hint = "Sign in in Plutonium's window; Siliconium closes it when you are in. If you cannot see it, click it in the Dock."
+    @Published var hint = "Sign in when Plutonium opens. If you can’t see its window, click Plutonium in the Dock."
 }
 
 /// The main display as `displaymode info` describes it, and what a game
@@ -480,19 +502,23 @@ struct DisplayInfo: Equatable {
     }
     var gameText: String {
         if isSmartHiDPI {
-            return "\(runWidth)×\(runHeight) HiDPI (mtld3d / BO2) · 1x (heavy D3D11), \(runHz) Hz"
+            return "\(runWidth)×\(runHeight) at \(runHz) Hz · HiDPI or 1x by game"
         }
         return "\(runWidth)×\(runHeight) " + (runIs1x ? "at 1x" : "HiDPI") + ", \(runHz) Hz"
     }
     var whyText: String {
         if !holds { return "Display mode switching is off in Settings (DISPLAY_MODE=0): games use the desktop's mode as it is." }
         if isSmartHiDPI {
-            return "Smart HiDPI is active on your scaled desktop: Direct3D 9 games on mtld3d (CoD 1, UO, CoD 2, CoD4, WaW, BO1, MW2, MW3) and Black Ops II keep your sharp HiDPI desktop at full \(runHz) Hz with no mode switch. Heavy Direct3D 11/12 games (BO3, AW, IW, MWR, WWII, BO4, MW2R, MW 2019) and DXVK fallback switch to 1x so macOS doesn't render them at \(pixelWidth)×\(pixelHeight); your mode comes back when the game ends."
+            return """
+            Smart HiDPI keeps your desktop at \(hz) Hz for BO2, CoD 1 and UO on WineMetalGL or mtld3d, and CoD 2, CoD4, WaW (Steam), BO1, MW2 and MW3 on mtld3d.
+
+            BO3, AW, IW, MWR, WWII, BO4, MW2R, MW 2019, Warzone (IW8-Mod) and BO7 (Kronos) switch to 1x to avoid rendering at \(pixelWidth)×\(pixelHeight). DXVK games and standalone or Plutonium WaW also use 1x. Your desktop mode returns when you quit.
+            """
         }
         switch plan {
         case "kept":
             return kind == "hidpi-scaled"
-                ? "Your scaled HiDPI mode is kept (KEEP_HIDPI=2). Heavy D3D11 or DXVK games may draw at \(pixelWidth)×\(pixelHeight), which can reduce FPS."
+                ? "Your scaled HiDPI mode is kept (KEEP_HIDPI=2). Games that render at \(pixelWidth)×\(pixelHeight) may run at a lower frame rate."
                 : "Your HiDPI mode is kept: it already uses the panel's own pixels and no 1x mode of this size is faster, so there is no mode switch and the desktop stays sharp after Cmd-Tab."
         case "1x":
             if kind == "hidpi-scaled" {

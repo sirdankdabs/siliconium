@@ -119,11 +119,26 @@ sil_cod1plus_prepare() {   # <Call of Duty folder>
 
   . "$kit/tools/steam-copy.sh"
   dst=$(sil_copy_target_dir cod1plus "$src")
+  if [ "$src" -ef "$dst" ] || [ -L "$dst" ]; then
+    c1p_error="Choose the original Call of Duty folder so COD1Plus can use a separate copy."
+    return 1
+  fi
   if ! sil_copy_make cod1plus "$src" "$dst"; then
     c1p_error="${sil_copy_error:-Could not prepare the COD1Plus copy of Call of Duty.}"
     return 1
   fi
   sil_copy_client=cod1plus
+
+  main_dir=$(steam_subdir "$dst" main)
+  # The clone can contain a manually installed pack or files left by an
+  # interrupted Campaign in another profile. Keep them out of Multiplayer.
+  if [ -L "$main_dir" ] || [ -L "$dst/mss32.dll" ] || [ -L "$dst/mss32_original.dll" ] ||
+     [ -L "$main_dir/zz_cod1x_ui.pk3" ]; then
+    c1p_error="COD1Plus needs a local Main folder and audio files in its copy of Call of Duty."
+    return 1
+  fi
+  rm -f "$dst/iw-pad.exe" "$dst/iw-pad.dll" "$dst/iw-pad32.dll" "$main_dir/z_iwpad.pk3" ||
+    { c1p_error="Could not separate the Campaign files from the COD1Plus copy."; return 1; }
 
   # Place original Miles DLL as mss32_original.dll and COD1Plus proxy as mss32.dll
   # strictly inside the APFS clone — Steam's Call of Duty folder is never touched.
@@ -134,7 +149,6 @@ sil_cod1plus_prepare() {   # <Call of Duty folder>
     cp -f "$files/mss32.dll" "$dst/mss32.dll" || { c1p_error="Could not install COD1Plus mss32.dll."; return 1; }
   fi
 
-  main_dir=$(steam_subdir "$dst" main)
   mkdir -p "$main_dir"
   if ! cmp -s "$files/zz_cod1x_ui.pk3" "$main_dir/zz_cod1x_ui.pk3"; then
     cp -f "$files/zz_cod1x_ui.pk3" "$main_dir/zz_cod1x_ui.pk3" || { c1p_error="Could not install zz_cod1x_ui.pk3."; return 1; }

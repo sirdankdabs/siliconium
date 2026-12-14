@@ -6,9 +6,8 @@ Launch options the player set are kept after %command%; an app whose options
 already use %command% in another way is left alone. Run with Steam closed:
 Steam rewrites localconfig.vdf when it exits.
 
-    steam-launch-options.py <Steam folder> <relay command> <app id>...
+    steam-launch-options.py <Steam folder> <relay command> <app id>... [--overlay <overlay app id>...]
 """
-import glob
 import importlib.util
 import os
 import sys
@@ -22,11 +21,12 @@ spec.loader.exec_module(vdf)
 def main():
     steam, relay, apps = sys.argv[1], sys.argv[2], sys.argv[3:]
     template = relay + ' %command%'
-    for path in glob.glob(os.path.join(steam, 'userdata', '*', 'config', 'localconfig.vdf')):
-        with open(path, encoding='utf-8', errors='surrogateescape') as f:
-            data = vdf.parse(f.read())
-        store = vdf.child(data, 'UserLocalConfigStore')
-        steam_apps = vdf.child(vdf.child(vdf.child(vdf.child(store, 'Software'), 'Valve'), 'Steam'), 'apps')
+    overlay = None
+    if '--overlay' in apps:
+        split = apps.index('--overlay')
+        apps, overlay = apps[:split], apps[split + 1:]
+
+    def configure(steam_apps):
         changed = False
         for app in apps:
             block = vdf.child(steam_apps, app)
@@ -37,12 +37,10 @@ def main():
                 print('steam-launch-options: app %s keeps its own launch options' % app, file=sys.stderr)
                 continue
             changed |= vdf.setval(block, 'LaunchOptions', (template + ' ' + old.strip()).strip())
-        if changed:
-            tmp = path + '.sil-tmp'
-            with open(tmp, 'w', encoding='utf-8', errors='surrogateescape') as f:
-                f.write(vdf.dump(data))
-            os.replace(tmp, path)
+        return changed
+
+    return vdf.update(steam, overlay, configure)
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

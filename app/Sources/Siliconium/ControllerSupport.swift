@@ -17,10 +17,9 @@ enum BluetoothControllerAccess {
         IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
     }
 
-    /// Names of the game controllers currently connected over Bluetooth.
     /// Listing HID devices does not open them, so this works without the
     /// permission (and does not trigger a prompt on its own).
-    static func connected() -> [String] {
+    private static func controllers() -> Set<IOHIDDevice> {
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         // Gamepads (DualShock 4, DualSense, Xbox), but also controllers that
         // describe themselves as a joystick or multi-axis controller (Switch
@@ -30,8 +29,25 @@ enum BluetoothControllerAccess {
             [kIOHIDDeviceUsagePageKey: kHIDPage_GenericDesktop, kIOHIDDeviceUsageKey: $0]
         }
         IOHIDManagerSetDeviceMatchingMultiple(manager, matches as CFArray)
-        guard let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return [] }
-        let names = devices.compactMap { device -> String? in
+        return IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []
+    }
+
+    /// Wine exposes both families through XInput. Use the Mac's device
+    /// identity at launch, before that distinction is lost. For ambiguous
+    /// configurations leave IW-Pad's existing gpad_ps_glyphs setting alone.
+    static func wawButtonIcons(preference: String?) -> String? {
+        if preference == "xbox" || preference == "playstation" { return preference }
+        let vendors = Set(controllers().map {
+            (IOHIDDeviceGetProperty($0, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue ?? 0
+        })
+        if vendors == [0x054c] { return "playstation" }
+        if vendors == [0x045e] { return "xbox" }
+        return nil
+    }
+
+    /// Names of the game controllers currently connected over Bluetooth.
+    static func connected() -> [String] {
+        let names = controllers().compactMap { device -> String? in
             // A wireless controller reports "Bluetooth", or "Bluetooth Low
             // Energy" (Xbox Series X|S and other BLE pads); wired and USB
             // dongles report "USB" and need no permission.

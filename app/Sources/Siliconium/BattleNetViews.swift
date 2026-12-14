@@ -72,7 +72,7 @@ struct BattleNetView: View {
         .task {
             // Battle.net's installs move on their own: keep the states current
             while !Task.isCancelled {
-                state.refreshBattleNet()
+                if NSApp.isActive || (state.running == nil && !state.bo2SessionActive) { state.refreshBattleNet() }
                 try? await Task.sleep(for: .seconds(5))
             }
         }

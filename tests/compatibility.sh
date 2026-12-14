@@ -1,0 +1,198 @@
+#!/bin/bash
+# macOS launch-path tests with a disposable game tree. No Steam or Wine needed.
+set -euo pipefail
+kit=${KIT:-$(cd "$(dirname "$0")/../kit" && pwd)}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+home="$tmp/home" dir="$tmp/Game Files" log="$tmp/launch.log"
+export WINEPREFIX="$tmp/prefix" CX_ROOT="$tmp/engine"
+mkdir -p "$home" "$dir" "$CX_ROOT"
+. "$kit/tools/steam-games.sh"
+. "$kit/tools/steam-mods.sh"
+on() { [ "${!1:-1}" != 0 ]; }
+select_title() {
+  s_id=$1 s_part=$2 m_mod=none m_start= m_iwpad_auto=0
+  steam_title "$s_id" "$s_part"
+}
+probe="$kit/payload/steam/miles-waveout.exe"
+[ -s "$probe" ] && [ "$(steam_mod_le "$probe" 2 0)" = 23117 ] || exit 1
+# An upstream download still contains the stock controller DLL. Verify the
+# actual install path selects the adapter from this build and removes it again.
+(
+  select_title waw sp
+  cp "$probe" "$dir/$s_exe"
+  steam_waw_controller "$dir/$s_exe"
+  steam_mod_iwpad_check "$dir"
+  m_mod=iwpad
+  steam_mod_def "$m_mod"
+  mkdir -p "$m_store/iwpad/files"
+  for name in iw-pad.exe iw-pad.dll iw-pad32.dll; do
+    printf 'upstream' > "$m_store/iwpad/files/$name"
+  done
+  steam_mod_install "$dir"
+  cmp "$dir/iw-pad32.dll" "$kit/payload/steam/iw-pad32-auto.dll"
+  LC_ALL=C grep -aFq 'WaW: controller button icons ready' "$dir/iw-pad32.dll"
+  LC_ALL=C grep -aFq 'WaW: controller bindings verified' "$dir/iw-pad32.dll"
+  LC_ALL=C grep -aFq 'WAW_IWPAD_ICONS' "$dir/iw-pad32.dll"
+  cmp "$dir/iw-pad.dll" "$m_store/iwpad/files/iw-pad.dll"
+  steam_mod_remove "$dir"
+  [ ! -e "$dir/iw-pad32.dll" ] && [ ! -e "$dir/iw-pad.exe" ] || exit 1
+  cmp "$dir/$s_exe" "$probe"
+)
+# Omit network and file installation, exercise the real title/mod decisions.
+steam_mod_fetch() { :; }
+steam_mod_install() { :; }
+steam_mod_remove() { :; }
+STEAM_MOD_WAW=iwpad OWN_MOD_WAW=iwpad
+profiles="$WINEPREFIX/drive_c/users/test/AppData/Local/Activision/CoDWaW/players/profiles"
+mkdir -p "$profiles/player"
+printf 'player\r\n' > "$profiles/active.txt"
+for s_client in '' own; do
+  for part in sp mp; do
+    select_title waw "$part"
+    printf MZ > "$dir/$s_exe"
+    steam_waw_controller "$dir/$s_exe"
+    if steam_mod_iwpad_check "$dir"; then exit 1; fi
+    cp "$kit/payload/dxmt/x86_64-windows/d3d11.dll" "$dir/$s_exe"
+    if steam_mod_iwpad_check "$dir"; then exit 1; fi
+    cp "$probe" "$dir/$s_exe"
+    steam_waw_controller "$dir/$s_exe"
+    steam_mod_prepare "$dir"
+    if [ "$part" = sp ]; then
+      [ "$m_start:$m_iwpad_auto:$s_pad" = iw-pad.exe:1:native ]
+    else
+      [ "$m_mod:$s_pad" = none:map ]
+    fi
+    steam_args 1920 1080 120 1
+    [[ "${s_argv[*]}" != *gpad_enabled* ]]
+    select_title waw "$part"
+    printf gpad_enabled >> "$dir/$s_exe"
+    steam_waw_controller "$dir/$s_exe"
+    steam_mod_prepare "$dir"
+    [ "$m_mod:$s_pad:$waw_has_gpad" = none:native:1 ]
+    cfg="$profiles/player/config.cfg"
+    [ "$part" = sp ] || cfg="$profiles/player/config_mp.cfg"
+    [ "$(steam_waw_profile)" = "$cfg" ]
+    rm -f "$cfg"
+    steam_args 1920 1080 120 1
+    [[ "${s_argv[*]}" = *'gpad_enabled 1'*thumbstick_default*buttons_default_alt* ]]
+    printf 'bind BUTTON_A "+custom"\r\n' > "$cfg"
+    steam_args 1920 1080 120 0
+    [[ "${s_argv[*]}" = *thumbstick_default* && "${s_argv[*]}" != *buttons_default_alt* ]]
+    printf 'bindaxis A_RTRIGGER VA_ATTACK\r\n' > "$cfg"
+    steam_args 1920 1080 120 0
+    [[ "${s_argv[*]}" != *thumbstick_default* && "${s_argv[*]}" = *buttons_default_alt* ]]
+    printf 'bind BUTTON_B "+custom"\n' >> "$cfg"
+    steam_args 1920 1080 120 0
+    [[ "${s_argv[*]}" != *thumbstick_default* && "${s_argv[*]}" != *buttons_default_alt* ]]
+    [ -z "$(steam_waw_mapper_layout)" ]
+    printf 'bind KP_INS "+speed_throw"\r\n' >> "$cfg"
+    [ "$(steam_waw_mapper_layout)" = keys ]
+  done
+done
+for status in disabled installed partial pending; do
+  case "$status" in
+    disabled) msg='unsupported game build (timestamp abc, size 9000); controller support disabled' ;;
+    installed) msg='hooks installed' ;;
+    partial) msg='some hooks failed' ;;
+    pending) msg='IW-Pad loaded'; status= ;;
+  esac
+  printf 'IW-Pad loaded\r\nauto-scan MW3 x86 failed\r\n%s\r\n' "$msg" > "$tmp/pad.log"
+  [ -z "$(steam_waw_iwpad_status "$tmp/pad.log" "$(stat -f %i "$tmp/pad.log")")" ]
+  [ "$(steam_waw_iwpad_status "$tmp/pad.log")" = "$status" ]
+done
+echo 'WaW controller selection, profiles and IW-Pad messages passed'
+
+unset SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_SWITCH
+( . "$kit/tools/configure-ds4.sh"; [ "$SDL_JOYSTICK_HIDAPI_SWITCH" = 1 ] )
+( export SDL_JOYSTICK_HIDAPI=0; . "$kit/tools/configure-ds4.sh"; [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] )
+( export SDL_JOYSTICK_HIDAPI_SWITCH=0; . "$kit/tools/configure-ds4.sh"; [ "$SDL_JOYSTICK_HIDAPI_SWITCH" = 0 ] )
+select_title bo3 sp
+[ "$s_pad:$s_kind" = native:t7 ]
+for part in sp mp zm; do
+  select_title bo2 "$part"
+  [ "$s_kind:$s_api:$s_exe" = "t6:d3d11:t6$part.exe" ]
+  steam_mod_prepare "$dir"
+  if [ "$part" = sp ]; then [ "$s_exe" = T6SP-Mod.exe ]; else [ "$s_exe" = "t6$part.exe" ]; fi
+  select_title wwii "$part"
+  steam_args 2560 1440 160 0
+  case "$part" in
+    sp) [ "$s_app:$s_exe" = 476600:s2_sp64_ship.exe ] ;;
+    mp) [ "$s_app:$s_exe" = 476620:s2_mp64_ship.exe ] && [[ "${s_argv[*]}" != *zombiesMode* ]] || exit 1 ;;
+    zm) [ "$s_app:$s_exe" = 476620:s2_mp64_ship.exe ] && [[ "${s_argv[*]}" = *'+zombiesMode 1'* ]] || exit 1 ;;
+  esac
+done
+printf sp > "$dir/steam_api.dll_sp"
+printf shared > "$dir/steam_api.dll_zmp"
+for part in sp mp sp zm; do
+  steam_bo2_library "$dir" "$part"
+  if [ "$part" = sp ]; then expected=sp; else expected=shared; fi
+  [ "$(cat "$dir/steam_api.dll")" = "$expected" ]
+done
+printf custom > "$dir/steam_api.dll"
+steam_bo2_library "$dir" mp
+[ "$(cat "$dir/steam_api.dll")" = custom ]
+echo 'Controller preferences, BO3, BO2 and WWII routes passed'
+
+fail44='printf "waveOutOpen(44100)=32\r\nwaveOutOpen(44100)=32\r\nwaveOutOpen(22050)=0\r\nwaveOutOpen(44100)=32\r\n"; exit 22'
+restore() { /usr/bin/python3 -I "$kit/tools/miles-audio.py" restore "$miles_cfg" "$miles_prior"; }
+# No legacy audio probe, override or config restoration on newer engines.
+for game in waw bo2 iw; do
+  for part in sp mp; do
+    s_id=$game s_part=$part miles_cfg= miles_prior=
+    s_argv=(+set r_fullscreen 1)
+    steam_miles_audio /bin/sh -c 'touch "$1"' sh "$tmp/unexpected-audio-probe"
+    [ ! -e "$tmp/unexpected-audio-probe" ] && [ -z "$miles_cfg$miles_prior" ] &&
+      [ "${s_argv[*]}" = "+set r_fullscreen 1" ] || exit 1
+  done
+done
+for game in cod1 uo; do
+  for part in sp mp; do
+    select_title "$game" "$part"
+    s_argv=(+set r_fullscreen 1)
+    steam_miles_audio /bin/sh -c "$fail44"
+    stem=Main/config
+    [ "$game" = cod1 ] || stem=uo/uoconfig
+    [ "$part" = sp ] || stem=${stem}_mp
+    [ "$miles_cfg" = "$dir/$stem.cfg" ]
+    [ "$miles_prior" = absent ]
+    [[ "${s_argv[*]}" = *'+set s_khz 22' ]]
+    mkdir -p "${miles_cfg%/*}"
+    printf 'seta s_khz "22"\r\nseta r_mode "5"\r\n' > "$miles_cfg"
+    restore
+    printf 'seta r_mode "5"\r\n' | cmp - "$miles_cfg"
+  done
+done
+printf 'seta s_khz "44" // original\r\n' > "$miles_cfg"
+for cmd in 'echo "waveOutOpen(44100)=0"' 'exit 22' 'echo "waveOutOpen(22050)=1"; exit 22' 'exit 1'; do
+  s_argv=(+set r_mode 5)
+  steam_miles_audio /bin/sh -c "$cmd"
+  [ -z "$miles_prior" ]
+done
+steam_miles_audio /bin/sh -c "$fail44"
+printf 'seta r_mode "6"\r\nseta s_khz "22"\r\n' > "$miles_cfg"
+restore
+printf 'seta r_mode "6"\r\nseta s_khz "44" // original\r\n' | cmp - "$miles_cfg"
+for rate in 11 22 48 custom; do
+  printf 'seta s_khz "%s"\r\n' "$rate" > "$miles_cfg"
+  s_argv=(+set r_mode 5)
+  steam_miles_audio /bin/sh -c "$fail44"
+  [ -z "$miles_prior" ]
+done
+rm "$miles_cfg"
+s_argv=(+set S_KHZ 44)
+steam_miles_audio /bin/sh -c "$fail44"
+[ "${s_argv[*]}" = '+set S_KHZ 44' ]
+echo 'CoD/UO audio fallback, explicit overrides and config restoration passed'
+
+game="$tmp/steamapps/common/WWII"
+mkdir -p "$game/players2"
+printf '"buildid" "22081346"\r\n"LastOwner" "12345678901234567"\r\n' > "$game/../../appmanifest_476600.acf"
+printf 'seta r_mode "1280x720"\r\nseta name "PRIVATE"\n' > "$game/players2/user_config.cfg"
+printf executable > "$game/s2_sp64_ship.exe"
+export SIL_STEAM_RELAY=1 DXMT_CONFIG='d3d11.maxFrameLatency=2;private=PRIVATE;'
+result=$(/usr/bin/python3 -I "$kit/tools/wwii-context.py" sp "$game" native)
+[[ "$result" = *'WWII mode=sp'*'WWII relay=True'*'WWII wininet=native'*'WWII build-476600=22081346'* ]]
+[[ "$result" = *'WWII exe-bytes=10'*'WWII resolution=1280x720'*'WWII frame-latency=2'* ]]
+[[ "$result" != *PRIVATE* && "$result" != *12345678901234567* && "$result" != *'/Users/'* && "$result" != *"$tmp"* ]]
+echo 'WWII mode, asset and graphics context privacy passed'

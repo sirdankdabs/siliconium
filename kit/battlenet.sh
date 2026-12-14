@@ -38,8 +38,13 @@ engine="$home/engine"
 export WINEPREFIX="$home/prefix-battlenet" WINEMSYNC=1 WINEDEBUG=${WINEDEBUG:--all} CX_ROOT="$engine"
 # Battle.net stays open in the background: its Wine server runs through a link
 # outside the engine folder (as Steam's), so the app doesn't count it as a game
-mkdir -p "$home/campaign" "$home/logs"
-ln -sfn "$engine/bin/wineserver" "$home/campaign/wineserver"
+case ${1:-} in
+  status|library|drives|state|gamedir|wait) ;;
+  *)
+    mkdir -p "$home/campaign" "$home/logs"
+    ln -sfn "$engine/bin/wineserver" "$home/campaign/wineserver"
+    ;;
+esac
 export WINESERVER="$home/campaign/wineserver"
 wine="$engine/lib/wine/x86_64-unix/wine"
 . "$kit/tools/battlenet-games.sh"
@@ -57,9 +62,11 @@ status)
   bnet_running && echo "running=yes" || echo "running=no"
   ;;
 library)
-  bnet_catalog | while read -r id _; do
-    printf '%s|%s|%s\n' "$id" "$(bnet_state "$id")" "$(bnet_gamedir "$id")"
-  done
+  products=$(bnet_products)
+  while read -r id uid code exe name; do
+    bnet_read_product "$uid" "$exe" "$products"
+    printf '%s|%s|%s\n' "$id" "$bnet_status" "$bnet_folder"
+  done < <(bnet_catalog)
   ;;
 setup)
   [ -x "$wine" ] || die "install the Siliconium engine first"

@@ -3,7 +3,8 @@
 # (settings.conf STEAM_MOD_<GAME>=<mod>; none or missing: the game exactly as
 # without this file). A fix is downloaded once from its author's official
 # source into Siliconium's own folder (mods/<mod>/files) and checked against
-# the SHA-256s pinned in payload/steam/mods/<mod>.files; it never ships in the
+# the SHA-256s pinned in payload/steam/mods/<mod>.files or published with
+# the release for auto-updating fixes. It never ships in the
 # app. Its files go into the game's folder only while the part it is for
 # runs and only where the game has no file of that name: the game's own files
 # are never changed, and what was put there goes again when the game quits
@@ -56,20 +57,8 @@ steam_mod_def() {
     # on every launch and runs in a zero-space APFS clone (tools/cod1plus.sh) so
     # Steam's Call of Duty folder and Campaign stay untouched.
     cod1plus) md_game=cod1 md_parts=mp md_dlls=mss32 ;;
-    # COD1Plus+IWPad: combines COD1Plus (1.6X, CoDMP.exe in an isolated APFS
-    # clone with mss32.dll proxy) for Multiplayer with IW-Pad v0.1.3
-    # (iw-pad.exe -> iw-pad32.dll + Main/z_iwpad.pk3 on untouched CoDSP.exe)
-    # for Campaign. Neither mod's DLLs, packs or hooks enter the other mode.
-    cod1plus_iwpad)
-      md_game=cod1 md_parts="sp mp"
-      if [ "${s_part:-}" = mp ]; then
-        md_dlls=mss32
-      else
-        md_start=iw-pad.exe md_pad=native
-        md_extra="iw-pad.log iw-pad.old.log"
-        md_zip=(https://github.com/GalvarinoDev/IW-Pad/releases/download/v0.1.3/iw-pad.zip
-                85c420909d11e1ab0e1863eaa49b3e3f0b98e35376e1b34929fcd1431b28877e .)
-      fi ;;
+    # Picker metadata only. steam_mod_prepare resolves the actual fix first.
+    cod1plus_iwpad) md_game=cod1 md_parts="sp mp" ;;
     # T4Me (T4M Enhanced, JBShady; no licence, so downloaded from its GitHub
     # release): World at War's campaign and Zombies with higher engine limits,
     # unlocked field of view, controller menu navigation and gamepad auto-aim,
@@ -124,19 +113,10 @@ steam_mod_def() {
     # (x87, display capture) follows it.
     t6spmod) md_game=bo2 md_parts=sp md_exe=T6SP-Mod.exe
              md_base=https://github.com/Rattpak/T6SP-Mod-Release/releases/download/v1.0.0-Beta/ ;;
-    # T7Patch (Scroptss's maintained fork of shiversoftdev's; no licence, so
-    # downloaded from its GitHub release): Black Ops III's network security
-    # fixes (remote code execution and crashes in multiplayer, Zombies and
-    # co-op lobbies), friends-only lobbies, campaign fixes. Its loader is a
-    # dsound.dll in the game's folder; its settings file (t7patch.conf, its
-    # name in the game) is kept in Siliconium's folder between games.
-    # NOT OFFERED by the app (session 10, v3.09 under Wine): Black Ops III
-    # crashed with +devmap (NULL read in BlackOps3.exe) and hung loading a
-    # map from the menu; kept here so a previous choice is still cleaned up.
-    t7patch) md_game=bo3 md_parts=sp md_dlls=dsound
-             md_zip=(https://github.com/Scroptss/T7Patch/releases/download/v3.09/Linux.Steamdeck.and.Manual.Windows.Install.v3.09.zip
-                     2ba9a3ad6e491f991561dae411522cfdb20111a639317669a5810675982409cf
-                     Linux.Steamdeck.and.Manual.Windows.Install.v3.09/linux) ;;
+    # Steam BO3 uses one executable for all modes. Only that executable gets
+    # the manual package's DirectSound override. Skip Mod Tools map tests
+    # (v3.09 crashed with +devmap under Wine) and the separate BOIII client.
+    t7patch) md_game=bo3 md_parts=sp md_dlls=dsound md_state=crashes.log ;;
     # Clean Ops (nxghtwolf; closed source, no licence, so downloaded from its
     # author: the d3d11.dll cleanops.dev/download/ serves, from its GitHub at
     # the commit that published that build): Black Ops III's community patch
@@ -253,6 +233,32 @@ steam_mod_self_ok() {   # <copy> <the fix's internal name>
 }
 steam_mod_le() { od -An -t "u$2" -j "$3" -N "$2" "$1" 2> /dev/null | tr -d ' \n'; }   # <file> <bytes> <offset>
 
+# Steam and retail use the same T4 executable names. The SP binary also
+# hosts Zombies. MP must never receive the SP scanner.
+steam_waw_controller() {
+  waw_has_gpad=0 s_pad=map
+  if LC_ALL=C grep -aqF 'gpad_enabled' "$1" 2>/dev/null; then
+    waw_has_gpad=1 s_pad=native
+  fi
+  return 0
+}
+
+steam_waw_iwpad_status() {  # <log> [pre-launch inode]
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] || return 0
+  if [ -n "${2:-}" ]; then
+    local ino
+    ino=$(stat -f %i "$1" 2>/dev/null) && [ "$ino" != "$2" ] || return 0
+  fi
+  # These are the adapter's final initialization messages. Its scanner
+  # can reject one candidate and still resolve another image successfully.
+  LC_ALL=C awk '
+    NR == 1 && !/^IW-Pad loaded/ { exit }
+    /hooks installed/ { print "installed"; exit }
+    /some hooks failed/ { print "partial"; exit }
+    /^(unsupported game build .*|no game image found;) controller support disabled/ { print "disabled"; exit }
+  ' "$1"
+}
+
 # Check whether $dir/$s_exe is supported by IW-Pad v0.1.3 (known TimeDateStamp +
 # SizeOfImage, or any 32-bit PE32 MW3 build via iw-pad32-auto.dll's runtime
 # signature scanner). On AlterWare host exes (iw5-mod.exe / iw4x-sp.exe),
@@ -280,6 +286,26 @@ steam_mod_iwpad_check() {   # <game folder>
     match=$(find "$dir" -maxdepth 1 -iname "$s_exe" -print -quit 2>/dev/null || true)
     [ -n "$match" ] && f=$match
   fi
+  if [ "$s_id" = waw ] || [ "$s_id" = cod1 ]; then
+    if [ "$s_id" = waw ] && [ "${waw_has_gpad:-0}" = 1 ]; then
+      m_iwpad_warn="This $s_exe build has native controller support. Using it instead of IW-Pad."
+      return 1
+    fi
+    # Validate an actual x86 PE image before selecting the bundled adapter.
+    # A truncated header used to fall through to the upstream DLL.
+    m_iwpad_warn="IW-Pad cannot load this $s_exe build. Using Siliconium's controller mapper."
+    [ "$s_part" = sp ] && [ "${s_own:-0}" = 0 ] &&
+      [ -s "$kit/payload/steam/iw-pad32-auto.dll" ] &&
+      [ "$(steam_mod_le "$f" 2 0)" = 23117 ] || return 1
+    o=$(steam_mod_le "$f" 4 60)
+    [ "${o:-0}" -ge 64 ] && [ "$(steam_mod_le "$f" 4 "$o")" = 17744 ] &&
+      [ "$(steam_mod_le "$f" 2 $((o + 4)))" = 332 ] &&
+      [ "$(steam_mod_le "$f" 2 $((o + 24)))" = 267 ] &&
+      [ "$(steam_mod_le "$f" 4 $((o + 80)))" -gt 0 ] 2>/dev/null || return 1
+    m_iwpad_warn=
+    if [ "$s_id" = waw ]; then m_iwpad_auto=1; return 0; fi
+    # CoD1 also needs an exact match below.
+  fi
   [ -f "$f" ] && [ "$(head -c 2 "$f" 2> /dev/null)" = MZ ] || return 0
   o=$(steam_mod_le "$f" 4 60)
   [ -n "$o" ] || return 0
@@ -290,27 +316,14 @@ steam_mod_iwpad_check() {   # <game folder>
   hex_ts=$(printf '%08x' "$ts")
   hex_sz=$(printf '%x' "$sz")
   case "$s_id:$hex_ts:$hex_sz" in
-    cod1:3f80eabf:146289e|cod1:40443fda:1467000|cod1:40443fda:146b000|cod1:40443fda:146389e) return 0 ;;
+    cod1:3f80eabf:146289e|cod1:40443fda:1467000|cod1:40443fda:146b000|cod1:40443fda:146389e)
+      m_iwpad_auto=1
+      return 0 ;;
     uo:412653f0:452a000|uo:412653f0:4524000) return 0 ;;
     cod2:442ca3f7:18cc000|cod2:442ca3f7:18ca000|cod2:00564544:18c4a46) return 0 ;;
     mw3:6a743a58:44be000|mw3:50b8e96c:2444000) return 0 ;;
     mw2:6aaaa257:4942000|mw2:4b7215e1:2150000|mw2:4af4bdcc:2153000) return 0 ;;
   esac
-  # Standalone 32-bit World at War retail builds without native PC XInput
-  # (e.g. retail 1.0/1.1 lacking gpad_enabled): use our adapted GPL-3.0
-  # iw-pad32-auto.dll (T4 SP auto-scanner + AimAssistGlobals adapter).
-  if [ "$s_id" = waw ]; then
-    if [ "${magic:-0}" = 267 ] && [ -f "$kit/payload/steam/iw-pad32-auto.dll" ]; then
-      if LC_ALL=C grep -qF 'gpad_enabled' "$f" 2>/dev/null; then
-        m_iwpad_warn="This $s_exe build already includes World at War's native controller support; using native gamepad support instead of IW-Pad."
-        return 1
-      fi
-      m_iwpad_auto=1
-      return 0
-    fi
-    m_iwpad_warn="IW-Pad does not support this $s_exe build (PE timestamp 0x$hex_ts, imageSize 0x$hex_sz); falling back to Siliconium's controller mapper."
-    return 1
-  fi
   # Any other 32-bit PE32 MW3 SP build (1.4.382, 1.5.387, 1.9.433, 1.9.446,
   # cracked/unpacked 1.9.461, retail DVD, etc.): use iw-pad32-auto.dll which
   # dynamically resolves all engine addresses via runtime AOB/string signatures.
@@ -328,8 +341,7 @@ steam_mod_iwpad_check() {   # <game folder>
 # game's Mod Tools (md_tools); any other is left out there
 steam_mod_prepare() {   # <game folder>
   local dir=$1 key want
-  m_dir=
-  steam_mod_remove "$dir"   # what a crash left behind
+  m_dir= m_mod=none m_start= m_iwpad_auto=0 m_iwpad_warn= m_error=
   if [ "${s_client:-}" = own ]; then
     key="OWN_MOD_$(printf '%s' "$s_id" | tr '[:lower:]' '[:upper:]')"
     if [ -z "${!key+x}" ] && [ "$s_id" = bo2 ] && [ "$s_part" = sp ]; then
@@ -341,11 +353,32 @@ steam_mod_prepare() {   # <game folder>
     key="STEAM_MOD_$(printf '%s' "$s_id" | tr '[:lower:]' '[:upper:]')"
     want=${!key:-none}
   fi
-  m_mod=none
+  case "$s_id:$want:$s_part" in
+    cod1:cod1plus_iwpad:sp) want=iwpad ;;
+    cod1:cod1plus_iwpad:mp) want=cod1plus ;;
+    cod1:iwpad:mp) m_error="IW-Pad supports Campaign only. Choose COD1Plus + IW-Pad or None to play Multiplayer."; return 1 ;;
+    cod1:cod1plus:sp) m_error="COD1Plus supports Multiplayer only. Choose COD1Plus + IW-Pad or None to play Campaign."; return 1 ;;
+  esac
+  steam_mod_remove "$dir"   # what a crash left behind
   [ "$want" = none ] && return 0
   steam_mod_def "$want" && steam_mod_for "$s_id" || return 0   # unknown here: the plain game
   case " $md_parts " in *" $s_part "*) ;; *) return 0 ;; esac
   [ -n "${m_tools:-}" ] && [ -z "$md_tools" ] && return 0
+  if [ "$want" = t7patch ]; then
+    [ -z "${s_client:-}" ] || return 0
+    if [ "${s_app:-}:${s_exe:-}" != 311210:BlackOps3.exe ] || [ ! -s "$dir/BlackOps3.exe" ]; then
+      m_error="Finish downloading Black Ops III in Steam before starting T7 Patch."
+      return 1
+    fi
+    # Don't claim even a byte-identical manual installation or stack the two loaders.
+    local dll
+    for dll in dsound.dll t7patch.dll t7patchloader.dll d3d11.dll; do
+      if [ -e "$dir/$dll" ] || [ -L "$dir/$dll" ]; then
+        m_error="Black Ops III already has $dll. Move the existing fix out of the game folder before using T7 Patch."
+        return 1
+      fi
+    done
+  fi
   m_mod=$want
   if [ "$m_mod" = cod1plus ]; then
     . "$kit/tools/cod1plus.sh"
@@ -355,30 +388,6 @@ steam_mod_prepare() {   # <game folder>
       return 1
     fi
     m_dir=$c1p_dir
-    return 0
-  fi
-  if [ "$m_mod" = cod1plus_iwpad ]; then
-    if [ "$s_part" = mp ]; then
-      . "$kit/tools/cod1plus.sh"
-      if ! sil_cod1plus_prepare "$dir"; then
-        m_error=$c1p_error
-        m_mod=none
-        return 1
-      fi
-      m_dir=$c1p_dir
-      return 0
-    fi
-    if ! steam_mod_iwpad_check "$dir"; then
-      m_mod=none
-      return 0
-    fi
-    steam_mod_fetch iwpad || return 1
-    steam_mod_install "$dir" iwpad || return 1
-    m_start=$md_start
-    [ "$md_pad" = native ] && s_pad=native
-    case "${s_api:-}" in
-      gl|d3d9|d3d11) [ -n "$md_exe$md_start" ] && steam_x87_programs="$steam_x87_programs:$s_exe" ;;
-    esac
     return 0
   fi
   if [ "$m_mod" = h2mod ]; then
@@ -435,6 +444,9 @@ steam_mod_prepare() {   # <game folder>
   fi
   steam_mod_fetch "$m_mod" || return 1
   steam_mod_install "$dir" || return 1
+  # Let Steam run BO3's pending first-time setup (including DirectX) before
+  # creating the game process, even when T7 is selected on a fresh install.
+  [ "$m_mod" != t7patch ] || s_own=1
   [ -n "$md_exe" ] && s_exe=$md_exe
   m_start=$md_start
   [ "$md_pad" = native ] && s_pad=native
@@ -471,22 +483,6 @@ steam_mod_args() {   # <game folder>
   done
   s_argv+=(${md_args[@]+"${md_args[@]}"})
   case "$m_mod" in
-    t7patch)
-      # its settings: the player's own (kept in Siliconium's folder), the first
-      # time with the Steam account's name (T7Patch shows "Unknown Soldier"
-      # otherwise), lobbies friends-only and no automatic mod downloads (its
-      # defaults)
-      local conf="$m_store/t7patch/t7patch.conf" name
-      if [ ! -f "$conf" ]; then
-        # the account marked most recent, else the last one (one account: no mark)
-        name=$(awk -F'"' '/"PersonaName"/ { n = $4 } /"MostRecent"/ && $4 == "1" { print n; done = 1; exit }
-                          END { if (!done) print n }' \
-               "$WINEPREFIX/drive_c/Program Files (x86)/Steam/config/loginusers.vdf" 2>/dev/null | cut -c1-15)
-        printf 'playername=%s\nisfriendsonly=1\nautoinstallmods=0\nnetworkpassword=\n' "${name:-Player}" > "$conf"
-      fi
-      if [ ! -e "$1/t7patch.conf" ]; then
-        cp "$conf" "$1/t7patch.conf" && printf 'c %s\n' t7patch.conf >> "$m_record"
-      fi ;;
     t6spmod)
       # its settings (console colours, field of view...): the player's own
       if [ ! -e "$1/spmod.cfg" ]; then
@@ -544,6 +540,13 @@ steam_mod_args() {   # <game folder>
 # downloaded from its official source
 steam_mod_fetch() {   # <mod>
   local mod=$1 list="$kit/payload/steam/mods/$1.files" sum size path f tmp got idx=0 total
+  if [ "$mod" = t7patch ]; then
+    if ! /usr/bin/python3 -I "$kit/tools/t7patch.py" "$m_store/t7patch"; then
+      m_error="Could not verify T7 Patch from Scroptss/T7Patch. Check your connection and try again, or choose None."
+      return 1
+    fi
+    return 0
+  fi
   [ -f "$list" ] || { m_error="Siliconium has no file list for $mod: reinstall Siliconium."; return 1; }
   if [ ${#md_zip[@]} -gt 0 ]; then steam_mod_fetch_zip "$mod" "$list"; return; fi
   total=$(grep -cvE '^[[:space:]]*(#|$)' "$list" 2>/dev/null || echo 0)
@@ -580,14 +583,16 @@ steam_mod_fetch_zip() {   # <mod> <file list>
     [ -f "$f" ] && [ "$(shasum -a 256 "$f" | cut -d' ' -f1)" = "$sum" ] || { ok=; break; }
   done < "$list"
   [ -n "$ok" ] && return 0
-  printf '==> %s\n' "Downloading $mod…"
+  local label=$mod
+  [ "$mod" != iwpad ] || label=IW-Pad
+  printf '==> %s\n' "Downloading $label…"
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/siliconium-mod.XXXXXX") || { m_error="Could not make a temporary folder."; return 1; }
   if [ -f "$kit/tools/dl-progress.sh" ]; then
     . "$kit/tools/dl-progress.sh"
-    if ! sil_curl_progress "Downloading $mod" 0 "$tmp/a.zip" -fsSL --retry 2 "${md_zip[0]}"; then
+    if ! sil_curl_progress "Downloading $label" 0 "$tmp/a.zip" -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 30 --retry 2 "${md_zip[0]}"; then
       rm -rf "$tmp"; m_error="Could not download $mod from ${md_zip[0]%/*}: check your internet connection and press Play again."; return 1
     fi
-  elif ! curl -fsSL --retry 2 -o "$tmp/a.zip" "${md_zip[0]}"; then
+  elif ! curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 30 --retry 2 -o "$tmp/a.zip" "${md_zip[0]}"; then
     rm -rf "$tmp"; m_error="Could not download $mod from ${md_zip[0]%/*}: check your internet connection and press Play again."; return 1
   fi
   got=$(shasum -a 256 "$tmp/a.zip" | cut -d' ' -f1)
@@ -607,12 +612,144 @@ steam_mod_fetch_zip() {   # <mod> <file list>
   return 0
 }
 
+# Wine may expose a full Windows path to ps when Steam starts the game.
+# Only match the program itself, never a helper mentioning BO3 in its args.
+steam_bo3_pids() {
+  ps -axww -o pid=,comm= | LC_ALL=C awk '
+    tolower($0) ~ /[[:space:]\\\/]blackops3[.]exe$/ { print $1; found = 1 }
+    END { exit !found }'
+}
+
+# Hold the same lock for None, Clean Ops and T7. A second launch must not
+# remove the first one's DLLs or restart its Steam prefix. shlock reclaims
+# the lock if the launcher itself died.
+steam_bo3_lock() {
+  if steam_bo3_pids >/dev/null; then return 1; fi
+  mkdir -p "${m_record%/*}" && /usr/bin/shlock -p "$$" -f "${m_record%/*}/launch.lock"
+}
+
+# Steam tracks CrashUploader and cmd alongside BO3. Only use a newly
+# registered game PID, even if a previous session used the same Windows PID.
+steam_t7patch_exit() {   # <gameprocess_log.txt> <byte count before launch>
+  [ -f "$1" ] || return 1
+  LC_ALL=C tail -c "+$(($2 + 1))" "$1" 2>/dev/null | LC_ALL=C awk '
+    $3 == "AppID" && $4 == "311210" {
+      if ($5 == "adding" && $6 == "PID" && tolower($0) ~ /[\\\/]blackops3[.]exe"/) {
+        pid = $7
+        code = ""
+      }
+      if (pid && $5 == "no" && $6 == "longer" && $7 == "tracking" && $8 == "PID" &&
+          $9 == pid "," && $10 == "exit" && $11 == "code") code = $12 + 0
+    }
+    END { if (length(code)) print code; else exit 1 }'
+}
+
+# Under Wine BO3 can write its own minidump and leave the fullscreen window
+# alive. Only check the signature of a new game dump. Never upload its contents
+# or treat a slow startup, a Steam assertion or a previous crash as a failure.
+steam_t7patch_crash() {   # <game folder> <start marker>
+  local dump
+  [ -f "$2" ] || return 1
+  for dump in "$1"/BlackOps3.exe.*.dmp; do
+    [ -f "$dump" ] && [ ! -L "$dump" ] && [ "$dump" -nt "$2" ] || continue
+    [ "$(head -c 4 "$dump" 2>/dev/null)" = MDMP ] && return 0
+  done
+  return 1
+}
+
+# Only retry a confirmed early Windows crash after the process has exited by
+# itself. Never interrupt a live game, replay a normal quit, or switch fixes.
+steam_t7patch_can_retry() {   # <Windows status> <seconds> <attempt> <game folder>
+  case "$1" in -1073740791|-1073741819) ;; *) return 1 ;; esac
+  [ "$2" -le 25 ] && [ "$3" = 1 ] || return 1
+  [ "${s_own:-0}" = 1 ] && [ "${m_mod:-}" = t7patch ] || return 1
+  [ -s "$4/dsound.dll" ] && [ -s "$4/t7patch.dll" ] && [ -s "$4/t7patchloader.dll" ] || return 1
+  steam_ready && ! steam_bo3_pids >/dev/null
+}
+
+# The Steam launcher's monitor owns the start marker, game command, focus
+# helper and cleanup. Keep all three DLLs in place throughout both attempts.
+steam_t7patch_begin() {
+  t7_offset=$(stat -f %z "$t7_process_log" 2>/dev/null || echo 0)
+  : > "$marker"
+}
+# Do not count time spent in Steam's first-time setup against the game.
+steam_t7patch_started() {
+  t7_started=$SECONDS
+  t7_check_until=$((SECONDS + 90))
+  t7_dump_at=
+}
+steam_t7patch_check_crash() {
+  if steam_t7patch_crash "$dir" "$marker"; then
+    # Let a crashing process exit on its own before reporting a stuck window.
+    if [ "${1:-}" != exited ]; then
+      [ -n "$t7_dump_at" ] || t7_dump_at=$SECONDS
+      [ "$((SECONDS - t7_dump_at))" -ge 4 ] || return 0
+    fi
+    t7_check_until= t7_failed=1
+    printf '%s\n' 'Siliconium: BO3 wrote a crash dump with T7 Patch selected.' >> "$log"
+    printf '%s\n' 'ERROR: Black Ops III reported a crash with T7 Patch selected. If the screen stays black, quit BO3. To play without the patch, choose None in the fixes menu.' >&2
+  fi
+}
+steam_t7patch_retry() {
+  local n t7_code= elapsed
+  [ -n "$t7_check_until" ] || return 1
+  elapsed=$((SECONDS - t7_started))
+  # Steam can write the exit several seconds after Wine drops its process.
+  # Only wait during startup. A normal exit code ends the wait immediately.
+  for ((n=0; n<20; n++)); do
+    t7_code=$(steam_t7patch_exit "$t7_process_log" "$t7_offset") && break
+    [ "$elapsed" -le 25 ] || break
+    sleep 0.25
+  done
+  case "$t7_code" in
+    -1073740791|-1073741819) ;;
+    *) steam_t7patch_check_crash exited; return 1 ;;
+  esac
+  printf 'Siliconium: BO3 exited with Windows status %s with T7 Patch selected.\n' "$t7_code" >> "$log"
+  if steam_t7patch_can_retry "$t7_code" "$elapsed" "$t7_attempt" "$dir"; then
+    t7_attempt=2
+    printf '%s\n' '==> Black Ops III stopped during startup. Retrying once with T7 Patch…' | tee -a "$log"
+    steam_t7patch_begin
+    steam_launch_via_client
+    for ((n=0; n<120; n++)); do
+      if game_pids "$s_exe" >/dev/null; then
+        steam_t7patch_started
+        focus_helper "$s_exe" 0
+        return 0
+      fi
+      sleep 0.25
+    done
+  fi
+  t7_failed=1
+  printf 'ERROR: Black Ops III crashed with T7 Patch selected (Windows status %s). To play without the patch, choose None in the fixes menu.\n' "$t7_code" >&2
+  return 1
+}
+
+# T7 Patch reads and rewrites this file in the working directory. A manual
+# config belongs to the player and is never claimed by our cleanup record.
+steam_t7patch_config() {
+  local conf="$m_store/t7patch/t7patch.conf" dst="$1/t7patch.conf" name
+  [ ! -L "$dst" ] && [ ! -L "$conf" ] || return 1
+  if [ -e "$dst" ]; then [ -f "$dst" ]; return; fi
+  if [ ! -e "$conf" ]; then
+    name=$(awk -F'"' '/"PersonaName"/ { n = $4 } /"MostRecent"/ && $4 == "1" { exit }
+                      END { print n }' "$WINEPREFIX/drive_c/Program Files (x86)/Steam/config/loginusers.vdf" \
+                      2>/dev/null | cut -c1-15) || name=
+    (umask 077; printf 'playername=%s\nisfriendsonly=1\nautoinstallmods=0\nnetworkpassword=\n' "${name:-Player}" > "$conf") || return 1
+  fi
+  [ -f "$conf" ] && (umask 077; cp "$conf" "$dst") || return 1
+  printf 'c t7patch.conf\n' >> "$m_record" || { rm -f "$dst"; return 1; }
+}
+
 # Into the game's folder: only names the game does not have (or ours, the same
 # bytes); each file and each folder made is written down for steam_mod_remove
 steam_mod_install() {   # <game folder> [file_mod]
   local dir=$1 fmod=${2:-$m_mod} sum size path src dst sub d kind n
-  mkdir -p "$(dirname "$m_record")"
-  printf 'mod %s\n' "$m_mod" > "$m_record"
+  local list="$kit/payload/steam/mods/$fmod.files"
+  [ "$fmod" != t7patch ] || list="$m_store/t7patch/files/t7patch.files"
+  [ -s "$list" ] && mkdir -p "$(dirname "$m_record")" &&
+    printf 'mod %s\n' "$m_mod" > "$m_record" || { m_error="Could not prepare the file list for $m_mod."; return 1; }
   [ "$fmod" != "$m_mod" ] && printf 'fmod %s\n' "$fmod" >> "$m_record"
   # the names starting like a file the fix updates itself that the folder
   # has already: steam_mod_remove leaves them
@@ -626,10 +763,7 @@ steam_mod_install() {   # <game folder> [file_mod]
     # own data subfolder below (Main/, uo/, main/), never into a classic/ dir.
     case "$fmod:$path" in iwpad:classic/*) continue ;; esac
     src="$m_store/$fmod/files/$path" dst="$dir/$path" kind=f
-    # Unknown 32-bit MW3 builds (1.4.382..1.9.461 cracked/retail/iw5-mod) and
-    # standalone 32-bit World at War retail builds (1.0/1.1 without native XInput):
-    # use our GPL-3.0 auto-scanning iw-pad32-auto.dll (recorded as 'x' so
-    # steam_mod_remove always deletes it cleanly on quit or crash recovery).
+    # Use the bundled GPL adapter for CoD1 input, MW3 and WaW scanning.
     if [ "${m_iwpad_auto:-0}" = 1 ] && [ "$fmod" = iwpad ] && [ "$path" = iw-pad32.dll ] &&
        [ -f "$kit/payload/steam/iw-pad32-auto.dll" ]; then
       src="$kit/payload/steam/iw-pad32-auto.dll"
@@ -657,9 +791,10 @@ steam_mod_install() {   # <game folder> [file_mod]
       [ "$sub" = "${sub#*/}" ] && break
       sub=${sub#*/}
     done
+    [ "$fmod" != iwpad ] || [ ! -e "$dst" ] || continue
     [ -e "$dst" ] || cp "$src" "$dst" || { steam_mod_remove "$dir"; m_error="Could not copy $path into the game's folder."; return 1; }
     printf '%s %s\n' "$kind" "$path" >> "$m_record"
-  done < "$kit/payload/steam/mods/$fmod.files"
+  done < "$list"
   # Install IW-Pad's classic UI + button-glyph archive into the matching
   # subfolder (CoD1 -> Main/z_iwpad.pk3, UO -> uo/zz_iwpad.pk3, CoD2 -> main/zz_iwpad.iwd).
   if [ "$fmod" = iwpad ]; then
@@ -682,8 +817,10 @@ steam_mod_install() {   # <game folder> [file_mod]
       if [ ! -d "$cdir" ]; then
         mkdir -p "$cdir" && printf 'd %s\n' "${cdir#"$dir/"}" >> "$m_record" || { steam_mod_remove "$dir"; return 1; }
       fi
-      [ -e "$dst" ] || cp "$src" "$dst" || { steam_mod_remove "$dir"; m_error="Could not copy $cfile into the game's folder."; return 1; }
-      printf 'x %s\n' "$crel" >> "$m_record"
+      if [ ! -e "$dst" ]; then
+        cp "$src" "$dst" || { steam_mod_remove "$dir"; m_error="Could not copy $cfile into the game's folder."; return 1; }
+        printf 'x %s\n' "$crel" >> "$m_record"
+      fi
     fi
   fi
   for path in $md_extra; do [ -e "$dir/$path" ] || printf 'x %s\n' "$path" >> "$m_record"; done
@@ -695,6 +832,12 @@ steam_mod_install() {   # <game folder> [file_mod]
     [ -e "$m_store/$m_mod/state/$path" ] && mv "$m_store/$m_mod/state/$path" "$dir/$path"
   done
   case "$m_mod" in
+    t7patch)
+      if ! steam_t7patch_config "$dir"; then
+        steam_mod_remove "$dir"
+        m_error="Could not prepare t7patch.conf. Check the permissions on your Black Ops III and T7 Patch folders."
+        return 1
+      fi ;;
     t4me)
       # its settings, our DXVK as its dxvk.dll (the engine's carries Wine's
       # builtin mark: a copy with the standard DOS-stub text, as for Black Ops
@@ -722,6 +865,8 @@ steam_mod_install() {   # <game folder> [file_mod]
 steam_mod_remove() {   # <game folder>
   local dir=$1 kind path mod= fmod= e_arch=x64 has_m2e=0 dirs=() keep=() selfs=() i n k x id
   [ -f "$m_record" ] || return 0
+  # A launcher interruption must leave the running game's files in place.
+  if [ -n "${bo3_lock:-}" ] && steam_bo3_pids >/dev/null; then return 0; fi
   while read -r kind path; do
     case "$kind" in
       mod) mod=$path; [ -n "$fmod" ] || fmod=$path ;;

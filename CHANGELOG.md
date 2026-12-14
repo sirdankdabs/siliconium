@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.5.5 - T7 Patch, game fixes and faster library scans
+
+**Black Ops III on Steam**
+
+- You can use [T7 Patch](https://github.com/Scroptss/T7Patch) on your first launch. Once Steam finishes installing the game, select **T7 Patch** below **Clean Ops** and press **Play**. Steam handles any remaining setup, including DirectX.
+- Siliconium checks for stable updates at launch, keeps your settings and uses the last verified version offline.
+- If BO3 exits after certain startup crashes, Siliconium retries once with T7 Patch enabled. Pressing **Play** twice no longer interrupts a running game.
+
+**T7 Patch is experimental on Wine.**
+
+**Mods and multiplayer**
+
+- Fixed an issue that prevented players from joining certain **IW4X Zombies** servers.
+- **Infinite Warfare** now opens CB Launcher when you press **Play** with IW7-Mod, so you can use your friends list and send invites.
+
+**Game fixes**
+
+- Fixed a microphone capture bug in **Black Ops 7** and added local logs for party connection issues.
+- In **Black Ops II**, you can prepare shaders for individual Plutonium maps under **Settings → Shaders → Prepare a map**. This update also improves shader cache sharing and fixes a bug that made objects disappear during shader compilation.
+- Fixed unresponsive buttons in **World at War** on copies where only the sticks worked. IW-Pad now offers Xbox and PlayStation button icons.
+- Improved IW-Pad menu navigation in **Call of Duty (2003)**. COD1Plus Multiplayer now uses your Campaign sensitivity, deadzone and invert settings for the right stick.
+- Improved first-time Steam CD key registration for **CoD 1, United Offensive and CoD 2**. Added an audio fallback for CoD 1 and United Offensive if sound fails to start.
+
+**Performance and stability**
+
+- Steam and Battle.net libraries scan faster. On an M1 Pro, the median scan time for a Steam test library fell from **8.23 seconds to 0.15 seconds**.
+- Added a Wine startup fix for **Modern Warfare (2019), IW8-Mod and Black Ops 7** on macOS versions before 27.
+- Fixed a freeze during game launches and added automatic recovery after interrupted engine updates.
+
+**App improvements**
+
+- Added **Quit Steam**. Canceling an incomplete Steam download now preserves installed games and updates.
+- Improved Nintendo Switch Pro Controller detection.
+- Updated the **Smart HiDPI** guide to explain when Black Ops 7, Warzone and World at War switch to 1× display mode.
+- Added local crash reports under **Siliconium → Show Logs**. Reports stay on your Mac.
+
 ## 1.5.4 - Black Ops 7 (Kronos), MW2019 Offline & World at War Updates
 
 **New**

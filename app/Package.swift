@@ -5,6 +5,7 @@ let package = Package(
     name: "Siliconium",
     platforms: [.macOS("15.0")],
     targets: [
-        .executableTarget(name: "Siliconium", path: "Sources/Siliconium")
+        .executableTarget(name: "Siliconium", path: "Sources/Siliconium"),
+        .executableTarget(name: "SiliconiumCrashMonitor")
     ]
 )

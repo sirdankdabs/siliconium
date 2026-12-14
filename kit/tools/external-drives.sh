@@ -264,7 +264,9 @@ sil_ext_sync_prefix() {   # <prefix> [wine_bin]
 # <prefix>/dosdevices. Works even if an external volume is currently unmounted.
 sil_ext_win_to_mac() {   # <prefix> <win_path>
   local pfx=$1 raw=$2 p d rest target base
-  p=$(printf '%s' "$raw" | /usr/bin/sed 's|\\\\|/|g; s|\\|/|g')
+  # Decode escaped VDF separators before ordinary Windows separators.
+  p=${raw//\\\\/\/}
+  p=${p//\\/\/}
   case "$p" in
     [A-Za-z]:*)
       d=$(printf '%s' "${p%%:*}" | tr 'A-Z' 'a-z')

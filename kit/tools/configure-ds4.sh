@@ -1,3 +1,10 @@
+# WineBus loads SDL before the game runs (sometimes at prefix prewarm).
+# Use SDL's built-in Nintendo mappings on both transports. Respect an
+# explicit driver preference, including a global HIDAPI opt-out.
+if [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] && [ -z "${SDL_JOYSTICK_HIDAPI+x}" ]; then
+  export SDL_JOYSTICK_HIDAPI_SWITCH=1
+fi
+
 # Wine normally prefers raw HID for the DS4 and DualSense. Select their existing
 # SDL mappings so Wine exposes their buttons and axes through XInput on USB/BT.
 # Call only when the prefix can be restarted and before starting its game.

@@ -78,7 +78,7 @@ while :; do
       if [ -f "$bypass" ] && [ $(( $(date +%s) - $(stat -f %m "$bypass") )) -lt 120 ]; then continue; fi
       took=1
       printf '%s relay: steam://run/%s %s → launch.sh steam %s\n' "$(date '+%F %T')" "$app" "$args" "$row" >> "$log"
-      (GAME_ARGS="$args" nohup bash "$kit/launch.sh" steam "$row" >> "$log" 2>&1 &)
+      (SIL_STEAM_RELAY=1 GAME_ARGS="$args" nohup bash "$kit/launch.sh" steam "$row" >> "$log" 2>&1 &)
     done < <(printf '%s\n' "$new" | sed -n -E 's/.*ExecuteSteamURL: "(steam:\/\/run\/[0-9]+[^"]*)".*/\1/p')
     [ -z "$took" ] && printf '%s\n' "$new" | grep -q 'waiting for user response to ShowLaunchOption' &&
       { front_steam; printf '%s relay: Steam launch-option window brought forward\n' "$(date '+%F %T')" >> "$log"; }
@@ -101,7 +101,7 @@ while :; do
     if [ -n "$row" ] && ! { [ -f "$bypass" ] && [ $(( $(date +%s) - $(stat -f %m "$bypass") )) -lt 120 ]; }; then
       answer "$n" launched
       printf '%s relay: %s %s → launch.sh steam %s\n' "$(date '+%F %T')" "$exe" "$args" "$row" >> "$log"
-      (GAME_ARGS="$args" nohup bash "$kit/launch.sh" steam "$row" >> "$log" 2>&1 &)
+      (SIL_STEAM_RELAY=1 GAME_ARGS="$args" nohup bash "$kit/launch.sh" steam "$row" >> "$log" 2>&1 &)
     else
       rm -f "$bypass"
       answer "$n" run

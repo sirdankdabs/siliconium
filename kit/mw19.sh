@@ -111,90 +111,9 @@ mw19_ensure_engine() {
     /bin/bash "$kit/install-engine.sh" || die "Could not install Siliconium Wine engine."
   fi
 
-  local shared_lib="$mw19_gptk4_dir/external/libd3dshared.dylib"
-  local sig
-  sig=$({
-    cat "$base/siliconium.version" 2>/dev/null || true
-    cat "$mw19_gptk4_dir/VERSION" 2>/dev/null || true
-    printf '%s\n%s\n' "$base" "$mw19_gptk4_dir"
-    /usr/bin/shasum -a 256 \
-      "$base/lib/wine/x86_64-unix/wine" \
-      "$mw19_native_payload/x86_64-unix"/* \
-      "$mw19_native_payload/x86_64-windows"/* \
-      "$shared_lib" \
-      "$mw19_gptk4_dir/wine/x86_64-windows"/*.dll 2>/dev/null || true
-  } | /usr/bin/shasum -a 256 | awk '{print $1}')
-
-  if [ -x "$mw19_engine/lib/wine/x86_64-unix/wine" ] &&
-     [ "$(cat "$mw19_engine/.sil-mw19-sig" 2>/dev/null || true)" = "$sig" ]; then
-    return 0
-  fi
-
-  step "Staging Native Rosetta 2 Wine 11.0 + Apple GPTK 4 engine for Modern Warfare"
-  local stage="$mw19_engine.tmp.$$"
-  rm -rf "$stage"
-  mkdir -p "$stage/lib/wine/x86_64-unix" "$stage/lib/wine/x86_64-windows" ||
-    die "Could not create Modern Warfare engine staging folder."
-
-  ln -sfn "$base/bin" "$stage/bin"
-  ln -sfn "$base/lib64" "$stage/lib64"
-  [ -e "$base/licenses" ] && ln -sfn "$base/licenses" "$stage/licenses"
-  [ -e "$base/share" ] && ln -sfn "$base/share" "$stage/share"
-  [ -e "$base/lib/wine/i386-windows" ] && ln -sfn "$base/lib/wine/i386-windows" "$stage/lib/wine/i386-windows"
-
-  local f bn
-  for f in "$base/lib/wine/x86_64-unix"/*; do
-    [ -e "$f" ] || [ -L "$f" ] || continue
-    bn=$(basename "$f")
-    ln -sfn "$f" "$stage/lib/wine/x86_64-unix/$bn"
-  done
-  for f in "$base/lib/wine/x86_64-windows"/*; do
-    [ -e "$f" ] || [ -L "$f" ] || continue
-    bn=$(basename "$f")
-    ln -sfn "$f" "$stage/lib/wine/x86_64-windows/$bn"
-  done
-
-  # Copy the tiny wine loader binary so realpath(argv[0]) resolves inside
-  # mw19-native-engine and loads our isolated modules without touching base engine.
-  rm -f "$stage/lib/wine/x86_64-unix/wine"
-  cp -f "$base/lib/wine/x86_64-unix/wine" "$stage/lib/wine/x86_64-unix/wine"
-  chmod 755 "$stage/lib/wine/x86_64-unix/wine"
-
-  for f in "$mw19_native_payload/x86_64-unix"/*; do
-    [ -f "$f" ] || continue
-    bn=$(basename "$f")
-    rm -f "$stage/lib/wine/x86_64-unix/$bn"
-    cp -f "$f" "$stage/lib/wine/x86_64-unix/$bn"
-    chmod 755 "$stage/lib/wine/x86_64-unix/$bn"
-  done
-  for f in "$mw19_native_payload/x86_64-windows"/*; do
-    [ -f "$f" ] || continue
-    bn=$(basename "$f")
-    rm -f "$stage/lib/wine/x86_64-windows/$bn"
-    cp -f "$f" "$stage/lib/wine/x86_64-windows/$bn"
-  done
-
-  # Overlay user's locally imported Apple GPTK 4 DLLs and libd3dshared.dylib symlinks
-  for f in "$mw19_gptk4_dir/wine/x86_64-windows"/*.dll; do
-    [ -f "$f" ] || continue
-    bn=$(basename "$f")
-    rm -f "$stage/lib/wine/x86_64-windows/$bn"
-    cp -f "$f" "$stage/lib/wine/x86_64-windows/$bn"
-  done
-  if [ -f "$mw19_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" ]; then
-    rm -f "$stage/lib/wine/x86_64-windows/nvngx.dll" "$stage/lib/wine/x86_64-windows/_nvngx.dll"
-    cp -f "$mw19_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$stage/lib/wine/x86_64-windows/nvngx.dll"
-    cp -f "$mw19_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$stage/lib/wine/x86_64-windows/_nvngx.dll"
-  fi
-  for bn in d3d10.so d3d11.so d3d12.so d3d12core.so dxgi.so nvapi64.so nvngx.so nvngx-on-metalfx.so; do
-    ln -sfn "$shared_lib" "$stage/lib/wine/x86_64-unix/$bn"
-  done
-
-  xattr -dr com.apple.quarantine "$stage" 2>/dev/null || true
-  printf '%s\n' "$sig" > "$stage/.sil-mw19-sig"
-  rm -rf "$mw19_engine"
-  mv -f "$stage" "$mw19_engine" || { rm -rf "$stage"; die "Could not finalize Modern Warfare engine."; }
-  return 0
+  . "$kit/tools/native-wine.sh" || die "Missing native Wine helpers."
+  sil_native_prepare "$base" "$mw19_native_payload" "$mw19_gptk4_dir" "$mw19_engine" \
+    ".sil-mw19-sig" "Modern Warfare" || die "Could not prepare the Modern Warfare engine."
 }
 
 # Dynamically detect the Ricochet kernel driver service name from the game folder
@@ -375,13 +294,7 @@ Windows Registry Editor Version 5.00
 "TdrDelay"=dword:0000001e
 "TdrDdiDelay"=dword:0000001e
 REG
-  local reg_sig
-  reg_sig=$(/usr/bin/shasum -a 256 "$reg_file" | awk '{print $1}')
-  if [ "$(cat "$mw19_prefix/.sil-mw19-reg-sig" 2>/dev/null || true)" != "$reg_sig" ]; then
-    WINEDEBUG="-all,+err" "$WINELOADER" regedit 'C:\mw19-setup.reg' < /dev/null >> "$home/logs/mw19-wineboot.log" 2>&1 || true
-    printf '%s\n' "$reg_sig" > "$mw19_prefix/.sil-mw19-reg-sig"
-  fi
-  rm -f "$reg_file"
+  sil_native_registry "$reg_file" "$mw19_prefix/.sil-mw19-reg-sig" "mw19-wineboot.log"
 
   # 4. Dynamic Apple Silicon hardware detection (M1/M2/M3/M4/M5+, Base/Pro/Max/Ultra,
   #    8 GB - 192+ GB unified RAM, display resolution & refresh rate)

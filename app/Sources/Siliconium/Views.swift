@@ -8,6 +8,7 @@ struct SiliconiumApp: App {
     @NSApplicationDelegateAdaptor(SiliconiumAppDelegate.self) private var appDelegate
 
     init() {
+        CrashMonitor.shared.start()
         // The window is designed dark (white labels on a dark sidebar and a
         // dark blue detail gradient). In light mode the sidebar's vibrancy
         // material became light while the labels stayed white, which made
@@ -38,6 +39,7 @@ struct SiliconiumApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { AppState.shared.checkForAppUpdate(manual: true) }
+                Button("Show Logs") { Paths.showLogs() }
             }
             CommandGroup(before: .toolbar) {
                 Toggle("Show Black Ops III for Mac (Steam)", isOn: $showBO3ForMac)
@@ -147,7 +149,7 @@ struct RootView: View {
             .onReceive(Timer.publish(every: 8, on: .main, in: .common).autoconnect()) { _ in
                 // Not while a game is playing: nothing to ask then, and the
                 // HID enumeration would only compete with the game.
-                guard state.running == nil else { return }
+                guard state.running == nil, !state.bo2SessionActive else { return }
                 state.checkBluetoothController()
             }
     }
@@ -672,7 +674,7 @@ struct PlutoniumGameView: View {
                         .frame(maxWidth: 560, alignment: .leading)
                 }
                 if game == .iw7mod && state.folderIsSteamLibrary(.iw7mod) {
-                    Label("Detected automatically from the Steam Library: IW7-Mod (CBServers) plays the Infinite Warfare you downloaded there, from its own copy of it in Siliconium's folder (APFS clones: no extra disk space). Steam's own files are never changed, Play in the Steam Library keeps playing the normal game, and both share the same shader caches. Custom maps go in the game folder's usermaps folder (usermaps/<map>/): they reach IW7-Mod's copy at every start.",
+                    Label("IW7-Mod uses a copy of your Steam download. Custom maps in usermaps/ are copied each time you play.",
                           systemImage: "checkmark.seal.fill")
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85))
                         .frame(maxWidth: 560, alignment: .leading)
@@ -680,14 +682,14 @@ struct PlutoniumGameView: View {
                 if game == .iw7mod {
                     // updater.cpp (CBServers): files.json + data/ from github.com/CBServers/updater (~400 MB, 88 files, 2026-11-21);
                     // filesystem.cpp: players2 -> iw7-mod/players2
-                    Label("The first start downloads IW7-Mod's own data (about 400 MB) before the game opens, and the game prepares its shaders once if Steam's Infinite Warfare has not done it yet. IW7-Mod keeps its own profile and campaign saves (iw7-mod/players2), starting from the game's video settings.",
+                    Label("Sign in to CB Launcher for friends and invites. The first launch downloads the client files and may take a few minutes. Your campaign saves stay in iw7-mod/players2.",
                           systemImage: "info.circle")
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
                         .frame(maxWidth: 560, alignment: .leading)
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 10) {
                             if state.cbLauncherRunning {
-                                Label("CB Launcher running · Friends & invites active", systemImage: "circle.fill")
+                                Label("CB Launcher running", systemImage: "circle.fill")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(Color(red: 0.45, green: 0.92, blue: 0.58))
                             }
@@ -696,7 +698,7 @@ struct PlutoniumGameView: View {
                                     Label("Update CB Launcher", systemImage: "arrow.down.circle.fill")
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(state.cbLauncherBusy)
+                                .disabled(state.cbLauncherBusy || state.running == .iw7mod)
                             } else {
                                 Button { state.checkCBLauncherUpdates(manual: true) } label: {
                                     Label(state.cbLauncherUpdateState == .checking ? "Checking…" : "Check for Updates",
@@ -705,7 +707,7 @@ struct PlutoniumGameView: View {
                                 .buttonStyle(.bordered).tint(.white)
                                 .disabled(state.cbLauncherBusy || state.cbLauncherUpdateState == .checking)
                             }
-                            InfoButton(text: "CB Launcher runs independently in the same Wine environment as IW7-Mod so your account, Discord/CB friends, and invites stay in sync with the game. Keep CB Launcher open during gameplay for live friends and invites. Updates verify SHA-1 checksums before replacing cb-launcher.exe and preserve all accounts, friends, and settings.")
+                            InfoButton(text: "Use Choose to select your game in macOS. Play sends that folder to CB Launcher automatically. You can also find Mac Home, Downloads and Infinite Warfare in the launcher's Desktop sidebar. Keep CB Launcher open for invites.")
                         }
                         if let note = state.cbLauncherStatusNote {
                             let isErr: Bool = { if case .error = state.cbLauncherUpdateState { return true }; return false }()
@@ -1307,6 +1309,14 @@ struct SteamLibraryView: View {
     private var steamInstalled: Bool { state.steamCampaign["steam"] == "installed" }
     private var signedIn: Bool { state.steamCampaign["signedin"] == "yes" }
 
+    @ViewBuilder private var quitSteamButton: some View {
+        if state.steamCampaign["running"] == "yes" {
+            Button("Quit Steam") { state.quitSteam() }
+                .disabled(!state.canQuitSteam)
+                .help("Ask Steam for Windows to exit. Downloads pause until Steam reopens.")
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             if !(state.engineInstalled && steamInstalled && signedIn) {
@@ -1322,7 +1332,10 @@ struct SteamLibraryView: View {
                     }
                     Check(done: signedIn, title: "Signed in to Steam",
                           detail: "Sign in with your Steam account and tick Remember me, so Siliconium can open Steam in the background.") {
-                        Button("Open Steam") { state.openSteamLibrary() }.disabled(!steamInstalled)
+                        HStack {
+                            Button("Open Steam") { state.openSteamLibrary() }.disabled(!steamInstalled)
+                            quitSteamButton
+                        }
                     }
                 }
                 .padding(18)
@@ -1332,6 +1345,7 @@ struct SteamLibraryView: View {
                     Button { state.openSteamLibrary() } label: {
                         Label("Open Steam", systemImage: "arrow.up.forward.app")
                     }
+                    quitSteamButton
                     Button { state.syncSteamOwnership() } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
@@ -1408,7 +1422,12 @@ struct SteamLibraryView: View {
             // Steam's downloads move on their own: poll faster (2s) while downloading so
             // Siliconium's inline progress bar updates smoothly, and 5s while idle.
             while !Task.isCancelled {
-                state.refreshSteamLibrary()
+                // A refresh starts separate storage, drive, status, library
+                // and BO7 probes. Keep downloads running and defer these
+                // background probes until the player returns to the app.
+                if NSApp.isActive || (state.running == nil && !state.bo2SessionActive) {
+                    state.refreshSteamLibrary()
+                }
                 let activeDownload = !state.steamDownloadLaunching.isEmpty ||
                     state.steamLibrary.values.contains { $0.state == "downloading" }
                 try? await Task.sleep(for: .seconds(activeDownload ? 2 : 5))
@@ -1422,6 +1441,7 @@ struct SteamTitleRow: View {
     let title: SteamTitle
     let steamReady: Bool
     @State private var showModInfo = false
+    @State private var showBO3InstallNotice = false
     @State private var isGPTKDropTargeted = false
     @AppStorage("bo7GPTK4TrashDMG") private var bo7GPTK4TrashDMG: Bool = true
 
@@ -1486,6 +1506,11 @@ struct SteamTitleRow: View {
                 }
             }
             return true
+        }
+        .alert("Finish installing Black Ops III", isPresented: $showBO3InstallNotice) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Wait for Steam to finish downloading Black Ops III, then select T7 Patch.")
         }
     }
 
@@ -1771,6 +1796,8 @@ struct SteamTitleRow: View {
     }
 
     @ViewBuilder private var standardSteamActions: some View {
+            // Keep T7 discoverable during download so we can explain the first launch.
+            if title.id == "bo3" && gameState != "installed" && !notOwned { modPicker }
             switch gameState {
             case "installed":
                 if entry?.parts.contains(where: { $0.state == "missing" }) == true {
@@ -1791,22 +1818,23 @@ struct SteamTitleRow: View {
                     }
                 }
                 if !title.mods.isEmpty { modPicker }
-                let cod1PlusSelected = title.id == "cod1" && state.steamMod(title)?.id == "cod1plus"
-                ForEach(Array(title.modes.enumerated()), id: \.element.id) { index, mode in
-                    let blockedByMod = cod1PlusSelected && mode.id != "mp"
+                let chosenFix = state.steamMod(title)?.id
+                let firstPlayable = title.modes.first {
+                    !isModeMissing($0) && SteamTitle.modeRestriction(title.id, $0.id, fix: chosenFix) == nil
+                }
+                ForEach(title.modes) { mode in
+                    let restriction = SteamTitle.modeRestriction(title.id, mode.id, fix: chosenFix)
                     let partMissing = isModeMissing(mode)
-                    let prominent = cod1PlusSelected ? (mode.id == "mp") : (!partMissing && (index == 0 || isModeMissing(title.modes[0])))
-                    let disabled = blockedByMod || partMissing || state.running != nil || state.progress != nil
-                    let helpText = blockedByMod
-                        ? "COD1Plus (1.6X) is Multiplayer-only. Choose None in the fix menu to play Campaign."
-                        : (partMissing ? "\(mode.title) is not downloaded in Steam yet. Press Download the rest to install it." : "")
+                    let prominent = mode.id == firstPlayable?.id
+                    let disabled = restriction != nil || partMissing || state.running != nil || state.progress != nil
+                    let helpText = restriction ?? (partMissing ? "\(mode.title) is not downloaded in Steam yet. Press Download the rest to install it." : "")
                     if prominent {
-                        Button { state.playSteam(title, mode) } label: { Label(mode.title, systemImage: mode.symbol) }
+                        Button { playSteamMode(mode) } label: { Label(mode.title, systemImage: mode.symbol) }
                             .buttonStyle(.borderedProminent)
                             .disabled(disabled)
                             .help(helpText)
                     } else {
-                        Button { state.playSteam(title, mode) } label: { Label(mode.title, systemImage: mode.symbol) }
+                        Button { playSteamMode(mode) } label: { Label(mode.title, systemImage: mode.symbol) }
                             .disabled(disabled)
                             .help(helpText)
                     }
@@ -1835,7 +1863,9 @@ struct SteamTitleRow: View {
                     Button("Settings…") {
                         state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: false, folderPath: entry?.folder)
                     }
-                    let readyModes = title.modes.filter { !isModeMissing($0) }
+                    let readyModes = title.modes.filter {
+                        !isModeMissing($0) && SteamTitle.modeRestriction(title.id, $0.id, fix: state.steamMod(title)?.id) == nil
+                    }
                     let activeMod = state.steamMod(title)
                     if !readyModes.isEmpty {
                         Divider()
@@ -1967,6 +1997,19 @@ struct SteamTitleRow: View {
         }
     }
 
+    // Check both selection and Play. A saved T7 preference can outlive an install.
+    private func needsBO3Install(_ mod: SteamTitle.Mod?) -> Bool {
+        title.id == "bo3" && mod?.id == "t7patch" && gameState != "installed"
+    }
+
+    private func playSteamMode(_ mode: SteamTitle.Mode) {
+        if needsBO3Install(state.steamMod(title)) {
+            showBO3InstallNotice = true
+        } else {
+            state.playSteam(title, mode)
+        }
+    }
+
     /// The community fix used when this game starts (None: the game as it is),
     /// and what each one does
     @ViewBuilder private var modPicker: some View {
@@ -1977,13 +2020,27 @@ struct SteamTitleRow: View {
                     if chosen == nil { Label("None", systemImage: "checkmark") } else { Text("None") }
                 }
                 ForEach(title.mods.filter { !$0.opensLinked }) { mod in
-                    Button { state.setSteamMod(title, mod) } label: {
+                    Button {
+                        if needsBO3Install(mod) { showBO3InstallNotice = true }
+                        else { state.setSteamMod(title, mod) }
+                    } label: {
                         if chosen?.id == mod.id { Label("\(mod.title) (\(mod.parts))", systemImage: "checkmark") }
                         else { Text("\(mod.title) (\(mod.parts))") }
                     }
                 }
+                if chosen?.id == "t7patch", gameState == "installed" {
+                    let local = URL(fileURLWithPath: resolvedFolder).appendingPathComponent("t7patch.conf")
+                    let saved = Paths.home.appendingPathComponent("mods/t7patch/t7patch.conf")
+                    let settings = !resolvedFolder.isEmpty && FileManager.default.fileExists(atPath: local.path) ? local : saved
+                    if FileManager.default.fileExists(atPath: settings.path) {
+                        Divider()
+                        Button("Show T7 Patch Settings") {
+                            NSWorkspace.shared.activateFileViewerSelecting([settings])
+                        }
+                    }
+                }
                 let linked = title.mods.filter(\.opensLinked)
-                if !linked.isEmpty, let game = title.linked, let folder = entry?.folder, !folder.isEmpty {
+                if gameState == "installed", !linked.isEmpty, let game = title.linked, let folder = entry?.folder, !folder.isEmpty {
                     Divider()
                     ForEach(linked) { mod in
                         Button { state.openInLinkedGame(game, folder) } label: { Label(mod.title, systemImage: game.symbol) }
@@ -2732,7 +2789,7 @@ struct DisplayInfoView: View {
             }
             .font(.system(size: 12))
             Text(info.whyText).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
-            Text("Every game follows this at each start: its resolution, refresh setting and frame cap come from the mode the display will be in. Change the resolution or refresh rate in System Settings (or BetterDisplay) between games, and the next game follows. Ghosts runs borderless in the desktop's own mode.")
+            Text("Siliconium checks your display settings at each launch. You can change them in System Settings or BetterDisplay between games. Ghosts runs borderless in your desktop mode. MW 2019, Warzone and BO7 may limit resolution based on your Mac’s GPU.")
                 .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()

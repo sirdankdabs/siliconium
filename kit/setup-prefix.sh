@@ -63,7 +63,7 @@ plutonium_url=https://cdn.plutonium.pw/updater/plutonium.exe
 fetch_plutonium() {
   local out=$1 tmp size
   tmp="$out.part"
-  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 -o "$tmp" "$plutonium_url" || { rm -f "$tmp"; return 1; }
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --speed-limit 1 --speed-time 30 -o "$tmp" "$plutonium_url" || { rm -f "$tmp"; return 1; }
   size=$(stat -f %z "$tmp" 2>/dev/null || echo 0)
   if [ "$size" -lt 1000000 ] || [ "$size" -gt 64000000 ] || [ "$(head -c 2 "$tmp")" != MZ ]; then
     rm -f "$tmp"; return 1
@@ -131,7 +131,7 @@ install_plutonium() {
       die "could not download Plutonium from plutonium.pw: check your internet connection and press Install again"
     fi
   fi
-  step "Downloading Plutonium files… sign in when its window opens (Siliconium closes it automatically)"
+  step "Downloading Plutonium files…"
   (cd "$stage" && exec "$wine" plutonium.exe) > "$home/logs/plutonium-install.log" 2>&1 &
   local installer=$! token= quiet= i p_t0= p_kb0=0 p_last_kb=0 p_kb p_now p_dt p_dkb p_mb p_spd p_rem p_eta p_extra p_ready_shown=0
   for i in $(seq 1 300); do
@@ -158,7 +158,7 @@ install_plutonium() {
         step "Downloading Plutonium: ${p_mb} MB${p_extra} — sign in when its window opens"
         p_last_kb=$p_kb
       elif [ "$p_ready_shown" = 0 ] && [ -f "$plutonium/bin/plutonium-launcher-win32.exe" ]; then
-        step "Plutonium downloaded: sign in in its window (Siliconium closes it automatically when you are in)"
+        step "Plutonium is ready. Sign in to finish setup."
         p_ready_shown=1
       fi
     fi

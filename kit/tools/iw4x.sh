@@ -159,6 +159,22 @@ sil_iw4x_prepare() {   # <game folder> [force]
   return 0
 }
 
+# Run from the game folder. The download progress reader stops when IW4X
+# opens, but the game itself downloads mods later, when joining a server.
+iw4x_zombies_pid=
+sil_iw4x_start_zombies() {
+  /usr/bin/python3 -IB "$kit/tools/iw4x-zombies.py" "$$" </dev/null >> "$log" 2>&1 &
+  iw4x_zombies_pid=$!
+}
+
+sil_iw4x_stop_zombies() {
+  if [ -n "${iw4x_zombies_pid:-}" ]; then
+    kill "$iw4x_zombies_pid" 2>/dev/null || true
+    wait "$iw4x_zombies_pid" 2>/dev/null || true
+    iw4x_zombies_pid=
+  fi
+}
+
 # Stream iw4x-launcher.exe's live download/extract progress (%, files, speed,
 # and ETA) from its log to Siliconium's status pill ("==> ...").
 #   sil_iw4x_watch_log <log_file> [stop_when_game_runs:0|1] [first_start:0|1]

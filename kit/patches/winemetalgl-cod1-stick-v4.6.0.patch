@@ -1,0 +1,77 @@
+--- a/src/wine/pe/upscalegl.c
++++ b/src/wine/pe/upscalegl.c
+@@ -41,6 +41,7 @@
+ 
+ #include <math.h>
+ #include <psapi.h>
++#include "cod1-mp-stick.h"
+ 
+ #ifndef ARRAY_SIZE
+ #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+@@ -948,11 +949,58 @@
+ }
+ 
+ /* --------------------------------------------------------- cursor hooks */
++
++/* Limit the stick to reads made by CoDMP itself. Overlay and mod DLLs
++ * also query the cursor and must not consume another frame of motion. */
++static char stick_name[96];
++static uintptr_t stick_base;
++static DWORD stick_size;
++
++static void init_cod1_stick(void)
++{
++    char path[MAX_PATH];
++    MODULEINFO exe;
++    DWORD length = GetEnvironmentVariableA( "SIL_COD1_MP_STICK", stick_name, sizeof(stick_name) );
++    if (!length || length >= sizeof(stick_name)) return;
++    length = GetModuleFileNameA( NULL, path, sizeof(path) );
++    if (!length || length >= sizeof(path)) return;
++    const char *file = strrchr( path, '\\' );
++    if (_stricmp( file ? file + 1 : path, "CoDMP.exe" )) return;
++    if (!K32GetModuleInformation( GetCurrentProcess(), GetModuleHandleW( NULL ), &exe, sizeof(exe) )) return;
++    stick_base = (uintptr_t)exe.lpBaseOfDll;
++    stick_size = exe.SizeOfImage;
++}
+ 
++static void read_cod1_stick( POINT *point )
++{
++    static Cod1MPStick *stick;
++    static Cod1MPClock clock;
++    static DWORD retry;
++    static BOOL reported;
++    if (!stick)
++    {
++        DWORD now = GetTickCount();
++        if (retry && (LONG)(now - retry) < 0) return;
++        stick = cod1_mp_map( stick_name, NULL, NULL );
++        retry = now + 250;
++        if (!stick) return;
++    }
++    HWND active = GetActiveWindow();
++    POINT old = *point;
++    cod1_mp_read( &clock, stick, active && active == GetForegroundWindow(), point );
++    if (!reported && (old.x != point->x || old.y != point->y))
++    {
++        fprintf( stderr, "Siliconium: CoD1 MP received right-stick movement in game coordinates.\n" );
++        reported = TRUE;
++    }
++}
++
+ static BOOL WINAPI hook_GetCursorPos( POINT *point )
+ {
+     if (!GetCursorPos( point )) return FALSE;
+     if (screen_scaled()) cursor_seen_point( point );
++    if (stick_size && (uintptr_t)__builtin_return_address(0) - stick_base < stick_size)
++        read_cod1_stick( point );
+     return TRUE;
+ }
+ 
+@@ -1466,6 +1514,7 @@
+         WMGL_WARN( "UpscaleGL: winemetalgl.dll cannot be kept loaded (error %lu); off\n", GetLastError() );
+         return;
+     }
++    init_cod1_stick();
+     enabled = TRUE;
+     patch_modules();
+     {

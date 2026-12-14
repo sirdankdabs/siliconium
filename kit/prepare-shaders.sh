@@ -1,19 +1,14 @@
 #!/bin/bash
 # Siliconium: compile a game's shaders for every map, once.
 #
-# The first time a map loads, DXVK compiles its pipelines in the background
-# (so the game never freezes), and until one is ready its material is not
-# drawn: the map and the weapon appear bit by bit for the first seconds. This
-# loads each map in turn, offline, and waits until its compilation settles, so
-# every map is complete the first time it is played. Afterwards the caches
-# (DXVK's state cache, our MoltenVK cache and Metal's) keep them.
+# Offline preparation warms the shaders used at spawn. Effects, new areas
+# and other views may still need compilation during gameplay.
 #
 #   prepare-shaders.sh <game> [zm|mp|all|<map>...]
 #     game: bo1 (default), waw, iw4, bo2 (DXMT: its own shader cache)
 #     (not Modern Warfare 3: Plutonium's IW5 ignores +map/+devmap at start)
 #
-# Only the maps whose files are in the game folder are prepared. A map that
-# does not load within 4 minutes is skipped and reported.
+# Only installed maps are prepared. BO2 stops at the first failure.
 # Progress lines start with "==> "; errors with "ERROR: ".
 set -uo pipefail
 kit=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -55,17 +50,36 @@ mp_italy mp_park mp_overwatch mp_morningwood mp_meteora mp_qadeem mp_cement mp_s
 mp_roughneck mp_moab mp_boardwalk mp_nola mp_terminal_cls mp_favela mp_highrise mp_nightshift
 mp_nuked mp_rust" ;;
   bo2) dir=${BO2_DIR:-$(conf BO2_DIR)}
-    # zombies: map:start location:game mode (Plutonium needs both to start a map)
-    zm="zm_transit:transit:zclassic zm_nuked:nuked:zstandard zm_highrise:rooftop:zclassic
-zm_prison:prison:zclassic zm_buried:processing:zclassic zm_tomb:tomb:zclassic"
-    mp="mp_la mp_dockside mp_carrier mp_drone mp_express mp_hijacked mp_meltdown mp_overflow
-mp_nightclub mp_raid mp_slums mp_village mp_turbine mp_socotra mp_nuketown_2020 mp_downhill
-mp_mirage mp_hydro mp_skate mp_concert mp_magma mp_vertigo mp_studio mp_uplink mp_bridge
-mp_castaway mp_paintball mp_dig mp_frostbite mp_pod mp_takeoff" ;;
+    dir=${dir:-${OWN_BO2_DIR:-$(conf OWN_BO2_DIR)}}
+    export BO2_DIR="$dir"
+    # map[:start location:game type] followed by the title shown in Settings
+    zm= mp= starts=
+    while read -r spec title; do
+      case "$spec" in
+        # Extra Survival starts are individually selectable. Keep the
+        # existing batch modes at one launch per fastfile.
+        zm_transit:*:zstandard) starts="$starts $spec" ;;
+        zm_*) zm="$zm $spec" ;;
+        mp_*) mp="$mp $spec" ;;
+      esac
+    done < "$kit/tools/bo2-maps.txt" || die "Missing Black Ops II map list." ;;
 esac
 [ -n "$dir" ] && [ -d "$dir/zone" ] || die "choose the game folder first"
 # DXMT (Black Ops II) keeps its compiled shaders here, per program
-dxmt_cache="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)/dxmt/plutonium-bootstrapper-win32.exe"
+# Disk allocation can stay flat during SQLite WAL reuse, or while
+# Metal adds pipelines to an existing archive. Compare logical sizes and
+# modification times. Exclude locks and the shared-memory index.
+bo2_cache_state() {
+  local db ready=0
+  [ -d "$1/com.apple.metal" ] || return 1
+  for db in "$1"/shaders_*.db; do
+    [ -f "$db" ] && [ -s "$db" ] && ready=1
+  done
+  [ "$ready" = 1 ] || return 1
+  find "$1" -type f \
+    \( -name 'shaders_*.db' -o -name 'shaders_*.db-wal' -o -name '*.data' -o -name '*.list' \) \
+    -exec stat -f '%N %z %m' {} + 2>/dev/null | LC_ALL=C sort
+}
 cache_size() { if [ -d "$1" ]; then du -sk "$1" 2>/dev/null | cut -f1; else stat -f %z "$1" 2>/dev/null || echo 0; fi; }
 
 sel=${1:-all}
@@ -75,7 +89,26 @@ esac
 # keep the maps this copy of the game has
 have=
 plut="$home/prefix/drive_c/users/crossover/AppData/Local/Plutonium/storage/$game"
+if [ "$game" = bo2 ]; then
+  cache=$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)
+  case "$cache" in /?*) dxmt_cache="${cache%/}/dxmt/plutonium-bootstrapper-win32.exe" ;;
+    *) die "Cannot locate the macOS shader cache." ;; esac
+  plut="${plut%/*}/t6"
+  [ -x "$kit/launch.sh" ] && [ -f "${plut%/storage/t6}/bin/plutonium-bootstrapper-win32.exe" ] ||
+    die "Install Plutonium before preparing Black Ops II maps."
+  if pgrep -U "$(id -u)" -if 'plutonium-(bootstrapper|launcher)-win32\.exe|iw4x(-launcher)?\.exe' >/dev/null 2>&1; then
+    die "Close Plutonium and IW4X before preparing a Black Ops II map."
+  fi
+fi
 for m in $maps; do
+  # A single Zombies map supplied by name needs the same settings as "all".
+  if [ "$game" = bo2 ]; then
+    for spec in $zm; do [ "$m" = "${spec%%:*}" ] && m=$spec; done
+    case "$m" in
+      *:*) case " $zm $starts " in *" $m "*) ;; *) die "Unknown BO2 Zombies start." ;; esac ;;
+    esac
+    [[ $m =~ ^(mp|zm)_[a-z0-9_]+(:[a-z0-9_]+:[a-z0-9_]+)?$ ]] || die "Invalid BO2 map name."
+  fi
   if find "$dir/zone" -maxdepth 2 -name "${m%%:*}.ff" -print -quit 2>/dev/null | grep . > /dev/null ||
      find "$plut/zone" -maxdepth 2 -name "${m%%:*}.ff" -print -quit 2>/dev/null | grep . > /dev/null; then
     have="$have $m"
@@ -84,14 +117,27 @@ done
 maps=$have
 [ -n "$maps" ] || die "no maps of this game were found in its zone folder"
 
-trap '"$kit/launch.sh" stop >/dev/null 2>&1; exit 130' INT TERM
-"$kit/launch.sh" stop >/dev/null 2>&1
+stop_preparation() {
+  if [ "$game" = bo2 ]; then
+    "$kit/launch.sh" stop bo2-prep
+  else
+    "$kit/launch.sh" stop
+  fi
+}
+trap 'stop_preparation >/dev/null 2>&1; exit 130' INT TERM
+# launch.sh already checks the Plutonium prefix and handles prewarm.
+[ "$game" = bo2 ] || stop_preparation >/dev/null 2>&1
 n=0 total=$(echo $maps | wc -w | tr -d ' ') failed=0
 for entry in $maps; do
   n=$((n + 1))
   map=${entry%%:*} extra=
   case "$entry" in
-    *:*:*) loc=${entry#*:}; extra="+set ui_zm_mapstartlocation ${loc%%:*} +set ui_zm_gamemodegroup ${loc#*:} +set g_gametype ${loc#*:}" ;;
+    *:*:*)
+      loc=${entry#*:}
+      group=${loc#*:}
+      # Nuketown's Survival group and standard game type are distinct.
+      [ "$group" = zstandard ] && group=zsurvival
+      extra="+set ui_zm_mapstartlocation ${loc%%:*} +set ui_zm_gamemodegroup $group +set ui_gametype ${loc#*:} +set g_gametype ${loc#*:}" ;;
   esac
   case "$game:$map" in
     iw5:*)    mode=mp;      scache="$home/cache/iw5/plutonium-bootstrapper-win32.dxvk-cache" ;;
@@ -109,17 +155,59 @@ for entry in $maps; do
   # MW3 does not print its console there: Plutonium's console.log names the map
   # as it loads ("maps/mp/<map>_fx.gsc")
   [ "$game" = iw5 ] && log="$home/prefix/drive_c/users/crossover/AppData/Local/Plutonium/console.log"
-  step "[$n/$total] $map"
+  label=$map
+  if [ "$game" = bo2 ]; then
+    label=$(awk -v key="$entry" '$1 == key { sub(/^[^ ]+ /, ""); print; exit }' "$kit/tools/bo2-maps.txt")
+    label=${label:-$map}
+  fi
+  step "[$n/$total] $label"
   rm -f "$log"
   # offline (-lan for Plutonium): no sign-in, and the map loads directly
   if [ "$game" = iw4 ]; then
     GAME_ARGS="+devmap $map" "$kit/launch.sh" iw4 play Player < /dev/null > /dev/null 2>&1 &
+  elif [ "$game" = bo2 ]; then
+    # During this offline pass only, wait for a pipeline instead of
+    # skipping its first draw. A normal launch reads the player's setting.
+    BO2_ASYNC=0 GAME_ARGS="$extra +devmap $map" "$kit/launch.sh" bo2 "$mode" Player --lan < /dev/null > /dev/null 2>&1 &
   else
     GAME_ARGS="$extra +devmap $map" "$kit/launch.sh" "$game" "$mode" Player --lan < /dev/null > /dev/null 2>&1 &
   fi
-  start=$(date +%s) seen=0 ok=0
+  launch_pid=$!
+  start=$(date +%s) seen=0 ok=0 connected_at=0
   while [ $(( $(date +%s) - start )) -lt 240 ]; do
     sleep 3
+    if [ "$game" = bo2 ]; then
+      kill -0 "$launch_pid" 2>/dev/null || break
+      state=$(LC_ALL=C awk -v map="$map" -f "$kit/tools/bo2-map-state.awk" "$log" 2>/dev/null) || continue
+      case "$state" in
+        failed) break ;;
+        loading) continue ;;
+        ended)
+          # A full idle match can end while new shaders are still being
+          # written. Count it only after a confirmed in-map dwell.
+          if [ "$connected_at" -gt 0 ] && [ $(( $(date +%s) - connected_at )) -ge 36 ] &&
+             [ -n "$(bo2_cache_state "$scache")" ]; then ok=1; fi
+          break ;;
+      esac
+      if [ "$mode" = zombies ]; then
+        # Zombies can add another wave of shaders ~33 s after connecting.
+        # Start the 12 s stability check after the first 24 s.
+        [ "$connected_at" -gt 0 ] || connected_at=$(date +%s)
+        [ $(( $(date +%s) - connected_at )) -ge 24 ] || continue
+      fi
+      a=$(bo2_cache_state "$scache") || continue
+      sleep 12
+      kill -0 "$launch_pid" 2>/dev/null || break
+      state=$(LC_ALL=C awk -v map="$map" -f "$kit/tools/bo2-map-state.awk" "$log" 2>/dev/null) || break
+      case "$state" in
+        ready) ;;
+        ended) continue ;; # verify elapsed time and cache above
+        *) break ;;
+      esac
+      b=$(bo2_cache_state "$scache") || continue
+      if [ -n "$a" ] && [ "$a" = "$b" ]; then ok=1; break; fi
+      continue
+    fi
     # grep reads all of it (-q would close the pipe early, and with pipefail
     # sed's SIGPIPE made the test fail on a long log)
     sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log" 2>/dev/null |
@@ -129,16 +217,20 @@ for entry in $maps; do
     a=$(cache_size "$scache")
     sleep 12
     b=$(cache_size "$scache")
-    # DXMT's folder (sizes in KB) keeps creeping up as the camera moves: a
-    # trickle under 256 KB in 12 s means the map's shaders are done
     if [ -d "$scache" ]; then [ $((b - a)) -le 256 ] && { ok=1; break; }
     else [ "$a" = "$b" ] && { ok=1; break; }; fi
   done
   # four minutes on the loaded map compiled what it shows first
   [ $ok = 0 ] && [ $seen = 1 ] && ok=1
-  "$kit/launch.sh" stop >/dev/null 2>&1
+  stop_preparation >/dev/null 2>&1
   sleep 3
-  if [ $ok = 1 ]; then step "[$n/$total] $map ready"
+  if [ "$game" = bo2 ]; then
+    [ "$ok" = 1 ] || die "$label did not finish loading or caching shaders. See $game-$mode.log."
+    ! kill -0 "$launch_pid" 2>/dev/null || die "The previous map is still closing. Preparation stopped."
+  fi
+  if [ $ok = 1 ]; then step "[$n/$total] $label ready"
   else printf 'ERROR: %s did not finish loading\n' "$map" >&2; failed=$((failed + 1)); fi
 done
-[ $failed = 0 ] && step "All $total maps are ready" || die "$failed of $total maps did not finish"
+[ $failed = 0 ] || die "$failed of $total maps did not finish"
+if [ "$total" = 1 ]; then step "Map preparation complete"
+else step "All $total maps are ready"; fi

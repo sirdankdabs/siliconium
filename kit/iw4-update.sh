@@ -37,4 +37,5 @@ cd "$dir" || exit 1
   die "the IW4X launcher could not update the game (see logs/iw4-update.log)"
 }
 sil_iw4x_stop_watch
+/usr/bin/python3 -IB "$kit/tools/iw4x-zombies.py" >> "$log" 2>&1 || true
 step "IW4X is up to date"

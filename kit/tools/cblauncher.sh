@@ -15,7 +15,7 @@
 
 cbl_init_env() {
   if [ -z "${home:-}" ]; then
-    home="${SILICONIUM_HOME:-$HOME/Library/Application Support/Siliconium}"
+    home="${SIL_HOME:-${SILICONIUM_HOME:-$HOME/Library/Application Support/Siliconium}}"
   fi
   if [ -z "${kit:-}" ]; then
     kit="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -165,65 +165,85 @@ sil_cbl_fetch() {   # [force_update:0|1]
   return 1
 }
 
-# Sync IW7-Mod's active directory into CB Launcher's user/properties.json so
-# CB Launcher's IPC server (try_adopt_running_game) automatically adopts
-# iw7-mod.exe when launched from Siliconium — enabling live friends, presence,
-# and invites without modifying any other user settings or credentials.
-sil_cbl_sync_iw7_path() {   # [iw7mod_dir]
-  local src=${1:-${IW7MOD_DIR:-}} target win_path
-  [ -n "$src" ] && [ -d "$src" ] && [ -f "$src/iw7_ship.exe" ] || return 0
-
-  # Resolve the exact directory iw7-mod.exe runs from (APFS clone for Steam,
-  # in-place for standalone folders).
-  case "$src/" in
-    */steamapps/common/*)
-      if [ -f "$kit/tools/steam-copy.sh" ]; then
-        . "$kit/tools/steam-copy.sh"
-        target=$(sil_copy_target_dir iw7mod "$src")
-      else
-        target="$home/iw7mod/$(basename "$src")"
-      fi
-      ;;
-    *)
-      target=$src
-      ;;
+# Sync only the two IW properties. A standalone Open must not create an
+# empty Steam copy or point the launcher at the original Steam installation.
+sil_cbl_sync_iw7_path() {   # [iw7mod_dir] [required]
+  local target=${1:-${IW7MOD_DIR:-}} required=${2:-0} win_path
+  local desk="$cbl_prefix/drive_c/users/crossover/Desktop"
+  . "$kit/tools/wine-folders.sh"
+  sil_picker_folders "$cbl_prefix"
+  case "$target/" in
+    */[Ss][Tt][Ee][Aa][Mm][Aa][Pp][Pp][Ss]/[Cc][Oo][Mm][Mm][Oo][Nn]/*)
+      target=$( . "$kit/tools/steam-copy.sh"; sil_copy_target_dir iw7mod "$target" ) || return 1 ;;
   esac
-  [ -n "$target" ] || return 0
-  mkdir -p "$target" "$(dirname "$cbl_props")" 2>/dev/null || return 0
-
-  # Convert macOS POSIX path to Wine Z:\ Windows path.
-  win_path=$(/usr/bin/python3 -I - "$target" <<'PY' 2>/dev/null
-import os, sys
-p = os.path.abspath(sys.argv[1])
-print("Z:" + p.replace("/", "\\"))
-PY
-  )
-  [ -n "$win_path" ] || return 0
-
-  # Atomically update ONLY iw-install and iw-is-installed in properties.json,
-  # preserving all accounts, Discord/CB tokens, friends, and other games.
-  /usr/bin/python3 -I - "$cbl_props" "$win_path" <<'PY' 2>/dev/null || true
-import json, os, sys
-props_path, win_path = sys.argv[1], sys.argv[2]
-data = {}
-if os.path.isfile(props_path):
-    try:
-        with open(props_path, "r", encoding="utf-8-sig") as f:
-            loaded = json.load(f)
-        if isinstance(loaded, dict):
-            data = loaded
-    except Exception:
-        # Never overwrite a corrupted/unreadable user properties file blindly.
-        sys.exit(0)
-if data.get("iw-install") == win_path and data.get("iw-is-installed") == "true":
+  if [ -z "$target" ] || [ ! -f "$target/iw7_ship.exe" ] || [ ! -f "$target/common.ff" ] || [ ! -d "$target/main" ]; then
+    [ "$required" != 1 ] && return 0
+    cbl_error="The Infinite Warfare game folder is unavailable. Choose the folder again."
+    return 1
+  fi
+  win_path=$( . "$kit/tools/winpath.sh"; WINEPREFIX="$cbl_prefix" sil_winpath "$target" ) || win_path=
+  if [ -z "$win_path" ] || ! mkdir -p "$(dirname "$cbl_props")"; then
+    cbl_error="Could not prepare the Infinite Warfare folder for CB Launcher."
+    return 1
+  fi
+  /usr/bin/python3 -I - "$cbl_props" "$win_path" <<'PY' || {
+import json, os, sys, tempfile
+from pathlib import Path
+props, win = Path(sys.argv[1]), sys.argv[2]
+def read():
+    if props.is_symlink():
+        sys.exit("CB Launcher settings are a symbolic link.")
+    return props.read_bytes() if props.exists() else None
+raw = read()
+data = json.loads(raw.decode('utf-8-sig')) if raw is not None else {}
+if not isinstance(data, dict):
+    sys.exit("Unexpected CB Launcher settings format.")
+if data.get("iw-install") == win and data.get("iw-is-installed") == "true":
     sys.exit(0)
-data["iw-install"] = win_path
-data["iw-is-installed"] = "true"
-tmp = props_path + ".sil.tmp"
-with open(tmp, "w", encoding="utf-8") as f:
-    json.dump(data, f, indent=4, ensure_ascii=True)
-os.replace(tmp, props_path)
+data.update({"iw-install": win, "iw-is-installed": "true"})
+fd, tmp = tempfile.mkstemp(dir=props.parent, prefix=".sil-iw7-")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4, ensure_ascii=True)
+    if raw != read():
+        sys.exit("CB Launcher settings changed during setup.")
+    os.replace(tmp, props)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
 PY
+    cbl_error="Could not safely update CB Launcher settings. Close CB Launcher and try again."
+    return 1
+  }
+  # Keep a stable shortcut even when the player chooses a different folder.
+  local link="$cbl_prefix/drive_c/users/crossover/.sil-iw7"
+  if [ -d "$desk" ] && [ ! -L "$desk" ] && { [ ! -e "$link" ] || [ -L "$link" ]; }; then
+    ln -sfn "$target" "$link" && sil_picker_link "$desk/Infinite Warfare" "$link" ""
+  fi
+  return 0
+}
+
+# A running CB Launcher only forwards protocol URLs to the first instance.
+# Use the same prefix and account for both routes. Never launch IW7 directly.
+sil_cbl_play_iw7() {   # prepared game folder, stable Wine binary
+  local target=$1 wine_bin=$2 args
+  cbl_error=
+  [ -x "$wine_bin" ] || { cbl_error="Install the Siliconium engine first."; return 1; }
+  if [ ! -f "$cbl_exe" ]; then sil_cbl_fetch 0 || return 1; fi
+  sil_cbl_sync_iw7_path "$target" 1 || return 1
+  mkdir -p "$home/logs" || { cbl_error="Could not create the CB Launcher log folder."; return 1; }
+  if sil_cbl_is_running; then
+    args=(cbservers://play/iw)
+    printf '==> %s\n' "Opening Infinite Warfare in the running CB Launcher…"
+  else
+    args=(-launch iw)
+    printf '==> %s\n' "Starting Infinite Warfare through CB Launcher. Sign in if prompted."
+  fi
+  (
+    cd "$cbl_store" || exit 1
+    nohup env -u WINELOADER -u SIL_BO2_TRANSPARENT_CURSOR WINEPREFIX="$cbl_prefix" \
+      "$wine_bin" "./cb-launcher.exe" "${args[@]}" >> "$cbl_log" 2>&1 </dev/null &
+  ) || { cbl_error="Could not start CB Launcher."; return 1; }
 }
 
 # Bring an already-running CB Launcher window to the foreground on macOS.
@@ -275,7 +295,7 @@ sil_cbl_open() {   # [iw7mod_dir]
 
   # Single-instance: if already running, bring the existing window forward.
   if sil_cbl_is_running; then
-    sil_cbl_sync_iw7_path "$iw7_dir"
+    sil_cbl_sync_iw7_path "$iw7_dir" || return 1
     printf '==> %s\n' "CB Launcher is already running — bringing window to front."
     sil_cbl_focus
     return 0
@@ -305,8 +325,8 @@ sil_cbl_open() {   # [iw7mod_dir]
     "$WINESERVER" -w 2>/dev/null || true
   fi
 
-  # Keep IW7-Mod's active directory synced so CB Launcher adopts iw7-mod.exe.
-  sil_cbl_sync_iw7_path "$iw7_dir"
+  # Make the selected game and Mac folders available before the UI opens.
+  sil_cbl_sync_iw7_path "$iw7_dir" || return 1
 
   # Cap log size if needed.
   if [ -f "$cbl_log" ] && [ "$(stat -f %z "$cbl_log" 2>/dev/null || echo 0)" -gt 2097152 ]; then

@@ -10,3 +10,7 @@ dist/
 
 # Python
 __pycache__/
+
+# Private investigation notes
+/Siliconium-Notes/
+/tests/bo7-lab/

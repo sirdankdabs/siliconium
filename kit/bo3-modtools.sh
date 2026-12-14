@@ -32,6 +32,7 @@ set -uo pipefail
 kit=$(cd -- "$(dirname -- "$0")" && pwd)
 home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
 . "$kit/tools/migrate.sh"
+. "$kit/tools/configure-ds4.sh"
 engine="$home/engine"
 export WINEPREFIX="$home/prefix-steam" WINEMSYNC=1 WINEDEBUG=${WINEDEBUG:--all} CX_ROOT="$engine"
 # the same Wine server link as Steam's (steam.sh): one server for the prefix
@@ -125,8 +126,7 @@ start)
   # Steam in the background: the launcher signs in to it (Workshop publishing)
   # and a map test starts the game, which needs it
   step "Starting Steam"
-  bash "$kit/steam.sh" start || exit 1
-  bash "$kit/steam.sh" wait || exit 1
+  bash "$kit/steam.sh" ready || exit 1
   step "Preparing the Mod Tools workspace"
   over=; [ "$tools" != "$game" ] && over=$tools
   sil_copy_make bo3-modtools "$game" "$ws" "$over" || {
