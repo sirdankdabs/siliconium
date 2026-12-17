@@ -368,18 +368,19 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
   esac
   # The games' own controller support (World at War 1.2+/1.7, Black Ops): on,
   # with console aim as Siliconium sets it for Plutonium (CONSOLE_AIM=0: off).
-  # Standalone retail 1.0 World at War has no gpad_enabled (waw_has_gpad=0) and
-  # uses Siliconium's controller mapper instead.
+  # When World at War runs with IW-Pad, IW-Pad manages gpad_enabled/bindings
+  # itself while still reading the engine's live aim_* dvars (PC WaW defaults
+  # aim_lockon_enabled to 0, so passing console aim_* keeps full lock-on active).
   case "$s_id:$s_exe" in
     waw:*|*:CoDWaW.exe|*:CoDWaWmp.exe)
-      if [ "${waw_has_gpad:-1}" = 1 ]; then
+      if [ "${waw_has_gpad:-1}" = 1 ] && [ "${m_mod:-none}" != iwpad ]; then
         s_argv+=(+set gpad_enabled 1 +set gpad_stick_deadzone_min "${STICK_DEADZONE:-0.08}")
-        if [ "${CONSOLE_AIM:-1}" != 0 ]; then
-          s_argv+=(+set aim_accel_turnrate_enabled 1 +set aim_accel_turnrate_lerp 1200 +set aim_input_graph_enabled 1
-                   +set aim_input_graph_index 3 +set aim_scale_view_axis 1 +set aim_turnrate_yaw 260 +set aim_turnrate_pitch 90
-                   +set aim_turnrate_yaw_ads 90 +set aim_turnrate_pitch_ads 55 +set aim_autoaim_enabled 1
-                   +set aim_lockon_enabled 1 +set aim_slowdown_enabled 1)
-        fi
+      fi
+      if { [ "${waw_has_gpad:-1}" = 1 ] || [ "${m_mod:-none}" = iwpad ]; } && [ "${CONSOLE_AIM:-1}" != 0 ]; then
+        s_argv+=(+set aim_accel_turnrate_enabled 1 +set aim_accel_turnrate_lerp 1200 +set aim_input_graph_enabled 1
+                 +set aim_input_graph_index 3 +set aim_scale_view_axis 1 +set aim_turnrate_yaw 260 +set aim_turnrate_pitch 90
+                 +set aim_turnrate_yaw_ads 90 +set aim_turnrate_pitch_ads 55 +set aim_autoaim_enabled 1
+                 +set aim_lockon_enabled 1 +set aim_slowdown_enabled 1)
       fi ;;
     *:BlackOps.exe|*:BlackOpsMP.exe)
       s_argv+=(+set gpad_enabled 1 +set gpad_stick_deadzone_min "${STICK_DEADZONE:-0.08}")
@@ -397,7 +398,8 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
   # afterwards the player's choice stays. The multiplayer (CoDWaWmp.exe) has
   # the same default and the same layouts (main/iw_00.iwd) and keeps its
   # bindings in the same profile's config_mp.cfg
-  if { [ "$s_id" = waw ] || [ "$s_exe" = CoDWaW.exe ] || [ "$s_exe" = CoDWaWmp.exe ]; } && [ "${waw_has_gpad:-1}" = 1 ]; then
+  if { [ "$s_id" = waw ] || [ "$s_exe" = CoDWaW.exe ] || [ "$s_exe" = CoDWaWmp.exe ]; } &&
+     [ "${waw_has_gpad:-1}" = 1 ] && [ "${m_mod:-none}" != iwpad ]; then
     local profile
     profile=$(steam_waw_profile)
     # Button and stick bindings are independent. Repair only a missing

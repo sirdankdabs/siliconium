@@ -1,6 +1,42 @@
 import CoreGraphics
 import Foundation
 
+// Inspect ownership and geometry only. A minimized game or a window on a
+// different Space must also prevent automatic recovery.
+enum MW4StartupWindow {
+    static func status(_ windows: [[String: Any]], pid: pid_t) -> String? {
+        guard !windows.isEmpty else { return nil }
+        // Match the launcher's main-window threshold even if Wine never
+        // writes a Metal banner. Ignore menu bars and the small splash.
+        if windows.contains(where: { window in
+            guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  window[kCGWindowIsOnscreen as String] as? Bool == true,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let size = CGRect(dictionaryRepresentation: bounds)?.size else { return false }
+            return size.width >= 1000 && size.height >= 600
+        }) { return "game" }
+        var splash: CGWindowID?
+        var hasWindow = false
+        for window in windows {
+            guard let owner = window[kCGWindowOwnerPID as String] as? pid_t else { return nil }
+            guard owner == pid else { continue }
+            hasWindow = true
+            guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let size = CGRect(dictionaryRepresentation: bounds)?.size else { return nil }
+            let visible = window[kCGWindowIsOnscreen as String] as? Bool == true
+            // Wine also creates a hidden helper and menu bars on each display.
+            // Keep unknown and minimized windows protected, including other Spaces.
+            if !visible && (size == CGSize(width: 500, height: 500) ||
+                (size.width >= 800 && (size.height == 30 || size.height == 33))) { continue }
+            guard visible, size == CGSize(width: 854, height: 480), splash == nil,
+                  let id = window[kCGWindowNumber as String] as? CGWindowID else { return nil }
+            splash = id
+        }
+        if let splash { return "splash-\(splash)" }
+        return hasWindow ? nil : "none"
+    }
+}
+
 // Top-left at 1080p. A narrow strip covers the three 22 x 22 interiors and a small margin.
 enum Tiles {
     static let crop = CGRect(x: 659, y: 622, width: 32, height: 128)
@@ -14,6 +50,7 @@ enum Tiles {
         var hits = 0
         for (index, row) in rows.enumerated() {
             var colorful = 0, dark = 0, edges = 0, red = 0, green = 0, blue = 0
+            var speckles = 0
             for y in (row - 11)..<(row + 11) {
                 let line = bytes + y * stride
                 for x in 5..<27 {
@@ -25,12 +62,23 @@ enum Tiles {
                     if r > max(g, b) + 35 { red += 1 }
                     if g > max(b, r) + 35 { green += 1 }
                     if b > max(r, g) + 35 { blue += 1 }
-                    if x > 5 && abs(b - Int(p[-4])) + abs(g - Int(p[-3])) + abs(r - Int(p[-2])) > 115 {
-                        edges += 1
+                    if x > 5 {
+                        let horizontal = abs(b - Int(p[-4])) + abs(g - Int(p[-3])) + abs(r - Int(p[-2]))
+                        if horizontal > 115 { edges += 1 }
+                        if horizontal > 60 && y > row - 11 {
+                            let above = p - stride
+                            let vertical = abs(b - Int(above[0])) + abs(g - Int(above[1])) + abs(r - Int(above[2]))
+                            if vertical > 60 { speckles += 1 }
+                        }
                     }
                 }
             }
-            if colorful > 110, dark > 25, edges > 100, min(red, green, blue) >= 10 {
+            // A scaled capture can soften sharp edges. For those tiles require
+            // contrast in both axes and stronger evidence of all three colors.
+            let leastColor = min(red, green, blue)
+            let sharp = edges > 100 && dark > 25 && leastColor >= 10
+            let filtered = speckles >= 90 && dark >= 80 && leastColor >= 20
+            if colorful > 110, sharp || filtered {
                 hits |= 1 << index
             }
         }

@@ -206,9 +206,33 @@ static id (*fg_next_layer_drawable)(id, SEL);
 - (CAMetalLayer *)layer { return _layer; }
 - (NSUInteger)drawableID { return _drawableID; }
 - (CFTimeInterval)presentedTime { return _presentedTime; }
-- (void)present {}
-- (void)presentAtTime:(CFTimeInterval)t { (void)t; }
-- (void)presentAfterMinimumDuration:(CFTimeInterval)d { (void)d; }
+- (void)present { overlay_present_proxy_drawable(self, 0.0, 0); }
+- (void)presentAfterMinimumDuration:(CFTimeInterval)d { overlay_present_proxy_drawable(self, d, 1); }
+- (void)presentAtTime:(CFTimeInterval)t { overlay_present_proxy_drawable(self, t, 2); }
+- (void)presentWithOptions:(id)options
+{
+	(void)options;
+	overlay_present_proxy_drawable(self, 0.0, 0);
+}
+- (void)waitOnCommandQueue:(id)queue { (void)queue; }
+- (void)signalOnCommandQueue:(id)queue
+{
+	if (queue != nil && signalled_drawable != self)
+		mtl4_record_signal(queue, self);
+}
+- (id)sharedEvent { return nil; }
+- (void)setSharedEvent:(id)event { (void)event; }
+- (CFTimeInterval)minimumPresentationDuration { return 0.0; }
+- (void)setMinimumPresentationDuration:(CFTimeInterval)d { (void)d; }
+- (CFTimeInterval)presentDeadline { return 0.0; }
+- (void)setPresentDeadline:(CFTimeInterval)d { (void)d; }
+- (CFTimeInterval)targetPresentationTimestamp { return 0.0; }
+- (void)setTargetPresentationTimestamp:(CFTimeInterval)t { (void)t; }
+- (void)addPresentScheduledHandler:(MTLDrawablePresentedHandler)block
+{
+	if (block != nil)
+		block(self);
+}
 - (void)addPresentedHandler:(MTLDrawablePresentedHandler)block
 {
 	if (block != nil)

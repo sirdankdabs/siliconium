@@ -46,6 +46,17 @@
  *   5. MW 1.67 only. Preserve guest RFLAGS.TF across context switches and
  *      deliver single-step exceptions from the translator to Wine.
  *
+ *   6. Verified Verdansk 1.44 (wz144) only (disable with MW19_CA_HAVOK_GUARD=0
+ *      or MW19_CA_MEMPAGED_GUARD=0):
+ *      (a) Recover cleanly from Havok hknpSimdTreeBroadPhase raycasts that
+ *          dereference an unloaded mp_don4_cg_* transient hknpShape* or
+ *          corrupted vtable during Warzone CLOSEST collision streaming,
+ *          treating the stale leaf as a ray miss.
+ *      (b) Re-commit decommitted (PROT_NONE, max RWX) high-address Mem_Paged
+ *          regions when DB_Thread/Stream_Thread writes transient fastfiles
+ *          (mp_don4_*_tr.ff) across a concurrent pre-match/infil decommit race.
+ *      Zero ModernWarfare.exe code pages are modified.
+ *
  * Build:
  *   clang -arch arm64 -mmacosx-version-min=15.0 -shared -O2 -Wall -Wextra -Werror \
  *     -Wl,-install_name,@rpath/libmw19-crossarch-arm64.dylib \
@@ -137,6 +148,10 @@ static atomic_uint g_hint_nop_hits = 0;
 static atomic_uint g_div_zero_hits = 0;
 static atomic_uint g_diag_hits = 0;
 static atomic_uint g_shadow_pe_hits = 0;
+static int g_wz144_havok_guard = 0;
+static atomic_uint g_havok_guard_hits = 0;
+static int g_wz144_mempaged_guard = 0;
+static atomic_uint g_mempaged_guard_hits = 0;
 
 static int safe_read(uint64_t addr, void *dst, size_t sz);
 static int read_pe_export_name_and_size(uint64_t base, char *out_name, size_t out_sz, uint32_t *out_img_sz);
@@ -979,6 +994,77 @@ static int my_framework_init(uint32_t mach_thread, void *params)
     return rc;
 }
 
+/* Verified Verdansk 1.44 (wz144) Havok hknpSimdTreeBroadPhase raycast leaf guard.
+ * When mp_don4_cg_* transient collision tiles unload while a bot/AI raycast
+ * traverses a cached leaf, hknpShape* (r14) or its vtable (rax) can point to
+ * unmapped/reused Mem_Paged memory at:
+ *   +0x69ea35e: 49 8b 06                 mov  rax, qword ptr [r14]
+ *   +0x69ea361: 48 8d 4c 24 50           lea  rcx, [rsp + 0x50]
+ *   ...
+ *   +0x69ea37a: ff 90 b8 00 00 00        call qword ptr [rax + 0xb8]
+ *   +0x69ea380: 48 8b 05 49 4f 37 15     mov  rax, qword ptr [rip + 0x15374f49]
+ * Advancing RIP to +0x69ea380 (or popping the return address if the indirect
+ * call already jumped to a bogus vtable target) treats the unloaded shape as
+ * a clean raycast miss; +0x69ea380 immediately reloads rax and reads the
+ * collector state from rsi without depending on call scratch registers. */
+static int try_guard_wz144_havok_shape(uint32_t kind, uint8_t *x86_ctx)
+{
+    static const uint8_t sig_vptr[8] = {
+        0x49, 0x8B, 0x06,
+        0x48, 0x8D, 0x4C, 0x24, 0x50
+    };
+    static const uint8_t sig_call[13] = {
+        0xFF, 0x90, 0xB8, 0x00, 0x00, 0x00,
+        0x48, 0x8B, 0x05, 0x49, 0x4F, 0x37, 0x15
+    };
+
+    uint64_t rip = 0, rsp = 0;
+    memcpy(&rip, x86_ctx + 0x98, 8);
+    memcpy(&rsp, x86_ctx + 0x50, 8);
+
+    if (kind == 1 && rip >= 0x10000ULL && rip < 0x7fffffffffffULL - 0x30ULL) {
+        uint8_t b13[13];
+        if (safe_read(rip, b13, sizeof(b13))) {
+            /* Case A: fault loading vtable pointer from unloaded hknpShape* [r14] */
+            if (memcmp(b13, sig_vptr, sizeof(sig_vptr)) == 0) {
+                uint8_t tail[13];
+                if (safe_read(rip + 0x1cULL, tail, sizeof(tail)) &&
+                    memcmp(tail, sig_call, sizeof(sig_call)) == 0) {
+                    uint64_t next_rip = rip + 0x22ULL;
+                    memcpy(x86_ctx + 0x98, &next_rip, 8);
+                    return 1;
+                }
+            }
+            /* Case B: fault dereferencing [rax + 0xb8] through stale vtable pointer */
+            if (memcmp(b13, sig_call, sizeof(sig_call)) == 0) {
+                uint64_t next_rip = rip + 0x06ULL;
+                memcpy(x86_ctx + 0x98, &next_rip, 8);
+                return 1;
+            }
+        }
+    }
+
+    /* Case C: indirect call [rax + 0xb8] jumped to an invalid/garbage target;
+     * top of stack still holds return address (+0x69ea380). */
+    if ((kind == 1 || kind == 2 || kind == 6) &&
+        rsp >= 0x10000ULL && rsp < 0x7fffffffffffULL - 8ULL) {
+        uint64_t ret_addr = 0;
+        if (safe_read(rsp, &ret_addr, sizeof(ret_addr)) &&
+            ret_addr >= 0x10006ULL && ret_addr < 0x7fffffffffffULL - 0x10ULL) {
+            uint8_t call_bytes[13];
+            if (safe_read(ret_addr - 6ULL, call_bytes, sizeof(call_bytes)) &&
+                memcmp(call_bytes, sig_call, sizeof(sig_call)) == 0) {
+                rsp += 8ULL;
+                memcpy(x86_ctx + 0x50, &rsp, 8);
+                memcpy(x86_ctx + 0x98, &ret_addr, 8);
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
 static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_info)
 {
     uint32_t pre_kind = exc_info ? *(const uint32_t *)exc_info : 0;
@@ -1013,9 +1099,10 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
         return action;
     }
 
-    /* CrossArchExceptionInfo.kind: 2 = SIGILL, 3 = SIGFPE, 6 = SIGTRAP (BRK from JIT) */
+    /* CrossArchExceptionInfo.kind: 1 = SIGSEGV, 2 = SIGILL, 3 = SIGFPE, 6 = SIGTRAP (BRK from JIT) */
     uint32_t kind = *(const uint32_t *)exc_info;
-    if (kind != 2 && kind != 3 && kind != 6) {
+    if (kind != 2 && kind != 3 && kind != 6 &&
+        !((g_wz144_havok_guard || g_wz144_mempaged_guard) && kind == 1)) {
         return action;
     }
     if (g_ss_ready && kind == 6) {
@@ -1027,9 +1114,107 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
         }
     }
 
+    /* Pre-filter SIGSEGV (kind == 1) directly from exc_info/ARM64 thread state
+     * so we never invoke convert_to_x86_context on normal startup/Arxan/guard
+     * page faults. In CrossArch JIT, ss[0]=RAX, ss[4]=RSP, ss[14]=R14. */
+    if (kind == 1) {
+        uint64_t *ss = *(uint64_t * const *)((const uint8_t *)exc_info + 0x18);
+        if (!ss) {
+            return action;
+        }
+        /* Verified wz144 Mem_Paged write guard: when DB_Thread/Stream_Thread writes
+         * to a high-address (>=256 GB) Mem_Paged transient region that was concurrently
+         * decommitted (PROT_NONE, max RWX, >=64 KB, >2 MB from thread RSP), re-enable
+         * PROT_READ|PROT_WRITE and retry the faulting write cleanly without touching
+         * Wine's reserved region or any live allocation. */
+        if (g_wz144_mempaged_guard && pre_acc == 2 &&
+            pre_far >= 0x4000000000ULL && pre_far < 0x100000000000ULL) {
+            uint64_t rsp_cur = ss[4];
+            uint64_t dist = (pre_far >= rsp_cur) ? (pre_far - rsp_cur) : (rsp_cur - pre_far);
+            if (dist > 0x200000ULL) {
+                mach_vm_address_t raddr = pre_far;
+                mach_vm_size_t rsz = 0;
+                vm_region_basic_info_data_64_t rinfo;
+                mach_msg_type_number_t rcnt = VM_REGION_BASIC_INFO_COUNT_64;
+                mach_port_t robj = MACH_PORT_NULL;
+                kern_return_t rkr = mach_vm_region(mach_task_self(), &raddr, &rsz,
+                                                   VM_REGION_BASIC_INFO_64,
+                                                   (vm_region_info_t)&rinfo, &rcnt, &robj);
+                if (rkr == KERN_SUCCESS &&
+                    raddr <= pre_far && pre_far < raddr + rsz &&
+                    rsz >= 0x10000ULL &&
+                    rinfo.protection == VM_PROT_NONE &&
+                    rinfo.max_protection == (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) {
+                    uint64_t cstart = raddr;
+                    uint64_t clen = rsz;
+                    if (clen > 0x1000000ULL) {
+                        cstart = pre_far & ~0xFFFFULL;
+                        if (cstart < raddr) cstart = raddr;
+                        uint64_t avail = (raddr + rsz) - cstart;
+                        clen = (avail > 0x400000ULL) ? 0x400000ULL : avail;
+                    }
+                    if (clen >= 0x4000ULL &&
+                        mprotect((void *)(uintptr_t)cstart, (size_t)clen, PROT_READ | PROT_WRITE) == 0) {
+                        if (atomic_fetch_add(&g_mempaged_guard_hits, 1) < 8) {
+                            char buf[160];
+                            int n = 0;
+                            const char *p1 = "[mw19-ca] recommitted wz144 Mem_Paged region 0x";
+                            while (*p1) buf[n++] = *p1++;
+                            log_hex64(buf + n, cstart); n += 16;
+                            const char *p2 = " len=0x";
+                            while (*p2) buf[n++] = *p2++;
+                            log_hex64(buf + n, clen); n += 16;
+                            buf[n++] = '\n';
+                            (void)write(STDERR_FILENO, buf, (size_t)n);
+                        }
+                        return 4;
+                    }
+                }
+            }
+            return action;
+        }
+        if (!g_wz144_havok_guard || (pre_acc != 1 && pre_acc != 4)) {
+            return action;
+        }
+        int maybe_havok = 0;
+        if (pre_acc == 1 && (pre_far == ss[14] || pre_far == ss[0] + 0xb8ULL)) {
+            maybe_havok = 1;
+        } else if (ss[4] >= 0x10000ULL && ss[4] < 0x7fffffffffffULL - 8ULL) {
+            uint64_t ret_addr = 0;
+            static const uint8_t sig_call[13] = {
+                0xFF, 0x90, 0xB8, 0x00, 0x00, 0x00,
+                0x48, 0x8B, 0x05, 0x49, 0x4F, 0x37, 0x15
+            };
+            if (safe_read(ss[4], &ret_addr, sizeof(ret_addr)) &&
+                ret_addr >= 0x10006ULL && ret_addr < 0x7fffffffffffULL - 0x10ULL) {
+                uint8_t cb[13];
+                if (safe_read(ret_addr - 6ULL, cb, sizeof(cb)) &&
+                    memcmp(cb, sig_call, sizeof(sig_call)) == 0) {
+                    maybe_havok = 1;
+                }
+            }
+        }
+        if (!maybe_havok) {
+            return action;
+        }
+    }
+
     uint8_t x86_ctx[0x480] __attribute__((aligned(16)));
     memset(x86_ctx, 0, sizeof(x86_ctx));
     g_orig_convert_to_x86(mach_thread, ca_ctx, exc_info, x86_ctx);
+
+    if (g_wz144_havok_guard && (kind == 1 || kind == 2 || kind == 6) &&
+        try_guard_wz144_havok_shape(kind, x86_ctx)) {
+        g_orig_convert_to_arm(mach_thread, ca_ctx, x86_ctx, exc_info);
+        if (atomic_fetch_add(&g_havok_guard_hits, 1) < 4) {
+            static const char msg[] = "[mw19-ca] guarded wz144 Havok unloaded-shape raycast cleanly\n";
+            (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        }
+        return 4;
+    }
+    if (kind == 1) {
+        return action;
+    }
 
     /* X86ExceptionCtx offsets verified against libcrossarchitecture.so:
      *   +0x00: exception_type, +0x18: RAX, +0x20: RBX, +0x28: RCX,
@@ -1903,6 +2088,10 @@ static void mw19_ca_init(void)
      * A process-wide environment override must never enable this on IW8-Mod. */
     const char *sse = getenv("MW19_CA_SINGLE_STEP");
     g_ss_enabled = abi && !strcmp(abi, "mw167") && !(sse && sse[0] == '0');
+    const char *hkg = getenv("MW19_CA_HAVOK_GUARD");
+    g_wz144_havok_guard = abi && !strcmp(abi, "wz144") && !(hkg && hkg[0] == '0');
+    const char *mpg = getenv("MW19_CA_MEMPAGED_GUARD");
+    g_wz144_mempaged_guard = abi && !strcmp(abi, "wz144") && !(mpg && mpg[0] == '0');
     const char *fsp = getenv("MW19_CA_FS_PROMOTE");
     if (fsp && fsp[0] == '0') g_fs_promote_enabled = 0;
     const char *spa = getenv("MW19_CA_SP_ALIGN");

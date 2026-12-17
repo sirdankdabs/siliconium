@@ -11,6 +11,16 @@
 - Window-only screenshots (`screencapture -l <windowid>`), never the full screen.
 - Launching from a terminal makes macOS ask the terminal for the microphone; that prompt steals focus (~61 FPS cap).
 
+## Modern Warfare 4 (2026) campaign
+
+Run `bash tests/mw4-shaders.sh`, `bash tests/mw4-display.sh`, `bash tests/mw4-startup.sh`, `bash tests/mw4-reflections.sh`, `bash tests/mw4-dialogue.sh` and `bash tests/mw4-msync.sh`. For a live pass, use a disposable profile with separate copies of the game and saves. Keep the player's original checkpoints and bindings intact.
+
+1. Launch **Automatic** on an M1 Pro from a 2560 × 1440 HiDPI desktop with Smart display mode enabled. Verify 1920 × 1080 at 1× and confirm the output size in the Metal HUD. Record the MetalFX input separately. Repeat with a saved windowed mode, a custom resolution and **Keep desktop resolution**. Check the desktop size, scale and refresh rate after exit and Stop.
+2. Time launch to process start, first Metal frame and playable campaign separately. Check cold and warm launches. A slow launch, a visible game window, Stop and normal exit must never trigger a relaunch.
+3. Change Shader Quality and Shading Quality in the copy. Relaunch with the preset off and compare the profile before the game writes to it. Both values should return to Low. Check custom graphics, audio and controls for unintended changes.
+4. Resume **MAYHEM** in the supermarket. Inspect Dunn's face, eyes and hat, the soldier at the checkout and the shelf textures. Test the default dialogue keys 3, 4 and 5 with labels off, access denied and access granted. Check label placement at 1080p and 1440p, then switch focus and leave the dialogue. Check Sprint, Mount and equipment icons separately.
+5. Repeat the **stadium firefight** from the same checkpoint. Record the camera position, combat state, frame generation, average FPS, 1% low, p99 frame time and hitches over 100 ms. Check for missing frame intervals and separate loads, pauses and deaths from gameplay. Keep the supermarket and stadium results separate.
+
 ## IW4X Zombies
 
 Run `/usr/bin/python3 -IB tests/iw4x-zombies.py` on macOS. Set `KIT=/Applications/Siliconium.app/Contents/Resources/kit` to test the installed helpers. The tests simulate a first download during play, a partial transfer, a new revision, deletion and reinstallation, and an upstream fix. They also check that the watcher exits with the launch script.

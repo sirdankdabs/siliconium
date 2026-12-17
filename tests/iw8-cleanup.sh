@@ -62,18 +62,39 @@ echo 'PASS MW4 restore order and four-byte marker guard'
 # Stop the fixture script immediately after its first-run setup block.
 awk '/^\[ -d "\$WINEPREFIX\/drive_c"/ {found=1; exit} {print} END {if (!found) exit 1}' \
   "$app/launch.sh" > "$app/bootstrap.sh"
-cat > "$app/tools/iw8mod.sh" <<'STUB'
-sil_iw8_use() { iw8_gptk4_prefix="$home/prefix-iw8-144"; }
-sil_iw8_use_gptk4() { return 1; }
-sil_iw8_use_fex() { return 1; }
+iw8="$tmp/Warzone #1"
+bots="$iw8/.iw8-mod/custom_scripts/Bots.gsc"
+bot_ui="$iw8/.iw8-mod/assets/lua_addon/ui/LUIRoot.lua"
+mkdir -p "$iw8" "$app/payload" "$home/engine/lib/wine/x86_64-unix" "$home/prefix-iw8"
+cp "$kit/tools/"{iw8mod.sh,iw8-profile.sh,iw8-defaults.py} "$app/tools/"
+cp -R "$kit/payload/iw8mod" "$app/payload/"
+touch "$home/prefix-iw8/system.reg" "$iw8/ModernWarfare.exe"
+printf 'Active|Version\n1|1.44.0\n' > "$iw8/.build.info"
+cat > "$tmp/iw" <<IW
+IW8MOD_DIR=$iw8
+IW8MOD_ENGINE=legacy
+IW8MOD_D3DMETAL=0
+ IW8MOD_D3DM_MTL4 =1
+IW8MOD_METALFX=1
+IW8MOD_FEX=1
+IW
+cp "$tmp/iw" "$home/settings.conf"
+cat > "$home/engine/lib/wine/x86_64-unix/wine" <<'STUB'
+#!/bin/bash
+test -s "$IW8MOD_DIR/version.dll" || exit 1
+test -s "$IW8MOD_DIR/.iw8-mod/custom_scripts/Bots.gsc" || exit 1
+test -s "$IW8MOD_DIR/.iw8-mod/assets/lua_addon/ui/LUIRoot.lua" || exit 1
+echo "$WINEPREFIX|$*" >> "$SIL_HOME/boots"
 STUB
-mkdir -p "$home/engine/lib/wine/x86_64-unix" "$home/prefix-iw8"
-touch "$home/prefix-iw8/system.reg"
-printf '#!/bin/bash\necho "$WINEPREFIX|$*" >> "$SIL_HOME/boots"\n' > "$home/engine/lib/wine/x86_64-unix/wine"
 chmod +x "$home/engine/lib/wine/x86_64-unix/wine"
 run_fixture bootstrap iw8mod warzone
 test "$(cat "$home/boots")" = "$home/prefix-iw8-144|wineboot --init"
-echo 'PASS 1.44 legacy setup uses its selected prefix before wineboot'
+test ! -L "$bots"
+test ! -L "$bot_ui"
+cmp "$kit/payload/iw8mod/Bots.gsc" "$bots"
+cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
+cmp "$kit/payload/iw8mod/version.dll" "$iw8/version.dll"
+echo 'PASS 1.44 legacy setup installs version.dll, Bots.gsc and Bot Manager addon before wineboot'
 
 for g in mw19 iw8; do
   mkdir -p "$home/prefix-$g-crossarch/drive_c" "$cache/$g-crossarch-engine/bin" "$cache/$g-crossarch"
@@ -83,7 +104,7 @@ done
 prefixes_144=(prefix-iw8-144 prefix-iw8-crossarch-144 prefix-iw8-fex-144 prefix-iw8-fex-144.linuxhost-home)
 for pfx in "${prefixes_144[@]}"; do
   mkdir -p "$home/$pfx/drive_c"
-  ln -s "$game" "$home/$pfx/drive_c/iw8mod"
+  ln -s "$iw8" "$home/$pfx/drive_c/iw8mod"
 done
 check_iw8_stops() {
   # Rosetta uses the shared server and both ARM64 prefixes use the same
@@ -99,6 +120,9 @@ check_iw8_stops() {
 : > "$home/stops"
 : > "$home/term-patterns"
 run_fixture launch stop
+cmp "$kit/payload/iw8mod/version.dll" "$iw8/version.dll"
+cmp "$kit/payload/iw8mod/Bots.gsc" "$bots"
+cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
 printf 'restore\nrestore-gamma\n' | cmp - "$home/display"
 grep -Fxq "$cache/mw19-crossarch-engine/bin/wineserver|$home/prefix-mw19-crossarch|-k" "$home/stops"
 check_iw8_stops
@@ -124,13 +148,6 @@ OWN_MW19_DIR=/path/keep #1
 OWN_MW4_DIR=/path/keep #2
 BO7_ENGINE=keep
 KEEP
-cat > "$tmp/iw" <<'IW'
-IW8MOD_DIR=/iw8
-IW8MOD_ENGINE=auto
- IW8MOD_D3DM_MTL4 =1
-IW8MOD_METALFX=1
-IW8MOD_FEX=1
-IW
 cat "$tmp/keep" "$tmp/iw" > "$home/settings.conf"
 printf 'MW19_ENGINE=rosetta\nMW19_D3DM_MTL4=1\nMW19_METALFX=1\nMW19_HOT_NOP=0\nSTEAM_MW19_DISPLAY_MODE=1\n' >> "$home/settings.conf"
 : > "$home/stops"
@@ -149,6 +166,9 @@ test -d "$metal/io.siliconium.iw8mod.144.crossarch.mtl1"
 test -f "$home/logs/iw8mod.log"
 : > "$home/stops"
 run_fixture uninstall iw8mod
+cmp "$kit/payload/iw8mod/Bots.gsc" "$bots"
+cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
+cmp "$kit/payload/iw8mod/version.dll" "$iw8/version.dll"
 cmp "$tmp/keep" "$home/settings.conf"
 test "$(wc -l < "$home/stops")" -eq 4
 check_iw8_stops
@@ -169,7 +189,9 @@ mkdir -p "$cache/iw8-crossarch-engine/bin"
 cp "$home/engine/bin/wineserver" "$cache/iw8-crossarch-engine/bin/"
 : > "$home/stops"
 : > "$home/boots"
+cp "$tmp/iw" "$home/settings.conf"
 if run_fixture bootstrap iw8mod play 2>"$tmp/legacy-error"; then exit 1; fi
+grep -Fq 'linked Wine prefix' "$tmp/legacy-error"
 test ! -s "$home/boots"
 run_fixture launch stop
 run_fixture uninstall iw8mod

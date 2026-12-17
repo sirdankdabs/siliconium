@@ -193,8 +193,10 @@ static set_pipeline_state_fn next_set_pipeline_state;
 static end_encoding_fn next_end_encoding;
 static new_mtl4_queue_fn next_new_mtl4_queue;
 static signal_drawable_fn next_signal_drawable;
+static signal_drawable_fn next_wait_for_drawable;
 static drawable_present_fn next_drawable_present;
 static drawable_present_after_fn next_drawable_present_after;
+static drawable_present_after_fn next_drawable_present_at;
 
 // The Metal 3 queue and event used to order an overlay after a Metal 4
 // frame.
@@ -282,6 +284,9 @@ static int stage_claimed(Class seen, Class *held, const char *stage)
 	*held = seen;
 	return 1;
 }
+
+static void mtl4_record_signal(id queue, id drawable);
+static void overlay_present_proxy_drawable(id drawable, CFTimeInterval arg, int kind);
 
 // Frame generation (NOTPROTON_FRAMEGEN=1), one translation unit with the shim
 #include "framegen.m"
@@ -583,17 +588,15 @@ static void hook_end_encoding(id self, SEL selector)
 	encoder_clear(self);
 	next_end_encoding(self, selector);
 }
-static void hook_signal_drawable(id self, SEL selector, id drawable)
+static void mtl4_record_signal(id queue, id drawable)
 {
-	next_signal_drawable(self, selector, drawable);
-
 	signalled_drawable = nil;
 
 	// Without the overlay the bridge has no reader, unless framegen wants the frame
-	if ((overlay_text_end == NULL && !framegen_enabled) || drawable == nil)
+	if ((overlay_text_end == NULL && !framegen_enabled) || queue == nil || drawable == nil)
 		return;
 
-	id device = object_device(self);
+	id device = object_device(queue);
 	if (device == nil)
 		return;
 
@@ -610,14 +613,31 @@ static void hook_signal_drawable(id self, SEL selector, id drawable)
 		return;
 
 	signalled_value = ++frame_ready_value;
-	queue_signal_event(self, frame_ready, signalled_value);
+	queue_signal_event(queue, frame_ready, signalled_value);
 	signalled_drawable = drawable;
-	ensure_drawable_hooks(drawable);
+	if (!fg_is_proxy(drawable))
+		ensure_drawable_hooks(drawable);
+}
+
+static void hook_wait_for_drawable(id self, SEL selector, id drawable)
+{
+	// Offscreen proxy drawables are never owned by CoreAnimation's display queue.
+	if (fg_is_proxy(drawable))
+		return;
+	next_wait_for_drawable(self, selector, drawable);
+}
+
+static void hook_signal_drawable(id self, SEL selector, id drawable)
+{
+	if (!fg_is_proxy(drawable))
+		next_signal_drawable(self, selector, drawable);
+
+	mtl4_record_signal(self, drawable);
 }
 
 // presentDrawable: is the selector the overlay swizzles, so this
 // is where the dark magic happens.
-static int present_composited(id drawable, CFTimeInterval duration, int timed)
+static int present_composited(id drawable, CFTimeInterval arg, int kind)
 {
 	if (drawable == nil || drawable != signalled_drawable || sync_queue == nil ||
 	    frame_ready == nil)
@@ -631,8 +651,10 @@ static int present_composited(id drawable, CFTimeInterval duration, int timed)
 
 	[buffer encodeWaitForEvent:frame_ready value:signalled_value];
 
-	if (timed)
-		[buffer presentDrawable:(id<CAMetalDrawable>)drawable afterMinimumDuration:duration];
+	if (kind == 1)
+		[buffer presentDrawable:(id<CAMetalDrawable>)drawable afterMinimumDuration:arg];
+	else if (kind == 2)
+		[buffer presentDrawable:(id<CAMetalDrawable>)drawable atTime:arg];
 	else
 		[buffer presentDrawable:(id<CAMetalDrawable>)drawable];
 
@@ -645,6 +667,29 @@ static int present_composited(id drawable, CFTimeInterval duration, int timed)
 	}
 
 	return 1;
+}
+
+static void overlay_present_proxy_drawable(id drawable, CFTimeInterval arg, int kind)
+{
+	if (present_composited(drawable, arg, kind))
+		return;
+
+	// If a Metal 4 path presented a proxy without signalDrawable:, still route
+	// through a Metal 3 command buffer so framegen either diverts or blits it to
+	// a real CAMetalDrawable.
+	id<MTLCommandQueue> q = sync_queue != nil ? sync_queue : fg_queue;
+	if (q == nil)
+		return;
+	id<MTLCommandBuffer> buffer = [q commandBuffer];
+	if (buffer == nil)
+		return;
+	if (kind == 1)
+		[buffer presentDrawable:(id<CAMetalDrawable>)drawable afterMinimumDuration:arg];
+	else if (kind == 2)
+		[buffer presentDrawable:(id<CAMetalDrawable>)drawable atTime:arg];
+	else
+		[buffer presentDrawable:(id<CAMetalDrawable>)drawable];
+	[buffer commit];
 }
 
 static void hook_drawable_present(id self, SEL selector)
@@ -665,6 +710,19 @@ static void hook_drawable_present_after(id self, SEL selector, CFTimeInterval du
 		return;
 
 	next_drawable_present_after(self, selector, duration);
+}
+
+static void hook_drawable_present_at(id self, SEL selector, CFTimeInterval time)
+{
+	if (present_composited(self, time, 2))
+		return;
+	double dur = time - fg_now();
+	if (dur < 0.0 || dur > 0.25)
+		dur = 0.0;
+	if (framegen_divert_plain_present(self, dur))
+		return;
+
+	next_drawable_present_at(self, selector, time);
 }
 
 static id hook_new_mtl4_queue(id self, SEL selector)
@@ -729,6 +787,8 @@ static void ensure_drawable_hooks(id drawable)
 	                       (IMP *)&next_drawable_present);
 	hooked += interpose(drawable_class, "presentAfterMinimumDuration:",
 	                    (IMP)hook_drawable_present_after, (IMP *)&next_drawable_present_after);
+	hooked += interpose(drawable_class, "presentAtTime:",
+	                    (IMP)hook_drawable_present_at, (IMP *)&next_drawable_present_at);
 
 	shim_log("overlay_shim ensure_drawable_hooks: %s hooks=%d\n",
 	        class_getName(drawable_class), hooked);
@@ -741,6 +801,8 @@ static void ensure_mtl4_queue_hooks(id queue)
 
 	int hooked = interpose(mtl4_queue_class, "signalDrawable:", (IMP)hook_signal_drawable,
 	                       (IMP *)&next_signal_drawable);
+	hooked += interpose(mtl4_queue_class, "waitForDrawable:", (IMP)hook_wait_for_drawable,
+	                    (IMP *)&next_wait_for_drawable);
 
 	shim_log("overlay_shim ensure_mtl4_queue_hooks: %s hooks=%d\n",
 	        class_getName(mtl4_queue_class), hooked);
@@ -1034,7 +1096,8 @@ static id hook_next_drawable(id layer, SEL selector)
 
 	if (framegen_enabled) {
 		// Framegen needs the drawable present hooks on every path, not only Metal 4
-		ensure_drawable_hooks(drawable);
+		if (!fg_is_proxy(drawable))
+			ensure_drawable_hooks(drawable);
 		framegen_note_drawable(layer, drawable);
 	}
 

@@ -76,26 +76,50 @@ struct CatalogTests {
         precondition(!IW8Folder.isVerdansk(in: child) && IW8Folder.selectedRoot(root) == nil)
         try manifest.write(to: child.appendingPathComponent(".build.info"), atomically: true, encoding: .utf8)
         precondition(IW8Folder.selectedRoot(root)?.resolvingSymlinksInPath().path == child.resolvingSymlinksInPath().path)
-        // A base game can be selected before installing the client, but cannot launch.
+        // Selection only validates the client. The launcher installs it when missing.
         let client = child.appendingPathComponent("VERSION.Dll")
-        let problem = IW8Folder(child).clientProblem
+        let bundled = root.appendingPathComponent("version.dll")
+        func installation() -> IW8Folder { IW8Folder(child, bundledClient: bundled) }
+        let problem = installation().clientProblem
         precondition(problem?.contains("IW8-Mod") == true && problem?.contains("version.dll") == true)
+        try Data().write(to: bundled)
+        precondition(installation().clientProblem == problem)
+        try Data([1]).write(to: bundled)
+        precondition(installation().clientProblem == nil && !fm.fileExists(atPath: client.path))
         try fm.createDirectory(at: client, withIntermediateDirectories: false)
-        precondition(IW8Folder(child).clientProblem == problem)
+        let conflict = installation().clientProblem
+        precondition(conflict?.contains("version.dll") == true && conflict != problem)
         try fm.removeItem(at: client)
         try Data().write(to: client)
-        precondition(IW8Folder(child).clientProblem == problem)
-        try Data([1]).write(to: client)
-        precondition(IW8Folder(child).clientProblem == nil) // No batch file required.
+        precondition(installation().clientProblem == conflict)
         try fm.removeItem(at: client)
+        try fm.createSymbolicLink(at: client, withDestinationURL: bundled)
+        precondition(installation().clientProblem == conflict)
+        try fm.removeItem(at: bundled)
+        precondition(installation().clientProblem == conflict) // Dangling link.
+        try fm.removeItem(at: client)
+        try Data([1]).write(to: client)
+        precondition(installation().clientProblem == nil) // No bundled client or batch file required.
+        let alternate = child.appendingPathComponent("version.dll")
+        if !fm.fileExists(atPath: alternate.path) { // Case-sensitive volume.
+            try Data([2]).write(to: alternate)
+            precondition(installation().clientProblem != nil)
+            try fm.removeItem(at: alternate)
+        }
+        try fm.removeItem(at: client)
+        try Data([1]).write(to: bundled)
         for version in ["1.64", "1.67"] {
             try (header + "retail|1||" + version).write(to: child.appendingPathComponent(".build.info"),
                                                         atomically: true, encoding: .utf8)
-            precondition(IW8Folder(child).clientProblem == nil)
+            precondition(installation().clientProblem == nil)
+            try Data().write(to: client)
+            precondition(installation().clientProblem == conflict)
+            try fm.removeItem(at: client)
         }
+        try fm.removeItem(at: bundled)
         try manifest.write(to: child.appendingPathComponent(".build.info"), atomically: true, encoding: .utf8)
         try Data().write(to: child.appendingPathComponent("Randgrid.sys"))
-        let incomplete = IW8Folder(child)
+        let incomplete = installation()
         precondition(incomplete.clientProblem == problem && incomplete.hasDriver)
         precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: incomplete.hasDriver,
                                         nativeKit: false, crossArchKit: false) == .needsGPTK4)

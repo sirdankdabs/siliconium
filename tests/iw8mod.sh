@@ -47,26 +47,59 @@ rm "$info"
 mv "$tmp/build" "$info"
 sil_iw8_is_verdansk "$v144"
 
+# Exercise a damaged bundle without moving any files in the real kit.
+bundled_client="$kit/payload/iw8mod/version.dll"
+test -s "$bundled_client"
+(
+  incomplete="$tmp/incomplete kit"
+  mkdir -p "$incomplete/tools" "$incomplete/payload/iw8mod/lua_addon/ui"
+  cp "$kit/tools/iw8-defaults.py" "$incomplete/tools/"
+  cp "$kit/payload/iw8mod/Bots.gsc" "$incomplete/payload/iw8mod/"
+  cp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$incomplete/payload/iw8mod/lua_addon/ui/"
+  kit="$incomplete"
+  reject sil_iw8_use "$v144"
+  [[ "$iw8_error" == *version.dll* && ! -e "$v144/version.dll" ]]
+  # A same-size copy with a changed byte must fail the checksum.
+  cp "$bundled_client" "$kit/payload/iw8mod/version.dll"
+  printf '\0' | dd of="$kit/payload/iw8mod/version.dll" bs=1 conv=notrunc 2>/dev/null
+  reject sil_iw8_use "$v144"
+  [[ "$iw8_error" == *version.dll* && ! -e "$v144/version.dll" ]]
+)
+for attempt in install restore; do
+  sil_iw8_use "$v144"
+  cmp "$bundled_client" "$v144/version.dll"
+  [[ ! -L "$v144/version.dll" && ! "$bundled_client" -ef "$v144/version.dll" ]]
+  rm "$v144/version.dll"
+done
+echo 'PASS IW8 installs and restores a standalone version.dll and rejects missing or damaged payloads'
+
+# Only an absent client may be installed. Reject invalid entries in place,
+# including dangling links, regardless of their capitalization.
 client="$v144/Version.DLL"
-reject sil_iw8_use "$v144"
-[[ "$iw8_error" == *version.dll* ]]
 touch "$client"
 reject sil_iw8_use "$v144"
+[[ -f "$client" && ! -s "$client" ]]
 rm "$client"
 mkdir "$client"
 reject sil_iw8_use "$v144"
 rmdir "$client"
 printf fixture > "$tmp/client"
-ln -s "$tmp/client" "$client"
-reject sil_iw8_use "$v144"
-rm "$client"
+for target in "$tmp/client" "$tmp/absent"; do
+  ln -s "$target" "$client"
+  reject sil_iw8_use "$v144"
+  [[ -L "$client" && "$(readlink "$client")" = "$target" ]]
+  rm "$client"
+done
+test ! -e "$tmp/absent"
 mv "$tmp/client" "$client"
-echo 'PASS IW8 active manifest, BOM, size limit and regular 1.44 client'
+echo 'PASS IW8 active manifest, BOM, size limit and invalid client guards'
 
 # The bootstrap file alone does not make a driverless build require GPTK 4.
 touch "$v144/bootstrap.data.bin"
 printf '%s\r\n' 'start "" "ModernWarfare.exe" --test %*' > "$v144/_StartGame.bat"
 sil_iw8_use "$v144"
+test "$(find "$v144" -maxdepth 1 -iname version.dll)" = "$client"
+test "$(cat "$client")" = fixture
 check_paths -144 .144 1.44.0
 [ -z "$iw8_driver_path" ] && [ "${iw8_args[*]}" = --test ] || exit 1
 sil_iw8_use_fex
@@ -75,12 +108,112 @@ test -z "$iw8_dir"
 check_paths '' '' 1.64.5
 echo 'PASS IW8 1.44 driverless fallback and launch arguments'
 
+# Use a real script copy, independent of the kit, the prefix and the tuning
+# toggles. Recreate missing and empty files, auto-upgrade unmodified legacy
+# stock Bots.gsc copies, and preserve player edits.
+(
+  bundled="$kit/payload/iw8mod/Bots.gsc"
+  bundled_lua="$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua"
+  mod="$v144/.iw8-mod"
+  scripts="$mod/custom_scripts"
+  bots="$scripts/Bots.gsc"
+  assets="$mod/assets"
+  lua_addon="$assets/lua_addon"
+  ui_dir="$lua_addon/ui"
+  lua_file="$ui_dir/LUIRoot.lua"
+  cmp "$bundled" "$bots"
+  cmp "$bundled_lua" "$lua_file"
+  [[ ! -L "$bots" && ! "$bundled" -ef "$bots" ]]
+  [[ ! -L "$lua_file" && ! "$bundled_lua" -ef "$lua_file" ]]
+  printf keep > "$scripts/other.gsc"
+  rm "$bots" "$lua_file"
+  IW8MOD_PERF_TUNE=0 sil_iw8_use "$v144"
+  cmp "$bundled" "$bots"
+  cmp "$bundled_lua" "$lua_file"
+  rm "$bots" "$lua_file"
+  bots="$scripts/bots.gsc"
+  lua_file="$ui_dir/luiroot.lua"
+  touch "$bots" "$lua_file"
+  sil_iw8_use "$v144"
+  cmp "$bundled" "$bots"
+  cmp "$bundled_lua" "$lua_file"
+  # Verify an unmodified legacy stock Bots.gsc upgrades automatically while
+  # custom edits are preserved.
+  /usr/bin/python3 -c '
+import hashlib, pathlib, sys
+legacy = (
+"init()\r\n{\r\n    setdvarifuninitialized( \"removebot\", 0);\r\n    setdvarifuninitialized( \"addbot\", 0 );\r\n"
+"    setdvarifuninitialized( \"botdifficulty\", 0 );\r\n\r\n    level thread monitoraddbot();\r\n\r\n"
+"    level thread monitorremovebot();\r\n}\r\n\r\nmonitoraddbot()\r\n{\r\n    level endon( \"game_ended\" );\r\n"
+"    for (;;)\r\n    {\r\n        wait 1;\r\n        var_0 = getdvarint( \"addbot\", 0 );\r\n"
+"        if ( var_0 > 0 )\r\n        {\r\n            var_1 = getdvarint( \"botdifficulty\", 0 );\r\n"
+"            var_2 = \"Recruit\";\r\n            var_3 = \"^5\";\r\n            switch ( var_1 )\r\n"
+"            {\r\n                case 0:\r\n                    var_2 = \"Recruit\";\r\n"
+"                    var_3 = \"^5\";\r\n                    break;\r\n                case 1:\r\n"
+"                    var_2 = \"Regular\";\r\n                    var_3 = \"^2\";\r\n                    break;\r\n"
+"                case 2:\r\n                    var_2 = \"Hardened\";\r\n                    var_3 = \"^3\";\r\n"
+"                    break;\r\n                case 3:\r\n                    var_2 = \"Veteran\";\r\n"
+"                    var_3 = \"^1\";\r\n                    break;\r\n                default:\r\n"
+"                    var_2 = \"Recruit\";\r\n                    var_3 = \"^5\";\r\n                    break;\r\n"
+"            }\r\n            level thread scripts\\mp\\bots\\bots::spawn_bots( var_0, \"autoassign\", undefined, undefined, undefined, var_2 );\r\n"
+"            var_4 = \"bots\";\r\n            if ( var_0 == 1 )\r\n                var_4 = \"bot\";\r\n"
+"            iprintlnbold( \"^\x27added ^*\" + var_0 + \" \" + var_3 + var_2 + \" ^\x27\" + var_4 );\r\n"
+"            setdvar( \"addbot\", 0 );\r\n        }\r\n    }\r\n}\r\n\r\nmonitorremovebot()\r\n{\r\n"
+"    level endon( \"game_ended\" );\r\n   \r\n    for( ;; )\r\n    {\r\n        wait 1;\r\n       \r\n"
+"        var_0 = getdvarint( \"removebot\", 0 );\r\n       \r\n        if( var_0 > 0 )\r\n        {\r\n"
+"            var_1 = [];\r\n           \r\n            foreach( var_2 in level.players )\r\n            {\r\n"
+"                if( isdefined( var_2 ) && isbot( var_2 ) && var_2.connected )\r\n                {\r\n"
+"                    var_1[ var_1.size ] = var_2;\r\n                }\r\n            }\r\n           \r\n"
+"            var_3 = var_0;\r\n            var_4 = 0;\r\n           \r\n"
+"            for( i = var_1.size - 1; i >= 0; i-- )\r\n            {\r\n                wait 0.1;\r\n"
+"                if( var_3 <= 0 )\r\n                    break;\r\n               \r\n"
+"                if( isdefined( var_1[i] ) )\r\n                {\r\n                    var_1[i] thread bot_drop();\r\n"
+"                    var_4++;\r\n                    var_3--;\r\n                }\r\n            }\r\n           \r\n"
+"            var_5 = \"bots\";\r\n            if( var_4 == 1 )\r\n                var_5 = \"bot\";\r\n           \r\n"
+"            iprintlnbold( \"^1removed ^*\" + var_4 + \" ^1\" + var_5 );\r\n           \r\n"
+"            setdvar( \"removebot\", 0 );\r\n        }\r\n    }\r\n}\r\n\r\nbot_drop()\r\n{\r\n"
+"    level endon( \"game_ended\" );\r\n    if( !isdefined( self ) || !isbot( self ) )\r\n        return;\r\n   \r\n"
+"    kick( self.entity_number, \"EXE/PLAYERKICKED\" );\r\n    wait 1;\r\n}"
+).encode()
+assert hashlib.sha256(legacy).hexdigest() == "229c4551bfd79a31b98d39e247910ad7b40b57e7ff48c4cb0e5891c4af2a6218"
+pathlib.Path(sys.argv[1]).write_bytes(legacy)
+' "$bots"
+  sil_iw8_use "$v144"
+  cmp "$bundled" "$bots"
+  printf custom > "$bots"
+  printf custom-lua > "$lua_file"
+  sil_iw8_use "$v144"
+  test "$(cat "$bots")" = custom
+  test "$(cat "$lua_file")" = custom-lua
+  test "$(cat "$scripts/other.gsc")" = keep
+  test "$(find "$scripts" -iname 'bots.gsc' | wc -l)" -eq 1
+  test "$(find "$ui_dir" -iname 'luiroot.lua' | wc -l)" -eq 1
+  test "$(cat "$client")" = fixture
+  echo 'PASS IW8 restores/upgrades Bots.gsc and LUIRoot.lua and preserves custom edits and casing'
+
+  # Redirections must not let the helper write outside the game folder.
+  mkdir "$tmp/elsewhere"
+  for path in "$mod" "$scripts" "$bots" "$assets" "$lua_addon" "$ui_dir" "$lua_file"; do
+    mv "$path" "$tmp/original"
+    ln -s "$tmp/elsewhere" "$path"
+    reject sil_iw8_use "$v144"
+    test -L "$path"
+    test -z "$(ls -A "$tmp/elsewhere")"
+    rm "$path"
+    mv "$tmp/original" "$path"
+  done
+  test "$(cat "$bots")" = custom
+  test "$(cat "$lua_file")" = custom-lua
+  echo 'PASS IW8 refuses linked script and Lua addon directories and files'
+)
+
 touch "$v164/brynhildr.sys" "$v167/Brynhildr.sys"
 printf '\0atvi-brynhildr\0' > "$v164/bootstrap.data.bin"
 printf '\0atvi-brynhildr_steam_iw8\0' > "$v167/bootstrap.data.bin"
 for d in "$v164" "$v167"; do
   if sil_iw8_use "$d"; then echo "Accepted missing GPTK 4 for $d" >&2; exit 1; fi
   [[ "$iw8_error" == *'GPTK 4'* ]]
+  [[ ! -e "$d/.iw8-mod" && ! -e "$d/version.dll" ]]
 done
 
 mkdir -p "$iw8_gptk4_fw" "$iw8_gptk4_dir/external" "$iw8_gptk4_dir/wine/x86_64-windows"
@@ -88,12 +221,17 @@ touch "$iw8_gptk4_fw/D3DMetal" "$iw8_gptk4_dir/external/libd3dshared.dylib" \
   "$iw8_gptk4_dir/wine/x86_64-windows/d3d12.dll"
 for d in "$v164" "$v167"; do
   sil_iw8_use "$d"
+  cmp "$bundled_client" "$d/version.dll"
+  cmp "$kit/payload/iw8mod/Bots.gsc" "$d/.iw8-mod/custom_scripts/Bots.gsc"
+  cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$d/.iw8-mod/assets/lua_addon/ui/LUIRoot.lua"
   check_paths '' '' 1.64.5
   [ -f "$iw8_driver_path" ]
   [ "$(sil_iw8_resolve_engine)" = rosetta ]
   if IW8MOD_ENGINE=fex sil_iw8_use "$d"; then echo 'Accepted FEX with driver' >&2; exit 1; fi
   if IW8MOD_ENGINE=legacy sil_iw8_use "$d"; then echo 'Accepted legacy with driver' >&2; exit 1; fi
 done
+[[ ! "$v164/version.dll" -ef "$v167/version.dll" ]]
+test "$(cat "$client")" = fixture
 [ "$(sil_iw8_detect_driver_name "$v164" brynhildr.sys)" = atvi-brynhildr ]
 [ "$(sil_iw8_detect_driver_name "$v167" brynhildr.sys)" = atvi-brynhildr_steam_iw8 ]
 rm "$v164/bootstrap.data.bin" "$v167/bootstrap.data.bin"

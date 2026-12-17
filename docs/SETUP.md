@@ -34,7 +34,7 @@ Choose the complete game folder. These files help identify the right one.
 | Call of Duty 4 (CoD4X) | `iw3mp.exe`, `main/`, `zone/` |
 | Infinite Warfare (IW7-Mod) | `iw7_ship.exe`, `common.ff`, `main/` |
 | Modern Warfare Remastered (Horizon MW) | `h1_mp64_ship.exe`, `main/` or `zone/` *(HMW Launcher 2.x built in)* |
-| Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe` and `version.dll`, plus `_StartGame.bat` if required by your build. Driverless 1.44 can use FEX. Builds 1.64 and 1.67 with a driver need a local GPTK 4 import. |
+| Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe`, plus `_StartGame.bat` if required by your build. Siliconium installs missing copies of `version.dll` and `Bots.gsc` when you play. Driverless 1.44 can use FEX. Builds 1.64 and 1.67 with a driver need a local GPTK 4 import. |
 | Black Ops III (BOIII / Ezz) | `BlackOps3.exe`, `zone/` *(use Ezz’s launcher)* |
 | Call of Duty, United Offensive, CoD 2 | `CoDSP.exe`, `CoDUOSP.exe`, `CoD2SP_s.exe` or `CoD2SP.exe` |
 | CoD 4, World at War, MW2, MW3 | `iw3sp.exe`, `CoDWaW.exe`, `iw4sp.exe`, `iw5sp.exe` |
@@ -70,13 +70,28 @@ For newer games, download [Game Porting Toolkit 4 from Apple](https://developer.
 
 On the 16 GB M1 Pro, **Frame buffering → 2 buffers** reduced long frames during camera turns in Hackney Yard. In one comparison, 6 frames took over 100 ms with two buffers compared with 22 with three. Campaign testing showed no similar benefit. Leave frame buffering on **Automatic** for campaign. Changes apply on the next launch.
 
-**Warzone with IW8-Mod.** Open **MW2019 Warzone** in the sidebar. For Verdansk 1.44, select the folder containing `ModernWarfare.exe` and the [IW8-Mod client](https://docs.iw8.dev/installation/manual/). You can also select its parent if it contains exactly one installation. Siliconium reads the active version in `.build.info` and checks for a nonempty `version.dll` in the game folder. Siliconium keeps the Verdansk and Caldera profiles and shader caches separate.
+**Warzone with IW8-Mod.** Open **MW2019 Warzone** in the sidebar and select your Warzone folder containing `ModernWarfare.exe`. Siliconium remembers this folder for Play and shortcuts. Use a separate folder for MW2019 Offline. For Verdansk 1.44, you can also select the parent folder if it contains exactly one installation. Siliconium reads the active version in `.build.info` and keeps the Verdansk and Caldera profiles and shader caches separate.
+
+**IW8-Mod client.** When you play, Siliconium copies the bundled [IW8-Mod client](https://docs.iw8.dev/installation/manual/) to `version.dll` next to `ModernWarfare.exe` only if the file is missing. It preserves existing clients. If an empty file, folder or symbolic link occupies that name, move it aside and click **Check again**.
 
 **Choosing an engine for Verdansk.** On macOS 27 with the full GPTK 4 import, select **CrossArch · Wine 12** to try the ARM64 engine for Verdansk 1.44.0.10435696. It uses Metal 3 by default. The compatibility fixes for this build require the matching GPTK 4.0b4 translator. Rosetta 2 with Wine 11 remains available. FEX with Mullion paused for up to 5.9 seconds during one test drop.
 
 **Caldera.** Use GPTK 4 and Automatic (Rosetta 2) for version 1.64. The 3D scene can disappear while the HUD stays visible. Siliconium detects IW8-Mod 1.67, but Warzone gameplay on that build is unverified. MW2019 Offline 1.67 is a separate configuration.
 
 **Starting a private match in Verdansk.** Leave the title screen open until shaders finish installing. Choose **Warzone → Private Match & Practice → Warzone Private Match → Battle Royale → BR Solos → Start Match**. If the game replaces the preset, quit and reopen it once.
+
+**In-Game Bot Manager in IW8-Mod.** Siliconium installs `Bots.gsc` in `.iw8-mod/custom_scripts/` and the pause-menu LUI addon `LUIRoot.lua` in `.iw8-mod/assets/lua_addon/ui/` inside the selected Warzone folder. Each launch restores missing or empty files, automatically upgrades unmodified stock `Bots.gsc` copies, and keeps any custom edits. Resetting IW8-Mod leaves your scripts in place.
+
+During a match, press **Esc** (or **Options / Start** on a controller) to open the pause menu and choose **Bot Manager** (or press **RB / R1** or **F6** on the pause screen). From the menu you can add or remove bots, choose difficulty (`Recruit`, `Regular`, `Hardened`, `Veteran`, `Mixed`), choose target team, update the difficulty of active bots without kicking them, apply one-click presets, enable auto-spawn on match start, and toggle AI behavior modifiers (Freeze AI, Pacifist / No Firing, Stationary, No Grenades, No Killstreaks, No Target, Invulnerable Bots, Skip Killcams).
+
+If you prefer console commands, the classic commands still work in the IW8-Mod console:
+
+| Command | Effect |
+|---|---|
+| `botdifficulty 3` | Set difficulty for new bots: `0` Recruit (default), `1` Regular, `2` Hardened, `3` Veteran, or `4` Mixed. |
+| `addbot 20` | Add 20 bots at the selected difficulty. |
+| `removebot 20` | Remove up to 20 bots. |
+| `removeallbots 1` | Remove all bots from the match. |
 
 **Keeping your Modern Warfare settings.** With performance tuning enabled, Siliconium answers **No** to the English “Set Optimal Settings?” hardware-change prompt for up to two minutes after starting MW2019 Offline or IW8-Mod with GPTK 4. For Verdansk v1.44, Siliconium watches for the prompt for up to 15 minutes to cover the longer startup. If the prompt stays open, choose **No** to keep your preset. Choosing **Yes** lets the game replace graphics settings and leaves controls unchanged.
 

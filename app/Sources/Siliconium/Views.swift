@@ -649,6 +649,7 @@ struct PlutoniumGameView: View {
             content
             if game == .bo2 && state.isReady(game) { DeclassifiedCard() }
             if (game == .cod4x || game == .iw4) && state.isReady(game) { BotWarfareCard(game: game) }
+            if game == .iw8mod { IW8BotCommandsCard() }
             if state.folder(for: game) != nil || state.engineInstalled {
                 Button { confirmRemove = true } label: {
                     Label("Remove setup…", systemImage: "trash")
@@ -954,6 +955,26 @@ struct PlutoniumGameView: View {
     }
 }
 
+private struct IW8BotCommandsCard: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("In-Game Bot Manager", systemImage: "slider.horizontal.3")
+                .font(.system(size: 14, weight: .bold))
+                .accessibilityAddTraits(.isHeader)
+            Text("To add or configure bots, pause the game during a match (**Esc** on keyboard, **Options / Start** on controller) and open **Bot Manager**, or press **RB / R1** or **F6** on the pause screen.")
+            Text("Adjust bot count, difficulty (Recruit to Veteran or Mixed), target team, presets, auto-spawn, and AI behavior right from the pause menu.")
+                .foregroundStyle(.white.opacity(0.85))
+            Text("At launch, Siliconium installs `version.dll`, `Bots.gsc`, and the pause-menu addon (`LUIRoot.lua`) when missing, while keeping your edits.")
+                .foregroundStyle(.white.opacity(0.75))
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(.white)
+        .padding(14)
+        .frame(maxWidth: 620, alignment: .leading)
+        .background(.black.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
 struct DeclassifiedCard: View {
     @EnvironmentObject var state: AppState
     var fullWidth = false
@@ -1205,7 +1226,7 @@ struct SetupChecklist: View {
                 // Steam's prefix is made by Play when missing (launch.sh), without Steam
                 Check(done: state.folderUsable(for: game), title: "\(game.title) game folder",
                       detail: state.folderDetail(for: game)) {
-                    if game == .iw8mod && state.snapshot.iw8IsVerdansk {
+                    if game == .iw8mod && state.folderProblem(for: game) != nil {
                         Button("Check again") { state.refreshStatusSnapshot() }
                     }
                     Button("Choose…") { state.chooseFolder(for: game) }
@@ -2544,8 +2565,200 @@ struct SteamModInfo: View {
 }
 
 /// A part of a Steam game (Campaign, Multiplayer, Zombies), each its own Steam app.
-/// "What's new in Siliconium <version>": the release notes (CHANGELOG lines:
-/// "**Heading**", "- item" with inline Markdown), once after an update
+/// Shared Markdown renderer for both the update-available popup and "What's new" sheet.
+/// Supports `#`–`####` headings, bullets (nested `-`/`*`), horizontal rules,
+/// GitHub-style pipe tables, and inline bold/italic/code/links.
+struct ReleaseNotesView: View {
+    let notes: String
+    var bodySize: CGFloat = 13
+
+    private enum Block {
+        case heading(level: Int, text: String)
+        case bullet(indent: Int, text: String)
+        case paragraph(String)
+        case table(headers: [String], alignments: [HorizontalAlignment], rows: [[String]])
+        case rule
+        case spacer
+    }
+
+    private var blocks: [Block] { Self.parse(notes) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
+                blockView(block, isFirst: idx == 0)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textSelection(.enabled)
+    }
+
+    @ViewBuilder private func blockView(_ block: Block, isFirst: Bool) -> some View {
+        switch block {
+        case .spacer:
+            Color.clear.frame(height: 3)
+        case .rule:
+            Divider().padding(.vertical, 4)
+        case let .heading(level, text):
+            switch level {
+            case 1:
+                Text(Self.inline(text))
+                    .font(.system(size: bodySize + 5, weight: .bold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, isFirst ? 0 : 10)
+                    .padding(.bottom, 2)
+            case 2:
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(Self.inline(text))
+                        .font(.system(size: bodySize + 3, weight: .bold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Divider().opacity(0.45)
+                }
+                .padding(.top, isFirst ? 0 : 10)
+                .padding(.bottom, 2)
+            case 3:
+                Text(Self.inline(text))
+                    .font(.system(size: bodySize + 1, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, isFirst ? 0 : 8)
+                    .padding(.bottom, 1)
+            default:
+                Text(Self.inline(text))
+                    .font(.system(size: bodySize, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, isFirst ? 0 : 6)
+            }
+        case let .bullet(indent, text):
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(indent > 0 ? "◦" : "•")
+                    .foregroundStyle(.secondary)
+                Text(Self.inline(text))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.system(size: bodySize))
+            .padding(.leading, CGFloat(min(indent, 2)) * 14)
+        case let .paragraph(text):
+            Text(Self.inline(text))
+                .font(.system(size: bodySize))
+                .fixedSize(horizontal: false, vertical: true)
+        case let .table(headers, alignments, rows):
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+                GridRow {
+                    ForEach(Array(headers.enumerated()), id: \.offset) { col, cell in
+                        let align = col < alignments.count ? alignments[col] : .leading
+                        Text(Self.inline(cell))
+                            .font(.system(size: bodySize - 0.5, weight: .semibold))
+                            .frame(maxWidth: .infinity, alignment: Alignment(horizontal: align, vertical: .center))
+                            .gridColumnAlignment(align)
+                    }
+                }
+                Divider().gridCellUnsizedAxes(.horizontal)
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    GridRow {
+                        ForEach(Array(headers.indices), id: \.self) { col in
+                            let cell = col < row.count ? row[col] : ""
+                            let align = col < alignments.count ? alignments[col] : .leading
+                            Text(Self.inline(cell))
+                                .font(.system(size: bodySize - 0.5))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: Alignment(horizontal: align, vertical: .center))
+                                .gridColumnAlignment(align)
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.primary.opacity(0.10), lineWidth: 1))
+            .padding(.vertical, 4)
+        }
+    }
+
+    private static func inline(_ s: String) -> AttributedString {
+        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(s)
+    }
+
+    private static func splitTableRow(_ line: String) -> [String] {
+        var trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("|") { trimmed.removeFirst() }
+        if trimmed.hasSuffix("|") { trimmed.removeLast() }
+        return trimmed.split(separator: "|", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static func tableAlignments(_ line: String) -> [HorizontalAlignment]? {
+        let cells = splitTableRow(line)
+        guard !cells.isEmpty else { return nil }
+        var out: [HorizontalAlignment] = []
+        for c in cells {
+            guard !c.isEmpty, c.allSatisfy({ $0 == "-" || $0 == ":" }), c.contains("-") else { return nil }
+            if c.hasPrefix(":") && c.hasSuffix(":") { out.append(.center) }
+            else if c.hasSuffix(":") { out.append(.trailing) }
+            else { out.append(.leading) }
+        }
+        return out
+    }
+
+    private static func parse(_ raw: String) -> [Block] {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var out: [Block] = []
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                if case .spacer = out.last { } else if !out.isEmpty { out.append(.spacer) }
+                i += 1
+                continue
+            }
+            if (trimmed.count >= 3 && (trimmed.allSatisfy({ $0 == "-" }) || trimmed.allSatisfy({ $0 == "*" }) || trimmed.allSatisfy({ $0 == "_" }))) {
+                out.append(.rule)
+                i += 1
+                continue
+            }
+            if trimmed.hasPrefix("#") {
+                let hashes = trimmed.prefix { $0 == "#" }.count
+                let rest = trimmed.dropFirst(hashes)
+                if hashes >= 1 && hashes <= 6 && rest.hasPrefix(" ") {
+                    let title = rest.trimmingCharacters(in: .whitespaces)
+                    if !title.isEmpty {
+                        out.append(.heading(level: hashes, text: title))
+                        i += 1
+                        continue
+                    }
+                }
+            }
+            if trimmed.contains("|"), i + 1 < lines.count, let aligns = tableAlignments(lines[i + 1]) {
+                let headers = splitTableRow(trimmed)
+                var rows: [[String]] = []
+                i += 2
+                while i < lines.count {
+                    let rowLine = lines[i].trimmingCharacters(in: .whitespaces)
+                    if rowLine.isEmpty || !rowLine.contains("|") { break }
+                    rows.append(splitTableRow(rowLine))
+                    i += 1
+                }
+                out.append(.table(headers: headers, alignments: aligns, rows: rows))
+                continue
+            }
+            let leadingSpaces = line.prefix { $0 == " " || $0 == "\t" }.reduce(0) { $0 + ($1 == "\t" ? 2 : 1) }
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                out.append(.bullet(indent: leadingSpaces >= 2 ? 1 : 0, text: String(trimmed.dropFirst(2))))
+                i += 1
+                continue
+            }
+            out.append(.paragraph(trimmed))
+            i += 1
+        }
+        while case .spacer = out.last { out.removeLast() }
+        return out
+    }
+}
+
+/// "What's new in Siliconium <version>": shown once after updating the app.
 struct WhatsNewView: View {
     let version: String
     let notes: String
@@ -2555,13 +2768,7 @@ struct WhatsNewView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("What's new in Siliconium \(version)").font(.system(size: 20, weight: .bold))
             ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(notes.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-                        noteLine(line)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
+                ReleaseNotesView(notes: notes, bodySize: 13)
             }
             HStack {
                 Spacer()
@@ -2570,26 +2777,6 @@ struct WhatsNewView: View {
         }
         .padding(24)
         .frame(width: 640, height: 560)
-    }
-
-    @ViewBuilder private func noteLine(_ line: String) -> some View {
-        let text = line.trimmingCharacters(in: .whitespaces)
-        if text.isEmpty {
-            Color.clear.frame(height: 4)
-        } else if text.hasPrefix("- ") {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("•")
-                Text(inline(String(text.dropFirst(2)))).fixedSize(horizontal: false, vertical: true)
-            }
-            .font(.system(size: 13))
-        } else {
-            Text(inline(text)).font(.system(size: 14)).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
-        }
-    }
-
-    private func inline(_ s: String) -> AttributedString {
-        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(s)
     }
 }
 
@@ -2666,15 +2853,9 @@ struct AppUpdateSheet: View {
 
             if !release.notes.isEmpty {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(release.notes.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-                            noteLine(line)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                    ReleaseNotesView(notes: release.notes, bodySize: 12.5)
                 }
-                .padding(12)
+                .padding(14)
                 .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.10), lineWidth: 1))
             }
@@ -2699,27 +2880,7 @@ struct AppUpdateSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 560, height: release.notes.isEmpty ? 210 : 440)
-    }
-
-    @ViewBuilder private func noteLine(_ line: String) -> some View {
-        let text = line.trimmingCharacters(in: .whitespaces)
-        if text.isEmpty {
-            Color.clear.frame(height: 4)
-        } else if text.hasPrefix("- ") {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("•")
-                Text(inline(String(text.dropFirst(2)))).fixedSize(horizontal: false, vertical: true)
-            }
-            .font(.system(size: 12.5))
-        } else {
-            Text(inline(text)).font(.system(size: 13.5)).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
-        }
-    }
-
-    private func inline(_ s: String) -> AttributedString {
-        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(s)
+        .frame(width: 600, height: release.notes.isEmpty ? 210 : 480)
     }
 }
 

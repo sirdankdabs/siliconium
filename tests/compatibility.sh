@@ -57,6 +57,7 @@ for s_client in '' own; do
     if steam_mod_iwpad_check "$dir"; then exit 1; fi
     cp "$probe" "$dir/$s_exe"
     steam_waw_controller "$dir/$s_exe"
+    [ "$waw_has_gpad:$s_pad" = 0:map ]
     steam_mod_prepare "$dir"
     if [ "$part" = sp ]; then
       [ "$m_start:$m_iwpad_auto:$s_pad" = iw-pad.exe:1:native ]
@@ -65,8 +66,51 @@ for s_client in '' own; do
     fi
     steam_args 1920 1080 120 1
     [[ "${s_argv[*]}" != *gpad_enabled* ]]
+    if [ "$part" = sp ]; then
+      [[ "${s_argv[*]}" = *'aim_lockon_enabled 1'* && "${s_argv[*]}" != *thumbstick_default* ]]
+    fi
+    # Real WaW 1.7 binaries have gpad_present / XInputGetState (no gpad_enabled!),
+    # SteamStub builds carry .bind, and 1.2-1.7 folders ship main/iw_27.iwd.
+    # All of them must detect native gamepad (never launching pad-mapper) AND
+    # still accept IW-Pad on SP (iw-pad32-auto.dll suppresses native XInput).
+    for marker_kind in gpad_present XInputGetState steamstub iwd27; do
+      rm -rf "$dir/main"
+      cp "$probe" "$dir/$s_exe"
+      case "$marker_kind" in
+        gpad_present)   printf gpad_present >> "$dir/$s_exe" ;;
+        XInputGetState) printf XInputGetState >> "$dir/$s_exe" ;;
+        steamstub)      printf '.bind' >> "$dir/$s_exe" ;;
+        iwd27)          mkdir -p "$dir/main"; : > "$dir/main/iw_27.iwd" ;;
+      esac
+      select_title waw "$part"
+      steam_waw_controller "$dir/$s_exe"
+      [ "$waw_has_gpad:$s_pad" = 1:native ]
+      steam_mod_prepare "$dir"
+      if [ "$part" = sp ]; then
+        [ "$m_mod:$m_start:$m_iwpad_auto:$s_pad" = iwpad:iw-pad.exe:1:native ]
+        steam_args 1920 1080 120 1
+        [[ "${s_argv[*]}" != *gpad_enabled* && "${s_argv[*]}" != *thumbstick_default* && "${s_argv[*]}" = *'aim_lockon_enabled 1'* ]]
+      else
+        [ "$m_mod:$s_pad:$waw_has_gpad" = none:native:1 ]
+      fi
+    done
+    rm -rf "$dir/main"
+    # T4Me on WaW SP must also keep s_pad=native (never launching pad-mapper).
+    if [ "$part" = sp ]; then
+      STEAM_MOD_WAW=t4me OWN_MOD_WAW=t4me
+      select_title waw sp
+      cp "$probe" "$dir/$s_exe"
+      printf gpad_present >> "$dir/$s_exe"
+      steam_waw_controller "$dir/$s_exe"
+      steam_mod_prepare "$dir"
+      [ "$m_mod:$s_pad:$waw_has_gpad" = t4me:native:1 ]
+      STEAM_MOD_WAW=iwpad OWN_MOD_WAW=iwpad
+    fi
+    # Native WaW 1.7 with no mod selected: gpad_enabled + console aim + profile repair.
+    STEAM_MOD_WAW=none OWN_MOD_WAW=none
     select_title waw "$part"
-    printf gpad_enabled >> "$dir/$s_exe"
+    cp "$probe" "$dir/$s_exe"
+    printf gpad_present >> "$dir/$s_exe"
     steam_waw_controller "$dir/$s_exe"
     steam_mod_prepare "$dir"
     [ "$m_mod:$s_pad:$waw_has_gpad" = none:native:1 ]
@@ -75,7 +119,7 @@ for s_client in '' own; do
     [ "$(steam_waw_profile)" = "$cfg" ]
     rm -f "$cfg"
     steam_args 1920 1080 120 1
-    [[ "${s_argv[*]}" = *'gpad_enabled 1'*thumbstick_default*buttons_default_alt* ]]
+    [[ "${s_argv[*]}" = *'gpad_enabled 1'*'aim_lockon_enabled 1'*thumbstick_default*buttons_default_alt* ]]
     printf 'bind BUTTON_A "+custom"\r\n' > "$cfg"
     steam_args 1920 1080 120 0
     [[ "${s_argv[*]}" = *thumbstick_default* && "${s_argv[*]}" != *buttons_default_alt* ]]
@@ -88,6 +132,7 @@ for s_client in '' own; do
     [ -z "$(steam_waw_mapper_layout)" ]
     printf 'bind KP_INS "+speed_throw"\r\n' >> "$cfg"
     [ "$(steam_waw_mapper_layout)" = keys ]
+    STEAM_MOD_WAW=iwpad OWN_MOD_WAW=iwpad
   done
 done
 for status in disabled installed partial pending; do

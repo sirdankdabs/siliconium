@@ -1,0 +1,789 @@
+--- a/src/iw-pad.cpp
++++ b/src/iw-pad.cpp
+@@ -16,6 +16,7 @@
+ #include <cstring>
+ #include <iterator>
+ #include "iw-pad-cod1-input.hpp"
++#include "iw-pad-waw-input.hpp"
+ 
+ #ifndef _WIN64
+ // x86 is MSVC usercall in two places, with different registers per game:
+@@ -391,6 +392,13 @@
+   uintptr_t wawFreezeState = 0;                    // cl.snap.ps.weaponState (skip look when == 0x1a)
+   uintptr_t wawBgWeaponDefs = 0;                   // bg_weaponDefs[] table
+   uintptr_t wawGetVmWeapon = 0;                    // BG_GetViewmodelWeaponIndex(ps, localClientNum)
++  uintptr_t wawKeyNames = 0;                       // keyNames[] table (direct from Key_KeynumToString)
++  uintptr_t wawNativeGpadEnabled = 0;              // WaW 1.2-1.7 g_gamePads[0].enabled (cleared while IW-Pad runs)
++  uintptr_t wawGpadUpdateCall = 0;                 // IN_GamePadsMove -> call GPad_UpdateAll
++  uintptr_t wawGpadUpdateFn = 0;                   // GPad_UpdateAll
++  uintptr_t wawUiDc = 0;                           // UiContext (cur_x +0x10, cur_y +0x14, isCursorVisible +0x18)
++  uintptr_t wawDisplayMouseMove = 0;               // Display_MouseMove(UiContext*)
++  uintptr_t wawDisplayMouseMoveCalls[2] = {};      // UI_MouseEvent / Menus_Open -> Display_MouseMove
+ };
+ 
+ // Quake 3 family aim data (all x86, all static addresses)
+@@ -834,71 +842,123 @@
+   ox = x * scaled; oy = y * scaled;
+ }
+ 
+-// PlayStation pads under Proton without Steam Input show up only as generic joysticks, not XInput. Read
+-// those through WinMM with the DualSense / DualShock 4 HID layout: X Y = left stick, Z Rz = right stick,
+-// WinMM U V = R2 L2 (tested on a DualSense, 2026-10-05), buttons Square Cross Circle Triangle L1 R1 L2 R2 Create
+-// Options L3 R3, POV = d-pad.
+-bool winmm_state(XINPUT_STATE& st, bool scan) {
+-  static UINT joy = 0;
++// Universal WinMM fallback for controllers not exposed through XInput (PlayStation,
++// Nintendo, Logitech D-mode, 8BitDo, GameSir, generic DirectInput/HID pads).
++bool winmm_state(waw_input::PadSnapshot& out, DWORD now) {
++  static int joy = -1;
++  static DWORD nextScan = 0;
++  static waw_input::WinmmCaps cachedCaps{};
++  static wchar_t cachedName[MAXPNAMELEN]{};
++  auto to_caps = [](const JOYCAPSW& src, wchar_t (&nameBuf)[MAXPNAMELEN]) {
++    wcsncpy(nameBuf, src.szPname, MAXPNAMELEN - 1);
++    nameBuf[MAXPNAMELEN - 1] = 0;
++    waw_input::WinmmCaps c{};
++    c.vendor = src.wMid; c.product = src.wPid; c.caps = src.wCaps;
++    c.numAxes = src.wNumAxes; c.numButtons = src.wNumButtons;
++    c.xMin = src.wXmin; c.xMax = src.wXmax; c.yMin = src.wYmin; c.yMax = src.wYmax;
++    c.zMin = src.wZmin; c.zMax = src.wZmax; c.rMin = src.wRmin; c.rMax = src.wRmax;
++    c.uMin = src.wUmin; c.uMax = src.wUmax; c.vMin = src.wVmin; c.vMax = src.wVmax;
++    c.name = nameBuf;
++    return c;
++  };
++  auto to_raw = [](const JOYINFOEX& ji) {
++    return waw_input::WinmmRaw{ji.dwXpos, ji.dwYpos, ji.dwZpos, ji.dwRpos, ji.dwUpos, ji.dwVpos, ji.dwButtons, ji.dwPOV};
++  };
+   JOYINFOEX ji{sizeof ji, JOY_RETURNALL | JOY_RETURNPOVCTS};
+-  if (joyGetPosEx(joy, &ji) != JOYERR_NOERROR) {
+-    if (!scan) return false;
+-    UINT i = 0, n = joyGetNumDevs();
+-    JOYCAPSW caps{};
+-    for (; i < n && i < 16; i++)
+-      if (joyGetDevCapsW(i, &caps, sizeof caps) == JOYERR_NOERROR && caps.wNumAxes >= 4 && joyGetPosEx(i, &ji) == JOYERR_NOERROR) break;
+-    if (i >= n || i >= 16) return false;
+-    joy = i;
+-    logmsg("joystick %u via WinMM: %ls, %u axes, %u buttons", i, caps.szPname, caps.wNumAxes, caps.wNumButtons);
+-  }
+-  auto axis = [](DWORD v) { int s = int(v) - 32768; return SHORT(s > 32767 ? 32767 : s < -32767 ? -32767 : s); };
+-  auto& gp = st.Gamepad;
+-  gp.sThumbLX = axis(ji.dwXpos); gp.sThumbLY = axis(65535 - ji.dwYpos);
+-  gp.sThumbRX = axis(ji.dwZpos); gp.sThumbRY = axis(65535 - ji.dwRpos);
+-  gp.bLeftTrigger = BYTE(ji.dwVpos >> 8); gp.bRightTrigger = BYTE(ji.dwUpos >> 8);
+-  constexpr WORD kButtons[] = { XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_Y,
+-    XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER, 0, 0, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_START,
+-    XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_THUMB };
+-  gp.wButtons = 0;
+-  for (int b = 0; b < int(std::size(kButtons)); b++)
+-    if (ji.dwButtons & (1u << b)) gp.wButtons |= kButtons[b];
+-  if (DWORD d = ji.dwPOV; d != JOY_POVCENTERED) {
+-    if (d <= 4500 || d >= 31500) gp.wButtons |= XINPUT_GAMEPAD_DPAD_UP;
+-    if (d >= 4500 && d <= 13500) gp.wButtons |= XINPUT_GAMEPAD_DPAD_RIGHT;
+-    if (d >= 13500 && d <= 22500) gp.wButtons |= XINPUT_GAMEPAD_DPAD_DOWN;
+-    if (d >= 22500 && d <= 31500) gp.wButtons |= XINPUT_GAMEPAD_DPAD_LEFT;
++  if (joy >= 0 && joyGetPosEx(UINT(joy), &ji) == JOYERR_NOERROR) {
++    out = waw_input::translate_winmm(cachedCaps, to_raw(ji));
++    if (waw_input::has_activity(out) || int32_t(now - nextScan) < 0) return true;
++    nextScan = now + 500;
++    UINT n = joyGetNumDevs();
++    for (UINT i = 0; i < n && i < 16; i++) {
++      if (int(i) == joy) continue;
++      JOYCAPSW caps{};
++      JOYINFOEX altJi{sizeof altJi, JOY_RETURNALL | JOY_RETURNPOVCTS};
++      if (joyGetDevCapsW(i, &caps, sizeof caps) != JOYERR_NOERROR || caps.wNumAxes < 4 ||
++          joyGetPosEx(i, &altJi) != JOYERR_NOERROR) continue;
++      wchar_t tmpName[MAXPNAMELEN]{};
++      auto wc = to_caps(caps, tmpName);
++      auto snap = waw_input::translate_winmm(wc, to_raw(altJi));
++      if (waw_input::has_activity(snap)) {
++        joy = int(i);
++        cachedCaps = to_caps(caps, cachedName);
++        out = snap;
++        logmsg("switched to WinMM joystick %u: %ls (vid %04x pid %04x, %u axes, %u buttons)",
++               i, cachedName, caps.wMid, caps.wPid, caps.wNumAxes, caps.wNumButtons);
++        return true;
++      }
++    }
++    return true;
+   }
++  bool immediate = joy >= 0;
++  joy = -1;
++  if (!immediate && int32_t(now - nextScan) < 0) return false;
++  nextScan = now + 250;
++  UINT n = joyGetNumDevs();
++  int first = -1;
++  JOYCAPSW firstCaps{};
++  waw_input::PadSnapshot firstSnap{};
++  for (UINT i = 0; i < n && i < 16; i++) {
++    JOYCAPSW caps{};
++    JOYINFOEX candJi{sizeof candJi, JOY_RETURNALL | JOY_RETURNPOVCTS};
++    if (joyGetDevCapsW(i, &caps, sizeof caps) != JOYERR_NOERROR || caps.wNumAxes < 4 ||
++        joyGetPosEx(i, &candJi) != JOYERR_NOERROR) continue;
++    wchar_t tmpName[MAXPNAMELEN]{};
++    auto wc = to_caps(caps, tmpName);
++    auto snap = waw_input::translate_winmm(wc, to_raw(candJi));
++    if (first < 0) { first = int(i); firstCaps = caps; firstSnap = snap; }
++    if (waw_input::has_activity(snap)) {
++      joy = int(i);
++      cachedCaps = to_caps(caps, cachedName);
++      out = snap;
++      logmsg("joystick %u via WinMM: %ls (vid %04x pid %04x, %u axes, %u buttons)",
++             i, cachedName, caps.wMid, caps.wPid, caps.wNumAxes, caps.wNumButtons);
++      return true;
++    }
++  }
++  if (first < 0) return false;
++  joy = first;
++  cachedCaps = to_caps(firstCaps, cachedName);
++  out = firstSnap;
++  logmsg("joystick %d via WinMM: %ls (vid %04x pid %04x, %u axes, %u buttons)",
++         first, cachedName, firstCaps.wMid, firstCaps.wPid, firstCaps.wNumAxes, firstCaps.wNumButtons);
+   return true;
+ }
+ 
+ void poll_pad() {
+-  // Use the first slot with a pad: under Proton, Steam Input's virtual pad isn't always slot 0. Empty slots
+-  // are slow to query on Windows, so while nothing is connected rescan only once a second.
+-  static DWORD slot = 0, nextScan = 0;
+-  XINPUT_STATE st{};
+-  pad.connected = xinput_get_state && xinput_get_state(slot, &st) == ERROR_SUCCESS;
+-  bool scan = !pad.connected && GetTickCount() >= nextScan;
+-  if (scan) {
+-    nextScan = GetTickCount() + 1000;
+-    for (DWORD i = 0; xinput_get_state && i < XUSER_MAX_COUNT && !pad.connected; i++)
+-      if (i != slot && xinput_get_state(i, &st) == ERROR_SUCCESS) { slot = i; pad.connected = true; logmsg("pad in slot %lu", i); }
+-  }
+-  if (!pad.connected) pad.connected = winmm_state(st, scan);
+-  if (scan && !pad.connected) {
++  static waw_input::XInputSelector xsel;
++  static waw_input::DualPadArbitrator arb;
++  DWORD now = GetTickCount();
++  waw_input::PadSnapshot snap{};
++  pad.connected = arb.poll(
++      now,
++      [&](waw_input::PadSnapshot& dst) {
++        return xinput_get_state && xsel.poll(now, [](int idx, waw_input::PadSnapshot& s) {
++          XINPUT_STATE st{};
++          if (xinput_get_state(DWORD(idx), &st) != ERROR_SUCCESS) return false;
++          s.buttons = st.Gamepad.wButtons;
++          s.lt = st.Gamepad.bLeftTrigger; s.rt = st.Gamepad.bRightTrigger;
++          s.lx = st.Gamepad.sThumbLX; s.ly = st.Gamepad.sThumbLY;
++          s.rx = st.Gamepad.sThumbRX; s.ry = st.Gamepad.sThumbRY;
++          return true;
++        }, [](const char* fmt, int arg) { logmsg(fmt, arg); }, dst);
++      },
++      [&](waw_input::PadSnapshot& dst) { return winmm_state(dst, now); },
++      snap);
++  if (!pad.connected) {
+     static bool told;
+     if (!told) { told = true; logmsg("no XInput pad in any slot or WinMM joystick"); }
++    pad = {};
++    return;
+   }
+-  if (!pad.connected) { pad = {}; return; }
+   float dz = ownf(gpad_deadzone, 0.2f);
+-  auto& gp = st.Gamepad;
+-  pad.buttons = gp.wButtons;
+-  stick(gp.sThumbLX, gp.sThumbLY, dz, pad.lx, pad.ly);
+-  stick(gp.sThumbRX, gp.sThumbRY, dz, pad.rx, pad.ry);
+-  pad.lt = gp.bLeftTrigger / 255.0f; pad.rt = gp.bRightTrigger / 255.0f;
+-  // first full press of each trigger, to tell which physical trigger arrives as which
++  pad.buttons = snap.buttons;
++  stick(snap.lx, snap.ly, dz, pad.lx, pad.ly);
++  stick(snap.rx, snap.ry, dz, pad.rx, pad.ry);
++  pad.lt = snap.lt / 255.0f; pad.rt = snap.rt / 255.0f;
+   static bool seenL, seenR;
+-  if (!seenL && gp.bLeftTrigger > 200) { seenL = true; logmsg("left trigger pressed (raw L %u R %u)", gp.bLeftTrigger, gp.bRightTrigger); }
+-  if (!seenR && gp.bRightTrigger > 200) { seenR = true; logmsg("right trigger pressed (raw L %u R %u)", gp.bLeftTrigger, gp.bRightTrigger); }
++  if (!seenL && snap.lt > 200) { seenL = true; logmsg("left trigger pressed (raw L %u R %u)", snap.lt, snap.rt); }
++  if (!seenR && snap.rt > 200) { seenR = true; logmsg("right trigger pressed (raw L %u R %u)", snap.lt, snap.rt); }
+ }
+ 
+ // --- buttons -> key events
+@@ -1251,14 +1311,20 @@
+   bool console = catchers & KEYCATCH_CONSOLE, menu = catchers & g->keyCatchUi;
+   int now = now_ms();
+   static cod1_input::Direction stickDirection = cod1_input::neutral;
++  static waw_input::MenuDir wawStickDir = waw_input::MenuDir::neutral;
++  const bool dpadHeld = btn_down(DUP) || btn_down(DDOWN) || btn_down(DLEFT) || btn_down(DRIGHT);
+   const bool cod1Menu = cod1_sp() && menu && !console && pad.connected && ownb(gpad_enabled, true);
++  const bool wawMenu = g->waw && menu && !console && pad.connected && ownb(gpad_enabled, true);
+   if (cod1_sp() && (menu || console || !pad.connected || !ownb(gpad_enabled, true))) cod1Clock.last = 0;
+-  stickDirection = cod1Menu ? cod1_input::navigate(stickDirection, pad.lx, pad.ly, pad.rx, pad.ry,
+-      btn_down(DUP) || btn_down(DDOWN) || btn_down(DLEFT) || btn_down(DRIGHT)) : cod1_input::neutral;
++  stickDirection = cod1Menu ? cod1_input::navigate(stickDirection, pad.lx, pad.ly, pad.rx, pad.ry, dpadHeld)
++                            : cod1_input::neutral;
++  wawStickDir = wawMenu ? waw_input::navigate_menu_stick(wawStickDir, pad.lx, pad.ly, dpadHeld)
++                        : waw_input::MenuDir::neutral;
+   for (int b = 0; b < BTN_COUNT; b++) {
+     auto& s = btn[b];
+     bool down = !console && ownb(gpad_enabled, true) && btn_down(b);
+     if (cod1Menu && b >= LUP) down = stickDirection == cod1_input::up + (b - LUP);
++    if (wawMenu && b >= LUP) down = wawStickDir == static_cast<waw_input::MenuDir>(int(waw_input::MenuDir::up) + (b - LUP));
+     if (!menu && !s.sentKey && (q3_quick_grenade(b, down, now) || q3_hold_button(b, down, now))) continue;
+     int want = down ? (menu ? menu_key(b) : game_key(b)) : 0;
+     // a "Click to ..." screen (CoD2 pregame: one full-screen button) takes a click anywhere
+@@ -1816,10 +1882,37 @@
+ // binds/config/scripts, coloured names for hints. Key_StringToKeynum, Key_KeynumToString and Key_IsDown all
+ // walk these tables, so no code needs patching.
+ void rename_aux(const char** table, bool localized) {
++  for (int i = 0; table[i * 2]; i++) {
++    int& k = *reinterpret_cast<int*>(&table[i * 2 + 1]);
++    if (k < k_aux1() || k > k_aux1() + START) continue;
++    int b = k - k_aux1();
++    DWORD old;
++    VirtualProtect(&table[i * 2], 2 * sizeof(void*), PAGE_READWRITE, &old);
++    table[i * 2] = localized ? buttonText[b] : kPadKeyName[b];
++    k = pad_key(b);
++    VirtualProtect(&table[i * 2], 2 * sizeof(void*), old, &old);
++  }
++}
++
++void patch_waw_key_table(const char** table, bool localized) {
++  bool seen[START + 1]{};
+   for (int i = 0; table[i * 2]; i++) {
++    int k = *reinterpret_cast<int*>(&table[i * 2 + 1]);
++    for (int b = 0; b <= START; b++) {
++      if (k != pad_key(b)) continue;
++      seen[b] = true;
++      DWORD old;
++      VirtualProtect(&table[i * 2], 2 * sizeof(void*), PAGE_READWRITE, &old);
++      table[i * 2] = localized ? buttonText[b] : kPadKeyName[b];
++      VirtualProtect(&table[i * 2], 2 * sizeof(void*), old, &old);
++      break;
++    }
++  }
++  for (int i = 0; table[i * 2]; i++) {
+     int& k = *reinterpret_cast<int*>(&table[i * 2 + 1]);
+     if (k < k_aux1() || k > k_aux1() + START) continue;
+     int b = k - k_aux1();
++    if (seen[b]) continue;
+     DWORD old;
+     VirtualProtect(&table[i * 2], 2 * sizeof(void*), PAGE_READWRITE, &old);
+     table[i * 2] = localized ? buttonText[b] : kPadKeyName[b];
+@@ -1830,10 +1923,19 @@
+ 
+ void patch_key_names() {
+   auto localized = at<const char**>(g->localizedKeyNames);
+-  auto names = localized - g->keyNameCount * 2;
+-  if (strcmp(names[0], "TAB") || strcmp(localized[0], "KEY_TAB")) { logmsg("key name table not found, pad keys unnamed"); return; }
+-  rename_aux(names, false);
+-  rename_aux(localized, true);
++  auto names = g->waw && g->wawKeyNames ? at<const char**>(g->wawKeyNames) : localized - g->keyNameCount * 2;
++  if (g->waw) {
++    bool hasTab = false, hasLocTab = false;
++    for (int i = 0; i < 32 && names[i * 2]; i++) if (!strcmp(names[i * 2], "TAB")) { hasTab = true; break; }
++    for (int i = 0; i < 32 && localized[i * 2]; i++) if (!strcmp(localized[i * 2], "KEY_TAB")) { hasLocTab = true; break; }
++    if (!hasTab || !hasLocTab) { logmsg("key name table not found, pad keys unnamed"); return; }
++    patch_waw_key_table(names, false);
++    patch_waw_key_table(localized, true);
++  } else {
++    if (strcmp(names[0], "TAB") || strcmp(localized[0], "KEY_TAB")) { logmsg("key name table not found, pad keys unnamed"); return; }
++    rename_aux(names, false);
++    rename_aux(localized, true);
++  }
+   if (g->keynumToString) {
+ #ifndef _WIN64
+     const char* kn = g->waw ? call_keynum_to_string_waw(g->keynumToString + slide, kPadKey[LT], 0)
+@@ -2598,8 +2700,8 @@
+   if (!aa[0]) return Aim{buf};  // AimAssistGlobals.initialized
+ 
+   memcpy(buf + 0x00, ps + 0x2c, 12);                  // velocity[3]
+-  field<int>(buf, 0x18) = field<int>(ps, 0xcc);       // weapFlags
+-  field<int>(buf, 0x1c) = field<int>(ps, 0x108);      // weaponState
++  field<int>(buf, 0x18) = field<int>(ps, 0x10);       // weapFlags (T4 playerState_s +0x10, not eFlags +0xcc)
++  field<int>(buf, 0x1c) = waw_input::map_waw_weapon_state(field<int>(ps, 0x108));
+   using GetVmWeap_t = int (*)(uint8_t* ps, int localClientNum);
+   int weap = g->wawGetVmWeapon ? at<GetVmWeap_t>(g->wawGetVmWeapon)(ps, 0) : field<int>(ps, 0x104);
+   field<int>(buf, 0x24) = weap;                       // weapon
+@@ -2617,7 +2719,7 @@
+   memcpy(buf + 0xfc, aa + 0x3c, 36);                  // viewAxis[3][3]
+   field<float>(buf, 0x120) = field<float>(aa, 0x60);  // fovTurnRateScale
+   field<float>(buf, 0x124) = field<float>(aa, 0x64);  // fovScaleInv
+-  field<float>(buf, 0x128) = field<float>(aa, 0x68);  // adsLerp
++  field<float>(buf, 0x128) = std::max(field<float>(aa, 0x68), field<float>(ps, 0x110));  // adsLerp
+ 
+   int count = field<int>(aa, 0xdfc);
+   if (count < 0) count = 0;
+@@ -2636,9 +2738,15 @@
+     return;
+ 
+   auto clamp_move = [](int v) { return v > 127 ? 127 : v < -127 ? -127 : v; };
++  int moveFwd = 0, moveRight = 0;
++  waw_input::project_move_stick(pad.lx, pad.ly, moveFwd, moveRight);
+   auto fwd = reinterpret_cast<int8_t*>(cmd + g->cmdForward), right = fwd + 1;
+-  *fwd = int8_t(clamp_move(*fwd + int(std::lround(pad.ly * 127))));
+-  *right = int8_t(clamp_move(*right + int(std::lround(pad.lx * 127))));
++  *fwd = int8_t(clamp_move(*fwd + moveFwd));
++  *right = int8_t(clamp_move(*right + moveRight));
++  // Mirror CL_GamepadMove's pitchmove (+0x19) and yawmove (+0x1a) for tanks, turrets, and scripted cameras.
++  float pitchAxis = ownb(gpad_invert, false) ? pad.ry : -pad.ry;
++  fwd[3] = int8_t(clamp_move(fwd[3] + int(std::lround(pitchAxis * 127.0f))));
++  fwd[4] = int8_t(clamp_move(fwd[4] + int(std::lround(-pad.rx * 127.0f))));
+ 
+   int fm = *at<int*>(g->frameMsec);
+   if (fm <= 0 || (*at<unsigned*>(g->snapFlags) & g->noLookMask)) return;
+@@ -2648,6 +2756,30 @@
+   float& pitch = *at<float*>(g->viewPitch);
+   float& yaw = *at<float*>(g->viewYaw);
+   apply_look(waw_aim(), *reinterpret_cast<int*>(cmd + 4), frametime, pitch, yaw);
++}
++
++// Replaces IN_GamePadsMove -> GPad_UpdateAll on WaW 1.2-1.7 so native single-slot
++// XInput never double-fires buttons/sticks and AimAssist_UpdateMouseInput keeps
++// updating screen targets and adsLerp every frame.
++void hk_GPad_UpdateAll_waw() {
++  if (g->wawNativeGpadEnabled) *at<uint8_t*>(g->wawNativeGpadEnabled) = 0;
++}
++
++waw_input::MenuCursorGuard wawCursorGuard;
++int hk_Display_MouseMove_waw(uint8_t* dc) {
++  if (!dc) return 0;
++  float cx = field<float>(dc, 0x10), cy = field<float>(dc, 0x14);
++  bool wasPad = pad_in_use;
++  if (!wawCursorGuard.allow_mouse_move(cx, cy, pad_in_use)) {
++    field<int>(dc, 0x18) = 0;
++    return 0;
++  }
++  if (wasPad && !pad_in_use) {
++    set_bool(gpad_in_use, false);
++    field<int>(dc, 0x18) = 1;
++    logmsg("input: keyboard/mouse");
++  }
++  return at<int (*)(uint8_t*)>(g->wawDisplayMouseMove)(dc);
+ }
+ #endif
+ 
+@@ -3259,7 +3391,9 @@
+     int w = px[2], h = px[3];
+     if (!w || !h || (std::end(kGlyphPixels) - px - 4) < w * h * 4) return false;
+     auto& texture = textures[i];
+-    if (FAILED(device->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, nullptr))) return false;
++    if (FAILED(device->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, nullptr)) &&
++        FAILED(device->CreateTexture(w, h, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &texture, nullptr)))
++      return false;
+     D3DLOCKED_RECT lock;
+     if (FAILED(texture->LockRect(0, &lock, nullptr, 0))) return false;
+     for (int y = 0; y < h; ++y)
+@@ -3389,6 +3523,15 @@
+   int set = ownb(gpad_ps_glyphs, false);
+ #ifndef _WIN64
+   if (g->waw) {
++    static bool wasPadMenu = false;
++    bool padMenu = g->wawUiDc && pad_in_use && (*at<int*>(g->keyCatchers) & g->keyCatchUi);
++    if (padMenu) {
++      auto dc = at<uint8_t*>(g->wawUiDc);
++      field<int>(dc, 0x18) = 0;
++      if (!wasPadMenu || !wawCursorGuard.hasPos)
++        wawCursorGuard.anchor(field<float>(dc, 0x10), field<float>(dc, 0x14));
++    }
++    wasPadMenu = padMenu;
+     set = waw_icons::selectedSet();
+     waw_icons::refresh(set);
+   }
+@@ -4189,14 +4332,10 @@
+     return total;
+   };
+ 
+-  // Gate: must be World at War SP (not MP, not already carrying native gpad_enabled).
++  // Gate: must be World at War SP (all 32-bit builds 1.0 through 1.7, Steam & Offline).
+   {
+     uintptr_t tmp[2];
+     if (find_cstr("\\Activision\\CoDWaW", tmp, 2) == 0 && find_cstr("aim_autobayonet_range", tmp, 2) == 0) return false;
+-    if (find_cstr("gpad_enabled", tmp, 2) != 0) {
+-      logmsg("World at War build already includes native gpad_enabled; IW-Pad skipped");
+-      return false;
+-    }
+   }
+ 
+   // Helper: WaW Dvar_Register*(edi = name, ...) followed by scheduled `mov ds:[slot], eax` (0xA3).
+@@ -4220,7 +4359,8 @@
+       if (!code_range(cva + 5, 0x50)) return false;
+       const uint8_t* after = reinterpret_cast<const uint8_t*>(cva + 5);
+       for (size_t j = 0; j + 5 <= 0x50; j++) {
+-        if (after[j] == 0xE8 && (j == 0 || after[j - 1] != 0xD9) && call_target(cva + 5 + j)) break;
++        if (after[j] == 0xE8 && (j == 0 || (after[j - 1] != 0xD9 && after[j - 1] != 0x68 && after[j - 1] != 0xBF)) &&
++            call_target(cva + 5 + j)) break;
+         if (after[j] == 0xA3) {
+           uintptr_t cand = rd_u32(cva + 5 + j + 1);
+           if (in_image(cand)) { *outSlot = cand; break; }
+@@ -4241,40 +4381,45 @@
+   find_waw_dvar_reg("aim_turnrate_pitch", &dvarFloat, nullptr);
+   find_waw_dvar_reg("g_useholdtime", nullptr, &useHoldTime);
+ 
+-  // 2. CL_GetMouseMove -> CL_MouseMove -> callMouseMove + frameMsec/snapFlags/viewPitch/viewYaw/wawPs/aimUpdateMouse
++  // 2. CL_GetMouseMove -> CL_MouseMove -> callMouseMove + dvarValue (+0x0C in 1.0, +0x10 in 1.7) + globals
+   uintptr_t mouseMove = 0, callMouseMove = 0, frameMsec = 0, snapFlags = 0, wawFreezeState = 0;
+   uintptr_t viewPitch = 0, viewYaw = 0, wawPs = 0, aimUpdateMouse = 0;
++  int dvarValueOff = 0xC;
+   if (mFilterSlot) {
+     int16_t mfPat[10] = {
+       0x8B, 0x0D, int16_t(mFilterSlot & 0xFF), int16_t((mFilterSlot >> 8) & 0xFF),
+       int16_t((mFilterSlot >> 16) & 0xFF), int16_t((mFilterSlot >> 24) & 0xFF),
+-      0x80, 0x79, 0x0C, 0x00
++      0x80, 0x79, W, 0x00
+     };
+     uintptr_t mfHits[4];
+     if (aob_code(mfPat, std::size(mfPat), mfHits, std::size(mfHits)) == 1) {
+-      uintptr_t getMouseMove = mfHits[0];
+-      uintptr_t gmmCalls[8];
+-      size_t ngmm = find_calls_to(getMouseMove, gmmCalls, std::size(gmmCalls));
+-      static constexpr int16_t kSfCheck[] = { 0xF7, 0x05, W, W, W, W, 0x00, 0x08, 0x00, 0x00, 0x0F, 0x85 };
+-      size_t mmFound = 0;
+-      for (size_t gi = 0; gi < ngmm; gi++) {
+-        if (gmmCalls[gi] <= 0x30) continue;
+-        // Scan backward up to 0x30 bytes for CL_MouseMove entry (`sub esp, imm8; push ebx` = 83 EC .. 53)
+-        for (size_t back = 8; back <= 0x30; back++) {
+-          uintptr_t p = gmmCalls[gi] - back;
+-          if (code_range(p, 0x400) && *reinterpret_cast<const uint8_t*>(p) == 0x83 &&
+-              *reinterpret_cast<const uint8_t*>(p + 1) == 0xEC &&
+-              *reinterpret_cast<const uint8_t*>(p + 3) == 0x53) {
+-            uintptr_t sfHit[2];
+-            if (aob_range(reinterpret_cast<const uint8_t*>(p), 0x200, kSfCheck, std::size(kSfCheck), sfHit, 2) == 1) {
+-              mouseMove = p;
+-              mmFound++;
++      uint8_t offByte = *reinterpret_cast<const uint8_t*>(mfHits[0] + 8);
++      if (offByte == 0x0C || offByte == 0x10) {
++        dvarValueOff = int(offByte);
++        uintptr_t getMouseMove = mfHits[0];
++        uintptr_t gmmCalls[8];
++        size_t ngmm = find_calls_to(getMouseMove, gmmCalls, std::size(gmmCalls));
++        static constexpr int16_t kSfCheck[] = { 0xF7, 0x05, W, W, W, W, 0x00, 0x08, 0x00, 0x00, 0x0F, 0x85 };
++        size_t mmFound = 0;
++        for (size_t gi = 0; gi < ngmm; gi++) {
++          if (gmmCalls[gi] <= 0x30) continue;
++          // Scan backward up to 0x30 bytes for CL_MouseMove entry (`sub esp, imm8; push ebx` = 83 EC .. 53)
++          for (size_t back = 8; back <= 0x30; back++) {
++            uintptr_t p = gmmCalls[gi] - back;
++            if (code_range(p, 0x400) && *reinterpret_cast<const uint8_t*>(p) == 0x83 &&
++                *reinterpret_cast<const uint8_t*>(p + 1) == 0xEC &&
++                *reinterpret_cast<const uint8_t*>(p + 3) == 0x53) {
++              uintptr_t sfHit[2];
++              if (aob_range(reinterpret_cast<const uint8_t*>(p), 0x200, kSfCheck, std::size(kSfCheck), sfHit, 2) == 1) {
++                mouseMove = p;
++                mmFound++;
++              }
++              break;
+             }
+-            break;
+           }
+         }
++        if (mmFound != 1) mouseMove = 0;
+       }
+-      if (mmFound != 1) mouseMove = 0;
+     }
+     if (mouseMove) {
+       uintptr_t mmCalls[4];
+@@ -4376,9 +4521,58 @@
+     }
+   }
+ 
+-  // 4. localizedKeyNames (table starting with KEY_TAB, KEY_ENTER, KEY_ESCAPE, 96 entries after TAB)
+-  uintptr_t localizedKeyNames = 0;
++  // 4. Key_WriteBindings via "unbindall\n" -> keyBindStr (playerKeys + 8, stride 0x10), keynumToString
++  uintptr_t keyBindStr = 0, keynumToString = 0;
+   {
++    uintptr_t svas[2], refs[2];
++    if (find_cstr("unbindall\n", svas, 2) == 1 && find_push(svas[0], refs, 2) == 1 && code_range(refs[0], 0x40)) {
++      static constexpr int16_t kKwbCall10[] = { 0x8D, 0x4C, 0x24, W, 0x51, 0xE8 };
++      static constexpr int16_t kKwbCall17[] = { 0x8D, 0x4C, 0x24, W, 0x51, 0x8B, 0xC7, 0xE8 };
++      uintptr_t kc[2];
++      uintptr_t kwb = 0;
++      if (aob_range(reinterpret_cast<const uint8_t*>(refs[0]), 0x40, kKwbCall10, std::size(kKwbCall10), kc, 2) == 1)
++        kwb = call_target(kc[0] + 5);
++      else if (aob_range(reinterpret_cast<const uint8_t*>(refs[0]), 0x40, kKwbCall17, std::size(kKwbCall17), kc, 2) == 1)
++        kwb = call_target(kc[0] + 7);
++      if (kwb && code_range(kwb, 0x70)) {
++        const uint8_t* wb = reinterpret_cast<const uint8_t*>(kwb);
++        static constexpr int16_t kPk[] = { 0x69, 0xC0, 0x28, 0x11, 0x00, 0x00 };
++        static constexpr int16_t kKts[] = { 0x33, 0xFF, 0xE8 };
++        uintptr_t pk[2], kts[2];
++        if (aob_range(wb, 0x20, kPk, std::size(kPk), pk, 2) == 1) {
++          for (size_t j = 6; j + 5 <= 0x20; j++) {
++            if (wb[j] == 0x05) {
++              uintptr_t cand = rd_u32(kwb + j + 1);
++              if (in_image(cand)) { keyBindStr = cand + 8; break; }
++            }
++          }
++        }
++        if (aob_range(wb, 0x70, kKts, std::size(kKts), kts, 2) == 1) keynumToString = call_target(kts[0] + 2);
++      }
++    }
++  }
++
++  // 5. keyNames & localizedKeyNames directly from Key_KeynumToString (works on both 1.0 and 1.2-1.7),
++  // with fallback to the KEY_TAB / KEY_ENTER / KEY_ESCAPE adjacency scan for 1.0.
++  uintptr_t localizedKeyNames = 0, wawKeyNames = 0;
++  int keyNameCount = 96;
++  if (keynumToString && code_range(keynumToString, 0xB0)) {
++    static constexpr int16_t kKeyTbl[] = { 0x85, 0xFF, 0xB8, W, W, W, W, 0x75, 0x05, 0xB8, W, W, W, W };
++    uintptr_t kt[2];
++    if (aob_range(reinterpret_cast<const uint8_t*>(keynumToString), 0xB0, kKeyTbl, std::size(kKeyTbl), kt, 2) == 1) {
++      uintptr_t loc = rd_u32(kt[0] + 3);
++      uintptr_t names = rd_u32(kt[0] + 10);
++      if (in_image(loc) && in_image(names)) {
++        localizedKeyNames = loc;
++        wawKeyNames = names;
++        if (loc > names && ((loc - names) % 8) == 0) {
++          uintptr_t cnt = (loc - names) / 8;
++          if (cnt >= 80 && cnt <= 160) keyNameCount = int(cnt);
++        }
++      }
++    }
++  }
++  if (!localizedKeyNames) {
+     uintptr_t ktab[4], kent[4], kesc[4];
+     size_t nt1 = find_cstr("KEY_TAB", ktab, 4);
+     size_t nt2 = find_cstr("KEY_ENTER", kent, 4);
+@@ -4409,34 +4603,6 @@
+     }
+   }
+ 
+-  // 5. Key_WriteBindings via "unbindall\n" -> keyBindStr (playerKeys + 8, stride 0x10), keynumToString
+-  uintptr_t keyBindStr = 0, keynumToString = 0;
+-  {
+-    uintptr_t svas[2], refs[2];
+-    if (find_cstr("unbindall\n", svas, 2) == 1 && find_push(svas[0], refs, 2) == 1 && code_range(refs[0], 0x30)) {
+-      static constexpr int16_t kKwbCall[] = { 0x8D, 0x4C, 0x24, W, 0x51, 0xE8 };
+-      uintptr_t kc[2];
+-      if (aob_range(reinterpret_cast<const uint8_t*>(refs[0]), 0x30, kKwbCall, std::size(kKwbCall), kc, 2) == 1) {
+-        uintptr_t kwb = call_target(kc[0] + 5);
+-        if (kwb && code_range(kwb, 0x70)) {
+-          const uint8_t* wb = reinterpret_cast<const uint8_t*>(kwb);
+-          static constexpr int16_t kPk[] = { 0x69, 0xC0, 0x28, 0x11, 0x00, 0x00 };
+-          static constexpr int16_t kKts[] = { 0x33, 0xFF, 0xE8 };
+-          uintptr_t pk[2], kts[2];
+-          if (aob_range(wb, 0x20, kPk, std::size(kPk), pk, 2) == 1) {
+-            for (size_t j = 6; j + 5 <= 0x20; j++) {
+-              if (wb[j] == 0x05) {
+-                uintptr_t cand = rd_u32(kwb + j + 1);
+-                if (in_image(cand)) { keyBindStr = cand + 8; break; }
+-              }
+-            }
+-          }
+-          if (aob_range(wb, 0x70, kKts, std::size(kKts), kts, 2) == 1) keynumToString = call_target(kts[0] + 2);
+-        }
+-      }
+-    }
+-  }
+-
+   // 6. CL_GetKeyBinding -> hintCalls[0], hintFunc (Key_GetCommandAssignment)
+   uintptr_t hintFunc = 0, hintCall = 0;
+   {
+@@ -4473,7 +4639,92 @@
+     return false;
+   }
+ 
+-  // 7. Optional AimAssist: aaGlob, wawGetVmWeapon, wawBgWeaponDefs, aaGraphs, native aim_* dvar slots
++  // 7. Native 1.2-1.7 gamepad suppression + Display_MouseMove menu cursor guard
++  uintptr_t wawNativeGpadEnabled = 0, wawGpadUpdateCall = 0, wawGpadUpdateFn = 0;
++  if (aimUpdateMouse && code_range(aimUpdateMouse, 0x60)) {
++    static constexpr int16_t kGpadEn[] = { 0x6B, 0xC0, 0x7C, 0x80, 0xB8, W, W, W, W, 0x00, 0x75 };
++    uintptr_t gp[2];
++    if (aob_range(reinterpret_cast<const uint8_t*>(aimUpdateMouse), 0x60, kGpadEn, std::size(kGpadEn), gp, 2) == 1) {
++      uintptr_t cand = rd_u32(gp[0] + 5);
++      if (in_image(cand)) wawNativeGpadEnabled = cand;
++    }
++  }
++  if (wawNativeGpadEnabled) {
++    int16_t cmpPat[7] = {
++      0x80, 0x3D, int16_t(wawNativeGpadEnabled & 0xFF), int16_t((wawNativeGpadEnabled >> 8) & 0xFF),
++      int16_t((wawNativeGpadEnabled >> 16) & 0xFF), int16_t((wawNativeGpadEnabled >> 24) & 0xFF), 0x00
++    };
++    uintptr_t hits[8];
++    size_t nh = aob_code(cmpPat, std::size(cmpPat), hits, std::size(hits));
++    for (size_t i = 0; i < nh && !wawGpadUpdateCall; i++) {
++      if (hits[i] <= 0x38) continue;
++      for (size_t back = 5; back <= 0x38; back++) {
++        uintptr_t p = hits[i] - back;
++        if (code_range(p, 7) && *reinterpret_cast<const uint8_t*>(p) == 0x32 &&
++            *reinterpret_cast<const uint8_t*>(p + 1) == 0xDB && *reinterpret_cast<const uint8_t*>(p + 2) == 0xE8) {
++          if (uintptr_t fn = call_target(p + 2)) {
++            wawGpadUpdateCall = p + 2;
++            wawGpadUpdateFn = fn;
++            break;
++          }
++        }
++      }
++    }
++    if (!wawGpadUpdateCall) {
++      logmsg("auto-scan WaW x86 aborted: native g_gamePads (%x) found without GPad_UpdateAll call site",
++             unsigned(wawNativeGpadEnabled));
++      return false;
++    }
++  }
++
++  uintptr_t wawDisplayMouseMove = 0, wawUiDc = 0, wawDisplayMouseMoveCalls[2] = {};
++  {
++    static constexpr int16_t kDmmBody[] = { 0x8B, 0xB3, 0x74, 0x08, 0x00, 0x00, 0x83, 0xEE, 0x01, 0x78 };
++    static constexpr uint8_t kDmmPrologue[] = { 0x51, 0x53, 0x8B, 0x5C, 0x24, 0x0C, 0x56, 0x57 };
++    uintptr_t body[2];
++    if (aob_code(kDmmBody, std::size(kDmmBody), body, 2) == 1 && body[0] > 0x40) {
++      for (size_t back = 0x10; back <= 0x40; back++) {
++        uintptr_t p = body[0] - back;
++        if (code_range(p, sizeof kDmmPrologue) &&
++            memcmp(reinterpret_cast<const void*>(p), kDmmPrologue, sizeof kDmmPrologue) == 0) {
++          wawDisplayMouseMove = p;
++          break;
++        }
++      }
++    }
++    if (wawDisplayMouseMove) {
++      uintptr_t calls[8];
++      size_t nc = find_calls_to(wawDisplayMouseMove, calls, std::size(calls));
++      size_t outIdx = 0;
++      for (size_t i = 0; i < nc && outIdx < 2; i++) {
++        uintptr_t site = calls[i];
++        if (site > 5 && code_range(site - 5, 5) && *reinterpret_cast<const uint8_t*>(site - 5) == 0x68) {
++          uintptr_t candDc = rd_u32(site - 4);
++          if (in_image(candDc)) {
++            wawUiDc = candDc;
++            wawDisplayMouseMoveCalls[outIdx++] = site;
++            continue;
++          }
++        }
++        // Skip Menu_HandleKey mouse-button click path (preceded by cmp edi, 0xc8 / 0xca).
++        bool isMouseClick = false;
++        if (site > 0x30 && code_range(site - 0x30, 0x30)) {
++          const uint8_t* prev = reinterpret_cast<const uint8_t*>(site - 0x30);
++          for (size_t j = 0; j + 6 <= 0x30; j++) {
++            if (prev[j] == 0x81 && prev[j + 1] == 0xFF &&
++                (prev[j + 2] == 0xC8 || prev[j + 2] == 0xCA) &&
++                prev[j + 3] == 0 && prev[j + 4] == 0 && prev[j + 5] == 0) {
++              isMouseClick = true;
++              break;
++            }
++          }
++        }
++        if (!isMouseClick) wawDisplayMouseMoveCalls[outIdx++] = site;
++      }
++    }
++  }
++
++  // 8. Optional AimAssist: aaGlob, wawGetVmWeapon, wawBgWeaponDefs, aaGraphs, native aim_* dvar slots
+   uintptr_t aaGlob = 0, aaGraphs = 0, wawGetVmWeapon = 0, wawBgWeaponDefs = 0;
+   if (aimUpdateMouse && code_range(aimUpdateMouse, 0x70)) {
+     const uint8_t* amb = reinterpret_cast<const uint8_t*>(aimUpdateMouse);
+@@ -4573,7 +4824,8 @@
+   out.waw = true;
+   out.cmdForward = 0x16;
+   out.keyStride = 0x10;
+-  out.dvarValue = 0xC;
++  out.dvarValue = dvarValueOff;
++  out.keyNameCount = keyNameCount;
+   out.aaShift = 0;
+   out.aaAutoMeleeState = 0xE58;
+   out.aaLockOnTarget = 0xE70;
+@@ -4632,17 +4884,29 @@
+   out.wawFreezeState = to_game(wawFreezeState);
+   out.wawBgWeaponDefs = to_game(wawBgWeaponDefs);
+   out.wawGetVmWeapon = to_game(wawGetVmWeapon);
++  out.wawKeyNames = to_game(wawKeyNames);
++  out.wawNativeGpadEnabled = to_game(wawNativeGpadEnabled);
++  out.wawGpadUpdateCall = to_game(wawGpadUpdateCall);
++  out.wawGpadUpdateFn = to_game(wawGpadUpdateFn);
++  out.wawUiDc = to_game(wawUiDc);
++  out.wawDisplayMouseMove = to_game(wawDisplayMouseMove);
++  out.wawDisplayMouseMoveCalls[0] = to_game(wawDisplayMouseMoveCalls[0]);
++  out.wawDisplayMouseMoveCalls[1] = to_game(wawDisplayMouseMoveCalls[1]);
+ 
+-  logmsg("auto-scan WaW x86 OK (ts %08lx, size %lx): mm=%x/%x ev=%x/%x/%x ke=%x cb=%x tb=%x kts=%x dv=%x/%x kc=%x view=%x/%x fm=%x sf=%x fr=%x kbs=%x lkn=%x",
+-         out.timestamp, out.imageSize,
++  logmsg("auto-scan WaW x86 OK (ts %08lx, size %lx, dvarOff +0x%x, keys %d): mm=%x/%x ev=%x/%x/%x ke=%x cb=%x tb=%x kts=%x dv=%x/%x kc=%x view=%x/%x fm=%x sf=%x fr=%x kbs=%x kn=%x lkn=%x",
++         out.timestamp, out.imageSize, out.dvarValue, out.keyNameCount,
+          unsigned(out.callMouseMove), unsigned(out.mouseMove), unsigned(out.callEventLoop[0]), unsigned(out.callEventLoop[1]),
+          unsigned(out.eventLoop), unsigned(out.keyEvent), unsigned(out.cbuf), unsigned(out.wawTimeBase), unsigned(out.keynumToString),
+          unsigned(out.dvarBool), unsigned(out.dvarFloat), unsigned(out.keyCatchers), unsigned(out.viewPitch), unsigned(out.viewYaw),
+-         unsigned(out.frameMsec), unsigned(out.snapFlags), unsigned(out.wawFreezeState), unsigned(out.keyBindStr), unsigned(out.localizedKeyNames));
+-  logmsg("auto-scan WaW aim: aa=%x graphs=%x ps=%x vmw=%x wdefs=%x wdOff=%x dvars=%d/19 hint=%x/%x hold=%x",
++         unsigned(out.frameMsec), unsigned(out.snapFlags), unsigned(out.wawFreezeState), unsigned(out.keyBindStr),
++         unsigned(out.wawKeyNames), unsigned(out.localizedKeyNames));
++  logmsg("auto-scan WaW aim: aa=%x graphs=%x ps=%x vmw=%x wdefs=%x wdOff=%x dvars=%d/19 hint=%x/%x hold=%x native=%x/%x ui=%x/%x/%x/%x",
+          unsigned(out.aaGlob), unsigned(out.aaGraphs), unsigned(out.wawPs), unsigned(out.wawGetVmWeapon),
+          unsigned(out.wawBgWeaponDefs), out.wdAutoAimRange, aimDvarsFound,
+-         unsigned(out.hintCalls[0]), unsigned(out.hintFunc), unsigned(out.useHoldTime));
++         unsigned(out.hintCalls[0]), unsigned(out.hintFunc), unsigned(out.useHoldTime),
++         unsigned(out.wawNativeGpadEnabled), unsigned(out.wawGpadUpdateCall),
++         unsigned(out.wawUiDc), unsigned(out.wawDisplayMouseMove),
++         unsigned(out.wawDisplayMouseMoveCalls[0]), unsigned(out.wawDisplayMouseMoveCalls[1]));
+   return true;
+ }
+ #endif
+@@ -4672,26 +4936,40 @@
+   }
+ #ifndef _WIN64
+   if (!g) {
+-    uint8_t* tried = nullptr;
+-    for (auto cand : { reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr)), reinterpret_cast<uint8_t*>(kBase) }) {
+-      if (cand == tried) continue;
+-      tried = cand;
+-      MEMORY_BASIC_INFORMATION mbi;
+-      if (!VirtualQuery(cand, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || *reinterpret_cast<WORD*>(cand) != IMAGE_DOS_SIGNATURE)
+-        continue;
+-      auto* candNt = reinterpret_cast<IMAGE_NT_HEADERS*>(cand + reinterpret_cast<IMAGE_DOS_HEADER*>(cand)->e_lfanew);
+-      if (resolve_waw_x86(cand, candNt, gAutoWaw)) {
+-        exe = cand;
+-        nt = candNt;
+-        g = &gAutoWaw;
+-        break;
++    // SteamStub-packed CoDWaW.exe unpacks .text after process start; retry briefly when the host is CoDWaW.exe.
++    wchar_t exePath[MAX_PATH]{};
++    DWORD nPath = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
++    bool isWawHost = false;
++    if (nPath >= 10) {
++      const wchar_t* base = exePath + nPath;
++      while (base > exePath && base[-1] != L'\\' && base[-1] != L'/') --base;
++      isWawHost = _wcsicmp(base, L"CoDWaW.exe") == 0;
++    }
++    const int maxAttempts = isWawHost ? 200 : 1;
++    for (int attempt = 0; attempt < maxAttempts && !g; ++attempt) {
++      uint8_t* tried = nullptr;
++      for (auto cand : { reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr)), reinterpret_cast<uint8_t*>(kBase) }) {
++        if (cand == tried) continue;
++        tried = cand;
++        MEMORY_BASIC_INFORMATION mbi;
++        if (!VirtualQuery(cand, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || *reinterpret_cast<WORD*>(cand) != IMAGE_DOS_SIGNATURE)
++          continue;
++        auto* candNt = reinterpret_cast<IMAGE_NT_HEADERS*>(cand + reinterpret_cast<IMAGE_DOS_HEADER*>(cand)->e_lfanew);
++        if (resolve_waw_x86(cand, candNt, gAutoWaw)) {
++          exe = cand;
++          nt = candNt;
++          g = &gAutoWaw;
++          if (attempt > 0) logmsg("WaW image unpacked after %d ms", attempt * 50);
++          break;
++        }
++        if (attempt == 0 && resolve_mw3_x86(cand, candNt, gAutoMw3)) {
++          exe = cand;
++          nt = candNt;
++          g = &gAutoMw3;
++          break;
++        }
+       }
+-      if (resolve_mw3_x86(cand, candNt, gAutoMw3)) {
+-        exe = cand;
+-        nt = candNt;
+-        g = &gAutoMw3;
+-        break;
+-      }
++      if (!g && attempt + 1 < maxAttempts) Sleep(50);
+     }
+   }
+ #endif
+@@ -4737,6 +5015,17 @@
+   auto loop = cod1_sp() ? reinterpret_cast<void*>(cod1_event_loop) : reinterpret_cast<void*>(hk_Com_EventLoop);
+   for (auto site : g->callEventLoop) ok &= patch_call(site, g->eventLoop, loop);
+   for (auto site : g->hintCalls) ok &= patch_call(site, g->hintFunc, hint);
++#ifndef _WIN64
++  if (g->waw && g->wawGpadUpdateCall && g->wawGpadUpdateFn) {
++    ok &= patch_call(g->wawGpadUpdateCall, g->wawGpadUpdateFn, reinterpret_cast<void*>(hk_GPad_UpdateAll_waw));
++    if (g->wawNativeGpadEnabled) *at<uint8_t*>(g->wawNativeGpadEnabled) = 0;
++    logmsg("WaW: native single-slot gamepad suppressed");
++  }
++  if (g->waw && g->wawDisplayMouseMove) {
++    for (auto site : g->wawDisplayMouseMoveCalls)
++      ok &= patch_call(site, g->wawDisplayMouseMove, reinterpret_cast<void*>(hk_Display_MouseMove_waw));
++  }
++#endif
+   patch_key_names();
+   logmsg(ok ? "hooks installed" : "some hooks failed");
+   return 0;

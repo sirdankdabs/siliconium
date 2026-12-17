@@ -387,27 +387,27 @@ sil_iw8_link_game() {
     ln -sfn "$iw8_dir" "$dest" && [ -L "$dest" ] && [ "$dest" -ef "$iw8_dir" ]
 }
 
+# All Warzone launch paths share this step, including shortcuts. Validate
+# the folder, prefix and engine before adding anything to the game folder.
 sil_iw8_use() {   # <game folder>
+  sil_iw8_select "$1" || return 1
+  if ! iw8_error=$(/usr/bin/python3 -I "$kit/tools/iw8-defaults.py" "$iw8_dir" 2>&1); then
+    iw8_error="Could not install IW8-Mod defaults. $iw8_error"
+    return 1
+  fi
+}
+
+sil_iw8_select() {
   local src=$1 exe_path=""
   iw8_dir= iw8_error= iw8_driver_path= iw8_exe_name="ModernWarfare.exe"
   sil_iw8_paths
-  if [ -z "$src" ] || [ ! -d "$src" ]; then
-    iw8_error="Choose your Modern Warfare (2019) folder containing ModernWarfare.exe (and _StartGame.bat / version.dll)."
-    return 1
-  fi
   exe_path=$(sil_iw8_find_file_ci "$src" "ModernWarfare.exe" 2>/dev/null || true)
   if [ -z "$exe_path" ] || [ ! -f "$exe_path" ]; then
-    iw8_error="Choose your Modern Warfare (2019) folder containing ModernWarfare.exe (and _StartGame.bat / version.dll)."
+    iw8_error="Choose your Warzone folder containing ModernWarfare.exe."
     return 1
   fi
   if sil_iw8_is_verdansk "$src"; then
     sil_iw8_paths 144
-    local client
-    client=$(sil_iw8_find_file_ci "$src" "version.dll" || true)
-    if [ ! -s "$client" ] || [ ! -f "$client" ] || [ -L "$client" ]; then
-      iw8_error="Verdansk 1.44 needs the IW8-Mod client (version.dll) alongside ModernWarfare.exe. Select a folder with the client installed."
-      return 1
-    fi
   fi
   local pfx
   local prefixes=("$iw8_gptk4_prefix")
@@ -1369,7 +1369,19 @@ sil_iw8_crossarch_ensure_engine() (
 sil_iw8_crossarch_stop() {
   pkill -TERM -if 'C:\\iw8mod\\ModernWarfare\.exe' 2>/dev/null || true
   if [ -d "$iw8_ca_prefix" ] && [ -x "$iw8_ca_engine/bin/wineserver" ]; then
-    WINEPREFIX="$iw8_ca_prefix" "$iw8_ca_engine/bin/wineserver" -k 2>/dev/null || true
+    local ws="$iw8_ca_engine/bin/wineserver" wait_pid="" i=0
+    WINEPREFIX="$iw8_ca_prefix" "$ws" -k 2>/dev/null || true
+    WINEPREFIX="$iw8_ca_prefix" "$ws" -w 2>/dev/null &
+    wait_pid=$!
+    while [ "$i" -lt 25 ] && kill -0 "$wait_pid" 2>/dev/null; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if kill -0 "$wait_pid" 2>/dev/null; then
+      WINEPREFIX="$iw8_ca_prefix" "$ws" -k9 2>/dev/null || true
+      kill -TERM "$wait_pid" 2>/dev/null || true
+    fi
+    wait "$wait_pid" 2>/dev/null || true
   fi
   [ -x /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl ] &&
     /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode set auto >/dev/null 2>&1 || true
@@ -1558,12 +1570,43 @@ sil_iw8_crossarch_play() {
   # after wineboot/regedit/sc so system tools keep stock Wine builtins.
   export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;version=n,b;powrprof=n,b;discord_game_sdk=n,b;steam_api64=n,b;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
 
+  # Start persistent ARM64 wineserver with the msync mach_vm_map recovery shim
+  # so uninitialized stack hints in wineserver's msync_alloc_shm() never kill
+  # wineserver mid-match (which strands Warzone threads in msync_wait_multiple).
+  sil_iw8_start_ca_wineserver() {
+    local shim="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
+    local log_target="${1:-/dev/null}"
+    if [ "${IW8MOD_MSYNC_FIX:-1}" != 0 ] && [ -f "$shim" ]; then
+      MW4_MSYNC_LOG=1 DYLD_INSERT_LIBRARIES="$shim" "$WINESERVER" -p60 >> "$log_target" 2>&1 || true
+    else
+      "$WINESERVER" -p60 2>/dev/null || true
+    fi
+  }
+
+  sil_iw8_stop_ca_wineserver() {
+    local ws="${1:-${WINESERVER:-}}" wait_pid="" i=0
+    [ -n "$ws" ] && [ -x "$ws" ] || return 0
+    "$ws" -k 2>/dev/null || true
+    "$ws" -w 2>/dev/null &
+    wait_pid=$!
+    while [ "$i" -lt 25 ] && kill -0 "$wait_pid" 2>/dev/null; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if kill -0 "$wait_pid" 2>/dev/null; then
+      "$ws" -k9 2>/dev/null || true
+      kill -TERM "$wait_pid" 2>/dev/null || true
+    fi
+    wait "$wait_pid" 2>/dev/null || true
+  }
+
   if [ ! -f "$iw8_ca_prefix/system.reg" ] || [ ! -d "$iw8_ca_prefix/drive_c/windows/system32" ]; then
     printf '==> %s\n' "Preparing isolated Native ARM64 CrossArchitecture prefix for IW8-Mod (Warzone)"
+    sil_iw8_start_ca_wineserver "$home/logs/iw8mod-crossarch-wineboot.log"
     WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
       "$wine_bin" wineboot --init < /dev/null > "$home/logs/iw8mod-crossarch-wineboot.log" 2>&1 ||
       die "Failed to initialize IW8-Mod CrossArchitecture Wine prefix (see logs/iw8mod-crossarch-wineboot.log)."
-    "$WINESERVER" -w 2>/dev/null || true
+    sil_iw8_stop_ca_wineserver "$WINESERVER"
   fi
 
   # Keep Documents prefix-local so macOS TCC never blocks MW19/IW8-Mod configs,
@@ -1706,9 +1749,10 @@ REG
   if [ "$(cat "$ca_reg_stamp" 2>/dev/null || true)" != "$ca_reg_sig" ]; then
     for ca_reg_try in 1 2 3; do
       ca_reg_rc=0
+      sil_iw8_start_ca_wineserver "$home/logs/iw8mod-crossarch-wineboot.log"
       WINEDEBUG="-all,+err" "$wine_bin" regedit "C:\\${reg_file##*/}" </dev/null >>"$home/logs/iw8mod-crossarch-wineboot.log" 2>&1 || ca_reg_rc=$?
       [ "$ca_reg_rc" -eq 0 ] && break
-      "$WINESERVER" -w 2>/dev/null || true
+      sil_iw8_stop_ca_wineserver "$WINESERVER"
       sleep 1
     done
     if [ "$ca_reg_rc" -ne 0 ]; then
@@ -1717,8 +1761,7 @@ REG
     fi
     printf '%s\n' "$ca_reg_sig" > "$ca_reg_stamp" || die "Could not save CrossArchitecture Wine setup status."
     # Restart wineserver so winebus.sys re-reads WineBus\Devices\054c/* on clean startup
-    "$WINESERVER" -k 2>/dev/null || true
-    "$WINESERVER" -w 2>/dev/null || true
+    sil_iw8_stop_ca_wineserver "$WINESERVER"
   fi
   rm -f "$reg_file"
 
@@ -1741,7 +1784,7 @@ REG
       "$wine_bin" sc stop "$drv_name" >/dev/null 2>&1 || true
       sleep 0.2
     fi
-    "$WINESERVER" -k 2>/dev/null || true
+    sil_iw8_stop_ca_wineserver "$WINESERVER"
     sil_iw8_clear_lock "$iw8_dir"
     rm -f -- "$iw8_ca_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/report/~crash 2>/dev/null || true
     if [ -n "${dm_pid:-}" ] && kill -0 "$dm_pid" 2>/dev/null; then
@@ -1787,8 +1830,12 @@ REG
     [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] && export SDL_JOYSTICK_HIDAPI_SWITCH=1
   fi
 
-  # Start persistent ARM64 wineserver (-p60 with no space) & Ricochet kernel driver (winedevice-ec.exe)
-  "$WINESERVER" -p60 2>/dev/null || true
+  # Ensure any lingering un-shimmed wineserver from a previous run is replaced,
+  # then start persistent ARM64 wineserver (-p60) with the msync vm_map shim.
+  local iw8_log="$home/logs/iw8mod.log"
+  log_cap "$iw8_log" 2>/dev/null || true
+  sil_iw8_stop_ca_wineserver "$WINESERVER"
+  sil_iw8_start_ca_wineserver "$iw8_log"
   local drv_path="$iw8_driver_path"
   if [ -n "$drv_path" ] && [ -f "$drv_path" ]; then
     has_drv=1
@@ -1841,8 +1888,6 @@ REG
     iw8_args+=($GAME_ARGS)
   fi
 
-  local iw8_log="$home/logs/iw8mod.log"
-  log_cap "$iw8_log" 2>/dev/null || true
   local session_log="$iw8_ca_logs/$(date +%Y%m%dT%H%M%S)-crossarch-$$.log"
   local gptk4_ver mtl_ver=3
   gptk4_ver=$(tr -d '\r\n' < "$iw8_gptk4_dir/VERSION" 2>/dev/null || echo "D3DMetal-4")

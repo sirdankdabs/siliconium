@@ -3383,7 +3383,9 @@ PY
       case "$(steam_waw_iwpad_status "$dir/iw-pad.log" "$iwpad_before")" in
         disabled)
           iwpad_check=
-          if on CONTROLLER_MAP && [ -f "$kit/payload/steam/pad-mapper.exe" ]; then
+          if [ "${waw_has_gpad:-0}" = 1 ]; then
+            printf '%s\n' 'Siliconium: IW-Pad rejected this WaW build before hooks. Keeping native controller support.' >> "$log"
+          elif on CONTROLLER_MAP && [ -f "$kit/payload/steam/pad-mapper.exe" ]; then
             printf '%s\n' 'Siliconium: IW-Pad rejected this WaW build before hooks. Using controller mapper.' >> "$log"
             pad_ads=$(steam_waw_mapper_layout)
             env -u WINELOADER "$plain_wine" "$kit/payload/steam/pad-mapper.exe" 21600 $pad_ads > /dev/null 2>&1 &

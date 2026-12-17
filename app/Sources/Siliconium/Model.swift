@@ -34,10 +34,10 @@ struct StatusSnapshot: Equatable, Sendable {
     var ownFolders: [String: URL] = [:]
 
     mutating func updateIW8Folder(_ folder: URL) {
-        let installation = IW8Folder(folder)
+        let installation = IW8Folder(folder, bundledClient: Paths.kit.appendingPathComponent("payload/iw8mod/version.dll"))
         iw8HasDriver = installation.hasDriver
         iw8IsVerdansk = installation.isVerdansk
-        // Keep an incomplete Verdansk folder selected, but block Play and shortcuts.
+        // Keep the folder selected so the user can recheck it after fixing a client problem.
         folderProblems[.iw8mod] = installation.clientProblem
     }
 
@@ -508,7 +508,7 @@ final class AppState: ObservableObject {
         case .cod4x: "Choose the Call of Duty 4 folder (Windows game files, with iw3mp.exe, main/ and zone/). Siliconium installs CoD4X, which then keeps itself up to date. Steam's own download is never changed: CoD4X plays from its own copy of it."
         case .iw7mod: "Choose the Windows folder containing iw7_ship.exe, common.ff and main/. Play starts IW7-Mod through CB Launcher. Steam downloads run from a separate copy."
         case .horizonmw: "Choose your Modern Warfare Remastered Multiplayer folder (Windows game files, with h1_mp64_ship.exe; if Horizon MW is already installed with hmw-mod.exe it launches right away, otherwise open HMW Launcher from this tab to install or verify it)."
-        case .iw8mod: "Choose the folder containing ModernWarfare.exe and your IW8-Mod files."
+        case .iw8mod: "Choose the Warzone folder containing ModernWarfare.exe. If the IW8-Mod client (version.dll) is missing, Siliconium installs it when you play."
         default: ""
         }
     }
@@ -2176,10 +2176,10 @@ final class AppState: ObservableObject {
 
     /// Checks whether the campaign executable in `folder` matches a PE build
     /// supported by IW-Pad v0.1.3 (TimeDateStamp + SizeOfImage, or Siliconium's
-    /// 32-bit auto-scanner for MW3 and retail 1.0 World at War), mirroring
+    /// 32-bit auto-scanner for MW3 and World at War 1.0–1.7), mirroring
     /// `steam_mod_iwpad_check` in `kit/tools/steam-mods.sh`. Returns `nil` when
     /// compatible (or not applicable), or a user-facing explanation when IW-Pad
-    /// is not needed or cannot hook this executable.
+    /// cannot hook this executable.
     nonisolated static func iwPadIncompatibilityMessage(for gameId: String, in folder: URL) -> String? {
         guard gameId == "cod1" || gameId == "uo" || gameId == "cod2" || gameId == "waw" || gameId == "mw2" || gameId == "mw3" else { return nil }
         if gameId == "waw" {
@@ -2195,10 +2195,6 @@ final class AppState: ObservableObject {
             let magic = UInt16(hdr[peOff + 24]) | (UInt16(hdr[peOff + 25]) << 8)
             guard magic == 0x010B else {
                 return "IW-Pad only supports 32-bit World at War executables. Siliconium will fall back to its controller mapper."
-            }
-            if let full = try? Data(contentsOf: exeURL, options: .mappedIfSafe),
-               full.range(of: Data("gpad_enabled".utf8)) != nil {
-                return "This \(exeURL.lastPathComponent) build already includes World at War's native controller support — IW-Pad is not needed. Choose None to use native gamepad support."
             }
             return nil
         }
@@ -2926,7 +2922,7 @@ final class AppState: ObservableObject {
         var out: [String] = []
         for raw in body.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
-            if trimmed == "**Install**" || trimmed.hasPrefix("Full details:") { break }
+            if trimmed == "**Install**" || trimmed == "## Install" || trimmed == "### Install" || trimmed.hasPrefix("Full details:") { break }
             out.append(raw)
         }
         return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3876,7 +3872,10 @@ final class AppState: ObservableObject {
                 self.logStore.append(contentsOf: batch)
                 // A delayed line from a finished command must not restart the
                 // spinner or update the next command's panel.
-                if let step = lastStep, title != nil, p?.isRunning == true {
+                // MW4 can open its window before Wine emits a Metal log line.
+                // Once the window watcher dismisses the HUD, leave it closed.
+                if let step = lastStep, title != nil, p?.isRunning == true,
+                   gameWindow?.isMW4CrossArch != true || self.progress != nil {
                     if self.progress != step { self.progress = step }
                     if self.setupNoteModel?.step != step { self.setupNoteModel?.step = step }
                     if self.directLaunchHUDModel?.status != step { self.directLaunchHUDModel?.status = step }

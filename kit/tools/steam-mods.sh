@@ -69,7 +69,7 @@ steam_mod_def() {
     # game's own XAudio2 2.0, whose music Wine's would leave silent), and
     # dontaskagain.LAA, so it never offers to patch the game's executable
     # (Wine already gives it 4 GB: WINE_LARGE_ADDRESS_AWARE).
-    t4me) md_game=waw md_parts=sp md_dlls=d3d9 md_keep=1
+    t4me) md_game=waw md_parts=sp md_dlls=d3d9 md_keep=1 md_pad=native
           md_zip=(https://github.com/JBShady/T4M-Enhanced/releases/download/r49/d3d9.7z
                   c635e1de283d36a71f91c1ebc7fc1ab74b8017b1544ea6df13a9145123f0ce50 .) ;;
     # IW-Pad v0.1.3 (GalvarinoDev, GPL-3.0): controller support with console aim
@@ -235,9 +235,15 @@ steam_mod_le() { od -An -t "u$2" -j "$3" -N "$2" "$1" 2> /dev/null | tr -d ' \n'
 
 # Steam and retail use the same T4 executable names. The SP binary also
 # hosts Zombies. MP must never receive the SP scanner.
+# WaW 1.2-1.7 added native XInput via gpad_present / gpad_sticksConfig /
+# XInputGetState (PC WaW 1.7 has no gpad_enabled string; Steam's exe is also
+# SteamStub-packed with a .bind section and patch 1.2+/1.7 ship main/iw_22..27).
 steam_waw_controller() {
+  local exe=$1 dir=${1%/*}
   waw_has_gpad=0 s_pad=map
-  if LC_ALL=C grep -aqF 'gpad_enabled' "$1" 2>/dev/null; then
+  if LC_ALL=C grep -aEq 'gpad_present|gpad_sticksConfig|gpad_enabled|XInputGetState' "$exe" 2>/dev/null ||
+     LC_ALL=C grep -aqF '.bind' "$exe" 2>/dev/null ||
+     [ -f "$dir/main/iw_27.iwd" ] || [ -f "$dir/main/iw_22.iwd" ]; then
     waw_has_gpad=1 s_pad=native
   fi
   return 0
@@ -287,13 +293,14 @@ steam_mod_iwpad_check() {   # <game folder>
     [ -n "$match" ] && f=$match
   fi
   if [ "$s_id" = waw ] || [ "$s_id" = cod1 ]; then
-    if [ "$s_id" = waw ] && [ "${waw_has_gpad:-0}" = 1 ]; then
-      m_iwpad_warn="This $s_exe build has native controller support. Using it instead of IW-Pad."
-      return 1
-    fi
     # Validate an actual x86 PE image before selecting the bundled adapter.
-    # A truncated header used to fall through to the upstream DLL.
-    m_iwpad_warn="IW-Pad cannot load this $s_exe build. Using Siliconium's controller mapper."
+    # WaW supports all 32-bit SP builds 1.0-1.7 (SteamStub-packed & unpacked);
+    # the adapter suppresses 1.2-1.7's single-slot native gamepad at runtime.
+    if [ "$s_id" = waw ] && [ "${waw_has_gpad:-0}" = 1 ]; then
+      m_iwpad_warn="IW-Pad cannot load this $s_exe build. Using World at War's native controller support."
+    else
+      m_iwpad_warn="IW-Pad cannot load this $s_exe build. Using Siliconium's controller mapper."
+    fi
     [ "$s_part" = sp ] && [ "${s_own:-0}" = 0 ] &&
       [ -s "$kit/payload/steam/iw-pad32-auto.dll" ] &&
       [ "$(steam_mod_le "$f" 2 0)" = 23117 ] || return 1

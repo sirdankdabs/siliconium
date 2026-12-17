@@ -870,8 +870,16 @@ REG
     [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] && export SDL_JOYSTICK_HIDAPI_SWITCH=1
   fi
 
-  # Start persistent ARM64 wineserver (-p60 with no space) & Ricochet driver (winedevice-ec.exe)
-  "$WINESERVER" -p60 2>/dev/null || true
+  # Start persistent ARM64 wineserver (-p60 with no space) with the msync
+  # mach_vm_map recovery shim so uninitialized stack hints never kill wineserver.
+  local msync_shim="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
+  "$WINESERVER" -k 2>/dev/null || true
+  "$WINESERVER" -w 2>/dev/null || true
+  if [ "${MW19_MSYNC_FIX:-1}" != 0 ] && [ -f "$msync_shim" ]; then
+    DYLD_INSERT_LIBRARIES="$msync_shim" "$WINESERVER" -p60 2>/dev/null || true
+  else
+    "$WINESERVER" -p60 2>/dev/null || true
+  fi
   local drv_path=""
   drv_path=$(mw19_find_file_ci "$mw19_dir" "brynhildr.sys" 2>/dev/null || true)
   [ -z "$drv_path" ] && drv_path=$(mw19_find_file_ci "$mw19_dir" "Randgrid.sys" 2>/dev/null || true)

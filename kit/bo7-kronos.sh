@@ -166,17 +166,34 @@ bo7_ensure_depotdownloader() {
   return 0
 }
 
+bo7_stop_wineserver() {
+  local ws=${1:-"${WINESERVER:-}"} wait_pid="" i=0
+  [ -n "$ws" ] && [ -x "$ws" ] || return 0
+  "$ws" -k 2>/dev/null || true
+  "$ws" -w 2>/dev/null &
+  wait_pid=$!
+  while [ "$i" -lt 25 ] && kill -0 "$wait_pid" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 "$wait_pid" 2>/dev/null; then
+    "$ws" -k9 2>/dev/null || true
+    kill -TERM "$wait_pid" 2>/dev/null || true
+  fi
+  wait "$wait_pid" 2>/dev/null || true
+}
+
 bo7_stop() {
   pkill -TERM -f 'KronosLauncher\.exe' 2>/dev/null || true
   pkill -TERM -f 'cod25-cod\.exe' 2>/dev/null || true
   if [ -d "$bo7_crossarch_prefix" ] && [ -x "$bo7_crossarch_engine/bin/wineserver" ]; then
-    WINEPREFIX="$bo7_crossarch_prefix" "$bo7_crossarch_engine/bin/wineserver" -k 2>/dev/null || true
+    WINEPREFIX="$bo7_crossarch_prefix" bo7_stop_wineserver "$bo7_crossarch_engine/bin/wineserver"
   fi
   if [ -d "$bo7_native_prefix" ]; then
     if [ -x "$bo7_native_engine/bin/wineserver" ]; then
-      WINEPREFIX="$bo7_native_prefix" "$bo7_native_engine/bin/wineserver" -k 2>/dev/null || true
+      WINEPREFIX="$bo7_native_prefix" bo7_stop_wineserver "$bo7_native_engine/bin/wineserver"
     elif [ -x "$home/engine/bin/wineserver" ]; then
-      WINEPREFIX="$bo7_native_prefix" "$home/engine/bin/wineserver" -k 2>/dev/null || true
+      WINEPREFIX="$bo7_native_prefix" bo7_stop_wineserver "$home/engine/bin/wineserver"
     fi
   fi
   [ -x /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl ] &&
@@ -575,16 +592,16 @@ def hardware_defaults(memory, cores, tier):
         return values
     if tier >= 3:
         dlss, model, terrain = "Maximum Quality", "High Quality", "High"
-        shader, shadow, vol, ao, particles = "Default", "Medium", "QUALITY_MEDIUM", "Low", "medium"
+        shadow, vol, ao, particles = "Medium", "QUALITY_MEDIUM", "Low", "medium"
     elif tier == 2:
         dlss, model, terrain = "Balanced", "Medium Quality", "Medium"
-        shader, shadow, vol, ao, particles = "Medium", "Low", "QUALITY_LOW", "Off", "low"
+        shadow, vol, ao, particles = "Low", "QUALITY_LOW", "Off", "low"
     else:
         dlss, model, terrain = "Maximum Performance", "Low Quality", ("Very Low" if crossarch else "Low")
-        shader, shadow, vol, ao, particles = "Low", "Very_Low", "QUALITY_LOW", "Off", "very low"
+        shadow, vol, ao, particles = "Very_Low", "QUALITY_LOW", "Off", "very low"
     values.update({
         "DLSSPerfModeMP": dlss, "ModelQuality": model, "TerrainQuality": terrain,
-        "ShaderQuality": shader, "ShadowQuality": shadow, "VolumetricQuality": vol,
+        "ShadowQuality": shadow, "VolumetricQuality": vol,
         "AmbientLightingQuality": ao, "ParticleQuality": particles,
     })
     if crossarch:
@@ -615,6 +632,7 @@ preset_kv = [
     ("Resolution", f"{cfg_w}x{cfg_h}"),
     ("WindowWidth", str(cfg_w)),
     ("WindowHeight", str(cfg_h)),
+    ("ResolutionMultiplier", "100"),
     ("DisplayMode", "Fullscreen borderless window"),
     ("PreferredDisplayMode", "Fullscreen borderless window"),
     ("VSync", "disabled"),
@@ -640,9 +658,14 @@ if crossarch:
         ("EnableVelocityBasedBlur", "false"),
     ]
 
-# Enforce the crash, pacing and audio guards even on migrated profiles.
+# Enforce the Metal lighting, crash, pacing and audio guards on every launch
+# (including migrated profiles and Tier 2/3 Macs: ShaderQuality above Low can
+# produce black operator/character shading under GPTK 4.0b4 Metal 4).
 always_kv = [
+    ("ShaderQuality", "Low"),
     ("Tessellation", "0_Off"),
+    ("DxrMode@0", "Off"),
+    ("DxrMode@1", "Off"),
     ("DisableHWChangeDetection", "true"),
     ("DynamicSceneResolution", "false"),
     ("VRS", "false"),
@@ -656,6 +679,7 @@ elif not native_dlss_fg_avail or ca_dlss_fg == "0":
     always_kv.append(("DLSSFrameGeneration", "false"))
 elif ca_dlss_fg == "1":
     always_kv.append(("DLSSFrameGeneration", "true"))
+    always_kv.append(("DLSSFrameGenerationmulti", "1"))
     always_kv.append(("FSRFrameInterpolation", "false"))
 # Profile audio preset (applied once on fresh installs so Treyarch Mix / flat_cer doesn't
 # bury 3D Zombies/explosion cues, without clobbering existing user choices on v2->v3 upgrades).
@@ -673,26 +697,29 @@ profile_upgrade_kv = [
 ]
 
 def apply_pairs(text, pairs, expected=None):
-    lines = text.splitlines()
     for k, v in pairs:
-        pat = re.compile(rf'^({re.escape(k)}{"" if "@" in k else "@"}[^=]*=\s*)([^/]*?)(?=\s*(?://.*)?$)')
-        out = []
-        for l in lines:
-            m = pat.match(l)
-            if m and (expected is None or m.group(2) == expected[k]):
-                out.append(f"{m.group(1)}{v}{l[m.end():]}")
-            else:
-                out.append(l)
-        lines = out
-    return "\n".join(lines) + ("\n" if lines else "")
+        if "@" in k:
+            pat = re.compile(
+                rf'^(\ufeff?[ \t]*{re.escape(k)}(?:;[^=\r\n]*)?[ \t]*=[ \t]*)'
+                r'([^/\r\n]*?)(?=[ \t]*(?://[^\r\n]*)?\r?$)', re.MULTILINE)
+        else:
+            pat = re.compile(
+                rf'^(\ufeff?[ \t]*{re.escape(k)}@\d+(?:;[^=\r\n]*)?[ \t]*=[ \t]*)'
+                r'([^/\r\n]*?)(?=[ \t]*(?://[^\r\n]*)?\r?$)', re.MULTILINE)
+        def _sub(m, _k=k, _v=v):
+            if expected is not None and m.group(2) != expected[_k]:
+                return m.group(0)
+            return f"{m.group(1)}{_v}"
+        text = pat.sub(_sub, text)
+    return text
 
 cfg_files = glob.glob(os.path.join(pfx, "drive_c/users/*/AppData/Local/Activision/Call of Duty/players/s.1.0.cod25.txt*"))
 touched_any = False
 for path in cfg_files:
-    if not re.search(r"\.txt\d*$", path):
+    if os.path.islink(path) or not os.path.isfile(path) or not re.search(r"\.txt\d*$", path):
         continue
     try:
-        orig = open(path, "r", encoding="utf-8", errors="replace").read()
+        orig = open(path, "rb").read().decode("utf-8", "surrogateescape")
     except OSError:
         continue
     txt = orig
@@ -703,8 +730,8 @@ for path in cfg_files:
     txt = apply_pairs(txt, always_kv)
     if txt != orig:
         tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(txt)
+        with open(tmp, "wb") as f:
+            f.write(txt.encode("utf-8", "surrogateescape"))
         os.replace(tmp, path)
     touched_any = True
 
@@ -712,17 +739,17 @@ if first:
     profile_files = glob.glob(os.path.join(pfx, "drive_c/users/*/AppData/Local/Activision/Call of Duty/players/*/g.cod25.1.0.l.txt*"))
     p_kv = profile_upgrade_kv if had_v2 else profile_preset_kv
     for path in profile_files:
-        if not re.search(r"\.txt\d*$", path):
+        if os.path.islink(path) or not os.path.isfile(path) or not re.search(r"\.txt\d*$", path):
             continue
         try:
-            orig = open(path, "r", encoding="utf-8", errors="replace").read()
+            orig = open(path, "rb").read().decode("utf-8", "surrogateescape")
         except OSError:
             continue
         txt = apply_pairs(orig, p_kv)
         if txt != orig:
             tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write(txt)
+            with open(tmp, "wb") as f:
+                f.write(txt.encode("utf-8", "surrogateescape"))
             os.replace(tmp, path)
 
 if write_stamp and touched_any:
@@ -1077,24 +1104,33 @@ REG
   fi
 
   # 8. Export Apple GPTK 4 (Metal 4 on macOS 27+, Metal 3 on macOS 15-26 + MetalFX Temporal)
-  #    + D3DMetal IR & LLVM/AIR compiler optimizations + persistent isolated Metal shader cache.
+  #    + D3DMetal IR safety defaults + persistent per-config Metal shader cache.
   local mtl4_default="0"
   [ "$(bo7_macos_major)" -ge 27 ] && mtl4_default="1"
+  local nan_default="0"
+  [ "$chip_gen" -ge 3 ] && nan_default="1"
   export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
   export CX_APPLEGPTK_LIBD3DSHARED_PATH="$bo7_gptk4_dir/external/libd3dshared.dylib"
-  export D3DM_EXE_OVERRIDE="KronosBO7-native-poc"
+  export D3DM_EXE_OVERRIDE="${BO7_D3DM_EXE_OVERRIDE:-KronosBO7-native-poc}"
   export D3DM_MTL4="${BO7_D3DM_MTL4:-$mtl4_default}"
   export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
   export D3DM_ENABLE_METALFX="${BO7_METALFX:-1}"
   export D3DM_NVNGX_PATH="C:\\windows\\system32"
-  export D3DM_BOUNDS_CHECK="${BO7_D3DM_BOUNDS_CHECK:-0}"
-  export D3DM_SAMPLE_NAN_TO_ZERO="${BO7_D3DM_SAMPLE_NAN_TO_ZERO:-0}"
-  export D3DM_FLUSH_POS_INF_TO_NAN="${BO7_D3DM_FLUSH_POS_INF_TO_NAN:-0}"
+  export D3DM_BOUNDS_CHECK="${BO7_D3DM_BOUNDS_CHECK:-1}"
+  export D3DM_SAMPLE_NAN_TO_ZERO="${BO7_D3DM_SAMPLE_NAN_TO_ZERO:-$nan_default}"
+  export D3DM_FLUSH_POS_INF_TO_NAN="${BO7_D3DM_FLUSH_POS_INF_TO_NAN:-$nan_default}"
   export D3DM_POSITION_INVARIANCE="${BO7_D3DM_POSITION_INVARIANCE:-0}"
-  export AIR_DISCARD_FRAGMENT_NORETURN="${BO7_AIR_DISCARD_NORETURN:-1}"
-  export METALFE_EARLY_REASSOCIATE="${BO7_METALFE_REASSOCIATE:-1}"
-  export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="${BO7_AGX3_HOIST:-1}"
-  export DIRHELPER_USER_DIR_SUFFIX="io.siliconium.bo7.rosetta.mtl${D3DM_MTL4}"
+  if [ "${BO7_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$BO7_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
+  if [ "${BO7_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$BO7_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
+  if [ "${BO7_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$BO7_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
+  local nat_cache_tag="mtl${D3DM_MTL4}.bc${D3DM_BOUNDS_CHECK}"
+  if [ "$D3DM_SAMPLE_NAN_TO_ZERO" != "0" ] || [ "$D3DM_FLUSH_POS_INF_TO_NAN" != "0" ]; then
+    nat_cache_tag="${nat_cache_tag}.nan1"
+  fi
+  if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
+    nat_cache_tag="${nat_cache_tag}.opt1"
+  fi
+  export DIRHELPER_USER_DIR_SUFFIX="${BO7_CACHE_SUFFIX:-io.siliconium.bo7.rosetta.${nat_cache_tag}}"
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${BO7_HUD:-0}}"
   [ -x "$gpctl" ] && "$gpctl" game-mode set on >/dev/null 2>&1 || true
 
@@ -1538,8 +1574,15 @@ REG
     dm_watch_pid=$!
   fi
 
-  # 7. Start persistent ARM64 wineserver & Randgrid kernel driver service (hosted via winedevice-ec.exe)
-  "$WINESERVER" -p60 2>/dev/null || true
+  # 7. Start persistent ARM64 wineserver with the msync mach_vm_map recovery shim
+  #    & Randgrid kernel driver service (hosted via winedevice-ec.exe)
+  local msync_shim="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
+  bo7_stop_wineserver "$WINESERVER"
+  if [ "${BO7_MSYNC_FIX:-1}" != 0 ] && [ -f "$msync_shim" ]; then
+    DYLD_INSERT_LIBRARIES="$msync_shim" "$WINESERVER" -p60 2>/dev/null || true
+  else
+    "$WINESERVER" -p60 2>/dev/null || true
+  fi
   if [ -n "$randgrid_sys" ]; then
     local win_randgrid="Z:${randgrid_sys//\//\\}"
     if ! "$wine_bin" sc query lumen_randgrid_sat >/dev/null 2>&1; then
@@ -1553,23 +1596,37 @@ REG
     fi
   fi
 
-  # 8. Export Apple GPTK 4 (Metal 4 + MetalFX Temporal) + D3DMetal IR & LLVM/AIR compiler
-  #    optimizations + persistent per-backend Metal shader cache + macOS Game Mode.
+  # 8. Export Apple GPTK 4 (Metal 4 + MetalFX Temporal) + D3DMetal IR safety defaults
+  #    + persistent per-config Metal shader cache + macOS Game Mode.
+  #    - D3DM_BOUNDS_CHECK=1 avoids OOB GPU corruption/faults across all Apple Silicon GPUs.
+  #    - On M3/M4/M5+ (Dynamic Caching, AGX G15+), keep Apple's NaN/Inf guards on by default
+  #      to prevent black-character lighting artifacts; M1/M2 keep Apple7 spill defaults (0).
+  #    - Keep the three experimental LLVM/AIR overrides unset by default (opt-in via BO7_*=1)
+  #      because AGX3 hoisting/reassociation can miscompile lighting shaders on newer GPUs.
+  local nan_default="0"
+  [ "$chip_gen" -ge 3 ] && nan_default="1"
   export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
   export CX_APPLEGPTK_LIBD3DSHARED_PATH="$bo7_crossarch_engine/lib/external/libd3dshared.dylib"
-  export D3DM_EXE_OVERRIDE="KronosBO7-native-poc"
-  export D3DM_MTL4="${BO7_D3DM_MTL4:-1}"
+  export D3DM_EXE_OVERRIDE="${BO7_D3DM_EXE_OVERRIDE:-KronosBO7-native-poc}"
+  export D3DM_MTL4="$ca_mtl4"
   export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
-  export D3DM_ENABLE_METALFX="${BO7_METALFX:-1}"
+  export D3DM_ENABLE_METALFX="$ca_mfx"
   export D3DM_NVNGX_PATH="C:\\windows\\system32"
-  export D3DM_BOUNDS_CHECK="${BO7_D3DM_BOUNDS_CHECK:-0}"
-  export D3DM_SAMPLE_NAN_TO_ZERO="${BO7_D3DM_SAMPLE_NAN_TO_ZERO:-0}"
-  export D3DM_FLUSH_POS_INF_TO_NAN="${BO7_D3DM_FLUSH_POS_INF_TO_NAN:-0}"
+  export D3DM_BOUNDS_CHECK="${BO7_D3DM_BOUNDS_CHECK:-1}"
+  export D3DM_SAMPLE_NAN_TO_ZERO="${BO7_D3DM_SAMPLE_NAN_TO_ZERO:-$nan_default}"
+  export D3DM_FLUSH_POS_INF_TO_NAN="${BO7_D3DM_FLUSH_POS_INF_TO_NAN:-$nan_default}"
   export D3DM_POSITION_INVARIANCE="${BO7_D3DM_POSITION_INVARIANCE:-0}"
-  export AIR_DISCARD_FRAGMENT_NORETURN="${BO7_AIR_DISCARD_NORETURN:-1}"
-  export METALFE_EARLY_REASSOCIATE="${BO7_METALFE_REASSOCIATE:-1}"
-  export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="${BO7_AGX3_HOIST:-1}"
-  export DIRHELPER_USER_DIR_SUFFIX="io.siliconium.bo7.crossarch.mtl${D3DM_MTL4}"
+  if [ "${BO7_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$BO7_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
+  if [ "${BO7_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$BO7_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
+  if [ "${BO7_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$BO7_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
+  local ca_cache_tag="mtl${D3DM_MTL4}.bc${D3DM_BOUNDS_CHECK}"
+  if [ "$D3DM_SAMPLE_NAN_TO_ZERO" != "0" ] || [ "$D3DM_FLUSH_POS_INF_TO_NAN" != "0" ]; then
+    ca_cache_tag="${ca_cache_tag}.nan1"
+  fi
+  if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
+    ca_cache_tag="${ca_cache_tag}.opt1"
+  fi
+  export DIRHELPER_USER_DIR_SUFFIX="${BO7_CACHE_SUFFIX:-io.siliconium.bo7.crossarch.${ca_cache_tag}}"
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${BO7_HUD:-0}}"
   if [ "$ca_dlss_fg" = "1" ] || { [ "$ca_dlss_fg" = "auto" ] && [ "$gpu_tier" -ge 2 ] && [ "$D3DM_MTL4" = "1" ] && [ "$D3DM_ENABLE_METALFX" = "1" ]; }; then
     export WINE_METAL_MAX_DRAWABLES="${BO7_MAX_DRAWABLES:-3}"
@@ -1582,11 +1639,11 @@ REG
   local crt_ov="${win_cod25}\\vcruntime140,${win_cod25}\\vcruntime140_1,${win_cod25}\\msvcp140,${win_cod25}\\concrt140=n,b"
   export WINEDLLOVERRIDES="${WINEDLLOVERRIDES};${crt_ov}"
 
-  # Optional ARM64 Bridgeplay FrameGen: OFF by default in CrossArch because native
-  # Apple Metal 4 MTL4FXFrameInterpolator (DLSS Frame Generation) uses BO7's exact 3D
-  # motion vectors, depth buffer, and HUD-less separation with zero overlay overhead.
-  local fg_default="0"
-  local fg_mode="${BO7_FRAMEGEN:-$fg_default}"
+  # CrossArch uses Apple's native Metal 4 MTL4FXFrameInterpolator (BO7_DLSS_FG)
+  # instead of the Rosetta Bridgeplay optical-flow overlay (BO7_FRAMEGEN), avoiding
+  # framebufferOnly=NO copy overhead and double frame generation. Keep Bridgeplay
+  # opt-in only via BO7_CROSSARCH_BRIDGEPLAY for explicit testing.
+  local fg_mode="${BO7_CROSSARCH_BRIDGEPLAY:-0}"
   local fg_dylib="$kit/payload/bo7/libbo7-framegen-arm64.dylib"
   local fg_label="OFF"
   if [ "$fg_mode" != "0" ] && [ "$fg_mode" != "off" ] && [ -f "$fg_dylib" ]; then
@@ -1616,7 +1673,7 @@ REG
   gptk4_ver=$(bo7_gptk4_installed_version)
   local mtl_ver=3
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
-  printf '%s\n' "--- $(date) Black Ops 7 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} + FG=${fg_label}] dir=$bo7_dir cod25=$cod25_root res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} launcher=${use_launcher}" >> "$bo7_log"
+  printf '%s\n' "--- $(date) Black Ops 7 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} + DLSS_FG=${ca_dlss_fg} + Bridgeplay=${fg_label}] dir=$bo7_dir cod25=$cod25_root res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} cache=${DIRHELPER_USER_DIR_SUFFIX} launcher=${use_launcher}" >> "$bo7_log"
   printf 'session log: %s\n' "$session_log" >> "$bo7_log"
 
   local rc=0
@@ -1663,7 +1720,7 @@ REG
   unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
   "$wine_bin" sc stop lumen_randgrid_sat >/dev/null 2>&1 || true
   sleep 0.2
-  "$WINESERVER" -k 2>/dev/null || true
+  bo7_stop_wineserver "$WINESERVER"
   cleanup_ca_display
   trap - EXIT INT TERM
 

@@ -53,6 +53,7 @@ clang -O2 -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
   -o "$build/libbo7-framegen-x86_64.dylib" \
   "$root/kit/tools/bo7-framegen/overlay_shim.m"
 strip -x "$build/libbo7-framegen-x86_64.dylib"
+codesign -fs - "$build/libbo7-framegen-x86_64.dylib"
 clang -O2 -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -Wno-deprecated-declarations -Wno-unused-function -fno-objc-arc \
@@ -61,6 +62,7 @@ clang -O2 -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
   -o "$build/libbo7-framegen-arm64.dylib" \
   "$root/kit/tools/bo7-framegen/overlay_shim.m"
 strip -x "$build/libbo7-framegen-arm64.dylib"
+codesign -fs - "$build/libbo7-framegen-arm64.dylib"
 
 echo "==> Compiling BO7 Rosetta 2 3D audio listener workaround"
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
@@ -85,6 +87,14 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.
   -install_name "@rpath/$mw19_arm64" \
   -o "$build/$mw19_arm64" "$root/kit/tools/mw19-crossarch-nop.c" "$root/kit/tools/mw19-crossarch-tramp.S"
 codesign -fs - "$build/$mw19_arm64"
+
+echo "==> Compiling the MW4 ARM64 wineserver msync interposer"
+mw4_msync=libmw4-msync-vmmap.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$mw4_msync" \
+  -o "$build/$mw4_msync" "$root/kit/tools/mw4-msync-vmmap.c"
+codesign -fs - "$build/$mw4_msync"
 
 # Check before copying the kit. Wine's compressed overlay must pass the same
 # deployment, shader and privacy gates as the unpacked files in the app.
@@ -156,9 +166,10 @@ chmod 755 "$app/Contents/Resources/ShortcutLauncher"
 cp "$root/CHANGELOG.md" "$app/Contents/Resources/CHANGELOG.md"   # "What's new" after an update
 ditto "$root/kit" "$app/Contents/Resources/kit"
 # Build into scratch space. Packaging must not rewrite the checked-in payloads.
-mkdir -p "$app/Contents/Resources/kit/payload/mw19"
+mkdir -p "$app/Contents/Resources/kit/payload/mw19" "$app/Contents/Resources/kit/payload/mw4"
 cp "$build"/libbo7-framegen-{x86_64,arm64}.dylib "$build"/libbo7-rosetta-audio-x86_64.dylib "$app/Contents/Resources/kit/payload/bo7/"
 cp "$build/libmw19-rosetta-nop-x86_64.dylib" "$build/$mw19_arm64" "$app/Contents/Resources/kit/payload/mw19/"
+cp "$build/$mw4_msync" "$app/Contents/Resources/kit/payload/mw4/"
 bo3_hosts="$app/Contents/Resources/kit/payload/bo3/1 - Install/BO3MacFix"
 bash "$root/bo3/BO3MacFix/scripts/host-tools.sh" "$bo3_hosts"
 # BO2 preparation and cache migration must work without a source checkout.
@@ -172,16 +183,29 @@ LC_ALL=C grep -aFq 'BO2 pipeline profile' "$app/Contents/Resources/kit/payload/d
 # Deployment targets alone cannot catch unguarded weak imports in Wine.
 native_kit="$app/Contents/Resources/kit"
 /usr/bin/python3 -I "$root/engine/native-wine-compat.py" "$native_kit"
-for resource in "$overlay" tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,crossarch-overlay}.sh \
+for resource in "$overlay" bo7-kronos.sh mw4.sh mw19.sh uninstall.sh \
+                tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,crossarch-overlay,steam-games,steam-mods}.sh \
+                tools/iw8-defaults.py payload/iw8mod/{version.dll,Bots.gsc} payload/iw8mod/lua_addon/ui/LUIRoot.lua \
+                payload/steam/iw-pad32-auto.dll \
                 payload/mw19/mw19-settings-guard.exe payload/mw19/wine-arm64ec-guest-context.bsdiff \
                 payload/bo7/party-check payload/bo7/native-wine/x86_64-unix/winecoreaudio.so; do
   [ -s "$native_kit/$resource" ] && cmp -s "$root/kit/$resource" "$native_kit/$resource" ||
     { echo "Missing or mismatched native Wine resource $resource" >&2; exit 1; }
 done
 [ -x "$native_kit/payload/bo7/party-check" ] || exit 1
+[ -x "$app/Contents/Helpers/MW4DialogueKeys" ] || exit 1
+cmp "$build/libbo7-framegen-x86_64.dylib" "$native_kit/payload/bo7/libbo7-framegen-x86_64.dylib"
+lipo -verify_arch x86_64 "$native_kit/payload/bo7/libbo7-framegen-x86_64.dylib"
+codesign --verify --strict "$native_kit/payload/bo7/libbo7-framegen-x86_64.dylib"
+cmp "$build/libbo7-framegen-arm64.dylib" "$native_kit/payload/bo7/libbo7-framegen-arm64.dylib"
+lipo -verify_arch arm64 "$native_kit/payload/bo7/libbo7-framegen-arm64.dylib"
+codesign --verify --strict "$native_kit/payload/bo7/libbo7-framegen-arm64.dylib"
 cmp "$build/$mw19_arm64" "$native_kit/payload/mw19/$mw19_arm64"
 lipo -verify_arch arm64 "$native_kit/payload/mw19/$mw19_arm64"
 codesign --verify --strict "$native_kit/payload/mw19/$mw19_arm64"
+cmp "$build/$mw4_msync" "$native_kit/payload/mw4/$mw4_msync"
+lipo -verify_arch arm64 "$native_kit/payload/mw4/$mw4_msync"
+codesign --verify --strict "$native_kit/payload/mw4/$mw4_msync"
 # Finder metadata must not end up in the app (or its release zip)
 find "$app" -name '.DS_Store' -delete
 find "$app" -name '._*' -delete

@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.5.7 - MW4 icons and unpacking, BO7 Metal 4 fixes and Warzone Bot Manager
+
+### Modern Warfare 4
+
+Fixed corrupted multicolor keycap icons across campaign gameplay and dialogue prompts by enabling D3DMetal bounds checking on the CrossArch path. Native key icons now render cleanly by default; **Show MAYHEM dialogue keys in game** remains available in settings if you still want the optional **3, 4, 5** overlay.
+
+Fixed a `wineserver` virtual-memory mapping stall (`msync`) that could leave **Unpacking** hanging for several minutes, added a live elapsed timer during unpacking, and improved automatic startup stall recovery before Metal initializes. Graphics presets now adapt to your Apple Silicon tier while preserving `ShaderQuality` and `ShadingQuality` safeguards for clean faces and eyes. Triple buffering improves 1% lows and reduces hitches during heavy firefights, and a new resolution picker lets you choose **Automatic**, **1920 × 1080**, **2560 × 1440**, or **Keep desktop resolution** with reliable HiDPI and refresh-rate restoration on exit.
+
+### Black Ops 7
+
+Addressed black character shading and `MTLCompilerService` compute-shader crashes reported on newer Apple Silicon (including M5 Pro on macOS 27.3 beta). Removed experimental LLVM/AIR compiler overrides by default, enabled D3DMetal bounds checking and NaN/Inf guards on M3 and newer GPUs with isolated shader caches, and kept `ShaderQuality = Low` and `DxrMode = Off` enforced on every launch, including migrated profiles.
+
+Fixed a deterministic benchmark crash on CrossArch Metal 4 (`PresentMTL4` / `FGProxyDrawable`) by adding Metal 4 drawable and command-queue hooks and keeping the Bridgeplay overlay separated for Rosetta 2 only, while CrossArch uses native Metal 4 frame generation. Added **GPTK 4 renderer** (**Automatic**, **Metal 4**, **Metal 3**) and **Frame generation (DLSS)** (**Automatic**, **On**, **Off**) selectors in settings, added the `wineserver` `msync` guard, improved `wineserver` shutdown when switching runtimes, and updated runtime reset to clear all new BO7 settings cleanly.
+
+### Warzone and Modern Warfare (2019)
+
+Added an **In-Game Bot Manager** directly to the IW8-Mod pause menu (**Esc** on keyboard, **Options / Start** on controller, or **RB / R1** or **F6** on the pause screen) with full controller navigation and a quick notice in Siliconium. Adjust bot counts, difficulty (**Recruit** through **Veteran** or **Mixed**), target team, one-click presets, auto-spawn on match start, and AI behavior toggles without typing console commands. When missing, Siliconium now installs and updates the bundled IW8-Mod client (`version.dll`), `Bots.gsc`, and `LUIRoot.lua` automatically while preserving your custom edits.
+
+Fixed two Verdansk 1.44 CrossArch crashes during Pre-Match to helicopter infiltration transitions and dynamic map streaming (unloaded Havok geometry raycasts and concurrent `Mem_Paged` fastfile writes), and enabled the `wineserver` `msync` recovery shim across both Warzone and MW2019 CrossArch. Improved Warzone bot stability and pacing by enforcing the Warzone bot cap cleanly, reclaiming dead/spectator slots, routing behavior toggles through a non-cheat bridge, and upgrading Warzone bots so they spawn armed and engage actively according to their selected difficulty.
+
+### World at War
+
+Expanded **IW-Pad** support across all 32-bit World at War Campaign and Zombies builds (**1.0–1.7**, Steam and Offline) for wired and Bluetooth controllers (Xbox, PlayStation, Switch, 8BitDo, Logitech and generic XInput/DirectInput pads), with full console aim assist and lock-on, proper handling alongside **T4M-Enhanced**, clean fallback to native 1.2+ controller support when needed, and smarter automatic PlayStation vs. Xbox button icon detection.
+
+### App updates and interface
+
+Unified Markdown rendering between the **Update Available** popup and the **What’s new** sheet so headings (`##`, `###`), bold text, inline code, lists, and tables format consistently everywhere.
+
 ## 1.5.6 - Modern Warfare 4, ARM64 and performance improvements
 
 ### Modern Warfare 4

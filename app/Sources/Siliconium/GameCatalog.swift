@@ -370,7 +370,7 @@ struct SteamTitle: Identifiable {
 
     /// Classic, WaW, MW2 and MW3 campaigns: one fix for all supported titles
     static let iwPad = Mod(id: "iwpad", title: "IW-Pad", parts: "Campaign",
-        about: "Real controller support for the campaign (analog sticks, console aim assist, Xbox/PlayStation button prompts, menu navigation, and sensitivity/deadzone settings under Options > Controls > Look) in place of Siliconium's keyboard-and-mouse controller mapping; keyboard and mouse keep working. Supports wired and Bluetooth controllers on CoD1 (1.1/1.5), United Offensive (1.41), CoD2 (1.3), 64-bit/32-bit MW2 & MW3, plus compatible 32-bit World at War campaign and Zombies builds. World at War uses native controller support when present. Multiplayer uses its own input path. Siliconium downloads it from its GitHub release the first time and takes its files out of the game's folder when the game quits.",
+        about: "Real controller support for the campaign (analog sticks, console aim assist, Xbox/PlayStation button prompts, menu navigation, and sensitivity/deadzone settings under Options > Controls > Look) in place of Siliconium's keyboard-and-mouse controller mapping; keyboard and mouse keep working. Supports wired and Bluetooth controllers (Xbox, PlayStation, Nintendo Switch, 8BitDo, Logitech and generic XInput/DirectInput pads) on CoD1 (1.1/1.5), United Offensive (1.41), CoD2 (1.3), 64-bit/32-bit MW2 & MW3, and all 32-bit World at War Campaign & Zombies builds (1.0–1.7, Steam & Offline). Multiplayer uses its own input path. Siliconium downloads it from its GitHub release the first time and takes its files out of the game's folder when the game quits.",
         source: "https://github.com/GalvarinoDev/IW-Pad", license: "GPL-3.0 (by GalvarinoDev, adapted for WaW/MW3 x86 by Siliconium)")
 
     /// Modern Warfare 2 (2009) Steam: Modern Warfare 2 Enhanced (github.com/stxlvn/mw2_enhanced)
@@ -678,7 +678,7 @@ struct OwnGameTitle: Identifiable {
         .init(id: "mw4", title: "Call of Duty: Modern Warfare 4", year: "2026", badge: "MW4",
               colors: [Color(red: 0.36, green: 0.72, blue: 0.42), Color(red: 0.05, green: 0.14, blue: 0.08)],
               folderKey: "OWN_MW4_DIR", altExes: ["sp26-cod.exe"],
-              known: "Allow 1–2 minutes for the first launch. Siliconium unpacks the game in a separate folder and uses Wine 12 ARM64 with MetalFX.",
+              known: "Startup can take a few minutes. In MAYHEM, the default dialogue keys are 3, 4 and 5 from top to bottom.",
               mode: .init(id: "sp", title: "Campaign", exe: "sp26/sp26-cod.exe")),
     ]
 }
@@ -696,25 +696,47 @@ struct IW8Folder {
     let isVerdansk: Bool
     let clientProblem: String?
 
-    init(_ folder: URL) {
+    init(_ folder: URL, bundledClient: URL) {
         hasDriver = Self.hasFile(in: folder, named: ["brynhildr.sys", "Randgrid.sys"])
         isVerdansk = Self.isVerdansk(in: folder)
-        if isVerdansk && !Self.hasFile(in: folder, named: ["version.dll"], nonEmptyRegular: true) {
-            clientProblem = "Verdansk v1.44 needs the IW8-Mod client. Install its version.dll next to ModernWarfare.exe."
-        } else {
-            clientProblem = nil
+        clientProblem = Self.checkClient(in: folder, bundledClient: bundledClient)
+    }
+
+    /// The launcher installs the bundled client only when the destination is absent.
+    private static func checkClient(in folder: URL, bundledClient: URL) -> String? {
+        let fm = FileManager.default
+        func valid(_ file: URL) throws -> Bool {
+            // Read the entry itself so a link, even a dangling one, blocks installation.
+            let attrs = try fm.attributesOfItem(atPath: file.path)
+            return attrs[.type] as? FileAttributeType == .typeRegular && (attrs[.size] as? Int ?? 0) > 0
         }
+        let unreadable = "Siliconium couldn’t check version.dll. Check the permissions on your Warzone folder."
+        var name = "version.dll"
+        if (try? folder.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?.volumeSupportsCaseSensitiveNames != false {
+            guard let entries = try? fm.contentsOfDirectory(atPath: folder.path) else { return unreadable }
+            let matches = entries.filter { $0.lowercased() == name }
+            guard matches.count <= 1 else { return "Keep only one copy of version.dll next to ModernWarfare.exe." }
+            name = matches.first ?? name
+        }
+        do {
+            guard try valid(folder.appendingPathComponent(name)) else {
+                return "The existing version.dll must be a nonempty regular file. Move it aside so Siliconium can install the IW8-Mod client when you play."
+            }
+        } catch CocoaError.fileReadNoSuchFile {
+            guard (try? valid(bundledClient)) == true else {
+                return "The IW8-Mod client is missing. Reinstall Siliconium or place version.dll next to ModernWarfare.exe."
+            }
+        } catch {
+            return unreadable
+        }
+        return nil
     }
 
     /// Match the launcher on case-sensitive volumes as well as standard APFS.
-    static func hasFile(in folder: URL, named names: [String], nonEmptyRegular: Bool = false) -> Bool {
+    static func hasFile(in folder: URL, named names: [String]) -> Bool {
         let fm = FileManager.default
         func exists(_ name: String) -> Bool {
             let url = folder.appendingPathComponent(name)
-            if nonEmptyRegular {
-                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
-                return values.isRegularFile == true && (values.fileSize ?? 0) > 0
-            }
             var directory: ObjCBool = false
             return fm.fileExists(atPath: url.path, isDirectory: &directory) && !directory.boolValue
         }
@@ -1331,23 +1353,23 @@ struct SteamTitlePatch: Identifiable {
         case "mw4":
             return [
                 SteamTitlePatch(key: "MW4_D3DM_MTL4", defaultOn: true, title: "Apple Metal 4 Backend (D3DM_MTL4)",
-                    info: "Uses Apple GPTK 4's native Metal 4 backend (D3DM_MTL4=1) with persistent per-backend shader caching and LLVM/AIR shader optimizations. Turn off only if troubleshooting a Metal 4 regression."),
+                    info: "Uses Apple GPTK 4's native Metal 4 backend (D3DM_MTL4=1) with bounds-checked shaders and persistent per-backend shader caching. Turn off only if troubleshooting a Metal 4 regression."),
                 SteamTitlePatch(key: "MW4_METALFX", defaultOn: true, title: "MetalFX Temporal Upscaling (DLSS)",
                     info: "Enables Apple MetalFX Temporal upscaling (D3DM_ENABLE_METALFX=1) via nvngx-on-metalfx for crisp visuals and higher frame rates across Apple Silicon M1–M6+ Macs."),
                 SteamTitlePatch(key: "MW4_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
-                    info: "Applies a one-time tier-tuned preset (M1–M6+, GPU cores, unified memory) for ResolutionMultiplier=100, DLSS, aniso 16x, VideoMemoryScaleMP, and RendererWorkerCount, plus Metal safety locks (Tessellation/DXR/VRS Off) while preserving your in-game graphics choices."),
+                    info: "Sets graphics and audio defaults for your Mac on first setup. To prevent lighting glitches on faces and eyes, Siliconium keeps Shader Quality and Shading Quality on Low at every launch, even with this preset off. Metal and audio compatibility fixes also stay active."),
                 SteamTitlePatch(key: "MW4_HUD", defaultOn: false, title: "Metal Performance HUD",
                     info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Call of Duty: Modern Warfare 4."),
                 displayMode
             ]
         case "bo7":
             return [
-                SteamTitlePatch(key: "BO7_FRAMEGEN", offValue: "0", onValue: "2", defaultOn: false, title: "Bridgeplay 2x Frame Generation (Auto on M3+/M4+/M5+ Pro & Max/Ultra)",
-                    info: "Native Metal optical-flow 2x Frame Generation. Auto-adapts by Apple Silicon tier (off by default on M1/M2 base/Pro for lowest latency and highest real FPS; on by default on M3 Pro 18c+, M4/M5 Pro, and Max/Ultra Macs). Toggle to force on or off."),
+                SteamTitlePatch(key: "BO7_FRAMEGEN", offValue: "0", onValue: "2", defaultOn: false, title: "Bridgeplay 2x Frame Generation (Rosetta 2 only)",
+                    info: "Optical-flow 2x Frame Generation for the Rosetta 2 engine (auto on M3+/M4+/M5+ Pro & Max/Ultra in Rosetta 2). CrossArch uses Apple's native Metal 4 Frame Generation under Black Ops 7 Runtime instead."),
                 SteamTitlePatch(key: "BO7_METALFX", defaultOn: true, title: "MetalFX Temporal Upscaling (D3DMetal 4)",
                     info: "Enables Apple MetalFX Temporal upscaling (D3DM_ENABLE_METALFX=1) via Apple GPTK 4 for crisp visuals and higher base FPS."),
                 SteamTitlePatch(key: "BO7_USE_LAUNCHER", defaultOn: true, title: "Open Kronos Launcher UI before game",
-                    info: "Opens KronosLauncher.exe first (mods, Carry-Forward, player name, updates). Clicking Play inside Kronos launches cod25-cod.exe with full Siliconium optimizations (auto 1x display switch + HiDPI restore and Bridgeplay 2x FrameGen). Turn off to launch cod25-cod.exe directly."),
+                    info: "Opens KronosLauncher.exe first (mods, Carry-Forward, player name, updates). Clicking Play inside Kronos launches cod25-cod.exe with full Siliconium optimizations (auto 1x display switch + HiDPI restore). Turn off to launch cod25-cod.exe directly."),
                 SteamTitlePatch(key: "BO7_HUD", defaultOn: false, title: "Metal Performance HUD",
                     info: "Shows Apple's live Metal FPS and frame-time overlay while playing Black Ops 7.")
             ]

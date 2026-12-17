@@ -90,7 +90,7 @@ Choose the full installation folder. Use these files to identify it.
 | Call of Duty 4 (CoD4X) | `iw3mp.exe`, `main/`, `zone/` |
 | Infinite Warfare (IW7-Mod) | `iw7_ship.exe`, `common.ff`, `main/` |
 | Modern Warfare Remastered (Horizon MW) | `h1_mp64_ship.exe`, `main/` or `zone/` *(HMW Launcher 2.x built in)* |
-| Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe` and `version.dll`, plus `_StartGame.bat` if required by your build. Driverless 1.44 can use FEX. Builds 1.64 and 1.67 with a driver need a local GPTK 4 import. |
+| Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe`, plus `_StartGame.bat` if required by your build. Siliconium installs missing copies of `version.dll`, `Bots.gsc`, and the in-game Bot Manager pause-menu addon when you play. Driverless 1.44 can use FEX. Builds 1.64 and 1.67 with a driver need a local GPTK 4 import. |
 | Black Ops III (BOIII / Ezz) | `BlackOps3.exe`, `zone/` *(use Ezz’s launcher)* |
 | Call of Duty, United Offensive, CoD 2 | `CoDSP.exe`, `CoDUOSP.exe`, `CoD2SP_s.exe` or `CoD2SP.exe` |
 | CoD 4, World at War, MW2, MW3 | `iw3sp.exe`, `CoDWaW.exe`, `iw4sp.exe`, `iw5sp.exe` |

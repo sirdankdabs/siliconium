@@ -303,7 +303,7 @@ struct SettingsView: View {
                         DisclosureGroup("Controller support by game") {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("Call of Duty, United Offensive, Call of Duty 2, Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 use Siliconium’s controller mapping. IW3SP-MOD and IW-Pad add native support where available.")
-                                Text("World at War 1.2+ supports controllers directly. The original 1.0 release uses Siliconium’s mapping or IW-Pad for native input and console aim assist.")
+                                Text("World at War Campaign & Zombies (1.0–1.7, Steam and Offline) support all wired and Bluetooth controllers with console aim assist, button icons, and menu navigation via IW-Pad, or native 1.2+ XInput without mods.")
                                 Text("Black Ops II, Ghosts, Advanced Warfare, Modern Warfare Remastered, WWII, Modern Warfare (2019), Modern Warfare 2 Remastered and Modern Warfare 4 support controllers directly.")
                             }
                             .font(.callout).foregroundStyle(.secondary)
@@ -384,7 +384,10 @@ struct SteamTitleSettingsView: View {
     @State private var wawIcons = "auto"
     @State private var confirmMW19Reset = false
     @State private var bo7Engine = "auto"
+    @State private var bo7Metal = "auto"
+    @State private var bo7DlssFg = "auto"
     @State private var mw4DlssFg = "auto"
+    @State private var mw4Resolution = ""
     @State private var mw4ReflectionStages = "keep"
     @State private var mw4DialogueKeys = false
     @State private var mw4ScreenAccess = false
@@ -434,7 +437,10 @@ struct SteamTitleSettingsView: View {
         wmglStretch = "1"
         wawIcons = "auto"
         bo7Engine = "auto"
+        bo7Metal = "auto"
+        bo7DlssFg = "auto"
         mw4DlssFg = "auto"
+        mw4Resolution = ""
         mw4ReflectionStages = "keep"
         mw4DialogueKeys = false
         if target.id == "mw19" { iw8 = IW8Preferences() }
@@ -454,6 +460,7 @@ struct SteamTitleSettingsView: View {
             } else if target.id == "mw19" {
                 IW8RuntimeControls(preferences: $iw8, warzone: false)
             } else if target.id == "mw4" {
+                mw4PlaySettings
                 Section("Apple Game Porting Toolkit 4") {
                     BO7GPTK4Card(compact: true, gameLabel: "Call of Duty: Modern Warfare 4")
                 }
@@ -549,6 +556,31 @@ struct SteamTitleSettingsView: View {
                         Text("CrossArch · Wine 12 ARM64").tag("crossarch")
                         Text("Rosetta 2 · Wine 11").tag("rosetta")
                     }
+                    let bo7UsingCrossArch = bo7Engine != "rosetta" && state.bo7Status.crossArchInstalled
+                    let supportsMetal4 = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+                    let bo7AutoMetal = (bo7UsingCrossArch || supportsMetal4) ? 4 : 3
+                    let bo7UsesMetal4 = bo7Metal == "1" || (bo7Metal == "auto" && bo7AutoMetal == 4)
+                    Picker("GPTK 4 renderer", selection: $bo7Metal) {
+                        Text("Automatic (Metal \(bo7AutoMetal))").tag("auto")
+                        Text("Metal 4 · macOS 27+").tag("1").disabled(!supportsMetal4)
+                        Text("Metal 3").tag("0")
+                    }
+                    Picker("Frame generation (DLSS)", selection: $bo7DlssFg) {
+                        Text("Automatic").tag("auto")
+                        Text("On").tag("1")
+                        Text("Off").tag("0")
+                    }
+                    .disabled(!bo7UsingCrossArch || !bo7UsesMetal4 || patches["BO7_METALFX"] == false)
+                    if !bo7UsingCrossArch {
+                        Text("Native Metal 4 frame generation requires CrossArch. Rosetta 2 uses Bridgeplay under Patches.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else if !bo7UsesMetal4 || patches["BO7_METALFX"] == false {
+                        Text("Enable Metal 4 and MetalFX to use native Metal 4 frame generation.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text("Automatic uses your Mac’s GPU to decide when to enable native Metal 4 frame generation. Choose Off for lower input latency.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                     if bo7Engine == "rosetta" {
                         Text("Rosetta 2 uses Wine 11 in a separate Wine prefix.")
                             .font(.callout).foregroundStyle(.secondary)
@@ -581,25 +613,6 @@ struct SteamTitleSettingsView: View {
                 }
             } else if target.id == "mw4" {
                 Section("Modern Warfare 4 Runtime") {
-                    Toggle("Show keyboard labels over corrupted dialogue icons", isOn: $mw4DialogueKeys)
-                        .onChange(of: mw4DialogueKeys, initial: true) { _, enabled in
-                            mw4ScreenAccess = enabled && CGPreflightScreenCaptureAccess()
-                        }
-                        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                            if mw4DialogueKeys { mw4ScreenAccess = CGPreflightScreenCaptureAccess() }
-                        }
-                    Text("For default keyboard bindings in 16:9 fullscreen. Requires Screen Recording access to check a narrow strip of the game window. No images or audio are saved.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if mw4DialogueKeys && !mw4ScreenAccess {
-                        Button("Allow screen access for dialogue labels…") {
-                            mw4ScreenAccess = CGRequestScreenCaptureAccess()
-                        }
-                        Button("Open Screen Recording in Privacy & Security…") {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                                NSWorkspace.shared.open(url)
-                            }
-                        }
-                    }
                     Picker("Frame generation (DLSS)", selection: $mw4DlssFg) {
                         Text("Automatic").tag("auto")
                         Text("On").tag("1")
@@ -635,6 +648,45 @@ struct SteamTitleSettingsView: View {
         .scrollContentBackground(.hidden)
     }
 
+    private var mw4PlaySettings: some View {
+        Section("Campaign") {
+            Picker("Fullscreen resolution", selection: $mw4Resolution) {
+                Text("Automatic").tag("")
+                Text("1920 × 1080").tag("1920 1080")
+                Text("2560 × 1440").tag("2560 1440")
+                Text("Keep desktop resolution").tag("none")
+                if let saved = state.settings["MW4_RES"], !["", "none", "1920 1080", "2560 1440"].contains(saved) {
+                    Text("Custom (\(saved))").tag(saved)
+                }
+            }
+            Text("Automatic follows Smart display mode. Choose 1080p for smoother play or 1440p for more detail. Your desktop resolution returns when you quit.")
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle("Show MAYHEM dialogue keys in game", isOn: $mw4DialogueKeys)
+                .onChange(of: mw4DialogueKeys, initial: true) { _, enabled in
+                    mw4ScreenAccess = enabled && CGPreflightScreenCaptureAccess()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    if mw4DialogueKeys { mw4ScreenAccess = CGPreflightScreenCaptureAccess() }
+                }
+            Text("Native key icons are enabled by default. Turn this on only if you still want extra 3, 4 and 5 labels in 16:9 fullscreen on your main display.")
+                .font(.caption).foregroundStyle(.secondary)
+            if mw4DialogueKeys {
+                Text("Screen Recording access lets Siliconium check a narrow strip of MW4 for these icons. No images or audio are saved.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !mw4ScreenAccess {
+                    Button("Allow screen access for dialogue labels…") {
+                        mw4ScreenAccess = CGRequestScreenCaptureAccess()
+                    }
+                    Button("Open Screen Recording in Privacy & Security…") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private var controllerNote: String {
         switch target.id {
         case "cod1", "uo", "cod2":
@@ -642,7 +694,7 @@ struct SteamTitleSettingsView: View {
         case "cod4":
             "Call of Duty 4 uses Siliconium's controller mapping by default, or native gamepad support with aim assist when IW3SP-MOD is selected for Campaign."
         case "waw":
-            "Button icons apply to IW-Pad in Campaign and Zombies on compatible older builds. Connect your controller before launch for automatic detection. Multiplayer and builds with built-in controller support use their usual prompts."
+            "IW-Pad supports all 32-bit World at War Campaign and Zombies builds (1.0–1.7, Steam & Offline) across Xbox, PlayStation, Switch, 8BitDo, Logitech and generic wired/Bluetooth controllers, with console aim assist, menu navigation, and Xbox/PlayStation button icons. Connect your controller before launch for automatic icon detection."
         case "bo3":
             "Connect your controller before opening Steam. For a Bluetooth Switch Pro, Xbox or PlayStation controller, check Input Monitoring using the link below. If input doubles, check whether Steam Input is also mapping the controller."
         case "mw19": IW8Preferences.controllers
@@ -672,9 +724,14 @@ struct SteamTitleSettingsView: View {
         if target.id == "bo7" {
             let eng = s["BO7_ENGINE"] ?? "auto"
             bo7Engine = (eng == "crossarch" || eng == "rosetta") ? eng : "auto"
+            let mtl = s["BO7_D3DM_MTL4"] ?? "auto"
+            bo7Metal = (mtl == "1" || mtl == "0") ? mtl : "auto"
+            let fg = s["BO7_DLSS_FG"] ?? "auto"
+            bo7DlssFg = (fg == "1" || fg == "0") ? fg : "auto"
         }
         if target.id == "mw4" {
             let fg = s["MW4_DLSS_FG"] ?? "auto"
+            mw4Resolution = s["MW4_RES"] ?? ""
             let stages = s["MW4_REFLECTION_STAGES"] ?? "keep"
             mw4ReflectionStages = (stages == "1" || stages == "2") ? stages : "keep"
             mw4DialogueKeys = s["MW4_DIALOGUE_KEYS"] == "1"
@@ -723,11 +780,16 @@ struct SteamTitleSettingsView: View {
         if target.id == "mw19" { iw8.save(to: &state.settings.values, warzone: false) }
         if target.id == "bo7" {
             state.settings["BO7_ENGINE"] = bo7Engine == "auto" ? nil : bo7Engine
+            state.settings["BO7_D3DM_MTL4"] = bo7Metal == "auto" ? nil : bo7Metal
+            state.settings["BO7_DLSS_FG"] = bo7DlssFg == "auto" ? nil : bo7DlssFg
         }
         if target.id == "mw4" {
+            state.settings["MW4_RES"] = mw4Resolution.isEmpty ? nil : mw4Resolution
             state.settings["MW4_DLSS_FG"] = mw4DlssFg == "auto" ? nil : mw4DlssFg
             state.settings["MW4_REFLECTION_STAGES"] = mw4ReflectionStages == "keep" ? nil : mw4ReflectionStages
-            state.settings["MW4_DIALOGUE_KEYS"] = mw4DialogueKeys ? "1" : nil
+            if mw4DialogueKeys != (s["MW4_DIALOGUE_KEYS"] == "1") {
+                state.settings["MW4_DIALOGUE_KEYS"] = mw4DialogueKeys ? "1" : "0"
+            }
         }
         if fps == "global" {
             state.settings[maxFpsKey] = nil

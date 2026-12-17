@@ -179,6 +179,15 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     static func main() {
         let args = CommandLine.arguments
+        // Check ownership across Spaces, including minimized windows.
+        // Startup recovery never needs screen capture or its permissions.
+        if args.count == 3, args[1] == "--startup-window" {
+            guard let id = pid_t(args[2]), id > 1, kill(id, 0) == 0,
+                  let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String:Any]],
+                  let state = MW4StartupWindow.status(windows, pid: id) else { exit(2) }
+            print(state)
+            return
+        }
         guard args.count == 3, args[1] == "--pid", let id = pid_t(args[2]), id > 1 else {
             log("usage: prompts --pid <Wine window owner PID>")
             exit(2)

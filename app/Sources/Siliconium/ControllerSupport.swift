@@ -39,15 +39,16 @@ enum BluetoothControllerAccess {
     }
 
     /// Wine exposes both families through XInput. Use the Mac's device
-    /// identity at launch, before that distinction is lost. For ambiguous
-    /// configurations leave IW-Pad's existing gpad_ps_glyphs setting alone.
+    /// identity at launch, before that distinction is lost. For mixed or
+    /// unknown setups leave IW-Pad's existing gpad_ps_glyphs setting alone.
     static func wawButtonIcons(preference: String?) -> String? {
         if preference == "xbox" || preference == "playstation" { return preference }
-        let vendors = Set(controllers().map {
-            (IOHIDDeviceGetProperty($0, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue ?? 0
-        })
+        let vendors = Set(controllers().compactMap {
+            (IOHIDDeviceGetProperty($0, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue
+        }.filter { $0 != 0 })
+        if vendors.isEmpty { return nil }
         if vendors == [0x054c] { return "playstation" }
-        if vendors == [0x045e] { return "xbox" }
+        if !vendors.contains(0x054c) { return "xbox" }
         return nil
     }
 
