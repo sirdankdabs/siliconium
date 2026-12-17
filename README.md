@@ -15,6 +15,7 @@
 <p align="center">
   <a href="https://github.com/sirdankdabs/siliconium/releases/latest"><b>Download for Mac</b></a> ·
   <a href="#quick-start">Quick start</a> ·
+  <a href="#macos-compatibility">macOS compatibility</a> ·
   <a href="#games-and-performance">Games &amp; FPS</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#faq">FAQ</a> ·
@@ -65,8 +66,6 @@ You’ll need an **Apple silicon Mac** (M1 or newer), **macOS 15 or later**, Ros
 
 [Steam](docs/assets/library-steam.png) · [Battle.net](docs/assets/library-battlenet.png) · [Plutonium](docs/assets/library-plutonium.png) · [Your Own Game Files](docs/assets/library-offline.png) · [Setup guide](docs/SETUP.md)
 
-**Modern Warfare 4 and CrossArch** require macOS 27 or later and the complete [Game Porting Toolkit 4 disk image](https://developer.apple.com/games/game-porting-toolkit/). Import it once in the game’s settings. Siliconium shares it across supported games.
-
 <details>
 <summary><b>Stores, external drives and offline play</b></summary>
 
@@ -102,6 +101,22 @@ Choose the full installation folder. Use these files to identify it.
 | Modern Warfare 4 | `sp26/sp26-cod.exe` or the `sp26` folder containing `sp26-cod.exe` |
 
 </details>
+
+## macOS compatibility
+
+**Only Modern Warfare 4 requires macOS 27 or later.** On macOS 15 and 26, the other games below can use Rosetta 2 with [Game Porting Toolkit 4](https://developer.apple.com/games/game-porting-toolkit/) (GPTK 4).
+
+| Game | macOS 15 and 26 | macOS 27+ |
+|:---|:---|:---|
+| Modern Warfare (2019) | Rosetta 2 | **Rosetta 2** or CrossArch |
+| Warzone · Verdansk 1.44 | Rosetta 2 or FEX | **Rosetta 2**, CrossArch or FEX |
+| Warzone · Caldera 1.64 | Rosetta 2 | **Rosetta 2** or CrossArch |
+| Black Ops 7 | Rosetta 2 | **CrossArch** or Rosetta 2 |
+| Modern Warfare 4 | Unavailable | **CrossArch** only |
+
+To enable CrossArch on macOS 27+, import the full GPTK 4 disk image once in any supported game’s settings. **Automatic** then selects the engine in **bold**.
+
+CrossArch is experimental for MW2019 and Warzone. Driverless builds of Verdansk 1.44 can also use FEX + Mullion without GPTK 4. [Engine setup](docs/SETUP.md#graphics-and-engines)
 
 ## Games and performance
 
