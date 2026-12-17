@@ -14,6 +14,7 @@ while IFS=$'\t' read -r source game mode exe mods; do
   printf '%s\t%s\t%s\t%s\t%s' "$source" "$game" "$mode" "$exe" "$mods"
   case "$source:$game" in
     Own:mw19) [ -f "$kit/mw19.sh" ] ;;
+    Own:mw4) [ -f "$kit/mw4.sh" ] ;;
     Steam:*|Own:*)
       steam_title "$game" "$mode" || { echo "Unknown $game-$mode" >&2; exit 1; }
       [ "$s_exe" = "$exe" ] || { echo "Mismatch for $game-$mode ($s_exe vs $exe)" >&2; exit 1; }

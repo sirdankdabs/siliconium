@@ -12,21 +12,39 @@ build="$root/.build"
 echo "==> Compiling the app"
 swift_args=(-c release -Xswiftc -file-prefix-map -Xswiftc "$root=." --package-path "$root/app" --scratch-path "$build/swift")
 if [ -n "${SDKROOT:-}" ]; then swift_args+=(--sdk "$SDKROOT"); fi
+# On macOS 27+ CommandLineTools, SwiftUI headers reference SwiftUIMacros which ships inside Xcode's MacOSX.platform
+if [ -d "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins" ]; then
+  swift_args+=(-Xswiftc -plugin-path -Xswiftc "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins")
+fi
 swift build "${swift_args[@]}"
 bin=$(swift build "${swift_args[@]}" --show-bin-path)/Siliconium
 
-echo "==> Drawing the icon"
-rm -rf "$build/AppIcon.iconset"
-swiftc -O -o "$build/make-icon" "$root/app/make-icon.swift"
-"$build/make-icon" "$build/AppIcon.iconset"
-iconutil -c icns -o "$build/AppIcon.icns" "$build/AppIcon.iconset"
+echo "==> Compiling the app icon"
+# Keep Swift and the other tools on the user's selected toolchain. Only the
+# layered icon requires Xcode 26 or later.
+icon_dev="${DEVELOPER_DIR:-$(xcode-select -p)}"
+if [[ ! -x "$icon_dev/usr/bin/actool" && -z "${DEVELOPER_DIR:-}" ]]; then
+  icon_dev=/Applications/Xcode.app/Contents/Developer
+fi
+icon_name=
+if [[ -x "$icon_dev/usr/bin/actool" && -d "$icon_dev/../Applications/Icon Composer.app" ]]; then
+  DEVELOPER_DIR="$icon_dev" xcrun actool "$root/app/AppIcon.icon" --compile "$build" \
+    --app-icon AppIcon --output-partial-info-plist "$build/icon-info.plist" \
+    --platform macosx --target-device mac --minimum-deployment-target 15.0 \
+    --warnings --errors --notices --output-format human-readable-text
+  icon_name='<key>CFBundleIconName</key><string>AppIcon</string>'
+else
+  echo "    Using the classic icon (Icon Composer unavailable)"
+  swift "$root/app/make-icon.swift" "$root/docs/assets/icon.png" "$build/AppIcon.iconset"
+  iconutil -c icns -o "$build/AppIcon.icns" "$build/AppIcon.iconset"
+fi
 
 echo "==> Compiling the shortcut launcher"
 clang -O2 -fobjc-arc -mmacosx-version-min=15.0 -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -framework AppKit -o "$build/ShortcutLauncher" "$root/app/shortcut-launcher.m"
 strip -S "$build/ShortcutLauncher"
 
-echo "==> Compiling BO7 Bridgeplay Metal Frame Generation shim"
+echo "==> Compiling BO7 Bridgeplay Metal Frame Generation shims (x86_64 + arm64)"
 clang -O2 -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -Wno-deprecated-declarations -Wno-unused-function -fno-objc-arc \
@@ -35,6 +53,14 @@ clang -O2 -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
   -o "$build/libbo7-framegen-x86_64.dylib" \
   "$root/kit/tools/bo7-framegen/overlay_shim.m"
 strip -x "$build/libbo7-framegen-x86_64.dylib"
+clang -O2 -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -Wno-deprecated-declarations -Wno-unused-function -fno-objc-arc \
+  -install_name "@rpath/libbo7-framegen-arm64.dylib" \
+  -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics \
+  -o "$build/libbo7-framegen-arm64.dylib" \
+  "$root/kit/tools/bo7-framegen/overlay_shim.m"
+strip -x "$build/libbo7-framegen-arm64.dylib"
 
 echo "==> Compiling BO7 Rosetta 2 3D audio listener workaround"
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
@@ -52,29 +78,87 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15
   "$root/kit/tools/mw19-rosetta-nop.c"
 strip -x "$build/libmw19-rosetta-nop-x86_64.dylib"
 
+echo "==> Compiling the MW (2019) and IW8-Mod ARM64 interposer"
+mw19_arm64=libmw19-crossarch-arm64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$mw19_arm64" \
+  -o "$build/$mw19_arm64" "$root/kit/tools/mw19-crossarch-nop.c" "$root/kit/tools/mw19-crossarch-tramp.S"
+codesign -fs - "$build/$mw19_arm64"
+
+# Check before copying the kit. Wine's compressed overlay must pass the same
+# deployment, shader and privacy gates as the unpacked files in the app.
+echo "==> Checking for Apple GPTK components and inspecting the Wine overlay"
+overlay=payload/bo7/crossarch-overlay.tar.xz
+overlay_check=$(mktemp -d "$build/overlay-check.XXXXXX")
+trap 'rm -rf "$overlay_check"' EXIT
+/usr/bin/python3 -I - "$root/kit" "$overlay_check" <<'PYKIT'
+import os, shutil, sys, tarfile
+from pathlib import Path
+
+kit, scratch = map(Path, sys.argv[1:])
+home = os.environ["HOME"]
+forbidden = {"d3dmetal.framework", "crossarchitecture.framework", "libd3dshared.dylib",
+             "d3dmetal", "crossarchitecture", "libcrossarchitecture.so", "libcrossarchitecture.dll"}
+
+def check_name(path):
+    if any(part.casefold() in forbidden for part in path.parts):
+        sys.exit(f"Apple GPTK component cannot be packaged: {path}")
+
+for path in kit.rglob("*"):
+    rel = path.relative_to(kit)
+    check_name(rel)
+    if path.is_symlink():
+        check_name(Path(os.readlink(path)))
+    if not path.name.lower().endswith(".tar.xz"):
+        continue
+    with tarfile.open(path, "r|xz") as archive:
+        for entry in archive:
+            name = Path(entry.name)
+            check_name(name)
+            metadata = (entry.name, entry.linkname, *entry.pax_headers.values())
+            if any(home + "/" in v or home.replace("/", "-") + "-" in v for v in metadata):
+                sys.exit(f"Build-machine path in archive metadata: {rel}")
+            if name.is_absolute() or ".." in name.parts or not (entry.isfile() or entry.isdir()):
+                sys.exit(f"Invalid archive member: {rel}/{name}")
+            if entry.isdir():
+                continue
+            # Extract regular files only, never links or archive permissions.
+            dest = scratch / rel / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(entry) as src, dest.open("xb") as out:
+                shutil.copyfileobj(src, out)
+PYKIT
+
 echo "==> Assembling $app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/Siliconium"
 mkdir -p "$app/Contents/Helpers"
 cp "${bin%/*}/SiliconiumCrashMonitor" "$app/Contents/Helpers/SiliconiumCrashMonitor"
+swiftc -O -target arm64-apple-macosx15.0 -file-prefix-map "$root=." \
+  "$root/app/MW4DialogueKeys/Detector.swift" "$root/app/MW4DialogueKeys/Prompts.swift" \
+  -o "$app/Contents/Helpers/MW4DialogueKeys"
 # Xcode 26's MetalToolchain mounts under $HOME/Library/Developer/DVTDownloads
 # and injects an LC_RPATH pointing there; strip any user-home LC_RPATH.
-for executable in "$app/Contents/MacOS/Siliconium" "$app/Contents/Helpers/SiliconiumCrashMonitor"; do
+for executable in "$app/Contents/MacOS/Siliconium" "$app/Contents/Helpers/"*; do
   strip -S "$executable"
   while IFS= read -r rp; do
     [ -n "$rp" ] && install_name_tool -delete_rpath "$rp" "$executable" 2>/dev/null || true
   done < <(otool -l "$executable" | awk '/cmd LC_RPATH/{f=1;next} f && /path /{print $2; f=0}' | grep -F "$HOME/" || true)
 done
 cp "$build/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+if [[ -n "$icon_name" ]]; then
+  cp "$build/Assets.car" "$app/Contents/Resources/Assets.car"
+fi
 cp "$build/ShortcutLauncher" "$app/Contents/Resources/ShortcutLauncher"
 chmod 755 "$app/Contents/Resources/ShortcutLauncher"
 cp "$root/CHANGELOG.md" "$app/Contents/Resources/CHANGELOG.md"   # "What's new" after an update
 ditto "$root/kit" "$app/Contents/Resources/kit"
 # Build into scratch space. Packaging must not rewrite the checked-in payloads.
 mkdir -p "$app/Contents/Resources/kit/payload/mw19"
-cp "$build"/libbo7-{framegen,rosetta-audio}-x86_64.dylib "$app/Contents/Resources/kit/payload/bo7/"
-cp "$build/libmw19-rosetta-nop-x86_64.dylib" "$app/Contents/Resources/kit/payload/mw19/"
+cp "$build"/libbo7-framegen-{x86_64,arm64}.dylib "$build"/libbo7-rosetta-audio-x86_64.dylib "$app/Contents/Resources/kit/payload/bo7/"
+cp "$build/libmw19-rosetta-nop-x86_64.dylib" "$build/$mw19_arm64" "$app/Contents/Resources/kit/payload/mw19/"
 bo3_hosts="$app/Contents/Resources/kit/payload/bo3/1 - Install/BO3MacFix"
 bash "$root/bo3/BO3MacFix/scripts/host-tools.sh" "$bo3_hosts"
 # BO2 preparation and cache migration must work without a source checkout.
@@ -88,11 +172,16 @@ LC_ALL=C grep -aFq 'BO2 pipeline profile' "$app/Contents/Resources/kit/payload/d
 # Deployment targets alone cannot catch unguarded weak imports in Wine.
 native_kit="$app/Contents/Resources/kit"
 /usr/bin/python3 -I "$root/engine/native-wine-compat.py" "$native_kit"
-for resource in tools/{native-wine,digest,engine-swap}.sh payload/bo7/party-check payload/bo7/native-wine/x86_64-unix/winecoreaudio.so; do
+for resource in "$overlay" tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,crossarch-overlay}.sh \
+                payload/mw19/mw19-settings-guard.exe payload/mw19/wine-arm64ec-guest-context.bsdiff \
+                payload/bo7/party-check payload/bo7/native-wine/x86_64-unix/winecoreaudio.so; do
   [ -s "$native_kit/$resource" ] && cmp -s "$root/kit/$resource" "$native_kit/$resource" ||
     { echo "Missing or mismatched native Wine resource $resource" >&2; exit 1; }
 done
 [ -x "$native_kit/payload/bo7/party-check" ] || exit 1
+cmp "$build/$mw19_arm64" "$native_kit/payload/mw19/$mw19_arm64"
+lipo -verify_arch arm64 "$native_kit/payload/mw19/$mw19_arm64"
+codesign --verify --strict "$native_kit/payload/mw19/$mw19_arm64"
 # Finder metadata must not end up in the app (or its release zip)
 find "$app" -name '.DS_Store' -delete
 find "$app" -name '._*' -delete
@@ -110,13 +199,16 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleIdentifier</key><string>io.github.siliconium</string>
   <key>CFBundleExecutable</key><string>Siliconium</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
+  $icon_name
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
+  <key>LSSupportsGameMode</key><true/>
+  <key>GCSupportsGameMode</key><true/>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>Asked once for all your games: their voice chat (multiplayer, zombies) uses the microphone. Siliconium will not ask again.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Your games use the microphone for voice chat in multiplayer and Zombies. You can play without voice chat.</string>
   <key>NSRemovableVolumesUsageDescription</key><string>Needed so Siliconium, Steam, Battle.net and your games can read and install game libraries on external drives.</string>
   <key>CFBundleURLTypes</key>
   <array>
@@ -131,24 +223,27 @@ cat > "$app/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
-# Every Mac binary must load on macOS 15 (DXMT's winemetal.so needs 15; the
-# rest is built for 14): a binary linked for a newer macOS (the build
-# machine's, by default) cannot be loaded there and Wine cannot start.
+# Check every slice, including the helper and the shortcut launcher. A deployment
+# target of 15.1 is already too new for a player running 15.0.
 echo "==> Checking the minimum macOS of the kit's binaries"
-too_new=$(find "$app/Contents/MacOS" "$app/Contents/Resources/kit" -type f | while IFS= read -r f; do
-  file "$f" | grep -q Mach-O || continue
-  m=$(otool -l "$f" | awk '/minos/{print $2; exit}')
-  [ -n "$m" ] && [ "${m%%.*}" -gt 15 ] && echo "  $m ${f#"$app/"}"
+too_new=$(find "$app/Contents" "$overlay_check" -type f -print0 | while IFS= read -r -d '' f; do
+  file -b "$f" | grep -F Mach-O >/dev/null || continue
+  otool -arch all -l "$f" | awk -v file="${f#"$app/"}" '
+    $1 == "cmd" { cmd = $2 }
+    (cmd == "LC_BUILD_VERSION" && $1 == "minos") || (cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version") {
+      split($2, v, /[.]/)
+      if (v[1] > 15 || (v[1] == 15 && (v[2] > 0 || v[3] > 0))) print "  " $2 " " file
+    }'
 done)
-[ -z "$too_new" ] || { echo "binaries for a macOS newer than 15:" >&2; echo "$too_new" >&2; exit 1; }
+[ -z "$too_new" ] || { echo "binaries for a macOS newer than 15.0:" >&2; echo "$too_new" >&2; exit 1; }
 # Metal libraries built into the kit's files (DXMT's command library) must be
 # MSL 3.2 or older: macOS 15 refuses newer ones ("language version 4.1 is not
 # supported on this OS"), and Xcode 26+ makes 4.1 unless told otherwise.
 echo "==> Checking the Metal language version of embedded Metal libraries"
-/usr/bin/python3 -I - "$app/Contents/Resources/kit" <<'PY' || exit 1
-import os, struct, sys
+/usr/bin/python3 -I - "$app/Contents/Resources/kit" "$overlay_check" <<'PY' || exit 1
+import itertools, os, struct, sys
 bad = []
-for root, _, files in os.walk(sys.argv[1]):
+for root, _, files in itertools.chain.from_iterable(map(os.walk, sys.argv[1:])):
     for n in files:
         p = os.path.join(root, n)
         try:
@@ -170,7 +265,7 @@ PY
 # The release is public: no file in the app may carry the build machine's home
 # folder (Python caches, logs, debug paths, a scratch folder named after it).
 echo "==> Checking the app for build-machine paths"
-leaks=$(grep -rlaF -e "$HOME/" -e "$(printf %s "$HOME" | tr / -)-" "$app" 2>/dev/null || true)
+leaks=$(grep -rlaF -e "$HOME/" -e "$(printf %s "$HOME" | tr / -)-" "$app" "$overlay_check" || [ "$?" = 1 ])
 if [ -n "$leaks" ]; then
   echo "files that contain this machine's home folder:" >&2
   printf '%s\n' "$leaks" | while IFS= read -r f; do echo "  ${f#"$app/"}" >&2; done

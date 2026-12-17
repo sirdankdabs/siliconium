@@ -20,13 +20,13 @@ enum Games {
     }
 
     static let routes = try! NSRegularExpression(pattern:
-        #"^(?:(steam|own)-(?:cod[124]|uo|waw|mw[23]|bo[123]|ghosts|aw|iw|mwr|wwii|mw2r)-(sp|mp|zm)|battlenet-(?:bo4|mw2r)|(?:plutonium|waw|bo[12]|iw5)-(?:mp|zombies|campaign|online|declassified)|iw4-(?:play|launcher|bots)|iw6-play|bo2-steam-campaign|boiii-play|cod4x|horizonmw|iw7mod|iw8mod|mw19|bo7-kronos|bo3-modtools|steam|battlenet)\.log$"#)
-    static let folders: Set<String> = ["bo7-kronos", "mw19", "iw8-gptk4", "iw8-linuxhost"]
+        #"^(?:(steam|own)-(?:cod[124]|uo|waw|mw[234]|bo[123]|ghosts|aw|iw|mwr|wwii|mw2r)-(sp|mp|zm)|battlenet-(?:bo4|mw2r)|(?:plutonium|waw|bo[12]|iw5)-(?:mp|zombies|campaign|online|declassified)|iw4-(?:play|launcher|bots)|iw6-play|bo2-steam-campaign|boiii-play|cod4x|horizonmw|iw7mod|iw8mod|mw19|mw4|bo7-kronos|bo3-modtools|steam|battlenet)\.log$"#)
+    static let folders: Set<String> = ["bo7-kronos", "mw19", "mw4", "iw8-gptk4", "iw8-linuxhost"]
 
     static func route(_ url: URL) -> String? {
         let name = url.lastPathComponent
         if folders.contains(url.deletingLastPathComponent().lastPathComponent) {
-            return name.range(of: #"^\d{8}T\d{6}-(native-)?\d+\.log$"#, options: .regularExpression) == nil
+            return name.range(of: #"^\d{8}T\d{6}-((?:native|crossarch)-)?\d+\.log$"#, options: .regularExpression) == nil
                 ? nil : url.deletingLastPathComponent().lastPathComponent
         }
         guard routes.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil else { return nil }

@@ -1,0 +1,1010 @@
+#!/bin/bash
+# Siliconium: Call of Duty: Modern Warfare 4 (2026) under Your Own Game Files
+#
+#   mw4.sh launch    launch sp26-cod.exe via Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (Metal 4)
+#   mw4.sh stop      stop MW4, Randgrid driver, wineserver, and restore HiDPI display & Game Mode
+#   mw4.sh reset     reset MW4's isolated Wine prefix & staged engine (keeps game files)
+#
+# Strictly isolated from Black Ops 7, MW2019, IW8-Mod (Warzone), Steam, Battle.net, and Plutonium:
+#   - Isolated engine staging: $home/cache/mw4-crossarch-engine/
+#   - Isolated Wine prefix:    $home/prefix-mw4-crossarch/
+#   - Isolated cache & logs:   $home/cache/mw4-crossarch/, $home/logs/mw4/
+#   - Isolated Metal cache:    DIRHELPER_USER_DIR_SUFFIX=io.siliconium.mw4.crossarch.mtl{0,1}
+#   - Read-only reuse of kit/payload/bo7/crossarch-overlay.tar.xz, cached ARM64 Wine archive,
+#     and user-imported Apple GPTK 4 ($home/cache/gptk4/{D3DMetal,CrossArchitecture}.framework).
+#   - Launches directly from OWN_MW4_DIR via prefix symlink (C:\mw4) with zero file
+#     duplication and zero modification of the player's game files.
+set -uo pipefail
+
+kit=$(cd -- "$(dirname -- "$0")" && pwd)
+home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
+. "$kit/tools/migrate.sh"
+if [ -f "$home/settings.conf" ]; then
+  while IFS='=' read -r k v; do
+    case "$k" in ''|\#*) continue ;; esac
+    k=${k//[[:space:]]/}
+    case "$k" in *_DIR) ;; *) v=${v%%#*}; v=${v%"${v##*[![:space:]]}"} ;; esac
+    [[ "$k" =~ ^[A-Z_][A-Z0-9_]*$ ]] && [ -z "${!k+x}" ] && export "$k=$v"
+  done < "$home/settings.conf"
+fi
+mkdir -p "$home/logs" "$home/cache"
+. "$kit/tools/dl-progress.sh"
+
+step() { printf '==> %s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+mw4_ca_engine="$home/cache/mw4-crossarch-engine"
+mw4_ca_prefix="$home/prefix-mw4-crossarch"
+mw4_ca_cache="$home/cache/mw4-crossarch"
+mw4_logs="$home/logs/mw4"
+
+# On-demand signed ARM64 Wine runtime (shared download cache with BO7; open source)
+mw4_ca_wine_url="https://github.com/callumgare/wine-mac-builds/releases/download/wine-macfixes-11.23-build7-macos-arm64/wine-macfixes-11.23-build7-macos-arm64.tar.xz"
+mw4_ca_wine_sha256="8e927ee9cb8aa65085f4e354042c2a52ac076a5380bafd7977c8e4ba314721c0"
+mw4_ca_overlay="$kit/payload/bo7/crossarch-overlay.tar.xz"
+
+# User-imported Apple Game Porting Toolkit 4 (never bundled in Siliconium)
+mw4_gptk4_dir="$home/cache/gptk4"
+mw4_gptk4_fw="$mw4_gptk4_dir/D3DMetal.framework"
+mw4_gptk4_ca_fw="$mw4_gptk4_dir/CrossArchitecture.framework"
+
+mw4_macos_major() {
+  local v
+  v=$(SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null || echo "15.0")
+  v=${v%%.*}
+  case "$v" in ''|*[!0-9]*) v=15 ;; esac
+  printf '%s\n' "$v"
+}
+
+mw4_find_file_ci() {   # <dir> <filename> -> prints matching path
+  local d=$1 want=$2 found=""
+  [ -d "$d" ] || return 1
+  if [ -f "$d/$want" ]; then
+    printf '%s\n' "$d/$want"
+    return 0
+  fi
+  found=$(/usr/bin/find "$d" -maxdepth 1 -type f -iname "$want" -print -quit 2>/dev/null || true)
+  if [ -n "$found" ]; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+  return 1
+}
+
+mw4_gptk4_bin() {
+  if [ -f "$mw4_gptk4_fw/Versions/A/D3DMetal" ]; then
+    printf '%s\n' "$mw4_gptk4_fw/Versions/A/D3DMetal"
+  elif [ -f "$mw4_gptk4_fw/D3DMetal" ]; then
+    printf '%s\n' "$mw4_gptk4_fw/D3DMetal"
+  fi
+}
+
+mw4_gptk4_version() {
+  local bin
+  bin=$(mw4_gptk4_bin)
+  [ -n "$bin" ] || return 0
+  if [ -f "$mw4_gptk4_dir/VERSION" ]; then
+    tr -d '\r\n' < "$mw4_gptk4_dir/VERSION"
+    printf '\n'
+    return 0
+  fi
+  /usr/bin/strings "$bin" 2>/dev/null | awk '/PROJECT:D3DMetal-/ { sub(/.*PROJECT:/, ""); print; exit }'
+}
+
+mw4_has_gptk4_crossarch() {
+  [ "$(mw4_macos_major)" -ge 27 ] &&
+    [ -n "$(mw4_gptk4_bin)" ] &&
+    [ -d "$mw4_gptk4_ca_fw" ] &&
+    [ -f "$mw4_gptk4_dir/external/libd3dshared.dylib" ] &&
+    [ -f "$mw4_gptk4_dir/wine/aarch64-unix/libcrossarchitecture.so" ] &&
+    [ -f "$mw4_gptk4_dir/wine/aarch64-windows/libcrossarchitecture.dll" ] &&
+    [ -f "$mw4_gptk4_dir/wine/aarch64-windows/d3d12.dll" ] &&
+    [ -f "$mw4_ca_overlay" ]
+}
+
+mw4_check_platform() {
+  local is_arm64 os_ver os_major
+  is_arm64=$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)
+  if [ "$is_arm64" != "1" ] && [ "$(uname -m 2>/dev/null || true)" != "arm64" ]; then
+    die "Call of Duty: Modern Warfare 4 requires an Apple Silicon Mac (M1 or newer)."
+  fi
+  os_ver=$(SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null || echo "0")
+  os_major=${os_ver%%.*}
+  case "$os_major" in ''|*[!0-9]*) os_major=0 ;; esac
+  if [ "$os_major" -lt 27 ]; then
+    die "Call of Duty: Modern Warfare 4 requires macOS 27+ with Apple Game Porting Toolkit 4 CrossArchitecture (detected macOS ${os_ver}). Its Ricochet kernel driver (Randgrid.sys) relies on Wine 12 CrossArchitecture kernel routines."
+  fi
+  if [ -z "$(mw4_gptk4_bin)" ]; then
+    die "Apple Game Porting Toolkit 4 (D3DMetal 4 + CrossArchitecture) is required for Call of Duty: Modern Warfare 4. Click Import GPTK 4… on the Modern Warfare 4 row or in Settings to import your Apple Developer GPTK 4 .dmg."
+  fi
+  if ! mw4_has_gptk4_crossarch; then
+    die "Apple GPTK 4 CrossArchitecture.framework is missing. Re-import your Apple Developer GPTK 4 .dmg in Modern Warfare 4 Settings so CrossArchitecture.framework and ARM64 D3DMetal modules are staged."
+  fi
+}
+
+mw4_ensure_crossarch_engine() {
+  mw4_has_gptk4_crossarch || die "Native ARM64 CrossArchitecture requires macOS 27+ and Apple GPTK 4 (with CrossArchitecture.framework)."
+  . "$kit/tools/digest.sh" || die "Missing file integrity helpers."
+
+  local sig_expected dl_cache tar_file stage top
+  sig_expected=$({
+    printf 'mw4-ca-v2\n'
+    printf '%s\n' "$mw4_ca_wine_sha256"
+    cat "$mw4_gptk4_dir/VERSION" 2>/dev/null || true
+    sil_digest_files "$mw4_ca_overlay" \
+      "$mw4_gptk4_dir/external/libd3dshared.dylib" \
+      "$mw4_gptk4_dir/wine/aarch64-unix/libcrossarchitecture.so" \
+      "$mw4_gptk4_dir/wine/aarch64-windows/libcrossarchitecture.dll" \
+      "$mw4_gptk4_dir/wine/aarch64-windows/d3d12.dll"
+  } | /usr/bin/openssl dgst -sha256 -r | awk '{print $1}')
+
+  if [ -x "$mw4_ca_engine/bin/wine" ] &&
+     [ -x "$mw4_ca_engine/bin/wineserver" ] &&
+     [ -f "$mw4_ca_engine/.sil-mw4-ca-sig" ] &&
+     [ "$(cat "$mw4_ca_engine/.sil-mw4-ca-sig" 2>/dev/null || true)" = "$sig_expected" ] &&
+     [ -d "$mw4_ca_engine/lib/wine/aarch64-unix/wine.app" ] &&
+     [ -e "$mw4_ca_engine/lib/external/CrossArchitecture.framework" ] &&
+     [ -e "$mw4_ca_engine/lib/external/D3DMetal.framework" ]; then
+    return 0
+  fi
+
+  dl_cache="$home/cache/bo7-crossarch-downloads"
+  tar_file="$dl_cache/wine-macfixes-11.23-build7-macos-arm64.tar.xz"
+  mkdir -p "$dl_cache" "$home/cache"
+  if [ ! -f "$tar_file" ] || [ "$(/usr/bin/shasum -a 256 "$tar_file" 2>/dev/null | awk '{print $1}')" != "$mw4_ca_wine_sha256" ]; then
+    rm -f "$tar_file.part"
+    step "Downloading Signed ARM64 Wine Runtime for CrossArchitecture (one-time · 172 MB)"
+    sil_curl_progress "Downloading Native ARM64 Wine Runtime" 172 "$tar_file.part" -fSL --retry 3 "$mw4_ca_wine_url" || {
+      rm -f "$tar_file.part"
+      die "Failed to download signed ARM64 Wine runtime."
+    }
+    local got_sha
+    got_sha=$(/usr/bin/shasum -a 256 "$tar_file.part" 2>/dev/null | awk '{print $1}')
+    [ "$got_sha" = "$mw4_ca_wine_sha256" ] || { rm -f "$tar_file.part"; die "ARM64 Wine runtime failed SHA-256 verification."; }
+    mv -f "$tar_file.part" "$tar_file"
+  fi
+
+  step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for Modern Warfare 4"
+  stage=$(mktemp -d "$home/cache/mw4-crossarch-engine.tmp.XXXXXX") || die "Could not create CrossArchitecture staging folder."
+  trap 'rm -rf "${stage:-}"' RETURN
+  /usr/bin/tar -xJf "$tar_file" -C "$stage" || die "Failed to extract ARM64 Wine runtime."
+  top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+  [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
+
+  # Overlay Siliconium's optimized Wine 12 CrossArchitecture modules, preserving the
+  # stock SDL2-enabled winebus.so when the overlay's winebus.so lacks SDL2 support.
+  cp -f "$top/lib/wine/aarch64-unix/winebus.so" "$top/lib/wine/aarch64-unix/winebus.so.stock" 2>/dev/null || true
+  /bin/bash "$kit/tools/crossarch-overlay.sh" "$mw4_ca_overlay" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
+  if [ -f "$top/lib/wine/aarch64-unix/winebus.so.stock" ]; then
+    if ! /usr/bin/strings "$top/lib/wine/aarch64-unix/winebus.so" 2>/dev/null | grep -F 'SDL_Init' >/dev/null; then
+      mv -f "$top/lib/wine/aarch64-unix/winebus.so.stock" "$top/lib/wine/aarch64-unix/winebus.so"
+    else
+      rm -f "$top/lib/wine/aarch64-unix/winebus.so.stock"
+    fi
+  fi
+
+  # Link user-imported Apple GPTK 4 frameworks & ARM64 Wine modules (never bundled in Siliconium)
+  mkdir -p "$top/lib/external"
+  ln -sfn "$mw4_gptk4_fw" "$top/lib/external/D3DMetal.framework"
+  ln -sfn "$mw4_gptk4_ca_fw" "$top/lib/external/CrossArchitecture.framework"
+  ln -sfn "$mw4_gptk4_dir/external/libd3dshared.dylib" "$top/lib/external/libd3dshared.dylib"
+  local f bn
+  for f in "$mw4_gptk4_dir/wine/aarch64-unix"/*.so; do
+    [ -f "$f" ] || continue
+    bn=$(basename "$f")
+    case "$bn" in
+      d3d10.so|d3d11.so|d3d12.so|d3d12core.so|dxgi.so|nvapi64.so|nvngx-on-metalfx.so|nvngx.so|_nvngx.so) continue ;;
+    esac
+    rm -f "$top/lib/wine/aarch64-unix/$bn"
+    cp -f "$f" "$top/lib/wine/aarch64-unix/$bn"
+  done
+  # libd3dshared.dylib resolves D3DMetal.framework via @loader_path, so D3D/DXGI/NVNGX unixlibs
+  # MUST remain symlinks into lib/external/libd3dshared.dylib.
+  for bn in d3d10.so d3d11.so d3d12.so d3d12core.so dxgi.so nvapi64.so nvngx-on-metalfx.so; do
+    ln -sfn "../../external/libd3dshared.dylib" "$top/lib/wine/aarch64-unix/$bn" || die "Could not link $bn."
+  done
+  ln -sfn "nvngx-on-metalfx.so" "$top/lib/wine/aarch64-unix/nvngx.so"
+  ln -sfn "nvngx-on-metalfx.so" "$top/lib/wine/aarch64-unix/_nvngx.so"
+  for f in "$mw4_gptk4_dir/wine/aarch64-windows"/*.dll; do
+    [ -f "$f" ] || continue
+    bn=$(basename "$f")
+    rm -f "$top/lib/wine/aarch64-windows/$bn"
+    cp -f "$f" "$top/lib/wine/aarch64-windows/$bn"
+  done
+  if [ -f "$mw4_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" ]; then
+    cp -f "$mw4_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$top/lib/wine/aarch64-windows/nvngx.dll"
+    cp -f "$mw4_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$top/lib/wine/aarch64-windows/_nvngx.dll"
+  fi
+  xattr -drs com.apple.quarantine "$top" 2>/dev/null || true
+  printf '%s\n' "$sig_expected" > "$top/.sil-mw4-ca-sig"
+  rm -rf "$mw4_ca_engine"
+  mv -f "$top" "$mw4_ca_engine" || die "Could not finalize CrossArchitecture engine for Modern Warfare 4."
+  rm -rf "$stage"
+  trap - RETURN
+}
+
+# Dynamically detect the Ricochet kernel driver service name from !start_sp26.bat
+# (preferred for offline builds like atvi-randgrid_sr_offline) or bootstrap.data.bin.
+mw4_detect_driver_name() {   # <game_dir>
+  local d=$1 name="" f=""
+  f=$(mw4_find_file_ci "$d" "!start_sp26.bat" 2>/dev/null || true)
+  if [ -n "$f" ] && [ -f "$f" ]; then
+    name=$(sed -nE 's/^[[:space:]]*[Ss][Ee][Tt][[:space:]]+DRIVERNAME=([A-Za-z0-9_-]+).*/\1/p' "$f" | head -1 || true)
+  fi
+  if [ -z "$name" ]; then
+    f=$(mw4_find_file_ci "$d" "bootstrap.data.bin" 2>/dev/null || true)
+    if [ -n "$f" ] && [ -f "$f" ]; then
+      name=$(/usr/bin/strings "$f" 2>/dev/null | grep -oE 'atvi-randgrid[A-Za-z0-9_-]*' | head -1 || true)
+    fi
+  fi
+  printf '%s\n' "${name:-atvi-randgrid_sr_offline}"
+}
+
+mw4_detect_launch_args() {   # <game_dir> -> prints newline-separated args
+  local d=$1 bat="" parsed=""
+  bat=$(mw4_find_file_ci "$d" "!start_sp26.bat" 2>/dev/null || true)
+  if [ -n "$bat" ] && [ -f "$bat" ]; then
+    parsed=$(/usr/bin/python3 -I -c 'import re, sys
+txt = open(sys.argv[1], "r", errors="replace").read()
+for line in txt.splitlines():
+    s = line.strip()
+    if not s or s.lower().startswith(("rem ", "::", "echo ", "set ")):
+        continue
+    m = re.search(r"(?:sp26-cod\.exe|%EXENAME%)[\"\x27]?\s+(.*)$", s, re.I)
+    if m:
+        tokens = [tok.strip("\"\x27") for tok in m.group(1).split()
+                  if tok.strip("\"\x27") and not tok.strip("\"\x27").startswith("%")]
+        if tokens:
+            print("\n".join(tokens))
+            break' "$bat" 2>/dev/null || true)
+  fi
+  if [ -n "$parsed" ]; then
+    printf '%s\n' "$parsed"
+  else
+    printf '%s\n' "hdeyguxs3zaumvlgvybm2vyc"
+  fi
+}
+
+mw4_clear_locks() {
+  local dir marker
+  for dir in "$@"; do
+    [ -n "$dir" ] && [ ! -L "$dir" ] || continue
+    marker="$dir/__sp26-cod"
+    [ ! -L "$marker" ] && [ -f "$marker" ] &&
+      [ "$(/usr/bin/stat -f '%z' "$marker" 2>/dev/null)" = 4 ] || continue
+    rm -f -- "$marker" 2>/dev/null || true
+  done
+}
+
+mw4_stop() {
+  pkill -TERM -if '(^|[[:space:]"])C:\\mw4\\(sp26\\)?sp26-cod\.exe([[:space:]"]|$)' 2>/dev/null || true
+  if [ -d "$mw4_ca_prefix" ] && [ -x "$mw4_ca_engine/bin/wineserver" ]; then
+    WINEPREFIX="$mw4_ca_prefix" "$mw4_ca_engine/bin/wineserver" -k 2>/dev/null || true
+  fi
+  if [ -n "${OWN_MW4_DIR:-}" ] && [ ! -L "$OWN_MW4_DIR" ] && [ -d "$OWN_MW4_DIR" ]; then
+    mw4_clear_locks "$OWN_MW4_DIR" "$OWN_MW4_DIR/sp26"
+  fi
+  [ -x /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl ] &&
+    /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode set auto >/dev/null 2>&1 || true
+  if [ -x "$kit/tools/displaymode" ]; then
+    pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+    local _i
+    for _i in $(seq 1 25); do
+      pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
+      sleep 0.15
+    done
+    env -u DYLD_INSERT_LIBRARIES "$kit/tools/displaymode" restore >> "$home/logs/displaymode.log" 2>&1 || true
+    env -u DYLD_INSERT_LIBRARIES "$kit/tools/displaymode" restore-gamma 2>/dev/null || true
+  fi
+}
+
+mw4_watch_startup() {
+  local wine_pid=$1 session_log=$2 mtl_ver=$3
+  trap 'exit 0' TERM INT
+  local start_ts now_ts elapsed mm ss phase=0 last_tick=0 d3dm_ts=0 compiling_shown=0
+  start_ts=$(date +%s)
+  step "Unpacking Modern Warfare 4 (~2 min — please wait)…"
+  while kill -0 "$wine_pid" 2>/dev/null; do
+    sleep 3
+    kill -0 "$wine_pid" 2>/dev/null || break
+    now_ts=$(date +%s)
+    elapsed=$(( now_ts - start_ts ))
+    [ "$elapsed" -ge 420 ] && break
+
+    if [ "$phase" -eq 0 ]; then
+      if [ -f "$session_log" ] && grep -E 'D3DMetal|libMTLHud' "$session_log" >/dev/null 2>&1; then
+        phase=1
+        d3dm_ts=$now_ts
+        step "Initializing Direct3D 12 & Apple Metal ${mtl_ver}…"
+      elif [ $(( elapsed - last_tick )) -ge 15 ] && [ "$elapsed" -ge 15 ]; then
+        last_tick=$elapsed
+        mm=$(( elapsed / 60 ))
+        ss=$(( elapsed % 60 ))
+        step "$(printf 'Unpacking Modern Warfare 4 (%d:%02d / ~2:00 — please wait)…' "$mm" "$ss")"
+      fi
+      continue
+    fi
+
+    local is_compiling=0
+    if ps -axo pcpu,comm 2>/dev/null | awk '/MTLCompilerService/ { if ($1 + 0 >= 25.0) found = 1 } END { exit !found }'; then
+      is_compiling=1
+    fi
+    if [ "$is_compiling" -eq 1 ]; then
+      if [ "$compiling_shown" -eq 0 ]; then
+        compiling_shown=1
+        step "Compiling Metal ${mtl_ver} shaders (first launch takes ~3 min, cached afterward)…"
+      fi
+      continue
+    fi
+
+    if [ -f "$session_log" ] && grep -F '[libMTLHud]' "$session_log" >/dev/null 2>&1; then
+      step "Modern Warfare 4 is running (Metal ${mtl_ver})."
+      return 0
+    fi
+    if [ "$d3dm_ts" -gt 0 ] && [ $(( now_ts - d3dm_ts )) -ge 15 ]; then
+      step "Modern Warfare 4 is running (Metal ${mtl_ver})."
+      return 0
+    fi
+  done
+  return 0
+}
+
+mw4_launch() {
+  mw4_check_platform
+
+  local mw4_dir="${OWN_MW4_DIR:-}"
+  [ -n "$mw4_dir" ] && [ -d "$mw4_dir" ] ||
+    die "Choose your Call of Duty: Modern Warfare 4 folder in Your Own Game Files first."
+  mw4_dir=$(cd -P -- "$mw4_dir" 2>/dev/null && pwd -P) || mw4_dir=${mw4_dir%/}
+
+  # If the user selected the inner sp26/ subfolder directly and its parent holds Randgrid.sys,
+  # step up to the root folder cleanly so working directory and Randgrid.sys both resolve.
+  local sp26_dir="" sp26_sub="" mw4_exe_path="" exe_rel=""
+  local found_sp26=""
+  if [ -d "$mw4_dir/sp26" ]; then
+    found_sp26="$mw4_dir/sp26"
+  else
+    found_sp26=$(/usr/bin/find "$mw4_dir" -maxdepth 1 -type d -iname "sp26" -print -quit 2>/dev/null || true)
+  fi
+  if [ -n "$found_sp26" ] && [ -d "$found_sp26" ]; then
+    sp26_dir="$found_sp26"
+    sp26_sub="${found_sp26##*/}"
+    mw4_exe_path=$(mw4_find_file_ci "$sp26_dir" "sp26-cod.exe" 2>/dev/null || true)
+    [ -n "$mw4_exe_path" ] && exe_rel="${sp26_sub}\\${mw4_exe_path##*/}"
+  elif [ "$(basename -- "$mw4_dir" | tr '[:upper:]' '[:lower:]')" = "sp26" ] && mw4_find_file_ci "$(dirname -- "$mw4_dir")" "Randgrid.sys" >/dev/null 2>&1; then
+    sp26_sub="$(basename -- "$mw4_dir")"
+    mw4_dir=$(dirname -- "$mw4_dir")
+    sp26_dir="$mw4_dir/$sp26_sub"
+    mw4_exe_path=$(mw4_find_file_ci "$sp26_dir" "sp26-cod.exe" 2>/dev/null || true)
+    [ -n "$mw4_exe_path" ] && exe_rel="${sp26_sub}\\${mw4_exe_path##*/}"
+  else
+    sp26_dir="$mw4_dir"
+    mw4_exe_path=$(mw4_find_file_ci "$mw4_dir" "sp26-cod.exe" 2>/dev/null || true)
+    [ -n "$mw4_exe_path" ] && exe_rel="${mw4_exe_path##*/}"
+  fi
+  [ -n "$mw4_exe_path" ] && [ -f "$mw4_exe_path" ] ||
+    die "sp26/sp26-cod.exe was not found in \"$mw4_dir\"."
+
+  mw4_ensure_crossarch_engine || die "Could not prepare Native ARM64 CrossArchitecture + Apple GPTK 4 engine."
+  . "$kit/tools/digest.sh" || die "Missing file integrity helpers."
+  mkdir -p "$mw4_ca_prefix" "$mw4_ca_cache" "$mw4_logs"
+
+  # Never leak Rosetta FrameGen, Rosetta audio shim, or base engine CX_ROOT into ARM64 CrossArch
+  unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE CX_ROOT WINELOADER ROSETTA_ADVERTISE_AVX
+
+  local wine_bin="$mw4_ca_engine/bin/wine"
+  export PATH="$mw4_ca_engine/bin:$PATH"
+  export WINEPREFIX="$mw4_ca_prefix"
+  export WINESERVER="$mw4_ca_engine/bin/wineserver"
+  export WINEDLLPATH="$mw4_ca_engine/lib/wine"
+  export WINEARCH=win64
+  export WINEESYNC=1
+  export WINEMSYNC=1
+  export WINE_MAC_MOUSELOOK="${WINE_MAC_MOUSELOOK:-2}"
+  export GST_REGISTRY_1_0="$mw4_ca_cache/gstreamer-registry.bin"
+  export WINEDEBUG="${WINEDEBUG:--all}"
+  if [ -z "${SDL_JOYSTICK_HIDAPI+x}" ]; then
+    export SDL_JOYSTICK_HIDAPI_PS4="${SDL_JOYSTICK_HIDAPI_PS4:-1}"
+    export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE="${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:-1}"
+    export SDL_JOYSTICK_HIDAPI_PS5="${SDL_JOYSTICK_HIDAPI_PS5:-1}"
+    export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE="${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE:-1}"
+    export SDL_JOYSTICK_HIDAPI_SWITCH="${SDL_JOYSTICK_HIDAPI_SWITCH:-1}"
+  fi
+
+  # Bind MW4's bundled x86_64 MSVC CRT DLLs cleanly for ARM64EC CrossArch
+  local crt_prefix="C:\\mw4"
+  [ -n "$sp26_sub" ] && crt_prefix="C:\\mw4\\${sp26_sub}"
+  export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;steam_api64=n,b;rex_sp=n,b;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b;${crt_prefix}\\vcruntime140,${crt_prefix}\\vcruntime140_1,${crt_prefix}\\msvcp140,${crt_prefix}\\concrt140=n,b"
+
+  # 1. Initialize isolated Native ARM64 CrossArchitecture prefix (one-time)
+  if [ ! -f "$mw4_ca_prefix/system.reg" ] || [ ! -d "$mw4_ca_prefix/drive_c/windows/system32" ]; then
+    step "Preparing isolated Native ARM64 CrossArchitecture prefix for Modern Warfare 4 (one-time setup)"
+    WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
+      "$wine_bin" wineboot --init < /dev/null > "$home/logs/mw4-crossarch-wineboot.log" 2>&1 ||
+      die "Failed to initialize Modern Warfare 4 CrossArchitecture Wine prefix (see logs/mw4-crossarch-wineboot.log)."
+    "$WINESERVER" -w 2>/dev/null || true
+  fi
+
+  # Keep Documents prefix-local so macOS TCC never blocks configs or saves
+  local udir
+  for udir in "$mw4_ca_prefix/drive_c/users"/*; do
+    [ -d "$udir" ] || continue
+    case "${udir##*/}" in Public) continue ;; esac
+    if [ -L "$udir/Documents" ]; then
+      rm -f "$udir/Documents" && mkdir -p "$udir/Documents/Call of Duty/players"
+    elif [ ! -d "$udir/Documents" ]; then
+      mkdir -p "$udir/Documents/Call of Duty/players"
+    fi
+  done
+
+  # Symlink user's game folder to C:\mw4 inside the isolated prefix:
+  # zero duplication, zero modification of user files, and clean ASCII Win32 path even with
+  # spaces, parentheses, Unicode, or external volumes.
+  ln -sfn "$mw4_dir" "$mw4_ca_prefix/drive_c/mw4"
+
+  # 2. Keep patched ARM64EC Wine modules + GPTK 4 ARM64 Windows DLLs synchronized in system32
+  local sys32="$mw4_ca_prefix/drive_c/windows/system32"
+  local syswow64="$mw4_ca_prefix/drive_c/windows/syswow64"
+  mkdir -p "$sys32"
+  local mod_name mod_src
+  for mod_name in ci.dll bcrypt.dll winedevice-ec.exe winedevice.exe services.exe ntoskrnl.exe ntdll.dll kernelbase.dll kernel32.dll win32u.dll winemac.drv; do
+    mod_src="$mw4_ca_engine/lib/wine/aarch64-windows/$mod_name"
+    [ -f "$mod_src" ] || continue
+    cmp -s "$mod_src" "$sys32/$mod_name" 2>/dev/null || cp -f "$mod_src" "$sys32/$mod_name"
+  done
+  if [ -d "$syswow64" ] && [ -f "$mw4_ca_engine/lib/wine/i386-windows/bcrypt.dll" ]; then
+    cmp -s "$mw4_ca_engine/lib/wine/i386-windows/bcrypt.dll" "$syswow64/bcrypt.dll" 2>/dev/null ||
+      cp -f "$mw4_ca_engine/lib/wine/i386-windows/bcrypt.dll" "$syswow64/bcrypt.dll"
+  fi
+  local dll bn
+  for dll in "$mw4_gptk4_dir/wine/aarch64-windows"/*.dll; do
+    [ -f "$dll" ] || continue
+    bn=$(basename "$dll")
+    [ "$bn" = "nvngx-on-metalfx.dll" ] && continue
+    cmp -s "$dll" "$sys32/$bn" 2>/dev/null || cp -f "$dll" "$sys32/$bn"
+  done
+  if [ -f "$mw4_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" ]; then
+    cmp -s "$mw4_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$sys32/nvngx.dll" 2>/dev/null ||
+      cp -f "$mw4_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$sys32/nvngx.dll"
+    cmp -s "$mw4_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$sys32/_nvngx.dll" 2>/dev/null ||
+      cp -f "$mw4_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$sys32/_nvngx.dll"
+  fi
+
+  # 3. Configure CrossArchitecture translator registration, Wine Mac Driver,
+  #    DllOverrides, HAGS (for Metal 4 DLSS FG), and 30 s TDR delay (cached by SHA-256).
+  local reg_file="$mw4_ca_prefix/drive_c/mw4-crossarch-setup.reg"
+  cat > "$reg_file" <<'REG'
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Wow64\amd64]
+@="libcrossarchitecture.dll"
+
+[HKEY_CURRENT_USER\Software\Wine\Mac Driver]
+"AllowSetGamma"=dword:00000000
+"CaptureDisplaysForFullscreen"="n"
+"RetinaMode"="n"
+
+[HKEY_CURRENT_USER\Software\Wine\DllOverrides]
+"ci"="native"
+"d3d10"="builtin"
+"d3d11"="builtin"
+"d3d12"="builtin"
+"d3d12core"="builtin"
+"dxgi"="builtin"
+"nvapi64"="builtin"
+"nvngx"="builtin"
+"_nvngx"="builtin"
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\GraphicsDrivers]
+"HwSchMode"=dword:00000002
+"TdrDelay"=dword:0000001e
+"TdrDdiDelay"=dword:0000001e
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus]
+"Enable SDL"=dword:00000001
+"Map Controllers"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/05c4]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/09cc]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/0ba0]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/0ce6]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/0df2]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/2006]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/2007]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/2008]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/2009]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/200e]
+"Hidraw"=dword:00000000
+REG
+  local ca_reg_sig ca_reg_stamp="$mw4_ca_prefix/.sil-mw4-ca-reg-sig" ca_reg_rc
+  ca_reg_sig=$(sil_digest_files "$reg_file" "$mw4_ca_engine/lib/wine/aarch64-unix/ntdll.so") ||
+    die "Could not verify CrossArchitecture Wine setup files."
+  if [ "$(cat "$ca_reg_stamp" 2>/dev/null || true)" != "$ca_reg_sig" ]; then
+    WINEDEBUG="-all,+err" "$wine_bin" regedit "C:\\${reg_file##*/}" </dev/null >>"$home/logs/mw4-crossarch-wineboot.log" 2>&1 || {
+      ca_reg_rc=$?
+      rm -f "$reg_file"
+      die "CrossArchitecture Wine registry setup failed (exit $ca_reg_rc). See logs/mw4-crossarch-wineboot.log."
+    }
+    printf '%s\n' "$ca_reg_sig" > "$ca_reg_stamp" || die "Could not save CrossArchitecture Wine setup status."
+    "$WINESERVER" -k 2>/dev/null || true
+    "$WINESERVER" -w 2>/dev/null || true
+  fi
+  rm -f "$reg_file"
+
+  # 4. Universal Apple Silicon hardware detection (M1-M6+, Base/Pro/Max/Ultra, RAM, P-cores)
+  local mem_gb gpu_cores pcores cpu_brand chip_gen gpu_weight gpu_score gpu_tier
+  mem_gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 17179869184) / 1073741824 ))
+  case "$mem_gb" in ''|*[!0-9]*) mem_gb=16 ;; esac
+  gpu_cores=$(ioreg -rd1 -c AGXAccelerator 2>/dev/null | awk -F= '/"gpu-core-count"/ {gsub(/[^0-9]/,"",$2); print $2; exit}')
+  case "$gpu_cores" in ''|*[!0-9]*) gpu_cores=16 ;; esac
+  pcores=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.physicalcpu 2>/dev/null || echo 8)
+  case "$pcores" in ''|*[!0-9]*) pcores=8 ;; esac
+  cpu_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Apple M1")
+  chip_gen=$(printf '%s\n' "$cpu_brand" | sed -nE 's/.*Apple M([0-9]+).*/\1/p')
+  case "$chip_gen" in ''|*[!0-9]*) chip_gen=1 ;; esac
+
+  # Generation-weighted per-core GPU throughput factor (x10):
+  # M1=10, M2=12, M3=14, M4=16, M5=19, M6+=22
+  if [ "$chip_gen" -ge 6 ]; then gpu_weight=22
+  elif [ "$chip_gen" -eq 5 ]; then gpu_weight=19
+  elif [ "$chip_gen" -eq 4 ]; then gpu_weight=16
+  elif [ "$chip_gen" -eq 3 ]; then gpu_weight=14
+  elif [ "$chip_gen" -eq 2 ]; then gpu_weight=12
+  else gpu_weight=10; fi
+  gpu_score=$(( gpu_cores * gpu_weight ))
+
+  # Tier 1 (<240): M1/M2/M3/M4 base, M1 Pro, M2 Pro -> 1080p 1x
+  # Tier 2 (240..419): M1 Max, M2 Max 30c, M3 Pro 18c, M4/M5 Pro -> 1440p 1x
+  # Tier 3 (>=420): M2 Max 38c, M3/M4/M5/M6+ Max & Ultra -> 1440p 1x High/Quality
+  if [ "$gpu_score" -ge 420 ]; then gpu_tier=3
+  elif [ "$gpu_score" -ge 240 ]; then gpu_tier=2
+  else gpu_tier=1; fi
+
+  local dm_bin="$kit/tools/displaymode"
+  if [ -x "$dm_bin" ]; then
+    pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+    sleep 0.2
+    env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
+  fi
+  local cur_w=1920 cur_h=1080 cur_hz=60
+  if [ -x "$dm_bin" ]; then
+    read -r cur_w cur_h cur_hz < <("$dm_bin" current 2>/dev/null || echo "1920 1080 60")
+    case "$cur_w" in ''|*[!0-9]*) cur_w=1920 ;; esac
+    case "$cur_h" in ''|*[!0-9]*) cur_h=1080 ;; esac
+    case "$cur_hz" in ''|*[!0-9]*) cur_hz=60 ;; esac
+  fi
+
+  local eff_display_mode="${STEAM_MW4_DISPLAY_MODE:-${DISPLAY_MODE:-1}}"
+  local target_res="" cfg_w="$cur_w" cfg_h="$cur_h"
+  if [ -n "${MW4_RES:-}" ]; then
+    target_res="$MW4_RES"
+    if [ "$target_res" != "none" ]; then
+      read -r cfg_w cfg_h <<< "$target_res"
+    fi
+  elif [ "$eff_display_mode" = 0 ]; then
+    target_res="none"
+  else
+    if [ "$gpu_tier" -lt 2 ] && [ "$cur_w" -gt 1920 ]; then
+      cfg_w=1920; cfg_h=1080
+    elif [ "$gpu_tier" -ge 2 ] && [ "$cur_w" -gt 2560 ]; then
+      cfg_w=2560; cfg_h=1440
+    fi
+    target_res="$cfg_w $cfg_h"
+  fi
+
+  # 5. Set graphics once per hardware configuration and audio once per prefix.
+  #    Always enforce Metal stability and audio safety locks.
+  local ca_mtl4="${MW4_D3DM_MTL4:-1}" ca_mfx="${MW4_METALFX:-1}" ca_dlss_fg="${MW4_DLSS_FG:-auto}"
+  local perf_tune="${MW4_PERF_TUNE:-1}"
+  /usr/bin/python3 -I - "$mw4_ca_prefix" "$cfg_w" "$cfg_h" "$mem_gb" "$gpu_cores" "$pcores" "$gpu_tier" "$chip_gen" "$ca_mtl4" "$ca_mfx" "$ca_dlss_fg" "$perf_tune" <<'PY' 2>/dev/null || true
+import glob, os, re, sys
+pfx, cfg_w, cfg_h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+mem_gb, gpu_cores, pcores = int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
+gpu_tier, chip_gen = int(sys.argv[7]), int(sys.argv[8])
+ca_mtl4, ca_mfx, ca_dlss_fg, perf_tune = sys.argv[9], sys.argv[10], sys.argv[11], sys.argv[12]
+
+native_dlss_fg_avail = (ca_mtl4 == "1" and ca_mfx == "1")
+hw_sig = f"mw4-v2:M{chip_gen}:{mem_gb}g:{gpu_cores}g:t{gpu_tier}:{pcores}p"
+profile_sig = f"mw4-profile-v1:M{chip_gen}:{mem_gb}g:{gpu_cores}g:t{gpu_tier}:{pcores}p"
+preset_stamp = os.path.join(pfx, ".sil-mw4-preset-v2")
+cur_sig = ""
+try:
+    cur_sig = open(preset_stamp, "r", encoding="utf-8").read().strip()
+except OSError:
+    pass
+apply_preset = (perf_tune != "0" and cur_sig != hw_sig)
+
+if mem_gb > 36:
+    tex_q, vram_scale, world_stream = "0", "0.720000", "High"
+elif mem_gb > 20:
+    tex_q, vram_scale, world_stream = "1", "0.600000", "High"
+else:
+    # 16-18 GB unified RAM: live-verified on M1 Pro 16 GB with TextureQuality=1 + WorldStreamingQuality=High
+    # + VideoMemoryScaleMP=0.55 + GPUUploadHeaps=false -> crisp textures, 34-37 FPS, zero swap cliff.
+    tex_q, vram_scale, world_stream = "1", "0.550000", "High"
+
+# Keep ShaderQuality=Low and ShadingQuality=Low across ALL tiers on GPTK 4.0b4 Metal 4:
+# ShadingQuality=High / ShaderQuality=Default enables skin subsurface scattering (SSS) that
+# produces NaNs flushed to pure black skin by gotg.exe's fragment NaN guard and costs ~40 ms GPU.
+if gpu_tier >= 3:
+    dlss_mode = "Maximum Quality"
+    model_q, terrain_q = "High Quality", "High"
+    shader_q, shading_q, shadow_q, shadow_filt, vol_q = "Low", "Low", "Medium", "Medium", "QUALITY_MEDIUM"
+    ao_q, part_q = "Low", "medium"
+elif gpu_tier == 2:
+    dlss_mode = "Balanced"
+    model_q, terrain_q = "High Quality", "Medium"
+    shader_q, shading_q, shadow_q, shadow_filt, vol_q = "Low", "Low", "Low", "Low", "QUALITY_LOW"
+    ao_q, part_q = "Off", "low"
+else:
+    dlss_mode = "Maximum Performance"
+    model_q, terrain_q = "Medium Quality", "Very Low"
+    shader_q, shading_q, shadow_q, shadow_filt, vol_q = "Low", "Low", "Very_Low", "Low", "QUALITY_LOW"
+    ao_q, part_q = "Off", "very low"
+
+workers = "8" if pcores >= 12 else ("6" if pcores >= 8 else "4")
+dlss_fg_default = (native_dlss_fg_avail and (ca_dlss_fg == "1" or (ca_dlss_fg == "auto" and gpu_tier >= 2)))
+aa_pref = "DLSS" if ca_mfx == "1" else "SMAA"
+
+preset_kv = [
+    ("Resolution", f"{cfg_w}x{cfg_h}"),
+    ("WindowWidth", str(cfg_w)),
+    ("WindowHeight", str(cfg_h)),
+    ("ResolutionMultiplier", "100"),
+    ("DisplayMode", "Fullscreen borderless window"),
+    ("PreferredDisplayMode", "Fullscreen borderless window"),
+    ("VSync", "disabled"),
+    ("VSyncInMenu", "disabled"),
+    ("AATechniquePreferredMP", aa_pref),
+    ("DLSSModeMP@0", "DLSS"),
+    ("DLSSModeMP@1", "DLSS"),
+    ("DLSSPerfModeMP", dlss_mode),
+    ("DLSSSharpnessMP", "0.800000"),
+    ("DLSSModelUI", "CNN"),
+    ("DLSSFrameGeneration", "true" if dlss_fg_default else "false"),
+    ("DLSSFrameGenerationmulti@0", "1"),
+    ("DLSSFrameGenerationmulti@1", "1"),
+    ("FSRFrameInterpolation", "false"),
+    ("IntelXeFG", "false"),
+    ("NvidiaReflex", "Enabled + boost"),
+    ("SustainabilityMenuSceneResolution", "full"),
+    ("TextureQuality", tex_q),
+    ("TextureFilter", "aniso 16x"),
+    ("ModelQuality", model_q),
+    ("TerrainQuality", terrain_q),
+    ("WorldStreamingQuality", world_stream),
+    ("ShaderQuality", shader_q),
+    ("ShadingQuality", shading_q),
+    ("ShadowQuality", shadow_q),
+    ("ShadowFilteringQuality", shadow_filt),
+    ("StaticSunshadowClipmapResolution", "512" if gpu_tier < 2 else "1024"),
+    ("ReflectionProbeHalfResolution", "true" if gpu_tier < 2 else "false"),
+    ("VolumetricQuality@0", vol_q),
+    ("VolumetricQuality@1", vol_q),
+    ("SSRQuality@0", "Off"),
+    ("SSRQuality@1", "Off"),
+    ("ScreenSpaceShadowQuality", "Off"),
+    ("AmbientLightingQuality", ao_q),
+    ("WeatherGridVolumesQuality", "Off"),
+    ("WaterCausticsMode", "Off"),
+    ("ParticleQuality", part_q),
+    ("EnableVelocityBasedBlur", "false"),
+    ("MotionBlur", "Off"),
+    ("WeaponMotionBlur", "false"),
+    ("DofEnable", "Off"),
+    ("PersistentDamageLayer", "false" if gpu_tier < 2 else "true"),
+    ("CorpseLimit", "8" if gpu_tier < 2 else "28"),
+    ("BloodLimit", "true"),
+    ("ShowBrass", "false"),
+    ("GPUUploadHeaps", "false"),
+    ("VideoMemoryScaleMP", vram_scale),
+    ("RendererWorkerCount", workers),
+    ("SkipIntro@1", "true"),
+]
+always_kv = [
+    ("Tessellation", "0_Off"),
+    ("DxrMode@0", "Off"),
+    ("DxrMode@1", "Off"),
+    ("DisableHWChangeDetection", "true"),
+    ("DynamicSceneResolution", "false"),
+    ("VRS", "false"),
+    ("HDR", "Off"),
+    ("WindowsSonicEnable", "false"),
+    ("AudioWantedChannelsNumber", "2"),
+]
+if ca_mfx == "0":
+    always_kv.append(("AATechniquePreferredMP", "SMAA"))
+if not native_dlss_fg_avail or ca_dlss_fg == "0":
+    always_kv.append(("DLSSFrameGeneration", "false"))
+elif ca_dlss_fg == "1":
+    always_kv.append(("DLSSFrameGeneration", "true"))
+    always_kv.append(("DLSSFrameGenerationmulti@0", "1"))
+    always_kv.append(("DLSSFrameGenerationmulti@1", "1"))
+    always_kv.append(("FSRFrameInterpolation", "false"))
+    always_kv.append(("IntelXeFG", "false"))
+
+profile_preset_kv = [
+    ("AudioMixPreset", "headphones"),
+    ("ImmerseSpatialAudio", "false"),
+    ("ThxLssEnabled", "false"),
+    ("MonoSound", "false"),
+    ("EffectsVolume", "1.000000"),
+    ("VoiceVolume", "1.000000"),
+    ("Volume", "1.000000"),
+]
+
+def apply_pairs(text, pairs):
+    lines = text.splitlines()
+    for k, v in pairs:
+        pat = re.compile(rf'^({re.escape(k)}{"" if "@" in k else "@"}[^=]*=\s*)([^/]*?)(?=\s*(?://.*)?$)')
+        out = []
+        for l in lines:
+            m = pat.match(l)
+            if m:
+                out.append(f"{m.group(1)}{v}{l[m.end():]}")
+            else:
+                out.append(l)
+        lines = out
+    return "\n".join(lines) + ("\n" if lines else "")
+
+cfg_files = glob.glob(os.path.join(pfx, "drive_c/users/*/AppData/Local/Activision/Call of Duty/players/s.1.0.cod26.txt*"))
+reflection_stages = os.environ.get("MW4_REFLECTION_STAGES")
+touched_any = False
+for path in cfg_files:
+    if path.endswith(".tmp"):
+        continue
+    try:
+        orig = open(path, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        continue
+    txt = apply_pairs(orig, preset_kv) if apply_preset else orig
+    txt = apply_pairs(txt, always_kv)
+    # Split probe relighting work without changing resolution or resetting any
+    # graphics preset. Only the live config accepts an explicit user override.
+    if reflection_stages in ("1", "2") and os.path.basename(path) == "s.1.0.cod26.txt":
+        txt = apply_pairs(txt, [("ReflectionProbeRelighting", reflection_stages)])
+    if txt != orig:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(txt)
+        os.replace(tmp, path)
+    touched_any = True
+
+profile_stamp = os.path.join(pfx, ".sil-mw4-profile-preset-v1")
+# Existing v1 stamps include the original Mac's hardware for compatibility.
+# Never reset the player's volume when the graphics hardware changes.
+apply_profile_preset = (perf_tune != "0" and not os.path.lexists(profile_stamp))
+
+touched_profile = False
+if apply_profile_preset:
+    for path in glob.glob(os.path.join(pfx, "drive_c/users/*/AppData/Local/Activision/Call of Duty/players/*/g.cod26.1.0.l.txt*")):
+        if path.endswith(".tmp"):
+            continue
+        try:
+            orig = open(path, "r", encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        txt = apply_pairs(orig, profile_preset_kv)
+        if txt != orig:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(txt)
+            os.replace(tmp, path)
+        touched_profile = True
+
+if apply_preset and touched_any:
+    try:
+        with open(preset_stamp, "w", encoding="utf-8") as f:
+            f.write(hw_sig + "\n")
+    except OSError:
+        pass
+if apply_profile_preset and touched_profile:
+    try:
+        with open(profile_stamp, "w", encoding="utf-8") as f:
+            f.write(profile_sig + "\n")
+    except OSError:
+        pass
+PY
+
+  # Clear stale Safe Mode crash marker so "Run in Safe Mode?" never blocks launch
+  mw4_clear_locks "$mw4_dir" "$sp26_dir"
+
+  # 6. Switch display to 1x target resolution BEFORE wineserver boots, with TRIPLE-REDUNDANT
+  #    HiDPI + Game Mode auto-restore on normal quit, Cmd+Q, Stop, or crash.
+  local dm_pid="" watch_pid="" wine_pid="" prompts_pid="" drv_name="" has_randgrid=0 mw4_cleaned=0
+  local gpctl="/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl"
+  cleanup_mw4() {
+    [ "$mw4_cleaned" = 1 ] && return 0
+    mw4_cleaned=1
+    trap - EXIT INT TERM
+    unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
+    if [ -n "${prompts_pid:-}" ]; then
+      kill -TERM "$prompts_pid" 2>/dev/null || true
+      wait "$prompts_pid" 2>/dev/null || true
+      prompts_pid=""
+    fi
+    if [ -n "${watch_pid:-}" ] && kill -0 "$watch_pid" 2>/dev/null; then
+      kill -TERM "$watch_pid" 2>/dev/null || true
+      wait "$watch_pid" 2>/dev/null || true
+    fi
+    if [ -n "${wine_pid:-}" ] && kill -0 "$wine_pid" 2>/dev/null; then
+      kill -TERM "$wine_pid" 2>/dev/null || true
+    fi
+    [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
+    # Return the desktop as soon as the game exits. Wine service shutdown
+    # can take several seconds. Only signal this launch's display helper.
+    if [ -n "${dm_pid:-}" ] && kill -0 "$dm_pid" 2>/dev/null; then
+      kill -TERM "$dm_pid" 2>/dev/null || true
+      wait "$dm_pid" 2>/dev/null || true
+    fi
+    if [ -x "$dm_bin" ]; then
+      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
+      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
+    fi
+    if [ "$has_randgrid" = 1 ] && [ -n "$drv_name" ]; then
+      "$wine_bin" sc stop "$drv_name" >/dev/null 2>&1 || true
+      sleep 0.2
+    fi
+    "$WINESERVER" -k 2>/dev/null || true
+    mw4_clear_locks "$mw4_dir" "$sp26_dir"
+  }
+  trap cleanup_mw4 EXIT INT TERM
+
+  if [ -x "$dm_bin" ] && [ "$target_res" != "none" ]; then
+    env -u DYLD_INSERT_LIBRARIES SIL_KEEP_UNSCALED=0 "$dm_bin" $target_res $$ >> "$home/logs/displaymode.log" 2>&1 &
+    dm_pid=$!
+    local _dm_i
+    for _dm_i in $(seq 1 30); do
+      if env -u DYLD_INSERT_LIBRARIES "$dm_bin" info 2>/dev/null | grep -q 'desktop_kind=1x'; then
+        break
+      fi
+      sleep 0.1
+    done
+  fi
+
+  # 7. Start persistent ARM64 wineserver & Ricochet Randgrid.sys kernel driver (hosted via winedevice-ec.exe)
+  "$WINESERVER" -p60 2>/dev/null || true
+  local rg_path
+  rg_path=$(mw4_find_file_ci "$mw4_dir" "Randgrid.sys" 2>/dev/null || true)
+  if [ -z "$rg_path" ] && [ "$sp26_dir" != "$mw4_dir" ]; then
+    rg_path=$(mw4_find_file_ci "$sp26_dir" "Randgrid.sys" 2>/dev/null || true)
+  fi
+  if [ -n "$rg_path" ] && [ -f "$rg_path" ]; then
+    has_randgrid=1
+    drv_name=$(mw4_detect_driver_name "$mw4_dir")
+    local win_rg="C:\\mw4\\${rg_path##*/}"
+    [ "${rg_path%/*}" = "$sp26_dir" ] && [ -n "$sp26_sub" ] && win_rg="C:\\mw4\\${sp26_sub}\\${rg_path##*/}"
+    if ! "$wine_bin" sc query "$drv_name" >/dev/null 2>&1; then
+      "$wine_bin" sc create "$drv_name" type= kernel start= demand binPath= "$win_rg" >/dev/null 2>&1 || true
+    else
+      "$wine_bin" sc config "$drv_name" binPath= "$win_rg" >/dev/null 2>&1 || true
+    fi
+    if ! "$wine_bin" sc query "$drv_name" 2>/dev/null | grep -q "RUNNING"; then
+      "$wine_bin" sc start "$drv_name" >/dev/null 2>&1 || true
+      sleep 1
+    fi
+  fi
+
+  # 8. Export Apple GPTK 4 (Metal 4 + MetalFX Temporal) + D3DMetal IR & LLVM/AIR compiler
+  #    optimizations + persistent per-backend Metal shader cache + macOS Game Mode.
+  #    D3DM_EXE_OVERRIDE=gotg.exe enables D3DMetal's low-cost (~1%) fragment-output NaN-to-zero
+  #    guard, fixing MW4's glowing yellow-white eyeball shader blowout while preserving all four
+  #    fast D3DM_*=0 anti-spill flags and all three LLVM/AIR compiler flags (paired with
+  #    ShaderQuality=Low + ShadingQuality=Low so skin SSS does not emit NaNs).
+  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
+  export CX_APPLEGPTK_LIBD3DSHARED_PATH="$mw4_ca_engine/lib/external/libd3dshared.dylib"
+  export D3DM_EXE_OVERRIDE="${MW4_D3DM_EXE_OVERRIDE:-gotg.exe}"
+  export D3DM_MTL4="$ca_mtl4"
+  export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
+  export D3DM_ENABLE_METALFX="$ca_mfx"
+  export D3DM_NVNGX_PATH="C:\\windows\\system32"
+  export D3DM_BOUNDS_CHECK="${MW4_D3DM_BOUNDS_CHECK:-0}"
+  export D3DM_SAMPLE_NAN_TO_ZERO="${MW4_D3DM_SAMPLE_NAN_TO_ZERO:-0}"
+  export D3DM_FLUSH_POS_INF_TO_NAN="${MW4_D3DM_FLUSH_POS_INF_TO_NAN:-0}"
+  export D3DM_POSITION_INVARIANCE="${MW4_D3DM_POSITION_INVARIANCE:-0}"
+  export AIR_DISCARD_FRAGMENT_NORETURN="${MW4_AIR_DISCARD_NORETURN:-1}"
+  export METALFE_EARLY_REASSOCIATE="${MW4_METALFE_REASSOCIATE:-1}"
+  export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="${MW4_AGX3_HOIST:-1}"
+  export DIRHELPER_USER_DIR_SUFFIX="${MW4_CACHE_SUFFIX:-io.siliconium.mw4.crossarch.mtl${D3DM_MTL4}}"
+  export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${MW4_HUD:-0}}"
+  if [ "$D3DM_MTL4" = "1" ] && [ "$D3DM_ENABLE_METALFX" = "1" ] && { [ "$ca_dlss_fg" = "1" ] || { [ "$ca_dlss_fg" = "auto" ] && [ "$gpu_tier" -ge 2 ]; }; }; then
+    export WINE_METAL_MAX_DRAWABLES="${MW4_MAX_DRAWABLES:-3}"
+  else
+    export WINE_METAL_MAX_DRAWABLES="${MW4_MAX_DRAWABLES:-2}"
+  fi
+  [ -x "$gpctl" ] && "$gpctl" game-mode set on >/dev/null 2>&1 || true
+
+  local eff_maxfps="${STEAM_MW4_MAXFPS:-${MW4_MAX_FPS:-${MAXFPS:-}}}"
+  if [ -n "$eff_maxfps" ] && [ "$eff_maxfps" != "0" ] && [ "$eff_maxfps" != "auto" ]; then
+    export D3DM_MAX_FPS="$eff_maxfps"
+  else
+    unset D3DM_MAX_FPS
+  fi
+
+  # Collect launch args dynamically from !start_sp26.bat
+  local launch_args=() arg_line
+  while IFS= read -r arg_line; do
+    [ -n "$arg_line" ] && launch_args+=("$arg_line")
+  done < <(mw4_detect_launch_args "$mw4_dir")
+  if [ -n "${GAME_ARGS:-}" ]; then
+    # shellcheck disable=SC2206
+    launch_args+=($GAME_ARGS)
+  fi
+
+  local session_log="$mw4_logs/$(date +%Y%m%dT%H%M%S)-crossarch-$$.log"
+  local mw4_log="$home/logs/mw4.log"
+  local gptk4_ver mtl_ver=3
+  gptk4_ver=$(mw4_gptk4_version)
+  [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
+  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare 4 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw4_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} dlss_fg=${ca_dlss_fg} drawables=${WINE_METAL_MAX_DRAWABLES} args=${launch_args[*]}" >> "$mw4_log"
+  printf 'session log: %s\n' "$session_log" >> "$mw4_log"
+
+  step "Launching Call of Duty: Modern Warfare 4 (Native ARM64 CrossArchitecture + Apple GPTK 4 Metal ${mtl_ver})…"
+  cd "$mw4_ca_prefix/drive_c/mw4" || die "Could not enter Modern Warfare 4 game folder."
+
+  local rc=0
+  "$wine_bin" "C:\\mw4\\${exe_rel}" "${launch_args[@]}" > "$session_log" 2>&1 &
+  wine_pid=$!
+
+  # The optional key labels run outside Wine and never receive input.
+  local prompts_bin="$kit/../../Helpers/MW4DialogueKeys"
+  if [ "${MW4_DIALOGUE_KEYS:-0}" = 1 ] && [ -x "$prompts_bin" ]; then
+    env -u DIRHELPER_USER_DIR_SUFFIX -u MTL_HUD_ENABLED -u MTL_HUD_LOG_ENABLED \
+      "$prompts_bin" --pid "$wine_pid" >> "$mw4_log" 2>&1 &
+    prompts_pid=$!
+  fi
+
+  # Emit live startup-phase status updates (parsed by Siliconium's launch HUD via "==> ")
+  # during the ~2-minute sp26-cod.exe Arxan unpack and initial Metal shader compilation so
+  # players see continuous progress and never mistake unpack/compile for a hang.
+  mw4_watch_startup "$wine_pid" "$session_log" "$mtl_ver" &
+  watch_pid=$!
+
+  wait "$wine_pid" || rc=$?
+  wine_pid=""
+  if [ -n "${watch_pid:-}" ] && kill -0 "$watch_pid" 2>/dev/null; then
+    kill -TERM "$watch_pid" 2>/dev/null || true
+    wait "$watch_pid" 2>/dev/null || true
+  fi
+  watch_pid=""
+
+  printf 'exit rc=%s at %s\n' "$rc" "$(date)" >> "$mw4_log"
+  cleanup_mw4
+  trap - EXIT INT TERM
+
+  # Exit codes 0, 137 (Cmd+Q SIGKILL), and 143 (Siliconium Stop SIGTERM) are clean exits
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 137 ] && [ "$rc" -ne 143 ]; then
+    die "Call of Duty: Modern Warfare 4 exited unexpectedly (code $rc). See logs/mw4/$(basename "$session_log")."
+  fi
+  return 0
+}
+
+case "${1:-}" in
+launch) mw4_launch ;;
+stop)   mw4_stop ;;
+reset)
+  mw4_stop
+  /bin/bash "$kit/uninstall.sh" mw4
+  ;;
+*)
+  die "usage: mw4.sh launch | stop | reset"
+  ;;
+esac

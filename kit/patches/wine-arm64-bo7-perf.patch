@@ -1,0 +1,703 @@
+--- a/dlls/ntdll/unix/file.c	2026-12-14 23:07:21
++++ b/dlls/ntdll/unix/file.c	2026-12-15 10:38:04
+@@ -6126,7 +6126,8 @@
+     }
+ 
+ #ifdef __aarch64__
+-    if (is_arm64ec() && (fcntl( unix_handle, F_GETFL ) & O_ACCMODE) == O_RDONLY)
++    if (is_arm64ec() && (fcntl( unix_handle, F_GETFL ) & O_ACCMODE) == O_RDONLY &&
++        has_arm64x_file_view( unix_handle ))
+         scatter_start_pos = (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
+                             ? offset->QuadPart : lseek( unix_handle, 0, SEEK_CUR );
+ #endif
+--- a/dlls/ntdll/unix/msync.c	2026-12-14 11:28:29
++++ b/dlls/ntdll/unix/msync.c	2026-12-15 10:38:04
+@@ -186,7 +186,7 @@
+ struct event
+ {
+     int signaled;
+-    int unused;
++    int single_waiters;
+     unsigned short msync_type;
+     unsigned short refcount;
+     int multiple_waiters;
+@@ -298,11 +298,19 @@
+         ERR("Failed to send server remove wait: %#x\n", mr);
+ }
+ 
++static inline int msync_is_event_type( unsigned short t )
++{
++    return t == MSYNC_AUTO_EVENT || t == MSYNC_MANUAL_EVENT ||
++           t == MSYNC_AUTO_SERVER || t == MSYNC_MANUAL_SERVER;
++}
++
+ static inline NTSTATUS msync_wait_single( int obj, void *obj_shm,
+                                           ULONGLONG *end, int tid )
+ {
+     int ret, val = 0;
+     ULONGLONG ns_timeleft = 0;
++    struct event *ev = (struct event *)obj_shm;
++    int is_event = msync_is_event_type( ev->msync_type );
+ 
+     do 
+     {
+@@ -313,15 +321,29 @@
+                 val = tid;
+         }
+ 
+-        if (__atomic_load_n( (int *)obj_shm, __ATOMIC_ACQUIRE ) != val)
++        if (is_event)
++            __atomic_fetch_add( &ev->single_waiters, 1, __ATOMIC_SEQ_CST );
++
++        if (__atomic_load_n( (int *)obj_shm, is_event ? __ATOMIC_SEQ_CST : __ATOMIC_ACQUIRE ) != val)
++        {
++            if (is_event)
++                __atomic_fetch_sub( &ev->single_waiters, 1, __ATOMIC_SEQ_CST );
+             return STATUS_PENDING;
++        }
+ 
+         if (end)
+         {
+             ns_timeleft = update_timeout( *end ) * 100;
+-            if (!ns_timeleft) return STATUS_TIMEOUT;
++            if (!ns_timeleft)
++            {
++                if (is_event)
++                    __atomic_fetch_sub( &ev->single_waiters, 1, __ATOMIC_SEQ_CST );
++                return STATUS_TIMEOUT;
++            }
+         }
+         ret = ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, obj_shm, val, ns_timeleft );
++        if (is_event)
++            __atomic_fetch_sub( &ev->single_waiters, 1, __ATOMIC_SEQ_CST );
+     } while (ret == -EINTR || ret == -EFAULT);
+ 
+     if (ret == -ETIMEDOUT)
+@@ -388,6 +410,9 @@
+             }
+             return STATUS_PENDING;
+         }
++#ifdef __aarch64__
++        __asm__ __volatile__( "yield" ::: "memory" );
++#endif
+     }
+ 
+     do
+@@ -651,7 +676,9 @@
+     __thread static mach_msg_header_t send_header;
+     struct event *event_obj = (struct event *)shm;
+ 
+-    __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, shm, 0 );
++    if (!msync_is_event_type( event_obj->msync_type ) ||
++        __atomic_load_n( &event_obj->single_waiters, __ATOMIC_SEQ_CST ) > 0)
++        __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, shm, 0 );
+ 
+     if (!__atomic_load_n( &event_obj->multiple_waiters, __ATOMIC_SEQ_CST ))
+         return;
+--- a/dlls/ntdll/unix/system.c	2026-12-14 02:37:15
++++ b/dlls/ntdll/unix/system.c	2026-12-15 10:38:04
+@@ -1372,10 +1372,12 @@
+ static NTSTATUS create_logical_proc_info(void)
+ {
+     unsigned int pkgs_no, cores_no, lcpu_no, lcpu_per_core, cores_per_package, assoc;
++    unsigned int nperflevels = 0, p_cores = 0;
+     unsigned int cache_ctrs[10] = {0};
+     ULONG_PTR all_cpus_mask = 0;
+     CACHE_DESCRIPTOR cache[10];
+-    LONGLONG cache_size, cache_line_size, cache_sharing[10];
++    CACHE_DESCRIPTOR p_cache[10];
++    LONGLONG cache_size, cache_line_size, cache_sharing[10], p_cache_sharing[10];
+     size_t size;
+     unsigned int p, i, j, k;
+ 
+@@ -1389,6 +1391,25 @@
+     if (sysctlbyname("hw.physicalcpu", &cores_no, &size, NULL, 0))
+         cores_no = lcpu_no;
+ 
++    size = sizeof(nperflevels);
++    if (!sysctlbyname("hw.nperflevels", &nperflevels, &size, NULL, 0) && nperflevels >= 2)
++    {
++        size = sizeof(p_cores);
++        if (sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &size, NULL, 0))
++            p_cores = 0;
++        if (p_cores > 0 && p_cores < cores_no)
++        {
++            unsigned int cap = (cores_no + 31) / 32;
++            performance_cores = calloc(cap, sizeof(ULONG));
++            if (performance_cores)
++            {
++                performance_cores_capacity = cap;
++                for (i = 0; i < p_cores; i++)
++                    performance_cores[i / 32] |= 1u << (i % 32);
++            }
++        }
++    }
++
+     TRACE("%u logical CPUs from %u physical cores across %u packages\n",
+             lcpu_no, cores_no, pkgs_no);
+ 
+@@ -1451,6 +1472,25 @@
+         cache_sharing[4] = cache_sharing[3];
+         cache_sharing[3] = cache_sharing[2];
+         cache_sharing[2] = cache_sharing[1];
++    }
++
++    memcpy(p_cache, cache, sizeof(cache));
++    memcpy(p_cache_sharing, cache_sharing, sizeof(cache_sharing));
++    if (p_cores > 0)
++    {
++        unsigned int l2_cpus = 0;
++        size = sizeof(cache_size);
++        if (!sysctlbyname("hw.perflevel0.l1icachesize", &cache_size, &size, NULL, 0))
++            p_cache[1].Size = cache_size;
++        size = sizeof(cache_size);
++        if (!sysctlbyname("hw.perflevel0.l1dcachesize", &cache_size, &size, NULL, 0))
++            p_cache[2].Size = cache_size;
++        size = sizeof(cache_size);
++        if (!sysctlbyname("hw.perflevel0.l2cachesize", &cache_size, &size, NULL, 0))
++            p_cache[3].Size = cache_size;
++        size = sizeof(l2_cpus);
++        if (!sysctlbyname("hw.perflevel0.cpusperl2", &l2_cpus, &size, NULL, 0) && l2_cpus > 0)
++            p_cache_sharing[3] = l2_cpus;
+     }
+ 
+     for(p = 0; p < pkgs_no; ++p)
+@@ -1459,6 +1499,8 @@
+         {
+             ULONG_PTR mask = 0;
+             DWORD phys_core;
++            CACHE_DESCRIPTOR *cur_cache;
++            LONGLONG *cur_sharing;
+ 
+             for(k = 0; k < lcpu_per_core; ++k) mask |= (ULONG_PTR)1 << (j * lcpu_per_core + k);
+ 
+@@ -1473,24 +1515,34 @@
+             if(!logical_proc_info_add_by_id( RelationProcessorCore, phys_core, mask ))
+                 return STATUS_NO_MEMORY;
+ 
++            cur_cache = (p_cores > 0 && phys_core < p_cores) ? p_cache : cache;
++            cur_sharing = (p_cores > 0 && phys_core < p_cores) ? p_cache_sharing : cache_sharing;
++
+             for(i = 1; i < 5; ++i)
+             {
+-                if(cache_ctrs[i] == 0 && cache[i].Size > 0)
++                if(cache_ctrs[i] == 0 && cur_cache[i].Size > 0)
+                 {
+                     mask = 0;
+-                    for(k = 0; k < cache_sharing[i]; ++k)
++                    for(k = 0; k < cur_sharing[i] && (j * lcpu_per_core + k) < lcpu_no; ++k)
+                         mask |= (ULONG_PTR)1 << (j * lcpu_per_core + k);
+ 
+-                    if (!logical_proc_info_add_cache( mask, &cache[i] ))
++                    if (!logical_proc_info_add_cache( mask, &cur_cache[i] ))
+                         return STATUS_NO_MEMORY;
+                 }
+ 
+                 cache_ctrs[i] += lcpu_per_core;
+-                if(cache_ctrs[i] == cache_sharing[i]) cache_ctrs[i] = 0;
++                if(cache_ctrs[i] >= cur_sharing[i]) cache_ctrs[i] = 0;
+             }
+         }
+     }
+ 
++    if (performance_cores)
++    {
++        free(performance_cores);
++        performance_cores = NULL;
++        performance_cores_capacity = 0;
++    }
++
+     /* OSX doesn't support NUMA, so just make one NUMA node for all CPUs */
+     if(!logical_proc_info_add_numa_node( all_cpus_mask, 0 ))
+         return STATUS_NO_MEMORY;
+@@ -4863,7 +4915,11 @@
+             if (!sysctlbyname("hw.cpufrequency", &currentMhz, &valSize, NULL, 0))
+                 currentMhz /= 1000000;
+             else
++#ifdef __aarch64__
++                currentMhz = 3228;
++#else
+                 currentMhz = cannedMHz;
++#endif
+ 
+             valSize = sizeof(maxMhz);
+             if (!sysctlbyname("hw.cpufrequency_max", &maxMhz, &valSize, NULL, 0))
+--- a/dlls/ntdll/unix/unix_private.h	2026-12-15 01:57:14
++++ b/dlls/ntdll/unix/unix_private.h	2026-12-15 10:38:04
+@@ -352,6 +352,7 @@
+ extern BOOL is_emulated_code( ULONG_PTR ptr );
+ #ifdef __aarch64__
+ extern BOOL has_arm64x_file_view( int fd );
++extern BOOL has_arm64x_file_view( int fd );
+ extern void apply_arm64x_file_view( int fd, void *buffer, size_t size, off_t offset );
+ #endif
+ 
+--- a/dlls/ntdll/unix/virtual.c	2026-12-15 03:07:05
++++ b/dlls/ntdll/unix/virtual.c	2026-12-15 11:25:30
+@@ -113,12 +113,18 @@
+ 
+ static struct list builtin_modules = LIST_INIT( builtin_modules );
+ 
++#ifdef __aarch64__
++#include <arm_neon.h>
++#endif
++
+ struct file_view
+ {
+     struct wine_rb_entry entry;  /* entry in global view tree */
+     void         *base;          /* base address */
+     size_t        size;          /* size in bytes */
+     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
++    BYTE          uniform_vprot; /* page vprot when uniform_valid is set */
++    BYTE          uniform_valid; /* non-zero if all pages in view share uniform_vprot */
+ };
+ 
+ /* per-page protection flags */
+@@ -869,9 +875,58 @@
+ #endif
+     for (i = 0; i < host_page_size / page_size; i++) vprot |= vprot_ptr[i];
+     return vprot;
++}
++
++
++#define VPROT_RANGE_CACHE_SIZE 32
++struct vprot_range_cache_entry
++{
++    SIZE_T start_idx;
++    SIZE_T end_idx;
++    BYTE   mask;
++    BYTE   exact_end;
++};
++static struct vprot_range_cache_entry vprot_range_cache[VPROT_RANGE_CACHE_SIZE];
++static unsigned int vprot_range_cache_next;
++
++static inline void invalidate_vprot_cache( const void *addr, size_t size )
++{
++    size_t s, e;
++    unsigned int i;
++
++    if (!size) return;
++    s = (size_t)addr >> page_shift;
++    e = ((size_t)addr + size + page_mask) >> page_shift;
++    for (i = 0; i < VPROT_RANGE_CACHE_SIZE; i++)
++    {
++        if (vprot_range_cache[i].end_idx >= s && vprot_range_cache[i].start_idx < e)
++            vprot_range_cache[i].end_idx = 0;
++    }
+ }
+ 
++static inline void store_vprot_cache( SIZE_T start_idx, SIZE_T res_idx, BYTE mask, BYTE exact_end )
++{
++    unsigned int i, slot;
+ 
++    if (res_idx <= start_idx || (res_idx - start_idx) < 16) return;
++    for (i = 0; i < VPROT_RANGE_CACHE_SIZE; i++)
++    {
++        if (vprot_range_cache[i].end_idx > 0 &&
++            vprot_range_cache[i].start_idx == start_idx &&
++            vprot_range_cache[i].mask == mask)
++        {
++            vprot_range_cache[i].end_idx = res_idx;
++            vprot_range_cache[i].exact_end = exact_end;
++            return;
++        }
++    }
++    slot = vprot_range_cache_next++ & (VPROT_RANGE_CACHE_SIZE - 1);
++    vprot_range_cache[slot].start_idx = start_idx;
++    vprot_range_cache[slot].end_idx   = res_idx;
++    vprot_range_cache[slot].mask      = mask;
++    vprot_range_cache[slot].exact_end = exact_end;
++}
++
+ /***********************************************************************
+  *           get_vprot_range_size
+  *
+@@ -886,11 +941,24 @@
+     SIZE_T curr_idx, start_idx, end_idx, aligned_start_idx;
+     UINT_PTR vprot_word, mask_word;
+     const BYTE *vprot_ptr;
++    unsigned int ci;
+ 
+     TRACE("base %p, size %p, mask %#x.\n", base, (void *)size, mask);
+ 
+     curr_idx = start_idx = (size_t)base >> page_shift;
+     end_idx = start_idx + (size >> page_shift);
++
++    for (ci = 0; ci < VPROT_RANGE_CACHE_SIZE; ci++)
++    {
++        const struct vprot_range_cache_entry *ce = &vprot_range_cache[ci];
++        if (ce->end_idx > start_idx && start_idx >= ce->start_idx && ce->mask == mask)
++        {
++            *vprot = get_page_vprot( base );
++            if (end_idx <= ce->end_idx) return size;
++            if (ce->exact_end) return (ce->end_idx - start_idx) << page_shift;
++            break;
++        }
++    }
+ 
+     aligned_start_idx = ROUND_SIZE( 0, start_idx, index_align_mask );
+     if (aligned_start_idx > end_idx) aligned_start_idx = end_idx;
+@@ -919,12 +987,71 @@
+ 
+     vprot_word = word_from_byte * *vprot;
+     mask_word = word_from_byte * mask;
++#ifdef __aarch64__
++    {
++        uint8x16_t vv = vdupq_n_u8( *vprot );
++        uint8x16_t vm = vdupq_n_u8( mask );
++        while (curr_idx < end_idx)
++        {
++#ifdef _WIN64
++            SIZE_T chunk_end;
++            if (!(curr_idx & pages_vprot_mask) && !(vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift]))
++            {
++                if (*vprot & mask)
++                {
++                    store_vprot_cache( start_idx, curr_idx, mask, 1 );
++                    return (curr_idx - start_idx) << page_shift;
++                }
++                curr_idx += pages_vprot_mask + 1;
++                continue;
++            }
++            chunk_end = (curr_idx & ~pages_vprot_mask) + pages_vprot_mask + 1;
++            if (chunk_end > end_idx) chunk_end = end_idx;
++#else
++            SIZE_T chunk_end = end_idx;
++#endif
++            while (curr_idx + 64 <= chunk_end)
++            {
++                uint8x16_t d0 = vandq_u8( veorq_u8( vld1q_u8( vprot_ptr ),      vv ), vm );
++                uint8x16_t d1 = vandq_u8( veorq_u8( vld1q_u8( vprot_ptr + 16 ), vv ), vm );
++                uint8x16_t d2 = vandq_u8( veorq_u8( vld1q_u8( vprot_ptr + 32 ), vv ), vm );
++                uint8x16_t d3 = vandq_u8( veorq_u8( vld1q_u8( vprot_ptr + 48 ), vv ), vm );
++                uint64x2_t acc = vreinterpretq_u64_u8( vorrq_u8( vorrq_u8( d0, d1 ), vorrq_u8( d2, d3 ) ) );
++                if (vgetq_lane_u64( acc, 0 ) | vgetq_lane_u64( acc, 1 ))
++                {
++                    for (; curr_idx < end_idx; ++curr_idx, ++vprot_ptr)
++                        if ((*vprot ^ *vprot_ptr) & mask) break;
++                    store_vprot_cache( start_idx, curr_idx, mask, curr_idx < end_idx );
++                    return (curr_idx - start_idx) << page_shift;
++                }
++                curr_idx += 64;
++                vprot_ptr += 64;
++            }
++            while (curr_idx < chunk_end)
++            {
++                if ((vprot_word ^ *(UINT_PTR *)vprot_ptr) & mask_word)
++                {
++                    for (; curr_idx < end_idx; ++curr_idx, ++vprot_ptr)
++                        if ((*vprot ^ *vprot_ptr) & mask) break;
++                    store_vprot_cache( start_idx, curr_idx, mask, curr_idx < end_idx );
++                    return (curr_idx - start_idx) << page_shift;
++                }
++                curr_idx += sizeof(UINT_PTR);
++                vprot_ptr += sizeof(UINT_PTR);
++            }
++        }
++    }
++#else
+     while (curr_idx < end_idx)
+     {
+ #ifdef _WIN64
+         if (!(curr_idx & pages_vprot_mask) && !(vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift]))
+         {
+-            if (*vprot & mask) return (curr_idx - start_idx) << page_shift;
++            if (*vprot & mask)
++            {
++                store_vprot_cache( start_idx, curr_idx, mask, 1 );
++                return (curr_idx - start_idx) << page_shift;
++            }
+             curr_idx += pages_vprot_mask + 1;
+             continue;
+         }
+@@ -933,14 +1060,40 @@
+         {
+             for (; curr_idx < end_idx; ++curr_idx, ++vprot_ptr)
+                 if ((*vprot ^ *vprot_ptr) & mask) break;
++            store_vprot_cache( start_idx, curr_idx, mask, curr_idx < end_idx );
+             return (curr_idx - start_idx) << page_shift;
+         }
+         curr_idx += sizeof(UINT_PTR);
+         vprot_ptr += sizeof(UINT_PTR);
+     }
++#endif
++    store_vprot_cache( start_idx, end_idx, mask, 0 );
+     return size;
+ }
+ 
++static struct file_view *find_view_range( const void *addr, size_t size );
++
++static void invalidate_uniform_views( const void *addr, size_t size )
++{
++    struct file_view *view, *prev;
++    const char *start = (const char *)addr;
++    const char *end = start + size;
++
++    if (!size) return;
++    view = find_view_range( addr, size );
++    while (view && (const char *)view->base > start)
++    {
++        prev = RB_ENTRY_VALUE( rb_prev( &view->entry ), struct file_view, entry );
++        if (!prev || (const char *)prev->base + prev->size <= start) break;
++        view = prev;
++    }
++    while (view && (const char *)view->base < end)
++    {
++        view->uniform_valid = 0;
++        view = RB_ENTRY_VALUE( rb_next( &view->entry ), struct file_view, entry );
++    }
++}
++
+ /***********************************************************************
+  *           set_page_vprot
+  *
+@@ -950,6 +1103,7 @@
+ {
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
++    struct file_view *view;
+ 
+ #ifdef _WIN64
+     while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
+@@ -962,6 +1116,14 @@
+ #else
+     memset( pages_vprot + idx, vprot, end - idx );
+ #endif
++    invalidate_vprot_cache( addr, size );
++    view = find_view_range( addr, size );
++    if (view && view->base == addr && view->size == size)
++    {
++        view->uniform_vprot = vprot;
++        view->uniform_valid = 1;
++    }
++    else invalidate_uniform_views( addr, size );
+ }
+ 
+ 
+@@ -974,6 +1136,7 @@
+ {
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
++    struct file_view *view;
+ 
+ #ifdef _WIN64
+     while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
+@@ -988,6 +1151,14 @@
+ #else
+     memset( pages_vprot + idx, 0, end - idx );
+ #endif
++    invalidate_vprot_cache( addr, size );
++    view = find_view_range( addr, size );
++    if (view && view->base == addr && view->size == size)
++    {
++        view->uniform_vprot = 0;
++        view->uniform_valid = 1;
++    }
++    else invalidate_uniform_views( addr, size );
+ }
+ 
+ 
+@@ -1011,6 +1182,8 @@
+ #else
+     for ( ; idx < end; idx++) if (pages_vprot[idx]) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
+ #endif
++    invalidate_vprot_cache( addr, size );
++    invalidate_uniform_views( addr, size );
+ }
+ 
+ 
+@@ -1033,6 +1206,8 @@
+ #else
+     for ( ; idx < end; idx++) if (!pages_vprot[idx]) pages_vprot[idx] = vprot;
+ #endif
++    invalidate_vprot_cache( addr, size );
++    invalidate_uniform_views( addr, size );
+ }
+ 
+ 
+@@ -1056,6 +1231,11 @@
+         ret = TRUE;
+     }
+ #endif
++    if (ret)
++    {
++        invalidate_vprot_cache( addr, size );
++        invalidate_uniform_views( addr, size );
++    }
+     return ret;
+ }
+ 
+@@ -1641,9 +1821,11 @@
+         return STATUS_NO_MEMORY;
+     }
+ 
+-    view->base    = base;
+-    view->size    = size;
+-    view->protect = vprot;
++    view->base          = base;
++    view->size          = size;
++    view->protect       = vprot;
++    view->uniform_vprot = (vprot & VPROT_COMMITTED) ? (BYTE)(use_kernel_writewatch ? (vprot & ~VPROT_WRITEWATCH) : vprot) : 0;
++    view->uniform_valid = 1;
+     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
+ 
+     if (vprot & VPROT_COMMITTED)
+@@ -2289,7 +2471,15 @@
+         *vprot = get_page_vprot( base );
+         if (!size || !(vprot_mask & ~VPROT_COMMITTED)) return size;
+     }
+-    else size = min( view->size - offset, max_size );
++    else
++    {
++        size = min( view->size - offset, max_size );
++        if (view->uniform_valid)
++        {
++            *vprot = view->uniform_vprot;
++            return size;
++        }
++    }
+ 
+     return get_vprot_range_size( base, size, vprot_mask, vprot );
+ }
+@@ -2811,9 +3001,11 @@
+     BOOL                      valid;
+ };
+ 
+-#define ARM64X_FILE_CACHE_SIZE 64
++#define ARM64X_FILE_CACHE_SETS 256
++#define ARM64X_FILE_CACHE_WAYS 4
++#define ARM64X_FILE_CACHE_SIZE (ARM64X_FILE_CACHE_SETS * ARM64X_FILE_CACHE_WAYS)
+ 
+-static pthread_mutex_t arm64x_file_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_rwlock_t arm64x_file_cache_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+ static struct arm64x_file_cache_entry arm64x_file_cache[ARM64X_FILE_CACHE_SIZE];
+ static unsigned int arm64x_file_cache_tick;
+ 
+@@ -3112,7 +3304,7 @@
+     time_t mtime_sec;
+     long mtime_nsec = 0;
+     struct arm64x_file_patch *parsed = NULL;
+-    unsigned int parsed_count = 0, i, victim = 0, oldest = ~0u;
++    unsigned int parsed_count = 0, i, set_base, victim, oldest = ~0u;
+     BOOL ret;
+ 
+     if (!is_arm64ec()) return FALSE;
+@@ -3125,25 +3317,27 @@
+     mtime_nsec = st.st_mtimespec.tv_nsec;
+ #endif
+ 
+-    pthread_mutex_lock( &arm64x_file_cache_mutex );
+-    for (i = 0; i < ARM64X_FILE_CACHE_SIZE; i++)
++    set_base = ((unsigned int)((st.st_ino ^ (st.st_ino >> 16) ^ st.st_dev) & (ARM64X_FILE_CACHE_SETS - 1))) * ARM64X_FILE_CACHE_WAYS;
++    victim = set_base;
++
++    pthread_rwlock_rdlock( &arm64x_file_cache_rwlock );
++    for (i = set_base; i < set_base + ARM64X_FILE_CACHE_WAYS; i++)
+     {
+         struct arm64x_file_cache_entry *e = &arm64x_file_cache[i];
+         if (e->valid && e->dev == st.st_dev && e->ino == st.st_ino &&
+             e->file_size == st.st_size && e->mtime_sec == mtime_sec && e->mtime_nsec == mtime_nsec)
+         {
+-            e->last_used = ++arm64x_file_cache_tick;
+             ret = copy_arm64x_patches_out( e, stack_buf, stack_cap, heap_out, count_out );
+-            pthread_mutex_unlock( &arm64x_file_cache_mutex );
++            pthread_rwlock_unlock( &arm64x_file_cache_rwlock );
+             return ret;
+         }
+     }
+-    pthread_mutex_unlock( &arm64x_file_cache_mutex );
++    pthread_rwlock_unlock( &arm64x_file_cache_rwlock );
+ 
+     parse_arm64x_file_patches( fd, st.st_size, &parsed, &parsed_count );
+ 
+-    pthread_mutex_lock( &arm64x_file_cache_mutex );
+-    for (i = 0; i < ARM64X_FILE_CACHE_SIZE; i++)
++    pthread_rwlock_wrlock( &arm64x_file_cache_rwlock );
++    for (i = set_base; i < set_base + ARM64X_FILE_CACHE_WAYS; i++)
+     {
+         struct arm64x_file_cache_entry *e = &arm64x_file_cache[i];
+         if (e->valid && e->dev == st.st_dev && e->ino == st.st_ino &&
+@@ -3152,7 +3346,7 @@
+             free( parsed );
+             e->last_used = ++arm64x_file_cache_tick;
+             ret = copy_arm64x_patches_out( e, stack_buf, stack_cap, heap_out, count_out );
+-            pthread_mutex_unlock( &arm64x_file_cache_mutex );
++            pthread_rwlock_unlock( &arm64x_file_cache_rwlock );
+             return ret;
+         }
+         if (!e->valid)
+@@ -3179,7 +3373,7 @@
+     arm64x_file_cache[victim].valid       = TRUE;
+ 
+     ret = copy_arm64x_patches_out( &arm64x_file_cache[victim], stack_buf, stack_cap, heap_out, count_out );
+-    pthread_mutex_unlock( &arm64x_file_cache_mutex );
++    pthread_rwlock_unlock( &arm64x_file_cache_rwlock );
+     return ret;
+ }
+ 
+@@ -3195,6 +3389,7 @@
+     off_t r_start, r_end;
+ 
+     if (!is_arm64ec() || !size || offset < 0) return;
++    if (offset == 0 && size >= 2 && memcmp( buffer, "MZ", 2 ) != 0) return;
+     if (!lookup_arm64x_file_patches( fd, stack_buf, ARRAY_SIZE(stack_buf), &heap_buf, &count )) return;
+ 
+     patches = heap_buf ? heap_buf : stack_buf;
+--- a/server/inproc_sync.c	2026-12-14 11:28:29
++++ b/server/inproc_sync.c	2026-12-15 10:43:50
+@@ -269,7 +269,7 @@
+ 
+     if (!(event = alloc_object( &inproc_sync_ops ))) return NULL;
+     event->type = INPROC_SYNC_INTERNAL;
+-    event->msync = create_msync( signaled, 0xdeadbeef, manual ? MSYNC_MANUAL_SERVER : MSYNC_AUTO_SERVER );
++    event->msync = create_msync( signaled, 0, manual ? MSYNC_MANUAL_SERVER : MSYNC_AUTO_SERVER );
+ 
+     if (!event->msync)
+     {
+@@ -286,7 +286,7 @@
+ 
+     if (!(event = alloc_object( &inproc_sync_ops ))) return NULL;
+     event->type = INPROC_SYNC_EVENT;
+-    event->msync = create_msync( signaled, 0xdeadbeef, manual ? MSYNC_MANUAL_EVENT : MSYNC_AUTO_EVENT );
++    event->msync = create_msync( signaled, 0, manual ? MSYNC_MANUAL_EVENT : MSYNC_AUTO_EVENT );
+ 
+     if (!event->msync)
+     {
+--- a/server/msync.c	2026-12-14 11:28:29
++++ b/server/msync.c	2026-12-15 10:38:04
+@@ -623,7 +623,7 @@
+ 
+     MACH_CHECK_ERROR(mach_port_insert_right(mach_task_self(), receive_port, receive_port, MACH_MSG_TYPE_MAKE_SEND), "mach_port_insert_right");
+ 
+-    limits.mpl_qlimit = 50;
++    limits.mpl_qlimit = 512;
+ 
+     if (getenv("WINEMSYNC_QLIMIT"))
+         limits.mpl_qlimit = atoi(getenv("WINEMSYNC_QLIMIT"));
+--- a/server/thread.c	2026-12-15 01:57:34
++++ b/server/thread.c	2026-12-15 10:38:04
+@@ -258,18 +258,18 @@
+     /* effective priority 15 is for time-critical threads, so not compute-bound */
+     thread_extended_policy.timeshare = effective_priority > 14 ? 0 : 1;
+     thread_precedence_policy.importance = get_mach_importance( effective_priority );
+-    /* adapted from the QoS table at xnu/osfmk/kern/thread_policy.c */
++    /* adapted from the QoS table at xnu/osfmk/kern/thread_policy.c;
++     * on Apple Silicon, keep BELOW_NORMAL and LOWEST worker/streaming threads
++     * on Performance cores (USER_INITIATED) differentiated via Mach importance,
++     * reserving E-core MAINTENANCE/BACKGROUND strictly for THREAD_PRIORITY_IDLE. */
+     switch (thread->base_priority)
+     {
+     case THREAD_PRIORITY_IDLE: /* THREAD_QOS_MAINTENANCE */
+-    case THREAD_PRIORITY_LOWEST: /* THREAD_QOS_BACKGROUND */
+         throughput_qos = THROUGHPUT_QOS_TIER_5;
+-        latency_qos = LATENCY_QOS_TIER_3;
+-        break;
+-    case THREAD_PRIORITY_BELOW_NORMAL: /* THREAD_QOS_UTILITY */
+-        throughput_qos = THROUGHPUT_QOS_TIER_2;
+         latency_qos = LATENCY_QOS_TIER_3;
+         break;
++    case THREAD_PRIORITY_LOWEST:
++    case THREAD_PRIORITY_BELOW_NORMAL:
+     case THREAD_PRIORITY_NORMAL: /* THREAD_QOS_LEGACY */
+     case THREAD_PRIORITY_ABOVE_NORMAL: /* THREAD_QOS_USER_INITIATED */
+         throughput_qos = THROUGHPUT_QOS_TIER_1;

@@ -60,7 +60,7 @@ bnet_macpath() {
 # change between polls, including during the first download.
 bnet_read_product() {
   local uid=$1 exe=$2 products=$3 key win installed playable version path
-  bnet_status=missing bnet_folder=
+  bnet_status=missing bnet_folder= bnet_initial_download=0
   while IFS='|' read -r key win installed playable version; do
     case "$uid:$key" in
       lazr:lazarus|lazr:[Ll][Aa][Zz][Rr]|"$uid:$uid") ;;
@@ -70,6 +70,9 @@ bnet_read_product() {
     path=$(bnet_macpath "$win")
     if [ -n "$path" ] && [ -f "$path/$exe" ]; then
       bnet_folder=$path
+      # Playable can be true before all offline campaign data is installed.
+      # Keep the normal Play action available. The H2-Mod check reports this.
+      if [ "$installed" = 0 ] && [ -z "$version" ]; then bnet_initial_download=1; fi
       if [ "$playable" = 1 ] || { [ "$installed" = 1 ] && [ -n "$version" ]; }; then
         bnet_status=installed
       fi

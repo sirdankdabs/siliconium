@@ -1,0 +1,97 @@
+--- dlls/winemac.drv/cocoa_window.m.orig	2026-12-11 15:55:57
++++ dlls/winemac.drv/cocoa_window.m	2026-12-15 20:03:33
+@@ -32,6 +32,7 @@
+ #import "cocoa_app.h"
+ #import "cocoa_event.h"
+ #import "cocoa_opengl.h"
++#import "d3dmetal_objc.h" /* CW HACK 22435 */
+ 
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+@@ -263,6 +264,8 @@
+ 
+     WineMetalView *_metalView;
+     NSMutableDictionary<NSNumber*, CALayerHost*>* _caLayerHosts;
++
++@public void *d3dmetal_client_surface;   /* CW HACK 22435 */
+ }
+ 
+ @property (readonly, nonatomic) BOOL everHadGLContext;
+@@ -857,12 +860,20 @@
+ 
+     - (CALayer*) makeBackingLayer
+     {
+-        CAMetalLayer *layer = [CAMetalLayer layer];
++        CAMetalLayer *layer = [WineMetalLayer layer];   /* CW HACK 22435 */
++        const char *max_drawables_env = getenv("WINE_METAL_MAX_DRAWABLES");
+         layer.device = _device;
+         layer.framebufferOnly = YES;
++        layer.opaque = YES;
+         layer.magnificationFilter = kCAFilterNearest;
+         layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+         layer.contentsScale = retina_on ? 2.0 : 1.0;
++        if (max_drawables_env)
++        {
++            int count = atoi(max_drawables_env);
++            if (count == 2 || count == 3)
++                layer.maximumDrawableCount = (NSUInteger)count;
++        }
+         return layer;
+     }
+ 
+@@ -1095,7 +1106,7 @@
+ 
+         resizable = wf->resizable;
+         [self adjustFeaturesForState];
+-        [self setHasShadow:wf->shadow];
++        [self setHasShadow:(fullscreen ? NO : wf->shadow)];
+     }
+ 
+     // Indicates if the window would be visible if the app were not hidden.
+@@ -1771,6 +1782,11 @@
+             WineApplicationController* controller = [WineApplicationController sharedController];
+ 
+             fullscreen = nowFullscreen;
++            if (fullscreen)
++            {
++                [self setHasShadow:NO];
++                [self checkTransparency];
++            }
+             if ([self isVisible] && [self isOnActiveSpace])
+                 [controller updateFullscreenWindows];
+ 
+@@ -3891,8 +3907,34 @@
+ {
+     if ([view isKindOfClass:[WineContentView class]])
+         [view wine_setBackingSize:backing_size];
++}
++
++/* CW HACK 22435 */
++static int d3dmetal_client_surfaces_set;
++
++/* Whether any view has ever been given a client surface: until one has, every
++ * WineMetalLayer's nextDrawable returns at once. */
++bool macdrv_any_view_d3dmetal_client_surface(void)
++{
++    return __atomic_load_n(&d3dmetal_client_surfaces_set, __ATOMIC_ACQUIRE) != 0;
+ }
+ 
++void *macdrv_get_view_d3dmetal_client_surface(WineContentView *view)
++{
++    if ([view isKindOfClass:[WineContentView class]])
++        return view->d3dmetal_client_surface;
++    return NULL;
++}
++
++void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface)
++{
++    if ([view isKindOfClass:[WineContentView class]])
++    {
++        view->d3dmetal_client_surface = client_surface;
++        if (client_surface) __atomic_store_n(&d3dmetal_client_surfaces_set, 1, __ATOMIC_RELEASE);
++    }
++}
++
+ /***********************************************************************
+  *              macdrv_window_background_color
+  *

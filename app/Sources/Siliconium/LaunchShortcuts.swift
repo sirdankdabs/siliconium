@@ -527,6 +527,7 @@ enum LaunchCommandParser {
         case "t8": return "bo4"
         case "h2", "mw2cr": return "mw2r"
         case "mw2019": return "mw19"
+        case "cod26", "sp26", "mw2026": return "mw4"
         case "cod25", "kronos": return "bo7"
         default: return raw.lowercased()
         }
@@ -588,16 +589,20 @@ struct DirectLaunchHUDView: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            ZStack {
-                let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-                shape.fill(LinearGradient(colors: [model.colors[0].opacity(0.95), model.colors[1]],
-                                          startPoint: .topLeading, endPoint: .bottomTrailing))
-                shape.strokeBorder(.white.opacity(0.22), lineWidth: 1)
-                Text(model.badge)
-                    .font(.system(size: model.badge.count > 2 ? 14 : 18, weight: .bold))
-                    .foregroundStyle(.white)
+            if model.badge == "Si" {
+                SiliconiumMark(size: 46)
+            } else {
+                ZStack {
+                    let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    shape.fill(LinearGradient(colors: [model.colors[0].opacity(0.95), model.colors[1]],
+                                              startPoint: .topLeading, endPoint: .bottomTrailing))
+                    shape.strokeBorder(.white.opacity(0.22), lineWidth: 1)
+                    Text(model.badge)
+                        .font(.system(size: model.badge.count > 2 ? 14 : 18, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 46, height: 46)
             }
-            .frame(width: 46, height: 46)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -1232,7 +1237,9 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
 
         // Offline ("Your Own Game Files") ready games
         let ownReady = OwnGameTitle.catalog.filter {
-            state.engineInstalled && state.ownFolder(for: $0) != nil && ($0.id != "mw19" || state.bo7Status.gptk4Installed)
+            state.engineInstalled && state.ownFolder(for: $0) != nil
+                && ($0.id != "mw19" || state.iw8RuntimeReady(warzone: false))
+                && ($0.id != "mw4" || (state.bo7Status.gptk4Installed && state.bo7Status.crossArchInstalled))
                 && SteamTitle.modeRestriction($0.id, $0.mode.id, fix: state.ownMod($0)?.id) == nil
         }
         if !ownReady.isEmpty {

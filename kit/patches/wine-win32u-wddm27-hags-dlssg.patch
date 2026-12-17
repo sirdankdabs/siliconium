@@ -1,0 +1,54 @@
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -35,6 +35,7 @@
+ #include <d3d10.h>
+ #include <d3d11.h>
+ #include <d3d12.h>
++#include "d3dkmdt.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d3dkmt);
+ 
+@@ -1001,6 +1002,42 @@ NTSTATUS WINAPI NtGdiDdDDIQueryAdapterInfo( D3DKMT_QUERYADAPTERINFO *desc )
+         *value = KMT_DRIVERVERSION_WDDM_3_1;
+         return STATUS_SUCCESS;
+     }
++    case KMTQAITYPE_WDDM_2_7_CAPS:
++    {
++        D3DKMT_WDDM_2_7_CAPS *caps = desc->pPrivateDriverData;
++
++        if (desc->PrivateDriverDataSize < sizeof(*caps))
++            return STATUS_INVALID_PARAMETER;
++
++        caps->Value = 0;
++        caps->HwSchSupported = 1;
++        caps->HwSchEnabled = 1;
++        caps->HwSchEnabledByDefault = 1;
++        return STATUS_SUCCESS;
++    }
++    case KMTQAITYPE_WDDM_2_9_CAPS:
++    {
++        D3DKMT_WDDM_2_9_CAPS *caps = desc->pPrivateDriverData;
++
++        if (desc->PrivateDriverDataSize < sizeof(*caps))
++            return STATUS_INVALID_PARAMETER;
++
++        caps->Value = 0;
++        caps->HwSchSupportState = 2;
++        caps->HwSchEnabled = 1;
++        return STATUS_SUCCESS;
++    }
++    case KMTQAITYPE_WDDM_3_0_CAPS:
++    {
++        D3DKMT_WDDM_3_0_CAPS *caps = desc->pPrivateDriverData;
++
++        if (desc->PrivateDriverDataSize < sizeof(*caps))
++            return STATUS_INVALID_PARAMETER;
++
++        caps->Value = 0;
++        caps->HwFlipQueueSupportState = 2;
++        caps->HwFlipQueueEnabled = 1;
++        return STATUS_SUCCESS;
++    }
+     default:
+     {
+         FIXME( "type %d not handled.\n", desc->Type );

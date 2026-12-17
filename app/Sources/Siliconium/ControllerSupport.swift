@@ -8,13 +8,19 @@ import IOKit.hid
 /// game Siliconium starts — inherits it from this app (the responsible process).
 ///
 /// Wired and USB-dongle controllers do not need it: only the Bluetooth HID
-/// service reports `RequiresTCCAuthorization = Yes`. So Siliconium asks only when
-/// a Bluetooth gamepad is actually connected and the permission is missing.
+/// service reports `RequiresTCCAuthorization = Yes`. Players can also opt in
+/// ahead of time from the welcome sheet.
 enum BluetoothControllerAccess {
     /// Whether this app (and therefore the Wine processes it starts) may read
     /// HID input. On macOS 10.15+ this is the Input Monitoring permission.
-    static var isGranted: Bool {
-        IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+    static var status: IOHIDAccessType { IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) }
+    static var isGranted: Bool { status == kIOHIDAccessTypeGranted }
+
+    static func requestAccess() async -> Bool {
+        // IOHIDRequestAccess can wait for a response. Keep it off the main thread.
+        await Task.detached(priority: .userInitiated) {
+            IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        }.value
     }
 
     /// Listing HID devices does not open them, so this works without the
@@ -101,12 +107,33 @@ enum BluetoothControllerAccess {
 }
 
 extension AppState {
+    /// Keep hardware-specific help discoverable without putting a modal over
+    /// the library on activation, after dismissing Welcome or on an idle timer.
+    func refreshInputHelp() {
+        guard userSawMainWindow, !isDirectLaunchSession, !showWelcome,
+              running == nil, progress == nil, !bo2SessionActive else { return }
+        let title: String?
+        if didOfferBluetoothAccess || BluetoothControllerAccess.status != kIOHIDAccessTypeUnknown {
+            title = nil
+        } else if !BluetoothControllerAccess.connected().isEmpty {
+            title = "Set up Bluetooth controller…"
+        } else if !BluetoothControllerAccess.conflictingMouseTapApps().isEmpty {
+            title = "Prevent mouse jumps…"
+        } else {
+            title = nil
+        }
+        if inputHelpTitle != title { inputHelpTitle = title }
+    }
+
     /// Explains the Bluetooth permission, but only if it is actually needed:
     /// a Bluetooth gamepad is connected and Input Monitoring is not granted.
     /// `force` is for the Settings button (shows the explanation or the
     /// current state even when no controller is connected).
     func checkBluetoothController(force: Bool = false) {
-        if BluetoothControllerAccess.isGranted {
+        let access = BluetoothControllerAccess.status
+        // Respect a previous refusal. Help and game settings still offer a way back.
+        if !force && access == kIOHIDAccessTypeDenied { return }
+        if access == kIOHIDAccessTypeGranted {
             // The permission was just granted (from our prompt or from System
             // Settings): reopen Siliconium so every game it starts inherits it.
             if didRequestBluetoothAccess && !didRelaunchForBluetooth {
@@ -134,7 +161,7 @@ extension AppState {
         // Ask once per app run; the Settings button can ask again.
         guard force || !didOfferBluetoothAccess else { return }
         didOfferBluetoothAccess = true
-        didRequestBluetoothAccess = true
+        inputHelpTitle = nil
 
         let alert = NSAlert()
         if let name = controllers.first {
@@ -168,22 +195,14 @@ extension AppState {
         alert.addButton(withTitle: "Allow")
         alert.addButton(withTitle: "Not Now")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        didRequestBluetoothAccess = true
 
-        // IOHIDRequestAccess shows macOS's own prompt. Do it off the main
-        // thread: the call waits for the user, and the window must not freeze.
-        DispatchQueue.global(qos: .userInitiated).async {
-            let granted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
-            Task { @MainActor in
-                if granted {
-                    // Reopen the app so the permission belongs to a clean
-                    // process before any game starts (the same as the update).
-                    self.relaunchForBluetoothController()
-                } else {
-                    // macOS shows its prompt only once: after an earlier "Don't
-                    // Allow" it answers no at once. Go straight to the switch.
-                    BluetoothControllerAccess.openSettings()
-                    self.waitForInputMonitoring()
-                }
+        Task {
+            if await BluetoothControllerAccess.requestAccess() {
+                self.relaunchForBluetoothController()
+            } else {
+                BluetoothControllerAccess.openSettings()
+                self.waitForInputMonitoring()
             }
         }
     }

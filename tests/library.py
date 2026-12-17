@@ -78,6 +78,24 @@ class Library(unittest.TestCase):
         db.write_bytes(product(b"LAZR", b"C:/Game B", 1, 0, b""))
         self.assertEqual(self.probe("battlenet.sh", "library"), f"bo4|missing|\nmw2r|downloading|{pfx}/drive_c/Game B\n")
 
+    def test_mw2r_offline_download_status(self):
+        pfx = self.home / "prefix-battlenet"
+        game = pfx / "drive_c/Game B"
+        game.mkdir(parents=True)
+        (game / "MW2CR.exe").write_bytes(b"fixture")
+        (pfx / "dosdevices").mkdir()
+        (pfx / "dosdevices/c:").symlink_to("../drive_c")
+        db = pfx / "drive_c/ProgramData/Battle.net/Agent/product.db"
+        db.parent.mkdir(parents=True)
+        def check(folder, mode):
+            return self.probe("tools/h2mod.sh", "check", str(folder), str(self.home), mode)
+        db.write_bytes(product(b"lazarus", b"C:/Game B", 0, 1, b""))
+        self.assertIn("no completed install", check(game, "battlenet"))
+        self.assertIn("no completed install", check(game, "own"))
+        self.assertNotIn("no completed install", check(self.external, "own"))
+        db.write_bytes(product(b"LAZR", b"C:/Game B", 1, 0, b"1.2"))
+        self.assertNotIn("no completed install", check(game, "battlenet"))
+
     def test_all_steam_parts(self):
         rows = re.findall(r"^ +([a-z0-9]+):([a-z]+)\) +s_exe=(\S+) +s_app=(\d+)",
                           (KIT / "tools/steam-games.sh").read_text(), re.M)

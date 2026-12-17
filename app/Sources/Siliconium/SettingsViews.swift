@@ -3,10 +3,174 @@ import SwiftUI
 
 // MARK: - Settings, Info, Log & Setup Note
 
+/// Keep the title and actions visible while the grouped form scrolls.
+private struct SettingsPanel<Content: View>: View {
+    let title: String
+    let tall: Bool
+    var canSave = true
+    var restoreDefaults: (() -> Void)? = nil
+    let close: () -> Void
+    let save: () -> Void
+    let content: Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("\(title) settings")
+                    .font(.system(size: 15, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button(action: close) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 20)).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close without saving")
+                .help("Close without saving")
+            }
+            .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
+            content
+            Divider()
+            HStack {
+                if let restoreDefaults {
+                    Button("Restore Defaults", action: restoreDefaults)
+                        .help("Restore this game's settings. Choose Save to apply them.")
+                }
+                Spacer()
+                Button("Cancel", action: close).keyboardShortcut(.cancelAction)
+                Button("Save") { save(); close() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSave)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 12)
+        }
+        .frame(maxWidth: 540, maxHeight: tall ? 640 : 560)
+    }
+}
+
+private struct GameFolderSection: View {
+    @EnvironmentObject var state: AppState
+    let folder: URL
+    let change: (() -> Void)?
+
+    var body: some View {
+        Section("Game folder") {
+            HStack {
+                Text(folder.path)
+                    .font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    .help(folder.path)
+                Spacer(minLength: 8)
+                if let change {
+                    Button("Change…", action: change)
+                        .fixedSize()
+                        .disabled(state.running != nil || state.progress != nil)
+                }
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+                    .fixedSize()
+            }
+        }
+    }
+}
+
+private struct PatchToggle: View {
+    let title: String
+    let info: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Toggle(isOn: $isOn) {
+                Text(title).fixedSize(horizontal: false, vertical: true)
+            }
+            InfoButton(text: info, label: "About \(title)")
+        }
+    }
+}
+
+private struct IW8RuntimeControls: View {
+    @EnvironmentObject var state: AppState
+    @Binding var preferences: IW8Preferences
+    let warzone: Bool
+
+    private var macOSMajor: Int { ProcessInfo.processInfo.operatingSystemVersion.majorVersion }
+    private var supportsMetal4: Bool { macOSMajor >= 27 }
+    private var automaticMetal: Int {
+        // Reflect the pending picker choice, including a fallback to Rosetta.
+        let runtime: IW8Runtime = preferences.engine == .crossarch && state.snapshot.iw8CrossArchKit ? .crossarch : .rosetta
+        return runtime.automaticMetal(macOS: macOSMajor, warzone: warzone, isVerdansk: state.snapshot.iw8IsVerdansk)
+    }
+    private var legacy: Bool { preferences.engine == .legacy || preferences.engine == .fex }
+
+    var body: some View {
+        Section("Engine and graphics") {
+            Picker("Engine", selection: $preferences.engine) {
+                Text(warzone ? "Automatic" : "Automatic (Rosetta 2)").tag(IW8Preferences.Engine.auto)
+                Text("Rosetta 2 · Wine 11").tag(IW8Preferences.Engine.rosetta)
+                Text("CrossArch · Wine 12 (experimental)").tag(IW8Preferences.Engine.crossarch)
+                    .disabled(!supportsMetal4)
+                if warzone {
+                    Text("FEX + Mullion · v1.44").tag(IW8Preferences.Engine.fex)
+                        .disabled(state.snapshot.iw8HasDriver)
+                    Text("Legacy Rosetta 2 · v1.44").tag(IW8Preferences.Engine.legacy)
+                        .disabled(state.snapshot.iw8HasDriver)
+                }
+            }
+            if warzone && state.snapshot.iw8HasDriver && legacy {
+                Text("Switch to Automatic and import GPTK 4 to run this version.").foregroundStyle(.orange)
+            } else if warzone && state.snapshot.iw8IsVerdansk && preferences.engine == .fex {
+                Text(IW8Preferences.verdanskFEX).foregroundStyle(.orange)
+            } else if preferences.engine == .crossarch && !state.snapshot.iw8CrossArchKit {
+                Text(warzone ? "CrossArch needs macOS 27+ and a full GPTK 4 import. Siliconium will use Automatic instead."
+                             : "CrossArch needs macOS 27+ and a full GPTK 4 import. Siliconium will try Rosetta 2 instead.").foregroundStyle(.orange)
+            }
+            if !warzone && preferences.engine == .crossarch && state.snapshot.iw8CrossArchKit {
+                Picker("Frame buffering", selection: $preferences.mw19Buffering) {
+                    Text("Automatic").tag(IW8Preferences.Buffering.automatic)
+                    Text("2 buffers").tag(IW8Preferences.Buffering.double)
+                    Text("3 buffers").tag(IW8Preferences.Buffering.triple)
+                }
+                Text("On a 16 GB M1 Pro with Metal 3, camera turns were smoother with 2 buffers in Hackney Yard. Fog of War ran slightly faster with 3. Changes apply to both modes on the next launch.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if !legacy {
+                Picker("GPTK 4 renderer", selection: $preferences.metal) {
+                    Text("Automatic (Metal \(automaticMetal))").tag("auto")
+                    Text("Metal 4 · macOS 27+").tag("1").disabled(!supportsMetal4)
+                    Text("Metal 3").tag("0")
+                }
+            }
+            if preferences.engine != .legacy {
+                Picker("MetalFX", selection: $preferences.metalFX) {
+                    Text(warzone ? "Automatic (on for GPTK 4)" : "Automatic (on)").tag("auto")
+                    Text("On").tag("1")
+                    Text("Off").tag("0")
+                }
+            }
+            if warzone {
+                Text(state.snapshot.iw8VersionInfo)
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if warzone && state.snapshot.iw8IsVerdansk && !legacy && state.snapshot.iw8CrossArchKit {
+                Text("Automatic uses Rosetta 2. For a faster start on Verdansk 1.44.0.10435696 with GPTK 4.0b4, choose CrossArch and leave the GPTK 4 renderer on Automatic.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            } else if !legacy {
+                Text(warzone ? "With GPTK 4, Automatic uses Rosetta 2 and Wine 11. Without GPTK 4, driverless v1.44 can use FEX + Mullion. Choose DLSS in the game to use MetalFX Temporal where available."
+                             : "Automatic uses Rosetta 2 and Wine 11. CrossArch is experimental on macOS 27+. Choose DLSS in the game to use MetalFX Temporal where available.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+        }
+        Section("Apple Game Porting Toolkit 4") {
+            BO7GPTK4Card(compact: true, gameLabel: warzone ? "IW8-Mod" : "Call of Duty: Modern Warfare")
+        }
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject var state: AppState
     let game: Game
     var close: () -> Void
+    @State private var iw8 = IW8Preferences()
     @State private var fps = "monitor"
     @State private var patches: [String: Bool] = [:]
     @State private var deadzone = 0.08
@@ -14,55 +178,33 @@ struct SettingsView: View {
     @State private var mods = ""
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("\(game.title) settings").font(.system(size: 15, weight: .bold))
-                Spacer()
-                Button(action: close) {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Close without saving")
-                .keyboardShortcut(.cancelAction)
+        SettingsPanel(title: game.title, tall: game == .iw8mod, close: close, save: save, content: form)
+            .onAppear {
+                load()
+                if game == .iw8mod { state.refreshBO7Status() }
             }
-            .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
-            form
-            Divider()
-            HStack {
-                Spacer()
-                Button("Cancel", action: close)
-                Button("Save") { save(); close() }.keyboardShortcut(.defaultAction)
-            }
-            .padding(.horizontal, 20).padding(.vertical, 12)
-        }
-        .frame(width: 540, height: 560)
-        .onAppear(perform: load)
     }
 
     private var form: some View {
         Form {
             if let folder = state.folder(for: game) {
-                Section("Game folder") {
-                    HStack {
-                        Text(folder.path).font(.system(size: 11)).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                        Spacer()
-                        if game.usesPlutonium || game == .iw4 || game == .cod4x || game == .iw7mod || game == .horizonmw || game == .iw8mod || game == .boiii {
-                            Button("Change…") {
-                                state.chooseFolder(for: game)
-                                close()
-                            }
-                            .disabled(state.running != nil || state.progress != nil)
-                        }
-                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
-                    }
-                }
+                let canChange = game.usesPlutonium || [Game.iw4, .cod4x, .iw7mod, .horizonmw, .iw8mod, .boiii].contains(game)
+                GameFolderSection(folder: folder, change: canChange ? {
+                    state.chooseFolder(for: game)
+                    if state.folder(for: game) != folder { close() }
+                } : nil)
+            }
+            if game == .iw8mod {
+                IW8RuntimeControls(preferences: $iw8, warzone: true)
             }
             Section("Play") {
                 if !game.usesPlutonium && game != .cod4x && game != .iw7mod && game != .horizonmw && game != .iw8mod && game != .ownFiles {
                     TextField("Player name (offline)", text: $name)
                 }
-                Picker("Frame-rate cap", selection: $fps) {
+                Picker(game == .iw8mod ? "Frame-rate cap (GPTK 4)" : "Frame-rate cap", selection: $fps) {
+                    if game == .iw8mod, let global = state.settings["MAXFPS"] {
+                        Text("Global default (\(global == "0" ? "No cap" : "\(global) FPS"))").tag("global")
+                    }
                     Text("Monitor's refresh rate").tag("monitor")
                     Text("240").tag("240"); Text("160").tag("160"); Text("120").tag("120")
                     Text("80").tag("80"); Text("60").tag("60"); Text("No cap").tag("0")
@@ -70,17 +212,14 @@ struct SettingsView: View {
             }
             if game == .iw5 {
                 Section("Display") {
-                    Text("Resolution and anti-aliasing are in the game's Video options. Siliconium starts Modern Warfare 3 at your display's size with 2x anti-aliasing for smooth frame rates; raise them there if you want more detail.")
+                    Text("Modern Warfare 3 starts at your display’s resolution with 2× anti-aliasing. Adjust both in the game’s Video options.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
             Section {
                 ForEach(Patch.for(game)) { patch in
-                    HStack(spacing: 6) {
-                        Toggle(patch.title, isOn: Binding(get: { patches[patch.key] ?? true },
-                                                         set: { patches[patch.key] = $0 }))
-                        InfoButton(text: patch.info)
-                    }
+                    PatchToggle(title: patch.title, info: patch.info,
+                                isOn: Binding(get: { patches[patch.key] ?? true }, set: { patches[patch.key] = $0 }))
                 }
             } header: {
                 HStack {
@@ -111,7 +250,7 @@ struct SettingsView: View {
             if game == .waw || game == .bo1 || game == .iw4 {
                 Section("Shaders") {
                     HStack {
-                        Text("Loads every map once, offline, so its shaders are ready: the first time you play a map, the map and the weapons appear complete. About 1–2 minutes per map; the game opens and closes by itself.")
+                        Text("The game opens each map offline to cache its shaders, then closes automatically. Allow 1–2 minutes per map.")
                             .font(.system(size: 11)).foregroundStyle(.secondary)
                         Spacer()
                         Button("Prepare all maps") {
@@ -119,6 +258,7 @@ struct SettingsView: View {
                             close()
                             state.prepareShaders(game)
                         }
+                        .fixedSize()
                         .disabled(state.running != nil || state.progress != nil || state.folder(for: game) == nil)
                     }
                 }
@@ -134,30 +274,41 @@ struct SettingsView: View {
                     Text("Modern Warfare 2 keeps its controller settings in the game (Options → Controls).")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else if game == .iw7mod {
-                    Text("Infinite Warfare has its own controller support: it asks to switch to the gamepad when one is connected, and keeps its controller settings in the game (Options → Controls).")
+                    Text("Connect your controller and accept the in-game prompt to switch to gamepad. Adjust it in Options → Controls.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else if game == .horizonmw {
-                    Text("Modern Warfare Remastered (Horizon MW) has native controller support: connect an Xbox or PlayStation controller and configure its settings in-game (Options → Controls).")
+                    Text("Connect an Xbox or PlayStation controller and configure it in Options → Controls.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else if game == .iw8mod {
-                    Text("Modern Warfare (2019) via IW8-Mod has native controller support: connect an Xbox or PlayStation controller and select Controller as your aiming input device in-game.")
+                    Text(IW8Preferences.controllers)
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else if game == .cod4x {
-                    Text("Call of Duty 4 has no controller support on PC: Siliconium plays your controller as keyboard and mouse, as for Steam's Call of Duty 4 (the keyboard keeps your own bindings).")
+                    Text("Siliconium maps your controller to keyboard and mouse inputs. Your keyboard bindings stay the same.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
-                } else if game == .ownFiles {
-                    Text("Call of Duty, United Offensive, Call of Duty 2, Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 use Siliconium's controller mapping automatically (or native controller support with IW3SP-MOD / IW-Pad). World at War uses native controller support on patched 1.2+/1.7 builds, and Siliconium's controller mapping (or native controller support with console aim assist via IW-Pad) on original 1.0 retail builds. Black Ops II, Ghosts, Advanced Warfare, Modern Warfare Remastered, WWII, Modern Warfare (2019) and Modern Warfare 2 Remastered use native controller support.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                    HStack {
-                        Text("Stick deadzone (World at War, Black Ops II)")
-                        Slider(value: $deadzone, in: 0.02...0.25, step: 0.01)
-                        Text(String(format: "%.2f", deadzone)).monospacedDigit().frame(width: 36)
-                    }
                 } else {
                     HStack {
-                        Text("Stick deadzone")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Stick deadzone")
+                            if game == .ownFiles {
+                                Text("World at War and Black Ops II").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .fixedSize()
                         Slider(value: $deadzone, in: 0.02...0.25, step: 0.01)
+                            .accessibilityLabel("Stick deadzone")
+                            .accessibilityValue(Text(String(format: "%.2f", deadzone)))
                         Text(String(format: "%.2f", deadzone)).monospacedDigit().frame(width: 36)
+                    }
+                    if game == .ownFiles {
+                        DisclosureGroup("Controller support by game") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Call of Duty, United Offensive, Call of Duty 2, Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 use Siliconium’s controller mapping. IW3SP-MOD and IW-Pad add native support where available.")
+                                Text("World at War 1.2+ supports controllers directly. The original 1.0 release uses Siliconium’s mapping or IW-Pad for native input and console aim assist.")
+                                Text("Black Ops II, Ghosts, Advanced Warfare, Modern Warfare Remastered, WWII, Modern Warfare (2019), Modern Warfare 2 Remastered and Modern Warfare 4 support controllers directly.")
+                            }
+                            .font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
                 Button("Bluetooth controller help…") { state.checkBluetoothController(force: true) }
@@ -168,7 +319,7 @@ struct SettingsView: View {
                 Section("LAN") {
                     TextField("LAN player name", text: $name)
                     if game == .bo2 {
-                        TextField("Extra arguments, e.g. +set fs_game mods/dlc5", text: $mods)
+                        TextField("Extra arguments", text: $mods, prompt: Text("+set fs_game mods/dlc5"))
                     }
                     Menu("Play on LAN") {
                         ForEach(game.modes) { mode in
@@ -189,7 +340,13 @@ struct SettingsView: View {
 
     private func load() {
         let s = state.settings
-        fps = s["MAXFPS"] ?? "monitor"
+        if game == .iw8mod {
+            iw8 = IW8Preferences(s.values, warzone: true)
+            let cap = s["IW8MOD_MAX_FPS"] ?? (s["MAXFPS"] == nil ? "monitor" : "global")
+            fps = cap == "auto" ? "monitor" : cap
+        } else {
+            fps = s["MAXFPS"] ?? "monitor"
+        }
         for p in Patch.for(game) { patches[p.key] = s[p.key] != p.offValue }
         deadzone = Double(s["STICK_DEADZONE"] ?? "") ?? 0.08
         name = s["PLAYER_NAME"] ?? "Player"
@@ -197,11 +354,17 @@ struct SettingsView: View {
     }
 
     private func save() {
-        state.settings["MAXFPS"] = fps == "monitor" ? nil : fps
+        if game == .iw8mod {
+            iw8.save(to: &state.settings.values, warzone: true)
+            let monitor = state.settings["MAXFPS"] == nil ? nil : "auto"
+            state.settings["IW8MOD_MAX_FPS"] = fps == "global" ? nil : (fps == "monitor" ? monitor : fps)
+        } else {
+            state.settings["MAXFPS"] = fps == "monitor" ? nil : fps
+            state.settings["STICK_DEADZONE"] = String(format: "%.2f", deadzone)
+            state.settings["PLAYER_NAME"] = name
+            state.settings["BO2_MODS"] = mods
+        }
         for p in Patch.for(game) { state.settings[p.key] = (patches[p.key] ?? true) ? nil : p.offValue }
-        state.settings["STICK_DEADZONE"] = String(format: "%.2f", deadzone)
-        state.settings["PLAYER_NAME"] = name
-        state.settings["BO2_MODS"] = mods
         state.settings.save()
         state.refreshStatusSnapshot()
     }
@@ -212,12 +375,19 @@ struct SteamTitleSettingsView: View {
     @EnvironmentObject var state: AppState
     let target: SteamSettingsTarget
     var close: () -> Void
+    @State private var iw8 = IW8Preferences()
     @State private var fps = "global"
     @State private var q3Res = "native"
     @State private var customWidth = ""
     @State private var customHeight = ""
     @State private var wmglStretch = "1"
     @State private var wawIcons = "auto"
+    @State private var confirmMW19Reset = false
+    @State private var bo7Engine = "auto"
+    @State private var mw4DlssFg = "auto"
+    @State private var mw4ReflectionStages = "keep"
+    @State private var mw4DialogueKeys = false
+    @State private var mw4ScreenAccess = false
     @State private var patches: [String: Bool] = [:]
 
     private var titlePatches: [SteamTitlePatch] {
@@ -230,58 +400,62 @@ struct SteamTitleSettingsView: View {
     private var isQ3Title: Bool { target.id == "cod1" || target.id == "uo" || target.id == "cod2" }
     private var isCoD1GLTitle: Bool { target.id == "cod1" || target.id == "uo" }
 
+    private var folderPath: String? {
+        if target.id == "bo7", !state.bo7Status.folder.isEmpty { return state.bo7Status.folder }
+        return target.folderPath
+    }
+
+    /// Two blank fields leave resolution control to the game. An incomplete
+    /// or invalid size must not silently switch to that mode when saved.
+    private var customResolution: String? {
+        let width = customWidth.trimmingCharacters(in: .whitespacesAndNewlines)
+        let height = customHeight.trimmingCharacters(in: .whitespacesAndNewlines)
+        if width.isEmpty && height.isEmpty { return "custom" }
+        guard let w = Int(width), let h = Int(height),
+              (320...7680).contains(w), (240...4320).contains(h) else { return nil }
+        return "\(w)x\(h)"
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("\(target.title) settings").font(.system(size: 15, weight: .bold))
-                Spacer()
-                Button(action: close) {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Close without saving")
-                .keyboardShortcut(.cancelAction)
+        let tall = ["bo7", "mw19", "mw4"].contains(target.id)
+        SettingsPanel(title: target.title, tall: tall, canSave: q3Res != "custom" || customResolution != nil,
+                      restoreDefaults: restoreDefaults, close: close, save: save, content: form)
+            .onAppear {
+                load()
+                if tall { state.refreshBO7Status() }
             }
-            .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
-            form
-            Divider()
-            HStack {
-                Spacer()
-                Button("Cancel", action: close)
-                Button("Save") { save(); close() }.keyboardShortcut(.defaultAction)
-            }
-            .padding(.horizontal, 20).padding(.vertical, 12)
-        }
-        .frame(width: 540, height: (target.id == "bo7" || target.id == "mw19") ? 640 : 560)
-        .onAppear {
-            load()
-            if target.id == "bo7" || target.id == "mw19" { state.refreshBO7Status() }
-        }
+    }
+
+    private func restoreDefaults() {
+        fps = "global"
+        q3Res = "native"
+        customWidth = ""
+        customHeight = ""
+        wmglStretch = "1"
+        wawIcons = "auto"
+        bo7Engine = "auto"
+        mw4DlssFg = "auto"
+        mw4ReflectionStages = "keep"
+        mw4DialogueKeys = false
+        if target.id == "mw19" { iw8 = IW8Preferences() }
+        for p in titlePatches { patches[p.key] = fallbackState(for: p, in: state.settings) }
     }
 
     private var form: some View {
         Form {
-            if let path = target.folderPath, !path.isEmpty {
-                let folder = URL(fileURLWithPath: path)
-                Section("Game folder") {
-                    HStack {
-                        Text(folder.path).font(.system(size: 11)).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                        Spacer()
-                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
-                        if target.id == "bo7" {
-                            Button("Change…") { state.locateBO7Folder() }
-                        }
-                    }
-                }
+            if let path = folderPath, !path.isEmpty {
+                GameFolderSection(folder: URL(fileURLWithPath: path),
+                                  change: target.id == "bo7" ? { state.locateBO7Folder() } : nil)
             }
             if target.id == "bo7" {
-                Section("Apple Game Porting Toolkit 4 (D3DMetal 4)") {
+                Section("Apple Game Porting Toolkit 4") {
                     BO7GPTK4Card(compact: true)
                 }
             } else if target.id == "mw19" {
-                Section("Apple Game Porting Toolkit 4 (D3DMetal 4)") {
-                    BO7GPTK4Card(compact: true, gameLabel: "Call of Duty: Modern Warfare")
+                IW8RuntimeControls(preferences: $iw8, warzone: false)
+            } else if target.id == "mw4" {
+                Section("Apple Game Porting Toolkit 4") {
+                    BO7GPTK4Card(compact: true, gameLabel: "Call of Duty: Modern Warfare 4")
                 }
             }
             if target.id != "bo7" {
@@ -303,7 +477,7 @@ struct SteamTitleSettingsView: View {
                     Text("No cap").tag("0")
                 }
                 if target.id == "cod1" {
-                    Text("When COD1Plus (1.6X) or COD1Plus+IWPad is selected for Multiplayer, competitive rulesets clamp com_maxfps to 43–250 (250 or No cap runs at the maximum 250 FPS; 125 or your display's refresh rate is also supported).")
+                    Text("COD1Plus multiplayer limits competitive play to 43–250 FPS, including with IW-Pad. No cap uses 250 FPS.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 if isCoD1GLTitle {
@@ -318,16 +492,21 @@ struct SteamTitleSettingsView: View {
                         HStack(spacing: 8) {
                             Text("Custom size")
                             Spacer()
-                            TextField("Width", text: $customWidth)
-                                .textFieldStyle(.roundedBorder)
+                            TextField("Width in pixels", text: $customWidth, prompt: Text("Width"))
+                                .labelsHidden().textFieldStyle(.roundedBorder)
                                 .frame(width: 74)
                             Text("×").foregroundStyle(.secondary)
-                            TextField("Height", text: $customHeight)
-                                .textFieldStyle(.roundedBorder)
+                            TextField("Height in pixels", text: $customHeight, prompt: Text("Height"))
+                                .labelsHidden().textFieldStyle(.roundedBorder)
                                 .frame(width: 74)
                         }
-                        Text("Enter any width × height (e.g. 1440 × 1080), or leave blank to keep whatever you set in-game or in config_mp.cfg.")
-                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                        if customResolution == nil {
+                            Text("Enter a width of 320–7680 and a height of 240–4320 pixels, or clear both fields.")
+                                .font(.callout).foregroundStyle(.orange)
+                        } else {
+                            Text("Leave both fields blank to use the resolution set in the game or in config_mp.cfg.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
                     }
                     if q3Res != "native" {
                         Picker("4:3 scaling", selection: $wmglStretch) {
@@ -340,26 +519,11 @@ struct SteamTitleSettingsView: View {
             }
             Section {
                 ForEach(titlePatches) { patch in
-                    HStack(spacing: 6) {
-                        Toggle(patch.title, isOn: Binding(get: { patches[patch.key] ?? patch.defaultOn },
-                                                         set: { patches[patch.key] = $0 }))
-                        InfoButton(text: patch.info)
-                    }
+                    PatchToggle(title: patch.title, info: patch.info,
+                                isOn: Binding(get: { patches[patch.key] ?? patch.defaultOn }, set: { patches[patch.key] = $0 }))
                 }
             } header: {
-                HStack {
-                    Text("Patches")
-                    Spacer()
-                    Button("Reset to defaults") {
-                        fps = "global"
-                        q3Res = "native"
-                        customWidth = ""
-                        customHeight = ""
-                        wmglStretch = "1"
-                        for p in titlePatches { patches[p.key] = fallbackState(for: p, in: state.settings) }
-                    }
-                    .buttonStyle(.link).font(.system(size: 11))
-                }
+                Text("Patches")
             } footer: {
                 Text("Changes apply to \(target.title) on the next launch. Per-game toggles override global defaults only when changed.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -380,21 +544,88 @@ struct SteamTitleSettingsView: View {
             }
             if target.id == "bo7" {
                 Section("Black Ops 7 Runtime") {
-                    Text("Runs in its own isolated Native Rosetta 2 + Wine 11.0 prefix (prefix-bo7-native) with Apple GPTK 4 (D3DMetal 4) and Bridgeplay 2x Frame Generation, without touching Modern Warfare (2019), IW8-Mod, Steam, or Plutonium.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                    Button("Reset BO7 Wine Prefix…", role: .destructive) {
-                        state.resetBO7Runtime()
-                        close()
+                    Picker("Engine", selection: $bo7Engine) {
+                        Text("Automatic").tag("auto")
+                        Text("CrossArch · Wine 12 ARM64").tag("crossarch")
+                        Text("Rosetta 2 · Wine 11").tag("rosetta")
+                    }
+                    if bo7Engine == "rosetta" {
+                        Text("Rosetta 2 uses Wine 11 in a separate Wine prefix.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else if state.bo7Status.crossArchInstalled {
+                        Text("CrossArch uses Wine 12 ARM64 and Metal 4. Siliconium falls back to Rosetta 2 if CrossArch is unavailable.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text("Siliconium will use Rosetta 2. CrossArch requires macOS 27 or later and the full GPTK 4 disk image.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Button("Reset BO7 runtime…", role: .destructive) {
+                        if state.resetBO7Runtime() { close() }
                     }
                     .disabled(state.running != nil || state.progress != nil)
                 }
             } else if target.id == "mw19" {
                 Section("Modern Warfare (2019) Runtime") {
-                    Text("Runs in its own isolated Native Rosetta 2 + Wine 11.0 prefix (prefix-mw19-native) with Apple GPTK 4 (D3DMetal 4) and Siliconium's Rosetta 2 HINT_NOP & Bink2 cutscene fixes, completely isolated from Black Ops 7, IW8-Mod (Warzone), Steam, and Plutonium. Your game folder is never modified.")
+                    Text("Rosetta 2 and CrossArch use separate Wine prefixes. Your game folder stays untouched.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
-                    Button("Reset MW2019 Wine Prefix…", role: .destructive) {
-                        state.resetMW19Runtime()
-                        close()
+                    Button("Reset MW2019 runtimes…", role: .destructive) { confirmMW19Reset = true }
+                        .disabled(state.running != nil || state.progress != nil)
+                        .confirmationDialog("Reset Modern Warfare (2019)?", isPresented: $confirmMW19Reset) {
+                            Button("Reset runtimes and settings", role: .destructive) {
+                                state.resetMW19Runtime()
+                                close()
+                            }
+                        } message: {
+                            Text("This resets per-game settings and moves both Wine prefixes, their profiles, engines, logs and caches to the Trash. Siliconium keeps your game folder and GPTK 4 import.")
+                        }
+                }
+            } else if target.id == "mw4" {
+                Section("Modern Warfare 4 Runtime") {
+                    Toggle("Show keyboard labels over corrupted dialogue icons", isOn: $mw4DialogueKeys)
+                        .onChange(of: mw4DialogueKeys, initial: true) { _, enabled in
+                            mw4ScreenAccess = enabled && CGPreflightScreenCaptureAccess()
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                            if mw4DialogueKeys { mw4ScreenAccess = CGPreflightScreenCaptureAccess() }
+                        }
+                    Text("For default keyboard bindings in 16:9 fullscreen. Requires Screen Recording access to check a narrow strip of the game window. No images or audio are saved.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if mw4DialogueKeys && !mw4ScreenAccess {
+                        Button("Allow screen access for dialogue labels…") {
+                            mw4ScreenAccess = CGRequestScreenCaptureAccess()
+                        }
+                        Button("Open Screen Recording in Privacy & Security…") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                    }
+                    Picker("Frame generation (DLSS)", selection: $mw4DlssFg) {
+                        Text("Automatic").tag("auto")
+                        Text("On").tag("1")
+                        Text("Off").tag("0")
+                    }
+                    .disabled(patches["MW4_D3DM_MTL4"] == false || patches["MW4_METALFX"] == false)
+                    if patches["MW4_D3DM_MTL4"] == false || patches["MW4_METALFX"] == false {
+                        Text("Enable Metal 4 and MetalFX in Patches to use frame generation.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text("Automatic uses your Mac’s GPU to decide when to enable frame generation. Choose Off for lower input latency.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Picker("Reflection updates", selection: $mw4ReflectionStages) {
+                        Text("Keep current game setting").tag("keep")
+                        Text("One stage (original)").tag("1")
+                        Text("Two stages").tag("2")
+                    }
+                    Text("Two stages may reduce GPU load without changing resolution. Reflections may take longer to update. Choose One stage to restore the original setting.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(state.bo7Status.crossArchInstalled
+                         ? "MW4 uses Wine 12 ARM64 with CrossArch. Its Wine prefix is separate from your other games."
+                         : "MW4 requires macOS 27 or later and CrossArchitecture. Import the full GPTK 4 disk image above.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Button("Reset MW4 runtime…", role: .destructive) {
+                        if state.resetMW4Runtime() { close() }
                     }
                     .disabled(state.running != nil || state.progress != nil)
                 }
@@ -414,6 +645,7 @@ struct SteamTitleSettingsView: View {
             "Button icons apply to IW-Pad in Campaign and Zombies on compatible older builds. Connect your controller before launch for automatic detection. Multiplayer and builds with built-in controller support use their usual prompts."
         case "bo3":
             "Connect your controller before opening Steam. For a Bluetooth Switch Pro, Xbox or PlayStation controller, check Input Monitoring using the link below. If input doubles, check whether Steam Input is also mapping the controller."
+        case "mw19": IW8Preferences.controllers
         case "mw2", "mw3":
             "Uses Siliconium's controller mapping by default, or native gamepad support with aim assist when IW-Pad is selected for Campaign."
         default:
@@ -435,6 +667,18 @@ struct SteamTitleSettingsView: View {
         let s = state.settings
         if target.id == "waw" {
             wawIcons = s["WAW_IWPAD_ICONS"] ?? "auto"
+        }
+        if target.id == "mw19" { iw8 = IW8Preferences(s.values, warzone: false) }
+        if target.id == "bo7" {
+            let eng = s["BO7_ENGINE"] ?? "auto"
+            bo7Engine = (eng == "crossarch" || eng == "rosetta") ? eng : "auto"
+        }
+        if target.id == "mw4" {
+            let fg = s["MW4_DLSS_FG"] ?? "auto"
+            let stages = s["MW4_REFLECTION_STAGES"] ?? "keep"
+            mw4ReflectionStages = (stages == "1" || stages == "2") ? stages : "keep"
+            mw4DialogueKeys = s["MW4_DIALOGUE_KEYS"] == "1"
+            mw4DlssFg = (fg == "1" || fg == "0") ? fg : "auto"
         }
         if let v = s[maxFpsKey] {
             fps = (v == "auto" && globalMaxFps == nil) ? "global" : v
@@ -476,6 +720,15 @@ struct SteamTitleSettingsView: View {
         if target.id == "waw" {
             state.settings["WAW_IWPAD_ICONS"] = wawIcons == "auto" ? nil : wawIcons
         }
+        if target.id == "mw19" { iw8.save(to: &state.settings.values, warzone: false) }
+        if target.id == "bo7" {
+            state.settings["BO7_ENGINE"] = bo7Engine == "auto" ? nil : bo7Engine
+        }
+        if target.id == "mw4" {
+            state.settings["MW4_DLSS_FG"] = mw4DlssFg == "auto" ? nil : mw4DlssFg
+            state.settings["MW4_REFLECTION_STAGES"] = mw4ReflectionStages == "keep" ? nil : mw4ReflectionStages
+            state.settings["MW4_DIALOGUE_KEYS"] = mw4DialogueKeys ? "1" : nil
+        }
         if fps == "global" {
             state.settings[maxFpsKey] = nil
         } else if fps == "auto" {
@@ -489,13 +742,7 @@ struct SteamTitleSettingsView: View {
                 state.settings[q3ResKey] = nil
                 state.settings[wmglStretchKey] = nil
             case "custom":
-                let w = Int(customWidth.trimmingCharacters(in: .whitespaces)) ?? 0
-                let h = Int(customHeight.trimmingCharacters(in: .whitespaces)) ?? 0
-                if w >= 320 && h >= 240 && w <= 7680 && h <= 4320 {
-                    state.settings[q3ResKey] = "\(w)x\(h)"
-                } else {
-                    state.settings[q3ResKey] = "custom"
-                }
+                state.settings[q3ResKey] = customResolution
                 state.settings[wmglStretchKey] = wmglStretch == "0" ? "0" : nil
             default:
                 state.settings[q3ResKey] = q3Res
@@ -518,13 +765,16 @@ struct SteamTitleSettingsView: View {
 
 struct InfoButton: View {
     let text: String
+    var label = "More information"
     @State private var shown = false
 
     var body: some View {
         Button { shown.toggle() } label: {
             Image(systemName: "info.circle").foregroundStyle(.secondary)
+                .frame(width: 20, height: 20).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(label))
         .help(text)
         .popover(isPresented: $shown, arrowEdge: .trailing) {
             Text(text)
@@ -540,6 +790,7 @@ struct LogView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject var logStore: LogStore
     @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
 
     /// Privacy-safe system summary so bug reports immediately show OS, chip,
     /// RAM, Rosetta, engine/x87 versions, prefixes, and free disk space.
@@ -621,17 +872,25 @@ struct LogView: View {
                 .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             }
             HStack {
-                Button("Copy") {
+                Button("Copy Log") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
+                    copied = NSPasteboard.general.setString(text, forType: .string)
                 }
                 Button("Open Logs Folder") { Paths.showLogs() }
+                if copied {
+                    Text("Copied").font(.callout).foregroundStyle(.secondary)
+                        .task {
+                            try? await Task.sleep(for: .seconds(2))
+                            if !Task.isCancelled { copied = false }
+                        }
+                }
                 Spacer()
                 Button("Close") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }
         .padding()
         .frame(width: 700, height: 440)
+        .onExitCommand { dismiss() }
     }
 }
 

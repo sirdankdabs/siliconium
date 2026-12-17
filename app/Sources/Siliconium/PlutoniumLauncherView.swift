@@ -20,24 +20,28 @@ struct PlutoniumLauncherView: View {
                     Check(done: state.rosettaInstalled, title: "Rosetta 2",
                           detail: "Run in Terminal: softwareupdate --install-rosetta --agree-to-license")
                     Check(done: state.engineInstalled, title: "Siliconium engine",
-                          detail: "Downloads our engine, built from open source, and adds our patches. About 330 MB.") {
+                          detail: "Install the engine and patches for these games (about 330 MB).") {
                         Button("Install") { state.installEngine() }.disabled(state.progress != nil)
+                            .accessibilityLabel("Install Siliconium engine")
                     }
                     Check(done: state.plutoniumSignedIn && state.prefixReady,
                           title: state.plutoniumInstalled ? "Plutonium sign-in" : "Plutonium setup",
                           detail: state.plutoniumSignedIn
                               ? "Signed in. Every Plutonium game uses this session."
                               : (state.plutoniumInstalled
-                                  ? "Plutonium is installed, but signed out. Open it to sign back in — Siliconium closes it automatically when you are in."
-                                  : "Downloads Plutonium and opens its window to sign in once. Siliconium closes it automatically when you are in.")) {
+                                  ? "Sign in once for all four games. Plutonium closes automatically after sign-in."
+                                  : "Install Plutonium, then sign in once for all four games. The sign-in window closes automatically.")) {
                         HStack {
                             if !state.prefixReady {
-                                Button("Import…") { state.choosePrefixToImport() }
+                                Button("Import Prefix…") { state.choosePrefixToImport() }
+                                    .help("Use an existing Wine prefix with Plutonium.")
                                     .disabled(!state.engineInstalled || state.progress != nil || state.running != nil)
                             }
                             Button(state.plutoniumInstalled ? "Sign in" : "Install") { state.setupPlutonium() }
+                                .accessibilityLabel(state.plutoniumInstalled ? "Sign in to Plutonium" : "Install Plutonium")
                                 .disabled(!state.engineInstalled || state.progress != nil || state.running != nil)
                         }
+                        .fixedSize()
                     }
                 }
                 .padding(18)
@@ -55,10 +59,11 @@ struct PlutoniumLauncherView: View {
                     }
                     Spacer()
                     Button { confirmRemoveAll = true } label: {
-                        Label("Remove setup…", systemImage: "trash").font(.system(size: 11, weight: .medium))
+                        Label("Remove shared setup…", systemImage: "trash").font(.system(size: 11, weight: .medium))
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.white.opacity(0.7))
+                    .help("Remove the shared engine and Plutonium setup for all games.")
                     .disabled(state.progress != nil || state.running != nil)
                 }
             }
@@ -98,9 +103,9 @@ struct PlutoniumGameRow: View {
 
     var body: some View {
         SteamRowLayout(spacing: 14) {
-            ElementTile(game: game, size: 44)
+            ElementTile(game: game, size: 44).accessibilityHidden(true)
             details
-            HStack(spacing: 10) { actions }
+            WrappingRow(spacing: 10) { actions }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
@@ -116,35 +121,40 @@ struct PlutoniumGameRow: View {
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(game.title).font(.system(size: 14, weight: .semibold))
-                Text(game.year).font(.system(size: 11).monospacedDigit()).opacity(0.5)
+                    .accessibilityAddTraits(.isHeader)
+                Text(game.year).font(.system(size: 11).monospacedDigit()).opacity(0.6)
+                    .fixedSize()
             }
             HStack(spacing: 5) {
-                Circle().fill(dotColor).frame(width: 6, height: 6)
-                Text(statusText).font(.system(size: 11)).opacity(0.65)
+                Circle().fill(dotColor).frame(width: 6, height: 6).accessibilityHidden(true)
+                Text(statusText).font(.system(size: 11)).opacity(0.75).fixedSize()
                 if let folder {
                     Text("· \(folder.lastPathComponent)")
-                        .font(.system(size: 10)).opacity(0.45)
+                        .font(.system(size: 11)).opacity(0.65)
                         .lineLimit(1).truncationMode(.middle)
                         .help(folder.path)
                 }
             }
             if let problem {
                 Label(problem, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10))
+                    .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                    .font(.system(size: 11))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             } else if folderUsable, let avoid = game.avoid {
                 Label(avoid, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10))
+                    .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                    .font(.system(size: 11))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if folderUsable && game == .iw5 {
-                Label("Survival is played on community servers that recreate it.", systemImage: "info.circle")
-                    .font(.system(size: 10))
-                    .opacity(0.6)
+                Label("Look for Survival in the community server list.", systemImage: "info.circle")
+                    .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                    .font(.system(size: 11))
+                    .opacity(0.7)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -172,6 +182,7 @@ struct PlutoniumGameRow: View {
                 Image(systemName: "slider.horizontal.3")
             }
             .buttonStyle(.bordered)
+            .accessibilityLabel("\(game.title) settings and patches")
             .help("\(game.title) settings and patches")
             Menu {
                 Button("Change folder…") { state.chooseFolder(for: game) }
@@ -215,17 +226,20 @@ struct PlutoniumGameRow: View {
                     .disabled(state.running != nil || state.progress != nil)
             } label: { Image(systemName: "ellipsis.circle") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("More options for \(game.title)")
+            .help("More options for \(game.title)")
         } else {
             if game == .iw5 {
-                Button("32-bit info") { state.showIW5FilesHelp() }
+                Button("32-bit files…") { state.showIW5FilesHelp() }
                     .buttonStyle(.bordered)
                     .help("Modern Warfare 3 on Plutonium requires 32-bit game files")
             }
             Button { state.chooseFolder(for: game) } label: {
-                Label("Choose Folder…", systemImage: "folder.badge.plus")
+                Label(folder == nil ? "Choose Folder…" : "Change Folder…", systemImage: "folder.badge.plus")
             }
             .buttonStyle(.borderedProminent)
             .disabled(state.running != nil || state.progress != nil)
+            .accessibilityLabel("Choose folder for \(game.title)")
             .help(state.expectedFolderDetail(game))
         }
     }

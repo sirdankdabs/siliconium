@@ -32,8 +32,11 @@ final class CrashMonitor {
         let pipe = Pipe()
         child.executableURL = tool
         child.arguments = [String(getpid()), Paths.logs.path, Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "development"]
-        let images = SteamTitle.catalog.flatMap { $0.modes.map(\.exe) }
+        let rawImages = SteamTitle.catalog.flatMap { $0.modes.map(\.exe) }
             + OwnGameTitle.catalog.map { $0.mode.exe } + BattleNetTitle.catalog.map(\.exe)
+        let images = rawImages.compactMap {
+            $0.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
+        }
         child.environment = ["SIL_GAME_IMAGES": images.joined(separator: " ")]
         child.standardInput = pipe
         child.standardOutput = FileHandle.nullDevice

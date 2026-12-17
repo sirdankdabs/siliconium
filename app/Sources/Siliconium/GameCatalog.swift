@@ -3,51 +3,48 @@ import SwiftUI
 
 // MARK: - Games
 
-/// The sidebar's tabs and the games in each, in order.
+/// The sidebar groups destinations, while each row identifies its client.
 enum GameTab: String, CaseIterable, Identifiable {
-    // (the sidebar's order: Steam, Battle.net, Plutonium, CoD4X, IW4X, BOIII/EZZ, IW7-Mod, Horizon MW, IW8-Mod, AlterWare, Offline)
-    case steam, battlenet, plutonium, cod4x, iw4x, bo3, iw7mod, horizonmw, iw8mod, alterware, others
+    case libraries = "Libraries"
+    case clients = "Game Clients"
+
     var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .plutonium: "Plutonium"
-        case .bo3: "BOIII/EZZ"
-        case .cod4x: "CoD4X"
-        case .iw4x: "IW4X"
-        // (CBServers' fork of AuroraMod's IW7-Mod)
-        case .iw7mod: "IW7-Mod (CBServers)"
-        case .horizonmw: "Horizon MW"
-        case .iw8mod: "IW8-Mod (Warzone)"
-        case .alterware: "AlterWare"
-        case .others: "Offline"
-        case .steam: "Steam"
-        case .battlenet: "Battle.net"
-        }
-    }
+    var title: String { rawValue }
     var games: [Game] {
         switch self {
-        case .plutonium: [.plutonium]
-        case .bo3: [.boiii, .bo3]
-        case .cod4x: [.cod4x]
-        case .iw4x: [.iw4]
-        case .iw7mod: [.iw7mod]
-        case .horizonmw: [.horizonmw]
-        case .iw8mod: [.iw8mod]
-        // only an explanation: AlterWare's Ghosts client cannot sign in online
-        // under Rosetta 2 and its Advanced Warfare client was discontinued
-        case .alterware: [.alterware]
-        // Offline games live inside "Your Own Game Files" (Campaign for CoD 1,
-        // United Offensive, CoD 2, CoD 4, MW2, MW3, Black Ops II, Ghosts,
-        // Advanced Warfare, Modern Warfare Remastered, WWII and MW2 Remastered
-        // from user-chosen Windows folders, without Steam or a separate manual prefix).
-        case .others: [.ownFiles]
-        case .steam: [.steam]
-        case .battlenet: [.battlenet]
+        case .libraries: [.steam, .battlenet, .plutonium, .ownFiles]
+        case .clients: [.cod4x, .iw4, .boiii, .bo3, .iw7mod, .horizonmw, .iw8mod, .alterware]
         }
     }
-    static func of(_ game: Game) -> GameTab {
-        if game.usesPlutonium { return .plutonium }
-        return allCases.first { $0.games.contains(game) } ?? .plutonium
+
+    func sidebarGames(showBO3ForMac: Bool) -> [Game] {
+        // Keep AlterWare registered for direct links while its row is hidden.
+        games.filter { $0 != .alterware && ($0 != .bo3 || showBO3ForMac) }
+    }
+}
+
+enum LibrarySearch {
+    /// Accept both display names and the shorthand players use for the games.
+    static func matches(_ query: String, title: String, id: String, badge: String, year: String) -> Bool {
+        guard !query.isEmpty else { return true }
+        func normalized(_ text: String) -> String {
+            text.lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+        let needle = normalized(query)
+        guard !needle.isEmpty else { return true }
+        let name = normalized(title)
+        if name.contains(needle) || id.contains(needle) || normalized(badge).contains(needle) || year.contains(needle) {
+            return true
+        }
+        // Only join a title and year for a full year. "Black Ops 2" would
+        // otherwise also match the original Black Ops from 2010.
+        if needle.hasSuffix(year) && (name + year).hasSuffix(needle) { return true }
+        switch id {
+        case "mw19": return needle == "mw2019"
+        case "bo1", "bo2", "bo3": return ("blackops" + id.suffix(1)).contains(needle)
+        case "wwii": return "ww2".contains(needle)
+        default: return false
+        }
     }
 }
 
@@ -72,7 +69,7 @@ enum Game: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .plutonium: "Plutonium Launcher"
+        case .plutonium: "Plutonium"
         case .waw: "World at War"
         case .bo1: "Black Ops"
         case .bo2: "Black Ops II"
@@ -93,7 +90,7 @@ enum Game: String, CaseIterable, Identifiable {
     /// A game option that hurts the game on a Mac (shown on its page or row)
     var avoid: String? {
         switch self {
-        case .bo2: "Keep Depth of Field off in the game's options: on a Mac it makes the game lag badly."
+        case .bo2: "Turn off Depth of Field in the game to prevent slowdowns on Mac."
         default: nil
         }
     }
@@ -145,21 +142,21 @@ enum Game: String, CaseIterable, Identifiable {
     }
     var subtitle: String {
         switch self {
-        case .plutonium: "Plutonium · World at War, Black Ops, Black Ops II and Modern Warfare 3"
+        case .plutonium: "World at War, Black Ops, Black Ops II and Modern Warfare 3"
         case .bo1: "Plutonium · Zombies, Campaign, Multiplayer"
         case .bo2: "Plutonium · Zombies, Multiplayer"
         case .iw5: "Plutonium · Multiplayer"
         case .iw4: "IW4X · Multiplayer"
-        case .ownFiles: "Offline · Campaign · your own Windows game folders, no Steam"
+        case .ownFiles: "Offline play from your Windows game folders"
         case .bo3: "Native Mac game · community servers"
         case .boiii: "BOIII · Ezz community servers"
         case .waw: "Plutonium · Zombies, Campaign, Multiplayer"
-        case .steam: "Steam for Windows · download your Call of Duty games"
+        case .steam: "Install and play games through Steam for Windows"
         case .battlenet: "Battle.net for Windows · Black Ops 4, MW2 Remastered"
         case .cod4x: "CoD4X · Multiplayer"
         case .iw7mod: "IW7-Mod (CBServers) · Campaign, Multiplayer, Zombies, custom maps"
         case .horizonmw: "Horizon MW · Multiplayer"
-        case .iw8mod: "IW8-Mod · Warzone (Bots)"
+        case .iw8mod: "IW8-Mod · Warzone with bots · v1.44, v1.64 and v1.67"
         case .alterware: "AlterWare · not available on Apple silicon"
         }
     }
@@ -205,7 +202,7 @@ enum Game: String, CaseIterable, Identifiable {
     }
     var colors: [Color] {
         switch self {
-        case .plutonium: [Color(red: 0.48, green: 0.28, blue: 0.88), Color(red: 0.14, green: 0.06, blue: 0.30)]
+        case .plutonium: [Color(red: 0.50, green: 0.23, blue: 0.06), Color(red: 0.20, green: 0.10, blue: 0.05)]
         case .bo1: [Color(red: 0.20, green: 0.55, blue: 0.95), Color(red: 0.04, green: 0.12, blue: 0.35)]
         case .bo2: [Color(red: 0.92, green: 0.18, blue: 0.20), Color(red: 0.30, green: 0.04, blue: 0.06)]
         case .iw5: [Color(red: 0.42, green: 0.58, blue: 0.32), Color(red: 0.10, green: 0.16, blue: 0.08)]
@@ -221,6 +218,16 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw8mod: [Color(red: 0.24, green: 0.44, blue: 0.56), Color(red: 0.05, green: 0.11, blue: 0.17)]
         case .alterware: [Color(white: 0.36), Color(white: 0.12)]
         }
+    }
+    /// Keep Plutonium's orange highlight on the tile. The page uses the
+    /// subdued pair above so the header stays dark.
+    var tileColors: [Color] {
+        if self == .plutonium {
+            return [Color(.sRGB, red: 1, green: 104.0 / 255, blue: 0).opacity(0.92),
+                    Color(red: 0.20, green: 0.20, blue: 0.23),
+                    Color(.sRGB, white: 22.0 / 255)]
+        }
+        return [colors[0].opacity(0.92), colors[1]]
     }
     /// Settings key of the game folder.
     var folderKey: String? {
@@ -309,7 +316,7 @@ struct SteamTitle: Identifiable {
     }
     /// Community fixes the player can choose for this game (kit/tools/steam-mods.sh, same ids)
     var mods: [Mod] = []
-    /// Black Ops 7 uses Kronos Depot Downloader + Kronos Launcher (Native Rosetta 2 + Apple GPTK 4)
+    /// Black Ops 7 uses Kronos Depot Downloader + Kronos Launcher with GPTK 4
     var isBO7Kronos = false
     struct Mod: Identifiable {
         let id: String       // settings.conf STEAM_MOD_<GAME>=<id>
@@ -431,7 +438,7 @@ struct SteamTitle: Identifiable {
               mods: [iwPad]),
         .init(id: "bo2", title: "Black Ops II", year: "2012", badge: "T6",
               colors: Game.bo2.colors, linked: .bo2,
-              avoid: "Keep Depth of Field off in the game's options: on a Mac it makes the game lag badly.",
+              avoid: "Turn off Depth of Field in the game to prevent slowdowns on Mac.",
               modes: [.init(id: "sp", title: "Campaign", exe: "t6sp.exe"), .init(id: "mp", title: "Multiplayer", exe: "t6mp.exe"), .init(id: "zm", title: "Zombies", exe: "t6zm.exe")],
               mods: [t6spmod]),
         .init(id: "ghosts", title: "Ghosts", year: "2013", badge: "IW6",
@@ -472,7 +479,7 @@ struct SteamTitle: Identifiable {
               modes: [.init(id: "sp", title: "Campaign", exe: "s2_sp64_ship.exe"), .init(id: "mp", title: "Multiplayer", exe: "s2_mp64_ship.exe"), .init(id: "zm", title: "Nazi Zombies", exe: "s2_mp64_ship.exe")]),
         .init(id: "bo7", title: "Call of Duty: Black Ops 7", year: "2025", badge: "BO7",
               colors: [Color(red: 0.96, green: 0.36, blue: 0.08), Color(red: 0.14, green: 0.05, blue: 0.02)],
-              known: "Runs natively via Rosetta 2 + Wine 11.0 + Apple GPTK 4 (Metal 3 + MetalFX Temporal) + Bridgeplay 2x Frame Generation, automatically restoring your HiDPI desktop on exit. Requires Apple Game Porting Toolkit 4.",
+              known: "Automatic uses Wine 12 ARM64 on compatible Macs and falls back to Rosetta 2. Adjust MetalFX and frame generation in Settings.",
               modes: [.init(id: "kronos", title: "Play", exe: "cod25-cod.exe")],
               isBO7Kronos: true),
     ]
@@ -560,7 +567,7 @@ struct BattleNetTitle: Identifiable {
         .init(id: "mw2r", title: "Modern Warfare 2 Remastered", year: "2020", badge: "H2",
               colors: [Color(red: 0.88, green: 0.48, blue: 0.18), Color(red: 0.24, green: 0.10, blue: 0.03)],
               exe: "MW2CR.exe", modes: "Campaign · Battle.net exclusive on PC",
-              known: "Runs through Battle.net with Siliconium's DXMT tessellation fix and Apple Silicon memory/GPU tuning, or choose H2-Mod in the fix menu to play offline without Battle.net.",
+              known: "Choose H2-Mod in the fix menu for offline play. Complete the campaign and language downloads in Battle.net and launch H2-Mod once while connected.",
               mods: [h2mod]),
     ]
 }
@@ -571,7 +578,7 @@ struct BattleNetTitle: Identifiable {
 /// without Steam via `launch.sh own`). Only checks for the game's executable
 /// so differing retail/offline folder layouts are always accepted.
 struct OwnGameTitle: Identifiable {
-    let id: String              // cod1 | uo | cod2 | cod4 | waw | mw2 | mw3 | bo2 | ghosts | aw | mwr | wwii | mw19 | mw2r
+    let id: String              // cod1 | uo | cod2 | cod4 | waw | mw2 | mw3 | bo2 | ghosts | aw | mwr | wwii | mw19 | mw2r | mw4
     let title: String
     let year: String
     let badge: String
@@ -635,7 +642,7 @@ struct OwnGameTitle: Identifiable {
         .init(id: "bo2", title: "Black Ops II", year: "2012", badge: "T6",
               colors: Game.bo2.colors,
               folderKey: "OWN_BO2_DIR",
-              avoid: "Keep Depth of Field off in the game's options: on a Mac it makes the game lag badly.",
+              avoid: "Turn off Depth of Field in the game to prevent slowdowns on Mac.",
               mode: .init(id: "sp", title: "Campaign", exe: "t6sp.exe"),
               mods: [SteamTitle.t6spmod], defaultModId: "t6spmod"),
         .init(id: "ghosts", title: "Ghosts", year: "2013", badge: "IW6",
@@ -658,16 +665,21 @@ struct OwnGameTitle: Identifiable {
               folderKey: "OWN_WWII_DIR",
               known: "Loading a campaign mission takes about 2-3 minutes.",
               mode: .init(id: "sp", title: "Campaign", exe: "s2_sp64_ship.exe")),
-        .init(id: "mw19", title: "Call of Duty: Modern Warfare", year: "2019", badge: "MW",
+        .init(id: "mw19", title: "Call of Duty: Modern Warfare", year: "2019", badge: "MW19",
               colors: [Color(red: 0.22, green: 0.48, blue: 0.62), Color(red: 0.04, green: 0.10, blue: 0.16)],
               folderKey: "OWN_MW19_DIR",
-              known: "Runs in its own isolated Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (D3DMetal 4) prefix with hardware-adaptive tuning and Siliconium's Bink2 cutscene fix. Campaign and Multiplayer are launched from the single Play button; your game folder stays untouched.",
+              known: "Choose Campaign or Multiplayer in the game. In Local Games, create a local game before opening Weapons.",
               mode: .init(id: "play", title: "Play", exe: "ModernWarfare.exe")),
         .init(id: "mw2r", title: "Modern Warfare 2 Remastered", year: "2020", badge: "H2",
               colors: [Color(red: 0.88, green: 0.48, blue: 0.18), Color(red: 0.24, green: 0.10, blue: 0.03)],
               folderKey: "OWN_MW2R_DIR", altExes: ["h2_sp64_bnet_ship.exe"],
-              known: "Launched offline via H2-Mod (h2-mod.exe) with Siliconium's Apple silicon TLS fix. The first launch downloads H2-Mod (~8 MB) and takes ~15-20 s to unpack before opening; your game folder stays untouched.",
+              known: "The first launch downloads H2-Mod and its data. Keep the full campaign and your selected language on this Mac to play offline.",
               mode: .init(id: "sp", title: "Campaign", exe: "MW2CR.exe")),
+        .init(id: "mw4", title: "Call of Duty: Modern Warfare 4", year: "2026", badge: "MW4",
+              colors: [Color(red: 0.36, green: 0.72, blue: 0.42), Color(red: 0.05, green: 0.14, blue: 0.08)],
+              folderKey: "OWN_MW4_DIR", altExes: ["sp26-cod.exe"],
+              known: "Allow 1–2 minutes for the first launch. Siliconium unpacks the game in a separate folder and uses Wine 12 ARM64 with MetalFX.",
+              mode: .init(id: "sp", title: "Campaign", exe: "sp26/sp26-cod.exe")),
     ]
 }
 
@@ -675,6 +687,198 @@ struct PlayMode: Identifiable {
     let id: String      // launch.sh mode
     let title: String
     let symbol: String
+}
+
+// MARK: - Modern Warfare (2019) and IW8-Mod
+
+struct IW8Folder {
+    let hasDriver: Bool
+    let isVerdansk: Bool
+    let clientProblem: String?
+
+    init(_ folder: URL) {
+        hasDriver = Self.hasFile(in: folder, named: ["brynhildr.sys", "Randgrid.sys"])
+        isVerdansk = Self.isVerdansk(in: folder)
+        if isVerdansk && !Self.hasFile(in: folder, named: ["version.dll"], nonEmptyRegular: true) {
+            clientProblem = "Verdansk v1.44 needs the IW8-Mod client. Install its version.dll next to ModernWarfare.exe."
+        } else {
+            clientProblem = nil
+        }
+    }
+
+    /// Match the launcher on case-sensitive volumes as well as standard APFS.
+    static func hasFile(in folder: URL, named names: [String], nonEmptyRegular: Bool = false) -> Bool {
+        let fm = FileManager.default
+        func exists(_ name: String) -> Bool {
+            let url = folder.appendingPathComponent(name)
+            if nonEmptyRegular {
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
+                return values.isRegularFile == true && (values.fileSize ?? 0) > 0
+            }
+            var directory: ObjCBool = false
+            return fm.fileExists(atPath: url.path, isDirectory: &directory) && !directory.boolValue
+        }
+        if names.contains(where: exists) { return true }
+        if (try? folder.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?.volumeSupportsCaseSensitiveNames == false {
+            return false
+        }
+        let wanted = Set(names.map { $0.lowercased() })
+        return (try? fm.contentsOfDirectory(atPath: folder.path))?.contains { wanted.contains($0.lowercased()) && exists($0) } ?? false
+    }
+
+    /// Only the active records in the game's build manifest identify Verdansk.
+    static func isVerdansk(buildInfo: String) -> Bool {
+        let text = buildInfo.dropFirst(buildInfo.first == "\u{feff}" ? 1 : 0)
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard let first = lines.first else { return false }
+        let headers = first.split(separator: "|", omittingEmptySubsequences: false).map {
+            $0.prefix { $0 != "!" }.trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        guard let active = headers.firstIndex(of: "active"), let version = headers.firstIndex(of: "version"),
+              active == headers.lastIndex(of: "active"), version == headers.lastIndex(of: "version") else { return false }
+        var found = false
+        for line in lines.dropFirst() {
+            let fields = line.split(separator: "|", omittingEmptySubsequences: false)
+            guard fields.indices.contains(active), fields[active].trimmingCharacters(in: .whitespaces) == "1" else { continue }
+            guard fields.indices.contains(version) else { return false }
+            let parts = fields[version].trimmingCharacters(in: .whitespaces)
+                .split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.starts(with: ["1", "44"]), parts.dropFirst(2).allSatisfy({ part in
+                !part.isEmpty && part.utf8.allSatisfy { (48...57).contains($0) }
+            }) else { return false }
+            found = true
+        }
+        return found
+    }
+
+    static func isVerdansk(in folder: URL) -> Bool {
+        let file = folder.appendingPathComponent(".build.info")
+        guard let metadata = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              metadata.isRegularFile == true, let size = metadata.fileSize, size <= 1_048_576,
+              let contents = try? String(contentsOf: file, encoding: .utf8) else { return false }
+        return isVerdansk(buildInfo: contents)
+    }
+
+    /// Only inspect direct children when the user selects a wrapper folder.
+    /// Save the actual game folder so launch scripts and shortcuts see the same files.
+    static func selectedRoot(_ selection: URL) -> URL? {
+        if hasFile(in: selection, named: ["ModernWarfare.exe"]) { return selection }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        guard let children = try? FileManager.default.contentsOfDirectory(at: selection,
+            includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles) else { return nil }
+        var candidate: URL?
+        for child in children {
+            guard let values = try? child.resourceValues(forKeys: keys),
+                  values.isDirectory == true, values.isSymbolicLink != true,
+                  hasFile(in: child, named: ["ModernWarfare.exe"]) else { continue }
+            guard candidate == nil, isVerdansk(in: child) else { return nil }
+            candidate = child
+        }
+        return candidate
+    }
+}
+
+/// Keep these choices in sync with mw19_resolve_engine and sil_iw8_use_{gptk4,fex}.
+struct IW8Preferences: Equatable {
+    enum Engine: String { case auto, rosetta, crossarch, fex, legacy }
+    enum Buffering: String { case automatic, double = "2", triple = "3" }
+    var engine: Engine = .auto
+    var mw19Buffering: Buffering = .automatic
+    var metal = "auto"
+    var metalFX = "auto"
+
+    init() {}
+
+    init(_ settings: [String: String], warzone: Bool) {
+        let prefix = warzone ? "IW8MOD" : "MW19"
+        let requested = settings["\(prefix)_ENGINE"] ?? "auto"
+        engine = requested == "arm64" ? .crossarch : Engine(rawValue: requested) ?? .auto
+        if warzone {
+            // Older versions offered two independent switches.
+            if settings["IW8MOD_GPTK4"] == "0" || engine == .fex {
+                engine = settings["IW8MOD_FEX"] == "0" || engine == .rosetta || engine == .legacy ? .legacy : .fex
+            }
+        } else if engine == .fex || engine == .legacy {
+            engine = .auto
+        }
+        if let value = settings["\(prefix)_D3DM_MTL4"], ["0", "1"].contains(value) { metal = value }
+        if let value = settings["\(prefix)_METALFX"], ["0", "1"].contains(value) { metalFX = value }
+        if !warzone, let raw = settings["MW19_CA_DRAWABLES"] {
+            mw19Buffering = Buffering(rawValue: raw) ?? .automatic
+        }
+    }
+
+    func save(to settings: inout [String: String], warzone: Bool) {
+        let prefix = warzone ? "IW8MOD" : "MW19"
+        if engine != Self(settings, warzone: warzone).engine {
+            settings["\(prefix)_ENGINE"] = engine == .auto ? nil : engine.rawValue
+            if warzone {
+                // A new explicit choice supersedes the old switches.
+                settings["IW8MOD_GPTK4"] = nil
+                settings["IW8MOD_FEX"] = nil
+            }
+        }
+        settings["\(prefix)_D3DM_MTL4"] = metal == "auto" ? nil : metal
+        settings["\(prefix)_METALFX"] = metalFX == "auto" ? nil : metalFX
+        if !warzone {
+            settings["MW19_CA_DRAWABLES"] = mw19Buffering == .automatic ? nil : mw19Buffering.rawValue
+        }
+    }
+
+    static let controllerSetup = "Connect your controller before launch, then select Controller as the input device in the game."
+    static let supportedControllers = "DualShock 4, DualSense, DualSense Edge, Xbox, Switch Pro, Joy-Con and 8BitDo controllers over USB or Bluetooth."
+    static let controllers = controllerSetup + " Supported models include " + supportedControllers
+    static let versions = "v1.64 (Warzone only) and v1.67 require Apple GPTK 4. Driverless v1.44 can also use FEX + Mullion."
+    static let verdansk = "Let shaders finish installing on the title screen. Verdansk uses its own Wine prefix."
+    static let verdanskFEX = "FEX opened Verdansk faster on a 16 GB M1 Pro, but the game paused for up to six seconds during the drop. Use Rosetta 2 with GPTK 4 for smoother gameplay."
+    static let warzoneWarning = "Caldera can lose its 3D view in v1.64. Siliconium detects v1.67, but gameplay through IW8-Mod is unverified."
+}
+
+enum IW8Runtime: Equatable {
+    case rosetta, crossarch, fex, legacy, needsGPTK4
+
+    static func resolve(_ settings: [String: String], warzone: Bool, hasDriver: Bool,
+                        nativeKit: Bool, crossArchKit: Bool) -> Self {
+        let engine = IW8Preferences(settings, warzone: warzone).engine
+        if engine == .crossarch && crossArchKit { return .crossarch }
+        if nativeKit && engine != .fex && engine != .legacy { return .rosetta }
+        guard warzone && !hasDriver else { return .needsGPTK4 }
+        return settings["IW8MOD_FEX"] != "0" && engine != .rosetta && engine != .legacy ? .fex : .legacy
+    }
+
+    var needsRosetta: Bool { self == .rosetta || self == .legacy }
+
+    func verdanskProgress(seconds: Int) -> String? {
+        guard self == .rosetta || self == .crossarch, seconds >= 15 else { return nil }
+        let elapsed = "\(seconds / 60) min \(seconds % 60) s"
+        return "Opening Verdansk · \(elapsed) elapsed"
+    }
+
+    var verdanskWarning: String? {
+        switch self {
+        case .fex: return IW8Preferences.verdanskFEX
+        case .rosetta, .crossarch: return nil
+        case .legacy, .needsGPTK4: return "For Verdansk, import GPTK 4 and choose Rosetta 2."
+        }
+    }
+
+    func automaticMetal(macOS: Int, warzone: Bool, isVerdansk: Bool) -> Int {
+        if self == .crossarch && (!warzone || isVerdansk) { return 3 }
+        return macOS >= 27 ? 4 : 3
+    }
+
+    func description(_ preferences: IW8Preferences, macOS: Int, warzone: Bool, isVerdansk: Bool) -> String {
+        switch self {
+        case .rosetta, .crossarch:
+            let automatic = automaticMetal(macOS: macOS, warzone: warzone, isVerdansk: isVerdansk)
+            let metal = preferences.metal == "auto" ? automatic : (preferences.metal == "1" ? 4 : 3)
+            let engine = self == .crossarch ? "CrossArch (experimental)" : "Rosetta 2"
+            return "\(engine) · GPTK 4 · Metal \(metal)" + (preferences.metalFX == "0" ? "" : " · MetalFX")
+        case .fex: return "FEX + Mullion" + (preferences.metalFX == "1" ? " · MetalFX" : "")
+        case .legacy: return "Legacy Rosetta 2"
+        case .needsGPTK4: return "GPTK 4 required"
+        }
+    }
 }
 
 // MARK: - Patches
@@ -859,38 +1063,32 @@ extension Patch {
               info: "DXMT spaces frames evenly at the frame-rate cap (your display's refresh rate by default).",
               games: [.horizonmw]),
         // IW8-Mod (MW2019 Warzone)
-        Patch(key: "IW8MOD_GPTK4", title: "Native Rosetta 2 + Apple GPTK 4 (when GPTK 4 is imported)",
-              info: "When Apple Game Porting Toolkit 4 (D3DMetal 4) is imported into Siliconium, runs IW8-Mod (Warzone) on Native Rosetta 2 + Wine 11.0 + D3DMetal 4 + MetalFX with Siliconium's fast POSIX HINT_NOP interposer and Bink2 cutscene fix. Automatically falls back to FEX + Mullion if GPTK 4 is not imported or if this switch is turned off.",
-              games: [.iw8mod]),
         Patch(key: "IW8MOD_BINK_FIX", title: "Bink2 cutscene corruption fix (GPTK 4)",
               info: "Patches bink2w64.dll in memory at runtime (never modifies game files) when running on GPTK 4 to use synchronous CPU decoding, eliminating pixelated colored macroblocks in intro and loading videos.",
-              games: [.iw8mod]),
-        Patch(key: "IW8MOD_FEX", title: "Fast startup via FEX + Mullion (fallback when GPTK 4 is off)",
-              info: "Runs Modern Warfare (2019) in its own strictly isolated FEX + Mullion DirectX 12 runtime (MetalSharp-Wine 14.0 plus Siliconium's FEX, Mullion, and wsd performance patches, downloaded on demand into cache/iw8-fex-engine with SHA-256 verification) along with Siliconium's Neptune GetCachedBlob shim. Cuts Arxan startup from ~10 min to ~1 min and caches translated code and shaders across launches without affecting any other game. Turn off to fall back to Rosetta 2 + Apple D3DMetal.",
               games: [.iw8mod]),
         Patch(key: "IW8MOD_RETINA_SCALE", title: "1x logical resolution on Retina displays (FEX)",
               info: "Passes --render-percent 50 to wsd on 2x Retina displays so the game sees your desktop's 1x resolution (e.g. 1920x1080 on a 4K screen) with crisp 100% Render Resolution instead of 4x Retina pixels. Greatly improves FPS and cuts swapchain VRAM by 4x.",
               games: [.iw8mod]),
-        Patch(key: "IW8MOD_PERF_TUNE", title: "Apple Silicon performance & VRAM tuning (FEX)",
-              info: "Adapts automatically to your Mac's RAM (8 GB to 192 GB), GPU core count, P-cores, and display resolution: enables Mullion Metal 4 parallel encoding (scaled to P-cores), hardware lossy FP16/FP32 textures (M2+), disabled timestamp pass splits, unified-memory VRAM budgeting (prevents swap thrashing on 8–18 GB Macs), and a hardware-matched initial graphics preset while preserving later in-game tweaks.",
+        Patch(key: "IW8MOD_PERF_TUNE", title: "Apple silicon performance and memory tuning",
+              info: "Adapts rendering to the GPU, performance cores and memory on your Mac. With GPTK 4, Verdansk keeps your texture streaming and NVIDIA Reflex choices. The low-memory preset limits streaming on Caldera. Siliconium answers No to the English “Set Optimal Settings?” prompt on GPTK 4 to keep your preset.",
               games: [.iw8mod]),
-        Patch(key: "IW8MOD_BORDERLESS", title: "Borderless fullscreen & Game Mode (FEX)",
-              info: "Uses Modern Warfare's exact Fullscreen borderless window mode so macOS enables Game Mode, low-latency Direct scanout, and clean window switching.",
+        Patch(key: "IW8MOD_BORDERLESS", title: "Borderless fullscreen",
+              info: "Uses the borderless fullscreen setting in the game profile on GPTK 4 and FEX.",
               games: [.iw8mod]),
         Patch(key: "IW8MOD_HIDE_CONSOLE", title: "Auto-hide IW8-Mod console for Dock restore (FEX)",
               info: "Automatically hides the secondary iw8-mod console window once Modern Warfare's 3D window opens so macOS Direct scanout works and clicking IW8-Mod in the Dock always restores a minimized game window.",
               games: [.iw8mod]),
-        Patch(key: "IW8MOD_NOP_FIX", title: "Rosetta 2 HINT_NOP & D3DMetal timing fix (fallback)",
-              info: "Used when FEX mode is turned off. Installs lightweight dwmapi/hid VEH shims inside prefix-iw8 (without modifying game files) that advance past Rosetta 2 HINT_NOP faults (0xC000001D) and guard against integer divide-by-zero (0xC0000094) when Apple D3DMetal returns 0 for GetTimestampFrequency().",
+        Patch(key: "IW8MOD_NOP_FIX", title: "Rosetta 2 compatibility fixes",
+              info: "Enables the HINT_NOP workaround for GPTK 4 on Rosetta 2. The legacy Rosetta engine also handles D3DMetal timing errors. Leave this enabled for both engines.",
               games: [.iw8mod]),
         Patch(key: "IW8MOD_D3DMETAL", title: "DirectX 12 via Apple D3DMetal (fallback)",
               info: "Used when FEX mode is turned off. Overlays CrossOver's Apple D3DMetal libraries (d3d12.dll, dxgi.dll, D3DMetal.framework) into IW8-Mod's Rosetta engine clone so DX12 translates to Metal.",
               games: [.iw8mod]),
-        Patch(key: "IW8MOD_AVX", title: "Advertise AVX to Rosetta 2 (fallback)",
-              info: "Used when FEX mode is turned off. Sets ROSETTA_ADVERTISE_AVX=1 so ModernWarfare.exe and IW8-Mod's version.dll can execute AVX/AVX2 instructions on Apple silicon.",
+        Patch(key: "IW8MOD_AVX", title: "Advertise AVX to Rosetta 2",
+              info: "Makes AVX instructions available to Modern Warfare and IW8-Mod when running through Rosetta 2.",
               games: [.iw8mod]),
-        Patch(key: "IW8MOD_DISPLAY_MODE", title: "Native display mode in fullscreen (fallback)",
-              info: "Used when FEX mode is turned off. Holds a 1x display mode of your desktop's size at its best refresh rate while Modern Warfare runs on Rosetta 2; your desktop's mode comes back when the game ends.",
+        Patch(key: "IW8MOD_DISPLAY_MODE", title: "Native display mode in fullscreen",
+              info: "Switches to a 1x display mode while the game runs through Wine and restores your desktop on exit.",
               games: [.iw8mod]),
         Patch(key: "BOIII_SAFE_LUA", title: "Ask before unsafe Lua",
               info: "Some Workshop mods and modded servers use \"unsafe\" Lua functions: reading and writing files, running system commands, loading DLLs. boiii asks first (\"Unsafe Lua Function Called\"). If a mod needs them and the question gets in its way, turn this off: boiii then starts with -unsafe-lua and lets them run without asking. The risk: any mod from any server can then use them, and under Wine that reaches your whole Mac (drive Z:). Only turn it off if you trust the servers and mods you play.",
@@ -1118,16 +1316,28 @@ struct SteamTitlePatch: Identifiable {
             ]
         case "mw19":
             return [
-                SteamTitlePatch(key: "MW19_METALFX", defaultOn: true, title: "MetalFX Upscaling (D3DMetal 4)",
-                    info: "Enables Apple MetalFX upscaling (D3DM_ENABLE_METALFX=1) via Apple GPTK 4 for sharper visuals and higher frame rates across Apple Silicon Macs."),
-                SteamTitlePatch(key: "MW19_BINK_FIX", defaultOn: true, title: "Bink2 cutscene corruption fix",
-                    info: "Patches bink2w64.dll in memory at runtime (never modifies game files) to use synchronous CPU decoding instead of BinkGPU, eliminating pixelated red/blue/white macroblock artifacts in intro and campaign cutscenes."),
+                SteamTitlePatch(key: "MW19_HOT_NOP", defaultOn: true, title: "Reduce Rosetta stalls in MW2019 Offline",
+                    info: "On the supported 1.67 build, Siliconium uses an equivalent instruction in private memory when Rosetta repeatedly stops on the same CPU no-op. This helps local matches and campaign. Game files stay unchanged. Turn this off to use the original Rosetta handling."),
+                SteamTitlePatch(key: "MW19_BINK_FIX", defaultOn: true, title: "Reduce colored blocks in cutscenes (Bink 2)",
+                    info: "Keep this on for the intro and campaign. Siliconium decodes video on the CPU and leaves game files unchanged. The campaign preview can still show a white rectangle or brief colored blocks when you switch modes."),
                 SteamTitlePatch(key: "MW19_D3DM_FAST_IR", defaultOn: false, title: "Experimental fast D3DMetal IR (may flicker)",
                     info: "Disables D3DMetal shader bounds, position-invariance, and NaN/Inf clamping passes for slightly higher GPU FPS. Leave off (recommended) to prevent in-map texture flickering and shiny black/cyan pixel blocks on faces and bright lights."),
                 SteamTitlePatch(key: "MW19_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
-                    info: "Automatically tunes VideoMemoryScale, RendererWorkerCount, borderless fullscreen, texture/shadow budgets, and disables unsupported DXR/tessellation for your Mac's chip, GPU cores, and unified memory while preserving your edits on the same Mac."),
+                    info: "Tunes rendering, textures, shadows and worker count for your Mac. On Macs with up to 20 GB of memory, Siliconium reapplies the memory budget and shadow caches and turns off on-demand texture streaming in supported profiles at launch. With tuning enabled on GPTK 4, Siliconium automatically answers No to the English “Set Optimal Settings?” prompt to keep your selected preset."),
                 SteamTitlePatch(key: "MW19_HUD", defaultOn: false, title: "Metal Performance HUD",
                     info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Call of Duty: Modern Warfare."),
+                displayMode
+            ]
+        case "mw4":
+            return [
+                SteamTitlePatch(key: "MW4_D3DM_MTL4", defaultOn: true, title: "Apple Metal 4 Backend (D3DM_MTL4)",
+                    info: "Uses Apple GPTK 4's native Metal 4 backend (D3DM_MTL4=1) with persistent per-backend shader caching and LLVM/AIR shader optimizations. Turn off only if troubleshooting a Metal 4 regression."),
+                SteamTitlePatch(key: "MW4_METALFX", defaultOn: true, title: "MetalFX Temporal Upscaling (DLSS)",
+                    info: "Enables Apple MetalFX Temporal upscaling (D3DM_ENABLE_METALFX=1) via nvngx-on-metalfx for crisp visuals and higher frame rates across Apple Silicon M1–M6+ Macs."),
+                SteamTitlePatch(key: "MW4_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
+                    info: "Applies a one-time tier-tuned preset (M1–M6+, GPU cores, unified memory) for ResolutionMultiplier=100, DLSS, aniso 16x, VideoMemoryScaleMP, and RendererWorkerCount, plus Metal safety locks (Tessellation/DXR/VRS Off) while preserving your in-game graphics choices."),
+                SteamTitlePatch(key: "MW4_HUD", defaultOn: false, title: "Metal Performance HUD",
+                    info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Call of Duty: Modern Warfare 4."),
                 displayMode
             ]
         case "bo7":

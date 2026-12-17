@@ -4,9 +4,9 @@
  * Apple GPTK 4 (D3DMetal 4).
  *
  * Strictly scoped to ModernWarfare.exe (never activates in wineserver, sc.exe,
- * bootstrapper, CrashHandler, or any other process). Zero game files modified,
- * zero ModernWarfare.exe .text memory patched, zero Windows system DLLs patched,
- * and zero persistent background threads left running.
+ * bootstrapper, CrashHandler, or any other process). No game files or Windows
+ * system DLLs modified. The offline 1.67 launcher also opts in to canonical
+ * encoding of hot NOPs in private memory for the lifetime of the game.
  *
  * Fixes:
  *   1. Rosetta 2 HINT_NOP SIGILL interposer:
@@ -172,6 +172,9 @@ static int decode_div_idiv(const uint8_t *p, int *op_kind)
     return decode_modrm(p, i);
 }
 
+static int safe_read(uint64_t addr, void *dst, size_t sz);
+#include "mw19-hot-nop.h"
+
 static void mw19_sigill_handler(int sig, siginfo_t *info, void *uap)
 {
     ucontext_t *uc = (ucontext_t *)uap;
@@ -180,6 +183,7 @@ static void mw19_sigill_handler(int sig, siginfo_t *info, void *uap)
         if (rip >= 0x10000ULL && rip < 0x7fffffffffffULL) {
             int len = decode_hint_nop((const uint8_t *)(uintptr_t)rip);
             if (len > 0) {
+                count_nop(rip, len);
                 uc->uc_mcontext->__ss.__rip = rip + (uint64_t)len;
                 return;
             }
@@ -519,6 +523,7 @@ static void mw19_init(void)
 {
     if (!is_mw19_process()) return;
     _dyld_register_func_for_add_image(on_dyld_image_added);
+    start_nop_worker();
     const char *env = getenv("MW19_BINK_FIX");
     if (env && env[0] == '0') return;
     pthread_t th;

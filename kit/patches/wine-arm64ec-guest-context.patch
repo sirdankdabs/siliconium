@@ -1,0 +1,66 @@
+--- a/dlls/ntoskrnl.exe/instr.c
++++ b/dlls/ntoskrnl.exe/instr.c
+@@ -23,6 +23,9 @@
+ 
+ #include <stdarg.h>
+ 
++#ifdef __arm64ec__
++#include "ntoskrnl_private.h"
++#endif
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winternl.h"
+@@ -473,6 +476,21 @@
+ #elif defined(__x86_64__)  /* __i386__ */
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(int);
++
++#ifdef __arm64ec__
++/* ARM64EC constructs a new AMD64 context on each exception. Its
++ * debug-register flag alone does not guarantee a round trip through
++ * ARM64_NT_CONTEXT. Retain writes to the guest's address registers on
++ * the corresponding kernel thread. Keep the original frame updates. */
++static DWORD64 guest_address( unsigned int index, DWORD64 value, BOOL write )
++{
++    struct _KTHREAD *thread = KeGetCurrentThread();
++
++    if (!thread) return value;
++    if (write || value) thread->amd64_address[index] = value;
++    return thread->amd64_address[index];
++}
++#endif
+ 
+ #define REX_B   1
+ #define REX_X   2
+@@ -759,6 +777,9 @@
+             case 7: *data = 0x400; break;
+             default: return ExceptionContinueSearch;
+             }
++#ifdef __arm64ec__
++            if (reg < 4) *data = guest_address( reg, *data, FALSE );
++#endif
+             context->Rip += prefixlen + 3;
+             return ExceptionContinueExecution;
+         }
+@@ -798,6 +819,9 @@
+             case 7: context->Dr7 = *data; break;
+             default: return ExceptionContinueSearch;
+             }
++#ifdef __arm64ec__
++            if (reg < 4) guest_address( reg, *data, TRUE );
++#endif
+             context->Rip += prefixlen + 3;
+             return ExceptionContinueExecution;
+         }
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -69,6 +69,9 @@
+     CLIENT_ID id;
+     unsigned int critical_region;
+     KAFFINITY user_affinity;
++#if defined(__arm64ec__) || defined(__aarch64__)
++    DWORD64 amd64_address[4];
++#endif
+ };
+ 
+ struct _ETHREAD

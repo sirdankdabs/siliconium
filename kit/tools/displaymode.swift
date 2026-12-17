@@ -37,9 +37,9 @@ import IOKit.graphics
 
 let args = CommandLine.arguments
 let display = CGMainDisplayID()
-guard let original = CGDisplayCopyDisplayMode(display) else { exit(1) }
+guard var original = CGDisplayCopyDisplayMode(display) else { exit(1) }
 let allOpts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
-let allModes = CGDisplayCopyAllDisplayModes(display, allOpts) as? [CGDisplayMode] ?? []
+var allModes = CGDisplayCopyAllDisplayModes(display, allOpts) as? [CGDisplayMode] ?? []
 
 func say(_ s: String) { print("displaymode: \(s)"); fflush(stdout) }
 func mainDisplayName() -> String {
@@ -64,10 +64,10 @@ func apply(_ mode: CGDisplayMode, _ option: CGConfigureOption, on targetDisplay:
   return (doneErr == .success, doneErr)
 }
 func modesMatch(_ a: CGDisplayMode, _ b: CGDisplayMode) -> Bool {
+  guard a.width == b.width && a.height == b.height
+    && a.pixelWidth == b.pixelWidth && a.pixelHeight == b.pixelHeight else { return false }
   if a.ioDisplayModeID == b.ioDisplayModeID { return true }
-  return a.width == b.width && a.height == b.height
-    && a.pixelWidth == b.pixelWidth && a.pixelHeight == b.pixelHeight
-    && abs(a.refreshRate - b.refreshRate) < 0.75
+  return abs(a.refreshRate - b.refreshRate) < 0.75
 }
 // Wait (up to 3 s) until the display reports that mode: launch.sh reads the
 // desktop's size and rate right after a restore, and read during the switch
@@ -148,6 +148,10 @@ func findFreshMode(for targetDisplay: CGDirectDisplayID, id: Int32, spec: ModeSp
     if let closest = pool.min(by: { abs($0.refreshRate - spec.hz) < abs($1.refreshRate - spec.hz) }) {
       return closest
     }
+    // Never fall through to an ID-only match when spec dimensions are known:
+    // WindowServer/BetterDisplay can renumber ioDisplayModeID across transitions,
+    // which would otherwise match an unrelated 1x mode (e.g. 3840x2160 1x) for a HiDPI spec.
+    return nil
   }
   return fresh.first(where: { $0.ioDisplayModeID == id })
 }
@@ -424,6 +428,13 @@ guard args.count == 4, let w = Int(args[1]), let h = Int(args[2]), let pid = Int
 // that is on for one left behind. (An earlier hold that is ending may have the
 // lock for a moment: launch.sh stops it before it starts this one.)
 _ = takeLock(tries: 30)
+// Re-read the settled display mode and full mode list AFTER acquiring the lock:
+// a back-to-back launch can start while a finishing hold is mid-restore, so the
+// pre-lock snapshot could capture an in-flight transition mode instead of the user's desktop.
+if let settledOriginal = CGDisplayCopyDisplayMode(display) {
+  original = settledOriginal
+}
+allModes = CGDisplayCopyAllDisplayModes(display, allOpts) as? [CGDisplayMode] ?? allModes
 // The desktop's mode: the one at the start, or, when the display is already in
 // the 1x mode and a hold left its record behind, the mode that hold recorded.
 var desktop = original
@@ -486,13 +497,21 @@ case "kept":
       + "\(hz(original)) Hz); watching pid \(pid)")
 case "1x":
   writeSavedRecord(orig: desktop, held: target, on: display)
-  let (ok, err) = apply(target, .forSession)
+  let targetSpec = ModeSpec(from: target)
+  let (ok, applied, detail) = restoreModeReliable(on: display, id: target.ioDisplayModeID, spec: targetSpec, fallbackMode: target)
   if ok {
-    _ = settled(on: target)
-    say("\(w)x\(h) at 1x, \(hz(target)) Hz, until pid \(pid) ends")
+    let held = applied ?? target
+    if held.ioDisplayModeID != target.ioDisplayModeID {
+      writeSavedRecord(orig: desktop, held: held, on: display)
+    }
+    let suffix = detail.isEmpty ? "" : " (\(detail))"
+    say("\(w)x\(h) at 1x, \(hz(held)) Hz, until pid \(pid) ends\(suffix)")
   } else {
-    say("could not switch mode (err=\(err.rawValue))")
+    say("could not switch mode (\(detail))")
     try? FileManager.default.removeItem(atPath: stateFile)
+    // Never leave a failed hold watching the game: otherwise restore() on exit
+    // could overwrite the user's desktop with an unintended mode.
+    exit(1)
   }
 default:
   say("no 1x \(w)x\(h) mode; watching pid \(pid)")

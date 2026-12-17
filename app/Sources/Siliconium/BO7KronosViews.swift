@@ -33,11 +33,11 @@ struct BO7DownloadSheet: View {
     }
 
     private var selectedPackTitle: String {
-        if selectedPackId == BO7Pack.everything.id { return BO7Pack.everything.title }
+        if selectedPackId == BO7Pack.everything.id { return "Everything" }
         if let p = BO7Pack.corePacks.first(where: { $0.id == selectedPackId }) { return p.title }
         if selectedPackId.hasPrefix("lang:") {
             let key = String(selectedPackId.dropFirst(5))
-            if let l = BO7Language.all.first(where: { $0.id == key }) { return "\(l.title) Language" }
+            if let l = BO7Language.all.first(where: { $0.id == key }) { return l.title }
         }
         return "Black Ops 7"
     }
@@ -61,10 +61,10 @@ struct BO7DownloadSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             header
 
-            if let dl = state.bo7Download {
-                activeDownloadView(dl)
-            } else {
-                ScrollView {
+            ScrollView {
+                if let dl = state.bo7Download {
+                    activeDownloadView(dl)
+                } else {
                     VStack(alignment: .leading, spacing: 14) {
                         if let err = state.bo7DownloadError {
                             errorBanner(err)
@@ -78,12 +78,13 @@ struct BO7DownloadSheet: View {
                     .padding(.vertical, 2)
                 }
             }
+            .id(isDownloading) // Start each step at the top, including Steam sign-in and errors.
 
             Divider()
             footer
         }
         .padding(22)
-        .frame(width: 600, height: isDownloading ? 500 : 620)
+        .frame(width: 600, height: isDownloading ? 540 : 600)
         .onAppear {
             state.refreshBO7Status()
             state.refreshSteamStorage()
@@ -128,9 +129,9 @@ struct BO7DownloadSheet: View {
         HStack(spacing: 12) {
             SteamTile(title: bo7Title, size: 42)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Call of Duty: Black Ops 7 · Kronos Depot Downloader")
+                Text("Black Ops 7 · Kronos Depot Downloader")
                     .font(.system(size: 16, weight: .bold))
-                Text("Downloads the Kronos-compatible BO7 depots (AppID 1938090) and links them automatically to Kronos Launcher.")
+                Text("Siliconium links the downloaded files to Kronos Launcher automatically.")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -147,13 +148,18 @@ struct BO7DownloadSheet: View {
             Text(msg)
                 .font(.system(size: 11.5))
                 .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
             Spacer(minLength: 0)
             Button { state.bo7DownloadError = nil } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+            .accessibilityLabel("Dismiss download error")
+            .help("Dismiss download error")
         }
         .padding(10)
         .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
@@ -165,9 +171,8 @@ struct BO7DownloadSheet: View {
     private var packSelectionSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("SELECT PACK TO DOWNLOAD")
-                    .font(.system(size: 10.5, weight: .semibold)).kerning(0.6)
-                    .foregroundStyle(.secondary)
+                Text("Choose a pack")
+                    .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 if status.installed {
                     Toggle("Re-verify existing files", isOn: $revalidate)
@@ -237,6 +242,7 @@ struct BO7DownloadSheet: View {
                                 Image(systemName: installed ? "checkmark.circle.fill" : (selected ? "largecircle.fill.circle" : "circle"))
                                     .font(.system(size: 11))
                                     .foregroundStyle(installed ? .green : (selected ? Color.accentColor : .secondary))
+                                    .accessibilityHidden(true)
                                 Text(lang.title)
                                     .font(.system(size: 11, weight: selected ? .semibold : .regular))
                                     .lineLimit(1)
@@ -253,6 +259,8 @@ struct BO7DownloadSheet: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityValue(installed ? "Installed" : "")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
                 .padding(.top, 6)
@@ -260,7 +268,7 @@ struct BO7DownloadSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: "globe")
                         .font(.system(size: 11))
-                    Text("Extra Languages (optional · \(BO7Language.all.count) languages)")
+                    Text("Additional languages (\(BO7Language.all.count))")
                         .font(.system(size: 12, weight: .medium))
                     if !status.installedLanguages.isEmpty {
                         Text("\(status.installedLanguages.count) installed")
@@ -288,6 +296,7 @@ struct BO7DownloadSheet: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(installed ? .green : (selected ? accent : .secondary))
                     .frame(width: 24)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1.5) {
                     HStack(spacing: 5) {
                         Text(title)
@@ -306,7 +315,7 @@ struct BO7DownloadSheet: View {
                     Text(subtitle)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 6) {
                         Text(detail)
                             .font(.system(size: 10))
@@ -326,6 +335,7 @@ struct BO7DownloadSheet: View {
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 14))
                         .foregroundStyle(selected ? accent : .secondary.opacity(0.5))
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 8)
@@ -341,6 +351,7 @@ struct BO7DownloadSheet: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: Install Destination
@@ -348,15 +359,18 @@ struct BO7DownloadSheet: View {
     private var destinationSection: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Text("INSTALL FOLDER")
-                    .font(.system(size: 10.5, weight: .semibold)).kerning(0.6)
-                    .foregroundStyle(.secondary)
+                Text("Install folder")
+                    .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Button("Locate existing BO7 folder…") {
-                    state.locateBO7Folder()
+                    let previous = installDir
+                    state.locateBO7Folder { linkedFolder in
+                        if installDir == previous { installDir = linkedFolder }
+                    }
                 }
                 .buttonStyle(.link)
                 .font(.system(size: 11))
+                .disabled(state.progress != nil || state.running != nil)
             }
 
             HStack(spacing: 8) {
@@ -368,8 +382,10 @@ struct BO7DownloadSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 9).padding(.vertical, 6)
                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+                    .help(installDir.isEmpty ? "Choose a destination folder" : installDir)
                 Button("Choose…") { chooseInstallFolder() }
                     .controlSize(.small)
+                    .accessibilityLabel("Choose download folder")
             }
 
             // Quick-select chips for connected external drives / Steam libraries (handy for 100+ GB BO7!)
@@ -407,6 +423,8 @@ struct BO7DownloadSheet: View {
                                 .background(active ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.06), in: Capsule())
                             }
                             .buttonStyle(.plain)
+                            .help(item.path)
+                            .accessibilityAddTraits(active ? .isSelected : [])
                         }
                     }
                 }
@@ -442,24 +460,26 @@ struct BO7DownloadSheet: View {
     private var authSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("STEAM ACCOUNT SIGN-IN")
-                    .font(.system(size: 10.5, weight: .semibold)).kerning(0.6)
-                    .foregroundStyle(.secondary)
+                Text("Sign in to Steam")
+                    .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 if status.hasSavedToken && !status.cachedUser.isEmpty {
                     HStack(spacing: 5) {
                         Image(systemName: "checkmark.shield.fill").foregroundStyle(.green).font(.system(size: 11))
                         Text("Saved login: \(status.cachedUser)")
                             .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         Button("Clear") { state.clearBO7SavedAuth() }
                             .buttonStyle(.link)
                             .font(.system(size: 10.5))
+                            .accessibilityLabel("Clear saved Steam login")
                     }
                 }
             }
 
             Picker("Sign-in method", selection: $authMode) {
-                Text("Steam QR Code (Recommended)").tag("qr")
+                Text("Steam QR Code").tag("qr")
                 Text("Username & Password").tag("credentials")
             }
             .pickerStyle(.segmented)
@@ -467,17 +487,17 @@ struct BO7DownloadSheet: View {
 
             if authMode == "qr" {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Click Start Download to display a Steam QR code right here. Scan it once with the Steam Mobile App on your phone — your password is never entered.")
+                    Text("Start the download, then scan the QR code with the Steam mobile app.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 8) {
-                        Text("Steam username (optional, reuses login across depots):")
+                        Text("Steam username (optional)")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                         TextField("Account name", text: $username)
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 170)
+                            .help("Enter your Steam username to reuse this login across downloads.")
                     }
                 }
             } else {
@@ -493,13 +513,13 @@ struct BO7DownloadSheet: View {
                         )
                         .textFieldStyle(.roundedBorder)
                     }
-                    Toggle("Enter Steam Guard 2FA code manually instead of Mobile App approval", isOn: $useManual2FA)
+                    Toggle("Enter a Steam Guard code instead of approving on my phone", isOn: $useManual2FA)
                         .toggleStyle(.checkbox)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    Text("Your password is sent directly to SteamRE's DepotDownloader and is never saved to disk or written to logs.")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
+                    Text("Siliconium passes your password to DepotDownloader without saving it to disk or logging it.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -514,7 +534,7 @@ struct BO7DownloadSheet: View {
         return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Downloading \(dl.packTitle)")
+                    Text(state.bo7AuthPrompt == nil ? "Downloading \(dl.packTitle)" : "Waiting for Steam sign-in")
                         .font(.system(size: 14, weight: .semibold))
                     Spacer()
                     if dl.depotTotal > 0 {
@@ -529,9 +549,11 @@ struct BO7DownloadSheet: View {
                 if dl.depotTotal > 0 && depotPct > 0 {
                     ProgressView(value: depotPct, total: 100)
                         .progressViewStyle(.linear)
+                        .accessibilityLabel("Current depot")
                 } else {
                     ProgressView()
                         .progressViewStyle(.linear)
+                        .accessibilityLabel("Preparing download")
                 }
                 HStack(spacing: 8) {
                     Text(dl.currentFile)
@@ -539,6 +561,7 @@ struct BO7DownloadSheet: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help(dl.currentFile)
                     Spacer(minLength: 6)
                     if let stats = dl.liveStatsText {
                         Text(stats)
@@ -571,15 +594,13 @@ struct BO7DownloadSheet: View {
             } else {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("DepotDownloader is running natively on Apple Silicon. You can hide this window and watch progress on the Black Ops 7 row.")
+                    Text("You can hide this window. Choose Show Progress next to Black Ops 7 to return.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.top, 4)
             }
-
-            Spacer(minLength: 0)
         }
     }
 
@@ -590,20 +611,18 @@ struct BO7DownloadSheet: View {
             HStack(spacing: 18) {
                 BO7QRCodeView(width: width, height: height, bits: bits)
                     .frame(width: 210, height: 210)
+                    .accessibilityLabel("Steam sign-in QR code")
                     .padding(10)
                     .background(.white, in: RoundedRectangle(cornerRadius: 12))
                     .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("Scan with Steam Mobile App", systemImage: "qrcode.viewfinder")
+                    Label("Scan with Steam", systemImage: "qrcode.viewfinder")
                         .font(.system(size: 14, weight: .bold))
-                    Text("1. Open the Steam app on your phone.\n2. Tap the Shield / QR scanner tab.\n3. Point your camera at this QR code and tap Sign In.")
+                    Text("Open Steam on your phone, tap the shield icon and scan this code. Tap Sign In to start your download.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("Your download starts automatically as soon as you approve.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
                 }
                 Spacer(minLength: 0)
             }
@@ -683,10 +702,10 @@ struct BO7DownloadSheet: View {
                     state.cancelBO7Download()
                 }
                 Spacer()
-                Button("Hide (Keep Downloading)") {
+                Button(state.bo7AuthPrompt == nil ? "Hide and Keep Downloading" : "Hide Sign-In") {
                     dismiss()
                 }
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(.cancelAction)
             } else {
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -734,7 +753,7 @@ struct BO7DownloadSheet: View {
                             revalidate: revalidate
                         )
                     } label: {
-                        Label("Start \(selectedPackTitle)", systemImage: "arrow.down.circle.fill")
+                        Label("Download \(selectedPackTitle)", systemImage: "arrow.down.circle.fill")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!canStartDownload)
@@ -793,13 +812,32 @@ struct BO7GPTK4Card: View {
 
     @AppStorage("bo7GPTK4TrashDMG") private var trashAfterImport: Bool = true
     @State private var isDropTargeted: Bool = false
+    @State private var confirmRemoval = false
 
-    private var installed: Bool { state.bo7Status.gptk4Installed }
+    private var installed: Bool {
+        if isBO7 || isMW4 { return state.bo7Status.gptk4Installed }
+        return state.snapshot.iw8NativeKit || state.snapshot.iw8CrossArchKit
+    }
     private var versionText: String {
         state.bo7Status.gptk4Version.isEmpty ? "D3DMetal 4" : state.bo7Status.gptk4Version
     }
     private var isBO7: Bool { gameLabel == "Black Ops 7" }
-    private var isActiveBackend: Bool { installed }
+    private var isMW4: Bool { gameLabel == "Call of Duty: Modern Warfare 4" }
+    private var isIW8: Bool { !isBO7 && !isMW4 }
+    private var missingCrossArchForMW4: Bool { isMW4 && installed && !state.bo7Status.crossArchInstalled }
+    private var installedDescription: String {
+        if missingCrossArchForMW4 {
+            return "Modern Warfare 4 needs CrossArchitecture. Import the full GPTK 4 disk image on macOS 27 or later."
+        }
+        if isIW8 {
+            return state.snapshot.iw8NativeKit
+                ? "Supports Metal 4 on macOS 27 or later and Metal 3 on earlier versions."
+                : "Only experimental CrossArch is available. Import the full GPTK 4 disk image to use Rosetta 2."
+        }
+        return state.bo7Status.crossArchInstalled
+            ? "Wine 12 ARM64, CrossArchitecture and Metal 4 are available for \(gameLabel)."
+            : "Rosetta 2 is available. To enable CrossArchitecture and Metal 4, import the full GPTK 4 disk image on macOS 27 or later."
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 9 : 12) {
@@ -811,12 +849,17 @@ struct BO7GPTK4Card: View {
                     Text(err)
                         .font(.system(size: 11))
                         .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                     Spacer(minLength: 0)
                     Button { state.bo7GPTK4Error = nil } label: {
                         Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
+                    .accessibilityLabel("Dismiss import error")
+                    .help("Dismiss import error")
                 }
                 .padding(8)
                 .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
@@ -829,7 +872,7 @@ struct BO7GPTK4Card: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Importing Apple Game Porting Toolkit 4…")
                             .font(.system(size: 12, weight: .semibold))
-                        Text("Mounting disk image, verifying D3DMetal 4, and staging into Siliconium.")
+                        Text("Checking D3DMetal 4 and copying the files to Siliconium.")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                     }
@@ -839,23 +882,23 @@ struct BO7GPTK4Card: View {
                 .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
             } else if installed {
                 HStack(spacing: 10) {
-                    Image(systemName: "checkmark.seal.fill")
+                    Image(systemName: missingCrossArchForMW4 ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
                         .font(.system(size: compact ? 18 : 22))
-                        .foregroundStyle(.green)
+                        .foregroundStyle(missingCrossArchForMW4 ? .orange : .green)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text("Apple GPTK 4 Ready")
+                            Text(missingCrossArchForMW4 ? "CrossArchitecture missing" : "GPTK 4 is ready")
                                 .font(.system(size: 12.5, weight: .semibold))
                             Text(versionText)
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.green)
+                                .lineLimit(1)
+                                .help(versionText)
+                                .foregroundStyle(missingCrossArchForMW4 ? .orange : .green)
                                 .padding(.horizontal, 6).padding(.vertical, 1.5)
-                                .background(Color.green.opacity(0.16), in: Capsule())
+                                .background((missingCrossArchForMW4 ? Color.orange : Color.green).opacity(0.16), in: Capsule())
                         }
-                        Text(isBO7
-                             ? "Active for Black Ops 7 via Native Rosetta 2 + Apple GPTK 4 + Bridgeplay 2x Frame Generation. Drop a newer .dmg here anytime to update."
-                             : "Active for \(gameLabel) via Native Rosetta 2 + Apple GPTK 4 (D3DMetal 4). Drop a newer .dmg here anytime to update.")
-                            .font(.system(size: 10.5))
+                        Text(installedDescription)
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -864,12 +907,12 @@ struct BO7GPTK4Card: View {
                 .padding(10)
                 .background(
                     RoundedRectangle(cornerRadius: 9)
-                        .fill(isDropTargeted ? Color.accentColor.opacity(0.18) : Color.green.opacity(0.10))
+                        .fill(isDropTargeted ? Color.accentColor.opacity(0.18) : (missingCrossArchForMW4 ? Color.orange : Color.green).opacity(0.10))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 9)
                         .strokeBorder(
-                            isDropTargeted ? Color.accentColor : Color.green.opacity(0.32),
+                            isDropTargeted ? Color.accentColor : (missingCrossArchForMW4 ? Color.orange : Color.green).opacity(0.32),
                             style: StrokeStyle(lineWidth: isDropTargeted ? 1.8 : 1, dash: isDropTargeted ? [5, 3] : [])
                         )
                 )
@@ -878,25 +921,32 @@ struct BO7GPTK4Card: View {
                     Button {
                         state.promptImportBO7GPTK4(trashAfterImport: trashAfterImport)
                     } label: {
-                        Label("Import Newer .dmg…", systemImage: "arrow.down.doc")
+                        Label("Import .dmg…", systemImage: "arrow.down.doc")
                     }
                     .controlSize(.small)
                     Button {
-                        state.openAppleGPTK4DownloadPage()
+                        state.openAppleGPTK4Page()
                     } label: {
-                        Label("Apple Developer", systemImage: "safari")
+                        Label("Apple’s GPTK page", systemImage: "safari")
                     }
                     .controlSize(.small)
                     Spacer(minLength: 0)
-                    Button("Remove", role: .destructive) {
-                        state.removeBO7GPTK4()
+                    Button("Remove…", role: .destructive) {
+                        confirmRemoval = true
                     }
                     .controlSize(.small)
                     .disabled(state.running != nil)
+                    .accessibilityLabel("Remove shared GPTK 4")
+                    .confirmationDialog("Remove GPTK 4 from Siliconium?", isPresented: $confirmRemoval, titleVisibility: .visible) {
+                        Button("Remove GPTK 4", role: .destructive) { state.removeBO7GPTK4() }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This removes the toolkit for every game in Siliconium. Games that require it will need another import. Your game files will stay in place.")
+                    }
                 }
             } else {
                 VStack(alignment: .leading, spacing: 9) {
-                    Text("For the best \(gameLabel) stability and performance, import Apple's Game Porting Toolkit 4 (D3DMetal 4). Apple's license requires downloading the .dmg from your own Apple Developer account — Siliconium never bundles Apple's binaries.")
+                    Text("Download Game Porting Toolkit 4 from Apple. Sign in if prompted, then import the .dmg here.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -906,10 +956,12 @@ struct BO7GPTK4Card: View {
                         Image(systemName: isDropTargeted ? "arrow.down.circle.fill" : "shippingbox.and.arrow.backward.fill")
                             .font(.system(size: compact ? 20 : 24))
                             .foregroundStyle(isDropTargeted ? Color.accentColor : .orange)
-                        Text(isDropTargeted ? "Drop to import Apple GPTK 4" : "Drop Game_Porting_Toolkit_4.0*.dmg here")
+                        Text(isDropTargeted ? "Drop to import GPTK 4" : "Drop the GPTK 4 disk image here")
                             .font(.system(size: 12, weight: .semibold))
-                        Text("Accepts Apple's outer GPTK 4 .dmg, Evaluation environment 4.0 .dmg, or D3DMetal.framework")
-                            .font(.system(size: 10))
+                        Text(isMW4 ? "Modern Warfare 4 needs the full .dmg with CrossArchitecture and macOS 27 or later."
+                                   : (isIW8 ? "Use the full disk image to include the Wine modules and D3DMetal 4."
+                                            : "For CrossArchitecture, use the full .dmg. You can also import the evaluation environment or D3DMetal.framework."))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
@@ -930,9 +982,9 @@ struct BO7GPTK4Card: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            state.openAppleGPTK4DownloadPage()
+                            state.openAppleGPTK4Page()
                         } label: {
-                            Label("1. Download from Apple Developer", systemImage: "safari.fill")
+                            Label("1. Open Apple’s GPTK page", systemImage: "safari.fill")
                         }
                         .controlSize(compact ? .small : .regular)
 
@@ -951,10 +1003,11 @@ struct BO7GPTK4Card: View {
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+                .disabled(state.bo7GPTK4Importing)
 
-            Text("Siliconium extracts Apple's D3DMetal 4 runtime files locally into Application Support/Siliconium/cache/gptk4 and cleans up mounts automatically. Importing accepts Apple's Game Porting Toolkit evaluation license.")
-                .font(.system(size: 9.5))
-                .foregroundStyle(.tertiary)
+            Text("By importing, you accept Apple’s Game Porting Toolkit evaluation license. Siliconium keeps the toolkit on this Mac.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
@@ -988,37 +1041,49 @@ struct BO7GPTK4Card: View {
     }
 }
 
-/// Dedicated sheet reachable right from the Black Ops 7 row for one-step Apple GPTK 4 setup.
+/// The Steam and Own Files sections share this sheet, but each game needs a different import.
 struct BO7GPTK4SetupSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    var isMW4 = false
 
-    private var bo7Title: SteamTitle {
-        SteamTitle.catalog.first { $0.isBO7Kronos } ?? SteamTitle.catalog.last!
+    private var gameTitle: SteamTitle {
+        if isMW4, let mw4 = OwnGameTitle.catalog.first(where: { $0.id == "mw4" }) {
+            return SteamTitle(id: mw4.id, title: mw4.title, year: mw4.year, badge: mw4.badge, colors: mw4.colors, mods: [])
+        }
+        return SteamTitle.catalog.first { $0.isBO7Kronos } ?? SteamTitle.catalog.last!
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                SteamTile(title: bo7Title, size: 40)
+                SteamTile(title: gameTitle, size: 40)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Apple Game Porting Toolkit 4 (D3DMetal 4)")
+                    Text("Apple Game Porting Toolkit 4")
                         .font(.system(size: 15.5, weight: .bold))
-                    Text("Recommended DirectX 12 renderer for Call of Duty: Black Ops 7 (Native Rosetta 2 + Bridgeplay 2x FG).")
+                    Text(isMW4 ? "Modern Warfare 4 · D3DMetal 4 and CrossArchitecture" : "Black Ops 7 · D3DMetal 4")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
             }
 
-            BO7GPTK4Card(compact: false)
+            let card = BO7GPTK4Card(gameLabel: isMW4 ? gameTitle.title : "Black Ops 7")
+            if state.bo7GPTK4Error != nil {
+                // Import errors can include multiple lines of tool output.
+                ScrollView { card }
+                    .frame(height: 390)
+            } else {
+                card
+            }
 
             Divider()
             HStack {
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                if state.bo7Status.installed && state.bo7Status.gptk4Installed {
+                if !isMW4 && state.bo7Status.installed && state.bo7Status.gptk4Installed {
                     Button {
                         dismiss()
                         state.playBO7Kronos()

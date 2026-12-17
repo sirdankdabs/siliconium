@@ -27,9 +27,21 @@ struct StatusSnapshot: Equatable, Sendable {
     var boiiiInstalled = false
     var hmwInstalled = false
     var iw8HasD3DMetal = false
-    var iw8HasBrynhildr = false
-    var iw8BatName: String? = nil
+    var iw8HasDriver = false
+    var iw8IsVerdansk = false
+    var iw8NativeKit = false
+    var iw8CrossArchKit = false
     var ownFolders: [String: URL] = [:]
+
+    mutating func updateIW8Folder(_ folder: URL) {
+        let installation = IW8Folder(folder)
+        iw8HasDriver = installation.hasDriver
+        iw8IsVerdansk = installation.isVerdansk
+        // Keep an incomplete Verdansk folder selected, but block Play and shortcuts.
+        folderProblems[.iw8mod] = installation.clientProblem
+    }
+
+    var iw8VersionInfo: String { iw8IsVerdansk ? IW8Preferences.verdansk : IW8Preferences.versions }
 
     /// Instant lightweight seed for Frame 1 (no recursive directory scans).
     nonisolated static func computeFast(settings: Settings) -> StatusSnapshot {
@@ -69,17 +81,38 @@ struct StatusSnapshot: Equatable, Sendable {
         if let d = NSDictionary(contentsOf: plist) {
             snap.crossOverVersion = d["CFBundleShortVersionString"] as? String
         }
-        let gptkCandidates = [
-            Paths.home.appendingPathComponent("cache/gptk4/external/libd3dshared.dylib").path,
-            "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk/external/libd3dshared.dylib",
-            FileManager.default.homeDirectoryForCurrentUser.path + "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk/external/libd3dshared.dylib",
+        // Check the same payloads as both IW8 launchers. A framework alone
+        // cannot run DirectX 12, and the BO7 shell status arrives asynchronously.
+        let gptk = Paths.home.appendingPathComponent("cache/gptk4")
+        func has(_ path: String, in root: URL = gptk, directory: Bool = false) -> Bool {
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: root.appendingPathComponent(path).path, isDirectory: &isDir) && isDir.boolValue == directory
+        }
+        let shared = (has("D3DMetal.framework/Versions/A/D3DMetal") || has("D3DMetal.framework/D3DMetal"))
+            && has("external/libd3dshared.dylib")
+        snap.iw8NativeKit = shared && has("wine/x86_64-windows/d3d12.dll")
+            && has("payload/bo7/native-wine/x86_64-unix/ntdll.so", in: Paths.kit)
+        snap.iw8CrossArchKit = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 && shared
+            && has("CrossArchitecture.framework", directory: true)
+            && has("wine/aarch64-unix/libcrossarchitecture.so")
+            && has("wine/aarch64-windows/libcrossarchitecture.dll")
+            && has("wine/aarch64-windows/d3d12.dll")
+            && has("payload/bo7/crossarch-overlay.tar.xz", in: Paths.kit)
+        let crossover = "Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk"
+        let candidates: [String?] = [
+            settings["IW8MOD_GPTK_DIR"], gptk.path, "/" + crossover,
+            fm.homeDirectoryForCurrentUser.appendingPathComponent(crossover).path
         ]
-        snap.iw8HasD3DMetal = gptkCandidates.contains { fm.fileExists(atPath: $0) }
+        snap.iw8HasD3DMetal = candidates.compactMap { $0 }.contains { path in
+            guard !path.isEmpty else { return false }
+            let dir = URL(fileURLWithPath: path)
+            return has("external/libd3dshared.dylib", in: dir) && has("wine/x86_64-windows/d3d12.dll", in: dir)
+        }
         for game in Game.allCases {
             guard let key = game.folderKey, let path = settings[key], !path.isEmpty else { continue }
             let url = URL(fileURLWithPath: path)
             let marker = game == .iw7mod ? "iw7_ship.exe" : game == .horizonmw ? "h1_mp64_ship.exe" : game == .iw8mod ? "ModernWarfare.exe" : "zone"
-            if fm.fileExists(atPath: url.appendingPathComponent(marker).path) {
+            if game == .iw8mod ? IW8Folder.hasFile(in: url, named: [marker]) : fm.fileExists(atPath: url.appendingPathComponent(marker).path) {
                 snap.folders[game] = url
             }
         }
@@ -90,16 +123,7 @@ struct StatusSnapshot: Equatable, Sendable {
             snap.hmwInstalled = fm.fileExists(atPath: f.appendingPathComponent("hmw-mod.exe").path)
         }
         if let f = snap.folders[.iw8mod] {
-            let items = (try? fm.contentsOfDirectory(atPath: f.path)) ?? []
-            snap.iw8HasBrynhildr = items.contains { $0.lowercased() == "brynhildr.sys" }
-            if let bat = items.first(where: { $0.lowercased() == "_startgame.bat" }) ?? items.first(where: { $0.lowercased().hasSuffix(".bat") }) {
-                snap.iw8BatName = bat
-                if !snap.iw8HasBrynhildr,
-                   let txt = try? String(contentsOf: f.appendingPathComponent(bat), encoding: .utf8),
-                   txt.lowercased().contains("brynhildr") {
-                    snap.iw8HasBrynhildr = true
-                }
-            }
+            snap.updateIW8Folder(f)
         }
         for title in OwnGameTitle.catalog {
             let path = [title.folderKey, title.legacyFolderKey]
@@ -149,10 +173,9 @@ final class AppState: ObservableObject {
     @Published var running: Game?             // a game started from here
     @Published var error: String? {
         didSet {
-            // "(see logs/wineboot.log)": the log the error points at, shown under Show log
-            if let e = error, let r = e.range(of: #"logs/[A-Za-z0-9._-]+\.(log|txt)"#, options: .regularExpression) {
-                errorLog = String(e[r])
-            }
+            // Show log dismisses the alert before opening the sheet. Keep its
+            // path on dismissal, but never reuse it for a different error.
+            if let error { errorLog = ProcessOutput.errorLog(in: error) }
         }
     }
     @Published var errorLog: String?          // a file under Paths.home the last error named
@@ -172,6 +195,7 @@ final class AppState: ObservableObject {
     @Published var toast: String?             // brief confirmation banner (copied link, created shortcut)
     /// The Bluetooth/Input Monitoring explanation was shown in this run.
     var didOfferBluetoothAccess = false
+    @Published var inputHelpTitle: String?
     var didRequestBluetoothAccess = false
     var didRelaunchForBluetooth = false
     /// Direct launch via `siliconium://` URL or `--play` CLI arguments.
@@ -215,6 +239,7 @@ final class AppState: ObservableObject {
             prewarmWine(delay: .seconds(1))
         }
         refreshStatusSnapshot()
+        refreshBO7Status()
     }
 
     /// Recomputes filesystem/Plutonium/folder validation off the main thread.
@@ -286,7 +311,8 @@ final class AppState: ObservableObject {
 
     @Published var display: DisplayInfo?
     @Published var showDisplayInfo = false
-    var customHomeDisplayShown = false
+    @Published var showWelcome = false
+    private var openedExternally = false
 
     func refreshDisplay() {
         guard running == nil else { return }
@@ -313,16 +339,15 @@ final class AppState: ObservableObject {
                 let shared = AppState.shared
                 guard shared.running == nil else { return }
                 shared.display = info
-                if Paths.isCustomHome {
-                    if !shared.customHomeDisplayShown {
-                        shared.customHomeDisplayShown = true
-                        shared.showDisplayInfo = true
-                    }
-                } else {
+                if !Paths.isCustomHome {
                     let defaults = UserDefaults.standard
-                    if defaults.string(forKey: "lastDisplaySeen") != info.signature {
+                    let previous = defaults.string(forKey: "lastDisplaySeen")
+                    if previous != info.signature {
                         defaults.set(info.signature, forKey: "lastDisplaySeen")
-                        shared.showDisplayInfo = true
+                        // The welcome sheet already summarizes the initial display.
+                        if previous != nil && !shared.showWelcome && !shared.isDirectLaunchSession {
+                            shared.showDisplayInfo = true
+                        }
                     }
                 }
             }
@@ -362,7 +387,7 @@ final class AppState: ObservableObject {
             return nil
         }
         if game == .iw8mod {
-            guard has("ModernWarfare.exe") else {
+            guard IW8Folder.hasFile(in: url, named: ["ModernWarfare.exe"]) else {
                 return "That is not a Windows Modern Warfare (2019) folder: choose the one with ModernWarfare.exe."
             }
             return nil
@@ -483,7 +508,7 @@ final class AppState: ObservableObject {
         case .cod4x: "Choose the Call of Duty 4 folder (Windows game files, with iw3mp.exe, main/ and zone/). Siliconium installs CoD4X, which then keeps itself up to date. Steam's own download is never changed: CoD4X plays from its own copy of it."
         case .iw7mod: "Choose the Windows folder containing iw7_ship.exe, common.ff and main/. Play starts IW7-Mod through CB Launcher. Steam downloads run from a separate copy."
         case .horizonmw: "Choose your Modern Warfare Remastered Multiplayer folder (Windows game files, with h1_mp64_ship.exe; if Horizon MW is already installed with hmw-mod.exe it launches right away, otherwise open HMW Launcher from this tab to install or verify it)."
-        case .iw8mod: "Choose your Modern Warfare (2019) folder containing ModernWarfare.exe and IW8-Mod (_StartGame.bat / version.dll). Tested with v1.44 and Nebula's IW8-Mod (setup info is on our Discord)."
+        case .iw8mod: "Choose the folder containing ModernWarfare.exe and your IW8-Mod files."
         default: ""
         }
     }
@@ -504,9 +529,25 @@ final class AppState: ObservableObject {
     var bo3Version: String? { bo3Installed ? bo3["installed"] : nil }
     var boiiiInstalled: Bool { snapshot.boiiiInstalled }
     var hmwInstalled: Bool { snapshot.hmwInstalled }
-    var iw8HasD3DMetal: Bool { snapshot.iw8HasD3DMetal }
-    var iw8HasBrynhildr: Bool { snapshot.iw8HasBrynhildr }
-    var iw8BatName: String? { snapshot.iw8BatName }
+    func iw8Runtime(warzone: Bool) -> IW8Runtime {
+        IW8Runtime.resolve(settings.values, warzone: warzone, hasDriver: snapshot.iw8HasDriver,
+                           nativeKit: snapshot.iw8NativeKit, crossArchKit: snapshot.iw8CrossArchKit)
+    }
+
+    func iw8Description(warzone: Bool) -> String {
+        iw8Runtime(warzone: warzone).description(IW8Preferences(settings.values, warzone: warzone),
+                                                macOS: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+                                                warzone: warzone, isVerdansk: snapshot.iw8IsVerdansk)
+    }
+
+    func iw8RuntimeReady(warzone: Bool) -> Bool {
+        switch iw8Runtime(warzone: warzone) {
+        case .needsGPTK4: return false
+        case .crossarch, .fex: return true
+        case .rosetta: return rosettaInstalled
+        case .legacy: return rosettaInstalled && engineInstalled && (snapshot.iw8HasD3DMetal || settings["IW8MOD_D3DMETAL"] == "0")
+        }
+    }
 
     /// Loads installed maps once, offline, so common shaders are
     /// compiled before the first real visit (kit/prepare-shaders.sh).
@@ -664,6 +705,8 @@ final class AppState: ObservableObject {
         var kronosWineInstalled = false
         var gptk4Installed = false
         var gptk4Version = ""
+        var crossArchInstalled = false
+        var activeEngine = "rosetta"
         var graphicsSetting = "auto"
         var defaultDir = ""
 
@@ -900,6 +943,8 @@ final class AppState: ObservableObject {
         st.kronosWineInstalled = kv["kronos_wine"] == "installed"
         st.gptk4Installed = kv["gptk4"] == "installed"
         st.gptk4Version = kv["gptk4_version"] ?? ""
+        st.crossArchInstalled = kv["crossarch"] == "installed"
+        st.activeEngine = kv["engine"] ?? "rosetta"
         st.graphicsSetting = kv["graphics"] ?? "auto"
         st.defaultDir = kv["default_dir"] ?? ""
         return st
@@ -1107,7 +1152,7 @@ final class AppState: ObservableObject {
         refreshBO7Status()
     }
 
-    func locateBO7Folder() {
+    func locateBO7Folder(onLinked: ((String) -> Void)? = nil) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -1120,6 +1165,8 @@ final class AppState: ObservableObject {
             self.settings = Settings.load()
             self.refreshBO7Status()
             if self.error == nil {
+                // The launcher can resolve a selected cod25 subfolder to its parent.
+                if let folder = self.settings["BO7_DIR"], !folder.isEmpty { onLinked?(folder) }
                 self.showToast("Linked Black Ops 7 folder")
             }
         }
@@ -1132,8 +1179,8 @@ final class AppState: ObservableObject {
         }
     }
 
-    func openAppleGPTK4DownloadPage() {
-        if let url = URL(string: "https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit") {
+    func openAppleGPTK4Page() {
+        if let url = URL(string: "https://developer.apple.com/games/game-porting-toolkit/") {
             NSWorkspace.shared.open(url)
         }
     }
@@ -1205,6 +1252,7 @@ final class AppState: ObservableObject {
                 self.bo7GPTK4Importing = false
                 self.settings = newSettings
                 self.bo7Status = newStatus
+                self.refreshStatusSnapshot()
                 for line in finalOutput.split(separator: "\n") {
                     self.logStore.append(String(line))
                 }
@@ -1235,6 +1283,7 @@ final class AppState: ObservableObject {
         runScript("bo7-kronos.sh", ["gptk-remove"], title: nil) { [weak self] in
             guard let self else { return }
             self.settings = Settings.load()
+            self.refreshStatusSnapshot()
             self.refreshBO7Status()
             if self.error == nil {
                 self.showToast("Removed Apple GPTK 4")
@@ -1260,8 +1309,20 @@ final class AppState: ObservableObject {
         }
     }
 
-    func resetBO7Runtime() {
-        guard running == nil, progress == nil else { return }
+    private func confirmRuntimeReset(_ game: String, details: String) -> Bool {
+        guard running == nil, progress == nil else { return false }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Reset the \(game) runtime?"
+        alert.informativeText = details + " Your game files and GPTK 4 import will be kept."
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: "Reset Runtime").hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn && running == nil && progress == nil
+    }
+
+    @discardableResult
+    func resetBO7Runtime() -> Bool {
+        guard confirmRuntimeReset("Black Ops 7", details: "Siliconium will reset the game settings and folder link, and move the Wine prefixes, profiles, cached engines and logs to the Trash.") else { return false }
         runScript("uninstall.sh", ["bo7"], title: "Resetting Black Ops 7 runtime") { [weak self] in
             guard let self else { return }
             self.settings = Settings.load()
@@ -1270,6 +1331,7 @@ final class AppState: ObservableObject {
                 self.showToast("Reset Black Ops 7 Wine prefixes (your game files were kept)")
             }
         }
+        return true
     }
 
     func resetMW19Runtime() {
@@ -1279,9 +1341,23 @@ final class AppState: ObservableObject {
             self.settings = Settings.load()
             self.refreshStatusSnapshot()
             if self.error == nil {
-                self.showToast("Reset Modern Warfare (2019) Wine prefix (your game files were kept)")
+                self.showToast("Reset Modern Warfare (2019) runtimes and settings. Your game folder was kept.")
             }
         }
+    }
+
+    @discardableResult
+    func resetMW4Runtime() -> Bool {
+        guard confirmRuntimeReset("Modern Warfare 4", details: "Siliconium will reset the game settings and move the Wine prefix, profile, cached engine and logs to the Trash.") else { return false }
+        runScript("uninstall.sh", ["mw4"], title: "Resetting Modern Warfare 4 runtime") { [weak self] in
+            guard let self else { return }
+            self.settings = Settings.load()
+            self.refreshStatusSnapshot()
+            if self.error == nil {
+                self.showToast("Reset Modern Warfare 4 Wine prefix (your game files were kept)")
+            }
+        }
+        return true
     }
     var disconnectedSteamLibraries: [SteamStorageLibrary] {
         steamStorage.filter { !$0.connected && !$0.isBuiltIn }
@@ -1693,12 +1769,7 @@ final class AppState: ObservableObject {
         guard let key = game.folderKey, !path.isEmpty else { return }
         let url = URL(fileURLWithPath: path)
         if let problem = gameFolderProblem(game, url) { error = problem; return }
-        settings[key] = url.path
-        settings.save()
-        snapshot.folders[game] = url
-        snapshot.folderProblems[game] = nil
-        refreshStatusSnapshot()
-        refreshToken += 1
+        saveFolder(url, for: game, key: key)
         goTo = game.usesPlutonium ? .plutonium : game
     }
 
@@ -2072,6 +2143,16 @@ final class AppState: ObservableObject {
            (directory ? isDir.boolValue : !isDir.boolValue) {
             return direct
         }
+        if name.contains("/") {
+            let parts = name.split(separator: "/").map(String.init)
+            guard !parts.isEmpty else { return nil }
+            var current = url
+            for part in parts.dropLast() {
+                guard let next = resolveEntryCaseInsensitive(part, in: current, directory: true) else { return nil }
+                current = next
+            }
+            return resolveEntryCaseInsensitive(parts.last!, in: current, directory: directory)
+        }
         let target = name.lowercased()
         guard let entries = try? fm.contentsOfDirectory(atPath: url.path) else { return nil }
         for entry in entries where entry.lowercased() == target {
@@ -2229,7 +2310,14 @@ final class AppState: ObservableObject {
         panel.message = "Choose your \(title.title) Windows folder containing \(title.mode.exe)."
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         panel.directoryURL = ownFolder(for: title) ?? Paths.previewPickerFolder ?? downloads
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runModal() == .OK, var url = panel.url else { return }
+        if title.id == "mw4", url.lastPathComponent.lowercased() == "sp26" {
+            let parent = url.deletingLastPathComponent()
+            if Self.resolveEntryCaseInsensitive("Randgrid.sys", in: parent) != nil,
+               ownFolderProblem(title, parent) == nil {
+                url = parent
+            }
+        }
         if let problem = ownFolderProblem(title, url) {
             error = problem
             return
@@ -2313,6 +2401,16 @@ final class AppState: ObservableObject {
             }
             return
         }
+        if title.id == "mw4" {
+            runScript("launch.sh", ["own", "mw4-sp"], title: "Opening Call of Duty: Modern Warfare 4…", env: env,
+                      gameWindow: .init(executable: "sp26-cod.exe", isMW4CrossArch: true,
+                                        acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+                self?.running = nil
+                Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
+                self?.finishDirectLaunchIfNeeded()
+            }
+            return
+        }
         if title.id == "mw2r" {
             exe = "h2-mod.exe"
         } else {
@@ -2349,7 +2447,7 @@ final class AppState: ObservableObject {
         case .cod4x: engineInstalled && folderUsable(for: .cod4x)
         case .iw7mod: engineInstalled && folderUsable(for: .iw7mod)
         case .horizonmw: engineInstalled && folderUsable(for: .horizonmw)
-        case .iw8mod: (settings["IW8MOD_FEX"] != "0" || engineInstalled) && folderUsable(for: .iw8mod)
+        case .iw8mod: folderUsable(for: .iw8mod) && iw8RuntimeReady(warzone: true)
         case .alterware: false
         case .bo3: bo3Installed
         case .steam: engineInstalled && steamCampaign["steam"] == "installed"
@@ -2379,18 +2477,35 @@ final class AppState: ObservableObject {
         case .cod4x: panel.message = "Choose the Call of Duty 4 folder with iw3mp.exe, main/ and zone/ (Siliconium installs CoD4X)."
         case .iw7mod: panel.message = "Choose the Infinite Warfare folder with iw7_ship.exe, common.ff and main/. Siliconium sends this folder to CB Launcher when you press Play."
         case .horizonmw: panel.message = "Choose your Modern Warfare Remastered Multiplayer folder (with h1_mp64_ship.exe; Steam downloads stay untouched)."
-        case .iw8mod: panel.message = "Choose your Modern Warfare (2019) folder containing ModernWarfare.exe and _StartGame.bat / version.dll."
+        case .iw8mod: panel.message = expectedFolderDetail(game)
         default: panel.message = "Choose the \(game.title) game folder."
         }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runModal() == .OK, let selection = panel.url else { return }
+        let url: URL
+        if game == .iw8mod {
+            guard let root = IW8Folder.selectedRoot(selection) else {
+                error = "Choose a single IW8-Mod game folder containing ModernWarfare.exe."
+                return
+            }
+            url = root
+        } else {
+            url = selection
+        }
         if let problem = gameFolderProblem(game, url) {
             error = problem
             return
         }
+        saveFolder(url, for: game, key: key)
+    }
+
+    private func saveFolder(_ url: URL, for game: Game, key: String) {
         settings[key] = url.path
         settings.save()
+        // A switch from 1.44 to 1.64/1.67 must invalidate FEX immediately,
+        // while the background snapshot is still checking other games.
         snapshot.folders[game] = url
-        snapshot.folderProblems[game] = nil
+        if game == .iw8mod { snapshot.updateIW8Folder(url) }
+        else { snapshot.folderProblems[game] = nil }
         refreshStatusSnapshot()
         refreshToken += 1
     }
@@ -2595,11 +2710,6 @@ final class AppState: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
-    func askMicrophoneOnce() {
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else { return }
-        AVCaptureDevice.requestAccess(for: .audio) { _ in }
-    }
-
     func play(_ game: Game, mode: PlayMode, lan: Bool = false, envOverrides: [String: String] = [:]) {
         guard progress == nil, running == nil else { return }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
@@ -2635,10 +2745,9 @@ final class AppState: ObservableObject {
     nonisolated static var engineRunning: Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-if", #"t4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|iw7-mod\.exe|iw7_ship\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|h2-mod\.exe|mw2cr\.exe|modernwarfare\.exe([[:space:]]|$)|metalsharp-apps/iw8-mod|kronoslauncher\.exe|cod25-cod\.exe|metalsharp-apps/kronos-bo7"#]
+        p.arguments = ["-if", #"t4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|iw7-mod\.exe|iw7_ship\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|h2-mod\.exe|mw2cr\.exe|modernwarfare\.exe([[:space:]]|$)|metalsharp-apps/iw8-mod|kronoslauncher\.exe|cod25-cod\.exe|sp26-cod\.exe|metalsharp-apps/kronos-bo7"#]
         p.standardOutput = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return false }
-        p.waitUntilExit()
+        guard ProcessOutput.runAndWait(p) else { return false }
         return p.terminationStatus == 0
     }
 
@@ -2661,15 +2770,46 @@ final class AppState: ObservableObject {
     nonisolated static let repository = "sirdankdabs/siliconium"
     var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0" }
 
-    func showWhatsNewAfterUpdate() {
-        if Paths.isCustomHome { return }
-        let key = "lastRunVersion", defaults = UserDefaults.standard
-        let last = defaults.string(forKey: key)
-        defaults.set(appVersion, forKey: key)
-        let updated = last.map { Self.isNewer(appVersion, than: $0) }
-            ?? FileManager.default.fileExists(atPath: Paths.settings.path)
-        if updated, let notes = Self.releaseNotes(for: appVersion) { whatsNew = notes }
+    // MARK: First launch and Help
+
+    private var canPresentWelcome: Bool {
+        !isDirectLaunchSession && !showWelcome && running == nil && progress == nil && error == nil
+            && settingsGame == nil && steamSettingsTarget == nil && whatsNew == nil
+            && !showAppUpdateSheet && !showDisplayInfo && mainWindow()?.attachedSheet == nil
     }
+
+    func openWelcomeFromHelp() {
+        guard canPresentWelcome else { return }
+        showMainWindow()
+        showWelcome = true
+    }
+
+    func showStartupSheet() {
+        let key = "lastRunVersion", defaults = UserDefaults.standard
+        // A shortcut or Settings request owns the window. Leave the next
+        // normal launch eligible for its welcome or release notes.
+        guard !isDirectLaunchSession, !openedExternally, defaults.string(forKey: "openSettings") == nil else { return }
+        let hasSettings = FileManager.default.fileExists(atPath: Paths.settings.path)
+        // SIL_HOME previews must neither consume nor inherit the user's first launch.
+        let marker = Paths.home.appendingPathComponent(".welcome-seen")
+        if Paths.isCustomHome {
+            guard !FileManager.default.fileExists(atPath: marker.path) else { return }
+        } else {
+            let last = defaults.string(forKey: key)
+            defaults.set(appVersion, forKey: key)
+            let updated = last.map { Self.isNewer(appVersion, than: $0) } ?? hasSettings
+            if updated, let notes = Self.releaseNotes(for: appVersion) { whatsNew = notes }
+            guard last == nil, defaults.string(forKey: "lastSelectedGame") == nil else { return }
+        }
+        guard !hasSettings, !engineInstalled, canPresentWelcome else { return }
+        showWelcome = true
+        if Paths.isCustomHome {
+            try? FileManager.default.createDirectory(at: Paths.home, withIntermediateDirectories: true)
+            try? Data().write(to: marker, options: .withoutOverwriting)
+        }
+    }
+
+    // MARK: Release notes
 
     nonisolated static func releaseNotes(for version: String) -> String? {
         guard let url = Bundle.main.url(forResource: "CHANGELOG", withExtension: "md"),
@@ -3021,6 +3161,9 @@ final class AppState: ObservableObject {
     }
 
     func enqueueExternalCommand(_ command: LaunchCommand, coldLaunch: Bool) {
+        // Also covers open-tab links and shortcuts that finish before the window appears.
+        openedExternally = true
+        showWelcome = false
         pendingExternalCommand = command
         switch command {
         case .play(let target):
@@ -3251,13 +3394,17 @@ final class AppState: ObservableObject {
 
     private func fetchBattleNetAsync() async {
         let (status, lib) = await Task.detached(priority: .userInitiated) {
+            // Independent reads. Publish the status and library together as before.
+            async let statusRaw = Self.capture("battlenet.sh", ["status"])
+            async let libraryRaw = Self.capture("battlenet.sh", ["library"])
+            let (statusText, libraryText) = await (statusRaw, libraryRaw)
             var st: [String: String] = [:]
-            for line in Self.capture("battlenet.sh", ["status"]).split(separator: "\n") {
+            for line in statusText.split(separator: "\n") {
                 let p = line.split(separator: "=", maxSplits: 1)
                 if p.count == 2 { st[String(p[0])] = String(p[1]) }
             }
             var l: [String: (state: String, folder: String)] = [:]
-            for line in Self.capture("battlenet.sh", ["library"]).split(separator: "\n") {
+            for line in libraryText.split(separator: "\n") {
                 let p = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
                 if p.count >= 3 { l[p[0]] = (p[1], p[2]) }
             }
@@ -3433,6 +3580,10 @@ final class AppState: ObservableObject {
                 }
                 return LaunchTarget(source: .steam, gameId: game, modeId: steamMode, fixOverride: fixOverride, stayOpen: stayOpen)
             }
+            if let own = OwnGameTitle.catalog.first(where: { $0.id == game }) {
+                let ownMode = own.additionalModes.first(where: { $0.id == m })?.id ?? own.mode.id
+                return LaunchTarget(source: .own, gameId: own.id, modeId: ownMode, fixOverride: fixOverride, stayOpen: stayOpen)
+            }
             return nil
         }
     }
@@ -3541,6 +3692,10 @@ final class AppState: ObservableObject {
                 failDirectLaunch("Choose your \(title.title) folder under Offline → Your Own Game Files first.", goTo: .ownFiles)
                 return
             }
+            if title.id == "mw19" && !iw8RuntimeReady(warzone: false) {
+                failDirectLaunch("Check Apple GPTK 4 and the selected engine in Modern Warfare settings.", goTo: .ownFiles)
+                return
+            }
             if let part = title.additionalModes.first(where: { $0.id == target.modeId }) {
                 guard ownHasExecutable(part.exe, in: folder) else {
                     failDirectLaunch("\(part.exe) was not found in your \(title.title) folder.", goTo: .ownFiles)
@@ -3617,7 +3772,11 @@ final class AppState: ObservableObject {
         let existingConsoles = target.plutoniumMode == nil ? [] : GameWindowTarget.visibleConsoleWindows()
         gameWindowTask = Task { [weak self] in
             defer { if !Task.isCancelled { self?.gameWindowTask = nil } }
-            let deadline = ContinuousClock.now + .seconds(180)
+            let started = ContinuousClock.now
+            let deadline = started + .seconds(180)
+            let verdanskRuntime = target.isIW8 && self?.snapshot.iw8IsVerdansk == true
+                ? self?.iw8Runtime(warzone: true) : nil
+            var lastElapsedStep: String?
             while !Task.isCancelled && self != nil {
                 guard process.isRunning || (target.startsOutsideScript && process.terminationStatus == 0) else { return }
                 if let pid = await target.visiblePID(excludingConsoles: existingConsoles), !Task.isCancelled,
@@ -3653,6 +3812,19 @@ final class AppState: ObservableObject {
                     self?.showMainWindow()
                     self?.error = "The game window hasn't opened yet. Check the launcher for prompts."
                     return
+                }
+                // Follow the active launch until its window arrives. Never
+                // replace a setup, repair, or error message with a timer.
+                if let verdanskRuntime, !Task.isCancelled, process.isRunning, let self,
+                   let current = self.progress,
+                   current.hasPrefix("Opening Verdansk (") || current == lastElapsedStep {
+                    let elapsed = Int(started.duration(to: .now).components.seconds)
+                    if let step = verdanskRuntime.verdanskProgress(seconds: elapsed / 5 * 5),
+                       step != lastElapsedStep {
+                        self.progress = step
+                        self.directLaunchHUDModel?.status = step
+                        lastElapsedStep = step
+                    }
                 }
                 try? await Task.sleep(for: .milliseconds(350))
             }

@@ -12,8 +12,11 @@ import tempfile
 import time
 
 
-MONITOR = Path(sys.argv[1]).resolve()
 ROOT = Path(__file__).resolve().parents[1]
+MONITOR = (Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else
+           ROOT / 'dist/Siliconium.app/Contents/Helpers/SiliconiumCrashMonitor')
+if not os.access(MONITOR, os.X_OK):
+    raise SystemExit(f'Cannot run {MONITOR}. Build with ./build-app.sh or pass a monitor executable.')
 CATALOG = (ROOT / 'app/Sources/Siliconium/GameCatalog.swift').read_text()
 IMAGES = ' '.join(re.findall(r'exe: "([a-zA-Z0-9_.-]+)"', CATALOG))
 FAULT = ('wine: Unhandled page fault on write access to 0000000000000000 '

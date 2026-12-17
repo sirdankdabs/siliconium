@@ -22,12 +22,12 @@ struct BattleNetView: View {
                         Button("Install") { state.installEngine() }.disabled(state.progress != nil)
                     }
                     Check(done: installed, title: "Battle.net for Windows",
-                          detail: "Downloads Blizzard's Battle.net installer and installs it in its own Wine prefix, apart from Steam and the other games. Confirm in the installer's window.") {
+                          detail: "Follow the prompts in Blizzard’s installer. Siliconium keeps Battle.net separate from Steam.") {
                         Button("Install Battle.net") { state.setupBattleNet() }
                             .disabled(!state.engineInstalled || state.progress != nil)
                     }
                     Check(done: signedIn, title: "Signed in to Battle.net",
-                          detail: "Sign in with your Battle.net account and tick Keep me logged in, so Siliconium can start Battle.net in the background.") {
+                          detail: "Select “Keep me logged in” when you sign in so Battle.net can open in the background.") {
                         Button("Open Battle.net") { state.openBattleNet() }.disabled(!installed)
                     }
                 }
@@ -39,15 +39,14 @@ struct BattleNetView: View {
                         Label("Open Battle.net", systemImage: "arrow.up.forward.app")
                     }
                     Button {
-                        state.refreshBattleNetDrives()
                         showDrivesSheet = true
                     } label: {
                         Label("External Drives…", systemImage: "externaldrive")
                     }
                     .help("View or add external drives mapped as D:\\, E:\\… for Battle.net installs")
-                    Text("Installs keep going while Battle.net is open in the background.")
-                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
-                        .lineLimit(1)
+                    Text("Keep Battle.net open until your downloads finish.")
+                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -93,7 +92,7 @@ struct BattleNetTitleRow: View {
             SteamTile(title: SteamTitle(id: title.id, title: title.title, year: title.year,
                                         badge: title.badge, colors: title.colors), size: 44)
             details
-            HStack(spacing: 14) { actions }
+            WrappingRow(spacing: 12) { actions }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
@@ -101,19 +100,21 @@ struct BattleNetTitleRow: View {
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(title.title).font(.system(size: 14, weight: .semibold))
-                Text(title.year).font(.system(size: 11).monospacedDigit()).opacity(0.5)
+                    .accessibilityAddTraits(.isHeader)
+                Text(title.year).font(.system(size: 11).monospacedDigit()).opacity(0.6)
+                    .fixedSize()
             }
             HStack(spacing: 5) {
-                Circle().fill(dotColor).frame(width: 6, height: 6)
-                Text(statusText).font(.system(size: 11)).opacity(0.65)
+                Circle().fill(dotColor).frame(width: 6, height: 6).accessibilityHidden(true)
+                Text(statusText).font(.system(size: 11)).opacity(0.75).fixedSize()
                 if gameState == "installed", folder.hasPrefix("/Volumes/") {
                     let vol = String(folder.dropFirst("/Volumes/".count).split(separator: "/").first ?? "")
                     if !vol.isEmpty {
                         HStack(spacing: 3) {
                             Image(systemName: "externaldrive.fill").font(.system(size: 8.5))
-                            Text(vol).font(.system(size: 10, weight: .medium)).lineLimit(1)
+                            Text(vol).font(.system(size: 10, weight: .medium)).lineLimit(1).truncationMode(.middle)
                         }
                         .foregroundStyle(.white.opacity(0.75))
                         .padding(.horizontal, 6).padding(.vertical, 1.5)
@@ -122,12 +123,16 @@ struct BattleNetTitleRow: View {
                     }
                 }
             }
-            Text(title.modes).font(.system(size: 10)).opacity(0.5)
+            Text(title.modes).font(.system(size: 11)).opacity(0.65)
             if gameState == "installed", let known = title.known {
                 Label(known, systemImage: "info.circle")
-                    .font(.system(size: 10))
-                    .opacity(0.6)
+                    .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                    .font(.system(size: 11))
+                    .opacity(0.7)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if title.id == "mw2r", gameState == "installed", !folder.isEmpty {
+                MW2ROfflineCheck(folder: folder, battleNet: true)
             }
         }
         .foregroundStyle(.white)
@@ -140,15 +145,17 @@ struct BattleNetTitleRow: View {
             Button { state.playBattleNet(title) } label: { Label("Play", systemImage: "play.fill") }
                 .buttonStyle(.borderedProminent)
                 .disabled(state.running != nil || state.progress != nil)
-                .help(state.bnetMod(title).map { "Starts \(title.title) with \($0.title), without Battle.net, with Siliconium's settings." }
-                      ?? "Starts \(title.title) through Battle.net, with Siliconium's settings.")
+                .accessibilityLabel("Play \(title.title)")
+                .help(state.bnetMod(title).map { "Play \(title.title) with \($0.title) without opening Battle.net." }
+                      ?? "Play \(title.title) through Battle.net.")
             Button {
                 state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: false, folderPath: folder.isEmpty ? nil : folder)
             } label: {
                 Image(systemName: "slider.horizontal.3")
             }
             .buttonStyle(.bordered)
-            .help("\(title.title) settings (frame-rate cap and patches)")
+            .accessibilityLabel("Settings for \(title.title)")
+            .help("Settings for \(title.title)")
             Menu {
                 Button("Settings…") {
                     state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: false, folderPath: folder.isEmpty ? nil : folder)
@@ -165,14 +172,17 @@ struct BattleNetTitleRow: View {
                 Button("Open Battle.net") { state.openBattleNet() }
             } label: { Image(systemName: "ellipsis.circle") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("More actions for \(title.title)")
+            .help("More actions for \(title.title)")
         case "downloading":
             Button("Open Battle.net") { state.openBattleNet() }
-                .help("Battle.net is installing or updating \(title.title): this opens Battle.net to see its progress.")
+                .help("View the download progress for \(title.title) in Battle.net.")
         default:
-            Button("Install") { state.downloadBattleNetGame(title.id) }
+            Button("Install in Battle.net…") { state.downloadBattleNetGame(title.id) }
                 .buttonStyle(.borderedProminent)
                 .disabled(!ready || state.progress != nil)
-                .help("Opens \(title.title) in Battle.net: press Install there (your Battle.net account must own it).")
+                .accessibilityLabel("Install \(title.title) in Battle.net")
+                .help("Select Install in Battle.net using an account that owns \(title.title).")
         }
     }
 
@@ -196,9 +206,12 @@ struct BattleNetTitleRow: View {
             }
             .fixedSize()
             .disabled(state.running != nil || state.progress != nil)
-            .help("A community fix used when this game starts. None: the game exactly as Siliconium plays it, through Battle.net.")
+            .accessibilityLabel("Community fix for \(title.title)")
+            .accessibilityValue(chosen?.title ?? "None")
+            .help("Choose a community fix or select None to play through Battle.net.")
             Button { showModInfo.toggle() } label: { Image(systemName: "info.circle") }
                 .buttonStyle(.borderless)
+                .accessibilityLabel("About community fixes for \(title.title)")
                 .help("What each fix does")
                 .popover(isPresented: $showModInfo, arrowEdge: .bottom) {
                     SteamModInfo(title: SteamTitle(id: title.id, title: title.title, year: title.year,
@@ -241,7 +254,7 @@ struct BattleNetDrivesSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Battle.net External Drives")
                         .font(.system(size: 18, weight: .bold))
-                    Text("Siliconium automatically maps connected external drives as Windows drive letters so Battle.net can install games onto them.")
+                    Text("Battle.net sees each writable external drive as a Windows drive letter.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -254,16 +267,17 @@ struct BattleNetDrivesSheet: View {
                         Image(systemName: "externaldrive.badge.questionmark")
                             .font(.system(size: 14, weight: .semibold))
                             .frame(width: 20, height: 20, alignment: .center)
-                        Text("No writable external drives detected right now.")
+                        Text("No writable external drives found")
                             .font(.system(size: 13, weight: .semibold))
                     }
-                    Text("Plug in an external SSD formatted as APFS or exFAT (NTFS is read-only on macOS), then press Refresh or click Choose Drive or Folder… below.")
+                    Text("Connect an APFS or exFAT drive and click Refresh, or choose a folder on this Mac.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 28)
                 }
                 .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
             } else {
                 ScrollView {
@@ -277,20 +291,25 @@ struct BattleNetDrivesSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
                                         Text(drive.name).font(.system(size: 13, weight: .semibold))
+                                            .lineLimit(1).truncationMode(.middle)
+                                            .help(drive.name)
                                         Text("\(drive.letter)\\")
                                             .font(.system(size: 10.5, weight: .semibold).monospaced())
+                                            .fixedSize()
                                             .padding(.horizontal, 6).padding(.vertical, 1.5)
                                             .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
                                         if !drive.formattedFS.isEmpty {
                                             Text(drive.formattedFS)
                                                 .font(.system(size: 10, weight: .medium))
                                                 .foregroundStyle(.secondary)
+                                                .fixedSize()
                                         }
                                     }
                                     Text(drive.freeSpaceText.isEmpty ? drive.mountPoint : "\(drive.freeSpaceText) free · \(drive.mountPoint)")
                                         .font(.system(size: 11))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1).truncationMode(.middle)
+                                        .help(drive.mountPoint)
                                 }
                                 Spacer(minLength: 8)
                                 Button {
@@ -300,6 +319,7 @@ struct BattleNetDrivesSheet: View {
                                         .frame(width: 22, height: 22, alignment: .center)
                                 }
                                 .buttonStyle(.borderless)
+                                .accessibilityLabel("Show \(drive.name) in Finder")
                                 .help("Show drive in Finder")
                             }
                             .padding(10)
@@ -311,25 +331,14 @@ struct BattleNetDrivesSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center, spacing: 10) {
-                    Image(systemName: "arrow.down.circle")
-                        .font(.system(size: 13))
-                        .frame(width: 20, height: 20, alignment: .center)
-                    Text("When installing a game in Battle.net, click Change next to Install Location and pick your drive letter (for example, D:\\).")
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                HStack(alignment: .center, spacing: 10) {
-                    Image(systemName: "folder.badge.gearshape")
-                        .font(.system(size: 13))
-                        .frame(width: 20, height: 20, alignment: .center)
-                    Text("Already have Black Ops 4 or MW2 Remastered on that drive? In Battle.net click Locate the game and select its folder on D:\\.")
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                Label("In Battle.net, click **Change** next to Install Location and choose the drive letter for your installation.", systemImage: "arrow.down.circle")
+                Label("Already installed? Click **Locate the game** and choose its folder on that drive.", systemImage: "folder.badge.gearshape")
             }
+            .labelStyle(AlignedNoteStyle())
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(11)
             .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
 
@@ -338,8 +347,7 @@ struct BattleNetDrivesSheet: View {
                 Button {
                     state.refreshBattleNetDrives()
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .frame(width: 14, height: 14, alignment: .center)
+                    Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .help("Rescan connected external drives")
                 Spacer()

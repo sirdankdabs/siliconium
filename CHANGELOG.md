@@ -1,5 +1,64 @@
 # Changelog
 
+## 1.5.6 - Modern Warfare 4, ARM64 and performance improvements
+
+### Modern Warfare 4
+
+Play the **offline campaign** from **Your Own Game Files**. MW4 runs on Wine 12 ARM64 through Apple CrossArchitecture, with MetalFX Temporal upscaling and optional Metal 4 frame generation. Requires macOS 27 or later and a full GPTK 4 import.
+
+Two-stage reflections reduce GPU load. An optional overlay shows the default keys **3, 4 and 5** when dialogue icons appear corrupted in MAYHEM. It requires 16:9 fullscreen and Screen Recording permission. No images or audio are saved.
+
+### Warzone and Modern Warfare (2019)
+
+**IW8-Mod adds Caldera for Warzone 1.64+**, tested on 1.64. **Verdansk 1.44** starts faster with CrossArch and has smoother frame pacing. Each map keeps its own graphics profile and shader cache.
+
+**MW2019 1.67** now supports campaign and local multiplayer with bots on experimental Wine 12 ARM64. New CrossArch profiles can import Rosetta settings, controls and progress. Rosetta 2 remains the default for MW2019 and Warzone with GPTK 4.
+
+Reduced Rosetta stalls, cutscene artifacts and unwanted graphics resets. Added controls for Metal 3, Metal 4, MetalFX and frame buffering.
+
+### Performance on M1 Pro
+
+| Scene | Runtime | Earlier FPS | Current average FPS |
+|:---|:---|---:|---:|
+| Verdansk 1.44, Karst Bridge | CrossArch | 30 | **87.6** |
+| Caldera 1.64, Industrial Docks | Rosetta 2 | - | **58.8** |
+| MW2019, Hackney Yard with three bots | Rosetta 2 | 23.3 | **72.0** |
+| MW2019, Fog of War | Rosetta 2 | 19.4 | **68.6** |
+
+Current averages cover about two minutes per scene at 1080p output on a 16 GB M1 Pro. The earlier 30 FPS in Verdansk is a player estimate. Caldera had no previous test. The early MW2019 samples lasted 8–16 seconds on different routes, so comparisons are approximate.
+
+In a separate Hackney Yard test on CrossArch, switching from three buffers to two cut the number of frames over 100 ms during camera turns **from 22 to 6**.
+
+### Black Ops 7
+
+Fixed a Kronos issue that prevented Mac and Windows players from joining the same squad. Fixed a freeze when switching apps on CrossArch.
+
+On compatible Macs, **Automatic** selects Wine 12 ARM64 and Metal 4, with Rosetta 2 as a fallback. Player settings carry over. Improved shader caching, audio defaults and input latency. MetalFX frame generation adapts to your GPU.
+
+### A new look for Siliconium
+
+The new icon supports Light, Dark, Clear and Tinted appearances. The redesigned sidebar groups Plutonium with Steam and Battle.net under **Libraries**. Press **⌘F** in Steam Library or Your Own Game Files to search by title, abbreviation or year.
+
+The optional welcome guide lets you choose a library, check your display and set up voice chat or Bluetooth controllers. Reopen it from **Help → Welcome to Siliconium…**.
+
+### Controllers and launchers
+
+Improved USB and Bluetooth detection and button mapping in MW4, BO7, MW2019 and Warzone for DualShock 4, DualSense, DualSense Edge, Xbox, Switch Pro, Joy-Con and 8BitDo controllers.
+
+**Plutonium** downloads its installer while Wine sets up, shows progress in MB and MB/s and waits for the launcher to open before prompting for sign-in. **Battle.net** refreshes its library and status in parallel and offers clearer guidance for external drives.
+
+**MW2 Campaign Remastered** adds **Check offline files** in Battle.net and Your Own Game Files. Fixed a folder link that could hide missions from H2-Mod. First-time setup still requires an internet connection.
+
+### Settings and stability
+
+Graphics presets adapt to your Mac. Added per-game **Restore Defaults**, clearer accessibility labels and better layouts for small windows. CoD 1 and United Offensive now validate custom resolutions before saving.
+
+Improved HiDPI and refresh rate restoration, runtime resets and crash reports. Fixed the link to [Apple’s GPTK 4 page](https://developer.apple.com/games/game-porting-toolkit/).
+
+### Known issues
+
+Occasional stutters and startup failures remain. Caldera 1.64 can lose the 3D scene while the HUD stays visible. IW8-Mod detects 1.67, but Warzone gameplay on that build remains unverified.
+
 ## 1.5.5 - T7 Patch, game fixes and faster library scans
 
 **Black Ops III on Steam**

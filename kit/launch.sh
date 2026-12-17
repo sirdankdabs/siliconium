@@ -174,9 +174,11 @@ log_cap() {
 # Cap any oversized logs (> 2 MB) during idle prewarm/stop so logs/ never bloats.
 log_cap_sweep() {
   local f
-  for f in "$home/logs"/*.log; do
-    [ -f "$f" ] && log_cap "$f"
-  done
+  # One scan instead of one stat process per log before Wine can start.
+  # log_cap still checks the size again just before trimming a candidate.
+  while IFS= read -r -d '' f; do
+    log_cap "$f"
+  done < <(find -H "$home/logs" -maxdepth 1 -type f -name '*.log' ! -name '.*' -size +2097152c -print0 2>/dev/null)
 }
 # Match a running Wine executable while ignoring Siliconium's own helpers
 # (iw6-focus receives the target exe name as its final argument).
@@ -215,7 +217,7 @@ focus_helper() {
 reap_orphan_winedevices() {   # <prefix>
   local pfx=${1:-$WINEPREFIX} pid cwd
   [ -n "$pfx" ] || return 0
-  for pid in $(pgrep -if 'winedevice\.exe|plugplay\.exe' 2>/dev/null || true); do
+  for pid in $(pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe' 2>/dev/null || true); do
     cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
     case "$cwd/" in "$pfx/"*) kill -KILL "$pid" 2>/dev/null || true ;; esac
   done
@@ -242,18 +244,44 @@ game=${1:-}; mode=${2:-}
   pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
   pkill -TERM -f 'KronosLauncher\.exe' 2>/dev/null || true
   pkill -TERM -f 'cod25-cod\.exe' 2>/dev/null || true
+  pkill -TERM -if '(^|[[:space:]"])C:\\mw4\\(sp26\\)?sp26-cod\.exe([[:space:]"]|$)' 2>/dev/null || true
   pkill -TERM -if 'C:\\mw2019\\ModernWarfare\.exe' 2>/dev/null || true
   pkill -TERM -if 'C:\\iw8mod\\ModernWarfare\.exe' 2>/dev/null || true
   pkill -TERM -f 'iw8-fex-engine/MetalSharp-Wine\.app' 2>/dev/null || true
-  for pfx in "$home/prefix-bo2c" "$home/prefix-steam" "$home/prefix-battlenet" "$home/prefix-iw6" "$home/prefix-iw8" "$home/prefix-bo7-native" "$home/prefix-mw19-native"; do
+  for pfx in "$home/prefix-bo2c" "$home/prefix-steam" "$home/prefix-battlenet" "$home/prefix-iw6" "$home/prefix-bo7-native" "$home/prefix-bo7-crossarch" "$home/prefix-mw19-native" "$home/prefix-mw4-crossarch"; do
     WINEPREFIX="$pfx" "$WINESERVER" -k 2>/dev/null
     reap_orphan_winedevices "$pfx"
   done
+  # Both IW8-Mod versions share Wine, but keep separate prefix servers.
+  # The FEX prefixes use the shared MetalSharp host stopped above.
+  for pfx in "$home/prefix-iw8" "$home/prefix-iw8-144"; do
+    [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
+    WINEPREFIX="$pfx" "$WINESERVER" -k 2>/dev/null || true
+    reap_orphan_winedevices "$pfx"
+  done
+  [ -d "$home/prefix-bo7-crossarch" ] && [ -x "$home/cache/bo7-crossarch-engine/bin/wineserver" ] &&
+    WINEPREFIX="$home/prefix-bo7-crossarch" "$home/cache/bo7-crossarch-engine/bin/wineserver" -k 2>/dev/null || true
+  [ -d "$home/prefix-mw4-crossarch" ] && [ -x "$home/cache/mw4-crossarch-engine/bin/wineserver" ] &&
+    WINEPREFIX="$home/prefix-mw4-crossarch" "$home/cache/mw4-crossarch-engine/bin/wineserver" -k 2>/dev/null || true
+  # Use the matching Wine 12 ARM64 server for each IW8 CrossArch prefix.
+  for pfx in "$home/prefix-mw19-crossarch" "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144"; do
+    [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
+    ca_name=${pfx##*/prefix-}
+    ca_engine="$home/cache/${ca_name%-144}-engine"
+    if [ ! -L "$home/cache" ] && [ ! -L "$ca_engine" ] && [ ! -L "$ca_engine/bin" ] &&
+       [ ! -L "$ca_engine/bin/wineserver" ] && [ -x "$ca_engine/bin/wineserver" ]; then
+      WINEPREFIX="$pfx" "$ca_engine/bin/wineserver" -k 2>/dev/null || true
+    fi
+    reap_orphan_winedevices "$pfx"
+  done
+  [ -x /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl ] &&
+    /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode set auto >/dev/null 2>&1 || true
   log_cap_sweep
   pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
   for _i in $(seq 1 25); do pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break; sleep 0.15; done
+  restore_display
   "$kit/tools/displaymode" restore-gamma 2>/dev/null || true
-  restore_display; exit 0; }
+  exit 0; }
 if [ "$game" = prewarm ]; then
   log_cap_sweep
   if [ "$mode" = steam ]; then
@@ -291,15 +319,17 @@ wait_wine_exit() {   # wait_wine_exit <eregex> [wait_for_spawn:0|1]
 # FEX + Mullion lane (or legacy CrossOver D3DMetal fallback when IW8MOD_FEX=0).
 if [ "$game" = iw8mod ] && { [ "$mode" = warzone ] || [ "$mode" = play ]; }; then
   . "$kit/tools/iw8mod.sh"
+  sil_iw8_use "${IW8MOD_DIR:-}" || die "$iw8_error"
   if sil_iw8_use_gptk4; then
-    sil_iw8_use "${IW8MOD_DIR:-}" || die "$iw8_error"
     sil_iw8_gptk4_play
     exit $?
   elif sil_iw8_use_fex; then
-    sil_iw8_use "${IW8MOD_DIR:-}" || die "$iw8_error"
     sil_iw8_fex_play
     exit $?
   fi
+  # Legacy Wine needs the selected native prefix before the shared wineboot.
+  [ ! -L "$iw8_gptk4_prefix" ] || die "Cannot launch IW8-Mod through a linked Wine prefix."
+  export WINEPREFIX="$iw8_gptk4_prefix"
 fi
 # Call of Duty: Black Ops 7 via Kronos Launcher (isolated Kronos Wine 11.21 + FEX + Mullion/VKD3D)
 if [ "$game" = bo7 ] || [ "$game:$mode" = steam:bo7-kronos ]; then
@@ -308,6 +338,10 @@ fi
 # Call of Duty: Modern Warfare (2019) under Your Own Game Files (isolated Native Rosetta 2 + Wine 11.0 + Apple GPTK 4)
 if [ "$game" = mw19 ] || [ "$game:$mode" = own:mw19-play ] || [ "$game:$mode" = own:mw19-sp ]; then
   exec /bin/bash "$kit/mw19.sh" launch
+fi
+# Call of Duty: Modern Warfare 4 (2026) under Your Own Game Files (isolated Native ARM64 CrossArchitecture + Wine 12 + Apple GPTK 4 Metal 4)
+if [ "$game" = mw4 ] || [ "$game:$mode" = own:mw4-sp ] || [ "$game:$mode" = own:mw4-play ]; then
+  exec /bin/bash "$kit/mw4.sh" launch
 fi
 [ -x "$wine" ] || die "the engine is not installed"
 # CoD4X, IW7-Mod or Your Own Game Files without the Steam Library set up yet:
@@ -627,8 +661,6 @@ case "$game:$mode" in
   # launched using the folder's _StartGame.bat arguments with D3DMetal DX12,
   # Rosetta 2 HINT_NOP VEH fix and battlenet/ntdll.so privileged-instruction fix.
   iw8mod:warzone|iw8mod:play)
-    . "$kit/tools/iw8mod.sh"
-    sil_iw8_use "${IW8MOD_DIR:-}" || die "$iw8_error"
     dir=$iw8_dir t=iw8 ;;
   # Offline -> "Your Own Game Files" (disc / retail / offline Windows folders
   # chosen by the player, started directly without Steam with the same

@@ -27,7 +27,6 @@ wine="$engine/lib/wine/x86_64-unix/wine"
 plutonium="$WINEPREFIX/drive_c/users/crossover/AppData/Local/Plutonium"
 cfg="$plutonium/config.json"
 . "$kit/tools/winpath.sh"
-. "$kit/tools/dl-progress.sh"
 step() { printf '==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [ -x "$wine" ] || die "install the engine first"
@@ -39,7 +38,7 @@ plutonium_binaries_installed() {
 }
 
 plutonium_ready() {
-  plutonium_binaries_installed &&
+  plutonium_binaries_installed && [ -s "$cfg" ] &&
     /usr/bin/python3 -I "$kit/tools/plutonium-config.py" signed-in "$cfg"
 }
 
@@ -58,12 +57,38 @@ init_prefix() {
 # Plutonium's official installer (the "Download" button on plutonium.pw)
 plutonium_url=https://cdn.plutonium.pw/updater/plutonium.exe
 
-# fetch_plutonium <file>: download the official installer; checks it is a
-# Windows program of a sane size before it is used
-fetch_plutonium() {
-  local out=$1 tmp size
+# EXIT also runs when init_prefix aborts. Bash 3.2 unwinds function locals
+# before running it, so keep the two resources it owns at script scope.
+plutonium_download_pid=
+plutonium_stage=
+cleanup_plutonium_download() {
+  if [ -n "$plutonium_download_pid" ]; then
+    # curl can finish long before a failed wineboot. Only signal our live job.
+    if [ "$(jobs -pr)" = "$plutonium_download_pid" ]; then
+      kill "$plutonium_download_pid" 2>/dev/null || true
+    fi
+    wait "$plutonium_download_pid" 2>/dev/null || true
+  fi
+  [ -z "$plutonium_stage" ] || rm -rf "$plutonium_stage"
+}
+
+# Only curl runs in the background. Wine must finish before we can use
+# either the downloaded installer or the offline copy from the game folder.
+prepare_plutonium() {
+  local out=$1 tmp size status=0 cancelled=0
   tmp="$out.part"
-  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --speed-limit 1 --speed-time 30 -o "$tmp" "$plutonium_url" || { rm -f "$tmp"; return 1; }
+  # Defer cancellation until we have the child's PID.
+  trap 'cancelled=1' HUP INT TERM
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --speed-limit 1 --speed-time 30 -o "$tmp" "$plutonium_url" &
+  plutonium_download_pid=$!
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  [ "$cancelled" = 0 ] || exit 130
+  init_prefix
+  wait "$plutonium_download_pid" || status=$?
+  plutonium_download_pid=
+  if [ "$status" != 0 ]; then rm -f "$tmp"; return 1; fi
   size=$(stat -f %z "$tmp" 2>/dev/null || echo 0)
   if [ "$size" -lt 1000000 ] || [ "$size" -gt 64000000 ] || [ "$(head -c 2 "$tmp")" != MZ ]; then
     rm -f "$tmp"; return 1
@@ -71,12 +96,16 @@ fetch_plutonium() {
   mv -f "$tmp" "$out"
 }
 
+plutonium_launcher_renderer() {
+  # The updater opens the launcher itself on first install. Give its window
+  # the same renderer as sign-in and launch.sh, without changing any game.
+  "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-launcher-win32.exe\Direct3D' /v renderer /d gl /f > /dev/null 2>&1 || true
+}
+
 signin_plutonium() {
   init_prefix
   plutonium_binaries_installed || die "Plutonium is not installed yet"
-  # Keep the launcher on OpenGL (launch.sh sets this too) and reuse the existing
-  # installed Plutonium binaries without re-downloading plutonium.exe.
-  "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-launcher-win32.exe\Direct3D' /v renderer /d gl /f > /dev/null 2>&1 || true
+  plutonium_launcher_renderer
   step "Plutonium is already installed — opening it to sign in (Siliconium closes it automatically when you are in)"
   (cd "$plutonium/bin" && exec "$wine" "$plutonium/bin/plutonium-launcher-win32.exe") > "$home/logs/plutonium-signin.log" 2>&1 &
   local launcher=$! token= quiet= i
@@ -104,7 +133,9 @@ signin_plutonium() {
 
 install_plutonium() {
   local game=${1:-}
-  init_prefix
+  # Repair an existing prefix before deciding whether to download anything.
+  # A fresh prefix can be created while the independent download is running.
+  if [ -e "$WINEPREFIX" ] || [ -L "$WINEPREFIX" ]; then init_prefix; fi
   # If Plutonium's binaries are already installed in the prefix (e.g. the user
   # logged out of Plutonium and restarted), never wipe or re-download plutonium.exe:
   # open the installed launcher directly so they can sign back in.
@@ -118,28 +149,36 @@ install_plutonium() {
   # dot): it crashed with DirectoryNotFoundException before its window opened.
   # It is an updater that writes plutonium.new.exe next to itself; keep that
   # out of the game folder too.
-  local stage="$home/cache/plutonium-installer"
-  rm -rf "$stage"; mkdir -p "$stage" || die "could not prepare Plutonium's installer"
+  mkdir -p "$home/cache" || die "could not prepare Plutonium's installer"
+  plutonium_stage=$(mktemp -d "$home/cache/plutonium-installer.XXXXXX") ||
+    die "could not prepare Plutonium's installer"
+  trap cleanup_plutonium_download EXIT
   # The latest installer from plutonium.pw, as for boiii.exe; a plutonium.exe
   # in the game folder is only used when plutonium.pw cannot be reached.
   step "Downloading Plutonium's installer from plutonium.pw"
-  if ! fetch_plutonium "$stage/plutonium.exe"; then
+  if ! prepare_plutonium "$plutonium_stage/plutonium.exe"; then
     if [ -n "$game" ] && [ -f "$game/plutonium.exe" ]; then
       step "plutonium.pw could not be reached: using the plutonium.exe in the game folder"
-      cp "$game/plutonium.exe" "$stage/plutonium.exe" || die "could not copy plutonium.exe from $game"
+      cp "$game/plutonium.exe" "$plutonium_stage/plutonium.exe" || die "could not copy plutonium.exe from $game"
     else
       die "could not download Plutonium from plutonium.pw: check your internet connection and press Install again"
     fi
   fi
-  step "Downloading Plutonium files…"
-  (cd "$stage" && exec "$wine" plutonium.exe) > "$home/logs/plutonium-install.log" 2>&1 &
-  local installer=$! token= quiet= i p_t0= p_kb0=0 p_last_kb=0 p_kb p_now p_dt p_dkb p_mb p_spd p_rem p_eta p_extra p_ready_shown=0
+  step "Starting the Plutonium updater…"
+  plutonium_launcher_renderer
+  trap - EXIT HUP INT TERM
+  (cd "$plutonium_stage" && exec "$wine" plutonium.exe) > "$home/logs/plutonium-install.log" 2>&1 &
+  local installer=$! token= quiet= i p_t0= p_kb0=0 p_last_kb=0 p_kb p_now p_dt p_dkb p_mb p_extra p_ready_shown=0
   for i in $(seq 1 300); do
     if plutonium_ready; then token=1; break; fi
-    # Stream live download progress & ETA while plutonium.exe fetches client files (~150 MB)
-    if [ $((i % 2)) = 0 ] && [ -d "$plutonium" ]; then
+    # The updater writes the launcher before the rest of the files and
+    # exposes no reliable total. Report disk growth until it opens the client.
+    if [ "$p_ready_shown" = 0 ] && [ $((i % 2)) = 0 ] && [ -d "$plutonium" ]; then
       p_kb=$(du -sk "$plutonium" 2>/dev/null | awk '{print $1}'); p_kb=${p_kb:-0}
-      if [ "$p_kb" -gt "$p_last_kb" ]; then
+      if plutonium_binaries_installed && pgrep -if 'plutonium-launcher-win32\.exe' >/dev/null 2>&1; then
+        step "Sign in to Plutonium to finish setup."
+        p_ready_shown=1
+      elif [ "$p_kb" -gt "$p_last_kb" ]; then
         p_now=$(date +%s)
         [ -z "$p_t0" ] && { p_t0=$p_now; p_kb0=$p_kb; }
         p_mb=$((p_kb / 1024))
@@ -147,25 +186,17 @@ install_plutonium() {
         p_dkb=$((p_kb - p_kb0))
         p_extra=""
         if [ "$p_dt" -ge 2 ] && [ "$p_dkb" -gt 256 ]; then
-          p_spd=$(awk -v d="$p_dkb" -v t="$p_dt" 'BEGIN { printf "%.1f MB/s", (d / 1024.0) / t }')
-          if [ "$p_kb" -lt 153600 ]; then
-            p_rem=$(( (153600 - p_kb) * p_dt / p_dkb ))
-            p_extra=" ($p_spd · $(sil_fmt_eta "$p_rem"))"
-          else
-            p_extra=" ($p_spd)"
-          fi
+          p_extra=$(awk -v d="$p_dkb" -v t="$p_dt" 'BEGIN { printf " (%.1f MB/s)", (d / 1024.0) / t }')
         fi
-        step "Downloading Plutonium: ${p_mb} MB${p_extra} — sign in when its window opens"
+        step "Installing Plutonium · ${p_mb} MB${p_extra}"
         p_last_kb=$p_kb
-      elif [ "$p_ready_shown" = 0 ] && [ -f "$plutonium/bin/plutonium-launcher-win32.exe" ]; then
-        step "Plutonium is ready. Sign in to finish setup."
-        p_ready_shown=1
       fi
     fi
     # plutonium.exe is an updater: it downloads plutonium.new.exe and exits
     # before the new installer opens the launcher. Do not mistake that exit
     # for a failed install (which used to kill wineserver too early).
-    if pgrep -f 'plutonium(\.new)?\.exe|plutonium-(launcher|bootstrapper)-win32\.exe' >/dev/null 2>&1; then
+    if kill -0 "$installer" 2>/dev/null ||
+       pgrep -f 'plutonium(\.new)?\.exe|plutonium-(launcher|bootstrapper)-win32\.exe' >/dev/null 2>&1; then
       quiet=0
     else
       quiet=$((quiet + 1))
@@ -180,6 +211,7 @@ install_plutonium() {
   "$WINESERVER" -k 2>/dev/null
   "$WINESERVER" -w 2>/dev/null
   wait "$installer" 2>/dev/null || true
+  cleanup_plutonium_download
   [ -f "$plutonium/bin/plutonium-launcher-win32.exe" ] ||
     die "Plutonium did not finish installing (see logs/plutonium-install.log)"
   plutonium_ready ||

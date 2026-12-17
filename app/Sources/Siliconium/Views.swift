@@ -41,6 +41,9 @@ struct SiliconiumApp: App {
                 Button("Check for Updates…") { AppState.shared.checkForAppUpdate(manual: true) }
                 Button("Show Logs") { Paths.showLogs() }
             }
+            CommandGroup(replacing: .help) {
+                Button("Welcome to Siliconium…") { AppState.shared.openWelcomeFromHelp() }
+            }
             CommandGroup(before: .toolbar) {
                 Toggle("Show Black Ops III for Mac (Steam)", isOn: $showBO3ForMac)
                 Divider()
@@ -59,7 +62,7 @@ struct RootView: View {
     }
 
     private var appUpdatePresented: Binding<Bool> {
-        Binding(get: { !state.isDirectLaunchSession && state.showAppUpdateSheet && state.availableAppUpdate != nil },
+        Binding(get: { !state.isDirectLaunchSession && !state.showWelcome && state.showAppUpdateSheet && state.availableAppUpdate != nil },
                 set: { if !$0 { state.showAppUpdateSheet = false } })
     }
 
@@ -76,6 +79,12 @@ struct RootView: View {
             // chrome: in Light Mode the sidebar's vibrancy material turned
             // white under the white labels. Set the window itself dark too.
             .background(DarkWindowAppearance())
+            .sheet(isPresented: $state.showWelcome) {
+                WelcomeView(display: state.display) { selection in
+                    state.showWelcome = false
+                    if let selection { state.goTo = selection }
+                }
+            }
             .sheet(isPresented: whatsNewPresented) {
                 WhatsNewView(version: state.appVersion, notes: state.whatsNew ?? "") { state.whatsNew = nil }
             }
@@ -87,8 +96,7 @@ struct RootView: View {
                                    onInstall: { state.installAvailableAppUpdate() })
                 }
             }
-            // The display's settings changed (or are new): what the games get
-            // on it, shown once; the sidebar's Display line shows it again.
+            // A display change or a click on the sidebar's Display line.
             .sheet(isPresented: displayInfoPresented) {
                 if let info = state.display { DisplayInfoView(info: info) { state.showDisplayInfo = false } }
             }
@@ -110,7 +118,6 @@ struct RootView: View {
                 state.openMainWindowAction = { openWindow(id: "main") }
                 if state.isDirectLaunchSession {
                     state.hideMainWindowForDirectLaunch()
-                    state.askMicrophoneOnce()
                 } else {
                     // Brief grace window so a cold siliconium:// AppleEvent arriving right after
                     // launch never collides with startup sheets or kit updates.
@@ -120,14 +127,13 @@ struct RootView: View {
                             return
                         }
                         state.userSawMainWindow = true
-                        state.showWhatsNewAfterUpdate()
+                        state.showStartupSheet()
                         state.checkUpdates()
                         state.refreshInstalledFiles()
                         state.tidyCopies()
                         state.checkForAppUpdate(manual: false)
-                        state.checkBluetoothController()
+                        state.refreshInputHelp()
                         state.confirmBluetoothPermissionAfterRelaunch()
-                        state.askMicrophoneOnce()
                     }
                 }
                 // The window is created around the first layout pass: set its
@@ -140,17 +146,15 @@ struct RootView: View {
                     }
                 }
             }
-            // A controller connected while the app is open: check again (the
-            // prompt is shown once per run) without polling the HID stack.
+            .onChange(of: state.showWelcome) {
+                if !state.showWelcome { state.refreshInputHelp() }
+            }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                state.checkBluetoothController()
+                state.refreshInputHelp()
                 state.refreshStatusSnapshot()
             }
             .onReceive(Timer.publish(every: 8, on: .main, in: .common).autoconnect()) { _ in
-                // Not while a game is playing: nothing to ask then, and the
-                // HID enumeration would only compete with the game.
-                guard state.running == nil, !state.bo2SessionActive else { return }
-                state.checkBluetoothController()
+                state.refreshInputHelp()
             }
     }
 }
@@ -177,6 +181,23 @@ private struct DarkWindowAppearance: NSViewRepresentable {
     }
 }
 
+/// Symbols have different intrinsic widths. Keep the symbol centred in its
+/// column and align it with the first line, even when the text wraps.
+struct AlignedNoteStyle: LabelStyle {
+    var iconWidth: CGFloat = 20
+    var spacing: CGFloat = 8
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: spacing) {
+            configuration.icon
+                .frame(width: iconWidth)
+                .accessibilityHidden(true)
+            configuration.title
+                .multilineTextAlignment(.leading)
+        }
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var state: AppState
     // `-openSettings bo1` on the command line opens that game's settings;
@@ -185,30 +206,51 @@ struct ContentView: View {
         ? UserDefaults.standard.string(forKey: "openSettings")
         : (UserDefaults.standard.string(forKey: "openSettings") ?? UserDefaults.standard.string(forKey: "lastSelectedGame")))
         .flatMap(Game.sidebarTarget(for:))
-        .flatMap { game in GameTab.allCases.contains { $0.games.contains(game) } ? game : nil } ?? .plutonium
+        .flatMap { game in
+            GameTab.allCases.contains { $0.sidebarGames(showBO3ForMac: true).contains(game) } ? game : nil
+        } ?? .plutonium
     @State private var showLog = false
+    @State private var librarySearch = ""
     @AppStorage("showBO3ForMac") private var showBO3ForMac = false
+
+    private var settingsPresented: Bool {
+        state.settingsGame != nil || state.steamSettingsTarget != nil
+    }
+
+    private func dismissSettings() {
+        state.settingsGame = nil
+        state.steamSettingsTarget = nil
+    }
 
     var body: some View {
         NavigationSplitView {
-            // every game at once, grouped by what runs it
-            List(selection: $selection) {
-                ForEach(GameTab.allCases) { section in
-                    Section {
-                        ForEach(section.games.filter { $0 != .bo3 || showBO3ForMac }) { game in
-                            GameRow(game: game).tag(game)
+            // Keep the scrollable list in its own bounds. On macOS 27 an inset
+            // footer can otherwise draw over the last rows in a short window.
+            VStack(spacing: 0) {
+                BrandHeader()
+                ScrollViewReader { reader in
+                    List(selection: $selection) {
+                        ForEach(GameTab.allCases) { section in
+                            Section {
+                                ForEach(section.sidebarGames(showBO3ForMac: showBO3ForMac)) { game in
+                                    GameRow(game: game).tag(game).id(game)
+                                }
+                            } header: {
+                                Text(section.title)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.7))
+                            }
+                            .collapsible(false)
                         }
-                    } header: {
-                        Text(section.title.uppercased())
-                            .font(.system(size: 10, weight: .semibold)).kerning(0.8)
-                            .foregroundStyle(.white.opacity(0.45))
                     }
-                    .collapsible(false)
+                    .listStyle(.sidebar)
+                    .clipped()
+                    .onAppear { reader.scrollTo(selection) }
+                    .onChange(of: selection) { reader.scrollTo(selection) }
                 }
+                EngineFooter(showLog: $showLog)
             }
-            .listStyle(.sidebar)
             .environment(\.colorScheme, .dark)
-            .safeAreaInset(edge: .top) { BrandHeader() }
             .onChange(of: showBO3ForMac) {
                 if !showBO3ForMac && selection == .bo3 { selection = .boiii }
             }
@@ -224,42 +266,43 @@ struct ContentView: View {
                 state.goTo = nil
             }
             .navigationSplitViewColumnWidth(min: 240, ideal: 250, max: 320)
-            .safeAreaInset(edge: .bottom) { EngineFooter(showLog: $showLog) }
         } detail: {
-            GameDetail(game: selection)
-                .id("\(selection.rawValue)-\(state.refreshToken)")
-        }
-        .sheet(isPresented: $showLog) { LogView(logStore: state.logStore) }
-        .overlay {
-            if let g = state.settingsGame {
-                ZStack {
-                    // clicking outside the panel closes it without saving
-                    Color.black.opacity(0.4).ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture { state.settingsGame = nil }
-                    SettingsView(game: g) { state.settingsGame = nil }
-                        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
-                        .shadow(radius: 30)
-                        .onExitCommand { state.settingsGame = nil }
-                }
-                .transition(.opacity)
-            } else if let target = state.steamSettingsTarget {
-                ZStack {
-                    Color.black.opacity(0.4).ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture { state.steamSettingsTarget = nil }
-                    SteamTitleSettingsView(target: target) { state.steamSettingsTarget = nil }
-                        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
-                        .shadow(radius: 30)
-                        .onExitCommand { state.steamSettingsTarget = nil }
-                }
-                .transition(.opacity)
+            // During minimum-size measurement the split view proposes zero
+            // width. Keep wrapped setup instructions from expanding the entire
+            // window to the height of a single column of letters.
+            GeometryReader { pane in
+                GameDetail(game: selection, search: $librarySearch)
+                    .id("\(selection.rawValue)-\(state.refreshToken)")
+                    .frame(width: pane.size.width, height: pane.size.height)
             }
         }
-        .animation(.easeOut(duration: 0.15), value: state.settingsGame)
-        .animation(.easeOut(duration: 0.15), value: state.steamSettingsTarget)
+        .disabled(settingsPresented)
+        .accessibilityHidden(settingsPresented)
+        .sheet(isPresented: $showLog) { LogView(logStore: state.logStore) }
+        .overlay {
+            // Keep the transition local to the panel. Animating the split view
+            // can shift its scroll areas when focus returns to the library.
+            ZStack {
+                if settingsPresented {
+                    Color.black.opacity(0.4).ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: dismissSettings)
+                    Group {
+                        if let game = state.settingsGame {
+                            SettingsView(game: game, close: dismissSettings)
+                        } else if let target = state.steamSettingsTarget {
+                            SteamTitleSettingsView(target: target, close: dismissSettings)
+                        }
+                    }
+                    .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .shadow(radius: 30)
+                    .padding(16)
+                    .onExitCommand(perform: dismissSettings)
+                }
+            }
+            .animation(.easeOut(duration: 0.15), value: settingsPresented)
+        }
         .overlay(alignment: .bottom) {
             if let toast = state.toast {
                 HStack(spacing: 8) {
@@ -277,14 +320,15 @@ struct ContentView: View {
                 .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
                 .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
                 .padding(.bottom, 18)
+                .allowsHitTesting(false)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .animation(.easeOut(duration: 0.2), value: state.toast)
         .onChange(of: selection) {
+            librarySearch = ""
             if !Paths.isCustomHome { UserDefaults.standard.set(selection.rawValue, forKey: "lastSelectedGame") }
-            state.settingsGame = nil
-            state.steamSettingsTarget = nil
+            dismissSettings()
             if selection == .steam { state.refreshSteamLibrary() }
             if selection == .battlenet { state.refreshBattleNet() }
         }
@@ -311,8 +355,7 @@ struct ElementTile: View {
         let radius = size * 0.22
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         ZStack {
-            shape.fill(LinearGradient(colors: [game.colors[0].opacity(0.92), game.colors[1]],
-                                      startPoint: .topLeading, endPoint: .bottomTrailing))
+            shape.fill(LinearGradient(colors: game.tileColors, startPoint: .topLeading, endPoint: .bottomTrailing))
             shape.fill(LinearGradient(colors: [.white.opacity(0.18), .clear], startPoint: .top, endPoint: .center))
             shape.strokeBorder(.white.opacity(0.2), lineWidth: max(1, size / 90))
             Text(game.badge)
@@ -340,30 +383,42 @@ struct ElementTile: View {
     }
 }
 
+/// Use the bundled mark even when macOS has cached an earlier app icon.
+struct SiliconiumMark: View {
+    let size: CGFloat
+    private static let image = Bundle.main.url(forResource: "AppIcon", withExtension: "icns")
+        .flatMap { NSImage(contentsOf: $0) } ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+
+    var body: some View {
+        Image(nsImage: Self.image)
+            .resizable()
+            .interpolation(.high)
+            // The macOS icon grid reserves 100 points on each side of a 1024-point tile.
+            .frame(width: size * 1024 / 824, height: size * 1024 / 824)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+private enum SidebarLayout {
+    static let iconWidth: CGFloat = 34
+    static let labelSpacing: CGFloat = 11
+}
+
 /// The sidebar's top: the app's mark and name.
 struct BrandHeader: View {
     var body: some View {
-        HStack(spacing: 10) {
-            ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(LinearGradient(colors: [Color(red: 0.16, green: 0.17, blue: 0.20), Color(red: 0.06, green: 0.06, blue: 0.08)],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(.white.opacity(0.14)))
-                Text("Si")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(LinearGradient(colors: [Color(red: 0.62, green: 0.86, blue: 1), Color(red: 0.76, green: 0.70, blue: 1)],
-                                                    startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 30, height: 30)
-            }
-            .frame(width: 30, height: 30)
-            VStack(alignment: .leading, spacing: 0) {
+        HStack(spacing: SidebarLayout.labelSpacing) {
+            SiliconiumMark(size: 30)
+                .frame(width: SidebarLayout.iconWidth)
+            VStack(alignment: .leading, spacing: 2) {
                 Text("Siliconium").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                 Text("Call of Duty on Apple silicon")
-                    .font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.65))
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 10)
+        .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 10)
     }
 }
 
@@ -380,18 +435,33 @@ struct GameRow: View {
         let ready = state.isReady(game)
         let label = game == .alterware ? "Not available" : isPlaying ? "Playing" : (ready ? "Ready" : "Set up")
         let dot = isPlaying ? Color(red: 0.35, green: 0.75, blue: 1) : (ready ? Color(red: 0.30, green: 0.82, blue: 0.48) : Color.white.opacity(0.35))
-        HStack(spacing: 11) {
-            ElementTile(game: game, size: 34)
+        HStack(spacing: SidebarLayout.labelSpacing) {
+            ElementTile(game: game, size: SidebarLayout.iconWidth).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(game.title).font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.92)
                 HStack(spacing: 5) {
                     Circle().fill(dot).frame(width: 6, height: 6)
-                    Text(label).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+                    Text(status(label)).font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(2)
                 }
             }
         }
         .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(game.title)
+        .accessibilityValue(status(label))
+    }
+
+    private func status(_ label: String) -> String {
+        switch game {
+        case .steam, .battlenet, .plutonium: return label
+        case .boiii: return "BOIII / Ezz · \(label)"
+        case .iw7mod: return "IW7-Mod · \(label)"
+        default: return "\(game.tileClient) · \(label)"
+        }
     }
 }
 
@@ -403,87 +473,155 @@ struct GameRow: View {
 /// accepts them but they never fire. Advanced Warfare (s1-mod): discontinued
 /// (archived 2026-08-28), refuses Steam's August 2026 build.
 struct AlterWareInfoView: View {
+    @EnvironmentObject var state: AppState
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Why AlterWare's Ghosts and Advanced Warfare are not in Siliconium")
-                .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
-            note("info.circle", "AlterWare (alterware.dev) made community clients for Call of Duty: Ghosts (iw6-mod) and Advanced Warfare (s1-mod), with their own dedicated servers. Neither can be played on a Mac with Apple silicon, so Siliconium does not include them.")
-            note("exclamationmark.triangle.fill", "Ghosts: the client starts and its menus work, but Online Play never gets past \"Connecting to Online Services\", and the client lets you join a server only after that sign-in. The game's copy protection (Arxan) relies on the processor's hardware breakpoints around its online code. Rosetta 2, which runs Windows games on Apple silicon, does not provide them: they are accepted but never trigger, so the sign-in never completes. Private matches and Extinction most likely need the same sign-in.", orange: true)
-            note("exclamationmark.triangle.fill", "Advanced Warfare: AlterWare discontinued its client (s1-mod) in 2026. It refuses Steam's current (2026) version of the game, and AlterWare offers no older one. Advanced Warfare uses the same kind of protection: Steam's own Advanced Warfare Multiplayer also stops at \"Connecting to Online Services\" on a Mac.", orange: true)
-            note("checkmark.seal.fill", "Both campaigns play from the Steam Library, and Ghosts' campaign from the Offline tab. AlterWare stopped development in September 2026.")
+            Text("Play the campaigns").font(.headline)
+            Text("Both campaigns are available in Steam Library. You can also play Ghosts from your own game files.")
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("Steam Library") { state.goTo = .steam }
+                Button("Your Own Game Files") { state.goTo = .ownFiles }
+            }
+            Divider().padding(.vertical, 4)
+            Text("Multiplayer compatibility").font(.headline)
+            Label("Ghosts can open the AlterWare menus, but online sign-in stalls on Apple silicon.", systemImage: "info.circle")
+            Label("AlterWare discontinued its Advanced Warfare client. It cannot open the current Steam version.", systemImage: "info.circle")
         }
-        .frame(maxWidth: 600, alignment: .leading)
-    }
-
-    private func note(_ symbol: String, _ text: String, orange: Bool = false) -> some View {
-        Label(text, systemImage: symbol)
-            .font(.system(size: 12))
-            .foregroundStyle(orange ? Color.orange : Color.white.opacity(0.85))
-        // (no .fixedSize(horizontal: false, vertical: true) here: with it, opening
-        // this page left the whole window blank, sidebar included; the views
-        // existed but nothing was drawn. The text wraps without it)
+        .labelStyle(AlignedNoteStyle())
+        .font(.system(size: 13))
+        .frame(maxWidth: 560, alignment: .leading)
     }
 }
 
 // MARK: - Detail
 
+extension LibrarySearch {
+    static var emptyResults: some View {
+        ContentUnavailableView("No matching games", systemImage: "magnifyingglass",
+                               description: Text("Try a title, abbreviation or release year."))
+            .padding(.vertical, 20)
+    }
+}
+
+private struct LibrarySearchField: View {
+    @Binding var query: String
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button { focused = true } label: {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .accessibilityLabel("Find a game")
+            .help("Find a game (⌘F)")
+            TextField("Search games", text: $query)
+                .textFieldStyle(.plain)
+                .focused($focused)
+                .onExitCommand {
+                    query = ""
+                    focused = false
+                }
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                    focused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .accessibilityLabel("Clear search")
+                .help("Clear search")
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 9)
+        .frame(width: 188, height: 28)
+        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7)
+            .strokeBorder(focused ? Color.accentColor : .white.opacity(0.16), lineWidth: focused ? 2 : 1))
+    }
+}
+
 struct GameDetail: View {
     @EnvironmentObject var state: AppState
     let game: Game
+    @Binding var search: String
+
+    private var hasScrollingList: Bool {
+        [.steam, .battlenet, .plutonium, .ownFiles].contains(game)
+    }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            // graphite, lit by the game's colour from the top corner
             Color(red: 0.055, green: 0.06, blue: 0.075).ignoresSafeArea()
             RadialGradient(colors: [game.colors[0].opacity(0.42), game.colors[1].opacity(0.18), .clear],
                            center: .topLeading, startRadius: 0, endRadius: 760)
                 .ignoresSafeArea()
-            VStack(alignment: .leading, spacing: 26) {
-                Spacer().frame(height: 14)
-                HStack(alignment: .center, spacing: 22) {
-                    ElementTile(game: game, size: 104)
-                        .shadow(color: .black.opacity(0.35), radius: 16, y: 8)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(game.title)
-                            .font(.system(size: 34, weight: .bold))
-                        Text(game.subtitle).font(.system(size: 14, weight: .medium)).opacity(0.7)
-                    }
-                    .foregroundStyle(.white)
-                }
-
-                if let avoid = game.avoid {
-                    Label(avoid, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.orange)
-                        .lineLimit(2)
-                        .frame(maxWidth: 640, alignment: .leading)
-                }
+            VStack(alignment: .leading, spacing: 20) {
+                header
+                // Library views already scroll their rows beneath a fixed toolbar.
+                // Individual pages need their own scrolling area for long setup steps.
                 switch game {
                 case .plutonium: PlutoniumLauncherView()
-                case .waw, .bo1, .bo2, .iw5, .iw4, .boiii, .cod4x, .iw7mod, .horizonmw, .iw8mod: PlutoniumGameView(game: game)
-                case .ownFiles: OwnFilesView()
-                case .alterware: AlterWareInfoView()
-                case .bo3: BO3View()
-                case .steam: SteamLibraryView()
+                case .ownFiles: OwnFilesView(search: search)
+                case .steam: SteamLibraryView(search: search)
                 case .battlenet: BattleNetView()
+                default:
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            if let avoid = game.avoid {
+                                Label(avoid, systemImage: "exclamationmark.triangle.fill")
+                                    .labelStyle(AlignedNoteStyle())
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.orange)
+                            }
+                            if game == .alterware { AlterWareInfoView() }
+                            else if game == .bo3 { BO3View() }
+                            else { PlutoniumGameView(game: game) }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.bottom, 28)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
                 }
-                // the scrolling card-list pages run cleanly to the window's edge
-                let edgeScroll = game == .steam || game == .battlenet || game == .plutonium || game == .ownFiles
-                if !edgeScroll { Spacer() }
-                if let p = state.progress {
+                if let progress = state.progress {
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small).tint(.white)
-                        Text(p).font(.system(size: 12, weight: .medium).monospacedDigit()).foregroundStyle(.white)
+                        Text(progress).font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .lineLimit(2).truncationMode(.middle).help(progress)
                     }
                     .padding(10)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, edgeScroll ? 18 : 0)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.bottom, 18)
                 }
             }
-            .padding([.top, .horizontal], 32)
-            .padding(.bottom, game == .steam || game == .battlenet || game == .plutonium || game == .ownFiles ? 0 : 32)
+            .padding(.horizontal, 32)
+            .padding(.top, 24)
         }
         .overlay(alignment: .topTrailing) { updateOverlay }
+    }
+
+    private var header: some View {
+        HStack(spacing: 18) {
+            ElementTile(game: game, size: hasScrollingList ? 80 : 96)
+                .shadow(color: .black.opacity(0.3), radius: 14, y: 6)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(game.title)
+                    .font(.system(size: hasScrollingList ? 30 : 32, weight: .bold))
+                    .lineLimit(2).minimumScaleFactor(0.88)
+                    .accessibilityAddTraits(.isHeader)
+                Text(game == .iw8mod && state.snapshot.iw8IsVerdansk ? "IW8-Mod · Verdansk · v1.44" : game.subtitle)
+                    .font(.system(size: 14, weight: .medium)).opacity(0.75)
+            }
+            .foregroundStyle(.white)
+            if game == .steam || game == .ownFiles {
+                Spacer(minLength: 0)
+                LibrarySearchField(query: $search)
+            }
+        }
     }
 
     @ViewBuilder private var updateOverlay: some View {
@@ -494,8 +632,8 @@ struct GameDetail: View {
             UpdateAvailablePill(version: release.version,
                                 onOpen: { state.openAppUpdatePrompt() },
                                 onDismiss: { state.dismissAppUpdatePill() })
-                .padding(.top, 16)
-                .padding(.trailing, 24)
+                .padding(.top, 6)
+                .padding(.trailing, 32)
                 .transition(.move(edge: .top).combined(with: .opacity))
         }
     }
@@ -513,11 +651,15 @@ struct PlutoniumGameView: View {
             if (game == .cod4x || game == .iw4) && state.isReady(game) { BotWarfareCard(game: game) }
             if state.folder(for: game) != nil || state.engineInstalled {
                 Button { confirmRemove = true } label: {
-                    Label("Remove setup…", systemImage: "trash").font(.system(size: 11, weight: .medium))
+                    Label("Remove setup…", systemImage: "trash")
+                        .labelStyle(AlignedNoteStyle())
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(minHeight: 24)
+                        .contentShape(Rectangle())
                 }
                     .buttonStyle(.plain)
                     .foregroundStyle(.white.opacity(0.75))
-                    .disabled(state.progress != nil)
+                    .disabled(state.running != nil || state.progress != nil)
             }
         }
         .confirmationDialog("Remove the \(game.title) setup?", isPresented: $confirmRemove) {
@@ -534,7 +676,7 @@ struct PlutoniumGameView: View {
                  : game == .horizonmw
                  ? "Horizon MW setup: forgets the game folder and its Horizon MW switches, and moves Horizon MW's launcher cache and any Steam copy to the Trash (your own Modern Warfare Remastered folder and players2 profile are not touched).\n\nEverything: also moves the engine and the shared Wine prefix to the Trash."
                  : game == .iw8mod
-                 ? "IW8-Mod setup: forgets the Modern Warfare (2019) folder and its switches, and moves IW8-Mod's isolated Wine prefix and engine clone to the Trash. Your game files are not touched.\n\nEverything: also moves the engine and the shared Wine prefix to the Trash."
+                 ? "IW8-Mod setup: forgets the Modern Warfare (2019) folder and its switches, and moves IW8-Mod's Wine prefixes, engines and caches to the Trash. Your game files are not touched.\n\nEverything: also moves the engine and the shared Wine prefix to the Trash."
                  : game == .cod4x
                  ? "Call of Duty 4 (CoD4X) setup: forgets the game folder and moves CoD4X's copy of a Steam download to the Trash (Play makes it again). Steam's Call of Duty 4 and your CoD4X profile are not touched.\n\nEverything: also moves the engine and the shared Wine prefix (Plutonium, its login and any other game settings) to the Trash."
                  : game == .iw4
@@ -642,10 +784,11 @@ struct PlutoniumGameView: View {
                     // the folder is Steam's own download (found on its own when Black
                     // Ops III was installed in the Steam Library, or chosen there)
                     if state.folderIsSteamLibrary(.boiii) {
-                        Label("Detected automatically from the Steam Library: BOIII plays the Black Ops III you downloaded there.",
+                        Label("BOIII uses your Steam installation of Black Ops III.",
                               systemImage: "checkmark.seal.fill")
                             .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85))
-                            .frame(maxWidth: 560, alignment: .leading)
+                            .labelStyle(AlignedNoteStyle())
+                            .frame(maxWidth: 580, alignment: .leading)
                     }
                     HStack(spacing: 10) {
                         Button { state.backupBoiii() } label: { Label("Back Up Stats…", systemImage: "externaldrive.badge.plus") }
@@ -658,34 +801,39 @@ struct PlutoniumGameView: View {
                 if game == .iw5 {
                     Label("Survival is played on community servers that recreate it.",
                           systemImage: "info.circle")
-                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
-                        .frame(maxWidth: 620, alignment: .leading)
+                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
+                        .labelStyle(AlignedNoteStyle())
+                        .frame(maxWidth: 580, alignment: .leading)
                 }
                 if game == .iw4 && state.folderIsSteamLibrary(.iw4) {
-                    Label("Detected automatically from the Steam Library: IW4X plays the Modern Warfare 2 you downloaded there. IW4X adds its own files next to the game's (the first start converts the maps for its client, which takes a while); Steam's own files are not changed.",
+                    Label("IW4X uses your Steam copy of Modern Warfare 2. The first launch converts the maps and adds IW4X files alongside the original files.",
                           systemImage: "checkmark.seal.fill")
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85))
-                        .frame(maxWidth: 560, alignment: .leading)
+                        .labelStyle(AlignedNoteStyle())
+                        .frame(maxWidth: 580, alignment: .leading)
                 }
                 if game == .cod4x && state.folderIsSteamLibrary(.cod4x) {
-                    Label("Detected automatically from the Steam Library: CoD4X plays the Call of Duty 4 you downloaded there, from its own copy of it in Siliconium's folder (it takes no extra disk space). Steam's own files are never changed.",
+                    Label("CoD4X uses a separate copy of Call of Duty 4, leaving your Steam installation untouched.",
                           systemImage: "checkmark.seal.fill")
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85))
-                        .frame(maxWidth: 560, alignment: .leading)
+                        .labelStyle(AlignedNoteStyle())
+                        .frame(maxWidth: 580, alignment: .leading)
                 }
                 if game == .iw7mod && state.folderIsSteamLibrary(.iw7mod) {
                     Label("IW7-Mod uses a copy of your Steam download. Custom maps in usermaps/ are copied each time you play.",
                           systemImage: "checkmark.seal.fill")
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85))
-                        .frame(maxWidth: 560, alignment: .leading)
+                        .labelStyle(AlignedNoteStyle())
+                        .frame(maxWidth: 580, alignment: .leading)
                 }
                 if game == .iw7mod {
                     // updater.cpp (CBServers): files.json + data/ from github.com/CBServers/updater (~400 MB, 88 files, 2026-11-21);
                     // filesystem.cpp: players2 -> iw7-mod/players2
                     Label("Sign in to CB Launcher for friends and invites. The first launch downloads the client files and may take a few minutes. Your campaign saves stay in iw7-mod/players2.",
                           systemImage: "info.circle")
-                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
-                        .frame(maxWidth: 560, alignment: .leading)
+                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
+                        .labelStyle(AlignedNoteStyle())
+                        .frame(maxWidth: 580, alignment: .leading)
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 10) {
                             if state.cbLauncherRunning {
@@ -714,16 +862,18 @@ struct PlutoniumGameView: View {
                             Label(note, systemImage: isErr ? "exclamationmark.triangle.fill" : "info.circle")
                                 .font(.system(size: 11))
                                 .foregroundStyle(isErr ? Color(red: 1.0, green: 0.72, blue: 0.42) : .white.opacity(0.85))
-                                .frame(maxWidth: 560, alignment: .leading)
+                                .labelStyle(AlignedNoteStyle())
+                                .frame(maxWidth: 580, alignment: .leading)
                         }
                     }
                     .onAppear { state.refreshCBLauncherStatus(autoCheckUpdates: true) }
                 }
                 if game == .horizonmw && state.folderIsSteamLibrary(.horizonmw) {
-                    Label("Detected automatically from the Steam Library: Horizon MW plays from its own APFS copy in Siliconium's folder (no extra disk space) so Steam's files stay untouched.",
+                    Label("Horizon MW uses a separate copy of your Steam installation.",
                           systemImage: "checkmark.seal.fill")
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.85))
-                        .frame(maxWidth: 560, alignment: .leading)
+                        .labelStyle(AlignedNoteStyle())
+                        .frame(maxWidth: 580, alignment: .leading)
                 }
                 if game == .horizonmw {
                     HStack(spacing: 10) {
@@ -738,68 +888,54 @@ struct PlutoniumGameView: View {
                         Label("hmw-mod.exe was not found in the selected folder yet. Click Open HMW Launcher above to install or verify Horizon MW files, then press Multiplayer.",
                               systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: 11)).foregroundStyle(.orange)
-                            .frame(maxWidth: 560, alignment: .leading)
+                            .labelStyle(AlignedNoteStyle())
+                            .frame(maxWidth: 580, alignment: .leading)
                     } else {
-                        Label("Launches Horizon MW (hmw-mod.exe -multiplayer -nosteam) in borderless fullscreen with Siliconium's DXMT tessellation fix, 1x display mode and native controller support. If servers do not appear or refuse connection, click Update Horizon MW to update via the latest HMW Launcher.",
+                        Label("If servers are missing or you cannot connect, update Horizon MW from the launcher.",
                               systemImage: "info.circle")
-                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
-                            .frame(maxWidth: 560, alignment: .leading)
+                            .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
+                            .labelStyle(AlignedNoteStyle())
+                            .frame(maxWidth: 580, alignment: .leading)
                     }
                 }
                 if game == .iw8mod {
-                    let useGptk4 = state.bo7Status.gptk4Installed && state.settings["IW8MOD_GPTK4"] != "0"
-                    let useFex = !useGptk4 && state.settings["IW8MOD_FEX"] != "0"
-                    if !useGptk4 && !useFex && !state.iw8HasD3DMetal {
-                        Label("DirectX 12 via Apple D3DMetal was not detected. Import Apple GPTK 4, install CrossOver in /Applications/CrossOver.app, or turn on FEX + Mullion in Fixes.",
-                              systemImage: "exclamationmark.triangle.fill")
+                    Label(state.iw8Description(warzone: true), systemImage: "cpu")
+                        .labelStyle(AlignedNoteStyle())
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Label(IW8Preferences.controllerSetup, systemImage: "gamecontroller.fill")
+                        .help(IW8Preferences.supportedControllers)
+                        .accessibilityHint(IW8Preferences.supportedControllers)
+                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
+                        .labelStyle(AlignedNoteStyle())
+                        .frame(maxWidth: 580, alignment: .leading)
+                    Label(state.snapshot.iw8VersionInfo, systemImage: "info.circle")
+                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
+                        .labelStyle(AlignedNoteStyle())
+                        .frame(maxWidth: 580, alignment: .leading)
+                    if let warning = state.snapshot.iw8IsVerdansk
+                        ? state.iw8Runtime(warzone: true).verdanskWarning : IW8Preferences.warzoneWarning {
+                        Label(warning, systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: 11)).foregroundStyle(.orange)
-                            .frame(maxWidth: 560, alignment: .leading)
-                    }
-                    if state.iw8HasBrynhildr && !useGptk4 {
-                        Label("brynhildr.sys (Ricochet kernel anti-cheat, MW 2019 v1.50+/v1.67) was detected in this folder. Under FEX + Mullion, Windows Ring-0 kernel drivers cannot load. For IW8-Mod Warzone with bots, use a pre-Ricochet build (v1.44) or import Apple GPTK 4.",
-                              systemImage: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11)).foregroundStyle(.orange)
+                            .labelStyle(AlignedNoteStyle())
                             .frame(maxWidth: 580, alignment: .leading)
                     }
-                    if useGptk4 {
-                        Label("Active engine: Native Rosetta 2 + Apple GPTK 4 (D3DMetal 4 + MetalFX + Bink2 cutscene fix). Turn off Native Rosetta 2 + Apple GPTK 4 in Settings to switch back to FEX + Mullion anytime.",
-                              systemImage: "info.circle")
-                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
-                            .frame(maxWidth: 560, alignment: .leading)
-                    } else if useFex {
-                        Label("Active engine: FEX + Mullion (~1 min startup). Import Apple GPTK 4 (in Black Ops 7 or Modern Warfare settings) to unlock Native Rosetta 2 + D3DMetal 4.",
-                              systemImage: "info.circle")
-                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
-                            .frame(maxWidth: 560, alignment: .leading)
-                    } else {
-                        Label("Startup takes ~8-10 minutes under legacy Rosetta 2 fallback while the game unpacks. The first launch may also take longer while shaders preload.",
-                              systemImage: "info.circle")
-                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
-                            .frame(maxWidth: 560, alignment: .leading)
-                    }
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Label("Tested with Modern Warfare (2019) v1.44 and Nebula's IW8-Mod. Setup info is on our Discord.",
-                              systemImage: "bubble.left.and.bubble.right")
-                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
-                        Button("Open Discord") { state.openDiscord() }
-                            .buttonStyle(.link)
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .frame(maxWidth: 560, alignment: .leading)
                 }
                 if game == .cod4x {
                     // the original 1.7 executable CoD4X needs asks for the game's key
                     // (Steam's own executable does not, so Steam never stores it)
-                    Label("The first time you join a server, CoD4X asks for your Call of Duty 4 key code (only once). A Steam copy's key is in Steam: Library → right-click Call of Duty 4 → Manage → CD Keys.",
+                    Label("CoD4X asks for your key the first time you join a server. In Steam, right-click Call of Duty 4 and choose Manage → CD Keys.",
                           systemImage: "key.fill")
-                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
-                        .frame(maxWidth: 560, alignment: .leading)
+                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
+                        .labelStyle(AlignedNoteStyle())
+                        .frame(maxWidth: 580, alignment: .leading)
                     // the server's own rule (sv_steamforce in CoD4X's server auth module):
                     // launch.sh starts Steam for Windows for CoD4X when it is set up (COD4X_STEAM)
-                    Label("Some servers only let you in while Steam is running (\"Steam is not installed\" / \"Steam is not running\": the server's own setting). Set up Steam in the Steam section and sign in: Play CoD4X then starts it in the background for them. Every other server plays without Steam.",
+                    Label("Some servers require Steam. Sign in through Steam Library and Siliconium will start Steam in the background.",
                           systemImage: "info.circle")
-                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
-                        .frame(maxWidth: 560, alignment: .leading)
+                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
+                        .labelStyle(AlignedNoteStyle())
+                        .frame(maxWidth: 580, alignment: .leading)
                 }
                 if game == .iw4 {
                     HStack(spacing: 10) {
@@ -1029,11 +1165,15 @@ struct SetupChecklist: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Set up").font(.system(size: 18, weight: .bold)).foregroundStyle(.white)
-            Check(done: state.rosettaInstalled, title: "Rosetta 2",
-                  detail: "Run in Terminal: softwareupdate --install-rosetta --agree-to-license")
-            Check(done: state.engineInstalled, title: "Siliconium engine",
-                  detail: "Downloads our engine, built from open source, and adds our patches. About 330 MB.") {
-                Button("Install") { state.installEngine() }.disabled(state.progress != nil)
+            if game != .iw8mod || state.iw8Runtime(warzone: true).needsRosetta {
+                Check(done: state.rosettaInstalled, title: "Rosetta 2",
+                      detail: "Run in Terminal: softwareupdate --install-rosetta --agree-to-license")
+            }
+            if game != .iw8mod || state.iw8Runtime(warzone: true) == .legacy {
+                Check(done: state.engineInstalled, title: "Siliconium engine",
+                      detail: "Downloads our engine, built from open source, and adds our patches. About 330 MB.") {
+                    Button("Install") { state.installEngine() }.disabled(state.progress != nil)
+                }
             }
             if game == .iw5 {
                 Check(done: state.iw5Usable, title: "IW5 - MW3 game folder",
@@ -1065,6 +1205,9 @@ struct SetupChecklist: View {
                 // Steam's prefix is made by Play when missing (launch.sh), without Steam
                 Check(done: state.folderUsable(for: game), title: "\(game.title) game folder",
                       detail: state.folderDetail(for: game)) {
+                    if game == .iw8mod && state.snapshot.iw8IsVerdansk {
+                        Button("Check again") { state.refreshStatusSnapshot() }
+                    }
                     Button("Choose…") { state.chooseFolder(for: game) }
                 }
                 if game == .iw7mod && state.engineInstalled {
@@ -1090,15 +1233,16 @@ struct SetupChecklist: View {
                     }
                 }
                 if game == .iw8mod {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Label("Tested with Modern Warfare (2019) v1.44 and Nebula's IW8-Mod (v1.50+/v1.67 use Ricochet's kernel driver and cannot run on macOS). Setup info is on our Discord.",
-                              systemImage: "bubble.left.and.bubble.right")
-                            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
-                        Button("Open Discord") { state.openDiscord() }
-                            .buttonStyle(.link)
-                            .font(.system(size: 11, weight: .semibold))
+                    let legacy = state.iw8Runtime(warzone: true) == .legacy
+                    Check(done: state.iw8RuntimeReady(warzone: true), title: legacy ? "Legacy Rosetta 2" : "IW8-Mod engine",
+                          detail: legacy ? "Install CrossOver for D3DMetal or choose Automatic in Settings."
+                                         : "Choose Automatic in Settings and import the full Apple GPTK 4 disk image.") {
+                        Button("Settings…") { state.settingsGame = .iw8mod }
                     }
-                    .padding(.top, 2)
+                    Label(state.snapshot.iw8VersionInfo, systemImage: "info.circle")
+                        .labelStyle(AlignedNoteStyle(iconWidth: 22, spacing: 12))
+                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
+                        .padding(.top, 2)
                 }
             } else if game == .iw4 {
                 Check(done: state.folderUsable(for: .iw4), title: "\(game.title) game folder",
@@ -1148,15 +1292,25 @@ struct Check<Accessory: View>: View {
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: done ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(done ? .green : .white.opacity(0.6))
+                .foregroundStyle(done ? .green : .white.opacity(0.65))
                 .font(.system(size: 18))
+                .frame(width: 22, height: 22)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 13, weight: .semibold))
-                if !done { Text(detail).font(.system(size: 11)).opacity(0.7) }
+                    .frame(minHeight: 22)
+                    .accessibilityValue(done ? "Complete" : "Setup required")
+                if !done && !detail.isEmpty {
+                    Text(detail).font(.system(size: 12)).opacity(0.8)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .foregroundStyle(.white)
-            Spacer()
-            if !done { accessory() }
+            Spacer(minLength: 0)
+            if !done {
+                accessory().fixedSize(horizontal: true, vertical: false)
+            }
         }
     }
 }
@@ -1243,10 +1397,12 @@ struct BO3View: View {
                 Label("Community Servers opens the server list: type your player name, pick a server and press Join. It starts the game through Steam and connects you.", systemImage: "1.circle")
                 Label("Play on Steam starts Black Ops III normally, for Steam's own matchmaking. BO3MacFix's fixes apply there too.", systemImage: "2.circle")
             }
+            .labelStyle(AlignedNoteStyle())
             .font(.system(size: 12)).foregroundStyle(.white.opacity(0.85))
             .frame(maxWidth: 560, alignment: .leading)
             Button { confirmRemove = true } label: {
-                Label("Remove BO3 Mac Client…", systemImage: "trash").font(.system(size: 11, weight: .medium))
+                Label("Remove BO3 Mac Client…", systemImage: "trash")
+                    .labelStyle(AlignedNoteStyle()).font(.system(size: 12, weight: .medium))
             }
                 .buttonStyle(.plain).foregroundStyle(.white.opacity(0.75))
                 .disabled(state.progress != nil)
@@ -1304,6 +1460,7 @@ struct BO3View: View {
 /// there. Steam runs them from its own (original) files.
 struct SteamLibraryView: View {
     @EnvironmentObject var state: AppState
+    var search = ""
     @State private var showStorageSheet = false
 
     private var steamInstalled: Bool { state.steamCampaign["steam"] == "installed" }
@@ -1341,7 +1498,7 @@ struct SteamLibraryView: View {
                 .padding(18)
                 .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
             } else {
-                HStack(spacing: 10) {
+                WrappingRow(spacing: 10) {
                     Button { state.openSteamLibrary() } label: {
                         Label("Open Steam", systemImage: "arrow.up.forward.app")
                     }
@@ -1358,21 +1515,20 @@ struct SteamLibraryView: View {
                         Label("External Drives…", systemImage: "externaldrive")
                     }
                     .help("Install or detect Steam games on an external SSD or another folder")
-                    if SteamTitle.catalog.contains(where: {
+                    if search.isEmpty && SteamTitle.catalog.contains(where: {
                         guard !$0.isBO7Kronos else { return false }
                         let e = state.steamLibrary[$0.id]
                         return (e?.state ?? "missing") == "missing" && e?.owned != false
                     }) {
                         Button { state.downloadAllSteamGames() } label: {
-                            Label("Download all", systemImage: "arrow.down.circle.fill")
+                            Label("Download All", systemImage: "arrow.down.circle.fill")
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(state.progress != nil)
                         .help("Asks Steam to download every game you own here, with its multiplayer, zombies and DLC")
                     }
-                    Text("Downloads keep going while Steam is open in the background.")
-                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
-                        .lineLimit(1)
+                    Text("Keep Steam open during downloads.")
+                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
                 }
             }
 
@@ -1397,14 +1553,19 @@ struct SteamLibraryView: View {
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
             }
 
+            let results = SteamTitle.catalog.filter {
+                LibrarySearch.matches(search, title: $0.title, id: $0.id, badge: $0.badge, year: $0.year)
+            }
             ScrollView {
                 VStack(spacing: 8) {
-                    ForEach(SteamTitle.catalog) { title in
+                    if results.isEmpty { LibrarySearch.emptyResults }
+                    ForEach(results) { title in
                         SteamTitleRow(title: title, steamReady: steamInstalled)
                     }
                 }
                 .padding(.bottom, 32)   // the last row can scroll clear of the edge
             }
+            .id(search)
         }
         .sheet(isPresented: $showStorageSheet) {
             SteamStorageSheet(close: { showStorageSheet = false })
@@ -1466,7 +1627,7 @@ struct SteamTitleRow: View {
         SteamRowLayout(spacing: 14) {
             SteamTile(title: title, size: 44).opacity(notOwned ? 0.55 : 1)
             details
-            HStack(spacing: 14) { actions }
+            WrappingRow(spacing: 12) { actions }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(
@@ -1516,27 +1677,33 @@ struct SteamTitleRow: View {
 
     private var details: some View {
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(title.title).font(.system(size: 14, weight: .semibold)).opacity(notOwned ? 0.7 : 1)
-                    Text(title.year).font(.system(size: 11).monospacedDigit()).opacity(0.5)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(title.title).font(.system(size: 14, weight: .semibold)).opacity(notOwned ? 0.75 : 1)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(title.year).font(.system(size: 11).monospacedDigit()).opacity(0.6).fixedSize()
                     if title.isBO7Kronos {
-                        let hasGPTK = state.bo7Status.gptk4Installed
-                        Text(hasGPTK ? "Native · GPTK 4" : "GPTK 4 required")
-                            .font(.system(size: 10, weight: .semibold))
+                        Button {
+                            state.refreshBO7Status()
+                            state.showBO7GPTK4Sheet = true
+                        } label: {
+                            let hasGPTK = state.bo7Status.gptk4Installed
+                            HStack(spacing: 3) {
+                                Image(systemName: hasGPTK ? "bolt.shield.fill" : "plus.circle.fill")
+                                    .font(.system(size: 8.5))
+                                Text(hasGPTK ? "GPTK 4 ready" : "Set up GPTK 4…")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .lineLimit(1).fixedSize()
+                            }
                             .foregroundStyle(hasGPTK ? Color.green : Color.orange)
+                            .fixedSize()
                             .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background((hasGPTK ? Color.green : Color.orange).opacity(0.22), in: Capsule())
-                            .help(hasGPTK
-                                  ? "Runs natively on Rosetta 2 + Wine 11.0 + Apple GPTK 4 (Metal 3 + MetalFX) + Bridgeplay 2x Frame Generation"
-                                  : "Requires Apple Game Porting Toolkit 4 (D3DMetal 4) imported from your Apple Developer .dmg")
-                    }
-                    if entry?.owned == false && !title.isBO7Kronos {
-                        Text("Not owned")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.75))
-                            .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background(.white.opacity(0.10), in: Capsule())
-                            .help("This game was not found in your signed-in Steam account's library")
+                            .background((hasGPTK ? Color.green : Color.orange).opacity(0.18), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(state.bo7Status.gptk4Installed ? "Manage GPTK 4" : "Set up GPTK 4")
+                        .help(state.bo7Status.gptk4Installed
+                              ? "Apple GPTK 4 ready (\(state.bo7Status.gptk4Version)). Click to manage or update from a newer Apple .dmg."
+                              : "Import Apple Game Porting Toolkit 4 (D3DMetal 4) from your Apple Developer .dmg to run Black Ops 7.")
                     }
                 }
                 HStack(spacing: 5) {
@@ -1577,7 +1744,7 @@ struct SteamTitleRow: View {
                                 .tint(Color(red: 0.96, green: 0.48, blue: 0.16))
                                 .frame(maxWidth: 280)
                         }
-                        Text(state.bo7AuthPrompt != nil ? "Waiting for Steam sign-in — click Show Progress… to continue" : dl.currentFile)
+                        Text(state.bo7AuthPrompt != nil ? "Choose Sign In to continue the download." : dl.currentFile)
                             .font(.system(size: 10))
                             .foregroundStyle(.white.opacity(0.65))
                             .lineLimit(1).truncationMode(.middle)
@@ -1602,7 +1769,7 @@ struct SteamTitleRow: View {
                 if title.isBO7Kronos {
                     let bo7Parts = state.bo7Status.orderedParts
                     let activePack = state.bo7Download?.packId
-                    HStack(spacing: 5) {
+                    WrappingRow(spacing: 5, lineSpacing: 5) {
                         ForEach(bo7Parts, id: \.name) { part in
                             let partState: String = {
                                 if let activePack,
@@ -1622,30 +1789,11 @@ struct SteamTitleRow: View {
                                 .background(Color(red: 0.76, green: 0.70, blue: 1).opacity(0.25), in: Capsule())
                                 .help("Extra language packs downloaded via Kronos Depot Downloader")
                         }
-                        Button {
-                            state.refreshBO7Status()
-                            state.showBO7GPTK4Sheet = true
-                        } label: {
-                            let hasGPTK = state.bo7Status.gptk4Installed
-                            HStack(spacing: 3) {
-                                Image(systemName: hasGPTK ? "bolt.shield.fill" : "plus.circle.fill")
-                                    .font(.system(size: 8.5))
-                                Text(hasGPTK ? "GPTK 4" : "Setup GPTK 4")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .lineLimit(1).fixedSize()
-                            }
-                            .foregroundStyle(hasGPTK ? Color.green : Color.orange)
-                            .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background((hasGPTK ? Color.green : Color.orange).opacity(0.18), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .help(state.bo7Status.gptk4Installed
-                              ? "Apple GPTK 4 ready (\(state.bo7Status.gptk4Version)). Click to manage or update from a newer Apple .dmg."
-                              : "Import Apple Game Porting Toolkit 4 (D3DMetal 4) from your Apple Developer .dmg to run Black Ops 7.")
+
                     }
                     .padding(.top, 2)
                 } else if let parts = entry?.parts, parts.count > 1 || (entry?.dlc ?? 0) > 0 {
-                    HStack(spacing: 5) {
+                    WrappingRow(spacing: 5, lineSpacing: 5) {
                         if parts.count > 1 {
                             ForEach(parts, id: \.name) { part in PartChip(name: part.name, state: part.state) }
                         }
@@ -1665,7 +1813,8 @@ struct SteamTitleRow: View {
                 }
                 if gameState == "installed", let avoid = title.avoid {
                     Label(avoid, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10))
+                        .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                        .font(.system(size: 11))
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1675,14 +1824,16 @@ struct SteamTitleRow: View {
                    (modId == "iwpad" || modId == "mw2enhanced_iwpad" || modId == "cod1plus_iwpad"),
                    let iwPadWarn = AppState.iwPadIncompatibilityMessage(for: title.id, in: URL(fileURLWithPath: folderPath)) {
                     Label(iwPadWarn, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10))
+                        .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                        .font(.system(size: 11))
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if gameState == "installed", let known = title.known {
                     Label(known, systemImage: "info.circle")
-                        .font(.system(size: 10))
-                        .opacity(0.6)
+                        .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                        .font(.system(size: 11))
+                        .opacity(0.75)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -1739,7 +1890,7 @@ struct SteamTitleRow: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(state.running != nil || state.progress != nil)
-                .help("Launches Black Ops 7 via Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 + Bridgeplay 2x Frame Generation, restoring your HiDPI desktop on exit")
+                .help("Launch Black Ops 7 with the engine and graphics options selected in Settings.")
             }
             Button {
                 state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: false, folderPath: resolvedFolder)
@@ -1747,7 +1898,8 @@ struct SteamTitleRow: View {
                 Image(systemName: "slider.horizontal.3")
             }
             .buttonStyle(.bordered)
-            .help("Black Ops 7 settings (Bridgeplay 2x Frame Generation, MetalFX, Metal HUD)")
+            .accessibilityLabel("Black Ops 7 settings")
+            .help("Black Ops 7 settings")
             Menu {
                 Button("Apple GPTK 4 (D3DMetal 4)…") {
                     state.refreshBO7Status()
@@ -1776,6 +1928,7 @@ struct SteamTitleRow: View {
                 }
             } label: { Image(systemName: "ellipsis.circle") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("More options for \(title.title)")
         default:
             Button {
                 state.refreshBO7Status()
@@ -1792,6 +1945,7 @@ struct SteamTitleRow: View {
                 }
             } label: { Image(systemName: "ellipsis.circle") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("More options for \(title.title)")
         }
     }
 
@@ -1858,6 +2012,7 @@ struct SteamTitleRow: View {
                     Image(systemName: "slider.horizontal.3")
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("Settings for \(title.title)")
                 .help("\(title.title) settings (frame-rate cap and patches)")
                 Menu {
                     Button("Settings…") {
@@ -1917,6 +2072,7 @@ struct SteamTitleRow: View {
                     Button("Store page") { state.openSteamStore(title.id) }
                 } label: { Image(systemName: "ellipsis.circle") }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("More options for \(title.title)")
             case "downloading":
                 if isCancellingDownload {
                     HStack(spacing: 6) {
@@ -1952,6 +2108,7 @@ struct SteamTitleRow: View {
                         Button("Try Download anyway") { state.downloadSteamGame(title.id) }
                     } label: { Image(systemName: "ellipsis.circle") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel("More options for \(title.title)")
                     .disabled(!steamReady || state.progress != nil)
                     .help("If you just bought this game or share it via Steam Family Sharing, reopen Steam or try downloading anyway")
                 } else {
@@ -2054,6 +2211,7 @@ struct SteamTitleRow: View {
             .help("A community fix used when this game starts. None: the game exactly as Siliconium plays it.")
             Button { showModInfo.toggle() } label: { Image(systemName: "info.circle") }
                 .buttonStyle(.borderless)
+                .accessibilityLabel("About fixes for \(title.title)")
                 .help("What each fix does")
                 .popover(isPresented: $showModInfo, arrowEdge: .bottom) { SteamModInfo(title: title) }
         }
@@ -2474,6 +2632,7 @@ struct UpdateAvailablePill: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss update notice")
             .help("Hide update notice for now")
         }
         .background(.ultraThinMaterial, in: Capsule())
@@ -2494,17 +2653,7 @@ struct AppUpdateSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(LinearGradient(colors: [Color(red: 0.16, green: 0.17, blue: 0.20), Color(red: 0.06, green: 0.06, blue: 0.08)],
-                                             startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.16)))
-                    Text("Si")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(LinearGradient(colors: [Color(red: 0.62, green: 0.86, blue: 1), Color(red: 0.76, green: 0.70, blue: 1)],
-                                                        startPoint: .topLeading, endPoint: .bottomTrailing))
-                }
-                .frame(width: 40, height: 40)
+                SiliconiumMark(size: 40)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Siliconium \(release.version) is available")
                         .font(.system(size: 18, weight: .bold))
@@ -2574,6 +2723,52 @@ struct AppUpdateSheet: View {
     }
 }
 
+/// Keep buttons and part names whole, including when the actions alone
+/// exceed the width of a library row. Measurement and placement share a plan.
+struct WrappingRow: Layout {
+    var spacing: CGFloat
+    var lineSpacing: CGFloat = 8
+
+    private func plan(_ views: Subviews, width: CGFloat) -> (size: CGSize, frames: [CGRect]) {
+        var frames = [CGRect]()
+        var x: CGFloat = 0, y: CGFloat = 0, height: CGFloat = 0, widest: CGFloat = 0
+        var start = 0
+        func centerLine() {
+            for index in start..<frames.count {
+                frames[index].origin.y = y + (height - frames[index].height) / 2
+            }
+        }
+        for view in views {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > width {
+                centerLine()
+                y += height + lineSpacing
+                x = 0
+                height = 0
+                start = frames.count
+            }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+            widest = max(widest, x + size.width)
+            x += size.width + spacing
+            height = max(height, size.height)
+        }
+        centerLine()
+        return (CGSize(width: widest, height: y + height), frames)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        plan(subviews, width: proposal.width ?? .infinity).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let frames = plan(subviews, width: bounds.width).frames
+        for (view, frame) in zip(subviews, frames) {
+            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                       anchor: .topLeading, proposal: ProposedViewSize(frame.size))
+        }
+    }
+}
+
 /// A Steam Library row: tile, details and buttons on one line when the details
 /// keep at least their chips' width (and `minDetails`); otherwise the buttons
 /// move under the details (a narrow window squeezed the chips letter by letter).
@@ -2594,6 +2789,7 @@ struct SteamRowLayout: Layout {
 
     func sizeThatFits(proposal: ProposedViewSize, subviews s: Subviews, cache: inout ()) -> CGSize {
         guard s.count == 3 else { return .zero }
+        if proposal.width == 0 { return .zero }
         let width = proposal.width ?? .infinity
         let tile = s[0].sizeThatFits(.unspecified), buttons = s[2].sizeThatFits(.unspecified)
         if oneLine(s, width: width) {
@@ -2644,6 +2840,9 @@ struct PartChip: View {
         .padding(.horizontal, 7).padding(.vertical, 2)
         .foregroundStyle(.white.opacity(state == "missing" ? 0.5 : 0.95))
         .background(color.opacity(0.25), in: Capsule())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name)
+        .accessibilityValue(state == "missing" ? "Not installed" : state.capitalized)
     }
     private var color: Color {
         switch state {
@@ -2673,6 +2872,7 @@ struct SteamTile: View {
                 .padding(.horizontal, size * 0.08)
         }
         .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 
@@ -2688,13 +2888,17 @@ struct BigButton: View {
         Button(action: action) {
             VStack(spacing: 8) {
                 Image(systemName: symbol).font(.system(size: 22, weight: .semibold))
-                Text(title).font(.system(size: 12, weight: .bold))
+                    .frame(height: 26).accessibilityHidden(true)
+                Text(title).font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1).minimumScaleFactor(0.88)
+                    .padding(.horizontal, 6)
             }
             .frame(width: 128, height: 84)
             .foregroundStyle(primary ? .black : .white)
             .background(primary ? AnyShapeStyle(.white) : AnyShapeStyle(.white.opacity(0.14)),
                         in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(primary ? 0 : outlined ? 0.95 : 0.25), lineWidth: outlined ? 2 : 1))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(primary ? 0 : outlined ? 0.46 : 0.25), lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 14))
             .opacity(enabled ? 1 : 0.45)
         }
         .buttonStyle(.plain)
@@ -2734,6 +2938,11 @@ struct EngineFooter: View {
                     }
                 }
             }
+            if let title = state.inputHelpTitle, state.running == nil, state.progress == nil {
+                Button(title) { state.checkBluetoothController(force: true) }
+                    .font(.system(size: 10)).buttonStyle(.link)
+                    .help("Learn how Input Monitoring helps with your connected devices")
+            }
             if let info = state.display {
                 Button {
                     state.showDisplayInfo = true
@@ -2744,7 +2953,7 @@ struct EngineFooter: View {
                 .font(.system(size: 10)).buttonStyle(.link)
                 .help("What the games use on this display")
             }
-            HStack(spacing: 10) {
+            HStack(spacing: 7) {
                 Button("Show log") { showLog = true }
                 Text("·").foregroundStyle(.tertiary)
                 Button("Check for Updates") { state.checkForAppUpdate(manual: true) }

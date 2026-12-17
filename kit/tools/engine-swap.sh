@@ -8,8 +8,8 @@ sil_recover_engine() {
 }
 
 sil_replace_engine() {
-  local live=$1 staged=$2 marker=${3:-siliconium.version}
-  [ -s "$staged/$marker" ] && [ -x "$staged/lib/wine/x86_64-unix/wine" ] || return 1
+  local live=$1 staged=$2 marker=${3:-siliconium.version} loader=${4:-lib/wine/x86_64-unix/wine}
+  [ -s "$staged/$marker" ] && [ -x "$staged/$loader" ] || return 1
   sil_recover_engine "$live" || return 1
   if [ -d "$live" ]; then
     rm -rf "$live.old" || return 1

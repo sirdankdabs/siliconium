@@ -1,0 +1,197 @@
+--- server/thread.c.orig	2026-12-11 15:55:57
++++ server/thread.c	2026-12-15 18:59:20
+@@ -57,6 +57,7 @@
+ #include "request.h"
+ #include "user.h"
+ #include "security.h"
++#include "msync.h"
+ 
+ 
+ /* thread queues */
+@@ -113,6 +114,9 @@
+ {
+     struct object           obj;        /* object header */
+     struct object          *sync;       /* sync object for wait/signal */
++    struct thread          *thread;     /* owning thread (cleared on detach) */
++    struct timeout_user    *coop_timeout; /* retry timer for cooperative suspend */
++    unsigned int            coop_retries; /* number of SIGUSR1 retry deliveries */
+     unsigned int            status;     /* status of the context */
+     int                     cooperative;/* waiting for the cooperative suspend */
+     struct context_data     regs[2];    /* context data */
+@@ -255,18 +259,18 @@
+     /* effective priority 15 is for time-critical threads, so not compute-bound */
+     thread_extended_policy.timeshare = effective_priority > 14 ? 0 : 1;
+     thread_precedence_policy.importance = get_mach_importance( effective_priority );
+-    /* adapted from the QoS table at xnu/osfmk/kern/thread_policy.c */
++    /* adapted from the QoS table at xnu/osfmk/kern/thread_policy.c;
++     * on Apple Silicon, keep BELOW_NORMAL and LOWEST worker/streaming threads
++     * on Performance cores (USER_INITIATED) differentiated via Mach importance,
++     * reserving E-core MAINTENANCE/BACKGROUND strictly for THREAD_PRIORITY_IDLE. */
+     switch (thread->base_priority)
+     {
+     case THREAD_PRIORITY_IDLE: /* THREAD_QOS_MAINTENANCE */
+-    case THREAD_PRIORITY_LOWEST: /* THREAD_QOS_BACKGROUND */
+         throughput_qos = THROUGHPUT_QOS_TIER_5;
+-        latency_qos = LATENCY_QOS_TIER_3;
+-        break;
+-    case THREAD_PRIORITY_BELOW_NORMAL: /* THREAD_QOS_UTILITY */
+-        throughput_qos = THROUGHPUT_QOS_TIER_2;
+         latency_qos = LATENCY_QOS_TIER_3;
+         break;
++    case THREAD_PRIORITY_LOWEST:
++    case THREAD_PRIORITY_BELOW_NORMAL:
+     case THREAD_PRIORITY_NORMAL: /* THREAD_QOS_LEGACY */
+     case THREAD_PRIORITY_ABOVE_NORMAL: /* THREAD_QOS_USER_INITIATED */
+         throughput_qos = THROUGHPUT_QOS_TIER_1;
+@@ -421,12 +425,63 @@
+     struct context *context = (struct context *)obj;
+     assert( obj->ops == &context_ops );
+     return grab_object( context->sync );
++}
++
++static inline void cancel_coop_timeout( struct context *context )
++{
++    if (context->coop_timeout)
++    {
++        remove_timeout_user( context->coop_timeout );
++        context->coop_timeout = NULL;
++    }
+ }
+ 
++static void cooperative_suspend_timeout( void *arg );
++
++static void arm_coop_timeout( struct context *context )
++{
++    timeout_t delay;
++
++    if (context->coop_timeout || !context->thread || context->status != STATUS_PENDING) return;
++    /* Progressive backoff (2 ms -> 5 ms -> 10 ms -> 20 ms cap).
++     * Needed because Apple CrossArchitecture (libcrossarchitecture.so) can defer
++     * SIGUSR1 inside JIT without invoking Wine's usr1_handler / SELECT_COOPERATIVE_SUSPEND,
++     * which previously left thread->context in STATUS_PENDING with no retry timer forever. */
++    if (context->coop_retries == 0) delay = -2 * TICKS_PER_SEC / 1000;
++    else if (context->coop_retries < 4) delay = -5 * TICKS_PER_SEC / 1000;
++    else if (context->coop_retries < 12) delay = -10 * TICKS_PER_SEC / 1000;
++    else delay = -20 * TICKS_PER_SEC / 1000;
++    context->coop_timeout = add_timeout_user( delay, cooperative_suspend_timeout, context );
++}
++
++static void cooperative_suspend_timeout( void *arg )
++{
++    struct context *context = arg;
++    struct thread *thread = context->thread;
++    static int coop_debug = -1;
++
++    context->coop_timeout = NULL;
++    if (!thread || thread->context != context ||
++        context->status != STATUS_PENDING || thread->state != RUNNING)
++        return;
++    if (!is_process_init_done( thread->process ) || thread->unix_pid == -1)
++        return;
++
++    context->coop_retries++;
++    if (coop_debug < 0) coop_debug = !!getenv( "BO7_COOP_DEBUG" );
++    if (coop_debug && (context->coop_retries <= 5 || (context->coop_retries % 25) == 0))
++        fprintf( stderr, "wineserver: coop-retry tid=%04x coop=%d retry=%u\n",
++                 thread->id, context->cooperative, context->coop_retries );
++
++    if (send_thread_signal( thread, SIGUSR1 ))
++        arm_coop_timeout( context );
++}
++
+ static void context_destroy( struct object *obj )
+ {
+     struct context *context = (struct context *)obj;
+     assert( obj->ops == &context_ops );
++    cancel_coop_timeout( context );
+     if (context->sync) release_object( context->sync );
+ }
+ 
+@@ -434,9 +489,12 @@
+ {
+     struct context *context;
+     if (!(context = alloc_object( &context_ops ))) return NULL;
+-    context->sync        = NULL;
+-    context->status      = STATUS_PENDING;
+-    context->cooperative = 0;
++    context->sync         = NULL;
++    context->thread       = thread;
++    context->coop_timeout = NULL;
++    context->coop_retries = 0;
++    context->status       = STATUS_PENDING;
++    context->cooperative  = 0;
+     memset( &context->regs, 0, sizeof(context->regs) );
+     context->regs[CTX_NATIVE].machine = native_machine;
+ 
+@@ -562,6 +620,8 @@
+     cleanup_thread_completion( thread );
+     if (thread->context)
+     {
++        cancel_coop_timeout( thread->context );
++        thread->context->thread = NULL;
+         thread->context->status = STATUS_ACCESS_DENIED;
+         signal_sync( thread->context->sync );
+         release_object( thread->context );
+@@ -922,7 +982,8 @@
+     if (thread->context) return;  /* already suspended, no need for a signal */
+     if (!(thread->context = create_thread_context( thread ))) return;
+     /* can't stop a thread while initialisation is in progress */
+-    if (is_process_init_done(thread->process)) send_thread_signal( thread, SIGUSR1 );
++    if (is_process_init_done(thread->process) && send_thread_signal( thread, SIGUSR1 ))
++        arm_coop_timeout( thread->context );
+ }
+ 
+ /* suspend a thread */
+@@ -1139,6 +1200,7 @@
+     if ((wait->flags & SELECT_COOPERATIVE_SUSPEND) && thread->context)
+     {
+         thread->context->cooperative = 1;
++        arm_coop_timeout( thread->context );
+         return STATUS_THREAD_WAS_SUSPENDED;
+     }
+ 
+@@ -1178,6 +1240,8 @@
+     {
+         if (!thread->context->regs[CTX_NATIVE].flags && !thread->context->regs[CTX_WOW].flags)
+         {
++            cancel_coop_timeout( thread->context );
++            thread->context->thread = NULL;
+             release_object( thread->context );
+             thread->context = NULL;
+         }
+@@ -1970,8 +2034,13 @@
+             ctx->regs[CTX_WOW].machine = current->process->machine;
+             copy_context( &ctx->regs[CTX_WOW], wow_context, wow_context->flags & ~ctx->regs[CTX_WOW].flags );
+         }
++        if (ctx->coop_retries && getenv( "BO7_COOP_DEBUG" ))
++            fprintf( stderr, "wineserver: coop-resolved tid=%04x after %u retries\n",
++                     current->id, ctx->coop_retries );
+         ctx->status = STATUS_SUCCESS;
+         ctx->cooperative = 0;
++        ctx->coop_retries = 0;
++        cancel_coop_timeout( ctx );
+         current->suspend_cookie = req->cookie;
+         signal_sync( ctx->sync );
+     }
+@@ -2042,6 +2111,8 @@
+                 memcpy( data + 1, ctx->regs, size - sizeof(*data) );
+             }
+         }
++        cancel_coop_timeout( ctx );
++        ctx->thread = NULL;
+         release_object( ctx );
+         current->context = NULL;
+     }
+@@ -2398,6 +2469,12 @@
+     if ((fd = get_inproc_sync_fd( current->alert_sync )) < 0) set_error( STATUS_INVALID_PARAMETER );
+     else
+     {
++        if (do_msync())
++        {
++            reply->handle = (unsigned int)fd;
++            return;
++        }
++
+         reply->handle = get_thread_id( current ) | 1; /* arbitrary token */
+         send_client_fd( current->process, fd, reply->handle );
+     }

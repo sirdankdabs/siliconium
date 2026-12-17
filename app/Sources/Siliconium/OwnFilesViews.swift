@@ -9,8 +9,12 @@ import SwiftUI
 /// offline copies) without Steam, with Siliconium's patches and community fixes.
 struct OwnFilesView: View {
     @EnvironmentObject var state: AppState
+    var search = ""
 
     var body: some View {
+        let results = OwnGameTitle.catalog.filter {
+            LibrarySearch.matches(search, title: $0.title, id: $0.id, badge: $0.badge, year: $0.year)
+        }
         VStack(alignment: .leading, spacing: 18) {
             if !state.engineInstalled {
                 VStack(alignment: .leading, spacing: 14) {
@@ -33,23 +37,66 @@ struct OwnFilesView: View {
                         Button { state.stop() } label: { Label("Stop the game", systemImage: "stop.fill") }
                             .buttonStyle(.bordered).tint(.white)
                     }
-                    Text("Choose each game's Windows folder (disc or offline copy). Plays without Steam, with Siliconium's patches and fixes.")
-                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+                    Text("Choose the Windows game folder for each title you want to play without Steam.")
+                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
             ScrollView {
                 VStack(spacing: 8) {
-                    ForEach(OwnGameTitle.catalog) { title in
+                    if results.isEmpty { LibrarySearch.emptyResults }
+                    ForEach(results) { title in
                         OwnGameRow(title: title)
                     }
                 }
                 .padding(.bottom, 32)   // the last row can scroll clear of the edge
             }
+            .id(search)
         }
         .onAppear { state.refreshBO7Status() }
         .sheet(isPresented: $state.showBO7GPTK4Sheet) {
-            BO7GPTK4SetupSheet().environmentObject(state)
+            BO7GPTK4SetupSheet(isMW4: true).environmentObject(state)
+        }
+    }
+}
+
+/// The two launch modes share the game directory, but each has its own H2-Mod data.
+struct MW2ROfflineCheck: View {
+    @EnvironmentObject var state: AppState
+    let folder: String
+    let battleNet: Bool
+    @State private var checking = false
+    @State private var report = ""
+    @State private var showReport = false
+
+    var body: some View {
+        Button {
+            checking = true
+            let arguments = [Paths.kit.appendingPathComponent("tools/h2mod.sh").path,
+                             "check", folder, Paths.home.path, battleNet ? "battlenet" : "own"]
+            Task {
+                let output = await Task.detached(priority: .userInitiated) {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/bin/bash")
+                    process.arguments = arguments
+                    return ProcessOutput.capture(process).trimmingCharacters(in: .whitespacesAndNewlines)
+                }.value
+                report = output.isEmpty ? "Could not check the game folder. Check disk access and try again." : output
+                checking = false
+                showReport = true
+            }
+        } label: {
+            Label(checking ? "Checking files…" : "Check offline files", systemImage: "externaldrive.badge.checkmark")
+                .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+        }
+        .font(.system(size: 11))
+        .buttonStyle(.link)
+        .disabled(checking || state.running != nil || state.progress != nil)
+        .alert("MW2 Remastered · H2-Mod", isPresented: $showReport) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(report)
         }
     }
 }
@@ -61,8 +108,15 @@ struct OwnGameRow: View {
 
     private var folder: URL? { state.ownFolder(for: title) }
     private var isMW19: Bool { title.id == "mw19" }
-    private var mw19MissingGPTK4: Bool { isMW19 && !state.bo7Status.gptk4Installed }
-    private var isReady: Bool { state.engineInstalled && folder != nil && !mw19MissingGPTK4 }
+    private var isMW4: Bool { title.id == "mw4" }
+    private var missingGPTK4: Bool {
+        if isMW19 { return state.iw8Runtime(warzone: false) == .needsGPTK4 }
+        if isMW4 { return !state.bo7Status.gptk4Installed || !state.bo7Status.crossArchInstalled }
+        return false
+    }
+    private var isReady: Bool {
+        state.engineInstalled && folder != nil && (isMW19 ? state.iw8RuntimeReady(warzone: false) : !missingGPTK4)
+    }
     private var applicableMods: [SteamTitle.Mod] { state.ownApplicableMods(title) }
     private var linkedClient: Game? {
         switch title.id {
@@ -85,7 +139,7 @@ struct OwnGameRow: View {
         SteamRowLayout(spacing: 14) {
             SteamTile(title: steamTileProxy, size: 44)
             details
-            HStack(spacing: 14) { actions }
+            WrappingRow(spacing: 12) { actions }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
@@ -93,23 +147,32 @@ struct OwnGameRow: View {
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(title.title).font(.system(size: 14, weight: .semibold))
-                Text(title.year).font(.system(size: 11).monospacedDigit()).opacity(0.5)
+                    .accessibilityAddTraits(.isHeader)
+                Text(title.year).font(.system(size: 11).monospacedDigit()).opacity(0.6)
+                    .fixedSize()
             }
             HStack(spacing: 5) {
-                Circle().fill(dotColor).frame(width: 6, height: 6)
-                Text(statusText).font(.system(size: 11)).opacity(0.65)
-                if let folder {
+                Circle().fill(dotColor).frame(width: 6, height: 6).accessibilityHidden(true)
+                Text(statusText).font(.system(size: 11)).opacity(0.75).fixedSize()
+                if isMW19, isReady {
+                    Text("· " + state.iw8Description(warzone: false))
+                        .font(.system(size: 10)).opacity(0.75)
+                    Image(systemName: "gamecontroller.fill").font(.system(size: 10)).opacity(0.7)
+                        .accessibilityLabel(IW8Preferences.controllers)
+                        .help(IW8Preferences.controllers)
+                } else if let folder, !isMW19 {
                     Text("· \(folder.lastPathComponent)")
-                        .font(.system(size: 10)).opacity(0.45)
+                        .font(.system(size: 11)).opacity(0.65)
                         .lineLimit(1).truncationMode(.middle)
                         .help(folder.path)
                 }
             }
             if folder != nil, let avoid = title.avoid {
                 Label(avoid, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10))
+                    .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                    .font(.system(size: 11))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -118,21 +181,20 @@ struct OwnGameRow: View {
                (modId == "iwpad" || modId == "mw2enhanced_iwpad" || modId == "cod1plus_iwpad"),
                let iwPadWarn = AppState.iwPadIncompatibilityMessage(for: title.id, in: folder) {
                 Label(iwPadWarn, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10))
+                    .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                    .font(.system(size: 11))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if folder != nil, let known = title.known {
                 Label(known, systemImage: "info.circle")
-                    .font(.system(size: 10))
-                    .opacity(0.6)
+                    .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                    .font(.system(size: 11))
+                    .opacity(0.7)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if folder != nil && isMW19 {
-                Label("Note: Some pre-rendered cutscenes may occasionally appear pixelated.", systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.yellow.opacity(0.9))
-                    .fixedSize(horizontal: false, vertical: true)
+            if title.id == "mw2r", let folder {
+                MW2ROfflineCheck(folder: folder.path, battleNet: false)
             }
         }
         .foregroundStyle(.white)
@@ -153,23 +215,33 @@ struct OwnGameRow: View {
             let otherModes = title.additionalModes.filter { state.ownHasExecutable($0.exe, in: folder) }
             let chosenFix = state.ownMod(title)?.id
             let restriction = SteamTitle.modeRestriction(title.id, title.mode.id, fix: chosenFix)
-            if mw19MissingGPTK4 {
-                Button { state.showBO7GPTK4Sheet = true } label: {
+            if missingGPTK4 {
+                Button {
+                    if isMW19 {
+                        state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: true, folderPath: folder.path)
+                    } else {
+                        state.showBO7GPTK4Sheet = true
+                    }
+                } label: {
                     Label("Import GPTK 4…", systemImage: "shippingbox.and.arrow.backward.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
                 .disabled(state.running != nil || state.progress != nil)
-                .help("Import Apple Game Porting Toolkit 4 (D3DMetal 4) from your Apple Developer .dmg to run Call of Duty: Modern Warfare")
+                .accessibilityLabel("Import GPTK 4 for \(title.title)")
+                .help("Import Apple Game Porting Toolkit 4 (D3DMetal 4\(isMW4 ? " + CrossArchitecture" : "")) from your Apple Developer .dmg to run \(title.title)")
             } else if let restriction {
                 Button { state.playOwn(title) } label: { Label(title.mode.title, systemImage: title.mode.symbol) }
                     .buttonStyle(.bordered)
                     .disabled(true)
+                    .accessibilityLabel("\(title.mode.title), \(title.title)")
+                    .accessibilityHint(restriction)
                     .help(restriction)
             } else {
                 Button { state.playOwn(title) } label: { Label(title.mode.title, systemImage: title.mode.symbol) }
                     .buttonStyle(.borderedProminent)
                     .disabled(!isReady || state.running != nil || state.progress != nil)
+                    .accessibilityLabel("\(title.mode.title), \(title.title)")
             }
             if let part = otherModes.first {
                 let reason = SteamTitle.modeRestriction(title.id, part.id, fix: chosenFix)
@@ -177,6 +249,8 @@ struct OwnGameRow: View {
                     Label(part.title, systemImage: part.symbol)
                 }
                 .disabled(reason != nil || !isReady || state.running != nil || state.progress != nil)
+                .accessibilityLabel("\(part.title), \(title.title)")
+                .accessibilityHint(reason ?? "")
                 .help(reason ?? "")
                 if restriction != nil {
                     play.buttonStyle(.borderedProminent)
@@ -198,7 +272,8 @@ struct OwnGameRow: View {
                 Image(systemName: "slider.horizontal.3")
             }
             .buttonStyle(.bordered)
-            .help("\(title.title) settings (frame-rate cap and patches)")
+            .accessibilityLabel("Settings for \(title.title)")
+            .help("Settings for \(title.title)")
             Menu {
                 Button("Settings…") {
                     state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: true, folderPath: folder.path)
@@ -237,14 +312,18 @@ struct OwnGameRow: View {
                 Divider()
                 Button("Forget folder", role: .destructive) { state.forgetOwnFolder(for: title) }
                     .disabled(state.running != nil || state.progress != nil)
+                    .help("Remove this folder from Siliconium and keep the game files on disk.")
             } label: { Image(systemName: "ellipsis.circle") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("More actions for \(title.title)")
+            .help("More actions for \(title.title)")
         } else {
             Button { state.chooseOwnFolder(for: title) } label: {
                 Label("Choose Folder…", systemImage: "folder.badge.plus")
             }
             .buttonStyle(.borderedProminent)
             .disabled(state.running != nil || state.progress != nil)
+            .accessibilityLabel("Choose folder for \(title.title)")
             .help("Choose your \(title.title) Windows game folder")
             if title.id == "mwr" {
                 Button { state.openHorizonMW(fromOwnFolder: nil) } label: {
@@ -275,9 +354,12 @@ struct OwnGameRow: View {
             }
             .fixedSize()
             .disabled(state.running != nil || state.progress != nil)
-            .help("A community fix used when this campaign starts. None: the game exactly as Siliconium plays it.")
+            .accessibilityLabel("Community fix for \(title.title)")
+            .accessibilityValue(chosen?.title ?? "None")
+            .help("Choose a community fix or select None to play without one.")
             Button { showModInfo.toggle() } label: { Image(systemName: "info.circle") }
                 .buttonStyle(.borderless)
+                .accessibilityLabel("About community fixes for \(title.title)")
                 .help("What each fix does")
                 .popover(isPresented: $showModInfo, arrowEdge: .bottom) { SteamModInfo(title: steamTileProxy) }
         }
@@ -286,7 +368,10 @@ struct OwnGameRow: View {
     private var statusText: String {
         if folder != nil {
             if !state.engineInstalled { return "Engine required" }
-            if mw19MissingGPTK4 { return "GPTK 4 required" }
+            if missingGPTK4 {
+                return isMW4 && state.bo7Status.gptk4Installed ? "CrossArch GPTK 4 required" : "GPTK 4 required"
+            }
+            if isMW19 && !state.iw8RuntimeReady(warzone: false) { return "Rosetta 2 required" }
             return "Ready"
         }
         return "Folder not set"

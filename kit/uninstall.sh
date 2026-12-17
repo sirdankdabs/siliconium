@@ -17,7 +17,8 @@
 #                       copy of a Steam download goes to the Trash (its profile
 #                       is kept)
 #   uninstall.sh iw8mod forget the IW8-Mod (Modern Warfare 2019) folder and its
-#                       switches, and trash its prefix-iw8 and iw8 engine clone
+#                       switches, and trash its private runtimes and caches
+#   uninstall.sh mw19   reset both runtimes and caches, keep the chosen folder
 #   uninstall.sh iw6    forget the Ghosts folder and trash its campaign prefix
 #   uninstall.sh boiii  forget the Black Ops III (Windows) folder
 #   uninstall.sh bo2s   Black Ops II campaign through Steam: Steam's prefix
@@ -42,11 +43,17 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 # Move to the Trash under a unique name.
 trash() {
-  local p=$1 name
-  [ -e "$p" ] || return 0
+  local p=$1 name dest n=1
+  [ -L "$p" ] || [ -e "$p" ] || return 0
   name="$(basename "$p") (Siliconium $(date '+%Y-%m-%d %H.%M.%S'))"
   mkdir -p "$HOME/.Trash"
-  mv "$p" "$HOME/.Trash/$name" || die "cannot move $p to the Trash"
+  # A cache and its log folder can have the same name (iw8-gptk4).
+  dest="$HOME/.Trash/$name"
+  while [ -L "$dest" ] || [ -e "$dest" ]; do
+    n=$((n + 1))
+    dest="$HOME/.Trash/$name $n"
+  done
+  mv "$p" "$dest" || die "cannot move $p to the Trash"
 }
 forget() {  # remove settings.conf lines
   local k
@@ -54,6 +61,43 @@ forget() {  # remove settings.conf lines
   for k in "$@"; do sed -i '' "/^$k=/d" "$home/settings.conf"; done
 }
 stop_games() { [ -x "$kit/launch.sh" ] && bash "$kit/launch.sh" stop >/dev/null 2>&1; true; }
+
+# Only stop servers belonging to the selected runtime. Native Wine normally
+# links bin to the shared engine, which is passed explicitly as a fallback.
+stop_iw8_server() {  # <prefix> <engine> [fallback engine]
+  local prefix=$1 engine
+  shift
+  [ ! -L "$prefix" ] && [ -d "$prefix" ] || return 0
+  for engine in "$@"; do
+    [ ! -L "$engine" ] && [ ! -L "$engine/bin" ] &&
+      [ ! -L "$engine/bin/wineserver" ] && [ -x "$engine/bin/wineserver" ] || continue
+    WINEPREFIX="$prefix" "$engine/bin/wineserver" -k 2>/dev/null || true
+    return 0
+  done
+}
+
+trash_iw8_metal() {  # <mw19|iw8mod|iw8mod.144>
+  local root backend mode
+  root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
+  root=${root%/}
+  [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
+  # Custom SIL_HOME test sandboxes must not trash the normal user's caches.
+  case "$home" in
+    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium") ;;
+    *) [[ "$root" = "$home"/* ]] || return 0 ;;
+  esac
+  # Older versions used the Metal version number instead of the MTL4 flag.
+  for backend in rosetta crossarch; do
+    for mode in 0 1 3 4; do
+      trash "$root/io.siliconium.$1.$backend.mtl$mode"
+    done
+  done
+}
+
+trash_iw8_engine() {
+  local p
+  for p in "$1" "$1.old" "$1.new" "$1".tmp.?????? "$1.pid"; do trash "$p"; done
+}
 
 case "${1:-}" in
 waw)
@@ -167,53 +211,95 @@ horizonmw)
   for c in "$home/horizonmw"/*; do [ "${c##*/}" = kept ] || trash "$c"; done
   step "Horizon MW can be set up again"
   ;;
-iw8mod)
-  [ ! -d "$home/prefix-iw8" ] ||
-    WINEPREFIX="$home/prefix-iw8" "$home/engine/bin/wineserver" -k 2>/dev/null
-  pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
-  pkill -TERM -f 'iw8-fex-engine/MetalSharp-Wine\.app' 2>/dev/null || true
-  step "Removing the IW8-Mod setup"
-  forget IW8MOD_DIR IW8MOD_GPTK4 IW8MOD_BINK_FIX IW8MOD_D3DM_FAST_IR IW8MOD_HUD IW8MOD_FEX IW8MOD_RETINA_SCALE IW8MOD_PERF_TUNE IW8MOD_BORDERLESS IW8MOD_HIDE_CONSOLE IW8MOD_VRAM_BUDGET IW8MOD_RENDER_PERCENT IW8MOD_NOP_FIX IW8MOD_D3DMETAL IW8MOD_AVX IW8MOD_DISPLAY_MODE
-  trash "$home/prefix-iw8"
-  trash "$home/cache/iw8-engine"
-  trash "$home/cache/iw8-gptk4-engine"
-  trash "$home/cache/iw8-gptk4"
-  trash "$home/logs/iw8-gptk4"
-  trash "$home/prefix-iw8-fex"
-  trash "$home/prefix-iw8-fex.linuxhost-home"
-  trash "$home/cache/iw8-fex-engine"
-  trash "$home/logs/iw8-linuxhost"
-  step "IW8-Mod can be set up again"
+iw8mod|mw19)
+  # Never traverse a redirected cache or logs directory during a reset.
+  for d in "$home" "$home/cache" "$home/logs" "$home/settings.conf" "$HOME/.Trash"; do
+    [ ! -L "$d" ] || die "Cannot reset an IW8 runtime through a symbolic link ($d)."
+  done
+  if [ "$1" = mw19 ]; then
+    id=mw19
+    title="Modern Warfare (2019)"
+    native=prefix-mw19-native
+    cache=mw19-native
+  else
+    id=iw8
+    title=IW8-Mod
+    native=prefix-iw8
+    cache=iw8-gptk4
+  fi
+  step "Removing the $title runtime setup"
+  stop_iw8_server "$home/$native" "$home/cache/$cache-engine" "$home/engine"
+  stop_iw8_server "$home/prefix-$id-crossarch" "$home/cache/$id-crossarch-engine"
+  if [ "$1" = mw19 ]; then
+    # This is the runtime reset action. Users can launch again from OWN_MW19_DIR.
+    forget '[[:space:]]*MW19_[A-Z0-9_]*[[:space:]]*' '[[:space:]]*STEAM_MW19_[A-Z0-9_]*[[:space:]]*'
+  else
+    # Stop 1.44 with the same engines before moving any shared runtime.
+    stop_iw8_server "$home/prefix-iw8-144" "$home/cache/iw8-gptk4-engine" "$home/engine"
+    stop_iw8_server "$home/prefix-iw8-crossarch-144" "$home/cache/iw8-crossarch-engine"
+    pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
+    pkill -TERM -f 'iw8-fex-engine/MetalSharp-Wine\.app' 2>/dev/null || true
+    forget '[[:space:]]*IW8MOD_[A-Z0-9_]*[[:space:]]*'
+    trash "$home/prefix-iw8-144"
+    trash "$home/prefix-iw8-crossarch-144"
+    for fex_prefix in "$home/prefix-iw8-fex" "$home/prefix-iw8-fex-144"; do
+      trash "$fex_prefix"
+      trash "$fex_prefix.linuxhost-home"
+    done
+    trash_iw8_metal iw8mod.144
+    trash_iw8_engine "$home/cache/iw8-engine"
+    trash_iw8_engine "$home/cache/iw8-fex-engine"
+    trash "$home/logs/iw8-linuxhost"
+    trash "$home/logs/iw8-gptk4"
+  fi
+  trash "$home/$native"
+  trash "$home/prefix-$id-crossarch"
+  trash_iw8_engine "$home/cache/$cache-engine"
+  trash_iw8_engine "$home/cache/$id-crossarch-engine"
+  trash "$home/cache/$cache"
+  trash "$home/cache/$id-crossarch"
+  trash_iw8_metal "$1"
+  [ "$1" != mw19 ] || trash "$home/logs/mw19"
+  for log in "$home/logs/$1.log" "$home/logs/$1-wineboot.log" "$home/logs/$1"-*-wineboot.log; do
+    trash "$log"
+  done
+  step "$title runtime can be set up again (game files were kept)"
   ;;
 bo7)
   [ ! -d "$home/prefix-bo7-native" ] ||
-    WINEPREFIX="$home/prefix-bo7-native" "$home/engine/bin/wineserver" -k 2>/dev/null
+    WINEPREFIX="$home/prefix-bo7-native" "$home/engine/bin/wineserver" -k 2>/dev/null || true
+  [ ! -d "$home/prefix-bo7-crossarch" ] || [ ! -x "$home/cache/bo7-crossarch-engine/bin/wineserver" ] ||
+    WINEPREFIX="$home/prefix-bo7-crossarch" "$home/cache/bo7-crossarch-engine/bin/wineserver" -k 2>/dev/null || true
   pkill -TERM -f 'metalsharp-apps/Kronos-BO7' 2>/dev/null || true
   pkill -TERM -f 'bo7-kronos-wine' 2>/dev/null || true
   pkill -TERM -f 'KronosLauncher\.exe' 2>/dev/null || true
   pkill -TERM -f 'cod25-cod\.exe' 2>/dev/null || true
   step "Removing the Black Ops 7 runtime setup"
-  forget BO7_DIR BO7_GRAPHICS BO7_ENGINE BO7_FRAMEGEN BO7_FG_QUALITY BO7_RES BO7_HUD BO7_USE_LAUNCHER BO7_RETINA_SCALE BO7_METALFX BO7_FEX_DISKCACHE BO7_WINEHAGS BO7_HIDMOUSE
+  forget BO7_DIR BO7_GRAPHICS BO7_ENGINE BO7_D3DM_MTL4 BO7_FRAMEGEN BO7_FG_QUALITY BO7_RES BO7_HUD BO7_USE_LAUNCHER BO7_RETINA_SCALE BO7_METALFX BO7_FEX_DISKCACHE BO7_WINEHAGS BO7_HIDMOUSE
   trash "$home/prefix-bo7-native"
   trash "$home/cache/bo7-native-engine"
   trash "$home/cache/bo7-native"
+  trash "$home/prefix-bo7-crossarch"
+  trash "$home/cache/bo7-crossarch-engine"
+  trash "$home/cache/bo7-crossarch"
+  trash "$home/cache/bo7-crossarch-downloads"
   trash "$home/prefix-bo7-fex"
   trash "$home/prefix-bo7-fex.linuxhost-home"
   trash "$home/cache/bo7-kronos-wine"
   trash "$home/logs/bo7-kronos"
   step "Black Ops 7 runtime can be set up again (game files were kept)"
   ;;
-mw19)
-  [ ! -d "$home/prefix-mw19-native" ] ||
-    WINEPREFIX="$home/prefix-mw19-native" "$home/engine/bin/wineserver" -k 2>/dev/null
-  pkill -TERM -f 'C:\\mw2019\\ModernWarfare\.exe' 2>/dev/null || true
-  step "Removing the Modern Warfare (2019) runtime setup"
-  forget MW19_METALFX MW19_BINK_FIX MW19_D3DM_FAST_IR MW19_PERF_TUNE MW19_HUD MW19_RES MW19_WORKERS MW19_VRAM_SCALE MW19_MAX_FPS MW19_D3DM_MTL4
-  trash "$home/prefix-mw19-native"
-  trash "$home/cache/mw19-native-engine"
-  trash "$home/cache/mw19-native"
-  trash "$home/logs/mw19"
-  step "Modern Warfare (2019) runtime can be set up again (game files were kept)"
+mw4)
+  [ ! -d "$home/prefix-mw4-crossarch" ] || [ ! -x "$home/cache/mw4-crossarch-engine/bin/wineserver" ] ||
+    WINEPREFIX="$home/prefix-mw4-crossarch" "$home/cache/mw4-crossarch-engine/bin/wineserver" -k 2>/dev/null || true
+  pkill -TERM -if '(^|[[:space:]"])C:\\mw4\\(sp26\\)?sp26-cod\.exe([[:space:]"]|$)' 2>/dev/null || true
+  step "Removing the Modern Warfare 4 runtime setup"
+  forget MW4_D3DM_MTL4 MW4_METALFX MW4_DLSS_FG MW4_REFLECTION_STAGES MW4_DIALOGUE_KEYS MW4_PERF_TUNE MW4_HUD MW4_RES MW4_MAX_FPS MW4_MAX_DRAWABLES MW4_D3DM_BOUNDS_CHECK MW4_D3DM_SAMPLE_NAN_TO_ZERO MW4_D3DM_FLUSH_POS_INF_TO_NAN MW4_D3DM_POSITION_INVARIANCE MW4_AIR_DISCARD_NORETURN MW4_METALFE_REASSOCIATE MW4_AGX3_HOIST STEAM_MW4_MAXFPS STEAM_MW4_DISPLAY_MODE
+  trash "$home/prefix-mw4-crossarch"
+  trash "$home/cache/mw4-crossarch-engine"
+  trash "$home/cache/mw4-crossarch"
+  trash "$home/logs/mw4"
+  step "Modern Warfare 4 runtime can be set up again (game files were kept)"
   ;;
 iw6)
   [ ! -d "$home/prefix-iw6" ] ||
@@ -260,6 +346,6 @@ bo3)
   step "BO3 Mac Client removed"
   ;;
 *)
-  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw7mod | horizonmw | iw8mod | bo7 | mw19 | iw6 | bo2s | bo2c | boiii | all | bo3"
+  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw7mod | horizonmw | iw8mod | bo7 | mw19 | mw4 | iw6 | bo2s | bo2c | boiii | all | bo3"
   ;;
 esac

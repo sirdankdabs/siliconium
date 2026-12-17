@@ -1,0 +1,140 @@
+#!/bin/bash
+# Exercise launch policy without opening Wine, the display or a real game.
+set -euo pipefail
+kit=${KIT:-"$(cd "$(dirname "$0")/../kit" && pwd)"}
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/mw19-graphics.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+sed -n '/^mw19_resolve_engine() {/,/^}/p; /^mw19_crossarch_metal() {/,/^}/p' "$kit/mw19.sh" > "$tmp/functions.sh"
+. "$tmp/functions.sh"
+mw19_has_gptk4_crossarch() { return 0; }
+test "$(MW19_ENGINE=auto mw19_resolve_engine)" = rosetta
+test "$(MW19_ENGINE=rosetta mw19_resolve_engine)" = rosetta
+test "$(MW19_ENGINE=arm64 mw19_resolve_engine)" = crossarch
+mw19_has_gptk4_crossarch() { return 1; }
+test "$(MW19_ENGINE=crossarch mw19_resolve_engine)" = rosetta
+echo 'PASS MW19 ARM64 selection and Rosetta fallback'
+(
+  sed -n '/^die() {/p; /^mw19_crossarch_result() {/,/^}/p' "$kit/mw19.sh" > "$tmp/result.sh"
+  . "$tmp/result.sh"
+  name=20261216T175108-crossarch-16496.log
+  for rc in 0 137 143; do
+    mw19_crossarch_result "$rc" "$tmp/$name" D3DMetal-4.0b4 3 1
+    test ! -e "$tmp/$name"
+  done
+  if (mw19_crossarch_result 66 "$tmp/$name" D3DMetal-4.0b4 3 1) 2>"$tmp/error"; then exit 1; fi
+  grep -Fq 'Wine ARM64 CrossArch · D3DMetal-4.0b4 · Metal 3 · service at launch=RUNNING · exit=66' "$tmp/$name"
+  grep -Fq "ERROR: Modern Warfare exited under Wine ARM64 (code 66)." "$tmp/error"
+  grep -Fq "See logs/mw19/$name." "$tmp/error"
+  echo 'Earlier Wine output' > "$tmp/$name"
+  if (mw19_crossarch_result 7 "$tmp/$name" D3DMetal-4.0b4 4 0) 2>"$tmp/error"; then exit 1; fi
+  grep -Fq 'Earlier Wine output' "$tmp/$name"
+  grep -Fq 'Metal 4 · service at launch=unchecked · exit=7' "$tmp/$name"
+  ! grep -Fq 'discord_game_sdk' "$tmp/error"
+)
+echo 'PASS MW19 ARM64 session log retains Wine output, startup state and game exit code'
+(
+  sed -n '/^mw19_crossarch_sc() {/,/^}/p; /^mw19_crossarch_service_ready() {/,/^}/p' "$kit/mw19.sh" > "$tmp/service.sh"
+  . "$tmp/service.sh"
+  home="$tmp"
+  mkdir "$home/logs"
+  log="$home/logs/mw19.log"
+  sleep() { :; }
+  fixture_wine() {
+    test "$1:$3:$WINEDEBUG" = sc:example:-all,err+sc || return 1
+    # A daemon can keep sc's stderr open long after its parent exits.
+    test -f /dev/fd/2 || return 1
+    echo "$2" >> "$tmp/calls"
+    local n response
+    n=$(awk 'END {print NR}' "$tmp/calls")
+    response=$(sed -n "${n}p" "$tmp/replies")
+    case "$response" in
+      missing) echo '012c:err:sc:query_service failed to open service 1060' >&2; return 36 ;;
+      created) test "$*" = 'sc create example type= kernel start= demand binPath= C:\foo.sys'; return ;;
+      timeout) echo '012c:err:sc:wmain failed to start service 1053' >&2; return 29 ;;
+      denied) echo '012c:err:sc:query_service failed to open service 5' >&2; return 5 ;;
+      wrong) printf 'SERVICE_NAME: another\r\nSTATE : 4 RUNNING\r\n'; return ;;
+      ambiguous) printf 'STATE : 1 STOPPED\r\n'; response='4 RUNNING' ;;
+      error) printf 'SERVICE_NAME: example\r\nSTATE : 4 RUNNING\r\n'; return 1 ;;
+    esac
+    printf 'SERVICE_NAME: example\r\n        TYPE : 1  \r\n        STATE              : %s\r\n' "$response"
+    printf '        WIN32_EXIT_CODE    : 0  (0x0)\r\n        SERVICE_EXIT_CODE  : 0  (0x0)\r\n        WAIT_HINT : 0x2710\r\n'
+  }
+  check_service() {
+    local expected=$1 calls=$2 rc=0
+    shift 2
+    printf '%s\n' "$@" > "$tmp/replies"
+    : > "$tmp/calls"
+    : > "$log"
+    mw19_crossarch_service_ready fixture_wine example 'C:\foo.sys' || rc=$?
+    test "$rc" = "$expected"
+    test "$(paste -sd ' ' "$tmp/calls")" = "$calls"
+    test "$(awk 'END {print NR}' "$log")" = "$(awk 'END {print NR}' "$tmp/calls")"
+    ! compgen -G "$home/logs/.mw19-sc.*" >/dev/null || return 1
+  }
+  running='4  RUNNING' pending='2  START_PENDING' stopped='1  STOPPED'
+  check_service 0 query "$running"
+  check_service 0 'query query' "$pending" "$running"
+  check_service 0 'query create start query' missing created "$running" "$running"
+  check_service 0 'query start query query' "$stopped" "$pending" "$pending" "$running"
+  check_service 1 'query start query query query' "$stopped" timeout "$stopped" "$stopped" "$stopped"
+  grep -q 'sc start example rc=29 .*failed to start service 1053' "$log"
+  grep -q 'state=STOPPED WIN32_EXIT_CODE=0 SERVICE_EXIT_CODE=0 WAIT_HINT=0x2710' "$log"
+  check_service 1 'query start query' "$stopped" "$running" denied
+  check_service 1 'query create' missing denied
+  # A pending service must time out after ten polls without a second start.
+  polls=query replies=("$pending")
+  for _ in {1..10}; do
+    polls="$polls query"
+    replies+=("$pending")
+  done
+  check_service 1 "$polls" "${replies[@]}"
+  for response in denied wrong ambiguous error '1 RUNNING' ''; do
+    check_service 1 query "$response"
+  done
+)
+echo 'PASS MW19 verifies ARM64 service state, bounded retries and native sc errors'
+unset MW19_D3DM_MTL4 MW19_D3DM_FAST_IR MW19_D3DM_BOUNDS_CHECK MW19_D3DM_SAMPLE_NAN_TO_ZERO \
+  MW19_D3DM_FLUSH_POS_INF_TO_NAN MW19_D3DM_POSITION_INVARIANCE MW19_FLUSH_FRAG_NAN MW19_MAX_DRAWABLES MW19_CA_DRAWABLES
+check_metal() {
+  mw19_crossarch_metal
+  test "$D3DM_MTL4:$WINE_METAL_MAX_DRAWABLES:$D3DM_BOUNDS_CHECK:$D3DM_SAMPLE_NAN_TO_ZERO:$D3DM_FLUSH_POS_INF_TO_NAN:$D3DM_POSITION_INVARIANCE:$flush_frag_nan" = "$1"
+  test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.mw19.crossarch.mtl$D3DM_MTL4"
+}
+chip_gen=1 mem_gb=16 pcores=8 gpu_cores=16
+check_metal 0:3:1:1:1:1:1
+MW19_CA_DRAWABLES=2 check_metal 0:2:1:1:1:1:1
+MW19_CA_DRAWABLES=2 MW19_MAX_DRAWABLES=3 check_metal 0:3:1:1:1:1:1
+MW19_CA_DRAWABLES=4 check_metal 0:3:1:1:1:1:1
+MW19_D3DM_MTL4=1 MW19_MAX_DRAWABLES=2 check_metal 1:2:1:1:1:1:1
+MW19_D3DM_FAST_IR=1 MW19_D3DM_BOUNDS_CHECK=1 check_metal 0:3:1:0:0:0:0
+MW19_D3DM_FLUSH_POS_INF_TO_NAN=0 MW19_D3DM_SAMPLE_NAN_TO_ZERO=0 check_metal 0:3:1:0:0:1:1
+chip_gen=2
+check_metal 0:2:1:1:1:1:1
+MW19_CA_DRAWABLES=3 check_metal 0:3:1:1:1:1:1
+echo 'PASS MW19 Metal 3, shader defaults, M1 Pro drawables and explicit overrides'
+. "$kit/tools/iw8-crossarch-abi.sh"
+eng="$tmp/engine"
+mkdir -p "$eng/lib/wine/aarch64-windows"
+touch "$eng/lib/wine/aarch64-windows/"{ntdll,libcrossarchitecture}.dll
+mkdir -p "$eng/lib/wine/aarch64-unix" "$eng/lib/external/CrossArchitecture.framework"
+touch "$tmp/mw" "$tmp/wz" "$eng/lib/wine/aarch64-unix/libcrossarchitecture.so" "$eng/lib/external/CrossArchitecture.framework/CrossArchitecture"
+sil_digest_file() {
+  case "${1##*/}" in
+    ntdll.dll) echo "${wine_override:-4b8ce816a6bd1d9845366104b3f49fbc7749d019a1976876cbdc24dbec1fe8ac}" ;;
+    libcrossarchitecture.dll) echo ac9f3084ebac6506b8712608d78b3bb4afe198edd393106d74df9a09ba3d8144 ;;
+    mw) echo f2db05ac8b69e6a4042c896a8cabe03b3074e2df72cf610de606b76f6bdd192a ;;
+    wz) echo 742af29b060f94c3ff22b8c638455f927721836aee4c6b80f3525c2e633db997 ;;
+    libcrossarchitecture.so) echo 66bbc0c74a120be7dd4b15f42e73508127dfedfd0dd72deb0d104e817f9d1a33 ;;
+    CrossArchitecture) echo "${override:-124d02333d0f2dc4c282f6791e7dd0561fd3bd3101ebbdd2863866ba86efe0c9}" ;;
+  esac
+}
+test "$(sil_iw8_crossarch_abi mw167 "$tmp/mw" "$eng")" = mw167
+test "$(sil_iw8_crossarch_abi wz144 "$tmp/wz" "$eng")" = wz144
+test -z "$(sil_iw8_crossarch_abi wz144 "$tmp/mw" "$eng")"
+test -z "$(sil_iw8_crossarch_abi wz164 "$tmp/wz" "$eng")"
+test -z "$(override=changed sil_iw8_crossarch_abi mw167 "$tmp/mw" "$eng")"
+test -z "$(wine_override=changed sil_iw8_crossarch_abi wz144 "$tmp/wz" "$eng")"
+rm "$eng/lib/wine/aarch64-windows/libcrossarchitecture.dll"
+test -z "$(sil_iw8_crossarch_abi mw167 "$tmp/mw" "$eng")"
+test -z "$(sil_iw8_crossarch_abi mw167 "$tmp/mw" "$tmp/missing")"
+echo 'PASS exact runtime and build selection, no Caldera opt-in'

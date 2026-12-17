@@ -1,0 +1,12 @@
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -239,7 +239,8 @@
+ 
+             if (!enable_app_nap)
+             {
+-                [[[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
++                [[[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep |
++                                                                       NSActivityLatencyCritical
+                                                                 reason:@"Running Windows program"] retain]; // intentional leak
+             }
+ 

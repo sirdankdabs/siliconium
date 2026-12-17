@@ -41,6 +41,23 @@ PATH="$tmp/bin:$PATH" SIL_HOME="$tmp" "$tmp/launch.sh" stop bo2-prep
 printf '%s -k\n%s -w\n' "$tmp/prefix" "$tmp/prefix" | cmp - "$tmp/stops"
 echo "Scoped BO2 stop test passed"
 
+# An idle prewarm should trim only oversized, visible logs in the top directory.
+mkdir -p "$tmp/logs/subdir"
+dd if=/dev/zero bs=1048576 count=2 2>/dev/null > "$tmp/logs/exact.log"
+large="$tmp/logs/over size.log"
+cp "$tmp/logs/exact.log" "$large"
+printf '\nlatest entry\n' >> "$large"
+for file in subdir/nested.log .hidden.log unrelated.txt; do cp "$large" "$tmp/logs/$file"; done
+inode=$(stat -f %i "$large")
+env -i PATH="/usr/bin:/bin" HOME="$tmp" SIL_HOME="$tmp" "$tmp/launch.sh" prewarm
+[[ $(stat -f %z "$tmp/logs/exact.log") = 2097152 ]]
+[[ $(stat -f %i "$large") = "$inode" && $(stat -f %z "$large") -lt 2097152 ]]
+grep -aq 'latest entry' "$large"
+for file in subdir/nested.log .hidden.log unrelated.txt; do
+  [[ $(stat -f %z "$tmp/logs/$file") -gt 2097152 ]]
+done
+echo "Idle log trimming tests passed"
+
 # Exercise the Plutonium launcher's separate configuration path without Wine.
 wine_dir="$tmp/engine/lib/wine/x86_64-unix"
 pl_bin="$tmp/prefix/drive_c/users/crossover/AppData/Local/Plutonium/bin"
