@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.8 - IW4X window-switching fix and broader controller detection
+
+### Modern Warfare 4 and Black Ops 7
+
+Improved controller detection for DualShock 4, 8BitDo, and other third-party controllers on the CrossArch and Rosetta runtimes. Wine now disables raw IOHID hijacking globally so all controllers route cleanly through SDL2 to XInput, enables macOS background `GameController` event delivery for `winedevice.exe`, and falls back automatically to Apple's `GameController` framework when macOS Input Monitoring is not granted.
+
+*Note for 8BitDo Ultimate 2.4 GHz dongle users:* macOS does not include a driver for USB X-Input dongles; switch the controller/dongle to **D-Input** or **Bluetooth** mode, and select **Controller** under **Settings → Controller → Aiming Input Device** in game.
+
+### Modern Warfare 2 (IW4X)
+
+Fixed multi-second freezes when switching windows or tabs with IW4X open in windowed or borderless mode under `mtld3d` by using unpaced presentation with in-engine frame capping (`com_maxfps`) instead of paced presents that stall while covered. New IW4X installs also default cleanly to `r_displayMode "fullscreen"`.
+
 ## 1.5.7 - MW4 icons and unpacking, BO7 Metal 4 fixes and Warzone Bot Manager
 
 ### Modern Warfare 4

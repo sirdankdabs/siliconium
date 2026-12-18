@@ -626,12 +626,22 @@ mw4_launch() {
   export WINE_MAC_MOUSELOOK="${WINE_MAC_MOUSELOOK:-2}"
   export GST_REGISTRY_1_0="$mw4_ca_cache/gstreamer-registry.bin"
   export WINEDEBUG="${WINEDEBUG:--all}"
+  # winedevice.exe is a background LSUIElement service: enable GCController
+  # background event delivery so SDL2's MFI driver works without foreground focus.
+  export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS="${SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:-1}"
   if [ -z "${SDL_JOYSTICK_HIDAPI+x}" ]; then
-    export SDL_JOYSTICK_HIDAPI_PS4="${SDL_JOYSTICK_HIDAPI_PS4:-1}"
-    export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE="${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:-1}"
-    export SDL_JOYSTICK_HIDAPI_PS5="${SDL_JOYSTICK_HIDAPI_PS5:-1}"
-    export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE="${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE:-1}"
-    export SDL_JOYSTICK_HIDAPI_SWITCH="${SDL_JOYSTICK_HIDAPI_SWITCH:-1}"
+    # Without macOS Input Monitoring, SDL2's HIDAPI driver claims PS4/PS5/Switch
+    # away from GCController (MFI) and then fails to open Bluetooth HID with
+    # kIOReturnNotPermitted. Fall back to MFI + IOKit when not granted.
+    if /usr/bin/python3 -I -c 'import ctypes, sys; cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"); cg.CGPreflightListenEventAccess.restype = ctypes.c_bool; sys.exit(0 if cg.CGPreflightListenEventAccess() else 1)' 2>/dev/null; then
+      export SDL_JOYSTICK_HIDAPI_PS4="${SDL_JOYSTICK_HIDAPI_PS4:-1}"
+      export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE="${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:-1}"
+      export SDL_JOYSTICK_HIDAPI_PS5="${SDL_JOYSTICK_HIDAPI_PS5:-1}"
+      export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE="${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE:-1}"
+      export SDL_JOYSTICK_HIDAPI_SWITCH="${SDL_JOYSTICK_HIDAPI_SWITCH:-1}"
+    else
+      export SDL_JOYSTICK_HIDAPI=0
+    fi
   fi
 
   # Bind MW4's bundled x86_64 MSVC CRT DLLs cleanly for ARM64EC CrossArch
@@ -725,6 +735,7 @@ Windows Registry Editor Version 5.00
 "TdrDdiDelay"=dword:0000001e
 
 [HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus]
+"DisableHidraw"=dword:00000001
 "Enable SDL"=dword:00000001
 "Map Controllers"=dword:00000001
 

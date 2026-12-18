@@ -4199,7 +4199,7 @@ elif [ "$t" = iw4 ]; then
   mkdir -p "$players"
   cfg="$players/iw4x_config.cfg"
   on IW4_GRAPHICS && defaults_once "$cfg" "$players/.sil-defaults-iw4x_config.cfg" \
-    r_fullscreen 1 r_noborder 0 r_mode "${desktop:-1920x1080}" r_vsync 1 \
+    r_fullscreen 1 r_displayMode fullscreen r_noborder 0 r_mode "${desktop:-1920x1080}" r_vsync 1 \
     r_aaSamples 4 r_picmip_manual 0 r_texFilterAnisoMax 16
   [ -f "$cfg" ] || : > "$cfg"
   # Use the D3D9Ex device path for IW4X under DXVK.
@@ -4309,6 +4309,21 @@ if [ "$t" = iw4 ] && [ "$display_1x_unavailable" = 1 ]; then
   # does not exist. Borderless keeps the current macOS display mode.
   set_or_add "$gamecfg" r_fullscreen 0
   set_or_add "$gamecfg" r_noborder 1
+fi
+if [ "$t" = iw4 ] && [ "$mtld3d_active" = 1 ] && [ -f "$gamecfg" ] &&
+   grep -Eq '^seta r_fullscreen "0"|^seta r_displayMode "windowed' "$gamecfg"; then
+  # Windowed / borderless IW4X stays unhidden behind other apps on Cmd-Tab
+  # (SIL_HIDE_ON_DEACTIVATE only hides fullscreen windows). While covered,
+  # macOS can stop delivering CoreAnimation presented callbacks while the
+  # window still reads visible, causing mtld3d's paced present
+  # (present.maxFps > 0 + maxFrameLatency=1) to stall Present() for 1 s per
+  # frame (up to 16 frames) on tab/window switches. Use unpaced presents and
+  # cap FPS in-engine via com_maxfps instead.
+  mtld3d_cfg=$(printf '%s' "$mtld3d_cfg" | sed -E 's/present\.maxFps=[0-9]+/present.maxFps=0/')
+  set_env MTLD3D_CONFIG "$mtld3d_cfg"
+  if [[ ${maxfps:-0} =~ ^[1-9][0-9]*$ ]]; then
+    set_or_add "$gamecfg" com_maxfps "$maxfps"
+  fi
 fi
 
 # "Set Optimal Settings?" (asked when the game thinks the hardware changed,
