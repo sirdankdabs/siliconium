@@ -461,7 +461,7 @@ relay_setup() {
     while read -r id parts; do
       for p in $parts; do overlay_apps+=("${p%%:*}"); done
     done < <(catalog)
-    python3 -IB "$kit/tools/steam-launch-options.py" "$steamdir" 'C:\\users\\Public\\Siliconium\\silrelay.exe' \
+    /usr/bin/python3 -IB "$kit/tools/steam-launch-options.py" "$steamdir" 'C:\\users\\Public\\Siliconium\\silrelay.exe' \
       $launch_apps --overlay "${overlay_apps[@]}" 2> /dev/null ||
       printf '%s\n' 'Warning: could not update Steam overlay or launch settings.' >&2
   fi
@@ -579,6 +579,9 @@ load_owned() {
 }
 case "${1:-}" in
   library|lookup|state|gamedir|detect) prepare_scan "$1" ;;
+  setup|open|start|ready|launch|download|download-all|download-tool|store|workshop|sync-ownership|add-library|remove-library|cancel-download)
+    [ -f "$kit/tools/sync-dxmt.sh" ] && . "$kit/tools/sync-dxmt.sh" && install_own_winemetal || true
+    ;;
 esac
 
 case "${1:-}" in
@@ -619,7 +622,9 @@ setup)
       https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe || {
       rm -f "$downloads/SteamSetup.exe.part"; die "cannot download Steam"; }
     mv -f "$downloads/SteamSetup.exe.part" "$downloads/SteamSetup.exe"
-    strings -a "$downloads/SteamSetup.exe" | grep -q "Valve Corp" || { rm -f "$downloads/SteamSetup.exe"; die "unexpected Steam installer"; }
+    # grep reads the file itself: `strings | grep -q` ends strings early with
+    # SIGPIPE, which pipefail counts as a failure (exit 141).
+    LC_ALL=C grep -aq "Valve Corp" "$downloads/SteamSetup.exe" || { rm -f "$downloads/SteamSetup.exe"; die "unexpected Steam installer"; }
     step "Installing Steam for Windows"
     "$wine" "$downloads/SteamSetup.exe" /S > /dev/null 2>&1
     "$WINESERVER" -w

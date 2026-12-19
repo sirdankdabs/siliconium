@@ -20,6 +20,10 @@ sil_native_overlay() {
     [ "$bn" != ntdll.so ] || f=$selected
     # The initial stage links back to the base engine. Never write through it.
     rm -f "$dest/$bn" && cp "$f" "$dest/$bn" && chmod 755 "$dest/$bn" || return 1
+    if [ "$bn" = winecoreaudio.so ]; then
+      /usr/bin/codesign --verify --strict "$dest/$bn" >/dev/null 2>&1 ||
+        /usr/bin/codesign -fs - "$dest/$bn" >/dev/null 2>&1 || return 1
+    fi
   done
   [ ! -L "$dest/ntdll.so" ] && cmp -s "$selected" "$dest/ntdll.so"
 }
@@ -85,7 +89,7 @@ sil_native_populate() {
       rm -f "$windows/$bn" && cp "$f" "$windows/$bn" || return 1
     done
   fi
-  for bn in d3d10.so d3d11.so d3d12.so d3d12core.so dxgi.so nvapi64.so nvngx.so nvngx-on-metalfx.so; do
+  for bn in d3d10.so d3d11.so d3d12.so d3d12core.so dxgi.so nvapi64.so nvngx.so _nvngx.so nvngx-on-metalfx.so; do
     ln -sfn "$gptk/external/libd3dshared.dylib" "$unix/$bn" || return 1
   done
   xattr -drs com.apple.quarantine "$stage" 2>/dev/null || true

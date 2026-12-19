@@ -1,0 +1,80 @@
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1154,9 +1154,10 @@
+  *         nested_exception_handler
+  */
+ EXCEPTION_DISPOSITION WINAPI nested_exception_handler( EXCEPTION_RECORD *rec, void *frame,
+-                                                       CONTEXT *context, void *dispatch )
++                                                       CONTEXT *context, DISPATCHER_CONTEXT_ARM64EC *dispatch )
+ {
+     if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return ExceptionContinueSearch;
++    dispatch->EstablisherFrame = ((DISPATCHER_CONTEXT_ARM64EC **)frame)[-2]->EstablisherFrame;
+     return ExceptionNestedException;
+ }
+ 
+@@ -1168,17 +1169,18 @@
+                                                       CONTEXT *context, void *dispatch, PEXCEPTION_ROUTINE handler )
+ {
+     asm( ".seh_proc call_seh_handler\n\t"
+-         "stp x29, x30, [sp, #-16]!\n\t"
+-         ".seh_save_fplr_x 16\n\t"
++         "stp x29, x30, [sp, #-32]!\n\t"
++         ".seh_save_fplr_x 32\n\t"
+          ".seh_endprologue\n\t"
+          ".seh_handler nested_exception_handler, @except\n\t"
++         "str x3, [sp, #16]\n\t"    /* frame[-2] = dispatch */
+          "mov x11, x4\n\t" /* handler */
+          "adr x10, $iexit_thunk$cdecl$i8$i8i8i8i8\n\t"
+          "adrp x16, __os_arm64x_dispatch_icall\n\t"
+          "ldr x16, [x16, #:lo12:__os_arm64x_dispatch_icall]\n\t"
+          "blr x16\n\t"
+          "blr x11\n\t"
+-         "ldp x29, x30, [sp], #16\n\t"
++         "ldp x29, x30, [sp], #32\n\t"
+          "ret\n\t"
+          ".seh_endproc" );
+ }
+@@ -1197,7 +1199,7 @@
+     DISPATCHER_CONTEXT_ARM64EC dispatch;
+     ARM64EC_NT_CONTEXT context;
+     NTSTATUS status;
+-    ULONG_PTR frame;
++    ULONG_PTR frame, nested_frame = 0;
+     DWORD res;
+ 
+     context.AMD64_Context = *orig_context;
+@@ -1230,7 +1232,8 @@
+                    dispatch.LanguageHandler, rec, dispatch.EstablisherFrame, orig_context, &dispatch );
+             res = call_seh_handler( rec, dispatch.EstablisherFrame, orig_context,
+                                     &dispatch, dispatch.LanguageHandler );
+-            rec->ExceptionFlags &= EXCEPTION_NONCONTINUABLE;
++            if (dispatch.EstablisherFrame == nested_frame)
++                rec->ExceptionFlags &= EXCEPTION_NONCONTINUABLE;
+             TRACE( "handler at %p returned %lu\n", dispatch.LanguageHandler, res );
+ 
+             switch (res)
+@@ -1242,6 +1245,7 @@
+                 break;
+             case ExceptionNestedException:
+                 rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
++                nested_frame = dispatch.EstablisherFrame;
+                 TRACE( "nested exception\n" );
+                 break;
+             case ExceptionCollidedUnwind:
+@@ -1260,6 +1264,8 @@
+                    teb_frame->Handler, rec, teb_frame, orig_context, &dispatch, context.Sp );
+             res = call_seh_handler( rec, (ULONG_PTR)teb_frame, orig_context,
+                                     &dispatch, (PEXCEPTION_ROUTINE)teb_frame->Handler );
++            if (dispatch.EstablisherFrame == nested_frame)
++                rec->ExceptionFlags &= EXCEPTION_NONCONTINUABLE;
+             TRACE( "TEB handler at %p returned %lu\n", teb_frame->Handler, res );
+ 
+             switch (res)
+@@ -1271,6 +1277,7 @@
+                 break;
+             case ExceptionNestedException:
+                 rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
++                nested_frame = dispatch.EstablisherFrame;
+                 TRACE( "nested exception\n" );
+                 break;
+             case ExceptionCollidedUnwind:

@@ -70,13 +70,13 @@
 #   IW5_GRAPHICS=0     Modern Warfare 3 keeps its own first-start video defaults
 #   IW5_ASYNC=0        MW3 shaders compile while drawing
 #   IW5_SHADER_CACHE=0 MW3 keeps no shader caches between runs
-#   IW5_PRELOAD=0      MW3 compiles a new map's shaders as play begins (short
-#                      freezes) instead of on its loading screen (Plutonium, Steam)
+#   IW5_PRELOAD=1      MW3 preloads a map's shaders on its loading screen
+#                      instead of instant map entry (default: off)
 #   IW5_METAL_PARALLEL=0  Metal compiles a few shaders at a time
 #   IW4_GRAPHICS=0     Modern Warfare 2 keeps its own first-start video defaults
 #   IW4_SCREEN=0       MW2 keeps the resolution set in the game
 #   IW4_PRELOAD=1      MW2 preloads a map's shaders while it loads: the first
-#                      visit takes longer to load and nothing appears late
+#                      visit takes longer to load and nothing appears late (default: off)
 #   WW2_PRELOAD=1      WWII's campaign preloads a mission's shaders while it loads
 #                      (~45 s longer; under DXMT nothing appears sooner in play)
 #   STEAM_SCREEN=0     Steam Library games keep a windowed mode chosen in their
@@ -109,7 +109,7 @@ kit=$(cd -- "$(dirname -- "$0")" && pwd)
 home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
 . "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/tools/migrate.sh"   # an install of the previous name
 if [ -f "$home/settings.conf" ]; then
-  while IFS='=' read -r k v; do
+  while IFS='=' read -r k v || [ -n "${k:-}" ]; do
     case "$k" in ''|\#*) continue ;; esac
     k=${k//[[:space:]]/}
     # Folder values are taken as written: a "#" or a trailing space can be
@@ -123,6 +123,12 @@ case "${1:-}:${2:-}" in
   stop:coldwar) exec /bin/bash "$kit/coldwar.sh" stop ;;
   own:bo6-sp|own:bo6-play|bo6:*) exec /bin/bash "$kit/bo6.sh" launch ;;
   stop:bo6) exec /bin/bash "$kit/bo6.sh" stop ;;
+  bo7:*|steam:bo7-kronos) exec /bin/bash "$kit/bo7-kronos.sh" launch ;;
+  stop:bo7) exec /bin/bash "$kit/bo7-kronos.sh" stop ;;
+  mw19:*|own:mw19-play|own:mw19-sp) exec /bin/bash "$kit/mw19.sh" launch ;;
+  stop:mw19) exec /bin/bash "$kit/mw19.sh" stop ;;
+  mw4:*|own:mw4-sp|own:mw4-play) exec /bin/bash "$kit/mw4.sh" launch ;;
+  stop:mw4) exec /bin/bash "$kit/mw4.sh" stop ;;
 esac
 engine="$home/engine"
 export WINEPREFIX="$home/prefix" CX_ROOT="$engine" WINESERVER="$engine/bin/wineserver"
@@ -211,14 +217,46 @@ use_wine "$wine"   # macOS Game Mode for every game (tools/game-bundle.sh)
 # over the game until a click, and Game Mode stayed off), and its window is
 # restored at once after Cmd-Tab (a restore helper kept running in Wine). It
 # ends with the game; never over another app the player switched to.
+exit_hooks=()
+run_exit_hooks() {
+  local i
+  for ((i=${#exit_hooks[@]}-1; i>=0; i--)); do
+    eval "${exit_hooks[$i]}"
+  done
+}
+add_exit_hook() {
+  local h
+  for h in ${exit_hooks[@]+"${exit_hooks[@]}"}; do
+    [ "$h" = "$1" ] && return 0
+  done
+  exit_hooks+=("$1")
+  trap run_exit_hooks EXIT
+}
+is_default_home() {
+  case "$home" in
+    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID") return 0 ;;
+    *) return 1 ;;
+  esac
+}
 sil_focus_from="io.github.siliconium:Steam.exe:Battle.net.exe:plutonium-launcher-win32.exe:iw4x-launcher.exe"
 focus_pid=
+stop_focus_helper() {
+  if [ -n "${focus_pid:-}" ]; then
+    kill "$focus_pid" 2>/dev/null || true
+    wait "$focus_pid" 2>/dev/null || true
+    focus_pid=
+  fi
+}
 focus_helper() {
   [ -x "$kit/payload/iw6/iw6-focus" ] && [ -f "$kit/payload/iw6/iw6-restore.exe" ] || return 1
-  SIL_FOCUS_FROM="$sil_focus_from" SIL_RESTORE_GAMMA_ON_DEACTIVATE="${SIL_REAPPLY_GAMMA:-0}" \
+  local hide_on_deactivate=1
+  [ "${HIDE_ON_CMDTAB:-1}" = 0 ] && hide_on_deactivate=0
+  SIL_FOCUS_FROM="$sil_focus_from" SIL_HIDE_ON_DEACTIVATE="$hide_on_deactivate" \
+    SIL_RESTORE_GAMMA_ON_DEACTIVATE="${SIL_REAPPLY_GAMMA:-0}" \
     "$kit/payload/iw6/iw6-focus" "${2:-0}" "$wine" "$kit/payload/iw6/iw6-restore.exe" "$1" \
     >> "${log:-/dev/null}" 2>&1 &
   focus_pid=$!
+  add_exit_hook stop_focus_helper
 }
 reap_orphan_winedevices() {   # <prefix>
   local pfx=${1:-$WINEPREFIX} pid cwd
@@ -234,32 +272,83 @@ stop_all() { "$WINESERVER" -k 2>/dev/null; "$WINESERVER" -w 2>/dev/null; reap_or
 # since (tools/displaymode restore). A hold that is still on is left alone: it
 # restores the mode itself once its game has ended.
 restore_display() { "$kit/tools/displaymode" restore >> "$home/logs/displaymode.log" 2>&1 || true; }
+held_1x_watcher=
+held_1x_dm=
+release_displaymode() {
+  [ -n "${held_1x:-}" ] || return 0
+  held_1x=
+  if [ -n "${held_1x_dm:-}" ]; then
+    kill -TERM "$held_1x_dm" 2>/dev/null || true
+    wait "$held_1x_dm" 2>/dev/null || true
+    held_1x_dm=
+  fi
+  if [ -n "${held_1x_watcher:-}" ]; then
+    kill -TERM "$held_1x_watcher" 2>/dev/null || true
+    held_1x_watcher=
+  fi
+  restore_display
+}
 
 game=${1:-}; mode=${2:-}
 # Offline BO2 preparation only owns the Plutonium prefix. Keep Steam downloads
 # and other prefixes running between maps.
-[ "$game:$mode" = stop:bo2-prep ] && { stop_all; restore_display; exit 0; }
-[ "$game:$mode" = stop:iw6 ] && { WINEPREFIX="$home/prefix-iw6" stop_all; restore_display; exit 0; }
+[ "$game:$mode" = stop:bo2-prep ] && { restore_display; stop_all; exit 0; }
+[ "$game:$mode" = stop:iw6 ] && { restore_display; WINEPREFIX="$home/prefix-iw6" stop_all; exit 0; }
 [ "$game:$mode" = stop:iw7mod ] && {
-  pkill -TERM -if 'iw7-mod\.exe|iw7_ship\.exe' 2>/dev/null || true
-  for _i in $(seq 1 15); do pgrep -if 'iw7-mod\.exe|iw7_ship\.exe' >/dev/null 2>&1 || break; sleep 0.2; done
-  pkill -KILL -if 'iw7-mod\.exe|iw7_ship\.exe' 2>/dev/null || true
-  pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-  restore_display; exit 0; }
-[ "$game" = stop ] && { rm -f "$home/cache/.sil-prewarmed"; pkill -f 'cod4x18_dedrun\.exe' 2>/dev/null || true; stop_all
-  pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
-  pkill -TERM -f 'KronosLauncher\.exe' 2>/dev/null || true
-  pkill -TERM -f 'cod25-cod\.exe' 2>/dev/null || true
-  pkill -TERM -if '(^|[[:space:]"])C:\\mw4\\(sp26\\)?sp26-cod\.exe([[:space:]"]|$)' 2>/dev/null || true
-  pkill -TERM -if 'C:\\mw2019\\ModernWarfare\.exe' 2>/dev/null || true
-  pkill -TERM -if 'C:\\iw8mod\\ModernWarfare\.exe' 2>/dev/null || true
-  pkill -TERM -f 'iw8-fex-engine/MetalSharp-Wine\.app' 2>/dev/null || true
-  for pfx in "$home/prefix-bo2c" "$home/prefix-steam" "$home/prefix-battlenet" "$home/prefix-iw6" "$home/prefix-bo7-native" "$home/prefix-bo7-crossarch" "$home/prefix-mw19-native" "$home/prefix-mw4-crossarch"; do
-    WINEPREFIX="$pfx" "$WINESERVER" -k 2>/dev/null
+  if is_default_home; then
+    pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+  fi
+  restore_display
+  if is_default_home; then
+    pkill -TERM -if 'iw7-mod\.exe|iw7_ship\.exe' 2>/dev/null || true
+    for _i in $(seq 1 15); do pgrep -if 'iw7-mod\.exe|iw7_ship\.exe' >/dev/null 2>&1 || break; sleep 0.2; done
+    pkill -KILL -if 'iw7-mod\.exe|iw7_ship\.exe' 2>/dev/null || true
+  fi
+  exit 0; }
+[ "$game" = stop ] && {
+  rm -f "$home/cache/.sil-prewarmed"
+  # Restore display mode & gamma BEFORE stopping wineservers so macOS never
+  # tears down a live fullscreen surface while stuck in a 1x display mode.
+  if is_default_home; then
+    pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+    for _i in $(seq 1 25); do pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break; sleep 0.15; done
+  fi
+  restore_display
+  "$kit/tools/displaymode" restore-gamma 2>/dev/null || true
+  if is_default_home; then
+    pkill -f 'cod4x18_dedrun\.exe' 2>/dev/null || true
+    pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
+    pkill -TERM -f 'KronosLauncher\.exe' 2>/dev/null || true
+    pkill -TERM -f 'cod25-cod\.exe' 2>/dev/null || true
+    pkill -TERM -if '(^|[[:space:]"])C:\\mw4\\(sp26\\)?sp26-cod\.exe([[:space:]"]|$)' 2>/dev/null || true
+    pkill -TERM -if 'C:\\mw2019\\ModernWarfare\.exe' 2>/dev/null || true
+    pkill -TERM -if 'C:\\iw8mod\\ModernWarfare\.exe' 2>/dev/null || true
+    pkill -TERM -f 'iw8-fex-engine/MetalSharp-Wine\.app' 2>/dev/null || true
+  fi
+  stop_all
+  # Rosetta prefixes only (Wine 12 CrossArch prefixes are stopped with their own
+  # Wine 12 servers or delegated DX12 stop handlers below).
+  for pfx in "$home/prefix-bo2c" "$home/prefix-steam" "$home/prefix-battlenet" "$home/prefix-iw6" "$home/prefix-bo7-native" "$home/prefix-mw19-native"; do
+    [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
+    WINEPREFIX="$pfx" "$WINESERVER" -k 2>/dev/null || true
     reap_orphan_winedevices "$pfx"
   done
-  /bin/bash "$kit/coldwar.sh" stop || true
-  /bin/bash "$kit/bo6.sh" stop || true
+  # Delegate DX12 stop handlers when present (display already restored above).
+  if [ -f "$kit/coldwar.sh" ] && { [ -d "$home/prefix-coldwar-crossarch" ] || [ -d "$home/prefix-coldwar-native" ]; }; then
+    SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/coldwar.sh" stop || true
+  fi
+  if [ -f "$kit/bo6.sh" ] && { [ -d "$home/prefix-bo6-crossarch" ] || [ -f "$home/cache/bo6-crossarch/launch.pid" ]; }; then
+    SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/bo6.sh" stop || true
+  fi
+  if [ -f "$kit/bo7-kronos.sh" ] && { [ -d "$home/prefix-bo7-crossarch" ] || [ -d "$home/prefix-bo7-native" ]; }; then
+    SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/bo7-kronos.sh" stop || true
+  fi
+  if [ -f "$kit/mw19.sh" ] && { [ -d "$home/prefix-mw19-crossarch" ] || [ -d "$home/prefix-mw19-native" ]; }; then
+    SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/mw19.sh" stop || true
+  fi
+  if [ -f "$kit/mw4.sh" ] && { [ -d "$home/prefix-mw4-crossarch" ] || [ -f "$home/cache/mw4-crossarch/launch.pid" ]; }; then
+    SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/mw4.sh" stop || true
+  fi
   # Both IW8-Mod versions share Wine, but keep separate prefix servers.
   # The FEX prefixes use the shared MetalSharp host stopped above.
   for pfx in "$home/prefix-iw8" "$home/prefix-iw8-144"; do
@@ -267,12 +356,9 @@ game=${1:-}; mode=${2:-}
     WINEPREFIX="$pfx" "$WINESERVER" -k 2>/dev/null || true
     reap_orphan_winedevices "$pfx"
   done
-  [ -d "$home/prefix-bo7-crossarch" ] && [ -x "$home/cache/bo7-crossarch-engine/bin/wineserver" ] &&
-    WINEPREFIX="$home/prefix-bo7-crossarch" "$home/cache/bo7-crossarch-engine/bin/wineserver" -k 2>/dev/null || true
-  [ -d "$home/prefix-mw4-crossarch" ] && [ -x "$home/cache/mw4-crossarch-engine/bin/wineserver" ] &&
-    WINEPREFIX="$home/prefix-mw4-crossarch" "$home/cache/mw4-crossarch-engine/bin/wineserver" -k 2>/dev/null || true
-  # Use the matching Wine 12 ARM64 server for each IW8 CrossArch prefix.
-  for pfx in "$home/prefix-mw19-crossarch" "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144"; do
+  # Use the matching Wine 12 ARM64 server for every CrossArch prefix (covers
+  # prefixes whose dedicated script was not present or already skipped).
+  for pfx in "$home/prefix-bo7-crossarch" "$home/prefix-mw4-crossarch" "$home/prefix-mw19-crossarch" "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144"; do
     [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
     ca_name=${pfx##*/prefix-}
     ca_engine="$home/cache/${ca_name%-144}-engine"
@@ -285,21 +371,20 @@ game=${1:-}; mode=${2:-}
   [ -x /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl ] &&
     /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode set auto >/dev/null 2>&1 || true
   log_cap_sweep
-  pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-  for _i in $(seq 1 25); do pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break; sleep 0.15; done
-  restore_display
-  "$kit/tools/displaymode" restore-gamma 2>/dev/null || true
   exit 0; }
 if [ "$game" = prewarm ]; then
   log_cap_sweep
   if [ "$mode" = steam ]; then
     export WINEPREFIX="$home/prefix-steam"
+    mkdir -p "$home/campaign"
+    ln -sfn "$engine/bin/wineserver" "$home/campaign/wineserver"
+    export WINESERVER="$home/campaign/wineserver"
     pgrep -if 'steam\.exe' >/dev/null 2>&1 && exit 0
   fi
   [ -x "$plain_wine" ] && [ -x "$WINESERVER" ] && [ -d "$WINEPREFIX/drive_c" ] || exit 0
   # Only pre-warm when idle (no game running and no wineserver already up).
-  sil_wine_running 't4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|h2-mod\.exe|mw2cr\.exe|hmw launcher\.exe|cb-launcher\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe' && exit 0
-  pgrep -f "$engine/bin/wineserver" >/dev/null 2>&1 && exit 0
+  sil_wine_running 't4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|iw7_ship\.exe|iw7-mod\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|h2-mod\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|hmw launcher\.exe|cb-launcher\.exe|codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp_s\.exe|cod2mp_s\.exe|codwaw\.exe|codwawmp\.exe|blackops\.exe|blackopsmp\.exe|modlauncher\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe' && exit 0
+  pgrep -f "$WINESERVER" >/dev/null 2>&1 && exit 0
   "$WINESERVER" -p 120 >/dev/null 2>&1 </dev/null || exit 0
   env -u WINELOADER "$plain_wine" cmd /c exit 0 >/dev/null 2>&1 </dev/null || true
   [ "$mode" != steam ] && : > "$home/cache/.sil-prewarmed"
@@ -315,12 +400,15 @@ wait_wine_exit() {   # wait_wine_exit <eregex> [wait_for_spawn:0|1]
       for i in $(seq 20); do sil_wine_running "$pat" && break; sleep 0.25; done
     fi
     while sil_wine_running "$pat"; do sleep 1; done
+    release_displaymode
     declare -F mtld3d_save_cache >/dev/null 2>&1 && mtld3d_save_cache
     "$WINESERVER" -k 2>/dev/null; "$WINESERVER" -w 2>/dev/null
   else
     "$WINESERVER" -w 2>/dev/null
+    release_displaymode
+    declare -F mtld3d_save_cache >/dev/null 2>&1 && mtld3d_save_cache
   fi
-  [ -n "${focus_pid:-}" ] && { kill "$focus_pid" 2>/dev/null; wait "$focus_pid" 2>/dev/null; } || true
+  stop_focus_helper
 }
 # IW8-Mod (MW2019 Warzone): uses Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 when
 # GPTK 4 is imported and IW8MOD_GPTK4 != 0; otherwise automatically runs the isolated
@@ -338,18 +426,6 @@ if [ "$game" = iw8mod ] && { [ "$mode" = warzone ] || [ "$mode" = play ]; }; the
   # Legacy Wine needs the selected native prefix before the shared wineboot.
   [ ! -L "$iw8_gptk4_prefix" ] || die "Cannot launch IW8-Mod through a linked Wine prefix."
   export WINEPREFIX="$iw8_gptk4_prefix"
-fi
-# Call of Duty: Black Ops 7 via Kronos Launcher (isolated Kronos Wine 11.21 + FEX + Mullion/VKD3D)
-if [ "$game" = bo7 ] || [ "$game:$mode" = steam:bo7-kronos ]; then
-  exec /bin/bash "$kit/bo7-kronos.sh" launch
-fi
-# Call of Duty: Modern Warfare (2019) under Your Own Game Files (isolated Native Rosetta 2 + Wine 11.0 + Apple GPTK 4)
-if [ "$game" = mw19 ] || [ "$game:$mode" = own:mw19-play ] || [ "$game:$mode" = own:mw19-sp ]; then
-  exec /bin/bash "$kit/mw19.sh" launch
-fi
-# Call of Duty: Modern Warfare 4 (2026) under Your Own Game Files (isolated Native ARM64 CrossArchitecture + Wine 12 + Apple GPTK 4 Metal 4)
-if [ "$game" = mw4 ] || [ "$game:$mode" = own:mw4-sp ] || [ "$game:$mode" = own:mw4-play ]; then
-  exec /bin/bash "$kit/mw4.sh" launch
 fi
 [ -x "$wine" ] || die "the engine is not installed"
 # CoD4X, IW7-Mod or Your Own Game Files without the Steam Library set up yet:
@@ -375,81 +451,12 @@ for f in "$wine" "$engine/lib/wine/x86_64-unix/winemetal.so" "$engine/lib/wine/x
     xattr -dr com.apple.quarantine "$engine" "$kit" 2>/dev/null; break
   fi
 done
-# Unified DXMT v0.80 (patches/dxmt-airconv-ts-workloads-v0.80.patch +
-# patches/dxmt-low-latency-present-v0.80.patch): atomically updates winemetal.so
-# and the 32/64-bit winemetal.dll + d3d11.dll pair on existing Siliconium v0.80
-# engines. Checks winemetal.so Mach-O LC_UUID (survives ad-hoc codesign) and
-# winemetal.dll SHA-256. WINEMETAL_FIX=0 or DXMT_LATENCY_FIX=0 restores
-# .sil-original backups when present.
-install_own_winemetal() {
-  local so_drv="$engine/lib/wine/x86_64-unix/winemetal.so"
-  local so_new="$kit/payload/dxmt/x86_64-unix/winemetal.so"
-  local dll64="$engine/lib/wine/x86_64-windows/winemetal.dll"
-  local rel drv src have_uuid dll_sha staged
-  local files=(
-    x86_64-unix/winemetal.so
-    x86_64-windows/winemetal.dll
-    x86_64-windows/d3d11.dll
-    i386-windows/winemetal.dll
-    i386-windows/d3d11.dll
-  )
-  [ -f "$so_new" ] && [ -f "$so_drv" ] && [ -f "$dll64" ] || return 0
-  if [ "${WINEMETAL_FIX:-1}" = 0 ] || [ "${DXMT_LATENCY_FIX:-1}" = 0 ]; then
-    for rel in "${files[@]}"; do
-      drv="$engine/lib/wine/$rel"
-      if [ -f "$drv.sil-original" ] && ! cmp -s "$drv" "$drv.sil-original"; then
-        staged=$(mktemp "$drv.XXXXXX") || return 1
-        cp -p "$drv.sil-original" "$staged" && mv -f "$staged" "$drv" || { rm -f "$staged"; return 1; }
-      fi
-    done
-    return 0
-  fi
-  local all_match=1
-  for rel in "${files[@]}"; do
-    [ -f "$kit/payload/dxmt/$rel" ] && [ -f "$engine/lib/wine/$rel" ] || return 0
-    cmp -s "$engine/lib/wine/$rel" "$kit/payload/dxmt/$rel" || all_match=0
-  done
-  [ "$all_match" = 1 ] && return 0
-  have_uuid=$(/usr/bin/python3 -I - "$so_drv" <<'PY' 2>/dev/null
-import struct, sys
-try:
-    b = open(sys.argv[1], "rb").read(8192)
-    if struct.unpack_from("<I", b, 0)[0] != 0xfeedfacf: sys.exit(0)
-    ncmds = struct.unpack_from("<I", b, 16)[0]
-    off = 32
-    for _ in range(ncmds):
-        if off + 8 > len(b): break
-        cmd, sz = struct.unpack_from("<II", b, off)
-        if cmd == 0x1b and sz >= 24:
-            print(b[off + 8:off + 24].hex()); break
-        off += sz
-except Exception:
-    pass
-PY
-  )
-  case "$have_uuid" in
-    dcb7ddb5ac5937bfbd4005a8f8c416b6|97b23dea742633d680d5b929673bd44a|6aadcfdf34d0392a894df4c0b2972826) ;;
-    *) return 0 ;;
-  esac
-  dll_sha=$(shasum -a 256 < "$dll64" 2>/dev/null) || return 1
-  case "${dll_sha%% *}" in
-    514245d533c750599614311a792c45ed600aef52948571d98c0fc70fd3df16e0|3903396d4107935e758535395937de30f04eaf4d1334babfc46a07c34783af81) ;;
-    *) return 0 ;;
-  esac
-  for rel in "${files[@]}"; do
-    drv="$engine/lib/wine/$rel"
-    src="$kit/payload/dxmt/$rel"
-    cmp -s "$drv" "$src" && continue
-    staged=$(mktemp "$drv.XXXXXX") || return 1
-    if ! cp -p "$src" "$staged" ||
-       { [ "$rel" = x86_64-unix/winemetal.so ] && ! codesign -v "$staged" 2>/dev/null && ! codesign -fs - "$staged" 2>/dev/null; } ||
-       { [ ! -e "$drv.sil-original" ] && ! ln "$drv" "$drv.sil-original"; } ||
-       ! mv -f "$staged" "$drv"; then
-      rm -f "$staged"
-      return 1
-    fi
-  done
-}
+# Unified DXMT v0.80 updater (shared with steam.sh, battlenet.sh, bo3-modtools.sh).
+if [ -f "$kit/tools/sync-dxmt.sh" ]; then
+  . "$kit/tools/sync-dxmt.sh"
+else
+  install_own_winemetal() { return 0; }
+fi
 
 # Patches and settings are on unless set to 0.
 on() { [ "${!1:-1}" != 0 ]; }
@@ -525,17 +532,56 @@ case "$game:$mode" in
     # Apply core macOS/DXMT/mtld3d/audio environment so games started directly
     # from Plutonium's own window also get Cmd+Tab hide, low-latency pacing,
     # non-captured fullscreen, and native XAudio2_7 when enabled.
-    [ "${HIDE_ON_CMDTAB:-1}" != 0 ] && export SIL_HIDE_ON_DEACTIVATE=1
-    [ "${CURSOR_FIX:-1}" != 0 ] && [ "$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)" -ge 26 ] 2>/dev/null && export SIL_BO2_TRANSPARENT_CURSOR=1
+    if [ "${HIDE_ON_CMDTAB:-1}" != 0 ]; then
+      export SIL_HIDE_ON_DEACTIVATE=1
+      "$wine" reg add 'HKCU\Environment' /v __CX_UNIX_SIL_HIDE_ON_DEACTIVATE /d 1 /f > /dev/null 2>&1 || true
+    else
+      unset SIL_HIDE_ON_DEACTIVATE
+      "$wine" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_HIDE_ON_DEACTIVATE /f > /dev/null 2>&1 || true
+    fi
+    if [ "${CURSOR_FIX:-1}" != 0 ] && [ "$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)" -ge 26 ] 2>/dev/null; then
+      export SIL_BO2_TRANSPARENT_CURSOR=1
+      "$wine" reg add 'HKCU\Environment' /v __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR /d 1 /f > /dev/null 2>&1 || true
+    else
+      unset SIL_BO2_TRANSPARENT_CURSOR
+      "$wine" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR /f > /dev/null 2>&1 || true
+    fi
     export WINE_MAC_MOUSELOOK="${WINE_MAC_MOUSELOOK:-2}"
     export CX_GRAPHICS_BACKEND=dxmt
-    pl_hz=$("$kit/tools/displaymode" current 2>/dev/null | awk '{print $3}')
+    case "${KEEP_HIDPI:-1}" in 0) pl_keep=0 ;; 2) pl_keep=2 ;; *) pl_keep=3 ;; esac
+    read -r _ _ pl_cur_hz _ _ pl_plan_hz _ < <(SIL_KEEP_UNSCALED=$pl_keep "$kit/tools/displaymode" plan-full 2>/dev/null || true)
+    pl_hz=${pl_plan_hz:-${pl_cur_hz:-}}
+    [[ $pl_hz =~ ^[1-9][0-9]*$ ]] || pl_hz=$("$kit/tools/displaymode" current 2>/dev/null | awk '{print $3}')
     pl_cap=${MAXFPS:-${pl_hz:-0}}
     [[ $pl_cap =~ ^[1-9][0-9]*$ ]] || pl_cap=0
     pl_dxmt=$(dxmt_config BO2 "$pl_cap")
     export DXMT_CONFIG="$pl_dxmt"
     # A saved HKCU value overrides the exported environment on a reused prefix.
     "$wine" reg add 'HKCU\Environment' /v DXMT_CONFIG /d "$pl_dxmt" /f > /dev/null 2>&1 || true
+    # Keep BO2 configs aligned with DXMT frame pacing when launched from Plutonium's own window.
+    if [ "$pl_cap" != 0 ] && { on BO2_FRAME_PACING || [ "${BO2_VSYNC:-0}" != 1 ]; }; then
+      pl_t6_players="$pl_root/storage/t6/players"
+      pl_set_cvar() {
+        local f=$1 k=$2 v=$3 tmp
+        [ -f "$f" ] && [ ! -L "$f" ] || return 0
+        tmp=$(mktemp "$f.sil.XXXXXX") || return 0
+        if awk -v k="$k" -v v="$v" '
+          $1 == "seta" && $2 == k { if (!seen) { printf "seta %s \"%s\"\n", k, v; seen = 1 }; next }
+          { print }
+          END { if (!seen) printf "seta %s \"%s\"\n", k, v }
+        ' "$f" > "$tmp"; then
+          cmp -s "$tmp" "$f" && rm -f "$tmp" || mv -f "$tmp" "$f"
+        else
+          rm -f "$tmp"
+        fi
+      }
+      for pl_cfg in "$pl_t6_players/plutonium_zm.cfg" "$pl_t6_players/plutonium_mp.cfg" \
+                    "$pl_t6_players"/mods/*/plutonium_zm.cfg "$pl_t6_players"/mods/*/plutonium_mp.cfg; do
+        [ -f "$pl_cfg" ] && [ ! -L "$pl_cfg" ] || continue
+        on BO2_FRAME_PACING && pl_set_cvar "$pl_cfg" com_maxfps 0
+        [ "${BO2_VSYNC:-0}" != 1 ] && pl_set_cvar "$pl_cfg" r_vsync 0
+      done
+    fi
     if { [ "${BO1_XAUDIO:-1}" != 0 ] || [ "${BO2_XAUDIO:-1}" != 0 ]; } &&
        sil_dx_ensure xaudio2_7 "${BO1_DIR:-}" "${BO2_DIR:-${OWN_BO2_DIR:-}}"; then
       cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" ||
@@ -728,8 +774,10 @@ case "$game:$mode" in
 esac
 # Per-game Steam Library / Offline / Battle.net overrides (STEAM_<ID>_<KEY> in
 # settings.conf): lets each title toggle patches or cap FPS independently while
-# inheriting global settings when unset.
-if { [ "$t" = steam ] && [ -n "${s_id:-}" ]; } || { [ "$t" = bnet ] && [ -n "${b_id:-}" ]; }; then
+# inheriting global settings when unset. Standalone client tabs (horizonmw,
+# cod4x, iw7mod) manage their own switches and are never clobbered by STEAM_*.
+if { [ "$t" = steam ] && [ -n "${s_id:-}" ] && { [ -z "${s_client:-}" ] || [ "${s_client:-}" = own ]; }; } ||
+   { [ "$t" = bnet ] && [ -n "${b_id:-}" ]; }; then
   _sid_raw=${s_id:-${b_id:-}}
   _sid=$(printf '%s' "$_sid_raw" | tr '[:lower:]' '[:upper:]')
   for _k in MAXFPS D3D9_MTLD3D X87 DISPLAY_MODE KEEP_HIDPI HIDE_ON_CMDTAB CURSOR_FIX CONTROLLER_MAP CONSOLE_AIM SKIP_INTRO STEAM_SCREEN STEAM_ASYNC STEAM_SHADER_CACHE RUMBLE_FIX DSOUND_SSE DXMT_LATENCY_FIX WINEMETAL_FIX Q3_RES WMGL_STRETCH; do
@@ -742,7 +790,7 @@ if { [ "$t" = steam ] && [ -n "${s_id:-}" ]; } || { [ "$t" = bnet ] && [ -n "${b
   [ "${s_id:-}" = ghosts ] && [ -n "${STEAM_GHOSTS_MAXFPS+x}" ] && unset IW6_MAXFPS
 fi
 # (a client's copy was made above: Steam's files leave it after this start)
-[ -n "${sil_copy_dir:-}" ] && trap copy_release EXIT
+[ -n "${sil_copy_dir:-}" ] && add_exit_hook copy_release
 # The community fix the player chose for this Steam or offline game, if any
 # (tools/steam-mods.sh; none: nothing here changes). CoD4X / IW7-Mod skip this.
 if [ "$t" = steam ]; then
@@ -756,14 +804,14 @@ if [ "$t" = steam ]; then
     if [ "$s_id" = bo3 ] && [ -z "${s_client:-}" ]; then
       steam_bo3_lock || die "Black Ops III is already starting or running. Wait for it to close before pressing Play again."
       bo3_lock="${m_record%/*}/launch.lock"
-      trap 'rm -f "$bo3_lock"' EXIT
+      add_exit_hook '[ -n "${bo3_lock:-}" ] && rm -f "$bo3_lock"'
     fi
     steam_mod_prepare "$dir" || die "$m_error"
     # Cover early startup errors until the full steam_cleanup trap takes over.
-    if [ -n "${bo3_lock:-}" ]; then trap 'steam_mod_remove "$dir"; rm -f "$bo3_lock"' EXIT; fi
+    if [ -n "${bo3_lock:-}" ]; then add_exit_hook 'steam_mod_remove "$dir"'; fi
     [ "$m_mod" = none ] || printf '==> Preparing %s…\n' "$s_name"
     [ -n "${m_dir:-}" ] && dir=$m_dir
-    [ -n "${sil_copy_dir:-}" ] && trap copy_release EXIT
+    [ -n "${sil_copy_dir:-}" ] && add_exit_hook copy_release
   fi
 fi
 if [ "$t" = t7 ]; then
@@ -840,10 +888,26 @@ if [ -f "$home/cache/.sil-prewarmed" ] && [ "$mode" != online ] &&
     for m in ntdll.so winebus.so winecoreaudio.so winemac.so; do
       [ ! -f "$kit/payload/x86_64-unix/$m" ] || cmp -s "$engine/lib/wine/x86_64-unix/$m" "$kit/payload/x86_64-unix/$m" || { mods_match=0; break; }
     done
-    if [ "$mods_match" = 1 ] && [ "${WINEMETAL_FIX:-1}" != 0 ] && [ "${DXMT_LATENCY_FIX:-1}" != 0 ]; then
+    if [ "$mods_match" = 1 ]; then
       for rel in x86_64-unix/winemetal.so x86_64-windows/winemetal.dll x86_64-windows/d3d11.dll i386-windows/winemetal.dll i386-windows/d3d11.dll; do
-        [ ! -f "$kit/payload/dxmt/$rel" ] || cmp -s "$engine/lib/wine/$rel" "$kit/payload/dxmt/$rel" || { mods_match=0; break; }
+        if [ "${WINEMETAL_FIX:-1}" = 0 ] || [ "${DXMT_LATENCY_FIX:-1}" = 0 ]; then
+          [ ! -f "$engine/lib/wine/$rel.sil-original" ] || cmp -s "$engine/lib/wine/$rel" "$engine/lib/wine/$rel.sil-original" || { mods_match=0; break; }
+        else
+          [ ! -f "$kit/payload/dxmt/$rel" ] || cmp -s "$engine/lib/wine/$rel" "$kit/payload/dxmt/$rel" || { mods_match=0; break; }
+        fi
       done
+    fi
+    if [ "$mods_match" = 1 ] && [ -f "$engine/lib/wine/i386-windows/dsound.dll" ]; then
+      if [ "${DSOUND_SSE:-1}" = 0 ]; then
+        [ ! -f "$engine/lib/wine/i386-windows/dsound.dll.sil-original" ] || cmp -s "$engine/lib/wine/i386-windows/dsound.dll" "$engine/lib/wine/i386-windows/dsound.dll.sil-original" || mods_match=0
+      elif [ -f "$kit/payload/i386-windows/dsound.dll" ]; then
+        cmp -s "$engine/lib/wine/i386-windows/dsound.dll" "$kit/payload/i386-windows/dsound.dll" || mods_match=0
+      fi
+    fi
+    if [ "$mods_match" = 1 ]; then
+      if on RUMBLE_FIX; then _px=sil; else _px=cx; fi
+      [ ! -f "$engine/lib/wine/i386-windows/xinput1_3.$_px.dll" ] || cmp -s "$engine/lib/wine/i386-windows/xinput1_3.$_px.dll" "$engine/lib/wine/i386-windows/xinput1_3.dll" || mods_match=0
+      [ ! -f "$engine/lib/wine/x86_64-windows/winebus.$_px.sys" ] || cmp -s "$engine/lib/wine/x86_64-windows/winebus.$_px.sys" "$engine/lib/wine/x86_64-windows/winebus.sys" || mods_match=0
     fi
     [ ! -f "$kit/payload/lib64/libMoltenVK.dylib" ] || [ ! -f "$engine/lib64/libMoltenVK.real.dylib" ] ||
       cmp -s "$engine/lib64/libMoltenVK.dylib" "$kit/payload/lib64/libMoltenVK.dylib" || mods_match=0
@@ -912,6 +976,7 @@ install_own_engine_module() {
   esac
   staged=$(mktemp "$driver.XXXXXX") || return 1
   if ! cp -p "$patched" "$staged" ||
+     { ! codesign -v "$staged" 2>/dev/null && ! codesign -fs - "$staged" 2>/dev/null; } ||
      { [ ! -e "$driver.sil-original" ] && ! ln "$driver" "$driver.sil-original"; } ||
      ! mv -f "$staged" "$driver"; then
     rm -f "$staged"
@@ -941,24 +1006,29 @@ install_own_moltenvk \
   a7524c6e8691c4b54d9450d7441c89f12614ada76731b9d311c32d3902ba334d \
   c9f3818ae802cc2ea20c37260edfba0190dd9632ad3df23c63c07b085ffdd343 \
   c1ac59e3290653e9a8c2e22c98682b2ec5c6904478f3c9131d8ca0f7906df733 \
-  af8dd8ec76e9e45f1aaff10ae0179495d3b74b3fa10f8fe1224f5edf57cc174b ||
+  af8dd8ec76e9e45f1aaff10ae0179495d3b74b3fa10f8fe1224f5edf57cc174b \
+  70afe20d589926bfa0cb25ddb9d48908e4669a320168fc1e0281231002d8b53a ||
   printf '%s\n' 'Warning: could not install the shader cache update (MoltenVK).' >&2
 # ntdll.so with the renamed SIL_ variables (the 0.9.x builds read the old ones)
+# and 64-bit PE32+ x87sidecar exclusion (keeps x87sidecar strictly i386-only)
 install_own_engine_module ntdll.so \
   d3cbebc31c425a6edeb275f1fa1dc43af6db66af452febafb799e42a534bad6f \
-  ecd38a1b1eb54e8626b02916dc0c8ad670f9c73d01b2c349d251469297e0d720 ||
+  ecd38a1b1eb54e8626b02916dc0c8ad670f9c73d01b2c349d251469297e0d720 \
+  d72f4350b1a9533fa772482e6734da57b4b5f611711d57994756a71fa0778715 \
+  7d48fea8725d61f3fad9068e5693ee69f61680c961eafe6acf80b60501516531 ||
   printf '%s\n' 'Warning: could not install the ntdll update.' >&2
 unset SIL_BATCH_SDL_STICKS SIL_BO1_BATCH_SWITCH_STICKS
-if [ "${SDL_STICKS:-${SWITCH_STICKS:-1}}" != 0 ] && { [ "$t" != t5 ] || [ "${BO1_SWITCH_STICKS:-1}" != 0 ]; }; then
+if [ "${SDL_STICKS:-${SWITCH_STICKS:-1}}" != 0 ] && { { [ "$t" != t5 ] && { [ "$t" != steam ] || [ "${s_id:-}" != bo1 ]; }; } || [ "${BO1_SWITCH_STICKS:-1}" != 0 ]; }; then
   # Wine can fall behind when a 1 kHz receiver generates one SDL event per
   # changed axis. Batch closely spaced stick events for SDL gamepads.
   export SIL_BATCH_SDL_STICKS=1
-  [ "$t" = iw6 ] || install_own_engine_module winebus.so \
+  install_own_engine_module winebus.so \
     b6790857a870c4fb717b048f9524e9754548c21ccd89a30c1b04a8c4d68b64da \
     3c859730eaf6256ce2fac5fae0641d9db00bbf70ff591661b62fca7e26a82bca \
     dcebc1e398e2a2ea96d8a481391aca5c7329f2b9de613032ea46c7cc3f7d0d71 \
     84af9eed34201aedb4a7fb76a890c87031696ac35f28e6bff29a5b0d9342763f \
-    1e8e5e30b24ff999a97d97cd5733f59c694dc1e01d1f66bbd7c5aa6e3d1b60a0 ||
+    1e8e5e30b24ff999a97d97cd5733f59c694dc1e01d1f66bbd7c5aa6e3d1b60a0 \
+    2491ada4fb6774e48089e027725bf89bf0230a454ac71e58149bd23ff035dc5c ||
     printf '%s\n' 'Warning: could not install the SDL controller update.' >&2
 fi
 # CoreAudio render period matching the output device's HAL block (prevents
@@ -966,7 +1036,8 @@ fi
 install_own_engine_module winecoreaudio.so \
   570a756b9f72d4e26769431ea419719cebfbd14c9f1c52ddcd8abd2b61510883 \
   fb6c9d52aefb1180e4c716c52f873929f91e6e0290a6955f23fe69cf7ab85c8d \
-  ac720fac925251b1d22065cca7c7f7c73e16d4610edc4ec6c393e3d16f7f4744 ||
+  ac720fac925251b1d22065cca7c7f7c73e16d4610edc4ec6c393e3d16f7f4744 \
+  e718898df611dc623e33eb1858994a4647506e3a97db881273e942a1593411f9 ||
   printf '%s\n' 'Warning: could not install the audio driver update.' >&2
 install_own_winemetal ||
   printf '%s\n' 'Warning: could not install the unified DXMT translator update.' >&2
@@ -1010,8 +1081,8 @@ cursor_fix=0
 case "$t" in
   t6|t6c|t6s) cursor_fix=1 ;;
   iw6) cursor_fix=1 ;;   # Ghosts turns it on itself; it needs the module too
-  # the Battle.net and IW8-Mod sections' games: as the Steam Library's (CURSOR_FIX=0: off)
-  bnet|iw8) [ "${CURSOR_FIX:-1}" != 0 ] && cursor_fix=1 ;;
+  # the Battle.net, IW8-Mod, and BOIII sections' games: as the Steam Library's (CURSOR_FIX=0: off)
+  bnet|iw8|t7) [ "${CURSOR_FIX:-1}" != 0 ] && cursor_fix=1 ;;
   steam)
     # every game of the Steam Library: they draw their own pointer, and Wine's
     # re-centred Mac cursor showed in the middle of the screen whenever the
@@ -1022,6 +1093,11 @@ case "$t" in
     esac ;;
   *) [ "${macos_major:-0}" -ge 26 ] 2>/dev/null && [ "${CURSOR_FIX:-1}" != 0 ] && cursor_fix=1 ;;
 esac
+# CB Launcher's Chromium sign-in UI and HMW Launcher's Avalonia UI run in
+# prefix-steam: keep the macOS pointer visible so opening either launcher
+# never writes __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR=1 into user.reg.
+[ "${s_client:-}" = iw7mod ] && cursor_fix=0
+[ "${hmw_open_launcher:-0}" = 1 ] && cursor_fix=0
 # Our winemac.so carries the mouse-look input fix (ADS+shoot jumping & 1000 Hz
 # coalescing), cursor fix, and Cmd-Tab hide for every game; optional changes
 # stay off unless their variables are set.
@@ -1045,7 +1121,11 @@ install_own_engine_module winemac.so \
   96033465f2e08f71281d46e7a97b44545a05b182290e3992c47945c17b8a09b7 \
   c730b0cefc86a1654bea4c42a18a537a18dbf134b904d4536c2cdab5078e427e \
   23f4edc1dd8364a7a20c63a51a3c361a9404ab8d846ef6536bfb073057200ae9 \
-  a366206465593aa556e7545e06318385afd1f97d35085e877f599bb5a6a40cfa ||
+  a366206465593aa556e7545e06318385afd1f97d35085e877f599bb5a6a40cfa \
+  3bd209cc5f59c7e797a743993097a42f0007e4830f8dfdc6f942fcddcef4dc87 \
+  35ecf0321046b4113d0451cd33936a6b8f0a979a13c351c2156a4797483438a2 \
+  2e976572e0a8ca15ac7a6df317d5a749c956c19d9cd44a9627f9c21e2028e4ed \
+  83509a4ac62cdaf219323e2349f0cd8ee4421c7018d0b98c0d1e00425bc94b30 ||
   printf '%s\n' 'Warning: could not install the Mac window driver update (mouse, cursor, Cmd-Tab).' >&2
 # (exported here for the games started from this script, Ghosts included; the
 # prefix's copy for programs that a launcher starts is set further down)
@@ -1127,6 +1207,21 @@ cfg_set_cvar() {   # <file> <key> <val> [lf|crlf]
     return 1
   fi
 }
+# True (0) when <cfg> is configured for Borderless Fullscreen on the primary
+# display (r_monitor unset or 0) — never true for genuine framed windowed mode
+# or secondary-monitor placement.
+cfg_borderless_primary() {   # <cfg>
+  [ -f "${1:-}" ] || return 1
+  local dm fs nb mon
+  mon=$(cfg_get_cvar "$1" r_monitor)
+  [ -n "$mon" ] && [ "$mon" != 0 ] && return 1
+  dm=$(cfg_get_cvar "$1" r_displayMode | tr '[:upper:]' '[:lower:]')
+  [ "$dm" = "windowed (no border)" ] && return 0
+  [ "$dm" = windowed ] && return 1
+  fs=$(cfg_get_cvar "$1" r_fullscreen)
+  nb=$(cfg_get_cvar "$1" r_noborder)
+  [ "$nb" = 1 ] || [ "$fs" = 2 ]
+}
 # A display mode held for an earlier launch (the game closed to start another
 # mode) restores the desktop's mode when it ends, which can land after this
 # launch switched to 1x and undo it: end it first and let it restore.
@@ -1173,11 +1268,19 @@ bo2_seed_profile() {   # <players folder> <hardware|hardware_mp|hardware_zm>
 hold_1x() { # <game cfg>
   fullscreen_cfg "$1"
   [ -f "$1" ] || return 0
-  case "$(cfg_get_cvar "$1" r_displayMode | tr '[:upper:]' '[:lower:]')" in
+  local dm fs nb
+  dm=$(cfg_get_cvar "$1" r_displayMode | tr '[:upper:]' '[:lower:]')
+  fs=$(cfg_get_cvar "$1" r_fullscreen)
+  nb=$(cfg_get_cvar "$1" r_noborder)
+  case "$dm" in
+    "windowed (no border)") ;;
     windowed*) return 0 ;;
-  esac
-  case "$(cfg_get_cvar "$1" r_fullscreen)" in
-    1|2) ;;
+    fullscreen) ;;
+    "")
+      case "$fs:$nb" in
+        1:*|2:*|*:1) ;;
+        *) return 0 ;;
+      esac ;;
     *) return 0 ;;
   esac
   local mode
@@ -1212,8 +1315,12 @@ if [ "$wmgl_active" = 0 ] && on D3D9_MTLD3D && [ "${macos_major:-15}" -ge 15 ] 2
    [ -f "$kit/payload/mtld3d/x86_64-unix/mtld3d.so" ] &&
    [ "${s_own:-0}" = 0 ]; then
   case "$t:${s_id:-}" in
-    t4:*|t5:*|iw5:*|iw4:*|steam:cod4|steam:waw|steam:bo1|steam:cod2)
+    t4:*|t5:*|iw5:*|iw4:*|steam:cod4|steam:bo1|steam:cod2)
       mtld3d_active=1 ;;
+    steam:waw)
+      # T4M-Enhanced (t4me) ships a native d3d9.dll proxy + DXVK dxvk.dll;
+      # forcing mtld3d builtin d3d9=b would bypass T4M-Enhanced completely.
+      [ "${m_mod:-none}" = t4me ] || mtld3d_active=1 ;;
     steam:cod1|steam:uo)
       # CoD 1 / UO fallback via GLDirect 5 -> D3D9 -> Metal (mtld3d): keeps
       # GLDirect's HLSL alpha-test/fog/gamma fixes, unlocks Direct presentation
@@ -1237,11 +1344,11 @@ keep_hidpi() {
     0) echo 0 ;;
     2) echo 2 ;;
     *)
-      # World at War (Plutonium T4 & standalone Campaign) has 1700-2100 draw
+      # World at War (Plutonium T4, Steam & standalone Campaign) has 1700-2100 draw
       # calls/frame (2x-3x CoD4/BO1): use mode 1 so unscaled HiDPI stays sharp
       # while scaled 5K displays switch to 1x Direct scanout (eliminating
       # WindowServer 5K compositing overhead) and restore cleanly on exit.
-      if [ "$t" = t4 ] || { [ "${s_client:-}" = own ] && [ "${s_id:-}" = waw ]; }; then
+      if [ "$t" = t4 ] || { [ "$t" = steam ] && [ "${s_id:-}" = waw ]; }; then
         echo 1
       elif [ "$wmgl_active" = 1 ] || [ "$mtld3d_active" = 1 ] || [ "$t" = t6 ] || [ "$t" = t6s ] ||
            { [ "$t" = steam ] && [ "${s_kind:-}" = t6 ]; }; then
@@ -1253,7 +1360,7 @@ keep_hidpi() {
 }
 hold_1x_size() { # "<width> <height>"
   [ -z "$held_1x" ] && [ "${DISPLAY_MODE:-1}" != 0 ] && [ -n "$1" ] || return 0
-  local res=$1 log="$home/logs/displaymode.log" size i launch_pid=$$ keep=0
+  local res=$1 log="$home/logs/displaymode.log" size i launch_pid=$$ keep=0 watcher
   # A HiDPI desktop that is not scaled (its pixels are the panel's own, e.g.
   # "looks like 1920x1080" on a 4K panel) stays as it is when no 1x mode of
   # its size has a higher refresh rate (displaymode SIL_KEEP_UNSCALED=1): no
@@ -1271,12 +1378,16 @@ hold_1x_size() { # "<width> <height>"
     sleep 3   # the launcher may close a moment before the game window is up
     while pgrep -qf 'plutonium-bootstrapper-win32\.exe|t6sp\.exe|iw4x(-launcher)?\.exe'; do sleep 2; done
   ) > /dev/null 2>&1 &
+  watcher=$!
+  held_1x_watcher=$watcher
   stop_displaymode
   log_cap "$log"
   size=$(stat -f %z "$log" 2>/dev/null || echo 0)
   # shellcheck disable=SC2086
-  SIL_KEEP_UNSCALED=$keep "$kit/tools/displaymode" $res $! >> "$log" 2>&1 &
+  SIL_KEEP_UNSCALED=$keep "$kit/tools/displaymode" $res "$watcher" >> "$log" 2>&1 &
+  held_1x_dm=$!
   held_1x=1
+  declare -F add_exit_hook >/dev/null 2>&1 && add_exit_hook release_displaymode
   for i in $(seq 50); do   # wait (up to 5 s) for the switch
     if [ "$(stat -f %z "$log" 2>/dev/null || echo 0)" != "$size" ]; then
       local last_line
@@ -1336,10 +1447,9 @@ console_aim() { # <game cfg>
 # on (its game has just closed and this one starts) is ended first, as
 # hold_1x_size would do: it puts the desktop's mode back, and read before that
 # the desktop's mode was the old hold's 1x one.
-case "$t" in t4|t5|t6|iw4|iw5|t7|steam|bnet|iw6|iw8) stop_displaymode ;; esac
+case "$t" in t4|t5|t6|t6s|iw4|iw5|t7|steam|bnet|iw6|iw8) stop_displaymode ;; esac
 restore_display
 desktop_rate=0
-case "$t:${s_kind:-}" in iw6:*|steam:iw6) desktop_rate=1 ;; esac
 # Single displaymode call replaces separate current + plan invocations.
 read -r dw dh hz _ _ plan_hz plan_kind < <(SIL_KEEP_UNSCALED=$(keep_hidpi) "$kit/tools/displaymode" plan-full 2>/dev/null || true)
 SIL_MAIN_MONITOR=
@@ -1389,9 +1499,22 @@ case "$t:$mode" in
   # WWII (s2) too: exclusive fullscreen; left alone it switched the display
   # to the 1280x720 60 Hz mode of its first profile (2026-11-22)
   bnet:*) [ -n "${dw:-}" ] && [ -n "${dh:-}" ] && hold_1x_size "$dw $dh" ;;
+  iw6:*)
+    # Ghosts runs Borderless Fullscreen: hold 1x on scaled 5K displays (matching
+    # BO3/AW/IW/WWII), skipping only genuine framed windowed mode.
+    if [ -n "${dw:-}" ] && [ -n "${dh:-}" ] &&
+       [ "$(cfg_get_cvar "${dir:-}/players2/config.cfg" r_displayMode | tr '[:upper:]' '[:lower:]')" != windowed ]; then
+      hold_1x_size "$dw $dh"
+    fi ;;
   iw8:*) [ "${IW8MOD_DISPLAY_MODE:-1}" != 0 ] && [ -n "${dw:-}" ] && [ -n "${dh:-}" ] && hold_1x_size "$dw $dh" ;;
   steam:*)
     case "$s_api:$s_kind" in
+      d3d11x64:iw6)
+        iw6_cfg_name=config.cfg; [ "${s_part:-sp}" = mp ] && iw6_cfg_name=config_mp.cfg
+        if [ -n "${dw:-}" ] && [ -n "${dh:-}" ] &&
+           [ "$(cfg_get_cvar "${dir:-}/players2/$iw6_cfg_name" r_displayMode | tr '[:upper:]' '[:lower:]')" != windowed ]; then
+          hold_1x_size "$dw $dh"
+        fi ;;
       d3d11x64:h1|d3d11x64:h2)
         # MWR / Horizon MW (h1) and MW2 Remastered (h2) follow the same Smart
         # HiDPI policy as AW / IW / WWII / BO3 / BO4: adapt to the player's
@@ -1732,11 +1855,23 @@ while IFS= read -r v; do [ -n "$v" ] && clear_env "$v"; done \
   < <(grep -oE "^\"(__CX_UNIX_)?${legacy_env}[A-Z0-9_]+\"=" "$WINEPREFIX/user.reg" 2>/dev/null | tr -d '"=')
 
 
+xi="$engine/lib/wine/i386-windows"
+if on RUMBLE_FIX; then xsrc="$xi/xinput1_3.sil.dll"; else xsrc="$xi/xinput1_3.cx.dll"; fi
+[ -f "$xsrc" ] && ! cmp -s "$xsrc" "$xi/xinput1_3.dll" && cp "$xsrc" "$xi/xinput1_3.dll"
+wb="$engine/lib/wine/x86_64-windows"
+if on RUMBLE_FIX; then wsrc="$wb/winebus.sil.sys"; else wsrc="$wb/winebus.cx.sys"; fi
+[ -f "$wsrc" ] && ! cmp -s "$wsrc" "$wb/winebus.sys" && cp "$wsrc" "$wb/winebus.sys"
+
 if [ "$t" = iw6 ]; then
   # Ghosts reads these values from config.cfg before opening its swap chain.
   # Existing windowed choices are kept. Move exclusive profiles to borderless
   # too, so Wine stops switching the physical display (often to 60 Hz).
-  profile="$dir/players2/config.cfg"
+  iw6_p2="$dir/players2"
+  if [ ! -d "$iw6_p2" ]; then
+    _iw6_p2_found=$(find "$dir" -maxdepth 1 -mindepth 1 -type d -iname players2 -print -quit 2>/dev/null || true)
+    [ -n "$_iw6_p2_found" ] && iw6_p2=$_iw6_p2_found
+  fi
+  profile="$iw6_p2/config.cfg"
   if ! grep -Eiq '^[[:space:]]*seta[[:space:]]+r_displayMode[[:space:]]+"windowed( \(no border\))?"' "$profile" 2>/dev/null; then
     mkdir -p "$(dirname -- "$profile")" || die "Could not create the Ghosts profile folder."
     original=/dev/null
@@ -1750,6 +1885,7 @@ if [ "$t" = iw6 ]; then
       tolower($1) == "seta" {
         name = tolower($2)
         if (name == "r_displaymode" || name == "r_monitor" || name == "com_recommendedset" ||
+            name == "vid_xpos" || name == "vid_ypos" ||
             (mode && name == "r_mode") || (refresh && name == "r_displayrefresh")) next
       }
       { print }
@@ -1757,6 +1893,8 @@ if [ "$t" = iw6 ]; then
         print "seta com_recommendedSet \"1\""
         print "seta r_displayMode \"windowed (no border)\""
         print "seta r_monitor \"0\""
+        print "seta vid_xpos \"0\""
+        print "seta vid_ypos \"0\""
         if (mode) printf "seta r_mode \"%s\"\n", mode
         if (refresh) printf "seta r_displayRefresh \"%s\"\n", refresh
       }
@@ -1764,6 +1902,10 @@ if [ "$t" = iw6 ]; then
       rm -f -- "$staged"
       die "Could not save the Ghosts video settings."
     fi
+  elif cfg_borderless_primary "$profile"; then
+    cfg_set_cvar "$profile" vid_xpos 0
+    cfg_set_cvar "$profile" vid_ypos 0
+    [[ ${hz:-} =~ ^[1-9][0-9]*$ ]] && cfg_set_cvar "$profile" r_displayRefresh "$hz Hz"
   fi
 
   # Apple-GPU tuning (IW6_TUNE=0 leaves the profile alone):
@@ -1774,7 +1916,7 @@ if [ "$t" = iw6 ]; then
   #   emulated on Metal and were the heaviest part of a frame) and motion blur
   #   off. What the player changes in the game's options afterwards is kept.
   if on IW6_TUNE && [ -f "$profile" ]; then
-    tune_once=0; [ -f "$dir/players2/.sil-defaults-iw6" ] || tune_once=1
+    tune_once=0; [ -f "$iw6_p2/.sil-defaults-iw6" ] || tune_once=1
     iw6_picmip=0; [ "${sil_ram_gb:-16}" -le 8 ] && iw6_picmip=1
     staged=$(mktemp "$profile.XXXXXX") || die "Could not stage the Ghosts video settings."
     if awk -v once="$tune_once" -v picmip="$iw6_picmip" '
@@ -1805,19 +1947,34 @@ if [ "$t" = iw6 ]; then
       { print }
       END { for (k in want) printf "seta %s \"%s\"\n", name[k], want[k] }
     ' "$profile" > "$staged" && mv -f -- "$staged" "$profile"; then
-      [ "$tune_once" = 1 ] && : > "$dir/players2/.sil-defaults-iw6"
+      [ "$tune_once" = 1 ] && : > "$iw6_p2/.sil-defaults-iw6"
     else
       rm -f -- "$staged"
     fi
   fi
+  [ -f "$profile" ] && console_aim "$profile"
 
   # Ghosts sizes its texture streaming for the GPU vendor it sees, and Apple's
   # (0x106b) is unknown to it: it streamed low-resolution textures however the
   # picmip settings were set. Present the GPU as an AMD Radeon (IW6_GPU_ID=0
   # keeps Apple's IDs); Metal does the drawing either way.
+  # Inherit shared DXMT toggles (BO2_ASYNC / BO2_FRAME_PACING) matching Steam/Own Ghosts.
+  : "${IW6_ASYNC:=${BO2_ASYNC:-1}}" "${IW6_FRAME_PACING:=${BO2_FRAME_PACING:-1}}"
   iw6_ids=
   on IW6_GPU_ID && iw6_ids="dxgi.customVendorId=1002;dxgi.customDeviceId=67df;"
-  export CX_GRAPHICS_BACKEND=dxmt DXMT_CONFIG="$iw6_ids$(dxmt_config IW6 "${IW6_MAXFPS:-${hz:-0}}")"
+  export CX_GRAPHICS_BACKEND=dxmt DXMT_CONFIG="$iw6_ids$(dxmt_config IW6 "${IW6_MAXFPS:-$maxfps}")"
+  if [ -n "${DXMT_UPSCALE_FACTOR:-}" ] &&
+     [ -n "$(awk -v f="$DXMT_UPSCALE_FACTOR" 'BEGIN { if (f > 1.0 && f <= 2.0) print 1 }')" ]; then
+    set_env DXMT_METALFX_SPATIAL_SWAPCHAIN 1
+  elif grep -q '^"DXMT_METALFX_SPATIAL_SWAPCHAIN"=' "$WINEPREFIX/user.reg" 2>/dev/null; then
+    clear_env DXMT_METALFX_SPATIAL_SWAPCHAIN
+  fi
+  if [ -n "${SIL_DXMT_OCCLUSION_GUARD:-}" ]; then
+    export SIL_DXMT_OCCLUSION_GUARD
+    set_env __CX_UNIX_SIL_DXMT_OCCLUSION_GUARD "$SIL_DXMT_OCCLUSION_GUARD"
+  elif grep -q '^"__CX_UNIX_SIL_DXMT_OCCLUSION_GUARD"=' "$WINEPREFIX/user.reg" 2>/dev/null; then
+    clear_env __CX_UNIX_SIL_DXMT_OCCLUSION_GUARD
+  fi
   if [ "${SIL_BO2_TRANSPARENT_CURSOR:-1}" = 0 ]; then unset SIL_BO2_TRANSPARENT_CURSOR
   else export SIL_BO2_TRANSPARENT_CURSOR=1; fi
   log="$home/logs/iw6-play.log"
@@ -1830,6 +1987,13 @@ if [ "$t" = iw6 ]; then
   # asks "Run In Safe Mode?", whose "Yes" lowers every video setting. The app
   # only starts Ghosts when it is not running, so the marker is stale here.
   rm -f -- __iw6sp64_ship
+  iw6_guard_pid=
+  stop_iw6_guard() { [ -n "${iw6_guard_pid:-}" ] && kill "$iw6_guard_pid" 2>/dev/null || true; }
+  if [ -f "$kit/payload/steam/dialog-guard.exe" ]; then
+    env -u WINELOADER "$plain_wine" "$kit/payload/steam/dialog-guard.exe" 21600 > /dev/null 2>&1 &
+    iw6_guard_pid=$!
+    add_exit_hook stop_iw6_guard
+  fi
 
   # Keep Wine's cursor attached for Ghosts' menu. On Mac app reactivation,
   # restore the Win32 window if Ghosts still has it minimized.
@@ -1841,9 +2005,9 @@ if [ "$t" = iw6 ]; then
   on IW6_TUNE && iw6_args="+set r_subdiv 0 +set r_adaptiveSubdiv 0"
   WINE_MAC_MOUSELOOK=0 "$wine" ./iw6sp64_ship.exe $iw6_args ${GAME_ARGS:-} >> "$log" 2>&1 &
   game_pid=$!
-  SIL_FOCUS_FROM="$sil_focus_from" "$kit/payload/iw6/iw6-focus" "$game_pid" "$wine" "$kit/payload/iw6/iw6-restore.exe" >> "$log" 2>&1 &
+  SIL_FOCUS_FROM="$sil_focus_from" SIL_HIDE_ON_DEACTIVATE="${SIL_HIDE_ON_DEACTIVATE:-0}" "$kit/payload/iw6/iw6-focus" "$game_pid" "$wine" "$kit/payload/iw6/iw6-restore.exe" >> "$log" 2>&1 &
   focus_pid=$!
-  trap 'kill "$focus_pid" 2>/dev/null || true' EXIT
+  add_exit_hook stop_focus_helper
   wait "$game_pid" || die "Ghosts exited with an error (see logs/iw6-play.log)"
   exit 0
 fi
@@ -1950,6 +2114,32 @@ case "$t:${s_kind:-}" in
 esac
 export WINE_MAC_MOUSELOOK="$ml_mode"
 set_env __CX_UNIX_WINE_MAC_MOUSELOOK "$ml_mode"
+# Promote DXMT/mtld3d Cmd+Tab occlusion, VBlank guard & background prewarm kill
+# switches through CrossOver's __CX_UNIX_* mechanism so launcher-spawned games
+# (Steam, Battle.net, Plutonium, IW4X, CB Launcher) honor explicit opt-outs
+# (e.g. SIL_DXMT_OCCLUSION_GUARD=0, SIL_MTLD3D_VBLANK_GUARD=0, SIL_MTLD3D_BG_PREWARM=0).
+for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM; do
+  _occ_cx="__CX_UNIX_${_occ_v}"
+  if [ -n "${!_occ_v:-}" ]; then
+    export "$_occ_v=${!_occ_v}"
+    set_env "$_occ_cx" "${!_occ_v}"
+  elif [ -n "${!_occ_cx:-}" ] || grep -q "^\"${_occ_cx}\"=" "$WINEPREFIX/user.reg" 2>/dev/null; then
+    clear_env "$_occ_cx"
+  fi
+done
+
+# Return 0 iff <file> is a 64-bit Windows PE binary (PE32+ x86-64 or ARM64).
+pe_is_64bit() {
+  local f=${1:-} sz o hdr
+  [ -f "$f" ] && [ -r "$f" ] && [ -s "$f" ] || return 1
+  sz=$(stat -f %z "$f" 2>/dev/null) || return 1
+  [ "${sz:-0}" -ge 64 ] || return 1
+  [ "$(od -An -t x1 -N 2 "$f" 2>/dev/null | tr -d ' \n')" = "4d5a" ] || return 1
+  o=$(od -An -t u4 -j 60 -N 4 "$f" 2>/dev/null | tr -d ' \n')
+  [[ "$o" =~ ^[0-9]+$ ]] && [ $((10#$o + 6)) -le "$sz" ] || return 1
+  hdr=$(od -An -t x1 -j $((10#$o)) -N 6 "$f" 2>/dev/null | tr -d ' \n')
+  [ "$hdr" = "504500006486" ] || [ "$hdr" = "5045000064aa" ]
+}
 
 if [ "${X87:-1}" = 1 ] && [ -x "$engine/bin/x87sidecar" ]; then
   # Through payload/x87/x87-bundle (tools/x87-bundle.c) when the Game Mode
@@ -1965,26 +2155,34 @@ if [ "${X87:-1}" = 1 ] && [ -x "$engine/bin/x87sidecar" ]; then
   fi
   # Plutonium's games, the campaign's t6sp.exe (it crashed under an older
   # sidecar; with x87sidecar 1.9 it runs, and is CPU-bound without it),
-  # Modern Warfare 3's iw5mp.exe and Modern Warfare 2's iw4x.exe
+  # Modern Warfare 3's iw5mp.exe and 32-bit Modern Warfare 2's iw4x.exe.
+  # Never attach x87sidecar to 64-bit PE32+ binaries (e.g. x86-64 iw4x.exe):
+  # they execute native SSE2 via Rosetta and x87 cache resets add hitches,
+  # while WINELOADER's Siliconium Game.app bundle keeps macOS Game Mode active.
   if [ "$t" = steam ]; then
     x87_list="t6sp.exe:$steam_x87_programs"
     # 32-bit retail/offline MW2 & MW3 (or mixed-case 32-bit exes) also run under x87sidecar
     if [ "${s_api:-}" = gl ] || [ "${s_api:-}" = d3d9 ] || [ "${s_api:-}" = d3d11 ]; then
-      case ":$x87_list:" in *":$s_exe:"*) ;; *) x87_list="$x87_list:$s_exe" ;; esac
+      if [ -z "${dir:-}" ] || ! pe_is_64bit "$dir/$s_exe"; then
+        case ":$x87_list:" in *":$s_exe:"*) ;; *) x87_list="$x87_list:$s_exe" ;; esac
+      fi
     fi
     set_env X87_SIDECAR_PROGRAMS "$x87_list"
-  else set_env X87_SIDECAR_PROGRAMS plutonium-bootstrapper-win32.exe:t6sp.exe:iw5mp.exe:iw4x.exe:iw4x-sp.exe; fi
+  else
+    x87_list="plutonium-bootstrapper-win32.exe:t6sp.exe:iw5mp.exe"
+    if [ "$t" != iw4 ] || [ -z "${dir:-}" ] || ! pe_is_64bit "$dir/iw4x.exe"; then
+      x87_list="$x87_list:iw4x.exe"
+    fi
+    if [ "$t" != iw4 ] || [ -z "${dir:-}" ] || ! pe_is_64bit "$dir/iw4x-sp.exe"; then
+      x87_list="$x87_list:iw4x-sp.exe"
+    fi
+    set_env X87_SIDECAR_PROGRAMS "$x87_list"
+  fi
 else
   # X87=0: Rosetta's own x87 emulation (exact, if slower)
   clear_env X87_SIDECAR_PATH; clear_env X87_SIDECAR_PROGRAMS; clear_env SIL_X87_SIDECAR
 fi
 if on EXEC_ON_DEMAND; then clear_env BO_EXEC_ON_DEMAND; else set_env BO_EXEC_ON_DEMAND 0; fi
-xi="$engine/lib/wine/i386-windows"
-if on RUMBLE_FIX; then xsrc="$xi/xinput1_3.sil.dll"; else xsrc="$xi/xinput1_3.cx.dll"; fi
-[ -f "$xsrc" ] && ! cmp -s "$xsrc" "$xi/xinput1_3.dll" && cp "$xsrc" "$xi/xinput1_3.dll"
-wb="$engine/lib/wine/x86_64-windows"
-if on RUMBLE_FIX; then wsrc="$wb/winebus.sil.sys"; else wsrc="$wb/winebus.cx.sys"; fi
-[ -f "$wsrc" ] && ! cmp -s "$wsrc" "$wb/winebus.sys" && cp "$wsrc" "$wb/winebus.sys"
 # Black Ops 1 (DXVK): background pipeline compilation and a persistent
 # pipeline list; MoltenVK's translated shaders are kept by the engine's shim.
 # Our DXVK also compiles in the background during BO1's one-frame shader
@@ -2083,26 +2281,34 @@ if [ "$t" != t5 ] && grep -q '^"DXVK_T5MP_WARM"=' "$WINEPREFIX/user.reg" 2>/dev/
   clear_env DXVK_T5MP_WARM
 fi
 mtld3d_cfg=
-mtld3d_unpaced_note=
 mtld3d_init_config() {
   local mtld3d_logs mtld3d_fps mtld3d_lat mtld3d_scale
   mtld3d_logs="$home/logs/mtld3d"
   mkdir -p "$mtld3d_logs" 2>/dev/null || true
-  mtld3d_fps=$maxfps
+  mtld3d_fps=${maxfps:-0}
   if [ "${m_mod:-none}" = cod1plus ]; then mtld3d_fps=0; fi
   mtld3d_lat=${MTLD3D_MAX_LATENCY:-1}
-  # World at War (Plutonium T4 & standalone Campaign) overlaps heavy
-  # Backend/mtld3d-encoder draw submission (~1700-2100 draws/frame) with GPU
-  # execution: maxFrameLatency=2 avoids FrameSignal::wait stalls that serialized
-  # CPU + GPU to ~100 FPS.
-  if [ -z "${MTLD3D_MAX_LATENCY:-}" ] && { [ "$t" = t4 ] || { [ "${s_client:-}" = own ] && [ "${s_id:-}" = waw ]; }; }; then
-    mtld3d_lat=2
+  # At >90 Hz or uncapped (matching DXMT's >90 Hz gpu_depth=2 overlap rule),
+  # allow 2 frames in flight so FrameSignal::wait on addPresentedHandler never
+  # stalls CPU+Rosetta+encoder across a high-Hz VBlank boundary. World at War
+  # always needs 2 frames in flight for its ~1700-2100 draws/frame even <=90 Hz.
+  if [ -z "${MTLD3D_MAX_LATENCY:-}" ]; then
+    if [ "$t" = t4 ] || { [ "$t" = steam ] && [ "${s_id:-}" = waw ]; } ||
+       [ "$mtld3d_fps" -eq 0 ] 2>/dev/null || [ "$mtld3d_fps" -gt 90 ] 2>/dev/null; then
+      mtld3d_lat=2
+    fi
   fi
   mtld3d_cfg="log.dir=\"Z:${mtld3d_logs//\//\\}\";present.maxFps=$mtld3d_fps;present.maxFrameLatency=$mtld3d_lat;color.hdr.enable=false;query.eventImmediate=true"
   # WaW and BO1 (Treyarch T4/T5 engine) poll occlusion queries with
   # D3DGETDATA_FLUSH (sun flares, spotlights, fire); answering immediately avoids
   # mid-frame Metal command-buffer flushes and periodic sawtooth frame spikes.
-  if [ "$t" = t4 ] || [ "$t" = t5 ] || { [ "$t" = steam ] && { [ "${s_id:-}" = waw ] || [ "${s_id:-}" = bo1 ]; }; }; then
+  # Because mtld3d stubs GetData(FLUSH) to 0xFFFFFFFF (fully visible) when true,
+  # keep it off by default on IW3/IW4/IW5 daytime sun-flare titles (already flat
+  # 160 FPS without it) while honoring explicit MTLD3D_QUERY_FLUSH_IMM=1/0.
+  if [ "${MTLD3D_QUERY_FLUSH_IMM:-}" = 1 ]; then
+    mtld3d_cfg+=";query.flushImmediate=true"
+  elif [ "${MTLD3D_QUERY_FLUSH_IMM:-}" != 0 ] &&
+       { [ "$t" = t4 ] || [ "$t" = t5 ] || { [ "$t" = steam ] && { [ "${s_id:-}" = waw ] || [ "${s_id:-}" = bo1 ]; }; }; }; then
     mtld3d_cfg+=";query.flushImmediate=true"
   fi
   if [ "$t" = iw5 ]; then
@@ -2123,142 +2329,6 @@ mtld3d_init_config() {
   [ -n "${MTLD3D_EXTRA:-}" ] && mtld3d_cfg+=";$MTLD3D_EXTRA"
   set_env MTLD3D_CONFIG "$mtld3d_cfg"
   set_env RUST_LOG "${RUST_LOG:-mtld3d=warn}"
-}
-# Determine whether an mtld3d launch can stay unhidden behind other apps on
-# Cmd+Tab (SIL_HIDE_ON_DEACTIVATE only hides fullscreen windows covering the
-# active screen). Prints a short reason when unpaced is required, or nothing
-# for standard fullscreen covering the active screen.
-mtld3d_unhidden_reason() {   # [cfg ...]
-  if [ "${HIDE_ON_CMDTAB:-1}" = 0 ]; then
-    printf '%s\n' "HIDE_ON_CMDTAB=0"
-    return 0
-  fi
-  if [ "${display_1x_unavailable:-0}" = 1 ]; then
-    printf '%s\n' "display_1x_unavailable"
-    return 0
-  fi
-  local active_screen sw="" sh="" cfg r_fs r_dm r_nb r_mode gw gh found_cfg=0
-  active_screen=${held_1x_res:-${dw:+${dw}x${dh:-}}}
-  if [[ $active_screen =~ ^([1-9][0-9]*)x([1-9][0-9]*)$ ]]; then
-    sw=${BASH_REMATCH[1]}
-    sh=${BASH_REMATCH[2]}
-  fi
-  for cfg in "$@"; do
-    [ -f "$cfg" ] || continue
-    found_cfg=1
-    r_fs=$(cfg_get_cvar "$cfg" r_fullscreen)
-    r_dm=$(cfg_get_cvar "$cfg" r_displayMode | tr '[:upper:]' '[:lower:]')
-    r_nb=$(cfg_get_cvar "$cfg" r_noborder)
-    case "$r_dm" in
-      windowed*)
-        printf '%s\n' "r_displayMode=$r_dm"
-        return 0 ;;
-    esac
-    case "$r_fs" in
-      0|2)
-        printf '%s\n' "r_fullscreen=$r_fs"
-        return 0 ;;
-    esac
-    # Only treat r_noborder "1" as borderless when fullscreen is not explicitly active
-    # (avoids false positives from a stale r_noborder leftover in fullscreen configs).
-    if [ "$r_nb" = 1 ] && [ "$r_fs" != 1 ] && [ "$r_dm" != fullscreen ]; then
-      printf '%s\n' "r_noborder=1"
-      return 0
-    fi
-    r_mode=$(cfg_get_cvar "$cfg" r_mode)
-    gw= gh=
-    if [[ $r_mode =~ ^([1-9][0-9]*)x([1-9][0-9]*)$ ]]; then
-      gw=${BASH_REMATCH[1]}
-      gh=${BASH_REMATCH[2]}
-    elif [ "$t" = steam ] && [ "${s_kind:-}" = q3 ]; then
-      if [ "$r_mode" = -1 ]; then
-        gw=$(cfg_get_cvar "$cfg" r_customwidth)
-        gh=$(cfg_get_cvar "$cfg" r_customheight)
-      else
-        case "$r_mode" in
-          0) gw=320  gh=240 ;;
-          1) gw=400  gh=300 ;;
-          2) gw=512  gh=384 ;;
-          3) gw=640  gh=480 ;;
-          4) gw=800  gh=600 ;;
-          5) gw=960  gh=720 ;;
-          6) gw=1024 gh=768 ;;
-          7) gw=1152 gh=864 ;;
-          8) gw=1280 gh=1024 ;;
-          9) gw=1600 gh=1200 ;;
-        esac
-      fi
-    fi
-    if [ -n "$sw" ] && [ -n "$sh" ] &&
-       [[ $gw =~ ^[1-9][0-9]*$ ]] && [[ $gh =~ ^[1-9][0-9]*$ ]] &&
-       { [ "$gw" -lt "$sw" ] || [ "$gh" -lt "$sh" ]; }; then
-      printf '%s\n' "r_mode=${gw}x${gh}<${sw}x${sh}"
-      return 0
-    fi
-    # Under STEAM_SCREEN=0, neither steam_args nor steam_config enforces
-    # fullscreen or desktop resolution: unless this cfg explicitly establishes
-    # fullscreen with a parsed resolution covering the screen, treat it as
-    # potentially unhidden (e.g. fresh cfg opening at default 640x480/800x600).
-    if [ "$t" = steam ] && [ "${STEAM_SCREEN:-1}" = 0 ]; then
-      if { [ "$r_fs" != 1 ] && [ "$r_dm" != fullscreen ]; } ||
-         ! [[ $gw =~ ^[1-9][0-9]*$ ]] || ! [[ $gh =~ ^[1-9][0-9]*$ ]]; then
-        printf '%s\n' "STEAM_SCREEN=0"
-        return 0
-      fi
-    fi
-  done
-  if [ "$found_cfg" = 0 ] && [ "$t" = steam ] && [ "${STEAM_SCREEN:-1}" = 0 ]; then
-    printf '%s\n' "STEAM_SCREEN=0"
-    return 0
-  fi
-  return 0
-}
-# When an mtld3d window can stay unhidden on Cmd+Tab, macOS can stop delivering
-# CoreAnimation presented callbacks while the window still reads visible,
-# causing paced presents (present.maxFps > 0 or D3D9 VSync) to stall Present()
-# for ~1 s per frame. Switch to unpaced presents, force VSync off, and apply
-# engine-safe com_maxfps (respecting BO1/WaW's 120 FPS engine cap and COD1Plus's
-# own QPC frame limiter). Must run before reg_flush.
-mtld3d_apply_unpaced() {   # [cfg ...]
-  [ "${mtld3d_active:-0}" = 1 ] || return 0
-  local reason vsync_cvar cap_action cap_val cap_desc cfg
-  reason=$(mtld3d_unhidden_reason "$@")
-  [ -n "$reason" ] || return 0
-  if printf '%s' "${mtld3d_cfg:-}" | grep -qE 'present\.maxFps[[:space:]]*=[[:space:]]*[^;]*'; then
-    mtld3d_cfg=$(printf '%s' "$mtld3d_cfg" | sed -E 's/present\.maxFps[[:space:]]*=[[:space:]]*[^;]*/present.maxFps=0/g')
-  else
-    mtld3d_cfg="${mtld3d_cfg:+$mtld3d_cfg;}present.maxFps=0"
-  fi
-  set_env MTLD3D_CONFIG "$mtld3d_cfg"
-  vsync_cvar=r_vsync
-  [ "$t" = steam ] && [ "${s_kind:-}" = q3 ] && vsync_cvar=r_swapInterval
-  cap_action=keep
-  cap_val=
-  if [ "${m_mod:-none}" = cod1plus ]; then
-    cap_action=keep
-  elif [ "$t" = t5 ] || [ "$t" = t4 ] || { [ "$t" = steam ] && { [ "${s_id:-}" = bo1 ] || [ "${s_id:-}" = waw ]; }; }; then
-    cap_action=set
-    if [[ ${maxfps:-0} =~ ^[1-9][0-9]*$ ]] && [ "$maxfps" -le 120 ]; then
-      cap_val=$maxfps
-    else
-      cap_val=0
-    fi
-  elif [[ ${maxfps:-0} =~ ^[1-9][0-9]*$ ]]; then
-    cap_action=set
-    cap_val=$maxfps
-  fi
-  for cfg in "$@"; do
-    [ -f "$cfg" ] || continue
-    cfg_set_cvar "$cfg" "$vsync_cvar" 0
-    [ "$cap_action" = set ] && cfg_set_cvar "$cfg" com_maxfps "$cap_val"
-  done
-  if [ "$t" = steam ]; then
-    steam_argv_set "$vsync_cvar" 0
-    [ "$cap_action" = set ] && steam_argv_set com_maxfps "$cap_val"
-  fi
-  if [ "$cap_action" = set ]; then cap_desc=$cap_val; else cap_desc=kept; fi
-  mtld3d_unpaced_note="Siliconium: mtld3d unpaced ($reason; ${vsync_cvar}=0, com_maxfps=$cap_desc)"
-  printf '%s\n' "$mtld3d_unpaced_note" >&2
 }
 if [ "$mtld3d_active" = 1 ]; then
   mtld3d_init_config
@@ -2315,15 +2385,18 @@ fi
 # Advanced/dev callers can still set DXMT_UPSCALE_FACTOR explicitly.
 bo3_win_w=${dw:-} bo3_win_h=${dh:-} bo3_metalfx_active=0
 export SIL_BO3_WIN_W="$bo3_win_w" SIL_BO3_WIN_H="$bo3_win_h" SIL_BO3_METALFX="$bo3_metalfx_active"
-if [ "${s_client:-}" = own ]; then
-  # In "Your Own Game Files", Settings exposes shared DXMT toggles (BO2_ASYNC /
-  # BO2_FRAME_PACING): let Ghosts, AW, MWR, WWII and MW2R inherit them when no
+if { [ "$t" = steam ] && { [ -z "${s_client:-}" ] || [ "${s_client:-}" = own ]; }; } || [ "$t" = bnet ]; then
+  # Settings exposes shared DXMT toggles (BO2_ASYNC / BO2_FRAME_PACING) as
+  # fallbackKey across Steam Library, Your Own Game Files, and Battle.net:
+  # let Ghosts, AW, IW, WWII, MWR, MW2R, and BO4 inherit them when no
   # per-title override is set in settings.conf.
   : "${IW6_ASYNC:=${BO2_ASYNC:-1}}" "${IW6_FRAME_PACING:=${BO2_FRAME_PACING:-1}}"
   : "${AW_ASYNC:=${BO2_ASYNC:-1}}"  "${AW_FRAME_PACING:=${BO2_FRAME_PACING:-1}}"
+  : "${IW7_ASYNC:=${BO2_ASYNC:-1}}" "${IW7_FRAME_PACING:=${BO2_FRAME_PACING:-1}}"
   : "${WW2_ASYNC:=${BO2_ASYNC:-1}}" "${WW2_FRAME_PACING:=${BO2_FRAME_PACING:-1}}"
   : "${H1_ASYNC:=${BO2_ASYNC:-1}}"  "${H1_FRAME_PACING:=${BO2_FRAME_PACING:-1}}"
   : "${H2_ASYNC:=${BO2_ASYNC:-1}}"  "${H2_FRAME_PACING:=${BO2_FRAME_PACING:-1}}"
+  : "${BO4_ASYNC:=${BO2_ASYNC:-1}}" "${BO4_FRAME_PACING:=${BO2_FRAME_PACING:-1}}"
 fi
 set_env DXMT_CONFIG "$(dxmt_config BO2 "$maxfps")"
 if [ "$t" = steam ] && [ "$s_kind" = iw6 ]; then
@@ -2393,7 +2466,7 @@ if [ -n "$bo2_cache_exe" ] && on BO2_SHARED_CACHE; then
 # in the engine's winemetal.so): keep its airconv-aw5 shader database so warm caches
 # stay hot and never reload stale pre-fix shaders from the default root folder.
 elif [ "$t" = steam ] && [ "${s_kind:-}" = s1 ] && { [ -f "${AW_DXMT_DIR:-/nonexistent}/x86_64-unix/winemetal.so" ] ||
-     on AW_DXMT_FIX; }; then
+     { on AW_DXMT_FIX && [ "${DXMT_LATENCY_FIX:-1}" != 0 ] && [ "${WINEMETAL_FIX:-1}" != 0 ]; }; }; then
   aw_cache="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)dxmt/$s_exe/airconv-aw5"
   # a whole DXMT build under test (AW_DXMT_DIR): its own database
   [ -f "${AW_DXMT_DIR:-/nonexistent}/x86_64-unix/winemetal.so" ] && aw_cache="${aw_cache%/*}/test-$(basename "$AW_DXMT_DIR")"
@@ -2403,7 +2476,7 @@ elif [ "$t" = steam ] && [ "${s_kind:-}" = s1 ] && { [ -f "${AW_DXMT_DIR:-/nonex
 # share iw7_ship.exe/airconv-aw5 and Metal's compiled shaders so neither starts
 # cold after the other was played (first cold "Preloading Shaders" ~3.5 min).
 elif [ "$t" = steam ] && [ "${s_kind:-}" = iw7 ] && on IW7_DXMT_FIX &&
-     cmp -s "$engine/lib/wine/x86_64-windows/winemetal.dll" "$kit/payload/dxmt/x86_64-windows/winemetal.dll"; then
+     [ "${DXMT_LATENCY_FIX:-1}" != 0 ] && [ "${WINEMETAL_FIX:-1}" != 0 ]; then
   iw_cache="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)dxmt/iw7_ship.exe/airconv-aw5"
   if [ "${iw_cache#/}" != "$iw_cache" ] && mkdir -p "$iw_cache"; then set_env DXMT_SHADER_CACHE_PATH "$iw_cache"
   else clear_env DXMT_SHADER_CACHE_PATH; fi
@@ -2418,11 +2491,13 @@ elif [ "$t" = steam ] && [ "${s_kind:-}" = iw7 ] && [ "$s_exe" != iw7_ship.exe ]
 # Modern Warfare Remastered / Horizon MW (h1) and MW2 Remastered (h2, Offline &
 # Battle.net) with Siliconium's tessellation-fixed DXMT: keep isolated
 # airconv-aw5 shader caches
-elif [ "$t" = steam ] && { { [ "${s_kind:-}" = h1 ] && on H1_DXMT_FIX; } || { [ "${s_kind:-}" = h2 ] && on H2_DXMT_FIX; }; }; then
+elif [ "$t" = steam ] && [ "${DXMT_LATENCY_FIX:-1}" != 0 ] && [ "${WINEMETAL_FIX:-1}" != 0 ] &&
+     { { [ "${s_kind:-}" = h1 ] && on H1_DXMT_FIX; } || { [ "${s_kind:-}" = h2 ] && on H2_DXMT_FIX; }; }; then
   h_cache="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)dxmt/$s_exe/airconv-aw5"
   if [ "${h_cache#/}" != "$h_cache" ] && mkdir -p "$h_cache"; then set_env DXMT_SHADER_CACHE_PATH "$h_cache"
   else clear_env DXMT_SHADER_CACHE_PATH; fi
-elif [ "$t" = bnet ] && [ "${b_id:-}" = mw2r ] && on H2_DXMT_FIX; then
+elif [ "$t" = bnet ] && [ "${b_id:-}" = mw2r ] && on H2_DXMT_FIX &&
+     [ "${DXMT_LATENCY_FIX:-1}" != 0 ] && [ "${WINEMETAL_FIX:-1}" != 0 ]; then
   h2_bnet_exe=$b_exe
   [ "${STEAM_MOD_MW2R:-none}" = h2mod ] && h2_bnet_exe=h2-mod.exe
   h_cache="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)dxmt/$h2_bnet_exe/airconv-aw5"
@@ -2449,6 +2524,35 @@ else
     clear_env DXMT_METALFX_SPATIAL_SWAPCHAIN; }
 fi
 set_env CX_GRAPHICS_BACKEND dxmt
+# Shared helpers for Steam Black Ops III (s_kind=t7) and BOIII (t=t7):
+# share Metal's compiled shader cache across BlackOps3.exe and boiii*.exe,
+# and register winegstreamer.dll in prefixes created before it existed.
+bo3_shared_metal() {   # <DXMT's cache folder>
+  local dxmt=$1 shared own a b exe
+  case "$dxmt" in /?*/dxmt) ;; *) return 0 ;; esac
+  shared="$dxmt/BlackOps3.exe/com.apple.metal"
+  pgrep -f '[B]lackOps3\.exe|[b]oiii(-beta)?\.exe' > /dev/null && return 0
+  for exe in boiii.exe boiii-beta.exe; do
+    own="$dxmt/$exe/com.apple.metal"
+    [ -L "$own" ] && continue
+    mkdir -p "$dxmt/$exe" "$dxmt/BlackOps3.exe" || continue
+    if [ -d "$own" ]; then
+      a=$(du -sk "$own" 2>/dev/null | cut -f1) b=$(du -sk "$shared" 2>/dev/null | cut -f1)
+      if [ "${a:-0}" -gt "${b:-0}" ]; then rm -rf "$shared" && mv "$own" "$shared" || continue
+      else rm -rf "$own" || continue; fi
+    fi
+    mkdir -p "$shared" && ln -s "$shared" "$own"
+  done
+}
+ensure_winegstreamer() {
+  local sys="$WINEPREFIX/drive_c/windows"
+  if [ ! -f "$sys/system32/winegstreamer.dll" ] && [ -f "$engine/lib/wine/x86_64-windows/winegstreamer.dll" ]; then
+    cp "$engine/lib/wine/x86_64-windows/winegstreamer.dll" "$sys/system32/"
+    cp "$engine/lib/wine/i386-windows/winegstreamer.dll" "$sys/syswow64/" 2>/dev/null || true
+    env -u WINELOADER "$plain_wine" regsvr32 /s winegstreamer.dll > /dev/null 2>&1 || true
+    env -u WINELOADER "$plain_wine" 'C:\windows\syswow64\regsvr32.exe' /s winegstreamer.dll > /dev/null 2>&1 || true
+  fi
+}
 for v in MTL_HUD_ENABLED MVKCACHE_FPS MVKCACHE_LOG BO_STATS BO_DRLOG; do
   if [ -n "${!v:-}" ]; then set_env "$v" "${!v}"; else clear_env "$v"; fi
 done
@@ -2556,7 +2660,9 @@ prepare_mtld3d_engine() {
     "$engine/lib/wine/x86_64-windows/winebus.sys" \
     "$src/x86_64-unix/mtld3d.so" \
     "$src/i386-windows/d3d9.dll" \
-    "$src/x86_64-windows/d3d9.dll" 2>/dev/null | tr '\n' ';')
+    "$src/i386-windows/mtld3d.dll" \
+    "$src/x86_64-windows/d3d9.dll" \
+    "$src/x86_64-windows/mtld3d.dll" 2>/dev/null | tr '\n' ';')
   if [ -x "$persist/lib/wine/x86_64-unix/wine" ] &&
      [ -f "$persist/lib/wine/x86_64-unix/mtld3d.so" ] &&
      [ "$(cat "$persist/.sil-stamp" 2>/dev/null)" = "$sig" ]; then
@@ -2665,7 +2771,7 @@ mtld3d_stage_cache() {   # mtld3d_stage_cache <per-game cache file> [run_dir] [c
   else
     rm -f "$mtld3d_plut_bin" "${mtld3d_plut_bin}.tmp" 2>/dev/null || true
   fi
-  [ "$mtld3d_cache_clean" = 0 ] && trap mtld3d_save_cache EXIT
+  [ "${t:-}" != steam ] && add_exit_hook mtld3d_save_cache
 }
 
 # --- The Steam Library (prefix-steam) -------------------------------------------
@@ -2790,7 +2896,8 @@ if [ "$t" = steam ]; then
   if [ "${s_kind:-}" = s1 ] && [ -z "$aw_dxvk" ]; then
     if [ -n "$aw_dxmt_dir" ]; then
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3d11 /d builtin /f
-    elif on AW_DXMT_FIX && [ -f "$kit/payload/steam/aw-d3d11.dll" ]; then
+    elif on AW_DXMT_FIX && [ "${DXMT_LATENCY_FIX:-1}" != 0 ] && [ "${WINEMETAL_FIX:-1}" != 0 ] &&
+         [ -f "$kit/payload/steam/aw-d3d11.dll" ]; then
       cmp -s "$kit/payload/steam/aw-d3d11.dll" "$WINEPREFIX/drive_c/windows/system32/d3d11.dll" ||
         cp "$kit/payload/steam/aw-d3d11.dll" "$WINEPREFIX/drive_c/windows/system32/d3d11.dll"
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3d11 /d native /f
@@ -2803,7 +2910,8 @@ if [ "$t" = steam ]; then
   # aborted it with the same "fragmentFunction must not be nil" (session 20).
   # Its executable only; IW7_DXMT_FIX=0: the engine's DXMT
   if [ "${s_kind:-}" = iw7 ]; then
-    if on IW7_DXMT_FIX && [ -f "$kit/payload/steam/aw-d3d11.dll" ]; then
+    if on IW7_DXMT_FIX && [ "${DXMT_LATENCY_FIX:-1}" != 0 ] && [ "${WINEMETAL_FIX:-1}" != 0 ] &&
+       [ -f "$kit/payload/steam/aw-d3d11.dll" ]; then
       cmp -s "$kit/payload/steam/aw-d3d11.dll" "$WINEPREFIX/drive_c/windows/system32/d3d11.dll" ||
         cp "$kit/payload/steam/aw-d3d11.dll" "$WINEPREFIX/drive_c/windows/system32/d3d11.dll"
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3d11 /d native /f
@@ -2816,7 +2924,8 @@ if [ "$t" = steam ]; then
   # aw-d3d11.dll (dxmt-mesh-no-ps-v0.80.patch) just like AW and IW.
   if [ "${s_kind:-}" = h1 ] || [ "${s_kind:-}" = h2 ]; then
     h_dxmt_sw=H1_DXMT_FIX; [ "${s_kind:-}" = h2 ] && h_dxmt_sw=H2_DXMT_FIX
-    if on "$h_dxmt_sw" && [ -f "$kit/payload/steam/aw-d3d11.dll" ]; then
+    if on "$h_dxmt_sw" && [ "${DXMT_LATENCY_FIX:-1}" != 0 ] && [ "${WINEMETAL_FIX:-1}" != 0 ] &&
+       [ -f "$kit/payload/steam/aw-d3d11.dll" ]; then
       cmp -s "$kit/payload/steam/aw-d3d11.dll" "$WINEPREFIX/drive_c/windows/system32/d3d11.dll" ||
         cp "$kit/payload/steam/aw-d3d11.dll" "$WINEPREFIX/drive_c/windows/system32/d3d11.dll"
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3d11 /d native /f
@@ -2988,8 +3097,15 @@ if [ "$t" = steam ]; then
     fi
     steam_bo2_library "$dir" "$s_part"
   fi
-  # Black Ops II: the hardware profile made on an Apple GPU, once (as for the campaign)
-  [ "$s_kind" != t6 ] || bo2_seed_profile "$dir/players" hardware
+  # Black Ops II: the hardware profile made on an Apple GPU, once (matching
+  # Plutonium T6: hardware.chp for SP, hardware_mp.chp for MP, hardware_zm.chp for ZM).
+  if [ "$s_kind" = t6 ]; then
+    case "${s_part:-sp}" in
+      mp) bo2_seed_profile "$dir/players" hardware_mp ;;
+      zm) bo2_seed_profile "$dir/players" hardware_zm ;;
+      *)  bo2_seed_profile "$dir/players" hardware ;;
+    esac
+  fi
   # (fullscreen at the desktop's size every start, as the Steam Library's
   # other games: STEAM_SCREEN=0 leaves BO2's own choice)
   [ "$s_kind" = t6 ] && [ "${STEAM_SCREEN:-1}" != 0 ] && bo2_hw_screen "$dir/players" - "$dir"/players/hardware*.chp
@@ -3125,9 +3241,12 @@ if [ "$t" = steam ]; then
     *)      export WINE_MAC_MOUSELOOK="${WINE_MAC_MOUSELOOK:-2}" ;;
   esac
   # Black Ops III checks for Media Foundation's video decoders ("requires the
-  # Windows Media Feature Pack"): as for BOIII, the engine's winegstreamer
-  # (registered in Steam's prefix) with GStreamer and its plugins in lib64
+  # Windows Media Feature Pack"): as for BOIII, register winegstreamer if this
+  # prefix predates it, share Metal's compiled cache with BOIII, and point
+  # GStreamer at the engine's plugins in lib64.
   if [ "$s_kind" = t7 ]; then
+    bo3_shared_metal "$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)dxmt"
+    ensure_winegstreamer
     export GST_PLUGIN_SYSTEM_PATH_1_0="$engine/lib64/gstreamer-1.0" GST_PLUGIN_PATH_1_0= \
            GST_REGISTRY_1_0="$home/cache/gstreamer-registry.bin"
   fi
@@ -3152,7 +3271,7 @@ if [ "$t" = steam ]; then
     # filesystem.cpp) and writes the dvars without a readable name as the game
     # does (setcl <checksum>): the same two values, in its profile
     steam_config "$dir/iw7-mod" "${dw:-}" "${dh:-}" "${hz:-}" "$home/cache/steam-$s_id/$s_client-home"
-  else
+  elif [ -n "${dir:-}" ]; then
     steam_config "$dir" "${dw:-}" "${dh:-}" "${hz:-}" "$home/cache/$steam_cache_tag"
   fi
   # Controller aim as on the consoles (after steam_config so first-start profiles exist)
@@ -3163,12 +3282,6 @@ if [ "$t" = steam ]; then
   # shellcheck disable=SC2206
   [ -n "${GAME_ARGS:-}" ] && s_argv+=($GAME_ARGS)
   if [ -z "${s_client:-}" ] || [ "${s_client:-}" = own ]; then steam_mod_args "$dir"; fi
-  if [ "$mtld3d_active" = 1 ]; then
-    steam_cfg_root=$dir
-    [ "${s_client:-}" = cod4x ] && steam_cfg_root=$c4_home
-    steam_active_cfgs "$steam_cfg_root"
-    mtld3d_apply_unpaced ${steam_cfgs[@]+"${steam_cfgs[@]}"}
-  fi
   # CB Launcher builds IW7-Mod's arguments from its own game settings.
   # Horizon MW without Steam and H2-Mod offline Campaign.
   [ "${s_client:-}" = horizonmw ] && s_argv+=(-multiplayer -nosteam)
@@ -3228,7 +3341,6 @@ if [ "$t" = steam ]; then
       grep -q '^"AutoLoginUser"="[^"]' "$WINEPREFIX/user.reg" 2>/dev/null && use_steam=1
   fi
   printf '%s\n' "--- $(date) $s_name: ${s_argv[*]:-}" >> "$log"
-  [ -n "${mtld3d_unpaced_note:-}" ] && printf '%s\n' "$mtld3d_unpaced_note" >> "$log"
   [ "$wmgl_active" = 1 ] && printf '%s\n' "Siliconium: WineMetalGL 4.6.0 active (direct OpenGL -> Metal${wmgl_gamma_file:+, GPU gamma LUT})" >> "$log"
   [ -n "${c1p_ver:-}" ] && printf '%s\n' "Siliconium: COD1Plus $c1p_ver active (APFS clone: $dir)" >> "$log"
   if [ "${m_mod:-}" = t7patch ]; then
@@ -3257,9 +3369,10 @@ if [ "$t" = steam ]; then
       /usr/bin/python3 -I "$kit/tools/miles-audio.py" restore "$miles_cfg" "$miles_prior" 2>> "$log"
     fi
     [ -n "${guard_pid:-}" ] && kill "$guard_pid" 2>/dev/null || true
-    [ -n "${focus_pid:-}" ] && kill "$focus_pid" 2>/dev/null || true
+    stop_focus_helper
     [ -n "$pad_pid" ] && kill "$pad_pid" 2>/dev/null || true
     [ -n "$bots_pid" ] && kill "$bots_pid" 2>/dev/null || true
+    release_displaymode
     if [ "${SIL_REAPPLY_GAMMA:-0}" = 1 ] || [ "${s_id:-}" = cod1 ] || [ "${s_id:-}" = uo ]; then
       "$kit/tools/displaymode" restore-gamma 2>/dev/null || true
     fi
@@ -3274,10 +3387,10 @@ if [ "$t" = steam ]; then
     mtld3d_save_cache
     if [ -z "${s_client:-}" ] || [ "${s_client:-}" = own ]; then steam_mod_remove "$dir"; fi
     copy_release
-    [ -n "${bo3_lock:-}" ] && rm -f "$bo3_lock"
+    if [ -n "${bo3_lock:-}" ]; then rm -f "$bo3_lock"; bo3_lock=; fi
     true
   }
-  trap steam_cleanup EXIT
+  add_exit_hook steam_cleanup
   if [ "$use_steam" = 1 ]; then
     # Steam on its normal loader, never the game bundle. CoD4X can
     # still play on servers that don't require a Steam account.
@@ -3339,14 +3452,21 @@ if [ "$t" = steam ]; then
                pad_ads=$(steam_cod1_mapper_layout "$cod1_base_dir" "$dir")
                if [ "$s_part" = mp ]; then
                  printf 'Siliconium: CoD1 Multiplayer controller mapper (%s)\n' "$pad_ads" >> "$log"
-                 if [ "${m_mod:-none}:$wmgl_active" = cod1plus:1 ]; then
+                 if [ "${wmgl_active:-0}" = 1 ]; then
                    export SIL_COD1_MP_STICK="SilCoD1-$$-$RANDOM-$RANDOM"
                  fi
                fi
                steam_pad_binds "$(steam_cod1_profile "$dir")"
              elif [ "$s_id" = uo ]; then
-               # United Offensive: as Call of Duty, its settings in uo/
-               pad_ads="keys q3"
+               # United Offensive: as Call of Duty, its settings in uo/ (CoDUOMP.exe
+               # also uses WineMetalGL's shared right-stick memory when active)
+               pad_ads=$(steam_cod1_mapper_layout "$dir" "$dir")
+               if [ "$s_part" = mp ]; then
+                 printf 'Siliconium: United Offensive Multiplayer controller mapper (%s)\n' "$pad_ads" >> "$log"
+                 if [ "${wmgl_active:-0}" = 1 ]; then
+                   export SIL_COD1_MP_STICK="SilCoD1-$$-$RANDOM-$RANDOM"
+                 fi
+               fi
                uo_dir=$(steam_subdir "$dir" uo)
                for c in "$uo_dir/uoconfig.cfg" "$uo_dir/uoconfig_mp.cfg"; do steam_pad_binds "$c"; done
              elif [ "$s_id" = cod2 ]; then
@@ -3608,8 +3728,9 @@ PY
     # Ghosts' campaign: the helper exactly as Siliconium's own Ghosts runs it
     # (no executable name: it also hides Ghosts' black fullscreen window while
     # another app is in front)
-    SIL_FOCUS_FROM="$sil_focus_from" "$kit/payload/iw6/iw6-focus" "$app_pid" "$wine" "$kit/payload/iw6/iw6-restore.exe" >> "$log" 2>&1 &
+    SIL_FOCUS_FROM="$sil_focus_from" SIL_HIDE_ON_DEACTIVATE="${SIL_HIDE_ON_DEACTIVATE:-0}" "$kit/payload/iw6/iw6-focus" "$app_pid" "$wine" "$kit/payload/iw6/iw6-restore.exe" >> "$log" 2>&1 &
     focus_pid=$!
+    add_exit_hook stop_focus_helper
   else
     # (Ghosts' multiplayer passes its executable: a Ghosts name keeps the hiding)
     focus_helper "${m_start:+${m_start##*/}:}$s_exe" 0
@@ -3666,6 +3787,10 @@ if [ "$t" = t6s ]; then
   # a hardware profile made on an Apple GPU (fullscreen 1920x1080), once, as for BO2
   bo2_seed_profile "$dir/players" hardware
   [ "${STEAM_SCREEN:-1}" != 0 ] && bo2_hw_screen "$dir/players" - "$dir"/players/hardware*.chp
+  if [ "${maxfps:-0}" != 0 ] && [ -f "$dir/players/config.cfg" ] && [ ! -L "$dir/players/config.cfg" ]; then
+    on BO2_FRAME_PACING && cfg_set_cvar "$dir/players/config.cfg" com_maxfps 0
+    [ "${BO2_VSYNC:-0}" != 1 ] && cfg_set_cvar "$dir/players/config.cfg" r_vsync 0
+  fi
   bs="$kit/bo2-steam.sh"
   reg_flush
   env -u WINELOADER bash "$kit/steam.sh" ready || exit 1
@@ -3695,7 +3820,7 @@ if [ "$t" = t6s ]; then
   log="$home/logs/bo2-steam-campaign.log"; log_cap "$log"
   focus_helper t6sp.exe
   while pgrep -f 't6sp\.exe' >/dev/null; do sleep 2; done
-  [ -n "$focus_pid" ] && kill "$focus_pid" 2> /dev/null
+  stop_focus_helper
   exit 0
 fi
 
@@ -3707,31 +3832,7 @@ if [ "$t" = t7 ]; then
     if [ "${CAPTURE_DISPLAY:-0}" = 2 ]; then reg add "HKCU\\Software\\Wine\\AppDefaults\\$exe\\Mac Driver" /v CaptureDisplaysForFullscreen /d y /f
     else reg add "HKCU\\Software\\Wine\\AppDefaults\\$exe\\Mac Driver" /v CaptureDisplaysForFullscreen /d n /f; fi
   done
-  # Shaders shared with the Steam Library's Black Ops III. DXMT keeps its
-  # translated shaders under the game's name for both (dxmt/BlackOps3.exe/
-  # shaders_*.db: boiii runs the game's code), but Metal's compiled ones
-  # under the process's name: dxmt/boiii.exe/com.apple.metal and
-  # dxmt/BlackOps3.exe/com.apple.metal, so one of them always started cold
-  # after the other. boiii's becomes a link to the game's, made once (the
-  # larger of the two is kept: Metal's cache cannot be merged), as for
-  # Black Ops II and IW7-Mod; never while either game runs
-  bo3_shared_metal() {   # <DXMT's cache folder>
-    local dxmt=$1 shared own a b exe
-    case "$dxmt" in /?*/dxmt) ;; *) return 0 ;; esac
-    shared="$dxmt/BlackOps3.exe/com.apple.metal"
-    pgrep -f '[B]lackOps3\.exe|[b]oiii(-beta)?\.exe' > /dev/null && return 0
-    for exe in boiii.exe boiii-beta.exe; do
-      own="$dxmt/$exe/com.apple.metal"
-      [ -L "$own" ] && continue
-      mkdir -p "$dxmt/$exe" "$dxmt/BlackOps3.exe" || continue
-      if [ -d "$own" ]; then
-        a=$(du -sk "$own" 2>/dev/null | cut -f1) b=$(du -sk "$shared" 2>/dev/null | cut -f1)
-        if [ "${a:-0}" -gt "${b:-0}" ]; then rm -rf "$shared" && mv "$own" "$shared" || continue
-        else rm -rf "$own" || continue; fi
-      fi
-      mkdir -p "$shared" && ln -s "$shared" "$own"
-    done
-  }
+  # Shaders shared with the Steam Library's Black Ops III (helper defined above).
   bo3_shared_metal "$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)dxmt"
   # The game refuses to start unless Steam is installed ("Steam must be
   # installed for the game to run"), but boiii plays without it: register an
@@ -3754,13 +3855,7 @@ if [ "$t" = t7 ]; then
       : > "$WINEPREFIX/.sil-mshtml"
   fi
   # Prefixes made before the engine had winegstreamer: register it once.
-  sys="$WINEPREFIX/drive_c/windows"
-  if [ ! -f "$sys/system32/winegstreamer.dll" ] && [ -f "$engine/lib/wine/x86_64-windows/winegstreamer.dll" ]; then
-    cp "$engine/lib/wine/x86_64-windows/winegstreamer.dll" "$sys/system32/"
-    cp "$engine/lib/wine/i386-windows/winegstreamer.dll" "$sys/syswow64/" 2>/dev/null
-    env -u WINELOADER "$plain_wine" regsvr32 /s winegstreamer.dll > /dev/null 2>&1
-    env -u WINELOADER "$plain_wine" 'C:\windows\syswow64\regsvr32.exe' /s winegstreamer.dll > /dev/null 2>&1
-  fi
+  ensure_winegstreamer
   [ "${prewarm_active:-0}" = 0 ] && [ "$reg_disk_synced" = 0 ] && { "$WINESERVER" -w 2>/dev/null; reg_disk_synced=1; }
   # Black Ops III checks for Media Foundation's video decoders ("requires the
   # Windows Media Feature Pack"): the engine's winegstreamer, with GStreamer
@@ -3988,8 +4083,7 @@ PY
   if [ ! -d "$boiii_data_root/data" ] || [ "$mode" = launcher ]; then
     boiii_first=0; [ -d "$boiii_data_root/data" ] || boiii_first=1
     boiii_kb0=$(du -sk "$boiii_data_root" "$dir/versions" 2>/dev/null | awk '{s+=$1} END{print s+0}')
-    boiii_prev_exit=$(trap -p EXIT | sed -E "s/^trap -- '(.*)' EXIT$/\1/")
-    trap "boiii_stop_watch${boiii_prev_exit:+; $boiii_prev_exit}" EXIT
+    add_exit_hook boiii_stop_watch
     (
       b_t0="" b_last_kb=${boiii_kb0:-0} b_idle=0 b_last_msg=""
       while sleep 1.5; do
@@ -4120,20 +4214,30 @@ common_cvars() {
       order[++m] = "cl_mouseAccel"; want["cl_mouseAccel"] = "0"
       order[++m] = "com_introPlayed"; want["com_introPlayed"] = intro_val
       if (do_startup == 1) { order[++m] = "com_startupIntroPlayed"; want["com_startupIntroPlayed"] = intro_val }
-      mon = 0; cur_mode = ""; rmode_w = ""; is_windowed = 0
+      mon = 0; mon_str = ""; cur_mode = ""; rmode_w = ""; dm = ""; fs = ""; nb = ""
     }
     {
       lines[NR] = $0
       if ($0 ~ /^seta r_monitor "[0-9]+"/) {
-        s = $0; sub(/^seta r_monitor "/, "", s); sub(/".*/, "", s); mon = s + 0
+        s = $0; sub(/^seta r_monitor "/, "", s); sub(/".*/, "", s); mon_str = s; mon = s + 0
       } else if ($0 ~ /^seta r_mode "[0-9]+x[0-9]+"/) {
         s = $0; sub(/^seta r_mode "/, "", s); sub(/".*/, "", s); cur_mode = s
         w = s; sub(/x.*/, "", w); rmode_w = w
-      } else if ($0 ~ /^seta r_fullscreen "0"/) {
-        is_windowed = 1
+      } else if ($0 ~ /^[[:space:]]*(set|seta)[[:space:]]+[Rr]_display[Mm]ode[[:space:]]+"[^"]*"/) {
+        s = $0; sub(/^[[:space:]]*(set|seta)[[:space:]]+[^[:space:]]+[[:space:]]+"/, "", s); sub(/".*/, "", s); dm = tolower(s)
+      } else if ($0 ~ /^[[:space:]]*(set|seta)[[:space:]]+[Rr]_fullscreen[[:space:]]+"[^"]*"/) {
+        s = $0; sub(/^[[:space:]]*(set|seta)[[:space:]]+[^[:space:]]+[[:space:]]+"/, "", s); sub(/".*/, "", s); fs = s
+      } else if ($0 ~ /^[[:space:]]*(set|seta)[[:space:]]+[Rr]_noborder[[:space:]]+"[^"]*"/) {
+        s = $0; sub(/^[[:space:]]*(set|seta)[[:space:]]+[^[:space:]]+[[:space:]]+"/, "", s); sub(/".*/, "", s); nb = s
       }
     }
     END {
+      is_borderless = (dm == "windowed (no border)" || (dm != "windowed" && (nb == "1" || (!fs_fix && fs == "2"))))
+      is_windowed = (dm == "windowed" || (dm == "" && fs == "0" && nb != "1"))
+      if (is_borderless && (mon_str == "" || mon_str == "0")) {
+        order[++m] = "vid_xpos"; want["vid_xpos"] = "0"
+        order[++m] = "vid_ypos"; want["vid_ypos"] = "0"
+      }
       fit_mode = 0
       if (desktop != "") {
         if (rmode_w == "800" || ((t != "t6" || mon <= 1) && cur_mode != "" && cur_mode != desktop && !is_windowed)) {
@@ -4249,7 +4353,7 @@ if [ "$t" = t5 ]; then
      on BO1_MP_FAST_LOAD && on BO1_WARM && on BO1_ASYNC &&
      prepare_t5mp_engine; then
     set_env DXVK_T5MP_WARM 1
-    trap cleanup_t5mp_engine EXIT
+    add_exit_hook cleanup_t5mp_engine
   else
     cleanup_t5mp_engine
     clear_env DXVK_T5MP_WARM
@@ -4402,16 +4506,9 @@ elif [ "$t" = iw5 ]; then
       r_aaSamples 2 r_picmip_manual 0 r_texFilterAnisoMax 16
   fi
   [ -f "$cfg" ] || : > "$cfg"
-  # The game's shader preload (r_preloadShaders): every material of a map is
-  # drawn once on its loading screen, so nothing compiles as play begins, as
-  # Black Ops' and World at War's shader warming. Off, a never-loaded map froze
-  # for 274 ms as play began (mp_bootleg, 2026-11-23); on, its loading screen
-  # took ~6 s longer (2-6 FPS while compiling) and play began at 147 FPS with
-  # no frame over 50 ms (mp_carbon). The compiled pipelines stay in the DXVK
-  # state cache, so later loads are quick; the very first start also preloads
-  # the menu's (a longer first start). IW5_PRELOAD=0: off.
-  if [ "$mtld3d_active" = 1 ]; then set_or_add "$cfg" r_preloadShaders 0
-  elif on IW5_PRELOAD; then set_or_add "$cfg" r_preloadShaders 1
+  # The game's shader preload (r_preloadShaders): keep OFF by default for fast,
+  # instant map loading; set IW5_PRELOAD=1 to opt in to loading-screen preloads.
+  if [ "${IW5_PRELOAD:-0}" = 1 ]; then set_or_add "$cfg" r_preloadShaders 1
   else set_or_add "$cfg" r_preloadShaders 0; fi
   # No "Set Optimal Settings?" question at start-up (it waits for a click
   # before the game window opens, and would replace the settings above).
@@ -4423,10 +4520,13 @@ elif [ "$t" = iw5 ]; then
   # Real fullscreen when CAPTURE_DISPLAY is explicitly enabled; default (0) keeps
   # borderless/windowed modes chosen by the player in-game.
   [ "${CAPTURE_DISPLAY:-0}" != 0 ] && sed -i '' -E 's/^seta r_displayMode "windowed \(no border\)"/seta r_displayMode "fullscreen"/' "$cfg"
+  if cfg_borderless_primary "$cfg"; then
+    cfg_set_cvar "$cfg" vid_xpos 0
+    cfg_set_cvar "$cfg" vid_ypos 0
+  fi
   # Let DXVK's d3d9.maxFrameRate handle sub-ms frame pacing cleanly without
   # fighting the engine's integer-ms com_maxfps (matching BO1, WaW, IW4X, BO2).
-  if [ "$maxfps" != 0 ]; then set_or_add "$cfg" com_maxfps 0
-  else set_or_add "$cfg" com_maxfps 0; fi
+  set_or_add "$cfg" com_maxfps 0
   # Avoid Vulkan FIFO + DXVK maxFrameRate double-throttling (IW5_VSYNC=1 keeps VSync).
   if [ "$maxfps" != 0 ] && [ "${IW5_VSYNC:-0}" != 1 ]; then set_or_add "$cfg" r_vsync 0; fi
   # Apple GPUs support 4x MSAA at most
@@ -4447,19 +4547,21 @@ elif [ "$t" = iw4 ]; then
   # Use the D3D9Ex device path for IW4X under DXVK.
   on IW4_GRAPHICS && set_or_add "$cfg" r_useD3D9Ex 1
   if on IW4_MENU_CURSOR; then set_or_add "$cfg" ui_nativeCursor 1; else set_or_add "$cfg" ui_nativeCursor 0; fi
-  # IW4X's own shader preload. Off: it made the menu wait on the first run
-  # (every pipeline was compiled on the render thread). With DXVK_ASYNC=2 the
-  # pipelines are queued instead, so it only warms the map while it loads.
-  # IW4_PRELOAD=1 trades a slower first visit to a map for nothing appearing late.
-  if [ "${IW4_PRELOAD:-0}" = 1 ]; then set_or_add "$cfg" r_preloadShaders 1; else set_or_add "$cfg" r_preloadShaders 0; fi
+  # IW4X's own shader preload: keep OFF by default for fast, instant map loading;
+  # set IW4_PRELOAD=1 to opt in to loading-screen preloads.
+  if [ "${IW4_PRELOAD:-0}" = 1 ]; then set_or_add "$cfg" r_preloadShaders 1
+  else set_or_add "$cfg" r_preloadShaders 0; fi
   [ -n "${hz:-}" ] && set_or_add "$cfg" r_displayRefresh "$hz Hz"
   set_or_add "$cfg" com_maxfps 0
   # Avoid Vulkan FIFO + DXVK maxFrameRate double-throttling (IW4_VSYNC=1 keeps VSync).
   if [ "$maxfps" != 0 ] && [ "${IW4_VSYNC:-0}" != 1 ]; then set_or_add "$cfg" r_vsync 0; fi
   # Allow CPU/GPU frame overlap without engine sync stalls under mtld3d (matches Steam MW2).
+  # Write both r_gpuSync "off" (registered by iw4x.exe & 32-bit iw4mp.exe) and r_gpuSync2 "0".
   if [ "$mtld3d_active" = 1 ]; then
     set_or_add "$cfg" r_multiGpu 1
     set_or_add "$cfg" in_gpuSync 0
+    set_or_add "$cfg" r_gpuSync off
+    set_or_add "$cfg" r_gpuSync2 0
   fi
   # IW4X's "Set Optimal Settings?" question waits for a click before the game
   # window opens (it sat hidden behind other windows, so MW2 looked frozen)
@@ -4472,6 +4574,13 @@ elif [ "$t" = iw4 ]; then
     set_or_add "$cfg" r_aspectRatio auto
   fi
   on MSAA_FIX && sed -i '' -E 's/^seta r_aaSamples "(8|16|32)"/seta r_aaSamples "4"/' "$cfg"
+  # Borderless Fullscreen on primary display: zero vid_xpos/vid_ypos so iw4x.exe
+  # aligns to (0,0) instead of default (3,22)/(7,3), unlocking Direct-to-Display
+  # scanout and macOS Game Mode (160 FPS locked vs 100-120 FPS composited).
+  if cfg_borderless_primary "$cfg"; then
+    cfg_set_cvar "$cfg" vid_xpos 0
+    cfg_set_cvar "$cfg" vid_ypos 0
+  fi
   gamecfg="$cfg"
 else
   players="$plutonium/storage/t6/players"
@@ -4491,6 +4600,16 @@ else
     set_or_add "$players/$c" fix_mouse_lag "$mouse_lag_fix"
     if [ "$maxfps" != 0 ] && on BO2_FRAME_PACING; then
       set_or_add "$players/$c" com_maxfps 0
+      for mod_cfg in "$players"/mods/*/"$c"; do
+        [ -f "$mod_cfg" ] && [ ! -L "$mod_cfg" ] && set_or_add "$mod_cfg" com_maxfps 0
+      done
+    fi
+    # Avoid DXMT SyncInterval=1 + preferredMaxFrameRate double-pacing (BO2_VSYNC=1 keeps VSync).
+    if [ "$maxfps" != 0 ] && [ "${BO2_VSYNC:-0}" != 1 ]; then
+      set_or_add "$players/$c" r_vsync 0
+      for mod_cfg in "$players"/mods/*/"$c"; do
+        [ -f "$mod_cfg" ] && [ ! -L "$mod_cfg" ] && set_or_add "$mod_cfg" r_vsync 0
+      done
     fi
   done
   bo2_hw_screen "$players" "$players/plutonium_zm.cfg" "$players/hardware_zm.chp"
@@ -4510,40 +4629,21 @@ else
 fi
 
 if [ "$t" = iw5 ]; then
-  # Fullscreen at the desktop's own resolution, every start, as the other
-  # games (common_cvars; IW5_SCREEN=0 keeps the profile's): only the first
-  # start set it, so a desktop changed since (2560x1440 -> 1920x1080) kept the
-  # old size, its 1x mode was held for the whole game and the refresh setting
-  # below (which needs r_mode = the desktop's) was never corrected. (Here,
-  # after a borderless profile has been made fullscreen above.)
-  if on IW5_SCREEN && [ -n "$desktop" ] && grep -Fxq 'seta r_displayMode "fullscreen"' "$gamecfg" &&
-     ! grep -Fxq "seta r_mode \"$desktop\"" "$gamecfg"; then
-    set_or_add "$gamecfg" r_mode "$desktop"
-  fi
-  # With VSync, IW5's saved 60 Hz caps fullscreen at 60 FPS even when
-  # com_maxfps and DXVK are set to 160. At the desktop's size its refresh
-  # is already known to be available: the game asks for exactly the rate
-  # the display runs at, every start, lower too (a 160 Hz saved from an
-  # earlier display setting, with the display at 144 Hz, ran at 160 FPS
-  # against a 144 Hz vsync, 2026-11-24). Leave other resolutions to the game.
-  # (Both modes: online and LAN run the same game and profile.)
-  if on DISPLAY_MODE && [[ ${hz:-} =~ ^[1-9][0-9]*$ ]] &&
-     grep -Fxq 'seta r_displayMode "fullscreen"' "$gamecfg" &&
-     grep -Fxq "seta r_mode \"$desktop\"" "$gamecfg"; then
-    set_or_add "$gamecfg" r_displayRefresh "$hz Hz"
-  fi
-fi
-if [ "$t" = iw5 ]; then
-  # A 1x display mode of the resolution Modern Warfare 3 runs at, while it is
-  # fullscreen (as for BO1/BO2), so a HiDPI desktop is not scaled every frame
-  # (hold_1x_size). Both modes: the
-  # multiplayer had none, and the other mode passed "1920x1080" as one
-  # argument, which displaymode refused (it takes width and height), so it
-  # never held either (found by a code audit, 2026-11-23).
-  if on DISPLAY_MODE && [ "$(cfg_get_cvar "$gamecfg" r_displayMode | tr '[:upper:]' '[:lower:]')" = fullscreen ]; then
-    iw5_mode=$(cfg_get_cvar "$gamecfg" r_mode)
-    if [[ $iw5_mode =~ ^([1-9][0-9]*)x([1-9][0-9]*)$ ]]; then
-      hold_1x_size "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+  # Fullscreen / Borderless Fullscreen at the desktop's own resolution, every
+  # start, as the other games (common_cvars; IW5_SCREEN=0 keeps the profile's).
+  iw5_dm=$(cfg_get_cvar "$gamecfg" r_displayMode | tr '[:upper:]' '[:lower:]')
+  if [ "$iw5_dm" = fullscreen ] || [ "$iw5_dm" = "windowed (no border)" ]; then
+    if on IW5_SCREEN && [ -n "$desktop" ] && ! grep -Fxq "seta r_mode \"$desktop\"" "$gamecfg"; then
+      set_or_add "$gamecfg" r_mode "$desktop"
+    fi
+    if on DISPLAY_MODE && [[ ${hz:-} =~ ^[1-9][0-9]*$ ]] && grep -Fxq "seta r_mode \"$desktop\"" "$gamecfg"; then
+      set_or_add "$gamecfg" r_displayRefresh "$hz Hz"
+    fi
+    if on DISPLAY_MODE; then
+      iw5_mode=$(cfg_get_cvar "$gamecfg" r_mode)
+      if [[ $iw5_mode =~ ^([1-9][0-9]*)x([1-9][0-9]*)$ ]]; then
+        hold_1x_size "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+      fi
     fi
   fi
 else
@@ -4551,36 +4651,13 @@ else
 fi
 if [ "$t" = iw4 ] && [ "$display_1x_unavailable" = 1 ]; then
   # Wine's fullscreen swap chain can stay black when the requested 1x mode
-  # does not exist. Borderless keeps the current macOS display mode.
-  set_or_add "$gamecfg" r_fullscreen 0
-  set_or_add "$gamecfg" r_noborder 1
-fi
-if [ "$mtld3d_active" = 1 ]; then
-  if [ "$t" = t4 ]; then
-    if [ "$mode" = mp ]; then t4_names=(config_mp.cfg)
-    elif [ "$mode" = online ]; then t4_names=(config.cfg config_mp.cfg)
-    else t4_names=(config.cfg); fi
-    t4_cfgs=()
-    for t4_name in "${t4_names[@]}"; do
-      for f in "$offline/$t4_name" "$players/$t4_name" "$players"/profiles/*/"$t4_name"; do
-        [ -f "$f" ] || continue
-        t4_dup=0
-        for seen in ${t4_cfgs[@]+"${t4_cfgs[@]}"}; do
-          [ "$seen" = "$f" ] && { t4_dup=1; break; }
-        done
-        [ "$t4_dup" = 0 ] && t4_cfgs+=("$f")
-      done
-    done
-    mtld3d_apply_unpaced ${t4_cfgs[@]+"${t4_cfgs[@]}"}
-  elif [ "$t" = t5 ]; then
-    if [ "$mode" = online ]; then
-      mtld3d_apply_unpaced "$players/config.cfg" "$players/config_mp.cfg"
-    else
-      mtld3d_apply_unpaced "$gamecfg"
-    fi
-  elif [ "$t" = iw5 ] || [ "$t" = iw4 ]; then
-    mtld3d_apply_unpaced "$gamecfg"
-  fi
+  # does not exist. Borderless at (0,0) keeps the current macOS display mode
+  # and stays eligible for Direct-to-Display scanout.
+  cfg_set_cvar "$gamecfg" r_displayMode "windowed (no border)"
+  cfg_set_cvar "$gamecfg" r_fullscreen 0
+  cfg_set_cvar "$gamecfg" r_noborder 1
+  cfg_set_cvar "$gamecfg" vid_xpos 0
+  cfg_set_cvar "$gamecfg" vid_ypos 0
 fi
 
 # "Set Optimal Settings?" (asked when the game thinks the hardware changed,
@@ -4616,7 +4693,21 @@ if [ -n "$mtld3d_engine" ]; then
   export WINEDLLPATH="$mtld3d_engine/lib/wine/x86_64-windows:$mtld3d_engine/lib/wine/i386-windows:$mtld3d_engine/lib/wine/x86_64-unix"
   export WINEDLLOVERRIDES="${WINEDLLOVERRIDES};d3d9=b"
   use_wine "$mtld3d_engine/lib/wine/x86_64-unix/wine"   # (its own Game Mode bundle)
-  if [ "$t" != iw4 ]; then
+  if [ "$t" = iw4 ]; then
+    iw4_mtld3d_target="$home/cache/iw4/mtld3d_shaders.bin"
+    if [ ! -f "$iw4_mtld3d_target" ]; then
+      if [ -s "$dir/mtld3d_shaders.bin" ]; then
+        mkdir -p "$home/cache/iw4" && cp -f "$dir/mtld3d_shaders.bin" "$iw4_mtld3d_target" || true
+      else
+        for plut_seed in "$home/cache/steam-mw2/"{sp,mp}-mtld3d_shaders.bin "$home/cache/own-mw2/"{sp,mp}-mtld3d_shaders.bin; do
+          if [ -s "$plut_seed" ]; then
+            mkdir -p "$home/cache/iw4" && cp -f "$plut_seed" "$iw4_mtld3d_target" && break
+          fi
+        done
+      fi
+    fi
+    mtld3d_stage_cache "$iw4_mtld3d_target" "$dir" clean
+  else
     if [ ! -f "$dxvk_cache/mtld3d_shaders.bin" ]; then
       plut_mtld3d_seeds=()
       case "$t" in
@@ -4655,7 +4746,6 @@ if [ "$t" = iw4 ]; then
   # Only fall back to launching iw4x.exe directly when offline; when online,
   # retry once after clearing a potentially stale cache/iw4x.db before failing.
   : > "$log"
-  [ -n "${mtld3d_unpaced_note:-}" ] && printf '%s\n' "$mtld3d_unpaced_note" >> "$log"
   iw4_first=0
   if [ ! -f iw4x.exe ] || { [ ! -d iw4x ] && [ ! -d main/iw4x ]; }; then
     iw4_first=1
@@ -4665,8 +4755,7 @@ if [ "$t" = iw4 ]; then
   fi
   focus_helper iw4x.exe   # (the launcher starts the client)
   declare -F sil_iw4x_watch_log >/dev/null || . "$kit/tools/iw4x.sh"
-  iw4_prev_exit=$(trap -p EXIT | sed -E "s/^trap -- '(.*)' EXIT$/\1/")
-  trap "sil_iw4x_stop_zombies; sil_iw4x_stop_watch${iw4_prev_exit:+; $iw4_prev_exit}" EXIT
+  add_exit_hook 'sil_iw4x_stop_zombies; sil_iw4x_stop_watch'
   sil_iw4x_start_zombies
   if [ -f iw4x-launcher.exe ]; then
     sil_iw4x_watch_log "$log" 1 "$iw4_first"
@@ -4694,7 +4783,7 @@ if [ "$t" = iw4 ]; then
     # shellcheck disable=SC2086
     iw4_offline_bots=()
     [ "${iw4_bots:-0}" = 1 ] && iw4_offline_bots=(+set fs_game mods/mp_bots)
-    if [ "${prewarm_active:-0}" = 1 ]; then
+    if [ -n "$mtld3d_cache_file" ] || [ -n "$held_1x" ] || [ -n "$focus_pid" ] || [ "${prewarm_active:-0}" = 1 ]; then
       "$wine" iw4x.exe -stdout -nointro ${iw4_offline_bots[@]+"${iw4_offline_bots[@]}"} ${GAME_ARGS:-} >> "$log" 2>&1
     else
       exec "$wine" iw4x.exe -stdout -nointro ${iw4_offline_bots[@]+"${iw4_offline_bots[@]}"} ${GAME_ARGS:-} >> "$log" 2>&1
@@ -4718,7 +4807,6 @@ case "$t:$mode" in
 esac
 # (Plutonium's launcher starts the bootstrapper, which runs the game)
 : > "$log"
-[ -n "${mtld3d_unpaced_note:-}" ] && printf '%s\n' "$mtld3d_unpaced_note" >> "$log"
 printf '==> %s\n' "Starting Plutonium…"
 focus_helper plutonium-bootstrapper-win32.exe
 if [ "${4:-}" != --lan ] && [ "$mode" != declassified ]; then
@@ -4740,8 +4828,7 @@ if [ "${4:-}" != --lan ] && [ "$mode" != declassified ]; then
   pl_stop_watch() { [ -n "${pl_watch_pid:-}" ] && { kill "$pl_watch_pid" 2>/dev/null; wait "$pl_watch_pid" 2>/dev/null; pl_watch_pid=; } || true; }
   pl_first=0; [ -d "$plutonium/storage/$t" ] || pl_first=1
   pl_kb0=$(du -sk "$plutonium" 2>/dev/null | awk '{print $1}'); pl_kb0=${pl_kb0:-0}
-  pl_prev_exit=$(trap -p EXIT | sed -E "s/^trap -- '(.*)' EXIT$/\1/")
-  trap "pl_stop_watch${pl_prev_exit:+; $pl_prev_exit}" EXIT
+  add_exit_hook pl_stop_watch
   (
     p_t0="" p_last_kb=$pl_kb0 p_last_msg=""
     while sleep 1.5; do
@@ -4789,7 +4876,7 @@ cd "$plutonium" || exit 1
 # shellcheck disable=SC2086
 if [ "$t" = iw5 ]; then
   on SKIP_INTRO && extra="+set intro 0 $extra"
-  if [ -n "$mtld3d_cache_file" ] || [ "${prewarm_active:-0}" = 1 ]; then
+  if [ -n "$mtld3d_cache_file" ] || [ -n "$held_1x" ] || [ -n "$focus_pid" ] || [ "${prewarm_active:-0}" = 1 ]; then
     "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +set name "${3:-Player}" -lan $extra >> "$log" 2>&1
     wait_wine_exit 'plutonium-bootstrapper-win32\.exe' 0
     exit
@@ -4797,7 +4884,7 @@ if [ "$t" = iw5 ]; then
   exec "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +set name "${3:-Player}" -lan $extra >> "$log" 2>&1
 fi
 # shellcheck disable=SC2086
-if [ -n "$mtld3d_cache_file" ] || [ "${prewarm_active:-0}" = 1 ]; then
+if [ -n "$mtld3d_cache_file" ] || [ -n "$held_1x" ] || [ -n "$focus_pid" ] || [ "${prewarm_active:-0}" = 1 ]; then
   "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +name "${3:-Player}" -lan $extra >> "$log" 2>&1
   wait_wine_exit 'plutonium-bootstrapper-win32\.exe' 0
   exit

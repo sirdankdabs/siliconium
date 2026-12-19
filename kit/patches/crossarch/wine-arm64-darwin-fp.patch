@@ -1,0 +1,38 @@
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -214,6 +214,8 @@
+ #define ESR_ELx_EC_PC_ALIGN             0x22
+ #define ESR_ELx_EC_DABT_LOW             0x24
+ #define ESR_ELx_EC_DABT_CUR             0x25
++#define ESR_ELx_EC_FP_EXC64             0x2c
++#define ESR_ELx_ISS_FP_TFV              (1u << 23)
+ #define ESR_ELx_EC_SOFTSTP_LOW          0x32
+ #define ESR_ELx_EC_SOFTSTP_CUR          0x33
+ #define ESR_ELx_EC_BRK64                0x3c
+@@ -1319,7 +1321,26 @@
+     CONTEXT context;
+     EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION,
+                              .ExceptionAddress = (void *)PC_sig(sigcontext) };
++
++#ifdef __APPLE__
++    DWORD64 esr = get_fault_esr( sigcontext );
+ 
++    /* Darwin delivers AArch64 floating-point traps as SIGILL. Only decode
++     * the individual trap flags when the syndrome reports them as valid. */
++    if (ESR_ELx_EC(esr) == ESR_ELx_EC_FP_EXC64 && (esr & ESR_ELx_ISS_FP_TFV))
++    {
++        switch (esr & 0x9f)
++        {
++        case 0x01: rec.ExceptionCode = EXCEPTION_FLT_INVALID_OPERATION; break;
++        case 0x02: rec.ExceptionCode = EXCEPTION_FLT_DIVIDE_BY_ZERO; break;
++        case 0x04: rec.ExceptionCode = EXCEPTION_FLT_OVERFLOW; break;
++        case 0x08: rec.ExceptionCode = EXCEPTION_FLT_UNDERFLOW; break;
++        case 0x10: rec.ExceptionCode = EXCEPTION_FLT_INEXACT_RESULT; break;
++        case 0x80: rec.ExceptionCode = EXCEPTION_FLT_DENORMAL_OPERAND; break;
++        }
++    }
++#endif
++
+     if (!(PSTATE_sig( sigcontext ) & 0x10) && /* AArch64 (not WoW) */
+         !(PC_sig( sigcontext ) & 3))
+     {

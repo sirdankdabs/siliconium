@@ -63,6 +63,9 @@
 # the standard IW8-Mod Warzone token if no .bat is present). Only a stale
 # four-byte lock may be removed from the player's game folder.
 . "$kit/tools/iw8-profile.sh"
+[ -f "$kit/tools/dx12-common.sh" ] && . "$kit/tools/dx12-common.sh"
+[ -f "$kit/tools/dx12-display.sh" ] && . "$kit/tools/dx12-display.sh"
+[ -f "$kit/tools/crossarch-engine.sh" ] && . "$kit/tools/crossarch-engine.sh"
 
 iw8_engine="$home/cache/iw8-engine"
 iw8_gptk4_dir="$home/cache/gptk4"
@@ -99,41 +102,25 @@ iw8_driver_path=
 iw8_error=
 
 sil_iw8_macos_major() {
-  local v
-  v=$(SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null || echo "15.0")
-  v=${v%%.*}
-  case "$v" in ''|*[!0-9]*) v=15 ;; esac
-  printf '%s\n' "$v"
+  sil_ca_macos_major
 }
 
 sil_iw8_macos_version() {
-  local v="${IW8MOD_MACOS_VERSION:-}"
-  if [ -z "${IW8MOD_MACOS_VERSION+x}" ]; then
-    v=$(SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null || echo "15.0")
-  fi
-  printf '%s\n' "$v"
+  sil_ca_macos_version IW8MOD_MACOS_VERSION
 }
 
 sil_iw8_macos_is_at_least_27_3() {
-  local v major minor rest
-  v=$(sil_iw8_macos_version)
-  IFS='.' read -r major minor rest <<< "$v"
-  case "$major" in ''|*[!0-9]*) major=0 ;; esac
-  case "$minor" in ''|*[!0-9]*) minor=0 ;; esac
-  [ "$major" -gt 27 ] || { [ "$major" -eq 27 ] && [ "$minor" -ge 3 ]; }
+  sil_ca_macos_is_27_3_plus "$(sil_iw8_macos_version)"
 }
 
 sil_iw8_os_build() {
-  local raw="${IW8MOD_OS_BUILD:-}"
-  if [ -z "${IW8MOD_OS_BUILD+x}" ]; then
-    raw=$(sysctl -n kern.osversion 2>/dev/null || true)
-  fi
-  raw=${raw//[^A-Za-z0-9]/}
-  printf '%s\n' "$raw"
+  sil_dx12_os_build IW8MOD_OS_BUILD
 }
 
 sil_iw8_gptk4_bin() {
-  if [ -f "$iw8_gptk4_fw/Versions/A/D3DMetal" ]; then
+  if declare -F sil_ca_gptk4_bin >/dev/null 2>&1; then
+    sil_ca_gptk4_bin "$iw8_gptk4_fw"
+  elif [ -f "$iw8_gptk4_fw/Versions/A/D3DMetal" ]; then
     printf '%s\n' "$iw8_gptk4_fw/Versions/A/D3DMetal"
   elif [ -f "$iw8_gptk4_fw/D3DMetal" ]; then
     printf '%s\n' "$iw8_gptk4_fw/D3DMetal"
@@ -141,47 +128,11 @@ sil_iw8_gptk4_bin() {
 }
 
 sil_iw8_gptk4_version() {
-  local bin
-  if [ -f "$iw8_gptk4_dir/VERSION" ]; then
-    tr -d '\r\n' < "$iw8_gptk4_dir/VERSION"
-    printf '\n'
-    return 0
-  fi
-  bin=$(sil_iw8_gptk4_bin)
-  if [ -n "$bin" ]; then
-    local detected
-    detected=$(/usr/bin/strings "$bin" 2>/dev/null | awk '/PROJECT:D3DMetal-/ && !found { sub(/.*PROJECT:/, ""); print; found=1 }')
-    if [ -n "$detected" ]; then
-      printf '%s\n' "$detected"
-      return 0
-    fi
-  fi
-  printf 'D3DMetal-4\n'
+  sil_ca_gptk4_version "$iw8_gptk4_dir" "D3DMetal-4"
 }
 
 sil_iw8_gptk4_compare_4_0b4() {   # <version> -> older|exact|newer|unknown
-  local v="${1#D3DMetal-}" ver_re maj min patch pre pre_num
-  ver_re='^([0-9]+)\.([0-9]+)(\.([0-9]+))?([a-zA-Z]+([0-9]+))?([-._].*)?$'
-  [[ "$v" =~ $ver_re ]] || { printf 'unknown\n'; return 0; }
-  maj=$((10#${BASH_REMATCH[1]}))
-  min=$((10#${BASH_REMATCH[2]}))
-  patch=$((10#${BASH_REMATCH[4]:-0}))
-  pre="${BASH_REMATCH[5]:-}"
-  pre_num=$((10#${BASH_REMATCH[6]:-0}))
-  if [ "$maj" -lt 4 ]; then printf 'older\n'; return 0; fi
-  if [ "$maj" -gt 4 ] || [ "$min" -gt 0 ] || [ "$patch" -gt 0 ]; then printf 'newer\n'; return 0; fi
-  if [ -z "$pre" ]; then printf 'newer\n'; return 0; fi
-  case "$pre" in
-    [bB][0-9]*)
-      if [ "$pre_num" -lt 4 ]; then printf 'older\n'
-      elif [ "$pre_num" -eq 4 ]; then printf 'exact\n'
-      else printf 'newer\n'
-      fi
-      ;;
-    [aA]*) printf 'older\n' ;;
-    [rR][cC]*) printf 'newer\n' ;;
-    *) printf 'unknown\n' ;;
-  esac
+  sil_ca_gptk4_compare_4_0b4 "${1:-}"
 }
 
 sil_iw8_warn_gptk4_compat() {   # <gptk4_ver> <log_file> [abi_checked] [ca_abi]
@@ -209,14 +160,7 @@ sil_iw8_has_gptk4_rosetta() {
 }
 
 sil_iw8_has_gptk4_crossarch() {
-  [ "$(sil_iw8_macos_major)" -ge 27 ] &&
-    [ -n "$(sil_iw8_gptk4_bin)" ] &&
-    [ -d "$iw8_gptk4_ca_fw" ] &&
-    [ -f "$iw8_gptk4_dir/external/libd3dshared.dylib" ] &&
-    [ -f "$iw8_gptk4_dir/wine/aarch64-unix/libcrossarchitecture.so" ] &&
-    [ -f "$iw8_gptk4_dir/wine/aarch64-windows/libcrossarchitecture.dll" ] &&
-    [ -f "$iw8_gptk4_dir/wine/aarch64-windows/d3d12.dll" ] &&
-    [ -f "$iw8_ca_overlay" ]
+  sil_ca_has_gptk4_crossarch "$iw8_gptk4_dir" "$iw8_ca_overlay" "$(sil_iw8_macos_major).0" 0
 }
 
 sil_iw8_has_gptk4() {
@@ -252,6 +196,10 @@ sil_iw8_use_fex() {
 }
 
 sil_iw8_find_file_ci() {   # <dir> <filename> -> prints matching path (fast even with 50k+ .ff files)
+  if declare -F sil_dx12_find_file_ci >/dev/null 2>&1; then
+    sil_dx12_find_file_ci "$1" "$2"
+    return $?
+  fi
   local d=$1 want=$2 found=""
   [ -d "$d" ] || return 1
   if [ -f "$d/$want" ]; then
@@ -1031,14 +979,8 @@ sil_iw8_fex_play() {
   # sizes its texture pool from VideoMemoryScale * DedicatedVideoMemory, wiring ~10 GB
   # and forcing 6+ GB of fexdarwin-run to SSD swap. Setting dxgi.maxDeviceMemory caps
   # BOTH DedicatedVideoMemory and Budget so MW19 + FEX fit comfortably in physical RAM.
-  mem_gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 17179869184) / 1073741824 ))
-  case "$mem_gb" in ''|*[!0-9]*) mem_gb=16 ;; esac
-
-  gpu_cores=$(ioreg -rd1 -c AGXAccelerator 2>/dev/null | awk -F= '/"gpu-core-count"/ {gsub(/[^0-9]/,"",$2); print $2; exit}')
-  case "$gpu_cores" in ''|*[!0-9]*) gpu_cores=16 ;; esac
-
-  pcores=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.physicalcpu 2>/dev/null || echo 8)
-  case "$pcores" in ''|*[!0-9]*) pcores=8 ;; esac
+  local ram_gb cpu_brand chip_gen gpu_weight gpu_score gpu_tier hw_detected
+  sil_dx12_detect_hw 0
 
   # Leave dedicated P-cores for MW19's main/render threads, virgl_render_server,
   # wineserver, and wsd. Oversubscribing P-cores preempts voile-lkd's global
@@ -1355,17 +1297,15 @@ sil_iw8_crossarch_ensure_engine() (
   sil_iw8_has_gptk4_crossarch || die "Native ARM64 CrossArchitecture requires macOS 27+ and Apple GPTK 4 (with CrossArchitecture.framework)."
   . "$kit/tools/digest.sh" || die "Missing file integrity helpers."
 
-  local sig_expected dl_cache tar_file stage="" top got_sha f bn
-  sig_expected=$({
-    printf 'iw8-ca-v2\n'
-    printf '%s\n' "$iw8_ca_wine_sha256"
-    cat "$iw8_gptk4_dir/VERSION" 2>/dev/null || true
-    sil_digest_files "$iw8_ca_overlay" \
-      "$iw8_gptk4_dir/external/libd3dshared.dylib" \
-      "$iw8_gptk4_dir/wine/aarch64-unix/libcrossarchitecture.so" \
-      "$iw8_gptk4_dir/wine/aarch64-windows/libcrossarchitecture.dll" \
-      "$iw8_gptk4_dir/wine/aarch64-windows/d3d12.dll"
-  } | /usr/bin/openssl dgst -sha256 -r | awk '{print $1}')
+  local sig_expected dl_cache tar_file stage="" top ver_txt header
+  ver_txt=$(cat "$iw8_gptk4_dir/VERSION" 2>/dev/null || true)
+  header="iw8-ca-v2"$'\n'"${iw8_ca_wine_sha256}"$'\n'"${ver_txt}"
+  [ -f "$iw8_gptk4_dir/VERSION" ] && header="${header}"$'\n'
+  sig_expected=$(sil_ca_engine_sig "$header" "$iw8_ca_overlay" \
+    "$iw8_gptk4_dir/external/libd3dshared.dylib" \
+    "$iw8_gptk4_dir/wine/aarch64-unix/libcrossarchitecture.so" \
+    "$iw8_gptk4_dir/wine/aarch64-windows/libcrossarchitecture.dll" \
+    "$iw8_gptk4_dir/wine/aarch64-windows/d3d12.dll")
 
   if [ -x "$iw8_ca_engine/bin/wine" ] &&
      [ -x "$iw8_ca_engine/bin/wineserver" ] &&
@@ -1373,37 +1313,21 @@ sil_iw8_crossarch_ensure_engine() (
      [ "$(cat "$iw8_ca_engine/.sil-iw8-ca-sig" 2>/dev/null || true)" = "$sig_expected" ] &&
      [ -d "$iw8_ca_engine/lib/wine/aarch64-unix/wine.app" ] &&
      [ -e "$iw8_ca_engine/lib/external/CrossArchitecture.framework" ] &&
-     [ -e "$iw8_ca_engine/lib/external/D3DMetal.framework" ]; then
+     [ -e "$iw8_ca_engine/lib/external/D3DMetal.framework" ] &&
+     { [ ! -f "$iw8_ca_engine/lib/wine/aarch64-unix/winebus.so" ] ||
+       { [ -f "$kit/tools/crossarch-controllers.sh" ] && . "$kit/tools/crossarch-controllers.sh" && sil_ca_winebus_has_sdl "$iw8_ca_engine"; }; }; then
     return 0
   fi
 
   mkdir -p "$home/cache" || die "Could not create Siliconium cache directory."
-  /usr/bin/shlock -p $$ -f "$iw8_ca_engine.pid" || die "Cannot lock the IW8-Mod CrossArchitecture engine cache."
-  trap 'if [ -n "$stage" ]; then rm -rf "$stage"; fi; rm -f "$iw8_ca_engine.pid"' EXIT
-  . "$kit/tools/engine-swap.sh" || die "Missing engine staging helpers."
-  sil_recover_engine "$iw8_ca_engine" || die "Could not restore the previous IW8-Mod ARM64 engine."
+  sil_ca_acquire_lock "$iw8_ca_engine.pid" "Cannot lock the IW8-Mod CrossArchitecture engine cache."
+  trap 'if [ -n "$stage" ]; then rm -rf "$stage"; fi; sil_ca_release_lock "$iw8_ca_engine.pid"' EXIT
+  sil_ca_recover_engine "$iw8_ca_engine" || die "Could not restore the previous IW8-Mod ARM64 engine."
 
   dl_cache="$home/cache/bo7-crossarch-downloads"
   tar_file="$dl_cache/wine-macfixes-11.23-build7-macos-arm64.tar.xz"
-  mkdir -p "$dl_cache"
-  if [ ! -f "$tar_file" ] || [ "$(/usr/bin/shasum -a 256 "$tar_file" 2>/dev/null | awk '{print $1}')" != "$iw8_ca_wine_sha256" ]; then
-    rm -f "$tar_file.part"
-    printf '==> %s\n' "Downloading Signed ARM64 Wine Runtime for CrossArchitecture (one-time · 172 MB)"
-    if declare -F sil_curl_progress >/dev/null 2>&1; then
-      sil_curl_progress "Downloading Native ARM64 Wine Runtime" 172 "$tar_file.part" -fSL --retry 3 "$iw8_ca_wine_url" || {
-        rm -f "$tar_file.part"
-        die "Failed to download signed ARM64 Wine runtime."
-      }
-    else
-      curl -fSL --retry 3 -o "$tar_file.part" "$iw8_ca_wine_url" || {
-        rm -f "$tar_file.part"
-        die "Failed to download signed ARM64 Wine runtime."
-      }
-    fi
-    got_sha=$(/usr/bin/shasum -a 256 "$tar_file.part" 2>/dev/null | awk '{print $1}')
-    [ "$got_sha" = "$iw8_ca_wine_sha256" ] || { rm -f "$tar_file.part"; die "ARM64 Wine runtime failed SHA-256 verification."; }
-    mv -f "$tar_file.part" "$tar_file"
-  fi
+  tar_file=$(sil_ca_ensure_wine_archive "$tar_file" "" "$iw8_ca_wine_url" "$iw8_ca_wine_sha256" "Downloading Native ARM64 Wine Runtime") ||
+    die "Failed to download or verify signed ARM64 Wine runtime."
 
   printf '==> %s\n' "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for IW8-Mod (Warzone)"
   stage=$(mktemp -d "$home/cache/iw8-crossarch-engine.tmp.XXXXXX") || die "Could not create CrossArchitecture staging folder."
@@ -1411,143 +1335,59 @@ sil_iw8_crossarch_ensure_engine() (
   top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d | head -n 1)
   [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
 
-  # Overlay Siliconium's optimized Wine 12 CrossArchitecture modules while
-  # preserving stock SDL2-enabled winebus.so if the overlay lacks SDL support
-  # (required for DualShock 4, DualSense, Xbox, and Switch Pro XInput routing).
+  # Overlay Siliconium's optimized Wine 12 CrossArchitecture modules, preserving stock SDL2 winebus.so when needed.
   cp -f "$top/lib/wine/aarch64-unix/winebus.so" "$top/lib/wine/aarch64-unix/winebus.so.stock" 2>/dev/null || true
   /bin/bash "$kit/tools/crossarch-overlay.sh" "$iw8_ca_overlay" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
-  if [ -f "$top/lib/wine/aarch64-unix/winebus.so.stock" ]; then
-    if ! /usr/bin/strings "$top/lib/wine/aarch64-unix/winebus.so" 2>/dev/null | grep -F 'SDL_Init' >/dev/null; then
-      mv -f "$top/lib/wine/aarch64-unix/winebus.so.stock" "$top/lib/wine/aarch64-unix/winebus.so"
-    else
-      rm -f "$top/lib/wine/aarch64-unix/winebus.so.stock"
-    fi
-  fi
+  sil_ca_restore_sdl_winebus "$top" "$top/lib/wine/aarch64-unix/winebus.so.stock"
 
   # Link user-imported Apple GPTK 4 frameworks & ARM64 Wine modules (never bundled in Siliconium)
-  mkdir -p "$top/lib/external"
-  ln -sfn "$iw8_gptk4_fw" "$top/lib/external/D3DMetal.framework"
-  ln -sfn "$iw8_gptk4_ca_fw" "$top/lib/external/CrossArchitecture.framework"
-  ln -sfn "$iw8_gptk4_dir/external/libd3dshared.dylib" "$top/lib/external/libd3dshared.dylib"
-  for f in "$iw8_gptk4_dir/wine/aarch64-unix"/*.so; do
-    [ -f "$f" ] || continue
-    bn=$(basename "$f")
-    case "$bn" in
-      d3d10.so|d3d11.so|d3d12.so|d3d12core.so|dxgi.so|nvapi64.so|nvngx-on-metalfx.so|nvngx.so|_nvngx.so) continue ;;
-    esac
-    rm -f "$top/lib/wine/aarch64-unix/$bn"
-    cp -f "$f" "$top/lib/wine/aarch64-unix/$bn"
-  done
-  # libd3dshared.dylib resolves D3DMetal.framework via @loader_path, so D3D/DXGI/NVNGX unixlibs
-  # MUST remain symlinks into lib/external/libd3dshared.dylib.
-  for bn in d3d10.so d3d11.so d3d12.so d3d12core.so dxgi.so nvapi64.so nvngx-on-metalfx.so; do
-    ln -sfn "../../external/libd3dshared.dylib" "$top/lib/wine/aarch64-unix/$bn" || die "Could not link $bn."
-  done
-  ln -sfn "nvngx-on-metalfx.so" "$top/lib/wine/aarch64-unix/nvngx.so"
-  ln -sfn "nvngx-on-metalfx.so" "$top/lib/wine/aarch64-unix/_nvngx.so"
-  for f in "$iw8_gptk4_dir/wine/aarch64-windows"/*.dll; do
-    [ -f "$f" ] || continue
-    bn=$(basename "$f")
-    rm -f "$top/lib/wine/aarch64-windows/$bn"
-    cp -f "$f" "$top/lib/wine/aarch64-windows/$bn"
-  done
-  if [ -f "$iw8_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" ]; then
-    cp -f "$iw8_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$top/lib/wine/aarch64-windows/nvngx.dll"
-    cp -f "$iw8_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$top/lib/wine/aarch64-windows/_nvngx.dll"
-  fi
-  xattr -drs com.apple.quarantine "$top" 2>/dev/null || true
+  sil_ca_link_gptk4_runtime "$top" "$iw8_gptk4_dir" || die "Could not stage Apple GPTK 4 CrossArchitecture modules."
   printf '%s\n' "$sig_expected" > "$top/.sil-iw8-ca-sig" || die "Could not save the IW8-Mod engine signature."
   [[ -x "$top/bin/wineserver" && -d "$top/lib/external/CrossArchitecture.framework" &&
      -d "$top/lib/external/D3DMetal.framework" && -f "$top/lib/external/libd3dshared.dylib" ]] ||
     die "Incomplete IW8-Mod CrossArchitecture runtime."
-  sil_replace_engine "$iw8_ca_engine" "$top" .sil-iw8-ca-sig bin/wine ||
+  sil_ca_swap_engine "$iw8_ca_engine" "$top" .sil-iw8-ca-sig bin/wine ||
     die "Could not finalize CrossArchitecture engine for IW8-Mod."
 )
 
-sil_iw8_sync_module() {   # <src> <dst>
+sil_iw8_sync_module() (   # <src> <dst>
+  if declare -F sil_dx12_sync_module >/dev/null 2>&1; then
+    sil_dx12_sync_module "$1" "$2" ".iw8-module"
+    exit $?
+  fi
   local temp
   [[ -f "$1" && ! -L "$2" && ( ! -e "$2" || -f "$2" ) ]] || return 1
   cmp -s "$1" "$2" 2>/dev/null && return 0
   temp=$(mktemp "${2%/*}/.iw8-module.XXXXXX") || return 1
   trap 'rm -f "$temp"' EXIT
   cp -p "$1" "$temp" && cmp -s "$1" "$temp" && mv -f "$temp" "$2"
-}
+)
 
 sil_iw8_has_metalfx_dll() {   # <arch_subdir> [gptk4_dir] [sys32_dir]
-  local arch=$1 gdir=${2:-$iw8_gptk4_dir} s32=${3:-}
-  [ -s "$gdir/wine/$arch/nvngx-on-metalfx.dll" ] &&
-    { [ -z "$s32" ] || { [ -s "$s32/nvngx.dll" ] && [ -s "$s32/_nvngx.dll" ]; }; }
+  sil_ca_has_metalfx_dll "$1" "${2:-$iw8_gptk4_dir}" "${3:-}"
 }
 
 sil_iw8_pre_metal_ca_abort() {   # <session_log>
-  LC_ALL=C awk '
-    /\[D3DMetal:|\[libMTLHud\]|metal-HUD: [0-9]+,/ { metal = 1; exit }
-    /assertion failed:.*emulated forward to an arm pc|ThreadContextRegisterState\.cpp:[0-9]+|move_to_instruction_boundary/ { ca_abort = 1 }
-    END { exit !(ca_abort && !metal) }
-  ' "$1" 2>/dev/null
+  sil_dx12_pre_metal_ca_abort "$1"
 }
 
 sil_iw8_controllers() {
-  # winedevice.exe is a background LSUIElement service: enable GCController
-  # background event delivery so SDL2's MFI driver works without foreground focus.
-  export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS="${SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:-1}"
-  if [ -z "${SDL_JOYSTICK_HIDAPI+x}" ]; then
-    # Without macOS Input Monitoring, SDL2's HIDAPI driver claims PS4/PS5/Switch
-    # away from GCController (MFI) and then fails to open Bluetooth HID with
-    # kIOReturnNotPermitted. Fall back to MFI + IOKit when not granted.
-    if /usr/bin/python3 -I -c 'import ctypes, sys; cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"); cg.CGPreflightListenEventAccess.restype = ctypes.c_bool; sys.exit(0 if cg.CGPreflightListenEventAccess() else 1)' 2>/dev/null; then
-      [ -z "${SDL_JOYSTICK_HIDAPI_PS4+x}" ] && export SDL_JOYSTICK_HIDAPI_PS4=1
-      [ -z "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE+x}" ] && export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1
-      [ -z "${SDL_JOYSTICK_HIDAPI_PS5+x}" ] && export SDL_JOYSTICK_HIDAPI_PS5=1
-      [ -z "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE+x}" ] && export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1
-      [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] && export SDL_JOYSTICK_HIDAPI_SWITCH=1
-    else
-      export SDL_JOYSTICK_HIDAPI=0
-    fi
-  fi
+  declare -F sil_ca_setup_controller_env >/dev/null 2>&1 || . "$kit/tools/crossarch-controllers.sh"
+  sil_ca_setup_controller_env
 }
 
 sil_iw8_crossarch_stop() {
-  local default_home=0 dm_bin gpctl
-  [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ] && default_home=1
-  if [ "$default_home" = 1 ]; then
+  local dm_bin gpctl
+  if [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ]; then
     pkill -TERM -if 'C:\\iw8mod\\ModernWarfare\.exe' 2>/dev/null || true
   fi
   gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
   dm_bin="${SIL_DISPLAYMODE_BIN:-${kit:-}/tools/displaymode}"
-  if [ "$default_home" = 1 ] || [ -n "${SIL_DISPLAYMODE_BIN:-}" ] || [ -f "${home:-}/logs/displaymode.log" ]; then
-    [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
-    if [ -x "$dm_bin" ]; then
-      if [ "$default_home" = 1 ] && [ "$dm_bin" = "${kit:-}/tools/displaymode" ]; then
-        pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-        local _i
-        for _i in $(seq 1 25); do
-          pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
-          sleep 0.15
-        done
-      fi
-      if [ -d "${home:-}/logs" ] && [ ! -L "${home:-}/logs" ] && [ ! -L "${home:-}/logs/displaymode.log" ]; then
-        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
-      else
-        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >/dev/null 2>&1 || true
-      fi
-      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
-    fi
+  if sil_dx12_display_should_restore_on_stop "${home:-}"; then
+    sil_dx12_display_restore "$dm_bin" "$gpctl" "${home:-}" "${kit:-}" "" 1
   fi
   if [ -d "$iw8_ca_prefix" ] && [ -x "$iw8_ca_engine/bin/wineserver" ]; then
-    local ws="$iw8_ca_engine/bin/wineserver" wait_pid="" i=0
-    WINEPREFIX="$iw8_ca_prefix" "$ws" -k 2>/dev/null || true
-    WINEPREFIX="$iw8_ca_prefix" "$ws" -w 2>/dev/null &
-    wait_pid=$!
-    while [ "$i" -lt 25 ] && kill -0 "$wait_pid" 2>/dev/null; do
-      sleep 0.1
-      i=$((i + 1))
-    done
-    if kill -0 "$wait_pid" 2>/dev/null; then
-      WINEPREFIX="$iw8_ca_prefix" "$ws" -k9 2>/dev/null || true
-      kill -TERM "$wait_pid" 2>/dev/null || true
-    fi
-    wait "$wait_pid" 2>/dev/null || true
+    WINEPREFIX="$iw8_ca_prefix" sil_ca_stop_wineserver "$iw8_ca_engine/bin/wineserver"
   fi
 }
 
@@ -1559,49 +1399,14 @@ sil_iw8_crossarch_stop() {
 # can use the Verdansk M1 Pro preset.
 sil_iw8_gptk4_tune_prefix() {   # <prefix> <stamp_name> [allow_verdansk_pro]
   local pfx=$1 stamp_name=$2
-  local cpu_brand gpu_weight gpu_score cur_w=1920 cur_h=1080 cur_hz=60 hw_sig
-  local mem_bytes detected=1 game_hz="" plan_w plan_h plan_hz rest
-  mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || true)
-  if [[ "$mem_bytes" =~ ^[1-9][0-9]{9,14}$ ]]; then
-    mem_gb=$((mem_bytes / 1073741824))
-  else
-    mem_gb=16; detected=0
-  fi
-  gpu_cores=$(ioreg -rd1 -c AGXAccelerator 2>/dev/null | awk -F= '/"gpu-core-count"/ {gsub(/^[[:space:]]+|[[:space:]]+$/,"",$2); print $2; exit}' || true)
-  [[ "$gpu_cores" =~ ^[1-9][0-9]{0,2}$ ]] || { gpu_cores=8; detected=0; }
-  # The total physical core count includes efficiency cores.
-  pcores=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || true)
-  [[ "$pcores" =~ ^[1-9][0-9]{0,2}$ ]] || { pcores=4; detected=0; }
-  cpu_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Apple M1")
-  chip_gen=$(printf '%s\n' "$cpu_brand" | sed -nE 's/.*Apple M([0-9]+).*/\1/p')
-  [[ "$chip_gen" =~ ^[1-9][0-9]{0,2}$ ]] || { chip_gen=1; detected=0; }
-
-  # Per-core GPU throughput weight (x10) across Apple Silicon M1-M6+:
-  # M1=10, M2=12, M3=14 (Dynamic Caching), M4=16, M5=19, M6+=22
-  if [ "$chip_gen" -ge 6 ]; then gpu_weight=22
-  elif [ "$chip_gen" -eq 5 ]; then gpu_weight=19
-  elif [ "$chip_gen" -eq 4 ]; then gpu_weight=16
-  elif [ "$chip_gen" -eq 3 ]; then gpu_weight=14
-  elif [ "$chip_gen" -eq 2 ]; then gpu_weight=12
-  else gpu_weight=10; fi
-  gpu_score=$(( gpu_cores * gpu_weight ))
-  if [ "$gpu_score" -ge 650 ]; then gpu_tier=4
-  elif [ "$gpu_score" -ge 420 ]; then gpu_tier=3
-  elif [ "$gpu_score" -ge 240 ]; then gpu_tier=2
-  else gpu_tier=1; fi
+  local ram_gb cpu_brand gpu_weight gpu_score hw_detected cur_w=1920 cur_h=1080 cur_hz=60 hw_sig
+  local detected=1 game_hz="" plan_w plan_h plan_hz rest
+  sil_dx12_detect_hw 650 strict
+  detected=$hw_detected
 
   dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
-  if [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ] &&
-     [ -x "$dm_bin" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
-    if pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null; then sleep 0.2; fi
-    env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
-  fi
-  if [ -x "$dm_bin" ]; then
-    read -r cur_w cur_h cur_hz < <("$dm_bin" current 2>/dev/null || echo "1920 1080 60")
-    case "$cur_w" in ''|*[!0-9]*) cur_w=1920 ;; esac
-    case "$cur_h" in ''|*[!0-9]*) cur_h=1080 ;; esac
-    case "$cur_hz" in ''|*[!0-9]*) cur_hz=60 ;; esac
-  fi
+  sil_dx12_display_clear_stale "$dm_bin" "${home:-}" "$kit" always
+  sil_dx12_display_current "$dm_bin"
 
   target_res="" cfg_w="$cur_w" cfg_h="$cur_h"
   if [ -n "${IW8MOD_RES:-}" ]; then
@@ -1845,7 +1650,8 @@ sil_iw8_crossarch_play() {
   # Never leak Rosetta FrameGen, Rosetta NOP/audio dylibs, or base engine CX_ROOT into ARM64 CrossArch
   unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE CX_ROOT WINELOADER ROSETTA_ADVERTISE_AVX
 
-  local wine_bin="$iw8_ca_engine/bin/wine"
+  # Script-scoped so Bash 3.2 EXIT traps still see wine_bin after die() or signals unwind locals.
+  wine_bin="$iw8_ca_engine/bin/wine"
   export PATH="$iw8_ca_engine/bin:$PATH"
   export WINEPREFIX="$iw8_ca_prefix"
   export WINESERVER="$iw8_ca_engine/bin/wineserver"
@@ -1866,30 +1672,11 @@ sil_iw8_crossarch_play() {
   # so uninitialized stack hints in wineserver's msync_alloc_shm() never kill
   # wineserver mid-match (which strands Warzone threads in msync_wait_multiple).
   sil_iw8_start_ca_wineserver() {
-    local shim="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
-    local log_target="${1:-/dev/null}"
-    if [ "${IW8MOD_MSYNC_FIX:-1}" != 0 ] && [ -f "$shim" ]; then
-      MW4_MSYNC_LOG=1 DYLD_INSERT_LIBRARIES="$shim" "$WINESERVER" -p60 >> "$log_target" 2>&1 || true
-    else
-      "$WINESERVER" -p60 2>/dev/null || true
-    fi
+    sil_ca_start_wineserver "${WINESERVER:-}" -p60 "$kit/payload/mw4/libmw4-msync-vmmap.dylib" "${IW8MOD_MSYNC_FIX:-1}" "${1:-/dev/null}" 1 || true
   }
 
   sil_iw8_stop_ca_wineserver() {
-    local ws="${1:-${WINESERVER:-}}" wait_pid="" i=0
-    [ -n "$ws" ] && [ -x "$ws" ] || return 0
-    "$ws" -k 2>/dev/null || true
-    "$ws" -w 2>/dev/null &
-    wait_pid=$!
-    while [ "$i" -lt 25 ] && kill -0 "$wait_pid" 2>/dev/null; do
-      sleep 0.1
-      i=$((i + 1))
-    done
-    if kill -0 "$wait_pid" 2>/dev/null; then
-      "$ws" -k9 2>/dev/null || true
-      kill -TERM "$wait_pid" 2>/dev/null || true
-    fi
-    wait "$wait_pid" 2>/dev/null || true
+    sil_ca_stop_wineserver "${1:-${WINESERVER:-}}"
   }
 
   [ -f "$kit/tools/crossarch-prefix.sh" ] && . "$kit/tools/crossarch-prefix.sh"
@@ -2019,6 +1806,7 @@ Windows Registry Editor Version 5.00
 "TdrDdiDelay"=dword:0000001e
 
 [HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus]
+"DisableHidraw"=dword:00000001
 "Enable SDL"=dword:00000001
 "Map Controllers"=dword:00000001
 
@@ -2080,45 +1868,31 @@ REG
   fi
   rm -f "$reg_file"
 
-  local mem_gb gpu_cores pcores chip_gen gpu_tier workers vram_scale tex_res shadow_res render_res aa_mode cfg_w cfg_h target_res dm_bin
+  local mem_gb gpu_cores pcores chip_gen gpu_tier workers vram_scale tex_res shadow_res render_res aa_mode cfg_w cfg_h target_res
   local iw8_drawables
+  dm_bin=""
   sil_iw8_gptk4_tune_prefix "$iw8_ca_prefix" ".sil-iw8-ca-hw" 1
 
   sil_iw8_clear_lock "$iw8_dir"
   rm -f -- "$iw8_ca_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/report/~crash 2>/dev/null || true
 
-  local dm_pid="" drv_name="" has_drv=0 _iw8_ca_cleaned=0
-  local gpctl="/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl"
+  # Script-scoped so Bash 3.2 EXIT traps still see them after die() or signals unwind locals.
+  dm_pid="" dm_switched=0 drv_name="" has_drv=0 _iw8_ca_cleaned=0
+  gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
   cleanup_iw8_crossarch() {
-    [ "$_iw8_ca_cleaned" = 1 ] && return 0
+    [ "${_iw8_ca_cleaned:-0}" = 1 ] && return 0
     _iw8_ca_cleaned=1
     trap - EXIT INT TERM
     unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
-    [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
     # Restore HiDPI desktop & gamma BEFORE stopping driver service / wineserver.
-    if [ -n "${dm_pid:-}" ] && kill -0 "$dm_pid" 2>/dev/null; then
-      kill -TERM "$dm_pid" 2>/dev/null || true
-      wait "$dm_pid" 2>/dev/null || true
-    fi
-    if [ -x "$dm_bin" ]; then
-      if [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
-        pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-        local _ri
-        for _ri in $(seq 1 25); do
-          pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
-          sleep 0.15
-        done
-      fi
-      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
-      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
-    fi
-    if [ "$has_drv" = 1 ] && [ -n "$drv_name" ]; then
+    sil_dx12_display_restore "${dm_bin:-}" "${gpctl:-}" "${home:-}" "$kit" "${dm_pid:-}" 1
+    if [ "${has_drv:-0}" = 1 ] && [ -n "${drv_name:-}" ] && [ -x "${wine_bin:-}" ]; then
       WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
         "$wine_bin" sc stop "$drv_name" </dev/null >/dev/null 2>&1 || true
       sleep 0.2
     fi
     sil_iw8_stop_ca_wineserver "$WINESERVER"
-    sil_iw8_clear_lock "$iw8_dir"
+    sil_iw8_clear_lock "${iw8_dir:-}"
     rm -f -- "$iw8_ca_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/report/~crash 2>/dev/null || true
   }
   trap cleanup_iw8_crossarch EXIT
@@ -2126,17 +1900,7 @@ REG
   trap 'exit 143' TERM
 
   if [ -x "$dm_bin" ] && [ "$target_res" != "none" ]; then
-    env -u DYLD_INSERT_LIBRARIES SIL_KEEP_UNSCALED=0 "$dm_bin" $target_res $$ >> "$home/logs/displaymode.log" 2>&1 &
-    dm_pid=$!
-    local _dm_i _dm_info
-    for _dm_i in $(seq 1 30); do
-      _dm_info=$(env -u DYLD_INSERT_LIBRARIES "$dm_bin" info 2>/dev/null || true)
-      if printf '%s\n' "$_dm_info" | grep -q 'desktop_kind=1x' &&
-         printf '%s\n' "$_dm_info" | grep -q "desktop_width=${cfg_w}"; then
-        break
-      fi
-      sleep 0.1
-    done
+    sil_dx12_display_hold "$dm_bin" "$cfg_w" "$cfg_h" "$home/logs/displaymode.log" "" $$ w
   fi
 
   # Export SDL2 controller hints (background GCController delivery + Input Monitoring probe)
@@ -2149,11 +1913,12 @@ REG
   log_cap "$iw8_log" 2>/dev/null || true
   sil_iw8_stop_ca_wineserver "$WINESERVER"
   sil_iw8_start_ca_wineserver "$iw8_log"
-  local drv_path="$iw8_driver_path"
+  local drv_path="$iw8_driver_path" win_drv=""
   if [ -n "$drv_path" ] && [ -f "$drv_path" ]; then
     has_drv=1
     drv_name=$(sil_iw8_detect_driver_name "$iw8_dir" "${drv_path##*/}")
-    local win_drv="C:\\iw8mod\\${drv_path##*/}" sc_state="" sc_try=0
+    win_drv="C:\\iw8mod\\${drv_path##*/}"
+    local sc_state="" sc_try=0
     sc_state=$(sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" query "$drv_name") || true
     if [ "$sc_state" = "MISSING" ] || [ "$sc_state" = "UNKNOWN" ]; then
       sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" create "$drv_name" type= kernel start= demand binPath= "$win_drv" >/dev/null || true
@@ -2193,7 +1958,7 @@ REG
   fi
   export D3DM_NVNGX_PATH="C:\\windows\\system32"
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${IW8MOD_HUD:-0}}"
-  [ -x "$gpctl" ] && "$gpctl" game-mode set on >/dev/null 2>&1 || true
+  sil_dx12_gamemode on "$gpctl"
 
   # Bind bundled game-dir x86_64 MSVC CRT DLLs individually while keeping
   # vcruntime140_1, msvcp140_atomic_wait, and ucrtbase as Wine builtins (ZeroProxy
@@ -2201,12 +1966,7 @@ REG
   local crt_ov="C:\\iw8mod\\vcruntime140,C:\\iw8mod\\msvcp140,C:\\iw8mod\\concrt140=n,b"
   export WINEDLLOVERRIDES="${WINEDLLOVERRIDES};${crt_ov}"
 
-  local eff_maxfps="${IW8MOD_MAX_FPS:-${MAXFPS:-}}"
-  if [ -n "$eff_maxfps" ] && [ "$eff_maxfps" != "0" ] && [ "$eff_maxfps" != "auto" ]; then
-    export D3DM_MAX_FPS="$eff_maxfps"
-  else
-    unset D3DM_MAX_FPS
-  fi
+  sil_dx12_apply_maxfps "${IW8MOD_MAX_FPS:-${MAXFPS:-}}"
 
   if [ -n "${GAME_ARGS:-}" ]; then
     # shellcheck disable=SC2206
@@ -2217,7 +1977,9 @@ REG
   local gptk4_ver mtl_ver=3
   gptk4_ver=$(sil_iw8_gptk4_version)
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
-  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${iw8_args[*]:-}" >> "$iw8_log"
+  local ctrl_summary
+  ctrl_summary=$(sil_ca_controller_log_summary "$iw8_ca_engine")
+  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${iw8_args[*]:-}" >> "$iw8_log"
   printf 'session log: %s\n' "$session_log" >> "$iw8_log"
 
   if [ "$iw8_profile_version" = 1.44.0 ]; then
@@ -2247,22 +2009,38 @@ REG
     iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$reflex_dylib"
   fi
   local iw8_attempt=1
+  : > "$session_log"
   while :; do
     rc=0
     if [ -n "$iw8_dyld" ]; then
-      SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" DYLD_INSERT_LIBRARIES="$iw8_dyld" \
+      SIL_REFLEX_APP=iw8mod SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" DYLD_INSERT_LIBRARIES="$iw8_dyld" \
         MW19_SKIP_TESS="${IW8MOD_SKIP_TESS:-${MW19_SKIP_TESS:-1}}" \
         MW19_BINK_FIX="${IW8MOD_BINK_FIX:-${MW19_BINK_FIX:-1}}" \
-        "$wine_bin" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} > "$session_log" 2>&1 || rc=$?
+        "$wine_bin" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} >> "$session_log" 2>&1 || rc=$?
     else
-      "$wine_bin" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} > "$session_log" 2>&1 || rc=$?
+      "$wine_bin" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} >> "$session_log" 2>&1 || rc=$?
     fi
     if [ "$iw8_attempt" = 1 ] && [ "$rc" = 134 ] && sil_iw8_pre_metal_ca_abort "$session_log"; then
       printf '==> %s\n' "IW8-Mod hit a pre-Metal CrossArchitecture abort (exit 134). Retrying once…"
       printf 'pre-Metal CrossArchitecture abort (exit 134); retrying once\n' >> "$iw8_log"
+      printf '\n--- retry attempt 2 ---\n' >> "$session_log"
       iw8_attempt=2
       sleep 1
       sil_iw8_clear_lock "$iw8_dir"
+      sil_iw8_stop_ca_wineserver "$WINESERVER"
+      sil_iw8_start_ca_wineserver "$iw8_log"
+      if [ "${has_drv:-0}" = 1 ] && [ -n "${drv_name:-}" ] && [ -n "${win_drv:-}" ]; then
+        local r_sc_state="" r_sc_try=0
+        WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
+          sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" start "$drv_name" >/dev/null || true
+        for r_sc_try in 1 2 3; do
+          sleep 1
+          r_sc_state=$(WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
+            sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" query "$drv_name") || true
+          [ "$r_sc_state" = "RUNNING" ] && break
+        done
+      fi
+      sil_iw8_watch_settings iw8mod "$wine_bin" "$iw8_log" "$iw8_profile_version"
       continue
     fi
     break
@@ -2418,6 +2196,7 @@ Windows Registry Editor Version 5.00
 "TdrDdiDelay"=dword:0000001e
 
 [HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus]
+"DisableHidraw"=dword:00000001
 "Enable SDL"=dword:00000001
 "Map Controllers"=dword:00000001
 
@@ -2459,50 +2238,36 @@ REG
     "$WINESERVER" -w 2>/dev/null || true
   fi
 
-  local mem_gb gpu_cores pcores chip_gen gpu_tier workers vram_scale tex_res shadow_res render_res aa_mode cfg_w cfg_h target_res dm_bin
+  local mem_gb gpu_cores pcores chip_gen gpu_tier workers vram_scale tex_res shadow_res render_res aa_mode cfg_w cfg_h target_res
   local iw8_drawables mtl4_default=0
+  dm_bin=""
   [ "$(sil_iw8_macos_major)" -ge 27 ] && mtl4_default=1
   sil_iw8_gptk4_tune_prefix "$iw8_gptk4_prefix" ".sil-iw8-gptk4-hw" "${IW8MOD_D3DM_MTL4:-$mtl4_default}"
 
   sil_iw8_clear_lock "$iw8_dir"
   rm -f -- "$iw8_gptk4_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/report/~crash 2>/dev/null || true
 
-  local dm_pid="" drv_name="" has_bryn=0 _iw8_ros_cleaned=0
-  local _base_cache="" _iw8_new_cache=""
-  local gpctl="/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl"
+  # Script-scoped so Bash 3.2 EXIT traps still see them after die() or signals unwind locals.
+  dm_pid="" dm_switched=0 drv_name="" has_bryn=0 _iw8_ros_cleaned=0
+  _base_cache="" _iw8_new_cache=""
+  gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
   cleanup_iw8_gptk4() {
-    [ "$_iw8_ros_cleaned" = 1 ] && return 0
+    [ "${_iw8_ros_cleaned:-0}" = 1 ] && return 0
     _iw8_ros_cleaned=1
     trap - EXIT INT TERM
     unset DYLD_INSERT_LIBRARIES
-    [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
     # Restore HiDPI desktop & gamma BEFORE stopping driver service / wineserver.
-    if [ -n "${dm_pid:-}" ] && kill -0 "$dm_pid" 2>/dev/null; then
-      kill -TERM "$dm_pid" 2>/dev/null || true
-      wait "$dm_pid" 2>/dev/null || true
-    fi
-    if [ -x "$dm_bin" ]; then
-      if [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
-        pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-        local _ri
-        for _ri in $(seq 1 25); do
-          pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
-          sleep 0.15
-        done
-      fi
-      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
-      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
-    fi
-    if [ "$has_bryn" = 1 ] && [ -n "$drv_name" ]; then
+    sil_dx12_display_restore "${dm_bin:-}" "${gpctl:-}" "${home:-}" "$kit" "${dm_pid:-}" 1
+    if [ "${has_bryn:-0}" = 1 ] && [ -n "${drv_name:-}" ] && [ -x "${WINELOADER:-}" ]; then
       WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe=d;dxdiag.exe=d;ci=n" \
         "$WINELOADER" sc stop "$drv_name" </dev/null >/dev/null 2>&1 || true
       sleep 0.2
     fi
-    "$WINESERVER" -k 2>/dev/null || true
-    if [ -n "$_iw8_new_cache" ]; then
-      sil_iw8_refresh_cache "$_base_cache" "$_iw8_new_cache" mark
+    [ -n "${WINESERVER:-}" ] && "$WINESERVER" -k 2>/dev/null || true
+    if [ -n "${_iw8_new_cache:-}" ]; then
+      sil_iw8_refresh_cache "${_base_cache:-}" "$_iw8_new_cache" mark
     fi
-    sil_iw8_clear_lock "$iw8_dir"
+    sil_iw8_clear_lock "${iw8_dir:-}"
     rm -f -- "$iw8_gptk4_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/report/~crash 2>/dev/null || true
   }
   trap cleanup_iw8_gptk4 EXIT
@@ -2510,17 +2275,7 @@ REG
   trap 'exit 143' TERM
 
   if [ -x "$dm_bin" ] && [ "$target_res" != "none" ]; then
-    env -u DYLD_INSERT_LIBRARIES SIL_KEEP_UNSCALED=0 "$dm_bin" $target_res $$ >> "$home/logs/displaymode.log" 2>&1 &
-    dm_pid=$!
-    local _dm_i _dm_info
-    for _dm_i in $(seq 1 30); do
-      _dm_info=$(env -u DYLD_INSERT_LIBRARIES "$dm_bin" info 2>/dev/null || true)
-      if printf '%s\n' "$_dm_info" | grep -q 'desktop_kind=1x' &&
-         printf '%s\n' "$_dm_info" | grep -q "desktop_width=${cfg_w}"; then
-        break
-      fi
-      sleep 0.1
-    done
+    sil_dx12_display_hold "$dm_bin" "$cfg_w" "$cfg_h" "$home/logs/displaymode.log" "" $$ w
   fi
 
   # Export SDL2 controller hints (background GCController delivery + Input Monitoring probe)
@@ -2561,7 +2316,7 @@ REG
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${IW8MOD_HUD:-0}}"
   export MW19_BINK_FIX="${IW8MOD_BINK_FIX:-1}"
   export MW19_SKIP_TESS="${IW8MOD_SKIP_TESS:-1}"
-  [ -x "$gpctl" ] && "$gpctl" game-mode set on >/dev/null 2>&1 || true
+  sil_dx12_gamemode on "$gpctl"
 
   local nop_dylib="$kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib"
   local tess_mode=on
@@ -2574,12 +2329,7 @@ REG
     _iw8_new_cache=$(sil_iw8_refresh_cache "$_base_cache" "$DIRHELPER_USER_DIR_SUFFIX" "$tess_mode")
   fi
 
-  local eff_maxfps="${IW8MOD_MAX_FPS:-${MAXFPS:-}}"
-  if [ -n "$eff_maxfps" ] && [ "$eff_maxfps" != "0" ] && [ "$eff_maxfps" != "auto" ]; then
-    export D3DM_MAX_FPS="$eff_maxfps"
-  else
-    unset D3DM_MAX_FPS
-  fi
+  sil_dx12_apply_maxfps "${IW8MOD_MAX_FPS:-${MAXFPS:-}}"
 
   if [ -n "${GAME_ARGS:-}" ]; then
     # shellcheck disable=SC2206
@@ -2593,7 +2343,9 @@ REG
   gptk4_ver=$(sil_iw8_gptk4_version)
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
   rosetta_wz144=$(sil_iw8_rosetta_wz144)
-  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} wz144=${rosetta_wz144} binkfix=${MW19_BINK_FIX} fragnan=${MW19_FLUSH_FRAG_NAN} drawables=${WINE_METAL_MAX_DRAWABLES} cache=${DIRHELPER_USER_DIR_SUFFIX} maxfps=${D3DM_MAX_FPS:-auto} args=${iw8_args[*]:-}" >> "$iw8_log"
+  local ctrl_summary
+  ctrl_summary=$(sil_ca_controller_log_summary "$iw8_gptk4_engine")
+  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} wz144=${rosetta_wz144} binkfix=${MW19_BINK_FIX} fragnan=${MW19_FLUSH_FRAG_NAN} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} maxfps=${D3DM_MAX_FPS:-auto} args=${iw8_args[*]:-}" >> "$iw8_log"
   printf 'session log: %s\n' "$session_log" >> "$iw8_log"
   sil_iw8_warn_gptk4_compat "$gptk4_ver" "$iw8_log" 0 ""
 
@@ -2612,7 +2364,7 @@ REG
     iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$reflex_dylib"
   fi
   if [ -n "$iw8_dyld" ]; then
-    env SIL_IW8_WZ144="$rosetta_wz144" MW19_HOT_NOP=0 SIL_REFLEX_EXE="ModernWarfare.exe" DYLD_INSERT_LIBRARIES="$iw8_dyld" \
+    env SIL_REFLEX_APP=iw8mod SIL_IW8_WZ144="$rosetta_wz144" MW19_HOT_NOP=0 SIL_REFLEX_EXE="ModernWarfare.exe" DYLD_INSERT_LIBRARIES="$iw8_dyld" \
       "$WINELOADER" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} > "$session_log" 2>&1 || rc=$?
   else
     "$WINELOADER" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} > "$session_log" 2>&1 || rc=$?

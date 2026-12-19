@@ -116,6 +116,66 @@ work)
   ;;
 start)
   [ -x "$wine" ] || die "install the Siliconium engine first"
+  [ -f "$kit/tools/sync-dxmt.sh" ] && . "$kit/tools/sync-dxmt.sh" && install_own_winemetal || true
+  # Keep the shared engine's own Wine Unix modules synced (same SHA-256
+  # allowlists as launch.sh) so opening Mod Tools directly gets every update.
+  mt_sync_module() {
+    local driver="$engine/lib/wine/x86_64-unix/$1"
+    local patched="$kit/payload/x86_64-unix/$1" digest staged
+    shift
+    [ -f "$patched" ] && grep -Fxq 'base=own 0.2.3' "$engine/siliconium.version" 2>/dev/null || return 0
+    cmp -s "$driver" "$patched" && return 0
+    digest=$(shasum -a 256 < "$driver") || return 1
+    case " $* " in *" ${digest%% *} "*) ;; *) return 0 ;; esac
+    staged=$(mktemp "$driver.XXXXXX") || return 1
+    if ! cp -p "$patched" "$staged" ||
+       { ! codesign -v "$staged" 2>/dev/null && ! codesign -fs - "$staged" 2>/dev/null; } ||
+       { [ ! -e "$driver.sil-original" ] && ! ln "$driver" "$driver.sil-original"; } ||
+       ! mv -f "$staged" "$driver"; then
+      rm -f "$staged"; return 1
+    fi
+  }
+  mt_sync_module ntdll.so \
+    d3cbebc31c425a6edeb275f1fa1dc43af6db66af452febafb799e42a534bad6f \
+    ecd38a1b1eb54e8626b02916dc0c8ad670f9c73d01b2c349d251469297e0d720 \
+    d72f4350b1a9533fa772482e6734da57b4b5f611711d57994756a71fa0778715 \
+    7d48fea8725d61f3fad9068e5693ee69f61680c961eafe6acf80b60501516531 || true
+  mt_sync_module winebus.so \
+    b6790857a870c4fb717b048f9524e9754548c21ccd89a30c1b04a8c4d68b64da \
+    3c859730eaf6256ce2fac5fae0641d9db00bbf70ff591661b62fca7e26a82bca \
+    dcebc1e398e2a2ea96d8a481391aca5c7329f2b9de613032ea46c7cc3f7d0d71 \
+    84af9eed34201aedb4a7fb76a890c87031696ac35f28e6bff29a5b0d9342763f \
+    1e8e5e30b24ff999a97d97cd5733f59c694dc1e01d1f66bbd7c5aa6e3d1b60a0 \
+    2491ada4fb6774e48089e027725bf89bf0230a454ac71e58149bd23ff035dc5c || true
+  mt_sync_module winecoreaudio.so \
+    570a756b9f72d4e26769431ea419719cebfbd14c9f1c52ddcd8abd2b61510883 \
+    fb6c9d52aefb1180e4c716c52f873929f91e6e0290a6955f23fe69cf7ab85c8d \
+    ac720fac925251b1d22065cca7c7f7c73e16d4610edc4ec6c393e3d16f7f4744 \
+    e718898df611dc623e33eb1858994a4647506e3a97db881273e942a1593411f9 || true
+  mt_sync_module winemac.so \
+    9e1546c897a168aec2387f771a058a9afae0eea0c392a98339137e6fc464bf9f \
+    db3332fdf57b72dda60dfdaf59ef978fdd55a7a7e0596455195b7edbdd4e350a \
+    c44cf8ab1819267438299b0ce2573ffa015ca77260fbbb63e26823b26d3a639c \
+    6afccb6313e968b4ba6d8ba9346f1d33f36be14b32967eb9af4079376fdea1c2 \
+    60213e14b7d1c501219605d9d523b9f1888ca946565d9dc0c4069db1ccd038cb \
+    9b5bb6fc39ff94d1020576e3155f79a6afc81dcc91b4b3b70c60e6841553b4a0 \
+    5624f8cc1a09006bbb3f6c57938ef76ac48e566d820ca1e0f39d216da85d5a69 \
+    f3a79c3d8d1f09588e78726263bab22f6acd045849de2a479bfae25150b04045 \
+    6be7a63ece9504e8f4a7d8e8f4b2409f5bb683ea281cdd39509eef105eff380e \
+    2509d6c5a391e5da36a1c97a9cc61bfbffa5b2275f36e197bc4c777ca1e27dd0 \
+    5412976bc72c5b4843eed6fac2048910befbebef21abf50ebf5627a44386547a \
+    0724dd99b4ad120402a956b9b1836647ccc9431201916c77938ac69f9e55ac95 \
+    eb5eb337107f33cf3fe728e2abd6b3ee6b84bc000768ff0f9d790e045b00108e \
+    2af530d00139527d319ddf3821c1c849029842b2b02c9490453eab610066debd \
+    4e621b5de62d1f4e9f26d3c6219693298ec4edb23f3a693ab793232bb2106137 \
+    96033465f2e08f71281d46e7a97b44545a05b182290e3992c47945c17b8a09b7 \
+    c730b0cefc86a1654bea4c42a18a537a18dbf134b904d4536c2cdab5078e427e \
+    23f4edc1dd8364a7a20c63a51a3c361a9404ab8d846ef6536bfb073057200ae9 \
+    a366206465593aa556e7545e06318385afd1f97d35085e877f599bb5a6a40cfa \
+    3bd209cc5f59c7e797a743993097a42f0007e4830f8dfdc6f942fcddcef4dc87 \
+    35ecf0321046b4113d0451cd33936a6b8f0a979a13c351c2156a4797483438a2 \
+    2e976572e0a8ca15ac7a6df317d5a749c956c19d9cd44a9627f9c21e2028e4ed \
+    83509a4ac62cdaf219323e2349f0cd8ee4421c7018d0b98c0d1e00425bc94b30 || true
   [ -n "$game" ] && [ -f "$game/BlackOps3.exe" ] || die "Black Ops III is not downloaded in Steam: the Mod Tools need the game"
   [ "$state" = installed ] && [ -n "$tools" ] || die "the Mod Tools are not downloaded yet: press Mod Tools in the Steam Library"
   launcher=bin/modlauncher.exe
@@ -134,9 +194,16 @@ start)
       die "the Mod Tools need Black Ops III and the Mod Tools on the same APFS drive (your Mac's disk or an APFS external SSD): Siliconium merges them without copying them"
     die "${sil_copy_error:-could not prepare the Mod Tools workspace in $ws}"; }
   # a minute after the tools close, Steam's files leave the workspace; the
-  # game's community fix (below) leaves it at once
-  trap '{ declare -F steam_mod_remove > /dev/null && steam_mod_remove "$ws"; }
-        ( /bin/bash "$kit/tools/steam-copy.sh" release bo3-modtools "$sil_copy_dir" "$sil_copy_gen" 60 > /dev/null 2>&1 & )' EXIT
+  # game's community fix (below) leaves it at once, and helper processes stop.
+  mt_watch_pid=
+  lfp=
+  mt_cleanup() {
+    [ -n "${lfp:-}" ] && kill "$lfp" 2> /dev/null || true
+    [ -n "${mt_watch_pid:-}" ] && kill "$mt_watch_pid" 2> /dev/null || true
+    declare -F steam_mod_remove > /dev/null && steam_mod_remove "$ws"
+    ( /bin/bash "$kit/tools/steam-copy.sh" release bo3-modtools "$sil_copy_dir" "$sil_copy_gen" 60 > /dev/null 2>&1 & )
+  }
+  trap mt_cleanup EXIT
   make_work || printf '%s\n' "Warning: could not make $work" >&2
   # The launcher's own script (modtools_launcher.bat): both roots = the
   # workspace, the asset cache in its share\assetconvert. Drawing: Radiant's,
@@ -159,20 +226,40 @@ start)
   # mode the map test's hold (mt_watch) will use, as launch.sh: displaymode
   # plan, the hold's own rule (a scaled 2560x1440 HiDPI desktop at 154 Hz:
   # its 1x mode's 160 Hz; an unscaled HiDPI desktop kept: its own rate)
-  [ -n "${DISPLAY_MODE+x}" ] ||
-    DISPLAY_MODE=$(sed -n 's/^[[:space:]]*DISPLAY_MODE[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' \
-                   "$home/settings.conf" 2> /dev/null | head -n 1)
-  # (KEEP_HIDPI, 1 by default as in launch.sh: an unscaled HiDPI desktop stays)
-  [ -n "${KEEP_HIDPI+x}" ] ||
-    KEEP_HIDPI=$(sed -n 's/^[[:space:]]*KEEP_HIDPI[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' \
-                 "$home/settings.conf" 2> /dev/null | head -n 1)
+  # Read global settings first, then apply Steam BO3 per-title overrides
+  # (STEAM_BO3_*) matching launch.sh so Settings -> Black Ops III reaches Mod Tools.
+  for _mt_key in DISPLAY_MODE KEEP_HIDPI HIDE_ON_CMDTAB MAXFPS BO2_FRAME_PACING BO2_ASYNC DXMT_LATENCY_FIX WINEMETAL_FIX SIL_DXMT_OCCLUSION_GUARD WINE_MAC_MOUSELOOK BOIII_GRAPHICS BOIII_SCREEN STEAM_SCREEN; do
+    if [ -z "${!_mt_key+x}" ]; then
+      _mt_val=$(sed -n "s/^[[:space:]]*${_mt_key}[[:space:]]*=[[:space:]]*\\([A-Za-z0-9_-]*\\).*/\\1/p" \
+                "$home/settings.conf" 2> /dev/null | tail -n 1)
+      [ -n "$_mt_val" ] && printf -v "$_mt_key" '%s' "$_mt_val"
+    fi
+  done
+  for _mt_key in DISPLAY_MODE KEEP_HIDPI HIDE_ON_CMDTAB MAXFPS DXMT_LATENCY_FIX WINEMETAL_FIX STEAM_SCREEN; do
+    _mt_pk="STEAM_BO3_${_mt_key}"
+    _mt_val="${!_mt_pk:-}"
+    if [ -z "${!_mt_pk+x}" ]; then
+      _mt_val=$(sed -n "s/^[[:space:]]*${_mt_pk}[[:space:]]*=[[:space:]]*\\([A-Za-z0-9_-]*\\).*/\\1/p" \
+                "$home/settings.conf" 2> /dev/null | tail -n 1)
+    fi
+    if [ -n "$_mt_val" ]; then
+      if [ "$_mt_key" = MAXFPS ] && [ "$_mt_val" = auto ]; then unset MAXFPS
+      else printf -v "$_mt_key" '%s' "$_mt_val"; fi
+      printf -v "$_mt_pk" '%s' "$_mt_val"
+    fi
+  done
   if [ "${DISPLAY_MODE:-1}" != 0 ] && [ -n "${dw:-}" ] && [ -n "${dh:-}" ]; then
     case "${KEEP_HIDPI:-1}" in 0) mt_keep=0 ;; 2) mt_keep=2 ;; *) mt_keep=1 ;; esac
     read -r _ _ plan_hz _ < <(SIL_KEEP_UNSCALED=$mt_keep "$kit/tools/displaymode" plan "$dw" "$dh" 2> /dev/null || true)
     [[ ${plan_hz:-} =~ ^[1-9][0-9]*$ ]] && hz=$plan_hz
   fi
-  dxmt="d3d11.asyncPipelineCompile=True;"
-  case "${hz:-}" in [1-9][0-9]*) dxmt="d3d11.preferredMaxFrameRate=$hz;$dxmt" ;; esac
+  mt_cap=${MAXFPS:-${hz:-0}}
+  [[ $mt_cap =~ ^[1-9][0-9]*$ ]] || mt_cap=0
+  if [ "${BO2_ASYNC:-1}" != 0 ]; then dxmt="d3d11.asyncPipelineCompile=True;"
+  else dxmt="d3d11.asyncPipelineCompile=False;"; fi
+  if [ "$mt_cap" != 0 ] && [ "${BO2_FRAME_PACING:-1}" != 0 ]; then
+    dxmt="d3d11.preferredMaxFrameRate=$mt_cap;$dxmt"
+  fi
   [ "${DXMT_LATENCY_FIX:-1}" != 0 ] &&
     dxmt="${dxmt}d3d11.displaySyncEnabled=${DXMT_DISPLAY_SYNC:-0};d3d11.maxFrameLatency=${DXMT_MAX_LATENCY:-1};d3d11.maximumDrawableCount=${DXMT_MAX_DRAWABLES:--1};d3d11.presentSyncMode=${DXMT_PRESENT_SYNC:-1};d3d11.framebufferOnly=True;"
   # The tools' database of assets (gdtdb/gdt.db, the player's own file) keeps
@@ -277,8 +364,17 @@ start)
   # once the GPU has finished the work it was renamed in, which was never
   # sent, so Radiant took a new Metal buffer every few maps (+250-400 MB/s;
   # once 74 GB with the swap full, 2026-11-22). The games keep the engine's DXMT
-  cmp -s "$kit/payload/bo3-modtools/d3d11.dll" "$ws/bin/d3d11.dll" ||
-    cp "$kit/payload/bo3-modtools/d3d11.dll" "$ws/bin/d3d11.dll" || die "could not prepare Radiant's Direct3D 11"
+  # When DXMT_LATENCY_FIX=0 or WINEMETAL_FIX=0 rolled back winemetal.dll, skip
+  # deploying bo3-modtools/d3d11.dll (which imports low-latency winemetal symbols)
+  # so Radiant falls back cleanly to builtin d3d11.dll instead of crashing on load.
+  mt_radiant_d3d11=builtin
+  if [ "${DXMT_LATENCY_FIX:-1}" != 0 ] && [ "${WINEMETAL_FIX:-1}" != 0 ]; then
+    cmp -s "$kit/payload/bo3-modtools/d3d11.dll" "$ws/bin/d3d11.dll" ||
+      cp "$kit/payload/bo3-modtools/d3d11.dll" "$ws/bin/d3d11.dll" || die "could not prepare Radiant's Direct3D 11"
+    mt_radiant_d3d11=native,builtin
+  elif [ -f "$ws/bin/d3d11.dll" ] && cmp -s "$kit/payload/bo3-modtools/d3d11.dll" "$ws/bin/d3d11.dll"; then
+    rm -f "$ws/bin/d3d11.dll"
+  fi
   # Radiant's lighting ray-traces with Intel Embree (bin\embree64r.dll), which
   # pins each of its worker threads with SetThreadIdealProcessorEx and gives
   # up after the first one when that fails; Wine's is a stub that fails, and
@@ -334,7 +430,7 @@ start)
   # or another fix: the game as before (what an earlier start left goes)
   [ -n "${STEAM_MOD_BO3+x}" ] ||
     STEAM_MOD_BO3=$(sed -n 's/^[[:space:]]*STEAM_MOD_BO3[[:space:]]*=[[:space:]]*\([A-Za-z0-9_]*\).*/\1/p' \
-                    "$home/settings.conf" 2> /dev/null | head -n 1)
+                    "$home/settings.conf" 2> /dev/null | tail -n 1)
   reg_pending=()
   reg() {   # steam-mods.sh's registry calls (as launch.sh's): into the import below
     local op=$1 key=$2 name= data=
@@ -379,6 +475,12 @@ start)
   # tools' own windows never hide); HIDE_ON_CMDTAB=0: off
   # (the desktop's HiDPI mode while it is hidden, SIL_DISPLAYMODE_RECORD: only
   # with CMDTAB_DESKTOP_MODE=1, as in launch.sh; the game stays at 1x)
+  [ -n "${HIDE_ON_CMDTAB+x}" ] ||
+    HIDE_ON_CMDTAB=$(sed -n 's/^[[:space:]]*HIDE_ON_CMDTAB[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' \
+                     "$home/settings.conf" 2> /dev/null | tail -n 1)
+  [ -n "${CMDTAB_DESKTOP_MODE+x}" ] ||
+    CMDTAB_DESKTOP_MODE=$(sed -n 's/^[[:space:]]*CMDTAB_DESKTOP_MODE[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' \
+                          "$home/settings.conf" 2> /dev/null | tail -n 1)
   unset SIL_HIDE_ON_DEACTIVATE SIL_DISPLAYMODE_RECORD
   if [ "${HIDE_ON_CMDTAB:-1}" != 0 ] && [ "${CMDTAB_DESKTOP_MODE:-0}" = 1 ]; then
     hide_env=(__CX_UNIX_SIL_HIDE_ON_DEACTIVATE=1 "__CX_UNIX_SIL_DISPLAYMODE_RECORD=$home/cache/displaymode-desktop")
@@ -387,15 +489,24 @@ start)
     hide_env=(__CX_UNIX_SIL_HIDE_ON_DEACTIVATE=1 -__CX_UNIX_SIL_DISPLAYMODE_RECORD)
     export SIL_HIDE_ON_DEACTIVATE=1
   else hide_env=(-__CX_UNIX_SIL_HIDE_ON_DEACTIVATE -__CX_UNIX_SIL_DISPLAYMODE_RECORD); fi
+  mt_occ_env=(-__CX_UNIX_SIL_DXMT_OCCLUSION_GUARD)
+  if [ -n "${SIL_DXMT_OCCLUSION_GUARD:-}" ]; then
+    export SIL_DXMT_OCCLUSION_GUARD
+    mt_occ_env=("__CX_UNIX_SIL_DXMT_OCCLUSION_GUARD=$SIL_DXMT_OCCLUSION_GUARD")
+  fi
+  mt_ml_mode="${WINE_MAC_MOUSELOOK:-2}"
+  export WINE_MAC_MOUSELOOK="$mt_ml_mode"
   ov='HKEY_CURRENT_USER\Software\Wine\AppDefaults'
   tray=("[$ov\\GdtDBTray.exe\\DllOverrides]" msvcr110=native,builtin)
   for n in 0 1 2 3 4 5 6 7 8 9; do tray+=("[$ov\\GdtDBTray.$n.tmp\\DllOverrides]" msvcr110=native,builtin); done
   reg_import "${tray[@]}" '[HKEY_CURRENT_USER\Environment]' \
              "TA_GAME_PATH=$root" "TA_TOOLS_PATH=$root" "TA_LOCAL_ASSET_CACHE=${root}share\\assetconvert\\" \
              CX_GRAPHICS_BACKEND=dxmt "DXMT_CONFIG=$dxmt" -__CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR \
+             -DXMT_SHADER_CACHE_PATH -DXMT_METALFX_SPATIAL_SWAPCHAIN \
+             "__CX_UNIX_WINE_MAC_MOUSELOOK=$mt_ml_mode" "${mt_occ_env[@]}" \
              "${hide_env[@]}" \
              "[$ov\\Radiant_modtools.exe\\DllOverrides]" msvcr110=native,builtin msvcp110=native,builtin \
-               windowscodecs=native,builtin dbghelp=native,builtin d3d11=native,builtin \
+               windowscodecs=native,builtin dbghelp=native,builtin "d3d11=$mt_radiant_d3d11" \
              "[$ov\\asseteditor_modtools.exe\\DllOverrides]" msvcr110=native,builtin msvcp110=native,builtin \
                windowscodecs=native,builtin d3d11=builtin \
              "[$ov\\cod2map64.exe\\DllOverrides]" msvcr110=native,builtin msvcp110=native,builtin \
@@ -429,7 +540,7 @@ start)
   # the engine's own loader
   [ -n "${GAME_MODE+x}" ] ||
     GAME_MODE=$(sed -n 's/^[[:space:]]*GAME_MODE[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' \
-                "$home/settings.conf" 2> /dev/null | head -n 1)
+                "$home/settings.conf" 2> /dev/null | tail -n 1)
   . "$kit/tools/game-bundle.sh"
   mt_wine=$wine gm_env=(-u WINELOADER -u X87_SIDECAR_PATH -u X87_SIDECAR_PROGRAMS)
   # The map test's hook is on (the player's choice, 2026-11-24: the map test
@@ -437,7 +548,7 @@ start)
   # MODTOOLS_GAME_MODE=0 in settings.conf: the game on Wine's own loader
   [ -n "${MODTOOLS_GAME_MODE+x}" ] ||
     MODTOOLS_GAME_MODE=$(sed -n 's/^[[:space:]]*MODTOOLS_GAME_MODE[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' \
-                         "$home/settings.conf" 2> /dev/null | head -n 1)
+                         "$home/settings.conf" 2> /dev/null | tail -n 1)
   if [ "${GAME_MODE:-1}" != 0 ] && gb=$(game_bundle "$wine"); then
     mt_wine=$gb
     gm_env=(-u X87_SIDECAR_PATH -u X87_SIDECAR_PROGRAMS WINELOADER="$gb")
@@ -452,7 +563,9 @@ start)
   # switch the display's mode: seconds of black screen at each Cmd-Tab
   mt_ini() {   # <key> <value>
     local f="$ws/players/config.ini" tmp
-    [ -f "$f" ] && tmp=$(mktemp "$f.XXXXXX") || return 0
+    mkdir -p "$ws/players" || return 0
+    [ -f "$f" ] || : > "$f"
+    tmp=$(mktemp "$f.XXXXXX") || return 0
     K="$1" V="$2" awk '
       BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] }
       !done && index($0, k " = \"") == 1 {
@@ -463,24 +576,58 @@ start)
       END { if (!done) printf "%s = \"%s\"\r\n", k, v }
     ' "$f" > "$tmp" && mv -f "$tmp" "$f" || rm -f "$tmp"
   }
-  [ -n "${BOIII_SCREEN+x}" ] ||
-    BOIII_SCREEN=$(sed -n 's/^[[:space:]]*BOIII_SCREEN[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' \
-                   "$home/settings.conf" 2> /dev/null | head -n 1)
-  if [ "${BOIII_SCREEN:-1}" != 0 ] && [ -n "${dw:-}" ] && [ -n "${dh:-}" ]; then
+  # Seed first-start Apple Silicon BO3 defaults into ws/players/config.ini
+  # when missing (matching Steam BO3 in steam-games.sh).
+  if [ "${BOIII_GRAPHICS:-1}" != 0 ] && [ ! -f "$home/bo3-modtools/.defaults-bo3" ] && [ -n "${dw:-}" ] && [ -n "${dh:-}" ]; then
+    mt_ram_gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 17179869184) / 1073741824 ))
+    mt_gpu_cores=$(ioreg -rd1 -c IOAccelerator 2>/dev/null | awk -F'= ' '/gpu-core-count/{print $2; exit}')
+    [[ ${mt_gpu_cores:-} =~ ^[0-9]+$ ]] || mt_gpu_cores=10
+    mt_vmem=0.95 mt_tex=0 mt_res=100
+    [ "$mt_ram_gb" -le 8 ] && { mt_vmem=0.75; mt_tex=1; }
+    if [ "${dw:-0}" -ge 3200 ]; then mt_res=70
+    elif [ "${dw:-0}" -ge 2000 ]; then mt_res=80
+    elif [ "$mt_gpu_cores" -le 10 ] && [ "${dw:-0}" -ge 1900 ]; then mt_res=85
+    fi
+    mt_ini AutoDetectHasRun 1
+    mt_ini RestrictGraphicsOptions 0
     mt_ini FullScreenMode 1
     mt_ini WindowSize "${dw}x$dh"
-    [ -n "${hz:-}" ] && { mt_ini RefreshRate "$hz"; mt_ini MaxFPS "$hz"; }
+    mt_ini RefreshRate "${hz:-60}"
+    mt_ini Vsync 0
+    mt_ini BackbufferCount 3
+    mt_ini MaxFrameLatency 2
+    mt_ini VideoMemory "$mt_vmem"
+    mt_ini ResolutionPercent "$mt_res"
+    mt_ini MeshQuality 0
+    mt_ini TextureQuality "$mt_tex"
+    mt_ini TextureFilter 2
+    mt_ini DisableDynamicLightShadows 0
+    mt_ini DisableDynamicSunShadows 0
+    mt_ini SpotShadowTextureSize 2048
+    mt_ini ShadowFiltering 1
+    mt_ini VolumetricLightingEnabled 0
+    mt_ini OITLayers 8
+    mt_ini SSAOTechnique "GTAO Medium Quality"
+    mt_ini AATechnique "Filmic SMAA T2x"
+    mt_ini SubsurfaceScattering 0
+    mt_ini MotionBlur Off
+    mkdir -p "$home/bo3-modtools" && : > "$home/bo3-modtools/.defaults-bo3"
+  fi
+  if { [ "${STEAM_BO3_STEAM_SCREEN:-}" = 1 ] || { [ "${STEAM_SCREEN:-1}" != 0 ] && [ "${BOIII_SCREEN:-1}" != 0 ]; }; } && [ -n "${dw:-}" ] && [ -n "${dh:-}" ]; then
+    mt_ini FullScreenMode 1
+    mt_ini WindowSize "${dw}x$dh"
+    [ -n "${hz:-}" ] && mt_ini RefreshRate "$hz"
+    [ -n "${hz:-}${MAXFPS:-}" ] && mt_ini MaxFPS "$mt_cap"
   fi
   # While a map test runs, as for the Steam Library's games (launch.sh): the
   # display held as for the Steam Library's games (launch.sh hold_1x_size: an
   # unscaled HiDPI desktop kept, a scaled one at 1x), and the focus helper
   # (payload/iw6/iw6-focus), which restores the game's window at once after
   # Cmd-Tab. Each map test gets its own; they end with it
-  [ -n "${KEEP_HIDPI+x}" ] ||
-    KEEP_HIDPI=$(sed -n 's/^[[:space:]]*KEEP_HIDPI[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' \
-                 "$home/settings.conf" 2> /dev/null | head -n 1)
   mt_watch() {
     local g keep
+    _mt_w_fp= _mt_w_waiter= _mt_w_dm=
+    trap '[ -n "${_mt_w_fp:-}" ] && kill "$_mt_w_fp" 2>/dev/null; [ -n "${_mt_w_waiter:-}" ] && kill "$_mt_w_waiter" 2>/dev/null; [ -n "${_mt_w_dm:-}" ] && kill "$_mt_w_dm" 2>/dev/null; true' EXIT TERM INT
     # (as launch.sh's hold_1x_size: a scaled desktop held at 1x; KEEP_HIDPI=2 keeps it)
     case "${KEEP_HIDPI:-1}" in 0) keep=0 ;; 2) keep=2 ;; *) keep=1 ;; esac
     while :; do
@@ -490,18 +637,22 @@ start)
         sleep 1; continue
       fi
       ( while pgrep -qf '\\BlackOps3\.exe'; do sleep 2; done ) > /dev/null 2>&1 &
-      local waiter=$!
+      _mt_w_waiter=$!
       if [ "${DISPLAY_MODE:-1}" != 0 ] && [ -n "${dw:-}" ] && [ -n "${dh:-}" ]; then
-        SIL_KEEP_UNSCALED=$keep "$kit/tools/displaymode" "$dw" "$dh" "$waiter" >> "$home/logs/displaymode.log" 2>&1 &
+        SIL_KEEP_UNSCALED=$keep "$kit/tools/displaymode" "$dw" "$dh" "$_mt_w_waiter" >> "$home/logs/displaymode.log" 2>&1 &
+        _mt_w_dm=$!
       fi
       if [ -x "$kit/payload/iw6/iw6-focus" ] && [ -f "$kit/payload/iw6/iw6-restore.exe" ]; then
+        local mt_hide=1
+        [ "${HIDE_ON_CMDTAB:-1}" = 0 ] && mt_hide=0
         SIL_FOCUS_FROM="io.github.siliconium:Steam.exe:modlauncher.exe" \
+        SIL_HIDE_ON_DEACTIVATE="$mt_hide" \
           "$kit/payload/iw6/iw6-focus" 0 "$wine" "$kit/payload/iw6/iw6-restore.exe" BlackOps3.exe >> "$log" 2>&1 &
-        local fp=$!
+        _mt_w_fp=$!
       fi
-      wait "$waiter"
-      [ -n "${fp:-}" ] && kill "$fp" 2> /dev/null
-      fp=
+      wait "$_mt_w_waiter"
+      [ -n "${_mt_w_fp:-}" ] && kill "$_mt_w_fp" 2> /dev/null
+      _mt_w_fp= _mt_w_waiter= _mt_w_dm=
     done
   }
   printf '%s\n' "--- $(date) Mod Tools: $ws ($root)${gb:+ [Game Mode loader]}" >> "$log"
@@ -518,12 +669,14 @@ start)
   pgrep -f "$tools_re" > /dev/null || die "the Mod Tools did not start (see logs/bo3-modtools.log)"
   # (mt_watch matches the game by its process name, "P:\\BlackOps3.exe": the helpers name it without a folder)
   mt_watch &
+  mt_watch_pid=$!
   # The launcher's own window as a game's (launch.sh focus_helper): in front
   # when it appears (if Siliconium or Steam still is) and restored at once
   # after Cmd-Tab; it ends with the launcher
   lfp=
   if [ -x "$kit/payload/iw6/iw6-focus" ] && [ -f "$kit/payload/iw6/iw6-restore.exe" ]; then
     SIL_FOCUS_FROM="io.github.siliconium:Steam.exe" \
+    SIL_HIDE_ON_DEACTIVATE=0 \
       "$kit/payload/iw6/iw6-focus" 0 "$wine" "$kit/payload/iw6/iw6-restore.exe" modlauncher.exe >> "$log" 2>&1 &
     lfp=$!
   fi

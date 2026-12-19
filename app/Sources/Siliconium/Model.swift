@@ -180,6 +180,7 @@ final class AppState: ObservableObject {
     @Published var progress: String?          // a running setup step
     @Published private(set) var runningColdWar = false
     @Published private(set) var runningBO6 = false
+    @Published private(set) var runningMW4 = false
     @Published var running: Game? {            // a game started from here
         didSet {
             if running == nil {
@@ -214,6 +215,8 @@ final class AppState: ObservableObject {
     @Published var inputHelpTitle: String?
     var didRequestBluetoothAccess = false
     var didRelaunchForBluetooth = false
+    var didContinueWithoutBluetoothAccess = false
+    var inputMonitoringTask: Task<Void, Never>?
     /// Direct launch via `siliconium://` URL or `--play` CLI arguments.
     let appLaunchDate = Date()
     var userSawMainWindow = false
@@ -251,11 +254,18 @@ final class AppState: ObservableObject {
         // A game left running from an earlier session of the app
         if Self.engineRunning {
             let bo6Active = Self.bo6Running
+            let mw4Active = !bo6Active && Self.mw4Running
+            let cwActive = !bo6Active && !mw4Active && Self.coldWarRunning
             runningBO6 = bo6Active
-            running = bo6Active ? .ownFiles : (loaded["LAST_GAME"].flatMap(Game.init(rawValue:)) ?? .bo1)
-            runningColdWar = !bo6Active && running == .t9mod
+            runningMW4 = mw4Active
+            running = (bo6Active || mw4Active) ? .ownFiles
+                : (cwActive ? (loaded["LAST_GAME"].flatMap(Game.init(rawValue:)) ?? .t9mod)
+                            : (loaded["LAST_GAME"].flatMap(Game.init(rawValue:)) ?? .bo1))
+            runningColdWar = cwActive || (!bo6Active && !mw4Active && running == .t9mod)
             if bo6Active {
                 beginDiscordActivity(forID: "bo6")
+            } else if mw4Active {
+                beginDiscordActivity(forID: "mw4")
             } else if runningColdWar {
                 beginDiscordActivity(forID: "coldwar")
             } else if let active = running, let name = DiscordPresence.gameName(forID: active.rawValue) {
@@ -1030,52 +1040,52 @@ final class AppState: ObservableObject {
         bo7DownloadInput = inPipe
         logStore.append("— Black Ops 7 Kronos Depot Downloader: \(packTitle)")
 
-        final class LineBuffer: @unchecked Sendable {
-            var pending = ""
-        }
-        let lineBuf = LineBuffer()
-
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
-            let data = h.availableData
-            if data.isEmpty { return }
-            let chunk = String(decoding: data, as: UTF8.self)
-            lineBuf.pending += chunk
-            var completed: [String] = []
-            while let nl = lineBuf.pending.firstIndex(of: "\n") {
-                let line = String(lineBuf.pending[..<nl]).trimmingCharacters(in: .whitespacesAndNewlines)
-                lineBuf.pending = String(lineBuf.pending[lineBuf.pending.index(after: nl)...])
-                if !line.isEmpty { completed.append(line) }
-            }
-            guard !completed.isEmpty else { return }
-            let batch = completed
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                for line in batch {
-                    if line.hasPrefix("BO7_EVENT|") {
-                        self.handleBO7Event(line)
-                    } else if line.hasPrefix("BO7_LOG|") {
-                        self.logStore.append(String(line.dropFirst(8)))
-                    } else if line.hasPrefix("==> ") {
-                        let msg = String(line.dropFirst(4))
-                        self.logStore.append(line)
-                        if var dl = self.bo7Download, dl.depotTotal == 0 {
-                            dl.currentFile = msg
-                            self.bo7Download = dl
-                        }
-                    } else if line.hasPrefix("ERROR: ") {
-                        let msg = String(line.dropFirst(7))
-                        self.logStore.append(line)
-                        self.bo7DownloadError = msg
-                    } else {
-                        self.logStore.append(line)
+        let lineBuf = LineStreamBuffer()
+        let deliverBO7Lines: @MainActor ([String]) -> Void = { [weak self] batch in
+            guard let self else { return }
+            for rawLine in batch {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty else { continue }
+                if line.hasPrefix("BO7_EVENT|") {
+                    self.handleBO7Event(line)
+                } else if line.hasPrefix("BO7_LOG|") {
+                    self.logStore.append(String(line.dropFirst(8)))
+                } else if line.hasPrefix("==> ") {
+                    let msg = String(line.dropFirst(4))
+                    self.logStore.append(line)
+                    if var dl = self.bo7Download, dl.depotTotal == 0 {
+                        dl.currentFile = msg
+                        self.bo7Download = dl
                     }
+                } else if line.hasPrefix("ERROR: ") {
+                    let msg = String(line.dropFirst(7))
+                    self.logStore.append(line)
+                    self.bo7DownloadError = msg
+                } else {
+                    self.logStore.append(line)
                 }
             }
         }
 
+        outPipe.fileHandleForReading.readabilityHandler = { h in
+            let data = h.availableData
+            if data.isEmpty {
+                h.readabilityHandler = nil
+                let trailing = lineBuf.finish()
+                guard !trailing.isEmpty else { return }
+                Task { @MainActor in deliverBO7Lines(trailing) }
+                return
+            }
+            let batch = lineBuf.append(data)
+            guard !batch.isEmpty else { return }
+            Task { @MainActor in deliverBO7Lines(batch) }
+        }
+
         p.terminationHandler = { [weak self] proc in
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            let tail = lineBuf.drainAndFinish(from: outPipe.fileHandleForReading)
             Task { @MainActor [weak self] in
-                outPipe.fileHandleForReading.readabilityHandler = nil
+                if !tail.isEmpty { deliverBO7Lines(tail) }
                 guard let self else { return }
                 let wasCancelled = (self.bo7DownloadProcess == nil)
                 self.bo7DownloadProcess = nil
@@ -1096,6 +1106,7 @@ final class AppState: ObservableObject {
         do {
             try p.run()
         } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
             bo7DownloadProcess = nil
             bo7DownloadInput = nil
             bo7Download = nil
@@ -1179,6 +1190,15 @@ final class AppState: ObservableObject {
         bo7Download = nil
         bo7DownloadError = nil
         refreshBO7Status()
+    }
+
+    func terminateActiveDownloadsOnQuit() {
+        let proc = bo7DownloadProcess
+        bo7DownloadProcess = nil
+        bo7DownloadInput = nil
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
     }
 
     func locateBO7Folder(onLinked: ((String) -> Void)? = nil) {
@@ -1329,6 +1349,8 @@ final class AppState: ObservableObject {
             return
         }
         running = .steam
+        settings["LAST_GAME"] = Game.steam.rawValue
+        settings.save()
         beginDiscordActivity(forID: "bo7")
         runScript("launch.sh", ["bo7", "kronos"], title: "Opening Black Ops 7…",
                   gameWindow: .init(executable: "cod25-cod.exe", isBO7Kronos: true,
@@ -1667,6 +1689,8 @@ final class AppState: ObservableObject {
         }
         let usesCBLauncher = title.id == "iw" && effectiveModId == "iw7mod"
         running = usesCBLauncher ? .iw7mod : .steam
+        settings["LAST_GAME"] = running?.rawValue
+        settings.save()
         beginDiscordActivity(forID: title.id, fallback: title.title)
         var env: [String: String] = [:]
         if modOverride != nil || title.id == "cod1" {
@@ -1709,6 +1733,8 @@ final class AppState: ObservableObject {
     func openBO3ModTools() {
         guard progress == nil, running == nil else { return }
         running = .steam
+        settings["LAST_GAME"] = Game.steam.rawValue
+        settings.save()
         beginDiscordActivity(forID: "bo3")
         runScript("bo3-modtools.sh", ["start"], title: "Opening Mod Tools…",
                   gameWindow: .init(executable: "modlauncher.exe")) { [weak self] in
@@ -1859,6 +1885,8 @@ final class AppState: ObservableObject {
     func openHMWLauncher(forceUpdate: Bool = false) {
         guard progress == nil, running == nil else { return }
         running = .horizonmw
+        settings["LAST_GAME"] = Game.horizonmw.rawValue
+        settings.save()
         if !forceUpdate { beginDiscordActivity(forID: "horizonmw") }
         let mode = forceUpdate ? "update" : "launcher"
         let title = forceUpdate ? "Updating HMW Launcher…" : "Opening HMW Launcher…"
@@ -1997,13 +2025,24 @@ final class AppState: ObservableObject {
     /// Open CB Launcher independently (or bring its existing window to the front).
     /// Safe to invoke before, during, or without launching Infinite Warfare.
     func openCBLauncher() {
-        guard !cbLauncherBusy else { return }
+        guard !cbLauncherBusy else {
+            if isDirectLaunchSession {
+                dismissDirectLaunchHUD()
+                finishDirectLaunchIfNeeded()
+            }
+            return
+        }
         cbLauncherBusy = true
-        cbLauncherStatusNote = cbLauncherRunning ? "Bringing CB Launcher to front…" : "Opening CB Launcher…"
+        let initialNote = cbLauncherRunning ? "Bringing CB Launcher to front…" : "Opening CB Launcher…"
+        cbLauncherStatusNote = initialNote
+        directLaunchHUDModel?.status = initialNote
         if case .error = cbLauncherUpdateState { cbLauncherUpdateState = .idle }
         Task.detached {
             let res = Self.runCBScript("launch.sh", ["iw7mod", "launcher"]) { msg in
-                Task { @MainActor in self.cbLauncherStatusNote = msg }
+                Task { @MainActor in
+                    self.cbLauncherStatusNote = msg
+                    self.directLaunchHUDModel?.status = msg
+                }
             }
             let statusRes = Self.runCBScript("tools/cblauncher.sh", ["status"])
             let kv = Self.parseKeyValues(statusRes.output)
@@ -2019,10 +2058,17 @@ final class AppState: ObservableObject {
                         self.cbLauncherUpdateState = .upToDate
                     }
                     if running { self.startCBLauncherWatcher() }
+                    if self.isDirectLaunchSession {
+                        self.dismissDirectLaunchHUD()
+                        self.finishDirectLaunchIfNeeded()
+                    }
                 } else {
                     let msg = Self.extractCBError(res.error, fallback: "Could not open CB Launcher.")
                     self.cbLauncherUpdateState = .error(msg)
                     self.cbLauncherStatusNote = msg
+                    if self.isDirectLaunchSession {
+                        self.failDirectLaunch(msg, goTo: .iw7mod)
+                    }
                 }
             }
         }
@@ -2178,6 +2224,8 @@ final class AppState: ObservableObject {
             return
         }
         running = .battlenet
+        settings["LAST_GAME"] = Game.battlenet.rawValue
+        settings.save()
         beginDiscordActivity(forID: title.id, fallback: title.title)
         var env: [String: String] = [:]
         let effectiveModId: String?
@@ -2460,7 +2508,7 @@ final class AppState: ObservableObject {
             failDirectLaunch("Black Ops 6 requires macOS 27 or later and Apple GPTK 4 with CrossArchitecture.", goTo: .ownFiles)
             return
         }
-        if title.id == "mw4", ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27 {
+        if title.id == "mw4", !snapshot.coldWarCrossArchKit {
             failDirectLaunch("Modern Warfare 4 requires macOS 27 or later and Apple GPTK 4 with CrossArchitecture.", goTo: .ownFiles)
             return
         }
@@ -2479,6 +2527,7 @@ final class AppState: ObservableObject {
         }
         runningColdWar = title.id == "coldwar"
         runningBO6 = title.id == "bo6"
+        runningMW4 = title.id == "mw4"
         running = runningColdWar && withT9 ? .t9mod : .ownFiles
         beginDiscordActivity(forID: title.id, fallback: title.title)
         settings["LAST_GAME"] = running?.rawValue
@@ -2523,6 +2572,7 @@ final class AppState: ObservableObject {
             runScript("launch.sh", ["own", "mw4-sp"], title: "Opening Call of Duty: Modern Warfare 4…", env: env,
                       gameWindow: .init(executable: "sp26-cod.exe", isMW4CrossArch: true,
                                         acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+                self?.runningMW4 = false
                 self?.running = nil
                 Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
                 self?.finishDirectLaunchIfNeeded()
@@ -2584,8 +2634,8 @@ final class AppState: ObservableObject {
         case .battlenet: engineInstalled && battlenet["battlenet"] == "installed"
         case .ownFiles:
             isReady(.t9mod)
-                || (snapshot.coldWarCrossArchKit && snapshot.ownFolders["bo6"] != nil)
-                || (engineInstalled && snapshot.ownFolders.keys.contains { $0 != "coldwar" && $0 != "bo6" })
+                || (snapshot.coldWarCrossArchKit && (snapshot.ownFolders["bo6"] != nil || snapshot.ownFolders["mw4"] != nil))
+                || (engineInstalled && snapshot.ownFolders.keys.contains { $0 != "coldwar" && $0 != "bo6" && $0 != "mw4" })
         }
     }
 
@@ -2785,6 +2835,7 @@ final class AppState: ObservableObject {
                       "all": "Removing the engine and Plutonium", "bo3": "Removing BO3 Mac Client"]
         runningColdWar = false
         runningBO6 = false
+        runningMW4 = false
         running = nil
         runScript("uninstall.sh", [what], title: titles[what] ?? "Removing") { [weak self] in
             guard let self else { return }
@@ -2951,6 +3002,7 @@ final class AppState: ObservableObject {
         } else if stoppingGame == .iw7mod {
             runScript("launch.sh", ["stop", "iw7mod"], title: nil)
         } else {
+            runningMW4 = false
             runScript("launch.sh", ["stop"], title: nil)
         }
         running = nil
@@ -2959,7 +3011,7 @@ final class AppState: ObservableObject {
     nonisolated static var engineRunning: Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-if", #"t4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|iw7-mod\.exe|iw7_ship\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|h2-mod\.exe|mw2cr\.exe|modernwarfare\.exe([[:space:]]|$)|metalsharp-apps/iw8-mod|kronoslauncher\.exe|cod25-cod\.exe|blackopscoldwar\.exe|t9modmanager\.exe|sp24-cod\.exe|sp26-cod\.exe|metalsharp-apps/kronos-bo7"#]
+        p.arguments = ["-if", #"codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp(_s)?\.exe|cod2mp_s\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|cod4x18_dedrun\.exe|codwaw\.exe|codwawmp\.exe|t4mp\.exe|t4sp\.exe|iw4sp\.exe|iw4mp\.exe|iw4x(-launcher)?\.exe|blackops\.exe|blackopsmp\.exe|t5mp\.exe|t5sp\.exe|iw5sp\.exe|iw5mp\.exe|t6sp\.exe|t6sp-mod\.exe|t6mp\.exe|t6zm\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|modlauncher\.exe|iw7_ship\.exe|iw7-mod\.exe|cb-launcher\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|blackops4\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|h2-mod\.exe|modernwarfare\.exe([[:space:]]|$)|metalsharp-apps/iw8-mod|blackopscoldwar\.exe|t9modmanager\.exe|sp24-cod\.exe|kronoslauncher\.exe|cod25-cod\.exe|metalsharp-apps/kronos-bo7|sp26-cod\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe"#]
         p.standardOutput = FileHandle.nullDevice
         guard ProcessOutput.runAndWait(p) else { return false }
         return p.terminationStatus == 0
@@ -2974,12 +3026,31 @@ final class AppState: ObservableObject {
         return p.terminationStatus == 0
     }
 
+    nonisolated static var mw4Running: Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-if", #"sp26-cod\.exe"#]
+        p.standardOutput = FileHandle.nullDevice
+        guard ProcessOutput.runAndWait(p) else { return false }
+        return p.terminationStatus == 0
+    }
+
+    nonisolated static var coldWarRunning: Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-if", #"blackopscoldwar\.exe|t9modmanager\.exe"#]
+        p.standardOutput = FileHandle.nullDevice
+        guard ProcessOutput.runAndWait(p) else { return false }
+        return p.terminationStatus == 0
+    }
+
     private func watchUntilStopped() {
         Task.detached {
             while Self.engineRunning { try? await Task.sleep(for: .seconds(2)) }
             await MainActor.run {
                 self.runningColdWar = false
                 self.runningBO6 = false
+                self.runningMW4 = false
                 self.running = nil
                 if self.directLaunchAutoClose {
                     self.finishDirectLaunchIfNeeded()
@@ -3287,14 +3358,17 @@ final class AppState: ObservableObject {
         refreshBO3()
         refreshZD()
         Task.detached {
-            let x87 = Self.latestX87()
+            let x87 = await Self.latestX87()
             await MainActor.run { self.x87Latest = x87 }
         }
     }
 
-    nonisolated static func latestX87() -> String? {
-        guard let url = URL(string: "https://api.github.com/repos/athei/x87sidecar/releases/latest"),
-              let data = try? Data(contentsOf: url),
+    nonisolated static func latestX87() async -> String? {
+        guard let url = URL(string: "https://api.github.com/repos/athei/x87sidecar/releases/latest") else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await URLSession.shared.data(for: req),
+              (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return json["tag_name"] as? String
     }
@@ -3925,8 +3999,7 @@ final class AppState: ObservableObject {
                 failDirectLaunch("Black Ops 6 requires macOS 27 or later and Apple GPTK 4 with CrossArchitecture.", goTo: .ownFiles)
                 return
             }
-            if title.id == "mw4" && (ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27
-                || !(snapshot.coldWarCrossArchKit || (bo7Status.gptk4Installed && bo7Status.crossArchInstalled))) {
+            if title.id == "mw4" && !snapshot.coldWarCrossArchKit {
                 failDirectLaunch("Modern Warfare 4 requires macOS 27 or later and Apple GPTK 4 with CrossArchitecture.", goTo: .ownFiles)
                 return
             }
@@ -4065,6 +4138,100 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Thread-safe byte-level line framer for child-process pipes. Keeps partial
+    /// multi-byte UTF-8 sequences intact across chunk boundaries and drains
+    /// kernel-buffered bytes non-blockingly on termination so trailing errors are
+    /// never lost and lingering grandchild FDs never hang terminationHandler.
+    private final class LineStreamBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pending = Data()
+        private var finished = false
+
+        func append(_ chunk: Data) -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished, !chunk.isEmpty else { return [] }
+            pending.append(chunk)
+            return extractLinesLocked()
+        }
+
+        func finish() -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished else { return [] }
+            finished = true
+            return flushRemainingLocked()
+        }
+
+        func drainAndFinish(from handle: FileHandle) -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished else { return [] }
+            let fd = handle.fileDescriptor
+            if fd >= 0 {
+                let origFlags = fcntl(fd, F_GETFL)
+                if origFlags >= 0 && (origFlags & O_NONBLOCK) == 0 {
+                    _ = fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
+                }
+                var buf = [UInt8](repeating: 0, count: 16384)
+                var total = 0
+                while total < 512 * 1024 {
+                    let n = Darwin.read(fd, &buf, buf.count)
+                    if n > 0 {
+                        pending.append(buf, count: n)
+                        total += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        break
+                    }
+                }
+                if origFlags >= 0 && (origFlags & O_NONBLOCK) == 0 {
+                    _ = fcntl(fd, F_SETFL, origFlags)
+                }
+            }
+            finished = true
+            var lines = extractLinesLocked()
+            lines.append(contentsOf: flushRemainingLocked())
+            return lines
+        }
+
+        private func extractLinesLocked() -> [String] {
+            var lines: [String] = []
+            var start = pending.startIndex
+            while let nl = pending[start...].firstIndex(of: 0x0A) {
+                var end = nl
+                if end > start && pending[pending.index(before: end)] == 0x0D {
+                    end = pending.index(before: end)
+                }
+                if end > start {
+                    lines.append(String(decoding: pending[start..<end], as: UTF8.self))
+                }
+                start = pending.index(after: nl)
+            }
+            if start > pending.startIndex {
+                pending = start < pending.endIndex ? Data(pending[start...]) : Data()
+            }
+            return lines
+        }
+
+        private func flushRemainingLocked() -> [String] {
+            guard !pending.isEmpty else { return [] }
+            var end = pending.endIndex
+            while end > pending.startIndex {
+                let prev = pending.index(before: end)
+                if pending[prev] == 0x0D || pending[prev] == 0x0A {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            let remaining = end > pending.startIndex ? [String(decoding: pending[pending.startIndex..<end], as: UTF8.self)] : []
+            pending.removeAll(keepingCapacity: false)
+            return remaining
+        }
+    }
+
     /// Run a kit script, streaming its output to LogStore (no main-window
     /// redraws per log line); "==> " lines update progress, "ERROR: " lines alert.
     func runScript(_ script: String, _ args: [String], title: String?, env: [String: String] = [:],
@@ -4072,54 +4239,67 @@ final class AppState: ObservableObject {
                    gameWindow: GameWindowTarget? = nil,
                    trackSteamKey: String? = nil,
                    done: (() -> Void)? = nil) {
+        let launchesGame = gameWindow != nil || script == "launch.sh"
+        // Synchronously confirm Input Monitoring before spawning a game when a
+        // Bluetooth controller is connected so the game never launches into a
+        // dead controller state (including Direct Launch / .app shortcuts).
+        if gameWindow != nil || (script == "launch.sh" && args.last == "online") {
+            if !confirmBluetoothAccessBeforeLaunch() {
+                runningColdWar = false
+                runningBO6 = false
+                runningMW4 = false
+                running = nil
+                progress = nil
+                dismissDirectLaunchHUD()
+                isDirectLaunchSession = false
+                directLaunchAutoClose = false
+                if didRequestBluetoothAccess || !userSawMainWindow { showMainWindow() }
+                return
+            }
+        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
         p.arguments = [Paths.kit.appendingPathComponent(script).path] + args
         p.environment = Paths.processEnvironment(merging: env)
-        let launchesGame = gameWindow != nil || script == "launch.sh"
-        // Shortcuts skip the main-window prompt. Also cover controllers
-        // connected between the last idle check and clicking Play.
-        if gameWindow != nil || (script == "launch.sh" && args.last == "online") {
-            if !BluetoothControllerAccess.isGranted && !BluetoothControllerAccess.connected().isEmpty {
-                if !didOfferBluetoothAccess { checkBluetoothController() }
-                logStore.append("Input Monitoring is off. For Bluetooth gamepads, allow Siliconium in Privacy & Security and restart the game.")
-            }
-        }
         p.qualityOfService = launchesGame ? .userInteractive : .userInitiated
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
         if let title { progress = title; logStore.append("— \(title)") }
-        pipe.fileHandleForReading.readabilityHandler = { [weak self, weak p] h in
-            let data = h.availableData
-            if data.isEmpty {
-                h.readabilityHandler = nil
-                return
-            }
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            let batch = text.split(separator: "\n").map(String.init)
-            guard !batch.isEmpty else { return }
+        let lineBuf = LineStreamBuffer()
+        let deliverLines: @MainActor ([String], Bool) -> Void = { [weak self, weak p] batch, isFinalDrain in
+            guard let self, !batch.isEmpty else { return }
             var lastStep: String? = nil
             var lastErr: String? = nil
             for l in batch {
                 if l.hasPrefix("==> ") { lastStep = String(l.dropFirst(4)) }
                 if l.hasPrefix("ERROR: ") { lastErr = String(l.dropFirst(7)) }
             }
-            Task { @MainActor in
-                guard let self else { return }
-                self.logStore.append(contentsOf: batch)
-                // A delayed line from a finished command must not restart the
-                // spinner or update the next command's panel.
-                // MW4 can open its window before Wine emits a Metal log line.
-                // Once the window watcher dismisses the HUD, leave it closed.
-                if let step = lastStep, title != nil, p?.isRunning == true,
-                   (gameWindow?.isMW4CrossArch != true && gameWindow?.isBO6CrossArch != true) || self.progress != nil {
-                    if self.progress != step { self.progress = step }
-                    if self.setupNoteModel?.step != step { self.setupNoteModel?.step = step }
-                    if self.directLaunchHUDModel?.status != step { self.directLaunchHUDModel?.status = step }
-                }
-                if let err = lastErr { self.error = err }
+            self.logStore.append(contentsOf: batch)
+            // A delayed line from a finished command must not restart the
+            // spinner or update the next command's panel.
+            // MW4 can open its window before Wine emits a Metal log line.
+            // Once the window watcher dismisses the HUD, leave it closed.
+            if !isFinalDrain, let step = lastStep, title != nil, p?.isRunning == true,
+               (gameWindow?.isMW4CrossArch != true && gameWindow?.isBO6CrossArch != true) || self.progress != nil {
+                if self.progress != step { self.progress = step }
+                if self.setupNoteModel?.step != step { self.setupNoteModel?.step = step }
+                if self.directLaunchHUDModel?.status != step { self.directLaunchHUDModel?.status = step }
             }
+            if let err = lastErr { self.error = err }
+        }
+        pipe.fileHandleForReading.readabilityHandler = { h in
+            let data = h.availableData
+            if data.isEmpty {
+                h.readabilityHandler = nil
+                let trailing = lineBuf.finish()
+                guard !trailing.isEmpty else { return }
+                Task { @MainActor in deliverLines(trailing, false) }
+                return
+            }
+            let batch = lineBuf.append(data)
+            guard !batch.isEmpty else { return }
+            Task { @MainActor in deliverLines(batch, false) }
         }
         let activity = launchesGame
             ? ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical],
@@ -4127,8 +4307,10 @@ final class AppState: ObservableObject {
             : nil
         p.terminationHandler = { [weak self] process in
             if let activity { ProcessInfo.processInfo.endActivity(activity) }
+            pipe.fileHandleForReading.readabilityHandler = nil
+            let tail = lineBuf.drainAndFinish(from: pipe.fileHandleForReading)
             Task { @MainActor in
-                pipe.fileHandleForReading.readabilityHandler = nil
+                if !tail.isEmpty { deliverLines(tail, true) }
                 let waitingForExternalGame = gameWindow?.startsOutsideScript == true && process.terminationStatus == 0
                 if gameWindow != nil && !waitingForExternalGame, self?.task === process {
                     self?.gameWindowTask?.cancel()
@@ -4175,6 +4357,7 @@ final class AppState: ObservableObject {
             if gameWindow != nil {
                 runningColdWar = false
                 runningBO6 = false
+                runningMW4 = false
                 running = nil
             }
             self.error = "Cannot run \(script): \(error.localizedDescription)"

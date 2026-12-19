@@ -1134,4 +1134,293 @@ for arch in arm64 x86_64; do
 done
 pass "allowlist & per-title/master opt-out matrix (arm64 + x86_64 Rosetta)"
 
+# 7. CoreAudio eCapture Direct Scanout Guard (MW4 default suppress, BO7 voice ON by default)
+# 7a. Verify real binary _unix_get_endpoint_ids signatures (Wine 12 arm64 slot 4 +0x3c, Wine 11 x86_64 slot 3 +0x27)
+HOST_CA_ARM="$HOME/Library/Application Support/Siliconium/cache/bo7-crossarch-engine/lib/wine/aarch64-unix/winecoreaudio.so"
+REPO_CA_X64="$kit/payload/bo7/native-wine/x86_64-unix/winecoreaudio.so"
+HOST_CA_ARM="$HOST_CA_ARM" REPO_CA_X64="$REPO_CA_X64" python3 - <<'PY'
+import os, struct, subprocess
+
+def check_ca(path, arch, slot_idx, off, checker):
+    if not os.path.isfile(path):
+        return False
+    nm = subprocess.check_output(['nm', '-arch', arch, path], text=True)
+    tbl_va = None
+    for l in nm.splitlines():
+        parts = l.split()
+        if len(parts) == 3 and parts[2] == '___wine_unix_call_funcs':
+            tbl_va = int(parts[0], 16)
+            break
+    assert tbl_va is not None, f"{path}: missing ___wine_unix_call_funcs"
+    data = open(path, 'rb').read()
+    _, _, _, _, ncmds, _, _, _ = struct.unpack('<IIIIIIII', data[:32])
+    pos = 32
+    segs = []
+    for _ in range(ncmds):
+        cmd, csz = struct.unpack('<II', data[pos:pos+8])
+        if cmd == 0x19:
+            sn = data[pos+8:pos+24].rstrip(b'\0')
+            vm, vs, fo, fs = struct.unpack('<QQQQ', data[pos+24:pos+56])
+            segs.append((vm, vs, fo, fs, sn))
+        pos += csz
+    def va_to_foff(va):
+        for vm, vs, fo, fs, _ in segs:
+            if vm <= va < vm + fs:
+                return fo + (va - vm)
+        raise AssertionError(f"VA 0x{va:x} not mapped in {path}")
+    slot_foff = va_to_foff(tbl_va + slot_idx * 8)
+    raw_ptr = struct.unpack('<Q', data[slot_foff:slot_foff+8])[0]
+    fn_va = raw_ptr & 0xFFFFFFFFFFFF
+    # Chained fixups may store target offset in low 36 bits; fall back to symbol lookup if non-mapped
+    try:
+        fn_foff = va_to_foff(fn_va)
+    except AssertionError:
+        fn_va = None
+        for l in nm.splitlines():
+            parts = l.split()
+            if len(parts) == 3 and parts[2] == '_unix_get_endpoint_ids':
+                fn_va = int(parts[0], 16)
+                break
+        assert fn_va is not None, f"{path}: missing _unix_get_endpoint_ids"
+        fn_foff = va_to_foff(fn_va)
+    checker(data[fn_foff + off : fn_foff + off + 16], path)
+    return True
+
+def check_arm(b, path):
+    s0, s1, s2 = struct.unpack('<3I', b[:12])
+    assert s0 == 0xb9400008 and (s1 & 0xFF00001F) == 0x34000008 and s2 == 0x7100051f, (
+        f"{path}: arm64 +0x3c mismatch: {s0:#x} {s1:#x} {s2:#x}"
+    )
+
+def check_x64(b, path):
+    want = bytes([0x8b, 0x07, 0x85, 0xc0, 0x74, 0x15, 0xb9, 0x57, 0x00, 0x07, 0x80, 0x83, 0xf8, 0x01])
+    assert b[:14] == want, f"{path}: x86_64 +0x27 mismatch: {b[:14].hex()}"
+
+checked = 0
+if check_ca(os.environ["HOST_CA_ARM"], "arm64", 4, 0x3c, check_arm):
+    checked += 1
+if check_ca(os.environ["REPO_CA_X64"], "x86_64", 3, 0x27, check_x64):
+    checked += 1
+assert checked > 0, "no winecoreaudio.so binary available to check"
+PY
+pass "real winecoreaudio.so _unix_get_endpoint_ids signatures verified"
+
+# 7b. Synthetic winecoreaudio.so runtime tests for BOTH arm64 (slot 4) and x86_64 (slot 3)
+mkdir -p "$tmp/ca_arm_ok" "$tmp/ca_arm_bad" "$tmp/ca_x64_ok" "$tmp/ca_x64_bad"
+cat > "$tmp/fake_ca_arm.S" <<'EOF'
+.text
+.p2align 4
+.globl _fake_arm_get_ep
+_fake_arm_get_ep:
+    .rept 15
+        nop
+    .endr
+    // Exact Wine 12 arm64 +0x3c signature: ldr w8, [x0]; cbz w8, ...; cmp w8, #1
+    ldr w8, [x0]
+    cbz w8, .Lca_arm_render
+    cmp w8, #1
+    b.ne .Lca_arm_err
+    mov w9, #2
+    str w9, [x0, #0x18]
+    str wzr, [x0, #0x14]
+    mov w0, #0
+    ret
+.Lca_arm_render:
+    mov w9, #3
+    str w9, [x0, #0x18]
+    str wzr, [x0, #0x14]
+    mov w0, #0
+    ret
+.Lca_arm_err:
+    mov w9, #1
+    str w9, [x0, #0x14]
+    mov w0, #0
+    ret
+
+.section __DATA_CONST,__const
+.p2align 3
+.globl ___wine_unix_call_funcs
+___wine_unix_call_funcs:
+    .quad 0, 0, 0, 0, _fake_arm_get_ep, 0
+EOF
+clang -arch arm64 -dynamiclib -mmacosx-version-min=15.0 -install_name "@rpath/winecoreaudio.so" \
+  -o "$tmp/ca_arm_ok/winecoreaudio.so" "$tmp/fake_ca_arm.S"
+codesign -fs - "$tmp/ca_arm_ok/winecoreaudio.so" >/dev/null 2>&1
+
+cat > "$tmp/fake_ca_arm_bad.S" <<'EOF'
+.text
+.p2align 4
+.globl _fake_arm_get_ep_bad
+_fake_arm_get_ep_bad:
+    .rept 18
+        nop
+    .endr
+    mov w9, #2
+    str w9, [x0, #0x18]
+    str wzr, [x0, #0x14]
+    mov w0, #0
+    ret
+.section __DATA_CONST,__const
+.p2align 3
+.globl ___wine_unix_call_funcs
+___wine_unix_call_funcs:
+    .quad 0, 0, 0, 0, _fake_arm_get_ep_bad, 0
+EOF
+clang -arch arm64 -dynamiclib -mmacosx-version-min=15.0 -install_name "@rpath/winecoreaudio.so" \
+  -o "$tmp/ca_arm_bad/winecoreaudio.so" "$tmp/fake_ca_arm_bad.S"
+codesign -fs - "$tmp/ca_arm_bad/winecoreaudio.so" >/dev/null 2>&1
+
+cat > "$tmp/fake_ca_x64.S" <<'EOF'
+.text
+.p2align 4
+.globl _fake_x64_get_ep
+_fake_x64_get_ep:
+    .rept 0x27
+        nop
+    .endr
+.Lsig:
+    .byte 0x8b, 0x07
+    .byte 0x85, 0xc0
+    .byte 0x74, 0x15
+    .byte 0xb9, 0x57, 0x00, 0x07, 0x80
+    .byte 0x83, 0xf8, 0x01
+    jne .Lca_x64_err
+    jmp .Lca_x64_cap
+    .space (.Lsig + 0x1b) - ., 0x90
+.Lca_x64_render:
+    movl $3, 0x18(%rdi)
+    movl $0, 0x14(%rdi)
+    xorl %eax, %eax
+    retq
+.Lca_x64_cap:
+    movl $2, 0x18(%rdi)
+    movl $0, 0x14(%rdi)
+    xorl %eax, %eax
+    retq
+.Lca_x64_err:
+    movl %ecx, 0x14(%rdi)
+    xorl %eax, %eax
+    retq
+
+.section __DATA_CONST,__const
+.p2align 3
+.globl ___wine_unix_call_funcs
+___wine_unix_call_funcs:
+    .quad 0, 0, 0, _fake_x64_get_ep, 0, 0
+EOF
+clang -arch x86_64 -dynamiclib -mmacosx-version-min=15.0 -install_name "@rpath/winecoreaudio.so" \
+  -o "$tmp/ca_x64_ok/winecoreaudio.so" "$tmp/fake_ca_x64.S"
+codesign -fs - "$tmp/ca_x64_ok/winecoreaudio.so" >/dev/null 2>&1
+
+cat > "$tmp/fake_ca_x64_bad.S" <<'EOF'
+.text
+.p2align 4
+.globl _fake_x64_get_ep_bad
+_fake_x64_get_ep_bad:
+    .rept 0x40
+        nop
+    .endr
+    movl $2, 0x18(%rdi)
+    movl $0, 0x14(%rdi)
+    xorl %eax, %eax
+    retq
+.section __DATA_CONST,__const
+.p2align 3
+.globl ___wine_unix_call_funcs
+___wine_unix_call_funcs:
+    .quad 0, 0, 0, _fake_x64_get_ep_bad, 0, 0
+EOF
+clang -arch x86_64 -dynamiclib -mmacosx-version-min=15.0 -install_name "@rpath/winecoreaudio.so" \
+  -o "$tmp/ca_x64_bad/winecoreaudio.so" "$tmp/fake_ca_x64_bad.S"
+codesign -fs - "$tmp/ca_x64_bad/winecoreaudio.so" >/dev/null 2>&1
+
+cat > "$tmp/probe_ca.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef unsigned int (*unix_fn)(void *);
+typedef struct {
+    uint32_t flow;
+    uint32_t pad;
+    void    *endpoints;
+    uint32_t size;
+    uint32_t result;
+    uint32_t num;
+    uint32_t default_idx;
+} Params;
+
+int main(void) {
+    const char *so = getenv("FAKE_CA");
+    if (!so) return 10;
+    void *h = dlopen(so, RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 11; }
+    unix_fn *tbl = (unix_fn *)dlsym(h, "__wine_unix_call_funcs");
+    if (!tbl) return 12;
+#if defined(__aarch64__)
+    unix_fn fn = tbl[4];
+#else
+    unix_fn fn = tbl[3];
+#endif
+    if (!fn) return 13;
+    Params cap = { .flow = 1, .result = 0xdeadbeefU, .num = 99, .default_idx = 7 };
+    Params ren = { .flow = 0, .result = 0xdeadbeefU, .num = 99, .default_idx = 7 };
+    unsigned int rc_c = fn(&cap);
+    unsigned int rc_r = fn(&ren);
+    printf("CA_RESULT cap_rc=%u cap_hr=0x%x cap_num=%u cap_def=%u ren_rc=%u ren_hr=0x%x ren_num=%u\n",
+           rc_c, cap.result, cap.num, cap.default_idx, rc_r, ren.result, ren.num);
+    return 0;
+}
+EOF
+clang -arch arm64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0 -o "$tmp/probe_ca_arm" "$tmp/probe_ca.c"
+codesign -fs - "$tmp/probe_ca_arm" >/dev/null 2>&1
+clang -arch x86_64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0 -o "$tmp/probe_ca_x64" "$tmp/probe_ca.c"
+codesign -fs - "$tmp/probe_ca_x64" >/dev/null 2>&1
+
+run_ca_check() {
+  local arch="$1" so="$2" exe="$3" want_cap="$4" want_ren="$5"
+  shift 5
+  local probe dylib
+  if [ "$arch" = "arm64" ]; then
+    probe="$tmp/probe_ca_arm"; dylib="$dylib_arm"
+  else
+    probe="$tmp/probe_ca_x64"; dylib="$dylib_x64"
+  fi
+  local res
+  res=$(
+    for kv in "$@"; do
+      export "${kv%%=*}=${kv#*=}"
+    done
+    FAKE_CA="$so" DYLD_INSERT_LIBRARIES="$dylib" "$probe" "$exe" 2>&1
+  ) || fail "ca_check failed ($arch $exe $*): $res"
+  echo "$res" | grep -q "CA_RESULT cap_rc=0 cap_hr=0x0 cap_num=$want_cap .* ren_rc=0 ren_hr=0x0 ren_num=$want_ren" \
+    || fail "expected cap=$want_cap ren=$want_ren for $arch $exe ($*), got: $res"
+}
+
+for arch in arm64 x86_64; do
+  if [ "$arch" = "arm64" ]; then
+    ca_ok="$tmp/ca_arm_ok/winecoreaudio.so"; ca_bad="$tmp/ca_arm_bad/winecoreaudio.so"
+  else
+    ca_ok="$tmp/ca_x64_ok/winecoreaudio.so"; ca_bad="$tmp/ca_x64_bad/winecoreaudio.so"
+  fi
+  # MW4 (sp26-cod.exe): SP-only, suppressed by default; MW4_MIC_CAPTURE=1 restores mic; SIL_REFLEX_SLEEP=0 still guards mic
+  run_ca_check "$arch" "$ca_ok" 'C:\mw4\sp26-cod.exe' 0 3
+  run_ca_check "$arch" "$ca_ok" 'C:\mw4\sp26-cod.exe' 2 3 MW4_MIC_CAPTURE=1
+  run_ca_check "$arch" "$ca_ok" 'C:\mw4\sp26-cod.exe' 0 3 SIL_REFLEX_SLEEP=0
+  # BO7 (cod25-cod.exe): MP voice ON by default; opt-in BO7_MIC_CAPTURE=0 suppresses eCapture
+  run_ca_check "$arch" "$ca_ok" 'C:\bo7\cod25-cod.exe' 2 3
+  run_ca_check "$arch" "$ca_ok" 'C:\bo7\cod25-cod.exe' 0 3 BO7_MIC_CAPTURE=0
+  run_ca_check "$arch" "$ca_ok" 'C:\bo7\cod25-cod.exe' 0 3 BO7_MIC_CAPTURE=0 BO7_REFLEX_SLEEP=0
+  # Other titles & helpers untouched by dx12-reflex-sleep mic guard
+  run_ca_check "$arch" "$ca_ok" 'C:\bo6\sp24-cod.exe' 2 3
+  run_ca_check "$arch" "$ca_ok" 'C:\cw\BlackOpsColdWar.exe' 2 3
+  run_ca_check "$arch" "$ca_ok" 'C:\mw19\ModernWarfare.exe' 2 3
+  run_ca_check "$arch" "$ca_ok" 'C:\mw4\codCrashHandler.exe' 2 3
+  # Mismatched winecoreaudio.so signature fails closed
+  run_ca_check "$arch" "$ca_bad" 'C:\mw4\sp26-cod.exe' 2 2
+  run_ca_check "$arch" "$ca_bad" 'C:\bo7\cod25-cod.exe' 2 2 BO7_MIC_CAPTURE=0
+done
+pass "CoreAudio eCapture guard (MW4 default suppress + MW4_MIC_CAPTURE=1, BO7 default voice ON + BO7_MIC_CAPTURE=0, fail-closed signature check on arm64 + x86_64)"
+
 echo "ALL DX12 REFLEX SLEEP TESTS PASSED"

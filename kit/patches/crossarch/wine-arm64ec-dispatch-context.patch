@@ -1,0 +1,17 @@
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1390,6 +1390,14 @@
+          "mov x1, sp\n\t"               /* context */
+          "add x2, sp, #0x670\n\t"       /* arm_ctx (context + 1) */
+          "bl \"#prepare_exception_arm64ec\"\n\t"
++         /* From here on the translated exception context at sp is valid.
++          * The native context above it may point into the emulator. */
++         "b dispatch_ec_exception\n\t"
++         ".seh_endproc\n\t"
++         ".seh_proc dispatch_ec_exception\n"
++         "dispatch_ec_exception:\n\t"
++         ".seh_ec_context\n\t"
++         ".seh_endprologue\n\t"
+          "cbz x0, 1f\n\t"
+          /* bypass exit thunk to avoid messing up the stack */
+          "adrp x16, __os_arm64x_dispatch_call_no_redirect\n\t"

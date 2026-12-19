@@ -36,6 +36,8 @@ class UserDefaults {
 }
 struct Window { var attachedSheet: Bool? }
 struct Target { var stayOpen: Bool? }
+let kIOHIDAccessTypeGranted = 0
+let kIOHIDAccessTypeDenied = 1
 let kIOHIDAccessTypeUnknown = 2
 enum BluetoothControllerAccess {
     static var status = kIOHIDAccessTypeUnknown
@@ -73,11 +75,27 @@ precondition(first.inputHelpTitle?.contains("mouse") == true)
 BluetoothControllerAccess.pads = ["Wireless controller"]
 first.refreshInputHelp()
 precondition(first.inputHelpTitle?.contains("Bluetooth") == true)
-for decided in [0, 1] {
-    BluetoothControllerAccess.status = decided
-    first.refreshInputHelp()
-    precondition(first.inputHelpTitle == nil)
-}
+BluetoothControllerAccess.status = kIOHIDAccessTypeGranted
+first.refreshInputHelp()
+precondition(first.inputHelpTitle == nil)
+BluetoothControllerAccess.status = kIOHIDAccessTypeDenied
+BluetoothControllerAccess.pads = []
+first.refreshInputHelp()
+precondition(first.inputHelpTitle == nil)
+BluetoothControllerAccess.pads = ["Wireless controller"]
+first.refreshInputHelp()
+precondition(first.inputHelpTitle?.contains("Bluetooth") == true)
+defaults.set(first.appVersion, forKey: "siliconiumBluetoothDeniedDismissedVersion")
+first.refreshInputHelp()
+precondition(first.inputHelpTitle == nil)
+first.appVersion = "1.6.0"
+first.refreshInputHelp()
+precondition(first.inputHelpTitle?.contains("Bluetooth") == true)
+first.appVersion = "1.5.5"
+defaults.values.removeValue(forKey: "siliconiumBluetoothDeniedDismissedVersion")
+BluetoothControllerAccess.status = kIOHIDAccessTypeGranted
+first.refreshInputHelp()
+precondition(first.inputHelpTitle == nil)
 first.showStartupSheet()
 precondition(!first.showWelcome)
 let next = Session()

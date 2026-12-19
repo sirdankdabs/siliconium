@@ -500,23 +500,32 @@ steam_mod_args() {   # <game folder>
       # It reads its own settings file (players/profiles/<p>/iw3sp_mod_config.cfg,
       # a copy of config.cfg the first time): the display's rate and Apple-tuned
       # settings every start, as steam_config writes in config.cfg
-      local p f iw3_pairs=()
-      p=$(tr -d '\r\n' 2>/dev/null < "$1/players/profiles/active.txt")
-      f="$1/players/profiles/$p/iw3sp_mod_config.cfg"
+      local iw3_players p f iw3_pairs=()
+      iw3_players=$(steam_subdir "$1" players)
+      p=$(tr -d '\r\n' 2>/dev/null < "$iw3_players/profiles/active.txt")
+      f="$iw3_players/profiles/$p/iw3sp_mod_config.cfg"
       if [ -n "$p" ] && [ -f "$f" ]; then
         [ "${STEAM_SCREEN:-1}" != 0 ] && iw3_pairs+=(r_fullscreen=1)
         [ "${STEAM_SCREEN:-1}" != 0 ] && [ -n "${dw:-}" ] && [ -n "${dh:-}" ] && iw3_pairs+=("r_mode=${dw}x${dh}")
         if [ -n "${hz:-}" ]; then
           iw3_pairs+=("r_displayRefresh=$hz Hz")
-          if [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ]; then
-            iw3_pairs+=(com_maxfps=0 r_vsync=0)
+          if [ "${MAXFPS:-}" = 0 ]; then
+            iw3_pairs+=(com_maxfps=0)
+          elif [ "${maxfps:-0}" != 0 ] && { [ "${mtld3d_active:-0}" = 1 ] || [ "${s_api:-}" = d3d9 ]; }; then
+            iw3_pairs+=(com_maxfps=0)
+            [ "${mtld3d_active:-0}" = 1 ] && iw3_pairs+=(r_vsync=0)
           else
-            iw3_pairs+=("com_maxfps=$(steam_maxfps "$hz")")
+            iw3_pairs+=("com_maxfps=$(steam_maxfps "${maxfps:-$hz}")")
           fi
         fi
+        if [ "${SKIP_INTRO:-1}" != 0 ]; then iw3_pairs+=(com_introPlayed=1); else iw3_pairs+=(com_introPlayed=0); fi
         if [ "${mtld3d_active:-0}" = 1 ]; then
           iw3_pairs+=(r_multiGpu=1 in_gpuSync=0 r_gpuSync=off)
-          [ "${IW_PRELOAD:-1}" != 0 ] && iw3_pairs+=(r_preloadShaders=1)
+          if [ "${IW_PRELOAD:-1}" != 0 ]; then iw3_pairs+=(r_preloadShaders=1); else iw3_pairs+=(r_preloadShaders=0); fi
+        fi
+        steam_cfg_borderless_primary "$f" && iw3_pairs+=(vid_xpos=0 vid_ypos=0)
+        if [ "${MSAA_FIX:-1}" != 0 ] && grep -Eiq '^[[:space:]]*seta[[:space:]]+r_aaSamples[[:space:]]+"(8|16|32)"' "$f" 2>/dev/null; then
+          iw3_pairs+=(r_aaSamples=4)
         fi
         [ ${#iw3_pairs[@]} -gt 0 ] && steam_cfg_batch "$f" "${iw3_pairs[@]}"
       fi

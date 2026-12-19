@@ -427,7 +427,12 @@ guard args.count == 4, let w = Int(args[1]), let h = Int(args[2]), let pid = Int
 // The lock first, then the record: a restore never takes the record of a hold
 // that is on for one left behind. (An earlier hold that is ending may have the
 // lock for a moment: launch.sh stops it before it starts this one.)
-_ = takeLock(tries: 30)
+guard takeLock(tries: 30) else {
+  say("another displaymode hold is active; exiting")
+  exit(1)
+}
+let heldDisplayID = display
+let heldDisplayUUID = displayUUID(display)
 // Re-read the settled display mode and full mode list AFTER acquiring the lock:
 // a back-to-back launch can start while a finishing hold is mid-restore, so the
 // pre-lock snapshot could capture an in-flight transition mode instead of the user's desktop.
@@ -457,7 +462,8 @@ var holdKind = ""
 // (A game's own size change is still undone: Black Ops II switched a
 // 1920x1080 desktop to 2560x1440 the same night.)
 func restore() {
-  guard let now = CGDisplayCopyDisplayMode(display) else { return }
+  let targetDisp = resolveDisplay(uuid: heldDisplayUUID, fallbackID: heldDisplayID)
+  guard let now = CGDisplayCopyDisplayMode(targetDisp) else { return }
   if holdKind != "1x" && now.ioDisplayModeID != desktop.ioDisplayModeID
       && now.width == desktop.width && now.height == desktop.height
       && now.pixelWidth == desktop.pixelWidth && now.pixelHeight == desktop.pixelHeight {
@@ -467,7 +473,7 @@ func restore() {
   }
   if !modesMatch(now, desktop) {
     // Re-lookup freshly and retry to ride out transient WindowServer/BetterDisplay races.
-    let (ok, _, detail) = restoreModeReliable(on: display, id: desktop.ioDisplayModeID, spec: desktopSpec, fallbackMode: desktop)
+    let (ok, _, detail) = restoreModeReliable(on: targetDisp, id: desktop.ioDisplayModeID, spec: desktopSpec, fallbackMode: desktop)
     let suffix = ok ? (detail.isEmpty ? "" : " (\(detail))") : " FAILED (\(detail))"
     say("restored \(desktop.width)x\(desktop.height) \(hz(desktop)) Hz\(suffix)")
     if !ok {

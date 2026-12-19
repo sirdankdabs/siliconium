@@ -335,7 +335,7 @@ struct SettingsView: View {
             Section {
                 ForEach(Patch.for(game)) { patch in
                     PatchToggle(title: patch.title, info: patch.info,
-                                isOn: Binding(get: { patches[patch.key] ?? true }, set: { patches[patch.key] = $0 }))
+                                isOn: Binding(get: { patches[patch.key] ?? patch.defaultOn }, set: { patches[patch.key] = $0 }))
                 }
             } header: {
                 HStack {
@@ -421,6 +421,7 @@ struct SettingsView: View {
                                 Text("Call of Duty, United Offensive, Call of Duty 2, Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 use Siliconium’s controller mapping. IW3SP-MOD and IW-Pad add native support where available.")
                                 Text("World at War Campaign & Zombies (1.0–1.7, Steam and Offline) support all wired and Bluetooth controllers with console aim assist, button icons, and menu navigation via IW-Pad, or native 1.2+ XInput without mods.")
                                 Text("Black Ops II, Ghosts, Advanced Warfare, Modern Warfare Remastered, WWII, Modern Warfare (2019), Modern Warfare 2 Remastered, Black Ops: Cold War, Black Ops 6 and Modern Warfare 4 support controllers directly.")
+                                Text("In Modern Warfare (2019), Black Ops 6, Black Ops 7 and Modern Warfare 4, switch Settings → Controller → Aiming Input Device to Controller in-game. After updating Siliconium, remove and re-add Siliconium in System Settings → Privacy & Security → Input Monitoring if a Bluetooth controller stops responding.")
                             }
                             .font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -464,7 +465,13 @@ struct SettingsView: View {
         } else {
             fps = s["MAXFPS"] ?? "monitor"
         }
-        for p in Patch.for(game) { patches[p.key] = s[p.key] != p.offValue }
+        for p in Patch.for(game) {
+            if let v = s[p.key] {
+                patches[p.key] = (v != p.offValue)
+            } else {
+                patches[p.key] = p.defaultOn
+            }
+        }
         deadzone = Double(s["STICK_DEADZONE"] ?? "") ?? 0.08
         name = s["PLAYER_NAME"] ?? "Player"
         mods = s["BO2_MODS"] ?? ""
@@ -482,7 +489,19 @@ struct SettingsView: View {
             state.settings["PLAYER_NAME"] = name
             state.settings["BO2_MODS"] = mods
         }
-        for p in Patch.for(game) { state.settings[p.key] = (patches[p.key] ?? true) ? nil : p.offValue }
+        let s = state.settings
+        for p in Patch.for(game) {
+            let desired = patches[p.key] ?? p.defaultOn
+            if p.key == "MWR_PRELOAD" {
+                if desired {
+                    state.settings[p.key] = p.onValue
+                } else if s[p.key] != nil {
+                    state.settings[p.key] = p.offValue
+                }
+            } else {
+                state.settings[p.key] = desired ? nil : p.offValue
+            }
+        }
         state.setDiscordPresenceEnabled(discordPresence)
         state.refreshStatusSnapshot()
     }
@@ -506,6 +525,7 @@ struct SteamTitleSettingsView: View {
     @State private var bo7Engine = "auto"
     @State private var bo7Metal = "auto"
     @State private var bo7DlssFg = "auto"
+    @State private var bo7FrameGen = "auto"
     @State private var mw4DlssFg = "auto"
     @State private var mw4Resolution = ""
     @State private var mw4ReflectionStages = "keep"
@@ -518,6 +538,15 @@ struct SteamTitleSettingsView: View {
         SteamTitlePatch.forTitle(target.id, isOffline: target.isOffline)
     }
     private var maxFpsKey: String { "STEAM_\(target.id.uppercased())_MAXFPS" }
+    private var legacyMaxFpsKey: String? {
+        switch target.id {
+        case "bo7": return "BO7_MAX_FPS"
+        case "bo6": return "BO6_MAX_FPS"
+        case "mw4": return "MW4_MAX_FPS"
+        case "mw19": return "MW19_MAX_FPS"
+        default: return nil
+        }
+    }
     private var q3ResKey: String { "STEAM_\(target.id.uppercased())_Q3_RES" }
     private var wmglStretchKey: String { "STEAM_\(target.id.uppercased())_WMGL_STRETCH" }
     private var globalMaxFps: String? { state.settings["MAXFPS"] }
@@ -560,6 +589,7 @@ struct SteamTitleSettingsView: View {
         bo7Engine = "auto"
         bo7Metal = "auto"
         bo7DlssFg = "auto"
+        bo7FrameGen = "auto"
         mw4DlssFg = "auto"
         mw4Resolution = ""
         mw4ReflectionStages = "keep"
@@ -590,7 +620,7 @@ struct SteamTitleSettingsView: View {
             } else if target.id == "mw4" {
                 mw4PlaySettings
                 Section("Apple Game Porting Toolkit 4") {
-                    BO7GPTK4Card(compact: true, gameLabel: "Call of Duty: Modern Warfare 4")
+                    BO7GPTK4Card(compact: true, gameLabel: "Call of Duty: Modern Warfare 4", requiresCrossArch: true)
                 }
             }
             Section("Play") {
@@ -699,13 +729,23 @@ struct SteamTitleSettingsView: View {
                     }
                     .disabled(!bo7UsingCrossArch || !bo7UsesMetal4 || patches["BO7_METALFX"] == false)
                     if !bo7UsingCrossArch {
-                        Text("Native Metal 4 frame generation requires CrossArch. Rosetta 2 uses Bridgeplay under Patches.")
+                        Text("Native Metal 4 frame generation requires CrossArch. On Rosetta 2, configure Bridgeplay below.")
                             .font(.callout).foregroundStyle(.secondary)
                     } else if !bo7UsesMetal4 || patches["BO7_METALFX"] == false {
                         Text("Enable Metal 4 and MetalFX to use native Metal 4 frame generation.")
                             .font(.callout).foregroundStyle(.secondary)
                     } else {
                         Text("Automatic uses your Mac’s GPU to decide when to enable native Metal 4 frame generation. Choose Off for lower input latency.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Picker("Bridgeplay frame generation (Rosetta 2)", selection: $bo7FrameGen) {
+                        Text("Automatic").tag("auto")
+                        Text("On (2x)").tag("2")
+                        Text("Off").tag("0")
+                    }
+                    .disabled(bo7UsingCrossArch)
+                    if !bo7UsingCrossArch {
+                        Text("Optical-flow 2× frame generation for Rosetta 2 (Automatic enables 2× on M3+ Pro, Max and Ultra). Choose Off for lower input latency and Reflex Sleep / FPS cap pacing.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     if bo7Engine == "rosetta" {
@@ -782,7 +822,7 @@ struct SteamTitleSettingsView: View {
                     }
                     Text("Two stages may reduce GPU load without changing resolution. Reflections may take longer to update. Choose One stage to restore the original setting.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text(state.bo7Status.crossArchInstalled
+                    Text(state.snapshot.coldWarCrossArchKit
                          ? "MW4 uses Wine 12 ARM64 with CrossArch. Its Wine prefix is separate from your other games."
                          : "MW4 requires macOS 27 or later and CrossArchitecture. Import the full GPTK 4 disk image above.")
                         .font(.callout).foregroundStyle(.secondary)
@@ -863,8 +903,8 @@ struct SteamTitleSettingsView: View {
         case "bo3":
             "Connect your controller before opening Steam. For a Bluetooth Switch Pro, Xbox or PlayStation controller, check Input Monitoring using the link below. If input doubles, check whether Steam Input is also mapping the controller."
         case "mw19": IW8Preferences.controllers
-        case "coldwar", "bo6":
-            "Connect your controller before launch, then choose Controller as the aiming input device in the game. Supports Xbox, DualShock 4, DualSense, Switch Pro and 8BitDo controllers over USB or Bluetooth. For Bluetooth DualSense, DualShock 4 or Switch Pro rumble and HID support, allow Input Monitoring using the link below."
+        case "coldwar", "bo6", "mw4", "bo7":
+            "Connect your controller before launch, then set Settings → Controller → Aiming Input Device to Controller in the game. Supports Xbox, DualShock 4, DualSense, Switch Pro and 8BitDo controllers over USB or Bluetooth. For Bluetooth controllers, allow Input Monitoring using the link below (re-add Siliconium there after an app update if it stops responding)."
         case "mw2", "mw3":
             "Uses Siliconium's controller mapping by default, or native gamepad support with aim assist when IW-Pad is selected for Campaign."
         default:
@@ -897,6 +937,8 @@ struct SteamTitleSettingsView: View {
             bo7Metal = (mtl == "1" || mtl == "0") ? mtl : "auto"
             let fg = s["BO7_DLSS_FG"] ?? "auto"
             bo7DlssFg = (fg == "1" || fg == "0") ? fg : "auto"
+            let bfg = s["BO7_FRAMEGEN"] ?? "auto"
+            bo7FrameGen = (bfg == "2" || bfg == "0") ? bfg : (bfg == "off" ? "0" : "auto")
         }
         if target.id == "mw4" {
             let fg = s["MW4_DLSS_FG"] ?? "auto"
@@ -906,7 +948,7 @@ struct SteamTitleSettingsView: View {
             mw4DialogueKeys = s["MW4_DIALOGUE_KEYS"] == "1"
             mw4DlssFg = (fg == "1" || fg == "0") ? fg : "auto"
         }
-        if let v = s[maxFpsKey] ?? (target.id == "bo7" ? s["BO7_MAX_FPS"] : nil) {
+        if let v = s[maxFpsKey] ?? legacyMaxFpsKey.flatMap({ s[$0] }) {
             fps = (v == "auto" && globalMaxFps == nil) ? "global" : v
         } else {
             fps = "global"
@@ -954,6 +996,7 @@ struct SteamTitleSettingsView: View {
             state.settings["BO7_ENGINE"] = bo7Engine == "auto" ? nil : bo7Engine
             state.settings["BO7_D3DM_MTL4"] = bo7Metal == "auto" ? nil : bo7Metal
             state.settings["BO7_DLSS_FG"] = bo7DlssFg == "auto" ? nil : bo7DlssFg
+            state.settings["BO7_FRAMEGEN"] = bo7FrameGen == "auto" ? nil : bo7FrameGen
         }
         if target.id == "mw4" {
             state.settings["MW4_RES"] = mw4Resolution.isEmpty ? nil : mw4Resolution
@@ -970,7 +1013,7 @@ struct SteamTitleSettingsView: View {
         } else {
             state.settings[maxFpsKey] = fps
         }
-        if target.id == "bo7" { state.settings["BO7_MAX_FPS"] = nil }
+        if let legacy = legacyMaxFpsKey { state.settings[legacy] = nil }
         if isCoD1GLTitle {
             switch q3Res {
             case "native":
@@ -987,7 +1030,13 @@ struct SteamTitleSettingsView: View {
         for p in titlePatches {
             let desired = patches[p.key] ?? p.defaultOn
             let inherited = fallbackState(for: p, in: s)
-            if desired == inherited {
+            if p.key == "MWR_PRELOAD" || p.key == "MW2R_PRELOAD" {
+                if desired {
+                    state.settings[p.key] = p.onValue
+                } else if s[p.key] != nil {
+                    state.settings[p.key] = p.offValue
+                }
+            } else if desired == inherited {
                 state.settings[p.key] = nil
             } else {
                 state.settings[p.key] = desired ? p.onValue : p.offValue

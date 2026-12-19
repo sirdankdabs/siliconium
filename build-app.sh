@@ -9,6 +9,7 @@ root=$(cd -- "$(dirname -- "$0")" && pwd)
 version=$(cat "$root/app/VERSION" 2>/dev/null || cat "$root/kit/VERSION")
 app="$root/dist/Siliconium.app"
 build="$root/.build"
+sign_id="${SIL_SIGN_IDENTITY:--}"
 
 echo "==> Compiling the app"
 swift_args=(-c release -Xswiftc -file-prefix-map -Xswiftc "$root=." --package-path "$root/app" --scratch-path "$build/swift")
@@ -44,6 +45,7 @@ echo "==> Compiling the shortcut launcher"
 clang -O2 -fobjc-arc -mmacosx-version-min=15.0 -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -framework AppKit -o "$build/ShortcutLauncher" "$root/app/shortcut-launcher.m"
 strip -S "$build/ShortcutLauncher"
+codesign -fs "$sign_id" "$build/ShortcutLauncher"
 
 echo "==> Compiling BO7 Bridgeplay Metal Frame Generation shims (x86_64 + arm64)"
 clang -O2 -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
@@ -54,7 +56,7 @@ clang -O2 -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
   -o "$build/libbo7-framegen-x86_64.dylib" \
   "$root/kit/tools/bo7-framegen/overlay_shim.m"
 strip -x "$build/libbo7-framegen-x86_64.dylib"
-codesign -fs - "$build/libbo7-framegen-x86_64.dylib"
+codesign -fs "$sign_id" "$build/libbo7-framegen-x86_64.dylib"
 clang -O2 -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -Wno-deprecated-declarations -Wno-unused-function -fno-objc-arc \
@@ -63,7 +65,7 @@ clang -O2 -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
   -o "$build/libbo7-framegen-arm64.dylib" \
   "$root/kit/tools/bo7-framegen/overlay_shim.m"
 strip -x "$build/libbo7-framegen-arm64.dylib"
-codesign -fs - "$build/libbo7-framegen-arm64.dylib"
+codesign -fs "$sign_id" "$build/libbo7-framegen-arm64.dylib"
 
 echo "==> Compiling BO7 Rosetta 2 3D audio listener workaround"
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
@@ -72,7 +74,7 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15
   -o "$build/libbo7-rosetta-audio-x86_64.dylib" \
   "$root/kit/tools/bo7-rosetta-audio.c"
 strip -x "$build/libbo7-rosetta-audio-x86_64.dylib"
-codesign -fs - "$build/libbo7-rosetta-audio-x86_64.dylib"
+codesign -fs "$sign_id" "$build/libbo7-rosetta-audio-x86_64.dylib"
 
 echo "==> Compiling MW (2019) Rosetta 2 HINT_NOP & Bink2 cutscene interposer"
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
@@ -81,7 +83,7 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15
   -o "$build/libmw19-rosetta-nop-x86_64.dylib" \
   "$root/kit/tools/mw19-rosetta-nop.c"
 strip -x "$build/libmw19-rosetta-nop-x86_64.dylib"
-codesign -fs - "$build/libmw19-rosetta-nop-x86_64.dylib"
+codesign -fs "$sign_id" "$build/libmw19-rosetta-nop-x86_64.dylib"
 
 echo "==> Compiling the MW (2019) and IW8-Mod ARM64 interposer"
 mw19_arm64=libmw19-crossarch-arm64.dylib
@@ -89,7 +91,7 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/$mw19_arm64" \
   -o "$build/$mw19_arm64" "$root/kit/tools/mw19-crossarch-nop.c" "$root/kit/tools/mw19-crossarch-tramp.S"
-codesign -fs - "$build/$mw19_arm64"
+codesign -fs "$sign_id" "$build/$mw19_arm64"
 
 echo "==> Compiling the Black Ops: Cold War ARM64 interposer"
 coldwar_arm64=libcoldwar-crossarch-arm64.dylib
@@ -97,7 +99,7 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/$coldwar_arm64" \
   -o "$build/$coldwar_arm64" "$root/kit/tools/coldwar-crossarch-nop.c" "$root/kit/tools/coldwar-crossarch-tramp.S"
-codesign -fs - "$build/$coldwar_arm64"
+codesign -fs "$sign_id" "$build/$coldwar_arm64"
 
 echo "==> Compiling the Black Ops 6 ARM64 interposer"
 bo6_arm64=libbo6-crossarch-arm64.dylib
@@ -105,7 +107,7 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/$bo6_arm64" \
   -o "$build/$bo6_arm64" "$root/kit/tools/bo6-crossarch-nop.c" "$root/kit/tools/bo6-crossarch-tramp.S"
-codesign -fs - "$build/$bo6_arm64"
+codesign -fs "$sign_id" "$build/$bo6_arm64"
 
 echo "==> Compiling the MW4 ARM64 wineserver msync interposer"
 mw4_msync=libmw4-msync-vmmap.dylib
@@ -113,7 +115,7 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/$mw4_msync" \
   -o "$build/$mw4_msync" "$root/kit/tools/mw4-msync-vmmap.c"
-codesign -fs - "$build/$mw4_msync"
+codesign -fs "$sign_id" "$build/$mw4_msync"
 
 echo "==> Compiling DX12 Reflex sleep pacing interposers (arm64 + x86_64)"
 dx12_reflex_arm64=libdx12-reflex-sleep-arm64.dylib
@@ -121,13 +123,13 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/$dx12_reflex_arm64" \
   -o "$build/$dx12_reflex_arm64" "$root/kit/tools/dx12-reflex-sleep.c" "$root/kit/tools/dx12-reflex-sleep-arm64.S"
-codesign -fs - "$build/$dx12_reflex_arm64"
+codesign -fs "$sign_id" "$build/$dx12_reflex_arm64"
 dx12_reflex_x86_64=libdx12-reflex-sleep-x86_64.dylib
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/$dx12_reflex_x86_64" \
   -o "$build/$dx12_reflex_x86_64" "$root/kit/tools/dx12-reflex-sleep.c" "$root/kit/tools/dx12-reflex-sleep-x86_64.S"
-codesign -fs - "$build/$dx12_reflex_x86_64"
+codesign -fs "$sign_id" "$build/$dx12_reflex_x86_64"
 
 # Check before copying the kit. Wine's compressed overlay must pass the same
 # deployment, shader and privacy gates as the unpacked files in the app.
@@ -220,15 +222,17 @@ LC_ALL=C grep -aFq 'BO2 pipeline profile' "$app/Contents/Resources/kit/payload/d
 native_kit="$app/Contents/Resources/kit"
 /usr/bin/python3 -I "$root/engine/native-wine-compat.py" "$native_kit"
 for resource in "$overlay" bo7-kronos.sh mw4.sh mw19.sh coldwar.sh bo6.sh uninstall.sh \
-                tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,coldwar-crossarch,coldwar-crossarch-abi,coldwar-profile,coldwar-start,bo6-crossarch,bo6-crossarch-abi,bo6-profile,crossarch-overlay,steam-games,steam-mods}.sh \
+                tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,coldwar-crossarch,coldwar-crossarch-abi,coldwar-profile,coldwar-start,bo6-crossarch,bo6-crossarch-abi,bo6-profile,crossarch-overlay,crossarch-controllers,crossarch-engine,dx12-common,dx12-display,sync-dxmt,steam-games,steam-mods}.sh \
                 tools/coldwar-arm64.reg tools/bo6-arm64.reg tools/iw8-defaults.py payload/iw8mod/{version.dll,Bots.gsc} payload/iw8mod/lua_addon/ui/LUIRoot.lua \
                 payload/steam/iw-pad32-auto.dll \
+                payload/mtld3d/x86_64-unix/mtld3d.so payload/iw6/iw6-focus \
                 payload/mw19/mw19-settings-guard.exe payload/mw19/wine-arm64ec-guest-context.bsdiff \
                 payload/bo7/party-check payload/bo7/native-wine/x86_64-unix/winecoreaudio.so; do
   [ -s "$native_kit/$resource" ] && cmp -s "$root/kit/$resource" "$native_kit/$resource" ||
     { echo "Missing or mismatched native Wine resource $resource" >&2; exit 1; }
 done
 [ -x "$native_kit/payload/bo7/party-check" ] || exit 1
+[ -x "$native_kit/payload/iw6/iw6-focus" ] || exit 1
 [ -x "$app/Contents/Helpers/MW4DialogueKeys" ] || exit 1
 cmp "$build/libbo7-framegen-x86_64.dylib" "$native_kit/payload/bo7/libbo7-framegen-x86_64.dylib"
 lipo -verify_arch x86_64 "$native_kit/payload/bo7/libbo7-framegen-x86_64.dylib"
@@ -349,8 +353,29 @@ if [ -n "$leaks" ]; then
   printf '%s\n' "$leaks" | while IFS= read -r f; do echo "  ${f#"$app/"}" >&2; done
   exit 1
 fi
-chmod -R a+rX "$app"
+chmod -R u+w,a+rX "$app"
 xattr -cr "$app"   # Finder info and other extended attributes stop codesign
+# Sign every Mach-O binary, dylib, and .so under Contents/Resources/ (including
+# ShortcutLauncher and prebuilt kit payloads), because `codesign --deep` only
+# signs nested code directories (Contents/MacOS and Contents/Helpers). Preserve
+# BO3MacFix's already-signed universal binaries in ad-hoc mode so SHA256SUMS
+# stays intact; under a real SIL_SIGN_IDENTITY re-sign them and refresh SHA256SUMS.
+echo "==> Signing bundled resources and app"
+while IFS= read -r -d '' f; do
+  file -b "$f" | grep -F Mach-O >/dev/null || continue
+  if [ -z "${SIL_SIGN_IDENTITY:-}" ]; then
+    case "$f" in
+      "$app/Contents/Resources/kit/payload/bo3/1 - Install/"*)
+        codesign --verify --all-architectures --strict "$f" 2>/dev/null && continue
+        ;;
+    esac
+  fi
+  codesign -fs "$sign_id" "$f"
+  codesign --verify --strict "$f"
+done < <(find "$app/Contents/Resources" -type f -print0)
+if [ -n "${SIL_SIGN_IDENTITY:-}" ]; then
+  (cd "$bo3_hosts" && /usr/bin/shasum -a 256 BO3MacFix.dylib AppBundleExe ../BO3MacClient.dylib Install_BO3MacFix > SHA256SUMS)
+fi
 # Ad-hoc by default; SIL_SIGN_IDENTITY (e.g. "Developer ID Application: …")
 # signs with a real identity. macOS ties the permissions the player grants
 # (TCC: the microphone, which every game asks for through Siliconium) to the
@@ -359,11 +384,12 @@ xattr -cr "$app"   # Finder info and other extended attributes stop codesign
 # game ("Failed to match existing code requirement", 2026-11-24). The ad-hoc
 # app names its identifier as its designated requirement instead: the answer
 # holds across builds and updates.
-codesign -fs "${SIL_SIGN_IDENTITY:--}" --deep "$app" 2>/dev/null
+codesign -fs "$sign_id" --deep "$app"
 if [ -z "${SIL_SIGN_IDENTITY:-}" ]; then
-  codesign -fs - -r='designated => identifier "io.github.siliconium"' "$app" 2>/dev/null
+  codesign -fs - -r='designated => identifier "io.github.siliconium"' "$app"
   codesign -dr - "$app" 2>&1 | grep -q 'designated => identifier "io.github.siliconium"' ||
     { echo "the app's designated requirement was not set" >&2; exit 1; }
 fi
+codesign --verify --deep --strict "$app"
 (cd "$bo3_hosts" && /usr/bin/shasum -a 256 -c SHA256SUMS)
 echo "==> Built $app ($(du -sh "$app" | cut -f1))"

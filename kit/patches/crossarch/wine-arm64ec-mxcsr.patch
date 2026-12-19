@@ -1,0 +1,12 @@
+--- a/dlls/ntdll/unwind.h
++++ b/dlls/ntdll/unwind.h
+@@ -169,7 +169,8 @@
+     arm_ctx->Pc   = ec_ctx->Pc;
+     memcpy( arm_ctx->V, ec_ctx->V, 16 * sizeof(arm_ctx->V[0]) );
+     memset( arm_ctx->Bcr, 0, sizeof(*arm_ctx) - offsetof( ARM64_NT_CONTEXT, Bcr ));
+-    fpcsr = mxcsr_to_fpcsr( ec_ctx->AMD64_MxCsr );
++    /* x64 restores CONTEXT.MxCsr, even when FltSave.MxCsr differs. */
++    fpcsr = mxcsr_to_fpcsr( ec_ctx->AMD64_Context.MxCsr );
+     arm_ctx->Fpcr = fpcsr;
+     arm_ctx->Fpsr = fpcsr >> 32;
+ 

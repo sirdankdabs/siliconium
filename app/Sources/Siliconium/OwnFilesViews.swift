@@ -17,7 +17,8 @@ struct OwnFilesView: View {
             LibrarySearch.matches(search, title: $0.title, id: $0.id, badge: $0.badge, year: $0.year)
         }
         VStack(alignment: .leading, spacing: 18) {
-            if !state.engineInstalled && !state.runningColdWar && !state.runningBO6
+            if !state.engineInstalled && !state.runningColdWar && !state.runningBO6 && !state.runningMW4
+                && state.running != .ownFiles
                 && !(results.count == 1 && ["coldwar", "bo6", "mw4"].contains(results.first?.id ?? "")) {
                 VStack(alignment: .leading, spacing: 14) {
                     Check(done: state.rosettaInstalled, title: "Rosetta 2",
@@ -115,9 +116,8 @@ struct OwnGameRow: View {
     private var isMW4: Bool { title.id == "mw4" }
     private var isCrossArch: Bool { isColdWar || isBO6 || isMW4 }
     private var missingGPTK4: Bool {
-        if isColdWar || isBO6 { return !state.snapshot.coldWarCrossArchKit }
+        if isCrossArch { return !state.snapshot.coldWarCrossArchKit }
         if isMW19 { return state.iw8Runtime(warzone: false) == .needsGPTK4 }
-        if isMW4 { return !state.bo7Status.gptk4Installed || !state.bo7Status.crossArchInstalled }
         return false
     }
     private var isReady: Bool {

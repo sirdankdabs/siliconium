@@ -480,7 +480,7 @@ struct SteamTitle: Identifiable {
               mods: [iw7mod]),
         .init(id: "mwr", title: "Call of Duty: Modern Warfare Remastered", year: "2016", badge: "H1",
               colors: Game.horizonmw.colors, linked: .horizonmw, linkedButton: "Play with Horizon MW",
-              known: "Shader preloading is skipped at startup for faster launch (set MWR_PRELOAD=1 in settings.conf to enable it). For active community servers, use Play with Horizon MW (your Steam files stay untouched).",
+              known: "Shader preloading starts off for faster launch; turn on \"Preload shaders during loading\" in Settings if you see missing shaders or pop-in. For active community servers, use Play with Horizon MW (your Steam files stay untouched).",
               modes: [.init(id: "sp", title: "Campaign", exe: "h1_sp64_ship.exe"), .init(id: "mp", title: "Multiplayer", exe: "h1_mp64_ship.exe")]),
         .init(id: "wwii", title: "WWII", year: "2017", badge: "S2",
               colors: [Color(red: 0.62, green: 0.55, blue: 0.36), Color(red: 0.16, green: 0.14, blue: 0.08)],
@@ -667,7 +667,7 @@ struct OwnGameTitle: Identifiable {
         .init(id: "mwr", title: "Call of Duty 4: Modern Warfare Remastered", year: "2016", badge: "H1",
               colors: Game.horizonmw.colors,
               folderKey: "OWN_MWR_DIR",
-              known: "Shader preloading is skipped at startup for faster launch (set MWR_PRELOAD=1 in settings.conf to enable it). Multiplayer plays through Horizon MW.",
+              known: "Shader preloading starts off for faster launch; turn on \"Preload shaders during loading\" in Settings if you see missing shaders or pop-in. Multiplayer plays through Horizon MW.",
               mode: .init(id: "sp", title: "Campaign", exe: "h1_sp64_ship.exe")),
         .init(id: "wwii", title: "WWII", year: "2017", badge: "S2",
               colors: [Color(red: 0.62, green: 0.55, blue: 0.36), Color(red: 0.16, green: 0.14, blue: 0.08)],
@@ -973,6 +973,8 @@ enum IW8Runtime: Equatable {
 struct Patch: Identifiable {
     let key: String
     var offValue = "0"
+    var onValue = "1"
+    var defaultOn = true
     let title: String
     let info: String
     let games: Set<Game>
@@ -1134,6 +1136,10 @@ extension Patch {
         // Horizon MW (Modern Warfare Remastered Multiplayer)
         Patch(key: "HMW_DXMT_FIX", title: "Modern Warfare Remastered DXMT fixes",
               info: "Modern Warfare Remastered creates depth-only tessellation pipelines that abort stock DXMT. Siliconium's unified DXMT already carries the tessellation translator fix, and this switch adds the mesh-pipeline Direct3D 11 DLL fix for Horizon MW.",
+              games: [.horizonmw]),
+        Patch(key: "MWR_PRELOAD", offValue: "0", onValue: "1", defaultOn: false,
+              title: "Preload shaders during loading",
+              info: "Enables Modern Warfare Remastered's shader preloading during map loading and cinematics to prevent missing shaders, black surfaces, and pop-in under DXMT. Turn off for faster map loads.",
               games: [.horizonmw]),
         Patch(key: "HMW_SCREEN", title: "Fit the display",
               info: "Runs Horizon MW in borderless fullscreen (clean Cmd+Tab, screenshots and screen recording) on your primary monitor at your display's refresh rate, preserving the resolution you choose in-game (players2/config_mp.cfg). Off: the game keeps what it saved.",
@@ -1323,7 +1329,7 @@ struct SteamTitlePatch: Identifiable {
                     info: "DXMT compiles new Metal pipelines on background threads."),
                 SteamTitlePatch(key: "IW6_FRAME_PACING", fallbackKey: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
                     info: "DXMT paces frames evenly at your frame-rate cap."),
-                hideCmdTab, rumbleFix
+                displayMode, hideCmdTab, cursorFix, rumbleFix
             ]
         case "aw":
             return [
@@ -1335,7 +1341,7 @@ struct SteamTitlePatch: Identifiable {
                     info: "DXMT compiles new Metal pipelines on background threads."),
                 SteamTitlePatch(key: "AW_FRAME_PACING", fallbackKey: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
                     info: "DXMT paces frames evenly at your frame-rate cap."),
-                displayMode, hideCmdTab, rumbleFix
+                screen, displayMode, hideCmdTab, rumbleFix
             ]
         case "bo3":
             return [
@@ -1351,9 +1357,9 @@ struct SteamTitlePatch: Identifiable {
                     info: "Loads Siliconium's patched D3D11 DLL for depth-only tessellation pipelines so Infinite Warfare does not crash after the brightness screen."),
                 SteamTitlePatch(key: "IW7_SCREEN", title: "Fit display resolution & refresh rate",
                     info: "Writes your display's size and held refresh rate into players2/config_mp.cfg on launch."),
-                SteamTitlePatch(key: "IW7_ASYNC", title: "Background shader compilation (DXMT)",
+                SteamTitlePatch(key: "IW7_ASYNC", fallbackKey: "BO2_ASYNC", title: "Background shader compilation (DXMT)",
                     info: "DXMT compiles new Metal pipelines on background threads."),
-                SteamTitlePatch(key: "IW7_FRAME_PACING", title: "Frame pacing (DXMT)",
+                SteamTitlePatch(key: "IW7_FRAME_PACING", fallbackKey: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
                     info: "DXMT paces frames evenly at your frame-rate cap."),
                 displayMode, hideCmdTab, cursorFix, rumbleFix
             ]
@@ -1373,6 +1379,9 @@ struct SteamTitlePatch: Identifiable {
             return [
                 SteamTitlePatch(key: "H1_DXMT_FIX", title: "Tessellation & mesh-pipeline DXMT fix",
                     info: "Loads Siliconium's patched D3D11 DLL for Modern Warfare Remastered's depth-only tessellation pipelines."),
+                SteamTitlePatch(key: "MWR_PRELOAD", offValue: "0", onValue: "1", defaultOn: false,
+                    title: "Preload shaders during loading",
+                    info: "Enables Modern Warfare Remastered's shader preloading during map loading and cinematics to prevent missing shaders, black surfaces, and pop-in under DXMT. Turn off for faster mission loads."),
                 SteamTitlePatch(key: "H1_ASYNC", fallbackKey: "BO2_ASYNC", title: "Background shader compilation (DXMT)",
                     info: "DXMT compiles new Metal pipelines on background threads."),
                 SteamTitlePatch(key: "H1_FRAME_PACING", fallbackKey: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
@@ -1397,6 +1406,9 @@ struct SteamTitlePatch: Identifiable {
                     info: "Loads Siliconium's patched D3D11 DLL for MW2 Campaign Remastered's tessellation pipelines."),
                 SteamTitlePatch(key: "H2_TLS_FIX", title: "H2-Mod Rosetta 2 TLS startup fix",
                     info: "Guards MW2CR.exe's Arxan TLS callback during unpacking under Rosetta 2 to prevent startup crashes at 0x180264B30."),
+                SteamTitlePatch(key: "MW2R_PRELOAD", offValue: "0", onValue: "1", defaultOn: false,
+                    title: "Preload shaders during loading",
+                    info: "Enables MW2 Campaign Remastered's shader preloading during map loading and cinematics to prevent missing shaders, black surfaces, and pop-in under DXMT. Turn off for faster mission loads."),
                 SteamTitlePatch(key: "H2_ASYNC", fallbackKey: "BO2_ASYNC", title: "Background shader compilation (DXMT)",
                     info: "DXMT compiles new Metal pipelines on background threads."),
                 SteamTitlePatch(key: "H2_FRAME_PACING", fallbackKey: "BO2_FRAME_PACING", title: "Frame pacing (DXMT)",
@@ -1467,8 +1479,6 @@ struct SteamTitlePatch: Identifiable {
             ]
         case "bo7":
             return [
-                SteamTitlePatch(key: "BO7_FRAMEGEN", offValue: "0", onValue: "2", defaultOn: false, title: "Bridgeplay 2x Frame Generation (Rosetta 2 only)",
-                    info: "Optical-flow 2x Frame Generation for the Rosetta 2 engine (auto on M3+/M4+/M5+ Pro & Max/Ultra in Rosetta 2). CrossArch uses Apple's native Metal 4 Frame Generation under Black Ops 7 Runtime instead."),
                 SteamTitlePatch(key: "BO7_METALFX", defaultOn: true, title: "MetalFX Temporal Upscaling (D3DMetal 4)",
                     info: "Enables Apple MetalFX Temporal upscaling (D3DM_ENABLE_METALFX=1) via Apple GPTK 4 for crisp visuals and higher base FPS."),
                 SteamTitlePatch(key: "BO7_USE_LAUNCHER", defaultOn: true, title: "Open Kronos Launcher UI before game",

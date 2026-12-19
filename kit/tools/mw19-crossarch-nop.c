@@ -57,6 +57,13 @@
  *          (mp_don4_*_tr.ff) across a concurrent pre-match/infil decommit race.
  *      Zero ModernWarfare.exe code pages are modified.
  *
+ *   7. CoreAudio eCapture Direct Scanout guard (disable mic privacy dot):
+ *      Hooks winecoreaudio.so ___wine_unix_call_funcs[4] (unix_get_endpoint_ids)
+ *      to return S_OK / num=0 for flow==1 (eCapture) while leaving eRender
+ *      playback untouched. Enabled by default for SP/offline MW19
+ *      (MW19_MIC_CAPTURE=1 restores mic); OFF by default for IW8-Mod Warzone
+ *      multiplayer so voice chat stays ON (opt-in via IW8MOD_MIC_CAPTURE=0).
+ *
  * Build:
  *   clang -arch arm64 -mmacosx-version-min=15.0 -shared -O2 -Wall -Wextra -Werror \
  *     -Wl,-install_name,@rpath/libmw19-crossarch-arm64.dylib \
@@ -100,6 +107,17 @@ typedef int      (*is_ec_bitmap_fn)(uint64_t addr);
 typedef void     (*set_gpr_state_fn)(void *ca_ctx, const void *gpr_state);
 typedef void     (*init_ss_cache_fn)(void);
 typedef uint64_t (*translate_or_lookup_fn)(uint32_t mach_thread, uint64_t x86_rip, uint8_t single_step);
+typedef unsigned int (*wine_unix_call_fn)(void *args);
+
+typedef struct {
+    uint32_t flow;        /* 0 = eRender, 1 = eCapture */
+    uint32_t pad;
+    void    *endpoints;
+    uint32_t size;
+    uint32_t result;      /* HRESULT */
+    uint32_t num;
+    uint32_t default_idx;
+} WineCaEndpointIdsParams;
 
 static determine_action_fn    g_orig_determine_action = NULL;
 static convert_to_x86_fn    g_orig_convert_to_x86   = NULL;
@@ -112,6 +130,10 @@ static const struct mach_header_64 *g_libca_mh = NULL;
 static intptr_t g_libca_slide = 0;
 
 static int g_is_mw19 = -1;
+static int g_is_iw8mod = 0;
+static int g_mic_capture_enabled = 0;
+static int g_ca_mic_patched = 0;
+static wine_unix_call_fn g_orig_ca_get_endpoint_ids = NULL;
 static int g_debug_enabled = 0;
 static set_gpr_state_fn       g_orig_set_gpr_state    = NULL;
 static init_ss_cache_fn       g_init_ss_cache         = NULL;
@@ -215,6 +237,15 @@ static void log_unhandled_exc(uint32_t kind, uint32_t x86_exc, uint64_t rip, uin
     (void)write(STDERR_FILENO, buf, (size_t)n);
 }
 
+static const char *path_leaf(const char *s)
+{
+    const char *leaf = s;
+    for (const char *p = s; *p; p++) {
+        if (*p == '/' || *p == '\\') leaf = p + 1;
+    }
+    return leaf;
+}
+
 static int is_mw19_process(void)
 {
     if (g_is_mw19 >= 0) return g_is_mw19;
@@ -229,17 +260,18 @@ static int is_mw19_process(void)
     int matched = 0;
     for (int i = 0; i < argc && i < 16; i++) {
         if (!argv[i]) continue;
-        if (strcasestr(argv[i], "CrashHandler") ||
-            strcasestr(argv[i], "bootstrapper") ||
-            strcasestr(argv[i], "winedevice") ||
-            strcasestr(argv[i], "wineboot") ||
-            strcasestr(argv[i], "services.exe") ||
-            strcasestr(argv[i], "regedit") ||
-            strcasestr(argv[i], "sc.exe")) {
+        const char *leaf = path_leaf(argv[i]);
+        if (strcasestr(leaf, "CrashHandler") ||
+            strcasestr(leaf, "bootstrapper") ||
+            strcasestr(leaf, "winedevice") ||
+            strcasestr(leaf, "wineboot") ||
+            strcasestr(leaf, "services.exe") ||
+            strcasestr(leaf, "regedit") ||
+            strcasestr(leaf, "sc.exe")) {
             g_is_mw19 = 0;
             return 0;
         }
-        if (strcasestr(argv[i], "ModernWarfare.exe")) {
+        if (strcasecmp(leaf, "ModernWarfare.exe") == 0) {
             matched = 1;
         }
     }
@@ -280,6 +312,76 @@ static int patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len, int is_e
         sys_icache_invalidate((void *)(uintptr_t)addr, len);
     }
     return 1;
+}
+
+static int is_iw8mod_app(void)
+{
+    const char *app = getenv("SIL_REFLEX_APP");
+    if (app && app[0]) {
+        if (strcasecmp(app, "iw8mod") == 0) return 1;
+        if (strcasecmp(app, "mw19") == 0) return 0;
+    }
+    const char *abi = getenv("SIL_IW8_CA_ABI");
+    if (abi && strcasecmp(abi, "wz144") == 0) return 1;
+    if (abi && strcasecmp(abi, "mw167") == 0) return 0;
+    int *argcp = _NSGetArgc();
+    char ***argvp = _NSGetArgv();
+    if (argcp && argvp && *argvp) {
+        int argc = *argcp;
+        char **argv = *argvp;
+        for (int i = 0; i < argc && i < 16; i++) {
+            if (argv[i] && strcasestr(argv[i], "iw8mod")) return 1;
+        }
+    }
+    return 0;
+}
+
+static unsigned int my_coreaudio_get_endpoint_ids(void *args)
+{
+    WineCaEndpointIdsParams *p = (WineCaEndpointIdsParams *)args;
+    if (p && p->flow == 1U /* eCapture */) {
+        p->result = 0U; /* S_OK */
+        p->num = 0U;
+        p->default_idx = 0U;
+        return 0U; /* STATUS_SUCCESS */
+    }
+    return g_orig_ca_get_endpoint_ids ? g_orig_ca_get_endpoint_ids(args) : 0U;
+}
+
+static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, const char *target);
+
+static void try_guard_coreaudio_capture(const struct mach_header_64 *mh, intptr_t slide)
+{
+    if (g_ca_mic_patched || g_mic_capture_enabled) return;
+    uint64_t tbl = find_macho_sym(mh, slide, "___wine_unix_call_funcs");
+    if (!tbl) return;
+    uint64_t slot_va = tbl + 4ULL * sizeof(uint64_t); /* unix_get_endpoint_ids */
+    uint64_t orig_fn = 0;
+    if (!safe_read(slot_va, &orig_fn, sizeof(orig_fn)) || !orig_fn) return;
+    uint64_t fn_addr = orig_fn & 0x0000FFFFFFFFFFFFULL;
+    if (fn_addr == (uint64_t)(uintptr_t)&my_coreaudio_get_endpoint_ids) {
+        g_ca_mic_patched = 1;
+        return;
+    }
+    /* Verify Wine 12 winecoreaudio.so _unix_get_endpoint_ids signature at +0x3c:
+       ldr w8, [x0] ; cbz w8, ... ; cmp w8, #1 */
+    uint32_t sig[3];
+    if (!safe_read(fn_addr + 0x3cULL, sig, sizeof(sig))) return;
+    if (sig[0] != 0xb9400008U || (sig[1] & 0xFF00001FU) != 0x34000008U || sig[2] != 0x7100051fU) {
+        return;
+    }
+    g_orig_ca_get_endpoint_ids = (wine_unix_call_fn)(uintptr_t)fn_addr;
+    atomic_thread_fence(memory_order_release);
+    uint64_t repl = (uint64_t)(uintptr_t)&my_coreaudio_get_endpoint_ids;
+    if (patch_bytes(slot_va, (const uint8_t *)&repl, sizeof(repl), 0)) {
+        g_ca_mic_patched = 1;
+        if (g_is_iw8mod) {
+            fprintf(stderr, "[mw19-ca] disabled CoreAudio mic capture for IW8-Mod (IW8MOD_MIC_CAPTURE=0)\n");
+        } else {
+            fprintf(stderr, "[mw19-ca] disabled unused CoreAudio mic capture (set MW19_MIC_CAPTURE=1 to enable)\n");
+        }
+        fflush(stderr);
+    }
 }
 
 /* Decode x86-64 ModRM + optional SIB + displacement starting at p[i]. */
@@ -555,6 +657,8 @@ void my_perm_mprotect_c(uint64_t addr, uint64_t len, int prot)
  * Dynamically locates ntdll.dll's ARM64EC $hp_target entries via PE export table + CHPE
  * redirection metadata (zero hardcoded RVAs, zero disk writes) and installs a minimal
  * low-pointer guard returning STATUS_ACCESS_VIOLATION before the prologue executes. */
+static int g_ntctx_guard_enabled = 1;
+static int g_unwind_fix_enabled = 1;
 static int g_ntctx_patched = 0;
 
 static uint64_t find_ntdll_base(void)
@@ -685,8 +789,7 @@ static int prepare_null_ctx_tramp(uint64_t target_va, uint8_t *tramp_slot, uint6
 static void try_patch_ntdll_null_ctx(void)
 {
     if (g_ntctx_patched) return;
-    const char *env = getenv("MW19_CA_NTCTX_GUARD");
-    if (env && env[0] == '0') { g_ntctx_patched = 1; return; }
+    if (!g_ntctx_guard_enabled && !g_unwind_fix_enabled) { g_ntctx_patched = 1; return; }
 
     uint64_t base = find_ntdll_base();
     if (!base) return;
@@ -721,16 +824,14 @@ static void try_patch_ntdll_null_ctx(void)
     }
 
     uint32_t rva_get = 0, rva_set = 0, rva_unwind = 0;
-    const char *ue_env = getenv("MW19_CA_UNWIND_FIX");
-    int want_unwind_fix = (!ue_env || ue_env[0] != '0');
     for (uint32_t i = 0; i < nnames; i++) {
         uint32_t nrva = 0;
         if (!safe_read(base + names_rva + i * 4, &nrva, 4)) continue;
         char fn[40]; memset(fn, 0, sizeof(fn));
         if (!safe_read(base + nrva, fn, sizeof(fn) - 1)) continue;
-        if (strcmp(fn, "NtGetContextThread") == 0 ||
-            strcmp(fn, "NtSetContextThread") == 0 ||
-            (want_unwind_fix && strcmp(fn, "RtlUnwindEx") == 0)) {
+        if ((g_ntctx_guard_enabled &&
+             (strcmp(fn, "NtGetContextThread") == 0 || strcmp(fn, "NtSetContextThread") == 0)) ||
+            (g_unwind_fix_enabled && strcmp(fn, "RtlUnwindEx") == 0)) {
             uint16_t ord = 0; uint32_t frva = 0;
             if (safe_read(base + ords_rva + i * 2, &ord, 2) &&
                 safe_read(base + funcs_rva + (uint32_t)ord * 4, &frva, 4)) {
@@ -738,7 +839,8 @@ static void try_patch_ntdll_null_ctx(void)
                 else if (fn[2] == 'G') rva_get = frva;
                 else if (fn[2] == 'S') rva_set = frva;
             }
-            if (rva_get && rva_set && (!want_unwind_fix || rva_unwind)) break;
+            if ((!g_ntctx_guard_enabled || (rva_get && rva_set)) &&
+                (!g_unwind_fix_enabled || rva_unwind)) break;
         }
     }
     if (!rva_get && !rva_set && !rva_unwind) return;
@@ -1338,6 +1440,7 @@ static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, 
     for (uint32_t i = 0; i < symtab->nsyms; i++) {
         uint32_t strx = syms[i].n_un.n_strx;
         if (!strx || strx >= symtab->strsize) continue;
+        if ((syms[i].n_type & N_STAB) != 0) continue;
         if ((syms[i].n_type & N_TYPE) != N_SECT) continue;
         if (strcmp(strs + strx, target) == 0) {
             return (uint64_t)((intptr_t)syms[i].n_value + slide);
@@ -1348,9 +1451,10 @@ static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, 
 
 static void try_hook_libca_got(void)
 {
-    if ((g_ca_hooked && g_fi_hooked && (!g_ss_enabled || g_ss_got_hooked)) || !g_libca_mh || !g_orig_determine_action) return;
+    if ((g_ca_hooked && g_fi_hooked && (!g_ss_enabled || g_ss_got_hooked)) || !g_libca_mh ||
+        (!g_orig_determine_action && !g_orig_framework_init)) return;
 
-    uint64_t target_addr = (uint64_t)(uintptr_t)g_orig_determine_action & 0x0000FFFFFFFFFFFFULL;
+    uint64_t target_addr = g_orig_determine_action ? ((uint64_t)(uintptr_t)g_orig_determine_action & 0x0000FFFFFFFFFFFFULL) : 0;
     uint64_t fi_addr  = g_orig_framework_init ? ((uint64_t)(uintptr_t)g_orig_framework_init & 0x0000FFFFFFFFFFFFULL) : 0;
     uint64_t x86_addr = g_orig_convert_to_x86 ? ((uint64_t)(uintptr_t)g_orig_convert_to_x86 & 0x0000FFFFFFFFFFFFULL) : 0;
     uint64_t arm_addr = g_orig_convert_to_arm ? ((uint64_t)(uintptr_t)g_orig_convert_to_arm & 0x0000FFFFFFFFFFFFULL) : 0;
@@ -1377,7 +1481,7 @@ static void try_hook_libca_got(void)
                     uint64_t val = 0;
                     if (!safe_read(slot_addr, &val, sizeof(val))) continue;
                     uint64_t stripped = val & 0x0000FFFFFFFFFFFFULL;
-                    if (!g_ca_hooked && stripped == target_addr) {
+                    if (!g_ca_hooked && target_addr && stripped == target_addr) {
                         uint64_t repl = (uint64_t)(uintptr_t)&my_determine_action;
                         if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0)) {
                             fprintf(stderr, "[mw19-ca] hooked libcrossarchitecture.so determine_action GOT slot\n");
@@ -1417,10 +1521,17 @@ static void try_hook_libca_got(void)
 static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
 {
     if (!mh || mh->magic != MH_MAGIC_64) return;
-    if (g_ca_hooked && g_fi_hooked && (!g_ss_enabled || g_ss_got_hooked) && g_tess_patched && g_orig_invalidate_region) return;
+    if (g_ca_hooked && g_fi_hooked && (!g_ss_enabled || g_ss_got_hooked) &&
+        g_tess_patched && g_orig_invalidate_region &&
+        (g_ca_mic_patched || g_mic_capture_enabled)) return;
 
     Dl_info dli;
     if (!dladdr(mh, &dli) || !dli.dli_fname) return;
+
+    /* 0. CoreAudio eCapture Direct Scanout guard (MW19 SP default; IW8-Mod opt-in) */
+    if (!g_ca_mic_patched && !g_mic_capture_enabled && strcasestr(dli.dli_fname, "winecoreaudio.so")) {
+        try_guard_coreaudio_capture((const struct mach_header_64 *)mh, slide);
+    }
 
     /* 1. Capture CrossArchitecture.framework symbols even if opened RTLD_LOCAL */
     if (!g_cafw_base && strcasestr(dli.dli_fname, "CrossArchitecture.framework")) {
@@ -2095,6 +2206,12 @@ __attribute__((constructor))
 static void mw19_ca_init(void)
 {
     if (!is_mw19_process()) return;
+    const char *ncg = getenv("MW19_CA_NTCTX_GUARD");
+    if (ncg && ncg[0] == '0') g_ntctx_guard_enabled = 0;
+    const char *uwf = getenv("MW19_CA_UNWIND_FIX");
+    if (uwf && uwf[0] == '0') g_unwind_fix_enabled = 0;
+    if (!g_ntctx_guard_enabled && !g_unwind_fix_enabled) g_ntctx_patched = 1;
+
     /* Only the two verified executables and the matching translator can use
      * the new boundary. Tier A ntdll.dll guards remain active across ABI updates. */
     const char *abi = getenv("SIL_IW8_CA_ABI");
@@ -2102,10 +2219,6 @@ static void mw19_ca_init(void)
     if (!g_is_verified_abi) {
         g_sp_align_enabled = 0;
         g_fs_promote_enabled = 0;
-        const char *ncg = getenv("MW19_CA_NTCTX_GUARD");
-        if (ncg && ncg[0] == '0') {
-            g_fi_hooked = 1;
-        }
     }
     /* Only the launcher's hash-verified MW 1.67 / GPTK 4.0b4 ABI can opt in.
      * A process-wide environment override must never enable this on IW8-Mod. */
@@ -2119,8 +2232,20 @@ static void mw19_ca_init(void)
     if (fsp && fsp[0] == '0') g_fs_promote_enabled = 0;
     const char *spa = getenv("MW19_CA_SP_ALIGN");
     if (spa && spa[0] == '0') g_sp_align_enabled = 0;
+    if (!g_ntctx_guard_enabled && !g_unwind_fix_enabled &&
+        !g_sp_align_enabled && !g_fs_promote_enabled && !g_ss_enabled) {
+        g_fi_hooked = 1;
+    }
     const char *sff = getenv("MW19_CA_SHADOW_FF25");
     if (sff && sff[0] == '0') g_shadow_ff25_enabled = 0;
+    g_is_iw8mod = is_iw8mod_app();
+    if (g_is_iw8mod) {
+        const char *imc = getenv("IW8MOD_MIC_CAPTURE");
+        g_mic_capture_enabled = (imc && imc[0] == '0' && imc[1] == '\0') ? 0 : 1;
+    } else {
+        const char *mmc = getenv("MW19_MIC_CAPTURE");
+        g_mic_capture_enabled = (mmc && mmc[0] == '1') ? 1 : 0;
+    }
     const char *dbg = getenv("MW19_CA_DEBUG");
     if (dbg && dbg[0] && dbg[0] != '0') g_debug_enabled = 1;
     _dyld_register_func_for_add_image(on_dyld_image_added);

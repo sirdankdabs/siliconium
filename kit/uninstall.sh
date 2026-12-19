@@ -182,12 +182,15 @@ waw)
   stop_games
   step "Removing the World at War setup"
   forget WAW_DIR
+  trash "$home/cache/t4"
   step "World at War can be set up again"
   ;;
 bo1)
   stop_games
   step "Removing the Black Ops setup"
   forget BO1_DIR
+  trash "$home/cache/bo1"
+  trash "$home/cache/bo1-mp"
   trash "$home/cache/plutonium-bootstrapper-win32.dxvk-cache"
   for f in "$home"/engine/lib64/mvkcache.bin.*; do trash "$f"; done
   step "Black Ops can be set up again"
@@ -224,7 +227,13 @@ bo2c)
   forget BO2C_DIR
   trash "$home/prefix-bo2c"
   trash "$home/prefix-steamless"
-  trash "$home/campaign"
+  # Keep $home/campaign and $home/campaign/wineserver: Steam, Battle.net,
+  # BO3 Mod Tools and Own Files share that wineserver symlink.
+  for _f in "$home/campaign"/*; do
+    [ -L "$_f" ] || [ -e "$_f" ] || continue
+    [ "${_f##*/}" = wineserver ] && continue
+    trash "$_f"
+  done
   step "The campaign can be set up again"
   ;;
 bo2)
@@ -237,12 +246,14 @@ iw5)
   stop_games
   step "Removing the Modern Warfare 3 setup"
   forget IW5_DIR
+  trash "$home/cache/iw5"
   step "Modern Warfare 3 can be set up again"
   ;;
 iw4)
   stop_games
   step "Removing the Modern Warfare 2 setup"
   forget IW4_DIR
+  trash "$home/cache/iw4"
   step "Modern Warfare 2 can be set up again"
   ;;
 cod4x)
@@ -315,8 +326,10 @@ iw8mod|mw19)
     # Stop 1.44 with the same engines before moving any shared runtime.
     stop_iw8_server "$home/prefix-iw8-144" "$home/cache/iw8-gptk4-engine" "$home/engine"
     stop_iw8_server "$home/prefix-iw8-crossarch-144" "$home/cache/iw8-crossarch-engine"
-    pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
-    pkill -TERM -f 'iw8-fex-engine/MetalSharp-Wine\.app' 2>/dev/null || true
+    if is_default_home; then
+      pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
+      pkill -TERM -f 'iw8-fex-engine/MetalSharp-Wine\.app' 2>/dev/null || true
+    fi
     forget '[[:space:]]*IW8MOD_[A-Z0-9_]*[[:space:]]*'
     trash "$home/prefix-iw8-144"
     trash "$home/prefix-iw8-crossarch-144"
@@ -362,6 +375,11 @@ coldwar)
   trash "$home/cache/coldwar-crossarch"
   trash "$home/t9mod"
   trash "$home/cache/t9mod"
+  trash "$home/.t9-previous"
+  for _t9 in "$home"/.t9-recovered-*; do
+    [ -L "$_t9" ] || [ -e "$_t9" ] || continue
+    trash "$_t9"
+  done
   trash_coldwar_metal
   trash "$home/logs/coldwar"
   for log in "$home/logs/coldwar.log" "$home/logs/coldwar-wineboot.log" "$home/logs/coldwar"-*-wineboot.log; do
@@ -411,13 +429,15 @@ bo7)
   trash "$home/prefix-bo7-crossarch"
   trash_iw8_engine "$home/cache/bo7-crossarch-engine"
   trash "$home/cache/bo7-crossarch"
-  trash "$home/cache/bo7-crossarch-downloads"
+  # Keep $home/cache/bo7-crossarch-downloads on single-game BO7 reset: it is
+  # the shared CrossArch Wine 12 archive cache used by BO7/MW19/CW/BO6/MW4.
   trash "$home/prefix-bo7-fex"
   trash "$home/prefix-bo7-fex.linuxhost-home"
   trash_iw8_engine "$home/cache/bo7-kronos-wine"
   trash_bo7_metal
   trash "$home/logs/bo7-kronos"
-  for log in "$home/logs/bo7-kronos.log" "$home/logs/bo7-kronos-wineboot.log" "$home/logs/bo7-kronos"-*-wineboot.log; do
+  for log in "$home/logs/bo7-kronos.log" "$home/logs/bo7-kronos-wineboot.log" "$home/logs/bo7-kronos"-*-wineboot.log \
+             "$home/logs/bo7-wineboot.log" "$home/logs/bo7"-*-wineboot.log; do
     trash "$log"
   done
   step "Black Ops 7 runtime can be set up again (game files were kept)"
@@ -445,15 +465,19 @@ mw4)
   step "Modern Warfare 4 runtime can be set up again (game files were kept)"
   ;;
 iw6)
-  [ ! -d "$home/prefix-iw6" ] ||
-    WINEPREFIX="$home/prefix-iw6" "$home/engine/bin/wineserver" -k 2>/dev/null
+  if [ -d "$home/prefix-iw6" ] && [ -x "$home/engine/bin/wineserver" ]; then
+    WINEPREFIX="$home/prefix-iw6" "$home/engine/bin/wineserver" -k 2>/dev/null || true
+    WINEPREFIX="$home/prefix-iw6" "$home/engine/bin/wineserver" -w 2>/dev/null || true
+  fi
   step "Removing the Ghosts campaign setup"
-  forget IW6_DIR IW6_ASYNC IW6_FRAME_PACING IW6_CAPTURE_DISPLAY IW6_MAXFPS
+  forget IW6_DIR IW6_ASYNC IW6_FRAME_PACING IW6_MAXFPS IW6_TUNE IW6_GPU_ID
   trash "$home/prefix-iw6"
   step "Ghosts can be set up again"
   ;;
 all)
   stop_games
+  stop_iw8_server "$home/prefix-iw6" "$home/engine"
+  stop_iw8_server "$home/prefix-battlenet" "$home/engine"
   stop_iw8_server "$home/prefix-mw19-native" "$home/cache/mw19-native-engine" "$home/engine"
   stop_iw8_server "$home/prefix-mw19-crossarch" "$home/cache/mw19-crossarch-engine"
   stop_iw8_server "$home/prefix-iw8" "$home/cache/iw8-gptk4-engine" "$home/engine"
@@ -467,7 +491,7 @@ all)
   stop_iw8_server "$home/prefix-bo7-crossarch" "$home/cache/bo7-crossarch-engine"
   stop_iw8_server "$home/prefix-mw4-crossarch" "$home/cache/mw4-crossarch-engine"
   step "Removing the engine, Plutonium, Direct3D 12 runtimes and settings"
-  for d in engine prefix \
+  for d in engine prefix prefix-iw6 battlenet \
            prefix-mw19-native prefix-mw19-crossarch \
            prefix-iw8 prefix-iw8-144 prefix-iw8-crossarch prefix-iw8-crossarch-144 \
            prefix-iw8-fex prefix-iw8-fex.linuxhost-home prefix-iw8-fex-144 prefix-iw8-fex-144.linuxhost-home \
@@ -475,9 +499,18 @@ all)
            prefix-bo6-crossarch \
            prefix-bo7-native prefix-bo7-crossarch prefix-bo7-fex prefix-bo7-fex.linuxhost-home \
            prefix-mw4-crossarch \
-           t9mod cache logs downloads; do
+           t9mod logs downloads; do
     trash "$home/$d"
   done
+  # Preserve user-imported Apple GPTK 4 ($home/cache/gptk4) across full resets.
+  if [ -d "$home/cache" ] && [ ! -L "$home/cache" ]; then
+    for _c in "$home/cache"/* "$home/cache"/.*; do
+      case "${_c##*/}" in .|..|gptk4) continue ;; esac
+      [ -L "$_c" ] || [ -e "$_c" ] || continue
+      trash "$_c"
+    done
+    rmdir "$home/cache" 2>/dev/null || true
+  fi
   trash_iw8_metal mw19
   trash_iw8_metal iw8mod
   trash_iw8_metal iw8mod.144

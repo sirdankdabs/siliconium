@@ -1,0 +1,108 @@
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -681,12 +681,30 @@
+     return status;
+ }
+ 
++/* Keep these calls indirect so the ARM64EC compiler emits an x64 exit thunk.
++ * During an exception, the emulator's upper halves may differ from V16..31.
++ * Only transfer the upper halves. The usual CONTEXT path owns XMM0..15. */
++extern void WINAPI save_ymm_high( void *high ) asm("save_ymm_high");
++extern void WINAPI restore_ymm_high( const void *high ) asm("restore_ymm_high");
++
++static inline void prepare_ymm_return( const ARM64_NT_CONTEXT *arm_ctx )
++{
++    void (WINAPI *volatile restore)( const void * ) = restore_ymm_high;
++
++    const DWORD flags = CONTEXT_ARM64_CONTROL | CONTEXT_ARM64_FLOATING_POINT_HIGH;
++
++    if ((arm_ctx->ContextFlags & flags) == flags && __os_arm64x_dispatch_call_no_redirect &&
++        !RtlIsEcCode( arm_ctx->Pc ) && RtlGetEnabledExtendedFeatures( XSTATE_MASK_AVX ))
++        restore( &arm_ctx->V[16] );
++}
++
+ NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
+ {
+     ARM64_NT_CONTEXT arm_ctx;
+     NTSTATUS status;
+ 
+     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
++    prepare_ymm_return( &arm_ctx );
+     return syscall_NtContinue( &arm_ctx, alertable );
+ }
+ 
+@@ -696,6 +714,7 @@
+     NTSTATUS status;
+ 
+     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
++    prepare_ymm_return( &arm_ctx );
+     return syscall_NtContinueEx( &arm_ctx, args );
+ }
+ 
+@@ -1377,6 +1396,18 @@
+     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
+     init_xcontext( context, arm_ctx );
+     if (pResetToConsistentState) pResetToConsistentState( rec, &context->c.AMD64_Context, arm_ctx );
++    /* Only an active emulation transition has live x64 state to save. */
++    if (get_arm64ec_cpu_area() && get_arm64ec_cpu_area()->InSimulation &&
++        __os_arm64x_dispatch_call_no_redirect && !RtlIsEcCode( context->c.Pc ) &&
++        (context->c.ContextFlags & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
++    {
++        void (WINAPI *volatile save)( void * ) = save_ymm_high;
++        XSTATE *xs = (XSTATE *)(((ULONG_PTR)context->xs + 63) & ~63ull);
++
++        if (context->c_ex.XState.Offset == (char *)xs - (char *)&context->c_ex &&
++            context->c_ex.XState.Length == sizeof(*xs) && (xs->Mask & XSTATE_MASK_AVX))
++            save( &xs->YmmContext );
++    }
+     /* call x64 dispatcher if the thunk or the function pointer was modified,
+      * or if the translator left InSimulation set after ResetToConsistentState
+      * (crossing ExitToX64 -> x64 ret -> host boundary clears both InSimulation
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -124,6 +124,45 @@
+ 
+ #ifdef __arm64ec_x64__
+ 
++/* XSTATE stores just the high 128 bits of each AVX register. */
++__ASM_GLOBAL_FUNC( save_ymm_high,
++                   "vextractf128 $1,%ymm0,0(%rcx)\n\t"
++                   "vextractf128 $1,%ymm1,16(%rcx)\n\t"
++                   "vextractf128 $1,%ymm2,32(%rcx)\n\t"
++                   "vextractf128 $1,%ymm3,48(%rcx)\n\t"
++                   "vextractf128 $1,%ymm4,64(%rcx)\n\t"
++                   "vextractf128 $1,%ymm5,80(%rcx)\n\t"
++                   "vextractf128 $1,%ymm6,96(%rcx)\n\t"
++                   "vextractf128 $1,%ymm7,112(%rcx)\n\t"
++                   "vextractf128 $1,%ymm8,128(%rcx)\n\t"
++                   "vextractf128 $1,%ymm9,144(%rcx)\n\t"
++                   "vextractf128 $1,%ymm10,160(%rcx)\n\t"
++                   "vextractf128 $1,%ymm11,176(%rcx)\n\t"
++                   "vextractf128 $1,%ymm12,192(%rcx)\n\t"
++                   "vextractf128 $1,%ymm13,208(%rcx)\n\t"
++                   "vextractf128 $1,%ymm14,224(%rcx)\n\t"
++                   "vextractf128 $1,%ymm15,240(%rcx)\n\t"
++                   "ret" )
++
++__ASM_GLOBAL_FUNC( restore_ymm_high,
++                   "vinsertf128 $1,0(%rcx),%ymm0,%ymm0\n\t"
++                   "vinsertf128 $1,16(%rcx),%ymm1,%ymm1\n\t"
++                   "vinsertf128 $1,32(%rcx),%ymm2,%ymm2\n\t"
++                   "vinsertf128 $1,48(%rcx),%ymm3,%ymm3\n\t"
++                   "vinsertf128 $1,64(%rcx),%ymm4,%ymm4\n\t"
++                   "vinsertf128 $1,80(%rcx),%ymm5,%ymm5\n\t"
++                   "vinsertf128 $1,96(%rcx),%ymm6,%ymm6\n\t"
++                   "vinsertf128 $1,112(%rcx),%ymm7,%ymm7\n\t"
++                   "vinsertf128 $1,128(%rcx),%ymm8,%ymm8\n\t"
++                   "vinsertf128 $1,144(%rcx),%ymm9,%ymm9\n\t"
++                   "vinsertf128 $1,160(%rcx),%ymm10,%ymm10\n\t"
++                   "vinsertf128 $1,176(%rcx),%ymm11,%ymm11\n\t"
++                   "vinsertf128 $1,192(%rcx),%ymm12,%ymm12\n\t"
++                   "vinsertf128 $1,208(%rcx),%ymm13,%ymm13\n\t"
++                   "vinsertf128 $1,224(%rcx),%ymm14,%ymm14\n\t"
++                   "vinsertf128 $1,240(%rcx),%ymm15,%ymm15\n\t"
++                   "ret" )
++
+ /**************************************************************************
+  *		invoke_arm64ec_syscall
+  *

@@ -1,123 +1,45 @@
 # Cold War uses the same verified ARM64 Wine base and overlay as MW2019.
 # Only read shared downloads. All updates, setup and recovery are title-local.
+if [ -n "${kit:-}" ]; then
+  [ -f "$kit/tools/dx12-common.sh" ] && . "$kit/tools/dx12-common.sh"
+  [ -f "$kit/tools/dx12-display.sh" ] && . "$kit/tools/dx12-display.sh"
+  [ -f "$kit/tools/crossarch-engine.sh" ] && . "$kit/tools/crossarch-engine.sh"
+fi
+
 coldwar_macos_version() {
-  if [ "${COLDWAR_OS_VERSION+x}" = x ]; then
-    printf '%s\n' "$COLDWAR_OS_VERSION"
-  else
-    SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null || echo "15.0"
-  fi
+  sil_ca_macos_version COLDWAR_OS_VERSION
 }
 
 coldwar_macos_is_27_3_plus() {
-  local v=${1:-} re='^([0-9]+)\.([0-9]+)'
-  [ -n "$v" ] || v=$(coldwar_macos_version)
-  v=${v#v}
-  if [[ "$v" =~ $re ]]; then
-    local maj=$((10#${BASH_REMATCH[1]})) min=$((10#${BASH_REMATCH[2]}))
-    [ "$maj" -gt 27 ] || { [ "$maj" -eq 27 ] && [ "$min" -ge 3 ]; }
-    return $?
-  fi
-  return 1
+  sil_ca_macos_is_27_3_plus "${1:-$(coldwar_macos_version)}"
 }
 
 coldwar_os_build() {
-  local raw="" clean=""
-  if [ "${COLDWAR_OS_BUILD+x}" = x ]; then
-    raw="$COLDWAR_OS_BUILD"
-  elif type sysctl >/dev/null 2>&1; then
-    raw=$(sysctl -n kern.osversion 2>/dev/null || true)
-  elif [ -x /usr/sbin/sysctl ]; then
-    raw=$(/usr/sbin/sysctl -n kern.osversion 2>/dev/null || true)
-  fi
-  clean=$(printf '%s' "$raw" | LC_ALL=C tr -cd 'A-Za-z0-9')
-  if [ -n "$clean" ]; then
-    printf '%s\n' "$clean"
-  fi
-  return 0
+  sil_dx12_os_build COLDWAR_OS_BUILD
 }
 
 coldwar_gptk4_bin() {
-  local gdir="${1:-${gptk:-${home:-}/cache/gptk4}}"
-  local fw="$gdir/D3DMetal.framework"
-  if [ -f "$fw/Versions/A/D3DMetal" ]; then
-    printf '%s\n' "$fw/Versions/A/D3DMetal"
-  elif [ -f "$fw/D3DMetal" ]; then
-    printf '%s\n' "$fw/D3DMetal"
-  fi
+  sil_ca_gptk4_bin "${1:-${gptk:-${home:-}/cache/gptk4}}"
 }
 
 coldwar_gptk4_ca_bin() {
-  local gdir="${1:-${gptk:-${home:-}/cache/gptk4}}"
-  local fw="$gdir/CrossArchitecture.framework"
-  if [ -s "$fw/Versions/A/CrossArchitecture" ]; then
-    printf '%s\n' "$fw/Versions/A/CrossArchitecture"
-  elif [ -s "$fw/CrossArchitecture" ]; then
-    printf '%s\n' "$fw/CrossArchitecture"
-  fi
+  sil_ca_gptk4_ca_bin "${1:-${gptk:-${home:-}/cache/gptk4}}"
 }
 
 coldwar_has_metalfx_dll() {
-  local gdir="${1:-${gptk:-${home:-}/cache/gptk4}}"
-  [ -s "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll" ]
+  sil_ca_has_metalfx_dll aarch64-windows "${1:-${gptk:-${home:-}/cache/gptk4}}"
 }
 
 coldwar_gptk4_version() {
-  local gdir="${1:-${gptk:-${home:-}/cache/gptk4}}"
-  local bin=""
-  if [ -f "$gdir/VERSION" ]; then
-    tr -d '\r\n' < "$gdir/VERSION"
-    printf '\n'
-    return 0
-  fi
-  bin=$(coldwar_gptk4_bin "$gdir")
-  [ -n "$bin" ] || return 0
-  /usr/bin/strings "$bin" 2>/dev/null | awk '/PROJECT:D3DMetal-/ && !found { sub(/.*PROJECT:/, ""); print; found=1 }'
+  sil_ca_gptk4_version "${1:-${gptk:-${home:-}/cache/gptk4}}"
 }
 
 coldwar_gptk4_is_older_than_4_0b4() {
-  local v=${1:-} re='^([0-9]+)\.([0-9]+)(\.([0-9]+))?(([ab]|rc)([0-9]+))?($|[^0-9])'
-  v=${v#D3DMetal-}
-  local maj min patch=0 tag="" pre=0
-  if [[ "$v" =~ $re ]]; then
-    maj=$((10#${BASH_REMATCH[1]}))
-    min=$((10#${BASH_REMATCH[2]}))
-    [ -n "${BASH_REMATCH[4]:-}" ] && patch=$((10#${BASH_REMATCH[4]}))
-    tag="${BASH_REMATCH[6]:-}"
-    [ -n "${BASH_REMATCH[7]:-}" ] && pre=$((10#${BASH_REMATCH[7]}))
-    [ "$maj" -lt 4 ] && return 0
-    [ "$maj" -gt 4 ] && return 1
-    [ "$min" -gt 0 ] && return 1
-    [ "$patch" -gt 0 ] && return 1
-    case "$tag" in
-      a) return 0 ;;
-      b) [ "$pre" -lt 4 ] && return 0 || return 1 ;;
-      rc|"") return 1 ;;
-    esac
-  fi
-  return 1
+  [ "$(sil_ca_gptk4_compare_4_0b4 "${1:-}")" = "older" ]
 }
 
 coldwar_gptk4_is_newer_than_4_0b4() {
-  local v=${1:-} re='^([0-9]+)\.([0-9]+)(\.([0-9]+))?(([ab]|rc)([0-9]+))?($|[^0-9])'
-  v=${v#D3DMetal-}
-  local maj min patch=0 tag="" pre=0
-  if [[ "$v" =~ $re ]]; then
-    maj=$((10#${BASH_REMATCH[1]}))
-    min=$((10#${BASH_REMATCH[2]}))
-    [ -n "${BASH_REMATCH[4]:-}" ] && patch=$((10#${BASH_REMATCH[4]}))
-    tag="${BASH_REMATCH[6]:-}"
-    [ -n "${BASH_REMATCH[7]:-}" ] && pre=$((10#${BASH_REMATCH[7]}))
-    [ "$maj" -gt 4 ] && return 0
-    [ "$maj" -lt 4 ] && return 1
-    [ "$min" -gt 0 ] && return 0
-    [ "$patch" -gt 0 ] && return 0
-    case "$tag" in
-      a) return 1 ;;
-      b) [ "$pre" -gt 4 ] && return 0 || return 1 ;;
-      rc|"") return 0 ;;
-    esac
-  fi
-  return 1
+  [ "$(sil_ca_gptk4_compare_4_0b4 "${1:-}")" = "newer" ]
 }
 
 coldwar_warn_gptk4_compat() {   # <gptk4_ver> <ca_abi> [log_file] [os_ver] [use_ca_nop]
@@ -243,31 +165,15 @@ coldwar_graphics() {
 }
 
 coldwar_controllers() {
-  # winedevice.exe is a background LSUIElement service: enable GCController
-  # background event delivery so SDL2's MFI driver works without foreground focus.
-  export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS="${SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:-1}"
-  if [ -z "${SDL_JOYSTICK_HIDAPI+x}" ]; then
-    # Without macOS Input Monitoring, SDL2's HIDAPI driver claims PS4/PS5/Switch
-    # away from GCController (MFI) and then fails to open Bluetooth HID with
-    # kIOReturnNotPermitted. Fall back to MFI + IOKit when not granted.
-    if /usr/bin/python3 -I -c 'import ctypes, sys; cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"); cg.CGPreflightListenEventAccess.restype = ctypes.c_bool; sys.exit(0 if cg.CGPreflightListenEventAccess() else 1)' 2>/dev/null; then
-      export SDL_JOYSTICK_HIDAPI_PS4="${SDL_JOYSTICK_HIDAPI_PS4:-1}"
-      export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE="${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:-1}"
-      export SDL_JOYSTICK_HIDAPI_PS5="${SDL_JOYSTICK_HIDAPI_PS5:-1}"
-      export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE="${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE:-1}"
-      export SDL_JOYSTICK_HIDAPI_SWITCH="${SDL_JOYSTICK_HIDAPI_SWITCH:-1}"
-    else
-      export SDL_JOYSTICK_HIDAPI=0
-    fi
-  fi
+  declare -F sil_ca_setup_controller_env >/dev/null 2>&1 || . "$kit/tools/crossarch-controllers.sh"
+  sil_ca_setup_controller_env
 }
 
 coldwar_engine_sig() {
-  local digest="${1:-8e927ee9cb8aa65085f4e354042c2a52ac076a5380bafd7977c8e4ba314721c0}"
+  local digest="${1:-$SIL_CA_WINE_SHA256}"
   local gdir="${gptk:-${home:-}/cache/gptk4}"
   local ov="${overlay:-${kit:-}/payload/bo7/crossarch-overlay.tar.xz}"
-  local ca_bin="" f sig_files=()
-  type sil_digest_files >/dev/null 2>&1 || . "$kit/tools/digest.sh"
+  local ca_bin="" f header sig_files=()
   ca_bin=$(coldwar_gptk4_ca_bin "$gdir")
   sig_files=("$ov" "$gdir/external/libd3dshared.dylib")
   [ -n "$ca_bin" ] && sig_files+=("$ca_bin")
@@ -282,22 +188,17 @@ coldwar_engine_sig() {
     [ -f "$f" ] || continue
     sig_files+=("$f")
   done
-  {
-    printf 'coldwar-arm64-v2\n%s\n' "$digest"
-    cat "$gdir/VERSION" 2>/dev/null || true
-    sil_digest_files "${sig_files[@]}"
-  } | /usr/bin/openssl dgst -sha256 -r | awk '{print $1}'
+  header=$(printf 'coldwar-arm64-v2\n%s\n' "$digest"; cat "$gdir/VERSION" 2>/dev/null || true)
+  sil_ca_engine_sig "${header}"$'\n' "${sig_files[@]}"
 }
 
 coldwar_prepare_engine() (
   set -euo pipefail
-  local version=wine-macfixes-11.23-build7-macos-arm64
-  local digest=8e927ee9cb8aa65085f4e354042c2a52ac076a5380bafd7977c8e4ba314721c0
-  local archive="$version.tar.xz" stage="" top unix windows name f signature extra_ok=1
-  local source="$home/cache/bo7-crossarch-downloads/$archive"
-  local url="https://github.com/callumgare/wine-mac-builds/releases/download/$version/$archive"
-  . "$kit/tools/engine-swap.sh"
-  sil_recover_engine "$engine"
+  local version="$SIL_CA_WINE_VERSION" digest="$SIL_CA_WINE_SHA256" url="$SIL_CA_WINE_URL"
+  local archive="$version.tar.xz" stage="" top unix name f signature extra_ok=1
+  local source=""
+  . "$kit/tools/crossarch-controllers.sh"
+  sil_ca_recover_engine "$engine"
   signature=$(coldwar_engine_sig "$digest")
   [[ $signature =~ ^[0-9a-f]{64}$ ]] || die "Cannot verify the Cold War runtime."
   if [ -d "$engine/lib/wine/aarch64-unix" ] && [ -d "$engine/lib/wine/aarch64-windows" ]; then
@@ -331,90 +232,41 @@ coldwar_prepare_engine() (
      cmp -s "$engine/lib/wine/aarch64-windows/dxgi.dll" "$gptk/wine/aarch64-windows/dxgi.dll" &&
      cmp -s "$engine/lib/wine/aarch64-unix/libcrossarchitecture.so" "$gptk/wine/aarch64-unix/libcrossarchitecture.so" &&
      cmp -s "$engine/lib/wine/aarch64-windows/libcrossarchitecture.dll" "$gptk/wine/aarch64-windows/libcrossarchitecture.dll" &&
-     cmp -s "$engine/lib/wine/aarch64-windows/d3d12.dll" "$gptk/wine/aarch64-windows/d3d12.dll"; then
+     cmp -s "$engine/lib/wine/aarch64-windows/d3d12.dll" "$gptk/wine/aarch64-windows/d3d12.dll" &&
+     { [ ! -f "$engine/lib/wine/aarch64-unix/winebus.so" ] || sil_ca_winebus_has_sdl "$engine"; }; then
     return 0
   fi
   stage=$(mktemp -d "$engine.tmp.XXXXXX")
   trap 'if [[ -n $stage && $stage == "$engine".tmp.?????? ]]; then /bin/rm -rf "$stage"; fi' EXIT
-  if [ ! -f "$source" ] || [ "$(sil_digest_file "$source")" != "$digest" ]; then
-    source="$cache/$archive"
-    if [ ! -f "$source" ] || [ "$(sil_digest_file "$source")" != "$digest" ]; then
-      . "$kit/tools/dl-progress.sh"
-      sil_curl_progress "Downloading Wine ARM64 for Cold War" 172 "$stage/package" \
-        --proto '=https' -fsSL --retry 3 "$url" || die "Cannot download Wine ARM64."
-      [ "$(sil_digest_file "$stage/package")" = "$digest" ] || die "Wine ARM64 did not pass SHA-256 verification."
-      mv "$stage/package" "$source"
-    fi
-  fi
+  source=$(sil_ca_ensure_wine_archive "$home/cache/bo7-crossarch-downloads/$archive" "$cache/$archive" \
+    "$url" "$digest" "Downloading Wine ARM64 for Cold War" "$stage") ||
+    die "Cannot download or verify Wine ARM64."
   echo "==> Preparing Wine ARM64 and Apple GPTK 4 for Cold War"
   /usr/bin/tar -xJf "$source" -C "$stage"
   top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d -print -quit)
   [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Invalid Wine ARM64 package."
   unix="$top/lib/wine/aarch64-unix"
-  windows="$top/lib/wine/aarch64-windows"
   cp "$unix/winebus.so" "$stage/winebus.stock"
   /bin/bash "$kit/tools/crossarch-overlay.sh" "$overlay" "$top"
-  if ! /usr/bin/strings "$unix/winebus.so" | grep -F SDL_Init >/dev/null; then
-    mv "$stage/winebus.stock" "$unix/winebus.so"
-  fi
-  mkdir -p "$top/lib/external"
-  for name in CrossArchitecture.framework D3DMetal.framework; do
-    ln -sfn "$gptk/$name" "$top/lib/external/$name"
-  done
-  ln -sfn "$gptk/external/libd3dshared.dylib" "$top/lib/external/libd3dshared.dylib"
-  for f in "$gptk/wine/aarch64-unix/"*.so; do
-    [ -f "$f" ] || continue
-    name=${f##*/}
-    case "$name" in
-      d3d10.so|d3d11.so|d3d12.so|d3d12core.so|dxgi.so|nvapi64.so|nvngx-on-metalfx.so|nvngx.so|_nvngx.so) continue ;;
-    esac
-    rm -f "$unix/$name"
-    cp -f "$f" "$unix/$name"
-  done
-  for name in d3d10 d3d11 d3d12 d3d12core dxgi nvapi64 nvngx-on-metalfx; do
-    ln -sfn ../../external/libd3dshared.dylib "$unix/$name.so"
-  done
-  for f in "$gptk/wine/aarch64-windows/"*.dll; do
-    [ -f "$f" ] || continue
-    cp -f "$f" "$windows/${f##*/}"
-  done
-  if [ -s "$windows/nvngx-on-metalfx.dll" ]; then
-    for name in nvngx _nvngx; do
-      ln -sfn nvngx-on-metalfx.so "$unix/$name.so"
-      cp "$windows/nvngx-on-metalfx.dll" "$windows/$name.dll"
-    done
-  fi
+  sil_ca_restore_sdl_winebus "$top" "$stage/winebus.stock"
+  sil_ca_link_gptk4_runtime "$top" "$gptk" || die "Could not stage GPTK 4 modules for Cold War."
   [ -x "$top/bin/wineserver" ] && [ -s "$unix/d3d12.so" ] || die "Incomplete Cold War ARM64 runtime."
   printf '%s\n' "$signature" > "$top/.sil-coldwar-arm64"
-  sil_replace_engine "$engine" "$top" .sil-coldwar-arm64 bin/wine
+  sil_ca_swap_engine "$engine" "$top" .sil-coldwar-arm64 bin/wine
 )
 
 coldwar_server() {
   # Same Wine 12 msync recovery as MW19/MW4. Only the private wineserver
   # receives the recovery library. It is never inherited by game or manager.
   local recovery="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
-  [ -f "$recovery" ] || die "Missing ARM64 server support. Reinstall Siliconium."
   local rc=0
-  DYLD_INSERT_LIBRARIES="$recovery" "$WINESERVER" -p5 </dev/null >>"$log" 2>&1 || rc=$?
+  sil_ca_start_wineserver "$WINESERVER" -p5 "$recovery" "${COLDWAR_MSYNC_FIX:-1}" "$log" || rc=$?
   # The per-prefix server already running for T9 returns 2.
   case "$rc" in 0|2) cw_server_started=1 ;; *) die "Could not start Cold War's Wine server." ;; esac
 }
 
 coldwar_stop_wineserver() {
-  local ws=${1:-"${WINESERVER:-}"} wait_pid="" i=0 max_ticks="${COLDWAR_WS_STOP_TICKS:-25}"
-  [ -n "$ws" ] && [ -x "$ws" ] || return 0
-  "$ws" -k 2>/dev/null || true
-  "$ws" -w 2>/dev/null &
-  wait_pid=$!
-  while [ "$i" -lt "$max_ticks" ] && kill -0 "$wait_pid" 2>/dev/null; do
-    sleep 0.1
-    i=$((i + 1))
-  done
-  if kill -0 "$wait_pid" 2>/dev/null; then
-    "$ws" -k9 2>/dev/null || true
-    kill -TERM "$wait_pid" 2>/dev/null || true
-  fi
-  wait "$wait_pid" 2>/dev/null || true
+  sil_ca_stop_wineserver "${1:-${WINESERVER:-}}" "${COLDWAR_WS_STOP_TICKS:-25}"
 }
 
 coldwar_documents() {

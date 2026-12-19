@@ -1,0 +1,567 @@
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index d99a9a1..d051bb7 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -5887,6 +5887,9 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
+     enum server_fd_type type;
+     ULONG_PTR cvalue = apc ? 0 : (ULONG_PTR)apc_user;
+     BOOL send_completion = FALSE, async_read, timeout_init_done = FALSE;
++#ifdef __aarch64__
++    off_t read_start_pos = -1;
++#endif
+ 
+     TRACE( "(%p,%p,%p,%p,%p,%p,0x%08x,%p,%p)\n",
+            handle, event, apc, apc_user, io, buffer, length, offset, key );
+@@ -5926,6 +5929,10 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
+                 lseek( unix_handle, offset->QuadPart + result, SEEK_SET );
+ 
+             total = result;
++#ifdef __aarch64__
++            if (total && is_arm64ec() && (fcntl( unix_handle, F_GETFL ) & O_ACCMODE) == O_RDONLY)
++                apply_arm64x_file_view( unix_handle, buffer, total, offset->QuadPart );
++#endif
+             status = (total || !length) ? STATUS_SUCCESS : STATUS_END_OF_FILE;
+             goto done;
+         }
+@@ -5959,6 +5966,12 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
+         }
+     }
+ 
++#ifdef __aarch64__
++    if (type == FD_TYPE_FILE && is_arm64ec() &&
++        (fcntl( unix_handle, F_GETFL ) & O_ACCMODE) == O_RDONLY)
++        read_start_pos = lseek( unix_handle, 0, SEEK_CUR );
++#endif
++
+     for (;;)
+     {
+         if ((result = virtual_locked_read( unix_handle, (char *)buffer + total, length - total )) >= 0)
+@@ -5968,6 +5981,10 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
+             {
+                 if (total)
+                 {
++#ifdef __aarch64__
++                    if (read_start_pos >= 0)
++                        apply_arm64x_file_view( unix_handle, buffer, total, read_start_pos );
++#endif
+                     status = STATUS_SUCCESS;
+                     goto done;
+                 }
+@@ -6088,6 +6105,9 @@ NTSTATUS WINAPI NtReadFileScatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
+     enum server_fd_type type;
+     ULONG_PTR cvalue = apc ? 0 : (ULONG_PTR)apc_user;
+     BOOL send_completion = FALSE;
++#ifdef __aarch64__
++    off_t scatter_start_pos = -1;
++#endif
+ 
+     TRACE( "(%p,%p,%p,%p,%p,%p,0x%08x,%p,%p),partial stub!\n",
+            file, event, apc, apc_user, io, segments, length, offset, key );
+@@ -6105,6 +6125,12 @@ NTSTATUS WINAPI NtReadFileScatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
+         goto error;
+     }
+ 
++#ifdef __aarch64__
++    if (is_arm64ec() && (fcntl( unix_handle, F_GETFL ) & O_ACCMODE) == O_RDONLY)
++        scatter_start_pos = (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
++                            ? offset->QuadPart : lseek( unix_handle, 0, SEEK_CUR );
++#endif
++
+     while (length)
+     {
+         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
+@@ -6120,6 +6146,11 @@ NTSTATUS WINAPI NtReadFileScatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
+             break;
+         }
+         if (!result) break;
++#ifdef __aarch64__
++        if (scatter_start_pos >= 0)
++            apply_arm64x_file_view( unix_handle, (char *)segments->Buffer + pos, result,
++                                    scatter_start_pos + total );
++#endif
+         total += result;
+         length -= result;
+         if ((pos += result) == page_size)
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 81b5471..1e1e15a 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -345,6 +345,10 @@ extern void virtual_fill_image_information( const struct pe_image_info *pe_info,
+ extern void *get_builtin_so_handle( void *module );
+ extern NTSTATUS set_builtin_unixlib_name( void *module, const char *name );
+ extern BOOL is_emulated_code( ULONG_PTR ptr );
++#ifdef __aarch64__
++extern BOOL has_arm64x_file_view( int fd );
++extern void apply_arm64x_file_view( int fd, void *buffer, size_t size, off_t offset );
++#endif
+ 
+ extern NTSTATUS get_thread_ldt_entry( HANDLE handle, THREAD_DESCRIPTOR_INFORMATION *info, ULONG len );
+ extern void *get_native_context( CONTEXT *context );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 8faaac8..6a38497 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2791,6 +2791,424 @@ static void update_arm64x_mapping( struct file_view *view, IMAGE_NT_HEADERS *nt,
+     }
+ }
+ 
++struct arm64x_file_patch
++{
++    off_t         offset;
++    unsigned int  size;
++    unsigned char data[8];
++};
++
++struct arm64x_file_cache_entry
++{
++    dev_t                     dev;
++    ino_t                     ino;
++    off_t                     file_size;
++    time_t                    mtime_sec;
++    long                      mtime_nsec;
++    unsigned int              patch_count;
++    struct arm64x_file_patch *patches;
++    unsigned int              last_used;
++    BOOL                      valid;
++};
++
++#define ARM64X_FILE_CACHE_SIZE 64
++
++static pthread_mutex_t arm64x_file_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct arm64x_file_cache_entry arm64x_file_cache[ARM64X_FILE_CACHE_SIZE];
++static unsigned int arm64x_file_cache_tick;
++
++static BOOL pread_full( int fd, void *buf, size_t len, off_t offset )
++{
++    size_t pos = 0;
++
++    while (pos < len)
++    {
++        ssize_t res = pread( fd, (char *)buf + pos, len - pos, offset + pos );
++        if (res == -1)
++        {
++            if (errno == EINTR) continue;
++            return FALSE;
++        }
++        if (!res) return FALSE;
++        pos += (size_t)res;
++    }
++    return TRUE;
++}
++
++static off_t arm64x_rva_to_file_offset( ULONG rva, ULONG len, ULONG header_size,
++                                        const IMAGE_SECTION_HEADER *secs, WORD nsec, off_t file_size )
++{
++    WORD i;
++
++    if (!len || rva + len < rva) return (off_t)-1;
++    if ((off_t)rva + len <= header_size && (off_t)rva + len <= file_size) return (off_t)rva;
++
++    for (i = 0; i < nsec; i++)
++    {
++        ULONG va = secs[i].VirtualAddress;
++        ULONG raw = secs[i].PointerToRawData;
++        ULONG rsz = secs[i].SizeOfRawData;
++
++        if (!raw || rva < va) continue;
++        if (rva - va <= rsz && len <= rsz - (rva - va))
++        {
++            off_t fo = (off_t)raw + (rva - va);
++            if (fo <= file_size && (off_t)len <= file_size - fo) return fo;
++        }
++    }
++    return (off_t)-1;
++}
++
++static BOOL append_arm64x_patch( struct arm64x_file_patch **patches, unsigned int *count,
++                                 unsigned int *cap, off_t offset, unsigned int size, const void *data )
++{
++    struct arm64x_file_patch *p;
++
++    if (*count >= 4096 || size > sizeof(p->data)) return FALSE;
++    if (*count >= *cap)
++    {
++        unsigned int new_cap = *cap ? *cap * 2 : 16;
++        struct arm64x_file_patch *next = realloc( *patches, new_cap * sizeof(*next) );
++        if (!next) return FALSE;
++        *patches = next;
++        *cap = new_cap;
++    }
++    p = &(*patches)[(*count)++];
++    p->offset = offset;
++    p->size = size;
++    memset( p->data, 0, sizeof(p->data) );
++    if (data) memcpy( p->data, data, size );
++    return TRUE;
++}
++
++static void parse_arm64x_reloc_blocks( int fd, off_t file_size, ULONG header_size,
++                                       const IMAGE_SECTION_HEADER *secs, WORD nsec,
++                                       const char *block_data, size_t block_size,
++                                       struct arm64x_file_patch **patches_out, unsigned int *count_out )
++{
++    const char *cur = block_data, *end = block_data + block_size;
++    struct arm64x_file_patch *patches = NULL;
++    unsigned int count = 0, cap = 0;
++
++    while (cur + sizeof(IMAGE_BASE_RELOCATION) <= end)
++    {
++        const IMAGE_BASE_RELOCATION *reloc = (const IMAGE_BASE_RELOCATION *)cur;
++        const USHORT *rel, *rel_end;
++
++        if (!reloc->SizeOfBlock) break;
++        if (reloc->SizeOfBlock < sizeof(*reloc) || reloc->SizeOfBlock > (size_t)(end - cur)) break;
++
++        rel = (const USHORT *)(reloc + 1);
++        rel_end = (const USHORT *)(cur + (reloc->SizeOfBlock & ~1u));
++        while (rel < rel_end && *rel)
++        {
++            USHORT entry = *rel++;
++            USHORT off = entry & 0xfff;
++            USHORT type = (entry >> 12) & 3;
++            USHORT arg = entry >> 14;
++            ULONG rva = reloc->VirtualAddress + off;
++            unsigned int len;
++            off_t fo;
++
++            switch (type)
++            {
++            case IMAGE_DVRT_ARM64X_FIXUP_TYPE_ZEROFILL:
++                len = 1u << arg;
++                fo = arm64x_rva_to_file_offset( rva, len, header_size, secs, nsec, file_size );
++                if (fo >= 0 && !append_arm64x_patch( &patches, &count, &cap, fo, len, NULL )) goto fail;
++                break;
++            case IMAGE_DVRT_ARM64X_FIXUP_TYPE_VALUE:
++                len = 1u << arg;
++                if ((size_t)(rel_end - rel) * sizeof(USHORT) < len) goto done;
++                fo = arm64x_rva_to_file_offset( rva, len, header_size, secs, nsec, file_size );
++                if (fo >= 0 && !append_arm64x_patch( &patches, &count, &cap, fo, len, rel )) goto fail;
++                rel += len / sizeof(USHORT);
++                break;
++            case IMAGE_DVRT_ARM64X_FIXUP_TYPE_DELTA:
++            {
++                int val, cur_val;
++                unsigned int i;
++
++                if (rel >= rel_end) goto done;
++                val = (int)((unsigned int)*rel++ * ((arg & 2) ? 8 : 4));
++                if (arg & 1) val = -val;
++                fo = arm64x_rva_to_file_offset( rva, sizeof(cur_val), header_size, secs, nsec, file_size );
++                if (fo >= 0 && pread_full( fd, &cur_val, sizeof(cur_val), fo ))
++                {
++                    for (i = 0; i < count; i++)
++                    {
++                        if (patches[i].offset == fo && patches[i].size == sizeof(cur_val))
++                            memcpy( &cur_val, patches[i].data, sizeof(cur_val) );
++                    }
++                    cur_val += val;
++                    if (!append_arm64x_patch( &patches, &count, &cap, fo, sizeof(cur_val), &cur_val )) goto fail;
++                }
++                break;
++            }
++            default:
++                goto done;
++            }
++        }
++        cur += reloc->SizeOfBlock;
++    }
++
++done:
++    *patches_out = patches;
++    *count_out = count;
++    return;
++
++fail:
++    free( patches );
++    *patches_out = NULL;
++    *count_out = 0;
++}
++
++static void parse_arm64x_file_patches( int fd, off_t file_size,
++                                       struct arm64x_file_patch **patches_out, unsigned int *count_out )
++{
++    IMAGE_DOS_HEADER dos;
++    IMAGE_NT_HEADERS64 nt;
++    IMAGE_SECTION_HEADER secs[96];
++    IMAGE_LOAD_CONFIG_DIRECTORY64 cfg;
++    IMAGE_DYNAMIC_RELOCATION_TABLE table;
++    IMAGE_DATA_DIRECTORY lc_dir;
++    ULONG min_lc = offsetof( IMAGE_LOAD_CONFIG_DIRECTORY64, DynamicValueRelocTableSection ) +
++                   sizeof(cfg.DynamicValueRelocTableSection);
++    WORD nsec;
++    USHORT dvrt_sec;
++    ULONG dvrt_off;
++    off_t sec_off, lc_fo, t_fo;
++    char *dvrt_buf = NULL;
++    const char *ptr, *end;
++
++    *patches_out = NULL;
++    *count_out = 0;
++
++    if (file_size < (off_t)(sizeof(dos) + sizeof(nt))) return;
++    if (!pread_full( fd, &dos, sizeof(dos), 0 )) return;
++    if (dos.e_magic != IMAGE_DOS_SIGNATURE) return;
++    if (dos.e_lfanew < (LONG)sizeof(dos) || (off_t)dos.e_lfanew > file_size - (off_t)sizeof(nt)) return;
++
++    if (!pread_full( fd, &nt, sizeof(nt), dos.e_lfanew )) return;
++    if (nt.Signature != IMAGE_NT_SIGNATURE) return;
++    if (nt.FileHeader.Machine != IMAGE_FILE_MACHINE_ARM64) return;
++    if (nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
++    if (nt.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) return;
++    if (nt.FileHeader.SizeOfOptionalHeader <
++        offsetof( IMAGE_OPTIONAL_HEADER64, DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG + 1] ))
++        return;
++
++    nsec = nt.FileHeader.NumberOfSections;
++    if (!nsec || nsec > ARRAY_SIZE(secs)) return;
++
++    lc_dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
++    if (!lc_dir.VirtualAddress || lc_dir.Size < min_lc) return;
++
++    sec_off = (off_t)dos.e_lfanew + offsetof( IMAGE_NT_HEADERS64, OptionalHeader ) +
++              nt.FileHeader.SizeOfOptionalHeader;
++    if (sec_off > file_size || (off_t)nsec * (off_t)sizeof(secs[0]) > file_size - sec_off) return;
++    if (!pread_full( fd, secs, nsec * sizeof(secs[0]), sec_off )) return;
++
++    lc_fo = arm64x_rva_to_file_offset( lc_dir.VirtualAddress, min_lc,
++                                       nt.OptionalHeader.SizeOfHeaders, secs, nsec, file_size );
++    if (lc_fo < 0) return;
++    if (!pread_full( fd, &cfg, min_lc, lc_fo )) return;
++    if (cfg.Size < min_lc) return;
++
++    dvrt_sec = cfg.DynamicValueRelocTableSection;
++    dvrt_off = cfg.DynamicValueRelocTableOffset;
++    if (!dvrt_sec || dvrt_sec > nsec) return;
++    if (!secs[dvrt_sec - 1].PointerToRawData || dvrt_off >= secs[dvrt_sec - 1].SizeOfRawData) return;
++    if (secs[dvrt_sec - 1].SizeOfRawData - dvrt_off < sizeof(table)) return;
++
++    t_fo = (off_t)secs[dvrt_sec - 1].PointerToRawData + dvrt_off;
++    if (t_fo > file_size - (off_t)sizeof(table)) return;
++    if (!pread_full( fd, &table, sizeof(table), t_fo )) return;
++    if (!table.Size || table.Size > 0x100000) return;
++    if (table.Size > secs[dvrt_sec - 1].SizeOfRawData - dvrt_off - sizeof(table)) return;
++    if ((off_t)table.Size > file_size - (t_fo + (off_t)sizeof(table))) return;
++
++    if (!(dvrt_buf = malloc( table.Size ))) return;
++    if (!pread_full( fd, dvrt_buf, table.Size, t_fo + sizeof(table) ))
++    {
++        free( dvrt_buf );
++        return;
++    }
++
++    ptr = dvrt_buf;
++    end = dvrt_buf + table.Size;
++    switch (table.Version)
++    {
++    case 1:
++        while (ptr + sizeof(IMAGE_DYNAMIC_RELOCATION64) <= end)
++        {
++            const IMAGE_DYNAMIC_RELOCATION64 *dyn = (const IMAGE_DYNAMIC_RELOCATION64 *)ptr;
++            if (dyn->BaseRelocSize > (size_t)(end - (ptr + sizeof(*dyn)))) break;
++            if (dyn->Symbol == IMAGE_DYNAMIC_RELOCATION_ARM64X)
++            {
++                parse_arm64x_reloc_blocks( fd, file_size, nt.OptionalHeader.SizeOfHeaders, secs, nsec,
++                                           (const char *)(dyn + 1), dyn->BaseRelocSize,
++                                           patches_out, count_out );
++                break;
++            }
++            ptr += sizeof(*dyn) + dyn->BaseRelocSize;
++        }
++        break;
++    case 2:
++        while (ptr + sizeof(IMAGE_DYNAMIC_RELOCATION64_V2) <= end)
++        {
++            const IMAGE_DYNAMIC_RELOCATION64_V2 *dyn = (const IMAGE_DYNAMIC_RELOCATION64_V2 *)ptr;
++            if (dyn->HeaderSize < sizeof(*dyn) || dyn->HeaderSize > (size_t)(end - ptr)) break;
++            if (dyn->FixupInfoSize > (size_t)(end - (ptr + dyn->HeaderSize))) break;
++            if (dyn->Symbol == IMAGE_DYNAMIC_RELOCATION_ARM64X)
++            {
++                parse_arm64x_reloc_blocks( fd, file_size, nt.OptionalHeader.SizeOfHeaders, secs, nsec,
++                                           ptr + dyn->HeaderSize, dyn->FixupInfoSize,
++                                           patches_out, count_out );
++                break;
++            }
++            ptr += dyn->HeaderSize + dyn->FixupInfoSize;
++        }
++        break;
++    default:
++        break;
++    }
++    free( dvrt_buf );
++}
++
++static BOOL copy_arm64x_patches_out( const struct arm64x_file_cache_entry *entry,
++                                     struct arm64x_file_patch *stack_buf, unsigned int stack_cap,
++                                     struct arm64x_file_patch **heap_out, unsigned int *count_out )
++{
++    if (!entry->patch_count) return FALSE;
++    if (!count_out) return TRUE;
++    if (entry->patch_count <= stack_cap)
++    {
++        memcpy( stack_buf, entry->patches, entry->patch_count * sizeof(*stack_buf) );
++        *heap_out = NULL;
++    }
++    else
++    {
++        struct arm64x_file_patch *copy = malloc( entry->patch_count * sizeof(*copy) );
++        if (!copy) return FALSE;
++        memcpy( copy, entry->patches, entry->patch_count * sizeof(*copy) );
++        *heap_out = copy;
++    }
++    *count_out = entry->patch_count;
++    return TRUE;
++}
++
++static BOOL lookup_arm64x_file_patches( int fd, struct arm64x_file_patch *stack_buf, unsigned int stack_cap,
++                                        struct arm64x_file_patch **heap_out, unsigned int *count_out )
++{
++    struct stat st;
++    time_t mtime_sec;
++    long mtime_nsec = 0;
++    struct arm64x_file_patch *parsed = NULL;
++    unsigned int parsed_count = 0, i, victim = 0, oldest = ~0u;
++    BOOL ret;
++
++    if (!is_arm64ec()) return FALSE;
++    if (fstat( fd, &st ) == -1 || !S_ISREG( st.st_mode )) return FALSE;
++
++    mtime_sec = st.st_mtime;
++#ifdef HAVE_STRUCT_STAT_ST_MTIM
++    mtime_nsec = st.st_mtim.tv_nsec;
++#elif defined(HAVE_STRUCT_STAT_ST_MTIMESPEC)
++    mtime_nsec = st.st_mtimespec.tv_nsec;
++#endif
++
++    pthread_mutex_lock( &arm64x_file_cache_mutex );
++    for (i = 0; i < ARM64X_FILE_CACHE_SIZE; i++)
++    {
++        struct arm64x_file_cache_entry *e = &arm64x_file_cache[i];
++        if (e->valid && e->dev == st.st_dev && e->ino == st.st_ino &&
++            e->file_size == st.st_size && e->mtime_sec == mtime_sec && e->mtime_nsec == mtime_nsec)
++        {
++            e->last_used = ++arm64x_file_cache_tick;
++            ret = copy_arm64x_patches_out( e, stack_buf, stack_cap, heap_out, count_out );
++            pthread_mutex_unlock( &arm64x_file_cache_mutex );
++            return ret;
++        }
++    }
++    pthread_mutex_unlock( &arm64x_file_cache_mutex );
++
++    parse_arm64x_file_patches( fd, st.st_size, &parsed, &parsed_count );
++
++    pthread_mutex_lock( &arm64x_file_cache_mutex );
++    for (i = 0; i < ARM64X_FILE_CACHE_SIZE; i++)
++    {
++        struct arm64x_file_cache_entry *e = &arm64x_file_cache[i];
++        if (e->valid && e->dev == st.st_dev && e->ino == st.st_ino &&
++            e->file_size == st.st_size && e->mtime_sec == mtime_sec && e->mtime_nsec == mtime_nsec)
++        {
++            free( parsed );
++            e->last_used = ++arm64x_file_cache_tick;
++            ret = copy_arm64x_patches_out( e, stack_buf, stack_cap, heap_out, count_out );
++            pthread_mutex_unlock( &arm64x_file_cache_mutex );
++            return ret;
++        }
++        if (!e->valid)
++        {
++            victim = i;
++            oldest = 0;
++        }
++        else if (oldest && e->last_used < oldest)
++        {
++            oldest = e->last_used;
++            victim = i;
++        }
++    }
++
++    free( arm64x_file_cache[victim].patches );
++    arm64x_file_cache[victim].dev         = st.st_dev;
++    arm64x_file_cache[victim].ino         = st.st_ino;
++    arm64x_file_cache[victim].file_size   = st.st_size;
++    arm64x_file_cache[victim].mtime_sec   = mtime_sec;
++    arm64x_file_cache[victim].mtime_nsec  = mtime_nsec;
++    arm64x_file_cache[victim].patch_count = parsed_count;
++    arm64x_file_cache[victim].patches     = parsed;
++    arm64x_file_cache[victim].last_used   = ++arm64x_file_cache_tick;
++    arm64x_file_cache[victim].valid       = TRUE;
++
++    ret = copy_arm64x_patches_out( &arm64x_file_cache[victim], stack_buf, stack_cap, heap_out, count_out );
++    pthread_mutex_unlock( &arm64x_file_cache_mutex );
++    return ret;
++}
++
++BOOL has_arm64x_file_view( int fd )
++{
++    return lookup_arm64x_file_patches( fd, NULL, 0, NULL, NULL );
++}
++
++void apply_arm64x_file_view( int fd, void *buffer, size_t size, off_t offset )
++{
++    struct arm64x_file_patch stack_buf[64], *heap_buf = NULL, *patches;
++    unsigned int count = 0, i;
++    off_t r_start, r_end;
++
++    if (!is_arm64ec() || !size || offset < 0) return;
++    if (!lookup_arm64x_file_patches( fd, stack_buf, ARRAY_SIZE(stack_buf), &heap_buf, &count )) return;
++
++    patches = heap_buf ? heap_buf : stack_buf;
++    r_start = offset;
++    r_end = offset + (off_t)size;
++
++    for (i = 0; i < count; i++)
++    {
++        off_t p_start = patches[i].offset;
++        off_t p_end = p_start + (off_t)patches[i].size;
++        off_t o_start, o_end;
++
++        if (p_end <= r_start || p_start >= r_end) continue;
++        o_start = max( p_start, r_start );
++        o_end = min( p_end, r_end );
++        memcpy( (char *)buffer + (o_start - r_start), patches[i].data + (o_start - p_start),
++                (size_t)(o_end - o_start) );
++    }
++    free( heap_buf );
++}
++
+ #endif  /* __aarch64__ */
+ 
+ /***********************************************************************
+@@ -3360,6 +3778,9 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     struct file_view *view;
+     LARGE_INTEGER offset;
+     sigset_t sigset;
++#ifdef __aarch64__
++    BOOL apply_arm64x = FALSE;
++#endif
+ 
+     switch(protect)
+     {
+@@ -3436,15 +3857,28 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+ 
+     if ((res = server_get_unix_fd( handle, 0, &unix_handle, &needs_close, NULL, NULL ))) return res;
+ 
++#ifdef __aarch64__
++    apply_arm64x = is_arm64ec() && !(vprot & VPROT_WRITE) && !(sec_flags & SEC_RESERVE) &&
++                   (vprot & (VPROT_READ | VPROT_EXEC)) && has_arm64x_file_view( unix_handle );
++#endif
++
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
+     res = map_view( &view, base, size, alloc_type, vprot, limit_low, limit_high, 0 );
+     if (res) goto done;
+ 
+     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
++#ifdef __aarch64__
++    res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart,
++                              apply_arm64x ? (vprot | VPROT_WRITECOPY) : vprot, needs_close );
++#else
+     res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
++#endif
+     if (res == STATUS_SUCCESS)
+     {
++#ifdef __aarch64__
++        if (apply_arm64x) apply_arm64x_file_view( unix_handle, view->base, size, offset.QuadPart );
++#endif
+         /* file mappings must always be accessible */
+         mprotect_range( view->base, view->size, vprot | VPROT_COMMITTED, 0 );
+ 

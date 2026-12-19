@@ -168,17 +168,33 @@ sil_cbl_fetch() {   # [force_update:0|1]
 # Sync only the two IW properties. A standalone Open must not create an
 # empty Steam copy or point the launcher at the original Steam installation.
 sil_cbl_sync_iw7_path() {   # [iw7mod_dir] [required]
-  local target=${1:-${IW7MOD_DIR:-}} required=${2:-0} win_path
+  local target=${1:-${IW7MOD_DIR:-}} required=${2:-0} win_path missing=""
   local desk="$cbl_prefix/drive_c/users/crossover/Desktop"
+  if [ "$target" != "/" ]; then target=${target%/}; fi
   . "$kit/tools/wine-folders.sh"
   sil_picker_folders "$cbl_prefix"
+  # Never rewrite a path that is already a prepared Siliconium IW7-Mod copy
+  # (guards against double-mapping if an ancestor contains steamapps/common).
   case "$target/" in
+    "$home/iw7mod/"*|*/.siliconium/iw7mod/*) ;;
     */[Ss][Tt][Ee][Aa][Mm][Aa][Pp][Pp][Ss]/[Cc][Oo][Mm][Mm][Oo][Nn]/*)
       target=$( . "$kit/tools/steam-copy.sh"; sil_copy_target_dir iw7mod "$target" ) || return 1 ;;
   esac
   if [ -z "$target" ] || [ ! -f "$target/iw7_ship.exe" ] || [ ! -f "$target/common.ff" ] || [ ! -d "$target/main" ]; then
     [ "$required" != 1 ] && return 0
-    cbl_error="The Infinite Warfare game folder is unavailable. Choose the folder again."
+    if [ -n "$target" ] && [ -d "$target" ]; then
+      [ -f "$target/iw7_ship.exe" ] || missing="${missing:+$missing, }iw7_ship.exe"
+      [ -f "$target/common.ff" ]    || missing="${missing:+$missing, }common.ff"
+      [ -d "$target/main" ]         || missing="${missing:+$missing, }main/"
+    fi
+    if mkdir -p "$home/logs" 2>/dev/null; then
+      printf '%s\n' "--- $(date) CB Launcher sync failed: target=${target:-<empty>} exists=$([ -d "${target:-/nonexistent}" ] && echo 1 || echo 0) missing=${missing:-folder}" >> "$cbl_log"
+    fi
+    if [ -n "$missing" ]; then
+      cbl_error="The Infinite Warfare game folder is incomplete (missing $missing). Choose the folder again."
+    else
+      cbl_error="The Infinite Warfare game folder is unavailable. Choose the folder again."
+    fi
     return 1
   fi
   win_path=$( . "$kit/tools/winpath.sh"; WINEPREFIX="$cbl_prefix" sil_winpath "$target" ) || win_path=
@@ -223,6 +239,14 @@ PY
   return 0
 }
 
+# Clear any stale transparent-cursor key left in prefix-steam by an earlier
+# game so CB Launcher's Chromium UI always shows the macOS cursor.
+sil_cbl_clear_cursor_reg() {   # <wine_bin>
+  local wine_bin=$1
+  grep -q '^"__CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR"=' "$cbl_prefix/user.reg" 2>/dev/null || return 0
+  env -u WINELOADER WINEPREFIX="$cbl_prefix" "$wine_bin" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR /f >/dev/null 2>&1 || true
+}
+
 # A running CB Launcher only forwards protocol URLs to the first instance.
 # Use the same prefix and account for both routes. Never launch IW7 directly.
 sil_cbl_play_iw7() {   # prepared game folder, stable Wine binary
@@ -232,6 +256,7 @@ sil_cbl_play_iw7() {   # prepared game folder, stable Wine binary
   if [ ! -f "$cbl_exe" ]; then sil_cbl_fetch 0 || return 1; fi
   sil_cbl_sync_iw7_path "$target" 1 || return 1
   mkdir -p "$home/logs" || { cbl_error="Could not create the CB Launcher log folder."; return 1; }
+  sil_cbl_clear_cursor_reg "$wine_bin"
   if sil_cbl_is_running; then
     args=(cbservers://play/iw)
     printf '==> %s\n' "Opening Infinite Warfare in the running CB Launcher…"
@@ -241,7 +266,7 @@ sil_cbl_play_iw7() {   # prepared game folder, stable Wine binary
   fi
   (
     cd "$cbl_store" || exit 1
-    nohup env -u WINELOADER -u SIL_BO2_TRANSPARENT_CURSOR WINEPREFIX="$cbl_prefix" \
+    nohup env -u WINELOADER -u SIL_BO2_TRANSPARENT_CURSOR -u __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR WINEPREFIX="$cbl_prefix" \
       "$wine_bin" "./cb-launcher.exe" "${args[@]}" >> "$cbl_log" 2>&1 </dev/null &
   ) || { cbl_error="Could not start CB Launcher."; return 1; }
 }
@@ -343,11 +368,12 @@ sil_cbl_open() {   # [iw7mod_dir]
     printf '==> %s\n' "Starting CB Launcher..."
   fi
 
+  sil_cbl_clear_cursor_reg "$wine_bin"
   # Launch fully detached so closing Siliconium's task or starting/stopping the
   # game never interrupts CB Launcher, and vice versa.
   (
     cd "$cbl_store" || exit 1
-    nohup env -u WINELOADER -u SIL_BO2_TRANSPARENT_CURSOR \
+    nohup env -u WINELOADER -u SIL_BO2_TRANSPARENT_CURSOR -u __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR \
       "$wine_bin" "./cb-launcher.exe" >> "$cbl_log" 2>&1 </dev/null &
   )
 

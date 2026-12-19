@@ -110,7 +110,7 @@ pkill(){ return 1; }
 pgrep(){ return 1; }
 {
  echo 'run_test(){'
- sed -n '/^bo7_launch_native()/,/^}/p' "$kit/bo7-kronos.sh" | sed -n '/^  local dm_pid=/,/^  trap cleanup_native_display EXIT INT TERM/p' | sed 's|^  local gpctl=.*|  local gpctl=""|'
+ sed -n '/^bo7_launch_native()/,/^}/p' "$kit/bo7-kronos.sh" | sed -n '/^  dm_pid=/,/^  trap .* TERM$/p' | sed 's|^  gpctl=.*|  gpctl=""|'
  sed -n '/^bo7_launch_native()/,/^}/p' "$kit/bo7-kronos.sh" | sed -n '/^  local session_log=/,/^  return 0$/p'
  echo '}'
 } > "$home/run.sh"

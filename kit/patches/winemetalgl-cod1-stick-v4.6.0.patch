@@ -8,12 +8,12 @@
  
  #ifndef ARRAY_SIZE
  #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-@@ -948,11 +949,58 @@
+@@ -948,11 +949,59 @@
  }
  
  /* --------------------------------------------------------- cursor hooks */
 +
-+/* Limit the stick to reads made by CoDMP itself. Overlay and mod DLLs
++/* Limit the stick to reads made by CoDMP / CoDUOMP itself. Overlay and mod DLLs
 + * also query the cursor and must not consume another frame of motion. */
 +static char stick_name[96];
 +static uintptr_t stick_base;
@@ -28,7 +28,8 @@
 +    length = GetModuleFileNameA( NULL, path, sizeof(path) );
 +    if (!length || length >= sizeof(path)) return;
 +    const char *file = strrchr( path, '\\' );
-+    if (_stricmp( file ? file + 1 : path, "CoDMP.exe" )) return;
++    const char *base = file ? file + 1 : path;
++    if (_stricmp( base, "CoDMP.exe" ) && _stricmp( base, "CoDUOMP.exe" )) return;
 +    if (!K32GetModuleInformation( GetCurrentProcess(), GetModuleHandleW( NULL ), &exe, sizeof(exe) )) return;
 +    stick_base = (uintptr_t)exe.lpBaseOfDll;
 +    stick_size = exe.SizeOfImage;

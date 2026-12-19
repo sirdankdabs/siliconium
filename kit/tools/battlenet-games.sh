@@ -141,6 +141,11 @@ bnet_engine_prepare() {
     "$engine/lib/wine/x86_64-unix/winemetal.so" \
     "$engine/lib/wine/x86_64-windows/winemetal.dll" \
     "$engine/lib/wine/x86_64-windows/d3d11.dll" \
+    "$engine/lib/wine/x86_64-windows/winebus.sys" \
+    "$engine/lib/wine/i386-windows/winemetal.dll" \
+    "$engine/lib/wine/i386-windows/d3d11.dll" \
+    "$engine/lib/wine/i386-windows/dsound.dll" \
+    "$engine/lib/wine/i386-windows/xinput1_3.dll" \
     "$kit/payload/battlenet/ntdll.so" \
     "$kit/payload/battlenet/win32u.so" 2>/dev/null | tr '\n' ';')
   if [ -x "$bnet_engine/lib/wine/x86_64-unix/wine" ] && [ -f "$stamp" ] &&
@@ -240,7 +245,8 @@ bnet_play() {
   # MW2CR.exe's Arxan TLS callback during Rosetta 2 unpacking.
   if [ "$b_id" = mw2r ]; then
     local s32="$WINEPREFIX/drive_c/windows/system32"
-    if on H2_DXMT_FIX && [ -f "$kit/payload/steam/aw-d3d11.dll" ]; then
+    if on H2_DXMT_FIX && [ "${DXMT_LATENCY_FIX:-1}" != 0 ] && [ "${WINEMETAL_FIX:-1}" != 0 ] &&
+       [ -f "$kit/payload/steam/aw-d3d11.dll" ]; then
       cmp -s "$kit/payload/steam/aw-d3d11.dll" "$s32/d3d11.dll" ||
         cp "$kit/payload/steam/aw-d3d11.dll" "$s32/d3d11.dll"
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$b_exe\\DllOverrides" /v d3d11 /d native /f
@@ -273,6 +279,15 @@ bnet_play() {
   # Mode (which lowers every graphics setting).
   [ "$b_id" = bo4 ] && rm -f "$dir/BlackOps4.start"
   [ "$b_id" = mw2r ] && rm -f "$dir/__h2Exe" "$dir/__MW2CR"
+  local bnet_first=0
+  if [ "$b_id" = mw2r ] && [ "$m_mod" = h2mod ]; then
+    local _h2_p2 _h2_cfg
+    _h2_p2=$(bnet_subdir "$dir" players2)
+    _h2_cfg="$_h2_p2/h2-mod/config.cfg"
+    if ! grep -Eiq '^[[:space:]]*seta[[:space:]]+(0x118929AD|r_mode)[[:space:]]+"[0-9]' "$_h2_cfg" 2>/dev/null; then
+      bnet_first=1
+    fi
+  fi
   bnet_config "$dir" "${dw:-}" "${dh:-}" "${hz:-}" "${maxfps:-${hz:-}}"
   bnet_prefix_settings
   local mark="$home/cache/.battlenet-start"
@@ -300,24 +315,56 @@ bnet_play() {
   # The game's questions in Windows message boxes (tools/bnet-guard.c): "Yes"
   # to Black Ops 4's minimum-requirements warning (seen while Wine reported the
   # GPU's memory as 0; kept for Macs whose GPU memory is still read low), "No"
-  # to Safe Mode; it ends with the game
+  # to Safe Mode; it ends with the game. Non-local globals so Bash 3.2 EXIT
+  # traps still see them after function unwinding.
   bnet_guard_pid=
+  bnet_focus_pid=
+  bnet_cleanup_orig_dir=$orig_dir
+  bnet_cleanup_mod=$m_mod
+  bnet_play_cleanup() {
+    local _gp _gcwd
+    if [ -n "${bnet_focus_pid:-}" ]; then
+      kill "$bnet_focus_pid" 2> /dev/null || true
+      bnet_focus_pid=
+    fi
+    if [ -n "${bnet_guard_pid:-}" ]; then
+      kill "$bnet_guard_pid" 2> /dev/null || true
+      bnet_guard_pid=
+    fi
+    for _gp in $(pgrep -if 'bnet-guard\.exe' 2>/dev/null || true); do
+      _gcwd=$(lsof -a -p "$_gp" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+      case "$_gcwd/" in "${WINEPREFIX:-/nonexistent}/"*|"${bnet_cleanup_orig_dir:-/nonexistent}/"*) kill -TERM "$_gp" 2>/dev/null || true ;; esac
+    done
+    if [ "${bnet_cleanup_mod:-none}" != none ] && [ -n "${bnet_cleanup_orig_dir:-}" ] &&
+       declare -F steam_mod_remove >/dev/null 2>&1; then
+      steam_mod_remove "$bnet_cleanup_orig_dir"
+      bnet_cleanup_mod=none
+    fi
+    true
+  }
+  local _bnet_prev_exit
+  _bnet_prev_exit=$(trap -p EXIT | sed -E "s/^trap -- '(.*)' EXIT$/\1/")
+  trap "bnet_play_cleanup${_bnet_prev_exit:+; $_bnet_prev_exit}" EXIT
   if [ -f "$kit/payload/battlenet/bnet-guard.exe" ]; then
     env -u WINELOADER "${CX_ROOT:-$engine}/lib/wine/x86_64-unix/wine" "$kit/payload/battlenet/bnet-guard.exe" 21600 >> "$log" 2> /dev/null &
     bnet_guard_pid=$!
-    trap '[ -n "${bnet_guard_pid:-}" ] && kill "$bnet_guard_pid" 2> /dev/null; pkill -f "bnet-guard\.exe" 2> /dev/null; true' EXIT
   fi
   if [ "$m_mod" = shield ]; then
     # Shield: the game started as its instructions say (BlackOps4.exe, no
     # Battle.net: its own Demonware emulator), with this same environment
+    local shield_argv=()
+    # shellcheck disable=SC2206
+    [ -n "${GAME_ARGS:-}" ] && shield_argv+=($GAME_ARGS)
     printf 'Fix %s: %s started directly, without Battle.net\n' "$m_mod" "$b_exe" >> "$log"
     (cd "$dir" && WINE_SIMULATE_WRITECOPY=${WINE_SIMULATE_WRITECOPY:-1} \
-      nohup "$wine" "$b_exe" >> "$log" 2>&1 &)
+      nohup "$wine" "$b_exe" ${shield_argv[@]+"${shield_argv[@]}"} >> "$log" 2>&1 &)
   elif [ "$m_mod" = h2mod ]; then
-    # H2-Mod: offline Campaign without Battle.net (-singleplayer skips MSHTML UI)
-    printf 'Fix %s: %s -singleplayer started directly, without Battle.net\n' "$m_mod" "$b_exe" >> "$log"
+    # H2-Mod: offline Campaign without Battle.net (-singleplayer skips MSHTML UI),
+    # with full CLI dvar parity with Your Own Game Files (own:mw2r).
+    bnet_h2_args "$bnet_first" "${dw:-}" "${dh:-}" "${hz:-}"
+    printf 'Fix %s: %s %s started directly, without Battle.net\n' "$m_mod" "$b_exe" "${bnet_h2_argv[*]}" >> "$log"
     (cd "$dir" && WINE_SIMULATE_WRITECOPY=${WINE_SIMULATE_WRITECOPY:-1} \
-      nohup "$wine" "$b_exe" -singleplayer >> "$log" 2>&1 &)
+      nohup "$wine" "$b_exe" "${bnet_h2_argv[@]}" >> "$log" 2>&1 &)
   else
     bnet_cmd --exec="launch $b_code"
     printf 'Asked Battle.net: --exec="launch %s"\n' "$b_code" >> "$log"
@@ -348,15 +395,16 @@ bnet_play() {
   # (keys went to Siliconium, Game Mode stayed off until a click, 4 of 4 starts
   # 2026-11-23): the helper makes it the active app once its window is up, only
   # if Siliconium or Battle.net is in front then (never over another app)
-  local focus_pid=
+  local bnet_hide=1
+  [ "${HIDE_ON_CMDTAB:-1}" = 0 ] && bnet_hide=0
   if [ -x "$kit/payload/iw6/iw6-focus" ] && [ -f "$kit/payload/iw6/iw6-restore.exe" ]; then
     SIL_FOCUS_FROM="io.github.siliconium:Battle.net.exe:Battle.net Launcher.exe" \
+    SIL_HIDE_ON_DEACTIVATE="$bnet_hide" \
       "$kit/payload/iw6/iw6-focus" "$game_pid" "$wine" "$kit/payload/iw6/iw6-restore.exe" "$b_exe" >> "$log" 2>&1 &
-    focus_pid=$!
+    bnet_focus_pid=$!
   fi
   while [ -n "$(bnet_game_pids)" ]; do sleep 2; done
-  [ -n "$focus_pid" ] && kill "$focus_pid" 2> /dev/null
-  [ "$m_mod" = none ] || steam_mod_remove "$orig_dir"   # the fix's files go with the game
+  bnet_play_cleanup
   printf -- '--- %s: %s quit\n' "$(date)" "$b_name" >> "$log"
   return 0
 }
@@ -425,6 +473,29 @@ bnet_ini_batch() {
     rm -f "$tmp"
   fi
 }
+# Resolve an existing subdirectory case-insensitively (matching steam_subdir).
+bnet_subdir() {   # <parent> <preferred name>
+  local parent=$1 want=$2 found
+  if [ -d "$parent/$want" ]; then printf '%s' "$parent/$want"; return 0; fi
+  found=$(find "$parent" -maxdepth 1 -mindepth 1 -type d -iname "$want" -print -quit 2>/dev/null || true)
+  if [ -n "$found" ]; then printf '%s' "$found"; else printf '%s' "$parent/$want"; fi
+}
+# Build H2-Mod command-line arguments matching Your Own Game Files (own:mw2r).
+bnet_h2_args() {   # <first: 1|0> <width> <height> <hz>
+  local first=${1:-0} w=${2:-} h=${3:-} hz=${4:-}
+  bnet_h2_argv=(-singleplayer)
+  if [ "${STEAM_SCREEN:-1}" != 0 ]; then
+    bnet_h2_argv+=(+set 0x72C6D8D9 1 +set 0x6613E175 1)
+    [ -n "${SIL_MAIN_MONITOR:-}" ] && bnet_h2_argv+=(+set 0x5BFB3A52 "$SIL_MAIN_MONITOR")
+    [ -n "$hz" ] && bnet_h2_argv+=(+set 0xDB27C739 "$hz.00 Hz")
+    if [ "$first" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then
+      bnet_h2_argv+=(+set r_mode "${w}x$h")
+    fi
+  fi
+  [ "${MW2R_AUTO_UPDATE:-0}" != 1 ] && bnet_h2_argv+=(+set cg_auto_update 0)
+  # shellcheck disable=SC2206
+  [ -n "${GAME_ARGS:-}" ] && bnet_h2_argv+=($GAME_ARGS)
+}
 # bnet_config <game folder> <width> <height> <Hz> <frame cap>: the game's
 # settings before every start (launch.sh's environment: on, home)
 bnet_config() {
@@ -432,6 +503,8 @@ bnet_config() {
   case "$b_id" in
     bo4)
       mkdir -p "$marks"
+      local bo4_players
+      bo4_players=$(bnet_subdir "$dir" players)
       while IFS= read -r f; do
         [ -f "$f" ] || continue
         pairs=()
@@ -464,7 +537,7 @@ bnet_config() {
         fi
         if on SKIP_INTRO; then pairs+=(play_intro_movies=0); else pairs+=(play_intro_movies=1); fi
         bnet_ini_batch "$f" "${pairs[@]}"
-      done < <(find "$dir/players" -maxdepth 3 -name config.ini 2> /dev/null)
+      done < <(find "$bo4_players" -maxdepth 3 -name config.ini 2> /dev/null)
       ;;
     mw2r)
       # Modern Warfare 2 Campaign Remastered (H2 engine): applies the exact same
@@ -472,7 +545,8 @@ bnet_config() {
       # (steam-games.sh). Vanilla MW2CR.exe uses players2/config.cfg with hashed
       # dvar names; H2-Mod uses players2/h2-mod/config.cfg with unhashed core names.
       mkdir -p "$marks"
-      local p2="$dir/players2" use_h2mod=0
+      local p2 use_h2mod=0
+      p2=$(bnet_subdir "$dir" players2)
       [ "${m_mod:-none}" = h2mod ] && use_h2mod=1
       if [ "$use_h2mod" = 1 ]; then
         mkdir -p "$p2/h2-mod" || return 0
@@ -493,15 +567,17 @@ bnet_config() {
       pairs=()
       if [ "${STEAM_SCREEN:-1}" != 0 ]; then
         [ -n "${SIL_MAIN_MONITOR:-}" ] && pairs+=("0x5BFB3A52=$SIL_MAIN_MONITOR")
-        if [ -n "$w" ] && [ -n "$h" ] && ! grep -q "^seta $k_mode \"[0-9]" "$f" 2>/dev/null; then
+        if [ -n "$w" ] && [ -n "$h" ] && ! grep -Eiq '^[[:space:]]*seta[[:space:]]+(0x118929AD|r_mode)[[:space:]]+"[0-9]' "$f" 2>/dev/null; then
           pairs+=("$k_mode=${w}x$h")
         fi
         [ -n "$hz" ] && pairs+=("0xDB27C739=$hz.00 Hz")
         pairs+=(0x72C6D8D9=1 0x6613E175=1)
       fi
-      if [ "${MW2R_PRELOAD:-0}" = 1 ]; then
-        pairs+=(0x2950CB6D=1 0x8BF035B2=0)
-      else
+      # MW2R_PRELOAD=1 enables both pre-level & post-cinematic shader preload;
+      # MW2R_PRELOAD=0 enforces off; unset seeds off once so in-game choices stay.
+      if [ "${MW2R_PRELOAD:-}" = 1 ]; then
+        pairs+=(0x2950CB6D=1 0x8BF035B2=1)
+      elif [ "${MW2R_PRELOAD:-}" = 0 ]; then
         pairs+=(0x2950CB6D=0 0x8BF035B2=0)
       fi
       [ "$use_h2mod" = 1 ] && [ "${MW2R_AUTO_UPDATE:-0}" != 1 ] && pairs+=(cg_auto_update=0)
@@ -515,7 +591,6 @@ bnet_config() {
           [ "${SIL_GPU_CORES:-16}" -le 10 ] && h2_ssao=0
         fi
         if [ -n "$w" ] && [ -n "$h" ]; then
-          pairs+=("$k_mode=${w}x$h")
           if [ "${w:-0}" -ge 3200 ] && [ "${SIL_GPU_CORES:-16}" -le 20 ]; then
             h2_scale=0.65 h2_native=0
           elif [ "${w:-0}" -ge 2000 ] && [ "${SIL_GPU_CORES:-16}" -le 20 ]; then
@@ -526,6 +601,7 @@ bnet_config() {
           h2_mp=$(awk -v w="$w" -v h="$h" -v s="$h2_scale" 'BEGIN { printf "%.4f", (w * s * h * s) / 1000000.0 }')
           [ -n "$h2_mp" ] && pairs+=("0x2A70F30B=$h2_native" "0x4675958A=$h2_mp")
         fi
+        [ -z "${MW2R_PRELOAD+x}" ] && pairs+=(0x2950CB6D=0 0x8BF035B2=0)
         pairs+=("$k_vsync=0" "$k_aniso=8"
                 "$k_prepass=All" "$k_aa=FXAA"
                 "$k_sun=Disabled" "$k_spot=Disabled"
@@ -542,12 +618,14 @@ bnet_config() {
   esac
   return 0
 }
-# bnet_cfg_batch <file> key=value ...: single-pass awk update of IW/H2
-# `seta key "value"` config files.
+# bnet_cfg_batch <file> key=value ...: single-pass case-insensitive awk update
+# of IW/H2 `seta key "value"` config files (matching steam_cfg_batch: chmod u+w,
+# canonical key case preservation, CRLF line endings).
 bnet_cfg_batch() {
   local f=$1 tmp
   shift
   [ $# -gt 0 ] || return 0
+  [ -f "$f" ] && [ ! -w "$f" ] && chmod u+w "$f" 2>/dev/null || true
   tmp=$(mktemp "$f.XXXXXX") || return 0
   if awk -v n="$#" '
     BEGIN {
@@ -555,19 +633,19 @@ bnet_cfg_batch() {
         kv = ARGV[i]; ARGV[i] = ""
         p = index(kv, "=")
         k = substr(kv, 1, p - 1); v = substr(kv, p + 1)
-        order[i] = k; want[k] = v
+        lk = tolower(k); order[i] = lk; orig[lk] = k; want[lk] = v
       }
     }
-    $1 == "seta" && ($2 in want) {
-      k = $2
-      if (!(k in seen)) { printf "seta %s \"%s\"\n", k, want[k]; seen[k] = 1 }
+    tolower($1) == "seta" && (tolower($2) in want) {
+      lk = tolower($2)
+      if (!(lk in seen)) { printf "seta %s \"%s\"\r\n", orig[lk], want[lk]; seen[lk] = 1 }
       next
     }
     { print }
     END {
       for (i = 1; i <= n; i++) {
-        k = order[i]
-        if (!(k in seen)) { printf "seta %s \"%s\"\n", k, want[k]; seen[k] = 1 }
+        lk = order[i]
+        if (!(lk in seen)) { printf "seta %s \"%s\"\r\n", orig[lk], want[lk]; seen[lk] = 1 }
       }
     }
   ' "$@" "$f" > "$tmp"; then

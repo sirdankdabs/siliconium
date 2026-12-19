@@ -1,0 +1,47 @@
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1152,6 +1152,7 @@
+ {
+     DISPATCHER_CONTEXT_NONVOLREG_ARM64 *nonvol_regs;
+     DWORD64 pc = context->Pc;
++    NTSTATUS status;
+     int i;
+ 
+     dispatch->ScopeIndex = 0;
+@@ -1175,14 +1176,13 @@
+ 
+     dispatch->FunctionEntry = RtlLookupFunctionEntry( pc, &dispatch->ImageBase, dispatch->HistoryTable );
+ 
+-    if (RtlVirtualUnwind2( type, dispatch->ImageBase, pc, dispatch->FunctionEntry, &context->AMD64_Context,
+-                           NULL, &dispatch->HandlerData, &dispatch->EstablisherFrame,
+-                           NULL, NULL, NULL, &dispatch->LanguageHandler, 0 ))
+-    {
+-        WARN( "exception data not found for pc %p\n", (void *)pc );
+-        return STATUS_INVALID_DISPOSITION;
+-    }
+-    return STATUS_SUCCESS;
++    status = RtlVirtualUnwind2( type, dispatch->ImageBase, pc, dispatch->FunctionEntry, &context->AMD64_Context,
++                                NULL, &dispatch->HandlerData, &dispatch->EstablisherFrame,
++                                NULL, NULL, NULL, &dispatch->LanguageHandler, 0 );
++    if (status)
++        WARN( "virtual unwind failed status=%08lx type=%lu entry=%u ec=%u unwound=%u\n",
++              status, type, !!dispatch->FunctionEntry, !!RtlIsEcCode( pc ), !!dispatch->ControlPcIsUnwound );
++    return status;
+ }
+ 
+ 
+@@ -1302,6 +1302,14 @@
+     for (;;)
+     {
+         status = virtual_unwind( UNW_FLAG_EHANDLER, &dispatch, &context );
++        if (status == STATUS_ACCESS_VIOLATION)
++        {
++            /* No reliable caller can be recovered. Raising a new exception from here
++             * would walk the same unreadable frame again. Leave the original record
++             * and context for the normal second-chance path. */
++            WARN( "unreadable unwind frame while searching for handler for %08lx\n", rec->ExceptionCode );
++            return STATUS_UNHANDLED_EXCEPTION;
++        }
+         if (status != STATUS_SUCCESS) return status;
+ 
+     unwind_done:

@@ -1,0 +1,238 @@
+diff --git a/unix/unix/src/metal/layer.rs b/unix/unix/src/metal/layer.rs
+index fc77e5e..be1e066 100644
+--- a/unix/unix/src/metal/layer.rs
++++ b/unix/unix/src/metal/layer.rs
+@@ -52,6 +52,33 @@ pub fn min_present_duration(panel_max_hz: f64, pacing: &PresentPacing) -> f64 {
+     vsync_duration.max(cap_duration)
+ }
+ 
++/// Maximum VBlank guard margin subtracted from `presentDrawable:afterMinimumDuration:`
++/// (0.5 ms), matching DXMT's low-latency present guard.
++pub const VBLANK_GUARD_MAX_SEC: f64 = 0.0005;
++
++/// Minimum raw duration above which the VBlank guard applies (2.0 ms).
++pub const VBLANK_GUARD_THRESHOLD_SEC: f64 = 0.002;
++
++/// Maximum fraction of the raw duration that the VBlank guard may trim (15%).
++pub const VBLANK_GUARD_MAX_FRACTION: f64 = 0.15;
++
++/// Apply Siliconium's DXMT-style VBlank guard margin to a raw present duration.
++///
++/// `presentDrawable:afterMinimumDuration:` enforces a strict floor before the
++/// next display VBlank; passing an exact `1.0 / refresh_hz` (e.g. `6.25 ms` at
++/// 160 Hz) leaves zero jitter margin so any sub-millisecond drift misses the
++/// VBlank and drops to `2x` period (`12.5 ms` / 80 FPS hitch). Subtracting up
++/// to `0.5 ms` (capped at `15%` of `raw_duration`, and inactive at `<= 2 ms`)
++/// keeps frames landing cleanly inside the target refresh interval.
++#[must_use]
++pub fn apply_vblank_guard(raw_duration: f64, enabled: bool) -> f64 {
++    if !enabled || !raw_duration.is_finite() || raw_duration <= VBLANK_GUARD_THRESHOLD_SEC {
++        return raw_duration;
++    }
++    let guard = VBLANK_GUARD_MAX_SEC.min(raw_duration * VBLANK_GUARD_MAX_FRACTION);
++    (raw_duration - guard).max(0.0)
++}
++
+ /// Fold a [`PresentPacing`] into the one word an attachment record holds for it.
+ ///
+ /// The vsync request is the low bit and the frame cap rides above it, so the
+diff --git a/unix/unix/src/metal/layer/tests.rs b/unix/unix/src/metal/layer/tests.rs
+index 9cb6246..94c0981 100644
+--- a/unix/unix/src/metal/layer/tests.rs
++++ b/unix/unix/src/metal/layer/tests.rs
+@@ -20,8 +20,8 @@
+ //! round-trips through its one word.
+ 
+ use super::{
+-    PresentPacing, ScreenPixels, backing_pixels, min_present_duration, pack_pacing,
+-    panel_drawable_size, scaled_down_to_panel, unpack_pacing,
++    PresentPacing, ScreenPixels, apply_vblank_guard, backing_pixels, min_present_duration,
++    pack_pacing, panel_drawable_size, scaled_down_to_panel, unpack_pacing,
+ };
+ 
+ /// A 1470x956 "looks like" mode on a 2560x1664 panel: its frame in points.
+@@ -293,3 +293,36 @@ fn screen_pixels_survive_the_round_trip_through_one_word() {
+     );
+     assert_eq!((back.panel, back.frame), (None, Some(AIR_POINTS)));
+ }
++
++#[test]
++fn vblank_guard_trims_refresh_intervals_with_headroom() {
++    let assert_close = |actual: f64, expected: f64| {
++        assert!(
++            (actual - expected).abs() < 1e-12,
++            "expected {expected:.9}, got {actual:.9}"
++        );
++    };
++
++    // 160 Hz: 6.25 ms -> 5.75 ms (-0.5 ms full guard).
++    assert_close(apply_vblank_guard(1.0 / 160.0, true), 0.00575);
++    // 120 Hz: 8.333 ms -> 7.833 ms (-0.5 ms full guard).
++    assert_close(apply_vblank_guard(1.0 / 120.0, true), (1.0 / 120.0) - 0.0005);
++    // 60 Hz: 16.667 ms -> 16.167 ms (-0.5 ms full guard).
++    assert_close(apply_vblank_guard(1.0 / 60.0, true), (1.0 / 60.0) - 0.0005);
++    // 360 Hz: 2.778 ms -> 15% cap applies (0.4167 ms < 0.5 ms).
++    let raw_360 = 1.0 / 360.0;
++    assert_close(apply_vblank_guard(raw_360, true), raw_360 * 0.85);
++}
++
++#[test]
++fn vblank_guard_leaves_uncapped_tiny_and_disabled_durations_unchanged() {
++    assert_eq!(apply_vblank_guard(0.0, true).to_bits(), 0.0_f64.to_bits());
++    assert_eq!(apply_vblank_guard(0.002, true).to_bits(), 0.002_f64.to_bits());
++    assert_eq!(apply_vblank_guard(0.001, true).to_bits(), 0.001_f64.to_bits());
++    // Kill switch (SIL_MTLD3D_VBLANK_GUARD=0) returns exact raw duration.
++    let raw_160 = 1.0 / 160.0;
++    assert_eq!(apply_vblank_guard(raw_160, false).to_bits(), raw_160.to_bits());
++    // Non-finite inputs pass through without panicking.
++    assert!(apply_vblank_guard(f64::NAN, true).is_nan());
++    assert!(apply_vblank_guard(f64::INFINITY, true).is_infinite());
++}
+diff --git a/unix/unix/src/metal/macdrv.rs b/unix/unix/src/metal/macdrv.rs
+index 2b9a998..f182093 100644
+--- a/unix/unix/src/metal/macdrv.rs
++++ b/unix/unix/src/metal/macdrv.rs
+@@ -24,9 +24,9 @@ use objc2_core_graphics::{CGColor, CGColorSpace};
+ use super::{
+     bounded_cast,
+     layer::{
+-        DisplayCaps, LayerAttachRequest, PresentPacing, ScreenPixels, backing_pixels,
+-        min_present_duration, natural_drawable_size, pack_pacing, scaled_down_to_panel,
+-        sync_drawable_size, unpack_pacing,
++        DisplayCaps, LayerAttachRequest, PresentPacing, ScreenPixels, apply_vblank_guard,
++        backing_pixels, min_present_duration, natural_drawable_size, pack_pacing,
++        scaled_down_to_panel, sync_drawable_size, unpack_pacing,
+     },
+ };
+ use crate::{LOG_TARGET, metal::handle::IntoRetained};
+@@ -51,6 +51,18 @@ pub fn occlusion_fix_enabled() -> bool {
+     })
+ }
+ 
++/// Whether Siliconium's DXMT-style VBlank guard margin is applied to
++/// `presentDrawable:afterMinimumDuration:`.
++///
++/// Defaults to enabled; set `SIL_MTLD3D_VBLANK_GUARD=0` to pass exact
++/// `1.0 / Hz` durations.
++pub fn vblank_guard_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        std::env::var_os("SIL_MTLD3D_VBLANK_GUARD").is_none_or(|value| value != "0")
++    })
++}
++
+ /// Whether the process-lifetime `NSApplication` active/hidden observers have
+ /// seeded [`APP_ACTIVE`] and [`APP_HIDDEN`] from AppKit.
+ static APP_STATE_OBSERVED: AtomicBool = AtomicBool::new(false);
+@@ -838,12 +850,24 @@ fn install_occlusion_observer_once(mtm: MainThreadMarker) {
+ /// is every poll of a session that stays on one display. The comparison is
+ /// bit-exact because both sides come out of the same derivation, so equal
+ /// inputs give an identical pattern and only a real change moves it.
++#[cfg(test)]
+ fn min_present_duration_change(
+     applied_seconds: f64,
+     panel_max_hz: f64,
+     pacing: &PresentPacing,
+ ) -> Option<f64> {
+-    let target = min_present_duration(panel_max_hz, pacing);
++    guarded_min_present_duration_change(applied_seconds, panel_max_hz, pacing, false)
++}
++
++/// Like [`min_present_duration_change`], applying Siliconium's VBlank guard
++/// margin when `guard_enabled` is true.
++fn guarded_min_present_duration_change(
++    applied_seconds: f64,
++    panel_max_hz: f64,
++    pacing: &PresentPacing,
++    guard_enabled: bool,
++) -> Option<f64> {
++    let target = apply_vblank_guard(min_present_duration(panel_max_hz, pacing), guard_enabled);
+     (target.to_bits() != applied_seconds.to_bits()).then_some(target)
+ }
+ 
+@@ -1411,8 +1435,9 @@ pub fn attach_metal_layer(
+     // by the display when the window is shown and by the presenter when not.
+     info!(
+         target: LOG_TARGET,
+-        "present: minimum present duration {min_present_duration:.5}s (panel {:.0} Hz)",
++        "present: minimum present duration {min_present_duration:.5}s (panel {:.0} Hz, vblank_guard={})",
+         hint.panel_max_hz,
++        vblank_guard_enabled(),
+     );
+     // Start occlusion tracking for this window so presents skip the
+     // `nextDrawable` timeout while it is fully covered/minimised, and watch
+@@ -2769,7 +2794,10 @@ fn configure_metal_layer(
+             },
+         );
+     });
+-    min_present_duration(panel_max_hz, pacing)
++    apply_vblank_guard(
++        min_present_duration(panel_max_hz, pacing),
++        vblank_guard_enabled(),
++    )
+ }
+ 
+ fn configure_metal_layer_inner(
+@@ -3076,14 +3104,17 @@ fn follow_screen_present_throttle(att: &Arc<Attachment>, screen: &objc2_app_kit:
+     let pacing = unpack_pacing(att.pacing_bits());
+     let panel_max_hz = screen_max_hz(screen);
+     let applied = att.min_present_duration_sec();
+-    let Some(seconds) = min_present_duration_change(applied, panel_max_hz, &pacing) else {
++    let guard_enabled = vblank_guard_enabled();
++    let Some(seconds) =
++        guarded_min_present_duration_change(applied, panel_max_hz, &pacing, guard_enabled)
++    else {
+         return;
+     };
+     att.set_min_present_duration(seconds);
+     info!(
+         target: LOG_TARGET,
+         "present: '{}' tops out at {panel_max_hz:.0} Hz, minimum present duration \
+-         {applied:.5}s -> {seconds:.5}s (vsync={} maxFps={})",
++         {applied:.5}s -> {seconds:.5}s (vsync={} maxFps={} vblank_guard={guard_enabled})",
+         screen.localizedName(),
+         pacing.vsync_requested,
+         pacing.max_fps,
+diff --git a/unix/unix/src/metal/macdrv/tests.rs b/unix/unix/src/metal/macdrv/tests.rs
+index 9997436..1e0d41b 100644
+--- a/unix/unix/src/metal/macdrv/tests.rs
++++ b/unix/unix/src/metal/macdrv/tests.rs
+@@ -779,3 +779,38 @@ fn resolve_occluded_enforces_active_and_hidden_rules() {
+     assert!(!resolve_occluded(true, false, false, false));
+     assert!(resolve_occluded(true, true, false, false));
+ }
++
++#[test]
++fn guarded_min_present_duration_change_is_stable_and_tracks_panel_switches() {
++    use super::guarded_min_present_duration_change;
++    use crate::metal::layer::apply_vblank_guard;
++
++    let pacing_160 = PresentPacing {
++        vsync_requested: true,
++        max_fps: 160,
++    };
++    let applied_160 = apply_vblank_guard(min_present_duration(160.0, &pacing_160), true);
++    assert!((applied_160 - 0.00575).abs() < 1e-12);
++    // Steady state on the same 160 Hz display does not re-write or re-log.
++    assert_eq!(
++        guarded_min_present_duration_change(applied_160, 160.0, &pacing_160, true),
++        None
++    );
++    // Moving to a 60 Hz panel transitions cleanly to guarded 60 Hz (16.167 ms).
++    let moved_60 = guarded_min_present_duration_change(applied_160, 60.0, &pacing_160, true)
++        .expect("moving to 60 Hz panel should update duration");
++    assert!((moved_60 - ((1.0 / 60.0) - 0.0005)).abs() < 1e-12);
++    // Disabling the guard restores the exact unguarded 1.0 / 160.0 duration.
++    let unguarded = guarded_min_present_duration_change(applied_160, 160.0, &pacing_160, false)
++        .expect("disabling VBlank guard should restore raw duration");
++    assert_eq!(unguarded.to_bits(), (1.0_f64 / 160.0).to_bits());
++    // Uncapped immediate stays 0.0 under both guard states.
++    let immediate = PresentPacing {
++        vsync_requested: false,
++        max_fps: 0,
++    };
++    assert_eq!(
++        guarded_min_present_duration_change(0.0, 160.0, &immediate, true),
++        None
++    );
++}

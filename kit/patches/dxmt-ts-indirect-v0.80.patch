@@ -44,7 +44,7 @@ diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
      WMTPrimitiveType Primitive;
      uint32_t ControlPointCount;
      if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
-@@ -1312,6 +1314,8 @@ public:
+@@ -1312,5 +1314,7 @@ public:
    DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
                  UINT StartInstanceLocation) override {
 +    if (unlikely(!VertexCountPerInstance || !InstanceCount))
@@ -52,14 +52,16 @@ diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
      std::lock_guard<mutex_t> lock(mutex);
  
      WMTPrimitiveType Primitive;
-@@ -1351,10 +1355,10 @@ public:
-   DrawIndexedInstanced(UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation,
-                        INT BaseVertexLocation, UINT StartInstanceLocation) override {
+@@ -1351,11 +1355,11 @@ public:
+   DrawIndexedInstanced(
+       UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation,
+       UINT StartInstanceLocation
+   ) override {
 +    if (unlikely(!IndexCountPerInstance || !InstanceCount))
 +      return;
      std::lock_guard<mutex_t> lock(mutex);
  
--    if (!IndexCountPerInstance || !InstanceCount)
+-    if (!IndexCountPerInstance)
 -      return;
      WMTPrimitiveType Primitive;
      uint32_t ControlPointCount;
@@ -134,7 +136,7 @@ diff --git a/src/dxmt/dxmt_command.metal b/src/dxmt/dxmt_command.metal
        output.x = 0;
        output.y = 0;
        output.z = 0;
-@@ -429,6 +432,7 @@ struct DXMTGSDispatchMarshal {
+@@ -429,5 +432,6 @@ struct DXMTGSDispatchMarshal {
  
      if (task.end_of_command)
        break;

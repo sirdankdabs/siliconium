@@ -63,7 +63,7 @@ Set `export KIT="$PWD/dist/Siliconium.app/Contents/Resources/kit"` to check a bu
 
 The pre-27 module reuses Wine's existing pipe and close-on-exec code. A weak import for pipe2 remains in the symbol table. The check disassembles the code to rule out calls. Regenerate only from the pinned input with `python3 engine/native-wine-compat.py kit --generate`. For a new Wine build, apply `kit/patches/wine-ntdll-pipe2.patch` in the source and review the verification step before updating the payload.
 
-Run `bash tests/bo7-party.sh "$KIT"` to check Play, shutdown, log filtering, offline mode and opt-out with a fake launcher. For the bundled Wine 11 capture driver, run `clang -arch x86_64 -O2 -framework AudioToolbox tests/bo7-capture.c -o .build/bo7-capture` and `.build/bo7-capture "$KIT/payload/bo7/native-wine/x86_64-unix/winecoreaudio.so"`. The fixture depends on this driver's private layout. Review the indices and offsets before using it with another driver.
+Run `bash tests/bo7-party.sh "$KIT"` to check Play, shutdown, log filtering, offline mode and opt-out with a fake launcher, `bash tests/crossarch-controllers.sh` to check unified CrossArch/DX12 controller environment setup, `winebus.so` SDL2 verification, Bash 3.2 trap safety and 16 GB VRAM clamps, and `bash tests/dx12-shared-libs.sh` to check the shared DX12 helper libraries (`dx12-common.sh`, `dx12-display.sh`, `crossarch-engine.sh`). For the bundled Wine 11 capture driver, run `clang -arch x86_64 -O2 -framework AudioToolbox tests/bo7-capture.c -o .build/bo7-capture` and `.build/bo7-capture "$KIT/payload/bo7/native-wine/x86_64-unix/winecoreaudio.so"`. The fixture depends on this driver's private layout. Review the indices and offsets before using it with another driver.
 
 For release validation on macOS 15, 26 and 27, use isolated test prefixes and each launcher's staged loader, server and DLL path. Verify first-run Wine initialization, `cmd.exe /d /c ver`, `sc.exe query RpcSs`, a test registry import and readback. Record host OS separately from the selected module. Confirm each game reaches its menu on systems with the game installed.
 
@@ -160,6 +160,14 @@ bash tests/plutonium-setup.sh
 bash tests/catalog.sh
 bash tests/engine-install.sh
 bash tests/native-wine.sh
+bash tests/crossarch-controllers.sh
+bash tests/dx12-shared-libs.sh
+bash tests/mwr-parity.sh
+bash tests/variant-parity.sh
+bash tests/mtld3d-cmdtab.sh
+bash tests/dxmt-cmdtab.sh
+bash tests/uninstall-matrix.sh
+bash tests/path-and-drives.sh
 /usr/bin/python3 -IB tests/t7patch.py
 /usr/bin/python3 -B tests/bo3-host.py "$KIT/payload/bo3/1 - Install/BO3MacFix"
 /usr/bin/python3 -B tests/architecture.py dist/Siliconium.app
@@ -168,6 +176,16 @@ tmp=$(mktemp -d)
 swiftc app/Sources/Siliconium/ProcessOutput.swift tests/process-output.swift -o "$tmp/check"
 "$tmp/check"
 ```
+
+What the newer offline regression suites cover (all isolated in temporary directories with stubbed commands; never touching real `$HOME`, `/Volumes`, `/Applications/`, Steam libraries, or running games):
+
+- `tests/crossarch-controllers.sh`: unified DX12/CrossArch controller environment (`kit/tools/crossarch-controllers.sh`), `winebus.so` SDL2 verification, Bash 3.2 trap/sync safety, and 16 GB VRAM clamps.
+- `tests/dx12-shared-libs.sh`: unit tests for the shared DX12 Bash helper libraries (`kit/tools/dx12-common.sh`, `kit/tools/dx12-display.sh`, `kit/tools/crossarch-engine.sh`), covering settings CRLF/EOF/env precedence, Apple Silicon tier detection, subshell atomic module sync, HiDPI-first display restore, and `shlock`/`engine-swap`/`wineserver` handling.
+- `tests/mwr-parity.sh`: Own MWR SP, Steam MWR SP/MP, and Horizon MW config/shader parity, `MWR_PRELOAD` (unset / `0` / `1`), `BO2_ASYNC`/`BO2_FRAME_PACING` inheritance, `STEAM_MWR_*` isolation, `DXMT_LATENCY_FIX=0` cache guards, and engine payload SHA-256 allowlists.
+- `tests/variant-parity.sh`: 7-part multi-variant parity suite covering Battle.net vs. Your Own Game Files MW2 Remastered (`bnet_cfg_batch`, `MW2R_PRELOAD`, `r_mode`, `bnet_h2_args`), Steam/Own BO2, Ghosts, AW, WWII, BO3/BOIII/Mod Tools, IW/IW7-Mod, Horizon MW, CoD 1/UO (`CoDUOMP.exe` stick support), CoD 2, CoD 4/`iw3spmod`, WaW, MW2, BO1, and MW3.
+- `tests/mtld3d-cmdtab.sh` and `tests/dxmt-cmdtab.sh`: `mtld3d v0.15.5` (DXSO float clamps, Cmd+Tab occlusion & premature-unhide guard, `-0.5 ms` VBlank guard, background shader pre-warming, Rosetta `dlopen`/ABI) and unified 9-patch DXMT v0.80 (`d3d11.dll` + `winemetal.so` occlusion guard).
+- `tests/uninstall-matrix.sh`: full `kit/uninstall.sh` reset matrix (stubbed `wineserver`, `displaymode`, `pkill`, `getconf`), checking `bo2c` preservation of shared `campaign/` and `campaign/wineserver`, per-game classic (`waw`, `bo1`, `iw4`, `iw5`, `iw6`) and DX12 (`bo6`, `bo7`, `mw4`, `mw19`, `coldwar`, `iw8mod`) resets including `.t9-previous`/`.t9-recovered-*`, BO7 wineboot logs, preservation of `cache/bo7-crossarch-downloads` on single-game `bo7` reset, `all` cleanup of `prefix-iw6`/`battlenet` while keeping `cache/gptk4`, symlink guards, and user game/save preservation.
+- `tests/path-and-drives.sh`: unit tests for `kit/tools/winpath.sh` (>80-char BO2 `.ipak` paths, BOIII Workshop `steamapps/` mapping & legacy migration, trailing dots/spaces), `kit/tools/external-drives.sh` (persistent drive letters, Volume UUID renames, stale/unplugged drive handling, non-destructive `libraryfolders.vdf` edits), and `kit/tools/steam-copy.sh` (APFS clone & symlink staging, client file carry-over, Time Machine xattr exclusion, interrupted-swap recovery, idle release/tidy).
 
 Use `bash tests/wine-patches.sh path/to/crossover-sources-26.3.0.tar.gz`
 with a local copy of the pinned source to verify the base series and the

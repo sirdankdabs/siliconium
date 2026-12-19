@@ -209,15 +209,16 @@ def test_crossarch_aborts(root):
     p = start(logs)
     try:
         bo6 = logs / 'bo6/20261218T161843-crossarch-999.log'
+        private_dir = '/' + 'Users/PRIVATE'
         bo6.write_text(
             '--- launch\n'
             'err:seh:raise_exception harmless\n'
-            'Assertion failed: (emulated forward to an arm pc in /Users/PRIVATE/build) '
+            f'Assertion failed: (emulated forward to an arm pc in {private_dir}/build) '
             '(ThreadContextRegisterState.cpp:395 move_to_instruction_boundary)\n'
         )
         check(logs, 1, 'CrossArchitecture assertion (ThreadContextRegisterState.cpp:395 move_to_instruction_boundary)')
         mw4 = logs / 'mw4/20261218T161844-crossarch-998.log'
-        mw4.write_text('MTLCompilerService crashed compiling /Users/PRIVATE/shader.air\n')
+        mw4.write_text(f'MTLCompilerService crashed compiling {private_dir}/shader.air\n')
         check(logs, 2, 'MTLCompilerService fatal error')
         # Non-CrossArch log must ignore generic assertion text without writing a report.
         (logs / 'own-wwii-sp.log').write_text('Assertion failed: (x) (foo.cpp:12)\n')

@@ -1082,17 +1082,23 @@ DISPLAY
 )
 echo 'PASS IW8 Apple silicon tiers, Verdansk M1 Pro migration, per-display refresh and overrides'
 
-# Verify IW8-Mod controller env (SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS + CGPreflightListenEventAccess),
+# Verify IW8-Mod controller env (delegates to shared crossarch-controllers.sh, never forces SDL_JOYSTICK_HIDAPI=0),
 # MetalFX DLL guard, pre-Metal rc=134 abort detector, drivers/*.sys sync, and stop displaymode restore order.
 (
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   . "$kit/tools/iw8mod.sh"
   unset SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI \
-        SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH
-  sil_iw8_controllers
+        SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS4_RUMBLE \
+        SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_PS5_RUMBLE \
+        SDL_JOYSTICK_HIDAPI_SWITCH SIL_INPUT_MONITORING SIL_PS4_BT_RUMBLE
+  SIL_INPUT_MONITORING=0 sil_iw8_controllers
   test "$SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS" = "1"
-  grep -q 'CGPreflightListenEventAccess' "$kit/tools/iw8mod.sh"
+  test -z "${SDL_JOYSTICK_HIDAPI+x}"
+  test "$SDL_JOYSTICK_HIDAPI_PS4" = "1"
+  test -z "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE+x}"
+  grep -q 'sil_ca_setup_controller_env' "$kit/tools/iw8mod.sh"
+  grep -q 'CGPreflightListenEventAccess' "$kit/tools/crossarch-controllers.sh"
   grep -q 'winebus\.sys winehid\.sys hidclass\.sys hidparse\.sys' "$kit/tools/iw8mod.sh"
 
   gdir="$tmp/g4" s32="$tmp/s32"

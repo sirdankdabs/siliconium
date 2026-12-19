@@ -172,6 +172,7 @@ static uint64_t g_cafw_base = 0;
 static int          g_is_bo6 = -1;
 static int          g_is_gptk4b4 = 0;
 static int          g_debug_enabled = 0;
+static int          g_reflex_debug_enabled = 0;
 static int          g_ss_enabled = 0;
 static int          g_fs_promote_enabled = 0;
 static int          g_shadow_ff25_enabled = 1;
@@ -277,26 +278,26 @@ static int is_bo6_process(void)
     for (int i = 0; i < argc && i < 16; i++) {
         if (!argv[i]) continue;
         const char *leaf = path_leaf(argv[i]);
-        if (strcasestr(argv[i], "codCrashHandler") ||
-            strcasestr(argv[i], "bootstrapperCrashHandler") ||
-            strcasestr(argv[i], "CrashHandler") ||
-            strcasestr(argv[i], "ReportCodBug") ||
-            strcasestr(argv[i], "bootstrapper") ||
-            strcasestr(argv[i], "winedevice") ||
-            strcasestr(argv[i], "wineboot") ||
-            strcasestr(argv[i], "services.exe") ||
-            strcasestr(argv[i], "regedit") ||
-            strcasestr(argv[i], "sc.exe") ||
-            strcasestr(argv[i], "conhost") ||
-            strcasestr(argv[i], "WerFault") ||
-            strcasestr(argv[i], "explorer.exe") ||
-            strcasestr(argv[i], "tasklist") ||
-            strcasestr(argv[i], "winedbg") ||
-            strcasestr(argv[i], "wineserver") ||
-            strcasestr(argv[i], "cmd.exe") ||
-            strcasestr(argv[i], "start.exe") ||
-            strcasestr(argv[i], "rundll32.exe") ||
-            strcasestr(argv[i], "msiexec") ||
+        if (strcasestr(leaf, "codCrashHandler") ||
+            strcasestr(leaf, "bootstrapperCrashHandler") ||
+            strcasestr(leaf, "CrashHandler") ||
+            strcasestr(leaf, "ReportCodBug") ||
+            strcasestr(leaf, "bootstrapper") ||
+            strcasestr(leaf, "winedevice") ||
+            strcasestr(leaf, "wineboot") ||
+            strcasestr(leaf, "services.exe") ||
+            strcasestr(leaf, "regedit") ||
+            strcasestr(leaf, "sc.exe") ||
+            strcasestr(leaf, "conhost") ||
+            strcasestr(leaf, "WerFault") ||
+            strcasestr(leaf, "explorer.exe") ||
+            strcasestr(leaf, "tasklist") ||
+            strcasestr(leaf, "winedbg") ||
+            strcasestr(leaf, "wineserver") ||
+            strcasestr(leaf, "cmd.exe") ||
+            strcasestr(leaf, "start.exe") ||
+            strcasestr(leaf, "rundll32.exe") ||
+            strcasestr(leaf, "msiexec") ||
             strcasecmp(leaf, "cmd") == 0 ||
             strcasecmp(leaf, "start") == 0 ||
             strcasecmp(leaf, "rundll32") == 0) {
@@ -1660,11 +1661,12 @@ static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, 
 
 static void try_hook_libca_got(void)
 {
-    if ((g_ca_hooked && g_fi_hooked && (!g_ss_enabled || g_ss_got_hooked)) || !g_libca_mh || !g_orig_determine_action) {
+    if ((g_ca_hooked && g_fi_hooked && (!g_ss_enabled || g_ss_got_hooked)) || !g_libca_mh ||
+        (!g_orig_determine_action && !g_orig_framework_init)) {
         return;
     }
 
-    uint64_t target_addr = (uint64_t)(uintptr_t)g_orig_determine_action & 0x0000FFFFFFFFFFFFULL;
+    uint64_t target_addr = g_orig_determine_action ? ((uint64_t)(uintptr_t)g_orig_determine_action & 0x0000FFFFFFFFFFFFULL) : 0;
     uint64_t fi_addr  = g_orig_framework_init ? ((uint64_t)(uintptr_t)g_orig_framework_init & 0x0000FFFFFFFFFFFFULL) : 0;
     uint64_t x86_addr = g_orig_convert_to_x86 ? ((uint64_t)(uintptr_t)g_orig_convert_to_x86 & 0x0000FFFFFFFFFFFFULL) : 0;
     uint64_t arm_addr = g_orig_convert_to_arm ? ((uint64_t)(uintptr_t)g_orig_convert_to_arm & 0x0000FFFFFFFFFFFFULL) : 0;
@@ -1691,7 +1693,7 @@ static void try_hook_libca_got(void)
                     uint64_t val = 0;
                     if (!safe_read(slot_addr, &val, sizeof(val))) continue;
                     uint64_t stripped = val & 0x0000FFFFFFFFFFFFULL;
-                    if (!g_ca_hooked && stripped == target_addr) {
+                    if (!g_ca_hooked && target_addr && stripped == target_addr) {
                         uint64_t repl = (uint64_t)(uintptr_t)&my_determine_action;
                         if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0)) {
                             fprintf(stderr, "[bo6-ca] hooked libcrossarchitecture.so determine_action GOT slot\n");
@@ -1853,7 +1855,7 @@ int32_t bo6_nvapi_set_sleep_mode_c(void *dev, const void *params_ptr)
         atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
     }
 
-    if (g_debug_enabled && (eff_us != prev_us || ll != prev_ll)) {
+    if (g_reflex_debug_enabled && (eff_us != prev_us || ll != prev_ll)) {
         fprintf(stderr, "[bo6-ca] Reflex SetSleepMode lowLatency=%u boost=%u minIntervalUs=%u\n",
                 (unsigned)p.bLowLatencyMode, (unsigned)p.bLowLatencyBoost, (unsigned)eff_us);
         fflush(stderr);
@@ -1878,7 +1880,7 @@ int32_t bo6_nvapi_get_sleep_status_c(void *dev, void *params_ptr)
     memcpy(out + 8, &zero32, sizeof(zero32));
     out[12] = 0U;
 
-    if (g_debug_enabled) {
+    if (g_reflex_debug_enabled) {
         int prev = atomic_exchange_explicit(&g_reflex_get_status_last, (int)ll, memory_order_relaxed);
         if (prev < 0) {
             fprintf(stderr, "[bo6-ca] Reflex GetSleepStatus first hit (lowLatency=%u)\n",
@@ -1900,7 +1902,7 @@ int32_t bo6_nvapi_sleep_c(void *dev)
                           clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
                           memory_order_release);
     uint32_t min_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_acquire);
-    if (g_debug_enabled) {
+    if (g_reflex_debug_enabled) {
         if (atomic_exchange_explicit(&g_reflex_sleep_logged, 1U, memory_order_relaxed) == 0U) {
             if (min_us > 0U) {
                 atomic_store_explicit(&g_reflex_sleep_paced_logged, 1U, memory_order_relaxed);
@@ -1927,7 +1929,7 @@ void bo6_reflex_note_fg_c(void)
     atomic_store_explicit(&g_reflex_last_fg_ns,
                           clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
                           memory_order_release);
-    if (g_debug_enabled &&
+    if (g_reflex_debug_enabled &&
         atomic_exchange_explicit(&g_reflex_fg_logged, 1U, memory_order_relaxed) == 0U) {
         fprintf(stderr, "[bo6-ca] Metal FG Evaluate detected (Present1 tail pacing yielding 500ms)\n");
         fflush(stderr);
@@ -1961,7 +1963,7 @@ void bo6_reflex_present_tail_c(void)
         }
     }
 
-    if (g_debug_enabled &&
+    if (g_reflex_debug_enabled &&
         atomic_exchange_explicit(&g_reflex_present_paced_logged, 1U, memory_order_relaxed) == 0U) {
         fprintf(stderr, "[bo6-ca] Reflex Present1 tail pacing active (minIntervalUs=%u)\n",
                 (unsigned)min_us);
@@ -2801,7 +2803,8 @@ static void bo6_ca_init(void)
     const char *mc = getenv("BO6_MIC_CAPTURE");
     if (mc && mc[0] == '1') g_mic_capture_enabled = 1;
     const char *rs = getenv("BO6_REFLEX_SLEEP");
-    if (rs && rs[0] == '0') {
+    const char *srs = getenv("SIL_REFLEX_SLEEP");
+    if ((rs && rs[0] == '0' && rs[1] == '\0') || (srs && srs[0] == '0' && srs[1] == '\0')) {
         g_reflex_sleep_enabled = 0;
         g_reflex_sleep_patched = 1;
     }
@@ -2826,7 +2829,14 @@ static void bo6_ca_init(void)
     if (uwf && uwf[0] == '0') g_unwind_fix_enabled = 0;
     if (!g_ntctx_guard_enabled && !g_unwind_fix_enabled) g_ntctx_patched = 1;
     const char *dbg = getenv("BO6_CA_DEBUG");
-    if (dbg && dbg[0] && dbg[0] != '0') g_debug_enabled = 1;
+    if (dbg && dbg[0] && dbg[0] != '0') {
+        g_debug_enabled = 1;
+        g_reflex_debug_enabled = 1;
+    }
+    const char *rdbg = getenv("SIL_REFLEX_DEBUG");
+    if (rdbg && rdbg[0] && rdbg[0] != '0') {
+        g_reflex_debug_enabled = 1;
+    }
     if (!g_dismiss_optimal_enabled && !g_auto_focus_enabled && !g_debug_enabled) {
         g_w32_show_patched = 1;
     }

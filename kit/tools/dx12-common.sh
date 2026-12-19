@@ -1,0 +1,237 @@
+# Siliconium: Shared Bash 3.2-safe DX12 launcher primitives.
+# Sourced by bo7-kronos.sh, mw4.sh, mw19.sh, iw8mod.sh, bo6.sh, bo6-crossarch.sh,
+# coldwar.sh, and coldwar-crossarch.sh. Compatible with `set -euo pipefail`.
+
+# Load KEY=value settings from settings.conf without overriding caller env.
+# - EOF-safe (handles files lacking a trailing newline)
+# - Strips trailing CR (\r) for CRLF files
+# - Skips blank lines, comments (#), and lines without '='
+# - Preserves '#' and trailing whitespace in *_DIR values (valid macOS folder names)
+# - Strips inline '#' comments and trailing whitespace on non-*_DIR values
+sil_dx12_load_settings() {   # <settings_file>
+  local file=${1:-} line="" k="" v=""
+  [ -n "$file" ] && [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case "$line" in
+      *=*) ;;
+      *) continue ;;
+    esac
+    k=${line%%=*}
+    v=${line#*=}
+    k=${k//[[:space:]]/}
+    case "$k" in ''|\#*) continue ;; esac
+    case "$k" in
+      *_DIR) ;;
+      *)
+        v=${v%%#*}
+        v=${v%"${v##*[![:space:]]}"}
+        ;;
+    esac
+    if [[ "$k" =~ ^[A-Z_][A-Z0-9_]*$ ]] && [ -z "${!k+x}" ]; then
+      export "$k=$v"
+    fi
+  done < "$file"
+}
+
+# Universal M1-M6+ Apple Silicon hardware detection.
+# Uses bare `sysctl` and `ioreg` so offline tests can mock them cleanly.
+# Args:
+#   $1 = tier4_threshold (default 640; pass 0 for 3-tier BO7/MW4, 650 for MW19/IW8-Mod)
+#   $2 = fallback_mode   (default "standard"; pass "strict" for IW8-Mod Verdansk gating)
+# Populates caller-scoped:
+#   mem_gb, ram_gb, gpu_cores, pcores, cpu_brand, chip_gen, gpu_weight,
+#   gpu_score, gpu_tier, hw_detected
+sil_dx12_detect_hw() {   # [tier4_threshold] [fallback_mode]
+  local t4_min=${1:-640} mode=${2:-standard}
+  local mem_bytes="" raw_gpu="" raw_pcores="" raw_gen=""
+  hw_detected=1
+
+  mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || true)
+  if [ "$mode" = "strict" ]; then
+    if [[ "$mem_bytes" =~ ^[1-9][0-9]{9,14}$ ]]; then
+      mem_gb=$((mem_bytes / 1073741824))
+    else
+      mem_gb=16
+      hw_detected=0
+    fi
+  else
+    if [[ "$mem_bytes" =~ ^[1-9][0-9]*$ ]]; then
+      mem_gb=$((mem_bytes / 1073741824))
+    else
+      mem_gb=16
+      hw_detected=0
+    fi
+    case "$mem_gb" in ''|0|*[!0-9]*) mem_gb=16; hw_detected=0 ;; esac
+  fi
+  ram_gb=$mem_gb
+
+  raw_gpu=$(ioreg -rd1 -c AGXAccelerator 2>/dev/null |
+    awk -F= '/"gpu-core-count"/ && !found { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; found=1 }' || true)
+  if [[ "$raw_gpu" =~ ^[1-9][0-9]{0,2}$ ]]; then
+    gpu_cores=$raw_gpu
+  else
+    if [ "$mode" = "strict" ]; then gpu_cores=8; else gpu_cores=16; fi
+    hw_detected=0
+  fi
+
+  if [ "$mode" = "strict" ]; then
+    # Total physical core count includes efficiency cores; strict mode reads P-cores only.
+    raw_pcores=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || true)
+    if [[ "$raw_pcores" =~ ^[1-9][0-9]{0,2}$ ]]; then
+      pcores=$raw_pcores
+    else
+      pcores=4
+      hw_detected=0
+    fi
+  else
+    raw_pcores=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.physicalcpu 2>/dev/null || true)
+    if [[ "$raw_pcores" =~ ^[1-9][0-9]{0,2}$ ]]; then
+      pcores=$raw_pcores
+    else
+      pcores=8
+      hw_detected=0
+    fi
+  fi
+
+  cpu_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Apple M1")
+  raw_gen=$(printf '%s\n' "$cpu_brand" | sed -nE 's/.*Apple M([0-9]+).*/\1/p')
+  if [[ "$raw_gen" =~ ^[1-9][0-9]{0,2}$ ]]; then
+    chip_gen=$raw_gen
+  else
+    chip_gen=1
+    hw_detected=0
+  fi
+
+  # Generation-weighted per-core GPU throughput factor (x10):
+  # M1=10, M2=12, M3=14 (Dynamic Caching), M4=16, M5=19, M6+=22
+  if [ "$chip_gen" -ge 6 ]; then
+    gpu_weight=22
+  elif [ "$chip_gen" -eq 5 ]; then
+    gpu_weight=19
+  elif [ "$chip_gen" -eq 4 ]; then
+    gpu_weight=16
+  elif [ "$chip_gen" -eq 3 ]; then
+    gpu_weight=14
+  elif [ "$chip_gen" -eq 2 ]; then
+    gpu_weight=12
+  else
+    gpu_weight=10
+  fi
+  gpu_score=$((gpu_cores * gpu_weight))
+
+  if [ "$t4_min" -gt 0 ] && [ "$gpu_score" -ge "$t4_min" ]; then
+    gpu_tier=4
+  elif [ "$gpu_score" -ge 420 ]; then
+    gpu_tier=3
+  elif [ "$gpu_score" -ge 240 ]; then
+    gpu_tier=2
+  else
+    gpu_tier=1
+  fi
+}
+
+# Atomic symlink-safe module sync (subshell body isolates EXIT trap from caller).
+# Never follows a symlink at dst or overwrites hard-linked files in place.
+# Optional $3 = temp file prefix (default ".sil-module")
+# Optional $4 = "1" or "sign" to ad-hoc codesign temp copy before atomic mv
+sil_dx12_sync_module() (   # <src> <dst> [tmp_prefix] [codesign_flag]
+  local src=${1:-} dst=${2:-} prefix=${3:-.sil-module} do_sign=${4:-0} dst_dir="." temp=""
+  [[ -n "$src" && -n "$dst" && -f "$src" && ! -L "$dst" && ( ! -e "$dst" || -f "$dst" ) ]] || return 1
+  if [ "$do_sign" != "1" ] && [ "$do_sign" != "sign" ]; then
+    cmp -s "$src" "$dst" 2>/dev/null && return 0
+  fi
+  case "$dst" in
+    */*) dst_dir=${dst%/*}; [ -n "$dst_dir" ] || dst_dir="/" ;;
+  esac
+  temp=$(mktemp "${dst_dir}/${prefix}.XXXXXX") || return 1
+  trap 'rm -f "${temp:-}"' EXIT
+  cp -p "$src" "$temp" && cmp -s "$src" "$temp" || return 1
+  if [ "$do_sign" = "1" ] || [ "$do_sign" = "sign" ]; then
+    /usr/bin/codesign -fs - "$temp" >/dev/null 2>&1 || return 1
+  fi
+  mv -f "$temp" "$dst"
+)
+
+# Validate and normalize custom resolution strings ("1600 900", "1600x900", " 1600 × 900 ").
+# Prints "<w> <h>" and returns 0 on valid input within 1..max_dim (default 32767);
+# returns 1 with no output on invalid values, "auto", or "none".
+sil_dx12_validate_res() {   # <res> [max_dim]
+  local res=${1:-} max_dim=${2:-32767}
+  local pat='^[[:blank:]]*([1-9][0-9]{0,4})[[:blank:]]*([[:blank:]xX]|×)[[:blank:]]*([1-9][0-9]{0,4})[[:blank:]]*$'
+  if [[ "$res" =~ $pat ]] &&
+     [ "${BASH_REMATCH[1]}" -le "$max_dim" ] &&
+     [ "${BASH_REMATCH[3]}" -le "$max_dim" ]; then
+    printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}"
+    return 0
+  fi
+  return 1
+}
+
+# Validate positive integer FPS cap. Prints clean integer and returns 0 when valid;
+# returns 1 with no output for empty, "0", "auto", "off", negative, or garbage values.
+sil_dx12_parse_maxfps() {   # <val>
+  local val=${1:-} pat='^[[:blank:]]*([1-9][0-9]*)[[:blank:]]*$'
+  if [[ "$val" =~ $pat ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+# Convenience helper: export D3DM_MAX_FPS if valid positive integer, else unset it.
+sil_dx12_apply_maxfps() {   # <val>
+  local parsed=""
+  if parsed=$(sil_dx12_parse_maxfps "${1:-}"); then
+    export D3DM_MAX_FPS="$parsed"
+  else
+    unset D3DM_MAX_FPS
+  fi
+}
+
+# Read sanitized macOS build version (kern.osversion) for shader cache isolation.
+# Optional $1 = override env variable name (honored even when set to empty string).
+sil_dx12_os_build() {   # [override_env_name]
+  local ov_var=${1:-} raw="" clean=""
+  if [ -n "$ov_var" ] && [ -n "${!ov_var+x}" ]; then
+    raw="${!ov_var}"
+  elif type sysctl >/dev/null 2>&1; then
+    raw=$(sysctl -n kern.osversion 2>/dev/null || true)
+  elif [ -x /usr/sbin/sysctl ]; then
+    raw=$(/usr/sbin/sysctl -n kern.osversion 2>/dev/null || true)
+  fi
+  clean=$(printf '%s' "$raw" | LC_ALL=C /usr/bin/tr -cd 'A-Za-z0-9')
+  if [ -n "$clean" ]; then
+    printf '%s\n' "$clean"
+  fi
+  return 0
+}
+
+# Fast single-level case-insensitive file lookup (avoids scanning large folders on APFS).
+sil_dx12_find_file_ci() {   # <dir> <filename>
+  local d=${1:-} want=${2:-} found=""
+  [ -n "$d" ] && [ -d "$d" ] && [ -n "$want" ] || return 1
+  if [ -f "$d/$want" ]; then
+    printf '%s\n' "$d/$want"
+    return 0
+  fi
+  found=$(/usr/bin/find "$d" -mindepth 1 -maxdepth 1 -type f -iname "$want" -print -quit 2>/dev/null || true)
+  if [ -n "$found" ]; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+  return 1
+}
+
+# Return 0 iff <log_file> (after optional start_line) shows a CrossArchitecture abort
+# BEFORE any Metal renderer banner appeared.
+sil_dx12_pre_metal_ca_abort() {   # <log_file> [start_line]
+  local logf=${1:-} start=${2:-0}
+  [ -n "$logf" ] && [ -f "$logf" ] || return 1
+  LC_ALL=C awk -v start="$start" '
+    NR <= start { next }
+    /\[D3DMetal:|\[libMTLHud\]|metal-HUD: [0-9]+,/ { metal = 1; exit }
+    /assertion failed:.*emulated forward to an arm pc|ThreadContextRegisterState\.cpp:[0-9]+|move_to_instruction_boundary/ { ca_abort = 1 }
+    END { exit !(ca_abort && !metal) }
+  ' "$logf" 2>/dev/null
+}

@@ -1,0 +1,143 @@
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -46,7 +46,25 @@
+ };
+ 
+ C_ASSERT( sizeof(struct xcontext) == 0x670 );
++
++/* Match the translated exception frame to the x64 stack layout in
++ * unix/signal_x86_64.c. The original native frame stays above it. */
++struct exception_xcontext
++{
++    ARM64EC_NT_CONTEXT c;
++    CONTEXT_EX c_ex;
++    EXCEPTION_RECORD rec;
++    ULONG64 align;
++    struct { ULONG64 rip, cs, eflags, rsp, ss; } machine;
++    ULONG64 align2;
++    char xs[sizeof(XSTATE) + 64];
++};
+ 
++C_ASSERT( offsetof(struct exception_xcontext, rec) == 0x4f0 );
++C_ASSERT( offsetof(struct exception_xcontext, machine) == 0x590 );
++C_ASSERT( offsetof(struct exception_xcontext, xs) == 0x5c0 );
++C_ASSERT( sizeof(struct exception_xcontext) == 0x740 );
++
+ /* xtajit64.dll functions */
+ static void     (WINAPI *pBTCpu64FlushInstructionCache)(const void*,SIZE_T);
+ static BOOLEAN  (WINAPI *pBTCpu64IsProcessorFeaturePresent)(UINT);
+@@ -1369,22 +1387,29 @@
+ }
+ 
+ 
+-static void init_xcontext( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx )
+-{
+-    XSTATE *xs = (XSTATE *)(((ULONG_PTR)ctx->xs + 63) & ~63ull);
++static XSTATE *init_xcontext_at( ARM64EC_NT_CONTEXT *ctx, char *buffer, ARM64_NT_CONTEXT *arm_ctx )
++{
++    CONTEXT_EX *ex = (CONTEXT_EX *)(ctx + 1);
++    XSTATE *xs = (XSTATE *)(((ULONG_PTR)buffer + 63) & ~63ull);
+ 
+-    ctx->c_ex.Legacy.Length = sizeof(CONTEXT);
+-    ctx->c_ex.Legacy.Offset = -(LONG)sizeof(CONTEXT);
+-    ctx->c_ex.XState.Length = sizeof(*xs);
+-    ctx->c_ex.XState.Offset = (char *)xs - (char *)&ctx->c_ex;
+-    ctx->c_ex.All.Offset = ctx->c_ex.Legacy.Offset;
+-    ctx->c_ex.All.Length = sizeof(CONTEXT) + ctx->c_ex.XState.Offset + ctx->c_ex.XState.Length;
++    ex->Legacy.Length = sizeof(CONTEXT);
++    ex->Legacy.Offset = -(LONG)sizeof(CONTEXT);
++    ex->XState.Length = sizeof(*xs);
++    ex->XState.Offset = (char *)xs - (char *)ex;
++    ex->All.Offset = ex->Legacy.Offset;
++    ex->All.Length = sizeof(CONTEXT) + ex->XState.Offset + ex->XState.Length;
+ 
+     xs->Mask = XSTATE_MASK_AVX & RtlGetEnabledExtendedFeatures( XSTATE_MASK_AVX );
+     xs->CompactionMask = 0;
+     memset( xs->Reserved, 0, sizeof(xs->Reserved) );
+ 
+-    context_arm_to_x64( &ctx->c, arm_ctx, CONTEXT_AMD64_FULL | CONTEXT_AMD64_XSTATE );
++    context_arm_to_x64( ctx, arm_ctx, CONTEXT_AMD64_FULL | CONTEXT_AMD64_XSTATE );
++    return xs;
++}
++
++static void init_xcontext( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx )
++{
++    init_xcontext_at( &ctx->c, ctx->xs, arm_ctx );
+ }
+ 
+ 
+@@ -1425,18 +1450,31 @@
+ }
+ 
+ 
+-static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, struct xcontext *context, ARM64_NT_CONTEXT *arm_ctx )
++static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec,
++                                                                   struct exception_xcontext *context,
++                                                                   ARM64_NT_CONTEXT *arm_ctx )
+ {
++    XSTATE *xs;
++
+     if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
+-    init_xcontext( context, arm_ctx );
++    xs = init_xcontext_at( &context->c, context->xs, arm_ctx );
+     if (pResetToConsistentState) pResetToConsistentState( rec, &context->c.AMD64_Context, arm_ctx );
++    /* Use a single translated record for the callback and all handlers.
++     * ResetToConsistentState can adjust both the record and the PC. */
++    context->rec = *rec;
++    context->align = context->align2 = 0;
++    context->machine.rip = context->c.Pc;
++    context->machine.cs = context->c.AMD64_SegCs;
++    context->machine.eflags = context->c.AMD64_EFlags;
++    context->machine.rsp = context->c.Sp;
++    context->machine.ss = context->c.AMD64_SegSs;
++
+     /* Only an active emulation transition has live x64 state to save. */
+     if (get_arm64ec_cpu_area() && get_arm64ec_cpu_area()->InSimulation &&
+         __os_arm64x_dispatch_call_no_redirect && !RtlIsEcCode( context->c.Pc ) &&
+         (context->c.ContextFlags & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
+     {
+         void (WINAPI *volatile save)( void * ) = save_ymm_high;
+-        XSTATE *xs = (XSTATE *)(((ULONG_PTR)context->xs + 63) & ~63ull);
+ 
+         if (context->c_ex.XState.Offset == (char *)xs - (char *)&context->c_ex &&
+             context->c_ex.XState.Length == sizeof(*xs) && (xs->Mask & XSTATE_MASK_AVX))
+@@ -1461,12 +1499,12 @@
+ {
+     asm( ".seh_proc \"#KiUserExceptionDispatcher\"\n\t"
+          ".seh_context\n\t"
+-         "sub sp, sp, #0x670\n\t"       /* sizeof(xcontext) */
+-         ".seh_stackalloc 0x670\n\t"
+-         ".seh_endprologue\n\t"
+-         "add x0, sp, #0x3b0+0x670\n\t" /* rec */
++         "sub sp, sp, #0x740\n\t"       /* sizeof(exception_xcontext) */
++         ".seh_stackalloc 0x740\n\t"
++         ".seh_endprologue\n\t"
++         "add x0, sp, #0x3b0+0x740\n\t" /* rec */
+          "mov x1, sp\n\t"               /* context */
+-         "add x2, sp, #0x670\n\t"       /* arm_ctx (context + 1) */
++         "add x2, sp, #0x740\n\t"       /* arm_ctx (context + 1) */
+          "bl \"#prepare_exception_arm64ec\"\n\t"
+          /* From here on the translated exception context at sp is valid.
+           * The native context above it may point into the emulator. */
+@@ -1482,7 +1520,7 @@
+          "ldr x16, [x16, #:lo12:__os_arm64x_dispatch_call_no_redirect]\n\t"
+          "mov x9, x0\n\t"
+          "blr x16\n"
+-         "1:\tadd x0, sp, #0x3b0+0x670\n\t" /* rec */
++         "1:\tadd x0, sp, #0x4f0\n\t" /* rec */
+          "mov x1, sp\n\t"                   /* context */
+          "bl #dispatch_exception\n\t"
+          "brk #1\n\t"
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -188,9 +188,7 @@
+                    "test %rax,%rax\n\t"
+                    "jz 1f\n\t"
+                    "subq $0x28,%rsp\n\t"
+-                   /* The ARM64EC dispatcher reserves the entire xcontext,
+-                    * including CONTEXT_EX and the aligned AVX save area. */
+-                   "leaq 0x30+0x670+0x3b0(%rsp),%rcx\n\t" /* rec */
++                   "leaq 0x30+0x4f0(%rsp),%rcx\n\t"       /* translated rec */
+                    "leaq 0x30(%rsp),%rdx\n\t"             /* context */
+                    "call *%rax\n"
+                    "addq $0x28,%rsp\n"

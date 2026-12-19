@@ -4,6 +4,9 @@ set -euo pipefail
 kit=$(cd -- "$(dirname -- "$0")" && pwd)
 home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+. "$kit/tools/dx12-common.sh"
+. "$kit/tools/dx12-display.sh"
+. "$kit/tools/crossarch-engine.sh"
 
 if [ "${1:-}" = stop ]; then
   prefix="$home/prefix-coldwar-crossarch"
@@ -11,28 +14,10 @@ if [ "${1:-}" = stop ]; then
   for path in "$prefix" "$home/cache" "$ca" "$ca/bin" "$ca/bin/wineserver"; do
     [ ! -L "$path" ] || exit 1
   done
-  default_home=0
-  [ "$home" = "$HOME/Library/Application Support/Siliconium" ] && default_home=1
-  if [ "$default_home" = 1 ] ||
-     [ -n "${SIL_DISPLAYMODE_BIN:-}" ] || [ -f "$home/logs/displaymode.log" ]; then
-    [ -x /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl ] &&
-      /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode set auto >/dev/null 2>&1 || true
-    dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
-    if [ -x "$dm_bin" ]; then
-      if [ "$default_home" = 1 ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
-        pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-        for _i in $(seq 1 25); do
-          pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
-          sleep 0.15
-        done
-      fi
-      if [ -d "$home/logs" ] && [ ! -L "$home/logs" ] && [ ! -L "$home/logs/displaymode.log" ]; then
-        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
-      else
-        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >/dev/null 2>&1 || true
-      fi
-      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
-    fi
+  if sil_dx12_display_should_restore_on_stop "$home"; then
+    sil_dx12_display_restore "${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}" \
+      "${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}" \
+      "$home" "$kit" "" 1 1
   fi
   if [ -d "$prefix" ] && [ -x "$ca/bin/wineserver" ]; then
     . "$kit/tools/coldwar-crossarch.sh"
@@ -79,10 +64,10 @@ for path in "$home/cache" "$cache" "$engine" "$engine.old" "$WINEPREFIX" "$home/
   [ ! -L "$path" ] || die "Cold War needs its own runtime folders."
 done
 mkdir -p "$cache" "$home/logs/coldwar"
-/usr/bin/shlock -p $$ -f "$cache/launch.pid" || die "Cold War is already starting or running."
+sil_ca_acquire_lock "$cache/launch.pid" "Cold War is already starting or running."
 
 dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
-gpctl="/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl"
+gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
 dm_pid=""
 dm_switched=0
 game_started=0
@@ -96,32 +81,16 @@ cleanup_coldwar() {
   _cw_cleaned=1
   trap - EXIT INT TERM
   unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
-  [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
   if [ "$game_started" = 1 ]; then
     coldwar_keep_settings "$dir" >/dev/null 2>&1 || true
   fi
-  if [ -n "${dm_pid:-}" ] && kill -0 "$dm_pid" 2>/dev/null; then
-    kill -TERM "$dm_pid" 2>/dev/null || true
-    wait "$dm_pid" 2>/dev/null || true
-  fi
-  if [ "$dm_switched" = 1 ] && [ -x "$dm_bin" ]; then
-    if [ "$home" = "$HOME/Library/Application Support/Siliconium" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
-      pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-      local _ri
-      for _ri in $(seq 1 25); do
-        pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
-        sleep 0.15
-      done
-    fi
-    env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
-    env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
-  fi
+  sil_dx12_display_restore "$dm_bin" "$gpctl" "${home:-}" "${kit:-}" "${dm_pid:-}" "$dm_switched" 1
   if [ "${cw_stop_server_on_exit:-0}" = 1 ] && [ "${COLDWAR_T9:-1}" != 1 ] &&
      [ "${t9_open:-0}" = 0 ] && [ "${cw_server_started:-0}" = 1 ] &&
      [ -n "${WINESERVER:-}" ] && [ -x "$WINESERVER" ]; then
     coldwar_stop_wineserver "$WINESERVER"
   fi
-  rm -f "$cache/launch.pid" 2>/dev/null || true
+  sil_ca_release_lock "$cache/launch.pid"
 }
 trap cleanup_coldwar EXIT
 trap 'exit 130' INT
@@ -146,13 +115,7 @@ export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal CX_APPLEGPTK_LIBD3DSHARED_PATH="$engi
 coldwar_graphics
 coldwar_controllers
 
-if [ "$home" = "$HOME/Library/Application Support/Siliconium" ] &&
-   [ -x "$dm_bin" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
-  if pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null; then
-    sleep 0.2
-    env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
-  fi
-fi
+sil_dx12_display_clear_stale "$dm_bin" "$home" "$kit" if_killed
 
 mem_gb=16 gpu_cores=16 pcores=8 chip_gen=1 gpu_tier=1 workers=6 vram_scale=0.60
 tex_qual=2 shadow_preset=2 mesh_qual=2 tex_filter=1 ssao=Disabled ssr=0 vol_qual=0 dlss_mode=Quality
@@ -160,7 +123,7 @@ target_res="none" cfg_w=1920 cfg_h=1080 cfg_hz=60
 coldwar_plan_display
 
 fps=${STEAM_COLDWAR_MAXFPS:-${MAXFPS:-auto}}
-if [[ "$fps" =~ ^[1-9][0-9]*$ ]]; then export D3DM_MAX_FPS="$fps"; fi
+sil_dx12_apply_maxfps "$fps"
 
 ca_abi=$(sil_coldwar_crossarch_abi "$engine")
 gptk4_ver=$(coldwar_gptk4_version "$gptk" || true)
@@ -172,12 +135,13 @@ log="$home/logs/coldwar/latest.log"
 if [ -s "$log" ]; then cp -f "$log" "$home/logs/coldwar/previous.log" || true; fi
 printf 'Cold War | macOS %s | Wine ARM64 | GPTK 4 CrossArchitecture | MTL4=%s | drawables=%s | MetalFX=%s | FPS=%s\n' \
   "$os" "$D3DM_MTL4" "$WINE_METAL_MAX_DRAWABLES" "$D3DM_ENABLE_METALFX" "$fps" > "$log"
-printf 'Runtime %s | %s | T9=%s | ABI=%s | res=%s | hw=M%s/%sGB/%sgpu(T%s)/%sp | w=%s | vram=%s | fastIR=%s | bounds=%s | nan=%s,%s | pi=%s | mic=%s | ov=%s | cache=%s\n' \
+printf 'Runtime %s | %s | T9=%s | ABI=%s | res=%s | hw=M%s/%sGB/%sgpu(T%s)/%sp | w=%s | vram=%s | fastIR=%s | bounds=%s | nan=%s,%s | pi=%s | mic=%s | ov=%s | %s | cache=%s\n' \
   "$("$wine" --version)" "${gptk4_ver:-GPTK 4}" "${COLDWAR_T9:-1}" \
   "${ca_abi:-standard}" "$target_res" "$chip_gen" "$mem_gb" "$gpu_cores" "$gpu_tier" "$pcores" \
   "$workers" "$vram_scale" "${COLDWAR_D3DM_FAST_IR:-0}" "$D3DM_BOUNDS_CHECK" \
   "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" "$D3DM_POSITION_INVARIANCE" \
-  "${COLDWAR_MIC_CAPTURE:-0}" "${D3DM_EXE_OVERRIDE:-none}" "${DIRHELPER_USER_DIR_SUFFIX:-}" >> "$log"
+  "${COLDWAR_MIC_CAPTURE:-0}" "${D3DM_EXE_OVERRIDE:-none}" \
+  "$(sil_ca_controller_log_summary "$engine")" "${DIRHELPER_USER_DIR_SUFFIX:-}" >> "$log"
 if [ "${coldwar_metalfx_degraded:-0}" = 1 ]; then
   printf '%s WARNING: Apple GPTK 4 is missing nvngx-on-metalfx.dll; disabling D3DM_ENABLE_METALFX=0 to prevent startup crash.\n' \
     "$(date +%FT%T)" >> "$log"
@@ -221,28 +185,7 @@ fi
 # Switch display to 1x direct-to-display scanout AFTER prefix/T9 checks and
 # BEFORE game/manager window init, with triple-redundant HiDPI + Game Mode restore.
 if [ "$target_res" != "none" ] && [ -x "$dm_bin" ]; then
-  dm_switched=1
-  env -u DYLD_INSERT_LIBRARIES SIL_KEEP_UNSCALED=0 "$dm_bin" $target_res $$ >> "$home/logs/displaymode.log" 2>&1 &
-  dm_pid=$!
-  _dm_ready=0
-  for _dm_i in $(seq 1 30); do
-    kill -0 "$dm_pid" 2>/dev/null || break
-    if env -u DYLD_INSERT_LIBRARIES "$dm_bin" info 2>/dev/null |
-       awk -v w="$cfg_w" -v h="$cfg_h" '
-         $0 == "desktop_width=" w  { width = 1 }
-         $0 == "desktop_height=" h { height = 1 }
-         $0 == "desktop_kind=1x"   { unscaled = 1 }
-         END { exit !(width && height && unscaled) }
-       ' && kill -0 "$dm_pid" 2>/dev/null; then
-      _dm_ready=1
-      break
-    fi
-    sleep 0.1
-  done
-  if [ "$_dm_ready" = 0 ]; then
-    printf 'Cold War could not confirm %sx%s at 1x. Continuing with the current display mode.\n' \
-      "$cfg_w" "$cfg_h" >> "$home/logs/displaymode.log" || true
-  fi
+  sil_dx12_display_hold "$dm_bin" "$cfg_w" "$cfg_h" "$home/logs/displaymode.log" "Cold War" "$$" wh
 fi
 
 if [ "${COLDWAR_T9:-1}" = 1 ]; then
@@ -260,7 +203,7 @@ fi
 coldwar_keep_settings "$dir"
 export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${COLDWAR_HUD:-0}}"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES};C:\coldwar\vcruntime140,C:\coldwar\msvcp140,C:\coldwar\concrt140=n,b"
-[ -x "$gpctl" ] && "$gpctl" game-mode set on >/dev/null 2>&1 || true
+sil_dx12_gamemode on "$gpctl"
 
 launch_args=()
 if [ -n "${GAME_ARGS:-}" ]; then
@@ -269,12 +212,7 @@ if [ -n "${GAME_ARGS:-}" ]; then
 fi
 
 coldwar_pre_metal_ca_abort() {   # <log> <start_line>
-  LC_ALL=C awk -v start="${2:-0}" '
-    NR <= start { next }
-    /\[D3DMetal:|\[libMTLHud\]|metal-HUD: [0-9]+,/ { metal = 1; exit }
-    /assertion failed:.*emulated forward to an arm pc|ThreadContextRegisterState\.cpp:[0-9]+|move_to_instruction_boundary/ { ca_abort = 1 }
-    END { exit !(ca_abort && !metal) }
-  ' "$1" 2>/dev/null
+  sil_dx12_pre_metal_ca_abort "$1" "${2:-0}"
 }
 
 echo "==> Starting Black Ops: Cold War (Wine ARM64 + GPTK 4)"

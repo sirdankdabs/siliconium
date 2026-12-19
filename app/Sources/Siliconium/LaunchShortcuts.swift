@@ -246,6 +246,10 @@ struct LaunchTarget: Equatable, Sendable {
                 modeTitle = "HMW Launcher"
                 sublabel = "LAUNCHER"
                 defaultName = "Horizon MW Launcher"
+            } else if game == .iw7mod && modeId == "launcher" {
+                modeTitle = "CB Launcher"
+                sublabel = "LAUNCHER"
+                defaultName = "CB Launcher"
             } else {
                 modeTitle = game.modes.first(where: { $0.id == modeId })?.title ?? game.client
                 sublabel = game == .iw8mod ? "WARZONE" : game.tileClient.uppercased()
@@ -1166,6 +1170,7 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        AppState.shared.terminateActiveDownloadsOnQuit()
         AppState.shared.clearDiscordPresenceOnTerminate()
     }
 
@@ -1216,7 +1221,9 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Steam Library downloaded games
-        let steamReady = SteamTitle.catalog.filter { state.steamLibrary[$0.id]?.state == "installed" }
+        let steamReady = SteamTitle.catalog.filter {
+            $0.isBO7Kronos ? state.bo7Status.installed : state.steamLibrary[$0.id]?.state == "installed"
+        }
         if !steamReady.isEmpty {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             let sub = NSMenu(title: "Steam Library")
@@ -1247,8 +1254,7 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
                 && ($0.id != "mw19" || state.iw8RuntimeReady(warzone: false))
                 && ($0.id != "coldwar" || state.snapshot.coldWarCrossArchKit)
                 && ($0.id != "bo6" || state.snapshot.coldWarCrossArchKit)
-                && ($0.id != "mw4" || (ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
-                    && state.bo7Status.gptk4Installed && state.bo7Status.crossArchInstalled))
+                && ($0.id != "mw4" || state.snapshot.coldWarCrossArchKit)
                 && SteamTitle.modeRestriction($0.id, $0.mode.id, fix: state.ownMod($0)?.id) == nil
         }
         if !ownReady.isEmpty {

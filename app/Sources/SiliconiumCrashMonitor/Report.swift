@@ -23,6 +23,20 @@ enum Games {
         #"^(?:(steam|own)-(?:cod[124]|uo|waw|mw[234]|bo[1236]|ghosts|aw|iw|mwr|wwii|mw2r)-(sp|mp|zm)|battlenet-(?:bo4|mw2r)|(?:plutonium|waw|bo[12]|iw5)-(?:mp|zombies|campaign|online|declassified)|iw4-(?:play|launcher|bots)|iw6-play|bo2-steam-campaign|boiii-play|cod4x|horizonmw|iw7mod|iw8mod|mw19|coldwar|bo6|mw4|bo7-kronos|bo3-modtools|steam|battlenet)\.log$"#)
     static let folders: Set<String> = ["bo7-kronos", "mw19", "coldwar", "bo6", "mw4", "iw8-gptk4", "iw8-linuxhost"]
 
+    private static let crossArchRouteImages: [String: String] = [
+        "bo6": "sp24-cod.exe",
+        "mw4": "sp26-cod.exe",
+        "coldwar": "blackopscoldwar.exe",
+        "bo7-kronos": "cod25-cod.exe",
+        "mw19": "modernwarfare.exe",
+        "iw8-gptk4": "modernwarfare.exe",
+    ]
+
+    static func dedupKey(for subject: String) -> String {
+        let low = subject.lowercased()
+        return crossArchRouteImages[low] ?? low
+    }
+
     static func route(_ url: URL) -> String? {
         let name = url.lastPathComponent
         let parent = url.deletingLastPathComponent().lastPathComponent
@@ -47,7 +61,7 @@ final class Reports {
     }
 
     func newGame(_ image: String) {
-        lastCrash.removeValue(forKey: image)
+        lastCrash.removeValue(forKey: Games.dedupKey(for: image))
     }
 
     private static let signals: [Int32: String] = [
@@ -66,9 +80,10 @@ final class Reports {
     func write(_ subject: String, _ detail: [String], native: Bool = false) {
         // A single failure may surface through both Wine and the kernel.
         // Never collapse two Wine dumps or two native process deaths.
+        let key = Games.dedupKey(for: subject)
         let uptime = ProcessInfo.processInfo.systemUptime
-        if let prior = lastCrash[subject], native != prior.native, uptime - prior.time < 3 {
-            lastCrash.removeValue(forKey: subject)
+        if let prior = lastCrash[key], native != prior.native, uptime - prior.time < 3 {
+            lastCrash.removeValue(forKey: key)
             return
         }
         let now = Date()
@@ -85,7 +100,7 @@ final class Reports {
         do {
             try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
             try Data(body.utf8).write(to: file, options: [.withoutOverwriting])
-            lastCrash[subject] = (native, uptime)
+            lastCrash[key] = (native, uptime)
         } catch {
             NSLog("Could not save Siliconium crash report.")
         }

@@ -1,0 +1,601 @@
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1776,6 +1776,8 @@
+ @ extern -private __wine_syscall_dispatcher
+ @ extern -private __wine_unix_call_dispatcher
+ @ extern -private -arch=arm64ec __wine_unix_call_dispatcher_arm64ec
++@ extern -private -arch=arm64ec __wine_arm64ec_syscall_tables
++@ extern -private -arch=arm64ec __wine_arm64ec_emulator_range
+ @ extern -private __wine_unixlib_handle
+ 
+ # Debugging
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -96,6 +96,28 @@
+     return NtCurrentTeb()->ChpeV2CpuAreaInfo;
+ }
+ 
++ULONG_PTR __wine_arm64ec_emulator_range[2];
++
++static inline volatile LONG *get_arm64ec_emulator_critical(void)
++{
++    /* Matches struct arm64_thread_data.emulator_critical in unix/signal_arm64.c */
++    C_ASSERT( offsetof( TEB, GdiTebBatch ) == 0x2f0 );
++    return (volatile LONG *)((char *)&NtCurrentTeb()->GdiTebBatch + sizeof(BOOL));
++}
++
++struct arm64ec_emul_shadow
++{
++    ULONG64 rip;
++    ULONG64 rax;
++    ARM64_NT_NEON128 xmm[16];
++};
++
++static inline struct arm64ec_emul_shadow *get_arm64ec_emul_shadow(void)
++{
++    /* Matches get_arm64ec_emul_shadow() in unix/signal_arm64.c (offset 0xa0 in GdiTebBatch) */
++    return (struct arm64ec_emul_shadow *)((char *)&NtCurrentTeb()->GdiTebBatch + 0xa0);
++}
++
+ static inline BOOL is_valid_arm64ec_frame( ULONG_PTR frame )
+ {
+     if (frame & (sizeof(void*) - 1)) return FALSE;
+@@ -220,7 +242,14 @@
+     NTSTATUS status = STATUS_SUCCESS;
+     CHPEV2_PROCESS_INFO *info = (CHPEV2_PROCESS_INFO *)(RtlGetCurrentPeb() + 1);
+     const IMAGE_ARM64EC_METADATA *metadata = arm64ec_get_module_metadata( module );
++    IMAGE_NT_HEADERS *nt = RtlImageNtHeader( module );
+     SYSTEM_BASIC_INFORMATION basic_info;
++
++    if (nt)
++    {
++        __wine_arm64ec_emulator_range[0] = (ULONG_PTR)module;
++        __wine_arm64ec_emulator_range[1] = (ULONG_PTR)module + nt->OptionalHeader.SizeOfImage;
++    }
+ 
+     if (!NtQuerySystemInformation( SystemBasicInformation, &basic_info, sizeof(basic_info), NULL ))
+         highest_user_address = (ULONG_PTR)basic_info.HighestUserAddress;
+@@ -1020,7 +1049,15 @@
+     }
+     return syscall_NtUnmapViewOfSectionEx( process, addr, flags );
+ }
++
++
++struct arm64ec_syscall_table
++{
++    void * const *syscalls;
++    ULONG_PTR count;
++};
+ 
++extern void * const arm64ec_syscalls[];
+ 
+ asm( ".section .rdata, \"dr\"\n\t"
+      ".balign 8\n\t"
+@@ -1031,7 +1068,12 @@
+ #undef SYSCALL_ENTRY
+      ".text" );
+ 
++struct arm64ec_syscall_table __wine_arm64ec_syscall_tables[4] =
++{
++    { arm64ec_syscalls, __nb_syscalls },
++};
+ 
++
+ /***********************************************************************
+  *           LdrpGetX64Information
+  */
+@@ -1081,13 +1123,19 @@
+  */
+ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
+ {
+-    CHPEV2_PROCESS_INFO *info = RtlGetCurrentPeb()->ChpeV2ProcessInfo;
+-    CROSS_PROCESS_WORK_LIST *list = (void *)info->CrossProcessWorkList;
++    volatile LONG *crit = get_arm64ec_emulator_critical();
++    CHPEV2_PROCESS_INFO *info;
++    CROSS_PROCESS_WORK_LIST *list;
+     CROSS_PROCESS_WORK_ENTRY *entry;
+     BOOLEAN flush = FALSE;
+     UINT next;
+ 
+-    if (!list) return;
++    (*crit)++;
++    __asm__ __volatile__( "" ::: "memory" );
++
++    info = NtCurrentTeb()->Peb->ChpeV2ProcessInfo;
++    list = info ? (void *)info->CrossProcessWorkList : NULL;
++    if (!list) goto done;
+     entry = RtlWow64PopAllCrossProcessWorkFromWorkList( &list->work_list, &flush );
+ 
+     if (flush)
+@@ -1099,7 +1147,7 @@
+             RtlWow64PushCrossProcessWorkOntoFreeList( &list->free_list, entry );
+             entry = next ? CROSS_PROCESS_LIST_ENTRY( &list->work_list, next ) : NULL;
+         }
+-        return;
++        goto done;
+     }
+ 
+     while (entry)
+@@ -1141,6 +1189,10 @@
+         RtlWow64PushCrossProcessWorkOntoFreeList( &list->free_list, entry );
+         entry = next ? CROSS_PROCESS_LIST_ENTRY( &list->work_list, next ) : NULL;
+     }
++
++done:
++    __asm__ __volatile__( "" ::: "memory" );
++    (*crit)--;
+ }
+ 
+ 
+@@ -1427,8 +1479,17 @@
+ void dispatch_emulation( ARM64_NT_CONTEXT *arm_ctx )
+ {
+     struct xcontext *context = (void *)get_arm64ec_cpu_area()->ContextAmd64;
++    struct arm64ec_emul_shadow *shadow = get_arm64ec_emul_shadow();
++    volatile LONG *crit = get_arm64ec_emulator_critical();
+ 
++    (*crit)++;
++    __asm__ __volatile__( "" ::: "memory" );
+     init_xcontext( context, arm_ctx );
++    shadow->rip = arm_ctx->Pc;
++    shadow->rax = arm_ctx->X8;
++    memcpy( shadow->xmm, arm_ctx->V, sizeof(shadow->xmm) );
++    __asm__ __volatile__( "" ::: "memory" );
++    (*crit)--;
+     pBeginSimulation();
+ }
+ __ASM_GLOBAL_FUNC( "#KiUserEmulationDispatcher",
+@@ -1444,10 +1505,16 @@
+  */
+ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+ {
+-    if (context->X8 < __nb_syscalls)  /* syscall number in rax */
++    ULONG id = (ULONG)context->X8;
++    ULONG table = (id >> 12) & 3;
++    ULONG idx = id & 0xfff;
++    ULONG_PTR count = __wine_arm64ec_syscall_tables[table].count;
++
++    if (context->X8 < 0x4000 && idx < count)  /* syscall number in rax */
+     {
+         context->X0 = context->X4;  /* get first param from r10 */
+         context->X4 = context->Pc;  /* and save return address to syscall thunk */
++        context->X8 = (ULONG_PTR)__wine_arm64ec_syscall_tables[table].syscalls[idx];
+         context->Pc = (ULONG_PTR)invoke_arm64ec_syscall;
+     }
+     else context->X8 = STATUS_INVALID_SYSTEM_SERVICE;  /* set return value in rax */
+@@ -2183,7 +2250,7 @@
+          "ldr w17, .Lsyscall_seq\n\t"
+          "cmp w16, w17\n\t"
+          "b.ne .Ljmp\n\t"
+-         "ubfx x9, x16, #32, #12\n\t"       /* syscall number */
++         "lsr x9, x16, #32\n\t"             /* syscall id (table << 12 | idx) */
+          "ldr x16, [x11, #8]\n\t"
+          "ldr x17, .Lsyscall_seq + 8\n\t"
+          "cmp x16, x17\n\t"
+@@ -2192,10 +2259,17 @@
+          "ldr x17, .Lsyscall_seq + 16\n\t"
+          "cmp x16, x17\n\t"
+          "b.ne .Lexit\n\t"
+-         "cmp x9, #%0\n\t"
++         "cmp x9, #0x4000\n\t"
+          "b.hs .Lexit\n\t"
+-         "adr x11, arm64ec_syscalls\n\t"
+-         "ldr x11, [x11, x9, lsl #3]\n\t"
++         "lsr x16, x9, #12\n\t"             /* table number */
++         "and x9, x9, #0xfff\n\t"           /* syscall index */
++         "adrp x17, __wine_arm64ec_syscall_tables\n\t"
++         "add x17, x17, :lo12:__wine_arm64ec_syscall_tables\n\t"
++         "add x17, x17, x16, lsl #4\n\t"
++         "ldp x16, x17, [x17]\n\t"          /* x16 = syscalls, x17 = count */
++         "cmp x9, x17\n\t"
++         "b.hs .Lexit\n\t"
++         "ldr x11, [x16, x9, lsl #3]\n\t"
+          "ret\n"
+          /* check for jmp sequence */
+          ".Ljmp:\n\t"
+@@ -2247,8 +2321,7 @@
+          ".byte 0x0f, 0x05\n\t"             /* syscall */
+          ".byte 0xc3\n\t"                   /* ret */
+          ".byte 0xcd, 0x2e\n\t"             /* 1: int $0x2e */
+-         ".byte 0xc3"                       /* ret */
+-         :: "i" (__nb_syscalls) );
++         ".byte 0xc3" );                    /* ret */
+ }
+ 
+ 
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -102,6 +102,8 @@
+ void *pKiUserApcDispatcher = NULL;
+ void *pKiUserCallbackDispatcher = NULL;
+ void *pKiUserEmulationDispatcher = NULL;
++void *pProcessPendingCrossProcessEmulatorWork = NULL;
++ULONG_PTR *p__wine_arm64ec_emulator_range = NULL;
+ void *pLdrInitializeThunk = NULL;
+ void *pRtlUserThreadStart = NULL;
+ void *p__wine_ctrl_routine = NULL;
+@@ -1374,6 +1376,9 @@
+  done:
+     free( file );
+     if (!handle) return STATUS_DLL_NOT_FOUND;
++#if defined(__aarch64__) && defined(__APPLE__)
++    if (is_arm64ec()) register_arm64ec_native_ranges();
++#endif
+     *handle_ret = handle;
+     return STATUS_SUCCESS;
+ }
+@@ -1589,6 +1594,8 @@
+     {
+         GET_FUNC( __wine_unix_call_dispatcher_arm64ec );
+         GET_FUNC( KiUserEmulationDispatcher );
++        GET_FUNC( ProcessPendingCrossProcessEmulatorWork );
++        GET_FUNC( __wine_arm64ec_emulator_range );
+     }
+     *p__wine_syscall_dispatcher = __wine_syscall_dispatcher;
+     *p__wine_unixlib_handle = (UINT_PTR)unix_call_funcs;
+@@ -1683,6 +1690,7 @@
+     REDIRECT( KiUserApcDispatcher );
+     REDIRECT( KiUserCallbackDispatcher );
+     REDIRECT( KiUserEmulationDispatcher );
++    REDIRECT( ProcessPendingCrossProcessEmulatorWork );
+     REDIRECT( LdrInitializeThunk );
+     REDIRECT( RtlUserThreadStart );
+ #undef REDIRECT
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -51,6 +51,8 @@
+ # include <sys/ucontext.h>
+ #endif
+ #ifdef __APPLE__
++# include <mach-o/dyld.h>
++# include <mach-o/getsect.h>
+ # include <os/arch/arm64.h>
+ #endif
+ 
+@@ -70,8 +72,11 @@
+ struct arm64_thread_data
+ {
+     BOOL suspend_pending;
++    LONG emulator_critical;
+ };
+ 
++C_ASSERT( offsetof( TEB, GdiTebBatch ) == 0x2f0 );
++C_ASSERT( offsetof( struct arm64_thread_data, emulator_critical ) == sizeof(BOOL) );
+ C_ASSERT( sizeof(struct arm64_thread_data) <= sizeof(((struct teb_data *)0)->cpu_data) );
+ 
+ static inline struct arm64_thread_data *arm64_thread_data( struct thread_data *data )
+@@ -1566,9 +1571,138 @@
+ 
+     REGn_sig( 11, sigcontext ) = frame->sp;
+     SP_sig(sigcontext) = (ULONG_PTR)frame;
++}
++
++
++struct arm64ec_emul_shadow
++{
++    ULONG64 rip;
++    ULONG64 rax;
++    ARM64_NT_NEON128 xmm[16];
++};
++
++C_ASSERT( sizeof(struct teb_data) <= 0xa0 );
++C_ASSERT( 0xa0 + sizeof(struct arm64ec_emul_shadow) <= sizeof(((TEB *)0)->GdiTebBatch) );
++
++static inline struct arm64ec_emul_shadow *get_arm64ec_emul_shadow( struct thread_data *data )
++{
++    return (struct arm64ec_emul_shadow *)((char *)&data->teb->GdiTebBatch + 0xa0);
++}
++
++static ULONG_PTR arm64ec_trampoline_page;
++
++#ifdef __APPLE__
++struct arm64ec_code_range
++{
++    ULONG_PTR start;
++    ULONG_PTR end;
++};
++
++static struct arm64ec_code_range arm64ec_native_ranges[4];
++static unsigned int arm64ec_native_ranges_count;
++
++void register_arm64ec_native_ranges(void)
++{
++    uint32_t i, count;
++    unsigned int n = 0;
++
++    if (__atomic_load_n( &arm64ec_native_ranges_count, __ATOMIC_ACQUIRE ) >= 2) return;
++
++    count = _dyld_image_count();
++    for (i = 0; i < count && n < ARRAY_SIZE(arm64ec_native_ranges); i++)
++    {
++        const char *name = _dyld_get_image_name( i );
++        const struct mach_header_64 *hdr;
++        unsigned long size = 0;
++        uint8_t *seg;
++
++        if (!name) continue;
++        if (!strstr( name, "libcrossarchitecture.so" ) && !strstr( name, "/CrossArchitecture" )) continue;
++        hdr = (const struct mach_header_64 *)_dyld_get_image_header( i );
++        if (!hdr || hdr->magic != MH_MAGIC_64) continue;
++        seg = getsegmentdata( hdr, "__TEXT", &size );
++        if (!seg || !size) continue;
++        arm64ec_native_ranges[n].start = (ULONG_PTR)seg;
++        arm64ec_native_ranges[n].end = (ULONG_PTR)seg + size;
++        n++;
++    }
++    if (n) __atomic_store_n( &arm64ec_native_ranges_count, n, __ATOMIC_RELEASE );
++}
++#endif
++
++static inline BOOL is_arm64ec_emulator_critical( struct thread_data *data, ULONG_PTR pc, ULONG_PTR lr )
++{
++    if (arm64_thread_data( data )->emulator_critical > 0) return TRUE;
++    if (p__wine_arm64ec_emulator_range)
++    {
++        ULONG_PTR start = p__wine_arm64ec_emulator_range[0];
++        ULONG_PTR end = p__wine_arm64ec_emulator_range[1];
++        if ((pc >= start && pc < end) || (lr >= start && lr < end))
++            return TRUE;
++    }
++    if (pProcessPendingCrossProcessEmulatorWork &&
++        pc >= (ULONG_PTR)pProcessPendingCrossProcessEmulatorWork &&
++        pc < (ULONG_PTR)pProcessPendingCrossProcessEmulatorWork + 0x400)
++        return TRUE;
++#ifdef __APPLE__
++    {
++        unsigned int i, n = __atomic_load_n( &arm64ec_native_ranges_count, __ATOMIC_ACQUIRE );
++        for (i = 0; i < n; i++)
++        {
++            if (pc >= arm64ec_native_ranges[i].start && pc < arm64ec_native_ranges[i].end)
++                return TRUE;
++        }
++    }
++#endif
++    return FALSE;
+ }
+ 
++static inline void repair_arm64ec_trampoline_context( struct thread_data *data, ucontext_t *sigcontext )
++{
++    static const unsigned char tramp_sig[12] =
++        { 0x0f, 0xae, 0x50, 0x34, 0x66, 0x0f, 0x6f, 0x80, 0xa0, 0x01, 0x00, 0x00 };
++    CHPE_V2_CPU_AREA_INFO *chpe = data->teb ? data->teb->ChpeV2CpuAreaInfo : NULL;
++    ULONG_PTR pc = PC_sig(sigcontext);
++    ULONG_PTR page = pc & ~(ULONG_PTR)0xfff;
++    ULONG_PTR off = pc & 0xfff;
++    struct arm64ec_emul_shadow *shadow;
+ 
++    if (!chpe || !page || off > 0x96) return;
++    if (!arm64ec_trampoline_page)
++    {
++        if (!is_emulated_code( pc )) return;
++        if (memcmp( (const void *)page, tramp_sig, sizeof(tramp_sig) )) return;
++        arm64ec_trampoline_page = page;
++    }
++    else if (page != arm64ec_trampoline_page) return;
++
++    shadow = get_arm64ec_emul_shadow( data );
++    if (!shadow->rip) return;
++
++    if (off < 0x92)
++    {
++        if (REGn_sig(8, sigcontext) != (ULONG_PTR)chpe->ContextAmd64) return;
++        PC_sig(sigcontext) = shadow->rip;
++        REGn_sig(8, sigcontext) = shadow->rax;
++    }
++    else if (off == 0x92)
++    {
++        if (REGn_sig(8, sigcontext) != (ULONG_PTR)chpe->ContextAmd64) return;
++        PC_sig(sigcontext) = shadow->rip;
++        REGn_sig(8, sigcontext) = shadow->rax;
++        SP_sig(sigcontext) += 8;
++    }
++    else if (off == 0x96)
++    {
++        PC_sig(sigcontext) = shadow->rip;
++        SP_sig(sigcontext) += 8;
++    }
++    else return;
++#ifdef __APPLE__
++    memcpy( sigcontext->uc_mcontext->__ns.__v, shadow->xmm, sizeof(shadow->xmm) );
++#endif
++}
++
+ /**********************************************************************
+  *		usr1_handler
+  *
+@@ -1617,7 +1751,8 @@
+         server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
+     }
+     else if ((chpe = data->teb->ChpeV2CpuAreaInfo) && chpe->SuspendDoorbell &&
+-             (chpe->InSimulation || chpe->InSyscallCallback))
++             (chpe->InSimulation || chpe->InSyscallCallback ||
++              is_arm64ec_emulator_critical( data, PC_sig(sigcontext), LR_sig(sigcontext) )))
+     {
+         NTSTATUS status = server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_COOPERATIVE_SUSPEND,
+                                          0, NULL, NULL );
+@@ -1629,6 +1764,7 @@
+     }
+     else if (is_inside_syscall( data, SP_sig(sigcontext) ))
+     {
++        arm64_thread_data( data )->suspend_pending = FALSE;
+         context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
+         NtGetContextThread( GetCurrentThread(), &context );
+         wait_suspend( &context );
+@@ -1636,6 +1772,8 @@
+     }
+     else
+     {
++        repair_arm64ec_trampoline_context( data, sigcontext );
++        arm64_thread_data( data )->suspend_pending = FALSE;
+         save_context( &context, sigcontext );
+         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
+         wait_suspend( &context );
+@@ -1885,6 +2023,38 @@
+                    "mov sp, x4\n\t"
+                    "bl " __ASM_NAME("init_syscall_frame") "\n\t"
+                    "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
++
++
++/***********************************************************************
++ *           check_cooperative_suspend
++ */
++static ULONG64 __attribute__((used)) check_cooperative_suspend( struct syscall_frame *frame, ULONG64 retval )
++{
++    struct thread_data *data = get_thread_data();
++    struct arm64_thread_data *arm64_data = arm64_thread_data( data );
++    CHPE_V2_CPU_AREA_INFO *cpu_area = data->teb ? data->teb->ChpeV2CpuAreaInfo : NULL;
++
++    if (arm64_data->suspend_pending && cpu_area &&
++        !cpu_area->InSyscallCallback && !cpu_area->InSimulation && !arm64_data->emulator_critical)
++    {
++        CONTEXT context = { .ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST };
++        sigset_t old_set;
++
++        pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++        if (arm64_data->suspend_pending)
++        {
++            if (cpu_area->SuspendDoorbell) *cpu_area->SuspendDoorbell = 0;
++            arm64_data->suspend_pending = FALSE;
++            if (!(frame->restore_flags & CONTEXT_INTEGER)) frame->x[0] = retval;
++            NtGetContextThread( GetCurrentThread(), &context );
++            wait_suspend( &context );
++            NtSetContextThread( GetCurrentThread(), &context );
++            retval = frame->x[0];
++        }
++        pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++    }
++    return retval;
++}
+ 
+ 
+ /***********************************************************************
+@@ -1983,6 +2153,12 @@
+                    "blr x23\n\t"
+                    "mov sp, x22\n"
+                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
++                   "ldr w16, [x24, #0x2f0]\n\t" /* arm64_thread_data->suspend_pending */
++                   "cbz w16, 3f\n\t"
++                   "mov x1, x0\n\t"
++                   "mov x0, x22\n\t"
++                   "bl " __ASM_NAME("check_cooperative_suspend") "\n"
++                   "3:\t"
+                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
+ #ifdef __APPLE__
+                    "mov x21, x0\n\t"
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -195,6 +195,11 @@
+ extern void *pKiUserApcDispatcher;
+ extern void *pKiUserCallbackDispatcher;
+ extern void *pKiUserEmulationDispatcher;
++extern void *pProcessPendingCrossProcessEmulatorWork;
++extern ULONG_PTR *p__wine_arm64ec_emulator_range;
++#if defined(__aarch64__) && defined(__APPLE__)
++extern void register_arm64ec_native_ranges(void);
++#endif
+ extern void *pLdrInitializeThunk;
+ extern void *pRtlUserThreadStart;
+ extern void *p__wine_ctrl_routine;
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -114,6 +114,8 @@
+ {
+     struct object           obj;        /* object header */
+     struct object          *sync;       /* sync object for wait/signal */
++    struct thread          *thread;     /* owning thread (cleared on detach) */
++    struct timeout_user    *coop_timeout; /* retry timer for cooperative suspend */
+     unsigned int            status;     /* status of the context */
+     int                     cooperative;/* waiting for the cooperative suspend */
+     struct context_data     regs[2];    /* context data */
+@@ -424,10 +426,30 @@
+     return grab_object( context->sync );
+ }
+ 
++static inline void cancel_coop_timeout( struct context *context )
++{
++    if (context->coop_timeout)
++    {
++        remove_timeout_user( context->coop_timeout );
++        context->coop_timeout = NULL;
++    }
++}
++
++static void cooperative_suspend_timeout( void *arg )
++{
++    struct context *context = arg;
++    struct thread *thread = context->thread;
++
++    context->coop_timeout = NULL;
++    if (thread && thread->context == context && context->cooperative && thread->state == RUNNING)
++        send_thread_signal( thread, SIGUSR1 );
++}
++
+ static void context_destroy( struct object *obj )
+ {
+     struct context *context = (struct context *)obj;
+     assert( obj->ops == &context_ops );
++    cancel_coop_timeout( context );
+     if (context->sync) release_object( context->sync );
+ }
+ 
+@@ -435,9 +457,11 @@
+ {
+     struct context *context;
+     if (!(context = alloc_object( &context_ops ))) return NULL;
+-    context->sync        = NULL;
+-    context->status      = STATUS_PENDING;
+-    context->cooperative = 0;
++    context->sync         = NULL;
++    context->thread       = thread;
++    context->coop_timeout = NULL;
++    context->status       = STATUS_PENDING;
++    context->cooperative  = 0;
+     memset( &context->regs, 0, sizeof(context->regs) );
+     context->regs[CTX_NATIVE].machine = native_machine;
+ 
+@@ -563,6 +587,8 @@
+     cleanup_thread_completion( thread );
+     if (thread->context)
+     {
++        cancel_coop_timeout( thread->context );
++        thread->context->thread = NULL;
+         thread->context->status = STATUS_ACCESS_DENIED;
+         signal_sync( thread->context->sync );
+         release_object( thread->context );
+@@ -1140,6 +1166,10 @@
+     if ((wait->flags & SELECT_COOPERATIVE_SUSPEND) && thread->context)
+     {
+         thread->context->cooperative = 1;
++        if (!thread->context->coop_timeout)
++            thread->context->coop_timeout = add_timeout_user( -TICKS_PER_SEC / 1000,
++                                                              cooperative_suspend_timeout,
++                                                              thread->context );
+         return STATUS_THREAD_WAS_SUSPENDED;
+     }
+ 
+@@ -1179,6 +1209,8 @@
+     {
+         if (!thread->context->regs[CTX_NATIVE].flags && !thread->context->regs[CTX_WOW].flags)
+         {
++            cancel_coop_timeout( thread->context );
++            thread->context->thread = NULL;
+             release_object( thread->context );
+             thread->context = NULL;
+         }
+@@ -1973,6 +2005,7 @@
+         }
+         ctx->status = STATUS_SUCCESS;
+         ctx->cooperative = 0;
++        cancel_coop_timeout( ctx );
+         current->suspend_cookie = req->cookie;
+         signal_sync( ctx->sync );
+     }
+@@ -2043,6 +2076,8 @@
+                 memcpy( data + 1, ctx->regs, size - sizeof(*data) );
+             }
+         }
++        cancel_coop_timeout( ctx );
++        ctx->thread = NULL;
+         release_object( ctx );
+         current->context = NULL;
+     }

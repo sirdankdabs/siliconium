@@ -249,6 +249,10 @@ if [ -n "$own" ]; then
     cp "$kit/payload/x86_64-unix/winecoreaudio.so" "$L/x86_64-unix/winecoreaudio.so"
     codesign -fs - "$L/x86_64-unix/winecoreaudio.so" 2>/dev/null
   fi
+  if [ -f "$kit/payload/x86_64-unix/winebus.so" ]; then
+    cp "$kit/payload/x86_64-unix/winebus.so" "$L/x86_64-unix/winebus.so"
+    codesign -fs - "$L/x86_64-unix/winebus.so" 2>/dev/null
+  fi
 fi
 # ntdll.dll: WINE_HIDE_WINE_EXPORTS (boiii's Workshop downloads), same build as ntdll.so
 cp "$kit/payload/x86_64-windows/ntdll.dll" "$L/x86_64-windows/ntdll.dll"
@@ -271,9 +275,13 @@ cp "$kit/payload/x86_64-windows/winebus.sys" "$L/x86_64-windows/winebus.sil.sys"
 cp "$kit/payload/x86_64-windows/winebus.sys" "$L/x86_64-windows/winebus.sys"
 for a in i386-windows x86_64-windows; do
   for d in d3d11 dxgi d3d10core winemetal; do
+    [ -f "$L/$a/$d.dll" ] && [ ! -e "$L/$a/$d.dll.sil-original" ] &&
+      cp -p "$L/$a/$d.dll" "$L/$a/$d.dll.sil-original"
     cp "$kit/payload/dxmt/$a/$d.dll" "$L/$a/$d.dll"
   done
 done
+[ -f "$L/x86_64-unix/winemetal.so" ] && [ ! -e "$L/x86_64-unix/winemetal.so.sil-original" ] &&
+  cp -p "$L/x86_64-unix/winemetal.so" "$L/x86_64-unix/winemetal.so.sil-original"
 cp -p "$kit/payload/dxmt/x86_64-unix/winemetal.so" "$L/x86_64-unix/winemetal.so"
 codesign -v "$L/x86_64-unix/winemetal.so" 2>/dev/null || codesign -fs - "$L/x86_64-unix/winemetal.so" 2>/dev/null
 # Media Foundation's video decoders (Black Ops III asks for them, "Windows

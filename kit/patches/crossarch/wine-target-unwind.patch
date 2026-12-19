@@ -1,0 +1,72 @@
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -881,7 +881,15 @@
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                /* The matching handler is inside the enclosing scopes even if
++                 * the compiler emitted its landing pad outside their ranges. */
++                if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) &&
++                    base + table->ScopeRecord[i].JumpTarget == dispatch->TargetPc)
++                    break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+@@ -2265,7 +2273,15 @@
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                /* The matching handler is inside the enclosing scopes even if
++                 * the compiler emitted its landing pad outside their ranges. */
++                if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) &&
++                    base + table->ScopeRecord[i].JumpTarget == dispatch->TargetIp)
++                    break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetIp >= base + table->ScopeRecord[i].BeginAddress &&
+--- a/dlls/msvcrt/except.c
++++ b/dlls/msvcrt/except.c
+@@ -1126,7 +1126,15 @@
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                /* The matching handler is inside the enclosing scopes even if
++                 * the compiler emitted its landing pad outside their ranges. */
++                if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) &&
++                    base + table->ScopeRecord[i].JumpTarget == dispatch->TargetPc)
++                    break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+@@ -1281,7 +1289,15 @@
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                /* The matching handler is inside the enclosing scopes even if
++                 * the compiler emitted its landing pad outside their ranges. */
++                if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) &&
++                    base + table->ScopeRecord[i].JumpTarget == dispatch->TargetIp)
++                    break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetIp >= base + table->ScopeRecord[i].BeginAddress &&

@@ -1,166 +1,96 @@
 # Siliconium — architecture
 
-State: `main` = published 1.3.0 (1.0.0 plus the Steam Library section and CoD4X in 1.1.0; United Offensive, GLDirect rendering fixes and the Black Ops II XAudio2 fix in 1.1.1; Infinite Warfare, IW7-Mod (CBServers), the AlterWare explanation tab, CoD4X with Steam, the bash 3.2 start fix and the disk-usage fixes in 1.2.0; the offline Black Ops II campaign and its DRM removal tool taken out in 1.2.1; the Battle.net section with Black Ops 4, Steam WWII, the Black Ops III Mod Tools, macOS Game Mode for every game, the game in front at start and the fast Cmd-Tab return in 1.3.0).
+State: `main` = `1.6.0+` (`app/VERSION` `1.6.0`, `kit/VERSION` `0.9.3`, plus post-1.6.0 unreleased improvements across all 22 supported Call of Duty titles: Plutonium, IW4X, CoD4X, BOIII/Ezz, Steam Library, Battle.net, Your Own Game Files, and Direct3D 12 GPTK 4 / Wine 12 ARM64 CrossArchitecture titles).
 
 ## 1. Pieces
 
 | Piece | Where | What it does |
 |---|---|---|
-| App | `app/` (SwiftUI, `Package.swift`; `Sources/Siliconium/{Model,Views,ControllerSupport}.swift`) | UI over the kit. Every action is `runScript("<script>.sh", args)`. A line `==> …` becomes progress text, `ERROR: …` an alert. Runs scripts at user-interactive QoS and holds an App Nap activity while a game runs. Asks for the microphone before a game starts. |
-| Kit | `kit/` (bash), bundled in the app at `Contents/Resources/kit` | Installs the engine, sets up prefixes, launches every game. **The app runs its bundled kit**: after any change in `kit/`, `./build-app.sh` and reinstall `/Applications/Siliconium.app`. |
-| Engine | installed to `~/Library/Application Support/Siliconium/engine` by `kit/install-engine.sh` | Own Wine build 0.2.3 (CrossOver 26.3 sources) + our modules (`kit/payload/x86_64-unix/*.so`, `kit/payload/i386-windows/*.dll`), DXVK, DXMT, MoltenVK, x87sidecar. |
-| Build | `build-app.sh` → `dist/Siliconium.app` | Installing to `/Applications` is a separate copy (`rm -rf` + `ditto`). |
+| App | `app/` (`Package.swift`, macOS 15.0 deployment target; `Sources/Siliconium/*.swift`) | SwiftUI interface over the kit (`Model.swift`, `Views.swift`, `GameCatalog.swift`, `SettingsViews.swift`, `OwnFilesViews.swift`, `BattleNetViews.swift`, `BO7KronosViews.swift`, `PlutoniumLauncherView.swift`, `ControllerSupport.swift`, `GameWindowWatcher.swift`, `LaunchShortcuts.swift`, `DiscordPresence.swift`, `CrashMonitor.swift`, `ProcessOutput.swift`, `Welcome.swift`). Every action runs `runScript("<script>.sh", args)` at user-interactive QoS while holding an App Nap activity. Lines starting with `==> ` become progress text and `ERROR: ` opens an alert. Exports `SIL_INPUT_MONITORING` and guards Bluetooth Input Monitoring before launch. |
+| Helpers | `app/Sources/SiliconiumCrashMonitor/` (`Contents/Helpers/SiliconiumCrashMonitor`), `app/MW4DialogueKeys/` (`Contents/Helpers/MW4DialogueKeys`), `app/shortcut-launcher.m` (`ShortcutLauncher`) | `SiliconiumCrashMonitor` watches active game processes and Wine/CrossArchitecture/D3DMetal logs to write sanitized local `Crash-*.txt` reports. `MW4DialogueKeys` provides the optional MAYHEM 3/4/5 prompt overlay. `ShortcutLauncher` powers standalone `.app` shortcuts and `siliconium://` launch links. |
+| Kit | `kit/` (bash + native interposers/helpers), bundled in `Contents/Resources/kit` | Installs engines, manages prefixes, configures per-game cvars/profiles, and launches every game. **The app runs its bundled kit**: after any change in `kit/`, rebuild with `./build-app.sh` and reinstall `/Applications/Siliconium.app`. |
+| Core Engine | `~/Library/Application Support/Siliconium/engine` (`kit/install-engine.sh`) | Own Wine build `0.2.3` (CrossOver `26.3` / `26.3.0` sources with 24 base patches in `engine/wine-patches.sh`), Wine Gecko `2.47.4`, MoltenVK `1.4.1` (macOS < 26) / `1.4.2` (macOS 26+), `x87sidecar` `v1.9.1.2` (`kit/payload/x87/`), custom SSE2/SIMD `dsound.dll`, `mtld3d v0.15.5`, unified DXMT `v0.80`, and patched Unix modules (`winemac.so`, `ntdll.so`, `winebus.so`, `winecoreaudio.so`, `winegstreamer.so`). |
+| DX12 Runtimes | `cache/<id>-crossarch-engine/`, `cache/<id>-native-engine/`, `cache/gptk4/` | User-imported Apple GPTK 4 (`D3DMetal.framework` + `CrossArchitecture.framework` + Wine PE DLLs; **never** packaged in Siliconium) paired with per-title isolated Wine 12 ARM64 CrossArchitecture engines (macOS 27+, built from signed `wine-macfixes-11.23-build7-macos-arm64.tar.xz` + `kit/payload/bo7/crossarch-overlay.tar.xz`) or Rosetta 2 Native Wine 11.0 engines (`kit/payload/bo7/native-wine/`, macOS 15–26 & fallback). |
+| Build & Signing | `build-app.sh` → `dist/Siliconium.app` | Builds Swift targets, helpers, and 10 native interposer dylibs; enforces release gates (zero Apple GPTK components, `minos <= 15.0`, embedded `MTLB <= MSL 3.2`, zero `$HOME/` leaks, zero `.DS_Store`/`__pycache__`); strictly codesigns every Mach-O inside `Contents/Resources/` plus the bundle. Installing to `/Applications` is a separate `rm -rf` + `ditto`. |
 
-Data folder `~/Library/Application Support/Siliconium` (`SIL_HOME` overrides): `engine/`, `prefix/`
-(Plutonium, IW4X, boiii), `prefix-iw6/` (Ghosts), `prefix-bo2c/` (BO2 campaign offline, removed in 1.2.1: only cleaned up by uninstall.sh),
-`prefix-steam/` (Steam for Windows: BO2 campaign tile and the Steam Library), `prefix-battlenet/` (Battle.net for Windows: the Battle.net section), `cache/` (DXVK state
-caches, MoltenVK caches per game, `steam-<id>/` per Steam game), `logs/` (the logs every start
-appends to are capped by `log_cap` in launch.sh: newest 1 MB once over 2 MB), `cod4x/` and `iw7mod/`
-(clients' copies of Steam games, `kit/tools/steam-copy.sh`), `downloads/` (only during an install:
-emptied after it; an update reuses the installed Wine Gecko, MoltenVK and x87sidecar and downloads
-the engine archive again, and never falls back to CrossOver's runtime over an own engine of the
-same version), `settings.conf` (`NAME=value`, written by the app, every key exported by launch.sh).
+Data folder `~/Library/Application Support/Siliconium` (`SIL_HOME` overrides; `kit/tools/migrate.sh` automatically uses a `0700` Wine-safe path outside `$HOME` when `$HOME` contains trailing dots/spaces):
 
-## 2. Graphics and CPU paths
+- `engine/` (core Rosetta Wine runtime), `battlenet/engine/` (Battle.net APFS engine clone).
+- Prefixes: `prefix/` (Plutonium, IW4X, BOIII), `prefix-iw6/` (Ghosts), `prefix-steam/` (Steam Library + Own Files classic/D3D11), `prefix-battlenet/` (Battle.net), `prefix-bo2c/` (legacy offline BO2 campaign, cleaned by `uninstall.sh bo2c`), and isolated DX12 prefixes (`prefix-bo6-crossarch/`, `prefix-bo7-{native,crossarch}/`, `prefix-mw4-crossarch/`, `prefix-coldwar-{crossarch,native}/`, `prefix-mw19-{native,crossarch}/`, `prefix-iw8{,-144,-crossarch,-crossarch-144}/`).
+- `campaign/wineserver`: shared `wineserver` symlink used by Steam, Battle.net, BO3 Mod Tools, and Own Files so background launchers do not register as an active game; preserved by `uninstall.sh bo2c`.
+- `cache/`: per-game DXVK/MoltenVK/`mtld3d`/DXMT caches (`t4/`, `bo1/`, `bo1-mp/`, `iw4/`, `iw5/`, `steam-<id>/`, `dxmt/<exe>/airconv-aw5`), `gptk4/` (user-imported Apple GPTK 4, preserved by `uninstall.sh all`), `bo7-crossarch-downloads/` (shared ARM64 Wine archive cache, preserved by single-game `uninstall.sh bo7`), `t9mod/` & `t9mod/` workspace for Cold War's T9 Mod Manager, and `external-copies.list`.
+- `cod4x/`, `iw7mod/`, `horizonmw/`, `cod1plus/`, `bo3-modtools/`: zero-space APFS-cloned (or symlink-staged) client copies managed by `kit/tools/steam-copy.sh`.
+- `logs/`: capped by `log_cap` in `launch.sh` (newest 1 MB once over 2 MB), per-title DX12 session log folders, and `Crash-*.txt` crash reports.
+- `settings.conf` (`NAME=value`, written by the app) and `external-drives.conf` (persistent drive-letter / Volume UUID map managed by `kit/tools/external-drives.sh`).
+
+## 2. Graphics, CPU and Native Engine Paths
 
 | API | Translation | Games |
 |---|---|---|
-| Direct3D 9, 32-bit | our DXVK 1.10.3 (`kit/payload/i386-windows/d3d9.dll`, `patches/dxvk-d3d9.patch`, builtin) → Vulkan → MoltenVK → Metal | WaW, BO1, MW2 (IW4X), MW3 (Plutonium); Steam: CoD2, CoD4, WaW, BO1 |
-| Direct3D 9, 64-bit | our x64 DXVK (`kit/payload/dxvk64/d3d9.dll`: Gcenx DXVK-macOS 1.10.3-20230507 + `dxvk-d3d9-x64.patch` + `dxvk-x64-async2.patch`), native per exe | Steam MW2, MW3 |
-| Direct3D 11 | DXMT 0.80 (`kit/payload/dxmt`, 4 patches) → Metal | BO2, Ghosts, BO3 (Ezz); Steam BO2, Ghosts. Steam AW: same + upstream ab984cf (`payload/steam/aw-d3d11.dll`, native for AW's exes from `prefix-steam/drive_c/windows/system32`) and its own translator (`payload/steam/aw-winemetal.so`, tessellation fixes, run from a clone of the engine's `lib/wine`; DXMT cache `dxmt/<exe>/airconv-aw5`). Steam Infinite Warfare (`iw7_ship.exe`, `IW7_DXMT_FIX`): the same two AW files and clone |
-| OpenGL | Wine's opengl32 → macOS OpenGL (Apple's GL on Metal) | Steam CoD1 |
+| OpenGL → Metal | `WineMetalGL 4.6.0-sil2` (`kit/payload/steam/cod1-wmgl/`: `libwinemetalgl.dylib`, `winemetalgl.so`, `winemetalgl.dll`, `opengl32.dll` with GPU shader gamma from `kit/tools/wmgl-opengl32-gamma.c`) on macOS 15+. Patched with 3-patch stack: `winemetalgl-cod1-v4.6.0.patch`, `winemetalgl-cod1-stick-v4.6.0.patch` (CoD1/UO MP right-stick look), and `winemetalgl-cod1-direct-cmdtab-v4.6.0.patch` (`opaque`/`framebufferOnly` Direct-to-Display, HiDPI `1.0x` `contentsScale`, AppKit Cmd+Tab occlusion & premature-unhide guard with `SIL_WMGL_OCCLUSION_GUARD=0` opt-out). Fallbacks: GLDirect (`kit/payload/steam/cod1-gl/opengl32.dll` → D3D9/`mtld3d`) or Apple OpenGL. | Steam & Own Files CoD 1, United Offensive, COD1Plus |
+| Direct3D 9 → Metal (default) | `mtld3d v0.15.5` (`kit/payload/mtld3d/x86_64-unix/mtld3d.so` + `{i386,x86_64}-windows/{d3d9,mtld3d}.dll`; `D3D9_MTLD3D=0` selects DXVK fallback). Patched with PECompact2 import support (`mtld3d-import-patch-pecompact.patch`), DXSO float clamps (`mtld3d-dxso-float-clamp.patch`), native AppKit Cmd+Tab occlusion & premature-unhide handling with 8 unpaced recovery frames (`mtld3d-cmdtab-occlusion-v0.15.5.patch`, opt-out `SIL_MTLD3D_OCCLUSION_FIX=0`), `-0.5 ms` VBlank guard (`mtld3d-vblank-guard-v0.15.5.patch`, opt-out `SIL_MTLD3D_VBLANK_GUARD=0`), and eager background `CreateVertexShader`/`CreatePixelShader` pre-warming on a 4th lowest-priority compile lane (`mtld3d-bg-prewarm-v0.15.5.patch`, opt-out `SIL_MTLD3D_BG_PREWARM=0`). `launch.sh` uses `maxFrameLatency=2` at `> 90 Hz` or uncapped (and BO1) and writes `r_gpuSync "off"` / `r_gpuSync2 "0"` on IW4X and 32-bit MW2. | Plutonium WaW/BO1/MW3, IW4X, CoD4X; Steam & Own Files CoD 2, CoD 4, WaW, BO1, MW2, MW3 (plus CoD 1/UO under GLDirect) |
+| Direct3D 9 → Vulkan → Metal (fallback) | 32-bit DXVK 1.10.3 (`kit/payload/i386-windows/d3d9.dll`, `dxvk-d3d9.patch`; CoD 2 `kit/payload/steam/cod2-d3d9.dll` + `dxvk-d3d9-sm1-samplers.patch`) and 64-bit DXVK (`kit/payload/dxvk64/d3d9.dll`, `dxvk-d3d9-x64.patch` + `dxvk-x64-async2.patch`) → MoltenVK `1.4.1`/`1.4.2` (`kit/tools/moltenvk.sh`) wrapped by `kit/payload/lib64/libMoltenVK.dylib` (`kit/tools/mvkcache.c`, 8 background-loaded shards). | Classic D3D9 titles when `D3D9_MTLD3D=0` |
+| Direct3D 11 → Metal | Unified 9-patch DXMT `v0.80` (`3Shain/dxmt` `589adb7`): 64-bit PE `kit/payload/dxmt/x86_64-windows/d3d11.dll` (Wine builtin) & `kit/payload/steam/aw-d3d11.dll` (native DOS stub for AW, IW, MWR/Horizon MW, MW2R) carrying all 9 patches (`async-pipeline`, `render-targets`, `msaa-clamp`, `mesh-no-ps`, `ts-indirect`, `discard-flush`, `low-latency-present`, `command-msl31`, `defer-pipeline-binds`), 32-bit BO2 `kit/payload/dxmt/i386-windows/d3d11.dll` (auto-enables `deferPipelineBinds` for `t6*`), and unified Unix translator `kit/payload/dxmt/x86_64-unix/winemetal.so` (`airconv-ts-workloads` + `low-latency-present` + `dxmt-occlusion-cmdtab-v0.80.patch`, opt-out `SIL_DXMT_OCCLUSION_GUARD=0`). Atomically synced to existing engines by `kit/tools/sync-dxmt.sh` (`WINEMETAL_FIX=0` or `DXMT_LATENCY_FIX=0` restores `.sil-original` backups and disables `airconv-aw5` caches). | BO2 (Plutonium/Steam/Own), Ghosts, AW, BO3 (Steam/Ezz/Mod Tools), IW / IW7-Mod, MWR / Horizon MW, WWII, BO4 (Battle.net), MW2 Campaign Remastered |
+| Direct3D 12 → Metal | Apple GPTK 4 (`D3DMetal.framework` Metal 3/4 + MetalFX Temporal + optional Metal 4 Frame Generation) via **Wine 12 ARM64 CrossArchitecture** (macOS 27+) or **Rosetta 2 Wine 11.0** (macOS 15–26 & fallback for BO7/MW2019/IW8-Mod). | Black Ops 7 (Kronos), Modern Warfare 4 (2026), Modern Warfare (2019), Warzone (IW8-Mod), Black Ops: Cold War (+ T9 Mod), Black Ops 6 Campaign |
 
-- MoltenVK 1.4.1 on macOS < 26, 1.4.2 on 26+ (`kit/tools/moltenvk.sh`; 1.4.0 broke 32-bit buffers under WoW64). Wrapped by our shader-cache shim `kit/payload/lib64/libMoltenVK.dylib` (`kit/tools/mvkcache.c`, 8 shards; `MVKCACHE_FPS=1` prints FPS lines to the game log). MoltenVK compiles every Metal library of a saved cache while it reads it (fast when Metal's shader cache has them, minutes when not: after a macOS update, or libraries another game added): since 1.3.2 the shards are read in the background, one thread each, and a pipeline whose shard is not ready yet is created without a cache, so the game never waits (before: one library at a time behind one lock, and no pipeline until all 8 were read). `launch.sh` (`install_own_moltenvk`) updates the engine's copy from earlier builds.
-- x87sidecar (athei, installed v1.9.1) for 32-bit x87 maths under Rosetta, per process (`X87_SIDECAR_PROGRAMS`).
-- DXVK async levels (our patches): 0 sync, 1 async, 2 everything in the background (incl. render targets first bound this frame).
+Key engine & CPU modules:
 
-## 3. Launch flow (`kit/launch.sh <game> <mode> …`)
+- **`winemac.so` Borderless Direct-to-Display, HiDPI `contentsScale=1.0` & Cursor-Clipping Fast Path** (`kit/patches/wine-winemac-borderless-direct-display.patch` → `kit/payload/x86_64-unix/winemac.so`): Promotes screen-sized borderless game windows to WindowServer Direct-to-Display without display capture (`SIL_BORDERLESS_DIRECT=0` disables), snaps near-origin borderless frames (`dx in [-16, 32]`, display-center gated for multi-monitor safety), hides Dock and menu bar while active, conforms `WineMetalView` to `NSViewLayerContentScaleDelegate` (`layer:shouldInheritContentsScale:fromWindow:` returning `NO` when `!retina_on`) so AppKit never upgrades `1.0x` `CAMetalLayer` drawables to `2.0x` 5K on scaled HiDPI displays, and short-circuits redundant `WineConfinementClipCursorHandler` teardown/re-confinement RPCs on dual-display setups.
+- **`ntdll.so` 64-bit `x87sidecar` guard** (`kit/patches/wine-ntdll.patch` → `kit/payload/x86_64-unix/ntdll.so`): Threads `WORD machine` into `x87_sidecar_exec` and strictly checks `machine == 0x014c` (`IMAGE_FILE_MACHINE_I386`) so 64-bit `PE32+` executables (such as 64-bit `iw4x.exe`) never launch under the 32-bit x87 sidecar.
+- **`x87sidecar` `v1.9.1.2`** (`kit/payload/x87/x87sidecar`): 32-bit x87 acceleration under Rosetta (`X87_SIDECAR_PROGRAMS`), wrapped by `kit/payload/x87/x87-bundle` (`kit/tools/x87-bundle.c`) so 32-bit games keep the "Siliconium Game" bundle path required for macOS Game Mode (`X87=0` disables).
+- **SSE2/SIMD 32-bit audio** (`kit/payload/i386-windows/dsound.dll`, `kit/patches/wine-dsound-sse2-mixer.patch`; `DSOUND_SSE=0` restores stock Wine `dsound.dll`).
 
-Settings → `stop_all` → folder checks → engine module updates (`install_own_engine_module`, only
-when the installed sha is in the accepted list) → MoltenVK ensure → DS4 mapping → display
-(`tools/displaymode`: `restore` first puts back a mode left by a hold that did not end normally; then, for
-fullscreen games, an unscaled HiDPI desktop of the game's size (the panel's own pixels, `SIL_KEEP_UNSCALED=1`,
-`KEEP_HIDPI=0` turns it off) is kept as it is; otherwise the 1x best-refresh mode of that size is held as the
-login session's mode while the game runs, so a Cmd-Tab release of Wine's display capture keeps it; the desktop's
-mode and the held one are recorded in `cache/displaymode-desktop` under a lock until it is put back; one rule,
-`decide()`, serves the hold and `displaymode plan` (1x | kept | already | none, with the final mode's rate), from
-which launch.sh and the Mod Tools take every refresh setting and frame cap, and `displaymode info`, which the app's
-Display sheet shows; an earlier launch's hold is stopped before the desktop's mode is read) → environment + registry queued
-and written in one `regedit` pass (`reg_flush`) → per-game cvars → start.
+## 3. Classic Launch Flow (`kit/launch.sh <game> <mode> …`)
 
-Modes: `waw|bo1|bo2|iw5 …` (Plutonium), `iw4` (IW4X), `iw6` (Ghosts), `boiii` (Ezz BO3),
-`bo2c` (BO2 campaign offline: removed in 1.2.1, stops with a message), `bo2s` (BO2 campaign via Steam), `steam:<id>-<sp|mp|zm>` (Steam Library), `battlenet <id>` (Battle.net section).
+Settings (`settings.conf`) → `stop_all` → folder & path checks (`kit/tools/winpath.sh`) → engine module sync (`install_own_engine_module` SHA-256 allowlists for `winemac.so`, `ntdll.so`, `winebus.so`, `winecoreaudio.so`; `kit/tools/sync-dxmt.sh` for DXMT v0.80; `prepare_mtld3d_engine` for `mtld3d`; `install_own_moltenvk` for `libMoltenVK.dylib`) → DS4/controller mapping → display (`kit/tools/displaymode`: `restore` first puts back any orphaned hold; Smart HiDPI keeps unscaled HiDPI or holds 1× mode on scaled desktops unless kept; `decide()` drives both `displaymode plan` and `displaymode info`) → single-pass `regedit` (`reg_flush`) + `__CX_UNIX_*` kill-switch promotion (`SIL_DXMT_OCCLUSION_GUARD`, `SIL_MTLD3D_OCCLUSION_FIX`, `SIL_MTLD3D_VBLANK_GUARD`, `SIL_MTLD3D_BG_PREWARM`) → per-game cvars/profiles → launch.
 
-Every game, every launch path (Plutonium, IW4X, BOIII, Ghosts offline, Steam Library, Battle.net):
+- **macOS Game Mode**: `use_wine` (`kit/tools/game-bundle.sh`) launches Wine through the games-category "Siliconium Game" app bundle (`WINELOADER`; `GAME_MODE=0` disables).
+- **Front at start + Cmd-Tab return**: `focus_helper` runs `kit/payload/iw6/iw6-focus` (`kit/tools/iw6-focus.swift`) alongside resident `kit/payload/iw6/iw6-restore.exe --wait`, bringing the game window frontmost once on startup (with `_SLPSSetFrontProcessWithOptions` fallback) and restoring minimized/hidden windows in < 1 s on Cmd-Tab.
+- **Long & unsafe Windows paths (`kit/tools/winpath.sh`)**: Automatically maps folders with Windows-unsafe ancestors (trailing dots/spaces or forbidden characters) and long paths (`> 80` Windows chars, such as BO2 `.ipak` paths inside `prefix-steam`) onto prefix `dosdevices/` drive letters (`p:`..`y:`, `o:`..`g:`). Steam libraries map `.../steamapps` (two levels above the game) so BOIII/Ezz can reach `../../workshop/content/311210` while keeping paths short, and automatically migrates legacy `steamapps/common` mappings and saved Plutonium/BOIII configs.
 
-- **macOS Game Mode**: `use_wine` (`tools/game-bundle.sh`) runs Wine's loader as the executable of a
-  small games-category app bundle ("Siliconium Game"), exported as `WINELOADER`; macOS turns Game Mode
-  on only for an app bundle's executable (`GAME_MODE=0` in settings.conf: off). 32-bit programs on the
-  x87 list (`X87_SIDECAR_PROGRAMS`: Plutonium, IW4X, CoD4X, the 32-bit Steam games) are re-started by
-  Wine's ntdll as `x87sidecar --cooperative <loader> …` with a bare link of the loader in Wine's temp
-  folder, which is not a bundle: no Game Mode, and macOS refuses to make it the active app. So
-  `X87_SIDECAR_PATH` names `payload/x87/x87-bundle` (`tools/x87-bundle.c`) when `WINELOADER` is set: it
-  puts `WINELOADER`'s bundle copy in place of that link (only when both have the same size = the same
-  loader) and execs the real sidecar named by `SIL_X87_SIDECAR`; the x87 acceleration is unchanged.
-  `X87=0` clears all three.
-- **Game Mode in the Black Ops III Mod Tools** (`bo3-modtools.sh`): the launcher runs on the Game Mode loader; Wine starts every program another one starts on its own loader, so a map test (BlackOps3.exe) gets Game Mode only through `payload/bo3-modtools/bundle-exec` on the x87 hook (`X87_SIDECAR_PROGRAMS=BlackOps3.exe`), which is opt-in (`MODTOOLS_GAME_MODE=1` in settings.conf) until it is seen in a real map test.
-- **Front at start + Cmd-Tab return**: `focus_helper <program>[:<program>…] [pid]` (launch.sh) starts
-  `payload/iw6/iw6-focus` (`tools/iw6-focus.swift`) next to the game. Pid 0 = the game's Mac process is
-  found by its program name (argv[0]'s basename via `KERN_PROCARGS2`; a ':' list for a fix's executable
-  and the game's) once it shows a window of at least 640x480 (it waits up to 15 minutes: launchers,
-  Steam's relay); the restore target is that process's program name. With `SIL_FOCUS_FROM`
-  (`io.github.siliconium`, `Steam.exe`, `Battle.net.exe`, Plutonium's and IW4X's launchers) it makes the
-  game the active app once per start (within 5 minutes of its window appearing), whichever app is in
-  front then (since 1.3.2: a player who switched apps while the game loaded got Black Ops' exclusive
-  fullscreen left behind, black, until a click); the names only label the log line. macOS does not
-  bring forward a program a background process starts, and macOS 14+ may ignore a helper's request,
-  so if the game is not in front 0.5 s after `activate(from:)` it asks WindowServer
-  (`_SLPSSetFrontProcessWithOptions`, looked up at run time); the log says which one did it. It keeps `iw6-restore.exe --wait` resident from the start, on the plain loader (not the
-  bundle's copy: 3.9 s to start instead of 1.2 s): each activation writes one line and the helper
-  restores the window (answers 1/0; exits at end of input), so the picture is back 0.4-1 s after
-  Cmd-Tab instead of 6-8.6 s (the time a Wine program took to start while the game ran).
+## 4. Steam Library, Own Files, External Drives & Community Clients
 
-## 4. Steam Library
+- **Steam Library (`kit/steam.sh`, `kit/tools/steam-games.sh`, `kit/tools/steam-mods.sh`)**: Plays Steam's original files (zero DRM removal, zero game-file modification) with direct launch (`s_own=0`, `SteamAppId`/`SteamGameId`), Steam overlay disabled via `tools/steam-overlay-off.py`, offline ownership check (`tools/steam-owned.py`), automatic CD-key registration (`tools/steam-registration.sh`), dialog guard (`payload/steam/dialog-guard.exe`), pad mapper (`payload/steam/pad-mapper.exe`), and verified fixes (IW-Pad `v0.1.3`, IW3SP-MOD, T4M-Enhanced, T6SP-Mod, MW2 Enhanced, Clean Ops, T7 Patch, COD1Plus, Shield, H2-Mod).
+- **Your Own Game Files (`OwnFilesViews.swift`, `launch.sh own <id>-<part>`)**: Plays user-supplied folders for classic/D3D11 titles via the Steam-parity pipeline (`s_client=own`) and routes DX12 titles (`mw19`, `coldwar`, `bo6`, `mw4`) to their dedicated isolated launchers without requiring the Rosetta engine on CrossArch-only setups.
+- **External Drives (`kit/tools/external-drives.sh`)**: Persists stable fixed drive letters (`d:`, `e:`, `f:`, `h:`, … in `external-drives.conf` with Volume UUID rename tracking) into `prefix-steam` and `prefix-battlenet` (`HKLM\Software\Wine\Drives = "hd"`), resolves Windows paths even when drives are unplugged, and edits Steam's `libraryfolders.vdf` atomically without touching index `0` or files on disk.
+- **Zero-Space Client Copies (`kit/tools/steam-copy.sh`)**: Used by `cod4x`, `iw7mod`, `horizonmw`, `cod1plus`, and `bo3-modtools`. Clones Steam's folder on the same APFS volume (`cp -cRp` or `clonefile(2)` via Python for BO3 Mod Tools), stages zero-space symlinks on non-APFS external drives (or incremental full copies for CoD4X/COD1Plus), tracks Steam's files in `.siliconium-steam-files`, carries client profiles/mods across launches, sets Time Machine exclusion xattrs while Steam files are present, recovers interrupted `.part`/`.old` swaps atomically, and releases Steam's files after exit (`release` / `tidy` / `release-all`).
 
-Goal: every Steam CoD plays from Steam's **original files** (no DRM removal, no file changes) with
-the same Siliconium setup as its Plutonium/IW4X counterpart, fullscreen at the display's size and
-best refresh, controller support, achievements/playtime through Steam.
+## 5. Battle.net Section (`kit/battlenet.sh`, `kit/tools/battlenet-games.sh`)
 
-- `kit/steam.sh`: Steam for Windows in `prefix-steam` (status, library with parts + DLC count, setup, open, download, store, start, gamedir, state). Steam overlay off through `tools/steam-overlay-off.py` (edits `localconfig.vdf` with Steam closed; overlay DLLs are never moved — Steam re-installs or refuses with "Corrupt file signature").
-- `kit/tools/steam-games.sh`: the table (exe, appid, API, `s_own`, `s_kind` q3|iw|t6|iw6, `s_async`, `s_pad` map|native), command line (`steam_args`), config writers (`steam_config`, `steam_q3_config` for CoD1, a `cod2` branch for CoD2 profiles), controller binds (`steam_pad_binds`).
-- `launch.sh steam:*`: everything gated on `t=steam` (Plutonium paths untouched). Steam is killed and restarted so it inherits the environment; then the game exe is started **directly** with `SteamAppId`/`SteamGameId` (`s_own=0`, all parts): Steam-started games (`-applaunch`) open behind other apps (Windows foreground rule) and MW2 ignored `-applaunch` arguments. `STEAM_APPLAUNCH=1` in settings.conf forces `-applaunch` for tests. CoD1/CoD2 get `WINEPATH=C:\Program Files (x86)\Steam` (they load `steam.dll` by name).
-- Per game: DXVK cache/config in `cache/steam-<id>/`, `WINE_LARGE_ADDRESS_AWARE=1` for 32-bit, x87 sidecar, display capture setting per exe, `WINE_MAC_MOUSELOOK=2` (all but Ghosts/AW: 0), dialog guard (`payload/steam/dialog-guard.exe` answers No to "Set Optimal Settings?"/"Safe Mode"), pad mapper (`payload/steam/pad-mapper.exe`: XInput → numpad keys bound to exact commands, for games without PC pad support), per-exe native DLLs from `prefix-steam/drive_c/windows/syswow64` with `AppDefaults\<exe>\DllOverrides` (BO1 MP: Plutonium's `mp-d3d9.dll` with the builtin mark replaced; CoD2: `payload/steam/cod2-d3d9.dll`; XAudio2 for BO1/WaW from the game's own redist cab). Every other 32-bit D3D9 exe gets an explicit `d3d9=builtin`.
-- No game captures the display (2026-11-24; `CAPTURE_DISPLAY=2`: as before). Ghosts: borderless. AW: exclusive fullscreen at the desktop's size, display held as above (`d3d11x64:s1`: the 1x mode, or the unscaled HiDPI desktop kept), its profile written by `steam_config aw`.
-- Ghosts: `kit/payload/iw6/iw6-focus` + `iw6-restore.exe` restore the minimized window when the game's Mac app is activated (hide-on-deactivate only for Ghosts, both parts: no executable name or an `iw6…` one; every other game gets restore only, through `focus_helper`, section 3).
-- Community clients on the Steam Library's setup (`s_client`, `t=steam`; started without Steam, except CoD4X, which starts Steam for Windows in the background when it is set up: `COD4X_STEAM`): `launch.sh cod4x play` (`kit/tools/cod4x.sh`, Steam's CoD4 MP setup from a clone copy) and `launch.sh iw7mod play` and `launch.sh steam iw-sp` with `STEAM_MOD_IW=iw7mod` (`kit/tools/iw7mod.sh`: CBServers' iw7-mod.exe (fork of AuroraMod's) from CBServers/updater at a pinned commit, SHA-256 pinned, a non-CBServers exe replaced; a Steam download is played from an APFS-clone copy in `Siliconium/iw7mod/` (Steam's folder never changed itself); no clone possible → refused, never a full copy; `s_exe=iw7-mod.exe` because the game runs inside it; `-nosteam`; its own switches `IW7MOD_*` mapped onto `IW7_*`/`DISPLAY_MODE`; profile `iw7-mod/players2/config_mp.cfg` with `seta r_mode` / `seta r_refreshRate` by name; DXMT database and Metal folder shared with Steam's `iw7_ship.exe` through `DXMT_SHADER_CACHE_PATH` + a `com.apple.metal` link, `iw7_shared_metal`). The AlterWare section is an explanation page only (`GameTab.alterware` / `Game.alterware` → `AlterWareInfoView`; nothing in the kit): AlterWare's Ghosts client cannot sign in online under Rosetta 2 and its Advanced Warfare client was discontinued.
-- Clients' copies of Steam games (`kit/tools/steam-copy.sh`, sourced by cod4x.sh/iw7mod.sh): `sil_copy_make` clones Steam's folder whole (`cp -cRp`, ~0.3-0.7 s for IW's 1753 files; the old per-file re-sync took 8.5 s), lists Steam's files in `.siliconium-steam-files` (`f <path>` / `d <folder>`), carries the client's files over from the previous copy (its skip list: CoD4X `iw3mp.exe mss32.dll miles32.dll players/ __* *.log`, IW7-Mod `iw7-mod.exe(.old) iw7-mod/ players2/ minidumps/ *.log`, plus anything not from Steam; a path in Steam's folder is Steam's current file, as the old re-sync did), marks it in use (`.siliconium-in-use` = launch.sh's PID) and excluded from Time Machine (sticky xattr `com_apple_backup_excludeItem`, as `tmutil addexclusion` writes it; tmutil itself took 11 s), then swaps it in (`.part`/`.old`, recovered after an interruption; one change at a time: `<copy>.lock` with the holder's PID). launch.sh's EXIT trap (`copy_release`, also on Stop's SIGTERM) runs `steam-copy.sh release <client> <copy> <generation> 60`: a minute later, unless the copy was made again (list inode changed) or is in use (in-use PID alive or the client's exe running), Steam's listed files and empty folders are removed, the list emptied and the TM exclusion dropped. `steam-copy.sh tidy` (each launch.sh start, in the background; the app at launch) does the same for every copy nobody uses, and empties copies made before the list existed by reading Steam's folder (settings or the default library). No clones (another volume): CoD4X keeps a real copy (`.siliconium-full-copy`), synced in place, emptied only once the game is gone from Steam; IW7-Mod refuses. `uninstall.sh cod4x|iw7mod` releases before trashing.
+Isolated in `prefix-battlenet` (using `campaign/wineserver` and `tools/battlenet-products.py` over `product.db`) for **Black Ops 4** (plus optional **Shield**) and **MW2 Campaign Remastered** (plus optional **H2-Mod** via `kit/tools/h2mod.sh` and `payload/steam/h2-dwmapi.dll`). Runs from an APFS engine clone (`battlenet/engine`) carrying `kit/payload/battlenet/ntdll.so` (Rosetta `#UD` → `EXCEPTION_PRIV_INSTRUCTION` + `SIL_GAME_EXES` app-bundle Game Mode) and `win32u.so` (32-bit GPU VRAM clamp), with `payload/battlenet/bnet-guard.exe` declining Safe Mode / Optimal Settings dialogs.
 
-## 4b. Battle.net section
+## 6. Direct3D 12, Wine 12 ARM64 CrossArchitecture & GPTK 4
 
-Battle.net for Windows for the Call of Duty games sold only there (Black Ops 4), right below the
-Steam Library in the sidebar (`GameTab.battlenet` / `Game.battlenet`, `BattleNetView` and
-`BattleNetTitle.catalog` in `app/Sources/Siliconium/BattleNetViews.swift` / `Model.swift`).
+Five titles run on Apple's Direct3D 12 translation stack (`kit/bo7-kronos.sh`, `kit/mw4.sh`, `kit/mw19.sh`, `kit/tools/iw8mod.sh`, `kit/bo6.sh` + `kit/tools/bo6-crossarch.sh`, `kit/coldwar.sh` + `kit/tools/coldwar-crossarch.sh`), sharing three Bash 3.2-safe helper libraries under `kit/tools/`:
 
-- **Its own prefix, `prefix-battlenet`**, not Steam's: every game start stops everything in its prefix
-  (`stop_all`, and Steam's restart), so in `prefix-steam` each Steam game (and the Mod Tools) would
-  have closed Battle.net and its downloads, and each Battle.net game Steam. Its Wine server runs
-  through the same link as Steam's (`campaign/wineserver`), so the app does not count Battle.net open
-  in the background as a game; `launch.sh stop` stops it too.
-- `kit/battlenet.sh`: status, library (`<id>|<state>|<folder>` from the Agent's `product.db`, read by
-  `tools/battlenet-products.py`, a plain protocol-buffer reader), setup (prefix, Blizzard's installer
-  checked for its signer, Battle.net, then its login window), open, download (the game's page in
-  Battle.net: `--game=<product>`), start, wait, launch (`--exec="launch <code>"`), stop.
-  `kit/tools/battlenet-games.sh`: the catalog (`bo4 viper VIPR BlackOps4.exe`), Battle.net's
-  start and the play flow (`bnet_play`).
-- Battle.net 2.53.8 is a 32-bit Qt + Chromium 108 app. It is started with
-  `WINE_SIMULATE_WRITECOPY=1` (CrossOver's copy-on-write hack in our ntdll: Chromium checks that a
-  page it makes read-only was read-write, and its page process stopped itself every few seconds) and
-  `--in-process-gpu` (its separate GPU process could not draw into Battle.net's window: "cross-process
-  swapchain not supported"). Wine's crash dialog is off in this prefix.
-- `launch.sh battlenet <id>` (`t=bnet`): the shared setup (engine modules, controller mapping,
-  display held as for the other fullscreen games (1x of the desktop's size, or the unscaled HiDPI desktop kept), cursor fix, `CX_GRAPHICS_BACKEND=dxmt`,
-  `DXMT_CONFIG` from `BO4_ASYNC` / `BO4_FRAME_PACING`), then `bnet_play`: Battle.net (stopped with its
-  prefix) starts again with this environment, the script waits for this start's login in Battle.net's
-  log, asks it to launch the game, waits for the game's executable to work the CPU and returns when it
-  quits. Battle.net stays open in the background. Battle.net starts with `--autostarted` (what
-  Windows' log-in start passes): with its default "start minimized" setting its window stays
-  minimized, as Steam's `-silent`.
-- **Battle.net's engine, `battlenet/engine`**: an APFS clone of the engine made at each Play while
-  Battle.net is closed (links to the engine's folders, a copy of `lib/wine`, well under a second) with
-  two Wine modules of our own from `kit/payload/battlenet/`, so no other game's Wine changes:
-  - `ntdll.so`: (1) Rosetta raises #UD for privileged instructions (`mov` from a debug register,
-    …) where an x86 CPU raises #GP; Windows reports the latter as `EXCEPTION_PRIV_INSTRUCTION`, which
-    Black Ops 4's anti-debugging handler expects (it reads `dr0` on its own stack and the game quit
-    2-8 s into fullscreen when Wine reported an illegal instruction); (2) the programs named in
-    `SIL_GAME_EXES` (set by `bnet_play` to the game's executable unless `GAME_MODE=0`) run from a
-    copy of Wine's loader inside `<Wine's temp folder>/<exe>.app` (games category), not from Wine's
-    bare link: macOS Game Mode needs the frontmost process to be an app bundle's executable, and the
-    game is a child of Battle.net, not started by `launch.sh` (see `tools/game-bundle.sh`).
-  - `win32u.so`: the GPU's memory in the registry's 32-bit `HardwareInformation.MemorySize` is
-    clamped to 4 GB-1 (Wine wrote 0 when the Mac's memory is a multiple of 4 GB: `ULONG_MAX` is
-    64-bit on the Mac); Black Ops 4 read 0, asked "Minimum System Requirements" at every start and
-    its first start chose the lowest graphics preset.
-  - Built from CrossOver 26.3's sources with `kit/patches/wine-ntdll*.patch` (as the engine) plus
-    `kit/patches/battlenet/*.patch` (TESTING.md, "Battle.net's Wine modules").
-- Helpers during a Battle.net game: `payload/battlenet/bnet-guard.exe` (`tools/bnet-guard.c`)
-  answers the game's Windows message boxes (Yes to the requirements warning, kept for Macs whose GPU
-  memory still reads low; No to Safe Mode, which lowers the graphics, and to "Set Optimal Settings?", which
-  replaces them) and logs each answer with the box text; Ghosts'
-  `iw6-focus` + `iw6-restore.exe` (restore-only mode) bring the fullscreen window back after Cmd-Tab
-  or minimizing (it stayed minimized on a black screen); with `SIL_FOCUS_FROM=io.github.siliconium:Battle.net.exe:…`
-  `iw6-focus` also makes the game the active app once its window is on screen (≥ 640x480), once per start,
-  whichever app is in front (section 3).
-- Installed state: Battle.net's own "playable" flag is not used. Under Wine its Agent clears it at
-  every start after an install ("Permissions check failure (2123)": its helper service, which checks
-  and fixes the folder's permissions, cannot run), while the game is complete and Battle.net still
-  starts it. A game is installed when the Agent recorded its installed version (empty during the first
-  download) and its executable is in its folder.
+- **`kit/tools/dx12-common.sh`**: CRLF/EOF-safe settings loading (`sil_dx12_load_settings`), unified Apple Silicon M1–M6+ tier detection (`sil_dx12_detect_hw`), atomic subshell module sync (`sil_dx12_sync_module`), resolution/FPS validation, and pre-Metal abort detection.
+- **`kit/tools/dx12-display.sh`**: Unified `displaymode plan`/1× hold polling, HiDPI-first `restore` strictly before `restore-gamma` (EXIT-trap safe without `local`), and `SIL_GAMEPOLICYCTL_BIN` Game Mode toggling.
+- **`kit/tools/crossarch-engine.sh`**: Unified `shlock` locking, `engine-swap.sh` atomic swaps, GPTK 4 signature/version checks, `winebus.so` SDL2 verification, and `libmw4-msync-vmmap.dylib`-guarded `wineserver` startup/shutdown (`-p60` / `-p5`).
 
-## 5. Decisions and why (keep them)
+Runtime architecture:
 
-- **Never touch Plutonium/IW4X/BOIII paths** when changing the Steam Library: gate on `t=steam` or the Steam exe. Shared engine files (e.g. `i386-windows/d3d9.dll`) stay as they are; Steam-only variants go per exe (syswow64 + AppDefaults). `WINEDLLPATH` cannot be used for that: Wine searches its own dll dir first.
-- **Port the Plutonium/IW4X setup per game line by line** (warming, pipelines, dvars, audio, mouse), then add Steam-only things (controller, mouselook 2, direct launch, resolution).
-- **Original game files only**: no DRM removal, no edits inside the game folder except the game's own config files.
-- **Direct launch (`s_own=0`)** for every part: games come to the front from the first start.
-- **Config files are written before every start**: Steam does not pass Play's arguments to every game, and Q3/IW games exec their profile config after the command line.
-- Patched Mach-O engine modules must be re-signed (`codesign -fs -`); the accepted-sha list lets existing engines update.
+- **Wine 12 ARM64 CrossArchitecture (macOS 27+)**: Downloads the signed open-source ARM64 Wine archive (`wine-macfixes-11.23-build7-macos-arm64.tar.xz`) once into `cache/bo7-crossarch-downloads/` (SHA-256 verified), overlays Siliconium's Wine 12 ARM64EC/CrossArch binaries and bsdiff-patched Unix modules (`kit/payload/bo7/crossarch-overlay.tar.xz` via `kit/tools/crossarch-overlay.sh`, with all 23 source patches versioned under `kit/patches/crossarch/` including `wine-winemac-orderout-opaque.patch` for `orderOut:` Direct-to-Display recovery and `WineMetalView` `1.0x` scale lock), and wires in the user's imported Apple GPTK 4 (`cache/gptk4/D3DMetal.framework`, `CrossArchitecture.framework`, and `aarch64-windows` / `x86_64-windows` DLLs). Each title owns an isolated engine (`cache/<id>-crossarch-engine`), isolated prefix (`prefix-<id>-crossarch`), and per-OS-build Metal shader cache (`$DARWIN_USER_CACHE_DIR/io.siliconium.<id>.*`).
+- **Rosetta 2 + D3DMetal (macOS 15–26 & fallback for BO7, MW2019, IW8-Mod)**: Uses `kit/payload/bo7/native-wine/` via `kit/tools/native-wine.sh` (automatically selecting `pre27/ntdll.so` on macOS < 27 to avoid macOS 27's `pipe2` symbol) with `libbo7-framegen-{x86_64,arm64}.dylib`, `libbo7-rosetta-audio-x86_64.dylib`, and `libmw19-rosetta-nop-x86_64.dylib`.
+- **Runtime Stability & Orange Mic-Dot Direct Scanout Interposers**:
+  - `libmw4-msync-vmmap.dylib` (`kit/tools/mw4-msync-vmmap.c`): prevents `wineserver` `msync` virtual-memory stalls during unpacking/startup across CrossArch titles.
+  - Title-specific ARM64 interposers (`kit/payload/mw19/libmw19-crossarch-arm64.dylib`, `kit/payload/coldwar/libcoldwar-crossarch-arm64.dylib`, `kit/payload/bo6/libbo6-crossarch-arm64.dylib`): handle unaligned locks, Verdansk/Cold War/BO6 runtime hazards, and CoreAudio `eCapture` suppression (removing macOS's orange mic dot so fullscreen Metal 4 stays on Direct scanout: default-suppressed for SP BO6 `BO6_MIC_CAPTURE=1`, Cold War `COLDWAR_MIC_CAPTURE=1`, and MW19 SP `MW19_MIC_CAPTURE=1`, while keeping multiplayer voice chat ON by default in IW8-Mod with opt-in `IW8MOD_MIC_CAPTURE=0`).
+- **DX12 Reflex Sleep Pacing & MW4/BO7 `eCapture` Guard (`kit/tools/dx12-reflex-sleep.c` + `dx12-reflex-sleep-{arm64,x86_64}.S` → `kit/payload/dx12/libdx12-reflex-sleep-{arm64,x86_64}.dylib`)**: Strictly process-scoped (`SIL_REFLEX_EXE` allowlist: `sp24-cod.exe`, `BlackOpsColdWar.exe`, `ModernWarfare.exe`, `cod25-cod.exe`, `sp26-cod.exe`), static W^X trampolines (zero `MAP_JIT`), fail-closed opcode validation on future GPTK releases, post-`DXGISwapChain::Present1` tail pacing for 60 FPS menu / 5–15 FPS unfocused caps, and 500 ms yield guards whenever direct `NvAPI_D3D_Sleep` or Metal 3/4 Frame Generation (`ngx::FrameGenerator{,MPL}::Evaluate`) runs (`SIL_REFLEX_SLEEP=0` or per-title `*_REFLEX_SLEEP=0` disables). Also suppresses unused `eCapture` on SP MW4 by default (`MW4_MIC_CAPTURE=1` restores) and optionally on BO7 (`BO7_MIC_CAPTURE=0`; multiplayer voice stays ON by default), independent of Reflex opt-outs.
+- **Unified CrossArch / DX12 Controllers (`kit/tools/crossarch-controllers.sh` + `ControllerSupport.swift` + `GameWindowWatcher.swift`)**: Exports `SIL_INPUT_MONITORING` from `CGPreflightListenEventAccess` (only probing Python in shell when Xcode CLT is installed), sets `SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1`, never forces `SDL_JOYSTICK_HIDAPI=0` (so wired USB PS4/PS5/Switch controllers keep working even without Input Monitoring), keeps PS4 Bluetooth rumble opt-in (`SIL_PS4_BT_RUMBLE=1`), verifies SDL2 linkage in `winebus.so`, and guides users to re-enable macOS Input Monitoring before launch if an app update revoked it.
+
+## 7. Native macOS Services & Build/Signing Pipeline
+
+- **Discord Rich Presence (`app/Sources/Siliconium/DiscordPresence.swift`)**: Pure-Swift `AF_UNIX` Local IPC v1 client (`discord-ipc-0`..`9`) on a dedicated serial background queue with `SO_NOSIGPIPE` and bounded connect/send/receive timeouts. Broadcasts the active title and elapsed playtime across all 22 games without Windows Discord (`DISCORD_PRESENCE=0` disables).
+- **Crash Monitor (`app/Sources/SiliconiumCrashMonitor/` + `CrashMonitor.swift`)**: Bundled at `Contents/Helpers/SiliconiumCrashMonitor`, spawned by the app while sessions run. Tracks fatal signals on watched game processes and tails sanitized Wine / CrossArchitecture / D3DMetal / `MTLCompilerService` logs (including Cold War's in-place reused `latest.log`), deduplicates cross-layer native+Wine crashes by executable image, redacts user paths, and writes local `Crash-*.txt` reports under `$home/logs/`.
+- **Strict Mach-O Codesigning & Release Gates (`build-app.sh`)**:
+  - Rejects any Apple GPTK files in `kit/` or `crossarch-overlay.tar.xz`.
+  - Verifies every Mach-O slice in `dist/Siliconium.app` and unpacked `crossarch-overlay.tar.xz` has `minos <= 15.0`, every embedded `MTLB` uses `MSL <= 3.2`, and zero files contain `$HOME/` paths or Finder/Python metadata.
+  - Signs and runs `codesign --verify --strict` on **every** Mach-O executable, `.dylib`, and `.so` under `Contents/Resources/` (preserving already-signed universal `BO3MacFix` binaries in ad-hoc mode so `BO3MacFix/SHA256SUMS` remains intact), signs the bundle with `--deep`, pins ad-hoc designated requirement to `designated => identifier "io.github.siliconium"` so macOS TCC permissions persist across updates, and verifies `codesign --verify --deep --strict dist/Siliconium.app` plus `BO3MacFix/SHA256SUMS`.
+
+## 8. Decisions and why (keep them)
+
+- **Never touch Plutonium/IW4X/BOIII paths** when changing the Steam Library: gate on `t=steam` or the Steam exe. Shared engine files stay clean; Steam-only variants go per exe (`syswow64` / `system32` + `AppDefaults`). `WINEDLLPATH` cannot replace builtin DLLs because Wine searches its own DLL directory first.
+- **Original game files only**: no DRM removal, no edits inside game folders except the game's own config files (and community mods/copies run in isolated APFS clones or clean up on exit).
+- **Never bundle Apple GPTK components**: users import their own GPTK 4 into `cache/gptk4/`, preserved across full resets.
+- **Direct launch (`s_own=0`)** for every Steam part so games come to the front from the first start.
+- **Config files are written before every start** (respecting one-time markers and user choices where intended): Steam does not pass Play's arguments to every game, and Q3/IW games exec their profile config after the command line.
+- **Patched Mach-O engine modules must be strictly signed (`codesign -fs -` + `codesign --verify --strict`)**: keep prior payload digests in `launch.sh`'s allowlists / `sync-dxmt.sh` so existing engines upgrade atomically.

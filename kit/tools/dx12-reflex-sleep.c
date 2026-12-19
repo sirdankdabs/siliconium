@@ -29,6 +29,18 @@
  *     500 ms whenever Metal 3/4 DLSS Frame Generation
  *     (ngx::FrameGenerator{,MPL}::Evaluate) is active so FG output is never
  *     half-capped.
+ *   - Optional CoreAudio eCapture Direct Scanout guard (suppresses unused mic
+ *     capture so macOS does not show the orange mic privacy dot that demotes
+ *     fullscreen Metal 4 from Direct to Composited):
+ *       * SP-only MW4 (sp26-cod.exe): suppressed by default; set
+ *         MW4_MIC_CAPTURE=1 to restore microphone capture.
+ *       * BO7 (cod25-cod.exe): microphone stays ON by default for multiplayer
+ *         voice chat; opt-in suppression via BO7_MIC_CAPTURE=0.
+ *       * Other titles (BO6, Cold War, MW19/IW8-Mod): untouched here (owned
+ *         by their dedicated shims).
+ *     Hooks winecoreaudio.so ___wine_unix_call_funcs (slot 4 on Wine 12 arm64,
+ *     slot 3 on Wine 11 x86_64) after exact opcode verification, failing closed
+ *     on any mismatch and leaving eRender playback completely untouched.
  */
 
 #include <crt_externs.h>
@@ -112,8 +124,24 @@ __attribute__((visibility("hidden"))) uint64_t g_dx12_orig_present1_resume = 0;
 __attribute__((visibility("hidden"))) uint64_t g_dx12_orig_fg_mpl_resume = 0;
 __attribute__((visibility("hidden"))) uint64_t g_dx12_orig_fg_mtl_resume = 0;
 
+typedef unsigned int (*wine_unix_call_fn)(void *args);
+
+typedef struct {
+    uint32_t flow;        /* 0 = eRender, 1 = eCapture */
+    uint32_t pad;
+    void    *endpoints;
+    uint32_t size;
+    uint32_t result;      /* HRESULT */
+    uint32_t num;
+    uint32_t default_idx;
+} WineCaEndpointIdsParams;
+
 static int                   g_debug_enabled = 0;
 static atomic_int            g_patched = 0;
+static int                   g_mic_suppress = 0;
+static int                   g_mic_is_bo7 = 0;
+static atomic_int            g_ca_mic_patched = 0;
+static wine_unix_call_fn     g_orig_ca_get_endpoint_ids = NULL;
 static atomic_uint           g_reflex_min_interval_us = 0;
 static atomic_uint           g_reflex_low_latency = 0;
 static atomic_uint_least64_t g_reflex_next_wake_ns = 0;
@@ -168,37 +196,38 @@ static int match_csv_leaf(const char *csv, const char *leaf)
 
 static int is_disallowed_helper(const char *arg)
 {
-    return (strcasestr(arg, "codCrashHandler") ||
-            strcasestr(arg, "bootstrapperCrashHandler") ||
-            strcasestr(arg, "CrashHandler") ||
-            strcasestr(arg, "ReportCodBug") ||
-            strcasestr(arg, "bootstrapper") ||
-            strcasestr(arg, "KronosLauncher") ||
-            strcasestr(arg, "MW4DialogueKeys") ||
-            strcasestr(arg, "T9ModManager") ||
-            strcasestr(arg, "mw19-settings-guard") ||
-            strcasestr(arg, "winedevice") ||
-            strcasestr(arg, "wineboot") ||
-            strcasestr(arg, "services.exe") ||
-            strcasestr(arg, "regedit") ||
-            strcasestr(arg, "sc.exe") ||
-            strcasestr(arg, "conhost") ||
-            strcasestr(arg, "WerFault") ||
-            strcasestr(arg, "explorer.exe") ||
-            strcasestr(arg, "tasklist") ||
-            strcasestr(arg, "winedbg") ||
-            strcasestr(arg, "wineserver") ||
-            strcasestr(arg, "cmd.exe") ||
-            strcasestr(arg, "start.exe") ||
-            strcasestr(arg, "rundll32.exe") ||
-            strcasestr(arg, "msiexec") ||
-            strcasestr(arg, "winecfg") ||
-            strcasestr(arg, "winepath") ||
-            strcasestr(arg, "winemenubuilder") ||
-            strcasestr(arg, "plugplay") ||
-            strcasestr(arg, "rpcss") ||
-            strcasestr(arg, "svchost") ||
-            strcasestr(arg, "tabtip")) ? 1 : 0;
+    const char *leaf = path_leaf(arg);
+    return (strcasestr(leaf, "codCrashHandler") ||
+            strcasestr(leaf, "bootstrapperCrashHandler") ||
+            strcasestr(leaf, "CrashHandler") ||
+            strcasestr(leaf, "ReportCodBug") ||
+            strcasestr(leaf, "bootstrapper") ||
+            strcasestr(leaf, "KronosLauncher") ||
+            strcasestr(leaf, "MW4DialogueKeys") ||
+            strcasestr(leaf, "T9ModManager") ||
+            strcasestr(leaf, "mw19-settings-guard") ||
+            strcasestr(leaf, "winedevice") ||
+            strcasestr(leaf, "wineboot") ||
+            strcasestr(leaf, "services.exe") ||
+            strcasestr(leaf, "regedit") ||
+            strcasestr(leaf, "sc.exe") ||
+            strcasestr(leaf, "conhost") ||
+            strcasestr(leaf, "WerFault") ||
+            strcasestr(leaf, "explorer.exe") ||
+            strcasestr(leaf, "tasklist") ||
+            strcasestr(leaf, "winedbg") ||
+            strcasestr(leaf, "wineserver") ||
+            strcasestr(leaf, "cmd.exe") ||
+            strcasestr(leaf, "start.exe") ||
+            strcasestr(leaf, "rundll32.exe") ||
+            strcasestr(leaf, "msiexec") ||
+            strcasestr(leaf, "winecfg") ||
+            strcasestr(leaf, "winepath") ||
+            strcasestr(leaf, "winemenubuilder") ||
+            strcasestr(leaf, "plugplay") ||
+            strcasestr(leaf, "rpcss") ||
+            strcasestr(leaf, "svchost") ||
+            strcasestr(leaf, "tabtip")) ? 1 : 0;
 }
 
 static int is_title_opted_out(const char *leaf)
@@ -210,6 +239,13 @@ static int is_title_opted_out(const char *leaf)
         return env_is_zero("COLDWAR_REFLEX_SLEEP");
     }
     if (strcasecmp(leaf, "ModernWarfare.exe") == 0) {
+        const char *app = getenv("SIL_REFLEX_APP");
+        if (app && strcasecmp(app, "mw19") == 0) {
+            return env_is_zero("MW19_REFLEX_SLEEP");
+        }
+        if (app && strcasecmp(app, "iw8mod") == 0) {
+            return env_is_zero("IW8MOD_REFLEX_SLEEP");
+        }
         return env_is_zero("MW19_REFLEX_SLEEP") || env_is_zero("IW8MOD_REFLEX_SLEEP");
     }
     if (strcasecmp(leaf, "cod25-cod.exe") == 0) {
@@ -221,11 +257,11 @@ static int is_title_opted_out(const char *leaf)
     return 0;
 }
 
-static int should_activate_for_process(void)
+static const char *find_matched_leaf(void)
 {
     int *argcp = _NSGetArgc();
     char ***argvp = _NSGetArgv();
-    if (!argcp || !argvp || !*argvp) return 0;
+    if (!argcp || !argvp || !*argvp) return NULL;
 
     int argc = *argcp;
     char **argv = *argvp;
@@ -234,7 +270,7 @@ static int should_activate_for_process(void)
 
     for (int i = 0; i < argc && i < 16; i++) {
         if (!argv[i]) continue;
-        if (is_disallowed_helper(argv[i])) return 0;
+        if (is_disallowed_helper(argv[i])) return NULL;
 
         const char *leaf = path_leaf(argv[i]);
         if (custom_exe && custom_exe[0]) {
@@ -252,9 +288,22 @@ static int should_activate_for_process(void)
         }
     }
 
-    if (!matched_leaf) return 0;
-    if (is_title_opted_out(matched_leaf)) return 0;
-    return 1;
+    return matched_leaf;
+}
+
+static int should_suppress_mic(const char *leaf)
+{
+    if (!leaf) return 0;
+    if (strcasecmp(leaf, "sp26-cod.exe") == 0) {
+        /* SP-only MW4: suppress unused mic capture by default unless MW4_MIC_CAPTURE=1 */
+        const char *mc = getenv("MW4_MIC_CAPTURE");
+        return (mc && mc[0] == '1') ? 0 : 1;
+    }
+    if (strcasecmp(leaf, "cod25-cod.exe") == 0) {
+        /* BO7 multiplayer: keep voice chat ON by default unless BO7_MIC_CAPTURE=0 */
+        return env_is_zero("BO7_MIC_CAPTURE") ? 1 : 0;
+    }
+    return 0;
 }
 
 /* --- Mach-O symbol lookup & safe memory patching --- */
@@ -268,10 +317,14 @@ static int safe_read(uint64_t addr, void *dst, size_t sz)
                                   &out) == KERN_SUCCESS && out == sz;
 }
 
-static int patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len)
+static int patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len, int is_exec)
 {
-    mach_vm_address_t pg = addr & ~0x3FFFULL;
-    mach_vm_size_t pgsz = ((addr + len + 0x3FFFULL) & ~0x3FFFULL) - pg;
+    if (len == 0) return 0;
+    mach_vm_size_t page_sz = (mach_vm_size_t)vm_page_size;
+    if (page_sz < 0x1000ULL) page_sz = 0x1000ULL;
+    mach_vm_address_t page_mask = page_sz - 1ULL;
+    mach_vm_address_t pg = addr & ~page_mask;
+    mach_vm_size_t pgsz = ((addr + len + page_mask) & ~page_mask) - pg;
     kern_return_t kr = mach_vm_protect(mach_task_self(), pg, pgsz, FALSE,
                                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
@@ -279,9 +332,15 @@ static int patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len)
                              VM_PROT_READ | VM_PROT_WRITE);
         if (kr != KERN_SUCCESS) return 0;
     }
-    memcpy((void *)(uintptr_t)addr, bytes, len);
-    (void)mach_vm_protect(mach_task_self(), pg, pgsz, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    sys_icache_invalidate((void *)(uintptr_t)addr, len);
+    if (mach_vm_write(mach_task_self(), (mach_vm_address_t)addr, (vm_offset_t)bytes,
+                      (mach_msg_type_number_t)len) != KERN_SUCCESS) {
+        return 0;
+    }
+    vm_prot_t final_prot = is_exec ? (VM_PROT_READ | VM_PROT_EXECUTE) : VM_PROT_READ;
+    (void)mach_vm_protect(mach_task_self(), pg, pgsz, FALSE, final_prot);
+    if (is_exec) {
+        sys_icache_invalidate((void *)(uintptr_t)addr, len);
+    }
     return 1;
 }
 
@@ -576,14 +635,14 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
     make_arm64_detour(patch_get, (uint64_t)(uintptr_t)&dx12_nvapi_get_sleep_status_tramp);
     make_arm64_detour(patch_slp, (uint64_t)(uintptr_t)&dx12_nvapi_sleep_tramp);
 
-    if (!patch_bytes(p_set, (const uint8_t *)patch_set, sizeof(patch_set))) return;
-    if (!patch_bytes(p_get, (const uint8_t *)patch_get, sizeof(patch_get))) {
-        (void)patch_bytes(p_set, (const uint8_t *)expected_set, sizeof(patch_set));
+    if (!patch_bytes(p_set, (const uint8_t *)patch_set, sizeof(patch_set), 1)) return;
+    if (!patch_bytes(p_get, (const uint8_t *)patch_get, sizeof(patch_get), 1)) {
+        (void)patch_bytes(p_set, (const uint8_t *)expected_set, sizeof(patch_set), 1);
         return;
     }
-    if (!patch_bytes(p_slp, (const uint8_t *)patch_slp, sizeof(patch_slp))) {
-        (void)patch_bytes(p_get, (const uint8_t *)expected_get, sizeof(patch_get));
-        (void)patch_bytes(p_set, (const uint8_t *)expected_set, sizeof(patch_set));
+    if (!patch_bytes(p_slp, (const uint8_t *)patch_slp, sizeof(patch_slp), 1)) {
+        (void)patch_bytes(p_get, (const uint8_t *)expected_get, sizeof(patch_get), 1);
+        (void)patch_bytes(p_set, (const uint8_t *)expected_set, sizeof(patch_set), 1);
         return;
     }
 
@@ -604,7 +663,7 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
             atomic_thread_fence(memory_order_release);
             uint32_t patch[4];
             make_arm64_detour(patch, (uint64_t)(uintptr_t)&dx12_fg_mpl_tramp);
-            if (patch_bytes(p_fg_mpl, (const uint8_t *)patch, sizeof(patch))) {
+            if (patch_bytes(p_fg_mpl, (const uint8_t *)patch, sizeof(patch), 1)) {
                 fg_hooked++;
             } else {
                 g_dx12_orig_fg_mpl_resume = 0;
@@ -628,7 +687,7 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
             atomic_thread_fence(memory_order_release);
             uint32_t patch[4];
             make_arm64_detour(patch, (uint64_t)(uintptr_t)&dx12_fg_mtl_tramp);
-            if (patch_bytes(p_fg_mtl, (const uint8_t *)patch, sizeof(patch))) {
+            if (patch_bytes(p_fg_mtl, (const uint8_t *)patch, sizeof(patch), 1)) {
                 fg_hooked++;
             } else {
                 g_dx12_orig_fg_mtl_resume = 0;
@@ -653,7 +712,7 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
             atomic_thread_fence(memory_order_release);
             uint32_t patch[4];
             make_arm64_detour(patch, (uint64_t)(uintptr_t)&dx12_present1_tramp);
-            if (patch_bytes(p_pres1, (const uint8_t *)patch, sizeof(patch))) {
+            if (patch_bytes(p_pres1, (const uint8_t *)patch, sizeof(patch), 1)) {
                 present1_hooked = 1;
             } else {
                 g_dx12_orig_present1_resume = 0;
@@ -740,7 +799,7 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
     atomic_thread_fence(memory_order_release);
     uint8_t patch_qi[19];
     make_x64_detour(patch_qi, sizeof(patch_qi), (uint64_t)(uintptr_t)&dx12_nvapi_qi_tramp);
-    if (!patch_bytes(p_qi, patch_qi, sizeof(patch_qi))) {
+    if (!patch_bytes(p_qi, patch_qi, sizeof(patch_qi), 1)) {
         g_dx12_orig_qi_resume = 0;
         return;
     }
@@ -760,7 +819,7 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
             atomic_thread_fence(memory_order_release);
             uint8_t patch[17];
             make_x64_detour(patch, sizeof(patch), (uint64_t)(uintptr_t)&dx12_fg_mpl_tramp);
-            if (patch_bytes(p_fg_mpl, patch, sizeof(patch))) {
+            if (patch_bytes(p_fg_mpl, patch, sizeof(patch), 1)) {
                 fg_hooked++;
             } else {
                 g_dx12_orig_fg_mpl_resume = 0;
@@ -782,7 +841,7 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
             atomic_thread_fence(memory_order_release);
             uint8_t patch[17];
             make_x64_detour(patch, sizeof(patch), (uint64_t)(uintptr_t)&dx12_fg_mtl_tramp);
-            if (patch_bytes(p_fg_mtl, patch, sizeof(patch))) {
+            if (patch_bytes(p_fg_mtl, patch, sizeof(patch), 1)) {
                 fg_hooked++;
             } else {
                 g_dx12_orig_fg_mtl_resume = 0;
@@ -806,7 +865,7 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
             atomic_thread_fence(memory_order_release);
             uint8_t patch[19];
             make_x64_detour(patch, sizeof(patch), (uint64_t)(uintptr_t)&dx12_present1_tramp);
-            if (patch_bytes(p_pres1, patch, sizeof(patch))) {
+            if (patch_bytes(p_pres1, patch, sizeof(patch), 1)) {
                 present1_hooked = 1;
             } else {
                 g_dx12_orig_present1_resume = 0;
@@ -826,28 +885,113 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
 }
 #endif
 
+/* --- CoreAudio eCapture Direct Scanout guard (MW4 default, BO7 opt-in) --- */
+static unsigned int dx12_coreaudio_get_endpoint_ids(void *args)
+{
+    WineCaEndpointIdsParams *p = (WineCaEndpointIdsParams *)args;
+    if (p && p->flow == 1U /* eCapture */) {
+        p->result = 0U; /* S_OK */
+        p->num = 0U;
+        p->default_idx = 0U;
+        return 0U; /* STATUS_SUCCESS */
+    }
+    return g_orig_ca_get_endpoint_ids ? g_orig_ca_get_endpoint_ids(args) : 0U;
+}
+
+static void try_guard_coreaudio_capture(const struct mach_header_64 *mh, intptr_t slide)
+{
+    if (!g_mic_suppress || atomic_load_explicit(&g_ca_mic_patched, memory_order_acquire)) return;
+    uint64_t tbl = find_macho_sym(mh, slide, "___wine_unix_call_funcs");
+    if (!tbl) return;
+#if defined(__aarch64__)
+    uint64_t slot_va = tbl + 4ULL * sizeof(uint64_t); /* Wine 12 arm64: unix_get_endpoint_ids */
+#elif defined(__x86_64__)
+    uint64_t slot_va = tbl + 3ULL * sizeof(uint64_t); /* Wine 11 x86_64: unix_get_endpoint_ids */
+#endif
+    uint64_t orig_fn = 0;
+    if (!safe_read(slot_va, &orig_fn, sizeof(orig_fn)) || !orig_fn) return;
+    uint64_t fn_addr = orig_fn & 0x0000FFFFFFFFFFFFULL;
+    if (fn_addr == (uint64_t)(uintptr_t)&dx12_coreaudio_get_endpoint_ids) {
+        atomic_store_explicit(&g_ca_mic_patched, 1, memory_order_release);
+        return;
+    }
+#if defined(__aarch64__)
+    /* Verify Wine 12 arm64 winecoreaudio.so _unix_get_endpoint_ids signature at +0x3c:
+       ldr w8, [x0] ; cbz w8, ... ; cmp w8, #1 */
+    uint32_t sig[3];
+    if (!safe_read(fn_addr + 0x3cULL, sig, sizeof(sig))) return;
+    if (sig[0] != 0xb9400008U || (sig[1] & 0xFF00001FU) != 0x34000008U || sig[2] != 0x7100051fU) {
+        return;
+    }
+#elif defined(__x86_64__)
+    /* Verify Wine 11 x86_64 winecoreaudio.so _unix_get_endpoint_ids signature at +0x27:
+       movl (%rdi), %eax ; testl %eax, %eax ; je +0x15 ; movl $0x80070057, %ecx ; cmpl $1, %eax */
+    static const uint8_t expected_sig[14] = {
+        0x8b, 0x07,
+        0x85, 0xc0,
+        0x74, 0x15,
+        0xb9, 0x57, 0x00, 0x07, 0x80,
+        0x83, 0xf8, 0x01
+    };
+    uint8_t sig[14];
+    if (!safe_read(fn_addr + 0x27ULL, sig, sizeof(sig))) return;
+    if (memcmp(sig, expected_sig, sizeof(expected_sig)) != 0) {
+        return;
+    }
+#endif
+    g_orig_ca_get_endpoint_ids = (wine_unix_call_fn)(uintptr_t)fn_addr;
+    atomic_thread_fence(memory_order_release);
+    uint64_t repl = (uint64_t)(uintptr_t)&dx12_coreaudio_get_endpoint_ids;
+    if (patch_bytes(slot_va, (const uint8_t *)&repl, sizeof(repl), 0)) {
+        atomic_store_explicit(&g_ca_mic_patched, 1, memory_order_release);
+        if (g_mic_is_bo7) {
+            fprintf(stderr, "[dx12-reflex] disabled CoreAudio mic capture for BO7 (BO7_MIC_CAPTURE=0)\n");
+        } else {
+            fprintf(stderr, "[dx12-reflex] disabled unused CoreAudio mic capture for MW4 (set MW4_MIC_CAPTURE=1 to enable)\n");
+        }
+        fflush(stderr);
+    }
+}
+
 static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
 {
     if (!mh || mh->magic != MH_MAGIC_64) return;
-    if (atomic_load_explicit(&g_patched, memory_order_acquire)) return;
+    int reflex_done = atomic_load_explicit(&g_patched, memory_order_acquire);
+    int mic_done = !g_mic_suppress || atomic_load_explicit(&g_ca_mic_patched, memory_order_acquire);
+    if (reflex_done && mic_done) return;
 
     Dl_info dli;
     if (!dladdr(mh, &dli) || !dli.dli_fname) return;
-    if (!strcasestr(dli.dli_fname, "D3DMetal.framework")) return;
 
-    try_hook_d3dmetal((const struct mach_header_64 *)mh, slide);
+    if (!mic_done && strcasestr(dli.dli_fname, "winecoreaudio.so")) {
+        try_guard_coreaudio_capture((const struct mach_header_64 *)mh, slide);
+    }
+    if (!reflex_done && strcasestr(dli.dli_fname, "D3DMetal.framework")) {
+        try_hook_d3dmetal((const struct mach_header_64 *)mh, slide);
+    }
 }
 
 __attribute__((constructor))
 static void dx12_reflex_sleep_init(void)
 {
-    if (env_is_zero("SIL_REFLEX_SLEEP")) return;
-    if (!should_activate_for_process()) return;
+    const char *matched_leaf = find_matched_leaf();
+    if (!matched_leaf) return;
 
+    int reflex_on = !env_is_zero("SIL_REFLEX_SLEEP") && !is_title_opted_out(matched_leaf);
     /* Double-hook guard: if BO6's built-in CrossArch shim is already loaded in
      * this process, let it own D3DMetal Reflex hooks (exact opcode verification
      * also prevents double-patching). */
-    if (dlsym(RTLD_DEFAULT, "bo6_nvapi_set_sleep_mode_c") != NULL) return;
+    if (reflex_on && dlsym(RTLD_DEFAULT, "bo6_nvapi_set_sleep_mode_c") != NULL) {
+        reflex_on = 0;
+    }
+
+    g_mic_suppress = should_suppress_mic(matched_leaf);
+    g_mic_is_bo7 = (strcasecmp(matched_leaf, "cod25-cod.exe") == 0) ? 1 : 0;
+
+    if (!reflex_on && !g_mic_suppress) return;
+    if (!reflex_on) {
+        atomic_store_explicit(&g_patched, 1, memory_order_relaxed);
+    }
 
     const char *dbg = getenv("SIL_REFLEX_DEBUG");
     const char *bdbg = getenv("BO6_CA_DEBUG");

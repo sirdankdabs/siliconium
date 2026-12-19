@@ -1,0 +1,59 @@
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -604,7 +604,7 @@
+ DEFINE_SYSCALL(NtShutdownSystem, (SHUTDOWN_ACTION action))
+ DEFINE_SYSCALL(NtSignalAndWaitForSingleObject, (HANDLE signal, HANDLE wait, BOOLEAN alertable, const LARGE_INTEGER *timeout))
+ DEFINE_SYSCALL(NtSuspendProcess, (HANDLE handle))
+-DEFINE_SYSCALL(NtSuspendThread, (HANDLE handle, ULONG *count))
++DEFINE_WRAPPED_SYSCALL(NtSuspendThread, (HANDLE handle, ULONG *count))
+ DEFINE_SYSCALL(NtSystemDebugControl, (SYSDBG_COMMAND command, void *in_buff, ULONG in_len, void *out_buff, ULONG out_len, ULONG *retlen))
+ DEFINE_SYSCALL(NtTerminateJobObject, (HANDLE handle, NTSTATUS status))
+ DEFINE_WRAPPED_SYSCALL(NtTerminateProcess, (HANDLE handle, LONG exit_code))
+@@ -696,6 +696,33 @@
+     if ((arm_ctx->ContextFlags & flags) == flags && __os_arm64x_dispatch_call_no_redirect &&
+         !RtlIsEcCode( arm_ctx->Pc ) && RtlGetEnabledExtendedFeatures( XSTATE_MASK_AVX ))
+         restore( &arm_ctx->V[16] );
++}
++
++/* When an x64 thread suspends itself, another thread can inspect or
++ * change its YMM high halves. Bring Wine's native FP frame up to date
++ * before suspending, then transfer any edits back to the guest. */
++NTSTATUS SYSCALL_API NtSuspendThread( HANDLE handle, ULONG *count )
++{
++    void (WINAPI *volatile save)( void * ) = save_ymm_high;
++    void (WINAPI *volatile restore)( const void * ) = restore_ymm_high;
++    ARM64_NT_CONTEXT ctx;
++    NTSTATUS status;
++
++    if (handle != NtCurrentThread() || !get_arm64ec_cpu_area() || !__os_arm64x_dispatch_call_no_redirect ||
++        !RtlGetEnabledExtendedFeatures( XSTATE_MASK_AVX ))
++        return syscall_NtSuspendThread( handle, count );
++
++    /* The syscall epilogue reloads the full FP block. Preserve the low
++     * halves and FP status from the same thread. */
++    ctx.ContextFlags = CONTEXT_ARM64_FLOATING_POINT_LOW;
++    if (syscall_NtGetContextThread( handle, &ctx )) return syscall_NtSuspendThread( handle, count );
++    save( &ctx.V[16] );
++    ctx.ContextFlags = CONTEXT_ARM64_FLOATING_POINT;
++    if (syscall_NtSetContextThread( handle, &ctx )) return syscall_NtSuspendThread( handle, count );
++    status = syscall_NtSuspendThread( handle, count );
++    ctx.ContextFlags = CONTEXT_ARM64_FLOATING_POINT_HIGH;
++    if (!status && !syscall_NtGetContextThread( handle, &ctx )) restore( &ctx.V[16] );
++    return status;
+ }
+ 
+ NTSTATUS SYSCALL_API NtContinue( CONTEXT *context, BOOLEAN alertable )
+@@ -777,6 +804,13 @@
+     }
+ 
+     status = syscall_NtGetContextThread( handle, &arm_ctx );
++    if (!status && handle == NtCurrentThread() && xstate && (xstate->Mask & XSTATE_MASK_AVX) &&
++        get_arm64ec_cpu_area() && __os_arm64x_dispatch_call_no_redirect)
++    {
++        void (WINAPI *volatile save)( void * ) = save_ymm_high;
++
++        save( &arm_ctx.V[16] );
++    }
+     /* As in xstate_from_server(), a suspended thread whose YMM high
+      * halves are all zero is in the initial AVX state. Leave the caller's
+      * feature data untouched and clear its returned presence bit. */

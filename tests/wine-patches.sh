@@ -8,7 +8,7 @@ sha=$(sed -n 's/^cx_src_sha=//p' "$root/engine/build-engine.sh")
 [ "$(shasum -a 256 < "$archive" | cut -d' ' -f1)" = "$sha" ] || exit 1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-awk '/^--- a\// {sub(/^a\//,"",$2); print "sources/wine/" $2}' "$root"/kit/patches/wine-*.patch "$root"/engine/experimental/wine-winemac-steam-minimize.patch |
+awk '/^--- a\// {sub(/^a\//,"",$2); print "sources/wine/" $2}' "$root"/kit/patches/wine-*.patch "$root"/kit/patches/battlenet/wine-*.patch "$root"/engine/experimental/wine-winemac-steam-minimize.patch |
   sort -u > "$tmp/files"
 tar -xzf "$archive" -C "$tmp" -T "$tmp/files"
 src="$tmp/sources/wine"

@@ -123,6 +123,15 @@ static void log_hex64(char *dst, uint64_t v)
     }
 }
 
+static const char *path_leaf(const char *s)
+{
+    const char *leaf = s;
+    for (const char *p = s; *p; p++) {
+        if (*p == '/' || *p == '\\') leaf = p + 1;
+    }
+    return leaf;
+}
+
 static int is_mw19_process(void)
 {
     if (g_is_mw19 >= 0) return g_is_mw19;
@@ -137,11 +146,12 @@ static int is_mw19_process(void)
     int matched = 0;
     for (int i = 0; i < argc && i < 12; i++) {
         if (!argv[i]) continue;
-        if (strcasestr(argv[i], "CrashHandler") || strcasestr(argv[i], "bootstrapper")) {
+        const char *leaf = path_leaf(argv[i]);
+        if (strcasestr(leaf, "CrashHandler") || strcasestr(leaf, "bootstrapper")) {
             g_is_mw19 = 0;
             return 0;
         }
-        if (strcasestr(argv[i], "ModernWarfare.exe")) {
+        if (strcasecmp(leaf, "ModernWarfare.exe") == 0) {
             matched = 1;
         }
     }
@@ -149,14 +159,16 @@ static int is_mw19_process(void)
     return matched;
 }
 
-/* Decode x86-64 ModRM + optional SIB + displacement starting at p[i]. */
-static int decode_modrm(const uint8_t *p, int i)
+/* Decode x86-64 ModRM + optional SIB + displacement starting at p[i] within max_len. */
+static int decode_modrm(const uint8_t *p, int i, int max_len)
 {
+    if (i >= max_len) return 0;
     uint8_t modrm = p[i++];
     uint8_t mod = (modrm >> 6) & 3;
     uint8_t rm  = modrm & 7;
     if (mod == 3) return i;
     if (rm == 4) {
+        if (i >= max_len) return 0;
         uint8_t sib = p[i++];
         if (mod == 0 && (sib & 7) == 5) i += 4;
     } else if (mod == 0 && rm == 5) {
@@ -164,14 +176,14 @@ static int decode_modrm(const uint8_t *p, int i)
     }
     if (mod == 1) i += 1;
     else if (mod == 2) i += 4;
-    return i;
+    return (i <= max_len) ? i : 0;
 }
 
 /* Decode x86-64 HINT_NOP (0F 18..1F, 0F 0D) length in bytes; 0 otherwise. */
-static int decode_hint_nop(const uint8_t *p)
+static int decode_hint_nop(const uint8_t *p, int max_len)
 {
     int i = 0;
-    while (i < 10) {
+    while (i < 10 && i < max_len) {
         uint8_t b = p[i];
         if (b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3 ||
             b == 0x26 || b == 0x2E || b == 0x36 || b == 0x3E || b == 0x64 || b == 0x65) {
@@ -180,19 +192,20 @@ static int decode_hint_nop(const uint8_t *p)
             break;
         }
     }
-    if ((p[i] & 0xF0) == 0x40) i++;
+    if (i < max_len && (p[i] & 0xF0) == 0x40) i++;
+    if (i + 2 >= max_len) return 0;
     if (p[i] != 0x0F) return 0;
     uint8_t op2 = p[i + 1];
     if (!((op2 >= 0x18 && op2 <= 0x1F) || op2 == 0x0D)) return 0;
     i += 2;
-    return decode_modrm(p, i);
+    return decode_modrm(p, i, max_len);
 }
 
 /* Decode x86-64 DIV / IDIV (F6 /6|/7, F7 /6|/7) length in bytes; 0 otherwise. */
-static int decode_div_idiv(const uint8_t *p, int *op_kind)
+static int decode_div_idiv(const uint8_t *p, int max_len, int *op_kind)
 {
     int i = 0, has_66 = 0, has_rex_w = 0;
-    while (i < 10) {
+    while (i < 10 && i < max_len) {
         uint8_t b = p[i];
         if (b == 0x66) {
             has_66 = 1;
@@ -204,10 +217,11 @@ static int decode_div_idiv(const uint8_t *p, int *op_kind)
             break;
         }
     }
-    if ((p[i] & 0xF0) == 0x40) {
+    if (i < max_len && (p[i] & 0xF0) == 0x40) {
         if (p[i] & 0x08) has_rex_w = 1;
         i++;
     }
+    if (i + 1 >= max_len) return 0;
     uint8_t op = p[i];
     if (op != 0xF6 && op != 0xF7) return 0;
     uint8_t reg = (p[i + 1] >> 3) & 7;
@@ -216,7 +230,7 @@ static int decode_div_idiv(const uint8_t *p, int *op_kind)
     if (op == 0xF6) *op_kind = 1;
     else if (has_66 && !has_rex_w) *op_kind = 2;
     else *op_kind = 3;
-    return decode_modrm(p, i);
+    return decode_modrm(p, i, max_len);
 }
 
 static int safe_read(uint64_t addr, void *dst, size_t sz);
@@ -400,13 +414,24 @@ static void chain_saved_sigaction(int sig, siginfo_t *info, void *uap,
     raise(sig);
 }
 
+static int safe_read_insn(uint64_t rip, uint8_t buf[16])
+{
+    if (safe_read(rip, buf, 16)) return 16;
+    size_t to_page_end = (size_t)(0x1000ULL - (rip & 0xFFFULL));
+    if (to_page_end > 16) to_page_end = 16;
+    if (to_page_end > 0 && safe_read(rip, buf, to_page_end)) return (int)to_page_end;
+    return 0;
+}
+
 static void mw19_sigill_handler(int sig, siginfo_t *info, void *uap)
 {
     ucontext_t *uc = (ucontext_t *)uap;
     if (uc && uc->uc_mcontext) {
         uint64_t rip = uc->uc_mcontext->__ss.__rip;
         if (rip >= 0x10000ULL && rip < 0x7fffffffffffULL) {
-            int len = decode_hint_nop((const uint8_t *)(uintptr_t)rip);
+            uint8_t insn[16];
+            int avail = safe_read_insn(rip, insn);
+            int len = avail > 0 ? decode_hint_nop(insn, avail) : 0;
             if (len > 0) {
                 count_nop(rip, len);
                 uc->uc_mcontext->__ss.__rip = rip + (uint64_t)len;
@@ -428,8 +453,10 @@ static void mw19_sigfpe_handler(int sig, siginfo_t *info, void *uap)
     if (uc && uc->uc_mcontext && info && info->si_code == FPE_INTDIV) {
         uint64_t rip = uc->uc_mcontext->__ss.__rip;
         if (rip >= 0x10000ULL && rip < 0x7fffffffffffULL) {
+            uint8_t insn[16];
+            int avail = safe_read_insn(rip, insn);
             int op_kind = 0;
-            int len = decode_div_idiv((const uint8_t *)(uintptr_t)rip, &op_kind);
+            int len = avail > 0 ? decode_div_idiv(insn, avail, &op_kind) : 0;
             if (len > 0) {
                 if (op_kind == 1) {
                     uc->uc_mcontext->__ss.__rax &= ~0xFFFFULL;
@@ -760,7 +787,7 @@ static int try_patch_bink_at(uint64_t base)
 static void *bink_patch_thread(void *arg)
 {
     (void)arg;
-    for (int attempt = 0; attempt < 240; attempt++) {
+    for (int attempt = 0; attempt < 1200; attempt++) {
         mach_vm_address_t addr = 0x100000000ULL;
         while (addr < 0x700000000000ULL) {
             mach_vm_size_t sz = 0;

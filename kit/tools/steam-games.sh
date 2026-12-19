@@ -221,7 +221,7 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
       # Q3/IW2 integer-ms com_maxfps quantisation (holds 160.0 FPS 1% low flat).
       if [ "$s_api" = d3d9 ]; then
         if [ -n "$hz" ]; then
-          if [ "${maxfps:-0}" != 0 ]; then
+          if [ "${maxfps:-0}" != 0 ] || [ "${MAXFPS:-}" = 0 ]; then
             s_argv+=(+set r_displayRefresh "$hz Hz" +set com_maxfps 0)
           else
             s_argv+=(+set r_displayRefresh "$hz Hz" +set com_maxfps "$hz")
@@ -248,12 +248,12 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
             [ "${c1p_cap:-125}" -lt 43 ] 2>/dev/null && c1p_cap=125
             [ "${c1p_cap:-125}" -gt 250 ] 2>/dev/null && c1p_cap=250
             s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps "$c1p_cap")
+          elif [ "${MAXFPS:-}" = 0 ]; then
+            s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps 0)
           elif { [ "${wmgl_active:-0}" = 1 ] || [ "${mtld3d_active:-0}" = 1 ]; } && [ "${maxfps:-0}" != 0 ]; then
             s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps 0)
-          elif [ "${wmgl_active:-0}" = 1 ] && [ "${MAXFPS:-}" = 0 ]; then
-            s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps 0)
           else
-            s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps "$hz")
+            s_argv+=(+set r_displayRefresh "$hz" +set com_maxfps "${maxfps:-$hz}")
           fi
         fi
         s_argv+=(+set r_swapInterval 0)
@@ -278,27 +278,29 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
       # present.maxFps / d3d9.maxFrameRate pace at sub-ms precision instead of
       # fighting the engine's integer-ms com_maxfps — matches steam_config)
       if [ -n "$hz" ]; then
-        if [ "${maxfps:-0}" != 0 ] && { [ "${mtld3d_active:-0}" = 1 ] || [ "$s_api" = d3d9 ] || [ "$s_api" = d3d9x64 ]; }; then
+        if [ "${MAXFPS:-}" = 0 ]; then
+          s_argv+=(+set r_displayRefresh "$hz Hz" +set com_maxfps 0)
+        elif [ "${maxfps:-0}" != 0 ] && { [ "${mtld3d_active:-0}" = 1 ] || [ "$s_api" = d3d9 ] || [ "$s_api" = d3d9x64 ]; }; then
           s_argv+=(+set r_displayRefresh "$hz Hz" +set com_maxfps 0)
         else
-          s_argv+=(+set r_displayRefresh "$hz Hz" +set com_maxfps "$(steam_maxfps "$hz")")
+          s_argv+=(+set r_displayRefresh "$hz Hz" +set com_maxfps "$(steam_maxfps "${maxfps:-$hz}")")
         fi
       fi
       case "$s_exe" in iw4sp.exe|iw4mp.exe|iw5sp.exe|iw5mp.exe)
         if [ "${SKIP_INTRO:-1}" != 0 ]; then s_argv+=(+set intro 0); else s_argv+=(+set intro 1); fi ;; esac
-      # Standalone World at War ("Your Own Game Files"): apply verified Apple
+      # World at War (Steam & "Your Own Game Files"): apply verified Apple
       # Silicon mtld3d/mouse/quality defaults on the command line too so even
       # the very first launch (before an AppData profile exists) gets smooth
       # frame pacing, raw-like mouse input, and crisp textures.
-      if [ "${s_client:-}" = own ] && [ "$s_id" = waw ]; then
+      if [ "$s_id" = waw ]; then
         s_argv+=(+set r_aspectRatio auto +set m_filter 0 +set cl_mouseAccel 0)
         if [ "${WAW_PERF_TUNE:-1}" != 0 ]; then
           s_argv+=(+set snd_losOcclusion 0)
         fi
         if [ "${mtld3d_active:-0}" = 1 ]; then
           s_argv+=(+set r_multiGpu 1)
-          [ "${maxfps:-0}" != 0 ] && s_argv+=(+set r_vsync 0)
-        elif [ "${maxfps:-0}" != 0 ]; then
+          [ "${maxfps:-0}" != 0 ] && [ "${WAW_VSYNC:-0}" != 1 ] && s_argv+=(+set r_vsync 0)
+        elif [ "${maxfps:-0}" != 0 ] && [ "${WAW_VSYNC:-0}" != 1 ]; then
           s_argv+=(+set r_vsync 0)
         fi
         if [ "$first" = 1 ]; then
@@ -312,15 +314,33 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
           fi
         fi
       fi ;;
-    t6) s_argv+=(+set com_recommendedSet 1 +set com_introPlayed 1) ;;
+    t6)
+      s_argv+=(+set com_recommendedSet 1)
+      if [ "${SKIP_INTRO:-1}" != 0 ]; then s_argv+=(+set com_introPlayed 1); else s_argv+=(+set com_introPlayed 0); fi
+      if [ "${maxfps:-0}" != 0 ]; then
+        [ "${BO2_FRAME_PACING:-1}" != 0 ] && s_argv+=(+set com_maxfps 0)
+        [ "${BO2_VSYNC:-0}" != 1 ] && s_argv+=(+set r_vsync 0)
+      fi ;;
     iw6)
       # As for Ghosts' campaign (launch.sh, IW6_TUNE): borderless at the
-      # display's size, no NVIDIA-only libraries, no subdivision or SSAO
-      # (they faulted the GPU under DXMT); tessellation, motion blur and
-      # automatic texture sizing off the first time only.
-      s_argv+=(+set com_recommendedSet 1 +set r_displayMode "windowed (no border)" +set r_monitor 0)
-      [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode "${w}x$h")
-      [ -n "$hz" ] && s_argv+=(+set r_displayRefresh "$hz Hz")
+      # display's size (unless STEAM_SCREEN=0 or the player chose a framed
+      # window), no NVIDIA-only libraries, no subdivision or SSAO (they
+      # faulted the GPU under DXMT); tessellation, motion blur and automatic
+      # texture sizing off the first time only.
+      local iw6_sub iw6_cfg iw6_windowed=0
+      if [ -n "${dir:-}" ]; then
+        iw6_sub=$(steam_subdir "$dir" players2)
+        case "$s_part" in mp) iw6_cfg="$iw6_sub/config_mp.cfg" ;; *) iw6_cfg="$iw6_sub/config.cfg" ;; esac
+        if [ -f "$iw6_cfg" ] && grep -Eiq '^[[:space:]]*seta[[:space:]]+r_displayMode[[:space:]]+"windowed"' "$iw6_cfg" 2>/dev/null; then
+          iw6_windowed=1
+        fi
+      fi
+      s_argv+=(+set com_recommendedSet 1)
+      if [ "${STEAM_SCREEN:-1}" != 0 ] && [ "$iw6_windowed" = 0 ]; then
+        s_argv+=(+set r_displayMode "windowed (no border)" +set r_monitor 0 +set vid_xpos 0 +set vid_ypos 0)
+        [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode "${w}x$h")
+        [ -n "$hz" ] && s_argv+=(+set r_displayRefresh "$hz Hz")
+      fi
       # Ghosts' enum values as its own path writes them ("0_Off"); Advanced
       # Warfare keeps 0 until it is tested
       if on IW6_TUNE; then
@@ -336,10 +356,10 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
       # WWII: its multiplayer executable took the resolution from its
       # encrypted system_config_mp.cfg, not from the profile (it went back to
       # 1280x720, 2026-11-22); on the command line it holds. Every start: the
-      # desktop's size. (Its frame-rate cap is not taken from the command line:
-      # steam_config writes it into the profile)
+      # desktop's size unless WW2_SCREEN/STEAM_SCREEN=0. (Its frame-rate cap
+      # is not taken from the command line: steam_config writes it into the profile)
       [ "$s_part" = zm ] && s_argv+=(+zombiesMode 1)
-      [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode "${w}x$h") ;;
+      [ "${WW2_SCREEN:-${STEAM_SCREEN:-1}}" != 0 ] && [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode "${w}x$h") ;;
     h1)
       # Horizon MW (hmw-mod.exe) & MWR SP (h1_sp64_ship.exe): run in Borderless
       # Fullscreen (0x72C6D8D9=1, 0x6613E175=1) so Cmd+Tab, macOS screenshots
@@ -369,6 +389,7 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
       # in-game resolution changes (e.g. 2560x1440) stay saved.
       if [ "${STEAM_SCREEN:-1}" != 0 ]; then
         s_argv+=(+set 0x72C6D8D9 1 +set 0x6613E175 1)
+        [ -n "${SIL_MAIN_MONITOR:-}" ] && s_argv+=(+set 0x5BFB3A52 "$SIL_MAIN_MONITOR")
         [ -n "$hz" ] && s_argv+=(+set 0xDB27C739 "$hz.00 Hz")
         if [ "$first" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then
           s_argv+=(+set r_mode "${w}x$h")
@@ -453,8 +474,13 @@ steam_cod1_profile() {   # <game folder>
 steam_cod1_mapper_layout() {   # <original folder> <active folder>
   if [ "$s_part" != mp ]; then printf 'keys q3\n'; return; fi
   local sp mp
-  sp="$(steam_subdir "$1" Main)/config.cfg"
-  mp="$(steam_cod1_profile "$2")"
+  if [ "${s_id:-cod1}" = uo ]; then
+    sp="$(steam_subdir "$1" uo)/uoconfig.cfg"
+    mp="$(steam_subdir "$2" uo)/uoconfig_mp.cfg"
+  else
+    sp="$(steam_subdir "$1" Main)/config.cfg"
+    mp="$(steam_cod1_profile "$2")"
+  fi
   [ -f "$sp" ] && [ -r "$sp" ] || sp=/dev/null
   [ -f "$mp" ] && [ -r "$mp" ] || mp=/dev/null
   LC_ALL=C awk '
@@ -538,7 +564,7 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
         fi
         if [ -n "$hz" ]; then
           cod2_pairs+=("r_displayRefresh=$hz Hz")
-          if [ "${maxfps:-0}" != 0 ]; then
+          if [ "${maxfps:-0}" != 0 ] || [ "${MAXFPS:-}" = 0 ]; then
             cod2_pairs+=(com_maxfps=0)
           else
             cod2_pairs+=("com_maxfps=$hz")
@@ -549,6 +575,7 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
         # intro movies (cinematic IW_logo / cod_intro) froze the game at
         # random right after the menu loaded (console.log: nextmap cinematic)
         if [ "${SKIP_INTRO:-1}" != 0 ]; then cod2_pairs+=(com_introPlayed=1); else cod2_pairs+=(com_introPlayed=0); fi
+        steam_cfg_borderless_primary "$f" && cod2_pairs+=(vid_xpos=0 vid_ypos=0)
         steam_cfg_batch "$f" "${cod2_pairs[@]}"
       done
       return 0 ;;
@@ -565,10 +592,13 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       case "$s_part" in sp) f="$sub/config.cfg" ;; mp) f="$sub/config_mp.cfg" ;; *) return 0 ;; esac
       mkdir -p "$sub" "$marks" && { [ -f "$f" ] || : > "$f"; } || return 0
       local ghosts_pairs=()
-      if ! grep -Eiq '^[[:space:]]*seta[[:space:]]+r_displayMode[[:space:]]+"windowed( \(no border\))?"' "$f"; then
-        ghosts_pairs+=(com_recommendedSet=1 "r_displayMode=windowed (no border)" r_monitor=0)
+      if [ "${STEAM_SCREEN:-1}" != 0 ] && ! grep -Eiq '^[[:space:]]*seta[[:space:]]+r_displayMode[[:space:]]+"windowed( \(no border\))?"' "$f"; then
+        ghosts_pairs+=(com_recommendedSet=1 "r_displayMode=windowed (no border)" r_monitor=0 vid_xpos=0 vid_ypos=0)
         [ -n "$w" ] && [ -n "$h" ] && ghosts_pairs+=("r_mode=${w}x$h")
         [ -n "$hz" ] && ghosts_pairs+=("r_displayRefresh=$hz Hz")
+      elif steam_cfg_borderless_primary "$f"; then
+        ghosts_pairs+=(vid_xpos=0 vid_ypos=0)
+        [ "${STEAM_SCREEN:-1}" != 0 ] && [ -n "$hz" ] && ghosts_pairs+=("r_displayRefresh=$hz Hz")
       fi
       if on IW6_TUNE; then
         # SSAO and tessellation every start: both page-faulted the GPU on Steam's
@@ -596,15 +626,15 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       case "$s_part" in sp) f="$sub/config.cfg" ;; mp) f="$sub/config_mp.cfg" ;; *) return 0 ;; esac
       mkdir -p "$sub" "$marks" && { [ -f "$f" ] || : > "$f"; } || return 0
       local aw_pairs=()
-      [ -n "$w" ] && [ -n "$h" ] && aw_pairs+=("r_mode=${w}x$h")
-      [ -n "$hz" ] && aw_pairs+=("r_refreshRate=$hz.00 Hz")
-      if [ "${STEAM_SCREEN:-1}" != 0 ]; then   # fullscreen every start (as the other games)
+      if [ "${STEAM_SCREEN:-1}" != 0 ]; then   # fullscreen at desktop size every start (STEAM_SCREEN=0 preserves player's mode)
+        [ -n "$w" ] && [ -n "$h" ] && aw_pairs+=("r_mode=${w}x$h")
+        [ -n "$hz" ] && aw_pairs+=("r_refreshRate=$hz.00 Hz")
         aw_pairs+=(r_fullscreen=1 r_fullscreenWindow=0)
       fi
       if [ ! -f "$marks/.defaults-aw-$s_part" ]; then
         local aw_vmem=0.85
         [ "${SIL_RAM_GB:-16}" -le 8 ] && aw_vmem=0.75
-        aw_pairs+=(r_fullscreen=1 r_fullscreenWindow=0 r_texFilterAnisoMax=16
+        aw_pairs+=(r_texFilterAnisoMax=16
                    r_vsync=0 r_ssaoLimit=1 r_mdaoLimit=0 r_sssLimit=0 r_mbLimit=0
                    "r_videoMemoryScale=$aw_vmem")
         : > "$marks/.defaults-aw-$s_part"
@@ -615,7 +645,9 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       if [ "$s_part" = sp ]; then
         if [ "${AW_PRELOAD:-0}" = 1 ]; then aw_pairs+=(r_preloadShaders=1); else aw_pairs+=(r_preloadShaders=0); fi
       elif [ "${AW_MP_MAXFPS:-1}" != 0 ] && [ -n "$hz" ]; then
-        aw_pairs+=("com_maxfps=$hz")
+        local aw_cap=$hz
+        [[ ${maxfps:-} =~ ^[1-9][0-9]*$ ]] && aw_cap=$maxfps
+        aw_pairs+=("com_maxfps=$aw_cap")
       fi
       steam_cfg_batch "$f" "${aw_pairs[@]}"
       return 0 ;;
@@ -646,7 +678,7 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
           "AATechnique=Filmic SMAA T2x" SubsurfaceScattering=0 MotionBlur=Off
         : > "$marks/.defaults-bo3"
       fi
-      if on BOIII_SCREEN && [ -n "$w" ] && [ -n "$h" ]; then
+      if { [ "${STEAM_BO3_STEAM_SCREEN:-}" = 1 ] || { [ "${STEAM_SCREEN:-1}" != 0 ] && [ "${BOIII_SCREEN:-1}" != 0 ]; }; } && [ -n "$w" ] && [ -n "$h" ]; then
         local bo3_pairs=(FullScreenMode=1 "WindowSize=${bo3_w}x${bo3_h}" "MaxFPS=${maxfps:-${hz:-0}}")
         [ -n "$hz" ] && bo3_pairs+=("RefreshRate=$hz")
         steam_ini_batch "$f" "${bo3_pairs[@]}"
@@ -685,32 +717,52 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       #     0x6613E175 = r_fullscreenWindow 0x2950CB6D = r_preloadShaders
       #     0x8BF035B2 = r_preloadShadersAfterCinematic
       #     0x6012A6FF = r_vsync            0x168987A1 = r_texFilterAnisoMax
-      #   - Horizon MW (hmw-mod.exe): players2/user/config_mp.cfg, resolves
-      #     r_monitor, r_mode, r_preloadShaders, r_vsync, r_texFilterAnisoMax,
-      #     com_maxfps by name and the rest by the h1 hashes above.
+      #   - Horizon MW (hmw-mod.exe): players2/user/config_mp.cfg (2.x/H1-Mod)
+      #     and players2/config_mp.cfg (legacy); resolves r_monitor, r_mode,
+      #     r_preloadShaders, r_vsync, r_texFilterAnisoMax, com_maxfps by name
+      #     and the remaining h1 dvars by hash.
       sub=$(steam_subdir "$dir" players2)
       if [ "${s_client:-}" = horizonmw ]; then
-        on H1_SCREEN || return 0
-        mkdir -p "$sub" "$marks" || return 0
-        f="$sub/config_mp.cfg"
-        [ -f "$f" ] || : > "$f"
-        local hmw_pairs=()
-        [ -n "${SIL_MAIN_MONITOR:-}" ] && hmw_pairs+=("r_monitor=$SIL_MAIN_MONITOR")
-        if [ -n "$w" ] && [ -n "$h" ]; then
-          hmw_pairs+=("r_mode=${w}x$h")
+        mkdir -p "$sub/user" "$marks" || return 0
+        local need_hmw_defaults=0
+        [ -f "$marks/.defaults-horizonmw-v2" ] || need_hmw_defaults=1
+        local hmw_vmem=0.80 hmw_picmip=0
+        if [ "${SIL_RAM_GB:-16}" -le 8 ]; then
+          hmw_vmem=0.60 hmw_picmip=1
         fi
-        [ -n "$hz" ] && hmw_pairs+=("0xDB27C739=$hz.00 Hz")
-        hmw_pairs+=(0x72C6D8D9=1 0x6613E175=1)
-        if [ "${MWR_PRELOAD:-0}" = 1 ]; then
-          hmw_pairs+=(r_preloadShaders=1 0x8BF035B2=0)
-        else
-          hmw_pairs+=(r_preloadShaders=0 0x8BF035B2=0)
-        fi
-        if [ ! -f "$marks/.defaults-horizonmw" ]; then
-          hmw_pairs+=(r_vsync=0 r_texFilterAnisoMax=16 com_maxfps=0)
-          : > "$marks/.defaults-horizonmw"
-        fi
-        steam_cfg_batch "$f" "${hmw_pairs[@]}"
+        for f in "$sub/config_mp.cfg" "$sub/user/config_mp.cfg"; do
+          [ -f "$f" ] || : > "$f"
+          local hmw_pairs=()
+          if on H1_SCREEN; then
+            [ -n "${SIL_MAIN_MONITOR:-}" ] && hmw_pairs+=("r_monitor=$SIL_MAIN_MONITOR")
+            if [ -n "$w" ] && [ -n "$h" ] && ! grep -Eiq '^[[:space:]]*seta[[:space:]]+(r_mode|0x118929AD)[[:space:]]+"[0-9]' "$f" 2>/dev/null; then
+              hmw_pairs+=("r_mode=${w}x$h")
+            fi
+            [ -n "$hz" ] && hmw_pairs+=("0xDB27C739=$hz.00 Hz")
+            hmw_pairs+=(0x72C6D8D9=1 0x6613E175=1)
+          fi
+          # MWR_PRELOAD=1 enables both pre-level & post-cinematic shader preload;
+          # MWR_PRELOAD=0 enforces off; unset seeds off once so in-game choices stay.
+          if [ "${MWR_PRELOAD:-}" = 1 ]; then
+            hmw_pairs+=(r_preloadShaders=1 0x8BF035B2=1)
+          elif [ "${MWR_PRELOAD:-}" = 0 ]; then
+            hmw_pairs+=(r_preloadShaders=0 0x8BF035B2=0)
+          fi
+          # Keep r_fill_texture_memory off every launch (matches MW2R) to prevent
+          # unified-memory pressure if graphics settings are reset in-game.
+          hmw_pairs+=(0x2F6F0B0F=0)
+          if [ "$need_hmw_defaults" = 1 ]; then
+            [ -z "${MWR_PRELOAD+x}" ] && hmw_pairs+=(r_preloadShaders=0 0x8BF035B2=0)
+            hmw_pairs+=(r_vsync=0 r_texFilterAnisoMax=16 com_maxfps=0
+                        0xA42A64D5=All 0xAA43BEFB=Disabled 0x99435B40=Disabled
+                        0x2CF72D9E=FXAA 0xED3C2D60=0 0x559BE264=4
+                        0x4A2D6B61=0 0x7B0FAEDC=0
+                        "0xFD7E2506=$hmw_vmem")
+            [ "$hmw_picmip" != 0 ] && hmw_pairs+=("0xE6B7FE18=$hmw_picmip" "0x74AC4725=$hmw_picmip" "0x5AC2DFA2=$hmw_picmip")
+          fi
+          steam_cfg_batch "$f" "${hmw_pairs[@]}"
+        done
+        [ "$need_hmw_defaults" = 1 ] && : > "$marks/.defaults-horizonmw-v2"
         return 0
       fi
       mkdir -p "$sub" "$marks" || return 0
@@ -719,26 +771,31 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       local h1_pairs=()
       if [ "${STEAM_SCREEN:-1}" != 0 ]; then
         [ -n "${SIL_MAIN_MONITOR:-}" ] && h1_pairs+=("0x5BFB3A52=$SIL_MAIN_MONITOR")
-        if [ -n "$w" ] && [ -n "$h" ]; then
+        if [ -n "$w" ] && [ -n "$h" ] && ! grep -Eiq '^[[:space:]]*seta[[:space:]]+(0x118929AD|r_mode)[[:space:]]+"[0-9]' "$f" 2>/dev/null; then
           h1_pairs+=("0x118929AD=${w}x$h")
         fi
         [ -n "$hz" ] && h1_pairs+=("0xDB27C739=$hz.00 Hz")
         h1_pairs+=(0x72C6D8D9=1 0x6613E175=1)
       fi
-      if [ "${MWR_PRELOAD:-0}" = 1 ]; then
-        h1_pairs+=(0x2950CB6D=1 0x8BF035B2=0)
-      else
+      # MWR_PRELOAD=1 enables both pre-level & post-cinematic shader preload;
+      # MWR_PRELOAD=0 enforces off; unset seeds off once so in-game choices stay.
+      if [ "${MWR_PRELOAD:-}" = 1 ]; then
+        h1_pairs+=(0x2950CB6D=1 0x8BF035B2=1)
+      elif [ "${MWR_PRELOAD:-}" = 0 ]; then
         h1_pairs+=(0x2950CB6D=0 0x8BF035B2=0)
       fi
+      # Keep r_fill_texture_memory off every launch (matches MW2R).
+      h1_pairs+=(0x2F6F0B0F=0)
       if [ ! -f "$marks/.defaults-mwr-$s_part-v2" ]; then
         local h1_vmem=0.80 h1_picmip=0
         if [ "${SIL_RAM_GB:-16}" -le 8 ]; then
           h1_vmem=0.60 h1_picmip=1
         fi
+        [ -z "${MWR_PRELOAD+x}" ] && h1_pairs+=(0x2950CB6D=0 0x8BF035B2=0)
         h1_pairs+=(0x6012A6FF=0 0x168987A1=8
                    0xA42A64D5=All 0xAA43BEFB=Disabled 0x99435B40=Disabled
                    0x2CF72D9E=FXAA 0xED3C2D60=0 0x559BE264=4
-                   0x4A2D6B61=0 0x7B0FAEDC=0 0x2F6F0B0F=0
+                   0x4A2D6B61=0 0x7B0FAEDC=0
                    "0xFD7E2506=$h1_vmem")
         [ "$h1_picmip" != 0 ] && h1_pairs+=("0xE6B7FE18=$h1_picmip" "0x74AC4725=$h1_picmip" "0x5AC2DFA2=$h1_picmip")
         : > "$marks/.defaults-mwr-$s_part-v2"
@@ -776,15 +833,17 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       local h2_pairs=()
       if [ "${STEAM_SCREEN:-1}" != 0 ]; then
         [ -n "${SIL_MAIN_MONITOR:-}" ] && h2_pairs+=("0x5BFB3A52=$SIL_MAIN_MONITOR")
-        if [ -n "$w" ] && [ -n "$h" ] && ! grep -q '^seta r_mode "[0-9]' "$f" 2>/dev/null; then
+        if [ -n "$w" ] && [ -n "$h" ] && ! grep -Eiq '^[[:space:]]*seta[[:space:]]+(0x118929AD|r_mode)[[:space:]]+"[0-9]' "$f" 2>/dev/null; then
           h2_pairs+=("r_mode=${w}x$h")
         fi
         [ -n "$hz" ] && h2_pairs+=("0xDB27C739=$hz.00 Hz")
         h2_pairs+=(0x72C6D8D9=1 0x6613E175=1)
       fi
-      if [ "${MW2R_PRELOAD:-0}" = 1 ]; then
-        h2_pairs+=(0x2950CB6D=1 0x8BF035B2=0)
-      else
+      # MW2R_PRELOAD=1 enables both pre-level & post-cinematic shader preload;
+      # MW2R_PRELOAD=0 enforces off; unset seeds off once so in-game choices stay.
+      if [ "${MW2R_PRELOAD:-}" = 1 ]; then
+        h2_pairs+=(0x2950CB6D=1 0x8BF035B2=1)
+      elif [ "${MW2R_PRELOAD:-}" = 0 ]; then
         h2_pairs+=(0x2950CB6D=0 0x8BF035B2=0)
       fi
       if [ "${MW2R_AUTO_UPDATE:-0}" != 1 ]; then
@@ -800,7 +859,6 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
           [ "${SIL_GPU_CORES:-16}" -le 10 ] && h2_ssao=0
         fi
         if [ -n "$w" ] && [ -n "$h" ]; then
-          h2_pairs+=("r_mode=${w}x$h")
           if [ "${w:-0}" -ge 3200 ] && [ "${SIL_GPU_CORES:-16}" -le 20 ]; then
             h2_scale=0.65 h2_native=0
           elif [ "${w:-0}" -ge 2000 ] && [ "${SIL_GPU_CORES:-16}" -le 20 ]; then
@@ -811,6 +869,7 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
           h2_mp=$(awk -v w="$w" -v h="$h" -v s="$h2_scale" 'BEGIN { printf "%.4f", (w * s * h * s) / 1000000.0 }')
           [ -n "$h2_mp" ] && h2_pairs+=("0x2A70F30B=$h2_native" "0x4675958A=$h2_mp")
         fi
+        [ -z "${MW2R_PRELOAD+x}" ] && h2_pairs+=(0x2950CB6D=0 0x8BF035B2=0)
         h2_pairs+=(r_vsync=0 r_texFilterAnisoMax=8 com_maxfps=0
                    r_depthPrepass=All r_postAA=FXAA
                    sm_cacheSunShadow=Disabled sm_cacheSpotShadows=Disabled
@@ -837,11 +896,11 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       case "$s_part" in sp) f="$sub/user_config.cfg" ;; mp|zm) f="$sub/user_config_mp.cfg" ;; *) return 0 ;; esac
       mkdir -p "$sub" "$marks" && { [ -f "$f" ] || : > "$f"; } || return 0
       local ww2_pairs=()
-      [ -n "$w" ] && [ -n "$h" ] && ww2_pairs+=("r_mode=${w}x$h")
-      [ -n "$hz" ] && ww2_pairs+=("r_refreshRate=$hz.00 Hz")
-      # Fullscreen every start: the multiplayer profile had r_fullscreen "0".
-      # WW2_SCREEN=0 keeps a window/monitor the player chose in the game's options.
+      # Fullscreen at desktop size/rate every start unless WW2_SCREEN/STEAM_SCREEN=0
+      # (keeps a window, resolution, or monitor the player chose in-game).
       if [ "${WW2_SCREEN:-${STEAM_SCREEN:-1}}" != 0 ]; then
+        [ -n "$w" ] && [ -n "$h" ] && ww2_pairs+=("r_mode=${w}x$h")
+        [ -n "$hz" ] && ww2_pairs+=("r_refreshRate=$hz.00 Hz")
         ww2_pairs+=(r_fullscreen=1 r_fullscreenWindow=0)
         [ -n "${SIL_MAIN_MONITOR:-}" ] && ww2_pairs+=("r_monitor=$SIL_MAIN_MONITOR")
       fi
@@ -858,13 +917,37 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       # Disable Logitech LED SDK polling under Wine every start.
       ww2_pairs+=(logitech_led=0)
       # Multiplayer/Zombies frame cap in profile (its own default is 85).
-      if [ "$s_part" != sp ] && [ -n "$hz" ]; then ww2_pairs+=("com_maxfps=$hz"); fi
+      if [ "$s_part" != sp ] && [ -n "$hz" ]; then
+        local ww2_cap=$hz
+        [[ ${maxfps:-} =~ ^[1-9][0-9]*$ ]] && ww2_cap=$maxfps
+        ww2_pairs+=("com_maxfps=$ww2_cap")
+      fi
       # Campaign shader preload off by default (WW2_PRELOAD=1 leaves it on).
       if [ "$s_part" = sp ]; then
         if [ "${WW2_PRELOAD:-0}" = 1 ]; then ww2_pairs+=(r_preloadShaders=1); else ww2_pairs+=(r_preloadShaders=0); fi
       fi
       steam_cfg_batch "$f" "${ww2_pairs[@]}"
       sed -i '' $'s/\r$//' "$f"
+      return 0 ;;
+    bo2)
+      # Black Ops II (Steam & Your Own Game Files): persist Plutonium/t6s frame
+      # pacing, intro, primary borderless (0,0), and Apple GPU 4x MSAA cap in
+      # existing players/config*.cfg files (never create a blank config before
+      # BO2 writes its default key bindings).
+      sub=$(steam_subdir "$dir" players)
+      case "$s_part" in mp) f="$sub/config_mp.cfg" ;; zm) f="$sub/config_zm.cfg" ;; *) f="$sub/config.cfg" ;; esac
+      [ -f "$f" ] && [ ! -L "$f" ] || return 0
+      local bo2_pairs=()
+      if [ "${maxfps:-0}" != 0 ]; then
+        [ "${BO2_FRAME_PACING:-1}" != 0 ] && bo2_pairs+=(com_maxfps=0)
+        [ "${BO2_VSYNC:-0}" != 1 ] && bo2_pairs+=(r_vsync=0)
+      fi
+      if [ "${SKIP_INTRO:-1}" != 0 ]; then bo2_pairs+=(com_introPlayed=1); else bo2_pairs+=(com_introPlayed=0); fi
+      steam_cfg_borderless_primary "$f" && bo2_pairs+=(vid_xpos=0 vid_ypos=0)
+      if [ "${MSAA_FIX:-1}" != 0 ] && grep -Eiq '^[[:space:]]*seta[[:space:]]+r_aaSamples[[:space:]]+"(8|16|32)"' "$f" 2>/dev/null; then
+        bo2_pairs+=(r_aaSamples=4)
+      fi
+      [ ${#bo2_pairs[@]} -gt 0 ] && steam_cfg_batch "$f" "${bo2_pairs[@]}"
       return 0 ;;
     *) return 0 ;;
   esac
@@ -905,27 +988,30 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
     # under mtld3d let present.maxFps pace at sub-ms precision cleanly)
     if [ -n "$hz" ]; then
       iw_pairs+=("r_displayRefresh=$hz Hz")
-      if [ "${maxfps:-0}" != 0 ] && { [ "${mtld3d_active:-0}" = 1 ] || [ "$s_api" = d3d9 ] || [ "$s_api" = d3d9x64 ]; }; then
+      if [ "${MAXFPS:-}" = 0 ]; then
+        iw_pairs+=(com_maxfps=0)
+      elif [ "${maxfps:-0}" != 0 ] && { [ "${mtld3d_active:-0}" = 1 ] || [ "$s_api" = d3d9 ] || [ "$s_api" = d3d9x64 ]; }; then
         iw_pairs+=(com_maxfps=0)
       else
-        iw_pairs+=("com_maxfps=$(steam_maxfps "$hz")")
+        iw_pairs+=("com_maxfps=$(steam_maxfps "${maxfps:-$hz}")")
       fi
     fi
-    # Modern Warfare 2 and 3 (and CoD4/WaW under mtld3d): no vsync, let the
+    # Modern Warfare 2 and 3 (and CoD4 under mtld3d): no vsync, let the
     # frame cap / mtld3d present.maxFps pace frames cleanly without FIFO stalls.
     case "$s_id" in
-      mw2|mw3) iw_pairs+=(r_vsync=0) ;;
-      cod4|waw) [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ] && iw_pairs+=(r_vsync=0) ;;
+      mw2) iw_pairs+=(r_vsync=0) ;;
+      mw3) [ "${IW5_VSYNC:-0}" != 1 ] && iw_pairs+=(r_vsync=0) ;;
+      cod4) [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ] && iw_pairs+=(r_vsync=0) ;;
     esac
-    if [ "$s_id" = waw ] && [ "${mtld3d_active:-0}" = 1 ]; then
-      iw_pairs+=(r_multiGpu=1)
+    if [ "$s_id" = waw ]; then
+      [ "${mtld3d_active:-0}" = 1 ] && iw_pairs+=(r_multiGpu=1)
       if [ "${WAW_WARM:-1}" != 0 ]; then iw_pairs+=(r_shaderWarming=1); else iw_pairs+=(r_shaderWarming=0); fi
     fi
-    # Standalone World at War ("Your Own Game Files"): match Plutonium T4's
+    # World at War (Steam & "Your Own Game Files"): match Plutonium T4's
     # verified Apple Silicon first-start quality defaults, mouse precision,
     # aspect ratio, VSync off when frame-capped, 4x MSAA cap, and Campaign
     # CPU/draw-call tuning (WAW_PERF_TUNE=0 leaves all graphics/audio options untouched).
-    if [ "${s_client:-}" = own ] && [ "$s_id" = waw ]; then
+    if [ "$s_id" = waw ]; then
       local waw_aa=4
       if [ "${SIL_RAM_GB:-16}" -le 8 ]; then waw_aa=0
       elif [ "${w:-0}" -ge 2000 ]; then waw_aa=2; fi
@@ -951,9 +1037,6 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       iw_pairs+=(m_filter=0 cl_mouseAccel=0)
       [ "${STEAM_SCREEN:-1}" != 0 ] && iw_pairs+=(r_aspectRatio=auto)
       [ "${maxfps:-0}" != 0 ] && [ "${WAW_VSYNC:-0}" != 1 ] && iw_pairs+=(r_vsync=0)
-      if grep -Eq '^seta r_aaSamples "(8|16|32)"' "$f" 2>/dev/null; then
-        iw_pairs+=(r_aaSamples=4)
-      fi
     fi
     # CoD4, MW2 and MW3: preload map shaders on the loading screen under mtld3d
     # (IW_PRELOAD=0 disables) so first-visit map entry avoids shader-compile hitches.
@@ -966,7 +1049,7 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
           iw_pairs+=(r_multiGpu=1 in_gpuSync=0 r_gpuSync=off)
           if [ "${IW_PRELOAD:-1}" != 0 ]; then iw_pairs+=(r_preloadShaders=1); else iw_pairs+=(r_preloadShaders=0); fi ;;
         mw2)
-          iw_pairs+=(r_multiGpu=1 in_gpuSync=0 r_gpuSync2=0)
+          iw_pairs+=(r_multiGpu=1 in_gpuSync=0 r_gpuSync=off r_gpuSync2=0)
           if [ "${IW_PRELOAD:-1}" != 0 ]; then iw_pairs+=(r_preloadShaders=1); else iw_pairs+=(r_preloadShaders=0); fi ;;
         mw3)
           if [ "${IW_PRELOAD:-1}" != 0 ]; then iw_pairs+=(r_preloadShaders=1); else iw_pairs+=(r_preloadShaders=0); fi ;;
@@ -986,7 +1069,8 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
           r_dof_enable=1 r_glow_allowed=1)
         : > "$marks/.defaults-$(basename "$f")"
       fi
-      iw_pairs+=(cl_mouseAccel=0 r_vsync=0)
+      iw_pairs+=(cl_mouseAccel=0)
+      [ "${maxfps:-0}" != 0 ] && [ "${BO1_VSYNC:-0}" != 1 ] && iw_pairs+=(r_vsync=0)
       if [ "${RAW_INPUT:-1}" = 1 ]; then iw_pairs+=(raw_input=1 m_filter=0); fi
       [ "${BO1_NO_SHADOWS:-1}" != 0 ] && iw_pairs+=(sm_enable=0)
       [ "${STREAM:-0}" = 1 ] || iw_pairs+=(r_stream=0)
@@ -996,6 +1080,18 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
         iw_pairs+=(r_shaderWarming=1)
       fi
     fi
+    # Borderless Fullscreen on primary monitor (r_monitor unset or 0): zero
+    # vid_xpos/vid_ypos so winemac.drv covers [screen frame] at (0,0) for
+    # Direct-to-Display scanout & Game Mode. Never touch genuine framed windows
+    # or secondary-monitor placements. Also cap unsupported 8x-32x MSAA to 4x
+    # (Apple Silicon max MSAA, matching Plutonium's common_cvars MSAA_FIX).
+    case "$s_id" in
+      cod4|mw2|mw3|waw|bo1)
+        steam_cfg_borderless_primary "$f" && iw_pairs+=(vid_xpos=0 vid_ypos=0)
+        if [ "${MSAA_FIX:-1}" != 0 ] && grep -Eiq '^[[:space:]]*seta[[:space:]]+r_aaSamples[[:space:]]+"(8|16|32)"' "$f" 2>/dev/null; then
+          iw_pairs+=(r_aaSamples=4)
+        fi ;;
+    esac
     iw_pairs+=(com_recommendedSet=1)
     steam_cfg_batch "$f" "${iw_pairs[@]}"
   done
@@ -1070,12 +1166,12 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
       [ "${c1p_cap:-125}" -lt 43 ] 2>/dev/null && c1p_cap=125
       [ "${c1p_cap:-125}" -gt 250 ] 2>/dev/null && c1p_cap=250
       q3_pairs+=("com_maxfps=$c1p_cap")
+    elif [ "${MAXFPS:-}" = 0 ]; then
+      q3_pairs+=(com_maxfps=0)
     elif { [ "${wmgl_active:-0}" = 1 ] || [ "${mtld3d_active:-0}" = 1 ]; } && [ "${maxfps:-0}" != 0 ]; then
       q3_pairs+=(com_maxfps=0)
-    elif [ "${wmgl_active:-0}" = 1 ] && [ "${MAXFPS:-}" = 0 ]; then
-      q3_pairs+=(com_maxfps=0)
     else
-      q3_pairs+=("com_maxfps=$hz")
+      q3_pairs+=("com_maxfps=${maxfps:-$hz}")
     fi
   fi
   # no vsync (frame cap paces cleanly) and raw mouse defaults
@@ -1085,71 +1181,43 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
   steam_cfg_batch "$f" "${q3_pairs[@]}"
 }
 
-# Active-mode config file(s) for the current Steam / Own / CoD4X launch,
-# matching steam_config (and iw3spmod's separate config in steam_mod_args).
-steam_active_cfgs() {   # <cfg_root> -> fills array steam_cfgs
-  local dir=$1 sub p fname
-  steam_cfgs=()
-  fname=config.cfg; [ "$s_part" = mp ] && fname=config_mp.cfg
-  case "$s_id" in
-    waw)
-      p=$(steam_waw_profile)
-      [ -n "$p" ] && [ -f "$p" ] && steam_cfgs=("$p") ;;
-    cod4)
-      sub=$(steam_subdir "$dir" players)
-      p=
-      [ -f "$sub/profiles/active.txt" ] && p=$(tr -d '\r\n' < "$sub/profiles/active.txt" 2>/dev/null || true)
-      if [ -n "$p" ]; then
-        [ -f "$sub/profiles/$p/$fname" ] && steam_cfgs+=("$sub/profiles/$p/$fname")
-        if [ "${m_mod:-none}" = iw3spmod ] && [ -f "$sub/profiles/$p/iw3sp_mod_config.cfg" ]; then
-          steam_cfgs+=("$sub/profiles/$p/iw3sp_mod_config.cfg")
-        fi
-      fi ;;
-    mw2|bo1)
-      sub=$(steam_subdir "$dir" players)
-      [ -f "$sub/$fname" ] && steam_cfgs=("$sub/$fname") ;;
-    mw3)
-      sub=$(steam_subdir "$dir" players2)
-      [ -f "$sub/$fname" ] && steam_cfgs=("$sub/$fname") ;;
-    cod2)
-      sub=$(steam_subdir "$dir" main)
-      sub=$(steam_subdir "$sub" players)
-      p=
-      [ -f "$sub/active.txt" ] && p=$(tr -d '\r\n' < "$sub/active.txt" 2>/dev/null || true)
-      [ -n "$p" ] && [ -f "$sub/$p/$fname" ] && steam_cfgs=("$sub/$p/$fname") ;;
-    cod1)
-      p=$(steam_cod1_profile "$dir")
-      [ -f "$p" ] && steam_cfgs=("$p") ;;
-    uo)
-      sub=$(steam_subdir "$dir" uo)
-      fname=uoconfig.cfg; [ "$s_part" = mp ] && fname=uoconfig_mp.cfg
-      [ -f "$sub/$fname" ] && steam_cfgs=("$sub/$fname") ;;
-  esac
-  return 0
-}
-
-# Replace `+set <key> <val>` in s_argv (case-insensitive) or append it when absent.
-steam_argv_set() {   # <key> <val>
-  local want val i n found=0 k
-  want=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
-  val=$2
-  n=${#s_argv[@]}
-  i=0
-  while [ "$i" -lt "$n" ]; do
-    if [ "${s_argv[$i]}" = "+set" ] && [ $((i + 2)) -lt "$n" ]; then
-      k=$(printf '%s' "${s_argv[$((i + 1))]}" | tr '[:upper:]' '[:lower:]')
-      if [ "$k" = "$want" ]; then
-        s_argv[$((i + 2))]=$val
-        found=1
-        i=$((i + 3))
-        continue
-      fi
-    fi
-    i=$((i + 1))
-  done
-  if [ "$found" = 0 ]; then
-    s_argv+=(+set "$1" "$val")
-  fi
+# True (0) when <cfg> is configured for Borderless Fullscreen on the primary
+# display (r_monitor unset or 0) — never true for genuine framed windowed mode
+# or secondary-monitor placement.
+steam_cfg_borderless_primary() {   # <cfg>
+  [ -f "${1:-}" ] || return 1
+  LC_ALL=C awk '
+    BEGIN { dm = ""; fs = ""; nb = ""; mon = "" }
+    {
+      line = $0; sub(/\r$/, "", line)
+      if (line !~ /^[[:space:]]*(set|seta)[[:space:]]+/) next
+      sub(/^[[:space:]]*(set|seta)[[:space:]]+/, "", line)
+      sp = index(line, " ")
+      tb = index(line, "\t")
+      if (tb > 0 && (sp == 0 || tb < sp)) sp = tb
+      if (sp == 0) next
+      k = tolower(substr(line, 1, sp - 1))
+      v = substr(line, sp + 1)
+      sub(/^[[:space:]]+/, "", v)
+      if (substr(v, 1, 1) == "\"") {
+        v = substr(v, 2); q = index(v, "\"")
+        if (q > 0) v = substr(v, 1, q - 1)
+      } else {
+        sub(/[[:space:]]*(\/\/.*)?$/, "", v)
+      }
+      if (k == "r_displaymode") dm = tolower(v)
+      else if (k == "r_fullscreen") fs = v
+      else if (k == "r_noborder") nb = v
+      else if (k == "r_monitor") mon = v
+    }
+    END {
+      if (mon != "" && mon != "0") exit 1
+      if (dm == "windowed (no border)") exit 0
+      if (dm == "windowed") exit 1
+      if (nb == "1" || fs == "2") exit 0
+      exit 1
+    }
+  ' "$1" 2>/dev/null
 }
 
 # The game's frame cap: the refresh rate, or none for Black Ops and World at

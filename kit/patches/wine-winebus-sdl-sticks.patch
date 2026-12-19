@@ -94,12 +94,15 @@
              break;
          }
          default:
-@@ -1149,6 +1194,8 @@
+@@ -1149,6 +1194,11 @@
      pSDL_JoystickGetVendor = dlsym(sdl_handle, "SDL_JoystickGetVendor");
      pSDL_JoystickGetType = dlsym(sdl_handle, "SDL_JoystickGetType");
      pSDL_JoystickGetSerial = dlsym(sdl_handle, "SDL_JoystickGetSerial");
 +
-+    batch_sdl_sticks = pSDL_GetTicks && getenv("SIL_BATCH_SDL_STICKS");
++    {
++        const char *v = getenv("SIL_BATCH_SDL_STICKS");
++        batch_sdl_sticks = pSDL_GetTicks && v && v[0] && strcmp(v, "0") != 0;
++    }
  
  #ifdef __APPLE__
      /* CW HACK 19629: Enable rumble over BT for PS4/PS5 controllers. */

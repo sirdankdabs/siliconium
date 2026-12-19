@@ -19,14 +19,11 @@ set -uo pipefail
 kit=$(cd -- "$(dirname -- "$0")" && pwd)
 home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
 [ -f "$kit/tools/migrate.sh" ] && . "$kit/tools/migrate.sh"
-if [ -f "$home/settings.conf" ]; then
-  while IFS='=' read -r k v; do
-    case "$k" in ''|\#*) continue ;; esac
-    k=${k//[[:space:]]/}
-    v=${v%$'\r'}
-    case "$k" in *_DIR) ;; *) v=${v%%#*}; v=${v%"${v##*[![:space:]]}"} ;; esac
-    [[ "$k" =~ ^[A-Z_][A-Z0-9_]*$ ]] && [ -z "${!k+x}" ] && export "$k=$v"
-  done < "$home/settings.conf"
+[ -f "$kit/tools/dx12-common.sh" ] && . "$kit/tools/dx12-common.sh"
+[ -f "$kit/tools/dx12-display.sh" ] && . "$kit/tools/dx12-display.sh"
+[ -f "$kit/tools/crossarch-engine.sh" ] && . "$kit/tools/crossarch-engine.sh"
+if declare -F sil_dx12_load_settings >/dev/null 2>&1; then
+  sil_dx12_load_settings "$home/settings.conf"
 fi
 [ -f "$kit/tools/dl-progress.sh" ] && . "$kit/tools/dl-progress.sh"
 
@@ -44,17 +41,15 @@ bo6_ca_overlay="$kit/payload/bo7/crossarch-overlay.tar.xz"
 . "$kit/tools/bo6-profile.sh"
 
 bo6_find_file_ci() {   # <dir> <filename> -> prints matching path
+  if declare -F sil_dx12_find_file_ci >/dev/null 2>&1; then
+    sil_dx12_find_file_ci "$1" "$2"
+    return $?
+  fi
   local d=$1 want=$2 found=""
   [ -d "$d" ] || return 1
-  if [ -f "$d/$want" ]; then
-    printf '%s\n' "$d/$want"
-    return 0
-  fi
+  [ -f "$d/$want" ] && { printf '%s\n' "$d/$want"; return 0; }
   found=$(/usr/bin/find "$d" -mindepth 1 -maxdepth 1 -type f -iname "$want" -print -quit 2>/dev/null || true)
-  if [ -n "$found" ]; then
-    printf '%s\n' "$found"
-    return 0
-  fi
+  [ -n "$found" ] && { printf '%s\n' "$found"; return 0; }
   return 1
 }
 
@@ -628,22 +623,14 @@ bo6_stop() {
   # Triple-redundant display & Game Mode restore BEFORE Randgrid/wineserver teardown.
   gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
   dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
-  if [ "$default_home" = 1 ] ||
-     [ -n "${SIL_DISPLAYMODE_BIN:-}" ] || [ -f "$home/logs/displaymode.log" ]; then
+  if declare -F sil_dx12_display_restore >/dev/null 2>&1; then
+    if sil_dx12_display_should_restore_on_stop "$home"; then
+      sil_dx12_display_restore "$dm_bin" "$gpctl" "$home" "$kit" "" 1 1
+    fi
+  elif [ "$default_home" = 1 ] || [ -n "${SIL_DISPLAYMODE_BIN:-}" ] || [ -f "$home/logs/displaymode.log" ]; then
     [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
     if [ -x "$dm_bin" ]; then
-      if [ "$default_home" = 1 ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
-        pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-        for _i in $(seq 1 25); do
-          pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
-          sleep 0.15
-        done
-      fi
-      if [ -d "$home/logs" ] && [ ! -L "$home/logs" ] && [ ! -L "$home/logs/displaymode.log" ]; then
-        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
-      else
-        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >/dev/null 2>&1 || true
-      fi
+      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >/dev/null 2>&1 || true
       env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
     fi
   fi
@@ -710,20 +697,20 @@ bo6_launch() {
     if [ -n "${wine_pid:-}" ] && kill -0 "$wine_pid" 2>/dev/null; then
       kill -TERM "$wine_pid" 2>/dev/null || true
     fi
-    [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
 
     # Triple-redundant HiDPI + gamma restore BEFORE Randgrid/wineserver teardown.
-    if [ -n "${dm_pid:-}" ] && kill -0 "$dm_pid" 2>/dev/null; then
-      kill -TERM "$dm_pid" 2>/dev/null || true
-      wait "$dm_pid" 2>/dev/null || true
-    fi
-    if [ "$dm_switched" = 1 ] && [ -x "$dm_bin" ]; then
-      if [ -d "$home/logs" ] && [ ! -L "$home/logs" ] && [ ! -L "$home/logs/displaymode.log" ]; then
-        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
-      else
-        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >/dev/null 2>&1 || true
+    if declare -F sil_dx12_display_restore >/dev/null 2>&1; then
+      sil_dx12_display_restore "$dm_bin" "$gpctl" "$home" "$kit" "${dm_pid:-}" "$dm_switched" 0
+    else
+      [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
+      if [ -n "${dm_pid:-}" ] && kill -0 "$dm_pid" 2>/dev/null; then
+        kill -TERM "$dm_pid" 2>/dev/null || true
+        wait "$dm_pid" 2>/dev/null || true
       fi
-      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
+      if [ "$dm_switched" = 1 ] && [ -x "$dm_bin" ]; then
+        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >/dev/null 2>&1 || true
+        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
+      fi
     fi
 
     bo6_reap_crash_handlers
@@ -786,12 +773,8 @@ bo6_launch() {
   ln -sfn "$bo6_dir" "$bo6_link"
 
   # 3. Clean up any orphaned displaymode hold before querying current desktop size
-  if [ "$home" = "$HOME/Library/Application Support/Siliconium" ] &&
-     [ -x "$dm_bin" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
-    if pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null; then
-      sleep 0.2
-      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
-    fi
+  if declare -F sil_dx12_display_clear_stale >/dev/null 2>&1; then
+    sil_dx12_display_clear_stale "$dm_bin" "$home" "$kit" if_killed
   fi
 
   # 4. Hardware-decoupled Apple Silicon profile, 1x display planning, D3DMetal 4 env,
@@ -814,32 +797,19 @@ bo6_launch() {
 
   # 5. Switch display to validated 1x unscaled target BEFORE wineserver/game init
   if [ "$target_res" != "none" ] && [ -x "$dm_bin" ]; then
-    local _dm_i _dm_ready=0
-    dm_switched=1
-    env -u DYLD_INSERT_LIBRARIES SIL_KEEP_UNSCALED=0 "$dm_bin" "$cfg_w" "$cfg_h" $$ >> "$home/logs/displaymode.log" 2>&1 &
-    dm_pid=$!
-    for ((_dm_i=0; _dm_i<30; _dm_i++)); do
-      kill -0 "$dm_pid" 2>/dev/null || break
-      if env -u DYLD_INSERT_LIBRARIES "$dm_bin" info 2>/dev/null |
-         awk -v w="$cfg_w" -v h="$cfg_h" '
-           $0 == "desktop_width=" w  { width = 1 }
-           $0 == "desktop_height=" h { height = 1 }
-           $0 == "desktop_kind=1x"   { unscaled = 1 }
-           END { exit !(width && height && unscaled) }
-         ' && kill -0 "$dm_pid" 2>/dev/null; then
-        _dm_ready=1
-        break
-      fi
-      sleep 0.1
-    done
-    if [ "$_dm_ready" = 0 ]; then
-      printf 'Black Ops 6 could not confirm %sx%s at 1x. Continuing with the current display mode.\n' \
-        "$cfg_w" "$cfg_h" >> "$home/logs/displaymode.log" 2>/dev/null || true
+    if declare -F sil_dx12_display_hold >/dev/null 2>&1; then
+      sil_dx12_display_hold "$dm_bin" "$cfg_w" "$cfg_h" "$home/logs/displaymode.log" "Black Ops 6" "$$" wh
+    else
+      dm_switched=1
+      env -u DYLD_INSERT_LIBRARIES SIL_KEEP_UNSCALED=0 "$dm_bin" "$cfg_w" "$cfg_h" $$ >> "$home/logs/displaymode.log" 2>&1 &
+      dm_pid=$!
     fi
   fi
 
-  # 6. Start persistent ARM64 wineserver (with libmw4-msync-vmmap.dylib strictly on
-  #    wineserver only) and Ricochet Randgrid.sys kernel driver (winedevice-ec.exe).
+  # 6. Stop any lingering wineserver from an earlier session so winedevice/winebus
+  #    re-reads fresh controller env, then start persistent ARM64 wineserver
+  #    (with libmw4-msync-vmmap.dylib strictly on wineserver only) and Ricochet Randgrid.sys.
+  bo6_stop_wineserver "$WINESERVER"
   bo6_start_wineserver "$WINESERVER"
   local rg_path=""
   rg_path=$(bo6_find_file_ci "$bo6_dir" "Randgrid.sys" 2>/dev/null || true)
@@ -868,12 +838,18 @@ bo6_launch() {
 
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${BO6_HUD:-0}}"
   local eff_maxfps="${STEAM_BO6_MAXFPS:-${BO6_MAX_FPS:-${MAXFPS:-}}}"
-  if [[ "$eff_maxfps" =~ ^[1-9][0-9]*$ ]]; then
+  if declare -F sil_dx12_apply_maxfps >/dev/null 2>&1; then
+    sil_dx12_apply_maxfps "$eff_maxfps"
+  elif [[ "$eff_maxfps" =~ ^[1-9][0-9]*$ ]]; then
     export D3DM_MAX_FPS="$eff_maxfps"
   else
     unset D3DM_MAX_FPS
   fi
-  [ -x "$gpctl" ] && "$gpctl" game-mode set on >/dev/null 2>&1 || true
+  if declare -F sil_dx12_gamemode >/dev/null 2>&1; then
+    sil_dx12_gamemode on "$gpctl"
+  else
+    [ -x "$gpctl" ] && "$gpctl" game-mode set on >/dev/null 2>&1 || true
+  fi
 
   # Collect launch args dynamically (defaults to hdeyguxs3zaumvlgvybm2vyc)
   local launch_args=() arg_line
@@ -900,10 +876,11 @@ bo6_launch() {
 
   local session_log="$bo6_logs/$(date +%Y%m%dT%H%M%S)-crossarch-$$.log"
   local bo6_log="$home/logs/bo6.log"
-  local gptk4_ver mtl_ver=3
+  local gptk4_ver ctrl_summary mtl_ver=3
   gptk4_ver=$(bo6_gptk4_version)
+  ctrl_summary=$(sil_ca_controller_log_summary "$bo6_ca_engine")
   [ "$D3DM_MTL4" = "1" ] && mtl_ver=4
-  printf '%s\n' "--- $(date) Call of Duty: Black Ops 6 Campaign [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$bo6_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p w=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} shim=${use_ca_nop} abi=${ca_abi:-standard} single_step=${BO6_CA_SINGLE_STEP:-1} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]}" >> "$bo6_log"
+  printf '%s\n' "--- $(date) Call of Duty: Black Ops 6 Campaign [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$bo6_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p w=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} shim=${use_ca_nop} abi=${ca_abi:-standard} single_step=${BO6_CA_SINGLE_STEP:-1} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]}" >> "$bo6_log"
   printf 'session log: %s\n' "$session_log" >> "$bo6_log"
   bo6_warn_gptk4_compat "$gptk4_ver" "$ca_abi" "$bo6_log" "" "$use_ca_nop" || true
 

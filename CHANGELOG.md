@@ -1,5 +1,43 @@
 # Changelog
 
+## 1.6.1
+
+### Performance, Borderless Fullscreen, and HiDPI
+
+- Borderless Fullscreen now runs with direct display output and macOS Game Mode across classic and DX11 titles, matching Fullscreen FPS (including notched MacBooks).
+- Fixed a HiDPI bug where macOS quietly expanded game surfaces to 5K on scaled monitors across D3D9, DX11, and OpenGL games.
+- Improved D3D9 (`mtld3d`) smoothness with a 0.5 ms VBlank guard, better pacing above 90 Hz, and background shader pre-warming while maps load (keeping fast map entry).
+- Stopped `x87sidecar` from attaching to 64-bit games like IW4X, enabled IW4X's persistent `mtld3d` shader cache, and turned off `r_gpuSync` on IW4X and 32-bit MW2.
+
+### Cmd+Tab and windows
+
+- Fixed 5 to 10 second freezes when returning from Cmd+Tab across `mtld3d`, DXMT, WineMetalGL, the focus helper, and multi-monitor setups.
+- Direct display mode now recovers cleanly after hiding and unhiding a game on both Rosetta and CrossArch.
+- Windowed games and sessions with Hide on Cmd+Tab turned off (for OBS or Discord capture) now stay visible behind other apps.
+
+### Controllers (PS4, PS5, Switch)
+
+- Fixed DualShock 4 Bluetooth and wired USB controller detection on Macs without Xcode Command Line Tools across MW4, BO6, BO7, MW2019, IW8-Mod, and Cold War.
+- Siliconium now alerts you before launch if macOS turned off Input Monitoring after an app update and walks you through re-enabling it.
+- Turned off PS4 Bluetooth rumble by default to prevent disconnects and improve third-party controller support, and fixed `DisableHidraw` in IW8-Mod.
+
+### Game fixes and cross-version parity
+
+- **Black Ops II:** Fixed double frame pacing across Plutonium (including `plutonium:online` and mod folders), Steam MP/ZM, and Steam Campaign, fixed a Steam Campaign launch crash, and added MP/ZM hardware profile seeding.
+- **MWR & MW2 Remastered:** Added a "Preload shaders during loading" toggle in Settings without overwriting your in-game choices, preserved custom resolutions, and matched Steam, Battle.net, Own Files, and Horizon MW patches.
+- **Infinite Warfare & IW7-Mod:** Fixed global Async Shaders and Frame Pacing inheritance on Steam, isolated IW7-Mod settings from Steam IW, fixed the disappearing cursor and stuck HUD in CB Launcher, and improved missing-file error messages.
+- **All 64-bit DX11 games (WWII, Ghosts, BO3, BO4, AW, IW, MWR, MW2R):** Unified all 9 DXMT patches across every title and protected rollbacks from crashes or stale shader caches.
+- **Call of Duty (2003) & United Offensive:** Added direct display output, 1x HiDPI scaling, and Cmd+Tab protection to WineMetalGL, plus right-stick look in United Offensive Multiplayer.
+- **World at War:** Enabled Apple Silicon CPU tuning and Smart HiDPI on the Steam version too, and fixed T4M-Enhanced under `mtld3d`.
+- **BO3, Mod Tools, Ghosts, and Steam classics:** Fixed Steam BO3's display toggle and shared shader cache, updated BO3 Mod Tools settings and engine sync, stopped Ghosts from overriding windowed mode, fixed `MAXFPS=0` uncapped FPS, and fixed a Steam installer check that could delete `SteamSetup.exe`.
+
+### DX12, app UI, and stability
+
+- Hid the macOS mic indicator in single-player MW4 and MW2019 to keep direct display output active (multiplayer voice chat stays on in BO7 and IW8-Mod).
+- Enforced 12 GB and 16 GB VRAM limits on existing MW4 and BO6 profiles, fixed HiDPI and Game Mode restore on exit in BO7, MW2019, and IW8-Mod, improved CrossArch startup retries, and separated MW2019 and IW8-Mod Reflex toggles.
+- Fixed the BO7 Frame Generation picker (Automatic, On 2x, Off), MW4 status and Stop button on CrossArch-only setups, BO7 in Dock Quick Play, Cold War crash monitoring, multi-monitor display restore, Rosetta audio/Reflex/VRAM fixes, and strict signing on all 94 bundled binaries.
+- Fixed BO2 Campaign uninstall so it never touches shared Wine server files, and kept imported GPTK 4 and game folders safe during resets.
+
 ## 1.6.0 - Black Ops 6, Black Ops: Cold War, Discord Activity, Reflex pacing and controller fixes
 
 ### Black Ops 6 (Campaign)

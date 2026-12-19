@@ -49,8 +49,14 @@ export WINESERVER="$home/campaign/wineserver"
 wine="$engine/lib/wine/x86_64-unix/wine"
 . "$kit/tools/battlenet-games.sh"
 # Battle.net runs from its own clone of the engine (bnet_use_engine, see
-# tools/battlenet-games.sh), for every command that may start it
-case "${1:-}" in setup|open|download|start|launch) bnet_use_engine ;; esac
+# tools/battlenet-games.sh), for every command that may start it. Sync DXMT
+# winemetal.so into $engine first so Open Battle.net also gets updated payloads.
+case "${1:-}" in
+  setup|open|download|start|launch)
+    [ -f "$kit/tools/sync-dxmt.sh" ] && . "$kit/tools/sync-dxmt.sh" && install_own_winemetal || true
+    bnet_use_engine
+    ;;
+esac
 downloads="$home/downloads"
 step() { printf '==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -176,7 +182,15 @@ launch)
   code=$(bnet_field "${2:-}" 3); [ -n "$code" ] || die "unknown game: ${2:-}"
   bnet_cmd --exec="launch $code"
   ;;
-stop) "$WINESERVER" -k 2> /dev/null; "$WINESERVER" -w 2> /dev/null; true ;;
+stop)
+  "$WINESERVER" -k 2> /dev/null
+  "$WINESERVER" -w 2> /dev/null
+  for _pid in $(pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe' 2>/dev/null || true); do
+    _cwd=$(lsof -a -p "$_pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+    case "$_cwd/" in "$WINEPREFIX/"*) kill -KILL "$_pid" 2>/dev/null || true ;; esac
+  done
+  true
+  ;;
 *)
   die "usage: battlenet.sh status | library | drives | map-drive <dir> | setup | open | download <id> | start | wait | gamedir <id> | state <id> | launch <id> | stop"
   ;;

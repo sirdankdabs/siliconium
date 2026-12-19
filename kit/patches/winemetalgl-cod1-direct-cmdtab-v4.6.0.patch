@@ -1,0 +1,675 @@
+diff --git a/scripts/build-wine-module.sh b/scripts/build-wine-module.sh
+index d5ea39d..b102554 100755
+--- a/scripts/build-wine-module.sh
++++ b/scripts/build-wine-module.sh
+@@ -73,7 +73,8 @@ done
+ "$UNIX_CC" -arch x86_64 -mmacosx-version-min=15.0 -O2 -fPIC -fobjc-arc -Wall -c "$ROOT/src/wine/unix/unix_window.m" \
+     -o "$OBJ/unix/unix_window.o"
+ # shellcheck disable=SC2086
+-"$UNIX_CC" -arch x86_64 -mmacosx-version-min=15.0 -shared -o "$OUT/x86_64-unix/winemetalgl.so" $uobjs "$OBJ/unix/unix_window.o" \
++"$UNIX_CC" -arch x86_64 -mmacosx-version-min=15.0 -shared -Wl,-install_name,@rpath/winemetalgl.so \
++    -o "$OUT/x86_64-unix/winemetalgl.so" $uobjs "$OBJ/unix/unix_window.o" \
+     -framework AppKit -framework Metal -framework QuartzCore -Wl,-undefined,dynamic_lookup
+ echo "Built: $OUT/{x86_64,i386}-windows/{winemetalgl,opengl32}.dll, $OUT/x86_64-unix/winemetalgl.so"
+ 
+diff --git a/src/wine/unix/unix_wgl.c b/src/wine/unix/unix_wgl.c
+index ec52b41..d8fbcf3 100644
+--- a/src/wine/unix/unix_wgl.c
++++ b/src/wine/unix/unix_wgl.c
+@@ -682,6 +682,7 @@ NTSTATUS wmgl_unix_swap_buffers( void *args )
+     struct wmgl_swap_buffers_params *params = args;
+     struct window *window;
+     void *surface;
++    void *host;
+ 
+     params->ret = FALSE;
+     pthread_mutex_lock( &wgl_lock );
+@@ -700,7 +701,22 @@ NTSTATUS wmgl_unix_swap_buffers( void *args )
+     window_surface( &params->window );  /* follows the window */
+     window_resize( &params->window );
+     surface = window->surface;  /* until the window is destroyed (wmgl_unix_forget_window) */
++    host = window->host;
++    if (host) wmgl_window_retain( host );
+     pthread_mutex_unlock( &wgl_lock );
++    if (host)
++    {
++        int skip = wmgl_window_should_skip_present( host ) && wmgl_window_wait_while_skipped( host );
++        wmgl_window_release( host );
++        if (skip)
++        {
++            /* Flush encoded GL commands without touching CAMetalLayer.nextDrawable
++             * while hidden or occluded (matches mtld3d / DXMT Cmd+Tab guard). */
++            if (current_context && core.p_glFlush) core.p_glFlush();
++            params->ret = TRUE;
++            return STATUS_SUCCESS;
++        }
++    }
+     /* A frame the core could not present (no drawable) is dropped, as a
+      * compositor would; SwapBuffers itself succeeds. Presenting may wait for
+      * a drawable: not under the lock. */
+diff --git a/src/wine/unix/unix_window.m b/src/wine/unix/unix_window.m
+index c55dc68..800c52d 100644
+--- a/src/wine/unix/unix_window.m
++++ b/src/wine/unix/unix_window.m
+@@ -16,11 +16,130 @@
+ #import <Metal/Metal.h>
+ #import <QuartzCore/QuartzCore.h>
+ #include <dlfcn.h>
++#include <errno.h>
+ #include <objc/message.h>
+ #include <objc/runtime.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
+ 
+ #include "wmgl_window.h"
+ 
++/* Siliconium: AppKit active/hidden/occlusion Cmd+Tab guard state (lock-free).
++ * Optimistically active=1, hidden=0 until AppKit observers seed or deliver a
++ * notification so startup frames are never suppressed. */
++static int g_app_state_observed;
++static int g_app_active = 1;
++static int g_app_hidden;
++static uint64_t g_activation_gen;
++
++int wmgl_occlusion_guard_enabled( void )
++{
++    static dispatch_once_t once;
++    static int enabled = 1;
++    dispatch_once( &once, ^{
++        const char *v = getenv( "SIL_WMGL_OCCLUSION_GUARD" );
++        enabled = (!v || strcmp( v, "0" ) != 0) ? 1 : 0;
++    } );
++    return enabled;
++}
++
++static int sil_borderless_direct_enabled( void )
++{
++    static dispatch_once_t once;
++    static int enabled = 1;
++    dispatch_once( &once, ^{
++        const char *v = getenv( "SIL_BORDERLESS_DIRECT" );
++        enabled = (!v || strcmp( v, "0" ) != 0) ? 1 : 0;
++    } );
++    return enabled;
++}
++
++/* Combine raw NSWindowOcclusionState with NSApp active/hidden state (matching
++ * mtld3d and DXMT):
++ *   - kill switch off -> never skip;
++ *   - hidden (WillHide/DidHide) -> skip immediately (hide-before-active);
++ *   - active & unhidden -> never skip (stale OcclusionState(0) cannot freeze);
++ *   - inactive & unhidden (windowed / HIDE_ON_CMDTAB=0) -> follow raw_occluded. */
++static inline int resolve_occluded( int guard_enabled, int raw_occluded, int active, int hidden )
++{
++    if (!guard_enabled) return 0;
++    if (hidden) return 1;
++    if (active) return 0;
++    return raw_occluded ? 1 : 0;
++}
++
++static void sync_app_state_on_main( void )
++{
++    if (!NSApp) return;
++    __atomic_store_n( &g_app_active, [NSApp isActive] ? 1 : 0, __ATOMIC_RELEASE );
++    __atomic_store_n( &g_app_hidden, [NSApp isHidden] ? 1 : 0, __ATOMIC_RELEASE );
++    __atomic_store_n( &g_app_state_observed, 1, __ATOMIC_RELEASE );
++}
++
++static void install_app_observers_once( void )
++{
++    static dispatch_once_t once;
++    dispatch_once( &once, ^{
++        sync_app_state_on_main();
++        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
++        [nc addObserverForName:NSApplicationWillBecomeActiveNotification object:nil queue:nil
++                    usingBlock:^(NSNotification *note) {
++                        (void)note;
++                        __atomic_store_n( &g_app_hidden, 0, __ATOMIC_RELEASE );
++                        __atomic_store_n( &g_app_state_observed, 1, __ATOMIC_RELEASE );
++                    }];
++        [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil
++                    usingBlock:^(NSNotification *note) {
++                        (void)note;
++                        __atomic_store_n( &g_app_hidden, 0, __ATOMIC_RELEASE );
++                        __atomic_store_n( &g_app_active, 1, __ATOMIC_RELEASE );
++                        __atomic_store_n( &g_app_state_observed, 1, __ATOMIC_RELEASE );
++                        __atomic_add_fetch( &g_activation_gen, 1, __ATOMIC_ACQ_REL );
++                    }];
++        [nc addObserverForName:NSApplicationWillResignActiveNotification object:nil queue:nil
++                    usingBlock:^(NSNotification *note) {
++                        (void)note;
++                        __atomic_store_n( &g_app_active, 0, __ATOMIC_RELEASE );
++                        __atomic_store_n( &g_app_state_observed, 1, __ATOMIC_RELEASE );
++                    }];
++        [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil
++                    usingBlock:^(NSNotification *note) {
++                        (void)note;
++                        __atomic_store_n( &g_app_active, 0, __ATOMIC_RELEASE );
++                        __atomic_store_n( &g_app_state_observed, 1, __ATOMIC_RELEASE );
++                    }];
++        [nc addObserverForName:NSApplicationWillHideNotification object:nil queue:nil
++                    usingBlock:^(NSNotification *note) {
++                        (void)note;
++                        __atomic_store_n( &g_app_hidden, 1, __ATOMIC_RELEASE );
++                        __atomic_store_n( &g_app_active, 0, __ATOMIC_RELEASE );
++                        __atomic_store_n( &g_app_state_observed, 1, __ATOMIC_RELEASE );
++                    }];
++        [nc addObserverForName:NSApplicationDidHideNotification object:nil queue:nil
++                    usingBlock:^(NSNotification *note) {
++                        (void)note;
++                        __atomic_store_n( &g_app_hidden, 1, __ATOMIC_RELEASE );
++                        __atomic_store_n( &g_app_active, 0, __ATOMIC_RELEASE );
++                        __atomic_store_n( &g_app_state_observed, 1, __ATOMIC_RELEASE );
++                    }];
++        [nc addObserverForName:NSApplicationDidUnhideNotification object:nil queue:nil
++                    usingBlock:^(NSNotification *note) {
++                        (void)note;
++                        __atomic_store_n( &g_app_hidden, 0, __ATOMIC_RELEASE );
++                        int active = NSApp ? ([NSApp isActive] ? 1 : 0)
++                                           : __atomic_load_n( &g_app_active, __ATOMIC_ACQUIRE );
++                        if (NSApp)
++                            __atomic_store_n( &g_app_active, active, __ATOMIC_RELEASE );
++                        __atomic_store_n( &g_app_state_observed, 1, __ATOMIC_RELEASE );
++                        /* Do not clear window occlusion on premature DidUnhide while !active
++                         * (window may still be ordered behind the frontmost app before SETFRONT). */
++                        if (active)
++                            __atomic_add_fetch( &g_activation_gen, 1, __ATOMIC_ACQ_REL );
++                    }];
++    } );
++}
++
+ typedef struct macdrv_opaque_metal_device *macdrv_metal_device;
+ typedef struct macdrv_opaque_metal_view *macdrv_metal_view;
+ typedef struct macdrv_opaque_metal_layer *macdrv_metal_layer;
+@@ -52,15 +171,75 @@
+     void (*on_main_thread)( dispatch_block_t b );
+ };
+ 
+-/* Our view: mouse events go to Wine's views under it. */
+-@interface WineMetalGLView : NSView
++/* Siliconium: CAMetalLayer subclass that short-circuits nextDrawable when the
++ * window is occluded or the application is hidden, so neither the render
++ * thread nor the core's mailbox presenter stalls for 1 s on Cmd+Tab. */
++@interface WineMetalGLLayer : CAMetalLayer
++{
++@public
++    int wmgl_window_occluded;       /* atomic */
++    uint64_t wmgl_activation_gen;   /* atomic */
++}
++@end
++
++@implementation WineMetalGLLayer
++- (id<CAMetalDrawable>)nextDrawable
++{
++    if (wmgl_occlusion_guard_enabled() &&
++        __atomic_load_n( &g_app_state_observed, __ATOMIC_ACQUIRE ))
++    {
++        int hidden = __atomic_load_n( &g_app_hidden, __ATOMIC_ACQUIRE );
++        int active = __atomic_load_n( &g_app_active, __ATOMIC_ACQUIRE );
++        uint64_t gen = __atomic_load_n( &g_activation_gen, __ATOMIC_ACQUIRE );
++        if (active && !hidden && __atomic_load_n( &wmgl_activation_gen, __ATOMIC_RELAXED ) != gen)
++        {
++            __atomic_store_n( &wmgl_activation_gen, gen, __ATOMIC_RELAXED );
++            __atomic_store_n( &wmgl_window_occluded, 0, __ATOMIC_RELEASE );
++        }
++        int raw_occ = __atomic_load_n( &wmgl_window_occluded, __ATOMIC_ACQUIRE );
++        if (resolve_occluded( 1, raw_occ, active, hidden ))
++            return nil;
++    }
++    return [super nextDrawable];
++}
++@end
++
++/* Our view: mouse events go to Wine's views under it; respects RetinaMode
++ * contentsScale so AppKit never auto-promotes a 1.0x layer to 2.0x. */
++@interface WineMetalGLView : NSView <NSViewLayerContentScaleDelegate>
++{
++@public
++    int want_retina; /* -1 unset, 0 non-retina (1.0x), 1 retina */
++}
+ @end
+ 
+ @implementation WineMetalGLView
++- (instancetype)initWithFrame:(NSRect)frameRect
++{
++    self = [super initWithFrame:frameRect];
++    if (self) want_retina = -1;
++    return self;
++}
++
+ - (NSView *)hitTest:(NSPoint)point
+ {
++    (void)point;
+     return nil;
+ }
++
++- (BOOL)isOpaque
++{
++    return [self.layer isKindOfClass:[CAMetalLayer class]] ? self.layer.opaque : NO;
++}
++
++- (BOOL)layer:(CALayer *)layer shouldInheritContentsScale:(CGFloat)newScale fromWindow:(NSWindow *)window
++{
++    (void)newScale;
++    if (want_retina == 0) return NO;
++    if (want_retina == 1) return YES;
++    if (!window || layer.contentsScale != window.backingScaleFactor) return NO;
++    return YES;
++}
+ @end
+ 
+ @interface WineMetalGLHost : NSObject
+@@ -72,18 +251,144 @@ @interface WineMetalGLHost : NSObject
+     struct wmgl_placement placement;
+     int placed;                     /* in a Cocoa window that is open (atomic) */
+     id closing;                     /* the observer of that window closing */
++    id occlusion_obs;               /* observer of NSWindowDidChangeOcclusionStateNotification */
++    NSWindow *__weak observed_window;
++    int window_occluded;            /* raw NSWindowOcclusionState !Visible (atomic) */
++    uint64_t last_activation_gen;   /* last observed g_activation_gen (atomic) */
+     /* Main thread only: */
+     struct wmgl_placement latest;   /* the newest placement */
+     struct wmgl_hole holes[WMGL_WINDOW_MAX_HOLES];  /* the holes in the mask */
+     uint32_t hole_count;
+     int hole_wait;                  /* new holes: 1 waiting, 2 due */
+-    int gone;                       /* wmgl_window_destroy took the view off */
++    int gone;                       /* wmgl_window_destroy took the view off (atomic) */
+ }
+ @end
+ 
+ @implementation WineMetalGLHost
+ @end
+ 
++static void set_host_occluded( WineMetalGLHost *host, int raw_occ )
++{
++    int v = raw_occ ? 1 : 0;
++    __atomic_store_n( &host->window_occluded, v, __ATOMIC_RELEASE );
++    if ([host->layer isKindOfClass:[WineMetalGLLayer class]])
++        __atomic_store_n( &((WineMetalGLLayer *)host->layer)->wmgl_window_occluded, v, __ATOMIC_RELEASE );
++}
++
++static void detach_window_observers( WineMetalGLHost *host )
++{
++    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
++    if (host->closing)
++    {
++        [nc removeObserver:host->closing];
++        host->closing = nil;
++    }
++    if (host->occlusion_obs)
++    {
++        [nc removeObserver:host->occlusion_obs];
++        host->occlusion_obs = nil;
++    }
++    host->observed_window = nil;
++    set_host_occluded( host, 0 );
++}
++
++static void attach_window_observers( WineMetalGLHost *host, NSWindow *window )
++{
++    install_app_observers_once();
++    if (!window)
++    {
++        detach_window_observers( host );
++        return;
++    }
++    sync_app_state_on_main();
++    int raw_occ = (window.occlusionState & NSWindowOcclusionStateVisible) ? 0 : 1;
++    set_host_occluded( host, raw_occ );
++
++    if (host->observed_window == window && host->closing && host->occlusion_obs)
++        return;
++
++    detach_window_observers( host );
++    host->observed_window = window;
++    set_host_occluded( host, raw_occ );
++
++    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
++    __weak WineMetalGLHost *weak_host = host;
++    host->closing = [nc addObserverForName:NSWindowWillCloseNotification object:window queue:nil
++                                usingBlock:^(NSNotification *note) {
++                                    (void)note;
++                                    WineMetalGLHost *h = weak_host;
++                                    if (!h) return;
++                                    __atomic_store_n( &h->placed, 0, __ATOMIC_RELEASE );
++                                    set_host_occluded( h, 0 );
++                                }];
++    host->occlusion_obs = [nc addObserverForName:NSWindowDidChangeOcclusionStateNotification object:window queue:nil
++                                      usingBlock:^(NSNotification *note) {
++                                          WineMetalGLHost *h = weak_host;
++                                          if (!h || __atomic_load_n( &h->gone, __ATOMIC_ACQUIRE )) return;
++                                          NSWindow *w = (NSWindow *)note.object;
++                                          sync_app_state_on_main();
++                                          int occ = (w && (w.occlusionState & NSWindowOcclusionStateVisible)) ? 0 : 1;
++                                          set_host_occluded( h, occ );
++                                      }];
++}
++
++static int detect_retina_mode( NSWindow *window, NSView *content, const struct wmgl_placement *placement )
++{
++    if (content && content.layer)
++    {
++        CGFloat cs = content.layer.contentsScale;
++        if (cs > 0.0) return (cs >= 1.5) ? 1 : 0;
++    }
++    NSScreen *screen = (window && window.screen) ? window.screen : NSScreen.screens.firstObject;
++    if (placement && placement->screen_width > 0 && screen && screen.frame.size.width > 0.0)
++    {
++        CGFloat ratio = (CGFloat)placement->screen_width / screen.frame.size.width;
++        return (ratio >= 1.5) ? 1 : 0;
++    }
++    return (window && window.backingScaleFactor >= 1.5) ? 1 : 0;
++}
++
++static CGFloat effective_contents_scale( NSWindow *window, int retina )
++{
++    if (!retina) return 1.0;
++    CGFloat backing = window ? window.backingScaleFactor : 1.0;
++    return backing > 0.0 ? backing : 1.0;
++}
++
++/* Clear frameView backgroundColor and contentView layer contents on borderless
++ * full-window Direct-to-Display surfaces (matching winemac.drv). */
++static void clear_backing_for_direct_display( NSWindow *window, NSView *content, NSView *metal_view,
++                                              uint32_t hole_count )
++{
++    if (!sil_borderless_direct_enabled() || !window || !content || !metal_view || hole_count != 0)
++        return;
++    if ((window.styleMask & NSWindowStyleMaskTitled) || ![window isOpaque])
++        return;
++    if (metal_view.hidden || (metal_view.superview && metal_view.superview.hidden))
++        return;
++    NSView *frame_view = content.superview;
++    if (!frame_view)
++        return;
++
++    NSRect view_rect = [metal_view convertRect:metal_view.bounds toView:nil];
++    NSRect frame_rect = [frame_view convertRect:frame_view.bounds toView:nil];
++    const CGFloat slack = 1.0 / 64.0;
++    if (NSMinX( view_rect ) > NSMinX( frame_rect ) + slack ||
++        NSMinY( view_rect ) > NSMinY( frame_rect ) + slack ||
++        NSMaxX( view_rect ) < NSMaxX( frame_rect ) - slack ||
++        NSMaxY( view_rect ) < NSMaxY( frame_rect ) - slack)
++        return;
++
++    if (window.hasShadow)
++        [window setHasShadow:NO];
++    CALayer *frame_layer = frame_view.layer;
++    if (frame_layer && frame_layer.backgroundColor != NULL)
++        frame_layer.backgroundColor = NULL;
++    CALayer *content_layer = content.layer;
++    if (content_layer && content_layer.contents != nil)
++        content_layer.contents = nil;
++}
++
+ static struct macdrv_functions_t *winemac_functions(void)
+ {
+     static struct macdrv_functions_t *functions;
+@@ -171,7 +476,11 @@ static void make_holes( WineMetalGLHost *host, NSView *content, const struct wmg
+     [CATransaction begin];
+     [CATransaction setDisableActions:YES];
+     if (!count)
++    {
+         host->layer.mask = nil;
++        host->layer.opaque = YES;
++        host->layer.framebufferOnly = YES;
++    }
+     else
+     {
+         path = CGPathCreateMutable();
+@@ -187,48 +496,83 @@ static void make_holes( WineMetalGLHost *host, NSView *content, const struct wmg
+         mask.frame = bounds;
+         mask.path = path;
+         mask.fillRule = kCAFillRuleEvenOdd;
++        host->layer.opaque = NO;
+         host->layer.mask = mask;
+         CGPathRelease( path );
+     }
+     [CATransaction commit];
+ }
+ 
++static NSWindow *find_wine_window( uint64_t top_level )
++{
++    for (NSWindow *window in [NSApp windows])
++    {
++        /* A 32-bit program's handle is the low half of Wine's. */
++        if ([window respondsToSelector:@selector(hwnd)] &&
++            (uint32_t)(uintptr_t)((void *(*)(id, SEL))objc_msgSend)( window, @selector(hwnd) ) == (uint32_t)top_level)
++            return window;
++    }
++    return nil;
++}
++
++static void attach_winemac_on_main_thread( WineMetalGLHost *host, struct wmgl_placement placement )
++{
++    if (__atomic_load_n( &host->gone, __ATOMIC_ACQUIRE )) return;
++    NSWindow *window = find_wine_window( placement.top_level );
++    if (!window) return;
++    attach_window_observers( host, window );
++    NSView *content = window.contentView;
++    NSView *metal_view = nil;
++    if (content && host->layer)
++    {
++        for (NSView *sub in content.subviews)
++        {
++            if (sub.layer == host->layer)
++            {
++                metal_view = sub;
++                break;
++            }
++        }
++    }
++    if (metal_view)
++        clear_backing_for_direct_display( window, content, metal_view, 0 );
++}
++
+ /* Puts a host's view over its window's client area (main thread). */
+ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement placement )
+ {
+-    if (host->gone) return;
++    if (__atomic_load_n( &host->gone, __ATOMIC_ACQUIRE )) return;
+     host->latest = placement;
+-    for (NSWindow *window in [NSApp windows])
++    NSWindow *window = find_wine_window( placement.top_level );
++    if (window)
+     {
+-        NSView *content;
+-        NSRect area, shown, inside;
++        NSView *content = window.contentView;
++        NSRect area = content_rect( content, &placement, placement.x, placement.y, placement.width, placement.height );
++        NSRect shown = content_rect( content, &placement, placement.clip_x, placement.clip_y, placement.clip_width,
++                                     placement.clip_height );
++        NSRect inside;
++        int retina = detect_retina_mode( window, content, &placement );
++        CGFloat scale = effective_contents_scale( window, retina );
+ 
+-        /* A 32-bit program's handle is the low half of Wine's. */
+-        if (![window respondsToSelector:@selector(hwnd)] ||
+-            (uint32_t)(uintptr_t)((void *(*)(id, SEL))objc_msgSend)( window, @selector(hwnd) ) != (uint32_t)placement.top_level)
+-            continue;
+-        content = window.contentView;
+-        area = content_rect( content, &placement, placement.x, placement.y, placement.width, placement.height );
+-        shown = content_rect( content, &placement, placement.clip_x, placement.clip_y, placement.clip_width,
+-                              placement.clip_height );
+         if (!host->view)
+         {
+             host->clip = [[WineMetalGLView alloc] initWithFrame:shown];
+             host->clip.clipsToBounds = YES;
+             host->view = [[WineMetalGLView alloc] initWithFrame:area];
++            ((WineMetalGLView *)host->view)->want_retina = retina;
++            host->layer.contentsScale = scale;
+             host->view.layer = host->layer;
+             host->view.wantsLayer = YES;
+             [host->clip addSubview:host->view];
+         }
++        else
++        {
++            ((WineMetalGLView *)host->view)->want_retina = retina;
++        }
+         /* A window given another parent takes its view along. */
+         if (host->clip.superview != content)
+-        {
+             [content addSubview:host->clip positioned:NSWindowAbove relativeTo:nil];
+-            if (host->closing) [[NSNotificationCenter defaultCenter] removeObserver:host->closing];
+-            host->closing = [[NSNotificationCenter defaultCenter]
+-                addObserverForName:NSWindowWillCloseNotification object:window queue:nil
+-                        usingBlock:^(NSNotification *note) { __atomic_store_n( &host->placed, 0, __ATOMIC_RELEASE ); }];
+-        }
++        attach_window_observers( host, window );
+         host->clip.frame = shown;
+         /* The clipping view is not flipped: its origin is at the bottom. */
+         inside = NSMakeRect( area.origin.x - shown.origin.x, area.origin.y - shown.origin.y, area.size.width,
+@@ -237,7 +581,8 @@ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement p
+         host->view.frame = inside;
+         make_holes( host, content, &placement );
+         host->clip.hidden = !placement.visible || placement.clip_width <= 0 || placement.clip_height <= 0;
+-        host->layer.contentsScale = window.backingScaleFactor;
++        host->layer.contentsScale = scale;
++        clear_backing_for_direct_display( window, content, host->view, host->hole_count );
+         __atomic_store_n( &host->placed, 1, __ATOMIC_RELEASE );
+         return;
+     }
+@@ -265,8 +610,18 @@ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement p
+         if (host->winemac_view)
+         {
+             host->layer = (__bridge CAMetalLayer *)(void *)functions->macdrv_view_get_metal_layer( host->winemac_view );
++            if (host->layer)
++            {
++                [CATransaction begin];
++                [CATransaction setDisableActions:YES];
++                host->layer.opaque = YES;
++                host->layer.framebufferOnly = YES;
++                [CATransaction commit];
++            }
+             *layer = (__bridge void *)host->layer;
+             trace( "winemac metal view", placement );
++            struct wmgl_placement where = *placement;
++            dispatch_async( dispatch_get_main_queue(), ^{ attach_winemac_on_main_thread( host, where ); } );
+             return (__bridge_retained void *)host;
+         }
+     }
+@@ -276,8 +631,12 @@ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement p
+      * thread has no run loop to commit one. The main thread places the view
+      * later: this thread must not wait for it, which may be waiting on us. */
+     [CATransaction begin];
+-    host->layer = [[CAMetalLayer alloc] init];
+-    host->layer.device = (__bridge id<MTLDevice>)device;
++    WineMetalGLLayer *metal_layer = [[WineMetalGLLayer alloc] init];
++    metal_layer.device = (__bridge id<MTLDevice>)device;
++    metal_layer.opaque = YES;
++    metal_layer.framebufferOnly = YES;
++    metal_layer.backgroundColor = CGColorGetConstantColor( kCGColorBlack );
++    host->layer = metal_layer;
+     [CATransaction commit];
+     [CATransaction flush];
+     *layer = (__bridge void *)host->layer;
+@@ -289,7 +648,17 @@ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement p
+ void wmgl_window_place( void *handle, const struct wmgl_placement *placement )
+ {
+     WineMetalGLHost *host = (__bridge WineMetalGLHost *)handle;
+-    if (!host || host->winemac_view) return;  /* winemac's view follows its window */
++    if (!host) return;
++    if (host->winemac_view)
++    {
++        /* winemac's view follows its window; attach occlusion observer lazily if window appeared later. */
++        if (!host->observed_window && !__atomic_load_n( &host->gone, __ATOMIC_ACQUIRE ))
++        {
++            struct wmgl_placement where = *placement;
++            dispatch_async( dispatch_get_main_queue(), ^{ attach_winemac_on_main_thread( host, where ); } );
++        }
++        return;
++    }
+     if (__atomic_load_n( &host->placed, __ATOMIC_ACQUIRE ) && !memcmp( &host->placement, placement, sizeof(*placement) ))
+         return;
+     host->placement = *placement;
+@@ -303,16 +672,69 @@ void wmgl_window_destroy( void *handle )
+     struct macdrv_functions_t *functions = winemac_functions();
+ 
+     if (!host) return;
++    __atomic_store_n( &host->gone, 1, __ATOMIC_RELEASE );
+     if (host->winemac_view)
+     {
+         if (functions && functions->macdrv_view_release_metal_view)
+             functions->macdrv_view_release_metal_view( host->winemac_view );
++        host->winemac_view = NULL;
++        dispatch_async( dispatch_get_main_queue(), ^{ detach_window_observers( host ); } );
+         return;
+     }
+     dispatch_async( dispatch_get_main_queue(), ^{
+         /* Placements still queued, or holes waiting, leave it off. */
+-        host->gone = 1;
+-        if (host->closing) [[NSNotificationCenter defaultCenter] removeObserver:host->closing];
++        detach_window_observers( host );
+         [host->clip removeFromSuperview];
+     } );
+ }
++
++void wmgl_window_retain( void *handle )
++{
++    if (handle) CFRetain( handle );
++}
++
++void wmgl_window_release( void *handle )
++{
++    if (handle) CFRelease( handle );
++}
++
++int wmgl_window_should_skip_present( void *handle )
++{
++    WineMetalGLHost *host = (__bridge WineMetalGLHost *)handle;
++    if (!host || !wmgl_occlusion_guard_enabled()) return 0;
++    if (__atomic_load_n( &host->gone, __ATOMIC_ACQUIRE )) return 0;
++    if (!__atomic_load_n( &g_app_state_observed, __ATOMIC_ACQUIRE )) return 0;
++
++    int hidden = __atomic_load_n( &g_app_hidden, __ATOMIC_ACQUIRE );
++    int active = __atomic_load_n( &g_app_active, __ATOMIC_ACQUIRE );
++    uint64_t gen = __atomic_load_n( &g_activation_gen, __ATOMIC_ACQUIRE );
++    if (active && !hidden && __atomic_load_n( &host->last_activation_gen, __ATOMIC_RELAXED ) != gen)
++    {
++        __atomic_store_n( &host->last_activation_gen, gen, __ATOMIC_RELAXED );
++        set_host_occluded( host, 0 );
++    }
++    int raw_occ = __atomic_load_n( &host->window_occluded, __ATOMIC_ACQUIRE );
++    return resolve_occluded( 1, raw_occ, active, hidden );
++}
++
++/* Bounded 8 ms sleep in 2 ms steps while hidden/occluded so the game loop
++ * paces calmly in background and wakes within <= 2 ms on Cmd+Tab return.
++ * Returns 1 if still skipped (or destroyed) after the wait, 0 if presentation should proceed. */
++int wmgl_window_wait_while_skipped( void *handle )
++{
++    WineMetalGLHost *host = (__bridge WineMetalGLHost *)handle;
++    if (!host) return 0;
++    for (int step = 0; step < 4; step++)
++    {
++        if (__atomic_load_n( &host->gone, __ATOMIC_ACQUIRE )) return 1;
++        if (!wmgl_window_should_skip_present( handle )) return 0;
++        struct timespec ts = { 0, 2000000L }; /* 2 ms */
++        while (nanosleep( &ts, &ts ) != 0 && errno == EINTR)
++        {
++            if (__atomic_load_n( &host->gone, __ATOMIC_ACQUIRE )) return 1;
++            if (!wmgl_window_should_skip_present( handle )) return 0;
++        }
++    }
++    if (__atomic_load_n( &host->gone, __ATOMIC_ACQUIRE )) return 1;
++    return wmgl_window_should_skip_present( handle );
++}
+diff --git a/src/wine/unix/wmgl_window.h b/src/wine/unix/wmgl_window.h
+index 105ea2a..0486d9c 100644
+--- a/src/wine/unix/wmgl_window.h
++++ b/src/wine/unix/wmgl_window.h
+@@ -38,6 +38,13 @@ void *wmgl_window_create( const struct wmgl_placement *placement, void *device,
+ void wmgl_window_place( void *host, const struct wmgl_placement *placement );
+ /* Takes the layer off the window, and frees the host. */
+ void wmgl_window_destroy( void *host );
++/* Retain/release the host across unlocked swap-buffer waits. */
++void wmgl_window_retain( void *host );
++void wmgl_window_release( void *host );
++/* AppKit active/hidden/occlusion Cmd+Tab guard (SIL_WMGL_OCCLUSION_GUARD=0 disables). */
++int wmgl_occlusion_guard_enabled( void );
++int wmgl_window_should_skip_present( void *host );
++int wmgl_window_wait_while_skipped( void *host );
+ /* The Metal device the core renders with. */
+ void *wmgl_window_default_device( void );
+ 

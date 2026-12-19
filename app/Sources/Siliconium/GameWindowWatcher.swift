@@ -368,6 +368,7 @@ enum Paths {
         if isCustomHome || usesIsolatedHome {
             env["SIL_HOME"] = home.path
         }
+        env["SIL_INPUT_MONITORING"] = BluetoothControllerAccess.isGranted ? "1" : "0"
         for (k, v) in extra { env[k] = v }
         return env
     }
@@ -573,9 +574,9 @@ struct DisplayInfo: Equatable {
         if !holds { return "Display mode switching is off in Settings (DISPLAY_MODE=0): games use the desktop's mode as it is." }
         if isSmartHiDPI {
             return """
-            Smart HiDPI keeps your desktop at \(hz) Hz for BO2, CoD 1 and UO on WineMetalGL or mtld3d, and CoD 2, CoD4, WaW (Steam), BO1, MW2 and MW3 on mtld3d.
+            Smart HiDPI keeps your desktop at \(hz) Hz for BO2, CoD 1 and UO on WineMetalGL or mtld3d, and CoD 2, CoD4, BO1, MW2 and MW3 on mtld3d.
 
-            BO3, AW, IW, MWR, WWII, BO4, MW2R, MW 2019, Warzone (IW8-Mod), Cold War, Black Ops 6, BO7 (Kronos) and MW4 switch to 1x to avoid rendering at \(pixelWidth)×\(pixelHeight). DXVK games and standalone or Plutonium WaW also use 1x. Your desktop mode returns when you quit.
+            BO3, AW, IW, MWR, WWII, BO4, MW2R, MW 2019, Warzone (IW8-Mod), Cold War, Black Ops 6, BO7 (Kronos) and MW4 switch to 1x to avoid rendering at \(pixelWidth)×\(pixelHeight). DXVK games and World at War also use 1x. Your desktop mode returns when you quit.
             """
         }
         switch plan {

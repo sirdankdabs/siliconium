@@ -575,14 +575,39 @@
      save_context( &context, ucontext );
 --- a/dlls/ntdll/unix/loader.c
 +++ b/dlls/ntdll/unix/loader.c
-@@ -683,6 +683,9 @@
+@@ -651,7 +651,7 @@
+ #endif
+ 
+ 
+-static void preloader_exec( char **argv, const char *image_path )
++static void preloader_exec( char **argv, WORD machine, const char *image_path )
+ {
+ #ifdef HAVE_WINE_PRELOADER
+     asprintf( &argv[0], "%s-preloader", argv[1] );
+@@ -683,20 +683,23 @@
          replace_wineloader_path_with_link( &(argv[1]), image_path );
  #endif
  
 +#ifdef __APPLE__
-+    x87_sidecar_exec( argv, image_path );  /* returns when not used */
++    x87_sidecar_exec( argv, machine, image_path );  /* returns when not used */
 +#endif
      execv( argv[1], argv + 1 );
+ }
+ 
+ /* exec the appropriate wine loader for the specified machine */
+ static NTSTATUS loader_exec( char **argv, WORD machine, const char *image_path )
+ {
+     static char noexec[] = "WINELOADERNOEXEC=1";
+ 
+     putenv( noexec );
+ 
+-    if (((argv[1] = get_alternate_wineloader( machine )))) preloader_exec( argv, image_path );
++    if (((argv[1] = get_alternate_wineloader( machine )))) preloader_exec( argv, machine, image_path );
+ 
+     argv[1] = strdup( wineloader );
+-    preloader_exec( argv, image_path );
++    preloader_exec( argv, machine, image_path );
+     return STATUS_INVALID_IMAGE_FORMAT;
  }
  
 @@ -2386,6 +2389,7 @@
@@ -610,7 +635,7 @@
                                    const struct pe_image_info *pe_info, DWORD *info_size );
  extern char *get_alternate_wineloader( WORD machine );
 +#ifdef __APPLE__
-+extern void x87_sidecar_exec( char **argv, const char *image_path );
++extern void x87_sidecar_exec( char **argv, unsigned short machine, const char *image_path );
 +extern void x87_sidecar_handshake(void);
 +extern void macos_set_thread_qos(void);
 +#endif
@@ -750,7 +775,7 @@
  	version.rc \
 --- /dev/null
 +++ b/dlls/ntdll/unix/x87sidecar.c
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,189 @@
 +/*
 + * x87 acceleration under Rosetta through x87sidecar
 + *
@@ -798,6 +823,7 @@
 +/* coop_proto.h of x87sidecar 1.9.1 */
 +#define X87_COOP_ENV     "X87_SIDECAR_BOOTSTRAP"
 +#define X87_COOP_MSGH_ID 0x78383721  /* 'x87!'; the reply uses +1 */
++#define X87_MACHINE_I386 0x014c      /* IMAGE_FILE_MACHINE_I386 */
 +
 +typedef struct
 +{
@@ -839,13 +865,19 @@
 +
 +/* argv[1] is the loader to exec, argv + 1 its arguments. Returns only when
 + * the program is not to be accelerated or the sidecar cannot be started. */
-+void x87_sidecar_exec( char **argv, const char *image_path )
++void x87_sidecar_exec( char **argv, unsigned short machine, const char *image_path )
 +{
 +    const char *sidecar = getenv( "X87_SIDECAR_PATH" );
 +    char **args;
 +    int count = 0;
 +
 +    if (!sidecar || !*sidecar || !x87_wanted( image_path )) return;
++    /* x87sidecar accelerates 32-bit x87 only; never attach to 64-bit PE32+ images. */
++    if (machine != X87_MACHINE_I386)
++    {
++        if (x87_logs()) fprintf( stderr, "x87: skipping non-i386 %s (machine %#x)\n", image_path, machine );
++        return;
++    }
 +    /* Wine tries a loader of the program's own architecture first and falls
 +     * back to its own when that one does not exist: only hand over a loader
 +     * that is there */

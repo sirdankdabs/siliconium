@@ -399,13 +399,15 @@ static void *saver(void *arg)
         sleep(1);
         uint64_t c = __atomic_load_n(&created, __ATOMIC_RELAXED);
         if (c == saved_count) continue;
-        uint64_t now = now_ns();
         uint64_t last = __atomic_load_n(&last_create_ns, __ATOMIC_RELAXED);
+        uint64_t now = now_ns();
+        uint64_t since_last = (now > last) ? (now - last) : 0;
+        uint64_t since_save = (now > last_save_ns) ? (now - last_save_ns) : 0;
         uint64_t delta = (saved_count == (uint64_t)-1) ? c : (c - saved_count);
         /* Save once pipeline creation pauses 3 s, or 1.5 s after a >=500 burst, or every 30 s */
-        int idle_ready  = (now - last >= 3000000000ull);
-        int burst_ready = (delta >= 500 && now - last >= 1500000000ull);
-        int periodic    = (now - last_save_ns >= 30000000000ull);
+        int idle_ready  = (since_last >= 3000000000ull);
+        int burst_ready = (delta >= 500 && since_last >= 1500000000ull);
+        int periodic    = (since_save >= 30000000000ull);
         if (!idle_ready && !burst_ready && !periodic) continue;
         LOG("%llu pipelines so far, %.2f ms each on average",
             (unsigned long long)c, c ? __atomic_load_n(&create_ns, __ATOMIC_RELAXED) / 1e6 / c : 0.0);

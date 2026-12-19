@@ -121,7 +121,7 @@ struct Wine {
     private static func nativeAbortTag(in line: String) -> String? {
         let low = line.lowercased()
         let range = NSRange(line.startIndex..., in: line)
-        if low.contains("threadcontextregisterstate.cpp") || low.contains("assertion failed:") {
+        if low.contains("threadcontextregisterstate.cpp") || low.contains("move_to_instruction_boundary") || low.contains("assertion failed:") {
             if let m = assertionSite.firstMatch(in: line, range: range),
                let r1 = Range(m.range(at: 1), in: line) {
                 let loc = String(line[r1])
@@ -132,6 +132,9 @@ struct Wine {
             }
             if low.contains("threadcontextregisterstate.cpp") {
                 return "CrossArchitecture assertion (ThreadContextRegisterState.cpp)"
+            }
+            if low.contains("move_to_instruction_boundary") {
+                return "CrossArchitecture assertion (move_to_instruction_boundary)"
             }
             if low.contains("d3dmetal") { return "D3DMetal assertion failed" }
             if low.contains("libcrossarchitecture") { return "CrossArchitecture assertion failed" }

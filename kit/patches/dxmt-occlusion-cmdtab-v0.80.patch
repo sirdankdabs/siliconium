@@ -1,0 +1,606 @@
+DXMT v0.80 occlusion- & Cmd+Tab-aware presentation guard for macOS (winemetal.so).
+
+Applies on top of dxmt-low-latency-present-v0.80.patch.
+
+Changes (src/winemetal/unix/winemetal_unix.c only — zero PE DLL ABI changes):
+  - Reuses g_layer_views[] with lock-free _Atomic visibility/occlusion state
+    updated by AppKit notifications (NSApplicationWillHide / DidHide /
+    WillUnhide / DidUnhide / DidResignActive / WillBecomeActive /
+    DidBecomeActive, plus per-window NSWindowDidChangeOcclusionState &
+    NSWindowWillClose). Initialized optimistically visible (0) / active (1),
+    seeding [NSApp isHidden] and initial [win occlusionState] on the main
+    thread, and cleared immediately on WillUnhide / WillBecomeActive /
+    DidBecomeActive so the first refocus frame acquires a drawable without
+    delay. Zero dispatch_sync on EncodeThread.
+  - Hide-before-active & frontmost safety rules:
+      1. If g_dxmt_app_hidden != 0 (set immediately on WillHide / DidHide,
+         including Cmd+H before DidResignActive), always skip nextDrawable()
+         so EncodeThread never enters CoreAnimation during window teardown.
+      2. Otherwise, while g_dxmt_app_active != 0, NEVER skip nextDrawable()
+         (and never latch occluded=1), preventing stale macOS 26/27
+         NSWindowDidChangeOcclusionState(0) events arriving after
+         DidBecomeActive (e.g. layer=26 borderless / dual-display WineWindows)
+         from freezing display.
+      3. Otherwise (!active && !hidden), skip only when that layer window is
+         genuinely occluded; if an inactive layer returns nil before its
+         window observer attached, self-heal by retrying main-thread attach.
+  - _MetalLayer_nextDrawable: when skipping, uses a bounded 8 ms backoff in
+    2 ms steps that avoids 100% CPU busy-spin while waking within <= 2 ms on
+    refocus.
+  - _MTLCommandBuffer_presentDrawableAfterMinimumDuration: when !app_active while
+    still visible (e.g. HIDE_ON_CMDTAB=0 / OBS / Discord capture), downgrades
+    to [cmdbuf presentDrawable:drawable] so live capture stays smooth without
+    afterMinimumDuration queue stalls.
+  - Opt-out kill switch: SIL_DXMT_OCCLUSION_GUARD=0 disables both guards.
+
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3,6 +3,7 @@
+ #include <os/lock.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <unistd.h>
+ #import <Cocoa/Cocoa.h>
+ #import <ColorSync/ColorSync.h>
+ #import <CoreFoundation/CFRunLoop.h>
+@@ -1233,9 +1234,22 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++static int dxmt_occlusion_guard_enabled(void);
++static void dxmt_ensure_app_observers(void);
++static int dxmt_app_is_active(void);
++static int dxmt_should_skip_next_drawable(obj_handle_t layer);
++static void dxmt_maybe_retry_attach_observer(obj_handle_t layer);
++
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+   struct unixcall_generic_obj_obj_double_noret *params = obj;
++  if (dxmt_occlusion_guard_enabled()) {
++    dxmt_ensure_app_observers();
++    if (!dxmt_app_is_active()) {
++      [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0];
++      return STATUS_SUCCESS;
++    }
++  }
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
+                                    afterMinimumDuration:params->arg1];
+   return STATUS_SUCCESS;
+@@ -1496,7 +1510,27 @@ _MetalDrawable_texture(void *obj) {
+ static NTSTATUS
+ _MetalLayer_nextDrawable(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
++  if (dxmt_occlusion_guard_enabled()) {
++    dxmt_ensure_app_observers();
++    if (dxmt_should_skip_next_drawable(params->handle)) {
++      /* Bounded 8 ms backoff in 2 ms steps: avoids 100% CPU busy-spin while
++         hidden/occluded when uncapped, yet wakes within <= 2 ms on refocus
++         so the first refocus frame acquires a drawable immediately. */
++      for (int step = 0; step < 4; step++) {
++        usleep(2000);
++        if (!dxmt_should_skip_next_drawable(params->handle)) {
++          goto acquire;
++        }
++      }
++      params->ret = 0;
++      return STATUS_SUCCESS;
++    }
++  }
++acquire:
+   params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
++  if (params->ret == 0 && dxmt_occlusion_guard_enabled() && !dxmt_app_is_active()) {
++    dxmt_maybe_retry_attach_observer(params->handle);
++  }
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -1517,27 +1551,402 @@ _MTLDevice_supportsFXTemporalScaler(void *obj) {
+ static os_unfair_lock g_layer_view_lock = OS_UNFAIR_LOCK_INIT;
+ #define MAX_LAYER_VIEWS 16
+ static struct {
+-  obj_handle_t layer;
++  _Atomic obj_handle_t layer;
+   NSView *view;
++  NSWindow *observed_window;
++  id occlusion_observer;
++  id close_observer;
++  _Atomic uint8_t occluded;
++  uint8_t attach_retry_pending;
++  uint32_t generation;
+ } g_layer_views[MAX_LAYER_VIEWS];
+ 
++/* Optimistic visible (0) / active (1) until AppKit notifications fire. */
++static _Atomic uint8_t g_dxmt_app_hidden = 0;
++static _Atomic uint8_t g_dxmt_app_active = 1;
++static _Atomic int g_dxmt_occlusion_guard = -1;
++
++static int dxmt_latency_log_enabled(void);
++
++static int
++dxmt_occlusion_guard_enabled(void) {
++  int v = atomic_load_explicit(&g_dxmt_occlusion_guard, memory_order_relaxed);
++  if (v < 0) {
++    const char *e = getenv("SIL_DXMT_OCCLUSION_GUARD");
++    v = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
++    atomic_store_explicit(&g_dxmt_occlusion_guard, v, memory_order_relaxed);
++  }
++  return v;
++}
++
++static int
++dxmt_app_is_active(void) {
++  return atomic_load_explicit(&g_dxmt_app_active, memory_order_acquire) != 0;
++}
++
++static void
++dxmt_clear_all_occluded(void) {
++  for (int i = 0; i < MAX_LAYER_VIEWS; i++) {
++    atomic_store_explicit(&g_layer_views[i].occluded, 0, memory_order_release);
++  }
++}
++
++static int
++dxmt_layer_is_occluded(obj_handle_t layer) {
++  for (int i = 0; i < MAX_LAYER_VIEWS; i++) {
++    if (atomic_load_explicit(&g_layer_views[i].layer, memory_order_acquire) == layer) {
++      return atomic_load_explicit(&g_layer_views[i].occluded, memory_order_acquire) != 0;
++    }
++  }
++  return 0;
++}
++
++static void
++dxmt_sync_app_hidden_on_main(void) {
++  if ([NSThread isMainThread] && NSApp != nil && [NSApp isHidden]) {
++    atomic_store_explicit(&g_dxmt_app_active, 0, memory_order_release);
++    atomic_store_explicit(&g_dxmt_app_hidden, 1, memory_order_release);
++  }
++}
++
++static int
++dxmt_should_skip_next_drawable(obj_handle_t layer) {
++  /* Always skip while hidden (including WillHide / Cmd+H before DidResignActive)
++     so nextDrawable() never enters CoreAnimation during window teardown. */
++  if (atomic_load_explicit(&g_dxmt_app_hidden, memory_order_acquire) != 0)
++    return 1;
++  /* Unconditional active-app safety rule: NEVER skip nextDrawable() while the
++     application is active/frontmost and unhidden. On macOS 26/27, WindowServer
++     can deliver a stale NSWindowDidChangeOcclusionState(0) after DidBecomeActive
++     (especially on layer=26 borderless / dual-display WineWindows). */
++  if (atomic_load_explicit(&g_dxmt_app_active, memory_order_acquire) != 0)
++    return 0;
++  return dxmt_layer_is_occluded(layer);
++}
++
++static void
++dxmt_ensure_app_observers(void) {
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    @autoreleasepool {
++      /* Start g_dxmt_app_active=1 optimistically so Wine startup frames before
++         first activation are never skipped; only seed hidden=1 if NSApp is
++         already explicitly hidden on the main thread. */
++      dxmt_sync_app_hidden_on_main();
++      NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
++      id obs;
++      obs = [nc addObserverForName:NSApplicationWillHideNotification
++                            object:nil
++                             queue:nil
++                        usingBlock:^(NSNotification *note) {
++                          (void)note;
++                          atomic_store_explicit(&g_dxmt_app_active, 0, memory_order_release);
++                          atomic_store_explicit(&g_dxmt_app_hidden, 1, memory_order_release);
++                          if (dxmt_latency_log_enabled())
++                            fprintf(stderr, "dxmt-occ: app will-hide hidden=1 active=0\n");
++                        }];
++      [obs retain];
++      obs = [nc addObserverForName:NSApplicationDidHideNotification
++                            object:nil
++                             queue:nil
++                        usingBlock:^(NSNotification *note) {
++                          (void)note;
++                          atomic_store_explicit(&g_dxmt_app_active, 0, memory_order_release);
++                          atomic_store_explicit(&g_dxmt_app_hidden, 1, memory_order_release);
++                          if (dxmt_latency_log_enabled())
++                            fprintf(stderr, "dxmt-occ: app hidden=1 active=0\n");
++                        }];
++      [obs retain];
++      obs = [nc addObserverForName:NSApplicationWillUnhideNotification
++                            object:nil
++                             queue:nil
++                        usingBlock:^(NSNotification *note) {
++                          (void)note;
++                          atomic_store_explicit(&g_dxmt_app_hidden, 0, memory_order_release);
++                          /* Only clear per-window occlusion when already active; premature
++                             unhide before SETFRONT while !active lets NSWindow occlusion /
++                             WillBecomeActive / DidBecomeActive drive visibility. */
++                          if (atomic_load_explicit(&g_dxmt_app_active, memory_order_acquire) != 0)
++                            dxmt_clear_all_occluded();
++                          if (dxmt_latency_log_enabled())
++                            fprintf(stderr, "dxmt-occ: app will-unhide hidden=0\n");
++                        }];
++      [obs retain];
++      obs = [nc addObserverForName:NSApplicationDidUnhideNotification
++                            object:nil
++                             queue:nil
++                        usingBlock:^(NSNotification *note) {
++                          (void)note;
++                          atomic_store_explicit(&g_dxmt_app_hidden, 0, memory_order_release);
++                          if (atomic_load_explicit(&g_dxmt_app_active, memory_order_acquire) != 0)
++                            dxmt_clear_all_occluded();
++                          if (dxmt_latency_log_enabled())
++                            fprintf(stderr, "dxmt-occ: app did-unhide hidden=0\n");
++                        }];
++      [obs retain];
++      obs = [nc addObserverForName:NSApplicationDidResignActiveNotification
++                            object:nil
++                             queue:nil
++                        usingBlock:^(NSNotification *note) {
++                          (void)note;
++                          atomic_store_explicit(&g_dxmt_app_active, 0, memory_order_release);
++                          if (dxmt_latency_log_enabled())
++                            fprintf(stderr, "dxmt-occ: app active=0\n");
++                        }];
++      [obs retain];
++      obs = [nc addObserverForName:NSApplicationWillBecomeActiveNotification
++                            object:nil
++                             queue:nil
++                        usingBlock:^(NSNotification *note) {
++                          (void)note;
++                          atomic_store_explicit(&g_dxmt_app_hidden, 0, memory_order_release);
++                          dxmt_clear_all_occluded();
++                          atomic_store_explicit(&g_dxmt_app_active, 1, memory_order_release);
++                          if (dxmt_latency_log_enabled())
++                            fprintf(stderr, "dxmt-occ: app will-activate hidden=0 active=1\n");
++                        }];
++      [obs retain];
++      obs = [nc addObserverForName:NSApplicationDidBecomeActiveNotification
++                            object:nil
++                             queue:nil
++                        usingBlock:^(NSNotification *note) {
++                          (void)note;
++                          atomic_store_explicit(&g_dxmt_app_hidden, 0, memory_order_release);
++                          dxmt_clear_all_occluded();
++                          atomic_store_explicit(&g_dxmt_app_active, 1, memory_order_release);
++                          if (dxmt_latency_log_enabled())
++                            fprintf(stderr, "dxmt-occ: app did-activate hidden=0 active=1\n");
++                        }];
++      [obs retain];
++    }
++  });
++}
++
++static void
++dxmt_attach_window_observer_on_main(int idx, uint32_t expected_gen, NSView *view) {
++  dxmt_sync_app_hidden_on_main();
++  if (idx < 0 || idx >= MAX_LAYER_VIEWS || !view || ![view isKindOfClass:[NSView class]])
++    return;
++
++  NSWindow *win = view.window;
++  if (!win)
++    return;
++
++  id old_occ = nil;
++  id old_cls = nil;
++  os_unfair_lock_lock(&g_layer_view_lock);
++  if (g_layer_views[idx].generation != expected_gen || g_layer_views[idx].view != view) {
++    os_unfair_lock_unlock(&g_layer_view_lock);
++    return;
++  }
++  if (g_layer_views[idx].observed_window == win) {
++    os_unfair_lock_unlock(&g_layer_view_lock);
++    return;
++  }
++  old_occ = g_layer_views[idx].occlusion_observer;
++  old_cls = g_layer_views[idx].close_observer;
++  g_layer_views[idx].observed_window = nil;
++  g_layer_views[idx].occlusion_observer = nil;
++  g_layer_views[idx].close_observer = nil;
++  os_unfair_lock_unlock(&g_layer_view_lock);
++
++  NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
++  if (old_occ) {
++    [nc removeObserver:old_occ];
++    [old_occ release];
++  }
++  if (old_cls) {
++    [nc removeObserver:old_cls];
++    [old_cls release];
++  }
++
++  id new_occ = [[nc addObserverForName:NSWindowDidChangeOcclusionStateNotification
++                                object:win
++                                 queue:nil
++                            usingBlock:^(NSNotification *note) {
++                              NSWindow *w = (NSWindow *)note.object;
++                              uint8_t occ = (w && ([w occlusionState] & NSWindowOcclusionStateVisible) == 0) ? 1 : 0;
++                              /* Never latch occluded=1 while the app is active/frontmost
++                                 (prevents stale macOS 26/27 occlusion from carrying over
++                                 into a subsequent ResignActive on dual-display setups). */
++                              if (occ && dxmt_app_is_active())
++                                occ = 0;
++                              os_unfair_lock_lock(&g_layer_view_lock);
++                              if (g_layer_views[idx].generation == expected_gen) {
++                                atomic_store_explicit(&g_layer_views[idx].occluded, occ, memory_order_release);
++                              }
++                              os_unfair_lock_unlock(&g_layer_view_lock);
++                              if (dxmt_latency_log_enabled())
++                                fprintf(stderr, "dxmt-occ: slot=%d win=%p occluded=%u\n", idx, w, (unsigned)occ);
++                            }] retain];
++
++  id new_cls = [[nc addObserverForName:NSWindowWillCloseNotification
++                                object:win
++                                 queue:nil
++                            usingBlock:^(NSNotification *note) {
++                              (void)note;
++                              id rm_occ = nil;
++                              id rm_cls = nil;
++                              os_unfair_lock_lock(&g_layer_view_lock);
++                              if (g_layer_views[idx].generation == expected_gen) {
++                                atomic_store_explicit(&g_layer_views[idx].occluded, 0, memory_order_release);
++                                g_layer_views[idx].observed_window = nil;
++                                g_layer_views[idx].attach_retry_pending = 0;
++                                rm_occ = g_layer_views[idx].occlusion_observer;
++                                rm_cls = g_layer_views[idx].close_observer;
++                                g_layer_views[idx].occlusion_observer = nil;
++                                g_layer_views[idx].close_observer = nil;
++                              }
++                              os_unfair_lock_unlock(&g_layer_view_lock);
++                              NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
++                              if (rm_occ) {
++                                [center removeObserver:rm_occ];
++                                [rm_occ autorelease];
++                              }
++                              if (rm_cls) {
++                                [center removeObserver:rm_cls];
++                                [rm_cls autorelease];
++                              }
++                            }] retain];
++
++  uint8_t init_occ = (([win occlusionState] & NSWindowOcclusionStateVisible) == 0) ? 1 : 0;
++  if (init_occ && dxmt_app_is_active())
++    init_occ = 0;
++
++  int discard = 0;
++  os_unfair_lock_lock(&g_layer_view_lock);
++  if (g_layer_views[idx].generation == expected_gen && g_layer_views[idx].view == view &&
++      g_layer_views[idx].observed_window == nil) {
++    g_layer_views[idx].observed_window = win;
++    g_layer_views[idx].occlusion_observer = new_occ;
++    g_layer_views[idx].close_observer = new_cls;
++    atomic_store_explicit(&g_layer_views[idx].occluded, init_occ, memory_order_release);
++  } else {
++    discard = 1;
++  }
++  os_unfair_lock_unlock(&g_layer_view_lock);
++
++  if (discard) {
++    [nc removeObserver:new_occ];
++    [new_occ release];
++    [nc removeObserver:new_cls];
++    [new_cls release];
++  }
++}
++
++static void
++dxmt_maybe_retry_attach_observer(obj_handle_t layer) {
++  int idx = -1;
++  uint32_t gen = 0;
++  NSView *v = nil;
++  os_unfair_lock_lock(&g_layer_view_lock);
++  for (int i = 0; i < MAX_LAYER_VIEWS; i++) {
++    if (atomic_load_explicit(&g_layer_views[i].layer, memory_order_relaxed) == layer) {
++      if (g_layer_views[i].observed_window == nil && g_layer_views[i].view != nil &&
++          !g_layer_views[i].attach_retry_pending) {
++        idx = i;
++        gen = g_layer_views[i].generation;
++        v = [g_layer_views[i].view retain];
++        g_layer_views[i].attach_retry_pending = 1;
++      }
++      break;
++    }
++  }
++  os_unfair_lock_unlock(&g_layer_view_lock);
++  if (idx < 0 || !v)
++    return;
++  if ([NSThread isMainThread]) {
++    dxmt_attach_window_observer_on_main(idx, gen, v);
++    os_unfair_lock_lock(&g_layer_view_lock);
++    if (g_layer_views[idx].generation == gen)
++      g_layer_views[idx].attach_retry_pending = 0;
++    os_unfair_lock_unlock(&g_layer_view_lock);
++    [v release];
++  } else {
++    dispatch_async(dispatch_get_main_queue(), ^{
++      @autoreleasepool {
++        dxmt_attach_window_observer_on_main(idx, gen, v);
++        os_unfair_lock_lock(&g_layer_view_lock);
++        if (g_layer_views[idx].generation == gen)
++          g_layer_views[idx].attach_retry_pending = 0;
++        os_unfair_lock_unlock(&g_layer_view_lock);
++        [v release];
++      }
++    });
++  }
++}
++
+ static void
+ dxmt_register_layer_view(obj_handle_t layer, obj_handle_t view) {
++  int idx = -1;
++  uint32_t gen = 0;
++  id old_occ = nil;
++  id old_cls = nil;
++  NSView *v = (NSView *)view;
++
+   os_unfair_lock_lock(&g_layer_view_lock);
+   int empty = -1;
+   for (int i = 0; i < MAX_LAYER_VIEWS; i++) {
+-    if (g_layer_views[i].layer == layer) {
+-      g_layer_views[i].view = (NSView *)view;
+-      os_unfair_lock_unlock(&g_layer_view_lock);
+-      return;
++    obj_handle_t cur = atomic_load_explicit(&g_layer_views[i].layer, memory_order_relaxed);
++    if (cur == layer) {
++      idx = i;
++      if (g_layer_views[i].view != v) {
++        old_occ = g_layer_views[i].occlusion_observer;
++        old_cls = g_layer_views[i].close_observer;
++        g_layer_views[i].observed_window = nil;
++        g_layer_views[i].occlusion_observer = nil;
++        g_layer_views[i].close_observer = nil;
++        g_layer_views[i].view = v;
++        g_layer_views[i].attach_retry_pending = 0;
++        atomic_store_explicit(&g_layer_views[i].occluded, 0, memory_order_release);
++        g_layer_views[i].generation++;
++      }
++      gen = g_layer_views[i].generation;
++      break;
+     }
+-    if (empty < 0 && g_layer_views[i].layer == 0) empty = i;
++    if (empty < 0 && cur == 0) empty = i;
+   }
+-  if (empty >= 0) {
+-    g_layer_views[empty].layer = layer;
+-    g_layer_views[empty].view = (NSView *)view;
++  if (idx < 0 && empty >= 0) {
++    idx = empty;
++    g_layer_views[idx].view = v;
++    g_layer_views[idx].observed_window = nil;
++    g_layer_views[idx].occlusion_observer = nil;
++    g_layer_views[idx].close_observer = nil;
++    g_layer_views[idx].attach_retry_pending = 0;
++    atomic_store_explicit(&g_layer_views[idx].occluded, 0, memory_order_release);
++    gen = ++g_layer_views[idx].generation;
++    atomic_store_explicit(&g_layer_views[idx].layer, layer, memory_order_release);
+   }
+   os_unfair_lock_unlock(&g_layer_view_lock);
++
++  if (old_occ || old_cls) {
++    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
++    if (old_occ) {
++      [nc removeObserver:old_occ];
++      [old_occ release];
++    }
++    if (old_cls) {
++      [nc removeObserver:old_cls];
++      [old_cls release];
++    }
++  }
++
++  if (dxmt_occlusion_guard_enabled()) {
++    dxmt_ensure_app_observers();
++    if (idx >= 0 && v && [v isKindOfClass:[NSView class]]) {
++      if ([NSThread isMainThread]) {
++        dxmt_attach_window_observer_on_main(idx, gen, v);
++      } else {
++        [v retain];
++        dispatch_async(dispatch_get_main_queue(), ^{
++          @autoreleasepool {
++            dxmt_attach_window_observer_on_main(idx, gen, v);
++            [v release];
++          }
++        });
++      }
++    }
++  }
+ }
+ 
+ static NSView *
+@@ -1545,7 +1954,7 @@ dxmt_lookup_layer_view(CAMetalLayer *layer) {
+   NSView *v = nil;
+   os_unfair_lock_lock(&g_layer_view_lock);
+   for (int i = 0; i < MAX_LAYER_VIEWS; i++) {
+-    if (g_layer_views[i].layer == (obj_handle_t)layer) {
++    if (atomic_load_explicit(&g_layer_views[i].layer, memory_order_relaxed) == (obj_handle_t)layer) {
+       v = g_layer_views[i].view;
+       break;
+     }
+@@ -1559,19 +1968,74 @@ dxmt_lookup_layer_view(CAMetalLayer *layer) {
+   return nil;
+ }
+ 
++static void
++dxmt_sync_layer_observer_on_main(CAMetalLayer *layer) {
++  if (!layer)
++    return;
++  int idx = -1;
++  uint32_t gen = 0;
++  NSView *v = nil;
++  os_unfair_lock_lock(&g_layer_view_lock);
++  for (int i = 0; i < MAX_LAYER_VIEWS; i++) {
++    if (atomic_load_explicit(&g_layer_views[i].layer, memory_order_relaxed) == (obj_handle_t)layer) {
++      idx = i;
++      gen = g_layer_views[i].generation;
++      v = g_layer_views[i].view ? [g_layer_views[i].view retain] : nil;
++      break;
++    }
++  }
++  os_unfair_lock_unlock(&g_layer_view_lock);
++  if (idx >= 0) {
++    dxmt_attach_window_observer_on_main(idx, gen, v);
++    [v release];
++  } else {
++    v = dxmt_lookup_layer_view(layer);
++    if (v) {
++      dxmt_register_layer_view((obj_handle_t)layer, (obj_handle_t)v);
++    }
++  }
++}
++
+ static void
+ dxmt_unregister_view(obj_handle_t view) {
++  id rm_occ[MAX_LAYER_VIEWS];
++  id rm_cls[MAX_LAYER_VIEWS];
++  int rm_count = 0;
++
+   os_unfair_lock_lock(&g_layer_view_lock);
+   for (int i = 0; i < MAX_LAYER_VIEWS; i++) {
+     if ((obj_handle_t)g_layer_views[i].view == view) {
+-      g_layer_views[i].layer = 0;
++      atomic_store_explicit(&g_layer_views[i].layer, 0, memory_order_release);
++      atomic_store_explicit(&g_layer_views[i].occluded, 0, memory_order_release);
+       g_layer_views[i].view = nil;
++      g_layer_views[i].observed_window = nil;
++      g_layer_views[i].attach_retry_pending = 0;
++      if (g_layer_views[i].occlusion_observer || g_layer_views[i].close_observer) {
++        rm_occ[rm_count] = g_layer_views[i].occlusion_observer;
++        rm_cls[rm_count] = g_layer_views[i].close_observer;
++        rm_count++;
++        g_layer_views[i].occlusion_observer = nil;
++        g_layer_views[i].close_observer = nil;
++      }
++      g_layer_views[i].generation++;
+     }
+   }
+   os_unfair_lock_unlock(&g_layer_view_lock);
+-}
+ 
+-static int dxmt_latency_log_enabled(void);
++  if (rm_count > 0) {
++    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
++    for (int i = 0; i < rm_count; i++) {
++      if (rm_occ[i]) {
++        [nc removeObserver:rm_occ[i]];
++        [rm_occ[i] release];
++      }
++      if (rm_cls[i]) {
++        [nc removeObserver:rm_cls[i]];
++        [rm_cls[i] release];
++      }
++    }
++  }
++}
+ 
+ static void
+ dxmt_clear_backing_for_direct_display(CAMetalLayer *layer) {
+@@ -1635,6 +2099,10 @@ _MetalLayer_setProps(void *obj) {
+     if (props->framebuffer_only && props->opaque) {
+       dxmt_clear_backing_for_direct_display(layer);
+     }
++    if (dxmt_occlusion_guard_enabled()) {
++      dxmt_ensure_app_observers();
++      dxmt_sync_layer_observer_on_main(layer);
++    }
+   });
+   return STATUS_SUCCESS;
+ }

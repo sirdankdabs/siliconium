@@ -1,0 +1,1012 @@
+diff --git a/unix/unix/src/metal/command.rs b/unix/unix/src/metal/command.rs
+index 06f50e4..4d8e580 100644
+--- a/unix/unix/src/metal/command.rs
++++ b/unix/unix/src/metal/command.rs
+@@ -820,6 +820,9 @@ pub struct PresentEncode<'a> {
+     pub seq: u64,
+     /// The `nextDrawable` wait of this present, for the cadence probe.
+     pub drawable_wait_ns: u64,
++    /// True when presenting into an unhidden backgrounded window that the
++    /// presenter already paced on its own clock (`!active && !hidden`).
++    pub background_unhidden: bool,
+ }
+ 
+ /// Encode the present of `args.source` into `drawable` and queue its presentation.
+@@ -981,7 +984,8 @@ pub fn encode_present(
+     // free-run (D3DPRESENT_INTERVAL_IMMEDIATE) — drop the throttle.
+     let drawable_obj = ProtocolObject::from_ref(drawable);
+     let min_duration = attachment.map_or(0.0, |att| att.min_present_duration_sec());
+-    if min_duration > 0.0 {
++    let display_paced = min_duration > 0.0 && !args.background_unhidden;
++    if display_paced {
+         cmd_buf.presentDrawable_afterMinimumDuration(drawable_obj, min_duration);
+     } else {
+         cmd_buf.presentDrawable(drawable_obj);
+@@ -1001,7 +1005,7 @@ pub fn encode_present(
+         );
+         register_presented_probe(drawable, args.record, args.seq, args.drawable_wait_ns);
+     }
+-    min_duration > 0.0
++    display_paced
+ }
+ 
+ /// Register `cb` for the retirement waits under `counter`, then commit it.
+diff --git a/unix/unix/src/metal/frame_signal.rs b/unix/unix/src/metal/frame_signal.rs
+index 5dcd84d..ddea71c 100644
+--- a/unix/unix/src/metal/frame_signal.rs
++++ b/unix/unix/src/metal/frame_signal.rs
+@@ -45,6 +45,26 @@ use crate::LOG_TARGET;
+ /// by the GPU or the presenter.
+ pub const PACED_PRESENT_CAP: Duration = Duration::from_secs(1);
+ 
++/// Maximum wait for an in-flight paced present once the application has moved
++/// to the background or been hidden, so Cmd+Tab transitions never stall
++/// `Present` for a full second waiting on a dropped compositor callback.
++pub const BACKGROUND_PACED_CAP: Duration = Duration::from_millis(50);
++
++/// Resolve the paced-present wait cap for foreground vs background/hidden state.
++#[must_use]
++pub(crate) fn effective_paced_cap(
++    paced_cap: Duration,
++    pacing: Duration,
++    background: bool,
++) -> Duration {
++    let base = if background {
++        paced_cap.min(BACKGROUND_PACED_CAP)
++    } else {
++        paced_cap
++    };
++    base.max(pacing.saturating_mul(3))
++}
++
+ /// How a frame wait ended.
+ #[derive(Debug, PartialEq, Eq)]
+ pub enum FrameWait {
+@@ -230,21 +250,32 @@ impl FrameSignal {
+             if floor_of(&state) >= target {
+                 break FrameWait::Finished;
+             }
+-            let cap = paced_cap.max(state.pacing.saturating_mul(3));
++            let fix_active = super::macdrv::occlusion_fix_enabled()
++                && super::macdrv::app_state_observed();
++            let background = fix_active
++                && (!super::macdrv::app_is_active() || super::macdrv::app_is_hidden());
++            let cap = effective_paced_cap(paced_cap, state.pacing, background);
+             let since = *gpu_finished_at.get_or_insert_with(Instant::now);
+             let left = cap.saturating_sub(since.elapsed());
+             if left.is_zero() {
+-                mtld3d_shared::log_once_warn!(
+-                    target: LOG_TARGET,
+-                    "frame latency: a paced present was not shown {cap:?} after its frame's GPU \
+-                     work finished; Present goes on without it",
+-                );
++                if !background {
++                    mtld3d_shared::log_once_warn!(
++                        target: LOG_TARGET,
++                        "frame latency: a paced present was not shown {cap:?} after its frame's GPU \
++                         work finished; Present goes on without it",
++                    );
++                }
+                 self.release_through(&mut state, target);
+                 break FrameWait::Finished;
+             }
++            let wait_slice = if fix_active {
++                left.min(BACKGROUND_PACED_CAP)
++            } else {
++                left
++            };
+             state = self
+                 .changed
+-                .wait_timeout(state, left)
++                .wait_timeout(state, wait_slice)
+                 .unwrap_or_else(PoisonError::into_inner)
+                 .0;
+         };
+diff --git a/unix/unix/src/metal/frame_signal/tests.rs b/unix/unix/src/metal/frame_signal/tests.rs
+index cee9417..15362fe 100644
+--- a/unix/unix/src/metal/frame_signal/tests.rs
++++ b/unix/unix/src/metal/frame_signal/tests.rs
+@@ -308,3 +308,27 @@ fn a_slow_display_pace_stretches_the_cap() {
+     );
+     drop(mark);
+ }
++
++#[test]
++fn background_paced_cap_bounds_wait_without_affecting_foreground() {
++    let fps160 = Duration::from_micros(6_250);
++    let fps60 = Duration::from_micros(16_667);
++    let slow = Duration::from_millis(100);
++
++    // Foreground keeps full 1s PACED_PRESENT_CAP.
++    assert_eq!(
++        effective_paced_cap(PACED_PRESENT_CAP, fps160, false),
++        PACED_PRESENT_CAP
++    );
++    // Background/hidden bounds 160 Hz and 60 Hz waits to ~50ms instead of 1s.
++    assert_eq!(
++        effective_paced_cap(PACED_PRESENT_CAP, fps160, true),
++        BACKGROUND_PACED_CAP
++    );
++    assert_eq!(
++        effective_paced_cap(PACED_PRESENT_CAP, fps60, true),
++        fps60 * 3
++    );
++    // Very slow caps still stretch to 3 * pacing.
++    assert_eq!(effective_paced_cap(PACED_PRESENT_CAP, slow, true), slow * 3);
++}
+diff --git a/unix/unix/src/metal/macdrv.rs b/unix/unix/src/metal/macdrv.rs
+index 268a5a6..40b85da 100644
+--- a/unix/unix/src/metal/macdrv.rs
++++ b/unix/unix/src/metal/macdrv.rs
+@@ -2,7 +2,7 @@ use core::{
+     ffi::c_void,
+     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+ };
+-use std::sync::{Arc, LazyLock, Mutex};
++use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+ 
+ use block2::{Block, RcBlock};
+ use libloading::os::unix::Library;
+@@ -40,6 +40,152 @@ mod delegate_forward;
+ use attachment::{AttachFlags, AttachLatches, Attachment};
+ pub use cursor_overlay::{poll_from_present, set_cursor_overlay};
+ 
++/// Whether Siliconium's Cmd+Tab active/hidden/occlusion fix is active.
++///
++/// Defaults to enabled; set `SIL_MTLD3D_OCCLUSION_FIX=0` to restore stock
++/// v0.15.5 occlusion handling.
++pub fn occlusion_fix_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        std::env::var_os("SIL_MTLD3D_OCCLUSION_FIX").is_none_or(|value| value != "0")
++    })
++}
++
++/// Whether the process-lifetime `NSApplication` active/hidden observers have
++/// seeded [`APP_ACTIVE`] and [`APP_HIDDEN`] from AppKit.
++static APP_STATE_OBSERVED: AtomicBool = AtomicBool::new(false);
++
++/// Lock-free mirror of `[NSApp isActive]`, optimistically `true` until AppKit
++/// reports deactivation so startup frames are never suppressed.
++static APP_ACTIVE: AtomicBool = AtomicBool::new(true);
++
++/// Lock-free mirror of `[NSApp isHidden]`, set immediately on
++/// `NSApplicationWillHideNotification` / `NSApplicationDidHideNotification` so
++/// the presenter stops calling `nextDrawable` before AppKit finishes hiding.
++static APP_HIDDEN: AtomicBool = AtomicBool::new(false);
++
++/// Monotonic counter incremented on every active foreground transition so
++/// attachments clear stale occlusion / undisplayed-present latches and arm
++/// unpaced recovery presents on the first frames back in foreground.
++static ACTIVATION_GEN: AtomicU64 = AtomicU64::new(0);
++
++/// Bounded grace window (ms) after `DidBecomeActive` during which an unmapped
++/// window (`!isVisible` / `!OcclusionState::Visible`) waits for WindowServer
++/// remap before entering `nextDrawable`, falling back to visible after 100 ms.
++pub(crate) const ACTIVATION_REMAP_GRACE_MS: u64 = 100;
++
++/// Number of unpaced `presentDrawable:` recovery frames after foreground
++/// activation or a `nextDrawable` timeout so WindowServer recycles drawables
++/// immediately across Direct-to-Display unhide transitions.
++pub(crate) const UNPACED_RECOVERY_PRESENTS: u32 = 8;
++
++/// Monotonic millisecond timestamp (+1) of the most recent `DidBecomeActive`,
++/// or `0` if none has been observed yet.
++static LAST_ACTIVATED_MS: AtomicU64 = AtomicU64::new(0);
++
++fn monotonic_ms() -> u64 {
++    static EPOCH: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
++    let ms = u64::try_from(EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
++    ms.saturating_add(1)
++}
++
++/// Whether we are within [`ACTIVATION_REMAP_GRACE_MS`] of the last foreground
++/// activation (`DidBecomeActive`).
++#[must_use]
++pub(crate) fn in_activation_remap_grace() -> bool {
++    let activated_ms = LAST_ACTIVATED_MS.load(Ordering::Acquire);
++    if activated_ms == 0 {
++        return false;
++    }
++    monotonic_ms().saturating_sub(activated_ms) < ACTIVATION_REMAP_GRACE_MS
++}
++
++/// Whether AppKit active/hidden state has been seeded by the observers.
++#[must_use]
++pub fn app_state_observed() -> bool {
++    APP_STATE_OBSERVED.load(Ordering::Acquire)
++}
++
++/// Whether the application is currently active (frontmost).
++#[must_use]
++pub fn app_is_active() -> bool {
++    APP_ACTIVE.load(Ordering::Acquire)
++}
++
++/// Whether the application is currently hidden (or entering hide).
++#[must_use]
++pub fn app_is_hidden() -> bool {
++    APP_HIDDEN.load(Ordering::Acquire)
++}
++
++/// Current foreground-activation generation.
++#[must_use]
++pub fn activation_gen() -> u64 {
++    ACTIVATION_GEN.load(Ordering::Acquire)
++}
++
++/// Combine AppKit's raw window occlusion bit with application active/hidden state
++/// and an optional post-activation window-remap grace flag.
++///
++/// - When `fix_enabled` is false (`SIL_MTLD3D_OCCLUSION_FIX=0`), preserves raw
++///   `NSWindowOcclusionState` verbatim.
++/// - When the app is hidden (`WillHide` / `DidHide` / `isHidden`), treats the
++///   window as occluded immediately so `nextDrawable` never stalls or fills
++///   snapshot slots.
++/// - When the app is active and unhidden:
++///   * During `in_remap_grace` (first ~100 ms after `DidBecomeActive`), respects
++///     `raw_occluded` so `nextDrawable` is not called on an unmapped window
++///     while WindowServer finishes unhiding and `adjustWindowLevels:YES`.
++///   * Once past `in_remap_grace`, unconditionally returns `false` so a stale
++///     macOS `NSWindowDidChangeOcclusionState(0)` can never latch a frontmost
++///     window occluded.
++/// - When inactive and unhidden (windowed or `HIDE_ON_CMDTAB=0`), defers to
++///   `raw_occluded`.
++#[must_use]
++pub(crate) const fn resolve_occluded_with_grace(
++    fix_enabled: bool,
++    raw_occluded: bool,
++    active: bool,
++    hidden: bool,
++    in_remap_grace: bool,
++) -> bool {
++    if !fix_enabled {
++        return raw_occluded;
++    }
++    if hidden {
++        true
++    } else if active {
++        if in_remap_grace { raw_occluded } else { false }
++    } else {
++        raw_occluded
++    }
++}
++
++/// Combine AppKit's raw window occlusion bit with application active/hidden state
++/// (outside the post-activation remap grace window).
++#[must_use]
++pub(crate) const fn resolve_occluded(
++    fix_enabled: bool,
++    raw_occluded: bool,
++    active: bool,
++    hidden: bool,
++) -> bool {
++    resolve_occluded_with_grace(fix_enabled, raw_occluded, active, hidden, false)
++}
++
++/// Seed and update `APP_ACTIVE` / `APP_HIDDEN` from `NSApplication` on the main thread.
++fn sync_app_state_on_main(mtm: MainThreadMarker) -> (bool, bool) {
++    use objc2_app_kit::NSApplication;
++
++    let app = NSApplication::sharedApplication(mtm);
++    let active = app.isActive();
++    let hidden = app.isHidden();
++    APP_ACTIVE.store(active, Ordering::Release);
++    APP_HIDDEN.store(hidden, Ordering::Release);
++    APP_STATE_OBSERVED.store(true, Ordering::Release);
++    (active, hidden)
++}
++
+ /// Retire the attachment record `view_handle` names. **Device teardown only.**
+ ///
+ /// The teardown path then retires that metal view, keeping it for the next
+@@ -201,14 +347,15 @@ fn install_window_tracking(att: &Arc<Attachment>) {
+     let att = Arc::clone(att);
+     run_on_main_thread_sync(move || {
+         let mtm = MainThreadMarker::new().expect("install_window_tracking runs on the main thread");
++        // Installed whether or not the view has a window yet: a reconciliation
++        // points the record at the window the view gets later, and the
++        // observer has to be there to match it from then on. Seed active/hidden
++        // state before `follow_view_window` reads initial occlusion.
++        install_occlusion_observer_once(mtm);
+         if let Some(view) = attachment::retain_view(&att, mtm) {
+             client_view_watch::watch(&att, &view, mtm);
+-            follow_view_window(&att, &view);
++            follow_view_window(&att, &view, mtm);
+         }
+-        // Installed whether or not the view has a window yet: a reconciliation
+-        // points the record at the window the view gets later, and the
+-        // observer has to be there to match it from then on.
+-        install_occlusion_observer_once();
+         install_screen_params_filter(mtm);
+         cursor_overlay::install_pointer_watch(mtm);
+     });
+@@ -223,9 +370,10 @@ fn install_window_tracking(att: &Arc<Attachment>) {
+ /// window the record holds, so a record left on the old window would miss
+ /// every change of the new one. A view in no window clears the pointer and
+ /// counts as not occluded, so a present is never suppressed on a guess; the
+-/// next reconciliation that finds a window seeds it. The same window keeps
+-/// the value the observer last wrote.
+-fn follow_view_window(att: &Attachment, view: &objc2_app_kit::NSView) {
++/// next reconciliation that finds a window seeds it. With the occlusion fix
++/// enabled, same-window reconciliations also re-sync occlusion against live
++/// `NSApp` active/hidden state so a missed notification never sticks forever.
++fn follow_view_window(att: &Attachment, view: &objc2_app_kit::NSView, mtm: MainThreadMarker) {
+     use objc2_app_kit::NSWindowOcclusionState;
+ 
+     let window = view.window();
+@@ -233,14 +381,31 @@ fn follow_view_window(att: &Attachment, view: &objc2_app_kit::NSView) {
+         .as_ref()
+         .map_or(0, |window| Retained::as_ptr(window) as usize);
+     let stored = att.window();
++    let fix_enabled = occlusion_fix_enabled();
++    let raw_occluded = window.as_ref().is_some_and(|window| {
++        !window.isVisible()
++            || !window
++                .occlusionState()
++                .contains(NSWindowOcclusionState::Visible)
++    });
++    let occluded = if fix_enabled {
++        let (active, hidden) = sync_app_state_on_main(mtm);
++        resolve_occluded_with_grace(
++            true,
++            raw_occluded,
++            active,
++            hidden,
++            in_activation_remap_grace(),
++        )
++    } else {
++        raw_occluded
++    };
+     let Some(current) = window_change(stored, current) else {
++        if fix_enabled {
++            att.set_window_occluded(occluded);
++        }
+         return;
+     };
+-    let occluded = window.as_ref().is_some_and(|window| {
+-        !window
+-            .occlusionState()
+-            .contains(NSWindowOcclusionState::Visible)
+-    });
+     att.follow_window(current, occluded);
+     info!(
+         target: LOG_TARGET,
+@@ -550,16 +715,23 @@ fn install_screen_params_filter(mtm: objc2::MainThreadMarker) {
+ /// follow it. The token is intentionally leaked for the process lifetime,
+ /// the same posture as the `NSProcessInfo` activity in
+ /// [`declare_latency_critical_activity`].
+-fn install_occlusion_observer_once() {
++fn install_occlusion_observer_once(mtm: MainThreadMarker) {
+     use core::ptr::NonNull;
+     use std::sync::Once;
+ 
+     use block2::RcBlock;
+-    use objc2_app_kit::{NSWindowDidChangeOcclusionStateNotification, NSWindowOcclusionState};
++    use objc2_app_kit::{
++        NSApplication, NSApplicationDidBecomeActiveNotification, NSApplicationDidHideNotification,
++        NSApplicationDidResignActiveNotification, NSApplicationDidUnhideNotification,
++        NSApplicationWillHideNotification, NSWindowDidChangeOcclusionStateNotification,
++        NSWindowOcclusionState,
++    };
+     use objc2_foundation::{NSNotification, NSNotificationCenter};
+ 
+     static INSTALLED: Once = Once::new();
+     INSTALLED.call_once(|| {
++        let _ = sync_app_state_on_main(mtm);
++
+         // The block captures no non-`'static` / non-`Send` state — it reads
+         // only module statics plus the live notification object — satisfying
+         // `addObserverForName:object:queue:usingBlock:`'s sendable-block
+@@ -585,7 +757,26 @@ fn install_occlusion_observer_once() {
+                 // notifications are delivered on the main thread, where the
+                 // `occlusionState` read is valid.
+                 let window = unsafe { &*(object_ptr as *const NSWindow) };
+-                let occluded = !window.occlusionState().contains(NSWindowOcclusionState::Visible);
++                let raw_occluded = !window.isVisible()
++                    || !window
++                        .occlusionState()
++                        .contains(NSWindowOcclusionState::Visible);
++                let fix_enabled = occlusion_fix_enabled();
++                let occluded = if fix_enabled {
++                    let (active, hidden) = MainThreadMarker::new().map_or_else(
++                        || (app_is_active(), app_is_hidden()),
++                        sync_app_state_on_main,
++                    );
++                    resolve_occluded_with_grace(
++                        true,
++                        raw_occluded,
++                        active,
++                        hidden,
++                        in_activation_remap_grace(),
++                    )
++                } else {
++                    raw_occluded
++                };
+                 for att in &ours {
+                     att.set_window_occluded(occluded);
+                 }
+@@ -603,9 +794,146 @@ fn install_occlusion_observer_once() {
+             center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+         };
+         core::mem::forget(token);
++
++        let become_active_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
++            autoreleasepool(|_| {
++                let generation = ACTIVATION_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
++                LAST_ACTIVATED_MS.store(monotonic_ms(), Ordering::Release);
++                if occlusion_fix_enabled() {
++                    let mtm = MainThreadMarker::new();
++                    for att in attachment::live() {
++                        // Wait for WindowServer to finish mapping the unhidden window
++                        // (bounded by ACTIVATION_REMAP_GRACE_MS = 100 ms) rather than
++                        // calling nextDrawable into an unmapped window during
++                        // adjustWindowLevels:YES.
++                        let window_ready = mtm.is_none_or(|mtm| {
++                            attachment::retain_view(&att, mtm).is_none_or(|view| {
++                                view.window().is_none_or(|w| {
++                                    w.isVisible()
++                                        && w.occlusionState()
++                                            .contains(NSWindowOcclusionState::Visible)
++                                })
++                            })
++                        });
++                        att.note_activation(generation, !window_ready);
++                    }
++                }
++                APP_HIDDEN.store(false, Ordering::Release);
++                APP_ACTIVE.store(true, Ordering::Release);
++                APP_STATE_OBSERVED.store(true, Ordering::Release);
++            });
++        });
++        let unhide_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
++            autoreleasepool(|_| {
++                let mtm = MainThreadMarker::new();
++                let active = mtm.map_or_else(app_is_active, |mtm| {
++                    NSApplication::sharedApplication(mtm).isActive()
++                });
++                if active {
++                    let generation = ACTIVATION_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
++                    LAST_ACTIVATED_MS.store(monotonic_ms(), Ordering::Release);
++                    if occlusion_fix_enabled() {
++                        for att in attachment::live() {
++                            let window_ready = mtm.is_none_or(|mtm| {
++                                attachment::retain_view(&att, mtm).is_none_or(|view| {
++                                    view.window().is_none_or(|w| {
++                                        w.isVisible()
++                                            && w.occlusionState()
++                                                .contains(NSWindowOcclusionState::Visible)
++                                    })
++                                })
++                            });
++                            att.note_activation(generation, !window_ready);
++                        }
++                    }
++                } else if occlusion_fix_enabled() {
++                    // Premature DidUnhide before SETFRONT while !active: do NOT bump
++                    // ACTIVATION_GEN or clear occlusion/undisplayed_paced blindly;
++                    // re-read each attachment's actual [window occlusionState].
++                    if let Some(mtm) = mtm {
++                        for att in attachment::live() {
++                            if let Some(view) = attachment::retain_view(&att, mtm) {
++                                let raw_occluded = view.window().is_some_and(|w| {
++                                    !w.isVisible()
++                                        || !w
++                                            .occlusionState()
++                                            .contains(NSWindowOcclusionState::Visible)
++                                });
++                                att.set_window_occluded(resolve_occluded(
++                                    true,
++                                    raw_occluded,
++                                    false,
++                                    false,
++                                ));
++                            }
++                        }
++                    }
++                }
++                APP_HIDDEN.store(false, Ordering::Release);
++                APP_ACTIVE.store(active, Ordering::Release);
++                APP_STATE_OBSERVED.store(true, Ordering::Release);
++            });
++        });
++        let resign_active_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
++            autoreleasepool(|_| {
++                APP_ACTIVE.store(false, Ordering::Release);
++                APP_STATE_OBSERVED.store(true, Ordering::Release);
++            });
++        });
++        let hide_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
++            autoreleasepool(|_| {
++                APP_HIDDEN.store(true, Ordering::Release);
++                APP_ACTIVE.store(false, Ordering::Release);
++                APP_STATE_OBSERVED.store(true, Ordering::Release);
++                if occlusion_fix_enabled() {
++                    for att in attachment::live() {
++                        att.set_window_occluded(true);
++                    }
++                }
++            });
++        });
++
++        // SAFETY: AppKit-exported notification-name constants; blocks capture
++        // no non-`'static`/non-`Send` state and tokens are leaked for process
++        // lifetime like the occlusion observer above.
++        unsafe {
++            core::mem::forget(center.addObserverForName_object_queue_usingBlock(
++                Some(NSApplicationDidBecomeActiveNotification),
++                None,
++                None,
++                &become_active_block,
++            ));
++            core::mem::forget(center.addObserverForName_object_queue_usingBlock(
++                Some(NSApplicationDidUnhideNotification),
++                None,
++                None,
++                &unhide_block,
++            ));
++            core::mem::forget(center.addObserverForName_object_queue_usingBlock(
++                Some(NSApplicationDidResignActiveNotification),
++                None,
++                None,
++                &resign_active_block,
++            ));
++            core::mem::forget(center.addObserverForName_object_queue_usingBlock(
++                Some(NSApplicationWillHideNotification),
++                None,
++                None,
++                &hide_block,
++            ));
++            core::mem::forget(center.addObserverForName_object_queue_usingBlock(
++                Some(NSApplicationDidHideNotification),
++                None,
++                None,
++                &hide_block,
++            ));
++        }
++
+         info!(
+             target: LOG_TARGET,
+-            "present: installed NSWindowDidChangeOcclusionState observer (occluded presents skip nextDrawable)",
++            "present: installed NSWindowDidChangeOcclusionState and NSApplication lifecycle \
++             observers (occluded/hidden presents skip nextDrawable; fix={})",
++            occlusion_fix_enabled(),
+         );
+     });
+ }
+@@ -2414,7 +2742,7 @@ fn refresh_attachment_on_main(att: &Arc<Attachment>) {
+     // the recurring main-thread pass, so it is where the install is retried;
+     // once it has landed the retry is one relaxed load.
+     install_screen_params_filter(mtm);
+-    follow_view_window(att, &view_obj);
++    follow_view_window(att, &view_obj, mtm);
+     let screen = view_obj
+         .window()
+         .and_then(|w| w.screen())
+diff --git a/unix/unix/src/metal/macdrv/attachment.rs b/unix/unix/src/metal/macdrv/attachment.rs
+index b3a6a59..1d0eace 100644
+--- a/unix/unix/src/metal/macdrv/attachment.rs
++++ b/unix/unix/src/metal/macdrv/attachment.rs
+@@ -278,6 +278,11 @@ pub struct Attachment {
+     /// are in place and cleared before they are removed, both on the encoder
+     /// thread, so a frame that reads `true` always finds a table to bind.
+     gamma_active: AtomicBool,
++    /// Last foreground-activation generation observed by this record.
++    last_activation_gen: AtomicU64,
++    /// Remaining unpaced `presentDrawable:` recovery frames after foreground
++    /// activation or a `nextDrawable` timeout.
++    unpaced_recovery_remaining: AtomicU32,
+ }
+ 
+ impl Attachment {
+@@ -312,6 +317,8 @@ impl Attachment {
+             panel_display: AtomicU32::new(0),
+             drawable_capped: AtomicBool::new(false),
+             gamma_active: AtomicBool::new(false),
++            last_activation_gen: AtomicU64::new(0),
++            unpaced_recovery_remaining: AtomicU32::new(0),
+         }
+     }
+ 
+@@ -453,6 +460,89 @@ impl Attachment {
+         self.window_occluded.store(occluded, Ordering::Relaxed);
+     }
+ 
++    /// Clear any accumulated undisplayed-present streak (e.g. on foreground activation).
++    pub fn reset_undisplayed_paced(&self) {
++        self.undisplayed_paced.store(0, Ordering::Relaxed);
++    }
++
++    /// Arm at least `frames` unpaced `presentDrawable:` recovery presents.
++    pub fn arm_unpaced_recovery(&self, frames: u32) {
++        self.unpaced_recovery_remaining
++            .fetch_max(frames, Ordering::AcqRel);
++    }
++
++    /// Whether unpaced recovery presents are currently armed.
++    #[must_use]
++    pub fn has_unpaced_recovery(&self) -> bool {
++        self.unpaced_recovery_remaining.load(Ordering::Acquire) > 0
++    }
++
++    /// Consume one unpaced recovery present slot, returning `true` if this
++    /// frame should use plain `presentDrawable:` instead of `afterMinimumDuration:`.
++    #[must_use]
++    pub fn take_unpaced_recovery(&self) -> bool {
++        loop {
++            let cur = self.unpaced_recovery_remaining.load(Ordering::Acquire);
++            if cur == 0 {
++                return false;
++            }
++            if self
++                .unpaced_recovery_remaining
++                .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
++                .is_ok()
++            {
++                return true;
++            }
++        }
++    }
++
++    /// Record a foreground activation directly from `DidBecomeActive`, setting
++    /// `window_occluded` to `waiting_for_remap` until the window maps (or the
++    /// bounded remap grace window expires) and arming unpaced recovery presents.
++    pub fn note_activation(&self, generation: u64, waiting_for_remap: bool) {
++        self.last_activation_gen
++            .store(generation, Ordering::Relaxed);
++        self.window_occluded
++            .store(waiting_for_remap, Ordering::Release);
++        self.undisplayed_paced.store(0, Ordering::Relaxed);
++        self.arm_unpaced_recovery(super::UNPACED_RECOVERY_PRESENTS);
++    }
++
++    /// When the foreground-activation generation has advanced, clear stale
++    /// occlusion and undisplayed-present state and arm unpaced recovery presents
++    /// so returning to the game starts cleanly on the first frame.
++    pub fn sync_activation(&self, generation: u64) {
++        if self.last_activation_gen.load(Ordering::Relaxed) != generation {
++            self.last_activation_gen
++                .store(generation, Ordering::Relaxed);
++            self.window_occluded.store(false, Ordering::Relaxed);
++            self.undisplayed_paced.store(0, Ordering::Relaxed);
++            self.arm_unpaced_recovery(super::UNPACED_RECOVERY_PRESENTS);
++        }
++    }
++
++    /// Effective occlusion state combining window occlusion with `NSApp`
++    /// active/hidden state when the Cmd+Tab occlusion fix is active.
++    #[must_use]
++    pub fn effective_occluded(&self) -> bool {
++        if !super::occlusion_fix_enabled() || !super::app_state_observed() {
++            return self.window_occluded();
++        }
++        let hidden = super::app_is_hidden();
++        let active = super::app_is_active();
++        let in_remap_grace = active && !hidden && super::in_activation_remap_grace();
++        if active && !hidden && !in_remap_grace {
++            self.sync_activation(super::activation_gen());
++        }
++        super::resolve_occluded_with_grace(
++            true,
++            self.window_occluded(),
++            active,
++            hidden,
++            in_remap_grace,
++        )
++    }
++
+     /// The live EDR headroom the main thread last published.
+     #[must_use]
+     pub fn headroom(&self) -> f32 {
+diff --git a/unix/unix/src/metal/macdrv/tests.rs b/unix/unix/src/metal/macdrv/tests.rs
+index 1f9402d..ce47988 100644
+--- a/unix/unix/src/metal/macdrv/tests.rs
++++ b/unix/unix/src/metal/macdrv/tests.rs
+@@ -757,3 +757,41 @@ fn a_block_run_after_the_hop_gave_up_leaves_the_work_alone() {
+         "the late run found the run taken and did not reach the work"
+     );
+ }
++
++#[test]
++fn resolve_occluded_with_grace_protects_unhide_remap_window() {
++    use super::resolve_occluded_with_grace;
++
++    // During the ~100 ms post-activation remap grace window, an unmapped window
++    // (`raw_occluded=true`) stays skipped so `nextDrawable` is not called while
++    // WindowServer finishes mapping/adjustWindowLevels.
++    assert!(resolve_occluded_with_grace(true, true, true, false, true));
++    // As soon as WindowServer marks the window visible (`raw_occluded=false`),
++    // presenting resumes immediately even inside the grace window.
++    assert!(!resolve_occluded_with_grace(true, false, true, false, true));
++    // Once the grace window expires (`in_remap_grace=false`), active-never-occluded
++    // restores foreground presenting even if AppKit never delivered OcclusionState(Visible).
++    assert!(!resolve_occluded_with_grace(true, true, true, false, false));
++}
++
++#[test]
++fn resolve_occluded_enforces_active_and_hidden_rules() {
++    use super::resolve_occluded;
++
++    // Kill switch (SIL_MTLD3D_OCCLUSION_FIX=0): raw occlusion passes through unchanged.
++    assert!(!resolve_occluded(false, false, false, true));
++    assert!(resolve_occluded(false, true, true, false));
++
++    // Hidden app always short-circuits as occluded even before AppKit delivers OcclusionState(0).
++    assert!(resolve_occluded(true, false, false, true));
++    assert!(resolve_occluded(true, false, true, true));
++    assert!(resolve_occluded(true, true, false, true));
++
++    // Active unhidden app NEVER latches occluded even if macOS delivers stale OcclusionState(0).
++    assert!(!resolve_occluded(true, true, true, false));
++    assert!(!resolve_occluded(true, false, true, false));
++
++    // Inactive unhidden (windowed / HIDE_ON_CMDTAB=0) respects raw occlusion state.
++    assert!(!resolve_occluded(true, false, false, false));
++    assert!(resolve_occluded(true, true, false, false));
++}
+diff --git a/unix/unix/src/metal/presenter.rs b/unix/unix/src/metal/presenter.rs
+index 65be5e7..af6a797 100644
+--- a/unix/unix/src/metal/presenter.rs
++++ b/unix/unix/src/metal/presenter.rs
+@@ -288,18 +288,52 @@ pub fn pacing(attachment: Option<&attachment::Attachment>) -> Option<Duration> {
+ 
+ /// The pace the presenter holds a present into `att`'s window to itself, `None` if it does not.
+ ///
+-/// A paced present into an occluded window, or into a visible one whose
+-/// recent paced presents the display all let go unshown, has nothing on
+-/// screen to count its duration from, so the presenter keeps it on its own
+-/// clock. Into a window that displays, the display keeps the pace.
+-fn own_clock_pace(att: &attachment::Attachment) -> Option<Duration> {
+-    if att.window_occluded() || att.displays_nothing() {
++/// A paced present into an occluded/hidden window, an inactive background
++/// window (where macOS may drop `presentedTime` callbacks), or a visible one
++/// whose recent paced presents the display all let go unshown has nothing on
++/// screen reliably counting its duration, so the presenter keeps it on its own
++/// clock. Into an active window that displays, the display keeps the pace.
++fn own_clock_pace_for(
++    att: &attachment::Attachment,
++    fix_enabled: bool,
++    observed: bool,
++    active: bool,
++    hidden: bool,
++    in_remap_grace: bool,
++) -> Option<Duration> {
++    let occluded = if fix_enabled && observed {
++        super::macdrv::resolve_occluded_with_grace(
++            true,
++            att.window_occluded(),
++            active,
++            hidden,
++            in_remap_grace,
++        )
++    } else {
++        att.window_occluded()
++    };
++    let background_unhidden = fix_enabled && observed && !active && !hidden;
++    let recovering_unpaced = fix_enabled && att.has_unpaced_recovery();
++    if occluded || att.displays_nothing() || background_unhidden || recovering_unpaced {
+         pacing(Some(att))
+     } else {
+         None
+     }
+ }
+ 
++fn own_clock_pace(att: &attachment::Attachment) -> Option<Duration> {
++    let fix_enabled = super::macdrv::occlusion_fix_enabled();
++    let observed = super::macdrv::app_state_observed();
++    let active = super::macdrv::app_is_active();
++    let hidden = super::macdrv::app_is_hidden();
++    let in_remap_grace =
++        fix_enabled && observed && active && !hidden && super::macdrv::in_activation_remap_grace();
++    if fix_enabled && observed && active && !hidden && !in_remap_grace {
++        att.sync_activation(super::macdrv::activation_gen());
++    }
++    own_clock_pace_for(att, fix_enabled, observed, active, hidden, in_remap_grace)
++}
++
+ /// What a submit does about the pending present that reads the back buffer.
+ #[derive(Debug, PartialEq, Eq)]
+ enum Decision {
+@@ -934,19 +968,28 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+         return true;
+     }
+     // Read again after the hold: a window shown meanwhile takes this present.
+-    if let Some(att) = attachment.as_ref().filter(|att| att.window_occluded())
+-        && !state.present_occluded
+-    {
+-        // Window fully occluded: the compositor is not recycling drawables,
+-        // so `nextDrawable` would block its full timeout for nothing that
+-        // reaches the screen. The render work committed already; the frame
+-        // is simply not shown. `debug.presentOccluded` presents anyway, so
+-        // the test suite, whose windows stay hidden, runs this path.
++    let occluded = attachment.as_deref().map_or_else(
++        || {
++            super::macdrv::occlusion_fix_enabled()
++                && super::macdrv::app_state_observed()
++                && super::macdrv::app_is_hidden()
++        },
++        attachment::Attachment::effective_occluded,
++    );
++    if occluded && !state.present_occluded {
++        // Window occluded or application hidden: the compositor is not
++        // recycling drawables, so `nextDrawable` would block its full timeout
++        // for nothing that reaches the screen (and flood snapshot slots). The
++        // render work committed already; the frame is simply not shown.
++        // `debug.presentOccluded` presents anyway, so the test suite, whose
++        // windows stay hidden, runs this path.
+         mtld3d_shared::crumb!("present:occluded-skip", layer.raw());
+         // The skipped present still counts towards the reconciliation that
+         // re-reads the view's window: Wine may have moved the view out of
+         // the occluded window into a shown one. No lock is held here.
+-        attachment::count_present(att);
++        if let Some(att) = attachment.as_ref() {
++            attachment::count_present(att);
++        }
+         drop_occluded(state, seq);
+         return true;
+     }
+@@ -978,9 +1021,25 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+     // captured in the log without manual timing.
+     state.note_stall(drawable.is_none());
+     let Some(drawable) = drawable else {
+-        // Visible, yet no drawable within the timeout: a rare compositor
+-        // stall, or an occlusion signal that has not propagated yet. The
+-        // frame is dropped; its render work is committed already.
++        // Visible, yet no drawable within the timeout: arm unpaced recovery
++        // presents so WindowServer recycles drawables immediately, and log
++        // once while active so silent 1 FPS stalls are never invisible.
++        if super::macdrv::occlusion_fix_enabled() {
++            let active_unhidden = !super::macdrv::app_state_observed()
++                || (super::macdrv::app_is_active() && !super::macdrv::app_is_hidden());
++            if let Some(att) = attachment.as_deref() {
++                att.arm_unpaced_recovery(super::macdrv::UNPACED_RECOVERY_PRESENTS);
++            }
++            if active_unhidden {
++                mtld3d_shared::log_once_warn!(
++                    target: LOG_TARGET,
++                    "presenter: nextDrawable timed out while active and unhidden (wait={}ms); \
++                     falling back to {} unpaced presents for recovery",
++                    drawable_wait_ns / 1_000_000,
++                    super::macdrv::UNPACED_RECOVERY_PRESENTS,
++                );
++            }
++        }
+         mtld3d_shared::crumb!("present:nodrawable", seq, drawable_wait_ns);
+         drop_unshown(state, seq);
+         return true;
+@@ -1014,6 +1073,15 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+     };
+     let label = objc2_foundation::NSString::from_str(&format!("mtld3d-present-{seq:#x}"));
+     cb.setLabel(Some(&label));
++    let fix_enabled = super::macdrv::occlusion_fix_enabled();
++    let background_unhidden = fix_enabled
++        && super::macdrv::app_state_observed()
++        && !super::macdrv::app_is_active()
++        && !super::macdrv::app_is_hidden();
++    let recovery_unpaced = fix_enabled
++        && attachment
++            .as_deref()
++            .is_some_and(attachment::Attachment::take_unpaced_recovery);
+     let paced = command::encode_present(
+         &cb,
+         &drawable,
+@@ -1023,6 +1091,7 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+             source: &source,
+             seq,
+             drawable_wait_ns,
++            background_unhidden: background_unhidden || recovery_unpaced,
+         },
+     );
+     // A present that waits for the display finishes its frame once it is on
+@@ -1095,9 +1164,15 @@ fn resolve_when_presented(
+ ) {
+     let handler = RcBlock::new(
+         move |drawable: core::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+-            // A window that reads occluded displays nothing by design and is
+-            // held for that already; only a visible one's presents count.
+-            if let Some(att) = attachment.as_deref().filter(|att| !att.window_occluded()) {
++            // A window that reads occluded or is in the background displays
++            // nothing by design and is held for that already; only an active
++            // visible window's presents count towards `displays_nothing`.
++            let foreground_active = !super::macdrv::occlusion_fix_enabled()
++                || !super::macdrv::app_state_observed()
++                || super::macdrv::app_is_active();
++            if foreground_active
++                && let Some(att) = attachment.as_deref().filter(|att| !att.effective_occluded())
++            {
+                 // SAFETY: Metal invokes the block with the presented
+                 // drawable; the pointer is valid for the handler's duration.
+                 let displayed = unsafe { drawable.as_ref() }.presentedTime() > 0.0;
+diff --git a/unix/unix/src/metal/presenter/tests.rs b/unix/unix/src/metal/presenter/tests.rs
+index c92c293..e46d0b3 100644
+--- a/unix/unix/src/metal/presenter/tests.rs
++++ b/unix/unix/src/metal/presenter/tests.rs
+@@ -660,3 +660,88 @@ fn an_occluded_drop_keeps_the_presents_behind_it_owed() {
+     assert_eq!(floor.load(Ordering::Acquire), 5);
+     drop(committed);
+ }
++
++#[test]
++fn own_clock_pace_and_activation_sync_cover_cmdtab_transitions() {
++    let view = 0x5555_1234_usize;
++    let att = super::attachment::register(
++        view,
++        0x6666_1234,
++        &super::attachment::AttachLatches {
++            hwnd: 0x300,
++            flags: super::attachment::AttachFlags::empty(),
++            color_space: mtld3d_shared::mtl::ColorSpacePolicy::Passthrough,
++            pacing_bits: 0,
++            backing_scale: 1,
++            backing_scale_sink: 0,
++            cursor_kick_sink: 0,
++            client_surface_request_sink: 0,
++            client_surface: 0,
++        },
++    );
++    let cap = Duration::from_secs_f64(1.0 / 160.0);
++    att.set_min_present_duration(cap.as_secs_f64());
++
++    // Foreground active app stays display-paced even with stale window_occluded=true
++    // once outside the post-activation remap grace window.
++    att.set_window_occluded(true);
++    assert_eq!(own_clock_pace_for(&att, true, true, true, false, false), None);
++
++    // Inside the ~100 ms post-activation remap grace window, an unmapped window
++    // stays presenter-paced/skipped until WindowServer reports it visible.
++    assert_eq!(
++        own_clock_pace_for(&att, true, true, true, false, true),
++        Some(cap)
++    );
++
++    // Hidden app switches immediately to presenter-clock pacing even if window_occluded=false.
++    att.set_window_occluded(false);
++    assert_eq!(
++        own_clock_pace_for(&att, true, true, false, true, false),
++        Some(cap)
++    );
++
++    // Inactive unhidden (windowed / HIDE_ON_CMDTAB=0) uses presenter-clock pacing.
++    assert_eq!(
++        own_clock_pace_for(&att, true, true, false, false, false),
++        Some(cap)
++    );
++
++    // Foreground activation generation clears stale occlusion & undisplayed_paced
++    // streak and arms UNPACED_RECOVERY_PRESENTS unpaced frames before returning to
++    // display-paced presentation.
++    att.set_window_occluded(true);
++    for _ in 0..super::attachment::UNDISPLAYED_PACED_LIMIT {
++        att.note_paced_present(false);
++    }
++    assert!(att.displays_nothing());
++    att.sync_activation(1);
++    assert!(!att.window_occluded());
++    assert!(!att.displays_nothing());
++    assert!(att.has_unpaced_recovery());
++    for _ in 0..crate::metal::macdrv::UNPACED_RECOVERY_PRESENTS {
++        assert_eq!(
++            own_clock_pace_for(&att, true, true, true, false, false),
++            Some(cap)
++        );
++        assert!(att.take_unpaced_recovery());
++    }
++    assert!(!att.has_unpaced_recovery());
++    assert!(!att.take_unpaced_recovery());
++    assert_eq!(own_clock_pace_for(&att, true, true, true, false, false), None);
++
++    // note_activation with waiting_for_remap=true holds occlusion during remap grace
++    // and arms unpaced recovery; nextDrawable timeout recovery also arms 8 frames.
++    att.note_activation(2, true);
++    assert!(att.window_occluded());
++    assert!(att.has_unpaced_recovery());
++    assert_eq!(
++        own_clock_pace_for(&att, true, true, true, false, true),
++        Some(cap)
++    );
++    while att.take_unpaced_recovery() {}
++    att.arm_unpaced_recovery(crate::metal::macdrv::UNPACED_RECOVERY_PRESENTS);
++    assert!(att.has_unpaced_recovery());
++
++    super::attachment::unregister(view);
++}

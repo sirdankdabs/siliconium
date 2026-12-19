@@ -1,0 +1,102 @@
+# Siliconium: Unified controller environment, SDL2 winebus verification, and
+# diagnostic logging for DX12 / GPTK 4 CrossArchitecture & Rosetta pipelines.
+#
+# Why SDL_JOYSTICK_HIDAPI is NEVER forced to 0:
+#   - Wine 12's background winedevice.exe runs with LSUIElement=1 and no
+#     NSApplication; SDL 2.32.10's MFI (GCController) backend cannot discover
+#     Bluetooth pads without an active app lifecycle, while DARWIN IOKit skips
+#     controllers supported by GCController.
+#   - When macOS Input Monitoring is absent, SDL2's HIDAPI driver fails
+#     IOHIDDeviceOpen cleanly on Bluetooth (leaving device->driver == NULL)
+#     without blocking wired USB controllers. Forcing SDL_JOYSTICK_HIDAPI=0
+#     needlessly breaks wired USB PS4/PS5/Switch controllers too.
+#   - PS4 Bluetooth rumble (report 0x11) is opt-in (SIL_PS4_BT_RUMBLE=1) to
+#     prevent Bluetooth disconnects, third-party clone stalls, and CrossArch
+#     sync-rumble hitches while keeping wired USB rumble working.
+
+sil_ca_probe_input_monitoring() {
+  case "${SIL_INPUT_MONITORING:-}" in
+    0|1) printf '%s\n' "$SIL_INPUT_MONITORING"; return 0 ;;
+  esac
+  local xs="${SIL_XCODE_SELECT_BIN:-/usr/bin/xcode-select}"
+  local py="${SIL_PYTHON3_BIN:-/usr/bin/python3}"
+  # /usr/bin/python3 on macOS is an xcselect shim; guard with xcode-select -p
+  # so Macs without Xcode Command Line Tools never hit a failing stub or prompt.
+  if [ -x "$xs" ] && "$xs" -p >/dev/null 2>&1 && [ -x "$py" ]; then
+    if "$py" -I -c 'import ctypes, sys; cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"); cg.CGPreflightListenEventAccess.restype = ctypes.c_bool; sys.exit(0 if cg.CGPreflightListenEventAccess() else 1)' 2>/dev/null; then
+      printf '1\n'
+      return 0
+    fi
+    printf '0\n'
+    return 0
+  fi
+  printf 'unknown\n'
+}
+
+sil_ca_setup_controller_env() {
+  local im
+  im=$(sil_ca_probe_input_monitoring)
+  export SIL_INPUT_MONITORING="$im"
+
+  export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS="${SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:-1}"
+
+  # Never force SDL_JOYSTICK_HIDAPI=0; only honor an explicit caller override.
+  if [ "${SDL_JOYSTICK_HIDAPI:-}" != "0" ]; then
+    export SDL_JOYSTICK_HIDAPI_PS4="${SDL_JOYSTICK_HIDAPI_PS4:-1}"
+    export SDL_JOYSTICK_HIDAPI_PS5="${SDL_JOYSTICK_HIDAPI_PS5:-1}"
+    export SDL_JOYSTICK_HIDAPI_SWITCH="${SDL_JOYSTICK_HIDAPI_SWITCH:-1}"
+
+    # PS4 BT rumble is opt-in (SIL_PS4_BT_RUMBLE=1 or explicit SDL override)
+    # for Bluetooth stability and third-party DS4 clone safety.
+    if [ -n "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE+x}" ]; then
+      export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE
+    elif [ "${SIL_PS4_BT_RUMBLE:-0}" = "1" ]; then
+      export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1
+    fi
+
+    # Keep PS5 BT rumble on by default unless explicitly opted out via SIL_PS5_BT_RUMBLE=0.
+    if [ -n "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE+x}" ]; then
+      export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE
+    elif [ "${SIL_PS5_BT_RUMBLE:-1}" != "0" ]; then
+      export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1
+    fi
+  fi
+}
+
+sil_ca_winebus_has_sdl() {   # <engine_dir>
+  local wb="${1:-}/lib/wine/aarch64-unix/winebus.so"
+  [ -f "$wb" ] || return 1
+  # Guard LHS with || true so grep -Fq's early exit never triggers SIGPIPE under set -o pipefail.
+  { /usr/bin/strings "$wb" 2>/dev/null || true; } | grep -Fq 'SDL_Init'
+}
+
+sil_ca_controller_log_summary() {   # [engine_dir]
+  local eng="${1:-}" im hid ps4r wbs="missing"
+  im="${SIL_INPUT_MONITORING:-}"
+  case "$im" in
+    0|1|unknown) ;;
+    *) im=$(sil_ca_probe_input_monitoring) ;;
+  esac
+  if [ -n "${SDL_JOYSTICK_HIDAPI+x}" ] && [ -n "${SDL_JOYSTICK_HIDAPI}" ]; then
+    hid="$SDL_JOYSTICK_HIDAPI"
+  else
+    hid="auto"
+  fi
+  ps4r="${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:-0}"
+  if [ -n "$eng" ]; then
+    if [ -f "$eng/lib/wine/aarch64-unix/winebus.so" ]; then
+      if sil_ca_winebus_has_sdl "$eng"; then
+        wbs="1"
+      else
+        wbs="0"
+      fi
+    elif [ -f "$eng/lib/wine/x86_64-unix/winebus.so" ]; then
+      if { /usr/bin/strings "$eng/lib/wine/x86_64-unix/winebus.so" 2>/dev/null || true; } | grep -Fq 'SDL_Init'; then
+        wbs="1"
+      else
+        wbs="0"
+      fi
+    fi
+  fi
+  printf 'input_mon=%s sdl_hidapi=%s ps4_rumble=%s winebus_sdl=%s' "$im" "$hid" "$ps4r" "$wbs"
+}

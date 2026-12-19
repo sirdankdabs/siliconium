@@ -58,8 +58,6 @@ let gamePID: Int32 = {
     }
     exit(0)
 }()
-// Ghosts: no executable name, or one of Ghosts' (its multiplayer passes iw6mp64_ship.exe)
-let isGhosts = args.count == 4 || args[4].lowercased().hasPrefix("iw6")
 // iw6-restore.exe's target: the program the game's process runs (names may be
 // a ':' list: a fix's executable or the game's own)
 let restoreTarget: String? = args.count == 5 ? (args[4].contains(":") ? (windowsProgram(gamePID) ?? String(args[4].split(separator: ":").last!)) : args[4]) : nil
@@ -160,8 +158,60 @@ let resident: Process? = {
     !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.screencaptureui").isEmpty
 }
 
+/// True when the game currently owns a fullscreen or full-screen borderless
+/// window covering an active display (matching winemac's WineWindow.fullscreen
+/// guard so genuine desktop/titlebar windows stay visible on Cmd-Tab).
+let gameCoversScreen: @MainActor @Sendable () -> Bool = {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+        return false
+    }
+    var screens: [CGRect] = []
+    var displayCount: UInt32 = 0
+    if CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 {
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        if CGGetActiveDisplayList(displayCount, &displays, &displayCount) == .success {
+            for id in displays.prefix(Int(displayCount)) {
+                screens.append(CGDisplayBounds(id))
+            }
+        }
+    }
+    if screens.isEmpty {
+        screens.append(CGDisplayBounds(CGMainDisplayID()))
+    }
+    // Additive notched MacBook Pro below-notch safe area (where borderless
+    // fullscreen below the camera housing has y = top inset, h = full - inset).
+    if #available(macOS 12.0, *) {
+        for screen in NSScreen.screens where screen.safeAreaInsets.top > 0 {
+            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { continue }
+            let cg = CGDisplayBounds(CGDirectDisplayID(num.uint32Value))
+            let inset = screen.safeAreaInsets.top
+            screens.append(CGRect(x: cg.origin.x, y: cg.origin.y + inset, width: cg.width, height: cg.height - inset))
+        }
+    }
+    for info in list {
+        guard (info[kCGWindowOwnerPID as String] as? Int32) == gamePID,
+              let bounds = info[kCGWindowBounds as String] as? [String: Any],
+              let x = bounds["X"] as? Double, let y = bounds["Y"] as? Double,
+              let width = bounds["Width"] as? Double, let height = bounds["Height"] as? Double else { continue }
+        let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+        if layer > 0 && width >= 640 && height >= 480 { return true }
+        for screen in screens {
+            if abs(width - Double(screen.width)) <= 2.0
+                && abs(height - Double(screen.height)) <= 2.0
+                && abs(x - Double(screen.origin.x)) <= 2.0
+                && abs(y - Double(screen.origin.y)) <= 2.0 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 // The game has been the active app at least once (its first frames drawn)
 var wasFront = false
+var isFront = false
+var lastFrontAt: Date?
+var pendingHide: DispatchWorkItem?
 // SIL_RESTORE_GAMMA_ON_DEACTIVATE=1 (Call of Duty 1 / United Offensive):
 // id Tech 3 sets a ~2x overbright hardware gamma ramp via SetDeviceGammaRamp
 // once at startup. Without display capture (CaptureDisplaysForFullscreen=n),
@@ -170,18 +220,29 @@ var wasFront = false
 // macOS ColorSync settings whenever another app takes focus or the game ends;
 // winemac's SIL_REAPPLY_GAMMA=1 re-applies the game's ramp on Cmd-Tab back.
 let restoreGammaOnDeactivate = ProcessInfo.processInfo.environment["SIL_RESTORE_GAMMA_ON_DEACTIVATE"] == "1"
+let hideOnDeactivate = ProcessInfo.processInfo.environment["SIL_HIDE_ON_DEACTIVATE"] != "0"
 var gammaRestored = false
 let updateVisibility: @MainActor @Sendable () -> Void = {
     let front = workspace.frontmostApplication
     if front?.processIdentifier == gamePID {
+        pendingHide?.cancel()
+        pendingHide = nil
+        if !isFront {
+            isFront = true
+            lastFrontAt = Date()
+        }
         wasFront = true
         gammaRestored = false
         restoreOnActivation()
     } else if isSystemOverlay(front) || isScreenCaptureActive() {
         // Keep the fullscreen game visible and un-minimized while the user
         // takes a screenshot or uses the screen recording overlay.
+        isFront = false
         pending?.cancel()
+        pendingHide?.cancel()
+        pendingHide = nil
     } else {
+        isFront = false
         pending?.cancel()
         if restoreGammaOnDeactivate && !gammaRestored {
             CGDisplayRestoreColorSyncSettings()
@@ -193,15 +254,33 @@ let updateVisibility: @MainActor @Sendable () -> Void = {
         // behind the other app (Ghosts; and every game once the display was
         // no longer captured, 2026-11-24). Cmd-Tab back shows it again (macOS
         // unhides an app it activates) and the window is restored above.
-        // Ghosts at any time; the others only once they have been in front:
-        // hiding Call of Duty 2 while it started (Siliconium still in front)
-        // froze it before its first frame.
-        // (A fallback since 2026-11-24: winemac hides the game itself,
-        // SIL_HIDE_ON_DEACTIVATE in launch.sh. This hide is asynchronous and
-        // came too late or not at all in a BO2 run: this helper sits at
-        // priority 4 while Game Mode is on.)
-        if isGhosts || wasFront, let game = NSRunningApplication(processIdentifier: gamePID), !game.isActive, !game.isHidden {
-            _ = game.hide()
+        // Hide only once the game has been in front for >= 3.0 s (matching
+        // winemac.so's post-activation guard so rapid switches are never
+        // double-hidden) and defer fallback game.hide() by 200 ms on a
+        // cancellable DispatchWorkItem so winemac.so hides once cleanly
+        // without double-hiding. Respect SIL_HIDE_ON_DEACTIVATE=0 so
+        // HIDE_ON_CMDTAB=0 keeps the game visible for Discord/OBS capture.
+        if hideOnDeactivate && wasFront,
+           let since = lastFrontAt, Date().timeIntervalSince(since) >= 3.0,
+           pendingHide == nil {
+            let work = DispatchWorkItem {
+                MainActor.assumeIsolated {
+                    pendingHide = nil
+                    let currentFront = workspace.frontmostApplication
+                    if currentFront?.processIdentifier == gamePID
+                        || isSystemOverlay(currentFront)
+                        || isScreenCaptureActive() {
+                        return
+                    }
+                    if hideOnDeactivate && gameCoversScreen(),
+                       let game = NSRunningApplication(processIdentifier: gamePID),
+                       !game.isActive, !game.isHidden {
+                        _ = game.hide()
+                    }
+                }
+            }
+            pendingHide = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200), execute: work)
         }
     }
 }
@@ -325,6 +404,7 @@ MainActor.assumeIsolated { updateVisibility() }
 CFRunLoopRun()
 if restoreGammaOnDeactivate { CGDisplayRestoreColorSyncSettings() }
 pending?.cancel()
+pendingHide?.cancel()
 try? residentInput.fileHandleForWriting.close()
 bringFront?.invalidate()
 checkGame.invalidate()

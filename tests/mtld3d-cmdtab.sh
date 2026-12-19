@@ -1,7 +1,8 @@
 #!/bin/bash
-# Isolated unit and end-to-end tests for universal conditional mtld3d unpaced
-# Cmd+Tab handling across all affected D3D9 titles. No Wine, network, UI, host
-# defaults, or real user game profiles are touched.
+# Isolated binary, unit, and end-to-end tests for mtld3d v0.15.5 Cmd+Tab
+# active/hidden/occlusion handling and preserved sub-ms Metal frame pacing
+# across all mtld3d D3D9 titles. No Wine, network, UI, host defaults, or real
+# user game profiles are touched.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,7 +15,133 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # ==============================================================================
-# PART 1: Direct unit tests of real helpers extracted from kit/launch.sh
+# PART 1: Rebuilt mtld3d.so binary, patch hygiene, Rosetta x86_64 dlopen & ABI
+# ==============================================================================
+mtld3d_so="$sourceKit/payload/mtld3d/x86_64-unix/mtld3d.so"
+mtld3d_patch="$sourceKit/patches/mtld3d-cmdtab-occlusion-v0.15.5.patch"
+mtld3d_vblank_patch="$sourceKit/patches/mtld3d-vblank-guard-v0.15.5.patch"
+mtld3d_prewarm_patch="$sourceKit/patches/mtld3d-bg-prewarm-v0.15.5.patch"
+
+[ -f "$mtld3d_so" ] && [ -x "$mtld3d_so" ]
+[ -f "$mtld3d_patch" ] && [ -s "$mtld3d_patch" ]
+[ -f "$mtld3d_vblank_patch" ] && [ -s "$mtld3d_vblank_patch" ]
+[ -f "$mtld3d_prewarm_patch" ] && [ -s "$mtld3d_prewarm_patch" ]
+
+# Architecture: thin x86_64 (Rosetta Wine unixlib).
+lipo_out=$(lipo -info "$mtld3d_so")
+[[ "$lipo_out" = *"Non-fat file:"*"is architecture: x86_64" ]]
+
+# Install name: @rpath/mtld3d.so.
+id_out=$(otool -D "$mtld3d_so")
+[[ "$id_out" = *"@rpath/mtld3d.so"* ]]
+
+# Deployment target: minos <= 15.0.
+minos=$(otool -l "$mtld3d_so" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /minos /{print $2; exit}')
+/usr/bin/python3 -I - "$minos" <<'PY'
+import sys
+ver = tuple(int(x) for x in sys.argv[1].split("."))
+assert ver <= (15, 0), f"mtld3d.so minos {sys.argv[1]} > 15.0"
+PY
+
+# Strict ad-hoc code signature.
+codesign --verify --strict "$mtld3d_so"
+
+# Zero host path leaks (/Users/ or /Volumes/) in binary or patches.
+leaks=$(strings -a "$mtld3d_so" | grep -cE '/Users/|/Volumes/' || true)
+[ "$leaks" -eq 0 ]
+for pf in "$mtld3d_patch" "$mtld3d_vblank_patch" "$mtld3d_prewarm_patch"; do
+  patch_leaks=$(grep -cE '/Users/|/Volumes/' "$pf" || true)
+  [ "$patch_leaks" -eq 0 ]
+done
+
+# Required fix markers, AppKit lifecycle notifications, and preserved DXSO float clamps.
+LC_ALL=C grep -aFq 'SIL_MTLD3D_OCCLUSION_FIX' "$mtld3d_so"
+LC_ALL=C grep -aFq 'SIL_MTLD3D_VBLANK_GUARD' "$mtld3d_so"
+LC_ALL=C grep -aFq 'SIL_MTLD3D_BG_PREWARM' "$mtld3d_so"
+LC_ALL=C grep -aFq '3.402823466e+38f' "$mtld3d_so"
+LC_ALL=C grep -aFq '1.17549435e-38f' "$mtld3d_so"
+LC_ALL=C grep -Fq 'SIL_MTLD3D_OCCLUSION_FIX' "$mtld3d_patch"
+LC_ALL=C grep -Fq 'NSApplicationWillHideNotification' "$mtld3d_patch"
+LC_ALL=C grep -Fq 'SIL_MTLD3D_VBLANK_GUARD' "$mtld3d_vblank_patch"
+LC_ALL=C grep -Fq 'SIL_MTLD3D_BG_PREWARM' "$mtld3d_prewarm_patch"
+
+nm_syms=$(nm "$mtld3d_so")
+for sym in \
+  _NSApplicationDidBecomeActiveNotification \
+  _NSApplicationDidResignActiveNotification \
+  _NSApplicationWillHideNotification \
+  _NSApplicationDidHideNotification \
+  _NSApplicationDidUnhideNotification \
+  _NSWindowDidChangeOcclusionStateNotification; do
+  LC_ALL=C grep -Fq "$sym" <<< "$nm_syms"
+done
+
+nm_exports=$(nm -gU "$mtld3d_so")
+for exp in ___wine_unix_call_funcs ___wine_unix_call_wow64_funcs ___CLASS_Mtld3dClientViewObserver; do
+  LC_ALL=C grep -Fq "$exp" <<< "$nm_exports"
+done
+
+# Real x86_64 Rosetta dlopen + 22-slot Wine unixlib dispatch table parity check.
+cat > "$tmp/mtld3d_dlopen_test.c" <<'C'
+#include <dlfcn.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        fprintf(stderr, "dlopen failed: %s\n", dlerror());
+        return 1;
+    }
+    void **funcs = (void **)dlsym(h, "__wine_unix_call_funcs");
+    void **wow64 = (void **)dlsym(h, "__wine_unix_call_wow64_funcs");
+    if (!funcs || !wow64) {
+        fprintf(stderr, "missing __wine_unix_call_funcs or __wine_unix_call_wow64_funcs\n");
+        return 1;
+    }
+    ptrdiff_t stride = (char *)wow64 - (char *)funcs;
+    if (stride != 22 * (ptrdiff_t)sizeof(void *)) {
+        fprintf(stderr, "unexpected table stride %td (expected %td)\n",
+                stride, 22 * (ptrdiff_t)sizeof(void *));
+        return 1;
+    }
+    for (int i = 0; i < 22; i++) {
+        if (!funcs[i] || funcs[i] != wow64[i]) {
+            fprintf(stderr, "slot %d invalid (%p vs %p)\n", i, funcs[i], wow64[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+C
+clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror \
+  -o "$tmp/mtld3d_dlopen_test" "$tmp/mtld3d_dlopen_test.c"
+"$tmp/mtld3d_dlopen_test" "$mtld3d_so"
+
+# Confirm obsolete unpaced workaround helpers are gone from kit/launch.sh,
+# SIL_MTLD3D_VBLANK_GUARD & SIL_MTLD3D_BG_PREWARM are promoted via __CX_UNIX_*,
+# winemac.so / ntdll.so allowlists cover the pre-rebuild digests, and
+# prepare_mtld3d_engine() hashes mtld3d.so, mtld3d.dll (32/64), and winemetal.so.
+! grep -qE 'mtld3d_unhidden_reason|mtld3d_apply_unpaced|mtld3d_unpaced_note' "$sourceKit/launch.sh"
+grep -Fq 'SIL_MTLD3D_VBLANK_GUARD' "$sourceKit/launch.sh"
+grep -Fq 'SIL_MTLD3D_BG_PREWARM' "$sourceKit/launch.sh"
+for _allow in \
+  2e976572e0a8ca15ac7a6df317d5a749c956c19d9cd44a9627f9c21e2028e4ed \
+  d72f4350b1a9533fa772482e6734da57b4b5f611711d57994756a71fa0778715 \
+  7d48fea8725d61f3fad9068e5693ee69f61680c961eafe6acf80b60501516531; do
+  grep -Fq "$_allow" "$sourceKit/launch.sh"
+done
+grep -Fq '"$src/x86_64-unix/mtld3d.so"' "$sourceKit/launch.sh"
+grep -Fq '"$src/i386-windows/mtld3d.dll"' "$sourceKit/launch.sh"
+grep -Fq '"$src/x86_64-windows/mtld3d.dll"' "$sourceKit/launch.sh"
+grep -Fq '"$engine/lib/wine/x86_64-unix/winemetal.so"' "$sourceKit/launch.sh"
+
+echo "Part 1 (mtld3d.so x86_64 binary, patch, AppKit lifecycle hooks, DXSO clamp, Rosetta dlopen & 22-slot ABI) passed"
+
+# ==============================================================================
+# PART 2: Direct unit tests of real helpers extracted from kit/launch.sh
 #         plus real kit/tools/steam-games.sh & kit/tools/steam-mods.sh
 # ==============================================================================
 helper_lib="$tmp/mtld3d-helpers.sh"
@@ -28,9 +155,8 @@ wanted = [
     "hold_1x() {",
     "keep_hidpi() {",
     "hold_1x_size() {",
+    "pe_is_64bit() {",
     "mtld3d_init_config() {",
-    "mtld3d_unhidden_reason() {",
-    "mtld3d_apply_unpaced() {",
 ]
 out = []
 for marker in wanted:
@@ -74,7 +200,7 @@ PY
   stop_displaymode() { :; }
   log_cap() { :; }
 
-  # --- 1A. cfg_get_cvar / cfg_set_cvar: CRLF, duplicate last-wins, case, quotes ---
+  # --- 2A. cfg_get_cvar / cfg_set_cvar: CRLF, duplicate last-wins, case, quotes ---
   cfg="$tmp/unit space/test.cfg"
   printf 'seta r_fullscreen "1"\r\nSETA R_Fullscreen "2" // borderless\r\nseta r_displayMode "Windowed (No Border)"\r\nset r_mode 1280x720 // custom\r\n' > "$cfg"
   [ "$(cfg_get_cvar "$cfg" r_fullscreen)" = "2" ]
@@ -84,13 +210,11 @@ PY
 
   cfg_set_cvar "$cfg" r_vsync 0
   cfg_set_cvar "$cfg" r_fullscreen 1
-  # Deduplicated to one line and preserves CRLF.
   [ "$(grep -icE '^seta[[:space:]]+r_fullscreen[[:space:]]' "$cfg")" = 1 ]
   [ "$(cfg_get_cvar "$cfg" r_fullscreen)" = "1" ]
   [ "$(cfg_get_cvar "$cfg" r_vsync)" = "0" ]
   LC_ALL=C grep -q $'\r' "$cfg"
 
-  # Malformed 2-field `seta <key>` with CRLF: cfg_get_cvar returns empty, cfg_set_cvar rewrites cleanly.
   mal_cfg="$tmp/unit space/malformed.cfg"
   printf 'seta r_fullscreen "1"\r\nseta r_fullscreen\r\nseta r_vsync\r\n' > "$mal_cfg"
   [ -z "$(cfg_get_cvar "$mal_cfg" r_fullscreen)" ]
@@ -100,7 +224,7 @@ PY
   [ "$(grep -icE '^seta[[:space:]]+r_vsync' "$mal_cfg")" = 1 ]
   LC_ALL=C grep -q $'\r' "$mal_cfg"
 
-  # --- 1B. hold_1x_size displaymode log parsing (could not switch mode* & held_1x_res) ---
+  # --- 2B. hold_1x_size & hold_1x displaymode behavior ---
   cat > "$kit/tools/displaymode" <<'STUB'
 #!/bin/bash
 printf '%s\n' "$STUB_DM_LINE"
@@ -126,234 +250,125 @@ STUB
   [ "$display_1x_unavailable" = 0 ]
   [ "$held_1x_res" = "1920x1080" ]
 
-  # hold_1x skips switching when r_displayMode is windowed* even if r_fullscreen=1
+  # hold_1x DOES hold 1x for Borderless Fullscreen ("windowed (no border)" or r_noborder=1)
+  # so Borderless gets identical Direct-to-Display performance, while genuine framed
+  # windowed mode ("windowed" or r_fullscreen=0 + r_noborder=0) NEVER switches display mode.
   dm_cfg="$tmp/unit space/iw4_borderless.cfg"
-  printf 'seta r_fullscreen "1"\nseta r_displayMode "windowed (no border)"\nseta r_mode "1920x1080"\n' > "$dm_cfg"
+  printf 'seta r_fullscreen "0"\nseta r_displayMode "windowed (no border)"\nseta r_mode "1920x1080"\n' > "$dm_cfg"
   held_1x= held_1x_res= display_1x_unavailable=0
   STUB_DM_LINE="displaymode: 1920x1080 at 1x, 160 Hz, until pid 999 ends" \
     hold_1x "$dm_cfg"
+  [ "$held_1x" = 1 ]
+  [ "$held_1x_res" = "1920x1080" ]
+
+  dm_win_cfg="$tmp/unit space/iw4_windowed.cfg"
+  printf 'seta r_fullscreen "1"\nseta r_displayMode "windowed"\nseta r_mode "1920x1080"\n' > "$dm_win_cfg"
+  held_1x= held_1x_res= display_1x_unavailable=0
+  STUB_DM_LINE="displaymode: 1920x1080 at 1x, 160 Hz, until pid 999 ends" \
+    hold_1x "$dm_win_cfg"
   [ -z "$held_1x" ]
 
-  # --- 1C. mtld3d_unhidden_reason: r_noborder stale vs active, active_screen vs held_1x_res ---
-  t=iw4 s_id= s_kind= m_mod=none mtld3d_active=1 HIDE_ON_CMDTAB=1 display_1x_unavailable=0
-  dw=2560 dh=1440 held_1x_res=
+  dm_fs0_cfg="$tmp/unit space/bo1_windowed.cfg"
+  printf 'seta r_fullscreen "0"\nseta r_noborder "0"\nseta r_mode "1920x1080"\n' > "$dm_fs0_cfg"
+  held_1x= held_1x_res= display_1x_unavailable=0
+  STUB_DM_LINE="displaymode: 1920x1080 at 1x, 160 Hz, until pid 999 ends" \
+    hold_1x "$dm_fs0_cfg"
+  [ -z "$held_1x" ]
 
-  # Stale r_noborder "1" alongside r_fullscreen "1" / r_displayMode "fullscreen": NOT unhidden
-  stale_cfg="$tmp/unit space/stale_noborder.cfg"
-  printf 'seta r_fullscreen "1"\nseta r_displayMode "fullscreen"\nseta r_noborder "1"\nseta r_mode "2560x1440"\n' > "$stale_cfg"
-  [ -z "$(mtld3d_unhidden_reason "$stale_cfg")" ]
+  dm_nb1_cfg="$tmp/unit space/bo1_noborder.cfg"
+  printf 'seta r_fullscreen "0"\nseta r_noborder "1"\nseta r_mode "1920x1080"\n' > "$dm_nb1_cfg"
+  held_1x= held_1x_res= display_1x_unavailable=0
+  STUB_DM_LINE="displaymode: 1920x1080 at 1x, 160 Hz, until pid 999 ends" \
+    hold_1x "$dm_nb1_cfg"
+  [ "$held_1x" = 1 ]
+  [ "$held_1x_res" = "1920x1080" ]
 
-  # Active r_noborder "1" with neither fullscreen cvar: IS detected
-  nb_cfg="$tmp/unit space/only_noborder.cfg"
-  printf 'seta r_noborder "1"\nseta r_mode "2560x1440"\n' > "$nb_cfg"
-  [ "$(mtld3d_unhidden_reason "$nb_cfg")" = "r_noborder=1" ]
+  # --- 2C. pe_is_64bit, keep_hidpi & mtld3d_init_config parity across WaW/BO1/IW4x/IW5/COD1Plus ---
+  /usr/bin/python3 -I - "$tmp/unit space" <<'PY'
+import os, struct, sys
+d = sys.argv[1]
+def write_pe(name, machine, opt_magic):
+    b = bytearray(256)
+    b[0:2] = b"MZ"
+    struct.pack_into("<I", b, 60, 128)
+    struct.pack_into("<IHH", b, 128, 0x4550, machine, 1)
+    struct.pack_into("<H", b, 152, opt_magic)
+    open(os.path.join(d, name), "wb").write(b)
+write_pe("pe64_x64.exe", 0x8664, 0x020B)
+write_pe("pe64_arm.exe", 0xAA64, 0x020B)
+write_pe("pe32_x86.exe", 0x014C, 0x010B)
+open(os.path.join(d, "empty.exe"), "wb").write(b"")
+open(os.path.join(d, "notpe.txt"), "wb").write(b"not a PE file" * 8)
+PY
+  pe_is_64bit "$tmp/unit space/pe64_x64.exe"
+  pe_is_64bit "$tmp/unit space/pe64_arm.exe"
+  ! pe_is_64bit "$tmp/unit space/pe32_x86.exe"
+  ! pe_is_64bit "$tmp/unit space/empty.exe"
+  ! pe_is_64bit "$tmp/unit space/notpe.txt"
+  ! pe_is_64bit "$tmp/unit space/missing.exe"
 
-  # r_mode smaller than desktop when display stayed at 2560x1440: IS detected
-  small_cfg="$tmp/unit space/small_mode.cfg"
-  printf 'seta r_displayMode "fullscreen"\nseta r_mode "1920x1080"\n' > "$small_cfg"
-  [ "$(mtld3d_unhidden_reason "$small_cfg")" = "r_mode=1920x1080<2560x1440" ]
+  unset KEEP_HIDPI MTLD3D_MAX_LATENCY MTLD3D_QUERY_FLUSH_IMM MTLD3D_EXTRA
+  mtld3d_active=1 wmgl_active=0 maxfps=160 m_mod=none
 
-  # Same r_mode when hold_1x_size actually switched active display to 1920x1080: NOT false-positive
-  held_1x_res="1920x1080"
-  [ -z "$(mtld3d_unhidden_reason "$small_cfg")" ]
-  held_1x_res=
+  # Plutonium WaW, Steam WaW, and Own WaW all get keep_hidpi=1, maxFrameLatency=2, query.flushImmediate=true (even <=90 Hz).
+  for spec in "t4::" "steam:waw:" "steam:waw:own"; do
+    IFS=: read -r t s_id s_client <<< "$spec"
+    [ "$(keep_hidpi)" = "1" ]
+    for fps in 60 90 160 0; do
+      maxfps=$fps
+      mtld3d_init_config
+      [[ "$mtld3d_cfg" = *"present.maxFps=$fps"* ]]
+      [[ "$mtld3d_cfg" = *"present.maxFrameLatency=2"* ]]
+      [[ "$mtld3d_cfg" = *"query.flushImmediate=true"* ]]
+    done
+  done
 
-  # --- 1D. MTLD3D_EXTRA global replace of multiple integer + float present.maxFps entries ---
-  t=t5 s_id= s_kind= m_mod=none mtld3d_active=1 HIDE_ON_CMDTAB=1 display_1x_unavailable=0
-  dw=2560 dh=1440 held_1x_res= maxfps=160 MTLD3D_EXTRA="present.maxFps=160;present.maxFps = 144.5;present.maxFps=120.25"
-  bo1_cfg="$tmp/unit space/bo1_extra.cfg"
-  printf 'seta r_fullscreen "2"\nseta r_mode "2560x1440"\nseta r_vsync "1"\nseta com_maxfps "0"\n' > "$bo1_cfg"
-  mtld3d_init_config
-  mtld3d_apply_unpaced "$bo1_cfg" 2>"$tmp/unit-err.log"
-  [[ "$mtld3d_cfg" != *"present.maxFps=160"* && "$mtld3d_cfg" != *"144.5"* && "$mtld3d_cfg" != *"120.25"* && "$mtld3d_cfg" != *"present.maxFps=0.5"* && "$mtld3d_cfg" != *"present.maxFps=0.25"* ]]
-  [[ "$mtld3d_cfg" = *"present.maxFps=0;present.maxFps=0;present.maxFps=0"* || "$mtld3d_cfg" = *"present.maxFps=0"* ]]
-  ! printf '%s' "$mtld3d_cfg" | grep -qE 'present\.maxFps[[:space:]]*=[[:space:]]*[^0;]'
-  [ "$(cfg_get_cvar "$bo1_cfg" r_vsync)" = "0" ]
-  [ "$(cfg_get_cvar "$bo1_cfg" com_maxfps)" = "0" ]
-  grep -Fq 'Siliconium: mtld3d unpaced (r_fullscreen=2; r_vsync=0, com_maxfps=0)' "$tmp/unit-err.log"
-  unset MTLD3D_EXTRA
-
-  # --- 1E. BO1 60 / 120 / 160 / 0 Hz cap policy + stale r_vsync=1 when MAXFPS=0 ---
-  for case_spec in "60:60" "120:120" "160:0" "0:0"; do
-    fps=${case_spec%%:*} want=${case_spec#*:}
-    maxfps=$fps HIDE_ON_CMDTAB=0
-    printf 'seta r_fullscreen "1"\nseta r_mode "2560x1440"\nseta r_vsync "1"\nseta com_maxfps "85"\n' > "$bo1_cfg"
+  # IW4x keeps Smart HiDPI (3), maxFrameLatency=2 at >90 Hz or uncapped (0), maxFrameLatency=1 at <=90 Hz,
+  # and NO query.flushImmediate by default (MTLD3D_QUERY_FLUSH_IMM=1 opts in).
+  t=iw4 s_id= s_client= m_mod=none
+  [ "$(keep_hidpi)" = "3" ]
+  for fps in 160 120 91 0; do
+    maxfps=$fps
     mtld3d_init_config
-    mtld3d_apply_unpaced "$bo1_cfg" 2>/dev/null
-    [[ "$mtld3d_cfg" = *"present.maxFps=0"* ]]
-    [ "$(cfg_get_cvar "$bo1_cfg" r_vsync)" = "0" ]
-    [ "$(cfg_get_cvar "$bo1_cfg" com_maxfps)" = "$want" ]
+    [[ "$mtld3d_cfg" = *"present.maxFps=$fps"* ]]
+    [[ "$mtld3d_cfg" = *"present.maxFrameLatency=2"* ]]
+    [[ "$mtld3d_cfg" != *"query.flushImmediate=true"* ]]
   done
-  HIDE_ON_CMDTAB=1
-
-  # --- 1F. Steam / Own / CoD4X / iw3spmod / CoD2 / COD1Plus / Stock CoD1 GLDirect+mtld3d ---
-  # steam_active_cfgs with missing active.txt / missing cfg: rc=0 under set -e and zero stderr
-  empty_dir="$tmp/unit space/empty-steam"
-  mkdir -p "$empty_dir"
-  for missing_id in cod2 cod4 bo1 waw; do
-    t=steam s_id=$missing_id s_part=sp m_mod=none
-    steam_active_cfgs "$empty_dir" 2>"$tmp/active-err.log"
-    [ ! -s "$tmp/active-err.log" ]
-    [ "${#steam_cfgs[@]}" = 0 ]
-  done
-
-  # Fresh STEAM_SCREEN=0 steam:bo1 (cfg created with no r_fullscreen/r_mode) -> triggers STEAM_SCREEN=0
-  t=steam s_id=bo1 s_part=sp s_api=d3d9 s_kind=iw s_exe=BlackOps.exe s_client= m_mod=none
-  fresh_bo1="$tmp/unit space/fresh-steam-bo1"
-  mkdir -p "$fresh_bo1"
-  STEAM_SCREEN=0 HIDE_ON_CMDTAB=1 mtld3d_active=1 wmgl_active=0 dw=2560 dh=1440 hz=160 maxfps=160
-  steam_args "$dw" "$dh" "$hz" 1
-  steam_config "$fresh_bo1" "$dw" "$dh" "$hz" "$tmp/unit space/marks-fresh-bo1"
-  steam_active_cfgs "$fresh_bo1"
-  [ "${#steam_cfgs[@]}" = 1 ]
-  [ "$(mtld3d_unhidden_reason "${steam_cfgs[@]}")" = "STEAM_SCREEN=0" ]
-  mtld3d_init_config
-  mtld3d_apply_unpaced "${steam_cfgs[@]}" 2>/dev/null
-  [[ "$mtld3d_cfg" = *"present.maxFps=0"* ]]
-  [ "$(cfg_get_cvar "$fresh_bo1/players/config.cfg" r_vsync)" = "0" ]
-  [ "$(cfg_get_cvar "$fresh_bo1/players/config.cfg" com_maxfps)" = "0" ]
-
-  # Explicit fullscreen + desktop r_mode under STEAM_SCREEN=0 -> stays paced (no false positive)
-  printf 'seta r_fullscreen "1"\r\nseta r_mode "2560x1440"\r\nseta r_vsync "0"\r\n' > "$fresh_bo1/players/config.cfg"
-  [ -z "$(mtld3d_unhidden_reason "$fresh_bo1/players/config.cfg")" ]
-
-  # Missing-profile CoD2 under STEAM_SCREEN=0 -> triggers STEAM_SCREEN=0 and updates s_argv
-  t=steam s_id=cod2 s_part=sp s_api=d3d9 s_kind=q3 s_exe=CoD2SP_s.exe s_client= m_mod=none
-  STEAM_SCREEN=0 HIDE_ON_CMDTAB=1 mtld3d_active=1 dw=2560 dh=1440 hz=144 maxfps=144
-  steam_args "$dw" "$dh" "$hz" 1
-  steam_active_cfgs "$empty_dir"
-  [ "${#steam_cfgs[@]}" = 0 ]
-  [ "$(mtld3d_unhidden_reason)" = "STEAM_SCREEN=0" ]
-  mtld3d_init_config
-  mtld3d_apply_unpaced 2>/dev/null
-  [[ "$mtld3d_cfg" = *"present.maxFps=0"* ]]
-  [[ " ${s_argv[*]} " = *" +set r_swapInterval 0 "* && " ${s_argv[*]} " = *" +set com_maxfps 144 "* ]]
-
-  # Steam BO1 with STEAM_SCREEN=0 + r_fullscreen "2" at 120 Hz & 160 Hz
-  t=steam s_id=bo1 s_part=sp s_api=d3d9 s_kind=iw s_exe=BlackOps.exe s_client= m_mod=none
-  sdir="$tmp/unit space/steam-bo1"
-  mkdir -p "$sdir/players"
-  for spec in "120:120" "160:0"; do
-    fps=${spec%%:*} want=${spec#*:}
-    rm -rf "$tmp/unit space/marks-bo1"
-    printf 'seta r_fullscreen "2"\r\nseta r_mode "1920x1080"\r\nseta r_vsync "1"\r\n' > "$sdir/players/config.cfg"
-    STEAM_SCREEN=0 HIDE_ON_CMDTAB=1 mtld3d_active=1 wmgl_active=0 dw=1920 dh=1080 hz=$fps maxfps=$fps
-    steam_args "$dw" "$dh" "$hz" 1
-    [[ " ${s_argv[*]} " != *" +set r_fullscreen 1 "* && " ${s_argv[*]} " != *" +set r_mode 1920x1080 "* ]]
-    steam_config "$sdir" "$dw" "$dh" "$hz" "$tmp/unit space/marks-bo1"
-    [ "$(cfg_get_cvar "$sdir/players/config.cfg" r_fullscreen)" = "2" ]
+  for fps in 60 75 90; do
+    maxfps=$fps
     mtld3d_init_config
-    steam_active_cfgs "$sdir"
-    mtld3d_apply_unpaced "${steam_cfgs[@]}" 2>/dev/null
-    [[ "$mtld3d_cfg" = *"present.maxFps=0"* ]]
-    [ "$(cfg_get_cvar "$sdir/players/config.cfg" r_vsync)" = "0" ]
-    [ "$(cfg_get_cvar "$sdir/players/config.cfg" com_maxfps)" = "$want" ]
-    [[ " ${s_argv[*]} " = *" +set r_vsync 0 "* && " ${s_argv[*]} " = *" +set com_maxfps $want "* ]]
+    [[ "$mtld3d_cfg" = *"present.maxFps=$fps"* ]]
+    [[ "$mtld3d_cfg" = *"present.maxFrameLatency=1"* ]]
+    [[ "$mtld3d_cfg" != *"query.flushImmediate=true"* ]]
   done
-  unset STEAM_SCREEN
+  # Explicit overrides win for both MTLD3D_MAX_LATENCY and MTLD3D_QUERY_FLUSH_IMM.
+  maxfps=160 MTLD3D_MAX_LATENCY=1 MTLD3D_QUERY_FLUSH_IMM=1 mtld3d_init_config
+  [[ "$mtld3d_cfg" = *"present.maxFrameLatency=1"* ]]
+  [[ "$mtld3d_cfg" = *"query.flushImmediate=true"* ]]
+  maxfps=60 MTLD3D_MAX_LATENCY=3 mtld3d_init_config
+  [[ "$mtld3d_cfg" = *"present.maxFrameLatency=3"* ]]
 
-  # CoD4X: s_argv + config_mp.cfg + MTLD3D_CONFIG under HIDE_ON_CMDTAB=0
-  t=steam s_id=cod4 s_part=mp s_api=d3d9 s_kind=iw s_exe=iw3mp.exe s_client=cod4x m_mod=none
-  c4h="$tmp/unit space/cod4x-appdata"
-  mkdir -p "$c4h/players/profiles/Hero"
-  printf 'Hero\r\n' > "$c4h/players/profiles/active.txt"
-  printf 'seta r_fullscreen "1"\r\nseta r_mode "2560x1440"\r\nseta r_vsync "1"\r\n' > "$c4h/players/profiles/Hero/config_mp.cfg"
-  HIDE_ON_CMDTAB=0 mtld3d_active=1 dw=2560 dh=1440 hz=160 maxfps=160
-  steam_args "$dw" "$dh" "$hz" 0
-  steam_config "$c4h" "$dw" "$dh" "$hz" "$tmp/unit space/marks-c4x"
+  # BO1 keeps Smart HiDPI (3), maxFrameLatency=2 at >90 Hz (1 at <=90 Hz), query.flushImmediate=true by default (0 opts out).
+  t=t5 s_id= s_client= m_mod=none
+  [ "$(keep_hidpi)" = "3" ]
+  maxfps=160 mtld3d_init_config
+  [[ "$mtld3d_cfg" = *"present.maxFps=160"* ]]
+  [[ "$mtld3d_cfg" = *"present.maxFrameLatency=2"* ]]
+  [[ "$mtld3d_cfg" = *"query.flushImmediate=true"* ]]
+  maxfps=60 MTLD3D_QUERY_FLUSH_IMM=0 mtld3d_init_config
+  [[ "$mtld3d_cfg" = *"present.maxFrameLatency=1"* ]]
+  [[ "$mtld3d_cfg" != *"query.flushImmediate=true"* ]]
+
+  # COD1Plus keeps present.maxFps=0 (uncapped for its own QPC limiter) and gets present.maxFrameLatency=2.
+  t=steam s_id=cod1 s_client= m_mod=cod1plus maxfps=160
   mtld3d_init_config
-  steam_active_cfgs "$c4h"
-  mtld3d_apply_unpaced "${steam_cfgs[@]}" 2>/dev/null
   [[ "$mtld3d_cfg" = *"present.maxFps=0"* ]]
-  [ "$(cfg_get_cvar "$c4h/players/profiles/Hero/config_mp.cfg" r_vsync)" = "0" ]
-  [ "$(cfg_get_cvar "$c4h/players/profiles/Hero/config_mp.cfg" com_maxfps)" = "160" ]
-  [[ " ${s_argv[*]} " = *" +set com_maxfps 160 "* && " ${s_argv[*]} " = *" +set r_vsync 0 "* ]]
-  [[ " ${s_argv[*]} " != *" +set com_maxfps 0 "* ]]
-
-  # Steam CoD4 + iw3spmod: updates BOTH config.cfg and iw3sp_mod_config.cfg
-  t=steam s_id=cod4 s_part=sp s_api=d3d9 s_kind=iw s_exe=iw3sp_mod.exe s_client= m_mod=iw3spmod
-  c4d="$tmp/unit space/cod4-iw3"
-  mkdir -p "$c4d/players/profiles/Player"
-  printf 'Player\n' > "$c4d/players/profiles/active.txt"
-  printf 'seta r_fullscreen "1"\r\nseta r_mode "1920x1080"\r\nseta r_vsync "1"\r\nseta com_maxfps "0"\r\n' > "$c4d/players/profiles/Player/config.cfg"
-  printf 'seta r_fullscreen "1"\r\nseta r_mode "1920x1080"\r\nseta r_vsync "1"\r\nseta com_maxfps "0"\r\n' > "$c4d/players/profiles/Player/iw3sp_mod_config.cfg"
-  HIDE_ON_CMDTAB=0 mtld3d_active=1 dw=1920 dh=1080 hz=144 maxfps=144
-  steam_args "$dw" "$dh" "$hz" 0
-  mtld3d_init_config
-  steam_active_cfgs "$c4d"
-  [ "${#steam_cfgs[@]}" = 2 ]
-  mtld3d_apply_unpaced "${steam_cfgs[@]}" 2>/dev/null
-  [ "$(cfg_get_cvar "$c4d/players/profiles/Player/config.cfg" com_maxfps)" = "144" ]
-  [ "$(cfg_get_cvar "$c4d/players/profiles/Player/iw3sp_mod_config.cfg" com_maxfps)" = "144" ]
-  [ "$(cfg_get_cvar "$c4d/players/profiles/Player/iw3sp_mod_config.cfg" r_vsync)" = "0" ]
-
-  # Steam/Own CoD2: r_swapInterval 0 (NOT r_vsync) in both cfg and s_argv
-  t=steam s_id=cod2 s_part=sp s_api=d3d9 s_kind=q3 s_exe=CoD2SP_s.exe s_client= m_mod=none
-  c2d="$tmp/unit space/cod2"
-  mkdir -p "$c2d/main/players/Soldiers"
-  printf 'Soldiers\r\n' > "$c2d/main/players/active.txt"
-  printf 'seta r_fullscreen "1"\r\nseta r_mode "1920x1080"\r\nseta r_swapInterval "1"\r\nseta com_maxfps "0"\r\n' > "$c2d/main/players/Soldiers/config.cfg"
-  HIDE_ON_CMDTAB=0 mtld3d_active=1 dw=1920 dh=1080 hz=144 maxfps=144
-  steam_args "$dw" "$dh" "$hz" 0
-  mtld3d_init_config
-  steam_active_cfgs "$c2d"
-  mtld3d_apply_unpaced "${steam_cfgs[@]}" 2>/dev/null
-  [[ "$mtld3d_cfg" = *"present.maxFps=0"* ]]
-  [ "$(cfg_get_cvar "$c2d/main/players/Soldiers/config.cfg" r_swapInterval)" = "0" ]
-  [ -z "$(cfg_get_cvar "$c2d/main/players/Soldiers/config.cfg" r_vsync)" ]
-  [ "$(cfg_get_cvar "$c2d/main/players/Soldiers/config.cfg" com_maxfps)" = "144" ]
-  [[ " ${s_argv[*]} " = *" +set r_swapInterval 0 "* && " ${s_argv[*]} " = *" +set com_maxfps 144 "* ]]
-  [[ " ${s_argv[*]} " != *" +set r_vsync "* ]]
-
-  # COD1Plus on GLDirect+mtld3d: com_maxfps MUST remain untouched (43..250 QPC cap)
-  t=steam s_id=cod1 s_part=mp s_api=gl s_kind=q3 s_exe=CoDMP.exe s_client= m_mod=cod1plus
-  c1d="$tmp/unit space/cod1plus"
-  mkdir -p "$c1d/Main"
-  printf 'seta r_fullscreen "1"\r\nseta r_mode "-1"\r\nseta r_customwidth "1280"\r\nseta r_customheight "720"\r\nseta r_swapInterval "1"\r\nseta com_maxfps "250"\r\n' > "$c1d/Main/config_mp.cfg"
-  HIDE_ON_CMDTAB=0 mtld3d_active=1 wmgl_active=0 dw=2560 dh=1440 hz=144 maxfps=144
-  steam_args "$dw" "$dh" "$hz" 0
-  mtld3d_init_config
-  steam_active_cfgs "$c1d"
-  mtld3d_apply_unpaced "${steam_cfgs[@]}" 2>/dev/null
-  [[ "$mtld3d_cfg" = *"present.maxFps=0"* ]]
-  [ "$(cfg_get_cvar "$c1d/Main/config_mp.cfg" r_swapInterval)" = "0" ]
-  [ "$(cfg_get_cvar "$c1d/Main/config_mp.cfg" com_maxfps)" = "250" ]
-  [[ " ${s_argv[*]} " = *" +set com_maxfps 144 "* ]]
-
-  # Stock CoD1 on GLDirect+mtld3d with Q3_RES < desktop: detects custom res < screen
-  t=steam s_id=cod1 s_part=sp s_api=gl s_kind=q3 s_exe=CoDSP.exe s_client= m_mod=none
-  c1s="$tmp/unit space/cod1-stock"
-  mkdir -p "$c1s/Main"
-  Q3_RES=1280x720 HIDE_ON_CMDTAB=1 mtld3d_active=1 wmgl_active=0 dw=2560 dh=1440 hz=144 maxfps=144
-  steam_args "$dw" "$dh" "$hz" 1
-  steam_config "$c1s" "$dw" "$dh" "$hz" "$tmp/unit space/marks-c1s"
-  mtld3d_init_config
-  steam_active_cfgs "$c1s"
-  [ "$(mtld3d_unhidden_reason "${steam_cfgs[@]}")" = "r_mode=1280x720<2560x1440" ]
-  mtld3d_apply_unpaced "${steam_cfgs[@]}" 2>/dev/null
-  [[ "$mtld3d_cfg" = *"present.maxFps=0"* ]]
-  [ "$(cfg_get_cvar "$c1s/Main/config.cfg" r_swapInterval)" = "0" ]
-  [ "$(cfg_get_cvar "$c1s/Main/config.cfg" com_maxfps)" = "144" ]
-  [[ " ${s_argv[*]} " = *" +set com_maxfps 144 "* ]]
-  unset Q3_RES
-
-  # Negative isolation: WineMetalGL (mtld3d_active=0), DXVK (mtld3d_active=0), DXMT (mtld3d_active=0)
-  for neg_case in "wmgl:steam:cod1:gl" "dxvk:t5::" "dxmt:t6::"; do
-    IFS=: read -r label nt nid napi <<< "$neg_case"
-    t=$nt s_id=$nid s_api=$napi mtld3d_active=0 HIDE_ON_CMDTAB=0 mtld3d_cfg="UNCHANGED"
-    : > "$tmp/unit-env.log"
-    printf 'seta r_fullscreen "0"\nseta r_vsync "1"\nseta com_maxfps "99"\n' > "$bo1_cfg"
-    mtld3d_apply_unpaced "$bo1_cfg" 2>/dev/null
-    [ "$mtld3d_cfg" = "UNCHANGED" ]
-    [ ! -s "$tmp/unit-env.log" ]
-    [ "$(cfg_get_cvar "$bo1_cfg" r_vsync)" = "1" ]
-    [ "$(cfg_get_cvar "$bo1_cfg" com_maxfps)" = "99" ]
-  done
+  [[ "$mtld3d_cfg" = *"present.maxFrameLatency=2"* ]]
 )
-echo "Part 1 (unit helpers, cvars, Steam/Own/CoD4X/iw3spmod/CoD2/COD1Plus, negative isolation) passed"
+echo "Part 2 (unit helpers, cvars, pe_is_64bit, WaW/BO1/IW4x/COD1Plus keep_hidpi & mtld3d_init_config parity) passed"
 
 # ==============================================================================
-# PART 2: End-to-end sandboxed kit/launch.sh runs in SIL_HOME="$tmp/testing space"
+# PART 3: End-to-end sandboxed kit/launch.sh runs in SIL_HOME="$tmp/testing space"
 # ==============================================================================
 sb="$tmp/testing space"
 sb_kit="$sb/kit"
@@ -429,7 +444,6 @@ printf '15.8.3\n'
 STUB
 cat > "$sb_bin/ps" <<'STUB'
 #!/bin/bash
-# For t=steam game_pids() startup detection: report active once, then exited.
 if [ "${1:-}" = "-axo" ] && [ -n "${STUB_STEAM_EXE:-}" ]; then
   cnt=0
   [ -f "$SIL_HOME/stub-ps-count" ] && cnt=$(cat "$SIL_HOME/stub-ps-count")
@@ -475,10 +489,10 @@ esac
 STUB
 chmod 700 "$sb_kit/tools/displaymode"
 
-# Minimal stub Wine engine in SIL_HOME/engine (matches install_own_winemetal & prepare_mtld3d_engine).
+# Minimal stub Wine engine in SIL_HOME/engine.
 eng="$SIL_HOME/engine"
 mkdir -p "$eng/bin" "$eng/lib/wine/x86_64-unix" "$eng/lib/wine/x86_64-windows" "$eng/lib/wine/i386-windows"
-printf '1.5.8\n' > "$eng/siliconium.version"
+printf '1.6.0\n' > "$eng/siliconium.version"
 cp "$sb_kit/payload/dxmt/x86_64-unix/winemetal.so"     "$eng/lib/wine/x86_64-unix/winemetal.so"
 cp "$sb_kit/payload/dxmt/x86_64-windows/winemetal.dll" "$eng/lib/wine/x86_64-windows/winemetal.dll"
 cp "$sb_kit/payload/dxmt/x86_64-windows/d3d11.dll"     "$eng/lib/wine/x86_64-windows/d3d11.dll"
@@ -489,6 +503,10 @@ touch "$eng/lib/wine/x86_64-unix/"{winemac.so,winecoreaudio.so,ntdll.so,winebus.
       "$eng/lib/wine/x86_64-windows/winebus.sys"
 
 cat > "$eng/bin/wineserver" <<'STUB'
+#!/bin/bash
+exit 0
+STUB
+cat > "$eng/bin/x87sidecar" <<'STUB'
 #!/bin/bash
 exit 0
 STUB
@@ -506,9 +524,8 @@ esac
 } > "$SIL_HOME/wine-last.env"
 exit 0
 STUB
-chmod 700 "$eng/bin/wineserver" "$eng/lib/wine/x86_64-unix/wine"
+chmod 700 "$eng/bin/wineserver" "$eng/bin/x87sidecar" "$eng/lib/wine/x86_64-unix/wine"
 
-# Seed Plutonium & Steam prefixes with minimal valid user.reg / system.reg.
 seed_prefix() {
   local pfx=$1
   mkdir -p "$pfx/drive_c/windows/system32" "$pfx/drive_c/windows/syswow64" \
@@ -523,7 +540,6 @@ touch "$SIL_HOME/prefix/drive_c/users/crossover/AppData/Local/Plutonium/bin/plut
       "$SIL_HOME/prefix/drive_c/users/crossover/AppData/Local/Plutonium/bin/plutonium-launcher-win32.exe"
 printf '{"token":"fixture"}\n' > "$SIL_HOME/prefix/drive_c/users/crossover/AppData/Local/Plutonium/config.json"
 
-# Seed synthetic game folders.
 for g in bo1 waw iw5 iw4 bo2 steam-bo1 own-mw2 own-cod1; do
   mkdir -p "$sb/games/$g/main" "$sb/games/$g/zone" "$sb/games/$g/players"
 done
@@ -531,7 +547,6 @@ touch "$sb/games/bo1/zone/common.ff" "$sb/games/waw/zone/common.ff" \
       "$sb/games/iw5/main/iw_00.iwd" "$sb/games/iw5/mss32.dll" "$sb/games/iw4/iw4x.exe" \
       "$sb/games/bo2/zone/common.ff" "$sb/games/steam-bo1/BlackOps.exe" \
       "$sb/games/own-cod1/CoDSP.exe"
-# Minimal PE32 header for 32-bit retail Own MW2 so own:mw2 detects s_api=d3d9 -> mtld3d.
 /usr/bin/python3 -I - "$sb/games/own-mw2/iw4sp.exe" <<'PY'
 import struct, sys
 b = bytearray(256)
@@ -542,13 +557,12 @@ struct.pack_into("<H", b, 152, 0x010B)
 open(sys.argv[1], "wb").write(b)
 PY
 
-# Helper to query user.reg value & wine-last.env cleanly.
 reg_has() { LC_ALL=C grep -Fq "$2" "$1/user.reg"; }
 env_val() { sed -n "s/^$1=//p" "$SIL_HOME/wine-last.env"; }
 run_launch() {
   rm -f "$SIL_HOME/wine-last.env" "$SIL_HOME/stub-ps-count" "$SIL_HOME/stub-steam-exe"
   if ! PATH="$sb_bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-    GAME_MODE=0 X87=0 BO1_XAUDIO=0 WAW_XAUDIO=0 BO2_XAUDIO=0 RUMBLE_FIX=0 DSOUND_SSE=0 \
+    GAME_MODE=0 X87="${X87:-0}" BO1_XAUDIO=0 WAW_XAUDIO=0 BO2_XAUDIO=0 RUMBLE_FIX=0 DSOUND_SSE=0 \
     /bin/bash "$sb_kit/launch.sh" "$@" >"$sb/run.out" 2>"$sb/run.err"; then
     echo "run_launch $* failed:" >&2
     cat "$sb/run.out" "$sb/run.err" >&2
@@ -558,7 +572,6 @@ run_launch() {
 
 plut="$SIL_HOME/prefix/drive_c/users/crossover/AppData/Local/Plutonium/storage"
 
-# --- 2A. Plutonium BO1 (t5): fullscreen paced vs borderless 160 Hz vs borderless 120 Hz vs HIDE_ON_CMDTAB=0 + MAXFPS=0 + stale r_vsync=1 ---
 mkdir -p "$plut/t5/players"
 : > "$plut/t5/players/.sil-defaults-config.cfg"
 : > "$plut/t5/players/.sil-defaults-config_mp.cfg"
@@ -566,133 +579,148 @@ printf 'BO1_DIR=%s\nWAW_DIR=%s\nIW5_DIR=%s\nIW4_DIR=%s\nBO2_DIR=%s\nOWN_MW2_DIR=
   "$sb/games/bo1" "$sb/games/waw" "$sb/games/iw5" "$sb/games/iw4" "$sb/games/bo2" "$sb/games/own-mw2" "$sb/games/own-cod1" \
   > "$SIL_HOME/settings.conf"
 
-# BO1 standard fullscreen 160 Hz: stays paced
-printf 'seta r_fullscreen "1"\nseta r_mode "2560x1440"\nseta r_vsync "1"\nseta com_maxfps "85"\n' > "$plut/t5/players/config.cfg"
-STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch bo1 zombies Tester --lan
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
-reg_has "$SIL_HOME/prefix" 'present.maxFps=160'
-grep -q '^seta com_maxfps "0"$' "$plut/t5/players/config.cfg"
-! grep -q 'mtld3d unpaced' "$sb/run.err"
+# --- 3A. Plutonium BO1 (t5): fullscreen, borderless, and HIDE_ON_CMDTAB=0 all preserve present.maxFps=160 + maxFrameLatency=2 + com_maxfps 0 + r_shaderWarming 0 ---
+for cfg_fs in 1 2; do
+  printf 'seta r_fullscreen "%s"\nseta r_mode "2560x1440"\nseta r_vsync "1"\nseta com_maxfps "85"\nseta r_shaderWarming "1"\n' "$cfg_fs" > "$plut/t5/players/config.cfg"
+  STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch bo1 zombies Tester --lan
+  [[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
+  [[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFrameLatency=2"* ]]
+  reg_has "$SIL_HOME/prefix" 'present.maxFps=160'
+  grep -q '^seta com_maxfps "0"$' "$plut/t5/players/config.cfg"
+  grep -q '^seta r_vsync "0"$' "$plut/t5/players/config.cfg"
+  grep -q '^seta r_shaderWarming "0"$' "$plut/t5/players/config.cfg"
+  ! grep -q 'mtld3d unpaced' "$sb/run.err"
+done
 
-# BO1 borderless (r_fullscreen "2") at 160 Hz: unpaced + com_maxfps "0" (preserves >120 Hz)
-printf 'seta r_fullscreen "2"\nseta r_mode "2560x1440"\nseta r_vsync "1"\nseta com_maxfps "85"\n' > "$plut/t5/players/config.cfg"
-STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch bo1 zombies Tester --lan
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* && "$(env_val MTLD3D_CONFIG)" != *"present.maxFps=160"* ]]
-reg_has "$SIL_HOME/prefix" 'present.maxFps=0'
-grep -q '^seta r_vsync "0"$' "$plut/t5/players/config.cfg"
-grep -q '^seta com_maxfps "0"$' "$plut/t5/players/config.cfg"
-grep -q 'Siliconium: mtld3d unpaced (r_fullscreen=2; r_vsync=0, com_maxfps=0)' "$sb/run.err"
-
-# BO1 borderless (r_fullscreen "2") at 120 Hz: unpaced + com_maxfps "120"
-printf 'seta r_fullscreen "2"\nseta r_mode "1920x1080"\nseta r_vsync "1"\n' > "$plut/t5/players/config.cfg"
-STUB_DW=1920 STUB_DH=1080 STUB_HZ=120 run_launch bo1 zombies Tester --lan
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* ]]
-grep -q '^seta r_vsync "0"$' "$plut/t5/players/config.cfg"
-grep -q '^seta com_maxfps "120"$' "$plut/t5/players/config.cfg"
-
-# BO1 fullscreen + HIDE_ON_CMDTAB=0 + MAXFPS=0 + stale r_vsync "1": forces r_vsync "0"
 printf 'seta r_fullscreen "1"\nseta r_mode "2560x1440"\nseta r_vsync "1"\n' > "$plut/t5/players/config.cfg"
-STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 HIDE_ON_CMDTAB=0 MAXFPS=0 run_launch bo1 zombies Tester --lan
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* ]]
-grep -q '^seta r_vsync "0"$' "$plut/t5/players/config.cfg"
+STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 HIDE_ON_CMDTAB=0 run_launch bo1 zombies Tester --lan
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
 grep -q '^seta com_maxfps "0"$' "$plut/t5/players/config.cfg"
 
-# BO1 online mode: inspects and syncs BOTH config.cfg and config_mp.cfg
-printf 'seta r_fullscreen "1"\nseta r_mode "1920x1080"\nseta r_vsync "1"\n' > "$plut/t5/players/config.cfg"
-printf 'seta r_fullscreen "2"\nseta r_mode "1920x1080"\nseta r_vsync "1"\n' > "$plut/t5/players/config_mp.cfg"
-STUB_DW=1920 STUB_DH=1080 STUB_HZ=120 run_launch bo1 online
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* ]]
-grep -q '^seta r_vsync "0"$' "$plut/t5/players/config.cfg"
-grep -q '^seta com_maxfps "120"$' "$plut/t5/players/config.cfg"
-grep -q '^seta r_vsync "0"$' "$plut/t5/players/config_mp.cfg"
-grep -q '^seta com_maxfps "120"$' "$plut/t5/players/config_mp.cfg"
-
-# --- 2B. Plutonium WaW (t4): multi-profile detection & full sync at 120 Hz and 160 Hz ---
-mkdir -p "$plut/t4/players/profiles/\$\$\$" "$plut/t4/players/profiles/OnlineUser"
-for pdir in "$plut/t4/players" "$plut/t4/players/profiles/\$\$\$" "$plut/t4/players/profiles/OnlineUser"; do
+# --- 3B. Plutonium WaW (t4): preserves present.maxFps=160, present.maxFrameLatency=2, query.flushImmediate=true ---
+mkdir -p "$plut/t4/players/profiles/\$\$\$"
+for pdir in "$plut/t4/players" "$plut/t4/players/profiles/\$\$\$"; do
   : > "$pdir/.sil-defaults-config.cfg"
   : > "$pdir/.sil-perf-waw-v1-config.cfg"
-  : > "$pdir/.sil-defaults-config_mp.cfg"
-  : > "$pdir/.sil-perf-waw-v1-config_mp.cfg"
-  printf 'seta r_fullscreen "1"\nseta r_mode "1920x1080"\nseta r_vsync "1"\n' > "$pdir/config.cfg"
-  printf 'seta r_fullscreen "1"\nseta r_mode "1920x1080"\nseta r_vsync "1"\n' > "$pdir/config_mp.cfg"
+  printf 'seta r_fullscreen "2"\nseta r_mode "1920x1080"\nseta r_vsync "1"\n' > "$pdir/config.cfg"
 done
-# Make ONLY the online profile borderless (r_fullscreen "2") while $$$ stays fullscreen:
-printf 'seta r_fullscreen "2"\nseta r_mode "1920x1080"\nseta r_vsync "1"\n' > "$plut/t4/players/profiles/OnlineUser/config.cfg"
-STUB_DW=1920 STUB_DH=1080 STUB_HZ=120 run_launch waw zombies Tester --lan
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* ]]
-for pdir in "$plut/t4/players" "$plut/t4/players/profiles/\$\$\$" "$plut/t4/players/profiles/OnlineUser"; do
-  grep -q '^seta r_vsync "0"$' "$pdir/config.cfg"
-  grep -q '^seta com_maxfps "120"$' "$pdir/config.cfg"
-done
-# At 160 Hz, all WaW profiles get com_maxfps "0" (not capped at 120):
 STUB_DW=1920 STUB_DH=1080 STUB_HZ=160 run_launch waw zombies Tester --lan
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* ]]
-for pdir in "$plut/t4/players" "$plut/t4/players/profiles/\$\$\$" "$plut/t4/players/profiles/OnlineUser"; do
-  grep -q '^seta com_maxfps "0"$' "$pdir/config.cfg"
-done
-# WaW online mode: detects borderless config_mp.cfg and syncs BOTH config.cfg & config_mp.cfg across all profiles
-for pdir in "$plut/t4/players" "$plut/t4/players/profiles/\$\$\$" "$plut/t4/players/profiles/OnlineUser"; do
-  printf 'seta r_fullscreen "1"\nseta r_mode "1920x1080"\nseta r_vsync "1"\n' > "$pdir/config.cfg"
-  printf 'seta r_fullscreen "1"\nseta r_mode "1920x1080"\nseta r_vsync "1"\n' > "$pdir/config_mp.cfg"
-done
-printf 'seta r_fullscreen "2"\nseta r_mode "1920x1080"\nseta r_vsync "1"\n' > "$plut/t4/players/profiles/OnlineUser/config_mp.cfg"
-STUB_DW=1920 STUB_DH=1080 STUB_HZ=120 run_launch waw online
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* ]]
-for pdir in "$plut/t4/players" "$plut/t4/players/profiles/\$\$\$" "$plut/t4/players/profiles/OnlineUser"; do
-  grep -q '^seta r_vsync "0"$' "$pdir/config.cfg"
-  grep -q '^seta com_maxfps "120"$' "$pdir/config.cfg"
-  grep -q '^seta r_vsync "0"$' "$pdir/config_mp.cfg"
-  grep -q '^seta com_maxfps "120"$' "$pdir/config_mp.cfg"
-done
-# WaW WAW_SCREEN=0 with CRLF r_mode passes clean args to displaymode (no trailing CR)
-printf 'seta r_fullscreen "1"\r\nseta r_mode "1920x1080"\r\nseta r_vsync "0"\r\n' > "$plut/t4/players/profiles/\$\$\$/config.cfg"
-printf 'seta r_fullscreen "1"\r\nseta r_mode "1920x1080"\r\nseta r_vsync "0"\r\n' > "$plut/t4/players/profiles/OnlineUser/config.cfg"
-printf 'seta r_fullscreen "1"\r\nseta r_mode "1920x1080"\r\nseta r_vsync "0"\r\n' > "$plut/t4/players/config.cfg"
-STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 STUB_HOLD_RESULT=switch WAW_SCREEN=0 run_launch waw zombies Tester --lan
 [[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
-! grep -q 'mtld3d unpaced' "$sb/run.err"
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFrameLatency=2"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"query.flushImmediate=true"* ]]
+grep -q '^seta com_maxfps "0"$' "$plut/t4/players/config.cfg"
 
-# --- 2C. Plutonium IW5 (iw5): fullscreen paced vs borderless 160 Hz vs IW5_SCREEN=0 smaller res ---
+# --- 3C. Plutonium IW5 (iw5): fullscreen & borderless preserve present.maxFps=160 + maxFrameLatency=2 + r_preloadShaders=0 default (IW5_PRELOAD=1 opt-in) + com_maxfps 0 + borderless (0,0) & Hz ---
 mkdir -p "$plut/iw5/players"
 : > "$plut/iw5/players/.sil-defaults-config_mp.cfg"
-printf 'seta r_displayMode "fullscreen"\nseta r_mode "2560x1440"\nseta r_vsync "1"\n' > "$plut/iw5/players/config_mp.cfg"
-STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch iw5 mp Tester --lan
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
-grep -q '^seta com_maxfps "0"$' "$plut/iw5/players/config_mp.cfg"
+for dm in "fullscreen" "windowed (no border)"; do
+  printf 'seta r_displayMode "%s"\nseta r_mode "2560x1440"\nseta r_displayRefresh "60 Hz"\nseta vid_xpos "7"\nseta vid_ypos "3"\nseta r_vsync "1"\nseta r_preloadShaders "1"\n' "$dm" > "$plut/iw5/players/config_mp.cfg"
+  STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch iw5 mp Tester --lan
+  [[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
+  [[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFrameLatency=2"* ]]
+  grep -q '^seta com_maxfps "0"$' "$plut/iw5/players/config_mp.cfg"
+  grep -q '^seta r_vsync "0"$' "$plut/iw5/players/config_mp.cfg"
+  grep -q '^seta r_preloadShaders "0"$' "$plut/iw5/players/config_mp.cfg"
+  grep -q '^seta r_displayRefresh "160 Hz"$' "$plut/iw5/players/config_mp.cfg"
+  if [ "$dm" = "windowed (no border)" ]; then
+    grep -q '^seta vid_xpos "0"$' "$plut/iw5/players/config_mp.cfg"
+    grep -q '^seta vid_ypos "0"$' "$plut/iw5/players/config_mp.cfg"
+  fi
+done
+IW5_PRELOAD=1 STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch iw5 mp Tester --lan
+grep -q '^seta r_preloadShaders "1"$' "$plut/iw5/players/config_mp.cfg"
 
-printf 'seta r_displayMode "windowed (no border)"\nseta r_mode "2560x1440"\nseta r_vsync "1"\n' > "$plut/iw5/players/config_mp.cfg"
-STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch iw5 mp Tester --lan
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* ]]
-grep -q '^seta r_vsync "0"$' "$plut/iw5/players/config_mp.cfg"
-grep -q '^seta com_maxfps "160"$' "$plut/iw5/players/config_mp.cfg"
-
-printf 'seta r_displayMode "fullscreen"\nseta r_mode "1280x720"\nseta r_vsync "1"\n' > "$plut/iw5/players/config_mp.cfg"
-STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 IW5_SCREEN=0 DISPLAY_MODE=0 run_launch iw5 mp Tester --lan
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* ]]
-grep -q '^seta com_maxfps "160"$' "$plut/iw5/players/config_mp.cfg"
-grep -q 'r_mode=1280x720<2560x1440' "$sb/run.err"
-
-# --- 2D. IW4X (iw4): display_1x_unavailable via "could not switch mode (detail)" ---
+# --- 3D. IW4X (iw4): windowed, borderless, fullscreen, preload (0 default / 1 opt-in), r_gpuSync off, maxFrameLatency >90Hz vs <=90Hz, 64-bit vs 32-bit x87sidecar, VBlank kill-switch, and display_1x_unavailable ---
 : > "$sb/games/iw4/players/.sil-defaults-iw4x_config.cfg"
-printf 'seta r_fullscreen "1"\nseta r_displayMode "fullscreen"\nseta r_noborder "0"\nseta r_mode "2560x1440"\nseta r_vsync "1"\n' > "$sb/games/iw4/players/iw4x_config.cfg"
+# Genuine framed windowed: preserves vid_xpos/vid_ypos untouched, defaults r_preloadShaders=0, r_gpuSync=off, maxFrameLatency=2 @ 160 Hz
+printf 'seta r_fullscreen "0"\nseta r_displayMode "windowed"\nseta r_noborder "0"\nseta vid_xpos "7"\nseta vid_ypos "3"\nseta r_mode "2560x1440"\nseta r_vsync "1"\nseta r_gpuSync "adaptive"\nseta r_gpuSync2 "1"\nseta r_preloadShaders "1"\nseta com_maxfps "160"\n' > "$sb/games/iw4/players/iw4x_config.cfg"
+STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch iw4 play
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFrameLatency=2"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" != *"present.maxFps=0"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" != *"query.flushImmediate=true"* ]]
+reg_has "$SIL_HOME/prefix" 'present.maxFps=160'
+reg_has "$SIL_HOME/prefix" 'present.maxFrameLatency=2'
+grep -q '^seta com_maxfps "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta r_vsync "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta r_preloadShaders "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta r_multiGpu "1"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta in_gpuSync "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta r_gpuSync "off"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta r_gpuSync2 "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta vid_xpos "7"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta vid_ypos "3"$' "$sb/games/iw4/players/iw4x_config.cfg"
+! grep -q 'mtld3d unpaced' "$sb/run.err"
+
+# IW4_PRELOAD=1 opt-in, <=90 Hz keeps maxFrameLatency=1, SIL_MTLD3D_VBLANK_GUARD=0 & SIL_MTLD3D_BG_PREWARM=0 promoted via __CX_UNIX_*
+IW4_PRELOAD=1 SIL_MTLD3D_VBLANK_GUARD=0 SIL_MTLD3D_BG_PREWARM=0 STUB_DW=2560 STUB_DH=1440 STUB_HZ=60 run_launch iw4 play
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=60"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFrameLatency=1"* ]]
+grep -q '^seta r_preloadShaders "1"$' "$sb/games/iw4/players/iw4x_config.cfg"
+reg_has "$SIL_HOME/prefix" '"__CX_UNIX_SIL_MTLD3D_VBLANK_GUARD"="0"'
+reg_has "$SIL_HOME/prefix" '"__CX_UNIX_SIL_MTLD3D_BG_PREWARM"="0"'
+
+# 64-bit PE32+ iw4x.exe is excluded from X87_SIDECAR_PROGRAMS while 32-bit PE32 iw4x.exe stays included
+/usr/bin/python3 -I - "$sb/games/iw4/iw4x.exe" 0x8664 0x020B <<'PY'
+import struct, sys
+b = bytearray(256); b[0:2] = b"MZ"
+struct.pack_into("<I", b, 60, 128)
+struct.pack_into("<IHH", b, 128, 0x4550, int(sys.argv[2], 0), 1)
+struct.pack_into("<H", b, 152, int(sys.argv[3], 0))
+open(sys.argv[1], "wb").write(b)
+PY
+X87=1 STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch iw4 play
+reg_has "$SIL_HOME/prefix" '"X87_SIDECAR_PROGRAMS"="plutonium-bootstrapper-win32.exe:t6sp.exe:iw5mp.exe:iw4x-sp.exe"'
+! reg_has "$SIL_HOME/prefix" '"__CX_UNIX_SIL_MTLD3D_VBLANK_GUARD"='
+! reg_has "$SIL_HOME/prefix" '"__CX_UNIX_SIL_MTLD3D_BG_PREWARM"='
+
+/usr/bin/python3 -I - "$sb/games/iw4/iw4x.exe" 0x014C 0x010B <<'PY'
+import struct, sys
+b = bytearray(256); b[0:2] = b"MZ"
+struct.pack_into("<I", b, 60, 128)
+struct.pack_into("<IHH", b, 128, 0x4550, int(sys.argv[2], 0), 1)
+struct.pack_into("<H", b, 152, int(sys.argv[3], 0))
+open(sys.argv[1], "wb").write(b)
+PY
+X87=1 STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch iw4 play
+reg_has "$SIL_HOME/prefix" '"X87_SIDECAR_PROGRAMS"="plutonium-bootstrapper-win32.exe:t6sp.exe:iw5mp.exe:iw4x.exe:iw4x-sp.exe"'
+
+# Borderless Fullscreen on primary monitor: zeroes rogue vid_xpos/vid_ypos to (0,0)
+printf 'seta r_fullscreen "0"\nseta r_displayMode "windowed (no border)"\nseta r_noborder "1"\nseta vid_xpos "7"\nseta vid_ypos "3"\nseta r_mode "2560x1440"\nseta r_vsync "1"\n' > "$sb/games/iw4/players/iw4x_config.cfg"
+STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch iw4 play
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFrameLatency=2"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" != *"query.flushImmediate=true"* ]]
+grep -q '^seta vid_xpos "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta vid_ypos "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
+
+# Borderless Fullscreen on secondary monitor (r_monitor 1): preserves custom vid_xpos/vid_ypos
+printf 'seta r_fullscreen "0"\nseta r_displayMode "windowed (no border)"\nseta r_monitor "1"\nseta vid_xpos "2560"\nseta vid_ypos "0"\nseta r_mode "2560x1440"\n' > "$sb/games/iw4/players/iw4x_config.cfg"
+STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch iw4 play
+grep -q '^seta vid_xpos "2560"$' "$sb/games/iw4/players/iw4x_config.cfg"
+
+# display_1x_unavailable fallback: writes r_displayMode "windowed (no border)" + (0,0) + compat cvars
+printf 'seta r_fullscreen "1"\nseta r_displayMode "fullscreen"\nseta r_noborder "0"\nseta vid_xpos "7"\nseta vid_ypos "3"\nseta r_mode "2560x1440"\nseta r_vsync "1"\nseta r_gpuSync2 "1"\n' > "$sb/games/iw4/players/iw4x_config.cfg"
 STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 STUB_HOLD_RESULT=fail run_launch iw4 play
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFrameLatency=2"* ]]
+grep -q '^seta r_displayMode "windowed (no border)"$' "$sb/games/iw4/players/iw4x_config.cfg"
 grep -q '^seta r_fullscreen "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
 grep -q '^seta r_noborder "1"$' "$sb/games/iw4/players/iw4x_config.cfg"
-grep -q '^seta r_vsync "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
-grep -q '^seta com_maxfps "160"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta vid_xpos "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta vid_ypos "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta com_maxfps "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta r_gpuSync "off"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta r_gpuSync2 "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
+grep -q '^seta r_preloadShaders "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
 
-# --- 2E. Steam/Own pipeline: Own MW2 with r_displayMode "windowed" + per-game STEAM_BO1_HIDE_ON_CMDTAB=0 ---
+# --- 3E. Steam/Own pipeline: Own MW2 windowed + Steam BO1 HIDE_ON_CMDTAB=0 preserve present.maxFps=160 + com_maxfps 0 ---
 printf 'seta r_fullscreen "1"\r\nseta r_displayMode "windowed"\r\nseta r_mode "2560x1440"\r\nseta r_vsync "1"\r\n' > "$sb/games/own-mw2/players/config.cfg"
 STUB_STEAM_EXE=iw4sp.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch own mw2-sp
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* ]]
-reg_has "$SIL_HOME/prefix-steam" 'present.maxFps=0'
-grep -q '^seta r_vsync "0"' "$sb/games/own-mw2/players/config.cfg"
-grep -q '^seta com_maxfps "160"' "$sb/games/own-mw2/players/config.cfg"
-[[ "$(env_val ARGV)" = *"+set com_maxfps 160"* && "$(env_val ARGV)" = *"+set r_vsync 0"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
+reg_has "$SIL_HOME/prefix-steam" 'present.maxFps=160'
+[[ "$(env_val ARGV)" = *"+set com_maxfps 0"* && "$(env_val ARGV)" = *"+set r_vsync 0"* ]]
 
-# Per-game STEAM_BO1_HIDE_ON_CMDTAB=0 via settings.conf (Steam BO1 via steam.sh stub)
 cat > "$sb_kit/steam.sh" <<STUB
 #!/bin/bash
 case "\${1:-}" in
@@ -705,13 +733,11 @@ printf '\nsteam_ready() { return 0; }\n' >> "$sb_kit/tools/steam-session.sh"
 printf 'STEAM_BO1_HIDE_ON_CMDTAB=0\n' >> "$SIL_HOME/settings.conf"
 printf 'seta r_fullscreen "1"\r\nseta r_mode "2560x1440"\r\nseta r_vsync "1"\r\n' > "$sb/games/steam-bo1/players/config.cfg"
 STUB_STEAM_EXE=BlackOps.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch steam bo1-sp
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* ]]
-reg_has "$SIL_HOME/prefix-steam" 'present.maxFps=0'
-grep -q '^seta r_vsync "0"' "$sb/games/steam-bo1/players/config.cfg"
-grep -q '^seta com_maxfps "0"' "$sb/games/steam-bo1/players/config.cfg"
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
+reg_has "$SIL_HOME/prefix-steam" 'present.maxFps=160'
 [[ "$(env_val ARGV)" = *"+set com_maxfps 0"* && "$(env_val ARGV)" = *"+set r_vsync 0"* ]]
 
-# --- 2F. Negative end-to-end isolation: DXMT (BO2) & DXVK (D3D9_MTLD3D=0) ---
+# --- 3F. Negative end-to-end isolation: DXMT (BO2), DXVK (D3D9_MTLD3D=0), WineMetalGL, CoD1 GLDirect+mtld3d & Apple GL ---
 mkdir -p "$plut/t6/players"
 : > "$plut/t6/players/.sil-defaults-plutonium_zm.cfg"
 printf 'seta r_fullscreen "2"\nseta r_mode "2560x1440"\n' > "$plut/t6/players/plutonium_zm.cfg"
@@ -720,22 +746,17 @@ STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 HIDE_ON_CMDTAB=0 run_launch bo2 zombies Te
 [[ "$(env_val DXMT_CONFIG)" = *"d3d11.presentSyncMode=1"* ]]
 ! reg_has "$SIL_HOME/prefix" '"MTLD3D_CONFIG"='
 
-# DXVK fallback (D3D9_MTLD3D=0) on BO1: clears MTLD3D_CONFIG and does NOT emit mtld3d unpaced
 printf 'seta r_fullscreen "2"\nseta r_mode "2560x1440"\n' > "$plut/t5/players/config.cfg"
 STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 D3D9_MTLD3D=0 run_launch bo1 zombies Tester --lan
 [ -z "$(env_val MTLD3D_CONFIG)" ]
 ! reg_has "$SIL_HOME/prefix" '"MTLD3D_CONFIG"='
-! grep -q 'mtld3d unpaced' "$sb/run.err"
 
-# WineMetalGL (default Own CoD1): clears MTLD3D_CONFIG and does NOT emit mtld3d unpaced
 mkdir -p "$sb/games/own-cod1/Main"
 printf 'seta r_fullscreen "0"\r\nseta r_mode "-1"\r\n' > "$sb/games/own-cod1/Main/config.cfg"
 STUB_STEAM_EXE=CoDSP.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 HIDE_ON_CMDTAB=0 run_launch own cod1-sp
 [ -z "$(env_val MTLD3D_CONFIG)" ]
 ! reg_has "$SIL_HOME/prefix-steam" '"MTLD3D_CONFIG"='
-! grep -q 'mtld3d unpaced' "$sb/run.err"
 
-# CoD1 GLDirect+mtld3d fallback (COD1_WINEMETALGL=0 + COD1_GLDIRECT=1): initializes MTLD3D_CONFIG and applies unpaced
 mkdir -p "$sb/games/own-cod1/redist"
 printf 'gld-gl' > "$sb_kit/payload/steam/cod1-gl/opengl32.dll"
 printf 'gld-ini' > "$sb_kit/payload/steam/cod1-gl/gldirect.ini"
@@ -743,18 +764,13 @@ printf 'dx9' > "$SIL_HOME/prefix-steam/drive_c/windows/syswow64/d3dx9_43.dll"
 printf 'dxc' > "$SIL_HOME/prefix-steam/drive_c/windows/syswow64/d3dcompiler_43.dll"
 printf 'seta r_fullscreen "1"\r\nseta r_mode "-1"\r\nseta r_customwidth "1280"\r\nseta r_customheight "720"\r\n' > "$sb/games/own-cod1/Main/config.cfg"
 STUB_STEAM_EXE=CoDSP.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=144 COD1_WINEMETALGL=0 COD1_GLDIRECT=1 Q3_RES=1280x720 run_launch own cod1-sp
-[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=0"* ]]
-reg_has "$SIL_HOME/prefix-steam" 'present.maxFps=0'
-grep -q '^seta r_swapInterval "0"' "$sb/games/own-cod1/Main/config.cfg"
-grep -q '^seta com_maxfps "144"' "$sb/games/own-cod1/Main/config.cfg"
-[[ "$(env_val ARGV)" = *"+set com_maxfps 144"* && "$(env_val ARGV)" = *"+set r_swapInterval 0"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=144"* ]]
+reg_has "$SIL_HOME/prefix-steam" 'present.maxFps=144'
 
-# CoD1 Apple OpenGL fallback when cod1-gl/opengl32.dll is missing: clears MTLD3D_CONFIG & mtld3d_active
 rm -f "$sb_kit/payload/steam/cod1-gl/opengl32.dll"
 STUB_STEAM_EXE=CoDSP.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=144 COD1_WINEMETALGL=0 COD1_GLDIRECT=1 HIDE_ON_CMDTAB=0 run_launch own cod1-sp
 [ -z "$(env_val MTLD3D_CONFIG)" ]
 ! reg_has "$SIL_HOME/prefix-steam" '"MTLD3D_CONFIG"='
-! grep -q 'mtld3d unpaced' "$sb/run.err"
 
-echo "Part 2 (end-to-end sandboxed launch.sh across BO1, WaW, IW5, IW4X, Steam BO1, Own MW2, BO2 DXMT, DXVK, WineMetalGL, CoD1 GLDirect+mtld3d & Apple GL fallback) passed"
-echo "All mtld3d Cmd+Tab unpaced tests passed"
+echo "Part 3 (end-to-end sandboxed launch.sh across BO1, WaW, IW5, IW4X, Steam BO1, Own MW2, BO2 DXMT, DXVK, WineMetalGL, CoD1 GLDirect+mtld3d & Apple GL fallback) passed"
+echo "All mtld3d Cmd+Tab tests passed"

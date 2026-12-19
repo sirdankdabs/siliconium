@@ -922,6 +922,16 @@ def iter_target_files(kind):
 
 mfx_set_token = None
 mfx_clear = False
+# Always-on <=16 GB unified-RAM VRAM safety ceiling on existing stamped prefixes:
+# clamps dangerous stock/runaway VideoMemoryScale (e.g. 0.85/0.90) without
+# throttling >=24 GB Macs, BO6_PERF_TUNE=0, or explicit BO6_VRAM_SCALE overrides.
+low_mem_vram_cap = None
+if perf_tune != "0" and not explicit_vram:
+    if mem_gb <= 12:
+        low_mem_vram_cap = "0.450000"
+    elif mem_gb <= 16:
+        low_mem_vram_cap = "0.650000"
+low_mem_vram_cap_val = float(low_mem_vram_cap) if low_mem_vram_cap is not None else None
 
 def update_files(kind, force_map, migrate_exact=None, migrate_specs=None, target_specs=None):
     global mfx_set_token, mfx_clear
@@ -1004,6 +1014,18 @@ def update_files(kind, force_map, migrate_exact=None, migrate_specs=None, target
                         if resolved is not None:
                             return head + resolved + tail + cr
                 return m.group(0)
+
+            # 4. Always-on <=16 GB VideoMemoryScale safety ceiling on existing profiles
+            if kind == "graphics" and name == "VideoMemoryScale" and low_mem_vram_cap_val is not None:
+                cur_u, _ = strip_quotes(current)
+                try:
+                    if float(cur_u) > low_mem_vram_cap_val + 1e-6:
+                        resolved = resolve_value((low_mem_vram_cap,), current, comment)
+                        if resolved is not None:
+                            touched = True
+                            return head + resolved + tail + cr
+                except ValueError:
+                    pass
 
             return m.group(0)
 

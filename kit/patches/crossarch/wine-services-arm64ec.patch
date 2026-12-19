@@ -1,0 +1,79 @@
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -830,8 +830,35 @@
+     return ret;
+ }
+ 
+-static BOOL get_binary_type(WCHAR *path, DWORD *type)
++/* A native ARM64 process cannot load an AMD64 PE. Route only AMD64
++ * images to an optional ARM64EC host. Do not change native, ARM64X,
++ * or 32-bit routing. Leave image validation to the regular loader. */
++static BOOL needs_ec_host(const WCHAR *path)
+ {
++#ifdef __aarch64__
++    IMAGE_DOS_HEADER dos;
++    struct { DWORD signature; IMAGE_FILE_HEADER file; } pe;
++    DWORD count;
++    HANDLE handle;
++    BOOL ret;
++
++    handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (handle == INVALID_HANDLE_VALUE) return FALSE;
++    ret = ReadFile(handle, &dos, sizeof(dos), &count, NULL) && count == sizeof(dos)
++            && dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew >= (LONG)sizeof(dos)
++            && SetFilePointer(handle, dos.e_lfanew, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER
++            && ReadFile(handle, &pe, sizeof(pe), &count, NULL) && count == sizeof(pe)
++            && pe.signature == IMAGE_NT_SIGNATURE && pe.file.Machine == IMAGE_FILE_MACHINE_AMD64;
++    CloseHandle(handle);
++    return ret;
++#else
++    return FALSE;
++#endif
++}
++
++static BOOL get_binary_type(WCHAR *path, DWORD *type, BOOL *needs_ec)
++{
+     BOOL ret = FALSE;
+     WCHAR *str = NULL;
+ 
+@@ -846,6 +873,7 @@
+     else if (!wcsncmp( path, L"\\??\\", 4 ))
+         path = path + 4;
+ 
++    *needs_ec = needs_ec_host(path);
+     ret = GetBinaryTypeW(path, type);
+     free(str);
+     return ret;
+@@ -855,20 +883,29 @@
+ {
+     WCHAR system_dir[MAX_PATH];
+     DWORD type;
++    BOOL needs_ec = FALSE;
+ 
+     if (!is_win64)
+         *is_wow64 = FALSE;
+-    else if (get_binary_type(*path, &type))
++    else if (get_binary_type(*path, &type, &needs_ec))
+         *is_wow64 = (type == SCS_32BIT_BINARY);
+     else
+         *is_wow64 = service_entry->is_wow64;
+ 
+     GetSystemDirectoryW(system_dir, MAX_PATH);
+     free(*path);
+-    if (!(*path = malloc(wcslen(system_dir) * sizeof(WCHAR) + sizeof(L"\\winedevice.exe"))))
++    if (!(*path = malloc(wcslen(system_dir) * sizeof(WCHAR) + sizeof(L"\\winedevice-ec.exe"))))
+        return ERROR_NOT_ENOUGH_SERVER_MEMORY;
+ 
+     lstrcpyW(*path, system_dir);
++    if (needs_ec && !*is_wow64)
++    {
++        DWORD attrs;
++        lstrcatW(*path, L"\\winedevice-ec.exe");
++        attrs = GetFileAttributesW(*path);
++        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return ERROR_SUCCESS;
++        lstrcpyW(*path, system_dir);
++    }
+     lstrcatW(*path, L"\\winedevice.exe");
+     return ERROR_SUCCESS;
+ }

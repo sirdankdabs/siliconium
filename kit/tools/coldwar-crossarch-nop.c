@@ -164,6 +164,8 @@ static int          g_ss_enabled = 0;
 static int          g_lock_fix_enabled = 0;
 static int          g_fs_promote_enabled = 1;
 static int          g_shadow_ff25_enabled = 1;
+static int          g_ntctx_guard_enabled = 1;
+static int          g_unwind_fix_enabled = 1;
 static int          g_dismiss_optimal_enabled = 1;
 static int          g_auto_focus_enabled = 1;
 static int          g_tess_patched = 0;
@@ -831,6 +833,15 @@ static void log_unhandled_exc(uint32_t kind, uint32_t x86_exc, uint64_t rip, uin
     (void)write(STDERR_FILENO, buf, (size_t)n);
 }
 
+static const char *path_leaf(const char *s)
+{
+    const char *leaf = s;
+    for (const char *p = s; *p; p++) {
+        if (*p == '/' || *p == '\\') leaf = p + 1;
+    }
+    return leaf;
+}
+
 static int is_coldwar_process(void)
 {
     if (g_is_coldwar >= 0) return g_is_coldwar;
@@ -845,24 +856,25 @@ static int is_coldwar_process(void)
     int matched = 0;
     for (int i = 0; i < argc && i < 16; i++) {
         if (!argv[i]) continue;
-        if (strcasestr(argv[i], "CrashHandler") ||
-            strcasestr(argv[i], "ReportCodBug") ||
-            strcasestr(argv[i], "T9ModManager") ||
-            strcasestr(argv[i], "Launcher.exe") ||
-            strcasestr(argv[i], "bootstrapper") ||
-            strcasestr(argv[i], "winedevice") ||
-            strcasestr(argv[i], "wineboot") ||
-            strcasestr(argv[i], "services.exe") ||
-            strcasestr(argv[i], "regedit") ||
-            strcasestr(argv[i], "conhost") ||
-            strcasestr(argv[i], "explorer.exe") ||
-            strcasestr(argv[i], "tasklist") ||
-            strcasestr(argv[i], "winedbg") ||
-            strcasestr(argv[i], "sc.exe")) {
+        const char *leaf = path_leaf(argv[i]);
+        if (strcasestr(leaf, "CrashHandler") ||
+            strcasestr(leaf, "ReportCodBug") ||
+            strcasestr(leaf, "T9ModManager") ||
+            strcasestr(leaf, "Launcher.exe") ||
+            strcasestr(leaf, "bootstrapper") ||
+            strcasestr(leaf, "winedevice") ||
+            strcasestr(leaf, "wineboot") ||
+            strcasestr(leaf, "services.exe") ||
+            strcasestr(leaf, "regedit") ||
+            strcasestr(leaf, "conhost") ||
+            strcasestr(leaf, "explorer.exe") ||
+            strcasestr(leaf, "tasklist") ||
+            strcasestr(leaf, "winedbg") ||
+            strcasestr(leaf, "sc.exe")) {
             g_is_coldwar = 0;
             return 0;
         }
-        if (strcasestr(argv[i], "BlackOpsColdWar.exe")) {
+        if (strcasecmp(leaf, "BlackOpsColdWar.exe") == 0) {
             matched = 1;
         }
     }
@@ -1234,8 +1246,7 @@ static int prepare_null_ctx_tramp(uint64_t target_va, uint8_t *tramp_slot, uint6
 static void try_patch_ntdll_null_ctx(void)
 {
     if (g_ntctx_patched) return;
-    const char *env = getenv("COLDWAR_CA_NTCTX_GUARD");
-    if (env && env[0] == '0') { g_ntctx_patched = 1; return; }
+    if (!g_ntctx_guard_enabled && !g_unwind_fix_enabled) { g_ntctx_patched = 1; return; }
 
     uint64_t base = find_ntdll_base();
     if (!base) return;
@@ -1269,16 +1280,14 @@ static void try_patch_ntdll_null_ctx(void)
     }
 
     uint32_t rva_get = 0, rva_set = 0, rva_unwind = 0;
-    const char *ue_env = getenv("COLDWAR_CA_UNWIND_FIX");
-    int want_unwind_fix = (!ue_env || ue_env[0] != '0');
     for (uint32_t i = 0; i < nnames; i++) {
         uint32_t nrva = 0;
         if (!safe_read(base + names_rva + i * 4, &nrva, 4)) continue;
         char fn[40]; memset(fn, 0, sizeof(fn));
         if (!safe_read(base + nrva, fn, sizeof(fn) - 1)) continue;
-        if (strcmp(fn, "NtGetContextThread") == 0 ||
-            strcmp(fn, "NtSetContextThread") == 0 ||
-            (want_unwind_fix && strcmp(fn, "RtlUnwindEx") == 0)) {
+        if ((g_ntctx_guard_enabled &&
+             (strcmp(fn, "NtGetContextThread") == 0 || strcmp(fn, "NtSetContextThread") == 0)) ||
+            (g_unwind_fix_enabled && strcmp(fn, "RtlUnwindEx") == 0)) {
             uint16_t ord = 0; uint32_t frva = 0;
             if (safe_read(base + ords_rva + i * 2, &ord, 2) &&
                 safe_read(base + funcs_rva + (uint32_t)ord * 4, &frva, 4)) {
@@ -1286,7 +1295,8 @@ static void try_patch_ntdll_null_ctx(void)
                 else if (fn[2] == 'G') rva_get = frva;
                 else if (fn[2] == 'S') rva_set = frva;
             }
-            if (rva_get && rva_set && (!want_unwind_fix || rva_unwind)) break;
+            if ((!g_ntctx_guard_enabled || (rva_get && rva_set)) &&
+                (!g_unwind_fix_enabled || rva_unwind)) break;
         }
     }
     if (!rva_get && !rva_set && !rva_unwind) return;
@@ -1705,9 +1715,10 @@ static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, 
 
 static void try_hook_libca_got(void)
 {
-    if ((g_ca_hooked && g_fi_hooked && (!g_ss_enabled || g_ss_got_hooked)) || !g_libca_mh || !g_orig_determine_action) return;
+    if ((g_ca_hooked && g_fi_hooked && (!g_ss_enabled || g_ss_got_hooked)) || !g_libca_mh ||
+        (!g_orig_determine_action && !g_orig_framework_init)) return;
 
-    uint64_t target_addr = (uint64_t)(uintptr_t)g_orig_determine_action & 0x0000FFFFFFFFFFFFULL;
+    uint64_t target_addr = g_orig_determine_action ? ((uint64_t)(uintptr_t)g_orig_determine_action & 0x0000FFFFFFFFFFFFULL) : 0;
     uint64_t fi_addr  = g_orig_framework_init ? ((uint64_t)(uintptr_t)g_orig_framework_init & 0x0000FFFFFFFFFFFFULL) : 0;
     uint64_t x86_addr = g_orig_convert_to_x86 ? ((uint64_t)(uintptr_t)g_orig_convert_to_x86 & 0x0000FFFFFFFFFFFFULL) : 0;
     uint64_t arm_addr = g_orig_convert_to_arm ? ((uint64_t)(uintptr_t)g_orig_convert_to_arm & 0x0000FFFFFFFFFFFFULL) : 0;
@@ -1734,7 +1745,7 @@ static void try_hook_libca_got(void)
                     uint64_t val = 0;
                     if (!safe_read(slot_addr, &val, sizeof(val))) continue;
                     uint64_t stripped = val & 0x0000FFFFFFFFFFFFULL;
-                    if (!g_ca_hooked && stripped == target_addr) {
+                    if (!g_ca_hooked && target_addr && stripped == target_addr) {
                         uint64_t repl = (uint64_t)(uintptr_t)&my_determine_action;
                         if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0)) {
                             fprintf(stderr, "[cw-ca] hooked libcrossarchitecture.so determine_action GOT slot\n");
@@ -2608,15 +2619,17 @@ __attribute__((constructor))
 static void coldwar_ca_init(void)
 {
     if (!is_coldwar_process()) return;
+    const char *ncg = getenv("COLDWAR_CA_NTCTX_GUARD");
+    if (ncg && ncg[0] == '0') g_ntctx_guard_enabled = 0;
+    const char *uwf = getenv("COLDWAR_CA_UNWIND_FIX");
+    if (uwf && uwf[0] == '0') g_unwind_fix_enabled = 0;
+    if (!g_ntctx_guard_enabled && !g_unwind_fix_enabled) g_ntctx_patched = 1;
+
     const char *abi = getenv("SIL_CW_CA_ABI");
     g_is_gptk4b4 = (abi && strcmp(abi, "gptk4b4") == 0) ? 1 : 0;
     if (!g_is_gptk4b4) {
         g_cw_sp_align_enabled = 0;
         g_fs_promote_enabled = 0;
-        const char *ncg = getenv("COLDWAR_CA_NTCTX_GUARD");
-        if (ncg && ncg[0] == '0') {
-            g_fi_hooked = 1;
-        }
     }
     const char *sse = getenv("COLDWAR_CA_SINGLE_STEP");
     g_ss_enabled = g_is_gptk4b4 && !(sse && sse[0] == '0');
@@ -2626,6 +2639,10 @@ static void coldwar_ca_init(void)
     if (fsp && fsp[0] == '0') g_fs_promote_enabled = 0;
     const char *spa = getenv("COLDWAR_CA_SP_ALIGN");
     if (spa && spa[0] == '0') g_cw_sp_align_enabled = 0;
+    if (!g_ntctx_guard_enabled && !g_unwind_fix_enabled &&
+        !g_cw_sp_align_enabled && !g_fs_promote_enabled && !g_ss_enabled) {
+        g_fi_hooked = 1;
+    }
     const char *sff = getenv("COLDWAR_CA_SHADOW_FF25");
     if (sff && sff[0] == '0') g_shadow_ff25_enabled = 0;
     const char *wmf = getenv("COLDWAR_WINEMAC_FIX");

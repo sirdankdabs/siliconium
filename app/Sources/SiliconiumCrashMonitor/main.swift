@@ -67,8 +67,9 @@ final class Monitor {
                 continue
             }
             guard let route = Games.route(url) else { continue }
-            // Historical timestamped sessions never receive new writes.
-            if folder != reports.logs && initial {
+            // Historical timestamped sessions never receive new writes, but Cold War
+            // truncates and reuses latest.log in place across launches.
+            if folder != reports.logs && initial && url.lastPathComponent != "latest.log" {
                 watched.insert(url)
                 continue
             }

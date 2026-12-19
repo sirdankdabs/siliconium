@@ -57,7 +57,7 @@ sil_copy_own() {   # <client> <path in the copy>
 sil_copy_exe() {
   local l ws=${2:-"$sil_copy_home/bo3-modtools/Call of Duty Black Ops III"}
   case "$1" in
-    cod4x) echo 'iw3mp\.exe' ;; iw7mod) echo 'iw7-mod\.exe' ;; horizonmw) echo 'hmw-mod\.exe' ;; cod1plus) echo '[Cc]o[Dd][Mm][Pp]\.exe' ;;
+    cod4x) echo 'iw3mp\.exe' ;; iw7mod) echo 'iw7-mod\.exe|cb-launcher\.exe' ;; horizonmw) echo 'hmw-mod\.exe' ;; cod1plus) echo '[Cc]o[Dd][Mm][Pp]\.exe' ;;
     bo3-modtools)
       l=$(sil_copy_drive "$ws")
       if [ -n "$l" ]; then
@@ -115,19 +115,29 @@ sil_copy_lock() {    # <copy>
   return 1
 }
 sil_copy_unlock() { rm -rf "$1.lock"; }
+# Remove a staging or old copy even if files inside are read-only or locked.
+sil_copy_rm() {      # <path>
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  rm -rf "$1" 2> /dev/null && [ ! -e "$1" ] && [ ! -L "$1" ] && return 0
+  chflags -R nouchg "$1" 2> /dev/null || true
+  chmod -RN "$1" 2> /dev/null || true
+  chmod -R u+w "$1" 2> /dev/null || true
+  rm -rf "$1" 2> /dev/null || true
+  [ ! -e "$1" ] && [ ! -L "$1" ]
+}
 # A change stopped half way (Siliconium quit, the Mac went off): the copy is
 # the previous one or the new one, never lost
 sil_copy_recover() { # <copy>
-  [ ! -d "$1" ] && [ -d "$1.old" ] && mv "$1.old" "$1"
-  [ -d "$1" ] && rm -rf "$1.old"
-  rm -rf "$1.part"
+  if [ ! -d "$1" ] && [ -d "$1.old" ]; then mv "$1.old" "$1" || true; fi
+  if [ -d "$1" ]; then sil_copy_rm "$1.old" || true; fi
+  sil_copy_rm "$1.part" || true
 }
 # In use: a start that made it is still running, or the client's game is
 sil_copy_busy() {    # <client> <copy>
   local p
   p=$(cat "$2/.siliconium-in-use" 2> /dev/null)
   [ -n "$p" ] && kill -0 "$p" 2> /dev/null && return 0
-  pgrep -f "$(sil_copy_exe "$1" "$2")" > /dev/null && return 0
+  pgrep -if "$(sil_copy_exe "$1" "$2")" > /dev/null && return 0
   return 1
 }
 # Choose the copy folder for <client> given <src>:
@@ -139,13 +149,14 @@ sil_copy_busy() {    # <client> <copy>
 sil_copy_target_dir() {   # <client> <src>
   local client=$1 src=${2%/} name home_dev src_dev base lib_root
   name=$(basename -- "$src")
-  home_dev=$(stat -f %d "$sil_copy_home" 2> /dev/null || echo "")
-  src_dev=$(stat -f %d "$src" 2> /dev/null || echo "")
+  home_dev=$(stat -Lf %d "$sil_copy_home" 2> /dev/null || echo "")
+  src_dev=$(stat -Lf %d "$src" 2> /dev/null || echo "")
   if [ -n "$home_dev" ] && [ -n "$src_dev" ] && [ "$home_dev" != "$src_dev" ] &&
      df -T apfs "$src" > /dev/null 2>&1; then
     case "$src/" in
-      */[Ss][Tt][Ee][Aa][Mm][Aa][Pp][Ss]/[Cc][Oo][Mm][Mm][Oo][Nn]/*)
-        lib_root=$(dirname -- "$(dirname -- "$(dirname -- "$src")")")
+      */[Ss][Tt][Ee][Aa][Mm][Aa][Pp][Pp][Ss]/[Cc][Oo][Mm][Mm][Oo][Nn]/*)
+        lib_root=${src%%/[Ss][Tt][Ee][Aa][Mm][Aa][Pp][Pp][Ss]/[Cc][Oo][Mm][Mm][Oo][Nn]/*}
+        [ -n "$lib_root" ] || lib_root=$(dirname -- "$(dirname -- "$(dirname -- "$src")")")
         base="$lib_root/.siliconium" ;;
       *)
         base="$(dirname -- "$src")/.siliconium" ;;
@@ -345,7 +356,8 @@ PY
 # game (clones); sil_copy_error says why it failed ("clones": no APFS clones,
 # for IW7-Mod and the Mod Tools).
 sil_copy_make() {
-  local client=$1 src=$2 dst=$3 over=${4:-} part="$3.part" old="$3.old" full=
+  local client=$1 src=${2%/} dst=${3%/} over=${4:-} part old full= cp_src cp_over="" src_dev="" dst_dev="" over_dev="" same_apfs=0 main_exe="" legacy_dst=""
+  part="$dst.part" old="$dst.old"
   sil_copy_error= sil_copy_dir= sil_copy_gen=
   case "$dst" in
     "$sil_copy_home/cod4x/"?*|"$sil_copy_home/iw7mod/"?*|"$sil_copy_home/horizonmw/"?*|"$sil_copy_home/cod1plus/"?*|"$sil_copy_home/bo3-modtools/"?*) ;;
@@ -356,12 +368,52 @@ sil_copy_make() {
   sil_copy_track_external "$client" "$dst"
   sil_copy_lock "$dst" || { sil_copy_error="Siliconium is still updating its copy of the game: press Play again in a moment."; return 1; }
   sil_copy_recover "$dst"
-  if ! if [ -n "$over" ]; then sil_copy_merge "$src" "$over" "$part"; else cp -cRp "$src" "$part" 2> /dev/null; fi; then
-    rm -rf "$part"
+  if [ -e "$part" ] || [ -L "$part" ]; then
+    sil_copy_error="Could not clear the previous staging copy at $part."
+    sil_copy_unlock "$dst"
+    return 1
+  fi
+  # Resolve a symlinked source directory so cp -cRp clones real files instead
+  # of copying the symlink itself (which would break relative links or expose
+  # the original Steam folder to sil_copy_release).
+  cp_src=$src
+  if [ -L "$src" ]; then
+    cp_src=$(cd -P -- "$src" 2> /dev/null && pwd -P) || {
+      sil_copy_error="The game folder link is unavailable: $src"
+      sil_copy_unlock "$dst"
+      return 1
+    }
+  fi
+  if [ -n "$over" ]; then
+    cp_over=$over
+    if [ -L "$over" ]; then
+      cp_over=$(cd -P -- "$over" 2> /dev/null && pwd -P) || {
+        sil_copy_error="The overlay folder link is unavailable: $over"
+        sil_copy_unlock "$dst"
+        return 1
+      }
+    fi
+  fi
+  # Modern macOS cp -c falls back to a full copyfile(2) across filesystems.
+  # Only attempt APFS clones when source and destination share the same APFS
+  # volume so external non-APFS drives take the zero-space symlink or full-copy path.
+  src_dev=$(stat -Lf %d "$cp_src" 2> /dev/null || echo "")
+  dst_dev=$(stat -Lf %d "$(dirname "$dst")" 2> /dev/null || echo "")
+  if [ -n "$src_dev" ] && [ -n "$dst_dev" ] && [ "$src_dev" = "$dst_dev" ] &&
+     df -T apfs "$cp_src" > /dev/null 2>&1; then
+    same_apfs=1
+  fi
+  if [ -n "$cp_over" ] && [ "$same_apfs" = 1 ]; then
+    over_dev=$(stat -Lf %d "$cp_over" 2> /dev/null || echo "")
+    [ "$over_dev" = "$dst_dev" ] || same_apfs=0
+  fi
+  if [ "$same_apfs" != 1 ] ||
+     ! if [ -n "$cp_over" ]; then sil_copy_merge "$cp_src" "$cp_over" "$part"; else cp -cRp "$cp_src" "$part" 2> /dev/null; fi; then
+    sil_copy_rm "$part" || true
     if [ "$client" = iw7mod ] || [ "$client" = horizonmw ]; then
       printf '==> %s\n' "Linking Steam game files from external drive (zero extra disk space)"
-      if ! sil_copy_symlink_stage "$src" "$part"; then
-        rm -rf "$part"
+      if ! sil_copy_symlink_stage "$cp_src" "$part"; then
+        sil_copy_rm "$part" || true
         sil_copy_error=clones
         sil_copy_unlock "$dst"
         return 1
@@ -370,8 +422,8 @@ sil_copy_make() {
       sil_copy_error=clones; sil_copy_unlock "$dst"; return 1
     else
       if [ -f "$dst/.siliconium-full-copy" ]; then   # kept between games: brought up to date
-        sil_copy_sync_full "$client" "$src" "$dst" || { sil_copy_unlock "$dst"; return 1; }
-        printf '%s\n' "$src" > "$dst/.siliconium-full-copy"
+        sil_copy_sync_full "$client" "$cp_src" "$dst" || { sil_copy_unlock "$dst"; return 1; }
+        printf '%s\n' "$cp_src" > "$dst/.siliconium-full-copy"
         echo $$ > "$dst/.siliconium-in-use"
         sil_copy_unlock "$dst"
         return 0
@@ -381,23 +433,58 @@ sil_copy_make() {
       else
         printf '==> %s\n' "Copying Call of Duty 4 for CoD4X (Steam's library is on another disk: Steam's files stay untouched)"
       fi
-      cp -Rp "$src" "$part" || { rm -rf "$part"; sil_copy_unlock "$dst"; return 1; }
+      cp -Rp "$cp_src" "$part" || { sil_copy_rm "$part" || true; sil_copy_unlock "$dst"; return 1; }
       full=1
     fi
   fi
+  # If any required top-level entry in the source was a relative symlink,
+  # cp -cRp preserves it as a broken link in $part; retry with -L so symlinks
+  # dereference cleanly instead of swapping in an unusable copy.
+  main_exe=$(sil_copy_main "$client")
+  if [ -z "$cp_over" ] && [ -n "$main_exe" ] && [ -f "$cp_src/$main_exe" ] &&
+     { [ ! -f "$part/$main_exe" ] || { [ "$client" = iw7mod ] && { [ ! -f "$part/common.ff" ] || [ ! -d "$part/main" ]; }; }; }; then
+    sil_copy_rm "$part" || true
+    if [ "$same_apfs" = 1 ]; then
+      cp -cRLp "$cp_src" "$part" 2> /dev/null || { sil_copy_rm "$part" || true; sil_copy_error="Could not copy $main_exe into $dst."; sil_copy_unlock "$dst"; return 1; }
+    else
+      cp -RLp "$cp_src" "$part" 2> /dev/null || { sil_copy_rm "$part" || true; sil_copy_error="Could not copy $main_exe into $dst."; sil_copy_unlock "$dst"; return 1; }
+    fi
+    if [ ! -f "$part/$main_exe" ] || { [ "$client" = iw7mod ] && { [ ! -f "$part/common.ff" ] || [ ! -d "$part/main" ]; }; }; then
+      sil_copy_rm "$part" || true
+      sil_copy_error="The prepared game copy in $dst is missing required files."
+      sil_copy_unlock "$dst"
+      return 1
+    fi
+  fi
+  chmod u+w "$part" 2> /dev/null || true
+  # Earlier 1.5.3-1.6.0 builds placed external APFS Steam copies inside
+  # steamapps/common/.siliconium/ due to a steamapps glob typo; carry client
+  # files (profiles, saves, mods) over once when migrating to <lib>/.siliconium/.
+  if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+    case "$src/" in
+      */[Ss][Tt][Ee][Aa][Mm][Aa][Pp][Pp][Ss]/[Cc][Oo][Mm][Mm][Oo][Nn]/*)
+        case "$dst" in
+          */.siliconium/"$client"/*)
+            legacy_dst="$(dirname -- "$src")/.siliconium/$client/$(basename -- "$dst")"
+            [ "$legacy_dst" != "$dst" ] && [ ! -L "$legacy_dst" ] && [ -d "$legacy_dst" ] || legacy_dst="" ;;
+        esac ;;
+    esac
+  fi
   sil_copy_list "$client" "$part" > "$part/.siliconium-steam-files" &&
-    { [ ! -d "$dst" ] || sil_copy_carry "$client" "$dst" "$part"; } || {
-    rm -rf "$part"; sil_copy_unlock "$dst"; return 1; }
-  if [ -n "$full" ]; then printf '%s\n' "$src" > "$part/.siliconium-full-copy"; fi
+    { if [ ! -L "$dst" ] && [ -d "$dst" ]; then sil_copy_carry "$client" "$dst" "$part"
+      elif [ -n "$legacy_dst" ]; then sil_copy_carry "$client" "$legacy_dst" "$part"; fi; } || {
+    sil_copy_rm "$part" || true; sil_copy_unlock "$dst"; return 1; }
+  if [ -n "$full" ]; then printf '%s\n' "$cp_src" > "$part/.siliconium-full-copy"; fi
   echo $$ > "$part/.siliconium-in-use"
   # Time Machine: Steam's files are backed up from Steam's folder already
   xattr -wx com.apple.metadata:com_apple_backup_excludeItem "$sil_copy_tm" "$part" 2> /dev/null
-  if [ -d "$dst" ]; then mv "$dst" "$old" || { rm -rf "$part"; sil_copy_unlock "$dst"; return 1; }; fi
+  if [ -e "$dst" ] || [ -L "$dst" ]; then mv "$dst" "$old" || { sil_copy_rm "$part" || true; sil_copy_unlock "$dst"; return 1; }; fi
   if ! mv "$part" "$dst"; then
-    [ -d "$old" ] && mv "$old" "$dst"
-    rm -rf "$part"; sil_copy_unlock "$dst"; return 1
+    if [ -e "$old" ] || [ -L "$old" ]; then mv "$old" "$dst" || true; fi
+    sil_copy_rm "$part" || true; sil_copy_unlock "$dst"; return 1
   fi
-  rm -rf "$old"
+  sil_copy_rm "$old" || true
+  if [ -n "$legacy_dst" ]; then sil_copy_release "$client" "$legacy_dst" || true; fi
   if [ -z "$full" ]; then
     sil_copy_dir=$dst
     sil_copy_gen=$(stat -f %i "$dst/.siliconium-steam-files")
@@ -411,7 +498,7 @@ sil_copy_make() {
 # while it is in use, or when it was made again since <generation>.
 sil_copy_release() {
   local client=$1 dst=$2 gen=${3:-} list="$2/.siliconium-steam-files" src d
-  [ -d "$dst" ] || return 0
+  [ ! -L "$dst" ] && [ -d "$dst" ] || return 0
   # (between games already: only the client's files)
   [ -f "$list" ] && [ ! -s "$list" ] && [ ! -e "$dst/.siliconium-in-use" ] && [ ! -e "$dst.part" ] && [ ! -e "$dst.old" ] && return 0
   sil_copy_lock "$dst" || return 1

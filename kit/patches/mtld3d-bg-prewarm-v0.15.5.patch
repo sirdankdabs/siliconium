@@ -1,0 +1,518 @@
+diff --git a/unix/unix/src/encoder.rs b/unix/unix/src/encoder.rs
+index 6477a3e..46ff2df 100644
+--- a/unix/unix/src/encoder.rs
++++ b/unix/unix/src/encoder.rs
+@@ -5667,16 +5667,23 @@ impl FrameEncoder {
+             self.prog_reads_vpos.insert(shader_id);
+         }
+         let inputs = LinkInputs::ps_inputs(&program);
+-        if !inputs.is_empty() {
++        let has_linked_inputs = !inputs.is_empty();
++        if has_linked_inputs {
+             self.prog_link_inputs.insert(shader_id, inputs);
+         }
+         let outputs = SemanticSet::vs_outputs(&program);
+         if !outputs.is_empty() {
+             self.prog_link_outputs.insert(shader_id, outputs);
+         }
+-        self.program_cache
+-            .entry(shader_id)
+-            .or_insert_with(|| Arc::new(program));
++        let inserted = !self.program_cache.contains_key(&shader_id);
++        let arc = Arc::clone(
++            self.program_cache
++                .entry(shader_id)
++                .or_insert_with(|| Arc::new(program)),
++        );
++        if inserted {
++            self.maybe_prewarm_program(shader_id, &arc, has_linked_inputs);
++        }
+     }
+ 
+     /// Which extra input semantics of the pixel shader `ps_id` the vertex shader `vs` outputs.
+diff --git a/unix/unix/src/encoder/compile.rs b/unix/unix/src/encoder/compile.rs
+index ecbcc96..117f4c8 100644
+--- a/unix/unix/src/encoder/compile.rs
++++ b/unix/unix/src/encoder/compile.rs
+@@ -14,7 +14,7 @@
+ //! swaps the real pipelines in before any pass rule reads the commands.
+ 
+ use std::{
+-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
++    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc},
+     thread,
+     time::{Duration, Instant},
+ };
+@@ -28,8 +28,9 @@ use mtld3d_core::{
+     build_index::BuildLookup,
+     draw_data::{FixedPsSource, FixedVsSource, ProgrammablePsSource, ProgrammableVsSource},
+     dxso::{
+-        DxsoProgram, FfPsKey, FfVsKey, LOG_TARGET as MSL_TRACE_TARGET, VariantKey, VsSamplerKinds,
+-        emit_ps_ff_named, emit_ps_programmable_named, emit_vs_ff_named, emit_vs_programmable_named,
++        Declaration, DxsoProgram, FfPsKey, FfVsKey, LOG_TARGET as MSL_TRACE_TARGET, RegKind,
++        ShaderType, TextureType, VariantKey, VsSamplerKinds, emit_ps_ff_named,
++        emit_ps_programmable_named, emit_vs_ff_named, emit_vs_programmable_named,
+     },
+     ids::ProgramId,
+     perf::{
+@@ -39,7 +40,7 @@ use mtld3d_core::{
+     pipeline_state::{self, PipelineBuildInputs, PipelineKey, PipelineSnapshot},
+     shader_cache::{self, PipelineRecipe, ShaderRecordRef},
+     shader_compile_stats::CompileBucket,
+-    shader_key::CachedKind,
++    shader_key::{CachedKind, ps_source_disk_key_programmable, vs_source_disk_key_programmable},
+ };
+ use mtld3d_shared::{
+     MetalHandle, VertexAttrDesc,
+@@ -74,6 +75,21 @@ const COMPILE_WORKERS: usize = 4;
+ /// Seconds a build may stay in flight before the encoder warns that it looks stuck.
+ const STALLED_BUILD_SECS: u64 = 5;
+ 
++/// Maximum unstarted speculative background pre-warm jobs allowed in the queue.
++const MAX_PENDING_BG_PREWARM: usize = 256;
++
++/// Whether Siliconium's eager background DXSO -> `MTLLibrary` pre-warming on
++/// `CreateVertexShader` / `CreatePixelShader` is enabled.
++///
++/// Defaults to enabled; set `SIL_MTLD3D_BG_PREWARM=0` to compile shaders
++/// lazily on first draw (stock v0.15.5 behavior).
++pub fn bg_prewarm_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        std::env::var_os("SIL_MTLD3D_BG_PREWARM").is_none_or(|value| value != "0")
++    })
++}
++
+ /// The jobs waiting for a worker, and the workers' wake-up.
+ ///
+ /// Shared by the encoder that queues and steals and the workers that pop.
+@@ -122,6 +138,23 @@ impl CompileQueue {
+         self.ready.notify_one();
+     }
+ 
++    /// Queue a speculative background pre-warm job below gameplay lanes if below `cap`.
++    fn push_prewarm(&self, ticket: JobTicket, job: QueuedJob, cap: usize) -> bool {
++        let mut state = self.lock();
++        if state.lanes.prewarm_len() >= cap {
++            return false;
++        }
++        state.lanes.push_prewarm(ticket, job);
++        drop(state);
++        self.ready.notify_one();
++        true
++    }
++
++    /// Cancel and return all unstarted speculative pre-warm jobs.
++    fn drain_prewarm(&self) -> Vec<(JobTicket, QueuedJob)> {
++        self.lock().lanes.drain_prewarm()
++    }
++
+     fn promote(&self, ticket: JobTicket) -> bool {
+         self.lock().lanes.promote(ticket)
+     }
+@@ -896,6 +929,56 @@ impl FrameEncoder {
+         ticket
+     }
+ 
++    /// Speculatively pre-warm a newly adopted programmable VS or PS on idle
++    /// compile workers before its first draw, using the lowest-priority lane
++    /// and `persist: false` so `mtld3d_shaders.bin` never bloats with unused
++    /// shaders and gameplay draws always preempt pre-warming.
++    pub(crate) fn maybe_prewarm_program(
++        &mut self,
++        shader_id: ProgramId,
++        program: &Arc<DxsoProgram>,
++        has_linked_inputs: bool,
++    ) {
++        if !bg_prewarm_enabled()
++            || !self.flags.contains(FrameEncoderFlags::ASYNC_COMPILE)
++            || self.device_handle.is_null()
++            || self.compile_threads.is_empty()
++        {
++            return;
++        }
++        let Some((reference, input)) =
++            prewarm_spec_for_program(shader_id, program, has_linked_inputs)
++        else {
++            return;
++        };
++        if self.lib_cache.contains_key(&reference) || self.pending_libs.contains_key(&reference) {
++            return;
++        }
++        let ticket = self.compile_tickets.issue();
++        let enqueued_tsc = rdtsc();
++        let job = LibraryJob {
++            input,
++            reference,
++            device: self.device_handle,
++            persist: false,
++            cache_path: None,
++        };
++        if !self.compile_queue.push_prewarm(
++            ticket,
++            QueuedJob {
++                job: CompileJob::Library(job),
++                enqueued_tsc,
++            },
++            MAX_PENDING_BG_PREWARM,
++        ) {
++            return;
++        }
++        self.compile_in_flight.insert(ticket, enqueued_tsc);
++        self.pending_libs.insert(reference, ticket);
++        let pending = self.compile_in_flight.len();
++        self.perf.compilation_mut().note_pending(pending);
++    }
++
+     /// Look up or queue an `MTLRenderPipelineState` for the given pipeline state snapshot.
+     ///
+     /// A snapshot naming a library still building answers `Ready` with a
+@@ -1332,6 +1415,15 @@ impl FrameEncoder {
+     /// is always waited for, since its handles have to reach the cache that
+     /// destroys them.
+     pub fn finish_compiles(&mut self, cancel_unstarted: bool) {
++        // Never block a device Reset or teardown on unstarted speculative
++        // pre-warm jobs; any pre-warm already promoted to urgent or running on
++        // a worker still finishes and installs cleanly.
++        for (ticket, queued) in self.compile_queue.drain_prewarm() {
++            self.compile_in_flight.remove(&ticket);
++            if let CompileJob::Library(job) = queued.job {
++                self.pending_libs.remove(&job.reference);
++            }
++        }
+         while !self.compile_in_flight.is_empty() {
+             if let Some((ticket, job)) = self.compile_queue.take_any() {
+                 if cancel_unstarted {
+@@ -1862,3 +1954,81 @@ fn pipeline_shader_refs(
+         ShaderRecordRef::new(ps_kind, shaders.ps.disk_key(shaders.variant)),
+     ))
+ }
++
++/// Derive the canonical background pre-warm key and job input for a newly
++/// adopted programmable vertex or pixel shader.
++///
++/// - Vertex shaders match the common draw key: `provided_input_mask` set from
++///   the shader's declared `v0..v15` inputs, `clip_plane_count = 0`, and
++///   default `VsSamplerKinds`.
++/// - Pixel shaders match the common single-RT (`color_out_mask = 0`), depth-on
++///   default `VariantKey` with `cube_sampler_mask` and `volume_sampler_mask`
++///   populated from declared `dcl_cube` / `dcl_volume` samplers. SM3 pixel
++///   shaders with extra linked inputs (`has_linked_inputs`) are skipped because
++///   `linked_input_mask` depends on the paired vertex shader at draw time.
++fn prewarm_spec_for_program(
++    shader_id: ProgramId,
++    program: &Arc<DxsoProgram>,
++    has_linked_inputs: bool,
++) -> Option<(ShaderRecordRef, LibraryInput)> {
++    match program.shader_type {
++        ShaderType::Vertex => {
++            let kind = CachedKind::from_programmable(program.major, false)?;
++            let mut provided_input_mask = 0u16;
++            for decl in &program.declarations {
++                if let Declaration::Semantic { reg, .. } = decl
++                    && reg.kind == RegKind::Input
++                    && reg.index < 16
++                {
++                    provided_input_mask |= 1u16 << reg.index;
++                }
++            }
++            let sampler_kinds = VsSamplerKinds::default();
++            let disk_key =
++                vs_source_disk_key_programmable(shader_id, provided_input_mask, 0, sampler_kinds);
++            Some((
++                ShaderRecordRef::new(kind, disk_key),
++                LibraryInput::ProgrammableVs {
++                    vs_id: shader_id,
++                    program: Arc::clone(program),
++                    provided_input_mask,
++                    clip_plane_count: 0,
++                    sampler_kinds,
++                },
++            ))
++        }
++        ShaderType::Pixel => {
++            if has_linked_inputs {
++                return None;
++            }
++            let kind = CachedKind::from_programmable(program.major, true)?;
++            let mut cube_sampler_mask = 0u16;
++            let mut volume_sampler_mask = 0u16;
++            for decl in &program.declarations {
++                if let Declaration::Sampler { texture_type, reg } = decl
++                    && reg.index < 16
++                {
++                    match texture_type {
++                        TextureType::TextureCube => cube_sampler_mask |= 1u16 << reg.index,
++                        TextureType::Texture3D => volume_sampler_mask |= 1u16 << reg.index,
++                        TextureType::Texture2D | TextureType::Unknown => {}
++                    }
++                }
++            }
++            let variant = VariantKey {
++                cube_sampler_mask,
++                volume_sampler_mask,
++                ..VariantKey::default()
++            };
++            let disk_key = ps_source_disk_key_programmable(shader_id, variant);
++            Some((
++                ShaderRecordRef::new(kind, disk_key),
++                LibraryInput::ProgrammablePs {
++                    ps_id: shader_id,
++                    program: Arc::clone(program),
++                    variant,
++                },
++            ))
++        }
++    }
++}
+diff --git a/unix/unix/src/encoder/compile/tests.rs b/unix/unix/src/encoder/compile/tests.rs
+index ae3592b..0c29472 100644
+--- a/unix/unix/src/encoder/compile/tests.rs
++++ b/unix/unix/src/encoder/compile/tests.rs
+@@ -164,3 +164,121 @@ fn push_sends_primary_pipelines_ahead_and_siblings_with_the_libraries() {
+         .collect();
+     assert_eq!(order, [primary, library, sibling]);
+ }
++
++#[test]
++fn prewarm_queue_yields_to_gameplay_respects_cap_and_drains() {
++    let queue = CompileQueue::new();
++    let mut tickets = TicketSource::new();
++    let prewarm1 = tickets.issue();
++    let prewarm2 = tickets.issue();
++    let prewarm_overflow = tickets.issue();
++    let normal = tickets.issue();
++    let primary = tickets.issue();
++
++    assert!(queue.push_prewarm(prewarm1, retained_job().0, 2));
++    assert!(queue.push_prewarm(prewarm2, retained_job().0, 2));
++    assert!(
++        !queue.push_prewarm(prewarm_overflow, retained_job().0, 2),
++        "queue cap must reject excess speculative pre-warms"
++    );
++    queue.push(normal, retained_job().0);
++    queue.push(primary, pipeline_job(None));
++
++    // Gameplay jobs (primary pipeline, normal library) always dequeue ahead of pre-warm.
++    assert_eq!(queue.take_any().map(|(t, _)| t), Some(primary));
++    assert_eq!(queue.take_any().map(|(t, _)| t), Some(normal));
++
++    // Promoting prewarm2 moves it to urgent so drain_prewarm only cancels unpromoted prewarm1.
++    assert!(queue.promote(prewarm2));
++    let cancelled: Vec<JobTicket> = queue
++        .drain_prewarm()
++        .into_iter()
++        .map(|(ticket, _)| ticket)
++        .collect();
++    assert_eq!(cancelled, [prewarm1]);
++    assert_eq!(queue.take_any().map(|(t, _)| t), Some(prewarm2));
++    assert!(queue.take_any().is_none());
++}
++
++#[test]
++fn prewarm_spec_matches_canonical_vs_and_ps_disk_keys() {
++    use mtld3d_core::{
++        dxso::{VariantKey, VsSamplerKinds},
++        ids::ProgramId,
++        shader_key::{CachedKind, ps_source_disk_key_programmable, vs_source_disk_key_programmable},
++    };
++
++    // vs_3_0; dcl_position v0; dcl_texcoord0 v2; dcl_position o0; mov o0, v0; end
++    let vs_tokens: &[u32] = &[
++        0xFFFE_0300,
++        0x0200_001F,
++        0x8000_0000,
++        0x900F_0000,
++        0x0200_001F,
++        0x8000_0005,
++        0x900F_0002,
++        0x0200_001F,
++        0x8000_0000,
++        0xE00F_0000,
++        0x0200_0001,
++        0xE00F_0000,
++        0x90E4_0000,
++        0x0000_FFFF,
++    ];
++    let vs_prog = Arc::new(parse(vs_tokens).expect("valid vs_3_0"));
++    let vs_id = ProgramId::from_shader_reply(0x1111_2222);
++    let (vs_ref, vs_input) =
++        super::prewarm_spec_for_program(vs_id, &vs_prog, false).expect("VS spec");
++    assert_eq!(vs_ref.kind(), CachedKind::from_programmable(3, false).unwrap());
++    let expected_mask = (1u16 << 0) | (1u16 << 2);
++    assert_eq!(
++        vs_ref.key(),
++        vs_source_disk_key_programmable(vs_id, expected_mask, 0, VsSamplerKinds::default())
++    );
++    assert!(matches!(
++        vs_input,
++        super::LibraryInput::ProgrammableVs {
++            provided_input_mask,
++            clip_plane_count: 0,
++            ..
++        } if provided_input_mask == expected_mask
++    ));
++
++    // ps_3_0; dcl_2d s0; dcl_cube s2; dcl_volume s3; mov oC0, c0; end
++    let ps_tokens: &[u32] = &[
++        0xFFFF_0300,
++        0x0200_001F,
++        0x9000_0000, // dcl_2d
++        0xA00F_0800, // s0
++        0x0200_001F,
++        0x9800_0000, // dcl_cube
++        0xA00F_0802, // s2
++        0x0200_001F,
++        0xA000_0000, // dcl_volume
++        0xA00F_0803, // s3
++        0x0200_0001,
++        0x800F_0800, // oC0
++        0xA0E4_0000, // c0
++        0x0000_FFFF,
++    ];
++    let ps_prog = Arc::new(parse(ps_tokens).expect("valid ps_3_0"));
++    let ps_id = ProgramId::from_shader_reply(0x3333_4444);
++    // SM3 PS with extra linked inputs is skipped to avoid guessing linked_input_mask.
++    assert!(super::prewarm_spec_for_program(ps_id, &ps_prog, true).is_none());
++    let (ps_ref, ps_input) =
++        super::prewarm_spec_for_program(ps_id, &ps_prog, false).expect("PS spec");
++    assert_eq!(ps_ref.kind(), CachedKind::from_programmable(3, true).unwrap());
++    let expected_variant = VariantKey {
++        cube_sampler_mask: 1u16 << 2,
++        volume_sampler_mask: 1u16 << 3,
++        ..VariantKey::default()
++    };
++    assert_eq!(
++        ps_ref.key(),
++        ps_source_disk_key_programmable(ps_id, expected_variant)
++    );
++    assert!(matches!(
++        ps_input,
++        super::LibraryInput::ProgrammablePs { variant, .. } if variant == expected_variant
++    ));
++}
+diff --git a/windows/core/src/async_compile.rs b/windows/core/src/async_compile.rs
+index a6508c7..badb07a 100644
+--- a/windows/core/src/async_compile.rs
++++ b/windows/core/src/async_compile.rs
+@@ -77,6 +77,7 @@ pub struct CompileLanes<J> {
+     urgent: VecDeque<(JobTicket, J)>,
+     pipelines: VecDeque<(JobTicket, J)>,
+     normal: VecDeque<(JobTicket, J)>,
++    prewarm: VecDeque<(JobTicket, J)>,
+ }
+ 
+ impl<J> Default for CompileLanes<J> {
+@@ -92,6 +93,7 @@ impl<J> CompileLanes<J> {
+             urgent: VecDeque::new(),
+             pipelines: VecDeque::new(),
+             normal: VecDeque::new(),
++            prewarm: VecDeque::new(),
+         }
+     }
+ 
+@@ -100,6 +102,22 @@ impl<J> CompileLanes<J> {
+         self.normal.push_back((ticket, job));
+     }
+ 
++    /// Queue a speculative background pre-warm `job` below every gameplay lane.
++    pub fn push_prewarm(&mut self, ticket: JobTicket, job: J) {
++        self.prewarm.push_back((ticket, job));
++    }
++
++    /// How many speculative background pre-warm jobs are currently waiting.
++    #[must_use]
++    pub fn prewarm_len(&self) -> usize {
++        self.prewarm.len()
++    }
++
++    /// Remove and return every unstarted speculative background pre-warm job.
++    pub fn drain_prewarm(&mut self) -> Vec<(JobTicket, J)> {
++        self.prewarm.drain(..).collect()
++    }
++
+     /// Queue the pipeline `job` behind the other pipelines, ahead of every normal job.
+     ///
+     /// For a pipeline whose libraries are built and that nothing waits for
+@@ -108,12 +126,13 @@ impl<J> CompileLanes<J> {
+         self.pipelines.push_back((ticket, job));
+     }
+ 
+-    /// The next job to start: the oldest urgent one, else the oldest pipeline, else any other.
++    /// The next job to start: urgent, else pipeline, else normal, else pre-warm.
+     pub fn pop(&mut self) -> Option<(JobTicket, J)> {
+         self.urgent
+             .pop_front()
+             .or_else(|| self.pipelines.pop_front())
+             .or_else(|| self.normal.pop_front())
++            .or_else(|| self.prewarm.pop_front())
+     }
+ 
+     /// Move the unstarted job `ticket` to the back of the urgent lane.
+@@ -125,7 +144,7 @@ impl<J> CompileLanes<J> {
+         if self.urgent.iter().any(|(queued, _)| *queued == ticket) {
+             return true;
+         }
+-        for lane in [&mut self.pipelines, &mut self.normal] {
++        for lane in [&mut self.pipelines, &mut self.normal, &mut self.prewarm] {
+             if let Some(position) = lane.iter().position(|(queued, _)| *queued == ticket) {
+                 if let Some(entry) = lane.remove(position) {
+                     self.urgent.push_back(entry);
+@@ -163,13 +182,16 @@ impl<J> CompileLanes<J> {
+     /// How many jobs wait in all lanes together.
+     #[must_use]
+     pub fn len(&self) -> usize {
+-        self.urgent.len() + self.pipelines.len() + self.normal.len()
++        self.urgent.len() + self.pipelines.len() + self.normal.len() + self.prewarm.len()
+     }
+ 
+     /// Whether no job waits in any lane.
+     #[must_use]
+     pub fn is_empty(&self) -> bool {
+-        self.urgent.is_empty() && self.pipelines.is_empty() && self.normal.is_empty()
++        self.urgent.is_empty()
++            && self.pipelines.is_empty()
++            && self.normal.is_empty()
++            && self.prewarm.is_empty()
+     }
+ }
+ 
+diff --git a/windows/core/src/async_compile/tests.rs b/windows/core/src/async_compile/tests.rs
+index e111a0a..773f851 100644
+--- a/windows/core/src/async_compile/tests.rs
++++ b/windows/core/src/async_compile/tests.rs
+@@ -709,3 +709,34 @@ fn lost_tickets_retry_pipelines_and_fail_libraries() {
+         "a cleared record names nothing"
+     );
+ }
++
++#[test]
++fn prewarm_lane_yields_to_gameplay_promotes_and_drains_cleanly() {
++    let mut tickets = TicketSource::new();
++    let (prewarm_a, prewarm_b, normal, pipeline) = (
++        tickets.issue(),
++        tickets.issue(),
++        tickets.issue(),
++        tickets.issue(),
++    );
++    let mut lanes = CompileLanes::new();
++    lanes.push_prewarm(prewarm_a, "prewarm-a");
++    lanes.push_prewarm(prewarm_b, "prewarm-b");
++    lanes.push_normal(normal, "normal");
++    lanes.push_pipeline(pipeline, "pipeline");
++    assert_eq!(lanes.prewarm_len(), 2);
++    assert_eq!(lanes.len(), 4);
++
++    // Promoting a queued prewarm job lifts it straight to urgent ahead of pipelines.
++    assert!(lanes.promote(prewarm_b));
++    assert_eq!(lanes.prewarm_len(), 1);
++    assert_eq!(lanes.pop(), Some((prewarm_b, "prewarm-b")));
++    assert_eq!(lanes.pop(), Some((pipeline, "pipeline")));
++    assert_eq!(lanes.pop(), Some((normal, "normal")));
++
++    // Remaining unstarted prewarm jobs can be cancelled on Reset/teardown.
++    let drained = lanes.drain_prewarm();
++    assert_eq!(drained, vec![(prewarm_a, "prewarm-a")]);
++    assert!(lanes.is_empty());
++    assert_eq!(lanes.prewarm_len(), 0);
++}

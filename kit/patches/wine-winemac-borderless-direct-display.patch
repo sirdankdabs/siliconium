@@ -1,0 +1,520 @@
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -119,22 +119,67 @@
+     return cursor;
+ }
+ 
++/* Siliconium (SIL_BORDERLESS_DIRECT, default 1; set 0 to disable):
++ * Promote borderless screen-sized game windows to WindowServer
++ * Direct-to-Display without display capture. */
++BOOL sil_borderless_direct_enabled(void)
++{
++    static dispatch_once_t once;
++    static BOOL enabled;
++
++    dispatch_once(&once, ^{
++        const char *value = getenv("SIL_BORDERLESS_DIRECT");
++        enabled = !value || strcmp(value, "0") != 0;
++    });
++    return enabled;
++}
++
+ /* The game paints the whole display, so keep the Dock and the menu bar out of
+  * the way: with a window that covers the screen but is not captured (BO2's
+- * menus), taking the pointer to the top or bottom edge made macOS reveal them
+- * over the game. Restored when the app loses focus so other apps' menus work.
+- * Works for any display size. */
++ * menus or any borderless fullscreen game), taking the pointer to the top or
++ * bottom edge made macOS reveal them over the game and break Direct-to-Display.
++ * Restored when the app leaves fullscreen or loses focus. Works for any
++ * display size. */
+ static void update_game_presentation(void)
+ {
+-    if (!use_transparent_cursor()) return;
++    static BOOL presentation_applied;
++    BOOL wantHide;
++
+     /* Presentation options can only be changed while the app is active. They
+      * apply to this app only, so nothing has to be restored when it resigns:
+      * the frontmost app's own options take over. */
+     if (![NSApp isActive]) return;
++    if (NSApp.presentationOptions & NSApplicationPresentationFullScreen) return;
+ 
+-    NSApp.presentationOptions = NSApplicationPresentationHideDock |
+-                                NSApplicationPresentationHideMenuBar |
+-                                NSApplicationPresentationDisableCursorLocationAssistance;
++    wantHide = use_transparent_cursor();
++    if (!wantHide && sil_borderless_direct_enabled())
++    {
++        for (NSWindow* window in [NSApp windows])
++        {
++            if ([window isKindOfClass:[WineWindow class]] && ((WineWindow*)window).fullscreen &&
++                [window isVisible] && ![window isMiniaturized] && [window isOnActiveSpace])
++            {
++                wantHide = TRUE;
++                break;
++            }
++        }
++    }
++
++    if (wantHide)
++    {
++        NSApplicationPresentationOptions opts = NSApplicationPresentationHideDock |
++                                                NSApplicationPresentationHideMenuBar;
++        if (@available(macOS 15.0, *))
++            opts |= NSApplicationPresentationDisableCursorLocationAssistance;
++        if (NSApp.presentationOptions != opts)
++            NSApp.presentationOptions = opts;
++        presentation_applied = TRUE;
++    }
++    else if (presentation_applied)
++    {
++        NSApp.presentationOptions = NSApplicationPresentationDefault;
++        presentation_applied = FALSE;
++    }
+ }
+ 
+ /* Siliconium (SIL_HIDE_ON_DEACTIVATE=1): a fullscreen game hides itself when
+@@ -576,7 +621,8 @@
+ 
+             if (!enable_app_nap)
+             {
+-                [[[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
++                [[[NSProcessInfo processInfo] beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep |
++                                                                        NSActivityLatencyCritical)
+                                                                 reason:@"Running Windows program"] retain]; // intentional leak
+             }
+ 
+@@ -1089,6 +1135,8 @@
+                     displaysCapturedForFullscreen = FALSE;
+             }
+         }
++
++        update_game_presentation();
+     }
+ 
+     - (void) activeSpaceDidChange
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -34,6 +34,7 @@
+     BOOL resizable;
+     BOOL maximized;
+     BOOL fullscreen;
++    BOOL wantShadow;
+     BOOL pendingMinimize;
+     BOOL pendingOrderOut;
+     BOOL savedVisibleState;
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -30,6 +30,7 @@
+ 
+ /* Siliconium: cocoa_app.m */
+ extern BOOL sil_left_by_player;
++extern BOOL sil_borderless_direct_enabled(void);
+ 
+ #include "macdrv_cocoa.h"
+ #import "cocoa_app.h"
+@@ -84,12 +85,63 @@
+ 
+ static NSScreen* screen_covered_by_rect(NSRect rect, NSArray* screens)
+ {
++    BOOL relaxed = sil_borderless_direct_enabled();
++    NSRect expanded = relaxed ? NSInsetRect(rect, -1.0, -1.0) : rect;
++
+     for (NSScreen* screen in screens)
+     {
+-        if (NSContainsRect(rect, [screen frame]))
++        NSRect sf = [screen frame];
++        if (NSContainsRect(rect, sf))
+             return screen;
++        if (relaxed)
++        {
++            if (NSContainsRect(expanded, sf))
++                return screen;
++            if (@available(macOS 12.0, *))
++            {
++                NSEdgeInsets insets = [screen safeAreaInsets];
++                if (insets.top > 0 && sf.size.height > insets.top)
++                {
++                    NSRect safeFrame = sf;
++                    safeFrame.size.height -= insets.top;
++                    if (NSContainsRect(expanded, safeFrame))
++                        return screen;
++                }
++            }
++        }
+     }
+     return nil;
++}
++
++
++/* Snap a borderless screen-sized window slightly offset from a display's
++ * top-left (e.g., Win32 defaults like vid_xpos=3/-3, vid_ypos=22) onto the
++ * exact display origin so WindowServer can promote it to Direct-to-Display.
++ * Cocoa coordinates are bottom-left: a positive Win32 top offset shifts
++ * frame.origin.y negative relative to screenFrame.origin.y, so check
++ * topOffset = NSMaxY(screenFrame) - NSMaxY(frame) in [0, 48].
++ * Gate on window center inside sf so adjacent multi-monitor windows are never
++ * pulled across displays. */
++static NSRect snap_borderless_origin(NSRect frame, NSArray* screens)
++{
++    NSPoint center = NSMakePoint(NSMidX(frame), NSMidY(frame));
++    for (NSScreen* screen in screens)
++    {
++        NSRect sf = [screen frame];
++        if (NSPointInRect(center, sf) &&
++            fabs(frame.size.width - sf.size.width) <= 2.0 &&
++            fabs(frame.size.height - sf.size.height) <= 2.0)
++        {
++            CGFloat dx = frame.origin.x - sf.origin.x;
++            CGFloat topOffset = NSMaxY(sf) - NSMaxY(frame);
++            if (dx >= -16.0 && dx <= 32.0 && topOffset >= 0.0 && topOffset <= 48.0)
++            {
++                frame.origin = sf.origin;
++                return frame;
++            }
++        }
++    }
++    return frame;
+ }
+ 
+ 
+@@ -350,8 +402,8 @@
+ @end
+ 
+ 
+-@interface WineMetalView : WineBaseView
++@interface WineMetalView : WineBaseView <NSViewLayerContentScaleDelegate>
+ {
+     id<MTLDevice> _device;
+ }
+ 
+@@ -392,6 +444,7 @@
+     - (void) wine_setBackingSize:(const int*)newBackingSize;
+ 
+     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
++    - (WineMetalView*) metalView;
+ 
+ @end
+ 
+@@ -430,6 +479,7 @@
+     - (void) becameIneligibleChild;
+ 
+     - (void) windowDidDrawContent;
++    - (void) clearBackingForDirectDisplay;
+ 
+ @end
+ 
+@@ -547,6 +597,8 @@
+             layer.contents = (id)image;
+             CFRelease(image);
+             [window windowDidDrawContent];
++            if (_metalView && window.fullscreen && sil_borderless_direct_enabled())
++                [window clearBackingForDirectDisplay];
+ 
+             // If the window may be transparent, then we have to invalidate the
+             // shadow every time we draw.  Also, if this is the first time we've
+@@ -701,10 +753,16 @@
+         _metalView = view;
+ 
+         [(WineWindow*)self.window windowDidDrawContent];
++        [(WineWindow*)self.window clearBackingForDirectDisplay];
+ 
+         return _metalView;
+     }
+ 
++    - (WineMetalView*) metalView
++    {
++        return _metalView;
++    }
++
+     - (void) setLayerRetinaProperties:(BOOL)mode
+     {
+         [self layer].contentsScale = mode ? 2.0 : 1.0;
+@@ -986,16 +1048,35 @@
+     - (CALayer*) makeBackingLayer
+     {
+         CAMetalLayer *layer = [WineMetalLayer layer];   /* CW HACK 22435 */
++        const char *max_drawables_env = getenv("WINE_METAL_MAX_DRAWABLES");
+         layer.device = _device;
+         layer.framebufferOnly = YES;
++        layer.opaque = YES;
+         layer.magnificationFilter = kCAFilterNearest;
+         layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+         layer.contentsScale = retina_on ? 2.0 : 1.0;
++        if (max_drawables_env)
++        {
++            int count = atoi(max_drawables_env);
++            if (count == 2 || count == 3)
++                layer.maximumDrawableCount = (NSUInteger)count;
++        }
+         return layer;
+     }
+ 
++    - (BOOL) layer:(CALayer*)layer shouldInheritContentsScale:(CGFloat)newScale fromWindow:(NSWindow*)window
++    {
++        /* Match WineContentView: keep an intentional mismatch between the
++         * layer's contentsScale and window.backingScaleFactor so AppKit never
++         * promotes a non-retina 1.0x CAMetalLayer to 2.0x (4x-oversized 5K
++         * drawables) on a HiDPI display. */
++        if (!retina_on || layer.contentsScale != window.backingScaleFactor)
++            return NO;
++        return YES;
++    }
++
+     - (BOOL) isOpaque
+     {
+         return YES;
+     }
+ 
+@@ -1025,8 +1091,12 @@
+ 
+         [[WineApplicationController sharedController] flipRect:&window_frame];
+ 
++        NSUInteger styleMask = style_mask_for_features(wf);
++        if (sil_borderless_direct_enabled() && !(styleMask & NSWindowStyleMaskTitled))
++            window_frame = snap_borderless_origin(window_frame, [NSScreen screens]);
++
+         window = [[[self alloc] initWithContentRect:window_frame
+-                                          styleMask:style_mask_for_features(wf)
++                                          styleMask:styleMask
+                                             backing:NSBackingStoreBuffered
+                                               defer:YES] autorelease];
+ 
+@@ -1040,6 +1110,7 @@
+         [window setOneShot:YES];
+         [window disableCursorRects];
+         [window setShowsResizeIndicator:NO];
++        window->wantShadow = wf->shadow;
+         [window setHasShadow:wf->shadow];
+         [window setAcceptsMouseMovedEvents:YES];
+         [window setDelegate:window];
+@@ -1189,6 +1260,7 @@
+         NSUInteger newStyle = style_mask_for_features(wf) | (currentStyle & ~usedStyles);
+ 
+         self.preventsAppActivation = wf->prevents_app_activation;
++        wantShadow = wf->shadow;
+ 
+         if (newStyle != currentStyle)
+         {
+@@ -1226,11 +1298,20 @@
+ 
+             if ([[self title] length] == 0 && [title length] > 0)
+                 [self setTitle:title];
++
++            if (sil_borderless_direct_enabled() && !(newStyle & NSWindowStyleMaskTitled))
++            {
++                NSRect curFrame = self.wine_fractionalFrame;
++                NSRect snapped = snap_borderless_origin(curFrame, [NSScreen screens]);
++                if (!NSEqualRects(snapped, curFrame))
++                    [self setFrameAndWineFrame:snapped];
++                [self updateFullscreen];
++            }
+         }
+ 
+         resizable = wf->resizable;
+         [self adjustFeaturesForState];
+-        [self setHasShadow:wf->shadow];
++        [self setHasShadow:(fullscreen ? NO : wantShadow)];
+     }
+ 
+     // Indicates if the window would be visible if the app were not hidden.
+@@ -1835,6 +1916,16 @@
+                 if (!wasVisible && fullscreen && [self isOnActiveSpace])
+                     [controller updateFullscreenWindows];
+                 [controller adjustWindowLevels];
++            }
++
++            if (fullscreen && sil_borderless_direct_enabled())
++            {
++                [self setHasShadow:NO];
++                if (drawnSinceShown || [(WineContentView*)[self contentView] metalView])
++                {
++                    [self checkTransparency];
++                    [self clearBackingForDirectDisplay];
++                }
+             }
+ 
+             if (pendingMinimize)
+@@ -1925,6 +2016,24 @@
+             WineApplicationController* controller = [WineApplicationController sharedController];
+ 
+             fullscreen = nowFullscreen;
++            if (sil_borderless_direct_enabled())
++            {
++                [self setHasShadow:(fullscreen ? NO : wantShadow)];
++                if (fullscreen)
++                {
++                    if ([self isVisible] || drawnSinceShown ||
++                        [(WineContentView*)[self contentView] metalView])
++                    {
++                        [self checkTransparency];
++                        [self clearBackingForDirectDisplay];
++                    }
++                }
++                else if ([self isOpaque])
++                {
++                    [self setBackgroundColor:[NSColor windowBackgroundColor]];
++                    [[self contentView] setNeedsDisplay:YES];
++                }
++            }
+             if ([self isVisible] && [self isOnActiveSpace])
+                 [controller updateFullscreenWindows];
+ 
+@@ -1976,6 +2085,8 @@
+ 
+             oldFrame = self.wine_fractionalFrame;
+             frame = [self frameRectForContentRect:contentRect];
++            if (sil_borderless_direct_enabled() && !([self styleMask] & NSWindowStyleMaskTitled))
++                frame = snap_borderless_origin(frame, [NSScreen screens]);
+             if (!NSEqualRects(frame, oldFrame))
+             {
+                 BOOL equalSizes = NSEqualSizes(frame.size, oldFrame.size);
+@@ -2069,6 +2180,39 @@
+         WineContentView *view = self.contentView;
+         return self.contentView.layer.mask || [view hasShapeImage] || self.usePerPixelAlpha ||
+                 (gl_surface_mode == GL_SURFACE_BEHIND && [view hasGLDescendant]);
++    }
++
++    - (void) clearBackingForDirectDisplay
++    {
++        if (!sil_borderless_direct_enabled() || !fullscreen || ![self isOpaque])
++            return;
++
++        WineContentView* content = (WineContentView*)[self contentView];
++        if (![content isKindOfClass:[WineContentView class]])
++            return;
++        NSView* metalView = [content metalView];
++        if (!metalView)
++            return;
++        NSView* frameView = [content superview];
++        if (!frameView)
++            return;
++
++        NSRect viewRect = [metalView convertRect:[metalView bounds] toView:nil];
++        NSRect frameRect = [frameView convertRect:[frameView bounds] toView:nil];
++        const CGFloat slack = 1.0 / 64.0;
++        if (NSMinX(viewRect) > NSMinX(frameRect) + slack ||
++            NSMinY(viewRect) > NSMinY(frameRect) + slack ||
++            NSMaxX(viewRect) < NSMaxX(frameRect) - slack ||
++            NSMaxY(viewRect) < NSMaxY(frameRect) - slack)
++            return;
++
++        CALayer* frameLayer = frameView.layer;
++        if (frameLayer && frameLayer.backgroundColor != NULL)
++            frameLayer.backgroundColor = NULL;
++
++        CALayer* contentLayer = content.layer;
++        if (contentLayer && contentLayer.contents != nil)
++            contentLayer.contents = nil;
+     }
+ 
+     - (void) checkTransparency
+@@ -2079,6 +2223,7 @@
+             [[self contentView] setNeedsDisplay:YES];
+             [self setBackgroundColor:[NSColor windowBackgroundColor]];
+             [self setOpaque:YES];
++            [self clearBackingForDirectDisplay];
+         }
+         else if ([self isOpaque] && self.needsTransparency)
+         {
+@@ -2477,6 +2622,8 @@
+         // full-screen mode.  In that case, we don't allow NSWindow to constrain
+         // it.
+         NSArray* screens = [NSScreen screens];
++        if (sil_borderless_direct_enabled() && !([self styleMask] & NSWindowStyleMaskTitled))
++            frameRect = snap_borderless_origin(frameRect, screens);
+         NSRect contentRect = [self contentRectForFrameRect:frameRect];
+         if (!screen_covered_by_rect(contentRect, screens) &&
+             frame_intersects_screens(frameRect, screens))
+--- a/dlls/winemac.drv/cocoa_cursorclipping.h
++++ b/dlls/winemac.drv/cocoa_cursorclipping.h
+@@ -65,6 +65,7 @@
+      * mouseConfinementRect set). Using this rather than a WineWindow* to avoid
+      * tricky retain situations. */
+     NSInteger clippingWindowNumber;
++    NSRect clippingWindowFrame;
+ }
+ 
+     /* Returns true if the API in use by this handler is available. */
+--- a/dlls/winemac.drv/cocoa_cursorclipping.m
++++ b/dlls/winemac.drv/cocoa_cursorclipping.m
+@@ -454,12 +454,32 @@
+ 
+     - (BOOL) startClippingCursor:(CGRect)rect
+     {
+-        if (clippingCursor && ![self stopClippingCursor])
+-            return FALSE;
++        /* Siliconium: on multi-monitor setups ClipCursor() stays active across
++         * frames and post-Cmd+Tab focus changes. Avoid tearing down and
++         * re-arming confinement (and querying SkyLight window lists via
++         * frontWineWindow) when the same front window already owns an
++         * identical, intact confinement rect at the same frame. */
++        if (clippingCursor && CGRectEqualToRect(cursorClipRect, rect))
++        {
++            NSWindow *curOwner = [NSApp windowWithWindowNumber:clippingWindowNumber];
++            if (curOwner && curOwner == [NSApp keyWindow] &&
++                [curOwner isKindOfClass:[WineWindow class]] &&
++                [curOwner isVisible] && [curOwner screen] &&
++                NSEqualRects([curOwner frame], clippingWindowFrame))
++            {
++                NSRect expected = [WineConfinementClipCursorHandler rectForScreenRect:rect
++                                                                             inWindow:curOwner];
++                if (!NSIsEmptyRect(expected) &&
++                    NSEqualRects([curOwner mouseConfinementRect], expected))
++                    return TRUE;
++            }
++        }
+ 
+         WineWindow *ownerWindow = [[WineApplicationController sharedController] frontWineWindow];
+         if (!ownerWindow)
+         {
++            if (clippingCursor)
++                [self stopClippingCursor];
+             /* There's nothing we can do here in this case, since confinement
+              * rects must be tied to a window. */
+             return FALSE;
+@@ -470,14 +490,27 @@
+ 
+         if (NSIsEmptyRect(clipRectInWindowCoords))
+         {
++            if (clippingCursor)
++                [self stopClippingCursor];
+             /* If the clip region is entirely outside of the bounds of the
+              * window, there's again nothing we can do. */
+             return FALSE;
+         }
+ 
++        if (clippingCursor &&
++            ownerWindow.windowNumber == clippingWindowNumber &&
++            CGRectEqualToRect(cursorClipRect, rect) &&
++            NSEqualRects([ownerWindow frame], clippingWindowFrame) &&
++            NSEqualRects([ownerWindow mouseConfinementRect], clipRectInWindowCoords))
++            return TRUE;
++
++        if (clippingCursor && ![self stopClippingCursor])
++            return FALSE;
++
+         [ownerWindow setMouseConfinementRect:clipRectInWindowCoords];
+ 
+         clippingWindowNumber = ownerWindow.windowNumber;
++        clippingWindowFrame = [ownerWindow frame];
+         cursorClipRect = rect;
+         clippingCursor = TRUE;
+ 
+@@ -489,6 +522,7 @@
+         NSWindow *ownerWindow = [NSApp windowWithWindowNumber:clippingWindowNumber];
+         [ownerWindow setMouseConfinementRect:NSZeroRect];
+ 
++        clippingWindowFrame = NSZeroRect;
+         clippingCursor = FALSE;
+ 
+         return TRUE;
+@@ -502,6 +536,7 @@
+     - (void) setRetinaMode:(BOOL)mode
+     {
+         scale_rect_for_retina_mode(mode, &cursorClipRect);
++        clippingWindowFrame = NSZeroRect;
+     }
+ 
+ @end

@@ -1,0 +1,14 @@
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -1892,6 +1892,11 @@
+     ULONG_PTR pc_base;
+ 
+     if (pc - (BYTE *)base >= function->BeginAddress && pc - (BYTE *)base < function->EndAddress) return TRUE;
++#ifdef __arm64ec__
++    /* An EC destination belongs to a different function. Its ARM64 function
++     * entry cannot participate in the x64 chained unwind data below. */
++    if (RtlIsEcCode( (ULONG_PTR)pc )) return FALSE;
++#endif
+     if (!(f = RtlLookupFunctionEntry( (ULONG_PTR)pc, &pc_base, NULL ))) return FALSE;
+     return get_main_function_start( f, pc_base ) == get_main_function_start( function, base );
+ }

@@ -1,0 +1,57 @@
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1945,26 +1945,51 @@
+     UNWIND_HISTORY_TABLE table;
+     RUNTIME_FUNCTION *func;
+     PEXCEPTION_ROUTINE handler;
+-    ULONG_PTR pc, frame, base;
++    ULONG_PTR pc, frame, base, pending = 0;
+     CONTEXT context;
+     void *data;
+     ULONG i, skip = flags >> 8, num_entries = 0;
+ 
+     RtlCaptureContext( &context );
+ 
+-    for (i = 0; i < count; i++)
++    for (i = 0; i < count; )
+     {
++        BOOL ec = RtlIsEcCode( context.Rip );
++        ULONG_PTR start;
++
+         pc = context.Rip;
+-        if ((context.ContextFlags & CONTEXT_UNWOUND_TO_CALL) && RtlIsEcCode( pc )) pc -= 4;
++        if ((context.ContextFlags & CONTEXT_UNWOUND_TO_CALL) && ec) pc -= 4;
+         func = RtlLookupFunctionEntry( pc, &base, &table );
++        /* As on x64, do not treat unregistered x64 callers as leaf
++         * functions and report arbitrary stack words as return addresses. */
++        if (!func && !ec) break;
++        start = ec && func && i < 2 ? base + func->BeginAddress : 0;
+         if (RtlVirtualUnwind2( UNW_FLAG_NHANDLER, base, pc, func, &context, NULL,
+                                &data, &frame, NULL, NULL, NULL, &handler, 0 ))
+             break;
+         if (!context.Rip) break;
+         if (!frame || !is_valid_frame( frame )) break;
+         if (context.Rsp == (ULONG_PTR)NtCurrentTeb()->Tib.StackBase) break;
++
++        /* An x64 call to the walker or either of its wrappers enters via
++         * an extra ARM64EC thunk. Defer that possible frame until we know
++         * whether it returns to x64, before applying skip and count. */
++        if (pending && RtlIsEcCode( context.Rip ))
++        {
++            if (i >= skip) buffer[num_entries++] = (void *)pending;
++            if (++i == count) return num_entries;
++        }
++        pending = 0;
++        if ((start == (ULONG_PTR)RtlWalkFrameChain || start == (ULONG_PTR)RtlCaptureStackBackTrace ||
++             start == (ULONG_PTR)RtlGetCallersAddress) && RtlIsEcCode( context.Rip ))
++        {
++            pending = context.Rip;
++            continue;
++        }
+         if (i >= skip) buffer[num_entries++] = (void *)context.Rip;
++        i++;
+     }
++    if (pending && i >= skip) buffer[num_entries++] = (void *)pending;
+     return num_entries;
+ }
+ 
