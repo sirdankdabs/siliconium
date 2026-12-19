@@ -151,8 +151,8 @@ CrossArch is experimental for MW2019 and Warzone. Driverless builds of Verdansk 
 | **Black Ops 4** (2018) | Battle.net · Shield | **≈62** | 1080p scale. Offline Zombies, Multiplayer and Blackout |
 | **Modern Warfare** (2019) | Offline · IW8-Mod | **68.6**&nbsp;/&nbsp;**72.0** | 1080p campaign / local bots. Warzone below |
 | **MW2 Campaign Remastered** (2020) | Battle.net · H2-Mod · Offline | **≈100** | Campaign and offline file check |
-| **Black Ops: Cold War** (2020) | Offline · T9 Mod | **Plays** | 1080p with CrossArch, MetalFX and T9 Mod Manager |
-| **Black Ops 6** (2024) | Offline | **42–49** | 1080p campaign with CrossArch and MetalFX |
+| **Black Ops: Cold War** (2020) | Offline · T9 Mod | **79–84** | 1080p with CrossArch, MetalFX and T9 Mod Manager |
+| **Black Ops 6** (2024) | Offline | **50** | 1080p campaign with CrossArch and MetalFX |
 | **Black Ops 7** (2025) | Kronos in Steam Library | **36.0** | 1080p Zombies sample. Select packs and languages |
 | **Modern Warfare 4** (2026) | Offline | **34.5–37.3** | 1080p campaign with CrossArch and MetalFX |
 
@@ -169,7 +169,7 @@ CrossArch is experimental for MW2019 and Warzone. Driverless builds of Verdansk 
 
 **Modern Warfare (2019) and Warzone.** Each average covers about two minutes at 1080p on a 16 GB M1 Pro. Rosetta 2 ran Fog of War, Hackney Yard with three bots and Caldera 1.64 at Industrial Docks. CrossArch ran Verdansk 1.44 at Karst Bridge. Stutters can occur. Caldera can lose the 3D scene while the HUD stays visible. Warzone gameplay on 1.67 is unverified.
 
-**Black Ops: Cold War.** Runs on Wine 12 ARM64 with CrossArch, Metal 4 and MetalFX Temporal, standalone or alongside T9 Mod Manager. Menus pace at 60 FPS and inactive windows drop to 15 FPS via Siliconium’s Reflex sleep hook.
+**Black Ops: Cold War.** The Die Maschine figures come from 1080p Zombies play on a 16 GB M1 Pro with CrossArch, Metal 4 and MetalFX Temporal (Quality), standalone or alongside T9 Mod Manager. Menus pace at 60 FPS and inactive windows drop to 15 FPS via Siliconium’s Reflex sleep hook.
 
 **Black Ops 6.** The Most Wanted figures come from 1080p campaign play on a 16 GB M1 Pro with CrossArch, Metal 4 and MetalFX Temporal. The offline campaign requires CrossArch. Menus pace at 60 FPS and unfocused windows drop to 5 FPS via Siliconium’s Reflex sleep hook.
 
