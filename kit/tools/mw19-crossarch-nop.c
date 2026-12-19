@@ -388,6 +388,7 @@ static void *g_orig_perm_query = NULL;
 static perm_mprotect_fn g_orig_perm_mprotect = NULL;
 static perm_add_fn g_perm_tracker_add = NULL;
 static volatile int g_fi_hooked = 0;
+static int g_is_verified_abi = 0;
 static int g_fs_promote_enabled = 1;
 
 
@@ -916,8 +917,16 @@ static void my_set_gpr_state(void *ca_ctx, const void *gpr_state)
 
 static int my_framework_init(uint32_t mach_thread, void *params)
 {
+    /* Tier A (ABI-independent): Wine ARM64EC ntdll.dll is already mapped
+       before CrossArchitecture framework_init executes. */
+    try_patch_ntdll_null_ctx();
+
+    if (!g_is_verified_abi || !params) {
+        return g_orig_framework_init(mach_thread, params);
+    }
+
+    /* Tier B (strictly gated on verified SIL_IW8_CA_ABI) */
     void **slots = (void **)params;
-    if (!params) return g_orig_framework_init(mach_thread, params);
     if (g_orig_perm_query && g_orig_perm_mprotect) {
         slots[4] = (void *)&my_perm_query_neon_save;
         slots[5] = (void *)&my_perm_mprotect_neon_save;
@@ -973,7 +982,6 @@ static int my_framework_init(uint32_t mach_thread, void *params)
             }
         }
     }
-    try_patch_ntdll_null_ctx();
     int rc = g_orig_framework_init(mach_thread, params);
     if (ss_patched && g_init_ss_cache && g_translate_or_lookup) {
         g_init_ss_cache();
@@ -1435,8 +1443,8 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
         try_hook_libca_got();
     }
 
-    /* 2. Hook libcrossarchitecture.so __got entry for determine_action */
-    if ((!g_ca_hooked || (g_ss_enabled && !g_ss_got_hooked)) && strcasestr(dli.dli_fname, "libcrossarchitecture.so")) {
+    /* 2. Hook libcrossarchitecture.so __got entry for determine_action / framework_init */
+    if ((!g_ca_hooked || !g_fi_hooked || (g_ss_enabled && !g_ss_got_hooked)) && strcasestr(dli.dli_fname, "libcrossarchitecture.so")) {
         g_libca_mh = (const struct mach_header_64 *)mh;
         g_libca_slide = slide;
         if (!g_orig_perm_query) {
@@ -1487,12 +1495,22 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
                 (const struct mach_header_64 *)mh, slide,
                 "__ZN14D3DMStageCache11CompileHullERK18D3DMShaderBytecodeRK17D3DMRootSignatureb15IRStripCutIndex");
             if (sym) {
+                /* Verify exact GPTK 4.0b4 arm64 CompileHull prologue before patching */
+                static const uint32_t expected_hull[4] = {
+                    0xd10343ffU, /* sub sp, sp, #0xd0 */
+                    0xa90867faU, /* stp x26, x25, [sp, #0x80] */
+                    0xa9095ff8U, /* stp x24, x23, [sp, #0x90] */
+                    0xa90a57f6U  /* stp x22, x21, [sp, #0xa0] */
+                };
+                uint32_t got_hull[4];
                 /* arm64: mov x0, #0 ; ret */
                 static const uint8_t ret_null[8] = {
                     0x00, 0x00, 0x80, 0xD2,
                     0xC0, 0x03, 0x5F, 0xD6
                 };
-                if (patch_bytes(sym, ret_null, sizeof(ret_null), 1)) {
+                if (safe_read(sym, got_hull, sizeof(got_hull)) &&
+                    memcmp(got_hull, expected_hull, sizeof(expected_hull)) == 0 &&
+                    patch_bytes(sym, ret_null, sizeof(ret_null), 1)) {
                     fprintf(stderr, "[mw19-ca] skipped D3DMStageCache::CompileHull (arm64, prevents MTLCompilerService crashes)\n");
                     fflush(stderr);
                     g_tess_patched = 1;
@@ -2078,11 +2096,16 @@ static void mw19_ca_init(void)
 {
     if (!is_mw19_process()) return;
     /* Only the two verified executables and the matching translator can use
-     * the new boundary. Other IW8 versions retain the original callbacks. */
+     * the new boundary. Tier A ntdll.dll guards remain active across ABI updates. */
     const char *abi = getenv("SIL_IW8_CA_ABI");
-    if (!abi || (strcmp(abi, "mw167") && strcmp(abi, "wz144"))) {
-        g_fi_hooked = 1;
+    g_is_verified_abi = (abi && (!strcmp(abi, "mw167") || !strcmp(abi, "wz144"))) ? 1 : 0;
+    if (!g_is_verified_abi) {
+        g_sp_align_enabled = 0;
         g_fs_promote_enabled = 0;
+        const char *ncg = getenv("MW19_CA_NTCTX_GUARD");
+        if (ncg && ncg[0] == '0') {
+            g_fi_hooked = 1;
+        }
     }
     /* Only the launcher's hash-verified MW 1.67 / GPTK 4.0b4 ABI can opt in.
      * A process-wide environment override must never enable this on IW8-Mod. */

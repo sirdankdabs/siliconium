@@ -4,7 +4,9 @@ set -euo pipefail
 kit=${KIT:-"$(cd "$(dirname "$0")/../kit" && pwd)"}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/mw19-graphics.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-sed -n '/^mw19_resolve_engine() {/,/^}/p; /^mw19_crossarch_metal() {/,/^}/p' "$kit/mw19.sh" > "$tmp/functions.sh"
+sed -n \
+  '/^mw19_macos_version() {/,/^}/p; /^mw19_macos_is_at_least_27_3() {/,/^}/p; /^mw19_gptk4_compare_4_0b4() {/,/^}/p; /^mw19_warn_gptk4_compat() {/,/^}/p; /^mw19_resolve_engine() {/,/^}/p; /^mw19_start_ca_wineserver() {/,/^}/p; /^mw19_stop_wineserver() {/,/^}/p; /^mw19_crossarch_metal() {/,/^}/p; /^mw19_rosetta_metal() {/,/^}/p' \
+  "$kit/mw19.sh" > "$tmp/functions.sh"
 . "$tmp/functions.sh"
 mw19_has_gptk4_crossarch() { return 0; }
 test "$(MW19_ENGINE=auto mw19_resolve_engine)" = rosetta
@@ -93,25 +95,134 @@ echo 'PASS MW19 ARM64 session log retains Wine output, startup state and game ex
   done
 )
 echo 'PASS MW19 verifies ARM64 service state, bounded retries and native sc errors'
-unset MW19_D3DM_MTL4 MW19_D3DM_FAST_IR MW19_D3DM_BOUNDS_CHECK MW19_D3DM_SAMPLE_NAN_TO_ZERO \
-  MW19_D3DM_FLUSH_POS_INF_TO_NAN MW19_D3DM_POSITION_INVARIANCE MW19_FLUSH_FRAG_NAN MW19_MAX_DRAWABLES MW19_CA_DRAWABLES
+unset MW19_D3DM_MTL4 MW19_D3DM_FAST_IR MW19_FAST_IR MW19_D3DM_BOUNDS_CHECK MW19_D3DM_SAMPLE_NAN_TO_ZERO \
+  MW19_D3DM_FLUSH_POS_INF_TO_NAN MW19_D3DM_POSITION_INVARIANCE MW19_FLUSH_FRAG_NAN MW19_MAX_DRAWABLES MW19_CA_DRAWABLES \
+  MW19_AIR_DISCARD_NORETURN MW19_METALFE_REASSOCIATE MW19_AGX3_HOIST MW19_OS_BUILD
 check_metal() {
-  mw19_crossarch_metal
-  test "$D3DM_MTL4:$WINE_METAL_MAX_DRAWABLES:$D3DM_BOUNDS_CHECK:$D3DM_SAMPLE_NAN_TO_ZERO:$D3DM_FLUSH_POS_INF_TO_NAN:$D3DM_POSITION_INVARIANCE:$flush_frag_nan" = "$1"
-  test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.mw19.crossarch.mtl$D3DM_MTL4"
+  local want=$1 want_suffix=$2
+  (
+    mw19_crossarch_metal
+    local got="$D3DM_MTL4:$WINE_METAL_MAX_DRAWABLES:$D3DM_BOUNDS_CHECK:$D3DM_SAMPLE_NAN_TO_ZERO:$D3DM_FLUSH_POS_INF_TO_NAN:$D3DM_POSITION_INVARIANCE:$flush_frag_nan"
+    test "$got" = "$want"
+    test "$DIRHELPER_USER_DIR_SUFFIX" = "$want_suffix"
+  )
 }
+export MW19_OS_BUILD=26C62
 chip_gen=1 mem_gb=16 pcores=8 gpu_cores=16
-check_metal 0:3:1:1:1:1:1
-MW19_CA_DRAWABLES=2 check_metal 0:2:1:1:1:1:1
-MW19_CA_DRAWABLES=2 MW19_MAX_DRAWABLES=3 check_metal 0:3:1:1:1:1:1
-MW19_CA_DRAWABLES=4 check_metal 0:3:1:1:1:1:1
-MW19_D3DM_MTL4=1 MW19_MAX_DRAWABLES=2 check_metal 1:2:1:1:1:1:1
-MW19_D3DM_FAST_IR=1 MW19_D3DM_BOUNDS_CHECK=1 check_metal 0:3:1:0:0:0:0
-MW19_D3DM_FLUSH_POS_INF_TO_NAN=0 MW19_D3DM_SAMPLE_NAN_TO_ZERO=0 check_metal 0:3:1:0:0:1:1
+check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
+MW19_CA_DRAWABLES=2 check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
+MW19_CA_DRAWABLES=2 MW19_MAX_DRAWABLES=3 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
+MW19_CA_DRAWABLES=4 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
+MW19_D3DM_MTL4=1 MW19_MAX_DRAWABLES=2 check_metal 1:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl1.bc1.nan11.os26C62
+MW19_D3DM_FAST_IR=1 MW19_D3DM_BOUNDS_CHECK=1 check_metal 0:3:1:0:0:0:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan00.os26C62
+MW19_FAST_IR=1 check_metal 0:3:0:0:0:0:0 io.siliconium.mw19.crossarch.mtl0.bc0.nan00.os26C62
+MW19_D3DM_FLUSH_POS_INF_TO_NAN=0 MW19_D3DM_SAMPLE_NAN_TO_ZERO=0 check_metal 0:3:1:0:0:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan00.os26C62
+AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
+  check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
+MW19_AGX3_HOIST=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.opt1.os26C62
+MW19_OS_BUILD='../26C62-beta' check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62beta
+MW19_OS_BUILD='' check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11
 chip_gen=2
-check_metal 0:2:1:1:1:1:1
-MW19_CA_DRAWABLES=3 check_metal 0:3:1:1:1:1:1
-echo 'PASS MW19 Metal 3, shader defaults, M1 Pro drawables and explicit overrides'
+check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
+MW19_CA_DRAWABLES=3 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
+echo 'PASS MW19 CrossArch Metal 3, shader defaults, M1 Pro drawables, .opt1/.os<build> isolation and overrides'
+
+check_rosetta() {
+  local macos=$1 want=$2 want_suffix=$3
+  (
+    mw19_macos_major() { echo "$macos"; }
+    export D3DM_EXE_OVERRIDE=stale.exe
+    mw19_rosetta_metal
+    local got="$D3DM_MTL4:$WINE_METAL_MAX_DRAWABLES:$D3DM_BOUNDS_CHECK:$D3DM_SAMPLE_NAN_TO_ZERO:$D3DM_FLUSH_POS_INF_TO_NAN:$D3DM_POSITION_INVARIANCE:$MW19_FLUSH_FRAG_NAN"
+    test "$got" = "$want"
+    test -z "${D3DM_EXE_OVERRIDE+x}"
+    test "$DIRHELPER_USER_DIR_SUFFIX" = "$want_suffix"
+  )
+}
+chip_gen=1
+check_rosetta 27 1:2:0:0:0:1:1 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.os26C62
+check_rosetta 26 0:2:0:0:0:1:1 io.siliconium.mw19.rosetta.mtl0.bc0.nan00.os26C62
+MW19_D3DM_BOUNDS_CHECK=1 check_rosetta 27 1:2:1:0:0:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan00.os26C62
+for gen in 2 3 5; do
+  chip_gen=$gen
+  check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.os26C62
+done
+chip_gen=2
+MW19_D3DM_FAST_IR=1 check_rosetta 27 1:2:0:0:0:0:0 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.os26C62
+MW19_FAST_IR=1 check_rosetta 27 1:2:0:0:0:0:0 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.os26C62
+MW19_AIR_DISCARD_NORETURN=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.opt1.os26C62
+AIR_DISCARD_FRAGMENT_NORETURN=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.os26C62
+MW19_OS_BUILD='' check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11
+unset MW19_OS_BUILD
+echo 'PASS MW19 Rosetta M1 preservation, M2+/M3+/M5+ shader guards, .opt1/.os<build> isolation and fast-IR opt-out'
+
+# Verify GPTK 4 version and ABI mismatch warnings on macOS 27.3+.
+(
+  warn_log="$tmp/mw19-warn.log"
+  test "$(mw19_gptk4_compare_4_0b4 D3DMetal-4.0b3)" = older
+  test "$(mw19_gptk4_compare_4_0b4 D3DMetal-4.0b4)" = exact
+  test "$(mw19_gptk4_compare_4_0b4 D3DMetal-4.0b5)" = newer
+  test "$(mw19_gptk4_compare_4_0b4 D3DMetal-4.0)" = newer
+  : > "$warn_log"
+  MW19_MACOS_VERSION=27.2.1 mw19_warn_gptk4_compat D3DMetal-4.0b3 "$warn_log" 0 ""
+  test ! -s "$warn_log"
+  MW19_MACOS_VERSION=27.3 mw19_warn_gptk4_compat D3DMetal-4.0b3 "$warn_log" 0 ""
+  grep -Fq 'older than D3DMetal-4.0b4 on macOS 27.3' "$warn_log"
+  : > "$warn_log"
+  MW19_MACOS_VERSION=27.3 mw19_warn_gptk4_compat D3DMetal-4.0b4 "$warn_log" 1 ""
+  test ! -s "$warn_log"
+  MW19_MACOS_VERSION=27.3 mw19_warn_gptk4_compat D3DMetal-4.0b5 "$warn_log" 1 ""
+  grep -Fq 'ARM64EC ABI gate fell back to standard (GPTK 4=D3DMetal-4.0b5' "$warn_log"
+  : > "$warn_log"
+  MW19_MACOS_VERSION=27.3 mw19_warn_gptk4_compat D3DMetal-4.0 "$warn_log" 1 ""
+  grep -Fq 'ARM64EC ABI gate fell back to standard (GPTK 4=D3DMetal-4.0' "$warn_log"
+)
+echo 'PASS MW19 GPTK 4 version and ARM64EC ABI mismatch warnings on macOS 27.3+'
+
+# Verify CrossArch wineserver msync shim wrapper and bounded -w / -k9 stop.
+(
+  kit_real="$kit/mw19.sh"
+  fake_kit="$tmp/ws-kit"
+  mkdir -p "$fake_kit/payload/mw4"
+  touch "$fake_kit/payload/mw4/libmw4-msync-vmmap.dylib"
+  ws_log="$tmp/ws-calls"
+  export WS_CALLS="$ws_log"
+  fake_ws_fn() {
+    printf '%s|%s|%s\n' "$*" "${DYLD_INSERT_LIBRARIES:-}" "${MW4_MSYNC_LOG:-}" >> "$WS_CALLS"
+  }
+  fake_ws="$tmp/fake-wineserver"
+  cat > "$fake_ws" <<'WS'
+#!/bin/bash
+printf '%s\n' "$*" >> "$WS_CALLS"
+if [ "${1:-}" = "-w" ] && [ "${WS_HANG:-0}" = 1 ]; then
+  sleep 10
+fi
+WS
+  chmod +x "$fake_ws"
+  kit="$fake_kit" WINESERVER=fake_ws_fn
+  : > "$ws_log"
+  mw19_start_ca_wineserver "$tmp/ws-out.log"
+  MW19_MSYNC_FIX=0 mw19_start_ca_wineserver "$tmp/ws-out.log"
+  grep -Fxq -- "-p60|$fake_kit/payload/mw4/libmw4-msync-vmmap.dylib|1" "$ws_log"
+  grep -Fxq -- "-p60||" "$ws_log"
+  : > "$ws_log"
+  sleep() { :; }
+  WS_HANG=1 mw19_stop_wineserver "$fake_ws"
+  grep -Fxq -- "-k" "$ws_log"
+  grep -Fxq -- "-w" "$ws_log"
+  grep -Fxq -- "-k9" "$ws_log"
+  # Verify CrossArch wineboot does NOT pre-start wineserver (avoids services.exe error 267),
+  # while regedit and game launch invoke mw19_start_ca_wineserver.
+  awk '
+    /^mw19_launch_crossarch\(\)/ { in_ca = 1 }
+    /^mw19_launch\(\)/ { in_ca = 0 }
+    in_ca && /wineboot --init/ { ok_boot = (prev !~ /mw19_start_ca_wineserver/) }
+    in_ca && /regedit/ { ok_reg = (prev ~ /mw19_start_ca_wineserver/) }
+    in_ca && /mw19_start_ca_wineserver|wineboot --init|regedit/ { prev = $0 }
+    END { exit !(ok_boot && ok_reg) }
+  ' "$kit_real"
+)
+echo 'PASS MW19 CrossArch clean wineboot --init, msync shim on regedit/launch, and bounded -k9 stop'
 . "$kit/tools/iw8-crossarch-abi.sh"
 eng="$tmp/engine"
 mkdir -p "$eng/lib/wine/aarch64-windows"
@@ -138,3 +249,45 @@ rm "$eng/lib/wine/aarch64-windows/libcrossarchitecture.dll"
 test -z "$(sil_iw8_crossarch_abi mw167 "$tmp/mw" "$eng")"
 test -z "$(sil_iw8_crossarch_abi mw167 "$tmp/mw" "$tmp/missing")"
 echo 'PASS exact runtime and build selection, no Caldera opt-in'
+
+# Verify MW19 MetalFX DLL guard, pre-Metal rc=134 abort detector, controller drivers, and stop restore order.
+(
+  sed -n '/^mw19_has_metalfx_dll() {/,/^}/p; /^mw19_pre_metal_ca_abort() {/,/^}/p; /^mw19_stop() {/,/^}/p' "$kit/mw19.sh" > "$tmp/extra.sh"
+  . "$tmp/extra.sh"
+  gdir="$tmp/g4" s32="$tmp/s32"
+  mkdir -p "$gdir/wine/aarch64-windows" "$s32"
+  if mw19_has_metalfx_dll aarch64-windows "$gdir" "$s32"; then exit 1; fi
+  printf 'x' > "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll"
+  printf 'x' > "$s32/nvngx.dll"
+  printf 'x' > "$s32/_nvngx.dll"
+  mw19_has_metalfx_dll aarch64-windows "$gdir" "$s32"
+
+  printf 'assertion failed: ThreadContextRegisterState.cpp:395\n' > "$tmp/pre.log"
+  mw19_pre_metal_ca_abort "$tmp/pre.log"
+  printf '[D3DMetal: init]\nThreadContextRegisterState.cpp:395\n' > "$tmp/post.log"
+  if mw19_pre_metal_ca_abort "$tmp/post.log"; then exit 1; fi
+
+  home="$tmp/mw19-home"
+  mw19_ca_prefix="$home/prefix-mw19-crossarch"
+  mw19_prefix="$home/prefix-mw19-native"
+  mw19_ca_engine="$home/cache/mw19-crossarch-engine"
+  mw19_engine="$home/cache/mw19-engine"
+  mkdir -p "$home/logs" "$mw19_ca_prefix" "$mw19_ca_engine/bin"
+  ord="$tmp/mw19-stop-order"
+  : > "$ord"
+  cat > "$tmp/dm" <<SH
+#!/bin/bash
+printf 'dm:%s\n' "\$*" >> "$ord"
+SH
+  cat > "$mw19_ca_engine/bin/wineserver" <<SH
+#!/bin/bash
+printf 'ws:%s\n' "\$*" >> "$ord"
+SH
+  chmod +x "$tmp/dm" "$mw19_ca_engine/bin/wineserver"
+  SIL_DISPLAYMODE_BIN="$tmp/dm" mw19_stop
+  dm_ln=$(grep -n '^dm:restore$' "$ord" | head -n1 | cut -d: -f1)
+  ws_ln=$(grep -n '^ws:-k$' "$ord" | head -n1 | cut -d: -f1)
+  test -n "$dm_ln" && test -n "$ws_ln" && test "$dm_ln" -lt "$ws_ln"
+  grep -q 'winebus\.sys winehid\.sys hidclass\.sys hidparse\.sys' "$kit/mw19.sh"
+)
+echo 'PASS MW19 MetalFX guard, pre-Metal abort check, controller driver sync, and stop restore order'

@@ -577,7 +577,8 @@ struct GameDetail: View {
                                     .font(.system(size: 12))
                                     .foregroundStyle(.orange)
                             }
-                            if game == .alterware { AlterWareInfoView() }
+                            if game == .t9mod { T9ModView() }
+                            else if game == .alterware { AlterWareInfoView() }
                             else if game == .bo3 { BO3View() }
                             else { PlutoniumGameView(game: game) }
                         }

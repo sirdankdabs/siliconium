@@ -1,0 +1,63 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Wow64\amd64]
+@="libcrossarchitecture.dll"
+
+[HKEY_CURRENT_USER\Software\Wine\Mac Driver]
+"AllowSetGamma"=dword:00000000
+"CaptureDisplaysForFullscreen"="n"
+"RetinaMode"="n"
+
+[HKEY_CURRENT_USER\Software\Wine\DllOverrides]
+"d3d10"="builtin"
+"d3d11"="builtin"
+"d3d12"="builtin"
+"d3d12core"="builtin"
+"dxgi"="builtin"
+"nvapi64"="builtin"
+"nvngx"="builtin"
+"_nvngx"="builtin"
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion]
+"CurrentBuild"="19045"
+"CurrentBuildNumber"="19045"
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\GraphicsDrivers]
+"HwSchMode"=dword:00000002
+"TdrDelay"=dword:0000001e
+"TdrDdiDelay"=dword:0000001e
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus]
+"DisableHidraw"=dword:00000001
+"Enable SDL"=dword:00000001
+"Map Controllers"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/05c4]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/09cc]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/0ba0]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/0ce6]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/0df2]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/2006]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/2007]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/2008]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/2009]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/200e]
+"Hidraw"=dword:00000000

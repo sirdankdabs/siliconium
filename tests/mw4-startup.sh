@@ -283,3 +283,27 @@ for reason in stop error; do
   test "$(cat "$tmp/result")" = restored
 done
 echo 'PASS MW4 cleanup retains launcher state after EXIT on Stop or errors'
+
+# Trailing blank lines must not hide a fault, and CrossArch ThreadContextRegisterState
+# rc=134 aborts before Metal must trigger a single retry (never after Metal).
+printf '%s\n\n   \n' "$exception" > "$log"
+[[ "$(mw4_startup_state "$log")" == fault:1 ]]
+printf 'assertion failed: ThreadContextRegisterState.cpp:395\n\n' > "$log"
+[[ "$(mw4_startup_state "$log")" == abort:1 ]]
+(exit 134) &
+child=$!
+command sleep 0.05
+ticks=0 ready=0 rc=0
+mw4_wait_for_game "$child" "$log" 4 > "$tmp/progress" || rc=$?
+child=""
+test "$rc" = 75
+printf '%s\nassertion failed: ThreadContextRegisterState.cpp:395\n' "$metal_line" > "$log"
+test "$(mw4_startup_state "$log")" = metal
+(exit 134) &
+child=$!
+command sleep 0.05
+ticks=0 ready=0 rc=0
+mw4_wait_for_game "$child" "$log" 4 > "$tmp/progress" || rc=$?
+child=""
+test "$rc" = 134
+echo 'PASS MW4 sticky blank-line fault and pre-Metal CrossArch rc=134 retry'

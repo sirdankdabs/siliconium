@@ -41,6 +41,8 @@ struct ProcessOutputTests {
 
         let session = "logs/mw19/20261216T175108-crossarch-16496.log"
         precondition(ProcessOutput.errorLog(in: "Modern Warfare exited under Wine ARM64 (code 66). See \(session).") == session)
+        let bo6Session = "logs/bo6/20261218T140000-crossarch-12345.log"
+        precondition(ProcessOutput.errorLog(in: "Black Ops 6 exited under Wine ARM64 (code 66). See \(bo6Session).") == bo6Session)
         precondition(ProcessOutput.errorLog(in: "(see logs/wineboot.log)") == "logs/wineboot.log")
         precondition(ProcessOutput.errorLog(in: "See logs/setup-1.txt") == "logs/setup-1.txt")
         for invalid in ["logs/mw19/../private.log", "logs/../a.log", "/tmp/logs/mw19/other.log",

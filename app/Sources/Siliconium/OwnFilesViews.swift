@@ -4,9 +4,10 @@ import SwiftUI
 /// The "Your Own Game Files" section under Offline: play the campaigns of
 /// Call of Duty, United Offensive, Call of Duty 2, Call of Duty 4, World at
 /// War, Modern Warfare 2, Modern Warfare 3, Black Ops II, Ghosts, Advanced
-/// Warfare, Modern Warfare Remastered, WWII, Modern Warfare (2019) and Modern
-/// Warfare 2 Remastered from your own Windows game folders (disc / retail /
-/// offline copies) without Steam, with Siliconium's patches and community fixes.
+/// Warfare, Modern Warfare Remastered, WWII, Modern Warfare (2019), Modern
+/// Warfare 2 Remastered, Black Ops: Cold War, Black Ops 6 and Modern Warfare 4
+/// from your own Windows game folders (disc / retail / offline copies) without
+/// Steam, with Siliconium's patches and community fixes.
 struct OwnFilesView: View {
     @EnvironmentObject var state: AppState
     var search = ""
@@ -16,7 +17,8 @@ struct OwnFilesView: View {
             LibrarySearch.matches(search, title: $0.title, id: $0.id, badge: $0.badge, year: $0.year)
         }
         VStack(alignment: .leading, spacing: 18) {
-            if !state.engineInstalled {
+            if !state.engineInstalled && !state.runningColdWar && !state.runningBO6
+                && !(results.count == 1 && ["coldwar", "bo6", "mw4"].contains(results.first?.id ?? "")) {
                 VStack(alignment: .leading, spacing: 14) {
                     Check(done: state.rosettaInstalled, title: "Rosetta 2",
                           detail: "Run in Terminal: softwareupdate --install-rosetta --agree-to-license")
@@ -33,7 +35,7 @@ struct OwnFilesView: View {
                         Label("Settings", systemImage: "slider.horizontal.3")
                     }
                     .help("Frame-rate cap and patches for offline campaigns")
-                    if state.running == .ownFiles {
+                    if state.running == .ownFiles || state.running == .t9mod {
                         Button { state.stop() } label: { Label("Stop the game", systemImage: "stop.fill") }
                             .buttonStyle(.bordered).tint(.white)
                     }
@@ -55,8 +57,8 @@ struct OwnFilesView: View {
             .id(search)
         }
         .onAppear { state.refreshBO7Status() }
-        .sheet(isPresented: $state.showBO7GPTK4Sheet) {
-            BO7GPTK4SetupSheet(isMW4: true).environmentObject(state)
+        .sheet(item: $state.ownGPTK4SheetTitle) { title in
+            BO7GPTK4SetupSheet(ownTitle: title).environmentObject(state)
         }
     }
 }
@@ -108,14 +110,21 @@ struct OwnGameRow: View {
 
     private var folder: URL? { state.ownFolder(for: title) }
     private var isMW19: Bool { title.id == "mw19" }
+    private var isColdWar: Bool { title.id == "coldwar" }
+    private var isBO6: Bool { title.id == "bo6" }
     private var isMW4: Bool { title.id == "mw4" }
+    private var isCrossArch: Bool { isColdWar || isBO6 || isMW4 }
     private var missingGPTK4: Bool {
+        if isColdWar || isBO6 { return !state.snapshot.coldWarCrossArchKit }
         if isMW19 { return state.iw8Runtime(warzone: false) == .needsGPTK4 }
         if isMW4 { return !state.bo7Status.gptk4Installed || !state.bo7Status.crossArchInstalled }
         return false
     }
     private var isReady: Bool {
-        state.engineInstalled && folder != nil && (isMW19 ? state.iw8RuntimeReady(warzone: false) : !missingGPTK4)
+        (isCrossArch || state.engineInstalled)
+            && folder != nil
+            && (!isCrossArch || ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27)
+            && (isMW19 ? state.iw8RuntimeReady(warzone: false) : !missingGPTK4)
     }
     private var applicableMods: [SteamTitle.Mod] { state.ownApplicableMods(title) }
     private var linkedClient: Game? {
@@ -156,13 +165,14 @@ struct OwnGameRow: View {
             HStack(spacing: 5) {
                 Circle().fill(dotColor).frame(width: 6, height: 6).accessibilityHidden(true)
                 Text(statusText).font(.system(size: 11)).opacity(0.75).fixedSize()
+                    .help(isCrossArch ? (folder?.path ?? "") : "")
                 if isMW19, isReady {
                     Text("· " + state.iw8Description(warzone: false))
                         .font(.system(size: 10)).opacity(0.75)
                     Image(systemName: "gamecontroller.fill").font(.system(size: 10)).opacity(0.7)
                         .accessibilityLabel(IW8Preferences.controllers)
                         .help(IW8Preferences.controllers)
-                } else if let folder, !isMW19 {
+                } else if let folder, !isMW19, !isCrossArch {
                     Text("· \(folder.lastPathComponent)")
                         .font(.system(size: 11)).opacity(0.65)
                         .lineLimit(1).truncationMode(.middle)
@@ -186,7 +196,7 @@ struct OwnGameRow: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if folder != nil, let known = title.known {
+            if folder != nil, !isColdWar, !isBO6, let known = title.known {
                 Label(known, systemImage: "info.circle")
                     .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
                     .font(.system(size: 11))
@@ -215,12 +225,15 @@ struct OwnGameRow: View {
             let otherModes = title.additionalModes.filter { state.ownHasExecutable($0.exe, in: folder) }
             let chosenFix = state.ownMod(title)?.id
             let restriction = SteamTitle.modeRestriction(title.id, title.mode.id, fix: chosenFix)
-            if missingGPTK4 {
+            if (title.id == "coldwar" || isBO6 || isMW4) && ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27 {
+                Label("macOS 27 required", systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.orange)
+            } else if missingGPTK4 {
                 Button {
-                    if isMW19 {
+                    if isMW19 || title.id == "coldwar" {
                         state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: true, folderPath: folder.path)
                     } else {
-                        state.showBO7GPTK4Sheet = true
+                        state.ownGPTK4SheetTitle = title
                     }
                 } label: {
                     Label("Import GPTK 4…", systemImage: "shippingbox.and.arrow.backward.fill")
@@ -229,7 +242,7 @@ struct OwnGameRow: View {
                 .tint(.orange)
                 .disabled(state.running != nil || state.progress != nil)
                 .accessibilityLabel("Import GPTK 4 for \(title.title)")
-                .help("Import Apple Game Porting Toolkit 4 (D3DMetal 4\(isMW4 ? " + CrossArchitecture" : "")) from your Apple Developer .dmg to run \(title.title)")
+                .help("Import Apple Game Porting Toolkit 4 (D3DMetal 4\(isMW4 || isBO6 || title.id == "coldwar" ? " + CrossArchitecture" : "")) from your Apple Developer .dmg to run \(title.title)")
             } else if let restriction {
                 Button { state.playOwn(title) } label: { Label(title.mode.title, systemImage: title.mode.symbol) }
                     .buttonStyle(.bordered)
@@ -279,6 +292,10 @@ struct OwnGameRow: View {
                     state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: true, folderPath: folder.path)
                 }
                 if isReady {
+                    if title.id == "coldwar" {
+                        Button("Play without T9 Mod") { state.playOwn(title, withT9: false) }
+                            .disabled(state.running != nil || state.progress != nil)
+                    }
                     let activeMod = state.ownMod(title)
                     Divider()
                     if !otherModes.isEmpty {
@@ -367,9 +384,15 @@ struct OwnGameRow: View {
 
     private var statusText: String {
         if folder != nil {
+            if isCrossArch {
+                if ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27 { return "macOS 27 required" }
+                return missingGPTK4
+                    ? (state.bo7Status.gptk4Installed ? "CrossArch GPTK 4 required" : "GPTK 4 required")
+                    : "Wine ARM64 · CrossArch"
+            }
             if !state.engineInstalled { return "Engine required" }
             if missingGPTK4 {
-                return isMW4 && state.bo7Status.gptk4Installed ? "CrossArch GPTK 4 required" : "GPTK 4 required"
+                return "GPTK 4 required"
             }
             if isMW19 && !state.iw8RuntimeReady(warzone: false) { return "Rosetta 2 required" }
             return "Ready"
@@ -381,5 +404,35 @@ struct OwnGameRow: View {
         if isReady { return Color(red: 0.30, green: 0.82, blue: 0.48) }
         if folder != nil { return Color.orange }
         return .white.opacity(0.35)
+    }
+}
+
+/// Both pages use the same title, folder selection, launch action and settings.
+struct T9ModView: View {
+    @EnvironmentObject var state: AppState
+
+    var body: some View {
+        if let title = OwnGameTitle.catalog.first(where: { $0.id == "coldwar" }) {
+            VStack(alignment: .leading, spacing: 16) {
+                OwnGameRow(title: title)
+                HStack {
+                    Label("Shared with Your Own Game Files", systemImage: "link")
+                    Spacer()
+                    if state.runningColdWar {
+                        Button("Stop the game") { state.stop() }
+                    }
+                    Button("Your Own Game Files") { state.goTo = .ownFiles }
+                }
+                .font(.callout)
+                Divider()
+                Label("T9 Mod Manager", systemImage: "puzzlepiece.extension.fill").font(.headline)
+                Text("Siliconium checks GitHub for updates when you play. The manager lives in your Siliconium folder and shares Cold War’s Wine session.")
+                Text("Use mods only in solo or private Zombies matches. The developer warns that online use can result in an account ban.")
+                    .foregroundStyle(.orange)
+                Link("FanaticSoftware · Releases", destination: URL(string: "https://github.com/FanaticSoftware/T9ModManager/releases")!)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .onAppear { state.refreshBO7Status() }
+        }
     }
 }

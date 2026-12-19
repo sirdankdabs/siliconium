@@ -88,6 +88,21 @@ private struct PatchToggle: View {
     }
 }
 
+private struct DiscordPresenceSection: View {
+    @Binding var enabled: Bool
+
+    var body: some View {
+        Section {
+            Toggle("Show activity in Discord", isOn: $enabled)
+        } header: {
+            Text("Discord")
+        } footer: {
+            Text("Updates your native macOS Discord status while a game is running.")
+                .font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+    }
+}
+
 private struct IW8RuntimeControls: View {
     @EnvironmentObject var state: AppState
     @Binding var preferences: IW8Preferences
@@ -166,6 +181,106 @@ private struct IW8RuntimeControls: View {
     }
 }
 
+private struct ColdWarRuntimeControls: View {
+    @EnvironmentObject var state: AppState
+    @Binding var graphics: ColdWarGraphics
+
+    private var supportsMetal4: Bool { ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 }
+
+    var body: some View {
+        Section("Engine and graphics") {
+            LabeledContent("Engine", value: "Wine ARM64 · CrossArchitecture")
+            Picker("Frame buffering", selection: $graphics.buffering) {
+                Text("Automatic").tag(IW8Preferences.Buffering.automatic)
+                Text("2 buffers").tag(IW8Preferences.Buffering.double)
+                Text("3 buffers").tag(IW8Preferences.Buffering.triple)
+            }
+            Picker("GPTK 4 renderer", selection: $graphics.metal) {
+                Text("Automatic (Metal \(supportsMetal4 ? 4 : 3))").tag("auto")
+                Text("Metal 4 · macOS 27+").tag("1").disabled(!supportsMetal4)
+                Text("Metal 3").tag("0")
+            }
+            Picker("MetalFX", selection: $graphics.metalFX) {
+                Text("Automatic (on)").tag("auto")
+                Text("On").tag("1")
+                Text("Off").tag("0")
+            }
+        }
+        Section("Apple Game Porting Toolkit 4") {
+            if !supportsMetal4 {
+                Label("Cold War requires macOS 27 or later.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else if state.snapshot.coldWarCrossArchKit {
+                Label("D3DMetal and CrossArchitecture installed", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } else {
+                Text("Import the full GPTK 4 disk image from Apple to include CrossArchitecture.")
+                HStack {
+                    Button(state.bo7GPTK4Importing ? "Importing…" : "Import .dmg…") {
+                        state.promptImportBO7GPTK4(trashAfterImport: false)
+                    }
+                    .disabled(state.bo7GPTK4Importing || state.running != nil)
+                    Button("Apple’s GPTK page") { state.openAppleGPTK4Page() }
+                }
+                if let message = state.bo7GPTK4Error {
+                    Text(message).foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+}
+
+private struct BO6RuntimeControls: View {
+    @EnvironmentObject var state: AppState
+    @Binding var graphics: BO6Graphics
+
+    private var supportsMetal4: Bool { ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 }
+    private var usesMetal4: Bool { graphics.metal == "1" || (graphics.metal == "auto" && supportsMetal4) }
+    private var usesMetalFX: Bool { graphics.metalFX != "0" }
+
+    var body: some View {
+        Section("Engine and graphics") {
+            LabeledContent("Engine", value: "Wine ARM64 · CrossArchitecture")
+            Picker("Frame buffering", selection: $graphics.buffering) {
+                Text("Automatic").tag(IW8Preferences.Buffering.automatic)
+                Text("2 buffers").tag(IW8Preferences.Buffering.double)
+                Text("3 buffers").tag(IW8Preferences.Buffering.triple)
+            }
+            Picker("GPTK 4 renderer", selection: $graphics.metal) {
+                Text("Automatic (Metal \(supportsMetal4 ? 4 : 3))").tag("auto")
+                Text("Metal 4 · macOS 27+").tag("1").disabled(!supportsMetal4)
+                Text("Metal 3").tag("0")
+            }
+            Picker("MetalFX", selection: $graphics.metalFX) {
+                Text("Automatic (on)").tag("auto")
+                Text("On").tag("1")
+                Text("Off").tag("0")
+            }
+            Picker("Frame generation (DLSS)", selection: $graphics.dlssFg) {
+                Text("Automatic").tag("auto")
+                Text("On").tag("1")
+                Text("Off").tag("0")
+            }
+            .disabled(!usesMetal4 || !usesMetalFX)
+            if !usesMetal4 || !usesMetalFX {
+                Text("Enable Metal 4 and MetalFX to use native Metal 4 frame generation.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Text("Automatic uses your Mac’s GPU to decide when to enable native Metal 4 frame generation. Choose Off for lower input latency.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        Section("Apple Game Porting Toolkit 4") {
+            if !supportsMetal4 {
+                Label("Black Ops 6 requires macOS 27 or later.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else {
+                BO7GPTK4Card(compact: true, gameLabel: "Call of Duty: Black Ops 6", requiresCrossArch: true)
+            }
+        }
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject var state: AppState
     let game: Game
@@ -176,6 +291,7 @@ struct SettingsView: View {
     @State private var deadzone = 0.08
     @State private var name = "Player"
     @State private var mods = ""
+    @State private var discordPresence = true
 
     var body: some View {
         SettingsPanel(title: game.title, tall: game == .iw8mod, close: close, save: save, content: form)
@@ -304,7 +420,7 @@ struct SettingsView: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("Call of Duty, United Offensive, Call of Duty 2, Call of Duty 4, Modern Warfare 2 and Modern Warfare 3 use Siliconium’s controller mapping. IW3SP-MOD and IW-Pad add native support where available.")
                                 Text("World at War Campaign & Zombies (1.0–1.7, Steam and Offline) support all wired and Bluetooth controllers with console aim assist, button icons, and menu navigation via IW-Pad, or native 1.2+ XInput without mods.")
-                                Text("Black Ops II, Ghosts, Advanced Warfare, Modern Warfare Remastered, WWII, Modern Warfare (2019), Modern Warfare 2 Remastered and Modern Warfare 4 support controllers directly.")
+                                Text("Black Ops II, Ghosts, Advanced Warfare, Modern Warfare Remastered, WWII, Modern Warfare (2019), Modern Warfare 2 Remastered, Black Ops: Cold War, Black Ops 6 and Modern Warfare 4 support controllers directly.")
                             }
                             .font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -315,6 +431,7 @@ struct SettingsView: View {
                     .buttonStyle(.link)
                     .font(.system(size: 11))
             }
+            DiscordPresenceSection(enabled: $discordPresence)
             if game.usesPlutonium {
                 Section("LAN") {
                     TextField("LAN player name", text: $name)
@@ -351,6 +468,7 @@ struct SettingsView: View {
         deadzone = Double(s["STICK_DEADZONE"] ?? "") ?? 0.08
         name = s["PLAYER_NAME"] ?? "Player"
         mods = s["BO2_MODS"] ?? ""
+        discordPresence = state.discordPresenceEnabled
     }
 
     private func save() {
@@ -365,7 +483,7 @@ struct SettingsView: View {
             state.settings["BO2_MODS"] = mods
         }
         for p in Patch.for(game) { state.settings[p.key] = (patches[p.key] ?? true) ? nil : p.offValue }
-        state.settings.save()
+        state.setDiscordPresenceEnabled(discordPresence)
         state.refreshStatusSnapshot()
     }
 }
@@ -376,6 +494,8 @@ struct SteamTitleSettingsView: View {
     let target: SteamSettingsTarget
     var close: () -> Void
     @State private var iw8 = IW8Preferences()
+    @State private var coldWarGraphics = ColdWarGraphics()
+    @State private var bo6Graphics = BO6Graphics()
     @State private var fps = "global"
     @State private var q3Res = "native"
     @State private var customWidth = ""
@@ -392,6 +512,7 @@ struct SteamTitleSettingsView: View {
     @State private var mw4DialogueKeys = false
     @State private var mw4ScreenAccess = false
     @State private var patches: [String: Bool] = [:]
+    @State private var discordPresence = true
 
     private var titlePatches: [SteamTitlePatch] {
         SteamTitlePatch.forTitle(target.id, isOffline: target.isOffline)
@@ -420,7 +541,7 @@ struct SteamTitleSettingsView: View {
     }
 
     var body: some View {
-        let tall = ["bo7", "mw19", "mw4"].contains(target.id)
+        let tall = ["bo7", "mw19", "coldwar", "bo6", "mw4"].contains(target.id)
         SettingsPanel(title: target.title, tall: tall, canSave: q3Res != "custom" || customResolution != nil,
                       restoreDefaults: restoreDefaults, close: close, save: save, content: form)
             .onAppear {
@@ -444,6 +565,8 @@ struct SteamTitleSettingsView: View {
         mw4ReflectionStages = "keep"
         mw4DialogueKeys = false
         if target.id == "mw19" { iw8 = IW8Preferences() }
+        if target.id == "coldwar" { coldWarGraphics = ColdWarGraphics() }
+        if target.id == "bo6" { bo6Graphics = BO6Graphics() }
         for p in titlePatches { patches[p.key] = fallbackState(for: p, in: state.settings) }
     }
 
@@ -459,13 +582,17 @@ struct SteamTitleSettingsView: View {
                 }
             } else if target.id == "mw19" {
                 IW8RuntimeControls(preferences: $iw8, warzone: false)
+            } else if target.id == "coldwar" {
+                ColdWarRuntimeControls(graphics: $coldWarGraphics)
+            } else if target.id == "bo6" {
+                bo6PlaySettings
+                BO6RuntimeControls(graphics: $bo6Graphics)
             } else if target.id == "mw4" {
                 mw4PlaySettings
                 Section("Apple Game Porting Toolkit 4") {
                     BO7GPTK4Card(compact: true, gameLabel: "Call of Duty: Modern Warfare 4")
                 }
             }
-            if target.id != "bo7" {
             Section("Play") {
                 Picker("Frame-rate cap", selection: $fps) {
                     if let g = globalMaxFps {
@@ -523,7 +650,6 @@ struct SteamTitleSettingsView: View {
                     }
                 }
             }
-            }
             Section {
                 ForEach(titlePatches) { patch in
                     PatchToggle(title: patch.title, info: patch.info,
@@ -549,6 +675,7 @@ struct SteamTitleSettingsView: View {
                     .buttonStyle(.link)
                     .font(.system(size: 11))
             }
+            DiscordPresenceSection(enabled: $discordPresence)
             if target.id == "bo7" {
                 Section("Black Ops 7 Runtime") {
                     Picker("Engine", selection: $bo7Engine) {
@@ -611,6 +738,28 @@ struct SteamTitleSettingsView: View {
                             Text("This resets per-game settings and moves both Wine prefixes, their profiles, engines, logs and caches to the Trash. Siliconium keeps your game folder and GPTK 4 import.")
                         }
                 }
+            } else if target.id == "coldwar" {
+                Section("Black Ops: Cold War Runtime") {
+                    Text(state.snapshot.coldWarCrossArchKit
+                         ? "Cold War uses Wine 12 ARM64 with CrossArch in its own Wine prefix. Your game folder stays untouched."
+                         : "Cold War requires macOS 27 or later and CrossArchitecture. Import the full GPTK 4 disk image above.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    Button("Reset Cold War runtime…", role: .destructive) {
+                        if state.resetColdWarRuntime() { close() }
+                    }
+                    .disabled(state.running != nil || state.progress != nil)
+                }
+            } else if target.id == "bo6" {
+                Section("Black Ops 6 Runtime") {
+                    Text(state.snapshot.coldWarCrossArchKit
+                         ? "Black Ops 6 uses Wine 12 ARM64 with CrossArch in its own Wine prefix. Your game folder stays untouched."
+                         : "Black Ops 6 requires macOS 27 or later and CrossArchitecture. Import the full GPTK 4 disk image above.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    Button("Reset Black Ops 6 runtime…", role: .destructive) {
+                        if state.resetBO6Runtime() { close() }
+                    }
+                    .disabled(state.running != nil || state.progress != nil)
+                }
             } else if target.id == "mw4" {
                 Section("Modern Warfare 4 Runtime") {
                     Picker("Frame generation (DLSS)", selection: $mw4DlssFg) {
@@ -646,6 +795,22 @@ struct SteamTitleSettingsView: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+    }
+
+    private var bo6PlaySettings: some View {
+        Section("Campaign") {
+            Picker("Fullscreen resolution", selection: $bo6Graphics.resolution) {
+                Text("Automatic").tag("")
+                Text("1920 × 1080").tag("1920 1080")
+                Text("2560 × 1440").tag("2560 1440")
+                Text("Keep desktop resolution").tag("none")
+                if let saved = state.settings["BO6_RES"], !["", "none", "1920 1080", "2560 1440"].contains(saved) {
+                    Text("Custom (\(saved))").tag(saved)
+                }
+            }
+            Text("Automatic follows Smart display mode. Choose 1080p for smoother play or 1440p for more detail. Your desktop resolution returns when you quit.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
     }
 
     private var mw4PlaySettings: some View {
@@ -698,6 +863,8 @@ struct SteamTitleSettingsView: View {
         case "bo3":
             "Connect your controller before opening Steam. For a Bluetooth Switch Pro, Xbox or PlayStation controller, check Input Monitoring using the link below. If input doubles, check whether Steam Input is also mapping the controller."
         case "mw19": IW8Preferences.controllers
+        case "coldwar", "bo6":
+            "Connect your controller before launch, then choose Controller as the aiming input device in the game. Supports Xbox, DualShock 4, DualSense, Switch Pro and 8BitDo controllers over USB or Bluetooth. For Bluetooth DualSense, DualShock 4 or Switch Pro rumble and HID support, allow Input Monitoring using the link below."
         case "mw2", "mw3":
             "Uses Siliconium's controller mapping by default, or native gamepad support with aim assist when IW-Pad is selected for Campaign."
         default:
@@ -721,6 +888,8 @@ struct SteamTitleSettingsView: View {
             wawIcons = s["WAW_IWPAD_ICONS"] ?? "auto"
         }
         if target.id == "mw19" { iw8 = IW8Preferences(s.values, warzone: false) }
+        if target.id == "coldwar" { coldWarGraphics = ColdWarGraphics(s.values) }
+        if target.id == "bo6" { bo6Graphics = BO6Graphics(s.values) }
         if target.id == "bo7" {
             let eng = s["BO7_ENGINE"] ?? "auto"
             bo7Engine = (eng == "crossarch" || eng == "rosetta") ? eng : "auto"
@@ -737,7 +906,7 @@ struct SteamTitleSettingsView: View {
             mw4DialogueKeys = s["MW4_DIALOGUE_KEYS"] == "1"
             mw4DlssFg = (fg == "1" || fg == "0") ? fg : "auto"
         }
-        if let v = s[maxFpsKey] {
+        if let v = s[maxFpsKey] ?? (target.id == "bo7" ? s["BO7_MAX_FPS"] : nil) {
             fps = (v == "auto" && globalMaxFps == nil) ? "global" : v
         } else {
             fps = "global"
@@ -770,6 +939,7 @@ struct SteamTitleSettingsView: View {
                 patches[p.key] = fallbackState(for: p, in: s)
             }
         }
+        discordPresence = state.discordPresenceEnabled
     }
 
     private func save() {
@@ -778,6 +948,8 @@ struct SteamTitleSettingsView: View {
             state.settings["WAW_IWPAD_ICONS"] = wawIcons == "auto" ? nil : wawIcons
         }
         if target.id == "mw19" { iw8.save(to: &state.settings.values, warzone: false) }
+        if target.id == "coldwar" { coldWarGraphics.save(to: &state.settings.values) }
+        if target.id == "bo6" { bo6Graphics.save(to: &state.settings.values) }
         if target.id == "bo7" {
             state.settings["BO7_ENGINE"] = bo7Engine == "auto" ? nil : bo7Engine
             state.settings["BO7_D3DM_MTL4"] = bo7Metal == "auto" ? nil : bo7Metal
@@ -798,6 +970,7 @@ struct SteamTitleSettingsView: View {
         } else {
             state.settings[maxFpsKey] = fps
         }
+        if target.id == "bo7" { state.settings["BO7_MAX_FPS"] = nil }
         if isCoD1GLTitle {
             switch q3Res {
             case "native":
@@ -820,7 +993,7 @@ struct SteamTitleSettingsView: View {
                 state.settings[p.key] = desired ? p.onValue : p.offValue
             }
         }
-        state.settings.save()
+        state.setDiscordPresenceEnabled(discordPresence)
         state.refreshStatusSnapshot()
     }
 }
@@ -854,8 +1027,57 @@ struct LogView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
 
+    /// Read-only summary of imported Apple GPTK 4 (D3DMetal + CrossArchitecture)
+    /// from `cache/gptk4` for bug report headers.
+    static func gptk4Summary(in home: URL, fallbackVersion: String = "") -> String {
+        let fm = FileManager.default
+        let dir = home.appendingPathComponent("cache/gptk4")
+        func hasFile(_ rel: String) -> Bool {
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: dir.appendingPathComponent(rel).path, isDirectory: &isDir) && !isDir.boolValue
+        }
+        let hasD3DMetal = hasFile("D3DMetal.framework/Versions/A/D3DMetal") || hasFile("D3DMetal.framework/D3DMetal")
+        guard hasD3DMetal else { return "none" }
+        let hasCrossArch = hasFile("CrossArchitecture.framework/Versions/A/CrossArchitecture")
+            || hasFile("CrossArchitecture.framework/CrossArchitecture")
+        let versionFile = (try? String(contentsOf: dir.appendingPathComponent("VERSION"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawVersion = !versionFile.isEmpty ? versionFile : fallbackVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeVersion: String = {
+            let line = rawVersion.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+            guard !line.isEmpty, line.count <= 48,
+                  line.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else {
+                return "installed"
+            }
+            return line
+        }()
+        return hasCrossArch ? "\(safeVersion) (CrossArch)" : safeVersion
+    }
+
+    /// Compact summary of initialized modern per-game prefixes (omits absent ones).
+    static func modernPrefixSummary(in home: URL) -> [String] {
+        let fm = FileManager.default
+        func hasPrefix(_ name: String) -> Bool {
+            fm.fileExists(atPath: home.appendingPathComponent("\(name)/system.reg").path)
+        }
+        let specs: [(String, [(String, String)])] = [
+            ("mw4", [("crossarch", "prefix-mw4-crossarch")]),
+            ("bo7", [("rosetta", "prefix-bo7-native"), ("crossarch", "prefix-bo7-crossarch"), ("fex", "prefix-bo7-fex")]),
+            ("bo6", [("crossarch", "prefix-bo6-crossarch")]),
+            ("mw19", [("rosetta", "prefix-mw19-native"), ("crossarch", "prefix-mw19-crossarch")]),
+            ("iw8", [("rosetta", "prefix-iw8"), ("crossarch", "prefix-iw8-crossarch"),
+                     ("144", "prefix-iw8-144"), ("144-ca", "prefix-iw8-crossarch-144"),
+                     ("fex", "prefix-iw8-fex"), ("144-fex", "prefix-iw8-fex-144")]),
+            ("coldwar", [("crossarch", "prefix-coldwar-crossarch"), ("rosetta", "prefix-coldwar-native")])
+        ]
+        return specs.compactMap { game, modes in
+            let ready = modes.compactMap { label, dir in hasPrefix(dir) ? label : nil }
+            return ready.isEmpty ? nil : "\(game)=\(ready.joined(separator: "+"))"
+        }
+    }
+
     /// Privacy-safe system summary so bug reports immediately show OS, chip,
-    /// RAM, Rosetta, engine/x87 versions, prefixes, and free disk space.
+    /// RAM, Rosetta, engine/x87/GPTK 4 versions, prefixes, and free disk space.
     private var diagnosticHeader: String {
         let os = ProcessInfo.processInfo.operatingSystemVersionString
         let chip = Paths.cpuBrand()
@@ -871,16 +1093,20 @@ struct LogView: View {
             return "\(d.gameWidth)x\(d.gameHeight) @ \(d.gameHz) Hz (\(mode))"
         }()
         let fm = FileManager.default
+        let gptk4 = Self.gptk4Summary(in: Paths.home, fallbackVersion: state.bo7Status.gptk4Version)
         let pMain = state.prefixReady ? "ready" : "none"
         let pSteam = fm.fileExists(atPath: Paths.steamPrefix.appendingPathComponent("system.reg").path) ? "ready" : "none"
         let pBnet = fm.fileExists(atPath: Paths.home.appendingPathComponent("prefix-battlenet/system.reg").path) ? "ready" : "none"
+        let prefixes = (["main=\(pMain)", "steam=\(pSteam)", "battlenet=\(pBnet)"] + Self.modernPrefixSummary(in: Paths.home))
+            .joined(separator: ", ")
         let disk = Paths.freeDiskGB().map { "\($0) GB free" } ?? "unknown"
-        var line3 = "Prefixes: main=\(pMain), steam=\(pSteam), battlenet=\(pBnet) · Disk: \(disk)"
+        var line3 = "GPTK 4: \(gptk4) · Disk: \(disk)"
         if Paths.usesIsolatedHome { line3 += " · Storage: isolated (special char in home path)" }
         return """
         Siliconium \(state.appVersion) · macOS \(os) · \(chip) · \(ramGB) GB RAM · Rosetta 2: \(rosetta)
         Engine: \(eng) (kit \(kitV)) · x87sidecar: \(x87) · Display: \(disp)
         \(line3)
+        Prefixes: \(prefixes)
         """
     }
 
@@ -888,19 +1114,40 @@ struct LogView: View {
     /// message did not explicitly name a `logs/*.log` file (e.g. Steam setup).
     private var recentErrorLogName: String? {
         guard state.errorLog == nil, state.error != nil else { return nil }
-        let logsDir = Paths.home.appendingPathComponent("logs")
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: logsDir, includingPropertiesForKeys: [.contentModificationDateKey], options: .skipsHiddenFiles) else { return nil }
-        let cutoff = Date().addingTimeInterval(-600)
-        let newest = urls
-            .filter { ($0.pathExtension == "log" || $0.pathExtension == "txt") && $0.lastPathComponent != "displaymode.log" }
-            .compactMap { url -> (URL, Date)? in
-                guard let d = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-                      d >= cutoff else { return nil }
-                return (url, d)
+        return Self.recentErrorLog(in: Paths.home.appendingPathComponent("logs"))
+    }
+
+    static func recentErrorLog(in logsDir: URL, now: Date = Date()) -> String? {
+        let fm = FileManager.default
+        let cutoff = now.addingTimeInterval(-600)
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
+        var dirs: [(dir: URL, prefix: String)] = [(logsDir, "logs")]
+        for sub in ProcessOutput.sessionLogDirectories {
+            let subDir = logsDir.appendingPathComponent(sub)
+            let vals = try? subDir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if vals?.isDirectory == true, vals?.isSymbolicLink != true {
+                dirs.append((subDir, "logs/\(sub)"))
             }
-            .max { $0.1 < $1.1 }
-        return newest.map { "logs/\($0.0.lastPathComponent)" }
+        }
+        var newest: (name: String, date: Date)?
+        for (dir, prefix) in dirs {
+            guard let urls = try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: keys, options: .skipsHiddenFiles) else { continue }
+            for url in urls {
+                let ext = url.pathExtension.lowercased()
+                let file = url.lastPathComponent
+                guard ext == "log" || ext == "txt",
+                      !(prefix == "logs" && file == "displaymode.log"),
+                      !(prefix == "logs/coldwar" && file == "previous.log") else { continue }
+                guard let rv = try? url.resourceValues(forKeys: Set(keys)),
+                      rv.isRegularFile == true, rv.isSymbolicLink != true,
+                      let d = rv.contentModificationDate, d >= cutoff else { continue }
+                if newest == nil || d > newest!.date {
+                    newest = ("\(prefix)/\(file)", d)
+                }
+            }
+        }
+        return newest?.name
     }
 
     /// System summary, the app's own output, and the end of the relevant log

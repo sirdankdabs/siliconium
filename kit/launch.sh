@@ -118,6 +118,12 @@ if [ -f "$home/settings.conf" ]; then
     [[ "$k" =~ ^[A-Z_][A-Z0-9_]*$ ]] && [ -z "${!k+x}" ] && export "$k=$v"
   done < "$home/settings.conf"
 fi
+case "${1:-}:${2:-}" in
+  own:coldwar-play) exec /bin/bash "$kit/coldwar.sh" ;;
+  stop:coldwar) exec /bin/bash "$kit/coldwar.sh" stop ;;
+  own:bo6-sp|own:bo6-play|bo6:*) exec /bin/bash "$kit/bo6.sh" launch ;;
+  stop:bo6) exec /bin/bash "$kit/bo6.sh" stop ;;
+esac
 engine="$home/engine"
 export WINEPREFIX="$home/prefix" CX_ROOT="$engine" WINESERVER="$engine/bin/wineserver"
 # Black Ops II's offline campaign had its own prefix (removed in 1.2.1;
@@ -252,6 +258,8 @@ game=${1:-}; mode=${2:-}
     WINEPREFIX="$pfx" "$WINESERVER" -k 2>/dev/null
     reap_orphan_winedevices "$pfx"
   done
+  /bin/bash "$kit/coldwar.sh" stop || true
+  /bin/bash "$kit/bo6.sh" stop || true
   # Both IW8-Mod versions share Wine, but keep separate prefix servers.
   # The FEX prefixes use the shared MetalSharp host stopped above.
   for pfx in "$home/prefix-iw8" "$home/prefix-iw8-144"; do
@@ -1058,7 +1066,67 @@ configure_ds4_xinput || printf '%s\n' 'Warning: could not set up PlayStation con
 # - Until the game ends, not this script: in online mode this process becomes
 #   Plutonium's launcher, which closes as soon as it has started the game.
 held_1x=
+held_1x_res=
 display_1x_unavailable=0
+# Read the effective (last) value of `seta <key> "<val>"` (or `set`) from a
+# Quake3 / IW / Treyarch .cfg file, stripping trailing CR and quotes.
+cfg_get_cvar() {   # <file> <key>
+  local f=$1 key=$2
+  [ -f "$f" ] && [ -r "$f" ] || return 0
+  LC_ALL=C awk -v want="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')" '
+    {
+      sub(/\r$/, "")
+      t1 = tolower($1)
+      if (t1 != "seta" && t1 != "set") next
+      if (tolower($2) != want) next
+      if (NF < 3) { val = ""; found = 1; next }
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", line)
+      if (substr(line, 1, 1) == "\"") {
+        line = substr(line, 2)
+        q = index(line, "\"")
+        if (q > 0) line = substr(line, 1, q - 1)
+      } else {
+        sub(/[[:space:]]*(\/\/.*)?$/, "", line)
+      }
+      val = line
+      found = 1
+    }
+    END { if (found) print val }
+  ' "$f"
+}
+# Update or append `seta <key> "<val>"` (case-insensitive, deduplicating any
+# earlier/later copies so last-wins cannot be shadowed, preserving CRLF).
+cfg_set_cvar() {   # <file> <key> <val> [lf|crlf]
+  local f=$1 key=$2 val=$3 eol=${4:-} tmp cr=""
+  [ -f "$f" ] || return 0
+  [ ! -w "$f" ] && chmod u+w "$f" 2>/dev/null || true
+  if [ "$eol" = crlf ] || { [ -z "$eol" ] && LC_ALL=C grep -q $'\r' "$f" 2>/dev/null; }; then
+    cr=$'\r'
+  fi
+  tmp=$(mktemp "$f.sil.XXXXXX") || return 1
+  if LC_ALL=C awk -v key="$key" -v val="$val" -v cr="$cr" '
+    BEGIN { want = tolower(key) }
+    {
+      k2 = $2
+      sub(/\r$/, "", k2)
+      if ((tolower($1) == "seta" || tolower($1) == "set") && tolower(k2) == want) {
+        if (!seen) { printf "seta %s \"%s\"%s\n", key, val, cr; seen = 1 }
+        next
+      }
+      print
+    }
+    END {
+      if (!seen) printf "seta %s \"%s\"%s\n", key, val, cr
+    }
+  ' "$f" > "$tmp"; then
+    cmp -s "$tmp" "$f" && rm -f "$tmp" || mv -f "$tmp" "$f"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
 # A display mode held for an earlier launch (the game closed to start another
 # mode) restores the desktop's mode when it ends, which can land after this
 # launch switched to 1x and undo it: end it first and let it restore.
@@ -1104,8 +1172,19 @@ bo2_seed_profile() {   # <players folder> <hardware|hardware_mp|hardware_zm>
 
 hold_1x() { # <game cfg>
   fullscreen_cfg "$1"
-  [ -f "$1" ] && grep -qE '^seta r_fullscreen "[12]"' "$1" || return 0
-  hold_1x_size "$(sed -n -E 's/^seta r_mode "([0-9]+)x([0-9]+)"/\1 \2/p' "$1")"
+  [ -f "$1" ] || return 0
+  case "$(cfg_get_cvar "$1" r_displayMode | tr '[:upper:]' '[:lower:]')" in
+    windowed*) return 0 ;;
+  esac
+  case "$(cfg_get_cvar "$1" r_fullscreen)" in
+    1|2) ;;
+    *) return 0 ;;
+  esac
+  local mode
+  mode=$(cfg_get_cvar "$1" r_mode)
+  if [[ $mode =~ ^([1-9][0-9]*)x([1-9][0-9]*)$ ]]; then
+    hold_1x_size "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+  fi
 }
 
 # Determine early whether mtld3d (Direct3D 9 -> Metal) will render this title,
@@ -1200,8 +1279,15 @@ hold_1x_size() { # "<width> <height>"
   held_1x=1
   for i in $(seq 50); do   # wait (up to 5 s) for the switch
     if [ "$(stat -f %z "$log" 2>/dev/null || echo 0)" != "$size" ]; then
-      case "$(tail -n 1 "$log")" in
-        "displaymode: no 1x "*|"displaymode: could not switch mode") display_1x_unavailable=1 ;;
+      local last_line
+      last_line=$(tail -n 1 "$log")
+      case "$last_line" in
+        "displaymode: no 1x "*|"displaymode: could not switch mode"*)
+          display_1x_unavailable=1 ;;
+        "displaymode: already "*|"displaymode: "[0-9]*"x"[0-9]*" at 1x,"*)
+          if [[ $res =~ ^([1-9][0-9]*)[[:space:]]+([1-9][0-9]*)$ ]]; then
+            held_1x_res="${BASH_REMATCH[1]}x${BASH_REMATCH[2]}"
+          fi ;;
       esac
       break
     fi
@@ -1334,12 +1420,14 @@ case "$t:$mode" in
     # the same size, so minimizing cannot leave it off screen.
     waw_pcfg="$plutonium/storage/t4/players/profiles/\$\$\$"
     waw_cfg="$waw_pcfg/config.cfg"; [ "$mode" = mp ] && waw_cfg="$waw_pcfg/config_mp.cfg"
-    if [ -n "${dw:-}" ] && [ -n "${dh:-}" ] && ! grep -q '^seta r_fullscreen "0"' "$waw_cfg" 2>/dev/null; then
+    if [ -n "${dw:-}" ] && [ -n "${dh:-}" ] && [ "$(cfg_get_cvar "$waw_cfg" r_fullscreen)" != 0 ]; then
       waw_res="$dw $dh"
       if ! on WAW_SCREEN; then
         # WAW_SCREEN=0: keep the size the player picked, as hold_1x used to.
-        waw_saved=$(sed -n -E 's/^seta r_mode "([0-9]+)x([0-9]+)"/\1 \2/p' "$waw_cfg" 2>/dev/null | tail -1)
-        [ -n "$waw_saved" ] && waw_res=$waw_saved
+        waw_saved=$(cfg_get_cvar "$waw_cfg" r_mode)
+        if [[ $waw_saved =~ ^([1-9][0-9]*)x([1-9][0-9]*)$ ]]; then
+          waw_res="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+        fi
       fi
       fullscreen_cfg "$waw_cfg"
       hold_1x_size "$waw_res"
@@ -1994,7 +2082,10 @@ set_env DXVK_LOG_LEVEL "${DXVK_LOG_LEVEL:-none}"
 if [ "$t" != t5 ] && grep -q '^"DXVK_T5MP_WARM"=' "$WINEPREFIX/user.reg" 2>/dev/null; then
   clear_env DXVK_T5MP_WARM
 fi
-if [ "$mtld3d_active" = 1 ]; then
+mtld3d_cfg=
+mtld3d_unpaced_note=
+mtld3d_init_config() {
+  local mtld3d_logs mtld3d_fps mtld3d_lat mtld3d_scale
   mtld3d_logs="$home/logs/mtld3d"
   mkdir -p "$mtld3d_logs" 2>/dev/null || true
   mtld3d_fps=$maxfps
@@ -2032,6 +2123,145 @@ if [ "$mtld3d_active" = 1 ]; then
   [ -n "${MTLD3D_EXTRA:-}" ] && mtld3d_cfg+=";$MTLD3D_EXTRA"
   set_env MTLD3D_CONFIG "$mtld3d_cfg"
   set_env RUST_LOG "${RUST_LOG:-mtld3d=warn}"
+}
+# Determine whether an mtld3d launch can stay unhidden behind other apps on
+# Cmd+Tab (SIL_HIDE_ON_DEACTIVATE only hides fullscreen windows covering the
+# active screen). Prints a short reason when unpaced is required, or nothing
+# for standard fullscreen covering the active screen.
+mtld3d_unhidden_reason() {   # [cfg ...]
+  if [ "${HIDE_ON_CMDTAB:-1}" = 0 ]; then
+    printf '%s\n' "HIDE_ON_CMDTAB=0"
+    return 0
+  fi
+  if [ "${display_1x_unavailable:-0}" = 1 ]; then
+    printf '%s\n' "display_1x_unavailable"
+    return 0
+  fi
+  local active_screen sw="" sh="" cfg r_fs r_dm r_nb r_mode gw gh found_cfg=0
+  active_screen=${held_1x_res:-${dw:+${dw}x${dh:-}}}
+  if [[ $active_screen =~ ^([1-9][0-9]*)x([1-9][0-9]*)$ ]]; then
+    sw=${BASH_REMATCH[1]}
+    sh=${BASH_REMATCH[2]}
+  fi
+  for cfg in "$@"; do
+    [ -f "$cfg" ] || continue
+    found_cfg=1
+    r_fs=$(cfg_get_cvar "$cfg" r_fullscreen)
+    r_dm=$(cfg_get_cvar "$cfg" r_displayMode | tr '[:upper:]' '[:lower:]')
+    r_nb=$(cfg_get_cvar "$cfg" r_noborder)
+    case "$r_dm" in
+      windowed*)
+        printf '%s\n' "r_displayMode=$r_dm"
+        return 0 ;;
+    esac
+    case "$r_fs" in
+      0|2)
+        printf '%s\n' "r_fullscreen=$r_fs"
+        return 0 ;;
+    esac
+    # Only treat r_noborder "1" as borderless when fullscreen is not explicitly active
+    # (avoids false positives from a stale r_noborder leftover in fullscreen configs).
+    if [ "$r_nb" = 1 ] && [ "$r_fs" != 1 ] && [ "$r_dm" != fullscreen ]; then
+      printf '%s\n' "r_noborder=1"
+      return 0
+    fi
+    r_mode=$(cfg_get_cvar "$cfg" r_mode)
+    gw= gh=
+    if [[ $r_mode =~ ^([1-9][0-9]*)x([1-9][0-9]*)$ ]]; then
+      gw=${BASH_REMATCH[1]}
+      gh=${BASH_REMATCH[2]}
+    elif [ "$t" = steam ] && [ "${s_kind:-}" = q3 ]; then
+      if [ "$r_mode" = -1 ]; then
+        gw=$(cfg_get_cvar "$cfg" r_customwidth)
+        gh=$(cfg_get_cvar "$cfg" r_customheight)
+      else
+        case "$r_mode" in
+          0) gw=320  gh=240 ;;
+          1) gw=400  gh=300 ;;
+          2) gw=512  gh=384 ;;
+          3) gw=640  gh=480 ;;
+          4) gw=800  gh=600 ;;
+          5) gw=960  gh=720 ;;
+          6) gw=1024 gh=768 ;;
+          7) gw=1152 gh=864 ;;
+          8) gw=1280 gh=1024 ;;
+          9) gw=1600 gh=1200 ;;
+        esac
+      fi
+    fi
+    if [ -n "$sw" ] && [ -n "$sh" ] &&
+       [[ $gw =~ ^[1-9][0-9]*$ ]] && [[ $gh =~ ^[1-9][0-9]*$ ]] &&
+       { [ "$gw" -lt "$sw" ] || [ "$gh" -lt "$sh" ]; }; then
+      printf '%s\n' "r_mode=${gw}x${gh}<${sw}x${sh}"
+      return 0
+    fi
+    # Under STEAM_SCREEN=0, neither steam_args nor steam_config enforces
+    # fullscreen or desktop resolution: unless this cfg explicitly establishes
+    # fullscreen with a parsed resolution covering the screen, treat it as
+    # potentially unhidden (e.g. fresh cfg opening at default 640x480/800x600).
+    if [ "$t" = steam ] && [ "${STEAM_SCREEN:-1}" = 0 ]; then
+      if { [ "$r_fs" != 1 ] && [ "$r_dm" != fullscreen ]; } ||
+         ! [[ $gw =~ ^[1-9][0-9]*$ ]] || ! [[ $gh =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s\n' "STEAM_SCREEN=0"
+        return 0
+      fi
+    fi
+  done
+  if [ "$found_cfg" = 0 ] && [ "$t" = steam ] && [ "${STEAM_SCREEN:-1}" = 0 ]; then
+    printf '%s\n' "STEAM_SCREEN=0"
+    return 0
+  fi
+  return 0
+}
+# When an mtld3d window can stay unhidden on Cmd+Tab, macOS can stop delivering
+# CoreAnimation presented callbacks while the window still reads visible,
+# causing paced presents (present.maxFps > 0 or D3D9 VSync) to stall Present()
+# for ~1 s per frame. Switch to unpaced presents, force VSync off, and apply
+# engine-safe com_maxfps (respecting BO1/WaW's 120 FPS engine cap and COD1Plus's
+# own QPC frame limiter). Must run before reg_flush.
+mtld3d_apply_unpaced() {   # [cfg ...]
+  [ "${mtld3d_active:-0}" = 1 ] || return 0
+  local reason vsync_cvar cap_action cap_val cap_desc cfg
+  reason=$(mtld3d_unhidden_reason "$@")
+  [ -n "$reason" ] || return 0
+  if printf '%s' "${mtld3d_cfg:-}" | grep -qE 'present\.maxFps[[:space:]]*=[[:space:]]*[^;]*'; then
+    mtld3d_cfg=$(printf '%s' "$mtld3d_cfg" | sed -E 's/present\.maxFps[[:space:]]*=[[:space:]]*[^;]*/present.maxFps=0/g')
+  else
+    mtld3d_cfg="${mtld3d_cfg:+$mtld3d_cfg;}present.maxFps=0"
+  fi
+  set_env MTLD3D_CONFIG "$mtld3d_cfg"
+  vsync_cvar=r_vsync
+  [ "$t" = steam ] && [ "${s_kind:-}" = q3 ] && vsync_cvar=r_swapInterval
+  cap_action=keep
+  cap_val=
+  if [ "${m_mod:-none}" = cod1plus ]; then
+    cap_action=keep
+  elif [ "$t" = t5 ] || [ "$t" = t4 ] || { [ "$t" = steam ] && { [ "${s_id:-}" = bo1 ] || [ "${s_id:-}" = waw ]; }; }; then
+    cap_action=set
+    if [[ ${maxfps:-0} =~ ^[1-9][0-9]*$ ]] && [ "$maxfps" -le 120 ]; then
+      cap_val=$maxfps
+    else
+      cap_val=0
+    fi
+  elif [[ ${maxfps:-0} =~ ^[1-9][0-9]*$ ]]; then
+    cap_action=set
+    cap_val=$maxfps
+  fi
+  for cfg in "$@"; do
+    [ -f "$cfg" ] || continue
+    cfg_set_cvar "$cfg" "$vsync_cvar" 0
+    [ "$cap_action" = set ] && cfg_set_cvar "$cfg" com_maxfps "$cap_val"
+  done
+  if [ "$t" = steam ]; then
+    steam_argv_set "$vsync_cvar" 0
+    [ "$cap_action" = set ] && steam_argv_set com_maxfps "$cap_val"
+  fi
+  if [ "$cap_action" = set ]; then cap_desc=$cap_val; else cap_desc=kept; fi
+  mtld3d_unpaced_note="Siliconium: mtld3d unpaced ($reason; ${vsync_cvar}=0, com_maxfps=$cap_desc)"
+  printf '%s\n' "$mtld3d_unpaced_note" >&2
+}
+if [ "$mtld3d_active" = 1 ]; then
+  mtld3d_init_config
 else
   grep -q '^"MTLD3D_CONFIG"=' "$WINEPREFIX/user.reg" 2>/dev/null && clear_env MTLD3D_CONFIG
   grep -q '^"RUST_LOG"=' "$WINEPREFIX/user.reg" 2>/dev/null && clear_env RUST_LOG
@@ -2449,6 +2679,7 @@ if [ "$t" = steam ]; then
       wmgl_engine=
       if on D3D9_MTLD3D && steam_gldirect && [ -f "$kit/payload/mtld3d/x86_64-unix/mtld3d.so" ]; then
         mtld3d_active=1
+        mtld3d_init_config
       fi
     fi
   fi
@@ -2837,8 +3068,6 @@ if [ "$t" = steam ]; then
           gld_ready=1
         else
           printf '%s\n' "Warning: native d3dx9_43.dll / d3dcompiler_43.dll unavailable (offline); falling back to Apple OpenGL so $s_name does not render black." >> "$log"
-          mtld3d_active=0
-          mtld3d_engine=
         fi
       fi
       if [ "$gld_ready" = 1 ]; then
@@ -2847,7 +3076,7 @@ if [ "$t" = steam ]; then
           if ! cmp -s "$kit/payload/steam/cod1-gl/$f" "$dir/$f"; then
             if ! cp -f "$kit/payload/steam/cod1-gl/$f" "$dir/$f" 2>/dev/null; then
               printf '%s\n' "Warning: could not write $f to $dir; falling back to Apple OpenGL." >> "$log"
-              gld_ready=0; mtld3d_active=0; mtld3d_engine=; break
+              gld_ready=0; break
             fi
           fi
         done
@@ -2864,6 +3093,12 @@ if [ "$t" = steam ]; then
         export GLD_CINEMATIC_FIX="${GLD_CINEMATIC_FIX:-1}"
         export GLD_SOFTWARE_GAMMA="${GLD_SOFTWARE_GAMMA:-1}"
       else
+        if [ "$mtld3d_active" = 1 ]; then
+          mtld3d_active=0
+          mtld3d_engine=
+          clear_env MTLD3D_CONFIG
+          clear_env RUST_LOG
+        fi
         export SIL_REAPPLY_GAMMA=1
         set_env __CX_UNIX_SIL_REAPPLY_GAMMA 1
         for f in opengl32.dll gldirect.ini; do
@@ -2928,6 +3163,12 @@ if [ "$t" = steam ]; then
   # shellcheck disable=SC2206
   [ -n "${GAME_ARGS:-}" ] && s_argv+=($GAME_ARGS)
   if [ -z "${s_client:-}" ] || [ "${s_client:-}" = own ]; then steam_mod_args "$dir"; fi
+  if [ "$mtld3d_active" = 1 ]; then
+    steam_cfg_root=$dir
+    [ "${s_client:-}" = cod4x ] && steam_cfg_root=$c4_home
+    steam_active_cfgs "$steam_cfg_root"
+    mtld3d_apply_unpaced ${steam_cfgs[@]+"${steam_cfgs[@]}"}
+  fi
   # CB Launcher builds IW7-Mod's arguments from its own game settings.
   # Horizon MW without Steam and H2-Mod offline Campaign.
   [ "${s_client:-}" = horizonmw ] && s_argv+=(-multiplayer -nosteam)
@@ -2987,6 +3228,7 @@ if [ "$t" = steam ]; then
       grep -q '^"AutoLoginUser"="[^"]' "$WINEPREFIX/user.reg" 2>/dev/null && use_steam=1
   fi
   printf '%s\n' "--- $(date) $s_name: ${s_argv[*]:-}" >> "$log"
+  [ -n "${mtld3d_unpaced_note:-}" ] && printf '%s\n' "$mtld3d_unpaced_note" >> "$log"
   [ "$wmgl_active" = 1 ] && printf '%s\n' "Siliconium: WineMetalGL 4.6.0 active (direct OpenGL -> Metal${wmgl_gamma_file:+, GPU gamma LUT})" >> "$log"
   [ -n "${c1p_ver:-}" ] && printf '%s\n' "Siliconium: COD1Plus $c1p_ver active (APFS clone: $dir)" >> "$log"
   if [ "${m_mod:-}" = t7patch ]; then
@@ -4298,8 +4540,11 @@ if [ "$t" = iw5 ]; then
   # multiplayer had none, and the other mode passed "1920x1080" as one
   # argument, which displaymode refused (it takes width and height), so it
   # never held either (found by a code audit, 2026-11-23).
-  if on DISPLAY_MODE && grep -q '^seta r_displayMode "fullscreen"' "$gamecfg"; then
-    hold_1x_size "$(sed -n -E 's/^seta r_mode "([0-9]+)x([0-9]+)"/\1 \2/p' "$gamecfg" | tail -1)"
+  if on DISPLAY_MODE && [ "$(cfg_get_cvar "$gamecfg" r_displayMode | tr '[:upper:]' '[:lower:]')" = fullscreen ]; then
+    iw5_mode=$(cfg_get_cvar "$gamecfg" r_mode)
+    if [[ $iw5_mode =~ ^([1-9][0-9]*)x([1-9][0-9]*)$ ]]; then
+      hold_1x_size "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+    fi
   fi
 else
   hold_1x "$gamecfg"
@@ -4310,19 +4555,31 @@ if [ "$t" = iw4 ] && [ "$display_1x_unavailable" = 1 ]; then
   set_or_add "$gamecfg" r_fullscreen 0
   set_or_add "$gamecfg" r_noborder 1
 fi
-if [ "$t" = iw4 ] && [ "$mtld3d_active" = 1 ] && [ -f "$gamecfg" ] &&
-   grep -Eq '^seta r_fullscreen "0"|^seta r_displayMode "windowed' "$gamecfg"; then
-  # Windowed / borderless IW4X stays unhidden behind other apps on Cmd-Tab
-  # (SIL_HIDE_ON_DEACTIVATE only hides fullscreen windows). While covered,
-  # macOS can stop delivering CoreAnimation presented callbacks while the
-  # window still reads visible, causing mtld3d's paced present
-  # (present.maxFps > 0 + maxFrameLatency=1) to stall Present() for 1 s per
-  # frame (up to 16 frames) on tab/window switches. Use unpaced presents and
-  # cap FPS in-engine via com_maxfps instead.
-  mtld3d_cfg=$(printf '%s' "$mtld3d_cfg" | sed -E 's/present\.maxFps=[0-9]+/present.maxFps=0/')
-  set_env MTLD3D_CONFIG "$mtld3d_cfg"
-  if [[ ${maxfps:-0} =~ ^[1-9][0-9]*$ ]]; then
-    set_or_add "$gamecfg" com_maxfps "$maxfps"
+if [ "$mtld3d_active" = 1 ]; then
+  if [ "$t" = t4 ]; then
+    if [ "$mode" = mp ]; then t4_names=(config_mp.cfg)
+    elif [ "$mode" = online ]; then t4_names=(config.cfg config_mp.cfg)
+    else t4_names=(config.cfg); fi
+    t4_cfgs=()
+    for t4_name in "${t4_names[@]}"; do
+      for f in "$offline/$t4_name" "$players/$t4_name" "$players"/profiles/*/"$t4_name"; do
+        [ -f "$f" ] || continue
+        t4_dup=0
+        for seen in ${t4_cfgs[@]+"${t4_cfgs[@]}"}; do
+          [ "$seen" = "$f" ] && { t4_dup=1; break; }
+        done
+        [ "$t4_dup" = 0 ] && t4_cfgs+=("$f")
+      done
+    done
+    mtld3d_apply_unpaced ${t4_cfgs[@]+"${t4_cfgs[@]}"}
+  elif [ "$t" = t5 ]; then
+    if [ "$mode" = online ]; then
+      mtld3d_apply_unpaced "$players/config.cfg" "$players/config_mp.cfg"
+    else
+      mtld3d_apply_unpaced "$gamecfg"
+    fi
+  elif [ "$t" = iw5 ] || [ "$t" = iw4 ]; then
+    mtld3d_apply_unpaced "$gamecfg"
   fi
 fi
 
@@ -4398,6 +4655,7 @@ if [ "$t" = iw4 ]; then
   # Only fall back to launching iw4x.exe directly when offline; when online,
   # retry once after clearing a potentially stale cache/iw4x.db before failing.
   : > "$log"
+  [ -n "${mtld3d_unpaced_note:-}" ] && printf '%s\n' "$mtld3d_unpaced_note" >> "$log"
   iw4_first=0
   if [ ! -f iw4x.exe ] || { [ ! -d iw4x ] && [ ! -d main/iw4x ]; }; then
     iw4_first=1
@@ -4460,6 +4718,7 @@ case "$t:$mode" in
 esac
 # (Plutonium's launcher starts the bootstrapper, which runs the game)
 : > "$log"
+[ -n "${mtld3d_unpaced_note:-}" ] && printf '%s\n' "$mtld3d_unpaced_note" >> "$log"
 printf '==> %s\n' "Starting Plutonium…"
 focus_helper plutonium-bootstrapper-win32.exe
 if [ "${4:-}" != --lan ] && [ "$mode" != declassified ]; then

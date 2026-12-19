@@ -97,22 +97,26 @@ end
 
 local function execCmd(cmd)
 	if not Engine then
-		return
+		return false
 	end
 	if Engine.ExecNow then
 		local ok = pcall(Engine.ExecNow, cmd)
 		if ok then
-			return
+			return true
 		end
 	end
 	if Engine.Exec then
-		pcall(Engine.Exec, cmd)
+		local ok = pcall(Engine.Exec, cmd)
+		if ok then
+			return true
+		end
 	end
+	return false
 end
 
 local function setDvarValue(name, value, archive)
 	local verb = archive and "seta " or "set "
-	execCmd(verb .. name .. " " .. tostring(value))
+	return execCmd(verb .. name .. " " .. tostring(value))
 end
 
 local function getDvarIntSafe(name, fallback)
@@ -1393,9 +1397,55 @@ local function hookTypeByName(typeName)
 end
 
 local registerTypeWrapped = false
+local frontendStabilityApplied = false
+
+local FRONTEND_STABILITY_DVARS = {
+	{ "LTNRTMMPKQ", 0 },  -- stream_http
+	{ "stream_http", 0 },
+	{ "OPPPMPTPL", 0 },   -- stream_httpDownloadEnabled
+	{ "stream_httpDownloadEnabled", 0 },
+	{ "PRQSKSQT", 0 },    -- stream_dlog_analytics_enabled
+	{ "stream_dlog_analytics_enabled", 0 },
+	{ "NKLQKPPOMR", 0 },  -- dlog_enabled
+	{ "dlog_enabled", 0 },
+	{ "NQLOTSRTQR", -1 }, -- dlog_env (-1 = disabled)
+	{ "dlog_env", -1 },
+	{ "OLMOMNKNNN", 0 },  -- telemetry_active
+	{ "telemetry_active", 0 },
+	{ "NPNRORTPOS", 0 },  -- telemetry_directActive
+	{ "telemetry_directActive", 0 },
+}
+
+local function applyFrontendStabilityGuards()
+	if frontendStabilityApplied then
+		return
+	end
+	if not Engine or (not Engine.ExecNow and not Engine.Exec) then
+		return
+	end
+
+	-- Disable on-demand HTTP texture streaming and DLog/telemetry at frontend
+	-- boot (non-archived so user config.cfg on disk stays untouched). Latch
+	-- only after all commands succeed so early require-time failures retry at
+	-- LUI.UIRoot.init.
+	local allOk = true
+	for i = 1, #FRONTEND_STABILITY_DVARS do
+		local entry = FRONTEND_STABILITY_DVARS[i]
+		if not setDvarValue(entry[1], entry[2], false) then
+			allOk = false
+		end
+	end
+	if allOk then
+		frontendStabilityApplied = true
+	end
+end
 
 local function installBotManagerInGame()
-	if not Engine or not MenuBuilder or not Dvar then
+	if not Engine then
+		return
+	end
+	pcall(applyFrontendStabilityGuards)
+	if not MenuBuilder or not Dvar then
 		return
 	end
 	if Engine.InFrontend and Engine.InFrontend() then

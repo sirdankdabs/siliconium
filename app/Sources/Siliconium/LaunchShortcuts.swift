@@ -526,6 +526,8 @@ enum LaunchCommandParser {
         case "s2", "ww2": return "wwii"
         case "t8": return "bo4"
         case "h2", "mw2cr": return "mw2r"
+        case "t9", "bocw", "bo5": return "coldwar"
+        case "t10", "cod24", "sp24": return "bo6"
         case "mw2019": return "mw19"
         case "cod26", "sp26", "mw2026": return "mw4"
         case "cod25", "kronos": return "bo7"
@@ -1163,6 +1165,10 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        AppState.shared.clearDiscordPresenceOnTerminate()
+    }
+
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let state = AppState.shared
         let menu = NSMenu(title: "Quick Play")
@@ -1237,9 +1243,12 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
 
         // Offline ("Your Own Game Files") ready games
         let ownReady = OwnGameTitle.catalog.filter {
-            state.engineInstalled && state.ownFolder(for: $0) != nil
+            (["coldwar", "bo6", "mw4"].contains($0.id) || state.engineInstalled) && state.ownFolder(for: $0) != nil
                 && ($0.id != "mw19" || state.iw8RuntimeReady(warzone: false))
-                && ($0.id != "mw4" || (state.bo7Status.gptk4Installed && state.bo7Status.crossArchInstalled))
+                && ($0.id != "coldwar" || state.snapshot.coldWarCrossArchKit)
+                && ($0.id != "bo6" || state.snapshot.coldWarCrossArchKit)
+                && ($0.id != "mw4" || (ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+                    && state.bo7Status.gptk4Installed && state.bo7Status.crossArchInstalled))
                 && SteamTitle.modeRestriction($0.id, $0.mode.id, fix: state.ownMod($0)?.id) == nil
         }
         if !ownReady.isEmpty {

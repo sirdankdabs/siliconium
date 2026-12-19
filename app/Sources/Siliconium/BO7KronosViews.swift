@@ -809,32 +809,39 @@ struct BO7GPTK4Card: View {
     @EnvironmentObject var state: AppState
     var compact: Bool = false
     var gameLabel: String = "Black Ops 7"
+    var requiresCrossArch: Bool = false
 
     @AppStorage("bo7GPTK4TrashDMG") private var trashAfterImport: Bool = true
     @State private var isDropTargeted: Bool = false
     @State private var confirmRemoval = false
 
+    private var isBO7: Bool { gameLabel == "Black Ops 7" }
+    private var isMW4: Bool { gameLabel == "Call of Duty: Modern Warfare 4" }
+    private var isBO6: Bool { gameLabel == "Call of Duty: Black Ops 6" }
+    private var isCrossArchOwn: Bool { requiresCrossArch || isMW4 || isBO6 }
+    private var isIW8: Bool { !isBO7 && !isCrossArchOwn }
     private var installed: Bool {
-        if isBO7 || isMW4 { return state.bo7Status.gptk4Installed }
+        if isBO6 { return state.bo7Status.gptk4Installed || state.snapshot.coldWarCrossArchKit }
+        if isBO7 || isCrossArchOwn { return state.bo7Status.gptk4Installed }
         return state.snapshot.iw8NativeKit || state.snapshot.iw8CrossArchKit
     }
     private var versionText: String {
         state.bo7Status.gptk4Version.isEmpty ? "D3DMetal 4" : state.bo7Status.gptk4Version
     }
-    private var isBO7: Bool { gameLabel == "Black Ops 7" }
-    private var isMW4: Bool { gameLabel == "Call of Duty: Modern Warfare 4" }
-    private var isIW8: Bool { !isBO7 && !isMW4 }
-    private var missingCrossArchForMW4: Bool { isMW4 && installed && !state.bo7Status.crossArchInstalled }
+    private var hasRequiredCrossArch: Bool {
+        isBO6 ? state.snapshot.coldWarCrossArchKit : state.bo7Status.crossArchInstalled
+    }
+    private var missingCrossArchForOwn: Bool { isCrossArchOwn && installed && !hasRequiredCrossArch }
     private var installedDescription: String {
-        if missingCrossArchForMW4 {
-            return "Modern Warfare 4 needs CrossArchitecture. Import the full GPTK 4 disk image on macOS 27 or later."
+        if missingCrossArchForOwn {
+            return "\(gameLabel) needs CrossArchitecture. Import the full GPTK 4 disk image on macOS 27 or later."
         }
         if isIW8 {
             return state.snapshot.iw8NativeKit
                 ? "Supports Metal 4 on macOS 27 or later and Metal 3 on earlier versions."
                 : "Only experimental CrossArch is available. Import the full GPTK 4 disk image to use Rosetta 2."
         }
-        return state.bo7Status.crossArchInstalled
+        return hasRequiredCrossArch
             ? "Wine 12 ARM64, CrossArchitecture and Metal 4 are available for \(gameLabel)."
             : "Rosetta 2 is available. To enable CrossArchitecture and Metal 4, import the full GPTK 4 disk image on macOS 27 or later."
     }
@@ -882,20 +889,20 @@ struct BO7GPTK4Card: View {
                 .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
             } else if installed {
                 HStack(spacing: 10) {
-                    Image(systemName: missingCrossArchForMW4 ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
+                    Image(systemName: missingCrossArchForOwn ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
                         .font(.system(size: compact ? 18 : 22))
-                        .foregroundStyle(missingCrossArchForMW4 ? .orange : .green)
+                        .foregroundStyle(missingCrossArchForOwn ? .orange : .green)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text(missingCrossArchForMW4 ? "CrossArchitecture missing" : "GPTK 4 is ready")
+                            Text(missingCrossArchForOwn ? "CrossArchitecture missing" : "GPTK 4 is ready")
                                 .font(.system(size: 12.5, weight: .semibold))
                             Text(versionText)
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .lineLimit(1)
                                 .help(versionText)
-                                .foregroundStyle(missingCrossArchForMW4 ? .orange : .green)
+                                .foregroundStyle(missingCrossArchForOwn ? .orange : .green)
                                 .padding(.horizontal, 6).padding(.vertical, 1.5)
-                                .background((missingCrossArchForMW4 ? Color.orange : Color.green).opacity(0.16), in: Capsule())
+                                .background((missingCrossArchForOwn ? Color.orange : Color.green).opacity(0.16), in: Capsule())
                         }
                         Text(installedDescription)
                             .font(.system(size: 11))
@@ -907,12 +914,12 @@ struct BO7GPTK4Card: View {
                 .padding(10)
                 .background(
                     RoundedRectangle(cornerRadius: 9)
-                        .fill(isDropTargeted ? Color.accentColor.opacity(0.18) : (missingCrossArchForMW4 ? Color.orange : Color.green).opacity(0.10))
+                        .fill(isDropTargeted ? Color.accentColor.opacity(0.18) : (missingCrossArchForOwn ? Color.orange : Color.green).opacity(0.10))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 9)
                         .strokeBorder(
-                            isDropTargeted ? Color.accentColor : (missingCrossArchForMW4 ? Color.orange : Color.green).opacity(0.32),
+                            isDropTargeted ? Color.accentColor : (missingCrossArchForOwn ? Color.orange : Color.green).opacity(0.32),
                             style: StrokeStyle(lineWidth: isDropTargeted ? 1.8 : 1, dash: isDropTargeted ? [5, 3] : [])
                         )
                 )
@@ -958,9 +965,9 @@ struct BO7GPTK4Card: View {
                             .foregroundStyle(isDropTargeted ? Color.accentColor : .orange)
                         Text(isDropTargeted ? "Drop to import GPTK 4" : "Drop the GPTK 4 disk image here")
                             .font(.system(size: 12, weight: .semibold))
-                        Text(isMW4 ? "Modern Warfare 4 needs the full .dmg with CrossArchitecture and macOS 27 or later."
-                                   : (isIW8 ? "Use the full disk image to include the Wine modules and D3DMetal 4."
-                                            : "For CrossArchitecture, use the full .dmg. You can also import the evaluation environment or D3DMetal.framework."))
+                        Text(isCrossArchOwn ? "\(gameLabel) needs the full .dmg with CrossArchitecture and macOS 27 or later."
+                                            : (isIW8 ? "Use the full disk image to include the Wine modules and D3DMetal 4."
+                                                     : "For CrossArchitecture, use the full .dmg. You can also import the evaluation environment or D3DMetal.framework."))
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -1045,13 +1052,22 @@ struct BO7GPTK4Card: View {
 struct BO7GPTK4SetupSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
-    var isMW4 = false
+    var ownTitle: OwnGameTitle? = nil
 
     private var gameTitle: SteamTitle {
-        if isMW4, let mw4 = OwnGameTitle.catalog.first(where: { $0.id == "mw4" }) {
-            return SteamTitle(id: mw4.id, title: mw4.title, year: mw4.year, badge: mw4.badge, colors: mw4.colors, mods: [])
+        if let ownTitle {
+            return SteamTitle(id: ownTitle.id, title: ownTitle.title, year: ownTitle.year,
+                              badge: ownTitle.badge, colors: ownTitle.colors, mods: [])
         }
         return SteamTitle.catalog.first { $0.isBO7Kronos } ?? SteamTitle.catalog.last!
+    }
+
+    private var subtitle: String {
+        if let ownTitle {
+            let short = ownTitle.title.replacingOccurrences(of: "Call of Duty: ", with: "")
+            return "\(short) · D3DMetal 4 and CrossArchitecture"
+        }
+        return "Black Ops 7 · D3DMetal 4"
     }
 
     var body: some View {
@@ -1062,14 +1078,14 @@ struct BO7GPTK4SetupSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Apple Game Porting Toolkit 4")
                         .font(.system(size: 15.5, weight: .bold))
-                    Text(isMW4 ? "Modern Warfare 4 · D3DMetal 4 and CrossArchitecture" : "Black Ops 7 · D3DMetal 4")
+                    Text(subtitle)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
             }
 
-            let card = BO7GPTK4Card(gameLabel: isMW4 ? gameTitle.title : "Black Ops 7")
+            let card = BO7GPTK4Card(gameLabel: ownTitle?.title ?? "Black Ops 7", requiresCrossArch: ownTitle != nil)
             if state.bo7GPTK4Error != nil {
                 // Import errors can include multiple lines of tool output.
                 ScrollView { card }
@@ -1083,7 +1099,7 @@ struct BO7GPTK4SetupSheet: View {
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                if !isMW4 && state.bo7Status.installed && state.bo7Status.gptk4Installed {
+                if ownTitle == nil && state.bo7Status.installed && state.bo7Status.gptk4Installed {
                     Button {
                         dismiss()
                         state.playBO7Kronos()

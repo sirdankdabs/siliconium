@@ -18,7 +18,8 @@ MONITOR = (Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else
 if not os.access(MONITOR, os.X_OK):
     raise SystemExit(f'Cannot run {MONITOR}. Build with ./build-app.sh or pass a monitor executable.')
 CATALOG = (ROOT / 'app/Sources/Siliconium/GameCatalog.swift').read_text()
-IMAGES = ' '.join(re.findall(r'exe: "([a-zA-Z0-9_.-]+)"', CATALOG))
+IMAGES = ' '.join(exe.rsplit('/', 1)[-1].rsplit('\\', 1)[-1]
+                  for exe in re.findall(r'exe: "([^"]+)"', CATALOG))
 FAULT = ('wine: Unhandled page fault on write access to 0000000000000000 '
          'at address 00000001400029DB (thread 018c), starting debugger...\n')
 ATTACH = 'WineDbg attached to pid 0188\n'
@@ -141,6 +142,9 @@ def test_catalog(root):
         'bo7-kronos/20261213T132446-native-123': 'cod25-cod.exe',
         'iw8-linuxhost/20261213T132446-123': 'ModernWarfare.exe',
         'iw8-gptk4/20261213T132446-123': 'ModernWarfare.exe',
+        'bo6/20261218T161843-crossarch-123': 'sp24-cod.exe',
+        'coldwar/latest': 'BlackOpsColdWar.exe',
+        'mw4/20261218T161843-crossarch-123': 'sp26-cod.exe',
     })
     logs = root / 'catalog'
     p = start(logs)
@@ -198,6 +202,34 @@ def test_parent(root):
     print('Siliconium parent crash and clean monitor shutdown passed', flush=True)
 
 
+def test_crossarch_aborts(root):
+    logs = root / 'crossarch'
+    (logs / 'bo6').mkdir(parents=True)
+    (logs / 'mw4').mkdir(parents=True)
+    p = start(logs)
+    try:
+        bo6 = logs / 'bo6/20261218T161843-crossarch-999.log'
+        bo6.write_text(
+            '--- launch\n'
+            'err:seh:raise_exception harmless\n'
+            'Assertion failed: (emulated forward to an arm pc in /Users/PRIVATE/build) '
+            '(ThreadContextRegisterState.cpp:395 move_to_instruction_boundary)\n'
+        )
+        check(logs, 1, 'CrossArchitecture assertion (ThreadContextRegisterState.cpp:395 move_to_instruction_boundary)')
+        mw4 = logs / 'mw4/20261218T161844-crossarch-998.log'
+        mw4.write_text('MTLCompilerService crashed compiling /Users/PRIVATE/shader.air\n')
+        check(logs, 2, 'MTLCompilerService fatal error')
+        # Non-CrossArch log must ignore generic assertion text without writing a report.
+        (logs / 'own-wwii-sp.log').write_text('Assertion failed: (x) (foo.cpp:12)\n')
+        time.sleep(.2)
+        check(logs, 2)
+        assert p.poll() is None
+    finally:
+        p.terminate()
+        p.wait()
+    print('CrossArch and MTLCompilerService native abort parsing passed', flush=True)
+
+
 if __name__ == '__main__':
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if len(sys.argv) > 2 and sys.argv[2] == 'parent':
@@ -210,4 +242,5 @@ if __name__ == '__main__':
         test_streams(Path(tmp))
         test_catalog(Path(tmp))
         test_native(Path(tmp))
+        test_crossarch_aborts(Path(tmp))
         test_parent(Path(tmp))

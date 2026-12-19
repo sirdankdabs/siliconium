@@ -85,6 +85,16 @@ Select any image to open it at full size. This gallery includes screenshots and 
 
 [Industrial Docks in Caldera](assets/warzone-caldera-ship.jpg) · [IW8-Mod lobby](assets/iw8mod-wz164-lobby-metal4.jpg)
 
+## Black Ops 6
+
+<p align="center">
+  <a href="assets/bo6-title-metal4.jpg"><img src="assets/bo6-title-metal4.jpg" width="49%" alt="Campaign mission select"></a>
+  <a href="assets/bo6-gameplay-metal4.jpg"><img src="assets/bo6-gameplay-metal4.jpg" width="49%" alt="Most Wanted campaign"></a><br>
+  <sub>Campaign mission select · Most Wanted campaign</sub>
+</p>
+
+[Most Wanted exterior](assets/bo6-campaign-metal4.jpg)
+
 ## Black Ops 7
 
 <p align="center">

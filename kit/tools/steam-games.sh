@@ -190,22 +190,31 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
   s_argv=()
   case "$s_kind" in
     q3)
-      s_argv+=(+set r_fullscreen 1)
-      if [ "$s_api" = gl ]; then
+      if [ "${STEAM_SCREEN:-1}" != 0 ]; then
+        s_argv+=(+set r_fullscreen 1)
+        if [ "$s_api" = gl ]; then
+          case "${Q3_RES:-}" in
+            custom)
+              # Player manages r_mode / r_customwidth / r_customheight in config or console.
+              ;;
+            [0-9]*x[0-9]*)
+              local cw=${Q3_RES%x*} ch=${Q3_RES#*x}
+              s_argv+=(+set r_mode -1 +set r_customwidth "$cw" +set r_customheight "$ch")
+              ;;
+            *)
+              [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode -1 +set r_customwidth "$w" +set r_customheight "$h")
+              ;;
+          esac
+        else
+          [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode "${w}x$h")
+        fi
+      elif [ "$s_api" = gl ]; then
         case "${Q3_RES:-}" in
-          custom)
-            # Player manages r_mode / r_customwidth / r_customheight in config or console.
-            ;;
           [0-9]*x[0-9]*)
             local cw=${Q3_RES%x*} ch=${Q3_RES#*x}
             s_argv+=(+set r_mode -1 +set r_customwidth "$cw" +set r_customheight "$ch")
             ;;
-          *)
-            [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode -1 +set r_customwidth "$w" +set r_customheight "$h")
-            ;;
         esac
-      else
-        [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode "${w}x$h")
       fi
       # Call of Duty 2 (Direct3D 9) and Call of Duty / UO (GLDirect 5 -> D3D9):
       # under mtld3d, let present.maxFps pace at sub-ms precision instead of the
@@ -254,7 +263,8 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
         fi
       fi ;;
     iw)
-      s_argv+=(+set com_recommendedSet 1 +set r_fullscreen 1)
+      s_argv+=(+set com_recommendedSet 1)
+      [ "${STEAM_SCREEN:-1}" != 0 ] && s_argv+=(+set r_fullscreen 1)
       if [ "$s_id" = bo1 ]; then
         if [ "${BO1_SKIP_INTRO:-0}" = 1 ]; then s_argv+=(+set com_introPlayed 1 +set com_startupIntroPlayed 1)
         else s_argv+=(+set com_introPlayed 0 +set com_startupIntroPlayed 0); fi
@@ -263,7 +273,7 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
       else
         s_argv+=(+set com_introPlayed 0 +set com_startupIntroPlayed 0)
       fi
-      [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode "${w}x$h")
+      [ "${STEAM_SCREEN:-1}" != 0 ] && [ -n "$w" ] && [ -n "$h" ] && s_argv+=(+set r_mode "${w}x$h")
       # the frame-rate cap at the refresh rate (under mtld3d or DXVK D3D9, let
       # present.maxFps / d3d9.maxFrameRate pace at sub-ms precision instead of
       # fighting the engine's integer-ms com_maxfps — matches steam_config)
@@ -515,8 +525,8 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
         [ -f "$f" ] || continue
         local m="$marks/.config-cod2-$p-$(basename "$f")" cur cod2_pairs=()
         if [ ! -f "$m" ]; then
-          cod2_pairs+=(r_fullscreen=1 r_textureMode=trilinear r_aaSamples=4 r_anisotropy=16 r_aspectRatio=auto)
-          [ -n "$w" ] && [ -n "$h" ] && cod2_pairs+=("r_mode=${w}x$h")
+          cod2_pairs+=(r_textureMode=trilinear r_aaSamples=4 r_anisotropy=16 r_aspectRatio=auto)
+          [ "${STEAM_SCREEN:-1}" != 0 ] && [ -n "$w" ] && [ -n "$h" ] && cod2_pairs+=("r_mode=${w}x$h")
           : > "$m"
         fi
         # fullscreen every start, as the other Steam games (its profile loads
@@ -864,8 +874,8 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
     if [ "$s_kind" = q3 ]; then steam_q3_config "$f" "$w" "$h" "$hz" "$marks"; continue; fi
     local m="$marks/.config-$(basename "$f")" iw_pairs=()
     if [ ! -f "$m" ]; then
-      iw_pairs+=(com_recommendedSet=1 r_fullscreen=1)
-      [ -n "$w" ] && [ -n "$h" ] && iw_pairs+=("r_mode=${w}x$h")
+      iw_pairs+=(com_recommendedSet=1)
+      [ "${STEAM_SCREEN:-1}" != 0 ] && [ -n "$w" ] && [ -n "$h" ] && iw_pairs+=("r_mode=${w}x$h")
       : > "$m"
     fi
     if [ "$s_id" = bo1 ]; then
@@ -1006,8 +1016,8 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
   qm="$marks/.q3-quality-v1-$(basename "$f")"
   wm="$marks/.q3-wmgl-v1-$(basename "$f")"
   if [ ! -f "$m" ]; then
-    q3_pairs+=(com_recommendedSet=1 r_fullscreen=1 com_hunkmegs=256 r_picmip=0 r_picmip2=0 r_lodbias=0 r_texturebits=32 r_texturemode=GL_LINEAR_MIPMAP_LINEAR r_ext_texture_filter_anisotropic=1)
-    if [ -n "$w" ] && [ -n "$h" ]; then
+    q3_pairs+=(com_recommendedSet=1 com_hunkmegs=256 r_picmip=0 r_picmip2=0 r_lodbias=0 r_texturebits=32 r_texturemode=GL_LINEAR_MIPMAP_LINEAR r_ext_texture_filter_anisotropic=1)
+    if [ "${STEAM_SCREEN:-1}" != 0 ] && [ -n "$w" ] && [ -n "$h" ]; then
       q3_pairs+=(r_mode=-1 "r_customwidth=$w" "r_customheight=$h")
       if [ -z "${Q3_RES:-}" ] && { [ "$(basename "$f")" = config.cfg ] || [ "$(basename "$f")" = uoconfig.cfg ]; }; then
         fov=$(awk -v w="$w" -v h="$h" 'BEGIN { pi = atan2(0, -1); t = sin(40 * pi / 180) / cos(40 * pi / 180) * (w / h) * 0.75
@@ -1069,9 +1079,77 @@ steam_q3_config() {   # <cfg> <width> <height> <hz> <marker dir>
     fi
   fi
   # no vsync (frame cap paces cleanly) and raw mouse defaults
+  [ "${STEAM_SCREEN:-1}" != 0 ] && q3_pairs+=(r_fullscreen=1)
   if [ "${SKIP_INTRO:-1}" != 0 ]; then q3_pairs+=(com_introPlayed=1); else q3_pairs+=(com_introPlayed=0); fi
   q3_pairs+=(com_recommendedSet=1 r_swapInterval=0 m_filter=0 cl_mouseAccel=0)
   steam_cfg_batch "$f" "${q3_pairs[@]}"
+}
+
+# Active-mode config file(s) for the current Steam / Own / CoD4X launch,
+# matching steam_config (and iw3spmod's separate config in steam_mod_args).
+steam_active_cfgs() {   # <cfg_root> -> fills array steam_cfgs
+  local dir=$1 sub p fname
+  steam_cfgs=()
+  fname=config.cfg; [ "$s_part" = mp ] && fname=config_mp.cfg
+  case "$s_id" in
+    waw)
+      p=$(steam_waw_profile)
+      [ -n "$p" ] && [ -f "$p" ] && steam_cfgs=("$p") ;;
+    cod4)
+      sub=$(steam_subdir "$dir" players)
+      p=
+      [ -f "$sub/profiles/active.txt" ] && p=$(tr -d '\r\n' < "$sub/profiles/active.txt" 2>/dev/null || true)
+      if [ -n "$p" ]; then
+        [ -f "$sub/profiles/$p/$fname" ] && steam_cfgs+=("$sub/profiles/$p/$fname")
+        if [ "${m_mod:-none}" = iw3spmod ] && [ -f "$sub/profiles/$p/iw3sp_mod_config.cfg" ]; then
+          steam_cfgs+=("$sub/profiles/$p/iw3sp_mod_config.cfg")
+        fi
+      fi ;;
+    mw2|bo1)
+      sub=$(steam_subdir "$dir" players)
+      [ -f "$sub/$fname" ] && steam_cfgs=("$sub/$fname") ;;
+    mw3)
+      sub=$(steam_subdir "$dir" players2)
+      [ -f "$sub/$fname" ] && steam_cfgs=("$sub/$fname") ;;
+    cod2)
+      sub=$(steam_subdir "$dir" main)
+      sub=$(steam_subdir "$sub" players)
+      p=
+      [ -f "$sub/active.txt" ] && p=$(tr -d '\r\n' < "$sub/active.txt" 2>/dev/null || true)
+      [ -n "$p" ] && [ -f "$sub/$p/$fname" ] && steam_cfgs=("$sub/$p/$fname") ;;
+    cod1)
+      p=$(steam_cod1_profile "$dir")
+      [ -f "$p" ] && steam_cfgs=("$p") ;;
+    uo)
+      sub=$(steam_subdir "$dir" uo)
+      fname=uoconfig.cfg; [ "$s_part" = mp ] && fname=uoconfig_mp.cfg
+      [ -f "$sub/$fname" ] && steam_cfgs=("$sub/$fname") ;;
+  esac
+  return 0
+}
+
+# Replace `+set <key> <val>` in s_argv (case-insensitive) or append it when absent.
+steam_argv_set() {   # <key> <val>
+  local want val i n found=0 k
+  want=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  val=$2
+  n=${#s_argv[@]}
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    if [ "${s_argv[$i]}" = "+set" ] && [ $((i + 2)) -lt "$n" ]; then
+      k=$(printf '%s' "${s_argv[$((i + 1))]}" | tr '[:upper:]' '[:lower:]')
+      if [ "$k" = "$want" ]; then
+        s_argv[$((i + 2))]=$val
+        found=1
+        i=$((i + 3))
+        continue
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if [ "$found" = 0 ]; then
+    s_argv+=(+set "$1" "$val")
+  fi
 }
 
 # The game's frame cap: the refresh rate, or none for Black Ops and World at

@@ -35,6 +35,8 @@ init()
     level.bots_in_flight = 0;
     level.bot_spawn_queue = [];
     level.bot_spawn_running = 0;
+    level.wz_host_ground_since = 0;
+    level.wz_last_ground_origin = undefined;
 
     apply_warzone_stability_guards();
 
@@ -81,13 +83,23 @@ apply_warzone_stability_guards()
     set_engine_dvar( "LKLQPTQLQL", "ragdoll_max_simulating", 4 );
     set_engine_dvar( "OMTOTLTNRP", "ai_corpseLimit", 4 );
 
+    // Disable on-demand HTTP texture streaming and DLog/telemetry across both
+    // MP and Warzone so offline/modded sessions never hit CDN fetches or DLog
+    // serialization crashes. Set both IW8 1.44 obfuscated and plain names.
+    set_engine_dvar( "LTNRTMMPKQ", "stream_http", 0 );
+    set_engine_dvar( "OPPPMPTPL", "stream_httpDownloadEnabled", 0 );
+    set_engine_dvar( "PRQSKSQT", "stream_dlog_analytics_enabled", 0 );
+    set_engine_dvar( "NKLQKPPOMR", "dlog_enabled", 0 );
+    set_engine_dvar( "NQLOTSRTQR", "dlog_env", -1 );
+    set_engine_dvar( "OLMOMNKNNN", "telemetry_active", 0 );
+    set_engine_dvar( "NPNRORTPOS", "telemetry_directActive", 0 );
+
     if ( !is_wz )
         return;
 
-    // Prevent on-demand HTTP streaming, allow brief Mem_Paged VirtualAlloc
-    // retries, and bound simultaneous Warzone bot model/weapon transients to
-    // prevent fixed virtual pool fragmentation without lowering texture quality.
-    set_engine_dvar( "OPPPMPTPL", "stream_httpDownloadEnabled", 0 );
+    // Allow brief Mem_Paged VirtualAlloc retries and bound simultaneous
+    // Warzone bot model/weapon transients to prevent fixed virtual pool
+    // fragmentation without lowering texture quality.
     set_engine_dvar( "NLSRMTOQRT", "mem_paged_virtualAlloc_retryCount", 12 );
     set_engine_dvar( "LMTOPKNMSN", "mem_paged_virtualAlloc_retrySleep", 25 );
     set_engine_dvar( "OQTSTMNOT", "com_maxStreamedBodiesMp", 8 );
@@ -505,7 +517,7 @@ find_wz_navmesh_point_near( anchor, min_dist, max_dist )
 }
 
 // Keep Warzone bots inside the player's loaded CLOSEST collision streaming
-// radius (~265 m) once the host has landed, arm any unarmed bots, recover stuck
+// radius (~132 m) once the host has landed, arm any unarmed bots, recover stuck
 // bots, and drive active difficulty-scaled combat pursuit/engagement.
 // Processes strictly one bot per 0.35 s tick so SV_Frame stays unaffected.
 monitor_warzone_bots()
@@ -521,14 +533,11 @@ monitor_warzone_bots()
         wait 0.35;
 
         host = get_host_player();
-        if ( !isdefined( host ) || !isalive( host ) || is_br_transitioning() || is_entity_in_gulag( host ) )
+        if ( is_br_airborne_or_infil( host ) )
         {
             host_ground_since = 0;
-            continue;
-        }
-        if ( host isskydiving() || host isparachuting() || !isdefined( host.origin ) )
-        {
-            host_ground_since = 0;
+            level.wz_host_ground_since = 0;
+            level.wz_last_ground_origin = undefined;
             continue;
         }
 
@@ -537,12 +546,14 @@ monitor_warzone_bots()
         {
             if ( host_ground_since == 0 )
                 host_ground_since = now;
+            level.wz_host_ground_since = host_ground_since;
             last_ground_origin = host.origin;
+            level.wz_last_ground_origin = host.origin;
         }
 
         if ( host_ground_since == 0 || !isdefined( last_ground_origin ) )
             continue;
-        if ( ( now - host_ground_since ) < 5000 )
+        if ( ( now - host_ground_since ) < 2000 )
             continue;
 
         mod_ai = getdvarint( "botmod_ai", 0 ) > 0;
@@ -590,13 +601,13 @@ monitor_warzone_bots()
         d2d = distance2d( bot.origin, anchor );
         dz = bot.origin[2] - anchor[2];
 
-        // Relocate bots that strayed outside loaded CLOSEST collision (>265 m),
+        // Relocate bots that strayed outside loaded CLOSEST collision (>132 m),
         // remained stuck high in the sky/heli after landing, or fell under terrain.
-        if ( !mod_nomove && ( d2d > 10500 || dz > 4500 || dz < -2200 ) )
+        if ( !mod_nomove && ( d2d > 5200 || dz > 4500 || dz < -2200 ) )
         {
             if ( !isdefined( bot.sil_last_reloc ) || ( now - bot.sil_last_reloc ) >= 10000 )
             {
-                pos = find_wz_navmesh_point_near( anchor, 2200, 5600 );
+                pos = find_wz_navmesh_point_near( anchor, 1400, 3400 );
                 if ( isdefined( pos ) )
                 {
                     if ( dz > 3000 )
@@ -642,7 +653,7 @@ monitor_warzone_bots()
                 {
                     bot botsetscriptenemy( host );
                 }
-                else if ( diff_idx == 1 && sighttracepassed( bot.origin + ( 0, 0, 56 ), host.origin + ( 0, 0, 56 ), 0, bot ) )
+                else if ( diff_idx == 1 && distance2d( bot.origin, host.origin ) <= 3600 && abs( bot.origin[2] - host.origin[2] ) <= 1000 && sighttracepassed( bot.origin + ( 0, 0, 56 ), host.origin + ( 0, 0, 56 ), 0, bot ) )
                 {
                     bot botsetscriptenemy( host );
                 }
@@ -667,7 +678,7 @@ monitor_warzone_bots()
             bot.sil_stuck_checks++;
             if ( bot.sil_stuck_checks >= 5 && ( !isdefined( bot.sil_last_reloc ) || ( now - bot.sil_last_reloc ) >= 12000 ) )
             {
-                pos = find_wz_navmesh_point_near( anchor, 1800, 4200 );
+                pos = find_wz_navmesh_point_near( anchor, 1400, 3400 );
                 if ( isdefined( pos ) )
                 {
                     bot setorigin( pos + ( 0, 0, 12 ) );
@@ -921,20 +932,17 @@ enqueue_bot_spawns( count, diff_idx, team_str )
     }
 }
 
-is_br_transitioning()
+is_br_airborne_or_infil( host )
 {
-    host = get_host_player();
     if ( !isdefined( host ) || !isalive( host ) )
         return 1;
     if ( isdefined( host.sessionstate ) && host.sessionstate != "playing" )
         return 1;
+    if ( is_entity_in_gulag( host ) )
+        return 1;
     if ( isdefined( host.infil ) && host.infil )
         return 1;
     if ( isdefined( host.in_infil ) && host.in_infil )
-        return 1;
-    if ( isdefined( host.gulag ) && host.gulag )
-        return 1;
-    if ( isdefined( host.in_gulag ) && host.in_gulag )
         return 1;
     if ( isdefined( level.br_infil_active ) && level.br_infil_active )
         return 1;
@@ -942,30 +950,54 @@ is_br_transitioning()
         return 1;
     if ( isdefined( level.infilstruct ) && isdefined( level.infilstruct.infilactive ) && level.infilstruct.infilactive )
         return 1;
+    if ( !isdefined( host.origin ) )
+        return 1;
+    if ( host isskydiving() || host isparachuting() )
+        return 1;
+    return 0;
+}
+
+is_br_transitioning()
+{
+    host = get_host_player();
+    if ( is_br_airborne_or_infil( host ) )
+        return 1;
+    if ( !host isonground() )
+        return 1;
     return 0;
 }
 
 wait_for_safe_spawn_frame( is_wz )
 {
     if ( !is_wz )
-        return;
+        return 1;
 
-    // Avoid spawning bots during BR pre-match -> heli/plane infil transitions,
-    // death/spectator states, or Gulag handoffs when transients & Havok reload.
-    waited = 0;
-    paused = 0;
-    while ( waited < 80 )
+    // Never spawn bots while the host is airborne, skydiving, parachuting,
+    // dead/spectating, in the Gulag, or in a BR infil transition, and require
+    // a brief grounded settle (~1.5 s) so mp_don4_cg_* transient collision
+    // around the host finishes loading before Havok queries run.
+    stable_ticks = 0;
+    for ( ;; )
     {
-        if ( !is_br_transitioning() )
-            break;
+        if ( !isdefined( level.bot_spawn_queue ) || level.bot_spawn_queue.size <= 0 )
+            return 0;
 
-        paused = 1;
+        if ( is_br_transitioning() )
+        {
+            stable_ticks = 0;
+            wait 0.25;
+            continue;
+        }
+
+        if ( isdefined( level.wz_host_ground_since ) && level.wz_host_ground_since > 0 && ( gettime() - level.wz_host_ground_since ) >= 1500 )
+            return 1;
+
+        stable_ticks++;
+        if ( stable_ticks >= 6 )
+            return 1;
+
         wait 0.25;
-        waited++;
     }
-
-    if ( paused )
-        wait 0.5;
 }
 
 bot_spawn_worker()
@@ -974,16 +1006,17 @@ bot_spawn_worker()
     level endon( "bots_cancel_spawn" );
 
     is_wz = is_warzone_gametype();
-    // Pace strictly one bot at a time so addtestclient() calls never collide on
-    // the same 50 ms server tick: 0.20 s (4 server ticks, 5 bots/s) in Warzone
-    // and 0.05 s (1 server tick) in MP keeps adding batches snappy without lag spikes.
+    // In Warzone, strictly serialize spawns (await each bot + immediate safe
+    // relocation, paced 0.50 s apart) so Mem_Paged and Havok transient
+    // collision pools never spike concurrently. Keep MP snappy at 0.05 s.
     spawn_delay = 0.05;
     if ( is_wz )
-        spawn_delay = 0.20;
+        spawn_delay = 0.50;
 
     while ( isdefined( level.bot_spawn_queue ) && level.bot_spawn_queue.size > 0 )
     {
-        wait_for_safe_spawn_frame( is_wz );
+        if ( !wait_for_safe_spawn_frame( is_wz ) )
+            break;
 
         if ( !isdefined( level.bot_spawn_queue ) || level.bot_spawn_queue.size <= 0 )
             break;
@@ -1010,10 +1043,13 @@ bot_spawn_worker()
             next_q[ next_q.size ] = level.bot_spawn_queue[i];
         level.bot_spawn_queue = next_q;
 
-        level thread spawn_single_bot_tracked( item.team_str, item.diff_idx );
-
         level.bots_pending = level.bot_spawn_queue.size;
         setdvar( "bots_stat_pending", get_pending_bots() );
+
+        if ( is_wz )
+            spawn_single_bot_tracked( item.team_str, item.diff_idx, 1 );
+        else
+            level thread spawn_single_bot_tracked( item.team_str, item.diff_idx, 0 );
 
         if ( level.bot_spawn_queue.size > 0 )
             wait spawn_delay;
@@ -1024,9 +1060,73 @@ bot_spawn_worker()
     setdvar( "bots_stat_pending", get_pending_bots() );
 }
 
-spawn_single_bot_tracked( team_str, diff_idx )
+relocate_fresh_wz_bot( bot, diff_idx )
+{
+    if ( !isdefined( bot ) || !isbot( bot ) )
+        return;
+
+    // Wait briefly for the freshly spawned bot to enter "playing" so we can
+    // immediately move it inside the host's loaded CLOSEST collision ring
+    // (1200..3200 units) instead of letting it run Havok physics/raycasts
+    // kilometers away in unloaded mp_don4_cg_* tiles.
+    alive_wait = 0;
+    while ( alive_wait < 10 )
+    {
+        if ( !isdefined( bot ) )
+            return;
+        if ( isalive( bot ) && ( !isdefined( bot.sessionstate ) || bot.sessionstate == "playing" ) )
+            break;
+        if ( is_br_airborne_or_infil( get_host_player() ) )
+            return;
+        wait 0.1;
+        alive_wait++;
+    }
+
+    if ( !isdefined( bot ) || !isalive( bot ) || is_entity_in_gulag( bot ) )
+        return;
+    if ( isdefined( bot.sessionstate ) && bot.sessionstate != "playing" )
+        return;
+
+    host = get_host_player();
+    if ( is_br_airborne_or_infil( host ) )
+        return;
+
+    anchor = undefined;
+    if ( host isonground() )
+    {
+        anchor = host.origin;
+    }
+    else if ( isdefined( level.wz_last_ground_origin ) && distance2d( host.origin, level.wz_last_ground_origin ) <= 1000 && abs( host.origin[2] - level.wz_last_ground_origin[2] ) <= 300 )
+    {
+        anchor = level.wz_last_ground_origin;
+    }
+    if ( !isdefined( anchor ) )
+        return;
+
+    pos = find_wz_navmesh_point_near( anchor, 1200, 3200 );
+    if ( !isdefined( pos ) )
+        return;
+
+    if ( bot isskydiving() || bot isparachuting() || ( isdefined( bot.origin ) && ( bot.origin[2] - anchor[2] ) > 3000 ) )
+        bot unlink();
+
+    now = gettime();
+    bot setorigin( pos + ( 0, 0, 12 ) );
+    bot botclearscriptgoal();
+    bot.sil_has_goal = 0;
+    bot.sil_stuck_checks = 0;
+    bot.sil_prev_pos = pos;
+    bot.sil_last_reloc = now;
+    bot.sil_next_goal_time = now + 800;
+    ensure_wz_bot_armed( bot, diff_idx, host );
+}
+
+spawn_single_bot_tracked( team_str, diff_idx, is_wz )
 {
     level endon( "game_ended" );
+    level endon( "bots_cancel_spawn" );
+    if ( !isdefined( is_wz ) )
+        is_wz = is_warzone_gametype();
     if ( !isdefined( level.bots_in_flight ) )
         level.bots_in_flight = 0;
     level.bots_in_flight++;
@@ -1045,6 +1145,7 @@ spawn_single_bot_tracked( team_str, diff_idx )
             break;
     }
 
+    spawned_bots = [];
     if ( isdefined( level.players ) )
     {
         foreach ( p in level.players )
@@ -1055,8 +1156,15 @@ spawn_single_bot_tracked( team_str, diff_idx )
             {
                 configure_bot_combat_profile( p, diff_idx );
                 p.sil_profile_applied = 1;
+                spawned_bots[ spawned_bots.size ] = p;
             }
         }
+    }
+
+    if ( is_wz && spawned_bots.size > 0 )
+    {
+        foreach ( bot in spawned_bots )
+            relocate_fresh_wz_bot( bot, diff_idx );
     }
 
     if ( level.bots_in_flight > 0 )
@@ -1070,6 +1178,7 @@ cancel_pending_spawns()
     level.bot_spawn_queue = [];
     level.bot_spawn_running = 0;
     level.bots_pending = 0;
+    level.bots_in_flight = 0;
     setdvar( "bots_stat_pending", get_pending_bots() );
 }
 

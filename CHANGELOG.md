@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.6.0 - Black Ops 6, Black Ops: Cold War, Discord Activity, Reflex pacing and controller fixes
+
+### Black Ops 6 (Campaign)
+
+Play the **Black Ops 6 offline campaign** from **Your Own Game Files** on Wine 12 ARM64 through Apple CrossArchitecture and GPTK 4 (Metal 4 + MetalFX Temporal). Requires macOS 27 or later and a full GPTK 4 disk image import.
+
+Siliconium applies hardware-adaptive graphics and memory defaults for 16 GB and higher Macs (disabling GPU upload heaps, bounding virtual texturing and texture streaming, and keeping ray tracing, tessellation, HDR and VRS safely configured), suppresses unnecessary microphone capture by default to remove the macOS mic indicator and enable Metal Direct scanout (`BO6_MIC_CAPTURE=1` re-enables mic input), and declines Safe Mode / Optimal Settings prompts automatically. Measured on a 16 GB M1 Pro at 1080p with MetalFX Temporal: **42–49 FPS** in *Most Wanted*, **60 FPS** in Mission Select, and **5 FPS** unfocused.
+
+### Black Ops: Cold War and T9 Mod Manager
+
+Added **Black Ops: Cold War** under **Your Own Game Files** alongside a dedicated **T9 Mod** tab on Wine 12 ARM64 through Apple CrossArchitecture and GPTK 4 (requires macOS 27 or later and a full GPTK 4 import). **Play** opens Cold War together with [T9 Mod Manager](https://github.com/FanaticSoftware/T9ModManager/releases) in a shared Wine session, or choose **Play without T9 Mod** from the game's More menu.
+
+Includes hardware-adaptive MetalFX Temporal defaults, ARM64 runtime stability fixes (unaligned 64-bit locks, video playback teardown, `discord_game_sdk.dll`, surface-flush deadlocks, and mic suppression), and automatic menu/background frame pacing (60 FPS in menus and 15 FPS when unfocused) while preserving your custom settings.
+
+### Discord Activity
+
+Siliconium now updates your **native macOS Discord status** across all 22 supported games—no Windows Discord inside Wine needed. Displays the active game and elapsed playtime directly over Discord's local macOS connection, clears automatically when you quit, and can be toggled globally under **Settings → Discord** (`DISCORD_PRESENCE=0`).
+
+### DX12 Reflex Sleep pacing
+
+Added native **NVIDIA Reflex Sleep and frame pacing** across all five Direct3D 12 titles (Black Ops 6, Cold War, Black Ops 7, Modern Warfare 4, and MW2019 / Warzone) on both CrossArch and Rosetta 2. Menus stay cool at **60 FPS** and unfocused windows drop to **5–15 FPS** with instant refocus recovery, while in-game frame limits stay untouched and pacing automatically yields whenever Metal 3 or Metal 4 Frame Generation is active. Each game includes a **Reflex Sleep FPS pacing (GPTK 4)** toggle in settings.
+
+### CrossArch controller fix
+
+Fixed a Wine 12 prefix setup bug across all six CrossArch launchers (Black Ops 6, Cold War, Modern Warfare 4, Black Ops 7, MW2019, and IW8-Mod) where starting `wineserver` too early prevented Wine from registering its `PlugPlay`, `winebus`, and `winehid` controller services on newly created prefixes. Any existing affected prefixes repair themselves automatically on next launch without touching saves, game settings, or healthy prefixes.
+
+### macOS 27.3, M2–M5+ and DX12 improvements
+
+- **Per-OS shader caches & newer Apple Silicon**: All five DX12 titles isolate Metal shader caches per macOS build so OS updates (such as 27.2 → 27.3) recompile cleanly without stale-cache crashes, and enable D3DMetal NaN/Inf shader guards across M2 and newer GPUs.
+- **Black Ops 7 and Modern Warfare 4**: Disabled GPU upload heaps in Black Ops 7, added 12 GB and 16 GB VRAM memory clamps (without throttling 24–128 GB Macs), added SMAA fallback when MetalFX is turned off, enabled 60 FPS menu and 5 FPS unfocused defaults, and added **Frame-rate cap** and **Smart display mode** controls to Black Ops 7 settings.
+- **MW2019 and Warzone (IW8-Mod)**: Ported Verdansk 1.44 crash fixes to Rosetta 2, disabled on-demand HTTP texture streaming and telemetry in IW8-Mod, added macOS background controller and Input Monitoring guards to IW8-Mod, and handled missing MetalFX libraries gracefully.
+- **Startup and shutdown reliability**: Restored desktop HiDPI display mode before Wine shutdown, scoped process stops strictly to Siliconium's own session, added an automatic startup retry for intermittent CrossArch unpack aborts, and made runtime hooks fail closed on future GPTK updates.
+- **macOS 15–26 vs macOS 27+**: MW2019, Warzone, and Black Ops 7 run on macOS 15–26 via Rosetta 2 and D3DMetal (Metal 3) as well as macOS 27+ CrossArch, while Cold War, Black Ops 6, and Modern Warfare 4 require macOS 27+ for Apple's CrossArchitecture framework and Wine 12 ARM64EC support.
+
+### Classic Direct3D 9 games (`mtld3d` Cmd+Tab freeze fix)
+
+Extended the `1.5.8` IW4X window-switching fix to every classic `mtld3d` game (Call of Duty through Modern Warfare 3). Windowed, borderless, or uncovered fullscreen sessions automatically switch to unpaced presentation with engine-safe frame caps to eliminate multi-second Cmd+Tab freezes.
+
+### App, Crash Monitor and resets
+
+- **Modern Warfare 4** no longer requires installing the Rosetta engine on CrossArch-only setups, enforces the macOS 27+ requirement consistently, and skips unnecessary microphone prompts.
+- **Cold War** now detects its main 3D game window cleanly so splash screens and T9 Mod Manager never steal focus.
+- **Crash Monitor** captures sanitized CrossArchitecture, `D3DMetal`, and `MTLCompilerService` crash details across all DX12 session logs.
+- **Runtime resets** now clean up all five DX12 runtimes and shader caches reliably while keeping your game folders, Steam library, and Battle.net installs untouched.
+
 ## 1.5.8 - IW4X window-switching fix and broader controller detection
 
 ### Modern Warfare 4 and Black Ops 7

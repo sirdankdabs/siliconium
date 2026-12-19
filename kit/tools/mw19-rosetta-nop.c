@@ -42,6 +42,17 @@
  *      from the live binary). Eliminates glowing black/cyan NaN pixel blocks on
  *      character faces (SSS), bright NVG lights, and HDR bloom/SMAA T2x passes
  *      at ~1% GPU cost without enabling heavy D3DM_BOUNDS_CHECK / SAMPLE_NAN.
+ *
+ *   5. Verified Verdansk 1.44 (wz144) runtime guards (strictly gated on
+ *      SIL_IW8_WZ144=1; disable individually with MW19_HAVOK_GUARD=0 or
+ *      MW19_MEMPAGED_GUARD=0; completely inactive on MW2019 1.67 / Caldera 1.64+):
+ *      (a) Recover cleanly from Havok hknpSimdTreeBroadPhase raycasts that
+ *          dereference an unloaded mp_don4_cg_* transient hknpShape* or stale
+ *          vtable at verified 1.44.0.10435696 site (+0x69ea35e/+0x69ea37a ->
+ *          +0x69ea380), treating the unloaded shape as a clean raycast miss.
+ *      (b) Re-commit decommitted (VM_PROT_NONE, max RWX, >=64 KB, >2 MB from
+ *          RSP) high-address (>=256 GB) Mem_Paged regions on concurrent write
+ *          page faults during transient fastfile streaming.
  */
 
 #include <crt_externs.h>
@@ -53,11 +64,13 @@
 #include <mach/mach_vm.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
 
@@ -74,7 +87,41 @@ static struct sigaction g_wine_sigill;
 static int g_have_wine_sigill = 0;
 static struct sigaction g_wine_sigfpe;
 static int g_have_wine_sigfpe = 0;
+static struct sigaction g_wine_sigsegv;
+static int g_have_wine_sigsegv = 0;
+static struct sigaction g_wine_sigbus;
+static int g_have_wine_sigbus = 0;
 static int g_is_mw19 = -1;
+static _Atomic int g_wz144_env_inited = 0;
+static _Atomic int g_wz144_havok_guard = 0;
+static _Atomic int g_wz144_mempaged_guard = 0;
+static _Atomic unsigned g_havok_guard_hits = 0;
+static _Atomic unsigned g_mempaged_guard_hits = 0;
+
+static void wz144_init_env(void)
+{
+    if (atomic_load_explicit(&g_wz144_env_inited, memory_order_acquire)) return;
+    int hk = 0, mp = 0;
+    const char *wz = getenv("SIL_IW8_WZ144");
+    if (wz && strcmp(wz, "1") == 0) {
+        const char *hkg = getenv("MW19_HAVOK_GUARD");
+        hk = !(hkg && hkg[0] == '0');
+        const char *mpg = getenv("MW19_MEMPAGED_GUARD");
+        mp = !(mpg && mpg[0] == '0');
+    }
+    atomic_store_explicit(&g_wz144_havok_guard, hk, memory_order_relaxed);
+    atomic_store_explicit(&g_wz144_mempaged_guard, mp, memory_order_relaxed);
+    atomic_store_explicit(&g_wz144_env_inited, 1, memory_order_release);
+}
+
+static void log_hex64(char *dst, uint64_t v)
+{
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 15; i >= 0; i--) {
+        dst[i] = hx[v & 0xF];
+        v >>= 4;
+    }
+}
 
 static int is_mw19_process(void)
 {
@@ -175,6 +222,184 @@ static int decode_div_idiv(const uint8_t *p, int *op_kind)
 static int safe_read(uint64_t addr, void *dst, size_t sz);
 #include "mw19-hot-nop.h"
 
+/* Verified Verdansk 1.44 (wz144) Havok hknpSimdTreeBroadPhase raycast leaf guard.
+ * Matches the exact 1.44.0.10435696 instruction sequence:
+ *   +0x69ea35e: 49 8b 06                 mov  rax, qword ptr [r14]
+ *   +0x69ea361: 48 8d 4c 24 50           lea  rcx, [rsp + 0x50]
+ *   ...
+ *   +0x69ea37a: ff 90 b8 00 00 00        call qword ptr [rax + 0xb8]
+ *   +0x69ea380: 48 8b 05 49 4f 37 15     mov  rax, qword ptr [rip + 0x15374f49]
+ * Advancing RIP to +0x69ea380 (or popping the return address if the indirect
+ * call already jumped to a bogus vtable target) treats the unloaded shape as a
+ * clean raycast miss without modifying any ModernWarfare.exe code pages. */
+static int try_guard_wz144_havok_shape(int sig, ucontext_t *uc)
+{
+    static const uint8_t sig_vptr[8] = {
+        0x49, 0x8B, 0x06,
+        0x48, 0x8D, 0x4C, 0x24, 0x50
+    };
+    static const uint8_t sig_call[13] = {
+        0xFF, 0x90, 0xB8, 0x00, 0x00, 0x00,
+        0x48, 0x8B, 0x05, 0x49, 0x4F, 0x37, 0x15
+    };
+
+    if (!uc || !uc->uc_mcontext) return 0;
+    uint64_t rip = uc->uc_mcontext->__ss.__rip;
+    uint64_t rsp = uc->uc_mcontext->__ss.__rsp;
+    int is_write_pf = (uc->uc_mcontext->__es.__trapno == 14) &&
+                      ((uc->uc_mcontext->__es.__err & 0x2u) != 0);
+    /* Exclude write page faults across all Havok cases (A, B, and C) so valid
+     * virtual method prologues hitting PAGE_GUARD / MEM_WRITE_WATCH always
+     * chain to Wine, matching mw19-crossarch-nop.c (pre_acc != 1 && pre_acc != 4). */
+    if ((sig == SIGSEGV || sig == SIGBUS) && is_write_pf) return 0;
+
+    if ((sig == SIGSEGV || sig == SIGBUS) &&
+        rip >= 0x10000ULL && rip < 0x7fffffffffffULL - 0x30ULL) {
+        uint8_t b13[13];
+        if (safe_read(rip, b13, sizeof(b13))) {
+            /* Case A: fault loading vtable pointer from unloaded hknpShape* [r14] */
+            if (memcmp(b13, sig_vptr, sizeof(sig_vptr)) == 0) {
+                uint8_t tail[13];
+                if (safe_read(rip + 0x1cULL, tail, sizeof(tail)) &&
+                    memcmp(tail, sig_call, sizeof(sig_call)) == 0) {
+                    uc->uc_mcontext->__ss.__rip = rip + 0x22ULL;
+                    return 1;
+                }
+            }
+            /* Case B: fault dereferencing [rax + 0xb8] through stale vtable pointer */
+            if (memcmp(b13, sig_call, sizeof(sig_call)) == 0) {
+                uc->uc_mcontext->__ss.__rip = rip + 0x06ULL;
+                return 1;
+            }
+        }
+    }
+
+    /* Case C: indirect call [rax + 0xb8] jumped to an invalid/garbage target;
+     * top of stack still holds return address (+0x69ea380). */
+    if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL) &&
+        rsp >= 0x10000ULL && rsp < 0x7fffffffffffULL - 8ULL) {
+        uint64_t ret_addr = 0;
+        if (safe_read(rsp, &ret_addr, sizeof(ret_addr)) &&
+            ret_addr >= 0x10006ULL && ret_addr < 0x7fffffffffffULL - 0x10ULL) {
+            uint8_t call_bytes[13];
+            if (safe_read(ret_addr - 6ULL, call_bytes, sizeof(call_bytes)) &&
+                memcmp(call_bytes, sig_call, sizeof(sig_call)) == 0) {
+                uc->uc_mcontext->__ss.__rsp = rsp + 8ULL;
+                uc->uc_mcontext->__ss.__rip = ret_addr;
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+static void log_havok_guard_hit(void)
+{
+    if (atomic_fetch_add_explicit(&g_havok_guard_hits, 1, memory_order_relaxed) < 4) {
+        static const char msg[] = "[mw19-rosetta] guarded wz144 Havok unloaded-shape raycast cleanly\n";
+        (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    }
+}
+
+/* Verified Verdansk 1.44 (wz144) Mem_Paged concurrent write guard.
+ * On macOS/Rosetta 2, writes to a mapped VM_PROT_NONE region deliver SIGBUS
+ * (KERN_PROTECTION_FAILURE) or SIGSEGV with T_PAGEFLT (14) and PF_W (0x2).
+ * Re-enable PROT_READ|PROT_WRITE only on high-address (>=256 GB) PROT_NONE
+ * regions with max RWX, >=64 KB, and >2 MB from RSP, then retry cleanly. */
+static int try_guard_wz144_mempaged(int sig, const siginfo_t *info, ucontext_t *uc)
+{
+    if ((sig != SIGSEGV && sig != SIGBUS) || !uc || !uc->uc_mcontext) return 0;
+    if (uc->uc_mcontext->__es.__trapno != 14) return 0;
+    uint32_t err = uc->uc_mcontext->__es.__err;
+    if ((err & 0x2u) == 0 || (err & 0x10u) != 0) return 0;
+
+    uint64_t far = uc->uc_mcontext->__es.__faultvaddr;
+    if (!far && info) {
+        far = (uint64_t)(uintptr_t)info->si_addr;
+    }
+    if (far < 0x4000000000ULL || far >= 0x100000000000ULL) return 0;
+
+    uint64_t rsp_cur = uc->uc_mcontext->__ss.__rsp;
+    uint64_t dist = (far >= rsp_cur) ? (far - rsp_cur) : (rsp_cur - far);
+    if (dist <= 0x200000ULL) return 0;
+
+    mach_vm_address_t raddr = far;
+    mach_vm_size_t rsz = 0;
+    vm_region_basic_info_data_64_t rinfo;
+    mach_msg_type_number_t rcnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t robj = MACH_PORT_NULL;
+    kern_return_t rkr = mach_vm_region(mach_task_self(), &raddr, &rsz,
+                                       VM_REGION_BASIC_INFO_64,
+                                       (vm_region_info_t)&rinfo, &rcnt, &robj);
+    if (robj != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), robj);
+    }
+    if (rkr != KERN_SUCCESS ||
+        raddr > far || far >= raddr + rsz ||
+        rsz < 0x10000ULL ||
+        rinfo.protection != VM_PROT_NONE ||
+        rinfo.max_protection != (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) {
+        return 0;
+    }
+
+    uint64_t cstart = raddr;
+    uint64_t clen = rsz;
+    if (clen > 0x1000000ULL) {
+        cstart = far & ~0xFFFFULL;
+        if (cstart < raddr) cstart = raddr;
+        uint64_t avail = (raddr + rsz) - cstart;
+        clen = (avail > 0x400000ULL) ? 0x400000ULL : avail;
+    }
+    if (clen < 0x4000ULL) return 0;
+    if (mprotect((void *)(uintptr_t)cstart, (size_t)clen, PROT_READ | PROT_WRITE) != 0) {
+        return 0;
+    }
+
+    if (atomic_fetch_add_explicit(&g_mempaged_guard_hits, 1, memory_order_relaxed) < 8) {
+        char buf[160];
+        int n = 0;
+        const char *p1 = "[mw19-rosetta] recommitted wz144 Mem_Paged region 0x";
+        while (*p1) buf[n++] = *p1++;
+        log_hex64(buf + n, cstart); n += 16;
+        const char *p2 = " len=0x";
+        while (*p2) buf[n++] = *p2++;
+        log_hex64(buf + n, clen); n += 16;
+        buf[n++] = '\n';
+        (void)write(STDERR_FILENO, buf, (size_t)n);
+    }
+    return 1;
+}
+
+static void chain_saved_sigaction(int sig, siginfo_t *info, void *uap,
+                                  const struct sigaction *saved, int have_saved)
+{
+    if (have_saved) {
+        if ((saved->sa_flags & SA_SIGINFO) && saved->sa_sigaction) {
+            saved->sa_sigaction(sig, info, uap);
+            return;
+        }
+        if (!(saved->sa_flags & SA_SIGINFO)) {
+            if (saved->sa_handler == SIG_IGN) {
+                return;
+            }
+            if (saved->sa_handler != SIG_DFL) {
+                saved->sa_handler(sig);
+                return;
+            }
+        }
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigaction(sig, &dfl, NULL);
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, sig);
+    pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
+    raise(sig);
+}
+
 static void mw19_sigill_handler(int sig, siginfo_t *info, void *uap)
 {
     ucontext_t *uc = (ucontext_t *)uap;
@@ -188,22 +413,13 @@ static void mw19_sigill_handler(int sig, siginfo_t *info, void *uap)
                 return;
             }
         }
-    }
-    if (g_have_wine_sigill) {
-        if ((g_wine_sigill.sa_flags & SA_SIGINFO) && g_wine_sigill.sa_sigaction) {
-            g_wine_sigill.sa_sigaction(sig, info, uap);
-            return;
-        }
-        if (g_wine_sigill.sa_handler != SIG_DFL && g_wine_sigill.sa_handler != SIG_IGN) {
-            g_wine_sigill.sa_handler(sig);
+        if (atomic_load_explicit(&g_wz144_havok_guard, memory_order_acquire) &&
+            try_guard_wz144_havok_shape(sig, uc)) {
+            log_havok_guard_hit();
             return;
         }
     }
-    struct sigaction dfl;
-    memset(&dfl, 0, sizeof(dfl));
-    dfl.sa_handler = SIG_DFL;
-    sigaction(sig, &dfl, NULL);
-    raise(sig);
+    chain_saved_sigaction(sig, info, uap, &g_wine_sigill, g_have_wine_sigill);
 }
 
 static void mw19_sigfpe_handler(int sig, siginfo_t *info, void *uap)
@@ -229,30 +445,59 @@ static void mw19_sigfpe_handler(int sig, siginfo_t *info, void *uap)
             }
         }
     }
-    if (g_have_wine_sigfpe) {
-        if ((g_wine_sigfpe.sa_flags & SA_SIGINFO) && g_wine_sigfpe.sa_sigaction) {
-            g_wine_sigfpe.sa_sigaction(sig, info, uap);
+    chain_saved_sigaction(sig, info, uap, &g_wine_sigfpe, g_have_wine_sigfpe);
+}
+
+static void mw19_segv_handler(int sig, siginfo_t *info, void *uap)
+{
+    ucontext_t *uc = (ucontext_t *)uap;
+    if (uc && uc->uc_mcontext) {
+        if (atomic_load_explicit(&g_wz144_mempaged_guard, memory_order_acquire) &&
+            try_guard_wz144_mempaged(sig, info, uc)) {
             return;
         }
-        if (g_wine_sigfpe.sa_handler != SIG_DFL && g_wine_sigfpe.sa_handler != SIG_IGN) {
-            g_wine_sigfpe.sa_handler(sig);
+        if (atomic_load_explicit(&g_wz144_havok_guard, memory_order_acquire) &&
+            try_guard_wz144_havok_shape(sig, uc)) {
+            log_havok_guard_hit();
             return;
         }
     }
-    struct sigaction dfl;
-    memset(&dfl, 0, sizeof(dfl));
-    dfl.sa_handler = SIG_DFL;
-    sigaction(sig, &dfl, NULL);
-    raise(sig);
+    if (sig == SIGBUS) {
+        chain_saved_sigaction(sig, info, uap, &g_wine_sigbus, g_have_wine_sigbus);
+    } else {
+        chain_saved_sigaction(sig, info, uap, &g_wine_sigsegv, g_have_wine_sigsegv);
+    }
 }
 
 static int my_sigaction(int sig, const struct sigaction *act, struct sigaction *oact)
 {
-    if (!is_mw19_process() || (sig != SIGILL && sig != SIGFPE)) {
+    if (!is_mw19_process()) {
         return sigaction(sig, act, oact);
     }
-    struct sigaction *saved = (sig == SIGILL) ? &g_wine_sigill : &g_wine_sigfpe;
-    int *have = (sig == SIGILL) ? &g_have_wine_sigill : &g_have_wine_sigfpe;
+    wz144_init_env();
+
+    struct sigaction *saved = NULL;
+    int *have = NULL;
+    void (*handler)(int, siginfo_t *, void *) = NULL;
+    int want_wz144 = atomic_load_explicit(&g_wz144_havok_guard, memory_order_acquire) ||
+                     atomic_load_explicit(&g_wz144_mempaged_guard, memory_order_acquire);
+
+    if (sig == SIGILL) {
+        saved = &g_wine_sigill;
+        have = &g_have_wine_sigill;
+        handler = mw19_sigill_handler;
+    } else if (sig == SIGFPE) {
+        saved = &g_wine_sigfpe;
+        have = &g_have_wine_sigfpe;
+        handler = mw19_sigfpe_handler;
+    } else if ((sig == SIGSEGV || sig == SIGBUS) && want_wz144) {
+        saved = (sig == SIGSEGV) ? &g_wine_sigsegv : &g_wine_sigbus;
+        have = (sig == SIGSEGV) ? &g_have_wine_sigsegv : &g_have_wine_sigbus;
+        handler = mw19_segv_handler;
+    } else {
+        return sigaction(sig, act, oact);
+    }
+
     if (!act) {
         if (oact && *have) {
             *oact = *saved;
@@ -267,12 +512,17 @@ static int my_sigaction(int sig, const struct sigaction *act, struct sigaction *
 
     struct sigaction wrapped = *act;
     wrapped.sa_flags |= SA_SIGINFO;
-    wrapped.sa_sigaction = (sig == SIGILL) ? mw19_sigill_handler : mw19_sigfpe_handler;
+    wrapped.sa_sigaction = handler;
     int rc = sigaction(sig, &wrapped, oact);
-    if (rc == 0 && oact && had_prev) {
+    if (rc != 0) {
+        *saved = prev_saved;
+        *have = had_prev;
+        return rc;
+    }
+    if (oact && had_prev) {
         *oact = prev_saved;
     }
-    return rc;
+    return 0;
 }
 
 DYLD_INTERPOSE(my_sigaction, sigaction)
@@ -396,8 +646,22 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
                 (const struct mach_header_64 *)mh, slide,
                 "__ZN14D3DMStageCache11CompileHullERK18D3DMShaderBytecodeRK17D3DMRootSignatureb15IRStripCutIndex");
             if (sym) {
+                /* Verify exact GPTK 4.0b4 x86_64 CompileHull prologue before patching:
+                 *   push rbp; push r15; push r14; push r13; push r12; push rbx; sub rsp, 0xa8 */
+                static const uint8_t expected_hull[17] = {
+                    0x55,
+                    0x41, 0x57,
+                    0x41, 0x56,
+                    0x41, 0x55,
+                    0x41, 0x54,
+                    0x53,
+                    0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00
+                };
+                uint8_t got_hull[17];
                 static const uint8_t ret_null[3] = { 0x31, 0xC0, 0xC3 }; /* xor eax, eax; ret */
-                if (patch_code(sym, ret_null, sizeof(ret_null))) {
+                if (safe_read(sym, got_hull, sizeof(got_hull)) &&
+                    memcmp(got_hull, expected_hull, sizeof(expected_hull)) == 0 &&
+                    patch_code(sym, ret_null, sizeof(ret_null))) {
                     fprintf(stderr, "[mw19-d3dm] skipped D3DMStageCache::CompileHull (prevents MTLCompilerService crashes)\n");
                     fflush(stderr);
                     g_tess_patched = 1;
@@ -522,6 +786,7 @@ __attribute__((constructor))
 static void mw19_init(void)
 {
     if (!is_mw19_process()) return;
+    wz144_init_env();
     _dyld_register_func_for_add_image(on_dyld_image_added);
     start_nop_worker();
     const char *env = getenv("MW19_BINK_FIX");

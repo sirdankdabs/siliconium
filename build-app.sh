@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds "Siliconium.app" (with the kit inside) into dist/.
 set -euo pipefail
+umask 022
 root=$(cd -- "$(dirname -- "$0")" && pwd)
 # The app's own version. kit/VERSION is the version of the files the app
 # installs (engine modules, BO3 client): a UI-only release does not change it,
@@ -71,6 +72,7 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15
   -o "$build/libbo7-rosetta-audio-x86_64.dylib" \
   "$root/kit/tools/bo7-rosetta-audio.c"
 strip -x "$build/libbo7-rosetta-audio-x86_64.dylib"
+codesign -fs - "$build/libbo7-rosetta-audio-x86_64.dylib"
 
 echo "==> Compiling MW (2019) Rosetta 2 HINT_NOP & Bink2 cutscene interposer"
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
@@ -79,6 +81,7 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15
   -o "$build/libmw19-rosetta-nop-x86_64.dylib" \
   "$root/kit/tools/mw19-rosetta-nop.c"
 strip -x "$build/libmw19-rosetta-nop-x86_64.dylib"
+codesign -fs - "$build/libmw19-rosetta-nop-x86_64.dylib"
 
 echo "==> Compiling the MW (2019) and IW8-Mod ARM64 interposer"
 mw19_arm64=libmw19-crossarch-arm64.dylib
@@ -88,6 +91,22 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.
   -o "$build/$mw19_arm64" "$root/kit/tools/mw19-crossarch-nop.c" "$root/kit/tools/mw19-crossarch-tramp.S"
 codesign -fs - "$build/$mw19_arm64"
 
+echo "==> Compiling the Black Ops: Cold War ARM64 interposer"
+coldwar_arm64=libcoldwar-crossarch-arm64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$coldwar_arm64" \
+  -o "$build/$coldwar_arm64" "$root/kit/tools/coldwar-crossarch-nop.c" "$root/kit/tools/coldwar-crossarch-tramp.S"
+codesign -fs - "$build/$coldwar_arm64"
+
+echo "==> Compiling the Black Ops 6 ARM64 interposer"
+bo6_arm64=libbo6-crossarch-arm64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$bo6_arm64" \
+  -o "$build/$bo6_arm64" "$root/kit/tools/bo6-crossarch-nop.c" "$root/kit/tools/bo6-crossarch-tramp.S"
+codesign -fs - "$build/$bo6_arm64"
+
 echo "==> Compiling the MW4 ARM64 wineserver msync interposer"
 mw4_msync=libmw4-msync-vmmap.dylib
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
@@ -95,6 +114,20 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.
   -install_name "@rpath/$mw4_msync" \
   -o "$build/$mw4_msync" "$root/kit/tools/mw4-msync-vmmap.c"
 codesign -fs - "$build/$mw4_msync"
+
+echo "==> Compiling DX12 Reflex sleep pacing interposers (arm64 + x86_64)"
+dx12_reflex_arm64=libdx12-reflex-sleep-arm64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$dx12_reflex_arm64" \
+  -o "$build/$dx12_reflex_arm64" "$root/kit/tools/dx12-reflex-sleep.c" "$root/kit/tools/dx12-reflex-sleep-arm64.S"
+codesign -fs - "$build/$dx12_reflex_arm64"
+dx12_reflex_x86_64=libdx12-reflex-sleep-x86_64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$dx12_reflex_x86_64" \
+  -o "$build/$dx12_reflex_x86_64" "$root/kit/tools/dx12-reflex-sleep.c" "$root/kit/tools/dx12-reflex-sleep-x86_64.S"
+codesign -fs - "$build/$dx12_reflex_x86_64"
 
 # Check before copying the kit. Wine's compressed overlay must pass the same
 # deployment, shader and privacy gates as the unpacked files in the app.
@@ -166,10 +199,13 @@ chmod 755 "$app/Contents/Resources/ShortcutLauncher"
 cp "$root/CHANGELOG.md" "$app/Contents/Resources/CHANGELOG.md"   # "What's new" after an update
 ditto "$root/kit" "$app/Contents/Resources/kit"
 # Build into scratch space. Packaging must not rewrite the checked-in payloads.
-mkdir -p "$app/Contents/Resources/kit/payload/mw19" "$app/Contents/Resources/kit/payload/mw4"
+mkdir -p "$app/Contents/Resources/kit/payload/mw19" "$app/Contents/Resources/kit/payload/mw4" "$app/Contents/Resources/kit/payload/coldwar" "$app/Contents/Resources/kit/payload/bo6" "$app/Contents/Resources/kit/payload/dx12"
 cp "$build"/libbo7-framegen-{x86_64,arm64}.dylib "$build"/libbo7-rosetta-audio-x86_64.dylib "$app/Contents/Resources/kit/payload/bo7/"
 cp "$build/libmw19-rosetta-nop-x86_64.dylib" "$build/$mw19_arm64" "$app/Contents/Resources/kit/payload/mw19/"
+cp "$build/$coldwar_arm64" "$app/Contents/Resources/kit/payload/coldwar/"
+cp "$build/$bo6_arm64" "$app/Contents/Resources/kit/payload/bo6/"
 cp "$build/$mw4_msync" "$app/Contents/Resources/kit/payload/mw4/"
+cp "$build/$dx12_reflex_arm64" "$build/$dx12_reflex_x86_64" "$app/Contents/Resources/kit/payload/dx12/"
 bo3_hosts="$app/Contents/Resources/kit/payload/bo3/1 - Install/BO3MacFix"
 bash "$root/bo3/BO3MacFix/scripts/host-tools.sh" "$bo3_hosts"
 # BO2 preparation and cache migration must work without a source checkout.
@@ -183,9 +219,9 @@ LC_ALL=C grep -aFq 'BO2 pipeline profile' "$app/Contents/Resources/kit/payload/d
 # Deployment targets alone cannot catch unguarded weak imports in Wine.
 native_kit="$app/Contents/Resources/kit"
 /usr/bin/python3 -I "$root/engine/native-wine-compat.py" "$native_kit"
-for resource in "$overlay" bo7-kronos.sh mw4.sh mw19.sh uninstall.sh \
-                tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,crossarch-overlay,steam-games,steam-mods}.sh \
-                tools/iw8-defaults.py payload/iw8mod/{version.dll,Bots.gsc} payload/iw8mod/lua_addon/ui/LUIRoot.lua \
+for resource in "$overlay" bo7-kronos.sh mw4.sh mw19.sh coldwar.sh bo6.sh uninstall.sh \
+                tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,coldwar-crossarch,coldwar-crossarch-abi,coldwar-profile,coldwar-start,bo6-crossarch,bo6-crossarch-abi,bo6-profile,crossarch-overlay,steam-games,steam-mods}.sh \
+                tools/coldwar-arm64.reg tools/bo6-arm64.reg tools/iw8-defaults.py payload/iw8mod/{version.dll,Bots.gsc} payload/iw8mod/lua_addon/ui/LUIRoot.lua \
                 payload/steam/iw-pad32-auto.dll \
                 payload/mw19/mw19-settings-guard.exe payload/mw19/wine-arm64ec-guest-context.bsdiff \
                 payload/bo7/party-check payload/bo7/native-wine/x86_64-unix/winecoreaudio.so; do
@@ -200,12 +236,30 @@ codesign --verify --strict "$native_kit/payload/bo7/libbo7-framegen-x86_64.dylib
 cmp "$build/libbo7-framegen-arm64.dylib" "$native_kit/payload/bo7/libbo7-framegen-arm64.dylib"
 lipo -verify_arch arm64 "$native_kit/payload/bo7/libbo7-framegen-arm64.dylib"
 codesign --verify --strict "$native_kit/payload/bo7/libbo7-framegen-arm64.dylib"
+cmp "$build/libbo7-rosetta-audio-x86_64.dylib" "$native_kit/payload/bo7/libbo7-rosetta-audio-x86_64.dylib"
+lipo -verify_arch x86_64 "$native_kit/payload/bo7/libbo7-rosetta-audio-x86_64.dylib"
+codesign --verify --strict "$native_kit/payload/bo7/libbo7-rosetta-audio-x86_64.dylib"
+cmp "$build/libmw19-rosetta-nop-x86_64.dylib" "$native_kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib"
+lipo -verify_arch x86_64 "$native_kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib"
+codesign --verify --strict "$native_kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib"
 cmp "$build/$mw19_arm64" "$native_kit/payload/mw19/$mw19_arm64"
 lipo -verify_arch arm64 "$native_kit/payload/mw19/$mw19_arm64"
 codesign --verify --strict "$native_kit/payload/mw19/$mw19_arm64"
+cmp "$build/$coldwar_arm64" "$native_kit/payload/coldwar/$coldwar_arm64"
+lipo -verify_arch arm64 "$native_kit/payload/coldwar/$coldwar_arm64"
+codesign --verify --strict "$native_kit/payload/coldwar/$coldwar_arm64"
+cmp "$build/$bo6_arm64" "$native_kit/payload/bo6/$bo6_arm64"
+lipo -verify_arch arm64 "$native_kit/payload/bo6/$bo6_arm64"
+codesign --verify --strict "$native_kit/payload/bo6/$bo6_arm64"
 cmp "$build/$mw4_msync" "$native_kit/payload/mw4/$mw4_msync"
 lipo -verify_arch arm64 "$native_kit/payload/mw4/$mw4_msync"
 codesign --verify --strict "$native_kit/payload/mw4/$mw4_msync"
+cmp "$build/$dx12_reflex_arm64" "$native_kit/payload/dx12/$dx12_reflex_arm64"
+lipo -verify_arch arm64 "$native_kit/payload/dx12/$dx12_reflex_arm64"
+codesign --verify --strict "$native_kit/payload/dx12/$dx12_reflex_arm64"
+cmp "$build/$dx12_reflex_x86_64" "$native_kit/payload/dx12/$dx12_reflex_x86_64"
+lipo -verify_arch x86_64 "$native_kit/payload/dx12/$dx12_reflex_x86_64"
+codesign --verify --strict "$native_kit/payload/dx12/$dx12_reflex_x86_64"
 # Finder metadata must not end up in the app (or its release zip)
 find "$app" -name '.DS_Store' -delete
 find "$app" -name '._*' -delete
@@ -295,6 +349,7 @@ if [ -n "$leaks" ]; then
   printf '%s\n' "$leaks" | while IFS= read -r f; do echo "  ${f#"$app/"}" >&2; done
   exit 1
 fi
+chmod -R a+rX "$app"
 xattr -cr "$app"   # Finder info and other extended attributes stop codesign
 # Ad-hoc by default; SIL_SIGN_IDENTITY (e.g. "Developer ID Application: …")
 # signs with a real identity. macOS ties the permissions the player grants

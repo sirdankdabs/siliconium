@@ -12,7 +12,7 @@ for engine in native crossarch; do
   players="$pfx/drive_c/users/test/AppData/Local/Activision/Call of Duty/players"
   cfg="$players/s.1.0.cod25.txt0"
   audio="$players/123/g.cod25.1.0.l.txt0"
-  stamp="$pfx/.sil-bo7-native-preset-v3"
+  stamp="$pfx/.sil-bo7-native-preset-v4"
   mkdir -p "$players/123"
   if [ "$engine" = native ]; then
     scale=0.380000 terrain=Low fg=false legacy=""

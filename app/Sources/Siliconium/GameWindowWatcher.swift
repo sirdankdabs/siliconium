@@ -12,6 +12,8 @@ struct GameWindowTarget {
     var isBO7Kronos = false
     var isMW19Native = false
     var isMW4CrossArch = false
+    var isBO6CrossArch = false
+    var isColdWarCrossArch = false
     var acceptsFullscreenWindows = false
     /// Call of Duty / United Offensive / Call of Duty 2 / WWII (Steam, campaign and multiplayer): their
     /// fullscreen window sits at a raised level (21; CoD2 captured: shielding
@@ -37,7 +39,7 @@ struct GameWindowTarget {
         case .iw7mod: .init(executable: "iw7-mod.exe", acceptsFullscreenWindows: true)
         case .horizonmw: .init(executable: "hmw-mod.exe", acceptsFullscreenWindows: true)
         case .iw8mod: .init(executable: "ModernWarfare.exe", isIW8: true, acceptsFullscreenWindows: true, acceptsRaisedWindows: true)
-        case .plutonium, .ownFiles, .alterware: .init(executable: "")
+        case .plutonium, .ownFiles, .t9mod, .alterware: .init(executable: "")
         }
     }
 
@@ -152,6 +154,46 @@ struct GameWindowTarget {
                     guard parts.count == 2, let pid = Int32(parts[0]),
                           let name = parts[1].lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { continue }
                     if name == "sp26-cod.exe" { return pid }
+                }
+            }
+            return nil
+        }
+        if isBO6CrossArch {
+            // Wait for sp24-cod.exe's main 3D renderer window (>= 1000 px wide),
+            // skipping any auxiliary console or splash windows.
+            let largeOwners = Set(visibleWindows.compactMap { window -> Int32? in
+                guard let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                      (bounds["Width"] ?? 0) >= 1000,
+                      (bounds["Height"] ?? 0) >= 600 else { return nil }
+                return window[kCGWindowOwnerPID as String] as? Int32
+            })
+            if !largeOwners.isEmpty {
+                let ids = largeOwners.map(String.init).joined(separator: ",")
+                for line in Self.ps(["-ww", "-p", ids, "-o", "pid=,comm="]).split(separator: "\n") {
+                    let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                    guard parts.count == 2, let pid = Int32(parts[0]),
+                          let name = parts[1].lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { continue }
+                    if name == "sp24-cod.exe" { return pid }
+                }
+            }
+            return nil
+        }
+        if isColdWarCrossArch {
+            // Wait for BlackOpsColdWar.exe's main 3D renderer window (>= 1000 px wide),
+            // skipping any auxiliary T9 Mod Manager, console, or splash windows.
+            let largeOwners = Set(visibleWindows.compactMap { window -> Int32? in
+                guard let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                      (bounds["Width"] ?? 0) >= 1000,
+                      (bounds["Height"] ?? 0) >= 600 else { return nil }
+                return window[kCGWindowOwnerPID as String] as? Int32
+            })
+            if !largeOwners.isEmpty {
+                let ids = largeOwners.map(String.init).joined(separator: ",")
+                for line in Self.ps(["-ww", "-p", ids, "-o", "pid=,comm="]).split(separator: "\n") {
+                    let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                    guard parts.count == 2, let pid = Int32(parts[0]),
+                          let name = parts[1].lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { continue }
+                    if name == "blackopscoldwar.exe" { return pid }
                 }
             }
             return nil
@@ -533,7 +575,7 @@ struct DisplayInfo: Equatable {
             return """
             Smart HiDPI keeps your desktop at \(hz) Hz for BO2, CoD 1 and UO on WineMetalGL or mtld3d, and CoD 2, CoD4, WaW (Steam), BO1, MW2 and MW3 on mtld3d.
 
-            BO3, AW, IW, MWR, WWII, BO4, MW2R, MW 2019, Warzone (IW8-Mod), BO7 (Kronos) and MW4 switch to 1x to avoid rendering at \(pixelWidth)×\(pixelHeight). DXVK games and standalone or Plutonium WaW also use 1x. Your desktop mode returns when you quit.
+            BO3, AW, IW, MWR, WWII, BO4, MW2R, MW 2019, Warzone (IW8-Mod), Cold War, Black Ops 6, BO7 (Kronos) and MW4 switch to 1x to avoid rendering at \(pixelWidth)×\(pixelHeight). DXVK games and standalone or Plutonium WaW also use 1x. Your desktop mode returns when you quit.
             """
         }
         switch plan {

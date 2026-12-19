@@ -19,6 +19,9 @@
 #   uninstall.sh iw8mod forget the IW8-Mod (Modern Warfare 2019) folder and its
 #                       switches, and trash its private runtimes and caches
 #   uninstall.sh mw19   reset both runtimes and caches, keep the chosen folder
+#   uninstall.sh coldwar reset Cold War's runtime, T9 Mod Manager and caches,
+#                       keep the chosen folder
+#   uninstall.sh bo6    reset Black Ops 6's runtime and caches, keep the chosen folder
 #   uninstall.sh iw6    forget the Ghosts folder and trash its campaign prefix
 #   uninstall.sh boiii  forget the Black Ops III (Windows) folder
 #   uninstall.sh bo2s   Black Ops II campaign through Steam: Steam's prefix
@@ -64,6 +67,13 @@ stop_games() { [ -x "$kit/launch.sh" ] && bash "$kit/launch.sh" stop >/dev/null 
 
 # Only stop servers belonging to the selected runtime. Native Wine normally
 # links bin to the shared engine, which is passed explicitly as a fallback.
+is_default_home() {
+  case "$home" in
+    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 stop_iw8_server() {  # <prefix> <engine> [fallback engine]
   local prefix=$1 engine
   shift
@@ -77,7 +87,8 @@ stop_iw8_server() {  # <prefix> <engine> [fallback engine]
 }
 
 trash_iw8_metal() {  # <mw19|iw8mod|iw8mod.144>
-  local root backend mode
+  local root id p
+  [ -n "${1:-}" ] || return 0
   root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
   root=${root%/}
   [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
@@ -86,11 +97,78 @@ trash_iw8_metal() {  # <mw19|iw8mod|iw8mod.144>
     "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium") ;;
     *) [[ "$root" = "$home"/* ]] || return 0 ;;
   esac
-  # Older versions used the Metal version number instead of the MTL4 flag.
-  for backend in rosetta crossarch; do
-    for mode in 0 1 3 4; do
-      trash "$root/io.siliconium.$1.$backend.mtl$mode"
+  # Glob all Metal shader cache variants (legacy .mtl*, .bc*.nan*.opt1.os*, etc.).
+  local ids=("$1")
+  [ "$1" = iw8mod ] && ids+=(iw8)
+  for id in "${ids[@]}"; do
+    for p in "$root"/io.siliconium."$id".*; do
+      [ -L "$p" ] || [ -e "$p" ] || continue
+      trash "$p"
     done
+  done
+}
+
+trash_coldwar_metal() {
+  local root p
+  root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
+  root=${root%/}
+  [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
+  # Custom SIL_HOME test sandboxes must not trash the normal user's caches.
+  case "$home" in
+    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium") ;;
+    *) [[ "$root" = "$home"/* ]] || return 0 ;;
+  esac
+  for p in "$root"/io.siliconium.coldwar.*; do
+    [ -L "$p" ] || [ -e "$p" ] || continue
+    trash "$p"
+  done
+}
+
+trash_bo6_metal() {
+  local root p
+  root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
+  root=${root%/}
+  [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
+  # Custom SIL_HOME test sandboxes must not trash the normal user's caches.
+  case "$home" in
+    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium") ;;
+    *) [[ "$root" = "$home"/* ]] || return 0 ;;
+  esac
+  for p in "$root"/io.siliconium.bo6.*; do
+    [ -L "$p" ] || [ -e "$p" ] || continue
+    trash "$p"
+  done
+}
+
+trash_bo7_metal() {
+  local root p
+  root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
+  root=${root%/}
+  [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
+  # Custom SIL_HOME test sandboxes must not trash the normal user's caches.
+  case "$home" in
+    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium") ;;
+    *) [[ "$root" = "$home"/* ]] || return 0 ;;
+  esac
+  for p in "$root"/io.siliconium.bo7.*; do
+    [ -L "$p" ] || [ -e "$p" ] || continue
+    trash "$p"
+  done
+}
+
+trash_mw4_metal() {
+  local root p
+  root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
+  root=${root%/}
+  [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
+  # Custom SIL_HOME test sandboxes must not trash the normal user's caches.
+  case "$home" in
+    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium") ;;
+    *) [[ "$root" = "$home"/* ]] || return 0 ;;
+  esac
+  for p in "$root"/io.siliconium.mw4.*; do
+    [ -L "$p" ] || [ -e "$p" ] || continue
+    trash "$p"
   done
 }
 
@@ -265,40 +343,105 @@ iw8mod|mw19)
   done
   step "$title runtime can be set up again (game files were kept)"
   ;;
+coldwar)
+  # Never traverse a redirected cache or logs directory during a reset.
+  for d in "$home" "$home/cache" "$home/logs" "$home/settings.conf" "$HOME/.Trash"; do
+    [ ! -L "$d" ] || die "Cannot reset the Cold War runtime through a symbolic link ($d)."
+  done
+  step "Removing the Black Ops: Cold War runtime setup"
+  stop_iw8_server "$home/prefix-coldwar-crossarch" "$home/cache/coldwar-crossarch-engine"
+  stop_iw8_server "$home/prefix-coldwar-native" "$home/engine"
+  if is_default_home; then
+    pkill -TERM -if '(^|[[:space:]"])C:\\(coldwar\\BlackOpsColdWar|T9Mod\\T9ModManager)\.exe([[:space:]"]|$)' 2>/dev/null || true
+  fi
+  # This is the runtime reset action. Users can launch again from OWN_COLDWAR_DIR.
+  forget '[[:space:]]*COLDWAR_[A-Z0-9_]*[[:space:]]*' '[[:space:]]*STEAM_COLDWAR_[A-Z0-9_]*[[:space:]]*'
+  trash "$home/prefix-coldwar-crossarch"
+  trash "$home/prefix-coldwar-native"
+  trash_iw8_engine "$home/cache/coldwar-crossarch-engine"
+  trash "$home/cache/coldwar-crossarch"
+  trash "$home/t9mod"
+  trash "$home/cache/t9mod"
+  trash_coldwar_metal
+  trash "$home/logs/coldwar"
+  for log in "$home/logs/coldwar.log" "$home/logs/coldwar-wineboot.log" "$home/logs/coldwar"-*-wineboot.log; do
+    trash "$log"
+  done
+  step "Black Ops: Cold War runtime can be set up again (game files were kept)"
+  ;;
+bo6)
+  # Never traverse a redirected cache or logs directory during a reset.
+  for d in "$home" "$home/cache" "$home/logs" "$home/settings.conf" "$HOME/.Trash"; do
+    [ ! -L "$d" ] || die "Cannot reset the Black Ops 6 runtime through a symbolic link ($d)."
+  done
+  step "Removing the Black Ops 6 runtime setup"
+  stop_iw8_server "$home/prefix-bo6-crossarch" "$home/cache/bo6-crossarch-engine"
+  if is_default_home; then
+    pkill -TERM -if '(^|[[:space:]"])C:\\bo6\\((sp24\\)?sp24-cod|cod)\.exe([[:space:]"]|$)' 2>/dev/null || true
+  fi
+  # This is the runtime reset action. Users can launch again from OWN_BO6_DIR.
+  forget '[[:space:]]*BO6_[A-Z0-9_]*[[:space:]]*' '[[:space:]]*STEAM_BO6_[A-Z0-9_]*[[:space:]]*'
+  trash "$home/prefix-bo6-crossarch"
+  trash_iw8_engine "$home/cache/bo6-crossarch-engine"
+  trash "$home/cache/bo6-crossarch"
+  trash_bo6_metal
+  trash "$home/logs/bo6"
+  for log in "$home/logs/bo6.log" "$home/logs/bo6-wineboot.log" "$home/logs/bo6"-*-wineboot.log; do
+    trash "$log"
+  done
+  step "Black Ops 6 runtime can be set up again (game files were kept)"
+  ;;
 bo7)
-  [ ! -d "$home/prefix-bo7-native" ] ||
-    WINEPREFIX="$home/prefix-bo7-native" "$home/engine/bin/wineserver" -k 2>/dev/null || true
-  [ ! -d "$home/prefix-bo7-crossarch" ] || [ ! -x "$home/cache/bo7-crossarch-engine/bin/wineserver" ] ||
-    WINEPREFIX="$home/prefix-bo7-crossarch" "$home/cache/bo7-crossarch-engine/bin/wineserver" -k 2>/dev/null || true
-  pkill -TERM -f 'metalsharp-apps/Kronos-BO7' 2>/dev/null || true
-  pkill -TERM -f 'bo7-kronos-wine' 2>/dev/null || true
-  pkill -TERM -f 'KronosLauncher\.exe' 2>/dev/null || true
-  pkill -TERM -f 'cod25-cod\.exe' 2>/dev/null || true
+  # Never traverse a redirected cache or logs directory during a reset.
+  for d in "$home" "$home/cache" "$home/logs" "$home/settings.conf" "$HOME/.Trash"; do
+    [ ! -L "$d" ] || die "Cannot reset the Black Ops 7 runtime through a symbolic link ($d)."
+  done
   step "Removing the Black Ops 7 runtime setup"
-  forget BO7_DIR BO7_GRAPHICS BO7_ENGINE BO7_D3DM_MTL4 BO7_DLSS_FG BO7_FRAMEGEN BO7_CROSSARCH_BRIDGEPLAY BO7_FG_QUALITY BO7_RES BO7_HUD BO7_USE_LAUNCHER BO7_RETINA_SCALE BO7_METALFX BO7_FEX_DISKCACHE BO7_WINEHAGS BO7_HIDMOUSE BO7_MSYNC_FIX BO7_D3DM_BOUNDS_CHECK BO7_D3DM_SAMPLE_NAN_TO_ZERO BO7_D3DM_FLUSH_POS_INF_TO_NAN BO7_AIR_DISCARD_NORETURN BO7_METALFE_REASSOCIATE BO7_AGX3_HOIST BO7_CACHE_SUFFIX
+  stop_iw8_server "$home/prefix-bo7-native" "$home/cache/bo7-native-engine" "$home/engine"
+  stop_iw8_server "$home/prefix-bo7-crossarch" "$home/cache/bo7-crossarch-engine"
+  if is_default_home; then
+    pkill -TERM -f 'metalsharp-apps/Kronos-BO7' 2>/dev/null || true
+    pkill -TERM -f 'bo7-kronos-wine' 2>/dev/null || true
+    pkill -TERM -if '(^|[[:space:]"])([A-Z]:\\.*\\)?(KronosLauncher|cod25-cod)\.exe([[:space:]"]|$)' 2>/dev/null || true
+  fi
+  forget '[[:space:]]*BO7_[A-Z0-9_]*[[:space:]]*' '[[:space:]]*STEAM_BO7_[A-Z0-9_]*[[:space:]]*'
   trash "$home/prefix-bo7-native"
-  trash "$home/cache/bo7-native-engine"
+  trash_iw8_engine "$home/cache/bo7-native-engine"
   trash "$home/cache/bo7-native"
   trash "$home/prefix-bo7-crossarch"
-  trash "$home/cache/bo7-crossarch-engine"
+  trash_iw8_engine "$home/cache/bo7-crossarch-engine"
   trash "$home/cache/bo7-crossarch"
   trash "$home/cache/bo7-crossarch-downloads"
   trash "$home/prefix-bo7-fex"
   trash "$home/prefix-bo7-fex.linuxhost-home"
-  trash "$home/cache/bo7-kronos-wine"
+  trash_iw8_engine "$home/cache/bo7-kronos-wine"
+  trash_bo7_metal
   trash "$home/logs/bo7-kronos"
+  for log in "$home/logs/bo7-kronos.log" "$home/logs/bo7-kronos-wineboot.log" "$home/logs/bo7-kronos"-*-wineboot.log; do
+    trash "$log"
+  done
   step "Black Ops 7 runtime can be set up again (game files were kept)"
   ;;
 mw4)
-  [ ! -d "$home/prefix-mw4-crossarch" ] || [ ! -x "$home/cache/mw4-crossarch-engine/bin/wineserver" ] ||
-    WINEPREFIX="$home/prefix-mw4-crossarch" "$home/cache/mw4-crossarch-engine/bin/wineserver" -k 2>/dev/null || true
-  pkill -TERM -if '(^|[[:space:]"])C:\\mw4\\(sp26\\)?sp26-cod\.exe([[:space:]"]|$)' 2>/dev/null || true
+  # Never traverse a redirected cache or logs directory during a reset.
+  for d in "$home" "$home/cache" "$home/logs" "$home/settings.conf" "$HOME/.Trash"; do
+    [ ! -L "$d" ] || die "Cannot reset the Modern Warfare 4 runtime through a symbolic link ($d)."
+  done
   step "Removing the Modern Warfare 4 runtime setup"
-  forget MW4_D3DM_MTL4 MW4_METALFX MW4_DLSS_FG MW4_REFLECTION_STAGES MW4_DIALOGUE_KEYS MW4_PERF_TUNE MW4_HUD MW4_RES MW4_MAX_FPS MW4_MAX_DRAWABLES MW4_D3DM_BOUNDS_CHECK MW4_D3DM_SAMPLE_NAN_TO_ZERO MW4_D3DM_FLUSH_POS_INF_TO_NAN MW4_D3DM_POSITION_INVARIANCE MW4_AIR_DISCARD_NORETURN MW4_METALFE_REASSOCIATE MW4_AGX3_HOIST STEAM_MW4_MAXFPS STEAM_MW4_DISPLAY_MODE
+  stop_iw8_server "$home/prefix-mw4-crossarch" "$home/cache/mw4-crossarch-engine"
+  if is_default_home; then
+    pkill -TERM -if '(^|[[:space:]"])C:\\mw4\\(sp26\\)?sp26-cod\.exe([[:space:]"]|$)' 2>/dev/null || true
+  fi
+  # This is the runtime reset action. Users can launch again from OWN_MW4_DIR.
+  forget '[[:space:]]*MW4_[A-Z0-9_]*[[:space:]]*' '[[:space:]]*STEAM_MW4_[A-Z0-9_]*[[:space:]]*'
   trash "$home/prefix-mw4-crossarch"
-  trash "$home/cache/mw4-crossarch-engine"
+  trash_iw8_engine "$home/cache/mw4-crossarch-engine"
   trash "$home/cache/mw4-crossarch"
+  trash_mw4_metal
   trash "$home/logs/mw4"
+  for log in "$home/logs/mw4.log" "$home/logs/mw4-wineboot.log" "$home/logs/mw4"-*-wineboot.log; do
+    trash "$log"
+  done
   step "Modern Warfare 4 runtime can be set up again (game files were kept)"
   ;;
 iw6)
@@ -311,8 +454,37 @@ iw6)
   ;;
 all)
   stop_games
-  step "Removing the engine, Plutonium and settings"
-  for d in engine prefix cache logs downloads; do trash "$home/$d"; done
+  stop_iw8_server "$home/prefix-mw19-native" "$home/cache/mw19-native-engine" "$home/engine"
+  stop_iw8_server "$home/prefix-mw19-crossarch" "$home/cache/mw19-crossarch-engine"
+  stop_iw8_server "$home/prefix-iw8" "$home/cache/iw8-gptk4-engine" "$home/engine"
+  stop_iw8_server "$home/prefix-iw8-144" "$home/cache/iw8-gptk4-engine" "$home/engine"
+  stop_iw8_server "$home/prefix-iw8-crossarch" "$home/cache/iw8-crossarch-engine"
+  stop_iw8_server "$home/prefix-iw8-crossarch-144" "$home/cache/iw8-crossarch-engine"
+  stop_iw8_server "$home/prefix-coldwar-crossarch" "$home/cache/coldwar-crossarch-engine"
+  stop_iw8_server "$home/prefix-coldwar-native" "$home/engine"
+  stop_iw8_server "$home/prefix-bo6-crossarch" "$home/cache/bo6-crossarch-engine"
+  stop_iw8_server "$home/prefix-bo7-native" "$home/cache/bo7-native-engine" "$home/engine"
+  stop_iw8_server "$home/prefix-bo7-crossarch" "$home/cache/bo7-crossarch-engine"
+  stop_iw8_server "$home/prefix-mw4-crossarch" "$home/cache/mw4-crossarch-engine"
+  step "Removing the engine, Plutonium, Direct3D 12 runtimes and settings"
+  for d in engine prefix \
+           prefix-mw19-native prefix-mw19-crossarch \
+           prefix-iw8 prefix-iw8-144 prefix-iw8-crossarch prefix-iw8-crossarch-144 \
+           prefix-iw8-fex prefix-iw8-fex.linuxhost-home prefix-iw8-fex-144 prefix-iw8-fex-144.linuxhost-home \
+           prefix-coldwar-crossarch prefix-coldwar-native \
+           prefix-bo6-crossarch \
+           prefix-bo7-native prefix-bo7-crossarch prefix-bo7-fex prefix-bo7-fex.linuxhost-home \
+           prefix-mw4-crossarch \
+           t9mod cache logs downloads; do
+    trash "$home/$d"
+  done
+  trash_iw8_metal mw19
+  trash_iw8_metal iw8mod
+  trash_iw8_metal iw8mod.144
+  trash_coldwar_metal
+  trash_bo6_metal
+  trash_bo7_metal
+  trash_mw4_metal
   # BO3's choice stays with BO3
   if [ -f "$home/settings.conf" ]; then
     grep '^BO3_' "$home/settings.conf" > "$home/settings.keep" || true
@@ -346,6 +518,6 @@ bo3)
   step "BO3 Mac Client removed"
   ;;
 *)
-  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw7mod | horizonmw | iw8mod | bo7 | mw19 | mw4 | iw6 | bo2s | bo2c | boiii | all | bo3"
+  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw7mod | horizonmw | iw8mod | bo7 | mw19 | coldwar | bo6 | mw4 | iw6 | bo2s | bo2c | boiii | all | bo3"
   ;;
 esac

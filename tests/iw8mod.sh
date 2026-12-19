@@ -180,6 +180,41 @@ pathlib.Path(sys.argv[1]).write_bytes(legacy)
 ' "$bots"
   sil_iw8_use "$v144"
   cmp "$bundled" "$bots"
+  # Verify v1.5.7/v1.5.8 stock Bots.gsc and LUIRoot.lua digests are registered
+  # as upgradeable and replace cleanly in place while custom digests stay intact.
+  /usr/bin/python3 -I - "$kit/tools/iw8-defaults.py" "$bundled" "$bundled_lua" "$tmp" <<'PY'
+import hashlib, importlib.util, os, pathlib, sys
+script, bundled_bots, bundled_lua, tmp = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("iw8_defaults", script)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+v158_bots = "e0d7f6363e8a60e7df0246a930509f398de00b6ebe0d77a5ed54cfbc070f1e78"
+v158_lua = "139e574e07486e8d667a3f790074cc1e6a529aad052b559fe18cbec335d9a408"
+assert v158_bots in mod.UPGRADEABLE_SHA256["Bots.gsc"]
+assert v158_lua in mod.UPGRADEABLE_SHA256["LUIRoot.lua"]
+bots_bytes = pathlib.Path(bundled_bots).read_bytes()
+lua_bytes = pathlib.Path(bundled_lua).read_bytes()
+assert hashlib.sha256(bots_bytes).hexdigest() != v158_bots
+assert hashlib.sha256(lua_bytes).hexdigest() != v158_lua
+upg_dir = pathlib.Path(tmp) / "v158-upgrade"
+upg_dir.mkdir()
+(upg_dir / "Bots.gsc").write_bytes(b"old-v158-bots")
+(upg_dir / "LUIRoot.lua").write_bytes(b"old-v158-lua")
+fake_digests = {"Bots.gsc": v158_bots, "LUIRoot.lua": v158_lua}
+orig_read = mod.read_regular_sha256
+mod.read_regular_sha256 = lambda folder, name: fake_digests[name]
+try:
+    fd = os.open(upg_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        mod.install_default(fd, "Bots.gsc", repair_empty=True)
+        mod.install_default(fd, "LUIRoot.lua", payload_rel=pathlib.Path("lua_addon") / "ui" / "LUIRoot.lua", repair_empty=True)
+    finally:
+        os.close(fd)
+finally:
+    mod.read_regular_sha256 = orig_read
+assert (upg_dir / "Bots.gsc").read_bytes() == bots_bytes
+assert (upg_dir / "LUIRoot.lua").read_bytes() == lua_bytes
+PY
   printf custom > "$bots"
   printf custom-lua > "$lua_file"
   sil_iw8_use "$v144"
@@ -335,10 +370,84 @@ sil_iw8_refresh_cache "$cache" "$fresh" on
 printf rebuilt > "$bin"
 sil_iw8_refresh_cache "$cache" "$fresh" on
 [[ "$(cat "$bin")" = rebuilt && -f "$pipeline" ]]
+
+# Guarded Rosetta suffixes (.bc[01].nan[01][01]) share the same refresh lifecycle
+# while path traversal, malformed guard tags, and non-Rosetta suffixes are rejected.
+guarded="$iw8_cache_id.rosetta.mtl1.bc1.nan11"
+gtree="$cache/$guarded/d3dm/ModernWarfare.exe/shaders.cache"
+gstamp="$gtree/.sil-skip-tess-v1"
+gbin="$gtree/gpu/pipeline_cache.bin"
+gpending=$(sil_iw8_refresh_cache "$cache" "$guarded" on)
+[[ "$gpending" = "$guarded" && ! -e "$cache/$guarded" ]]
+mkdir -p "$gtree/gpu"
+printf guarded-first > "$gbin"
+sil_iw8_refresh_cache "$cache" "$gpending" mark
+[[ -f "$gstamp" && "$(cat "$gbin")" = guarded-first ]]
+sil_iw8_refresh_cache "$cache" "$guarded" off
+[[ ! -e "$gstamp" && "$(cat "$gbin")" = guarded-first ]]
+sil_iw8_refresh_cache "$cache" "$guarded" on
+[[ -f "$gstamp" && ! -e "$gbin" ]]
+printf guarded-rebuilt > "$gbin"
+sil_iw8_refresh_cache "$cache" "$guarded" on
+[[ "$(cat "$gbin")" = guarded-rebuilt ]]
+
+partial_guard="$iw8_cache_id.rosetta.mtl0.bc0.nan11"
+ptree="$cache/$partial_guard/d3dm/ModernWarfare.exe/shaders.cache"
+mkdir -p "$ptree/gpu"
+touch "$ptree/gpu/pipeline_cache.bin"
+sil_iw8_refresh_cache "$cache" "$partial_guard" on
+[[ -f "$ptree/.sil-skip-tess-v1" && ! -e "$ptree/gpu/pipeline_cache.bin" ]]
+
+os_guard="$iw8_cache_id.rosetta.mtl1.bc1.nan11.os26C62"
+otree="$cache/$os_guard/d3dm/ModernWarfare.exe/shaders.cache"
+opending=$(sil_iw8_refresh_cache "$cache" "$os_guard" on)
+[[ "$opending" = "$os_guard" && ! -e "$cache/$os_guard" ]]
+mkdir -p "$otree/gpu"
+touch "$otree/gpu/pipeline_cache.bin"
+sil_iw8_refresh_cache "$cache" "$os_guard" on
+[[ -f "$otree/.sil-skip-tess-v1" && ! -e "$otree/gpu/pipeline_cache.bin" ]]
+
+opt_os_guard="$iw8_cache_id.rosetta.mtl1.bc0.nan00.opt1.os26C62"
+ootree="$cache/$opt_os_guard/d3dm/ModernWarfare.exe/shaders.cache"
+mkdir -p "$ootree/gpu"
+touch "$ootree/gpu/pipeline_cache.bin"
+sil_iw8_refresh_cache "$cache" "$opt_os_guard" on
+[[ -f "$ootree/.sil-skip-tess-v1" && ! -e "$ootree/gpu/pipeline_cache.bin" ]]
+
+for bad_suffix in \
+  "$iw8_cache_id.rosetta.mtl1/.." \
+  "$iw8_cache_id.rosetta.mtl1.bc1.nan11/.." \
+  "$iw8_cache_id.rosetta.mtl1.bc2.nan11" \
+  "$iw8_cache_id.rosetta.mtl1.bc1.nan1" \
+  "$iw8_cache_id.rosetta.mtl1.bc1.nan11.extra" \
+  "$iw8_cache_id.rosetta.mtl1.bc1.nan11.os" \
+  "$iw8_cache_id.rosetta.mtl1.bc1.nan11.os26C62/.." \
+  "$iw8_cache_id.rosetta.mtl1.bc1.nan11.opt2.os26C62" \
+  "$iw8_cache_id.crossarch.mtl0" \
+  "../escape.rosetta.mtl1"
+do
+  test -z "$(sil_iw8_refresh_cache "$cache" "$bad_suffix" on)"
+done
+ca_tree="$cache/$iw8_cache_id.crossarch.mtl0/d3dm/ModernWarfare.exe/shaders.cache"
+mkdir -p "$ca_tree/gpu"
+touch "$ca_tree/gpu/pipeline_cache.bin"
+sil_iw8_refresh_cache "$cache" "$iw8_cache_id.crossarch.mtl0" on
+[[ -f "$ca_tree/gpu/pipeline_cache.bin" && ! -e "$ca_tree/.sil-skip-tess-v1" ]]
+
 sil_iw8_use "$v164"
 check_paths '' '' 1.64.5
 test -z "$(sil_iw8_refresh_cache "$cache" "$iw8_cache_id.rosetta.mtl4" on)"
-echo 'PASS IW8 cache refresh once per build, preserving linked and unrelated files'
+rm -f "$gstamp"
+sil_iw8_refresh_cache "$cache" "$guarded" on
+[[ -f "$gbin" && ! -e "$gstamp" ]]
+v164_guard="$iw8_cache_id.rosetta.mtl1.bc1.nan11"
+v164_gtree="$cache/$v164_guard/d3dm/ModernWarfare.exe/shaders.cache"
+test -z "$(sil_iw8_refresh_cache "$cache" "$v164_guard" on)"
+mkdir -p "$v164_gtree/gpu"
+touch "$v164_gtree/gpu/pipeline_cache.bin"
+sil_iw8_refresh_cache "$cache" "$v164_guard" on
+[[ -f "$v164_gtree/.sil-skip-tess-v1" && ! -e "$v164_gtree/gpu/pipeline_cache.bin" ]]
+echo 'PASS IW8 cache refresh once per build, guarded Rosetta suffixes, traversal rejection and link safety'
 
 # A partial import with only ARM64 modules must never silently select
 # experimental ARM64EC, even with the overlay installed.
@@ -760,6 +869,7 @@ DISPLAY
       hw.memsize) echo "$((ram * 1073741824))" ;;
       hw.perflevel0.physicalcpu) echo "$pc" ;;
       machdep.cpu.brand_string) echo "$brand" ;;
+      kern.osversion) [ -n "${mock_os_build:-}" ] && echo "$mock_os_build" || return 1 ;;
       *) return 1 ;;
     esac
   }
@@ -810,31 +920,212 @@ DISPLAY
   [[ "$iw8_drawables/$workers/$vram_scale/$target_res" == '2/5/0.45/2048 1152' ]]
 
   # Resolve the CrossArch graphics environment on a simulated M1 Pro, then
-  # switch builds in the same shell to detect any leaked Verdansk defaults.
-  unset IW8MOD_D3DM_MTL4 IW8MOD_D3DM_FAST_IR IW8MOD_D3DM_BOUNDS_CHECK
+  # switch builds and Apple Silicon generations in the same shell to detect
+  # any leaked defaults and verify M2+ Apple8+ shader guards & .os<build> isolation.
+  unset IW8MOD_D3DM_MTL4 IW8MOD_D3DM_FAST_IR IW8MOD_FAST_IR IW8MOD_D3DM_BOUNDS_CHECK
   unset IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN
   unset IW8MOD_D3DM_POSITION_INVARIANCE IW8MOD_D3DM_EXE_OVERRIDE
-  unset IW8MOD_FLUSH_FRAG_NAN MW19_FLUSH_FRAG_NAN
+  unset IW8MOD_FLUSH_FRAG_NAN MW19_FLUSH_FRAG_NAN IW8MOD_OS_BUILD
+  unset IW8MOD_AIR_DISCARD_NORETURN IW8MOD_METALFE_REASSOCIATE IW8MOD_AGX3_HOIST
+  mock_os_build=26C62
   check_crossarch_metal() {
-    local flush_frag_nan
-    sil_iw8_crossarch_metal
-    local got="$D3DM_MTL4/$WINE_METAL_MAX_DRAWABLES/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_POSITION_INVARIANCE/$flush_frag_nan"
-    if [[ "$got" != "$1" ]]; then echo "CrossArch got $got expected $1" >&2; exit 1; fi
-    [[ "$D3DM_EXE_OVERRIDE" == "$2" ]]
-    [[ "$DIRHELPER_USER_DIR_SUFFIX" == "io.siliconium.iw8mod$3.crossarch.mtl$D3DM_MTL4" ]]
+    local want=$1 want_ov=$2 want_suffix=$3
+    (
+      local flush_frag_nan
+      sil_iw8_crossarch_metal
+      local got="$D3DM_MTL4/$WINE_METAL_MAX_DRAWABLES/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_POSITION_INVARIANCE/$flush_frag_nan"
+      if [[ "$got" != "$want" ]]; then echo "CrossArch got $got expected $want" >&2; exit 1; fi
+      if [[ "$D3DM_EXE_OVERRIDE" != "$want_ov" ]]; then echo "CrossArch exe_ov got $D3DM_EXE_OVERRIDE expected $want_ov" >&2; exit 1; fi
+      if [[ "$DIRHELPER_USER_DIR_SUFFIX" != "$want_suffix" ]]; then
+        echo "CrossArch suffix got $DIRHELPER_USER_DIR_SUFFIX expected $want_suffix" >&2; exit 1
+      fi
+    )
   }
   sil_iw8_gptk4_tune_prefix "$iw8_ca_prefix" .sil-iw8-ca-hw 1
   [[ "$tex_res/$render_res/$aa_mode" == '0/85/SMAA 1x' ]]
-  check_crossarch_metal 0/3/1/1/1/1/1 gotg.exe .144
-  IW8MOD_D3DM_FAST_IR=1 check_crossarch_metal 0/3/0/0/0/0/0 IW8Mod-Siliconium-CA .144
+  check_crossarch_metal 0/3/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.os26C62
+  IW8MOD_D3DM_FAST_IR=1 check_crossarch_metal 0/3/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.144.crossarch.mtl0.bc0.nan00.os26C62
+  IW8MOD_FAST_IR=1 check_crossarch_metal 0/3/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.144.crossarch.mtl0.bc0.nan00.os26C62
   IW8MOD_MAX_DRAWABLES=2 sil_iw8_gptk4_tune_prefix "$iw8_ca_prefix" .sil-iw8-ca-hw 1
   IW8MOD_D3DM_MTL4=1 IW8MOD_D3DM_BOUNDS_CHECK=0 IW8MOD_D3DM_EXE_OVERRIDE=custom.exe \
-    check_crossarch_metal 1/2/0/1/1/1/1 custom.exe .144
+    check_crossarch_metal 1/2/0/1/1/1/1 custom.exe io.siliconium.iw8mod.144.crossarch.mtl1.bc0.nan11.os26C62
   IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO=0 IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN=0 \
-    check_crossarch_metal 0/2/1/0/0/1/1 gotg.exe .144
+    check_crossarch_metal 0/2/1/0/0/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.os26C62
+  AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.os26C62
+  IW8MOD_AGX3_HOIST=1 \
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.opt1.os26C62
+  IW8MOD_OS_BUILD='../26C62-beta' \
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.os26C62beta
+  IW8MOD_OS_BUILD='' \
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11
   sil_iw8_paths 164
   check_mac 'Apple M1 Pro' 16 16 8 1/1920/6/85/0.50/1/2
-  check_crossarch_metal 1/2/0/0/0/1/1 gotg.exe ''
-  echo 'PASS CrossArch Verdansk Metal 3, shader guards, drawables, overrides and Caldera isolation'
+  check_crossarch_metal 1/2/0/0/0/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.os26C62
+  check_mac 'Apple M2 Pro' 16 16 8 1/1920/6/85/0.50/1/2
+  check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.os26C62
+  check_mac 'Apple M3 Pro' 18 18 6 2/2560/4/85/0.50/1/2
+  check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.os26C62
+  check_mac 'Apple M5 Pro' 64 20 12 2/2560/8/100/0.85/0/2
+  check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.os26C62
+  IW8MOD_D3DM_FAST_IR=1 check_crossarch_metal 1/2/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.os26C62
+  echo 'PASS CrossArch Verdansk/Caldera M1 preservation, M2+/M3+/M5+ shader guards, .opt1/.os<build> cache isolation and overrides'
+
+  # Verify Rosetta 2 Metal / shader-guard defaults, cache suffix isolation,
+  # overrides, fast-IR opt-out, and M2+/M3+/M5+ vs M1 Caldera preservation.
+  check_rosetta_metal() {
+    local macos=$1 want=$2 want_suffix=$3
+    (
+      sil_iw8_macos_major() { echo "$macos"; }
+      export D3DM_EXE_OVERRIDE=stale.exe
+      sil_iw8_rosetta_metal
+      local got="$D3DM_MTL4/$WINE_METAL_MAX_DRAWABLES/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_POSITION_INVARIANCE/$MW19_FLUSH_FRAG_NAN"
+      if [[ "$got" != "$want" ]]; then echo "Rosetta got $got expected $want" >&2; exit 1; fi
+      if [[ -n "${D3DM_EXE_OVERRIDE+x}" ]]; then echo "Rosetta leaked D3DM_EXE_OVERRIDE=$D3DM_EXE_OVERRIDE" >&2; exit 1; fi
+      if [[ "$DIRHELPER_USER_DIR_SUFFIX" != "$want_suffix" ]]; then
+        echo "Rosetta suffix got $DIRHELPER_USER_DIR_SUFFIX expected $want_suffix" >&2; exit 1
+      fi
+    )
+  }
+  sil_iw8_paths 144
+  check_mac 'Apple M1 Pro' 16 16 8 1/1920/6/85/0.50/0/3
+  check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.os26C62
+  IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/3/0/0/0/0/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc0.nan00.os26C62
+  IW8MOD_D3DM_MTL4=0 IW8MOD_D3DM_BOUNDS_CHECK=0 IW8MOD_FLUSH_FRAG_NAN=0 \
+    check_rosetta_metal 27 0/3/0/1/1/1/0 io.siliconium.iw8mod.144.rosetta.mtl0.bc0.nan11.os26C62
+  MW19_FLUSH_FRAG_NAN=0 \
+    check_rosetta_metal 27 1/3/1/1/1/1/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.os26C62
+  IW8MOD_D3DM_BOUNDS_CHECK=0 IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO=0 IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN=0 \
+    check_rosetta_metal 27 1/3/0/0/0/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc0.nan00.os26C62
+  AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
+    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.os26C62
+  IW8MOD_METALFE_REASSOCIATE=1 \
+    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.opt1.os26C62
+  (
+    sil_iw8_gptk4_tune_prefix "$tmp/matrix" .hw 0
+    check_rosetta_metal 26 0/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl0.bc1.nan11.os26C62
+  )
+  check_mac 'Apple M5 Pro' 64 20 12 2/2560/8/100/0.85/0/2
+  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.os26C62
+  check_rosetta_metal 26 0/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl0.bc1.nan11.os26C62
+  IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/2/0/0/0/0/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc0.nan00.os26C62
+  sil_iw8_paths 164
+  check_mac 'Apple M1 Pro' 16 16 8 1/1920/6/85/0.50/1/2
+  check_rosetta_metal 27 1/2/0/0/0/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc0.nan00.os26C62
+  check_mac 'Apple M2 Pro' 16 16 8 1/1920/6/85/0.50/1/2
+  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.os26C62
+  check_mac 'Apple M3 Pro' 18 18 6 2/2560/4/85/0.50/1/2
+  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.os26C62
+  check_mac 'Apple M5 Pro' 64 20 12 2/2560/8/100/0.85/0/2
+  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.os26C62
+  IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/2/0/0/0/0/0 io.siliconium.iw8mod.rosetta.mtl1.bc0.nan00.os26C62
+  IW8MOD_OS_BUILD='' check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11
+  echo 'PASS Rosetta 1.44 & M2+/M3+/M5+ shader guards, .opt1/.os<build> cache suffixes, fast-IR opt-out and Caldera M1 preservation'
+
+  # Verify GPTK 4 version/ABI mismatch warnings on macOS 27.3+.
+  warn_log="$tmp/gptk4-warn.log"
+  [[ "$(sil_iw8_gptk4_compare_4_0b4 D3DMetal-4.0b3)" == older ]]
+  [[ "$(sil_iw8_gptk4_compare_4_0b4 D3DMetal-4.0b4)" == exact ]]
+  [[ "$(sil_iw8_gptk4_compare_4_0b4 D3DMetal-4.0b5)" == newer ]]
+  [[ "$(sil_iw8_gptk4_compare_4_0b4 D3DMetal-4.0)" == newer ]]
+  [[ "$(sil_iw8_gptk4_compare_4_0b4 D3DMetal-4.1)" == newer ]]
+  [[ "$(sil_iw8_gptk4_compare_4_0b4 D3DMetal-4)" == unknown ]]
+  : > "$warn_log"
+  IW8MOD_MACOS_VERSION=27.2.1 sil_iw8_warn_gptk4_compat D3DMetal-4.0b3 "$warn_log" 0 ""
+  test ! -s "$warn_log"
+  IW8MOD_MACOS_VERSION=27.3 sil_iw8_warn_gptk4_compat D3DMetal-4.0b3 "$warn_log" 0 ""
+  grep -Fq 'older than D3DMetal-4.0b4 on macOS 27.3' "$warn_log"
+  : > "$warn_log"
+  IW8MOD_MACOS_VERSION=27.3 sil_iw8_warn_gptk4_compat D3DMetal-4.0b4 "$warn_log" 1 ""
+  test ! -s "$warn_log"
+  IW8MOD_MACOS_VERSION=27.3 sil_iw8_warn_gptk4_compat D3DMetal-4.0b5 "$warn_log" 1 ""
+  grep -Fq 'ARM64EC ABI gate fell back to standard (GPTK 4=D3DMetal-4.0b5' "$warn_log"
+  : > "$warn_log"
+  IW8MOD_MACOS_VERSION=27.3 sil_iw8_warn_gptk4_compat D3DMetal-4.0 "$warn_log" 1 ""
+  grep -Fq 'ARM64EC ABI gate fell back to standard (GPTK 4=D3DMetal-4.0' "$warn_log"
+  : > "$warn_log"
+  IW8MOD_MACOS_VERSION=27.3 sil_iw8_warn_gptk4_compat D3DMetal-4.0b5 "$warn_log" 1 "wz144"
+  test ! -s "$warn_log"
+  echo 'PASS IW8 GPTK 4 version and ARM64EC ABI mismatch warnings on macOS 27.3+'
+
+  # Verify non-silent CrossArch sc logging captures native Win32 errors cleanly.
+  sc_log="$tmp/sc.log"
+  : > "$sc_log"
+  fake_sc_wine() {
+    case "$2" in
+      query) echo '012c:err:sc:query_service failed to open service 1060' >&2; return 36 ;;
+      start) echo '012c:err:sc:wmain failed to start service 1053' >&2; return 29 ;;
+    esac
+  }
+  sc_state=$(sil_iw8_crossarch_sc fake_sc_wine "$sc_log" query atvi-brynhildr) || true
+  [[ "$sc_state" == MISSING ]]
+  sil_iw8_crossarch_sc fake_sc_wine "$sc_log" start atvi-brynhildr >/dev/null || true
+  grep -Fq 'sc query atvi-brynhildr rc=36 state=MISSING' "$sc_log"
+  grep -Fq 'sc start atvi-brynhildr rc=29' "$sc_log"
+  grep -Fq 'failed to start service 1053' "$sc_log"
+  ! compgen -G "$home/logs/.iw8-sc.*" >/dev/null
+  echo 'PASS IW8 CrossArch sc logging captures Win32 errors and cleans temp files'
+
+  # Verify Rosetta wz144 SHA-256 gating (exact digest + 1.44.0 profile only).
+  sil_iw8_paths 144
+  iw8_dir="$v144"
+  iw8_exe_name="ModernWarfare.exe"
+  [[ "$(sil_iw8_rosetta_wz144)" == 0 ]]
+  [[ "$(sil_iw8_rosetta_wz144 "$tmp/nonexistent.exe")" == 0 ]]
+  (
+    sil_digest_file() { echo '742af29b060f94c3ff22b8c638455f927721836aee4c6b80f3525c2e633db997'; }
+    [[ "$(sil_iw8_rosetta_wz144)" == 1 ]]
+    sil_iw8_paths 164
+    [[ "$(sil_iw8_rosetta_wz144)" == 0 ]]
+  )
+  echo 'PASS Rosetta wz144 SHA-256 gate accepts only verified 1.44.0 executable'
 )
 echo 'PASS IW8 Apple silicon tiers, Verdansk M1 Pro migration, per-display refresh and overrides'
+
+# Verify IW8-Mod controller env (SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS + CGPreflightListenEventAccess),
+# MetalFX DLL guard, pre-Metal rc=134 abort detector, drivers/*.sys sync, and stop displaymode restore order.
+(
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  . "$kit/tools/iw8mod.sh"
+  unset SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI \
+        SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH
+  sil_iw8_controllers
+  test "$SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS" = "1"
+  grep -q 'CGPreflightListenEventAccess' "$kit/tools/iw8mod.sh"
+  grep -q 'winebus\.sys winehid\.sys hidclass\.sys hidparse\.sys' "$kit/tools/iw8mod.sh"
+
+  gdir="$tmp/g4" s32="$tmp/s32"
+  mkdir -p "$gdir/wine/aarch64-windows" "$s32"
+  if sil_iw8_has_metalfx_dll aarch64-windows "$gdir" "$s32"; then exit 1; fi
+  printf 'x' > "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll"
+  printf 'x' > "$s32/nvngx.dll"
+  printf 'x' > "$s32/_nvngx.dll"
+  sil_iw8_has_metalfx_dll aarch64-windows "$gdir" "$s32"
+
+  printf 'assertion failed: ThreadContextRegisterState.cpp:395\n' > "$tmp/pre.log"
+  sil_iw8_pre_metal_ca_abort "$tmp/pre.log"
+  printf '[D3DMetal: init]\nThreadContextRegisterState.cpp:395\n' > "$tmp/post.log"
+  if sil_iw8_pre_metal_ca_abort "$tmp/post.log"; then exit 1; fi
+
+  home="$tmp/iw8-home"
+  iw8_ca_prefix="$home/prefix-iw8-crossarch"
+  iw8_ca_engine="$home/cache/iw8-crossarch-engine"
+  mkdir -p "$home/logs" "$iw8_ca_prefix" "$iw8_ca_engine/bin"
+  ord="$tmp/iw8-stop-order"
+  : > "$ord"
+  cat > "$tmp/dm" <<SH
+#!/bin/bash
+printf 'dm:%s\n' "\$*" >> "$ord"
+SH
+  cat > "$iw8_ca_engine/bin/wineserver" <<SH
+#!/bin/bash
+printf 'ws:%s\n' "\$*" >> "$ord"
+SH
+  chmod +x "$tmp/dm" "$iw8_ca_engine/bin/wineserver"
+  SIL_DISPLAYMODE_BIN="$tmp/dm" sil_iw8_crossarch_stop
+  dm_ln=$(grep -n '^dm:restore$' "$ord" | head -n1 | cut -d: -f1)
+  ws_ln=$(grep -n '^ws:-k$' "$ord" | head -n1 | cut -d: -f1)
+  test -n "$dm_ln" && test -n "$ws_ln" && test "$dm_ln" -lt "$ws_ln"
+)
+echo 'PASS IW8-Mod controllers, MetalFX guard, pre-Metal abort check, driver sync, and stop restore order'

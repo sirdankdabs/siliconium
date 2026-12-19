@@ -11,8 +11,16 @@ struct Wine {
     private static let process = try! NSRegularExpression(pattern: #"^([0-9a-fA-F]+) \(D\) (.+)$"#)
     private static let systemModules: Set<String> = [
         "ntdll","kernelbase","kernel32","ucrtbase","msvcrt","vcruntime140","msvcp140",
-        "d3d9","d3d11","d3d12","dxgi","winemetal","opengl32","xaudio2_7","winmm","mss32"
+        "d3d9","d3d11","d3d12","d3d12core","dxgi","winemetal","nvapi64","d3dmetal",
+        "libcrossarchitecture","opengl32","xaudio2_7","winmm","mss32"
     ]
+    private static let crossArchRoutes: Set<String> = [
+        "bo6", "coldwar", "mw4", "bo7-kronos", "mw19", "iw8-gptk4"
+    ]
+    private static let assertionSite = try! NSRegularExpression(pattern:
+        #"\(([A-Za-z0-9_.-]+\.(?:cpp|mm|c|h):[0-9]+)(?:\s+([A-Za-z0-9_]+))?\)"#)
+    private static let nativeAbortPattern = try! NSRegularExpression(pattern:
+        #"(?:^|\b)(?:MTLCompilerService|D3DMetal|libcrossarchitecture)\b.*?(?:fatal|assert(?:ion)?\s+failed|abort(?:ed|ing)?|crash(?:ed)?|terminated)"#, options: .caseInsensitive)
     let route: String
     private var partial = Data()
     private var details = [String]()
@@ -20,6 +28,7 @@ struct Wine {
     private var context = [String]()
     private var trimmed = false
     private var faultTime: TimeInterval = 0
+    private var lastNativeAbortTime: TimeInterval = -100
 
     init(route: String) { self.route = route }
 
@@ -70,6 +79,15 @@ struct Wine {
             faultTime = ProcessInfo.processInfo.systemUptime
             return
         }
+        if Self.crossArchRoutes.contains(route), details.isEmpty,
+           let abortTag = Self.nativeAbortTag(in: line) {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastNativeAbortTime >= 3 {
+                lastNativeAbortTime = now
+                reports.write(route, ["Launch: \(route)", "Native abort: \(abortTag)"] + context)
+            }
+            return
+        }
         guard !details.isEmpty else { return }
         guard ProcessInfo.processInfo.systemUptime - faultTime < 30 else { reset(); return }
         if let values = match(Self.attached) {
@@ -98,6 +116,32 @@ struct Wine {
 
     private func report(_ subject: String, _ reports: Reports) {
         reports.write(subject, ["Launch: \(route)"] + details + context)
+    }
+
+    private static func nativeAbortTag(in line: String) -> String? {
+        let low = line.lowercased()
+        let range = NSRange(line.startIndex..., in: line)
+        if low.contains("threadcontextregisterstate.cpp") || low.contains("assertion failed:") {
+            if let m = assertionSite.firstMatch(in: line, range: range),
+               let r1 = Range(m.range(at: 1), in: line) {
+                let loc = String(line[r1])
+                if m.range(at: 2).location != NSNotFound, let r2 = Range(m.range(at: 2), in: line) {
+                    return "CrossArchitecture assertion (\(loc) \(line[r2]))"
+                }
+                return "Assertion failed (\(loc))"
+            }
+            if low.contains("threadcontextregisterstate.cpp") {
+                return "CrossArchitecture assertion (ThreadContextRegisterState.cpp)"
+            }
+            if low.contains("d3dmetal") { return "D3DMetal assertion failed" }
+            if low.contains("libcrossarchitecture") { return "CrossArchitecture assertion failed" }
+            return nil
+        }
+        guard nativeAbortPattern.firstMatch(in: line, range: range) != nil else { return nil }
+        if low.contains("mtlcompilerservice") { return "MTLCompilerService fatal error" }
+        if low.contains("d3dmetal") { return "D3DMetal fatal error" }
+        if low.contains("libcrossarchitecture") { return "CrossArchitecture fatal error" }
+        return nil
     }
 
     private static func wwiiField(_ line: String) -> String? {

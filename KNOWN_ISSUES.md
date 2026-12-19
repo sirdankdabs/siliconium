@@ -5,6 +5,13 @@ Each entry: symptom, what is proven, what is not. Evidence details: the private 
 
 ## Open
 
+### Direct3D 12 titles (GPTK 4 · CrossArch · macOS 27.3)
+- **macOS 27.2 → 27.3 upgrades & Metal shader caches**: All five DX12 CrossArch titles (MW2019/IW8-Mod, Cold War, Black Ops 6, Black Ops 7, Modern Warfare 4) isolate their Metal shader caches per macOS build (`.os<kern.osversion>` in `DIRHELPER_USER_DIR_SUFFIX`), and enable D3DMetal NaN/Inf shader guards on Apple M2 and newer (`chip_gen >= 2`). After updating macOS, the first launch of each game cleanly compiles fresh shaders for the new Metal compiler without reusing stale caches.
+- **Future GPTK 4.0b5+ / 4.0 ABI changes**: CrossArch Tier B hooks for MW2019/IW8-Mod, Cold War, and Black Ops 6 verify the exact GPTK 4.0b4 binary hashes and opcodes before patching and fail closed on newer GPTK builds until updated hashes are verified. Tier A Wine guards (`ntdll.dll`) remain active across GPTK updates, and Reflex Sleep pacing (`libdx12-reflex-sleep-{arm64,x86_64}.dylib` / `libbo6-crossarch-arm64.dylib`) verifies Apple's exact no-op stubs before hooking (each title also offers a `*_REFLEX_SLEEP=0` escape hatch in Settings).
+- **Intermittent pre-Metal CrossArch JIT unpack abort (`rc=134`)**: During DRM unpacking before Metal initialization, `CrossArchitecture.framework` can occasionally hit an internal assertion (`ThreadContextRegisterState.cpp:395`). Siliconium automatically retries once cleanly and logs the sanitized assertion in `SiliconiumCrashMonitor`.
+- **16 GB unified memory discipline**: Black Ops 6, Black Ops 7, and Modern Warfare 4 can allocate 11–13.5 GB total on 16 GB Macs. Siliconium disables `GPUUploadHeaps`, caps `VideoMemoryScale` on 16 GB Macs, and bounds HTTP texture streaming, but closing heavy browsers or background apps while playing prevents macOS swap hitches.
+- **Title-specific open limits**: Caldera 1.64 (IW8-Mod) can intermittently lose the 3D scene while the HUD stays visible; Warzone gameplay on IW8-Mod 1.67 is unverified; Warzone inside Black Ops 7 (Kronos) can still crash; optional `MW4DialogueKeys` uses `ScreenCaptureKit` and may re-prompt for Screen Recording consent after a macOS update if enabled.
+
 ### Call of Duty (Steam)
 - Warm official timedemo: 1-2 frames of 100-120 ms per 1532-frame run, at different frames each run (not shader compiles; not investigated).
 - Multiplayer (now on GLDirect like the campaign) not tested in game; old PunkBuster servers could object to a non-system `opengl32.dll` (not verified).

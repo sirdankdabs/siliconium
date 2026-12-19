@@ -31,6 +31,8 @@ struct StatusSnapshot: Equatable, Sendable {
     var iw8IsVerdansk = false
     var iw8NativeKit = false
     var iw8CrossArchKit = false
+    var coldWarCrossArchKit = false
+    var bo6CrossArchKit: Bool { coldWarCrossArchKit }
     var ownFolders: [String: URL] = [:]
 
     mutating func updateIW8Folder(_ folder: URL) {
@@ -98,6 +100,12 @@ struct StatusSnapshot: Equatable, Sendable {
             && has("wine/aarch64-windows/libcrossarchitecture.dll")
             && has("wine/aarch64-windows/d3d12.dll")
             && has("payload/bo7/crossarch-overlay.tar.xz", in: Paths.kit)
+        // A partial import can leave the framework directory without its binary.
+        // Keep Cold War's additional checks local to its own launch paths.
+        snap.coldWarCrossArchKit = snap.iw8CrossArchKit
+            && has("CrossArchitecture.framework/CrossArchitecture")
+            && has("wine/aarch64-windows/dxgi.dll")
+            && has("wine/aarch64-windows/d3d12core.dll")
         let crossover = "Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk"
         let candidates: [String?] = [
             settings["IW8MOD_GPTK_DIR"], gptk.path, "/" + crossover,
@@ -170,7 +178,15 @@ final class AppState: ObservableObject {
     @Published private(set) var snapshot: StatusSnapshot
     let logStore = LogStore()
     @Published var progress: String?          // a running setup step
-    @Published var running: Game?             // a game started from here
+    @Published private(set) var runningColdWar = false
+    @Published private(set) var runningBO6 = false
+    @Published var running: Game? {            // a game started from here
+        didSet {
+            if running == nil {
+                clearDiscordActivity()
+            }
+        }
+    }
     @Published var error: String? {
         didSet {
             // Show log dismisses the alert before opening the sheet. Keep its
@@ -223,6 +239,7 @@ final class AppState: ObservableObject {
     private var bo2Session: Process?
     var bo2SessionActive: Bool { running == .bo2 || bo2Session?.isRunning == true }
     private var gameWindowTask: Task<Void, Never>?
+    private var bo3MacPresenceTask: Task<Void, Never>?
     private var setupNote: NSPanel?
     private var setupNoteModel: SetupNoteModel?
 
@@ -230,9 +247,20 @@ final class AppState: ObservableObject {
         let loaded = Settings.load()
         self.settings = loaded
         self.snapshot = StatusSnapshot.computeFast(settings: loaded)
+        DiscordPresence.shared.setEnabled(loaded["DISCORD_PRESENCE"] != "0")
         // A game left running from an earlier session of the app
         if Self.engineRunning {
-            running = loaded["LAST_GAME"].flatMap(Game.init(rawValue:)) ?? .bo1
+            let bo6Active = Self.bo6Running
+            runningBO6 = bo6Active
+            running = bo6Active ? .ownFiles : (loaded["LAST_GAME"].flatMap(Game.init(rawValue:)) ?? .bo1)
+            runningColdWar = !bo6Active && running == .t9mod
+            if bo6Active {
+                beginDiscordActivity(forID: "bo6")
+            } else if runningColdWar {
+                beginDiscordActivity(forID: "coldwar")
+            } else if let active = running, let name = DiscordPresence.gameName(forID: active.rawValue) {
+                beginDiscordActivity(title: name)
+            }
             watchUntilStopped()
         } else {
             Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
@@ -442,7 +470,7 @@ final class AppState: ObservableObject {
             guard has("iw3mp.exe"), has("main"), has("zone") else {
                 return "That is not a Windows Call of Duty 4 folder: choose the one with iw3mp.exe, main/ and zone/."
             }
-        case .plutonium, .iw7mod, .horizonmw, .iw8mod, .ownFiles, .bo3, .steam, .battlenet, .alterware:
+        case .plutonium, .iw7mod, .horizonmw, .iw8mod, .ownFiles, .bo3, .steam, .battlenet, .t9mod, .alterware:
             return nil
         }
         return nil
@@ -881,6 +909,7 @@ final class AppState: ObservableObject {
     @Published var bo7DownloadError: String? = nil
     @Published var showBO7DownloadSheet = false
     @Published var showBO7GPTK4Sheet = false
+    @Published var ownGPTK4SheetTitle: OwnGameTitle? = nil
     @Published var bo7GPTK4Importing = false
     @Published var bo7GPTK4Error: String? = nil
     private var bo7DownloadProcess: Process? = nil
@@ -1300,6 +1329,7 @@ final class AppState: ObservableObject {
             return
         }
         running = .steam
+        beginDiscordActivity(forID: "bo7")
         runScript("launch.sh", ["bo7", "kronos"], title: "Opening Black Ops 7…",
                   gameWindow: .init(executable: "cod25-cod.exe", isBO7Kronos: true,
                                     acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
@@ -1344,6 +1374,34 @@ final class AppState: ObservableObject {
                 self.showToast("Reset Modern Warfare (2019) runtimes and settings. Your game folder was kept.")
             }
         }
+    }
+
+    @discardableResult
+    func resetColdWarRuntime() -> Bool {
+        guard confirmRuntimeReset("Black Ops: Cold War", details: "Siliconium will reset per-game settings and move the Wine prefix, profile, cached engine, T9 Mod Manager, Metal caches and logs to the Trash.") else { return false }
+        runScript("uninstall.sh", ["coldwar"], title: "Resetting Black Ops: Cold War runtime") { [weak self] in
+            guard let self else { return }
+            self.settings = Settings.load()
+            self.refreshStatusSnapshot()
+            if self.error == nil {
+                self.showToast("Reset Black Ops: Cold War runtime and settings (your game files were kept)")
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    func resetBO6Runtime() -> Bool {
+        guard confirmRuntimeReset("Black Ops 6", details: "Siliconium will reset per-game settings and move the Wine prefix, profile, cached engine, Metal caches and logs to the Trash.") else { return false }
+        runScript("uninstall.sh", ["bo6"], title: "Resetting Black Ops 6 runtime") { [weak self] in
+            guard let self else { return }
+            self.settings = Settings.load()
+            self.refreshStatusSnapshot()
+            if self.error == nil {
+                self.showToast("Reset Black Ops 6 runtime and settings (your game files were kept)")
+            }
+        }
+        return true
     }
 
     @discardableResult
@@ -1609,6 +1667,7 @@ final class AppState: ObservableObject {
         }
         let usesCBLauncher = title.id == "iw" && effectiveModId == "iw7mod"
         running = usesCBLauncher ? .iw7mod : .steam
+        beginDiscordActivity(forID: title.id, fallback: title.title)
         var env: [String: String] = [:]
         if modOverride != nil || title.id == "cod1" {
             env["STEAM_MOD_\(title.id.uppercased())"] = effectiveModId ?? "none"
@@ -1650,6 +1709,7 @@ final class AppState: ObservableObject {
     func openBO3ModTools() {
         guard progress == nil, running == nil else { return }
         running = .steam
+        beginDiscordActivity(forID: "bo3")
         runScript("bo3-modtools.sh", ["start"], title: "Opening Mod Tools…",
                   gameWindow: .init(executable: "modlauncher.exe")) { [weak self] in
             self?.running = nil
@@ -1799,6 +1859,7 @@ final class AppState: ObservableObject {
     func openHMWLauncher(forceUpdate: Bool = false) {
         guard progress == nil, running == nil else { return }
         running = .horizonmw
+        if !forceUpdate { beginDiscordActivity(forID: "horizonmw") }
         let mode = forceUpdate ? "update" : "launcher"
         let title = forceUpdate ? "Updating HMW Launcher…" : "Opening HMW Launcher…"
         runScript("launch.sh", ["horizonmw", mode], title: title,
@@ -2117,6 +2178,7 @@ final class AppState: ObservableObject {
             return
         }
         running = .battlenet
+        beginDiscordActivity(forID: title.id, fallback: title.title)
         var env: [String: String] = [:]
         let effectiveModId: String?
         if let modOverride {
@@ -2257,6 +2319,31 @@ final class AppState: ObservableObject {
     }
 
     nonisolated static func checkOwnFolderProblem(_ title: OwnGameTitle, _ url: URL) -> String? {
+        if title.id == "coldwar" {
+            if url.resolvingSymlinksInPath().pathComponents.contains(where: { $0.hasPrefix(".MacPacker-") }) {
+                return "Wait for extraction to finish, then choose the final Cold War folder."
+            }
+            guard resolveEntryCaseInsensitive("Data/data/data.000", in: url) != nil else {
+                return "Choose the complete Cold War folder containing BlackOpsColdWar.exe and Data/data."
+            }
+        }
+        if title.id == "bo6" {
+            if url.resolvingSymlinksInPath().pathComponents.contains(where: { $0.hasPrefix(".MacPacker-") }) {
+                return "Wait for extraction to finish, then choose the final Black Ops 6 folder."
+            }
+            guard resolveOwnExecutable(title, in: url) != nil else {
+                return "That is not a Windows \(title.title) folder: \(title.mode.exe) is missing."
+            }
+            let hasMarker = resolveEntryCaseInsensitive("sp24/cod24.txt", in: url) != nil
+                || resolveEntryCaseInsensitive("cod24.txt", in: url) != nil
+                || resolveEntryCaseInsensitive("sp24/sp24a.xpak", in: url) != nil
+                || resolveEntryCaseInsensitive("sp24a.xpak", in: url) != nil
+                || resolveEntryCaseInsensitive("codhq24_shared.xpak", in: url) != nil
+            guard hasMarker else {
+                return "Choose the complete Black Ops 6 Campaign folder containing sp24/sp24-cod.exe and its BO6 data files."
+            }
+            return nil
+        }
         guard resolveOwnExecutable(title, in: url) != nil else {
             return "That is not a Windows \(title.title) folder: \(title.mode.exe) is missing."
         }
@@ -2314,6 +2401,14 @@ final class AppState: ObservableObject {
                 url = parent
             }
         }
+        if title.id == "bo6", url.lastPathComponent.lowercased() == "sp24" {
+            let parent = url.deletingLastPathComponent()
+            if (Self.resolveEntryCaseInsensitive("Randgrid.sys", in: parent) != nil
+                || Self.resolveEntryCaseInsensitive("codhq24_shared.xpak", in: parent) != nil),
+               ownFolderProblem(title, parent) == nil {
+                url = parent
+            }
+        }
         if let problem = ownFolderProblem(title, url) {
             error = problem
             return
@@ -2355,8 +2450,20 @@ final class AppState: ObservableObject {
         return items.contains { $0.lowercased() == want }
     }
 
-    func playOwn(_ title: OwnGameTitle, mode overrideMode: SteamTitle.Mode? = nil, modOverride: String? = nil) {
+    func playOwn(_ title: OwnGameTitle, mode overrideMode: SteamTitle.Mode? = nil, modOverride: String? = nil, withT9: Bool = true) {
         guard progress == nil, running == nil else { return }
+        if title.id == "coldwar", !snapshot.coldWarCrossArchKit {
+            failDirectLaunch("Cold War requires macOS 27 or later and Apple GPTK 4 with CrossArchitecture.", goTo: .ownFiles)
+            return
+        }
+        if title.id == "bo6", !snapshot.coldWarCrossArchKit {
+            failDirectLaunch("Black Ops 6 requires macOS 27 or later and Apple GPTK 4 with CrossArchitecture.", goTo: .ownFiles)
+            return
+        }
+        if title.id == "mw4", ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27 {
+            failDirectLaunch("Modern Warfare 4 requires macOS 27 or later and Apple GPTK 4 with CrossArchitecture.", goTo: .ownFiles)
+            return
+        }
         let activeMode = overrideMode ?? title.mode
         let selection = modOverride ?? ownMod(title)?.id
         if let reason = SteamTitle.modeRestriction(title.id, activeMode.id, fix: selection) {
@@ -2364,16 +2471,31 @@ final class AppState: ObservableObject {
             return
         }
         let effectiveModId = SteamTitle.launchFix(title.id, activeMode.id, fix: selection)
-        if title.id != "ghosts" && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+        if title.id != "ghosts" && title.id != "coldwar" && title.id != "bo6" && title.id != "mw4" && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { _ in
                 Task { @MainActor in self.playOwn(title, mode: overrideMode, modOverride: modOverride) }
             }
             return
         }
-        running = .ownFiles
-        settings["LAST_GAME"] = Game.ownFiles.rawValue
+        runningColdWar = title.id == "coldwar"
+        runningBO6 = title.id == "bo6"
+        running = runningColdWar && withT9 ? .t9mod : .ownFiles
+        beginDiscordActivity(forID: title.id, fallback: title.title)
+        settings["LAST_GAME"] = running?.rawValue
         settings.save()
         var env: [String: String] = [:]
+        if runningColdWar {
+            env["COLDWAR_T9"] = withT9 ? "1" : "0"
+            runScript("launch.sh", ["own", "coldwar-play"], title: "Opening Black Ops: Cold War…", env: env,
+                      gameWindow: .init(executable: title.mode.exe, isColdWarCrossArch: true,
+                                        acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+                self?.runningColdWar = false
+                self?.running = nil
+                Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
+                self?.finishDirectLaunchIfNeeded()
+            }
+            return
+        }
         if modOverride != nil || title.id == "cod1" {
             env["OWN_MOD_\(title.id.uppercased())"] = effectiveModId ?? "none"
         }
@@ -2401,6 +2523,17 @@ final class AppState: ObservableObject {
             runScript("launch.sh", ["own", "mw4-sp"], title: "Opening Call of Duty: Modern Warfare 4…", env: env,
                       gameWindow: .init(executable: "sp26-cod.exe", isMW4CrossArch: true,
                                         acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+                self?.running = nil
+                Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
+                self?.finishDirectLaunchIfNeeded()
+            }
+            return
+        }
+        if title.id == "bo6" {
+            runScript("launch.sh", ["own", "bo6-sp"], title: "Opening Call of Duty: Black Ops 6…", env: env,
+                      gameWindow: .init(executable: "sp24-cod.exe", isBO6CrossArch: true,
+                                        acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+                self?.runningBO6 = false
                 self?.running = nil
                 Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
                 self?.finishDirectLaunchIfNeeded()
@@ -2444,11 +2577,15 @@ final class AppState: ObservableObject {
         case .iw7mod: engineInstalled && folderUsable(for: .iw7mod)
         case .horizonmw: engineInstalled && folderUsable(for: .horizonmw)
         case .iw8mod: folderUsable(for: .iw8mod) && iw8RuntimeReady(warzone: true)
+        case .t9mod: snapshot.coldWarCrossArchKit && snapshot.ownFolders["coldwar"] != nil
         case .alterware: false
         case .bo3: bo3Installed
         case .steam: engineInstalled && steamCampaign["steam"] == "installed"
         case .battlenet: engineInstalled && battlenet["battlenet"] == "installed"
-        case .ownFiles: engineInstalled && !snapshot.ownFolders.isEmpty
+        case .ownFiles:
+            isReady(.t9mod)
+                || (snapshot.coldWarCrossArchKit && snapshot.ownFolders["bo6"] != nil)
+                || (engineInstalled && snapshot.ownFolders.keys.contains { $0 != "coldwar" && $0 != "bo6" })
         }
     }
 
@@ -2539,10 +2676,12 @@ final class AppState: ObservableObject {
         runScript("bo3.sh", ["install"], title: "Installing BO3 Mac Client") { [weak self] in self?.refreshBO3() }
     }
     func openBO3() {
+        beginBO3MacDiscordActivity()
         runScript("bo3.sh", ["open"], title: "Loading…",
                   gameWindow: .init(executable: "bo3macclient", startsOutsideScript: true))
     }
     func playBO3OnSteam() {
+        beginBO3MacDiscordActivity()
         runScript("bo3.sh", ["steam"], title: "Loading…", gameWindow: .game(.bo3, mode: "steam")) { [weak self] in
             self?.finishDirectLaunchIfNeeded()
         }
@@ -2641,11 +2780,16 @@ final class AppState: ObservableObject {
                       "cod4x": "Removing the CoD4X setup", "iw7mod": "Removing the IW7-Mod setup",
                       "horizonmw": "Removing the Horizon MW setup",
                       "iw8mod": "Removing the IW8-Mod setup",
+                      "coldwar": "Removing the Black Ops: Cold War setup",
+                      "bo6": "Removing the Black Ops 6 setup",
                       "all": "Removing the engine and Plutonium", "bo3": "Removing BO3 Mac Client"]
+        runningColdWar = false
+        runningBO6 = false
         running = nil
         runScript("uninstall.sh", [what], title: titles[what] ?? "Removing") { [weak self] in
             guard let self else { return }
             self.settings = Settings.load()
+            DiscordPresence.shared.setEnabled(self.discordPresenceEnabled)
             self.refreshStatusSnapshot()
             self.refreshBO3()
             self.refreshSteamCampaign()
@@ -2706,6 +2850,73 @@ final class AppState: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    var discordPresenceEnabled: Bool { settings["DISCORD_PRESENCE"] != "0" }
+
+    func setDiscordPresenceEnabled(_ enabled: Bool) {
+        settings["DISCORD_PRESENCE"] = enabled ? "1" : "0"
+        settings.save()
+        DiscordPresence.shared.setEnabled(enabled)
+    }
+
+    func beginDiscordActivity(forID id: String, fallback: String? = nil) {
+        guard let title = DiscordPresence.gameName(forID: id, fallback: fallback) else { return }
+        beginDiscordActivity(title: title)
+    }
+
+    func beginDiscordActivity(title: String) {
+        bo3MacPresenceTask?.cancel()
+        bo3MacPresenceTask = nil
+        DiscordPresence.shared.setActivity(details: title)
+    }
+
+    func clearDiscordActivity() {
+        bo3MacPresenceTask?.cancel()
+        bo3MacPresenceTask = nil
+        DiscordPresence.shared.clearActivity()
+    }
+
+    func clearDiscordPresenceOnTerminate() {
+        bo3MacPresenceTask?.cancel()
+        bo3MacPresenceTask = nil
+        DiscordPresence.shared.clearSynchronouslyOnTerminate()
+    }
+
+    private func clearBO3MacDiscordActivityIfIdle() {
+        guard running == nil else { return }
+        clearDiscordActivity()
+    }
+
+    private func beginBO3MacDiscordActivity() {
+        bo3MacPresenceTask?.cancel()
+        DiscordPresence.shared.setActivity(details: "Call of Duty: Black Ops III")
+        bo3MacPresenceTask = Task.detached { [weak self] in
+            var sawProcess = false
+            for _ in 0..<15 {
+                guard !Task.isCancelled else { return }
+                if Self.bo3MacRunning { sawProcess = true; break }
+                try? await Task.sleep(for: .seconds(1))
+            }
+            guard sawProcess else {
+                await self?.clearBO3MacDiscordActivityIfIdle()
+                return
+            }
+            while !Task.isCancelled && Self.bo3MacRunning {
+                try? await Task.sleep(for: .seconds(3))
+            }
+            guard !Task.isCancelled else { return }
+            await self?.clearBO3MacDiscordActivityIfIdle()
+        }
+    }
+
+    nonisolated private static var bo3MacRunning: Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-if", #"bo3macclient|codblkops3_exe"#]
+        p.standardOutput = FileHandle.nullDevice
+        guard ProcessOutput.runAndWait(p) else { return false }
+        return p.terminationStatus == 0
+    }
+
     func play(_ game: Game, mode: PlayMode, lan: Bool = false, envOverrides: [String: String] = [:]) {
         guard progress == nil, running == nil else { return }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
@@ -2715,6 +2926,7 @@ final class AppState: ObservableObject {
             return
         }
         running = game
+        beginDiscordActivity(forID: game.rawValue, fallback: game.title)
         settings["LAST_GAME"] = game.rawValue
         settings.save()
         let name = settings["PLAYER_NAME"] ?? "Player"
@@ -2730,7 +2942,13 @@ final class AppState: ObservableObject {
         gameWindowTask?.cancel()
         if gameWindowTask != nil { progress = nil }
         task?.terminate()
-        if stoppingGame == .iw7mod {
+        if runningColdWar || stoppingGame == .t9mod {
+            runningColdWar = false
+            runScript("launch.sh", ["stop", "coldwar"], title: nil)
+        } else if runningBO6 {
+            runningBO6 = false
+            runScript("launch.sh", ["stop", "bo6"], title: nil)
+        } else if stoppingGame == .iw7mod {
             runScript("launch.sh", ["stop", "iw7mod"], title: nil)
         } else {
             runScript("launch.sh", ["stop"], title: nil)
@@ -2741,7 +2959,16 @@ final class AppState: ObservableObject {
     nonisolated static var engineRunning: Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-if", #"t4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|iw7-mod\.exe|iw7_ship\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|h2-mod\.exe|mw2cr\.exe|modernwarfare\.exe([[:space:]]|$)|metalsharp-apps/iw8-mod|kronoslauncher\.exe|cod25-cod\.exe|sp26-cod\.exe|metalsharp-apps/kronos-bo7"#]
+        p.arguments = ["-if", #"t4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|iw7-mod\.exe|iw7_ship\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|h2-mod\.exe|mw2cr\.exe|modernwarfare\.exe([[:space:]]|$)|metalsharp-apps/iw8-mod|kronoslauncher\.exe|cod25-cod\.exe|blackopscoldwar\.exe|t9modmanager\.exe|sp24-cod\.exe|sp26-cod\.exe|metalsharp-apps/kronos-bo7"#]
+        p.standardOutput = FileHandle.nullDevice
+        guard ProcessOutput.runAndWait(p) else { return false }
+        return p.terminationStatus == 0
+    }
+
+    nonisolated static var bo6Running: Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-if", #"sp24-cod\.exe"#]
         p.standardOutput = FileHandle.nullDevice
         guard ProcessOutput.runAndWait(p) else { return false }
         return p.terminationStatus == 0
@@ -2751,6 +2978,8 @@ final class AppState: ObservableObject {
         Task.detached {
             while Self.engineRunning { try? await Task.sleep(for: .seconds(2)) }
             await MainActor.run {
+                self.runningColdWar = false
+                self.runningBO6 = false
                 self.running = nil
                 if self.directLaunchAutoClose {
                     self.finishDirectLaunchIfNeeded()
@@ -3680,7 +3909,7 @@ final class AppState: ObservableObject {
                 failDirectLaunch("Unknown offline game \"\(target.gameId)\".", goTo: .ownFiles)
                 return
             }
-            guard engineInstalled else {
+            guard ["coldwar", "bo6", "mw4"].contains(title.id) || engineInstalled else {
                 failDirectLaunch("Install the Siliconium engine first before launching \(title.title).", goTo: .ownFiles)
                 return
             }
@@ -3690,6 +3919,15 @@ final class AppState: ObservableObject {
             }
             if title.id == "mw19" && !iw8RuntimeReady(warzone: false) {
                 failDirectLaunch("Check Apple GPTK 4 and the selected engine in Modern Warfare settings.", goTo: .ownFiles)
+                return
+            }
+            if title.id == "bo6" && !snapshot.coldWarCrossArchKit {
+                failDirectLaunch("Black Ops 6 requires macOS 27 or later and Apple GPTK 4 with CrossArchitecture.", goTo: .ownFiles)
+                return
+            }
+            if title.id == "mw4" && (ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27
+                || !(snapshot.coldWarCrossArchKit || (bo7Status.gptk4Installed && bo7Status.crossArchInstalled))) {
+                failDirectLaunch("Modern Warfare 4 requires macOS 27 or later and Apple GPTK 4 with CrossArchitecture.", goTo: .ownFiles)
                 return
             }
             if let part = title.additionalModes.first(where: { $0.id == target.modeId }) {
@@ -3875,7 +4113,7 @@ final class AppState: ObservableObject {
                 // MW4 can open its window before Wine emits a Metal log line.
                 // Once the window watcher dismisses the HUD, leave it closed.
                 if let step = lastStep, title != nil, p?.isRunning == true,
-                   gameWindow?.isMW4CrossArch != true || self.progress != nil {
+                   (gameWindow?.isMW4CrossArch != true && gameWindow?.isBO6CrossArch != true) || self.progress != nil {
                     if self.progress != step { self.progress = step }
                     if self.setupNoteModel?.step != step { self.setupNoteModel?.step = step }
                     if self.directLaunchHUDModel?.status != step { self.directLaunchHUDModel?.status = step }
@@ -3934,7 +4172,11 @@ final class AppState: ObservableObject {
             isDirectLaunchSession = false
             directLaunchAutoClose = false
             if stepAside || gameWindow != nil { showMainWindow() }
-            if gameWindow != nil { running = nil }
+            if gameWindow != nil {
+                runningColdWar = false
+                runningBO6 = false
+                running = nil
+            }
             self.error = "Cannot run \(script): \(error.localizedDescription)"
             progress = nil
         }

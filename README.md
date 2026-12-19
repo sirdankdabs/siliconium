@@ -8,7 +8,7 @@
 <h1 align="center">Siliconium</h1>
 
 <p align="center">
-  <b>Play 20 Call of Duty titles on Apple silicon.</b><br>
+  <b>Play 22 Call of Duty titles on Apple silicon.</b><br>
   From the original Call of Duty to Modern Warfare 4, all in one Mac app.
 </p>
 
@@ -44,6 +44,8 @@
 **Mac controls and shortcuts.** Use Game Mode, Smart HiDPI, direct mouse input and ⌘Tab in fullscreen. Launch an installed game from the Dock with Quick Play or create a standalone app shortcut. Siliconium restores your display when you quit.
 
 **Controllers.** Connect an Xbox, DualShock 4, DualSense, DualSense Edge, Switch Pro, Joy-Con or 8BitDo controller over USB or Bluetooth. Older PC games can use button mapping or IW-Pad, with aim assist in supported titles.
+
+**Discord Activity.** Optionally show which of the 22 titles you are playing in your native macOS Discord status, with no Windows Discord needed inside Wine (toggle under **Settings → Discord**).
 
 <details>
 <summary><b>Engine, community fixes and macOS integration</b></summary>
@@ -98,29 +100,36 @@ Choose the full installation folder. Use these files to identify it.
 | Modern Warfare Remastered, WWII | `h1_sp64_ship.exe`, `s2_sp64_ship.exe` |
 | Modern Warfare (2019) Offline | `ModernWarfare.exe` |
 | MW2 Campaign Remastered | `MW2CR.exe` or `h2_sp64_bnet_ship.exe` |
+| Black Ops: Cold War | `BlackOpsColdWar.exe` |
+| Black Ops 6 | `sp24/sp24-cod.exe` (or the folder containing `cod.exe` and `sp24/`) |
 | Modern Warfare 4 | `sp26/sp26-cod.exe` or the `sp26` folder containing `sp26-cod.exe` |
 
 </details>
 
 ## macOS compatibility
 
-**Only Modern Warfare 4 requires macOS 27 or later.** On macOS 15 and 26, the other games below can use Rosetta 2 with [Game Porting Toolkit 4](https://developer.apple.com/games/game-porting-toolkit/) (GPTK 4).
+**Black Ops: Cold War, Black Ops 6 and Modern Warfare 4 require macOS 27 or later.** On macOS 15 and 26, the other games below can use Rosetta 2 with [Game Porting Toolkit 4](https://developer.apple.com/games/game-porting-toolkit/) (GPTK 4).
 
 | Game | macOS 15 and 26 | macOS 27+ |
 |:---|:---|:---|
 | Modern Warfare (2019) | Rosetta 2 | **Rosetta 2** or CrossArch |
 | Warzone · Verdansk 1.44 | Rosetta 2 or FEX | **Rosetta 2**, CrossArch or FEX |
 | Warzone · Caldera 1.64 | Rosetta 2 | **Rosetta 2** or CrossArch |
+| Black Ops: Cold War | Unavailable | **CrossArch** only |
+| Black Ops 6 | Unavailable | **CrossArch** only |
 | Black Ops 7 | Rosetta 2 | **CrossArch** or Rosetta 2 |
 | Modern Warfare 4 | Unavailable | **CrossArch** only |
 
 To enable CrossArch on macOS 27+, import the full GPTK 4 disk image once in any supported game’s settings. **Automatic** then selects the engine in **bold**.
 
+**Why macOS 27+ is required for Cold War, Black Ops 6 and Modern Warfare 4:** Apple’s `CrossArchitecture.framework` requires macOS 27+ (`minos 27.0`), and these three titles rely on Wine 12 ARM64EC kernel support (`Randgrid.sys`) and/or CrossArch JIT single-step and instruction-rewrite hooks that Rosetta 2 does not expose.  
+**Why MW2019, Warzone and Black Ops 7 also run on macOS 15–26:** Apple’s `D3DMetal.framework` supports macOS 14+ (`minos 14.0`), so those titles run under Rosetta 2 with Wine 11 x86_64 and Metal 3 on macOS 15–26, and can also use CrossArch + Metal 4 on macOS 27+.
+
 CrossArch is experimental for MW2019 and Warzone. Driverless builds of Verdansk 1.44 can also use FEX + Mullion without GPTK 4. [Engine setup](docs/SETUP.md#graphics-and-engines)
 
 ## Games and performance
 
-**20 titles** across Steam, Battle.net, Plutonium, community clients and offline play. Tests used a MacBook Pro with M1 Pro at 1440p and 160 Hz unless marked otherwise. Results vary by mode, map and settings.
+**22 titles** across Steam, Battle.net, Plutonium, community clients and offline play. Tests used a MacBook Pro with M1 Pro at 1440p and 160 Hz unless marked otherwise. Results vary by mode, map and settings.
 
 | Game | Sources and clients | M1 Pro FPS | Modes and options |
 |:---|:---|---:|:---|
@@ -142,6 +151,8 @@ CrossArch is experimental for MW2019 and Warzone. Driverless builds of Verdansk 
 | **Black Ops 4** (2018) | Battle.net · Shield | **≈62** | 1080p scale. Offline Zombies, Multiplayer and Blackout |
 | **Modern Warfare** (2019) | Offline · IW8-Mod | **68.6**&nbsp;/&nbsp;**72.0** | 1080p campaign / local bots. Warzone below |
 | **MW2 Campaign Remastered** (2020) | Battle.net · H2-Mod · Offline | **≈100** | Campaign and offline file check |
+| **Black Ops: Cold War** (2020) | Offline · T9 Mod | **Plays** | 1080p with CrossArch, MetalFX and T9 Mod Manager |
+| **Black Ops 6** (2024) | Offline | **42–49** | 1080p campaign with CrossArch and MetalFX |
 | **Black Ops 7** (2025) | Kronos in Steam Library | **36.0** | 1080p Zombies sample. Select packs and languages |
 | **Modern Warfare 4** (2026) | Offline | **34.5–37.3** | 1080p campaign with CrossArch and MetalFX |
 
@@ -157,6 +168,10 @@ CrossArch is experimental for MW2019 and Warzone. Driverless builds of Verdansk 
 **Modern Warfare Remastered.** The player reported 150–160 FPS. Resolution and graphics settings were not recorded.
 
 **Modern Warfare (2019) and Warzone.** Each average covers about two minutes at 1080p on a 16 GB M1 Pro. Rosetta 2 ran Fog of War, Hackney Yard with three bots and Caldera 1.64 at Industrial Docks. CrossArch ran Verdansk 1.44 at Karst Bridge. Stutters can occur. Caldera can lose the 3D scene while the HUD stays visible. Warzone gameplay on 1.67 is unverified.
+
+**Black Ops: Cold War.** Runs on Wine 12 ARM64 with CrossArch, Metal 4 and MetalFX Temporal, standalone or alongside T9 Mod Manager. Menus pace at 60 FPS and inactive windows drop to 15 FPS via Siliconium’s Reflex sleep hook.
+
+**Black Ops 6.** The Most Wanted figures come from 1080p campaign play on a 16 GB M1 Pro with CrossArch, Metal 4 and MetalFX Temporal. The offline campaign requires CrossArch. Menus pace at 60 FPS and unfocused windows drop to 5 FPS via Siliconium’s Reflex sleep hook.
 
 **Black Ops 7.** The Astra Malorum sample used a warm shader cache with frame generation off. Kronos supports individual packs and languages. The [graphics settings](docs/assets/settings-bo7.png) include MetalFX Temporal and Bridgeplay 2x frame generation. Automatic uses Wine 12 ARM64 and Metal 4 on compatible Macs, with Rosetta 2 as a fallback. Warzone in Black Ops 7 can still crash.
 
@@ -207,15 +222,16 @@ Select a screenshot for the full-size view. These images include frames from Sil
 
 <p align="center">
   <a href="docs/assets/mw2cr-the-pit.jpg"><img src="docs/assets/mw2cr-the-pit.jpg" width="32%" alt="MW2 Campaign Remastered"></a>
-  <a href="docs/assets/bo7-zombies-astra-metal4.jpg"><img src="docs/assets/bo7-zombies-astra-metal4.jpg" width="32%" alt="Black Ops 7"></a>
-  <a href="docs/assets/mw4-gameplay-metal4.jpg"><img src="docs/assets/mw4-gameplay-metal4.jpg" width="32%" alt="Modern Warfare 4"></a><br>
-  <sub>MW2 Campaign Remastered · Black Ops 7 · Modern Warfare 4</sub>
+  <a href="docs/assets/bo6-gameplay-metal4.jpg"><img src="docs/assets/bo6-gameplay-metal4.jpg" width="32%" alt="Black Ops 6"></a>
+  <a href="docs/assets/bo7-zombies-astra-metal4.jpg"><img src="docs/assets/bo7-zombies-astra-metal4.jpg" width="32%" alt="Black Ops 7"></a><br>
+  <sub>MW2 Campaign Remastered · Black Ops 6 · Black Ops 7</sub>
 </p>
 
 <p align="center">
-  <a href="docs/assets/warzone-verdansk.jpg"><img src="docs/assets/warzone-verdansk.jpg" width="49%" alt="Warzone in Verdansk"></a>
-  <a href="docs/assets/warzone-caldera.jpg"><img src="docs/assets/warzone-caldera.jpg" width="49%" alt="Warzone in Caldera"></a><br>
-  <sub>Warzone in Verdansk · Warzone in Caldera</sub>
+  <a href="docs/assets/mw4-gameplay-metal4.jpg"><img src="docs/assets/mw4-gameplay-metal4.jpg" width="32%" alt="Modern Warfare 4"></a>
+  <a href="docs/assets/warzone-verdansk.jpg"><img src="docs/assets/warzone-verdansk.jpg" width="32%" alt="Warzone in Verdansk"></a>
+  <a href="docs/assets/warzone-caldera.jpg"><img src="docs/assets/warzone-caldera.jpg" width="32%" alt="Warzone in Caldera"></a><br>
+  <sub>Modern Warfare 4 · Warzone in Verdansk · Warzone in Caldera</sub>
 </p>
 
 [Full gallery](docs/SCREENSHOTS.md) · [Library and settings previews](docs/SCREENSHOTS.md#libraries) · [Gameplay video](docs/assets/showcase.mp4)
@@ -251,7 +267,7 @@ Right-click Call of Duty 4 in Steam and choose **Manage → CD Keys**. Enter you
 </details>
 
 <details>
-<summary><b>Which settings should I use for Warzone, MW2019, Black Ops 7 or MW4?</b></summary>
+<summary><b>Which settings should I use for Warzone, MW2019, Cold War, Black Ops 6, Black Ops 7 or MW4?</b></summary>
 
 Start with Automatic. See the [engine guide](docs/SETUP.md#graphics-and-engines) for Black Ops 7 and MW4, or the [MW2019 and Warzone guide](docs/SETUP.md#modern-warfare-and-warzone) for version requirements, engines and private matches.
 

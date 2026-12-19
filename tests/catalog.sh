@@ -13,6 +13,8 @@ printf 'Source\tGame\tMode\tExecutable or action\tMods\tAppID\tAPI\tFamily\tInpu
 while IFS=$'\t' read -r source game mode exe mods; do
   printf '%s\t%s\t%s\t%s\t%s' "$source" "$game" "$mode" "$exe" "$mods"
   case "$source:$game" in
+    Own:coldwar) [ "$mode:$exe" = "play:BlackOpsColdWar.exe" ] && [ -f "$kit/coldwar.sh" ] || exit 1 ;;
+    Own:bo6) [ "$mode:$exe" = "sp:sp24/sp24-cod.exe" ] && [ -f "$kit/bo6.sh" ] || exit 1 ;;
     Own:mw19) [ -f "$kit/mw19.sh" ] ;;
     Own:mw4) [ -f "$kit/mw4.sh" ] ;;
     Steam:*|Own:*)

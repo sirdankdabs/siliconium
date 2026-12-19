@@ -1,0 +1,764 @@
+# Siliconium: Call of Duty: Black Ops 6 Campaign (sp24-cod.exe)
+# Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (Metal 4) runtime helpers.
+# Strictly isolated to BO6's private engine, prefix, cache, and Metal shader directory.
+# Only reads shared downloads/GPTK4/overlay; never modifies any other title or game files.
+
+bo6_ca_wine_version="wine-macfixes-11.23-build7-macos-arm64"
+bo6_ca_wine_url="https://github.com/callumgare/wine-mac-builds/releases/download/${bo6_ca_wine_version}/${bo6_ca_wine_version}.tar.xz"
+bo6_ca_wine_sha256="8e927ee9cb8aa65085f4e354042c2a52ac076a5380bafd7977c8e4ba314721c0"
+
+bo6_load_shared_tools() {
+  if [ -n "${kit:-}" ] && [ -f "$kit/tools/digest.sh" ]; then
+    . "$kit/tools/digest.sh"
+  fi
+  if ! declare -F sil_digest_file >/dev/null 2>&1; then
+    sil_digest_file() {
+      local out
+      if out=$(/usr/bin/openssl dgst -sha256 -r "$1" 2>/dev/null) &&
+         [[ "${out%% *}" =~ ^[0-9a-f]{64}$ ]]; then
+        printf '%s\n' "${out%% *}"
+      else
+        out=$(/usr/bin/shasum -a 256 < "$1") || return 1
+        printf '%s\n' "${out%% *}"
+      fi
+    }
+  fi
+  if ! declare -F sil_digest_files >/dev/null 2>&1; then
+    sil_digest_files() {
+      local out f
+      for f in "$@"; do
+        case "$f" in *\\*|*$'\n'*) /usr/bin/shasum -a 256 "$@"; return $? ;; esac
+      done
+      if out=$(/usr/bin/openssl dgst -sha256 -r "$@" 2>/dev/null) &&
+         [[ "$out" =~ ^[0-9a-f]{64}\ \* ]]; then
+        printf '%s\n' "$out" | LC_ALL=C /usr/bin/sed 's/ \*/  /'
+      else
+        /usr/bin/shasum -a 256 "$@"
+      fi
+    }
+  fi
+  if [ -n "${kit:-}" ] && [ -f "$kit/tools/engine-swap.sh" ]; then
+    . "$kit/tools/engine-swap.sh"
+  fi
+  if ! declare -F sil_recover_engine >/dev/null 2>&1; then
+    sil_recover_engine() {
+      local live=$1
+      if [ ! -e "$live" ] && [ -d "$live.old" ]; then
+        mv "$live.old" "$live" || return 1
+      fi
+    }
+  fi
+  if ! declare -F sil_replace_engine >/dev/null 2>&1; then
+    sil_replace_engine() {
+      local live=$1 staged=$2 marker=${3:-.sil-bo6-ca-sig} loader=${4:-bin/wine}
+      [ -s "$staged/$marker" ] && [ -x "$staged/$loader" ] || return 1
+      sil_recover_engine "$live" || return 1
+      if [ -d "$live" ]; then
+        rm -rf "$live.old" || return 1
+        mv "$live" "$live.old" || return 1
+      fi
+      if ! mv "$staged" "$live"; then
+        sil_recover_engine "$live" || return 1
+        return 1
+      fi
+      rm -rf "$live.old"
+    }
+  fi
+  if [ -n "${kit:-}" ] && [ -f "$kit/tools/crossarch-prefix.sh" ]; then
+    . "$kit/tools/crossarch-prefix.sh"
+  fi
+}
+
+bo6_macos_version() {
+  if [ "${BO6_OS_VERSION+x}" = x ]; then
+    printf '%s\n' "$BO6_OS_VERSION"
+  else
+    SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null || echo "15.0"
+  fi
+}
+
+bo6_macos_major() {
+  local v
+  v=$(bo6_macos_version)
+  v=${v%%.*}
+  case "$v" in ''|*[!0-9]*) v=15 ;; esac
+  printf '%s\n' "$v"
+}
+
+bo6_macos_is_27_3_plus() {
+  local v=${1:-} re='^([0-9]+)\.([0-9]+)'
+  [ -n "$v" ] || v=$(bo6_macos_version)
+  v=${v#v}
+  if [[ "$v" =~ $re ]]; then
+    local maj=$((10#${BASH_REMATCH[1]})) min=$((10#${BASH_REMATCH[2]}))
+    [ "$maj" -gt 27 ] || { [ "$maj" -eq 27 ] && [ "$min" -ge 3 ]; }
+    return $?
+  fi
+  return 1
+}
+
+bo6_os_build() {
+  local raw="" clean=""
+  if [ "${BO6_OS_BUILD+x}" = x ]; then
+    raw="$BO6_OS_BUILD"
+  elif type sysctl >/dev/null 2>&1; then
+    raw=$(sysctl -n kern.osversion 2>/dev/null || true)
+  elif [ -x /usr/sbin/sysctl ]; then
+    raw=$(/usr/sbin/sysctl -n kern.osversion 2>/dev/null || true)
+  fi
+  clean=$(printf '%s' "$raw" | LC_ALL=C tr -cd 'A-Za-z0-9')
+  [ -n "$clean" ] && printf '%s\n' "$clean"
+  return 0
+}
+
+bo6_gptk4_bin() {
+  local gdir="${bo6_gptk4_dir:-${gptk:-${home:-}/cache/gptk4}}"
+  local fw="$gdir/D3DMetal.framework"
+  if [ -f "$fw/Versions/A/D3DMetal" ]; then
+    printf '%s\n' "$fw/Versions/A/D3DMetal"
+  elif [ -f "$fw/D3DMetal" ]; then
+    printf '%s\n' "$fw/D3DMetal"
+  fi
+}
+
+bo6_gptk4_ca_bin() {
+  local gdir="${bo6_gptk4_dir:-${gptk:-${home:-}/cache/gptk4}}"
+  local fw="$gdir/CrossArchitecture.framework"
+  if [ -s "$fw/Versions/A/CrossArchitecture" ]; then
+    printf '%s\n' "$fw/Versions/A/CrossArchitecture"
+  elif [ -s "$fw/CrossArchitecture" ]; then
+    printf '%s\n' "$fw/CrossArchitecture"
+  fi
+}
+
+bo6_has_metalfx_dll() {
+  local gdir="${1:-${bo6_gptk4_dir:-${gptk:-${home:-}/cache/gptk4}}}"
+  [ -s "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll" ]
+}
+
+bo6_gptk4_version() {
+  local gdir="${bo6_gptk4_dir:-${gptk:-${home:-}/cache/gptk4}}"
+  local bin
+  bin=$(bo6_gptk4_bin)
+  [ -n "$bin" ] || return 0
+  if [ -f "$gdir/VERSION" ]; then
+    tr -d '\r\n' < "$gdir/VERSION"
+    printf '\n'
+    return 0
+  fi
+  /usr/bin/strings "$bin" 2>/dev/null | awk '/PROJECT:D3DMetal-/ && !found { sub(/.*PROJECT:/, ""); print; found=1 }'
+}
+
+bo6_gptk4_is_older_than_4_0b4() {
+  local v=${1:-} re='^([0-9]+)\.([0-9]+)(\.([0-9]+))?(([ab]|rc)([0-9]+))?($|[^0-9])'
+  v=${v#D3DMetal-}
+  local maj min patch=0 tag="" pre=0
+  if [[ "$v" =~ $re ]]; then
+    maj=$((10#${BASH_REMATCH[1]}))
+    min=$((10#${BASH_REMATCH[2]}))
+    [ -n "${BASH_REMATCH[4]:-}" ] && patch=$((10#${BASH_REMATCH[4]}))
+    tag="${BASH_REMATCH[6]:-}"
+    [ -n "${BASH_REMATCH[7]:-}" ] && pre=$((10#${BASH_REMATCH[7]}))
+    [ "$maj" -lt 4 ] && return 0
+    [ "$maj" -gt 4 ] && return 1
+    [ "$min" -gt 0 ] && return 1
+    [ "$patch" -gt 0 ] && return 1
+    case "$tag" in
+      a) return 0 ;;
+      b) [ "$pre" -lt 4 ] && return 0 || return 1 ;;
+      rc|"") return 1 ;;
+    esac
+  fi
+  return 1
+}
+
+bo6_gptk4_is_newer_than_4_0b4() {
+  local v=${1:-} re='^([0-9]+)\.([0-9]+)(\.([0-9]+))?(([ab]|rc)([0-9]+))?($|[^0-9])'
+  v=${v#D3DMetal-}
+  local maj min patch=0 tag="" pre=0
+  if [[ "$v" =~ $re ]]; then
+    maj=$((10#${BASH_REMATCH[1]}))
+    min=$((10#${BASH_REMATCH[2]}))
+    [ -n "${BASH_REMATCH[4]:-}" ] && patch=$((10#${BASH_REMATCH[4]}))
+    tag="${BASH_REMATCH[6]:-}"
+    [ -n "${BASH_REMATCH[7]:-}" ] && pre=$((10#${BASH_REMATCH[7]}))
+    [ "$maj" -gt 4 ] && return 0
+    [ "$maj" -lt 4 ] && return 1
+    [ "$min" -gt 0 ] && return 0
+    [ "$patch" -gt 0 ] && return 0
+    case "$tag" in
+      a) return 1 ;;
+      b) [ "$pre" -gt 4 ] && return 0 || return 1 ;;
+      rc|"") return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+bo6_warn_gptk4_compat() {   # <gptk4_ver> <ca_abi> [log_file] [os_ver] [use_ca_nop]
+  local ver=${1:-} abi=${2:-} logf=${3:-} os_ver=${4:-} use_nop=${5:-1}
+  local warned=1
+  [ -n "$os_ver" ] || os_ver=$(bo6_macos_version)
+  if bo6_macos_is_27_3_plus "$os_ver" && bo6_gptk4_is_older_than_4_0b4 "$ver"; then
+    if declare -F step >/dev/null 2>&1; then
+      step "Warning: Imported Apple GPTK 4 (${ver}) is older than 4.0b4 on macOS ${os_ver}. Re-import GPTK 4.0b4+ to avoid macOS 27.3+ Metal 4 and CrossArchitecture crashes."
+    fi
+    if [ -n "$logf" ] && [ ! -L "$logf" ]; then
+      printf '%s WARNING: imported Apple GPTK 4 (%s) is older than 4.0b4 on macOS %s; re-import GPTK 4.0b4+.\n' \
+        "$(date +%FT%T)" "$ver" "$os_ver" >> "$logf" 2>/dev/null || true
+    fi
+    warned=0
+  fi
+  if [ "$use_nop" = "1" ] && { [ -z "$abi" ] || [ "$abi" = "standard" ]; } && bo6_gptk4_is_newer_than_4_0b4 "$ver"; then
+    if declare -F step >/dev/null 2>&1; then
+      step "Warning: Apple GPTK 4 (${ver}) did not match bo6-crossarch-abi.sh (pinned to 4.0b4); falling back to standard ABI (Tier B CrossArchitecture hooks disabled)."
+    fi
+    if [ -n "$logf" ] && [ ! -L "$logf" ]; then
+      printf '%s WARNING: bo6-crossarch-abi.sh fell back to standard ABI on newer GPTK 4 (%s); Tier B CrossArchitecture translator hooks are disabled until hashes are updated.\n' \
+        "$(date +%FT%T)" "$ver" >> "$logf" 2>/dev/null || true
+    fi
+    warned=0
+  fi
+  return "$warned"
+}
+
+bo6_has_gptk4_crossarch() {
+  local gdir="${bo6_gptk4_dir:-${gptk:-${home:-}/cache/gptk4}}"
+  local ov="${bo6_ca_overlay:-${overlay:-${kit:-}/payload/bo7/crossarch-overlay.tar.xz}}"
+  [ "$(bo6_macos_major)" -ge 27 ] &&
+    [ -n "$(bo6_gptk4_bin)" ] &&
+    [ -d "$gdir/CrossArchitecture.framework" ] &&
+    [ -n "$(bo6_gptk4_ca_bin)" ] &&
+    [ -f "$gdir/external/libd3dshared.dylib" ] &&
+    [ -f "$gdir/wine/aarch64-unix/libcrossarchitecture.so" ] &&
+    [ -f "$gdir/wine/aarch64-windows/libcrossarchitecture.dll" ] &&
+    [ -f "$gdir/wine/aarch64-windows/dxgi.dll" ] &&
+    [ -f "$gdir/wine/aarch64-windows/d3d12core.dll" ] &&
+    [ -f "$gdir/wine/aarch64-windows/d3d12.dll" ] &&
+    [ -f "$ov" ]
+}
+
+bo6_check_platform() {
+  local is_arm64 os_ver os_major
+  is_arm64=$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)
+  if [ "$is_arm64" != "1" ] && [ "$(uname -m 2>/dev/null || true)" != "arm64" ]; then
+    die "Call of Duty: Black Ops 6 Campaign requires an Apple Silicon Mac (M1 or newer)."
+  fi
+  os_ver=$(bo6_macos_version)
+  os_major=${os_ver%%.*}
+  case "$os_major" in ''|*[!0-9]*) os_major=0 ;; esac
+  if [ "$os_major" -lt 27 ]; then
+    die "Call of Duty: Black Ops 6 Campaign requires macOS 27+ with Apple Game Porting Toolkit 4 CrossArchitecture (detected macOS ${os_ver}). Its Ricochet kernel driver (Randgrid.sys) relies on Wine 12 CrossArchitecture kernel routines."
+  fi
+  if [ -z "$(bo6_gptk4_bin)" ]; then
+    die "Apple Game Porting Toolkit 4 (D3DMetal 4 + CrossArchitecture) is required for Call of Duty: Black Ops 6 Campaign. Click Import GPTK 4… in Black Ops 6 Settings to import your Apple Developer GPTK 4 .dmg."
+  fi
+  if ! bo6_has_gptk4_crossarch; then
+    die "Apple GPTK 4 CrossArchitecture.framework is missing or incomplete. Re-import your Apple Developer GPTK 4 .dmg in Black Ops 6 Settings so CrossArchitecture.framework and ARM64 D3DMetal modules are staged."
+  fi
+}
+
+bo6_prefix_dirs() {   # <private prefix> (may not exist on first launch)
+  local dir
+  for dir in "$1" "$1/drive_c" "$1/drive_c/users" "$1/drive_c/windows" \
+             "$1/drive_c/windows/system32" "$1/drive_c/windows/system32/drivers" \
+             "$1/drive_c/windows/syswow64"; do
+    [[ ! -L "$dir" && ( ! -e "$dir" || -d "$dir" ) ]] || return 1
+  done
+}
+
+# Atomic symlink-safe module copy: never follows a symlink or overwrites hard-linked files.
+bo6_sync_module() (   # <source> <destination>
+  local temp
+  [[ -f "$1" && ! -L "$2" && ( ! -e "$2" || -f "$2" ) ]] || return 1
+  cmp -s "$1" "$2" 2>/dev/null && return 0
+  temp=$(mktemp "${2%/*}/.bo6-module.XXXXXX") || return 1
+  trap 'rm -f "$temp"' EXIT
+  cp -p "$1" "$temp" && cmp -s "$1" "$temp" && mv -f "$temp" "$2"
+)
+
+# Export D3DMetal 4 + MetalFX Temporal + chip-aware IR safety flags + isolated shader cache.
+# Safe to call standalone in unit tests (reads sysctl/sw_vers directly so mocks take effect).
+bo6_graphics() {
+  local os_major cpu_brand gen fast_ir=0 bc_def=1 nan_def=0 drawables=3 cache_tag os_build=""
+  local eng="${bo6_ca_engine:-${engine:-${home:-}/cache/bo6-crossarch-engine}}"
+  local gdir="${bo6_gptk4_dir:-${gptk:-${home:-}/cache/gptk4}}"
+
+  os_major=$(bo6_macos_major)
+  if [ "$os_major" -lt 27 ]; then
+    export D3DM_MTL4=0
+  elif [ "${BO6_D3DM_MTL4:-}" = "0" ]; then
+    export D3DM_MTL4=0
+  else
+    export D3DM_MTL4=1
+  fi
+
+  if [ "${BO6_METALFX:-}" = "0" ]; then
+    export D3DM_ENABLE_METALFX=0
+  else
+    export D3DM_ENABLE_METALFX=1
+  fi
+  if [ "$D3DM_ENABLE_METALFX" = "1" ] && [ -d "$gdir/wine/aarch64-windows" ] && ! bo6_has_metalfx_dll "$gdir"; then
+    export D3DM_ENABLE_METALFX=0
+    if declare -F step >/dev/null 2>&1; then
+      step "Warning: Apple GPTK 4 is missing nvngx-on-metalfx.dll; disabling MetalFX (DLSS) for this session."
+    fi
+    if [ -n "${home:-}" ] && [ -d "$home/logs" ] && [ ! -L "$home/logs" ] && [ ! -L "$home/logs/bo6.log" ]; then
+      printf '%s WARNING: Apple GPTK 4 is missing nvngx-on-metalfx.dll; disabling D3DM_ENABLE_METALFX=0 to prevent startup crash.\n' \
+        "$(date +%FT%T)" >> "$home/logs/bo6.log" 2>/dev/null || true
+    fi
+  fi
+  export D3DM_SUPPORT_DXR=0
+  export D3DM_NVNGX_PATH='C:\windows\system32'
+
+  cpu_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "")
+  gen=$(printf '%s\n' "$cpu_brand" | sed -nE 's/.*Apple M([0-9]+).*/\1/p')
+  case "$gen" in ''|*[!0-9]*) gen="${chip_gen:-1}" ;; esac
+  case "$gen" in ''|*[!0-9]*) gen=1 ;; esac
+
+  if [ "${BO6_D3DM_FAST_IR:-0}" = "1" ]; then
+    fast_ir=1
+    bc_def=0
+    nan_def=0
+  else
+    bc_def=1
+    if [ "$gen" -ge 2 ]; then
+      nan_def=1
+    else
+      nan_def=0
+    fi
+  fi
+
+  case "${BO6_D3DM_BOUNDS_CHECK:-}" in
+    0|1) export D3DM_BOUNDS_CHECK="$BO6_D3DM_BOUNDS_CHECK" ;;
+    *)   export D3DM_BOUNDS_CHECK="$bc_def" ;;
+  esac
+  case "${BO6_D3DM_SAMPLE_NAN_TO_ZERO:-}" in
+    0|1) export D3DM_SAMPLE_NAN_TO_ZERO="$BO6_D3DM_SAMPLE_NAN_TO_ZERO" ;;
+    *)   export D3DM_SAMPLE_NAN_TO_ZERO="$nan_def" ;;
+  esac
+  case "${BO6_D3DM_FLUSH_POS_INF_TO_NAN:-}" in
+    0|1) export D3DM_FLUSH_POS_INF_TO_NAN="$BO6_D3DM_FLUSH_POS_INF_TO_NAN" ;;
+    *)   export D3DM_FLUSH_POS_INF_TO_NAN="$nan_def" ;;
+  esac
+  case "${BO6_D3DM_POSITION_INVARIANCE:-}" in
+    0|1) export D3DM_POSITION_INVARIANCE="$BO6_D3DM_POSITION_INVARIANCE" ;;
+    *)   export D3DM_POSITION_INVARIANCE=0 ;;
+  esac
+
+  if [ -n "${BO6_D3DM_EXE_OVERRIDE:-}" ]; then
+    export D3DM_EXE_OVERRIDE="$BO6_D3DM_EXE_OVERRIDE"
+  elif [ "${BO6_FLUSH_FRAG_NAN:-1}" = "0" ]; then
+    export D3DM_EXE_OVERRIDE="BO6-Siliconium-CA"
+  else
+    export D3DM_EXE_OVERRIDE="gotg.exe"
+  fi
+
+  # Keep experimental LLVM/AIR overrides unset by default (opt-in via BO6_*=1).
+  if [ "${BO6_AIR_DISCARD_NORETURN:-0}" != "0" ]; then
+    export AIR_DISCARD_FRAGMENT_NORETURN="$BO6_AIR_DISCARD_NORETURN"
+  else
+    unset AIR_DISCARD_FRAGMENT_NORETURN
+  fi
+  if [ "${BO6_METALFE_REASSOCIATE:-0}" != "0" ]; then
+    export METALFE_EARLY_REASSOCIATE="$BO6_METALFE_REASSOCIATE"
+  else
+    unset METALFE_EARLY_REASSOCIATE
+  fi
+  if [ "${BO6_AGX3_HOIST:-0}" != "0" ]; then
+    export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$BO6_AGX3_HOIST"
+  else
+    unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF
+  fi
+
+  # Triple-buffering default (3) smooths 1% lows and MetalFX / DLSS-FG pacing; configurable 2|3.
+  # Honor BO6_CA_DRAWABLES (written by SwiftUI settings) first, falling back to BO6_MAX_DRAWABLES.
+  case "${BO6_CA_DRAWABLES:-}" in
+    2|3) drawables="$BO6_CA_DRAWABLES" ;;
+    *)
+      case "${BO6_MAX_DRAWABLES:-}" in
+        2|3) drawables="$BO6_MAX_DRAWABLES" ;;
+      esac
+      ;;
+  esac
+  export WINE_METAL_MAX_DRAWABLES="$drawables"
+
+  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
+  export CX_APPLEGPTK_LIBD3DSHARED_PATH="$eng/lib/external/libd3dshared.dylib"
+  export MVK_CONFIG_LOG_LEVEL="${MVK_CONFIG_LOG_LEVEL:-0}"
+
+  cache_tag="mtl${D3DM_MTL4}.bc${D3DM_BOUNDS_CHECK}"
+  if [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != "0" ] || [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != "0" ]; then
+    cache_tag="${cache_tag}.nan1"
+  fi
+  if [ "${D3DM_POSITION_INVARIANCE:-0}" != "0" ]; then
+    cache_tag="${cache_tag}.pi1"
+  fi
+  if [ "${D3DM_EXE_OVERRIDE:-gotg.exe}" != "gotg.exe" ]; then
+    cache_tag="${cache_tag}.ov1"
+  fi
+  if [ "${BO6_SKIP_TESS:-0}" = "1" ]; then
+    cache_tag="${cache_tag}.nt1"
+  fi
+  if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
+    cache_tag="${cache_tag}.opt1"
+  fi
+  os_build=$(bo6_os_build)
+  if [ -n "$os_build" ]; then
+    cache_tag="${cache_tag}.os${os_build}"
+  fi
+  export DIRHELPER_USER_DIR_SUFFIX="${BO6_CACHE_SUFFIX:-io.siliconium.bo6.crossarch.${cache_tag}}"
+}
+
+bo6_controllers() {
+  # winedevice.exe is a background LSUIElement service: enable GCController
+  # background event delivery so SDL2's MFI driver works without foreground focus.
+  export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS="${SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:-1}"
+  if [ -z "${SDL_JOYSTICK_HIDAPI+x}" ]; then
+    # Without macOS Input Monitoring, SDL2's HIDAPI driver claims PS4/PS5/Switch
+    # away from GCController (MFI) and then fails to open Bluetooth HID with
+    # kIOReturnNotPermitted. Fall back to MFI + IOKit when not granted.
+    if /usr/bin/python3 -I -c 'import ctypes, sys; cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"); cg.CGPreflightListenEventAccess.restype = ctypes.c_bool; sys.exit(0 if cg.CGPreflightListenEventAccess() else 1)' 2>/dev/null; then
+      export SDL_JOYSTICK_HIDAPI_PS4="${SDL_JOYSTICK_HIDAPI_PS4:-1}"
+      export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE="${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:-1}"
+      export SDL_JOYSTICK_HIDAPI_PS5="${SDL_JOYSTICK_HIDAPI_PS5:-1}"
+      export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE="${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE:-1}"
+      export SDL_JOYSTICK_HIDAPI_SWITCH="${SDL_JOYSTICK_HIDAPI_SWITCH:-1}"
+    else
+      export SDL_JOYSTICK_HIDAPI=0
+    fi
+  fi
+}
+
+bo6_crossarch_engine_sig() {
+  local gdir="${bo6_gptk4_dir:-${gptk:-${home:-}/cache/gptk4}}"
+  local ov="${bo6_ca_overlay:-${overlay:-${kit:-}/payload/bo7/crossarch-overlay.tar.xz}}"
+  local ca_bin opt_dll sig_files=()
+  bo6_load_shared_tools
+  ca_bin=$(bo6_gptk4_ca_bin)
+  sig_files=(
+    "$ov"
+    "$gdir/external/libd3dshared.dylib"
+    "$gdir/wine/aarch64-unix/libcrossarchitecture.so"
+    "$gdir/wine/aarch64-windows/libcrossarchitecture.dll"
+    "$gdir/wine/aarch64-windows/dxgi.dll"
+    "$gdir/wine/aarch64-windows/d3d12core.dll"
+    "$gdir/wine/aarch64-windows/d3d12.dll"
+  )
+  [ -n "$ca_bin" ] && sig_files+=("$ca_bin")
+  for opt_dll in nvapi64.dll nvngx-on-metalfx.dll; do
+    if [ -f "$gdir/wine/aarch64-windows/$opt_dll" ]; then
+      sig_files+=("$gdir/wine/aarch64-windows/$opt_dll")
+    fi
+  done
+  {
+    printf 'bo6-ca-v2\n%s\n' "$bo6_ca_wine_sha256"
+    cat "$gdir/VERSION" 2>/dev/null || true
+    sil_digest_files "${sig_files[@]}"
+  } | /usr/bin/openssl dgst -sha256 -r | awk '{print $1}'
+}
+
+bo6_ensure_crossarch_engine() (
+  set -euo pipefail
+  local eng="${bo6_ca_engine:-${engine:-$home/cache/bo6-crossarch-engine}}"
+  local cdir="${bo6_ca_cache:-${cache:-$home/cache/bo6-crossarch}}"
+  local gdir="${bo6_gptk4_dir:-${gptk:-$home/cache/gptk4}}"
+  local ov="${bo6_ca_overlay:-${overlay:-$kit/payload/bo7/crossarch-overlay.tar.xz}}"
+  local archive="${bo6_ca_wine_version}.tar.xz"
+  local dl_cache="$home/cache/bo7-crossarch-downloads"
+  local tar_file="$dl_cache/$archive"
+  local sig_expected stage="" top unix windows f bn got_sha
+
+  bo6_has_gptk4_crossarch || die "Native ARM64 CrossArchitecture requires macOS 27+ and Apple GPTK 4 (with CrossArchitecture.framework)."
+  bo6_load_shared_tools
+  sil_recover_engine "$eng" || die "Could not recover previous Black Ops 6 CrossArchitecture engine."
+
+  sig_expected=$(bo6_crossarch_engine_sig)
+  [[ "$sig_expected" =~ ^[0-9a-f]{64}$ ]] || die "Could not compute Black Ops 6 engine integrity signature."
+
+  if [ -x "$eng/bin/wine" ] &&
+     [ -x "$eng/bin/wineserver" ] &&
+     [ -f "$eng/.sil-bo6-ca-sig" ] &&
+     [ "$(cat "$eng/.sil-bo6-ca-sig" 2>/dev/null || true)" = "$sig_expected" ] &&
+     [ -d "$eng/lib/wine/aarch64-unix/wine.app" ] &&
+     [ "$eng/lib/external/CrossArchitecture.framework" -ef "$gdir/CrossArchitecture.framework" ] &&
+     [ "$eng/lib/external/D3DMetal.framework" -ef "$gdir/D3DMetal.framework" ] &&
+     [ "$eng/lib/wine/aarch64-unix/d3d12.so" -ef "$gdir/external/libd3dshared.dylib" ] &&
+     cmp -s "$eng/lib/wine/aarch64-unix/libcrossarchitecture.so" "$gdir/wine/aarch64-unix/libcrossarchitecture.so" &&
+     cmp -s "$eng/lib/wine/aarch64-windows/libcrossarchitecture.dll" "$gdir/wine/aarch64-windows/libcrossarchitecture.dll" &&
+     cmp -s "$eng/lib/wine/aarch64-windows/dxgi.dll" "$gdir/wine/aarch64-windows/dxgi.dll" &&
+     cmp -s "$eng/lib/wine/aarch64-windows/d3d12core.dll" "$gdir/wine/aarch64-windows/d3d12core.dll" &&
+     cmp -s "$eng/lib/wine/aarch64-windows/d3d12.dll" "$gdir/wine/aarch64-windows/d3d12.dll" &&
+     { [ ! -f "$gdir/wine/aarch64-windows/nvapi64.dll" ] || cmp -s "$eng/lib/wine/aarch64-windows/nvapi64.dll" "$gdir/wine/aarch64-windows/nvapi64.dll"; } &&
+     { [ ! -f "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll" ] || cmp -s "$eng/lib/wine/aarch64-windows/nvngx-on-metalfx.dll" "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll"; }; then
+    return 0
+  fi
+
+  mkdir -p "$home/cache" "$cdir"
+  stage=$(mktemp -d "$eng.tmp.XXXXXX") || die "Could not create CrossArchitecture staging folder."
+  trap 'if [[ -n "${stage:-}" && "$stage" == "$eng".tmp.?????? ]]; then /bin/rm -rf "$stage"; fi' EXIT
+
+  if [ ! -f "$tar_file" ] || [ "$(sil_digest_file "$tar_file" 2>/dev/null || true)" != "$bo6_ca_wine_sha256" ]; then
+    tar_file="$cdir/$archive"
+    if [ ! -f "$tar_file" ] || [ "$(sil_digest_file "$tar_file" 2>/dev/null || true)" != "$bo6_ca_wine_sha256" ]; then
+      if declare -F step >/dev/null 2>&1; then
+        step "Downloading Signed ARM64 Wine Runtime for CrossArchitecture (one-time · 172 MB)"
+      fi
+      if [ -f "$kit/tools/dl-progress.sh" ]; then
+        . "$kit/tools/dl-progress.sh"
+        sil_curl_progress "Downloading Native ARM64 Wine Runtime" 172 "$stage/package" \
+          --proto '=https' -fsSL --retry 3 "$bo6_ca_wine_url" ||
+          die "Failed to download signed ARM64 Wine runtime."
+      else
+        curl --proto '=https' -fsSL --retry 3 -o "$stage/package" "$bo6_ca_wine_url" ||
+          die "Failed to download signed ARM64 Wine runtime."
+      fi
+      got_sha=$(sil_digest_file "$stage/package" 2>/dev/null || true)
+      [ "$got_sha" = "$bo6_ca_wine_sha256" ] || die "ARM64 Wine runtime failed SHA-256 verification."
+      mv -f "$stage/package" "$tar_file"
+    fi
+  fi
+
+  if declare -F step >/dev/null 2>&1; then
+    step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for Black Ops 6"
+  fi
+  /usr/bin/tar -xJf "$tar_file" -C "$stage" || die "Failed to extract ARM64 Wine runtime."
+  top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d -print -quit)
+  [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
+
+  unix="$top/lib/wine/aarch64-unix"
+  windows="$top/lib/wine/aarch64-windows"
+
+  # Apply Siliconium's Wine 12 CrossArchitecture overlay, preserving stock SDL2 winebus.so
+  # when the overlay's winebus.so lacks SDL2 support (required for controller XInput routing).
+  cp -f "$unix/winebus.so" "$stage/winebus.so.stock" 2>/dev/null || true
+  /bin/bash "$kit/tools/crossarch-overlay.sh" "$ov" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
+  if [ -f "$stage/winebus.so.stock" ]; then
+    if ! /usr/bin/strings "$unix/winebus.so" 2>/dev/null | grep -F 'SDL_Init' >/dev/null; then
+      mv -f "$stage/winebus.so.stock" "$unix/winebus.so"
+    else
+      rm -f "$stage/winebus.so.stock"
+    fi
+  fi
+
+  # Link user-imported Apple GPTK 4 frameworks & ARM64 Wine modules (never bundled in Siliconium)
+  mkdir -p "$top/lib/external"
+  ln -sfn "$gdir/D3DMetal.framework" "$top/lib/external/D3DMetal.framework"
+  ln -sfn "$gdir/CrossArchitecture.framework" "$top/lib/external/CrossArchitecture.framework"
+  ln -sfn "$gdir/external/libd3dshared.dylib" "$top/lib/external/libd3dshared.dylib"
+
+  for f in "$gdir/wine/aarch64-unix"/*.so; do
+    [ -f "$f" ] || continue
+    bn=$(basename "$f")
+    case "$bn" in
+      d3d10.so|d3d11.so|d3d12.so|d3d12core.so|dxgi.so|nvapi64.so|nvngx-on-metalfx.so|nvngx.so|_nvngx.so) continue ;;
+    esac
+    rm -f "$unix/$bn"
+    cp -f "$f" "$unix/$bn" || die "Could not stage $bn."
+  done
+
+  # libd3dshared.dylib resolves D3DMetal.framework via @loader_path, so D3D/DXGI/NVNGX unixlibs
+  # MUST remain symlinks into ../../external/libd3dshared.dylib.
+  for bn in d3d10.so d3d11.so d3d12.so d3d12core.so dxgi.so nvapi64.so nvngx-on-metalfx.so; do
+    ln -sfn "../../external/libd3dshared.dylib" "$unix/$bn" || die "Could not link $bn."
+  done
+  ln -sfn "nvngx-on-metalfx.so" "$unix/nvngx.so"
+  ln -sfn "nvngx-on-metalfx.so" "$unix/_nvngx.so"
+
+  for f in "$gdir/wine/aarch64-windows"/*.dll; do
+    [ -f "$f" ] || continue
+    bn=$(basename "$f")
+    rm -f "$windows/$bn"
+    cp -f "$f" "$windows/$bn" || die "Could not stage $bn."
+  done
+  if [ -f "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll" ]; then
+    cp -f "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$windows/nvngx.dll"
+    cp -f "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$windows/_nvngx.dll"
+  fi
+
+  xattr -drs com.apple.quarantine "$top" 2>/dev/null || true
+  [ -x "$top/bin/wine" ] && [ -x "$top/bin/wineserver" ] && [ -s "$unix/d3d12.so" ] ||
+    die "Incomplete Black Ops 6 ARM64 CrossArchitecture runtime."
+  printf '%s\n' "$sig_expected" > "$top/.sil-bo6-ca-sig"
+  sil_replace_engine "$eng" "$top" .sil-bo6-ca-sig bin/wine ||
+    die "Could not finalize CrossArchitecture engine for Black Ops 6."
+)
+
+bo6_prepare_engine() {
+  bo6_ensure_crossarch_engine "$@"
+}
+
+# Start persistent ARM64 wineserver with libmw4-msync-vmmap.dylib injected strictly
+# on wineserver only (never exported or inherited by wine or the game).
+bo6_start_wineserver() {
+  local ws=${1:-"${WINESERVER:-}"}
+  local shim="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
+  [ -n "$ws" ] && [ -x "$ws" ] || return 0
+  if [ "${BO6_MSYNC_FIX:-1}" != "0" ] && [ -f "$shim" ]; then
+    DYLD_INSERT_LIBRARIES="$shim" "$ws" -p60 </dev/null >/dev/null 2>&1 || true
+  else
+    "$ws" -p60 </dev/null >/dev/null 2>&1 || true
+  fi
+}
+
+bo6_stop_wineserver() {
+  local ws=${1:-"${WINESERVER:-}"} wait_pid="" i=0
+  [ -n "$ws" ] && [ -x "$ws" ] || return 0
+  "$ws" -k 2>/dev/null || true
+  "$ws" -w 2>/dev/null &
+  wait_pid=$!
+  while [ "$i" -lt 25 ] && kill -0 "$wait_pid" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 "$wait_pid" 2>/dev/null; then
+    "$ws" -k9 2>/dev/null || true
+    kill -TERM "$wait_pid" 2>/dev/null || true
+  fi
+  wait "$wait_pid" 2>/dev/null || true
+}
+
+# Keep Documents prefix-local so macOS TCC never blocks configs or saves,
+# and reject any Documents symlink pointing outside $HOME/Documents.
+bo6_documents() {
+  local pfx="${1:-${WINEPREFIX:-${bo6_ca_prefix:-}}}"
+  local user docs target
+  [ -d "$pfx/drive_c/users" ] && [ ! -L "$pfx/drive_c/users" ] || return 0
+  for user in "$pfx/drive_c/users/"*; do
+    [ -d "$user" ] && [ ! -L "$user" ] || continue
+    case "${user##*/}" in Public|Default|"All Users"|"Default User") continue ;; esac
+    docs="$user/Documents"
+    if [ -L "$docs" ]; then
+      target=$(readlink "$docs" 2>/dev/null || true)
+      if [ "$docs" -ef "$HOME/Documents" ] || [ "$target" = "$HOME/Documents" ] || [ "$target" = "$HOME/Documents/" ]; then
+        unlink "$docs"
+      else
+        die "Black Ops 6 Documents symlink points outside the private prefix ($docs)."
+      fi
+    fi
+    mkdir -p "$docs/Call of Duty/players"
+    mkdir -p "$user/AppData/Local/Activision/Call of Duty/players"
+  done
+}
+
+bo6_sync_prefix_modules() {
+  local pfx="${1:-${WINEPREFIX:-${bo6_ca_prefix:-}}}"
+  local eng="${bo6_ca_engine:-${engine:-$home/cache/bo6-crossarch-engine}}"
+  local gdir="${bo6_gptk4_dir:-${gptk:-$home/cache/gptk4}}"
+  local sys32="$pfx/drive_c/windows/system32"
+  local syswow64="$pfx/drive_c/windows/syswow64"
+  local mod_name mod_src dll bn
+
+  bo6_prefix_dirs "$pfx" || die "Unsafe Black Ops 6 Wine prefix layout."
+  mkdir -p "$sys32" "$sys32/drivers"
+
+  for mod_name in ci.dll bcrypt.dll winedevice-ec.exe winedevice.exe services.exe \
+                  ntoskrnl.exe ntdll.dll kernelbase.dll kernel32.dll win32u.dll winemac.drv; do
+    mod_src="$eng/lib/wine/aarch64-windows/$mod_name"
+    [ -f "$mod_src" ] || continue
+    bo6_sync_module "$mod_src" "$sys32/$mod_name" ||
+      die "Could not synchronize $mod_name in Black Ops 6's ARM64 prefix."
+  done
+  for mod_name in winebus.sys winehid.sys hidclass.sys hidparse.sys; do
+    mod_src="$eng/lib/wine/aarch64-windows/$mod_name"
+    [ -f "$mod_src" ] || continue
+    bo6_sync_module "$mod_src" "$sys32/drivers/$mod_name" ||
+      die "Could not synchronize drivers/$mod_name in Black Ops 6's ARM64 prefix."
+  done
+  if [ -d "$syswow64" ] && [ -f "$eng/lib/wine/i386-windows/bcrypt.dll" ]; then
+    bo6_sync_module "$eng/lib/wine/i386-windows/bcrypt.dll" "$syswow64/bcrypt.dll" ||
+      die "Could not synchronize 32-bit bcrypt.dll in Black Ops 6's ARM64 prefix."
+  fi
+  for dll in "$gdir/wine/aarch64-windows"/*.dll; do
+    [ -f "$dll" ] || continue
+    bn=$(basename "$dll")
+    [ "$bn" = "nvngx-on-metalfx.dll" ] && continue
+    bo6_sync_module "$dll" "$sys32/$bn" ||
+      die "Could not synchronize $bn in Black Ops 6's ARM64 prefix."
+  done
+  if [ -f "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll" ]; then
+    for bn in nvngx.dll _nvngx.dll; do
+      bo6_sync_module "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$sys32/$bn" ||
+        die "Could not synchronize $bn in Black Ops 6's ARM64 prefix."
+    done
+  fi
+}
+
+bo6_setup_prefix() {
+  local pfx="${1:-${WINEPREFIX:-${bo6_ca_prefix:-}}}"
+  local eng="${bo6_ca_engine:-${engine:-$home/cache/bo6-crossarch-engine}}"
+  local wbin="$eng/bin/wine"
+  local reg_src="$kit/tools/bo6-arm64.reg"
+  local reg_dst="$pfx/drive_c/bo6-arm64.reg"
+  local reg_stamp="$pfx/.sil-bo6-ca-reg-sig"
+  local reg_sig reg_rc=1 reg_try prefix_fresh=0
+
+  bo6_load_shared_tools
+  [ -f "$reg_src" ] && [ ! -L "$reg_src" ] || die "Missing kit/tools/bo6-arm64.reg."
+  bo6_prefix_dirs "$pfx" || die "Invalid Black Ops 6 Wine prefix."
+  mkdir -p "$pfx" "$home/logs"
+
+  # 1. One-time Wine prefix initialization.
+  #    Never pre-start wineserver -p* ahead of wineboot --init on an empty prefix:
+  #    doing so causes services.exe to fail with ERROR_DIRECTORY (267) and skip all
+  #    22 Wine Windows services (PlugPlay, MountMgr, winebus, winehid). Run with
+  #    WINEMSYNC=0 WINEESYNC=0 so the short-lived auto-spawned wineserver avoids
+  #    msync's _get_shm() path, then wait cleanly with wineserver -w.
+  if [ ! -f "$pfx/system.reg" ] || [ ! -d "$pfx/drive_c/windows/system32" ]; then
+    prefix_fresh=1
+    if declare -F step >/dev/null 2>&1; then
+      step "Preparing isolated Native ARM64 CrossArchitecture prefix for Black Ops 6 (one-time setup)"
+    fi
+    bo6_stop_wineserver "$WINESERVER"
+    WINEMSYNC=0 WINEESYNC=0 WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
+      "$wbin" wineboot --init </dev/null > "$home/logs/bo6-crossarch-wineboot.log" 2>&1 ||
+      die "Failed to initialize Black Ops 6 CrossArchitecture Wine prefix (see logs/bo6-crossarch-wineboot.log)."
+    "$WINESERVER" -w </dev/null >> "$home/logs/bo6-crossarch-wineboot.log" 2>&1 || true
+  fi
+
+  bo6_prefix_dirs "$pfx" || die "Unsafe Black Ops 6 Wine prefix layout."
+  bo6_documents "$pfx"
+  bo6_sync_prefix_modules "$pfx"
+
+  # 1b. Non-destructively self-heal existing prefixes whose services were dropped by
+  #     an earlier pre-started wineserver init (healthy prefixes are untouched).
+  if [ "$prefix_fresh" = 0 ] && declare -F sil_ca_prefix_needs_service_repair >/dev/null 2>&1 &&
+     sil_ca_prefix_needs_service_repair "$pfx"; then
+    if declare -F step >/dev/null 2>&1; then
+      step "Repairing Black Ops 6 Wine controller services (keeps saves and settings)"
+    fi
+    sil_ca_repair_prefix_services "$pfx" "$wbin" "$WINESERVER" "$home/logs/bo6-crossarch-wineboot.log" "$reg_stamp" ||
+      die "Failed to repair Black Ops 6 Wine controller services (see logs/bo6-crossarch-wineboot.log)."
+  fi
+
+  # 2. Import SHA-256 cached CrossArchitecture + Mac Driver + DllOverrides + winebus registry
+  if [ -f "$eng/lib/wine/aarch64-unix/ntdll.so" ]; then
+    reg_sig=$(sil_digest_files "$reg_src" "$eng/lib/wine/aarch64-unix/ntdll.so") ||
+      die "Could not verify Black Ops 6 CrossArchitecture registry files."
+  else
+    reg_sig=$(sil_digest_files "$reg_src") ||
+      die "Could not verify Black Ops 6 CrossArchitecture registry file."
+  fi
+
+  if [ "$(cat "$reg_stamp" 2>/dev/null || true)" != "$reg_sig" ]; then
+    [ ! -L "$reg_stamp" ] && [ ! -L "$reg_dst" ] || die "Invalid Black Ops 6 registry setup paths."
+    bo6_sync_module "$reg_src" "$reg_dst" || die "Could not stage bo6-arm64.reg into prefix."
+    bo6_start_wineserver "$WINESERVER"
+    for reg_try in 1 2 3; do
+      reg_rc=0
+      WINEDEBUG="-all,+err" "$wbin" regedit 'C:\bo6-arm64.reg' </dev/null >> "$home/logs/bo6-crossarch-wineboot.log" 2>&1 || reg_rc=$?
+      [ "$reg_rc" -eq 0 ] && break
+      bo6_stop_wineserver "$WINESERVER"
+      sleep 0.5
+      bo6_start_wineserver "$WINESERVER"
+    done
+    rm -f "$reg_dst"
+    if [ "$reg_rc" -ne 0 ]; then
+      die "Black Ops 6 CrossArchitecture registry setup failed (exit $reg_rc). See logs/bo6-crossarch-wineboot.log."
+    fi
+    printf '%s\n' "$reg_sig" > "$reg_stamp" || die "Could not save Black Ops 6 registry setup stamp."
+    # Restart wineserver cleanly so winebus.sys picks up updated HID/SDL settings
+    bo6_stop_wineserver "$WINESERVER"
+  fi
+  rm -f "$reg_dst"
+}

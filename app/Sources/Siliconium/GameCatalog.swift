@@ -13,7 +13,7 @@ enum GameTab: String, CaseIterable, Identifiable {
     var games: [Game] {
         switch self {
         case .libraries: [.steam, .battlenet, .plutonium, .ownFiles]
-        case .clients: [.cod4x, .iw4, .boiii, .bo3, .iw7mod, .horizonmw, .iw8mod, .alterware]
+        case .clients: [.cod4x, .iw4, .boiii, .bo3, .iw7mod, .horizonmw, .iw8mod, .t9mod, .alterware]
         }
     }
 
@@ -40,6 +40,8 @@ enum LibrarySearch {
         // otherwise also match the original Black Ops from 2010.
         if needle.hasSuffix(year) && (name + year).hasSuffix(needle) { return true }
         switch id {
+        case "coldwar": return needle == "bocw" || needle == "bo5"
+        case "bo6": return needle == "cod24" || needle == "sp24" || needle == "t10"
         case "mw19": return needle == "mw2019"
         case "bo1", "bo2", "bo3": return ("blackops" + id.suffix(1)).contains(needle)
         case "wwii": return "ww2".contains(needle)
@@ -49,7 +51,7 @@ enum LibrarySearch {
 }
 
 enum Game: String, CaseIterable, Identifiable {
-    case plutonium, waw, bo1, bo2, iw5, iw4, ownFiles, bo3, boiii, steam, battlenet, cod4x, iw7mod, horizonmw, iw8mod, alterware
+    case plutonium, waw, bo1, bo2, iw5, iw4, ownFiles, bo3, boiii, steam, battlenet, cod4x, iw7mod, horizonmw, iw8mod, t9mod, alterware
     var id: String { rawValue }
 
     /// The four games managed inside the unified Plutonium Launcher section.
@@ -83,6 +85,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .cod4x: "Call of Duty 4"
         case .iw7mod: "Infinite Warfare"
         case .horizonmw: "Modern Warfare Remastered"
+        case .t9mod: "Black Ops: Cold War"
         case .iw8mod: "MW2019 Warzone"
         case .alterware: "Ghosts, Advanced Warfare"
         }
@@ -111,6 +114,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .cod4x: "2007"
         case .iw7mod: "2016"
         case .horizonmw: "2016"
+        case .t9mod: "2020"
         case .iw8mod: "2019"
         }
     }
@@ -127,6 +131,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .cod4x: "CoD4X"
         case .iw7mod: "IW7-Mod (CBServers)"
         case .horizonmw: "Horizon MW"
+        case .t9mod: "T9 Mod"
         case .iw8mod: "IW8-Mod (Warzone)"
         case .alterware: "AlterWare"
         }
@@ -156,6 +161,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .cod4x: "CoD4X · Multiplayer"
         case .iw7mod: "IW7-Mod (CBServers) · Campaign, Multiplayer, Zombies, custom maps"
         case .horizonmw: "Horizon MW · Multiplayer"
+        case .t9mod: "T9 Mod · Zombies"
         case .iw8mod: "IW8-Mod · Warzone with bots · v1.44, v1.64 and v1.67"
         case .alterware: "AlterWare · not available on Apple silicon"
         }
@@ -176,6 +182,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .cod4x: "scope"
         case .iw7mod: "sparkles"
         case .horizonmw: "globe"
+        case .t9mod: "puzzlepiece.extension.fill"
         case .iw8mod: "scope"
         case .alterware: "info.circle"
         }
@@ -197,6 +204,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .cod4x: "IW3"
         case .iw7mod: "IW7"
         case .horizonmw: "H1"
+        case .t9mod: "T9"
         case .iw8mod: "IW8"
         }
     }
@@ -215,6 +223,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .cod4x: [Color(red: 0.36, green: 0.50, blue: 0.30), Color(red: 0.08, green: 0.13, blue: 0.07)]
         case .iw7mod: [Color(red: 0.32, green: 0.46, blue: 0.62), Color(red: 0.06, green: 0.09, blue: 0.15)]
         case .horizonmw: [Color(red: 0.22, green: 0.58, blue: 0.44), Color(red: 0.05, green: 0.15, blue: 0.11)]
+        case .t9mod: [Color(red: 0.78, green: 0.22, blue: 0.13), Color(red: 0.08, green: 0.18, blue: 0.25)]
         case .iw8mod: [Color(red: 0.24, green: 0.44, blue: 0.56), Color(red: 0.05, green: 0.11, blue: 0.17)]
         case .alterware: [Color(white: 0.36), Color(white: 0.12)]
         }
@@ -578,7 +587,7 @@ struct BattleNetTitle: Identifiable {
 /// without Steam via `launch.sh own`). Only checks for the game's executable
 /// so differing retail/offline folder layouts are always accepted.
 struct OwnGameTitle: Identifiable {
-    let id: String              // cod1 | uo | cod2 | cod4 | waw | mw2 | mw3 | bo2 | ghosts | aw | mwr | wwii | mw19 | mw2r | mw4
+    let id: String              // cod1 | uo | cod2 | cod4 | waw | mw2 | mw3 | bo2 | ghosts | aw | mwr | wwii | mw19 | mw2r | coldwar | mw4
     let title: String
     let year: String
     let badge: String
@@ -675,6 +684,16 @@ struct OwnGameTitle: Identifiable {
               folderKey: "OWN_MW2R_DIR", altExes: ["h2_sp64_bnet_ship.exe"],
               known: "The first launch downloads H2-Mod and its data. Keep the full campaign and your selected language on this Mac to play offline.",
               mode: .init(id: "sp", title: "Campaign", exe: "MW2CR.exe")),
+        .init(id: "coldwar", title: "Black Ops: Cold War", year: "2020", badge: "T9",
+              colors: Game.t9mod.colors,
+              folderKey: "OWN_COLDWAR_DIR",
+              known: "Play opens T9 Mod Manager and Cold War. For the game alone, choose Play without T9 Mod from the More menu.",
+              mode: .init(id: "play", title: "Play", exe: "BlackOpsColdWar.exe")),
+        .init(id: "bo6", title: "Call of Duty: Black Ops 6", year: "2024", badge: "BO6",
+              colors: [Color(red: 0.90, green: 0.42, blue: 0.10), Color(red: 0.14, green: 0.08, blue: 0.05)],
+              folderKey: "OWN_BO6_DIR", altExes: ["sp24-cod.exe"],
+              known: "Startup unpacking and shader compilation can take a few minutes. Keep the full campaign folder on this Mac to play offline.",
+              mode: .init(id: "sp", title: "Campaign", exe: "sp24/sp24-cod.exe")),
         .init(id: "mw4", title: "Call of Duty: Modern Warfare 4", year: "2026", badge: "MW4",
               colors: [Color(red: 0.36, green: 0.72, blue: 0.42), Color(red: 0.05, green: 0.14, blue: 0.08)],
               folderKey: "OWN_MW4_DIR", altExes: ["sp26-cod.exe"],
@@ -797,6 +816,50 @@ struct IW8Folder {
             candidate = child
         }
         return candidate
+    }
+}
+
+/// Cold War uses the same renderer options as MW2019 CrossArch, with independent keys.
+struct ColdWarGraphics: Equatable {
+    var buffering: IW8Preferences.Buffering = .automatic
+    var metal = "auto"
+    var metalFX = "auto"
+
+    init(_ settings: [String: String] = [:]) {
+        buffering = IW8Preferences.Buffering(rawValue: settings["COLDWAR_CA_DRAWABLES"] ?? "") ?? .automatic
+        if let v = settings["COLDWAR_D3DM_MTL4"], ["0", "1"].contains(v) { metal = v }
+        if let v = settings["COLDWAR_METALFX"], ["0", "1"].contains(v) { metalFX = v }
+    }
+
+    func save(to settings: inout [String: String]) {
+        settings["COLDWAR_CA_DRAWABLES"] = buffering == .automatic ? nil : buffering.rawValue
+        settings["COLDWAR_D3DM_MTL4"] = metal == "auto" ? nil : metal
+        settings["COLDWAR_METALFX"] = metalFX == "auto" ? nil : metalFX
+    }
+}
+
+/// Black Ops 6 Campaign CrossArch graphics and display preferences.
+struct BO6Graphics: Equatable {
+    var buffering: IW8Preferences.Buffering = .automatic
+    var metal = "auto"
+    var metalFX = "auto"
+    var dlssFg = "auto"
+    var resolution = ""
+
+    init(_ settings: [String: String] = [:]) {
+        buffering = IW8Preferences.Buffering(rawValue: settings["BO6_CA_DRAWABLES"] ?? "") ?? .automatic
+        if let v = settings["BO6_D3DM_MTL4"], ["0", "1"].contains(v) { metal = v }
+        if let v = settings["BO6_METALFX"], ["0", "1"].contains(v) { metalFX = v }
+        if let v = settings["BO6_DLSS_FG"], ["0", "1"].contains(v) { dlssFg = v }
+        resolution = settings["BO6_RES"] ?? ""
+    }
+
+    func save(to settings: inout [String: String]) {
+        settings["BO6_CA_DRAWABLES"] = buffering == .automatic ? nil : buffering.rawValue
+        settings["BO6_D3DM_MTL4"] = metal == "auto" ? nil : metal
+        settings["BO6_METALFX"] = metalFX == "auto" ? nil : metalFX
+        settings["BO6_DLSS_FG"] = dlssFg == "auto" ? nil : dlssFg
+        settings["BO6_RES"] = resolution.isEmpty ? nil : resolution
     }
 }
 
@@ -1112,6 +1175,9 @@ extension Patch {
         Patch(key: "IW8MOD_DISPLAY_MODE", title: "Native display mode in fullscreen",
               info: "Switches to a 1x display mode while the game runs through Wine and restores your desktop on exit.",
               games: [.iw8mod]),
+        Patch(key: "IW8MOD_REFLEX_SLEEP", title: "Reflex Sleep FPS pacing (GPTK 4)",
+              info: "Paces frames when the game requests NVIDIA Reflex sleep caps (menus and unfocused windows) on GPTK 4. Turn off if troubleshooting frame pacing or a future GPTK update.",
+              games: [.iw8mod]),
         Patch(key: "BOIII_SAFE_LUA", title: "Ask before unsafe Lua",
               info: "Some Workshop mods and modded servers use \"unsafe\" Lua functions: reading and writing files, running system commands, loading DLLs. boiii asks first (\"Unsafe Lua Function Called\"). If a mod needs them and the question gets in its way, turn this off: boiii then starts with -unsafe-lua and lets them run without asking. The risk: any mod from any server can then use them, and under Wine that reaches your whole Mac (drive Z:). Only turn it off if you trust the servers and mods you play.",
               games: [.boiii]),
@@ -1179,6 +1245,7 @@ struct SteamTitlePatch: Identifiable {
             info: "Keeps compiled shaders on disk between launches so previously played maps load and run smoothly.")
         let dsoundSSE = override("DSOUND_SSE", title: "Fast SSE2 DirectSound mixer",
             info: "Uses Siliconium's SIMD-accelerated 32-bit DirectSound mixer for lower Rosetta CPU usage and dropout-free audio.")
+        let reflexSleepInfo = "Paces frames when the game requests NVIDIA Reflex sleep caps (such as 60 FPS menus and 5 FPS unfocused windows) on GPTK 4, automatically yielding during Metal 3/4 Frame Generation. Turn off if troubleshooting frame pacing or a future GPTK update."
 
         switch titleId {
         case "cod1", "uo":
@@ -1346,8 +1413,42 @@ struct SteamTitlePatch: Identifiable {
                     info: "Disables D3DMetal shader bounds, position-invariance, and NaN/Inf clamping passes for slightly higher GPU FPS. Leave off (recommended) to prevent in-map texture flickering and shiny black/cyan pixel blocks on faces and bright lights."),
                 SteamTitlePatch(key: "MW19_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
                     info: "Tunes rendering, textures, shadows and worker count for your Mac. On Macs with up to 20 GB of memory, Siliconium reapplies the memory budget and shadow caches and turns off on-demand texture streaming in supported profiles at launch. With tuning enabled on GPTK 4, Siliconium automatically answers No to the English “Set Optimal Settings?” prompt to keep your selected preset."),
+                SteamTitlePatch(key: "MW19_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",
+                    info: reflexSleepInfo),
                 SteamTitlePatch(key: "MW19_HUD", defaultOn: false, title: "Metal Performance HUD",
                     info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Call of Duty: Modern Warfare."),
+                displayMode
+            ]
+        case "coldwar":
+            return [
+                SteamTitlePatch(key: "COLDWAR_BINK_FIX", defaultOn: false, title: "Reduce colored blocks in cutscenes (Bink 2)",
+                    info: "Optional: forces synchronous Bink 2 frame decoding in memory without modifying game files. Leave off unless intro or campaign cutscenes show colored blocks or stutter."),
+                SteamTitlePatch(key: "COLDWAR_D3DM_FAST_IR", defaultOn: false, title: "Experimental fast D3DMetal IR (may flicker)",
+                    info: "Disables D3DMetal shader bounds checks for slightly higher GPU FPS using a separate shader cache. Leave off (recommended) for heap safety and clean rendering."),
+                SteamTitlePatch(key: "COLDWAR_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
+                    info: "Tunes worker threads, VRAM budget, MetalFX/DLSS and initial graphics settings for your Mac once per hardware profile while keeping ray tracing, water tessellation and HDR safely off on every launch."),
+                SteamTitlePatch(key: "COLDWAR_KEEP_SETTINGS", defaultOn: true, title: "Keep settings after a crash",
+                    info: "Skip the Safe Mode prompt and keep your current settings. Turn this off to let Cold War offer recovery options after a crash."),
+                SteamTitlePatch(key: "COLDWAR_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",
+                    info: reflexSleepInfo),
+                SteamTitlePatch(key: "COLDWAR_HUD", defaultOn: false, title: "Metal Performance HUD",
+                    info: "Show frame rate and GPU timing while playing Cold War."),
+                displayMode
+            ]
+        case "bo6":
+            return [
+                SteamTitlePatch(key: "BO6_D3DM_FAST_IR", defaultOn: false, title: "Experimental fast D3DMetal IR (may flicker)",
+                    info: "Disables D3DMetal shader bounds checks for slightly higher GPU FPS using a separate shader cache. Leave off (recommended) for heap safety and clean rendering."),
+                SteamTitlePatch(key: "BO6_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
+                    info: "Tunes worker threads, VRAM budget, MetalFX/DLSS and initial graphics settings for your Mac once per hardware profile while keeping ray tracing, tessellation, HDR and VRS safely configured on every launch."),
+                SteamTitlePatch(key: "BO6_DISMISS_OPTIMAL", defaultOn: true, title: "Keep settings and skip recovery prompts",
+                    info: "Automatically declines the “Set Optimal Settings?” and “Run in Safe Mode?” prompts to keep your current preset. Turn off to let Black Ops 6 offer recovery prompts after a crash."),
+                SteamTitlePatch(key: "BO6_MIC_CAPTURE", defaultOn: false, title: "Allow microphone input (disables Direct scanout)",
+                    info: "Black Ops 6 Campaign is offline, so Siliconium suppresses CoreAudio microphone enumeration by default to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on only if you need microphone input."),
+                SteamTitlePatch(key: "BO6_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",
+                    info: reflexSleepInfo),
+                SteamTitlePatch(key: "BO6_HUD", defaultOn: false, title: "Metal Performance HUD",
+                    info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Call of Duty: Black Ops 6."),
                 displayMode
             ]
         case "mw4":
@@ -1358,6 +1459,8 @@ struct SteamTitlePatch: Identifiable {
                     info: "Enables Apple MetalFX Temporal upscaling (D3DM_ENABLE_METALFX=1) via nvngx-on-metalfx for crisp visuals and higher frame rates across Apple Silicon M1–M6+ Macs."),
                 SteamTitlePatch(key: "MW4_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
                     info: "Sets graphics and audio defaults for your Mac on first setup. To prevent lighting glitches on faces and eyes, Siliconium keeps Shader Quality and Shading Quality on Low at every launch, even with this preset off. Metal and audio compatibility fixes also stay active."),
+                SteamTitlePatch(key: "MW4_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",
+                    info: reflexSleepInfo),
                 SteamTitlePatch(key: "MW4_HUD", defaultOn: false, title: "Metal Performance HUD",
                     info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Call of Duty: Modern Warfare 4."),
                 displayMode
@@ -1370,8 +1473,12 @@ struct SteamTitlePatch: Identifiable {
                     info: "Enables Apple MetalFX Temporal upscaling (D3DM_ENABLE_METALFX=1) via Apple GPTK 4 for crisp visuals and higher base FPS."),
                 SteamTitlePatch(key: "BO7_USE_LAUNCHER", defaultOn: true, title: "Open Kronos Launcher UI before game",
                     info: "Opens KronosLauncher.exe first (mods, Carry-Forward, player name, updates). Clicking Play inside Kronos launches cod25-cod.exe with full Siliconium optimizations (auto 1x display switch + HiDPI restore). Turn off to launch cod25-cod.exe directly."),
+                SteamTitlePatch(key: "BO7_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",
+                    info: reflexSleepInfo),
                 SteamTitlePatch(key: "BO7_HUD", defaultOn: false, title: "Metal Performance HUD",
-                    info: "Shows Apple's live Metal FPS and frame-time overlay while playing Black Ops 7.")
+                    info: "Shows Apple's live Metal FPS and frame-time overlay while playing Black Ops 7."),
+                SteamTitlePatch(key: "BO7_DISPLAY_MODE", fallbackKey: "DISPLAY_MODE", title: "Smart display mode in fullscreen",
+                    info: Patch.smartDisplayInfo)
             ]
         default:
             return [screen, displayMode, hideCmdTab, cursorFix, rumbleFix]

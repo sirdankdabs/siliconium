@@ -63,12 +63,67 @@ bo7_gptk4_dir="$home/cache/gptk4"
 bo7_gptk4_fw="$bo7_gptk4_dir/D3DMetal.framework"
 bo7_gptk4_ca_fw="$bo7_gptk4_dir/CrossArchitecture.framework"
 
+bo7_macos_version() {
+  if [ "${BO7_OS_VERSION+x}" = x ]; then
+    printf '%s\n' "$BO7_OS_VERSION"
+  else
+    SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null || echo "15.0"
+  fi
+}
+
 bo7_macos_major() {
   local v
-  v=$(SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null || echo "15.0")
+  v=$(bo7_macos_version)
   v=${v%%.*}
   case "$v" in ''|*[!0-9]*) v=15 ;; esac
   printf '%s\n' "$v"
+}
+
+bo7_macos_is_27_3_plus() {
+  local v=${1:-}
+  [ -n "$v" ] || v=$(bo7_macos_version)
+  v=${v#v}
+  if [[ "$v" =~ ^([0-9]+)\.([0-9]+) ]]; then
+    local maj=$((10#${BASH_REMATCH[1]})) min=$((10#${BASH_REMATCH[2]}))
+    [ "$maj" -gt 27 ] || { [ "$maj" -eq 27 ] && [ "$min" -ge 3 ]; }
+    return $?
+  fi
+  return 1
+}
+
+bo7_gptk4_is_older_than_4_0b4() {
+  local v=${1:-}
+  v=${v#D3DMetal-}
+  local maj min patch=0 tag="" pre=0
+  if [[ "$v" =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))?(([ab])([0-9]+))?($|[^0-9]) ]]; then
+    maj=$((10#${BASH_REMATCH[1]}))
+    min=$((10#${BASH_REMATCH[2]}))
+    [ -n "${BASH_REMATCH[4]:-}" ] && patch=$((10#${BASH_REMATCH[4]}))
+    tag="${BASH_REMATCH[6]:-}"
+    [ -n "${BASH_REMATCH[7]:-}" ] && pre=$((10#${BASH_REMATCH[7]}))
+    [ "$maj" -lt 4 ] && return 0
+    [ "$maj" -gt 4 ] && return 1
+    [ "$min" -gt 0 ] && return 1
+    [ "$patch" -gt 0 ] && return 1
+    case "$tag" in
+      a) return 0 ;;
+      b) [ "$pre" -lt 4 ] && return 0 || return 1 ;;
+      "") return 1 ;;
+    esac
+  fi
+  return 1
+}
+
+bo7_gptk4_warn_if_old() {   # <gptk4_ver> [log_file] [os_ver]
+  local ver=${1:-} logf=${2:-} os_ver=${3:-}
+  [ -n "$os_ver" ] || os_ver=$(bo7_macos_version)
+  if bo7_macos_is_27_3_plus "$os_ver" && bo7_gptk4_is_older_than_4_0b4 "$ver"; then
+    step "Warning: Imported Apple GPTK 4 (${ver}) is older than 4.0b4 on macOS ${os_ver}. Re-import GPTK 4.0b4+ to avoid macOS 27.3+ Metal 4 and CrossArchitecture crashes."
+    [ -n "$logf" ] && printf '%s Warning: imported Apple GPTK 4 (%s) is older than 4.0b4 on macOS %s; re-import GPTK 4.0b4+\n' \
+      "$(date +%FT%T)" "$ver" "$os_ver" >> "$logf"
+    return 0
+  fi
+  return 1
 }
 
 bo7_save_setting() {   # <KEY> <VALUE>
@@ -166,6 +221,15 @@ bo7_ensure_depotdownloader() {
   return 0
 }
 
+bo7_start_crossarch_wineserver() {
+  local shim="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
+  if [ "${BO7_MSYNC_FIX:-1}" != 0 ] && [ -f "$shim" ]; then
+    DYLD_INSERT_LIBRARIES="$shim" "$WINESERVER" -p60 2>/dev/null || true
+  else
+    "$WINESERVER" -p60 2>/dev/null || true
+  fi
+}
+
 bo7_stop_wineserver() {
   local ws=${1:-"${WINESERVER:-}"} wait_pid="" i=0
   [ -n "$ws" ] && [ -x "$ws" ] || return 0
@@ -184,9 +248,41 @@ bo7_stop_wineserver() {
 }
 
 bo7_stop() {
-  pkill -TERM -f 'KronosLauncher\.exe' 2>/dev/null || true
-  pkill -TERM -f 'cod25-cod\.exe' 2>/dev/null || true
+  local default_home=0 dm_bin gpctl
+  [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ] && default_home=1
+  if [ "$default_home" = 1 ]; then
+    pkill -TERM -f 'KronosLauncher\.exe' 2>/dev/null || true
+    pkill -TERM -f 'cod25-cod\.exe' 2>/dev/null || true
+  fi
+  gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
+  dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
+  if [ "$default_home" = 1 ] || [ -n "${SIL_DISPLAYMODE_BIN:-}" ] || [ -f "$home/logs/displaymode.log" ]; then
+    [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
+    if [ -x "$dm_bin" ]; then
+      if [ "$default_home" = 1 ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
+        pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+        local _i
+        for _i in $(seq 1 25); do
+          pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
+          sleep 0.15
+        done
+      fi
+      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
+      if [ -d "$home/logs" ] && [ ! -L "$home/logs" ] && [ ! -L "$home/logs/displaymode.log" ]; then
+        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
+      else
+        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
   if [ -d "$bo7_crossarch_prefix" ] && [ -x "$bo7_crossarch_engine/bin/wineserver" ]; then
+    if [ -x "$bo7_crossarch_engine/bin/wine" ] && pgrep -qf "$bo7_crossarch_engine/bin/wineserver" 2>/dev/null; then
+      WINEPREFIX="$bo7_crossarch_prefix" WINESERVER="$bo7_crossarch_engine/bin/wineserver" \
+        WINEDLLPATH="$bo7_crossarch_engine/lib/wine" WINEDEBUG=-all \
+        WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
+        "$bo7_crossarch_engine/bin/wine" sc stop lumen_randgrid_sat </dev/null >/dev/null 2>&1 || true
+      sleep 0.2
+    fi
     WINEPREFIX="$bo7_crossarch_prefix" bo7_stop_wineserver "$bo7_crossarch_engine/bin/wineserver"
   fi
   if [ -d "$bo7_native_prefix" ]; then
@@ -196,18 +292,112 @@ bo7_stop() {
       WINEPREFIX="$bo7_native_prefix" bo7_stop_wineserver "$home/engine/bin/wineserver"
     fi
   fi
-  [ -x /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl ] &&
-    /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode set auto >/dev/null 2>&1 || true
-  if [ -x "$kit/tools/displaymode" ]; then
-    pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-    local _i
-    for _i in $(seq 1 25); do
-      pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
-      sleep 0.15
-    done
-    env -u DYLD_INSERT_LIBRARIES "$kit/tools/displaymode" restore-gamma 2>/dev/null || true
-    env -u DYLD_INSERT_LIBRARIES "$kit/tools/displaymode" restore >> "$home/logs/displaymode.log" 2>&1 || true
+}
+
+bo7_sync_module() {   # <src> <dst>
+  local temp
+  [[ -f "$1" && ! -L "$2" && ( ! -e "$2" || -f "$2" ) ]] || return 1
+  cmp -s "$1" "$2" 2>/dev/null && return 0
+  temp=$(mktemp "${2%/*}/.bo7-module.XXXXXX") || return 1
+  trap 'rm -f "$temp"' EXIT
+  cp -p "$1" "$temp" && cmp -s "$1" "$temp" && mv -f "$temp" "$2"
+}
+
+bo7_sc_run() {   # <wine_bin> <verb> <service> [args...]
+  local wbin=$1 verb=$2 svc=$3 out rc=0
+  shift 3
+  out=$(mktemp "${bo7_logs:-$home/logs}/.bo7-sc.XXXXXX") || return 1
+  WINEDEBUG="-all,err+sc" "$wbin" sc "$verb" "$svc" "$@" </dev/null >"$out" 2>&1 || rc=$?
+  bo7_last_sc_out=$(tr -d '\r' < "$out" 2>/dev/null || true)
+  rm -f "$out"
+  return "$rc"
+}
+
+bo7_service_ready() {   # <wine_bin> <service> <win_binpath>
+  local wbin=$1 svc=$2 binpath=$3 i=0
+  if ! bo7_sc_run "$wbin" query "$svc"; then
+    bo7_sc_run "$wbin" create "$svc" type= kernel start= demand binPath= "$binpath" || true
+  else
+    bo7_sc_run "$wbin" config "$svc" binPath= "$binpath" || true
   fi
+  if bo7_sc_run "$wbin" query "$svc" && printf '%s\n' "$bo7_last_sc_out" | grep -q 'RUNNING'; then
+    return 0
+  fi
+  bo7_sc_run "$wbin" start "$svc" || true
+  while [ "$i" -lt 10 ]; do
+    if bo7_sc_run "$wbin" query "$svc" && printf '%s\n' "$bo7_last_sc_out" | grep -q 'RUNNING'; then
+      return 0
+    fi
+    i=$((i + 1))
+    [ "$i" -lt 10 ] && sleep 0.25
+  done
+  return 1
+}
+
+bo7_pre_metal_ca_abort() {   # <session_log>
+  LC_ALL=C awk '
+    /\[D3DMetal:|\[libMTLHud\]|metal-HUD: [0-9]+,/ { metal = 1; exit }
+    /assertion failed:.*emulated forward to an arm pc|ThreadContextRegisterState\.cpp:[0-9]+|move_to_instruction_boundary/ { ca_abort = 1 }
+    END { exit !(ca_abort && !metal) }
+  ' "$1" 2>/dev/null
+}
+
+bo7_snapshot_fresh_defaults() {   # <prefix> [game_pid]
+  local pfx=$1 gpid=${2:-}
+  [ -d "$pfx" ] || return 0
+  [ ! -e "$pfx/.sil-bo7-native-preset-v4" ] && [ ! -e "$pfx/.sil-bo7-native-preset-v3" ] &&
+    [ ! -e "$pfx/.sil-bo7-initial-v1.json" ] || return 0
+  /usr/bin/python3 -I - "$pfx" "$gpid" <<'PY' 2>/dev/null || true
+import json, os, re, sys, tempfile, time
+from pathlib import Path
+
+prefix = Path(sys.argv[1]).resolve()
+gpid = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 0
+snap_path = prefix / ".sil-bo7-initial-v1.json"
+if snap_path.exists():
+    sys.exit(0)
+setting = re.compile(
+    r"^\ufeff?[ \t]*(\w+)@(\d+)(?:;[^=\r\n]*)?[ \t]*=[ \t]*"
+    r"([^\r\n]*?)(?=[ \t]*(?://[^\r\n]*)?\r?$)", re.MULTILINE)
+players_glob = "drive_c/users/*/AppData/Local/Activision/Call of Duty/players"
+
+def read_kv(pattern):
+    out = {}
+    for path in sorted(prefix.glob(players_glob + "/" + pattern)):
+        if path.is_symlink() or not path.is_file() or not re.search(r"\.txt\d*$", path.name) or prefix not in path.resolve().parents:
+            continue
+        text = path.read_bytes().decode("utf-8", "surrogateescape")
+        for name, slot, val in setting.findall(text):
+            out[f"{name}@{slot}"] = val
+            out.setdefault(name, val)
+    return out
+
+gfx, audio = {}, {}
+for _ in range(30):
+    gfx = read_kv("s.1.0.cod25.txt*")
+    audio = read_kv("*/g.cod25.1.0.l.txt*")
+    if gfx:
+        break
+    if gpid:
+        try:
+            os.kill(gpid, 0)
+        except OSError:
+            break
+    time.sleep(1)
+
+if not gfx and not audio:
+    sys.exit(0)
+payload = json.dumps({"graphics": gfx, "audio": audio}, sort_keys=True).encode()
+fd, tmp = tempfile.mkstemp(dir=prefix)
+try:
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(fd, 0o600)
+        f.write(payload)
+    os.replace(tmp, snap_path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+PY
 }
 
 bo7_ensure_launcher_exe() {   # <dir>
@@ -227,10 +417,25 @@ bo7_gptk4_bin() {
   fi
 }
 
+bo7_gptk4_ca_bin() {
+  local fw=${1:-$bo7_gptk4_ca_fw}
+  if [ -f "$fw/Versions/A/CrossArchitecture" ]; then
+    printf '%s\n' "$fw/Versions/A/CrossArchitecture"
+  elif [ -f "$fw/CrossArchitecture" ]; then
+    printf '%s\n' "$fw/CrossArchitecture"
+  fi
+}
+
+bo7_has_metalfx_dll() {   # <arch_subdir> [gptk4_dir] [sys32_dir]
+  local arch=$1 gdir=${2:-$bo7_gptk4_dir} s32=${3:-}
+  [ -f "$gdir/wine/$arch/nvngx-on-metalfx.dll" ] &&
+    [ -n "$s32" ] && [ -f "$s32/nvngx.dll" ] && [ -f "$s32/_nvngx.dll" ]
+}
+
 bo7_gptk4_detect_version() {
   local bin=$1 ver=""
   [ -f "$bin" ] || return 0
-  ver=$(/usr/bin/strings "$bin" 2>/dev/null | awk '/PROJECT:D3DMetal-/ { sub(/.*PROJECT:/, ""); print; exit }')
+  ver=$(/usr/bin/strings "$bin" 2>/dev/null | awk '/PROJECT:D3DMetal-/ && !found { sub(/.*PROJECT:/, ""); print; found=1 }')
   printf '%s\n' "$ver"
 }
 
@@ -391,6 +596,7 @@ bo7_import_gptk4() {   # <dmg-or-framework-path>
   cleanup_gptk_mounts
   trap - EXIT
   step "Apple GPTK 4 ready ($ver)"
+  bo7_gptk4_warn_if_old "$ver" "$home/logs/bo7-kronos.log" || true
 }
 
 bo7_has_gptk4_native() {
@@ -404,10 +610,13 @@ bo7_has_gptk4_crossarch() {
   [ "$(bo7_macos_major)" -ge 27 ] &&
     [ -n "$(bo7_gptk4_bin)" ] &&
     [ -d "$bo7_gptk4_ca_fw" ] &&
+    [ -n "$(bo7_gptk4_ca_bin)" ] &&
     [ -f "$bo7_gptk4_dir/external/libd3dshared.dylib" ] &&
     [ -f "$bo7_gptk4_dir/wine/aarch64-unix/libcrossarchitecture.so" ] &&
     [ -f "$bo7_gptk4_dir/wine/aarch64-windows/libcrossarchitecture.dll" ] &&
     [ -f "$bo7_gptk4_dir/wine/aarch64-windows/d3d12.dll" ] &&
+    [ -f "$bo7_gptk4_dir/wine/aarch64-windows/d3d12core.dll" ] &&
+    [ -f "$bo7_gptk4_dir/wine/aarch64-windows/dxgi.dll" ] &&
     [ -f "$bo7_ca_overlay" ]
 }
 
@@ -424,19 +633,46 @@ bo7_resolve_engine() {
   esac
 }
 
-bo7_ensure_crossarch_engine() {
-  local overlay_sha gptk_ver sig_expected sig_cur dl_cache tar_file stage top
-  [ -f "$bo7_ca_overlay" ] || die "Missing Siliconium CrossArchitecture Wine overlay."
-  overlay_sha=$(/usr/bin/shasum -a 256 "$bo7_ca_overlay" 2>/dev/null | awk '{print $1}')
+bo7_crossarch_engine_sig() {
+  type sil_digest_files >/dev/null 2>&1 || . "$kit/tools/digest.sh" || return 1
+  local gptk_ver ca_bin f sig_files=("$bo7_ca_overlay")
   gptk_ver=$(bo7_gptk4_installed_version)
-  sig_expected="${bo7_ca_wine_sha256}:${overlay_sha}:${gptk_ver}:v3"
+  ca_bin=$(bo7_gptk4_ca_bin)
+  [ -n "$ca_bin" ] && sig_files+=("$ca_bin")
+  for f in \
+    "$bo7_gptk4_dir/external/libd3dshared.dylib" \
+    "$bo7_gptk4_dir/wine/aarch64-unix/libcrossarchitecture.so" \
+    "$bo7_gptk4_dir/wine/aarch64-windows/libcrossarchitecture.dll" \
+    "$bo7_gptk4_dir/wine/aarch64-windows/d3d12.dll" \
+    "$bo7_gptk4_dir/wine/aarch64-windows/d3d12core.dll" \
+    "$bo7_gptk4_dir/wine/aarch64-windows/dxgi.dll" \
+    "$bo7_gptk4_dir/wine/aarch64-windows/nvapi64.dll" \
+    "$bo7_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll"
+  do
+    [ -f "$f" ] && sig_files+=("$f")
+  done
+  {
+    printf 'bo7-ca-v4\n'
+    printf '%s\n' "$bo7_ca_wine_sha256"
+    printf '%s\n' "$gptk_ver"
+    sil_digest_files "${sig_files[@]}"
+  } | /usr/bin/openssl dgst -sha256 -r | awk '{print $1}'
+}
+
+bo7_ensure_crossarch_engine() {
+  local sig_expected sig_cur dl_cache tar_file stage top backup=""
+  [ -f "$bo7_ca_overlay" ] || die "Missing Siliconium CrossArchitecture Wine overlay."
+  . "$kit/tools/digest.sh" || die "Missing file integrity helpers."
+  sig_expected=$(bo7_crossarch_engine_sig)
   sig_cur=$(cat "$bo7_crossarch_engine/.sil-ca-sig" 2>/dev/null || true)
 
   if [ "$sig_cur" = "$sig_expected" ] &&
      [ -x "$bo7_crossarch_engine/bin/wineserver" ] &&
      [ -d "$bo7_crossarch_engine/lib/wine/aarch64-unix/wine.app" ] &&
      [ -e "$bo7_crossarch_engine/lib/external/CrossArchitecture.framework" ] &&
-     [ -e "$bo7_crossarch_engine/lib/external/D3DMetal.framework" ]; then
+     [ -e "$bo7_crossarch_engine/lib/external/D3DMetal.framework" ] &&
+     [ -f "$bo7_crossarch_engine/lib/wine/aarch64-windows/dxgi.dll" ] &&
+     [ -f "$bo7_crossarch_engine/lib/wine/aarch64-windows/d3d12core.dll" ]; then
     return 0
   fi
 
@@ -509,8 +745,19 @@ bo7_ensure_crossarch_engine() {
   fi
   xattr -drs com.apple.quarantine "$top" 2>/dev/null || true
   printf '%s\n' "$sig_expected" > "$top/.sil-ca-sig"
-  rm -rf "$bo7_crossarch_engine"
-  mv -f "$top" "$bo7_crossarch_engine" || die "Could not finalize CrossArchitecture engine."
+  if [ -e "$bo7_crossarch_engine" ]; then
+    backup="${bo7_crossarch_engine}.old.$$"
+    rm -rf "$backup"
+    mv "$bo7_crossarch_engine" "$backup" || die "Could not replace previous CrossArchitecture engine."
+  fi
+  if ! mv "$top" "$bo7_crossarch_engine"; then
+    if [ -n "$backup" ] && [ -e "$backup" ] && [ ! -e "$bo7_crossarch_engine" ]; then
+      mv "$backup" "$bo7_crossarch_engine" 2>/dev/null || true
+    fi
+    rm -rf "$stage"
+    die "Could not finalize CrossArchitecture engine."
+  fi
+  [ -n "$backup" ] && rm -rf "$backup" 2>/dev/null || true
   rm -rf "$stage"
   trap - RETURN
 }
@@ -558,21 +805,35 @@ bo7_sync_shadercache_dir() {   # <cod25_root> <gfx_backend>
 bo7_tune_profiles() {
   /usr/bin/python3 -I - "$@" <<'PY'
 import glob, os, re, sys
+import json, stat, tempfile
 pfx, cfg_w, cfg_h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 mem_gb, gpu_cores, pcores, gpu_tier, chip_gen = map(int, sys.argv[4:9])
 crossarch = sys.argv[9] == "crossarch"
-ca_mtl4, ca_mfx, ca_dlss_fg = sys.argv[10:] if crossarch else ("0", "0", "0")
-native_dlss_fg_avail = ca_mtl4 == "1" and ca_mfx == "1"
-preset_stamp = os.path.join(pfx, ".sil-bo7-native-preset-v3")
+if crossarch:
+    ca_mtl4, ca_mfx, ca_dlss_fg = sys.argv[10:13]
+    mfx_on = ca_mfx != "0"
+else:
+    ca_mtl4, ca_mfx, ca_dlss_fg = "0", (sys.argv[10] if len(sys.argv) > 10 else "1"), "0"
+    mfx_on = ca_mfx != "0"
+native_dlss_fg_avail = crossarch and ca_mtl4 == "1" and ca_mfx == "1"
+preset_stamp = os.path.join(pfx, ".sil-bo7-native-preset-v4")
+legacy_v3 = os.path.join(pfx, ".sil-bo7-native-preset-v3")
 had_v2 = not crossarch and os.path.isfile(os.path.join(pfx, ".sil-bo7-native-preset-v2"))
-first = not os.path.lexists(preset_stamp)
+had_v3 = os.path.isfile(legacy_v3) and not os.path.islink(legacy_v3)
+first = not os.path.lexists(preset_stamp) and not had_v3
+upgrading_v3 = not os.path.lexists(preset_stamp) and had_v3
 old = None
-if not first and os.path.isfile(preset_stamp) and not os.path.islink(preset_stamp):
+stamp_src = preset_stamp if (os.path.isfile(preset_stamp) and not os.path.islink(preset_stamp)) else (legacy_v3 if had_v3 else None)
+legacy_v3_empty = False
+if stamp_src is not None:
     # An empty stamp marks a migrated profile. Unknown stamps are also left alone.
     try:
-        with open(preset_stamp, encoding="utf-8", errors="replace") as f:
+        with open(stamp_src, encoding="utf-8", errors="replace") as f:
+            stamp_txt = f.read().strip()
+            if stamp_src == legacy_v3 and not stamp_txt:
+                legacy_v3_empty = True
             old = re.fullmatch(r"res=\d+x\d+ mem_gb=(\d+) gpu_cores=(\d+) pcores=(\d+)"
-                               r"(?: engine=crossarch)?(?: chip_gen=(\d+) gpu_tier=(\d+))?", f.read().strip())
+                               r"(?: engine=crossarch)?(?: chip_gen=(\d+) gpu_tier=(\d+))?", stamp_txt)
     except OSError:
         pass
 
@@ -581,6 +842,9 @@ def hardware_defaults(memory, cores, tier):
         texture, scale, world = "0", "0.750000", "High"
     elif memory > 20:
         texture, scale, world = "1", "0.600000", "High"
+    elif memory <= 12:
+        # 8-12 GB unified RAM safety tier: protect low-RAM Macs from swap/OOM cliffs.
+        texture, scale, world = "2", ("0.450000" if crossarch else "0.350000"), "Low"
     else:
         texture, scale, world = "2", ("0.480000" if crossarch else "0.380000"), "Low"
     values = {
@@ -617,17 +881,33 @@ def hardware_defaults(memory, cores, tier):
 
 defaults = hardware_defaults(mem_gb, pcores, gpu_tier)
 previous = {}
-write_stamp = first
+write_stamp = first or upgrading_v3
 if old:
     prior = tuple(int(v) if v else None for v in old.groups())
     # Monitor changes never trigger a graphics reset. Upgrade old v3 metadata
     # even on the same machine, so future generation-only changes are detectable.
-    write_stamp = prior != (mem_gb, gpu_cores, pcores, chip_gen, gpu_tier)
-    if write_stamp:
+    hw_changed = prior != (mem_gb, gpu_cores, pcores, chip_gen, gpu_tier)
+    write_stamp = write_stamp or hw_changed
+    if hw_changed:
         previous = hardware_defaults(prior[0], prior[2], prior[4])
 
 changes = [(k, defaults[k]) for k, v in previous.items() if defaults[k] != v]
+expected_map = dict(previous)
+if upgrading_v3:
+    # Non-destructive v3 -> v4 upgrade: disable GPUUploadHeaps (proven in BO6/MW4)
+    # and apply Reflex thermal menu/OOF caps ONLY when still at raw IW9 stock defaults.
+    # Never alter MaxFpsInGame or custom user values.
+    for k, old_v, new_v in (
+        ("GPUUploadHeaps", "true", "false"),
+        ("CapFps", "false", "true"),
+        ("MaxFpsInMenu", "120", "60"),
+        ("MaxFpsOutOfFocus", "30", "5"),
+    ):
+        if k not in expected_map:
+            expected_map[k] = old_v
+            changes.append((k, new_v))
 
+aa_pref = "DLSS" if mfx_on else "SMAA"
 preset_kv = [
     ("Resolution", f"{cfg_w}x{cfg_h}"),
     ("WindowWidth", str(cfg_w)),
@@ -636,10 +916,13 @@ preset_kv = [
     ("DisplayMode", "Fullscreen borderless window"),
     ("PreferredDisplayMode", "Fullscreen borderless window"),
     ("VSync", "disabled"),
-    ("AATechniquePreferredMP", "DLSS"),
+    ("AATechniquePreferredMP", aa_pref),
     ("DLSSModeMP", "DLSS"),
     ("DLSSSharpnessMP", "0.800000" if crossarch else "0.700000"),
     ("NvidiaReflex", "Enabled + boost" if crossarch else "Enabled"),
+    ("CapFps", "true"),
+    ("MaxFpsInMenu", "60"),
+    ("MaxFpsOutOfFocus", "5"),
     ("TextureFilter", "aniso 16x"),
     ("SSRQuality", "Off"),
     ("ScreenSpaceShadowQuality", "Off"),
@@ -649,7 +932,7 @@ preset_kv = [
     ("DepthOfField@1", "Off"),
     ("BloodLimit", "true"),
     ("ShowBrass", "false"),
-    ("GPUUploadHeaps", "true"),
+    ("GPUUploadHeaps", "false"),
 ]
 if crossarch:
     preset_kv += [
@@ -673,6 +956,8 @@ always_kv = [
     ("WindowsSonicEnable", "false"),
     ("AudioWantedChannelsNumber", "2"),
 ]
+if not mfx_on:
+    always_kv.append(("AATechniquePreferredMP", "SMAA"))
 if not crossarch:
     always_kv += [("DLSSFrameGeneration", "false"), ("FSRFrameInterpolation", "false"), ("VSyncInMenu", "100%")]
 elif not native_dlss_fg_avail or ca_dlss_fg == "0":
@@ -681,8 +966,10 @@ elif ca_dlss_fg == "1":
     always_kv.append(("DLSSFrameGeneration", "true"))
     always_kv.append(("DLSSFrameGenerationmulti", "1"))
     always_kv.append(("FSRFrameInterpolation", "false"))
-# Profile audio preset (applied once on fresh installs so Treyarch Mix / flat_cer doesn't
-# bury 3D Zombies/explosion cues, without clobbering existing user choices on v2->v3 upgrades).
+
+http_stream_mb = "1024" if mem_gb <= 12 else ("2048" if mem_gb <= 20 else "4096")
+# Profile audio & HTTP stream preset (applied once on fresh installs so Treyarch Mix / flat_cer
+# doesn't bury 3D Zombies/explosion cues and HTTP texture cache stays bounded).
 profile_preset_kv = [
     ("AudioMixPreset", "headphones"),
     ("ImmerseSpatialAudio", "false"),
@@ -690,11 +977,39 @@ profile_preset_kv = [
     ("EffectsVolume", "1.000000"),
     ("VoiceVolume", "1.000000"),
     ("Volume", "1.000000"),
+    ("HTTPStreamUsageLimit", "true"),
+    ("HTTPStreamLimitMBytes", http_stream_mb),
 ]
 profile_upgrade_kv = [
     ("ImmerseSpatialAudio", "false"),
     ("MonoSound", "false"),
+    ("HTTPStreamUsageLimit", "true"),
+    ("HTTPStreamLimitMBytes", http_stream_mb),
 ]
+http_upgrade_expected = {"HTTPStreamUsageLimit": "false", "HTTPStreamLimitMBytes": "0"}
+http_upgrade_kv = [("HTTPStreamUsageLimit", "true"), ("HTTPStreamLimitMBytes", http_stream_mb)]
+
+# First-boot snapshot preserves Session 1 user edits while upgrading untouched stock defaults.
+snap_path = os.path.join(pfx, ".sil-bo7-initial-v1.json")
+snap_data = {}
+if first and os.path.isfile(snap_path) and not os.path.islink(snap_path):
+    try:
+        with open(snap_path, encoding="utf-8") as f:
+            snap_data = json.load(f)
+    except (OSError, ValueError):
+        snap_data = {}
+
+def atomic_write(path, data):
+    mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o600
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(fd, mode)
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 def apply_pairs(text, pairs, expected=None):
     for k, v in pairs:
@@ -707,14 +1022,36 @@ def apply_pairs(text, pairs, expected=None):
                 rf'^(\ufeff?[ \t]*{re.escape(k)}@\d+(?:;[^=\r\n]*)?[ \t]*=[ \t]*)'
                 r'([^/\r\n]*?)(?=[ \t]*(?://[^\r\n]*)?\r?$)', re.MULTILINE)
         def _sub(m, _k=k, _v=v):
-            if expected is not None and m.group(2) != expected[_k]:
-                return m.group(0)
+            if expected is not None:
+                exp_val = expected.get(_k)
+                if exp_val is None or m.group(2) != exp_val:
+                    return m.group(0)
             return f"{m.group(1)}{_v}"
         text = pat.sub(_sub, text)
     return text
 
+low_memory = mem_gb <= 16
+vram_cap_str = defaults["VideoMemoryScaleMP"]
+vram_cap_val = float(vram_cap_str)
+vram_pat = re.compile(
+    r'^(\ufeff?[ \t]*VideoMemoryScaleMP@\d+(?:;[^=\r\n]*)?[ \t]*=[ \t]*)'
+    r'([0-9]+(?:\.[0-9]+)?)(?=[ \t]*(?://[^\r\n]*)?\r?$)', re.MULTILINE)
+
+def clamp_low_mem_vram(text):
+    if not low_memory:
+        return text
+    def _clamp(m):
+        try:
+            if float(m.group(2)) > vram_cap_val + 1e-6:
+                return f"{m.group(1)}{vram_cap_str}"
+        except ValueError:
+            pass
+        return m.group(0)
+    return vram_pat.sub(_clamp, text)
+
 cfg_files = glob.glob(os.path.join(pfx, "drive_c/users/*/AppData/Local/Activision/Call of Duty/players/s.1.0.cod25.txt*"))
 touched_any = False
+snap_gfx = snap_data.get("graphics") if isinstance(snap_data, dict) else None
 for path in cfg_files:
     if os.path.islink(path) or not os.path.isfile(path) or not re.search(r"\.txt\d*$", path):
         continue
@@ -724,20 +1061,22 @@ for path in cfg_files:
         continue
     txt = orig
     if first:
-        txt = apply_pairs(txt, preset_kv + list(defaults.items()))
+        first_pairs = preset_kv + list(defaults.items())
+        if isinstance(snap_gfx, dict) and snap_gfx:
+            txt = apply_pairs(txt, first_pairs, snap_gfx)
+        else:
+            txt = apply_pairs(txt, first_pairs)
     elif changes:
-        txt = apply_pairs(txt, changes, previous)
+        txt = apply_pairs(txt, changes, expected_map)
     txt = apply_pairs(txt, always_kv)
+    txt = clamp_low_mem_vram(txt)
     if txt != orig:
-        tmp = path + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(txt.encode("utf-8", "surrogateescape"))
-        os.replace(tmp, path)
+        atomic_write(path, txt.encode("utf-8", "surrogateescape"))
     touched_any = True
 
-if first:
+if first or upgrading_v3:
     profile_files = glob.glob(os.path.join(pfx, "drive_c/users/*/AppData/Local/Activision/Call of Duty/players/*/g.cod25.1.0.l.txt*"))
-    p_kv = profile_upgrade_kv if had_v2 else profile_preset_kv
+    snap_audio = snap_data.get("audio") if isinstance(snap_data, dict) else None
     for path in profile_files:
         if os.path.islink(path) or not os.path.isfile(path) or not re.search(r"\.txt\d*$", path):
             continue
@@ -745,18 +1084,32 @@ if first:
             orig = open(path, "rb").read().decode("utf-8", "surrogateescape")
         except OSError:
             continue
-        txt = apply_pairs(orig, p_kv)
+        if first:
+            p_kv = profile_upgrade_kv if had_v2 else profile_preset_kv
+            if isinstance(snap_audio, dict) and snap_audio:
+                txt = apply_pairs(orig, p_kv, snap_audio)
+            else:
+                txt = apply_pairs(orig, p_kv)
+        else:
+            txt = apply_pairs(orig, http_upgrade_kv, http_upgrade_expected)
         if txt != orig:
-            tmp = path + ".tmp"
-            with open(tmp, "wb") as f:
-                f.write(txt.encode("utf-8", "surrogateescape"))
-            os.replace(tmp, path)
+            atomic_write(path, txt.encode("utf-8", "surrogateescape"))
 
-if write_stamp and touched_any:
-    engine = " engine=crossarch" if crossarch else ""
-    with open(preset_stamp, "w", encoding="utf-8") as f:
-        f.write(f"res={cfg_w}x{cfg_h} mem_gb={mem_gb} gpu_cores={gpu_cores} pcores={pcores}"
-                f"{engine} chip_gen={chip_gen} gpu_tier={gpu_tier}\n")
+if write_stamp and touched_any and not os.path.islink(preset_stamp):
+    if upgrading_v3 and legacy_v3_empty:
+        atomic_write(preset_stamp, b"")
+    else:
+        engine = " engine=crossarch" if crossarch else ""
+        atomic_write(
+            preset_stamp,
+            f"res={cfg_w}x{cfg_h} mem_gb={mem_gb} gpu_cores={gpu_cores} pcores={pcores}"
+            f"{engine} chip_gen={chip_gen} gpu_tier={gpu_tier}\n".encode("utf-8"),
+        )
+    if os.path.isfile(snap_path) and not os.path.islink(snap_path):
+        try:
+            os.unlink(snap_path)
+        except OSError:
+            pass
 PY
 }
 
@@ -764,9 +1117,10 @@ bo7_launch_native() {   # <bo7_dir> <cod25_root>
   local bo7_dir=$1 cod25_root=$2
   bo7_ensure_native_engine || die "Could not prepare Native Rosetta 2 + GPTK 4 engine."
   mkdir -p "$bo7_native_prefix" "$bo7_native_cache" "$bo7_logs"
+  bo7_gptk4_warn_if_old "$(bo7_gptk4_installed_version)" "$home/logs/bo7-kronos.log" || true
 
   # Never leak Bridgeplay DYLD_INSERT_LIBRARIES or base engine CX_ROOT into BO7 native
-  unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN CX_ROOT
+  unset DYLD_INSERT_LIBRARIES SIL_REFLEX_EXE NOTPROTON_FRAMEGEN CX_ROOT
 
   export WINEPREFIX="$bo7_native_prefix"
   export WINELOADER="$bo7_native_engine/lib/wine/x86_64-unix/wine"
@@ -945,11 +1299,11 @@ REG
   elif [ "$gpu_score" -ge 240 ]; then gpu_tier=2
   else gpu_tier=1; fi
 
-  local dm_bin="$kit/tools/displaymode"
-  if [ -x "$dm_bin" ]; then
+  local dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
+  if [ "$home" = "$HOME/Library/Application Support/Siliconium" ] &&
+     [ -x "$dm_bin" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
     # Clear any stale hold from an earlier crash before reading desktop size
-    pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-    sleep 0.2
+    if pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null; then sleep 0.2; fi
     env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
   fi
   local cur_w=1920 cur_h=1080 cur_hz=60
@@ -960,13 +1314,14 @@ REG
     case "$cur_hz" in ''|*[!0-9]*) cur_hz=60 ;; esac
   fi
 
+  local eff_display_mode="${STEAM_BO7_DISPLAY_MODE:-${BO7_DISPLAY_MODE:-${DISPLAY_MODE:-1}}}"
   local target_res="" cfg_w="$cur_w" cfg_h="$cur_h"
   if [ -n "${BO7_RES:-}" ]; then
     target_res="$BO7_RES"
     if [ "$target_res" != "none" ]; then
       read -r cfg_w cfg_h <<< "$target_res"
     fi
-  elif [ "${DISPLAY_MODE:-1}" = 0 ]; then
+  elif [ "$eff_display_mode" = 0 ]; then
     target_res="none"
   else
     # Keep user's exact logical resolution at 1x (never downscale to 720p; cap >1080p logical
@@ -980,7 +1335,11 @@ REG
   fi
 
   # 5. Apply the shared hardware preset and per-engine stability guards.
-  bo7_tune_profiles "$bo7_native_prefix" "$cfg_w" "$cfg_h" "$mem_gb" "$gpu_cores" "$pcores" "$gpu_tier" "$chip_gen" native 2>/dev/null || true
+  local nat_pre_mfx="${BO7_METALFX:-1}"
+  if [ "$nat_pre_mfx" != "0" ] && ! bo7_has_metalfx_dll "x86_64-windows" "$bo7_gptk4_dir" "$sys32"; then
+    nat_pre_mfx="0"
+  fi
+  bo7_tune_profiles "$bo7_native_prefix" "$cfg_w" "$cfg_h" "$mem_gb" "$gpu_cores" "$pcores" "$gpu_tier" "$chip_gen" native "$nat_pre_mfx" 2>/dev/null || true
 
   # 6. Switch display to 1x target resolution BEFORE wineserver boots, with TRIPLE-REDUNDANT
   #    HiDPI auto-restore on exit (normal quit, Cmd+Q, Stop, or crash).
@@ -1007,9 +1366,12 @@ REG
       }'
   }
 
-  local dm_pid="" dm_watch_pid="" party_pid=""
+  local dm_pid="" dm_watch_pid="" party_pid="" _bo7_nat_cleaned=0
   local gpctl="/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl"
   cleanup_native_display() {
+    [ "$_bo7_nat_cleaned" = 1 ] && return 0
+    _bo7_nat_cleaned=1
+    unset DYLD_INSERT_LIBRARIES SIL_REFLEX_EXE
     [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
     if [ -n "${party_pid:-}" ]; then
       kill -TERM "$party_pid" 2>/dev/null || true
@@ -1025,12 +1387,14 @@ REG
       wait "$dm_pid" 2>/dev/null || true
     fi
     if [ -x "$dm_bin" ]; then
-      pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-      local _ri
-      for _ri in $(seq 1 25); do
-        pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
-        sleep 0.15
-      done
+      if [ "$home" = "$HOME/Library/Application Support/Siliconium" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
+        pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+        local _ri
+        for _ri in $(seq 1 25); do
+          pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
+          sleep 0.15
+        done
+      fi
       env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
       env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
     fi
@@ -1113,14 +1477,21 @@ REG
   #    + D3DMetal IR safety defaults + persistent per-config Metal shader cache.
   local mtl4_default="0"
   [ "$(bo7_macos_major)" -ge 27 ] && mtl4_default="1"
+  local nat_mfx="${BO7_METALFX:-1}"
+  if [ "$nat_mfx" != "0" ] && ! bo7_has_metalfx_dll "x86_64-windows" "$bo7_gptk4_dir" "$sys32"; then
+    step "Warning: nvngx-on-metalfx.dll is missing from Apple GPTK 4 / system32; disabling MetalFX (D3DM_ENABLE_METALFX=0). Re-import GPTK 4.0b4+ to restore MetalFX."
+    printf '%s Warning: nvngx-on-metalfx.dll missing from GPTK 4 (x86_64) / system32; degrading D3DM_ENABLE_METALFX=0\n' \
+      "$(date +%FT%T)" >> "$home/logs/bo7-kronos.log"
+    nat_mfx="0"
+  fi
   local nan_default="0"
-  [ "$chip_gen" -ge 3 ] && nan_default="1"
+  [ "$chip_gen" -ge 2 ] && nan_default="1"
   export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
   export CX_APPLEGPTK_LIBD3DSHARED_PATH="$bo7_gptk4_dir/external/libd3dshared.dylib"
   export D3DM_EXE_OVERRIDE="${BO7_D3DM_EXE_OVERRIDE:-KronosBO7-native-poc}"
   export D3DM_MTL4="${BO7_D3DM_MTL4:-$mtl4_default}"
   export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
-  export D3DM_ENABLE_METALFX="${BO7_METALFX:-1}"
+  export D3DM_ENABLE_METALFX="$nat_mfx"
   export D3DM_NVNGX_PATH="C:\\windows\\system32"
   export D3DM_BOUNDS_CHECK="${BO7_D3DM_BOUNDS_CHECK:-1}"
   export D3DM_SAMPLE_NAN_TO_ZERO="${BO7_D3DM_SAMPLE_NAN_TO_ZERO:-$nan_default}"
@@ -1136,6 +1507,16 @@ REG
   if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
     nat_cache_tag="${nat_cache_tag}.opt1"
   fi
+  local bo7_os_build=""
+  if [ "${BO7_OS_BUILD+x}" = x ]; then
+    bo7_os_build="$BO7_OS_BUILD"
+  else
+    bo7_os_build=$(/usr/sbin/sysctl -n kern.osversion 2>/dev/null || true)
+  fi
+  bo7_os_build=$(printf '%s' "$bo7_os_build" | LC_ALL=C /usr/bin/tr -cd 'A-Za-z0-9')
+  if [ -n "$bo7_os_build" ]; then
+    nat_cache_tag="${nat_cache_tag}.os${bo7_os_build}"
+  fi
   export DIRHELPER_USER_DIR_SUFFIX="${BO7_CACHE_SUFFIX:-io.siliconium.bo7.rosetta.${nat_cache_tag}}"
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${BO7_HUD:-0}}"
   [ -x "$gpctl" ] && "$gpctl" game-mode set on >/dev/null 2>&1 || true
@@ -1147,13 +1528,14 @@ REG
   local fg_mode="${BO7_FRAMEGEN:-$fg_default}"
   local fg_dylib="$kit/payload/bo7/libbo7-framegen-x86_64.dylib"
   local audio_dylib="$kit/payload/bo7/libbo7-rosetta-audio-x86_64.dylib"
+  local reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-x86_64.dylib"
   local audio_insert=""
   if [ "${BO7_ROSETTA_AUDIO_FIX:-1}" != "0" ] && [ -f "$audio_dylib" ]; then
     audio_insert="$audio_dylib"
   fi
   local fg_label="OFF"
   if [ "$fg_mode" != "0" ] && [ "$fg_mode" != "off" ] && [ -f "$fg_dylib" ]; then
-    unset D3DM_MAX_FPS
+    unset D3DM_MAX_FPS SIL_REFLEX_EXE
     export DYLD_INSERT_LIBRARIES="${fg_dylib}${audio_insert:+:$audio_insert}"
     export NOTPROTON_FRAMEGEN="$fg_mode"
     export NOTPROTON_FRAMEGEN_EXE="cod25-cod.exe"
@@ -1165,14 +1547,22 @@ REG
     export NOTPROTON_FRAMEGEN_FALLBACK="${BO7_FG_FALLBACK:-1}"
     fg_label="${fg_mode}x/${NOTPROTON_FRAMEGEN_ENGINE}/${NOTPROTON_FRAMEGEN_QUALITY}"
   else
-    if [ -n "$audio_insert" ]; then
-      export DYLD_INSERT_LIBRARIES="$audio_insert"
+    local bo7_dyld="$audio_insert"
+    if [ "${BO7_REFLEX_SLEEP:-1}" != "0" ] && [ "${SIL_REFLEX_SLEEP:-1}" != "0" ] && [ -f "$reflex_dylib" ]; then
+      bo7_dyld="${bo7_dyld:+${bo7_dyld}:}$reflex_dylib"
+      export SIL_REFLEX_EXE="cod25-cod.exe"
+    else
+      unset SIL_REFLEX_EXE
+    fi
+    if [ -n "$bo7_dyld" ]; then
+      export DYLD_INSERT_LIBRARIES="$bo7_dyld"
     else
       unset DYLD_INSERT_LIBRARIES
     fi
     unset NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
-    if [ -n "${BO7_MAX_FPS:-}" ]; then
-      export D3DM_MAX_FPS="$BO7_MAX_FPS"
+    local eff_maxfps="${BO7_MAX_FPS:-${STEAM_BO7_MAXFPS:-${MAXFPS:-}}}"
+    if [[ "$eff_maxfps" =~ ^[1-9][0-9]*$ ]]; then
+      export D3DM_MAX_FPS="$eff_maxfps"
     else
       unset D3DM_MAX_FPS
     fi
@@ -1194,7 +1584,7 @@ REG
     # outside the updater's game tree. Never pass the game overlays to it.
     local monitor="$kit/payload/bo7/party-check"
     if [ "${BO7_PARTY_LOG:-1}" = 1 ] && [ ! -e "$home/bo7-party.off" ] && [ -x "$monitor" ]; then
-      env -u DYLD_INSERT_LIBRARIES -u NOTPROTON_FRAMEGEN "$monitor" \
+      env -u DYLD_INSERT_LIBRARIES -u SIL_REFLEX_EXE -u NOTPROTON_FRAMEGEN "$monitor" \
         -game "$cod25_root" -parent "$$" -wine-log "$session_log" \
         -out "$bo7_logs/party" -gptk "$gptk4_ver" </dev/null >>"$bo7_log" 2>&1 &
       party_pid=$!
@@ -1229,12 +1619,13 @@ REG
     "$WINELOADER" "Z:${cod25_root//\//\\}\\cod25-cod.exe" hdeyguxs3zaumvlgvybm2vyc > "$session_log" 2>&1 || rc=$?
   fi
 
-  # 9. Cleanly stop Randgrid & persistent wineserver, then restore HiDPI display immediately
-  unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
-  "$WINELOADER" sc stop lumen_randgrid_sat >/dev/null 2>&1 || true
+  # 9. Restore HiDPI display & Game Mode BEFORE stopping Randgrid & persistent wineserver
+  unset DYLD_INSERT_LIBRARIES SIL_REFLEX_EXE NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
+  cleanup_native_display
+  WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe=d;dxdiag.exe=d;ci=n" \
+    "$WINELOADER" sc stop lumen_randgrid_sat </dev/null >/dev/null 2>&1 || true
   sleep 0.2
   "$WINESERVER" -k 2>/dev/null || true
-  cleanup_native_display
   trap - EXIT INT TERM
 
   # Exit codes 0, 137 (Command-Q SIGKILL), and 143 (Siliconium Stop SIGTERM) are clean exits
@@ -1249,9 +1640,10 @@ bo7_launch_crossarch() {   # <bo7_dir> <cod25_root>
   bo7_ensure_crossarch_engine || die "Could not prepare Native ARM64 CrossArchitecture + GPTK 4 engine."
   . "$kit/tools/native-wine.sh" || die "Missing native Wine helpers."
   mkdir -p "$bo7_crossarch_prefix" "$bo7_crossarch_cache" "$bo7_logs"
+  bo7_gptk4_warn_if_old "$(bo7_gptk4_installed_version)" "$home/logs/bo7-kronos.log" || true
 
   # Never leak Rosetta FrameGen, Rosetta audio shim, or base engine CX_ROOT into ARM64 CrossArch
-  unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN CX_ROOT WINELOADER ROSETTA_ADVERTISE_AVX
+  unset DYLD_INSERT_LIBRARIES SIL_REFLEX_EXE NOTPROTON_FRAMEGEN CX_ROOT WINELOADER ROSETTA_ADVERTISE_AVX
 
   local wine_bin="$bo7_crossarch_engine/bin/wine"
   export PATH="$bo7_crossarch_engine/bin:$PATH"
@@ -1278,13 +1670,22 @@ bo7_launch_crossarch() {   # <bo7_dir> <cod25_root>
     fi
   fi
 
-  # 1. Initialize isolated Native ARM64 CrossArchitecture prefix (first launch only)
+  # 1. Initialize isolated Native ARM64 CrossArchitecture prefix (first launch only).
+  #    Never pre-start wineserver -p* ahead of wineboot --init on an empty prefix:
+  #    doing so causes services.exe to fail with ERROR_DIRECTORY (267) and drop
+  #    PlugPlay/winebus/winehid. Run with WINEMSYNC=0 WINEESYNC=0 + wineserver -w.
+  [ -f "$kit/tools/crossarch-prefix.sh" ] && . "$kit/tools/crossarch-prefix.sh"
+  local prefix_fresh=0
   if [ ! -f "$bo7_crossarch_prefix/system.reg" ] || [ ! -d "$bo7_crossarch_prefix/drive_c/windows/system32" ]; then
+    prefix_fresh=1
     step "Preparing isolated Native ARM64 CrossArchitecture prefix for Black Ops 7 (one-time setup)"
-    WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
-      "$wine_bin" wineboot --init < /dev/null > "$home/logs/bo7-crossarch-wineboot.log" 2>&1 ||
+    bo7_stop_wineserver "$WINESERVER"
+    WINEMSYNC=0 WINEESYNC=0 WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
+      "$wine_bin" wineboot --init < /dev/null > "$home/logs/bo7-crossarch-wineboot.log" 2>&1 || {
+      bo7_stop_wineserver "$WINESERVER"
       die "Failed to initialize Black Ops 7 CrossArchitecture Wine prefix (see logs/bo7-crossarch-wineboot.log)."
-    "$WINESERVER" -w 2>/dev/null || true
+    }
+    "$WINESERVER" -w < /dev/null >> "$home/logs/bo7-crossarch-wineboot.log" 2>&1 || true
   fi
 
   # Keep Documents prefix-local so macOS TCC never blocks BO7 configs, and seamlessly migrate
@@ -1309,37 +1710,48 @@ bo7_launch_crossarch() {   # <bo7_dir> <cod25_root>
     fi
   done
 
-  # 2. Keep patched ARM64EC Wine modules + GPTK 4 ARM64 Windows DLLs synchronized in system32
+  # 2. Keep patched ARM64EC Wine modules, controller drivers, and GPTK 4 ARM64 Windows DLLs
+  #    synchronized atomically in system32 (symlink-safe).
   local sys32="$bo7_crossarch_prefix/drive_c/windows/system32"
   local syswow64="$bo7_crossarch_prefix/drive_c/windows/syswow64"
-  mkdir -p "$sys32"
+  [ ! -L "$bo7_crossarch_prefix/drive_c/windows" ] && [ ! -L "$sys32" ] && [ ! -L "$sys32/drivers" ] ||
+    die "Unsafe Black Ops 7 Wine prefix layout."
+  mkdir -p "$sys32" "$sys32/drivers"
   local mod_name mod_src
   for mod_name in ci.dll bcrypt.dll winedevice-ec.exe winedevice.exe services.exe ntoskrnl.exe ntdll.dll kernelbase.dll kernel32.dll win32u.dll winemac.drv; do
     mod_src="$bo7_crossarch_engine/lib/wine/aarch64-windows/$mod_name"
     [ -f "$mod_src" ] || continue
-    cmp -s "$mod_src" "$sys32/$mod_name" 2>/dev/null || cp -f "$mod_src" "$sys32/$mod_name"
+    (bo7_sync_module "$mod_src" "$sys32/$mod_name") ||
+      die "Could not synchronize $mod_name in Black Ops 7's ARM64 prefix."
   done
-  if [ -d "$syswow64" ] && [ -f "$bo7_crossarch_engine/lib/wine/i386-windows/bcrypt.dll" ]; then
-    cmp -s "$bo7_crossarch_engine/lib/wine/i386-windows/bcrypt.dll" "$syswow64/bcrypt.dll" 2>/dev/null ||
-      cp -f "$bo7_crossarch_engine/lib/wine/i386-windows/bcrypt.dll" "$syswow64/bcrypt.dll"
+  for mod_name in winebus.sys winehid.sys hidclass.sys hidparse.sys; do
+    mod_src="$bo7_crossarch_engine/lib/wine/aarch64-windows/$mod_name"
+    [ -f "$mod_src" ] || continue
+    (bo7_sync_module "$mod_src" "$sys32/drivers/$mod_name") ||
+      die "Could not synchronize drivers/$mod_name in Black Ops 7's ARM64 prefix."
+  done
+  if [ -d "$syswow64" ] && [ ! -L "$syswow64" ] && [ -f "$bo7_crossarch_engine/lib/wine/i386-windows/bcrypt.dll" ]; then
+    (bo7_sync_module "$bo7_crossarch_engine/lib/wine/i386-windows/bcrypt.dll" "$syswow64/bcrypt.dll") ||
+      die "Could not synchronize 32-bit bcrypt.dll in Black Ops 7's ARM64 prefix."
   fi
   local dll bn
   for dll in "$bo7_gptk4_dir/wine/aarch64-windows"/*.dll; do
     [ -f "$dll" ] || continue
     bn=$(basename "$dll")
     [ "$bn" = "nvngx-on-metalfx.dll" ] && continue
-    cmp -s "$dll" "$sys32/$bn" 2>/dev/null || cp -f "$dll" "$sys32/$bn"
+    (bo7_sync_module "$dll" "$sys32/$bn") ||
+      die "Could not synchronize $bn in Black Ops 7's ARM64 prefix."
   done
   if [ -f "$bo7_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" ]; then
-    cmp -s "$bo7_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$sys32/nvngx.dll" 2>/dev/null ||
-      cp -f "$bo7_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$sys32/nvngx.dll"
-    cmp -s "$bo7_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$sys32/_nvngx.dll" 2>/dev/null ||
-      cp -f "$bo7_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$sys32/_nvngx.dll"
+    for bn in nvngx.dll _nvngx.dll; do
+      (bo7_sync_module "$bo7_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$sys32/$bn") ||
+        die "Could not synchronize $bn in Black Ops 7's ARM64 prefix."
+    done
   fi
   printf 'Echo is OFF\n' > "$bo7_crossarch_prefix/drive_c/bo7-poke.on"
 
   # 3. Configure CrossArchitecture translator registration (Wow64\amd64 -> libcrossarchitecture.dll),
-  #    Wine Mac Driver, DllOverrides, Kronos GameDir, and 30 s TDR delay (cached by SHA-256).
+  #    Windows 10 22H2 build, Wine Mac Driver, DllOverrides, Kronos GameDir, and 30 s TDR delay (cached by SHA-256).
   local win_cod25="Z:${cod25_root//\//\\}"
   local win_cod25_reg="${win_cod25//\\/\\\\}"
   local reg_file="$bo7_crossarch_prefix/drive_c/bo7-crossarch-setup.reg"
@@ -1348,6 +1760,10 @@ Windows Registry Editor Version 5.00
 
 [HKEY_LOCAL_MACHINE\Software\Microsoft\Wow64\amd64]
 @="libcrossarchitecture.dll"
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion]
+"CurrentBuild"="19045"
+"CurrentBuildNumber"="19045"
 
 [HKEY_CURRENT_USER\Software\Wine\Mac Driver]
 "AllowSetGamma"=dword:00000000
@@ -1409,17 +1825,25 @@ Windows Registry Editor Version 5.00
 "Hidraw"=dword:00000000
 REG
   local ca_reg_sig ca_reg_stamp="$bo7_crossarch_prefix/.sil-bo7-ca-reg-sig" ca_reg_rc
+  if [ "$prefix_fresh" = 0 ] && declare -F sil_ca_prefix_needs_service_repair >/dev/null 2>&1 &&
+     sil_ca_prefix_needs_service_repair "$bo7_crossarch_prefix"; then
+    step "Repairing Black Ops 7 Wine controller services (keeps saves and settings)"
+    sil_ca_repair_prefix_services "$bo7_crossarch_prefix" "$wine_bin" "$WINESERVER" "$home/logs/bo7-crossarch-wineboot.log" "$ca_reg_stamp" ||
+      die "Failed to repair Black Ops 7 Wine controller services (see logs/bo7-crossarch-wineboot.log)."
+  fi
   ca_reg_sig=$(sil_digest_files "$reg_file" "$bo7_crossarch_engine/lib/wine/aarch64-unix/ntdll.so") ||
     die "Could not verify CrossArchitecture Wine setup files."
   if [ "$(cat "$ca_reg_stamp" 2>/dev/null || true)" != "$ca_reg_sig" ]; then
+    bo7_stop_wineserver "$WINESERVER"
+    bo7_start_crossarch_wineserver
     WINEDEBUG="-all,+err" "$wine_bin" regedit "C:\\${reg_file##*/}" </dev/null >>"$home/logs/bo7-crossarch-wineboot.log" 2>&1 || {
       ca_reg_rc=$?
       rm -f "$reg_file"
+      bo7_stop_wineserver "$WINESERVER"
       die "CrossArchitecture Wine registry setup failed (exit $ca_reg_rc). See logs/bo7-crossarch-wineboot.log."
     }
     printf '%s\n' "$ca_reg_sig" > "$ca_reg_stamp" || die "Could not save CrossArchitecture Wine setup status."
-    "$WINESERVER" -k 2>/dev/null || true
-    "$WINESERVER" -w 2>/dev/null || true
+    bo7_stop_wineserver "$WINESERVER"
   fi
   rm -f "$reg_file"
 
@@ -1445,10 +1869,10 @@ REG
   elif [ "$gpu_score" -ge 240 ]; then gpu_tier=2
   else gpu_tier=1; fi
 
-  local dm_bin="$kit/tools/displaymode"
-  if [ -x "$dm_bin" ]; then
-    pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-    sleep 0.2
+  local dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
+  if [ "$home" = "$HOME/Library/Application Support/Siliconium" ] &&
+     [ -x "$dm_bin" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
+    if pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null; then sleep 0.2; fi
     env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
   fi
   local cur_w=1920 cur_h=1080 cur_hz=60
@@ -1459,13 +1883,14 @@ REG
     case "$cur_hz" in ''|*[!0-9]*) cur_hz=60 ;; esac
   fi
 
+  local eff_display_mode="${STEAM_BO7_DISPLAY_MODE:-${BO7_DISPLAY_MODE:-${DISPLAY_MODE:-1}}}"
   local target_res="" cfg_w="$cur_w" cfg_h="$cur_h"
   if [ -n "${BO7_RES:-}" ]; then
     target_res="$BO7_RES"
     if [ "$target_res" != "none" ]; then
       read -r cfg_w cfg_h <<< "$target_res"
     fi
-  elif [ "${DISPLAY_MODE:-1}" = 0 ]; then
+  elif [ "$eff_display_mode" = 0 ]; then
     target_res="none"
   else
     if [ "$gpu_tier" -lt 2 ] && [ "$cur_w" -gt 1920 ]; then
@@ -1478,6 +1903,12 @@ REG
 
   # 5. Apply the shared hardware preset and per-engine stability guards.
   local ca_mtl4="${BO7_D3DM_MTL4:-1}" ca_mfx="${BO7_METALFX:-1}" ca_dlss_fg="${BO7_DLSS_FG:-auto}"
+  if [ "$ca_mfx" != "0" ] && ! bo7_has_metalfx_dll "aarch64-windows" "$bo7_gptk4_dir" "$sys32"; then
+    step "Warning: nvngx-on-metalfx.dll is missing from Apple GPTK 4 / system32; disabling MetalFX (D3DM_ENABLE_METALFX=0). Re-import GPTK 4.0b4+ to restore MetalFX."
+    printf '%s Warning: nvngx-on-metalfx.dll missing from GPTK 4 (aarch64) / system32; degrading D3DM_ENABLE_METALFX=0\n' \
+      "$(date +%FT%T)" >> "$home/logs/bo7-kronos.log"
+    ca_mfx="0"
+  fi
   bo7_tune_profiles "$bo7_crossarch_prefix" "$cfg_w" "$cfg_h" "$mem_gb" "$gpu_cores" "$pcores" "$gpu_tier" "$chip_gen" crossarch \
     "$ca_mtl4" "$ca_mfx" "$ca_dlss_fg" 2>/dev/null || true
 
@@ -1505,9 +1936,12 @@ REG
       }'
   }
 
-  local dm_pid="" dm_watch_pid="" party_pid=""
+  local dm_pid="" dm_watch_pid="" party_pid="" _bo7_ca_cleaned=0
   local gpctl="/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl"
   cleanup_ca_display() {
+    [ "$_bo7_ca_cleaned" = 1 ] && return 0
+    _bo7_ca_cleaned=1
+    unset DYLD_INSERT_LIBRARIES SIL_REFLEX_EXE
     [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
     if [ -n "${party_pid:-}" ]; then
       kill -TERM "$party_pid" 2>/dev/null || true
@@ -1523,12 +1957,14 @@ REG
       wait "$dm_pid" 2>/dev/null || true
     fi
     if [ -x "$dm_bin" ]; then
-      pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-      local _ri
-      for _ri in $(seq 1 25); do
-        pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
-        sleep 0.15
-      done
+      if [ "$home" = "$HOME/Library/Application Support/Siliconium" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
+        pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+        local _ri
+        for _ri in $(seq 1 25); do
+          pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
+          sleep 0.15
+        done
+      fi
       env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
       env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
     fi
@@ -1588,35 +2024,26 @@ REG
 
   # 7. Start persistent ARM64 wineserver with the msync mach_vm_map recovery shim
   #    & Randgrid kernel driver service (hosted via winedevice-ec.exe)
-  local msync_shim="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
   bo7_stop_wineserver "$WINESERVER"
-  if [ "${BO7_MSYNC_FIX:-1}" != 0 ] && [ -f "$msync_shim" ]; then
-    DYLD_INSERT_LIBRARIES="$msync_shim" "$WINESERVER" -p60 2>/dev/null || true
-  else
-    "$WINESERVER" -p60 2>/dev/null || true
-  fi
+  bo7_start_crossarch_wineserver
   if [ -n "$randgrid_sys" ]; then
     local win_randgrid="Z:${randgrid_sys//\//\\}"
-    if ! "$wine_bin" sc query lumen_randgrid_sat >/dev/null 2>&1; then
-      "$wine_bin" sc create lumen_randgrid_sat type= kernel start= demand binPath= "$win_randgrid" >/dev/null 2>&1 || true
-    else
-      "$wine_bin" sc config lumen_randgrid_sat binPath= "$win_randgrid" >/dev/null 2>&1 || true
-    fi
-    if ! "$wine_bin" sc query lumen_randgrid_sat 2>/dev/null | grep -q "RUNNING"; then
-      "$wine_bin" sc start lumen_randgrid_sat >/dev/null 2>&1 || true
-      sleep 1
+    if ! bo7_service_ready "$wine_bin" lumen_randgrid_sat "$win_randgrid"; then
+      printf '%s WARNING: Black Ops 7 Randgrid service lumen_randgrid_sat did not confirm RUNNING before launch.\n' \
+        "$(date +%FT%T)" >> "$home/logs/bo7-kronos.log" 2>/dev/null || true
     fi
   fi
 
   # 8. Export Apple GPTK 4 (Metal 4 + MetalFX Temporal) + D3DMetal IR safety defaults
   #    + persistent per-config Metal shader cache + macOS Game Mode.
   #    - D3DM_BOUNDS_CHECK=1 avoids OOB GPU corruption/faults across all Apple Silicon GPUs.
-  #    - On M3/M4/M5+ (Dynamic Caching, AGX G15+), keep Apple's NaN/Inf guards on by default
-  #      to prevent black-character lighting artifacts; M1/M2 keep Apple7 spill defaults (0).
+  #    - On M2+ (Apple8+, matching D3DMCompiler's 0x3f0 IRCompilerEnableShaderDetection=1
+  #      threshold), keep Apple's NaN/Inf guards on by default to prevent black-character
+  #      lighting artifacts and shader faults; M1 (Apple7) keeps spill defaults (0).
   #    - Keep the three experimental LLVM/AIR overrides unset by default (opt-in via BO7_*=1)
   #      because AGX3 hoisting/reassociation can miscompile lighting shaders on newer GPUs.
   local nan_default="0"
-  [ "$chip_gen" -ge 3 ] && nan_default="1"
+  [ "$chip_gen" -ge 2 ] && nan_default="1"
   export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
   export CX_APPLEGPTK_LIBD3DSHARED_PATH="$bo7_crossarch_engine/lib/external/libd3dshared.dylib"
   export D3DM_EXE_OVERRIDE="${BO7_D3DM_EXE_OVERRIDE:-KronosBO7-native-poc}"
@@ -1638,6 +2065,16 @@ REG
   if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
     ca_cache_tag="${ca_cache_tag}.opt1"
   fi
+  local bo7_os_build=""
+  if [ "${BO7_OS_BUILD+x}" = x ]; then
+    bo7_os_build="$BO7_OS_BUILD"
+  else
+    bo7_os_build=$(/usr/sbin/sysctl -n kern.osversion 2>/dev/null || true)
+  fi
+  bo7_os_build=$(printf '%s' "$bo7_os_build" | LC_ALL=C /usr/bin/tr -cd 'A-Za-z0-9')
+  if [ -n "$bo7_os_build" ]; then
+    ca_cache_tag="${ca_cache_tag}.os${bo7_os_build}"
+  fi
   export DIRHELPER_USER_DIR_SUFFIX="${BO7_CACHE_SUFFIX:-io.siliconium.bo7.crossarch.${ca_cache_tag}}"
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${BO7_HUD:-0}}"
   if [ "$ca_dlss_fg" = "1" ] || { [ "$ca_dlss_fg" = "auto" ] && [ "$gpu_tier" -ge 2 ] && [ "$D3DM_MTL4" = "1" ] && [ "$D3DM_ENABLE_METALFX" = "1" ]; }; then
@@ -1657,9 +2094,10 @@ REG
   # opt-in only via BO7_CROSSARCH_BRIDGEPLAY for explicit testing.
   local fg_mode="${BO7_CROSSARCH_BRIDGEPLAY:-0}"
   local fg_dylib="$kit/payload/bo7/libbo7-framegen-arm64.dylib"
+  local reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-arm64.dylib"
   local fg_label="OFF"
   if [ "$fg_mode" != "0" ] && [ "$fg_mode" != "off" ] && [ -f "$fg_dylib" ]; then
-    unset D3DM_MAX_FPS
+    unset D3DM_MAX_FPS SIL_REFLEX_EXE
     export DYLD_INSERT_LIBRARIES="$fg_dylib"
     export NOTPROTON_FRAMEGEN="$fg_mode"
     export NOTPROTON_FRAMEGEN_EXE="cod25-cod.exe"
@@ -1671,9 +2109,16 @@ REG
     export NOTPROTON_FRAMEGEN_FALLBACK="${BO7_FG_FALLBACK:-1}"
     fg_label="${fg_mode}x/${NOTPROTON_FRAMEGEN_ENGINE}/${NOTPROTON_FRAMEGEN_QUALITY}"
   else
-    unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
-    if [ -n "${BO7_MAX_FPS:-}" ]; then
-      export D3DM_MAX_FPS="$BO7_MAX_FPS"
+    if [ "${BO7_REFLEX_SLEEP:-1}" != "0" ] && [ "${SIL_REFLEX_SLEEP:-1}" != "0" ] && [ -f "$reflex_dylib" ]; then
+      export DYLD_INSERT_LIBRARIES="$reflex_dylib"
+      export SIL_REFLEX_EXE="cod25-cod.exe"
+    else
+      unset DYLD_INSERT_LIBRARIES SIL_REFLEX_EXE
+    fi
+    unset NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
+    local eff_maxfps="${BO7_MAX_FPS:-${STEAM_BO7_MAXFPS:-${MAXFPS:-}}}"
+    if [[ "$eff_maxfps" =~ ^[1-9][0-9]*$ ]]; then
+      export D3DM_MAX_FPS="$eff_maxfps"
     else
       unset D3DM_MAX_FPS
     fi
@@ -1688,52 +2133,76 @@ REG
   printf '%s\n' "--- $(date) Black Ops 7 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} + DLSS_FG=${ca_dlss_fg} + Bridgeplay=${fg_label}] dir=$bo7_dir cod25=$cod25_root res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} cache=${DIRHELPER_USER_DIR_SUFFIX} launcher=${use_launcher}" >> "$bo7_log"
   printf 'session log: %s\n' "$session_log" >> "$bo7_log"
 
-  local rc=0
+  bo7_snapshot_fresh_defaults "$bo7_crossarch_prefix" "$$" &
+  local rc=0 bo7_attempt=1
   if [ "$use_launcher" = 1 ]; then
     step "Opening Kronos Launcher (Native ARM64 CrossArchitecture + GPTK 4 Metal 4 + FG=${fg_label})…"
     rm -f "$cod25_root/__cod25-cod" "$bo7_dir/__cod25-cod"
     cd "$bo7_dir" || exit 1
     local monitor="$kit/payload/bo7/party-check"
     if [ "${BO7_PARTY_LOG:-1}" = 1 ] && [ ! -e "$home/bo7-party.off" ] && [ -x "$monitor" ]; then
-      env -u DYLD_INSERT_LIBRARIES -u NOTPROTON_FRAMEGEN "$monitor" \
+      env -u DYLD_INSERT_LIBRARIES -u SIL_REFLEX_EXE -u NOTPROTON_FRAMEGEN "$monitor" \
         -game "$cod25_root" -parent "$$" -wine-log "$session_log" \
         -out "$bo7_logs/party" -gptk "$gptk4_ver" </dev/null >>"$bo7_log" 2>&1 &
       party_pid=$!
     fi
-    "$wine_bin" "Z:${bo7_dir//\//\\}\\KronosLauncher.exe" > "$session_log" 2>&1 || rc=$?
-    local _wait_i=0 _live_cod=""
-    while true; do
-      _live_cod=$(ps -axo pid=,command= 2>/dev/null | awk '
-        {
-          low = tolower($0)
-          if (low ~ /cod25-cod\.exe/ && low !~ /codcrashhandler|kronoslauncher|awk/) {
-            print $1
-            exit
-          }
-        }')
-      if [ -n "$_live_cod" ]; then
-        _wait_i=1
+    while :; do
+      rc=0
+      "$wine_bin" "Z:${bo7_dir//\//\\}\\KronosLauncher.exe" > "$session_log" 2>&1 || rc=$?
+      local _wait_i=0 _live_cod=""
+      while true; do
+        _live_cod=$(ps -axo pid=,command= 2>/dev/null | awk '
+          {
+            low = tolower($0)
+            if (low ~ /cod25-cod\.exe/ && low !~ /codcrashhandler|kronoslauncher|awk/) {
+              print $1
+              exit
+            }
+          }')
+        if [ -n "$_live_cod" ]; then
+          _wait_i=1
+          sleep 1
+        elif [ "$_wait_i" = 0 ]; then
+          _wait_i=1
+          sleep 0.5
+        else
+          break
+        fi
+      done
+      if [ "$bo7_attempt" = 1 ] && [ "$rc" = 134 ] && bo7_pre_metal_ca_abort "$session_log"; then
+        step "Black Ops 7 hit a pre-Metal CrossArchitecture abort (exit 134). Retrying once…"
+        printf 'pre-Metal CrossArchitecture abort (exit 134); retrying once\n' >> "$bo7_log"
+        bo7_attempt=2
         sleep 1
-      elif [ "$_wait_i" = 0 ]; then
-        _wait_i=1
-        sleep 0.5
-      else
-        break
+        continue
       fi
+      break
     done
   else
     step "Launching Black Ops 7 (Native ARM64 CrossArchitecture + GPTK 4 Metal 4)…"
-    rm -f "$cod25_root/__cod25-cod" "$bo7_dir/__cod25-cod"
     cd "$cod25_root" || exit 1
-    "$wine_bin" "Z:${cod25_root//\//\\}\\cod25-cod.exe" hdeyguxs3zaumvlgvybm2vyc > "$session_log" 2>&1 || rc=$?
+    while :; do
+      rc=0
+      rm -f "$cod25_root/__cod25-cod" "$bo7_dir/__cod25-cod"
+      "$wine_bin" "Z:${cod25_root//\//\\}\\cod25-cod.exe" hdeyguxs3zaumvlgvybm2vyc > "$session_log" 2>&1 || rc=$?
+      if [ "$bo7_attempt" = 1 ] && [ "$rc" = 134 ] && bo7_pre_metal_ca_abort "$session_log"; then
+        step "Black Ops 7 hit a pre-Metal CrossArchitecture abort (exit 134). Retrying once…"
+        printf 'pre-Metal CrossArchitecture abort (exit 134); retrying once\n' >> "$bo7_log"
+        bo7_attempt=2
+        sleep 1
+        continue
+      fi
+      break
+    done
   fi
 
-  # 9. Cleanly stop Randgrid & persistent ARM64 wineserver, then restore HiDPI & Game Mode
-  unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
-  "$wine_bin" sc stop lumen_randgrid_sat >/dev/null 2>&1 || true
+  # 9. Restore HiDPI & Game Mode BEFORE stopping Randgrid & persistent ARM64 wineserver
+  unset DYLD_INSERT_LIBRARIES SIL_REFLEX_EXE NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
+  cleanup_ca_display
+  WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
+    "$wine_bin" sc stop lumen_randgrid_sat </dev/null >/dev/null 2>&1 || true
   sleep 0.2
   bo7_stop_wineserver "$WINESERVER"
-  cleanup_ca_display
   trap - EXIT INT TERM
 
   if [ "$rc" -ne 0 ] && [ "$rc" -ne 137 ] && [ "$rc" -ne 143 ]; then

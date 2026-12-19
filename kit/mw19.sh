@@ -60,6 +60,74 @@ mw19_macos_major() {
   printf '%s\n' "$v"
 }
 
+mw19_macos_version() {
+  local v="${MW19_MACOS_VERSION:-}"
+  if [ -z "${MW19_MACOS_VERSION+x}" ]; then
+    v=$(SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null || echo "15.0")
+  fi
+  printf '%s\n' "$v"
+}
+
+mw19_macos_is_at_least_27_3() {
+  local v major minor rest
+  v=$(mw19_macos_version)
+  IFS='.' read -r major minor rest <<< "$v"
+  case "$major" in ''|*[!0-9]*) major=0 ;; esac
+  case "$minor" in ''|*[!0-9]*) minor=0 ;; esac
+  [ "$major" -gt 27 ] || { [ "$major" -eq 27 ] && [ "$minor" -ge 3 ]; }
+}
+
+mw19_os_build() {
+  local raw="${MW19_OS_BUILD:-}"
+  if [ -z "${MW19_OS_BUILD+x}" ]; then
+    raw=$(sysctl -n kern.osversion 2>/dev/null || true)
+  fi
+  raw=${raw//[^A-Za-z0-9]/}
+  printf '%s\n' "$raw"
+}
+
+mw19_gptk4_compare_4_0b4() {   # <version> -> older|exact|newer|unknown
+  local v="${1#D3DMetal-}" ver_re maj min patch pre pre_num
+  ver_re='^([0-9]+)\.([0-9]+)(\.([0-9]+))?([a-zA-Z]+([0-9]+))?([-._].*)?$'
+  [[ "$v" =~ $ver_re ]] || { printf 'unknown\n'; return 0; }
+  maj=$((10#${BASH_REMATCH[1]}))
+  min=$((10#${BASH_REMATCH[2]}))
+  patch=$((10#${BASH_REMATCH[4]:-0}))
+  pre="${BASH_REMATCH[5]:-}"
+  pre_num=$((10#${BASH_REMATCH[6]:-0}))
+  if [ "$maj" -lt 4 ]; then printf 'older\n'; return 0; fi
+  if [ "$maj" -gt 4 ] || [ "$min" -gt 0 ] || [ "$patch" -gt 0 ]; then printf 'newer\n'; return 0; fi
+  if [ -z "$pre" ]; then printf 'newer\n'; return 0; fi
+  case "$pre" in
+    [bB][0-9]*)
+      if [ "$pre_num" -lt 4 ]; then printf 'older\n'
+      elif [ "$pre_num" -eq 4 ]; then printf 'exact\n'
+      else printf 'newer\n'
+      fi
+      ;;
+    [aA]*) printf 'older\n' ;;
+    [rR][cC]*) printf 'newer\n' ;;
+    *) printf 'unknown\n' ;;
+  esac
+}
+
+mw19_warn_gptk4_compat() {   # <gptk4_ver> <log_file> [abi_checked] [ca_abi]
+  local ver=$1 log_file=$2 abi_checked=${3:-0} ca_abi=${4:-} cmp_res
+  cmp_res=$(mw19_gptk4_compare_4_0b4 "$ver")
+  if [ "$cmp_res" = "older" ] && mw19_macos_is_at_least_27_3; then
+    printf '%s WARNING: Imported GPTK 4 (%s) is older than D3DMetal-4.0b4 on macOS %s; re-import Apple GPTK 4.0b4+ to avoid macOS 27.3+ shader/CrossArch regressions.\n' \
+      "$(date +%FT%T)" "$ver" "$(mw19_macos_version)" >> "$log_file"
+  fi
+  if [ "$abi_checked" = 1 ] && [ -z "$ca_abi" ]; then
+    case "$cmp_res" in
+      newer|older)
+        printf '%s WARNING: ARM64EC ABI gate fell back to standard (GPTK 4=%s, expected D3DMetal-4.0b4); private CrossArchitecture hooks are disabled.\n' \
+          "$(date +%FT%T)" "${ver:-unknown}" >> "$log_file"
+        ;;
+    esac
+  fi
+}
+
 mw19_find_file_ci() {   # <dir> <filename> -> prints matching path (fast even with 50k+ .ff files)
   local d=$1 want=$2 found=""
   [ -d "$d" ] || return 1
@@ -94,7 +162,7 @@ mw19_gptk4_version() {
     printf '\n'
     return 0
   fi
-  /usr/bin/strings "$bin" 2>/dev/null | awk '/PROJECT:D3DMetal-/ { sub(/.*PROJECT:/, ""); print; exit }'
+  /usr/bin/strings "$bin" 2>/dev/null | awk '/PROJECT:D3DMetal-/ && !found { sub(/.*PROJECT:/, ""); print; found=1 }'
 }
 
 mw19_has_gptk4() {
@@ -351,27 +419,81 @@ for line in txt.splitlines():
   fi
 }
 
+mw19_start_ca_wineserver() {
+  local shim="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
+  local log_target="${1:-/dev/null}"
+  if [ "${MW19_MSYNC_FIX:-1}" != 0 ] && [ -f "$shim" ]; then
+    MW4_MSYNC_LOG=1 DYLD_INSERT_LIBRARIES="$shim" "$WINESERVER" -p60 >> "$log_target" 2>&1 || true
+  else
+    "$WINESERVER" -p60 2>/dev/null || true
+  fi
+}
+
+mw19_stop_wineserver() {
+  local ws="${1:-${WINESERVER:-}}" wait_pid="" i=0
+  [ -n "$ws" ] && [ -x "$ws" ] || return 0
+  "$ws" -k 2>/dev/null || true
+  "$ws" -w 2>/dev/null &
+  wait_pid=$!
+  while [ "$i" -lt 25 ] && kill -0 "$wait_pid" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 "$wait_pid" 2>/dev/null; then
+    "$ws" -k9 2>/dev/null || true
+    kill -TERM "$wait_pid" 2>/dev/null || true
+  fi
+  wait "$wait_pid" 2>/dev/null || true
+}
+
+mw19_has_metalfx_dll() {   # <arch_subdir> [gptk4_dir] [sys32_dir]
+  local arch=$1 gdir=${2:-$mw19_gptk4_dir} s32=${3:-}
+  [ -s "$gdir/wine/$arch/nvngx-on-metalfx.dll" ] &&
+    { [ -z "$s32" ] || { [ -s "$s32/nvngx.dll" ] && [ -s "$s32/_nvngx.dll" ]; }; }
+}
+
+mw19_pre_metal_ca_abort() {   # <session_log>
+  LC_ALL=C awk '
+    /\[D3DMetal:|\[libMTLHud\]|metal-HUD: [0-9]+,/ { metal = 1; exit }
+    /assertion failed:.*emulated forward to an arm pc|ThreadContextRegisterState\.cpp:[0-9]+|move_to_instruction_boundary/ { ca_abort = 1 }
+    END { exit !(ca_abort && !metal) }
+  ' "$1" 2>/dev/null
+}
+
 mw19_stop() {
-  pkill -TERM -if 'C:\\mw2019\\ModernWarfare\.exe' 2>/dev/null || true
+  local default_home=0 dm_bin gpctl
+  [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ] && default_home=1
+  if [ "$default_home" = 1 ]; then
+    pkill -TERM -if 'C:\\mw2019\\ModernWarfare\.exe' 2>/dev/null || true
+  fi
+  gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
+  dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
+  if [ "$default_home" = 1 ] || [ -n "${SIL_DISPLAYMODE_BIN:-}" ] || [ -f "$home/logs/displaymode.log" ]; then
+    [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
+    if [ -x "$dm_bin" ]; then
+      if [ "$default_home" = 1 ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
+        pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+        local _i
+        for _i in $(seq 1 25); do
+          pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
+          sleep 0.15
+        done
+      fi
+      if [ -d "$home/logs" ] && [ ! -L "$home/logs" ] && [ ! -L "$home/logs/displaymode.log" ]; then
+        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
+      else
+        env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >/dev/null 2>&1 || true
+      fi
+      env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
+    fi
+  fi
   if [ -d "$mw19_ca_prefix" ] && [ -x "$mw19_ca_engine/bin/wineserver" ]; then
-    WINEPREFIX="$mw19_ca_prefix" "$mw19_ca_engine/bin/wineserver" -k 2>/dev/null || true
+    WINEPREFIX="$mw19_ca_prefix" mw19_stop_wineserver "$mw19_ca_engine/bin/wineserver"
   fi
   if [ -d "$mw19_prefix" ] && [ -x "$mw19_engine/bin/wineserver" ]; then
-    WINEPREFIX="$mw19_prefix" "$mw19_engine/bin/wineserver" -k 2>/dev/null || true
+    WINEPREFIX="$mw19_prefix" mw19_stop_wineserver "$mw19_engine/bin/wineserver"
   elif [ -d "$mw19_prefix" ] && [ -x "$home/engine/bin/wineserver" ]; then
-    WINEPREFIX="$mw19_prefix" "$home/engine/bin/wineserver" -k 2>/dev/null || true
-  fi
-  [ -x /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl ] &&
-    /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode set auto >/dev/null 2>&1 || true
-  if [ -x "$kit/tools/displaymode" ]; then
-    pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-    local _i
-    for _i in $(seq 1 25); do
-      pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
-      sleep 0.15
-    done
-    env -u DYLD_INSERT_LIBRARIES "$kit/tools/displaymode" restore >> "$home/logs/displaymode.log" 2>&1 || true
-    env -u DYLD_INSERT_LIBRARIES "$kit/tools/displaymode" restore-gamma 2>/dev/null || true
+    WINEPREFIX="$mw19_prefix" mw19_stop_wineserver "$home/engine/bin/wineserver"
   fi
 }
 
@@ -480,9 +602,9 @@ mw19_tune_prefix() {   # <prefix> <stamp_name>
   else gpu_tier=1; fi
 
   dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
-  if [ -x "$dm_bin" ]; then
-    pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-    sleep 0.2
+  if [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ] &&
+     [ -x "$dm_bin" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
+    if pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null; then sleep 0.2; fi
     env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
   fi
   if [ -x "$dm_bin" ]; then
@@ -564,7 +686,8 @@ mw19_tune_prefix() {   # <prefix> <stamp_name>
 # The verified Rosetta defaults and in-game quality profile are independent.
 mw19_crossarch_metal() {
   local precise=1 drawables=2
-  [ "${MW19_D3DM_FAST_IR:-0}" = 0 ] || precise=0
+  local fast_ir="${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}}"
+  [ "$fast_ir" = 0 ] || precise=0
   if [ "$chip_gen" = 1 ] && [ "$mem_gb" = 16 ] &&
      [ "$gpu_cores" = 16 ] && [ "$pcores" = 8 ]; then
     drawables=3
@@ -579,8 +702,72 @@ mw19_crossarch_metal() {
   export D3DM_FLUSH_POS_INF_TO_NAN="${MW19_D3DM_FLUSH_POS_INF_TO_NAN:-$precise}"
   export D3DM_POSITION_INVARIANCE="${MW19_D3DM_POSITION_INVARIANCE:-$precise}"
   flush_frag_nan="${MW19_FLUSH_FRAG_NAN:-$precise}"
-  export DIRHELPER_USER_DIR_SUFFIX="io.siliconium.mw19.crossarch.mtl${D3DM_MTL4}"
+  # Keep BO7's LLVM/AIR overrides unset by default on IW8 (2019 DX12 shaders)
+  # to prevent terrain/lighting corruption; opt-in via MW19_*=1 for experiments.
+  if [ "${MW19_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$MW19_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
+  if [ "${MW19_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$MW19_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
+  if [ "${MW19_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$MW19_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
+  local bc_tag=0 sn_tag=0 fi_tag=0 cache_suffix os_build
+  [ "$D3DM_BOUNDS_CHECK" != 0 ] && bc_tag=1
+  [ "$D3DM_SAMPLE_NAN_TO_ZERO" != 0 ] && sn_tag=1
+  [ "$D3DM_FLUSH_POS_INF_TO_NAN" != 0 ] && fi_tag=1
+  cache_suffix="io.siliconium.mw19.crossarch.mtl${D3DM_MTL4}.bc${bc_tag}.nan${sn_tag}${fi_tag}"
+  if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
+    cache_suffix="${cache_suffix}.opt1"
+  fi
+  os_build="${MW19_OS_BUILD:-}"
+  [ -z "${MW19_OS_BUILD+x}" ] && os_build=$(sysctl -n kern.osversion 2>/dev/null || true)
+  os_build=${os_build//[^A-Za-z0-9]/}
+  [ -n "$os_build" ] && cache_suffix="${cache_suffix}.os${os_build}"
+  export DIRHELPER_USER_DIR_SUFFIX="$cache_suffix"
   export WINE_METAL_MAX_DRAWABLES="${MW19_MAX_DRAWABLES:-$drawables}"
+}
+
+# Isolate Rosetta Metal shader caches by backend, shader guards, LLVM/AIR
+# overrides, and macOS build. On Apple8+ (M2/M3/M4/M5+), D3DMetal enables
+# IRCompilerEnableShaderDetection, so keep Apple's bounds/NaN/Inf defaults on
+# while preserving M1 (Apple7) verified fast-IR defaults.
+mw19_rosetta_metal() {
+  local mtl4_def="${1:-}" guard_default=0 precise=1 gen="${chip_gen:-1}"
+  local fast_ir="${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}}"
+  if [ -z "$mtl4_def" ]; then
+    mtl4_def=0
+    [ "$(mw19_macos_major)" -ge 27 ] && mtl4_def=1
+  fi
+  [[ "$gen" =~ ^[0-9]+$ ]] || gen=1
+  if [ "$gen" -ge 2 ]; then
+    guard_default=1
+  fi
+  if [ "$fast_ir" != 0 ]; then
+    guard_default=0
+    precise=0
+  fi
+  export D3DM_MTL4="${MW19_D3DM_MTL4:-$mtl4_def}"
+  export D3DM_BOUNDS_CHECK="${MW19_D3DM_BOUNDS_CHECK:-$guard_default}"
+  export D3DM_SAMPLE_NAN_TO_ZERO="${MW19_D3DM_SAMPLE_NAN_TO_ZERO:-$guard_default}"
+  export D3DM_FLUSH_POS_INF_TO_NAN="${MW19_D3DM_FLUSH_POS_INF_TO_NAN:-$guard_default}"
+  export D3DM_POSITION_INVARIANCE="${MW19_D3DM_POSITION_INVARIANCE:-$precise}"
+  export MW19_FLUSH_FRAG_NAN="${MW19_FLUSH_FRAG_NAN:-$precise}"
+  # Keep BO7's LLVM/AIR overrides unset by default on IW8 (2019 DX12 shaders)
+  # to prevent terrain/lighting corruption; opt-in via MW19_*=1 for experiments.
+  if [ "${MW19_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$MW19_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
+  if [ "${MW19_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$MW19_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
+  if [ "${MW19_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$MW19_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
+  local bc_tag=0 sn_tag=0 fi_tag=0 cache_suffix os_build
+  [ "$D3DM_BOUNDS_CHECK" != 0 ] && bc_tag=1
+  [ "$D3DM_SAMPLE_NAN_TO_ZERO" != 0 ] && sn_tag=1
+  [ "$D3DM_FLUSH_POS_INF_TO_NAN" != 0 ] && fi_tag=1
+  cache_suffix="io.siliconium.mw19.rosetta.mtl${D3DM_MTL4}.bc${bc_tag}.nan${sn_tag}${fi_tag}"
+  if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
+    cache_suffix="${cache_suffix}.opt1"
+  fi
+  os_build="${MW19_OS_BUILD:-}"
+  [ -z "${MW19_OS_BUILD+x}" ] && os_build=$(sysctl -n kern.osversion 2>/dev/null || true)
+  os_build=${os_build//[^A-Za-z0-9]/}
+  [ -n "$os_build" ] && cache_suffix="${cache_suffix}.os${os_build}"
+  export DIRHELPER_USER_DIR_SUFFIX="$cache_suffix"
+  export WINE_METAL_MAX_DRAWABLES="${MW19_MAX_DRAWABLES:-2}"
+  unset D3DM_EXE_OVERRIDE
 }
 
 # Wine's shell status truncates Win32 errors (e.g. 1053 becomes 29).
@@ -670,13 +857,21 @@ mw19_launch_crossarch() {   # <mw19_dir> <mw19_exe_name>
 
   export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;discord_game_sdk=n,b;steam_api64=n,b;version=n,b;powrprof=n,b;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
 
-  # 1. Initialize isolated Native ARM64 CrossArchitecture prefix (one-time)
+  # 1. Initialize isolated Native ARM64 CrossArchitecture prefix (one-time).
+  #    Never pre-start wineserver -p* ahead of wineboot --init on an empty prefix:
+  #    doing so causes services.exe to fail with ERROR_DIRECTORY (267) and drop
+  #    PlugPlay/winebus/winehid. Run with WINEMSYNC=0 WINEESYNC=0 + wineserver -w.
+  [ -f "$kit/tools/crossarch-prefix.sh" ] && . "$kit/tools/crossarch-prefix.sh"
+  local prefix_fresh=0
   if [ ! -f "$mw19_ca_prefix/system.reg" ] || [ ! -d "$mw19_ca_prefix/drive_c/windows/system32" ]; then
+    prefix_fresh=1
     step "Preparing isolated Native ARM64 CrossArchitecture prefix for Call of Duty: Modern Warfare (one-time setup)"
-    WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
-      "$wine_bin" wineboot --init < /dev/null > "$home/logs/mw19-crossarch-wineboot.log" 2>&1 ||
+    : > "$home/logs/mw19-crossarch-wineboot.log"
+    mw19_stop_wineserver "$WINESERVER"
+    WINEMSYNC=0 WINEESYNC=0 WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
+      "$wine_bin" wineboot --init < /dev/null >> "$home/logs/mw19-crossarch-wineboot.log" 2>&1 ||
       die "Failed to initialize Modern Warfare CrossArchitecture Wine prefix (see logs/mw19-crossarch-wineboot.log)."
-    "$WINESERVER" -w 2>/dev/null || true
+    "$WINESERVER" -w < /dev/null >> "$home/logs/mw19-crossarch-wineboot.log" 2>&1 || true
   fi
 
   # Keep Documents prefix-local and migrate existing players/ configs from prefix-mw19-native once
@@ -686,15 +881,21 @@ mw19_launch_crossarch() {   # <mw19_dir> <mw19_exe_name>
 
   ln -sfn "$mw19_dir" "$mw19_ca_prefix/drive_c/mw2019"
 
-  # 2. Keep patched ARM64EC Wine modules + GPTK 4 ARM64 Windows DLLs synchronized in system32
+  # 2. Keep patched ARM64EC Wine modules, controller drivers, and GPTK 4 ARM64 Windows DLLs synchronized in system32
   local sys32="$mw19_ca_prefix/drive_c/windows/system32"
   local syswow64="$mw19_ca_prefix/drive_c/windows/syswow64"
-  mkdir -p "$sys32"
+  [ ! -L "$sys32" ] && [ ! -L "$sys32/drivers" ] || die "The MW2019 ARM64 prefix contains an invalid system32 folder."
+  mkdir -p "$sys32" "$sys32/drivers"
   local mod_name mod_src
   for mod_name in ci.dll bcrypt.dll winedevice-ec.exe winedevice.exe services.exe ntoskrnl.exe ntdll.dll kernelbase.dll kernel32.dll win32u.dll winemac.drv; do
     mod_src="$mw19_ca_engine/lib/wine/aarch64-windows/$mod_name"
     [ -f "$mod_src" ] || continue
     sil_mw19_sync_module "$mod_src" "$sys32/$mod_name" || die "Could not synchronize $mod_name in the MW2019 ARM64 prefix."
+  done
+  for mod_name in winebus.sys winehid.sys hidclass.sys hidparse.sys; do
+    mod_src="$mw19_ca_engine/lib/wine/aarch64-windows/$mod_name"
+    [ -f "$mod_src" ] || continue
+    sil_mw19_sync_module "$mod_src" "$sys32/drivers/$mod_name" || die "Could not synchronize drivers/$mod_name in the MW2019 ARM64 prefix."
   done
   if [ -d "$syswow64" ] && [ -f "$mw19_ca_engine/lib/wine/i386-windows/bcrypt.dll" ]; then
     sil_mw19_sync_module "$mw19_ca_engine/lib/wine/i386-windows/bcrypt.dll" "$syswow64/bcrypt.dll" ||
@@ -749,6 +950,7 @@ Windows Registry Editor Version 5.00
 "TdrDdiDelay"=dword:0000001e
 
 [HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus]
+"DisableHidraw"=dword:00000001
 "Enable SDL"=dword:00000001
 "Map Controllers"=dword:00000001
 
@@ -783,14 +985,21 @@ Windows Registry Editor Version 5.00
 "Hidraw"=dword:00000000
 REG
   local ca_reg_sig ca_reg_stamp="$mw19_ca_prefix/.sil-mw19-ca-reg-sig" ca_reg_rc=1 ca_reg_try
+  if [ "$prefix_fresh" = 0 ] && declare -F sil_ca_prefix_needs_service_repair >/dev/null 2>&1 &&
+     sil_ca_prefix_needs_service_repair "$mw19_ca_prefix"; then
+    step "Repairing Modern Warfare Wine controller services (keeps saves and settings)"
+    sil_ca_repair_prefix_services "$mw19_ca_prefix" "$wine_bin" "$WINESERVER" "$home/logs/mw19-crossarch-wineboot.log" "$ca_reg_stamp" ||
+      die "Failed to repair Modern Warfare Wine controller services (see logs/mw19-crossarch-wineboot.log)."
+  fi
   ca_reg_sig=$(sil_digest_files "$reg_file" "$mw19_ca_engine/lib/wine/aarch64-unix/ntdll.so") ||
     die "Could not verify CrossArchitecture Wine setup files."
   if [ "$(cat "$ca_reg_stamp" 2>/dev/null || true)" != "$ca_reg_sig" ]; then
     for ca_reg_try in 1 2 3; do
       ca_reg_rc=0
+      mw19_start_ca_wineserver "$home/logs/mw19-crossarch-wineboot.log"
       WINEDEBUG="-all,+err" "$wine_bin" regedit "C:\\${reg_file##*/}" </dev/null >>"$home/logs/mw19-crossarch-wineboot.log" 2>&1 || ca_reg_rc=$?
       [ "$ca_reg_rc" -eq 0 ] && break
-      "$WINESERVER" -w 2>/dev/null || true
+      mw19_stop_wineserver "$WINESERVER"
       sleep 1
     done
     if [ "$ca_reg_rc" -ne 0 ]; then
@@ -799,8 +1008,7 @@ REG
     fi
     printf '%s\n' "$ca_reg_sig" > "$ca_reg_stamp" || die "Could not save CrossArchitecture Wine setup status."
     # Restart wineserver so winebus.sys re-reads WineBus\Devices\054c/* on clean startup
-    "$WINESERVER" -k 2>/dev/null || true
-    "$WINESERVER" -w 2>/dev/null || true
+    mw19_stop_wineserver "$WINESERVER"
   fi
   rm -f "$reg_file"
 
@@ -820,27 +1028,31 @@ REG
     trap - EXIT INT TERM
     unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
     [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
-    if [ "$has_drv" = 1 ] && [ -n "$drv_name" ]; then
-      "$wine_bin" sc stop "$drv_name" >/dev/null 2>&1 || true
-      sleep 0.2
-    fi
-    "$WINESERVER" -k 2>/dev/null || true
-    mw19_profile_dirs "$mw19_ca_prefix" cleanup 2>/dev/null || true
-    sil_iw8_clear_lock "$mw19_dir"
+    # Restore HiDPI desktop & gamma BEFORE stopping driver service / wineserver.
     if [ -n "${dm_pid:-}" ] && kill -0 "$dm_pid" 2>/dev/null; then
       kill -TERM "$dm_pid" 2>/dev/null || true
       wait "$dm_pid" 2>/dev/null || true
     fi
     if [ -x "$dm_bin" ]; then
-      pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-      local _ri
-      for _ri in $(seq 1 25); do
-        pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
-        sleep 0.15
-      done
+      if [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
+        pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+        local _ri
+        for _ri in $(seq 1 25); do
+          pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
+          sleep 0.15
+        done
+      fi
       env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
       env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
     fi
+    if [ "$has_drv" = 1 ] && [ -n "$drv_name" ]; then
+      WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
+        "$wine_bin" sc stop "$drv_name" </dev/null >/dev/null 2>&1 || true
+      sleep 0.2
+    fi
+    mw19_stop_wineserver "$WINESERVER"
+    mw19_profile_dirs "$mw19_ca_prefix" cleanup 2>/dev/null || true
+    sil_iw8_clear_lock "$mw19_dir"
   }
   trap cleanup_mw19_crossarch EXIT
   trap 'exit 130' INT
@@ -862,24 +1074,23 @@ REG
 
   # 7. Export SDL2 HIDAPI controller hints BEFORE wineserver/winebus.sys boots
   #    so DualShock 4, DualSense, Switch Pro/Joy-Con, 8BitDo, and Xbox controllers enumerate via XInput.
+  export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS="${SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:-1}"
   if [ -z "${SDL_JOYSTICK_HIDAPI+x}" ]; then
-    [ -z "${SDL_JOYSTICK_HIDAPI_PS4+x}" ] && export SDL_JOYSTICK_HIDAPI_PS4=1
-    [ -z "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE+x}" ] && export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1
-    [ -z "${SDL_JOYSTICK_HIDAPI_PS5+x}" ] && export SDL_JOYSTICK_HIDAPI_PS5=1
-    [ -z "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE+x}" ] && export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1
-    [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] && export SDL_JOYSTICK_HIDAPI_SWITCH=1
+    if /usr/bin/python3 -I -c 'import ctypes, sys; cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"); cg.CGPreflightListenEventAccess.restype = ctypes.c_bool; sys.exit(0 if cg.CGPreflightListenEventAccess() else 1)' 2>/dev/null; then
+      [ -z "${SDL_JOYSTICK_HIDAPI_PS4+x}" ] && export SDL_JOYSTICK_HIDAPI_PS4=1
+      [ -z "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE+x}" ] && export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1
+      [ -z "${SDL_JOYSTICK_HIDAPI_PS5+x}" ] && export SDL_JOYSTICK_HIDAPI_PS5=1
+      [ -z "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE+x}" ] && export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1
+      [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] && export SDL_JOYSTICK_HIDAPI_SWITCH=1
+    else
+      export SDL_JOYSTICK_HIDAPI=0
+    fi
   fi
 
   # Start persistent ARM64 wineserver (-p60 with no space) with the msync
   # mach_vm_map recovery shim so uninitialized stack hints never kill wineserver.
-  local msync_shim="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
-  "$WINESERVER" -k 2>/dev/null || true
-  "$WINESERVER" -w 2>/dev/null || true
-  if [ "${MW19_MSYNC_FIX:-1}" != 0 ] && [ -f "$msync_shim" ]; then
-    DYLD_INSERT_LIBRARIES="$msync_shim" "$WINESERVER" -p60 2>/dev/null || true
-  else
-    "$WINESERVER" -p60 2>/dev/null || true
-  fi
+  mw19_stop_wineserver "$WINESERVER"
+  mw19_start_ca_wineserver "$home/logs/mw19.log"
   local drv_path=""
   drv_path=$(mw19_find_file_ci "$mw19_dir" "brynhildr.sys" 2>/dev/null || true)
   [ -z "$drv_path" ] && drv_path=$(mw19_find_file_ci "$mw19_dir" "Randgrid.sys" 2>/dev/null || true)
@@ -897,6 +1108,12 @@ REG
   export CX_APPLEGPTK_LIBD3DSHARED_PATH="$mw19_ca_engine/lib/external/libd3dshared.dylib"
   export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
   export D3DM_ENABLE_METALFX="${MW19_METALFX:-1}"
+  if [ "$D3DM_ENABLE_METALFX" != "0" ] && ! mw19_has_metalfx_dll "aarch64-windows" "$mw19_gptk4_dir" "$sys32"; then
+    export D3DM_ENABLE_METALFX=0
+    step "Warning: Apple GPTK 4 is missing nvngx-on-metalfx.dll; disabling MetalFX (D3DM_ENABLE_METALFX=0) for this session."
+    printf '%s WARNING: Apple GPTK 4 is missing nvngx-on-metalfx.dll (aarch64); degrading D3DM_ENABLE_METALFX=0.\n' \
+      "$(date +%FT%T)" >> "$home/logs/mw19.log" 2>/dev/null || true
+  fi
   export D3DM_NVNGX_PATH="C:\\windows\\system32"
   local flush_frag_nan
   mw19_crossarch_metal
@@ -910,11 +1127,6 @@ REG
   else
     export D3DM_EXE_OVERRIDE="MW19-Siliconium-CA"
   fi
-  # Keep BO7's LLVM/AIR overrides unset by default on IW8 (2019 DX12 shaders)
-  # to prevent terrain/lighting corruption; opt-in via MW19_*=1 for experiments.
-  if [ "${MW19_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$MW19_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
-  if [ "${MW19_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$MW19_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
-  if [ "${MW19_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$MW19_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${MW19_HUD:-0}}"
   [ -x "$gpctl" ] && "$gpctl" game-mode set on >/dev/null 2>&1 || true
 
@@ -944,7 +1156,7 @@ REG
   local gptk4_ver mtl_ver=3
   gptk4_ver=$(mw19_gptk4_version)
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
-  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} fastir=${MW19_D3DM_FAST_IR:-0} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} args=${launch_args[*]:-}" >> "$mw19_log"
+  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} fastir=${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$mw19_log"
   printf 'session log: %s\n' "$session_log" >> "$mw19_log"
 
   step "Offline multiplayer: let shaders finish, then press X (Create Local Game) before opening Weapons."
@@ -953,18 +1165,41 @@ REG
   cd "$mw19_ca_prefix/drive_c/mw2019" || die "Could not enter Modern Warfare game folder."
 
   local rc=0 ca_nop_dylib="$kit/payload/mw19/libmw19-crossarch-arm64.dylib"
+  local reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-arm64.dylib"
+  local mw19_dyld="" ca_abi=""
   if [ "${MW19_CROSSARCH_NOP:-1}" != 0 ] && [ -f "$ca_nop_dylib" ]; then
     . "$kit/tools/iw8-crossarch-abi.sh" || die "Missing ARM64EC compatibility check."
-    local ca_abi
     ca_abi=$(sil_iw8_crossarch_abi mw167 "$mw19_exe_name" "$mw19_ca_engine")
     printf 'ARM64EC profile=%s bounds=%s sample_nan=%s flush_inf=%s\n' "${ca_abi:-standard}" "$D3DM_BOUNDS_CHECK" "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" >> "$mw19_log"
-    SIL_IW8_CA_ABI="$ca_abi" DYLD_INSERT_LIBRARIES="$ca_nop_dylib" \
-      MW19_SKIP_TESS="${MW19_SKIP_TESS:-1}" \
-      MW19_BINK_FIX="${MW19_BINK_FIX:-1}" \
-      "$wine_bin" "C:\\mw2019\\${mw19_exe_name}" ${launch_args[@]+"${launch_args[@]}"} > "$session_log" 2>&1 || rc=$?
+    mw19_warn_gptk4_compat "$gptk4_ver" "$mw19_log" 1 "$ca_abi"
+    mw19_dyld="$ca_nop_dylib"
   else
-    "$wine_bin" "C:\\mw2019\\${mw19_exe_name}" ${launch_args[@]+"${launch_args[@]}"} > "$session_log" 2>&1 || rc=$?
+    mw19_warn_gptk4_compat "$gptk4_ver" "$mw19_log" 0 ""
   fi
+  if [ "${MW19_REFLEX_SLEEP:-1}" != 0 ] && [ "${SIL_REFLEX_SLEEP:-1}" != 0 ] && [ -f "$reflex_dylib" ]; then
+    mw19_dyld="${mw19_dyld:+${mw19_dyld}:}$reflex_dylib"
+  fi
+  local mw19_attempt=1
+  while :; do
+    rc=0
+    if [ -n "$mw19_dyld" ]; then
+      SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" DYLD_INSERT_LIBRARIES="$mw19_dyld" \
+        MW19_SKIP_TESS="${MW19_SKIP_TESS:-1}" \
+        MW19_BINK_FIX="${MW19_BINK_FIX:-1}" \
+        "$wine_bin" "C:\\mw2019\\${mw19_exe_name}" ${launch_args[@]+"${launch_args[@]}"} > "$session_log" 2>&1 || rc=$?
+    else
+      "$wine_bin" "C:\\mw2019\\${mw19_exe_name}" ${launch_args[@]+"${launch_args[@]}"} > "$session_log" 2>&1 || rc=$?
+    fi
+    if [ "$mw19_attempt" = 1 ] && [ "$rc" = 134 ] && mw19_pre_metal_ca_abort "$session_log"; then
+      step "Modern Warfare hit a pre-Metal CrossArchitecture abort (exit 134). Retrying once…"
+      printf 'pre-Metal CrossArchitecture abort (exit 134); retrying once\n' >> "$mw19_log"
+      mw19_attempt=2
+      sleep 1
+      sil_iw8_clear_lock "$mw19_dir"
+      continue
+    fi
+    break
+  done
 
   printf 'exit rc=%s at %s\n' "$rc" "$(date)" >> "$mw19_log"
   cleanup_mw19_crossarch
@@ -1100,6 +1335,7 @@ Windows Registry Editor Version 5.00
 "TdrDdiDelay"=dword:0000001e
 
 [HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus]
+"DisableHidraw"=dword:00000001
 "Enable SDL"=dword:00000001
 "Map Controllers"=dword:00000001
 
@@ -1158,27 +1394,31 @@ REG
     trap - EXIT INT TERM
     unset DYLD_INSERT_LIBRARIES
     [ -x "$gpctl" ] && "$gpctl" game-mode set auto >/dev/null 2>&1 || true
-    if [ "$has_brynhildr" = 1 ] && [ -n "$drv_name" ]; then
-      "$WINELOADER" sc stop "$drv_name" >/dev/null 2>&1 || true
-      sleep 0.2
-    fi
-    "$WINESERVER" -k 2>/dev/null || true
-    mw19_profile_dirs "$mw19_prefix" cleanup 2>/dev/null || true
-    sil_iw8_clear_lock "$mw19_dir"
+    # Restore HiDPI desktop & gamma BEFORE stopping driver service / wineserver.
     if [ -n "${dm_pid:-}" ] && kill -0 "$dm_pid" 2>/dev/null; then
       kill -TERM "$dm_pid" 2>/dev/null || true
       wait "$dm_pid" 2>/dev/null || true
     fi
     if [ -x "$dm_bin" ]; then
-      pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
-      local _ri
-      for _ri in $(seq 1 25); do
-        pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
-        sleep 0.15
-      done
+      if [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ] && [ "$dm_bin" = "$kit/tools/displaymode" ]; then
+        pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+        local _ri
+        for _ri in $(seq 1 25); do
+          pgrep -qf '/tools/displaymode [0-9]' 2>/dev/null || break
+          sleep 0.15
+        done
+      fi
       env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
       env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore-gamma 2>/dev/null || true
     fi
+    if [ "$has_brynhildr" = 1 ] && [ -n "$drv_name" ]; then
+      WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe=d;dxdiag.exe=d;ci=n" \
+        "$WINELOADER" sc stop "$drv_name" </dev/null >/dev/null 2>&1 || true
+      sleep 0.2
+    fi
+    "$WINESERVER" -k 2>/dev/null || true
+    mw19_profile_dirs "$mw19_prefix" cleanup 2>/dev/null || true
+    sil_iw8_clear_lock "$mw19_dir"
   }
   trap cleanup_mw19 EXIT
   trap 'exit 130' INT
@@ -1200,12 +1440,17 @@ REG
 
   # 7. Export SDL2 HIDAPI controller hints BEFORE wineserver/winebus.sys boots
   #    so DualShock 4, DualSense, Switch Pro/Joy-Con, 8BitDo, and Xbox controllers enumerate via XInput.
+  export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS="${SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:-1}"
   if [ -z "${SDL_JOYSTICK_HIDAPI+x}" ]; then
-    [ -z "${SDL_JOYSTICK_HIDAPI_PS4+x}" ] && export SDL_JOYSTICK_HIDAPI_PS4=1
-    [ -z "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE+x}" ] && export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1
-    [ -z "${SDL_JOYSTICK_HIDAPI_PS5+x}" ] && export SDL_JOYSTICK_HIDAPI_PS5=1
-    [ -z "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE+x}" ] && export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1
-    [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] && export SDL_JOYSTICK_HIDAPI_SWITCH=1
+    if /usr/bin/python3 -I -c 'import ctypes, sys; cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"); cg.CGPreflightListenEventAccess.restype = ctypes.c_bool; sys.exit(0 if cg.CGPreflightListenEventAccess() else 1)' 2>/dev/null; then
+      [ -z "${SDL_JOYSTICK_HIDAPI_PS4+x}" ] && export SDL_JOYSTICK_HIDAPI_PS4=1
+      [ -z "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE+x}" ] && export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1
+      [ -z "${SDL_JOYSTICK_HIDAPI_PS5+x}" ] && export SDL_JOYSTICK_HIDAPI_PS5=1
+      [ -z "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE+x}" ] && export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1
+      [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] && export SDL_JOYSTICK_HIDAPI_SWITCH=1
+    else
+      export SDL_JOYSTICK_HIDAPI=0
+    fi
   fi
   [ "${SDL_STICKS:-1}" != 0 ] && export SIL_BATCH_SDL_STICKS=1
 
@@ -1236,38 +1481,16 @@ REG
   [ "$(mw19_macos_major)" -ge 27 ] && mtl4_default="1"
   export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
   export CX_APPLEGPTK_LIBD3DSHARED_PATH="$mw19_gptk4_dir/external/libd3dshared.dylib"
-  export D3DM_MTL4="${MW19_D3DM_MTL4:-$mtl4_default}"
   export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
   export D3DM_ENABLE_METALFX="${MW19_METALFX:-1}"
-  export D3DM_NVNGX_PATH="C:\\windows\\system32"
-  if [ "${MW19_D3DM_FAST_IR:-0}" != "0" ]; then
-    export D3DM_BOUNDS_CHECK="${MW19_D3DM_BOUNDS_CHECK:-0}"
-    export D3DM_SAMPLE_NAN_TO_ZERO="${MW19_D3DM_SAMPLE_NAN_TO_ZERO:-0}"
-    export D3DM_FLUSH_POS_INF_TO_NAN="${MW19_D3DM_FLUSH_POS_INF_TO_NAN:-0}"
-    export D3DM_POSITION_INVARIANCE="${MW19_D3DM_POSITION_INVARIANCE:-0}"
-    export MW19_FLUSH_FRAG_NAN="${MW19_FLUSH_FRAG_NAN:-0}"
-  else
-    # Fast + visually clean D3DMetal 4 profile for IW8 (MW2019):
-    # - Keep heavy per-access checks OFF (D3DM_BOUNDS_CHECK=0, D3DM_SAMPLE_NAN_TO_ZERO=0,
-    #   D3DM_FLUSH_POS_INF_TO_NAN=0) so GPU load and shader size stay at full fast-IR speed.
-    # - Keep only the two low-cost (~1%) visual-correctness guards ON:
-    #   * D3DM_POSITION_INVARIANCE=1 prevents Z-prepass vs shading Z-fighting / flickering
-    #   * MW19_FLUSH_FRAG_NAN=1 (IRCompilerFlushFragmentColorNanToZero) flushes NaN fragment
-    #     color outputs to 0 at shader exit, preventing black/cyan NaN blocks on faces & lights.
-    export D3DM_BOUNDS_CHECK="${MW19_D3DM_BOUNDS_CHECK:-0}"
-    export D3DM_SAMPLE_NAN_TO_ZERO="${MW19_D3DM_SAMPLE_NAN_TO_ZERO:-0}"
-    export D3DM_FLUSH_POS_INF_TO_NAN="${MW19_D3DM_FLUSH_POS_INF_TO_NAN:-0}"
-    export D3DM_POSITION_INVARIANCE="${MW19_D3DM_POSITION_INVARIANCE:-1}"
-    export MW19_FLUSH_FRAG_NAN="${MW19_FLUSH_FRAG_NAN:-1}"
+  if [ "$D3DM_ENABLE_METALFX" != "0" ] && ! mw19_has_metalfx_dll "x86_64-windows" "$mw19_gptk4_dir" "$sys32"; then
+    export D3DM_ENABLE_METALFX=0
+    step "Warning: Apple GPTK 4 is missing nvngx-on-metalfx.dll; disabling MetalFX (D3DM_ENABLE_METALFX=0) for this session."
+    printf '%s WARNING: Apple GPTK 4 is missing nvngx-on-metalfx.dll (x86_64); degrading D3DM_ENABLE_METALFX=0.\n' \
+      "$(date +%FT%T)" >> "$home/logs/mw19.log" 2>/dev/null || true
   fi
-  # Keep BO7's LLVM/AIR overrides unset by default on IW8 (2019 DX12 shaders)
-  # to prevent terrain/lighting corruption; opt-in via MW19_*=1 for experiments.
-  if [ "${MW19_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$MW19_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
-  if [ "${MW19_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$MW19_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
-  if [ "${MW19_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$MW19_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
-  export DIRHELPER_USER_DIR_SUFFIX="io.siliconium.mw19.rosetta.mtl${D3DM_MTL4}"
-  export WINE_METAL_MAX_DRAWABLES="${MW19_MAX_DRAWABLES:-2}"
-  unset D3DM_EXE_OVERRIDE
+  export D3DM_NVNGX_PATH="C:\\windows\\system32"
+  mw19_rosetta_metal "$mtl4_default"
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${MW19_HUD:-0}}"
   export MW19_BINK_FIX="${MW19_BINK_FIX:-1}"
   export MW19_SKIP_TESS="${MW19_SKIP_TESS:-1}"
@@ -1279,7 +1502,7 @@ REG
   # and crash MTLCompilerService.
   if [ "$MW19_SKIP_TESS" != "0" ]; then
     local _base_cache d3dm_cache_root
-    _base_cache="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
+    _base_cache="$(/usr/bin/env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
     for d3dm_cache_root in \
       "${_base_cache}d3dm/ModernWarfare.exe/shaders.cache" \
       "${_base_cache}${DIRHELPER_USER_DIR_SUFFIX}/d3dm/ModernWarfare.exe/shaders.cache"
@@ -1313,22 +1536,28 @@ REG
   local gptk4_ver mtl_ver=3
   gptk4_ver=$(mw19_gptk4_version)
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
-  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} binkfix=${MW19_BINK_FIX} fastir=${MW19_D3DM_FAST_IR:-0} fragnan=${MW19_FLUSH_FRAG_NAN:-1} args=${launch_args[*]:-}" >> "$mw19_log"
+  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} binkfix=${MW19_BINK_FIX} fastir=${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}} fragnan=${MW19_FLUSH_FRAG_NAN:-1} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$mw19_log"
   printf 'session log: %s\n' "$session_log" >> "$mw19_log"
+  mw19_warn_gptk4_compat "$gptk4_ver" "$mw19_log" 0 ""
 
   step "Offline multiplayer: let shaders finish, then press X (Create Local Game) before opening Weapons."
   step "Launching Call of Duty: Modern Warfare (Native Rosetta 2 + Apple GPTK 4 Metal ${mtl_ver})…"
   sil_iw8_watch_settings mw19 "$WINELOADER" "$mw19_log"
   cd "$mw19_prefix/drive_c/mw2019" || die "Could not enter Modern Warfare game folder."
 
-  local rc=0
+  local rc=0 hot_nop=0 reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-x86_64.dylib" mw19_dyld=""
   if [ -f "$mw19_nop_dylib" ]; then
     # The runtime also checks the offline 1.67 PE metadata and each NOP.
-    local hot_nop=0
     if [ "$drv_name" = atvi-brynhildr_steam_iw8 ] && [ "${MW19_HOT_NOP:-1}" = 1 ]; then
       hot_nop=1
     fi
-    MW19_HOT_NOP="$hot_nop" DYLD_INSERT_LIBRARIES="$mw19_nop_dylib" \
+    mw19_dyld="$mw19_nop_dylib"
+  fi
+  if [ "${MW19_REFLEX_SLEEP:-1}" != 0 ] && [ "${SIL_REFLEX_SLEEP:-1}" != 0 ] && [ -f "$reflex_dylib" ]; then
+    mw19_dyld="${mw19_dyld:+${mw19_dyld}:}$reflex_dylib"
+  fi
+  if [ -n "$mw19_dyld" ]; then
+    MW19_HOT_NOP="$hot_nop" SIL_REFLEX_EXE="ModernWarfare.exe" DYLD_INSERT_LIBRARIES="$mw19_dyld" \
       "$WINELOADER" "C:\\mw2019\\${mw19_exe_name}" ${launch_args[@]+"${launch_args[@]}"} > "$session_log" 2>&1 || rc=$?
   else
     "$WINELOADER" "C:\\mw2019\\${mw19_exe_name}" ${launch_args[@]+"${launch_args[@]}"} > "$session_log" 2>&1 || rc=$?

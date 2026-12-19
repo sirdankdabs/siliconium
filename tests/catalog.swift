@@ -8,6 +8,52 @@ struct CatalogTests {
         let rows = GameTab.allCases.flatMap(\.games)
         precondition(rows.count == Set(rows).count)
         precondition(GameTab.libraries.games == [.steam, .battlenet, .plutonium, .ownFiles])
+        precondition(GameTab.clients.sidebarGames(showBO3ForMac: true).last == .t9mod)
+        let keepSettings = SteamTitlePatch.forTitle("coldwar", isOffline: true).filter { $0.key == "COLDWAR_KEEP_SETTINGS" }
+        precondition(keepSettings.count == 1 && keepSettings[0].defaultOn && keepSettings[0].offValue == "0")
+        precondition(Game.t9mod.client == "T9 Mod" && Game.t9mod.year == "2020")
+        precondition(OwnGameTitle.catalog.filter { $0.folderKey == "OWN_COLDWAR_DIR" }.map(\.id) == ["coldwar"])
+        let otherTitles = ["MW19_CA_DRAWABLES": "3", "MW19_ENGINE": "rosetta", "MW19_D3DM_MTL4": "1",
+                           "IW8MOD_METALFX": "0", "BO7_ENGINE": "auto", "MW4_METALFX": "1"]
+        var own = otherTitles
+        var cw = ColdWarGraphics(own)
+        precondition(cw == ColdWarGraphics())
+        cw.buffering = .double
+        cw.metal = "1"
+        cw.metalFX = "0"
+        cw.save(to: &own)
+        precondition(ColdWarGraphics(own) == cw && own["COLDWAR_CA_DRAWABLES"] == "2")
+        ColdWarGraphics().save(to: &own)
+        precondition(own == otherTitles)
+        precondition(ColdWarGraphics(["COLDWAR_CA_DRAWABLES": "9", "COLDWAR_METALFX": "bad"]) == ColdWarGraphics())
+        precondition(OwnGameTitle.catalog.filter { $0.folderKey == "OWN_BO6_DIR" }.map(\.id) == ["bo6"])
+        let bo6Dismiss = SteamTitlePatch.forTitle("bo6", isOffline: true).filter { $0.key == "BO6_DISMISS_OPTIMAL" }
+        precondition(bo6Dismiss.count == 1 && bo6Dismiss[0].defaultOn && bo6Dismiss[0].offValue == "0")
+        let bo6Mic = SteamTitlePatch.forTitle("bo6", isOffline: true).filter { $0.key == "BO6_MIC_CAPTURE" }
+        precondition(bo6Mic.count == 1 && !bo6Mic[0].defaultOn && bo6Mic[0].onValue == "1")
+        for (titleId, key) in [("mw19", "MW19_REFLEX_SLEEP"), ("coldwar", "COLDWAR_REFLEX_SLEEP"),
+                               ("bo6", "BO6_REFLEX_SLEEP"), ("bo7", "BO7_REFLEX_SLEEP"), ("mw4", "MW4_REFLEX_SLEEP")] {
+            let reflex = SteamTitlePatch.forTitle(titleId, isOffline: titleId != "bo7").filter { $0.key == key }
+            precondition(reflex.count == 1 && reflex[0].defaultOn && reflex[0].offValue == "0")
+        }
+        let iw8Reflex = Patch.for(.iw8mod).filter { $0.key == "IW8MOD_REFLEX_SLEEP" }
+        precondition(iw8Reflex.count == 1 && iw8Reflex[0].offValue == "0")
+        let bo7Display = SteamTitlePatch.forTitle("bo7").filter { $0.key == "BO7_DISPLAY_MODE" }
+        precondition(bo7Display.count == 1 && bo7Display[0].fallbackKey == "DISPLAY_MODE" && bo7Display[0].defaultOn)
+        var bo6Own = otherTitles.merging(["COLDWAR_CA_DRAWABLES": "2"]) { $1 }
+        let bo6OtherTitles = bo6Own
+        var bo6 = BO6Graphics(bo6Own)
+        precondition(bo6 == BO6Graphics())
+        bo6.buffering = .double
+        bo6.metal = "1"
+        bo6.metalFX = "0"
+        bo6.dlssFg = "0"
+        bo6.resolution = "1920 1080"
+        bo6.save(to: &bo6Own)
+        precondition(BO6Graphics(bo6Own) == bo6 && bo6Own["BO6_CA_DRAWABLES"] == "2" && bo6Own["BO6_RES"] == "1920 1080")
+        BO6Graphics().save(to: &bo6Own)
+        precondition(bo6Own == bo6OtherTitles)
+        precondition(BO6Graphics(["BO6_CA_DRAWABLES": "9", "BO6_METALFX": "bad", "BO6_DLSS_FG": "2"]) == BO6Graphics())
         precondition(Game.plutonium.title == "Plutonium")
         for showMac in [false, true] {
             let visible = GameTab.allCases.flatMap { $0.sidebarGames(showBO3ForMac: showMac) }
@@ -36,6 +82,12 @@ struct CatalogTests {
             LibrarySearch.matches("Black Ops 2", title: $0.title, id: $0.id, badge: $0.badge, year: $0.year)
         }
         precondition(blackOps.map(\.id) == ["bo2"])
+        for query in ["Cold War", "Black Ops Cold War", "T9", "BOCW", "BO5"] {
+            precondition(results(query) == ["coldwar"])
+        }
+        for query in ["Black Ops 6", "BO6", "cod24", "sp24", "t10", "2024"] {
+            precondition(results(query) == ["bo6"])
+        }
         precondition(results("mw-4") == ["mw4"])
         precondition(results("2009") == ["mw2"])
         precondition(results("Black Ops 2") == ["bo2"])
@@ -252,8 +304,8 @@ struct CatalogTests {
             }
             // The app's offline buttons and shortcuts follow the 1.5.4 catalog.
             // A game's Steam modes must not leak into Your Own Game Files.
-            precondition(title.mode.id == (title.id == "mw19" ? "play" : "sp"))
-            precondition(title.mode.title == (title.id == "mw19" ? "Play" : "Campaign"))
+            precondition(title.mode.id == (["mw19", "coldwar"].contains(title.id) ? "play" : "sp"))
+            precondition(title.mode.title == (["mw19", "coldwar"].contains(title.id) ? "Play" : "Campaign"))
             precondition(title.additionalModes.map(\.id) == (title.id == "cod1" ? ["mp"] : []))
             for mode in [title.mode] + title.additionalModes {
                 row("Own", title.id, mode.id, mode.exe, title.mods.map(\.id))
