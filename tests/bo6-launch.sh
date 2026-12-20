@@ -309,7 +309,7 @@ chmod +x "$eng/bin/wine" "$eng/bin/wine.sh"
 
 # Compute exact engine signature using bo6-crossarch's bo6-ca-v2 digest logic
 sig_expected=$({
-  printf 'bo6-ca-v2\n%s\n' "8e927ee9cb8aa65085f4e354042c2a52ac076a5380bafd7977c8e4ba314721c0"
+  printf 'bo6-ca-v2\n%s\n' "8c201d6b3f7967790c528579186efd4633e526f759dd956a9ab04cc3514352f9"
   cat "$gptk/VERSION"
   for f in "$kit/payload/bo7/crossarch-overlay.tar.xz" \
            "$gptk/external/libd3dshared.dylib" \

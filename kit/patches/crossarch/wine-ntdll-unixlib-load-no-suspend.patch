@@ -1,0 +1,66 @@
+# LGPL-2.1-or-later (matching callumgare/wine-mac-builds 11.23-build8
+# 2100-ntdll-unixlib-load-no-suspend): block suspend signals around
+# dlopen/dlsym/dlclose in MemoryWineLoadUnixLibByName* and
+# MemoryWineUnloadUnixLib to prevent dyld loader lock / virtual_mutex
+# deadlock when another thread suspends during unixlib loading.
+#
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6778,16 +6790,35 @@
+                 NTSTATUS (*entry)(void) = NULL;
+                 const void *funcs;
+                 void *handle;
+-
+-                if ((status = load_unixlib_by_name( name, &handle ))) return status;
++                sigset_t sigset;
++
++                /* dlopen, dlsym and dlclose take dyld's loader lock. Keep
++                 * suspend signals out while they run, as load_builtin_unixlib
++                 * does: a thread suspended inside them would hold the lock
++                 * until it is resumed, and a thread waiting for the lock while
++                 * it holds virtual_mutex (load_builtin_unixlib) would then stop
++                 * the suspender's VirtualQuery, and so the resume, for good. */
++                pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++                if ((status = load_unixlib_by_name( name, &handle )))
++                {
++                    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++                    return status;
++                }
+                 res[0] = (UINT_PTR)handle;
+-                if (!(status = get_unixlib_funcs( handle, info_class == MemoryWineLoadUnixLibByNameWow64,
+-                                                  &funcs, &entry )))
++                status = get_unixlib_funcs( handle, info_class == MemoryWineLoadUnixLibByNameWow64,
++                                            &funcs, &entry );
++                pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++                if (!status)
+                 {
+                     res[1] = (UINT_PTR)funcs;
+                     if (entry) status = entry();
+                 }
+-                if (status) dlclose( handle );
++                if (status)
++                {
++                    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++                    dlclose( handle );
++                    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++                }
+                 else memcpy( buffer, res, min( len, sizeof(res) ));
+                 return status;
+             }
+@@ -6797,8 +6828,14 @@
+             if (process == GetCurrentProcess())
+             {
+                 const unixlib_module_t *handle = addr;
+-
+-                if (!dlclose( (void *)(UINT_PTR)*handle )) return STATUS_SUCCESS;
++                sigset_t sigset;
++                int ret;
++
++                /* as above: no suspend while dlclose holds dyld's lock */
++                pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++                ret = dlclose( (void *)(UINT_PTR)*handle );
++                pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++                if (!ret) return STATUS_SUCCESS;
+             }
+             return STATUS_INVALID_HANDLE;
+ 

@@ -77,8 +77,8 @@ iw8_gptk4_logs="$home/logs/iw8-gptk4"
 iw8_ca_engine="$home/cache/iw8-crossarch-engine"
 iw8_ca_cache="$home/cache/iw8-crossarch"
 iw8_ca_logs="$home/logs/iw8-gptk4"
-iw8_ca_wine_url="https://github.com/callumgare/wine-mac-builds/releases/download/wine-macfixes-11.23-build7-macos-arm64/wine-macfixes-11.23-build7-macos-arm64.tar.xz"
-iw8_ca_wine_sha256="8e927ee9cb8aa65085f4e354042c2a52ac076a5380bafd7977c8e4ba314721c0"
+iw8_ca_wine_url="https://github.com/callumgare/wine-mac-builds/releases/download/wine-macfixes-11.23-build8-macos-arm64/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
+iw8_ca_wine_sha256="8c201d6b3f7967790c528579186efd4633e526f759dd956a9ab04cc3514352f9"
 iw8_ca_overlay="$kit/payload/bo7/crossarch-overlay.tar.xz"
 iw8_fex_dir="$home/cache/iw8-fex-engine"
 iw8_fex_app="$iw8_fex_dir/MetalSharp-Wine.app"
@@ -1733,7 +1733,7 @@ sil_iw8_crossarch_ensure_engine() (
   sil_ca_recover_engine "$iw8_ca_engine" || die "Could not restore the previous IW8-Mod ARM64 engine."
 
   dl_cache="$home/cache/bo7-crossarch-downloads"
-  tar_file="$dl_cache/wine-macfixes-11.23-build7-macos-arm64.tar.xz"
+  tar_file="$dl_cache/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
   tar_file=$(sil_ca_ensure_wine_archive "$tar_file" "" "$iw8_ca_wine_url" "$iw8_ca_wine_sha256" "Downloading Native ARM64 Wine Runtime") ||
     die "Failed to download or verify signed ARM64 Wine runtime."
 

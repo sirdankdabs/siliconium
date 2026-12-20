@@ -89,7 +89,7 @@ echo 'PASS MW19 checks prefix directories and replaces private copies without fo
   mw19_gptk4_ca_fw="$mw19_gptk4_dir/CrossArchitecture.framework"
   mw19_ca_overlay="$base"
   game="$tmp/ModernWarfare.exe"
-  archive="$home/cache/bo7-crossarch-downloads/wine-macfixes-11.23-build7-macos-arm64.tar.xz"
+  archive="$home/cache/bo7-crossarch-downloads/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
   mkdir -p "$kit/tools" "$kit/payload/mw19" "${archive%/*}" "$mw19_gptk4_fw" "$mw19_gptk4_ca_fw" \
     "$mw19_gptk4_dir"/{external,wine/aarch64-unix,wine/aarch64-windows}
   touch "$game" "$tmp/other.exe" "$mw19_gptk4_dir/external/libd3dshared.dylib" \

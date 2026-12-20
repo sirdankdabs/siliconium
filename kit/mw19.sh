@@ -44,8 +44,8 @@ mw19_gptk4_dir="$home/cache/gptk4"
 mw19_gptk4_fw="$mw19_gptk4_dir/D3DMetal.framework"
 mw19_gptk4_ca_fw="$mw19_gptk4_dir/CrossArchitecture.framework"
 mw19_native_payload="$kit/payload/bo7/native-wine"
-mw19_ca_wine_url="https://github.com/callumgare/wine-mac-builds/releases/download/wine-macfixes-11.23-build7-macos-arm64/wine-macfixes-11.23-build7-macos-arm64.tar.xz"
-mw19_ca_wine_sha256="8e927ee9cb8aa65085f4e354042c2a52ac076a5380bafd7977c8e4ba314721c0"
+mw19_ca_wine_url="https://github.com/callumgare/wine-mac-builds/releases/download/wine-macfixes-11.23-build8-macos-arm64/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
+mw19_ca_wine_sha256="8c201d6b3f7967790c528579186efd4633e526f759dd956a9ab04cc3514352f9"
 mw19_ca_overlay="$kit/payload/bo7/crossarch-overlay.tar.xz"
 mw19_nop_dylib="$kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib"
 
@@ -196,7 +196,7 @@ mw19_ensure_crossarch_engine() (  # <game exe>
   sil_recover_engine "$mw19_ca_engine" || die "Could not restore the previous MW2019 ARM64 engine."
 
   dl_cache="$home/cache/bo7-crossarch-downloads"
-  tar_file="$dl_cache/wine-macfixes-11.23-build7-macos-arm64.tar.xz"
+  tar_file="$dl_cache/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
   mkdir -p "$dl_cache"
   if [ ! -f "$tar_file" ] || [ "$(/usr/bin/shasum -a 256 "$tar_file" 2>/dev/null | awk '{print $1}')" != "$mw19_ca_wine_sha256" ]; then
     rm -f "$tar_file.part"

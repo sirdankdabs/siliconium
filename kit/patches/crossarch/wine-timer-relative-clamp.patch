@@ -1,0 +1,32 @@
+# Clean-room LGPL-2.1 patch for Wine 12 CrossArch overlay v3.
+# Clamp extreme negative relative NtSetTimer expirations to -(1LL << 62)
+# in both ntdll unix sync.c and wineserver timer.c to prevent signed 64-bit
+# negation overflow / spin loops.
+#
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2285,9 +2285,12 @@
+ 
+     SERVER_START_REQ( set_timer )
+     {
++        timeout_t expire = when->QuadPart;
++        if (expire < -(1LL << 62))
++            expire = -(1LL << 62);
+         req->handle   = wine_server_obj_handle( handle );
+         req->period   = period;
+-        req->expire   = when->QuadPart;
++        req->expire   = expire;
+         req->callback = wine_server_client_ptr( callback );
+         req->arg      = wine_server_client_ptr( arg );
+         ret = wine_server_call( req );
+--- a/server/timer.c
++++ b/server/timer.c
+@@ -152,6 +152,8 @@
+         timer->signaled = 0;
+         reset_sync( timer->sync );
+     }
++    if (expire < -(1LL << 62))
++        expire = -(1LL << 62);
+     timer->when     = (expire <= 0) ? expire - monotonic_time : max( expire, current_time );
+     timer->period   = period;
+     timer->callback = callback;

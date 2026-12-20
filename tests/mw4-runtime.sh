@@ -79,11 +79,28 @@ tar -xJf "$overlay" -C "$tmp" ./lib/wine/aarch64-unix/winemac.so ./lib/wine/aarc
   my @rel_w = ($dis_rel =~ /^\s*[0-9a-f]+:\s+([0-9a-f]{8})\s/mg);
   die "FAIL: _release_win_data adrp+add drift\n"
     unless @rel_w >= 3 && ((hex($rel_w[1]) & 0x9F00001F) == 0x90000000) && ((hex($rel_w[2]) & 0xFFC003FF) == 0x91000000);
-  my $dis_fl = `objdump -d --start-address=0x2c620 --stop-address=0x2c64c "$wm"`;
-  my @fl_w = ($dis_fl =~ /^\s*[0-9a-f]+:\s+([0-9a-f]{8})\s/mg);
-  die "FAIL: winemac.so flush site drift at 0x2c620\n"
-    unless @fl_w == 11 && hex($fl_w[1]) == 0xb4000140 && hex($fl_w[2]) == 0xf9400808 && hex($fl_w[3]) == 0xb40000e8;
-  print "PASS: crossarch-overlay winemac.so (0x2c620 AB-BA site) & win32u.so (_NtUserShowWindow prologue) verified\n";
+  # Scan winemac.so __text dynamically (mirroring find_winemac_flush_site in mw4-runtime-arm64.c)
+  my ($g_addr, $h_addr, $r_addr) = (hex($p_get), hex($p_hid), hex($p_rel));
+  my $dis_all = `objdump -d "$wm"`;
+  my @insns;
+  while ($dis_all =~ /^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s/mg) {
+    push @insns, [hex($1), hex($2)];
+  }
+  my $sext26 = sub { my $v = $_[0] & 0x03FFFFFF; return ($v & 0x02000000) ? ($v - 0x04000000) : $v; };
+  my $flush_site;
+  for (my $i = 0; $i + 10 < @insns; $i++) {
+    my ($addr, $w0) = @{$insns[$i]};
+    next unless ($w0 & 0xFC000000) == 0x94000000;
+    next unless $addr + $sext26->($w0) * 4 == $g_addr;
+    next unless $insns[$i+1][1] == 0xb4000140 && $insns[$i+2][1] == 0xf9400808 && $insns[$i+3][1] == 0xb40000e8;
+    my ($w7, $w10) = ($insns[$i+7][1], $insns[$i+10][1]);
+    next unless ($w7 & 0xFC000000) == 0x94000000 && ($w10 & 0xFC000000) == 0x94000000;
+    next unless $addr + 28 + $sext26->($w7) * 4 == $h_addr && $addr + 40 + $sext26->($w10) * 4 == $r_addr;
+    $flush_site = sprintf("0x%x", $addr);
+    last;
+  }
+  die "FAIL: winemac.so AB-BA flush site not found\n" unless defined $flush_site;
+  print "PASS: crossarch-overlay winemac.so ($flush_site AB-BA site) & win32u.so (_NtUserShowWindow prologue) verified\n";
 ' "$tmp/lib/wine/aarch64-unix/winemac.so" "$tmp/lib/wine/aarch64-unix/win32u.so"
 
 echo "==> 3. Build mock Wine modules (winemac.so, ntdll.so, libcrossarchitecture.so, win32u.so) + live harness"

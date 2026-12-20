@@ -1,0 +1,278 @@
+# Clean-room LGPL-2.1 patch for Wine 12 CrossArch overlay v3.
+# - Move 1000 Hz GCMouse callbacks off AppKit's main thread onto a dedicated
+#   serial QOS_CLASS_USER_INTERACTIVE GCD queue (SIL_GCMOUSE_QUEUE=0 disables).
+# - Coalesce raw mouse deltas under an os_unfair_lock with float fractional
+#   remainder carry (SIL_GCMOUSE_COALESCE=0 disables), draining strictly
+#   before clicks/scrolls and piggybacking on handleMouseMove: on the
+#   Wine-initialized main thread.
+#
+--- a/dlls/winemac.drv/cocoa_gcmouse.m
++++ b/dlls/winemac.drv/cocoa_gcmouse.m
+@@ -22,38 +22,148 @@
+ #import "macdrv.h"
+ 
+ #include <AvailabilityMacros.h>
++#include <os/lock.h>
++#include <stdatomic.h>
+ #ifdef MAC_OS_VERSION_11_0
+ #import <AppKit/AppKit.h>
+ #import <GameController/GameController.h>
+ 
+ 
+ static NSMutableSet<GCMouse *> *configured_mice;
++static _Atomic int gcmouse_active_count = 0;
++static dispatch_queue_t gcmouse_queue = NULL;
++static os_unfair_lock gcmouse_delta_lock = OS_UNFAIR_LOCK_INIT;
++static int gcmouse_pending_dx = 0;
++static int gcmouse_pending_dy = 0;
++static bool gcmouse_flush_scheduled = false;
+ 
+ 
++static bool sil_gcmouse_queue_enabled(void)
++{
++    static dispatch_once_t once;
++    static bool enabled;
++
++    dispatch_once(&once, ^{
++        const char *val = getenv("SIL_GCMOUSE_QUEUE");
++        enabled = !val || strcmp(val, "0") != 0;
++    });
++    return enabled;
++}
++
++
++static bool sil_gcmouse_coalesce_enabled(void)
++{
++    static dispatch_once_t once;
++    static bool enabled;
++
++    dispatch_once(&once, ^{
++        const char *val = getenv("SIL_GCMOUSE_COALESCE");
++        enabled = !val || strcmp(val, "0") != 0;
++    });
++    return enabled;
++}
++
++
++bool macdrv_take_gcmouse_delta(struct raw_mouse *out)
++{
++    int dx, dy;
++
++    os_unfair_lock_lock(&gcmouse_delta_lock);
++    dx = gcmouse_pending_dx;
++    dy = gcmouse_pending_dy;
++    gcmouse_pending_dx = 0;
++    gcmouse_pending_dy = 0;
++    gcmouse_flush_scheduled = false;
++    os_unfair_lock_unlock(&gcmouse_delta_lock);
++
++    if (!dx && !dy) return false;
++    out->count = 1;
++    out->data[0].x = dx;
++    out->data[0].y = dy;
++    return true;
++}
++
++
++static void flush_gcmouse_on_main_thread(void *ctx)
++{
++    struct raw_mouse raw;
++
++    (void)ctx;
++    if (macdrv_take_gcmouse_delta(&raw))
++        macdrv_send_mouse_input(NULL, MOUSEEVENTF_MOVE_NOCOALESCE, 0, 0, 0, NtGetTickCount(), &raw);
++}
++
++
+ static void configure_mouse(GCMouse *mouse)
+ {
+     __block float remainder_x = 0, remainder_y = 0;
+     GCMouseInput *input;
++    bool use_queue = sil_gcmouse_queue_enabled();
++    bool use_coalesce = sil_gcmouse_coalesce_enabled();
+ 
+     if (!mouse || [configured_mice containsObject:mouse]) return;
+ 
+     if (!(input = [mouse mouseInput])) return;
+ 
++    /* Move 1000 Hz GCMouse callbacks off AppKit's main thread onto a dedicated
++     * serial QOS_CLASS_USER_INTERACTIVE GCD queue so AppKit main-loop work
++     * never delays raw mouse capture. Deltas are coalesced under a lightweight
++     * unfair lock and flushed strictly in-order on the Wine-initialized main
++     * thread before button/scroll/move input. */
++    if (use_queue && gcmouse_queue)
++        [mouse setHandlerQueue:gcmouse_queue];
++
+     [input setMouseMovedHandler:^(GCMouseInput *input, float delta_x, float delta_y) {
+-        struct raw_mouse raw;
++        int dx, dy;
+ 
+         remainder_x += delta_x;
+         remainder_y -= delta_y;
+-        raw.data[0].x = remainder_x;
+-        raw.data[0].y = remainder_y;
+-        remainder_x -= raw.data[0].x;
+-        remainder_y -= raw.data[0].y;
++        dx = (int)remainder_x;
++        dy = (int)remainder_y;
++        remainder_x -= dx;
++        remainder_y -= dy;
+ 
+-        raw.count = 1;
+-        macdrv_send_mouse_input(NULL, 0, 0, 0, 0, NtGetTickCount(), &raw);
++        if (!dx && !dy) return;
++
++        if (use_coalesce)
++        {
++            bool need_schedule = false;
++
++            os_unfair_lock_lock(&gcmouse_delta_lock);
++            gcmouse_pending_dx += dx;
++            gcmouse_pending_dy += dy;
++            if (!gcmouse_flush_scheduled)
++            {
++                gcmouse_flush_scheduled = true;
++                need_schedule = true;
++            }
++            os_unfair_lock_unlock(&gcmouse_delta_lock);
++
++            if (need_schedule)
++                dispatch_async_f(dispatch_get_main_queue(), NULL, flush_gcmouse_on_main_thread);
++        }
++        else if (use_queue)
++        {
++            dispatch_async(dispatch_get_main_queue(), ^{
++                struct raw_mouse raw;
++                raw.count = 1;
++                raw.data[0].x = dx;
++                raw.data[0].y = dy;
++                macdrv_send_mouse_input(NULL, MOUSEEVENTF_MOVE_NOCOALESCE, 0, 0, 0, NtGetTickCount(), &raw);
++            });
++        }
++        else
++        {
++            struct raw_mouse raw;
++            raw.count = 1;
++            raw.data[0].x = dx;
++            raw.data[0].y = dy;
++            macdrv_send_mouse_input(NULL, 0, 0, 0, 0, NtGetTickCount(), &raw);
++        }
+     }];
+ 
+     [configured_mice addObject:mouse];
++    atomic_fetch_add_explicit(&gcmouse_active_count, 1, memory_order_relaxed);
+ }
+ 
+ 
+@@ -62,7 +172,10 @@
+     if (!mouse || ![configured_mice containsObject:mouse]) return;
+ 
+     [[mouse mouseInput] setMouseMovedHandler:nil];
++    if (sil_gcmouse_queue_enabled())
++        [mouse setHandlerQueue:dispatch_get_main_queue()];
+     [configured_mice removeObject:mouse];
++    atomic_fetch_sub_explicit(&gcmouse_active_count, 1, memory_order_relaxed);
+ }
+ 
+ 
+@@ -73,18 +186,25 @@
+ 
+     if (@available(macOS 14.0, *))
+     {
++        if (sil_gcmouse_queue_enabled() && !gcmouse_queue)
++        {
++            dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
++                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
++            gcmouse_queue = dispatch_queue_create("org.winehq.winemac.gcmouse", attr);
++        }
++
+         center = [NSNotificationCenter defaultCenter];
+         configured_mice = [[NSMutableSet alloc] init];
+ 
+         [center addObserverForName:GCMouseDidConnectNotification
+                             object:nil
+-                             queue:nil
++                             queue:[NSOperationQueue mainQueue]
+                         usingBlock:^(NSNotification *notification) {
+             configure_mouse([notification object]);
+         }];
+         [center addObserverForName:GCMouseDidDisconnectNotification
+                             object:nil
+-                             queue:nil
++                             queue:[NSOperationQueue mainQueue]
+                         usingBlock:^(NSNotification *notification) {
+             remove_mouse([notification object]);
+         }];
+@@ -94,6 +214,13 @@
+     }
+ }
+ 
++#else
++
++bool macdrv_take_gcmouse_delta(struct raw_mouse *out)
++{
++    return false;
++}
++
+ #endif
+ 
+ void macdrv_start_gcmouse_input(void)
+@@ -107,7 +234,7 @@
+ bool macdrv_gcmouse_input_active(void)
+ {
+ #ifdef MAC_OS_VERSION_11_0
+-    return [configured_mice count] != 0;
++    return atomic_load_explicit(&gcmouse_active_count, memory_order_relaxed) != 0;
+ #else
+     return false;
+ #endif
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -293,6 +293,7 @@
+ 
+ extern void macdrv_send_mouse_input(HWND hwnd, UINT flags, int x, int y,
+                                     DWORD mouse_data, unsigned long time, const struct raw_mouse *raw);
++extern bool macdrv_take_gcmouse_delta(struct raw_mouse *out);
+ extern void macdrv_release_capture(HWND hwnd, const macdrv_event *event);
+ 
+ extern void macdrv_compute_keyboard_layout(struct macdrv_thread_data *thread_data);
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -127,7 +127,27 @@
+                              DWORD mouse_data, unsigned long time, const struct raw_mouse *raw)
+ {
+     INPUT input;
++    struct raw_mouse pending_raw;
++    UINT hw_flags = macdrv_gcmouse_input_active() ? SEND_HWMSG_RAWINPUT : 0;
+ 
++    /* Preserve strict ordering: flush any coalesced GCMouse raw movement before
++     * button/scroll events, or piggyback it directly onto a cursor move event. */
++    if (!raw && hw_flags && macdrv_take_gcmouse_delta(&pending_raw))
++    {
++        if (mouse_data || (flags & ~(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE_NOCOALESCE)))
++        {
++            INPUT raw_input = {0};
++            raw_input.type = INPUT_MOUSE;
++            raw_input.mi.dwFlags = MOUSEEVENTF_MOVE_NOCOALESCE;
++            raw_input.mi.time = time;
++            NtUserSendHardwareInput(NULL, SEND_HWMSG_RAWINPUT, &raw_input, (LPARAM)&pending_raw);
++        }
++        else
++        {
++            raw = &pending_raw;
++        }
++    }
++
+     if (flags & MOUSEEVENTF_ABSOLUTE || x || y) flags |= MOUSEEVENTF_MOVE;
+ 
+     input.type              = INPUT_MOUSE;
+@@ -138,8 +158,7 @@
+     input.mi.time           = time;
+     input.mi.dwExtraInfo    = 0;
+ 
+-    NtUserSendHardwareInput(hwnd, macdrv_gcmouse_input_active() ? SEND_HWMSG_RAWINPUT : 0,
+-                            &input, (LPARAM)raw);
++    NtUserSendHardwareInput(hwnd, hw_flags, &input, (LPARAM)raw);
+ }
+ 
+ 

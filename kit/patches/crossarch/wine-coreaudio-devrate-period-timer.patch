@@ -1,0 +1,181 @@
+# Clean-room LGPL-2.1 patch for Wine 12 CrossArch overlay v3.
+# - Compute kAudioDevicePropertyBufferFrameSize at the CoreAudio device's
+#   nominal sample rate (read back actual HAL buffer size) so 44.1 kHz
+#   MacBook speakers don't crackle on 48 kHz WASAPI streams
+#   (SIL_COREAUDIO_DEV_PERIOD=0 kill-switch).
+# - Keep BO7/IW8-Mod MP capture ring safe at device-scaled minimum frames.
+# - Guard AUDCLNT_STREAMFLAGS_EVENTCALLBACK timer thread lifecycle with
+#   atomic state, strict negative relative delay, and lock-protected start.
+#
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -91,7 +91,7 @@
+     HANDLE event;
+     HANDLE timer_thread;
+ 
+-    BOOL playing, please_quit;
++    BOOL playing, please_quit, timer_started;
+     REFERENCE_TIME period;
+     UINT32 period_frames;
+     UINT32 bufsize_frames, resamp_bufsize_frames;
+@@ -1239,10 +1239,21 @@
+     return S_OK;
+ }
+ 
++static BOOL sil_coreaudio_dev_period_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *env = getenv("SIL_COREAUDIO_DEV_PERIOD");
++        enabled = !env || strcmp(env, "0") != 0;
++    }
++    return enabled != 0;
++}
++
+ static NTSTATUS unix_create_stream(void *args)
+ {
+     struct create_stream_params *params = args;
+-    unsigned int min_period_frames, max_period_frames;
++    unsigned int min_period_frames, max_period_frames, dev_rate = 0, dev_period_frames = 0;
+     struct coreaudio_stream *stream;
+     AURenderCallbackStruct input;
+     OSStatus sc;
+@@ -1278,12 +1289,49 @@
+                                                               &max_period_frames)))
+         goto end;
+ 
+-    stream->period_frames = max(min_period_frames, min(stream->period_frames, max_period_frames));
+-    stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
+-    if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
+-        goto end;
++    /* kAudioDevicePropertyBufferFrameSize and its range are in device nominal
++     * sample-rate frames, not necessarily stream->fmt->nSamplesPerSec (e.g.
++     * 48 kHz game stream on 44.1 kHz MacBook speakers). Convert at device rate,
++     * apply and read back actual HAL buffer size, then derive client period_frames. */
++    if (sil_coreaudio_dev_period_enabled() &&
++        SUCCEEDED(get_device_sample_rate(stream->dev_id, stream->flow, &dev_rate)) &&
++        dev_rate > 0)
++    {
++        unsigned int actual_frames = 0;
++        HRESULT set_hr;
+ 
++        dev_period_frames = muldiv(params->period, dev_rate, 10000000);
++        if (!dev_period_frames) dev_period_frames = 1;
++        dev_period_frames = max(min_period_frames, min(dev_period_frames, max_period_frames));
++
++        set_hr = set_device_period_frame_size(stream->dev_id, stream->flow, dev_period_frames);
++        if (SUCCEEDED(get_device_period_frame_size(stream->dev_id, stream->flow, &actual_frames)) &&
++            actual_frames > 0)
++        {
++            dev_period_frames = actual_frames;
++        }
++        else if (FAILED(set_hr))
++        {
++            params->result = set_hr;
++            goto end;
++        }
++
++        stream->period = muldiv(dev_period_frames, 10000000, dev_rate);
++        if (!stream->period) stream->period = params->period;
++        stream->period_frames = muldiv(stream->period, stream->fmt->nSamplesPerSec, 10000000);
++        if (!stream->period_frames) stream->period_frames = 1;
++    }
++    else
++    {
++        stream->period_frames = max(min_period_frames, min(stream->period_frames, max_period_frames));
++        stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
++        if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
++            goto end;
++    }
++
+     stream->bufsize_frames = muldiv(params->duration, stream->fmt->nSamplesPerSec, 10000000);
++    if (stream->bufsize_frames < stream->period_frames)
++        stream->bufsize_frames = stream->period_frames;
+     if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
+         stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
+ 
+@@ -1339,7 +1387,11 @@
+     silence_buffer(stream, stream->local_buffer, stream->bufsize_frames);
+ 
+     if(stream->flow == eCapture){
++        UINT32 min_cap_frames = muldiv(stream->period_frames * 4, stream->dev_desc.mSampleRate,
++                                       stream->fmt->nSamplesPerSec);
+         stream->cap_bufsize_frames = muldiv(params->duration, stream->dev_desc.mSampleRate, 10000000);
++        if (stream->cap_bufsize_frames < min_cap_frames)
++            stream->cap_bufsize_frames = min_cap_frames;
+         stream->cap_buffer = malloc(stream->cap_bufsize_frames * stream->fmt->nBlockAlign);
+     }
+     params->result = S_OK;
+@@ -1366,7 +1418,7 @@
+     SIZE_T size;
+ 
+     if(stream->timer_thread){
+-        stream->please_quit = TRUE;
++        __atomic_store_n(&stream->please_quit, TRUE, __ATOMIC_RELEASE);
+         NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
+         NtClose(stream->timer_thread);
+     }
+@@ -1703,11 +1755,14 @@
+     int adjust;
+ 
+     delay.QuadPart = -stream->period;
++    if (delay.QuadPart >= 0)
++        delay.QuadPart = -10000;
+     NtQueryPerformanceCounter(&last, NULL);
+     next.QuadPart = last.QuadPart + stream->period;
+ 
+-    while(!stream->please_quit){
+-        NtSetEvent(stream->event, NULL);
++    while(!__atomic_load_n(&stream->please_quit, __ATOMIC_ACQUIRE)){
++        if (__atomic_load_n(&stream->playing, __ATOMIC_ACQUIRE) && stream->event)
++            NtSetEvent(stream->event, NULL);
+         NtDelayExecution(FALSE, &delay);
+         NtQueryPerformanceCounter(&last, NULL);
+ 
+@@ -1718,6 +1773,8 @@
+             adjust = -stream->period / 2;
+ 
+         delay.QuadPart = -(stream->period + adjust);
++        if (delay.QuadPart >= 0)
++            delay.QuadPart = -(stream->period > 0 ? stream->period : 10000);
+         next.QuadPart += stream->period;
+     }
+ }
+@@ -1727,6 +1784,7 @@
+     struct start_params *params = args;
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+     static const WCHAR name[] = {'a','u','d','i','o','_','c','l','i','e','n','t','_','t','i','m','e','r',0};
++    BOOL spawn_timer = FALSE;
+ 
+     os_unfair_lock_lock(&stream->lock);
+ 
+@@ -1735,12 +1793,17 @@
+     else if(stream->playing)
+         params->result = AUDCLNT_E_NOT_STOPPED;
+     else{
+-        stream->playing = TRUE;
++        __atomic_store_n(&stream->playing, TRUE, __ATOMIC_RELEASE);
++        if ((stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) && stream->event && !stream->timer_started)
++        {
++            stream->timer_started = TRUE;
++            spawn_timer = TRUE;
++        }
+         params->result = S_OK;
+     }
+ 
+     os_unfair_lock_unlock(&stream->lock);
+-    if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
++    if (spawn_timer) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
+ 
+     return STATUS_SUCCESS;
+ }
+@@ -1755,7 +1818,7 @@
+     if(!stream->playing)
+         params->result = S_FALSE;
+     else{
+-        stream->playing = FALSE;
++        __atomic_store_n(&stream->playing, FALSE, __ATOMIC_RELEASE);
+         params->result = S_OK;
+     }
+ 

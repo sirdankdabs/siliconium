@@ -51,8 +51,8 @@ bo7_crossarch_cache="$home/cache/bo7-crossarch"
 bo7_logs="$home/logs/bo7-kronos"
 
 # On-demand signed ARM64 Wine runtime for Apple CrossArchitecture (macOS 27+ only; open source)
-bo7_ca_wine_url="https://github.com/callumgare/wine-mac-builds/releases/download/wine-macfixes-11.23-build7-macos-arm64/wine-macfixes-11.23-build7-macos-arm64.tar.xz"
-bo7_ca_wine_sha256="8e927ee9cb8aa65085f4e354042c2a52ac076a5380bafd7977c8e4ba314721c0"
+bo7_ca_wine_url="https://github.com/callumgare/wine-mac-builds/releases/download/wine-macfixes-11.23-build8-macos-arm64/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
+bo7_ca_wine_sha256="8c201d6b3f7967790c528579186efd4633e526f759dd956a9ab04cc3514352f9"
 bo7_ca_overlay="$kit/payload/bo7/crossarch-overlay.tar.xz"
 
 # User-imported Apple Game Porting Toolkit 4 (D3DMetal + CrossArchitecture, never bundled in Siliconium)
@@ -654,7 +654,7 @@ bo7_ensure_crossarch_engine() {
   fi
 
   dl_cache="$home/cache/bo7-crossarch-downloads"
-  tar_file="$dl_cache/wine-macfixes-11.23-build7-macos-arm64.tar.xz"
+  tar_file="$dl_cache/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
   mkdir -p "$dl_cache" "$home/cache"
   tar_file=$(sil_ca_ensure_wine_archive "$tar_file" "" "$bo7_ca_wine_url" "$bo7_ca_wine_sha256" "Downloading Native ARM64 Wine Runtime") ||
     die "Failed to download or verify signed ARM64 Wine runtime."

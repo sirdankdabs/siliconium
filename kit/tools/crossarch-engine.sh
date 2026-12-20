@@ -2,9 +2,9 @@
 # Sourced by bo7-kronos.sh, mw4.sh, mw19.sh, iw8mod.sh, bo6-crossarch.sh,
 # and coldwar-crossarch.sh. Compatible with Bash 3.2 and `set -euo pipefail`.
 
-SIL_CA_WINE_VERSION="wine-macfixes-11.23-build7-macos-arm64"
+SIL_CA_WINE_VERSION="wine-macfixes-11.23-build8-macos-arm64"
 SIL_CA_WINE_URL="https://github.com/callumgare/wine-mac-builds/releases/download/${SIL_CA_WINE_VERSION}/${SIL_CA_WINE_VERSION}.tar.xz"
-SIL_CA_WINE_SHA256="8e927ee9cb8aa65085f4e354042c2a52ac076a5380bafd7977c8e4ba314721c0"
+SIL_CA_WINE_SHA256="8c201d6b3f7967790c528579186efd4633e526f759dd956a9ab04cc3514352f9"
 
 sil_ca_macos_version() {   # [override_env_name]
   local ov_var=${1:-}

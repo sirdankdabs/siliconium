@@ -1,0 +1,339 @@
+# Clean-room LGPL-2.1 patch for Wine 12 CrossArch overlay v3.
+# 1-RTT direct synchronous sock_send fast-path (SERVER_SOCKET_IO_TRY_SYNC)
+# for non-overlapped ready sockets with non-NULL event and no APC/completion
+# port (SIL_SOCK_SYNC_SEND=0 kill-switch):
+# - Full send completes in 1 RTT via file_complete_async() (userspace msync).
+# - Non-blocking partial write queues remaining tail via sock_send_queue_remaining()
+#   without dropping already-sent bytes.
+# - Hard errors and pure non-blocking EAGAIN run SERVER_SOCKET_IO_CLEAR_WRITE
+#   to clear AFD_POLL_WRITE, reselect polling, and reset caller event without
+#   queueing an async or touching IOSB.
+# - Blocking EAGAIN/partial falls back to standard 2-RTT write_q preserving
+#   async->sent_len / async->iov_cursor.
+#
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1816,6 +1816,8 @@
+ 
+ #define SERVER_SOCKET_IO_FORCE_ASYNC 0x01
+ #define SERVER_SOCKET_IO_SYSTEM      0x02
++#define SERVER_SOCKET_IO_TRY_SYNC    0x04
++#define SERVER_SOCKET_IO_CLEAR_WRITE 0x08
+ 
+ /* Get socket event flags */
+ @REQ(socket_get_events)
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -2158,6 +2158,8 @@
+ 
+ #define SERVER_SOCKET_IO_FORCE_ASYNC 0x01
+ #define SERVER_SOCKET_IO_SYSTEM      0x02
++#define SERVER_SOCKET_IO_TRY_SYNC    0x04
++#define SERVER_SOCKET_IO_CLEAR_WRITE 0x08
+ 
+ 
+ struct socket_get_events_request
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -4141,6 +4141,28 @@
+ 
+     if (!sock) return;
+     fd = sock->fd;
++
++    if (req->flags & SERVER_SOCKET_IO_CLEAR_WRITE)
++    {
++        sock->pending_events &= ~AFD_POLL_WRITE;
++        sock->reported_events &= ~AFD_POLL_WRITE;
++        sock_reselect( sock );
++        if (req->async.event)
++        {
++            struct event *ev = get_event_obj( current->process, req->async.event, EVENT_MODIFY_STATE );
++            if (ev)
++            {
++                reset_event( ev );
++                release_object( ev );
++            }
++            else clear_error();
++        }
++        reply->wait = 0;
++        reply->options = get_fd_options( fd );
++        reply->nonblocking = sock->nonblocking;
++        release_object( sock );
++        return;
++    }
+ 
+     if (sock->type == WS_SOCK_DGRAM && !sock->bound)
+     {
+@@ -4198,6 +4220,40 @@
+ 
+     if (status == STATUS_PENDING && !force_async && sock->nonblocking)
+         status = STATUS_DEVICE_NOT_READY;
++
++    /* 1-RTT direct synchronous send fast-path: if the socket is immediately writable,
++     * has no queued writes, no IOCP completion port, no APC/completion key, and a valid
++     * caller event handle (so fd-signaling for event == NULL stays on the normal path),
++     * let the client execute sendmsg() and complete in a single server round-trip
++     * without allocating an async/iosb/send_req object. */
++    if (status == STATUS_ALERTED &&
++        (req->flags & SERVER_SOCKET_IO_TRY_SYNC) &&
++        !(req->flags & (SERVER_SOCKET_IO_FORCE_ASYNC | SERVER_SOCKET_IO_SYSTEM)) &&
++        req->async.event && !req->async.apc && !req->async.apc_context)
++    {
++        apc_param_t comp_key;
++        struct completion *comp = fd_get_completion( fd, &comp_key );
++        if (comp)
++        {
++            release_object( comp );
++        }
++        else
++        {
++            struct event *ev = get_event_obj( current->process, req->async.event, EVENT_MODIFY_STATE );
++            if (ev)
++            {
++                release_object( ev );
++                set_error( STATUS_ALERTED );
++                reply->wait = 0;
++                reply->options = get_fd_options( fd );
++                reply->nonblocking = sock->nonblocking;
++                release_object( sock );
++                return;
++            }
++            /* Invalid event handle: let normal create_request_async report exact error */
++            clear_error();
++        }
++    }
+ 
+     if ((async = create_request_async( fd, &req->async, req->flags & SERVER_SOCKET_IO_SYSTEM )))
+     {
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -1360,6 +1360,77 @@
+             WARN( "socket_fixup_send_data failed.\n" );
+     }
+     SERVER_END_REQ;
++}
++
++static BOOL sil_sock_sync_send_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *env = getenv( "SIL_SOCK_SYNC_SEND" );
++        enabled = !env || strcmp( env, "0" ) != 0;
++    }
++    return enabled != 0;
++}
++
++static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                           IO_STATUS_BLOCK *io, int fd, struct async_send_ioctl *async, unsigned int server_flags );
++
++static NTSTATUS sock_send_queue_remaining( HANDLE handle, int fd, struct async_send_ioctl *async )
++{
++    struct iovec *iov = async->iov + async->iov_cursor;
++    SIZE_T data_size, async_size, addr_size;
++    struct async_send_ioctl *rem_async;
++    unsigned int i, iov_count, status;
++    IO_STATUS_BLOCK *rem_io;
++    char *p;
++
++    TRACE( "Short write, queueing remaining data.\n" );
++    data_size = 0;
++    iov_count = async->count - async->iov_cursor;
++    for (i = 0; i < iov_count; ++i)
++        data_size += iov[i].iov_len;
++
++    addr_size = max( 0, async->addr_len );
++    async_size = offsetof( struct async_send_ioctl, iov[1] ) + data_size + addr_size
++                 + sizeof(IO_STATUS_BLOCK) + sizeof(IO_STATUS_BLOCK32);
++    if (!(rem_async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc )))
++        return STATUS_NO_MEMORY;
++
++    /* Use a local copy of socket fd so the async send works after socket handle is closed. */
++    rem_async->handle = handle;
++    rem_async->fd = dup( fd );
++    rem_async->count = 1;
++    p = (char *)rem_async + offsetof( struct async_send_ioctl, iov[1] );
++    rem_async->iov[0].iov_base = p;
++    rem_async->iov[0].iov_len = data_size;
++    for (i = 0; i < iov_count; ++i)
++    {
++        memcpy( p, iov[i].iov_base, iov[i].iov_len );
++        p += iov[i].iov_len;
++    }
++    rem_async->unix_flags = async->unix_flags;
++    memcpy( p, async->addr, addr_size );
++    rem_async->addr = (const struct WS_sockaddr *)p;
++    rem_async->control = async->control;
++    p += addr_size;
++    rem_async->addr_len = async->addr_len;
++    rem_async->iov_cursor = 0;
++    rem_async->sent_len = 0;
++    rem_io = (IO_STATUS_BLOCK *)p;
++    p += sizeof(IO_STATUS_BLOCK);
++    rem_io->Pointer = p;
++    p += sizeof(IO_STATUS_BLOCK32);
++    status = sock_send( handle, NULL, NULL, NULL, rem_io, fd, rem_async,
++                        SERVER_SOCKET_IO_FORCE_ASYNC | SERVER_SOCKET_IO_SYSTEM );
++    if (status == STATUS_PENDING) status = STATUS_SUCCESS;
++    if (!status)
++    {
++        async->sent_len += data_size;
++        async->iov_cursor = async->count;
++    }
++    else ERR( "Remaining write queue failed, status %#x.\n", status );
++    return status;
+ }
+ 
+ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+@@ -1369,11 +1440,16 @@
+     BOOL nonblocking;
+     unsigned int status;
+     ULONG options;
++    BOOL try_sync = sil_sock_sync_send_enabled() &&
++                    event && !apc && !apc_user &&
++                    !(server_flags & (SERVER_SOCKET_IO_FORCE_ASYNC | SERVER_SOCKET_IO_SYSTEM)) &&
++                    !is_icmp_over_dgram( fd );
+ 
++retry_server:
+     SERVER_START_REQ( send_socket )
+     {
+-        req->flags = server_flags;
+-        req->async  = server_async( handle, &async->io, event, apc, apc_user, iosb_client_ptr(io) );
++        req->flags = server_flags | (try_sync ? SERVER_SOCKET_IO_TRY_SYNC : 0);
++        req->async = server_async( handle, &async->io, event, apc, apc_user, iosb_client_ptr(io) );
+         status = wine_server_call( req );
+         wait_handle = wine_server_ptr_handle( reply->wait );
+         options     = reply->options;
+@@ -1386,6 +1462,55 @@
+ 
+     if (!NT_ERROR(status) && is_icmp_over_dgram( fd ))
+         sock_save_icmp_id( async );
++
++    /* 1-RTT direct synchronous send fast-path: server confirmed socket is bound,
++     * writable, write_q is empty, no IOCP completion is attached, and caller
++     * event handle is valid, without allocating/queueing a server async object. */
++    if (status == STATUS_ALERTED && !wait_handle)
++    {
++        status = try_send( fd, async );
++        if (status == STATUS_SUCCESS)
++        {
++            file_complete_async( handle, options, event, NULL, NULL, io, STATUS_SUCCESS, async->sent_len );
++            if (async->fd != -1) close( async->fd );
++            release_fileio( &async->io );
++            return STATUS_SUCCESS;
++        }
++        /* Non-blocking partial write: queue remaining tail immediately (never drop
++         * async->sent_len via retry_server) and complete directly on success. */
++        if (status == STATUS_DEVICE_NOT_READY && nonblocking &&
++            async->sent_len && async->iov_cursor < async->count)
++        {
++            status = sock_send_queue_remaining( handle, fd, async );
++            if (!status)
++            {
++                file_complete_async( handle, options, event, NULL, NULL, io, STATUS_SUCCESS, async->sent_len );
++                if (async->fd != -1) close( async->fd );
++                release_fileio( &async->io );
++                return STATUS_SUCCESS;
++            }
++        }
++        /* Blocking EAGAIN (full or partial): fall back to standard 2-RTT queued
++         * async path so wineserver waits for POLLOUT and resumes at iov_cursor. */
++        if (status == STATUS_DEVICE_NOT_READY && !nonblocking)
++        {
++            try_sync = FALSE;
++            goto retry_server;
++        }
++        /* Hard error or non-blocking zero-byte EAGAIN (or tail-queue failure):
++         * clear AFD_POLL_WRITE, reselect socket, reset caller event without
++         * queueing an async, leave io untouched, and return status directly. */
++        SERVER_START_REQ( send_socket )
++        {
++            req->flags = SERVER_SOCKET_IO_CLEAR_WRITE;
++            req->async = server_async( handle, &async->io, event, NULL, NULL, 0 );
++            wine_server_call( req );
++        }
++        SERVER_END_REQ;
++        if (async->fd != -1) close( async->fd );
++        release_fileio( &async->io );
++        return status;
++    }
+ 
+     if (status == STATUS_ALERTED)
+     {
+@@ -1399,67 +1524,18 @@
+          * remaining data. Windows never reports partial write in this case and queues
+          * virtually unlimited amount of data for background write in this case. */
+         if (status == STATUS_DEVICE_NOT_READY && async->sent_len && async->iov_cursor < async->count)
+-        {
+-            struct iovec *iov = async->iov + async->iov_cursor;
+-            SIZE_T data_size, async_size, addr_size;
+-            struct async_send_ioctl *rem_async;
+-            unsigned int i, iov_count;
+-            IO_STATUS_BLOCK *rem_io;
+-            char *p;
+-
+-            TRACE( "Short write, queueing remaining data.\n" );
+-            data_size = 0;
+-            iov_count = async->count - async->iov_cursor;
+-            for (i = 0; i < iov_count; ++i)
+-                data_size += iov[i].iov_len;
+-
+-            addr_size = max( 0, async->addr_len );
+-            async_size = offsetof( struct async_send_ioctl, iov[1] ) + data_size + addr_size
+-                         + sizeof(IO_STATUS_BLOCK) + sizeof(IO_STATUS_BLOCK32);
+-            if (!(rem_async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc )))
+-            {
+-                status = STATUS_NO_MEMORY;
+-            }
+-            else
+-            {
+-                /* Use a local copy of socket fd so the async send works after socket handle is closed. */
+-                rem_async->handle = handle;
+-                rem_async->fd = dup( fd );
+-                rem_async->count = 1;
+-                p = (char *)rem_async + offsetof( struct async_send_ioctl, iov[1] );
+-                rem_async->iov[0].iov_base = p;
+-                rem_async->iov[0].iov_len = data_size;
+-                for (i = 0; i < iov_count; ++i)
+-                {
+-                    memcpy( p, iov[i].iov_base, iov[i].iov_len );
+-                    p += iov[i].iov_len;
+-                }
+-                rem_async->unix_flags = async->unix_flags;
+-                memcpy( p, async->addr, addr_size );
+-                rem_async->addr = (const struct WS_sockaddr *)p;
+-                rem_async->control = async->control;
+-                p += addr_size;
+-                rem_async->addr_len = async->addr_len;
+-                rem_async->iov_cursor = 0;
+-                rem_async->sent_len = 0;
+-                rem_io = (IO_STATUS_BLOCK *)p;
+-                p += sizeof(IO_STATUS_BLOCK);
+-                rem_io->Pointer = p;
+-                p += sizeof(IO_STATUS_BLOCK32);
+-                status = sock_send( handle, NULL, NULL, NULL, rem_io, fd, rem_async,
+-                                    SERVER_SOCKET_IO_FORCE_ASYNC | SERVER_SOCKET_IO_SYSTEM );
+-                if (status == STATUS_PENDING) status = STATUS_SUCCESS;
+-                if (!status)
+-                {
+-                    async->sent_len += data_size;
+-                    async->iov_cursor = async->count;
+-                }
+-                else ERR( "Remaining write queue failed, status %#x.\n", status );
+-            }
+-        }
++            status = sock_send_queue_remaining( handle, fd, async );
+ 
+         set_async_direct_result( &wait_handle, options, io, status, async->sent_len, FALSE );
+     }
++    else if (status == STATUS_DEVICE_NOT_READY && async->sent_len && async->iov_cursor < async->count)
++    {
++        /* Guard against a concurrent FIONBIO toggle during a blocking partial-send retry:
++         * queue the unsent tail instead of dropping already-written bytes. */
++        status = sock_send_queue_remaining( handle, fd, async );
++        if (status == STATUS_SUCCESS)
++            file_complete_async( handle, options, event, NULL, NULL, io, STATUS_SUCCESS, async->sent_len );
++    }
+ 
+     if (status != STATUS_PENDING)
+     {

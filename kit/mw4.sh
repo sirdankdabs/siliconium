@@ -38,8 +38,8 @@ mw4_ca_cache="$home/cache/mw4-crossarch"
 mw4_logs="$home/logs/mw4"
 
 # On-demand signed ARM64 Wine runtime (shared download cache with BO7; open source)
-mw4_ca_wine_url="https://github.com/callumgare/wine-mac-builds/releases/download/wine-macfixes-11.23-build7-macos-arm64/wine-macfixes-11.23-build7-macos-arm64.tar.xz"
-mw4_ca_wine_sha256="8e927ee9cb8aa65085f4e354042c2a52ac076a5380bafd7977c8e4ba314721c0"
+mw4_ca_wine_url="https://github.com/callumgare/wine-mac-builds/releases/download/wine-macfixes-11.23-build8-macos-arm64/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
+mw4_ca_wine_sha256="8c201d6b3f7967790c528579186efd4633e526f759dd956a9ab04cc3514352f9"
 mw4_ca_overlay="$kit/payload/bo7/crossarch-overlay.tar.xz"
 
 # User-imported Apple Game Porting Toolkit 4 (never bundled in Siliconium)
@@ -352,7 +352,7 @@ mw4_ensure_crossarch_engine() (
   mkdir -p "$dl_cache"
   stage=$(mktemp -d "$home/cache/mw4-crossarch-engine.tmp.XXXXXX") || die "Could not create CrossArchitecture staging folder."
 
-  tar_file=$(sil_ca_ensure_wine_archive "$dl_cache/wine-macfixes-11.23-build7-macos-arm64.tar.xz" "" \
+  tar_file=$(sil_ca_ensure_wine_archive "$dl_cache/wine-macfixes-11.23-build8-macos-arm64.tar.xz" "" \
     "$mw4_ca_wine_url" "$mw4_ca_wine_sha256" "Downloading Native ARM64 Wine Runtime" "$stage") ||
     die "Failed to download or verify signed ARM64 Wine runtime."
 

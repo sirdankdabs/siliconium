@@ -1,0 +1,406 @@
+# Clean-room LGPL-2.1 patch for Wine 12 CrossArch overlay v3.
+# - Preserve exact 16-byte msync shared-memory ABI by packing single_waiters
+#   (bits 31..16) and multiple_waiters (bits 15..0) into the 32-bit waiters
+#   field with sticky-saturating/clamping CAS helpers across Events, Semaphores,
+#   and Mutexes, enabling zero-waiter __ulock_wake skip for all types.
+# - Deduplicate tid_list entries in server/msync.c add_tid(), rate-limit
+#   node pool exhaustion logging to one-shot, fix off-by-one i > 0 in
+#   unregister_wait, clean up stale tid_list nodes in destroy_all_internal,
+#   and use atomic SEQ_CST store in msync_abandon_mutexes.
+#
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -173,23 +173,99 @@
+ #undef MACH_MSG2_SHIFT_ARGS
+ }
+ 
++/* Packed 32-bit waiter counters preserving the 16-byte msync shared-memory slot ABI:
++ *   bits 31..16 : single_waiters   (threads sleeping in __ulock_wait2 on this slot)
++ *   bits 15..0  : multiple_waiters (threads registered in wineserver multi-wait)
++ * All updates use saturating/clamping CAS loops so neither 16-bit counter can ever
++ * overflow into or borrow from the other. */
++#define MSYNC_MULTI_MASK    0x0000ffffu
++#define MSYNC_SINGLE_SHIFT  16
++#define MSYNC_SINGLE_UNIT   (1u << MSYNC_SINGLE_SHIFT)
++#define MSYNC_SINGLE_MASK   0xffff0000u
++
++static inline void msync_add_single_waiter( unsigned int *waiters )
++{
++    unsigned int cur = __atomic_load_n( waiters, __ATOMIC_RELAXED );
++    for (;;)
++    {
++        if ((cur & MSYNC_SINGLE_MASK) == MSYNC_SINGLE_MASK)
++        {
++            __atomic_thread_fence( __ATOMIC_SEQ_CST );
++            return;
++        }
++        if (__atomic_compare_exchange_n( waiters, &cur, cur + MSYNC_SINGLE_UNIT,
++                                         1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++            return;
++    }
++}
++
++static inline void msync_sub_single_waiter( unsigned int *waiters )
++{
++    unsigned int cur = __atomic_load_n( waiters, __ATOMIC_RELAXED );
++    for (;;)
++    {
++        unsigned int masked = cur & MSYNC_SINGLE_MASK;
++        if (!masked || masked == MSYNC_SINGLE_MASK)
++        {
++            __atomic_thread_fence( __ATOMIC_SEQ_CST );
++            return;
++        }
++        if (__atomic_compare_exchange_n( waiters, &cur, cur - MSYNC_SINGLE_UNIT,
++                                         1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++            return;
++    }
++}
++
++static inline void msync_add_multi_waiter( unsigned int *waiters )
++{
++    unsigned int cur = __atomic_load_n( waiters, __ATOMIC_RELAXED );
++    for (;;)
++    {
++        if ((cur & MSYNC_MULTI_MASK) == MSYNC_MULTI_MASK)
++        {
++            __atomic_thread_fence( __ATOMIC_SEQ_CST );
++            return;
++        }
++        if (__atomic_compare_exchange_n( waiters, &cur, cur + 1u,
++                                         1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++            return;
++    }
++}
++
++static inline void msync_sub_multi_waiter( unsigned int *waiters )
++{
++    unsigned int cur = __atomic_load_n( waiters, __ATOMIC_RELAXED );
++    for (;;)
++    {
++        unsigned int masked = cur & MSYNC_MULTI_MASK;
++        if (!masked || masked == MSYNC_MULTI_MASK)
++        {
++            __atomic_thread_fence( __ATOMIC_SEQ_CST );
++            return;
++        }
++        if (__atomic_compare_exchange_n( waiters, &cur, cur - 1u,
++                                         1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++            return;
++    }
++}
++
+ struct semaphore
+ {
+     int count;
+     int max;
+     unsigned short msync_type;
+     unsigned short refcount;
+-    int multiple_waiters;
++    unsigned int waiters;
+ };
+ C_ASSERT(sizeof(struct semaphore) == 16);
+ 
+ struct event
+ {
+     int signaled;
+-    int single_waiters;
++    int unused;
+     unsigned short msync_type;
+     unsigned short refcount;
+-    int multiple_waiters;
++    unsigned int waiters;
+ };
+ C_ASSERT(sizeof(struct event) == 16);
+ 
+@@ -199,7 +275,7 @@
+     int count;  /* recursion count */
+     unsigned short msync_type;
+     unsigned short refcount;
+-    int multiple_waiters;
++    unsigned int waiters;
+ };
+ C_ASSERT(sizeof(struct mutex) == 16);
+ 
+@@ -232,7 +308,7 @@
+ 
+         is_mutex = obj->msync_type == MSYNC_MUTEX ? 1 : 0;
+         message.shm_idx[i] = objs[i]| (is_mutex << 28);
+-        __atomic_add_fetch( &obj->multiple_waiters, 1, __ATOMIC_SEQ_CST);
++        msync_add_multi_waiter( &obj->waiters );
+     }
+ 
+     if (alert_obj)
+@@ -240,7 +316,7 @@
+         struct event *obj = (struct event *)alert_obj_shm;
+ 
+         message.shm_idx[count++] = alert_obj;
+-        __atomic_add_fetch( &obj->multiple_waiters, 1, __ATOMIC_SEQ_CST);
++        msync_add_multi_waiter( &obj->waiters );
+     }
+ 
+     message.header.msgh_size = sizeof(mach_msg_header_t) +
+@@ -270,9 +346,7 @@
+     {
+         struct event *obj = (struct event *)objs_shm[i];
+ 
+-        int refs = __atomic_sub_fetch( &obj->multiple_waiters, 1, __ATOMIC_SEQ_CST);
+-        if (refs < 0)
+-            __atomic_store_n( &obj->multiple_waiters, 0, __ATOMIC_SEQ_CST);
++        msync_sub_multi_waiter( &obj->waiters );
+         message.shm_idx[i] = objs[i];
+     }
+ 
+@@ -280,9 +354,7 @@
+     {
+         struct event *obj = (struct event *)alert_obj_shm;
+ 
+-        int refs = __atomic_sub_fetch( &obj->multiple_waiters, 1, __ATOMIC_SEQ_CST);
+-        if (refs < 0)
+-            __atomic_store_n( &obj->multiple_waiters, 0, __ATOMIC_SEQ_CST);
++        msync_sub_multi_waiter( &obj->waiters );
+         message.shm_idx[count++] = alert_obj;
+     }
+ 
+@@ -298,21 +370,14 @@
+         ERR("Failed to send server remove wait: %#x\n", mr);
+ }
+ 
+-static inline int msync_is_event_type( unsigned short t )
+-{
+-    return t == MSYNC_AUTO_EVENT || t == MSYNC_MANUAL_EVENT ||
+-           t == MSYNC_AUTO_SERVER || t == MSYNC_MANUAL_SERVER;
+-}
+-
+ static inline NTSTATUS msync_wait_single( int obj, void *obj_shm,
+                                           ULONGLONG *end, int tid )
+ {
+     int ret, val = 0;
+     ULONGLONG ns_timeleft = 0;
+     struct event *ev = (struct event *)obj_shm;
+-    int is_event = msync_is_event_type( ev->msync_type );
+ 
+-    do 
++    do
+     {
+         if (((struct mutex *)obj_shm)->msync_type == MSYNC_MUTEX)
+         {
+@@ -321,13 +386,11 @@
+                 val = tid;
+         }
+ 
+-        if (is_event)
+-            __atomic_fetch_add( &ev->single_waiters, 1, __ATOMIC_SEQ_CST );
++        msync_add_single_waiter( &ev->waiters );
+ 
+-        if (__atomic_load_n( (int *)obj_shm, is_event ? __ATOMIC_SEQ_CST : __ATOMIC_ACQUIRE ) != val)
++        if (__atomic_load_n( (int *)obj_shm, __ATOMIC_SEQ_CST ) != val)
+         {
+-            if (is_event)
+-                __atomic_fetch_sub( &ev->single_waiters, 1, __ATOMIC_SEQ_CST );
++            msync_sub_single_waiter( &ev->waiters );
+             return STATUS_PENDING;
+         }
+ 
+@@ -336,14 +399,12 @@
+             ns_timeleft = update_timeout( *end ) * 100;
+             if (!ns_timeleft)
+             {
+-                if (is_event)
+-                    __atomic_fetch_sub( &ev->single_waiters, 1, __ATOMIC_SEQ_CST );
++                msync_sub_single_waiter( &ev->waiters );
+                 return STATUS_TIMEOUT;
+             }
+         }
+         ret = ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, obj_shm, val, ns_timeleft );
+-        if (is_event)
+-            __atomic_fetch_sub( &ev->single_waiters, 1, __ATOMIC_SEQ_CST );
++        msync_sub_single_waiter( &ev->waiters );
+     } while (ret == -EINTR || ret == -EFAULT);
+ 
+     if (ret == -ETIMEDOUT)
+@@ -404,9 +465,13 @@
+             {
+                 struct event *obj = (struct event *)objs_shm[i];
+ 
+-                int refs = __atomic_sub_fetch( &obj->multiple_waiters, 1, __ATOMIC_SEQ_CST);
+-                if (refs < 0)
+-                    __atomic_store_n( &obj->multiple_waiters, 0, __ATOMIC_SEQ_CST);
++                msync_sub_multi_waiter( &obj->waiters );
++            }
++            if (alert_obj)
++            {
++                struct event *obj = (struct event *)alert_obj_shm;
++
++                msync_sub_multi_waiter( &obj->waiters );
+             }
+             return STATUS_PENDING;
+         }
+@@ -675,12 +740,12 @@
+ {
+     __thread static mach_msg_header_t send_header;
+     struct event *event_obj = (struct event *)shm;
++    unsigned int waiters = __atomic_load_n( &event_obj->waiters, __ATOMIC_SEQ_CST );
+ 
+-    if (!msync_is_event_type( event_obj->msync_type ) ||
+-        __atomic_load_n( &event_obj->single_waiters, __ATOMIC_SEQ_CST ) > 0)
++    if (waiters & MSYNC_SINGLE_MASK)
+         __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, shm, 0 );
+ 
+-    if (!__atomic_load_n( &event_obj->multiple_waiters, __ATOMIC_SEQ_CST ))
++    if (!(waiters & MSYNC_MULTI_MASK))
+         return;
+ 
+     send_header.msgh_bits = msgh_bits_send;
+--- a/server/msync.c
++++ b/server/msync.c
+@@ -177,7 +177,12 @@
+ {
+     if (pool->count == 0)
+     {
+-        fprintf( stderr, "msync: warn: node memory pool exhausted\n" );
++        static int warned;
++        if (!warned)
++        {
++            warned = 1;
++            fprintf( stderr, "msync: warn: node memory pool exhausted (falling back to malloc)\n" );
++        }
+         return malloc( sizeof(struct tid_node) );
+     }
+     return pool->free_nodes[--pool->count];
+@@ -225,9 +230,12 @@
+ 
+ static inline void add_tid( unsigned int shm_idx, int tid )
+ {
+-    struct tid_node *new_node;
++    struct tid_node *node, *new_node;
+     struct tid_list *list = get_tid_list( shm_idx );
+ 
++    for (node = list->head; node; node = node->next)
++        if (node->tid == tid) return;
++
+     new_node = pool_alloc();
+     new_node->tid = tid;
+ 
+@@ -364,6 +372,12 @@
+     }
+ }
+ 
++/* Packed 32-bit waiter counters matching dlls/ntdll/unix/msync.c:
++ *   bits 31..16 : single_waiters
++ *   bits 15..0  : multiple_waiters */
++#define MSYNC_MULTI_MASK   0x0000ffffu
++#define MSYNC_SINGLE_MASK  0xffff0000u
++
+ /* shm layout for msync objects. */
+ struct msync_shm
+ {
+@@ -371,8 +385,9 @@
+     int high;
+     unsigned short msync_type;
+     unsigned short refcount;
+-    int multiple_waiters;
++    unsigned int waiters;
+ };
++C_ASSERT(sizeof(struct msync_shm) == 16);
+ 
+ static unsigned int last_allocated_idx = 1;
+ static unsigned int last_destroyed_idx = UINT32_MAX;
+@@ -390,7 +405,22 @@
+ 
+     refcount = __atomic_sub_fetch( &obj->refcount, 1, __ATOMIC_SEQ_CST );
+ 
+-    if (!refcount) last_destroyed_idx = shm_idx;
++    if (!refcount)
++    {
++        if (shm_idx < tid_map_size)
++        {
++            struct tid_list *list = tid_map + shm_idx;
++            struct tid_node *cur = list->head, *tmp;
++            list->head = NULL;
++            while (cur)
++            {
++                tmp = cur;
++                cur = cur->next;
++                pool_free( tmp );
++            }
++        }
++        last_destroyed_idx = shm_idx;
++    }
+ }
+ 
+ /*
+@@ -413,9 +443,11 @@
+ {
+     static mach_msg_header_t send_header;
+     struct msync_shm *obj = (struct msync_shm *)shm;
++    unsigned int waiters = __atomic_load_n( &obj->waiters, __ATOMIC_SEQ_CST );
+ 
+-    __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, (void *)shm, 0 );
+-    if (!__atomic_load_n( &obj->multiple_waiters, __ATOMIC_SEQ_CST ))
++    if (waiters & MSYNC_SINGLE_MASK)
++        __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, (void *)shm, 0 );
++    if (!(waiters & MSYNC_MULTI_MASK))
+         return MACH_MSG_SUCCESS;
+ 
+     send_header.msgh_bits = MACH_MSGH_BITS_REMOTE(MACH_MSG_TYPE_COPY_SEND);
+@@ -508,7 +540,7 @@
+             val = __atomic_load_n( &obj->low, __ATOMIC_SEQ_CST );
+             if ((is_mutex && (val == 0 || val == ~0 || val == tid)) || (!is_mutex && val != 0))
+             {
+-                if (i > 1) unregister_wait( &receive_message, tid, i );
++                if (i > 0) unregister_wait( &receive_message, tid, i );
+                 wake_tid( tid );
+                 break;
+             }
+@@ -746,7 +778,7 @@
+     shm->low = low;
+     shm->high = high;
+     shm->msync_type = type;
+-    shm->multiple_waiters = 0;
++    shm->waiters = 0;
+     __atomic_store_n( &shm->refcount, 1, __ATOMIC_SEQ_CST );
+ 
+     return shm_idx;
+@@ -773,8 +805,9 @@
+     int unused;
+     unsigned short msync_type;
+     unsigned short refcount;
+-    int multiple_waiters;
++    unsigned int waiters;
+ };
++C_ASSERT(sizeof(struct msync_event) == 16);
+ 
+ void msync_set_event( struct msync *msync )
+ {
+@@ -797,8 +830,9 @@
+     int count;  /* recursion count */
+     unsigned short msync_type;
+     unsigned short refcount;
+-    int multiple_waiters;
++    unsigned int waiters;
+ };
++C_ASSERT(sizeof(struct mutex) == 16);
+ 
+ void msync_abandon_mutexes( thread_id_t tid )
+ {
+@@ -818,8 +852,8 @@
+         {
+             if (debug_level)
+                 fprintf( stderr, "msync_abandon_mutexes() orphaned idx=%d\n", msync->shm_idx );
+-            mutex->tid = ~0;
+             mutex->count = 0;
++            __atomic_store_n( &mutex->tid, ~0, __ATOMIC_SEQ_CST );
+             signal_all ( msync->shm_idx, (int *)mutex );
+         }
+     }
+@@ -832,8 +866,8 @@
+         {
+             if (debug_level)
+                 fprintf( stderr, "msync_abandon_mutexes() idx=%d\n", msync->shm_idx );
+-            mutex->tid = ~0;
+             mutex->count = 0;
++            __atomic_store_n( &mutex->tid, ~0, __ATOMIC_SEQ_CST );
+             signal_all ( msync->shm_idx, (int *)mutex );
+         }
+     }

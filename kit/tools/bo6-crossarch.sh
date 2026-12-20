@@ -9,9 +9,9 @@ if [ -n "${kit:-}" ]; then
   [ -f "$kit/tools/crossarch-engine.sh" ] && . "$kit/tools/crossarch-engine.sh"
 fi
 
-bo6_ca_wine_version="${SIL_CA_WINE_VERSION:-wine-macfixes-11.23-build7-macos-arm64}"
+bo6_ca_wine_version="${SIL_CA_WINE_VERSION:-wine-macfixes-11.23-build8-macos-arm64}"
 bo6_ca_wine_url="${SIL_CA_WINE_URL:-https://github.com/callumgare/wine-mac-builds/releases/download/${bo6_ca_wine_version}/${bo6_ca_wine_version}.tar.xz}"
-bo6_ca_wine_sha256="${SIL_CA_WINE_SHA256:-8e927ee9cb8aa65085f4e354042c2a52ac076a5380bafd7977c8e4ba314721c0}"
+bo6_ca_wine_sha256="${SIL_CA_WINE_SHA256:-8c201d6b3f7967790c528579186efd4633e526f759dd956a9ab04cc3514352f9}"
 
 bo6_load_shared_tools() {
   if [ -n "${kit:-}" ]; then
