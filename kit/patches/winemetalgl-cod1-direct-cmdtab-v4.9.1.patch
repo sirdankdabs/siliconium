@@ -13,23 +13,24 @@ index d5ea39d..b102554 100755
  echo "Built: $OUT/{x86_64,i386}-windows/{winemetalgl,opengl32}.dll, $OUT/x86_64-unix/winemetalgl.so"
  
 diff --git a/src/wine/unix/unix_wgl.c b/src/wine/unix/unix_wgl.c
-index ec52b41..d8fbcf3 100644
+index 2b36e57..7870e6d 100644
 --- a/src/wine/unix/unix_wgl.c
 +++ b/src/wine/unix/unix_wgl.c
-@@ -682,6 +682,7 @@ NTSTATUS wmgl_unix_swap_buffers( void *args )
+@@ -694,6 +694,7 @@ NTSTATUS wmgl_unix_swap_buffers( void *args )
      struct wmgl_swap_buffers_params *params = args;
      struct window *window;
      void *surface;
 +    void *host;
+     double period;
  
      params->ret = FALSE;
-     pthread_mutex_lock( &wgl_lock );
-@@ -700,7 +701,22 @@ NTSTATUS wmgl_unix_swap_buffers( void *args )
+@@ -713,8 +714,23 @@ NTSTATUS wmgl_unix_swap_buffers( void *args )
      window_surface( &params->window );  /* follows the window */
      window_resize( &params->window );
      surface = window->surface;  /* until the window is destroyed (wmgl_unix_forget_window) */
 +    host = window->host;
 +    if (host) wmgl_window_retain( host );
+     period = wmgl_window_refresh_period( window->host );
      pthread_mutex_unlock( &wgl_lock );
 +    if (host)
 +    {
@@ -44,23 +45,23 @@ index ec52b41..d8fbcf3 100644
 +            return STATUS_SUCCESS;
 +        }
 +    }
+     /* The screen's refresh paces swap intervals above 1 and frame rate limits. */
+     if (wmgl.surface_set_refresh) wmgl.surface_set_refresh( surface, period );
      /* A frame the core could not present (no drawable) is dropped, as a
-      * compositor would; SwapBuffers itself succeeds. Presenting may wait for
-      * a drawable: not under the lock. */
 diff --git a/src/wine/unix/unix_window.m b/src/wine/unix/unix_window.m
-index c55dc68..800c52d 100644
+index f1a5d87..bafe577 100644
 --- a/src/wine/unix/unix_window.m
 +++ b/src/wine/unix/unix_window.m
-@@ -16,11 +16,130 @@
+@@ -16,12 +16,130 @@
  #import <Metal/Metal.h>
  #import <QuartzCore/QuartzCore.h>
  #include <dlfcn.h>
 +#include <errno.h>
+ #include <time.h>
  #include <objc/message.h>
  #include <objc/runtime.h>
 +#include <stdlib.h>
 +#include <string.h>
-+#include <time.h>
  
  #include "wmgl_window.h"
  
@@ -182,7 +183,7 @@ index c55dc68..800c52d 100644
  typedef struct macdrv_opaque_metal_device *macdrv_metal_device;
  typedef struct macdrv_opaque_metal_view *macdrv_metal_view;
  typedef struct macdrv_opaque_metal_layer *macdrv_metal_layer;
-@@ -52,15 +171,75 @@
+@@ -53,15 +171,75 @@
      void (*on_main_thread)( dispatch_block_t b );
  };
  
@@ -260,7 +261,7 @@ index c55dc68..800c52d 100644
  @end
  
  @interface WineMetalGLHost : NSObject
-@@ -72,18 +251,144 @@ @interface WineMetalGLHost : NSObject
+@@ -76,18 +254,144 @@ @interface WineMetalGLHost : NSObject
      struct wmgl_placement placement;
      int placed;                     /* in a Cocoa window that is open (atomic) */
      id closing;                     /* the observer of that window closing */
@@ -406,7 +407,7 @@ index c55dc68..800c52d 100644
  static struct macdrv_functions_t *winemac_functions(void)
  {
      static struct macdrv_functions_t *functions;
-@@ -171,7 +476,11 @@ static void make_holes( WineMetalGLHost *host, NSView *content, const struct wmg
+@@ -175,7 +479,11 @@ static void make_holes( WineMetalGLHost *host, NSView *content, const struct wmg
      [CATransaction begin];
      [CATransaction setDisableActions:YES];
      if (!count)
@@ -418,7 +419,7 @@ index c55dc68..800c52d 100644
      else
      {
          path = CGPathCreateMutable();
-@@ -187,48 +496,83 @@ static void make_holes( WineMetalGLHost *host, NSView *content, const struct wmg
+@@ -191,48 +499,83 @@ static void make_holes( WineMetalGLHost *host, NSView *content, const struct wmg
          mask.frame = bounds;
          mask.path = path;
          mask.fillRule = kCAFillRuleEvenOdd;
@@ -448,8 +449,8 @@ index c55dc68..800c52d 100644
 +    if (!window) return;
 +    attach_window_observers( host, window );
 +    NSView *content = window.contentView;
-+    NSView *metal_view = nil;
-+    if (content && host->layer)
++    NSView *metal_view = host->metal_view;
++    if (!metal_view && content && host->layer)
 +    {
 +        for (NSView *sub in content.subviews)
 +        {
@@ -520,7 +521,7 @@ index c55dc68..800c52d 100644
          host->clip.frame = shown;
          /* The clipping view is not flipped: its origin is at the bottom. */
          inside = NSMakeRect( area.origin.x - shown.origin.x, area.origin.y - shown.origin.y, area.size.width,
-@@ -237,7 +581,8 @@ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement p
+@@ -241,7 +584,8 @@ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement p
          host->view.frame = inside;
          make_holes( host, content, &placement );
          host->clip.hidden = !placement.visible || placement.clip_width <= 0 || placement.clip_height <= 0;
@@ -530,10 +531,10 @@ index c55dc68..800c52d 100644
          __atomic_store_n( &host->placed, 1, __ATOMIC_RELEASE );
          return;
      }
-@@ -265,8 +610,18 @@ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement p
-         if (host->winemac_view)
+@@ -270,8 +614,18 @@ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement p
          {
              host->layer = (__bridge CAMetalLayer *)(void *)functions->macdrv_view_get_metal_layer( host->winemac_view );
+             host->metal_view = (__bridge NSView *)(void *)host->winemac_view;  /* a WineMetalView */
 +            if (host->layer)
 +            {
 +                [CATransaction begin];
@@ -549,7 +550,7 @@ index c55dc68..800c52d 100644
              return (__bridge_retained void *)host;
          }
      }
-@@ -276,8 +631,12 @@ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement p
+@@ -281,8 +635,12 @@ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement p
       * thread has no run loop to commit one. The main thread places the view
       * later: this thread must not wait for it, which may be waiting on us. */
      [CATransaction begin];
@@ -564,7 +565,7 @@ index c55dc68..800c52d 100644
      [CATransaction commit];
      [CATransaction flush];
      *layer = (__bridge void *)host->layer;
-@@ -289,7 +648,17 @@ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement p
+@@ -294,7 +652,17 @@ static void place_on_main_thread( WineMetalGLHost *host, struct wmgl_placement p
  void wmgl_window_place( void *handle, const struct wmgl_placement *placement )
  {
      WineMetalGLHost *host = (__bridge WineMetalGLHost *)handle;
@@ -583,7 +584,16 @@ index c55dc68..800c52d 100644
      if (__atomic_load_n( &host->placed, __ATOMIC_ACQUIRE ) && !memcmp( &host->placement, placement, sizeof(*placement) ))
          return;
      host->placement = *placement;
-@@ -303,16 +672,69 @@ void wmgl_window_destroy( void *handle )
+@@ -309,7 +677,7 @@ void wmgl_window_place( void *handle, const struct wmgl_placement *placement )
+ static void read_refresh( WineMetalGLHost *host )
+ {
+     NSView *view = host->view ? host->view : host->metal_view;
+-    NSScreen *screen = host->gone ? nil : view.window.screen;
++    NSScreen *screen = __atomic_load_n( &host->gone, __ATOMIC_ACQUIRE ) ? nil : view.window.screen;
+     NSTimeInterval period;
+ 
+     if (!screen) return;  /* off screen (or gone): the last one stays */
+@@ -340,16 +708,69 @@ void wmgl_window_destroy( void *handle )
      struct macdrv_functions_t *functions = winemac_functions();
  
      if (!host) return;
@@ -656,11 +666,11 @@ index c55dc68..800c52d 100644
 +    return wmgl_window_should_skip_present( handle );
 +}
 diff --git a/src/wine/unix/wmgl_window.h b/src/wine/unix/wmgl_window.h
-index 105ea2a..0486d9c 100644
+index 684e4c5..ec5b1b7 100644
 --- a/src/wine/unix/wmgl_window.h
 +++ b/src/wine/unix/wmgl_window.h
-@@ -38,6 +38,13 @@ void *wmgl_window_create( const struct wmgl_placement *placement, void *device,
- void wmgl_window_place( void *host, const struct wmgl_placement *placement );
+@@ -43,6 +43,13 @@ void wmgl_window_place( void *host, const struct wmgl_placement *placement );
+ double wmgl_window_refresh_period( void *host );
  /* Takes the layer off the window, and frees the host. */
  void wmgl_window_destroy( void *host );
 +/* Retain/release the host across unlocked swap-buffer waits. */

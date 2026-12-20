@@ -5,16 +5,16 @@ set -euo pipefail
 kit=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-rev=d1d2606c2a2cad73031245961121698958c74d42
+rev=3fe8452e249204bbe490cfedf0008a47b5983192
 if [ -z "${WMGL_SOURCE:-}" ]; then
     WMGL_SOURCE="$work/upstream"
-    git clone --quiet --branch winemetalgl-4.6.0 --depth 1 https://github.com/metalsharp/WineMetalGL.git "$WMGL_SOURCE"
+    git clone --quiet --branch main --depth 50 https://github.com/metalsharp/WineMetalGL.git "$WMGL_SOURCE"
 fi
 mkdir "$work/src" "$work/pe"
 git -C "$WMGL_SOURCE" archive "$rev" | tar -xf - -C "$work/src"
 cd "$work/src"
-git apply "$kit/patches/winemetalgl-cod1-v4.6.0.patch"
-git apply "$kit/patches/winemetalgl-cod1-stick-v4.6.0.patch"
+git apply "$kit/patches/winemetalgl-cod1-v4.9.1.patch"
+git apply "$kit/patches/winemetalgl-cod1-stick-v4.9.1.patch"
 python3 tools/gen/wine_gen.py --registry third_party/khronos/gl.xml \
     --extensions tools/gen/extensions.txt --out "$work/pe"
 cc=i686-w64-mingw32-gcc

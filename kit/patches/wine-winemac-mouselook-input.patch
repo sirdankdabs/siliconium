@@ -9,6 +9,9 @@ input in mouse-look mode:
   handleMouseButton: and per-move updateCursor: during mouseLook.
 - Suppress the initial CGWarpMouseCursorPosition delta leak when entering
   mouseLook.
+- Read integer raw mouse deltas via CGEventGetIntegerValueField when the
+  non-HID NSEvent fallback handles relative motion (preserving sub-pixel
+  deltaX/Y fallback for trackpads or synthetic events).
 
 --- a/dlls/winemac.drv/cocoa_app.h
 +++ b/dlls/winemac.drv/cocoa_app.h
@@ -53,12 +56,23 @@ input in mouse-look mode:
                  }
              }
          }
-@@ -1881,11 +1890,29 @@
+@@ -1881,11 +1890,40 @@
              else
              {
                  double scale = retina_on ? 2 : 1;
 +                double dx = [anEvent deltaX];
 +                double dy = [anEvent deltaY];
++                CGEventRef cgEvent = [anEvent CGEvent];
++                if (cgEvent)
++                {
++                    int64_t ix = CGEventGetIntegerValueField(cgEvent, kCGMouseEventDeltaX);
++                    int64_t iy = CGEventGetIntegerValueField(cgEvent, kCGMouseEventDeltaY);
++                    if (ix || iy)
++                    {
++                        dx = (double)ix;
++                        dy = (double)iy;
++                    }
++                }
 +
 +                if (mouseLook && mouseLookPendingWarp)
 +                {
@@ -85,7 +99,7 @@ input in mouse-look mode:
  
                  event = macdrv_create_event(MOUSE_MOVED_RELATIVE, targetWindow);
                  event->mouse_moved.x = mouseMoveDeltaX * scale;
-@@ -1911,7 +1938,8 @@
+@@ -1911,7 +1949,8 @@
          else
              lastTargetWindow = nil;
  
@@ -95,7 +109,7 @@ input in mouse-look mode:
      }
  
      - (void) handleMouseButton:(NSEvent*)theEvent
-@@ -1921,7 +1949,7 @@
+@@ -1921,7 +1960,7 @@
          WineWindow* windowBroughtForward = nil;
          BOOL process = FALSE;
  
@@ -104,7 +118,7 @@ input in mouse-look mode:
              type == NSEventTypeLeftMouseDown &&
              ![theEvent wine_commandKeyDown])
          {
-@@ -1952,6 +1980,8 @@
+@@ -1952,6 +1991,8 @@
              window = nil;
          else if (mouseCaptureWindow)
              window = mouseCaptureWindow;
@@ -113,7 +127,7 @@ input in mouse-look mode:
  
          if ([window isKindOfClass:[WineWindow class]])
          {
-@@ -1965,7 +1995,7 @@
+@@ -1965,7 +2006,7 @@
  
              if (pressed)
              {
@@ -122,7 +136,7 @@ input in mouse-look mode:
                      process = TRUE;
                  else
                  {
-@@ -2019,9 +2049,11 @@
+@@ -2019,9 +2060,11 @@
                  event = macdrv_create_event(MOUSE_BUTTON, window);
                  event->mouse_button.button = [theEvent buttonNumber];
                  event->mouse_button.pressed = pressed;
@@ -137,7 +151,7 @@ input in mouse-look mode:
                  event->mouse_button.time_ms = [self ticksForEventTime:[theEvent timestamp]];
  
                  [window.queue postEvent:event];
-@@ -2234,19 +2266,19 @@
+@@ -2234,19 +2277,19 @@
                   type == NSEventTypeRightMouseDragged || type == NSEventTypeOtherMouseDragged)
          {
              [self handleMouseMove:anEvent];

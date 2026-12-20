@@ -1146,7 +1146,8 @@ install_own_engine_module winemac.so \
   3bd209cc5f59c7e797a743993097a42f0007e4830f8dfdc6f942fcddcef4dc87 \
   35ecf0321046b4113d0451cd33936a6b8f0a979a13c351c2156a4797483438a2 \
   2e976572e0a8ca15ac7a6df317d5a749c956c19d9cd44a9627f9c21e2028e4ed \
-  83509a4ac62cdaf219323e2349f0cd8ee4421c7018d0b98c0d1e00425bc94b30 ||
+  83509a4ac62cdaf219323e2349f0cd8ee4421c7018d0b98c0d1e00425bc94b30 \
+  22b7ca4e6bab572c54bac7172944d2cf4dd196482cea16333a9b78a4282da1d8 ||
   printf '%s\n' 'Warning: could not install the Mac window driver update (mouse, cursor, Cmd-Tab).' >&2
 # (exported here for the games started from this script, Ghosts included; the
 # prefix's copy for programs that a launcher starts is set further down)
@@ -1327,8 +1328,9 @@ if [ "$t" = steam ] && { [ "${s_id:-}" = cod1 ] || [ "${s_id:-}" = uo ]; } &&
    [ -f "$kit/payload/steam/cod1-wmgl/libwinemetalgl.dylib" ] &&
    [ -f "$kit/payload/steam/cod1-wmgl/winemetalgl.so" ] &&
    steam_winemetalgl; then
-  # CoD 1 / UO direct OpenGL -> Metal via WineMetalGL 4.6.0 (native GPU VBOs,
-  # zero-overhead GPU gamma LUT, 16:9 intro cinematic fix, Smart HiDPI).
+  # CoD 1 / UO direct OpenGL -> Metal via WineMetalGL 4.9.1 (native GPU VBOs,
+  # interval-0 latest-Ready mailbox swap, LC_UUID shader cache, GPU gamma LUT,
+  # 16:9 intro cinematic fix, Smart HiDPI).
   # COD1_WINEMETALGL=0 / UO_WINEMETALGL=0 falls back to GLDirect -> mtld3d.
   wmgl_active=1
 fi
@@ -2135,11 +2137,12 @@ case "$t:${s_kind:-}" in
 esac
 export WINE_MAC_MOUSELOOK="$ml_mode"
 set_env __CX_UNIX_WINE_MAC_MOUSELOOK "$ml_mode"
-# Promote DXMT/mtld3d Cmd+Tab occlusion, VBlank guard & background prewarm kill
-# switches through CrossOver's __CX_UNIX_* mechanism so launcher-spawned games
-# (Steam, Battle.net, Plutonium, IW4X, CB Launcher) honor explicit opt-outs
-# (e.g. SIL_DXMT_OCCLUSION_GUARD=0, SIL_MTLD3D_VBLANK_GUARD=0, SIL_MTLD3D_BG_PREWARM=0).
-for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM; do
+# Promote DXMT/mtld3d/WineMetalGL/winemac kill switches through CrossOver's
+# __CX_UNIX_* mechanism so launcher-spawned games (Steam, Battle.net,
+# Plutonium, IW4X, CB Launcher) honor explicit opt-outs (e.g.
+# SIL_DXMT_OCCLUSION_GUARD=0, SIL_WMGL_OCCLUSION_GUARD=0,
+# SIL_FOCUS_LATENCY_CRITICAL=0, SIL_MTLD3D_VBLANK_GUARD=0, SIL_MTLD3D_BG_PREWARM=0).
+for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_WMGL_OCCLUSION_GUARD SIL_FOCUS_LATENCY_CRITICAL SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM; do
   _occ_cx="__CX_UNIX_${_occ_v}"
   if [ -n "${!_occ_v:-}" ]; then
     export "$_occ_v=${!_occ_v}"
@@ -2713,7 +2716,7 @@ prepare_mtld3d_engine() {
   return 1
 }
 
-# Direct OpenGL -> Metal (patched WineMetalGL 4.6.0, macOS 15+) in its own
+# Direct OpenGL -> Metal (patched WineMetalGL 4.9.1, macOS 15+) in its own
 # persistent stamped APFS engine clone so the base engine and mtld3d-engine
 # stay cleanly isolated for instant fallback (COD1_WINEMETALGL=0).
 prepare_wmgl_engine() {
@@ -3362,7 +3365,7 @@ if [ "$t" = steam ]; then
       grep -q '^"AutoLoginUser"="[^"]' "$WINEPREFIX/user.reg" 2>/dev/null && use_steam=1
   fi
   printf '%s\n' "--- $(date) $s_name: ${s_argv[*]:-}" >> "$log"
-  [ "$wmgl_active" = 1 ] && printf '%s\n' "Siliconium: WineMetalGL 4.6.0 active (direct OpenGL -> Metal${wmgl_gamma_file:+, GPU gamma LUT})" >> "$log"
+  [ "$wmgl_active" = 1 ] && printf '%s\n' "Siliconium: WineMetalGL 4.9.1 active (direct OpenGL -> Metal${wmgl_gamma_file:+, GPU gamma LUT})" >> "$log"
   [ -n "${c1p_ver:-}" ] && printf '%s\n' "Siliconium: COD1Plus $c1p_ver active (APFS clone: $dir)" >> "$log"
   if [ "${m_mod:-}" = t7patch ]; then
     printf 'Siliconium: T7 Patch %s prepared for %s\n' "$(awk 'NR==1 {print $2}' "$m_store/t7patch/files/t7patch.files")" "$s_exe" >> "$log"

@@ -1,8 +1,8 @@
 diff --git a/src/core/api/fixed_attrib.mm b/src/core/api/fixed_attrib.mm
-index efb5d3a..ab1dc22 100644
+index 73c0078..0a67343 100644
 --- a/src/core/api/fixed_attrib.mm
 +++ b/src/core/api/fixed_attrib.mm
-@@ -248,6 +248,8 @@ void PopAttrib(Context& ctx) {
+@@ -254,6 +254,8 @@ void PopAttrib(Context& ctx) {
      restore(frame.mask, frame.state, ctx.state);
      trackColorMaterial(ctx);  // a restored material or colour: tracked parameters follow the current colour
      ++ctx.state.fixed.version;
@@ -244,18 +244,18 @@ index eb416d2..46aa83c 100644
      }
      return false;
 diff --git a/src/core/api/texture.mm b/src/core/api/texture.mm
-index f5cf5ca..a773e31 100644
+index f16d2f7..81f3973 100644
 --- a/src/core/api/texture.mm
 +++ b/src/core/api/texture.mm
-@@ -12,6 +12,7 @@
- #include <vector>
- 
+@@ -14,6 +14,7 @@
+ #include "core/bindless.h"
+ #include "core/api/bind.h"
  #include "core/context.h"
 +#include "core/surface.h"
  #include "core/draw.h"
  #include "core/format/bc_transcode.h"
  #include "core/format/bptc_decode.h"
-@@ -1758,6 +1759,8 @@ void TexSubImage1D(Context& ctx, GLenum target, GLint level, GLint xoffset, GLsi
+@@ -1893,6 +1894,8 @@ void TexSubImage1D(Context& ctx, GLenum target, GLint level, GLint xoffset, GLsi
  
  void TexSubImage2D(Context& ctx, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
                     GLsizei height, GLenum format, GLenum type, const void* pixels) {
@@ -265,7 +265,7 @@ index f5cf5ca..a773e31 100644
  }
  
 diff --git a/src/core/compat/fixed_function.mm b/src/core/compat/fixed_function.mm
-index 84e152f..17e50fb 100644
+index 4c8ee61..8943132 100644
 --- a/src/core/compat/fixed_function.mm
 +++ b/src/core/compat/fixed_function.mm
 @@ -88,10 +88,14 @@ bool packMatrices(const FixedState& f, Context::FixedFunctionBlockCache& cache)
@@ -352,20 +352,20 @@ index 84e152f..17e50fb 100644
 -    uint8_t clipPlanes = 0, fog = 0, fogMode = 0, fogFromCoord = 0, pointSize = 0, flat = 0, colorSum = 0;
 +    uint8_t clipPlanes = 0, fog = 0, fogMode = 0, fogFromCoord = 0, dynamicFog = 0, pointSize = 0, flat = 0, colorSum = 0;
      uint8_t wideLines = 0, stipple = 0;
-     UnitKey units[FixedState::kTextureUnits];
- 
-@@ -255,8 +288,8 @@ void packTail(const ContextState& st, const Mat4& mvInv, std::vector<uint8_t>& o
+     // GL_ARB_color_buffer_float: vertex and fragment colors are not clamped to [0, 1].
+     uint8_t unclampedVertex = 0, unclampedFragment = 0;
+@@ -257,8 +290,8 @@ void packTail(const ContextState& st, const Mat4& mvInv, std::vector<uint8_t>& o
          std::string out;
          auto put = [&](uint8_t v) { out.push_back(static_cast<char>(v)); };
          for (uint8_t v : {lighting, twoSide, localViewer, separateSpecular, normalize, rescale, colorMaterialMode,
 -                          colorMaterialFace, lights, positional, spot, clipPlanes, fog, fogMode, fogFromCoord, pointSize,
--                          flat, colorSum, wideLines, stipple})
+-                          flat, colorSum, wideLines, stipple, unclampedVertex, unclampedFragment})
 +                          colorMaterialFace, lights, positional, spot, clipPlanes, fog, fogMode, fogFromCoord,
-+                          dynamicFog, pointSize, flat, colorSum, wideLines, stipple})
++                          dynamicFog, pointSize, flat, colorSum, wideLines, stipple, unclampedVertex, unclampedFragment})
              put(v);
          for (const UnitKey& u : units) {
              for (uint8_t v : {u.target, u.format, u.shadow, u.mode, u.combineRGB, u.combineAlpha, u.scaleRGB, u.scaleAlpha,
-@@ -358,6 +391,10 @@ uint8_t materialCode(GLenum mode) {
+@@ -360,6 +393,10 @@ uint8_t materialCode(GLenum mode) {
  Texture* unitTexture(Context& ctx, int unit, uint8_t& target) {
      const FixedState& f = ctx.state.fixed;
      const uint8_t enables = f.textureEnables[static_cast<size_t>(unit)];
@@ -376,7 +376,7 @@ index 84e152f..17e50fb 100644
      struct Choice { uint8_t bit; int index; uint8_t code; };
      const Choice order[] = {{FixedState::kTexCube, kTexCubeMap, kTargetCube}, {FixedState::kTex3D, kTex3D, kTarget3D},
                              {FixedState::kTexRect, kTexRectangle, kTargetRect}, {FixedState::kTex2D, kTex2D, kTarget2D},
-@@ -392,26 +429,21 @@ Key buildKey(Context& ctx, GLenum mode) {
+@@ -394,26 +431,21 @@ Key buildKey(Context& ctx, GLenum mode) {
          k.lighting = 1;
          k.twoSide = f.lightModelTwoSide;
          k.localViewer = f.lightModelLocalViewer;
@@ -410,7 +410,7 @@ index 84e152f..17e50fb 100644
      }
      if (mode == GL_POINTS) k.pointSize = fixedFunctionWritesPointSize(ctx);
      k.flat = f.shadeModel == GL_FLAT;
-@@ -433,6 +465,12 @@ Key buildKey(Context& ctx, GLenum mode) {
+@@ -437,6 +469,12 @@ Key buildKey(Context& ctx, GLenum mode) {
                      uk.target != kTarget3D && uk.target != kTargetCube;
          const FixedState::TexEnv& e = f.texEnv[static_cast<size_t>(u)];
          uk.mode = envCode(e.mode);
@@ -423,7 +423,7 @@ index 84e152f..17e50fb 100644
          if (e.mode == GL_COMBINE) {
              uk.combineRGB = combineCode(e.combineRGB);
              uk.combineAlpha = combineCode(e.combineAlpha);
-@@ -491,39 +529,38 @@ bool needsNormal(const Key& k) {
+@@ -495,40 +533,39 @@ bool needsNormal(const Key& k) {
      s += "        vec4 matSpecular = " + prop("specular", 4) + ";\n";
      s += "        vec3 c = matEmission.rgb + matAmbient.rgb * gl_LightModel.ambient.rgb;\n";
      s += "        vec3 spec = vec3(0.0);\n";
@@ -453,11 +453,12 @@ index 84e152f..17e50fb 100644
 -             ".specular.rgb * matSpecular.rgb;\n";
 -        s += "        }\n";
 -    }
+     const auto lit = [&](const std::string& color) { return k.unclampedVertex ? color : "clamp(" + color + ", 0.0, 1.0)"; };
 -    if (k.separateSpecular) {
--        s += "        ff_" + std::string(back ? "back" : "front") + " = clamp(vec4(c, matDiffuse.a), 0.0, 1.0);\n";
--        s += "        ff_" + std::string(back ? "backSecondary" : "frontSecondary") + " = clamp(vec4(spec, 0.0), 0.0, 1.0);\n";
+-        s += "        ff_" + std::string(back ? "back" : "front") + " = " + lit("vec4(c, matDiffuse.a)") + ";\n";
+-        s += "        ff_" + std::string(back ? "backSecondary" : "frontSecondary") + " = " + lit("vec4(spec, 0.0)") + ";\n";
 -    } else {
--        s += "        ff_" + std::string(back ? "back" : "front") + " = clamp(vec4(c + spec, matDiffuse.a), 0.0, 1.0);\n";
+-        s += "        ff_" + std::string(back ? "back" : "front") + " = " + lit("vec4(c + spec, matDiffuse.a)") + ";\n";
 -        s += "        ff_" + std::string(back ? "backSecondary" : "frontSecondary") + " = vec4(0.0);\n";
 -    }
 +    s += "        uint wmgl_lm = wmgl_DynamicFlags.x & 255u;\n";
@@ -486,16 +487,16 @@ index 84e152f..17e50fb 100644
 +    s += "            }\n";
 +    s += "        }\n";
 +    s += "        if ((wmgl_DynamicFlags.x & 1024u) != 0u) {\n";
-+    s += "            ff_" + std::string(back ? "back" : "front") + " = clamp(vec4(c, matDiffuse.a), 0.0, 1.0);\n";
-+    s += "            ff_" + std::string(back ? "backSecondary" : "frontSecondary") + " = clamp(vec4(spec, 0.0), 0.0, 1.0);\n";
++    s += "            ff_" + std::string(back ? "back" : "front") + " = " + lit("vec4(c, matDiffuse.a)") + ";\n";
++    s += "            ff_" + std::string(back ? "backSecondary" : "frontSecondary") + " = " + lit("vec4(spec, 0.0)") + ";\n";
 +    s += "        } else {\n";
-+    s += "            ff_" + std::string(back ? "back" : "front") + " = clamp(vec4(c + spec, matDiffuse.a), 0.0, 1.0);\n";
++    s += "            ff_" + std::string(back ? "back" : "front") + " = " + lit("vec4(c + spec, matDiffuse.a)") + ";\n";
 +    s += "            ff_" + std::string(back ? "backSecondary" : "frontSecondary") + " = vec4(0.0);\n";
 +    s += "        }\n";
      s += "    }\n";
      (void)face;
      return s;
-@@ -536,7 +573,7 @@ bool needsNormal(const Key& k) {
+@@ -541,7 +578,7 @@ bool needsNormal(const Key& k) {
      if (k.twoSide && k.lighting) s += interp + " vec4 ff_back;\n" + interp + " vec4 ff_backSecondary;\n";
      for (int u = 0; u < FixedState::kTextureUnits; ++u)
          if ((k.units[u].target || k.units[u].coordOut) && !k.units[u].coordReplace) s += "out vec4 ff_tc" + str(u) + ";\n";
@@ -504,7 +505,7 @@ index 84e152f..17e50fb 100644
      s += "float ff_pow(float x, float y) { return y == 0.0 ? 1.0 : pow(x, y); }\n";
      if (k.wideLines) s += "in vec4 wmgl_LinePartner;\nin float wmgl_LineSide;\n";
      s += "void main() {\n";
-@@ -552,8 +589,8 @@ bool needsNormal(const Key& k) {
+@@ -557,8 +594,8 @@ bool needsNormal(const Key& k) {
      s += "    vec3 eyePos = eye.xyz / eye.w;\n";
      if (needsNormal(k)) {
          s += "    vec3 normal = gl_NormalMatrix * gl_Normal;\n";
@@ -515,7 +516,7 @@ index 84e152f..17e50fb 100644
      }
      if (k.lighting) {
          s += lightFace(k, false);
-@@ -592,7 +629,7 @@ bool needsNormal(const Key& k) {
+@@ -599,7 +636,7 @@ bool needsNormal(const Key& k) {
          }
          s += "        ff_tc" + str(u) + " = gl_TextureMatrix[" + str(u) + "] * tc;\n    }\n";
      }
@@ -524,7 +525,7 @@ index 84e152f..17e50fb 100644
      for (int i = 0; i < FixedState::kClipPlanes; ++i)
          if (k.clipPlanes & (1u << i)) s += "    gl_ClipDistance[" + str(i) + "] = dot(eye, gl_ClipPlane[" + str(i) + "]);\n";
      if (k.pointSize) {
-@@ -657,7 +694,7 @@ bool needsNormal(const Key& k) {
+@@ -664,7 +701,7 @@ bool needsNormal(const Key& k) {
          if (!k.units[u].coordReplace) s += "in vec4 ff_tc" + str(u) + ";\n";
          s += std::string("uniform ") + samplerType(k.units[u]) + " ff_tex" + str(u) + ";\n";
      }
@@ -533,10 +534,10 @@ index 84e152f..17e50fb 100644
      s += "void main() {\n";
      if (k.stipple) {
          s += "    uvec2 ff_p = uvec2(gl_FragCoord.xy) % 32u;\n";
-@@ -719,7 +756,16 @@ bool needsNormal(const Key& k) {
+@@ -731,7 +768,16 @@ bool needsNormal(const Key& k) {
          }
      }
-     if (k.colorSum) s += "    prev.rgb = min(prev.rgb + secondary.rgb, vec3(1.0));\n";
+     if (k.colorSum) s += "    prev.rgb = " + sum("prev.rgb + secondary.rgb", "vec3(1.0)") + ";\n";
 -    if (k.fog) {
 +    if (k.dynamicFog) {
 +        s += "    uint wmgl_fm = wmgl_DynamicFlags.y;\n";
@@ -551,7 +552,7 @@ index 84e152f..17e50fb 100644
          switch (k.fogMode) {
          case 0: s += "    float f = (gl_Fog.end - ff_fogCoord) * gl_Fog.scale;\n"; break;
          case 1: s += "    float f = exp(-gl_Fog.density * ff_fogCoord);\n"; break;
-@@ -748,7 +794,7 @@ bool needsNormal(const Key& k) {
+@@ -775,7 +821,7 @@ bool floatColorBuffers(const Context& ctx) {
          const bool first = cache.data.size() < kTailOffset;
          if (first) cache.data.assign(kTailOffset, 0);
          bool changed = packMatrices(st.fixed, cache) || first || !cache.generation;
@@ -560,7 +561,7 @@ index 84e152f..17e50fb 100644
          if (cache.data.size() != kTailOffset + cache.tail.size() ||
              std::memcmp(cache.data.data() + kTailOffset, cache.tail.data(), cache.tail.size())) {
              cache.data.resize(kTailOffset + cache.tail.size());
-@@ -757,19 +803,49 @@ bool needsNormal(const Key& k) {
+@@ -784,19 +830,49 @@ bool floatColorBuffers(const Context& ctx) {
          }
          cache.version = st.fixed.version;
          cache.matrixVersion = st.fixed.matrixVersion;
@@ -617,7 +618,7 @@ index 84e152f..17e50fb 100644
      }
      generation = cache.generation;
      return cache.data;
-@@ -835,8 +911,9 @@ void fixedFunctionStage(Context& ctx, GLenum mode, bool vertex, const FixedStage
+@@ -863,8 +939,9 @@ void fixedFunctionStage(Context& ctx, GLenum mode, bool vertex, const FixedStage
          if (source) *source = vertexSource(k);
      } else {
          k.flat = full.flat;
@@ -627,9 +628,9 @@ index 84e152f..17e50fb 100644
 +        k.fog = f.fog ? 1 : 0;
 +        k.fogMode = f.fog ? (f.fogMode == GL_LINEAR ? 0 : f.fogMode == GL_EXP ? 1 : 2) : 0;
          k.stipple = full.stipple;
+         k.unclampedFragment = full.unclampedFragment;
          k.colorSum = f.colorSum;  // a vertex program's colour sum follows COLOR_SUM alone
-         k.twoSide = k.lighting = needs.twoSide;  // fragmentSource selects back colours for twoSide && lighting
-@@ -880,22 +957,42 @@ bool fixedFunctionWritesPointSize(Context& ctx) {
+@@ -909,22 +986,42 @@ bool fixedFunctionWritesPointSize(Context& ctx) {
  
  Program* fixedFunctionProgram(Context& ctx, GLenum mode) {
      const Key key = buildKey(ctx, mode);
@@ -701,10 +702,10 @@ index 8ddf4d7..d890120 100644
      FixedState() {
          stipple.fill(~0u);
 diff --git a/src/core/context.h b/src/core/context.h
-index ad7a769..9cc8b37 100644
+index d922b02..1e433c0 100644
 --- a/src/core/context.h
 +++ b/src/core/context.h
-@@ -192,15 +192,27 @@ public:
+@@ -203,15 +203,27 @@ public:
      // (compat/fixed_function.h), immediate mode (compat/immediate.h) and
      // display list compilation (compat/display_list.h).
      struct FixedFunctionBlockCache {
@@ -733,12 +734,12 @@ index ad7a769..9cc8b37 100644
 +    } fixedFunctionProgramCache;
      // glPushAttrib / glPushClientAttrib (api/fixed_attrib.mm): the mask and
      // a copy of the state it covers.
-     struct AttribFrame {
+     struct ClientArrays {  // what a vertex array holds
 diff --git a/src/core/draw.mm b/src/core/draw.mm
-index 52cb1bd..cb8024e 100644
+index d53fc07..39124f7 100644
 --- a/src/core/draw.mm
 +++ b/src/core/draw.mm
-@@ -23,6 +23,7 @@
+@@ -27,6 +27,7 @@
  #include "core/metal/pixel_format.h"
  #include "core/program.h"
  #include "core/query.h"
@@ -746,7 +747,7 @@ index 52cb1bd..cb8024e 100644
  #include "core/texture_storage.h"
  #include "core/util/log.h"
  #include "gl_api.gen.h"
-@@ -5137,7 +5138,102 @@ uint64_t mdiPatchVertices(const uint32_t* c, uint64_t elementCount, uint32_t pat
+@@ -5680,7 +5681,102 @@ uint64_t mdiPatchVertices(const uint32_t* c, uint64_t elementCount, uint32_t pat
      return true;
  }
  
@@ -849,7 +850,7 @@ index 52cb1bd..cb8024e 100644
      ImageShadowScope shadows(*this);
      beginDraw(mode);
      if (first < 0 || count < 0 || instances < 0) {
-@@ -5238,6 +5334,7 @@ void scanIndexRange(const uint8_t* p, GLsizei count, uint32_t& lo, uint32_t& hi)
+@@ -5781,6 +5877,7 @@ void scanIndexRange(const uint8_t* p, GLsizei count, uint32_t& lo, uint32_t& hi)
          }
          source = static_cast<const uint8_t*>(indices);
      }
@@ -858,7 +859,7 @@ index 52cb1bd..cb8024e 100644
      const uint32_t restartIndex = st.primitiveRestartFixedIndex
                                        ? (type == GL_UNSIGNED_BYTE ? 0xffu : type == GL_UNSIGNED_SHORT ? 0xffffu : 0xffffffffu)
 diff --git a/src/core/metal/utility_shaders.h b/src/core/metal/utility_shaders.h
-index 10a6c41..49bb71c 100644
+index 97ac085..5ba1b84 100644
 --- a/src/core/metal/utility_shaders.h
 +++ b/src/core/metal/utility_shaders.h
 @@ -32,6 +32,17 @@ fragment float4 wmgl_copy_fs(FullscreenOut in [[stage_in]], texture2d<float> sou
@@ -880,10 +881,10 @@ index 10a6c41..49bb71c 100644
  struct ClearOut {
      float4 position [[position]];
 diff --git a/src/core/shader/glsl_upgrade.cpp b/src/core/shader/glsl_upgrade.cpp
-index 4d36570..79492b8 100644
+index 1402b1a..4b40c06 100644
 --- a/src/core/shader/glsl_upgrade.cpp
 +++ b/src/core/shader/glsl_upgrade.cpp
-@@ -553,6 +553,7 @@ UpgradeResult upgradeLegacyGlsl(Stage stage, const std::string& source, const Up
+@@ -562,6 +562,7 @@ UpgradeResult upgradeLegacyGlsl(Stage stage, const std::string& source, const Up
                  out += "wmgl_ftransform";
                  continue;
              }
@@ -891,7 +892,7 @@ index 4d36570..79492b8 100644
              out += word;
              continue;
          }
-@@ -651,6 +652,7 @@ UpgradeResult upgradeLegacyGlsl(Stage stage, const std::string& source, const Up
+@@ -660,6 +661,7 @@ UpgradeResult upgradeLegacyGlsl(Stage stage, const std::string& source, const Up
              "  vec4 wmgl_AlphaTest;\n"
              "  vec4 wmgl_LineParams;\n"
              "  uvec4 wmgl_Stipple[8];\n"
@@ -900,18 +901,10 @@ index 4d36570..79492b8 100644
          // Only the object with main calls it (from the generated main), and
          // a stage may have several objects.
 diff --git a/src/core/surface.h b/src/core/surface.h
-index fd06b92..61029d6 100644
+index 4b1c7d8..6b36d6d 100644
 --- a/src/core/surface.h
 +++ b/src/core/surface.h
-@@ -15,6 +15,7 @@
- #import <Metal/Metal.h>
- #import <QuartzCore/CAMetalLayer.h>
- 
-+#include <atomic>
- #include <condition_variable>
- #include <memory>
- #include <mutex>
-@@ -27,6 +28,10 @@
+@@ -30,6 +30,10 @@
  
  namespace wmgl {
  
@@ -922,7 +915,7 @@ index fd06b92..61029d6 100644
  class CommandStream;
  struct RenderTargetDesc;
  
-@@ -114,6 +119,12 @@ private:
+@@ -135,6 +139,12 @@ private:
      std::mutex pipelineMutex_;
      id<MTLRenderPipelineState> presentPipeline_ = nil;
      id<MTLSamplerState> presentSampler_ = nil;
@@ -936,7 +929,7 @@ index fd06b92..61029d6 100644
      // times its output size (metalFxFactor; 1: off), through `upscaled_`.
      float upscale_ = 1.0f;
 diff --git a/src/core/surface.mm b/src/core/surface.mm
-index 83e48a0..b39fb0a 100644
+index b30718f..c460c4f 100644
 --- a/src/core/surface.mm
 +++ b/src/core/surface.mm
 @@ -8,13 +8,18 @@
@@ -955,10 +948,10 @@ index 83e48a0..b39fb0a 100644
  #include <cstdio>
  #include <cstdlib>
 +#include <cstring>
+ #include <mutex>
  #include <string>
  
- #include "core/metal/command_stream.h"
-@@ -26,8 +31,46 @@
+@@ -27,8 +32,46 @@
  
  namespace wmgl {
  
@@ -1005,7 +998,7 @@ index 83e48a0..b39fb0a 100644
  bool metalFxSupported() {
  #if WMGL_METALFX
      return [MTLFXSpatialScalerDescriptor supportsDevice:Device::get().mtl()];
-@@ -473,6 +516,26 @@ void dumpFrame(CommandStream& stream, id<MTLTexture> color, int width, int heigh
+@@ -613,6 +656,26 @@ void dumpFrame(CommandStream& stream, id<MTLTexture> color, int width, int heigh
      // drawable (the same pixels when the sizes match).
      s.minFilter = s.magFilter = MTLSamplerMinMagFilterLinear;
      presentSampler_ = [Device::get().mtl() newSamplerStateWithDescriptor:s];
@@ -1032,7 +1025,7 @@ index 83e48a0..b39fb0a 100644
  }
  
  void Surface::encodePresent(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, id<MTLTexture> target) {
-@@ -482,18 +545,26 @@ void dumpFrame(CommandStream& stream, id<MTLTexture> color, int width, int heigh
+@@ -622,18 +685,26 @@ void dumpFrame(CommandStream& stream, id<MTLTexture> color, int width, int heigh
          source = [source newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
      // Shown at another size (setOutputSize): in the largest rectangle of the
      // back buffer's shape, centred, black around it (a 4:3 mode on a 16:9
@@ -1063,7 +1056,7 @@ index 83e48a0..b39fb0a 100644
      MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
      pass.colorAttachments[0].texture = target;
      const bool bars = width != drawableWidth || height != drawableHeight;
-@@ -505,18 +576,54 @@ void dumpFrame(CommandStream& stream, id<MTLTexture> color, int width, int heigh
+@@ -645,18 +716,54 @@ void dumpFrame(CommandStream& stream, id<MTLTexture> color, int width, int heigh
          [encoder setViewport:(MTLViewport){static_cast<double>((drawableWidth - width) / 2),
                                             static_cast<double>((drawableHeight - height) / 2), static_cast<double>(width),
                                             static_cast<double>(height), 0.0, 1.0}];
@@ -1117,8 +1110,8 @@ index 83e48a0..b39fb0a 100644
  bool Surface::swap(CommandStream& stream) {
 +    g_silFrameNo.fetch_add(1, std::memory_order_relaxed);
      stats::Timer presentTimer(&stats::Frame::presentNanos);
-     resolveForRead(stream);
-     dumpFrame(stream, resolvedColor(), width_, height_);
+     static const bool dumping = std::getenv("WINEMETALGL_DUMP_FRAMES") != nullptr;
+     id<MTLTexture> direct = (!dumping && layer_) ? consumePendingBlit(stream) : nil;
 diff --git a/src/wine/pe/upscalegl.c b/src/wine/pe/upscalegl.c
 index 792e02c..3fd6e05 100644
 --- a/src/wine/pe/upscalegl.c

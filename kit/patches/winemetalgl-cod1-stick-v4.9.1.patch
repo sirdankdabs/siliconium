@@ -1,3 +1,5 @@
+diff --git a/src/wine/pe/upscalegl.c b/src/wine/pe/upscalegl.c
+index 3fd6e05..b9dfc07 100644
 --- a/src/wine/pe/upscalegl.c
 +++ b/src/wine/pe/upscalegl.c
 @@ -41,6 +41,7 @@
@@ -8,11 +10,10 @@
  
  #ifndef ARRAY_SIZE
  #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-@@ -948,11 +949,59 @@
- }
+@@ -949,10 +950,58 @@ static int WINAPI hook_MapWindowPoints( HWND from, HWND to, POINT *points, UINT
  
  /* --------------------------------------------------------- cursor hooks */
-+
+ 
 +/* Limit the stick to reads made by CoDMP / CoDUOMP itself. Overlay and mod DLLs
 + * also query the cursor and must not consume another frame of motion. */
 +static char stick_name[96];
@@ -34,7 +35,7 @@
 +    stick_base = (uintptr_t)exe.lpBaseOfDll;
 +    stick_size = exe.SizeOfImage;
 +}
- 
++
 +static void read_cod1_stick( POINT *point )
 +{
 +    static Cod1MPStick *stick;
@@ -68,7 +69,7 @@
      return TRUE;
  }
  
-@@ -1466,6 +1514,7 @@
+@@ -1466,6 +1515,7 @@ void upscalegl_init( HMODULE module, const char *setting )
          WMGL_WARN( "UpscaleGL: winemetalgl.dll cannot be kept loaded (error %lu); off\n", GetLastError() );
          return;
      }

@@ -1,9 +1,11 @@
 --- a/dlls/winemac.drv/cocoa_app.m
 +++ b/dlls/winemac.drv/cocoa_app.m
-@@ -119,22 +119,67 @@
+@@ -117,24 +117,115 @@
+         [image release];
+     });
      return cursor;
- }
- 
++}
++
 +/* Siliconium (SIL_BORDERLESS_DIRECT, default 1; set 0 to disable):
 + * Promote borderless screen-sized game windows to WindowServer
 + * Direct-to-Display without display capture. */
@@ -19,6 +21,52 @@
 +    return enabled;
 +}
 +
++/* Siliconium (SIL_FOCUS_LATENCY_CRITICAL, default 1; set 0 for permanent):
++ * Scope NSActivityLatencyCritical to foreground focus so Cmd+Tab'd or
++ * background Wine processes drop latency-critical power elevation while
++ * retaining Wine's permanent NSActivityUserInitiatedAllowingIdleSystemSleep
++ * anti-App-Nap token. */
++static BOOL sil_focus_latency_critical_enabled(void)
++{
++    static dispatch_once_t once;
++    static BOOL enabled;
++
++    dispatch_once(&once, ^{
++        const char *value = getenv("SIL_FOCUS_LATENCY_CRITICAL");
++        enabled = !value || strcmp(value, "0") != 0;
++    });
++    return enabled;
++}
++
++static pthread_mutex_t sil_latency_activity_lock = PTHREAD_MUTEX_INITIALIZER;
++static id sil_latency_critical_activity;
++
++static void sil_set_latency_critical(BOOL active)
++{
++    id toEnd = nil;
++
++    pthread_mutex_lock(&sil_latency_activity_lock);
++    if (active && !enable_app_nap)
++    {
++        if (!sil_latency_critical_activity)
++            sil_latency_critical_activity = [[[NSProcessInfo processInfo]
++                beginActivityWithOptions:NSActivityLatencyCritical
++                                  reason:@"Active Windows game"] retain];
++    }
++    else if (!active && sil_latency_critical_activity)
++    {
++        toEnd = sil_latency_critical_activity;
++        sil_latency_critical_activity = nil;
++    }
++    pthread_mutex_unlock(&sil_latency_activity_lock);
++
++    if (toEnd)
++    {
++        [[NSProcessInfo processInfo] endActivity:toEnd];
++        [toEnd release];
++    }
+ }
+ 
  /* The game paints the whole display, so keep the Dock and the menu bar out of
   * the way: with a window that covers the screen but is not captured (BO2's
 - * menus), taking the pointer to the top or bottom edge made macOS reveal them
@@ -75,17 +123,30 @@
  }
  
  /* Siliconium (SIL_HIDE_ON_DEACTIVATE=1): a fullscreen game hides itself when
-@@ -576,7 +621,8 @@
+@@ -442,6 +533,7 @@
+ 
+     - (void) dealloc
+     {
++        sil_set_latency_critical(FALSE);
+         if (hidMouseLockInit)
+         {
+             CFRunLoopRef rl = NULL;
+@@ -576,8 +668,13 @@
  
              if (!enable_app_nap)
              {
 -                [[[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
-+                [[[NSProcessInfo processInfo] beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep |
-+                                                                        NSActivityLatencyCritical)
++                NSActivityOptions opts = NSActivityUserInitiatedAllowingIdleSystemSleep;
++                if (!sil_focus_latency_critical_enabled())
++                    opts |= NSActivityLatencyCritical;
++                [[[NSProcessInfo processInfo] beginActivityWithOptions:opts
                                                                  reason:@"Running Windows program"] retain]; // intentional leak
++                if (sil_focus_latency_critical_enabled() && ([NSApp isActive] || activateIfTransformed))
++                    sil_set_latency_critical(TRUE);
              }
  
-@@ -1089,6 +1135,8 @@
+             mainMenu = [[[NSMenu alloc] init] autorelease];
+@@ -1089,6 +1186,8 @@
                      displaysCapturedForFullscreen = FALSE;
              }
          }
@@ -94,6 +155,25 @@
      }
  
      - (void) activeSpaceDidChange
+@@ -3091,6 +3190,8 @@
+ 
+         update_game_presentation();
+         macdrv_reapply_gamma();
++        if (sil_focus_latency_critical_enabled())
++            sil_set_latency_critical(TRUE);
+         sil_active_since = CFAbsoluteTimeGetCurrent();
+         sil_left_by_player = FALSE;
+         sil_desktop_mode_while_away(FALSE);
+@@ -3136,6 +3237,9 @@
+         if (use_transparent_cursor()) [self updateCursor:FALSE];
+         [self releaseMouseCapture];
+ 
++        if (!temporarilyIgnoreResignEventsForDialog && sil_focus_latency_critical_enabled())
++            sil_set_latency_critical(FALSE);
++
+         if (hide_on_deactivate() && !temporarilyIgnoreResignEventsForDialog && !overlay)
+         {
+             if (front && ![front isEqual:[NSRunningApplication currentApplication]])
 --- a/dlls/winemac.drv/cocoa_window.h
 +++ b/dlls/winemac.drv/cocoa_window.h
 @@ -34,6 +34,7 @@
