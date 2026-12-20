@@ -1146,5 +1146,32 @@ test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62)" = "io.siliconium.iw8mod.crossarch.mtl
 test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
   "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.mlc0.uat0.rsc0.os26C62"
 
-echo "PASS  Wave A2 BO7 IR defaults (mlc0/uat0/rsc0), =1 opt-outs, and universal DX12 cache-tag isolation (BO7/CW/BO6/MW19/IW8-Mod)"
+# MW4 CrossArch: Wave A2 defaults ON (.mlc0.uat0.rsc0) and individually overridable to 1 / off / MW4_METAL4_OPT=0
+sed -n '/^  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal$/,/^  export DIRHELPER_USER_DIR_SUFFIX=/p' "$kit/mw4.sh" > "$tmp/mw4-a2-env.sh"
+test -s "$tmp/mw4-a2-env.sh"
+mkdir -p "$a2_kit/payload/mw4"
+: > "$a2_kit/payload/mw4/libmw4-runtime-arm64.dylib"
+run_mw4_a2() {
+  env -i PATH="$a2_bin:/usr/bin:/bin" "$@" /bin/bash -eu -c '
+    . "'"$kit/tools/dx12-common.sh"'"
+    chip_gen=1 mem_gb=16 gpu_tier=1 ca_mtl4=1 ca_mfx=1 ca_dlss_fg=auto gptk4_ver=D3DMetal-4.0b4
+    mw4_ca_engine=/tmp/eng kit="'"$a2_kit"'"
+    f() {
+      . "'"$tmp/mw4-a2-env.sh"'"
+      printf "%s/%s/%s/%s\n" "${D3DM_MIN_LOD_CLAMP-<unset>}" "${SIL_IR_UNALIGNED_TYPED-<unset>}" \
+        "${SIL_IR_REDUCE_SINCOS-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
+    }
+    f
+  '
+}
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62)" = \
+  "0/0/0/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=1 SIL_IR_UNALIGNED_TYPED=1 SIL_IR_REDUCE_SINCOS=1)" = \
+  "1/1/1/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc1.uat1.rsc1.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=off SIL_IR_UNALIGNED_TYPED=off SIL_IR_REDUCE_SINCOS=off)" = \
+  "<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_METAL4_OPT=0)" = \
+  "0/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.g40b4.os26C62"
+
+echo "PASS  Wave A2 BO7+MW4 IR defaults (mlc0/uat0/rsc0), =1/=off opt-outs, and universal DX12 cache-tag isolation (BO7/MW4/CW/BO6/MW19/IW8-Mod)"
 echo "ALL DX12 METAL 4 OPT INTERPOSER CHECKS PASSED"

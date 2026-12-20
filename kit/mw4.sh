@@ -2765,11 +2765,37 @@ REG
     0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$MW4_D3DM_RGB32_TYPED_BUFFERS" ;;
     *)   export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$rgb32_def" ;;
   esac
+  # Wave A2 verified Apple7-9 IR spill reductions (+1.34% FPS, +7.7% 1% low,
+  # +54% 0.1% low, -444 MiB App RAM, 0 faults, visually clean on MW4 MAYHEM):
+  # default D3DM_MIN_LOD_CLAMP=0, SIL_IR_UNALIGNED_TYPED=0, SIL_IR_REDUCE_SINCOS=0
+  # (each individually overridable to 1 or off/default via env for A/B testing).
+  local mw4_mlc="${MW4_D3DM_MIN_LOD_CLAMP:-${D3DM_MIN_LOD_CLAMP:-0}}"
+  case "$mw4_mlc" in
+    0|1) export D3DM_MIN_LOD_CLAMP="$mw4_mlc" ;;
+    off|OFF|default|DEFAULT) unset D3DM_MIN_LOD_CLAMP ;;
+    *)   export D3DM_MIN_LOD_CLAMP="0" ;;
+  esac
   local runtime_dylib="${kit:+${kit}/payload/mw4/libmw4-runtime-arm64.dylib}"
   local eff_mw4_rt=0 eff_stage_bc=0 eff_sbm_tag="" eff_snm_tag="" eff_rm=""
   if [ "${MW4_RUNTIME_GUARD:-1}" != 0 ] && [ "${MW4_RUNTIME_ARM64:-1}" != 0 ] &&
      { [ -z "${kit:-}" ] || [ -f "$runtime_dylib" ]; }; then
     eff_mw4_rt=1
+    if [ "${MW4_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
+      local mw4_uat="${MW4_IR_UNALIGNED_TYPED:-${SIL_IR_UNALIGNED_TYPED:-0}}"
+      case "$mw4_uat" in
+        0|1) export SIL_IR_UNALIGNED_TYPED="$mw4_uat" ;;
+        off|OFF|default|DEFAULT) unset SIL_IR_UNALIGNED_TYPED ;;
+        *)   export SIL_IR_UNALIGNED_TYPED="0" ;;
+      esac
+      local mw4_rsc="${MW4_IR_REDUCE_SINCOS:-${SIL_IR_REDUCE_SINCOS:-0}}"
+      case "$mw4_rsc" in
+        0|1) export SIL_IR_REDUCE_SINCOS="$mw4_rsc" ;;
+        off|OFF|default|DEFAULT) unset SIL_IR_REDUCE_SINCOS ;;
+        *)   export SIL_IR_REDUCE_SINCOS="0" ;;
+      esac
+    else
+      unset SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS
+    fi
     if [ "$D3DM_BOUNDS_CHECK" = 1 ] && [ "${MW4_STAGE_BC:-1}" != 0 ]; then
       eff_stage_bc=1
       export SIL_BC_STAGE_MASK="${MW4_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
@@ -2804,7 +2830,7 @@ REG
       unset SIL_MTLFX_REACTIVE_MODE
     fi
   else
-    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE
+    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS
   fi
   if [ "${MW4_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$MW4_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
   if [ "${MW4_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$MW4_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
@@ -2965,7 +2991,7 @@ REG
   local attempt=1 rc=0 launch_epoch=0 session_log=""
   while :; do
     session_log="$mw4_logs/$(date +%Y%m%dT%H%M%S)-crossarch-$$-a${attempt}.log"
-    printf '%s\n' "--- $(date) Call of Duty: Modern Warfare 4 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} attempt=${attempt}] dir=$mw4_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(s${gpu_score}/T${gpu_tier})/${pcores}p driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} pi=${D3DM_POSITION_INVARIANCE} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-0} fastir=${MW4_D3DM_FAST_IR:-0} ov=${D3DM_EXE_OVERRIDE} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} dlss_fg=${ca_dlss_fg} refl=${MW4_REFLECTION_STAGES:-keep} lg=${MW4_LIGHTING_GUARD:-1} aim=${MW4_AIM_INPUT:-auto} reflex=${eff_reflex} mic=${eff_mic} rt=${eff_mw4_rt:-0} ds=${eff_ds:-0} rm=${eff_rm:-off} sc=${use_sc:-0} drawables=${WINE_METAL_MAX_DRAWABLES} psolib=${mw4_psolib_count} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]}" >> "$mw4_log"
+    printf '%s\n' "--- $(date) Call of Duty: Modern Warfare 4 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} attempt=${attempt}] dir=$mw4_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(s${gpu_score}/T${gpu_tier})/${pcores}p driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} pi=${D3DM_POSITION_INVARIANCE} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-0} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} fastir=${MW4_D3DM_FAST_IR:-0} ov=${D3DM_EXE_OVERRIDE} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} dlss_fg=${ca_dlss_fg} refl=${MW4_REFLECTION_STAGES:-keep} lg=${MW4_LIGHTING_GUARD:-1} aim=${MW4_AIM_INPUT:-auto} reflex=${eff_reflex} mic=${eff_mic} rt=${eff_mw4_rt:-0} ds=${eff_ds:-0} rm=${eff_rm:-off} sc=${use_sc:-0} drawables=${WINE_METAL_MAX_DRAWABLES} psolib=${mw4_psolib_count} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]}" >> "$mw4_log"
     printf 'session log: %s\n' "$session_log" >> "$mw4_log"
 
     if [ "$attempt" = 1 ]; then

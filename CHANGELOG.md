@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### DX12 latency, shader spills, and CrossArch Wine 12 runtime
+
+- **Siliconium Metal Reflex (all DX12 titles):** Added clean-room JIT GPU-backpressure pacing (`depth=0` with true Metal 3/4 GPU completion cadence EWMA and bubble-safe slack loop), focus-scoped Mach Tier-0 Low Latency Boost, live `NvAPI_D3D_GetLatency` telemetry, 500 FPS splash-screen clamping (`< 2500 us`), and 500 ms Frame Generation yield. On an M1 Pro (16 GB, macOS 27.3), in-game latency dropped from 56 ms to 39 ms (-17 ms / -30.4%) in Black Ops 7 at -0.11% FPS, from 127 ms to 79 ms (-48 ms / -37.8%) in Modern Warfare 4 Campaign with +7.7% 1% lows and +54% 0.1% lows, and by -0.72 ms at -0.04% FPS in Black Ops: Cold War.
+- **Black Ops 7 and Modern Warfare 4 IR shader-spill defaults:** Enabled verified Apple Silicon IR spill-reduction defaults (`D3DM_MIN_LOD_CLAMP=0`, `SIL_IR_UNALIGNED_TYPED=0`, `SIL_IR_REDUCE_SINCOS=0`, individually env-overridable) with universal DX12 shader cache-tag isolation across BO7, MW4, Cold War, BO6, MW2019, and IW8-Mod. On M1 Pro Astra Malorum, BO7 gained +4.8% FPS with Frame Generation off and +8.2% with Frame Generation on (53.49 to 57.88 FPS), cut >= 1 KB GPU register spills by 25.3% and total spill traffic by 20.6%, and reduced cold map load time from 85 s to 62 s (-27%). On MW4 Campaign, the same defaults added +1.34% FPS and cut app memory by 444 MiB with clean visuals and zero GPU faults. Cold War keeps its default IR settings.
+- **CrossArch Wine 12 Overlay v3 (`build8`):** Rebuilt `crossarch-overlay.tar.xz` on `wine-macfixes-11.23-build8-macos-arm64` with 8 clean-room LGPL-2.1 patches: packed 16+16-bit `msync` wake-skip (cutting BO7 `cerror_nocancel` CPU overhead from 23.72% to 0.92%, -96.1%), dedicated serial `USER_INTERACTIVE` `GCMouse` queue with coalescing, unlocked `crossarch-protect-lock` fast paths, SDL2 `winebus` report coalescing, negative relative `NtSetTimer` clamping, `wineserver` `add_tid` deduplication, CoreAudio native-rate period sizing, and 1-RTT synchronous `sock_send`. Updated Cold War, BO6, MW2019, and IW8-Mod `ntdll.dll` ABI allowlists so full Tier-B hooks stay active on `build8`.
+
+### Classic stack and frame-rate controls
+
+- **ProMotion / VRR frame-rate cap preset:** Added a `40` FPS option alongside `60`, `80`, `120`, `160`, and `240` FPS in game settings.
+- **WineMetalGL 4.9.1-sil1 (CoD 1 / United Offensive / COD1Plus):** Rebased Siliconium's 3-patch stack onto WineMetalGL 4.9.1 for interval-0 mailbox swaps, `LC_UUID` shader cache keying, resize edge-fill, and `NSScreen` refresh pacing while preserving direct display output, 1.0x HiDPI scaling, Cmd+Tab guards, GPU gamma, and right-stick look.
+- **Rosetta `winemac.so` polish:** Added an integer `CGEventGetIntegerValueField` raw-delta fallback when `IOHIDManager` is inactive, focus-scoped `NSActivityLatencyCritical` (`SIL_FOCUS_LATENCY_CRITICAL=0` opt-out), `__CX_UNIX_*` opt-out promotion, and updated `winemac.so` SHA-256 allowlists in both `kit/launch.sh` and `kit/bo3-modtools.sh`.
+
 ## 1.6.2
 
 ### DX12 performance, Metal 4, and memory
