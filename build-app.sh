@@ -182,6 +182,22 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.
   "$root/kit/tools/dx12-metal4-opt-arm64.c" "$root/kit/tools/dx12-metal4-opt-arm64.S"
 codesign -fs "$sign_id" "$build/$dx12_metal4_opt_arm64"
 
+echo "==> Compiling classic Rosetta thread QoS & exceptionserver interposer"
+classic_qos_x86_64=libsil-classic-qos-x86_64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$classic_qos_x86_64" \
+  -o "$build/${classic_qos_x86_64}.x86_64" "$root/kit/tools/classic-qos-x86_64.c"
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$classic_qos_x86_64" \
+  -o "$build/${classic_qos_x86_64}.arm64" "$root/kit/tools/classic-qos-x86_64.c"
+lipo -create -output "$build/$classic_qos_x86_64" \
+  "$build/${classic_qos_x86_64}.x86_64" "$build/${classic_qos_x86_64}.arm64"
+rm -f "$build/${classic_qos_x86_64}.x86_64" "$build/${classic_qos_x86_64}.arm64"
+strip -x "$build/$classic_qos_x86_64"
+codesign -fs "$sign_id" "$build/$classic_qos_x86_64"
+
 # Check before copying the kit. Wine's compressed overlay must pass the same
 # deployment, shader and privacy gates as the unpacked files in the app.
 echo "==> Checking for Apple GPTK components and inspecting the Wine overlay"
@@ -252,13 +268,14 @@ chmod 755 "$app/Contents/Resources/ShortcutLauncher"
 cp "$root/CHANGELOG.md" "$app/Contents/Resources/CHANGELOG.md"   # "What's new" after an update
 ditto "$root/kit" "$app/Contents/Resources/kit"
 # Build into scratch space. Packaging must not rewrite the checked-in payloads.
-mkdir -p "$app/Contents/Resources/kit/payload/mw19" "$app/Contents/Resources/kit/payload/mw4" "$app/Contents/Resources/kit/payload/coldwar" "$app/Contents/Resources/kit/payload/bo6" "$app/Contents/Resources/kit/payload/dx12"
+mkdir -p "$app/Contents/Resources/kit/payload/mw19" "$app/Contents/Resources/kit/payload/mw4" "$app/Contents/Resources/kit/payload/coldwar" "$app/Contents/Resources/kit/payload/bo6" "$app/Contents/Resources/kit/payload/dx12" "$app/Contents/Resources/kit/payload/lib64"
 cp "$build"/libbo7-framegen-{x86_64,arm64}.dylib "$build"/libbo7-rosetta-audio-x86_64.dylib "$app/Contents/Resources/kit/payload/bo7/"
 cp "$build/libmw19-rosetta-nop-x86_64.dylib" "$build/$mw19_arm64" "$app/Contents/Resources/kit/payload/mw19/"
 cp "$build/$coldwar_arm64" "$app/Contents/Resources/kit/payload/coldwar/"
 cp "$build/$bo6_arm64" "$app/Contents/Resources/kit/payload/bo6/"
 cp "$build/$mw4_msync" "$build/$mw4_runtime" "$app/Contents/Resources/kit/payload/mw4/"
 cp "$build/$dx12_reflex_arm64" "$build/$dx12_reflex_x86_64" "$build/$dx12_direct_scanout_arm64" "$build/$dx12_shader_cache_arm64" "$build/$dx12_metal4_opt_arm64" "$app/Contents/Resources/kit/payload/dx12/"
+cp "$build/$classic_qos_x86_64" "$app/Contents/Resources/kit/payload/lib64/"
 bo3_hosts="$app/Contents/Resources/kit/payload/bo3/1 - Install/BO3MacFix"
 bash "$root/bo3/BO3MacFix/scripts/host-tools.sh" "$bo3_hosts"
 # BO2 preparation and cache migration must work without a source checkout.
@@ -327,6 +344,10 @@ codesign --verify --strict "$native_kit/payload/dx12/$dx12_shader_cache_arm64"
 cmp "$build/$dx12_metal4_opt_arm64" "$native_kit/payload/dx12/$dx12_metal4_opt_arm64"
 lipo -verify_arch arm64 "$native_kit/payload/dx12/$dx12_metal4_opt_arm64"
 codesign --verify --strict "$native_kit/payload/dx12/$dx12_metal4_opt_arm64"
+cmp "$build/$classic_qos_x86_64" "$native_kit/payload/lib64/$classic_qos_x86_64"
+lipo -verify_arch x86_64 "$native_kit/payload/lib64/$classic_qos_x86_64"
+lipo -verify_arch arm64 "$native_kit/payload/lib64/$classic_qos_x86_64"
+codesign --verify --strict "$native_kit/payload/lib64/$classic_qos_x86_64"
 # Finder metadata must not end up in the app (or its release zip)
 find "$app" -name '.DS_Store' -delete
 find "$app" -name '._*' -delete

@@ -41,6 +41,7 @@
 #                      gets its own mode back (two display switches per Cmd-Tab;
 #                      default: the game's 1x mode stays until it quits)
 #   D3D9_MTLD3D=0      use DXVK + MoltenVK instead of mtld3d (Direct3D 9 -> Metal)
+#   SIL_CLASSIC_QOS=0  disable classic Rosetta mtld3d/DXMT thread QoS + Rosetta exceptionserver boost
 #   MSAA_FIX=0         allow the games' 8x+ MSAA (not supported by Apple GPUs)
 #   BO1_ASYNC=0        BO1 shaders compile while drawing (stutters)
 #   BO1_ASYNC_LEVEL=1  BO1 compiles a newly drawn surface's shaders on the render
@@ -208,6 +209,37 @@ copy_release() {
 . "$kit/tools/winpath.sh"
 . "$kit/tools/game-bundle.sh"
 use_wine "$wine"   # macOS Game Mode for every game (tools/game-bundle.sh)
+# Classic Rosetta QoS interposer (kit/tools/classic-qos-x86_64.c ->
+# payload/lib64/libsil-classic-qos-x86_64.dylib): elevates mtld3d & DXMT
+# frame-critical threads to QOS_CLASS_USER_INTERACTIVE and boosts Rosetta's
+# com.apple.rosetta.exceptionserver to Tier-0 Mach QoS (includes a no-op arm64
+# slice so DYLD_INSERT_LIBRARIES passes cleanly through x87-bundle/x87sidecar).
+# Opt-outs: SIL_CLASSIC_QOS=0 (master), SIL_CLASSIC_THREAD_QOS=0, SIL_ROSETTA_EXCSRV_QOS=0.
+sil_classic_qos_dyld() {
+  local cur="${DYLD_INSERT_LIBRARIES:-}" lib="$kit/payload/lib64/libsil-classic-qos-x86_64.dylib"
+  if [ "${SIL_CLASSIC_QOS:-1}" = 0 ] || [ ! -f "$lib" ]; then
+    printf '%s' "$cur"
+    return 0
+  fi
+  case ":$cur:" in
+    *":$lib:"*) printf '%s' "$cur" ;;
+    "::")       printf '%s' "$lib" ;;
+    *)          printf '%s:%s' "$cur" "$lib" ;;
+  esac
+}
+sil_classic_qos_env_args=()
+sil_classic_qos_env_kv=()
+sil_prepare_classic_qos_env() {
+  local dyld
+  dyld=$(sil_classic_qos_dyld)
+  if [ -n "$dyld" ]; then
+    sil_classic_qos_env_args=(env "DYLD_INSERT_LIBRARIES=$dyld")
+    sil_classic_qos_env_kv=("DYLD_INSERT_LIBRARIES=$dyld")
+  else
+    sil_classic_qos_env_args=()
+    sil_classic_qos_env_kv=()
+  fi
+}
 # focus_helper <program> [pid]: payload/iw6/iw6-focus (tools/iw6-focus.swift)
 # for the game's Mac process (that pid, or 0: found by its program name once
 # its window is up, when a launcher or another Windows program starts it):
@@ -612,7 +644,8 @@ case "$game:$mode" in
     "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-launcher-win32.exe\Direct3D' /v renderer /d gl /f > /dev/null 2>&1 || true
     "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-bootstrapper-win32.exe\Mac Driver' /v CaptureDisplaysForFullscreen /d n /f > /dev/null 2>&1 || true
     cd "$pl_bin" || exit 1
-    exec "$wine" "$pl_bin/plutonium-launcher-win32.exe" > "$home/logs/plutonium-online.log" 2>&1 ;;
+    sil_prepare_classic_qos_env
+    exec ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" "$pl_bin/plutonium-launcher-win32.exe" > "$home/logs/plutonium-online.log" 2>&1 ;;
   waw:online|waw:zombies|waw:campaign|waw:mp) dir=${WAW_DIR:-} t=t4 ;;
   bo1:online|bo1:zombies|bo1:campaign|bo1:mp) dir=${BO1_DIR:-} t=t5 ;;
   bo2:online|bo2:zombies|bo2:mp|bo2:declassified) dir=${BO2_DIR:-${OWN_BO2_DIR:-}} t=t6 ;;
@@ -2026,7 +2059,8 @@ if [ "$t" = iw6 ]; then
   # emulates only the first and the GPU faulted (the game froze). Not a saved
   # setting, so it goes on the command line.
   on IW6_TUNE && iw6_args="+set r_subdiv 0 +set r_adaptiveSubdiv 0"
-  WINE_MAC_MOUSELOOK=0 "$wine" ./iw6sp64_ship.exe $iw6_args ${GAME_ARGS:-} >> "$log" 2>&1 &
+  sil_prepare_classic_qos_env
+  WINE_MAC_MOUSELOOK=0 ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" ./iw6sp64_ship.exe $iw6_args ${GAME_ARGS:-} >> "$log" 2>&1 &
   game_pid=$!
   SIL_FOCUS_FROM="$sil_focus_from" SIL_HIDE_ON_DEACTIVATE="${SIL_HIDE_ON_DEACTIVATE:-0}" "$kit/payload/iw6/iw6-focus" "$game_pid" "$wine" "$kit/payload/iw6/iw6-restore.exe" >> "$log" 2>&1 &
   focus_pid=$!
@@ -2142,7 +2176,7 @@ set_env __CX_UNIX_WINE_MAC_MOUSELOOK "$ml_mode"
 # Plutonium, IW4X, CB Launcher) honor explicit opt-outs (e.g.
 # SIL_DXMT_OCCLUSION_GUARD=0, SIL_WMGL_OCCLUSION_GUARD=0,
 # SIL_FOCUS_LATENCY_CRITICAL=0, SIL_MTLD3D_VBLANK_GUARD=0, SIL_MTLD3D_BG_PREWARM=0).
-for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_WMGL_OCCLUSION_GUARD SIL_FOCUS_LATENCY_CRITICAL SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM; do
+for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_WMGL_OCCLUSION_GUARD SIL_FOCUS_LATENCY_CRITICAL SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM SIL_CLASSIC_QOS SIL_CLASSIC_THREAD_QOS SIL_ROSETTA_EXCSRV_QOS SIL_CLASSIC_QOS_LOG; do
   _occ_cx="__CX_UNIX_${_occ_v}"
   if [ -n "${!_occ_v:-}" ]; then
     export "$_occ_v=${!_occ_v}"
@@ -2647,7 +2681,12 @@ fi
 # this environment and the 1x display mode) signs in and starts the game from
 # its launch code; this script waits until the game has quit
 if [ "$t" = bnet ]; then
-  bnet_play
+  bnet_qos_dyld=$(sil_classic_qos_dyld)
+  if [ -n "$bnet_qos_dyld" ]; then
+    DYLD_INSERT_LIBRARIES="$bnet_qos_dyld" bnet_play
+  else
+    bnet_play
+  fi
   exit $?
 fi
 if [ "$t" = iw8 ]; then
@@ -3331,9 +3370,11 @@ if [ "$t" = steam ]; then
     log_cap "$hmw_llog"
     printf '%s\n' "--- $(date) HMW Launcher ($hmw_launcher_dir)" >> "$hmw_llog"
     printf '==> %s\n' "Starting HMW Launcher..."
+    sil_prepare_classic_qos_env
     (cd "$hmw_launcher_dir" && \
       env -u WINELOADER -u SIL_BO2_TRANSPARENT_CURSOR \
           DOTNET_EnableWriteXorExecute=0 COMPlus_EnableWriteXorExecute=0 \
+          ${sil_classic_qos_env_kv[@]+"${sil_classic_qos_env_kv[@]}"} \
           "$plain_wine" "./$hmw_launcher_exe" >> "$hmw_llog" 2>&1 &)
     sleep 3
     while sil_wine_running 'hmw launcher\.exe|hmw updater\.exe|hmw-mod\.exe'; do sleep 2; done
@@ -3563,7 +3604,12 @@ PY
   fi
   if [ "${s_client:-}" = iw7mod ]; then
     printf '%s\n' 'Siliconium: Infinite Warfare via CB Launcher' >> "$log"
-    sil_cbl_play_iw7 "$dir" "$plain_wine" || die "$cbl_error"
+    iw7_qos_dyld=$(sil_classic_qos_dyld)
+    if [ -n "$iw7_qos_dyld" ]; then
+      DYLD_INSERT_LIBRARIES="$iw7_qos_dyld" sil_cbl_play_iw7 "$dir" "$plain_wine" || die "$cbl_error"
+    else
+      sil_cbl_play_iw7 "$dir" "$plain_wine" || die "$cbl_error"
+    fi
   elif [ "$s_own" = 1 ]; then
     steam_miles_audio env -u WINELOADER "$engine/lib/wine/x86_64-unix/wine"
     # BO3 uses one executable for every mode and has no in-game switch relay.
@@ -3571,8 +3617,9 @@ PY
       mkdir -p "$WINEPREFIX/drive_c/users/Public/Siliconium/relay" &&
         : > "$WINEPREFIX/drive_c/users/Public/Siliconium/relay/bypass-$s_app"
     fi
+    sil_prepare_classic_qos_env
     steam_launch_via_client() {
-      (cd "$steamdir" && env -u WINELOADER "$engine/lib/wine/x86_64-unix/wine" Steam.exe -applaunch "$s_app" ${s_argv[@]+"${s_argv[@]}"} >> "$log" 2>&1 &)
+      (cd "$steamdir" && env -u WINELOADER ${sil_classic_qos_env_kv[@]+"${sil_classic_qos_env_kv[@]}"} "$engine/lib/wine/x86_64-unix/wine" Steam.exe -applaunch "$s_app" ${s_argv[@]+"${s_argv[@]}"} >> "$log" 2>&1 &)
     }
     steam_launch_via_client
   else
@@ -3648,6 +3695,10 @@ PY
       else game_unset=1; fi
     fi
     steam_miles_audio env ${game_unset:+-u WINELOADER} ${steam_env[@]+"${steam_env[@]}"} "$game_wine"
+    sil_prepare_classic_qos_env
+    if [ "${#sil_classic_qos_env_kv[@]}" -gt 0 ]; then
+      steam_env+=("${sil_classic_qos_env_kv[@]}")
+    fi
     (cd "$dir" && env ${game_unset:+-u WINELOADER} ${steam_env[@]+"${steam_env[@]}"} "$game_wine" "./${m_start:-$s_exe}" ${s_argv[@]+"${s_argv[@]}"} >> "$log" 2>&1 &)
   fi
   # The game is running when its executable works the CPU; Steam says right
@@ -4145,7 +4196,8 @@ PY
     ) &
     boiii_watch_pid=$!
   fi
-  "$wine" "$boiii_exe" ${GAME_ARGS:-} >> "$log" 2>&1
+  sil_prepare_classic_qos_env
+  ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" "$boiii_exe" ${GAME_ARGS:-} >> "$log" 2>&1
   boiii_status=$?
   boiii_stop_watch
   wait_wine_exit 'boiii(-[[:alnum:]._-]+)?\.exe|BlackOps3\.exe' 1
@@ -4785,14 +4837,15 @@ if [ "$t" = iw4 ]; then
     sil_iw4x_watch_log "$log" 1 "$iw4_first"
   fi
   iw4_ran=0
+  sil_prepare_classic_qos_env
   if [ -f iw4x-launcher.exe ]; then
-    if "$wine" iw4x-launcher.exe "${iw4_args[@]}" --no-connect-protocol >> "$log" 2>&1; then
+    if ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" iw4x-launcher.exe "${iw4_args[@]}" --no-connect-protocol >> "$log" 2>&1; then
       iw4_ran=1
     elif [ "${iw4x_online:-0}" = 1 ] && [ -f "$dir/cache/iw4x.db" ]; then
       printf '==> %s\n' "Re-verifying IW4X files…"
       printf '\nRetrying IW4X launcher with a clean cache database.\n' >> "$log"
       sil_iw4x_clear_db "$dir"
-      if "$wine" iw4x-launcher.exe "${iw4_args[@]}" --no-connect-protocol >> "$log" 2>&1; then
+      if ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" iw4x-launcher.exe "${iw4_args[@]}" --no-connect-protocol >> "$log" 2>&1; then
         iw4_ran=1
       fi
     fi
@@ -4808,9 +4861,9 @@ if [ "$t" = iw4 ]; then
     iw4_offline_bots=()
     [ "${iw4_bots:-0}" = 1 ] && iw4_offline_bots=(+set fs_game mods/mp_bots)
     if [ -n "$mtld3d_cache_file" ] || [ -n "$held_1x" ] || [ -n "$focus_pid" ] || [ "${prewarm_active:-0}" = 1 ]; then
-      "$wine" iw4x.exe -stdout -nointro ${iw4_offline_bots[@]+"${iw4_offline_bots[@]}"} ${GAME_ARGS:-} >> "$log" 2>&1
+      ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" iw4x.exe -stdout -nointro ${iw4_offline_bots[@]+"${iw4_offline_bots[@]}"} ${GAME_ARGS:-} >> "$log" 2>&1
     else
-      exec "$wine" iw4x.exe -stdout -nointro ${iw4_offline_bots[@]+"${iw4_offline_bots[@]}"} ${GAME_ARGS:-} >> "$log" 2>&1
+      exec ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" iw4x.exe -stdout -nointro ${iw4_offline_bots[@]+"${iw4_offline_bots[@]}"} ${GAME_ARGS:-} >> "$log" 2>&1
     fi
   else
     sil_iw4x_stop_watch
@@ -4837,10 +4890,11 @@ if [ "${4:-}" != --lan ] && [ "$mode" != declassified ]; then
   launcher="$plutonium/bin/plutonium-launcher-win32.exe"
   [ -f "$launcher" ] || die "Plutonium is not installed in the prefix. Run Install first."
   cd "$plutonium/bin" || exit 1
+  sil_prepare_classic_qos_env
   if [ "$mode" = online ]; then
     # Opening the launcher also lets the user sign in again if its session expired.
     /usr/bin/python3 -I "$kit/tools/plutonium-config.py" link "$plutonium_cfg" "$t" "$winpath" "$pmode" || true
-    exec "$wine" "$launcher" >> "$log" 2>&1
+    exec ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" "$launcher" >> "$log" 2>&1
   fi
   /usr/bin/python3 -I "$kit/tools/plutonium-config.py" link "$plutonium_cfg" "$t" "$winpath" ||
     die "Could not load your Plutonium setup. Open Plutonium to sign in again, or run Install."
@@ -4886,7 +4940,7 @@ if [ "${4:-}" != --lan ] && [ "$mode" != declassified ]; then
     done
   ) &
   pl_watch_pid=$!
-  "$wine" "$launcher" "plutonium://play/$pmode" >> "$log" 2>&1 || {
+  ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" "$launcher" "plutonium://play/$pmode" >> "$log" 2>&1 || {
     pl_stop_watch
     die "Plutonium could not start $pmode (see logs/$game-$mode.log). Open Plutonium to check your session."
   }
@@ -4897,20 +4951,21 @@ fi
 extra=${GAME_ARGS:-}
 [ "$t" = t6 ] && extra="${BO2_MODS:-} $extra"
 cd "$plutonium" || exit 1
+sil_prepare_classic_qos_env
 # shellcheck disable=SC2086
 if [ "$t" = iw5 ]; then
   on SKIP_INTRO && extra="+set intro 0 $extra"
   if [ -n "$mtld3d_cache_file" ] || [ -n "$held_1x" ] || [ -n "$focus_pid" ] || [ "${prewarm_active:-0}" = 1 ]; then
-    "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +set name "${3:-Player}" -lan $extra >> "$log" 2>&1
+    ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +set name "${3:-Player}" -lan $extra >> "$log" 2>&1
     wait_wine_exit 'plutonium-bootstrapper-win32\.exe' 0
     exit
   fi
-  exec "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +set name "${3:-Player}" -lan $extra >> "$log" 2>&1
+  exec ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +set name "${3:-Player}" -lan $extra >> "$log" 2>&1
 fi
 # shellcheck disable=SC2086
 if [ -n "$mtld3d_cache_file" ] || [ -n "$held_1x" ] || [ -n "$focus_pid" ] || [ "${prewarm_active:-0}" = 1 ]; then
-  "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +name "${3:-Player}" -lan $extra >> "$log" 2>&1
+  ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +name "${3:-Player}" -lan $extra >> "$log" 2>&1
   wait_wine_exit 'plutonium-bootstrapper-win32\.exe' 0
   exit
 fi
-exec "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +name "${3:-Player}" -lan $extra >> "$log" 2>&1
+exec ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +name "${3:-Player}" -lan $extra >> "$log" 2>&1

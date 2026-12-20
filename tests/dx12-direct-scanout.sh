@@ -489,4 +489,213 @@ else
   pass "macOS 27.3 AppKit MenuBarAgent off-main-thread crash guard verified (raw=exception -> dx12-ds & mw4-ds=0 exceptions + opt-out)"
 fi
 
+# ----------------------------------------------------------------------------
+# 9. Post-Cmd+Tab Direct Scanout recovery ({0, 250, 750, 1500, 3000} ms,
+#    NSWindowDidBecomeKey/Main, isActive/resign cancellation, backing re-clear)
+# ----------------------------------------------------------------------------
+cat > "$tmp/probe_cmdtab_recovery.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <stdio.h>
+
+static BOOL g_sim_active = YES;
+static NSApplicationPresentationOptions g_sim_pres = NSApplicationPresentationDefault;
+
+static BOOL sim_isActive(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return g_sim_active;
+}
+static NSApplicationPresentationOptions sim_presOptions(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return g_sim_pres;
+}
+static void sim_setPresOptions(id self, SEL _cmd, NSApplicationPresentationOptions opts) {
+    (void)self; (void)_cmd;
+    g_sim_pres = opts;
+}
+
+@interface SimFullscreenWindow : NSWindow {
+    NSRect _simFrame;
+}
+- (instancetype)initWithScreenFrame:(NSRect)sf;
+@end
+
+@implementation SimFullscreenWindow
+- (instancetype)initWithScreenFrame:(NSRect)sf {
+    self = [super initWithContentRect:sf
+                            styleMask:NSWindowStyleMaskBorderless
+                              backing:NSBackingStoreBuffered
+                                defer:NO];
+    if (self) {
+        _simFrame = sf;
+        self.releasedWhenClosed = NO;
+    }
+    return self;
+}
+- (BOOL)isVisible { return YES; }
+- (BOOL)isMiniaturized { return NO; }
+- (BOOL)isOnActiveSpace { return YES; }
+- (NSRect)frame { return _simFrame; }
+- (NSScreen *)screen { return [NSScreen mainScreen]; }
+@end
+
+static void dirty_window_backing(NSWindow *win, CALayer *contentLayer,
+                                 CALayer *frameLayer, CAMetalLayer *metalLayer,
+                                 id fakeSurface) {
+    [win setBackgroundColor:[NSColor windowBackgroundColor]];
+    metalLayer.opaque = NO;
+    contentLayer.contents = fakeSurface;
+    contentLayer.backgroundColor = CGColorGetConstantColor(kCGColorWhite);
+    contentLayer.masksToBounds = YES;
+    frameLayer.contents = fakeSurface;
+    frameLayer.backgroundColor = CGColorGetConstantColor(kCGColorWhite);
+    frameLayer.masksToBounds = YES;
+}
+
+static BOOL is_window_backing_clean(NSWindow *win, CALayer *contentLayer,
+                                    CALayer *frameLayer, CAMetalLayer *metalLayer) {
+    BOOL bgClear = (win.backgroundColor &&
+                    [win.backgroundColor isEqual:[NSColor clearColor]]);
+    return bgClear &&
+           metalLayer.opaque &&
+           contentLayer.contents == nil &&
+           contentLayer.backgroundColor == NULL &&
+           !contentLayer.masksToBounds &&
+           frameLayer.contents == nil &&
+           frameLayer.backgroundColor == NULL &&
+           !frameLayer.masksToBounds;
+}
+
+int main(void) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        NSScreen *scr = [NSScreen mainScreen];
+        if (!scr) {
+            printf("RECOVERY_SKIP_NO_SCREEN\n");
+            return 0;
+        }
+
+        /* Isolate test from real WindowServer Dock/MenuBar while simulating active/resigned states. */
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(isActive)),
+                                 (IMP)sim_isActive);
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(presentationOptions)),
+                                 (IMP)sim_presOptions);
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(setPresentationOptions:)),
+                                 (IMP)sim_setPresOptions);
+
+        /* Synthetic window hierarchy mirroring CrossArch winemac.so:
+         * frameView (NSNextStepFrame) -> contentView (WineContentView) -> metalView (WineMetalView) */
+        SimFullscreenWindow *win = [[SimFullscreenWindow alloc] initWithScreenFrame:scr.frame];
+        NSView *contentView = win.contentView;
+        contentView.wantsLayer = YES;
+        NSView *frameView = contentView.superview;
+        frameView.wantsLayer = YES;
+
+        NSView *metalView = [[NSView alloc] initWithFrame:contentView.bounds];
+        CAMetalLayer *ml = [CAMetalLayer layer];
+        ml.frame = metalView.bounds;
+        ml.drawableSize = CGSizeMake(scr.frame.size.width, scr.frame.size.height);
+        ml.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+        metalView.layer = ml;
+        metalView.wantsLayer = YES;
+        [contentView addSubview:metalView];
+
+        /* Ensure [NSApp windows] includes win (without showing onscreen). */
+        NSArray *winArr = @[win];
+        id (^windowsBlock)(id) = ^id(__unused id s) { return winArr; };
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(windows)),
+                                 imp_implementationWithBlock(windowsBlock));
+
+        CALayer *contentLayer = contentView.layer;
+        CALayer *frameLayer = frameView.layer;
+        id fakeSurface = [[NSObject alloc] init];
+
+        /* Let initial AppKit layer tree & queued setDrawableSize enforce settle before simulating Cmd+Tab. */
+        [win layoutIfNeeded];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+
+        /* Phase 1: DidBecomeActive cleans immediately at t=0 */
+        g_sim_active = YES;
+        dirty_window_backing(win, contentLayer, frameLayer, ml, fakeSurface);
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationDidBecomeActiveNotification object:app];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        BOOL clean_t0 = is_window_backing_clean(win, contentLayer, frameLayer, ml);
+        if (!clean_t0) {
+            fprintf(stderr, "DEBUG t0: bgClear=%d mlOpaque=%d cCont=%d cBg=%d cMask=%d fCont=%d fBg=%d fMask=%d\n",
+                    (win.backgroundColor && [win.backgroundColor isEqual:[NSColor clearColor]]),
+                    ml.opaque, contentLayer.contents == nil, contentLayer.backgroundColor == NULL,
+                    !contentLayer.masksToBounds, frameLayer.contents == nil,
+                    frameLayer.backgroundColor == NULL, !frameLayer.masksToBounds);
+        }
+        BOOL pres_t0 = ((g_sim_pres & (NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar)) ==
+                        (NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar));
+
+        /* Phase 2: Re-dirty at t=350ms (AFTER legacy 250ms timer expired — reproduces Arm 1C FG ON bug!).
+         * The new 750ms retry must re-clear win.backgroundColor, contentLayer.contents, and frameLayer.contents. */
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.30]];
+        dirty_window_backing(win, contentLayer, frameLayer, ml, fakeSurface);
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.55]];
+        BOOL clean_t750 = is_window_backing_clean(win, contentLayer, frameLayer, ml);
+
+        /* Phase 3: User Cmd+Tabs away before 1500ms retry -> WillResignActive cancels pending retries
+         * and restores presentationOptions; 1500ms timer must be a complete no-op while inactive. */
+        dirty_window_backing(win, contentLayer, frameLayer, ml, fakeSurface);
+        g_sim_active = NO;
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationWillResignActiveNotification object:app];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.80]];
+        BOOL untouched_inactive = (frameLayer.contents == fakeSurface &&
+                                   contentLayer.contents == fakeSurface &&
+                                   g_sim_pres == NSApplicationPresentationDefault);
+
+        /* Phase 4: Standalone NSWindowDidBecomeKeyNotification while active triggers recovery + debounce
+         * with paired NSWindowDidBecomeMainNotification. */
+        g_sim_active = YES;
+        dirty_window_backing(win, contentLayer, frameLayer, ml, fakeSurface);
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeKeyNotification object:win];
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeMainNotification object:win];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.08]];
+        BOOL clean_key = is_window_backing_clean(win, contentLayer, frameLayer, ml);
+
+        printf("RECOVERY t0=%d pres=%d t750=%d inactive_noop=%d key=%d\n",
+               clean_t0, pres_t0, clean_t750, untouched_inactive, clean_key);
+    }
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -framework AppKit -framework QuartzCore -framework Metal \
+  -o "$tmp/probe_cmdtab_recovery" "$tmp/probe_cmdtab_recovery.m"
+codesign -fs - "$tmp/probe_cmdtab_recovery" >/dev/null 2>&1
+
+rec_dx12=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_DIRECT_SCANOUT_LOG=1 "$tmp/probe_cmdtab_recovery" 'C:\bo7\cod25\cod25-cod.exe' 2>"$tmp/rec_dx12.err")
+if printf '%s\n' "$rec_dx12" | grep -Fq 'RECOVERY_SKIP_NO_SCREEN'; then
+  pass "post-Cmd+Tab recovery skipped (no NSScreen available)"
+else
+  printf '%s\n' "$rec_dx12" | grep -Fq 'RECOVERY t0=1 pres=1 t750=1 inactive_noop=1 key=1' \
+    || fail "dx12-ds post-Cmd+Tab recovery failed: stdout='$rec_dx12' stderr='$(cat "$tmp/rec_dx12.err")'"
+  grep -Fq '[dx12-ds] focus-return re-enforce +750ms (did-become-active)' "$tmp/rec_dx12.err" \
+    || fail "dx12-ds missing +750ms focus-return log: $(cat "$tmp/rec_dx12.err")"
+  if grep -Fq '+1500ms (did-become-active)' "$tmp/rec_dx12.err"; then
+    fail "dx12-ds +1500ms retry fired despite WillResignActive cancellation: $(cat "$tmp/rec_dx12.err")"
+  fi
+  grep -Fq '[dx12-ds] window-did-become-key' "$tmp/rec_dx12.err" \
+    || fail "dx12-ds missing window-did-become-key observer log: $(cat "$tmp/rec_dx12.err")"
+  grep -Fq '[dx12-ds] window-did-become-main' "$tmp/rec_dx12.err" \
+    || fail "dx12-ds missing window-did-become-main observer log: $(cat "$tmp/rec_dx12.err")"
+
+  if [ -n "${mw4_rt:-}" ] && [ -f "$mw4_rt" ]; then
+    rec_mw4=$(DYLD_INSERT_LIBRARIES="$mw4_rt" MW4_DIRECT_SCANOUT_LOG=1 "$tmp/probe_cmdtab_recovery" 'C:\mw4\sp26\sp26-cod.exe' 2>"$tmp/rec_mw4.err")
+    printf '%s\n' "$rec_mw4" | grep -Fq 'RECOVERY t0=1 pres=1 t750=1 inactive_noop=1 key=1' \
+      || fail "mw4-ds post-Cmd+Tab recovery failed: stdout='$rec_mw4' stderr='$(cat "$tmp/rec_mw4.err")'"
+    grep -Fq '[mw4-rt][ds] focus-return re-enforce +750ms (did-become-active)' "$tmp/rec_mw4.err" \
+      || fail "mw4-ds missing +750ms focus-return log: $(cat "$tmp/rec_mw4.err")"
+    if grep -Fq '+1500ms (did-become-active)' "$tmp/rec_mw4.err"; then
+      fail "mw4-ds +1500ms retry fired despite WillResignActive cancellation: $(cat "$tmp/rec_mw4.err")"
+    fi
+  fi
+  pass "post-Cmd+Tab Direct Scanout recovery verified (dx12-ds & mw4-ds: t=0, +750ms post-250ms re-dirty recovery, resign/inactive no-op, DidBecomeKey/Main)"
+fi
+
 echo "ALL DX12 DIRECT SCANOUT TESTS PASSED"

@@ -59,6 +59,7 @@
 #import <stdlib.h>
 #import <string.h>
 #import <strings.h>
+#import <time.h>
 
 /* Exported sentinels for sibling shims and runtime verification tests. */
 int sil_dx12_direct_scanout_active = 0;
@@ -71,6 +72,8 @@ static int g_ds_log_enabled = 0;
 static BOOL g_ds_presentation_applied = NO;
 static atomic_int g_ds_enforce_queued = 0;
 static atomic_int g_ds_initial_scheduled = 0;
+static atomic_uint_least64_t g_ds_focus_retry_epoch = 0;
+static uint64_t g_ds_focus_retry_last_ns = 0;
 
 static os_unfair_lock g_ds_track_lock = OS_UNFAIR_LOCK_INIT;
 static __weak CAMetalLayer *g_ds_tracked_layer = nil;
@@ -472,15 +475,25 @@ static BOOL handle_window_will_close(NSWindow *closing)
 
 static NSWindow *window_for_metal_layer(CAMetalLayer *layer)
 {
-    if (layer && NSApp && [layer.delegate isKindOfClass:[NSView class]]) {
-        NSView *metalView = (NSView *)layer.delegate;
+    if (layer && NSApp) {
+        NSView *metalView = nil;
+        CALayer *probe = layer;
+        for (int depth = 0; probe && depth < 4; depth++) {
+            if ([probe.delegate isKindOfClass:[NSView class]]) {
+                metalView = (NSView *)probe.delegate;
+                break;
+            }
+            probe = probe.superlayer;
+        }
         uintptr_t closing = load_closing_window_ptr();
-        /* Resolve strictly through [NSApp windows] without calling
-         * -[NSView window], avoiding any touch/retain of a closing WineWindow. */
-        for (NSWindow *w in [NSApp windows]) {
-            if ((uintptr_t)(__bridge void *)w == closing) continue;
-            if (view_belongs_to_window(metalView, w)) {
-                return w;
+        if (metalView) {
+            /* Resolve strictly through [NSApp windows] without calling
+             * -[NSView window], avoiding any touch/retain of a closing WineWindow. */
+            for (NSWindow *w in [NSApp windows]) {
+                if ((uintptr_t)(__bridge void *)w == closing) continue;
+                if (view_belongs_to_window(metalView, w)) {
+                    return w;
+                }
             }
         }
     }
@@ -591,11 +604,14 @@ static void enforce_direct_scanout_on_main(CAMetalLayer *layer)
 
             if (layer && frameView && metal_layer_covers_frame_view(layer, frameView)) {
                 [win setBackgroundColor:[NSColor clearColor]];
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
                 if (!layer.opaque) layer.opaque = YES;
                 if (layer.backgroundColor != NULL) layer.backgroundColor = NULL;
                 if (layer.masksToBounds) layer.masksToBounds = NO;
 
                 CALayer *frameLayer = frameView.layer;
+                CALayer *contentLayer = contentView.layer;
                 CALayer *cur = layer.superlayer;
                 for (int depth = 0; cur && depth < 6; depth++) {
                     if (cur.contents != nil) cur.contents = nil;
@@ -604,11 +620,17 @@ static void enforce_direct_scanout_on_main(CAMetalLayer *layer)
                     if (cur == frameLayer) break;
                     cur = cur.superlayer;
                 }
+                if (contentLayer && contentLayer != layer) {
+                    if (contentLayer.contents != nil) contentLayer.contents = nil;
+                    if (contentLayer.backgroundColor != NULL) contentLayer.backgroundColor = NULL;
+                    if (contentLayer.masksToBounds) contentLayer.masksToBounds = NO;
+                }
                 if (frameLayer) {
                     if (frameLayer.contents != nil) frameLayer.contents = nil;
                     if (frameLayer.backgroundColor != NULL) frameLayer.backgroundColor = NULL;
                     if (frameLayer.masksToBounds) frameLayer.masksToBounds = NO;
                 }
+                [CATransaction commit];
             }
         }
     }
@@ -624,6 +646,71 @@ static void schedule_enforce_on_main(CAMetalLayer *layer)
         atomic_store(&g_ds_enforce_queued, 0);
         enforce_direct_scanout_on_main(load_tracked_layer());
     });
+}
+
+static void cancel_focus_return_retries_on_main(void)
+{
+    atomic_fetch_add_explicit(&g_ds_focus_retry_epoch, 1ULL, memory_order_acq_rel);
+    g_ds_focus_retry_last_ns = 0;
+}
+
+static void schedule_focus_return_retries_on_main(const char *reason, BOOL force_new_series)
+{
+    /* Post-Cmd+Tab Direct Scanout recovery schedule: {0, 250, 750, 1500, 3000} ms.
+     * Outlasts MetalFX FG 100 ms drain + post-drain Present1 + macOS 27.3
+     * MenuBarAgent push + winemac.so updateLayer/checkTransparency re-dirtying.
+     * Each delayed fire checks both the retry epoch (cancelled on resign or
+     * superseded by a newer focus return) and [NSApp isActive]. */
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!force_new_series && g_ds_focus_retry_last_ns != 0 &&
+        now_ns >= g_ds_focus_retry_last_ns &&
+        (now_ns - g_ds_focus_retry_last_ns) < 200ULL * NSEC_PER_MSEC) {
+        return;
+    }
+    g_ds_focus_retry_last_ns = now_ns;
+    uint64_t epoch = atomic_fetch_add_explicit(&g_ds_focus_retry_epoch, 1ULL,
+                                               memory_order_acq_rel) + 1ULL;
+
+    static const int64_t kFocusRetryDelaysMs[4] = { 250, 750, 1500, 3000 };
+    for (size_t i = 0; i < sizeof(kFocusRetryDelaysMs) / sizeof(kFocusRetryDelaysMs[0]); i++) {
+        int64_t delay_ms = kFocusRetryDelaysMs[i];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ms * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            if (atomic_load_explicit(&g_ds_focus_retry_epoch, memory_order_acquire) != epoch) {
+                return;
+            }
+            if (!NSApp || ![NSApp isActive]) return;
+            if (g_ds_log_enabled) {
+                fprintf(stderr, "[dx12-ds] focus-return re-enforce +%lldms (%s)\n",
+                        (long long)delay_ms, reason);
+                fflush(stderr);
+            }
+            enforce_direct_scanout_on_main(load_tracked_layer());
+        });
+    }
+}
+
+static void handle_window_focus_notification_on_main(NSNotification *note, const char *reason)
+{
+    if (!NSApp || ![NSApp isActive]) return;
+    NSWindow *w = [note.object isKindOfClass:[NSWindow class]] ? (NSWindow *)note.object : nil;
+    if (!w) return;
+    uintptr_t ptr = (uintptr_t)(__bridge void *)w;
+    if (ptr == load_closing_window_ptr()) return;
+
+    uintptr_t tracked = load_tracked_window_ptr();
+    if (tracked != 0 && ptr != tracked && !is_borderless_fullscreen_window(w)) {
+        return;
+    }
+    if (tracked == 0 && is_borderless_fullscreen_window(w)) {
+        store_tracked_window(w);
+    }
+    if (g_ds_log_enabled) {
+        fprintf(stderr, "[dx12-ds] %s\n", reason);
+        fflush(stderr);
+    }
+    schedule_enforce_on_main(nil);
+    schedule_focus_return_retries_on_main(reason, NO);
 }
 
 static void apply_mfx_focus_reset_if_needed(id self, BOOL has_dt, const char *cls_label)
@@ -999,27 +1086,27 @@ static void dx12_direct_scanout_init(void)
                     (unsigned long long)gen);
             fflush(stderr);
         }
-        enforce_direct_scanout_on_main(load_tracked_layer());
-        /* Re-enforce 250 ms later after winemac.so's async sendDisplaysChanged:1
-         * settles (protects dual-monitor refocus and Cold War Cmd+Tab). */
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250LL * NSEC_PER_MSEC),
-                       dispatch_get_main_queue(), ^{
+        if (NSApp && [NSApp isActive]) {
             enforce_direct_scanout_on_main(load_tracked_layer());
-        });
+            schedule_focus_return_retries_on_main("did-become-active", YES);
+        }
     }];
     [nc addObserverForName:NSApplicationWillResignActiveNotification
                     object:nil queue:mainQ
                 usingBlock:^(__unused NSNotification *note) {
+        cancel_focus_return_retries_on_main();
         restore_presentation_on_main("will-resign-active");
     }];
     [nc addObserverForName:NSApplicationDidResignActiveNotification
                     object:nil queue:mainQ
                 usingBlock:^(__unused NSNotification *note) {
+        cancel_focus_return_retries_on_main();
         restore_presentation_on_main("did-resign-active");
     }];
     [nc addObserverForName:NSApplicationWillTerminateNotification
                     object:nil queue:mainQ
                 usingBlock:^(__unused NSNotification *note) {
+        cancel_focus_return_retries_on_main();
         restore_presentation_on_main("will-terminate");
     }];
     [nc addObserverForName:NSWindowWillCloseNotification
@@ -1028,6 +1115,7 @@ static void dx12_direct_scanout_init(void)
         if (![NSThread isMainThread]) return;
         NSWindow *closing = [note.object isKindOfClass:[NSWindow class]] ? (NSWindow *)note.object : nil;
         if (closing && handle_window_will_close(closing)) {
+            cancel_focus_return_retries_on_main();
             restore_presentation_on_main("window-will-close");
         } else {
             update_presentation_on_main(load_tracked_window());
@@ -1038,13 +1126,27 @@ static void dx12_direct_scanout_init(void)
                 usingBlock:^(NSNotification *note) {
         NSWindow *mini = [note.object isKindOfClass:[NSWindow class]] ? (NSWindow *)note.object : nil;
         if (mini && (uintptr_t)(__bridge void *)mini == load_tracked_window_ptr()) {
+            cancel_focus_return_retries_on_main();
             restore_presentation_on_main("window-will-miniaturize");
         }
     }];
     [nc addObserverForName:NSWindowDidDeminiaturizeNotification
                     object:nil queue:mainQ
                 usingBlock:^(__unused NSNotification *note) {
-        enforce_direct_scanout_on_main(load_tracked_layer());
+        if (NSApp && [NSApp isActive]) {
+            enforce_direct_scanout_on_main(load_tracked_layer());
+            schedule_focus_return_retries_on_main("window-did-deminiaturize", YES);
+        }
+    }];
+    [nc addObserverForName:NSWindowDidBecomeKeyNotification
+                    object:nil queue:mainQ
+                usingBlock:^(NSNotification *note) {
+        handle_window_focus_notification_on_main(note, "window-did-become-key");
+    }];
+    [nc addObserverForName:NSWindowDidBecomeMainNotification
+                    object:nil queue:mainQ
+                usingBlock:^(NSNotification *note) {
+        handle_window_focus_notification_on_main(note, "window-did-become-main");
     }];
     [nc addObserverForName:NSWindowDidResizeNotification
                     object:nil queue:mainQ
