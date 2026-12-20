@@ -53,6 +53,45 @@ grep -aFq 'node memory pool exhausted' "$scratch/overlay/bin/wineserver"
 [ "$(/usr/bin/shasum -a 256 "$scratch/overlay/lib/wine/aarch64-windows/ntoskrnl.exe" | awk '{print $1}')" = \
   "e591d3f18699e1bb2b5bc0e8d810eac4d3c3eade6f34fa1f238195c8a7bc49f4" ]
 
+# Permanent ABI allowlist guard: every *-crossarch-abi.sh script MUST accept the actual
+# aarch64-windows/ntdll.dll shipped inside crossarch-overlay.tar.xz (while rejecting unknown hashes).
+(
+  ov_ntdll_sha=$(/usr/bin/shasum -a 256 "$scratch/overlay/lib/wine/aarch64-windows/ntdll.dll" | awk '{print $1}')
+  abi_eng="$scratch/abi-eng"
+  mkdir -p "$abi_eng/lib/wine/aarch64-windows" "$abi_eng/lib/wine/aarch64-unix" \
+           "$abi_eng/lib/external/CrossArchitecture.framework"
+  cp "$scratch/overlay/lib/wine/aarch64-windows/ntdll.dll" "$abi_eng/lib/wine/aarch64-windows/ntdll.dll"
+  : > "$abi_eng/lib/wine/aarch64-windows/libcrossarchitecture.dll"
+  : > "$abi_eng/lib/wine/aarch64-unix/libcrossarchitecture.so"
+  : > "$abi_eng/lib/external/CrossArchitecture.framework/CrossArchitecture"
+  : > "$scratch/abi-mw167"
+  . "$kit/tools/coldwar-crossarch-abi.sh"
+  . "$kit/tools/bo6-crossarch-abi.sh"
+  . "$kit/tools/iw8-crossarch-abi.sh"
+  sil_digest_file() {
+    case "${1##*/}" in
+      ntdll.dll) /usr/bin/shasum -a 256 < "$1" | awk '{print $1}' ;;
+      libcrossarchitecture.dll) echo ac9f3084ebac6506b8712608d78b3bb4afe198edd393106d74df9a09ba3d8144 ;;
+      libcrossarchitecture.so)  echo 66bbc0c74a120be7dd4b15f42e73508127dfedfd0dd72deb0d104e817f9d1a33 ;;
+      CrossArchitecture)        echo 124d02333d0f2dc4c282f6791e7dd0561fd3bd3101ebbdd2863866ba86efe0c9 ;;
+      abi-mw167)                echo f2db05ac8b69e6a4042c896a8cabe03b3074e2df72cf610de606b76f6bdd192a ;;
+    esac
+  }
+  [ "$(sil_coldwar_crossarch_abi "$abi_eng")" = "gptk4b4" ] || {
+    echo "FAIL: coldwar-crossarch-abi.sh rejected overlay ntdll.dll ($ov_ntdll_sha)" >&2; exit 1
+  }
+  [ "$(sil_bo6_crossarch_abi "$abi_eng")" = "gptk4b4" ] || {
+    echo "FAIL: bo6-crossarch-abi.sh rejected overlay ntdll.dll ($ov_ntdll_sha)" >&2; exit 1
+  }
+  [ "$(sil_iw8_crossarch_abi mw167 "$scratch/abi-mw167" "$abi_eng")" = "mw167" ] || {
+    echo "FAIL: iw8-crossarch-abi.sh rejected overlay ntdll.dll ($ov_ntdll_sha)" >&2; exit 1
+  }
+  printf 'tampered' > "$abi_eng/lib/wine/aarch64-windows/ntdll.dll"
+  [ -z "$(sil_coldwar_crossarch_abi "$abi_eng")" ] || { echo "FAIL: coldwar-crossarch-abi.sh accepted unknown ntdll.dll" >&2; exit 1; }
+  [ -z "$(sil_bo6_crossarch_abi "$abi_eng")" ]     || { echo "FAIL: bo6-crossarch-abi.sh accepted unknown ntdll.dll" >&2; exit 1; }
+  [ -z "$(sil_iw8_crossarch_abi mw167 "$scratch/abi-mw167" "$abi_eng")" ] || { echo "FAIL: iw8-crossarch-abi.sh accepted unknown ntdll.dll" >&2; exit 1; }
+)
+
 sha=8c201d6b3f7967790c528579186efd4633e526f759dd956a9ab04cc3514352f9
 for script in bo7-kronos mw4 mw19 tools/iw8mod; do
   source="$kit/$script.sh"

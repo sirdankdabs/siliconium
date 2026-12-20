@@ -593,3 +593,28 @@ kill -0 "$ca_wd_b" 2>/dev/null || die "launch.sh reap_orphan_winedevices killed 
 kill -KILL "$ca_wd_b" 2>/dev/null || true
 wait "$ca_wd_a" "$ca_pp_a" "$ca_wd_b" "$ln_wd_a" 2>/dev/null || true
 echo "PASS Fix B prefix-scoped orphan winedevice.exe/plugplay.exe reaping (crossarch-engine.sh + launch.sh, sibling/symlink/root safe)"
+
+# Permanent ABI allowlist guard: coldwar-crossarch-abi.sh must recognize the real
+# aarch64-windows/ntdll.dll shipped inside kit/payload/bo7/crossarch-overlay.tar.xz.
+(
+  cw_abi_eng="$tmp/cw-abi-eng"
+  mkdir -p "$cw_abi_eng/lib/wine/aarch64-windows" "$cw_abi_eng/lib/wine/aarch64-unix" \
+           "$cw_abi_eng/lib/external/CrossArchitecture.framework"
+  /usr/bin/tar -xJf "$kit/payload/bo7/crossarch-overlay.tar.xz" -C "$cw_abi_eng" lib/wine/aarch64-windows/ntdll.dll
+  : > "$cw_abi_eng/lib/wine/aarch64-windows/libcrossarchitecture.dll"
+  : > "$cw_abi_eng/lib/wine/aarch64-unix/libcrossarchitecture.so"
+  : > "$cw_abi_eng/lib/external/CrossArchitecture.framework/CrossArchitecture"
+  . "$kit/tools/coldwar-crossarch-abi.sh"
+  sil_digest_file() {
+    case "${1##*/}" in
+      ntdll.dll) echo "${ntdll_ov:-$(/usr/bin/shasum -a 256 < "$1" | awk '{print $1}')}" ;;
+      libcrossarchitecture.dll) echo ac9f3084ebac6506b8712608d78b3bb4afe198edd393106d74df9a09ba3d8144 ;;
+      libcrossarchitecture.so)  echo 66bbc0c74a120be7dd4b15f42e73508127dfedfd0dd72deb0d104e817f9d1a33 ;;
+      CrossArchitecture)        echo 124d02333d0f2dc4c282f6791e7dd0561fd3bd3101ebbdd2863866ba86efe0c9 ;;
+    esac
+  }
+  test "$(sil_coldwar_crossarch_abi "$cw_abi_eng")" = "gptk4b4"
+  test "$(ntdll_ov=4b8ce816a6bd1d9845366104b3f49fbc7749d019a1976876cbdc24dbec1fe8ac sil_coldwar_crossarch_abi "$cw_abi_eng")" = "gptk4b4"
+  test -z "$(ntdll_ov=changed sil_coldwar_crossarch_abi "$cw_abi_eng")"
+)
+echo "PASS Cold War ABI allowlist matches bundled CrossArch overlay v3 ntdll.dll (plus v2 compat, fail-closed on unknown)"

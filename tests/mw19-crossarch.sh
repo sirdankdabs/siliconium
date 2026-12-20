@@ -231,7 +231,7 @@ mkdir -p "$eng/lib/wine/aarch64-unix" "$eng/lib/external/CrossArchitecture.frame
 touch "$tmp/mw" "$tmp/wz" "$tmp/wz138" "$eng/lib/wine/aarch64-unix/libcrossarchitecture.so" "$eng/lib/external/CrossArchitecture.framework/CrossArchitecture"
 sil_digest_file() {
   case "${1##*/}" in
-    ntdll.dll) echo "${wine_override:-4b8ce816a6bd1d9845366104b3f49fbc7749d019a1976876cbdc24dbec1fe8ac}" ;;
+    ntdll.dll) echo "${wine_override:-a05f032e31980a075d7dad18b6b33132ef88fcdf21124ea89ca7048591d03208}" ;;
     libcrossarchitecture.dll) echo ac9f3084ebac6506b8712608d78b3bb4afe198edd393106d74df9a09ba3d8144 ;;
     mw) echo f2db05ac8b69e6a4042c896a8cabe03b3074e2df72cf610de606b76f6bdd192a ;;
     wz) echo 742af29b060f94c3ff22b8c638455f927721836aee4c6b80f3525c2e633db997 ;;
@@ -241,6 +241,7 @@ sil_digest_file() {
   esac
 }
 test "$(sil_iw8_crossarch_abi mw167 "$tmp/mw" "$eng")" = mw167
+test "$(wine_override=4b8ce816a6bd1d9845366104b3f49fbc7749d019a1976876cbdc24dbec1fe8ac sil_iw8_crossarch_abi mw167 "$tmp/mw" "$eng")" = mw167
 test "$(sil_iw8_crossarch_abi wz144 "$tmp/wz" "$eng")" = wz144
 test "$(sil_iw8_crossarch_abi wz138 "$tmp/wz138" "$eng")" = wz138
 test -z "$(sil_iw8_crossarch_abi wz138 "$tmp/wz" "$eng")"
