@@ -7,8 +7,20 @@ sources = Path(__file__).resolve().parents[1] / "app/Sources/Siliconium"
 model = (sources / "Model.swift").read_text()
 controllers = (sources / "ControllerSupport.swift").read_text()
 views = (sources / "Views.swift").read_text()
+welcome = (sources / "Welcome.swift").read_text()
+watcher = (sources / "GameWindowWatcher.swift").read_text()
 root_view = views[views.index("struct RootView:"):views.index("private struct DarkWindowAppearance:")]
 assert "checkBluetoothController(" not in root_view and "askMicrophoneOnce(" not in root_view
+# Zero unconditional Microphone launch prompts in Model.swift: all launch paths
+# must route through ControllerDiagnostics.shouldRequestMicrophoneBeforeLaunch.
+assert "AVCaptureDevice.requestAccess(for: .audio)" not in model
+assert "requestMicrophoneBeforeLaunchIfNeeded(" in model
+assert 'env["SIL_MIC_CAPTURE"] = ControllerDiagnostics.silMicCaptureEnvValue(' in watcher
+# First-launch onboarding starts with Permissions and exposes standalone PermissionsSheet.
+assert "@State private var page = Page.permissions" in welcome
+assert "struct PermissionsSheet: View" in welcome
+assert 'Button("Permissions…") { AppState.shared.openPermissions() }' in views
+assert 'Label("Permissions…", systemImage: "hand.raised")' in views
 
 
 def section(start, end):

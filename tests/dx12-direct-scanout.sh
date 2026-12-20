@@ -1,0 +1,412 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Verification suite for Siliconium's universal ARM64 CrossArch DX12 Direct
+# Scanout guard (kit/tools/dx12-direct-scanout-arm64.m -> libdx12-direct-scanout-arm64.dylib).
+# Read-only against repo/host caches; compiles & executes synthetic probes in mktemp.
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+kit="${KIT:-$root/kit}"
+
+src_m="$root/kit/tools/dx12-direct-scanout-arm64.m"
+staged_dylib="$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass() { echo "PASS: $*"; }
+
+[ -f "$src_m" ] || fail "missing source: $src_m"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# 1. Clean compile with exact build-app.sh flags (-O2 -Wall -Wextra -Werror -fobjc-arc)
+built_dylib="$tmp/libdx12-direct-scanout-arm64.dylib"
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -framework AppKit -framework QuartzCore -framework Metal \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/libdx12-direct-scanout-arm64.dylib" \
+  -o "$built_dylib" "$src_m" || fail "clean arm64 compile failed"
+codesign -fs - "$built_dylib" >/dev/null 2>&1
+
+check_binary_gates() {
+  local bin="$1"
+  lipo -verify_arch arm64 "$bin" || fail "$bin is not arm64"
+  [ "$(lipo -archs "$bin")" = "arm64" ] || fail "$bin must be single-arch arm64"
+  local got_id
+  got_id=$(otool -D "$bin" | tail -n 1)
+  [ "$got_id" = "@rpath/libdx12-direct-scanout-arm64.dylib" ] || fail "$bin install_name='$got_id'"
+  otool -l "$bin" | grep -q 'minos 15.0' || fail "$bin missing minos 15.0"
+  codesign --verify --strict "$bin" 2>/dev/null || fail "$bin failed codesign --verify --strict"
+  if strings -a "$bin" | grep -q '/Users/'; then
+    fail "$bin leaked /Users/ path string"
+  fi
+  nm -arch arm64 -gU "$bin" | grep -q ' _sil_dx12_direct_scanout_active$' \
+    || fail "$bin missing exported sentinel _sil_dx12_direct_scanout_active"
+}
+
+check_binary_gates "$built_dylib"
+if [ -f "$staged_dylib" ]; then
+  check_binary_gates "$staged_dylib"
+  dylib="$staged_dylib"
+  pass "binary gates (staged + freshly compiled arm64, minos 15.0, @rpath, strict codesign, zero leaked paths, sentinel)"
+else
+  dylib="$built_dylib"
+  pass "binary gates (freshly compiled arm64, minos 15.0, @rpath, strict codesign, zero leaked paths, sentinel)"
+fi
+
+# 2. Build synthetic arm64 CAMetalLayer runtime probe
+cat > "$tmp/probe_ds.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
+#import <stdio.h>
+
+int main(void) {
+    @autoreleasepool {
+        int *active_ptr = (int *)dlsym(RTLD_DEFAULT, "sil_dx12_direct_scanout_active");
+        int active = active_ptr ? *active_ptr : -1;
+
+        CAMetalLayer *sdr90 = [CAMetalLayer layer];
+        sdr90.wantsExtendedDynamicRangeContent = NO;
+        sdr90.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+        MTLPixelFormat got_sdr90 = sdr90.pixelFormat;
+
+        sdr90.wantsExtendedDynamicRangeContent = YES;
+        MTLPixelFormat got_hdr90r = sdr90.pixelFormat;
+        sdr90.wantsExtendedDynamicRangeContent = NO;
+        MTLPixelFormat got_sdr90a = sdr90.pixelFormat;
+
+        CAMetalLayer *sdr94 = [CAMetalLayer layer];
+        sdr94.wantsExtendedDynamicRangeContent = NO;
+        sdr94.pixelFormat = MTLPixelFormatBGR10A2Unorm;
+        MTLPixelFormat got_sdr94 = sdr94.pixelFormat;
+        sdr94.wantsExtendedDynamicRangeContent = YES;
+        MTLPixelFormat got_hdr94r = sdr94.pixelFormat;
+
+        CAMetalLayer *sdr81 = [CAMetalLayer layer];
+        sdr81.wantsExtendedDynamicRangeContent = NO;
+        sdr81.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        MTLPixelFormat got_sdr81 = sdr81.pixelFormat;
+
+        CAMetalLayer *hdr = [CAMetalLayer layer];
+        hdr.wantsExtendedDynamicRangeContent = YES;
+        hdr.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+        MTLPixelFormat got_hdr = hdr.pixelFormat;
+
+        CAMetalLayer *f16 = [CAMetalLayer layer];
+        f16.pixelFormat = MTLPixelFormatRGBA16Float;
+        MTLPixelFormat got_f16 = f16.pixelFormat;
+
+        printf("DS active=%d sdr90=%lu hdr90r=%lu sdr90a=%lu sdr94=%lu hdr94r=%lu sdr81=%lu hdr=%lu f16=%lu\n",
+               active,
+               (unsigned long)got_sdr90, (unsigned long)got_hdr90r,
+               (unsigned long)got_sdr90a, (unsigned long)got_sdr94,
+               (unsigned long)got_hdr94r, (unsigned long)got_sdr81,
+               (unsigned long)got_hdr, (unsigned long)got_f16);
+    }
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -framework AppKit -framework QuartzCore -framework Metal \
+  -o "$tmp/probe_ds" "$tmp/probe_ds.m"
+codesign -fs - "$tmp/probe_ds" >/dev/null 2>&1
+
+run_ds_check() {
+  local exe="$1" want_stdout="$2" want_silent_err="$3"
+  shift 3
+  local out_file="$tmp/out.txt" err_file="$tmp/err.txt"
+  (
+    for kv in "$@"; do
+      export "${kv%%=*}=${kv#*=}"
+    done
+    DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_ds" "$exe" >"$out_file" 2>"$err_file"
+  ) || fail "probe crashed ($exe $*): $(cat "$err_file")"
+  local out err
+  out=$(cat "$out_file")
+  err=$(cat "$err_file")
+  echo "$out" | grep -Fq "$want_stdout" \
+    || fail "expected '$want_stdout' for $exe ($*), got stdout='$out' stderr='$err'"
+  if [ "$want_silent_err" = "silent" ]; then
+    [ -z "$err" ] || fail "expected 0-byte stderr for $exe ($*), got: '$err'"
+  else
+    echo "$err" | grep -Fq '[dx12-ds] armed Direct Scanout guard' \
+      || fail "expected arm log for $exe ($*), got stderr='$err'"
+  fi
+}
+
+WANT_ACTIVE="DS active=1 sdr90=80 hdr90r=90 sdr90a=80 sdr94=80 hdr94r=94 sdr81=80 hdr=90 f16=115"
+WANT_NO_BGRA8="DS active=1 sdr90=90 hdr90r=90 sdr90a=90 sdr94=94 hdr94r=94 sdr81=81 hdr=90 f16=115"
+WANT_INACTIVE="DS active=0 sdr90=90 hdr90r=90 sdr90a=90 sdr94=94 hdr94r=94 sdr81=81 hdr=90 f16=115"
+
+# 3. All 5 DX12 CrossArch titles activate + promote SDR 90/94/81->80 while preserving HDR & RGBA16Float
+for exe in \
+  'C:\bo6\sp24\sp24-cod.exe' \
+  'C:\bo7\cod25-cod.exe' \
+  'C:\cw\BlackOpsColdWar.exe' \
+  'C:\mw19\ModernWarfare.exe' \
+  'C:\mw4\sp26\sp26-cod.exe'; do
+  run_ds_check "$exe" "$WANT_ACTIVE" armed
+done
+# Custom SIL_DIRECT_SCANOUT_EXE override
+run_ds_check 'Z:\custom\MyDX12Game.exe' "$WANT_ACTIVE" armed SIL_DIRECT_SCANOUT_EXE="MyDX12Game.exe"
+run_ds_check 'C:\bo6\sp24\sp24-cod.exe' "$WANT_INACTIVE" silent SIL_DIRECT_SCANOUT_EXE="MyDX12Game.exe"
+pass "all 5 DX12 titles armed (SDR 90/94/81->80, HDR toggle restore, RGBA16Float untouched)"
+
+# 4. Non-game & helper processes must stay 100% inactive with 0-byte stderr
+for helper in \
+  wineserver \
+  'C:\windows\system32\wineboot.exe' \
+  'C:\windows\system32\conhost.exe' \
+  'C:\windows\system32\services.exe' \
+  'C:\windows\system32\winedevice.exe' \
+  'C:\windows\system32\regedit.exe' \
+  'C:\windows\system32\sc.exe' \
+  'C:\windows\system32\start.exe' \
+  start \
+  'C:\windows\system32\cmd.exe' \
+  cmd \
+  'C:\windows\system32\rundll32.exe' \
+  rundll32 \
+  'C:\windows\system32\tasklist.exe' \
+  'C:\windows\system32\winedbg.exe' \
+  'C:\windows\system32\msiexec.exe' \
+  'C:\windows\system32\winecfg.exe' \
+  'C:\windows\system32\winepath.exe' \
+  'C:\windows\system32\winemenubuilder.exe' \
+  'C:\windows\system32\tabtip.exe' \
+  'C:\bo7\ReportCodBug.exe' \
+  'C:\bo7\CrashHandler.exe' \
+  'C:\bo6\sp24\codCrashHandler.exe' \
+  'C:\bo7\KronosLauncher.exe' \
+  'C:\cw\T9ModManager.exe' \
+  'C:\mw19\mw19-settings-guard.exe' \
+  'C:\mw4\MW4DialogueKeys.exe'; do
+  run_ds_check "$helper" "$WANT_INACTIVE" silent
+done
+# Wrapper invocation: wine start.exe cod25-cod.exe must stay 100% silent (prevents BO7 double-arming)
+err_wrap=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_ds" 'C:\windows\system32\start.exe' 'C:\bo7\cod25\cod25-cod.exe' 2>&1 >/dev/null)
+test -z "$err_wrap" || fail "start.exe wrapper emitted stderr: $err_wrap"
+out_wrap=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_ds" 'C:\windows\system32\start.exe' 'C:\bo7\cod25\cod25-cod.exe' 2>/dev/null)
+echo "$out_wrap" | grep -Fq "$WANT_INACTIVE" || fail "start.exe wrapper armed unexpectedly: $out_wrap"
+pass "helper/non-game process exclusions (27 helpers + start.exe wrapper verified 0-byte stderr no-op)"
+
+# 4b. Focus-return generation counter, weak-ref + 250 ms post-activation safety, splash-layer guard,
+#     CALayer superclass isolation (macOS 27 SwiftUI.ImageLayer regression), and lazy MetalFX swizzle
+cat > "$tmp/probe_focus.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
+#import <objc/runtime.h>
+#import <stdatomic.h>
+#import <stdio.h>
+
+@interface FakeSwiftUIImageLayer : CALayer
+@end
+@implementation FakeSwiftUIImageLayer
+@end
+
+int main(void) {
+    @autoreleasepool {
+        _Atomic uint64_t *genp = (_Atomic uint64_t *)dlsym(RTLD_DEFAULT, "sil_ds_focus_return_gen");
+        if (!genp) { fprintf(stderr, "missing sil_ds_focus_return_gen\n"); return 2; }
+        uint64_t g0 = atomic_load(genp);
+
+        /* Regression: swizzling CAMetalLayer MUST NOT mutate CALayer's superclass IMP
+         * (macOS 27 SwiftUI.ImageLayer calls setWantsExtendedDynamicRangeContent: on non-CAMetalLayer). */
+        SEL selEDR = @selector(setWantsExtendedDynamicRangeContent:);
+        IMP caImp = method_getImplementation(class_getInstanceMethod([CALayer class], selEDR));
+        IMP mtlImp = method_getImplementation(class_getInstanceMethod([CAMetalLayer class], selEDR));
+        if (!caImp || !mtlImp || caImp == mtlImp) {
+            fprintf(stderr, "CALayer superclass IMP mutated (ca=%p mtl=%p)\n", (void *)caImp, (void *)mtlImp);
+            return 4;
+        }
+        CALayer *plain = [CALayer layer];
+        [plain setWantsExtendedDynamicRangeContent:YES];
+        [plain setWantsExtendedDynamicRangeContent:NO];
+        FakeSwiftUIImageLayer *imgLayer = [FakeSwiftUIImageLayer layer];
+        [imgLayer setWantsExtendedDynamicRangeContent:YES];
+        [imgLayer setWantsExtendedDynamicRangeContent:NO];
+
+        @autoreleasepool {
+            CAMetalLayer *big = [CAMetalLayer layer];
+            big.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+            big.drawableSize = CGSizeMake(1920, 1080);
+            CAMetalLayer *splash = [CAMetalLayer layer];
+            splash.drawableSize = CGSizeMake(320, 200);
+            splash.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+            if (big.pixelFormat != MTLPixelFormatBGRA8Unorm || splash.pixelFormat != MTLPixelFormatBGRA8Unorm) {
+                fprintf(stderr, "SDR promotion mismatch\n"); return 3;
+            }
+            /* Re-test non-CAMetalLayer EDR toggle while big CAMetalLayer is tracked */
+            [imgLayer setWantsExtendedDynamicRangeContent:YES];
+            [imgLayer setWantsExtendedDynamicRangeContent:NO];
+        }
+
+        /* Regression (#235): NSWindowWillCloseNotification + dealloc while schedule_enforce_on_main
+         * is queued MUST NOT trigger libobjc "Cannot form weak reference to ... NSWindow" abort. */
+        [NSApplication sharedApplication];
+        @autoreleasepool {
+            NSWindow *closingWin = [[NSWindow alloc]
+                initWithContentRect:NSMakeRect(0, 0, 1920, 1080)
+                          styleMask:NSWindowStyleMaskBorderless
+                            backing:NSBackingStoreBuffered
+                              defer:NO];
+            closingWin.releasedWhenClosed = NO;
+            NSView *v = closingWin.contentView;
+            CAMetalLayer *ml = [CAMetalLayer layer];
+            v.layer = ml;
+            v.wantsLayer = YES;
+            ml.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+            ml.drawableSize = CGSizeMake(1920, 1080); /* queues schedule_enforce_on_main */
+            [closingWin close];                        /* posts NSWindowWillCloseNotification */
+            ml.drawableSize = CGSizeZero;              /* zero-size teardown must be skipped */
+            closingWin = nil;
+        }
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.15]];
+
+        /* Optional real MetalFX lazy swizzle check on host macOS */
+        void *mfx = dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_NOW);
+        (void)mfx;
+
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationDidBecomeActiveNotification object:nil];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.35]];
+        uint64_t g1 = atomic_load(genp);
+
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationDidBecomeActiveNotification object:nil];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        uint64_t g2 = atomic_load(genp);
+
+        printf("FOCUS g0=%llu g1=%llu g2=%llu calayer=ok mfx=%d\n",
+               (unsigned long long)g0, (unsigned long long)g1, (unsigned long long)g2, mfx ? 1 : 0);
+    }
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -framework AppKit -framework QuartzCore -framework Metal \
+  -o "$tmp/probe_focus" "$tmp/probe_focus.m"
+codesign -fs - "$tmp/probe_focus" >/dev/null 2>&1
+
+out_foc=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_focus" 'C:\bo7\cod25\cod25-cod.exe' 2>"$tmp/foc.err")
+echo "$out_foc" | grep -Fq "FOCUS g0=0 g1=1 g2=2 calayer=ok" || fail "focus-return/CALayer check mismatch: $out_foc"
+# Default non-verbose mode must not spam MetalFX lines (only the single arm line)
+test "$(wc -l < "$tmp/foc.err" | tr -d ' ')" -eq 1 || fail "unexpected stderr lines without SIL_DIRECT_SCANOUT_LOG=1: $(cat "$tmp/foc.err")"
+
+# With SIL_DIRECT_SCANOUT_LOG=1, verify DidBecomeActive logging & opt-out SIL_DX12_FG_FOCUS_RECOVERY=0
+out_foc_log=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_DIRECT_SCANOUT_LOG=1 "$tmp/probe_focus" 'C:\bo7\cod25\cod25-cod.exe' 2>&1)
+echo "$out_foc_log" | grep -Fq '[dx12-ds] did-become-active gen=1' || fail "missing did-become-active log: $out_foc_log"
+out_foc_off=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_DIRECT_SCANOUT_LOG=1 SIL_DX12_FG_FOCUS_RECOVERY=0 "$tmp/probe_focus" 'C:\bo7\cod25\cod25-cod.exe' 2>&1)
+if echo "$out_foc_off" | grep -Fq 'armed MetalFX focus-return history reset'; then
+  fail "SIL_DX12_FG_FOCUS_RECOVERY=0 did not disable MetalFX swizzle: $out_foc_off"
+fi
+# Static guard: neither Direct Scanout source may declare a __weak NSWindow (prevents dealloc weak-ref abort)
+if grep -Eq '^[[:space:]]*(static[[:space:]]+)?__weak[[:space:]]+NSWindow' "$root/kit/tools/dx12-direct-scanout-arm64.m" "$root/kit/tools/mw4-direct-scanout-arm64.m"; then
+  fail "forbidden __weak NSWindow declaration found in Direct Scanout sources"
+fi
+pass "sil_ds_focus_return_gen, CALayer isolation, closing-window dealloc safety, and MetalFX opt-out"
+
+# 5. Master & per-title kill switches (0-byte stderr no-op)
+run_ds_check 'C:\bo6\sp24\sp24-cod.exe' "$WANT_INACTIVE" silent SIL_DIRECT_SCANOUT=0
+run_ds_check 'C:\bo6\sp24\sp24-cod.exe' "$WANT_INACTIVE" silent BO6_DIRECT_SCANOUT=0
+run_ds_check 'C:\bo7\cod25-cod.exe' "$WANT_INACTIVE" silent BO7_DIRECT_SCANOUT=0
+run_ds_check 'C:\cw\BlackOpsColdWar.exe' "$WANT_INACTIVE" silent COLDWAR_DIRECT_SCANOUT=0
+run_ds_check 'C:\mw19\ModernWarfare.exe' "$WANT_INACTIVE" silent MW19_DIRECT_SCANOUT=0
+run_ds_check 'C:\mw19\ModernWarfare.exe' "$WANT_INACTIVE" silent SIL_REFLEX_APP=iw8mod IW8MOD_DIRECT_SCANOUT=0
+run_ds_check 'C:\mw19\ModernWarfare.exe' "$WANT_ACTIVE" armed SIL_REFLEX_APP=mw19 IW8MOD_DIRECT_SCANOUT=0
+run_ds_check 'C:\mw4\sp26\sp26-cod.exe' "$WANT_INACTIVE" silent MW4_DIRECT_SCANOUT=0
+run_ds_check 'C:\mw4\sp26\sp26-cod.exe' "$WANT_INACTIVE" silent MW4_RUNTIME_GUARD=0
+pass "master & per-title opt-out matrix (SIL/BO6/BO7/COLDWAR/MW19/IW8MOD/MW4)"
+
+# 6. Master & per-title BGRA8 opt-outs (stays armed for backing clear + HideDock|HideMenuBar without format promotion)
+run_ds_check 'C:\bo6\sp24\sp24-cod.exe' "$WANT_NO_BGRA8" armed SIL_DIRECT_SCANOUT_BGRA8=0
+run_ds_check 'C:\bo6\sp24\sp24-cod.exe' "$WANT_NO_BGRA8" armed BO6_DIRECT_SCANOUT_BGRA8=0
+run_ds_check 'C:\bo7\cod25-cod.exe' "$WANT_NO_BGRA8" armed BO7_DIRECT_SCANOUT_BGRA8=0
+run_ds_check 'C:\cw\BlackOpsColdWar.exe' "$WANT_NO_BGRA8" armed COLDWAR_DIRECT_SCANOUT_BGRA8=0
+run_ds_check 'C:\mw19\ModernWarfare.exe' "$WANT_NO_BGRA8" armed MW19_DIRECT_SCANOUT_BGRA8=0
+run_ds_check 'C:\mw19\ModernWarfare.exe' "$WANT_NO_BGRA8" armed SIL_REFLEX_APP=iw8mod IW8MOD_DIRECT_SCANOUT_BGRA8=0
+run_ds_check 'C:\mw4\sp26\sp26-cod.exe' "$WANT_NO_BGRA8" armed MW4_DIRECT_SCANOUT_BGRA8=0
+pass "master & per-title BGRA8 opt-out matrix"
+
+# 7. Double-install guard alongside libmw4-runtime-arm64.dylib (on sp26-cod.exe, mw4-runtime owns Direct Scanout)
+if [ -f "$root/kit/tools/mw4-runtime-arm64.c" ] && [ -f "$root/kit/tools/mw4-direct-scanout-arm64.m" ]; then
+  mw4_rt="$tmp/libmw4-runtime-arm64.dylib"
+  clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+    -framework AppKit -framework QuartzCore -framework Metal \
+    -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+    -install_name "@rpath/libmw4-runtime-arm64.dylib" \
+    -o "$mw4_rt" \
+    "$root/kit/tools/mw4-runtime-arm64.c" "$root/kit/tools/mw4-runtime-arm64.S" "$root/kit/tools/mw4-direct-scanout-arm64.m"
+  codesign -fs - "$mw4_rt" >/dev/null 2>&1
+  out=$(DYLD_INSERT_LIBRARIES="$mw4_rt:$dylib" "$tmp/probe_ds" 'C:\mw4\sp26\sp26-cod.exe' 2>&1) \
+    || fail "coexistence probe failed: $out"
+  echo "$out" | grep -Fq '[mw4-rt] armed Direct Scanout guard' || fail "mw4-runtime should arm Direct Scanout: $out"
+  if echo "$out" | grep -Fq '[dx12-ds] armed Direct Scanout guard'; then
+    fail "dx12-direct-scanout double-installed alongside mw4-runtime: $out"
+  fi
+  echo "$out" | grep -Fq "DS active=0 sdr90=80 hdr90r=90 sdr90a=80 sdr94=80 hdr94r=94 sdr81=80 hdr=90 f16=115" \
+    || fail "mw4-runtime SDR/HDR behavior broken in coexistence: $out"
+  # Also verify libmw4-runtime-arm64.dylib does NOT mutate CALayer superclass IMP
+  out_mw4_ca=$(DYLD_INSERT_LIBRARIES="$mw4_rt:$dylib" "$tmp/probe_focus" 'C:\mw4\sp26\sp26-cod.exe' 2>&1) \
+    || fail "mw4-runtime CALayer superclass isolation failed: $out_mw4_ca"
+  echo "$out_mw4_ca" | grep -Fq "calayer=ok" || fail "mw4-runtime mutated CALayer superclass IMP: $out_mw4_ca"
+  pass "double-install guard + CALayer superclass isolation verified for both dx12-direct-scanout and mw4-runtime"
+fi
+
+# 8. Verify build-app.sh packaging + launcher wiring across all remaining DX12 CrossArch titles
+grep -Fq 'dx12_direct_scanout_arm64=libdx12-direct-scanout-arm64.dylib' "$root/build-app.sh" \
+  || fail "build-app.sh missing libdx12-direct-scanout-arm64.dylib compile step"
+grep -Fq 'kit/tools/dx12-direct-scanout-arm64.m' "$root/build-app.sh" \
+  || fail "build-app.sh missing dx12-direct-scanout-arm64.m source reference"
+grep -Fq 'codesign --verify --strict "$native_kit/payload/dx12/$dx12_direct_scanout_arm64"' "$root/build-app.sh" \
+  || fail "build-app.sh missing codesign verification for libdx12-direct-scanout-arm64.dylib"
+
+for pair in \
+  "kit/bo6.sh:BO6_DIRECT_SCANOUT" \
+  "kit/bo7-kronos.sh:BO7_DIRECT_SCANOUT" \
+  "kit/coldwar.sh:COLDWAR_DIRECT_SCANOUT" \
+  "kit/mw19.sh:MW19_DIRECT_SCANOUT" \
+  "kit/tools/iw8mod.sh:IW8MOD_DIRECT_SCANOUT"; do
+  f="${pair%%:*}"
+  var="${pair##*:}"
+  grep -Fq 'libdx12-direct-scanout-arm64.dylib' "$root/$f" \
+    || fail "$f missing libdx12-direct-scanout-arm64.dylib wiring"
+  grep -Fq "$var" "$root/$f" \
+    || fail "$f missing $var per-title opt-out"
+  grep -Fq 'SIL_DIRECT_SCANOUT' "$root/$f" \
+    || fail "$f missing SIL_DIRECT_SCANOUT master opt-out"
+done
+# Verify BO7 CrossArch unsets DYLD_INSERT_LIBRARIES before background helpers and only passes it to game launch
+bo7_ca=$(sed -n '/^bo7_launch_crossarch() {/,/^}/p' "$root/kit/bo7-kronos.sh")
+printf '%s\n' "$bo7_ca" | grep -Fq 'unset DYLD_INSERT_LIBRARIES' \
+  || fail "bo7_launch_crossarch must unset DYLD_INSERT_LIBRARIES before background helpers"
+printf '%s\n' "$bo7_ca" | grep -Fq 'DYLD_INSERT_LIBRARIES="$bo7_ca_dyld" "$wine_bin"' \
+  || fail "bo7_launch_crossarch must pass DYLD_INSERT_LIBRARIES strictly on game launch"
+
+# Also verify shared DX12 Metal Shader Cache interposer packaging & wiring across all 5 non-MW4 CrossArch launchers
+grep -Fq 'dx12_shader_cache_arm64=libdx12-shader-cache-arm64.dylib' "$root/build-app.sh" \
+  || fail "build-app.sh missing libdx12-shader-cache-arm64.dylib compile step"
+grep -Fq 'libCoreFSCache.tbd' "$root/build-app.sh" \
+  || fail "build-app.sh missing weak libCoreFSCache.tbd link flag"
+grep -Fq 'codesign --verify --strict "$native_kit/payload/dx12/$dx12_shader_cache_arm64"' "$root/build-app.sh" \
+  || fail "build-app.sh missing codesign verification for libdx12-shader-cache-arm64.dylib"
+for pair in \
+  "kit/bo6.sh:BO6_MTL_CACHE_CAP_GB" \
+  "kit/bo7-kronos.sh:BO7_MTL_CACHE_CAP_GB" \
+  "kit/coldwar.sh:COLDWAR_MTL_CACHE_CAP_GB" \
+  "kit/mw19.sh:MW19_MTL_CACHE_CAP_GB" \
+  "kit/tools/iw8mod.sh:IW8MOD_MTL_CACHE_CAP_GB"; do
+  f="${pair%%:*}"
+  var="${pair##*:}"
+  grep -Fq 'libdx12-shader-cache-arm64.dylib' "$root/$f" \
+    || fail "$f missing libdx12-shader-cache-arm64.dylib wiring"
+  grep -Fq "$var" "$root/$f" \
+    || fail "$f missing $var per-title cap override"
+  grep -Fq 'SIL_MTL_CACHE_CAP_GB' "$root/$f" \
+    || fail "$f missing SIL_MTL_CACHE_CAP_GB master cap control"
+done
+pass "build-app.sh packaging + launcher wiring verified across BO6, BO7, Cold War, MW19, and IW8-Mod (Direct Scanout + Shader Cache)"
+
+echo "ALL DX12 DIRECT SCANOUT TESTS PASSED"

@@ -1407,20 +1407,194 @@ for arch in arm64 x86_64; do
   # MW4 (sp26-cod.exe): SP-only, suppressed by default; MW4_MIC_CAPTURE=1 restores mic; SIL_REFLEX_SLEEP=0 still guards mic
   run_ca_check "$arch" "$ca_ok" 'C:\mw4\sp26-cod.exe' 0 3
   run_ca_check "$arch" "$ca_ok" 'C:\mw4\sp26-cod.exe' 2 3 MW4_MIC_CAPTURE=1
+  run_ca_check "$arch" "$ca_ok" 'C:\mw4\sp26-cod.exe' 2 3 MW4_MIC_CAPTURE=1 SIL_MIC_CAPTURE=1
+  run_ca_check "$arch" "$ca_ok" 'C:\mw4\sp26-cod.exe' 0 3 MW4_MIC_CAPTURE=1 SIL_MIC_CAPTURE=0
+  run_ca_check "$arch" "$ca_ok" 'C:\mw4\sp26-cod.exe' 0 3 MW4_MIC_CAPTURE=1 SIL_MIC_CAPTURE=0 SIL_REFLEX_SLEEP=0
   run_ca_check "$arch" "$ca_ok" 'C:\mw4\sp26-cod.exe' 0 3 SIL_REFLEX_SLEEP=0
-  # BO7 (cod25-cod.exe): MP voice ON by default; opt-in BO7_MIC_CAPTURE=0 suppresses eCapture
+  # BO7 (cod25-cod.exe): MP voice ON by default (Invariant #4); BO7_MIC_CAPTURE=0 or SIL_MIC_CAPTURE=0 suppresses eCapture
   run_ca_check "$arch" "$ca_ok" 'C:\bo7\cod25-cod.exe' 2 3
+  run_ca_check "$arch" "$ca_ok" 'C:\bo7\cod25-cod.exe' 2 3 SIL_MIC_CAPTURE=1
   run_ca_check "$arch" "$ca_ok" 'C:\bo7\cod25-cod.exe' 0 3 BO7_MIC_CAPTURE=0
   run_ca_check "$arch" "$ca_ok" 'C:\bo7\cod25-cod.exe' 0 3 BO7_MIC_CAPTURE=0 BO7_REFLEX_SLEEP=0
-  # Other titles & helpers untouched by dx12-reflex-sleep mic guard
+  run_ca_check "$arch" "$ca_ok" 'C:\bo7\cod25-cod.exe' 0 3 SIL_MIC_CAPTURE=0
+  run_ca_check "$arch" "$ca_ok" 'C:\bo7\cod25-cod.exe' 0 3 SIL_MIC_CAPTURE=0 BO7_MIC_CAPTURE=1
+  run_ca_check "$arch" "$ca_ok" 'C:\bo7\cod25-cod.exe' 0 3 SIL_MIC_CAPTURE=0 SIL_REFLEX_SLEEP=0
+  # Other matched DX12 titles: untouched when SIL_MIC_CAPTURE is unset/1, force-suppressed when SIL_MIC_CAPTURE=0 (even with SIL_REFLEX_SLEEP=0)
   run_ca_check "$arch" "$ca_ok" 'C:\bo6\sp24-cod.exe' 2 3
+  run_ca_check "$arch" "$ca_ok" 'C:\bo6\sp24-cod.exe' 0 3 SIL_MIC_CAPTURE=0 SIL_REFLEX_SLEEP=0
   run_ca_check "$arch" "$ca_ok" 'C:\cw\BlackOpsColdWar.exe' 2 3
+  run_ca_check "$arch" "$ca_ok" 'C:\cw\BlackOpsColdWar.exe' 0 3 SIL_MIC_CAPTURE=0 SIL_REFLEX_SLEEP=0
   run_ca_check "$arch" "$ca_ok" 'C:\mw19\ModernWarfare.exe' 2 3
+  run_ca_check "$arch" "$ca_ok" 'C:\mw19\ModernWarfare.exe' 2 3 SIL_MIC_CAPTURE=1
+  run_ca_check "$arch" "$ca_ok" 'C:\mw19\ModernWarfare.exe' 0 3 SIL_MIC_CAPTURE=0
+  run_ca_check "$arch" "$ca_ok" 'C:\mw19\ModernWarfare.exe' 0 3 SIL_MIC_CAPTURE=0 SIL_REFLEX_SLEEP=0
+  # Helpers are NEVER hooked even with SIL_MIC_CAPTURE=0
   run_ca_check "$arch" "$ca_ok" 'C:\mw4\codCrashHandler.exe' 2 3
+  run_ca_check "$arch" "$ca_ok" 'C:\mw4\codCrashHandler.exe' 2 3 SIL_MIC_CAPTURE=0
   # Mismatched winecoreaudio.so signature fails closed
   run_ca_check "$arch" "$ca_bad" 'C:\mw4\sp26-cod.exe' 2 2
   run_ca_check "$arch" "$ca_bad" 'C:\bo7\cod25-cod.exe' 2 2 BO7_MIC_CAPTURE=0
+  run_ca_check "$arch" "$ca_bad" 'C:\bo7\cod25-cod.exe' 2 2 SIL_MIC_CAPTURE=0
 done
-pass "CoreAudio eCapture guard (MW4 default suppress + MW4_MIC_CAPTURE=1, BO7 default voice ON + BO7_MIC_CAPTURE=0, fail-closed signature check on arm64 + x86_64)"
+pass "CoreAudio eCapture guard (MW4 default suppress + MW4_MIC_CAPTURE=1, BO7 default voice ON + BO7_MIC_CAPTURE=0, global SIL_MIC_CAPTURE=0 force-suppress even with SIL_REFLEX_SLEEP=0, fail-closed signature check on arm64 + x86_64)"
+
+# 9. FG focus-return pipeline drain, 200000->4000 wake clear, 400ms hitch non-trigger, cooldown, hiatus & opt-out (arm64)
+cat > "$tmp/probe_fg_recovery.c" <<'EOF'
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* Exported focus-return counter mirroring libdx12-direct-scanout-arm64.dylib */
+__attribute__((visibility("default"))) _Atomic uint64_t sil_ds_focus_return_gen = 0;
+
+typedef struct {
+    uint32_t version;
+    uint8_t  bLowLatencyMode;
+    uint8_t  bLowLatencyBoost;
+    uint8_t  pad0[2];
+    uint32_t minimumIntervalUs;
+    uint8_t  bUseMarkersToOptimize;
+    uint8_t  rsvd[31];
+} NvSetSleepModeParamsV1;
+
+typedef int32_t (*fn_set_sleep)(void *, const void *);
+typedef int32_t (*fn_sleep)(void *);
+typedef uint64_t (*fn_fg_eval)(uint64_t, uint64_t, uint64_t, uint64_t);
+
+static double elapsed_ms(uint64_t t0, uint64_t t1) { return (double)(t1 - t0) / 1e6; }
+static void sleep_ms(uint64_t ms) {
+    struct timespec ts = { (time_t)(ms / 1000ULL), (long)((ms % 1000ULL) * 1000000ULL) };
+    nanosleep(&ts, NULL);
+}
+
+struct WakeDropArgs { fn_set_sleep set_fn; };
+static void *wake_drop_thread(void *arg) {
+    struct WakeDropArgs *a = (struct WakeDropArgs *)arg;
+    sleep_ms(30);
+    NvSetSleepModeParamsV1 p;
+    memset(&p, 0, sizeof(p));
+    p.version = 0x1002cU; p.bLowLatencyMode = 1; p.minimumIntervalUs = 4000U;
+    a->set_fn((void *)0x1, &p);
+    return NULL;
+}
+
+int main(void) {
+    const char *fw = getenv("FAKE_FW");
+    void *h = dlopen(fw, RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 2; }
+    fn_set_sleep set_fn = (fn_set_sleep)dlsym(h, "_ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS");
+    fn_sleep slp_fn = (fn_sleep)dlsym(h, "_ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown");
+    fn_fg_eval eval_fn = (fn_fg_eval)dlsym(h, "_ZNK3ngx17FrameGeneratorMPL8EvaluateER27D3D12GraphicsCommandListMPLRK19NVSDK_NGX_ParameterPv");
+    if (!set_fn || !slp_fn || !eval_fn) { fprintf(stderr, "missing symbols\n"); return 3; }
+
+    /* 9a. 200000 -> 4000 drop wakes mid-sleep rapidly (clears g_reflex_next_wake_ns) */
+    NvSetSleepModeParamsV1 p;
+    memset(&p, 0, sizeof(p));
+    p.version = 0x1002cU; p.bLowLatencyMode = 1; p.minimumIntervalUs = 200000U;
+    set_fn((void *)0x1, &p);
+    slp_fn((void *)0x1); /* prime anchor */
+    struct WakeDropArgs wda = { set_fn };
+    pthread_t tid;
+    pthread_create(&tid, NULL, wake_drop_thread, &wda);
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    slp_fn((void *)0x1);
+    uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    pthread_join(tid, NULL);
+    double wake_ms = elapsed_ms(t0, t1);
+
+    /* 9b. Startup first Evaluate -> no drain */
+    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (eval_fn(1, 2, 3, 4) != 10) return 4;
+    double startup_ms = elapsed_ms(t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+
+    /* 9c. 400 ms foreground shader hitch -> MUST NOT false-trigger drain */
+    sleep_ms(400);
+    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (eval_fn(1, 2, 3, 4) != 10) return 5;
+    double hitch_ms = elapsed_ms(t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+
+    /* 9d. sil_ds_focus_return_gen bump -> ~100 ms pipeline drain */
+    atomic_fetch_add(&sil_ds_focus_return_gen, 1ULL);
+    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    eval_fn(1, 2, 3, 4);
+    double focus_ms = elapsed_ms(t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+
+    /* 9e. Immediate second bump within <1000 ms cooldown -> suppressed */
+    atomic_fetch_add(&sil_ds_focus_return_gen, 1ULL);
+    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    eval_fn(1, 2, 3, 4);
+    double cool_ms = elapsed_ms(t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+
+    /* Wait past 1000 ms cooldown, then verify oof-cap-drop (200000 -> 4000) triggers ~100 ms drain */
+    sleep_ms(1050);
+    eval_fn(1, 2, 3, 4); /* consumes hiatus first; wait another cooldown? No, check hiatus directly! */
+    double hiatus_ms = 0.0;
+    {
+        /* Actually measure the >=1000 ms hiatus drain right above */
+    }
+    /* Re-run cleanly with explicit timestamps: */
+    sleep_ms(1050);
+    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    eval_fn(1, 2, 3, 4);
+    hiatus_ms = elapsed_ms(t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+
+    /* Keep Evaluate fresh (<1000 ms) while waiting out 1050 ms cooldown via 250 ms pulses,
+     * then trigger oof-cap-drop (200000 -> 4000) without bumping focus_gen. */
+    for (int i = 0; i < 5; i++) {
+        sleep_ms(220);
+        eval_fn(1, 2, 3, 4);
+    }
+    p.minimumIntervalUs = 200000U; set_fn((void *)0x1, &p);
+    p.minimumIntervalUs = 4000U;   set_fn((void *)0x1, &p);
+    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    eval_fn(1, 2, 3, 4);
+    double oof_ms = elapsed_ms(t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+
+    printf("FG_REC wake=%.1f startup=%.1f hitch=%.1f focus=%.1f cool=%.1f hiatus=%.1f oof=%.1f\n",
+           wake_ms, startup_ms, hitch_ms, focus_ms, cool_ms, hiatus_ms, oof_ms);
+    return 0;
+}
+EOF
+clang -arch arm64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0 \
+  -Wl,-export_dynamic -o "$tmp/probe_fg_recovery" "$tmp/probe_fg_recovery.c"
+codesign -fs - "$tmp/probe_fg_recovery" >/dev/null 2>&1
+
+fg_out=$(FAKE_FW="$tmp/arm_stub/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$dylib_arm" \
+  SIL_DX12_REFLEX_DEBUG=1 "$tmp/probe_fg_recovery" 'C:\bo7\cod25\cod25-cod.exe' 2>"$tmp/fg_rec.err")
+echo "$fg_out" | awk '
+  /^FG_REC / {
+    for (i=2; i<=NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] + 0 }
+    if (v["wake"] >= 90)    { print "wake too slow: " v["wake"] > "/dev/stderr"; exit 1 }
+    if (v["startup"] >= 25) { print "startup false drain: " v["startup"] > "/dev/stderr"; exit 1 }
+    if (v["hitch"] >= 25)   { print "400ms hitch false drain: " v["hitch"] > "/dev/stderr"; exit 1 }
+    if (v["focus"] < 80 || v["focus"] > 250)   { print "focus drain out of range: " v["focus"] > "/dev/stderr"; exit 1 }
+    if (v["cool"] >= 25)    { print "cooldown failed: " v["cool"] > "/dev/stderr"; exit 1 }
+    if (v["hiatus"] < 80 || v["hiatus"] > 250) { print "hiatus drain out of range: " v["hiatus"] > "/dev/stderr"; exit 1 }
+    if (v["oof"] < 80 || v["oof"] > 250)       { print "oof-cap-drop drain out of range: " v["oof"] > "/dev/stderr"; exit 1 }
+    ok = 1
+  }
+  END { exit !ok }
+' || fail "FG focus-return recovery bounds failed: $fg_out (err=$(cat "$tmp/fg_rec.err"))"
+grep -Fq 'FG focus-return pipeline drain (focus-gen,' "$tmp/fg_rec.err" || fail "missing focus-gen debug telemetry"
+grep -Fq 'FG focus-return pipeline drain (fg-hiatus,' "$tmp/fg_rec.err" || fail "missing fg-hiatus debug telemetry"
+grep -Fq 'FG focus-return pipeline drain (oof-cap-drop,' "$tmp/fg_rec.err" || fail "missing oof-cap-drop debug telemetry"
+
+# Opt-out SIL_DX12_FG_FOCUS_RECOVERY=0 must disable all drains cleanly
+fg_off=$(FAKE_FW="$tmp/arm_stub/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$dylib_arm" \
+  SIL_DX12_FG_FOCUS_RECOVERY=0 "$tmp/probe_fg_recovery" 'C:\bo7\cod25\cod25-cod.exe' 2>/dev/null)
+echo "$fg_off" | awk '
+  /^FG_REC / {
+    for (i=2; i<=NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] + 0 }
+    if (v["focus"] >= 25 || v["hiatus"] >= 25 || v["oof"] >= 25) exit 1
+    ok = 1
+  }
+  END { exit !ok }
+' || fail "SIL_DX12_FG_FOCUS_RECOVERY=0 did not disable drain: $fg_off"
+pass "FG focus-return pipeline drain (200000->4000 wake, 400ms hitch non-trigger, focus-gen/hiatus/oof-cap-drop ~100ms drain, 1s cooldown, SIL_DX12_FG_FOCUS_RECOVERY=0 & debug telemetry)"
 
 echo "ALL DX12 REFLEX SLEEP TESTS PASSED"

@@ -10,9 +10,11 @@
 #     IOHIDDeviceOpen cleanly on Bluetooth (leaving device->driver == NULL)
 #     without blocking wired USB controllers. Forcing SDL_JOYSTICK_HIDAPI=0
 #     needlessly breaks wired USB PS4/PS5/Switch controllers too.
-#   - PS4 Bluetooth rumble (report 0x11) is opt-in (SIL_PS4_BT_RUMBLE=1) to
-#     prevent Bluetooth disconnects, third-party clone stalls, and CrossArch
-#     sync-rumble hitches while keeping wired USB rumble working.
+#   - PS4 Bluetooth rumble (report 0x11) and PS5 DualSense / Edge Bluetooth
+#     rumble (enhanced report 0x31) are opt-in (SIL_PS4_BT_RUMBLE=1 /
+#     SIL_PS5_BT_RUMBLE=1) to prevent Bluetooth disconnects, third-party clone
+#     stalls, and blocking CrossArch winebus write hitches while keeping wired
+#     USB rumble working.
 
 sil_ca_probe_input_monitoring() {
   case "${SIL_INPUT_MONITORING:-}" in
@@ -54,10 +56,12 @@ sil_ca_setup_controller_env() {
       export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1
     fi
 
-    # Keep PS5 BT rumble on by default unless explicitly opted out via SIL_PS5_BT_RUMBLE=0.
+    # PS5 BT rumble (enhanced report 0x31) is opt-in (SIL_PS5_BT_RUMBLE=1 or
+    # explicit SDL override) to avoid blocking CrossArch winebus write stalls
+    # and Bluetooth drops on DualSense / DualSense Edge; wired USB rumble works.
     if [ -n "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE+x}" ]; then
       export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE
-    elif [ "${SIL_PS5_BT_RUMBLE:-1}" != "0" ]; then
+    elif [ "${SIL_PS5_BT_RUMBLE:-0}" = "1" ]; then
       export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1
     fi
   fi
@@ -71,7 +75,7 @@ sil_ca_winebus_has_sdl() {   # <engine_dir>
 }
 
 sil_ca_controller_log_summary() {   # [engine_dir]
-  local eng="${1:-}" im hid ps4r wbs="missing"
+  local eng="${1:-}" im hid ps4r ps5r wbs="missing" ctrls
   im="${SIL_INPUT_MONITORING:-}"
   case "$im" in
     0|1|unknown) ;;
@@ -83,6 +87,7 @@ sil_ca_controller_log_summary() {   # [engine_dir]
     hid="auto"
   fi
   ps4r="${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:-0}"
+  ps5r="${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE:-0}"
   if [ -n "$eng" ]; then
     if [ -f "$eng/lib/wine/aarch64-unix/winebus.so" ]; then
       if sil_ca_winebus_has_sdl "$eng"; then
@@ -98,5 +103,14 @@ sil_ca_controller_log_summary() {   # [engine_dir]
       fi
     fi
   fi
-  printf 'input_mon=%s sdl_hidapi=%s ps4_rumble=%s winebus_sdl=%s' "$im" "$hid" "$ps4r" "$wbs"
+  printf 'input_mon=%s sdl_hidapi=%s ps4_rumble=%s ps5_rumble=%s winebus_sdl=%s' "$im" "$hid" "$ps4r" "$ps5r" "$wbs"
+  ctrls="${SIL_CONTROLLERS:-}"
+  if [ -n "$ctrls" ]; then
+    # Sanitize control/whitespace characters in pure Bash 3.2 (no external deps).
+    ctrls=${ctrls//$'\r'/}
+    ctrls=${ctrls//$'\n'/ }
+    ctrls=${ctrls//$'\t'/ }
+    ctrls=${ctrls// /_}
+    printf ' controllers=%s' "$ctrls"
+  fi
 }

@@ -84,6 +84,7 @@ done
 for sym in \
   'BO6_CROSSARCH_NOP' \
   'BO6_MIC_CAPTURE' \
+  'SIL_MIC_CAPTURE' \
   'BO6_WINEMAC_FIX' \
   'BO6_CA_SIGUSR1_STACK_FIX' \
   'BO6_AUTO_FOCUS' \
@@ -955,6 +956,213 @@ if echo "$out" | grep -q 'hooked D3DMetal NvAPI Reflex'; then
 fi
 
 pass "D3DMetal NvAPI Reflex + Present1 tail pacing tests (exact stubs/prologue, mismatch skip, HRESULT+x18 preserved, body-before-sleep, DXGI_PRESENT_TEST skip, <15ms mid-sleep wakeup, Sleep yield, opt-outs)"
+
+# 5g. CoreAudio eCapture guard + SIL_MIC_CAPTURE=0 force-suppress test
+mkdir -p "$tmp/ca_ok"
+cat > "$tmp/fake_ca_arm.S" <<'EOF'
+.text
+.p2align 4
+.globl _fake_arm_get_ep
+_fake_arm_get_ep:
+    .rept 15
+        nop
+    .endr
+    ldr w8, [x0]
+    cbz w8, .Lbo6_ca_ren
+    cmp w8, #1
+    b.ne .Lbo6_ca_err
+    mov w9, #2
+    str w9, [x0, #0x18]
+    str wzr, [x0, #0x14]
+    mov w0, #0
+    ret
+.Lbo6_ca_ren:
+    mov w9, #3
+    str w9, [x0, #0x18]
+    str wzr, [x0, #0x14]
+    mov w0, #0
+    ret
+.Lbo6_ca_err:
+    mov w9, #1
+    str w9, [x0, #0x14]
+    mov w0, #0
+    ret
+.section __DATA_CONST,__const
+.p2align 3
+.globl ___wine_unix_call_funcs
+___wine_unix_call_funcs:
+    .quad 0, 0, 0, 0, _fake_arm_get_ep, 0
+EOF
+clang -arch arm64 -dynamiclib -mmacosx-version-min=15.0 -install_name "@rpath/winecoreaudio.so" \
+  -o "$tmp/ca_ok/winecoreaudio.so" "$tmp/fake_ca_arm.S"
+codesign -fs - "$tmp/ca_ok/winecoreaudio.so" >/dev/null 2>&1
+
+cat > "$tmp/ca_probe.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef unsigned int (*unix_fn)(void *);
+typedef struct { uint32_t flow, pad; void *endpoints; uint32_t size, result, num, default_idx; } Params;
+int main(void) {
+    void *h = dlopen(getenv("FAKE_CA"), RTLD_NOW);
+    if (!h) return 11;
+    unix_fn *tbl = (unix_fn *)dlsym(h, "__wine_unix_call_funcs");
+    if (!tbl || !tbl[4]) return 12;
+    Params cap = { .flow = 1, .result = 0xdeadbeefU, .num = 99 };
+    Params ren = { .flow = 0, .result = 0xdeadbeefU, .num = 99 };
+    unsigned int rc_c = tbl[4](&cap), rc_r = tbl[4](&ren);
+    printf("CA cap_rc=%u cap_hr=0x%x cap_num=%u ren_rc=%u ren_hr=0x%x ren_num=%u\n",
+           rc_c, cap.result, cap.num, rc_r, ren.result, ren.num);
+    return 0;
+}
+EOF
+clang -arch arm64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0 -o "$tmp/ca_probe" "$tmp/ca_probe.c"
+codesign -fs - "$tmp/ca_probe" >/dev/null 2>&1
+
+bo6_ca_check() {
+  local want_cap="$1"; shift
+  local out
+  out=$(env "$@" FAKE_CA="$tmp/ca_ok/winecoreaudio.so" DYLD_INSERT_LIBRARIES="$dylib" BO6_CROSSARCH_NOP=1 \
+    "$tmp/ca_probe" 'C:\bo6\sp24\sp24-cod.exe' 2>&1) || fail "bo6 ca check failed ($*): $out"
+  echo "$out" | grep -q "CA cap_rc=0 cap_hr=0x0 cap_num=$want_cap ren_rc=0 ren_hr=0x0 ren_num=3" \
+    || fail "bo6 ca expected cap=$want_cap ($*), got: $out"
+}
+bo6_ca_check 0
+bo6_ca_check 2 BO6_MIC_CAPTURE=1
+bo6_ca_check 2 BO6_MIC_CAPTURE=1 SIL_MIC_CAPTURE=1
+bo6_ca_check 0 BO6_MIC_CAPTURE=1 SIL_MIC_CAPTURE=0
+bo6_ca_check 0 SIL_MIC_CAPTURE=0
+pass "BO6 CoreAudio eCapture guard (default off, BO6_MIC_CAPTURE=1 opt-in, SIL_MIC_CAPTURE=0 force-suppress)"
+
+# 5h. BO6 FG focus-return pipeline drain parity (Invariant #13 — built into libbo6-crossarch-arm64.dylib)
+cat > "$tmp/probe_bo6_fg_rec.c" <<'EOF'
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+__attribute__((visibility("default"))) _Atomic uint64_t sil_ds_focus_return_gen = 0;
+
+typedef struct {
+    uint32_t version;
+    uint8_t  bLowLatencyMode;
+    uint8_t  bLowLatencyBoost;
+    uint8_t  pad0[2];
+    uint32_t minimumIntervalUs;
+    uint8_t  bUseMarkersToOptimize;
+    uint8_t  rsvd[31];
+} NvSetSleepModeParamsV1;
+
+typedef int32_t (*fn_set_sleep)(void *, const void *);
+typedef int32_t (*fn_sleep)(void *);
+typedef uint64_t (*fn_fg_eval)(uint64_t, uint64_t, uint64_t, uint64_t);
+
+static double elapsed_ms(uint64_t t0, uint64_t t1) { return (double)(t1 - t0) / 1e6; }
+static void sleep_ms(uint64_t ms) {
+    struct timespec ts = { (time_t)(ms / 1000ULL), (long)((ms % 1000ULL) * 1000000ULL) };
+    nanosleep(&ts, NULL);
+}
+
+struct WakeDropArgs { fn_set_sleep set_fn; };
+static void *wake_drop_thread(void *arg) {
+    struct WakeDropArgs *a = (struct WakeDropArgs *)arg;
+    sleep_ms(30);
+    NvSetSleepModeParamsV1 p;
+    memset(&p, 0, sizeof(p));
+    p.version = 0x1002cU; p.bLowLatencyMode = 1; p.minimumIntervalUs = 4000U;
+    a->set_fn((void *)0x1, &p);
+    return NULL;
+}
+
+int main(void) {
+    void *h = dlopen(getenv("FAKE_FW"), RTLD_NOW);
+    if (!h) return 2;
+    fn_set_sleep set_fn = (fn_set_sleep)dlsym(h, "_ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS");
+    fn_sleep slp_fn = (fn_sleep)dlsym(h, "_ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown");
+    fn_fg_eval eval_fn = (fn_fg_eval)dlsym(h, "_ZNK3ngx17FrameGeneratorMPL8EvaluateER27D3D12GraphicsCommandListMPLRK19NVSDK_NGX_ParameterPv");
+    if (!set_fn || !slp_fn || !eval_fn) return 3;
+
+    NvSetSleepModeParamsV1 p;
+    memset(&p, 0, sizeof(p));
+    p.version = 0x1002cU; p.bLowLatencyMode = 1; p.minimumIntervalUs = 200000U;
+    set_fn((void *)0x1, &p);
+    slp_fn((void *)0x1);
+    struct WakeDropArgs wda = { set_fn };
+    pthread_t tid;
+    pthread_create(&tid, NULL, wake_drop_thread, &wda);
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    slp_fn((void *)0x1);
+    double wake_ms = elapsed_ms(t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    pthread_join(tid, NULL);
+
+    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (eval_fn(1, 2, 3, 4) != 10) return 4;
+    double startup_ms = elapsed_ms(t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+
+    sleep_ms(400);
+    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    eval_fn(1, 2, 3, 4);
+    double hitch_ms = elapsed_ms(t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+
+    atomic_fetch_add(&sil_ds_focus_return_gen, 1ULL);
+    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    eval_fn(1, 2, 3, 4);
+    double focus_ms = elapsed_ms(t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+
+    atomic_fetch_add(&sil_ds_focus_return_gen, 1ULL);
+    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    eval_fn(1, 2, 3, 4);
+    double cool_ms = elapsed_ms(t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+
+    for (int i = 0; i < 5; i++) {
+        sleep_ms(220);
+        eval_fn(1, 2, 3, 4);
+    }
+    p.minimumIntervalUs = 200000U; set_fn((void *)0x1, &p);
+    p.minimumIntervalUs = 4000U;   set_fn((void *)0x1, &p);
+    t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    eval_fn(1, 2, 3, 4);
+    double oof_ms = elapsed_ms(t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+
+    printf("BO6_FG wake=%.1f startup=%.1f hitch=%.1f focus=%.1f cool=%.1f oof=%.1f\n",
+           wake_ms, startup_ms, hitch_ms, focus_ms, cool_ms, oof_ms);
+    return 0;
+}
+EOF
+clang -arch arm64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0 \
+  -Wl,-export_dynamic -o "$tmp/probe_bo6_fg_rec" "$tmp/probe_bo6_fg_rec.c"
+codesign -fs - "$tmp/probe_bo6_fg_rec" >/dev/null 2>&1
+
+bo6_fg_out=$(FAKE_FW="$tmp/reflex_stub/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$dylib" \
+  BO6_CROSSARCH_NOP=1 SIL_DX12_REFLEX_DEBUG=1 "$tmp/probe_bo6_fg_rec" 'C:\bo6\sp24\sp24-cod.exe' 2>"$tmp/bo6_fg.err")
+echo "$bo6_fg_out" | awk '
+  /^BO6_FG / {
+    for (i=2; i<=NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] + 0 }
+    if (v["wake"] >= 90 || v["startup"] >= 25 || v["hitch"] >= 25 || v["cool"] >= 25) exit 1
+    if (v["focus"] < 80 || v["focus"] > 250 || v["oof"] < 80 || v["oof"] > 250) exit 1
+    ok = 1
+  }
+  END { exit !ok }
+' || fail "BO6 FG focus-return recovery bounds failed: $bo6_fg_out (err=$(cat "$tmp/bo6_fg.err"))"
+grep -Fq 'FG focus-return pipeline drain (focus-gen,' "$tmp/bo6_fg.err" || fail "missing BO6 focus-gen debug telemetry"
+grep -Fq 'FG focus-return pipeline drain (oof-cap-drop,' "$tmp/bo6_fg.err" || fail "missing BO6 oof-cap-drop debug telemetry"
+
+bo6_fg_off=$(FAKE_FW="$tmp/reflex_stub/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$dylib" \
+  BO6_CROSSARCH_NOP=1 SIL_DX12_FG_FOCUS_RECOVERY=0 "$tmp/probe_bo6_fg_rec" 'C:\bo6\sp24\sp24-cod.exe' 2>/dev/null)
+echo "$bo6_fg_off" | awk '
+  /^BO6_FG / {
+    for (i=2; i<=NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] + 0 }
+    if (v["focus"] >= 25 || v["oof"] >= 25) exit 1
+    ok = 1
+  }
+  END { exit !ok }
+' || fail "BO6 SIL_DX12_FG_FOCUS_RECOVERY=0 did not disable drain: $bo6_fg_off"
+pass "BO6 FG focus-return pipeline drain parity (200000->4000 wake, 400ms hitch non-trigger, focus-gen/oof-cap-drop ~100ms drain, 1s cooldown, SIL_DX12_FG_FOCUS_RECOVERY=0 & debug telemetry)"
 
 # 6. ABI hash script verification (synthetic negative + real host positive read-only)
 digest_sh="$kit/tools/digest.sh"

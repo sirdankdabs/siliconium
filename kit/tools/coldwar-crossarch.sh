@@ -83,7 +83,16 @@ coldwar_graphics() {
   # Mirror MW2019's ARM64 defaults without reading or saving its preferences.
   local drawables=2 cores fast_ir=0 cpu_brand="" gen="" nan_def=0 os_build="" suffix
   local gdir="${gptk:-${home:-}/cache/gptk4}"
+  local m4_opt_dylib="" eff_stage_bc=0 eff_sbm_tag="" raw_rm=""
+  local mem_bytes="" gfx_mem_gb="" raw_vram_mb="" vram_is_auto=0
+  if [ -n "${coldwar_auto_vram_mb:-}" ] && [ "${SIL_VRAM_BUDGET_MB:-}" = "$coldwar_auto_vram_mb" ]; then
+    unset SIL_VRAM_BUDGET_MB
+  fi
   coldwar_metalfx_degraded=0
+  coldwar_eff_m4opt=0
+  coldwar_eff_rm=""
+  coldwar_eff_vram_cap=""
+  coldwar_auto_vram_mb=""
   cpu_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)
   if [ "$cpu_brand" = "Apple M1 Pro" ] &&
      [ "$(sysctl -n hw.memsize 2>/dev/null || true)" = 17179869184 ] &&
@@ -128,6 +137,84 @@ coldwar_graphics() {
     export D3DM_FLUSH_POS_INF_TO_NAN="${COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN:-$nan_def}"
     export D3DM_POSITION_INVARIANCE="${COLDWAR_D3DM_POSITION_INVARIANCE:-0}"
   fi
+  local rgb32="${COLDWAR_D3DM_RGB32_TYPED_BUFFERS:-${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-0}}"
+  case "$rgb32" in
+    0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$rgb32" ;;
+    *)   export D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0 ;;
+  esac
+  # Shared Metal 4 optimizer interposer (libdx12-metal4-opt-arm64.dylib):
+  #   - Per-stage D3DM_BOUNDS_CHECK (SIL_BC_STAGE_MASK=0x100 = Compute-only bc=1,
+  #     Graphics bc=0; opt-out COLDWAR_STAGE_BC=0 / SIL_STAGE_BC=0 / COLDWAR_METAL4_OPT=0).
+  #   - MetalFX reactiveMaskMode=0 (opt-out COLDWAR_MTLFX_REACTIVE_MODE=2|off).
+  m4_opt_dylib="${kit:+${kit}/payload/dx12/libdx12-metal4-opt-arm64.dylib}"
+  if [ "${COLDWAR_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] &&
+     [ -n "$m4_opt_dylib" ] && [ -f "$m4_opt_dylib" ]; then
+    coldwar_eff_m4opt=1
+    if [ "${D3DM_BOUNDS_CHECK:-1}" = 1 ] && [ "${COLDWAR_STAGE_BC:-${SIL_STAGE_BC:-1}}" != 0 ]; then
+      eff_stage_bc=1
+      export SIL_BC_STAGE_MASK="${COLDWAR_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
+      eff_sbm_tag=$(printf '%s' "${SIL_BC_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z,+| ' 'a-z____' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9_' | /usr/bin/cut -c1-16)
+      [ -n "$eff_sbm_tag" ] || eff_sbm_tag="100"
+    else
+      unset SIL_BC_STAGE_MASK
+    fi
+    if [ "${D3DM_ENABLE_METALFX:-0}" = 1 ]; then
+      raw_rm="${COLDWAR_MTLFX_REACTIVE_MODE:-${SIL_MTLFX_REACTIVE_MODE:-0}}"
+      case "$raw_rm" in
+        0|1)
+          coldwar_eff_rm="$raw_rm"
+          export SIL_MTLFX_REACTIVE_MODE="$coldwar_eff_rm"
+          ;;
+        auto|AUTO)
+          coldwar_eff_rm="0"
+          export SIL_MTLFX_REACTIVE_MODE="0"
+          ;;
+        *)
+          unset SIL_MTLFX_REACTIVE_MODE
+          ;;
+      esac
+    else
+      unset SIL_MTLFX_REACTIVE_MODE
+    fi
+    mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo "")
+    case "$mem_bytes" in
+      ''|*[!0-9]*) gfx_mem_gb="${mem_gb:-16}" ;;
+      *)           gfx_mem_gb=$(( (mem_bytes + 536870912) / 1073741824 )) ;;
+    esac
+    case "$gfx_mem_gb" in ''|*[!0-9]*) gfx_mem_gb=16 ;; esac
+    if [ -n "${COLDWAR_VRAM_BUDGET_MB:-}" ]; then
+      raw_vram_mb="$COLDWAR_VRAM_BUDGET_MB"
+    elif [ -n "${CW_VRAM_BUDGET_MB:-}" ]; then
+      raw_vram_mb="$CW_VRAM_BUDGET_MB"
+    elif [ -n "${SIL_VRAM_BUDGET_MB:-}" ]; then
+      raw_vram_mb="$SIL_VRAM_BUDGET_MB"
+    else
+      vram_is_auto=1
+      if [ "$gfx_mem_gb" -le 12 ]; then
+        raw_vram_mb="3584"
+      elif [ "$gfx_mem_gb" -le 16 ]; then
+        raw_vram_mb="6144"
+      elif [ "$gfx_mem_gb" -le 20 ]; then
+        raw_vram_mb="8192"
+      fi
+    fi
+    case "$raw_vram_mb" in
+      ''|0|off|OFF|*[!0-9]*)
+        unset SIL_VRAM_BUDGET_MB
+        ;;
+      *)
+        if [ "$raw_vram_mb" -ge 2048 ] && [ "$raw_vram_mb" -le 131072 ]; then
+          coldwar_eff_vram_cap="$raw_vram_mb"
+          export SIL_VRAM_BUDGET_MB="$coldwar_eff_vram_cap"
+          [ "$vram_is_auto" = 1 ] && coldwar_auto_vram_mb="$coldwar_eff_vram_cap"
+        else
+          unset SIL_VRAM_BUDGET_MB
+        fi
+        ;;
+    esac
+  else
+    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB
+  fi
   if [ -n "${COLDWAR_D3DM_EXE_OVERRIDE:-}" ]; then
     export D3DM_EXE_OVERRIDE="$COLDWAR_D3DM_EXE_OVERRIDE"
   elif [ "${COLDWAR_FLUSH_FRAG_NAN:-1}" != 0 ]; then
@@ -142,6 +229,9 @@ coldwar_graphics() {
   suffix="io.siliconium.coldwar.crossarch.mtl${D3DM_MTL4}"
   if [ "$fast_ir" = 1 ]; then suffix="${suffix}.fast"
   elif [ "${D3DM_BOUNDS_CHECK:-1}" = 0 ]; then suffix="${suffix}.bc0"; fi
+  if [ "$eff_stage_bc" = 1 ]; then
+    suffix="${suffix}.sbm${eff_sbm_tag}"
+  fi
   if [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != 0 ] || [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != 0 ]; then
     suffix="${suffix}.nan1"
   fi
@@ -156,6 +246,9 @@ coldwar_graphics() {
   fi
   if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
     suffix="${suffix}.opt1"
+  fi
+  if [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
+    suffix="${suffix}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
   fi
   os_build=$(coldwar_os_build)
   if [ -n "$os_build" ]; then
@@ -258,9 +351,17 @@ coldwar_prepare_engine() (
 coldwar_server() {
   # Same Wine 12 msync recovery as MW19/MW4. Only the private wineserver
   # receives the recovery library. It is never inherited by game or manager.
+  # Redirect wineserver stderr to /dev/null by default (matching MW4/BO6/BO7)
+  # so repeated msync pool warnings cannot spam multi-GB logs; opt-in via
+  # COLDWAR_MSYNC_LOG=1 to log to $log.
   local recovery="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
+  local ws_log="/dev/null" mlog=""
+  if [ "${COLDWAR_MSYNC_LOG:-0}" = 1 ]; then
+    ws_log="${log:-/dev/null}"
+    mlog="1"
+  fi
   local rc=0
-  sil_ca_start_wineserver "$WINESERVER" -p5 "$recovery" "${COLDWAR_MSYNC_FIX:-1}" "$log" || rc=$?
+  sil_ca_start_wineserver "$WINESERVER" -p5 "$recovery" "${COLDWAR_MSYNC_FIX:-1}" "$ws_log" "$mlog" || rc=$?
   # The per-prefix server already running for T9 returns 2.
   case "$rc" in 0|2) cw_server_started=1 ;; *) die "Could not start Cold War's Wine server." ;; esac
 }

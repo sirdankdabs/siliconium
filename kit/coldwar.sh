@@ -109,7 +109,7 @@ unset DYLD_INSERT_LIBRARIES CX_ROOT WINELOADER ROSETTA_ADVERTISE_AVX D3DM_MAX_FP
 wine="$engine/bin/wine"
 export PATH="$engine/bin:$PATH" WINESERVER="$engine/bin/wineserver" WINEDLLPATH="$engine/lib/wine"
 export WINEARCH=win64 WINEESYNC=1 WINEMSYNC=1 WINE_MAC_MOUSELOOK="${WINE_MAC_MOUSELOOK:-2}"
-export GST_REGISTRY_1_0="$cache/gstreamer-registry.bin" WINEDEBUG="${WINEDEBUG:--all,err+all}"
+export GST_REGISTRY_1_0="$cache/gstreamer-registry.bin" WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
 export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal CX_APPLEGPTK_LIBD3DSHARED_PATH="$engine/lib/external/libd3dshared.dylib"
 coldwar_graphics
@@ -135,10 +135,12 @@ log="$home/logs/coldwar/latest.log"
 if [ -s "$log" ]; then cp -f "$log" "$home/logs/coldwar/previous.log" || true; fi
 printf 'Cold War | macOS %s | Wine ARM64 | GPTK 4 CrossArchitecture | MTL4=%s | drawables=%s | MetalFX=%s | FPS=%s\n' \
   "$os" "$D3DM_MTL4" "$WINE_METAL_MAX_DRAWABLES" "$D3DM_ENABLE_METALFX" "$fps" > "$log"
-printf 'Runtime %s | %s | T9=%s | ABI=%s | res=%s | hw=M%s/%sGB/%sgpu(T%s)/%sp | w=%s | vram=%s | fastIR=%s | bounds=%s | nan=%s,%s | pi=%s | mic=%s | ov=%s | %s | cache=%s\n' \
+printf 'Runtime %s | %s | T9=%s | ABI=%s | res=%s | hw=M%s/%sGB/%sgpu(T%s)/%sp | w=%s | vram=%s | fastIR=%s | bounds=%s | sbm=%s | rgb32=%s | m4opt=%s | rm=%s | vram_cap=%s | nan=%s,%s | pi=%s | mic=%s | ov=%s | %s | cache=%s\n' \
   "$("$wine" --version)" "${gptk4_ver:-GPTK 4}" "${COLDWAR_T9:-1}" \
   "${ca_abi:-standard}" "$target_res" "$chip_gen" "$mem_gb" "$gpu_cores" "$gpu_tier" "$pcores" \
   "$workers" "$vram_scale" "${COLDWAR_D3DM_FAST_IR:-0}" "$D3DM_BOUNDS_CHECK" \
+  "${SIL_BC_STAGE_MASK:-off}" "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default}" \
+  "${coldwar_eff_m4opt:-0}" "${coldwar_eff_rm:-off}" "${coldwar_eff_vram_cap:-off}" \
   "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" "$D3DM_POSITION_INVARIANCE" \
   "${COLDWAR_MIC_CAPTURE:-0}" "${D3DM_EXE_OVERRIDE:-none}" \
   "$(sil_ca_controller_log_summary "$engine")" "${DIRHELPER_USER_DIR_SUFFIX:-}" >> "$log"
@@ -192,7 +194,7 @@ if [ "${COLDWAR_T9:-1}" = 1 ]; then
   if [ "$t9_open" = 0 ]; then
     echo "==> Opening T9 Mod Manager"
     coldwar_server
-    (cd "$manager" && exec env -u DIRHELPER_USER_DIR_SUFFIX "$wine" 'C:\T9Mod\T9ModManager.exe') </dev/null >"$home/logs/coldwar/t9.log" 2>&1 &
+    (cd "$manager" && exec env -u DIRHELPER_USER_DIR_SUFFIX -u SIL_BC_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB "$wine" 'C:\T9Mod\T9ModManager.exe') </dev/null >"$home/logs/coldwar/t9.log" 2>&1 &
     manager_pid=$!
     sleep 3
     kill -0 "$manager_pid" 2>/dev/null || die "T9 Mod Manager closed. See logs/coldwar/t9.log or choose Play without T9 Mod."
@@ -222,12 +224,25 @@ game_started=1
 rc=0
 ca_nop_dylib="$kit/payload/coldwar/libcoldwar-crossarch-arm64.dylib"
 reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-arm64.dylib"
+ds_dylib="$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib"
+sc_dylib="$kit/payload/dx12/libdx12-shader-cache-arm64.dylib"
+m4_opt_dylib="$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
+eff_sc_cap="${COLDWAR_MTL_CACHE_CAP_GB:-${SIL_MTL_CACHE_CAP_GB:-4}}"
 cw_dyld=""
 if [ "${COLDWAR_CROSSARCH_NOP:-1}" != 0 ] && [ -f "$ca_nop_dylib" ]; then
   cw_dyld="$ca_nop_dylib"
 fi
 if [ "${COLDWAR_REFLEX_SLEEP:-1}" != 0 ] && [ "${SIL_REFLEX_SLEEP:-1}" != 0 ] && [ -f "$reflex_dylib" ]; then
   cw_dyld="${cw_dyld:+${cw_dyld}:}$reflex_dylib"
+fi
+if [ "${COLDWAR_DIRECT_SCANOUT:-1}" != 0 ] && [ "${SIL_DIRECT_SCANOUT:-1}" != 0 ] && [ -f "$ds_dylib" ]; then
+  cw_dyld="${cw_dyld:+${cw_dyld}:}$ds_dylib"
+fi
+if [ "$eff_sc_cap" != 0 ] && [ "${SIL_MTL_CACHE_CAP_GB:-4}" != 0 ] && [ -f "$sc_dylib" ]; then
+  cw_dyld="${cw_dyld:+${cw_dyld}:}$sc_dylib"
+fi
+if [ "${COLDWAR_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] && [ -f "$m4_opt_dylib" ]; then
+  cw_dyld="${cw_dyld:+${cw_dyld}:}$m4_opt_dylib"
 fi
 cw_attempt=1
 while :; do
@@ -237,6 +252,7 @@ while :; do
   if [ -n "$cw_dyld" ]; then
     SIL_CW_CA_ABI="$ca_abi" \
     SIL_REFLEX_EXE="BlackOpsColdWar.exe" \
+    SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" \
     COLDWAR_BINK_FIX="${COLDWAR_BINK_FIX:-0}" \
     COLDWAR_DISCORD_VEH="${COLDWAR_DISCORD_VEH:-1}" \
     COLDWAR_SKIP_TESS="${COLDWAR_SKIP_TESS:-0}" \

@@ -52,6 +52,7 @@
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -99,9 +100,14 @@ _Static_assert(__builtin_offsetof(NvGetSleepStatusParamsV1, rsvd0) == 12, "GetSl
 
 #define DX12_NV_SET_SLEEP_MODE_PARAMS_VER1   0x1002cU
 #define DX12_NV_GET_SLEEP_STATUS_PARAMS_VER1 0x10088U
-#define DX12_REFLEX_MAX_INTERVAL_US          1000000U   /* >= 1 FPS safety floor */
-#define DX12_REFLEX_SLEEP_CHUNK_NS           8000000ULL /* <= 8 ms instant Cmd+Tab wakeup */
+#define DX12_REFLEX_MAX_INTERVAL_US          1000000U     /* >= 1 FPS safety floor */
+#define DX12_REFLEX_SLEEP_CHUNK_NS           8000000ULL   /* <= 8 ms instant Cmd+Tab wakeup */
 #define DX12_REFLEX_YIELD_WINDOW_NS          500000000ULL /* 500 ms yield to Sleep or Metal FG */
+#define DX12_FG_OOF_THRESH_US                50000U       /* <= 20 FPS out-of-focus cap */
+#define DX12_FG_HIATUS_FALLBACK_NS           1000000000ULL /* >= 1000 ms fallback hiatus */
+#define DX12_FG_DRAIN_COOLDOWN_NS            1000000000ULL /* >= 1000 ms drain cooldown */
+#define DX12_FG_DRAIN_DURATION_NS            100000000ULL  /* 100 ms evalWorker pipeline drain */
+#define DX12_FG_DRAIN_CHUNK_NS               10000000ULL   /* 10 ms interruptible chunks */
 
 #if defined(__aarch64__)
 extern void dx12_nvapi_set_sleep_mode_tramp(void);
@@ -137,9 +143,11 @@ typedef struct {
 } WineCaEndpointIdsParams;
 
 static int                   g_debug_enabled = 0;
+static int                   g_fg_recovery_enabled = 1;
 static atomic_int            g_patched = 0;
 static int                   g_mic_suppress = 0;
 static int                   g_mic_is_bo7 = 0;
+static int                   g_mic_forced_off = 0;
 static atomic_int            g_ca_mic_patched = 0;
 static wine_unix_call_fn     g_orig_ca_get_endpoint_ids = NULL;
 static atomic_uint           g_reflex_min_interval_us = 0;
@@ -152,6 +160,29 @@ static atomic_uint           g_reflex_sleep_logged = 0;
 static atomic_uint           g_reflex_sleep_paced_logged = 0;
 static atomic_uint           g_reflex_present_paced_logged = 0;
 static atomic_uint           g_reflex_fg_logged = 0;
+
+/* Automatic FG focus-return pipeline drain state */
+static atomic_uintptr_t      g_ds_focus_gen_ptr = 0;
+static atomic_int            g_ds_focus_gen_probed = 0;
+static atomic_uint_least64_t g_fg_last_seen_focus_gen = 0;
+static atomic_uint           g_fg_focus_drain_pending = 0;
+static atomic_uint_least64_t g_fg_last_drain_ns = 0;
+
+/* Diagnostic telemetry (locked & active ONLY when g_debug_enabled != 0) */
+static os_unfair_lock        g_dbg_lock = OS_UNFAIR_LOCK_INIT;
+static uint64_t              g_dbg_last_present_ns = 0;
+static uint64_t              g_dbg_last_eval_ns = 0;
+static uint64_t              g_dbg_window_start_ns = 0;
+static uint32_t              g_dbg_present_cnt = 0;
+static uint32_t              g_dbg_present_short_cnt = 0;
+static uint64_t              g_dbg_present_sum_us = 0;
+static uint64_t              g_dbg_present_min_us = UINT64_MAX;
+static uint64_t              g_dbg_present_max_us = 0;
+static uint32_t              g_dbg_eval_cnt = 0;
+static uint64_t              g_dbg_eval_sum_us = 0;
+static uint64_t              g_dbg_eval_max_us = 0;
+static uint32_t              g_dbg_trace_presents = 0;
+static uint32_t              g_dbg_trace_evals = 0;
 
 int32_t dx12_nvapi_set_sleep_mode_c(void *dev, const void *params_ptr);
 int32_t dx12_nvapi_get_sleep_status_c(void *dev, void *params_ptr);
@@ -220,6 +251,9 @@ static int is_disallowed_helper(const char *arg)
             strcasestr(leaf, "cmd.exe") ||
             strcasestr(leaf, "start.exe") ||
             strcasestr(leaf, "rundll32.exe") ||
+            strcasecmp(leaf, "cmd") == 0 ||
+            strcasecmp(leaf, "start") == 0 ||
+            strcasecmp(leaf, "rundll32") == 0 ||
             strcasestr(leaf, "msiexec") ||
             strcasestr(leaf, "winecfg") ||
             strcasestr(leaf, "winepath") ||
@@ -294,6 +328,13 @@ static const char *find_matched_leaf(void)
 static int should_suppress_mic(const char *leaf)
 {
     if (!leaf) return 0;
+    /* Global macOS Microphone TCC / user-skip gate: when Siliconium exports
+     * SIL_MIC_CAPTURE=0 (Microphone not authorized or explicitly kept off),
+     * unconditionally suppress CoreAudio eCapture across every matched title so
+     * Wine never triggers a freezing mid-game TCC sheet behind fullscreen. */
+    if (env_is_zero("SIL_MIC_CAPTURE")) {
+        return 1;
+    }
     if (strcasecmp(leaf, "sp26-cod.exe") == 0) {
         /* SP-only MW4: suppress unused mic capture by default unless MW4_MIC_CAPTURE=1 */
         const char *mc = getenv("MW4_MIC_CAPTURE");
@@ -382,7 +423,102 @@ static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, 
     return 0;
 }
 
-/* --- Shared Reflex sleep pacing core --- */
+/* --- Shared Reflex sleep pacing & FG focus-return drain core --- */
+static const _Atomic uint64_t *dx12_get_ds_focus_gen_ptr(void)
+{
+    uintptr_t p = atomic_load_explicit(&g_ds_focus_gen_ptr, memory_order_acquire);
+    if (p != 0U) return (const _Atomic uint64_t *)p;
+    if (atomic_exchange_explicit(&g_ds_focus_gen_probed, 1, memory_order_acq_rel) == 0) {
+        void *sym = dlsym(RTLD_DEFAULT, "sil_ds_focus_return_gen");
+        if (sym) {
+            atomic_store_explicit(&g_ds_focus_gen_ptr, (uintptr_t)sym, memory_order_release);
+            return (const _Atomic uint64_t *)sym;
+        }
+    }
+    return NULL;
+}
+
+static void dx12_dbg_maybe_flush_locked(uint64_t now)
+{
+    if (g_dbg_window_start_ns == 0ULL) {
+        g_dbg_window_start_ns = now;
+        return;
+    }
+    if (now < g_dbg_window_start_ns || (now - g_dbg_window_start_ns) < 2000000000ULL) {
+        return;
+    }
+    if (g_dbg_present_cnt > 0U || g_dbg_eval_cnt > 0U) {
+        double p_min = (g_dbg_present_cnt > 0U && g_dbg_present_min_us != UINT64_MAX)
+                           ? ((double)g_dbg_present_min_us / 1000.0) : 0.0;
+        double p_avg = (g_dbg_present_cnt > 0U)
+                           ? ((double)g_dbg_present_sum_us / (1000.0 * (double)g_dbg_present_cnt)) : 0.0;
+        double p_max = (g_dbg_present_cnt > 0U)
+                           ? ((double)g_dbg_present_max_us / 1000.0) : 0.0;
+        double e_avg = (g_dbg_eval_cnt > 0U)
+                           ? ((double)g_dbg_eval_sum_us / (1000.0 * (double)g_dbg_eval_cnt)) : 0.0;
+        double e_max = (g_dbg_eval_cnt > 0U)
+                           ? ((double)g_dbg_eval_max_us / 1000.0) : 0.0;
+        uint32_t cur_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_relaxed);
+        fprintf(stderr,
+                "[dx12-reflex] cadence 2s: presents=%u (short<4ms=%u min=%.1fms avg=%.1fms max=%.1fms) "
+                "evals=%u (avg=%.1fms max=%.1fms) minIntervalUs=%u\n",
+                (unsigned)g_dbg_present_cnt, (unsigned)g_dbg_present_short_cnt,
+                p_min, p_avg, p_max,
+                (unsigned)g_dbg_eval_cnt, e_avg, e_max, (unsigned)cur_us);
+        fflush(stderr);
+    }
+    g_dbg_window_start_ns = now;
+    g_dbg_present_cnt = 0U;
+    g_dbg_present_short_cnt = 0U;
+    g_dbg_present_sum_us = 0ULL;
+    g_dbg_present_min_us = UINT64_MAX;
+    g_dbg_present_max_us = 0ULL;
+    g_dbg_eval_cnt = 0U;
+    g_dbg_eval_sum_us = 0ULL;
+    g_dbg_eval_max_us = 0ULL;
+}
+
+static void dx12_dbg_record_eval(uint64_t now)
+{
+    os_unfair_lock_lock(&g_dbg_lock);
+    uint64_t dt_us = 0ULL;
+    if (g_dbg_last_eval_ns != 0ULL && now >= g_dbg_last_eval_ns) {
+        dt_us = (now - g_dbg_last_eval_ns) / 1000ULL;
+        g_dbg_eval_cnt++;
+        g_dbg_eval_sum_us += dt_us;
+        if (dt_us > g_dbg_eval_max_us) g_dbg_eval_max_us = dt_us;
+        if (g_dbg_trace_evals > 0U) {
+            g_dbg_trace_evals--;
+            fprintf(stderr, "[dx12-reflex] post-drain Evaluate dt=%.1fms\n", (double)dt_us / 1000.0);
+            fflush(stderr);
+        }
+    }
+    g_dbg_last_eval_ns = now;
+    dx12_dbg_maybe_flush_locked(now);
+    os_unfair_lock_unlock(&g_dbg_lock);
+}
+
+static void dx12_dbg_record_present(uint64_t now)
+{
+    os_unfair_lock_lock(&g_dbg_lock);
+    if (g_dbg_last_present_ns != 0ULL && now >= g_dbg_last_present_ns) {
+        uint64_t dt_us = (now - g_dbg_last_present_ns) / 1000ULL;
+        g_dbg_present_cnt++;
+        if (dt_us < 4000ULL) g_dbg_present_short_cnt++;
+        g_dbg_present_sum_us += dt_us;
+        if (dt_us < g_dbg_present_min_us) g_dbg_present_min_us = dt_us;
+        if (dt_us > g_dbg_present_max_us) g_dbg_present_max_us = dt_us;
+        if (g_dbg_trace_presents > 0U) {
+            g_dbg_trace_presents--;
+            fprintf(stderr, "[dx12-reflex] post-drain Present1 dt=%.1fms\n", (double)dt_us / 1000.0);
+            fflush(stderr);
+        }
+    }
+    g_dbg_last_present_ns = now;
+    dx12_dbg_maybe_flush_locked(now);
+    os_unfair_lock_unlock(&g_dbg_lock);
+}
+
 static void dx12_reflex_pace_now(uint32_t min_us)
 {
     if (min_us == 0U) {
@@ -401,9 +537,10 @@ static void dx12_reflex_pace_now(uint32_t min_us)
 
     uint64_t deadline = base_ns + interval_ns;
     uint64_t cur_interval_ns = interval_ns;
+    uint32_t cur_us = min_us;
     for (;;) {
-        uint32_t cur_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_acquire);
-        if (cur_us == 0U) {
+        cur_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_acquire);
+        if (cur_us == 0U || cur_us < min_us) {
             atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
             return;
         }
@@ -449,13 +586,23 @@ int32_t dx12_nvapi_set_sleep_mode_c(void *dev, const void *params_ptr)
 
     uint32_t prev_us = atomic_exchange_explicit(&g_reflex_min_interval_us, eff_us, memory_order_acq_rel);
     uint32_t prev_ll = atomic_exchange_explicit(&g_reflex_low_latency, ll, memory_order_acq_rel);
-    if (eff_us == 0U) {
+    if (eff_us == 0U || eff_us < prev_us) {
         atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
     }
 
+    /* Zero-false-positive focus-return trigger: cap dropped out of >=50 ms
+     * (<=20 FPS MaxFpsOutOfFocus) after FG was already active in this session. */
+    if (g_fg_recovery_enabled &&
+        prev_us >= DX12_FG_OOF_THRESH_US &&
+        eff_us < DX12_FG_OOF_THRESH_US &&
+        atomic_load_explicit(&g_reflex_last_fg_ns, memory_order_acquire) != 0ULL) {
+        atomic_store_explicit(&g_fg_focus_drain_pending, 1U, memory_order_release);
+    }
+
     if (g_debug_enabled && (eff_us != prev_us || ll != prev_ll)) {
-        fprintf(stderr, "[dx12-reflex] Reflex SetSleepMode lowLatency=%u boost=%u minIntervalUs=%u\n",
-                (unsigned)p.bLowLatencyMode, (unsigned)p.bLowLatencyBoost, (unsigned)eff_us);
+        fprintf(stderr, "[dx12-reflex] Reflex SetSleepMode lowLatency=%u boost=%u minIntervalUs=%u->%u\n",
+                (unsigned)p.bLowLatencyMode, (unsigned)p.bLowLatencyBoost,
+                (unsigned)prev_us, (unsigned)eff_us);
         fflush(stderr);
     }
     return 0;
@@ -524,26 +671,109 @@ int32_t dx12_nvapi_sleep_c(void *dev)
 
 void dx12_reflex_note_fg_c(void)
 {
-    atomic_store_explicit(&g_reflex_last_fg_ns,
-                          clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
-                          memory_order_release);
-    if (g_debug_enabled &&
-        atomic_exchange_explicit(&g_reflex_fg_logged, 1U, memory_order_relaxed) == 0U) {
-        fprintf(stderr, "[dx12-reflex] Metal FG Evaluate detected (Present1 tail pacing yielding 500ms)\n");
-        fflush(stderr);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev_fg = atomic_exchange_explicit(&g_reflex_last_fg_ns, now, memory_order_acq_rel);
+
+    if (g_fg_recovery_enabled) {
+        const _Atomic uint64_t *gen_ptr = dx12_get_ds_focus_gen_ptr();
+        const char *drain_reason = NULL;
+
+        if (prev_fg == 0ULL) {
+            /* First FG frame of the session: sync focus counter without stalling startup. */
+            if (gen_ptr) {
+                uint64_t cur_gen = atomic_load_explicit(gen_ptr, memory_order_acquire);
+                atomic_store_explicit(&g_fg_last_seen_focus_gen, cur_gen, memory_order_release);
+            }
+            atomic_store_explicit(&g_fg_focus_drain_pending, 0U, memory_order_release);
+        } else {
+            /* Primary trigger 1: AppKit focus-return bump from dx12-direct-scanout */
+            if (gen_ptr) {
+                uint64_t cur_gen = atomic_load_explicit(gen_ptr, memory_order_acquire);
+                uint64_t seen_gen = atomic_load_explicit(&g_fg_last_seen_focus_gen, memory_order_acquire);
+                if (cur_gen != seen_gen &&
+                    atomic_compare_exchange_strong_explicit(
+                        &g_fg_last_seen_focus_gen, &seen_gen, cur_gen,
+                        memory_order_acq_rel, memory_order_relaxed)) {
+                    drain_reason = "focus-gen";
+                }
+            }
+            /* Primary trigger 2: Reflex cap dropped out of >=50 ms out-of-focus limit */
+            if (atomic_exchange_explicit(&g_fg_focus_drain_pending, 0U, memory_order_acq_rel) != 0U) {
+                if (!drain_reason) drain_reason = "oof-cap-drop";
+            }
+            /* Fallback trigger 3: FG Evaluate hiatus >= 1000 ms (never < 1000 ms) */
+            if (!drain_reason && now > prev_fg && (now - prev_fg) >= DX12_FG_HIATUS_FALLBACK_NS) {
+                drain_reason = "fg-hiatus";
+            }
+
+            if (drain_reason) {
+                uint64_t last_drain = atomic_load_explicit(&g_fg_last_drain_ns, memory_order_acquire);
+                if (last_drain == 0ULL ||
+                    (now >= last_drain && (now - last_drain) >= DX12_FG_DRAIN_COOLDOWN_NS)) {
+                    if (atomic_compare_exchange_strong_explicit(
+                            &g_fg_last_drain_ns, &last_drain, now,
+                            memory_order_acq_rel, memory_order_relaxed)) {
+                        atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
+                        if (g_debug_enabled) {
+                            double gap_ms = (now >= prev_fg) ? ((double)(now - prev_fg) / 1e6) : 0.0;
+                            fprintf(stderr,
+                                    "[dx12-reflex] FG focus-return pipeline drain (%s, gap_ms=%.1f, drain_ms=%u)\n",
+                                    drain_reason, gap_ms,
+                                    (unsigned)(DX12_FG_DRAIN_DURATION_NS / 1000000ULL));
+                            fflush(stderr);
+                            os_unfair_lock_lock(&g_dbg_lock);
+                            g_dbg_trace_presents = 16U;
+                            g_dbg_trace_evals = 8U;
+                            os_unfair_lock_unlock(&g_dbg_lock);
+                        }
+                        /* Drain in short 10 ms chunks BEFORE original FrameGeneratorMPL::Evaluate
+                         * (NSLock is NOT held). Keeping g_reflex_last_fg_ns fresh guarantees
+                         * Present1 tail pacing yields while pacerWorker + GPU drain to 0 in-flight. */
+                        uint64_t end_ns = now + DX12_FG_DRAIN_DURATION_NS;
+                        for (;;) {
+                            uint64_t cur = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                            if (cur >= end_ns) break;
+                            atomic_store_explicit(&g_reflex_last_fg_ns, cur, memory_order_release);
+                            uint64_t rem = end_ns - cur;
+                            uint64_t step = (rem > DX12_FG_DRAIN_CHUNK_NS) ? DX12_FG_DRAIN_CHUNK_NS : rem;
+                            struct timespec ts;
+                            ts.tv_sec  = (time_t)(step / 1000000000ULL);
+                            ts.tv_nsec = (long)(step % 1000000000ULL);
+                            if (nanosleep(&ts, NULL) != 0 && errno != EINTR) break;
+                        }
+                        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                        atomic_store_explicit(&g_reflex_last_fg_ns, now, memory_order_release);
+                        atomic_store_explicit(&g_fg_last_drain_ns, now, memory_order_release);
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_debug_enabled) {
+        if (atomic_exchange_explicit(&g_reflex_fg_logged, 1U, memory_order_relaxed) == 0U) {
+            fprintf(stderr, "[dx12-reflex] Metal FG Evaluate detected (Present1 tail pacing yielding 500ms)\n");
+            fflush(stderr);
+        }
+        dx12_dbg_record_eval(now);
     }
 }
 
 void dx12_reflex_present_tail_c(void)
 {
+    uint64_t now = 0ULL;
+    if (g_debug_enabled) {
+        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        dx12_dbg_record_present(now);
+    }
+
     uint32_t min_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_acquire);
     if (min_us == 0U) return;
 
-    uint64_t now = 0ULL;
     /* Yield while NvAPI_D3D_Sleep fired within last 500 ms (zero double-sleep). */
     uint64_t last_slp = atomic_load_explicit(&g_reflex_last_sleep_ns, memory_order_acquire);
     if (last_slp != 0ULL) {
-        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now == 0ULL) now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (now >= last_slp && (now - last_slp) < DX12_REFLEX_YIELD_WINDOW_NS) {
             return;
         }
@@ -944,7 +1174,9 @@ static void try_guard_coreaudio_capture(const struct mach_header_64 *mh, intptr_
     uint64_t repl = (uint64_t)(uintptr_t)&dx12_coreaudio_get_endpoint_ids;
     if (patch_bytes(slot_va, (const uint8_t *)&repl, sizeof(repl), 0)) {
         atomic_store_explicit(&g_ca_mic_patched, 1, memory_order_release);
-        if (g_mic_is_bo7) {
+        if (g_mic_forced_off) {
+            fprintf(stderr, "[dx12-reflex] disabled CoreAudio mic capture (SIL_MIC_CAPTURE=0)\n");
+        } else if (g_mic_is_bo7) {
             fprintf(stderr, "[dx12-reflex] disabled CoreAudio mic capture for BO7 (BO7_MIC_CAPTURE=0)\n");
         } else {
             fprintf(stderr, "[dx12-reflex] disabled unused CoreAudio mic capture for MW4 (set MW4_MIC_CAPTURE=1 to enable)\n");
@@ -985,6 +1217,7 @@ static void dx12_reflex_sleep_init(void)
         reflex_on = 0;
     }
 
+    g_mic_forced_off = env_is_zero("SIL_MIC_CAPTURE");
     g_mic_suppress = should_suppress_mic(matched_leaf);
     g_mic_is_bo7 = (strcasecmp(matched_leaf, "cod25-cod.exe") == 0) ? 1 : 0;
 
@@ -993,9 +1226,14 @@ static void dx12_reflex_sleep_init(void)
         atomic_store_explicit(&g_patched, 1, memory_order_relaxed);
     }
 
+    g_fg_recovery_enabled = !env_is_zero("SIL_DX12_FG_FOCUS_RECOVERY");
+
+    const char *ddbg = getenv("SIL_DX12_REFLEX_DEBUG");
     const char *dbg = getenv("SIL_REFLEX_DEBUG");
     const char *bdbg = getenv("BO6_CA_DEBUG");
-    if ((dbg && dbg[0] && dbg[0] != '0') || (bdbg && bdbg[0] && bdbg[0] != '0')) {
+    if ((ddbg && ddbg[0] && ddbg[0] != '0') ||
+        (dbg && dbg[0] && dbg[0] != '0') ||
+        (bdbg && bdbg[0] && bdbg[0] != '0')) {
         g_debug_enabled = 1;
     }
 

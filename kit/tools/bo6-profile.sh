@@ -173,126 +173,138 @@ bo6_snapshot_fresh_defaults() {   # <prefix> [perf_tune] [game_pid]
   local pfx=$1 tune=${2:-1} gpid=${3:-}
   [ "$tune" != "0" ] || return 0
   [ -d "$pfx" ] && [ ! -L "$pfx" ] || return 0
-  [ ! -e "$pfx/.sil-bo6-preset-v2" ] && [ ! -e "$pfx/.sil-bo6-preset-v1" ] && [ ! -e "$pfx/.sil-bo6-initial-v1.json" ] || return 0
-  /usr/bin/python3 -I - "$pfx" "$gpid" <<'PY' 2>/dev/null || true
-import json, os, re, stat, sys, tempfile, time
-from pathlib import Path
+  [ ! -e "$pfx/.sil-bo6-preset-v3" ] && [ ! -e "$pfx/.sil-bo6-preset-v2" ] && [ ! -e "$pfx/.sil-bo6-preset-v1" ] && [ ! -e "$pfx/.sil-bo6-initial-v1.json" ] || return 0
+  /usr/bin/perl - "$pfx" "$gpid" <<'PERL' 2>/dev/null || true
+use strict;
+use warnings;
+use Cwd qw(realpath);
+use Encode qw(decode FB_DEFAULT);
+use File::Temp qw(tempfile);
+use JSON::PP ();
 
-prefix = Path(sys.argv[1]).resolve()
-gpid = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 0
-snap_path = prefix / ".sil-bo6-initial-v1.json"
-if snap_path.exists() or snap_path.is_symlink():
-    sys.exit(0)
+my $prefix = realpath($ARGV[0] // "");
+exit 0 unless defined $prefix && -d $prefix;
+my $gpid = (defined $ARGV[1] && $ARGV[1] =~ /^\d+$/) ? int($ARGV[1]) : 0;
+my $snap_path = "$prefix/.sil-bo6-initial-v1.json";
+exit 0 if -e $snap_path || -l $snap_path;
 
-setting_re = re.compile(
-    r"^\ufeff?[ \t]*(\w+)@(\d+)(?:;[^=\r\n]*)?[ \t]*=[ \t]*"
-    r"((?:(?!//)[^\r\n])*?)(?=[ \t]*(?://[^\r\n]*)?\r?$)",
-    re.MULTILINE,
-)
-gfx_name_re = re.compile(r"^s\.1\.0\.cod24\.txt\d*$")
-audio_name_re = re.compile(r"^g\.(?:cod24\.)?1\.0\.l\.txt\d*$")
+my $setting_re = qr/^(?:\xef\xbb\xbf)?[ \t]*(\w+)\@(\d+)(?:;[^=\r\n]*)?[ \t]*=[ \t]*((?:(?!\/\/)[^\r\n])*?)(?=[ \t]*(?:\/\/[^\r\n]*)?\r?$)/m;
+my $gfx_name_re = qr/^s\.1\.0\.cod24\.txt\d*$/;
+my $audio_name_re = qr/^g\.(?:cod24\.)?1\.0\.l\.txt\d*$/;
+my %SKIP_USERS = map { $_ => 1 } ("public", "default", "all users", "default user");
 
-def safe_dir(base, parts):
-    cur = base
-    for part in parts:
-        cur = cur / part
-        if cur.is_symlink() or not cur.is_dir():
-            return None
-    try:
-        resolved = cur.resolve()
-    except OSError:
-        return None
-    if prefix != resolved and prefix not in resolved.parents:
-        return None
-    return cur
+sub safe_dir {
+    my ($base, @parts) = @_;
+    my $cur = $base;
+    for my $part (@parts) {
+        $cur = "$cur/$part";
+        return undef if -l $cur || !-d $cur;
+    }
+    my $resolved = realpath($cur);
+    return undef unless defined $resolved;
+    return undef unless $resolved eq $prefix || index($resolved, "$prefix/") == 0;
+    return $cur;
+}
 
-def iter_player_dirs():
-    users = safe_dir(prefix, ("drive_c", "users"))
-    if users is None:
-        return
-    try:
-        entries = sorted(os.listdir(users))
-    except OSError:
-        return
-    for name in entries:
-        if name.startswith(".") or name.casefold() in ("public", "default", "all users", "default user"):
-            continue
-        udir = safe_dir(users, (name,))
-        if udir is None:
-            continue
-        for rel in (
-            ("AppData", "Local", "Activision", "Call of Duty", "players"),
-            ("Documents", "Call of Duty", "players"),
-        ):
-            pdir = safe_dir(udir, rel)
-            if pdir is not None:
-                yield pdir
+sub list_sorted {
+    my ($dir) = @_;
+    opendir(my $dh, $dir) or return ();
+    my @items = sort grep { $_ ne "." && $_ ne ".." } readdir($dh);
+    closedir($dh);
+    return @items;
+}
 
-def collect_kv():
-    gfx, audio = {}, {}
-    for pdir in iter_player_dirs():
-        try:
-            items = sorted(os.listdir(pdir))
-        except OSError:
-            continue
-        for fname in items:
-            fpath = pdir / fname
-            if fpath.is_symlink():
-                continue
-            if fpath.is_file() and gfx_name_re.match(fname):
-                try:
-                    text = fpath.read_bytes().decode("utf-8", "surrogateescape")
-                except OSError:
-                    continue
-                for key, slot, val in setting_re.findall(text):
-                    gfx[f"{key}@{slot}"] = val
-                    gfx.setdefault(key, val)
-            elif fpath.is_dir():
-                try:
-                    sub_items = sorted(os.listdir(fpath))
-                except OSError:
-                    continue
-                for sname in sub_items:
-                    if not audio_name_re.match(sname):
-                        continue
-                    spath = fpath / sname
-                    if spath.is_symlink() or not spath.is_file():
-                        continue
-                    try:
-                        text = spath.read_bytes().decode("utf-8", "surrogateescape")
-                    except OSError:
-                        continue
-                    for key, slot, val in setting_re.findall(text):
-                        audio[f"{key}@{slot}"] = val
-                        audio.setdefault(key, val)
-    return gfx, audio
+sub iter_player_dirs {
+    my @dirs;
+    my $users = safe_dir($prefix, "drive_c", "users");
+    return @dirs unless defined $users;
+    for my $name (list_sorted($users)) {
+        next if $name =~ /^\./ || $SKIP_USERS{lc($name)};
+        my $udir = safe_dir($users, $name);
+        next unless defined $udir;
+        for my $rel (
+            ["AppData", "Local", "Activision", "Call of Duty", "players"],
+            ["Documents", "Call of Duty", "players"],
+        ) {
+            my $pdir = safe_dir($udir, @$rel);
+            push @dirs, $pdir if defined $pdir;
+        }
+    }
+    return @dirs;
+}
 
-gfx, audio = {}, {}
-for _ in range(12):
-    gfx, audio = collect_kv()
-    if gfx and (audio or not gpid):
-        break
-    if gpid:
-        try:
-            os.kill(gpid, 0)
-        except OSError:
-            break
-    time.sleep(1)
+sub read_file_raw {
+    my ($path) = @_;
+    open(my $fh, "<:raw", $path) or return undef;
+    local $/;
+    my $data = <$fh>;
+    close($fh);
+    return $data;
+}
 
-if not gfx and not audio:
-    sys.exit(0)
+sub collect_kv {
+    my (%gfx, %audio);
+    for my $pdir (iter_player_dirs()) {
+        for my $fname (list_sorted($pdir)) {
+            my $fpath = "$pdir/$fname";
+            next if -l $fpath;
+            if (-f $fpath && $fname =~ $gfx_name_re) {
+                my $raw = read_file_raw($fpath);
+                next unless defined $raw;
+                while ($raw =~ /$setting_re/g) {
+                    my ($key, $slot, $val) = ($1, $2, decode("UTF-8", $3, FB_DEFAULT));
+                    $gfx{"$key\@$slot"} = $val;
+                    $gfx{$key} = $val unless exists $gfx{$key};
+                }
+            } elsif (-d $fpath) {
+                for my $sname (list_sorted($fpath)) {
+                    next unless $sname =~ $audio_name_re;
+                    my $spath = "$fpath/$sname";
+                    next if -l $spath || !-f $spath;
+                    my $raw = read_file_raw($spath);
+                    next unless defined $raw;
+                    while ($raw =~ /$setting_re/g) {
+                        my ($key, $slot, $val) = ($1, $2, decode("UTF-8", $3, FB_DEFAULT));
+                        $audio{"$key\@$slot"} = $val;
+                        $audio{$key} = $val unless exists $audio{$key};
+                    }
+                }
+            }
+        }
+    }
+    return (\%gfx, \%audio);
+}
 
-payload = json.dumps({"graphics": gfx, "audio": audio}, sort_keys=True).encode()
-fd, tmp = tempfile.mkstemp(dir=prefix)
-try:
-    with os.fdopen(fd, "wb") as f:
-        os.fchmod(fd, 0o600)
-        f.write(payload)
-    os.replace(tmp, snap_path)
-finally:
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-PY
+my ($gfx, $audio) = ({}, {});
+for (1 .. 12) {
+    ($gfx, $audio) = collect_kv();
+    last if %$gfx && (%$audio || !$gpid);
+    if ($gpid) {
+        last unless kill(0, $gpid);
+    }
+    sleep(1);
+}
+
+exit 0 if !%$gfx && !%$audio;
+
+my $payload = JSON::PP->new->utf8(1)->canonical(1)->encode({
+    graphics => $gfx,
+    audio    => $audio,
+});
+my ($fh, $tmp) = tempfile(".sil-bo6-snap-XXXXXX", DIR => $prefix, UNLINK => 0);
+eval {
+    binmode($fh, ":raw");
+    chmod(0600, $fh);
+    print {$fh} $payload or die "write failed: $!";
+    close($fh) or die "close failed: $!";
+    rename($tmp, $snap_path) or die "rename failed: $!";
+    1;
+} or do {
+    close($fh) if defined $fh;
+    unlink($tmp) if defined $tmp && -e $tmp;
+    exit 0;
+};
+PERL
 }
 
 bo6_tune_prefix() {   # <prefix>
@@ -304,789 +316,870 @@ bo6_tune_prefix() {   # <prefix>
 
   [ -d "$pfx" ] && [ ! -L "$pfx" ] || return 0
 
-  /usr/bin/python3 -I - \
+  /usr/bin/perl - \
     "$pfx" "${cfg_w:-1920}" "${cfg_h:-1080}" \
     "${mem_gb:-16}" "${gpu_cores:-16}" "${pcores:-8}" \
     "${gpu_tier:-1}" "${chip_gen:-1}" "${gpu_score:-160}" \
     "$ca_mtl4" "$ca_mfx" "$ca_dlss_fg" "$perf_tune" \
     "${BO6_WORKERS:-}" "${BO6_VRAM_SCALE:-}" \
-    <<'PY'
-import json
-import os
-import re
-import stat
-import sys
-import tempfile
-from pathlib import Path
+    <<'PERL'
+use strict;
+use warnings;
+use Cwd qw(realpath);
+use File::Basename qw(dirname);
+use File::Temp qw(tempfile);
+use JSON::PP ();
 
-(pfx, cfg_w_s, cfg_h_s,
- mem_gb_s, gpu_cores_s, pcores_s,
- gpu_tier_s, chip_gen_s, gpu_score_s,
- ca_mtl4, ca_mfx, ca_dlss_fg, perf_tune,
- raw_workers, raw_vram) = sys.argv[1:]
+my ($pfx, $cfg_w_s, $cfg_h_s,
+    $mem_gb_s, $gpu_cores_s, $pcores_s,
+    $gpu_tier_s, $chip_gen_s, $gpu_score_s,
+    $ca_mtl4, $ca_mfx, $ca_dlss_fg, $perf_tune,
+    $raw_workers, $raw_vram) = @ARGV;
 
-cfg_w, cfg_h = int(cfg_w_s), int(cfg_h_s)
-mem_gb, gpu_cores, pcores = int(mem_gb_s), int(gpu_cores_s), int(pcores_s)
-gpu_tier, chip_gen, gpu_score = int(gpu_tier_s), int(chip_gen_s), int(gpu_score_s)
+my ($cfg_w, $cfg_h) = (int($cfg_w_s), int($cfg_h_s));
+my ($mem_gb, $gpu_cores, $pcores) = (int($mem_gb_s), int($gpu_cores_s), int($pcores_s));
+my ($gpu_tier, $chip_gen, $gpu_score) = (int($gpu_tier_s), int($chip_gen_s), int($gpu_score_s));
 
-explicit_workers = raw_workers if re.fullmatch(r"(?:[2-9]|1[0-2])", raw_workers) else ""
-explicit_vram = raw_vram if re.fullmatch(r"(?:0\.[4-9][0-9]*|1(?:\.0+)?)", raw_vram) else ""
+my $explicit_workers = (defined $raw_workers && $raw_workers =~ /^(?:[2-9]|1[0-2])$/) ? $raw_workers : "";
+my $explicit_vram = (defined $raw_vram && $raw_vram =~ /^(?:0\.[4-9][0-9]*|1(?:\.0+)?)$/) ? $raw_vram : "";
 
-prefix = Path(pfx).resolve()
-native_dlss_fg_avail = (ca_mtl4 == "1" and ca_mfx == "1")
-profile_sig = f"bo6-profile-v1:M{chip_gen}:{mem_gb}g:{gpu_cores}g:t{gpu_tier}:{pcores}p"
+my $prefix = realpath($pfx);
+exit 0 unless defined $prefix && -d $prefix;
 
-preset_stamp = prefix / ".sil-bo6-preset-v2"
-legacy_stamp = prefix / ".sil-bo6-preset-v1"
-profile_stamp = prefix / ".sil-bo6-profile-preset-v1"
-mfx_fallback_path = prefix / ".sil-bo6-mfx-fallback"
-initial_snap = prefix / ".sil-bo6-initial-v1.json"
+my $native_dlss_fg_avail = ($ca_mtl4 eq "1" && $ca_mfx eq "1") ? 1 : 0;
+my $profile_sig = "bo6-profile-v1:M${chip_gen}:${mem_gb}g:${gpu_cores}g:t${gpu_tier}:${pcores}p";
 
-BOOL_FALSE = ("false", "0", "Off", "Disabled", "None")
-BOOL_TRUE = ("true", "1", "On", "Enabled")
-DLSS_AA_SPEC = ("DLSS", "NVIDIA DLSS")
-SMAA_AA_SPEC = ("Filmic SMAA T2x", "SMAA T2x", "SMAA", "SMAA 1x", "Off")
+my $preset_stamp = "$prefix/.sil-bo6-preset-v3";
+my $legacy_v2    = "$prefix/.sil-bo6-preset-v2";
+my $legacy_stamp = "$prefix/.sil-bo6-preset-v1";
+my $profile_stamp = "$prefix/.sil-bo6-profile-preset-v1";
+my $mfx_fallback_path = "$prefix/.sil-bo6-mfx-fallback";
+my $initial_snap = "$prefix/.sil-bo6-initial-v1.json";
 
-has_any_stamp = preset_stamp.exists() or legacy_stamp.exists()
-prev_stamp = preset_stamp if preset_stamp.exists() else legacy_stamp
-cur_sig = ""
-if prev_stamp.is_file() and not prev_stamp.is_symlink():
-    try:
-        cur_sig = prev_stamp.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        cur_sig = ""
+my $BOOL_FALSE = ["false", "0", "Off", "Disabled", "None"];
+my $BOOL_TRUE  = ["true", "1", "On", "Enabled"];
+my $DLSS_AA_SPEC = ["DLSS", "NVIDIA DLSS"];
+my $SMAA_AA_SPEC = ["Filmic SMAA T2x", "SMAA T2x", "SMAA", "SMAA 1x", "Off"];
 
-mfx_fallback_val = ""
-if mfx_fallback_path.is_file() and not mfx_fallback_path.is_symlink():
-    try:
-        mfx_fallback_val = mfx_fallback_path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        mfx_fallback_val = ""
+sub read_file_raw {
+    my ($path) = @_;
+    open(my $fh, "<:raw", $path) or return undef;
+    local $/;
+    my $data = <$fh>;
+    close($fh);
+    return $data;
+}
 
-def compute_hw_specs(m_gb, g_tier, g_score, p_cores, ov_workers="", ov_vram=""):
+sub read_trimmed_text {
+    my ($path) = @_;
+    return "" if -l $path || !-f $path;
+    my $raw = read_file_raw($path);
+    return "" unless defined $raw;
+    $raw =~ s/^\s+|\s+$//g;
+    return $raw;
+}
+
+sub lexists {
+    my ($path) = @_;
+    return (-e $path || -l $path) ? 1 : 0;
+}
+
+my $has_any_stamp = (-e $preset_stamp || -e $legacy_v2 || -e $legacy_stamp) ? 1 : 0;
+my $prev_stamp = (-e $preset_stamp) ? $preset_stamp
+               : (-e $legacy_v2)    ? $legacy_v2
+               :                      $legacy_stamp;
+my $cur_sig = read_trimmed_text($prev_stamp);
+my $mfx_fallback_val = read_trimmed_text($mfx_fallback_path);
+
+sub compute_hw_specs {
+    my ($m_gb, $g_tier, $g_score, $p_cores, $ov_workers, $ov_vram) = @_;
+    $ov_workers //= "";
+    $ov_vram    //= "";
+
     # RAM-bound budgets (decoupled from GPU compute tier; keeps <=16 GB UMA clear of swap thrashing)
-    if m_gb <= 12:
-        vram, vt_mode, tex_q, wstream, http_mb = (
-            "0.450000", ("Small", "Medium", "Extra Small"), "2",
-            ("Low", "Minimal", "Very Low", "Normal"), "1024",
-        )
-    elif m_gb <= 16:
-        vram, vt_mode, tex_q, wstream, http_mb = (
-            "0.480000", ("Medium", "Small", "Large"), "1",
-            ("High", "Optimal", "Normal", "Medium"), "2048",
-        )
-    elif m_gb <= 20:
-        vram, vt_mode, tex_q, wstream, http_mb = (
-            "0.550000", ("Medium", "Large", "Small"), "1",
-            ("High", "Optimal", "Normal", "Medium"), "2048",
-        )
-    elif m_gb <= 24:
-        vram, vt_mode, tex_q, wstream, http_mb = (
-            "0.600000", ("Large", "Medium"), "0",
-            ("High", "Optimal", "Normal", "Medium"), "2048",
-        )
-    elif m_gb <= 36:
-        vram, vt_mode, tex_q, wstream, http_mb = (
-            "0.680000", ("Large", "Extra Large", "Medium"), "0",
-            ("High", "Optimal", "Normal", "Medium"), "4096",
-        )
-    elif m_gb <= 48:
-        vram, vt_mode, tex_q, wstream, http_mb = (
-            "0.750000", ("Large", "Extra Large"), "0",
-            ("High", "Optimal", "Normal", "Medium"), "4096",
-        )
-    else:
-        vram, vt_mode, tex_q, wstream, http_mb = (
-            "0.800000", ("Large", "Extra Large"), "0",
-            ("High", "Optimal", "Normal", "Medium"), "4096",
-        )
-    if ov_vram:
-        vram = ov_vram
+    my ($vram, $vt_mode, $tex_q, $wstream, $http_mb);
+    if ($m_gb <= 12) {
+        ($vram, $vt_mode, $tex_q, $wstream, $http_mb) = (
+            "0.450000", ["Small", "Medium", "Extra Small"], "2",
+            ["Low", "Minimal", "Very Low", "Normal"], "1024",
+        );
+    } elsif ($m_gb <= 16) {
+        ($vram, $vt_mode, $tex_q, $wstream, $http_mb) = (
+            "0.480000", ["Medium", "Small", "Large"], "1",
+            ["High", "Optimal", "Normal", "Medium"], "2048",
+        );
+    } elsif ($m_gb <= 20) {
+        ($vram, $vt_mode, $tex_q, $wstream, $http_mb) = (
+            "0.550000", ["Medium", "Large", "Small"], "1",
+            ["High", "Optimal", "Normal", "Medium"], "2048",
+        );
+    } elsif ($m_gb <= 24) {
+        ($vram, $vt_mode, $tex_q, $wstream, $http_mb) = (
+            "0.600000", ["Large", "Medium"], "0",
+            ["High", "Optimal", "Normal", "Medium"], "2048",
+        );
+    } elsif ($m_gb <= 36) {
+        ($vram, $vt_mode, $tex_q, $wstream, $http_mb) = (
+            "0.680000", ["Large", "Extra Large", "Medium"], "0",
+            ["High", "Optimal", "Normal", "Medium"], "4096",
+        );
+    } elsif ($m_gb <= 48) {
+        ($vram, $vt_mode, $tex_q, $wstream, $http_mb) = (
+            "0.750000", ["Large", "Extra Large"], "0",
+            ["High", "Optimal", "Normal", "Medium"], "4096",
+        );
+    } else {
+        ($vram, $vt_mode, $tex_q, $wstream, $http_mb) = (
+            "0.800000", ["Large", "Extra Large"], "0",
+            ["High", "Optimal", "Normal", "Medium"], "4096",
+        );
+    }
+    $vram = $ov_vram if $ov_vram ne "";
 
     # P-core headroom
-    if p_cores >= 12:
-        wk = "8"
-    elif p_cores >= 10:
-        wk = "7"
-    elif p_cores >= 8:
-        wk = "6"
-    elif p_cores >= 5:
-        wk = "4"
-    elif p_cores >= 4:
-        wk = "3"
-    else:
-        wk = "2"
-    if ov_workers:
-        wk = ov_workers
+    my $wk;
+    if ($p_cores >= 12) {
+        $wk = "8";
+    } elsif ($p_cores >= 10) {
+        $wk = "7";
+    } elsif ($p_cores >= 8) {
+        $wk = "6";
+    } elsif ($p_cores >= 5) {
+        $wk = "4";
+    } elsif ($p_cores >= 4) {
+        $wk = "3";
+    } else {
+        $wk = "2";
+    }
+    $wk = $ov_workers if $ov_workers ne "";
 
     # GPU-compute-bound quality presets
-    if g_tier >= 4:
-        dlss_pm = ("Maximum Quality", "Quality", "Balanced")
-        model_q = ("High Quality", "High", "Normal", "Medium Quality")
-        shadow_q = ("High", "Normal", "Medium")
-        sunshadow = ("1024", "High", "Medium", "Normal")
-        vol_q = ("QUALITY_HIGH", "High", "QUALITY_MEDIUM", "Medium")
-        ao_q = ("Medium", "Both", "Low", "High", "Off")
-        ssr_q = ("Normal", "Medium", "High", "Low")
-        refl_half = "false"
-        tfilt = ("aniso 16x", "aniso 8x", "aniso 4x", "linear")
-    elif g_tier == 3:
-        dlss_pm = ("Maximum Quality", "Quality", "Balanced")
-        model_q = ("High Quality", "High", "Normal", "Medium Quality")
-        shadow_q = ("Medium", "Normal", "Low")
-        sunshadow = ("1024", "High", "Medium", "Normal")
-        vol_q = ("QUALITY_MEDIUM", "Medium", "Normal", "QUALITY_LOW", "Low")
-        ao_q = ("Low", "Static Objects", "Medium", "Off")
-        ssr_q = ("Low", "Normal", "Off")
-        refl_half = "false"
-        tfilt = ("aniso 16x", "aniso 8x", "aniso 4x", "linear")
-    elif g_tier == 2:
-        dlss_pm = ("Maximum Quality", "Quality", "Balanced", "Maximum Performance", "Performance")
-        model_q = ("High Quality", "High", "Medium Quality", "Normal")
-        shadow_q = ("Medium", "Normal", "Low")
-        sunshadow = ("1024", "Medium", "Normal", "Low")
-        vol_q = ("QUALITY_LOW", "Low", "Very Low", "VeryLow")
-        ao_q = ("Off", "Disabled", "None", "Low")
-        ssr_q = ("Off", "Disabled", "None")
-        refl_half = "false"
-        tfilt = ("aniso 16x", "aniso 8x", "aniso 4x", "linear")
-    elif g_score >= 140:
-        dlss_pm = ("Balanced", "Maximum Quality", "Quality", "Maximum Performance", "Performance")
-        model_q = ("High Quality", "High", "Medium Quality", "Normal")
-        shadow_q = ("Low", "Normal", "Medium", "Very_Low", "Very Low", "VeryLow")
-        sunshadow = ("512", "Low", "Very Low", "VeryLow")
-        vol_q = ("QUALITY_LOW", "Low", "Very Low", "VeryLow")
-        ao_q = ("Off", "Disabled", "None", "Low")
-        ssr_q = ("Off", "Disabled", "None")
-        refl_half = "true"
-        tfilt = ("aniso 16x", "aniso 8x", "aniso 4x", "linear")
-    else:
-        dlss_pm = ("Maximum Performance", "Performance", "Balanced", "Ultra Performance")
-        model_q = ("High Quality", "High", "Medium Quality", "Normal")
-        shadow_q = ("Very_Low", "Very Low", "VeryLow", "Low", "Normal")
-        sunshadow = ("512", "Low", "Very Low", "VeryLow")
-        vol_q = ("QUALITY_LOW", "Low", "Very Low", "VeryLow")
-        ao_q = ("Off", "Disabled", "None", "Low")
-        ssr_q = ("Off", "Disabled", "None")
-        refl_half = "true"
-        tfilt = ("aniso 16x", "aniso 8x", "aniso 4x", "linear")
-
-    # Low-RAM safety caps
-    if m_gb <= 12:
-        dlss_pm = ("Maximum Performance", "Performance", "Ultra Performance", "Balanced")
-        model_q = ("Medium Quality", "Medium", "Normal", "Low Quality", "Low")
-        shadow_q = ("Very_Low", "Very Low", "VeryLow", "Low")
-        sunshadow = ("512", "Low", "Very Low", "VeryLow")
-        vol_q = ("QUALITY_LOW", "Low", "Very Low", "VeryLow")
-        ao_q = ("Off", "Disabled", "None", "Low")
-        ssr_q = ("Off", "Disabled", "None")
-        refl_half = "true"
-        tfilt = ("aniso 8x", "aniso 4x", "aniso 16x", "linear")
-    elif m_gb <= 16:
-        ssr_q = ("Off", "Disabled", "None")
-        vol_q = ("QUALITY_LOW", "Low", "Very Low", "VeryLow")
-        ao_q = ("Off", "Disabled", "None", "Low")
-        refl_half = "true"
-
-    dlss_fg_on = native_dlss_fg_avail and (ca_dlss_fg == "1" or (ca_dlss_fg == "auto" and g_tier >= 2))
-    persist_dmg = BOOL_FALSE if g_tier < 2 else BOOL_TRUE
-    corpse_lim = ("8",) if g_tier < 2 else ("28",)
-
-    return {
-        "VideoMemoryScale": (vram,),
-        "VirtualTexturingMemoryMode": vt_mode,
-        "TextureQuality": (tex_q,),
-        "WorldStreamingQuality": wstream,
-        "HTTPStreamUsageLimit": BOOL_TRUE,
-        "HTTPStreamLimitMBytes": (http_mb,),
-        "GPUUploadHeaps": BOOL_FALSE,
-        "RendererWorkerCount": (wk,),
-        "DLSSPerfMode": dlss_pm,
-        "DLSSFrameGeneration": BOOL_TRUE if dlss_fg_on else BOOL_FALSE,
-        "ModelQuality": model_q,
-        "ShadowQuality": shadow_q,
-        "StaticSunshadowClipmapResolution": sunshadow,
-        "VolumetricQuality": vol_q,
-        "AmbientLightingQuality": ao_q,
-        "SSRQuality": ssr_q,
-        "ReflectionProbeHalfResolution": BOOL_TRUE if refl_half == "true" else BOOL_FALSE,
-        "TextureFilter": tfilt,
-        "PersistentDamageLayer": persist_dmg,
-        "CorpseLimit": corpse_lim,
+    my ($dlss_pm, $model_q, $shadow_q, $sunshadow, $vol_q, $ao_q, $ssr_q, $refl_half, $tfilt);
+    if ($g_tier >= 4) {
+        $dlss_pm   = ["Maximum Quality", "Quality", "Balanced"];
+        $model_q   = ["High Quality", "High", "Normal", "Medium Quality"];
+        $shadow_q  = ["High", "Normal", "Medium"];
+        $sunshadow = ["1024", "High", "Medium", "Normal"];
+        $vol_q     = ["QUALITY_HIGH", "High", "QUALITY_MEDIUM", "Medium"];
+        $ao_q      = ["Medium", "Both", "Low", "High", "Off"];
+        $ssr_q     = ["Normal", "Medium", "High", "Low"];
+        $refl_half = "false";
+        $tfilt     = ["aniso 16x", "aniso 8x", "aniso 4x", "linear"];
+    } elsif ($g_tier == 3) {
+        $dlss_pm   = ["Maximum Quality", "Quality", "Balanced"];
+        $model_q   = ["High Quality", "High", "Normal", "Medium Quality"];
+        $shadow_q  = ["Medium", "Normal", "Low"];
+        $sunshadow = ["1024", "High", "Medium", "Normal"];
+        $vol_q     = ["QUALITY_MEDIUM", "Medium", "Normal", "QUALITY_LOW", "Low"];
+        $ao_q      = ["Low", "Static Objects", "Medium", "Off"];
+        $ssr_q     = ["Low", "Normal", "Off"];
+        $refl_half = "false";
+        $tfilt     = ["aniso 16x", "aniso 8x", "aniso 4x", "linear"];
+    } elsif ($g_tier == 2) {
+        $dlss_pm   = ["Maximum Quality", "Quality", "Balanced", "Maximum Performance", "Performance"];
+        $model_q   = ["High Quality", "High", "Medium Quality", "Normal"];
+        $shadow_q  = ["Medium", "Normal", "Low"];
+        $sunshadow = ["1024", "Medium", "Normal", "Low"];
+        $vol_q     = ["QUALITY_LOW", "Low", "Very Low", "VeryLow"];
+        $ao_q      = ["Off", "Disabled", "None", "Low"];
+        $ssr_q     = ["Off", "Disabled", "None"];
+        $refl_half = "false";
+        $tfilt     = ["aniso 16x", "aniso 8x", "aniso 4x", "linear"];
+    } elsif ($g_score >= 140) {
+        $dlss_pm   = ["Balanced", "Maximum Quality", "Quality", "Maximum Performance", "Performance"];
+        $model_q   = ["High Quality", "High", "Medium Quality", "Normal"];
+        $shadow_q  = ["Low", "Normal", "Medium", "Very_Low", "Very Low", "VeryLow"];
+        $sunshadow = ["512", "Low", "Very Low", "VeryLow"];
+        $vol_q     = ["QUALITY_LOW", "Low", "Very Low", "VeryLow"];
+        $ao_q      = ["Off", "Disabled", "None", "Low"];
+        $ssr_q     = ["Off", "Disabled", "None"];
+        $refl_half = "true";
+        $tfilt     = ["aniso 16x", "aniso 8x", "aniso 4x", "linear"];
+    } else {
+        $dlss_pm   = ["Maximum Performance", "Performance", "Balanced", "Ultra Performance"];
+        $model_q   = ["High Quality", "High", "Medium Quality", "Normal"];
+        $shadow_q  = ["Very_Low", "Very Low", "VeryLow", "Low", "Normal"];
+        $sunshadow = ["512", "Low", "Very Low", "VeryLow"];
+        $vol_q     = ["QUALITY_LOW", "Low", "Very Low", "VeryLow"];
+        $ao_q      = ["Off", "Disabled", "None", "Low"];
+        $ssr_q     = ["Off", "Disabled", "None"];
+        $refl_half = "true";
+        $tfilt     = ["aniso 16x", "aniso 8x", "aniso 4x", "linear"];
     }
 
-def compute_v1_hw_specs(m_gb, g_tier, g_score, p_cores, ov_workers="", ov_vram=""):
-    """Reconstruct prior bo6-v1 hardware + unmanaged game defaults for non-destructive v1 -> v2 migration."""
-    specs = compute_hw_specs(m_gb, g_tier, g_score, p_cores, ov_workers, ov_vram)
-    if m_gb <= 12:
-        v1_vram, v1_tex = "0.500000", "2"
-    elif m_gb <= 16:
-        v1_vram, v1_tex = "0.550000", "1"
-    elif m_gb <= 24:
-        v1_vram, v1_tex = "0.600000", "1"
-    elif m_gb <= 36:
-        v1_vram = "0.680000"
-        v1_tex = "0" if (m_gb >= 32 and g_tier >= 2) else "1"
-    elif m_gb <= 48:
-        v1_vram, v1_tex = "0.750000", "0"
-    else:
-        v1_vram, v1_tex = "0.800000", "0"
-    if ov_vram:
-        v1_vram = ov_vram
-    specs["VideoMemoryScale"] = (v1_vram,)
-    specs["TextureQuality"] = (v1_tex,)
-    # Keys unmanaged in bo6-v1 held BO6's stock defaults unless edited by the player.
-    specs["VirtualTexturingMemoryMode"] = ("Large",)
-    specs["PersistentDamageLayer"] = BOOL_TRUE
-    specs["CorpseLimit"] = ("28",)
-    specs["MaxFpsInGame"] = ("250",)
-    specs["WindowWidth"] = ("640",)
-    specs["WindowHeight"] = ("400",)
-    specs["WindowMaximized"] = BOOL_TRUE
-    specs["ReflectionProbeRelighting"] = ("1",)
-    specs["EnableVelocityBasedBlur"] = BOOL_TRUE
-    return specs
+    # Low-RAM safety caps
+    if ($m_gb <= 12) {
+        $dlss_pm   = ["Maximum Performance", "Performance", "Ultra Performance", "Balanced"];
+        $model_q   = ["Medium Quality", "Medium", "Normal", "Low Quality", "Low"];
+        $shadow_q  = ["Very_Low", "Very Low", "VeryLow", "Low"];
+        $sunshadow = ["512", "Low", "Very Low", "VeryLow"];
+        $vol_q     = ["QUALITY_LOW", "Low", "Very Low", "VeryLow"];
+        $ao_q      = ["Off", "Disabled", "None", "Low"];
+        $ssr_q     = ["Off", "Disabled", "None"];
+        $refl_half = "true";
+        $tfilt     = ["aniso 8x", "aniso 4x", "aniso 16x", "linear"];
+    } elsif ($m_gb <= 16) {
+        $ssr_q     = ["Off", "Disabled", "None"];
+        $vol_q     = ["QUALITY_LOW", "Low", "Very Low", "VeryLow"];
+        $ao_q      = ["Off", "Disabled", "None", "Low"];
+        $refl_half = "true";
+    }
 
-cur_hw = compute_hw_specs(mem_gb, gpu_tier, gpu_score, pcores, explicit_workers, explicit_vram)
+    my $dlss_fg_on = $native_dlss_fg_avail && ($ca_dlss_fg eq "1" || ($ca_dlss_fg eq "auto" && $g_tier >= 2));
+    my $persist_dmg = ($g_tier < 2) ? $BOOL_FALSE : $BOOL_TRUE;
+    my $corpse_lim  = ($g_tier < 2) ? ["8"] : ["28"];
+
+    return {
+        VideoMemoryScale                => [$vram],
+        VirtualTexturingMemoryMode      => $vt_mode,
+        TextureQuality                  => [$tex_q],
+        WorldStreamingQuality           => $wstream,
+        HTTPStreamUsageLimit            => $BOOL_TRUE,
+        HTTPStreamLimitMBytes           => [$http_mb],
+        GPUUploadHeaps                  => $BOOL_FALSE,
+        RendererWorkerCount             => [$wk],
+        DLSSPerfMode                    => $dlss_pm,
+        DLSSFrameGeneration             => $dlss_fg_on ? $BOOL_TRUE : $BOOL_FALSE,
+        ModelQuality                    => $model_q,
+        ShadowQuality                   => $shadow_q,
+        StaticSunshadowClipmapResolution => $sunshadow,
+        VolumetricQuality               => $vol_q,
+        AmbientLightingQuality          => $ao_q,
+        SSRQuality                      => $ssr_q,
+        ReflectionProbeHalfResolution   => ($refl_half eq "true") ? $BOOL_TRUE : $BOOL_FALSE,
+        TextureFilter                   => $tfilt,
+        PersistentDamageLayer           => $persist_dmg,
+        CorpseLimit                     => $corpse_lim,
+    };
+}
+
+sub compute_v1_hw_specs {
+    my ($m_gb, $g_tier, $g_score, $p_cores, $ov_workers, $ov_vram) = @_;
+    my $specs = compute_hw_specs($m_gb, $g_tier, $g_score, $p_cores, $ov_workers, $ov_vram);
+    my ($v1_vram, $v1_tex);
+    if ($m_gb <= 12) {
+        ($v1_vram, $v1_tex) = ("0.500000", "2");
+    } elsif ($m_gb <= 16) {
+        ($v1_vram, $v1_tex) = ("0.550000", "1");
+    } elsif ($m_gb <= 24) {
+        ($v1_vram, $v1_tex) = ("0.600000", "1");
+    } elsif ($m_gb <= 36) {
+        $v1_vram = "0.680000";
+        $v1_tex = ($m_gb >= 32 && $g_tier >= 2) ? "0" : "1";
+    } elsif ($m_gb <= 48) {
+        ($v1_vram, $v1_tex) = ("0.750000", "0");
+    } else {
+        ($v1_vram, $v1_tex) = ("0.800000", "0");
+    }
+    $v1_vram = $ov_vram if defined $ov_vram && $ov_vram ne "";
+    $specs->{VideoMemoryScale} = [$v1_vram];
+    $specs->{TextureQuality} = [$v1_tex];
+    # Keys unmanaged in bo6-v1 held BO6's stock defaults unless edited by the player.
+    $specs->{VirtualTexturingMemoryMode} = ["Large"];
+    $specs->{PersistentDamageLayer}      = $BOOL_TRUE;
+    $specs->{CorpseLimit}                = ["28"];
+    $specs->{MaxFpsInGame}               = ["250"];
+    $specs->{WindowWidth}                = ["640"];
+    $specs->{WindowHeight}               = ["400"];
+    $specs->{WindowMaximized}            = $BOOL_TRUE;
+    $specs->{ReflectionProbeRelighting}  = ["1"];
+    $specs->{EnableVelocityBasedBlur}    = $BOOL_TRUE;
+    return $specs;
+}
+
+my $cur_hw = compute_hw_specs($mem_gb, $gpu_tier, $gpu_score, $pcores, $explicit_workers, $explicit_vram);
 # Omit monitor dimensions from hw_sig so plugging/unplugging an external
 # display never resets customized in-game graphics preferences.
-hw_sig = (
-    f"bo6-v2:M{chip_gen}:{mem_gb}g:{gpu_cores}g:s{gpu_score}:"
-    f"t{gpu_tier}:{pcores}p:w{cur_hw['RendererWorkerCount'][0]}:v{cur_hw['VideoMemoryScale'][0]}"
-)
-apply_preset = (perf_tune != "0") and (cur_sig != hw_sig)
+my $hw_sig =
+    "bo6-v3:M${chip_gen}:${mem_gb}g:${gpu_cores}g:s${gpu_score}:" .
+    "t${gpu_tier}:${pcores}p:w$cur_hw->{RendererWorkerCount}[0]:v$cur_hw->{VideoMemoryScale}[0]";
+my $apply_preset = ($perf_tune ne "0" && $cur_sig ne $hw_sig) ? 1 : 0;
 
-aa_pref_spec = DLSS_AA_SPEC if ca_mfx == "1" else SMAA_AA_SPEC
-reflection_stages = os.environ.get("BO6_REFLECTION_STAGES", "")
-eff_refl_stages = reflection_stages if reflection_stages in ("1", "2", "3", "4") else "2"
+my $aa_pref_spec = ($ca_mfx eq "1") ? $DLSS_AA_SPEC : $SMAA_AA_SPEC;
+my $reflection_stages = $ENV{BO6_REFLECTION_STAGES} // "";
+my $eff_refl_stages = ($reflection_stages =~ /^[1234]$/) ? $reflection_stages : "2";
 
 # Verified sp24-cod.exe baseline defaults (applied once on first tune; user edits preserved thereafter).
-preset_base = {
-    "Resolution": (f"{cfg_w}x{cfg_h}",),
-    "WindowWidth": (str(cfg_w),),
-    "WindowHeight": (str(cfg_h),),
-    "WindowMaximized": BOOL_FALSE,
-    "ResolutionMultiplier": ("100",),
-    "SustainabilityMenuSceneResolution": ("full", "Full"),
-    "DisplayMode": ("Fullscreen borderless window", "Fullscreen borderless", "Borderless", "Fullscreen"),
-    "PreferredDisplayMode": ("Fullscreen borderless window", "Fullscreen borderless", "Borderless", "Fullscreen"),
-    "CapFps": BOOL_TRUE,
-    "MaxFpsInGame": ("120",),
-    "MaxFpsInMenu": ("60",),
-    "MaxFpsOutOfFocus": ("5",),
-    "VSync": ("disabled", "Off", "false", "0"),
-    "VSyncInMenu": ("disabled", "Off", "false", "0"),
-    "AATechniquePreferred": aa_pref_spec,
-    "DLSSMode": DLSS_AA_SPEC,
-    "DLSSSharpness": ("0.800000",),
-    "NvidiaReflex": ("Enabled", "Enabled + boost"),
-    "FSRFrameInterpolation": BOOL_FALSE,
-    "ReflectionProbeRelighting": (eff_refl_stages,),
-    "EnableVelocityBasedBlur": BOOL_FALSE,
-    "ScreenSpaceShadowQuality": ("Off", "Disabled", "None", "Low"),
-    "WeatherGridVolumesQuality": ("Off", "Disabled", "None", "Low"),
-    "SkipIntro@1": BOOL_TRUE,
-    "AudioMixPreset": ("headphones", "Headphones", "Headphone", "Headphones Bass Boost", "Home Theater"),
-    "ImmerseSpatialAudio": BOOL_FALSE,
-}
+my %preset_base = (
+    Resolution                        => ["${cfg_w}x${cfg_h}"],
+    WindowWidth                       => ["$cfg_w"],
+    WindowHeight                      => ["$cfg_h"],
+    WindowMaximized                   => $BOOL_FALSE,
+    ResolutionMultiplier              => ["100"],
+    SustainabilityMenuSceneResolution => ["full", "Full"],
+    DisplayMode                       => ["Fullscreen borderless window", "Fullscreen borderless", "Borderless", "Fullscreen"],
+    PreferredDisplayMode              => ["Fullscreen borderless window", "Fullscreen borderless", "Borderless", "Fullscreen"],
+    CapFps                            => $BOOL_TRUE,
+    MaxFpsInGame                      => ["120"],
+    MaxFpsInMenu                      => ["60"],
+    MaxFpsOutOfFocus                  => ["5"],
+    VSync                             => ["disabled", "Off", "false", "0"],
+    VSyncInMenu                       => ["disabled", "Off", "false", "0"],
+    AATechniquePreferred              => $aa_pref_spec,
+    DLSSMode                          => $DLSS_AA_SPEC,
+    DLSSSharpness                     => ["0.000000"],
+    NvidiaReflex                      => ["Enabled", "Enabled + boost"],
+    FSRFrameInterpolation             => $BOOL_FALSE,
+    ReflectionProbeRelighting         => [$eff_refl_stages],
+    EnableVelocityBasedBlur           => $BOOL_FALSE,
+    ScreenSpaceShadowQuality          => ["Off", "Disabled", "None", "Low"],
+    WeatherGridVolumesQuality         => ["Off", "Disabled", "None", "Low"],
+    "SkipIntro\@1"                    => $BOOL_TRUE,
+    AudioMixPreset                    => ["headphones", "Headphones", "Headphone", "Headphones Bass Boost", "Home Theater"],
+    ImmerseSpatialAudio               => $BOOL_FALSE,
+);
 
 # Mandatory Metal stability keys enforced on EVERY launch regardless of stamp.
-always_map = {
-    "ShaderQuality": ("Low", "Very Low", "VeryLow", "Default"),
-    "Tessellation": ("0_Off", "Off", "Disabled", "None", "0"),
-    "DxrMode@0": ("Off", "Disabled", "None", "false", "0"),
-    "DxrMode@1": ("Off", "Disabled", "None", "false", "0"),
-    "DxrMode": ("Off", "Disabled", "None", "false", "0"),
-    "DisableHWChangeDetection": BOOL_TRUE,
-    "DynamicSceneResolution": BOOL_FALSE,
-    "VRS": BOOL_FALSE,
-    "HDR": ("Off", "Disabled", "None", "false", "0"),
-    "WindowsSonicEnable": BOOL_FALSE,
-    "AudioWantedChannelsNumber": ("2",),
+my %always_map = (
+    ShaderQuality            => ["Low", "Very Low", "VeryLow", "Default"],
+    Tessellation             => ["0_Off", "Off", "Disabled", "None", "0"],
+    "DxrMode\@0"             => ["Off", "Disabled", "None", "false", "0"],
+    "DxrMode\@1"             => ["Off", "Disabled", "None", "false", "0"],
+    DxrMode                  => ["Off", "Disabled", "None", "false", "0"],
+    DisableHWChangeDetection => $BOOL_TRUE,
+    DynamicSceneResolution   => $BOOL_FALSE,
+    VRS                      => $BOOL_FALSE,
+    HDR                      => ["Off", "Disabled", "None", "false", "0"],
+    WindowsSonicEnable       => $BOOL_FALSE,
+    AudioWantedChannelsNumber => ["2"],
+);
+if (!$native_dlss_fg_avail || $ca_dlss_fg eq "0") {
+    $always_map{DLSSFrameGeneration} = $BOOL_FALSE;
+} elsif ($ca_dlss_fg eq "1") {
+    $always_map{DLSSFrameGeneration} = $BOOL_TRUE;
+    $always_map{FSRFrameInterpolation} = $BOOL_FALSE;
 }
-if not native_dlss_fg_avail or ca_dlss_fg == "0":
-    always_map["DLSSFrameGeneration"] = BOOL_FALSE
-elif ca_dlss_fg == "1":
-    always_map["DLSSFrameGeneration"] = BOOL_TRUE
-    always_map["FSRFrameInterpolation"] = BOOL_FALSE
 
-if reflection_stages in ("1", "2", "3", "4"):
-    always_map["ReflectionProbeRelighting"] = (reflection_stages,)
+if ($reflection_stages =~ /^[1234]$/) {
+    $always_map{ReflectionProbeRelighting} = [$reflection_stages];
+}
 
 # Mandatory audio stability keys enforced on */g.1.0.l.txt* and */g.cod24.1.0.l.txt*
 # on EVERY launch (even when BO6_PERF_TUNE=0 or profile_stamp already exists).
-audio_always_map = {
-    "WindowsSonicEnable": BOOL_FALSE,
-    "AudioWantedChannelsNumber": ("2",),
+my %audio_always_map = (
+    WindowsSonicEnable        => $BOOL_FALSE,
+    AudioWantedChannelsNumber => ["2"],
+);
+
+my %profile_preset_map = (
+    AudioMixPreset        => ["headphones", "Headphones", "Headphone", "Headphones Bass Boost", "Home Theater"],
+    ImmerseSpatialAudio   => $BOOL_FALSE,
+    HTTPStreamUsageLimit  => $BOOL_TRUE,
+    HTTPStreamLimitMBytes => $cur_hw->{HTTPStreamLimitMBytes},
+);
+
+my $snap_data = {};
+if (!-l $initial_snap && -f $initial_snap) {
+    my $raw_snap = read_file_raw($initial_snap);
+    if (defined $raw_snap) {
+        my $decoded = eval { JSON::PP->new->utf8(1)->decode($raw_snap) };
+        $snap_data = $decoded if ref($decoded) eq "HASH";
+    }
 }
 
-profile_preset_map = {
-    "AudioMixPreset": ("headphones", "Headphones", "Headphone", "Headphones Bass Boost", "Home Theater"),
-    "ImmerseSpatialAudio": BOOL_FALSE,
-    "HTTPStreamUsageLimit": BOOL_TRUE,
-    "HTTPStreamLimitMBytes": cur_hw["HTTPStreamLimitMBytes"],
-}
-
-snap_data = {}
-if initial_snap.is_file() and not initial_snap.is_symlink():
-    try:
-        snap_data = json.loads(initial_snap.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError):
-        snap_data = {}
-
-initial_map = {}
-old_exact = {}   # key -> raw snapshot string (from first-boot capture)
-old_specs = {}   # key -> prior hardware spec tuple (from hw_sig migration)
-new_specs = {}   # key -> target spec tuple
-
+my (%initial_map, %old_exact, %old_specs, %new_specs);
 # Keys that must always apply on the one-time first-boot -> tuned transition
 # (e.g. resetting BO6's blurry first-run/pre-DLSS render scale to 100%) while
-# preserving any subsequent user edits once .sil-bo6-preset-v1 is stamped.
-first_tune_force_keys = {"ResolutionMultiplier"}
+# preserving any subsequent user edits once .sil-bo6-preset-v3 is stamped.
+my %first_tune_force_keys = (ResolutionMultiplier => 1);
 
-if apply_preset:
-    if not has_any_stamp:
-        first_preset = {**preset_base, **cur_hw}
-        snap_gfx = snap_data.get("graphics") if isinstance(snap_data, dict) else None
-        if isinstance(snap_gfx, dict) and snap_gfx:
-            old_exact = {
-                k: v for k, v in snap_gfx.items()
-                if k in first_preset and k not in first_tune_force_keys
+if ($apply_preset) {
+    if (!$has_any_stamp) {
+        my %first_preset = (%preset_base, %$cur_hw);
+        my $snap_gfx = (ref($snap_data) eq "HASH") ? $snap_data->{graphics} : undef;
+        if (ref($snap_gfx) eq "HASH" && %$snap_gfx) {
+            for my $k (keys %$snap_gfx) {
+                $old_exact{$k} = $snap_gfx->{$k}
+                    if exists $first_preset{$k} && !$first_tune_force_keys{$k};
             }
-            initial_map = {k: v for k, v in first_preset.items() if k not in old_exact}
-            new_specs = first_preset
-        else:
-            initial_map = first_preset
-    else:
-        m = re.fullmatch(
-            r"bo6-v([12]):M(\d+):(\d+)g:(\d+)g(?::s(\d+))?:t(\d+):(\d+)p:w(\d+):v([0-9.]+)",
-            cur_sig,
-        )
-        if m:
-            o_ver = int(m.group(1))
-            o_gen, o_mem, o_gpu = int(m.group(2)), int(m.group(3)), int(m.group(4))
-            if m.group(5) is not None:
-                o_score = int(m.group(5))
-            else:
-                o_wgt = 22 if o_gen >= 6 else (19 if o_gen == 5 else (16 if o_gen == 4 else (14 if o_gen == 3 else (12 if o_gen == 2 else 10))))
-                o_score = o_gpu * o_wgt
-            o_tier, o_pcores, o_w, o_vram = int(m.group(6)), int(m.group(7)), m.group(8), m.group(9)
-            if o_ver == 1:
-                old_specs = compute_v1_hw_specs(o_mem, o_tier, o_score, o_pcores, o_w, o_vram)
-                new_specs = {
-                    **cur_hw,
-                    "MaxFpsInGame": ("120",),
-                    "WindowWidth": (str(cfg_w),),
-                    "WindowHeight": (str(cfg_h),),
-                    "WindowMaximized": BOOL_FALSE,
-                    "ReflectionProbeRelighting": (eff_refl_stages,),
-                    "EnableVelocityBasedBlur": BOOL_FALSE,
-                }
-            else:
-                old_specs = compute_hw_specs(o_mem, o_tier, o_score, o_pcores, o_w, o_vram)
-                new_specs = cur_hw
+            for my $k (keys %first_preset) {
+                $initial_map{$k} = $first_preset{$k} unless exists $old_exact{$k};
+            }
+            %new_specs = %first_preset;
+        } else {
+            %initial_map = %first_preset;
+        }
+    } elsif ($cur_sig =~ /^bo6-v([123]):M(\d+):(\d+)g:(\d+)g(?::s(\d+))?:t(\d+):(\d+)p:w(\d+):v([0-9.]+)$/) {
+        my ($o_ver, $o_gen, $o_mem, $o_gpu, $o_score_s, $o_tier, $o_pcores, $o_w, $o_vram) =
+            (int($1), int($2), int($3), int($4), $5, int($6), int($7), $8, $9);
+        my $o_score;
+        if (defined $o_score_s) {
+            $o_score = int($o_score_s);
+        } else {
+            my $o_wgt = $o_gen >= 6 ? 22 : ($o_gen == 5 ? 19 : ($o_gen == 4 ? 16 : ($o_gen == 3 ? 14 : ($o_gen == 2 ? 12 : 10))));
+            $o_score = $o_gpu * $o_wgt;
+        }
+        if ($o_ver == 1) {
+            %old_specs = %{ compute_v1_hw_specs($o_mem, $o_tier, $o_score, $o_pcores, $o_w, $o_vram) };
+            %new_specs = (
+                %$cur_hw,
+                MaxFpsInGame              => ["120"],
+                WindowWidth               => ["$cfg_w"],
+                WindowHeight              => ["$cfg_h"],
+                WindowMaximized           => $BOOL_FALSE,
+                ReflectionProbeRelighting => [$eff_refl_stages],
+                EnableVelocityBasedBlur   => $BOOL_FALSE,
+            );
+        } else {
+            %old_specs = %{ compute_hw_specs($o_mem, $o_tier, $o_score, $o_pcores, $o_w, $o_vram) };
+            %new_specs = %$cur_hw;
+        }
+        if ($o_ver <= 2) {
+            $old_specs{DLSSSharpness} = ["0.800000"];
+            $new_specs{DLSSSharpness} = ["0.000000"];
+        }
+    }
+}
 
 # Match key@slot[;hash...] = value [// comment][CR] while preserving BOM,
 # whitespace, hashes, inline comments, CRLF/LF, and final newline verbatim.
-setting_re = re.compile(
-    r"^(\ufeff?[ \t]*(\w+)@(\d+)(?:;[^=\r\n]*)?[ \t]*=[ \t]*)"
-    r"((?:(?!//)[^\r\n])*?)"
-    r"([ \t]*(?://([^\r\n]*))?)(\r?)$",
-    re.MULTILINE,
-)
-gfx_name_re = re.compile(r"^s\.1\.0\.cod24\.txt\d*$")
-audio_name_re = re.compile(r"^g\.(?:cod24\.)?1\.0\.l\.txt\d*$")
+my $setting_re = qr/^((?:\xef\xbb\xbf)?[ \t]*(\w+)\@(\d+)(?:;[^=\r\n]*)?[ \t]*=[ \t]*)((?:(?!\/\/)[^\r\n])*?)([ \t]*(?:\/\/([^\r\n]*))?)(\r?)$/m;
+my $gfx_name_re = qr/^s\.1\.0\.cod24\.txt\d*$/;
+my $audio_name_re = qr/^g\.(?:cod24\.)?1\.0\.l\.txt\d*$/;
+my %SKIP_USERS = map { $_ => 1 } ("public", "default", "all users", "default user");
 
-def strip_quotes(val):
-    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-        return val[1:-1], True
-    return val, False
+sub is_num {
+    my ($s) = @_;
+    return defined($s) && $s =~ /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
+}
 
-def norm_token(s):
-    return re.sub(r"[\s_-]+", "", s).casefold()
+sub strip_quotes {
+    my ($val) = @_;
+    if (length($val) >= 2 && substr($val, 0, 1) eq '"' && substr($val, -1) eq '"') {
+        return (substr($val, 1, length($val) - 2), 1);
+    }
+    return ($val, 0);
+}
 
-def norm_token_strip_prefix(s):
-    s2 = re.sub(r"^\d+[_ -]+", "", s)
-    return re.sub(r"[\s_-]+", "", s2).casefold()
+sub norm_token {
+    my ($s) = @_;
+    $s =~ s/[\s_-]+//g;
+    return lc($s);
+}
 
-def parse_one_of(comment):
-    m = re.match(r"^\s*one\s+of\s+(.*)$", comment, re.IGNORECASE)
-    if not m:
-        return None
-    raw = m.group(1).strip()
-    if raw.startswith("[") and "]" in raw:
-        raw = raw[1:raw.index("]")].strip()
-    elif raw.startswith("(") and ")" in raw:
-        raw = raw[1:raw.index(")")].strip()
-    if not raw:
-        return None
-    opts = []
-    for part in raw.split(","):
-        tok = part.strip()
-        if len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
-            tok = tok[1:-1]
-        if tok:
-            opts.append(tok)
-    return opts or None
+sub norm_token_strip_prefix {
+    my ($s) = @_;
+    $s =~ s/^\d+[_ -]+//;
+    $s =~ s/[\s_-]+//g;
+    return lc($s);
+}
 
-def parse_range(comment):
-    m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s+to\s+(-?\d+(?:\.\d+)?)\b", comment, re.IGNORECASE)
-    if not m:
-        return None
-    lo_s, hi_s = m.group(1), m.group(2)
-    is_float = ("." in lo_s) or ("." in hi_s)
-    lo, hi = float(lo_s), float(hi_s)
-    if lo > hi:
-        lo, hi = hi, lo
-    decimals = 0
-    if is_float:
-        decimals = max(
-            len(lo_s.split(".")[1]) if "." in lo_s else 0,
-            len(hi_s.split(".")[1]) if "." in hi_s else 0,
-        )
-    return (lo, hi, is_float, decimals)
+sub parse_one_of {
+    my ($comment) = @_;
+    return undef unless $comment =~ /^\s*one\s+of\s+(.*)$/i;
+    my $raw = $1;
+    $raw =~ s/^\s+|\s+$//g;
+    return undef if $raw eq "";
+    if (substr($raw, 0, 1) eq "[" && index($raw, "]") >= 0) {
+        $raw = substr($raw, 1, index($raw, "]") - 1);
+        $raw =~ s/^\s+|\s+$//g;
+    } elsif (substr($raw, 0, 1) eq "(" && index($raw, ")") >= 0) {
+        $raw = substr($raw, 1, index($raw, ")") - 1);
+        $raw =~ s/^\s+|\s+$//g;
+    }
+    return undef if $raw eq "";
+    my @opts;
+    for my $part (split(/,/, $raw)) {
+        my $tok = $part;
+        $tok =~ s/^\s+|\s+$//g;
+        if (length($tok) >= 2 &&
+            ((substr($tok, 0, 1) eq '"' && substr($tok, -1) eq '"') ||
+             (substr($tok, 0, 1) eq "'" && substr($tok, -1) eq "'"))) {
+            $tok = substr($tok, 1, length($tok) - 2);
+        }
+        push @opts, $tok if $tok ne "";
+    }
+    return @opts ? \@opts : undef;
+}
 
-def resolve_value(candidates, current, comment):
-    """Resolve preferred candidate aliases against inline // one of [...] or // min to max.
-    Returns exact valid spelling (preserving current quoting), or None if no candidate is valid."""
-    if isinstance(candidates, str):
-        candidates = (candidates,)
-    if len(candidates) == 1:
-        c0_cf = candidates[0].casefold()
-        if c0_cf == "false":
-            candidates = BOOL_FALSE
-        elif c0_cf == "true":
-            candidates = BOOL_TRUE
-    cur_unquoted, was_quoted = strip_quotes(current)
+sub parse_range {
+    my ($comment) = @_;
+    return undef unless $comment =~ /^\s*(-?\d+(?:\.\d+)?)\s+to\s+(-?\d+(?:\.\d+)?)\b/i;
+    my ($lo_s, $hi_s) = ($1, $2);
+    my $is_float = ($lo_s =~ /\./ || $hi_s =~ /\./) ? 1 : 0;
+    my ($lo, $hi) = ($lo_s + 0, $hi_s + 0);
+    ($lo, $hi) = ($hi, $lo) if $lo > $hi;
+    my $decimals = 0;
+    if ($is_float) {
+        my $d1 = ($lo_s =~ /\.(\d+)/) ? length($1) : 0;
+        my $d2 = ($hi_s =~ /\.(\d+)/) ? length($1) : 0;
+        $decimals = ($d1 > $d2) ? $d1 : $d2;
+    }
+    return [$lo, $hi, $is_float, $decimals];
+}
 
-    def wrap(v):
-        return f'"{v}"' if was_quoted else v
+sub resolve_value {
+    my ($candidates, $current, $comment) = @_;
+    $candidates = [$candidates] unless ref($candidates) eq "ARRAY";
+    if (@$candidates == 1) {
+        my $c0_cf = lc($candidates->[0]);
+        if ($c0_cf eq "false") {
+            $candidates = $BOOL_FALSE;
+        } elsif ($c0_cf eq "true") {
+            $candidates = $BOOL_TRUE;
+        }
+    }
+    my ($cur_unquoted, $was_quoted) = strip_quotes($current);
+    my $wrap = sub { my ($v) = @_; return $was_quoted ? "\"$v\"" : $v; };
 
-    if comment:
-        opts = parse_one_of(comment)
-        if opts is not None:
+    if (defined $comment && $comment ne "") {
+        my $opts = parse_one_of($comment);
+        if (defined $opts) {
             # Pass 1: exact case-insensitive match
-            for cand in candidates:
-                cf = cand.casefold()
-                for opt in opts:
-                    if opt.casefold() == cf:
-                        return wrap(opt)
+            for my $cand (@$candidates) {
+                my $cf = lc($cand);
+                for my $opt (@$opts) {
+                    return $wrap->($opt) if lc($opt) eq $cf;
+                }
+            }
             # Pass 2: underscore/hyphen/space-normalized match (e.g. Very_Low <-> VeryLow)
-            for cand in candidates:
-                nc = norm_token(cand)
-                for opt in opts:
-                    if norm_token(opt) == nc:
-                        return wrap(opt)
+            for my $cand (@$candidates) {
+                my $nc = norm_token($cand);
+                for my $opt (@$opts) {
+                    return $wrap->($opt) if norm_token($opt) eq $nc;
+                }
+            }
             # Pass 3: strip optional numeric enum prefix (e.g. 0_Off <-> Off)
-            for cand in candidates:
-                ns = norm_token_strip_prefix(cand)
-                for opt in opts:
-                    if norm_token_strip_prefix(opt) == ns:
-                        return wrap(opt)
+            for my $cand (@$candidates) {
+                my $ns = norm_token_strip_prefix($cand);
+                for my $opt (@$opts) {
+                    return $wrap->($opt) if norm_token_strip_prefix($opt) eq $ns;
+                }
+            }
             # Never emit an unvalidated enum token
-            return None
+            return undef;
+        }
 
-        rng = parse_range(comment)
-        if rng is not None:
-            lo, hi, is_float, decimals = rng
-            for cand in candidates:
-                try:
-                    num = float(cand)
-                except ValueError:
-                    continue
-                clamped = max(lo, min(hi, num))
-                if is_float:
-                    cand_dec = len(cand.split(".")[1]) if "." in cand else 0
-                    if lo <= num <= hi and "." in cand and cand_dec >= decimals:
-                        return wrap(cand)
-                    prec = max(decimals, cand_dec, 6 if "." in cur_unquoted and len(cur_unquoted.split(".")[1]) >= 6 else 0)
-                    return wrap(f"{clamped:.{prec}f}")
-                return wrap(str(int(round(clamped))))
-            return None
+        my $rng = parse_range($comment);
+        if (defined $rng) {
+            my ($lo, $hi, $is_float, $decimals) = @$rng;
+            for my $cand (@$candidates) {
+                next unless is_num($cand);
+                my $num = $cand + 0;
+                my $clamped = $num < $lo ? $lo : ($num > $hi ? $hi : $num);
+                if ($is_float) {
+                    my $cand_dec = ($cand =~ /\.(\d+)/) ? length($1) : 0;
+                    if ($lo <= $num && $num <= $hi && $cand =~ /\./ && $cand_dec >= $decimals) {
+                        return $wrap->($cand);
+                    }
+                    my $cur_dec = ($cur_unquoted =~ /\.(\d+)/ && length($1) >= 6) ? 6 : 0;
+                    my $prec = $decimals;
+                    $prec = $cand_dec if $cand_dec > $prec;
+                    $prec = $cur_dec if $cur_dec > $prec;
+                    return $wrap->(sprintf("%.${prec}f", $clamped));
+                }
+                my $rounded = int(sprintf("%.0f", $clamped) + 0);
+                return $wrap->("$rounded");
+            }
+            return undef;
+        }
 
-        if re.match(r"^\s*0\s+or\s+1\b", comment, re.IGNORECASE):
-            c0 = candidates[0].casefold()
-            if c0 in ("true", "on", "1"):
-                return wrap("1")
-            if c0 in ("false", "off", "0"):
-                return wrap("0")
-        elif re.match(r"^\s*(?:false\s+or\s+true|true\s+or\s+false)\b", comment, re.IGNORECASE):
-            c0 = candidates[0].casefold()
-            if c0 in ("true", "on", "1"):
-                return wrap("true")
-            if c0 in ("false", "off", "0"):
-                return wrap("false")
+        if ($comment =~ /^\s*0\s+or\s+1\b/i) {
+            my $c0 = lc($candidates->[0]);
+            return $wrap->("1") if $c0 eq "true" || $c0 eq "on" || $c0 eq "1";
+            return $wrap->("0") if $c0 eq "false" || $c0 eq "off" || $c0 eq "0";
+        } elsif ($comment =~ /^\s*(?:false\s+or\s+true|true\s+or\s+false)\b/i) {
+            my $c0 = lc($candidates->[0]);
+            return $wrap->("true")  if $c0 eq "true" || $c0 eq "on" || $c0 eq "1";
+            return $wrap->("false") if $c0 eq "false" || $c0 eq "off" || $c0 eq "0";
+        }
+    }
 
-    return wrap(candidates[0])
+    return $wrap->($candidates->[0]);
+}
 
-def values_equal(cur, expected):
-    if cur == expected:
-        return True
-    c_u, _ = strip_quotes(cur)
-    e_u, _ = strip_quotes(expected)
-    if c_u == e_u:
-        return True
-    try:
-        return abs(float(c_u) - float(e_u)) < 1e-6
-    except ValueError:
-        return False
+sub values_equal {
+    my ($cur, $expected) = @_;
+    return 1 if $cur eq $expected;
+    my ($c_u) = strip_quotes($cur);
+    my ($e_u) = strip_quotes($expected);
+    return 1 if $c_u eq $e_u;
+    if (is_num($c_u) && is_num($e_u)) {
+        return abs(($c_u + 0) - ($e_u + 0)) < 1e-6 ? 1 : 0;
+    }
+    return 0;
+}
 
-def atomic_write(path, data):
-    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".sil-bo6-")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            os.fchmod(fd, mode)
-            f.write(data)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+sub atomic_write {
+    my ($path, $data) = @_;
+    my @st = stat($path);
+    my $mode = @st ? ($st[2] & 07777) : 0600;
+    my ($fh, $tmp) = tempfile(".sil-bo6-XXXXXX", DIR => dirname($path), UNLINK => 0);
+    eval {
+        binmode($fh, ":raw");
+        chmod($mode, $fh);
+        print {$fh} $data or die "write failed: $!";
+        close($fh) or die "close failed: $!";
+        rename($tmp, $path) or die "rename failed: $!";
+        1;
+    } or do {
+        close($fh) if defined $fh;
+        unlink($tmp) if defined $tmp && -e $tmp;
+        die $@;
+    };
+}
 
-def safe_dir(base, parts):
-    cur = base
-    for part in parts:
-        cur = cur / part
-        if cur.is_symlink() or not cur.is_dir():
-            return None
-    try:
-        resolved = cur.resolve()
-    except OSError:
-        return None
-    if prefix != resolved and prefix not in resolved.parents:
-        return None
-    return cur
+sub safe_dir {
+    my ($base, @parts) = @_;
+    my $cur = $base;
+    for my $part (@parts) {
+        $cur = "$cur/$part";
+        return undef if -l $cur || !-d $cur;
+    }
+    my $resolved = realpath($cur);
+    return undef unless defined $resolved;
+    return undef unless $resolved eq $prefix || index($resolved, "$prefix/") == 0;
+    return $cur;
+}
 
-def iter_player_dirs():
-    users = safe_dir(prefix, ("drive_c", "users"))
-    if users is None:
-        return
-    try:
-        entries = sorted(os.listdir(users))
-    except OSError:
-        return
-    for name in entries:
-        if name.startswith(".") or name.casefold() in ("public", "default", "all users", "default user"):
-            continue
-        udir = safe_dir(users, (name,))
-        if udir is None:
-            continue
-        for rel in (
-            ("AppData", "Local", "Activision", "Call of Duty", "players"),
-            ("Documents", "Call of Duty", "players"),
-        ):
-            pdir = safe_dir(udir, rel)
-            if pdir is not None:
-                yield pdir
+sub list_sorted {
+    my ($dir) = @_;
+    opendir(my $dh, $dir) or return ();
+    my @items = sort grep { $_ ne "." && $_ ne ".." } readdir($dh);
+    closedir($dh);
+    return @items;
+}
 
-def iter_target_files(kind):
-    for pdir in iter_player_dirs():
-        try:
-            items = sorted(os.listdir(pdir))
-        except OSError:
-            continue
-        if kind == "graphics":
-            for fname in items:
-                if not gfx_name_re.match(fname):
-                    continue
-                fpath = pdir / fname
-                if fpath.is_symlink() or not fpath.is_file():
-                    continue
-                try:
-                    if prefix not in fpath.resolve().parents:
-                        continue
-                except OSError:
-                    continue
-                yield fpath
-        elif kind == "audio":
-            for sub in items:
-                sdir = pdir / sub
-                if sdir.is_symlink() or not sdir.is_dir():
-                    continue
-                try:
-                    sub_items = sorted(os.listdir(sdir))
-                except OSError:
-                    continue
-                for fname in sub_items:
-                    if not audio_name_re.match(fname):
-                        continue
-                    fpath = sdir / fname
-                    if fpath.is_symlink() or not fpath.is_file():
-                        continue
-                    try:
-                        if prefix not in fpath.resolve().parents:
-                            continue
-                    except OSError:
-                        continue
-                    yield fpath
+sub iter_player_dirs {
+    my @dirs;
+    my $users = safe_dir($prefix, "drive_c", "users");
+    return @dirs unless defined $users;
+    for my $name (list_sorted($users)) {
+        next if $name =~ /^\./ || $SKIP_USERS{lc($name)};
+        my $udir = safe_dir($users, $name);
+        next unless defined $udir;
+        for my $rel (
+            ["AppData", "Local", "Activision", "Call of Duty", "players"],
+            ["Documents", "Call of Duty", "players"],
+        ) {
+            my $pdir = safe_dir($udir, @$rel);
+            push @dirs, $pdir if defined $pdir;
+        }
+    }
+    return @dirs;
+}
 
-mfx_set_token = None
-mfx_clear = False
+sub iter_target_files {
+    my ($kind) = @_;
+    my @files;
+    for my $pdir (iter_player_dirs()) {
+        my @items = list_sorted($pdir);
+        if ($kind eq "graphics") {
+            for my $fname (@items) {
+                next unless $fname =~ $gfx_name_re;
+                my $fpath = "$pdir/$fname";
+                next if -l $fpath || !-f $fpath;
+                my $res = realpath($fpath);
+                next unless defined $res && index($res, "$prefix/") == 0;
+                push @files, $fpath;
+            }
+        } elsif ($kind eq "audio") {
+            for my $sub (@items) {
+                my $sdir = "$pdir/$sub";
+                next if -l $sdir || !-d $sdir;
+                for my $fname (list_sorted($sdir)) {
+                    next unless $fname =~ $audio_name_re;
+                    my $fpath = "$sdir/$fname";
+                    next if -l $fpath || !-f $fpath;
+                    my $res = realpath($fpath);
+                    next unless defined $res && index($res, "$prefix/") == 0;
+                    push @files, $fpath;
+                }
+            }
+        }
+    }
+    return @files;
+}
+
+my $mfx_set_token;
+my $mfx_clear = 0;
 # Always-on <=16 GB unified-RAM VRAM safety ceiling on existing stamped prefixes:
 # clamps dangerous stock/runaway VideoMemoryScale (e.g. 0.85/0.90) without
 # throttling >=24 GB Macs, BO6_PERF_TUNE=0, or explicit BO6_VRAM_SCALE overrides.
-low_mem_vram_cap = None
-if perf_tune != "0" and not explicit_vram:
-    if mem_gb <= 12:
-        low_mem_vram_cap = "0.450000"
-    elif mem_gb <= 16:
-        low_mem_vram_cap = "0.650000"
-low_mem_vram_cap_val = float(low_mem_vram_cap) if low_mem_vram_cap is not None else None
+my $low_mem_vram_cap;
+if ($perf_tune ne "0" && $explicit_vram eq "") {
+    if ($mem_gb <= 12) {
+        $low_mem_vram_cap = "0.450000";
+    } elsif ($mem_gb <= 16) {
+        $low_mem_vram_cap = "0.650000";
+    }
+}
+my $low_mem_vram_cap_val = defined($low_mem_vram_cap) ? ($low_mem_vram_cap + 0) : undef;
 
-def update_files(kind, force_map, migrate_exact=None, migrate_specs=None, target_specs=None):
-    global mfx_set_token, mfx_clear
-    migrate_exact = migrate_exact or {}
-    migrate_specs = migrate_specs or {}
-    target_specs = target_specs or {}
-    touched = False
+sub update_files {
+    my ($kind, $force_map, $migrate_exact, $migrate_specs, $target_specs) = @_;
+    $migrate_exact //= {};
+    $migrate_specs //= {};
+    $target_specs  //= {};
+    my $touched = 0;
 
-    for path in iter_target_files(kind):
-        try:
-            original = path.read_bytes().decode("utf-8", "surrogateescape")
-        except OSError:
-            continue
+    for my $path (iter_target_files($kind)) {
+        my $original = read_file_raw($path);
+        next unless defined $original;
 
-        def replace(m):
-            nonlocal touched
-            global mfx_set_token, mfx_clear
-            head, name, slot, current, tail, comment, cr = m.groups()
-            slot_key = f"{name}@{slot}"
+        my $updated = $original;
+        $updated =~ s{$setting_re}{
+            my ($head, $name, $slot, $current, $tail, $comment, $cr) = ($1, $2, $3, $4, $5, $6, $7);
+            my $full = "$head$current$tail$cr";
+            my $slot_key = "$name\@$slot";
+            my $out;
 
             # 0. MetalFX 0 <-> 1 round-trip tracking for AATechniquePreferred:
             #    switching MetalFX off records the SMAA fallback token in .sil-bo6-mfx-fallback,
             #    and re-enabling MetalFX restores DLSS unless the player chose a different AA mode.
-            if kind == "graphics" and name == "AATechniquePreferred":
-                cur_u, _ = strip_quotes(current)
-                is_dlss = any(norm_token(cur_u) == norm_token(t) for t in DLSS_AA_SPEC)
-                if ca_mfx == "0":
-                    first_untouched = (
-                        apply_preset
-                        and not has_any_stamp
-                        and (not old_exact or ("AATechniquePreferred" in old_exact and values_equal(current, old_exact["AATechniquePreferred"])))
-                    )
-                    if is_dlss or first_untouched:
-                        touched = True
-                        fb = resolve_value(SMAA_AA_SPEC, current, comment)
-                        if fb is not None:
-                            mfx_set_token = strip_quotes(fb)[0]
-                            return head + fb + tail + cr
-                        return m.group(0)
-                    return m.group(0)
-                elif mfx_fallback_val:
-                    mfx_clear = True
-                    if cur_u.casefold() == mfx_fallback_val.casefold():
-                        resolved = resolve_value(DLSS_AA_SPEC, current, comment)
-                        if resolved is not None:
-                            touched = True
-                            return head + resolved + tail + cr
-                    return m.group(0)
+            if ($kind eq "graphics" && $name eq "AATechniquePreferred") {
+                my ($cur_u) = strip_quotes($current);
+                my $cur_norm = norm_token($cur_u);
+                my $is_dlss = scalar(grep { $cur_norm eq norm_token($_) } @$DLSS_AA_SPEC);
+                if ($ca_mfx eq "0") {
+                    my $first_untouched = (
+                        $apply_preset
+                        && !$has_any_stamp
+                        && (!%old_exact || (exists $old_exact{AATechniquePreferred} && values_equal($current, $old_exact{AATechniquePreferred})))
+                    );
+                    if ($is_dlss || $first_untouched) {
+                        $touched = 1;
+                        my $fb = resolve_value($SMAA_AA_SPEC, $current, $comment);
+                        if (defined $fb) {
+                            ($mfx_set_token) = strip_quotes($fb);
+                            $out = "$head$fb$tail$cr";
+                        } else {
+                            $out = $full;
+                        }
+                    } else {
+                        $out = $full;
+                    }
+                } elsif ($mfx_fallback_val ne "") {
+                    $mfx_clear = 1;
+                    if (lc($cur_u) eq lc($mfx_fallback_val)) {
+                        my $resolved = resolve_value($DLSS_AA_SPEC, $current, $comment);
+                        if (defined $resolved) {
+                            $touched = 1;
+                            $out = "$head$resolved$tail$cr";
+                        } else {
+                            $out = $full;
+                        }
+                    } else {
+                        $out = $full;
+                    }
+                }
+            }
 
-            # 1. Forced or initial preset values (always_map + first-run initial_map)
-            spec = force_map.get(slot_key)
-            if spec is None:
-                spec = force_map.get(name)
-            if spec is not None:
-                touched = True
-                resolved = resolve_value(spec, current, comment)
-                if resolved is not None:
-                    return head + resolved + tail + cr
-                return m.group(0)
+            if (!defined $out) {
+                # 1. Forced or initial preset values (always_map + first-run initial_map)
+                my $spec = exists($force_map->{$slot_key}) ? $force_map->{$slot_key} : $force_map->{$name};
+                if (defined $spec) {
+                    $touched = 1;
+                    my $resolved = resolve_value($spec, $current, $comment);
+                    $out = defined($resolved) ? "$head$resolved$tail$cr" : $full;
+                }
+                # 2. First-boot snapshot preservation (update only keys untouched by user)
+                elsif (exists $migrate_exact->{$slot_key} || exists $migrate_exact->{$name}) {
+                    my $k = exists($migrate_exact->{$slot_key}) ? $slot_key : $name;
+                    if (exists $target_specs->{$k}) {
+                        $touched = 1;
+                        if (values_equal($current, $migrate_exact->{$k})) {
+                            my $resolved = resolve_value($target_specs->{$k}, $current, $comment);
+                            $out = defined($resolved) ? "$head$resolved$tail$cr" : $full;
+                        }
+                    }
+                }
+                # 3. Hardware-change / preset-version migration (update only keys still matching prior default)
+                elsif (exists $migrate_specs->{$slot_key} || exists $migrate_specs->{$name}) {
+                    my $k = exists($migrate_specs->{$slot_key}) ? $slot_key : $name;
+                    if (exists $target_specs->{$k}) {
+                        $touched = 1;
+                        my $prior_resolved = resolve_value($migrate_specs->{$k}, $current, $comment);
+                        if (defined $prior_resolved && values_equal($current, $prior_resolved)) {
+                            my $resolved = resolve_value($target_specs->{$k}, $current, $comment);
+                            $out = defined($resolved) ? "$head$resolved$tail$cr" : $full;
+                        }
+                    }
+                }
+                # 4. Always-on <=16 GB VideoMemoryScale safety ceiling (also runs when
+                #    Branches #2/#3 declined to rewrite a user-edited above-cap value).
+                if (!defined $out && $kind eq "graphics" && $name eq "VideoMemoryScale" && defined $low_mem_vram_cap_val) {
+                    my ($cur_u) = strip_quotes($current);
+                    if (is_num($cur_u) && ($cur_u + 0) > $low_mem_vram_cap_val + 1e-6) {
+                        my $resolved = resolve_value([$low_mem_vram_cap], $current, $comment);
+                        if (defined $resolved) {
+                            $touched = 1;
+                            $out = "$head$resolved$tail$cr";
+                        }
+                    }
+                }
+                $out = $full unless defined $out;
+            }
 
-            # 2. First-boot snapshot preservation (update only keys untouched by user)
-            if slot_key in migrate_exact or name in migrate_exact:
-                k = slot_key if slot_key in migrate_exact else name
-                if k in target_specs:
-                    touched = True
-                    if values_equal(current, migrate_exact[k]):
-                        resolved = resolve_value(target_specs[k], current, comment)
-                        if resolved is not None:
-                            return head + resolved + tail + cr
-                return m.group(0)
+            $out;
+        }ge;
 
-            # 3. Hardware-change migration (update only keys still matching prior Mac's default)
-            if slot_key in migrate_specs or name in migrate_specs:
-                k = slot_key if slot_key in migrate_specs else name
-                if k in target_specs:
-                    touched = True
-                    prior_resolved = resolve_value(migrate_specs[k], current, comment)
-                    if prior_resolved is not None and values_equal(current, prior_resolved):
-                        resolved = resolve_value(target_specs[k], current, comment)
-                        if resolved is not None:
-                            return head + resolved + tail + cr
-                return m.group(0)
+        if ($updated ne $original) {
+            atomic_write($path, $updated);
+        }
+    }
 
-            # 4. Always-on <=16 GB VideoMemoryScale safety ceiling on existing profiles
-            if kind == "graphics" and name == "VideoMemoryScale" and low_mem_vram_cap_val is not None:
-                cur_u, _ = strip_quotes(current)
-                try:
-                    if float(cur_u) > low_mem_vram_cap_val + 1e-6:
-                        resolved = resolve_value((low_mem_vram_cap,), current, comment)
-                        if resolved is not None:
-                            touched = True
-                            return head + resolved + tail + cr
-                except ValueError:
-                    pass
+    return $touched;
+}
 
-            return m.group(0)
-
-        updated = setting_re.sub(replace, original)
-        if updated != original:
-            atomic_write(path, updated.encode("utf-8", "surrogateescape"))
-
-    return touched
-
-graphics_force = {**initial_map, **always_map}
-gfx_touched = update_files(
+my %graphics_force = (%initial_map, %always_map);
+my $gfx_touched = update_files(
     "graphics",
-    graphics_force,
-    migrate_exact=old_exact,
-    migrate_specs=old_specs,
-    target_specs=new_specs,
-)
-if gfx_touched and apply_preset and not preset_stamp.is_symlink():
-    atomic_write(preset_stamp, (hw_sig + "\n").encode())
-    if legacy_stamp.is_file() and not legacy_stamp.is_symlink():
-        try:
-            legacy_stamp.unlink()
-        except OSError:
-            pass
+    \%graphics_force,
+    \%old_exact,
+    \%old_specs,
+    \%new_specs,
+);
+if ($gfx_touched && $apply_preset && !-l $preset_stamp) {
+    atomic_write($preset_stamp, "$hw_sig\n");
+    for my $old_stamp ($legacy_v2, $legacy_stamp) {
+        if (!-l $old_stamp && -f $old_stamp) {
+            unlink($old_stamp);
+        }
+    }
+}
 
-if mfx_set_token and not mfx_fallback_path.is_symlink():
-    atomic_write(mfx_fallback_path, (mfx_set_token + "\n").encode())
-elif ca_mfx == "1" and (mfx_clear or mfx_fallback_val):
-    if mfx_fallback_path.is_file() and not mfx_fallback_path.is_symlink():
-        try:
-            mfx_fallback_path.unlink()
-        except OSError:
-            pass
+if (defined $mfx_set_token && $mfx_set_token ne "" && !-l $mfx_fallback_path) {
+    atomic_write($mfx_fallback_path, "$mfx_set_token\n");
+} elsif ($ca_mfx eq "1" && ($mfx_clear || $mfx_fallback_val ne "")) {
+    if (!-l $mfx_fallback_path && -f $mfx_fallback_path) {
+        unlink($mfx_fallback_path);
+    }
+}
 
 # Always enforce mandatory audio stability keys (WindowsSonicEnable, AudioWantedChannelsNumber)
 # on */g.1.0.l.txt* and */g.cod24.1.0.l.txt* on EVERY launch (even when BO6_PERF_TUNE=0 or
 # profile_stamp exists), while applying AudioMixPreset/ImmerseSpatialAudio/HTTPStream* once
 # and preserving user edits thereafter.
-if perf_tune != "0" and not os.path.lexists(profile_stamp):
-    snap_audio = snap_data.get("audio") if isinstance(snap_data, dict) else None
-    old_audio = (
-        {k: v for k, v in snap_audio.items() if k in profile_preset_map}
-        if isinstance(snap_audio, dict)
-        else {}
-    )
-    missing_audio = {k: v for k, v in profile_preset_map.items() if k not in old_audio}
-    audio_touched = update_files(
+if ($perf_tune ne "0" && !lexists($profile_stamp)) {
+    my $snap_audio = (ref($snap_data) eq "HASH") ? $snap_data->{audio} : undef;
+    my %old_audio;
+    if (ref($snap_audio) eq "HASH") {
+        for my $k (keys %$snap_audio) {
+            $old_audio{$k} = $snap_audio->{$k} if exists $profile_preset_map{$k};
+        }
+    }
+    my %missing_audio;
+    for my $k (keys %profile_preset_map) {
+        $missing_audio{$k} = $profile_preset_map{$k} unless exists $old_audio{$k};
+    }
+    my %audio_force = (%missing_audio, %audio_always_map);
+    my $audio_touched = update_files(
         "audio",
-        {**missing_audio, **audio_always_map},
-        migrate_exact=old_audio,
-        target_specs=profile_preset_map,
-    )
-    if audio_touched:
-        atomic_write(profile_stamp, (profile_sig + "\n").encode())
-else:
-    update_files("audio", audio_always_map)
+        \%audio_force,
+        \%old_audio,
+        {},
+        \%profile_preset_map,
+    );
+    if ($audio_touched) {
+        atomic_write($profile_stamp, "$profile_sig\n");
+    }
+} else {
+    update_files("audio", \%audio_always_map);
+}
 
-if initial_snap.is_file() and not initial_snap.is_symlink() and preset_stamp.exists() and os.path.lexists(profile_stamp):
-    try:
-        initial_snap.unlink()
-    except OSError:
-        pass
-PY
+if (!-l $initial_snap && -f $initial_snap && -e $preset_stamp && lexists($profile_stamp)) {
+    unlink($initial_snap);
+}
+PERL
 }

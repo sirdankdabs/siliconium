@@ -20,7 +20,7 @@ struct Wine {
     private static let assertionSite = try! NSRegularExpression(pattern:
         #"\(([A-Za-z0-9_.-]+\.(?:cpp|mm|c|h):[0-9]+)(?:\s+([A-Za-z0-9_]+))?\)"#)
     private static let nativeAbortPattern = try! NSRegularExpression(pattern:
-        #"(?:^|\b)(?:MTLCompilerService|D3DMetal|libcrossarchitecture)\b.*?(?:fatal|assert(?:ion)?\s+failed|abort(?:ed|ing)?|crash(?:ed)?|terminated)"#, options: .caseInsensitive)
+        #"(?:^|\b)(?:MTLCompilerService|D3DMetal|libcrossarchitecture)\b.*?(?:fatal\b|assert(?:ion)?\s+failed\b|abort(?:ed|ing)?\b|crash(?:ed)?\b|terminated\b)"#, options: .caseInsensitive)
     let route: String
     private var partial = Data()
     private var details = [String]()
@@ -120,6 +120,15 @@ struct Wine {
 
     private static func nativeAbortTag(in line: String) -> String? {
         let low = line.lowercased()
+        let trimmed = low.trimmingCharacters(in: .whitespaces)
+        // Ignore Siliconium's own preventative interposer status lines (e.g.
+        // "[mw19-ca] skipped D3DMStageCache::CompileHull (arm64, prevents MTLCompilerService crashes)").
+        if trimmed.hasPrefix("[mw19-") || trimmed.hasPrefix("[cw-ca]") ||
+           trimmed.hasPrefix("[bo6-ca]") || trimmed.hasPrefix("[mw4-") ||
+           trimmed.hasPrefix("[dx12-") || low.contains("prevents mtlcompilerservice") ||
+           low.contains("skipped d3dmstagecache::compilehull") {
+            return nil
+        }
         let range = NSRange(line.startIndex..., in: line)
         if low.contains("threadcontextregisterstate.cpp") || low.contains("move_to_instruction_boundary") || low.contains("assertion failed:") {
             if let m = assertionSite.firstMatch(in: line, range: range),

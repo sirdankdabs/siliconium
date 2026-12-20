@@ -46,7 +46,7 @@ pass "bo6-arm64.reg contains all required CrossArch/MacDriver/DllOverrides/wineb
 
 # 1. Build a self-contained disposable kit copy so staging tests never depend on repo files
 kit="$tmp/kit"
-mkdir -p "$kit/tools" "$kit/payload/bo6" "$kit/payload/bo7" "$kit/payload/mw4"
+mkdir -p "$kit/tools" "$kit/payload/bo6" "$kit/payload/bo7" "$kit/payload/mw4" "$kit/payload/dx12"
 cp "$orig_kit/bo6.sh" "$kit/bo6.sh"
 cp "$orig_kit/tools/bo6-crossarch.sh" "$orig_kit/tools/bo6-profile.sh" "$orig_kit/tools/bo6-arm64.reg" "$orig_kit/tools/crossarch-prefix.sh" "$kit/tools/"
 [ -f "$orig_kit/tools/bo6-crossarch-abi.sh" ] && cp "$orig_kit/tools/bo6-crossarch-abi.sh" "$kit/tools/"
@@ -67,6 +67,18 @@ if [ ! -f "$kit/payload/bo6/libbo6-crossarch-arm64.dylib" ]; then
     -o "$kit/payload/bo6/libbo6-crossarch-arm64.dylib" "$tmp/stub_msync.c"
   codesign -fs - "$kit/payload/bo6/libbo6-crossarch-arm64.dylib" >/dev/null 2>&1
 fi
+clang -arch arm64 -O2 -dynamiclib -mmacosx-version-min=15.0 \
+  -install_name "@rpath/libdx12-direct-scanout-arm64.dylib" \
+  -o "$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib" "$tmp/stub_msync.c"
+codesign -fs - "$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib" >/dev/null 2>&1
+clang -arch arm64 -O2 -dynamiclib -mmacosx-version-min=15.0 \
+  -install_name "@rpath/libdx12-shader-cache-arm64.dylib" \
+  -o "$kit/payload/dx12/libdx12-shader-cache-arm64.dylib" "$tmp/stub_msync.c"
+codesign -fs - "$kit/payload/dx12/libdx12-shader-cache-arm64.dylib" >/dev/null 2>&1
+clang -arch arm64 -O2 -dynamiclib -mmacosx-version-min=15.0 \
+  -install_name "@rpath/libdx12-metal4-opt-arm64.dylib" \
+  -o "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" "$tmp/stub_msync.c"
+codesign -fs - "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" >/dev/null 2>&1
 
 # Non-SIP compiled arm64 wrapper so macOS preserves DYLD_INSERT_LIBRARIES for inspection,
 # captures it into STUB_DYLD_SEEN, then execs /bin/bash on the real stub handler script.
@@ -192,11 +204,15 @@ cp "$tmp/stub_wrap" "$eng/bin/wine"
 cat > "$eng/bin/wine.sh" <<'WINE'
 #!/bin/bash
 cwd=$(pwd -P)
-printf 'WINE|cwd=%s|dyld=%s|overrides=%s|abi=%s|ss=%s|dismiss=%s|perf=%s|mic=%s|mtl4=%s|mfx=%s|bc=%s|draw=%s|maxfps=%s|hud=%s|args=%s\n' \
+printf 'WINE|cwd=%s|dyld=%s|overrides=%s|abi=%s|ss=%s|dismiss=%s|perf=%s|mic=%s|mtl4=%s|mfx=%s|bc=%s|sbm=%s|rm=%s|vram=%s|rgb32=%s|cache=%s|draw=%s|maxfps=%s|hud=%s|args=%s\n' \
   "$cwd" "${STUB_DYLD_SEEN:-}" "${WINEDLLOVERRIDES:-}" "${SIL_BO6_CA_ABI:-}" \
   "${BO6_CA_SINGLE_STEP-<unset>}" \
   "${BO6_DISMISS_OPTIMAL-<unset>}" "${BO6_PERF_TUNE-<unset>}" "${BO6_MIC_CAPTURE-<unset>}" \
-  "${D3DM_MTL4:-}" "${D3DM_ENABLE_METALFX:-}" "${D3DM_BOUNDS_CHECK:-}" "${WINE_METAL_MAX_DRAWABLES:-}" \
+  "${D3DM_MTL4:-}" "${D3DM_ENABLE_METALFX:-}" "${D3DM_BOUNDS_CHECK:-}" \
+  "${SIL_BC_STAGE_MASK-<unset>}" "${SIL_MTLFX_REACTIVE_MODE-<unset>}" \
+  "${SIL_VRAM_BUDGET_MB-<unset>}" \
+  "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS-<unset>}" "${DIRHELPER_USER_DIR_SUFFIX:-}" \
+  "${WINE_METAL_MAX_DRAWABLES:-}" \
   "${D3DM_MAX_FPS:-}" "${MTL_HUD_ENABLED:-}" "$*" >> "$TEST_EVENTS"
 
 cmd="${1:-}"
@@ -455,10 +471,24 @@ grep -E 'WINESERVER\|.*args=-p60' "$events" | grep -q 'libmw4-msync-vmmap\.dylib
 if grep '^WINE|' "$events" | grep -q 'libmw4-msync-vmmap\.dylib'; then
   fail "libmw4-msync-vmmap.dylib leaked to wine/game!"
 fi
-echo "$game_line" | grep -Fq "dyld=$kit/payload/bo6/libbo6-crossarch-arm64.dylib|" || \
-  fail "game missing libbo6-crossarch-arm64.dylib: $game_line"
-if grep -v 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" | grep -q 'libbo6-crossarch-arm64\.dylib'; then
-  fail "libbo6-crossarch-arm64.dylib leaked to non-game process!"
+echo "$game_line" | grep -Fq "dyld=$kit/payload/bo6/libbo6-crossarch-arm64.dylib:$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib:$kit/payload/dx12/libdx12-shader-cache-arm64.dylib:$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib|" || \
+  fail "game missing bo6/direct-scanout/shader-cache/metal4-opt dylibs: $game_line"
+if echo "$game_line" | grep -q 'libdx12-reflex-sleep'; then
+  fail "Invariant #13 violation: libdx12-reflex-sleep chained into BO6: $game_line"
+fi
+host_mem_bytes=$(/usr/sbin/sysctl -n hw.memsize 2>/dev/null || echo 17179869184)
+host_mem_gb=$(( (host_mem_bytes + 536870912) / 1073741824 ))
+if [ "$host_mem_gb" -le 12 ]; then host_vram_want="3584"
+elif [ "$host_mem_gb" -le 16 ]; then host_vram_want="6144"
+elif [ "$host_mem_gb" -le 20 ]; then host_vram_want="8192"
+else host_vram_want="<unset>"
+fi
+echo "$game_line" | grep -Fq "sbm=0x100|rm=0|vram=${host_vram_want}|rgb32=0|" || \
+  fail "BO6 default Metal 4 opt env mismatch (host_mem_gb=$host_mem_gb): $game_line"
+echo "$game_line" | grep -Eq 'cache=[^|]+\.sbm100\.[^|]*rgb0' || \
+  fail "BO6 default cache tag missing .sbm100/.rgb0: $game_line"
+if grep -v 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" | grep -qE 'libbo6-crossarch-arm64\.dylib|libdx12-direct-scanout-arm64\.dylib|libdx12-shader-cache-arm64\.dylib|libdx12-metal4-opt-arm64\.dylib'; then
+  fail "game shim, Direct Scanout, Shader Cache, or Metal4-Opt dylib leaked to non-game process!"
 fi
 
 # 5f. Verify 4-byte __sp24-cod lockfile and r4v3n_steam_files were cleaned on exit
@@ -479,17 +509,39 @@ grep -q '^GAMEPOLICYCTL|args=game-mode set on$' "$events" || fail "gamepolicyctl
 grep -q '^GAMEPOLICYCTL|args=game-mode set auto$' "$events" || fail "gamepolicyctl auto missing"
 pass "E2E launch (sp24/ step-up, spaces, sc lifecycle, CWD, overrides, DYLD separation, restore-before-teardown)"
 
-# 6. Verify BO6_CROSSARCH_NOP=0 disables shim injection and BO6_CA_SINGLE_STEP=0 overrides single-step
+# 6. Verify BO6_CROSSARCH_NOP=0, BO6_DIRECT_SCANOUT=0, SIL_DIRECT_SCANOUT=0, BO6_MTL_CACHE_CAP_GB=0, SIL_MTL_CACHE_CAP_GB=0, BO6_METAL4_OPT=0, SIL_METAL4_OPT=0, and BO6_CA_SINGLE_STEP=0
 : > "$events"
 OWN_BO6_DIR="$game" BO6_CROSSARCH_NOP=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/nop0.out" 2>&1 || fail "launch with BO6_CROSSARCH_NOP=0 failed"
 game_line0=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
-echo "$game_line0" | grep -Fq 'dyld=|' || fail "BO6_CROSSARCH_NOP=0 still injected DYLD_INSERT_LIBRARIES: $game_line0"
+echo "$game_line0" | grep -Fq "dyld=$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib:$kit/payload/dx12/libdx12-shader-cache-arm64.dylib:$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib|" || fail "BO6_CROSSARCH_NOP=0 should keep Direct Scanout + Shader Cache + Metal4-Opt only: $game_line0"
+: > "$events"
+OWN_BO6_DIR="$game" BO6_CROSSARCH_NOP=0 BO6_DIRECT_SCANOUT=0 BO6_MTL_CACHE_CAP_GB=0 BO6_METAL4_OPT=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/nop0_ds0.out" 2>&1 || fail "launch with BO6_CROSSARCH_NOP=0 BO6_DIRECT_SCANOUT=0 BO6_MTL_CACHE_CAP_GB=0 BO6_METAL4_OPT=0 failed"
+game_line0_ds0=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
+echo "$game_line0_ds0" | grep -Fq 'dyld=|' || fail "all per-title opt-outs still injected DYLD_INSERT_LIBRARIES: $game_line0_ds0"
+: > "$events"
+OWN_BO6_DIR="$game" BO6_CROSSARCH_NOP=0 SIL_DIRECT_SCANOUT=0 SIL_MTL_CACHE_CAP_GB=0 SIL_METAL4_OPT=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/nop0_silds0.out" 2>&1 || fail "launch with SIL_*=0 failed"
+game_line0_silds0=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
+echo "$game_line0_silds0" | grep -Fq 'dyld=|' || fail "all global SIL_*=0 opt-outs still injected DYLD_INSERT_LIBRARIES: $game_line0_silds0"
 : > "$events"
 OWN_BO6_DIR="$game" BO6_CA_SINGLE_STEP=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/ss0.out" 2>&1 || fail "launch with BO6_CA_SINGLE_STEP=0 failed"
 game_line_ss0=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
 echo "$game_line_ss0" | grep -Fq 'ss=0|' || fail "BO6_CA_SINGLE_STEP=0 override not honored: $game_line_ss0"
-echo "$game_line_ss0" | grep -Fq "dyld=$kit/payload/bo6/libbo6-crossarch-arm64.dylib|" || fail "BO6_CA_SINGLE_STEP=0 should still inject shim: $game_line_ss0"
-pass "BO6_CROSSARCH_NOP=0 disables shim injection and BO6_CA_SINGLE_STEP=0 opt-out is honored"
+echo "$game_line_ss0" | grep -Fq "dyld=$kit/payload/bo6/libbo6-crossarch-arm64.dylib:$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib:$kit/payload/dx12/libdx12-shader-cache-arm64.dylib:$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib|" || fail "BO6_CA_SINGLE_STEP=0 should still inject all 4 dylibs: $game_line_ss0"
+echo "$game_line_ss0" | grep -Fq "sbm=0x100|rm=0|vram=${host_vram_want}|rgb32=0|" || fail "default BO6 launch should export sbm=0x100, rm=0, vram=$host_vram_want, rgb32=0: $game_line_ss0"
+: > "$events"
+OWN_BO6_DIR="$game" BO6_STAGE_BC=0 BO6_MTLFX_REACTIVE_MODE=off BO6_VRAM_BUDGET_MB=0 BO6_D3DM_RGB32_TYPED_BUFFERS=1 /bin/bash "$kit/bo6.sh" launch > "$tmp/rgb1.out" 2>&1 || fail "launch with BO6 opt-outs failed"
+game_line_rgb1=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
+echo "$game_line_rgb1" | grep -Fq 'sbm=<unset>|rm=<unset>|vram=<unset>|rgb32=1|' || fail "BO6 stage-bc/reactive/vram/rgb32 opt-outs not honored: $game_line_rgb1"
+echo "$game_line_rgb1" | grep -Eq 'cache=[^|]+\.rgb1(\.os[^|]+)?\|' || fail "BO6_D3DM_RGB32_TYPED_BUFFERS=1 did not isolate cache suffix: $game_line_rgb1"
+if echo "$game_line_rgb1" | grep -Fq '.sbm'; then
+  fail "BO6_STAGE_BC=0 unexpectedly tagged .sbm in cache suffix: $game_line_rgb1"
+fi
+: > "$events"
+OWN_BO6_DIR="$game" BO6_VRAM_BUDGET_MB=5120 /bin/bash "$kit/bo6.sh" launch > "$tmp/vram5120.out" 2>&1 || fail "launch with BO6_VRAM_BUDGET_MB=5120 failed"
+game_line_vram=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
+echo "$game_line_vram" | grep -Fq 'sbm=0x100|rm=0|vram=5120|rgb32=0|' || fail "BO6_VRAM_BUDGET_MB=5120 override not honored: $game_line_vram"
+echo "$game_line_vram" | grep -Eq 'cache=[^|]+\.sbm100\.[^|]*rgb0' || fail "BO6_VRAM_BUDGET_MB=5120 unexpectedly changed shader cache tag: $game_line_vram"
+pass "BO6_CROSSARCH_NOP=0, BO6_DIRECT_SCANOUT=0, BO6_METAL4_OPT=0, BO6_STAGE_BC=0, BO6_MTLFX_REACTIVE_MODE=off, BO6_VRAM_BUDGET_MB, BO6_CA_SINGLE_STEP=0, and BO6_D3DM_RGB32_TYPED_BUFFERS honored"
 
 # 7. Verify lockfile safety (ignore symlinks and non-4-byte files) & symlinked r4v3n_steam_files safety
 keep_4b="$tmp/keep-4b"
@@ -604,10 +656,11 @@ pass "pre-Metal CrossArch rc=134 auto-retries once while post-Metal rc=134 never
   bo6_ca_overlay="$kit/payload/bo7/crossarch-overlay.tar.xz"
   . "$kit/tools/bo6-crossarch.sh"
 
-  # 12a. M1 vs M2+ NaN/Inf defaults, explicit overrides, FAST_IR, and sanitized .os<build> suffix
+  # 12a. M1 vs M2+ NaN/Inf defaults, explicit overrides, FAST_IR, Hook 5 VRAM scaling, and sanitized .os<build> suffix
   sysctl() {
     case "${2:-}" in
       machdep.cpu.brand_string) echo "${MOCK_CPU:-Apple M1 Pro}" ;;
+      hw.memsize) echo "${MOCK_MEM:-17179869184}" ;;
       kern.osversion) echo "${MOCK_OSBUILD:-26C62}" ;;
       *) return 1 ;;
     esac
@@ -615,26 +668,52 @@ pass "pre-Metal CrossArch rc=134 auto-retries once while post-Metal rc=134 never
   unset BO6_OS_BUILD BO6_D3DM_MTL4 BO6_METALFX BO6_D3DM_FAST_IR BO6_D3DM_BOUNDS_CHECK \
         BO6_D3DM_SAMPLE_NAN_TO_ZERO BO6_D3DM_FLUSH_POS_INF_TO_NAN BO6_D3DM_POSITION_INVARIANCE \
         BO6_D3DM_EXE_OVERRIDE BO6_FLUSH_FRAG_NAN BO6_SKIP_TESS BO6_CACHE_SUFFIX \
-        BO6_AIR_DISCARD_NORETURN BO6_METALFE_REASSOCIATE BO6_AGX3_HOIST
+        BO6_AIR_DISCARD_NORETURN BO6_METALFE_REASSOCIATE BO6_AGX3_HOIST \
+        BO6_VRAM_BUDGET_MB SIL_VRAM_BUDGET_MB
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_OSBUILD="26C62" bo6_graphics
-  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.bo6.crossarch.mtl1.bc1.os26C62" ] || \
+  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.os26C62" ] || \
     fail "M1 .os<build> mismatch: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX"
 
+  # Hook 5 universal RAM scaling across 8..64 GB (incl. 16->32 GB repeated-call non-bleed via bo6_auto_vram_mb)
+  GB=1073741824
+  for spec in "8:3584" "12:3584" "16:6144" "18:8192" "20:8192" "24:<unset>" "32:<unset>" "64:<unset>"; do
+    IFS=: read -r ram want <<< "$spec"
+    BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((ram*GB)) MOCK_OSBUILD="26C62" bo6_graphics
+    [ "${SIL_VRAM_BUDGET_MB-<unset>}" = "$want" ] || \
+      fail "bo6_graphics RAM=${ram}GB SIL_VRAM_BUDGET_MB expected $want, got ${SIL_VRAM_BUDGET_MB-<unset>}"
+    [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.os26C62" ] || \
+      fail "bo6_graphics VRAM budget changed cache suffix: $DIRHELPER_USER_DIR_SUFFIX"
+  done
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) BO6_VRAM_BUDGET_MB=0 MOCK_OSBUILD="26C62" bo6_graphics
+  [ "${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>" ] || fail "BO6_VRAM_BUDGET_MB=0 did not unset SIL_VRAM_BUDGET_MB"
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) BO6_VRAM_BUDGET_MB=1024 MOCK_OSBUILD="26C62" bo6_graphics
+  [ "${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>" ] || fail "invalid BO6_VRAM_BUDGET_MB=1024 did not fail closed"
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((32*GB)) BO6_VRAM_BUDGET_MB=5120 MOCK_OSBUILD="26C62" bo6_graphics
+  [ "${SIL_VRAM_BUDGET_MB-<unset>}" = "5120" ] || fail "BO6_VRAM_BUDGET_MB=5120 override failed on 32GB"
+  unset SIL_VRAM_BUDGET_MB
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) BO6_METAL4_OPT=0 MOCK_OSBUILD="26C62" bo6_graphics
+  [ "${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>" ] || fail "BO6_METAL4_OPT=0 did not unset SIL_VRAM_BUDGET_MB"
+  (
+    kit="$tmp/no-m4-bo6-kit"
+    BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) MOCK_OSBUILD="26C62" bo6_graphics
+    [ "${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>" ] || fail "missing dylib did not unset SIL_VRAM_BUDGET_MB"
+  )
+
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M2 Pro" MOCK_OSBUILD="26C62" bo6_graphics
-  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.bo6.crossarch.mtl1.bc1.nan1.os26C62" ] || \
+  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.nan1.rgb0.os26C62" ] || \
     fail "M2 Pro NaN/.os<build> mismatch: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX"
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M2 Max" BO6_OS_BUILD="26C62-beta/1!" bo6_graphics
-  [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.nan1.os26C62beta1" ] || \
+  [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.nan1.rgb0.os26C62beta1" ] || \
     fail "BO6_OS_BUILD sanitization mismatch: $DIRHELPER_USER_DIR_SUFFIX"
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M2 Pro" BO6_D3DM_SAMPLE_NAN_TO_ZERO=0 BO6_D3DM_FLUSH_POS_INF_TO_NAN=0 BO6_OS_BUILD="26C62" bo6_graphics
-  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.bo6.crossarch.mtl1.bc1.os26C62" ] || \
+  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.os26C62" ] || \
     fail "M2 explicit NaN=0 override failed: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX"
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M2 Pro" BO6_D3DM_FAST_IR=1 BO6_OS_BUILD="26C62" bo6_graphics
-  [ "$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/0/io.siliconium.bo6.crossarch.mtl1.bc0.os26C62" ] || \
+  [ "$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/0/io.siliconium.bo6.crossarch.mtl1.bc0.rgb0.os26C62" ] || \
     fail "M2 FAST_IR=1 override failed: $D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX"
 
   # 12b. CrossArchitecture binary pre-flight check & engine signature invalidation on DLL/CA changes
@@ -784,5 +863,66 @@ if grep -qE 'args=(wineboot -u|reg delete )' "$events"; then
   fail "post-repair healthy prefix re-triggered self-heal:\n$(cat "$events")"
 fi
 pass "non-destructive controller service self-heal repairs broken system.reg, preserves saves, and skips healthy prefixes"
+
+# 14. Zero python3 dependency on BO6 runtime launch/arg-parsing/r4v3n-cleanup (shadowed failing python3 in PATH)
+nopy_bin="$tmp/no-python-bin"
+mkdir -p "$nopy_bin"
+cat > "$nopy_bin/python3" <<'STUB'
+#!/bin/sh
+echo "FAIL: python3 stub invoked" >&2
+exit 99
+STUB
+cp "$nopy_bin/python3" "$nopy_bin/python"
+chmod +x "$nopy_bin/python3" "$nopy_bin/python"
+
+# Exercise explicit !start_sp24.bat args with quotes, redirection, shell chaining, and %VAR% filtering
+cat > "$game/!start_sp24.bat" <<'BAT'
+@echo off
+set DRIVERNAME=atvi-randgrid_sr_offline
+set EXENAME=sp24-cod.exe
+start "" "sp24\sp24-cod.exe" custom_tok "spaced arg" %SKIPME% >nul 2>&1 & echo done
+BAT
+: > "$events"
+PATH="$nopy_bin:$PATH" OWN_BO6_DIR="$game" BO6_OS_VERSION="27.3" \
+  /bin/bash "$kit/bo6.sh" launch > "$tmp/nopy-launch.out" 2>&1 || \
+  { cat "$tmp/nopy-launch.out"; fail "bo6.sh launch failed under shadowed failing python3"; }
+nopy_game_line=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
+echo "$nopy_game_line" | grep -Fq 'args=C:\bo6\sp24\sp24-cod.exe custom_tok spaced arg' || \
+  fail "bo6_detect_launch_args Perl parser mismatch under shadowed python3: $nopy_game_line"
+[ ! -e "$SIL_HOME/prefix-bo6-crossarch/drive_c/users/player/AppData/Roaming/r4v3n_steam_files" ] || \
+  fail "bo6_clean_r4v3n_files failed under shadowed python3"
+pass "bo6.sh launch, !start_sp24.bat parser (quotes/redirs/chains), and r4v3n cleanup work with zero python3"
+
+# 15. Fix B: bo6_stop_wineserver fallback reaps orphaned winedevice.exe / plugplay.exe strictly
+#     within target WINEPREFIX while sparing sibling prefixes and rejecting symlinked prefixes.
+pfx_a="$tmp/reap-pfx-a"
+pfx_b="$tmp/reap-pfx-b"
+mkdir -p "$pfx_a/drive_c/windows" "$pfx_b/drive_c/windows"
+ln -s "$pfx_b" "$tmp/reap-pfx-link"
+(cd "$pfx_a/drive_c" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\winedevice.exe') &
+wd_a=$!
+decoy_pids+=("$wd_a")
+(cd "$pfx_a/drive_c/windows" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\plugplay.exe') &
+pp_a=$!
+decoy_pids+=("$pp_a")
+(cd "$pfx_b/drive_c" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\winedevice-ec.exe') &
+wd_b=$!
+decoy_pids+=("$wd_b")
+sleep 0.25
+(
+  home="$SIL_HOME"
+  . "$kit/tools/bo6-crossarch.sh"
+  unset -f sil_ca_stop_wineserver 2>/dev/null || true
+  WINEPREFIX="$pfx_a" bo6_stop_wineserver "$eng/bin/wineserver"
+  # Symlinked prefix pointing to pfx_b MUST be ignored
+  WINEPREFIX="$tmp/reap-pfx-link" bo6_stop_wineserver "$eng/bin/wineserver"
+)
+sleep 0.15
+if kill -0 "$wd_a" 2>/dev/null; then fail "bo6_stop_wineserver failed to reap target prefix winedevice.exe"; fi
+if kill -0 "$pp_a" 2>/dev/null; then fail "bo6_stop_wineserver failed to reap target prefix plugplay.exe"; fi
+kill -0 "$wd_b" 2>/dev/null || fail "bo6_stop_wineserver killed sibling prefix winedevice-ec.exe!"
+kill -KILL "$wd_b" 2>/dev/null || true
+wait "$wd_a" "$pp_a" "$wd_b" 2>/dev/null || true
+pass "bo6_stop_wineserver reaps orphan winedevice.exe/plugplay.exe strictly scoped to target prefix"
 
 echo "ALL BO6 LAUNCHER & ISOLATION CHECKS PASSED"

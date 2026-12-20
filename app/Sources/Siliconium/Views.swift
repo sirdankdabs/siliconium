@@ -38,11 +38,13 @@ struct SiliconiumApp: App {
         .handlesExternalEvents(matching: ["*"])
         .commands {
             CommandGroup(after: .appInfo) {
+                Button("Permissions…") { AppState.shared.openPermissions() }
                 Button("Check for Updates…") { AppState.shared.checkForAppUpdate(manual: true) }
                 Button("Show Logs") { Paths.showLogs() }
             }
             CommandGroup(replacing: .help) {
                 Button("Welcome to Siliconium…") { AppState.shared.openWelcomeFromHelp() }
+                Button("Permissions…") { AppState.shared.openPermissions() }
             }
             CommandGroup(before: .toolbar) {
                 Toggle("Show Black Ops III for Mac (Steam)", isOn: $showBO3ForMac)
@@ -71,6 +73,16 @@ struct RootView: View {
                 set: { if !$0 { state.showDisplayInfo = false } })
     }
 
+    private var controllerHelpPresented: Binding<Bool> {
+        Binding(get: { !state.isDirectLaunchSession && state.showControllerHelpSheet },
+                set: { if !$0 { state.showControllerHelpSheet = false } })
+    }
+
+    private var permissionsPresented: Binding<Bool> {
+        Binding(get: { !state.isDirectLaunchSession && !state.showWelcome && state.showPermissionsSheet },
+                set: { if !$0 { state.showPermissionsSheet = false } })
+    }
+
     var body: some View {
         ContentView()
             .environmentObject(state)
@@ -84,6 +96,7 @@ struct RootView: View {
                     state.showWelcome = false
                     if let selection { state.goTo = selection }
                 }
+                .environmentObject(state)
             }
             .sheet(isPresented: whatsNewPresented) {
                 WhatsNewView(version: state.appVersion, notes: state.whatsNew ?? "") { state.whatsNew = nil }
@@ -99,6 +112,14 @@ struct RootView: View {
             // A display change or a click on the sidebar's Display line.
             .sheet(isPresented: displayInfoPresented) {
                 if let info = state.display { DisplayInfoView(info: info) { state.showDisplayInfo = false } }
+            }
+            .sheet(isPresented: controllerHelpPresented) {
+                ControllerHelpSheet { state.showControllerHelpSheet = false }
+                    .environmentObject(state)
+            }
+            .sheet(isPresented: permissionsPresented) {
+                PermissionsSheet { state.showPermissionsSheet = false }
+                    .environmentObject(state)
             }
             // Resolution, refresh rate, HiDPI or a display connected: read it
             // again once the change has settled (macOS sends several of these)
@@ -614,7 +635,10 @@ struct GameDetail: View {
                     .font(.system(size: hasScrollingList ? 30 : 32, weight: .bold))
                     .lineLimit(2).minimumScaleFactor(0.88)
                     .accessibilityAddTraits(.isHeader)
-                Text(game == .iw8mod && state.snapshot.iw8IsVerdansk ? "IW8-Mod · Verdansk · v1.44" : game.subtitle)
+                Text(game == .iw8mod
+                     ? (state.snapshot.iw8IsV138 ? "IW8-Mod · v1.38 (MP + Warzone)"
+                        : (state.snapshot.iw8IsVerdansk ? "IW8-Mod · Verdansk · v1.44" : game.subtitle))
+                     : game.subtitle)
                     .font(.system(size: 14, weight: .medium)).opacity(0.75)
             }
             .foregroundStyle(.white)
@@ -644,6 +668,7 @@ struct PlutoniumGameView: View {
     @EnvironmentObject var state: AppState
     let game: Game
     @State private var confirmRemove = false
+    @State private var showIW8GraphicsConfig = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -663,6 +688,9 @@ struct PlutoniumGameView: View {
                     .foregroundStyle(.white.opacity(0.75))
                     .disabled(state.running != nil || state.progress != nil)
             }
+        }
+        .sheet(isPresented: $showIW8GraphicsConfig) {
+            IW8GraphicsConfigSheet().environmentObject(state)
         }
         .confirmationDialog("Remove the \(game.title) setup?", isPresented: $confirmRemove) {
             Button("Remove the \(game.title) setup", role: .destructive) { state.removeSetup(game.rawValue) }
@@ -901,10 +929,17 @@ struct PlutoniumGameView: View {
                     }
                 }
                 if game == .iw8mod {
-                    Label(state.iw8Description(warzone: true), systemImage: "cpu")
-                        .labelStyle(AlignedNoteStyle())
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
+                    HStack(spacing: 10) {
+                        Label(state.iw8Description(warzone: true), systemImage: "cpu")
+                            .labelStyle(AlignedNoteStyle())
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Button { showIW8GraphicsConfig = true } label: {
+                            Label("Graphics Config…", systemImage: "slider.horizontal.3")
+                        }
+                        .buttonStyle(.bordered).tint(.white)
+                        .disabled(state.running != nil || state.progress != nil)
+                    }
                     Label(IW8Preferences.controllerSetup, systemImage: "gamecontroller.fill")
                         .help(IW8Preferences.supportedControllers)
                         .accessibilityHint(IW8Preferences.supportedControllers)
@@ -915,8 +950,36 @@ struct PlutoniumGameView: View {
                         .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
                         .labelStyle(AlignedNoteStyle())
                         .frame(maxWidth: 580, alignment: .leading)
-                    if let warning = state.snapshot.iw8IsVerdansk
-                        ? state.iw8Runtime(warzone: true).verdanskWarning : IW8Preferences.warzoneWarning {
+                    if state.snapshot.iw8BuildInfo.manifestState == .undotted {
+                        HStack(alignment: .center, spacing: 10) {
+                            Label("This folder has build.info without .build.info (causes DEV ERROR 6036). Create an identical .build.info copy before playing.",
+                                  systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11)).foregroundStyle(.orange)
+                                .labelStyle(AlignedNoteStyle())
+                            Button("Create .build.info Copy") { state.repairIW8BuildInfo() }
+                                .buttonStyle(.bordered).tint(.orange)
+                                .disabled(state.running != nil || state.progress != nil)
+                        }
+                        .frame(maxWidth: 580, alignment: .leading)
+                    }
+                    if state.snapshot.iw8DiscordDLL == .themida {
+                        HStack(alignment: .center, spacing: 10) {
+                            Label("discord_game_sdk.dll appears Themida-packed and may stall startup on macOS. You can replace it with an unpacked 64-bit copy (the original is backed up).",
+                                  systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11)).foregroundStyle(.orange)
+                                .labelStyle(AlignedNoteStyle())
+                            Button("Replace DLL…") { state.replaceIW8DiscordDLL() }
+                                .buttonStyle(.bordered).tint(.orange)
+                                .disabled(state.running != nil || state.progress != nil)
+                        }
+                        .frame(maxWidth: 580, alignment: .leading)
+                    }
+                    let iw8Warning: String? = state.snapshot.iw8IsV138
+                        ? state.iw8Runtime(warzone: true).v138Warning
+                        : (state.snapshot.iw8IsVerdansk
+                            ? state.iw8Runtime(warzone: true).verdanskWarning
+                            : IW8Preferences.warzoneWarning)
+                    if let warning = iw8Warning {
                         Label(warning, systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: 11)).foregroundStyle(.orange)
                             .labelStyle(AlignedNoteStyle())
@@ -1260,6 +1323,18 @@ struct SetupChecklist: View {
                           detail: legacy ? "Install CrossOver for D3DMetal or choose Automatic in Settings."
                                          : "Choose Automatic in Settings and import the full Apple GPTK 4 disk image.") {
                         Button("Settings…") { state.settingsGame = .iw8mod }
+                    }
+                    if state.snapshot.iw8BuildInfo.manifestState == .undotted {
+                        Check(done: false, title: "Build manifest (.build.info)",
+                              detail: "This folder has build.info without .build.info, which causes DEV ERROR 6036. Siliconium can create an identical .build.info copy while keeping build.info intact.") {
+                            Button("Create Copy") { state.repairIW8BuildInfo() }
+                        }
+                    }
+                    if state.snapshot.iw8DiscordDLL == .themida {
+                        Check(done: false, title: "Discord SDK DLL",
+                              detail: "discord_game_sdk.dll appears Themida-packed and may stall startup on macOS. Replace it with an unpacked 64-bit copy (Siliconium backs up the original).") {
+                            Button("Replace DLL…") { state.replaceIW8DiscordDLL() }
+                        }
                     }
                     Label(state.snapshot.iw8VersionInfo, systemImage: "info.circle")
                         .labelStyle(AlignedNoteStyle(iconWidth: 22, spacing: 12))
@@ -3115,6 +3190,13 @@ struct EngineFooter: View {
                 .font(.system(size: 10)).buttonStyle(.link)
                 .help("What the games use on this display")
             }
+            Button {
+                state.openPermissions()
+            } label: {
+                Label("Permissions…", systemImage: "hand.raised")
+            }
+            .font(.system(size: 10)).buttonStyle(.link)
+            .help("Manage optional macOS permissions (Bluetooth controllers and Microphone)")
             HStack(spacing: 7) {
                 Button("Show log") { showLog = true }
                 Text("·").foregroundStyle(.tertiary)

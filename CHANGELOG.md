@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.6.2
+
+### DX12 performance, Metal 4, and memory
+
+- **Modern Warfare 4:** Major performance and graphics overhaul with direct fullscreen display output and Metal 4 shader optimizations, reaching 32+ FPS native and 52+ FPS with Frame Generation at 1080p on an M1 Pro (16 GB).
+- **Black Ops 7:** Major Metal 4 and memory optimization update, jumping from 35–45 FPS to 60+ FPS (up to 72 FPS) with Frame Generation at 1080p on an M1 Pro (16 GB) while using over 3 GB less memory to eliminate swap stutters.
+- **Black Ops: Cold War:** Upgraded direct fullscreen display and Metal 4 optimizations, reaching 75+ FPS in zombies at 1080p on an M1 Pro (16 GB) while eliminating multi-gigabyte background `msync` log spam.
+- **Black Ops 6:** Updated with Metal 4 shader optimizations, adaptive memory limits for 8–20 GB Macs, smoother fullscreen display, larger shader caching and automatic Frame Generation recovery.
+- **Modern Warfare (2019) / Warzone (IW8-Mod):** Added experimental v1.38 support (Multiplayer and Rebirth Island), a built-in Graphics Config Editor with automatic backups, smoother fullscreen display and expanded shader caching across v1.38, v1.44, v1.64 and v1.67.
+- **All-Mac tuning & shader cache:** Expanded automatic graphics, texture and memory limits across 7 unified-memory tiers from 8 GB to 64 GB+ Macs (M1–M5), leaving 24 GB+ Macs uncapped, and raised the Metal shader cache cap from 1 GB to 4–8 GB to reduce map-to-map stutters.
+
+### Frame Generation, Cmd+Tab, and macOS 27 stability
+
+- Fixed persistent Frame Generation stuttering after Cmd+Tab or switching displays across DX12 games.
+- Resolved fullscreen Frame Generation frame-rate lockups and fixed macOS 27 window-transition crashes in direct display mode.
+- Added automatic cleanup of orphaned background Wine processes on exit.
+
+### Controllers, permissions, and launch reliability
+
+- Improved PlayStation and Bluetooth controller support with built-in diagnostics and clearer macOS Input Monitoring and Microphone setup prompts (avoiding mid-game microphone permission interrupts).
+- Removed the Xcode Command Line Tools (`python3`) requirement from DX12 game launches.
+
 ## 1.6.1
 
 ### Performance, Borderless Fullscreen, and HiDPI

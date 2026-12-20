@@ -5,7 +5,15 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 kit=${KIT:-$root/kit}
 . "$kit/tools/coldwar-crossarch.sh"
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+decoy_pids=()
+cleanup_cw_test() {
+  local p
+  for p in ${decoy_pids[@]+"${decoy_pids[@]}"}; do
+    kill -KILL "$p" 2>/dev/null || true
+  done
+  rm -rf "$tmp"
+}
+trap cleanup_cw_test EXIT
 export HOME="$tmp/mac" SIL_HOME="$tmp/Siliconium"
 home="$SIL_HOME"
 export WINEPREFIX="$home/prefix-coldwar-crossarch"
@@ -41,7 +49,7 @@ echo "PASS isolated profile, migration and linked folder checks"
 sysctl() {
   case "$2" in
     machdep.cpu.brand_string) echo 'Apple M1 Pro' ;;
-    hw.memsize) echo 17179869184 ;;
+    hw.memsize) echo "${MOCK_MEM:-17179869184}" ;;
     hw.perflevel0.physicalcpu) echo 8 ;;
     *) return 1 ;;
   esac
@@ -49,19 +57,25 @@ sysctl() {
 ioreg() { printf '"gpu-core-count" = %s\n' "$coresForTest"; }
 unset COLDWAR_D3DM_MTL4 COLDWAR_METALFX COLDWAR_CA_DRAWABLES COLDWAR_D3DM_BOUNDS_CHECK \
       COLDWAR_D3DM_POSITION_INVARIANCE COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN \
-      COLDWAR_D3DM_EXE_OVERRIDE COLDWAR_FLUSH_FRAG_NAN COLDWAR_SKIP_TESS COLDWAR_D3DM_FAST_IR
+      COLDWAR_D3DM_EXE_OVERRIDE COLDWAR_FLUSH_FRAG_NAN COLDWAR_SKIP_TESS COLDWAR_D3DM_FAST_IR \
+      COLDWAR_D3DM_RGB32_TYPED_BUFFERS D3DM_SUPPORT_RGB32_TYPED_BUFFERS \
+      COLDWAR_METAL4_OPT SIL_METAL4_OPT COLDWAR_STAGE_BC SIL_STAGE_BC \
+      COLDWAR_BC_STAGE_MASK SIL_BC_STAGE_MASK COLDWAR_MTLFX_REACTIVE_MODE SIL_MTLFX_REACTIVE_MODE \
+      COLDWAR_VRAM_BUDGET_MB CW_VRAM_BUDGET_MB SIL_VRAM_BUDGET_MB
+cw_sbm=""
+[ -f "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" ] && cw_sbm=".sbm100"
 export MW19_D3DM_MTL4=0 MW19_CA_DRAWABLES=2 MW19_METALFX=0 MW19_D3DM_FAST_IR=1
 coresForTest=16
 coldwar_graphics
-test "$D3DM_MTL4/$D3DM_ENABLE_METALFX/$WINE_METAL_MAX_DRAWABLES/$D3DM_BOUNDS_CHECK/$D3DM_POSITION_INVARIANCE" = '1/1/3/1/0'
-test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1
+test "$D3DM_MTL4/$D3DM_ENABLE_METALFX/$WINE_METAL_MAX_DRAWABLES/$D3DM_BOUNDS_CHECK/$D3DM_POSITION_INVARIANCE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS" = '1/1/3/1/0/0'
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.rgb0"
 coresForTest=14
 coldwar_graphics
 test "$WINE_METAL_MAX_DRAWABLES" = 2
 export COLDWAR_D3DM_MTL4=0 COLDWAR_CA_DRAWABLES=3 COLDWAR_METALFX=0
 coldwar_graphics
 test "$D3DM_MTL4/$D3DM_ENABLE_METALFX/$WINE_METAL_MAX_DRAWABLES" = '0/0/3'
-test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl0
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl0${cw_sbm}.rgb0"
 export COLDWAR_D3DM_MTL4=bad COLDWAR_CA_DRAWABLES=4 COLDWAR_METALFX=bad
 coldwar_graphics
 test "$D3DM_MTL4/$D3DM_ENABLE_METALFX/$WINE_METAL_MAX_DRAWABLES" = '1/1/2'
@@ -69,12 +83,65 @@ test "$MW19_D3DM_MTL4/$MW19_CA_DRAWABLES/$MW19_METALFX/$MW19_D3DM_FAST_IR" = '0/
 # Verify IR / override / tessellation toggles isolate Metal shader caches
 unset COLDWAR_D3DM_MTL4 COLDWAR_CA_DRAWABLES COLDWAR_METALFX
 COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=1 COLDWAR_D3DM_POSITION_INVARIANCE=1 COLDWAR_FLUSH_FRAG_NAN=0 COLDWAR_SKIP_TESS=1 coldwar_graphics
-test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.nan1.pi1.ov1.nt1
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.nan1.pi1.ov1.nt1.rgb0"
 COLDWAR_D3DM_FAST_IR=1 coldwar_graphics
-test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.fast
+test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.fast.rgb0
 coldwar_graphics
-test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1
-echo "PASS Cold War ARM64 graphics defaults, override isolation, and cache suffix keying"
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.rgb0"
+# Verify default RGB32=0 + Metal 4 optimizer stage-BC/reactive toggles + opt-outs + fail-closed without dylib
+cw_m4_kit="$tmp/cw-m4-kit"
+mkdir -p "$cw_m4_kit/payload/dx12"
+: > "$cw_m4_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
+(
+  kit="$cw_m4_kit"
+  coldwar_graphics
+  test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/${SIL_BC_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}/${SIL_VRAM_BUDGET_MB-<unset>}" = "0/0x100/0/6144"
+  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0
+  # Universal Hook 5 RAM scaling (8..64 GB) + repeated-call 16->32 GB non-bleed + overrides/precedence
+  GB=1073741824
+  for spec in "8:3584" "12:3584" "16:6144" "18:8192" "20:8192" "24:<unset>" "32:<unset>" "64:<unset>"; do
+    IFS=: read -r ram want <<< "$spec"
+    MOCK_MEM=$((ram*GB)) coldwar_graphics
+    test "${SIL_VRAM_BUDGET_MB-<unset>}" = "$want"
+    test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0
+  done
+  MOCK_MEM=$((16*GB)) COLDWAR_VRAM_BUDGET_MB=0 coldwar_graphics
+  test "${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>"
+  MOCK_MEM=$((16*GB)) CW_VRAM_BUDGET_MB=0 coldwar_graphics
+  test "${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>"
+  MOCK_MEM=$((16*GB)) SIL_VRAM_BUDGET_MB=0 coldwar_graphics
+  test "${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>"
+  MOCK_MEM=$((16*GB)) COLDWAR_VRAM_BUDGET_MB=1024 coldwar_graphics
+  test "${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>"
+  MOCK_MEM=$((16*GB)) COLDWAR_VRAM_BUDGET_MB=5120 CW_VRAM_BUDGET_MB=4096 coldwar_graphics
+  test "${SIL_VRAM_BUDGET_MB-<unset>}" = "5120"
+  unset SIL_VRAM_BUDGET_MB
+  MOCK_MEM=$((32*GB)) CW_VRAM_BUDGET_MB=4096 coldwar_graphics
+  test "${SIL_VRAM_BUDGET_MB-<unset>}" = "4096"
+  unset SIL_VRAM_BUDGET_MB
+  MOCK_MEM=$((16*GB)) SIL_VRAM_BUDGET_MB=4608 coldwar_graphics
+  test "${SIL_VRAM_BUDGET_MB-<unset>}" = "4608"
+  unset SIL_VRAM_BUDGET_MB
+  MOCK_MEM=$((16*GB)) COLDWAR_BC_STAGE_MASK="cs,fs" COLDWAR_MTLFX_REACTIVE_MODE=1 coldwar_graphics
+  test "${SIL_BC_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}" = "cs,fs/1"
+  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbmcs_fs.rgb0
+  COLDWAR_STAGE_BC=0 COLDWAR_MTLFX_REACTIVE_MODE=off COLDWAR_D3DM_RGB32_TYPED_BUFFERS=1 coldwar_graphics
+  test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}" = "1/<unset>/<unset>"
+  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.rgb1
+  unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS
+  COLDWAR_METAL4_OPT=0 coldwar_graphics
+  test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>/<unset>/<unset>"
+  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.rgb0
+  kit="$tmp/empty-cw-kit"
+  coldwar_graphics
+  test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>/<unset>/<unset>"
+  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.rgb0
+)
+# Verify kit/coldwar.sh wires libdx12-metal4-opt-arm64.dylib strictly on game launch and isolates T9ModManager.exe
+grep -Fq 'libdx12-metal4-opt-arm64.dylib' "$kit/coldwar.sh"
+grep -Fq 'COLDWAR_METAL4_OPT' "$kit/coldwar.sh"
+grep -Fq 'env -u DIRHELPER_USER_DIR_SUFFIX -u SIL_BC_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB "$wine" '\''C:\T9Mod\T9ModManager.exe'\''' "$kit/coldwar.sh"
+echo "PASS Cold War ARM64 graphics defaults, Metal 4 opt .sbm100.rgb0 + Hook 5 VRAM scaling (8..64GB), T9ModManager isolation, and opt-outs"
 
 for title in coldwar mw19 bo7 mw4; do
   bin="$home/cache/$title-crossarch-engine/bin"
@@ -113,15 +180,15 @@ unset COLDWAR_OS_BUILD COLDWAR_D3DM_MTL4 COLDWAR_METALFX COLDWAR_CA_DRAWABLES \
       COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN \
       COLDWAR_D3DM_EXE_OVERRIDE COLDWAR_FLUSH_FRAG_NAN COLDWAR_SKIP_TESS COLDWAR_D3DM_FAST_IR
 MOCK_CPU="Apple M1 Pro" MOCK_OSBUILD="26C62" coldwar_graphics
-test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.coldwar.crossarch.mtl1.os26C62"
+test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.rgb0.os26C62"
 MOCK_CPU="Apple M2 Pro" MOCK_OSBUILD="26C62" coldwar_graphics
-test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.coldwar.crossarch.mtl1.nan1.os26C62"
+test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.nan1.rgb0.os26C62"
 MOCK_CPU="Apple M3 Max" COLDWAR_OS_BUILD="26C62-beta/1!" coldwar_graphics
-test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.coldwar.crossarch.mtl1.nan1.os26C62beta1"
+test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.nan1.rgb0.os26C62beta1"
 MOCK_CPU="Apple M2 Pro" COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=0 COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN=0 MOCK_OSBUILD="26C62" coldwar_graphics
-test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.coldwar.crossarch.mtl1.os26C62"
+test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.rgb0.os26C62"
 MOCK_CPU="Apple M2 Pro" COLDWAR_D3DM_FAST_IR=1 MOCK_OSBUILD="26C62" coldwar_graphics
-test "$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/0/io.siliconium.coldwar.crossarch.mtl1.fast.os26C62"
+test "$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/0/io.siliconium.coldwar.crossarch.mtl1.fast.rgb0.os26C62"
 echo "PASS Cold War M2+ NaN/Inf guards, M1 preservation, overrides, and .os<build> cache suffix"
 
 # Verify MetalFX graceful degradation, GPTK 4 version/ABI warnings, engine sig, and *.so staging check
@@ -380,3 +447,149 @@ test ! -e "$cw_hlth/.sil-coldwar-ca-reg"
 test "$(cat "$cw_hlth/drive_c/users/player/Documents/Call Of Duty Black Ops Cold War/player/config.ini")" = "cw-user-config"
 if sil_ca_prefix_needs_service_repair "$cw_hlth"; then exit 1; fi
 echo "PASS Cold War fresh wineboot avoids pre-started wineserver and non-destructive controller service self-heal works"
+
+# Verify libcoldwar-crossarch-arm64.dylib CoreAudio eCapture guard + SIL_MIC_CAPTURE=0 force-suppress
+cw_dylib="$kit/payload/coldwar/libcoldwar-crossarch-arm64.dylib"
+if [ -f "$cw_dylib" ]; then
+  mkdir -p "$tmp/cw_ca_ok"
+  cat > "$tmp/fake_cw_ca.S" <<'EOF'
+.text
+.p2align 4
+.globl _fake_cw_get_ep
+_fake_cw_get_ep:
+    .rept 15
+        nop
+    .endr
+    ldr w8, [x0]
+    cbz w8, .Lcw_ca_ren
+    cmp w8, #1
+    b.ne .Lcw_ca_err
+    mov w9, #2
+    str w9, [x0, #0x18]
+    str wzr, [x0, #0x14]
+    mov w0, #0
+    ret
+.Lcw_ca_ren:
+    mov w9, #3
+    str w9, [x0, #0x18]
+    str wzr, [x0, #0x14]
+    mov w0, #0
+    ret
+.Lcw_ca_err:
+    mov w9, #1
+    str w9, [x0, #0x14]
+    mov w0, #0
+    ret
+.section __DATA_CONST,__const
+.p2align 3
+.globl ___wine_unix_call_funcs
+___wine_unix_call_funcs:
+    .quad 0, 0, 0, 0, _fake_cw_get_ep, 0
+EOF
+  clang -arch arm64 -dynamiclib -mmacosx-version-min=15.0 -install_name "@rpath/winecoreaudio.so" \
+    -o "$tmp/cw_ca_ok/winecoreaudio.so" "$tmp/fake_cw_ca.S"
+  codesign -fs - "$tmp/cw_ca_ok/winecoreaudio.so" >/dev/null 2>&1
+  cat > "$tmp/cw_ca_probe.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef unsigned int (*unix_fn)(void *);
+typedef struct { uint32_t flow, pad; void *endpoints; uint32_t size, result, num, default_idx; } Params;
+int main(void) {
+    void *h = dlopen(getenv("FAKE_CA"), RTLD_NOW);
+    if (!h) return 11;
+    unix_fn *tbl = (unix_fn *)dlsym(h, "__wine_unix_call_funcs");
+    if (!tbl || !tbl[4]) return 12;
+    Params cap = { .flow = 1, .result = 0xdeadbeefU, .num = 99 };
+    Params ren = { .flow = 0, .result = 0xdeadbeefU, .num = 99 };
+    unsigned int rc_c = tbl[4](&cap), rc_r = tbl[4](&ren);
+    printf("CA cap_rc=%u cap_hr=0x%x cap_num=%u ren_rc=%u ren_hr=0x%x ren_num=%u\n",
+           rc_c, cap.result, cap.num, rc_r, ren.result, ren.num);
+    return 0;
+}
+EOF
+  clang -arch arm64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0 -o "$tmp/cw_ca_probe" "$tmp/cw_ca_probe.c"
+  codesign -fs - "$tmp/cw_ca_probe" >/dev/null 2>&1
+  cw_ca_check() {
+    local want_cap="$1"; shift
+    local out
+    out=$(env "$@" FAKE_CA="$tmp/cw_ca_ok/winecoreaudio.so" DYLD_INSERT_LIBRARIES="$cw_dylib" \
+      "$tmp/cw_ca_probe" 'C:\cw\BlackOpsColdWar.exe' 2>&1)
+    echo "$out" | grep -q "CA cap_rc=0 cap_hr=0x0 cap_num=$want_cap ren_rc=0 ren_hr=0x0 ren_num=3" \
+      || die "Cold War CA check expected cap=$want_cap ($*), got: $out"
+  }
+  cw_ca_check 0
+  cw_ca_check 2 COLDWAR_MIC_CAPTURE=1
+  cw_ca_check 2 COLDWAR_MIC_CAPTURE=1 SIL_MIC_CAPTURE=1
+  cw_ca_check 0 COLDWAR_MIC_CAPTURE=1 SIL_MIC_CAPTURE=0
+  cw_ca_check 0 SIL_MIC_CAPTURE=0
+  echo "PASS Cold War CoreAudio eCapture guard (default off, COLDWAR_MIC_CAPTURE=1 opt-in, SIL_MIC_CAPTURE=0 force-suppress)"
+fi
+
+# Verify Cold War wineserver log suppression (prevents multi-GB msync log spam) and default WINEDEBUG=-all
+grep -Fq 'WINEDEBUG="${WINEDEBUG:--all}"' "$kit/coldwar.sh" || die "coldwar.sh should default WINEDEBUG to -all"
+cw_ws_log="$tmp/cw-ws-test.log"
+: > "$cw_ws_log"
+(
+  log="$cw_ws_log"
+  WINESERVER=fake_cw_ws
+  fake_cw_ws() { echo "msync: warn: node memory pool exhausted" >&2; return 0; }
+  unset COLDWAR_MSYNC_LOG COLDWAR_MSYNC_FIX
+  coldwar_server
+)
+test ! -s "$cw_ws_log" || die "coldwar_server leaked wineserver stderr into log by default: $(cat "$cw_ws_log")"
+(
+  log="$cw_ws_log"
+  WINESERVER=fake_cw_ws
+  fake_cw_ws() { echo "msync: warn: node memory pool exhausted" >&2; return 0; }
+  COLDWAR_MSYNC_LOG=1 coldwar_server
+)
+grep -Fq 'msync: warn: node memory pool exhausted' "$cw_ws_log" || die "COLDWAR_MSYNC_LOG=1 did not log wineserver stderr"
+echo "PASS Cold War wineserver stderr silence by default (prevents multi-GB msync log spam), COLDWAR_MSYNC_LOG=1 opt-in, and WINEDEBUG=-all default"
+
+# Fix B: Prefix-scoped orphan winedevice(-ec).exe / plugplay.exe reaping in
+# crossarch-engine.sh (sil_ca_reap_orphan_winedevices / sil_ca_stop_wineserver)
+# and launch.sh (prefix_wineserver_alive / reap_orphan_winedevices).
+. "$kit/tools/crossarch-engine.sh"
+reap_a="$tmp/reap-ca-a"
+reap_b="$tmp/reap-ca-b"
+mkdir -p "$reap_a/drive_c/windows" "$reap_b/drive_c/windows"
+ln -s "$reap_b" "$tmp/reap-ca-link"
+
+# Test 1: sil_ca_stop_wineserver + sil_ca_reap_orphan_winedevices
+(cd "$reap_a/drive_c" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\winedevice.exe') &
+ca_wd_a=$!; decoy_pids+=("$ca_wd_a")
+(cd "$reap_a/drive_c/windows" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\plugplay.exe') &
+ca_pp_a=$!; decoy_pids+=("$ca_pp_a")
+(cd "$reap_b/drive_c" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\winedevice-ec.exe') &
+ca_wd_b=$!; decoy_pids+=("$ca_wd_b")
+sleep 0.25
+
+fake_noop_ws() { return 0; }
+WINEPREFIX="$reap_a" sil_ca_stop_wineserver fake_noop_ws 2
+# Symlinked prefix and "/" MUST be rejected safely without killing sibling decoys
+sil_ca_reap_orphan_winedevices "$tmp/reap-ca-link"
+sil_ca_reap_orphan_winedevices "/"
+sleep 0.15
+if kill -0 "$ca_wd_a" 2>/dev/null; then die "sil_ca_stop_wineserver failed to reap target winedevice.exe"; fi
+if kill -0 "$ca_pp_a" 2>/dev/null; then die "sil_ca_stop_wineserver failed to reap target plugplay.exe"; fi
+kill -0 "$ca_wd_b" 2>/dev/null || die "sil_ca_reap_orphan_winedevices killed sibling prefix winedevice-ec.exe!"
+
+# Test 2: launch.sh prefix_wineserver_alive + reap_orphan_winedevices
+eval "$(sed -n '/^prefix_wineserver_alive() {/,/^}/p' "$kit/launch.sh")"
+eval "$(sed -n '/^reap_orphan_winedevices() {/,/^}/p' "$kit/launch.sh")"
+if prefix_wineserver_alive "$reap_b"; then die "prefix_wineserver_alive reported alive on idle temp prefix"; fi
+if prefix_wineserver_alive "$tmp/reap-ca-link"; then die "prefix_wineserver_alive accepted symlinked prefix"; fi
+(cd "$reap_a/drive_c" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\winedevice.exe') &
+ln_wd_a=$!; decoy_pids+=("$ln_wd_a")
+sleep 0.25
+reap_orphan_winedevices "$reap_a"
+reap_orphan_winedevices "$tmp/reap-ca-link"
+reap_orphan_winedevices "/"
+sleep 0.15
+if kill -0 "$ln_wd_a" 2>/dev/null; then die "launch.sh reap_orphan_winedevices failed to reap target winedevice.exe"; fi
+kill -0 "$ca_wd_b" 2>/dev/null || die "launch.sh reap_orphan_winedevices killed sibling prefix winedevice-ec.exe!"
+kill -KILL "$ca_wd_b" 2>/dev/null || true
+wait "$ca_wd_a" "$ca_pp_a" "$ca_wd_b" "$ln_wd_a" 2>/dev/null || true
+echo "PASS Fix B prefix-scoped orphan winedevice.exe/plugplay.exe reaping (crossarch-engine.sh + launch.sh, sibling/symlink/root safe)"

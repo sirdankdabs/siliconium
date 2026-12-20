@@ -101,19 +101,19 @@ for g in mw19 iw8; do
   cp "$home/engine/bin/wineserver" "$cache/$g-crossarch-engine/bin/"
   ln -s "$game" "$home/prefix-$g-crossarch/drive_c/game"
 done
-prefixes_144=(prefix-iw8-144 prefix-iw8-crossarch-144 prefix-iw8-fex-144 prefix-iw8-fex-144.linuxhost-home)
+prefixes_144=(prefix-iw8-144 prefix-iw8-crossarch-144 prefix-iw8-fex-144 prefix-iw8-fex-144.linuxhost-home prefix-iw8-138 prefix-iw8-crossarch-138 prefix-iw8-fex-138 prefix-iw8-fex-138.linuxhost-home)
 for pfx in "${prefixes_144[@]}"; do
   mkdir -p "$home/$pfx/drive_c"
   ln -s "$iw8" "$home/$pfx/drive_c/iw8mod"
 done
 check_iw8_stops() {
-  # Rosetta uses the shared server and both ARM64 prefixes use the same
+  # Rosetta uses the shared server and all ARM64 prefixes use the same
   # CrossArchitecture engine. The FEX host has no macOS wineserver.
-  for suffix in '' -144; do
+  for suffix in '' -144 -138; do
     grep -Fxq "$home/engine/bin/wineserver|$home/prefix-iw8$suffix|-k" "$home/stops"
     grep -Fxq "$cache/iw8-crossarch-engine/bin/wineserver|$home/prefix-iw8-crossarch$suffix|-k" "$home/stops"
   done
-  test "$(grep -Fc "|$home/prefix-iw8" "$home/stops")" -eq 4
+  test "$(grep -Fc "|$home/prefix-iw8" "$home/stops")" -eq 6
   grep -Fxq -- '-TERM -f iw8-fex-engine/MetalSharp-Wine\.app' "$home/term-patterns"
 }
 : > "$home/display"
@@ -140,6 +140,7 @@ for g in mw19 iw8mod; do
   touch "$home/logs/$g.log" "$home/logs/$g-crossarch-wineboot.log"
 done
 mkdir "$metal/io.siliconium.iw8mod.144."{rosetta,crossarch}.mtl{0,1}
+mkdir "$metal/io.siliconium.iw8mod.138."{rosetta,crossarch}.mtl{0,1}
 mkdir "$metal/io.siliconium.mw4.crossarch.mtl1"
 ln -s "$game" "$cache/iw8-crossarch-engine.old"
 cat > "$tmp/keep" <<'KEEP'
@@ -163,6 +164,7 @@ for pfx in "${prefixes_144[@]}"; do
 done
 test -d "$metal/io.siliconium.iw8mod.rosetta.mtl1"
 test -d "$metal/io.siliconium.iw8mod.144.crossarch.mtl1"
+test -d "$metal/io.siliconium.iw8mod.138.crossarch.mtl0"
 test -f "$home/logs/iw8mod.log"
 : > "$home/stops"
 run_fixture uninstall iw8mod
@@ -170,7 +172,7 @@ cmp "$kit/payload/iw8mod/Bots.gsc" "$bots"
 cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
 cmp "$kit/payload/iw8mod/version.dll" "$iw8/version.dll"
 cmp "$tmp/keep" "$home/settings.conf"
-test "$(wc -l < "$home/stops")" -eq 4
+test "$(wc -l < "$home/stops")" -eq 6
 check_iw8_stops
 for p in "$home"/prefix-* "$cache"/{iw8,mw19}* "$metal/io.siliconium."{mw19,iw8mod}.* "$home/logs"/{iw8,mw19}*; do
   [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "Reset left $p" >&2; exit 1; }

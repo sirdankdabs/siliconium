@@ -133,23 +133,28 @@ bo7_resolve_dir() {
 bo7_detect_steam_login_user() {
   local vdf="$home/prefix-steam/drive_c/Program Files (x86)/Steam/config/loginusers.vdf"
   [ -f "$vdf" ] || return 0
-  /usr/bin/python3 -I -c '
-import re, sys
-txt = open(sys.argv[1], "r", errors="replace").read()
-# Prefer the account with MostRecent "1", else first AccountName
-blocks = re.findall(r"\"[0-9]+\"\s*\{([^}]*)\}", txt, re.S)
-best = ""
-for b in blocks:
-    m_user = re.search(r"\"AccountName\"\s+\"([^\"]+)\"", b)
-    if not m_user:
-        continue
-    if not best:
-        best = m_user.group(1)
-    if re.search(r"\"MostRecent\"\s+\"1\"", b):
-        best = m_user.group(1)
-        break
-print(best)
-' "$vdf" 2>/dev/null || true
+  PERL5LIB= PERL5OPT= /usr/bin/perl - "$vdf" <<'PERL' 2>/dev/null || true
+  use strict;
+  use warnings;
+  my ($vdf) = @ARGV;
+  open(my $fh, "<:raw", $vdf) or exit 0;
+  local $/;
+  my $txt = <$fh>;
+  close($fh);
+  exit 0 unless defined $txt;
+  my $best = "";
+  while ($txt =~ /"[0-9]+"\s*\{([^}]*)\}/gs) {
+    my $b = $1;
+    next unless $b =~ /"AccountName"\s+"([^"]+)"/;
+    my $user = $1;
+    $best = $user if $best eq "";
+    if ($b =~ /"MostRecent"\s+"1"/) {
+      $best = $user;
+      last;
+    }
+  }
+  print "$best\n" if $best ne "";
+PERL
 }
 
 bo7_ensure_depotdownloader() {
@@ -260,15 +265,17 @@ bo7_sc_run() {   # <wine_bin> <verb> <service> [args...]
 
 bo7_service_ready() {   # <wine_bin> <service> <win_binpath>
   local wbin=$1 svc=$2 binpath=$3 i=0
+  bo7_last_sc_out=""
   if ! bo7_sc_run "$wbin" query "$svc"; then
     bo7_sc_run "$wbin" create "$svc" type= kernel start= demand binPath= "$binpath" || true
+  elif printf '%s\n' "$bo7_last_sc_out" | grep -q 'RUNNING'; then
+    return 0
   else
     bo7_sc_run "$wbin" config "$svc" binPath= "$binpath" || true
   fi
-  if bo7_sc_run "$wbin" query "$svc" && printf '%s\n' "$bo7_last_sc_out" | grep -q 'RUNNING'; then
+  if bo7_sc_run "$wbin" start "$svc" && printf '%s\n' "$bo7_last_sc_out" | grep -q 'RUNNING'; then
     return 0
   fi
-  bo7_sc_run "$wbin" start "$svc" || true
   while [ "$i" -lt 10 ]; do
     if bo7_sc_run "$wbin" query "$svc" && printf '%s\n' "$bo7_last_sc_out" | grep -q 'RUNNING'; then
       return 0
@@ -286,59 +293,116 @@ bo7_pre_metal_ca_abort() {   # <session_log>
 bo7_snapshot_fresh_defaults() {   # <prefix> [game_pid]
   local pfx=$1 gpid=${2:-}
   [ -d "$pfx" ] || return 0
-  [ ! -e "$pfx/.sil-bo7-native-preset-v4" ] && [ ! -e "$pfx/.sil-bo7-native-preset-v3" ] &&
+  [ ! -e "$pfx/.sil-bo7-native-preset-v5" ] && [ ! -e "$pfx/.sil-bo7-native-preset-v4" ] &&
+    [ ! -e "$pfx/.sil-bo7-native-preset-v3" ] &&
     [ ! -e "$pfx/.sil-bo7-initial-v1.json" ] || return 0
-  /usr/bin/python3 -I - "$pfx" "$gpid" <<'PY' 2>/dev/null || true
-import json, os, re, sys, tempfile, time
-from pathlib import Path
+  PERL5LIB= PERL5OPT= /usr/bin/perl - "$pfx" "$gpid" <<'PERL' 2>/dev/null || true
+  use strict;
+  use warnings;
+  use Cwd qw(realpath);
+  use File::Temp qw(tempfile);
+  use JSON::PP ();
 
-prefix = Path(sys.argv[1]).resolve()
-gpid = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 0
-snap_path = prefix / ".sil-bo7-initial-v1.json"
-if snap_path.exists():
-    sys.exit(0)
-setting = re.compile(
-    r"^\ufeff?[ \t]*(\w+)@(\d+)(?:;[^=\r\n]*)?[ \t]*=[ \t]*"
-    r"([^\r\n]*?)(?=[ \t]*(?://[^\r\n]*)?\r?$)", re.MULTILINE)
-players_glob = "drive_c/users/*/AppData/Local/Activision/Call of Duty/players"
+  my ($pfx_arg, $gpid_arg) = @ARGV;
+  my $prefix = realpath($pfx_arg);
+  exit 0 unless defined $prefix && -d $prefix;
+  my $gpid = (defined($gpid_arg) && $gpid_arg =~ /\A\d+\z/) ? int($gpid_arg) : 0;
+  my $snap_path = "$prefix/.sil-bo7-initial-v1.json";
+  exit 0 if -e $snap_path || -l $snap_path;
 
-def read_kv(pattern):
-    out = {}
-    for path in sorted(prefix.glob(players_glob + "/" + pattern)):
-        if path.is_symlink() or not path.is_file() or not re.search(r"\.txt\d*$", path.name) or prefix not in path.resolve().parents:
-            continue
-        text = path.read_bytes().decode("utf-8", "surrogateescape")
-        for name, slot, val in setting.findall(text):
-            out[f"{name}@{slot}"] = val
-            out.setdefault(name, val)
-    return out
+  my $setting_re = qr/^(?:\xef\xbb\xbf)?[ \t]*(\w+)\@(\d+)(?:;[^=\r\n]*)?[ \t]*=[ \t]*([^\r\n]*?)(?=[ \t]*(?:\/\/[^\r\n]*)?\r?$)/m;
 
-gfx, audio = {}, {}
-for _ in range(30):
-    gfx = read_kv("s.1.0.cod25.txt*")
-    audio = read_kv("*/g.cod25.1.0.l.txt*")
-    if gfx:
-        break
-    if gpid:
-        try:
-            os.kill(gpid, 0)
-        except OSError:
-            break
-    time.sleep(1)
+  sub list_sorted {
+    my ($dir) = @_;
+    opendir(my $dh, $dir) or return ();
+    my @entries = sort grep { $_ ne "." && $_ ne ".." } readdir($dh);
+    closedir($dh);
+    return @entries;
+  }
 
-if not gfx and not audio:
-    sys.exit(0)
-payload = json.dumps({"graphics": gfx, "audio": audio}, sort_keys=True).encode()
-fd, tmp = tempfile.mkstemp(dir=prefix)
-try:
-    with os.fdopen(fd, "wb") as f:
-        os.fchmod(fd, 0o600)
-        f.write(payload)
-    os.replace(tmp, snap_path)
-finally:
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-PY
+  sub inside_prefix {
+    my ($path) = @_;
+    my $rp = realpath($path);
+    return 0 unless defined $rp;
+    return (index($rp, "$prefix/") == 0) ? 1 : 0;
+  }
+
+  sub read_raw {
+    my ($path) = @_;
+    open(my $fh, "<:raw", $path) or return undef;
+    local $/;
+    my $data = <$fh>;
+    close($fh);
+    return $data;
+  }
+
+  sub collect_kv {
+    my (%gfx, %audio);
+    my $users_dir = "$prefix/drive_c/users";
+    return (\%gfx, \%audio) if -l $users_dir || !-d $users_dir;
+    for my $u (list_sorted($users_dir)) {
+      my $pdir = "$users_dir/$u/AppData/Local/Activision/Call of Duty/players";
+      next if -l "$users_dir/$u" || -l $pdir || !-d $pdir || !inside_prefix($pdir);
+      for my $fname (list_sorted($pdir)) {
+        my $fpath = "$pdir/$fname";
+        next if -l $fpath;
+        if (-f $fpath && $fname =~ /\As\.1\.0\.cod25\.txt\d*\z/ && inside_prefix($fpath)) {
+          my $raw = read_raw($fpath);
+          next unless defined $raw;
+          while ($raw =~ /$setting_re/g) {
+            my ($name, $slot, $val) = ($1, $2, $3);
+            $gfx{"$name\@$slot"} = $val;
+            $gfx{$name} = $val unless exists $gfx{$name};
+          }
+        } elsif (-d $fpath && inside_prefix($fpath)) {
+          for my $sname (list_sorted($fpath)) {
+            next unless $sname =~ /\Ag\.cod25\.1\.0\.l\.txt\d*\z/;
+            my $spath = "$fpath/$sname";
+            next if -l $spath || !-f $spath || !inside_prefix($spath);
+            my $raw = read_raw($spath);
+            next unless defined $raw;
+            while ($raw =~ /$setting_re/g) {
+              my ($name, $slot, $val) = ($1, $2, $3);
+              $audio{"$name\@$slot"} = $val;
+              $audio{$name} = $val unless exists $audio{$name};
+            }
+          }
+        }
+      }
+    }
+    return (\%gfx, \%audio);
+  }
+
+  my ($gfx, $audio) = ({}, {});
+  for (1 .. 30) {
+    ($gfx, $audio) = collect_kv();
+    last if %$gfx;
+    if ($gpid) {
+      last unless kill(0, $gpid);
+    }
+    sleep(1);
+  }
+
+  exit 0 if !%$gfx && !%$audio;
+
+  my $payload = JSON::PP->new->utf8(1)->canonical(1)->encode({
+    graphics => $gfx,
+    audio    => $audio,
+  });
+  my ($fh, $tmp) = tempfile(".sil-bo7-snap-XXXXXX", DIR => $prefix, UNLINK => 0);
+  eval {
+    binmode($fh, ":raw");
+    chmod(0600, $fh);
+    print {$fh} $payload or die "write failed: $!";
+    close($fh) or die "close failed: $!";
+    rename($tmp, $snap_path) or die "rename failed: $!";
+    1;
+  } or do {
+    close($fh) if defined $fh;
+    unlink($tmp) if defined $tmp && -e $tmp;
+    exit 0;
+  };
+PERL
 }
 
 bo7_ensure_launcher_exe() {   # <dir>
@@ -659,314 +723,574 @@ bo7_sync_shadercache_dir() {   # <cod25_root> <gfx_backend>
 # Apply each engine's initial preset once. On a different Mac, update only
 # hardware-dependent values that still match the previous Mac's defaults.
 bo7_tune_profiles() {
-  /usr/bin/python3 -I - "$@" <<'PY'
-import glob, os, re, sys
-import json, stat, tempfile
-pfx, cfg_w, cfg_h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-mem_gb, gpu_cores, pcores, gpu_tier, chip_gen = map(int, sys.argv[4:9])
-crossarch = sys.argv[9] == "crossarch"
-if crossarch:
-    ca_mtl4, ca_mfx, ca_dlss_fg = sys.argv[10:13]
-    mfx_on = ca_mfx != "0"
-else:
-    ca_mtl4, ca_mfx, ca_dlss_fg = "0", (sys.argv[10] if len(sys.argv) > 10 else "1"), "0"
-    mfx_on = ca_mfx != "0"
-native_dlss_fg_avail = crossarch and ca_mtl4 == "1" and ca_mfx == "1"
-preset_stamp = os.path.join(pfx, ".sil-bo7-native-preset-v4")
-legacy_v3 = os.path.join(pfx, ".sil-bo7-native-preset-v3")
-had_v2 = not crossarch and os.path.isfile(os.path.join(pfx, ".sil-bo7-native-preset-v2"))
-had_v3 = os.path.isfile(legacy_v3) and not os.path.islink(legacy_v3)
-first = not os.path.lexists(preset_stamp) and not had_v3
-upgrading_v3 = not os.path.lexists(preset_stamp) and had_v3
-old = None
-stamp_src = preset_stamp if (os.path.isfile(preset_stamp) and not os.path.islink(preset_stamp)) else (legacy_v3 if had_v3 else None)
-legacy_v3_empty = False
-if stamp_src is not None:
-    # An empty stamp marks a migrated profile. Unknown stamps are also left alone.
-    try:
-        with open(stamp_src, encoding="utf-8", errors="replace") as f:
-            stamp_txt = f.read().strip()
-            if stamp_src == legacy_v3 and not stamp_txt:
-                legacy_v3_empty = True
-            old = re.fullmatch(r"res=\d+x\d+ mem_gb=(\d+) gpu_cores=(\d+) pcores=(\d+)"
-                               r"(?: engine=crossarch)?(?: chip_gen=(\d+) gpu_tier=(\d+))?", stamp_txt)
-    except OSError:
-        pass
+  PERL5LIB= PERL5OPT= /usr/bin/perl - "$@" <<'PERL'
+  use strict;
+  use warnings;
+  use Cwd qw(realpath);
+  use File::Basename qw(dirname);
+  use File::Temp qw(tempfile);
+  use JSON::PP ();
 
-def hardware_defaults(memory, cores, tier):
-    if memory > 36:
-        texture, scale, world = "0", "0.750000", "High"
-    elif memory > 20:
-        texture, scale, world = "1", "0.600000", "High"
-    elif memory <= 12:
-        # 8-12 GB unified RAM safety tier: protect low-RAM Macs from swap/OOM cliffs.
-        texture, scale, world = "2", ("0.450000" if crossarch else "0.350000"), "Low"
-    else:
-        texture, scale, world = "2", ("0.480000" if crossarch else "0.380000"), "Low"
-    values = {
-        "TextureQuality": texture, "VideoMemoryScaleMP": scale, "WorldStreamingQuality": world,
-        "RendererWorkerCount": "8" if cores >= 12 else ("6" if cores >= 8 else "4"),
+  my ($pfx, $cfg_w_s, $cfg_h_s,
+      $mem_gb_s, $gpu_cores_s, $pcores_s, $gpu_tier_s, $chip_gen_s,
+      $engine_arg, $arg10, $arg11, $arg12) = @ARGV;
+
+  my ($cfg_w, $cfg_h) = (int($cfg_w_s), int($cfg_h_s));
+  my ($mem_gb, $gpu_cores, $pcores, $gpu_tier, $chip_gen) =
+    (int($mem_gb_s), int($gpu_cores_s), int($pcores_s), int($gpu_tier_s), int($chip_gen_s));
+  my $crossarch = (defined($engine_arg) && $engine_arg eq "crossarch") ? 1 : 0;
+
+  my ($ca_mtl4, $ca_mfx, $ca_dlss_fg);
+  if ($crossarch) {
+    ($ca_mtl4, $ca_mfx, $ca_dlss_fg) = ($arg10 // "0", $arg11 // "1", $arg12 // "auto");
+  } else {
+    ($ca_mtl4, $ca_mfx, $ca_dlss_fg) = ("0", defined($arg10) ? $arg10 : "1", "0");
+  }
+  my $mfx_on = ($ca_mfx ne "0") ? 1 : 0;
+  my $native_dlss_fg_avail = ($crossarch && $ca_mtl4 eq "1" && $ca_mfx eq "1") ? 1 : 0;
+  my $perf_tune = (defined($ENV{BO7_PERF_TUNE}) && $ENV{BO7_PERF_TUNE} eq "0") ? 0 : 1;
+
+  my $explicit_vram = "";
+  if (defined($ENV{BO7_VRAM_SCALE}) && $ENV{BO7_VRAM_SCALE} =~ /\A[ \t]*([0-9]+(?:\.[0-9]+)?)[ \t]*\z/) {
+    my $v = $1 + 0;
+    if ($v >= 0.25 && $v <= 1.00) {
+      $explicit_vram = sprintf("%.6f", $v);
     }
-    # Legacy v3 stamps have neither generation nor GPU tier. Do not guess them.
-    if tier is None:
-        return values
-    if tier >= 3:
-        dlss, model, terrain = "Maximum Quality", "High Quality", "High"
-        shadow, vol, ao, particles = "Medium", "QUALITY_MEDIUM", "Low", "medium"
-    elif tier == 2:
-        dlss, model, terrain = "Balanced", "Medium Quality", "Medium"
-        shadow, vol, ao, particles = "Low", "QUALITY_LOW", "Off", "low"
-    else:
-        dlss, model, terrain = "Maximum Performance", "Low Quality", ("Very Low" if crossarch else "Low")
-        shadow, vol, ao, particles = "Very_Low", "QUALITY_LOW", "Off", "very low"
-    values.update({
-        "DLSSPerfModeMP": dlss, "ModelQuality": model, "TerrainQuality": terrain,
-        "ShadowQuality": shadow, "VolumetricQuality": vol,
-        "AmbientLightingQuality": ao, "ParticleQuality": particles,
-    })
-    if crossarch:
-        fg = native_dlss_fg_avail and (ca_dlss_fg == "1" or (ca_dlss_fg == "auto" and tier >= 2))
-        values.update({
-            "DLSSFrameGeneration": "true" if fg else "false",
-            "StaticSunshadowClipmapResolution": "512" if tier < 2 else "1024",
-            "ReflectionProbeHalfResolution": "true" if tier < 2 else "false",
-            "PersistentDamageLayer": "false" if tier < 2 else "true",
-            "CorpseLimit": "5" if tier < 2 else "28",
-        })
-    return values
+  }
+  my $explicit_workers = "";
+  if (defined($ENV{BO7_WORKERS}) && $ENV{BO7_WORKERS} =~ /\A[ \t]*([1-9]|1[0-6])[ \t]*\z/) {
+    $explicit_workers = "$1";
+  }
 
-defaults = hardware_defaults(mem_gb, pcores, gpu_tier)
-previous = {}
-write_stamp = first or upgrading_v3
-if old:
-    prior = tuple(int(v) if v else None for v in old.groups())
-    # Monitor changes never trigger a graphics reset. Upgrade old v3 metadata
+  my $preset_stamp = "$pfx/.sil-bo7-native-preset-v5";
+  my $legacy_v4    = "$pfx/.sil-bo7-native-preset-v4";
+  my $legacy_v3    = "$pfx/.sil-bo7-native-preset-v3";
+  my $v2_stamp     = "$pfx/.sil-bo7-native-preset-v2";
+  my $had_v2       = (!$crossarch && -f $v2_stamp) ? 1 : 0;
+  my $had_v4       = (-f $legacy_v4 && !-l $legacy_v4) ? 1 : 0;
+  my $had_v3       = (-f $legacy_v3 && !-l $legacy_v3) ? 1 : 0;
+  my $v5_lexists   = (-l $preset_stamp || -e $preset_stamp) ? 1 : 0;
+  my $first        = (!$v5_lexists && !$had_v4 && !$had_v3) ? 1 : 0;
+  my $upgrading_v4 = (!$v5_lexists && $had_v4) ? 1 : 0;
+  my $upgrading_v3 = (!$v5_lexists && !$had_v4 && $had_v3) ? 1 : 0;
+
+  my $old;
+  my $stamp_src = (-f $preset_stamp && !-l $preset_stamp) ? $preset_stamp
+                : ($had_v4 ? $legacy_v4 : ($had_v3 ? $legacy_v3 : undef));
+  my $legacy_empty = 0;
+  if (defined $stamp_src) {
+    # An empty stamp marks a migrated profile. Unknown stamps are also left alone.
+    if (open(my $sfh, "<:raw", $stamp_src)) {
+      local $/;
+      my $stamp_txt = <$sfh>;
+      close($sfh);
+      $stamp_txt = "" unless defined $stamp_txt;
+      $stamp_txt =~ s/\A\s+|\s+\z//g;
+      if (($stamp_src eq $legacy_v4 || $stamp_src eq $legacy_v3) && $stamp_txt eq "") {
+        $legacy_empty = 1;
+      }
+      if ($stamp_txt =~ /\Ares=\d+x\d+ mem_gb=(\d+) gpu_cores=(\d+) pcores=(\d+)(?: engine=crossarch)?(?: chip_gen=(\d+) gpu_tier=(\d+))?\z/) {
+        $old = [int($1), int($2), int($3), defined($4) ? int($4) : undef, defined($5) ? int($5) : undef];
+      }
+    }
+  }
+
+  sub compute_workers {
+    my ($cores) = @_;
+    return "10" if $cores >= 16;
+    return "8"  if $cores >= 12;
+    return "7"  if $cores >= 10;
+    return "6"  if $cores >= 8;
+    return "4"  if $cores >= 5;
+    return "3"  if $cores >= 4;
+    return "2";
+  }
+
+  sub hardware_defaults {
+    my ($memory, $cores, $tier) = @_;
+    my ($texture, $scale, $world, $st_lod_skip, $tex_filter);
+    if ($memory <= 12) {
+      # 8-12 GB unified RAM safety tier: protect low-RAM Macs from swap/OOM cliffs.
+      ($texture, $scale, $world, $st_lod_skip, $tex_filter) = ("3", "0.350000", "Low", "1", "aniso 8x");
+    } elsif ($memory <= 16) {
+      # 16 GB unified RAM tier: keep BO7 GPU working set below the ~10 GB wired/swap cliff.
+      ($texture, $scale, $world, $st_lod_skip, $tex_filter) =
+        ("2", $crossarch ? "0.400000" : "0.380000", "Low", "0", "aniso 8x");
+    } elsif ($memory <= 20) {
+      # 18-20 GB unified RAM tier (e.g. M3 Pro 18 GB).
+      ($texture, $scale, $world, $st_lod_skip, $tex_filter) =
+        ("1", $crossarch ? "0.500000" : "0.450000", "High", "0", "aniso 16x");
+    } elsif ($memory <= 28) {
+      ($texture, $scale, $world, $st_lod_skip, $tex_filter) = ("1", "0.600000", "High", "0", "aniso 16x");
+    } elsif ($memory <= 40) {
+      ($texture, $scale, $world, $st_lod_skip, $tex_filter) = ("0", "0.680000", "High", "0", "aniso 16x");
+    } elsif ($memory <= 56) {
+      ($texture, $scale, $world, $st_lod_skip, $tex_filter) = ("0", "0.750000", "High", "0", "aniso 16x");
+    } else {
+      ($texture, $scale, $world, $st_lod_skip, $tex_filter) = ("0", "0.800000", "High", "0", "aniso 16x");
+    }
+    my @keys = qw(TextureQuality VideoMemoryScaleMP WorldStreamingQuality STLodSkip TextureFilter RendererWorkerCount);
+    my %values = (
+      TextureQuality        => $texture,
+      VideoMemoryScaleMP    => $scale,
+      WorldStreamingQuality => $world,
+      STLodSkip             => $st_lod_skip,
+      TextureFilter         => $tex_filter,
+      RendererWorkerCount   => compute_workers($cores),
+    );
+    # Legacy stamps lacking generation/tier: do not guess GPU-tier-bound keys.
+    if (!defined $tier) {
+      return (\%values, \@keys);
+    }
+    my ($dlss, $model, $terrain, $shadow, $vol, $ao, $particles);
+    if ($tier >= 3) {
+      ($dlss, $model, $terrain) = ("Maximum Quality", "High Quality", "High");
+      ($shadow, $vol, $ao, $particles) = ("Medium", "QUALITY_MEDIUM", "Low", "medium");
+    } elsif ($tier == 2) {
+      ($dlss, $model, $terrain) = ("Balanced", "Medium Quality", "Medium");
+      ($shadow, $vol, $ao, $particles) = ("Low", "QUALITY_LOW", "Off", "low");
+    } else {
+      ($dlss, $model, $terrain) = ("Maximum Performance", "Low Quality", $crossarch ? "Very Low" : "Low");
+      ($shadow, $vol, $ao, $particles) = ("Very_Low", "QUALITY_LOW", "Off", "very low");
+    }
+    if ($memory <= 20) {
+      $vol = "QUALITY_LOW";
+    }
+    push @keys, qw(DLSSPerfModeMP ModelQuality TerrainQuality ShadowQuality VolumetricQuality AmbientLightingQuality ParticleQuality);
+    $values{DLSSPerfModeMP}         = $dlss;
+    $values{ModelQuality}           = $model;
+    $values{TerrainQuality}         = $terrain;
+    $values{ShadowQuality}          = $shadow;
+    $values{VolumetricQuality}      = $vol;
+    $values{AmbientLightingQuality} = $ao;
+    $values{ParticleQuality}        = $particles;
+    if ($crossarch) {
+      # Auto-enable Metal 4 Frame Generation only on Tier 2+ Macs with >=24 GB RAM
+      # (18-20 GB Macs stay off by default to avoid FG optical-flow VRAM swap cliffs).
+      my $fg = ($native_dlss_fg_avail && ($ca_dlss_fg eq "1" || ($ca_dlss_fg eq "auto" && $tier >= 2 && $memory >= 24))) ? 1 : 0;
+      push @keys, qw(DLSSFrameGeneration StaticSunshadowClipmapResolution ReflectionProbeHalfResolution PersistentDamageLayer CorpseLimit);
+      $values{DLSSFrameGeneration}              = $fg ? "true" : "false";
+      $values{StaticSunshadowClipmapResolution} = ($tier < 2) ? "512" : "1024";
+      $values{ReflectionProbeHalfResolution}    = ($tier < 2 || $memory <= 20) ? "true" : "false";
+      $values{PersistentDamageLayer}            = ($tier < 2) ? "false" : "true";
+      $values{CorpseLimit}                      = ($tier < 2) ? "5" : "28";
+    }
+    return (\%values, \@keys);
+  }
+
+  sub v4_hardware_defaults {
+    my ($memory, $cores, $tier) = @_;
+    my ($texture, $scale, $world);
+    if ($memory > 36) {
+      ($texture, $scale, $world) = ("0", "0.750000", "High");
+    } elsif ($memory > 20) {
+      ($texture, $scale, $world) = ("1", "0.600000", "High");
+    } elsif ($memory <= 12) {
+      ($texture, $scale, $world) = ("2", $crossarch ? "0.450000" : "0.350000", "Low");
+    } else {
+      ($texture, $scale, $world) = ("2", $crossarch ? "0.480000" : "0.380000", "Low");
+    }
+    my @keys = qw(TextureQuality VideoMemoryScaleMP WorldStreamingQuality STLodSkip TextureFilter RendererWorkerCount);
+    my %values = (
+      TextureQuality        => $texture,
+      VideoMemoryScaleMP    => $scale,
+      WorldStreamingQuality => $world,
+      STLodSkip             => "0",
+      TextureFilter         => "aniso 16x",
+      RendererWorkerCount   => ($cores >= 12) ? "8" : (($cores >= 8) ? "6" : "4"),
+    );
+    if (!defined $tier) {
+      return (\%values, \@keys);
+    }
+    my ($dlss, $model, $terrain, $shadow, $vol, $ao, $particles);
+    if ($tier >= 3) {
+      ($dlss, $model, $terrain) = ("Maximum Quality", "High Quality", "High");
+      ($shadow, $vol, $ao, $particles) = ("Medium", "QUALITY_MEDIUM", "Low", "medium");
+    } elsif ($tier == 2) {
+      ($dlss, $model, $terrain) = ("Balanced", "Medium Quality", "Medium");
+      ($shadow, $vol, $ao, $particles) = ("Low", "QUALITY_LOW", "Off", "low");
+    } else {
+      ($dlss, $model, $terrain) = ("Maximum Performance", "Low Quality", $crossarch ? "Very Low" : "Low");
+      ($shadow, $vol, $ao, $particles) = ("Very_Low", "QUALITY_LOW", "Off", "very low");
+    }
+    push @keys, qw(DLSSPerfModeMP ModelQuality TerrainQuality ShadowQuality VolumetricQuality AmbientLightingQuality ParticleQuality);
+    $values{DLSSPerfModeMP}         = $dlss;
+    $values{ModelQuality}           = $model;
+    $values{TerrainQuality}         = $terrain;
+    $values{ShadowQuality}          = $shadow;
+    $values{VolumetricQuality}      = $vol;
+    $values{AmbientLightingQuality} = $ao;
+    $values{ParticleQuality}        = $particles;
+    if ($crossarch) {
+      my $fg = ($native_dlss_fg_avail && ($ca_dlss_fg eq "1" || ($ca_dlss_fg eq "auto" && $tier >= 2))) ? 1 : 0;
+      push @keys, qw(DLSSFrameGeneration StaticSunshadowClipmapResolution ReflectionProbeHalfResolution PersistentDamageLayer CorpseLimit);
+      $values{DLSSFrameGeneration}              = $fg ? "true" : "false";
+      $values{StaticSunshadowClipmapResolution} = ($tier < 2) ? "512" : "1024";
+      $values{ReflectionProbeHalfResolution}    = ($tier < 2) ? "true" : "false";
+      $values{PersistentDamageLayer}            = ($tier < 2) ? "false" : "true";
+      $values{CorpseLimit}                      = ($tier < 2) ? "5" : "28";
+    }
+    return (\%values, \@keys);
+  }
+
+  my ($defaults, $default_keys) = hardware_defaults($mem_gb, $pcores, $gpu_tier);
+  my ($previous, $prev_keys) = ({}, []);
+  my $write_stamp = ($perf_tune && ($first || $upgrading_v4 || $upgrading_v3)) ? 1 : 0;
+  if ($perf_tune && defined $old) {
+    my @cur_t = ($mem_gb, $gpu_cores, $pcores, $chip_gen, $gpu_tier);
+    # Monitor changes never trigger a graphics reset. Upgrade legacy metadata
     # even on the same machine, so future generation-only changes are detectable.
-    hw_changed = prior != (mem_gb, gpu_cores, pcores, chip_gen, gpu_tier)
-    write_stamp = write_stamp or hw_changed
-    if hw_changed:
-        previous = hardware_defaults(prior[0], prior[2], prior[4])
+    my $hw_changed = 0;
+    for my $idx (0 .. 4) {
+      if (!defined($old->[$idx]) || $old->[$idx] != $cur_t[$idx]) {
+        $hw_changed = 1;
+        last;
+      }
+    }
+    $write_stamp = 1 if $hw_changed;
+    if ($upgrading_v4 || $upgrading_v3) {
+      ($previous, $prev_keys) = v4_hardware_defaults($old->[0], $old->[2], $old->[4]);
+    } elsif ($hw_changed) {
+      ($previous, $prev_keys) = hardware_defaults($old->[0], $old->[2], $old->[4]);
+    }
+  }
 
-changes = [(k, defaults[k]) for k, v in previous.items() if defaults[k] != v]
-expected_map = dict(previous)
-if upgrading_v3:
-    # Non-destructive v3 -> v4 upgrade: disable GPUUploadHeaps (proven in BO6/MW4)
-    # and apply Reflex thermal menu/OOF caps ONLY when still at raw IW9 stock defaults.
-    # Never alter MaxFpsInGame or custom user values.
-    for k, old_v, new_v in (
-        ("GPUUploadHeaps", "true", "false"),
-        ("CapFps", "false", "true"),
-        ("MaxFpsInMenu", "120", "60"),
-        ("MaxFpsOutOfFocus", "30", "5"),
-    ):
-        if k not in expected_map:
-            expected_map[k] = old_v
-            changes.append((k, new_v))
+  my @changes;
+  for my $k (@$prev_keys) {
+    if (exists $defaults->{$k} && $defaults->{$k} ne $previous->{$k}) {
+      push @changes, [$k, $defaults->{$k}];
+    }
+  }
+  my %expected_map = %$previous;
+  if ($perf_tune && ($upgrading_v4 || $upgrading_v3)) {
+    # Non-destructive v4/v3 -> v5 upgrade: lower exact old CrossArch DLSSSharpnessMP default
+    # 0.800000 -> 0.000000 while preserving custom user sharpness (e.g. 0.300000) and all other edits.
+    if ($crossarch && !exists $expected_map{DLSSSharpnessMP}) {
+      $expected_map{DLSSSharpnessMP} = "0.800000";
+      push @changes, ["DLSSSharpnessMP", "0.000000"];
+    }
+    if ($upgrading_v3) {
+      # Cumulative v3 -> v5 upgrades (disable GPUUploadHeaps + thermal menu/OOF caps ONLY
+      # when still at raw IW9 stock defaults; never alter MaxFpsInGame or custom user values).
+      for my $row (
+        ["GPUUploadHeaps",   "true",  "false"],
+        ["CapFps",           "false", "true"],
+        ["MaxFpsInMenu",     "120",   "60"],
+        ["MaxFpsOutOfFocus", "30",    "5"],
+      ) {
+        my ($k, $old_v, $new_v) = @$row;
+        if (!exists $expected_map{$k}) {
+          $expected_map{$k} = $old_v;
+          push @changes, [$k, $new_v];
+        }
+      }
+    }
+  }
 
-aa_pref = "DLSS" if mfx_on else "SMAA"
-preset_kv = [
-    ("Resolution", f"{cfg_w}x{cfg_h}"),
-    ("WindowWidth", str(cfg_w)),
-    ("WindowHeight", str(cfg_h)),
-    ("ResolutionMultiplier", "100"),
-    ("DisplayMode", "Fullscreen borderless window"),
-    ("PreferredDisplayMode", "Fullscreen borderless window"),
-    ("VSync", "disabled"),
-    ("AATechniquePreferredMP", aa_pref),
-    ("DLSSModeMP", "DLSS"),
-    ("DLSSSharpnessMP", "0.800000" if crossarch else "0.700000"),
-    ("NvidiaReflex", "Enabled + boost" if crossarch else "Enabled"),
-    ("CapFps", "true"),
-    ("MaxFpsInMenu", "60"),
-    ("MaxFpsOutOfFocus", "5"),
-    ("TextureFilter", "aniso 16x"),
-    ("SSRQuality", "Off"),
-    ("ScreenSpaceShadowQuality", "Off"),
-    ("WeatherGridVolumesQuality", "Off"),
-    ("WaterCausticsMode", "Off"),
-    ("DepthOfField@0", "false"),
-    ("DepthOfField@1", "Off"),
-    ("BloodLimit", "true"),
-    ("ShowBrass", "false"),
-    ("GPUUploadHeaps", "false"),
-]
-if crossarch:
-    preset_kv += [
-        ("VSyncInMenu", "disabled"), ("DLSSFrameGenerationmulti", "1"),
-        ("FSRFrameInterpolation", "false"), ("SustainabilityMenuSceneResolution", "full"),
-        ("EnableVelocityBasedBlur", "false"),
-    ]
+  my $aa_pref = $mfx_on ? "DLSS" : "SMAA";
+  my @preset_kv = (
+    ["Resolution",               "${cfg_w}x${cfg_h}"],
+    ["WindowWidth",              "$cfg_w"],
+    ["WindowHeight",             "$cfg_h"],
+    ["ResolutionMultiplier",     "100"],
+    ["DisplayMode",              "Fullscreen borderless window"],
+    ["PreferredDisplayMode",     "Fullscreen borderless window"],
+    ["VSync",                    "disabled"],
+    ["AATechniquePreferredMP",   $aa_pref],
+    ["DLSSModeMP",               "DLSS"],
+    ["DLSSSharpnessMP",          $crossarch ? "0.000000" : "0.700000"],
+    ["NvidiaReflex",             $crossarch ? "Enabled + boost" : "Enabled"],
+    ["CapFps",                   "true"],
+    ["MaxFpsInMenu",             "60"],
+    ["MaxFpsOutOfFocus",         "5"],
+    ["TextureFilter",            $defaults->{TextureFilter}],
+    ["SSRQuality",               "Off"],
+    ["ScreenSpaceShadowQuality", "Off"],
+    ["WeatherGridVolumesQuality","Off"],
+    ["WaterCausticsMode",        "Off"],
+    ["DepthOfField\@0",          "false"],
+    ["DepthOfField\@1",          "Off"],
+    ["BloodLimit",               "true"],
+    ["ShowBrass",                "false"],
+    ["GPUUploadHeaps",           "false"],
+  );
+  if ($crossarch) {
+    push @preset_kv, (
+      ["VSyncInMenu",                       "disabled"],
+      ["DLSSFrameGenerationmulti",          "1"],
+      ["FSRFrameInterpolation",             "false"],
+      ["SustainabilityMenuSceneResolution", "full"],
+      ["EnableVelocityBasedBlur",           "false"],
+    );
+  }
 
-# Enforce the Metal lighting, crash, pacing and audio guards on every launch
-# (including migrated profiles and Tier 2/3 Macs: ShaderQuality above Low can
-# produce black operator/character shading under GPTK 4.0b4 Metal 4).
-always_kv = [
-    ("ShaderQuality", "Low"),
-    ("Tessellation", "0_Off"),
-    ("DxrMode@0", "Off"),
-    ("DxrMode@1", "Off"),
-    ("DisableHWChangeDetection", "true"),
-    ("DynamicSceneResolution", "false"),
-    ("VRS", "false"),
-    ("HDR", "Off"),
-    ("WindowsSonicEnable", "false"),
-    ("AudioWantedChannelsNumber", "2"),
-]
-if not mfx_on:
-    always_kv.append(("AATechniquePreferredMP", "SMAA"))
-if not crossarch:
-    always_kv += [("DLSSFrameGeneration", "false"), ("FSRFrameInterpolation", "false"), ("VSyncInMenu", "100%")]
-elif not native_dlss_fg_avail or ca_dlss_fg == "0":
-    always_kv.append(("DLSSFrameGeneration", "false"))
-elif ca_dlss_fg == "1":
-    always_kv.append(("DLSSFrameGeneration", "true"))
-    always_kv.append(("DLSSFrameGenerationmulti", "1"))
-    always_kv.append(("FSRFrameInterpolation", "false"))
+  # Enforce the Metal lighting, crash, pacing and audio guards on every launch
+  # (including migrated profiles, BO7_PERF_TUNE=0, and Tier 2/3 Macs: ShaderQuality
+  # above Low can produce black operator/character shading under GPTK 4.0b4 Metal 4).
+  my @always_kv = (
+    ["ShaderQuality",             "Low"],
+    ["Tessellation",              "0_Off"],
+    ["DxrMode\@0",                "Off"],
+    ["DxrMode\@1",                "Off"],
+    ["DisableHWChangeDetection",  "true"],
+    ["DynamicSceneResolution",    "false"],
+    ["VRS",                       "false"],
+    ["HDR",                       "Off"],
+    ["WindowsSonicEnable",        "false"],
+    ["AudioWantedChannelsNumber", "2"],
+  );
+  if (!$mfx_on) {
+    push @always_kv, ["AATechniquePreferredMP", "SMAA"];
+  }
+  if (!$crossarch) {
+    push @always_kv, (
+      ["DLSSFrameGeneration",   "false"],
+      ["FSRFrameInterpolation", "false"],
+      ["VSyncInMenu",           "100%"],
+    );
+  } elsif (!$native_dlss_fg_avail || $ca_dlss_fg eq "0") {
+    push @always_kv, ["DLSSFrameGeneration", "false"];
+  } elsif ($ca_dlss_fg eq "1") {
+    push @always_kv, (
+      ["DLSSFrameGeneration",      "true"],
+      ["DLSSFrameGenerationmulti", "1"],
+      ["FSRFrameInterpolation",    "false"],
+    );
+  }
+  if ($explicit_vram ne "") {
+    push @always_kv, ["VideoMemoryScaleMP", $explicit_vram];
+  }
+  if ($explicit_workers ne "") {
+    push @always_kv, ["RendererWorkerCount", $explicit_workers];
+  }
 
-http_stream_mb = "1024" if mem_gb <= 12 else ("2048" if mem_gb <= 20 else "4096")
-# Profile audio & HTTP stream preset (applied once on fresh installs so Treyarch Mix / flat_cer
-# doesn't bury 3D Zombies/explosion cues and HTTP texture cache stays bounded).
-profile_preset_kv = [
-    ("AudioMixPreset", "headphones"),
-    ("ImmerseSpatialAudio", "false"),
-    ("MonoSound", "false"),
-    ("EffectsVolume", "1.000000"),
-    ("VoiceVolume", "1.000000"),
-    ("Volume", "1.000000"),
-    ("HTTPStreamUsageLimit", "true"),
-    ("HTTPStreamLimitMBytes", http_stream_mb),
-]
-profile_upgrade_kv = [
-    ("ImmerseSpatialAudio", "false"),
-    ("MonoSound", "false"),
-    ("HTTPStreamUsageLimit", "true"),
-    ("HTTPStreamLimitMBytes", http_stream_mb),
-]
-http_upgrade_expected = {"HTTPStreamUsageLimit": "false", "HTTPStreamLimitMBytes": "0"}
-http_upgrade_kv = [("HTTPStreamUsageLimit", "true"), ("HTTPStreamLimitMBytes", http_stream_mb)]
+  my $http_stream_mb = ($mem_gb <= 16) ? "1024" : (($mem_gb <= 28) ? "2048" : "4096");
+  # Profile audio & HTTP stream preset (applied once on fresh installs so Treyarch Mix / flat_cer
+  # doesn't bury 3D Zombies/explosion cues and HTTP texture cache stays bounded).
+  my @profile_preset_kv = (
+    ["AudioMixPreset",        "headphones"],
+    ["ImmerseSpatialAudio",   "false"],
+    ["MonoSound",             "false"],
+    ["EffectsVolume",         "1.000000"],
+    ["VoiceVolume",           "1.000000"],
+    ["Volume",                "1.000000"],
+    ["HTTPStreamUsageLimit",  "true"],
+    ["HTTPStreamLimitMBytes", $http_stream_mb],
+  );
+  my @profile_upgrade_kv = (
+    ["ImmerseSpatialAudio",   "false"],
+    ["MonoSound",             "false"],
+    ["HTTPStreamUsageLimit",  "true"],
+    ["HTTPStreamLimitMBytes", $http_stream_mb],
+  );
+  my %http_v3_upgrade_expected = (
+    HTTPStreamUsageLimit  => "false",
+    HTTPStreamLimitMBytes => "0",
+  );
+  my @http_v3_upgrade_kv = (
+    ["HTTPStreamUsageLimit",  "true"],
+    ["HTTPStreamLimitMBytes", $http_stream_mb],
+  );
+  my %http_v4_16g_expected = (
+    HTTPStreamLimitMBytes => "2048",
+  );
+  my @http_v4_16g_kv = (
+    ["HTTPStreamLimitMBytes", "1024"],
+  );
 
-# First-boot snapshot preserves Session 1 user edits while upgrading untouched stock defaults.
-snap_path = os.path.join(pfx, ".sil-bo7-initial-v1.json")
-snap_data = {}
-if first and os.path.isfile(snap_path) and not os.path.islink(snap_path):
-    try:
-        with open(snap_path, encoding="utf-8") as f:
-            snap_data = json.load(f)
-    except (OSError, ValueError):
-        snap_data = {}
+  # First-boot snapshot preserves Session 1 user edits while upgrading untouched stock defaults.
+  my $snap_path = "$pfx/.sil-bo7-initial-v1.json";
+  my $snap_data = {};
+  if ($perf_tune && $first && -f $snap_path && !-l $snap_path) {
+    if (open(my $sfh, "<:raw", $snap_path)) {
+      local $/;
+      my $raw = <$sfh>;
+      close($sfh);
+      if (defined $raw) {
+        my $decoded = eval { JSON::PP->new->utf8(1)->decode($raw) };
+        $snap_data = $decoded if ref($decoded) eq "HASH";
+      }
+    }
+  }
 
-def atomic_write(path, data):
-    mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o600
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
-    try:
-        with os.fdopen(fd, "wb") as f:
-            os.fchmod(fd, mode)
-            f.write(data)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+  sub atomic_write {
+    my ($path, $data) = @_;
+    my @st = stat($path);
+    my $mode = @st ? ($st[2] & 07777) : 0600;
+    my ($fh, $tmp) = tempfile(".sil-bo7-XXXXXX", DIR => dirname($path), UNLINK => 0);
+    my $ok = eval {
+      binmode($fh, ":raw");
+      chmod($mode, $fh);
+      print {$fh} $data or die "write failed: $!";
+      close($fh) or die "close failed: $!";
+      $fh = undef;
+      rename($tmp, $path) or die "rename failed: $!";
+      1;
+    };
+    if (!$ok) {
+      my $err = $@;
+      close($fh) if defined $fh;
+      unlink($tmp) if defined $tmp && -e $tmp;
+      die $err;
+    }
+  }
 
-def apply_pairs(text, pairs, expected=None):
-    for k, v in pairs:
-        if "@" in k:
-            pat = re.compile(
-                rf'^(\ufeff?[ \t]*{re.escape(k)}(?:;[^=\r\n]*)?[ \t]*=[ \t]*)'
-                r'([^/\r\n]*?)(?=[ \t]*(?://[^\r\n]*)?\r?$)', re.MULTILINE)
-        else:
-            pat = re.compile(
-                rf'^(\ufeff?[ \t]*{re.escape(k)}@\d+(?:;[^=\r\n]*)?[ \t]*=[ \t]*)'
-                r'([^/\r\n]*?)(?=[ \t]*(?://[^\r\n]*)?\r?$)', re.MULTILINE)
-        def _sub(m, _k=k, _v=v):
-            if expected is not None:
-                exp_val = expected.get(_k)
-                if exp_val is None or m.group(2) != exp_val:
-                    return m.group(0)
-            return f"{m.group(1)}{_v}"
-        text = pat.sub(_sub, text)
-    return text
+  sub apply_pairs {
+    my ($text, $pairs, $expected) = @_;
+    for my $pair (@$pairs) {
+      my ($k, $v) = @$pair;
+      my $re = (index($k, '@') >= 0)
+        ? qr/^((?:\xef\xbb\xbf)?[ \t]*\Q$k\E(?:;[^=\r\n]*)?[ \t]*=[ \t]*)([^\/\r\n]*?)(?=[ \t]*(?:\/\/[^\r\n]*)?\r?$)/m
+        : qr/^((?:\xef\xbb\xbf)?[ \t]*\Q$k\E\@\d+(?:;[^=\r\n]*)?[ \t]*=[ \t]*)([^\/\r\n]*?)(?=[ \t]*(?:\/\/[^\r\n]*)?\r?$)/m;
+      $text =~ s{$re}{
+        my ($pre, $cur) = ($1, $2);
+        if (defined $expected) {
+          my $exp_val = $expected->{$k};
+          (defined($exp_val) && $cur eq $exp_val) ? "${pre}${v}" : "${pre}${cur}";
+        } else {
+          "${pre}${v}";
+        }
+      }ge;
+    }
+    return $text;
+  }
 
-low_memory = mem_gb <= 16
-vram_cap_str = defaults["VideoMemoryScaleMP"]
-vram_cap_val = float(vram_cap_str)
-vram_pat = re.compile(
-    r'^(\ufeff?[ \t]*VideoMemoryScaleMP@\d+(?:;[^=\r\n]*)?[ \t]*=[ \t]*)'
-    r'([0-9]+(?:\.[0-9]+)?)(?=[ \t]*(?://[^\r\n]*)?\r?$)', re.MULTILINE)
+  my $vram_cap_str;
+  if ($perf_tune && $explicit_vram eq "") {
+    if ($mem_gb <= 12) {
+      $vram_cap_str = "0.350000";
+    } elsif ($mem_gb <= 16) {
+      $vram_cap_str = $crossarch ? "0.400000" : "0.380000";
+    } elsif ($mem_gb <= 20) {
+      $vram_cap_str = "0.550000";
+    }
+  }
+  my $vram_cap_val = defined($vram_cap_str) ? ($vram_cap_str + 0) : undef;
+  my $vram_re = qr/^((?:\xef\xbb\xbf)?[ \t]*VideoMemoryScaleMP\@\d+(?:;[^=\r\n]*)?[ \t]*=[ \t]*)([0-9]+(?:\.[0-9]+)?)(?=[ \t]*(?:\/\/[^\r\n]*)?\r?$)/m;
 
-def clamp_low_mem_vram(text):
-    if not low_memory:
-        return text
-    def _clamp(m):
-        try:
-            if float(m.group(2)) > vram_cap_val + 1e-6:
-                return f"{m.group(1)}{vram_cap_str}"
-        except ValueError:
-            pass
-        return m.group(0)
-    return vram_pat.sub(_clamp, text)
+  sub clamp_low_mem_vram {
+    my ($text) = @_;
+    return $text unless defined $vram_cap_val;
+    $text =~ s{$vram_re}{
+      (($2 + 0) > $vram_cap_val + 1e-6) ? "$1$vram_cap_str" : "$1$2"
+    }ge;
+    return $text;
+  }
 
-cfg_files = glob.glob(os.path.join(pfx, "drive_c/users/*/AppData/Local/Activision/Call of Duty/players/s.1.0.cod25.txt*"))
-touched_any = False
-snap_gfx = snap_data.get("graphics") if isinstance(snap_data, dict) else None
-for path in cfg_files:
-    if os.path.islink(path) or not os.path.isfile(path) or not re.search(r"\.txt\d*$", path):
-        continue
-    try:
-        orig = open(path, "rb").read().decode("utf-8", "surrogateescape")
-    except OSError:
-        continue
-    txt = orig
-    if first:
-        first_pairs = preset_kv + list(defaults.items())
-        if isinstance(snap_gfx, dict) and snap_gfx:
-            txt = apply_pairs(txt, first_pairs, snap_gfx)
-        else:
-            txt = apply_pairs(txt, first_pairs)
-    elif changes:
-        txt = apply_pairs(txt, changes, expected_map)
-    txt = apply_pairs(txt, always_kv)
-    txt = clamp_low_mem_vram(txt)
-    if txt != orig:
-        atomic_write(path, txt.encode("utf-8", "surrogateescape"))
-    touched_any = True
+  sub list_dir_sorted {
+    my ($dir) = @_;
+    opendir(my $dh, $dir) or return ();
+    my @entries = sort grep { $_ ne "." && $_ ne ".." } readdir($dh);
+    closedir($dh);
+    return @entries;
+  }
 
-if first or upgrading_v3:
-    profile_files = glob.glob(os.path.join(pfx, "drive_c/users/*/AppData/Local/Activision/Call of Duty/players/*/g.cod25.1.0.l.txt*"))
-    snap_audio = snap_data.get("audio") if isinstance(snap_data, dict) else None
-    for path in profile_files:
-        if os.path.islink(path) or not os.path.isfile(path) or not re.search(r"\.txt\d*$", path):
-            continue
-        try:
-            orig = open(path, "rb").read().decode("utf-8", "surrogateescape")
-        except OSError:
-            continue
-        if first:
-            p_kv = profile_upgrade_kv if had_v2 else profile_preset_kv
-            if isinstance(snap_audio, dict) and snap_audio:
-                txt = apply_pairs(orig, p_kv, snap_audio)
-            else:
-                txt = apply_pairs(orig, p_kv)
-        else:
-            txt = apply_pairs(orig, http_upgrade_kv, http_upgrade_expected)
-        if txt != orig:
-            atomic_write(path, txt.encode("utf-8", "surrogateescape"))
+  my $pfx_real = realpath($pfx);
+  my (@cfg_files, @profile_files);
+  my $users_dir = "$pfx/drive_c/users";
+  if (defined($pfx_real) && !-l $users_dir && -d $users_dir) {
+    for my $u (list_dir_sorted($users_dir)) {
+      my $pdir = "$users_dir/$u/AppData/Local/Activision/Call of Duty/players";
+      next if -l "$users_dir/$u" || -l $pdir || !-d $pdir;
+      my $rp = realpath($pdir);
+      next unless defined($rp) && index($rp, "$pfx_real/") == 0;
+      for my $fname (list_dir_sorted($pdir)) {
+        my $fpath = "$pdir/$fname";
+        next if -l $fpath;
+        if (-f $fpath && $fname =~ /\As\.1\.0\.cod25\.txt\d*\z/) {
+          push @cfg_files, $fpath;
+        } elsif (-d $fpath) {
+          for my $sname (list_dir_sorted($fpath)) {
+            next unless $sname =~ /\Ag\.cod25\.1\.0\.l\.txt\d*\z/;
+            my $spath = "$fpath/$sname";
+            next if -l $spath || !-f $spath;
+            push @profile_files, $spath;
+          }
+        }
+      }
+    }
+  }
 
-if write_stamp and touched_any and not os.path.islink(preset_stamp):
-    if upgrading_v3 and legacy_v3_empty:
-        atomic_write(preset_stamp, b"")
-    else:
-        engine = " engine=crossarch" if crossarch else ""
-        atomic_write(
-            preset_stamp,
-            f"res={cfg_w}x{cfg_h} mem_gb={mem_gb} gpu_cores={gpu_cores} pcores={pcores}"
-            f"{engine} chip_gen={chip_gen} gpu_tier={gpu_tier}\n".encode("utf-8"),
-        )
-    if os.path.isfile(snap_path) and not os.path.islink(snap_path):
-        try:
-            os.unlink(snap_path)
-        except OSError:
-            pass
-PY
+  my $touched_any = 0;
+  my $snap_gfx = (ref($snap_data->{graphics}) eq "HASH" && %{$snap_data->{graphics}}) ? $snap_data->{graphics} : undef;
+  for my $path (@cfg_files) {
+    open(my $rfh, "<:raw", $path) or next;
+    local $/;
+    my $orig = <$rfh>;
+    close($rfh);
+    next unless defined $orig;
+    my $txt = $orig;
+    if ($perf_tune) {
+      if ($first) {
+        my @first_pairs = (@preset_kv, map { [$_, $defaults->{$_}] } @$default_keys);
+        $txt = defined($snap_gfx)
+          ? apply_pairs($txt, \@first_pairs, $snap_gfx)
+          : apply_pairs($txt, \@first_pairs);
+      } elsif (@changes) {
+        $txt = apply_pairs($txt, \@changes, \%expected_map);
+      }
+    }
+    $txt = apply_pairs($txt, \@always_kv);
+    if ($crossarch && $native_dlss_fg_avail && $ca_dlss_fg ne "0" &&
+        $txt =~ /^(?:\xef\xbb\xbf)?[ \t]*DLSSFrameGeneration\@0(?:;[^=\r\n]*)?[ \t]*=[ \t]*true(?=[ \t]*(?:\/\/[^\r\n]*)?\r?$)/mi) {
+      $txt = apply_pairs($txt, [["DLSSFrameGenerationmulti", "1"]]);
+    }
+    $txt = clamp_low_mem_vram($txt);
+    if ($txt ne $orig) {
+      atomic_write($path, $txt);
+    }
+    $touched_any = 1;
+  }
+
+  if ($perf_tune && ($first || $upgrading_v4 || $upgrading_v3)) {
+    my $snap_audio = (ref($snap_data->{audio}) eq "HASH" && %{$snap_data->{audio}}) ? $snap_data->{audio} : undef;
+    for my $path (@profile_files) {
+      open(my $rfh, "<:raw", $path) or next;
+      local $/;
+      my $orig = <$rfh>;
+      close($rfh);
+      next unless defined $orig;
+      my $txt = $orig;
+      if ($first) {
+        my $p_kv = $had_v2 ? \@profile_upgrade_kv : \@profile_preset_kv;
+        $txt = defined($snap_audio)
+          ? apply_pairs($txt, $p_kv, $snap_audio)
+          : apply_pairs($txt, $p_kv);
+      } else {
+        if ($upgrading_v3) {
+          $txt = apply_pairs($txt, \@http_v3_upgrade_kv, \%http_v3_upgrade_expected);
+        }
+        if ($mem_gb <= 16) {
+          $txt = apply_pairs($txt, \@http_v4_16g_kv, \%http_v4_16g_expected);
+        }
+      }
+      if ($txt ne $orig) {
+        atomic_write($path, $txt);
+      }
+    }
+  }
+
+  if ($perf_tune && $write_stamp && $touched_any && !-l $preset_stamp) {
+    if (($upgrading_v4 || $upgrading_v3) && $legacy_empty) {
+      atomic_write($preset_stamp, "");
+    } else {
+      my $engine = $crossarch ? " engine=crossarch" : "";
+      atomic_write(
+        $preset_stamp,
+        "res=${cfg_w}x${cfg_h} mem_gb=${mem_gb} gpu_cores=${gpu_cores} pcores=${pcores}" .
+        "${engine} chip_gen=${chip_gen} gpu_tier=${gpu_tier}\n"
+      );
+    }
+    if (-f $snap_path && !-l $snap_path) {
+      unlink($snap_path);
+    }
+    for my $old_stamp ($legacy_v4, $legacy_v3) {
+      if (-f $old_stamp && !-l $old_stamp) {
+        unlink($old_stamp);
+      }
+    }
+  }
+PERL
 }
 
 bo7_launch_native() {   # <bo7_dir> <cod25_root>
@@ -1305,6 +1629,11 @@ REG
   export D3DM_SAMPLE_NAN_TO_ZERO="${BO7_D3DM_SAMPLE_NAN_TO_ZERO:-$nan_default}"
   export D3DM_FLUSH_POS_INF_TO_NAN="${BO7_D3DM_FLUSH_POS_INF_TO_NAN:-$nan_default}"
   export D3DM_POSITION_INVARIANCE="${BO7_D3DM_POSITION_INVARIANCE:-0}"
+  local bo7_rgb32="${BO7_D3DM_RGB32_TYPED_BUFFERS:-${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}}"
+  case "$bo7_rgb32" in
+    0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$bo7_rgb32" ;;
+    *)   unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS ;;
+  esac
   if [ "${BO7_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$BO7_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
   if [ "${BO7_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$BO7_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
   if [ "${BO7_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$BO7_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
@@ -1314,6 +1643,9 @@ REG
   fi
   if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
     nat_cache_tag="${nat_cache_tag}.opt1"
+  fi
+  if [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
+    nat_cache_tag="${nat_cache_tag}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
   fi
   local bo7_os_build=""
   if [ "${BO7_OS_BUILD+x}" = x ]; then
@@ -1390,11 +1722,14 @@ REG
     # outside the updater's game tree. Never pass the game overlays to it.
     local monitor="$kit/payload/bo7/party-check"
     if [ "${BO7_PARTY_LOG:-1}" = 1 ] && [ ! -e "$home/bo7-party.off" ] && [ -x "$monitor" ]; then
-      env -u DYLD_INSERT_LIBRARIES -u SIL_REFLEX_EXE -u NOTPROTON_FRAMEGEN "$monitor" \
+      env -u DYLD_INSERT_LIBRARIES -u SIL_REFLEX_EXE -u NOTPROTON_FRAMEGEN -u DIRHELPER_USER_DIR_SUFFIX "$monitor" \
         -game "$cod25_root" -parent "$$" -wine-log "$session_log" \
         -out "$bo7_logs/party" -gptk "$gptk4_ver" </dev/null >>"$bo7_log" 2>&1 &
       party_pid=$!
     fi
+    # Keep DIRHELPER_USER_DIR_SUFFIX intact on KronosLauncher.exe: it spawns cod25-cod.exe
+    # via CreateProcessW, so cod25-cod.exe inherits the isolated Metal shader cache suffix
+    # (and D3DMetal scopes shaders.cache under d3dm/<exe>/ separately from the launcher).
     "$WINELOADER" "Z:${bo7_dir//\//\\}\\KronosLauncher.exe" > "$session_log" 2>&1 || rc=$?
     # If Kronos Launcher exits while cod25-cod.exe is still launching or running, keep
     # Randgrid, wineserver, and the displaymode watcher alive until the game finishes.
@@ -1752,14 +2087,22 @@ REG
         _cod_pid=$(find_cod25_pid)
         if [ -n "$_cod_pid" ]; then
           (
+            _live_pid="$_cod_pid"
             _gone=0
             while [ "$_gone" -lt 5 ]; do
-              if [ -n "$(find_cod25_pid)" ]; then
+              if [ -n "$_live_pid" ] && kill -0 "$_live_pid" 2>/dev/null; then
                 _gone=0
+                sleep 1
               else
-                _gone=$((_gone + 1))
+                _live_pid=$(find_cod25_pid)
+                if [ -n "$_live_pid" ]; then
+                  _gone=0
+                  sleep 1
+                else
+                  _gone=$((_gone + 1))
+                  sleep 0.3
+                fi
               fi
-              sleep 0.3
             done
           ) &
           _dm_sentinel=$!
@@ -1771,7 +2114,7 @@ REG
           _dm_child=""
           env -u DYLD_INSERT_LIBRARIES "$dm_bin" restore >> "$home/logs/displaymode.log" 2>&1 || true
         fi
-        sleep 0.25
+        sleep 0.5
       done
     ) &
     dm_watch_pid=$!
@@ -1811,15 +2154,88 @@ REG
   export D3DM_SAMPLE_NAN_TO_ZERO="${BO7_D3DM_SAMPLE_NAN_TO_ZERO:-$nan_default}"
   export D3DM_FLUSH_POS_INF_TO_NAN="${BO7_D3DM_FLUSH_POS_INF_TO_NAN:-$nan_default}"
   export D3DM_POSITION_INVARIANCE="${BO7_D3DM_POSITION_INVARIANCE:-0}"
+  local bo7_rgb32="${BO7_D3DM_RGB32_TYPED_BUFFERS:-${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-0}}"
+  case "$bo7_rgb32" in
+    0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$bo7_rgb32" ;;
+    *)   export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="0" ;;
+  esac
+  local m4_opt_dylib="${kit:+${kit}/payload/dx12/libdx12-metal4-opt-arm64.dylib}"
+  local eff_m4_opt=0 eff_stage_bc=0 eff_sbm_tag="" eff_rm="" eff_vram_cap=""
+  if [ "${BO7_METAL4_OPT:-1}" != "0" ] && [ "${SIL_METAL4_OPT:-1}" != "0" ] &&
+     [ -n "$m4_opt_dylib" ] && [ -f "$m4_opt_dylib" ]; then
+    eff_m4_opt=1
+    if [ "$D3DM_BOUNDS_CHECK" = "1" ] && [ "${BO7_STAGE_BC:-${SIL_STAGE_BC:-1}}" != "0" ]; then
+      eff_stage_bc=1
+      export SIL_BC_STAGE_MASK="${BO7_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
+      eff_sbm_tag=$(printf '%s' "${SIL_BC_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z,+| ' 'a-z____' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9_' | /usr/bin/cut -c1-16)
+      [ -n "$eff_sbm_tag" ] || eff_sbm_tag="100"
+    else
+      unset SIL_BC_STAGE_MASK
+    fi
+    if [ "$D3DM_ENABLE_METALFX" = "1" ]; then
+      local raw_rm="${BO7_MTLFX_REACTIVE_MODE:-${SIL_MTLFX_REACTIVE_MODE:-0}}"
+      case "$raw_rm" in
+        0|1)
+          eff_rm="$raw_rm"
+          export SIL_MTLFX_REACTIVE_MODE="$eff_rm"
+          ;;
+        auto|AUTO)
+          eff_rm="0"
+          export SIL_MTLFX_REACTIVE_MODE="0"
+          ;;
+        *)
+          unset SIL_MTLFX_REACTIVE_MODE
+          ;;
+      esac
+    else
+      unset SIL_MTLFX_REACTIVE_MODE
+    fi
+    # Dynamic DXGI/NVAPI VRAM budget cap on <=20 GB unified-memory Macs
+    # (prevents D3DMetal's 11.84 GiB+11.84 GiB reporting from triggering swap cliffs;
+    # left completely unset/unarmed on >=24 GB Macs or when overridden to 0).
+    local raw_vram_mb=""
+    if [ -n "${BO7_VRAM_BUDGET_MB:-}" ]; then
+      raw_vram_mb="$BO7_VRAM_BUDGET_MB"
+    elif [ -n "${SIL_VRAM_BUDGET_MB:-}" ]; then
+      raw_vram_mb="$SIL_VRAM_BUDGET_MB"
+    elif [ "${mem_gb:-16}" -le 12 ]; then
+      raw_vram_mb="3584"
+    elif [ "${mem_gb:-16}" -le 16 ]; then
+      raw_vram_mb="6144"
+    elif [ "${mem_gb:-16}" -le 20 ]; then
+      raw_vram_mb="8192"
+    fi
+    case "$raw_vram_mb" in
+      ''|0|off|OFF|*[!0-9]*)
+        unset SIL_VRAM_BUDGET_MB
+        ;;
+      *)
+        if [ "$raw_vram_mb" -ge 2048 ] && [ "$raw_vram_mb" -le 131072 ]; then
+          eff_vram_cap="$raw_vram_mb"
+          export SIL_VRAM_BUDGET_MB="$eff_vram_cap"
+        else
+          unset SIL_VRAM_BUDGET_MB
+        fi
+        ;;
+    esac
+  else
+    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB
+  fi
   if [ "${BO7_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$BO7_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
   if [ "${BO7_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$BO7_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
   if [ "${BO7_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$BO7_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
   local ca_cache_tag="mtl${D3DM_MTL4}.bc${D3DM_BOUNDS_CHECK}"
+  if [ "$eff_stage_bc" = "1" ]; then
+    ca_cache_tag="${ca_cache_tag}.sbm${eff_sbm_tag}"
+  fi
   if [ "$D3DM_SAMPLE_NAN_TO_ZERO" != "0" ] || [ "$D3DM_FLUSH_POS_INF_TO_NAN" != "0" ]; then
     ca_cache_tag="${ca_cache_tag}.nan1"
   fi
   if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
     ca_cache_tag="${ca_cache_tag}.opt1"
+  fi
+  if [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
+    ca_cache_tag="${ca_cache_tag}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
   fi
   local bo7_os_build=""
   if [ "${BO7_OS_BUILD+x}" = x ]; then
@@ -1833,7 +2249,10 @@ REG
   fi
   export DIRHELPER_USER_DIR_SUFFIX="${BO7_CACHE_SUFFIX:-io.siliconium.bo7.crossarch.${ca_cache_tag}}"
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${BO7_HUD:-0}}"
-  if [ "$ca_dlss_fg" = "1" ] || { [ "$ca_dlss_fg" = "auto" ] && [ "$gpu_tier" -ge 2 ] && [ "$D3DM_MTL4" = "1" ] && [ "$D3DM_ENABLE_METALFX" = "1" ]; }; then
+  # Triple-buffering (3) on >=16 GB Macs ensures Metal 4 Frame Generation never
+  # stalls on CAMetalLayer.nextDrawable when Direct Scanout is active; keep 2
+  # drawables only on <=12 GB Macs when Frame Generation is not active.
+  if [ "${mem_gb:-16}" -ge 16 ] || { [ "$ca_dlss_fg" = "1" ] && [ "$D3DM_MTL4" = "1" ] && [ "$D3DM_ENABLE_METALFX" = "1" ]; }; then
     export WINE_METAL_MAX_DRAWABLES="${BO7_MAX_DRAWABLES:-3}"
   else
     export WINE_METAL_MAX_DRAWABLES="${BO7_MAX_DRAWABLES:-2}"
@@ -1851,10 +2270,14 @@ REG
   local fg_mode="${BO7_CROSSARCH_BRIDGEPLAY:-0}"
   local fg_dylib="$kit/payload/bo7/libbo7-framegen-arm64.dylib"
   local reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-arm64.dylib"
+  local ds_dylib="$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib"
+  local sc_dylib="$kit/payload/dx12/libdx12-shader-cache-arm64.dylib"
+  local bo7_ca_dyld="" use_ds=0 use_sc=0 use_m4opt=0
+  local eff_sc_cap="${BO7_MTL_CACHE_CAP_GB:-${SIL_MTL_CACHE_CAP_GB:-4}}"
   local fg_label="OFF"
   if [ "$fg_mode" != "0" ] && [ "$fg_mode" != "off" ] && [ -f "$fg_dylib" ]; then
     unset D3DM_MAX_FPS SIL_REFLEX_EXE
-    export DYLD_INSERT_LIBRARIES="$fg_dylib"
+    bo7_ca_dyld="$fg_dylib"
     export NOTPROTON_FRAMEGEN="$fg_mode"
     export NOTPROTON_FRAMEGEN_EXE="cod25-cod.exe"
     export NOTPROTON_FRAMEGEN_ENGINE="${BO7_FG_ENGINE:-own}"
@@ -1866,14 +2289,27 @@ REG
     fg_label="${fg_mode}x/${NOTPROTON_FRAMEGEN_ENGINE}/${NOTPROTON_FRAMEGEN_QUALITY}"
   else
     if [ "${BO7_REFLEX_SLEEP:-1}" != "0" ] && [ "${SIL_REFLEX_SLEEP:-1}" != "0" ] && [ -f "$reflex_dylib" ]; then
-      export DYLD_INSERT_LIBRARIES="$reflex_dylib"
+      bo7_ca_dyld="$reflex_dylib"
       export SIL_REFLEX_EXE="cod25-cod.exe"
     else
-      unset DYLD_INSERT_LIBRARIES SIL_REFLEX_EXE
+      unset SIL_REFLEX_EXE
+    fi
+    if [ "${BO7_DIRECT_SCANOUT:-1}" != "0" ] && [ "${SIL_DIRECT_SCANOUT:-1}" != "0" ] && [ -f "$ds_dylib" ]; then
+      use_ds=1
+      bo7_ca_dyld="${bo7_ca_dyld:+${bo7_ca_dyld}:}$ds_dylib"
     fi
     unset NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
     sil_dx12_apply_maxfps "${STEAM_BO7_MAXFPS:-${BO7_MAX_FPS:-${MAXFPS:-}}}"
   fi
+  if [ "$eff_sc_cap" != "0" ] && [ "${SIL_MTL_CACHE_CAP_GB:-4}" != "0" ] && [ -f "$sc_dylib" ]; then
+    use_sc=1
+    bo7_ca_dyld="${bo7_ca_dyld:+${bo7_ca_dyld}:}$sc_dylib"
+  fi
+  if [ "$eff_m4_opt" = "1" ] && [ -f "$m4_opt_dylib" ]; then
+    use_m4opt=1
+    bo7_ca_dyld="${bo7_ca_dyld:+${bo7_ca_dyld}:}$m4_opt_dylib"
+  fi
+  unset DYLD_INSERT_LIBRARIES
 
   local session_log="$bo7_logs/$(date +%Y%m%dT%H%M%S)-crossarch-$$.log"
   local bo7_log="$home/logs/bo7-kronos.log"
@@ -1884,7 +2320,7 @@ REG
   fi
   local mtl_ver=3
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
-  printf '%s\n' "--- $(date) Black Ops 7 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} + DLSS_FG=${ca_dlss_fg} + Bridgeplay=${fg_label}] dir=$bo7_dir cod25=$cod25_root res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0}${ctrl_summary:+ ${ctrl_summary}} cache=${DIRHELPER_USER_DIR_SUFFIX} launcher=${use_launcher}" >> "$bo7_log"
+  printf '%s\n' "--- $(date) Black Ops 7 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} + DLSS_FG=${ca_dlss_fg} + Bridgeplay=${fg_label}] dir=$bo7_dir cod25=$cod25_root res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} drawables=${WINE_METAL_MAX_DRAWABLES} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} rm=${eff_rm:-off} vram_cap=${eff_vram_cap:-off}${ctrl_summary:+ ${ctrl_summary}} cache=${DIRHELPER_USER_DIR_SUFFIX} launcher=${use_launcher}" >> "$bo7_log"
   printf 'session log: %s\n' "$session_log" >> "$bo7_log"
 
   bo7_snapshot_fresh_defaults "$bo7_crossarch_prefix" "$$" &
@@ -1896,25 +2332,30 @@ REG
     cd "$bo7_dir" || exit 1
     local monitor="$kit/payload/bo7/party-check"
     if [ "${BO7_PARTY_LOG:-1}" = 1 ] && [ ! -e "$home/bo7-party.off" ] && [ -x "$monitor" ]; then
-      env -u DYLD_INSERT_LIBRARIES -u SIL_REFLEX_EXE -u NOTPROTON_FRAMEGEN "$monitor" \
+      env -u DYLD_INSERT_LIBRARIES -u SIL_REFLEX_EXE -u NOTPROTON_FRAMEGEN -u DIRHELPER_USER_DIR_SUFFIX "$monitor" \
         -game "$cod25_root" -parent "$$" -wine-log "$session_log" \
         -out "$bo7_logs/party" -gptk "$gptk4_ver" </dev/null >>"$bo7_log" 2>&1 &
       party_pid=$!
     fi
+    # Keep DIRHELPER_USER_DIR_SUFFIX intact on KronosLauncher.exe: it spawns cod25-cod.exe
+    # via CreateProcessW, so cod25-cod.exe inherits the isolated Metal shader cache suffix
+    # (and D3DMetal scopes shaders.cache under d3dm/<exe>/ separately from the launcher).
     while :; do
       rc=0
       rm -f "$cod25_root/__cod25-cod" "$bo7_dir/__cod25-cod"
-      "$wine_bin" "Z:${bo7_dir//\//\\}\\KronosLauncher.exe" >> "$session_log" 2>&1 || rc=$?
+      if [ -n "$bo7_ca_dyld" ]; then
+        SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$bo7_ca_dyld" "$wine_bin" "Z:${bo7_dir//\//\\}\\KronosLauncher.exe" >> "$session_log" 2>&1 || rc=$?
+      else
+        "$wine_bin" "Z:${bo7_dir//\//\\}\\KronosLauncher.exe" >> "$session_log" 2>&1 || rc=$?
+      fi
       local _wait_i=0 _live_cod=""
       while true; do
-        _live_cod=$(ps -axo pid=,command= 2>/dev/null | awk '
-          {
-            low = tolower($0)
-            if (low ~ /cod25-cod\.exe/ && low !~ /codcrashhandler|kronoslauncher|awk/) {
-              print $1
-              exit
-            }
-          }')
+        if [ -n "$_live_cod" ] && kill -0 "$_live_cod" 2>/dev/null; then
+          _wait_i=1
+          sleep 1
+          continue
+        fi
+        _live_cod=$(find_cod25_pid)
         if [ -n "$_live_cod" ]; then
           _wait_i=1
           sleep 1
@@ -1943,7 +2384,11 @@ REG
     while :; do
       rc=0
       rm -f "$cod25_root/__cod25-cod" "$bo7_dir/__cod25-cod"
-      "$wine_bin" "Z:${cod25_root//\//\\}\\cod25-cod.exe" hdeyguxs3zaumvlgvybm2vyc >> "$session_log" 2>&1 || rc=$?
+      if [ -n "$bo7_ca_dyld" ]; then
+        SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$bo7_ca_dyld" "$wine_bin" "Z:${cod25_root//\//\\}\\cod25-cod.exe" hdeyguxs3zaumvlgvybm2vyc >> "$session_log" 2>&1 || rc=$?
+      else
+        "$wine_bin" "Z:${cod25_root//\//\\}\\cod25-cod.exe" hdeyguxs3zaumvlgvybm2vyc >> "$session_log" 2>&1 || rc=$?
+      fi
       if [ "$bo7_attempt" = 1 ] && [ "$rc" = 134 ] && bo7_pre_metal_ca_abort "$session_log"; then
         step "Black Ops 7 hit a pre-Metal CrossArchitecture abort (exit 134). Retrying once…"
         printf 'pre-Metal CrossArchitecture abort (exit 134); retrying once\n' >> "$bo7_log"
@@ -1970,15 +2415,36 @@ case "${1:-}" in
 status)
   dir=$(bo7_resolve_dir 2>/dev/null || true)
   def_dir=$(bo7_default_install_dir)
-  cached_user=$(/usr/bin/python3 -I -c '
-import sys
-sys.path.insert(0, sys.argv[1])
-import importlib.util
-spec = importlib.util.spec_from_file_location("bo7depot", sys.argv[2])
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-print(mod.detect_cached_username(sys.argv[3]))
-' "$kit/tools" "$kit/tools/bo7-depot.py" "$bo7_dd_xdg" 2>/dev/null || true)
+  cached_user=$(PERL5LIB= PERL5OPT= /usr/bin/perl - "$bo7_dd_xdg" <<'PERL' 2>/dev/null || true
+  use strict;
+  use warnings;
+  use File::Find qw(find);
+  use IO::Uncompress::RawInflate qw(rawinflate);
+  my ($xdg) = @ARGV;
+  exit 0 unless defined($xdg) && $xdg ne "" && -d $xdg;
+  my @cands;
+  find({ no_chdir => 1, wanted => sub {
+    return unless !-l $_ && -f $_ && /\/account\.config\z/;
+    my @st = stat($_);
+    push @cands, [$_, $st[9] // 0] if @st;
+  }}, $xdg);
+  for my $row (sort { $b->[1] <=> $a->[1] } @cands) {
+    open(my $fh, "<:raw", $row->[0]) or next;
+    local $/;
+    my $raw = <$fh>;
+    close($fh);
+    next unless defined($raw) && length($raw);
+    my $blob = "";
+    if (!rawinflate(\$raw => \$blob)) {
+      $blob = $raw;
+    }
+    if ($blob =~ /([a-zA-Z0-9_.-]{3,64})[^\x20-\x7e]{1,8}eyJ[A-Za-z0-9_-]{10,}/) {
+      print "$1\n";
+      exit 0;
+    }
+  }
+PERL
+)
   has_token=no
   [ -n "$cached_user" ] && has_token=yes
   if [ -z "$cached_user" ]; then
@@ -1997,66 +2463,89 @@ print(mod.detect_cached_username(sys.argv[3]))
   fi
   bo7_active_engine=$(bo7_resolve_engine)
 
-  /usr/bin/python3 -I - "$dir" "$def_dir" "$cached_user" "$has_token" "$bo7_dd_bin" "$gptk4_state" "$gptk4_ver" "$ca_state" "$bo7_active_engine" <<'PY'
-import json, os, sys
+  PERL5LIB= PERL5OPT= /usr/bin/perl - "$dir" "$def_dir" "$cached_user" "$has_token" "$bo7_dd_bin" "$gptk4_state" "$gptk4_ver" "$ca_state" "$bo7_active_engine" <<'PERL'
+  use strict;
+  use warnings;
+  use JSON::PP ();
 
-install_dir, def_dir, cached_user, has_token, dd_bin, gptk4_state, gptk4_ver, ca_state, bo7_active_engine = sys.argv[1:10]
+  my ($install_dir, $def_dir, $cached_user, $has_token, $dd_bin,
+      $gptk4_state, $gptk4_ver, $ca_state, $bo7_active_engine) = @ARGV;
 
-packs_done = set()
-langs_done = []
-installed = False
-gamedir = ""
+  my %packs_done;
+  my @langs_done;
+  my $installed = 0;
+  my $gamedir = "";
 
-if install_dir and os.path.isdir(install_dir):
-    pack_file = os.path.join(install_dir, ".siliconium-bo7-packs.json")
-    if os.path.isfile(pack_file):
-        try:
-            st = json.load(open(pack_file, "r", encoding="utf-8"))
-            packs_done = set(st.get("packs", []))
-            langs_done = list(st.get("languages", []))
-            if packs_done or st.get("depots"):
-                installed = True
-        except Exception:
-            pass
-    cod25 = os.path.join(install_dir, "cod25")
-    if os.path.isdir(cod25):
-        gamedir = cod25
-        # Consider installed if cod25 has game files (e.g. user located an existing BO7 folder)
-        try:
-            entries = [e for e in os.listdir(cod25) if not e.startswith(".")]
-            if entries:
-                installed = True
-        except OSError:
-            pass
-    elif os.path.isfile(os.path.join(install_dir, "cod25-cod.exe")):
-        gamedir = install_dir
-        installed = True
-    elif os.path.isdir(os.path.join(install_dir, "main")) and os.path.isdir(os.path.join(install_dir, "Data")):
-        gamedir = install_dir
-        installed = True
+  if (defined($install_dir) && $install_dir ne "" && -d $install_dir) {
+    my $pack_file = "$install_dir/.siliconium-bo7-packs.json";
+    if (-f $pack_file) {
+      if (open(my $fh, "<:raw", $pack_file)) {
+        local $/;
+        my $raw = <$fh>;
+        close($fh);
+        my $st = eval { defined($raw) ? JSON::PP->new->utf8(1)->decode($raw) : undef };
+        if (ref($st) eq "HASH") {
+          if (ref($st->{packs}) eq "ARRAY") {
+            $packs_done{$_} = 1 for @{$st->{packs}};
+          }
+          if (ref($st->{languages}) eq "ARRAY") {
+            @langs_done = @{$st->{languages}};
+          }
+          if (%packs_done || (ref($st->{depots}) eq "HASH" && %{$st->{depots}})) {
+            $installed = 1;
+          }
+        }
+      }
+    }
+    my $cod25 = "$install_dir/cod25";
+    if (-d $cod25) {
+      $gamedir = $cod25;
+      if (opendir(my $dh, $cod25)) {
+        my @entries = grep { !/\A\./ } readdir($dh);
+        closedir($dh);
+        $installed = 1 if @entries;
+      }
+    } elsif (-f "$install_dir/cod25-cod.exe") {
+      $gamedir = $install_dir;
+      $installed = 1;
+    } elsif (-d "$install_dir/main" && -d "$install_dir/Data") {
+      $gamedir = $install_dir;
+      $installed = 1;
+    }
+  }
 
-core_order = [("Campaign", "campaign"), ("Multiplayer", "multiplayer"), ("Zombies", "zombies"), ("Warzone", "warzone")]
-everything = ("everything" in packs_done) or all(k in packs_done for _, k in core_order)
-# If user located an existing folder without .siliconium-bo7-packs.json, don't fake individual pack flags
-parts_str = ",".join(f"{label}:{'installed' if k in packs_done else 'missing'}" for label, k in core_order)
+  my @core_order = (
+    ["Campaign",    "campaign"],
+    ["Multiplayer", "multiplayer"],
+    ["Zombies",     "zombies"],
+    ["Warzone",     "warzone"],
+  );
+  my $all_core = 1;
+  for my $c (@core_order) {
+    $all_core = 0 unless $packs_done{$c->[1]};
+  }
+  my $everything = ($packs_done{everything} || $all_core) ? 1 : 0;
+  my $parts_str = join(",", map {
+    $_->[0] . ":" . ($packs_done{$_->[1]} ? "installed" : "missing")
+  } @core_order);
 
-print(f"state={'installed' if installed else 'missing'}")
-print(f"folder={install_dir}")
-print(f"gamedir={gamedir}")
-print(f"everything={'yes' if everything else 'no'}")
-print(f"packs={parts_str}")
-print(f"langs={','.join(langs_done)}")
-print(f"cached_user={cached_user}")
-print(f"has_saved_token={has_token}")
-print(f"depot_downloader={'installed' if os.path.isfile(dd_bin) else 'missing'}")
-print(f"kronos_wine=missing")
-print(f"gptk4={gptk4_state}")
-print(f"gptk4_version={gptk4_ver}")
-print(f"crossarch={ca_state}")
-print(f"engine={bo7_active_engine}")
-print(f"graphics=d3dmetal")
-print(f"default_dir={def_dir}")
-PY
+  print "state=" . ($installed ? "installed" : "missing") . "\n";
+  print "folder=$install_dir\n";
+  print "gamedir=$gamedir\n";
+  print "everything=" . ($everything ? "yes" : "no") . "\n";
+  print "packs=$parts_str\n";
+  print "langs=" . join(",", @langs_done) . "\n";
+  print "cached_user=$cached_user\n";
+  print "has_saved_token=$has_token\n";
+  print "depot_downloader=" . (-f $dd_bin ? "installed" : "missing") . "\n";
+  print "kronos_wine=missing\n";
+  print "gptk4=$gptk4_state\n";
+  print "gptk4_version=$gptk4_ver\n";
+  print "crossarch=$ca_state\n";
+  print "engine=$bo7_active_engine\n";
+  print "graphics=d3dmetal\n";
+  print "default_dir=$def_dir\n";
+PERL
   ;;
 
 gptk-status)
@@ -2140,44 +2629,108 @@ launch)
   [ -f "$bo7_dir/KronosLauncher.exe" ] || die "KronosLauncher.exe is missing from $bo7_dir."
 
   # Shared pre-launch checks (sparse cleanup, Carry-Forward guard, shader cache)
-  /usr/bin/python3 -I "$kit/tools/bo7-depot.py" --dir "$bo7_dir" --cleanup-sparse 2>/dev/null || true
-  # If Warzone (wz25.xpak) is not installed, KronosLauncher greys out the Carry-Forward
+  # Run via stock macOS /usr/bin/perl so launching BO7 never requires Xcode CLT.
+  PERL5LIB= PERL5OPT= /usr/bin/perl - "$bo7_dir" <<'PERL' 2>/dev/null || true
+  use strict;
+  use warnings;
+  use Fcntl qw(:DEFAULT :mode O_NOFOLLOW);
+  use File::Find qw(find);
+  use File::Temp qw(tempfile);
+  use JSON::PP ();
+
+  my ($bo7_dir) = @ARGV;
+  exit 0 unless defined($bo7_dir) && $bo7_dir ne "" && -d $bo7_dir;
+
+  # 1. Remove orphan 0-block sparse files left by cancelled DepotDownloader runs
+  my $removed = 0;
+  my $cod25_sub = "$bo7_dir/cod25";
+  if (-d $cod25_sub && !-l $cod25_sub) {
+    find({ no_chdir => 1, wanted => sub {
+      my $p = $File::Find::name;
+      my @st = lstat($p);
+      return unless @st && S_ISREG($st[2]);
+      return unless $st[7] >= 4096 && $st[12] == 0;
+      if (sysopen(my $fh, $p, O_RDONLY | O_NOFOLLOW)) {
+        binmode($fh, ":raw");
+        my $head = "";
+        my $n = sysread($fh, $head, 64);
+        close($fh);
+        if (defined($n) && $n > 0 && $head eq ("\0" x $n)) {
+          $removed++ if unlink($p);
+        }
+      }
+    }}, $cod25_sub);
+  }
+  my $pack_file = "$bo7_dir/.siliconium-bo7-packs.json";
+  my $done_depots;
+  if (-f $pack_file && !-l $pack_file && open(my $pfh, "<:raw", $pack_file)) {
+    local $/;
+    my $raw = <$pfh>;
+    close($pfh);
+    my $st = eval { defined($raw) ? JSON::PP->new->utf8(1)->decode($raw) : undef };
+    $done_depots = $st->{depots} if ref($st) eq "HASH" && ref($st->{depots}) eq "HASH";
+  }
+  my $dd_dir = "$bo7_dir/.DepotDownloader";
+  if (defined($done_depots) && -d $dd_dir && !-l $dd_dir && opendir(my $ddh, $dd_dir)) {
+    for my $name (readdir($ddh)) {
+      next unless $name =~ /\A(\d+)_(\d+)\.manifest(?:\.sha)?\z/;
+      my ($dep_id, $man_id) = ($1, $2);
+      if (!defined($done_depots->{$dep_id}) || $done_depots->{$dep_id} ne $man_id) {
+        my $mp = "$dd_dir/$name";
+        unlink($mp) unless -l $mp;
+      }
+    }
+    closedir($ddh);
+  }
+  if ($removed > 0) {
+    print "==> Cleaned up $removed incomplete pre-allocated file(s) from a cancelled download\n";
+  }
+
+  # 2. If Warzone (wz25.xpak) is not installed, KronosLauncher greys out the Carry-Forward
   # toggle in its UI but leaves stale "carryForward": true in cod25/kronos/settings.json,
   # causing XINPUT9_1_0.dll to force-load global_stream_cfwd_mp and crash Zombies with
   # DEV ERROR 0x4456CDC6. Only touch it when wz25.xpak is absent; Warzone/Everything
   # installs keep full user control of Carry-Forward.
-  /usr/bin/python3 -I - "$bo7_dir" <<'PY' 2>/dev/null || true
-import json, os, sys
-bo7_dir = sys.argv[1]
-cod25 = os.path.join(bo7_dir, "cod25")
-if not os.path.isdir(cod25):
-    cod25 = bo7_dir
-wz_xpak = os.path.join(cod25, "wz25.xpak")
-has_wz = False
-try:
-    st = os.stat(wz_xpak)
-    has_wz = (st.st_size > 0 and st.st_blocks > 0)
-except OSError:
-    has_wz = False
-cfg_path = os.path.join(cod25, "kronos", "settings.json")
-if not has_wz and os.path.isfile(cfg_path):
-    with open(cfg_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    game = data.setdefault("game", {})
-    changed = False
-    if game.get("carryForward") is not False:
-        game["carryForward"] = False
-        changed = True
-    if game.get("bo6Operators") is True:
-        game["bo6Operators"] = False
-        changed = True
-    if changed:
-        tmp = cfg_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4)
-            f.write("\n")
-        os.replace(tmp, cfg_path)
-PY
+  my $cod25 = (-d $cod25_sub) ? $cod25_sub : $bo7_dir;
+  my @wz_st = stat("$cod25/wz25.xpak");
+  my $has_wz = (@wz_st && $wz_st[7] > 0 && $wz_st[12] > 0) ? 1 : 0;
+  my $cfg_dir = "$cod25/kronos";
+  my $cfg_path = "$cfg_dir/settings.json";
+  if (!$has_wz && -f $cfg_path && !-l $cfg_path) {
+    open(my $cfh, "<:raw", $cfg_path) or exit 0;
+    local $/;
+    my $raw = <$cfh>;
+    close($cfh);
+    my $data = eval { defined($raw) ? JSON::PP->new->utf8(1)->decode($raw) : undef };
+    exit 0 unless ref($data) eq "HASH";
+    $data->{game} = {} unless ref($data->{game}) eq "HASH";
+    my $game = $data->{game};
+    my $changed = 0;
+    if (!defined($game->{carryForward}) || !JSON::PP::is_bool($game->{carryForward}) || $game->{carryForward}) {
+      $game->{carryForward} = JSON::PP::false;
+      $changed = 1;
+    }
+    if (defined($game->{bo6Operators}) && JSON::PP::is_bool($game->{bo6Operators}) && $game->{bo6Operators}) {
+      $game->{bo6Operators} = JSON::PP::false;
+      $changed = 1;
+    }
+    if ($changed) {
+      my $out = JSON::PP->new->utf8(1)->pretty(1)->indent_length(4)->space_before(0)->canonical(1)->encode($data);
+      $out .= "\n" unless $out =~ /\n\z/;
+      my ($tfh, $tmp) = tempfile(".settings-XXXXXX", DIR => $cfg_dir, UNLINK => 0);
+      eval {
+        binmode($tfh, ":raw");
+        print {$tfh} $out or die "write failed: $!";
+        close($tfh) or die "close failed: $!";
+        rename($tmp, $cfg_path) or die "rename failed: $!";
+        1;
+      } or do {
+        close($tfh) if defined $tfh;
+        unlink($tmp) if defined $tmp && -e $tmp;
+      };
+    }
+  }
+PERL
 
   cod25_root="$bo7_dir"
   [ -d "$bo7_dir/cod25" ] && cod25_root="$bo7_dir/cod25"

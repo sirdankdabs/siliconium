@@ -1,0 +1,1000 @@
+/*
+ * dx12-direct-scanout-arm64.m -> libdx12-direct-scanout-arm64.dylib
+ *
+ * Universal ARM64 CrossArchitecture Direct-to-Display scanout guard for all
+ * DX12 Call of Duty titles running on GPTK 4 + CrossArch winemac.so:
+ *   - Black Ops 6            (sp24-cod.exe)
+ *   - Black Ops 7            (cod25-cod.exe)
+ *   - Black Ops: Cold War    (BlackOpsColdWar.exe)
+ *   - Modern Warfare (2019)  (ModernWarfare.exe)
+ *   - IW8-Mod / Warzone      (ModernWarfare.exe)
+ *   - Modern Warfare 4       (sp26-cod.exe — yields cleanly when
+ *                             libmw4-runtime-arm64.dylib already armed it)
+ *
+ * Root cause proven by 2x2 live isolation on GPTK 4.0b4 + D3D12 (Metal 4):
+ *   1. SDR 10-bit / sRGB -> 8-bit BGRA8Unorm swapchain format promotion:
+ *      When !wantsExtendedDynamicRangeContent, promotes RGB10A2Unorm (90),
+ *      BGR10A2Unorm (94), or BGRA8Unorm_sRGB (81) -> BGRA8Unorm (80) so 8-bit
+ *      sRGB displays can scan out directly while D3DMetal's PresentMTL4/MTL3
+ *      dynamically selects GetBlitPipeline(BGRA8Unorm) with exact SDR gamma.
+ *      HDR layers (wantsExtendedDynamicRangeContent == YES) and RGBA16Float
+ *      (115) are never downgraded, and enabling HDR restores the requested
+ *      10-bit format automatically.
+ *   2. Borderless fullscreen backing-layer clearing:
+ *      Clears WineContentView / NSNextStepFrame ancestor backing layers
+ *      (contents = nil, backgroundColor = NULL, masksToBounds = NO) on active
+ *      full-display borderless game windows (supporting notched MacBook
+ *      safeAreaInsets; never touching titled or small/dialog windows).
+ *   3. Clean HideDock | HideMenuBar presentation lifecycle:
+ *      Applies HideDock | HideMenuBar | DisableCursorLocationAssistance only
+ *      while the borderless fullscreen game window is active, restoring
+ *      NSApplicationPresentationDefault on resign-active, miniaturize, close,
+ *      and terminate.
+ *
+ * Opt-outs:
+ *   SIL_DIRECT_SCANOUT=0           Master kill switch (0-byte stderr no-op)
+ *   <TITLE>_DIRECT_SCANOUT=0       Per-title kill switch (BO6, BO7, COLDWAR,
+ *                                  MW19, IW8MOD, MW4)
+ *   SIL_DIRECT_SCANOUT_BGRA8=0     Disable SDR 10-bit/sRGB -> BGRA8 promotion
+ *   <TITLE>_DIRECT_SCANOUT_BGRA8=0 Per-title SDR promotion opt-out
+ *   SIL_DX12_FG_FOCUS_RECOVERY=0   Disable MetalFX focus-return history reset
+ *   SIL_DIRECT_SCANOUT_LOG=1       Verbose [dx12-ds] diagnostic logging
+ *   SIL_DIRECT_SCANOUT_EXE=<csv>   Optional custom exe leaf allowlist (testing)
+ */
+
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <crt_externs.h>
+#import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <math.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import <os/lock.h>
+#import <stdatomic.h>
+#import <stdbool.h>
+#import <stdint.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <strings.h>
+
+/* Exported sentinels for sibling shims and runtime verification tests. */
+int sil_dx12_direct_scanout_active = 0;
+_Atomic uint64_t sil_ds_focus_return_gen = 0;
+
+static int g_ds_bgra8_enabled = 1;
+static int g_ds_fg_recovery_enabled = 1;
+static int g_ds_log_enabled = 0;
+
+static BOOL g_ds_presentation_applied = NO;
+static atomic_int g_ds_enforce_queued = 0;
+static atomic_int g_ds_initial_scheduled = 0;
+
+static os_unfair_lock g_ds_track_lock = OS_UNFAIR_LOCK_INIT;
+static __weak CAMetalLayer *g_ds_tracked_layer = nil;
+/* Store raw window identity keys (never __weak NSWindow * and never cast back
+ * to NSWindow *) so closing/deallocating WineWindows can never trigger
+ * libobjc's fatal "Cannot form weak reference to ... WineWindow" abort. */
+static uintptr_t g_ds_tracked_window_ptr = 0;
+static uintptr_t g_ds_closing_window_ptr = 0;
+
+static IMP g_ds_orig_setPixelFormat = NULL;
+static IMP g_ds_orig_setWantsEDR = NULL;
+static IMP g_ds_orig_setDrawableSize = NULL;
+static IMP g_ds_orig_nextDrawable = NULL;
+
+/* Lazy MetalFX Frame Interpolator focus-return history reset (fail-closed). */
+static os_unfair_lock g_ds_mfx_lock = OS_UNFAIR_LOCK_INIT;
+static atomic_int g_ds_mfx_image_seen = 0;
+static atomic_int g_ds_mfx_swizzle_done = 0;
+static atomic_int g_ds_mfx_attempts = 0;
+static atomic_uint g_ds_mfx_reset_frames = 0;
+static IMP g_ds_orig_m4fx_encode = NULL;
+static IMP g_ds_orig_mfx_encode = NULL;
+static BOOL g_ds_m4fx_has_dt = NO;
+static BOOL g_ds_mfx_has_dt = NO;
+static SEL g_sel_mfx_set_should_reset = NULL;
+static SEL g_sel_mfx_delta_time = NULL;
+static SEL g_sel_mfx_set_delta_time = NULL;
+
+static const void *kDX12RequestedPixelFormatKey = &kDX12RequestedPixelFormatKey;
+
+static int env_is_zero(const char *name)
+{
+    const char *v = getenv(name);
+    return (v && v[0] == '0' && v[1] == '\0') ? 1 : 0;
+}
+
+static int env_is_truthy(const char *name)
+{
+    const char *v = getenv(name);
+    return (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+}
+
+static const char *path_leaf(const char *s)
+{
+    const char *leaf = s;
+    for (const char *p = s; *p; p++) {
+        if (*p == '/' || *p == '\\') leaf = p + 1;
+    }
+    return leaf;
+}
+
+static int is_disallowed_helper(const char *arg)
+{
+    const char *leaf = path_leaf(arg);
+    static const char *const kHelpers[] = {
+        "wineserver",
+        "wineboot.exe",
+        "wineboot",
+        "conhost.exe",
+        "conhost",
+        "services.exe",
+        "winedevice.exe",
+        "winedevice-ec.exe",
+        "regedit.exe",
+        "regedit",
+        "sc.exe",
+        "cmd.exe",
+        "cmd",
+        "start.exe",
+        "start",
+        "rundll32.exe",
+        "rundll32",
+        "explorer.exe",
+        "rpcss.exe",
+        "rpcss",
+        "plugplay.exe",
+        "plugplay",
+        "svchost.exe",
+        "svchost",
+        "tasklist.exe",
+        "tasklist",
+        "winedbg.exe",
+        "winedbg",
+        "msiexec.exe",
+        "msiexec",
+        "winecfg.exe",
+        "winecfg",
+        "winepath.exe",
+        "winepath",
+        "winemenubuilder.exe",
+        "winemenubuilder",
+        "tabtip.exe",
+        "tabtip",
+        "WerFault.exe",
+        "WerFault",
+        "codCrashHandler.exe",
+        "bootstrapper.exe",
+        "bootstrapperCrashHandler.exe",
+        "CrashHandler.exe",
+        "CrashHandler",
+        "ReportCodBug.exe",
+        "ReportCodBug",
+        "KronosLauncher.exe",
+        "T9ModManager.exe",
+        "mw19-settings-guard.exe",
+        "MW4DialogueKeys.exe",
+        "MW4DialogueKeys",
+    };
+    for (size_t i = 0; i < sizeof(kHelpers) / sizeof(kHelpers[0]); i++) {
+        if (strcasecmp(leaf, kHelpers[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int match_csv_leaf(const char *csv, const char *leaf)
+{
+    if (!csv || !csv[0] || !leaf || !leaf[0]) return 0;
+    const char *p = csv;
+    while (*p) {
+        while (*p == ' ' || *p == ',') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ',') p++;
+        const char *end = p;
+        while (end > start && end[-1] == ' ') end--;
+        size_t len = (size_t)(end - start);
+        if (len > 0 && strlen(leaf) == len && strncasecmp(leaf, start, len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const char *find_matched_leaf(void)
+{
+    int *argcp = _NSGetArgc();
+    char ***argvp = _NSGetArgv();
+    if (!argcp || !argvp || !*argvp) return NULL;
+
+    int argc = *argcp;
+    char **argv = *argvp;
+    const char *custom_exe = getenv("SIL_DIRECT_SCANOUT_EXE");
+    const char *matched_leaf = NULL;
+
+    for (int i = 0; i < argc && i < 16; i++) {
+        if (!argv[i]) continue;
+        if (is_disallowed_helper(argv[i])) return NULL;
+
+        const char *leaf = path_leaf(argv[i]);
+        if (custom_exe && custom_exe[0]) {
+            if (match_csv_leaf(custom_exe, leaf)) {
+                matched_leaf = leaf;
+            }
+        } else {
+            if (strcasecmp(leaf, "sp24-cod.exe") == 0 ||
+                strcasecmp(leaf, "cod25-cod.exe") == 0 ||
+                strcasecmp(leaf, "BlackOpsColdWar.exe") == 0 ||
+                strcasecmp(leaf, "ModernWarfare.exe") == 0 ||
+                strcasecmp(leaf, "sp26-cod.exe") == 0) {
+                matched_leaf = leaf;
+            }
+        }
+    }
+    return matched_leaf;
+}
+
+static int is_iw8mod_app(void)
+{
+    const char *app = getenv("SIL_REFLEX_APP");
+    if (app && app[0]) {
+        if (strcasecmp(app, "iw8mod") == 0) return 1;
+        if (strcasecmp(app, "mw19") == 0) return 0;
+    }
+    const char *abi = getenv("SIL_IW8_CA_ABI");
+    if (abi && (strcasecmp(abi, "wz144") == 0 || strcasecmp(abi, "wz138") == 0)) return 1;
+    if (abi && strcasecmp(abi, "mw167") == 0) return 0;
+    return 0;
+}
+
+static int is_title_opted_out(const char *leaf, int is_iw8)
+{
+    if (!leaf) return 1;
+    if (strcasecmp(leaf, "sp24-cod.exe") == 0) return env_is_zero("BO6_DIRECT_SCANOUT");
+    if (strcasecmp(leaf, "cod25-cod.exe") == 0) return env_is_zero("BO7_DIRECT_SCANOUT");
+    if (strcasecmp(leaf, "BlackOpsColdWar.exe") == 0) return env_is_zero("COLDWAR_DIRECT_SCANOUT");
+    if (strcasecmp(leaf, "sp26-cod.exe") == 0) {
+        return env_is_zero("MW4_DIRECT_SCANOUT") || env_is_zero("MW4_RUNTIME_GUARD");
+    }
+    if (strcasecmp(leaf, "ModernWarfare.exe") == 0) {
+        if (is_iw8) {
+            return env_is_zero("IW8MOD_DIRECT_SCANOUT") || env_is_zero("MW19_DIRECT_SCANOUT");
+        }
+        return env_is_zero("MW19_DIRECT_SCANOUT");
+    }
+    return 0;
+}
+
+static int is_bgra8_opted_out(const char *leaf, int is_iw8)
+{
+    if (env_is_zero("SIL_DIRECT_SCANOUT_BGRA8")) return 1;
+    if (!leaf) return 0;
+    if (strcasecmp(leaf, "sp24-cod.exe") == 0) return env_is_zero("BO6_DIRECT_SCANOUT_BGRA8");
+    if (strcasecmp(leaf, "cod25-cod.exe") == 0) return env_is_zero("BO7_DIRECT_SCANOUT_BGRA8");
+    if (strcasecmp(leaf, "BlackOpsColdWar.exe") == 0) return env_is_zero("COLDWAR_DIRECT_SCANOUT_BGRA8");
+    if (strcasecmp(leaf, "sp26-cod.exe") == 0) return env_is_zero("MW4_DIRECT_SCANOUT_BGRA8");
+    if (strcasecmp(leaf, "ModernWarfare.exe") == 0) {
+        if (is_iw8) {
+            return env_is_zero("IW8MOD_DIRECT_SCANOUT_BGRA8") || env_is_zero("MW19_DIRECT_SCANOUT_BGRA8");
+        }
+        return env_is_zero("MW19_DIRECT_SCANOUT_BGRA8");
+    }
+    return 0;
+}
+
+static BOOL is_promotable_sdr_pixel_format(MTLPixelFormat pf)
+{
+    return (pf == MTLPixelFormatRGB10A2Unorm ||
+            pf == MTLPixelFormatBGR10A2Unorm ||
+            pf == MTLPixelFormatBGRA8Unorm_sRGB);
+}
+
+static BOOL rect_covers_screen(NSRect wf, NSScreen *scr)
+{
+    if (!scr) return NO;
+    NSRect sf = scr.frame;
+    if (sf.size.width < 640.0 || sf.size.height < 400.0) return NO;
+    NSRect expanded = NSInsetRect(wf, -2.0, -2.0);
+    if (NSContainsRect(expanded, sf)) return YES;
+    if (@available(macOS 12.0, *)) {
+        NSEdgeInsets insets = scr.safeAreaInsets;
+        if (insets.top > 0.0 && sf.size.height > insets.top) {
+            NSRect safeFrame = sf;
+            safeFrame.size.height -= insets.top;
+            if (NSContainsRect(expanded, safeFrame)) return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL is_borderless_fullscreen_window(NSWindow *win)
+{
+    if (!win) return NO;
+    if (!win.isVisible || win.isMiniaturized || !win.isOnActiveSpace) return NO;
+    NSWindowStyleMask style = win.styleMask;
+    if (style & NSWindowStyleMaskTitled) return NO;
+    if (style & NSWindowStyleMaskFullScreen) return NO;
+    NSRect wf = win.frame;
+    if (wf.size.width < 640.0 || wf.size.height < 400.0) return NO;
+    NSScreen *scr = win.screen ?: [NSScreen mainScreen];
+    return rect_covers_screen(wf, scr);
+}
+
+static BOOL metal_layer_covers_frame_view(CAMetalLayer *layer, NSView *frameView)
+{
+    if (!layer || !frameView) return NO;
+    NSRect frameRect = [frameView convertRect:frameView.bounds toView:nil];
+    if ([layer.delegate isKindOfClass:[NSView class]]) {
+        NSView *metalView = (NSView *)layer.delegate;
+        NSRect viewRect = [metalView convertRect:metalView.bounds toView:nil];
+        const CGFloat slack = 1.0 / 64.0;
+        return !(NSMinX(viewRect) > NSMinX(frameRect) + slack ||
+                 NSMinY(viewRect) > NSMinY(frameRect) + slack ||
+                 NSMaxX(viewRect) < NSMaxX(frameRect) - slack ||
+                 NSMaxY(viewRect) < NSMaxY(frameRect) - slack);
+    }
+    return (fabs(layer.bounds.size.width - frameRect.size.width) <= 2.0 &&
+            fabs(layer.bounds.size.height - frameRect.size.height) <= 2.0);
+}
+
+static BOOL layer_is_large_size(CAMetalLayer *layer)
+{
+    if (!layer || ![layer isKindOfClass:[CAMetalLayer class]]) return NO;
+    CGFloat w = fmax(layer.drawableSize.width, layer.bounds.size.width);
+    CGFloat h = fmax(layer.drawableSize.height, layer.bounds.size.height);
+    return (w >= 640.0 && h >= 400.0);
+}
+
+static BOOL layer_is_nonzero_small(CAMetalLayer *layer)
+{
+    if (!layer || ![layer isKindOfClass:[CAMetalLayer class]]) return NO;
+    CGFloat w = fmax(layer.drawableSize.width, layer.bounds.size.width);
+    CGFloat h = fmax(layer.drawableSize.height, layer.bounds.size.height);
+    return ((w > 0.0 || h > 0.0) && (w < 640.0 || h < 400.0));
+}
+
+static CAMetalLayer *load_tracked_layer(void)
+{
+    os_unfair_lock_lock(&g_ds_track_lock);
+    CAMetalLayer *layer = g_ds_tracked_layer;
+    os_unfair_lock_unlock(&g_ds_track_lock);
+    return layer;
+}
+
+static void track_metal_layer(CAMetalLayer *layer, BOOL prefer_large_only)
+{
+    if (!layer || ![layer isKindOfClass:[CAMetalLayer class]]) return;
+    os_unfair_lock_lock(&g_ds_track_lock);
+    CAMetalLayer *cur = g_ds_tracked_layer;
+    if (cur != layer) {
+        BOOL cur_large = layer_is_large_size(cur);
+        BOOL new_large = layer_is_large_size(layer);
+        if (cur == nil) {
+            if (!prefer_large_only || new_large || !layer_is_nonzero_small(layer)) {
+                g_ds_tracked_layer = layer;
+            }
+        } else if (!cur_large) {
+            if (new_large || !layer_is_nonzero_small(layer)) {
+                g_ds_tracked_layer = layer;
+            }
+        } else {
+            /* Already tracking a >=640x400 fullscreen game layer: never let a
+             * small splash/overlay or unsized layer clobber it. */
+            if (new_large) {
+                g_ds_tracked_layer = layer;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_ds_track_lock);
+}
+
+static uintptr_t load_tracked_window_ptr(void)
+{
+    os_unfair_lock_lock(&g_ds_track_lock);
+    uintptr_t ptr = g_ds_tracked_window_ptr;
+    os_unfair_lock_unlock(&g_ds_track_lock);
+    return ptr;
+}
+
+static uintptr_t load_closing_window_ptr(void)
+{
+    os_unfair_lock_lock(&g_ds_track_lock);
+    uintptr_t ptr = g_ds_closing_window_ptr;
+    os_unfair_lock_unlock(&g_ds_track_lock);
+    return ptr;
+}
+
+static NSWindow *resolve_live_window_ptr(uintptr_t ptr)
+{
+    if (!ptr || !NSApp) return nil;
+    if (ptr == load_closing_window_ptr()) return nil;
+    for (NSWindow *w in [NSApp windows]) {
+        if ((uintptr_t)(__bridge void *)w == ptr) {
+            return w;
+        }
+    }
+    return nil;
+}
+
+static NSWindow *load_tracked_window(void)
+{
+    return resolve_live_window_ptr(load_tracked_window_ptr());
+}
+
+static void store_tracked_window(NSWindow *win)
+{
+    uintptr_t ptr = win ? (uintptr_t)(__bridge void *)win : 0;
+    os_unfair_lock_lock(&g_ds_track_lock);
+    if (ptr && ptr == g_ds_closing_window_ptr) {
+        os_unfair_lock_unlock(&g_ds_track_lock);
+        return;
+    }
+    g_ds_tracked_window_ptr = ptr;
+    os_unfair_lock_unlock(&g_ds_track_lock);
+}
+
+static BOOL view_belongs_to_window(NSView *view, NSWindow *win)
+{
+    if (!view || !win) return NO;
+    NSView *cv = win.contentView;
+    NSView *root = cv.superview ?: cv;
+    return (root && (view == root || [view isDescendantOf:root]));
+}
+
+static BOOL handle_window_will_close(NSWindow *closing)
+{
+    if (!closing) return NO;
+    uintptr_t ptr = (uintptr_t)(__bridge void *)closing;
+    CAMetalLayer *curLayer = load_tracked_layer();
+    BOOL clearLayer = (curLayer && [curLayer.delegate isKindOfClass:[NSView class]] &&
+                       view_belongs_to_window((NSView *)curLayer.delegate, closing));
+    os_unfair_lock_lock(&g_ds_track_lock);
+    g_ds_closing_window_ptr = ptr;
+    BOOL matched = (g_ds_tracked_window_ptr == ptr);
+    if (matched) g_ds_tracked_window_ptr = 0;
+    if (clearLayer && g_ds_tracked_layer == curLayer) g_ds_tracked_layer = nil;
+    os_unfair_lock_unlock(&g_ds_track_lock);
+    if (matched || clearLayer) {
+        atomic_store(&g_ds_initial_scheduled, 0);
+    }
+    /* Clear closing sentinel after current close/dealloc turn so heap address
+     * reuse by a future NSWindow is never suppressed. */
+    dispatch_async(dispatch_get_main_queue(), ^{
+        os_unfair_lock_lock(&g_ds_track_lock);
+        if (g_ds_closing_window_ptr == ptr) g_ds_closing_window_ptr = 0;
+        os_unfair_lock_unlock(&g_ds_track_lock);
+    });
+    return matched;
+}
+
+static NSWindow *window_for_metal_layer(CAMetalLayer *layer)
+{
+    if (layer && NSApp && [layer.delegate isKindOfClass:[NSView class]]) {
+        NSView *metalView = (NSView *)layer.delegate;
+        uintptr_t closing = load_closing_window_ptr();
+        /* Resolve strictly through [NSApp windows] without calling
+         * -[NSView window], avoiding any touch/retain of a closing WineWindow. */
+        for (NSWindow *w in [NSApp windows]) {
+            if ((uintptr_t)(__bridge void *)w == closing) continue;
+            if (view_belongs_to_window(metalView, w)) {
+                return w;
+            }
+        }
+    }
+    return load_tracked_window();
+}
+
+static void restore_presentation_on_main(const char *reason)
+{
+    if (!g_ds_presentation_applied) return;
+    if (NSApp && !(NSApp.presentationOptions & NSApplicationPresentationFullScreen)) {
+        if (NSApp.presentationOptions != NSApplicationPresentationDefault) {
+            NSApp.presentationOptions = NSApplicationPresentationDefault;
+        }
+    }
+    g_ds_presentation_applied = NO;
+    if (g_ds_log_enabled) {
+        fprintf(stderr, "[dx12-ds] restored NSApplicationPresentationDefault (%s)\n", reason);
+        fflush(stderr);
+    }
+}
+
+static void update_presentation_on_main(NSWindow *win)
+{
+    if (!NSApp) return;
+    if (NSApp.presentationOptions & NSApplicationPresentationFullScreen) return;
+    if (![NSApp isActive]) {
+        restore_presentation_on_main("inactive");
+        return;
+    }
+
+    uintptr_t closing = load_closing_window_ptr();
+    BOOL wantHide = (win && (uintptr_t)(__bridge void *)win != closing &&
+                     is_borderless_fullscreen_window(win));
+    if (!wantHide) {
+        for (NSWindow *candidate in [NSApp windows]) {
+            if ((uintptr_t)(__bridge void *)candidate == closing) continue;
+            if (is_borderless_fullscreen_window(candidate)) {
+                wantHide = YES;
+                break;
+            }
+        }
+    }
+
+    if (wantHide) {
+        NSApplicationPresentationOptions opts =
+            NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+        if (@available(macOS 15.0, *)) {
+            opts |= NSApplicationPresentationDisableCursorLocationAssistance;
+        }
+        if (NSApp.presentationOptions != opts) {
+            NSApp.presentationOptions = opts;
+            if (g_ds_log_enabled) {
+                fprintf(stderr, "[dx12-ds] set presentationOptions=0x%lx\n", (unsigned long)opts);
+                fflush(stderr);
+            }
+        }
+        g_ds_presentation_applied = YES;
+    } else {
+        restore_presentation_on_main("not-fullscreen");
+    }
+}
+
+static void snap_borderless_origin_if_needed(NSWindow *win)
+{
+    if (!win || (win.styleMask & (NSWindowStyleMaskTitled | NSWindowStyleMaskFullScreen))) return;
+    NSScreen *scr = win.screen;
+    if (!scr) return;
+    NSRect sf = scr.frame;
+    NSRect wf = win.frame;
+    NSPoint center = NSMakePoint(NSMidX(wf), NSMidY(wf));
+    if (!NSPointInRect(center, sf)) return;
+    if (fabs(wf.size.width - sf.size.width) > 2.0 ||
+        fabs(wf.size.height - sf.size.height) > 2.0) {
+        return;
+    }
+    CGFloat dx = wf.origin.x - sf.origin.x;
+    CGFloat topOffset = NSMaxY(sf) - NSMaxY(wf);
+    if (dx >= -16.0 && dx <= 32.0 && topOffset >= 0.0 && topOffset <= 48.0 &&
+        !NSEqualRects(wf, sf)) {
+        [win setFrame:sf display:NO];
+    }
+}
+
+static void enforce_direct_scanout_on_main(CAMetalLayer *layer)
+{
+    if (!layer) layer = load_tracked_layer();
+    NSWindow *win = window_for_metal_layer(layer);
+    if (win) store_tracked_window(win);
+
+    if (layer && g_ds_bgra8_enabled &&
+        !layer.wantsExtendedDynamicRangeContent &&
+        is_promotable_sdr_pixel_format(layer.pixelFormat)) {
+        MTLPixelFormat curPf = layer.pixelFormat;
+        objc_setAssociatedObject(layer, kDX12RequestedPixelFormatKey,
+                                 @(curPf),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ((void (*)(id, SEL, MTLPixelFormat))g_ds_orig_setPixelFormat)(
+            layer, @selector(setPixelFormat:), MTLPixelFormatBGRA8Unorm);
+    }
+
+    if (win) {
+        snap_borderless_origin_if_needed(win);
+        if (is_borderless_fullscreen_window(win)) {
+            NSView *contentView = win.contentView;
+            NSView *frameView = contentView.superview;
+            if (!win.isOpaque) [win setOpaque:YES];
+            if (win.hasShadow) [win setHasShadow:NO];
+
+            if (layer && frameView && metal_layer_covers_frame_view(layer, frameView)) {
+                [win setBackgroundColor:[NSColor clearColor]];
+                if (!layer.opaque) layer.opaque = YES;
+                if (layer.backgroundColor != NULL) layer.backgroundColor = NULL;
+                if (layer.masksToBounds) layer.masksToBounds = NO;
+
+                CALayer *frameLayer = frameView.layer;
+                CALayer *cur = layer.superlayer;
+                for (int depth = 0; cur && depth < 6; depth++) {
+                    if (cur.contents != nil) cur.contents = nil;
+                    if (cur.backgroundColor != NULL) cur.backgroundColor = NULL;
+                    if (cur.masksToBounds) cur.masksToBounds = NO;
+                    if (cur == frameLayer) break;
+                    cur = cur.superlayer;
+                }
+                if (frameLayer) {
+                    if (frameLayer.contents != nil) frameLayer.contents = nil;
+                    if (frameLayer.backgroundColor != NULL) frameLayer.backgroundColor = NULL;
+                    if (frameLayer.masksToBounds) frameLayer.masksToBounds = NO;
+                }
+            }
+        }
+    }
+
+    update_presentation_on_main(win);
+}
+
+static void schedule_enforce_on_main(CAMetalLayer *layer)
+{
+    if (layer) track_metal_layer(layer, NO);
+    if (atomic_exchange(&g_ds_enforce_queued, 1)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        atomic_store(&g_ds_enforce_queued, 0);
+        enforce_direct_scanout_on_main(load_tracked_layer());
+    });
+}
+
+static void apply_mfx_focus_reset_if_needed(id self, BOOL has_dt, const char *cls_label)
+{
+    uint32_t rem = atomic_load_explicit(&g_ds_mfx_reset_frames, memory_order_acquire);
+    while (rem > 0U) {
+        if (atomic_compare_exchange_weak_explicit(&g_ds_mfx_reset_frames, &rem, rem - 1U,
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(self, g_sel_mfx_set_should_reset, YES);
+            float dt_val = -1.0f;
+            if (has_dt && g_sel_mfx_delta_time && g_sel_mfx_set_delta_time) {
+                dt_val = ((float (*)(id, SEL))objc_msgSend)(self, g_sel_mfx_delta_time);
+                if (!(dt_val > 0.0f && dt_val <= 0.1f)) {
+                    ((void (*)(id, SEL, float))objc_msgSend)(self, g_sel_mfx_set_delta_time, 1.0f / 60.0f);
+                }
+            }
+            if (g_ds_log_enabled) {
+                fprintf(stderr, "[dx12-ds] MetalFX focus-return reset history (%s, rem=%u, dt=%.4f)\n",
+                        cls_label, (unsigned)(rem - 1U), (double)dt_val);
+                fflush(stderr);
+            }
+            break;
+        }
+    }
+}
+
+static void dx12_ds_m4fx_encode(id self, SEL _cmd, id cmdBuf)
+{
+    apply_mfx_focus_reset_if_needed(self, g_ds_m4fx_has_dt, "M4FX");
+    ((void (*)(id, SEL, id))g_ds_orig_m4fx_encode)(self, _cmd, cmdBuf);
+}
+
+static void dx12_ds_mfx_encode(id self, SEL _cmd, id cmdBuf)
+{
+    apply_mfx_focus_reset_if_needed(self, g_ds_mfx_has_dt, "MFX");
+    ((void (*)(id, SEL, id))g_ds_orig_mfx_encode)(self, _cmd, cmdBuf);
+}
+
+static void try_swizzle_one_metalfx_class(const char *cls_name, IMP replacement,
+                                          IMP *orig_out, BOOL *has_dt_out)
+{
+    if (*orig_out != NULL) return;
+    Class cls = objc_getClass(cls_name);
+    if (!cls) return;
+
+    SEL sel_enc = sel_registerName("encodeToCommandBuffer:");
+    SEL sel_reset = sel_registerName("setShouldResetHistory:");
+    if (![cls instancesRespondToSelector:sel_reset]) return;
+
+    Method m_enc = class_getInstanceMethod(cls, sel_enc);
+    Method m_reset = class_getInstanceMethod(cls, sel_reset);
+    if (!m_enc || !m_reset) return;
+    if (method_getNumberOfArguments(m_enc) != 3 || method_getNumberOfArguments(m_reset) != 3) return;
+    const char *enc_types = method_getTypeEncoding(m_enc);
+    const char *rst_types = method_getTypeEncoding(m_reset);
+    if (!enc_types || enc_types[0] != 'v' || !rst_types || rst_types[0] != 'v') return;
+
+    g_sel_mfx_set_should_reset = sel_reset;
+
+    SEL sel_dt = sel_registerName("deltaTime");
+    SEL sel_set_dt = sel_registerName("setDeltaTime:");
+    Method m_dt = class_getInstanceMethod(cls, sel_dt);
+    Method m_set_dt = class_getInstanceMethod(cls, sel_set_dt);
+    if (m_dt && m_set_dt &&
+        method_getNumberOfArguments(m_dt) == 2 &&
+        method_getNumberOfArguments(m_set_dt) == 3) {
+        const char *dt_t = method_getTypeEncoding(m_dt);
+        const char *sdt_t = method_getTypeEncoding(m_set_dt);
+        if (dt_t && dt_t[0] == 'f' && sdt_t && sdt_t[0] == 'v') {
+            g_sel_mfx_delta_time = sel_dt;
+            g_sel_mfx_set_delta_time = sel_set_dt;
+            *has_dt_out = YES;
+        }
+    }
+
+    IMP orig = method_getImplementation(m_enc);
+    if (!orig || orig == replacement) return;
+    *orig_out = orig;
+    atomic_thread_fence(memory_order_release);
+    if (!class_addMethod(cls, sel_enc, replacement, enc_types)) {
+        *orig_out = method_setImplementation(m_enc, replacement);
+    }
+    if (g_ds_log_enabled) {
+        fprintf(stderr, "[dx12-ds] armed MetalFX focus-return history reset on %s\n", cls_name);
+        fflush(stderr);
+    }
+}
+
+static void try_swizzle_metalfx_interpolators(void)
+{
+    if (!g_ds_fg_recovery_enabled) return;
+    if (atomic_load_explicit(&g_ds_mfx_swizzle_done, memory_order_acquire)) return;
+    os_unfair_lock_lock(&g_ds_mfx_lock);
+    if (!atomic_load_explicit(&g_ds_mfx_swizzle_done, memory_order_relaxed)) {
+        try_swizzle_one_metalfx_class("_M4FXFrameInterpolatorEffect",
+                                      (IMP)dx12_ds_m4fx_encode,
+                                      &g_ds_orig_m4fx_encode,
+                                      &g_ds_m4fx_has_dt);
+        try_swizzle_one_metalfx_class("_MFXFrameInterpolatorEffect",
+                                      (IMP)dx12_ds_mfx_encode,
+                                      &g_ds_orig_mfx_encode,
+                                      &g_ds_mfx_has_dt);
+        if (g_ds_orig_m4fx_encode != NULL || g_ds_orig_mfx_encode != NULL) {
+            atomic_store_explicit(&g_ds_mfx_swizzle_done, 1, memory_order_release);
+        } else if (atomic_load_explicit(&g_ds_mfx_image_seen, memory_order_acquire)) {
+            if (atomic_fetch_add_explicit(&g_ds_mfx_attempts, 1, memory_order_relaxed) >= 4) {
+                /* Fail closed silently on macOS builds without these private classes. */
+                atomic_store_explicit(&g_ds_mfx_swizzle_done, 1, memory_order_release);
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_ds_mfx_lock);
+}
+
+static void on_dyld_image_added_ds(const struct mach_header *mh, intptr_t slide)
+{
+    (void)slide;
+    if (!mh || !g_ds_fg_recovery_enabled) return;
+    if (atomic_load_explicit(&g_ds_mfx_swizzle_done, memory_order_acquire)) return;
+    Dl_info dli;
+    if (!dladdr(mh, &dli) || !dli.dli_fname) return;
+    if (!strcasestr(dli.dli_fname, "MetalFX")) return;
+    atomic_store_explicit(&g_ds_mfx_image_seen, 1, memory_order_release);
+    /* On macOS dyld4, add_image runs before libobjc maps newly dlopen'd classes;
+     * try now (covers pre-loaded MetalFX) and defer one pass to main queue after
+     * dlopen finishes class realization. */
+    try_swizzle_metalfx_interpolators();
+    if (!atomic_load_explicit(&g_ds_mfx_swizzle_done, memory_order_acquire)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            try_swizzle_metalfx_interpolators();
+        });
+    }
+}
+
+static void dx12_ds_setPixelFormat(id self, SEL _cmd, MTLPixelFormat pf)
+{
+    if (![self isKindOfClass:[CAMetalLayer class]]) {
+        ((void (*)(id, SEL, MTLPixelFormat))g_ds_orig_setPixelFormat)(self, _cmd, pf);
+        return;
+    }
+    CAMetalLayer *layer = (CAMetalLayer *)self;
+    track_metal_layer(layer, NO);
+    objc_setAssociatedObject(layer, kDX12RequestedPixelFormatKey, @(pf),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    MTLPixelFormat effective = pf;
+    if (g_ds_bgra8_enabled &&
+        !layer.wantsExtendedDynamicRangeContent &&
+        is_promotable_sdr_pixel_format(pf)) {
+        effective = MTLPixelFormatBGRA8Unorm;
+    }
+    if (g_ds_log_enabled && effective != pf) {
+        fprintf(stderr, "[dx12-ds] promoted SDR CAMetalLayer pixelFormat %lu -> %lu (BGRA8Unorm)\n",
+                (unsigned long)pf, (unsigned long)effective);
+        fflush(stderr);
+    }
+    ((void (*)(id, SEL, MTLPixelFormat))g_ds_orig_setPixelFormat)(self, _cmd, effective);
+}
+
+static void dx12_ds_setWantsEDR(id self, SEL _cmd, BOOL edr)
+{
+    if (![self isKindOfClass:[CAMetalLayer class]]) {
+        ((void (*)(id, SEL, BOOL))g_ds_orig_setWantsEDR)(self, _cmd, edr);
+        return;
+    }
+    CAMetalLayer *layer = (CAMetalLayer *)self;
+    track_metal_layer(layer, NO);
+    ((void (*)(id, SEL, BOOL))g_ds_orig_setWantsEDR)(self, _cmd, edr);
+
+    if (!g_ds_bgra8_enabled) return;
+    NSNumber *reqObj = objc_getAssociatedObject(layer, kDX12RequestedPixelFormatKey);
+    if (!reqObj) return;
+    MTLPixelFormat req = (MTLPixelFormat)reqObj.unsignedIntegerValue;
+    if (edr && is_promotable_sdr_pixel_format(req) &&
+        layer.pixelFormat == MTLPixelFormatBGRA8Unorm) {
+        if (g_ds_log_enabled) {
+            fprintf(stderr, "[dx12-ds] HDR enabled: restoring CAMetalLayer pixelFormat -> %lu\n",
+                    (unsigned long)req);
+            fflush(stderr);
+        }
+        ((void (*)(id, SEL, MTLPixelFormat))g_ds_orig_setPixelFormat)(
+            layer, @selector(setPixelFormat:), req);
+    } else if (!edr && is_promotable_sdr_pixel_format(req) &&
+               layer.pixelFormat != MTLPixelFormatBGRA8Unorm) {
+        if (g_ds_log_enabled) {
+            fprintf(stderr, "[dx12-ds] SDR active: promoting CAMetalLayer pixelFormat -> %lu (BGRA8Unorm)\n",
+                    (unsigned long)MTLPixelFormatBGRA8Unorm);
+            fflush(stderr);
+        }
+        ((void (*)(id, SEL, MTLPixelFormat))g_ds_orig_setPixelFormat)(
+            layer, @selector(setPixelFormat:), MTLPixelFormatBGRA8Unorm);
+    }
+}
+
+static void dx12_ds_setDrawableSize(id self, SEL _cmd, CGSize size)
+{
+    ((void (*)(id, SEL, CGSize))g_ds_orig_setDrawableSize)(self, _cmd, size);
+    if (![self isKindOfClass:[CAMetalLayer class]]) return;
+    if (size.width <= 0.0 || size.height <= 0.0) return;
+    CAMetalLayer *layer = (CAMetalLayer *)self;
+    track_metal_layer(layer, YES);
+    schedule_enforce_on_main(nil);
+}
+
+static id dx12_ds_nextDrawable(id self, SEL _cmd)
+{
+    if (![self isKindOfClass:[CAMetalLayer class]]) {
+        return ((id (*)(id, SEL))g_ds_orig_nextDrawable)(self, _cmd);
+    }
+    CAMetalLayer *layer = (CAMetalLayer *)self;
+    if (__builtin_expect(atomic_load_explicit(&g_ds_mfx_image_seen, memory_order_acquire) &&
+                         !atomic_load_explicit(&g_ds_mfx_swizzle_done, memory_order_acquire), 0)) {
+        try_swizzle_metalfx_interpolators();
+    }
+    if (!atomic_exchange(&g_ds_initial_scheduled, 1)) {
+        track_metal_layer(layer, YES);
+        if (g_ds_fg_recovery_enabled &&
+            !atomic_load_explicit(&g_ds_mfx_swizzle_done, memory_order_acquire)) {
+            try_swizzle_metalfx_interpolators();
+        }
+        const int64_t delays_ms[3] = { 250, 1500, 5000 };
+        for (int i = 0; i < 3; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delays_ms[i] * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                enforce_direct_scanout_on_main(load_tracked_layer());
+            });
+        }
+    }
+    return ((id (*)(id, SEL))g_ds_orig_nextDrawable)(self, _cmd);
+}
+
+static void swizzle_instance_method(Class cls, SEL sel, IMP replacement, IMP *origOut)
+{
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    IMP orig = method_getImplementation(m);
+    if (!orig || orig == replacement) return;
+    *origOut = orig;
+    atomic_thread_fence(memory_order_release);
+    /* Inheritance-safe override: if `cls` inherits `sel` from a superclass
+     * (e.g. CAMetalLayer inherits setWantsExtendedDynamicRangeContent: from
+     * CALayer on macOS 27), class_addMethod adds an override strictly on `cls`
+     * without mutating the superclass IMP for unrelated subclasses such as
+     * SwiftUI.ImageLayer. */
+    if (!class_addMethod(cls, sel, replacement, method_getTypeEncoding(m))) {
+        *origOut = method_setImplementation(m, replacement);
+    }
+}
+
+__attribute__((constructor))
+static void dx12_direct_scanout_init(void)
+{
+    if (env_is_zero("SIL_DIRECT_SCANOUT")) return;
+
+    const char *matched_leaf = find_matched_leaf();
+    if (!matched_leaf) return;
+
+    int is_iw8 = (strcasecmp(matched_leaf, "ModernWarfare.exe") == 0) ? is_iw8mod_app() : 0;
+    if (is_title_opted_out(matched_leaf, is_iw8)) return;
+
+    /* Double-install guard: if libmw4-runtime-arm64.dylib already armed
+     * Direct Scanout in this process, yield cleanly to avoid double-swizzling. */
+    int *mw4_armed = (int *)dlsym(RTLD_DEFAULT, "g_mw4_rt_direct_scanout_armed");
+    if (mw4_armed && *mw4_armed) return;
+
+    g_ds_bgra8_enabled = !is_bgra8_opted_out(matched_leaf, is_iw8);
+    g_ds_fg_recovery_enabled = !env_is_zero("SIL_DX12_FG_FOCUS_RECOVERY");
+    g_ds_log_enabled = env_is_truthy("SIL_DIRECT_SCANOUT_LOG") || env_is_truthy("MW4_DIRECT_SCANOUT_LOG");
+
+    Class metalCls = [CAMetalLayer class];
+    swizzle_instance_method(metalCls, @selector(setPixelFormat:),
+                            (IMP)dx12_ds_setPixelFormat, &g_ds_orig_setPixelFormat);
+    swizzle_instance_method(metalCls, @selector(setWantsExtendedDynamicRangeContent:),
+                            (IMP)dx12_ds_setWantsEDR, &g_ds_orig_setWantsEDR);
+    swizzle_instance_method(metalCls, @selector(setDrawableSize:),
+                            (IMP)dx12_ds_setDrawableSize, &g_ds_orig_setDrawableSize);
+    swizzle_instance_method(metalCls, @selector(nextDrawable),
+                            (IMP)dx12_ds_nextDrawable, &g_ds_orig_nextDrawable);
+
+    if (g_ds_fg_recovery_enabled) {
+        _dyld_register_func_for_add_image(on_dyld_image_added_ds);
+    }
+
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    NSOperationQueue *mainQ = [NSOperationQueue mainQueue];
+
+    [nc addObserverForName:NSApplicationDidBecomeActiveNotification
+                    object:nil queue:mainQ
+                usingBlock:^(__unused NSNotification *note) {
+        uint64_t gen = atomic_fetch_add_explicit(&sil_ds_focus_return_gen, 1ULL,
+                                                 memory_order_acq_rel) + 1ULL;
+        if (g_ds_fg_recovery_enabled) {
+            if (!atomic_load_explicit(&g_ds_mfx_swizzle_done, memory_order_acquire)) {
+                try_swizzle_metalfx_interpolators();
+            }
+            atomic_store_explicit(&g_ds_mfx_reset_frames, 2U, memory_order_release);
+        }
+        if (g_ds_log_enabled) {
+            fprintf(stderr, "[dx12-ds] did-become-active gen=%llu\n",
+                    (unsigned long long)gen);
+            fflush(stderr);
+        }
+        enforce_direct_scanout_on_main(load_tracked_layer());
+        /* Re-enforce 250 ms later after winemac.so's async sendDisplaysChanged:1
+         * settles (protects dual-monitor refocus and Cold War Cmd+Tab). */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250LL * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            enforce_direct_scanout_on_main(load_tracked_layer());
+        });
+    }];
+    [nc addObserverForName:NSApplicationWillResignActiveNotification
+                    object:nil queue:mainQ
+                usingBlock:^(__unused NSNotification *note) {
+        restore_presentation_on_main("will-resign-active");
+    }];
+    [nc addObserverForName:NSApplicationDidResignActiveNotification
+                    object:nil queue:mainQ
+                usingBlock:^(__unused NSNotification *note) {
+        restore_presentation_on_main("did-resign-active");
+    }];
+    [nc addObserverForName:NSApplicationWillTerminateNotification
+                    object:nil queue:mainQ
+                usingBlock:^(__unused NSNotification *note) {
+        restore_presentation_on_main("will-terminate");
+    }];
+    [nc addObserverForName:NSWindowWillCloseNotification
+                    object:nil queue:nil
+                usingBlock:^(NSNotification *note) {
+        if (![NSThread isMainThread]) return;
+        NSWindow *closing = [note.object isKindOfClass:[NSWindow class]] ? (NSWindow *)note.object : nil;
+        if (closing && handle_window_will_close(closing)) {
+            restore_presentation_on_main("window-will-close");
+        } else {
+            update_presentation_on_main(load_tracked_window());
+        }
+    }];
+    [nc addObserverForName:NSWindowWillMiniaturizeNotification
+                    object:nil queue:mainQ
+                usingBlock:^(NSNotification *note) {
+        NSWindow *mini = [note.object isKindOfClass:[NSWindow class]] ? (NSWindow *)note.object : nil;
+        if (mini && (uintptr_t)(__bridge void *)mini == load_tracked_window_ptr()) {
+            restore_presentation_on_main("window-will-miniaturize");
+        }
+    }];
+    [nc addObserverForName:NSWindowDidDeminiaturizeNotification
+                    object:nil queue:mainQ
+                usingBlock:^(__unused NSNotification *note) {
+        enforce_direct_scanout_on_main(load_tracked_layer());
+    }];
+    [nc addObserverForName:NSWindowDidResizeNotification
+                    object:nil queue:mainQ
+                usingBlock:^(NSNotification *note) {
+        if (note.object && (uintptr_t)(__bridge void *)note.object == load_tracked_window_ptr()) {
+            schedule_enforce_on_main(nil);
+        }
+    }];
+    [nc addObserverForName:NSWindowDidChangeScreenNotification
+                    object:nil queue:mainQ
+                usingBlock:^(NSNotification *note) {
+        if (note.object && (uintptr_t)(__bridge void *)note.object == load_tracked_window_ptr()) {
+            schedule_enforce_on_main(nil);
+        }
+    }];
+    [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                    object:nil queue:mainQ
+                usingBlock:^(__unused NSNotification *note) {
+        schedule_enforce_on_main(nil);
+    }];
+
+    sil_dx12_direct_scanout_active = 1;
+    fprintf(stderr, "[dx12-ds] armed Direct Scanout guard for %s (SDR 10bit->BGRA8=%d, backing clear, HideDock|HideMenuBar)\n",
+            matched_leaf, g_ds_bgra8_enabled);
+    fflush(stderr);
+}

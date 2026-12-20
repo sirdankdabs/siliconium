@@ -1,7 +1,7 @@
 #!/bin/bash
 # Test the actual Play and cleanup branches in a sandbox. No game or Wine required.
 set -euo pipefail
-kit=${1:-"$(cd "$(dirname "$0")/../kit" && pwd)"}
+kit=${1:-"${KIT:-$(cd "$(dirname "$0")/../kit" && pwd)}"}
 home=$(mktemp -d)
 trap 'rm -rf "$home"' EXIT
 # Exercise the same preset writer as both launch paths, with synthetic profiles.
@@ -12,13 +12,13 @@ for engine in native crossarch; do
   players="$pfx/drive_c/users/test/AppData/Local/Activision/Call of Duty/players"
   cfg="$players/s.1.0.cod25.txt0"
   audio="$players/123/g.cod25.1.0.l.txt0"
-  stamp="$pfx/.sil-bo7-native-preset-v4"
+  stamp="$pfx/.sil-bo7-native-preset-v5"
   mkdir -p "$players/123"
   if [ "$engine" = native ]; then
     scale=0.380000 terrain=Low fg=false legacy=""
     preset(){ bo7_tune_profiles "$pfx" "$@" native; }
   else
-    scale=0.480000 terrain="Very Low" fg=true legacy=" engine=crossarch"
+    scale=0.400000 terrain="Very Low" fg=true legacy=" engine=crossarch"
     preset(){ bo7_tune_profiles "$pfx" "$@" crossarch 1 1 auto; }
   fi
   # A missing config must not mark the preset as applied.
@@ -55,7 +55,7 @@ CFG
   cmp "$pfx/custom" "$cfg"
   cmp "$pfx/saved" "$stamp"
   preset 2560 1440 64 40 12 3 4
-  grep -Fxq 'VideoMemoryScaleMP@0 = 0.750000' "$cfg"
+  grep -Fxq 'VideoMemoryScaleMP@0 = 0.800000' "$cfg"
   grep -Fxq 'RendererWorkerCount@0 = 8 // workers' "$cfg"
   grep -Fxq 'TerrainQuality@0 = High' "$cfg"
   grep -Fxq 'DLSSPerfModeMP@0 = Maximum Quality' "$cfg"

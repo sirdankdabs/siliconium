@@ -281,8 +281,17 @@ bo6_sync_module() (   # <source> <destination>
 # Safe to call standalone in unit tests (reads sysctl/sw_vers directly so mocks take effect).
 bo6_graphics() {
   local os_major cpu_brand gen fast_ir=0 bc_def=1 nan_def=0 drawables=3 cache_tag os_build=""
+  local rgb32="" m4_opt_dylib="" eff_stage_bc=0 eff_sbm_tag="" raw_rm=""
+  local mem_bytes="" gfx_mem_gb="" raw_vram_mb="" vram_is_auto=0
   local eng="${bo6_ca_engine:-${engine:-${home:-}/cache/bo6-crossarch-engine}}"
   local gdir="${bo6_gptk4_dir:-${gptk:-${home:-}/cache/gptk4}}"
+  if [ -n "${bo6_auto_vram_mb:-}" ] && [ "${SIL_VRAM_BUDGET_MB:-}" = "$bo6_auto_vram_mb" ]; then
+    unset SIL_VRAM_BUDGET_MB
+  fi
+  bo6_eff_m4opt=0
+  bo6_eff_rm=""
+  bo6_eff_vram_cap=""
+  bo6_auto_vram_mb=""
 
   os_major=$(bo6_macos_major)
   if [ "$os_major" -lt 27 ]; then
@@ -345,6 +354,85 @@ bo6_graphics() {
     0|1) export D3DM_POSITION_INVARIANCE="$BO6_D3DM_POSITION_INVARIANCE" ;;
     *)   export D3DM_POSITION_INVARIANCE=0 ;;
   esac
+  # Default D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0 (eliminates Metal RGB32 typed-buffer
+  # swizzle overhead on Metal 4; opt back in via BO6_D3DM_RGB32_TYPED_BUFFERS=1).
+  rgb32="${BO6_D3DM_RGB32_TYPED_BUFFERS:-${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-0}}"
+  case "$rgb32" in
+    0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$rgb32" ;;
+    *)   export D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0 ;;
+  esac
+
+  # Shared Metal 4 optimizer interposer (libdx12-metal4-opt-arm64.dylib):
+  #   - Per-stage D3DM_BOUNDS_CHECK (SIL_BC_STAGE_MASK=0x100 = Compute-only bc=1,
+  #     Graphics bc=0; opt-out BO6_STAGE_BC=0 / SIL_STAGE_BC=0 / BO6_METAL4_OPT=0).
+  #   - MetalFX reactiveMaskMode=0 (opt-out BO6_MTLFX_REACTIVE_MODE=2|off).
+  m4_opt_dylib="${kit:+${kit}/payload/dx12/libdx12-metal4-opt-arm64.dylib}"
+  if [ "${BO6_METAL4_OPT:-1}" != "0" ] && [ "${SIL_METAL4_OPT:-1}" != "0" ] &&
+     [ -n "$m4_opt_dylib" ] && [ -f "$m4_opt_dylib" ]; then
+    bo6_eff_m4opt=1
+    if [ "$D3DM_BOUNDS_CHECK" = "1" ] && [ "${BO6_STAGE_BC:-${SIL_STAGE_BC:-1}}" != "0" ]; then
+      eff_stage_bc=1
+      export SIL_BC_STAGE_MASK="${BO6_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
+      eff_sbm_tag=$(printf '%s' "${SIL_BC_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z,+| ' 'a-z____' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9_' | /usr/bin/cut -c1-16)
+      [ -n "$eff_sbm_tag" ] || eff_sbm_tag="100"
+    else
+      unset SIL_BC_STAGE_MASK
+    fi
+    if [ "$D3DM_ENABLE_METALFX" = "1" ]; then
+      raw_rm="${BO6_MTLFX_REACTIVE_MODE:-${SIL_MTLFX_REACTIVE_MODE:-0}}"
+      case "$raw_rm" in
+        0|1)
+          bo6_eff_rm="$raw_rm"
+          export SIL_MTLFX_REACTIVE_MODE="$bo6_eff_rm"
+          ;;
+        auto|AUTO)
+          bo6_eff_rm="0"
+          export SIL_MTLFX_REACTIVE_MODE="0"
+          ;;
+        *)
+          unset SIL_MTLFX_REACTIVE_MODE
+          ;;
+      esac
+    else
+      unset SIL_MTLFX_REACTIVE_MODE
+    fi
+    mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo "")
+    case "$mem_bytes" in
+      ''|*[!0-9]*) gfx_mem_gb="${mem_gb:-16}" ;;
+      *)           gfx_mem_gb=$(( (mem_bytes + 536870912) / 1073741824 )) ;;
+    esac
+    case "$gfx_mem_gb" in ''|*[!0-9]*) gfx_mem_gb=16 ;; esac
+    if [ -n "${BO6_VRAM_BUDGET_MB:-}" ]; then
+      raw_vram_mb="$BO6_VRAM_BUDGET_MB"
+    elif [ -n "${SIL_VRAM_BUDGET_MB:-}" ]; then
+      raw_vram_mb="$SIL_VRAM_BUDGET_MB"
+    else
+      vram_is_auto=1
+      if [ "$gfx_mem_gb" -le 12 ]; then
+        raw_vram_mb="3584"
+      elif [ "$gfx_mem_gb" -le 16 ]; then
+        raw_vram_mb="6144"
+      elif [ "$gfx_mem_gb" -le 20 ]; then
+        raw_vram_mb="8192"
+      fi
+    fi
+    case "$raw_vram_mb" in
+      ''|0|off|OFF|*[!0-9]*)
+        unset SIL_VRAM_BUDGET_MB
+        ;;
+      *)
+        if [ "$raw_vram_mb" -ge 2048 ] && [ "$raw_vram_mb" -le 131072 ]; then
+          bo6_eff_vram_cap="$raw_vram_mb"
+          export SIL_VRAM_BUDGET_MB="$bo6_eff_vram_cap"
+          [ "$vram_is_auto" = "1" ] && bo6_auto_vram_mb="$bo6_eff_vram_cap"
+        else
+          unset SIL_VRAM_BUDGET_MB
+        fi
+        ;;
+    esac
+  else
+    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB
+  fi
 
   if [ -n "${BO6_D3DM_EXE_OVERRIDE:-}" ]; then
     export D3DM_EXE_OVERRIDE="$BO6_D3DM_EXE_OVERRIDE"
@@ -388,6 +476,9 @@ bo6_graphics() {
   export MVK_CONFIG_LOG_LEVEL="${MVK_CONFIG_LOG_LEVEL:-0}"
 
   cache_tag="mtl${D3DM_MTL4}.bc${D3DM_BOUNDS_CHECK}"
+  if [ "$eff_stage_bc" = "1" ]; then
+    cache_tag="${cache_tag}.sbm${eff_sbm_tag}"
+  fi
   if [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != "0" ] || [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != "0" ]; then
     cache_tag="${cache_tag}.nan1"
   fi
@@ -402,6 +493,9 @@ bo6_graphics() {
   fi
   if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
     cache_tag="${cache_tag}.opt1"
+  fi
+  if [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
+    cache_tag="${cache_tag}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
   fi
   os_build=$(bo6_os_build)
   if [ -n "$os_build" ]; then
@@ -533,7 +627,7 @@ bo6_start_wineserver() {
 }
 
 bo6_stop_wineserver() {
-  local ws=${1:-"${WINESERVER:-}"} wait_pid="" i=0
+  local ws=${1:-"${WINESERVER:-}"} wait_pid="" i=0 pfx="${WINEPREFIX:-${bo6_ca_prefix:-}}" pfx_real="" pid="" cwd=""
   if declare -F sil_ca_stop_wineserver >/dev/null 2>&1; then
     sil_ca_stop_wineserver "$ws" 25
     return 0
@@ -551,6 +645,16 @@ bo6_stop_wineserver() {
     kill -TERM "$wait_pid" 2>/dev/null || true
   fi
   wait "$wait_pid" 2>/dev/null || true
+  if [ -n "$pfx" ] && [ -d "$pfx" ] && [ ! -L "$pfx" ]; then
+    pfx_real=$(cd -P -- "$pfx" 2>/dev/null && pwd -P) || pfx_real="$pfx"
+    pfx_real=${pfx_real%/}
+    if [ -n "$pfx_real" ] && [ "$pfx_real" != "/" ]; then
+      for pid in $(/usr/bin/pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe' 2>/dev/null || true); do
+        cwd=$(/usr/sbin/lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+        case "$cwd/" in "$pfx_real/"*) kill -KILL "$pid" 2>/dev/null || true ;; esac
+      done
+    fi
+  fi
 }
 
 # Keep Documents prefix-local so macOS TCC never blocks configs or saves,

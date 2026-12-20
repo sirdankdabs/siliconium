@@ -178,6 +178,7 @@ static int          g_ntdll_rc_patched = 0;
 static int          g_w32_show_patched = 0;
 static int          g_ca_mic_patched = 0;
 static int          g_mic_capture_enabled = 0;
+static int          g_mic_forced_off = 0;
 
 typedef unsigned int (*wine_unix_call_fn)(void *args);
 static wine_unix_call_fn g_orig_ca_get_endpoint_ids = NULL;
@@ -535,7 +536,11 @@ static void try_guard_coreaudio_capture(const struct mach_header_64 *mh, intptr_
     uint64_t repl = (uint64_t)(uintptr_t)&my_coreaudio_get_endpoint_ids;
     if (patch_bytes(slot_va, (const uint8_t *)&repl, sizeof(repl), 0)) {
         g_ca_mic_patched = 1;
-        fprintf(stderr, "[cw-ca] disabled unused CoreAudio mic capture (set COLDWAR_MIC_CAPTURE=1 to enable)\n");
+        if (g_mic_forced_off) {
+            fprintf(stderr, "[cw-ca] disabled CoreAudio mic capture (SIL_MIC_CAPTURE=0)\n");
+        } else {
+            fprintf(stderr, "[cw-ca] disabled unused CoreAudio mic capture (set COLDWAR_MIC_CAPTURE=1 to enable)\n");
+        }
         fflush(stderr);
     }
 }
@@ -2654,8 +2659,14 @@ static void coldwar_ca_init(void)
     if ((pt && pt[0] == '0') || (dopt && dopt[0] == '0')) g_dismiss_optimal_enabled = 0;
     const char *af = getenv("COLDWAR_AUTO_FOCUS");
     if (af && af[0] == '0') g_auto_focus_enabled = 0;
+    const char *sil_mc = getenv("SIL_MIC_CAPTURE");
     const char *mc = getenv("COLDWAR_MIC_CAPTURE");
-    if (mc && mc[0] == '1') g_mic_capture_enabled = 1;
+    if (sil_mc && sil_mc[0] == '0' && sil_mc[1] == '\0') {
+        g_mic_capture_enabled = 0;
+        g_mic_forced_off = 1;
+    } else if (mc && mc[0] == '1') {
+        g_mic_capture_enabled = 1;
+    }
     const char *dbg = getenv("COLDWAR_CA_DEBUG");
     if (dbg && dbg[0] && dbg[0] != '0') g_debug_enabled = 1;
     if (!g_dismiss_optimal_enabled && !g_auto_focus_enabled && !g_debug_enabled) g_w32_show_patched = 1;

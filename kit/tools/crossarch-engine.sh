@@ -391,7 +391,24 @@ sil_ca_start_wineserver() {   # <ws_bin> <persist_arg> <shim_path> <opt_out_val>
   fi
 }
 
-# Bounded wineserver shutdown: -k, wait up to max_ticks*0.1s on -w, escalate to -k9.
+# Reap orphaned winedevice(-ec).exe / plugplay.exe strictly scoped to one Wine prefix.
+# Canonicalizes prefix via pwd -P and matches "$pfx_real/"* so sibling prefixes are untouched.
+sil_ca_reap_orphan_winedevices() {   # [prefix]
+  local pfx="${1:-${WINEPREFIX:-}}" pfx_real="" pid="" cwd=""
+  [ -n "$pfx" ] && [ -d "$pfx" ] && [ ! -L "$pfx" ] || return 0
+  pfx_real=$(cd -P -- "$pfx" 2>/dev/null && pwd -P) || pfx_real="$pfx"
+  pfx_real=${pfx_real%/}
+  [ -n "$pfx_real" ] && [ "$pfx_real" != "/" ] || return 0
+  for pid in $(/usr/bin/pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe' 2>/dev/null || true); do
+    cwd=$(/usr/sbin/lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+    case "$cwd/" in
+      "$pfx_real/"*) kill -KILL "$pid" 2>/dev/null || true ;;
+    esac
+  done
+}
+
+# Bounded wineserver shutdown: -k, wait up to max_ticks*0.1s on -w, escalate to -k9,
+# then reap any orphaned winedevice(-ec).exe / plugplay.exe belonging to this prefix.
 sil_ca_stop_wineserver() {   # <ws_bin> [max_ticks]
   local ws=${1:-"${WINESERVER:-}"} max_ticks=${2:-25} wait_pid="" i=0
   [ -n "$ws" ] && { [ -x "$ws" ] || declare -F "$ws" >/dev/null 2>&1; } || return 0
@@ -407,4 +424,5 @@ sil_ca_stop_wineserver() {   # <ws_bin> [max_ticks]
     kill -TERM "$wait_pid" 2>/dev/null || true
   fi
   wait "$wait_pid" 2>/dev/null || true
+  sil_ca_reap_orphan_winedevices "${WINEPREFIX:-}"
 }

@@ -228,27 +228,40 @@ eng="$tmp/engine"
 mkdir -p "$eng/lib/wine/aarch64-windows"
 touch "$eng/lib/wine/aarch64-windows/"{ntdll,libcrossarchitecture}.dll
 mkdir -p "$eng/lib/wine/aarch64-unix" "$eng/lib/external/CrossArchitecture.framework"
-touch "$tmp/mw" "$tmp/wz" "$eng/lib/wine/aarch64-unix/libcrossarchitecture.so" "$eng/lib/external/CrossArchitecture.framework/CrossArchitecture"
+touch "$tmp/mw" "$tmp/wz" "$tmp/wz138" "$eng/lib/wine/aarch64-unix/libcrossarchitecture.so" "$eng/lib/external/CrossArchitecture.framework/CrossArchitecture"
 sil_digest_file() {
   case "${1##*/}" in
     ntdll.dll) echo "${wine_override:-4b8ce816a6bd1d9845366104b3f49fbc7749d019a1976876cbdc24dbec1fe8ac}" ;;
     libcrossarchitecture.dll) echo ac9f3084ebac6506b8712608d78b3bb4afe198edd393106d74df9a09ba3d8144 ;;
     mw) echo f2db05ac8b69e6a4042c896a8cabe03b3074e2df72cf610de606b76f6bdd192a ;;
     wz) echo 742af29b060f94c3ff22b8c638455f927721836aee4c6b80f3525c2e633db997 ;;
+    wz138) echo da42a3b63632a3cfb1a111044e800c1c436a581bdac1cc2ca2e2885d4711a3e8 ;;
     libcrossarchitecture.so) echo 66bbc0c74a120be7dd4b15f42e73508127dfedfd0dd72deb0d104e817f9d1a33 ;;
     CrossArchitecture) echo "${override:-124d02333d0f2dc4c282f6791e7dd0561fd3bd3101ebbdd2863866ba86efe0c9}" ;;
   esac
 }
 test "$(sil_iw8_crossarch_abi mw167 "$tmp/mw" "$eng")" = mw167
 test "$(sil_iw8_crossarch_abi wz144 "$tmp/wz" "$eng")" = wz144
+test "$(sil_iw8_crossarch_abi wz138 "$tmp/wz138" "$eng")" = wz138
+test -z "$(sil_iw8_crossarch_abi wz138 "$tmp/wz" "$eng")"
+test -z "$(sil_iw8_crossarch_abi wz144 "$tmp/wz138" "$eng")"
 test -z "$(sil_iw8_crossarch_abi wz144 "$tmp/mw" "$eng")"
 test -z "$(sil_iw8_crossarch_abi wz164 "$tmp/wz" "$eng")"
 test -z "$(override=changed sil_iw8_crossarch_abi mw167 "$tmp/mw" "$eng")"
+test -z "$(override=changed sil_iw8_crossarch_abi wz138 "$tmp/wz138" "$eng")"
 test -z "$(wine_override=changed sil_iw8_crossarch_abi wz144 "$tmp/wz" "$eng")"
+test -z "$(wine_override=changed sil_iw8_crossarch_abi wz138 "$tmp/wz138" "$eng")"
+# Verify wz138 enables only Tier B universal boundary & IW8-Mod mic behavior, never mw167 single-step or wz144 guards.
+grep -Fq '!strcmp(abi, "wz138")' "$kit/tools/mw19-crossarch-nop.c"
+grep -Fq 'strcasecmp(abi, "wz138") == 0' "$kit/tools/mw19-crossarch-nop.c"
+grep -Fq 'g_ss_enabled = abi && !strcmp(abi, "mw167")' "$kit/tools/mw19-crossarch-nop.c"
+grep -Fq 'g_wz144_havok_guard = abi && !strcmp(abi, "wz144")' "$kit/tools/mw19-crossarch-nop.c"
+grep -Fq 'g_wz144_mempaged_guard = abi && !strcmp(abi, "wz144")' "$kit/tools/mw19-crossarch-nop.c"
 rm "$eng/lib/wine/aarch64-windows/libcrossarchitecture.dll"
 test -z "$(sil_iw8_crossarch_abi mw167 "$tmp/mw" "$eng")"
+test -z "$(sil_iw8_crossarch_abi wz138 "$tmp/wz138" "$eng")"
 test -z "$(sil_iw8_crossarch_abi mw167 "$tmp/mw" "$tmp/missing")"
-echo 'PASS exact runtime and build selection, no Caldera opt-in'
+echo 'PASS exact runtime and build selection (mw167, wz144, wz138), no Caldera opt-in'
 
 # Verify MW19 MetalFX DLL guard, pre-Metal rc=134 abort detector, controller drivers, and stop restore order.
 (
@@ -291,3 +304,90 @@ SH
   grep -q 'winebus\.sys winehid\.sys hidclass\.sys hidparse\.sys' "$kit/mw19.sh"
 )
 echo 'PASS MW19 MetalFX guard, pre-Metal abort check, controller driver sync, and stop restore order'
+
+# Verify libmw19-crossarch-arm64.dylib CoreAudio eCapture guard + SIL_MIC_CAPTURE=0 override
+# (preserves Invariant #4: IW8-Mod MP voice ON by default when SIL_MIC_CAPTURE is unset/1)
+mw19_dylib="$kit/payload/mw19/libmw19-crossarch-arm64.dylib"
+if [ -f "$mw19_dylib" ]; then
+  mkdir -p "$tmp/mw19_ca_ok"
+  cat > "$tmp/fake_mw19_ca.S" <<'EOF'
+.text
+.p2align 4
+.globl _fake_mw19_get_ep
+_fake_mw19_get_ep:
+    .rept 15
+        nop
+    .endr
+    ldr w8, [x0]
+    cbz w8, .Lmw19_ca_ren
+    cmp w8, #1
+    b.ne .Lmw19_ca_err
+    mov w9, #2
+    str w9, [x0, #0x18]
+    str wzr, [x0, #0x14]
+    mov w0, #0
+    ret
+.Lmw19_ca_ren:
+    mov w9, #3
+    str w9, [x0, #0x18]
+    str wzr, [x0, #0x14]
+    mov w0, #0
+    ret
+.Lmw19_ca_err:
+    mov w9, #1
+    str w9, [x0, #0x14]
+    mov w0, #0
+    ret
+.section __DATA_CONST,__const
+.p2align 3
+.globl ___wine_unix_call_funcs
+___wine_unix_call_funcs:
+    .quad 0, 0, 0, 0, _fake_mw19_get_ep, 0
+EOF
+  clang -arch arm64 -dynamiclib -mmacosx-version-min=15.0 -install_name "@rpath/winecoreaudio.so" \
+    -o "$tmp/mw19_ca_ok/winecoreaudio.so" "$tmp/fake_mw19_ca.S"
+  codesign -fs - "$tmp/mw19_ca_ok/winecoreaudio.so" >/dev/null 2>&1
+  cat > "$tmp/mw19_ca_probe.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef unsigned int (*unix_fn)(void *);
+typedef struct { uint32_t flow, pad; void *endpoints; uint32_t size, result, num, default_idx; } Params;
+int main(void) {
+    void *h = dlopen(getenv("FAKE_CA"), RTLD_NOW);
+    if (!h) return 11;
+    unix_fn *tbl = (unix_fn *)dlsym(h, "__wine_unix_call_funcs");
+    if (!tbl || !tbl[4]) return 12;
+    Params cap = { .flow = 1, .result = 0xdeadbeefU, .num = 99 };
+    Params ren = { .flow = 0, .result = 0xdeadbeefU, .num = 99 };
+    unsigned int rc_c = tbl[4](&cap), rc_r = tbl[4](&ren);
+    printf("CA cap_rc=%u cap_hr=0x%x cap_num=%u ren_rc=%u ren_hr=0x%x ren_num=%u\n",
+           rc_c, cap.result, cap.num, rc_r, ren.result, ren.num);
+    return 0;
+}
+EOF
+  clang -arch arm64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0 -o "$tmp/mw19_ca_probe" "$tmp/mw19_ca_probe.c"
+  codesign -fs - "$tmp/mw19_ca_probe" >/dev/null 2>&1
+  mw19_ca_check() {
+    local want_cap="$1"; shift
+    local out
+    out=$(env "$@" FAKE_CA="$tmp/mw19_ca_ok/winecoreaudio.so" DYLD_INSERT_LIBRARIES="$mw19_dylib" \
+      "$tmp/mw19_ca_probe" 'C:\mw19\ModernWarfare.exe' 2>&1)
+    echo "$out" | grep -q "CA cap_rc=0 cap_hr=0x0 cap_num=$want_cap ren_rc=0 ren_hr=0x0 ren_num=3" \
+      || { echo "FAIL: MW19 CA check expected cap=$want_cap ($*), got: $out" >&2; exit 1; }
+  }
+  # MW19 SP: suppressed by default; MW19_MIC_CAPTURE=1 enables unless SIL_MIC_CAPTURE=0
+  mw19_ca_check 0 SIL_REFLEX_APP=mw19
+  mw19_ca_check 2 SIL_REFLEX_APP=mw19 MW19_MIC_CAPTURE=1
+  mw19_ca_check 2 SIL_REFLEX_APP=mw19 MW19_MIC_CAPTURE=1 SIL_MIC_CAPTURE=1
+  mw19_ca_check 0 SIL_REFLEX_APP=mw19 MW19_MIC_CAPTURE=1 SIL_MIC_CAPTURE=0
+  # IW8-Mod MP (wz144 & wz138): voice ON by default (Invariant #4); IW8MOD_MIC_CAPTURE=0 or SIL_MIC_CAPTURE=0 suppresses
+  mw19_ca_check 2 SIL_REFLEX_APP=iw8mod
+  mw19_ca_check 2 SIL_IW8_CA_ABI=wz138
+  mw19_ca_check 2 SIL_REFLEX_APP=iw8mod SIL_MIC_CAPTURE=1
+  mw19_ca_check 0 SIL_REFLEX_APP=iw8mod IW8MOD_MIC_CAPTURE=0
+  mw19_ca_check 0 SIL_REFLEX_APP=iw8mod SIL_MIC_CAPTURE=0
+  mw19_ca_check 0 SIL_IW8_CA_ABI=wz138 SIL_MIC_CAPTURE=0
+  echo 'PASS MW19 & IW8-Mod CoreAudio eCapture guard (IW8-Mod default MP voice ON preserved, SIL_MIC_CAPTURE=0 force-suppress)'
+fi

@@ -117,6 +117,18 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.
   -o "$build/$mw4_msync" "$root/kit/tools/mw4-msync-vmmap.c"
 codesign -fs "$sign_id" "$build/$mw4_msync"
 
+echo "==> Compiling the MW4 ARM64 native runtime interposer"
+mw4_runtime=libmw4-runtime-arm64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$mw4_runtime" \
+  -framework AppKit -framework QuartzCore -framework Metal \
+  -o "$build/$mw4_runtime" \
+  "$root/kit/tools/mw4-runtime-arm64.c" \
+  "$root/kit/tools/mw4-runtime-arm64.S" \
+  "$root/kit/tools/mw4-direct-scanout-arm64.m"
+codesign -fs "$sign_id" "$build/$mw4_runtime"
+
 echo "==> Compiling DX12 Reflex sleep pacing interposers (arm64 + x86_64)"
 dx12_reflex_arm64=libdx12-reflex-sleep-arm64.dylib
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
@@ -130,6 +142,33 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15
   -install_name "@rpath/$dx12_reflex_x86_64" \
   -o "$build/$dx12_reflex_x86_64" "$root/kit/tools/dx12-reflex-sleep.c" "$root/kit/tools/dx12-reflex-sleep-x86_64.S"
 codesign -fs "$sign_id" "$build/$dx12_reflex_x86_64"
+
+echo "==> Compiling shared DX12 Direct Scanout ARM64 interposer"
+dx12_direct_scanout_arm64=libdx12-direct-scanout-arm64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$dx12_direct_scanout_arm64" \
+  -framework AppKit -framework QuartzCore -framework Metal \
+  -o "$build/$dx12_direct_scanout_arm64" "$root/kit/tools/dx12-direct-scanout-arm64.m"
+codesign -fs "$sign_id" "$build/$dx12_direct_scanout_arm64"
+
+echo "==> Compiling shared DX12 Metal Shader Cache ARM64 interposer"
+dx12_shader_cache_arm64=libdx12-shader-cache-arm64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$dx12_shader_cache_arm64" \
+  -Wl,-weak_library,"$root/kit/tools/libCoreFSCache.tbd" \
+  -o "$build/$dx12_shader_cache_arm64" "$root/kit/tools/dx12-shader-cache-arm64.c"
+codesign -fs "$sign_id" "$build/$dx12_shader_cache_arm64"
+
+echo "==> Compiling shared DX12 Metal 4 Optimizer ARM64 interposer"
+dx12_metal4_opt_arm64=libdx12-metal4-opt-arm64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$dx12_metal4_opt_arm64" \
+  -o "$build/$dx12_metal4_opt_arm64" \
+  "$root/kit/tools/dx12-metal4-opt-arm64.c" "$root/kit/tools/dx12-metal4-opt-arm64.S"
+codesign -fs "$sign_id" "$build/$dx12_metal4_opt_arm64"
 
 # Check before copying the kit. Wine's compressed overlay must pass the same
 # deployment, shader and privacy gates as the unpacked files in the app.
@@ -206,8 +245,8 @@ cp "$build"/libbo7-framegen-{x86_64,arm64}.dylib "$build"/libbo7-rosetta-audio-x
 cp "$build/libmw19-rosetta-nop-x86_64.dylib" "$build/$mw19_arm64" "$app/Contents/Resources/kit/payload/mw19/"
 cp "$build/$coldwar_arm64" "$app/Contents/Resources/kit/payload/coldwar/"
 cp "$build/$bo6_arm64" "$app/Contents/Resources/kit/payload/bo6/"
-cp "$build/$mw4_msync" "$app/Contents/Resources/kit/payload/mw4/"
-cp "$build/$dx12_reflex_arm64" "$build/$dx12_reflex_x86_64" "$app/Contents/Resources/kit/payload/dx12/"
+cp "$build/$mw4_msync" "$build/$mw4_runtime" "$app/Contents/Resources/kit/payload/mw4/"
+cp "$build/$dx12_reflex_arm64" "$build/$dx12_reflex_x86_64" "$build/$dx12_direct_scanout_arm64" "$build/$dx12_shader_cache_arm64" "$build/$dx12_metal4_opt_arm64" "$app/Contents/Resources/kit/payload/dx12/"
 bo3_hosts="$app/Contents/Resources/kit/payload/bo3/1 - Install/BO3MacFix"
 bash "$root/bo3/BO3MacFix/scripts/host-tools.sh" "$bo3_hosts"
 # BO2 preparation and cache migration must work without a source checkout.
@@ -258,12 +297,24 @@ codesign --verify --strict "$native_kit/payload/bo6/$bo6_arm64"
 cmp "$build/$mw4_msync" "$native_kit/payload/mw4/$mw4_msync"
 lipo -verify_arch arm64 "$native_kit/payload/mw4/$mw4_msync"
 codesign --verify --strict "$native_kit/payload/mw4/$mw4_msync"
+cmp "$build/$mw4_runtime" "$native_kit/payload/mw4/$mw4_runtime"
+lipo -verify_arch arm64 "$native_kit/payload/mw4/$mw4_runtime"
+codesign --verify --strict "$native_kit/payload/mw4/$mw4_runtime"
 cmp "$build/$dx12_reflex_arm64" "$native_kit/payload/dx12/$dx12_reflex_arm64"
 lipo -verify_arch arm64 "$native_kit/payload/dx12/$dx12_reflex_arm64"
 codesign --verify --strict "$native_kit/payload/dx12/$dx12_reflex_arm64"
 cmp "$build/$dx12_reflex_x86_64" "$native_kit/payload/dx12/$dx12_reflex_x86_64"
 lipo -verify_arch x86_64 "$native_kit/payload/dx12/$dx12_reflex_x86_64"
 codesign --verify --strict "$native_kit/payload/dx12/$dx12_reflex_x86_64"
+cmp "$build/$dx12_direct_scanout_arm64" "$native_kit/payload/dx12/$dx12_direct_scanout_arm64"
+lipo -verify_arch arm64 "$native_kit/payload/dx12/$dx12_direct_scanout_arm64"
+codesign --verify --strict "$native_kit/payload/dx12/$dx12_direct_scanout_arm64"
+cmp "$build/$dx12_shader_cache_arm64" "$native_kit/payload/dx12/$dx12_shader_cache_arm64"
+lipo -verify_arch arm64 "$native_kit/payload/dx12/$dx12_shader_cache_arm64"
+codesign --verify --strict "$native_kit/payload/dx12/$dx12_shader_cache_arm64"
+cmp "$build/$dx12_metal4_opt_arm64" "$native_kit/payload/dx12/$dx12_metal4_opt_arm64"
+lipo -verify_arch arm64 "$native_kit/payload/dx12/$dx12_metal4_opt_arm64"
+codesign --verify --strict "$native_kit/payload/dx12/$dx12_metal4_opt_arm64"
 # Finder metadata must not end up in the app (or its release zip)
 find "$app" -name '.DS_Store' -delete
 find "$app" -name '._*' -delete

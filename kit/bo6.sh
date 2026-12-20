@@ -161,6 +161,159 @@ bo6_detect_driver_name() {   # <bo6_dir> [sp24_dir]
   printf '%s\n' "${name:-atvi-randgrid_sr_offline}"
 }
 
+# Helper kept outside $(...) because macOS Bash 3.2 parses quotes/parens inside $(<<'HEREDOC').
+bo6_parse_bat_args() {   # <bat_file> -> newline-separated args
+  /usr/bin/perl - "$1" <<'PERL' 2>/dev/null || true
+use strict;
+use warnings;
+
+my %NON_LAUNCH = map { $_ => 1 } qw(
+    rem echo set if for goto taskkill taskkill.exe
+    del erase copy xcopy robocopy move ren rename
+    dir sc sc.exe where where.exe find findstr attrib
+    icacls rd rmdir md mkdir cd pushd popd title
+    pause timeout exit fsutil reg reg.exe net net.exe
+    schtasks bootstrapper bootstrapper.exe
+);
+
+my $LAUNCH_RE = qr{
+    ^(?:(?:call|start(?:\s+(?:"[^"]*"|/[Dd]\s+(?:"[^"]*"|\S+)|/[A-Za-z0-9]+))*)\s+)?
+    (?:"(?:[^"]*[\\/])?(?:sp24-cod\.exe|%EXENAME%)"|(?:[^\s"'\\/]*[\\/])*(?:sp24-cod\.exe|%EXENAME%))
+    (?:\s+(.*))?$
+}ix;
+
+sub strip_shell_ops {
+    my ($s) = @_;
+    my @out;
+    my $in_q = "";
+    my $i = 0;
+    my $n = length($s);
+    while ($i < $n) {
+        my $ch = substr($s, $i, 1);
+        if ($in_q ne "") {
+            push @out, $ch;
+            $in_q = "" if $ch eq $in_q;
+            $i++;
+            next;
+        }
+        if ($ch eq '"' || $ch eq "'") {
+            $in_q = $ch;
+            push @out, $ch;
+            $i++;
+            next;
+        }
+        if ($ch eq '&' || $ch eq '|') {
+            last;
+        }
+        if ($ch eq '>' || $ch eq '<') {
+            if (@out && $out[-1] =~ /^[0-9]$/ && (@out == 1 || $out[-2] =~ /^\s$/)) {
+                pop @out;
+            }
+            $i++;
+            $i++ if $i < $n && substr($s, $i, 1) eq $ch;
+            $i++ while $i < $n && substr($s, $i, 1) =~ /^\s$/;
+            if ($i < $n && substr($s, $i, 1) eq '&') {
+                $i++;
+                $i++ while $i < $n && substr($s, $i, 1) =~ /^[0-9]$/;
+            } else {
+                my $q2 = "";
+                while ($i < $n) {
+                    my $c2 = substr($s, $i, 1);
+                    if ($q2 ne "") {
+                        $q2 = "" if $c2 eq $q2;
+                        $i++;
+                    } elsif ($c2 eq '"' || $c2 eq "'") {
+                        $q2 = $c2;
+                        $i++;
+                    } elsif ($c2 =~ /^\s$/ || $c2 eq '&' || $c2 eq '|' || $c2 eq '>' || $c2 eq '<') {
+                        last;
+                    } else {
+                        $i++;
+                    }
+                }
+            }
+            next;
+        }
+        push @out, $ch;
+        $i++;
+    }
+    my $res = join("", @out);
+    $res =~ s/^\s+|\s+$//g;
+    return $res;
+}
+
+sub split_nonposix {
+    my ($s) = @_;
+    my @toks;
+    my $cur = "";
+    my $in_tok = 0;
+    my $q = "";
+    my $i = 0;
+    my $n = length($s);
+    while ($i < $n) {
+        my $ch = substr($s, $i, 1);
+        if ($q ne "") {
+            $cur .= $ch;
+            $q = "" if $ch eq $q;
+        } elsif ($ch eq '"' || $ch eq "'") {
+            $q = $ch;
+            $cur .= $ch;
+            $in_tok = 1;
+        } elsif ($ch =~ /^\s$/) {
+            if ($in_tok) {
+                push @toks, $cur;
+                $cur = "";
+                $in_tok = 0;
+            }
+        } else {
+            $cur .= $ch;
+            $in_tok = 1;
+        }
+        $i++;
+    }
+    return split(/\s+/, $s) if $q ne "";
+    push @toks, $cur if $in_tok;
+    return @toks;
+}
+
+open(my $fh, "<:raw", $ARGV[0]) or exit 0;
+local $/;
+my $txt = <$fh>;
+close($fh);
+exit 0 unless defined $txt;
+
+for my $line (split(/\r\n|\r|\n/, $txt)) {
+    my $s = $line;
+    $s =~ s/^\s+|\s+$//g;
+    $s =~ s/^\@+//;
+    $s =~ s/^\s+|\s+$//g;
+    next if $s eq "" || $s =~ /^:/;
+    my ($first) = split(/\s+/, $s, 2);
+    $first = "" unless defined $first;
+    $first =~ s/^["']+|["']+$//g;
+    $first = lc($first);
+    next if $NON_LAUNCH{$first} || $first =~ /^(?:echo[.\/:]|rem\.)/;
+    my $cleaned = strip_shell_ops($s);
+    next if $cleaned eq "";
+    next unless $cleaned =~ $LAUNCH_RE && defined($1) && $1 ne "";
+    my $arg_str = $1;
+    $arg_str =~ s/^\s+|\s+$//g;
+    my @raw_toks = split_nonposix($arg_str);
+    my @tokens;
+    for my $tok (@raw_toks) {
+        my $t = $tok;
+        $t =~ s/^["']+|["']+$//g;
+        next if $t eq "" || $t =~ /^%/;
+        push @tokens, $t;
+    }
+    if (@tokens) {
+        print join("\n", @tokens), "\n";
+        last;
+    }
+}
+PERL
+}
+
 # Parse optional explicit launch args from !start_sp24.bat, defaulting to
 # bootstrapper.exe's verified IW9 campaign launch token.
 bo6_detect_launch_args() {   # <bo6_dir> [sp24_dir] -> newline-separated args
@@ -168,109 +321,7 @@ bo6_detect_launch_args() {   # <bo6_dir> [sp24_dir] -> newline-separated args
   bat=$(bo6_find_file_ci "$root_dir" "!start_sp24.bat" 2>/dev/null || true)
   [ -z "$bat" ] && [ "$sub_dir" != "$root_dir" ] && bat=$(bo6_find_file_ci "$sub_dir" "!start_sp24.bat" 2>/dev/null || true)
   if [ -n "$bat" ] && [ -f "$bat" ]; then
-    parsed=$(/usr/bin/python3 -I - "$bat" <<'PY' 2>/dev/null || true
-import re
-import shlex
-import sys
-
-NON_LAUNCH = frozenset((
-    "rem", "echo", "set", "if", "for", "goto", "taskkill", "taskkill.exe",
-    "del", "erase", "copy", "xcopy", "robocopy", "move", "ren", "rename",
-    "dir", "sc", "sc.exe", "where", "where.exe", "find", "findstr", "attrib",
-    "icacls", "rd", "rmdir", "md", "mkdir", "cd", "pushd", "popd", "title",
-    "pause", "timeout", "exit", "fsutil", "reg", "reg.exe", "net", "net.exe",
-    "schtasks", "bootstrapper", "bootstrapper.exe",
-))
-
-LAUNCH_RE = re.compile(
-    r"^(?:(?:call|start(?:\s+(?:\"[^\"]*\"|/[Dd]\s+(?:\"[^\"]*\"|\S+)|/[A-Za-z0-9]+))*)\s+)?"
-    r"(?:\"(?:[^\"]*[\\/])?(?:sp24-cod\.exe|%EXENAME%)\"|(?:[^\s\"'\\/]*[\\/])*(?:sp24-cod\.exe|%EXENAME%))"
-    r"(?:\s+(.*))?$",
-    re.IGNORECASE,
-)
-
-def strip_shell_ops(s):
-    out = []
-    in_q = None
-    i = 0
-    n = len(s)
-    while i < n:
-        ch = s[i]
-        if in_q:
-            out.append(ch)
-            if ch == in_q:
-                in_q = None
-            i += 1
-            continue
-        if ch in ('"', "'"):
-            in_q = ch
-            out.append(ch)
-            i += 1
-            continue
-        if ch in ("&", "|"):
-            break
-        if ch in (">", "<"):
-            if out and out[-1].isdigit() and (len(out) == 1 or out[-2].isspace()):
-                out.pop()
-            i += 1
-            if i < n and s[i] == ch:
-                i += 1
-            while i < n and s[i].isspace():
-                i += 1
-            if i < n and s[i] == "&":
-                i += 1
-                while i < n and s[i].isdigit():
-                    i += 1
-            else:
-                q2 = None
-                while i < n:
-                    c2 = s[i]
-                    if q2:
-                        if c2 == q2:
-                            q2 = None
-                        i += 1
-                    elif c2 in ('"', "'"):
-                        q2 = c2
-                        i += 1
-                    elif c2.isspace() or c2 in ("&", "|", ">", "<"):
-                        break
-                    else:
-                        i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out).strip()
-
-txt = open(sys.argv[1], "r", errors="replace").read()
-for line in txt.splitlines():
-    s = line.strip().lstrip("@").strip()
-    if not s or s.startswith(":"):
-        continue
-    first = s.split(None, 1)[0].strip("\"'").lower()
-    if first in NON_LAUNCH or first.startswith(("echo.", "echo/", "echo:", "rem.")):
-        continue
-    cleaned = strip_shell_ops(s)
-    if not cleaned:
-        continue
-    m = LAUNCH_RE.match(cleaned)
-    if not m or not m.group(1):
-        continue
-    arg_str = m.group(1).strip()
-    try:
-        raw_toks = shlex.split(arg_str, posix=False)
-    except ValueError:
-        raw_toks = arg_str.split()
-    tokens = []
-    for tok in raw_toks:
-        t = tok.strip("\"'")
-        if not t or t.startswith("%"):
-            continue
-        tokens.append(t)
-    if tokens:
-        print("\n".join(tokens))
-        break
-PY
-)
+    parsed=$(bo6_parse_bat_args "$bat")
   fi
   if [ -n "$parsed" ]; then
     printf '%s\n' "$parsed"
@@ -299,61 +350,89 @@ bo6_clear_locks() {
 bo6_clean_r4v3n_files() {   # <prefix>
   local pfx=$1
   [ -n "$pfx" ] && [ -d "$pfx" ] && [ ! -L "$pfx" ] || return 0
-  /usr/bin/python3 -I - "$pfx" <<'PY' 2>/dev/null || true
-import os
-import shutil
-import stat
-import sys
-from contextlib import ExitStack
+  /usr/bin/perl - "$pfx" <<'PERL' 2>/dev/null || true
+use strict;
+use warnings;
+use Fcntl qw(O_RDONLY O_DIRECTORY O_NOFOLLOW);
 
-prefix = sys.argv[1]
-if not os.path.isabs(prefix) or ".." in prefix.split("/"):
-    sys.exit(0)
-if sys.platform == "darwin" and prefix.startswith(("/tmp/", "/var/")):
-    prefix = "/private" + prefix
+my $prefix = $ARGV[0] // "";
+exit 0 if $prefix !~ m{^/} || grep { $_ eq ".." } split(m{/}, $prefix);
+$prefix = "/private$prefix" if $^O eq "darwin" && $prefix =~ m{^/(?:tmp|var)/};
 
-def open_dir(stack, parent, *parts):
-    for name in parts:
-        parent = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-        stack.callback(os.close, parent)
-    return parent
+sub open_dir_step {
+    my (@parts) = @_;
+    my $fd;
+    for my $name (@parts) {
+        sysopen(my $next, $name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or do {
+            close($fd) if defined $fd;
+            return undef;
+        };
+        if (!chdir($next)) {
+            close($next);
+            close($fd) if defined $fd;
+            return undef;
+        }
+        close($fd) if defined $fd;
+        $fd = $next;
+    }
+    return $fd;
+}
 
-with ExitStack() as root:
-    parts = [p for p in prefix.split("/") if p and p != "."]
-    try:
-        users = open_dir(root, None, "/", *parts, "drive_c", "users")
-    except OSError:
-        sys.exit(0)
-    for uname in os.listdir(users):
-        if uname.startswith(".") or uname.casefold() in ("public", "default", "all users", "default user"):
-            continue
-        try:
-            st = os.stat(uname, dir_fd=users, follow_symlinks=False)
-        except OSError:
-            continue
-        if not stat.S_ISDIR(st.st_mode):
-            continue
-        with ExitStack() as stack:
-            try:
-                roaming = open_dir(stack, users, uname, "AppData", "Roaming")
-                rst = os.stat("r4v3n_steam_files", dir_fd=roaming, follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISLNK(rst.st_mode):
-                continue
-            if stat.S_ISDIR(rst.st_mode):
-                if getattr(shutil.rmtree, "avoids_symlink_attacks", False):
-                    try:
-                        os.fchdir(roaming)
-                        shutil.rmtree("r4v3n_steam_files")
-                    except OSError:
-                        pass
-            elif stat.S_ISREG(rst.st_mode):
-                try:
-                    os.unlink("r4v3n_steam_files", dir_fd=roaming)
-                except OSError:
-                    pass
-PY
+sub rmtree_cwd {
+    my ($parent_fd, $name) = @_;
+    sysopen(my $dfd, $name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or return;
+    if (!chdir($dfd)) {
+        close($dfd);
+        return;
+    }
+    if (opendir(my $dh, ".")) {
+        my @kids = grep { $_ ne "." && $_ ne ".." } readdir($dh);
+        closedir($dh);
+        for my $kid (@kids) {
+            my @kst = lstat($kid);
+            next unless @kst;
+            if (-l _) {
+                unlink($kid);
+            } elsif (-d _) {
+                rmtree_cwd($dfd, $kid);
+            } else {
+                unlink($kid);
+            }
+        }
+    }
+    chdir($parent_fd);
+    close($dfd);
+    rmdir($name);
+}
+
+my @parts = grep { $_ ne "" && $_ ne "." } split(m{/}, $prefix);
+my $users_fd = open_dir_step("/", @parts, "drive_c", "users");
+exit 0 unless defined $users_fd;
+
+opendir(my $udh, ".") or do { close($users_fd); exit 0; };
+my @unames = readdir($udh);
+closedir($udh);
+
+my %SKIP_USERS = map { $_ => 1 } ("public", "default", "all users", "default user");
+for my $uname (@unames) {
+    next if $uname =~ /^\./ || $SKIP_USERS{lc($uname)};
+    chdir($users_fd) or last;
+    my @ust = lstat($uname);
+    next unless @ust && !-l _ && -d _;
+    my $roaming_fd = open_dir_step($uname, "AppData", "Roaming");
+    next unless defined $roaming_fd;
+    my @rst = lstat("r4v3n_steam_files");
+    if (@rst && !-l _) {
+        if (-d _) {
+            rmtree_cwd($roaming_fd, "r4v3n_steam_files");
+        } elsif (-f _) {
+            unlink("r4v3n_steam_files");
+        }
+    }
+    close($roaming_fd);
+}
+close($users_fd);
+PERL
 }
 
 # Reap BO6 crash handlers without touching unrelated Siliconium titles or
@@ -863,15 +942,32 @@ bo6_launch() {
 
   # Evaluate ABI gate strictly for optional BO6 CrossArch shim injection
   local ca_nop_dylib="$kit/payload/bo6/libbo6-crossarch-arm64.dylib"
-  local ca_abi="" use_ca_nop=0
+  local ds_dylib="$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib"
+  local sc_dylib="$kit/payload/dx12/libdx12-shader-cache-arm64.dylib"
+  local m4_opt_dylib="$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
+  local ca_abi="" use_ca_nop=0 use_ds=0 use_sc=0 use_m4opt=0 bo6_dyld=""
+  local eff_sc_cap="${BO6_MTL_CACHE_CAP_GB:-${SIL_MTL_CACHE_CAP_GB:-4}}"
   if [ "${BO6_CROSSARCH_NOP:-1}" != "0" ] && [ -f "$ca_nop_dylib" ]; then
     use_ca_nop=1
+    bo6_dyld="$ca_nop_dylib"
     if [ -f "$kit/tools/bo6-crossarch-abi.sh" ]; then
       . "$kit/tools/bo6-crossarch-abi.sh"
       if declare -F sil_bo6_crossarch_abi >/dev/null 2>&1; then
         ca_abi=$(sil_bo6_crossarch_abi "$bo6_ca_engine" 2>/dev/null || true)
       fi
     fi
+  fi
+  if [ "${BO6_DIRECT_SCANOUT:-1}" != "0" ] && [ "${SIL_DIRECT_SCANOUT:-1}" != "0" ] && [ -f "$ds_dylib" ]; then
+    use_ds=1
+    bo6_dyld="${bo6_dyld:+${bo6_dyld}:}$ds_dylib"
+  fi
+  if [ "$eff_sc_cap" != "0" ] && [ "${SIL_MTL_CACHE_CAP_GB:-4}" != "0" ] && [ -f "$sc_dylib" ]; then
+    use_sc=1
+    bo6_dyld="${bo6_dyld:+${bo6_dyld}:}$sc_dylib"
+  fi
+  if [ "${BO6_METAL4_OPT:-1}" != "0" ] && [ "${SIL_METAL4_OPT:-1}" != "0" ] && [ -f "$m4_opt_dylib" ]; then
+    use_m4opt=1
+    bo6_dyld="${bo6_dyld:+${bo6_dyld}:}$m4_opt_dylib"
   fi
 
   local session_log="$bo6_logs/$(date +%Y%m%dT%H%M%S)-crossarch-$$.log"
@@ -880,7 +976,7 @@ bo6_launch() {
   gptk4_ver=$(bo6_gptk4_version)
   ctrl_summary=$(sil_ca_controller_log_summary "$bo6_ca_engine")
   [ "$D3DM_MTL4" = "1" ] && mtl_ver=4
-  printf '%s\n' "--- $(date) Call of Duty: Black Ops 6 Campaign [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$bo6_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p w=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} shim=${use_ca_nop} abi=${ca_abi:-standard} single_step=${BO6_CA_SINGLE_STEP:-1} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]}" >> "$bo6_log"
+  printf '%s\n' "--- $(date) Call of Duty: Black Ops 6 Campaign [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$bo6_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p w=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} shim=${use_ca_nop} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} rm=${bo6_eff_rm:-off} vram_cap=${bo6_eff_vram_cap:-off} abi=${ca_abi:-standard} single_step=${BO6_CA_SINGLE_STEP:-1} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]}" >> "$bo6_log"
   printf 'session log: %s\n' "$session_log" >> "$bo6_log"
   bo6_warn_gptk4_compat "$gptk4_ver" "$ca_abi" "$bo6_log" "" "$use_ca_nop" || true
 
@@ -896,13 +992,14 @@ bo6_launch() {
     game_debug="-all,err+virtual,err+seh"
   fi
 
-  if [ "$use_ca_nop" = 1 ]; then
+  if [ -n "$bo6_dyld" ]; then
     SIL_BO6_CA_ABI="$ca_abi" \
+    SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" \
     BO6_CA_SINGLE_STEP="${BO6_CA_SINGLE_STEP:-1}" \
     BO6_MIC_CAPTURE="${BO6_MIC_CAPTURE:-0}" \
     BO6_SKIP_TESS="${BO6_SKIP_TESS:-0}" \
     BO6_PERF_TUNE="$perf_tune" \
-    DYLD_INSERT_LIBRARIES="$ca_nop_dylib" \
+    DYLD_INSERT_LIBRARIES="$bo6_dyld" \
     WINEDEBUG="$game_debug" \
       "$wine_bin" "C:\\bo6\\${exe_rel}" ${launch_args[@]+"${launch_args[@]}"} </dev/null > "$session_log" 2>&1 &
   else

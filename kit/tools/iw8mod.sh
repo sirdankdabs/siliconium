@@ -100,6 +100,12 @@ iw8_args=()
 iw8_gptk=
 iw8_driver_path=
 iw8_error=
+iw8_build_family=unknown
+iw8_build_version=
+iw8_manifest_state=missing
+iw8_build_key=
+iw8_build_config_ok=0
+iw8_discord_state=absent
 
 sil_iw8_macos_major() {
   sil_ca_macos_major
@@ -166,6 +172,11 @@ sil_iw8_has_gptk4_crossarch() {
 sil_iw8_has_gptk4() {
   case "${IW8MOD_ENGINE:-auto}" in
     crossarch|arm64) sil_iw8_has_gptk4_crossarch && return 0 ;;
+    auto)
+      if [ "${iw8_profile_version:-}" = 1.38.3 ] && sil_iw8_has_gptk4_crossarch; then
+        return 0
+      fi
+      ;;
   esac
   sil_iw8_has_gptk4_rosetta
 }
@@ -176,10 +187,17 @@ sil_iw8_resolve_engine() {
     crossarch|arm64)
       if sil_iw8_has_gptk4_crossarch; then printf 'crossarch\n'; else printf 'rosetta\n'; fi
       ;;
-    rosetta|native|*)
-      # Keep existing profiles on Rosetta. The tested Verdansk ARM64EC
-      # fixes depend on one exact game build and translator revision.
+    rosetta|native)
       printf 'rosetta\n'
+      ;;
+    auto|*)
+      if [ "${iw8_profile_version:-}" = 1.38.3 ] && sil_iw8_has_gptk4_crossarch; then
+        printf 'crossarch\n'
+      else
+        # Keep existing 1.44 / 1.64 / 1.67 profiles on Rosetta under Automatic.
+        # The tested Verdansk ARM64EC fixes depend on one exact game build and translator revision.
+        printf 'rosetta\n'
+      fi
       ;;
   esac
 }
@@ -322,36 +340,376 @@ for line in txt.splitlines():
   fi
 }
 
+# Mirror IW8Folder.inspectBuild in the app. Read-only discovery supporting both
+# dotted .build.info and undotted build.info without ever modifying game files.
+# Sets iw8_build_family (138|144|164|167|other|unknown), iw8_build_version,
+# iw8_manifest_state (dotted|undotted|conflict|symlink|invalid|missing),
+# iw8_build_key, and iw8_build_config_ok.
+sil_iw8_detect_build() {
+  iw8_build_family=unknown
+  iw8_build_version=
+  iw8_manifest_state=missing
+  iw8_build_key=
+  iw8_build_config_ok=0
+  local out
+  out=$(/usr/bin/python3 -I - "$1" <<'PY'
+import os
+import stat
+import sys
+
+MAX_SIZE = 1048576
+
+def emit(family="unknown", version="", state="missing", key="", cfg_ok="0"):
+    print(f"{family}|{version}|{state}|{key}|{cfg_ok}")
+    sys.exit(0)
+
+def stat_file(dfd, name):
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return ("absent", None)
+    except OSError:
+        return ("error", None)
+    if not stat.S_ISREG(st.st_mode):
+        return ("nonreg", None)
+    if st.st_size > MAX_SIZE:
+        return ("oversize", None)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(MAX_SIZE + 1)
+    except OSError:
+        return ("error", None)
+    if len(data) > MAX_SIZE:
+        return ("oversize", None)
+    return ("ok", data)
+
+def parse_manifest(data):
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeError:
+        return None
+    rows = [line for line in text.splitlines() if line]
+    if not rows:
+        return None
+    headers = [field.partition("!")[0].strip().lower() for field in rows[0].split("|")]
+    if headers.count("active") != 1 or headers.count("version") != 1:
+        return None
+    active_i = headers.index("active")
+    ver_i = headers.index("version")
+    key_i = headers.index("build key") if headers.count("build key") == 1 else None
+    active_vers = set()
+    active_keys = set()
+    for row in rows[1:]:
+        fields = row.split("|")
+        if len(fields) <= active_i or fields[active_i].strip() != "1":
+            continue
+        if len(fields) <= ver_i:
+            return None
+        ver = fields[ver_i].strip()
+        parts = ver.split(".")
+        if len(parts) < 2 or not all(p and p.isascii() and p.isdigit() for p in parts):
+            return None
+        active_vers.add(ver)
+        if key_i is not None and len(fields) > key_i:
+            bk = fields[key_i].strip().lower()
+            if len(bk) == 32 and all(c in "0123456789abcdef" for c in bk):
+                active_keys.add(bk)
+    if len(active_vers) != 1:
+        return None
+    ver = next(iter(active_vers))
+    parts = ver.split(".")
+    if parts[:2] == ["1", "38"]:
+        family = "138"
+    elif parts[:2] == ["1", "44"]:
+        family = "144"
+    elif parts[:2] == ["1", "64"]:
+        family = "164"
+    elif parts[:2] == ["1", "67"]:
+        family = "167"
+    else:
+        family = "other"
+    bk = next(iter(active_keys)) if len(active_keys) == 1 else ""
+    return (family, ver, bk)
+
+def check_build_config(root, bk):
+    if not bk:
+        return "0"
+    for data_name in ("Data", "data"):
+        cfg = os.path.join(root, data_name, "config", bk[:2], bk[2:4], bk)
+        try:
+            st = os.stat(cfg, follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode):
+                return "1"
+        except OSError:
+            pass
+    return "0"
+
+root = sys.argv[1]
+try:
+    dfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+except OSError:
+    emit()
+
+try:
+    dot_st, dot_data = stat_file(dfd, ".build.info")
+    undot_st, undot_data = stat_file(dfd, "build.info")
+finally:
+    os.close(dfd)
+
+if dot_st == "nonreg" or undot_st == "nonreg":
+    emit(state="symlink")
+if dot_st in ("oversize", "error") or undot_st in ("oversize", "error"):
+    emit(state="invalid")
+if dot_st == "absent" and undot_st == "absent":
+    emit(state="missing")
+if dot_st == "ok" and undot_st == "ok":
+    if dot_data != undot_data:
+        emit(state="conflict")
+    parsed = parse_manifest(dot_data)
+    if not parsed:
+        emit(state="invalid")
+    family, ver, bk = parsed
+    emit(family, ver, "dotted", bk, check_build_config(root, bk))
+if dot_st == "ok":
+    parsed = parse_manifest(dot_data)
+    if not parsed:
+        emit(state="invalid")
+    family, ver, bk = parsed
+    emit(family, ver, "dotted", bk, check_build_config(root, bk))
+parsed = parse_manifest(undot_data)
+if not parsed:
+    emit(state="invalid")
+family, ver, bk = parsed
+emit(family, ver, "undotted", bk, check_build_config(root, bk))
+PY
+  ) || return 1
+  IFS='|' read -r iw8_build_family iw8_build_version iw8_manifest_state iw8_build_key iw8_build_config_ok <<< "$out"
+  [ -n "$iw8_build_family" ] || iw8_build_family=unknown
+  [ -n "$iw8_manifest_state" ] || iw8_manifest_state=missing
+  [ -n "$iw8_build_config_ok" ] || iw8_build_config_ok=0
+}
+
 # Mirror IW8Folder.isVerdansk in the app. Both versions can have the same
 # executable FileVersion. Never infer a build from a folder or an old row.
 sil_iw8_is_verdansk() {
-  local info="$1/.build.info"
-  [ -f "$info" ] && [ ! -L "$info" ] || return 1
-  /usr/bin/python3 -I - "$info" <<'PY'
+  (
+    sil_iw8_detect_build "$1" >/dev/null 2>&1 &&
+      [ "$iw8_build_family" = 144 ] &&
+      [ "$iw8_manifest_state" = dotted ]
+  )
+}
+
+# Safely copy an undotted build.info to .build.info after user approval.
+# Atomic exclusive creation, no symlink following, no overwrite on conflict,
+# byte-for-byte verification, and idempotent no-op when already identical.
+sil_iw8_repair_build_info() {
+  /usr/bin/python3 -I - "$1" <<'PY'
+import errno
+import os
+import stat
 import sys
-try:
-    with open(sys.argv[1], "rb") as manifest:
-        data = manifest.read(1048577)
-    if len(data) > 1048576:
-        sys.exit(1)
-    rows = iter(line for line in data.decode("utf-8-sig").splitlines() if line)
-    headers = [field.partition("!")[0].strip().lower() for field in next(rows).split("|")]
+
+MAX_SIZE = 1048576
+
+def parse_valid(data):
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeError:
+        return False
+    rows = [line for line in text.splitlines() if line]
+    if not rows:
+        return False
+    headers = [field.partition("!")[0].strip().lower() for field in rows[0].split("|")]
     if headers.count("active") != 1 or headers.count("version") != 1:
-        sys.exit(1)
-    active, version = headers.index("active"), headers.index("version")
-    found = False
-    for row in rows:
+        return False
+    active_i, ver_i = headers.index("active"), headers.index("version")
+    vers = set()
+    for row in rows[1:]:
         fields = row.split("|")
-        if len(fields) <= active or fields[active].strip() != "1":
+        if len(fields) <= active_i or fields[active_i].strip() != "1":
             continue
-        parts = fields[version].strip().split(".")
-        if parts[:2] != ["1", "44"] or not all(p.isascii() and p.isdigit() for p in parts[2:]):
-            sys.exit(1)
-        found = True
-    sys.exit(0 if found else 1)
-except (OSError, UnicodeError, StopIteration, IndexError):
-    sys.exit(1)
+        if len(fields) <= ver_i:
+            return False
+        ver = fields[ver_i].strip()
+        parts = ver.split(".")
+        if len(parts) < 2 or not all(p and p.isascii() and p.isdigit() for p in parts):
+            return False
+        vers.add(ver)
+    return len(vers) == 1
+
+def read_reg(dfd, name):
+    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(f"{name} must be a regular file, not a symbolic link.")
+    if st.st_size > MAX_SIZE:
+        sys.exit(f"{name} is too large to be a valid build manifest.")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    with os.fdopen(fd, "rb") as f:
+        data = f.read(MAX_SIZE + 1)
+    if len(data) > MAX_SIZE:
+        sys.exit(f"{name} is too large to be a valid build manifest.")
+    return data
+
+try:
+    dfd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+except OSError as exc:
+    sys.exit(f"Could not open game folder: {exc.strerror or exc}")
+
+try:
+    try:
+        src = read_reg(dfd, "build.info")
+    except FileNotFoundError:
+        sys.exit("build.info was not found in the game folder.")
+    if not parse_valid(src):
+        sys.exit("build.info is not a valid build manifest.")
+
+    try:
+        existing = read_reg(dfd, ".build.info")
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        if existing == src:
+            sys.exit(0)
+        sys.exit("Both .build.info and build.info exist with different contents. Both files were preserved.")
+
+    tmp = f".sil-build-info-{os.getpid()}.tmp"
+    try:
+        tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM):
+            sys.exit("The game folder is read-only. Make it writable or copy build.info to .build.info manually.")
+        sys.exit(f"Could not stage .build.info: {exc.strerror or exc}")
+
+    try:
+        with os.fdopen(tfd, "wb") as f:
+            f.write(src)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp, ".build.info", src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+        except FileExistsError:
+            if read_reg(dfd, ".build.info") == src:
+                sys.exit(0)
+            sys.exit("Both .build.info and build.info exist with different contents. Both files were preserved.")
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS):
+                sys.exit(f"Could not create .build.info: {exc.strerror or exc}")
+            # External filesystems (e.g. exFAT) may not support hard links.
+            try:
+                dfd_out = os.open(".build.info", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+            except FileExistsError:
+                if read_reg(dfd, ".build.info") == src:
+                    sys.exit(0)
+                sys.exit("Both .build.info and build.info exist with different contents. Both files were preserved.")
+            try:
+                with os.fdopen(dfd_out, "wb") as f:
+                    f.write(src)
+                    f.flush()
+                    os.fsync(f.fileno())
+            except OSError as wexc:
+                try:
+                    os.unlink(".build.info", dir_fd=dfd)
+                except OSError:
+                    pass
+                sys.exit(f"Could not write .build.info: {wexc.strerror or wexc}")
+    finally:
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except OSError:
+            pass
+
+    if read_reg(dfd, ".build.info") != src:
+        sys.exit("Verification failed: .build.info did not match build.info.")
+except OSError as exc:
+    sys.exit(f"Could not repair .build.info: {exc.strerror or exc}")
+finally:
+    os.close(dfd)
 PY
+}
+
+# Read-only, non-executing inspection of discord_game_sdk.dll.
+# Sets iw8_discord_state to: absent | themida | known_good | unknown | invalid.
+sil_iw8_inspect_discord_dll() {
+  iw8_discord_state=absent
+  local out
+  out=$(/usr/bin/python3 -I - "$1" <<'PY'
+import hashlib
+import os
+import stat
+import struct
+import sys
+
+KNOWN_THEMIDA_SHA256 = "11a82098c7e1dc817ebf4992bbf22fbf5a7441fda36124984aeff3e6dd2723f8"
+KNOWN_GOOD_SHA256 = "527768710ddb0953fce5eb1700c2566b6451135d76f1d0610b63907cd5ba94c5"
+
+root = sys.argv[1]
+try:
+    dfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+except OSError:
+    print("absent")
+    sys.exit(0)
+
+try:
+    matches = [item for item in os.listdir(dfd) if item.lower() == "discord_game_sdk.dll"]
+    if not matches:
+        print("absent")
+        sys.exit(0)
+    if len(matches) > 1:
+        print("invalid")
+        sys.exit(0)
+    name = matches[0]
+    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode) or st.st_size < 0x100:
+        print("invalid")
+        sys.exit(0)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    h = hashlib.sha256()
+    head = b""
+    with os.fdopen(fd, "rb") as f:
+        while True:
+            chunk = f.read(1048576)
+            if not chunk:
+                break
+            if len(head) < 4096:
+                head += chunk[:4096 - len(head)]
+            h.update(chunk)
+    digest = h.hexdigest()
+    if digest == KNOWN_THEMIDA_SHA256:
+        print("themida")
+        sys.exit(0)
+    if digest == KNOWN_GOOD_SHA256:
+        print("known_good")
+        sys.exit(0)
+    if len(head) < 0x100 or head[:2] != b"MZ":
+        print("invalid")
+        sys.exit(0)
+    pe = struct.unpack_from("<I", head, 0x3C)[0]
+    if pe + 24 > len(head) or head[pe:pe + 4] != b"PE\0\0":
+        print("invalid")
+        sys.exit(0)
+    machine, nsec = struct.unpack_from("<HH", head, pe + 4)
+    opt_sz = struct.unpack_from("<H", head, pe + 20)[0]
+    if machine != 0x8664:
+        print("invalid")
+        sys.exit(0)
+    sec_off = pe + 24 + opt_sz
+    for i in range(min(nsec, 32)):
+        off = sec_off + i * 40
+        if off + 8 > len(head):
+            break
+        sname = head[off:off + 8].rstrip(b"\0").lower()
+        if any(tag in sname for tag in (b"themida", b"winlice", b"oreans")):
+            print("themida")
+            sys.exit(0)
+    print("unknown")
+except OSError:
+    print("invalid")
+finally:
+    os.close(dfd)
+PY
+  ) || out=unknown
+  iw8_discord_state="${out:-unknown}"
 }
 
 # Share the engine and tuning policy with Caldera. Keep all player data
@@ -360,16 +718,24 @@ sil_iw8_paths() {
   local suffix=""
   iw8_cache_id=io.siliconium.iw8mod
   iw8_profile_version=1.64.5
-  if [ "${1:-}" = 144 ]; then
-    suffix=-144
-    iw8_cache_id+=.144
-    iw8_profile_version=1.44.0
-  fi
+  iw8_fex_data="$iw8_fex_dir"
+  case "${1:-}" in
+    144)
+      suffix=-144
+      iw8_cache_id+=.144
+      iw8_profile_version=1.44.0
+      iw8_fex_data="$iw8_fex_dir/verdansk"
+      ;;
+    138)
+      suffix=-138
+      iw8_cache_id+=.138
+      iw8_profile_version=1.38.3
+      iw8_fex_data="$iw8_fex_dir/138"
+      ;;
+  esac
   iw8_gptk4_prefix="$home/prefix-iw8$suffix"
   iw8_ca_prefix="$home/prefix-iw8-crossarch$suffix"
   iw8_fex_prefix="$home/prefix-iw8-fex$suffix"
-  iw8_fex_data="$iw8_fex_dir"
-  if [ -n "$suffix" ]; then iw8_fex_data="$iw8_fex_dir/verdansk"; fi
 }
 sil_iw8_paths
 
@@ -428,10 +794,22 @@ sil_iw8_link_game() {
     ln -sfn "$iw8_dir" "$dest" && [ -L "$dest" ] && [ "$dest" -ef "$iw8_dir" ]
 }
 
-# All Warzone launch paths share this step, including shortcuts. Validate
-# the folder, prefix and engine before adding anything to the game folder.
+# All IW8-Mod launch paths share this step, including shortcuts. Validate
+# the folder, manifest, prefix and engine before adding anything to the game folder.
 sil_iw8_use() {   # <game folder>
   sil_iw8_select "$1" || return 1
+  if [ "$iw8_manifest_state" = undotted ]; then
+    if [ "${IW8MOD_REPAIR_BUILD_INFO:-0}" = 1 ]; then
+      if ! iw8_error=$(sil_iw8_repair_build_info "$iw8_dir" 2>&1); then
+        iw8_error="Could not create .build.info from build.info. $iw8_error"
+        return 1
+      fi
+      sil_iw8_detect_build "$iw8_dir" || true
+    elif [ "${IW8MOD_ALLOW_UNDOTTED_BUILD_INFO:-0}" != 1 ]; then
+      iw8_error="This folder has build.info without .build.info, which causes DEV ERROR 6036 on startup. Create the .build.info copy in Siliconium (or run: cp -n build.info .build.info) and try again."
+      return 1
+    fi
+  fi
   if ! iw8_error=$(/usr/bin/python3 -I "$kit/tools/iw8-defaults.py" "$iw8_dir" 2>&1); then
     iw8_error="Could not install IW8-Mod defaults. $iw8_error"
     return 1
@@ -441,15 +819,29 @@ sil_iw8_use() {   # <game folder>
 sil_iw8_select() {
   local src=$1 exe_path=""
   iw8_dir= iw8_error= iw8_driver_path= iw8_exe_name="ModernWarfare.exe"
+  iw8_build_family=unknown iw8_build_version= iw8_manifest_state=missing
+  iw8_build_key= iw8_build_config_ok=0 iw8_discord_state=absent
   sil_iw8_paths
   exe_path=$(sil_iw8_find_file_ci "$src" "ModernWarfare.exe" 2>/dev/null || true)
   if [ -z "$exe_path" ] || [ ! -f "$exe_path" ]; then
-    iw8_error="Choose your Warzone folder containing ModernWarfare.exe."
+    iw8_error="Choose your Modern Warfare (2019) / Warzone folder containing ModernWarfare.exe."
     return 1
   fi
-  if sil_iw8_is_verdansk "$src"; then
-    sil_iw8_paths 144
-  fi
+  sil_iw8_detect_build "$src" || true
+  case "$iw8_manifest_state" in
+    conflict)
+      iw8_error="Both .build.info and build.info exist with different contents. Keep only the matching manifest in your game folder."
+      return 1
+      ;;
+    symlink)
+      iw8_error="The build manifest (.build.info or build.info) must be a regular file, not a symbolic link."
+      return 1
+      ;;
+  esac
+  case "$iw8_build_family" in
+    144) sil_iw8_paths 144 ;;
+    138) sil_iw8_paths 138 ;;
+  esac
   local pfx
   local prefixes=("$iw8_gptk4_prefix")
   if sil_iw8_use_fex; then
@@ -466,17 +858,18 @@ sil_iw8_select() {
   iw8_dir=$src
   iw8_exe_name=${exe_path##*/}
   sil_iw8_parse_bat "$iw8_dir"
+  sil_iw8_inspect_discord_dll "$iw8_dir"
 
   # Both 1.64 WZ and 1.67 Steam can report FileVersion 1.0. Select the
   # runtime by actual driver files, not folder names or bootstrap.data.bin
-  # alone. Leave the FEX and legacy paths available for driverless 1.44.
+  # alone. Leave the FEX and legacy paths available for driverless builds (1.38 / 1.44).
   iw8_driver_path=$(sil_iw8_find_file_ci "$iw8_dir" "brynhildr.sys" ||
                     sil_iw8_find_file_ci "$iw8_dir" "Randgrid.sys" || true)
   if sil_iw8_use_gptk4; then
     return 0
   fi
   if [ -n "$iw8_driver_path" ]; then
-    iw8_error="IW8-Mod 1.64/1.67 with ${iw8_driver_path##*/} requires Apple GPTK 4. Import GPTK 4 and choose the default engine. FEX and legacy D3DMetal only support driverless builds such as 1.44."
+    iw8_error="IW8-Mod 1.64/1.67 with ${iw8_driver_path##*/} requires Apple GPTK 4. Import GPTK 4 and choose the default engine. FEX and legacy D3DMetal only support driverless builds such as 1.38 or 1.44."
     return 1
   fi
   if sil_iw8_use_fex; then
@@ -628,6 +1021,7 @@ sil_iw8_fex_stop() {
 # the hardware signature, memory scale, worker count and independent toggles.
 sil_iw8_fex_tune_config() {
   /usr/bin/python3 -I - "$@" <<'PY'
+import hashlib
 import os
 from pathlib import Path
 import stat
@@ -680,13 +1074,16 @@ try:
         os.close(folder)
         folder = child
     old = read(cfg.name)
+    user_graphics = set(read(".sil-iw8-user-graphics", optional=True).splitlines())
     if profile and tune != "0":
         previous = read(stamp, optional=True)
         options = read(ini, optional=True)
 except OSError:
     sys.exit(1)
 
-fresh = tune != "0" and (not profile or previous.rstrip("\r\n") != signature)
+old_digest = hashlib.sha256(old.encode("utf-8", "surrogateescape")).hexdigest() if old else ""
+user_edited = bool(old_digest) and f"{old_digest} {cfg.name}" in user_graphics
+fresh = tune != "0" and not user_edited and (not profile or previous.rstrip("\r\n") != signature)
 updates = {
     "-1202901244": render_res,
     "1950622058": render_res,
@@ -703,7 +1100,10 @@ updates = {
     "1607162157": "Off",
     "-1534246785": "Off",
 }
-updates.update({"-1956509584": "1"} if version == "1.44.0" else {"1847523626": "Enabled"})
+if version == "1.44.0":
+    updates["-1956509584"] = "1"
+elif version != "1.38.3":
+    updates["1847523626"] = "Enabled"
 if not fresh:
     # A v3 Verdansk preset may predate the sun shadow fix. Only fill in
     # the missing key. A player who set it to zero should keep that choice.
@@ -727,7 +1127,7 @@ if missing and new and not new.endswith(("\r", "\n")):
     new += newline
 save(cfg.name, old, new + "".join(missing))
 
-if fresh and profile:
+if (fresh or (user_edited and not previous.strip())) and profile:
     lines = options.splitlines() or ["// generated by Infinity Ward"]
     values = {"version": "1", "VideoMemoryScale": scale, "RendererWorkerCount": workers,
               "ConfigCloudStorageEnabled": "0"}
@@ -870,12 +1270,16 @@ sil_iw8_fex_play() {
     case "${udir##*/}" in Public) continue ;; esac
     docs_dir="$udir/Documents"
     if [ -L "$docs_dir" ]; then
-      rm -f "$docs_dir" && mkdir -p "$docs_dir/iw8-mod" "$docs_dir/Call of Duty Modern Warfare/players"
-      if [ "$iw8_profile_version" != 1.44.0 ] && [ -f "$HOME/Documents/iw8-mod/storage.ini" ] && [ ! -f "$docs_dir/iw8-mod/storage.ini" ]; then
+      rm -f "$docs_dir" && mkdir -p "$docs_dir/iw8-mod" \
+        "$docs_dir/Call of Duty Modern Warfare/players" \
+        "$docs_dir/Call of Duty Modern Warfare ($iw8_profile_version)/players"
+      if [ "$iw8_profile_version" != 1.44.0 ] && [ "$iw8_profile_version" != 1.38.3 ] && [ -f "$HOME/Documents/iw8-mod/storage.ini" ] && [ ! -f "$docs_dir/iw8-mod/storage.ini" ]; then
         cp "$HOME/Documents/iw8-mod/storage.ini" "$docs_dir/iw8-mod/storage.ini" 2>/dev/null || true
       fi
-    elif [ ! -d "$docs_dir" ]; then
-      mkdir -p "$docs_dir/iw8-mod" "$docs_dir/Call of Duty Modern Warfare/players"
+    else
+      mkdir -p "$docs_dir/iw8-mod" \
+        "$docs_dir/Call of Duty Modern Warfare/players" \
+        "$docs_dir/Call of Duty Modern Warfare ($iw8_profile_version)/players"
     fi
   done
 
@@ -1080,7 +1484,11 @@ sil_iw8_fex_play() {
 
   iw8_log="$home/logs/iw8mod.log"
   log_cap "$iw8_log"
-  printf '%s\n' "--- $(date) IW8-Mod Warzone [FEX + Mullion] ($iw8_dir) hw=${mem_gb}GB/${gpu_cores}gpu/${pcores}p workers=${workers} enc=${encode_threads} vram=${max_vram_mb}MB render=${render_pct}% budget=${mullion_budget} fexpatched=${fexdarwin_patched_active} mullionpatched=${mullion_patched_active} metalfx=${IW8MOD_METALFX:-0} perf=${IW8MOD_PERF_TUNE:-1}" >> "$iw8_log"
+  printf '%s\n' "--- $(date) IW8-Mod Warzone [FEX + Mullion] ($iw8_dir) build=${iw8_build_version:-unknown} manifest=${iw8_manifest_state:-missing} discord_dll=${iw8_discord_state:-absent} hw=${mem_gb}GB/${gpu_cores}gpu/${pcores}p workers=${workers} enc=${encode_threads} vram=${max_vram_mb}MB render=${render_pct}% budget=${mullion_budget} fexpatched=${fexdarwin_patched_active} mullionpatched=${mullion_patched_active} metalfx=${IW8MOD_METALFX:-0} perf=${IW8MOD_PERF_TUNE:-1}" >> "$iw8_log"
+  if [ "${iw8_discord_state:-}" = themida ]; then
+    printf '==> %s\n' "Warning: discord_game_sdk.dll appears Themida-packed and may stall startup on macOS."
+    printf 'WARNING: discord_game_sdk.dll appears Themida-packed and may stall startup.\n' >> "$iw8_log"
+  fi
   [ -n "$iw8_bat" ] && printf 'bat=%s args=%s\n' "$iw8_bat" "${iw8_args[*]}" >> "$iw8_log"
 
   # Optional extra user args from settings.conf
@@ -1486,9 +1894,9 @@ sil_iw8_crossarch_metal() {
   local mtl4_default=1 guard_default=0 precise=1 gen="${chip_gen:-1}"
   local fast_ir="${IW8MOD_D3DM_FAST_IR:-${IW8MOD_FAST_IR:-0}}"
   [[ "$gen" =~ ^[0-9]+$ ]] || gen=1
-  if [ "${iw8_profile_version:-}" = 1.44.0 ]; then
-    # Metal 4 stalled on M1 Pro in Verdansk. Preserve image quality on Metal 3
-    # and keep non-finite shader samples from spreading through HDR bloom.
+  if [ "${iw8_profile_version:-}" = 1.44.0 ] || [ "${iw8_profile_version:-}" = 1.38.3 ]; then
+    # Metal 4 stalled on M1 Pro in Verdansk and crashed on 1.38.3. Preserve
+    # image quality on Metal 3 and keep non-finite shader samples guarded.
     mtl4_default=0
     guard_default=1
   elif [ "$gen" -ge 2 ]; then
@@ -1545,7 +1953,7 @@ sil_iw8_rosetta_metal() {
     [ "$(sil_iw8_macos_major)" -ge 27 ] && mtl4_def=1
   fi
   [[ "$gen" =~ ^[0-9]+$ ]] || gen=1
-  if [ "${iw8_profile_version:-}" = 1.44.0 ] || [ "$gen" -ge 2 ]; then
+  if [ "${iw8_profile_version:-}" = 1.44.0 ] || [ "${iw8_profile_version:-}" = 1.38.3 ] || [ "$gen" -ge 2 ]; then
     # Verdansk 1.44 and M2/M3/M4/M5+ GPUs (Apple8+, where D3DMetal enables
     # IRCompilerEnableShaderDetection) keep Apple's D3DMetal bounds/NaN/Inf
     # defaults on so non-finite compute and texture samples cannot blow out
@@ -1708,8 +2116,8 @@ sil_iw8_crossarch_play() {
     mkdir -p "$docs_dir/iw8-mod" \
       "$docs_dir/Call of Duty Modern Warfare/players" \
       "$docs_dir/Call of Duty Modern Warfare ($iw8_profile_version)/players"
-    # Only the older builds share the old, unversioned storage.
-    [ "$iw8_profile_version" != 1.44.0 ] || continue
+    # Only the older unversioned Caldera/1.67 builds share the legacy storage.
+    [ "$iw8_profile_version" != 1.44.0 ] && [ "$iw8_profile_version" != 1.38.3 ] || continue
     if [ ! -f "$docs_dir/iw8-mod/storage.ini" ]; then
       for src_ini in \
         "$iw8_gptk4_prefix/drive_c/users/$ubase/Documents/iw8-mod/storage.ini" \
@@ -1979,24 +2387,37 @@ REG
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
   local ctrl_summary
   ctrl_summary=$(sil_ca_controller_log_summary "$iw8_ca_engine")
-  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${iw8_args[*]:-}" >> "$iw8_log"
+  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir build=${iw8_build_version:-unknown} manifest=${iw8_manifest_state:-missing} discord_dll=${iw8_discord_state:-absent} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${iw8_args[*]:-}" >> "$iw8_log"
   printf 'session log: %s\n' "$session_log" >> "$iw8_log"
+  if [ "${iw8_discord_state:-}" = themida ]; then
+    printf '==> %s\n' "Warning: discord_game_sdk.dll appears Themida-packed and may stall startup on macOS."
+    printf 'WARNING: discord_game_sdk.dll appears Themida-packed and may stall startup.\n' >> "$iw8_log"
+  fi
 
   if [ "$iw8_profile_version" = 1.44.0 ]; then
     printf '==> %s\n' "Opening Verdansk (CrossArch · Metal ${mtl_ver})…"
+  elif [ "$iw8_profile_version" = 1.38.3 ]; then
+    printf '==> %s\n' "Opening MW2019 1.38 (CrossArch · Metal ${mtl_ver})…"
   else
     printf '==> %s\n' "Starting MW2019 Warzone (IW8-Mod · Native ARM64 CrossArchitecture + Apple GPTK 4 Metal ${mtl_ver})…"
   fi
   local rc=0 ca_nop_dylib="$kit/payload/mw19/libmw19-crossarch-arm64.dylib"
   local reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-arm64.dylib"
-  local iw8_dyld="" ca_abi=""
+  local ds_dylib="$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib"
+  local sc_dylib="$kit/payload/dx12/libdx12-shader-cache-arm64.dylib"
+  local eff_sc_cap="${IW8MOD_MTL_CACHE_CAP_GB:-${SIL_MTL_CACHE_CAP_GB:-4}}"
+  local iw8_dyld="" ca_abi="" want_abi=""
   sil_iw8_watch_settings iw8mod "$wine_bin" "$iw8_log" "$iw8_profile_version"
   cd "$iw8_ca_prefix/drive_c/iw8mod" || die "Could not enter IW8-Mod game folder."
   if [ "${IW8MOD_CROSSARCH_NOP:-1}" != 0 ] && [ -f "$ca_nop_dylib" ]; then
-    if [ "$iw8_profile_version" = 1.44.0 ]; then
+    case "$iw8_profile_version" in
+      1.44.0) want_abi=wz144 ;;
+      1.38.3) want_abi=wz138 ;;
+    esac
+    if [ -n "$want_abi" ]; then
       . "$kit/tools/iw8-crossarch-abi.sh" || die "Missing ARM64EC compatibility check."
-      ca_abi=$(sil_iw8_crossarch_abi wz144 "$iw8_exe_name" "$iw8_ca_engine")
-      printf 'ARM64EC profile=%s bounds=%s sample_nan=%s flush_inf=%s\n' "${ca_abi:-standard}" "$D3DM_BOUNDS_CHECK" "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" >> "$iw8_log"
+      ca_abi=$(sil_iw8_crossarch_abi "$want_abi" "$iw8_exe_name" "$iw8_ca_engine")
+      printf 'ARM64EC profile=%s want=%s bounds=%s sample_nan=%s flush_inf=%s\n' "${ca_abi:-standard}" "$want_abi" "$D3DM_BOUNDS_CHECK" "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" >> "$iw8_log"
       sil_iw8_warn_gptk4_compat "$gptk4_ver" "$iw8_log" 1 "$ca_abi"
     else
       sil_iw8_warn_gptk4_compat "$gptk4_ver" "$iw8_log" 0 ""
@@ -2008,12 +2429,18 @@ REG
   if [ "${IW8MOD_REFLEX_SLEEP:-1}" != 0 ] && [ "${SIL_REFLEX_SLEEP:-1}" != 0 ] && [ -f "$reflex_dylib" ]; then
     iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$reflex_dylib"
   fi
+  if [ "${IW8MOD_DIRECT_SCANOUT:-1}" != 0 ] && [ "${SIL_DIRECT_SCANOUT:-1}" != 0 ] && [ -f "$ds_dylib" ]; then
+    iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$ds_dylib"
+  fi
+  if [ "$eff_sc_cap" != 0 ] && [ "${SIL_MTL_CACHE_CAP_GB:-4}" != 0 ] && [ -f "$sc_dylib" ]; then
+    iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$sc_dylib"
+  fi
   local iw8_attempt=1
   : > "$session_log"
   while :; do
     rc=0
     if [ -n "$iw8_dyld" ]; then
-      SIL_REFLEX_APP=iw8mod SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" DYLD_INSERT_LIBRARIES="$iw8_dyld" \
+      SIL_REFLEX_APP=iw8mod SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$iw8_dyld" \
         MW19_SKIP_TESS="${IW8MOD_SKIP_TESS:-${MW19_SKIP_TESS:-1}}" \
         MW19_BINK_FIX="${IW8MOD_BINK_FIX:-${MW19_BINK_FIX:-1}}" \
         "$wine_bin" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} >> "$session_log" 2>&1 || rc=$?
@@ -2124,7 +2551,7 @@ sil_iw8_gptk4_play() {
       rm -f "$docs_dir" && mkdir -p "$docs_dir/iw8-mod" \
         "$docs_dir/Call of Duty Modern Warfare/players" \
         "$docs_dir/Call of Duty Modern Warfare ($iw8_profile_version)/players"
-      if [ "$iw8_profile_version" != 1.44.0 ] && [ -f "$HOME/Documents/iw8-mod/storage.ini" ] && [ ! -f "$docs_dir/iw8-mod/storage.ini" ]; then
+      if [ "$iw8_profile_version" != 1.44.0 ] && [ "$iw8_profile_version" != 1.38.3 ] && [ -f "$HOME/Documents/iw8-mod/storage.ini" ] && [ ! -f "$docs_dir/iw8-mod/storage.ini" ]; then
         cp "$HOME/Documents/iw8-mod/storage.ini" "$docs_dir/iw8-mod/storage.ini" 2>/dev/null || true
       fi
     else
@@ -2345,12 +2772,18 @@ REG
   rosetta_wz144=$(sil_iw8_rosetta_wz144)
   local ctrl_summary
   ctrl_summary=$(sil_ca_controller_log_summary "$iw8_gptk4_engine")
-  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} wz144=${rosetta_wz144} binkfix=${MW19_BINK_FIX} fragnan=${MW19_FLUSH_FRAG_NAN} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} maxfps=${D3DM_MAX_FPS:-auto} args=${iw8_args[*]:-}" >> "$iw8_log"
+  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir build=${iw8_build_version:-unknown} manifest=${iw8_manifest_state:-missing} discord_dll=${iw8_discord_state:-absent} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} wz144=${rosetta_wz144} binkfix=${MW19_BINK_FIX} fragnan=${MW19_FLUSH_FRAG_NAN} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} maxfps=${D3DM_MAX_FPS:-auto} args=${iw8_args[*]:-}" >> "$iw8_log"
   printf 'session log: %s\n' "$session_log" >> "$iw8_log"
+  if [ "${iw8_discord_state:-}" = themida ]; then
+    printf '==> %s\n' "Warning: discord_game_sdk.dll appears Themida-packed and may stall startup on macOS."
+    printf 'WARNING: discord_game_sdk.dll appears Themida-packed and may stall startup.\n' >> "$iw8_log"
+  fi
   sil_iw8_warn_gptk4_compat "$gptk4_ver" "$iw8_log" 0 ""
 
   if [ "$iw8_profile_version" = 1.44.0 ]; then
     printf '==> %s\n' "Opening Verdansk (Rosetta 2 · Metal ${mtl_ver})…"
+  elif [ "$iw8_profile_version" = 1.38.3 ]; then
+    printf '==> %s\n' "Opening MW2019 1.38 (Rosetta 2 · Metal ${mtl_ver})…"
   else
     printf '==> %s\n' "Starting MW2019 Warzone (IW8-Mod · Native Rosetta 2 + Apple GPTK 4 Metal ${mtl_ver})…"
   fi
@@ -2478,12 +2911,16 @@ sil_iw8_play() {
     case "${udir##*/}" in Public) continue ;; esac
     docs_dir="$udir/Documents"
     if [ -L "$docs_dir" ]; then
-      rm -f "$docs_dir" && mkdir -p "$docs_dir/iw8-mod" "$docs_dir/Call of Duty Modern Warfare/players"
-      if [ "$iw8_profile_version" != 1.44.0 ] && [ -f "$HOME/Documents/iw8-mod/storage.ini" ] && [ ! -f "$docs_dir/iw8-mod/storage.ini" ]; then
+      rm -f "$docs_dir" && mkdir -p "$docs_dir/iw8-mod" \
+        "$docs_dir/Call of Duty Modern Warfare/players" \
+        "$docs_dir/Call of Duty Modern Warfare ($iw8_profile_version)/players"
+      if [ "$iw8_profile_version" != 1.44.0 ] && [ "$iw8_profile_version" != 1.38.3 ] && [ -f "$HOME/Documents/iw8-mod/storage.ini" ] && [ ! -f "$docs_dir/iw8-mod/storage.ini" ]; then
         cp "$HOME/Documents/iw8-mod/storage.ini" "$docs_dir/iw8-mod/storage.ini" 2>/dev/null || true
       fi
     elif [ ! -d "$docs_dir" ]; then
-      mkdir -p "$docs_dir/iw8-mod" "$docs_dir/Call of Duty Modern Warfare/players"
+      mkdir -p "$docs_dir/iw8-mod" \
+        "$docs_dir/Call of Duty Modern Warfare/players" \
+        "$docs_dir/Call of Duty Modern Warfare ($iw8_profile_version)/players"
     fi
   done
 

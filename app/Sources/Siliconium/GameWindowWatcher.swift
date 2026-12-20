@@ -304,7 +304,7 @@ enum Paths {
     static let usesIsolatedHome: Bool = {
         !isCustomHome && hasWineUnsafeComponent(FileManager.default.homeDirectoryForCurrentUser.path)
     }()
-    private static func darwinUserCacheDir() -> String? {
+    static func darwinUserCacheDir() -> String? {
         let len = confstr(_CS_DARWIN_USER_CACHE_DIR, nil, 0)
         guard len > 0 else { return nil }
         var buf = [CChar](repeating: 0, count: len)
@@ -368,7 +368,21 @@ enum Paths {
         if isCustomHome || usesIsolatedHome {
             env["SIL_HOME"] = home.path
         }
-        env["SIL_INPUT_MONITORING"] = BluetoothControllerAccess.isGranted ? "1" : "0"
+        let controllers = BluetoothControllerAccess.connectedAll()
+        let imGranted = BluetoothControllerAccess.isGranted
+        env["SIL_INPUT_MONITORING"] = imGranted ? "1" : "0"
+        env["SIL_CONTROLLER_CONNECTED"] = controllers.isEmpty ? "0" : "1"
+        env["SIL_CONTROLLERS"] = ControllerDiagnostics.summary(
+            controllers: controllers,
+            location: BluetoothControllerAccess.appLocation,
+            inputMonitoringGranted: imGranted,
+            accessibilityGranted: BluetoothControllerAccess.isAccessibilityGranted
+        )
+        let micPolicy = MicPermissionPolicy.parse(Settings.load()["MIC_PERMISSION_POLICY"])
+        env["SIL_MIC_CAPTURE"] = ControllerDiagnostics.silMicCaptureEnvValue(
+            auth: MicrophoneAccess.state,
+            policy: micPolicy
+        )
         for (k, v) in extra { env[k] = v }
         return env
     }

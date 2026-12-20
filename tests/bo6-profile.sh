@@ -95,9 +95,11 @@ MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) MOCK_PCORES=8 MOCK_GPU=16 bo6_plan_d
 MOCK_CPU="Apple M1 Pro" bo6_graphics
 [ "$gpu_tier/$gpu_score/$workers/$gpu_upload_heaps/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$target_res" = "1/160/6/false/0.480000/Medium/1/High Quality/Low/Balanced/aniso 16x/1920 1080" ] || \
   fail "M1 Pro 16GB mismatch: $gpu_tier/$gpu_score/$workers/$gpu_upload_heaps/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$target_res"
-[ "$WINE_METAL_MAX_DRAWABLES/$D3DM_MTL4/$D3DM_ENABLE_METALFX/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_EXE_OVERRIDE" = "3/1/1/1/0/0/gotg.exe" ] || \
+[ "$WINE_METAL_MAX_DRAWABLES/$D3DM_MTL4/$D3DM_ENABLE_METALFX/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_EXE_OVERRIDE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS" = "3/1/1/1/0/0/gotg.exe/0" ] || \
   fail "M1 Pro 16GB graphics mismatch"
-[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1" ] || \
+sbm_part=""
+[ -f "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" ] && sbm_part=".sbm100"
+[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.rgb0" ] || \
   fail "M1 Pro 16GB cache suffix mismatch: $DIRHELPER_USER_DIR_SUFFIX"
 [ -z "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] || \
   fail "LLVM/AIR experimental vars should be unset by default"
@@ -113,7 +115,7 @@ MOCK_CPU="Apple M3 Pro" MOCK_MEM=$((16*GB)) MOCK_PCORES=6 MOCK_GPU=18 bo6_plan_d
 MOCK_CPU="Apple M3 Pro" bo6_graphics
 [ "$gpu_tier/$workers/$vram_scale/$vt_mem_mode/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$vol_q/$target_res" = "2/4/0.480000/Medium/High Quality/Medium/Maximum Quality/aniso 16x/Off/QUALITY_LOW/2560 1440" ] || \
   fail "M3 Pro 16GB decoupled mismatch: $gpu_tier/$workers/$vram_scale/$vt_mem_mode/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$vol_q/$target_res"
-[ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.bo6.crossarch.mtl1.bc1.nan1" ] || \
+[ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.nan1.rgb0" ] || \
   fail "M3 Pro nan/cache mismatch: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX"
 
 # 1d2. M4 Pro 24GB (20GPU, 10P) — 24GB unlocks Large VT + TextureQuality=0 + 0.60 VRAM
@@ -148,15 +150,36 @@ MOCK_CPU="Apple M1 Pro" BO6_MAX_DRAWABLES=2 bo6_graphics
 MOCK_CPU="Apple M1 Pro" BO6_CA_DRAWABLES=3 BO6_MAX_DRAWABLES=2 bo6_graphics
 [ "$WINE_METAL_MAX_DRAWABLES" = "3" ] || fail "BO6_CA_DRAWABLES should take precedence over BO6_MAX_DRAWABLES"
 MOCK_CPU="Apple M3 Max" BO6_D3DM_FAST_IR=1 bo6_graphics
-[ "$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.bo6.crossarch.mtl1.bc0" ] || \
+[ "$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.bo6.crossarch.mtl1.bc0.rgb0" ] || \
   fail "BO6_D3DM_FAST_IR=1 mismatch: $D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$DIRHELPER_USER_DIR_SUFFIX"
 MOCK_CPU="Apple M1 Pro" MOCK_MACOS="26.5" bo6_graphics
-[ "$D3DM_MTL4/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.bo6.crossarch.mtl0.bc1" ] || \
+[ "$D3DM_MTL4/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.bo6.crossarch.mtl0.bc1${sbm_part}.rgb0" ] || \
   fail "macOS <27 did not force D3DM_MTL4=0"
 MOCK_CPU="Apple M1 Pro" BO6_AIR_DISCARD_NORETURN=1 BO6_SKIP_TESS=1 BO6_FLUSH_FRAG_NAN=0 bo6_graphics
-[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.ov1.nt1.opt1" ] || \
+[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.ov1.nt1.opt1.rgb0" ] || \
   fail "cache suffix flags mismatch: $DIRHELPER_USER_DIR_SUFFIX"
-pass "bo6_graphics toggles, BO6_CA_DRAWABLES precedence, fast-IR, macOS<27, and cache suffixes"
+# Explicit Metal 4 optimizer interposer presence / opt-out / sanitization / RGB32=1 checks
+bo6_m4_kit="$tmp/bo6-m4-kit"
+mkdir -p "$bo6_m4_kit/payload/dx12"
+: > "$bo6_m4_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
+(
+  kit="$bo6_m4_kit"
+  MOCK_CPU="Apple M1 Pro" bo6_graphics
+  [ "$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${SIL_BC_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}/$DIRHELPER_USER_DIR_SUFFIX" = "0/0x100/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0" ] || \
+    fail "BO6 m4opt default mismatch: $DIRHELPER_USER_DIR_SUFFIX"
+  MOCK_CPU="Apple M1 Pro" BO6_BC_STAGE_MASK="cs,fs" BO6_MTLFX_REACTIVE_MODE=1 bo6_graphics
+  [ "${SIL_BC_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}/$DIRHELPER_USER_DIR_SUFFIX" = "cs,fs/1/io.siliconium.bo6.crossarch.mtl1.bc1.sbmcs_fs.rgb0" ] || \
+    fail "BO6 custom stage mask mismatch: $DIRHELPER_USER_DIR_SUFFIX"
+  MOCK_CPU="Apple M1 Pro" BO6_STAGE_BC=0 BO6_MTLFX_REACTIVE_MODE=off BO6_D3DM_RGB32_TYPED_BUFFERS=1 bo6_graphics
+  [ "$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.rgb1" ] || \
+    fail "BO6 m4opt opt-outs mismatch: $DIRHELPER_USER_DIR_SUFFIX"
+  unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS
+  kit="$tmp/empty-kit"
+  MOCK_CPU="Apple M1 Pro" bo6_graphics
+  [ "${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.rgb0" ] || \
+    fail "BO6 fail-closed without dylib mismatch: $DIRHELPER_USER_DIR_SUFFIX"
+)
+pass "bo6_graphics toggles, Metal 4 opt stage-BC/reactive/RGB32 cache isolation, BO6_CA_DRAWABLES precedence, fast-IR, macOS<27, and cache suffixes"
 
 # 3. Display planning & BO6_RES validation
 MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) MOCK_PCORES=8 MOCK_GPU=16 STEAM_BO6_DISPLAY_MODE=0 bo6_plan_display
@@ -346,7 +369,7 @@ assert "VolumetricQuality@0;25292 = Low // one of [Low, Medium, High]" in t1, t1
 assert "SSRQuality@0;58437 = Off // one of [Off, Low, Normal, High]" in t1, t1
 assert 'AATechniquePreferred@0;4725 = "DLSS" // one of ["Off", "SMAA", "DLSS", "Filmic SMAA T2x"]' in t1, t1
 assert 'DLSSPerfMode@0;27441;8284 = "Balanced" // one of ["Ultra Performance", "Maximum Performance", "Balanced", "Maximum Quality"]' in t1, t1
-assert "DLSSSharpness@0;14317;40397 = 0.800000 // 0.000000 to 1.000000" in t1, t1
+assert "DLSSSharpness@0;14317;40397 = 0.000000 // 0.000000 to 1.000000" in t1, t1
 assert "NvidiaReflex@0;33761;11445 = Enabled // one of Disabled, Enabled, Enabled + boost" in t1, t1
 assert "DLSSFrameGeneration@0 = false // false or true" in t1, t1
 assert "FSRFrameInterpolation@0 = false // false or true" in t1, t1
@@ -586,7 +609,7 @@ grep -q 'SustainabilityMenuSceneResolution@0;15538;11445 = full' "$sp/s.1.0.cod2
 grep -q 'TextureFilter@0;63279;8284 = aniso 16x' "$sp/s.1.0.cod24.txt" || fail "untouched TextureFilter not upgraded to aniso 16x"
 grep -q 'ModelQuality@0;15002;43096 = High Quality' "$sp/s.1.0.cod24.txt" || fail "untouched ModelQuality not upgraded to High Quality"
 grep -q 'ShadowQuality@0;3981;58629 = Low' "$sp/s.1.0.cod24.txt" || fail "untouched ShadowQuality not upgraded to Low"
-grep -q 'DLSSSharpness@0;14317;40397 = 0.800000' "$sp/s.1.0.cod24.txt" || fail "untouched DLSSSharpness not upgraded to 0.800000"
+grep -q 'DLSSSharpness@0;14317;40397 = 0.000000' "$sp/s.1.0.cod24.txt" || fail "untouched DLSSSharpness not upgraded to 0.000000"
 grep -q 'NvidiaReflex@0;33761;11445 = Enabled' "$sp/s.1.0.cod24.txt" || fail "untouched NvidiaReflex not upgraded to Enabled"
 grep -q 'DLSSPerfMode@0;27441;8284 = Balanced' "$sp/s.1.0.cod24.txt" || fail "untouched DLSSPerfMode not upgraded to Balanced"
 grep -q 'GPUUploadHeaps@0 = false' "$sp/s.1.0.cod24.txt" || fail "untouched GPUUploadHeaps not tuned"
@@ -648,13 +671,41 @@ grep -Fq 'TextureQuality@0;61129;7764 = 0 ' "$sp_v1/s.1.0.cod24.txt" || fail "v1
 grep -Fq 'ModelQuality@0;15002;43096 = Medium Quality ' "$sp_v1/s.1.0.cod24.txt" || fail "v1->v2 clobbered user ModelQuality edit"
 grep -Fq 'MaxFpsInMenu@0;13305;27917 = 90 ' "$sp_v1/s.1.0.cod24.txt" || fail "v1->v2 clobbered user MaxFpsInMenu edit"
 grep -Fq 'DisplayMode@0;22564;11445 = Fullscreen borderless window ' "$sp_v1/s.1.0.cod24.txt" || fail "v1->v2 altered DisplayMode"
-[ -f "$pfx_v1/.sil-bo6-preset-v2" ] && grep -qx 'bo6-v2:M1:16g:16g:s160:t1:8p:w6:v0.480000' "$pfx_v1/.sil-bo6-preset-v2" || \
-  fail "v1->v2 did not stamp .sil-bo6-preset-v2"
-[ ! -e "$pfx_v1/.sil-bo6-preset-v1" ] || fail "v1->v2 did not remove legacy .sil-bo6-preset-v1"
-# Ensure bo6_snapshot_fresh_defaults respects .sil-bo6-preset-v2 and does not create a fresh snapshot
+[ -f "$pfx_v1/.sil-bo6-preset-v3" ] && grep -qx 'bo6-v3:M1:16g:16g:s160:t1:8p:w6:v0.480000' "$pfx_v1/.sil-bo6-preset-v3" || \
+  fail "v1->v3 did not stamp .sil-bo6-preset-v3"
+[ ! -e "$pfx_v1/.sil-bo6-preset-v1" ] || fail "v1->v3 did not remove legacy .sil-bo6-preset-v1"
+# Ensure bo6_snapshot_fresh_defaults respects .sil-bo6-preset-v3 and does not create a fresh snapshot
 bo6_snapshot_fresh_defaults "$pfx_v1" 1
-[ ! -e "$pfx_v1/.sil-bo6-initial-v1.json" ] || fail "bo6_snapshot_fresh_defaults ignored .sil-bo6-preset-v2"
-pass "non-destructive bo6-v1 -> bo6-v2 migration upgrades untouched defaults while preserving all user edits"
+[ ! -e "$pfx_v1/.sil-bo6-initial-v1.json" ] || fail "bo6_snapshot_fresh_defaults ignored .sil-bo6-preset-v3"
+
+# 7b. Non-destructive .sil-bo6-preset-v2 -> .sil-bo6-preset-v3 migration:
+#     exact old DLSSSharpness 0.800000 -> 0.000000 while custom user sharpness (0.350000) survives untouched!
+pfx_v2a="$tmp/prefix-v2-default"
+sp_v2a="$pfx_v2a/drive_c/users/player/Documents/Call of Duty/players"
+mkdir -p "$sp_v2a"
+printf 'bo6-v2:M1:16g:16g:s160:t1:8p:w6:v0.480000\n' > "$pfx_v2a/.sil-bo6-preset-v2"
+cat > "$sp_v2a/s.1.0.cod24.txt" <<'TXT'
+ShaderQuality@0;19450 = Low // one of [Default, Medium, Low]
+DLSSSharpness@0;14317;40397 = 0.800000 // 0.000000 to 1.000000
+TextureQuality@0;61129;7764 = 0 // 0 to 3
+TXT
+bo6_tune_prefix "$pfx_v2a"
+grep -Fq 'DLSSSharpness@0;14317;40397 = 0.000000 ' "$sp_v2a/s.1.0.cod24.txt" || fail "v2->v3 did not migrate untouched DLSSSharpness 0.800000 -> 0.000000"
+grep -Fq 'TextureQuality@0;61129;7764 = 0 ' "$sp_v2a/s.1.0.cod24.txt" || fail "v2->v3 clobbered user TextureQuality=0"
+[ -f "$pfx_v2a/.sil-bo6-preset-v3" ] && [ ! -e "$pfx_v2a/.sil-bo6-preset-v2" ] || fail "v2->v3 stamp transition failed"
+
+pfx_v2b="$tmp/prefix-v2-custom"
+sp_v2b="$pfx_v2b/drive_c/users/player/Documents/Call of Duty/players"
+mkdir -p "$sp_v2b"
+printf 'bo6-v2:M1:16g:16g:s160:t1:8p:w6:v0.480000\n' > "$pfx_v2b/.sil-bo6-preset-v2"
+cat > "$sp_v2b/s.1.0.cod24.txt" <<'TXT'
+ShaderQuality@0;19450 = Low // one of [Default, Medium, Low]
+DLSSSharpness@0;14317;40397 = 0.350000 // 0.000000 to 1.000000
+TXT
+bo6_tune_prefix "$pfx_v2b"
+grep -Fq 'DLSSSharpness@0;14317;40397 = 0.350000 ' "$sp_v2b/s.1.0.cod24.txt" || fail "v2->v3 clobbered custom DLSSSharpness=0.350000"
+[ -f "$pfx_v2b/.sil-bo6-preset-v3" ] && [ ! -e "$pfx_v2b/.sil-bo6-preset-v2" ] || fail "v2->v3 custom stamp transition failed"
+pass "non-destructive bo6-v1/v2 -> bo6-v3 migration (incl. exact DLSSSharpness 0.8->0.0 while preserving custom edits)"
 
 # 8. Symlink safety: never modify symlinked config, Documents, or prefix
 outside="$tmp/outside.txt"
@@ -670,5 +721,39 @@ ln -s "$pfx_sym" "$pfx_link"
 bo6_tune_prefix "$pfx_link"
 grep -q 'ShaderQuality@0;19450 = Default' "$outside" || fail "symlinked prefix traversed!"
 pass "symlink safety guards protect files outside prefix"
+
+# 9. Zero Xcode CLT / python3 dependency check (static audit + shadowed failing python3 in PATH)
+for src in "$kit/bo6.sh" "$kit/tools/bo6-profile.sh" "$kit/tools/bo6-crossarch.sh" "$kit/tools/bo6-crossarch-abi.sh"; do
+  [ -f "$src" ] || continue
+  if grep -nE 'python3?' "$src" >/dev/null 2>&1; then
+    fail "forbidden python3 reference found in $src: $(grep -nE 'python3?' "$src")"
+  fi
+done
+nopy_bin="$tmp/no-python-bin"
+mkdir -p "$nopy_bin"
+cat > "$nopy_bin/python3" <<'STUB'
+#!/bin/sh
+echo "FAIL: python3 stub invoked" >&2
+exit 99
+STUB
+cp "$nopy_bin/python3" "$nopy_bin/python"
+chmod +x "$nopy_bin/python3" "$nopy_bin/python"
+pfx_nopy="$tmp/prefix-nopy"
+nopy_dir="$pfx_nopy/drive_c/users/player/Documents/Call of Duty/players"
+mkdir -p "$nopy_dir/77"
+printf 'VideoMemoryScale@0;59710 = 0.850000 // 0.000000 to 2.000000\r\nGPUUploadHeaps@0 = true // false or true\r\n' > "$nopy_dir/s.1.0.cod24.txt"
+printf 'WindowsSonicEnable@0 = true // false or true\r\n' > "$nopy_dir/77/g.1.0.l.txt"
+(
+  PATH="$nopy_bin:$PATH"
+  MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) MOCK_PCORES=8 MOCK_GPU=16 bo6_plan_display
+  MOCK_CPU="Apple M1 Pro" bo6_graphics
+  bo6_snapshot_fresh_defaults "$pfx_nopy" 1
+  [ -f "$pfx_nopy/.sil-bo6-initial-v1.json" ] || fail "bo6_snapshot_fresh_defaults failed under shadowed python3"
+  bo6_tune_prefix "$pfx_nopy"
+)
+grep -Fq 'VideoMemoryScale@0;59710 = 0.480000 ' "$nopy_dir/s.1.0.cod24.txt" || fail "bo6_tune_prefix failed under shadowed python3"
+grep -Fq 'GPUUploadHeaps@0 = false ' "$nopy_dir/s.1.0.cod24.txt" || fail "bo6_tune_prefix GPUUploadHeaps failed under shadowed python3"
+grep -Fq 'WindowsSonicEnable@0 = false ' "$nopy_dir/77/g.1.0.l.txt" || fail "bo6_tune_prefix audio failed under shadowed python3"
+pass "zero Xcode CLT / python3 dependency verified statically and under shadowed failing python3"
 
 echo "ALL BO6 PROFILE & CONFIG TUNER CHECKS PASSED"

@@ -22,6 +22,7 @@
 #   uninstall.sh coldwar reset Cold War's runtime, T9 Mod Manager and caches,
 #                       keep the chosen folder
 #   uninstall.sh bo6    reset Black Ops 6's runtime and caches, keep the chosen folder
+#   uninstall.sh mw4    reset Modern Warfare 4's runtime and caches, keep the chosen folder
 #   uninstall.sh iw6    forget the Ghosts folder and trash its campaign prefix
 #   uninstall.sh boiii  forget the Black Ops III (Windows) folder
 #   uninstall.sh bo2s   Black Ops II campaign through Steam: Steam's prefix
@@ -86,7 +87,7 @@ stop_iw8_server() {  # <prefix> <engine> [fallback engine]
   done
 }
 
-trash_iw8_metal() {  # <mw19|iw8mod|iw8mod.144>
+trash_iw8_metal() {  # <mw19|iw8mod|iw8mod.144|iw8mod.138>
   local root id p
   [ -n "${1:-}" ] || return 0
   root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
@@ -174,7 +175,7 @@ trash_mw4_metal() {
 
 trash_iw8_engine() {
   local p
-  for p in "$1" "$1.old" "$1.new" "$1".tmp.?????? "$1.pid"; do trash "$p"; done
+  for p in "$1" "$1.old" "$1.old".* "$1.new" "$1".tmp.?????? "$1.pid" "$1.lock"; do trash "$p"; done
 }
 
 case "${1:-}" in
@@ -323,21 +324,26 @@ iw8mod|mw19)
     # This is the runtime reset action. Users can launch again from OWN_MW19_DIR.
     forget '[[:space:]]*MW19_[A-Z0-9_]*[[:space:]]*' '[[:space:]]*STEAM_MW19_[A-Z0-9_]*[[:space:]]*'
   else
-    # Stop 1.44 with the same engines before moving any shared runtime.
+    # Stop 1.44 and 1.38 with the same engines before moving any shared runtime.
     stop_iw8_server "$home/prefix-iw8-144" "$home/cache/iw8-gptk4-engine" "$home/engine"
+    stop_iw8_server "$home/prefix-iw8-138" "$home/cache/iw8-gptk4-engine" "$home/engine"
     stop_iw8_server "$home/prefix-iw8-crossarch-144" "$home/cache/iw8-crossarch-engine"
+    stop_iw8_server "$home/prefix-iw8-crossarch-138" "$home/cache/iw8-crossarch-engine"
     if is_default_home; then
       pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
       pkill -TERM -f 'iw8-fex-engine/MetalSharp-Wine\.app' 2>/dev/null || true
     fi
     forget '[[:space:]]*IW8MOD_[A-Z0-9_]*[[:space:]]*'
     trash "$home/prefix-iw8-144"
+    trash "$home/prefix-iw8-138"
     trash "$home/prefix-iw8-crossarch-144"
-    for fex_prefix in "$home/prefix-iw8-fex" "$home/prefix-iw8-fex-144"; do
+    trash "$home/prefix-iw8-crossarch-138"
+    for fex_prefix in "$home/prefix-iw8-fex" "$home/prefix-iw8-fex-144" "$home/prefix-iw8-fex-138"; do
       trash "$fex_prefix"
       trash "$fex_prefix.linuxhost-home"
     done
     trash_iw8_metal iw8mod.144
+    trash_iw8_metal iw8mod.138
     trash_iw8_engine "$home/cache/iw8-engine"
     trash_iw8_engine "$home/cache/iw8-fex-engine"
     trash "$home/logs/iw8-linuxhost"
@@ -482,8 +488,10 @@ all)
   stop_iw8_server "$home/prefix-mw19-crossarch" "$home/cache/mw19-crossarch-engine"
   stop_iw8_server "$home/prefix-iw8" "$home/cache/iw8-gptk4-engine" "$home/engine"
   stop_iw8_server "$home/prefix-iw8-144" "$home/cache/iw8-gptk4-engine" "$home/engine"
+  stop_iw8_server "$home/prefix-iw8-138" "$home/cache/iw8-gptk4-engine" "$home/engine"
   stop_iw8_server "$home/prefix-iw8-crossarch" "$home/cache/iw8-crossarch-engine"
   stop_iw8_server "$home/prefix-iw8-crossarch-144" "$home/cache/iw8-crossarch-engine"
+  stop_iw8_server "$home/prefix-iw8-crossarch-138" "$home/cache/iw8-crossarch-engine"
   stop_iw8_server "$home/prefix-coldwar-crossarch" "$home/cache/coldwar-crossarch-engine"
   stop_iw8_server "$home/prefix-coldwar-native" "$home/engine"
   stop_iw8_server "$home/prefix-bo6-crossarch" "$home/cache/bo6-crossarch-engine"
@@ -493,8 +501,8 @@ all)
   step "Removing the engine, Plutonium, Direct3D 12 runtimes and settings"
   for d in engine prefix prefix-iw6 battlenet \
            prefix-mw19-native prefix-mw19-crossarch \
-           prefix-iw8 prefix-iw8-144 prefix-iw8-crossarch prefix-iw8-crossarch-144 \
-           prefix-iw8-fex prefix-iw8-fex.linuxhost-home prefix-iw8-fex-144 prefix-iw8-fex-144.linuxhost-home \
+           prefix-iw8 prefix-iw8-144 prefix-iw8-138 prefix-iw8-crossarch prefix-iw8-crossarch-144 prefix-iw8-crossarch-138 \
+           prefix-iw8-fex prefix-iw8-fex.linuxhost-home prefix-iw8-fex-144 prefix-iw8-fex-144.linuxhost-home prefix-iw8-fex-138 prefix-iw8-fex-138.linuxhost-home \
            prefix-coldwar-crossarch prefix-coldwar-native \
            prefix-bo6-crossarch \
            prefix-bo7-native prefix-bo7-crossarch prefix-bo7-fex prefix-bo7-fex.linuxhost-home \
@@ -514,6 +522,7 @@ all)
   trash_iw8_metal mw19
   trash_iw8_metal iw8mod
   trash_iw8_metal iw8mod.144
+  trash_iw8_metal iw8mod.138
   trash_coldwar_metal
   trash_bo6_metal
   trash_bo7_metal

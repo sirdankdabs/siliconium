@@ -75,6 +75,7 @@ sil_dx12_detect_hw() {   # [tier4_threshold] [fallback_mode]
     hw_detected=0
   fi
 
+  local nperf=0 plevel=1 pl_name="" pl_cpu=""
   if [ "$mode" = "strict" ]; then
     # Total physical core count includes efficiency cores; strict mode reads P-cores only.
     raw_pcores=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || true)
@@ -91,6 +92,26 @@ sil_dx12_detect_hw() {   # [tier4_threshold] [fallback_mode]
     else
       pcores=8
       hw_detected=0
+    fi
+  fi
+  # Future 3-tier Apple Silicon chips (e.g. Super + Performance + Efficiency):
+  # add non-Efficiency perf levels when hw.nperflevels >= 3 without altering 2-level M1-M4 Macs.
+  if [ "$hw_detected" = 1 ] || [[ "$raw_pcores" =~ ^[1-9][0-9]{0,2}$ ]]; then
+    nperf=$(sysctl -n hw.nperflevels 2>/dev/null || true)
+    if [[ "$nperf" =~ ^[1-9][0-9]*$ ]] && [ "$nperf" -ge 3 ]; then
+      while [ "$plevel" -lt "$nperf" ]; do
+        pl_name=$(sysctl -n "hw.perflevel${plevel}.name" 2>/dev/null || true)
+        case "$pl_name" in
+          *[Ee]fficiency*|*[Ee]co*|"") ;;
+          *)
+            pl_cpu=$(sysctl -n "hw.perflevel${plevel}.physicalcpu" 2>/dev/null || true)
+            if [[ "$pl_cpu" =~ ^[1-9][0-9]{0,2}$ ]]; then
+              pcores=$((pcores + pl_cpu))
+            fi
+            ;;
+        esac
+        plevel=$((plevel + 1))
+      done
     fi
   fi
 

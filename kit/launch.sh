@@ -258,12 +258,25 @@ focus_helper() {
   focus_pid=$!
   add_exit_hook stop_focus_helper
 }
+prefix_wineserver_alive() {   # <prefix>
+  local pfx="${1:-${WINEPREFIX:-}}" pfx_real="" dev="" ino="" sdir=""
+  [ -n "$pfx" ] && [ -d "$pfx" ] && [ ! -L "$pfx" ] || return 1
+  pfx_real=$(cd -P -- "$pfx" 2>/dev/null && pwd -P) || pfx_real="$pfx"
+  read -r dev ino < <(/usr/bin/stat -f '%d %i' "$pfx_real" 2>/dev/null) || return 1
+  case "$dev:$ino" in ''|*[!0-9:]*) return 1 ;; esac
+  sdir=$(printf '/private/tmp/.wine-%s/server-%x-%x' "$(/usr/bin/id -u)" "$dev" "$ino")
+  [ -S "$sdir/socket" ] || return 1
+  /usr/sbin/lsof -t "$sdir/lock" >/dev/null 2>&1
+}
 reap_orphan_winedevices() {   # <prefix>
-  local pfx=${1:-$WINEPREFIX} pid cwd
-  [ -n "$pfx" ] || return 0
-  for pid in $(pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe' 2>/dev/null || true); do
-    cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
-    case "$cwd/" in "$pfx/"*) kill -KILL "$pid" 2>/dev/null || true ;; esac
+  local pfx="${1:-${WINEPREFIX:-}}" pfx_real="" pid="" cwd=""
+  [ -n "$pfx" ] && [ -d "$pfx" ] && [ ! -L "$pfx" ] || return 0
+  pfx_real=$(cd -P -- "$pfx" 2>/dev/null && pwd -P) || pfx_real="$pfx"
+  pfx_real=${pfx_real%/}
+  [ -n "$pfx_real" ] && [ "$pfx_real" != "/" ] || return 0
+  for pid in $(/usr/bin/pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe' 2>/dev/null || true); do
+    cwd=$(/usr/sbin/lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+    case "$cwd/" in "$pfx_real/"*) kill -KILL "$pid" 2>/dev/null || true ;; esac
   done
 }
 stop_all() { "$WINESERVER" -k 2>/dev/null; "$WINESERVER" -w 2>/dev/null; reap_orphan_winedevices "$WINEPREFIX"; }
@@ -349,19 +362,21 @@ game=${1:-}; mode=${2:-}
   if [ -f "$kit/mw4.sh" ] && { [ -d "$home/prefix-mw4-crossarch" ] || [ -f "$home/cache/mw4-crossarch/launch.pid" ]; }; then
     SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/mw4.sh" stop || true
   fi
-  # Both IW8-Mod versions share Wine, but keep separate prefix servers.
+  # IW8-Mod versions share Wine, but keep separate prefix servers.
   # The FEX prefixes use the shared MetalSharp host stopped above.
-  for pfx in "$home/prefix-iw8" "$home/prefix-iw8-144"; do
+  for pfx in "$home/prefix-iw8" "$home/prefix-iw8-144" "$home/prefix-iw8-138"; do
     [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
     WINEPREFIX="$pfx" "$WINESERVER" -k 2>/dev/null || true
     reap_orphan_winedevices "$pfx"
   done
   # Use the matching Wine 12 ARM64 server for every CrossArch prefix (covers
   # prefixes whose dedicated script was not present or already skipped).
-  for pfx in "$home/prefix-bo7-crossarch" "$home/prefix-mw4-crossarch" "$home/prefix-mw19-crossarch" "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144"; do
+  for pfx in "$home/prefix-bo7-crossarch" "$home/prefix-mw4-crossarch" "$home/prefix-mw19-crossarch" "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144" "$home/prefix-iw8-crossarch-138"; do
     [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
     ca_name=${pfx##*/prefix-}
-    ca_engine="$home/cache/${ca_name%-144}-engine"
+    ca_name=${ca_name%-144}
+    ca_name=${ca_name%-138}
+    ca_engine="$home/cache/${ca_name}-engine"
     if [ ! -L "$home/cache" ] && [ ! -L "$ca_engine" ] && [ ! -L "$ca_engine/bin" ] &&
        [ ! -L "$ca_engine/bin/wineserver" ] && [ -x "$ca_engine/bin/wineserver" ]; then
       WINEPREFIX="$pfx" "$ca_engine/bin/wineserver" -k 2>/dev/null || true
@@ -409,6 +424,9 @@ wait_wine_exit() {   # wait_wine_exit <eregex> [wait_for_spawn:0|1]
     declare -F mtld3d_save_cache >/dev/null 2>&1 && mtld3d_save_cache
   fi
   stop_focus_helper
+  if ! prefix_wineserver_alive "$WINEPREFIX"; then
+    reap_orphan_winedevices "$WINEPREFIX"
+  fi
 }
 # IW8-Mod (MW2019 Warzone): uses Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 when
 # GPTK 4 is imported and IW8MOD_GPTK4 != 0; otherwise automatically runs the isolated
@@ -443,6 +461,9 @@ if { [ "$game" = cod4x ] || [ "$game" = iw7mod ] || [ "$game" = horizonmw ] || [
   "$WINESERVER" -w 2>/dev/null
 fi
 [ -d "$WINEPREFIX/drive_c" ] || die "the Wine prefix is not set up"
+if ! prefix_wineserver_alive "$WINEPREFIX"; then
+  reap_orphan_winedevices "$WINEPREFIX"
+fi
 # Engines installed by a quarantined (browser-downloaded) Siliconium carry the
 # quarantine flag, and Gatekeeper refuses to load them ("winemetal.so Not
 # Opened"). Checking two files is cheap; clear the engine when one has it.

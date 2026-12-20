@@ -132,6 +132,7 @@ static intptr_t g_libca_slide = 0;
 static int g_is_mw19 = -1;
 static int g_is_iw8mod = 0;
 static int g_mic_capture_enabled = 0;
+static int g_mic_forced_off = 0;
 static int g_ca_mic_patched = 0;
 static wine_unix_call_fn g_orig_ca_get_endpoint_ids = NULL;
 static int g_debug_enabled = 0;
@@ -322,7 +323,7 @@ static int is_iw8mod_app(void)
         if (strcasecmp(app, "mw19") == 0) return 0;
     }
     const char *abi = getenv("SIL_IW8_CA_ABI");
-    if (abi && strcasecmp(abi, "wz144") == 0) return 1;
+    if (abi && (strcasecmp(abi, "wz144") == 0 || strcasecmp(abi, "wz138") == 0)) return 1;
     if (abi && strcasecmp(abi, "mw167") == 0) return 0;
     int *argcp = _NSGetArgc();
     char ***argvp = _NSGetArgv();
@@ -375,7 +376,9 @@ static void try_guard_coreaudio_capture(const struct mach_header_64 *mh, intptr_
     uint64_t repl = (uint64_t)(uintptr_t)&my_coreaudio_get_endpoint_ids;
     if (patch_bytes(slot_va, (const uint8_t *)&repl, sizeof(repl), 0)) {
         g_ca_mic_patched = 1;
-        if (g_is_iw8mod) {
+        if (g_mic_forced_off) {
+            fprintf(stderr, "[mw19-ca] disabled CoreAudio mic capture (SIL_MIC_CAPTURE=0)\n");
+        } else if (g_is_iw8mod) {
             fprintf(stderr, "[mw19-ca] disabled CoreAudio mic capture for IW8-Mod (IW8MOD_MIC_CAPTURE=0)\n");
         } else {
             fprintf(stderr, "[mw19-ca] disabled unused CoreAudio mic capture (set MW19_MIC_CAPTURE=1 to enable)\n");
@@ -2212,10 +2215,12 @@ static void mw19_ca_init(void)
     if (uwf && uwf[0] == '0') g_unwind_fix_enabled = 0;
     if (!g_ntctx_guard_enabled && !g_unwind_fix_enabled) g_ntctx_patched = 1;
 
-    /* Only the two verified executables and the matching translator can use
-     * the new boundary. Tier A ntdll.dll guards remain active across ABI updates. */
+    /* Only verified executables and the matching translator can use the
+     * ARM64EC boundary (SP-alignment, shadow PE redirect, false-sharing).
+     * Executable-specific guards remain separately gated below.
+     * Tier A ntdll.dll guards remain active across ABI updates. */
     const char *abi = getenv("SIL_IW8_CA_ABI");
-    g_is_verified_abi = (abi && (!strcmp(abi, "mw167") || !strcmp(abi, "wz144"))) ? 1 : 0;
+    g_is_verified_abi = (abi && (!strcmp(abi, "mw167") || !strcmp(abi, "wz144") || !strcmp(abi, "wz138"))) ? 1 : 0;
     if (!g_is_verified_abi) {
         g_sp_align_enabled = 0;
         g_fs_promote_enabled = 0;
@@ -2239,7 +2244,11 @@ static void mw19_ca_init(void)
     const char *sff = getenv("MW19_CA_SHADOW_FF25");
     if (sff && sff[0] == '0') g_shadow_ff25_enabled = 0;
     g_is_iw8mod = is_iw8mod_app();
-    if (g_is_iw8mod) {
+    const char *sil_mc = getenv("SIL_MIC_CAPTURE");
+    if (sil_mc && sil_mc[0] == '0' && sil_mc[1] == '\0') {
+        g_mic_capture_enabled = 0;
+        g_mic_forced_off = 1;
+    } else if (g_is_iw8mod) {
         const char *imc = getenv("IW8MOD_MIC_CAPTURE");
         g_mic_capture_enabled = (imc && imc[0] == '0' && imc[1] == '\0') ? 0 : 1;
     } else {

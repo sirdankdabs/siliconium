@@ -1018,6 +1018,9 @@ REG
 
   local rc=0 ca_nop_dylib="$kit/payload/mw19/libmw19-crossarch-arm64.dylib"
   local reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-arm64.dylib"
+  local ds_dylib="$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib"
+  local sc_dylib="$kit/payload/dx12/libdx12-shader-cache-arm64.dylib"
+  local eff_sc_cap="${MW19_MTL_CACHE_CAP_GB:-${SIL_MTL_CACHE_CAP_GB:-4}}"
   local mw19_dyld="" ca_abi=""
   if [ "${MW19_CROSSARCH_NOP:-1}" != 0 ] && [ -f "$ca_nop_dylib" ]; then
     . "$kit/tools/iw8-crossarch-abi.sh" || die "Missing ARM64EC compatibility check."
@@ -1031,12 +1034,18 @@ REG
   if [ "${MW19_REFLEX_SLEEP:-1}" != 0 ] && [ "${SIL_REFLEX_SLEEP:-1}" != 0 ] && [ -f "$reflex_dylib" ]; then
     mw19_dyld="${mw19_dyld:+${mw19_dyld}:}$reflex_dylib"
   fi
+  if [ "${MW19_DIRECT_SCANOUT:-1}" != 0 ] && [ "${SIL_DIRECT_SCANOUT:-1}" != 0 ] && [ -f "$ds_dylib" ]; then
+    mw19_dyld="${mw19_dyld:+${mw19_dyld}:}$ds_dylib"
+  fi
+  if [ "$eff_sc_cap" != 0 ] && [ "${SIL_MTL_CACHE_CAP_GB:-4}" != 0 ] && [ -f "$sc_dylib" ]; then
+    mw19_dyld="${mw19_dyld:+${mw19_dyld}:}$sc_dylib"
+  fi
   local mw19_attempt=1
   : > "$session_log"
   while :; do
     rc=0
     if [ -n "$mw19_dyld" ]; then
-      SIL_REFLEX_APP=mw19 SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" DYLD_INSERT_LIBRARIES="$mw19_dyld" \
+      SIL_REFLEX_APP=mw19 SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$mw19_dyld" \
         MW19_SKIP_TESS="${MW19_SKIP_TESS:-1}" \
         MW19_BINK_FIX="${MW19_BINK_FIX:-1}" \
         "$wine_bin" "C:\\mw2019\\${mw19_exe_name}" ${launch_args[@]+"${launch_args[@]}"} >> "$session_log" 2>&1 || rc=$?

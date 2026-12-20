@@ -18,8 +18,37 @@ exception="118906.1:0180:err:seh:NtRaiseException Unhandled exception code c0000
 metal_line="[D3DMetal:LOG:717F] Starting Metal"
 step() { echo "==> $*"; }
 die() { echo "$*" >&2; exit 1; }
+sed -n '/^mw4_clear_locks() {/,/^}$/p' "$kit/mw4.sh" > "$tmp/locks.sh"
 sed -n '/^mw4_startup_state() {/,/^mw4_launch() {/p' "$kit/mw4.sh" | sed '$d' > "$tmp/watch"
+. "$tmp/locks.sh"
 . "$tmp/watch"
+
+# Verify mw4_clear_locks clears 4-byte __sp26-cod and __cod while ignoring symlinks and non-4-byte files.
+mkdir -p "$tmp/lockdir"
+printf '1234' > "$tmp/lockdir/__sp26-cod"
+printf '1234' > "$tmp/lockdir/__cod"
+printf '12345' > "$tmp/lockdir/keep-5b"
+mkdir -p "$tmp/lockdir-keep"
+printf '1234' > "$tmp/lockdir-keep/outside"
+ln -s "$tmp/lockdir-keep/outside" "$tmp/lockdir-keep/__sp26-cod"
+mw4_clear_locks "$tmp/lockdir" "$tmp/lockdir-keep"
+test ! -e "$tmp/lockdir/__sp26-cod"
+test ! -e "$tmp/lockdir/__cod"
+test -f "$tmp/lockdir/keep-5b"
+test -L "$tmp/lockdir-keep/__sp26-cod"
+test -f "$tmp/lockdir-keep/outside"
+echo 'PASS MW4 lock cleanup removes 4-byte __sp26-cod and __cod while preserving symlinks'
+
+# Verify mw4_startup_window strips DYLD_INSERT_LIBRARIES and Metal HUD env before spawning helper.
+cat > "$tmp/fake-win-helper" <<'SH'
+#!/bin/sh
+printf 'dyld=%s cache=%s hud=%s\n' "${DYLD_INSERT_LIBRARIES-<unset>}" "${DIRHELPER_USER_DIR_SUFFIX-<unset>}" "${MTL_HUD_ENABLED-<unset>}"
+SH
+chmod +x "$tmp/fake-win-helper"
+win_env=$(DYLD_INSERT_LIBRARIES=/tmp/bad.dylib DIRHELPER_USER_DIR_SUFFIX=x MTL_HUD_ENABLED=1 \
+  SIL_STARTUP_WINDOW_BIN="$tmp/fake-win-helper" mw4_startup_window 1234)
+test "$win_env" = "dyld=<unset> cache=<unset> hud=<unset>"
+echo 'PASS MW4 startup window helper strips DYLD_INSERT_LIBRARIES and Metal env'
 
 printf '%s\n' "$overflow" "$metal_line" "$exception" > "$log"
 test "$(mw4_startup_state "$log")" = metal
@@ -33,6 +62,8 @@ done
 echo 'PASS MW4 recognizes renderer output and ignores unrelated or superseded errors'
 
 # Advance the launch clock without actually delaying the tests.
+# Fast startup ticks (0.2s x 10) advance fast_ticks_seen; 2s ticks advance SECONDS & ticks.
+fast_ticks_seen=0
 sleep() {
   if [ "$1" = 2 ]; then
     SECONDS=$((SECONDS+2))
@@ -41,7 +72,8 @@ sleep() {
     if [ "$ticks" -gt 120 ]; then die 'watch did not finish'; fi
     if [ "$ticks" = "$ready" ]; then echo "$metal_line" >> "$log"; fi
   else
-    command sleep 0.01
+    fast_ticks_seen=$((fast_ticks_seen+1))
+    command sleep 0.005
   fi
 }
 mw4_startup_window() {
@@ -59,15 +91,16 @@ for line in "$overflow" "$exception"; do
   echo "$line" > "$log"
   command sleep 30 &
   child=$!
-  ticks=0 ready=0 rc=0
+  ticks=0 fast_ticks_seen=0 ready=0 rc=0
   mw4_wait_for_game "$child" "$log" 4 > "$tmp/progress" 2>"$tmp/err" || rc=$?
   test "$rc" = 75
-  test "$ticks" -ge 7
+  test "$fast_ticks_seen" -ge 10
+  test "$ticks" -ge 6
   test "$ticks" -le 10
   ! kill -0 "$child" 2>/dev/null
   child=""
 done
-echo 'PASS MW4 confirms the exception and idle time before ending only its child'
+echo 'PASS MW4 uses fast 0.2s initial ticks and confirms exception + idle time before ending only its child'
 
 ps() {
   case "$mode" in
@@ -88,7 +121,7 @@ ps() {
 }
 for mode in slow active unrelated recovered window unavailable race; do
   echo "$overflow" > "$log"
-  ticks=0 ready=12
+  ticks=0 fast_ticks_seen=0 ready=12
   if [ "$mode" = slow ]; then : > "$log"; ready=102; fi
   if [ "$mode" = recovered ]; then ready=4; fi
   command sleep 30 &
@@ -110,7 +143,7 @@ echo 'PASS MW4 protects slow launches, CPU activity, other processes, windows an
 # recover on attempt 1 after 32 s of stagnant log, never on attempt 2 or game.
 for fcase in stagnant_none stagnant_splash stagnant_second stagnant_game; do
   echo "$overflow" > "$log"
-  ticks=0 ready=0 rc=0 attempt=1
+  ticks=0 fast_ticks_seen=0 ready=0 rc=0 attempt=1
   case "$fcase" in
     stagnant_none) mode=active ;;
     stagnant_splash) mode=active ;;
@@ -129,7 +162,7 @@ for fcase in stagnant_none stagnant_splash stagnant_second stagnant_game; do
   mw4_watch_startup "$child" "$log" 4 "$attempt" > "$tmp/progress" || rc=$?
   if [ "$fcase" = stagnant_none ] || [ "$fcase" = stagnant_splash ]; then
     test "$rc" = 75
-    test "$ticks" -ge 17
+    test "$ticks" -ge 16
     test "$ticks" -le 20
   else
     test "$rc" = 0
@@ -157,7 +190,7 @@ echo 'PASS MW4 recovers stagnant stack-overflow deadlocks with ticking helper th
   mode=slow
   for labels in disabled unavailable running; do
     : > "$log"
-    ticks=0 ready=14
+    ticks=0 fast_ticks_seen=0 ready=14
     MW4_DIALOGUE_KEYS=1 prompts_pid=""
     case "$labels" in
       disabled) MW4_DIALOGUE_KEYS=0 ;;
@@ -176,7 +209,7 @@ echo 'PASS MW4 fallback key hint for disabled and unavailable dialogue labels'
 
 # Quiet Wine with a visible game window should go to wait(), not keep
 # scanning the log for the rest of the play session.
-mode=game ticks=0 ready=0 rc=0
+mode=game ticks=0 fast_ticks_seen=0 ready=0 rc=0
 : > "$log"
 command sleep 30 &
 child=$!
@@ -195,7 +228,7 @@ echo 'PASS MW4 stops polling a visible game without a Metal banner and never ret
 
 for mode in splash triple expanding switching otherload logging growing second; do
   : > "$log"
-  ticks=0 ready=112 rc=0 attempt=1
+  ticks=0 fast_ticks_seen=0 ready=112 rc=0 attempt=1
   if [ "$mode" = second ]; then attempt=2; fi
   command sleep 30 &
   child=$!
@@ -225,28 +258,60 @@ for expected in 0 130 137 143 75 42; do
   (exit "$code") &
   child=$!
   command sleep 0.05
-  ticks=0 ready=0 rc=0
+  ticks=0 fast_ticks_seen=0 ready=0 rc=0
   mw4_wait_for_game "$child" "$log" 4 > "$tmp/progress" || rc=$?
   child=""
   test "$rc" = "$expected"
 done
 echo 'PASS MW4 never retries normal quit, Stop or post-render crashes'
 
-# Run the real dispatch and error handling with the game replaced by a stub.
+# Run the real in-loop retry and error handling block with inert mocks to verify:
+# - retries at most once (attempt 1 -> attempt 2)
+# - keeps displaymode held across retry (cleanup_mw4 runs ONLY ONCE at the end — zero double-flicker)
+# - restarts wineserver and Randgrid with clean WINEDLLOVERRIDES on retry
 {
-  echo 'step() { echo "$*"; }'
-  echo 'die() { echo "$*"; exit 1; }'
-  echo 'mw4_launch() {'
-  echo '  echo "attempt $1"; local session_log=fixture.log rc=75'
-  echo '  if [ "$1" = 2 ] && [ "$recover" = yes ]; then rc=0; fi'
-  sed -n '/^  if \[ "\$rc" = 75 \]; then$/,/^}/p' "$kit/mw4.sh"
+  cat <<'HDR'
+set -uo pipefail
+step() { echo "==> $*"; }
+die() { echo "ERROR: $*" >&2; exit 1; }
+sleep() { :; }
+mw4_reap_crash_handlers() { echo "reap"; }
+mw4_stop_wineserver() { echo "stop_ws"; }
+mw4_clear_locks() { echo "clear_locks"; }
+mw4_start_wineserver() { echo "start_ws"; }
+mw4_start_randgrid() { echo "start_rg:$WINEDLLOVERRIDES"; }
+mw4_summarize_crash() { :; }
+cleanup_mw4() { echo "cleanup_once"; }
+mw4_wait_for_game() {
+  echo "wait attempt=$4"
+  if [ "$4" = 2 ] && [ "$recover" = yes ]; then return 0; fi
+  return 75
+}
+mw4_launch() {
+  local mw4_logs="$TMPDIR_TEST/logs" mw4_log="$TMPDIR_TEST/mw4.log"
+  mkdir -p "$mw4_logs"
+  local gptk4_ver="D3DMetal-4.0b4" mtl_ver=4 mw4_dir="/game" sp26_dir="/game/sp26"
+  local target_res="1920 1080" chip_gen=1 mem_gb=16 gpu_cores=16 gpu_score=160 gpu_tier=1 pcores=8
+  local drv_name="atvi-randgrid_sr_offline" win_rg='C:\mw4\Randgrid.sys' has_randgrid=1
+  local D3DM_ENABLE_METALFX=1 D3DM_MTL4=1 D3DM_BOUNDS_CHECK=1 D3DM_SAMPLE_NAN_TO_ZERO=1 D3DM_FLUSH_POS_INF_TO_NAN=1
+  local D3DM_POSITION_INVARIANCE=1 D3DM_EXE_OVERRIDE=gotg.exe ca_dlss_fg=auto
+  local eff_reflex=1 eff_mic=0 WINE_METAL_MAX_DRAWABLES=3 mw4_psolib_count=18
+  local ctrl_summary="ctrl=ok" DIRHELPER_USER_DIR_SUFFIX="io.siliconium.mw4.test"
+  local launch_args=("tok") mw4_dyld="" game_debug="-all" exe_rel='sp26\sp26-cod.exe'
+  local wine_bin="/usr/bin/true" WINESERVER="/usr/bin/true" prompts_bin="/nonexistent"
+  local mw4_ca_prefix="$TMPDIR_TEST/pfx"
+  mw4_cancelled=0 wine_pid="" prompts_pid=""
+HDR
+  sed -n '/^  local attempt=1 rc=0 launch_epoch=0 session_log=""$/,/^}$/p' "$kit/mw4.sh"
   sed -n '/^case "\${1:-}" in$/,$p' "$kit/mw4.sh"
 } > "$tmp/dispatch"
 for recover in yes no; do
   rc=0
-  recover="$recover" /bin/bash "$tmp/dispatch" launch > "$tmp/result" || rc=$?
-  test "$(grep -c '^attempt ' "$tmp/result")" = 2
+  TMPDIR_TEST="$tmp/disp-$recover" recover="$recover" /bin/bash "$tmp/dispatch" launch > "$tmp/result" 2>&1 || rc=$?
+  test "$(grep -c '^wait attempt=' "$tmp/result")" = 2
   test "$(grep -c 'Retrying once' "$tmp/result")" = 1
+  test "$(grep -c '^cleanup_once$' "$tmp/result")" = 1
+  grep -q '^start_rg:winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n$' "$tmp/result"
   if [ "$recover" = yes ]; then test "$rc" = 0; else test "$rc" = 1; fi
 done
 {
@@ -259,30 +324,41 @@ rc=0
 /bin/bash "$tmp/stop" > "$tmp/result" || rc=$?
 test "$rc" = 143
 test "$(cat "$tmp/result")" = restored
-echo 'PASS MW4 retries once at most and cleans up once on Stop'
+echo 'PASS MW4 retries once in-loop without display teardown flicker and cleans up once on Stop'
 
 # Bash 3.2 drops locals on EXIT. Use the launcher's actual cleanup code, with
-# dummy paths and an inert server, to catch lost state after a signal or error.
+# dummy paths and an inert server, to catch lost state and verify dm_switched + lock release.
 {
   echo 'set -u'
-  echo 'mw4_clear_locks() { echo restored; }'
+  echo 'mw4_clear_locks() { echo cleared_locks; }'
+  echo 'sil_ca_release_lock() { echo "released_lock:$1"; }'
+  echo 'sil_dx12_display_restore() { echo "display_restore:switched=$6"; }'
   echo 'WINESERVER=/usr/bin/true'
+  echo 'home="'"$tmp"'/clhome"; kit="'"$kit"'"; mw4_ca_cache="'"$tmp"'/clcache"'
+  echo 'mkdir -p "$home" "$mw4_ca_cache"'
   echo 'fixture() {'
-  sed -n '/^  dm_pid="" wine_pid=/,/^  trap .* TERM$/p' "$kit/mw4.sh" |
-    sed 's|^  gpctl=.*|  gpctl=/nonexistent|'
-  echo '  dm_bin=/nonexistent; mw4_dir=/nonexistent; sp26_dir=/nonexistent'
+  sed -n '/^  mw4_dir="" sp26_dir=/,/^  mw4_lock_held=0 /p' "$kit/mw4.sh" |
+    sed 's|^  gpctl=.*|  gpctl=/nonexistent|' |
+    sed 's|^  dm_bin=.*|  dm_bin=/nonexistent|'
+  sed -n '/^  cleanup_mw4() {$/,/^  trap .* TERM$/p' "$kit/mw4.sh"
+  echo '  mw4_dir=/nonexistent; sp26_dir=/nonexistent'
+  echo '  dm_switched="$2"; mw4_lock_held=1'
   echo '  if [ "$1" = stop ]; then kill -TERM "$$"; else exit 7; fi'
   echo '  echo continued'
   echo '}'
-  echo 'fixture "$1"'
+  echo 'fixture "$1" "$2"'
 } > "$tmp/cleanup"
 for reason in stop error; do
-  rc=0
-  /bin/bash "$tmp/cleanup" "$reason" > "$tmp/result" || rc=$?
-  if [ "$reason" = stop ]; then test "$rc" = 143; else test "$rc" = 7; fi
-  test "$(cat "$tmp/result")" = restored
+  for sw in 0 1; do
+    rc=0
+    /bin/bash "$tmp/cleanup" "$reason" "$sw" > "$tmp/result" || rc=$?
+    if [ "$reason" = stop ]; then test "$rc" = 143; else test "$rc" = 7; fi
+    grep -qx "display_restore:switched=$sw" "$tmp/result"
+    grep -qx 'cleared_locks' "$tmp/result"
+    grep -qx "released_lock:$tmp/clcache/launch.pid" "$tmp/result"
+  done
 done
-echo 'PASS MW4 cleanup retains launcher state after EXIT on Stop or errors'
+echo 'PASS MW4 cleanup retains launcher state, gates display restore on dm_switched, and releases launch.pid'
 
 # Trailing blank lines must not hide a fault, and CrossArch ThreadContextRegisterState
 # rc=134 aborts before Metal must trigger a single retry (never after Metal).
@@ -293,7 +369,7 @@ printf 'assertion failed: ThreadContextRegisterState.cpp:395\n\n' > "$log"
 (exit 134) &
 child=$!
 command sleep 0.05
-ticks=0 ready=0 rc=0
+ticks=0 fast_ticks_seen=0 ready=0 rc=0
 mw4_wait_for_game "$child" "$log" 4 > "$tmp/progress" || rc=$?
 child=""
 test "$rc" = 75
@@ -302,7 +378,7 @@ test "$(mw4_startup_state "$log")" = metal
 (exit 134) &
 child=$!
 command sleep 0.05
-ticks=0 ready=0 rc=0
+ticks=0 fast_ticks_seen=0 ready=0 rc=0
 mw4_wait_for_game "$child" "$log" 4 > "$tmp/progress" || rc=$?
 child=""
 test "$rc" = 134

@@ -71,6 +71,7 @@
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -181,7 +182,9 @@ static int          g_unwind_fix_enabled = 1;
 static int          g_dismiss_optimal_enabled = 1;
 static int          g_auto_focus_enabled = 1;
 static int          g_mic_capture_enabled = 0;
+static int          g_mic_forced_off = 0;
 static int          g_reflex_sleep_enabled = 1;
+static int          g_fg_recovery_enabled = 1;
 static int          g_skip_tess_enabled = 0;
 
 static int          g_tess_patched = 0;
@@ -228,6 +231,29 @@ static atomic_uint      g_reflex_sleep_logged = 0;
 static atomic_uint      g_reflex_sleep_paced_logged = 0;
 static atomic_uint      g_reflex_present_paced_logged = 0;
 static atomic_uint      g_reflex_fg_logged = 0;
+
+/* Automatic FG focus-return pipeline drain state (parity with dx12-reflex-sleep) */
+static atomic_uintptr_t      g_ds_focus_gen_ptr = 0;
+static atomic_int            g_ds_focus_gen_probed = 0;
+static atomic_uint_least64_t g_fg_last_seen_focus_gen = 0;
+static atomic_uint           g_fg_focus_drain_pending = 0;
+static atomic_uint_least64_t g_fg_last_drain_ns = 0;
+
+/* Diagnostic telemetry (locked & active ONLY when g_reflex_debug_enabled != 0) */
+static os_unfair_lock        g_reflex_dbg_lock = OS_UNFAIR_LOCK_INIT;
+static uint64_t              g_dbg_last_present_ns = 0;
+static uint64_t              g_dbg_last_eval_ns = 0;
+static uint64_t              g_dbg_window_start_ns = 0;
+static uint32_t              g_dbg_present_cnt = 0;
+static uint32_t              g_dbg_present_short_cnt = 0;
+static uint64_t              g_dbg_present_sum_us = 0;
+static uint64_t              g_dbg_present_min_us = UINT64_MAX;
+static uint64_t              g_dbg_present_max_us = 0;
+static uint32_t              g_dbg_eval_cnt = 0;
+static uint64_t              g_dbg_eval_sum_us = 0;
+static uint64_t              g_dbg_eval_max_us = 0;
+static uint32_t              g_dbg_trace_presents = 0;
+static uint32_t              g_dbg_trace_evals = 0;
 
 /* GPTK 4.0b4 CrossArchitecture.framework verified single-step offsets (Tier B) */
 #define CAFW_OFF_TOGGLE_SS          0x60370ULL
@@ -391,7 +417,11 @@ static void try_guard_coreaudio_capture(const struct mach_header_64 *mh, intptr_
     uint64_t repl = (uint64_t)(uintptr_t)&my_coreaudio_get_endpoint_ids;
     if (patch_bytes(slot_va, (const uint8_t *)&repl, sizeof(repl), 0)) {
         g_ca_mic_patched = 1;
-        fprintf(stderr, "[bo6-ca] disabled unused CoreAudio mic capture (set BO6_MIC_CAPTURE=1 to enable)\n");
+        if (g_mic_forced_off) {
+            fprintf(stderr, "[bo6-ca] disabled CoreAudio mic capture (SIL_MIC_CAPTURE=0)\n");
+        } else {
+            fprintf(stderr, "[bo6-ca] disabled unused CoreAudio mic capture (set BO6_MIC_CAPTURE=1 to enable)\n");
+        }
         fflush(stderr);
     }
 }
@@ -1775,15 +1805,114 @@ _Static_assert(__builtin_offsetof(NvGetSleepStatusParamsV1, rsvd0) == 12, "GetSl
 
 #define BO6_NV_SET_SLEEP_MODE_PARAMS_VER1   0x1002cU
 #define BO6_NV_GET_SLEEP_STATUS_PARAMS_VER1 0x10088U
-#define BO6_REFLEX_MAX_INTERVAL_US          1000000U /* >= 1 FPS safety floor */
-#define BO6_REFLEX_SLEEP_CHUNK_NS           8000000ULL /* <= 8 ms for instant Cmd+Tab wakeup */
-#define BO6_REFLEX_SLEEP_RECENT_NS          500000000ULL /* 500 ms yield window for direct NvAPI_D3D_Sleep */
+#define BO6_REFLEX_MAX_INTERVAL_US          1000000U      /* >= 1 FPS safety floor */
+#define BO6_REFLEX_SLEEP_CHUNK_NS           8000000ULL    /* <= 8 ms for instant Cmd+Tab wakeup */
+#define BO6_REFLEX_SLEEP_RECENT_NS          500000000ULL  /* 500 ms yield window for direct NvAPI_D3D_Sleep */
+#define BO6_FG_OOF_THRESH_US                50000U        /* <= 20 FPS out-of-focus cap */
+#define BO6_FG_HIATUS_FALLBACK_NS           1000000000ULL /* >= 1000 ms fallback hiatus */
+#define BO6_FG_DRAIN_COOLDOWN_NS            1000000000ULL /* >= 1000 ms drain cooldown */
+#define BO6_FG_DRAIN_DURATION_NS            100000000ULL  /* 100 ms evalWorker pipeline drain */
+#define BO6_FG_DRAIN_CHUNK_NS               10000000ULL   /* 10 ms interruptible chunks */
 
 int32_t bo6_nvapi_set_sleep_mode_c(void *dev, const void *params_ptr);
 int32_t bo6_nvapi_get_sleep_status_c(void *dev, void *params_ptr);
 int32_t bo6_nvapi_sleep_c(void *dev);
 void    bo6_reflex_present_tail_c(void);
 void    bo6_reflex_note_fg_c(void);
+
+static const _Atomic uint64_t *bo6_get_ds_focus_gen_ptr(void)
+{
+    uintptr_t p = atomic_load_explicit(&g_ds_focus_gen_ptr, memory_order_acquire);
+    if (p != 0U) return (const _Atomic uint64_t *)p;
+    if (atomic_exchange_explicit(&g_ds_focus_gen_probed, 1, memory_order_acq_rel) == 0) {
+        void *sym = dlsym(RTLD_DEFAULT, "sil_ds_focus_return_gen");
+        if (sym) {
+            atomic_store_explicit(&g_ds_focus_gen_ptr, (uintptr_t)sym, memory_order_release);
+            return (const _Atomic uint64_t *)sym;
+        }
+    }
+    return NULL;
+}
+
+static void bo6_reflex_dbg_maybe_flush_locked(uint64_t now)
+{
+    if (g_dbg_window_start_ns == 0ULL) {
+        g_dbg_window_start_ns = now;
+        return;
+    }
+    if (now < g_dbg_window_start_ns || (now - g_dbg_window_start_ns) < 2000000000ULL) {
+        return;
+    }
+    if (g_dbg_present_cnt > 0U || g_dbg_eval_cnt > 0U) {
+        double p_min = (g_dbg_present_cnt > 0U && g_dbg_present_min_us != UINT64_MAX)
+                           ? ((double)g_dbg_present_min_us / 1000.0) : 0.0;
+        double p_avg = (g_dbg_present_cnt > 0U)
+                           ? ((double)g_dbg_present_sum_us / (1000.0 * (double)g_dbg_present_cnt)) : 0.0;
+        double p_max = (g_dbg_present_cnt > 0U)
+                           ? ((double)g_dbg_present_max_us / 1000.0) : 0.0;
+        double e_avg = (g_dbg_eval_cnt > 0U)
+                           ? ((double)g_dbg_eval_sum_us / (1000.0 * (double)g_dbg_eval_cnt)) : 0.0;
+        double e_max = (g_dbg_eval_cnt > 0U)
+                           ? ((double)g_dbg_eval_max_us / 1000.0) : 0.0;
+        uint32_t cur_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_relaxed);
+        fprintf(stderr,
+                "[bo6-ca] cadence 2s: presents=%u (short<4ms=%u min=%.1fms avg=%.1fms max=%.1fms) "
+                "evals=%u (avg=%.1fms max=%.1fms) minIntervalUs=%u\n",
+                (unsigned)g_dbg_present_cnt, (unsigned)g_dbg_present_short_cnt,
+                p_min, p_avg, p_max,
+                (unsigned)g_dbg_eval_cnt, e_avg, e_max, (unsigned)cur_us);
+        fflush(stderr);
+    }
+    g_dbg_window_start_ns = now;
+    g_dbg_present_cnt = 0U;
+    g_dbg_present_short_cnt = 0U;
+    g_dbg_present_sum_us = 0ULL;
+    g_dbg_present_min_us = UINT64_MAX;
+    g_dbg_present_max_us = 0ULL;
+    g_dbg_eval_cnt = 0U;
+    g_dbg_eval_sum_us = 0ULL;
+    g_dbg_eval_max_us = 0ULL;
+}
+
+static void bo6_reflex_dbg_record_eval(uint64_t now)
+{
+    os_unfair_lock_lock(&g_reflex_dbg_lock);
+    if (g_dbg_last_eval_ns != 0ULL && now >= g_dbg_last_eval_ns) {
+        uint64_t dt_us = (now - g_dbg_last_eval_ns) / 1000ULL;
+        g_dbg_eval_cnt++;
+        g_dbg_eval_sum_us += dt_us;
+        if (dt_us > g_dbg_eval_max_us) g_dbg_eval_max_us = dt_us;
+        if (g_dbg_trace_evals > 0U) {
+            g_dbg_trace_evals--;
+            fprintf(stderr, "[bo6-ca] post-drain Evaluate dt=%.1fms\n", (double)dt_us / 1000.0);
+            fflush(stderr);
+        }
+    }
+    g_dbg_last_eval_ns = now;
+    bo6_reflex_dbg_maybe_flush_locked(now);
+    os_unfair_lock_unlock(&g_reflex_dbg_lock);
+}
+
+static void bo6_reflex_dbg_record_present(uint64_t now)
+{
+    os_unfair_lock_lock(&g_reflex_dbg_lock);
+    if (g_dbg_last_present_ns != 0ULL && now >= g_dbg_last_present_ns) {
+        uint64_t dt_us = (now - g_dbg_last_present_ns) / 1000ULL;
+        g_dbg_present_cnt++;
+        if (dt_us < 4000ULL) g_dbg_present_short_cnt++;
+        g_dbg_present_sum_us += dt_us;
+        if (dt_us < g_dbg_present_min_us) g_dbg_present_min_us = dt_us;
+        if (dt_us > g_dbg_present_max_us) g_dbg_present_max_us = dt_us;
+        if (g_dbg_trace_presents > 0U) {
+            g_dbg_trace_presents--;
+            fprintf(stderr, "[bo6-ca] post-drain Present1 dt=%.1fms\n", (double)dt_us / 1000.0);
+            fflush(stderr);
+        }
+    }
+    g_dbg_last_present_ns = now;
+    bo6_reflex_dbg_maybe_flush_locked(now);
+    os_unfair_lock_unlock(&g_reflex_dbg_lock);
+}
 
 static void bo6_reflex_pace_now(uint32_t min_us)
 {
@@ -1805,7 +1934,7 @@ static void bo6_reflex_pace_now(uint32_t min_us)
     uint64_t cur_interval_ns = interval_ns;
     for (;;) {
         uint32_t cur_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_acquire);
-        if (cur_us == 0U) {
+        if (cur_us == 0U || cur_us < min_us) {
             atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
             return;
         }
@@ -1851,13 +1980,23 @@ int32_t bo6_nvapi_set_sleep_mode_c(void *dev, const void *params_ptr)
 
     uint32_t prev_us = atomic_exchange_explicit(&g_reflex_min_interval_us, eff_us, memory_order_acq_rel);
     uint32_t prev_ll = atomic_exchange_explicit(&g_reflex_low_latency, ll, memory_order_acq_rel);
-    if (eff_us == 0U) {
+    if (eff_us == 0U || eff_us < prev_us) {
         atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
     }
 
+    /* Zero-false-positive focus-return trigger: cap dropped out of >=50 ms
+     * (<=20 FPS MaxFpsOutOfFocus) after FG was already active in this session. */
+    if (g_fg_recovery_enabled &&
+        prev_us >= BO6_FG_OOF_THRESH_US &&
+        eff_us < BO6_FG_OOF_THRESH_US &&
+        atomic_load_explicit(&g_reflex_last_fg_ns, memory_order_acquire) != 0ULL) {
+        atomic_store_explicit(&g_fg_focus_drain_pending, 1U, memory_order_release);
+    }
+
     if (g_reflex_debug_enabled && (eff_us != prev_us || ll != prev_ll)) {
-        fprintf(stderr, "[bo6-ca] Reflex SetSleepMode lowLatency=%u boost=%u minIntervalUs=%u\n",
-                (unsigned)p.bLowLatencyMode, (unsigned)p.bLowLatencyBoost, (unsigned)eff_us);
+        fprintf(stderr, "[bo6-ca] Reflex SetSleepMode lowLatency=%u boost=%u minIntervalUs=%u->%u\n",
+                (unsigned)p.bLowLatencyMode, (unsigned)p.bLowLatencyBoost,
+                (unsigned)prev_us, (unsigned)eff_us);
         fflush(stderr);
     }
     return 0;
@@ -1926,27 +2065,105 @@ int32_t bo6_nvapi_sleep_c(void *dev)
 
 void bo6_reflex_note_fg_c(void)
 {
-    atomic_store_explicit(&g_reflex_last_fg_ns,
-                          clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
-                          memory_order_release);
-    if (g_reflex_debug_enabled &&
-        atomic_exchange_explicit(&g_reflex_fg_logged, 1U, memory_order_relaxed) == 0U) {
-        fprintf(stderr, "[bo6-ca] Metal FG Evaluate detected (Present1 tail pacing yielding 500ms)\n");
-        fflush(stderr);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev_fg = atomic_exchange_explicit(&g_reflex_last_fg_ns, now, memory_order_acq_rel);
+
+    if (g_fg_recovery_enabled) {
+        const _Atomic uint64_t *gen_ptr = bo6_get_ds_focus_gen_ptr();
+        const char *drain_reason = NULL;
+
+        if (prev_fg == 0ULL) {
+            if (gen_ptr) {
+                uint64_t cur_gen = atomic_load_explicit(gen_ptr, memory_order_acquire);
+                atomic_store_explicit(&g_fg_last_seen_focus_gen, cur_gen, memory_order_release);
+            }
+            atomic_store_explicit(&g_fg_focus_drain_pending, 0U, memory_order_release);
+        } else {
+            if (gen_ptr) {
+                uint64_t cur_gen = atomic_load_explicit(gen_ptr, memory_order_acquire);
+                uint64_t seen_gen = atomic_load_explicit(&g_fg_last_seen_focus_gen, memory_order_acquire);
+                if (cur_gen != seen_gen &&
+                    atomic_compare_exchange_strong_explicit(
+                        &g_fg_last_seen_focus_gen, &seen_gen, cur_gen,
+                        memory_order_acq_rel, memory_order_relaxed)) {
+                    drain_reason = "focus-gen";
+                }
+            }
+            if (atomic_exchange_explicit(&g_fg_focus_drain_pending, 0U, memory_order_acq_rel) != 0U) {
+                if (!drain_reason) drain_reason = "oof-cap-drop";
+            }
+            if (!drain_reason && now > prev_fg && (now - prev_fg) >= BO6_FG_HIATUS_FALLBACK_NS) {
+                drain_reason = "fg-hiatus";
+            }
+
+            if (drain_reason) {
+                uint64_t last_drain = atomic_load_explicit(&g_fg_last_drain_ns, memory_order_acquire);
+                if (last_drain == 0ULL ||
+                    (now >= last_drain && (now - last_drain) >= BO6_FG_DRAIN_COOLDOWN_NS)) {
+                    if (atomic_compare_exchange_strong_explicit(
+                            &g_fg_last_drain_ns, &last_drain, now,
+                            memory_order_acq_rel, memory_order_relaxed)) {
+                        atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
+                        if (g_reflex_debug_enabled) {
+                            double gap_ms = (now >= prev_fg) ? ((double)(now - prev_fg) / 1e6) : 0.0;
+                            fprintf(stderr,
+                                    "[bo6-ca] FG focus-return pipeline drain (%s, gap_ms=%.1f, drain_ms=%u)\n",
+                                    drain_reason, gap_ms,
+                                    (unsigned)(BO6_FG_DRAIN_DURATION_NS / 1000000ULL));
+                            fflush(stderr);
+                            os_unfair_lock_lock(&g_reflex_dbg_lock);
+                            g_dbg_trace_presents = 16U;
+                            g_dbg_trace_evals = 8U;
+                            os_unfair_lock_unlock(&g_reflex_dbg_lock);
+                        }
+                        /* Drain in short 10 ms chunks BEFORE original FrameGeneratorMPL::Evaluate
+                         * (NSLock is NOT held). */
+                        uint64_t end_ns = now + BO6_FG_DRAIN_DURATION_NS;
+                        for (;;) {
+                            uint64_t cur = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                            if (cur >= end_ns) break;
+                            atomic_store_explicit(&g_reflex_last_fg_ns, cur, memory_order_release);
+                            uint64_t rem = end_ns - cur;
+                            uint64_t step = (rem > BO6_FG_DRAIN_CHUNK_NS) ? BO6_FG_DRAIN_CHUNK_NS : rem;
+                            struct timespec ts;
+                            ts.tv_sec  = (time_t)(step / 1000000000ULL);
+                            ts.tv_nsec = (long)(step % 1000000000ULL);
+                            if (nanosleep(&ts, NULL) != 0 && errno != EINTR) break;
+                        }
+                        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                        atomic_store_explicit(&g_reflex_last_fg_ns, now, memory_order_release);
+                        atomic_store_explicit(&g_fg_last_drain_ns, now, memory_order_release);
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_reflex_debug_enabled) {
+        if (atomic_exchange_explicit(&g_reflex_fg_logged, 1U, memory_order_relaxed) == 0U) {
+            fprintf(stderr, "[bo6-ca] Metal FG Evaluate detected (Present1 tail pacing yielding 500ms)\n");
+            fflush(stderr);
+        }
+        bo6_reflex_dbg_record_eval(now);
     }
 }
 
 void bo6_reflex_present_tail_c(void)
 {
+    uint64_t now = 0ULL;
+    if (g_reflex_debug_enabled) {
+        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        bo6_reflex_dbg_record_present(now);
+    }
+
     uint32_t min_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_acquire);
     if (min_us == 0U) return;
 
-    uint64_t now = 0ULL;
     /* Yield immediately if NvAPI_D3D_Sleep fired within the last 500 ms so we
      * never double-sleep when a game invokes NvAPI_D3D_Sleep directly. */
     uint64_t last_slp = atomic_load_explicit(&g_reflex_last_sleep_ns, memory_order_acquire);
     if (last_slp != 0ULL) {
-        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now == 0ULL) now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (now >= last_slp && (now - last_slp) < BO6_REFLEX_SLEEP_RECENT_NS) {
             return;
         }
@@ -2800,8 +3017,14 @@ static void bo6_ca_init(void)
     if (!is_bo6_process()) return;
 
     /* Tier A toggles (ABI-independent, default ON except mic/debug) */
+    const char *sil_mc = getenv("SIL_MIC_CAPTURE");
     const char *mc = getenv("BO6_MIC_CAPTURE");
-    if (mc && mc[0] == '1') g_mic_capture_enabled = 1;
+    if (sil_mc && sil_mc[0] == '0' && sil_mc[1] == '\0') {
+        g_mic_capture_enabled = 0;
+        g_mic_forced_off = 1;
+    } else if (mc && mc[0] == '1') {
+        g_mic_capture_enabled = 1;
+    }
     const char *rs = getenv("BO6_REFLEX_SLEEP");
     const char *srs = getenv("SIL_REFLEX_SLEEP");
     if ((rs && rs[0] == '0' && rs[1] == '\0') || (srs && srs[0] == '0' && srs[1] == '\0')) {
@@ -2828,13 +3051,19 @@ static void bo6_ca_init(void)
     const char *uwf = getenv("BO6_CA_UNWIND_FIX");
     if (uwf && uwf[0] == '0') g_unwind_fix_enabled = 0;
     if (!g_ntctx_guard_enabled && !g_unwind_fix_enabled) g_ntctx_patched = 1;
+    const char *fgr = getenv("SIL_DX12_FG_FOCUS_RECOVERY");
+    if (fgr && fgr[0] == '0' && fgr[1] == '\0') {
+        g_fg_recovery_enabled = 0;
+    }
     const char *dbg = getenv("BO6_CA_DEBUG");
     if (dbg && dbg[0] && dbg[0] != '0') {
         g_debug_enabled = 1;
         g_reflex_debug_enabled = 1;
     }
     const char *rdbg = getenv("SIL_REFLEX_DEBUG");
-    if (rdbg && rdbg[0] && rdbg[0] != '0') {
+    const char *drdbg = getenv("SIL_DX12_REFLEX_DEBUG");
+    if ((rdbg && rdbg[0] && rdbg[0] != '0') ||
+        (drdbg && drdbg[0] && drdbg[0] != '0')) {
         g_reflex_debug_enabled = 1;
     }
     if (!g_dismiss_optimal_enabled && !g_auto_focus_enabled && !g_debug_enabled) {

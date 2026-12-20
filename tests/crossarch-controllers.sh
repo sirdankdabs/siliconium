@@ -39,7 +39,7 @@ printf '%s\n' "$out" | grep -Fxq 'hidapi=<unset>' || fail "1a hidapi forced: $ou
 printf '%s\n' "$out" | grep -Fxq 'ps4=1' || fail "1a ps4 != 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=<unset>' || fail "1a ps4_rumble should default unset: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps5=1' || fail "1a ps5 != 1: $out"
-printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=1' || fail "1a ps5_rumble != 1: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=<unset>' || fail "1a ps5_rumble should default unset: $out"
 printf '%s\n' "$out" | grep -Fxq 'switch=1' || fail "1a switch != 1: $out"
 
 # 1b. SIL_INPUT_MONITORING=1 with no CLT / no python3
@@ -48,6 +48,7 @@ printf '%s\n' "$out" | grep -Fxq 'im=1' || fail "1b im != 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'hidapi=<unset>' || fail "1b hidapi forced: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps4=1' || fail "1b ps4 != 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=<unset>' || fail "1b ps4_rumble should default unset: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=<unset>' || fail "1b ps5_rumble should default unset: $out"
 
 # 1c. SIL_INPUT_MONITORING unset and xcode-select failing (no CLT installed) -> im=unknown, HIDAPI still enabled
 out=$(run_ctrl_env SIL_XCODE_SELECT_BIN=/nonexistent SIL_PYTHON3_BIN=/nonexistent)
@@ -55,17 +56,23 @@ printf '%s\n' "$out" | grep -Fxq 'im=unknown' || fail "1c im != unknown: $out"
 printf '%s\n' "$out" | grep -Fxq 'hidapi=<unset>' || fail "1c hidapi forced without CLT: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps4=1' || fail "1c ps4 != 1 without CLT: $out"
 
-# 1d. Opt-in SIL_PS4_BT_RUMBLE=1 and opt-out SIL_PS5_BT_RUMBLE=0
-out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_PS4_BT_RUMBLE=1 SIL_PS5_BT_RUMBLE=0)
+# 1d. Opt-in SIL_PS4_BT_RUMBLE=1 and SIL_PS5_BT_RUMBLE=1 (and explicit =0 stays unset)
+out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_PS4_BT_RUMBLE=1 SIL_PS5_BT_RUMBLE=1)
 printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=1' || fail "1d ps4_rumble opt-in failed: $out"
-printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=<unset>' || fail "1d ps5_rumble opt-out failed: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=1' || fail "1d ps5_rumble opt-in failed: $out"
+out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_PS4_BT_RUMBLE=0 SIL_PS5_BT_RUMBLE=0)
+printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=<unset>' || fail "1d ps4_rumble=0 should stay unset: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=<unset>' || fail "1d ps5_rumble=0 should stay unset: $out"
 
-# 1e. Explicit caller overrides SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1 and SDL_JOYSTICK_HIDAPI=0 respected
-out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1)
+# 1e. Explicit caller overrides SDL_JOYSTICK_HIDAPI_PS4/PS5_RUMBLE and SDL_JOYSTICK_HIDAPI=0 respected
+out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1 SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1)
 printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=1' || fail "1e explicit ps4_rumble override lost: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=1' || fail "1e explicit ps5_rumble override lost: $out"
+out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_PS5_BT_RUMBLE=1 SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=0)
+printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=0' || fail "1e explicit ps5_rumble=0 override lost: $out"
 out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SDL_JOYSTICK_HIDAPI=0)
 printf '%s\n' "$out" | grep -Fxq 'hidapi=0' || fail "1e explicit SDL_JOYSTICK_HIDAPI=0 override lost: $out"
-echo "PASS sil_ca_setup_controller_env (SIL_INPUT_MONITORING 0/1/unknown, no-CLT safe, PS4/PS5 rumble opt-in/out)"
+echo "PASS sil_ca_setup_controller_env (SIL_INPUT_MONITORING 0/1/unknown, no-CLT safe, PS4/PS5 rumble opt-in)"
 
 # 2. Unit tests for sil_ca_winebus_has_sdl and sil_ca_controller_log_summary (including SIGPIPE safety under pipefail)
 (
@@ -88,16 +95,20 @@ PY
   printf '\0_SDL_Init\0' > "$eng_ros/lib/wine/x86_64-unix/winebus.so"
 
   SIL_INPUT_MONITORING=1 sil_ca_setup_controller_env
-  s_miss=$(sil_ca_controller_log_summary "$eng_miss")
-  s_nosdl=$(sil_ca_controller_log_summary "$eng_nosdl")
-  s_sdl=$(sil_ca_controller_log_summary "$eng_sdl")
-  s_ros=$(sil_ca_controller_log_summary "$eng_ros")
-  [ "$s_miss" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 winebus_sdl=missing" ] || fail "bad summary miss: $s_miss"
-  [ "$s_nosdl" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 winebus_sdl=0" ] || fail "bad summary nosdl: $s_nosdl"
-  [ "$s_sdl" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 winebus_sdl=1" ] || fail "bad summary sdl: $s_sdl"
-  [ "$s_ros" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 winebus_sdl=1" ] || fail "bad summary ros: $s_ros"
+  s_miss=$(SIL_CONTROLLERS="" sil_ca_controller_log_summary "$eng_miss")
+  s_nosdl=$(SIL_CONTROLLERS="" sil_ca_controller_log_summary "$eng_nosdl")
+  s_sdl=$(SIL_CONTROLLERS="" sil_ca_controller_log_summary "$eng_sdl")
+  s_ros=$(SIL_CONTROLLERS="" sil_ca_controller_log_summary "$eng_ros")
+  [ "$s_miss" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 ps5_rumble=0 winebus_sdl=missing" ] || fail "bad summary miss: $s_miss"
+  [ "$s_nosdl" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 ps5_rumble=0 winebus_sdl=0" ] || fail "bad summary nosdl: $s_nosdl"
+  [ "$s_sdl" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 ps5_rumble=0 winebus_sdl=1" ] || fail "bad summary sdl: $s_sdl"
+  [ "$s_ros" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 ps5_rumble=0 winebus_sdl=1" ] || fail "bad summary ros: $s_ros"
+
+  # Verify ps5_rumble=1 and sanitized SIL_CONTROLLERS forwarding (newlines/CR/tabs stripped in pure Bash 3.2)
+  s_ctrl=$(SIL_CONTROLLERS=$'DualSense(054c:0ce6,BT,tcc=1)\nline2\tcol' SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1 sil_ca_controller_log_summary "$eng_sdl")
+  [ "$s_ctrl" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 ps5_rumble=1 winebus_sdl=1 controllers=DualSense(054c:0ce6,BT,tcc=1)_line2_col" ] || fail "bad summary with SIL_CONTROLLERS: $s_ctrl"
 )
-echo "PASS sil_ca_winebus_has_sdl & sil_ca_controller_log_summary (incl. >256 KB pipefail SIGPIPE safety)"
+echo "PASS sil_ca_winebus_has_sdl & sil_ca_controller_log_summary (incl. >256 KB pipefail SIGPIPE safety & SIL_CONTROLLERS)"
 
 # 3. Static parity assertions across all 6 DX12 launchers + Rosetta lanes + native-wine.sh
 launchers=(
@@ -209,47 +220,65 @@ SH
 echo "PASS coldwar_server degrades cleanly when COLDWAR_MSYNC_FIX=0 or msync dylib is absent"
 
 # 6. Behavioral test: <=16 GB always-on VideoMemoryScale clamp in MW4 and BO6 (never throttles >=24 GB or *_PERF_TUNE=0)
-sed -n '/^import glob, os, re, sys$/,/^PY$/p' "$kit/mw4.sh" | sed '$d' > "$tmp/mw4-preset.py"
-/usr/bin/python3 -I - "$tmp" <<'PY'
-import subprocess, sys
-from pathlib import Path
-tmp = Path(sys.argv[1])
+#    plus MW4_AIM_INPUT / SIL_CONTROLLER_CONNECTED EnableGamepad seeding & enforcement (pure stock /usr/bin/perl).
+sed -n '/^# MW4_TUNE_PERL_BEGIN$/,/^# MW4_TUNE_PERL_END$/p' "$kit/mw4.sh" > "$tmp/mw4-tune.pl"
+[ -s "$tmp/mw4-tune.pl" ] || fail "could not extract MW4_TUNE_PERL_BEGIN..MW4_TUNE_PERL_END from kit/mw4.sh"
 
-def run_mw4(ram, tier, val, tune):
-    pfx = tmp / f"mw4-{ram}-{tune}"
-    players = pfx / "drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
-    (players / "player").mkdir(parents=True, exist_ok=True)
-    (pfx / ".sil-mw4-preset-v2").write_text(f"mw4-v2:M1:{ram}g:16g:t{tier}:8p\n")
-    (pfx / ".sil-mw4-profile-preset-v1").write_text(f"mw4-profile-v1:M1:{ram}g:16g:t{tier}:8p\n")
-    (pfx / ".sil-mw4-thermal-v1").write_text("gfx\nhttp\n")
-    live = players / "s.1.0.cod26.txt"
-    live.write_text(f"ShaderQuality@0 = Low\r\nShadingQuality@0 = Low\r\nVideoMemoryScaleMP@0;59710;7707 = {val}\r\n")
-    subprocess.run([sys.executable, "-I", str(tmp / "mw4-preset.py"), str(pfx),
-                    "1920", "1080", str(ram), "16", "8", str(tier), "1", "1", "1", "auto", str(tune)], check=True)
-    return live.read_text()
+for spec in "12:1:0.450000:1" "16:1:0.550000:1" "16:1:0.850000:0" "24:2:0.850000:1"; do
+  IFS=: read -r ram tier want tune <<< "$spec"
+  pfx="$tmp/mw4-clamp-$ram-$tune"
+  players="$pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
+  mkdir -p "$players/player"
+  live="$players/s.1.0.cod26.txt"
+  printf '1\n\nShaderQuality@0;19450;7764 = Low\nShadingQuality@0;14472;11445 = Low\nVideoMemoryScaleMP@0;59710;7707 = 0.850000 // 0.000000 to 2.000000\n' > "$live"
+  # Run once with tune=1 to establish the real hardware preset stamp, then simulate
+  # the game bumping VideoMemoryScaleMP back to 0.850000 so only the always-on clamp runs.
+  /usr/bin/perl "$tmp/mw4-tune.pl" "$pfx" 1920 1080 "$ram" 16 8 "$tier" 1 1 1 auto 1 160
+  printf '1\n\nShaderQuality@0;19450;7764 = Low\nShadingQuality@0;14472;11445 = Low\nVideoMemoryScaleMP@0;59710;7707 = 0.850000 // 0.000000 to 2.000000\n' > "$live"
+  /usr/bin/perl "$tmp/mw4-tune.pl" "$pfx" 1920 1080 "$ram" 16 8 "$tier" 1 1 1 auto "$tune" 160
+  grep -Fq "VideoMemoryScaleMP@0;59710;7707 = $want" "$live" ||
+    fail "MW4 clamp ram=$ram tune=$tune expected $want, got: $(cat "$live")"
+done
 
-assert "VideoMemoryScaleMP@0;59710;7707 = 0.450000" in run_mw4(12, 1, "0.850000", 1), "12GB MW4 not clamped"
-assert "VideoMemoryScaleMP@0;59710;7707 = 0.550000" in run_mw4(16, 1, "0.850000", 1), "16GB MW4 not clamped"
-assert "VideoMemoryScaleMP@0;59710;7707 = 0.850000" in run_mw4(16, 1, "0.850000", 0), "MW4_PERF_TUNE=0 clobbered"
-assert "VideoMemoryScaleMP@0;59710;7707 = 0.850000" in run_mw4(24, 2, "0.850000", 1), "24GB MW4 throttled"
-PY
+# 6b. Behavioral test: MW4_AIM_INPUT + SIL_CONTROLLER_CONNECTED on */g.cod26.1.0.l.txt
+aim_pfx="$tmp/mw4-aim"
+aim_sub="$aim_pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players/76561198000000001"
+mkdir -p "$aim_sub"
+aim_file="$aim_sub/g.cod26.1.0.l.txt"
+printf '1\n\nEnableGamepad@0;57752;48403 = false\nEnableGamepadHandheld@0;57752;20945 = true\nAudioMixPreset@0;5555;35888 = headphones\n' > "$aim_file"
+# First profile setup with SIL_CONTROLLER_CONNECTED=1 + MW4_AIM_INPUT=auto -> seeds EnableGamepad@0 = true
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_file" || fail "MW4 auto aim seed did not enable gamepad: $(cat "$aim_file")"
+grep -Fq 'EnableGamepadHandheld@0;57752;20945 = true' "$aim_file" || fail "MW4 auto aim touched EnableGamepadHandheld"
+# Subsequent run in auto mode must NOT clobber player switching back to false
+printf '1\n\nEnableGamepad@0;57752;48403 = false\nEnableGamepadHandheld@0;57752;20945 = true\n' > "$aim_file"
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_file" || fail "MW4 auto aim clobbered player choice on repeat launch"
+# Explicit MW4_AIM_INPUT=controller enforces true; explicit MW4_AIM_INPUT=mouse enforces false
+SIL_CONTROLLER_CONNECTED=0 MW4_AIM_INPUT=controller /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_file" || fail "MW4_AIM_INPUT=controller did not enforce true"
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=mouse /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_file" || fail "MW4_AIM_INPUT=mouse did not enforce false"
+echo "PASS MW4_AIM_INPUT + SIL_CONTROLLER_CONNECTED (auto seed without clobbering + explicit controller/mouse)"
 
 (
   . "$kit/tools/bo6-profile.sh"
-  for spec in "12:0.450000:1" "16:0.650000:1" "16:0.850000:0" "24:0.850000:1"; do
-    IFS=: read -r ram want tune <<< "$spec"
-    pfx="$tmp/bo6-clamp-$ram-$tune"
-    pdir="$pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
-    mkdir -p "$pdir"
-    printf 'VideoMemoryScale@0;59710 = 0.850000 // 0.000000 to 2.000000\nShaderQuality@0;19450 = Low // one of [Default, Medium, Low]\n' > "$pdir/s.1.0.cod24.txt"
-    # Pre-stamp so apply_preset=False and only the always-on <=16GB clamp runs
-    printf 'bo6-v2:M1:%sg:16g:s160:t1:8p:w6:v%s\n' "$ram" "$([ "$ram" = 12 ] && echo 0.450000 || ([ "$ram" = 16 ] && echo 0.480000 || echo 0.600000))" > "$pfx/.sil-bo6-preset-v2"
-    printf 'bo6-audio-v1\n' > "$pfx/.sil-bo6-profile-preset-v1"
-    mem_gb=$ram gpu_cores=16 pcores=8 chip_gen=1 gpu_score=160 gpu_tier=1
-    cfg_w=1920 cfg_h=1080 cfg_hz=60 D3DM_MTL4=1 D3DM_ENABLE_METALFX=1
-    BO6_PERF_TUNE=$tune BO6_VRAM_SCALE= bo6_tune_prefix "$pfx"
-    grep -Fq "VideoMemoryScale@0;59710 = $want " "$pdir/s.1.0.cod24.txt" ||
-      fail "BO6 clamp ram=$ram tune=$tune expected $want, got: $(cat "$pdir/s.1.0.cod24.txt")"
+  for stamp_ver in v3 v2; do
+    for spec in "12:0.450000:1" "16:0.650000:1" "16:0.850000:0" "24:0.850000:1"; do
+      IFS=: read -r ram want tune <<< "$spec"
+      pfx="$tmp/bo6-clamp-$stamp_ver-$ram-$tune"
+      pdir="$pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
+      mkdir -p "$pdir"
+      printf 'VideoMemoryScale@0;59710 = 0.850000 // 0.000000 to 2.000000\nShaderQuality@0;19450 = Low // one of [Default, Medium, Low]\n' > "$pdir/s.1.0.cod24.txt"
+      # Test both steady-state v3 stamp AND v2->v3 migration launch for <=16GB clamp safety
+      printf 'bo6-%s:M1:%sg:16g:s160:t1:8p:w6:v%s\n' "$stamp_ver" "$ram" "$([ "$ram" = 12 ] && echo 0.450000 || ([ "$ram" = 16 ] && echo 0.480000 || echo 0.600000))" > "$pfx/.sil-bo6-preset-$stamp_ver"
+      printf 'bo6-audio-v1\n' > "$pfx/.sil-bo6-profile-preset-v1"
+      mem_gb=$ram gpu_cores=16 pcores=8 chip_gen=1 gpu_score=160 gpu_tier=1
+      cfg_w=1920 cfg_h=1080 cfg_hz=60 D3DM_MTL4=1 D3DM_ENABLE_METALFX=1
+      BO6_PERF_TUNE=$tune BO6_VRAM_SCALE= bo6_tune_prefix "$pfx"
+      grep -Fq "VideoMemoryScale@0;59710 = $want " "$pdir/s.1.0.cod24.txt" ||
+        fail "BO6 clamp ($stamp_ver) ram=$ram tune=$tune expected $want, got: $(cat "$pdir/s.1.0.cod24.txt")"
+    done
   done
 )
 echo "PASS always-on <=16 GB VideoMemoryScale clamp in MW4 and BO6 (preserves >=24 GB and *_PERF_TUNE=0)"

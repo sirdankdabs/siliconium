@@ -11,6 +11,33 @@ import SwiftUI
 struct OwnFilesView: View {
     @EnvironmentObject var state: AppState
     var search = ""
+    @State private var bannerDismissed = false
+    @State private var connectedBT: [ConnectedController] = []
+    @State private var controllerDiagnosis: ControllerAccessDiagnosis = .ready
+
+    private var hasCrossArchFolder: Bool {
+        ["mw4", "bo6", "coldwar"].contains { state.snapshot.ownFolders[$0] != nil }
+    }
+
+    private var shouldShowControllerBanner: Bool {
+        guard state.running == nil, state.progress == nil else { return false }
+        guard controllerDiagnosis != .ready else { return false }
+        let hasBT = !connectedBT.isEmpty
+        if !hasBT && !hasCrossArchFolder && !state.awaitingInputMonitoringRelaunch { return false }
+        if bannerDismissed && !hasBT && !state.awaitingInputMonitoringRelaunch { return false }
+        return true
+    }
+
+    private func refreshControllerBanner() {
+        let bt = BluetoothControllerAccess.connectedRequiringTCC()
+        let diag = BluetoothControllerAccess.diagnosis
+        if !bt.isEmpty && connectedBT.isEmpty {
+            // Re-surface if a Bluetooth controller is connected after dismissing.
+            bannerDismissed = false
+        }
+        connectedBT = bt
+        controllerDiagnosis = diag
+    }
 
     var body: some View {
         let results = OwnGameTitle.catalog.filter {
@@ -46,6 +73,18 @@ struct OwnFilesView: View {
                 }
             }
 
+            if shouldShowControllerBanner {
+                CrossArchControllerBanner(
+                    diagnosis: controllerDiagnosis,
+                    bluetoothControllers: connectedBT,
+                    awaitingRelaunch: state.awaitingInputMonitoringRelaunch,
+                    onSetup: { state.checkBluetoothController(force: true) },
+                    onOpenApplications: { BluetoothControllerAccess.openApplicationsFolder() },
+                    onReopen: { state.relaunchForBluetoothController() },
+                    onDismiss: { bannerDismissed = true }
+                )
+            }
+
             ScrollView {
                 VStack(spacing: 8) {
                     if results.isEmpty { LibrarySearch.emptyResults }
@@ -57,10 +96,113 @@ struct OwnFilesView: View {
             }
             .id(search)
         }
-        .onAppear { state.refreshBO7Status() }
+        .onAppear {
+            state.refreshBO7Status()
+            refreshControllerBanner()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshControllerBanner()
+        }
+        .onReceive(Timer.publish(every: 8, on: .main, in: .common).autoconnect()) { _ in
+            refreshControllerBanner()
+        }
         .sheet(item: $state.ownGPTK4SheetTitle) { title in
             BO7GPTK4SetupSheet(ownTitle: title).environmentObject(state)
         }
+    }
+}
+
+private struct CrossArchControllerBanner: View {
+    let diagnosis: ControllerAccessDiagnosis
+    let bluetoothControllers: [ConnectedController]
+    let awaitingRelaunch: Bool
+    let onSetup: () -> Void
+    let onOpenApplications: () -> Void
+    let onReopen: () -> Void
+    let onDismiss: () -> Void
+
+    private var icon: String {
+        switch diagnosis {
+        case .moveAppToApplications: "folder.badge.questionmark"
+        case .accessibilityInsteadOfInputMonitoring, .needsInputMonitoringReadd: "exclamationmark.triangle.fill"
+        default: bluetoothControllers.isEmpty ? "gamecontroller.fill" : "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var accent: Color {
+        switch diagnosis {
+        case .moveAppToApplications, .accessibilityInsteadOfInputMonitoring, .needsInputMonitoringReadd:
+            .orange
+        default:
+            (!bluetoothControllers.isEmpty || awaitingRelaunch) ? .orange : .white.opacity(0.85)
+        }
+    }
+
+    private var message: String {
+        if case .moveAppToApplications = diagnosis {
+            return "Siliconium is running from a disk image or temporary folder. Move Siliconium.app to /Applications before allowing Input Monitoring for Bluetooth controllers."
+        }
+        if awaitingRelaunch {
+            return "Turned on Input Monitoring in System Settings? Reopen Siliconium so MW4, BO6 and Cold War inherit Bluetooth controller access."
+        }
+        if case .accessibilityInsteadOfInputMonitoring = diagnosis {
+            return "Accessibility is on, but Bluetooth PlayStation, Xbox and Switch controllers require Privacy & Security → Input Monitoring (not Accessibility)."
+        }
+        if let pad = bluetoothControllers.first {
+            if diagnosis == .needsInputMonitoringReadd {
+                return "\(pad.displayName) over Bluetooth needs refreshed Input Monitoring (after an update, remove with “−” and re-add /Applications/Siliconium.app with “+”). Wired USB works without it."
+            }
+            return "\(pad.displayName) over Bluetooth needs macOS Input Monitoring to respond in MW4, BO6 and Cold War (wired USB works without it)."
+        }
+        if diagnosis == .needsInputMonitoringReadd {
+            return "Using a Bluetooth PlayStation, Xbox or Switch controller? Refresh Input Monitoring after updating Siliconium (wired USB works without it)."
+        }
+        return "Using a Bluetooth PlayStation, Xbox or Switch controller? Enable macOS Input Monitoring before launching MW4, BO6 or Cold War (wired USB works without it)."
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(accent)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if case .moveAppToApplications = diagnosis {
+                Button("Open Applications", action: onOpenApplications)
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+            } else if awaitingRelaunch {
+                Button("Quit & Reopen", action: onReopen)
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                Button("Help…", action: onSetup)
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+            } else {
+                Button(diagnosis == .needsInputMonitoring ? "Set Up…" : "Fix…", action: onSetup)
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+            }
+            if bluetoothControllers.isEmpty && !awaitingRelaunch {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss controller banner")
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(accent.opacity(0.32), lineWidth: 1))
     }
 }
 

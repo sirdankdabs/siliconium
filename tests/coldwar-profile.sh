@@ -45,21 +45,25 @@ ioreg() { printf '"gpu-core-count" = %s\n' "${MOCK_GPU:-16}"; }
 
 unset STEAM_COLDWAR_DISPLAY_MODE DISPLAY_MODE COLDWAR_RES COLDWAR_WORKERS COLDWAR_VRAM_SCALE
 unset COLDWAR_D3DM_FAST_IR COLDWAR_D3DM_MTL4 COLDWAR_METALFX COLDWAR_CA_DRAWABLES COLDWAR_D3DM_EXE_OVERRIDE
+unset COLDWAR_D3DM_RGB32_TYPED_BUFFERS D3DM_SUPPORT_RGB32_TYPED_BUFFERS COLDWAR_METAL4_OPT SIL_METAL4_OPT
+unset COLDWAR_STAGE_BC SIL_STAGE_BC COLDWAR_BC_STAGE_MASK SIL_BC_STAGE_MASK COLDWAR_MTLFX_REACTIVE_MODE SIL_MTLFX_REACTIVE_MODE
 unset COLDWAR_PERF_TUNE COLDWAR_BORDERLESS COLDWAR_FULLSCREEN_MODE MOCK_CUR_RES MOCK_PLAN_NONE
 
 # 1. D3DMetal IR defaults & isolated cache suffix (Metal 4 default on macOS 27+)
+cw_sbm=""
+[ -f "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" ] && cw_sbm=".sbm100"
 coldwar_graphics
-test "$D3DM_MTL4/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_POSITION_INVARIANCE" = "1/1/0/0/0"
+test "$D3DM_MTL4/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_POSITION_INVARIANCE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS" = "1/1/0/0/0/0"
 test "$D3DM_EXE_OVERRIDE" = "gotg.exe"
 test "$MVK_CONFIG_LOG_LEVEL" = "0"
-test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1"
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.rgb0"
 
 COLDWAR_D3DM_FAST_IR=1 coldwar_graphics
 test "$D3DM_BOUNDS_CHECK/$D3DM_POSITION_INVARIANCE" = "0/0"
-test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1.fast"
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1.fast.rgb0"
 
 COLDWAR_D3DM_MTL4=0 COLDWAR_D3DM_POSITION_INVARIANCE=1 coldwar_graphics
-test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl0.pi1"
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl0${cw_sbm}.pi1.rgb0"
 coldwar_graphics
 
 # 2. Full Apple Silicon hardware matrix (M1..M6+ Base, Pro, Max, Ultra; 8 GB..128 GB)
@@ -516,4 +520,25 @@ ln -s "$pfx_real/drive_c/users/player/Documents" "$pfx_doc/drive_c/users/player/
 coldwar_tune_prefix "$pfx_doc"
 grep -q '^rtx_ao = "On"' "$pdir_real/config.ini"
 
-echo "PASS Cold War Apple Silicon matrix, display planner, config migration, and symlink safety checks"
+# 9. Zero python3 dependency: stock /usr/bin/perl only (works without Xcode CLT)
+! grep -qi 'python' "$kit/tools/coldwar-profile.sh"
+no_py_bin="$tmp/no-py-bin"
+mkdir -p "$no_py_bin"
+cat > "$no_py_bin/python3" <<'PYSTUB'
+#!/bin/sh
+echo "FAIL: python3 must not be invoked by coldwar-profile.sh" >&2
+exit 99
+PYSTUB
+chmod +x "$no_py_bin/python3"
+pfx_nopy="$tmp/pfx-nopy"
+pdir_nopy="$pfx_nopy/drive_c/users/player/Documents/Call Of Duty Black Ops Cold War/player"
+mkdir -p "$pdir_nopy"
+printf 'config_version = "7"\r\nrtx_ao = "On"\r\nfullscreen_mode = "0"\r\naa_technique = "SMAA 1x"\r\n' > "$pdir_nopy/config.ini"
+PATH="$no_py_bin:$PATH" coldwar_plan_display
+PATH="$no_py_bin:$PATH" coldwar_tune_prefix "$pfx_nopy"
+grep -q '^rtx_ao = "Off"' "$pdir_nopy/config.ini"
+grep -q '^fullscreen_mode = "2"' "$pdir_nopy/config.ini"
+grep -q '^aa_technique = "NVIDIA DLSS"' "$pdir_nopy/config.ini"
+test -f "$pdir_nopy/.sil-coldwar-hw-sig"
+
+echo "PASS Cold War Apple Silicon matrix, display planner, config migration, symlink safety, and stock-Perl zero-python3 checks"

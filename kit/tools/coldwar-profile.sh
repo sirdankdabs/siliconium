@@ -204,7 +204,7 @@ coldwar_tune_prefix() {   # <prefix>
   # resets the player's customized in-game graphics choices.
   local hw_sig="cw-v3:M${chip_gen:-1}:${mem_gb:-16}g:${gpu_cores:-16}g:s${eff_gpu_score}:t${gpu_tier:-1}:${pcores:-8}p:w${workers:-6}:v${vram_scale:-0.60}:${tex_qual:-2}:${shadow_preset:-2}:${mesh_qual:-2}:${dlss_mode:-Quality}"
 
-  /usr/bin/python3 -I - \
+  PERL5LIB= PERL5OPT= /usr/bin/perl - \
     "$pfx" "$hw_sig" "$perf_tune" "$borderless" "$fs_mode" "${mem_gb:-16}" \
     "${vram_scale:-0.60}" "${workers:-6}" "$eff_pso_excl" "$drawables" "$metalfx" \
     "${cfg_w:-1920}" "${cfg_h:-1080}" "${cfg_hz:-60}" \
@@ -212,415 +212,481 @@ coldwar_tune_prefix() {   # <prefix>
     "${tex_filter:-2}" "$eff_terrain_filter" "$eff_terrain_tiles" \
     "${ssao:-Disabled}" "${ssr:-0}" "${vol_qual:-0}" "$eff_fx_shadows" \
     "$eff_high_res_ui" "${dlss_mode:-Quality}" "$eff_aa_fallback" \
-    "${COLDWAR_VRAM_SCALE:-}" <<'PY'
-import os
-import re
-import stat
-import sys
+    "${COLDWAR_VRAM_SCALE:-}" <<'PERL'
+use strict;
+use warnings;
+use Fcntl qw(:DEFAULT :mode O_NOFOLLOW O_DIRECTORY);
+use Errno;
 
-(prefix, hw_sig, perf_tune, borderless, fs_mode, mem_gb,
- vram_scale, workers, pso_excl, drawables, metalfx,
- cfg_w, cfg_h, hz,
- tex_qual, shadow_preset, shadow_filt, mesh_qual,
- tex_filter, terrain_filter, terrain_tiles,
- ssao, ssr, vol_qual, fx_shadows,
- high_res_ui, dlss_mode, aa_fallback,
- explicit_vram) = sys.argv[1:]
+my ($prefix, $hw_sig, $perf_tune, $borderless, $fs_mode, $mem_gb_s,
+    $vram_scale, $workers, $pso_excl, $drawables, $metalfx,
+    $cfg_w, $cfg_h, $hz,
+    $tex_qual, $shadow_preset, $shadow_filt, $mesh_qual,
+    $tex_filter, $terrain_filter, $terrain_tiles,
+    $ssao, $ssr, $vol_qual, $fx_shadows,
+    $high_res_ui, $dlss_mode, $aa_fallback,
+    $explicit_vram) = @ARGV;
 
-res = f"{cfg_w}x{cfg_h}"
-tune = perf_tune != "0"
-use_fullscreen = borderless != "0"
-low_memory = tune and int(mem_gb) <= 20 and not explicit_vram
-mfx_on = metalfx != "0"
-stamp_name = ".sil-coldwar-hw-sig"
+my $mem_gb = int($mem_gb_s);
+my $res = "${cfg_w}x${cfg_h}";
+my $tune = ($perf_tune ne "0") ? 1 : 0;
+my $use_fullscreen = ($borderless ne "0") ? 1 : 0;
+my $low_memory = ($tune && $mem_gb <= 20 && (!defined($explicit_vram) || $explicit_vram eq "")) ? 1 : 0;
+my $mfx_on = ($metalfx ne "0") ? 1 : 0;
+my $stamp_name = ".sil-coldwar-hw-sig";
 
 # Always-enforced D3DMetal stability and fullscreen geometry guards.
-guards = {
-    "rtx_ao": "Off",
-    "rtx_sun_shadow": "Off",
-    "rtx_local_shadow": "Off",
-    "fft_water_tessellation": "0",
-    "hdr_display_mode": "-1",
+my @guard_keys = qw(
+    rtx_ao rtx_sun_shadow rtx_local_shadow fft_water_tessellation hdr_display_mode
+);
+my %guards = (
+    rtx_ao                 => "Off",
+    rtx_sun_shadow         => "Off",
+    rtx_local_shadow       => "Off",
+    fft_water_tessellation => "0",
+    hdr_display_mode       => "-1",
+);
+if ($use_fullscreen) {
+    push @guard_keys, qw(
+        fullscreen_mode fullscreen_preferred_mode fullscreen_resolution
+        refresh_rate window_x window_y window_width window_height window_maximized
+    );
+    $guards{fullscreen_mode}           = $fs_mode;
+    $guards{fullscreen_preferred_mode} = $fs_mode;
+    $guards{fullscreen_resolution}     = $res;
+    $guards{refresh_rate}              = $hz;
+    $guards{window_x}                  = "0";
+    $guards{window_y}                  = "0";
+    $guards{window_width}              = $cfg_w;
+    $guards{window_height}             = $cfg_h;
+    $guards{window_maximized}          = "0";
 }
-if use_fullscreen:
-    guards["fullscreen_mode"] = fs_mode
-    guards["fullscreen_preferred_mode"] = fs_mode
-    guards["fullscreen_resolution"] = res
-    guards["refresh_rate"] = hz
-    guards["window_x"] = "0"
-    guards["window_y"] = "0"
-    guards["window_width"] = cfg_w
-    guards["window_height"] = cfg_h
-    guards["window_maximized"] = "0"
 
 # Hardware-matched defaults (also eligible for non-destructive migration when
 # upgrading from cw-v1 or moving the prefix to a different Apple Silicon Mac).
-hw_defaults = {
-    "texture_quality": tex_qual,
-    "high_resolution_ui_textures": high_res_ui,
-    "shadow_preset": shadow_preset,
-    "shadow_filtering": shadow_filt,
-    "mesh_quality": mesh_qual,
-    "texture_filter": tex_filter,
-    "terrain_filter_quality": terrain_filter,
-    "terrain_tile_update_qty": terrain_tiles,
-    "ssao_technique": ssao,
-    "ssr": ssr,
-    "volumetric_light_quality": vol_qual,
-    "fx_shadows": fx_shadows,
-    "dlss_perf_mode": dlss_mode,
-    "aa_technique": "NVIDIA DLSS" if mfx_on else aa_fallback,
-    "aa_technique_preferred": aa_fallback,
-    "worker_threads": workers,
-    "pso_excluded_workers": pso_excl,
-    "video_memory": vram_scale,
-}
+my @hw_default_keys = qw(
+    texture_quality high_resolution_ui_textures shadow_preset shadow_filtering
+    mesh_quality texture_filter terrain_filter_quality terrain_tile_update_qty
+    ssao_technique ssr volumetric_light_quality fx_shadows dlss_perf_mode
+    aa_technique aa_technique_preferred worker_threads pso_excluded_workers
+    video_memory
+);
+my %hw_defaults = (
+    texture_quality             => $tex_qual,
+    high_resolution_ui_textures => $high_res_ui,
+    shadow_preset               => $shadow_preset,
+    shadow_filtering            => $shadow_filt,
+    mesh_quality                => $mesh_qual,
+    texture_filter              => $tex_filter,
+    terrain_filter_quality      => $terrain_filter,
+    terrain_tile_update_qty     => $terrain_tiles,
+    ssao_technique              => $ssao,
+    ssr                         => $ssr,
+    volumetric_light_quality    => $vol_qual,
+    fx_shadows                  => $fx_shadows,
+    dlss_perf_mode              => $dlss_mode,
+    aa_technique                => $mfx_on ? "NVIDIA DLSS" : $aa_fallback,
+    aa_technique_preferred      => $aa_fallback,
+    worker_threads              => $workers,
+    pso_excluded_workers        => $pso_excl,
+    video_memory                => $vram_scale,
+);
 
 # One-time baseline defaults (never clobbered after first tune).
-defaults = {
-    "max_fps": "0",
-    "max_fps_menu": "60",
-    "maxfps_inactive": "15",
-    "smooth_framerate": "0",
-    "automatic_process_priority": "0",
-    "vsync": "0",
-    "vsync_menu": "0",
-    "fullscreen_resolution": res,
-    "refresh_rate": hz,
-    "resolution_percent": "100",
-    "use_extra_mips": "0",
-    "oit": "0",
-    "subsurface_scattering": "0",
-    "nextgen_volumetrics": "0",
-    "nextgen_shadow_updates": "0",
-    "fx_nextgen": "0",
-    "nv_reflex_enabled": "1",
-    "nv_reflex_boost_mode": "0",
-    "backbuffer_count": drawables if drawables in ("2", "3") else "2",
-    "enable_voice": "0",
-    **hw_defaults,
+my @default_keys = (qw(
+    max_fps max_fps_menu maxfps_inactive smooth_framerate
+    automatic_process_priority vsync vsync_menu fullscreen_resolution
+    refresh_rate resolution_percent use_extra_mips oit
+    subsurface_scattering nextgen_volumetrics nextgen_shadow_updates
+    fx_nextgen nv_reflex_enabled nv_reflex_boost_mode backbuffer_count
+    enable_voice
+), @hw_default_keys);
+my %defaults = (
+    max_fps                    => "0",
+    max_fps_menu               => "60",
+    maxfps_inactive            => "15",
+    smooth_framerate           => "0",
+    automatic_process_priority => "0",
+    vsync                      => "0",
+    vsync_menu                 => "0",
+    fullscreen_resolution      => $res,
+    refresh_rate               => $hz,
+    resolution_percent         => "100",
+    use_extra_mips             => "0",
+    oit                        => "0",
+    subsurface_scattering      => "0",
+    nextgen_volumetrics        => "0",
+    nextgen_shadow_updates     => "0",
+    fx_nextgen                 => "0",
+    nv_reflex_enabled          => "1",
+    nv_reflex_boost_mode       => "0",
+    backbuffer_count           => ($drawables eq "2" || $drawables eq "3") ? $drawables : "2",
+    enable_voice               => "0",
+    %hw_defaults,
+);
+
+sub compute_v1_hw_defaults {
+    my ($old_mem, $old_tier, $old_w, $old_vram, $old_tex, $old_sh, $old_dlss) = @_;
+    my ($o_mesh, $o_filt, $o_ssao, $o_ssr, $o_vol);
+    if ($old_mem <= 12) {
+        ($o_mesh, $o_filt, $o_ssao, $o_ssr, $o_vol) = ("1", "0", "Disabled", "0", "0");
+    } elsif ($old_mem <= 20) {
+        ($o_mesh, $o_filt, $o_ssao, $o_ssr, $o_vol) = ("2", "1", "Disabled", "0", "0");
+    } elsif ($old_mem <= 36) {
+        if ($old_tier >= 2) {
+            ($o_mesh, $o_filt, $o_ssao, $o_ssr, $o_vol) = ("3", "2", "GTAO Low Quality", "0", "0");
+        } else {
+            ($o_mesh, $o_filt, $o_ssao, $o_ssr, $o_vol) = ("2", "1", "Disabled", "0", "0");
+        }
+    } else {
+        ($o_mesh, $o_filt, $o_ssao, $o_ssr, $o_vol) = ("4", "2", "GTAO Medium Quality", "1", "1");
+    }
+    return {
+        texture_quality             => $old_tex,
+        high_resolution_ui_textures => "1",
+        shadow_preset               => $old_sh,
+        shadow_filtering            => (int($old_sh) >= 2) ? "0" : "1",
+        mesh_quality                => $o_mesh,
+        texture_filter              => $o_filt,
+        terrain_filter_quality      => "2",
+        terrain_tile_update_qty     => "8",
+        ssao_technique              => $o_ssao,
+        ssr                         => $o_ssr,
+        volumetric_light_quality    => $o_vol,
+        fx_shadows                  => "0",
+        dlss_perf_mode              => $old_dlss,
+        aa_technique                => "NVIDIA DLSS",
+        aa_technique_preferred      => "FXAA",
+        worker_threads              => "$old_w",
+        pso_excluded_workers        => ($old_w >= 7) ? "2" : "1",
+        video_memory                => $old_vram,
+    };
 }
 
-def compute_v1_hw_defaults(old_mem, old_tier, old_w, old_vram, old_tex, old_sh, old_dlss):
-    if old_mem <= 12:
-        o_mesh, o_filt, o_ssao, o_ssr, o_vol = "1", "0", "Disabled", "0", "0"
-    elif old_mem <= 20:
-        o_mesh, o_filt, o_ssao, o_ssr, o_vol = "2", "1", "Disabled", "0", "0"
-    elif old_mem <= 36:
-        if old_tier >= 2:
-            o_mesh, o_filt, o_ssao, o_ssr, o_vol = "3", "2", "GTAO Low Quality", "0", "0"
-        else:
-            o_mesh, o_filt, o_ssao, o_ssr, o_vol = "2", "1", "Disabled", "0", "0"
-    else:
-        o_mesh, o_filt, o_ssao, o_ssr, o_vol = "4", "2", "GTAO Medium Quality", "1", "1"
-    return {
-        "texture_quality": old_tex,
-        "high_resolution_ui_textures": "1",
-        "shadow_preset": old_sh,
-        "shadow_filtering": "0" if int(old_sh) >= 2 else "1",
-        "mesh_quality": o_mesh,
-        "texture_filter": o_filt,
-        "terrain_filter_quality": "2",
-        "terrain_tile_update_qty": "8",
-        "ssao_technique": o_ssao,
-        "ssr": o_ssr,
-        "volumetric_light_quality": o_vol,
-        "fx_shadows": "0",
-        "dlss_perf_mode": old_dlss,
-        "aa_technique": "NVIDIA DLSS",
-        "aa_technique_preferred": "FXAA",
-        "worker_threads": str(old_w),
-        "pso_excluded_workers": "2" if old_w >= 7 else "1",
-        "video_memory": old_vram,
+sub compute_v2_hw_defaults {
+    my ($o_gen, $o_mem, $o_gpu, $o_pcores, $o_w, $o_vram) = @_;
+    my $w;
+    if    ($o_gen >= 6) { $w = 22; }
+    elsif ($o_gen == 5) { $w = 19; }
+    elsif ($o_gen == 4) { $w = 16; }
+    elsif ($o_gen == 3) { $w = 14; }
+    elsif ($o_gen == 2) { $w = 12; }
+    else                { $w = 10; }
+
+    my $score = $o_gpu * $w;
+    my $tier;
+    if    ($score >= 640) { $tier = 4; }
+    elsif ($score >= 420) { $tier = 3; }
+    elsif ($score >= 240) { $tier = 2; }
+    else                  { $tier = 1; }
+
+    my ($ow, $opso);
+    if    ($o_pcores >= 12) { ($ow, $opso) = ("8", "2"); }
+    elsif ($o_pcores >= 10) { ($ow, $opso) = ("7", "2"); }
+    elsif ($o_pcores >= 8)  { ($ow, $opso) = ("6", "1"); }
+    elsif ($o_pcores >= 5)  { ($ow, $opso) = ("4", "1"); }
+    elsif ($o_pcores >= 4)  { ($ow, $opso) = ("3", "1"); }
+    else                    { ($ow, $opso) = ("2", "1"); }
+    if (defined $o_w) {
+        $ow   = "$o_w";
+        $opso = (int($o_w) >= 7) ? "2" : "1";
     }
 
-def compute_v2_hw_defaults(o_gen, o_mem, o_gpu, o_pcores, o_w=None, o_vram=None):
-    if o_gen >= 6: w = 22
-    elif o_gen == 5: w = 19
-    elif o_gen == 4: w = 16
-    elif o_gen == 3: w = 14
-    elif o_gen == 2: w = 12
-    else: w = 10
-    score = o_gpu * w
-    if score >= 640: tier = 4
-    elif score >= 420: tier = 3
-    elif score >= 240: tier = 2
-    else: tier = 1
-
-    if o_pcores >= 12: ow, opso = "8", "2"
-    elif o_pcores >= 10: ow, opso = "7", "2"
-    elif o_pcores >= 8: ow, opso = "6", "1"
-    elif o_pcores >= 5: ow, opso = "4", "1"
-    elif o_pcores >= 4: ow, opso = "3", "1"
-    else: ow, opso = "2", "1"
-    if o_w is not None:
-        ow = str(o_w)
-        opso = "2" if int(o_w) >= 7 else "1"
-
-    if o_mem <= 12: ovram, otex, oui = "0.55", "3", "0"
-    elif o_mem <= 16: ovram, otex, oui = "0.60", "2", "1"
-    elif o_mem <= 20: ovram, otex, oui = "0.65", "1", "1"
-    elif o_mem <= 31: ovram, otex, oui = "0.70", "1", "1"
-    elif o_mem <= 47:
-        ovram, otex, oui = ("0.75", "0", "1") if tier >= 2 else ("0.70", "1", "1")
-    elif o_mem <= 63: ovram, otex, oui = "0.80", "0", "1"
-    else: ovram, otex, oui = "0.85", "0", "1"
-    if o_vram is not None:
-        ovram = o_vram
-
-    if tier >= 4:
-        osh, oshf, omesh, ofilt, otfilt, ottiles = "0", "1", "4", "2", "4", "16"
-        ossao, ossr, ovol, ofxs, odlss, oaafb = "GTAO High Quality", "1", "1", "1", "Quality", "Filmic SMAA T2x"
-    elif tier == 3:
-        osh, oshf, omesh, ofilt, otfilt, ottiles = "0", "1", "4", "2", "4", "16"
-        ossao, ossr, ovol, ofxs, odlss, oaafb = "GTAO Medium Quality", "1", "1", "0", "Quality", "Filmic SMAA T2x"
-    elif tier == 2:
-        osh, oshf, omesh, ofilt, otfilt, ottiles = "1", "1", "3", "2", "3", "12"
-        ossao, ossr, ovol, ofxs, odlss, oaafb = "GTAO Low Quality", "0", "0", "0", "Quality", "SMAA T2x"
-    elif score >= 190:
-        osh, oshf, omesh, ofilt, otfilt, ottiles = "1", "1", "3", "2", "3", "10"
-        ossao, ossr, ovol, ofxs, odlss, oaafb = "GTAO Low Quality", "0", "0", "0", "Quality", "SMAA 1x"
-    elif score >= 140:
-        osh, oshf, omesh, ofilt, otfilt, ottiles = "2", "0", "2", "2", "2", "8"
-        ossao, ossr, ovol, ofxs, odlss, oaafb = "Disabled", "0", "0", "0", "Quality", "SMAA 1x"
-    else:
-        osh, oshf, omesh, ofilt, otfilt, ottiles = "2", "0", "2", "1", "2", "8"
-        ossao, ossr, ovol, ofxs, odlss, oaafb = "Disabled", "0", "0", "0", "Balanced", "SMAA 1x"
-
-    if o_mem <= 12:
-        osh, oshf, omesh, ofilt, otfilt, ottiles = "3", "0", "1", "1", "1", "8"
-        ossao, ossr, ovol, ofxs, odlss, oaafb = "Disabled", "0", "0", "0", "Balanced", "SMAA 1x"
-    elif o_mem <= 16:
-        ossr, ovol, ofxs = "0", "0", "0"
-
-    return {
-        "texture_quality": otex,
-        "high_resolution_ui_textures": oui,
-        "shadow_preset": osh,
-        "shadow_filtering": oshf,
-        "mesh_quality": omesh,
-        "texture_filter": ofilt,
-        "terrain_filter_quality": otfilt,
-        "terrain_tile_update_qty": ottiles,
-        "ssao_technique": ossao,
-        "ssr": ossr,
-        "volumetric_light_quality": ovol,
-        "fx_shadows": ofxs,
-        "dlss_perf_mode": odlss,
-        "aa_technique": "NVIDIA DLSS" if mfx_on else oaafb,
-        "aa_technique_preferred": oaafb,
-        "worker_threads": ow,
-        "pso_excluded_workers": opso,
-        "video_memory": ovram,
+    my ($ovram, $otex, $oui);
+    if    ($o_mem <= 12) { ($ovram, $otex, $oui) = ("0.55", "3", "0"); }
+    elsif ($o_mem <= 16) { ($ovram, $otex, $oui) = ("0.60", "2", "1"); }
+    elsif ($o_mem <= 20) { ($ovram, $otex, $oui) = ("0.65", "1", "1"); }
+    elsif ($o_mem <= 31) { ($ovram, $otex, $oui) = ("0.70", "1", "1"); }
+    elsif ($o_mem <= 47) { ($ovram, $otex, $oui) = ($tier >= 2) ? ("0.75", "0", "1") : ("0.70", "1", "1"); }
+    elsif ($o_mem <= 63) { ($ovram, $otex, $oui) = ("0.80", "0", "1"); }
+    else                 { ($ovram, $otex, $oui) = ("0.85", "0", "1"); }
+    if (defined $o_vram) {
+        $ovram = $o_vram;
     }
 
-v1_sig_re = re.compile(r'^cw-v1:M(\d+):(\d+)g:(\d+)g:t(\d+):(\d+)p:w(\d+):v([0-9.]+):(\d+):(\d+):(.+)$')
-v2_sig_re = re.compile(r'^cw-v[23]:M(\d+):(\d+)g:(\d+)g:s\d+:t\d+:(\d+)p:w(\d+):v([0-9.]+):')
-thermal_cap_upgrades = {
-    "max_fps_menu": ("0", "60"),
-    "maxfps_inactive": ("60", "15"),
+    my ($osh, $oshf, $omesh, $ofilt, $otfilt, $ottiles);
+    my ($ossao, $ossr, $ovol, $ofxs, $odlss, $oaafb);
+    if ($tier >= 4) {
+        ($osh, $oshf, $omesh, $ofilt, $otfilt, $ottiles) = ("0", "1", "4", "2", "4", "16");
+        ($ossao, $ossr, $ovol, $ofxs, $odlss, $oaafb) = ("GTAO High Quality", "1", "1", "1", "Quality", "Filmic SMAA T2x");
+    } elsif ($tier == 3) {
+        ($osh, $oshf, $omesh, $ofilt, $otfilt, $ottiles) = ("0", "1", "4", "2", "4", "16");
+        ($ossao, $ossr, $ovol, $ofxs, $odlss, $oaafb) = ("GTAO Medium Quality", "1", "1", "0", "Quality", "Filmic SMAA T2x");
+    } elsif ($tier == 2) {
+        ($osh, $oshf, $omesh, $ofilt, $otfilt, $ottiles) = ("1", "1", "3", "2", "3", "12");
+        ($ossao, $ossr, $ovol, $ofxs, $odlss, $oaafb) = ("GTAO Low Quality", "0", "0", "0", "Quality", "SMAA T2x");
+    } elsif ($score >= 190) {
+        ($osh, $oshf, $omesh, $ofilt, $otfilt, $ottiles) = ("1", "1", "3", "2", "3", "10");
+        ($ossao, $ossr, $ovol, $ofxs, $odlss, $oaafb) = ("GTAO Low Quality", "0", "0", "0", "Quality", "SMAA 1x");
+    } elsif ($score >= 140) {
+        ($osh, $oshf, $omesh, $ofilt, $otfilt, $ottiles) = ("2", "0", "2", "2", "2", "8");
+        ($ossao, $ossr, $ovol, $ofxs, $odlss, $oaafb) = ("Disabled", "0", "0", "0", "Quality", "SMAA 1x");
+    } else {
+        ($osh, $oshf, $omesh, $ofilt, $otfilt, $ottiles) = ("2", "0", "2", "1", "2", "8");
+        ($ossao, $ossr, $ovol, $ofxs, $odlss, $oaafb) = ("Disabled", "0", "0", "0", "Balanced", "SMAA 1x");
+    }
+
+    if ($o_mem <= 12) {
+        ($osh, $oshf, $omesh, $ofilt, $otfilt, $ottiles) = ("3", "0", "1", "1", "1", "8");
+        ($ossao, $ossr, $ovol, $ofxs, $odlss, $oaafb) = ("Disabled", "0", "0", "0", "Balanced", "SMAA 1x");
+    } elsif ($o_mem <= 16) {
+        ($ossr, $ovol, $ofxs) = ("0", "0", "0");
+    }
+
+    return {
+        texture_quality             => $otex,
+        high_resolution_ui_textures => $oui,
+        shadow_preset               => $osh,
+        shadow_filtering            => $oshf,
+        mesh_quality                => $omesh,
+        texture_filter              => $ofilt,
+        terrain_filter_quality      => $otfilt,
+        terrain_tile_update_qty     => $ottiles,
+        ssao_technique              => $ossao,
+        ssr                         => $ossr,
+        volumetric_light_quality    => $ovol,
+        fx_shadows                  => $ofxs,
+        dlss_perf_mode              => $odlss,
+        aa_technique                => $mfx_on ? "NVIDIA DLSS" : $oaafb,
+        aa_technique_preferred      => $oaafb,
+        worker_threads              => $ow,
+        pso_excluded_workers        => $opso,
+        video_memory                => $ovram,
+    };
 }
 
-def val_matches(key, cur, expected):
-    if cur == expected:
-        return True
-    if key == "video_memory":
-        try:
-            return abs(float(cur) - float(expected)) < 1e-6
-        except ValueError:
-            return False
-    return False
+my $v1_sig_re = qr/\Acw-v1:M(\d+):(\d+)g:(\d+)g:t(\d+):(\d+)p:w(\d+):v([0-9.]+):(\d+):(\d+):(.+)\z/;
+my $v2_sig_re = qr/\Acw-v[23]:M(\d+):(\d+)g:(\d+)g:s\d+:t\d+:(\d+)p:w(\d+):v([0-9.]+):/;
+my %thermal_cap_upgrades = (
+    max_fps_menu    => ["0", "60"],
+    maxfps_inactive => ["60", "15"],
+);
 
-line_re = re.compile(r'^(\s*)([A-Za-z0-9_]+)(\s*=\s*)"([^"]*)"(.*)$')
+sub trim {
+    my ($s) = @_;
+    return "" unless defined $s;
+    $s =~ s/\A\s+//;
+    $s =~ s/\s+\z//;
+    return $s;
+}
 
-def open_dir_nofollow(parent_fd, name, create=False):
-    if create:
-        try:
-            os.mkdir(name, 0o700, dir_fd=parent_fd)
-        except FileExistsError:
-            pass
-    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+sub is_finite_float {
+    my ($s) = @_;
+    return (defined($s) && $s =~ /\A\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*\z/) ? 1 : 0;
+}
 
-def regular_or_missing(folder_fd, name):
-    try:
-        return stat.S_ISREG(os.stat(name, dir_fd=folder_fd, follow_symlinks=False).st_mode)
-    except FileNotFoundError:
-        return True
+sub val_matches {
+    my ($key, $cur, $expected) = @_;
+    return 1 if $cur eq $expected;
+    if ($key eq "video_memory" && is_finite_float($cur) && is_finite_float($expected)) {
+        return abs(($cur + 0) - ($expected + 0)) < 1e-6 ? 1 : 0;
+    }
+    return 0;
+}
 
-def read_text(folder_fd, name):
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=folder_fd)
-    except FileNotFoundError:
-        return ""
-    with os.fdopen(fd, encoding="utf-8", errors="surrogateescape", newline="") as f:
-        return f.read()
+my $line_re = qr/\A(\s*)([A-Za-z0-9_]+)(\s*=\s*)"([^"]*)"(.*)\z/;
 
-def save_atomic(folder_fd, name, old, new):
-    if old == new:
-        return
-    tmp = f".sil-cw-{os.getpid()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder_fd)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(new.encode("utf-8", "surrogateescape"))
-        os.replace(tmp, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
-    except Exception:
-        try:
-            os.unlink(tmp, dir_fd=folder_fd)
-        except OSError:
-            pass
-        raise
+sub regular_or_missing {
+    my ($name) = @_;
+    my @st = lstat($name);
+    if (!@st) {
+        return $!{ENOENT} ? 1 : 0;
+    }
+    return S_ISREG($st[2]) ? 1 : 0;
+}
 
-def tune_player_dir(player_fd):
-    mfx_fallback_name = ".sil-coldwar-mfx-fallback"
-    if (not regular_or_missing(player_fd, "config.ini") or
-            not regular_or_missing(player_fd, stamp_name) or
-            not regular_or_missing(player_fd, mfx_fallback_name)):
-        return
-    old = read_text(player_fd, "config.ini")
-    if not old.strip():
-        # Let Cold War generate its initial full config.ini on a brand-new prefix
-        # (and avoid touching fixture prefixes that never run the real game).
-        return
-    prev_sig = read_text(player_fd, stamp_name).strip()
-    fb_text = read_text(player_fd, mfx_fallback_name).strip()
-    was_mfx_fallback = bool(fb_text)
-    is_full_cfg = "config_version" in old
+sub read_text {
+    my ($name) = @_;
+    sysopen(my $fh, $name, O_RDONLY | O_NOFOLLOW) or return "";
+    binmode($fh, ":raw");
+    local $/;
+    my $data = <$fh>;
+    close($fh);
+    return defined($data) ? $data : "";
+}
 
-    mode = "keep"
-    prior_hw = {}
-    migrating_v1 = False
-    if tune and not prev_sig:
-        mode = "fresh"
-    elif tune and prev_sig != hw_sig:
-        m1 = v1_sig_re.match(prev_sig)
-        m2 = v2_sig_re.match(prev_sig)
-        if m1:
-            mode = "migrate"
-            migrating_v1 = True
-            _, o_mem, _, o_tier, _, o_w, o_vram, o_tex, o_sh, o_dlss = m1.groups()
-            prior_hw = compute_v1_hw_defaults(
-                int(o_mem), int(o_tier), int(o_w), o_vram, o_tex, o_sh, o_dlss
-            )
-        elif m2:
-            mode = "migrate"
-            o_gen, o_mem, o_gpu, o_pcores, o_w, o_vram = m2.groups()
-            prior_hw = compute_v2_hw_defaults(
-                int(o_gen), int(o_mem), int(o_gpu), int(o_pcores), int(o_w), o_vram
-            )
-        else:
+sub save_atomic {
+    my ($name, $old, $new) = @_;
+    return if $old eq $new;
+    my $tmp = ".sil-cw-$$.tmp";
+    sysopen(my $fh, $tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)
+        or die "open $tmp failed: $!";
+    my $ok = eval {
+        binmode($fh, ":raw");
+        my $off = 0;
+        my $len = length($new);
+        while ($off < $len) {
+            my $n = syswrite($fh, $new, $len - $off, $off);
+            die "write $tmp failed: $!" unless defined $n;
+            $off += $n;
+        }
+        close($fh) or die "close $tmp failed: $!";
+        $fh = undef;
+        die "target $name is not regular/missing" unless regular_or_missing($name);
+        rename($tmp, $name) or die "rename $tmp -> $name failed: $!";
+        1;
+    };
+    if (!$ok) {
+        my $err = $@;
+        close($fh) if defined $fh;
+        unlink($tmp);
+        die $err;
+    }
+}
+
+sub tune_player_dir {
+    my $mfx_fallback_name = ".sil-coldwar-mfx-fallback";
+    return unless regular_or_missing("config.ini")
+        && regular_or_missing($stamp_name)
+        && regular_or_missing($mfx_fallback_name);
+
+    my $old = read_text("config.ini");
+    # Let Cold War generate its initial full config.ini on a brand-new prefix
+    # (and avoid touching fixture prefixes that never run the real game).
+    return if $old !~ /\S/;
+
+    my $prev_sig = trim(read_text($stamp_name));
+    my $fb_text  = trim(read_text($mfx_fallback_name));
+    my $was_mfx_fallback = ($fb_text ne "") ? 1 : 0;
+    my $is_full_cfg = (index($old, "config_version") >= 0) ? 1 : 0;
+
+    my $mode = "keep";
+    my $prior_hw = {};
+    my $migrating_v1 = 0;
+    if ($tune && $prev_sig eq "") {
+        $mode = "fresh";
+    } elsif ($tune && $prev_sig ne $hw_sig) {
+        if ($prev_sig =~ $v1_sig_re) {
+            $mode = "migrate";
+            $migrating_v1 = 1;
+            my ($o_mem, $o_tier, $o_w, $o_vram, $o_tex, $o_sh, $o_dlss) =
+                (int($2), int($4), int($6), $7, $8, $9, $10);
+            $prior_hw = compute_v1_hw_defaults($o_mem, $o_tier, $o_w, $o_vram, $o_tex, $o_sh, $o_dlss);
+        } elsif ($prev_sig =~ $v2_sig_re) {
+            $mode = "migrate";
+            my ($o_gen, $o_mem, $o_gpu, $o_pcores, $o_w, $o_vram) =
+                (int($1), int($2), int($3), int($4), int($5), $6);
+            $prior_hw = compute_v2_hw_defaults($o_gen, $o_mem, $o_gpu, $o_pcores, $o_w, $o_vram);
+        } else {
             # Unknown/future stamp format: keep player settings intact and apply guards only.
-            mode = "unknown"
+            $mode = "unknown";
+        }
+    }
 
-    fresh = mode == "fresh"
-    migrating = mode == "migrate"
-    migrating_thermal_caps = migrating and prev_sig.startswith(("cw-v1:", "cw-v2:"))
-    accepted_fallbacks = {aa_fallback, "SMAA 1x"}
-    if fb_text and fb_text != "1":
-        accepted_fallbacks.add(fb_text)
+    my $fresh = ($mode eq "fresh") ? 1 : 0;
+    my $migrating = ($mode eq "migrate") ? 1 : 0;
+    my $migrating_thermal_caps = ($migrating && $prev_sig =~ /\Acw-v[12]:/) ? 1 : 0;
+    my %accepted_fallbacks = ($aa_fallback => 1, "SMAA 1x" => 1);
+    if ($fb_text ne "" && $fb_text ne "1") {
+        $accepted_fallbacks{$fb_text} = 1;
+    }
 
-    lines = old.splitlines()
-    seen = set()
-    values = {**defaults, **guards} if fresh else dict(guards)
-    set_mfx_fallback = False
-    clear_mfx_fallback = False
-    for i, line in enumerate(lines):
-        m = line_re.match(line)
-        if not m:
-            continue
-        indent, key, eq, cur_val, tail = m.groups()
-        seen.add(key)
-        if key == "aa_technique" and not mfx_on and cur_val == "NVIDIA DLSS":
-            lines[i] = f'{indent}{key}{eq}"{aa_fallback}"{tail}'
-            set_mfx_fallback = True
-        elif key == "aa_technique" and mfx_on and (
-                fresh
-                or (was_mfx_fallback and cur_val in accepted_fallbacks)
-                or (migrating_v1 and cur_val == "SMAA 1x")
-                or (migrating and key in prior_hw and val_matches(key, cur_val, prior_hw[key]))):
-            lines[i] = f'{indent}{key}{eq}"NVIDIA DLSS"{tail}'
-            if was_mfx_fallback:
-                clear_mfx_fallback = True
-        elif key == "resolution_percent" and fresh and mfx_on:
-            lines[i] = f'{indent}{key}{eq}"100"{tail}'
-        elif key in values:
-            lines[i] = f'{indent}{key}{eq}"{values[key]}"{tail}'
-        elif migrating and key in hw_defaults and key in prior_hw and val_matches(key, cur_val, prior_hw[key]):
-            lines[i] = f'{indent}{key}{eq}"{hw_defaults[key]}"{tail}'
-        elif migrating_thermal_caps and key in thermal_cap_upgrades:
-            old_def, new_def = thermal_cap_upgrades[key]
-            if cur_val == old_def:
-                lines[i] = f'{indent}{key}{eq}"{new_def}"{tail}'
-        elif low_memory and key == "video_memory":
-            try:
-                if float(cur_val) > float(vram_scale):
-                    lines[i] = f'{indent}{key}{eq}"{vram_scale}"{tail}'
-            except ValueError:
-                pass
+    my @lines = split(/\r\n|\n|\r/, $old, -1);
+    pop @lines if @lines && $lines[-1] eq "" && $old =~ /(?:\r\n|\n|\r)\z/;
 
-    if fresh:
-        for k, v in values.items():
-            if k not in seen:
-                lines.append(f'{k} = "{v}"')
-    else:
-        for k, v in guards.items():
-            if k not in seen:
-                lines.append(f'{k} = "{v}"')
+    my %seen;
+    my %values = $fresh ? (%defaults, %guards) : (%guards);
+    my @value_keys;
+    if ($fresh) {
+        my %added;
+        for my $k (@default_keys, @guard_keys) {
+            next if $added{$k}++;
+            push @value_keys, $k;
+        }
+    } else {
+        @value_keys = @guard_keys;
+    }
 
-    nl = "\r\n" if "\r\n" in old else "\n"
-    new = nl.join(lines) + nl
-    save_atomic(player_fd, "config.ini", old, new)
-    if set_mfx_fallback:
-        save_atomic(player_fd, mfx_fallback_name, read_text(player_fd, mfx_fallback_name), aa_fallback + "\n")
-    elif clear_mfx_fallback or (mfx_on and was_mfx_fallback):
-        try:
-            os.unlink(mfx_fallback_name, dir_fd=player_fd)
-        except OSError:
-            pass
-    if tune and is_full_cfg and mode in ("fresh", "migrate"):
-        save_atomic(player_fd, stamp_name, read_text(player_fd, stamp_name), hw_sig + "\n")
+    my $set_mfx_fallback = 0;
+    my $clear_mfx_fallback = 0;
+    for my $i (0 .. $#lines) {
+        next unless $lines[$i] =~ $line_re;
+        my ($indent, $key, $eq, $cur_val, $tail) = ($1, $2, $3, $4, $5);
+        $seen{$key} = 1;
+        if ($key eq "aa_technique" && !$mfx_on && $cur_val eq "NVIDIA DLSS") {
+            $lines[$i] = "${indent}${key}${eq}\"${aa_fallback}\"${tail}";
+            $set_mfx_fallback = 1;
+        } elsif ($key eq "aa_technique" && $mfx_on && (
+                $fresh
+                || ($was_mfx_fallback && $accepted_fallbacks{$cur_val})
+                || ($migrating_v1 && $cur_val eq "SMAA 1x")
+                || ($migrating && exists $prior_hw->{$key} && val_matches($key, $cur_val, $prior_hw->{$key})))) {
+            $lines[$i] = "${indent}${key}${eq}\"NVIDIA DLSS\"${tail}";
+            $clear_mfx_fallback = 1 if $was_mfx_fallback;
+        } elsif ($key eq "resolution_percent" && $fresh && $mfx_on) {
+            $lines[$i] = "${indent}${key}${eq}\"100\"${tail}";
+        } elsif (exists $values{$key}) {
+            $lines[$i] = "${indent}${key}${eq}\"$values{$key}\"${tail}";
+        } elsif ($migrating && exists $hw_defaults{$key} && exists $prior_hw->{$key}
+                && val_matches($key, $cur_val, $prior_hw->{$key})) {
+            $lines[$i] = "${indent}${key}${eq}\"$hw_defaults{$key}\"${tail}";
+        } elsif ($migrating_thermal_caps && exists $thermal_cap_upgrades{$key}) {
+            my ($old_def, $new_def) = @{$thermal_cap_upgrades{$key}};
+            if ($cur_val eq $old_def) {
+                $lines[$i] = "${indent}${key}${eq}\"${new_def}\"${tail}";
+            }
+        } elsif ($low_memory && $key eq "video_memory") {
+            if (is_finite_float($cur_val) && is_finite_float($vram_scale)
+                    && ($cur_val + 0) > ($vram_scale + 0)) {
+                $lines[$i] = "${indent}${key}${eq}\"${vram_scale}\"${tail}";
+            }
+        }
+    }
 
-try:
-    prefix_fd = open_dir_nofollow(None, prefix)
-except OSError:
-    sys.exit(0)
-try:
-    drive_fd = open_dir_nofollow(prefix_fd, "drive_c")
-except OSError:
-    os.close(prefix_fd)
-    sys.exit(0)
-try:
-    users_fd = open_dir_nofollow(drive_fd, "users")
-except OSError:
-    os.close(drive_fd)
-    os.close(prefix_fd)
-    sys.exit(0)
-try:
-    for user in os.listdir(users_fd):
-        if user.startswith(".") or user.casefold() in ("public", "default", "all users", "default user"):
-            continue
-        try:
-            st = os.stat(user, dir_fd=users_fd, follow_symlinks=False)
-        except OSError:
-            continue
-        if not stat.S_ISDIR(st.st_mode):
-            continue
-        fds = []
-        try:
-            cur = open_dir_nofollow(users_fd, user)
-            fds.append(cur)
-            for part in ("Documents", "Call Of Duty Black Ops Cold War", "player"):
-                cur = open_dir_nofollow(cur, part)
-                fds.append(cur)
-            tune_player_dir(cur)
-        except OSError:
-            pass
-        finally:
-            for fd in reversed(fds):
-                os.close(fd)
-finally:
-    os.close(users_fd)
-    os.close(drive_fd)
-    os.close(prefix_fd)
-PY
+    for my $k (@value_keys) {
+        if (!$seen{$k}) {
+            push @lines, "${k} = \"$values{$k}\"";
+        }
+    }
+
+    my $nl = (index($old, "\r\n") >= 0) ? "\r\n" : "\n";
+    my $new = join($nl, @lines) . $nl;
+    save_atomic("config.ini", $old, $new);
+    if ($set_mfx_fallback) {
+        save_atomic($mfx_fallback_name, read_text($mfx_fallback_name), "${aa_fallback}\n");
+    } elsif ($clear_mfx_fallback || ($mfx_on && $was_mfx_fallback)) {
+        unlink($mfx_fallback_name);
+    }
+    if ($tune && $is_full_cfg && ($mode eq "fresh" || $mode eq "migrate")) {
+        save_atomic($stamp_name, read_text($stamp_name), "${hw_sig}\n");
+    }
+}
+
+sysopen(my $prefix_fh, $prefix, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or exit 0;
+chdir($prefix_fh) or exit 0;
+sysopen(my $drive_fh, "drive_c", O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or exit 0;
+chdir($drive_fh) or exit 0;
+sysopen(my $users_fh, "users", O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or exit 0;
+chdir($users_fh) or exit 0;
+
+opendir(my $udh, ".") or exit 0;
+my @users = readdir($udh);
+closedir($udh);
+
+my %skip_users = map { $_ => 1 } ("public", "default", "all users", "default user");
+for my $user (@users) {
+    next if $user =~ /\A\./ || $skip_users{lc($user)};
+    chdir($users_fh) or last;
+    my @st = lstat($user);
+    next unless @st && S_ISDIR($st[2]);
+    my $entered = 1;
+    for my $part ($user, "Documents", "Call Of Duty Black Ops Cold War", "player") {
+        my $dfh;
+        if (sysopen($dfh, $part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)) {
+            my $ok = chdir($dfh);
+            close($dfh);
+            if (!$ok) {
+                $entered = 0;
+                last;
+            }
+        } else {
+            $entered = 0;
+            last;
+        }
+    }
+    if ($entered) {
+        eval { tune_player_dir(); };
+    }
+}
+PERL
 }

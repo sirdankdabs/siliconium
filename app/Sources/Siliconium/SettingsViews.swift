@@ -107,13 +107,18 @@ private struct IW8RuntimeControls: View {
     @EnvironmentObject var state: AppState
     @Binding var preferences: IW8Preferences
     let warzone: Bool
+    @State private var showGraphicsConfig = false
 
     private var macOSMajor: Int { ProcessInfo.processInfo.operatingSystemVersion.majorVersion }
     private var supportsMetal4: Bool { macOSMajor >= 27 }
     private var automaticMetal: Int {
         // Reflect the pending picker choice, including a fallback to Rosetta.
-        let runtime: IW8Runtime = preferences.engine == .crossarch && state.snapshot.iw8CrossArchKit ? .crossarch : .rosetta
-        return runtime.automaticMetal(macOS: macOSMajor, warzone: warzone, isVerdansk: state.snapshot.iw8IsVerdansk)
+        let useCrossArch = (preferences.engine == .crossarch || (warzone && preferences.engine == .auto && state.snapshot.iw8IsV138))
+            && state.snapshot.iw8CrossArchKit
+        let runtime: IW8Runtime = useCrossArch ? .crossarch : .rosetta
+        return runtime.automaticMetal(macOS: macOSMajor, warzone: warzone,
+                                      isVerdansk: state.snapshot.iw8IsVerdansk,
+                                      isV138: warzone && state.snapshot.iw8IsV138)
     }
     private var legacy: Bool { preferences.engine == .legacy || preferences.engine == .fex }
 
@@ -125,9 +130,9 @@ private struct IW8RuntimeControls: View {
                 Text("CrossArch · Wine 12 (experimental)").tag(IW8Preferences.Engine.crossarch)
                     .disabled(!supportsMetal4)
                 if warzone {
-                    Text("FEX + Mullion · v1.44").tag(IW8Preferences.Engine.fex)
+                    Text("FEX + Mullion · v1.38 / v1.44").tag(IW8Preferences.Engine.fex)
                         .disabled(state.snapshot.iw8HasDriver)
-                    Text("Legacy Rosetta 2 · v1.44").tag(IW8Preferences.Engine.legacy)
+                    Text("Legacy Rosetta 2 · v1.38 / v1.44").tag(IW8Preferences.Engine.legacy)
                         .disabled(state.snapshot.iw8HasDriver)
                 }
             }
@@ -166,17 +171,261 @@ private struct IW8RuntimeControls: View {
                 Text(state.snapshot.iw8VersionInfo)
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
-            if warzone && state.snapshot.iw8IsVerdansk && !legacy && state.snapshot.iw8CrossArchKit {
+            if warzone && state.snapshot.iw8IsV138 && !legacy {
+                Text(state.snapshot.iw8CrossArchKit
+                     ? "Automatic uses CrossArch (Wine 12 · GPTK 4 · Metal 3) on macOS 27+. You can also switch to Rosetta 2 or FEX + Mullion."
+                     : "Automatic uses Rosetta 2 and Wine 11. On macOS 27+ with a full GPTK 4 import, Automatic uses CrossArch (Wine 12 · Metal 3).")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            } else if warzone && state.snapshot.iw8IsVerdansk && !legacy && state.snapshot.iw8CrossArchKit {
                 Text("Automatic uses Rosetta 2. For a faster start on Verdansk 1.44.0.10435696 with GPTK 4.0b4, choose CrossArch and leave the GPTK 4 renderer on Automatic.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             } else if !legacy {
-                Text(warzone ? "With GPTK 4, Automatic uses Rosetta 2 and Wine 11. Without GPTK 4, driverless v1.44 can use FEX + Mullion. Choose DLSS in the game to use MetalFX Temporal where available."
+                Text(warzone ? "With GPTK 4, Automatic uses Rosetta 2 and Wine 11 (or CrossArch Metal 3 on v1.38 for macOS 27+). Without GPTK 4, driverless v1.38 / v1.44 can use FEX + Mullion. Choose DLSS in the game to use MetalFX Temporal where available."
                              : "Automatic uses Rosetta 2 and Wine 11. CrossArch is experimental on macOS 27+. Choose DLSS in the game to use MetalFX Temporal where available.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
+        if warzone {
+            Section("In-game graphics config") {
+                HStack {
+                    Button("Edit Graphics Config…") { showGraphicsConfig = true }
+                        .disabled(state.running != nil)
+                    Spacer()
+                }
+                Text(state.snapshot.iw8IsV138
+                     ? "Edit render resolution, textures, shadows, anti-aliasing and filtering directly in config.cfg with automatic backups — especially useful on v1.38 where the in-game Graphics menu returns to gameplay."
+                     : "Edit render resolution, textures, shadows, anti-aliasing and filtering directly in config.cfg with automatic backups.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            .sheet(isPresented: $showGraphicsConfig) {
+                IW8GraphicsConfigSheet().environmentObject(state)
+            }
+        }
         Section("Apple Game Porting Toolkit 4") {
             BO7GPTK4Card(compact: true, gameLabel: warzone ? "IW8-Mod" : "Call of Duty: Modern Warfare")
+        }
+    }
+}
+
+struct IW8GraphicsConfigSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedLane: IW8GraphicsLane = .crossarch
+    @State private var configURL: URL?
+    @State private var originalText = ""
+    @State private var savedValues: IW8GraphicsValues = .balanced
+    @State private var draftValues: IW8GraphicsValues = .balanced
+    @State private var backups: [URL] = []
+    @State private var statusMessage = ""
+    @State private var statusIsError = false
+
+    private var buildFamily: IW8BuildFamily { state.snapshot.iw8BuildInfo.family }
+    private var lanes: [IW8GraphicsLane] { IW8GraphicsConfigStore.availableLanes(hasDriver: state.snapshot.iw8HasDriver) }
+    private var buildLabel: String { IW8GraphicsConfigStore.buildTag(for: buildFamily) }
+    private var hasLoadedConfig: Bool { !originalText.isEmpty && configURL != nil }
+
+    private func defaultLane() -> IW8GraphicsLane {
+        switch state.iw8Runtime(warzone: true) {
+        case .crossarch: return .crossarch
+        case .fex: return lanes.contains(.fex) ? .fex : .rosetta
+        default: return .rosetta
+        }
+    }
+
+    private func backupDir(for lane: IW8GraphicsLane) -> URL {
+        IW8GraphicsConfigStore.backupDirectory(home: Paths.home, family: buildFamily, lane: lane)
+    }
+
+    private func reload() {
+        originalText = ""
+        configURL = nil
+        statusIsError = false
+        let bdir = backupDir(for: selectedLane)
+        backups = IW8GraphicsConfigStore.listBackups(in: bdir)
+        guard let url = IW8GraphicsConfigStore.locateConfig(home: Paths.home, family: buildFamily, lane: selectedLane) else {
+            statusMessage = "No config.cfg found for \(selectedLane.title) (v\(buildLabel)) yet. Launch the game once with this engine first."
+            return
+        }
+        do {
+            let text = try IW8GraphicsConfigStore.readRegularText(at: url)
+            let parsed = try IW8GraphicsConfigStore.transform(text).values
+            configURL = url
+            originalText = text
+            savedValues = parsed
+            draftValues = parsed
+            statusMessage = "Loaded \(url.lastPathComponent). Close the game before applying; changes take effect on next launch."
+        } catch {
+            statusIsError = true
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    private func previewBackup(_ url: URL, label: String) {
+        do {
+            let text = try IW8GraphicsConfigStore.readRegularText(at: url)
+            draftValues = try IW8GraphicsConfigStore.transform(text).values
+            statusIsError = false
+            statusMessage = "\(label) backup loaded into preview. Click Apply Settings to save."
+        } catch {
+            statusIsError = true
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    private func applyChanges() {
+        guard let url = configURL else { return }
+        do {
+            try IW8GraphicsConfigStore.save(
+                configURL: url,
+                backupDir: backupDir(for: selectedLane),
+                expectedOriginal: originalText,
+                newValues: draftValues
+            )
+            reload()
+            statusIsError = false
+            statusMessage = "Saved and verified (backup created). Launch IW8-Mod to use the updated graphics settings."
+        } catch {
+            statusIsError = true
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("IW8-Mod Graphics Config").font(.title3.bold())
+                    Text("Build v\(buildLabel) · edits config.cfg directly with automatic backups")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Reload") { reload() }
+            }
+
+            Picker("Engine profile", selection: $selectedLane) {
+                ForEach(lanes) { lane in
+                    Text(lane.title).tag(lane)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .onChange(of: selectedLane) { _, _ in reload() }
+
+            Text("Select the engine profile you launch with. Editing this config leaves your Siliconium engine choice unchanged.")
+                .font(.caption).foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Text("Presets:").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    Button("Performance") { draftValues = .performance }
+                        .buttonStyle(.bordered).tint(draftValues == .performance ? .accentColor : nil)
+                    Button("Balanced") { draftValues = .balanced }
+                        .buttonStyle(.bordered).tint(draftValues == .balanced ? .accentColor : nil)
+                    Button("Quality") { draftValues = .quality }
+                        .buttonStyle(.bordered).tint(draftValues == .quality ? .accentColor : nil)
+                    Spacer()
+                }
+                Divider()
+
+                HStack {
+                    Text("Render resolution").frame(width: 150, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { Double(draftValues.renderResolution) },
+                            set: { draftValues.renderResolution = Int($0.rounded()) }
+                        ),
+                        in: 50...100,
+                        step: 1
+                    )
+                    Text("\(draftValues.renderResolution)%").monospacedDigit().frame(width: 42, alignment: .trailing)
+                    Text("\(savedValues.renderResolution)%")
+                        .font(.caption).foregroundStyle(.secondary).frame(width: 72, alignment: .trailing)
+                }
+
+                HStack {
+                    Text("Texture quality").frame(width: 150, alignment: .leading)
+                    Picker("Texture quality", selection: $draftValues.textureQuality) {
+                        ForEach(IW8GraphicsValues.textureChoices, id: \.self) { v in
+                            Text(IW8GraphicsValues.textureLabel(v)).tag(v)
+                        }
+                    }
+                    .labelsHidden()
+                    Text(IW8GraphicsValues.textureLabel(savedValues.textureQuality))
+                        .font(.caption).foregroundStyle(.secondary).frame(width: 72, alignment: .trailing)
+                }
+
+                HStack {
+                    Text("Shadow quality").frame(width: 150, alignment: .leading)
+                    Picker("Shadow quality", selection: $draftValues.shadowQuality) {
+                        ForEach(IW8GraphicsValues.shadowChoices, id: \.self) { v in
+                            Text(v).tag(v)
+                        }
+                    }
+                    .labelsHidden()
+                    Text(savedValues.shadowQuality)
+                        .font(.caption).foregroundStyle(.secondary).frame(width: 72, alignment: .trailing)
+                }
+
+                HStack {
+                    Text("Anti-aliasing").frame(width: 150, alignment: .leading)
+                    Picker("Anti-aliasing", selection: $draftValues.antiAliasing) {
+                        ForEach(IW8GraphicsValues.aaChoices, id: \.self) { v in
+                            Text(v).tag(v)
+                        }
+                    }
+                    .labelsHidden()
+                    Text(savedValues.antiAliasing)
+                        .font(.caption).foregroundStyle(.secondary).frame(width: 72, alignment: .trailing)
+                }
+
+                HStack {
+                    Text("Anisotropic filtering").frame(width: 150, alignment: .leading)
+                    Picker("Anisotropic filtering", selection: $draftValues.anisotropic) {
+                        ForEach(IW8GraphicsValues.anisoChoices, id: \.self) { v in
+                            Text(IW8GraphicsValues.anisoLabel(v)).tag(v)
+                        }
+                    }
+                    .labelsHidden()
+                    Text(IW8GraphicsValues.anisoLabel(savedValues.anisotropic))
+                        .font(.caption).foregroundStyle(.secondary).frame(width: 72, alignment: .trailing)
+                }
+
+                Text("Right column shows saved values. Presets and backup restores are previews until applied.")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            .disabled(!hasLoadedConfig)
+            .padding(14)
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+
+            HStack {
+                Button("Original") {
+                    if let first = backups.first { previewBackup(first, label: "Original") }
+                }
+                .disabled(backups.isEmpty)
+                Button("Previous") {
+                    if let last = backups.last { previewBackup(last, label: "Previous") }
+                }
+                .disabled(backups.isEmpty)
+                Spacer()
+                Button("Done") { dismiss() }
+                Button("Apply Settings") { applyChanges() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!hasLoadedConfig || draftValues == savedValues || state.running != nil)
+            }
+
+            if !statusMessage.isEmpty {
+                Text(statusMessage)
+                    .font(.caption)
+                    .foregroundStyle(statusIsError ? .orange : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+        .onAppear {
+            selectedLane = defaultLane()
+            reload()
         }
     }
 }
@@ -276,6 +525,80 @@ private struct BO6RuntimeControls: View {
                     .foregroundStyle(.orange)
             } else {
                 BO7GPTK4Card(compact: true, gameLabel: "Call of Duty: Black Ops 6", requiresCrossArch: true)
+            }
+        }
+    }
+}
+
+private struct MW4RuntimeControls: View {
+    @EnvironmentObject var state: AppState
+    @Binding var graphics: MW4Graphics
+
+    private var supportsMetal4: Bool { ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 }
+    private var usesMetal4: Bool { graphics.metal == "1" || (graphics.metal == "auto" && supportsMetal4) }
+    private var usesMetalFX: Bool { graphics.metalFX != "0" }
+    private var lowMemoryMac: Bool { ProcessInfo.processInfo.physicalMemory <= 12 * 1024 * 1024 * 1024 }
+
+    var body: some View {
+        Section("Engine and graphics") {
+            if lowMemoryMac {
+                Label("This Mac has 12 GB or less of unified memory. Siliconium uses a conservative VRAM budget and 2 frame buffers by default to reduce memory pressure; close other apps before playing.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            LabeledContent("Engine", value: "Wine ARM64 · CrossArchitecture")
+            Picker("Frame buffering", selection: $graphics.buffering) {
+                Text("Automatic").tag(IW8Preferences.Buffering.automatic)
+                Text("2 buffers").tag(IW8Preferences.Buffering.double)
+                Text("3 buffers").tag(IW8Preferences.Buffering.triple)
+            }
+            Text("Automatic uses 3 buffers on Macs with 16 GB or more memory so Frame Generation never stalls, and 2 buffers on 8–12 GB Macs (3 when Frame Generation is active).")
+                .font(.caption).foregroundStyle(.secondary)
+            Picker("GPTK 4 renderer", selection: $graphics.metal) {
+                Text("Automatic (Metal \(supportsMetal4 ? 4 : 3))").tag("auto")
+                Text("Metal 4 · macOS 27+").tag("1").disabled(!supportsMetal4)
+                Text("Metal 3").tag("0")
+            }
+            Picker("MetalFX", selection: $graphics.metalFX) {
+                Text("Automatic (on)").tag("auto")
+                Text("On").tag("1")
+                Text("Off").tag("0")
+            }
+            Picker("Frame generation (DLSS)", selection: $graphics.dlssFg) {
+                Text("Automatic").tag("auto")
+                Text("On").tag("1")
+                Text("Off").tag("0")
+            }
+            .disabled(!usesMetal4 || !usesMetalFX)
+            if !usesMetal4 || !usesMetalFX {
+                Text("Enable Metal 4 and MetalFX to use native Metal 4 frame generation.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Text("Automatic keeps Frame Generation off on Tier 1–2 Macs for crisp native frames and low latency, and enables it on high-FPS Tier 3–4 (≥24 GB) Metal 4 Macs. Choose On to opt in manually.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Picker("Reflection updates", selection: $graphics.reflectionStages) {
+                Text("Automatic (Two stages)").tag("keep")
+                Text("One stage (original)").tag("1")
+                Text("Two stages").tag("2")
+            }
+            Text("Siliconium defaults to Two stages for higher FPS without changing resolution. Choose One stage for faster reflection updates.")
+                .font(.caption).foregroundStyle(.secondary)
+            Picker("Aiming input device", selection: $graphics.aimInput) {
+                Text("Automatic").tag("auto")
+                Text("Controller").tag("controller")
+                Text("Mouse & Keyboard").tag("mouse")
+            }
+            Text("Automatic enables Controller on first profile setup when a USB or Bluetooth gamepad is connected, without overwriting changes you make in-game. Choose Controller or Mouse & Keyboard to enforce it at every launch.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        Section("Apple Game Porting Toolkit 4") {
+            if !supportsMetal4 {
+                Label("Modern Warfare 4 requires macOS 27 or later.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else {
+                BO7GPTK4Card(compact: true, gameLabel: "Call of Duty: Modern Warfare 4", requiresCrossArch: true)
             }
         }
     }
@@ -428,9 +751,7 @@ struct SettingsView: View {
                         }
                     }
                 }
-                Button("Bluetooth controller help…") { state.checkBluetoothController(force: true) }
-                    .buttonStyle(.link)
-                    .font(.system(size: 11))
+                ControllerCheckView()
             }
             DiscordPresenceSection(enabled: $discordPresence)
             if game.usesPlutonium {
@@ -515,6 +836,7 @@ struct SteamTitleSettingsView: View {
     @State private var iw8 = IW8Preferences()
     @State private var coldWarGraphics = ColdWarGraphics()
     @State private var bo6Graphics = BO6Graphics()
+    @State private var mw4Graphics = MW4Graphics()
     @State private var fps = "global"
     @State private var q3Res = "native"
     @State private var customWidth = ""
@@ -526,9 +848,6 @@ struct SteamTitleSettingsView: View {
     @State private var bo7Metal = "auto"
     @State private var bo7DlssFg = "auto"
     @State private var bo7FrameGen = "auto"
-    @State private var mw4DlssFg = "auto"
-    @State private var mw4Resolution = ""
-    @State private var mw4ReflectionStages = "keep"
     @State private var mw4DialogueKeys = false
     @State private var mw4ScreenAccess = false
     @State private var patches: [String: Bool] = [:]
@@ -590,13 +909,11 @@ struct SteamTitleSettingsView: View {
         bo7Metal = "auto"
         bo7DlssFg = "auto"
         bo7FrameGen = "auto"
-        mw4DlssFg = "auto"
-        mw4Resolution = ""
-        mw4ReflectionStages = "keep"
         mw4DialogueKeys = false
         if target.id == "mw19" { iw8 = IW8Preferences() }
         if target.id == "coldwar" { coldWarGraphics = ColdWarGraphics() }
         if target.id == "bo6" { bo6Graphics = BO6Graphics() }
+        if target.id == "mw4" { mw4Graphics = MW4Graphics() }
         for p in titlePatches { patches[p.key] = fallbackState(for: p, in: state.settings) }
     }
 
@@ -619,9 +936,7 @@ struct SteamTitleSettingsView: View {
                 BO6RuntimeControls(graphics: $bo6Graphics)
             } else if target.id == "mw4" {
                 mw4PlaySettings
-                Section("Apple Game Porting Toolkit 4") {
-                    BO7GPTK4Card(compact: true, gameLabel: "Call of Duty: Modern Warfare 4", requiresCrossArch: true)
-                }
+                MW4RuntimeControls(graphics: $mw4Graphics)
             }
             Section("Play") {
                 Picker("Frame-rate cap", selection: $fps) {
@@ -701,9 +1016,7 @@ struct SteamTitleSettingsView: View {
                 }
                 Text(controllerNote)
                     .font(.system(size: 11)).foregroundStyle(.secondary)
-                Button("Bluetooth controller help…") { state.checkBluetoothController(force: true) }
-                    .buttonStyle(.link)
-                    .font(.system(size: 11))
+                ControllerCheckView()
             }
             DiscordPresenceSection(enabled: $discordPresence)
             if target.id == "bo7" {
@@ -802,30 +1115,16 @@ struct SteamTitleSettingsView: View {
                 }
             } else if target.id == "mw4" {
                 Section("Modern Warfare 4 Runtime") {
-                    Picker("Frame generation (DLSS)", selection: $mw4DlssFg) {
-                        Text("Automatic").tag("auto")
-                        Text("On").tag("1")
-                        Text("Off").tag("0")
-                    }
-                    .disabled(patches["MW4_D3DM_MTL4"] == false || patches["MW4_METALFX"] == false)
-                    if patches["MW4_D3DM_MTL4"] == false || patches["MW4_METALFX"] == false {
-                        Text("Enable Metal 4 and MetalFX in Patches to use frame generation.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    } else {
-                        Text("Automatic uses your Mac’s GPU to decide when to enable frame generation. Choose Off for lower input latency.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                    Picker("Reflection updates", selection: $mw4ReflectionStages) {
-                        Text("Keep current game setting").tag("keep")
-                        Text("One stage (original)").tag("1")
-                        Text("Two stages").tag("2")
-                    }
-                    Text("Two stages may reduce GPU load without changing resolution. Reflections may take longer to update. Choose One stage to restore the original setting.")
-                        .font(.caption).foregroundStyle(.secondary)
                     Text(state.snapshot.coldWarCrossArchKit
                          ? "MW4 uses Wine 12 ARM64 with CrossArch. Its Wine prefix is separate from your other games."
                          : "MW4 requires macOS 27 or later and CrossArchitecture. Import the full GPTK 4 disk image above.")
                         .font(.callout).foregroundStyle(.secondary)
+                    Button("Clear MW4 shader cache") {
+                        _ = state.clearMW4ShaderCache()
+                    }
+                    .disabled(state.running != nil || state.progress != nil)
+                    Text("Removes only MW4’s compiled D3DMetal shader cache so it rebuilds cleanly on the next launch. Your saves and game files stay untouched.")
+                        .font(.caption).foregroundStyle(.secondary)
                     Button("Reset MW4 runtime…", role: .destructive) {
                         if state.resetMW4Runtime() { close() }
                     }
@@ -855,7 +1154,7 @@ struct SteamTitleSettingsView: View {
 
     private var mw4PlaySettings: some View {
         Section("Campaign") {
-            Picker("Fullscreen resolution", selection: $mw4Resolution) {
+            Picker("Fullscreen resolution", selection: $mw4Graphics.resolution) {
                 Text("Automatic").tag("")
                 Text("1920 × 1080").tag("1920 1080")
                 Text("2560 × 1440").tag("2560 1440")
@@ -941,12 +1240,8 @@ struct SteamTitleSettingsView: View {
             bo7FrameGen = (bfg == "2" || bfg == "0") ? bfg : (bfg == "off" ? "0" : "auto")
         }
         if target.id == "mw4" {
-            let fg = s["MW4_DLSS_FG"] ?? "auto"
-            mw4Resolution = s["MW4_RES"] ?? ""
-            let stages = s["MW4_REFLECTION_STAGES"] ?? "keep"
-            mw4ReflectionStages = (stages == "1" || stages == "2") ? stages : "keep"
+            mw4Graphics = MW4Graphics(s.values)
             mw4DialogueKeys = s["MW4_DIALOGUE_KEYS"] == "1"
-            mw4DlssFg = (fg == "1" || fg == "0") ? fg : "auto"
         }
         if let v = s[maxFpsKey] ?? legacyMaxFpsKey.flatMap({ s[$0] }) {
             fps = (v == "auto" && globalMaxFps == nil) ? "global" : v
@@ -999,9 +1294,7 @@ struct SteamTitleSettingsView: View {
             state.settings["BO7_FRAMEGEN"] = bo7FrameGen == "auto" ? nil : bo7FrameGen
         }
         if target.id == "mw4" {
-            state.settings["MW4_RES"] = mw4Resolution.isEmpty ? nil : mw4Resolution
-            state.settings["MW4_DLSS_FG"] = mw4DlssFg == "auto" ? nil : mw4DlssFg
-            state.settings["MW4_REFLECTION_STAGES"] = mw4ReflectionStages == "keep" ? nil : mw4ReflectionStages
+            mw4Graphics.save(to: &state.settings.values)
             if mw4DialogueKeys != (s["MW4_DIALOGUE_KEYS"] == "1") {
                 state.settings["MW4_DIALOGUE_KEYS"] = mw4DialogueKeys ? "1" : "0"
             }
@@ -1030,6 +1323,9 @@ struct SteamTitleSettingsView: View {
         for p in titlePatches {
             let desired = patches[p.key] ?? p.defaultOn
             let inherited = fallbackState(for: p, in: s)
+            if p.key.hasSuffix("_MIC_CAPTURE"), desired, s[p.key] != p.onValue, state.micPermissionPolicy == .skip {
+                state.settings["MIC_PERMISSION_POLICY"] = nil
+            }
             if p.key == "MWR_PRELOAD" || p.key == "MW2R_PRELOAD" {
                 if desired {
                     state.settings[p.key] = p.onValue
@@ -1151,10 +1447,12 @@ struct LogView: View {
         let disk = Paths.freeDiskGB().map { "\($0) GB free" } ?? "unknown"
         var line3 = "GPTK 4: \(gptk4) · Disk: \(disk)"
         if Paths.usesIsolatedHome { line3 += " · Storage: isolated (special char in home path)" }
+        let ctrlDiag = BluetoothControllerAccess.diagnosticsSummary()
+        let imState = BluetoothControllerAccess.isGranted ? "on" : "off"
         return """
         Siliconium \(state.appVersion) · macOS \(os) · \(chip) · \(ramGB) GB RAM · Rosetta 2: \(rosetta)
         Engine: \(eng) (kit \(kitV)) · x87sidecar: \(x87) · Display: \(disp)
-        \(line3)
+        \(line3) · Input Monitoring: \(imState) · Controllers: \(ctrlDiag)
         Prefixes: \(prefixes)
         """
     }

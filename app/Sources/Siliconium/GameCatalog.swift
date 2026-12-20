@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -710,16 +712,86 @@ struct PlayMode: Identifiable {
 
 // MARK: - Modern Warfare (2019) and IW8-Mod
 
+enum IW8BuildFamily: Equatable {
+    case v138, v144, v164, v167, other, unknown
+
+    var isPreCaldera: Bool { self == .v138 || self == .v144 }
+}
+
+enum IW8ManifestState: Equatable {
+    case dotted
+    case undotted
+    case conflict
+    case symlink
+    case invalid
+    case missing
+}
+
+struct IW8BuildInfo: Equatable {
+    let family: IW8BuildFamily
+    let version: String?
+    let manifestState: IW8ManifestState
+    let buildKey: String?
+    let hasBuildConfig: Bool
+
+    static let missing = IW8BuildInfo(family: .unknown, version: nil, manifestState: .missing,
+                                      buildKey: nil, hasBuildConfig: false)
+
+    var isVerdansk: Bool { family == .v144 }
+    var isV138: Bool { family == .v138 }
+    var isKnownBuild: Bool {
+        switch family {
+        case .v138, .v144, .v164, .v167: return true
+        case .other, .unknown: return false
+        }
+    }
+}
+
+enum IW8DiscordDLLState: Equatable {
+    case absent
+    case themida
+    case knownGood
+    case unknown
+    case invalid
+}
+
+enum IW8FolderError: LocalizedError {
+    case message(String)
+    var errorDescription: String? {
+        switch self { case .message(let text): return text }
+    }
+}
+
 struct IW8Folder {
     let hasDriver: Bool
-    let isVerdansk: Bool
+    let buildInfo: IW8BuildInfo
+    let discordDLLState: IW8DiscordDLLState
     let clientProblem: String?
+    let manifestProblem: String?
+
+    var isVerdansk: Bool { buildInfo.isVerdansk }
+    var isV138: Bool { buildInfo.isV138 }
 
     init(_ folder: URL, bundledClient: URL) {
         hasDriver = Self.hasFile(in: folder, named: ["brynhildr.sys", "Randgrid.sys"])
-        isVerdansk = Self.isVerdansk(in: folder)
+        buildInfo = Self.inspectBuild(in: folder)
+        discordDLLState = Self.inspectDiscordDLL(in: folder)
         clientProblem = Self.checkClient(in: folder, bundledClient: bundledClient)
+        switch buildInfo.manifestState {
+        case .conflict:
+            manifestProblem = "Both .build.info and build.info exist with different contents. Keep only the matching manifest in your game folder."
+        case .symlink:
+            manifestProblem = "The build manifest (.build.info or build.info) must be a regular file, not a symbolic link."
+        default:
+            manifestProblem = nil
+        }
     }
+
+    var blockingProblem: String? { clientProblem ?? manifestProblem }
+
+    private static let maxManifestSize = 1_048_576
+    private static let knownThemidaDiscordSHA256 = "11a82098c7e1dc817ebf4992bbf22fbf5a7441fda36124984aeff3e6dd2723f8"
+    private static let knownGoodDiscordSHA256 = "527768710ddb0953fce5eb1700c2566b6451135d76f1d0610b63907cd5ba94c5"
 
     /// The launcher installs the bundled client only when the destination is absent.
     private static func checkClient(in folder: URL, bundledClient: URL) -> String? {
@@ -729,7 +801,7 @@ struct IW8Folder {
             let attrs = try fm.attributesOfItem(atPath: file.path)
             return attrs[.type] as? FileAttributeType == .typeRegular && (attrs[.size] as? Int ?? 0) > 0
         }
-        let unreadable = "Siliconium couldn’t check version.dll. Check the permissions on your Warzone folder."
+        let unreadable = "Siliconium couldn’t check version.dll. Check the permissions on your game folder."
         var name = "version.dll"
         if (try? folder.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?.volumeSupportsCaseSensitiveNames != false {
             guard let entries = try? fm.contentsOfDirectory(atPath: folder.path) else { return unreadable }
@@ -792,12 +864,417 @@ struct IW8Folder {
         return found
     }
 
+    static func parseBuildManifest(_ buildInfo: String) -> (family: IW8BuildFamily, version: String, buildKey: String?)? {
+        let text = buildInfo.dropFirst(buildInfo.first == "\u{feff}" ? 1 : 0)
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard let first = lines.first else { return nil }
+        let headers = first.split(separator: "|", omittingEmptySubsequences: false).map {
+            $0.prefix { $0 != "!" }.trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        guard let active = headers.firstIndex(of: "active"), let version = headers.firstIndex(of: "version"),
+              active == headers.lastIndex(of: "active"), version == headers.lastIndex(of: "version") else { return nil }
+        let keyIdx: Int? = {
+            guard let i = headers.firstIndex(of: "build key"), i == headers.lastIndex(of: "build key") else { return nil }
+            return i
+        }()
+        var activeVersions = Set<String>()
+        var activeKeys = Set<String>()
+        for line in lines.dropFirst() {
+            let fields = line.split(separator: "|", omittingEmptySubsequences: false)
+            guard fields.indices.contains(active), fields[active].trimmingCharacters(in: .whitespaces) == "1" else { continue }
+            guard fields.indices.contains(version) else { return nil }
+            let ver = fields[version].trimmingCharacters(in: .whitespaces)
+            let parts = ver.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count >= 2, parts.allSatisfy({ part in
+                !part.isEmpty && part.utf8.allSatisfy { (48...57).contains($0) }
+            }) else { return nil }
+            activeVersions.insert(ver)
+            if let keyIdx, fields.indices.contains(keyIdx) {
+                let bk = fields[keyIdx].trimmingCharacters(in: .whitespaces).lowercased()
+                if bk.count == 32, bk.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
+                    activeKeys.insert(bk)
+                }
+            }
+        }
+        guard activeVersions.count == 1, let ver = activeVersions.first else { return nil }
+        let parts = ver.split(separator: ".", omittingEmptySubsequences: false)
+        let family: IW8BuildFamily
+        switch (parts[0], parts[1]) {
+        case ("1", "38"): family = .v138
+        case ("1", "44"): family = .v144
+        case ("1", "64"): family = .v164
+        case ("1", "67"): family = .v167
+        default: family = .other
+        }
+        let bk = activeKeys.count == 1 ? activeKeys.first : nil
+        return (family, ver, bk)
+    }
+
+    private enum RawManifestRead { case absent, nonRegular, invalid, ok(Data) }
+
+    private static func readRegularManifest(dirFD: Int32, name: String) -> RawManifestRead {
+        var st = stat()
+        if fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+            return errno == ENOENT ? .absent : .invalid
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return .nonRegular }
+        guard st.st_size >= 0 && st.st_size <= off_t(maxManifestSize) else { return .invalid }
+        let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return .invalid }
+        defer { close(fd) }
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let n = read(fd, &buf, buf.count)
+            if n < 0 { return .invalid }
+            if n == 0 { break }
+            data.append(buf, count: n)
+            if data.count > maxManifestSize { return .invalid }
+        }
+        return .ok(data)
+    }
+
+    private static func hasLocalBuildConfig(in folder: URL, key: String?) -> Bool {
+        guard let key, key.count == 32 else { return false }
+        let p1 = String(key.prefix(2))
+        let p2 = String(key.dropFirst(2).prefix(2))
+        for dataDir in ["Data", "data"] {
+            let cfg = folder.appendingPathComponent(dataDir).appendingPathComponent("config")
+                .appendingPathComponent(p1).appendingPathComponent(p2).appendingPathComponent(key)
+            var st = stat()
+            if lstat(cfg.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Read-only build discovery mirroring kit/tools/iw8mod.sh sil_iw8_detect_build.
+    static func inspectBuild(in folder: URL) -> IW8BuildInfo {
+        let dfd = open(folder.path, O_RDONLY | O_DIRECTORY)
+        guard dfd >= 0 else { return .missing }
+        defer { close(dfd) }
+
+        let dotted = readRegularManifest(dirFD: dfd, name: ".build.info")
+        let undotted = readRegularManifest(dirFD: dfd, name: "build.info")
+
+        if case .nonRegular = dotted { return IW8BuildInfo(family: .unknown, version: nil, manifestState: .symlink, buildKey: nil, hasBuildConfig: false) }
+        if case .nonRegular = undotted { return IW8BuildInfo(family: .unknown, version: nil, manifestState: .symlink, buildKey: nil, hasBuildConfig: false) }
+        if case .invalid = dotted { return IW8BuildInfo(family: .unknown, version: nil, manifestState: .invalid, buildKey: nil, hasBuildConfig: false) }
+        if case .invalid = undotted { return IW8BuildInfo(family: .unknown, version: nil, manifestState: .invalid, buildKey: nil, hasBuildConfig: false) }
+
+        switch (dotted, undotted) {
+        case (.absent, .absent):
+            return .missing
+        case (.ok(let dData), .ok(let uData)):
+            guard dData == uData else {
+                return IW8BuildInfo(family: .unknown, version: nil, manifestState: .conflict, buildKey: nil, hasBuildConfig: false)
+            }
+            guard let text = String(data: dData, encoding: .utf8),
+                  let parsed = parseBuildManifest(text) else {
+                return IW8BuildInfo(family: .unknown, version: nil, manifestState: .invalid, buildKey: nil, hasBuildConfig: false)
+            }
+            return IW8BuildInfo(family: parsed.family, version: parsed.version, manifestState: .dotted,
+                                buildKey: parsed.buildKey, hasBuildConfig: hasLocalBuildConfig(in: folder, key: parsed.buildKey))
+        case (.ok(let dData), .absent):
+            guard let text = String(data: dData, encoding: .utf8),
+                  let parsed = parseBuildManifest(text) else {
+                return IW8BuildInfo(family: .unknown, version: nil, manifestState: .invalid, buildKey: nil, hasBuildConfig: false)
+            }
+            return IW8BuildInfo(family: parsed.family, version: parsed.version, manifestState: .dotted,
+                                buildKey: parsed.buildKey, hasBuildConfig: hasLocalBuildConfig(in: folder, key: parsed.buildKey))
+        case (.absent, .ok(let uData)):
+            guard let text = String(data: uData, encoding: .utf8),
+                  let parsed = parseBuildManifest(text) else {
+                return IW8BuildInfo(family: .unknown, version: nil, manifestState: .invalid, buildKey: nil, hasBuildConfig: false)
+            }
+            return IW8BuildInfo(family: parsed.family, version: parsed.version, manifestState: .undotted,
+                                buildKey: parsed.buildKey, hasBuildConfig: hasLocalBuildConfig(in: folder, key: parsed.buildKey))
+        default:
+            return IW8BuildInfo(family: .unknown, version: nil, manifestState: .invalid, buildKey: nil, hasBuildConfig: false)
+        }
+    }
+
+    /// Safely copy undotted build.info to .build.info after explicit user approval.
+    static func repairBuildInfo(in folder: URL) throws {
+        let dfd = open(folder.path, O_RDONLY | O_DIRECTORY)
+        guard dfd >= 0 else { throw IW8FolderError.message("Could not open the selected game folder.") }
+        defer { close(dfd) }
+
+        let srcData: Data
+        switch readRegularManifest(dirFD: dfd, name: "build.info") {
+        case .ok(let data):
+            guard let text = String(data: data, encoding: .utf8), parseBuildManifest(text) != nil else {
+                throw IW8FolderError.message("build.info is not a valid build manifest.")
+            }
+            srcData = data
+        case .nonRegular:
+            throw IW8FolderError.message("build.info must be a regular file, not a symbolic link.")
+        case .absent:
+            throw IW8FolderError.message("build.info was not found in the game folder.")
+        case .invalid:
+            throw IW8FolderError.message("Could not read build.info from the game folder.")
+        }
+
+        switch readRegularManifest(dirFD: dfd, name: ".build.info") {
+        case .ok(let existing):
+            if existing == srcData { return } // Idempotent no-op.
+            throw IW8FolderError.message("Both .build.info and build.info exist with different contents. Both files were preserved.")
+        case .nonRegular:
+            throw IW8FolderError.message(".build.info must be a regular file, not a symbolic link.")
+        case .invalid:
+            throw IW8FolderError.message("Could not read existing .build.info.")
+        case .absent:
+            break
+        }
+
+        let tmpName = ".sil-build-info-\(getpid())-\(UUID().uuidString.prefix(8)).tmp"
+        let tfd = openat(dfd, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o644))
+        guard tfd >= 0 else {
+            let err = errno
+            if err == EACCES || err == EROFS || err == EPERM {
+                throw IW8FolderError.message("The game folder is read-only. Make it writable or copy build.info to .build.info manually.")
+            }
+            throw IW8FolderError.message("Could not stage .build.info (error \(err)).")
+        }
+        defer { unlinkat(dfd, tmpName, 0) }
+
+        do {
+            try writeAll(fd: tfd, data: srcData)
+            _ = fsync(tfd)
+            close(tfd)
+        } catch {
+            close(tfd)
+            throw error
+        }
+
+        if linkat(dfd, tmpName, dfd, ".build.info", 0) != 0 {
+            let err = errno
+            if err == EEXIST {
+                if case .ok(let existing) = readRegularManifest(dirFD: dfd, name: ".build.info"), existing == srcData {
+                    return
+                }
+                throw IW8FolderError.message("Both .build.info and build.info exist with different contents. Both files were preserved.")
+            }
+            if err == ENOTSUP || err == EPERM || err == ENOSYS {
+                // External volumes (e.g. exFAT) may not support hard links.
+                let outFD = openat(dfd, ".build.info", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o644))
+                guard outFD >= 0 else {
+                    if errno == EEXIST, case .ok(let existing) = readRegularManifest(dirFD: dfd, name: ".build.info"), existing == srcData {
+                        return
+                    }
+                    throw IW8FolderError.message("Could not create .build.info (error \(errno)).")
+                }
+                do {
+                    try writeAll(fd: outFD, data: srcData)
+                    _ = fsync(outFD)
+                    close(outFD)
+                } catch {
+                    close(outFD)
+                    unlinkat(dfd, ".build.info", 0)
+                    throw error
+                }
+            } else {
+                throw IW8FolderError.message("Could not create .build.info (error \(err)).")
+            }
+        }
+
+        guard case .ok(let verified) = readRegularManifest(dirFD: dfd, name: ".build.info"), verified == srcData else {
+            throw IW8FolderError.message("Verification failed: .build.info did not match build.info.")
+        }
+    }
+
+    private static func writeAll(fd: Int32, data: Data) throws {
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n <= 0 {
+                    throw IW8FolderError.message("Could not write file data (error \(errno)).")
+                }
+                written += n
+            }
+        }
+    }
+
+    private static func peUint16(_ data: Data, _ off: Int) -> UInt16? {
+        guard off >= 0, off + 2 <= data.count else { return nil }
+        return UInt16(data[off]) | (UInt16(data[off + 1]) << 8)
+    }
+
+    private static func peUint32(_ data: Data, _ off: Int) -> UInt32? {
+        guard off >= 0, off + 4 <= data.count else { return nil }
+        return UInt32(data[off])
+            | (UInt32(data[off + 1]) << 8)
+            | (UInt32(data[off + 2]) << 16)
+            | (UInt32(data[off + 3]) << 24)
+    }
+
+    private static func inspectPE64(_ data: Data, requireExport: String? = nil) -> (isValidPE64: Bool, isThemida: Bool, hasExport: Bool) {
+        guard data.count >= 0x100, data[0] == 0x4D, data[1] == 0x5A,
+              let pe32 = peUint32(data, 0x3C) else { return (false, false, false) }
+        let pe = Int(pe32)
+        guard pe >= 0, pe + 24 <= data.count,
+              data[pe] == 0x50, data[pe + 1] == 0x45, data[pe + 2] == 0, data[pe + 3] == 0,
+              let machine = peUint16(data, pe + 4), machine == 0x8664,
+              let nsec = peUint16(data, pe + 6), nsec <= 64,
+              let optSize = peUint16(data, pe + 20),
+              let magic = peUint16(data, pe + 24), magic == 0x20B else {
+            return (false, false, false)
+        }
+        let secOff = pe + 24 + Int(optSize)
+        var themida = false
+        var sections: [(va: UInt32, vsz: UInt32, rawPtr: UInt32, rawSz: UInt32)] = []
+        for i in 0..<Int(nsec) {
+            let off = secOff + i * 40
+            guard off + 40 <= data.count else { break }
+            let nameData = data.subdata(in: off..<(off + 8))
+            let sname = String(decoding: nameData.prefix(while: { $0 != 0 }), as: UTF8.self).lowercased()
+            if sname.contains("themida") || sname.contains("winlice") || sname.contains("oreans") {
+                themida = true
+            }
+            if let vsz = peUint32(data, off + 8),
+               let va = peUint32(data, off + 12),
+               let rsz = peUint32(data, off + 16),
+               let rptr = peUint32(data, off + 20) {
+                sections.append((va, vsz, rptr, rsz))
+            }
+        }
+        guard let wantExport = requireExport else {
+            return (true, themida, false)
+        }
+        func rvaToOffset(_ rva: UInt32) -> Int? {
+            for s in sections {
+                let span = max(s.vsz, s.rawSz)
+                if rva >= s.va && rva < s.va &+ span {
+                    let delta = rva - s.va
+                    let off = Int(s.rawPtr) + Int(delta)
+                    return off < data.count ? off : nil
+                }
+            }
+            return nil
+        }
+        var foundExport = false
+        if let expRva = peUint32(data, pe + 24 + 112), expRva > 0,
+           let expOff = rvaToOffset(expRva),
+           let nnames = peUint32(data, expOff + 24),
+           let namesRva = peUint32(data, expOff + 32),
+           let namesOff = rvaToOffset(namesRva) {
+            let limit = min(Int(nnames), 2048)
+            for i in 0..<limit {
+                guard let nrva = peUint32(data, namesOff + i * 4),
+                      let noff = rvaToOffset(nrva) else { continue }
+                let end = min(noff + 128, data.count)
+                let slice = data.subdata(in: noff..<end).prefix(while: { $0 != 0 })
+                if String(decoding: slice, as: UTF8.self) == wantExport {
+                    foundExport = true
+                    break
+                }
+            }
+        }
+        return (true, themida, foundExport)
+    }
+
+    private static func sha256Hex(of fileURL: URL) -> String? {
+        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var hasher = SHA256()
+        var buf = [UInt8](repeating: 0, count: 1_048_576)
+        while true {
+            let n = read(fd, &buf, buf.count)
+            if n < 0 { return nil }
+            if n == 0 { break }
+            buf.withUnsafeBytes { raw in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: raw.prefix(n)))
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Read-only, non-executing check of discord_game_sdk.dll.
+    static func inspectDiscordDLL(in folder: URL) -> IW8DiscordDLLState {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: folder.path) else { return .absent }
+        let matches = entries.filter { $0.lowercased() == "discord_game_sdk.dll" }
+        guard !matches.isEmpty else { return .absent }
+        guard matches.count == 1 else { return .invalid }
+        let dll = folder.appendingPathComponent(matches[0])
+        var st = stat()
+        guard lstat(dll.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= 0x100 else {
+            return .invalid
+        }
+        guard let digest = sha256Hex(of: dll) else { return .invalid }
+        if digest == knownThemidaDiscordSHA256 { return .themida }
+        if digest == knownGoodDiscordSHA256 { return .knownGood }
+        let fd = open(dll.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return .invalid }
+        defer { close(fd) }
+        var head = [UInt8](repeating: 0, count: 4096)
+        let n = read(fd, &head, head.count)
+        guard n >= 0x100 else { return .invalid }
+        let pe = inspectPE64(Data(head.prefix(n)))
+        if !pe.isValidPE64 { return .invalid }
+        return pe.isThemida ? .themida : .unknown
+    }
+
+    /// Back up the existing discord_game_sdk.dll and copy a user-selected verified x64 DLL.
+    static func replaceDiscordDLL(in folder: URL, with sourceFile: URL) throws {
+        var srcSt = stat()
+        guard lstat(sourceFile.path, &srcSt) == 0, (srcSt.st_mode & S_IFMT) == S_IFREG,
+              srcSt.st_size >= 0x100, srcSt.st_size <= 64 * 1_048_576 else {
+            throw IW8FolderError.message("Choose a regular 64-bit discord_game_sdk.dll file.")
+        }
+        let srcData = try Data(contentsOf: sourceFile, options: .mappedIfSafe)
+        let srcDigest = SHA256.hash(data: srcData).map { String(format: "%02x", $0) }.joined()
+        if srcDigest == knownThemidaDiscordSHA256 {
+            throw IW8FolderError.message("The selected file is the same Themida-packed discord_game_sdk.dll. Choose an unpacked 64-bit copy.")
+        }
+        let pe = inspectPE64(srcData, requireExport: "DiscordCreate")
+        guard pe.isValidPE64 && pe.hasExport else {
+            throw IW8FolderError.message("The selected file is not a valid 64-bit discord_game_sdk.dll exporting DiscordCreate.")
+        }
+        guard !pe.isThemida else {
+            throw IW8FolderError.message("The selected discord_game_sdk.dll appears Themida-packed. Choose an unpacked copy.")
+        }
+
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+        let matches = entries.filter { $0.lowercased() == "discord_game_sdk.dll" }
+        guard matches.count <= 1 else {
+            throw IW8FolderError.message("Keep only one copy of discord_game_sdk.dll in the game folder.")
+        }
+        let targetName = matches.first ?? "discord_game_sdk.dll"
+        let targetURL = folder.appendingPathComponent(targetName)
+        if targetURL.resolvingSymlinksInPath() == sourceFile.resolvingSymlinksInPath() {
+            throw IW8FolderError.message("Choose a replacement file outside the current discord_game_sdk.dll path.")
+        }
+
+        var dstSt = stat()
+        if lstat(targetURL.path, &dstSt) == 0 {
+            guard (dstSt.st_mode & S_IFMT) == S_IFREG else {
+                throw IW8FolderError.message("The existing discord_game_sdk.dll must be a regular file.")
+            }
+            var backupURL = folder.appendingPathComponent("\(targetName).sil-backup")
+            if fm.fileExists(atPath: backupURL.path) {
+                backupURL = folder.appendingPathComponent("\(targetName).sil-backup-\(Int(Date().timeIntervalSince1970))")
+            }
+            try fm.copyItem(at: targetURL, to: backupURL)
+        }
+
+        let tmpURL = folder.appendingPathComponent(".sil-discord-\(getpid()).tmp")
+        try? fm.removeItem(at: tmpURL)
+        try srcData.write(to: tmpURL, options: .withoutOverwriting)
+        _ = try fm.replaceItemAt(targetURL, withItemAt: tmpURL)
+        guard sha256Hex(of: targetURL) == srcDigest else {
+            throw IW8FolderError.message("Verification failed after copying discord_game_sdk.dll.")
+        }
+    }
+
     static func isVerdansk(in folder: URL) -> Bool {
-        let file = folder.appendingPathComponent(".build.info")
-        guard let metadata = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              metadata.isRegularFile == true, let size = metadata.fileSize, size <= 1_048_576,
-              let contents = try? String(contentsOf: file, encoding: .utf8) else { return false }
-        return isVerdansk(buildInfo: contents)
+        let info = inspectBuild(in: folder)
+        return info.family == .v144 && info.manifestState == .dotted
     }
 
     /// Only inspect direct children when the user selects a wrapper folder.
@@ -812,7 +1289,7 @@ struct IW8Folder {
             guard let values = try? child.resourceValues(forKeys: keys),
                   values.isDirectory == true, values.isSymbolicLink != true,
                   hasFile(in: child, named: ["ModernWarfare.exe"]) else { continue }
-            guard candidate == nil, isVerdansk(in: child) else { return nil }
+            guard candidate == nil, inspectBuild(in: child).isKnownBuild else { return nil }
             candidate = child
         }
         return candidate
@@ -860,6 +1337,37 @@ struct BO6Graphics: Equatable {
         settings["BO6_METALFX"] = metalFX == "auto" ? nil : metalFX
         settings["BO6_DLSS_FG"] = dlssFg == "auto" ? nil : dlssFg
         settings["BO6_RES"] = resolution.isEmpty ? nil : resolution
+    }
+}
+
+/// Modern Warfare 4 Campaign CrossArch graphics, display and aiming preferences.
+struct MW4Graphics: Equatable {
+    var buffering: IW8Preferences.Buffering = .automatic
+    var metal = "auto"
+    var metalFX = "auto"
+    var dlssFg = "auto"
+    var resolution = ""
+    var reflectionStages = "keep"
+    var aimInput = "auto"
+
+    init(_ settings: [String: String] = [:]) {
+        buffering = IW8Preferences.Buffering(rawValue: settings["MW4_CA_DRAWABLES"] ?? "") ?? .automatic
+        if let v = settings["MW4_D3DM_MTL4"], ["0", "1"].contains(v) { metal = v }
+        if let v = settings["MW4_METALFX"], ["0", "1"].contains(v) { metalFX = v }
+        if let v = settings["MW4_DLSS_FG"], ["0", "1"].contains(v) { dlssFg = v }
+        resolution = settings["MW4_RES"] ?? ""
+        if let v = settings["MW4_REFLECTION_STAGES"], ["1", "2"].contains(v) { reflectionStages = v }
+        if let v = settings["MW4_AIM_INPUT"], ["controller", "mouse"].contains(v) { aimInput = v }
+    }
+
+    func save(to settings: inout [String: String]) {
+        settings["MW4_CA_DRAWABLES"] = buffering == .automatic ? nil : buffering.rawValue
+        settings["MW4_D3DM_MTL4"] = metal == "auto" ? nil : metal
+        settings["MW4_METALFX"] = metalFX == "auto" ? nil : metalFX
+        settings["MW4_DLSS_FG"] = dlssFg == "auto" ? nil : dlssFg
+        settings["MW4_RES"] = resolution.isEmpty ? nil : resolution
+        settings["MW4_REFLECTION_STAGES"] = reflectionStages == "keep" ? nil : reflectionStages
+        settings["MW4_AIM_INPUT"] = aimInput == "auto" ? nil : aimInput
     }
 }
 
@@ -913,7 +1421,8 @@ struct IW8Preferences: Equatable {
     static let controllerSetup = "Connect your controller before launch, then select Controller as the input device in the game."
     static let supportedControllers = "DualShock 4, DualSense, DualSense Edge, Xbox, Switch Pro, Joy-Con and 8BitDo controllers over USB or Bluetooth."
     static let controllers = controllerSetup + " Supported models include " + supportedControllers
-    static let versions = "v1.64 (Warzone only) and v1.67 require Apple GPTK 4. Driverless v1.44 can also use FEX + Mullion."
+    static let versions = "v1.64 (Warzone only) and v1.67 require Apple GPTK 4. Driverless v1.38 (MP + Warzone) and v1.44 can also use FEX + Mullion."
+    static let v138 = "MW2019 v1.38 (Multiplayer + Warzone) uses its own Wine prefix and defaults to Wine ARM64 CrossArch + GPTK 4 (Metal 3) on macOS 27+. Multiplayer and Rebirth Island are supported; Verdansk map loading is still under investigation."
     static let verdansk = "Let shaders finish installing on the title screen. Verdansk uses its own Wine prefix."
     static let verdanskFEX = "FEX opened Verdansk faster on a 16 GB M1 Pro, but the game paused for up to six seconds during the drop. Use Rosetta 2 with GPTK 4 for smoother gameplay."
     static let warzoneWarning = "Caldera can lose its 3D view in v1.64. Siliconium detects v1.67, but gameplay through IW8-Mod is unverified."
@@ -923,9 +1432,11 @@ enum IW8Runtime: Equatable {
     case rosetta, crossarch, fex, legacy, needsGPTK4
 
     static func resolve(_ settings: [String: String], warzone: Bool, hasDriver: Bool,
-                        nativeKit: Bool, crossArchKit: Bool) -> Self {
+                        nativeKit: Bool, crossArchKit: Bool,
+                        buildFamily: IW8BuildFamily = .unknown) -> Self {
         let engine = IW8Preferences(settings, warzone: warzone).engine
         if engine == .crossarch && crossArchKit { return .crossarch }
+        if warzone && engine == .auto && buildFamily == .v138 && crossArchKit { return .crossarch }
         if nativeKit && engine != .fex && engine != .legacy { return .rosetta }
         guard warzone && !hasDriver else { return .needsGPTK4 }
         return settings["IW8MOD_FEX"] != "0" && engine != .rosetta && engine != .legacy ? .fex : .legacy
@@ -939,6 +1450,12 @@ enum IW8Runtime: Equatable {
         return "Opening Verdansk · \(elapsed) elapsed"
     }
 
+    func v138Progress(seconds: Int) -> String? {
+        guard self == .rosetta || self == .crossarch, seconds >= 15 else { return nil }
+        let elapsed = "\(seconds / 60) min \(seconds % 60) s"
+        return "Opening MW2019 1.38 · \(elapsed) elapsed"
+    }
+
     var verdanskWarning: String? {
         switch self {
         case .fex: return IW8Preferences.verdanskFEX
@@ -947,17 +1464,25 @@ enum IW8Runtime: Equatable {
         }
     }
 
-    func automaticMetal(macOS: Int, warzone: Bool, isVerdansk: Bool) -> Int {
-        if self == .crossarch && (!warzone || isVerdansk) { return 3 }
+    var v138Warning: String? {
+        switch self {
+        case .rosetta, .crossarch: return nil
+        case .fex: return "FEX + Mullion can run Multiplayer and Rebirth Island on v1.38, but match exit transitions can crash. Import Apple GPTK 4 to use Wine ARM64 CrossArch (Metal 3)."
+        case .legacy, .needsGPTK4: return "For MW2019 v1.38, import Apple GPTK 4 to run Wine ARM64 CrossArch (Metal 3) on macOS 27+ or Rosetta 2."
+        }
+    }
+
+    func automaticMetal(macOS: Int, warzone: Bool, isVerdansk: Bool, isV138: Bool = false) -> Int {
+        if self == .crossarch && (!warzone || isVerdansk || isV138) { return 3 }
         return macOS >= 27 ? 4 : 3
     }
 
-    func description(_ preferences: IW8Preferences, macOS: Int, warzone: Bool, isVerdansk: Bool) -> String {
+    func description(_ preferences: IW8Preferences, macOS: Int, warzone: Bool, isVerdansk: Bool, isV138: Bool = false) -> String {
         switch self {
         case .rosetta, .crossarch:
-            let automatic = automaticMetal(macOS: macOS, warzone: warzone, isVerdansk: isVerdansk)
+            let automatic = automaticMetal(macOS: macOS, warzone: warzone, isVerdansk: isVerdansk, isV138: isV138)
             let metal = preferences.metal == "auto" ? automatic : (preferences.metal == "1" ? 4 : 3)
-            let engine = self == .crossarch ? "CrossArch (experimental)" : "Rosetta 2"
+            let engine = self == .crossarch ? (isV138 ? "CrossArch · Wine 12" : "CrossArch (experimental)") : "Rosetta 2"
             return "\(engine) · GPTK 4 · Metal \(metal)" + (preferences.metalFX == "0" ? "" : " · MetalFX")
         case .fex: return "FEX + Mullion" + (preferences.metalFX == "1" ? " · MetalFX" : "")
         case .legacy: return "Legacy Rosetta 2"
@@ -1465,12 +1990,12 @@ struct SteamTitlePatch: Identifiable {
             ]
         case "mw4":
             return [
-                SteamTitlePatch(key: "MW4_D3DM_MTL4", defaultOn: true, title: "Apple Metal 4 Backend (D3DM_MTL4)",
-                    info: "Uses Apple GPTK 4's native Metal 4 backend (D3DM_MTL4=1) with bounds-checked shaders and persistent per-backend shader caching. Turn off only if troubleshooting a Metal 4 regression."),
-                SteamTitlePatch(key: "MW4_METALFX", defaultOn: true, title: "MetalFX Temporal Upscaling (DLSS)",
-                    info: "Enables Apple MetalFX Temporal upscaling (D3DM_ENABLE_METALFX=1) via nvngx-on-metalfx for crisp visuals and higher frame rates across Apple Silicon M1–M6+ Macs."),
+                SteamTitlePatch(key: "MW4_D3DM_FAST_IR", defaultOn: false, title: "Experimental fast D3DMetal IR (may corrupt icons)",
+                    info: "Disables D3DMetal shader bounds, position-invariance, and NaN/Inf clamping passes using a separate shader cache. Turning bounds checks off can corrupt in-game button prompt icons and material colors; leave off (recommended)."),
                 SteamTitlePatch(key: "MW4_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
-                    info: "Sets graphics and audio defaults for your Mac on first setup. To prevent lighting glitches on faces and eyes, Siliconium keeps Shader Quality and Shading Quality on Low at every launch, even with this preset off. Metal and audio compatibility fixes also stay active."),
+                    info: "Sets graphics and audio defaults for your Mac on first setup. To prevent lighting glitches on faces and eyes, Siliconium keeps Shader Quality, Shading Quality and lighting guards safely configured at every launch, even with this preset off. Metal and audio compatibility fixes also stay active."),
+                SteamTitlePatch(key: "MW4_MIC_CAPTURE", defaultOn: false, title: "Allow microphone input (disables Direct scanout)",
+                    info: "Modern Warfare 4 Campaign is offline, so Siliconium suppresses CoreAudio microphone enumeration by default to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on only if you need microphone input."),
                 SteamTitlePatch(key: "MW4_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",
                     info: reflexSleepInfo),
                 SteamTitlePatch(key: "MW4_HUD", defaultOn: false, title: "Metal Performance HUD",

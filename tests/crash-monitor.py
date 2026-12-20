@@ -206,8 +206,17 @@ def test_crossarch_aborts(root):
     logs = root / 'crossarch'
     (logs / 'bo6').mkdir(parents=True)
     (logs / 'mw4').mkdir(parents=True)
+    (logs / 'iw8-gptk4').mkdir(parents=True)
     p = start(logs)
     try:
+        # Preventative interposer messages mentioning MTLCompilerService crashes must NOT create reports.
+        iw8 = logs / 'iw8-gptk4/20261219T082940-crossarch-81854.log'
+        iw8.write_text(
+            '[mw19-ca] skipped D3DMStageCache::CompileHull (arm64, prevents MTLCompilerService crashes)\n'
+            '[mw19-d3dm] skipped D3DMStageCache::CompileHull (prevents MTLCompilerService crashes)\n'
+        )
+        time.sleep(.2)
+        check(logs, 0)
         bo6 = logs / 'bo6/20261218T161843-crossarch-999.log'
         private_dir = '/' + 'Users/PRIVATE'
         bo6.write_text(

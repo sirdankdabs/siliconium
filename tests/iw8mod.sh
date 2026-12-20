@@ -1135,3 +1135,154 @@ SH
   test -n "$dm_ln" && test -n "$ws_ln" && test "$dm_ln" -lt "$ws_ln"
 )
 echo 'PASS IW8-Mod controllers, MetalFX guard, pre-Metal abort check, driver sync, and stop restore order'
+
+# Verify MW2019 / Warzone 1.38.3.9489393 support:
+# - undotted build.info detection, safe exclusive repair, conflict/symlink/read-only guards, idempotence
+# - isolated -138 prefixes/caches/profile, Option A Automatic -> CrossArch (Metal 3) on macOS 27+ & Rosetta fallback
+# - Rosetta wz144 stays strictly 0 on 1.38.3, 1847523626 untouched, .sil-iw8-user-graphics preserved across launches
+# - non-executing discord_game_sdk.dll PE inspection
+(
+  v138="$tmp/mw19-138-mp-wz"
+  mkdir -p "$v138/Data/config/99/f6"
+  touch "$v138/ModernWarfare.exe"
+  printf 'x' > "$v138/Data/config/99/f6/99f6826060befc85f6ae6d73934040c2"
+  printf '\357\273\277Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|Version!STRING:0\r\nretail|0||1.37.0.9000000\r\nretail|1|99f6826060befc85f6ae6d73934040c2|1.38.3.9489393\r\n' > "$v138/build.info"
+
+  sil_iw8_has_gptk4_rosetta() { return 0; }
+  sil_iw8_has_gptk4_crossarch() { return 0; }
+
+  # Read-only discovery recognizes 1.38.3 undotted manifest without activating Verdansk 1.44.
+  reject sil_iw8_is_verdansk "$v138"
+  sil_iw8_select "$v138"
+  test "$iw8_build_family" = 138
+  test "$iw8_build_version" = 1.38.3.9489393
+  test "$iw8_manifest_state" = undotted
+  test "$iw8_build_key" = 99f6826060befc85f6ae6d73934040c2
+  test "$iw8_build_config_ok" = 1
+  check_paths -138 .138 1.38.3
+  test "$iw8_fex_data" = "$iw8_fex_dir/138"
+  test ! -e "$v138/.build.info"
+
+  # Option A: Automatic resolves to CrossArch on macOS 27+ for 1.38.3, falls back to Rosetta when CrossArch absent.
+  test "$(IW8MOD_ENGINE=auto sil_iw8_resolve_engine)" = crossarch
+  test "$(IW8MOD_ENGINE=rosetta sil_iw8_resolve_engine)" = rosetta
+  (
+    sil_iw8_has_gptk4_crossarch() { return 1; }
+    test "$(IW8MOD_ENGINE=auto sil_iw8_resolve_engine)" = rosetta
+  )
+  (
+    sil_iw8_has_gptk4_rosetta() { return 1; }
+    sil_iw8_has_gptk4_crossarch() { return 0; }
+    IW8MOD_ENGINE=auto sil_iw8_has_gptk4
+  )
+
+  # CrossArch Metal 3 + shader guards default on 1.38.3 with isolated .138 cache suffix.
+  (
+    unset IW8MOD_D3DM_MTL4 IW8MOD_D3DM_BOUNDS_CHECK IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN
+    chip_gen=5 IW8MOD_OS_BUILD=26A434 sil_iw8_crossarch_metal
+    test "$D3DM_MTL4:$D3DM_BOUNDS_CHECK:$D3DM_SAMPLE_NAN_TO_ZERO:$D3DM_FLUSH_POS_INF_TO_NAN:$D3DM_EXE_OVERRIDE" = "0:1:1:1:gotg.exe"
+    test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.iw8mod.138.crossarch.mtl0.bc1.nan11.os26A434"
+  )
+
+  # Rosetta wz144 gate must stay strictly 0 on 1.38.3 even if digest mocked.
+  (
+    sil_digest_file() { echo 'da42a3b63632a3cfb1a111044e800c1c436a581bdac1cc2ca2e2885d4711a3e8'; }
+    test "$(sil_iw8_rosetta_wz144)" = 0
+  )
+
+  # Without explicit approval, sil_iw8_use blocks undotted build.info cleanly (zero writes).
+  reject sil_iw8_use "$v138"
+  [[ "$iw8_error" == *6036* && ! -e "$v138/.build.info" ]]
+
+  # With approval, sil_iw8_use atomically creates byte-identical .build.info and stays idempotent.
+  IW8MOD_REPAIR_BUILD_INFO=1 sil_iw8_use "$v138"
+  cmp "$v138/build.info" "$v138/.build.info"
+  test "$iw8_manifest_state" = dotted
+  sil_iw8_repair_build_info "$v138"
+  cmp "$v138/build.info" "$v138/.build.info"
+
+  # Conflict preserves both files and fails cleanly.
+  printf ' ' >> "$v138/.build.info"
+  reject sil_iw8_select "$v138"
+  [[ "$iw8_error" == *"different contents"* ]]
+  reject sil_iw8_repair_build_info "$v138"
+  test -s "$v138/build.info" && test -s "$v138/.build.info"
+
+  # Symlink manifest rejected without following.
+  rm -f "$v138/.build.info"
+  ln -s "$v138/build.info" "$v138/.build.info"
+  reject sil_iw8_select "$v138"
+  [[ "$iw8_error" == *"regular file"* ]]
+  rm -f "$v138/.build.info"
+
+  # Read-only directory reports actionable error without creating partial files.
+  ro138="$tmp/ro-138"
+  mkdir "$ro138"
+  cp "$v138/build.info" "$ro138/build.info"
+  chmod 555 "$ro138"
+  ro_err=$(sil_iw8_repair_build_info "$ro138" 2>&1 || true)
+  chmod 755 "$ro138"
+  [[ "$ro_err" == *read-only* && ! -e "$ro138/.build.info" ]]
+
+  # Discord DLL PE64 non-executing inspection (absent, Themida section, clean unknown, invalid).
+  sil_iw8_inspect_discord_dll "$v138"
+  test "$iw8_discord_state" = absent
+  /usr/bin/python3 - "$v138/discord_game_sdk.dll" <<'PY'
+import struct, sys
+buf = bytearray(0x400)
+buf[0:2] = b"MZ"
+struct.pack_into("<I", buf, 0x3C, 0x80)
+buf[0x80:0x84] = b"PE\0\0"
+struct.pack_into("<HH", buf, 0x84, 0x8664, 1)
+struct.pack_into("<H", buf, 0x94, 0xF0)
+struct.pack_into("<H", buf, 0x98, 0x20B)
+sec_off = 0x80 + 24 + 0xF0
+buf[sec_off:sec_off + 8] = b".themida"
+open(sys.argv[1], "wb").write(buf)
+PY
+  sil_iw8_inspect_discord_dll "$v138"
+  test "$iw8_discord_state" = themida
+  /usr/bin/python3 - "$v138/discord_game_sdk.dll" <<'PY'
+import struct, sys
+buf = bytearray(0x400)
+buf[0:2] = b"MZ"
+struct.pack_into("<I", buf, 0x3C, 0x80)
+buf[0x80:0x84] = b"PE\0\0"
+struct.pack_into("<HH", buf, 0x84, 0x8664, 1)
+struct.pack_into("<H", buf, 0x94, 0xF0)
+struct.pack_into("<H", buf, 0x98, 0x20B)
+sec_off = 0x80 + 24 + 0xF0
+buf[sec_off:sec_off + 8] = b".text\0\0\0"
+open(sys.argv[1], "wb").write(buf)
+PY
+  sil_iw8_inspect_discord_dll "$v138"
+  test "$iw8_discord_state" = unknown
+
+  # 1.38.3 profile safety: omits unverified 1847523626, skips SEMV 40, and preserves
+  # explicit Graphics Config Editor saves stamped in .sil-iw8-user-graphics (GPTK & FEX).
+  p138="$tmp/pfx-138"
+  players138="$p138/drive_c/users/crossover/Documents/Call of Duty Modern Warfare (1.38.3)/players"
+  mkdir -p "$players138"
+  sil_iw8_tune_profiles "$p138" ".sil-iw8-ca-hw" "sig-138" 1 1 64 0.85 8 "1920x1080" 100 0 High "SMAA T2x" 1.38.3 60
+  test -f "$players138/config.cfg"
+  ! grep -Fq '1847523626' "$players138/config.cfg"
+  grep -Fq 'pending ' "$players138/.sil-iw8-ca-hw.profiles"
+  # Simulate user saving custom Balanced settings via Siliconium's Graphics Config Editor.
+  printf 'setcl 1950622058 "85"\nsetcl -1202901244 "85"\nsetcl 1659218611 "1"\nsetcl -1457215672 "Low"\nsetcl 834974127 "SMAA 1x"\nsetcl -2074405569 "SMAA 1x"\nsetcl -2010075995 "TEXTURE_FILTER_ANISO16X"\n' > "$players138/config.cfg"
+  user_sha=$(/usr/bin/shasum -a 256 "$players138/config.cfg" | awk '{print $1}')
+  printf '%s config.cfg\n' "$user_sha" > "$players138/.sil-iw8-user-graphics"
+  sil_iw8_tune_profiles "$p138" ".sil-iw8-ca-hw" "sig-138" 1 1 64 0.85 8 "1920x1080" 100 0 High "SMAA T2x" 1.38.3 60
+  grep -Fq 'setcl 1950622058 "85"' "$players138/config.cfg"
+  grep -Fq 'setcl -1457215672 "Low"' "$players138/config.cfg"
+  # FEX tune also omits 1847523626 on 1.38.3 and respects .sil-iw8-user-graphics.
+  fex138="$tmp/fex-138/config.cfg"
+  mkdir -p "${fex138%/*}"
+  printf 'setcl 1950622058 "85"\nsetcl -1202901244 "85"\nsetcl 1659218611 "1"\nsetcl -1457215672 "Low"\nsetcl 834974127 "SMAA 1x"\nsetcl -2074405569 "SMAA 1x"\nsetcl -2010075995 "TEXTURE_FILTER_ANISO16X"\n' > "$fex138"
+  fex_sha=$(/usr/bin/shasum -a 256 "$fex138" | awk '{print $1}')
+  printf '%s config.cfg\n' "$fex_sha" > "${fex138%/*}/.sil-iw8-user-graphics"
+  sil_iw8_fex_tune_config "$fex138" 100 0 High 1.38.3 "fex-sig" 0.85 6 1 1
+  ! grep -Fq '1847523626' "$fex138"
+  grep -Fq 'setcl 1950622058 "85"' "$fex138"
+  test -f "${fex138%/*}/.sil-iw8-perf-v3"
+)
+echo 'PASS IW8-Mod 1.38.3 discovery, safe .build.info repair, CrossArch Metal 3 default, Discord DLL check, and Graphics Config preservation'

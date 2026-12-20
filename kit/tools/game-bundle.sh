@@ -28,7 +28,9 @@ game_bundle() {
   [ -x "$w" ] || return 1
   c="$(dirname "$w")/Siliconium Game.app/Contents"
   if [ "$c/MacOS/wine" -ef "$w" ] || ! cmp -s "$c/MacOS/wine" "$w" || [ ! -e "$c/MacOS/ntdll.so" ] ||
-     ! grep -q NSLocalNetworkUsageDescription "$c/Info.plist" 2>/dev/null; then
+     ! grep -q NSLocalNetworkUsageDescription "$c/Info.plist" 2>/dev/null ||
+     ! grep -q LSSupportsGameMode "$c/Info.plist" 2>/dev/null ||
+     ! grep -q GCSupportsGameMode "$c/Info.plist" 2>/dev/null; then
     # (a new file each time, moved over the old one: a running game keeps its own)
     mkdir -p "$c/MacOS" && cp -p "$w" "$c/MacOS/wine.new" && mv -f "$c/MacOS/wine.new" "$c/MacOS/wine" &&
       ln -sfn ../../../ntdll.so "$c/MacOS/ntdll.so" || { rm -f "$c/MacOS/wine.new"; return 1; }
@@ -45,6 +47,8 @@ game_bundle() {
 	<key>CFBundleShortVersionString</key><string>1.0</string>
 	<key>CFBundleVersion</key><string>1</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.games</string>
+	<key>LSSupportsGameMode</key><true/>
+	<key>GCSupportsGameMode</key><true/>
 	<key>LSUIElement</key><string>1</string>
 	<key>NSPrincipalClass</key><string>WineApplication</string>
 	<key>NSMicrophoneUsageDescription</key><string>In-game voice chat.</string>

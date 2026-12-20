@@ -54,6 +54,41 @@ struct CatalogTests {
         BO6Graphics().save(to: &bo6Own)
         precondition(bo6Own == bo6OtherTitles)
         precondition(BO6Graphics(["BO6_CA_DRAWABLES": "9", "BO6_METALFX": "bad", "BO6_DLSS_FG": "2"]) == BO6Graphics())
+
+        // Modern Warfare 4 settings parity with BO6 + no duplicate MW4_D3DM_MTL4 toggle
+        let mw4Patches = SteamTitlePatch.forTitle("mw4", isOffline: true)
+        precondition(mw4Patches.filter { $0.key == "MW4_D3DM_MTL4" }.isEmpty)
+        precondition(mw4Patches.filter { $0.key == "MW4_METALFX" }.isEmpty)
+        let mw4Mic = mw4Patches.filter { $0.key == "MW4_MIC_CAPTURE" }
+        precondition(mw4Mic.count == 1 && !mw4Mic[0].defaultOn && mw4Mic[0].onValue == "1")
+        let mw4FastIR = mw4Patches.filter { $0.key == "MW4_D3DM_FAST_IR" }
+        precondition(mw4FastIR.count == 1 && !mw4FastIR[0].defaultOn && mw4FastIR[0].onValue == "1")
+        var mw4Own = ["BO6_CA_DRAWABLES": "2", "BO7_ENGINE": "auto"]
+        let mw4OtherTitles = mw4Own
+        var mw4 = MW4Graphics(mw4Own)
+        precondition(mw4 == MW4Graphics())
+        mw4.buffering = .double
+        mw4.metal = "0"
+        mw4.metalFX = "1"
+        mw4.dlssFg = "0"
+        mw4.resolution = "1920 1080"
+        mw4.reflectionStages = "2"
+        mw4.aimInput = "controller"
+        mw4.save(to: &mw4Own)
+        precondition(MW4Graphics(mw4Own) == mw4
+                     && mw4Own["MW4_CA_DRAWABLES"] == "2"
+                     && mw4Own["MW4_D3DM_MTL4"] == "0"
+                     && mw4Own["MW4_METALFX"] == "1"
+                     && mw4Own["MW4_DLSS_FG"] == "0"
+                     && mw4Own["MW4_RES"] == "1920 1080"
+                     && mw4Own["MW4_REFLECTION_STAGES"] == "2"
+                     && mw4Own["MW4_AIM_INPUT"] == "controller")
+        MW4Graphics().save(to: &mw4Own)
+        precondition(mw4Own == mw4OtherTitles)
+        precondition(MW4Graphics([
+            "MW4_CA_DRAWABLES": "9", "MW4_D3DM_MTL4": "auto", "MW4_METALFX": "bad",
+            "MW4_DLSS_FG": "2", "MW4_REFLECTION_STAGES": "9", "MW4_AIM_INPUT": "touch"
+        ]) == MW4Graphics())
         precondition(Game.plutonium.title == "Plutonium")
         for showMac in [false, true] {
             let visible = GameTab.allCases.flatMap { $0.sidebarGames(showBO3ForMac: showMac) }
@@ -260,12 +295,162 @@ struct CatalogTests {
         precondition(saved == old)
         IW8Preferences().save(to: &old, warzone: true)
         precondition(old.isEmpty && engine(old) == .rosetta)
+
+        // v1.38 Option A: Automatic resolves to CrossArch (Metal 3) on macOS 27+
+        // when CrossArch kit is present, falls back to Rosetta 2 otherwise, and
+        // preserves 1.44 / 1.64 / 1.67 Automatic on Rosetta 2.
+        precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: true, buildFamily: .v138) == .crossarch)
+        precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: false, nativeKit: false, crossArchKit: true, buildFamily: .v138) == .crossarch)
+        precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: false, buildFamily: .v138) == .rosetta)
+        precondition(IW8Runtime.resolve(["IW8MOD_ENGINE": "rosetta"], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: true, buildFamily: .v138) == .rosetta)
+        precondition(IW8Runtime.resolve(["IW8MOD_ENGINE": "fex"], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: true, buildFamily: .v138) == .fex)
+        precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: true, buildFamily: .v144) == .rosetta)
+        precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: true, nativeKit: true, crossArchKit: true, buildFamily: .v164) == .rosetta)
+        precondition(IW8Runtime.crossarch.automaticMetal(macOS: 27, warzone: true, isVerdansk: false, isV138: true) == 3)
+        precondition(IW8Runtime.crossarch.description(IW8Preferences(), macOS: 27, warzone: true, isVerdansk: false, isV138: true).contains("Metal 3"))
+        precondition(IW8Runtime.crossarch.v138Progress(seconds: 75) == "Opening MW2019 1.38 · 1 min 15 s elapsed")
+        precondition(IW8Runtime.crossarch.v138Warning == nil)
+        precondition(IW8Runtime.fex.v138Warning != nil)
+    }
+
+    static func checkIW8v138AndGraphicsConfig() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("iw8-v138-\(UUID().uuidString)", isDirectory: true)
+        let child = root.appendingPathComponent("MW2019-MP-WZ-1.38", isDirectory: true)
+        try fm.createDirectory(at: child, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let key = "99f6826060befc85f6ae6d73934040c2"
+        let manifest = "\u{feff}Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|Version!STRING:0\r\n" +
+            "retail|0||1.37.0.9000000\r\nretail|1|\(key)|1.38.3.9489393\r\n"
+        try Data().write(to: child.appendingPathComponent("ModernWarfare.exe"))
+        try manifest.write(to: child.appendingPathComponent("build.info"), atomically: true, encoding: .utf8)
+
+        // Wrapper folder selection works for undotted 1.38 MP+WZ without Campaign files.
+        precondition(IW8Folder.selectedRoot(root)?.resolvingSymlinksInPath().path == child.resolvingSymlinksInPath().path)
+        let infoUndotted = IW8Folder.inspectBuild(in: child)
+        precondition(infoUndotted.family == .v138 && infoUndotted.version == "1.38.3.9489393")
+        precondition(infoUndotted.manifestState == .undotted && infoUndotted.buildKey == key && !infoUndotted.hasBuildConfig)
+        precondition(!IW8Folder.isVerdansk(in: child))
+
+        // Local Data/config lookup for Build Key.
+        let cfgDir = child.appendingPathComponent("Data/config/99/f6", isDirectory: true)
+        try fm.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+        try Data("cfg".utf8).write(to: cfgDir.appendingPathComponent(key))
+        precondition(IW8Folder.inspectBuild(in: child).hasBuildConfig)
+
+        // Safe exclusive repair creates identical .build.info, keeps build.info, and is idempotent.
+        try IW8Folder.repairBuildInfo(in: child)
+        let infoDotted = IW8Folder.inspectBuild(in: child)
+        precondition(infoDotted.family == .v138 && infoDotted.manifestState == .dotted)
+        let dottedBytes = try Data(contentsOf: child.appendingPathComponent(".build.info"))
+        let undottedBytes = try Data(contentsOf: child.appendingPathComponent("build.info"))
+        precondition(dottedBytes == undottedBytes)
+        try IW8Folder.repairBuildInfo(in: child) // Idempotent no-op.
+
+        // Conflicting .build.info and build.info must both be preserved and rejected.
+        try (manifest + " ").write(to: child.appendingPathComponent(".build.info"), atomically: true, encoding: .utf8)
+        let infoConflict = IW8Folder.inspectBuild(in: child)
+        precondition(infoConflict.manifestState == .conflict)
+        var repairFailed = false
+        do { try IW8Folder.repairBuildInfo(in: child) } catch { repairFailed = true }
+        precondition(repairFailed)
+        let bundled = root.appendingPathComponent("version.dll")
+        try Data([1]).write(to: bundled)
+        precondition(IW8Folder(child, bundledClient: bundled).blockingProblem?.contains("different contents") == true)
+
+        // Symlinked manifest must be rejected without following.
+        try fm.removeItem(at: child.appendingPathComponent(".build.info"))
+        try fm.createSymbolicLink(at: child.appendingPathComponent(".build.info"),
+                                  withDestinationURL: child.appendingPathComponent("build.info"))
+        precondition(IW8Folder.inspectBuild(in: child).manifestState == .symlink)
+        try fm.removeItem(at: child.appendingPathComponent(".build.info"))
+        try IW8Folder.repairBuildInfo(in: child)
+
+        // Discord DLL non-executing PE64 inspection (absent, Themida section, clean unknown).
+        precondition(IW8Folder.inspectDiscordDLL(in: child) == .absent)
+        func makeSyntheticPE64(sectionName: String, exportName: String? = nil) -> Data {
+            var d = Data(count: 0x1000)
+            d[0] = 0x4D; d[1] = 0x5A // MZ
+            d[0x3C] = 0x80 // PE offset 0x80
+            d[0x80] = 0x50; d[0x81] = 0x45 // PE\0\0
+            d[0x84] = 0x64; d[0x85] = 0x86 // Machine AMD64 (0x8664)
+            d[0x86] = 0x01; d[0x87] = 0x00 // 1 section
+            d[0x94] = 0xF0; d[0x95] = 0x00 // OptionalHeader size 0xF0
+            d[0x98] = 0x0B; d[0x99] = 0x02 // PE32+ magic (0x20B)
+            let secOff = 0x80 + 24 + 0xF0
+            for (i, b) in sectionName.utf8.prefix(8).enumerated() { d[secOff + i] = b }
+            // VirtualSize = 0x800, VirtualAddress = 0x1000, RawSize = 0x800, RawPtr = 0x400
+            d[secOff + 8] = 0x00; d[secOff + 9] = 0x08
+            d[secOff + 12] = 0x00; d[secOff + 13] = 0x10
+            d[secOff + 16] = 0x00; d[secOff + 17] = 0x08
+            d[secOff + 20] = 0x00; d[secOff + 21] = 0x04
+            if let exp = exportName {
+                // Export directory RVA = 0x1000 (file off 0x400)
+                d[0x98 + 112] = 0x00; d[0x98 + 113] = 0x10
+                d[0x400 + 24] = 0x01 // NumberOfNames = 1
+                // AddressOfNames RVA = 0x1100 (file off 0x500)
+                d[0x400 + 32] = 0x00; d[0x400 + 33] = 0x11
+                // Name RVA = 0x1120 (file off 0x520)
+                d[0x500] = 0x20; d[0x501] = 0x11
+                for (i, b) in exp.utf8.enumerated() { d[0x520 + i] = b }
+            }
+            return d
+        }
+        let dllURL = child.appendingPathComponent("discord_game_sdk.dll")
+        try makeSyntheticPE64(sectionName: ".themida", exportName: "DiscordCreate").write(to: dllURL)
+        precondition(IW8Folder.inspectDiscordDLL(in: child) == .themida)
+        let goodSrc = root.appendingPathComponent("good-discord.dll")
+        try makeSyntheticPE64(sectionName: ".text", exportName: "DiscordCreate").write(to: goodSrc)
+        try IW8Folder.replaceDiscordDLL(in: child, with: goodSrc)
+        precondition(IW8Folder.inspectDiscordDLL(in: child) == .unknown)
+        precondition(fm.fileExists(atPath: child.appendingPathComponent("discord_game_sdk.dll.sil-backup").path))
+
+        // IW8GraphicsConfigStore: prefix isolation, parsing, presets, backups, optimistic lock, stamp.
+        let fakeHome = root.appendingPathComponent("sil-home", isDirectory: true)
+        let players138 = fakeHome.appendingPathComponent("prefix-iw8-crossarch-138/drive_c/users/crossover/Documents/Call of Duty Modern Warfare (1.38.3)/players", isDirectory: true)
+        try fm.createDirectory(at: players138, withIntermediateDirectories: true)
+        let cfgURL = players138.appendingPathComponent("config.cfg")
+        let origCfg = """
+        // generated by Infinity Ward\r
+        setcl 1950622058 "64"\r
+        setcl -1202901244 "64"\r
+        setcl 1659218611 "0"\r
+        setcl -1457215672 "Extra"\r
+        setcl 834974127 "SMAA T2x"\r
+        setcl -2074405569 "SMAA T2x"\r
+        setcl -2010075995 "TEXTURE_FILTER_ANISO16X"\r
+        setcl -1492172900 "Fullscreen borderless window"\r
+        """
+        try Data(origCfg.utf8).write(to: cfgURL)
+        precondition(IW8GraphicsConfigStore.locateConfig(home: fakeHome, family: .v138, lane: .crossarch)?.path == cfgURL.path)
+        precondition(IW8GraphicsConfigStore.locateConfig(home: fakeHome, family: .v144, lane: .crossarch) == nil)
+        let loaded = try IW8GraphicsConfigStore.readRegularText(at: cfgURL)
+        let parsed = try IW8GraphicsConfigStore.transform(loaded).values
+        precondition(parsed.renderResolution == 64 && parsed.shadowQuality == "Extra")
+        let bdir = IW8GraphicsConfigStore.backupDirectory(home: fakeHome, family: .v138, lane: .crossarch)
+        try IW8GraphicsConfigStore.save(configURL: cfgURL, backupDir: bdir, expectedOriginal: loaded, newValues: .balanced, checkRunning: false)
+        let afterText = try IW8GraphicsConfigStore.readRegularText(at: cfgURL)
+        let afterValues = try IW8GraphicsConfigStore.transform(afterText).values
+        precondition(afterValues == .balanced)
+        precondition(afterText.contains("Fullscreen borderless window"))
+        precondition(IW8GraphicsConfigStore.listBackups(in: bdir).count == 1)
+        precondition(fm.fileExists(atPath: players138.appendingPathComponent(".sil-iw8-user-graphics").path))
+        // Optimistic lock rejects stale original.
+        var staleRejected = false
+        do {
+            try IW8GraphicsConfigStore.save(configURL: cfgURL, backupDir: bdir, expectedOriginal: loaded, newValues: .performance, checkRunning: false)
+        } catch { staleRejected = true }
+        precondition(staleRejected)
+        // Duplicate keys rejected cleanly.
+        precondition((try? IW8GraphicsConfigStore.transform(origCfg + origCfg)) == nil)
     }
 
     static func main() throws {
         checkLibraryNavigation()
         try checkVerdansk()
         checkIW8Runtimes()
+        try checkIW8v138AndGraphicsConfig()
         for (fix, sp, mp) in [("none", "none", "none"), ("iwpad", "iwpad", "blocked"),
                               ("cod1plus", "blocked", "cod1plus"), ("cod1plus_iwpad", "iwpad", "cod1plus")] {
             for (mode, expected) in [("sp", sp), ("mp", mp)] {

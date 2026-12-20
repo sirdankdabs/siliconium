@@ -28,7 +28,10 @@ struct StatusSnapshot: Equatable, Sendable {
     var hmwInstalled = false
     var iw8HasD3DMetal = false
     var iw8HasDriver = false
-    var iw8IsVerdansk = false
+    var iw8BuildInfo: IW8BuildInfo = .missing
+    var iw8DiscordDLL: IW8DiscordDLLState = .absent
+    var iw8IsVerdansk: Bool { iw8BuildInfo.isVerdansk }
+    var iw8IsV138: Bool { iw8BuildInfo.isV138 }
     var iw8NativeKit = false
     var iw8CrossArchKit = false
     var coldWarCrossArchKit = false
@@ -38,12 +41,16 @@ struct StatusSnapshot: Equatable, Sendable {
     mutating func updateIW8Folder(_ folder: URL) {
         let installation = IW8Folder(folder, bundledClient: Paths.kit.appendingPathComponent("payload/iw8mod/version.dll"))
         iw8HasDriver = installation.hasDriver
-        iw8IsVerdansk = installation.isVerdansk
-        // Keep the folder selected so the user can recheck it after fixing a client problem.
-        folderProblems[.iw8mod] = installation.clientProblem
+        iw8BuildInfo = installation.buildInfo
+        iw8DiscordDLL = installation.discordDLLState
+        // Keep the folder selected so the user can recheck it after fixing a client or manifest problem.
+        folderProblems[.iw8mod] = installation.blockingProblem
     }
 
-    var iw8VersionInfo: String { iw8IsVerdansk ? IW8Preferences.verdansk : IW8Preferences.versions }
+    var iw8VersionInfo: String {
+        if iw8IsV138 { return IW8Preferences.v138 }
+        return iw8IsVerdansk ? IW8Preferences.verdansk : IW8Preferences.versions
+    }
 
     /// Instant lightweight seed for Frame 1 (no recursive directory scans).
     nonisolated static func computeFast(settings: Settings) -> StatusSnapshot {
@@ -103,7 +110,8 @@ struct StatusSnapshot: Equatable, Sendable {
         // A partial import can leave the framework directory without its binary.
         // Keep Cold War's additional checks local to its own launch paths.
         snap.coldWarCrossArchKit = snap.iw8CrossArchKit
-            && has("CrossArchitecture.framework/CrossArchitecture")
+            && (has("CrossArchitecture.framework/CrossArchitecture")
+                || has("CrossArchitecture.framework/Versions/A/CrossArchitecture"))
             && has("wine/aarch64-windows/dxgi.dll")
             && has("wine/aarch64-windows/d3d12core.dll")
         let crossover = "Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk"
@@ -213,6 +221,9 @@ final class AppState: ObservableObject {
     /// The Bluetooth/Input Monitoring explanation was shown in this run.
     var didOfferBluetoothAccess = false
     @Published var inputHelpTitle: String?
+    @Published var showControllerHelpSheet = false
+    @Published var showPermissionsSheet = false
+    @Published var awaitingInputMonitoringRelaunch = false
     var didRequestBluetoothAccess = false
     var didRelaunchForBluetooth = false
     var didContinueWithoutBluetoothAccess = false
@@ -546,7 +557,7 @@ final class AppState: ObservableObject {
         case .cod4x: "Choose the Call of Duty 4 folder (Windows game files, with iw3mp.exe, main/ and zone/). Siliconium installs CoD4X, which then keeps itself up to date. Steam's own download is never changed: CoD4X plays from its own copy of it."
         case .iw7mod: "Choose the Windows folder containing iw7_ship.exe, common.ff and main/. Play starts IW7-Mod through CB Launcher. Steam downloads run from a separate copy."
         case .horizonmw: "Choose your Modern Warfare Remastered Multiplayer folder (Windows game files, with h1_mp64_ship.exe; if Horizon MW is already installed with hmw-mod.exe it launches right away, otherwise open HMW Launcher from this tab to install or verify it)."
-        case .iw8mod: "Choose the Warzone folder containing ModernWarfare.exe. If the IW8-Mod client (version.dll) is missing, Siliconium installs it when you play."
+        case .iw8mod: "Choose your Modern Warfare (2019) Warzone or Multiplayer + Warzone folder containing ModernWarfare.exe (Campaign files are not required). If the IW8-Mod client (version.dll) is missing, Siliconium installs it when you play."
         default: ""
         }
     }
@@ -569,13 +580,15 @@ final class AppState: ObservableObject {
     var hmwInstalled: Bool { snapshot.hmwInstalled }
     func iw8Runtime(warzone: Bool) -> IW8Runtime {
         IW8Runtime.resolve(settings.values, warzone: warzone, hasDriver: snapshot.iw8HasDriver,
-                           nativeKit: snapshot.iw8NativeKit, crossArchKit: snapshot.iw8CrossArchKit)
+                           nativeKit: snapshot.iw8NativeKit, crossArchKit: snapshot.iw8CrossArchKit,
+                           buildFamily: warzone ? snapshot.iw8BuildInfo.family : .unknown)
     }
 
     func iw8Description(warzone: Bool) -> String {
         iw8Runtime(warzone: warzone).description(IW8Preferences(settings.values, warzone: warzone),
                                                 macOS: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
-                                                warzone: warzone, isVerdansk: snapshot.iw8IsVerdansk)
+                                                warzone: warzone, isVerdansk: snapshot.iw8IsVerdansk,
+                                                isV138: warzone && snapshot.iw8IsV138)
     }
 
     func iw8RuntimeReady(warzone: Bool) -> Bool {
@@ -1340,25 +1353,68 @@ final class AppState: ObservableObject {
         }
     }
 
+    var micPermissionPolicy: MicPermissionPolicy {
+        get { MicPermissionPolicy.parse(settings["MIC_PERMISSION_POLICY"]) }
+        set {
+            settings["MIC_PERMISSION_POLICY"] = newValue.settingsValue
+            settings.save()
+        }
+    }
+
+    func openPermissions() {
+        guard !isDirectLaunchSession else { return }
+        showMainWindow()
+        guard !showWelcome else { return }
+        showControllerHelpSheet = false
+        showPermissionsSheet = true
+    }
+
+    /// Prompts for macOS Microphone access *before* fullscreen Wine starts only
+    /// when the player explicitly opted in (Permissions → Allow, or a per-game
+    /// `*_MIC_CAPTURE=1` toggle) and macOS has not decided yet. Never prompts
+    /// when skipped or undecided with no explicit opt-in.
+    private func requestMicrophoneBeforeLaunchIfNeeded(
+        explicitMicOptIn: Bool,
+        continueLaunch: @escaping @MainActor () -> Void
+    ) -> Bool {
+        guard ControllerDiagnostics.shouldRequestMicrophoneBeforeLaunch(
+            policy: micPermissionPolicy,
+            auth: MicrophoneAccess.state,
+            explicitTitleMicOptIn: explicitMicOptIn
+        ) else {
+            return false
+        }
+        Task { @MainActor [weak self] in
+            let granted = await MicrophoneAccess.requestAccess()
+            if granted {
+                self?.micPermissionPolicy = .allow
+            }
+            continueLaunch()
+        }
+        return true
+    }
+
     func playBO7Kronos() {
         guard progress == nil, running == nil else { return }
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { _ in
-                Task { @MainActor in self.playBO7Kronos() }
+        let launch: @MainActor () -> Void = { [weak self] in
+            guard let self, self.progress == nil, self.running == nil else { return }
+            self.running = .steam
+            self.settings["LAST_GAME"] = Game.steam.rawValue
+            self.settings.save()
+            self.beginDiscordActivity(forID: "bo7")
+            self.runScript("launch.sh", ["bo7", "kronos"], title: "Opening Black Ops 7…",
+                      gameWindow: .init(executable: "cod25-cod.exe", isBO7Kronos: true,
+                                        acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+                self?.running = nil
+                Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
+                self?.finishDirectLaunchIfNeeded()
             }
+        }
+        let explicitMic = ControllerDiagnostics.hasExplicitTitleMicOptIn(titleID: "bo7", settings: settings.values)
+        if requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
             return
         }
-        running = .steam
-        settings["LAST_GAME"] = Game.steam.rawValue
-        settings.save()
-        beginDiscordActivity(forID: "bo7")
-        runScript("launch.sh", ["bo7", "kronos"], title: "Opening Black Ops 7…",
-                  gameWindow: .init(executable: "cod25-cod.exe", isBO7Kronos: true,
-                                    acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
-            self?.running = nil
-            Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
-            self?.finishDirectLaunchIfNeeded()
-        }
+        launch()
     }
 
     private func confirmRuntimeReset(_ game: String, details: String) -> Bool {
@@ -1438,6 +1494,37 @@ final class AppState: ObservableObject {
             }
         }
         return true
+    }
+
+    /// Removes only MW4's persistent D3DMetal shader cache folders
+    /// (`io.siliconium.mw4.crossarch*`) inside `$DARWIN_USER_CACHE_DIR`.
+    /// Never follows symlinks and never touches game files or the Wine prefix.
+    @discardableResult
+    func clearMW4ShaderCache() -> Int {
+        guard running == nil, progress == nil else { return 0 }
+        guard let cachePath = Paths.darwinUserCacheDir(), !cachePath.isEmpty else {
+            showToast("Could not locate macOS shader cache folder")
+            return 0
+        }
+        let cacheDir = URL(fileURLWithPath: cachePath, isDirectory: true)
+        let targets = ControllerDiagnostics.mw4ShaderCacheURLs(in: cacheDir)
+        let fm = FileManager.default
+        var removed = 0
+        for url in targets {
+            do {
+                try fm.removeItem(at: url)
+                removed += 1
+            } catch {
+                logStore.append("Could not remove MW4 shader cache \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        if removed > 0 {
+            let noun = removed == 1 ? "folder" : "folders"
+            showToast("Cleared Modern Warfare 4 shader cache (\(removed) \(noun))")
+        } else {
+            showToast("No Modern Warfare 4 shader cache found")
+        }
+        return removed
     }
     var disconnectedSteamLibraries: [SteamStorageLibrary] {
         steamStorage.filter { !$0.connected && !$0.isBuiltIn }
@@ -1681,38 +1768,40 @@ final class AppState: ObservableObject {
             return
         }
         let effectiveModId = SteamTitle.launchFix(title.id, mode.id, fix: selection)
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { _ in
-                Task { @MainActor in self.playSteam(title, mode, modOverride: modOverride) }
+        let launch: @MainActor () -> Void = { [weak self] in
+            guard let self, self.progress == nil, self.running == nil else { return }
+            let usesCBLauncher = title.id == "iw" && effectiveModId == "iw7mod"
+            self.running = usesCBLauncher ? .iw7mod : .steam
+            self.settings["LAST_GAME"] = self.running?.rawValue
+            self.settings.save()
+            self.beginDiscordActivity(forID: title.id, fallback: title.title)
+            var env: [String: String] = [:]
+            if modOverride != nil || title.id == "cod1" {
+                env["STEAM_MOD_\(title.id.uppercased())"] = effectiveModId ?? "none"
             }
+            if title.id == "waw", mode.id == "sp", effectiveModId == "iwpad" {
+                env["WAW_IWPAD_ICONS"] = BluetoothControllerAccess.wawButtonIcons(preference: self.settings["WAW_IWPAD_ICONS"])
+            }
+            let exe: String
+            switch (title.id, mode.id, effectiveModId) {
+            case ("iw", _, "iw7mod"): exe = "iw7-mod.exe"
+            case ("cod4", "sp", "iw3spmod"): exe = "iw3sp_mod.exe"
+            case ("bo2", "sp", "t6spmod"): exe = "T6SP-Mod.exe"
+            default: exe = mode.exe
+            }
+            self.runScript("launch.sh", ["steam", "\(title.id)-\(mode.id)"], title: "Loading…", env: env,
+                      gameWindow: .init(executable: exe, acceptsFullscreenWindows: title.id == "ghosts" || title.id == "aw" || title.id == "iw" || title.id == "mwr",
+                                        acceptsRaisedWindows: title.id == "cod1" || title.id == "uo" || title.id == "cod2" || title.id == "wwii")) { [weak self] in
+                self?.running = nil
+                if usesCBLauncher { self?.refreshCBLauncherStatus() }
+                self?.finishDirectLaunchIfNeeded()
+            }
+        }
+        let explicitMic = ControllerDiagnostics.hasExplicitTitleMicOptIn(titleID: title.id, settings: settings.values)
+        if requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
             return
         }
-        let usesCBLauncher = title.id == "iw" && effectiveModId == "iw7mod"
-        running = usesCBLauncher ? .iw7mod : .steam
-        settings["LAST_GAME"] = running?.rawValue
-        settings.save()
-        beginDiscordActivity(forID: title.id, fallback: title.title)
-        var env: [String: String] = [:]
-        if modOverride != nil || title.id == "cod1" {
-            env["STEAM_MOD_\(title.id.uppercased())"] = effectiveModId ?? "none"
-        }
-        if title.id == "waw", mode.id == "sp", effectiveModId == "iwpad" {
-            env["WAW_IWPAD_ICONS"] = BluetoothControllerAccess.wawButtonIcons(preference: settings["WAW_IWPAD_ICONS"])
-        }
-        let exe: String
-        switch (title.id, mode.id, effectiveModId) {
-        case ("iw", _, "iw7mod"): exe = "iw7-mod.exe"
-        case ("cod4", "sp", "iw3spmod"): exe = "iw3sp_mod.exe"
-        case ("bo2", "sp", "t6spmod"): exe = "T6SP-Mod.exe"
-        default: exe = mode.exe
-        }
-        runScript("launch.sh", ["steam", "\(title.id)-\(mode.id)"], title: "Loading…", env: env,
-                  gameWindow: .init(executable: exe, acceptsFullscreenWindows: title.id == "ghosts" || title.id == "aw" || title.id == "iw" || title.id == "mwr",
-                                    acceptsRaisedWindows: title.id == "cod1" || title.id == "uo" || title.id == "cod2" || title.id == "wwii")) { [weak self] in
-            self?.running = nil
-            if usesCBLauncher { self?.refreshCBLauncherStatus() }
-            self?.finishDirectLaunchIfNeeded()
-        }
+        launch()
     }
     func downloadAllSteamGames() {
         runScript("steam.sh", ["download-all"], title: "Asking Steam to download every game") { [weak self] in
@@ -2217,30 +2306,32 @@ final class AppState: ObservableObject {
     }
     func playBattleNet(_ title: BattleNetTitle, modOverride: String? = nil) {
         guard progress == nil, running == nil else { return }
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { _ in
-                Task { @MainActor in self.playBattleNet(title, modOverride: modOverride) }
+        let launch: @MainActor () -> Void = { [weak self] in
+            guard let self, self.progress == nil, self.running == nil else { return }
+            self.running = .battlenet
+            self.settings["LAST_GAME"] = Game.battlenet.rawValue
+            self.settings.save()
+            self.beginDiscordActivity(forID: title.id, fallback: title.title)
+            var env: [String: String] = [:]
+            let effectiveModId: String?
+            if let modOverride {
+                env["STEAM_MOD_\(title.id.uppercased())"] = modOverride
+                effectiveModId = modOverride == "none" ? nil : modOverride
+            } else {
+                effectiveModId = self.bnetMod(title)?.id
             }
+            let exe = (title.id == "mw2r" && effectiveModId == "h2mod") ? "h2-mod.exe" : title.exe
+            self.runScript("launch.sh", ["battlenet", title.id], title: "Loading…", env: env,
+                      gameWindow: .init(executable: exe, acceptsFullscreenWindows: true)) { [weak self] in
+                self?.running = nil
+                self?.finishDirectLaunchIfNeeded()
+            }
+        }
+        let explicitMic = ControllerDiagnostics.hasExplicitTitleMicOptIn(titleID: title.id, settings: settings.values)
+        if requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
             return
         }
-        running = .battlenet
-        settings["LAST_GAME"] = Game.battlenet.rawValue
-        settings.save()
-        beginDiscordActivity(forID: title.id, fallback: title.title)
-        var env: [String: String] = [:]
-        let effectiveModId: String?
-        if let modOverride {
-            env["STEAM_MOD_\(title.id.uppercased())"] = modOverride
-            effectiveModId = modOverride == "none" ? nil : modOverride
-        } else {
-            effectiveModId = bnetMod(title)?.id
-        }
-        let exe = (title.id == "mw2r" && effectiveModId == "h2mod") ? "h2-mod.exe" : title.exe
-        runScript("launch.sh", ["battlenet", title.id], title: "Loading…", env: env,
-                  gameWindow: .init(executable: exe, acceptsFullscreenWindows: true)) { [weak self] in
-            self?.running = nil
-            self?.finishDirectLaunchIfNeeded()
-        }
+        launch()
     }
 
     // MARK: Your Own Game Files (Offline)
@@ -2392,6 +2483,27 @@ final class AppState: ObservableObject {
             }
             return nil
         }
+        if title.id == "mw4" {
+            if url.resolvingSymlinksInPath().pathComponents.contains(where: { $0.hasPrefix(".MacPacker-") }) {
+                return "Wait for extraction to finish, then choose the final Modern Warfare 4 folder."
+            }
+            guard resolveOwnExecutable(title, in: url) != nil else {
+                return "That is not a Windows \(title.title) folder: \(title.mode.exe) is missing."
+            }
+            let hasMarker = resolveEntryCaseInsensitive("sp26/cod26.txt", in: url) != nil
+                || resolveEntryCaseInsensitive("cod26.txt", in: url) != nil
+                || resolveEntryCaseInsensitive("sp26/boot.ff", in: url) != nil
+                || resolveEntryCaseInsensitive("boot.ff", in: url) != nil
+                || resolveEntryCaseInsensitive("sp26/boot.xpak", in: url) != nil
+                || resolveEntryCaseInsensitive("boot.xpak", in: url) != nil
+                || resolveEntryCaseInsensitive("sp26/driverVersions.json", in: url) != nil
+                || resolveEntryCaseInsensitive("driverVersions.json", in: url) != nil
+                || resolveEntryCaseInsensitive("Randgrid.sys", in: url) != nil
+            guard hasMarker else {
+                return "Choose the complete Modern Warfare 4 folder containing sp26/sp26-cod.exe and its MW4 data files (cod26.txt or sp26/boot.ff)."
+            }
+            return nil
+        }
         guard resolveOwnExecutable(title, in: url) != nil else {
             return "That is not a Windows \(title.title) folder: \(title.mode.exe) is missing."
         }
@@ -2519,97 +2631,99 @@ final class AppState: ObservableObject {
             return
         }
         let effectiveModId = SteamTitle.launchFix(title.id, activeMode.id, fix: selection)
-        if title.id != "ghosts" && title.id != "coldwar" && title.id != "bo6" && title.id != "mw4" && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { _ in
-                Task { @MainActor in self.playOwn(title, mode: overrideMode, modOverride: modOverride) }
+        let launch: @MainActor () -> Void = { [weak self] in
+            guard let self, self.progress == nil, self.running == nil else { return }
+            self.runningColdWar = title.id == "coldwar"
+            self.runningBO6 = title.id == "bo6"
+            self.runningMW4 = title.id == "mw4"
+            self.running = self.runningColdWar && withT9 ? .t9mod : .ownFiles
+            self.beginDiscordActivity(forID: title.id, fallback: title.title)
+            self.settings["LAST_GAME"] = self.running?.rawValue
+            self.settings.save()
+            var env: [String: String] = [:]
+            if self.runningColdWar {
+                env["COLDWAR_T9"] = withT9 ? "1" : "0"
+                self.runScript("launch.sh", ["own", "coldwar-play"], title: "Opening Black Ops: Cold War…", env: env,
+                          gameWindow: .init(executable: title.mode.exe, isColdWarCrossArch: true,
+                                            acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+                    self?.runningColdWar = false
+                    self?.running = nil
+                    Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
+                    self?.finishDirectLaunchIfNeeded()
+                }
+                return
             }
-            return
-        }
-        runningColdWar = title.id == "coldwar"
-        runningBO6 = title.id == "bo6"
-        runningMW4 = title.id == "mw4"
-        running = runningColdWar && withT9 ? .t9mod : .ownFiles
-        beginDiscordActivity(forID: title.id, fallback: title.title)
-        settings["LAST_GAME"] = running?.rawValue
-        settings.save()
-        var env: [String: String] = [:]
-        if runningColdWar {
-            env["COLDWAR_T9"] = withT9 ? "1" : "0"
-            runScript("launch.sh", ["own", "coldwar-play"], title: "Opening Black Ops: Cold War…", env: env,
-                      gameWindow: .init(executable: title.mode.exe, isColdWarCrossArch: true,
-                                        acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
-                self?.runningColdWar = false
-                self?.running = nil
-                Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
-                self?.finishDirectLaunchIfNeeded()
+            if modOverride != nil || title.id == "cod1" {
+                env["OWN_MOD_\(title.id.uppercased())"] = effectiveModId ?? "none"
             }
-            return
-        }
-        if modOverride != nil || title.id == "cod1" {
-            env["OWN_MOD_\(title.id.uppercased())"] = effectiveModId ?? "none"
-        }
-        if title.id == "waw", activeMode.id == "sp", effectiveModId == "iwpad" {
-            env["WAW_IWPAD_ICONS"] = BluetoothControllerAccess.wawButtonIcons(preference: settings["WAW_IWPAD_ICONS"])
-        }
-        let resolvedExe: String
-        if let overrideMode {
-            resolvedExe = overrideMode.exe
-        } else {
-            resolvedExe = ownFolder(for: title).flatMap { Self.resolveOwnExecutable(title, in: $0) } ?? title.mode.exe
-        }
-        let exe: String
-        if title.id == "mw19" {
-            runScript("launch.sh", ["own", "mw19-play"], title: "Opening Call of Duty: Modern Warfare…", env: env,
-                      gameWindow: .init(executable: "ModernWarfare.exe", isMW19Native: true,
-                                        acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
-                self?.running = nil
-                Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
-                self?.finishDirectLaunchIfNeeded()
+            if title.id == "waw", activeMode.id == "sp", effectiveModId == "iwpad" {
+                env["WAW_IWPAD_ICONS"] = BluetoothControllerAccess.wawButtonIcons(preference: self.settings["WAW_IWPAD_ICONS"])
             }
-            return
-        }
-        if title.id == "mw4" {
-            runScript("launch.sh", ["own", "mw4-sp"], title: "Opening Call of Duty: Modern Warfare 4…", env: env,
-                      gameWindow: .init(executable: "sp26-cod.exe", isMW4CrossArch: true,
-                                        acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
-                self?.runningMW4 = false
-                self?.running = nil
-                Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
-                self?.finishDirectLaunchIfNeeded()
-            }
-            return
-        }
-        if title.id == "bo6" {
-            runScript("launch.sh", ["own", "bo6-sp"], title: "Opening Call of Duty: Black Ops 6…", env: env,
-                      gameWindow: .init(executable: "sp24-cod.exe", isBO6CrossArch: true,
-                                        acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
-                self?.runningBO6 = false
-                self?.running = nil
-                Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
-                self?.finishDirectLaunchIfNeeded()
-            }
-            return
-        }
-        if title.id == "mw2r" {
-            exe = "h2-mod.exe"
-        } else {
-            switch (activeMode.id, effectiveModId) {
-            case ("sp", "iw3spmod"): exe = "iw3sp_mod.exe"
-            case ("sp", "t6spmod"): exe = "T6SP-Mod.exe"
-            default: exe = resolvedExe
-            }
-        }
-        runScript("launch.sh", ["own", "\(title.id)-\(activeMode.id)"], title: "Loading…", env: env,
-                  gameWindow: .init(executable: exe,
-                                    acceptsFullscreenWindows: title.id == "ghosts" || title.id == "aw" || title.id == "mwr" || title.id == "mw2r",
-                                    acceptsRaisedWindows: title.id == "cod1" || title.id == "uo" || title.id == "cod2" || title.id == "wwii")) { [weak self] in
-            self?.running = nil
-            if self?.directLaunchAutoClose == true {
-                self?.finishDirectLaunchIfNeeded()
+            let resolvedExe: String
+            if let overrideMode {
+                resolvedExe = overrideMode.exe
             } else {
-                self?.prewarmWine(delay: .seconds(2))
+                resolvedExe = self.ownFolder(for: title).flatMap { Self.resolveOwnExecutable(title, in: $0) } ?? title.mode.exe
+            }
+            let exe: String
+            if title.id == "mw19" {
+                self.runScript("launch.sh", ["own", "mw19-play"], title: "Opening Call of Duty: Modern Warfare…", env: env,
+                          gameWindow: .init(executable: "ModernWarfare.exe", isMW19Native: true,
+                                            acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+                    self?.running = nil
+                    Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
+                    self?.finishDirectLaunchIfNeeded()
+                }
+                return
+            }
+            if title.id == "mw4" {
+                self.runScript("launch.sh", ["own", "mw4-sp"], title: "Opening Call of Duty: Modern Warfare 4…", env: env,
+                          gameWindow: .init(executable: "sp26-cod.exe", isMW4CrossArch: true,
+                                            acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+                    self?.runningMW4 = false
+                    self?.running = nil
+                    Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
+                    self?.finishDirectLaunchIfNeeded()
+                }
+                return
+            }
+            if title.id == "bo6" {
+                self.runScript("launch.sh", ["own", "bo6-sp"], title: "Opening Call of Duty: Black Ops 6…", env: env,
+                          gameWindow: .init(executable: "sp24-cod.exe", isBO6CrossArch: true,
+                                            acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+                    self?.runningBO6 = false
+                    self?.running = nil
+                    Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
+                    self?.finishDirectLaunchIfNeeded()
+                }
+                return
+            }
+            if title.id == "mw2r" {
+                exe = "h2-mod.exe"
+            } else {
+                switch (activeMode.id, effectiveModId) {
+                case ("sp", "iw3spmod"): exe = "iw3sp_mod.exe"
+                case ("sp", "t6spmod"): exe = "T6SP-Mod.exe"
+                default: exe = resolvedExe
+                }
+            }
+            self.runScript("launch.sh", ["own", "\(title.id)-\(activeMode.id)"], title: "Loading…", env: env,
+                      gameWindow: .init(executable: exe,
+                                        acceptsFullscreenWindows: title.id == "ghosts" || title.id == "aw" || title.id == "mwr" || title.id == "mw2r",
+                                        acceptsRaisedWindows: title.id == "cod1" || title.id == "uo" || title.id == "cod2" || title.id == "wwii")) { [weak self] in
+                self?.running = nil
+                if self?.directLaunchAutoClose == true {
+                    self?.finishDirectLaunchIfNeeded()
+                } else {
+                    self?.prewarmWine(delay: .seconds(2))
+                }
             }
         }
+        let explicitMic = ControllerDiagnostics.hasExplicitTitleMicOptIn(titleID: title.id, settings: settings.values)
+        if requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+            return
+        }
+        launch()
     }
 
     func createEmptyPrefix() { runScript("setup-prefix.sh", ["init"], title: "Creating the Wine prefix") }
@@ -2968,24 +3082,71 @@ final class AppState: ObservableObject {
         return p.terminationStatus == 0
     }
 
+    @discardableResult
+    func repairIW8BuildInfo() -> Bool {
+        guard let folder = snapshot.folders[.iw8mod] else { return false }
+        do {
+            try IW8Folder.repairBuildInfo(in: folder)
+            snapshot.updateIW8Folder(folder)
+            refreshStatusSnapshot()
+            refreshToken += 1
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    func replaceIW8DiscordDLL() {
+        guard let folder = snapshot.folders[.iw8mod] else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Replace"
+        panel.message = "Choose an unpacked 64-bit discord_game_sdk.dll. Siliconium backs up the current DLL as discord_game_sdk.dll.sil-backup before copying."
+        guard panel.runModal() == .OK, let source = panel.url else { return }
+        do {
+            try IW8Folder.replaceDiscordDLL(in: folder, with: source)
+            snapshot.updateIW8Folder(folder)
+            refreshStatusSnapshot()
+            refreshToken += 1
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
     func play(_ game: Game, mode: PlayMode, lan: Bool = false, envOverrides: [String: String] = [:]) {
         guard progress == nil, running == nil else { return }
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { _ in
-                Task { @MainActor in self.play(game, mode: mode, lan: lan, envOverrides: envOverrides) }
+        if game == .iw8mod && snapshot.iw8BuildInfo.manifestState == .undotted {
+            let alert = NSAlert()
+            alert.messageText = "Create .build.info copy before launching?"
+            alert.informativeText = "This folder contains build.info without .build.info, which causes DEV ERROR 6036 on startup. Siliconium will create an identical .build.info copy and leave build.info untouched."
+            alert.addButton(withTitle: "Create & Play")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard repairIW8BuildInfo() else { return }
+        }
+        let launch: @MainActor () -> Void = { [weak self] in
+            guard let self, self.progress == nil, self.running == nil else { return }
+            self.running = game
+            self.beginDiscordActivity(forID: game.rawValue, fallback: game.title)
+            self.settings["LAST_GAME"] = game.rawValue
+            self.settings.save()
+            let name = self.settings["PLAYER_NAME"] ?? "Player"
+            let args = [game.rawValue, mode.id, name] + (lan ? ["--lan"] : [])
+            self.runScript("launch.sh", args, title: "Loading…", env: envOverrides, gameWindow: .game(game, mode: mode.id)) { [weak self] in
+                if game == .iw7mod { self?.refreshCBLauncherStatus() }
+                self?.watchUntilStopped()
             }
+        }
+        let explicitMic = ControllerDiagnostics.hasExplicitTitleMicOptIn(
+            titleID: game.rawValue, settings: settings.values, envOverrides: envOverrides
+        )
+        if requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
             return
         }
-        running = game
-        beginDiscordActivity(forID: game.rawValue, fallback: game.title)
-        settings["LAST_GAME"] = game.rawValue
-        settings.save()
-        let name = settings["PLAYER_NAME"] ?? "Player"
-        let args = [game.rawValue, mode.id, name] + (lan ? ["--lan"] : [])
-        runScript("launch.sh", args, title: "Loading…", env: envOverrides, gameWindow: .game(game, mode: mode.id)) { [weak self] in
-            if game == .iw7mod { self?.refreshCBLauncherStatus() }
-            self?.watchUntilStopped()
-        }
+        launch()
     }
 
     func stop() {
@@ -2999,6 +3160,9 @@ final class AppState: ObservableObject {
         } else if runningBO6 {
             runningBO6 = false
             runScript("launch.sh", ["stop", "bo6"], title: nil)
+        } else if runningMW4 {
+            runningMW4 = false
+            runScript("launch.sh", ["stop", "mw4"], title: nil)
         } else if stoppingGame == .iw7mod {
             runScript("launch.sh", ["stop", "iw7mod"], title: nil)
         } else {
@@ -4081,7 +4245,8 @@ final class AppState: ObservableObject {
             defer { if !Task.isCancelled { self?.gameWindowTask = nil } }
             let started = ContinuousClock.now
             let deadline = started + .seconds(180)
-            let verdanskRuntime = target.isIW8 && self?.snapshot.iw8IsVerdansk == true
+            let preCalderaFamily = target.isIW8 ? self?.snapshot.iw8BuildInfo.family : nil
+            let preCalderaRuntime = (preCalderaFamily == .v144 || preCalderaFamily == .v138)
                 ? self?.iw8Runtime(warzone: true) : nil
             var lastElapsedStep: String?
             while !Task.isCancelled && self != nil {
@@ -4122,12 +4287,14 @@ final class AppState: ObservableObject {
                 }
                 // Follow the active launch until its window arrives. Never
                 // replace a setup, repair, or error message with a timer.
-                if let verdanskRuntime, !Task.isCancelled, process.isRunning, let self,
+                if let preCalderaRuntime, !Task.isCancelled, process.isRunning, let self,
                    let current = self.progress,
-                   current.hasPrefix("Opening Verdansk (") || current == lastElapsedStep {
+                   current.hasPrefix("Opening Verdansk (") || current.hasPrefix("Opening MW2019 1.38 (") || current == lastElapsedStep {
                     let elapsed = Int(started.duration(to: .now).components.seconds)
-                    if let step = verdanskRuntime.verdanskProgress(seconds: elapsed / 5 * 5),
-                       step != lastElapsedStep {
+                    let step = preCalderaFamily == .v138
+                        ? preCalderaRuntime.v138Progress(seconds: elapsed / 5 * 5)
+                        : preCalderaRuntime.verdanskProgress(seconds: elapsed / 5 * 5)
+                    if let step, step != lastElapsedStep {
                         self.progress = step
                         self.directLaunchHUDModel?.status = step
                         lastElapsedStep = step

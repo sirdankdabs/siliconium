@@ -6,7 +6,7 @@ kit=${KIT:-$root/kit}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export SIL_HOME="$tmp/data"
-swiftc "$root/app/Sources/Siliconium/GameCatalog.swift" "$root/tests/catalog.swift" -o "$tmp/catalog"
+swiftc "$root/app/Sources/Siliconium/GameCatalog.swift" "$root/app/Sources/Siliconium/IW8GraphicsConfig.swift" "$root/tests/catalog.swift" -o "$tmp/catalog"
 "$tmp/catalog" > "$tmp/routes"
 . "$kit/tools/steam-games.sh"
 printf 'Source\tGame\tMode\tExecutable or action\tMods\tAppID\tAPI\tFamily\tInput\tAsync\tVia Steam\n'

@@ -15,6 +15,8 @@
  */
 
 #include <mach/mach_vm.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -63,3 +65,18 @@ static kern_return_t safe_mach_vm_map(
 }
 
 DYLD_INTERPOSE(safe_mach_vm_map, mach_vm_map)
+
+__attribute__((constructor))
+static void mw4_msync_elevate_qos(void)
+{
+    /* Elevate wineserver's single-threaded IPC event loop onto Apple Silicon
+     * Performance cores unprivileged (reduces wake/IPC jitter under load).
+     * Opt-out via SIL_WINESERVER_QOS=0 or MW4_WINESERVER_QOS=0. */
+    const char *sil_env = getenv("SIL_WINESERVER_QOS");
+    if (sil_env && sil_env[0] == '0' && sil_env[1] == '\0')
+        return;
+    const char *mw4_env = getenv("MW4_WINESERVER_QOS");
+    if (mw4_env && mw4_env[0] == '0' && mw4_env[1] == '\0')
+        return;
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
