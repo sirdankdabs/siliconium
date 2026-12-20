@@ -646,7 +646,7 @@ struct SettingsView: View {
                     }
                     Text("Monitor's refresh rate").tag("monitor")
                     Text("240").tag("240"); Text("160").tag("160"); Text("120").tag("120")
-                    Text("80").tag("80"); Text("60").tag("60"); Text("No cap").tag("0")
+                    Text("80").tag("80"); Text("60").tag("60"); Text("40").tag("40"); Text("No cap").tag("0")
                 }
             }
             if game == .iw5 {
@@ -953,6 +953,7 @@ struct SteamTitleSettingsView: View {
                     Text("120").tag("120")
                     Text("80").tag("80")
                     Text("60").tag("60")
+                    Text("40").tag("40")
                     Text("No cap").tag("0")
                 }
                 if target.id == "cod1" {

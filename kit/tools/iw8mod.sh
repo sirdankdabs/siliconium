@@ -1937,6 +1937,33 @@ sil_iw8_crossarch_metal() {
   if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
     cache_suffix="${cache_suffix}.opt1"
   fi
+  case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) cache_suffix="${cache_suffix}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
+  case "${D3DM_LOD_BIAS:-}" in 0|1) cache_suffix="${cache_suffix}.ldb${D3DM_LOD_BIAS}" ;; esac
+  if [ "${IW8MOD_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
+    case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) cache_suffix="${cache_suffix}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
+    case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) cache_suffix="${cache_suffix}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac
+    case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) cache_suffix="${cache_suffix}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
+    if [ -n "${SIL_IR_COHERENT_MASK:-}" ]; then
+      local eff_coh_tag=""
+      eff_coh_tag=$(printf '%s' "${SIL_IR_COHERENT_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      [ -n "$eff_coh_tag" ] && cache_suffix="${cache_suffix}.coh${eff_coh_tag}"
+    fi
+    if [ -n "${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; then
+      local eff_cm_tag=""
+      eff_cm_tag=$(printf '%s' "${SIL_IR_COMPAT_CLEAR_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      if [ -n "$eff_cm_tag" ] && [ "$eff_cm_tag" != "0" ]; then
+        cache_suffix="${cache_suffix}.cm${eff_cm_tag}"
+        if [ -n "${SIL_IR_COMPAT_STAGE_MASK:-}" ]; then
+          local eff_cms_tag=""
+          eff_cms_tag=$(printf '%s' "${SIL_IR_COMPAT_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+          case "$eff_cms_tag" in
+            ""|all|1fe|1ff|01fe|01ff) ;;
+            *) cache_suffix="${cache_suffix}.cms${eff_cms_tag}" ;;
+          esac
+        fi
+      fi
+    fi
+  fi
   os_build=$(sil_iw8_os_build)
   [ -n "$os_build" ] && cache_suffix="${cache_suffix}.os${os_build}"
   export DIRHELPER_USER_DIR_SUFFIX="$cache_suffix"
@@ -1984,6 +2011,8 @@ sil_iw8_rosetta_metal() {
   if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
     cache_suffix="${cache_suffix}.opt1"
   fi
+  case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) cache_suffix="${cache_suffix}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
+  case "${D3DM_LOD_BIAS:-}" in 0|1) cache_suffix="${cache_suffix}.ldb${D3DM_LOD_BIAS}" ;; esac
   os_build=$(sil_iw8_os_build)
   [ -n "$os_build" ] && cache_suffix="${cache_suffix}.os${os_build}"
   export DIRHELPER_USER_DIR_SUFFIX="$cache_suffix"
@@ -2434,6 +2463,13 @@ REG
   fi
   if [ "$eff_sc_cap" != 0 ] && [ "${SIL_MTL_CACHE_CAP_GB:-4}" != 0 ] && [ -f "$sc_dylib" ]; then
     iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$sc_dylib"
+  fi
+  local m4_opt_dylib="$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
+  if [ "${IW8MOD_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] && [ -f "$m4_opt_dylib" ] &&
+     [ -n "${SIL_IR_UNALIGNED_TYPED:-}${SIL_IR_REDUCE_SINCOS:-}${SIL_IR_FLOAT_TO_UNORM:-}${SIL_IR_COHERENT_MASK:-}${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; then
+    iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$m4_opt_dylib"
+    export SIL_METAL4_OPT_EXE="${SIL_METAL4_OPT_EXE:-ModernWarfare.exe}"
+    export SIL_STAGE_BC="${SIL_STAGE_BC:-0}"
   fi
   local iw8_attempt=1
   : > "$session_log"

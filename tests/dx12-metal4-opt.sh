@@ -1029,4 +1029,122 @@ if [ -f "$host_d3dm" ]; then
   echo "PASS  live host GPTK 4 D3DMetal.framework Hook 1 + Hook 2 + Hook 5 (DXGI + desc + NVAPI) opcode verification"
 fi
 
+# 11. Wave A2 IR defaults (BO7) & universal DX12 CrossArch cache-tag isolation (BO7/CW/BO6/MW19/IW8-Mod)
+a2_bin="$tmp/a2-bin"
+a2_kit="$tmp/a2-kit"
+mkdir -p "$a2_bin" "$a2_kit/payload/dx12"
+ln -s "$kit/tools" "$a2_kit/tools"
+: > "$a2_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
+cat > "$a2_bin/sysctl" <<'EOF'
+#!/bin/bash
+case "${2:-}" in
+  machdep.cpu.brand_string) echo "Apple M1 Pro" ;;
+  hw.memsize) echo "17179869184" ;;
+  hw.perflevel0.physicalcpu) echo "8" ;;
+  kern.osversion) echo "26C62" ;;
+  *) echo "" ;;
+esac
+EOF
+cat > "$a2_bin/ioreg" <<'EOF'
+#!/bin/bash
+echo '    "gpu-core-count" = 16'
+EOF
+cat > "$a2_bin/sw_vers" <<'EOF'
+#!/bin/bash
+echo "27.3"
+EOF
+chmod +x "$a2_bin/sysctl" "$a2_bin/ioreg" "$a2_bin/sw_vers"
+
+# BO7 CrossArch: Wave A2 defaults ON (.mlc0.uat0.rsc0) and individually overridable to 1
+sed -n '/^  local nan_default="0"$/,/^  if \[ "\$fg_mode" != "0" \]/p' "$kit/bo7-kronos.sh" |
+  awk '/^  local nan_default="0"$/ { seen++ } seen == 2' | sed '$d' > "$tmp/bo7-a2-env.sh"
+test -s "$tmp/bo7-a2-env.sh"
+
+run_bo7_a2() {
+  env -i PATH="$a2_bin:/usr/bin:/bin" "$@" /bin/bash -eu -c '
+    chip_gen=1 mem_gb=16 gpu_tier=1 ca_mtl4=1 ca_mfx=1 ca_dlss_fg=auto
+    bo7_crossarch_engine=/tmp/eng win_cod25="Z:\\bo7" WINEDLLOVERRIDES="ci=n" gpctl=/nonexistent
+    kit="'"$a2_kit"'"
+    f() {
+      . "'"$tmp/bo7-a2-env.sh"'"
+      printf "%s/%s/%s/%s\n" "${D3DM_MIN_LOD_CLAMP-<unset>}" "${SIL_IR_UNALIGNED_TYPED-<unset>}" \
+        "${SIL_IR_REDUCE_SINCOS-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
+    }
+    f
+  '
+}
+test "$(run_bo7_a2 BO7_OS_BUILD=26C62)" = \
+  "0/0/0/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
+test "$(run_bo7_a2 BO7_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=1 SIL_IR_UNALIGNED_TYPED=1 SIL_IR_REDUCE_SINCOS=1)" = \
+  "1/1/1/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc1.uat1.rsc1.os26C62"
+test "$(run_bo7_a2 BO7_OS_BUILD=26C62 D3DM_LOD_BIAS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)" = \
+  "0/0/0/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.ldb0.uat0.rsc0.ftu0.cm200.os26C62"
+
+# Cold War: default untouched (no mlc/uat/rsc), isolated when env-overridden, SIL_IR_* gated on COLDWAR_METAL4_OPT!=0
+run_cw_a2() {
+  env -i PATH="$a2_bin:/usr/bin:/bin" "$@" /bin/bash -eu -c '
+    kit="'"$a2_kit"'" home="'"$tmp"'" gptk="'"$tmp/no-gptk"'"
+    . "'"$kit/tools/coldwar-crossarch.sh"'"
+    coldwar_graphics
+    printf "%s/%s/%s/%s\n" "${D3DM_MIN_LOD_CLAMP-<unset>}" "${SIL_IR_UNALIGNED_TYPED-<unset>}" \
+      "${SIL_IR_REDUCE_SINCOS-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
+  '
+}
+test "$(run_cw_a2)" = "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.os26C62"
+test "$(run_cw_a2 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
+  "0/0/0/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
+test "$(run_cw_a2 D3DM_LOD_BIAS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)" = \
+  "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.ldb0.ftu0.cm200.os26C62"
+test "$(run_cw_a2 COLDWAR_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0)" = \
+  "0/0/<unset>/io.siliconium.coldwar.crossarch.mtl1.rgb0.mlc0.os26C62"
+
+# BO6: default untouched, isolated when env-overridden
+run_bo6_a2() {
+  env -i PATH="$a2_bin:/usr/bin:/bin" "$@" /bin/bash -eu -c '
+    kit="'"$a2_kit"'" home="'"$tmp"'" bo6_gptk4_dir="'"$tmp/no-gptk"'"
+    . "'"$kit/tools/bo6-crossarch.sh"'"
+    bo6_graphics
+    printf "%s/%s/%s/%s\n" "${D3DM_MIN_LOD_CLAMP-<unset>}" "${SIL_IR_UNALIGNED_TYPED-<unset>}" \
+      "${SIL_IR_REDUCE_SINCOS-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
+  '
+}
+test "$(run_bo6_a2)" = "<unset>/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.os26C62"
+test "$(run_bo6_a2 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
+  "0/0/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
+test "$(run_bo6_a2 BO6_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0)" = \
+  "0/0/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.rgb0.mlc0.os26C62"
+
+# MW19 & IW8-Mod CrossArch: default untouched, isolated when env-overridden
+sed -n '/^mw19_crossarch_metal() {/,/^}/p' "$kit/mw19.sh" > "$tmp/mw19-a2.sh"
+test -s "$tmp/mw19-a2.sh"
+run_mw19_a2() {
+  env -i PATH="$a2_bin:/usr/bin:/bin" "$@" /bin/bash -eu -c '
+    chip_gen=1 mem_gb=16 gpu_cores=16 pcores=8 flush_frag_nan=1
+    . "'"$tmp/mw19-a2.sh"'"
+    mw19_crossarch_metal
+    printf "%s\n" "$DIRHELPER_USER_DIR_SUFFIX"
+  '
+}
+test "$(run_mw19_a2 MW19_OS_BUILD=26C62)" = "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62"
+test "$(run_mw19_a2 MW19_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
+  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.mlc0.uat0.rsc0.os26C62"
+test "$(run_mw19_a2 MW19_OS_BUILD=26C62 D3DM_LOD_BIAS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)" = \
+  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.ldb0.ftu0.cm200.os26C62"
+
+sed -n '/^sil_iw8_os_build() {/,/^}/p; /^sil_iw8_crossarch_metal() {/,/^}/p' "$kit/tools/iw8mod.sh" > "$tmp/iw8-a2.sh"
+test -s "$tmp/iw8-a2.sh"
+run_iw8_a2() {
+  env -i PATH="$a2_bin:/usr/bin:/bin" "$@" /bin/bash -eu -c '
+    chip_gen=1 iw8_cache_id=io.siliconium.iw8mod iw8_profile_version=1.64.0 iw8_drawables=3 flush_frag_nan=1
+    . "'"$kit/tools/dx12-common.sh"'"
+    . "'"$tmp/iw8-a2.sh"'"
+    sil_iw8_crossarch_metal
+    printf "%s\n" "$DIRHELPER_USER_DIR_SUFFIX"
+  '
+}
+test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62)" = "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.os26C62"
+test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
+  "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.mlc0.uat0.rsc0.os26C62"
+
+echo "PASS  Wave A2 BO7 IR defaults (mlc0/uat0/rsc0), =1 opt-outs, and universal DX12 cache-tag isolation (BO7/CW/BO6/MW19/IW8-Mod)"
 echo "ALL DX12 METAL 4 OPT INTERPOSER CHECKS PASSED"

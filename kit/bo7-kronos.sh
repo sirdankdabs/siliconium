@@ -1647,6 +1647,8 @@ REG
   if [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
     nat_cache_tag="${nat_cache_tag}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
   fi
+  case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) nat_cache_tag="${nat_cache_tag}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
+  case "${D3DM_LOD_BIAS:-}" in 0|1) nat_cache_tag="${nat_cache_tag}.ldb${D3DM_LOD_BIAS}" ;; esac
   local bo7_os_build=""
   if [ "${BO7_OS_BUILD+x}" = x ]; then
     bo7_os_build="$BO7_OS_BUILD"
@@ -2159,11 +2161,33 @@ REG
     0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$bo7_rgb32" ;;
     *)   export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="0" ;;
   esac
+  # Wave A2 verified Apple7-9 IR spill reductions (-20.6% spill traffic, +4.8% FPS,
+  # 0 faults, visually verified on BO7 Astra Malorum): default D3DM_MIN_LOD_CLAMP=0,
+  # SIL_IR_UNALIGNED_TYPED=0, SIL_IR_REDUCE_SINCOS=0 (each individually overridable
+  # to 1 via env for A/B testing, or off/default to leave Apple's default untouched).
+  local bo7_mlc="${BO7_D3DM_MIN_LOD_CLAMP:-${D3DM_MIN_LOD_CLAMP:-0}}"
+  case "$bo7_mlc" in
+    0|1) export D3DM_MIN_LOD_CLAMP="$bo7_mlc" ;;
+    off|OFF|default|DEFAULT) unset D3DM_MIN_LOD_CLAMP ;;
+    *)   export D3DM_MIN_LOD_CLAMP="0" ;;
+  esac
   local m4_opt_dylib="${kit:+${kit}/payload/dx12/libdx12-metal4-opt-arm64.dylib}"
   local eff_m4_opt=0 eff_stage_bc=0 eff_sbm_tag="" eff_rm="" eff_vram_cap=""
   if [ "${BO7_METAL4_OPT:-1}" != "0" ] && [ "${SIL_METAL4_OPT:-1}" != "0" ] &&
      [ -n "$m4_opt_dylib" ] && [ -f "$m4_opt_dylib" ]; then
     eff_m4_opt=1
+    local bo7_uat="${BO7_IR_UNALIGNED_TYPED:-${SIL_IR_UNALIGNED_TYPED:-0}}"
+    case "$bo7_uat" in
+      0|1) export SIL_IR_UNALIGNED_TYPED="$bo7_uat" ;;
+      off|OFF|default|DEFAULT) unset SIL_IR_UNALIGNED_TYPED ;;
+      *)   export SIL_IR_UNALIGNED_TYPED="0" ;;
+    esac
+    local bo7_rsc="${BO7_IR_REDUCE_SINCOS:-${SIL_IR_REDUCE_SINCOS:-0}}"
+    case "$bo7_rsc" in
+      0|1) export SIL_IR_REDUCE_SINCOS="$bo7_rsc" ;;
+      off|OFF|default|DEFAULT) unset SIL_IR_REDUCE_SINCOS ;;
+      *)   export SIL_IR_REDUCE_SINCOS="0" ;;
+    esac
     if [ "$D3DM_BOUNDS_CHECK" = "1" ] && [ "${BO7_STAGE_BC:-${SIL_STAGE_BC:-1}}" != "0" ]; then
       eff_stage_bc=1
       export SIL_BC_STAGE_MASK="${BO7_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
@@ -2219,7 +2243,7 @@ REG
         ;;
     esac
   else
-    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB
+    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS
   fi
   if [ "${BO7_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$BO7_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
   if [ "${BO7_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$BO7_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
@@ -2236,6 +2260,33 @@ REG
   fi
   if [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
     ca_cache_tag="${ca_cache_tag}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
+  fi
+  case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
+  case "${D3DM_LOD_BIAS:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.ldb${D3DM_LOD_BIAS}" ;; esac
+  if [ "$eff_m4_opt" = "1" ]; then
+    case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
+    case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac
+    case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
+    if [ -n "${SIL_IR_COHERENT_MASK:-}" ]; then
+      local eff_coh_tag=""
+      eff_coh_tag=$(printf '%s' "${SIL_IR_COHERENT_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      [ -n "$eff_coh_tag" ] && ca_cache_tag="${ca_cache_tag}.coh${eff_coh_tag}"
+    fi
+    if [ -n "${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; then
+      local eff_cm_tag=""
+      eff_cm_tag=$(printf '%s' "${SIL_IR_COMPAT_CLEAR_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      if [ -n "$eff_cm_tag" ] && [ "$eff_cm_tag" != "0" ]; then
+        ca_cache_tag="${ca_cache_tag}.cm${eff_cm_tag}"
+        if [ -n "${SIL_IR_COMPAT_STAGE_MASK:-}" ]; then
+          local eff_cms_tag=""
+          eff_cms_tag=$(printf '%s' "${SIL_IR_COMPAT_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+          case "$eff_cms_tag" in
+            ""|all|1fe|1ff|01fe|01ff) ;;
+            *) ca_cache_tag="${ca_cache_tag}.cms${eff_cms_tag}" ;;
+          esac
+        fi
+      fi
+    fi
   fi
   local bo7_os_build=""
   if [ "${BO7_OS_BUILD+x}" = x ]; then
@@ -2320,7 +2371,7 @@ REG
   fi
   local mtl_ver=3
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
-  printf '%s\n' "--- $(date) Black Ops 7 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} + DLSS_FG=${ca_dlss_fg} + Bridgeplay=${fg_label}] dir=$bo7_dir cod25=$cod25_root res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} drawables=${WINE_METAL_MAX_DRAWABLES} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} rm=${eff_rm:-off} vram_cap=${eff_vram_cap:-off}${ctrl_summary:+ ${ctrl_summary}} cache=${DIRHELPER_USER_DIR_SUFFIX} launcher=${use_launcher}" >> "$bo7_log"
+  printf '%s\n' "--- $(date) Black Ops 7 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} + DLSS_FG=${ca_dlss_fg} + Bridgeplay=${fg_label}] dir=$bo7_dir cod25=$cod25_root res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} drawables=${WINE_METAL_MAX_DRAWABLES} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} rm=${eff_rm:-off} vram_cap=${eff_vram_cap:-off}${ctrl_summary:+ ${ctrl_summary}} cache=${DIRHELPER_USER_DIR_SUFFIX} launcher=${use_launcher}" >> "$bo7_log"
   printf 'session log: %s\n' "$session_log" >> "$bo7_log"
 
   bo7_snapshot_fresh_defaults "$bo7_crossarch_prefix" "$$" &

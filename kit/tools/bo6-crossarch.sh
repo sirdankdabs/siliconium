@@ -497,6 +497,33 @@ bo6_graphics() {
   if [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
     cache_tag="${cache_tag}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
   fi
+  case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) cache_tag="${cache_tag}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
+  case "${D3DM_LOD_BIAS:-}" in 0|1) cache_tag="${cache_tag}.ldb${D3DM_LOD_BIAS}" ;; esac
+  if [ "$bo6_eff_m4opt" = "1" ]; then
+    case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) cache_tag="${cache_tag}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
+    case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) cache_tag="${cache_tag}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac
+    case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) cache_tag="${cache_tag}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
+    if [ -n "${SIL_IR_COHERENT_MASK:-}" ]; then
+      local eff_coh_tag=""
+      eff_coh_tag=$(printf '%s' "${SIL_IR_COHERENT_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      [ -n "$eff_coh_tag" ] && cache_tag="${cache_tag}.coh${eff_coh_tag}"
+    fi
+    if [ -n "${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; then
+      local eff_cm_tag=""
+      eff_cm_tag=$(printf '%s' "${SIL_IR_COMPAT_CLEAR_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      if [ -n "$eff_cm_tag" ] && [ "$eff_cm_tag" != "0" ]; then
+        cache_tag="${cache_tag}.cm${eff_cm_tag}"
+        if [ -n "${SIL_IR_COMPAT_STAGE_MASK:-}" ]; then
+          local eff_cms_tag=""
+          eff_cms_tag=$(printf '%s' "${SIL_IR_COMPAT_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+          case "$eff_cms_tag" in
+            ""|all|1fe|1ff|01fe|01ff) ;;
+            *) cache_tag="${cache_tag}.cms${eff_cms_tag}" ;;
+          esac
+        fi
+      fi
+    fi
+  fi
   os_build=$(bo6_os_build)
   if [ -n "$os_build" ]; then
     cache_tag="${cache_tag}.os${os_build}"
