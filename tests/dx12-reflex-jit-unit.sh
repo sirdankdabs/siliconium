@@ -64,7 +64,7 @@ static void reset_all_state(void)
     g_fg_recovery_enabled = 1;
     g_jit_enabled = 1;
     g_auto_present_jit = 0;
-    g_jit_depth = 1;
+    g_jit_depth = 0;
     g_boost_enabled = 1;
     g_splash_clamp_enabled = 1;
     g_thermal_cap_enabled = 0;
@@ -85,7 +85,8 @@ static void reset_all_state(void)
     atomic_store(&g_last_gpu_end_ns, 0ULL);
     atomic_store(&g_last_gpu_feedback_ns, 0ULL);
     atomic_store(&g_gpu_feedback_count, 0ULL);
-    atomic_store(&g_ewma_gpu_frame_ns, 0ULL);
+    atomic_store(&g_ewma_gpu_cadence_ns, 0ULL);
+    atomic_store(&g_ewma_gpu_active_ns, 0ULL);
     atomic_store(&g_ewma_cpu_prep_ns, 0ULL);
     atomic_store(&g_bubble_bonus_ns, 0ULL);
     atomic_store(&g_bubble_count, 0ULL);
@@ -108,6 +109,18 @@ static void reset_all_state(void)
 
 static void test_jit_wake_math(void)
 {
+    /* Verify default g_jit_depth == 0 (true Reflex JIT for D3DMetal in_flight == 1). */
+    assert(g_jit_depth == 0);
+
+    /* Verify slack math: clamp(cpu_prep / 4, 1.5 ms, 3.5 ms) + min(bonus, 2.5 ms). */
+    assert(dx12_reflex_compute_slack_ns(4000000ULL, 0ULL) == DX12_REFLEX_SLACK_MIN_NS);
+    assert(dx12_reflex_compute_slack_ns(8550000ULL, 0ULL) == 8550000ULL / 4ULL);
+    assert(dx12_reflex_compute_slack_ns(10000000ULL, 0ULL) == 2500000ULL);
+    assert(dx12_reflex_compute_slack_ns(22000000ULL, 0ULL) == DX12_REFLEX_SLACK_BASE_MAX_NS);
+    /* Bubble bonus MUST add cleanly on top of base max up to DX12_REFLEX_SLACK_MAX_NS. */
+    assert(dx12_reflex_compute_slack_ns(22000000ULL, 1000000ULL) == DX12_REFLEX_SLACK_BASE_MAX_NS + 1000000ULL);
+    assert(dx12_reflex_compute_slack_ns(22000000ULL, 9000000ULL) == DX12_REFLEX_SLACK_MAX_NS);
+
     Dx12JitInputs in;
     memset(&in, 0, sizeof(in));
     const uint64_t T0 = 10000000000ULL; /* 10.0 s */
@@ -115,27 +128,56 @@ static void test_jit_wake_math(void)
     in.fps_cap_deadline_ns    = 0ULL;
     in.low_latency_mode       = 1U;
     in.jit_enabled            = 1;
-    in.jit_depth              = 1;
+    in.jit_depth              = 0;                /* default true Reflex JIT */
     in.app_active             = 1;
     in.fg_active              = 0;
-    in.presents_in_flight     = 2;                /* 1 running + 1 queued */
-    in.last_gpu_end_ns        = T0 - 2000000ULL;  /* 2 ms ago */
-    in.last_gpu_feedback_ns   = T0 - 2000000ULL;  /* fresh */
-    in.last_present_submit_ns = T0 - 500000ULL;   /* fresh */
-    in.gpu_frame_ns           = 20000000ULL;      /* 20 ms GPU */
-    in.cpu_prep_ns            = 4000000ULL;       /* 4 ms CPU */
+    in.presents_in_flight     = 1;                /* D3DMetal steady-state (1 active on GPU) */
+    in.last_gpu_end_ns        = T0;               /* previous frame just finished */
+    in.last_gpu_feedback_ns   = T0;               /* fresh */
+    in.last_present_submit_ns = T0 - 18000000ULL; /* fresh */
+    in.gpu_cadence_ns         = 28000000ULL;      /* 28 ms true BO7 GPU cadence */
+    in.cpu_prep_ns            = 8550000ULL;       /* 8.55 ms real BO7 cpu_prep */
     in.bubble_bonus_ns        = 0ULL;
 
     int used_jit = 0;
 
-    /* 1. GPU-bound in_flight=2: anchored to last_gpu_end_ns (preserves elapsed GPU time!) */
-    uint64_t slack = dx12_reflex_compute_slack_ns(in.cpu_prep_ns, 0ULL);
-    assert(slack == 4000000ULL / 6ULL);
+    /* 1. Default depth=0, in_flight=1 (BO7 steady state): wakes ~17.3 ms later! */
+    uint64_t bo7_slack = dx12_reflex_compute_slack_ns(in.cpu_prep_ns, 0ULL);
+    uint64_t wake_if1 = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 1);
+    assert(wake_if1 == T0 + 28000000ULL - (8550000ULL + bo7_slack));
+
+    /* 1a. Metal feedback callback-delay invariance: if callback for frame N-1 has not
+     *     fired yet (in_flight=2, last_gpu_end=T0-28ms), wake deadline is IDENTICAL! */
+    in.presents_in_flight = 2;
+    in.last_gpu_end_ns = T0 - 28000000ULL;
+    uint64_t wake_race = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 1 && wake_race == wake_if1);
+
+    /* 1b. Stale last_gpu_end_ns (> 2x cadence ago) with in_flight=1 anchors to
+     *     last_present_submit_ns (recent submit honors elapsed GPU time; overdue sleeps 0). */
+    in.presents_in_flight = 1;
+    in.last_gpu_end_ns = T0 - 100000000ULL;
+    in.last_present_submit_ns = T0 - 5000000ULL; /* submitted 5 ms ago */
     uint64_t wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
     assert(used_jit == 1);
-    assert(wake == in.last_gpu_end_ns + 20000000ULL - (4000000ULL + slack));
+    assert(wake == in.last_present_submit_ns + 28000000ULL - (8550000ULL + bo7_slack));
+    in.last_present_submit_ns = T0 - 30000000ULL; /* already overdue (> 28 ms) -> sleep 0 */
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 0 && wake == 0ULL);
 
-    /* 1b. Stale last_gpu_end_ns (> 2x gpu_frame_ns ago) falls back cleanly to now_ns */
+    /* 1c. Stale last_gpu_end_ns with depth=1, in_flight=2 falls back cleanly to now_ns */
+    in.jit_depth = 1;
+    in.presents_in_flight = 2;
+    in.gpu_cadence_ns = 20000000ULL;
+    in.cpu_prep_ns = 4000000ULL;
+    in.last_present_submit_ns = T0 - 500000ULL;
+    uint64_t slack = dx12_reflex_compute_slack_ns(in.cpu_prep_ns, 0ULL);
+    assert(slack == DX12_REFLEX_SLACK_MIN_NS);
+    in.last_gpu_end_ns = T0 - 2000000ULL;
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 1);
+    assert(wake == in.last_gpu_end_ns + 20000000ULL - (4000000ULL + slack));
     in.last_gpu_end_ns = T0 - 45000000ULL;
     wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
     assert(used_jit == 1);
@@ -148,12 +190,12 @@ static void test_jit_wake_math(void)
     assert(used_jit == 1 && wake > T0);
     in.last_gpu_feedback_ns = T0 - 2000000ULL;
 
-    /* 3. in_flight=1 (depth=1): allows 1 queued frame -> sleeps 0 ns */
+    /* 3. Optional depth=1 with in_flight=1: allows 1 queued frame -> sleeps 0 ns */
     in.presents_in_flight = 1;
     wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
     assert(used_jit == 0 && wake == 0ULL);
 
-    /* 4. in_flight=1 (depth=0 optional aggressive): wakes before current GPU frame ends */
+    /* 4. depth=0 with in_flight=1: wakes before current GPU frame ends */
     in.jit_depth = 0;
     wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
     assert(used_jit == 1);
@@ -161,19 +203,19 @@ static void test_jit_wake_math(void)
     in.jit_depth = 1;
     in.presents_in_flight = 2;
 
-    /* 5. CPU-bound (cpu_prep > gpu_frame): sleeps 0 ns */
+    /* 5. CPU-bound (cpu_prep > gpu_cadence): sleeps 0 ns */
     in.cpu_prep_ns = 22000000ULL;
-    assert(dx12_reflex_compute_slack_ns(in.cpu_prep_ns, 0ULL) == DX12_REFLEX_SLACK_MAX_NS);
+    assert(dx12_reflex_compute_slack_ns(in.cpu_prep_ns, 0ULL) == DX12_REFLEX_SLACK_BASE_MAX_NS);
     wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
     assert(used_jit == 0 && wake == 0ULL);
     in.cpu_prep_ns = 4000000ULL;
 
     /* 6. Sanity clamp <= 100 ms */
-    in.gpu_frame_ns = 150000000ULL;
+    in.gpu_cadence_ns = 150000000ULL;
     in.presents_in_flight = 3;
     wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
     assert(used_jit == 1 && wake == T0 + DX12_REFLEX_JIT_MAX_SLEEP_NS);
-    in.gpu_frame_ns = 20000000ULL;
+    in.gpu_cadence_ns = 20000000ULL;
     in.presents_in_flight = 2;
 
     /* 7. FPS cap deadline dominates when stricter than JIT */
@@ -243,38 +285,87 @@ static void test_bubble_backoff_and_underflow(void)
     assert(atomic_load(&g_presents_in_flight) == 1);
     dx12_reflex_on_gpu_present_completed(1, t + 1000000ULL, t + 17000000ULL, 0);
     assert(atomic_load(&g_presents_in_flight) == 0);
-    assert(atomic_load(&g_ewma_gpu_frame_ns) == 16000000ULL);
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) == 16000000ULL);
+    assert(atomic_load(&g_ewma_gpu_active_ns) == 16000000ULL);
     assert(atomic_load(&g_bubble_bonus_ns) == 0ULL);
 
     /* Extra completion callback must NEVER underflow presents_in_flight negative! */
     dx12_reflex_on_gpu_present_completed(999, t + 18000000ULL, t + 19000000ULL, 1);
     assert(atomic_load(&g_presents_in_flight) == 0);
-    assert(atomic_load(&g_ewma_gpu_frame_ns) == 16000000ULL); /* error sample ignored */
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) == 16000000ULL); /* error sample ignored */
+    assert(atomic_load(&g_ewma_gpu_active_ns) == 16000000ULL);
 
-    /* Frame 2: JIT slept and GPU had a 1.0 ms bubble (> 0.3 ms) -> bonus nudges +200 us */
+    /* Frame 2: JIT slept and GPU had a 1.0 ms bubble (> 0.3 ms) -> bonus nudges +250 us,
+     * AND cadence stays 16 ms (idle gap MUST NOT inflate g_ewma_gpu_cadence_ns!). */
     uint64_t t2 = t + 18000000ULL;
     push_fake_cpu_frame(2, t2 - 4000000ULL, t2 - 500000ULL, t2, 1);
     dx12_reflex_on_gpu_present_submitted(2, t2);
     dx12_reflex_on_gpu_present_completed(2, t + 18000000ULL, t + 34000000ULL, 0); /* 1.0 ms after 17ms */
     assert(atomic_load(&g_bubble_count) == 1ULL);
     assert(atomic_load(&g_bubble_bonus_ns) == DX12_REFLEX_BUBBLE_STEP_UP_NS);
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) == 16000000ULL);
 
-    /* Frame 3: Non-JIT gap (e.g. FPS-capped 5 ms gap) must NOT inflate bubble bonus */
+    /* Frame 3: Non-JIT gap (e.g. FPS-capped 5 ms gap) must NOT inflate bubble bonus OR cadence */
     uint64_t t3 = t + 39000000ULL;
     push_fake_cpu_frame(3, t3 - 4000000ULL, t3 - 500000ULL, t3, 0);
     dx12_reflex_on_gpu_present_submitted(3, t3);
     dx12_reflex_on_gpu_present_completed(3, t + 39000000ULL, t + 55000000ULL, 0);
     assert(atomic_load(&g_bubble_count) == 1ULL);
     assert(atomic_load(&g_bubble_bonus_ns) == DX12_REFLEX_BUBBLE_STEP_UP_NS);
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) == 16000000ULL);
 
-    /* Frame 4..12: Saturated frames (gap <= 300 us) decay bonus -25 us/frame back to 0 */
+    /* Frame 4..13: Saturated frames (gap <= 300 us) decay bonus -25 us/frame back to 0 */
     uint64_t cur_end = t + 55000000ULL;
-    for (uint64_t seq = 4; seq <= 12; seq++) {
+    for (uint64_t seq = 4; seq <= 13; seq++) {
         dx12_reflex_on_gpu_present_submitted(seq, cur_end);
         dx12_reflex_on_gpu_present_completed(seq, cur_end + 50000ULL, cur_end + 16050000ULL, 0);
         cur_end += 16050000ULL;
     }
     assert(atomic_load(&g_bubble_bonus_ns) == 0ULL);
+
+    /* Overlapping split-queue cadence separation + split-queue bubble detection:
+     * Feed 24 BO7-style split-queue frames with 49 ms overlapping gpu_active and 28 ms cadence. */
+    reset_all_state();
+    uint64_t sq_end = 80000000000ULL;
+    for (uint64_t seq = 1; seq <= 24; seq++) {
+        uint64_t sim_ns = sq_end - 56000000ULL;
+        uint64_t sub_ns = sim_ns + 8500000ULL;
+        uint64_t ren_ns = sq_end - 49000000ULL; /* overlaps prev_end by 21 ms! */
+        uint64_t pres_ns = sq_end - 200000ULL;
+        push_fake_cpu_frame(seq, sim_ns, sub_ns - 100000ULL, sub_ns, 0);
+        dx12_reflex_on_gpu_present_submitted(seq, sub_ns);
+        dx12_reflex_on_gpu_present_completed_ex(seq, ren_ns, pres_ns, sq_end, 0);
+        sq_end += 28000000ULL;
+    }
+    uint64_t cad = atomic_load(&g_ewma_gpu_cadence_ns);
+    uint64_t act = atomic_load(&g_ewma_gpu_active_ns);
+    assert(cad >= 27500000ULL && cad <= 28500000ULL); /* true ~28 ms cadence, NOT 49 ms! */
+    assert(act >= 48000000ULL && act <= 50000000ULL); /* active span still ~49 ms */
+    assert(atomic_load(&g_bubble_count) == 0ULL);
+
+    /* Split-queue late-submit bubble (render_start overlapped prev_end, yet CPU submitted
+     * 1 ms AFTER prev_end following a JIT sleep and cadence widened to 30 ms): MUST bump
+     * bubble_bonus_ns and MUST NOT inflate g_ewma_gpu_cadence_ns! */
+    uint64_t prev_end_sq = sq_end - 28000000ULL;
+    uint64_t late_sub = prev_end_sq + 1000000ULL;
+    uint64_t wide_end = prev_end_sq + 30000000ULL;
+    uint64_t cad_before = atomic_load(&g_ewma_gpu_cadence_ns);
+    push_fake_cpu_frame(25, prev_end_sq - 8000000ULL, late_sub - 100000ULL, late_sub, 1);
+    dx12_reflex_on_gpu_present_submitted(25, late_sub);
+    dx12_reflex_on_gpu_present_completed_ex(25, prev_end_sq - 1000000ULL, wide_end - 200000ULL, wide_end, 0);
+    assert(atomic_load(&g_bubble_count) == 1ULL);
+    assert(atomic_load(&g_bubble_bonus_ns) == DX12_REFLEX_BUBBLE_STEP_UP_NS);
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) == cad_before);
+
+    /* Splash-screen / CPU-bound idle gap (6.25 ms cap, 0.3 ms GPU): cadence tracks 0.3 ms, NOT 6.25 ms! */
+    reset_all_state();
+    uint64_t sp_t = 90000000000ULL;
+    for (uint64_t seq = 1; seq <= 20; seq++) {
+        dx12_reflex_on_gpu_present_submitted(seq, sp_t);
+        dx12_reflex_on_gpu_present_completed(seq, sp_t + 100000ULL, sp_t + 400000ULL, 0); /* 0.3 ms GPU */
+        sp_t += 6250000ULL; /* 160 FPS cap */
+    }
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) <= 400000ULL);
 }
 
 static void test_get_latency_struct_and_ring(void)
@@ -343,7 +434,8 @@ static void test_causal_render_start_and_split_queue_monotonicity(void)
                                             T + 15000000ULL,  /* valid present CB start */
                                             T + 27000000ULL,  /* GPU end */
                                             0);
-    assert(atomic_load(&g_ewma_gpu_frame_ns) == 12000000ULL); /* 27ms - 15ms, NOT 22ms! */
+    assert(atomic_load(&g_ewma_gpu_active_ns) == 12000000ULL); /* 27ms - 15ms, NOT 22ms! */
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) == 12000000ULL);
 
     NvLatencyResultParamsV1 res;
     memset(&res, 0, sizeof(res));
@@ -458,7 +550,7 @@ static void test_depth1_no_sawtooth_simulation(void)
         in.last_gpu_end_ns        = last_gpu_end;
         in.last_gpu_feedback_ns   = last_fb;
         in.last_present_submit_ns = last_sub;
-        in.gpu_frame_ns           = gpu_ewma;
+        in.gpu_cadence_ns         = gpu_ewma;
         in.cpu_prep_ns            = cpu_ewma;
 
         int used_jit = 0;
@@ -500,6 +592,260 @@ static void test_depth1_no_sawtooth_simulation(void)
     assert(max_dt_ms <= 20.0); /* Old max(last_gpu_end, now) spiked to ~31.3 ms! */
     assert(avg_dt_ms >= 15.2 && avg_dt_ms <= 16.8);
     assert(max_inflight <= 3);
+}
+
+typedef struct {
+    double fps;
+    double p95_ms;
+    double p99_ms;
+    double max_normal_ms;
+    double sim_to_gpu_mean_ms;
+    double jit_sleep_mean_ms;
+    double end_gpu_cad_ms;
+    double end_gpu_act_ms;
+    uint64_t bubbles;
+} Bo7SimResult;
+
+typedef struct {
+    uint64_t seq;
+    uint64_t sim_start_ns;
+    uint64_t gpu_submit_ns;
+    uint64_t render_start_ns;
+    uint64_t gpu_end_ns;
+    uint8_t  jit_slept;
+} SimInflight;
+
+static Bo7SimResult run_bo7_closed_loop_sim(int use_jit,
+                                            uint64_t cpu_base_ns,
+                                            int64_t cpu_jit_min_ns,
+                                            int64_t cpu_jit_max_ns,
+                                            uint64_t tbdr_overlap_ns)
+{
+    reset_all_state();
+    const int N = 400;
+    const int WARMUP = 40;
+    SimInflight q[16];
+    int q_head = 0, q_tail = 0;
+    uint64_t all_gpu_ends[512];
+    uint64_t intervals_us[512];
+    int iv_cnt = 0;
+    double sim_to_gpu_sum_ms = 0.0;
+    int stg_cnt = 0;
+    double jit_sleep_sum_ms = 0.0;
+    int js_cnt = 0;
+    double max_normal_ms = 0.0;
+
+    uint64_t now = 10000000000ULL; /* 10 s */
+    uint64_t prev_true_end = 0ULL;
+    uint64_t cpu_ewma = 0ULL;
+
+    for (int i = 0; i < N; i++) {
+        /* BO7 DXGI 2-frame fence: CPU cannot enter Sleep(i) until Frame(i-2) finished on GPU. */
+        if (i >= 2 && now < all_gpu_ends[i - 2]) {
+            now = all_gpu_ends[i - 2];
+        }
+
+        /* Simulate periodic 0.5% Metal callback delay race where callback for Frame(i-2)
+         * arrives 0.2 ms after DXGI fence unblocks (so in_flight transiently reads 2). */
+        int cb_race = ((i % 200) == 100);
+        while (q_head != q_tail && q[q_head & 15].gpu_end_ns <= now) {
+            if (cb_race && (q_tail - q_head) == 2 && q[q_head & 15].gpu_end_ns + 500000ULL >= now) {
+                break;
+            }
+            SimInflight fr = q[q_head & 15];
+            q_head++;
+            dx12_reflex_on_gpu_present_completed_ex(fr.seq, fr.render_start_ns,
+                                                    fr.gpu_end_ns - 200000ULL,
+                                                    fr.gpu_end_ns, 0);
+            if ((int)fr.seq > WARMUP) {
+                sim_to_gpu_sum_ms += (double)(fr.gpu_end_ns - fr.sim_start_ns) / 1e6;
+                stg_cnt++;
+            }
+        }
+
+        uint64_t slept_ns = 0ULL;
+        uint8_t used_jit_flag = 0U;
+        if (use_jit) {
+            Dx12JitInputs jin;
+            memset(&jin, 0, sizeof(jin));
+            jin.now_ns                 = now;
+            jin.low_latency_mode       = 1U;
+            jin.jit_enabled            = 1;
+            jin.jit_depth              = g_jit_depth; /* default 0 */
+            jin.app_active             = 1;
+            jin.fg_active              = 0;
+            jin.presents_in_flight     = atomic_load(&g_presents_in_flight);
+            jin.last_gpu_end_ns        = atomic_load(&g_last_gpu_end_ns);
+            /* Simulated clock freshness mirrors live CLOCK_UPTIME_RAW callback time */
+            jin.last_gpu_feedback_ns   = (atomic_load(&g_last_gpu_end_ns) != 0ULL) ? atomic_load(&g_last_gpu_end_ns) : 0ULL;
+            jin.last_present_submit_ns = atomic_load(&g_last_present_submit_ns);
+            jin.gpu_cadence_ns         = atomic_load(&g_ewma_gpu_cadence_ns);
+            jin.cpu_prep_ns            = cpu_ewma;
+            jin.bubble_bonus_ns        = atomic_load(&g_bubble_bonus_ns);
+
+            int uj = 0;
+            uint64_t target = dx12_reflex_compute_jit_wake_ns(&jin, &uj);
+            if (uj && target > now) {
+                /* Simulate halved mach_wait_until + early abort if in_flight drops to 0. */
+                uint64_t cur = now;
+                while (cur < target) {
+                    uint64_t rem = target - cur;
+                    uint64_t step = (rem > DX12_REFLEX_HALVE_STOP_NS) ? (rem >> 1) : rem;
+                    if (step > DX12_REFLEX_SLEEP_CHUNK_NS) step = DX12_REFLEX_SLEEP_CHUNK_NS;
+                    cur += step;
+                    while (q_head != q_tail && q[q_head & 15].gpu_end_ns <= cur) {
+                        SimInflight fr = q[q_head & 15];
+                        q_head++;
+                        dx12_reflex_on_gpu_present_completed_ex(fr.seq, fr.render_start_ns,
+                                                                fr.gpu_end_ns - 200000ULL,
+                                                                fr.gpu_end_ns, 0);
+                        if ((int)fr.seq > WARMUP) {
+                            sim_to_gpu_sum_ms += (double)(fr.gpu_end_ns - fr.sim_start_ns) / 1e6;
+                            stg_cnt++;
+                        }
+                    }
+                    if (atomic_load(&g_presents_in_flight) <= 0) break;
+                }
+                slept_ns = cur - now;
+                now = cur;
+                used_jit_flag = (slept_ns > 0ULL) ? 1U : 0U;
+            }
+        }
+        if (i >= WARMUP) {
+            jit_sleep_sum_ms += (double)slept_ns / 1e6;
+            js_cnt++;
+        }
+
+        uint64_t sim_start = now;
+        /* Deterministic pseudo-random jitter matching BO7 telemetry */
+        uint64_t h1 = (uint64_t)((i * 2654435761U) ^ (i * 40503U));
+        uint64_t h2 = (uint64_t)((i * 2246822519U) ^ (i * 3266489917U));
+        int64_t cspan = cpu_jit_max_ns - cpu_jit_min_ns + 1LL;
+        int64_t cj = cpu_jit_min_ns + (int64_t)(h1 % (uint64_t)cspan);
+        uint64_t cpu_dur = (uint64_t)((int64_t)cpu_base_ns + cj);
+        if (cpu_ewma == 0ULL) {
+            cpu_ewma = cpu_dur;
+        } else if (cpu_dur > cpu_ewma) {
+            cpu_ewma = (cpu_ewma * 3ULL + cpu_dur) / 4ULL;
+        } else {
+            cpu_ewma = (cpu_ewma * 7ULL + cpu_dur) / 8ULL;
+        }
+
+        int64_t gj = (int64_t)(h2 % 1600001ULL) - 800000LL; /* +/- 0.8 ms */
+        uint64_t gpu_work = (uint64_t)(28000000LL + gj);
+        int is_hitch = (i == 220); /* single 52 ms BO7 streaming/effect spike */
+        if (is_hitch) gpu_work = 52000000ULL;
+
+        uint64_t early_cb = sim_start + (cpu_dur * 78ULL) / 100ULL;
+        now += cpu_dur;
+        uint64_t gpu_submit = now;
+
+        uint64_t gpu_exec_start = gpu_submit;
+        if (prev_true_end > 0ULL) {
+            uint64_t ready = gpu_submit + tbdr_overlap_ns;
+            gpu_exec_start = (ready > prev_true_end) ? ready : prev_true_end;
+        }
+        uint64_t gpu_end = gpu_exec_start + gpu_work;
+        /* Metal 4 split-queue: early render CB starts on GPU while previous frame finishes ->
+         * without JIT, gpu_end - render_start spans ~49 ms across overlapping frames! */
+        uint64_t render_start = (prev_true_end > 0ULL && early_cb < prev_true_end)
+                                    ? early_cb
+                                    : gpu_exec_start;
+
+        uint64_t seq = (uint64_t)(i + 1);
+        push_fake_cpu_frame(seq, sim_start, gpu_submit - 100000ULL, gpu_submit, used_jit_flag);
+        dx12_reflex_on_gpu_present_submitted(seq, gpu_submit);
+
+        all_gpu_ends[i] = gpu_end;
+        if (prev_true_end > 0ULL && i >= WARMUP) {
+            uint64_t iv_ns = gpu_end - prev_true_end;
+            intervals_us[iv_cnt++] = iv_ns / 1000ULL;
+            if (!is_hitch && (double)iv_ns / 1e6 > max_normal_ms) {
+                max_normal_ms = (double)iv_ns / 1e6;
+            }
+        }
+        prev_true_end = gpu_end;
+
+        q[q_tail & 15].seq = seq;
+        q[q_tail & 15].sim_start_ns = sim_start;
+        q[q_tail & 15].gpu_submit_ns = gpu_submit;
+        q[q_tail & 15].render_start_ns = render_start;
+        q[q_tail & 15].gpu_end_ns = gpu_end;
+        q[q_tail & 15].jit_slept = used_jit_flag;
+        q_tail++;
+    }
+
+    while (q_head != q_tail) {
+        SimInflight fr = q[q_head & 15];
+        q_head++;
+        dx12_reflex_on_gpu_present_completed_ex(fr.seq, fr.render_start_ns,
+                                                fr.gpu_end_ns - 200000ULL,
+                                                fr.gpu_end_ns, 0);
+        if ((int)fr.seq > WARMUP) {
+            sim_to_gpu_sum_ms += (double)(fr.gpu_end_ns - fr.sim_start_ns) / 1e6;
+            stg_cnt++;
+        }
+    }
+
+    uint64_t sum_us = 0ULL;
+    for (int k = 0; k < iv_cnt; k++) sum_us += intervals_us[k];
+    insertion_sort_u64(intervals_us, (uint32_t)iv_cnt);
+
+    Bo7SimResult r;
+    r.fps                = 1e6 / ((double)sum_us / (double)iv_cnt);
+    r.p95_ms             = (double)intervals_us[(iv_cnt * 95) / 100] / 1000.0;
+    r.p99_ms             = (double)intervals_us[(iv_cnt * 99) / 100] / 1000.0;
+    r.max_normal_ms      = max_normal_ms;
+    r.sim_to_gpu_mean_ms = sim_to_gpu_sum_ms / (double)stg_cnt;
+    r.jit_sleep_mean_ms  = jit_sleep_sum_ms / (double)js_cnt;
+    r.end_gpu_cad_ms     = (double)atomic_load(&g_ewma_gpu_cadence_ns) / 1e6;
+    r.end_gpu_act_ms     = (double)atomic_load(&g_ewma_gpu_active_ns) / 1e6;
+    r.bubbles            = atomic_load(&g_bubble_count);
+    return r;
+}
+
+static void test_bo7_live_depth0_closed_loop_simulation(void)
+{
+    /* Exact BO7 Astra Malorum live conditions:
+     *   in_flight=1, true gpu_cadence=28 ms (+/- 0.8 ms + 1-frame 52 ms hitch),
+     *   overlapping Metal 4 split-queue gpu_active=~49 ms (no-JIT),
+     *   cpu_prep=8.55 ms (+/- 1.2 ms), 1.0 ms TBDR overlap requirement. */
+    Bo7SimResult base = run_bo7_closed_loop_sim(0, 8550000ULL, -1200000LL, 1200000LL, 1000000ULL);
+    Bo7SimResult jit  = run_bo7_closed_loop_sim(1, 8550000ULL, -1200000LL, 1200000LL, 1000000ULL);
+    double fps_delta_pct = (jit.fps - base.fps) / base.fps * 100.0;
+    double lat_drop_ms   = base.sim_to_gpu_mean_ms - jit.sim_to_gpu_mean_ms;
+
+    printf("BO7_LIVE_SIM base_fps=%.2f jit_fps=%.2f dFPS=%+.2f%% p99=%.2f->%.2f max_norm=%.2f "
+           "sim2gpu=%.2f->%.2f (-%.2fms) cad=%.2fms act=%.2fms(base=%.2fms) sleep=%.2fms bub=%llu\n",
+           base.fps, jit.fps, fps_delta_pct, base.p99_ms, jit.p99_ms, jit.max_normal_ms,
+           base.sim_to_gpu_mean_ms, jit.sim_to_gpu_mean_ms, lat_drop_ms,
+           jit.end_gpu_cad_ms, jit.end_gpu_act_ms, base.end_gpu_act_ms,
+           jit.jit_sleep_mean_ms, (unsigned long long)jit.bubbles);
+
+    /* Baseline confirms overlapping Metal 4 split-queue active span (~49 ms) vs 28 ms cadence! */
+    assert(base.end_gpu_act_ms >= 47.0 && base.end_gpu_act_ms <= 52.0);
+    assert(base.end_gpu_cad_ms >= 27.0 && base.end_gpu_cad_ms <= 29.0);
+    /* JIT depth=0 holds true ~28 ms cadence, <= 0.5% FPS loss, zero sawtooth, >= 15 ms latency drop! */
+    assert(jit.end_gpu_cad_ms >= 27.0 && jit.end_gpu_cad_ms <= 29.5);
+    assert(fps_delta_pct >= -0.5);
+    assert(jit.p99_ms <= base.p99_ms + 1.5);
+    assert(jit.max_normal_ms <= 34.0);
+    assert(lat_drop_ms >= 15.0);
+
+    /* High-jitter stress: cpu_prep = 10 ms (8..12 ms + jitter), 1.0 ms TBDR overlap */
+    Bo7SimResult sbase = run_bo7_closed_loop_sim(0, 10000000ULL, -2000000LL, 2000000LL, 1000000ULL);
+    Bo7SimResult sjit  = run_bo7_closed_loop_sim(1, 10000000ULL, -2000000LL, 2000000LL, 1000000ULL);
+    double sfps_delta = (sjit.fps - sbase.fps) / sbase.fps * 100.0;
+    double slat_drop  = sbase.sim_to_gpu_mean_ms - sjit.sim_to_gpu_mean_ms;
+    printf("BO7_JITTER_SIM base_fps=%.2f jit_fps=%.2f dFPS=%+.2f%% p99=%.2f->%.2f "
+           "sim2gpu=%.2f->%.2f (-%.2fms) cad=%.2fms sleep=%.2fms bub=%llu\n",
+           sbase.fps, sjit.fps, sfps_delta, sbase.p99_ms, sjit.p99_ms,
+           sbase.sim_to_gpu_mean_ms, sjit.sim_to_gpu_mean_ms, slat_drop,
+           sjit.end_gpu_cad_ms, sjit.jit_sleep_mean_ms, (unsigned long long)sjit.bubbles);
+    assert(sfps_delta >= -0.5);
+    assert(sjit.p99_ms <= sbase.p99_ms + 1.5);
+    assert(sjit.max_normal_ms <= 34.0);
+    assert(slat_drop >= 14.5);
 }
 
 static void test_splash_and_thermal_caps(void)
@@ -670,6 +1016,7 @@ int main(void)
     test_get_latency_struct_and_ring();
     test_causal_render_start_and_split_queue_monotonicity();
     test_depth1_no_sawtooth_simulation();
+    test_bo7_live_depth0_closed_loop_simulation();
     test_splash_and_thermal_caps();
     test_boost_and_focus_lifecycle();
     test_halved_mach_wait_precision();
@@ -684,6 +1031,8 @@ for arch in arm64 x86_64; do
   codesign -fs - "$tmp/unit_$arch" >/dev/null 2>&1
   uout=$("$tmp/unit_$arch" 2>&1) || fail "pure unit test failed ($arch): $uout"
   echo "$uout" | grep -q 'PURE_UNIT_OK' || fail "pure unit test missing OK ($arch): $uout"
+  echo "  [$arch] $(echo "$uout" | grep BO7_LIVE_SIM)"
+  echo "  [$arch] $(echo "$uout" | grep BO7_JITTER_SIM)"
   echo "  [$arch] $(echo "$uout" | grep PRECISION_OK)"
 done
 pass "pure C unit tests on arm64 + x86_64 (JIT math, bubble backoff/decay, FG yield, Cmd+Tab, GetLatency 64-frame ring/version guard, splash clamp, ProMotion thermal cap, Mach Tier-0 boost, halved mach_wait_until precision)"
@@ -1144,9 +1493,9 @@ codesign -fs - "$tmp/live_metal_probe" >/dev/null 2>&1
 mout=$(FAKE_FW="$tmp/arm_fw/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$dylib_arm" \
   SIL_DISPLAY_HZ=160 SIL_DX12_REFLEX_DEBUG=1 \
   "$tmp/live_metal_probe" 'C:\bo7\cod25-cod.exe' 2>&1) || fail "live Metal 4/3 arm64 probe failed: $mout"
-echo "$mout" | grep -q 'getLatency=1 jit=1 boost=1 splashClamp=1 thermalCap=0' || fail "missing hook flags: $mout"
+echo "$mout" | grep -q 'getLatency=1 jit=1 boost=1 splashClamp=1 thermalCap=0 depth=0' || fail "missing hook flags: $mout"
 echo "$mout" | grep -q 'LIVE_METAL_OK .* fbOnly=1 x18=ok' || fail "live Metal probe missing OK: $mout"
-echo "$mout" | grep -q 'stats 1s: sim_to_gpu_p50_ms=.*sim_to_gpu_p95_ms=.*gpu_ms=.*cpu_prep_ms=.*jit_sleep_ms=.*in_flight=.*bubbles=.*boost=' \
+echo "$mout" | grep -q 'stats 1s: sim_to_gpu_p50_ms=.*sim_to_gpu_p95_ms=.*gpu_cad_ms=.*gpu_ms=.*cpu_prep_ms=.*jit_sleep_ms=.*in_flight=.*bubbles=.*boost=' \
   || fail "missing 1s debug telemetry line: $mout"
 echo "$mout" | grep -q 'Mach Tier-0 QoS boost ENABLED' || fail "missing QoS boost ENABLED log: $mout"
 echo "$mout" | grep -q 'Mach Tier-0 QoS boost RESTORED' || fail "missing resign-active QoS boost RESTORED log: $mout"

@@ -137,13 +137,17 @@ _Static_assert(sizeof(((NvLatencyResultParamsV1 *)0)->frameReport) == 0x3c00, "f
 #define DX12_REFLEX_SPIN_WINDOW_NS           150000ULL     /* <= 150 us yield/pause finish */
 #define DX12_REFLEX_SPIN_GUARD_NS            250000ULL     /* hard upper bound on spin wall-time */
 #define DX12_REFLEX_JIT_MAX_SLEEP_NS         100000000ULL  /* <= 100 ms JIT sanity clamp */
-#define DX12_REFLEX_SLACK_MIN_NS             400000ULL     /* 0.4 ms min JIT slack */
-#define DX12_REFLEX_SLACK_MAX_NS             2000000ULL    /* 2.0 ms max nominal JIT slack */
+#define DX12_REFLEX_SLACK_MIN_NS             1500000ULL    /* 1.5 ms min nominal JIT slack (TBDR + jitter safe) */
+#define DX12_REFLEX_SLACK_BASE_MAX_NS        3500000ULL    /* 3.5 ms max nominal JIT slack before bubble bonus */
 #define DX12_REFLEX_BUBBLE_THRESH_NS         300000ULL     /* > 300 us GPU idle gap = bubble */
+#define DX12_REFLEX_CADENCE_WIDEN_NS         1500000ULL    /* > 1.5 ms split-queue cadence widening = bubble */
+#define DX12_REFLEX_NEAR_SUBMIT_MARGIN_NS    3000000ULL    /* 3.0 ms near-deadline window for split-queue widening */
 #define DX12_REFLEX_BUBBLE_MAX_GAP_NS        50000000ULL   /* ignore > 50 ms pause/loading gaps */
-#define DX12_REFLEX_BUBBLE_STEP_UP_NS        200000ULL     /* +0.2 ms gentle backoff on bubble */
+#define DX12_REFLEX_BUBBLE_STEP_UP_NS        250000ULL     /* +0.25 ms gentle backoff on bubble */
 #define DX12_REFLEX_BUBBLE_STEP_DN_NS        25000ULL      /* -0.025 ms gentle decay when saturated */
-#define DX12_REFLEX_BUBBLE_BONUS_MAX_NS      1600000ULL    /* max adaptive bubble bonus */
+#define DX12_REFLEX_BUBBLE_BONUS_MAX_NS      2500000ULL    /* max adaptive bubble bonus */
+#define DX12_REFLEX_SLACK_MAX_NS             (DX12_REFLEX_SLACK_BASE_MAX_NS + DX12_REFLEX_BUBBLE_BONUS_MAX_NS)
+#define DX12_REFLEX_CADENCE_CLAMP_FLOOR_NS   5000000ULL    /* >= 5 ms: clamp single-frame hitch spikes to 1.5x */
 #define DX12_REFLEX_FEEDBACK_STALE_NS        1000000000ULL /* 1 s stale feedback failsafe */
 #define DX12_REFLEX_SUBMIT_STALE_NS          500000000ULL  /* 500 ms stale in-flight clamp */
 #define DX12_REFLEX_MAX_IN_FLIGHT            8
@@ -224,7 +228,7 @@ static int g_debug_enabled = 0;
 static int g_fg_recovery_enabled = 1;
 static int g_jit_enabled = 1;
 static int g_auto_present_jit = 0;
-static int g_jit_depth = 1;           /* default 1 = max(0, in_flight - 1), <= 1 queued frame */
+static int g_jit_depth = 0;           /* default 0 = true Reflex JIT (0 queued frames ahead of active GPU) */
 static int g_boost_enabled = 1;
 static int g_splash_clamp_enabled = 1;
 static int g_thermal_cap_enabled = 0; /* default OFF */
@@ -277,7 +281,8 @@ static atomic_uint_least64_t g_last_present_submit_ns = 0;
 static atomic_uint_least64_t g_last_gpu_end_ns = 0;
 static atomic_uint_least64_t g_last_gpu_feedback_ns = 0;
 static atomic_uint_least64_t g_gpu_feedback_count = 0;
-static atomic_uint_least64_t g_ewma_gpu_frame_ns = 0;
+static atomic_uint_least64_t g_ewma_gpu_cadence_ns = 0; /* true GPU completion cadence (inter-end, bubble-safe) */
+static atomic_uint_least64_t g_ewma_gpu_active_ns = 0;  /* active GPU span (gpu_end - render_start) */
 static atomic_uint_least64_t g_ewma_cpu_prep_ns = 0;
 static atomic_uint_least64_t g_bubble_bonus_ns = 0;
 static atomic_uint_least64_t g_bubble_count = 0;
@@ -571,9 +576,13 @@ static uint32_t dx12_reflex_apply_thermal_cap_us(uint32_t eff_us,
 
 static uint64_t dx12_reflex_compute_slack_ns(uint64_t cpu_prep_ns, uint64_t bubble_bonus_ns)
 {
-    uint64_t base = cpu_prep_ns / 6ULL;
-    uint64_t slack = base + bubble_bonus_ns;
-    if (slack < DX12_REFLEX_SLACK_MIN_NS) slack = DX12_REFLEX_SLACK_MIN_NS;
+    uint64_t base = cpu_prep_ns / 4ULL;
+    if (base < DX12_REFLEX_SLACK_MIN_NS) base = DX12_REFLEX_SLACK_MIN_NS;
+    if (base > DX12_REFLEX_SLACK_BASE_MAX_NS) base = DX12_REFLEX_SLACK_BASE_MAX_NS;
+    uint64_t bonus = (bubble_bonus_ns <= DX12_REFLEX_BUBBLE_BONUS_MAX_NS)
+                         ? bubble_bonus_ns
+                         : DX12_REFLEX_BUBBLE_BONUS_MAX_NS;
+    uint64_t slack = base + bonus;
     if (slack > DX12_REFLEX_SLACK_MAX_NS) slack = DX12_REFLEX_SLACK_MAX_NS;
     return slack;
 }
@@ -590,7 +599,7 @@ typedef struct {
     uint64_t last_gpu_end_ns;
     uint64_t last_gpu_feedback_ns;
     uint64_t last_present_submit_ns;
-    uint64_t gpu_frame_ns;
+    uint64_t gpu_cadence_ns;
     uint64_t cpu_prep_ns;
     uint64_t bubble_bonus_ns;
 } Dx12JitInputs;
@@ -617,33 +626,43 @@ static uint64_t dx12_reflex_compute_jit_wake_ns(const Dx12JitInputs *in, int *us
         in->presents_in_flight > 0 &&
         feedback_fresh &&
         submit_fresh &&
-        in->gpu_frame_ns >= 200000ULL &&
-        in->gpu_frame_ns <= 250000000ULL) {
-        int32_t depth = (in->jit_depth >= 0 && in->jit_depth <= 3) ? in->jit_depth : 1;
+        in->gpu_cadence_ns >= 200000ULL &&
+        in->gpu_cadence_ns <= 250000000ULL) {
+        int32_t depth = (in->jit_depth >= 0 && in->jit_depth <= 3) ? in->jit_depth : 0;
         int32_t inflight = in->presents_in_flight;
         if (inflight > DX12_REFLEX_MAX_IN_FLIGHT) inflight = DX12_REFLEX_MAX_IN_FLIGHT;
 
         uint64_t base = in->last_gpu_end_ns;
-        if (base == 0ULL || (in->now_ns > base && (in->now_ns - base) > in->gpu_frame_ns * 2ULL)) {
-            base = in->now_ns;
+        if (base == 0ULL || (in->now_ns > base && (in->now_ns - base) > in->gpu_cadence_ns * 2ULL)) {
+            /* After a pause/hitch when exactly 1 frame is in flight, anchor to its
+             * submit time rather than now_ns so already-elapsed GPU time is honored. */
+            if (inflight == 1 &&
+                in->last_present_submit_ns != 0ULL &&
+                in->last_present_submit_ns <= in->now_ns) {
+                base = in->last_present_submit_ns;
+            } else {
+                base = in->now_ns;
+            }
         }
         uint64_t gpu_free_ns = 0ULL;
         if (depth == 0) {
-            /* Optional aggressive 0-queued-frame mode (SIL_REFLEX_JIT_DEPTH=0). */
-            gpu_free_ns = base + in->gpu_frame_ns * (uint64_t)inflight;
+            /* Default true Reflex JIT (0 queued frames ahead of active GPU frame):
+             * on D3DMetal where steady-state in_flight == 1, predicts completion of
+             * the active GPU frame(s) using true GPU completion cadence so CPU wakes
+             * just in time for zero GPU starvation and minimal Sim-to-GPU latency. */
+            gpu_free_ns = base + in->gpu_cadence_ns * (uint64_t)inflight;
         } else {
-            /* Default verified model: holds <= 1 queued frame for 0% FPS loss,
-             * anchored to last_gpu_end_ns so elapsed GPU execution time is preserved
-             * and frametimes stay flat without sawtooth over-sleep hitches. */
+            /* Optional conservative mode (SIL_REFLEX_JIT_DEPTH=1..3): holds <= depth
+             * queued frames, anchored to last_gpu_end_ns to avoid sawtooth hitches. */
             uint64_t queued_ahead = (inflight > depth) ? (uint64_t)(inflight - depth) : 0ULL;
             if (queued_ahead > 0ULL) {
-                gpu_free_ns = base + in->gpu_frame_ns * queued_ahead;
+                gpu_free_ns = base + in->gpu_cadence_ns * queued_ahead;
             }
         }
 
         uint64_t eff_cpu_ns = in->cpu_prep_ns;
         if (eff_cpu_ns == 0ULL) {
-            eff_cpu_ns = in->gpu_frame_ns / 2ULL;
+            eff_cpu_ns = in->gpu_cadence_ns / 2ULL;
             if (eff_cpu_ns < 500000ULL) eff_cpu_ns = 500000ULL;
             if (eff_cpu_ns > 4000000ULL) eff_cpu_ns = 4000000ULL;
         }
@@ -1063,7 +1082,8 @@ static void dx12_dbg_maybe_flush_stats_locked(uint64_t now)
         double jit_avg_ms = (g_dbg_jit_sleep_cnt > 0U)
                                 ? ((double)g_dbg_jit_sleep_sum_us / (1000.0 * (double)g_dbg_jit_sleep_cnt))
                                 : 0.0;
-        double gpu_ms = (double)atomic_load_explicit(&g_ewma_gpu_frame_ns, memory_order_relaxed) / 1e6;
+        double gpu_cad_ms = (double)atomic_load_explicit(&g_ewma_gpu_cadence_ns, memory_order_relaxed) / 1e6;
+        double gpu_ms = (double)atomic_load_explicit(&g_ewma_gpu_active_ns, memory_order_relaxed) / 1e6;
         uint64_t cpu_ns = atomic_load_explicit(&g_ewma_cpu_prep_ns, memory_order_relaxed);
         double cpu_ms = (double)cpu_ns / 1e6;
         uint64_t bonus_ns = atomic_load_explicit(&g_bubble_bonus_ns, memory_order_relaxed);
@@ -1075,9 +1095,9 @@ static void dx12_dbg_maybe_flush_stats_locked(uint64_t now)
 
         fprintf(stderr,
                 "[dx12-reflex] stats 1s: sim_to_gpu_p50_ms=%.2f sim_to_gpu_p95_ms=%.2f "
-                "gpu_ms=%.2f cpu_prep_ms=%.2f jit_sleep_ms=%.2f in_flight=%d "
+                "gpu_cad_ms=%.2f gpu_ms=%.2f cpu_prep_ms=%.2f jit_sleep_ms=%.2f in_flight=%d "
                 "bubbles=%llu boost=%d slack_ms=%.2f minIntervalUs=%u\n",
-                p50_ms, p95_ms, gpu_ms, cpu_ms, jit_avg_ms, (int)inflight,
+                p50_ms, p95_ms, gpu_cad_ms, gpu_ms, cpu_ms, jit_avg_ms, (int)inflight,
                 (unsigned long long)bubbles, boost, slack_ms, (unsigned)cur_us);
         fflush(stderr);
     }
@@ -1194,8 +1214,22 @@ static void dx12_dbg_record_jit_sleep(uint64_t now, uint64_t slept_ns)
 }
 
 /* --- Telemetry callbacks invoked from dx12-reflex-metal4-arm64.m (or unit tests) --- */
+static inline void dx12_decrement_inflight_sat(void)
+{
+    /* Saturating decrement: presents_in_flight can NEVER drift negative. */
+    int cur = atomic_load_explicit(&g_presents_in_flight, memory_order_acquire);
+    while (cur > 0) {
+        if (atomic_compare_exchange_weak_explicit(&g_presents_in_flight, &cur, cur - 1,
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
+}
+
 void dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t submit_ns)
 {
+    os_unfair_lock_lock(&g_telemetry_lock);
+
     uint64_t prev_sub = atomic_exchange_explicit(&g_last_present_submit_ns, submit_ns,
                                                  memory_order_acq_rel);
     /* If no present was submitted for > 500 ms (loading/pause/Cmd+Tab), reset any
@@ -1214,7 +1248,6 @@ void dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t submit_n
         }
     }
 
-    os_unfair_lock_lock(&g_telemetry_lock);
     PendingFrameRecord rec;
     if (g_cpu_q_head != g_cpu_q_tail) {
         rec = g_cpu_frame_q[g_cpu_q_head & (DX12_CPU_FRAME_Q_SZ - 1U)];
@@ -1275,16 +1308,10 @@ void dx12_reflex_on_gpu_present_completed_ex(uint64_t submit_seq,
                                              uint64_t gpu_end_ns,
                                              int had_error)
 {
-    /* Saturating decrement: presents_in_flight can NEVER drift negative. */
-    int cur = atomic_load_explicit(&g_presents_in_flight, memory_order_acquire);
-    while (cur > 0) {
-        if (atomic_compare_exchange_weak_explicit(&g_presents_in_flight, &cur, cur - 1,
-                                                  memory_order_acq_rel, memory_order_acquire)) {
-            break;
-        }
-    }
-
     if (had_error || gpu_end_ns == 0ULL) {
+        os_unfair_lock_lock(&g_telemetry_lock);
+        dx12_decrement_inflight_sat();
+        os_unfair_lock_unlock(&g_telemetry_lock);
         return;
     }
 
@@ -1292,6 +1319,7 @@ void dx12_reflex_on_gpu_present_completed_ex(uint64_t submit_seq,
     uint64_t sim_to_gpu_us = 0ULL;
 
     os_unfair_lock_lock(&g_telemetry_lock);
+    dx12_decrement_inflight_sat();
 
     PendingFrameRecord rec = g_inflight_frames[submit_seq & (DX12_INFLIGHT_RING_SZ - 1U)];
     int have_rec = (rec.submit_seq == submit_seq && submit_seq != 0ULL);
@@ -1348,36 +1376,104 @@ void dx12_reflex_on_gpu_present_completed_ex(uint64_t submit_seq,
         return;
     }
 
-    /* Update rolling EWMA gpu_frame_ns (alpha = 1/8, fast-seed first valid sample). */
+    /* 1. Update rolling active GPU span EWMA (alpha = 1/8, diagnostics / GetLatency;
+     *    on Metal 4 split-queue pipelining this spans overlapping frames, e.g. ~49 ms). */
     if (gpu_dur_ns >= 100000ULL && gpu_dur_ns <= 250000000ULL) {
-        uint64_t prev_ewma = atomic_load_explicit(&g_ewma_gpu_frame_ns, memory_order_relaxed);
-        uint64_t next_ewma = (prev_ewma == 0ULL) ? gpu_dur_ns : ((prev_ewma * 7ULL + gpu_dur_ns) / 8ULL);
-        atomic_store_explicit(&g_ewma_gpu_frame_ns, next_ewma, memory_order_release);
+        uint64_t prev_act = atomic_load_explicit(&g_ewma_gpu_active_ns, memory_order_relaxed);
+        uint64_t next_act = (prev_act == 0ULL) ? gpu_dur_ns : ((prev_act * 7ULL + gpu_dur_ns) / 8ULL);
+        atomic_store_explicit(&g_ewma_gpu_active_ns, next_act, memory_order_release);
     }
 
-    /* Adaptive GPU bubble detection:
-     * Only nudge slack upward when JIT sleep actually slept on this frame and left
-     * a GPU idle bubble (> 300 us, < 50 ms). Gently decay back down whenever GPU
-     * remains saturated so we hold 0% FPS loss at minimal queue depth. */
+    /* 2. Adaptive GPU bubble detection (single-queue idle gap + split-queue late/widening):
+     *    - Direct idle gap: gpu_start_ns > prev_end + 300 us (GPU sat idle waiting for CPU).
+     *    - Split-queue starvation: even when an early render CB overlapped prev_end, if JIT
+     *      slept and CPU submission arrived late (> prev_end + 300 us) with cadence growth,
+     *      OR arrived near prev_end (within 3 ms) and cadence widened by > 1.5 ms, gently
+     *      bump bubble_bonus_ns. Gently decay back down whenever GPU stays saturated. */
     uint64_t prev_end = g_prev_completed_gpu_end_ns;
+    uint64_t prev_cad = atomic_load_explicit(&g_ewma_gpu_cadence_ns, memory_order_relaxed);
+    uint64_t inter_end_ns = (prev_end != 0ULL && gpu_end_ns > prev_end)
+                                ? (gpu_end_ns - prev_end)
+                                : 0ULL;
+    int direct_idle_gap = (prev_end != 0ULL &&
+                           gpu_start_ns > prev_end + DX12_REFLEX_BUBBLE_THRESH_NS &&
+                           gpu_start_ns < gpu_end_ns);
+    uint64_t cpu_submit_ns = (have_rec && rec.gpu_submit_ns > 0ULL) ? rec.gpu_submit_ns : 0ULL;
+    int late_submit = (prev_end != 0ULL && cpu_submit_ns != 0ULL &&
+                       cpu_submit_ns > prev_end + DX12_REFLEX_BUBBLE_THRESH_NS);
+    int near_submit = (prev_end != 0ULL && cpu_submit_ns != 0ULL &&
+                       cpu_submit_ns + DX12_REFLEX_NEAR_SUBMIT_MARGIN_NS >= prev_end);
+
+    int jit_bubble = 0;
     if (prev_end != 0ULL) {
         uint64_t bonus = atomic_load_explicit(&g_bubble_bonus_ns, memory_order_relaxed);
-        if (gpu_start_ns > prev_end + DX12_REFLEX_BUBBLE_THRESH_NS) {
+        if (direct_idle_gap) {
             uint64_t gap = gpu_start_ns - prev_end;
             if (have_rec && rec.jit_slept && gap < DX12_REFLEX_BUBBLE_MAX_GAP_NS) {
-                atomic_fetch_add_explicit(&g_bubble_count, 1ULL, memory_order_relaxed);
-                bonus += DX12_REFLEX_BUBBLE_STEP_UP_NS;
-                if (bonus > DX12_REFLEX_BUBBLE_BONUS_MAX_NS) {
-                    bonus = DX12_REFLEX_BUBBLE_BONUS_MAX_NS;
-                }
-                atomic_store_explicit(&g_bubble_bonus_ns, bonus, memory_order_release);
+                jit_bubble = 1;
             }
-        } else if (bonus > 0ULL) {
+        } else if (have_rec && rec.jit_slept && prev_cad > 0ULL && inter_end_ns > 0ULL &&
+                   inter_end_ns < prev_cad + DX12_REFLEX_BUBBLE_MAX_GAP_NS) {
+            if (late_submit && inter_end_ns > prev_cad + DX12_REFLEX_BUBBLE_THRESH_NS) {
+                jit_bubble = 1;
+            } else if (near_submit && inter_end_ns > prev_cad + DX12_REFLEX_CADENCE_WIDEN_NS) {
+                jit_bubble = 1;
+            }
+        }
+
+        if (jit_bubble) {
+            atomic_fetch_add_explicit(&g_bubble_count, 1ULL, memory_order_relaxed);
+            bonus += DX12_REFLEX_BUBBLE_STEP_UP_NS;
+            if (bonus > DX12_REFLEX_BUBBLE_BONUS_MAX_NS) {
+                bonus = DX12_REFLEX_BUBBLE_BONUS_MAX_NS;
+            }
+            atomic_store_explicit(&g_bubble_bonus_ns, bonus, memory_order_release);
+        } else if (!direct_idle_gap && bonus > 0ULL) {
             bonus = (bonus > DX12_REFLEX_BUBBLE_STEP_DN_NS)
                         ? (bonus - DX12_REFLEX_BUBBLE_STEP_DN_NS)
                         : 0ULL;
             atomic_store_explicit(&g_bubble_bonus_ns, bonus, memory_order_release);
         }
+    }
+
+    /* 3. Update true GPU completion cadence EWMA (g_ewma_gpu_cadence_ns):
+     *    - Genuine GPU idle gap: clamp to min(inter_end, gpu_dur) so CPU-bound /
+     *      FPS-capped / pause gaps never inflate predicted GPU cadence.
+     *    - Split-queue late-submit JIT bubble: hold prev_cad (zero positive feedback).
+     *    - Saturated GPU (including overlapping Metal 4 split-queue frames): use
+     *      true inter_end (~28 ms on BO7, instead of ~49 ms overlapping active span).
+     *    - Asymmetric EWMA: faster downward (1/4) tracks sudden scene light-ups
+     *      without bubbles; slower hitch-clamped upward (1/8, <= 1.5x when >= 5 ms)
+     *      prevents single-frame stutters from over-sleeping the next frame. */
+    uint64_t cad_sample_ns = 0ULL;
+    if (prev_end == 0ULL) {
+        cad_sample_ns = gpu_dur_ns;
+    } else if (inter_end_ns > 0ULL) {
+        if (direct_idle_gap) {
+            cad_sample_ns = (gpu_dur_ns < inter_end_ns) ? gpu_dur_ns : inter_end_ns;
+        } else if (jit_bubble && late_submit && prev_cad > 0ULL) {
+            cad_sample_ns = prev_cad;
+        } else {
+            cad_sample_ns = inter_end_ns;
+        }
+    }
+    if (cad_sample_ns >= 100000ULL && cad_sample_ns <= 250000000ULL) {
+        uint64_t next_cad;
+        if (prev_cad == 0ULL) {
+            next_cad = cad_sample_ns;
+        } else {
+            uint64_t eff_sample = cad_sample_ns;
+            if (prev_cad >= DX12_REFLEX_CADENCE_CLAMP_FLOOR_NS) {
+                uint64_t max_up = prev_cad + (prev_cad >> 1);
+                if (eff_sample > max_up) eff_sample = max_up;
+            }
+            if (eff_sample < prev_cad) {
+                next_cad = (prev_cad * 3ULL + eff_sample) / 4ULL;
+            } else {
+                next_cad = (prev_cad * 7ULL + eff_sample) / 8ULL;
+            }
+        }
+        atomic_store_explicit(&g_ewma_gpu_cadence_ns, next_cad, memory_order_release);
     }
 
     if (gpu_end_ns > g_prev_completed_gpu_end_ns) {
@@ -1537,13 +1633,15 @@ static int dx12_reflex_pace_now(uint32_t min_us, int allow_jit)
         jin.jit_depth              = g_jit_depth;
         jin.app_active             = atomic_load_explicit(&g_app_active, memory_order_acquire);
         jin.fg_active              = fg_active;
+        os_unfair_lock_lock(&g_telemetry_lock);
         jin.presents_in_flight     = atomic_load_explicit(&g_presents_in_flight, memory_order_acquire);
         jin.last_gpu_end_ns        = atomic_load_explicit(&g_last_gpu_end_ns, memory_order_acquire);
         jin.last_gpu_feedback_ns   = atomic_load_explicit(&g_last_gpu_feedback_ns, memory_order_acquire);
         jin.last_present_submit_ns = atomic_load_explicit(&g_last_present_submit_ns, memory_order_acquire);
-        jin.gpu_frame_ns           = atomic_load_explicit(&g_ewma_gpu_frame_ns, memory_order_acquire);
-        jin.cpu_prep_ns            = atomic_load_explicit(&g_ewma_cpu_prep_ns, memory_order_acquire);
+        jin.gpu_cadence_ns         = atomic_load_explicit(&g_ewma_gpu_cadence_ns, memory_order_acquire);
         jin.bubble_bonus_ns        = atomic_load_explicit(&g_bubble_bonus_ns, memory_order_acquire);
+        os_unfair_lock_unlock(&g_telemetry_lock);
+        jin.cpu_prep_ns            = atomic_load_explicit(&g_ewma_cpu_prep_ns, memory_order_acquire);
         target_ns = dx12_reflex_compute_jit_wake_ns(&jin, &used_jit);
     }
 
@@ -2145,9 +2243,9 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
             fg_hooked);
     if (get_lat_hooked || g_debug_enabled) {
         fprintf(stderr,
-                "[dx12-reflex] Metal Reflex active (getLatency=%d jit=%d boost=%d splashClamp=%d thermalCap=%d)\n",
+                "[dx12-reflex] Metal Reflex active (getLatency=%d jit=%d boost=%d splashClamp=%d thermalCap=%d depth=%d)\n",
                 get_lat_hooked, g_jit_enabled, g_boost_enabled,
-                g_splash_clamp_enabled, g_thermal_cap_enabled);
+                g_splash_clamp_enabled, g_thermal_cap_enabled, g_jit_depth);
     }
     fflush(stderr);
 }
