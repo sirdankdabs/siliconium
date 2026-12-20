@@ -52,8 +52,51 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(SIL_BO6_EMBEDDED_REFLEX)
+#if !defined(__aarch64__)
+#error "SIL_BO6_EMBEDDED_REFLEX is only supported on arm64"
+#endif
+#define SIL_RFX_TAG                 "[bo6-ca]"
+#define SIL_RFX_SET_SLEEP_C         bo6_nvapi_set_sleep_mode_c
+#define SIL_RFX_GET_STATUS_C        bo6_nvapi_get_sleep_status_c
+#define SIL_RFX_SLEEP_C             bo6_nvapi_sleep_c
+#define SIL_RFX_GET_LATENCY_C       bo6_nvapi_get_latency_c
+#define SIL_RFX_PRESENT_HEAD_C      bo6_reflex_present_head_c
+#define SIL_RFX_PRESENT_TAIL_C      bo6_reflex_present_tail_c
+#define SIL_RFX_NOTE_FG_C           bo6_reflex_note_fg_c
+#define SIL_RFX_SET_SLEEP_TRAMP     bo6_nvapi_set_sleep_mode_tramp
+#define SIL_RFX_GET_STATUS_TRAMP    bo6_nvapi_get_sleep_status_tramp
+#define SIL_RFX_SLEEP_TRAMP         bo6_nvapi_sleep_tramp
+#define SIL_RFX_GET_LATENCY_TRAMP   bo6_nvapi_get_latency_tramp
+#define SIL_RFX_PRESENT1_TRAMP      bo6_present1_tramp
+#define SIL_RFX_FG_MPL_TRAMP        bo6_fg_mpl_tramp
+#define SIL_RFX_FG_MTL_TRAMP        bo6_fg_mtl_tramp
+#define SIL_RFX_ORIG_PRES1_RESUME   g_bo6_orig_present1_resume
+#define SIL_RFX_ORIG_FG_MPL_RESUME  g_bo6_orig_fg_mpl_resume
+#define SIL_RFX_ORIG_FG_MTL_RESUME  g_bo6_orig_fg_mtl_resume
+#else
+#define SIL_RFX_TAG                 "[dx12-reflex]"
+#define SIL_RFX_SET_SLEEP_C         dx12_nvapi_set_sleep_mode_c
+#define SIL_RFX_GET_STATUS_C        dx12_nvapi_get_sleep_status_c
+#define SIL_RFX_SLEEP_C             dx12_nvapi_sleep_c
+#define SIL_RFX_GET_LATENCY_C       dx12_nvapi_get_latency_c
+#define SIL_RFX_PRESENT_HEAD_C      dx12_reflex_present_head_c
+#define SIL_RFX_PRESENT_TAIL_C      dx12_reflex_present_tail_c
+#define SIL_RFX_NOTE_FG_C           dx12_reflex_note_fg_c
+#define SIL_RFX_SET_SLEEP_TRAMP     dx12_nvapi_set_sleep_mode_tramp
+#define SIL_RFX_GET_STATUS_TRAMP    dx12_nvapi_get_sleep_status_tramp
+#define SIL_RFX_SLEEP_TRAMP         dx12_nvapi_sleep_tramp
+#define SIL_RFX_GET_LATENCY_TRAMP   dx12_nvapi_get_latency_tramp
+#define SIL_RFX_PRESENT1_TRAMP      dx12_present1_tramp
+#define SIL_RFX_FG_MPL_TRAMP        dx12_fg_mpl_tramp
+#define SIL_RFX_FG_MTL_TRAMP        dx12_fg_mtl_tramp
+#define SIL_RFX_ORIG_PRES1_RESUME   g_dx12_orig_present1_resume
+#define SIL_RFX_ORIG_FG_MPL_RESUME  g_dx12_orig_fg_mpl_resume
+#define SIL_RFX_ORIG_FG_MTL_RESUME  g_dx12_orig_fg_mtl_resume
+
 /* Exported sentinel so sibling shims can detect active standalone Reflex hook. */
 int sil_dx12_reflex_sleep_active = 0;
+#endif
 
 typedef struct {
     uint32_t version;               /* +0x00: 0x1002c (MAKE_NVAPI_VERSION(44, 1)) */
@@ -167,13 +210,13 @@ _Static_assert(sizeof(((NvLatencyResultParamsV1 *)0)->frameReport) == 0x3c00, "f
 
 #if !defined(SIL_REFLEX_UNIT_TEST)
 #if defined(__aarch64__)
-extern void dx12_nvapi_set_sleep_mode_tramp(void);
-extern void dx12_nvapi_get_sleep_status_tramp(void);
-extern void dx12_nvapi_sleep_tramp(void);
-extern void dx12_nvapi_get_latency_tramp(void);
-extern void dx12_present1_tramp(void);
-extern void dx12_fg_mpl_tramp(void);
-extern void dx12_fg_mtl_tramp(void);
+extern void SIL_RFX_SET_SLEEP_TRAMP(void);
+extern void SIL_RFX_GET_STATUS_TRAMP(void);
+extern void SIL_RFX_SLEEP_TRAMP(void);
+extern void SIL_RFX_GET_LATENCY_TRAMP(void);
+extern void SIL_RFX_PRESENT1_TRAMP(void);
+extern void SIL_RFX_FG_MPL_TRAMP(void);
+extern void SIL_RFX_FG_MTL_TRAMP(void);
 
 __attribute__((visibility("hidden"))) extern void dx12_reflex_metal_init(int debug_enabled);
 __attribute__((visibility("hidden"))) extern void dx12_reflex_metal_ensure_armed(void);
@@ -190,10 +233,11 @@ __attribute__((visibility("hidden"))) uint32_t g_dx12_x64_get_latency_ok = 0;
 #endif
 #endif
 
-__attribute__((visibility("hidden"))) uint64_t g_dx12_orig_present1_resume = 0;
-__attribute__((visibility("hidden"))) uint64_t g_dx12_orig_fg_mpl_resume = 0;
-__attribute__((visibility("hidden"))) uint64_t g_dx12_orig_fg_mtl_resume = 0;
+__attribute__((visibility("hidden"))) uint64_t SIL_RFX_ORIG_PRES1_RESUME = 0;
+__attribute__((visibility("hidden"))) uint64_t SIL_RFX_ORIG_FG_MPL_RESUME = 0;
+__attribute__((visibility("hidden"))) uint64_t SIL_RFX_ORIG_FG_MTL_RESUME = 0;
 
+#if !defined(SIL_BO6_EMBEDDED_REFLEX)
 typedef unsigned int (*wine_unix_call_fn)(void *args);
 
 typedef struct {
@@ -205,6 +249,7 @@ typedef struct {
     uint32_t num;
     uint32_t default_idx;
 } WineCaEndpointIdsParams;
+#endif
 
 typedef struct {
     uint64_t frame_id;
@@ -235,11 +280,13 @@ static int g_thermal_cap_enabled = 0; /* default OFF */
 
 /* Hook / CoreAudio state. */
 static atomic_int            g_patched = 0;
+#if !defined(SIL_BO6_EMBEDDED_REFLEX)
 static int                   g_mic_suppress = 0;
 static int                   g_mic_is_bo7 = 0;
 static int                   g_mic_forced_off = 0;
 static atomic_int            g_ca_mic_patched = 0;
 static wine_unix_call_fn     g_orig_ca_get_endpoint_ids = NULL;
+#endif
 
 /* Reflex sleep / FPS cap / Boost / Focus / Display / Thermal state. */
 static os_unfair_lock        g_cap_lock = OS_UNFAIR_LOCK_INIT;
@@ -335,13 +382,13 @@ static uint32_t              g_dbg_sim_to_gpu_cnt = 0;
 static uint64_t              g_dbg_jit_sleep_sum_us = 0;
 static uint32_t              g_dbg_jit_sleep_cnt = 0;
 
-int32_t dx12_nvapi_set_sleep_mode_c(void *dev, const void *params_ptr);
-int32_t dx12_nvapi_get_sleep_status_c(void *dev, void *params_ptr);
-int32_t dx12_nvapi_sleep_c(void *dev);
-int32_t dx12_nvapi_get_latency_c(void *dev, void *params_ptr);
-void    dx12_reflex_present_head_c(void);
-void    dx12_reflex_present_tail_c(void);
-void    dx12_reflex_note_fg_c(void);
+int32_t SIL_RFX_SET_SLEEP_C(void *dev, const void *params_ptr);
+int32_t SIL_RFX_GET_STATUS_C(void *dev, void *params_ptr);
+int32_t SIL_RFX_SLEEP_C(void *dev);
+int32_t SIL_RFX_GET_LATENCY_C(void *dev, void *params_ptr);
+void    SIL_RFX_PRESENT_HEAD_C(void);
+void    SIL_RFX_PRESENT_TAIL_C(void);
+void    SIL_RFX_NOTE_FG_C(void);
 
 __attribute__((visibility("hidden")))
 void dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t submit_ns);
@@ -367,16 +414,7 @@ void dx12_reflex_on_thermal_state_changed(int thermal_state);
 __attribute__((visibility("hidden")))
 void dx12_reflex_on_display_hz_updated(uint32_t hz);
 
-/* --- Strict executable leaf scoping & per-title opt-outs --- */
-static const char *path_leaf(const char *s)
-{
-    const char *leaf = s;
-    for (const char *p = s; *p; p++) {
-        if (*p == '/' || *p == '\\') leaf = p + 1;
-    }
-    return leaf;
-}
-
+/* --- Env helpers & strict executable leaf scoping --- */
 static int env_is_zero(const char *name)
 {
     const char *v = getenv(name);
@@ -387,6 +425,16 @@ static int env_is_truthy(const char *name)
 {
     const char *v = getenv(name);
     return (v && v[0] && !(v[0] == '0' && v[1] == '\0'));
+}
+
+#if !defined(SIL_BO6_EMBEDDED_REFLEX)
+static const char *path_leaf(const char *s)
+{
+    const char *leaf = s;
+    for (const char *p = s; *p; p++) {
+        if (*p == '/' || *p == '\\') leaf = p + 1;
+    }
+    return leaf;
 }
 
 static int match_csv_leaf(const char *csv, const char *leaf)
@@ -529,6 +577,7 @@ static int should_suppress_mic(const char *leaf)
     }
     return 0;
 }
+#endif /* !SIL_BO6_EMBEDDED_REFLEX */
 
 /* --- Pure unit-testable math: Splash Clamp, Thermal Divisor Cap, JIT Wake --- */
 static uint32_t dx12_reflex_apply_splash_clamp_us(uint32_t raw_us,
@@ -789,7 +838,7 @@ static void dx12_reflex_sync_task_boost(void)
         if (kr == KERN_SUCCESS) {
             atomic_store_explicit(&g_reflex_boost_applied, want, memory_order_release);
             if (g_debug_enabled) {
-                fprintf(stderr, "[dx12-reflex] Mach Tier-0 QoS boost %s\n",
+                fprintf(stderr, SIL_RFX_TAG " Mach Tier-0 QoS boost %s\n",
                         want ? "ENABLED" : "RESTORED");
                 fflush(stderr);
             }
@@ -1094,7 +1143,7 @@ static void dx12_dbg_maybe_flush_stats_locked(uint64_t now)
         uint32_t cur_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_relaxed);
 
         fprintf(stderr,
-                "[dx12-reflex] stats 1s: sim_to_gpu_p50_ms=%.2f sim_to_gpu_p95_ms=%.2f "
+                SIL_RFX_TAG " stats 1s: sim_to_gpu_p50_ms=%.2f sim_to_gpu_p95_ms=%.2f "
                 "gpu_cad_ms=%.2f gpu_ms=%.2f cpu_prep_ms=%.2f jit_sleep_ms=%.2f in_flight=%d "
                 "bubbles=%llu boost=%d slack_ms=%.2f minIntervalUs=%u\n",
                 p50_ms, p95_ms, gpu_cad_ms, gpu_ms, cpu_ms, jit_avg_ms, (int)inflight,
@@ -1131,7 +1180,7 @@ static void dx12_dbg_maybe_flush_locked(uint64_t now)
                            ? ((double)g_dbg_eval_max_us / 1000.0) : 0.0;
         uint32_t cur_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_relaxed);
         fprintf(stderr,
-                "[dx12-reflex] cadence 2s: presents=%u (short<4ms=%u min=%.1fms avg=%.1fms max=%.1fms) "
+                SIL_RFX_TAG " cadence 2s: presents=%u (short<4ms=%u min=%.1fms avg=%.1fms max=%.1fms) "
                 "evals=%u (avg=%.1fms max=%.1fms) minIntervalUs=%u\n",
                 (unsigned)g_dbg_present_cnt, (unsigned)g_dbg_present_short_cnt,
                 p_min, p_avg, p_max,
@@ -1160,7 +1209,7 @@ static void dx12_dbg_record_eval(uint64_t now)
         if (dt_us > g_dbg_eval_max_us) g_dbg_eval_max_us = dt_us;
         if (g_dbg_trace_evals > 0U) {
             g_dbg_trace_evals--;
-            fprintf(stderr, "[dx12-reflex] post-drain Evaluate dt=%.1fms\n", (double)dt_us / 1000.0);
+            fprintf(stderr, SIL_RFX_TAG " post-drain Evaluate dt=%.1fms\n", (double)dt_us / 1000.0);
             fflush(stderr);
         }
     }
@@ -1181,7 +1230,7 @@ static void dx12_dbg_record_present(uint64_t now)
         if (dt_us > g_dbg_present_max_us) g_dbg_present_max_us = dt_us;
         if (g_dbg_trace_presents > 0U) {
             g_dbg_trace_presents--;
-            fprintf(stderr, "[dx12-reflex] post-drain Present1 dt=%.1fms\n", (double)dt_us / 1000.0);
+            fprintf(stderr, SIL_RFX_TAG " post-drain Present1 dt=%.1fms\n", (double)dt_us / 1000.0);
             fflush(stderr);
         }
     }
@@ -1582,7 +1631,7 @@ void dx12_reflex_on_thermal_state_changed(int thermal_state)
     if (prev != thermal_state && g_thermal_cap_enabled) {
         recompute_effective_min_interval();
         if (g_debug_enabled) {
-            fprintf(stderr, "[dx12-reflex] thermal state %d->%d effective minIntervalUs=%u\n",
+            fprintf(stderr, SIL_RFX_TAG " thermal state %d->%d effective minIntervalUs=%u\n",
                     prev, thermal_state,
                     (unsigned)atomic_load_explicit(&g_reflex_min_interval_us, memory_order_acquire));
             fflush(stderr);
@@ -1693,7 +1742,7 @@ static int dx12_reflex_pace_now(uint32_t min_us, int allow_jit)
 }
 
 /* --- Hooked NvAPI & DXGI / MetalFX C entry points --- */
-int32_t dx12_nvapi_set_sleep_mode_c(void *dev, const void *params_ptr)
+int32_t SIL_RFX_SET_SLEEP_C(void *dev, const void *params_ptr)
 {
     (void)dev;
     if (!params_ptr) return -1;
@@ -1749,16 +1798,23 @@ int32_t dx12_nvapi_set_sleep_mode_c(void *dev, const void *params_ptr)
     }
 
     if (g_debug_enabled && (eff_us != prev_us || ll != prev_ll || boost != prev_boost)) {
+#if defined(SIL_BO6_EMBEDDED_REFLEX)
+        fprintf(stderr,
+                SIL_RFX_TAG " Reflex SetSleepMode lowLatency=%u boost=%u minIntervalUs=%u->%u rawUs=%u hz=%u\n",
+                (unsigned)p.bLowLatencyMode, (unsigned)p.bLowLatencyBoost,
+                (unsigned)prev_us, (unsigned)eff_us, (unsigned)raw_us, (unsigned)hz);
+#else
         fprintf(stderr,
                 "[dx12-reflex] Reflex SetSleepMode lowLatency=%u boost=%u rawUs=%u minIntervalUs=%u->%u hz=%u\n",
                 (unsigned)p.bLowLatencyMode, (unsigned)p.bLowLatencyBoost,
                 (unsigned)raw_us, (unsigned)prev_us, (unsigned)eff_us, (unsigned)hz);
+#endif
         fflush(stderr);
     }
     return 0;
 }
 
-int32_t dx12_nvapi_get_sleep_status_c(void *dev, void *params_ptr)
+int32_t SIL_RFX_GET_STATUS_C(void *dev, void *params_ptr)
 {
     (void)dev;
     if (!params_ptr) return -1;
@@ -1778,11 +1834,11 @@ int32_t dx12_nvapi_get_sleep_status_c(void *dev, void *params_ptr)
     if (g_debug_enabled) {
         int prev = atomic_exchange_explicit(&g_reflex_get_status_last, (int)ll, memory_order_relaxed);
         if (prev < 0) {
-            fprintf(stderr, "[dx12-reflex] Reflex GetSleepStatus first hit (lowLatency=%u)\n",
+            fprintf(stderr, SIL_RFX_TAG " Reflex GetSleepStatus first hit (lowLatency=%u)\n",
                     (unsigned)ll);
             fflush(stderr);
         } else if (prev != (int)ll) {
-            fprintf(stderr, "[dx12-reflex] Reflex GetSleepStatus lowLatency=%u\n",
+            fprintf(stderr, SIL_RFX_TAG " Reflex GetSleepStatus lowLatency=%u\n",
                     (unsigned)ll);
             fflush(stderr);
         }
@@ -1790,7 +1846,7 @@ int32_t dx12_nvapi_get_sleep_status_c(void *dev, void *params_ptr)
     return 0;
 }
 
-int32_t dx12_nvapi_sleep_c(void *dev)
+int32_t SIL_RFX_SLEEP_C(void *dev)
 {
     (void)dev;
 #if defined(__aarch64__) && !defined(SIL_REFLEX_UNIT_TEST)
@@ -1807,12 +1863,17 @@ int32_t dx12_nvapi_sleep_c(void *dev)
             if (min_us > 0U) {
                 atomic_store_explicit(&g_reflex_sleep_paced_logged, 1U, memory_order_relaxed);
             }
+#if defined(SIL_BO6_EMBEDDED_REFLEX)
+            fprintf(stderr, SIL_RFX_TAG " Reflex Sleep first hit (minIntervalUs=%u) jit=%d\n",
+                    (unsigned)min_us, g_jit_enabled);
+#else
             fprintf(stderr, "[dx12-reflex] Reflex Sleep first hit (minIntervalUs=%u jit=%d)\n",
                     (unsigned)min_us, g_jit_enabled);
+#endif
             fflush(stderr);
         } else if (min_us > 0U &&
                    atomic_exchange_explicit(&g_reflex_sleep_paced_logged, 1U, memory_order_relaxed) == 0U) {
-            fprintf(stderr, "[dx12-reflex] Reflex Sleep active pacing (minIntervalUs=%u)\n",
+            fprintf(stderr, SIL_RFX_TAG " Reflex Sleep active pacing (minIntervalUs=%u)\n",
                     (unsigned)min_us);
             fflush(stderr);
         }
@@ -1827,7 +1888,7 @@ int32_t dx12_nvapi_sleep_c(void *dev)
     return 0;
 }
 
-int32_t dx12_nvapi_get_latency_c(void *dev, void *params_ptr)
+int32_t SIL_RFX_GET_LATENCY_C(void *dev, void *params_ptr)
 {
     (void)dev;
     if (!params_ptr) return -1;
@@ -1855,7 +1916,7 @@ int32_t dx12_nvapi_get_latency_c(void *dev, void *params_ptr)
     return 0;
 }
 
-void dx12_reflex_note_fg_c(void)
+void SIL_RFX_NOTE_FG_C(void)
 {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t prev_fg = atomic_exchange_explicit(&g_reflex_last_fg_ns, now, memory_order_acq_rel);
@@ -1903,7 +1964,7 @@ void dx12_reflex_note_fg_c(void)
                         if (g_debug_enabled) {
                             double gap_ms = (now >= prev_fg) ? ((double)(now - prev_fg) / 1e6) : 0.0;
                             fprintf(stderr,
-                                    "[dx12-reflex] FG focus-return pipeline drain (%s, gap_ms=%.1f, drain_ms=%u)\n",
+                                    SIL_RFX_TAG " FG focus-return pipeline drain (%s, gap_ms=%.1f, drain_ms=%u)\n",
                                     drain_reason, gap_ms,
                                     (unsigned)(DX12_FG_DRAIN_DURATION_NS / 1000000ULL));
                             fflush(stderr);
@@ -1938,14 +1999,14 @@ void dx12_reflex_note_fg_c(void)
 
     if (g_debug_enabled) {
         if (atomic_exchange_explicit(&g_reflex_fg_logged, 1U, memory_order_relaxed) == 0U) {
-            fprintf(stderr, "[dx12-reflex] Metal FG Evaluate detected (Present1 tail pacing yielding 500ms)\n");
+            fprintf(stderr, SIL_RFX_TAG " Metal FG Evaluate detected (Present1 tail pacing yielding 500ms)\n");
             fflush(stderr);
         }
         dx12_dbg_record_eval(now);
     }
 }
 
-void dx12_reflex_present_head_c(void)
+void SIL_RFX_PRESENT_HEAD_C(void)
 {
     /* Strictly non-blocking: records Present1 entry for cpu_prep_ns EWMA &
      * NVAPI presentStartTime BEFORE original DXGISwapChain::Present1 runs. */
@@ -1999,7 +2060,7 @@ void dx12_reflex_present_head_c(void)
     os_unfair_lock_unlock(&g_telemetry_lock);
 }
 
-void dx12_reflex_present_tail_c(void)
+void SIL_RFX_PRESENT_TAIL_C(void)
 {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
@@ -2038,7 +2099,7 @@ void dx12_reflex_present_tail_c(void)
 
     if (g_debug_enabled && min_us > 0U &&
         atomic_exchange_explicit(&g_reflex_present_paced_logged, 1U, memory_order_relaxed) == 0U) {
-        fprintf(stderr, "[dx12-reflex] Reflex Present1 tail pacing active (minIntervalUs=%u)\n",
+        fprintf(stderr, SIL_RFX_TAG " Reflex Present1 tail pacing active (minIntervalUs=%u)\n",
                 (unsigned)min_us);
         fflush(stderr);
     }
@@ -2108,9 +2169,9 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
     if (memcmp(got_slp, expected_slp, sizeof(expected_slp)) != 0) return;
 
     uint32_t patch_set[4], patch_get[4], patch_slp[4];
-    make_arm64_detour(patch_set, (uint64_t)(uintptr_t)&dx12_nvapi_set_sleep_mode_tramp);
-    make_arm64_detour(patch_get, (uint64_t)(uintptr_t)&dx12_nvapi_get_sleep_status_tramp);
-    make_arm64_detour(patch_slp, (uint64_t)(uintptr_t)&dx12_nvapi_sleep_tramp);
+    make_arm64_detour(patch_set, (uint64_t)(uintptr_t)&SIL_RFX_SET_SLEEP_TRAMP);
+    make_arm64_detour(patch_get, (uint64_t)(uintptr_t)&SIL_RFX_GET_STATUS_TRAMP);
+    make_arm64_detour(patch_slp, (uint64_t)(uintptr_t)&SIL_RFX_SLEEP_TRAMP);
 
     if (!patch_bytes(p_set, (const uint8_t *)patch_set, sizeof(patch_set), 1)) return;
     if (!patch_bytes(p_get, (const uint8_t *)patch_get, sizeof(patch_get), 1)) {
@@ -2152,7 +2213,7 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
             (got_gl[8] & 0xFC000000U) == 0x94000000U /* bl _bzero */ &&
             memcmp(&got_gl[9], expected_gl_tail, sizeof(expected_gl_tail)) == 0) {
             uint32_t patch_gl[4];
-            make_arm64_detour(patch_gl, (uint64_t)(uintptr_t)&dx12_nvapi_get_latency_tramp);
+            make_arm64_detour(patch_gl, (uint64_t)(uintptr_t)&SIL_RFX_GET_LATENCY_TRAMP);
             if (patch_bytes(p_get_lat, (const uint8_t *)patch_gl, sizeof(patch_gl), 1)) {
                 get_lat_hooked = 1;
             }
@@ -2172,14 +2233,14 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         uint32_t got[4];
         if (safe_read(p_fg_mpl, got, sizeof(got)) &&
             memcmp(got, expected_fg_mpl, sizeof(expected_fg_mpl)) == 0) {
-            g_dx12_orig_fg_mpl_resume = p_fg_mpl + 16ULL;
+            SIL_RFX_ORIG_FG_MPL_RESUME = p_fg_mpl + 16ULL;
             atomic_thread_fence(memory_order_release);
             uint32_t patch[4];
-            make_arm64_detour(patch, (uint64_t)(uintptr_t)&dx12_fg_mpl_tramp);
+            make_arm64_detour(patch, (uint64_t)(uintptr_t)&SIL_RFX_FG_MPL_TRAMP);
             if (patch_bytes(p_fg_mpl, (const uint8_t *)patch, sizeof(patch), 1)) {
                 fg_hooked++;
             } else {
-                g_dx12_orig_fg_mpl_resume = 0;
+                SIL_RFX_ORIG_FG_MPL_RESUME = 0;
             }
         }
     }
@@ -2196,14 +2257,14 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         uint32_t got[4];
         if (safe_read(p_fg_mtl, got, sizeof(got)) &&
             memcmp(got, expected_fg_mtl, sizeof(expected_fg_mtl)) == 0) {
-            g_dx12_orig_fg_mtl_resume = p_fg_mtl + 16ULL;
+            SIL_RFX_ORIG_FG_MTL_RESUME = p_fg_mtl + 16ULL;
             atomic_thread_fence(memory_order_release);
             uint32_t patch[4];
-            make_arm64_detour(patch, (uint64_t)(uintptr_t)&dx12_fg_mtl_tramp);
+            make_arm64_detour(patch, (uint64_t)(uintptr_t)&SIL_RFX_FG_MTL_TRAMP);
             if (patch_bytes(p_fg_mtl, (const uint8_t *)patch, sizeof(patch), 1)) {
                 fg_hooked++;
             } else {
-                g_dx12_orig_fg_mtl_resume = 0;
+                SIL_RFX_ORIG_FG_MTL_RESUME = 0;
             }
         }
     }
@@ -2221,18 +2282,32 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         uint32_t got[4];
         if (safe_read(p_pres1, got, sizeof(got)) &&
             memcmp(got, expected_pres1, sizeof(expected_pres1)) == 0) {
-            g_dx12_orig_present1_resume = p_pres1 + 16ULL;
+            SIL_RFX_ORIG_PRES1_RESUME = p_pres1 + 16ULL;
             atomic_thread_fence(memory_order_release);
             uint32_t patch[4];
-            make_arm64_detour(patch, (uint64_t)(uintptr_t)&dx12_present1_tramp);
+            make_arm64_detour(patch, (uint64_t)(uintptr_t)&SIL_RFX_PRESENT1_TRAMP);
             if (patch_bytes(p_pres1, (const uint8_t *)patch, sizeof(patch), 1)) {
                 present1_hooked = 1;
             } else {
-                g_dx12_orig_present1_resume = 0;
+                SIL_RFX_ORIG_PRES1_RESUME = 0;
             }
         }
     }
 
+#if defined(SIL_BO6_EMBEDDED_REFLEX)
+    atomic_store_explicit(&g_patched, 1, memory_order_release);
+    fprintf(stderr,
+            "[bo6-ca] hooked D3DMetal NvAPI Reflex sleep pacing (%s, BO6_REFLEX_SLEEP=1)\n",
+            present1_hooked
+                ? "SetSleepMode/GetSleepStatus/Sleep+Present1"
+                : "SetSleepMode/GetSleepStatus/Sleep");
+    if (get_lat_hooked || g_debug_enabled) {
+        fprintf(stderr,
+                "[bo6-ca] Metal Reflex active (getLatency=%d jit=%d boost=%d splashClamp=%d thermalCap=%d depth=%d fg=%d)\n",
+                get_lat_hooked, g_jit_enabled, g_boost_enabled,
+                g_splash_clamp_enabled, g_thermal_cap_enabled, g_jit_depth, fg_hooked);
+    }
+#else
     sil_dx12_reflex_sleep_active = 1;
     atomic_store_explicit(&g_patched, 1, memory_order_release);
     fprintf(stderr,
@@ -2247,6 +2322,7 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
                 get_lat_hooked, g_jit_enabled, g_boost_enabled,
                 g_splash_clamp_enabled, g_thermal_cap_enabled, g_jit_depth);
     }
+#endif
     fflush(stderr);
 }
 
@@ -2440,6 +2516,47 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
 }
 #endif
 
+#if defined(SIL_BO6_EMBEDDED_REFLEX)
+/* Embedded entry points invoked strictly by bo6-crossarch-nop.c after BO6
+ * process scoping, BO6_CROSSARCH_NOP!=0, and BO6_REFLEX_SLEEP!=0 gates pass. */
+__attribute__((visibility("hidden")))
+void bo6_reflex_engine_init(int debug_enabled)
+{
+    g_fg_recovery_enabled = !env_is_zero("SIL_DX12_FG_FOCUS_RECOVERY");
+    g_jit_enabled = !env_is_zero("SIL_REFLEX_JIT");
+    g_auto_present_jit = env_is_truthy("SIL_REFLEX_AUTO_PRESENT_JIT");
+    g_boost_enabled = !env_is_zero("SIL_REFLEX_BOOST");
+    g_splash_clamp_enabled = !env_is_zero("SIL_REFLEX_SPLASH_CLAMP");
+    g_thermal_cap_enabled = env_is_truthy("SIL_THERMAL_CAP");
+
+    const char *depth_env = getenv("SIL_REFLEX_JIT_DEPTH");
+    if (depth_env && depth_env[0]) {
+        long d = strtol(depth_env, NULL, 10);
+        if (d >= 0 && d <= 3) g_jit_depth = (int)d;
+    }
+
+    const char *hz_env = getenv("SIL_DISPLAY_HZ");
+    if (hz_env && hz_env[0]) {
+        long hz = strtol(hz_env, NULL, 10);
+        if (hz >= 24 && hz <= 480) {
+            atomic_store_explicit(&g_display_hz, (uint32_t)hz, memory_order_release);
+            atomic_store_explicit(&g_display_hz_known, 1, memory_order_release);
+            atomic_store_explicit(&g_display_hz_env_locked, 1, memory_order_release);
+        }
+    }
+
+    g_debug_enabled = debug_enabled ? 1 : 0;
+    ensure_mach_timebase();
+    dx12_reflex_metal_init(g_debug_enabled);
+}
+
+__attribute__((visibility("hidden")))
+int bo6_reflex_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
+{
+    try_hook_d3dmetal(mh, slide);
+    return atomic_load_explicit(&g_patched, memory_order_acquire);
+}
+#else
 /* --- CoreAudio eCapture Direct Scanout guard (MW4 default, BO7 opt-in) --- */
 static unsigned int dx12_coreaudio_get_endpoint_ids(void *args)
 {
@@ -2593,4 +2710,5 @@ static void dx12_reflex_sleep_init(void)
 
     _dyld_register_func_for_add_image(on_dyld_image_added);
 }
+#endif /* !SIL_BO6_EMBEDDED_REFLEX */
 #endif

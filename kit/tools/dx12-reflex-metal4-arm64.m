@@ -62,6 +62,12 @@ extern void dx12_reflex_on_thermal_state_changed(int thermal_state);
 __attribute__((visibility("hidden")))
 extern void dx12_reflex_on_display_hz_updated(uint32_t hz);
 
+#if defined(SIL_BO6_EMBEDDED_REFLEX)
+#define SIL_M4_LOG_TAG "[bo6-ca]"
+#else
+#define SIL_M4_LOG_TAG "[dx12-reflex]"
+#endif
+
 #define MAX_SWIZZLED_CLASSES     8
 #define MTL3_TAG_RING_SZ         64
 #define M4_MAX_PROBES_PER_EPOCH  8U
@@ -500,7 +506,7 @@ static void arm_mtl4_queue_class(Class cls)
     }
 
     if (g_m4_debug) {
-        fprintf(stderr, "[dx12-reflex] armed Metal 4 feedback tap on %s\n", class_getName(cls));
+        fprintf(stderr, SIL_M4_LOG_TAG " armed Metal 4 feedback tap on %s\n", class_getName(cls));
         fflush(stderr);
     }
     os_unfair_lock_unlock(&g_m4_lock);
@@ -667,7 +673,7 @@ static void arm_mtl3_cmdbuf_class(Class cls)
     if (act_comm) slot->orig_commit = (mtl3_commit_imp_t)act_comm;
 
     if (g_m4_debug) {
-        fprintf(stderr, "[dx12-reflex] armed Metal 3 fallback feedback tap on %s\n", class_getName(cls));
+        fprintf(stderr, SIL_M4_LOG_TAG " armed Metal 3 fallback feedback tap on %s\n", class_getName(cls));
         fflush(stderr);
     }
     os_unfair_lock_unlock(&g_m4_lock);

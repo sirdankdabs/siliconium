@@ -103,10 +103,16 @@ codesign -fs "$sign_id" "$build/$coldwar_arm64"
 
 echo "==> Compiling the Black Ops 6 ARM64 interposer"
 bo6_arm64=libbo6-crossarch-arm64.dylib
-clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -DSIL_BO6_EMBEDDED_REFLEX=1 \
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/$bo6_arm64" \
-  -o "$build/$bo6_arm64" "$root/kit/tools/bo6-crossarch-nop.c" "$root/kit/tools/bo6-crossarch-tramp.S"
+  -weak_framework Metal -framework Foundation \
+  -o "$build/$bo6_arm64" \
+  "$root/kit/tools/bo6-crossarch-nop.c" \
+  "$root/kit/tools/bo6-crossarch-tramp.S" \
+  "$root/kit/tools/dx12-reflex-sleep.c" \
+  "$root/kit/tools/dx12-reflex-metal4-arm64.m"
 codesign -fs "$sign_id" "$build/$bo6_arm64"
 
 echo "==> Compiling the MW4 ARM64 wineserver msync interposer"

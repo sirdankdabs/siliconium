@@ -9,8 +9,11 @@ kit=${KIT:-$root/kit}
 
 src_c="$kit/tools/bo6-crossarch-nop.c"
 src_s="$kit/tools/bo6-crossarch-tramp.S"
+src_reflex_c="$kit/tools/dx12-reflex-sleep.c"
+src_reflex_m="$kit/tools/dx12-reflex-metal4-arm64.m"
 abi_sh="$kit/tools/bo6-crossarch-abi.sh"
 dylib="$kit/payload/bo6/libbo6-crossarch-arm64.dylib"
+dylib_dx12_reflex="$kit/payload/dx12/libdx12-reflex-sleep-arm64.dylib"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -19,7 +22,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "PASS: $*"; }
 
 # 1. Presence & shell syntax
-for f in "$src_c" "$src_s" "$abi_sh" "$dylib"; do
+for f in "$src_c" "$src_s" "$src_reflex_c" "$src_reflex_m" "$abi_sh" "$dylib"; do
   [ -f "$f" ] || fail "missing artifact: $f"
 done
 /bin/bash -n "$abi_sh" || fail "bash -n failed on $abi_sh"
@@ -39,27 +42,57 @@ minos=$(otool -l "$dylib" | awk '/LC_BUILD_VERSION/{f=1} f && /minos /{print $2;
 
 codesign --verify --strict "$dylib" || fail "codesign --verify --strict failed"
 
+otool -L "$dylib" | grep -qE 'Metal\.framework.*weak' || \
+  fail "Metal.framework must be weak-linked for macOS 15+ compatibility"
+
+if nm -u "$dylib" | grep -qE 'pthread_jit_write_protect|MAP_JIT|OBJC_CLASS_\$_MTL4'; then
+  fail "$dylib contains forbidden MAP_JIT or hard macOS 26+ MTL4 import"
+fi
+
+nm -gU "$dylib" | grep -q ' _bo6_nvapi_set_sleep_mode_c$' || \
+  fail "$dylib missing exported _bo6_nvapi_set_sleep_mode_c (Inv #13 guard)"
+if nm -gU "$dylib" | grep -qE ' (_dx12_|_sil_dx12_reflex_sleep_active$)'; then
+  fail "$dylib unexpectedly exports standalone dx12 reflex symbols"
+fi
+
+if strings -a "$dylib" | grep -E 'BlackOpsColdWar\.exe|ModernWarfare\.exe|cod25-cod\.exe|sp26-cod\.exe'; then
+  fail "foreign game executable string leaked into $dylib"
+fi
+
 bad_path_re='(/U''sers/|/private/var/|/private/tmp/)'
 if strings -a "$dylib" | grep -E "$bad_path_re"; then
   fail "leaked host path string in $dylib"
 fi
-pass "dylib binary gates (arm64, minos 15.0, @rpath install_name, strict codesign, zero leaked paths)"
+pass "dylib binary gates (arm64, minos 15.0, @rpath install_name, weak Metal, zero hard MTL4/MAP_JIT, Inv #13 exports, zero foreign exes/paths, strict codesign)"
 
-# 3. Clean recompile verification with exact build-app.sh flags
+# 3. Clean recompile verification with exact build-app.sh flags + Reflex static W^X object gate
 rebuilt="$tmp/libbo6-crossarch-arm64.dylib"
-clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 \
+clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 \
   -mmacosx-version-min=15.0 \
+  -DSIL_BO6_EMBEDDED_REFLEX=1 \
   -fmacro-prefix-map="$root=." \
   -fdebug-prefix-map="$root=." \
   -install_name "@rpath/libbo6-crossarch-arm64.dylib" \
-  -o "$rebuilt" "$src_c" "$src_s"
+  -weak_framework Metal -framework Foundation \
+  -o "$rebuilt" "$src_c" "$src_s" "$src_reflex_c" "$src_reflex_m"
 codesign -fs - "$rebuilt" >/dev/null 2>&1
 lipo -verify_arch arm64 "$rebuilt" || fail "rebuilt dylib not arm64"
 codesign --verify --strict "$rebuilt" || fail "rebuilt dylib codesign failed"
 if strings -a "$rebuilt" | grep -E "$bad_path_re"; then
   fail "rebuilt dylib leaked host path string"
 fi
-pass "source compiles cleanly with -Wall -Wextra -Werror and exact build-app.sh flags"
+# Verify Reflex JIT v2 translation units + static trampolines are 100% pure static W^X (zero mmap/mprotect/MAP_JIT/hard MTL4)
+clang -O2 -Wall -Wextra -Werror -c -arch arm64 -mmacosx-version-min=15.0 -DSIL_BO6_EMBEDDED_REFLEX=1 \
+  -o "$tmp/bo6_reflex.o" "$src_reflex_c"
+clang -O2 -Wall -Wextra -Werror -c -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 -DSIL_BO6_EMBEDDED_REFLEX=1 \
+  -o "$tmp/bo6_reflex_m4.o" "$src_reflex_m"
+clang -c -arch arm64 -mmacosx-version-min=15.0 -o "$tmp/bo6_tramp.o" "$src_s"
+for obj in "$tmp/bo6_reflex.o" "$tmp/bo6_reflex_m4.o" "$tmp/bo6_tramp.o"; do
+  if nm -u "$obj" | grep -qE '(^|[[:space:]])_(mmap|mprotect|munmap|pthread_jit_write_protect)($|[[:space:]])|MAP_JIT|OBJC_CLASS_\$_MTL4'; then
+    fail "Reflex object $(basename "$obj") contains forbidden dynamic-JIT/mmap/mprotect/MTL4 import"
+  fi
+done
+pass "source compiles cleanly with -Wall -Wextra -Werror (exact build-app.sh flags) and pure static W^X Reflex units"
 
 # 4. Static source code audit
 # 4a. Strictly scoped to sp24-cod.exe and no Cold War / MW4 exe targets
@@ -103,11 +136,95 @@ for sym in \
   grep -q "$sym" "$src_c" || fail "missing required control/gate '$sym' in $src_c"
 done
 
-# 4d. Helper/non-target process exclusions
+# 4d. Helper/non-target process exclusions & Reflex JIT v2 kill-switches
 for reject_proc in codCrashHandler bootstrapper winedevice wineboot services regedit sc.exe conhost WerFault; do
   grep -qi "$reject_proc" "$src_c" || fail "expected explicit process exclusion or strict sp24-cod.exe check for $reject_proc"
 done
-pass "static source audit (scoping, zero CW RVAs, zero Bink stub, all Tier A/B/C controls)"
+for rfx_ctl in \
+  'SIL_REFLEX_JIT' \
+  'SIL_REFLEX_BOOST' \
+  'SIL_REFLEX_SPLASH_CLAMP' \
+  'SIL_THERMAL_CAP' \
+  'SIL_REFLEX_JIT_DEPTH' \
+  'SIL_REFLEX_METAL_TAP' \
+  'SIL_DX12_FG_FOCUS_RECOVERY'; do
+  grep -q "$rfx_ctl" "$src_reflex_c" "$src_reflex_m" || fail "missing Reflex JIT v2 control '$rfx_ctl'"
+done
+pass "static source audit (scoping, zero CW RVAs, zero Bink stub, all Tier A/B/C & Reflex JIT v2 controls)"
+
+# 4e. Bit-for-bit verification of BO6 static relays & NVAPI stubs against real host D3DMetal.framework
+host_d3dm=""
+for cand in \
+  "$HOME/Library/Application Support/Siliconium/cache/gptk4/D3DMetal.framework/Versions/A/D3DMetal" \
+  "$HOME/Library/Application Support/Siliconium/cache/bo6-crossarch-engine/lib/external/D3DMetal.framework/D3DMetal" \
+  "$HOME/Library/Application Support/Siliconium/cache/mw4-crossarch-engine/lib/external/D3DMetal.framework/D3DMetal"; do
+  if [ -f "$cand" ]; then
+    host_d3dm="$cand"
+    break
+  fi
+done
+if [ -n "$host_d3dm" ]; then
+  HOST_D3DM="$host_d3dm" DYLIB_BO6="$dylib" python3 - <<'PY'
+import os, struct, subprocess
+
+d3dm = os.environ["HOST_D3DM"]
+dylib_bo6 = os.environ["DYLIB_BO6"]
+
+def read_bytes(bin_path, sym, n):
+    nm = subprocess.check_output(['nm', '-arch', 'arm64', bin_path], text=True)
+    va = None
+    for l in nm.splitlines():
+        parts = l.split()
+        if len(parts) == 3 and parts[2] == sym:
+            va = int(parts[0], 16); break
+    assert va is not None, f"{bin_path} missing {sym}"
+    data = open(bin_path, 'rb').read()
+    slice_off = 0
+    if struct.unpack('>I', data[:4])[0] == 0xcafebabe:
+        _, nfat = struct.unpack('>II', data[:8])
+        for i in range(nfat):
+            ct, cs, off, sz, al = struct.unpack('>IIIII', data[8+i*20:28+i*20])
+            if ct == 0x0100000c: slice_off = off; break
+    _, _, _, _, ncmds, _, _, _ = struct.unpack('<IIIIIIII', data[slice_off:slice_off+32])
+    pos = slice_off + 32
+    tvm = toff = 0
+    for _ in range(ncmds):
+        cmd, csz = struct.unpack('<II', data[pos:pos+8])
+        if cmd == 0x19:
+            sn = data[pos+8:pos+24].rstrip(b'\0')
+            vm, vs, fo, fs = struct.unpack('<QQQQ', data[pos+24:pos+56])
+            if sn == b'__TEXT': tvm, toff = vm, fo
+        pos += csz
+    foff = slice_off + toff + (va - tvm)
+    return data[foff:foff+n]
+
+for rsym, dsym in [
+    ('_bo6_present1_orig_relay', '__ZN13DXGISwapChain8Present1EjjPK23DXGI_PRESENT_PARAMETERS'),
+    ('_bo6_fg_mpl_orig_relay',   '__ZNK3ngx17FrameGeneratorMPL8EvaluateER27D3D12GraphicsCommandListMPLRK19NVSDK_NGX_ParameterPv'),
+    ('_bo6_fg_mtl_orig_relay',   '__ZNK3ngx14FrameGenerator8EvaluateER27D3D12GraphicsCommandListMTLRK19NVSDK_NGX_ParameterPv'),
+]:
+    assert read_bytes(dylib_bo6, rsym, 16) == read_bytes(d3dm, dsym, 16), f"BO6 relay mismatch: {rsym}"
+
+arm_set = struct.pack('<7I', 0xf81f0ff2, 0xb9400028, 0x51404108, 0x7100b11f, 0x5a9f03e0, 0xf84107f2, 0xd65f03c0)
+arm_get = struct.pack('<14I', 0xf81f0ff2, 0xb9400028, 0x51404108, 0x7102211f, 0x540000e1, 0x52800000, 0x7900083f,
+                      0x3900183f, 0xb900083f, 0x3900303f, 0x14000002, 0x12800000, 0xf84107f2, 0xd65f03c0)
+arm_slp = struct.pack('<4I', 0xf81f0ff2, 0x52800000, 0xf84107f2, 0xd65f03c0)
+assert read_bytes(d3dm, '__ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS', 28) == arm_set
+assert read_bytes(d3dm, '__ZN5nvapi24NvAPI_D3D_GetSleepStatusEP8IUnknownP27_NV_GET_SLEEP_STATUS_PARAMS', 56) == arm_get
+assert read_bytes(d3dm, '__ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown', 16) == arm_slp
+arm_gl_raw = struct.unpack('<15I', read_bytes(d3dm, '__ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS', 60))
+arm_gl_exp = (0xb9400028, 0x51404d08, 0x7130a11f, 0x54000141, 0xf81e0ff2, 0xa9017bfd, 0x91002020,
+              0x52878001, 0x94000000, 0x52800000, 0xa9417bfd, 0xf84207f2, 0xd65f03c0, 0x12800000, 0xd65f03c0)
+for idx, (got_w, exp_w) in enumerate(zip(arm_gl_raw, arm_gl_exp)):
+    if idx == 8:
+        assert (got_w & 0xFC000000) == 0x94000000, f"GetLatency bl mismatch: {got_w:#x}"
+    else:
+        assert got_w == exp_w, f"GetLatency word {idx} mismatch: {got_w:#x} != {exp_w:#x}"
+PY
+  pass "bit-for-bit match against real host D3DMetal.framework (Present1/FG relays + all 4 NVAPI stubs incl. GetLatency)"
+else
+  echo "SKIP: no cached host D3DMetal.framework found"
+fi
 
 # 5. Dynamic injection smoke tests via disposable arm64 probe + fake D3DMetal.framework
 # Using BO6_SKIP_TESS=1 with a synthetic D3DMetal.framework exporting CompileHull proves
@@ -1163,6 +1280,641 @@ echo "$bo6_fg_off" | awk '
   END { exit !ok }
 ' || fail "BO6 SIL_DX12_FG_FOCUS_RECOVERY=0 did not disable drain: $bo6_fg_off"
 pass "BO6 FG focus-return pipeline drain parity (200000->4000 wake, 400ms hitch non-trigger, focus-gen/oof-cap-drop ~100ms drain, 1s cooldown, SIL_DX12_FG_FOCUS_RECOVERY=0 & debug telemetry)"
+
+# 5i. BO6 Siliconium Metal Reflex JIT v2 + NvAPI_D3D_GetLatency + Live Metal 4/3 Feedback Tap +
+#     Mach Tier-0 Boost + Splash Clamp + Kill Switches + Direct Scanout Coexistence + Inv #13 Guard
+mkdir -p "$tmp/reflex_v2_fw" "$tmp/reflex_gl_mismatch"
+cat > "$tmp/fake_bo6_v2_fw.S" <<'EOF'
+.text
+.p2align 4
+.globl __ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS
+__ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS:
+    .long 0xf81f0ff2, 0xb9400028, 0x51404108, 0x7100b11f, 0x5a9f03e0, 0xf84107f2, 0xd65f03c0
+
+.p2align 4
+.globl __ZN5nvapi24NvAPI_D3D_GetSleepStatusEP8IUnknownP27_NV_GET_SLEEP_STATUS_PARAMS
+__ZN5nvapi24NvAPI_D3D_GetSleepStatusEP8IUnknownP27_NV_GET_SLEEP_STATUS_PARAMS:
+    .long 0xf81f0ff2, 0xb9400028, 0x51404108, 0x7102211f, 0x540000e1, 0x52800000, 0x7900083f
+    .long 0x3900183f, 0xb900083f, 0x3900303f, 0x14000002, 0x12800000, 0xf84107f2, 0xd65f03c0
+
+.p2align 4
+.globl __ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown
+__ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown:
+    .long 0xf81f0ff2, 0x52800000, 0xf84107f2, 0xd65f03c0
+
+// Exact GPTK 4.0b4 arm64 NvAPI_D3D_GetLatency stub (15 words, word 8 is `bl _bzero`)
+.p2align 4
+.globl __ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS
+__ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS:
+    .long 0xb9400028, 0x51404d08, 0x7130a11f, 0x54000141
+    .long 0xf81e0ff2, 0xa9017bfd, 0x91002020, 0x52878001
+    bl    _bzero
+    .long 0x52800000, 0xa9417bfd, 0xf84207f2, 0xd65f03c0
+    .long 0x12800000, 0xd65f03c0
+
+.p2align 4
+.globl __ZN13DXGISwapChain8Present1EjjPK23DXGI_PRESENT_PARAMETERS
+__ZN13DXGISwapChain8Present1EjjPK23DXGI_PRESENT_PARAMETERS:
+    .long 0xd10403ff, 0xf90053f2, 0x6d0b23e9, 0xa90c5ff8
+    mov w0, #0
+    ldp x24, x23, [sp, #0xc0]
+    ldp d9, d8, [sp, #0xb0]
+    ldr x18, [sp, #0xa0]
+    add sp, sp, #0x100
+    ret
+
+.p2align 4
+.globl __ZNK3ngx17FrameGeneratorMPL8EvaluateER27D3D12GraphicsCommandListMPLRK19NVSDK_NGX_ParameterPv
+__ZNK3ngx17FrameGeneratorMPL8EvaluateER27D3D12GraphicsCommandListMPLRK19NVSDK_NGX_ParameterPv:
+    .long 0x6db733ed, 0x6d012beb, 0x6d0223e9, 0xa9036ffc
+    add x0, x0, x1
+    ldp x28, x27, [sp, #0x30]
+    ldp d9, d8, [sp, #0x20]
+    ldp d11, d10, [sp, #0x10]
+    ldp d13, d12, [sp], #0x90
+    ret
+
+.p2align 4
+.globl __ZNK3ngx14FrameGenerator8EvaluateER27D3D12GraphicsCommandListMTLRK19NVSDK_NGX_ParameterPv
+__ZNK3ngx14FrameGenerator8EvaluateER27D3D12GraphicsCommandListMTLRK19NVSDK_NGX_ParameterPv:
+    .long 0x6db63bef, 0x6d0133ed, 0x6d022beb, 0x6d0323e9
+    add x0, x0, x1
+    ldp d9, d8, [sp, #0x30]
+    ldp d11, d10, [sp, #0x20]
+    ldp d13, d12, [sp, #0x10]
+    ldp d15, d14, [sp], #0xa0
+    ret
+EOF
+clang -arch arm64 -dynamiclib -mmacosx-version-min=15.0 -install_name "@rpath/D3DMetal.framework" \
+  -o "$tmp/reflex_v2_fw/D3DMetal.framework" "$tmp/fake_bo6_v2_fw.S"
+codesign -fs - "$tmp/reflex_v2_fw/D3DMetal.framework" >/dev/null 2>&1
+
+cat > "$tmp/fake_bo6_gl_mismatch.S" <<'EOF'
+.text
+.p2align 4
+.globl __ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS
+__ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS:
+    .long 0xf81f0ff2, 0xb9400028, 0x51404108, 0x7100b11f, 0x5a9f03e0, 0xf84107f2, 0xd65f03c0
+.p2align 4
+.globl __ZN5nvapi24NvAPI_D3D_GetSleepStatusEP8IUnknownP27_NV_GET_SLEEP_STATUS_PARAMS
+__ZN5nvapi24NvAPI_D3D_GetSleepStatusEP8IUnknownP27_NV_GET_SLEEP_STATUS_PARAMS:
+    .long 0xf81f0ff2, 0xb9400028, 0x51404108, 0x7102211f, 0x540000e1, 0x52800000, 0x7900083f
+    .long 0x3900183f, 0xb900083f, 0x3900303f, 0x14000002, 0x12800000, 0xf84107f2, 0xd65f03c0
+.p2align 4
+.globl __ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown
+__ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown:
+    .long 0xf81f0ff2, 0x52800000, 0xf84107f2, 0xd65f03c0
+// Non-matching GetLatency stub must fail closed while other Reflex hooks stay active
+.p2align 4
+.globl __ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS
+__ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS:
+    mov w0, #0x55
+    ret
+.p2align 4
+.globl __ZN13DXGISwapChain8Present1EjjPK23DXGI_PRESENT_PARAMETERS
+__ZN13DXGISwapChain8Present1EjjPK23DXGI_PRESENT_PARAMETERS:
+    .long 0xd10403ff, 0xf90053f2, 0x6d0b23e9, 0xa90c5ff8
+    mov w0, #0
+    ldp x24, x23, [sp, #0xc0]
+    ldp d9, d8, [sp, #0xb0]
+    ldr x18, [sp, #0xa0]
+    add sp, sp, #0x100
+    ret
+EOF
+clang -arch arm64 -dynamiclib -mmacosx-version-min=15.0 -install_name "@rpath/D3DMetal.framework" \
+  -o "$tmp/reflex_gl_mismatch/D3DMetal.framework" "$tmp/fake_bo6_gl_mismatch.S"
+codesign -fs - "$tmp/reflex_gl_mismatch/D3DMetal.framework" >/dev/null 2>&1
+
+cat > "$tmp/bo6_live_metal_probe.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
+#import <objc/message.h>
+#import <pthread.h>
+#import <pthread/qos.h>
+#import <stdatomic.h>
+#import <stdint.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <time.h>
+
+typedef struct {
+    uint32_t version;
+    uint8_t  bLowLatencyMode;
+    uint8_t  bLowLatencyBoost;
+    uint8_t  pad0[2];
+    uint32_t minimumIntervalUs;
+    uint8_t  bUseMarkersToOptimize;
+    uint8_t  rsvd[31];
+} NvSetSleepModeParamsV1;
+
+typedef struct {
+    uint32_t version;
+    uint8_t  bLowLatencyMode;
+    uint8_t  bFsVrr;
+    uint8_t  bCplVsyncOn;
+    uint8_t  pad0;
+    uint32_t sleepIntervalUs;
+    uint8_t  rsvd0;
+    uint8_t  rsvd[123];
+} NvGetSleepStatusParamsV1;
+
+typedef struct {
+    uint64_t frameID;
+    uint64_t inputSampleTime;
+    uint64_t simStartTime;
+    uint64_t simEndTime;
+    uint64_t renderSubmitStartTime;
+    uint64_t renderSubmitEndTime;
+    uint64_t presentStartTime;
+    uint64_t presentEndTime;
+    uint64_t driverStartTime;
+    uint64_t driverEndTime;
+    uint64_t osRenderQueueStartTime;
+    uint64_t osRenderQueueEndTime;
+    uint64_t gpuRenderStartTime;
+    uint64_t gpuRenderEndTime;
+    uint32_t gpuActiveRenderTimeUs;
+    uint32_t gpuFrameTimeUs;
+    uint8_t  rsvd[120];
+} NvLatencyFrameReport;
+
+typedef struct {
+    uint32_t             version;
+    uint32_t             pad0;
+    NvLatencyFrameReport frameReport[64];
+    uint8_t              rsvd[32];
+} NvLatencyResultParamsV1;
+
+typedef int32_t (*set_sleep_fn)(void *, const void *);
+typedef int32_t (*get_status_fn)(void *, void *);
+typedef int32_t (*sleep_fn)(void *);
+typedef int32_t (*get_lat_fn)(void *, void *);
+typedef int32_t (*present1_fn)(void *, uint32_t, uint32_t, const void *);
+
+static int32_t call2_x18_checked(void *fn, uint64_t a0, uint64_t a1, uint64_t sent, uint64_t *got_x18) {
+    int32_t ret = 0;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        register uint64_t r0 __asm__("x0") = a0;
+        register uint64_t r1 __asm__("x1") = a1;
+        uint64_t sv = 0, gt = 0;
+        __asm__ volatile(
+            "mov %[sv], x18\n mov x18, %[sn]\n blr %[fn]\n mov %[gt], x18\n mov x18, %[sv]\n"
+            : "+r"(r0), "+r"(r1), [sv]"=&r"(sv), [gt]"=&r"(gt)
+            : [fn]"r"(fn), [sn]"r"(sent)
+            : "x2","x3","x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","x30","memory","cc"
+        );
+        ret = (int32_t)r0;
+        *got_x18 = gt;
+        if (gt == sent || gt != 0ULL) break;
+    }
+    return ret;
+}
+
+typedef struct {
+    set_sleep_fn fn_set;
+    int expect_boost;
+    int ok;
+} QosWorkerArg;
+
+static void *qos_worker(void *arg) {
+    QosWorkerArg *qa = (QosWorkerArg *)arg;
+    NvSetSleepModeParamsV1 p;
+    memset(&p, 0, sizeof(p));
+    p.version = 0x1002cU;
+    p.bLowLatencyMode = 1;
+    p.bLowLatencyBoost = 1;
+    if (qa->fn_set(NULL, &p) != 0) return NULL;
+    qos_class_t qc = QOS_CLASS_UNSPECIFIED;
+    int rel = 0;
+    if (pthread_get_qos_class_np(pthread_self(), &qc, &rel) != 0) return NULL;
+    if (qa->expect_boost) {
+        if (qc != QOS_CLASS_USER_INTERACTIVE) return NULL;
+    } else {
+        if (qc == QOS_CLASS_USER_INTERACTIVE) return NULL;
+    }
+    p.bLowLatencyBoost = 0;
+    if (qa->fn_set(NULL, &p) != 0) return NULL;
+    if (pthread_get_qos_class_np(pthread_self(), &qc, &rel) != 0) return NULL;
+    if (qa->expect_boost && qc != QOS_CLASS_DEFAULT) return NULL;
+    qa->ok = 1;
+    return NULL;
+}
+
+int main(void) {
+    @autoreleasepool {
+        const char *fw = getenv("FAKE_FW");
+        const char *mode = getenv("BO6_V2_MODE");
+        if (!fw) return 10;
+        void *h = dlopen(fw, RTLD_NOW);
+        if (!h) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 11; }
+
+        set_sleep_fn  fn_set = (set_sleep_fn)dlsym(h, "_ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS");
+        get_status_fn fn_get = (get_status_fn)dlsym(h, "_ZN5nvapi24NvAPI_D3D_GetSleepStatusEP8IUnknownP27_NV_GET_SLEEP_STATUS_PARAMS");
+        sleep_fn      fn_slp = (sleep_fn)dlsym(h, "_ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown");
+        get_lat_fn    fn_lat = (get_lat_fn)dlsym(h, "_ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS");
+        present1_fn   fn_p1  = (present1_fn)dlsym(h, "_ZN13DXGISwapChain8Present1EjjPK23DXGI_PRESENT_PARAMETERS");
+        if (!fn_set || !fn_get || !fn_slp || !fn_lat || !fn_p1) return 12;
+
+        if (mode && strcmp(mode, "gl_mismatch") == 0) {
+            NvSetSleepModeParamsV1 p; memset(&p, 0, sizeof(p));
+            p.version = 0x1002cU; p.bLowLatencyMode = 1; p.minimumIntervalUs = 16666U;
+            NvGetSleepStatusParamsV1 st; memset(&st, 0, sizeof(st)); st.version = 0x10088U;
+            NvLatencyResultParamsV1 lat; memset(&lat, 0, sizeof(lat)); lat.version = 0x13c28U;
+            if (fn_set(NULL, &p) != 0) return 60;
+            if (fn_get(NULL, &st) != 0 || st.bLowLatencyMode != 1) return 61;
+            int32_t gl_rc = fn_lat(NULL, &lat);
+            printf("GL_MISMATCH ll=%u gl_rc=0x%x\n", (unsigned)st.bLowLatencyMode, (unsigned)gl_rc);
+            return (gl_rc == 0x55) ? 0 : 62;
+        }
+
+        if (mode && strcmp(mode, "kill_switches") == 0) {
+            int want_boost = (getenv("EXPECT_BOOST") && strcmp(getenv("EXPECT_BOOST"), "0") == 0) ? 0 : 1;
+            int want_splash = (getenv("EXPECT_SPLASH") && strcmp(getenv("EXPECT_SPLASH"), "0") == 0) ? 0 : 1;
+            QosWorkerArg qa = { fn_set, want_boost, 0 };
+            pthread_t th;
+            if (pthread_create(&th, NULL, qos_worker, &qa) != 0) return 70;
+            pthread_join(th, NULL);
+            if (!qa.ok) return 71;
+
+            NvSetSleepModeParamsV1 p; memset(&p, 0, sizeof(p));
+            p.version = 0x1002cU; p.bLowLatencyMode = 1; p.minimumIntervalUs = 2000U;
+            if (fn_set(NULL, &p) != 0) return 72;
+            if (fn_slp(NULL) != 0) return 73;
+            uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            for (int i = 0; i < 4; i++) if (fn_slp(NULL) != 0) return 74;
+            double ms = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6;
+            printf("KILL_SWITCH_OK qos_ok=1 splash_ms=%.2f\n", ms);
+            if (want_splash) {
+                if (ms < 20.0 || ms > 42.0) return 75;
+            } else {
+                if (ms < 6.5 || ms > 14.0) return 76;
+            }
+            return 0;
+        }
+
+        /* 1. Verify GetLatency fail-closed on wrong version + x18 preservation */
+        NvLatencyResultParamsV1 lat;
+        memset(&lat, 0x77, sizeof(lat));
+        lat.version = 0x99999U;
+        uint64_t gx = 0;
+        const uint64_t sent = 0x1122334455667788ULL;
+        if (call2_x18_checked((void *)fn_lat, 0, (uint64_t)(uintptr_t)&lat, sent, &gx) != -1 || gx != sent) return 20;
+        if (lat.frameReport[0].frameID != 0x7777777777777777ULL) return 21;
+
+        /* 2. Verify QOS_CLASS_UNSPECIFIED -> USER_INTERACTIVE -> QOS_CLASS_DEFAULT restore on pthread */
+        QosWorkerArg qa = { fn_set, 1, 0 };
+        pthread_t qth;
+        if (pthread_create(&qth, NULL, qos_worker, &qa) != 0) return 28;
+        pthread_join(qth, NULL);
+        if (!qa.ok) return 29;
+
+        /* 3. Verify 500 FPS Splash Clamp (2000 us -> clamped to 6250 us @ SIL_DISPLAY_HZ=160) */
+        NvSetSleepModeParamsV1 p;
+        memset(&p, 0, sizeof(p));
+        p.version = 0x1002cU; p.bLowLatencyMode = 1; p.bLowLatencyBoost = 1; p.minimumIntervalUs = 2000U;
+        if (fn_set(NULL, &p) != 0) return 22;
+        if (fn_slp(NULL) != 0) return 23;
+        uint64_t st0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (int i = 0; i < 4; i++) {
+            if (fn_slp(NULL) != 0) return 24;
+        }
+        double splash_ms = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - st0) / 1e6;
+        if (splash_ms < 20.0 || splash_ms > 42.0) {
+            fprintf(stderr, "BO6 splash clamp mismatch: %.2f ms\n", splash_ms);
+            return 25;
+        }
+
+        /* Switch to uncapped LowLatency + Boost for real Metal 4 & Metal 3 feedback tap test */
+        p.minimumIntervalUs = 0U;
+        if (fn_set(NULL, &p) != 0) return 26;
+
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return 27;
+
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = dev;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.framebufferOnly = YES;
+        layer.drawableSize = CGSizeMake(64, 64);
+
+        int m4_caller_cbs = 0;
+        int m4_reused_cbs = 0;
+        int m4_tested = 0;
+        if (@available(macOS 26.0, *)) {
+            if ([dev respondsToSelector:@selector(newMTL4CommandQueue)]) {
+                m4_tested = 1;
+                id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+                id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+                id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+                __block atomic_int caller_done = 0;
+
+                for (int f = 0; f < 6; f++) {
+                    @autoreleasepool {
+                        fn_slp(NULL);
+                        struct timespec work = { 0, 1000000L };
+                        nanosleep(&work, NULL);
+                        fn_p1(NULL, 0, 0, NULL);
+
+                        [alloc reset];
+                        [cb4 beginCommandBufferWithAllocator:alloc];
+                        [cb4 endCommandBuffer];
+
+                        id<CAMetalDrawable> drw = [layer nextDrawable];
+                        if (!drw) return 30;
+                        if (!layer.framebufferOnly) return 31;
+                        [q4 waitForDrawable:drw];
+
+                        MTL4CommitOptions *opts = [MTL4CommitOptions new];
+                        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                        [opts addFeedbackHandler:^(__unused id<MTL4CommitFeedback> fb) {
+                            atomic_fetch_add(&caller_done, 1);
+                            dispatch_semaphore_signal(sem);
+                        }];
+                        const id<MTL4CommandBuffer> arr[1] = { cb4 };
+                        [q4 commit:arr count:1 options:opts];
+                        [q4 signalDrawable:drw];
+                        [drw present];
+                        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                    }
+                }
+                m4_caller_cbs = atomic_load(&caller_done);
+                if (m4_caller_cbs != 6) return 32;
+
+                /* Reused MTL4CommitOptions + empty fence CBs */
+                __block atomic_int shared_done = 0;
+                dispatch_semaphore_t shared_sem = dispatch_semaphore_create(0);
+                MTL4CommitOptions *sharedOpts = [MTL4CommitOptions new];
+                for (int f = 0; f < 5; f++) {
+                    @autoreleasepool {
+                        [alloc reset];
+                        [cb4 beginCommandBufferWithAllocator:alloc];
+                        [cb4 endCommandBuffer];
+                        [sharedOpts addFeedbackHandler:^(__unused id<MTL4CommitFeedback> fb) {
+                            atomic_fetch_add(&shared_done, 1);
+                            dispatch_semaphore_signal(shared_sem);
+                        }];
+                        const id<MTL4CommandBuffer> fenceArr[1] = { cb4 };
+                        [q4 commit:fenceArr count:1 options:sharedOpts];
+                        if (dispatch_semaphore_wait(shared_sem, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0) return 43;
+
+                        fn_slp(NULL);
+                        struct timespec work = { 0, 1000000L };
+                        nanosleep(&work, NULL);
+                        fn_p1(NULL, 0, 0, NULL);
+
+                        [alloc reset];
+                        [cb4 beginCommandBufferWithAllocator:alloc];
+                        [cb4 endCommandBuffer];
+                        id<CAMetalDrawable> drw = [layer nextDrawable];
+                        if (!drw) return 38;
+                        [q4 waitForDrawable:drw];
+                        [sharedOpts addFeedbackHandler:^(__unused id<MTL4CommitFeedback> fb) {
+                            atomic_fetch_add(&shared_done, 1);
+                            dispatch_semaphore_signal(shared_sem);
+                        }];
+                        const id<MTL4CommandBuffer> presArr[1] = { cb4 };
+                        [q4 commit:presArr count:1 options:sharedOpts];
+                        [q4 signalDrawable:drw];
+                        [drw present];
+                        if (dispatch_semaphore_wait(shared_sem, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0) return 44;
+                    }
+                }
+                m4_reused_cbs = atomic_load(&shared_done);
+                if (m4_reused_cbs != 10) return 39;
+
+                /* Split two-queue Metal 4 (render queue + dedicated present queue, options:nil & commit:count:) */
+                NSError *qerr = nil;
+                MTL4CommandQueueDescriptor *qdesc = [MTL4CommandQueueDescriptor new];
+                id<MTL4CommandQueue> q4_pres = [dev newMTL4CommandQueueWithDescriptor:qdesc error:&qerr];
+                if (!q4_pres) return 41;
+                id<MTL4CommandAllocator> renAlloc = [dev newCommandAllocator];
+                id<MTL4CommandBuffer> renCb = [dev newCommandBuffer];
+                id<MTLBuffer> workBuf = [dev newBufferWithLength:(16U * 1024U * 1024U)
+                                                         options:MTLResourceStorageModeShared];
+                id<MTLSharedEvent> syncEv = [dev newSharedEvent];
+                MTLSharedEventListener *evListener = [[MTLSharedEventListener alloc] init];
+                uint64_t evVal = 0ULL;
+
+                for (int f = 0; f < 4; f++) {
+                    @autoreleasepool {
+                        fn_slp(NULL);
+                        struct timespec work = { 0, 1000000L };
+                        nanosleep(&work, NULL);
+
+                        [renAlloc reset];
+                        [renCb beginCommandBufferWithAllocator:renAlloc];
+                        id<MTL4ComputeCommandEncoder> ce = [renCb computeCommandEncoder];
+                        [ce fillBuffer:workBuf range:NSMakeRange(0, 16U * 1024U * 1024U) value:(uint8_t)(f + 1)];
+                        [ce endEncoding];
+                        [renCb endCommandBuffer];
+                        const id<MTL4CommandBuffer> renArr[1] = { renCb };
+                        [q4 commit:renArr count:1];
+                        uint64_t renSig = ++evVal;
+                        [q4 signalEvent:syncEv value:renSig];
+
+                        fn_p1(NULL, 0, 0, NULL);
+
+                        [alloc reset];
+                        [cb4 beginCommandBufferWithAllocator:alloc];
+                        [cb4 endCommandBuffer];
+                        id<CAMetalDrawable> drw = [layer nextDrawable];
+                        if (!drw) return 42;
+                        [q4_pres waitForEvent:syncEv value:renSig];
+                        [q4_pres waitForDrawable:drw];
+                        const id<MTL4CommandBuffer> presArr[1] = { cb4 };
+                        if (f < 2) {
+                            MTL4CommitOptions *nilOpts = nil;
+                            [q4_pres commit:presArr count:1 options:nilOpts];
+                        } else {
+                            [q4_pres commit:presArr count:1];
+                        }
+                        [q4_pres signalDrawable:drw];
+                        uint64_t presSig = ++evVal;
+                        [q4_pres signalEvent:syncEv value:presSig];
+                        [drw present];
+
+                        dispatch_semaphore_t evSem = dispatch_semaphore_create(0);
+                        [syncEv notifyListener:evListener atValue:presSig block:^(__unused id<MTLSharedEvent> e, __unused uint64_t v) {
+                            dispatch_semaphore_signal(evSem);
+                        }];
+                        if (dispatch_semaphore_wait(evSem, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0) return 45;
+                    }
+                }
+            }
+        }
+
+        /* Live Metal 3 fallback test */
+        id<MTLCommandQueue> q3 = [dev newCommandQueue];
+        __block atomic_int m3_caller_done = 0;
+        for (int f = 0; f < 4; f++) {
+            @autoreleasepool {
+                fn_slp(NULL);
+                struct timespec work = { 0, 1000000L };
+                nanosleep(&work, NULL);
+                fn_p1(NULL, 0, 0, NULL);
+
+                id<CAMetalDrawable> drw = [layer nextDrawable];
+                if (!drw) return 33;
+                id<MTLCommandBuffer> cb3 = [q3 commandBuffer];
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [cb3 addCompletedHandler:^(__unused id<MTLCommandBuffer> b) {
+                    atomic_fetch_add(&m3_caller_done, 1);
+                    dispatch_semaphore_signal(sem);
+                }];
+                [cb3 presentDrawable:drw];
+                [cb3 commit];
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            }
+        }
+        if (atomic_load(&m3_caller_done) != 4) return 34;
+
+        /* Flush 1s debug telemetry window */
+        struct timespec w1s = { 1, 50000000L };
+        nanosleep(&w1s, NULL);
+        fn_slp(NULL);
+        fn_p1(NULL, 0, 0, NULL);
+        @autoreleasepool {
+            id<CAMetalDrawable> drw = [layer nextDrawable];
+            if (!drw) return 37;
+            id<MTLCommandBuffer> cb3 = [q3 commandBuffer];
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [cb3 addCompletedHandler:^(__unused id<MTLCommandBuffer> b) { dispatch_semaphore_signal(sem); }];
+            [cb3 presentDrawable:drw];
+            [cb3 commit];
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        }
+        struct timespec settle = { 0, 20000000L };
+        nanosleep(&settle, NULL);
+
+        /* Verify NvAPI_D3D_GetLatency monotonic timestamps + x18 preserved */
+        memset(&lat, 0, sizeof(lat));
+        lat.version = 0x13c28U;
+        if (call2_x18_checked((void *)fn_lat, 0, (uint64_t)(uintptr_t)&lat, sent, &gx) != 0 || gx != sent) return 35;
+
+        int populated = 0;
+        uint64_t prev_fid = 0ULL;
+        for (int i = 0; i < 64; i++) {
+            const NvLatencyFrameReport *r = &lat.frameReport[i];
+            if (r->gpuRenderEndTime > 0ULL) {
+                populated++;
+                if (r->frameID <= prev_fid) return 40;
+                prev_fid = r->frameID;
+                if (r->simStartTime == 0ULL ||
+                    r->simStartTime > r->simEndTime ||
+                    r->presentStartTime > r->presentEndTime ||
+                    r->driverStartTime > r->driverEndTime ||
+                    r->driverEndTime > r->osRenderQueueStartTime ||
+                    r->osRenderQueueStartTime > r->osRenderQueueEndTime ||
+                    r->osRenderQueueEndTime > r->gpuRenderStartTime ||
+                    r->gpuRenderStartTime > r->gpuRenderEndTime) {
+                    return 36;
+                }
+            }
+        }
+        if (populated < (m4_tested ? 19 : 4)) return 46;
+
+        /* Verify resign-active notification drops boost cleanly and refocus restores it */
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"NSApplicationWillResignActiveNotification" object:nil];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"NSApplicationDidBecomeActiveNotification" object:nil];
+
+        const NvLatencyFrameReport *newest = &lat.frameReport[63];
+        printf("BO6_LIVE_METAL_OK splash_ms=%.2f m4_tested=%d m4_cbs=%d m4_reused=%d m3_cbs=%d populated=%d sim_to_gpu_us=%llu fbOnly=%d x18=ok\n",
+               splash_ms, m4_tested, m4_caller_cbs, m4_reused_cbs, atomic_load(&m3_caller_done),
+               populated, (unsigned long long)(newest->gpuRenderEndTime - newest->simStartTime),
+               (int)layer.framebufferOnly);
+    }
+    return 0;
+}
+EOF
+clang -arch arm64 -O2 -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=15.0 \
+  -framework Foundation -framework Metal -framework QuartzCore \
+  -o "$tmp/bo6_live_metal_probe" "$tmp/bo6_live_metal_probe.m"
+codesign -fs - "$tmp/bo6_live_metal_probe" >/dev/null 2>&1
+
+# 5i-1. Full live Metal 4/3 + GetLatency + Splash Clamp + Mach Tier-0 Boost + 1s stats telemetry
+v2_out=$(FAKE_FW="$tmp/reflex_v2_fw/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$dylib" \
+  BO6_CROSSARCH_NOP=1 SIL_DISPLAY_HZ=160 SIL_DX12_REFLEX_DEBUG=1 \
+  "$tmp/bo6_live_metal_probe" 'C:\bo6\sp24\sp24-cod.exe' 2>&1) || fail "BO6 Reflex JIT v2 live Metal probe failed: $v2_out"
+echo "$v2_out" | grep -q '\[bo6-ca\] hooked D3DMetal NvAPI Reflex sleep pacing (SetSleepMode/GetSleepStatus/Sleep+Present1, BO6_REFLEX_SLEEP=1)' \
+  || fail "missing BO6 hook log: $v2_out"
+echo "$v2_out" | grep -q '\[bo6-ca\] Metal Reflex active (getLatency=1 jit=1 boost=1 splashClamp=1 thermalCap=0 depth=0 fg=2)' \
+  || fail "missing BO6 Metal Reflex active log: $v2_out"
+echo "$v2_out" | grep -q 'BO6_LIVE_METAL_OK .* fbOnly=1 x18=ok' \
+  || fail "missing BO6_LIVE_METAL_OK: $v2_out"
+echo "$v2_out" | grep -q '\[bo6-ca\] stats 1s: sim_to_gpu_p50_ms=.*sim_to_gpu_p95_ms=.*gpu_cad_ms=.*gpu_ms=.*cpu_prep_ms=.*jit_sleep_ms=.*in_flight=.*bubbles=.*boost=' \
+  || fail "missing BO6 1s stats telemetry line: $v2_out"
+echo "$v2_out" | grep -q '\[bo6-ca\] Mach Tier-0 QoS boost ENABLED' || fail "missing BO6 QoS boost ENABLED log: $v2_out"
+echo "$v2_out" | grep -q '\[bo6-ca\] Mach Tier-0 QoS boost RESTORED' || fail "missing BO6 QoS boost RESTORED log: $v2_out"
+if echo "$v2_out" | grep -q '\[dx12-reflex\]'; then
+  fail "BO6 shim emitted standalone [dx12-reflex] tag: $v2_out"
+fi
+echo "  $(echo "$v2_out" | grep BO6_LIVE_METAL_OK)"
+echo "  $(echo "$v2_out" | grep 'stats 1s:' | tail -n 1)"
+
+# 5i-2. GetLatency mismatch fail-closed test (must keep SetSleepMode/GetSleepStatus/Sleep+Present1 active)
+glm_out=$(FAKE_FW="$tmp/reflex_gl_mismatch/D3DMetal.framework" BO6_V2_MODE="gl_mismatch" \
+  DYLD_INSERT_LIBRARIES="$dylib" BO6_CROSSARCH_NOP=1 SIL_REFLEX_DEBUG=1 \
+  "$tmp/bo6_live_metal_probe" 'C:\bo6\sp24\sp24-cod.exe' 2>&1) || fail "BO6 GetLatency mismatch test failed: $glm_out"
+echo "$glm_out" | grep -q 'GL_MISMATCH ll=1 gl_rc=0x55' || fail "GetLatency mismatch did not fail closed: $glm_out"
+echo "$glm_out" | grep -q 'getLatency=0 ' || fail "GetLatency mismatch reported getLatency!=0: $glm_out"
+
+# 5i-3. Independent kill-switches: SIL_REFLEX_JIT=0, SIL_REFLEX_BOOST=0, SIL_REFLEX_SPLASH_CLAMP=0, SIL_THERMAL_CAP=1, SIL_REFLEX_JIT_DEPTH=1, SIL_REFLEX_SLEEP=0
+ks_out=$(FAKE_FW="$tmp/reflex_v2_fw/D3DMetal.framework" BO6_V2_MODE="kill_switches" \
+  EXPECT_BOOST=0 EXPECT_SPLASH=0 \
+  DYLD_INSERT_LIBRARIES="$dylib" BO6_CROSSARCH_NOP=1 SIL_DISPLAY_HZ=160 SIL_REFLEX_DEBUG=1 \
+  SIL_REFLEX_JIT=0 SIL_REFLEX_BOOST=0 SIL_REFLEX_SPLASH_CLAMP=0 SIL_THERMAL_CAP=1 SIL_REFLEX_JIT_DEPTH=1 \
+  "$tmp/bo6_live_metal_probe" 'C:\bo6\sp24\sp24-cod.exe' 2>&1) || fail "BO6 kill-switch check failed: $ks_out"
+echo "$ks_out" | grep -q 'Metal Reflex active (getLatency=1 jit=0 boost=0 splashClamp=0 thermalCap=1 depth=1 fg=2)' \
+  || fail "BO6 kill-switch flags mismatch: $ks_out"
+echo "$ks_out" | grep -q 'KILL_SWITCH_OK qos_ok=1' || fail "BO6 kill-switch behavior failed: $ks_out"
+if echo "$ks_out" | grep -q 'Mach Tier-0 QoS boost ENABLED'; then
+  fail "SIL_REFLEX_BOOST=0 still enabled Mach Tier-0 QoS boost: $ks_out"
+fi
+
+sil_off_out=$(FAKE_REFLEX_FW="$tmp/reflex_stub/D3DMetal.framework" REFLEX_MODE="disabled" \
+  DYLD_INSERT_LIBRARIES="$dylib" BO6_CROSSARCH_NOP=1 SIL_REFLEX_SLEEP=0 \
+  "$tmp/reflex_probe" 'C:\bo6\sp24\sp24-cod.exe' 2>&1) || fail "SIL_REFLEX_SLEEP=0 opt-out failed: $sil_off_out"
+if echo "$sil_off_out" | grep -q 'hooked D3DMetal NvAPI Reflex'; then
+  fail "SIL_REFLEX_SLEEP=0 still hooked BO6 Reflex: $sil_off_out"
+fi
+
+# 5i-4. Coexistence with libdx12-direct-scanout-arm64.dylib in BOTH load orders
+ds_src="$root/kit/tools/dx12-direct-scanout-arm64.m"
+if [ -f "$ds_src" ]; then
+  clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+    -framework AppKit -framework QuartzCore -framework Metal \
+    -o "$tmp/libdx12-direct-scanout-arm64.dylib" "$ds_src"
+  codesign -fs - "$tmp/libdx12-direct-scanout-arm64.dylib" >/dev/null 2>&1
+  for pair in \
+    "$dylib:$tmp/libdx12-direct-scanout-arm64.dylib" \
+    "$tmp/libdx12-direct-scanout-arm64.dylib:$dylib"; do
+    cout=$(FAKE_FW="$tmp/reflex_v2_fw/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$pair" \
+      BO6_CROSSARCH_NOP=1 SIL_DISPLAY_HZ=160 SIL_DX12_REFLEX_DEBUG=1 \
+      "$tmp/bo6_live_metal_probe" 'C:\bo6\sp24\sp24-cod.exe' 2>&1) || fail "BO6+DirectScanout coexistence failed ($pair): $cout"
+    echo "$cout" | grep -q 'BO6_LIVE_METAL_OK .* fbOnly=1 x18=ok' || fail "BO6+DirectScanout missing OK ($pair): $cout"
+    echo "$cout" | grep -q '\[dx12-ds\] armed Direct Scanout guard' || fail "DirectScanout not armed ($pair): $cout"
+  done
+fi
+
+# 5i-5. Inv #13 no-double-hook guard with libdx12-reflex-sleep-arm64.dylib in BOTH load orders
+if [ -f "$dylib_dx12_reflex" ]; then
+  for pair in \
+    "$dylib:$dylib_dx12_reflex" \
+    "$dylib_dx12_reflex:$dylib"; do
+    dh_out=$(FAKE_FW="$tmp/reflex_v2_fw/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$pair" \
+      BO6_CROSSARCH_NOP=1 SIL_DISPLAY_HZ=160 SIL_DX12_REFLEX_DEBUG=1 \
+      "$tmp/bo6_live_metal_probe" 'C:\bo6\sp24\sp24-cod.exe' 2>&1) || fail "Inv #13 no-double-hook failed ($pair): $dh_out"
+    echo "$dh_out" | grep -q '\[bo6-ca\] hooked D3DMetal NvAPI Reflex sleep pacing' || fail "BO6 did not own hook ($pair): $dh_out"
+    echo "$dh_out" | grep -q 'BO6_LIVE_METAL_OK .* fbOnly=1 x18=ok' || fail "Inv #13 live probe failed ($pair): $dh_out"
+    if echo "$dh_out" | grep -q '\[dx12-reflex\] hooked D3DMetal'; then
+      fail "Inv #13 VIOLATION: standalone libdx12-reflex-sleep double-hooked alongside BO6 ($pair): $dh_out"
+    fi
+  done
+fi
+pass "BO6 Siliconium Metal Reflex JIT v2 (live Metal 4/3 tap, split-queue + reused options, GetLatency 0x13c28, Mach Tier-0 boost/QOS_CLASS_UNSPECIFIED restore, 500 FPS splash clamp, all kill-switches, Direct Scanout coexistence & Inv #13 no-double-hook in both load orders)"
 
 # 6. ABI hash script verification (synthetic negative + real host positive read-only)
 digest_sh="$kit/tools/digest.sh"
