@@ -873,6 +873,78 @@ static void swizzle_instance_method(Class cls, SEL sel, IMP replacement, IMP *or
     }
 }
 
+/* macOS 27.3 AppKit workaround: -[NSMenuBarImpl viewDidLayout] can fire on a
+ * background libdispatch worker thread and invoke
+ * -[NSMenu(MenuBarAgent) _agent_pushMenuBarItems] -> -[NSMenu itemArray],
+ * crashing Wine with NSInternalInconsistencyException ("modification of a
+ * menu's items on a non-main thread when the menu is part of the main menu").
+ * Fail-closed: only swizzles void(id, SEL) selectors when present on host
+ * AppKit; main-thread calls pass straight through, off-main calls bounce to
+ * dispatch_get_main_queue(). Opt-out: SIL_MENUBAR_MAINTHREAD_GUARD=0. */
+static IMP g_ds_orig_menu_push_items = NULL;
+static IMP g_ds_orig_menubar_did_layout = NULL;
+static _Atomic int g_ds_menubar_bounce_logged = 0;
+
+static void dx12_ds_menu_push_items(id self, SEL _cmd)
+{
+    IMP orig = g_ds_orig_menu_push_items;
+    if (!orig) return;
+    if (![NSThread isMainThread]) {
+        if (!atomic_exchange(&g_ds_menubar_bounce_logged, 1)) {
+            fprintf(stderr, "[dx12-ds] bounced off-main-thread AppKit MenuBar update to main queue\n");
+            fflush(stderr);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                ((void (*)(id, SEL))orig)(self, _cmd);
+            }
+        });
+        return;
+    }
+    ((void (*)(id, SEL))orig)(self, _cmd);
+}
+
+static void dx12_ds_menubar_did_layout(id self, SEL _cmd)
+{
+    IMP orig = g_ds_orig_menubar_did_layout;
+    if (!orig) return;
+    if (![NSThread isMainThread]) {
+        if (!atomic_exchange(&g_ds_menubar_bounce_logged, 1)) {
+            fprintf(stderr, "[dx12-ds] bounced off-main-thread AppKit MenuBar update to main queue\n");
+            fflush(stderr);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                ((void (*)(id, SEL))orig)(self, _cmd);
+            }
+        });
+        return;
+    }
+    ((void (*)(id, SEL))orig)(self, _cmd);
+}
+
+static void swizzle_void_noarg_if_present(const char *clsName, const char *selName,
+                                          IMP replacement, IMP *origOut)
+{
+    Class cls = objc_getClass(clsName);
+    if (!cls) return;
+    SEL sel = sel_registerName(selName);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc || enc[0] != 'v' || method_getNumberOfArguments(m) != 2) return;
+    swizzle_instance_method(cls, sel, replacement, origOut);
+}
+
+static void install_menubar_main_thread_guard(void)
+{
+    if (env_is_zero("SIL_MENUBAR_MAINTHREAD_GUARD")) return;
+    swizzle_void_noarg_if_present("NSMenu", "_agent_pushMenuBarItems",
+                                  (IMP)dx12_ds_menu_push_items, &g_ds_orig_menu_push_items);
+    swizzle_void_noarg_if_present("NSMenuBarImpl", "viewDidLayout",
+                                  (IMP)dx12_ds_menubar_did_layout, &g_ds_orig_menubar_did_layout);
+}
+
 __attribute__((constructor))
 static void dx12_direct_scanout_init(void)
 {
@@ -902,6 +974,7 @@ static void dx12_direct_scanout_init(void)
                             (IMP)dx12_ds_setDrawableSize, &g_ds_orig_setDrawableSize);
     swizzle_instance_method(metalCls, @selector(nextDrawable),
                             (IMP)dx12_ds_nextDrawable, &g_ds_orig_nextDrawable);
+    install_menubar_main_thread_guard();
 
     if (g_ds_fg_recovery_enabled) {
         _dyld_register_func_for_add_image(on_dyld_image_added_ds);

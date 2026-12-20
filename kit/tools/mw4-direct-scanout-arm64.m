@@ -418,6 +418,73 @@ static void swizzle_instance_method(Class cls, SEL sel, IMP replacement, IMP *or
     }
 }
 
+/* macOS 27.3 AppKit workaround: bounce off-main-thread NSMenuBarImpl /
+ * MenuBarAgent updates to dispatch_get_main_queue() so -[NSMenu itemArray]
+ * does not throw NSInternalInconsistencyException on worker threads. */
+static IMP g_ds_orig_menu_push_items = NULL;
+static IMP g_ds_orig_menubar_did_layout = NULL;
+static _Atomic int g_ds_menubar_bounce_logged = 0;
+
+static void mw4_ds_menu_push_items(id self, SEL _cmd)
+{
+    IMP orig = g_ds_orig_menu_push_items;
+    if (!orig) return;
+    if (![NSThread isMainThread]) {
+        if (!atomic_exchange(&g_ds_menubar_bounce_logged, 1)) {
+            fprintf(stderr, "[mw4-ds] bounced off-main-thread AppKit MenuBar update to main queue\n");
+            fflush(stderr);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                ((void (*)(id, SEL))orig)(self, _cmd);
+            }
+        });
+        return;
+    }
+    ((void (*)(id, SEL))orig)(self, _cmd);
+}
+
+static void mw4_ds_menubar_did_layout(id self, SEL _cmd)
+{
+    IMP orig = g_ds_orig_menubar_did_layout;
+    if (!orig) return;
+    if (![NSThread isMainThread]) {
+        if (!atomic_exchange(&g_ds_menubar_bounce_logged, 1)) {
+            fprintf(stderr, "[mw4-ds] bounced off-main-thread AppKit MenuBar update to main queue\n");
+            fflush(stderr);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                ((void (*)(id, SEL))orig)(self, _cmd);
+            }
+        });
+        return;
+    }
+    ((void (*)(id, SEL))orig)(self, _cmd);
+}
+
+static void swizzle_void_noarg_if_present(const char *clsName, const char *selName,
+                                          IMP replacement, IMP *origOut)
+{
+    Class cls = objc_getClass(clsName);
+    if (!cls) return;
+    SEL sel = sel_registerName(selName);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc || enc[0] != 'v' || method_getNumberOfArguments(m) != 2) return;
+    swizzle_instance_method(cls, sel, replacement, origOut);
+}
+
+static void install_menubar_main_thread_guard(void)
+{
+    if (env_is_zero("SIL_MENUBAR_MAINTHREAD_GUARD")) return;
+    swizzle_void_noarg_if_present("NSMenu", "_agent_pushMenuBarItems",
+                                  (IMP)mw4_ds_menu_push_items, &g_ds_orig_menu_push_items);
+    swizzle_void_noarg_if_present("NSMenuBarImpl", "viewDidLayout",
+                                  (IMP)mw4_ds_menubar_did_layout, &g_ds_orig_menubar_did_layout);
+}
+
 void mw4_direct_scanout_install(void)
 {
     static dispatch_once_t once;
@@ -434,6 +501,7 @@ void mw4_direct_scanout_install(void)
                                 (IMP)mw4_ds_setDrawableSize, &g_ds_orig_setDrawableSize);
         swizzle_instance_method(metalCls, @selector(nextDrawable),
                                 (IMP)mw4_ds_nextDrawable, &g_ds_orig_nextDrawable);
+        install_menubar_main_thread_guard();
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         NSOperationQueue *mainQ = [NSOperationQueue mainQueue];

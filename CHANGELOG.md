@@ -14,7 +14,7 @@
 ### Frame Generation, Cmd+Tab, and macOS 27 stability
 
 - Fixed persistent Frame Generation stuttering after Cmd+Tab or switching displays across DX12 games.
-- Resolved fullscreen Frame Generation frame-rate lockups and fixed macOS 27 window-transition crashes in direct display mode.
+- Resolved fullscreen Frame Generation frame-rate lockups and fixed macOS 27 window-transition and off-main-thread AppKit menu bar crashes in direct display mode.
 - Added automatic cleanup of orphaned background Wine processes on exit.
 
 ### Controllers, permissions, and launch reliability

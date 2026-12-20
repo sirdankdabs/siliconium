@@ -409,4 +409,84 @@ for pair in \
 done
 pass "build-app.sh packaging + launcher wiring verified across BO6, BO7, Cold War, MW19, and IW8-Mod (Direct Scanout + Shader Cache)"
 
+# ----------------------------------------------------------------------------
+# 8. macOS 27.3 AppKit NSMenuBarImpl / MenuBarAgent off-main-thread crash guard
+# ----------------------------------------------------------------------------
+cat > "$tmp/menubar_guard_probe.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(int argc, char **argv) {
+    (void)argc; (void)argv;
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:@"MainMenu"];
+        NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:@"App" action:NULL keyEquivalent:@""];
+        NSMenu *sub = [[NSMenu alloc] initWithTitle:@"App"];
+        [sub addItemWithTitle:@"Quit" action:NULL keyEquivalent:@"q"];
+        [appItem setSubmenu:sub];
+        [mainMenu addItem:appItem];
+        app.mainMenu = mainMenu;
+
+        SEL pushSel = sel_registerName("_agent_pushMenuBarItems");
+        if (!class_getInstanceMethod([NSMenu class], pushSel)) {
+            printf("MENUBAR_SELECTOR_ABSENT\n");
+            return 0;
+        }
+
+        __block int caught = 0;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @try {
+                ((void (*)(id, SEL))objc_msgSend)(mainMenu, pushSel);
+            } @catch (NSException *ex) {
+                caught = 1;
+                printf("EXCEPTION=%s\n", [[ex name] UTF8String]);
+            }
+            dispatch_semaphore_signal(sem);
+        });
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        // Pump main run loop briefly so the bounced dispatch_async completes on main thread
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.15]];
+        printf("CAUGHT=%d\n", caught);
+    }
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  "$tmp/menubar_guard_probe.m" -framework AppKit -o "$tmp/menubar_guard_probe"
+codesign -s - "$tmp/menubar_guard_probe" >/dev/null 2>&1
+
+mb_raw=$("$tmp/menubar_guard_probe" "Z:\\cw\\BlackOpsColdWar.exe" 2>/dev/null)
+if printf '%s\n' "$mb_raw" | grep -Fq 'MENUBAR_SELECTOR_ABSENT'; then
+  pass "AppKit MenuBarAgent selector absent on this OS (fail-closed no-op)"
+else
+  printf '%s\n' "$mb_raw" | grep -Fq 'CAUGHT=1' \
+    || fail "expected unguarded off-main _agent_pushMenuBarItems to throw on macOS 27.3: $mb_raw"
+
+  mb_dx12=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/menubar_guard_probe" "Z:\\cw\\BlackOpsColdWar.exe" 2>"$tmp/mb_dx12.err")
+  printf '%s\n' "$mb_dx12" | grep -Fq 'CAUGHT=0' \
+    || fail "dx12-direct-scanout failed to prevent off-main MenuBarAgent exception: $mb_dx12 / $(cat "$tmp/mb_dx12.err")"
+  grep -Fq '[dx12-ds] bounced off-main-thread AppKit MenuBar update to main queue' "$tmp/mb_dx12.err" \
+    || fail "missing dx12-ds MenuBar bounce log: $(cat "$tmp/mb_dx12.err")"
+
+  mb_optout=$(SIL_MENUBAR_MAINTHREAD_GUARD=0 DYLD_INSERT_LIBRARIES="$dylib" "$tmp/menubar_guard_probe" "Z:\\cw\\BlackOpsColdWar.exe" 2>/dev/null)
+  printf '%s\n' "$mb_optout" | grep -Fq 'CAUGHT=1' \
+    || fail "SIL_MENUBAR_MAINTHREAD_GUARD=0 should restore raw behavior: $mb_optout"
+
+  # Also verify mw4-direct-scanout-arm64.m mirror prevents the exact same crash
+  if [ -n "${mw4_rt:-}" ] && [ -f "$mw4_rt" ]; then
+    mb_mw4=$(DYLD_INSERT_LIBRARIES="$mw4_rt" "$tmp/menubar_guard_probe" "Z:\\mw4\\sp26-cod.exe" 2>"$tmp/mb_mw4.err")
+    printf '%s\n' "$mb_mw4" | grep -Fq 'CAUGHT=0' \
+      || fail "mw4-direct-scanout failed to prevent off-main MenuBarAgent exception: $mb_mw4 / $(cat "$tmp/mb_mw4.err")"
+    grep -Fq '[mw4-ds] bounced off-main-thread AppKit MenuBar update to main queue' "$tmp/mb_mw4.err" \
+      || fail "missing mw4-ds MenuBar bounce log: $(cat "$tmp/mb_mw4.err")"
+  fi
+
+  pass "macOS 27.3 AppKit MenuBarAgent off-main-thread crash guard verified (raw=exception -> dx12-ds & mw4-ds=0 exceptions + opt-out)"
+fi
+
 echo "ALL DX12 DIRECT SCANOUT TESTS PASSED"
