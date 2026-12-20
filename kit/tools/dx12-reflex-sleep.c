@@ -1,46 +1,31 @@
 /*
- * Siliconium: Standalone DX12 / D3DMetal NvAPI Reflex Sleep + Post-Present1
- * Tail-Pacing interposer (ARM64 CrossArchitecture + x86_64 Rosetta 2).
+ * Siliconium: Standalone DX12 / D3DMetal "Siliconium Metal Reflex" interposer
+ * (ARM64 CrossArchitecture + x86_64 Rosetta 2).
  *
- * Apple GPTK 4.0b4 D3DMetal.framework stubs NvAPI_D3D_SetSleepMode (validates
- * version == 0x1002c and discards minimumIntervalUs), NvAPI_D3D_GetSleepStatus
- * (always zeroes bLowLatencyMode), and NvAPI_D3D_Sleep (returns NVAPI_OK
- * immediately). Games that rely on Reflex sleep for MaxFpsInGame / MaxFpsInMenu
- * / MaxFpsOutOfFocus therefore run uncapped (200-250+ FPS in menus and while
- * Cmd+Tab unfocused).
- *
- * Design:
- *   - Strictly process-scoped to an exact executable leaf allowlist
- *     (SIL_REFLEX_EXE if set, else sp24-cod.exe, BlackOpsColdWar.exe,
- *     ModernWarfare.exe, cod25-cod.exe, sp26-cod.exe), rejecting crash
- *     handlers, launchers, and Wine helpers.
- *   - Master kill switch: SIL_REFLEX_SLEEP=0 exits constructor immediately.
- *   - Per-title opt-out env vars: BO6_REFLEX_SLEEP=0, COLDWAR_REFLEX_SLEEP=0,
- *     MW19_REFLEX_SLEEP=0, IW8MOD_REFLEX_SLEEP=0, BO7_REFLEX_SLEEP=0,
- *     MW4_REFLEX_SLEEP=0.
- *   - Pure static W^X trampolines in dx12-reflex-sleep-{arm64,x86_64}.S
- *     (zero mmap, zero MAP_JIT). Exact opcode verification fails closed on
- *     non-stub / future GPTK builds and guards against double-patching.
- *   - Post-DXGISwapChain::Present1 tail pacing submits the rendered frame to
- *     Metal first (zero added input-to-photon latency, zero swapchain locks
- *     held during sleep), skips DXGI_PRESENT_TEST (flags & 1), wakes in
- *     <= 8 ms when minimumIntervalUs drops, yields for 500 ms whenever
- *     NvAPI_D3D_Sleep fires directly (zero double-sleep), and yields for
- *     500 ms whenever Metal 3/4 DLSS Frame Generation
- *     (ngx::FrameGenerator{,MPL}::Evaluate) is active so FG output is never
- *     half-capped.
- *   - Optional CoreAudio eCapture Direct Scanout guard (suppresses unused mic
- *     capture so macOS does not show the orange mic privacy dot that demotes
- *     fullscreen Metal 4 from Direct to Composited):
- *       * SP-only MW4 (sp26-cod.exe): suppressed by default; set
- *         MW4_MIC_CAPTURE=1 to restore microphone capture.
- *       * BO7 (cod25-cod.exe): microphone stays ON by default for multiplayer
- *         voice chat; opt-in suppression via BO7_MIC_CAPTURE=0.
- *       * Other titles (BO6, Cold War, MW19/IW8-Mod): untouched here (owned
- *         by their dedicated shims).
- *     Hooks winecoreaudio.so ___wine_unix_call_funcs (slot 4 on Wine 12 arm64,
- *     slot 3 on Wine 11 x86_64) after exact opcode verification, failing closed
- *     on any mismatch and leaving eRender playback completely untouched.
+ * Clean-room MIT implementation providing:
+ *   1. True Just-In-Time GPU-Backpressure Sleep (NvAPI_D3D_Sleep) driven by
+ *      zero-offset public Metal 4 (MTL4CommitOptions.addFeedbackHandler:) /
+ *      Metal 3 (MTLCommandBuffer.addCompletedHandler:) GPU completion telemetry
+ *      in dx12-reflex-metal4-arm64.m, with adaptive slack & GPU bubble backoff
+ *      (kill switch: SIL_REFLEX_JIT=0).
+ *   2. Precision halved mach_wait_until() (<= 8 ms interruptible steps down to
+ *      < 500 us) + short <= 150 us CLOCK_UPTIME_RAW yield/pause finish.
+ *   3. macOS Reflex Boost: unprivileged Mach TASK_OVERRIDE_QOS_POLICY
+ *      (LATENCY_QOS_TIER_0 + THROUGHPUT_QOS_TIER_0) + QOS_CLASS_USER_INTERACTIVE
+ *      on bLowLatencyBoost == 1 while app is active, cleanly restored on
+ *      bLowLatencyBoost == 0 or resign-active (kill switch: SIL_REFLEX_BOOST=0).
+ *   4. Real NvAPI_D3D_GetLatency (64-frame rolling microsecond NVAPI
+ *      NV_LATENCY_RESULT_PARAMS ring, fail-closed version & stub verification).
+ *   5. 500 FPS splash-screen clamp (0 < minimumIntervalUs < 2500 clamped to
+ *      display refresh interval; kill switch: SIL_REFLEX_SPLASH_CLAMP=0) and
+ *      optional ProMotion/refresh thermal-state divisor cap (SIL_THERMAL_CAP=1,
+ *      default OFF).
+ *   6. Post-DXGISwapChain::Present1 tail pacing, 500 ms Metal 3/4 Frame
+ *      Generation yield & focus-return 100 ms pipeline drain, strict executable
+ *      leaf allowlist, BO6 Inv #13 double-hook guard, pure static W^X
+ *      trampolines (zero mmap / MAP_JIT), and optional CoreAudio eCapture
+ *      Direct Scanout guard (MW4 SP default suppress; BO7 MP voice ON by
+ *      default per Inv #17).
  */
 
 #include <crt_externs.h>
@@ -51,8 +36,13 @@
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <mach/mach_vm.h>
+#include <mach/task_policy.h>
+#include <math.h>
 #include <os/lock.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -86,6 +76,33 @@ typedef struct {
     uint8_t  rsvd[123];             /* +0x0d..0x87 */
 } NvGetSleepStatusParamsV1;
 
+typedef struct {
+    uint64_t frameID;                /* +0x00 */
+    uint64_t inputSampleTime;        /* +0x08 */
+    uint64_t simStartTime;           /* +0x10 */
+    uint64_t simEndTime;             /* +0x18 */
+    uint64_t renderSubmitStartTime;  /* +0x20 */
+    uint64_t renderSubmitEndTime;    /* +0x28 */
+    uint64_t presentStartTime;       /* +0x30 */
+    uint64_t presentEndTime;         /* +0x38 */
+    uint64_t driverStartTime;        /* +0x40 */
+    uint64_t driverEndTime;          /* +0x48 */
+    uint64_t osRenderQueueStartTime; /* +0x50 */
+    uint64_t osRenderQueueEndTime;   /* +0x58 */
+    uint64_t gpuRenderStartTime;     /* +0x60 */
+    uint64_t gpuRenderEndTime;       /* +0x68 */
+    uint32_t gpuActiveRenderTimeUs;  /* +0x70 */
+    uint32_t gpuFrameTimeUs;         /* +0x74 */
+    uint8_t  rsvd[120];              /* +0x78..0xef */
+} NvLatencyFrameReport;
+
+typedef struct {
+    uint32_t             version;          /* +0x00: 0x13c28 (MAKE_NVAPI_VERSION(0x3c28, 1)) */
+    uint32_t             pad0;             /* +0x04 */
+    NvLatencyFrameReport frameReport[64];  /* +0x08..0x3c07 (64 * 240 = 0x3c00 bytes) */
+    uint8_t              rsvd[32];         /* +0x3c08..0x3c27 */
+} NvLatencyResultParamsV1;
+
 _Static_assert(sizeof(NvSetSleepModeParamsV1) == 0x2c, "NV_SET_SLEEP_MODE_PARAMS_V1 size");
 _Static_assert(__builtin_offsetof(NvSetSleepModeParamsV1, bLowLatencyMode) == 4, "bLowLatencyMode offset");
 _Static_assert(__builtin_offsetof(NvSetSleepModeParamsV1, bLowLatencyBoost) == 5, "bLowLatencyBoost offset");
@@ -98,32 +115,75 @@ _Static_assert(__builtin_offsetof(NvGetSleepStatusParamsV1, bCplVsyncOn) == 6, "
 _Static_assert(__builtin_offsetof(NvGetSleepStatusParamsV1, sleepIntervalUs) == 8, "GetSleepStatus +0x8 offset");
 _Static_assert(__builtin_offsetof(NvGetSleepStatusParamsV1, rsvd0) == 12, "GetSleepStatus +0xc offset");
 
+_Static_assert(sizeof(NvLatencyFrameReport) == 240, "NvLatencyFrameReport size");
+_Static_assert(__builtin_offsetof(NvLatencyFrameReport, simStartTime) == 0x10, "simStartTime offset");
+_Static_assert(__builtin_offsetof(NvLatencyFrameReport, presentStartTime) == 0x30, "presentStartTime offset");
+_Static_assert(__builtin_offsetof(NvLatencyFrameReport, presentEndTime) == 0x38, "presentEndTime offset");
+_Static_assert(__builtin_offsetof(NvLatencyFrameReport, gpuRenderStartTime) == 0x60, "gpuRenderStartTime offset");
+_Static_assert(__builtin_offsetof(NvLatencyFrameReport, gpuRenderEndTime) == 0x68, "gpuRenderEndTime offset");
+_Static_assert(__builtin_offsetof(NvLatencyFrameReport, gpuActiveRenderTimeUs) == 0x70, "gpuActiveRenderTimeUs offset");
+_Static_assert(__builtin_offsetof(NvLatencyFrameReport, gpuFrameTimeUs) == 0x74, "gpuFrameTimeUs offset");
+_Static_assert(sizeof(NvLatencyResultParamsV1) == 0x3c28, "NV_LATENCY_RESULT_PARAMS_V1 size");
+_Static_assert(__builtin_offsetof(NvLatencyResultParamsV1, frameReport) == 0x08, "frameReport offset");
+_Static_assert(sizeof(((NvLatencyResultParamsV1 *)0)->frameReport) == 0x3c00, "frameReport array byte size");
+
 #define DX12_NV_SET_SLEEP_MODE_PARAMS_VER1   0x1002cU
 #define DX12_NV_GET_SLEEP_STATUS_PARAMS_VER1 0x10088U
-#define DX12_REFLEX_MAX_INTERVAL_US          1000000U     /* >= 1 FPS safety floor */
-#define DX12_REFLEX_SLEEP_CHUNK_NS           8000000ULL   /* <= 8 ms instant Cmd+Tab wakeup */
-#define DX12_REFLEX_YIELD_WINDOW_NS          500000000ULL /* 500 ms yield to Sleep or Metal FG */
-#define DX12_FG_OOF_THRESH_US                50000U       /* <= 20 FPS out-of-focus cap */
+#define DX12_NV_LATENCY_RESULT_PARAMS_VER1   0x13c28U
+#define DX12_REFLEX_MAX_INTERVAL_US          1000000U      /* >= 1 FPS safety floor */
+#define DX12_REFLEX_SPLASH_THRESH_US         2500U         /* < 2500 us (>400 FPS) splash clamp (e.g. BO7 2000 us) */
+#define DX12_REFLEX_SLEEP_CHUNK_NS           8000000ULL    /* <= 8 ms instant Cmd+Tab wakeup */
+#define DX12_REFLEX_HALVE_STOP_NS            500000ULL     /* halve mach_wait_until down to 500 us */
+#define DX12_REFLEX_SPIN_WINDOW_NS           150000ULL     /* <= 150 us yield/pause finish */
+#define DX12_REFLEX_SPIN_GUARD_NS            250000ULL     /* hard upper bound on spin wall-time */
+#define DX12_REFLEX_JIT_MAX_SLEEP_NS         100000000ULL  /* <= 100 ms JIT sanity clamp */
+#define DX12_REFLEX_SLACK_MIN_NS             400000ULL     /* 0.4 ms min JIT slack */
+#define DX12_REFLEX_SLACK_MAX_NS             2000000ULL    /* 2.0 ms max nominal JIT slack */
+#define DX12_REFLEX_BUBBLE_THRESH_NS         300000ULL     /* > 300 us GPU idle gap = bubble */
+#define DX12_REFLEX_BUBBLE_MAX_GAP_NS        50000000ULL   /* ignore > 50 ms pause/loading gaps */
+#define DX12_REFLEX_BUBBLE_STEP_UP_NS        200000ULL     /* +0.2 ms gentle backoff on bubble */
+#define DX12_REFLEX_BUBBLE_STEP_DN_NS        25000ULL      /* -0.025 ms gentle decay when saturated */
+#define DX12_REFLEX_BUBBLE_BONUS_MAX_NS      1600000ULL    /* max adaptive bubble bonus */
+#define DX12_REFLEX_FEEDBACK_STALE_NS        1000000000ULL /* 1 s stale feedback failsafe */
+#define DX12_REFLEX_SUBMIT_STALE_NS          500000000ULL  /* 500 ms stale in-flight clamp */
+#define DX12_REFLEX_MAX_IN_FLIGHT            8
+#define DX12_REFLEX_YIELD_WINDOW_NS          500000000ULL  /* 500 ms yield to Sleep or Metal FG */
+#define DX12_FG_OOF_THRESH_US                50000U        /* <= 20 FPS out-of-focus cap */
 #define DX12_FG_HIATUS_FALLBACK_NS           1000000000ULL /* >= 1000 ms fallback hiatus */
 #define DX12_FG_DRAIN_COOLDOWN_NS            1000000000ULL /* >= 1000 ms drain cooldown */
 #define DX12_FG_DRAIN_DURATION_NS            100000000ULL  /* 100 ms evalWorker pipeline drain */
 #define DX12_FG_DRAIN_CHUNK_NS               10000000ULL   /* 10 ms interruptible chunks */
 
+#define DX12_CPU_FRAME_Q_SZ                  16U
+#define DX12_INFLIGHT_RING_SZ                64U
+#define DX12_LATENCY_RING_SZ                 64U
+#define DX12_DBG_SAMPLE_CAP                  256U
+#define DX12_RENDER_PROBE_MAX_PER_EPOCH      8U
+#define DX12_MIN_RENDER_CB_NS                50000ULL      /* ignore < 50 us empty fence CBs */
+
+#if !defined(SIL_REFLEX_UNIT_TEST)
 #if defined(__aarch64__)
 extern void dx12_nvapi_set_sleep_mode_tramp(void);
 extern void dx12_nvapi_get_sleep_status_tramp(void);
 extern void dx12_nvapi_sleep_tramp(void);
+extern void dx12_nvapi_get_latency_tramp(void);
 extern void dx12_present1_tramp(void);
 extern void dx12_fg_mpl_tramp(void);
 extern void dx12_fg_mtl_tramp(void);
+
+__attribute__((visibility("hidden"))) extern void dx12_reflex_metal_init(int debug_enabled);
+__attribute__((visibility("hidden"))) extern void dx12_reflex_metal_ensure_armed(void);
+__attribute__((visibility("hidden"))) extern uint32_t dx12_reflex_metal_query_display_hz(void);
 #elif defined(__x86_64__)
 extern void dx12_nvapi_qi_tramp(void);
 extern void dx12_present1_tramp(void);
 extern void dx12_fg_mpl_tramp(void);
 extern void dx12_fg_mtl_tramp(void);
 __attribute__((visibility("hidden"))) uint64_t g_dx12_orig_qi_resume = 0;
+__attribute__((visibility("hidden"))) uint32_t g_dx12_x64_get_latency_ok = 0;
 #else
 #error "Unsupported architecture for dx12-reflex-sleep"
+#endif
 #endif
 
 __attribute__((visibility("hidden"))) uint64_t g_dx12_orig_present1_resume = 0;
@@ -142,16 +202,54 @@ typedef struct {
     uint32_t default_idx;
 } WineCaEndpointIdsParams;
 
-static int                   g_debug_enabled = 0;
-static int                   g_fg_recovery_enabled = 1;
+typedef struct {
+    uint64_t frame_id;
+    uint64_t sim_start_ns;
+    uint64_t present_start_ns;
+    uint64_t present_end_ns;
+    uint64_t gpu_submit_ns;
+    uint64_t submit_seq;
+    uint8_t  jit_slept;
+    uint8_t  has_sleep_sim;
+} PendingFrameRecord;
+
+typedef struct {
+    uint64_t epoch;
+    uint32_t count;
+    uint64_t starts_ns[DX12_RENDER_PROBE_MAX_PER_EPOCH];
+} RenderProbeSlot;
+
+/* Feature toggles (all independently env-gated). */
+static int g_debug_enabled = 0;
+static int g_fg_recovery_enabled = 1;
+static int g_jit_enabled = 1;
+static int g_auto_present_jit = 0;
+static int g_jit_depth = 1;           /* default 1 = max(0, in_flight - 1), <= 1 queued frame */
+static int g_boost_enabled = 1;
+static int g_splash_clamp_enabled = 1;
+static int g_thermal_cap_enabled = 0; /* default OFF */
+
+/* Hook / CoreAudio state. */
 static atomic_int            g_patched = 0;
 static int                   g_mic_suppress = 0;
 static int                   g_mic_is_bo7 = 0;
 static int                   g_mic_forced_off = 0;
 static atomic_int            g_ca_mic_patched = 0;
 static wine_unix_call_fn     g_orig_ca_get_endpoint_ids = NULL;
+
+/* Reflex sleep / FPS cap / Boost / Focus / Display / Thermal state. */
+static os_unfair_lock        g_cap_lock = OS_UNFAIR_LOCK_INIT;
+static atomic_uint           g_reflex_base_min_us = 0;
 static atomic_uint           g_reflex_min_interval_us = 0;
 static atomic_uint           g_reflex_low_latency = 0;
+static atomic_uint           g_reflex_boost_req = 0;
+static atomic_int            g_reflex_boost_applied = 0;
+static atomic_int            g_app_active = 1;     /* optimistic active on startup (Inv #6) */
+static atomic_int            g_thermal_state = 0;  /* 0=Nominal, 1=Fair, 2=Serious, 3=Critical */
+static atomic_uint           g_display_hz = 60U;
+static atomic_int            g_display_hz_known = 0;
+static atomic_int            g_display_hz_env_locked = 0;
+
 static atomic_uint_least64_t g_reflex_next_wake_ns = 0;
 static atomic_uint_least64_t g_reflex_last_sleep_ns = 0;
 static atomic_uint_least64_t g_reflex_last_fg_ns = 0;
@@ -161,18 +259,61 @@ static atomic_uint           g_reflex_sleep_paced_logged = 0;
 static atomic_uint           g_reflex_present_paced_logged = 0;
 static atomic_uint           g_reflex_fg_logged = 0;
 
-/* Automatic FG focus-return pipeline drain state */
+/* Mach timebase cache for precision halved mach_wait_until(). */
+static atomic_int            g_tb_ready = 0;
+static uint32_t              g_tb_numer = 1U;
+static uint32_t              g_tb_denom = 1U;
+
+/* Boost synchronization lock + per-thread QoS save/restore. */
+static os_unfair_lock        g_boost_lock = OS_UNFAIR_LOCK_INIT;
+static __thread int          t_thread_boost_applied = 0;
+static __thread qos_class_t  t_thread_saved_qos = QOS_CLASS_DEFAULT;
+static __thread int          t_thread_saved_relprio = 0;
+
+/* JIT backpressure + GPU completion telemetry state. */
+static os_unfair_lock        g_telemetry_lock = OS_UNFAIR_LOCK_INIT;
+static atomic_int            g_presents_in_flight = 0;
+static atomic_uint_least64_t g_last_present_submit_ns = 0;
+static atomic_uint_least64_t g_last_gpu_end_ns = 0;
+static atomic_uint_least64_t g_last_gpu_feedback_ns = 0;
+static atomic_uint_least64_t g_gpu_feedback_count = 0;
+static atomic_uint_least64_t g_ewma_gpu_frame_ns = 0;
+static atomic_uint_least64_t g_ewma_cpu_prep_ns = 0;
+static atomic_uint_least64_t g_bubble_bonus_ns = 0;
+static atomic_uint_least64_t g_bubble_count = 0;
+
+static atomic_uint_least64_t g_pending_sim_start_ns = 0;
+static atomic_uint_least64_t g_last_present_head_ns = 0;
+static atomic_uint           g_pending_jit_slept = 0;
+static atomic_uint_least64_t g_frame_id_counter = 1ULL;
+
+/* Pending CPU frames (Present1 -> Metal submit), render probes, and in-flight GPU frames. */
+static PendingFrameRecord    g_cpu_frame_q[DX12_CPU_FRAME_Q_SZ];
+static uint32_t              g_cpu_q_head = 0;
+static uint32_t              g_cpu_q_tail = 0;
+static PendingFrameRecord    g_inflight_frames[DX12_INFLIGHT_RING_SZ];
+static RenderProbeSlot       g_render_probes[DX12_INFLIGHT_RING_SZ];
+static atomic_uint_least64_t g_render_probe_done_epoch = 0ULL;
+
+/* 64-frame rolling NVAPI latency report ring (oldest..newest). */
+static NvLatencyFrameReport  g_lat_ring[DX12_LATENCY_RING_SZ];
+static uint32_t              g_lat_ring_head = 0;
+static uint32_t              g_lat_ring_count = 0;
+static uint64_t              g_prev_completed_gpu_end_ns = 0;
+
+/* Automatic FG focus-return pipeline drain state. */
 static atomic_uintptr_t      g_ds_focus_gen_ptr = 0;
 static atomic_int            g_ds_focus_gen_probed = 0;
 static atomic_uint_least64_t g_fg_last_seen_focus_gen = 0;
 static atomic_uint           g_fg_focus_drain_pending = 0;
 static atomic_uint_least64_t g_fg_last_drain_ns = 0;
 
-/* Diagnostic telemetry (locked & active ONLY when g_debug_enabled != 0) */
+/* Diagnostic telemetry (locked & active ONLY when g_debug_enabled != 0). */
 static os_unfair_lock        g_dbg_lock = OS_UNFAIR_LOCK_INIT;
 static uint64_t              g_dbg_last_present_ns = 0;
 static uint64_t              g_dbg_last_eval_ns = 0;
 static uint64_t              g_dbg_window_start_ns = 0;
+static uint64_t              g_dbg_stats_start_ns = 0;
 static uint32_t              g_dbg_present_cnt = 0;
 static uint32_t              g_dbg_present_short_cnt = 0;
 static uint64_t              g_dbg_present_sum_us = 0;
@@ -184,11 +325,42 @@ static uint64_t              g_dbg_eval_max_us = 0;
 static uint32_t              g_dbg_trace_presents = 0;
 static uint32_t              g_dbg_trace_evals = 0;
 
+static uint64_t              g_dbg_sim_to_gpu_us[DX12_DBG_SAMPLE_CAP];
+static uint32_t              g_dbg_sim_to_gpu_cnt = 0;
+static uint64_t              g_dbg_jit_sleep_sum_us = 0;
+static uint32_t              g_dbg_jit_sleep_cnt = 0;
+
 int32_t dx12_nvapi_set_sleep_mode_c(void *dev, const void *params_ptr);
 int32_t dx12_nvapi_get_sleep_status_c(void *dev, void *params_ptr);
 int32_t dx12_nvapi_sleep_c(void *dev);
+int32_t dx12_nvapi_get_latency_c(void *dev, void *params_ptr);
+void    dx12_reflex_present_head_c(void);
 void    dx12_reflex_present_tail_c(void);
 void    dx12_reflex_note_fg_c(void);
+
+__attribute__((visibility("hidden")))
+void dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t submit_ns);
+__attribute__((visibility("hidden")))
+void dx12_reflex_on_gpu_render_probe(uint64_t epoch, uint64_t gpu_start_ns, uint64_t gpu_end_ns);
+__attribute__((visibility("hidden")))
+int  dx12_reflex_epoch_has_render_probe(uint64_t epoch);
+__attribute__((visibility("hidden")))
+void dx12_reflex_on_gpu_present_completed_ex(uint64_t submit_seq,
+                                             uint64_t render_start_ns,
+                                             uint64_t present_start_ns,
+                                             uint64_t gpu_end_ns,
+                                             int had_error);
+__attribute__((visibility("hidden")))
+void dx12_reflex_on_gpu_present_completed(uint64_t submit_seq,
+                                          uint64_t gpu_start_ns,
+                                          uint64_t gpu_end_ns,
+                                          int had_error);
+__attribute__((visibility("hidden")))
+void dx12_reflex_on_app_active_changed(int is_active);
+__attribute__((visibility("hidden")))
+void dx12_reflex_on_thermal_state_changed(int thermal_state);
+__attribute__((visibility("hidden")))
+void dx12_reflex_on_display_hz_updated(uint32_t hz);
 
 /* --- Strict executable leaf scoping & per-title opt-outs --- */
 static const char *path_leaf(const char *s)
@@ -204,6 +376,12 @@ static int env_is_zero(const char *name)
 {
     const char *v = getenv(name);
     return (v && v[0] == '0' && v[1] == '\0');
+}
+
+static int env_is_truthy(const char *name)
+{
+    const char *v = getenv(name);
+    return (v && v[0] && !(v[0] == '0' && v[1] == '\0'));
 }
 
 static int match_csv_leaf(const char *csv, const char *leaf)
@@ -347,7 +525,414 @@ static int should_suppress_mic(const char *leaf)
     return 0;
 }
 
+/* --- Pure unit-testable math: Splash Clamp, Thermal Divisor Cap, JIT Wake --- */
+static uint32_t dx12_reflex_apply_splash_clamp_us(uint32_t raw_us,
+                                                  uint32_t display_hz,
+                                                  int splash_clamp_enabled)
+{
+    if (!splash_clamp_enabled) return raw_us;
+    if (raw_us == 0U || raw_us >= DX12_REFLEX_SPLASH_THRESH_US) return raw_us;
+    uint32_t hz = (display_hz >= 24U && display_hz <= 480U) ? display_hz : 60U;
+    uint32_t display_interval_us = (1000000U + hz / 2U) / hz;
+    return (raw_us < display_interval_us) ? display_interval_us : raw_us;
+}
+
+static uint32_t dx12_reflex_apply_thermal_cap_us(uint32_t eff_us,
+                                                 uint32_t display_hz,
+                                                 int thermal_state,
+                                                 int thermal_cap_enabled)
+{
+    if (!thermal_cap_enabled || thermal_state < 2) return eff_us;
+    uint32_t hz = (display_hz >= 24U && display_hz <= 480U) ? display_hz : 60U;
+    /* ProMotion 120 Hz uses a 240 Hz (4.17 ms) cadence grid: 240/3=80, 240/4=60, 240/6=40. */
+    uint32_t grid = (hz == 120U) ? 240U : hz;
+    uint32_t min_div = (hz == 120U)
+                           ? ((thermal_state >= 3) ? 4U : 3U)
+                           : ((thermal_state >= 3) ? 3U : 2U);
+    double base_fps = (double)hz;
+    if (eff_us > 0U) {
+        double cur_fps = 1000000.0 / (double)eff_us;
+        if (cur_fps < base_fps) base_fps = cur_fps;
+    }
+    double scale = (thermal_state >= 3) ? 0.50 : 0.75;
+    double target_fps = base_fps * scale;
+    if (target_fps < 30.0) target_fps = 30.0;
+
+    uint32_t div = (uint32_t)ceil((double)grid / target_fps);
+    if (div < min_div) div = min_div;
+    double snapped_fps = (double)grid / (double)div;
+    if (snapped_fps < 30.0) snapped_fps = 30.0;
+
+    uint32_t thermal_us = (uint32_t)(1000000.0 / snapped_fps + 0.5);
+    if (thermal_us > DX12_REFLEX_MAX_INTERVAL_US) thermal_us = DX12_REFLEX_MAX_INTERVAL_US;
+    if (eff_us == 0U || thermal_us > eff_us) return thermal_us;
+    return eff_us;
+}
+
+static uint64_t dx12_reflex_compute_slack_ns(uint64_t cpu_prep_ns, uint64_t bubble_bonus_ns)
+{
+    uint64_t base = cpu_prep_ns / 6ULL;
+    uint64_t slack = base + bubble_bonus_ns;
+    if (slack < DX12_REFLEX_SLACK_MIN_NS) slack = DX12_REFLEX_SLACK_MIN_NS;
+    if (slack > DX12_REFLEX_SLACK_MAX_NS) slack = DX12_REFLEX_SLACK_MAX_NS;
+    return slack;
+}
+
+typedef struct {
+    uint64_t now_ns;
+    uint64_t fps_cap_deadline_ns;
+    uint32_t low_latency_mode;
+    int      jit_enabled;
+    int      jit_depth;
+    int      app_active;
+    int      fg_active;
+    int32_t  presents_in_flight;
+    uint64_t last_gpu_end_ns;
+    uint64_t last_gpu_feedback_ns;
+    uint64_t last_present_submit_ns;
+    uint64_t gpu_frame_ns;
+    uint64_t cpu_prep_ns;
+    uint64_t bubble_bonus_ns;
+} Dx12JitInputs;
+
+static uint64_t dx12_reflex_compute_jit_wake_ns(const Dx12JitInputs *in, int *used_jit_out)
+{
+    if (used_jit_out) *used_jit_out = 0;
+    if (!in) return 0ULL;
+
+    uint64_t fps_dl = in->fps_cap_deadline_ns;
+    uint64_t jit_dl = 0ULL;
+
+    int feedback_fresh = (in->last_gpu_feedback_ns != 0ULL &&
+                          (in->now_ns <= in->last_gpu_feedback_ns ||
+                           (in->now_ns - in->last_gpu_feedback_ns) < DX12_REFLEX_FEEDBACK_STALE_NS));
+    int submit_fresh = (in->last_present_submit_ns == 0ULL ||
+                        in->now_ns <= in->last_present_submit_ns ||
+                        (in->now_ns - in->last_present_submit_ns) < DX12_REFLEX_SUBMIT_STALE_NS);
+
+    if (in->jit_enabled &&
+        in->low_latency_mode &&
+        in->app_active &&
+        !in->fg_active &&
+        in->presents_in_flight > 0 &&
+        feedback_fresh &&
+        submit_fresh &&
+        in->gpu_frame_ns >= 200000ULL &&
+        in->gpu_frame_ns <= 250000000ULL) {
+        int32_t depth = (in->jit_depth >= 0 && in->jit_depth <= 3) ? in->jit_depth : 1;
+        int32_t inflight = in->presents_in_flight;
+        if (inflight > DX12_REFLEX_MAX_IN_FLIGHT) inflight = DX12_REFLEX_MAX_IN_FLIGHT;
+
+        uint64_t base = in->last_gpu_end_ns;
+        if (base == 0ULL || (in->now_ns > base && (in->now_ns - base) > in->gpu_frame_ns * 2ULL)) {
+            base = in->now_ns;
+        }
+        uint64_t gpu_free_ns = 0ULL;
+        if (depth == 0) {
+            /* Optional aggressive 0-queued-frame mode (SIL_REFLEX_JIT_DEPTH=0). */
+            gpu_free_ns = base + in->gpu_frame_ns * (uint64_t)inflight;
+        } else {
+            /* Default verified model: holds <= 1 queued frame for 0% FPS loss,
+             * anchored to last_gpu_end_ns so elapsed GPU execution time is preserved
+             * and frametimes stay flat without sawtooth over-sleep hitches. */
+            uint64_t queued_ahead = (inflight > depth) ? (uint64_t)(inflight - depth) : 0ULL;
+            if (queued_ahead > 0ULL) {
+                gpu_free_ns = base + in->gpu_frame_ns * queued_ahead;
+            }
+        }
+
+        uint64_t eff_cpu_ns = in->cpu_prep_ns;
+        if (eff_cpu_ns == 0ULL) {
+            eff_cpu_ns = in->gpu_frame_ns / 2ULL;
+            if (eff_cpu_ns < 500000ULL) eff_cpu_ns = 500000ULL;
+            if (eff_cpu_ns > 4000000ULL) eff_cpu_ns = 4000000ULL;
+        }
+        uint64_t slack_ns = dx12_reflex_compute_slack_ns(eff_cpu_ns, in->bubble_bonus_ns);
+        uint64_t lead_ns = eff_cpu_ns + slack_ns;
+
+        if (gpu_free_ns > in->now_ns + lead_ns) {
+            jit_dl = gpu_free_ns - lead_ns;
+            if (jit_dl > in->now_ns + DX12_REFLEX_JIT_MAX_SLEEP_NS) {
+                jit_dl = in->now_ns + DX12_REFLEX_JIT_MAX_SLEEP_NS;
+            }
+        }
+    }
+
+    if (jit_dl > in->now_ns && jit_dl > fps_dl) {
+        if (used_jit_out) *used_jit_out = 1;
+        return jit_dl;
+    }
+    return fps_dl;
+}
+
+/* --- Display Hz & effective interval sync --- */
+static uint32_t query_display_hz_c(void)
+{
+    const char *env_hz = getenv("SIL_DISPLAY_HZ");
+    if (env_hz && env_hz[0]) {
+        long v = strtol(env_hz, NULL, 10);
+        if (v >= 24 && v <= 480) {
+            atomic_store_explicit(&g_display_hz, (uint32_t)v, memory_order_release);
+            atomic_store_explicit(&g_display_hz_known, 1, memory_order_release);
+            atomic_store_explicit(&g_display_hz_env_locked, 1, memory_order_release);
+            return (uint32_t)v;
+        }
+    }
+    if (atomic_load_explicit(&g_display_hz_known, memory_order_acquire)) {
+        return atomic_load_explicit(&g_display_hz, memory_order_acquire);
+    }
+
+#if defined(__aarch64__) && !defined(SIL_REFLEX_UNIT_TEST)
+    uint32_t mhz = dx12_reflex_metal_query_display_hz();
+    if (mhz >= 24U && mhz <= 480U) {
+        atomic_store_explicit(&g_display_hz, mhz, memory_order_release);
+        atomic_store_explicit(&g_display_hz_known, 1, memory_order_release);
+        return mhz;
+    }
+#endif
+
+    /* Thread-safe CoreGraphics fallback (only when CoreGraphics is already mapped). */
+    void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+                      RTLD_LAZY | RTLD_NOLOAD);
+    if (cg) {
+        typedef uint32_t (*cg_main_fn)(void);
+        typedef void *(*cg_copy_fn)(uint32_t);
+        typedef double (*cg_rate_fn)(void *);
+        typedef void (*cg_rel_fn)(void *);
+        cg_main_fn fn_main = (cg_main_fn)dlsym(cg, "CGMainDisplayID");
+        cg_copy_fn fn_copy = (cg_copy_fn)dlsym(cg, "CGDisplayCopyDisplayMode");
+        cg_rate_fn fn_rate = (cg_rate_fn)dlsym(cg, "CGDisplayModeGetRefreshRate");
+        cg_rel_fn fn_rel = (cg_rel_fn)dlsym(cg, "CGDisplayModeRelease");
+        if (fn_main && fn_copy && fn_rate && fn_rel) {
+            uint32_t did = fn_main();
+            void *mode = fn_copy(did);
+            if (mode) {
+                double hz = fn_rate(mode);
+                fn_rel(mode);
+                if (isfinite(hz) && hz >= 24.0 && hz <= 480.0) {
+                    uint32_t ihz = (uint32_t)(hz + 0.5);
+                    atomic_store_explicit(&g_display_hz, ihz, memory_order_release);
+                    atomic_store_explicit(&g_display_hz_known, 1, memory_order_release);
+                    return ihz;
+                }
+            }
+        }
+    }
+    return atomic_load_explicit(&g_display_hz, memory_order_acquire);
+}
+
+static void recompute_effective_min_interval(void)
+{
+    os_unfair_lock_lock(&g_cap_lock);
+    uint32_t raw_base_us = atomic_load_explicit(&g_reflex_base_min_us, memory_order_acquire);
+    uint32_t hz = atomic_load_explicit(&g_display_hz, memory_order_acquire);
+    int thermal = atomic_load_explicit(&g_thermal_state, memory_order_acquire);
+    uint32_t clamped = dx12_reflex_apply_splash_clamp_us(raw_base_us, hz, g_splash_clamp_enabled);
+    uint32_t eff = dx12_reflex_apply_thermal_cap_us(clamped, hz, thermal, g_thermal_cap_enabled);
+    uint32_t prev = atomic_exchange_explicit(&g_reflex_min_interval_us, eff, memory_order_acq_rel);
+    if (eff == 0U || eff < prev) {
+        atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
+    }
+    os_unfair_lock_unlock(&g_cap_lock);
+}
+
+/* --- Mach Tier-0 QoS Boost (TASK_OVERRIDE_QOS_POLICY + pthread QoS) --- */
+static void dx12_reflex_sync_task_boost(void)
+{
+    int want = (g_boost_enabled &&
+                atomic_load_explicit(&g_reflex_boost_req, memory_order_acquire) != 0U &&
+                atomic_load_explicit(&g_app_active, memory_order_acquire) != 0)
+                   ? 1
+                   : 0;
+    if (want == atomic_load_explicit(&g_reflex_boost_applied, memory_order_acquire)) {
+        return;
+    }
+    os_unfair_lock_lock(&g_boost_lock);
+    want = (g_boost_enabled &&
+            atomic_load_explicit(&g_reflex_boost_req, memory_order_acquire) != 0U &&
+            atomic_load_explicit(&g_app_active, memory_order_acquire) != 0)
+               ? 1
+               : 0;
+    int cur = atomic_load_explicit(&g_reflex_boost_applied, memory_order_relaxed);
+    if (want != cur) {
+        struct task_qos_policy qos;
+        if (want) {
+            qos.task_latency_qos_tier = LATENCY_QOS_TIER_0;
+            qos.task_throughput_qos_tier = THROUGHPUT_QOS_TIER_0;
+        } else {
+            qos.task_latency_qos_tier = LATENCY_QOS_TIER_UNSPECIFIED;
+            qos.task_throughput_qos_tier = THROUGHPUT_QOS_TIER_UNSPECIFIED;
+        }
+        kern_return_t kr = task_policy_set(mach_task_self(),
+                                           TASK_OVERRIDE_QOS_POLICY,
+                                           (task_policy_t)&qos,
+                                           TASK_QOS_POLICY_COUNT);
+        if (kr == KERN_SUCCESS) {
+            atomic_store_explicit(&g_reflex_boost_applied, want, memory_order_release);
+            if (g_debug_enabled) {
+                fprintf(stderr, "[dx12-reflex] Mach Tier-0 QoS boost %s\n",
+                        want ? "ENABLED" : "RESTORED");
+                fflush(stderr);
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_boost_lock);
+}
+
+static void dx12_reflex_sync_thread_qos(void)
+{
+    int want = (g_boost_enabled &&
+                atomic_load_explicit(&g_reflex_boost_req, memory_order_acquire) != 0U &&
+                atomic_load_explicit(&g_app_active, memory_order_acquire) != 0)
+                   ? 1
+                   : 0;
+    if (want && !t_thread_boost_applied) {
+        qos_class_t prev_qos = QOS_CLASS_DEFAULT;
+        int prev_rel = 0;
+        if (pthread_get_qos_class_np(pthread_self(), &prev_qos, &prev_rel) == 0 &&
+            prev_qos != QOS_CLASS_UNSPECIFIED) {
+            t_thread_saved_qos = prev_qos;
+            t_thread_saved_relprio = prev_rel;
+        } else {
+            t_thread_saved_qos = QOS_CLASS_DEFAULT;
+            t_thread_saved_relprio = 0;
+        }
+        if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0) {
+            t_thread_boost_applied = 1;
+        }
+    } else if (!want && t_thread_boost_applied) {
+        if (pthread_set_qos_class_self_np(t_thread_saved_qos, t_thread_saved_relprio) != 0) {
+            (void)pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+        }
+        t_thread_boost_applied = 0;
+    }
+}
+
+/* --- Precision halved mach_wait_until() + short ARM64 yield / x86_64 pause spin --- */
+static inline void ensure_mach_timebase(void)
+{
+    if (__builtin_expect(atomic_load_explicit(&g_tb_ready, memory_order_acquire) != 0, 1)) {
+        return;
+    }
+    mach_timebase_info_data_t tb = { 1U, 1U };
+    (void)mach_timebase_info(&tb);
+    if (tb.numer == 0U || tb.denom == 0U) {
+        tb.numer = 1U;
+        tb.denom = 1U;
+    }
+    g_tb_numer = tb.numer;
+    g_tb_denom = tb.denom;
+    atomic_store_explicit(&g_tb_ready, 1, memory_order_release);
+}
+
+static inline uint64_t ns_to_mach_ticks(uint64_t ns)
+{
+    ensure_mach_timebase();
+    if (g_tb_numer == g_tb_denom) return ns;
+    return (uint64_t)(((__uint128_t)ns * (uint64_t)g_tb_denom) / (uint64_t)g_tb_numer);
+}
+
+static inline void cpu_relax_yield(void)
+{
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+}
+
+/* Waits until target_ns using halved mach_wait_until() steps (capped at <= 8 ms)
+ * down to <= 150 us, finishing with a short CLOCK_UPTIME_RAW + yield/pause spin.
+ * Re-evaluates dynamic abort conditions (cap drop, focus loss, FG, GPU drain) on
+ * every step. Returns 1 if reached deadline normally, 0 if woken early by abort. */
+static int dx12_reflex_sleep_until_ns(uint64_t target_ns,
+                                      uint64_t base_ns,
+                                      uint32_t cap_min_us,
+                                      uint64_t fps_cap_deadline_ns,
+                                      int is_jit_wait,
+                                      uint64_t *now_out,
+                                      uint64_t *cur_interval_out,
+                                      uint64_t *final_deadline_out)
+{
+    uint64_t cur_deadline = target_ns;
+    uint64_t cur_interval_ns = (uint64_t)cap_min_us * 1000ULL;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+    for (;;) {
+        if (cap_min_us > 0U) {
+            uint32_t cur_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_acquire);
+            if (cur_us == 0U || cur_us < cap_min_us) {
+                if (now_out) *now_out = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (cur_interval_out) *cur_interval_out = cur_interval_ns;
+                if (final_deadline_out) *final_deadline_out = cur_deadline;
+                return 0;
+            }
+            cur_interval_ns = (uint64_t)cur_us * 1000ULL;
+            if (base_ns != 0ULL) {
+                uint64_t updated_fps_dl = base_ns + cur_interval_ns;
+                if (!is_jit_wait || updated_fps_dl > cur_deadline) {
+                    cur_deadline = updated_fps_dl;
+                }
+                fps_cap_deadline_ns = updated_fps_dl;
+            }
+        }
+
+        if (is_jit_wait) {
+            int active = atomic_load_explicit(&g_app_active, memory_order_acquire);
+            uint32_t ll = atomic_load_explicit(&g_reflex_low_latency, memory_order_acquire);
+            int32_t inflight = atomic_load_explicit(&g_presents_in_flight, memory_order_acquire);
+            uint64_t last_fg = atomic_load_explicit(&g_reflex_last_fg_ns, memory_order_acquire);
+            int fg_now = (last_fg != 0ULL && now >= last_fg &&
+                          (now - last_fg) < DX12_REFLEX_YIELD_WINDOW_NS);
+            if (!active || !ll || fg_now || inflight <= 0) {
+                is_jit_wait = 0;
+                if (fps_cap_deadline_ns == 0ULL || now >= fps_cap_deadline_ns) {
+                    if (now_out) *now_out = now;
+                    if (cur_interval_out) *cur_interval_out = cur_interval_ns;
+                    if (final_deadline_out) *final_deadline_out = fps_cap_deadline_ns;
+                    return 0;
+                }
+                cur_deadline = fps_cap_deadline_ns;
+            }
+        }
+
+        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now >= cur_deadline) break;
+
+        uint64_t rem = cur_deadline - now;
+        if (rem > DX12_REFLEX_HALVE_STOP_NS) {
+            uint64_t step = rem >> 1;
+            if (step > DX12_REFLEX_SLEEP_CHUNK_NS) step = DX12_REFLEX_SLEEP_CHUNK_NS;
+            uint64_t ticks = ns_to_mach_ticks(step);
+            if (ticks > 0ULL) {
+                (void)mach_wait_until(mach_absolute_time() + ticks);
+            }
+        } else if (rem > DX12_REFLEX_SPIN_WINDOW_NS) {
+            uint64_t step = rem >> 1;
+            if (step < 50000ULL) step = 50000ULL;
+            uint64_t ticks = ns_to_mach_ticks(step);
+            if (ticks > 0ULL) {
+                (void)mach_wait_until(mach_absolute_time() + ticks);
+            }
+        } else {
+            uint64_t spin_start = now;
+            while (now < cur_deadline) {
+                if (now >= spin_start + DX12_REFLEX_SPIN_GUARD_NS) break;
+                cpu_relax_yield();
+                now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            }
+            break;
+        }
+    }
+
+    if (now_out) *now_out = now;
+    if (cur_interval_out) *cur_interval_out = cur_interval_ns;
+    if (final_deadline_out) *final_deadline_out = cur_deadline;
+    return 1;
+}
+
 /* --- Mach-O symbol lookup & safe memory patching --- */
+#if !defined(SIL_REFLEX_UNIT_TEST)
 static int safe_read(uint64_t addr, void *dst, size_t sz)
 {
     mach_vm_size_t out = 0;
@@ -422,8 +1007,9 @@ static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, 
     }
     return 0;
 }
+#endif
 
-/* --- Shared Reflex sleep pacing & FG focus-return drain core --- */
+/* --- Shared Reflex telemetry, debug stats & FG focus-return drain core --- */
 static const _Atomic uint64_t *dx12_get_ds_focus_gen_ptr(void)
 {
     uintptr_t p = atomic_load_explicit(&g_ds_focus_gen_ptr, memory_order_acquire);
@@ -438,8 +1024,73 @@ static const _Atomic uint64_t *dx12_get_ds_focus_gen_ptr(void)
     return NULL;
 }
 
+static void insertion_sort_u64(uint64_t *a, uint32_t n)
+{
+    for (uint32_t i = 1; i < n; i++) {
+        uint64_t v = a[i];
+        uint32_t j = i;
+        while (j > 0 && a[j - 1] > v) {
+            a[j] = a[j - 1];
+            j--;
+        }
+        a[j] = v;
+    }
+}
+
+static void dx12_dbg_maybe_flush_stats_locked(uint64_t now)
+{
+    if (g_dbg_stats_start_ns == 0ULL) {
+        g_dbg_stats_start_ns = now;
+        return;
+    }
+    if (now < g_dbg_stats_start_ns || (now - g_dbg_stats_start_ns) < 1000000000ULL) {
+        return;
+    }
+    if (g_dbg_sim_to_gpu_cnt > 0U || g_dbg_jit_sleep_cnt > 0U) {
+        double p50_ms = 0.0, p95_ms = 0.0;
+        if (g_dbg_sim_to_gpu_cnt > 0U) {
+            uint32_t n = (g_dbg_sim_to_gpu_cnt <= DX12_DBG_SAMPLE_CAP)
+                             ? g_dbg_sim_to_gpu_cnt
+                             : DX12_DBG_SAMPLE_CAP;
+            uint64_t sorted[DX12_DBG_SAMPLE_CAP];
+            memcpy(sorted, g_dbg_sim_to_gpu_us, n * sizeof(uint64_t));
+            insertion_sort_u64(sorted, n);
+            p50_ms = (double)sorted[n / 2U] / 1000.0;
+            uint32_t idx95 = (n * 95U) / 100U;
+            if (idx95 >= n) idx95 = n - 1U;
+            p95_ms = (double)sorted[idx95] / 1000.0;
+        }
+        double jit_avg_ms = (g_dbg_jit_sleep_cnt > 0U)
+                                ? ((double)g_dbg_jit_sleep_sum_us / (1000.0 * (double)g_dbg_jit_sleep_cnt))
+                                : 0.0;
+        double gpu_ms = (double)atomic_load_explicit(&g_ewma_gpu_frame_ns, memory_order_relaxed) / 1e6;
+        uint64_t cpu_ns = atomic_load_explicit(&g_ewma_cpu_prep_ns, memory_order_relaxed);
+        double cpu_ms = (double)cpu_ns / 1e6;
+        uint64_t bonus_ns = atomic_load_explicit(&g_bubble_bonus_ns, memory_order_relaxed);
+        double slack_ms = (double)dx12_reflex_compute_slack_ns(cpu_ns, bonus_ns) / 1e6;
+        int32_t inflight = atomic_load_explicit(&g_presents_in_flight, memory_order_relaxed);
+        uint64_t bubbles = atomic_load_explicit(&g_bubble_count, memory_order_relaxed);
+        int boost = atomic_load_explicit(&g_reflex_boost_applied, memory_order_relaxed);
+        uint32_t cur_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_relaxed);
+
+        fprintf(stderr,
+                "[dx12-reflex] stats 1s: sim_to_gpu_p50_ms=%.2f sim_to_gpu_p95_ms=%.2f "
+                "gpu_ms=%.2f cpu_prep_ms=%.2f jit_sleep_ms=%.2f in_flight=%d "
+                "bubbles=%llu boost=%d slack_ms=%.2f minIntervalUs=%u\n",
+                p50_ms, p95_ms, gpu_ms, cpu_ms, jit_avg_ms, (int)inflight,
+                (unsigned long long)bubbles, boost, slack_ms, (unsigned)cur_us);
+        fflush(stderr);
+    }
+    g_dbg_stats_start_ns = now;
+    g_dbg_sim_to_gpu_cnt = 0U;
+    g_dbg_jit_sleep_sum_us = 0ULL;
+    g_dbg_jit_sleep_cnt = 0U;
+}
+
 static void dx12_dbg_maybe_flush_locked(uint64_t now)
 {
+    dx12_dbg_maybe_flush_stats_locked(now);
+
     if (g_dbg_window_start_ns == 0ULL) {
         g_dbg_window_start_ns = now;
         return;
@@ -519,55 +1170,431 @@ static void dx12_dbg_record_present(uint64_t now)
     os_unfair_lock_unlock(&g_dbg_lock);
 }
 
-static void dx12_reflex_pace_now(uint32_t min_us)
+static void dx12_dbg_record_sim_to_gpu(uint64_t now, uint64_t sim_to_gpu_us)
 {
-    if (min_us == 0U) {
-        atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
-        return;
-    }
-
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    uint64_t base_ns = atomic_load_explicit(&g_reflex_next_wake_ns, memory_order_relaxed);
-    uint64_t interval_ns = (uint64_t)min_us * 1000ULL;
-
-    if (base_ns == 0ULL || base_ns > now || now >= base_ns + interval_ns) {
-        atomic_store_explicit(&g_reflex_next_wake_ns, now, memory_order_relaxed);
-        return;
-    }
-
-    uint64_t deadline = base_ns + interval_ns;
-    uint64_t cur_interval_ns = interval_ns;
-    uint32_t cur_us = min_us;
-    for (;;) {
-        cur_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_acquire);
-        if (cur_us == 0U || cur_us < min_us) {
-            atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
-            return;
+    if (!g_debug_enabled) return;
+    os_unfair_lock_lock(&g_dbg_lock);
+    if (sim_to_gpu_us > 0ULL && sim_to_gpu_us < 2000000ULL) {
+        if (g_dbg_sim_to_gpu_cnt < DX12_DBG_SAMPLE_CAP) {
+            g_dbg_sim_to_gpu_us[g_dbg_sim_to_gpu_cnt++] = sim_to_gpu_us;
         }
-        cur_interval_ns = (uint64_t)cur_us * 1000ULL;
-        deadline = base_ns + cur_interval_ns;
-        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (now >= deadline) break;
+    }
+    dx12_dbg_maybe_flush_stats_locked(now);
+    os_unfair_lock_unlock(&g_dbg_lock);
+}
 
-        uint64_t rem = deadline - now;
-        uint64_t step = (rem > DX12_REFLEX_SLEEP_CHUNK_NS) ? DX12_REFLEX_SLEEP_CHUNK_NS : rem;
-        struct timespec ts;
-        ts.tv_sec  = (time_t)(step / 1000000000ULL);
-        ts.tv_nsec = (long)(step % 1000000000ULL);
-        if (nanosleep(&ts, NULL) != 0 && errno != EINTR) {
-            now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+static void dx12_dbg_record_jit_sleep(uint64_t now, uint64_t slept_ns)
+{
+    if (!g_debug_enabled) return;
+    os_unfair_lock_lock(&g_dbg_lock);
+    g_dbg_jit_sleep_sum_us += slept_ns / 1000ULL;
+    g_dbg_jit_sleep_cnt++;
+    dx12_dbg_maybe_flush_stats_locked(now);
+    os_unfair_lock_unlock(&g_dbg_lock);
+}
+
+/* --- Telemetry callbacks invoked from dx12-reflex-metal4-arm64.m (or unit tests) --- */
+void dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t submit_ns)
+{
+    uint64_t prev_sub = atomic_exchange_explicit(&g_last_present_submit_ns, submit_ns,
+                                                 memory_order_acq_rel);
+    /* If no present was submitted for > 500 ms (loading/pause/Cmd+Tab), reset any
+     * stale in-flight count before incrementing for this new frame. */
+    if (prev_sub != 0ULL && submit_ns > prev_sub &&
+        (submit_ns - prev_sub) >= DX12_REFLEX_SUBMIT_STALE_NS) {
+        atomic_store_explicit(&g_presents_in_flight, 0, memory_order_release);
+    }
+
+    int cur = atomic_load_explicit(&g_presents_in_flight, memory_order_acquire);
+    while (cur < DX12_REFLEX_MAX_IN_FLIGHT) {
+        int next = (cur < 0) ? 1 : (cur + 1);
+        if (atomic_compare_exchange_weak_explicit(&g_presents_in_flight, &cur, next,
+                                                  memory_order_acq_rel, memory_order_acquire)) {
             break;
         }
     }
 
-    /* Phase-lock to deadline for drift-free pacing, clamping large overshoots so a
-     * stall or background->foreground drop never triggers an uncapped catch-up burst. */
-    uint64_t next_base = (now >= deadline && (now - deadline) <= (cur_interval_ns / 2ULL))
-                             ? deadline
-                             : now;
-    atomic_store_explicit(&g_reflex_next_wake_ns, next_base, memory_order_relaxed);
+    os_unfair_lock_lock(&g_telemetry_lock);
+    PendingFrameRecord rec;
+    if (g_cpu_q_head != g_cpu_q_tail) {
+        rec = g_cpu_frame_q[g_cpu_q_head & (DX12_CPU_FRAME_Q_SZ - 1U)];
+        g_cpu_q_head++;
+    } else {
+        memset(&rec, 0, sizeof(rec));
+        rec.frame_id = atomic_fetch_add_explicit(&g_frame_id_counter, 1ULL, memory_order_relaxed);
+        uint64_t sim = atomic_exchange_explicit(&g_pending_sim_start_ns, 0ULL, memory_order_acq_rel);
+        rec.has_sleep_sim = (sim != 0ULL && sim <= submit_ns) ? 1U : 0U;
+        rec.sim_start_ns = rec.has_sleep_sim ? sim : submit_ns;
+        rec.present_start_ns = submit_ns;
+        rec.present_end_ns = submit_ns;
+        rec.jit_slept = (uint8_t)atomic_exchange_explicit(&g_pending_jit_slept, 0U, memory_order_acq_rel);
+    }
+    rec.gpu_submit_ns = submit_ns;
+    rec.submit_seq = submit_seq;
+    g_inflight_frames[submit_seq & (DX12_INFLIGHT_RING_SZ - 1U)] = rec;
+    os_unfair_lock_unlock(&g_telemetry_lock);
 }
 
+void dx12_reflex_on_gpu_render_probe(uint64_t epoch, uint64_t gpu_start_ns, uint64_t gpu_end_ns)
+{
+    if (epoch == 0ULL || gpu_start_ns == 0ULL || gpu_end_ns <= gpu_start_ns) return;
+    uint64_t dur = gpu_end_ns - gpu_start_ns;
+    /* Ignore trivial (<50 us) empty CommitSignalFeedback / CommitDrainFeedback fence CBs. */
+    if (dur < DX12_MIN_RENDER_CB_NS || dur > 500000000ULL) return;
+
+    os_unfair_lock_lock(&g_telemetry_lock);
+    RenderProbeSlot *slot = &g_render_probes[epoch & (DX12_INFLIGHT_RING_SZ - 1U)];
+    if (slot->epoch != epoch) {
+        slot->epoch = epoch;
+        slot->count = 0U;
+    }
+    if (slot->count < DX12_RENDER_PROBE_MAX_PER_EPOCH) {
+        slot->starts_ns[slot->count++] = gpu_start_ns;
+    }
+    os_unfair_lock_unlock(&g_telemetry_lock);
+
+    /* Mark epoch complete only when this probe is causally post-Sleep (or on a
+     * non-Sleep game), so an early pre-Sleep cleanup CB never blocks probing the
+     * real frame render CBs. */
+    uint64_t last_sleep = atomic_load_explicit(&g_reflex_last_sleep_ns, memory_order_acquire);
+    uint64_t pend_sim = atomic_load_explicit(&g_pending_sim_start_ns, memory_order_acquire);
+    if (last_sleep == 0ULL || (pend_sim != 0ULL && gpu_start_ns >= pend_sim)) {
+        atomic_store_explicit(&g_render_probe_done_epoch, epoch, memory_order_release);
+    }
+}
+
+int dx12_reflex_epoch_has_render_probe(uint64_t epoch)
+{
+    if (epoch == 0ULL) return 0;
+    return (atomic_load_explicit(&g_render_probe_done_epoch, memory_order_acquire) == epoch) ? 1 : 0;
+}
+
+void dx12_reflex_on_gpu_present_completed_ex(uint64_t submit_seq,
+                                             uint64_t render_start_ns,
+                                             uint64_t present_start_ns,
+                                             uint64_t gpu_end_ns,
+                                             int had_error)
+{
+    /* Saturating decrement: presents_in_flight can NEVER drift negative. */
+    int cur = atomic_load_explicit(&g_presents_in_flight, memory_order_acquire);
+    while (cur > 0) {
+        if (atomic_compare_exchange_weak_explicit(&g_presents_in_flight, &cur, cur - 1,
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
+
+    if (had_error || gpu_end_ns == 0ULL) {
+        return;
+    }
+
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t sim_to_gpu_us = 0ULL;
+
+    os_unfair_lock_lock(&g_telemetry_lock);
+
+    PendingFrameRecord rec = g_inflight_frames[submit_seq & (DX12_INFLIGHT_RING_SZ - 1U)];
+    int have_rec = (rec.submit_seq == submit_seq && submit_seq != 0ULL);
+
+    /* Causal lower bound for render-start probes: strictly reject any pre-Sleep
+     * leftover CB from the previous frame, while keeping pure non-Sleep / single-
+     * frame probes valid. */
+    uint64_t min_allowed_render_ns = 0ULL;
+    if (have_rec && rec.sim_start_ns > 0ULL &&
+        (rec.has_sleep_sim || rec.sim_start_ns < rec.present_start_ns)) {
+        min_allowed_render_ns = rec.sim_start_ns;
+    }
+
+    /* If caller did not pass an explicit render_start_ns, select the earliest
+     * causally-valid real (>=50 us) render probe recorded for this frame epoch. */
+    if (render_start_ns == 0ULL && submit_seq != 0ULL) {
+        RenderProbeSlot *pslot = &g_render_probes[submit_seq & (DX12_INFLIGHT_RING_SZ - 1U)];
+        if (pslot->epoch == submit_seq && pslot->count > 0U) {
+            uint64_t best = 0ULL;
+            for (uint32_t i = 0; i < pslot->count && i < DX12_RENDER_PROBE_MAX_PER_EPOCH; i++) {
+                uint64_t cand = pslot->starts_ns[i];
+                if (cand == 0ULL || cand > gpu_end_ns) continue;
+                if ((gpu_end_ns - cand) > 500000000ULL) continue;
+                if (min_allowed_render_ns != 0ULL && cand < min_allowed_render_ns) continue;
+                if (best == 0ULL || cand < best) best = cand;
+            }
+            render_start_ns = best;
+        }
+    }
+
+    /* Validate candidate render_start_ns causally against rec.sim_start_ns so an
+     * earlier frame's stray post-Present fence CB can never poison GPUStartTime. */
+    int present_valid = (present_start_ns > 0ULL && present_start_ns <= gpu_end_ns &&
+                         (gpu_end_ns - present_start_ns) <= 500000000ULL);
+    int render_valid  = (render_start_ns > 0ULL && render_start_ns <= gpu_end_ns &&
+                         (gpu_end_ns - render_start_ns) <= 500000000ULL &&
+                         !(min_allowed_render_ns != 0ULL && render_start_ns < min_allowed_render_ns));
+
+    uint64_t gpu_start_ns = 0ULL;
+    if (render_valid) {
+        gpu_start_ns = (present_valid && present_start_ns < render_start_ns)
+                           ? present_start_ns
+                           : render_start_ns;
+    } else if (present_valid) {
+        gpu_start_ns = present_start_ns;
+    } else {
+        os_unfair_lock_unlock(&g_telemetry_lock);
+        return;
+    }
+
+    uint64_t gpu_dur_ns = gpu_end_ns - gpu_start_ns;
+    if (gpu_dur_ns > 500000000ULL) {
+        os_unfair_lock_unlock(&g_telemetry_lock);
+        return;
+    }
+
+    /* Update rolling EWMA gpu_frame_ns (alpha = 1/8, fast-seed first valid sample). */
+    if (gpu_dur_ns >= 100000ULL && gpu_dur_ns <= 250000000ULL) {
+        uint64_t prev_ewma = atomic_load_explicit(&g_ewma_gpu_frame_ns, memory_order_relaxed);
+        uint64_t next_ewma = (prev_ewma == 0ULL) ? gpu_dur_ns : ((prev_ewma * 7ULL + gpu_dur_ns) / 8ULL);
+        atomic_store_explicit(&g_ewma_gpu_frame_ns, next_ewma, memory_order_release);
+    }
+
+    /* Adaptive GPU bubble detection:
+     * Only nudge slack upward when JIT sleep actually slept on this frame and left
+     * a GPU idle bubble (> 300 us, < 50 ms). Gently decay back down whenever GPU
+     * remains saturated so we hold 0% FPS loss at minimal queue depth. */
+    uint64_t prev_end = g_prev_completed_gpu_end_ns;
+    if (prev_end != 0ULL) {
+        uint64_t bonus = atomic_load_explicit(&g_bubble_bonus_ns, memory_order_relaxed);
+        if (gpu_start_ns > prev_end + DX12_REFLEX_BUBBLE_THRESH_NS) {
+            uint64_t gap = gpu_start_ns - prev_end;
+            if (have_rec && rec.jit_slept && gap < DX12_REFLEX_BUBBLE_MAX_GAP_NS) {
+                atomic_fetch_add_explicit(&g_bubble_count, 1ULL, memory_order_relaxed);
+                bonus += DX12_REFLEX_BUBBLE_STEP_UP_NS;
+                if (bonus > DX12_REFLEX_BUBBLE_BONUS_MAX_NS) {
+                    bonus = DX12_REFLEX_BUBBLE_BONUS_MAX_NS;
+                }
+                atomic_store_explicit(&g_bubble_bonus_ns, bonus, memory_order_release);
+            }
+        } else if (bonus > 0ULL) {
+            bonus = (bonus > DX12_REFLEX_BUBBLE_STEP_DN_NS)
+                        ? (bonus - DX12_REFLEX_BUBBLE_STEP_DN_NS)
+                        : 0ULL;
+            atomic_store_explicit(&g_bubble_bonus_ns, bonus, memory_order_release);
+        }
+    }
+
+    if (gpu_end_ns > g_prev_completed_gpu_end_ns) {
+        g_prev_completed_gpu_end_ns = gpu_end_ns;
+    }
+    atomic_store_explicit(&g_last_gpu_end_ns, g_prev_completed_gpu_end_ns, memory_order_release);
+    atomic_store_explicit(&g_last_gpu_feedback_ns, now, memory_order_release);
+    atomic_fetch_add_explicit(&g_gpu_feedback_count, 1ULL, memory_order_relaxed);
+
+    /* Populate 64-frame rolling NVAPI NV_LATENCY_RESULT_PARAMS entry (microseconds). */
+    NvLatencyFrameReport rep;
+    memset(&rep, 0, sizeof(rep));
+    uint64_t gpu_start_us = gpu_start_ns / 1000ULL;
+    uint64_t gpu_end_us   = gpu_end_ns / 1000ULL;
+    uint64_t submit_us    = (have_rec && rec.gpu_submit_ns > 0ULL) ? (rec.gpu_submit_ns / 1000ULL) : gpu_start_us;
+    uint64_t pres_start_us = (have_rec && rec.present_start_ns > 0ULL) ? (rec.present_start_ns / 1000ULL) : submit_us;
+    uint64_t pres_end_us   = (have_rec && rec.present_end_ns >= rec.present_start_ns && rec.present_end_ns > 0ULL)
+                                 ? (rec.present_end_ns / 1000ULL)
+                                 : pres_start_us;
+    uint64_t sim_start_us  = (have_rec && rec.sim_start_ns > 0ULL) ? (rec.sim_start_ns / 1000ULL) : pres_start_us;
+
+    /* Keep timestamps monotonically ordered for NVAPI consumers, including normal
+     * split-queue DX12 frames where GPU rendering starts before Present1(). */
+    if (gpu_start_us > gpu_end_us) gpu_start_us = gpu_end_us;
+    if (sim_start_us > gpu_start_us) sim_start_us = gpu_start_us;
+    if (sim_start_us > pres_start_us) sim_start_us = pres_start_us;
+    if (pres_start_us > gpu_end_us) pres_start_us = gpu_end_us;
+    if (pres_end_us < pres_start_us) pres_end_us = pres_start_us;
+    if (pres_end_us > gpu_end_us) pres_end_us = gpu_end_us;
+
+    uint64_t drv_end_us = submit_us;
+    if (drv_end_us > gpu_start_us) drv_end_us = gpu_start_us;
+    if (drv_end_us < sim_start_us) drv_end_us = sim_start_us;
+    uint64_t drv_start_us = (pres_start_us <= drv_end_us) ? pres_start_us : sim_start_us;
+    if (drv_start_us < sim_start_us) drv_start_us = sim_start_us;
+    if (drv_start_us > drv_end_us) drv_start_us = drv_end_us;
+
+    rep.frameID                = have_rec ? rec.frame_id : submit_seq;
+    rep.inputSampleTime        = sim_start_us;
+    rep.simStartTime           = sim_start_us;
+    rep.simEndTime             = pres_start_us;
+    rep.renderSubmitStartTime  = sim_start_us;
+    rep.renderSubmitEndTime    = pres_start_us;
+    rep.presentStartTime       = pres_start_us;
+    rep.presentEndTime         = pres_end_us;
+    rep.driverStartTime        = drv_start_us;
+    rep.driverEndTime          = drv_end_us;
+    rep.osRenderQueueStartTime = drv_end_us;
+    rep.osRenderQueueEndTime   = gpu_start_us;
+    rep.gpuRenderStartTime     = gpu_start_us;
+    rep.gpuRenderEndTime       = gpu_end_us;
+    uint64_t active_us = (gpu_end_us >= gpu_start_us) ? (gpu_end_us - gpu_start_us) : 0ULL;
+    rep.gpuActiveRenderTimeUs = (active_us > UINT32_MAX) ? UINT32_MAX : (uint32_t)active_us;
+    uint64_t frame_us = (prev_end != 0ULL && gpu_end_ns >= prev_end)
+                            ? ((gpu_end_ns - prev_end) / 1000ULL)
+                            : active_us;
+    rep.gpuFrameTimeUs = (frame_us > UINT32_MAX) ? UINT32_MAX : (uint32_t)frame_us;
+
+    g_lat_ring[g_lat_ring_head & (DX12_LATENCY_RING_SZ - 1U)] = rep;
+    g_lat_ring_head++;
+    if (g_lat_ring_count < DX12_LATENCY_RING_SZ) {
+        g_lat_ring_count++;
+    }
+
+    if (gpu_end_us >= sim_start_us) {
+        sim_to_gpu_us = gpu_end_us - sim_start_us;
+    }
+
+    os_unfair_lock_unlock(&g_telemetry_lock);
+
+    if (g_debug_enabled && sim_to_gpu_us > 0ULL) {
+        dx12_dbg_record_sim_to_gpu(now, sim_to_gpu_us);
+    }
+}
+
+void dx12_reflex_on_gpu_present_completed(uint64_t submit_seq,
+                                          uint64_t gpu_start_ns,
+                                          uint64_t gpu_end_ns,
+                                          int had_error)
+{
+    dx12_reflex_on_gpu_present_completed_ex(submit_seq, 0ULL, gpu_start_ns,
+                                            gpu_end_ns, had_error);
+}
+
+void dx12_reflex_on_app_active_changed(int is_active)
+{
+    int norm = is_active ? 1 : 0;
+    int prev = atomic_exchange_explicit(&g_app_active, norm, memory_order_acq_rel);
+    if (!norm) {
+        /* Resigning focus: immediately restore Mach QoS boost & clear stale anchors. */
+        atomic_store_explicit(&g_presents_in_flight, 0, memory_order_release);
+        atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
+        dx12_reflex_sync_task_boost();
+    } else if (prev == 0) {
+        /* Regaining focus: clear stale wake anchor & re-apply boost if requested. */
+        atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
+        dx12_reflex_sync_task_boost();
+    }
+}
+
+void dx12_reflex_on_thermal_state_changed(int thermal_state)
+{
+    if (thermal_state < 0) thermal_state = 0;
+    if (thermal_state > 3) thermal_state = 3;
+    int prev = atomic_exchange_explicit(&g_thermal_state, thermal_state, memory_order_acq_rel);
+    if (prev != thermal_state && g_thermal_cap_enabled) {
+        recompute_effective_min_interval();
+        if (g_debug_enabled) {
+            fprintf(stderr, "[dx12-reflex] thermal state %d->%d effective minIntervalUs=%u\n",
+                    prev, thermal_state,
+                    (unsigned)atomic_load_explicit(&g_reflex_min_interval_us, memory_order_acquire));
+            fflush(stderr);
+        }
+    }
+}
+
+void dx12_reflex_on_display_hz_updated(uint32_t hz)
+{
+    if (hz < 24U || hz > 480U) return;
+    if (atomic_load_explicit(&g_display_hz_env_locked, memory_order_acquire)) return;
+    atomic_store_explicit(&g_display_hz, hz, memory_order_release);
+    atomic_store_explicit(&g_display_hz_known, 1, memory_order_release);
+    recompute_effective_min_interval();
+}
+
+/* --- Unified Reflex Pacing Core (FPS cap + JIT GPU Backpressure) --- */
+static int dx12_reflex_pace_now(uint32_t min_us, int allow_jit)
+{
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t base_ns = 0ULL;
+    uint64_t interval_ns = (uint64_t)min_us * 1000ULL;
+    uint64_t fps_deadline = 0ULL;
+
+    if (min_us == 0U) {
+        atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
+    } else {
+        base_ns = atomic_load_explicit(&g_reflex_next_wake_ns, memory_order_relaxed);
+        if (base_ns == 0ULL || base_ns > now || now >= base_ns + interval_ns) {
+            atomic_store_explicit(&g_reflex_next_wake_ns, now, memory_order_relaxed);
+            base_ns = 0ULL;
+        } else {
+            fps_deadline = base_ns + interval_ns;
+        }
+    }
+
+    int used_jit = 0;
+    uint64_t target_ns = fps_deadline;
+    if (allow_jit && g_jit_enabled) {
+        uint64_t last_fg = atomic_load_explicit(&g_reflex_last_fg_ns, memory_order_acquire);
+        int fg_active = (last_fg != 0ULL && now >= last_fg &&
+                         (now - last_fg) < DX12_REFLEX_YIELD_WINDOW_NS);
+        Dx12JitInputs jin;
+        jin.now_ns                 = now;
+        jin.fps_cap_deadline_ns    = fps_deadline;
+        jin.low_latency_mode       = atomic_load_explicit(&g_reflex_low_latency, memory_order_acquire);
+        jin.jit_enabled            = g_jit_enabled;
+        jin.jit_depth              = g_jit_depth;
+        jin.app_active             = atomic_load_explicit(&g_app_active, memory_order_acquire);
+        jin.fg_active              = fg_active;
+        jin.presents_in_flight     = atomic_load_explicit(&g_presents_in_flight, memory_order_acquire);
+        jin.last_gpu_end_ns        = atomic_load_explicit(&g_last_gpu_end_ns, memory_order_acquire);
+        jin.last_gpu_feedback_ns   = atomic_load_explicit(&g_last_gpu_feedback_ns, memory_order_acquire);
+        jin.last_present_submit_ns = atomic_load_explicit(&g_last_present_submit_ns, memory_order_acquire);
+        jin.gpu_frame_ns           = atomic_load_explicit(&g_ewma_gpu_frame_ns, memory_order_acquire);
+        jin.cpu_prep_ns            = atomic_load_explicit(&g_ewma_cpu_prep_ns, memory_order_acquire);
+        jin.bubble_bonus_ns        = atomic_load_explicit(&g_bubble_bonus_ns, memory_order_acquire);
+        target_ns = dx12_reflex_compute_jit_wake_ns(&jin, &used_jit);
+    }
+
+    if (target_ns == 0ULL || now >= target_ns) {
+        if (allow_jit && g_debug_enabled) {
+            dx12_dbg_record_jit_sleep(now, 0ULL);
+        }
+        return 0;
+    }
+
+    uint64_t sleep_start = now;
+    uint64_t end_now = now;
+    uint64_t cur_interval_ns = interval_ns;
+    uint64_t final_deadline = target_ns;
+    int completed = dx12_reflex_sleep_until_ns(target_ns, base_ns, min_us,
+                                               fps_deadline, used_jit,
+                                               &end_now, &cur_interval_ns,
+                                               &final_deadline);
+    if (!completed) {
+        if (min_us > 0U && atomic_load_explicit(&g_reflex_min_interval_us, memory_order_acquire) < min_us) {
+            atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
+        }
+        if (used_jit && g_debug_enabled && end_now > sleep_start) {
+            dx12_dbg_record_jit_sleep(end_now, end_now - sleep_start);
+        }
+        return used_jit;
+    }
+
+    if (used_jit) {
+        if (min_us > 0U) {
+            atomic_store_explicit(&g_reflex_next_wake_ns, end_now, memory_order_relaxed);
+        }
+        if (g_debug_enabled && end_now > sleep_start) {
+            dx12_dbg_record_jit_sleep(end_now, end_now - sleep_start);
+        }
+        return 1;
+    }
+
+    /* Phase-lock to deadline for drift-free FPS-cap pacing, clamping large overshoots
+     * so a stall or background->foreground drop never triggers an uncapped burst. */
+    if (min_us > 0U) {
+        uint64_t next_base = (end_now >= final_deadline &&
+                              (end_now - final_deadline) <= (cur_interval_ns / 2ULL))
+                                 ? final_deadline
+                                 : end_now;
+        atomic_store_explicit(&g_reflex_next_wake_ns, next_base, memory_order_relaxed);
+    }
+    return 0;
+}
+
+/* --- Hooked NvAPI & DXGI / MetalFX C entry points --- */
 int32_t dx12_nvapi_set_sleep_mode_c(void *dev, const void *params_ptr)
 {
     (void)dev;
@@ -576,19 +1603,43 @@ int32_t dx12_nvapi_set_sleep_mode_c(void *dev, const void *params_ptr)
     memcpy(&ver, params_ptr, sizeof(ver));
     if (ver != DX12_NV_SET_SLEEP_MODE_PARAMS_VER1) return -1;
 
+#if defined(__aarch64__) && !defined(SIL_REFLEX_UNIT_TEST)
+    dx12_reflex_metal_ensure_armed();
+#endif
+
     NvSetSleepModeParamsV1 p;
     memcpy(&p, params_ptr, sizeof(p));
 
     uint32_t raw_us = p.minimumIntervalUs;
     if (raw_us > DX12_REFLEX_MAX_INTERVAL_US) raw_us = DX12_REFLEX_MAX_INTERVAL_US;
-    uint32_t ll = p.bLowLatencyMode ? 1U : 0U;
-    uint32_t eff_us = ll ? raw_us : 0U;
 
+    /* 500 FPS splash-screen clamp (e.g. BO7 2000 us burst -> display refresh interval).
+     * Store raw unclamped interval in g_reflex_base_min_us so later display-Hz or
+     * thermal-state updates recompute cleanly without getting stuck at 60 Hz fallback. */
+    uint32_t ll = p.bLowLatencyMode ? 1U : 0U;
+    uint32_t boost = (ll && p.bLowLatencyBoost) ? 1U : 0U;
+    uint32_t raw_base_us = ll ? raw_us : 0U;
+    uint32_t hz = query_display_hz_c();
+
+    os_unfair_lock_lock(&g_cap_lock);
+    uint32_t cur_hz = atomic_load_explicit(&g_display_hz, memory_order_acquire);
+    if (cur_hz >= 24U && cur_hz <= 480U) hz = cur_hz;
+    uint32_t clamped_us = dx12_reflex_apply_splash_clamp_us(raw_base_us, hz, g_splash_clamp_enabled);
+    int thermal = atomic_load_explicit(&g_thermal_state, memory_order_acquire);
+    uint32_t eff_us = dx12_reflex_apply_thermal_cap_us(clamped_us, hz, thermal, g_thermal_cap_enabled);
+
+    atomic_store_explicit(&g_reflex_base_min_us, raw_base_us, memory_order_release);
     uint32_t prev_us = atomic_exchange_explicit(&g_reflex_min_interval_us, eff_us, memory_order_acq_rel);
     uint32_t prev_ll = atomic_exchange_explicit(&g_reflex_low_latency, ll, memory_order_acq_rel);
+    uint32_t prev_boost = atomic_exchange_explicit(&g_reflex_boost_req, boost, memory_order_acq_rel);
+
     if (eff_us == 0U || eff_us < prev_us) {
         atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
     }
+    os_unfair_lock_unlock(&g_cap_lock);
+
+    dx12_reflex_sync_task_boost();
+    dx12_reflex_sync_thread_qos();
 
     /* Zero-false-positive focus-return trigger: cap dropped out of >=50 ms
      * (<=20 FPS MaxFpsOutOfFocus) after FG was already active in this session. */
@@ -599,10 +1650,11 @@ int32_t dx12_nvapi_set_sleep_mode_c(void *dev, const void *params_ptr)
         atomic_store_explicit(&g_fg_focus_drain_pending, 1U, memory_order_release);
     }
 
-    if (g_debug_enabled && (eff_us != prev_us || ll != prev_ll)) {
-        fprintf(stderr, "[dx12-reflex] Reflex SetSleepMode lowLatency=%u boost=%u minIntervalUs=%u->%u\n",
+    if (g_debug_enabled && (eff_us != prev_us || ll != prev_ll || boost != prev_boost)) {
+        fprintf(stderr,
+                "[dx12-reflex] Reflex SetSleepMode lowLatency=%u boost=%u rawUs=%u minIntervalUs=%u->%u hz=%u\n",
                 (unsigned)p.bLowLatencyMode, (unsigned)p.bLowLatencyBoost,
-                (unsigned)prev_us, (unsigned)eff_us);
+                (unsigned)raw_us, (unsigned)prev_us, (unsigned)eff_us, (unsigned)hz);
         fflush(stderr);
     }
     return 0;
@@ -643,6 +1695,11 @@ int32_t dx12_nvapi_get_sleep_status_c(void *dev, void *params_ptr)
 int32_t dx12_nvapi_sleep_c(void *dev)
 {
     (void)dev;
+#if defined(__aarch64__) && !defined(SIL_REFLEX_UNIT_TEST)
+    dx12_reflex_metal_ensure_armed();
+#endif
+    dx12_reflex_sync_thread_qos();
+
     atomic_store_explicit(&g_reflex_last_sleep_ns,
                           clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
                           memory_order_release);
@@ -652,8 +1709,8 @@ int32_t dx12_nvapi_sleep_c(void *dev)
             if (min_us > 0U) {
                 atomic_store_explicit(&g_reflex_sleep_paced_logged, 1U, memory_order_relaxed);
             }
-            fprintf(stderr, "[dx12-reflex] Reflex Sleep first hit (minIntervalUs=%u)\n",
-                    (unsigned)min_us);
+            fprintf(stderr, "[dx12-reflex] Reflex Sleep first hit (minIntervalUs=%u jit=%d)\n",
+                    (unsigned)min_us, g_jit_enabled);
             fflush(stderr);
         } else if (min_us > 0U &&
                    atomic_exchange_explicit(&g_reflex_sleep_paced_logged, 1U, memory_order_relaxed) == 0U) {
@@ -662,10 +1719,41 @@ int32_t dx12_nvapi_sleep_c(void *dev)
             fflush(stderr);
         }
     }
-    dx12_reflex_pace_now(min_us);
-    atomic_store_explicit(&g_reflex_last_sleep_ns,
-                          clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
-                          memory_order_release);
+
+    int jit_slept = dx12_reflex_pace_now(min_us, 1);
+
+    uint64_t exit_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    atomic_store_explicit(&g_reflex_last_sleep_ns, exit_ns, memory_order_release);
+    atomic_store_explicit(&g_pending_sim_start_ns, exit_ns, memory_order_release);
+    atomic_store_explicit(&g_pending_jit_slept, jit_slept ? 1U : 0U, memory_order_release);
+    return 0;
+}
+
+int32_t dx12_nvapi_get_latency_c(void *dev, void *params_ptr)
+{
+    (void)dev;
+    if (!params_ptr) return -1;
+    uint32_t ver = 0;
+    memcpy(&ver, params_ptr, sizeof(ver));
+    /* Fail-closed: never touch caller buffer if struct version is unexpected. */
+    if (ver != DX12_NV_LATENCY_RESULT_PARAMS_VER1) return -1;
+
+    NvLatencyResultParamsV1 *out = (NvLatencyResultParamsV1 *)params_ptr;
+    memset(out->frameReport, 0, sizeof(out->frameReport));
+
+    os_unfair_lock_lock(&g_telemetry_lock);
+    uint32_t count = g_lat_ring_count;
+    if (count > DX12_LATENCY_RING_SZ) count = DX12_LATENCY_RING_SZ;
+    if (count > 0U) {
+        /* Arrange chronologically with newest completed frame at index 63. */
+        uint32_t start_dst = DX12_LATENCY_RING_SZ - count;
+        uint32_t oldest_idx = (g_lat_ring_head - count) & (DX12_LATENCY_RING_SZ - 1U);
+        for (uint32_t i = 0; i < count; i++) {
+            out->frameReport[start_dst + i] =
+                g_lat_ring[(oldest_idx + i) & (DX12_LATENCY_RING_SZ - 1U)];
+        }
+    }
+    os_unfair_lock_unlock(&g_telemetry_lock);
     return 0;
 }
 
@@ -759,46 +1847,107 @@ void dx12_reflex_note_fg_c(void)
     }
 }
 
+void dx12_reflex_present_head_c(void)
+{
+    /* Strictly non-blocking: records Present1 entry for cpu_prep_ns EWMA &
+     * NVAPI presentStartTime BEFORE original DXGISwapChain::Present1 runs. */
+#if defined(__aarch64__) && !defined(SIL_REFLEX_UNIT_TEST)
+    dx12_reflex_metal_ensure_armed();
+#endif
+    dx12_reflex_sync_thread_qos();
+
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t sim_start = atomic_exchange_explicit(&g_pending_sim_start_ns, 0ULL, memory_order_acq_rel);
+    uint8_t  has_sleep_sim = (sim_start != 0ULL && now >= sim_start) ? 1U : 0U;
+    uint32_t jit_slept = atomic_exchange_explicit(&g_pending_jit_slept, 0U, memory_order_acq_rel);
+    uint64_t prev_head = atomic_exchange_explicit(&g_last_present_head_ns, now, memory_order_acq_rel);
+
+    if (sim_start != 0ULL && now > sim_start) {
+        uint64_t prep_ns = now - sim_start;
+        if (prep_ns >= 100000ULL && prep_ns <= 100000000ULL) {
+            uint64_t prev_ewma = atomic_load_explicit(&g_ewma_cpu_prep_ns, memory_order_relaxed);
+            uint64_t next_ewma;
+            if (prev_ewma == 0ULL) {
+                next_ewma = prep_ns;
+            } else if (prep_ns > prev_ewma) {
+                /* Asymmetric EWMA: faster attack (1/4) prevents CPU-spike GPU bubbles. */
+                next_ewma = (prev_ewma * 3ULL + prep_ns) / 4ULL;
+            } else {
+                next_ewma = (prev_ewma * 7ULL + prep_ns) / 8ULL;
+            }
+            atomic_store_explicit(&g_ewma_cpu_prep_ns, next_ewma, memory_order_release);
+        }
+    } else if (sim_start == 0ULL) {
+        sim_start = (prev_head != 0ULL && now >= prev_head && (now - prev_head) < 250000000ULL)
+                        ? prev_head
+                        : now;
+    }
+
+    PendingFrameRecord rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.frame_id = atomic_fetch_add_explicit(&g_frame_id_counter, 1ULL, memory_order_relaxed);
+    rec.sim_start_ns = sim_start;
+    rec.present_start_ns = now;
+    rec.present_end_ns = now;
+    rec.jit_slept = (uint8_t)(jit_slept ? 1U : 0U);
+    rec.has_sleep_sim = has_sleep_sim;
+
+    os_unfair_lock_lock(&g_telemetry_lock);
+    if ((g_cpu_q_tail - g_cpu_q_head) >= DX12_CPU_FRAME_Q_SZ) {
+        g_cpu_q_head++; /* drop oldest unmatched CPU record */
+    }
+    g_cpu_frame_q[g_cpu_q_tail & (DX12_CPU_FRAME_Q_SZ - 1U)] = rec;
+    g_cpu_q_tail++;
+    os_unfair_lock_unlock(&g_telemetry_lock);
+}
+
 void dx12_reflex_present_tail_c(void)
 {
-    uint64_t now = 0ULL;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+    /* Stamp Present1 completion timestamp on the latest CPU frame record. */
+    os_unfair_lock_lock(&g_telemetry_lock);
+    if (g_cpu_q_tail != g_cpu_q_head) {
+        PendingFrameRecord *last = &g_cpu_frame_q[(g_cpu_q_tail - 1U) & (DX12_CPU_FRAME_Q_SZ - 1U)];
+        if (now >= last->present_start_ns) {
+            last->present_end_ns = now;
+        }
+    }
+    os_unfair_lock_unlock(&g_telemetry_lock);
+
     if (g_debug_enabled) {
-        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         dx12_dbg_record_present(now);
     }
 
     uint32_t min_us = atomic_load_explicit(&g_reflex_min_interval_us, memory_order_acquire);
-    if (min_us == 0U) return;
+    int allow_present_jit = g_auto_present_jit && g_jit_enabled &&
+                            (atomic_load_explicit(&g_reflex_low_latency, memory_order_acquire) != 0U);
+    if (min_us == 0U && !allow_present_jit) return;
 
     /* Yield while NvAPI_D3D_Sleep fired within last 500 ms (zero double-sleep). */
     uint64_t last_slp = atomic_load_explicit(&g_reflex_last_sleep_ns, memory_order_acquire);
-    if (last_slp != 0ULL) {
-        if (now == 0ULL) now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (now >= last_slp && (now - last_slp) < DX12_REFLEX_YIELD_WINDOW_NS) {
-            return;
-        }
+    if (last_slp != 0ULL && now >= last_slp && (now - last_slp) < DX12_REFLEX_YIELD_WINDOW_NS) {
+        return;
     }
 
     /* Yield while Metal 3/4 DLSS Frame Generation (sl.dlss_g.dll) is active
      * (within last 500 ms) so 2x Present1 calls never half-cap FG output. */
     uint64_t last_fg = atomic_load_explicit(&g_reflex_last_fg_ns, memory_order_acquire);
-    if (last_fg != 0ULL) {
-        if (now == 0ULL) now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (now >= last_fg && (now - last_fg) < DX12_REFLEX_YIELD_WINDOW_NS) {
-            atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
-            return;
-        }
+    if (last_fg != 0ULL && now >= last_fg && (now - last_fg) < DX12_REFLEX_YIELD_WINDOW_NS) {
+        atomic_store_explicit(&g_reflex_next_wake_ns, 0ULL, memory_order_relaxed);
+        return;
     }
 
-    if (g_debug_enabled &&
+    if (g_debug_enabled && min_us > 0U &&
         atomic_exchange_explicit(&g_reflex_present_paced_logged, 1U, memory_order_relaxed) == 0U) {
         fprintf(stderr, "[dx12-reflex] Reflex Present1 tail pacing active (minIntervalUs=%u)\n",
                 (unsigned)min_us);
         fflush(stderr);
     }
-    dx12_reflex_pace_now(min_us);
+    (void)dx12_reflex_pace_now(min_us, allow_present_jit);
 }
 
+#if !defined(SIL_REFLEX_UNIT_TEST)
 /* --- Architecture-specific D3DMetal hook installers --- */
 #if defined(__aarch64__)
 static void make_arm64_detour(uint32_t out[4], uint64_t target)
@@ -874,6 +2023,42 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         (void)patch_bytes(p_get, (const uint8_t *)expected_get, sizeof(patch_get), 1);
         (void)patch_bytes(p_set, (const uint8_t *)expected_set, sizeof(patch_set), 1);
         return;
+    }
+
+    /* Optional fail-closed hook for NvAPI_D3D_GetLatency (60-byte bzero stub). */
+    int get_lat_hooked = 0;
+    uint64_t p_get_lat = find_macho_sym(
+        mh, slide, "__ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS");
+    if (p_get_lat) {
+        static const uint32_t expected_gl_head[8] = {
+            0xb9400028U, /* ldr   w8, [x1] */
+            0x51404d08U, /* sub   w8, w8, #0x13, lsl #12 */
+            0x7130a11fU, /* cmp   w8, #0xc28 */
+            0x54000141U, /* b.ne  +0x28 */
+            0xf81e0ff2U, /* str   x18, [sp, #-0x20]! */
+            0xa9017bfdU, /* stp   x29, x30, [sp, #0x10] */
+            0x91002020U, /* add   x0, x1, #0x8 */
+            0x52878001U  /* mov   w1, #0x3c00 */
+        };
+        static const uint32_t expected_gl_tail[6] = {
+            0x52800000U, /* mov   w0, #0x0 */
+            0xa9417bfdU, /* ldp   x29, x30, [sp, #0x10] */
+            0xf84207f2U, /* ldr   x18, [sp], #0x20 */
+            0xd65f03c0U, /* ret */
+            0x12800000U, /* mov   w0, #-0x1 */
+            0xd65f03c0U  /* ret */
+        };
+        uint32_t got_gl[15];
+        if (safe_read(p_get_lat, got_gl, sizeof(got_gl)) &&
+            memcmp(got_gl, expected_gl_head, sizeof(expected_gl_head)) == 0 &&
+            (got_gl[8] & 0xFC000000U) == 0x94000000U /* bl _bzero */ &&
+            memcmp(&got_gl[9], expected_gl_tail, sizeof(expected_gl_tail)) == 0) {
+            uint32_t patch_gl[4];
+            make_arm64_detour(patch_gl, (uint64_t)(uintptr_t)&dx12_nvapi_get_latency_tramp);
+            if (patch_bytes(p_get_lat, (const uint8_t *)patch_gl, sizeof(patch_gl), 1)) {
+                get_lat_hooked = 1;
+            }
+        }
     }
 
     int fg_hooked = 0;
@@ -958,6 +2143,12 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
                 ? "SetSleepMode/GetSleepStatus/Sleep+Present1"
                 : "SetSleepMode/GetSleepStatus/Sleep",
             fg_hooked);
+    if (get_lat_hooked || g_debug_enabled) {
+        fprintf(stderr,
+                "[dx12-reflex] Metal Reflex active (getLatency=%d jit=%d boost=%d splashClamp=%d thermalCap=%d)\n",
+                get_lat_hooked, g_jit_enabled, g_boost_enabled,
+                g_splash_clamp_enabled, g_thermal_cap_enabled);
+    }
     fflush(stderr);
 }
 
@@ -1025,12 +2216,42 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
     if (memcmp(got_get, expected_get, sizeof(expected_get)) != 0) return;
     if (memcmp(got_slp, expected_slp, sizeof(expected_slp)) != 0) return;
 
+    /* Optional fail-closed verification of x86_64 NvAPI_D3D_GetLatency stub (181B). */
+    int get_lat_hooked = 0;
+    uint64_t p_get_lat = find_macho_sym(
+        mh, slide, "__ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS");
+    if (p_get_lat) {
+        static const uint8_t expected_gl_head[26] = {
+            0xb8, 0xff, 0xff, 0xff, 0xff,
+            0x81, 0x3a, 0x28, 0x3c, 0x01, 0x00,
+            0x0f, 0x85, 0xa3, 0x00, 0x00, 0x00,
+            0x56, 0x57,
+            0x48, 0x81, 0xec, 0xa8, 0x00, 0x00, 0x00
+        };
+        static const uint8_t expected_gl_mid[13] = {
+            0x48, 0x83, 0xc2, 0x08,
+            0xbe, 0x00, 0x3c, 0x00, 0x00,
+            0x48, 0x89, 0xd7,
+            0xe8
+        };
+        static const uint8_t expected_gl_tail[3] = { 0x5f, 0x5e, 0xc3 };
+        uint8_t got_gl[181];
+        if (safe_read(p_get_lat, got_gl, sizeof(got_gl)) &&
+            memcmp(got_gl, expected_gl_head, sizeof(expected_gl_head)) == 0 &&
+            memcmp(got_gl + 0x59, expected_gl_mid, sizeof(expected_gl_mid)) == 0 &&
+            memcmp(got_gl + 0xb2, expected_gl_tail, sizeof(expected_gl_tail)) == 0) {
+            g_dx12_x64_get_latency_ok = 1U;
+            get_lat_hooked = 1;
+        }
+    }
+
     g_dx12_orig_qi_resume = p_qi + sizeof(expected_qi);
     atomic_thread_fence(memory_order_release);
     uint8_t patch_qi[19];
     make_x64_detour(patch_qi, sizeof(patch_qi), (uint64_t)(uintptr_t)&dx12_nvapi_qi_tramp);
     if (!patch_bytes(p_qi, patch_qi, sizeof(patch_qi), 1)) {
         g_dx12_orig_qi_resume = 0;
+        g_dx12_x64_get_latency_ok = 0;
         return;
     }
 
@@ -1111,6 +2332,12 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
                 ? "QueryInterface/SetSleepMode/GetSleepStatus/Sleep+Present1"
                 : "QueryInterface/SetSleepMode/GetSleepStatus/Sleep",
             fg_hooked);
+    if (get_lat_hooked || g_debug_enabled) {
+        fprintf(stderr,
+                "[dx12-reflex] Metal Reflex active (getLatency=%d boost=%d splashClamp=%d thermalCap=%d)\n",
+                get_lat_hooked, g_boost_enabled,
+                g_splash_clamp_enabled, g_thermal_cap_enabled);
+    }
     fflush(stderr);
 }
 #endif
@@ -1227,6 +2454,27 @@ static void dx12_reflex_sleep_init(void)
     }
 
     g_fg_recovery_enabled = !env_is_zero("SIL_DX12_FG_FOCUS_RECOVERY");
+    g_jit_enabled = !env_is_zero("SIL_REFLEX_JIT");
+    g_auto_present_jit = env_is_truthy("SIL_REFLEX_AUTO_PRESENT_JIT");
+    g_boost_enabled = !env_is_zero("SIL_REFLEX_BOOST");
+    g_splash_clamp_enabled = !env_is_zero("SIL_REFLEX_SPLASH_CLAMP");
+    g_thermal_cap_enabled = env_is_truthy("SIL_THERMAL_CAP");
+
+    const char *depth_env = getenv("SIL_REFLEX_JIT_DEPTH");
+    if (depth_env && depth_env[0]) {
+        long d = strtol(depth_env, NULL, 10);
+        if (d >= 0 && d <= 3) g_jit_depth = (int)d;
+    }
+
+    const char *hz_env = getenv("SIL_DISPLAY_HZ");
+    if (hz_env && hz_env[0]) {
+        long hz = strtol(hz_env, NULL, 10);
+        if (hz >= 24 && hz <= 480) {
+            atomic_store_explicit(&g_display_hz, (uint32_t)hz, memory_order_release);
+            atomic_store_explicit(&g_display_hz_known, 1, memory_order_release);
+            atomic_store_explicit(&g_display_hz_env_locked, 1, memory_order_release);
+        }
+    }
 
     const char *ddbg = getenv("SIL_DX12_REFLEX_DEBUG");
     const char *dbg = getenv("SIL_REFLEX_DEBUG");
@@ -1237,5 +2485,14 @@ static void dx12_reflex_sleep_init(void)
         g_debug_enabled = 1;
     }
 
+    ensure_mach_timebase();
+
+#if defined(__aarch64__)
+    if (reflex_on) {
+        dx12_reflex_metal_init(g_debug_enabled);
+    }
+#endif
+
     _dyld_register_func_for_add_image(on_dyld_image_added);
 }
+#endif

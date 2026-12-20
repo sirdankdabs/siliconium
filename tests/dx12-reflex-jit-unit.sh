@@ -1,0 +1,1293 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Comprehensive Wave A1 unit + live Metal 4/3 integration verification suite for
+# "Siliconium Metal Reflex":
+#   - Pure static W^X, minos 15.0, strict codesign, zero MAP_JIT/mmap, zero
+#     hard macOS 26+ MTL4 symbol imports, zero leaked /Users/ paths
+#   - JIT GPU-backpressure wake math (GPU-bound, CPU-bound, depth 1 & 0,
+#     <= 100 ms clamp, FPS cap dominance, SIL_REFLEX_JIT=0, bLowLatencyMode=0,
+#     Cmd+Tab app_active=0, stale feedback/submit failsafe)
+#   - Adaptive slack & GPU bubble backoff / saturation decay + underflow safety
+#   - 500 ms MetalFX FG yield suppression & recovery
+#   - Real NvAPI_D3D_GetLatency 64-frame chronological ring & fail-closed version
+#   - 500 FPS splash-screen clamp (< 2500 us -> display refresh interval, preserving 300/360 FPS caps)
+#   - Optional ProMotion / refresh thermal-state divisor cap (SIL_THERMAL_CAP)
+#   - Mach Tier-0 QoS boost (TASK_OVERRIDE_QOS_POLICY + USER_INTERACTIVE) &
+#     resign-active restore
+#   - Halved mach_wait_until() + yield/pause precision accuracy
+#   - Live end-to-end ARM64 Metal 4 + Metal 3 feedback tap + coexistence with
+#     libdx12-direct-scanout-arm64.dylib + 1s debug telemetry line
+#   - Live end-to-end x86_64 Rosetta NvAPI_D3D_GetLatency (0x1a587f9c) hook
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+kit="${KIT:-$root/kit}"
+
+dylib_arm="$kit/payload/dx12/libdx12-reflex-sleep-arm64.dylib"
+dylib_x64="$kit/payload/dx12/libdx12-reflex-sleep-x86_64.dylib"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass() { echo "PASS: $*"; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# 1. Pure static W^X, minos <= 15.0, strict codesign, zero MAP_JIT/mmap/MTL4 hard imports
+for spec in \
+  "arm64:$dylib_arm" \
+  "x86_64:$dylib_x64"; do
+  arch="${spec%%:*}"; bin="${spec#*:}"
+  [ -f "$bin" ] || fail "missing dylib: $bin"
+  lipo -verify_arch "$arch" "$bin" || fail "$bin wrong arch"
+  otool -l "$bin" | grep -q 'minos 15.0' || fail "$bin missing minos 15.0"
+  codesign --verify --strict "$bin" 2>/dev/null || fail "$bin codesign invalid"
+  if nm -u "$bin" | grep -qE '_(mmap|mprotect|pthread_jit_write_protect)|MAP_JIT|OBJC_CLASS_\$_MTL4'; then
+    fail "$bin contains forbidden dynamic-JIT or hard macOS 26+ MTL4 import"
+  fi
+  if strings "$bin" | grep -q '/Users/'; then
+    fail "$bin leaks /Users/ path"
+  fi
+done
+pass "W^X / minos 15.0 / strict codesign / zero MAP_JIT / zero hard MTL4 imports (arm64 + x86_64)"
+
+# 2. Pure C deterministic unit test suite (compiled & executed on BOTH arm64 and x86_64)
+cat > "$tmp/unit_test.c" <<'EOF'
+#define SIL_REFLEX_UNIT_TEST 1
+#include "kit/tools/dx12-reflex-sleep.c"
+
+#include <assert.h>
+#include <math.h>
+
+static void reset_all_state(void)
+{
+    g_debug_enabled = 0;
+    g_fg_recovery_enabled = 1;
+    g_jit_enabled = 1;
+    g_auto_present_jit = 0;
+    g_jit_depth = 1;
+    g_boost_enabled = 1;
+    g_splash_clamp_enabled = 1;
+    g_thermal_cap_enabled = 0;
+    atomic_store(&g_reflex_base_min_us, 0U);
+    atomic_store(&g_reflex_min_interval_us, 0U);
+    atomic_store(&g_reflex_low_latency, 0U);
+    atomic_store(&g_reflex_boost_req, 0U);
+    atomic_store(&g_app_active, 1);
+    atomic_store(&g_thermal_state, 0);
+    atomic_store(&g_display_hz, 160U);
+    atomic_store(&g_display_hz_known, 1);
+    atomic_store(&g_display_hz_env_locked, 0);
+    atomic_store(&g_reflex_next_wake_ns, 0ULL);
+    atomic_store(&g_reflex_last_sleep_ns, 0ULL);
+    atomic_store(&g_reflex_last_fg_ns, 0ULL);
+    atomic_store(&g_presents_in_flight, 0);
+    atomic_store(&g_last_present_submit_ns, 0ULL);
+    atomic_store(&g_last_gpu_end_ns, 0ULL);
+    atomic_store(&g_last_gpu_feedback_ns, 0ULL);
+    atomic_store(&g_gpu_feedback_count, 0ULL);
+    atomic_store(&g_ewma_gpu_frame_ns, 0ULL);
+    atomic_store(&g_ewma_cpu_prep_ns, 0ULL);
+    atomic_store(&g_bubble_bonus_ns, 0ULL);
+    atomic_store(&g_bubble_count, 0ULL);
+    atomic_store(&g_pending_sim_start_ns, 0ULL);
+    atomic_store(&g_last_present_head_ns, 0ULL);
+    atomic_store(&g_pending_jit_slept, 0U);
+    atomic_store(&g_frame_id_counter, 1ULL);
+    g_cpu_q_head = 0U;
+    g_cpu_q_tail = 0U;
+    memset(g_inflight_frames, 0, sizeof(g_inflight_frames));
+    memset(g_render_probes, 0, sizeof(g_render_probes));
+    atomic_store(&g_render_probe_done_epoch, 0ULL);
+    memset(g_lat_ring, 0, sizeof(g_lat_ring));
+    g_lat_ring_head = 0U;
+    g_lat_ring_count = 0U;
+    g_prev_completed_gpu_end_ns = 0ULL;
+    dx12_reflex_sync_task_boost();
+    dx12_reflex_sync_thread_qos();
+}
+
+static void test_jit_wake_math(void)
+{
+    Dx12JitInputs in;
+    memset(&in, 0, sizeof(in));
+    const uint64_t T0 = 10000000000ULL; /* 10.0 s */
+    in.now_ns                 = T0;
+    in.fps_cap_deadline_ns    = 0ULL;
+    in.low_latency_mode       = 1U;
+    in.jit_enabled            = 1;
+    in.jit_depth              = 1;
+    in.app_active             = 1;
+    in.fg_active              = 0;
+    in.presents_in_flight     = 2;                /* 1 running + 1 queued */
+    in.last_gpu_end_ns        = T0 - 2000000ULL;  /* 2 ms ago */
+    in.last_gpu_feedback_ns   = T0 - 2000000ULL;  /* fresh */
+    in.last_present_submit_ns = T0 - 500000ULL;   /* fresh */
+    in.gpu_frame_ns           = 20000000ULL;      /* 20 ms GPU */
+    in.cpu_prep_ns            = 4000000ULL;       /* 4 ms CPU */
+    in.bubble_bonus_ns        = 0ULL;
+
+    int used_jit = 0;
+
+    /* 1. GPU-bound in_flight=2: anchored to last_gpu_end_ns (preserves elapsed GPU time!) */
+    uint64_t slack = dx12_reflex_compute_slack_ns(in.cpu_prep_ns, 0ULL);
+    assert(slack == 4000000ULL / 6ULL);
+    uint64_t wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 1);
+    assert(wake == in.last_gpu_end_ns + 20000000ULL - (4000000ULL + slack));
+
+    /* 1b. Stale last_gpu_end_ns (> 2x gpu_frame_ns ago) falls back cleanly to now_ns */
+    in.last_gpu_end_ns = T0 - 45000000ULL;
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 1);
+    assert(wake == T0 + 20000000ULL - (4000000ULL + slack));
+    in.last_gpu_end_ns = T0 - 2000000ULL;
+
+    /* 2. Concurrent feedback timestamp slightly > now_ns (multi-core ordering) stays fresh */
+    in.last_gpu_feedback_ns = T0 + 500ULL;
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 1 && wake > T0);
+    in.last_gpu_feedback_ns = T0 - 2000000ULL;
+
+    /* 3. in_flight=1 (depth=1): allows 1 queued frame -> sleeps 0 ns */
+    in.presents_in_flight = 1;
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 0 && wake == 0ULL);
+
+    /* 4. in_flight=1 (depth=0 optional aggressive): wakes before current GPU frame ends */
+    in.jit_depth = 0;
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 1);
+    assert(wake == in.last_gpu_end_ns + 20000000ULL - (4000000ULL + slack));
+    in.jit_depth = 1;
+    in.presents_in_flight = 2;
+
+    /* 5. CPU-bound (cpu_prep > gpu_frame): sleeps 0 ns */
+    in.cpu_prep_ns = 22000000ULL;
+    assert(dx12_reflex_compute_slack_ns(in.cpu_prep_ns, 0ULL) == DX12_REFLEX_SLACK_MAX_NS);
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 0 && wake == 0ULL);
+    in.cpu_prep_ns = 4000000ULL;
+
+    /* 6. Sanity clamp <= 100 ms */
+    in.gpu_frame_ns = 150000000ULL;
+    in.presents_in_flight = 3;
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 1 && wake == T0 + DX12_REFLEX_JIT_MAX_SLEEP_NS);
+    in.gpu_frame_ns = 20000000ULL;
+    in.presents_in_flight = 2;
+
+    /* 7. FPS cap deadline dominates when stricter than JIT */
+    in.fps_cap_deadline_ns = T0 + 30000000ULL;
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 0 && wake == T0 + 30000000ULL);
+    in.fps_cap_deadline_ns = T0 + 5000000ULL;
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 1 && wake == in.last_gpu_end_ns + 20000000ULL - (4000000ULL + slack));
+    in.fps_cap_deadline_ns = 0ULL;
+
+    /* 8. FG 500 ms yield suppression */
+    in.fg_active = 1;
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 0 && wake == 0ULL);
+    in.fg_active = 0;
+
+    /* 9. Focus-loss (Cmd+Tab), SIL_REFLEX_JIT=0, bLowLatencyMode=0, stale feedback/submit */
+    in.app_active = 0;
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 0 && wake == 0ULL);
+    in.app_active = 1;
+
+    in.jit_enabled = 0;
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 0 && wake == 0ULL);
+    in.jit_enabled = 1;
+
+    in.low_latency_mode = 0U;
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 0 && wake == 0ULL);
+    in.low_latency_mode = 1U;
+
+    in.last_gpu_feedback_ns = T0 - 1000000001ULL; /* > 1 s stale */
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 0 && wake == 0ULL);
+    in.last_gpu_feedback_ns = T0 - 1000000ULL;
+
+    in.last_present_submit_ns = T0 - 500000001ULL; /* > 500 ms stale */
+    wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+    assert(used_jit == 0 && wake == 0ULL);
+}
+
+static void push_fake_cpu_frame(uint64_t fid, uint64_t sim_ns, uint64_t pres_start_ns,
+                                uint64_t pres_end_ns, uint8_t jit_slept)
+{
+    os_unfair_lock_lock(&g_telemetry_lock);
+    PendingFrameRecord *slot = &g_cpu_frame_q[g_cpu_q_tail & (DX12_CPU_FRAME_Q_SZ - 1U)];
+    memset(slot, 0, sizeof(*slot));
+    slot->frame_id = fid;
+    slot->sim_start_ns = sim_ns;
+    slot->present_start_ns = pres_start_ns;
+    slot->present_end_ns = pres_end_ns;
+    slot->jit_slept = jit_slept;
+    g_cpu_q_tail++;
+    os_unfair_lock_unlock(&g_telemetry_lock);
+}
+
+static void test_bubble_backoff_and_underflow(void)
+{
+    reset_all_state();
+    uint64_t t = 50000000000ULL;
+
+    /* Frame 1: seed baseline (no previous completed GPU end) */
+    push_fake_cpu_frame(1, t - 4000000ULL, t - 500000ULL, t, 1);
+    dx12_reflex_on_gpu_present_submitted(1, t);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+    dx12_reflex_on_gpu_present_completed(1, t + 1000000ULL, t + 17000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(atomic_load(&g_ewma_gpu_frame_ns) == 16000000ULL);
+    assert(atomic_load(&g_bubble_bonus_ns) == 0ULL);
+
+    /* Extra completion callback must NEVER underflow presents_in_flight negative! */
+    dx12_reflex_on_gpu_present_completed(999, t + 18000000ULL, t + 19000000ULL, 1);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(atomic_load(&g_ewma_gpu_frame_ns) == 16000000ULL); /* error sample ignored */
+
+    /* Frame 2: JIT slept and GPU had a 1.0 ms bubble (> 0.3 ms) -> bonus nudges +200 us */
+    uint64_t t2 = t + 18000000ULL;
+    push_fake_cpu_frame(2, t2 - 4000000ULL, t2 - 500000ULL, t2, 1);
+    dx12_reflex_on_gpu_present_submitted(2, t2);
+    dx12_reflex_on_gpu_present_completed(2, t + 18000000ULL, t + 34000000ULL, 0); /* 1.0 ms after 17ms */
+    assert(atomic_load(&g_bubble_count) == 1ULL);
+    assert(atomic_load(&g_bubble_bonus_ns) == DX12_REFLEX_BUBBLE_STEP_UP_NS);
+
+    /* Frame 3: Non-JIT gap (e.g. FPS-capped 5 ms gap) must NOT inflate bubble bonus */
+    uint64_t t3 = t + 39000000ULL;
+    push_fake_cpu_frame(3, t3 - 4000000ULL, t3 - 500000ULL, t3, 0);
+    dx12_reflex_on_gpu_present_submitted(3, t3);
+    dx12_reflex_on_gpu_present_completed(3, t + 39000000ULL, t + 55000000ULL, 0);
+    assert(atomic_load(&g_bubble_count) == 1ULL);
+    assert(atomic_load(&g_bubble_bonus_ns) == DX12_REFLEX_BUBBLE_STEP_UP_NS);
+
+    /* Frame 4..12: Saturated frames (gap <= 300 us) decay bonus -25 us/frame back to 0 */
+    uint64_t cur_end = t + 55000000ULL;
+    for (uint64_t seq = 4; seq <= 12; seq++) {
+        dx12_reflex_on_gpu_present_submitted(seq, cur_end);
+        dx12_reflex_on_gpu_present_completed(seq, cur_end + 50000ULL, cur_end + 16050000ULL, 0);
+        cur_end += 16050000ULL;
+    }
+    assert(atomic_load(&g_bubble_bonus_ns) == 0ULL);
+}
+
+static void test_get_latency_struct_and_ring(void)
+{
+    reset_all_state();
+
+    /* Fail-closed version check: invalid versions must NOT touch a single byte! */
+    NvLatencyResultParamsV1 bad;
+    memset(&bad, 0x5a, sizeof(bad));
+    bad.version = 0x13c27U;
+    assert(dx12_nvapi_get_latency_c(NULL, &bad) == -1);
+    assert(dx12_nvapi_get_latency_c(NULL, NULL) == -1);
+    for (size_t i = 4; i < sizeof(bad); i++) {
+        assert(((const uint8_t *)&bad)[i] == 0x5a);
+    }
+
+    /* Feed 10 frames and verify oldest->newest alignment ending at index 63 */
+    uint64_t t = 20000000000ULL;
+    for (uint64_t i = 1; i <= 10; i++) {
+        push_fake_cpu_frame(100 + i, t, t + 3000000ULL, t + 3500000ULL, 1);
+        dx12_reflex_on_gpu_present_submitted(i, t + 4000000ULL);
+        dx12_reflex_on_gpu_present_completed(i, t + 5000000ULL, t + 21000000ULL, 0);
+        t += 16000000ULL;
+    }
+
+    NvLatencyResultParamsV1 res;
+    memset(&res, 0xcc, sizeof(res));
+    res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    for (int i = 0; i < 54; i++) assert(res.frameReport[i].frameID == 0ULL);
+    for (int i = 0; i < 32; i++) assert(res.rsvd[i] == 0xcc);
+    assert(res.frameReport[54].frameID == 101ULL);
+    assert(res.frameReport[63].frameID == 110ULL);
+    const NvLatencyFrameReport *last = &res.frameReport[63];
+    assert(last->simStartTime > 0ULL);
+    assert(last->simStartTime <= last->presentStartTime);
+    assert(last->presentStartTime <= last->presentEndTime);
+    assert(last->presentEndTime <= last->gpuRenderStartTime);
+    assert(last->gpuRenderStartTime <= last->gpuRenderEndTime);
+    assert(last->gpuActiveRenderTimeUs == 16000U);
+    assert(last->gpuFrameTimeUs == 16000U);
+
+    /* Wraparound past 64 frames (total 100 frames): oldest at [0], newest at [63] */
+    for (uint64_t i = 11; i <= 100; i++) {
+        push_fake_cpu_frame(100 + i, t, t + 2000000ULL, t + 2500000ULL, 0);
+        dx12_reflex_on_gpu_present_submitted(i, t + 3000000ULL);
+        dx12_reflex_on_gpu_present_completed(i, t + 4000000ULL, t + 14000000ULL, 0);
+        t += 10000000ULL;
+    }
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    assert(res.frameReport[0].frameID == 137ULL);
+    assert(res.frameReport[63].frameID == 200ULL);
+}
+
+static void test_causal_render_start_and_split_queue_monotonicity(void)
+{
+    reset_all_state();
+    const uint64_t T = 30000000000ULL;
+
+    /* 1. Causal rejection: poisoned render_start_ns (< rec.sim_start_ns) from a stray
+     *    post-Present CommitSignalFeedback CB MUST fall back to present_start_ns! */
+    push_fake_cpu_frame(501ULL, T + 10000000ULL, T + 14000000ULL, T + 14500000ULL, 1);
+    dx12_reflex_on_gpu_present_submitted(1ULL, T + 14600000ULL);
+    dx12_reflex_on_gpu_present_completed_ex(1ULL,
+                                            T + 5000000ULL,   /* poisoned < sim_start (10ms) */
+                                            T + 15000000ULL,  /* valid present CB start */
+                                            T + 27000000ULL,  /* GPU end */
+                                            0);
+    assert(atomic_load(&g_ewma_gpu_frame_ns) == 12000000ULL); /* 27ms - 15ms, NOT 22ms! */
+
+    NvLatencyResultParamsV1 res;
+    memset(&res, 0, sizeof(res));
+    res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    const NvLatencyFrameReport *r1 = &res.frameReport[63];
+    assert(r1->frameID == 501ULL);
+    assert(r1->gpuRenderStartTime == (T + 15000000ULL) / 1000ULL);
+    assert(r1->gpuActiveRenderTimeUs == 12000U);
+
+    /* 2. Normal split-queue DX12 frame where GPU rendering starts BEFORE Present1():
+     *    sim=10ms, gpu_start=12ms, pres_start=14ms, pres_end=14.5ms, submit=14.6ms, gpu_end=28ms.
+     *    Verify ALL NVAPI stage intervals stay strictly monotonic (no driverEnd < driverStart!). */
+    const uint64_t T2 = T + 30000000ULL;
+    push_fake_cpu_frame(502ULL, T2 + 10000000ULL, T2 + 14000000ULL, T2 + 14500000ULL, 1);
+    dx12_reflex_on_gpu_present_submitted(2ULL, T2 + 14600000ULL);
+    dx12_reflex_on_gpu_present_completed_ex(2ULL,
+                                            T2 + 12000000ULL, /* valid render start (< pres_start!) */
+                                            T2 + 26000000ULL, /* present CB start */
+                                            T2 + 28000000ULL, /* GPU end */
+                                            0);
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    const NvLatencyFrameReport *r2 = &res.frameReport[63];
+    assert(r2->frameID == 502ULL);
+    assert(r2->simStartTime == (T2 + 10000000ULL) / 1000ULL);
+    assert(r2->presentStartTime == (T2 + 14000000ULL) / 1000ULL);
+    assert(r2->presentEndTime == (T2 + 14500000ULL) / 1000ULL);
+    assert(r2->gpuRenderStartTime == (T2 + 12000000ULL) / 1000ULL);
+    assert(r2->gpuRenderEndTime == (T2 + 28000000ULL) / 1000ULL);
+    assert(r2->gpuActiveRenderTimeUs == 16000U);
+    assert(r2->simStartTime <= r2->simEndTime);
+    assert(r2->renderSubmitStartTime <= r2->renderSubmitEndTime);
+    assert(r2->presentStartTime <= r2->presentEndTime);
+    assert(r2->presentEndTime <= r2->gpuRenderEndTime);
+    assert(r2->simStartTime <= r2->driverStartTime);
+    assert(r2->driverStartTime <= r2->driverEndTime);
+    assert(r2->driverEndTime <= r2->osRenderQueueStartTime);
+    assert(r2->osRenderQueueStartTime <= r2->osRenderQueueEndTime);
+    assert(r2->osRenderQueueEndTime <= r2->gpuRenderStartTime);
+    assert(r2->gpuRenderStartTime <= r2->gpuRenderEndTime);
+
+    /* 3. Render-probe ring immunity: empty <50 us CommitSignalFeedback CB is dropped,
+     *    pre-Sleep 100 us cleanup CB does NOT overwrite or block the real post-Sleep render CB! */
+    const uint64_t T3 = T + 60000000ULL;
+    atomic_store(&g_reflex_last_sleep_ns, T3 + 10000000ULL);
+    atomic_store(&g_pending_sim_start_ns, 0ULL); /* Sleep has not exited yet for frame 3 */
+    /* Probe A: 20 us empty CommitSignalFeedback fence CB -> ignored (<50 us) */
+    dx12_reflex_on_gpu_render_probe(3ULL, T3 + 1000000ULL, T3 + 1020000ULL);
+    assert(dx12_reflex_epoch_has_render_probe(3ULL) == 0);
+    /* Probe B: 100 us pre-Sleep leftover cleanup CB -> stored, does NOT mark epoch done */
+    dx12_reflex_on_gpu_render_probe(3ULL, T3 + 5000000ULL, T3 + 5100000ULL);
+    assert(dx12_reflex_epoch_has_render_probe(3ULL) == 0);
+    /* Frame 3 Sleep exits at T3+10ms -> real render CB starts at T3+11ms (15 ms dur) */
+    atomic_store(&g_pending_sim_start_ns, T3 + 10000000ULL);
+    dx12_reflex_on_gpu_render_probe(3ULL, T3 + 11000000ULL, T3 + 26000000ULL);
+    assert(dx12_reflex_epoch_has_render_probe(3ULL) == 1);
+
+    push_fake_cpu_frame(503ULL, T3 + 10000000ULL, T3 + 14000000ULL, T3 + 14500000ULL, 1);
+    os_unfair_lock_lock(&g_telemetry_lock);
+    g_cpu_frame_q[(g_cpu_q_tail - 1U) & (DX12_CPU_FRAME_Q_SZ - 1U)].has_sleep_sim = 1U;
+    os_unfair_lock_unlock(&g_telemetry_lock);
+    dx12_reflex_on_gpu_present_submitted(3ULL, T3 + 14600000ULL);
+    /* Present CB itself is a tiny 200 us blit at T3+26.8ms..T3+27.0ms -> must merge T3+11ms render start! */
+    dx12_reflex_on_gpu_present_completed(3ULL, T3 + 26800000ULL, T3 + 27000000ULL, 0);
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    const NvLatencyFrameReport *r3 = &res.frameReport[63];
+    assert(r3->frameID == 503ULL);
+    assert(r3->gpuRenderStartTime == (T3 + 11000000ULL) / 1000ULL);
+    assert(r3->gpuRenderEndTime == (T3 + 27000000ULL) / 1000ULL);
+    assert(r3->gpuActiveRenderTimeUs == 16000U); /* true 16ms frame, NOT 200us blit and NOT 22ms pre-Sleep! */
+    assert(r3->driverStartTime <= r3->driverEndTime);
+    assert(r3->driverEndTime <= r3->gpuRenderStartTime);
+}
+
+static void test_depth1_no_sawtooth_simulation(void)
+{
+    /* Closed-loop 60-frame simulation of 16 ms GPU / 4 ms CPU (with deterministic +/-0.5 ms
+     * jitter) verifying depth=1 anchored to last_gpu_end_ns produces razor-flat ~16 ms cadence
+     * with ZERO 2x (~31 ms) sawtooth hitches and 0% FPS loss. */
+    uint64_t gpu_end_q[16];
+    int q_head = 0, q_tail = 0;
+    uint64_t now = 1000000000ULL;
+    uint64_t last_gpu_end = now; /* previous frame completed at t=0 */
+    uint64_t last_fb = now;
+    uint64_t last_sub = now;
+    uint64_t gpu_ewma = 16000000ULL;
+    uint64_t cpu_ewma = 4000000ULL;
+    uint64_t prev_wake = 0ULL;
+    double max_dt_ms = 0.0;
+    double sum_dt_ms = 0.0;
+    int dt_cnt = 0;
+    int max_inflight = 0;
+
+    for (int f = 0; f < 60; f++) {
+        /* Drain any GPU frames already completed by `now`. */
+        while (q_head != q_tail && gpu_end_q[q_head & 15] <= now) {
+            last_gpu_end = gpu_end_q[q_head & 15];
+            last_fb = last_gpu_end;
+            q_head++;
+        }
+        int inflight = q_tail - q_head;
+        if (f >= 4 && inflight > max_inflight) max_inflight = inflight;
+
+        Dx12JitInputs in;
+        memset(&in, 0, sizeof(in));
+        in.now_ns                 = now;
+        in.low_latency_mode       = 1U;
+        in.jit_enabled            = 1;
+        in.jit_depth              = 1;
+        in.app_active             = 1;
+        in.presents_in_flight     = inflight;
+        in.last_gpu_end_ns        = last_gpu_end;
+        in.last_gpu_feedback_ns   = last_fb;
+        in.last_present_submit_ns = last_sub;
+        in.gpu_frame_ns           = gpu_ewma;
+        in.cpu_prep_ns            = cpu_ewma;
+
+        int used_jit = 0;
+        uint64_t wake = dx12_reflex_compute_jit_wake_ns(&in, &used_jit);
+        if (wake > now) {
+            now = wake;
+            while (q_head != q_tail && gpu_end_q[q_head & 15] <= now) {
+                last_gpu_end = gpu_end_q[q_head & 15];
+                last_fb = last_gpu_end;
+                q_head++;
+            }
+        }
+        if (f >= 6 && prev_wake > 0ULL) {
+            double dt_ms = (double)(now - prev_wake) / 1e6;
+            if (dt_ms > max_dt_ms) max_dt_ms = dt_ms;
+            sum_dt_ms += dt_ms;
+            dt_cnt++;
+        }
+        prev_wake = now;
+
+        /* Deterministic jitter in [-500 us, +500 us]. */
+        int64_t cj = (((f * 37) % 11) - 5) * 100000LL;
+        int64_t gj = (((f * 53) % 11) - 5) * 100000LL;
+        uint64_t cpu_dur = (uint64_t)(4000000LL + cj);
+        uint64_t gpu_dur = (uint64_t)(16000000LL + gj);
+        now += cpu_dur;
+        last_sub = now;
+        cpu_ewma = (cpu_ewma * 7ULL + cpu_dur) / 8ULL;
+
+        uint64_t prev_end = (q_head != q_tail) ? gpu_end_q[(q_tail - 1) & 15] : last_gpu_end;
+        uint64_t g_start = (now > prev_end) ? now : prev_end;
+        uint64_t g_end = g_start + gpu_dur;
+        gpu_end_q[q_tail & 15] = g_end;
+        q_tail++;
+        gpu_ewma = (gpu_ewma * 7ULL + gpu_dur) / 8ULL;
+    }
+
+    double avg_dt_ms = sum_dt_ms / (double)dt_cnt;
+    assert(max_dt_ms <= 20.0); /* Old max(last_gpu_end, now) spiked to ~31.3 ms! */
+    assert(avg_dt_ms >= 15.2 && avg_dt_ms <= 16.8);
+    assert(max_inflight <= 3);
+}
+
+static void test_splash_and_thermal_caps(void)
+{
+    /* Splash clamp: ONLY < 2500 us (>400 FPS) is clamped; 240/300/360 FPS stay untouched! */
+    assert(dx12_reflex_apply_splash_clamp_us(2000U, 160U, 1) == 6250U);
+    assert(dx12_reflex_apply_splash_clamp_us(2000U, 120U, 1) == 8333U);
+    assert(dx12_reflex_apply_splash_clamp_us(2000U, 60U,  1) == 16667U);
+    assert(dx12_reflex_apply_splash_clamp_us(2000U, 0U,   1) == 16667U);
+    assert(dx12_reflex_apply_splash_clamp_us(2500U, 160U, 1) == 2500U);  /* 400 FPS boundary untouched */
+    assert(dx12_reflex_apply_splash_clamp_us(2778U, 160U, 1) == 2778U);  /* 360 FPS untouched */
+    assert(dx12_reflex_apply_splash_clamp_us(3333U, 160U, 1) == 3333U);  /* 300 FPS untouched */
+    assert(dx12_reflex_apply_splash_clamp_us(3333U, 60U,  1) == 3333U);  /* 300 FPS untouched @ 60Hz */
+    assert(dx12_reflex_apply_splash_clamp_us(4167U, 160U, 1) == 4167U);  /* 240 FPS untouched */
+    assert(dx12_reflex_apply_splash_clamp_us(0U,    160U, 1) == 0U);     /* uncapped untouched */
+    assert(dx12_reflex_apply_splash_clamp_us(2000U, 160U, 0) == 2000U);  /* kill-switch off */
+
+    /* Early SetSleepMode(2000 us) before display Hz resolves: starts at 60 Hz fallback
+     * (16667 us), stores unclamped base 2000 us, and updates to 6250 us once 160 Hz arrives
+     * even when thermal cap is OFF! */
+    reset_all_state();
+    atomic_store(&g_display_hz, 60U);
+    atomic_store(&g_display_hz_known, 0);
+    atomic_store(&g_display_hz_env_locked, 0);
+    g_thermal_cap_enabled = 0;
+    NvSetSleepModeParamsV1 sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.version = DX12_NV_SET_SLEEP_MODE_PARAMS_VER1;
+    sp.bLowLatencyMode = 1;
+    sp.minimumIntervalUs = 2000U;
+    assert(dx12_nvapi_set_sleep_mode_c(NULL, &sp) == 0);
+    assert(atomic_load(&g_reflex_base_min_us) == 2000U);
+    assert(atomic_load(&g_reflex_min_interval_us) == 16667U);
+    dx12_reflex_on_display_hz_updated(160U);
+    assert(atomic_load(&g_reflex_min_interval_us) == 6250U);
+    dx12_reflex_on_display_hz_updated(120U);
+    assert(atomic_load(&g_reflex_min_interval_us) == 8333U);
+
+    /* Thermal divisor cap (default OFF) */
+    assert(dx12_reflex_apply_thermal_cap_us(0U, 120U, 3, 0) == 0U);
+    assert(dx12_reflex_apply_thermal_cap_us(0U, 120U, 0, 1) == 0U);
+    assert(dx12_reflex_apply_thermal_cap_us(0U, 120U, 1, 1) == 0U);
+    /* 120 Hz ProMotion 4.17 ms grid: Serious -> 80 FPS (12500 us), Critical -> 60 FPS (16667 us) */
+    assert(dx12_reflex_apply_thermal_cap_us(0U, 120U, 2, 1) == 12500U);
+    assert(dx12_reflex_apply_thermal_cap_us(0U, 120U, 3, 1) == 16667U);
+    /* 160 Hz: Serious -> 80 FPS (12500 us), Critical -> 53.3 FPS (18750 us) */
+    assert(dx12_reflex_apply_thermal_cap_us(0U, 160U, 2, 1) == 12500U);
+    assert(dx12_reflex_apply_thermal_cap_us(0U, 160U, 3, 1) == 18750U);
+    /* 60 Hz: floor 30 FPS (33333 us) */
+    assert(dx12_reflex_apply_thermal_cap_us(0U, 60U,  2, 1) == 33333U);
+    assert(dx12_reflex_apply_thermal_cap_us(0U, 60U,  3, 1) == 33333U);
+    /* Never relaxes stricter out-of-focus 20 FPS (50000 us) cap */
+    assert(dx12_reflex_apply_thermal_cap_us(50000U, 120U, 2, 1) == 50000U);
+}
+
+static void *qos_unspecified_worker(void *arg)
+{
+    (void)arg;
+    /* Fresh default pthreads on macOS start at QOS_CLASS_UNSPECIFIED (0); verify
+     * boost escalates to USER_INTERACTIVE and disabling restores QOS_CLASS_DEFAULT
+     * instead of failing with EINVAL and sticking at USER_INTERACTIVE. */
+    qos_class_t qc = QOS_CLASS_UNSPECIFIED;
+    int rel = 0;
+    assert(pthread_get_qos_class_np(pthread_self(), &qc, &rel) == 0);
+
+    NvSetSleepModeParamsV1 p;
+    memset(&p, 0, sizeof(p));
+    p.version = DX12_NV_SET_SLEEP_MODE_PARAMS_VER1;
+    p.bLowLatencyMode = 1;
+    p.bLowLatencyBoost = 1;
+    assert(dx12_nvapi_set_sleep_mode_c(NULL, &p) == 0);
+    assert(t_thread_boost_applied == 1);
+    assert(t_thread_saved_qos != QOS_CLASS_UNSPECIFIED);
+    assert(pthread_get_qos_class_np(pthread_self(), &qc, &rel) == 0);
+    assert(qc == QOS_CLASS_USER_INTERACTIVE);
+
+    p.bLowLatencyBoost = 0;
+    assert(dx12_nvapi_set_sleep_mode_c(NULL, &p) == 0);
+    assert(t_thread_boost_applied == 0);
+    assert(pthread_get_qos_class_np(pthread_self(), &qc, &rel) == 0);
+    assert(qc == QOS_CLASS_DEFAULT);
+    return NULL;
+}
+
+static void test_boost_and_focus_lifecycle(void)
+{
+    reset_all_state();
+    NvSetSleepModeParamsV1 p;
+    memset(&p, 0, sizeof(p));
+    p.version = DX12_NV_SET_SLEEP_MODE_PARAMS_VER1;
+    p.bLowLatencyMode = 1;
+    p.bLowLatencyBoost = 1;
+    p.minimumIntervalUs = 0;
+
+    assert(dx12_nvapi_set_sleep_mode_c(NULL, &p) == 0);
+    assert(atomic_load(&g_reflex_boost_applied) == 1);
+    qos_class_t qc = QOS_CLASS_UNSPECIFIED;
+    int rel = 0;
+    assert(pthread_get_qos_class_np(pthread_self(), &qc, &rel) == 0);
+    assert(qc == QOS_CLASS_USER_INTERACTIVE);
+
+    /* Cmd+Tab resign active drops Mach Tier-0 boost immediately and clears in_flight */
+    atomic_store(&g_presents_in_flight, 2);
+    dx12_reflex_on_app_active_changed(0);
+    assert(atomic_load(&g_reflex_boost_applied) == 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+
+    /* Refocus restores Mach Tier-0 boost */
+    dx12_reflex_on_app_active_changed(1);
+    assert(atomic_load(&g_reflex_boost_applied) == 1);
+
+    /* bLowLatencyBoost=0 restores default task + thread QoS */
+    p.bLowLatencyBoost = 0;
+    assert(dx12_nvapi_set_sleep_mode_c(NULL, &p) == 0);
+    assert(atomic_load(&g_reflex_boost_applied) == 0);
+
+    /* Fresh pthread QOS_CLASS_UNSPECIFIED -> USER_INTERACTIVE -> QOS_CLASS_DEFAULT restore */
+    pthread_t th;
+    assert(pthread_create(&th, NULL, qos_unspecified_worker, NULL) == 0);
+    assert(pthread_join(th, NULL) == 0);
+    assert(atomic_load(&g_reflex_boost_applied) == 0);
+}
+
+static void test_halved_mach_wait_precision(void)
+{
+    reset_all_state();
+    NvSetSleepModeParamsV1 p;
+    memset(&p, 0, sizeof(p));
+    p.version = DX12_NV_SET_SLEEP_MODE_PARAMS_VER1;
+    p.bLowLatencyMode = 1;
+    p.bLowLatencyBoost = 1;
+    p.minimumIntervalUs = 8333U; /* 120 FPS */
+    assert(dx12_nvapi_set_sleep_mode_c(NULL, &p) == 0);
+
+    /* Anchor frame */
+    assert(dx12_nvapi_sleep_c(NULL) == 0);
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t errs_us[10];
+    double max_err_ms = 0.0;
+    for (int i = 0; i < 10; i++) {
+        uint64_t f0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        assert(dx12_nvapi_sleep_c(NULL) == 0);
+        uint64_t f1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        double dt_ms = (double)(f1 - f0) / 1e6;
+        double err = fabs(dt_ms - 8.333);
+        errs_us[i] = (uint64_t)(err * 1000.0 + 0.5);
+        if (err > max_err_ms) max_err_ms = err;
+    }
+    double tot_ms = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6;
+    insertion_sort_u64(errs_us, 10U);
+    double med_err_ms = (double)errs_us[5] / 1000.0;
+
+    /* Clean restore */
+    p.bLowLatencyBoost = 0;
+    p.minimumIntervalUs = 0;
+    (void)dx12_nvapi_set_sleep_mode_c(NULL, &p);
+
+    printf("PRECISION_OK 10x8.333ms=%.2fms (expected 83.33ms, med_err=%.3fms max_err=%.3fms)\n",
+           tot_ms, med_err_ms, max_err_ms);
+    assert(tot_ms >= 81.5 && tot_ms <= 115.0);
+    assert(med_err_ms < 1.5);
+}
+
+int main(void)
+{
+    test_jit_wake_math();
+    test_bubble_backoff_and_underflow();
+    test_get_latency_struct_and_ring();
+    test_causal_render_start_and_split_queue_monotonicity();
+    test_depth1_no_sawtooth_simulation();
+    test_splash_and_thermal_caps();
+    test_boost_and_focus_lifecycle();
+    test_halved_mach_wait_precision();
+    printf("PURE_UNIT_OK\n");
+    return 0;
+}
+EOF
+
+for arch in arm64 x86_64; do
+  clang -O2 -Wall -Wextra -Werror -Wno-unused-function -arch "$arch" -mmacosx-version-min=15.0 \
+    -I"$root" -o "$tmp/unit_$arch" "$tmp/unit_test.c"
+  codesign -fs - "$tmp/unit_$arch" >/dev/null 2>&1
+  uout=$("$tmp/unit_$arch" 2>&1) || fail "pure unit test failed ($arch): $uout"
+  echo "$uout" | grep -q 'PURE_UNIT_OK' || fail "pure unit test missing OK ($arch): $uout"
+  echo "  [$arch] $(echo "$uout" | grep PRECISION_OK)"
+done
+pass "pure C unit tests on arm64 + x86_64 (JIT math, bubble backoff/decay, FG yield, Cmd+Tab, GetLatency 64-frame ring/version guard, splash clamp, ProMotion thermal cap, Mach Tier-0 boost, halved mach_wait_until precision)"
+
+# 3. Live End-to-End ARM64 Integration Test (Real Metal 4 + Metal 3 GPU commits + NvAPI_D3D_GetLatency + Debug 1s telemetry + Splash clamp)
+mkdir -p "$tmp/arm_fw"
+cat > "$tmp/fake_d3dm_arm_gl.S" <<'EOF'
+.text
+.p2align 4
+.globl __ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS
+__ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS:
+    .long 0xf81f0ff2, 0xb9400028, 0x51404108, 0x7100b11f, 0x5a9f03e0, 0xf84107f2, 0xd65f03c0
+
+.p2align 4
+.globl __ZN5nvapi24NvAPI_D3D_GetSleepStatusEP8IUnknownP27_NV_GET_SLEEP_STATUS_PARAMS
+__ZN5nvapi24NvAPI_D3D_GetSleepStatusEP8IUnknownP27_NV_GET_SLEEP_STATUS_PARAMS:
+    .long 0xf81f0ff2, 0xb9400028, 0x51404108, 0x7102211f, 0x540000e1, 0x52800000, 0x7900083f
+    .long 0x3900183f, 0xb900083f, 0x3900303f, 0x14000002, 0x12800000, 0xf84107f2, 0xd65f03c0
+
+.p2align 4
+.globl __ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown
+__ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown:
+    .long 0xf81f0ff2, 0x52800000, 0xf84107f2, 0xd65f03c0
+
+// Exact GPTK 4.0b4 arm64 NvAPI_D3D_GetLatency stub (15 words, word 8 is `bl _bzero`)
+.p2align 4
+.globl __ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS
+__ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS:
+    .long 0xb9400028, 0x51404d08, 0x7130a11f, 0x54000141
+    .long 0xf81e0ff2, 0xa9017bfd, 0x91002020, 0x52878001
+    bl    _bzero
+    .long 0x52800000, 0xa9417bfd, 0xf84207f2, 0xd65f03c0
+    .long 0x12800000, 0xd65f03c0
+
+.p2align 4
+.globl __ZN13DXGISwapChain8Present1EjjPK23DXGI_PRESENT_PARAMETERS
+__ZN13DXGISwapChain8Present1EjjPK23DXGI_PRESENT_PARAMETERS:
+    .long 0xd10403ff, 0xf90053f2, 0x6d0b23e9, 0xa90c5ff8
+    mov w0, #0
+    ldp x24, x23, [sp, #0xc0]
+    ldp d9, d8, [sp, #0xb0]
+    ldr x18, [sp, #0xa0]
+    add sp, sp, #0x100
+    ret
+EOF
+clang -arch arm64 -dynamiclib -mmacosx-version-min=15.0 -install_name "@rpath/D3DMetal.framework" \
+  -o "$tmp/arm_fw/D3DMetal.framework" "$tmp/fake_d3dm_arm_gl.S"
+codesign -fs - "$tmp/arm_fw/D3DMetal.framework" >/dev/null 2>&1
+
+cat > "$tmp/live_metal_probe.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
+#import <objc/message.h>
+#import <stdatomic.h>
+#import <stdint.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <time.h>
+
+typedef struct {
+    uint32_t version;
+    uint8_t  bLowLatencyMode;
+    uint8_t  bLowLatencyBoost;
+    uint8_t  pad0[2];
+    uint32_t minimumIntervalUs;
+    uint8_t  bUseMarkersToOptimize;
+    uint8_t  rsvd[31];
+} NvSetSleepModeParamsV1;
+
+typedef struct {
+    uint64_t frameID;
+    uint64_t inputSampleTime;
+    uint64_t simStartTime;
+    uint64_t simEndTime;
+    uint64_t renderSubmitStartTime;
+    uint64_t renderSubmitEndTime;
+    uint64_t presentStartTime;
+    uint64_t presentEndTime;
+    uint64_t driverStartTime;
+    uint64_t driverEndTime;
+    uint64_t osRenderQueueStartTime;
+    uint64_t osRenderQueueEndTime;
+    uint64_t gpuRenderStartTime;
+    uint64_t gpuRenderEndTime;
+    uint32_t gpuActiveRenderTimeUs;
+    uint32_t gpuFrameTimeUs;
+    uint8_t  rsvd[120];
+} NvLatencyFrameReport;
+
+typedef struct {
+    uint32_t             version;
+    uint32_t             pad0;
+    NvLatencyFrameReport frameReport[64];
+    uint8_t              rsvd[32];
+} NvLatencyResultParamsV1;
+
+typedef int32_t (*set_sleep_fn)(void *, const void *);
+typedef int32_t (*sleep_fn)(void *);
+typedef int32_t (*get_lat_fn)(void *, void *);
+typedef int32_t (*present1_fn)(void *, uint32_t, uint32_t, const void *);
+
+static int32_t call2_x18_checked(void *fn, uint64_t a0, uint64_t a1, uint64_t sent, uint64_t *got_x18) {
+    /* In a plain macOS binary without Wine's x18-preserve kernel flag, an async XNU
+     * IRQ can zero x18 to 0x0; retry up to 4x on 0x0 while failing immediately on any
+     * non-zero corruption (a trampoline bug would fail deterministically every try). */
+    int32_t ret = 0;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        register uint64_t r0 __asm__("x0") = a0;
+        register uint64_t r1 __asm__("x1") = a1;
+        uint64_t sv = 0, gt = 0;
+        __asm__ volatile(
+            "mov %[sv], x18\n mov x18, %[sn]\n blr %[fn]\n mov %[gt], x18\n mov x18, %[sv]\n"
+            : "+r"(r0), "+r"(r1), [sv]"=&r"(sv), [gt]"=&r"(gt)
+            : [fn]"r"(fn), [sn]"r"(sent)
+            : "x2","x3","x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","x30","memory","cc"
+        );
+        ret = (int32_t)r0;
+        *got_x18 = gt;
+        if (gt == sent || gt != 0ULL) break;
+    }
+    return ret;
+}
+
+int main(void) {
+    @autoreleasepool {
+        const char *fw = getenv("FAKE_FW");
+        if (!fw) return 10;
+        void *h = dlopen(fw, RTLD_NOW);
+        if (!h) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 11; }
+
+        set_sleep_fn fn_set = (set_sleep_fn)dlsym(h, "_ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS");
+        sleep_fn     fn_slp = (sleep_fn)dlsym(h, "_ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown");
+        get_lat_fn   fn_lat = (get_lat_fn)dlsym(h, "_ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS");
+        present1_fn  fn_p1  = (present1_fn)dlsym(h, "_ZN13DXGISwapChain8Present1EjjPK23DXGI_PRESENT_PARAMETERS");
+        if (!fn_set || !fn_slp || !fn_lat || !fn_p1) return 12;
+
+        /* 1. Verify GetLatency fail-closed on wrong version + x18 preservation */
+        NvLatencyResultParamsV1 lat;
+        memset(&lat, 0x77, sizeof(lat));
+        lat.version = 0x99999U;
+        uint64_t gx = 0;
+        const uint64_t sent = 0x1122334455667788ULL;
+        if (call2_x18_checked((void *)fn_lat, 0, (uint64_t)(uintptr_t)&lat, sent, &gx) != -1 || gx != sent) return 20;
+        if (lat.frameReport[0].frameID != 0x7777777777777777ULL) return 21;
+
+        /* 2. Verify 500 FPS Splash Clamp (2000 us -> clamped to 6250 us @ SIL_DISPLAY_HZ=160) */
+        NvSetSleepModeParamsV1 p;
+        memset(&p, 0, sizeof(p));
+        p.version = 0x1002cU; p.bLowLatencyMode = 1; p.bLowLatencyBoost = 1; p.minimumIntervalUs = 2000U;
+        if (fn_set(NULL, &p) != 0) return 22;
+        if (fn_slp(NULL) != 0) return 23; /* anchor */
+        uint64_t st0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (int i = 0; i < 4; i++) {
+            if (fn_slp(NULL) != 0) return 24;
+        }
+        double splash_ms = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - st0) / 1e6;
+        /* 4 * 6.25 ms = 25 ms (unclamped would be 4 * 2.0 ms = 8 ms!) */
+        if (splash_ms < 20.0 || splash_ms > 42.0) {
+            fprintf(stderr, "splash clamp mismatch: %.2f ms\n", splash_ms);
+            return 25;
+        }
+
+        /* Switch to uncapped LowLatency + Boost for real Metal 4 & Metal 3 feedback tap test */
+        p.minimumIntervalUs = 0U;
+        if (fn_set(NULL, &p) != 0) return 26;
+
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return 27;
+
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = dev;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.framebufferOnly = YES;
+        layer.drawableSize = CGSizeMake(64, 64);
+
+        /* 3. Live Metal 4 test (if macOS 26+): single-use options + REUSED MTL4CommitOptions +
+         *    interleaved empty CommitSignalFeedback fence CBs! */
+        int m4_caller_cbs = 0;
+        int m4_reused_cbs = 0;
+        int m4_tested = 0;
+        if (@available(macOS 26.0, *)) {
+            if ([dev respondsToSelector:@selector(newMTL4CommandQueue)]) {
+                m4_tested = 1;
+                id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+                id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+                id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+                __block atomic_int caller_done = 0;
+
+                /* 3a. Single-use MTL4CommitOptions (6 frames) */
+                for (int f = 0; f < 6; f++) {
+                    @autoreleasepool {
+                        fn_slp(NULL);
+                        struct timespec work = { 0, 1000000L }; /* 1 ms simulated CPU prep */
+                        nanosleep(&work, NULL);
+                        fn_p1(NULL, 0, 0, NULL);
+
+                        [alloc reset];
+                        [cb4 beginCommandBufferWithAllocator:alloc];
+                        [cb4 endCommandBuffer];
+
+                        id<CAMetalDrawable> drw = [layer nextDrawable];
+                        if (!drw) return 30;
+                        /* Verify framebufferOnly was NEVER mutated! */
+                        if (!layer.framebufferOnly) return 29;
+                        [q4 waitForDrawable:drw];
+
+                        MTL4CommitOptions *opts = [MTL4CommitOptions new];
+                        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                        [opts addFeedbackHandler:^(__unused id<MTL4CommitFeedback> fb) {
+                            atomic_fetch_add(&caller_done, 1);
+                            dispatch_semaphore_signal(sem);
+                        }];
+                        const id<MTL4CommandBuffer> arr[1] = { cb4 };
+                        [q4 commit:arr count:1 options:opts];
+                        [q4 signalDrawable:drw];
+                        [drw present];
+                        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                    }
+                }
+                m4_caller_cbs = atomic_load(&caller_done);
+                if (m4_caller_cbs != 6) return 31;
+
+                /* 3b. REUSED MTL4CommitOptions across 5 frames + interleaved empty
+                 *     CommitSignalFeedback-style non-present CBs (10 total commits on 1 options!).
+                 *     Note: Apple Metal 4 drains MTL4CommitOptions feedback handlers on each
+                 *     commit:count:options:, so re-adding caller feedback per commit exercises
+                 *     both handler preservation and reused-options tracking without accumulation. */
+                __block atomic_int shared_done = 0;
+                dispatch_semaphore_t shared_sem = dispatch_semaphore_create(0);
+                MTL4CommitOptions *sharedOpts = [MTL4CommitOptions new];
+                for (int f = 0; f < 5; f++) {
+                    @autoreleasepool {
+                        /* Empty post-Present CommitSignalFeedback fence CB reusing sharedOpts */
+                        [alloc reset];
+                        [cb4 beginCommandBufferWithAllocator:alloc];
+                        [cb4 endCommandBuffer];
+                        [sharedOpts addFeedbackHandler:^(__unused id<MTL4CommitFeedback> fb) {
+                            atomic_fetch_add(&shared_done, 1);
+                            dispatch_semaphore_signal(shared_sem);
+                        }];
+                        const id<MTL4CommandBuffer> fenceArr[1] = { cb4 };
+                        [q4 commit:fenceArr count:1 options:sharedOpts];
+                        if (dispatch_semaphore_wait(shared_sem, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0) {
+                            fprintf(stderr, "3b fence commit %d timed out\n", f);
+                            return 43;
+                        }
+
+                        /* Real frame Present reusing the EXACT SAME sharedOpts */
+                        fn_slp(NULL);
+                        struct timespec work = { 0, 1000000L };
+                        nanosleep(&work, NULL);
+                        fn_p1(NULL, 0, 0, NULL);
+
+                        [alloc reset];
+                        [cb4 beginCommandBufferWithAllocator:alloc];
+                        [cb4 endCommandBuffer];
+                        id<CAMetalDrawable> drw = [layer nextDrawable];
+                        if (!drw) return 38;
+                        [q4 waitForDrawable:drw];
+                        [sharedOpts addFeedbackHandler:^(__unused id<MTL4CommitFeedback> fb) {
+                            atomic_fetch_add(&shared_done, 1);
+                            dispatch_semaphore_signal(shared_sem);
+                        }];
+                        const id<MTL4CommandBuffer> presArr[1] = { cb4 };
+                        [q4 commit:presArr count:1 options:sharedOpts];
+                        [q4 signalDrawable:drw];
+                        [drw present];
+                        if (dispatch_semaphore_wait(shared_sem, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0) {
+                            fprintf(stderr, "3b present commit %d timed out\n", f);
+                            return 44;
+                        }
+                    }
+                }
+                m4_reused_cbs = atomic_load(&shared_done);
+                if (m4_reused_cbs != 10) {
+                    fprintf(stderr, "reused MTL4CommitOptions caller cbs=%d (expected 10)\n", m4_reused_cbs);
+                    return 39;
+                }
+
+                /* 3c. Split two-queue Metal 4 (render queue via newMTL4CommandQueue + dedicated
+                 *     present queue via newMTL4CommandQueueWithDescriptor:error:, matching host
+                 *     GPTK D3DMetal) + options==nil + commit:count: coverage! */
+                NSError *qerr = nil;
+                MTL4CommandQueueDescriptor *qdesc = [MTL4CommandQueueDescriptor new];
+                id<MTL4CommandQueue> q4_pres = [dev newMTL4CommandQueueWithDescriptor:qdesc error:&qerr];
+                if (!q4_pres) {
+                    fprintf(stderr, "newMTL4CommandQueueWithDescriptor failed: %s\n",
+                            qerr ? qerr.localizedDescription.UTF8String : "nil");
+                    return 41;
+                }
+                id<MTL4CommandAllocator> renAlloc = [dev newCommandAllocator];
+                id<MTL4CommandBuffer> renCb = [dev newCommandBuffer];
+                id<MTLBuffer> workBuf = [dev newBufferWithLength:(16U * 1024U * 1024U)
+                                                         options:MTLResourceStorageModeShared];
+                id<MTLSharedEvent> syncEv = [dev newSharedEvent];
+                MTLSharedEventListener *evListener = [[MTLSharedEventListener alloc] init];
+                uint64_t evVal = 0ULL;
+
+                for (int f = 0; f < 4; f++) {
+                    @autoreleasepool {
+                        fn_slp(NULL);
+                        struct timespec work = { 0, 1000000L };
+                        nanosleep(&work, NULL);
+
+                        /* Separate render queue executes real GPU fill work via commit:count: */
+                        [renAlloc reset];
+                        [renCb beginCommandBufferWithAllocator:renAlloc];
+                        id<MTL4ComputeCommandEncoder> ce = [renCb computeCommandEncoder];
+                        [ce fillBuffer:workBuf range:NSMakeRange(0, 16U * 1024U * 1024U) value:(uint8_t)(f + 1)];
+                        [ce endEncoding];
+                        [renCb endCommandBuffer];
+                        const id<MTL4CommandBuffer> renArr[1] = { renCb };
+                        [q4 commit:renArr count:1];
+                        uint64_t renSig = ++evVal;
+                        [q4 signalEvent:syncEv value:renSig];
+
+                        fn_p1(NULL, 0, 0, NULL);
+
+                        /* Dedicated present queue waits on render event and presents using
+                         * options:nil (f=0,1) and commit:count: (f=2,3) */
+                        [alloc reset];
+                        [cb4 beginCommandBufferWithAllocator:alloc];
+                        [cb4 endCommandBuffer];
+                        id<CAMetalDrawable> drw = [layer nextDrawable];
+                        if (!drw) return 42;
+                        [q4_pres waitForEvent:syncEv value:renSig];
+                        [q4_pres waitForDrawable:drw];
+                        const id<MTL4CommandBuffer> presArr[1] = { cb4 };
+                        if (f < 2) {
+                            MTL4CommitOptions *nilOpts = nil;
+                            [q4_pres commit:presArr count:1 options:nilOpts];
+                        } else {
+                            [q4_pres commit:presArr count:1];
+                        }
+                        [q4_pres signalDrawable:drw];
+                        uint64_t presSig = ++evVal;
+                        [q4_pres signalEvent:syncEv value:presSig];
+                        [drw present];
+
+                        dispatch_semaphore_t evSem = dispatch_semaphore_create(0);
+                        [syncEv notifyListener:evListener atValue:presSig block:^(__unused id<MTLSharedEvent> e, __unused uint64_t v) {
+                            dispatch_semaphore_signal(evSem);
+                        }];
+                        if (dispatch_semaphore_wait(evSem, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0) {
+                            fprintf(stderr, "3c split-queue frame %d timed out\n", f);
+                            return 45;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 4. Live Metal 3 fallback test */
+        id<MTLCommandQueue> q3 = [dev newCommandQueue];
+        __block atomic_int m3_caller_done = 0;
+        for (int f = 0; f < 4; f++) {
+            @autoreleasepool {
+                fn_slp(NULL);
+                struct timespec work = { 0, 1000000L };
+                nanosleep(&work, NULL);
+                fn_p1(NULL, 0, 0, NULL);
+
+                id<CAMetalDrawable> drw = [layer nextDrawable];
+                if (!drw) return 32;
+                id<MTLCommandBuffer> cb3 = [q3 commandBuffer];
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [cb3 addCompletedHandler:^(__unused id<MTLCommandBuffer> b) {
+                    atomic_fetch_add(&m3_caller_done, 1);
+                    dispatch_semaphore_signal(sem);
+                }];
+                [cb3 presentDrawable:drw];
+                [cb3 commit];
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            }
+        }
+        if (atomic_load(&m3_caller_done) != 4) return 33;
+
+        /* Wait just past 1.0 s window and commit 1 more frame so stats 1s flushes */
+        struct timespec w1s = { 1, 50000000L };
+        nanosleep(&w1s, NULL);
+        fn_slp(NULL);
+        fn_p1(NULL, 0, 0, NULL);
+        @autoreleasepool {
+            id<CAMetalDrawable> drw = [layer nextDrawable];
+            if (!drw) return 37;
+            id<MTLCommandBuffer> cb3 = [q3 commandBuffer];
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [cb3 addCompletedHandler:^(__unused id<MTLCommandBuffer> b) { dispatch_semaphore_signal(sem); }];
+            [cb3 presentDrawable:drw];
+            [cb3 commit];
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        }
+
+        struct timespec settle = { 0, 20000000L };
+        nanosleep(&settle, NULL);
+
+        /* Verify NvAPI_D3D_GetLatency populated real monotonic timestamps + x18 intact */
+        memset(&lat, 0, sizeof(lat));
+        lat.version = 0x13c28U;
+        if (call2_x18_checked((void *)fn_lat, 0, (uint64_t)(uintptr_t)&lat, sent, &gx) != 0 || gx != sent) return 34;
+
+        int populated = 0;
+        uint64_t prev_fid = 0ULL;
+        for (int i = 0; i < 64; i++) {
+            const NvLatencyFrameReport *r = &lat.frameReport[i];
+            if (r->gpuRenderEndTime > 0ULL) {
+                populated++;
+                if (r->frameID <= prev_fid) {
+                    fprintf(stderr, "non-increasing frameID at %d: %llu <= %llu\n",
+                            i, (unsigned long long)r->frameID, (unsigned long long)prev_fid);
+                    return 40;
+                }
+                prev_fid = r->frameID;
+                if (r->simStartTime == 0ULL ||
+                    r->simStartTime > r->simEndTime ||
+                    r->presentStartTime > r->presentEndTime ||
+                    r->driverStartTime > r->driverEndTime ||
+                    r->driverEndTime > r->osRenderQueueStartTime ||
+                    r->osRenderQueueStartTime > r->osRenderQueueEndTime ||
+                    r->osRenderQueueEndTime > r->gpuRenderStartTime ||
+                    r->gpuRenderStartTime > r->gpuRenderEndTime) {
+                    fprintf(stderr, "monotonicity violation at %d: sim=%llu pres=%llu drv=%llu..%llu osq=%llu..%llu gpu=%llu..%llu\n",
+                            i, (unsigned long long)r->simStartTime, (unsigned long long)r->presentStartTime,
+                            (unsigned long long)r->driverStartTime, (unsigned long long)r->driverEndTime,
+                            (unsigned long long)r->osRenderQueueStartTime, (unsigned long long)r->osRenderQueueEndTime,
+                            (unsigned long long)r->gpuRenderStartTime, (unsigned long long)r->gpuRenderEndTime);
+                    return 36;
+                }
+            }
+        }
+        const NvLatencyFrameReport *newest = &lat.frameReport[63];
+        /* 6 single-use M4 + 5 reused-options M4 + 4 split-queue M4 (nil/commit:count:) + 4 M3 + 1 flush M3 = 20 frames on macOS 26+ */
+        if (populated < (m4_tested ? 19 : 4)) {
+            fprintf(stderr, "populated=%d too low (m4_tested=%d)\n", populated, m4_tested);
+            return 35;
+        }
+
+        /* Verify resign-active notification drops boost cleanly and refocus restores it */
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"NSApplicationWillResignActiveNotification" object:nil];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"NSApplicationDidBecomeActiveNotification" object:nil];
+
+        printf("LIVE_METAL_OK splash_ms=%.2f m4_tested=%d m4_cbs=%d m4_reused=%d m3_cbs=%d populated=%d sim_to_gpu_us=%llu fbOnly=%d x18=ok\n",
+               splash_ms, m4_tested, m4_caller_cbs, m4_reused_cbs, atomic_load(&m3_caller_done),
+               populated, (unsigned long long)(newest->gpuRenderEndTime - newest->simStartTime),
+               (int)layer.framebufferOnly);
+    }
+    return 0;
+}
+EOF
+clang -arch arm64 -O2 -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=15.0 \
+  -framework Foundation -framework Metal -framework QuartzCore \
+  -o "$tmp/live_metal_probe" "$tmp/live_metal_probe.m"
+codesign -fs - "$tmp/live_metal_probe" >/dev/null 2>&1
+
+mout=$(FAKE_FW="$tmp/arm_fw/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$dylib_arm" \
+  SIL_DISPLAY_HZ=160 SIL_DX12_REFLEX_DEBUG=1 \
+  "$tmp/live_metal_probe" 'C:\bo7\cod25-cod.exe' 2>&1) || fail "live Metal 4/3 arm64 probe failed: $mout"
+echo "$mout" | grep -q 'getLatency=1 jit=1 boost=1 splashClamp=1 thermalCap=0' || fail "missing hook flags: $mout"
+echo "$mout" | grep -q 'LIVE_METAL_OK .* fbOnly=1 x18=ok' || fail "live Metal probe missing OK: $mout"
+echo "$mout" | grep -q 'stats 1s: sim_to_gpu_p50_ms=.*sim_to_gpu_p95_ms=.*gpu_ms=.*cpu_prep_ms=.*jit_sleep_ms=.*in_flight=.*bubbles=.*boost=' \
+  || fail "missing 1s debug telemetry line: $mout"
+echo "$mout" | grep -q 'Mach Tier-0 QoS boost ENABLED' || fail "missing QoS boost ENABLED log: $mout"
+echo "$mout" | grep -q 'Mach Tier-0 QoS boost RESTORED' || fail "missing resign-active QoS boost RESTORED log: $mout"
+echo "  $(echo "$mout" | grep LIVE_METAL_OK)"
+echo "  $(echo "$mout" | grep 'stats 1s:' | tail -n 1)"
+pass "live ARM64 Metal 4 + Metal 3 end-to-end integration (caller feedback preserved, framebufferOnly untouched, NvAPI_D3D_GetLatency live timestamps, 500 FPS splash clamp, Mach Tier-0 boost/resign-active, 1s telemetry log)"
+
+# 4. Verify splash clamp kill-switch (SIL_REFLEX_SPLASH_CLAMP=0 allows 2000 us unclamped)
+cat > "$tmp/splash_off_probe.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+typedef struct { uint32_t version; uint8_t ll, boost, pad[2]; uint32_t minUs; uint8_t mark, rsvd[31]; } P;
+typedef int32_t (*set_fn)(void *, const void *);
+typedef int32_t (*slp_fn)(void *);
+int main(void) {
+    void *h = dlopen(getenv("FAKE_FW"), RTLD_NOW);
+    set_fn fn_set = (set_fn)dlsym(h, "_ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS");
+    slp_fn fn_slp = (slp_fn)dlsym(h, "_ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown");
+    P p; memset(&p, 0, sizeof(p)); p.version = 0x1002cU; p.ll = 1; p.minUs = 2000U;
+    fn_set(NULL, &p); fn_slp(NULL);
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 0; i < 4; i++) fn_slp(NULL);
+    double ms = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6;
+    printf("SPLASH_OFF_MS=%.2f\n", ms);
+    return (ms >= 6.5 && ms <= 14.0) ? 0 : 1;
+}
+EOF
+clang -arch arm64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0 -o "$tmp/splash_off_probe" "$tmp/splash_off_probe.c"
+codesign -fs - "$tmp/splash_off_probe" >/dev/null 2>&1
+sout=$(FAKE_FW="$tmp/arm_fw/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$dylib_arm" \
+  SIL_DISPLAY_HZ=160 SIL_REFLEX_SPLASH_CLAMP=0 \
+  "$tmp/splash_off_probe" 'C:\bo7\cod25-cod.exe' 2>&1) || fail "splash clamp off check failed: $sout"
+echo "$sout" | grep -q 'SPLASH_OFF_MS=' || fail "missing splash off output: $sout"
+pass "SIL_REFLEX_SPLASH_CLAMP=0 kill-switch verified ($(echo "$sout" | grep SPLASH_OFF_MS))"
+
+# 5. Live x86_64 Rosetta NvAPI_D3D_GetLatency (0x1a587f9c) + fail-closed version + ms_abi check
+mkdir -p "$tmp/x64_fw"
+cat > "$tmp/fake_d3dm_x64_gl.S" <<'EOF'
+.text
+.p2align 4
+.globl _nvapi_QueryInterface
+_nvapi_QueryInterface:
+    .byte 0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x81,0xec,0xd8,0x00,0x00,0x00
+    xorl %eax, %eax
+    addq $0xd8, %rsp
+    popq %rbx; popq %rbp; popq %rdi; popq %rsi; popq %r12; popq %r13; popq %r14; popq %r15
+    retq
+.p2align 4
+.globl __ZN5nvapi24NvAPI_D3D_GetSleepStatusEP8IUnknownP27_NV_GET_SLEEP_STATUS_PARAMS
+__ZN5nvapi24NvAPI_D3D_GetSleepStatusEP8IUnknownP27_NV_GET_SLEEP_STATUS_PARAMS:
+    .byte 0xb8,0xff,0xff,0xff,0xff,0x81,0x3a,0x88,0x00,0x01,0x00,0x75,0x15,0x66,0xc7,0x42,0x04,0x00,0x00
+    .byte 0x31,0xc0,0x88,0x42,0x06,0xc7,0x42,0x08,0x00,0x00,0x00,0x00,0x88,0x42,0x0c,0xc3
+.globl __ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS
+__ZN5nvapi22NvAPI_D3D_SetSleepModeEP8IUnknownP25_NV_SET_SLEEP_MODE_PARAMS:
+    .byte 0x31,0xc0,0x81,0x3a,0x2c,0x00,0x01,0x00,0x0f,0x95,0xc0,0xf7,0xd8,0xc3
+.p2align 4
+.globl __ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown
+__ZN5nvapi15NvAPI_D3D_SleepEP8IUnknown:
+    .byte 0x31,0xc0,0xc3
+.p2align 4
+.globl __ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS
+__ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS:
+    .byte 0xb8,0xff,0xff,0xff,0xff,0x81,0x3a,0x28,0x3c,0x01,0x00,0x0f,0x85,0xa3,0x00,0x00
+    .byte 0x00,0x56,0x57,0x48,0x81,0xec,0xa8,0x00,0x00,0x00,0x44,0x0f,0x29,0xbc,0x24,0x90
+    .byte 0x00,0x00,0x00,0x44,0x0f,0x29,0xb4,0x24,0x80,0x00,0x00,0x00,0x44,0x0f,0x29,0x6c
+    .byte 0x24,0x70,0x44,0x0f,0x29,0x64,0x24,0x60,0x44,0x0f,0x29,0x5c,0x24,0x50,0x44,0x0f
+    .byte 0x29,0x54,0x24,0x40,0x44,0x0f,0x29,0x4c,0x24,0x30,0x44,0x0f,0x29,0x44,0x24,0x20
+    .byte 0x0f,0x29,0x7c,0x24,0x10,0x0f,0x29,0x34,0x24,0x48,0x83,0xc2,0x08,0xbe,0x00,0x3c
+    .byte 0x00,0x00,0x48,0x89,0xd7
+    callq ___bzero
+    .byte 0x31,0xc0,0x0f,0x28,0x34,0x24
+    .byte 0x0f,0x28,0x7c,0x24,0x10,0x44,0x0f,0x28,0x44,0x24,0x20,0x44,0x0f,0x28,0x4c,0x24
+    .byte 0x30,0x44,0x0f,0x28,0x54,0x24,0x40,0x44,0x0f,0x28,0x5c,0x24,0x50,0x44,0x0f,0x28
+    .byte 0x64,0x24,0x60,0x44,0x0f,0x28,0x6c,0x24,0x70,0x44,0x0f,0x28,0xb4,0x24,0x80,0x00
+    .byte 0x00,0x00,0x44,0x0f,0x28,0xbc,0x24,0x90,0x00,0x00,0x00,0x48,0x81,0xc4,0xa8,0x00
+    .byte 0x00,0x00,0x5f,0x5e,0xc3
+EOF
+clang -arch x86_64 -dynamiclib -mmacosx-version-min=15.0 -install_name "@rpath/D3DMetal.framework" \
+  -o "$tmp/x64_fw/D3DMetal.framework" "$tmp/fake_d3dm_x64_gl.S"
+codesign -fs - "$tmp/x64_fw/D3DMetal.framework" >/dev/null 2>&1
+
+cat > "$tmp/x64_gl_probe.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef void *(__attribute__((ms_abi)) *qi_fn)(uint32_t);
+typedef int32_t (__attribute__((ms_abi)) *gl_fn)(void *, void *);
+
+int main(void) {
+    void *h = dlopen(getenv("FAKE_FW"), RTLD_NOW);
+    qi_fn fn_qi = (qi_fn)dlsym(h, "nvapi_QueryInterface");
+    if (!fn_qi) return 10;
+    gl_fn fn_gl = (gl_fn)fn_qi(0x1a587f9cU);
+    if (!fn_gl) return 11;
+
+    uint8_t buf[0x3c28];
+    memset(buf, 0xaa, sizeof(buf));
+    uint32_t bad_v = 0x13c27U;
+    memcpy(buf, &bad_v, 4);
+    if (fn_gl(NULL, buf) != -1 || buf[8] != 0xaa) return 12;
+
+    uint32_t good_v = 0x13c28U;
+    memcpy(buf, &good_v, 4);
+    if (fn_gl(NULL, buf) != 0 || buf[8] != 0x00 || buf[0x3c08] != 0xaa) return 13;
+
+    printf("X64_GET_LATENCY_OK\n");
+    return 0;
+}
+EOF
+clang -arch x86_64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0 -o "$tmp/x64_gl_probe" "$tmp/x64_gl_probe.c"
+codesign -fs - "$tmp/x64_gl_probe" >/dev/null 2>&1
+xout=$(FAKE_FW="$tmp/x64_fw/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$dylib_x64" \
+  "$tmp/x64_gl_probe" 'C:\mw19\ModernWarfare.exe' 2>&1) || fail "x64 GetLatency probe failed: $xout"
+echo "$xout" | grep -q 'getLatency=1' || fail "x64 did not hook GetLatency: $xout"
+echo "$xout" | grep -q 'X64_GET_LATENCY_OK' || fail "x64 GetLatency output invalid: $xout"
+pass "x86_64 Rosetta NvAPI_D3D_GetLatency (0x1a587f9c) hook + fail-closed version guard verified"
+
+# 6. Coexistence test with libdx12-direct-scanout-arm64.dylib in BOTH load orders
+ds_src="$root/kit/tools/dx12-direct-scanout-arm64.m"
+if [ -f "$ds_src" ]; then
+  clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+    -framework AppKit -framework QuartzCore -framework Metal \
+    -o "$tmp/libdx12-direct-scanout-arm64.dylib" "$ds_src"
+  codesign -fs - "$tmp/libdx12-direct-scanout-arm64.dylib" >/dev/null 2>&1
+  for pair in \
+    "$dylib_arm:$tmp/libdx12-direct-scanout-arm64.dylib" \
+    "$tmp/libdx12-direct-scanout-arm64.dylib:$dylib_arm"; do
+    cout=$(FAKE_FW="$tmp/arm_fw/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$pair" \
+      SIL_DISPLAY_HZ=160 SIL_DX12_REFLEX_DEBUG=1 \
+      "$tmp/live_metal_probe" 'C:\bo7\cod25-cod.exe' 2>&1) || fail "coexistence failed ($pair): $cout"
+    echo "$cout" | grep -q 'LIVE_METAL_OK .* fbOnly=1 x18=ok' || fail "coexistence missing OK ($pair): $cout"
+    echo "$cout" | grep -q '\[dx12-ds\] armed Direct Scanout guard' || fail "ds not armed ($pair): $cout"
+  done
+  pass "CAMetalLayer swizzle coexistence with libdx12-direct-scanout-arm64.dylib verified in both load orders"
+fi
+
+echo "ALL DX12 REFLEX JIT UNIT & LIVE METAL 4/3 TESTS PASSED"

@@ -131,16 +131,22 @@ codesign -fs "$sign_id" "$build/$mw4_runtime"
 
 echo "==> Compiling DX12 Reflex sleep pacing interposers (arm64 + x86_64)"
 dx12_reflex_arm64=libdx12-reflex-sleep-arm64.dylib
-clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/$dx12_reflex_arm64" \
-  -o "$build/$dx12_reflex_arm64" "$root/kit/tools/dx12-reflex-sleep.c" "$root/kit/tools/dx12-reflex-sleep-arm64.S"
+  -weak_framework Metal -framework Foundation \
+  -o "$build/$dx12_reflex_arm64" \
+  "$root/kit/tools/dx12-reflex-sleep.c" \
+  "$root/kit/tools/dx12-reflex-sleep-arm64.S" \
+  "$root/kit/tools/dx12-reflex-metal4-arm64.m"
 codesign -fs "$sign_id" "$build/$dx12_reflex_arm64"
 dx12_reflex_x86_64=libdx12-reflex-sleep-x86_64.dylib
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/$dx12_reflex_x86_64" \
-  -o "$build/$dx12_reflex_x86_64" "$root/kit/tools/dx12-reflex-sleep.c" "$root/kit/tools/dx12-reflex-sleep-x86_64.S"
+  -o "$build/$dx12_reflex_x86_64" \
+  "$root/kit/tools/dx12-reflex-sleep.c" \
+  "$root/kit/tools/dx12-reflex-sleep-x86_64.S"
 codesign -fs "$sign_id" "$build/$dx12_reflex_x86_64"
 
 echo "==> Compiling shared DX12 Direct Scanout ARM64 interposer"

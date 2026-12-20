@@ -44,6 +44,18 @@ _dx12_nvapi_sleep_tramp:
     ldp x29, x30, [sp], #32
     ret
 
+// Windows TEB (x18)-preserving wrapper for D3DMetal NvAPI_D3D_GetLatency.
+.p2align 4
+.globl _dx12_nvapi_get_latency_tramp
+_dx12_nvapi_get_latency_tramp:
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    str x18, [sp, #16]
+    bl  _dx12_nvapi_get_latency_c
+    ldr x18, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+
 // Pure static W^X relay for D3DMetal DXGISwapChain::Present1.
 // Executes exact 4 verified prologue words (0xd10403ff, 0xf90053f2,
 // 0x6d0b23e9, 0xa90c5ff8) then branches via x16 to orig+16.
@@ -58,17 +70,27 @@ _dx12_present1_orig_relay:
     ldr  x16, [x16, _g_dx12_orig_present1_resume@PAGEOFF]
     br   x16
 
-// Post-Present1 tail pacing trampoline.
-// Runs original Present1 first (zero added input-to-photon latency, zero
-// DXGISwapChain locks held during sleep), preserves exact HRESULT (x0) and
-// Windows TEB (x18), and skips DXGI_PRESENT_TEST (flags & 1).
+// Pre-Present1 telemetry + Post-Present1 tail pacing trampoline.
+// Records Present1 entry timestamp (cpu_prep_ns + NVAPI presentStartTime)
+// before calling original Present1 (zero sleep before submission), preserves
+// exact HRESULT (x0) and Windows TEB (x18), and skips DXGI_PRESENT_TEST (flags & 1).
 .p2align 4
 .globl _dx12_present1_tramp
 _dx12_present1_tramp:
-    stp x29, x30, [sp, #-48]!
+    stp x29, x30, [sp, #-80]!
     mov x29, sp
     stp x18, x19, [sp, #16]
     mov w19, w2
+    tbnz w19, #0, .Ldx12_present1_skip_head
+    stp x0, x1, [sp, #32]
+    stp x2, x3, [sp, #48]
+    str x8, [sp, #64]
+    bl  _dx12_reflex_present_head_c
+    ldr x8, [sp, #64]
+    ldp x2, x3, [sp, #48]
+    ldp x0, x1, [sp, #32]
+    ldr x18, [sp, #16]
+.Ldx12_present1_skip_head:
     bl  _dx12_present1_orig_relay
     tbnz w19, #0, .Ldx12_present1_skip_pace
     str x0, [sp, #32]
@@ -76,7 +98,7 @@ _dx12_present1_tramp:
     ldr x0, [sp, #32]
 .Ldx12_present1_skip_pace:
     ldp x18, x19, [sp, #16]
-    ldp x29, x30, [sp], #48
+    ldp x29, x30, [sp], #80
     ret
 
 // Metal 4 FG yield hook: ngx::FrameGeneratorMPL::Evaluate (D3D12 Metal 4).
