@@ -56,7 +56,7 @@ input in mouse-look mode:
                  }
              }
          }
-@@ -1881,11 +1890,40 @@
+@@ -1881,11 +1890,37 @@
              else
              {
                  double scale = retina_on ? 2 : 1;
@@ -67,11 +67,8 @@ input in mouse-look mode:
 +                {
 +                    int64_t ix = CGEventGetIntegerValueField(cgEvent, kCGMouseEventDeltaX);
 +                    int64_t iy = CGEventGetIntegerValueField(cgEvent, kCGMouseEventDeltaY);
-+                    if (ix || iy)
-+                    {
-+                        dx = (double)ix;
-+                        dy = (double)iy;
-+                    }
++                    if (ix) dx = (double)ix;
++                    if (iy) dy = (double)iy;
 +                }
 +
 +                if (mouseLook && mouseLookPendingWarp)

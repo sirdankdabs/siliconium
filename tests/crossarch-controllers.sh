@@ -241,15 +241,21 @@ for spec in "12:1:0.450000:1" "16:1:0.550000:1" "16:1:0.850000:0" "24:2:0.850000
 done
 
 # 6b. Behavioral test: MW4_AIM_INPUT + SIL_CONTROLLER_CONNECTED on */g.cod26.1.0.l.txt
+#     (including decoupling from .sil-mw4-preset-v1 / .sil-mw4-profile-preset-v1 / MW4_PERF_TUNE=0
+#     and fresh-prefix Launch #1 -> Launch #2 deferral via dedicated .sil-mw4-aim-auto-v1 stamp).
 aim_pfx="$tmp/mw4-aim"
 aim_sub="$aim_pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players/76561198000000001"
 mkdir -p "$aim_sub"
 aim_file="$aim_sub/g.cod26.1.0.l.txt"
+# Case 1: Fresh prefix Launch #1 (g.cod26.1.0.l.txt absent) must NOT burn .sil-mw4-aim-auto-v1
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+[ ! -e "$aim_pfx/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim burned .sil-mw4-aim-auto-v1 before g.cod26.1.0.l.txt existed"
+# Launch #2 once g.cod26.1.0.l.txt appears -> seeds EnableGamepad@0 = true and writes .sil-mw4-aim-auto-v1
 printf '1\n\nEnableGamepad@0;57752;48403 = false\nEnableGamepadHandheld@0;57752;20945 = true\nAudioMixPreset@0;5555;35888 = headphones\n' > "$aim_file"
-# First profile setup with SIL_CONTROLLER_CONNECTED=1 + MW4_AIM_INPUT=auto -> seeds EnableGamepad@0 = true
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
 grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_file" || fail "MW4 auto aim seed did not enable gamepad: $(cat "$aim_file")"
 grep -Fq 'EnableGamepadHandheld@0;57752;20945 = true' "$aim_file" || fail "MW4 auto aim touched EnableGamepadHandheld"
+[ -f "$aim_pfx/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim did not write .sil-mw4-aim-auto-v1"
 # Subsequent run in auto mode must NOT clobber player switching back to false
 printf '1\n\nEnableGamepad@0;57752;48403 = false\nEnableGamepadHandheld@0;57752;20945 = true\n' > "$aim_file"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
@@ -259,7 +265,74 @@ SIL_CONTROLLER_CONNECTED=0 MW4_AIM_INPUT=controller /usr/bin/perl "$tmp/mw4-tune
 grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_file" || fail "MW4_AIM_INPUT=controller did not enforce true"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=mouse /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
 grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_file" || fail "MW4_AIM_INPUT=mouse did not enforce false"
-echo "PASS MW4_AIM_INPUT + SIL_CONTROLLER_CONNECTED (auto seed without clobbering + explicit controller/mouse)"
+
+# Case 2: Existing prefix with legacy .sil-mw4-preset-v1 AND .sil-mw4-profile-preset-v1 already stamped
+#         (upgraders / returning players who ran MW4 before plugging in a controller) -> MUST flip false -> true once.
+aim_exist="$tmp/mw4-aim-existing"
+aim_exist_sub="$aim_exist/drive_c/users/player/AppData/Local/Activision/Call of Duty/players/76561198000000002"
+mkdir -p "$aim_exist_sub"
+printf 'mw4-v1:M1:16g:16g:t1:8p\n' > "$aim_exist/.sil-mw4-preset-v1"
+printf 'mw4-profile-v1:M1:16g:16g:t1:8p\n' > "$aim_exist/.sil-mw4-profile-preset-v1"
+printf '1\n\nEnableGamepad@0;57752;48403 = false\nEnableGamepadHandheld@0;57752;20945 = true\n' > "$aim_exist_sub/g.cod26.1.0.l.txt"
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_exist" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_exist_sub/g.cod26.1.0.l.txt" ||
+  fail "MW4 auto aim failed on existing stamped prefix: $(cat "$aim_exist_sub/g.cod26.1.0.l.txt")"
+[ -f "$aim_exist/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim missing .sil-mw4-aim-auto-v1 on existing prefix"
+# Manual switch back to false is preserved on subsequent launch
+printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_exist_sub/g.cod26.1.0.l.txt"
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_exist" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_exist_sub/g.cod26.1.0.l.txt" ||
+  fail "MW4 auto aim clobbered manual false on existing prefix repeat launch"
+
+# Case 3: MW4_PERF_TUNE=0 (perf_tune=0) -> MUST still flip false -> true once when controller connected
+aim_notune="$tmp/mw4-aim-notune"
+aim_notune_sub="$aim_notune/drive_c/users/player/AppData/Local/Activision/Call of Duty/players/76561198000000003"
+mkdir -p "$aim_notune_sub"
+printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_notune_sub/g.cod26.1.0.l.txt"
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_notune" 1920 1080 16 16 8 1 1 1 1 auto 0 160
+grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_notune_sub/g.cod26.1.0.l.txt" ||
+  fail "MW4 auto aim failed with MW4_PERF_TUNE=0: $(cat "$aim_notune_sub/g.cod26.1.0.l.txt")"
+[ -f "$aim_notune/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim missing .sil-mw4-aim-auto-v1 with MW4_PERF_TUNE=0"
+echo "PASS MW4_AIM_INPUT + SIL_CONTROLLER_CONNECTED (fresh defer, existing stamped prefix, MW4_PERF_TUNE=0, no-clobber, explicit controller/mouse)"
+
+# 6c. Behavioral test: MW4 GameInputRedist.dll default disablement + MW4_DISABLE_GAMEINPUT=0 opt-out
+#     (both WINEDLLOVERRIDES and HKLM\SOFTWARE\Microsoft\GameInputRedist\Exe\sp26-cod.exe quirk key)
+sed -n '/^  local crt_prefix="C:\\\\mw4" mw4_gameinput_ov=""$/,/^  export WINEDLLOVERRIDES=/p' "$kit/mw4.sh" > "$tmp/mw4-gi-ov.sh"
+sed -n '/^  if \[ "\${MW4_DISABLE_GAMEINPUT:-1}" != 0 \]; then$/,/^  fi$/p' "$kit/mw4.sh" |
+  awk '/DisableGameInput/{seen=1} {buf=buf $0 "\n"} /^  fi$/{if (seen) {printf "%s", buf; exit} buf=""}' > "$tmp/mw4-gi-reg.sh"
+[ -s "$tmp/mw4-gi-ov.sh" ] || fail "could not extract MW4 GameInput WINEDLLOVERRIDES block from kit/mw4.sh"
+[ -s "$tmp/mw4-gi-reg.sh" ] || fail "could not extract MW4 GameInput registry block from kit/mw4.sh"
+
+gi_def_out=$(env -i PATH=/usr/bin:/bin /bin/bash -eu -c '
+  sp26_sub="sp26" reg_file="'"$tmp/gi-def.reg"'"
+  : > "$reg_file"
+  f() { . "'"$tmp/mw4-gi-ov.sh"'"; . "'"$tmp/mw4-gi-reg.sh"'"; printf "%s\n" "$WINEDLLOVERRIDES"; }
+  f
+')
+printf '%s\n' "$gi_def_out" | grep -Fq '*gameinputredist=d;gameinputredist=d;gameinput=d;' ||
+  fail "MW4 default WINEDLLOVERRIDES missing GameInput disable overrides: $gi_def_out"
+grep -Fq '[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\GameInputRedist\Exe\sp26-cod.exe]' "$tmp/gi-def.reg" ||
+  fail "MW4 default reg missing GameInputRedist quirk key: $(cat "$tmp/gi-def.reg")"
+grep -Fq '"DisableGameInput"=dword:00000001' "$tmp/gi-def.reg" ||
+  fail "MW4 default reg missing DisableGameInput=1: $(cat "$tmp/gi-def.reg")"
+
+gi_off_out=$(env -i PATH=/usr/bin:/bin MW4_DISABLE_GAMEINPUT=0 /bin/bash -eu -c '
+  sp26_sub="sp26" reg_file="'"$tmp/gi-off.reg"'"
+  : > "$reg_file"
+  f() { . "'"$tmp/mw4-gi-ov.sh"'"; . "'"$tmp/mw4-gi-reg.sh"'"; printf "%s\n" "$WINEDLLOVERRIDES"; }
+  f
+')
+if printf '%s\n' "$gi_off_out" | grep -Fqi 'gameinput'; then
+  fail "MW4_DISABLE_GAMEINPUT=0 unexpectedly disabled GameInput in WINEDLLOVERRIDES: $gi_off_out"
+fi
+grep -Fq '[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\GameInputRedist\Exe\sp26-cod.exe]' "$tmp/gi-off.reg" ||
+  fail "MW4_DISABLE_GAMEINPUT=0 reg missing GameInputRedist quirk key: $(cat "$tmp/gi-off.reg")"
+grep -Fq '"DisableGameInput"=dword:00000000' "$tmp/gi-off.reg" ||
+  fail "MW4_DISABLE_GAMEINPUT=0 reg missing DisableGameInput=0: $(cat "$tmp/gi-off.reg")"
+# Confirm the GameInput reg block is written before ca_reg_sig digests $reg_file (auto-applies to existing prefixes)
+awk '/DisableGameInput/{gi=NR} /ca_reg_sig=\$\(sil_digest_files "\$reg_file"/{sig=NR} END{exit !(gi && sig && gi < sig)}' "$kit/mw4.sh" ||
+  fail "kit/mw4.sh must append DisableGameInput to reg_file BEFORE sil_digest_files computes ca_reg_sig"
+echo "PASS MW4 GameInputRedist disablement (WINEDLLOVERRIDES + DisableGameInput registry quirk + MW4_DISABLE_GAMEINPUT=0 opt-out)"
 
 (
   . "$kit/tools/bo6-profile.sh"

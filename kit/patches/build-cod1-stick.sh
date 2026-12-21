@@ -6,9 +6,14 @@ kit=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 rev=3fe8452e249204bbe490cfedf0008a47b5983192
+repo_url=https://github.com/metalsharp/WineMetalGL.git
 if [ -z "${WMGL_SOURCE:-}" ]; then
     WMGL_SOURCE="$work/upstream"
-    git clone --quiet --branch main --depth 50 https://github.com/metalsharp/WineMetalGL.git "$WMGL_SOURCE"
+    git init --quiet "$WMGL_SOURCE"
+    git -C "$WMGL_SOURCE" remote add origin "$repo_url"
+    if ! git -C "$WMGL_SOURCE" fetch --quiet --depth 1 origin "$rev" 2>/dev/null; then
+        git -C "$WMGL_SOURCE" fetch --quiet origin
+    fi
 fi
 mkdir "$work/src" "$work/pe"
 git -C "$WMGL_SOURCE" archive "$rev" | tar -xf - -C "$work/src"

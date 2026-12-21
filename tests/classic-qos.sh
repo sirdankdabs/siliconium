@@ -65,7 +65,8 @@ check_binary_gates() {
   if otool -arch arm64 -L "$bin" | tail -n +3 | grep -qv '/usr/lib/libSystem.B.dylib'; then
     fail "$bin arm64 links unexpected library: $(otool -arch arm64 -L "$bin")"
   fi
-  if nm -arch x86_64 -u "$bin" | grep -Eq ' (_mmap|_mprotect|_objc_msgSend)$'; then
+  local forbidden_re='(^|[[:space:]])(_mmap|_mprotect|_objc_msgSend)$'
+  if nm -arch x86_64 -u "$bin" | grep -Eq "$forbidden_re"; then
     fail "$bin x86_64 must not import mmap/mprotect/objc_msgSend"
   fi
   # arm64 slice must be a pure 0-constructor, 0-interposer no-op
@@ -73,6 +74,23 @@ check_binary_gates() {
     fail "$bin arm64 slice must have zero constructors and zero interposers"
   fi
 }
+
+# Negative self-check for L1: confirm the forbidden-import regex catches bare
+# _objc_msgSend emitted by Apple nm -arch x86_64 -u on a dylib that imports it.
+cat > "$tmp/neg_objc.m" <<'EOF'
+#import <Foundation/Foundation.h>
+id sil_neg_objc_check(id obj) { return [obj description]; }
+EOF
+clang -O2 -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 -framework Foundation \
+  -o "$tmp/neg_objc.dylib" "$tmp/neg_objc.m"
+if ! nm -arch x86_64 -u "$tmp/neg_objc.dylib" | grep -Eq '(^|[[:space:]])(_mmap|_mprotect|_objc_msgSend)$'; then
+  fail "forbidden-import regex failed negative self-check on ObjC dylib importing _objc_msgSend"
+fi
+if [ -f "$kit/payload/steam/cod1-wmgl/winemetalgl.so" ]; then
+  if ! nm -arch x86_64 -u "$kit/payload/steam/cod1-wmgl/winemetalgl.so" | grep -Eq '(^|[[:space:]])(_mmap|_mprotect|_objc_msgSend)$'; then
+    fail "forbidden-import regex failed negative self-check on winemetalgl.so"
+  fi
+fi
 
 check_binary_gates "$built_dylib"
 if [ -f "$staged_dylib" ]; then
@@ -378,5 +396,219 @@ printf '%s\n' "$out_sh" | grep -Fxq "c=/opt/other.dylib:$want_lib" || fail "help
 printf '%s\n' "$out_sh" | grep -Fxq "d=$want_lib" || fail "helper dedup failed: $out_sh"
 printf '%s\n' "$out_sh" | grep -Fxq "e=/opt/other.dylib" || fail "helper opt-out preserve failed: $out_sh"
 pass "build-app.sh packaging + kit/launch.sh wiring (default, opt-out, chaining, dedup, spaces in path)"
+
+# 10. M7 SIP-boundary end-to-end verification: Battle.net (client, cmd, Shield, H2-Mod)
+#     and CB Launcher (cold start + existing-client + sil_cbl_open) through real
+#     /usr/bin/nohup and /usr/bin/env into an ad-hoc-signed x86_64 fake Wine binary.
+if grep -Eq 'DYLD_INSERT_LIBRARIES=.*\b(bnet_play|sil_cbl_play_iw7|sil_cbl_open|nohup)\b' "$root/kit/launch.sh"; then
+  fail "kit/launch.sh still assigns DYLD_INSERT_LIBRARIES before SIP-crossing launcher wrapper"
+fi
+
+cat > "$tmp/fake_wine.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    const char *rec = getenv("SIL_FAKE_WINE_RECORD");
+    if (!rec || !rec[0]) return 0;
+    char tmp_path[1024];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", rec);
+    FILE *f = fopen(tmp_path, "w");
+    if (!f) return 2;
+    const char *dyld = getenv("DYLD_INSERT_LIBRARIES");
+    const char *qos_log = getenv("SIL_CLASSIC_QOS_LOG");
+    fprintf(f, "DYLD=%s\nLOG=%s\n", dyld ? dyld : "", qos_log ? qos_log : "");
+    for (int i = 1; i < argc; i++) {
+        fprintf(f, "ARG=%s\n", argv[i]);
+    }
+    fclose(f);
+    rename(tmp_path, rec);
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -arch x86_64 -mmacosx-version-min=15.0 \
+  -o "$tmp/fake_wine" "$tmp/fake_wine.c"
+codesign -fs - "$tmp/fake_wine" >/dev/null 2>&1
+
+# Confirm host SIP strips DYLD_INSERT_LIBRARIES set BEFORE /usr/bin/nohup,
+# while passing it as an argument to /usr/bin/env AFTER /usr/bin/nohup preserves it.
+rm -f "$tmp/sip.rec"
+SIL_FAKE_WINE_RECORD="$tmp/sip.rec" DYLD_INSERT_LIBRARIES="$want_lib" \
+  /usr/bin/nohup "$tmp/fake_wine" sip-before >/dev/null 2>&1
+grep -Fxq "DYLD=" "$tmp/sip.rec" || fail "expected host /usr/bin/nohup to strip pre-nohup DYLD_INSERT_LIBRARIES"
+rm -f "$tmp/sip.rec"
+SIL_FAKE_WINE_RECORD="$tmp/sip.rec" \
+  /usr/bin/nohup /usr/bin/env "DYLD_INSERT_LIBRARIES=$want_lib" "$tmp/fake_wine" sip-after >/dev/null 2>&1
+grep -Fxq "DYLD=$want_lib" "$tmp/sip.rec" || fail "post-nohup env DYLD_INSERT_LIBRARIES did not survive"
+
+# Prepare isolated Battle.net + CB Launcher fixtures sharing space_kit
+ln -s "$root/kit/tools" "$space_kit/tools"
+bnet_home="$tmp/bnet-home"
+bnet_pfx="$bnet_home/prefix-battlenet"
+bnet_app_dir="$bnet_pfx/drive_c/Program Files (x86)/Battle.net"
+bnet_game_dir="$tmp/bnet-game"
+mkdir -p "$bnet_home/logs" "$bnet_home/cache" "$bnet_app_dir" "$bnet_game_dir"
+: > "$bnet_app_dir/Battle.net.exe"
+: > "$bnet_pfx/.sil-battlenet-settings-1"
+
+wait_rec() {
+  local rec=$1 n
+  for n in $(seq 1 100); do [ -f "$rec" ] && return 0; sleep 0.02; done
+  fail "timed out waiting for fake_wine record: $rec"
+}
+
+# 10a. Battle.net client start (bnet_start_client), bnet_cmd, Shield & H2-Mod direct routes
+/bin/bash -euo pipefail -c '
+  kit="'"$space_kit"'"
+  home="'"$bnet_home"'"
+  engine="'"$tmp/fake-eng"'"
+  WINEPREFIX="'"$bnet_pfx"'"
+  wine="'"$tmp/fake_wine"'"
+  '"$helper_src"'
+  . "$kit/tools/battlenet-games.sh"
+
+  # Standard Battle.net client start via real /usr/bin/nohup
+  rec="'"$tmp/bnet-client.rec"'"
+  rm -f "$rec"
+  SIL_FAKE_WINE_RECORD="$rec" SIL_CLASSIC_QOS_LOG=1 SIL_CLASSIC_QOS_DYLD="$(sil_classic_qos_dyld)" \
+    bnet_start_client --autostarted
+  for _ in $(seq 1 100); do [ -f "$rec" ] && break; sleep 0.02; done
+  grep -Fxq "DYLD='"$want_lib"'" "$rec"
+  grep -Fxq "LOG=1" "$rec"
+
+  # Opt-out SIL_CLASSIC_QOS=0 strips QoS dylib cleanly
+  rec_off="'"$tmp/bnet-off.rec"'"
+  rm -f "$rec_off"
+  SIL_FAKE_WINE_RECORD="$rec_off" SIL_CLASSIC_QOS=0 SIL_CLASSIC_QOS_DYLD="$(SIL_CLASSIC_QOS=0 sil_classic_qos_dyld)" \
+    bnet_start_client --autostarted
+  for _ in $(seq 1 100); do [ -f "$rec_off" ] && break; sleep 0.02; done
+  grep -Fxq "DYLD=" "$rec_off"
+
+  # bnet_cmd route
+  rec_cmd="'"$tmp/bnet-cmd.rec"'"
+  rm -f "$rec_cmd"
+  SIL_FAKE_WINE_RECORD="$rec_cmd" SIL_CLASSIC_QOS_DYLD="$(sil_classic_qos_dyld)" \
+    bnet_cmd --exec="launch VIPR"
+  for _ in $(seq 1 100); do [ -f "$rec_cmd" ] && break; sleep 0.02; done
+  grep -Fxq "DYLD='"$want_lib"'" "$rec_cmd"
+  grep -Fxq "ARG=--exec=launch VIPR" "$rec_cmd"
+
+  # bnet_play Shield and H2-Mod direct routes (both execute real /usr/bin/nohup)
+  log_cap() { :; }
+  on() { return 1; }
+  reg() { :; }
+  reg_flush() { :; }
+  die() { echo "DIE: $*" >&2; exit 1; }
+  bnet_use_engine() { :; }
+  bnet_config() { :; }
+  bnet_prefix_settings() { :; }
+  bnet_game_pids() {
+    if [ ! -f "$poll_mark" ]; then
+      : > "$poll_mark"
+      echo "$$"
+    fi
+  }
+  ps() { echo "99.0"; }
+  sleep() { :; }
+
+  for mod_case in "bo4:shield:BlackOps4.exe" "mw2r:h2mod:h2-mod.exe"; do
+    IFS=: read -r bid modname bexe <<< "$mod_case"
+    rec_m="'"$tmp"'/bnet-${modname}.rec"
+    poll_mark="'"$tmp"'/bnet-${modname}.polled"
+    rm -f "$rec_m" "$poll_mark"
+    dir="'"$bnet_game_dir"'" b_id="$bid" b_exe="$bexe" b_name="$bid" b_code="VIPR"
+    steam_mod_prepare() { m_mod="$modname"; m_dir=""; s_exe="$bexe"; return 0; }
+    steam_mod_args() { :; }
+    steam_mod_remove() { :; }
+    # Override steam-mods.sh sourcing inside bnet_play with our stubbed mod state
+    kit_mod="'"$tmp"'/bnet-kit-${modname}"
+    mkdir -p "$kit_mod/tools" "$kit_mod/payload/lib64"
+    cp "'"$want_lib"'" "$kit_mod/payload/lib64/libsil-classic-qos-x86_64.dylib"
+    printf "steam_mod_prepare() { m_mod=%s; m_dir=; s_exe=%s; return 0; }\nsteam_mod_args() { :; }\nsteam_mod_remove() { :; }\n" "$modname" "$bexe" > "$kit_mod/tools/steam-mods.sh"
+    old_kit="$kit"
+    kit="$kit_mod"
+    SIL_FAKE_WINE_RECORD="$rec_m" SIL_CLASSIC_QOS_DYLD="'"$want_lib"'" bnet_play
+    kit="$old_kit"
+    for _ in $(seq 1 100); do [ -f "$rec_m" ] && break; /bin/sleep 0.02; done
+    grep -Fxq "DYLD='"$want_lib"'" "$rec_m"
+    grep -Fxq "ARG=$bexe" "$rec_m"
+  done
+' || fail "Battle.net SIP-boundary classic QoS propagation test failed"
+
+# 10b. CB Launcher cold start (-launch iw), existing-client (cbservers://play/iw),
+#      and sil_cbl_open through real /usr/bin/nohup and /usr/bin/env
+cbl_home="$tmp/cbl-home"
+cbl_iw_dir="$tmp/My IW Game"
+mkdir -p "$cbl_iw_dir/main" "$cbl_home/engine/bin" "$cbl_home/engine/lib/wine/x86_64-unix" \
+  "$cbl_home/prefix-steam/drive_c/users/crossover/AppData/Local/cbservers/user" \
+  "$cbl_home/prefix-steam/drive_c/users/crossover/AppData/Local/cbservers/data/cef/release" \
+  "$cbl_home/prefix-steam/drive_c/users/crossover/Desktop" \
+  "$cbl_home/prefix-steam/dosdevices" \
+  "$cbl_home/mods/cb-launcher" "$cbl_home/logs"
+: > "$cbl_iw_dir/iw7_ship.exe"
+: > "$cbl_iw_dir/common.ff"
+: > "$cbl_home/mods/cb-launcher/cb-launcher.exe"
+: > "$cbl_home/prefix-steam/system.reg"
+: > "$cbl_home/prefix-steam/drive_c/users/crossover/AppData/Local/cbservers/data/cef/release/libcef.dll"
+printf '{}' > "$cbl_home/prefix-steam/drive_c/users/crossover/AppData/Local/cbservers/user/properties.json"
+cp "$tmp/fake_wine" "$cbl_home/engine/lib/wine/x86_64-unix/wine"
+printf '#!/bin/sh\nexit 0\n' > "$cbl_home/engine/bin/wineserver"
+chmod +x "$cbl_home/engine/lib/wine/x86_64-unix/wine" "$cbl_home/engine/bin/wineserver"
+
+/bin/bash -euo pipefail -c '
+  kit="'"$space_kit"'"
+  home="'"$cbl_home"'"
+  engine="'"$cbl_home/engine"'"
+  '"$helper_src"'
+  . "$kit/tools/cblauncher.sh"
+  sil_cbl_focus() { :; }
+
+  # Cold start: sil_cbl_play_iw7 with running=0 (-launch iw)
+  sil_cbl_is_running() { return 1; }
+  rec_cold="'"$tmp/cbl-cold.rec"'"
+  rm -f "$rec_cold"
+  SIL_FAKE_WINE_RECORD="$rec_cold" SIL_CLASSIC_QOS_LOG=1 SIL_CLASSIC_QOS_DYLD="$(sil_classic_qos_dyld)" \
+    sil_cbl_play_iw7 "'"$cbl_iw_dir"'" "'"$tmp/fake_wine"'" >/dev/null
+  for _ in $(seq 1 100); do [ -f "$rec_cold" ] && break; sleep 0.02; done
+  grep -Fxq "DYLD='"$want_lib"'" "$rec_cold"
+  grep -Fxq "LOG=1" "$rec_cold"
+  grep -Fxq "ARG=-launch" "$rec_cold"
+  grep -Fxq "ARG=iw" "$rec_cold"
+
+  # Existing-client route: sil_cbl_play_iw7 with running=1 (cbservers://play/iw)
+  sil_cbl_is_running() { return 0; }
+  rec_warm="'"$tmp/cbl-warm.rec"'"
+  rm -f "$rec_warm"
+  SIL_FAKE_WINE_RECORD="$rec_warm" SIL_CLASSIC_QOS_DYLD="$(sil_classic_qos_dyld)" \
+    sil_cbl_play_iw7 "'"$cbl_iw_dir"'" "'"$tmp/fake_wine"'" >/dev/null
+  for _ in $(seq 1 100); do [ -f "$rec_warm" ] && break; sleep 0.02; done
+  grep -Fxq "DYLD='"$want_lib"'" "$rec_warm"
+  grep -Fxq "ARG=cbservers://play/iw" "$rec_warm"
+
+  # Opt-out SIL_CLASSIC_QOS=0 on CB Launcher
+  rec_cbl_off="'"$tmp/cbl-off.rec"'"
+  rm -f "$rec_cbl_off"
+  SIL_FAKE_WINE_RECORD="$rec_cbl_off" SIL_CLASSIC_QOS=0 SIL_CLASSIC_QOS_DYLD="$(SIL_CLASSIC_QOS=0 sil_classic_qos_dyld)" \
+    sil_cbl_play_iw7 "'"$cbl_iw_dir"'" "'"$tmp/fake_wine"'" >/dev/null
+  for _ in $(seq 1 100); do [ -f "$rec_cbl_off" ] && break; sleep 0.02; done
+  grep -Fxq "DYLD=" "$rec_cbl_off"
+
+  # Standalone sil_cbl_open (cold start before user clicks Play in existing client)
+  open_calls=0
+  sil_cbl_is_running() {
+    open_calls=$((open_calls + 1))
+    [ "$open_calls" -gt 1 ]
+  }
+  sleep() { :; }
+  rec_open="'"$tmp/cbl-open.rec"'"
+  rm -f "$rec_open"
+  SIL_FAKE_WINE_RECORD="$rec_open" SIL_CLASSIC_QOS_DYLD="$(sil_classic_qos_dyld)" \
+    sil_cbl_open "'"$cbl_iw_dir"'" >/dev/null
+  for _ in $(seq 1 100); do [ -f "$rec_open" ] && break; /bin/sleep 0.02; done
+  grep -Fxq "DYLD='"$want_lib"'" "$rec_open"
+  grep -Fxq "ARG=./cb-launcher.exe" "$rec_open"
+' || fail "CB Launcher SIP-boundary classic QoS propagation test failed"
+pass "M7 SIP-boundary propagation verified through real /usr/bin/nohup & /usr/bin/env (Battle.net client/cmd/Shield/H2-Mod + CB Launcher cold/warm/open + SIL_CLASSIC_QOS=0)"
 
 echo "ALL CLASSIC QOS TESTS PASSED"

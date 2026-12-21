@@ -247,10 +247,34 @@ sil_cbl_clear_cursor_reg() {   # <wine_bin>
   env -u WINELOADER WINEPREFIX="$cbl_prefix" "$wine_bin" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR /f >/dev/null 2>&1 || true
 }
 
+# Resolve classic QoS DYLD_INSERT_LIBRARIES for CB Launcher (both cold start
+# and existing-client routes). Passed as an explicit `env` argument AFTER
+# SIP-protected /usr/bin/nohup and /usr/bin/env so macOS dyld does not strip it.
+sil_cbl_qos_dyld() {
+  if [ "${SIL_CLASSIC_QOS_DYLD+x}" = x ]; then
+    printf '%s' "$SIL_CLASSIC_QOS_DYLD"
+    return 0
+  fi
+  if declare -F sil_classic_qos_dyld >/dev/null 2>&1; then
+    sil_classic_qos_dyld
+    return 0
+  fi
+  local cur="${DYLD_INSERT_LIBRARIES:-}" lib="${kit:-}/payload/lib64/libsil-classic-qos-x86_64.dylib"
+  if [ "${SIL_CLASSIC_QOS:-1}" = 0 ] || [ -z "${kit:-}" ] || [ ! -f "$lib" ]; then
+    printf '%s' "$cur"
+    return 0
+  fi
+  case ":$cur:" in
+    *":$lib:"*) printf '%s' "$cur" ;;
+    "::")       printf '%s' "$lib" ;;
+    *)          printf '%s:%s' "$cur" "$lib" ;;
+  esac
+}
+
 # A running CB Launcher only forwards protocol URLs to the first instance.
 # Use the same prefix and account for both routes. Never launch IW7 directly.
 sil_cbl_play_iw7() {   # prepared game folder, stable Wine binary
-  local target=$1 wine_bin=$2 args
+  local target=$1 wine_bin=$2 args qos_dyld="" qos_kv=()
   cbl_error=
   [ -x "$wine_bin" ] || { cbl_error="Install the Siliconium engine first."; return 1; }
   if [ ! -f "$cbl_exe" ]; then sil_cbl_fetch 0 || return 1; fi
@@ -264,9 +288,12 @@ sil_cbl_play_iw7() {   # prepared game folder, stable Wine binary
     args=(-launch iw)
     printf '==> %s\n' "Starting Infinite Warfare through CB Launcher. Sign in if prompted."
   fi
+  qos_dyld=$(sil_cbl_qos_dyld)
+  [ -n "$qos_dyld" ] && qos_kv=("DYLD_INSERT_LIBRARIES=$qos_dyld")
   (
     cd "$cbl_store" || exit 1
-    nohup env -u WINELOADER -u SIL_BO2_TRANSPARENT_CURSOR -u __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR WINEPREFIX="$cbl_prefix" \
+    nohup env -u WINELOADER -u SIL_BO2_TRANSPARENT_CURSOR -u __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR \
+      -u SIL_CLASSIC_QOS_DYLD WINEPREFIX="$cbl_prefix" ${qos_kv[@]+"${qos_kv[@]}"} \
       "$wine_bin" "./cb-launcher.exe" "${args[@]}" >> "$cbl_log" 2>&1 </dev/null &
   ) || { cbl_error="Could not start CB Launcher."; return 1; }
 }
@@ -369,11 +396,15 @@ sil_cbl_open() {   # [iw7mod_dir]
   fi
 
   sil_cbl_clear_cursor_reg "$wine_bin"
+  local qos_dyld="" qos_kv=()
+  qos_dyld=$(sil_cbl_qos_dyld)
+  [ -n "$qos_dyld" ] && qos_kv=("DYLD_INSERT_LIBRARIES=$qos_dyld")
   # Launch fully detached so closing Siliconium's task or starting/stopping the
   # game never interrupts CB Launcher, and vice versa.
   (
     cd "$cbl_store" || exit 1
     nohup env -u WINELOADER -u SIL_BO2_TRANSPARENT_CURSOR -u __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR \
+      -u SIL_CLASSIC_QOS_DYLD ${qos_kv[@]+"${qos_kv[@]}"} \
       "$wine_bin" "./cb-launcher.exe" >> "$cbl_log" 2>&1 </dev/null &
   )
 
@@ -459,7 +490,11 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
       case "$_k" in ''|\#*) continue ;; esac
       _k=${_k//[[:space:]]/}
       case "$_k" in *_DIR) ;; *) _v=${_v%%#*}; _v=${_v%"${_v##*[![:space:]]}"} ;; esac
-      case "$_k" in IW7MOD_DIR) [ -z "${IW7MOD_DIR+x}" ] && export IW7MOD_DIR="$_v" ;; esac
+      case "$_k" in
+        IW7MOD_DIR|SIL_CLASSIC_QOS|SIL_CLASSIC_THREAD_QOS|SIL_ROSETTA_EXCSRV_QOS|SIL_CLASSIC_QOS_LOG)
+          [ -z "${!_k+x}" ] && export "$_k=$_v"
+          ;;
+      esac
     done < "$home/settings.conf"
   fi
   case "${1:-}" in

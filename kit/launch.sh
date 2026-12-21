@@ -740,7 +740,8 @@ case "$game:$mode" in
     dir=$i7_dir t=steam ;;
   iw7mod:launcher)
     . "$kit/tools/cblauncher.sh"
-    sil_cbl_open "${IW7MOD_DIR:-}" || die "$cbl_error"
+    iw7_qos_dyld=$(sil_classic_qos_dyld)
+    SIL_CLASSIC_QOS_DYLD="$iw7_qos_dyld" sil_cbl_open "${IW7MOD_DIR:-}" || die "$cbl_error"
     exit 0 ;;
   iw7mod:launcher-update)
     . "$kit/tools/cblauncher.sh"
@@ -1180,7 +1181,8 @@ install_own_engine_module winemac.so \
   35ecf0321046b4113d0451cd33936a6b8f0a979a13c351c2156a4797483438a2 \
   2e976572e0a8ca15ac7a6df317d5a749c956c19d9cd44a9627f9c21e2028e4ed \
   83509a4ac62cdaf219323e2349f0cd8ee4421c7018d0b98c0d1e00425bc94b30 \
-  22b7ca4e6bab572c54bac7172944d2cf4dd196482cea16333a9b78a4282da1d8 ||
+  22b7ca4e6bab572c54bac7172944d2cf4dd196482cea16333a9b78a4282da1d8 \
+  df03e116ae509ba5a89dddba7b685adc45b99863f8642f85a66b93edb5f3c4b3 ||
   printf '%s\n' 'Warning: could not install the Mac window driver update (mouse, cursor, Cmd-Tab).' >&2
 # (exported here for the games started from this script, Ghosts included; the
 # prefix's copy for programs that a launcher starts is set further down)
@@ -2682,11 +2684,7 @@ fi
 # its launch code; this script waits until the game has quit
 if [ "$t" = bnet ]; then
   bnet_qos_dyld=$(sil_classic_qos_dyld)
-  if [ -n "$bnet_qos_dyld" ]; then
-    DYLD_INSERT_LIBRARIES="$bnet_qos_dyld" bnet_play
-  else
-    bnet_play
-  fi
+  SIL_CLASSIC_QOS_DYLD="$bnet_qos_dyld" bnet_play
   exit $?
 fi
 if [ "$t" = iw8 ]; then
@@ -3605,11 +3603,7 @@ PY
   if [ "${s_client:-}" = iw7mod ]; then
     printf '%s\n' 'Siliconium: Infinite Warfare via CB Launcher' >> "$log"
     iw7_qos_dyld=$(sil_classic_qos_dyld)
-    if [ -n "$iw7_qos_dyld" ]; then
-      DYLD_INSERT_LIBRARIES="$iw7_qos_dyld" sil_cbl_play_iw7 "$dir" "$plain_wine" || die "$cbl_error"
-    else
-      sil_cbl_play_iw7 "$dir" "$plain_wine" || die "$cbl_error"
-    fi
+    SIL_CLASSIC_QOS_DYLD="$iw7_qos_dyld" sil_cbl_play_iw7 "$dir" "$plain_wine" || die "$cbl_error"
   elif [ "$s_own" = 1 ]; then
     steam_miles_audio env -u WINELOADER "$engine/lib/wine/x86_64-unix/wine"
     # BO3 uses one executable for every mode and has no in-game switch relay.

@@ -180,17 +180,50 @@ bnet_use_engine() {
   . "$kit/tools/game-bundle.sh" && use_wine "$root/lib/wine/x86_64-unix/wine" ||
     { unset WINELOADER; wine="$root/lib/wine/x86_64-unix/wine"; }
 }
+# Resolve classic QoS DYLD_INSERT_LIBRARIES for Battle.net and its games.
+# Passed as an explicit `env` argument AFTER SIP-protected /usr/bin/nohup so
+# macOS dyld does not strip it before Wine launches.
+bnet_qos_dyld() {
+  if [ "${SIL_CLASSIC_QOS_DYLD+x}" = x ]; then
+    printf '%s' "$SIL_CLASSIC_QOS_DYLD"
+    return 0
+  fi
+  if declare -F sil_classic_qos_dyld >/dev/null 2>&1; then
+    sil_classic_qos_dyld
+    return 0
+  fi
+  local cur="${DYLD_INSERT_LIBRARIES:-}" lib="${kit:-}/payload/lib64/libsil-classic-qos-x86_64.dylib"
+  if [ "${SIL_CLASSIC_QOS:-1}" = 0 ] || [ -z "${kit:-}" ] || [ ! -f "$lib" ]; then
+    printf '%s' "$cur"
+    return 0
+  fi
+  case ":$cur:" in
+    *":$lib:"*) printf '%s' "$cur" ;;
+    "::")       printf '%s' "$lib" ;;
+    *)          printf '%s:%s' "$cur" "$lib" ;;
+  esac
+}
 bnet_start_client() {
-  local exe; exe=$(bnet_exe)
-  (cd "$bnet_dir" && WINE_SIMULATE_WRITECOPY=${WINE_SIMULATE_WRITECOPY:-1} \
-    nohup "$wine" "$exe" --in-process-gpu ${BNET_ARGS:-} "$@" > "$home/logs/battlenet.log" 2>&1 &)
+  local exe dyld qos_kv=()
+  exe=$(bnet_exe)
+  dyld=$(bnet_qos_dyld)
+  [ -n "$dyld" ] && qos_kv=("DYLD_INSERT_LIBRARIES=$dyld")
+  (cd "$bnet_dir" && \
+    nohup env -u SIL_CLASSIC_QOS_DYLD "WINE_SIMULATE_WRITECOPY=${WINE_SIMULATE_WRITECOPY:-1}" \
+      ${qos_kv[@]+"${qos_kv[@]}"} \
+      "$wine" "$exe" --in-process-gpu ${BNET_ARGS:-} "$@" > "$home/logs/battlenet.log" 2>&1 &)
 }
 # a command for the Battle.net that is open (Battle.net.exe hands it over)
 # (with the same settings, in case it starts Battle.net itself)
 bnet_cmd() {
-  local exe; exe=$(bnet_exe)
-  (cd "$bnet_dir" && WINE_SIMULATE_WRITECOPY=${WINE_SIMULATE_WRITECOPY:-1} \
-    "$wine" "$exe" --in-process-gpu "$@" > /dev/null 2>&1 &)
+  local exe dyld qos_kv=()
+  exe=$(bnet_exe)
+  dyld=$(bnet_qos_dyld)
+  [ -n "$dyld" ] && qos_kv=("DYLD_INSERT_LIBRARIES=$dyld")
+  (cd "$bnet_dir" && \
+    env -u SIL_CLASSIC_QOS_DYLD "WINE_SIMULATE_WRITECOPY=${WINE_SIMULATE_WRITECOPY:-1}" \
+      ${qos_kv[@]+"${qos_kv[@]}"} \
+      "$wine" "$exe" --in-process-gpu "$@" > /dev/null 2>&1 &)
 }
 # A Battle.net that is starting ignores commands: start it, wait for its login
 bnet_ensure_running() {
@@ -349,6 +382,9 @@ bnet_play() {
     env -u WINELOADER "${CX_ROOT:-$engine}/lib/wine/x86_64-unix/wine" "$kit/payload/battlenet/bnet-guard.exe" 21600 >> "$log" 2> /dev/null &
     bnet_guard_pid=$!
   fi
+  local bnet_qos_dyld_val="" bnet_qos_kv=()
+  bnet_qos_dyld_val=$(bnet_qos_dyld)
+  [ -n "$bnet_qos_dyld_val" ] && bnet_qos_kv=("DYLD_INSERT_LIBRARIES=$bnet_qos_dyld_val")
   if [ "$m_mod" = shield ]; then
     # Shield: the game started as its instructions say (BlackOps4.exe, no
     # Battle.net: its own Demonware emulator), with this same environment
@@ -356,15 +392,19 @@ bnet_play() {
     # shellcheck disable=SC2206
     [ -n "${GAME_ARGS:-}" ] && shield_argv+=($GAME_ARGS)
     printf 'Fix %s: %s started directly, without Battle.net\n' "$m_mod" "$b_exe" >> "$log"
-    (cd "$dir" && WINE_SIMULATE_WRITECOPY=${WINE_SIMULATE_WRITECOPY:-1} \
-      nohup "$wine" "$b_exe" ${shield_argv[@]+"${shield_argv[@]}"} >> "$log" 2>&1 &)
+    (cd "$dir" && \
+      nohup env -u SIL_CLASSIC_QOS_DYLD "WINE_SIMULATE_WRITECOPY=${WINE_SIMULATE_WRITECOPY:-1}" \
+        ${bnet_qos_kv[@]+"${bnet_qos_kv[@]}"} \
+        "$wine" "$b_exe" ${shield_argv[@]+"${shield_argv[@]}"} >> "$log" 2>&1 &)
   elif [ "$m_mod" = h2mod ]; then
     # H2-Mod: offline Campaign without Battle.net (-singleplayer skips MSHTML UI),
     # with full CLI dvar parity with Your Own Game Files (own:mw2r).
     bnet_h2_args "$bnet_first" "${dw:-}" "${dh:-}" "${hz:-}"
     printf 'Fix %s: %s %s started directly, without Battle.net\n' "$m_mod" "$b_exe" "${bnet_h2_argv[*]}" >> "$log"
-    (cd "$dir" && WINE_SIMULATE_WRITECOPY=${WINE_SIMULATE_WRITECOPY:-1} \
-      nohup "$wine" "$b_exe" "${bnet_h2_argv[@]}" >> "$log" 2>&1 &)
+    (cd "$dir" && \
+      nohup env -u SIL_CLASSIC_QOS_DYLD "WINE_SIMULATE_WRITECOPY=${WINE_SIMULATE_WRITECOPY:-1}" \
+        ${bnet_qos_kv[@]+"${bnet_qos_kv[@]}"} \
+        "$wine" "$b_exe" "${bnet_h2_argv[@]}" >> "$log" 2>&1 &)
   else
     bnet_cmd --exec="launch $b_code"
     printf 'Asked Battle.net: --exec="launch %s"\n' "$b_code" >> "$log"
@@ -495,6 +535,7 @@ bnet_h2_args() {   # <first: 1|0> <width> <height> <hz>
   [ "${MW2R_AUTO_UPDATE:-0}" != 1 ] && bnet_h2_argv+=(+set cg_auto_update 0)
   # shellcheck disable=SC2206
   [ -n "${GAME_ARGS:-}" ] && bnet_h2_argv+=($GAME_ARGS)
+  return 0
 }
 # bnet_config <game folder> <width> <height> <Hz> <frame cap>: the game's
 # settings before every start (launch.sh's environment: on, home)

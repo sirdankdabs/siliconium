@@ -698,4 +698,325 @@ else
   pass "post-Cmd+Tab Direct Scanout recovery verified (dx12-ds & mw4-ds: t=0, +750ms post-250ms re-dirty recovery, resign/inactive no-op, DidBecomeKey/Main)"
 fi
 
+# ----------------------------------------------------------------------------
+# 10. M6 regression: ancestor-delegate CAMetalLayer retained across window
+#     close + same-size replacement fullscreen window must NEVER clear the
+#     replacement window's backing contents until it owns its own live layer.
+# ----------------------------------------------------------------------------
+cat > "$tmp/probe_m6_ancestor_close.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <stdio.h>
+
+static BOOL g_sim_active = YES;
+static NSApplicationPresentationOptions g_sim_pres = NSApplicationPresentationDefault;
+static NSArray *g_sim_windows = nil;
+
+static BOOL sim_isActive(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return g_sim_active;
+}
+static NSApplicationPresentationOptions sim_presOptions(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return g_sim_pres;
+}
+static void sim_setPresOptions(id self, SEL _cmd, NSApplicationPresentationOptions opts) {
+    (void)self; (void)_cmd;
+    g_sim_pres = opts;
+}
+static NSArray *sim_windows(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return g_sim_windows ?: @[];
+}
+
+@interface SimM6Window : NSWindow {
+    NSRect _simFrame;
+}
+- (instancetype)initWithScreenFrame:(NSRect)sf;
+@end
+
+@implementation SimM6Window
+- (instancetype)initWithScreenFrame:(NSRect)sf {
+    self = [super initWithContentRect:sf
+                            styleMask:NSWindowStyleMaskBorderless
+                              backing:NSBackingStoreBuffered
+                                defer:NO];
+    if (self) {
+        _simFrame = sf;
+        self.releasedWhenClosed = NO;
+    }
+    return self;
+}
+- (BOOL)isVisible { return YES; }
+- (BOOL)isMiniaturized { return NO; }
+- (BOOL)isOnActiveSpace { return YES; }
+- (NSRect)frame { return _simFrame; }
+- (NSScreen *)screen { return [NSScreen mainScreen]; }
+@end
+
+static void dirty_backing(NSWindow *win, CALayer *contentLayer, CALayer *frameLayer, id surface) {
+    [win setBackgroundColor:[NSColor windowBackgroundColor]];
+    contentLayer.contents = surface;
+    contentLayer.backgroundColor = CGColorGetConstantColor(kCGColorWhite);
+    contentLayer.masksToBounds = YES;
+    frameLayer.contents = surface;
+    frameLayer.backgroundColor = CGColorGetConstantColor(kCGColorWhite);
+    frameLayer.masksToBounds = YES;
+}
+
+static BOOL backing_is_clean(NSWindow *win, CALayer *contentLayer, CALayer *frameLayer, CAMetalLayer *ml) {
+    BOOL bgClear = (win.backgroundColor && [win.backgroundColor isEqual:[NSColor clearColor]]);
+    return bgClear && ml.opaque &&
+           contentLayer.contents == nil && contentLayer.backgroundColor == NULL && !contentLayer.masksToBounds &&
+           frameLayer.contents == nil && frameLayer.backgroundColor == NULL && !frameLayer.masksToBounds;
+}
+
+int main(void) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        NSScreen *scr = [NSScreen mainScreen];
+        if (!scr) {
+            printf("M6_SKIP_NO_SCREEN\n");
+            return 0;
+        }
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(isActive)),
+                                 (IMP)sim_isActive);
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(presentationOptions)),
+                                 (IMP)sim_presOptions);
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(setPresentationOptions:)),
+                                 (IMP)sim_setPresOptions);
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(windows)),
+                                 (IMP)sim_windows);
+
+        /* Window A with ancestor-delegate CAMetalLayer (mlA.delegate == nil;
+         * wrapperLayer.delegate == nil; ancestor contentViewA.layer.delegate == contentViewA). */
+        SimM6Window *winA = [[SimM6Window alloc] initWithScreenFrame:scr.frame];
+        NSView *cvA = winA.contentView;
+        cvA.wantsLayer = YES;
+        NSView *fvA = cvA.superview;
+        fvA.wantsLayer = YES;
+        CALayer *wrapperA = [CALayer layer];
+        wrapperA.frame = cvA.bounds;
+        [cvA.layer addSublayer:wrapperA];
+
+        CAMetalLayer *mlA = [CAMetalLayer layer];
+        mlA.frame = wrapperA.bounds;
+        mlA.bounds = wrapperA.bounds;
+        [wrapperA addSublayer:mlA];
+        mlA.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+        mlA.drawableSize = scr.frame.size;
+
+        g_sim_windows = @[winA];
+        id surfA = [[NSObject alloc] init];
+        [winA layoutIfNeeded];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        dirty_backing(winA, cvA.layer, fvA.layer, surfA);
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationDidBecomeActiveNotification object:app];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.08]];
+        BOOL winA_cleaned = backing_is_clean(winA, cvA.layer, fvA.layer, mlA);
+
+        /* Close winA while renderer retains strong ref to mlA across recreation! */
+        [winA close];
+        g_sim_windows = @[];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+
+        /* Replacement fullscreen window B at exact same resolution, BEFORE winB gets its own Metal layer. */
+        SimM6Window *winB = [[SimM6Window alloc] initWithScreenFrame:scr.frame];
+        NSView *cvB = winB.contentView;
+        cvB.wantsLayer = YES;
+        NSView *fvB = cvB.superview;
+        fvB.wantsLayer = YES;
+        g_sim_windows = @[winB];
+        [winB layoutIfNeeded];
+
+        id surfB = [[NSObject alloc] init];
+        dirty_backing(winB, cvB.layer, fvB.layer, surfB);
+
+        /* Trigger focus on winB AND poke retained mlA (both attached to closed winA and detached). */
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeKeyNotification object:winB];
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationDidBecomeActiveNotification object:app];
+        mlA.drawableSize = scr.frame.size;
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.10]];
+        BOOL winB_untouched_attached = (cvB.layer.contents == surfB &&
+                                        fvB.layer.contents == surfB &&
+                                        winB.backgroundColor &&
+                                        ![winB.backgroundColor isEqual:[NSColor clearColor]]);
+
+        [mlA removeFromSuperlayer];
+        mlA.drawableSize = scr.frame.size;
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeMainNotification object:winB];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.10]];
+        BOOL winB_untouched_detached = (cvB.layer.contents == surfB &&
+                                        fvB.layer.contents == surfB &&
+                                        winB.backgroundColor &&
+                                        ![winB.backgroundColor isEqual:[NSColor clearColor]]);
+
+        /* Once winB installs its own ancestor-delegate CAMetalLayer mlB, backing IS cleaned. */
+        CALayer *wrapperB = [CALayer layer];
+        wrapperB.frame = cvB.bounds;
+        [cvB.layer addSublayer:wrapperB];
+        CAMetalLayer *mlB = [CAMetalLayer layer];
+        mlB.frame = wrapperB.bounds;
+        mlB.bounds = wrapperB.bounds;
+        [wrapperB addSublayer:mlB];
+        mlB.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+        mlB.drawableSize = scr.frame.size;
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.10]];
+        BOOL winB_cleaned_own = backing_is_clean(winB, cvB.layer, fvB.layer, mlB);
+
+        printf("M6 winA_clean=%d winB_safe_attached=%d winB_safe_detached=%d winB_own_clean=%d\n",
+               winA_cleaned, winB_untouched_attached, winB_untouched_detached, winB_cleaned_own);
+    }
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -framework AppKit -framework QuartzCore -framework Metal \
+  -o "$tmp/probe_m6_ancestor_close" "$tmp/probe_m6_ancestor_close.m"
+codesign -fs - "$tmp/probe_m6_ancestor_close" >/dev/null 2>&1
+
+m6_dx12=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_m6_ancestor_close" 'C:\bo7\cod25\cod25-cod.exe' 2>"$tmp/m6_dx12.err")
+if printf '%s\n' "$m6_dx12" | grep -Fq 'M6_SKIP_NO_SCREEN'; then
+  pass "M6 ancestor-delegate close/replacement test skipped (no NSScreen available)"
+else
+  printf '%s\n' "$m6_dx12" | grep -Fq 'M6 winA_clean=1 winB_safe_attached=1 winB_safe_detached=1 winB_own_clean=1' \
+    || fail "dx12-ds M6 ancestor-delegate close/replacement regression failed: stdout='$m6_dx12' stderr='$(cat "$tmp/m6_dx12.err")'"
+  if [ -n "${mw4_rt:-}" ] && [ -f "$mw4_rt" ]; then
+    m6_mw4=$(DYLD_INSERT_LIBRARIES="$mw4_rt" "$tmp/probe_m6_ancestor_close" 'C:\mw4\sp26\sp26-cod.exe' 2>"$tmp/m6_mw4.err")
+    printf '%s\n' "$m6_mw4" | grep -Fq 'M6 winA_clean=1 winB_safe_attached=1 winB_safe_detached=1 winB_own_clean=1' \
+      || fail "mw4-ds M6 ancestor-delegate close/replacement regression failed: stdout='$m6_mw4' stderr='$(cat "$tmp/m6_mw4.err")'"
+  fi
+  pass "M6 ancestor-delegate ownership + close eviction + replacement window safety verified (dx12-ds & mw4-ds)"
+fi
+
+# ----------------------------------------------------------------------------
+# 11. M10 unit test: collision-free stage-mask cache normalization across
+#     dx12-common.sh (sil_dx12_norm_mask) and all 6 DX12 launchers
+#     (decimal 100 -> .coh64 vs hex 0x100 -> .coh100, octal 0100 -> .coh40).
+# ----------------------------------------------------------------------------
+(
+  . "$kit/tools/dx12-common.sh"
+  test "$(sil_dx12_norm_mask "100" stage)" = "64"
+  test "$(sil_dx12_norm_mask "0x100" stage)" = "100"
+  test "$(sil_dx12_norm_mask "0100" stage)" = "40"
+  test "$(sil_dx12_norm_mask "0X1FF" stage)" = "1fe"
+  test "$(sil_dx12_norm_mask "all" stage)" = "1fe"
+  test "$(sil_dx12_norm_mask "none" stage)" = "0"
+  test "$(sil_dx12_norm_mask "graphics" stage)" = "fe"
+  test "$(sil_dx12_norm_mask "ps" stage)" = "4"
+  test "$(sil_dx12_norm_mask "cs" stage)" = "100"
+  test "$(sil_dx12_norm_mask "vs" stage)" = "2"
+  test "$(sil_dx12_norm_mask "cs,fs" stage)" = "104"
+  test "$(sil_dx12_norm_mask "0x0fe" stage3)" = "0fe"
+  test "$(sil_dx12_norm_mask "100" stage3)" = "064"
+  test "$(sil_dx12_norm_mask "0x100" stage3)" = "100"
+  test "$(sil_dx12_norm_mask "100" sbm)" = "64"
+  test "$(sil_dx12_norm_mask "0x100" sbm)" = "100"
+  test "$(sil_dx12_norm_mask "cs,fs" sbm)" = "cs_fs"
+  test "$(sil_dx12_norm_mask "0x200" compat)" = "200"
+  test "$(sil_dx12_norm_mask "512" compat)" = "200"
+  test "$(sil_dx12_norm_mask "200" compat)" = "80"
+  test "$(sil_dx12_norm_mask "0" compat)" = "0"
+  test "$(sil_dx12_norm_mask "bogus" compat)" = "0"
+) || fail "sil_dx12_norm_mask unit checks failed"
+
+m10_bin="$tmp/m10-bin"
+m10_kit="$tmp/m10-kit"
+mkdir -p "$m10_bin" "$m10_kit/payload/dx12" "$m10_kit/payload/mw4"
+ln -s "$kit/tools" "$m10_kit/tools"
+: > "$m10_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
+: > "$m10_kit/payload/mw4/libmw4-runtime-arm64.dylib"
+cat > "$m10_bin/sysctl" <<'EOF'
+#!/bin/bash
+case "${2:-}" in
+  machdep.cpu.brand_string) echo "Apple M1 Pro" ;;
+  hw.memsize) echo "17179869184" ;;
+  hw.perflevel0.physicalcpu) echo "8" ;;
+  kern.osversion) echo "26C62" ;;
+  *) echo "" ;;
+esac
+EOF
+cat > "$m10_bin/ioreg" <<'EOF'
+#!/bin/bash
+echo '    "gpu-core-count" = 16'
+EOF
+cat > "$m10_bin/sw_vers" <<'EOF'
+#!/bin/bash
+echo "27.3"
+EOF
+chmod +x "$m10_bin/sysctl" "$m10_bin/ioreg" "$m10_bin/sw_vers"
+
+# Extract BO7, MW4, MW19, IW8-Mod cache blocks and source BO6 & Cold War directly
+sed -n '/^  local nan_default="0"$/,/^  if \[ "\$fg_mode" != "0" \]/p' "$kit/bo7-kronos.sh" |
+  awk '/^  local nan_default="0"$/ { seen++ } seen == 2' | sed '$d' > "$tmp/m10-bo7.sh"
+sed -n '/^  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal$/,/^  export DIRHELPER_USER_DIR_SUFFIX=/p' "$kit/mw4.sh" > "$tmp/m10-mw4.sh"
+sed -n '/^mw19_crossarch_metal() {/,/^}/p' "$kit/mw19.sh" > "$tmp/m10-mw19.sh"
+sed -n '/^sil_iw8_os_build() {/,/^}/p; /^sil_iw8_crossarch_metal() {/,/^}/p' "$kit/tools/iw8mod.sh" > "$tmp/m10-iw8.sh"
+
+m10_bo7() {
+  env -i PATH="$m10_bin:/usr/bin:/bin" BO7_OS_BUILD=26C62 SIL_IR_COHERENT_MASK="$1" /bin/bash -eu -c '
+    chip_gen=1 mem_gb=16 gpu_tier=1 ca_mtl4=1 ca_mfx=1 ca_dlss_fg=auto
+    bo7_crossarch_engine=/tmp/eng win_cod25="Z:\\bo7" WINEDLLOVERRIDES="ci=n" gpctl=/nonexistent
+    kit="'"$m10_kit"'"
+    f() { . "'"$tmp/m10-bo7.sh"'"; printf "%s\n" "$DIRHELPER_USER_DIR_SUFFIX"; }
+    f
+  '
+}
+m10_mw4() {
+  env -i PATH="$m10_bin:/usr/bin:/bin" MW4_OS_BUILD=26C62 SIL_IR_COHERENT_MASK="$1" /bin/bash -eu -c '
+    . "'"$kit/tools/dx12-common.sh"'"
+    chip_gen=1 mem_gb=16 gpu_tier=1 ca_mtl4=1 ca_mfx=1 ca_dlss_fg=auto gptk4_ver=D3DMetal-4.0b4
+    mw4_ca_engine=/tmp/eng kit="'"$m10_kit"'"
+    f() { . "'"$tmp/m10-mw4.sh"'"; printf "%s\n" "$DIRHELPER_USER_DIR_SUFFIX"; }
+    f
+  '
+}
+m10_mw19() {
+  env -i PATH="$m10_bin:/usr/bin:/bin" MW19_OS_BUILD=26C62 SIL_IR_COHERENT_MASK="$1" /bin/bash -eu -c '
+    kit="'"$m10_kit"'" chip_gen=1 mem_gb=16 gpu_cores=16 pcores=8 flush_frag_nan=1
+    . "'"$kit/tools/dx12-common.sh"'"
+    . "'"$tmp/m10-mw19.sh"'"
+    mw19_crossarch_metal
+    printf "%s\n" "$DIRHELPER_USER_DIR_SUFFIX"
+  '
+}
+m10_bo6() {
+  env -i PATH="$m10_bin:/usr/bin:/bin" SIL_IR_COHERENT_MASK="$1" /bin/bash -eu -c '
+    kit="'"$m10_kit"'" home="'"$tmp"'" bo6_gptk4_dir="'"$tmp/no-gptk"'"
+    . "'"$kit/tools/bo6-crossarch.sh"'"
+    bo6_graphics
+    printf "%s\n" "$DIRHELPER_USER_DIR_SUFFIX"
+  '
+}
+m10_cw() {
+  env -i PATH="$m10_bin:/usr/bin:/bin" SIL_IR_COHERENT_MASK="$1" /bin/bash -eu -c '
+    kit="'"$m10_kit"'" home="'"$tmp"'" gptk="'"$tmp/no-gptk"'"
+    . "'"$kit/tools/coldwar-crossarch.sh"'"
+    coldwar_graphics
+    printf "%s\n" "$DIRHELPER_USER_DIR_SUFFIX"
+  '
+}
+m10_iw8() {
+  env -i PATH="$m10_bin:/usr/bin:/bin" IW8MOD_OS_BUILD=26C62 SIL_IR_COHERENT_MASK="$1" /bin/bash -eu -c '
+    kit="'"$m10_kit"'" chip_gen=1 iw8_cache_id=io.siliconium.iw8mod iw8_profile_version=1.64.0 iw8_drawables=3 flush_frag_nan=1
+    . "'"$kit/tools/dx12-common.sh"'"
+    . "'"$tmp/m10-iw8.sh"'"
+    sil_iw8_crossarch_metal
+    printf "%s\n" "$DIRHELPER_USER_DIR_SUFFIX"
+  '
+}
+
+for fn in m10_bo7 m10_mw4 m10_mw19 m10_bo6 m10_cw m10_iw8; do
+  s_dec=$("$fn" "100")
+  s_hex=$("$fn" "0x100")
+  s_oct=$("$fn" "0100")
+  printf '%s\n' "$s_dec" | grep -Fq '.coh64.' || fail "$fn(100) missing .coh64: $s_dec"
+  printf '%s\n' "$s_hex" | grep -Fq '.coh100.' || fail "$fn(0x100) missing .coh100: $s_hex"
+  printf '%s\n' "$s_oct" | grep -Fq '.coh40.' || fail "$fn(0100) missing .coh40: $s_oct"
+  [ "$s_dec" != "$s_hex" ] || fail "$fn collided for 100 vs 0x100: $s_dec"
+done
+pass "M10 collision-free stage-mask normalization verified across all 6 DX12 launchers (.coh64 vs .coh100 vs .coh40)"
+
 echo "ALL DX12 DIRECT SCANOUT TESTS PASSED"

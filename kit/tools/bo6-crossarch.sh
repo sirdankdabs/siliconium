@@ -279,6 +279,34 @@ bo6_sync_module() (   # <source> <destination>
 
 # Export D3DMetal 4 + MetalFX Temporal + chip-aware IR safety flags + isolated shader cache.
 # Safe to call standalone in unit tests (reads sysctl/sw_vers directly so mocks take effect).
+bo6_norm_mask() {   # <raw_val> [mode: stage|sbm|compat]
+  declare -F sil_dx12_norm_mask >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
+  if declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
+    sil_dx12_norm_mask "${1:-}" "${2:-stage}"
+    return 0
+  fi
+  local raw=${1:-} mode=${2:-stage} s="" bitmask=510 fmt='%x\n'
+  [ "$mode" = "compat" ] && bitmask=1920
+  [ "$mode" = "stage3" ] && fmt='%03x\n'
+  s=${raw#"${raw%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
+  [ -n "$s" ] || return 0
+  local re_hex='^0[xX]([0-9a-fA-F]+)$' re_oct='^0([0-7]+)$' re_dec='^([1-9][0-9]*)$'
+  if [[ "$s" =~ $re_hex ]]; then
+    printf "$fmt" "$(( 16#${BASH_REMATCH[1]} & bitmask ))"
+  elif [ "$s" = "0" ]; then
+    printf "$fmt" 0
+  elif [[ "$s" =~ $re_oct ]]; then
+    printf "$fmt" "$(( 8#${BASH_REMATCH[1]} & bitmask ))"
+  elif [[ "$s" =~ $re_dec ]]; then
+    printf "$fmt" "$(( 10#${BASH_REMATCH[1]} & bitmask ))"
+  elif [ "$mode" = "compat" ]; then
+    printf '0\n'
+  else
+    printf '%s\n' "$s" | LC_ALL=C /usr/bin/tr 'A-Z,+| ' 'a-z____' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9_' | /usr/bin/cut -c1-16
+  fi
+}
+
 bo6_graphics() {
   local os_major cpu_brand gen fast_ir=0 bc_def=1 nan_def=0 drawables=3 cache_tag os_build=""
   local rgb32="" m4_opt_dylib="" eff_stage_bc=0 eff_sbm_tag="" raw_rm=""
@@ -373,7 +401,7 @@ bo6_graphics() {
     if [ "$D3DM_BOUNDS_CHECK" = "1" ] && [ "${BO6_STAGE_BC:-${SIL_STAGE_BC:-1}}" != "0" ]; then
       eff_stage_bc=1
       export SIL_BC_STAGE_MASK="${BO6_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
-      eff_sbm_tag=$(printf '%s' "${SIL_BC_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z,+| ' 'a-z____' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9_' | /usr/bin/cut -c1-16)
+      eff_sbm_tag=$(bo6_norm_mask "$SIL_BC_STAGE_MASK" sbm)
       [ -n "$eff_sbm_tag" ] || eff_sbm_tag="100"
     else
       unset SIL_BC_STAGE_MASK
@@ -505,19 +533,19 @@ bo6_graphics() {
     case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) cache_tag="${cache_tag}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
     if [ -n "${SIL_IR_COHERENT_MASK:-}" ]; then
       local eff_coh_tag=""
-      eff_coh_tag=$(printf '%s' "${SIL_IR_COHERENT_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      eff_coh_tag=$(bo6_norm_mask "$SIL_IR_COHERENT_MASK" stage)
       [ -n "$eff_coh_tag" ] && cache_tag="${cache_tag}.coh${eff_coh_tag}"
     fi
     if [ -n "${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; then
       local eff_cm_tag=""
-      eff_cm_tag=$(printf '%s' "${SIL_IR_COMPAT_CLEAR_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      eff_cm_tag=$(bo6_norm_mask "$SIL_IR_COMPAT_CLEAR_MASK" compat)
       if [ -n "$eff_cm_tag" ] && [ "$eff_cm_tag" != "0" ]; then
         cache_tag="${cache_tag}.cm${eff_cm_tag}"
         if [ -n "${SIL_IR_COMPAT_STAGE_MASK:-}" ]; then
           local eff_cms_tag=""
-          eff_cms_tag=$(printf '%s' "${SIL_IR_COMPAT_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+          eff_cms_tag=$(bo6_norm_mask "$SIL_IR_COMPAT_STAGE_MASK" stage3)
           case "$eff_cms_tag" in
-            ""|all|1fe|1ff|01fe|01ff) ;;
+            ""|1fe) ;;
             *) cache_tag="${cache_tag}.cms${eff_cms_tag}" ;;
           esac
         fi

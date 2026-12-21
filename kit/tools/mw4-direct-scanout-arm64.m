@@ -1,5 +1,5 @@
 /*
- * mw4-direct-scanout-arm64.m — MW4 (sp26-cod.exe) Metal 4 Direct-to-Display scanout guard.
+ * mw4-direct-scanout-arm64.m - MW4 (sp26-cod.exe) Metal 4 Direct-to-Display scanout guard.
  *
  * Linked into libmw4-runtime-arm64.dylib and invoked via mw4_direct_scanout_install()
  * ONLY inside sp26-cod.exe when MW4_RUNTIME_GUARD != 0 and MW4_DIRECT_SCANOUT != 0.
@@ -25,8 +25,8 @@
  *      CrossArch winemac.so never sets NSApp.presentationOptions when
  *      capture_displays_for_fullscreen == 0. Applying HideDock | HideMenuBar |
  *      DisableCursorLocationAssistance only while the borderless fullscreen game
- *      window is active — and restoring NSApplicationPresentationDefault on
- *      resign-active, miniaturize, close, and terminate — unlocks WindowServer
+ *      window is active, and restoring NSApplicationPresentationDefault on
+ *      resign-active, miniaturize, close, and terminate, unlocks WindowServer
  *      Direct-to-Display while keeping Cmd+Tab and quit clean.
  *
  * Opt-outs:
@@ -40,6 +40,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 #import <objc/runtime.h>
+#import <os/lock.h>
 #import <stdatomic.h>
 #import <stdbool.h>
 #import <stdint.h>
@@ -57,10 +58,12 @@ static atomic_int g_ds_initial_scheduled = 0;
 static atomic_uint_least64_t g_ds_focus_retry_epoch = 0;
 static uint64_t g_ds_focus_retry_last_ns = 0;
 
+static os_unfair_lock g_ds_track_lock = OS_UNFAIR_LOCK_INIT;
 static __weak CAMetalLayer *g_ds_tracked_layer = nil;
 /* Store raw window identity keys (never __weak NSWindow * and never cast back
  * to NSWindow *) so closing/deallocating WineWindows can never trigger
  * libobjc's fatal "Cannot form weak reference to ... WineWindow" abort. */
+static uintptr_t g_ds_tracked_layer_window_ptr = 0;
 static uintptr_t g_ds_tracked_window_ptr = 0;
 static uintptr_t g_ds_closing_window_ptr = 0;
 
@@ -121,23 +124,6 @@ static BOOL is_borderless_fullscreen_window(NSWindow *win)
     return rect_covers_screen(wf, scr);
 }
 
-static BOOL metal_layer_covers_frame_view(CAMetalLayer *layer, NSView *frameView)
-{
-    if (!layer || !frameView) return NO;
-    NSRect frameRect = [frameView convertRect:frameView.bounds toView:nil];
-    if ([layer.delegate isKindOfClass:[NSView class]]) {
-        NSView *metalView = (NSView *)layer.delegate;
-        NSRect viewRect = [metalView convertRect:metalView.bounds toView:nil];
-        const CGFloat slack = 1.0 / 64.0;
-        return !(NSMinX(viewRect) > NSMinX(frameRect) + slack ||
-                 NSMinY(viewRect) > NSMinY(frameRect) + slack ||
-                 NSMaxX(viewRect) < NSMaxX(frameRect) - slack ||
-                 NSMaxY(viewRect) < NSMaxY(frameRect) - slack);
-    }
-    return (fabs(layer.bounds.size.width - frameRect.size.width) <= 2.0 &&
-            fabs(layer.bounds.size.height - frameRect.size.height) <= 2.0);
-}
-
 static BOOL view_belongs_to_window(NSView *view, NSWindow *win)
 {
     if (!view || !win) return NO;
@@ -146,9 +132,154 @@ static BOOL view_belongs_to_window(NSView *view, NSWindow *win)
     return (root && (view == root || [view isDescendantOf:root]));
 }
 
+/* Walk a CALayer chain up to the nearest owning NSView delegate (handles both
+ * direct view-backed CAMetalLayers and sublayers hosted under an ancestor
+ * NSView's layer). */
+static NSView *owning_view_for_metal_layer(CALayer *layer, CALayer **outOwnerLayer)
+{
+    CALayer *probe = layer;
+    for (int depth = 0; probe && depth < 8; depth++) {
+        id del = probe.delegate;
+        if ([del isKindOfClass:[NSView class]]) {
+            if (outOwnerLayer) *outOwnerLayer = probe;
+            return (NSView *)del;
+        }
+        probe = probe.superlayer;
+    }
+    if (outOwnerLayer) *outOwnerLayer = nil;
+    return nil;
+}
+
+static BOOL layer_belongs_to_window(CALayer *layer, NSWindow *win)
+{
+    if (!layer || !win) return NO;
+    NSView *ownerView = owning_view_for_metal_layer(layer, NULL);
+    if (ownerView) {
+        return view_belongs_to_window(ownerView, win);
+    }
+    NSView *cv = win.contentView;
+    NSView *root = cv.superview ?: cv;
+    CALayer *contentLayer = cv.layer;
+    CALayer *rootLayer = root.layer;
+    if (!contentLayer && !rootLayer) return NO;
+    CALayer *probe = layer;
+    for (int depth = 0; probe && depth < 8; depth++) {
+        if ((contentLayer && probe == contentLayer) ||
+            (rootLayer && probe == rootLayer)) {
+            return YES;
+        }
+        probe = probe.superlayer;
+    }
+    return NO;
+}
+
+static BOOL metal_layer_covers_window_frame(CAMetalLayer *layer, NSWindow *win, NSView *frameView)
+{
+    if (!layer || !win || !frameView) return NO;
+    if (!layer_belongs_to_window(layer, win)) return NO;
+
+    NSRect frameRect = [frameView convertRect:frameView.bounds toView:nil];
+    const CGFloat slack = 1.0 / 64.0;
+    CALayer *ownerLayer = nil;
+    NSView *ownerView = owning_view_for_metal_layer(layer, &ownerLayer);
+    if (ownerView) {
+        NSRect coverRect;
+        if (ownerLayer == layer) {
+            coverRect = [ownerView convertRect:ownerView.bounds toView:nil];
+        } else {
+            CGRect inOwner = [layer convertRect:layer.bounds toLayer:ownerLayer];
+            if (CGRectIsEmpty(inOwner)) return NO;
+            coverRect = [ownerView convertRect:NSRectFromCGRect(inOwner) toView:nil];
+        }
+        return !(NSMinX(coverRect) > NSMinX(frameRect) + slack ||
+                 NSMinY(coverRect) > NSMinY(frameRect) + slack ||
+                 NSMaxX(coverRect) < NSMaxX(frameRect) - slack ||
+                 NSMaxY(coverRect) < NSMaxY(frameRect) - slack);
+    }
+    CALayer *frameLayer = frameView.layer;
+    if (frameLayer) {
+        CGRect inFrame = [layer convertRect:layer.bounds toLayer:frameLayer];
+        if (CGRectIsEmpty(inFrame)) return NO;
+        CGRect fb = frameLayer.bounds;
+        return !(CGRectGetMinX(inFrame) > CGRectGetMinX(fb) + slack ||
+                 CGRectGetMinY(inFrame) > CGRectGetMinY(fb) + slack ||
+                 CGRectGetMaxX(inFrame) < CGRectGetMaxX(fb) - slack ||
+                 CGRectGetMaxY(inFrame) < CGRectGetMaxY(fb) - slack);
+    }
+    return NO;
+}
+
+static BOOL layer_is_large_size(CAMetalLayer *layer)
+{
+    if (!layer || ![layer isKindOfClass:[CAMetalLayer class]]) return NO;
+    CGFloat w = fmax(layer.drawableSize.width, layer.bounds.size.width);
+    CGFloat h = fmax(layer.drawableSize.height, layer.bounds.size.height);
+    return (w >= 640.0 && h >= 400.0);
+}
+
+static BOOL layer_is_nonzero_small(CAMetalLayer *layer)
+{
+    if (!layer || ![layer isKindOfClass:[CAMetalLayer class]]) return NO;
+    CGFloat w = fmax(layer.drawableSize.width, layer.bounds.size.width);
+    CGFloat h = fmax(layer.drawableSize.height, layer.bounds.size.height);
+    return ((w > 0.0 || h > 0.0) && (w < 640.0 || h < 400.0));
+}
+
+static CAMetalLayer *load_tracked_layer(void)
+{
+    os_unfair_lock_lock(&g_ds_track_lock);
+    CAMetalLayer *layer = g_ds_tracked_layer;
+    os_unfair_lock_unlock(&g_ds_track_lock);
+    return layer;
+}
+
+static void track_metal_layer(CAMetalLayer *layer, BOOL prefer_large_only)
+{
+    if (!layer || ![layer isKindOfClass:[CAMetalLayer class]]) return;
+    os_unfair_lock_lock(&g_ds_track_lock);
+    CAMetalLayer *cur = g_ds_tracked_layer;
+    if (cur != layer) {
+        BOOL cur_large = layer_is_large_size(cur);
+        BOOL new_large = layer_is_large_size(layer);
+        if (cur == nil) {
+            if (!prefer_large_only || new_large || !layer_is_nonzero_small(layer)) {
+                g_ds_tracked_layer = layer;
+                g_ds_tracked_layer_window_ptr = 0;
+            }
+        } else if (!cur_large) {
+            if (new_large || !layer_is_nonzero_small(layer)) {
+                g_ds_tracked_layer = layer;
+                g_ds_tracked_layer_window_ptr = 0;
+            }
+        } else {
+            if (new_large) {
+                g_ds_tracked_layer = layer;
+                g_ds_tracked_layer_window_ptr = 0;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_ds_track_lock);
+}
+
+static uintptr_t load_tracked_window_ptr(void)
+{
+    os_unfair_lock_lock(&g_ds_track_lock);
+    uintptr_t ptr = g_ds_tracked_window_ptr;
+    os_unfair_lock_unlock(&g_ds_track_lock);
+    return ptr;
+}
+
+static uintptr_t load_closing_window_ptr(void)
+{
+    os_unfair_lock_lock(&g_ds_track_lock);
+    uintptr_t ptr = g_ds_closing_window_ptr;
+    os_unfair_lock_unlock(&g_ds_track_lock);
+    return ptr;
+}
+
 static NSWindow *resolve_live_window_ptr(uintptr_t ptr)
 {
-    if (!ptr || !NSApp || ptr == g_ds_closing_window_ptr) return nil;
+    if (!ptr || !NSApp || ptr == load_closing_window_ptr()) return nil;
     for (NSWindow *w in [NSApp windows]) {
         if ((uintptr_t)(__bridge void *)w == ptr) {
             return w;
@@ -157,28 +288,82 @@ static NSWindow *resolve_live_window_ptr(uintptr_t ptr)
     return nil;
 }
 
-static NSWindow *window_for_metal_layer(CAMetalLayer *layer)
+static NSWindow *load_tracked_window(void)
 {
-    if (layer && NSApp) {
-        NSView *metalView = nil;
-        CALayer *probe = layer;
-        for (int depth = 0; probe && depth < 4; depth++) {
-            if ([probe.delegate isKindOfClass:[NSView class]]) {
-                metalView = (NSView *)probe.delegate;
-                break;
-            }
-            probe = probe.superlayer;
-        }
-        if (metalView) {
-            for (NSWindow *w in [NSApp windows]) {
-                if ((uintptr_t)(__bridge void *)w == g_ds_closing_window_ptr) continue;
-                if (view_belongs_to_window(metalView, w)) {
-                    return w;
-                }
-            }
+    return resolve_live_window_ptr(load_tracked_window_ptr());
+}
+
+static void store_tracked_window(NSWindow *win)
+{
+    uintptr_t ptr = win ? (uintptr_t)(__bridge void *)win : 0;
+    os_unfair_lock_lock(&g_ds_track_lock);
+    if (ptr && ptr == g_ds_closing_window_ptr) {
+        os_unfair_lock_unlock(&g_ds_track_lock);
+        return;
+    }
+    g_ds_tracked_window_ptr = ptr;
+    os_unfair_lock_unlock(&g_ds_track_lock);
+}
+
+static void store_tracked_layer_owner(CAMetalLayer *layer, NSWindow *win)
+{
+    if (!layer) return;
+    uintptr_t ptr = win ? (uintptr_t)(__bridge void *)win : 0;
+    os_unfair_lock_lock(&g_ds_track_lock);
+    if (g_ds_tracked_layer == layer && !(ptr && ptr == g_ds_closing_window_ptr)) {
+        g_ds_tracked_layer_window_ptr = ptr;
+    }
+    os_unfair_lock_unlock(&g_ds_track_lock);
+}
+
+static BOOL handle_window_will_close(NSWindow *closing)
+{
+    if (!closing) return NO;
+    uintptr_t ptr = (uintptr_t)(__bridge void *)closing;
+    CAMetalLayer *curLayer = load_tracked_layer();
+    BOOL layerBelongsToClosing = (curLayer && layer_belongs_to_window(curLayer, closing));
+    os_unfair_lock_lock(&g_ds_track_lock);
+    g_ds_closing_window_ptr = ptr;
+    BOOL matchedWindow = (g_ds_tracked_window_ptr == ptr);
+    if (matchedWindow) g_ds_tracked_window_ptr = 0;
+    BOOL matchedLayerOwner = (g_ds_tracked_layer_window_ptr == ptr);
+    if (matchedLayerOwner) g_ds_tracked_layer_window_ptr = 0;
+    BOOL clearLayer = (curLayer != nil && g_ds_tracked_layer == curLayer &&
+                       (layerBelongsToClosing || matchedLayerOwner));
+    if (clearLayer) {
+        g_ds_tracked_layer = nil;
+        g_ds_tracked_layer_window_ptr = 0;
+    }
+    os_unfair_lock_unlock(&g_ds_track_lock);
+    if (matchedWindow || clearLayer) {
+        atomic_store(&g_ds_initial_scheduled, 0);
+    }
+    /* Clear closing sentinel after current close/dealloc turn so heap address
+     * reuse by a future NSWindow is never suppressed. */
+    dispatch_async(dispatch_get_main_queue(), ^{
+        os_unfair_lock_lock(&g_ds_track_lock);
+        if (g_ds_closing_window_ptr == ptr) g_ds_closing_window_ptr = 0;
+        os_unfair_lock_unlock(&g_ds_track_lock);
+    });
+    return (matchedWindow || clearLayer);
+}
+
+/* Shared live-window ownership resolver for enforcement and cleanup.
+ * Resolves strictly through [NSApp windows] without calling -[NSView window],
+ * avoiding any touch/retain of a closing WineWindow. Returns nil when the
+ * layer has no confirmed live window association (never falls back to an
+ * unrelated tracked window). */
+static NSWindow *confirmed_window_for_metal_layer(CAMetalLayer *layer)
+{
+    if (!layer || !NSApp) return nil;
+    uintptr_t closing = load_closing_window_ptr();
+    for (NSWindow *w in [NSApp windows]) {
+        if ((uintptr_t)(__bridge void *)w == closing) continue;
+        if (layer_belongs_to_window(layer, w)) {
+            return w;
         }
     }
-    return resolve_live_window_ptr(g_ds_tracked_window_ptr);
+    return nil;
 }
 
 static void restore_presentation_on_main(const char *reason)
@@ -205,11 +390,12 @@ static void update_presentation_on_main(NSWindow *win)
         return;
     }
 
-    BOOL wantHide = (win && (uintptr_t)(__bridge void *)win != g_ds_closing_window_ptr &&
+    uintptr_t closing = load_closing_window_ptr();
+    BOOL wantHide = (win && (uintptr_t)(__bridge void *)win != closing &&
                      is_borderless_fullscreen_window(win));
     if (!wantHide) {
         for (NSWindow *candidate in [NSApp windows]) {
-            if ((uintptr_t)(__bridge void *)candidate == g_ds_closing_window_ptr) continue;
+            if ((uintptr_t)(__bridge void *)candidate == closing) continue;
             if (is_borderless_fullscreen_window(candidate)) {
                 wantHide = YES;
                 break;
@@ -264,10 +450,11 @@ static void snap_borderless_origin_if_needed(NSWindow *win)
 
 static void enforce_direct_scanout_on_main(CAMetalLayer *layer)
 {
-    if (!layer) layer = g_ds_tracked_layer;
-    NSWindow *win = window_for_metal_layer(layer);
-    if (win && (uintptr_t)(__bridge void *)win != g_ds_closing_window_ptr) {
-        g_ds_tracked_window_ptr = (uintptr_t)(__bridge void *)win;
+    if (!layer) layer = load_tracked_layer();
+    NSWindow *confirmedWin = confirmed_window_for_metal_layer(layer);
+    if (confirmedWin) {
+        store_tracked_window(confirmedWin);
+        store_tracked_layer_owner(layer, confirmedWin);
     }
 
     if (layer && g_ds_bgra8_enabled &&
@@ -281,16 +468,16 @@ static void enforce_direct_scanout_on_main(CAMetalLayer *layer)
             layer, @selector(setPixelFormat:), MTLPixelFormatBGRA8Unorm);
     }
 
-    if (win) {
-        snap_borderless_origin_if_needed(win);
-        if (is_borderless_fullscreen_window(win)) {
-            NSView *contentView = win.contentView;
+    if (confirmedWin) {
+        snap_borderless_origin_if_needed(confirmedWin);
+        if (is_borderless_fullscreen_window(confirmedWin)) {
+            NSView *contentView = confirmedWin.contentView;
             NSView *frameView = contentView.superview;
-            if (!win.isOpaque) [win setOpaque:YES];
-            if (win.hasShadow) [win setHasShadow:NO];
+            if (!confirmedWin.isOpaque) [confirmedWin setOpaque:YES];
+            if (confirmedWin.hasShadow) [confirmedWin setHasShadow:NO];
 
-            if (layer && frameView && metal_layer_covers_frame_view(layer, frameView)) {
-                [win setBackgroundColor:[NSColor clearColor]];
+            if (layer && frameView && metal_layer_covers_window_frame(layer, confirmedWin, frameView)) {
+                [confirmedWin setBackgroundColor:[NSColor clearColor]];
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
                 if (!layer.opaque) layer.opaque = YES;
@@ -300,7 +487,7 @@ static void enforce_direct_scanout_on_main(CAMetalLayer *layer)
                 CALayer *frameLayer = frameView.layer;
                 CALayer *contentLayer = contentView.layer;
                 CALayer *cur = layer.superlayer;
-                for (int depth = 0; cur && depth < 6; depth++) {
+                for (int depth = 0; cur && depth < 8; depth++) {
                     if (cur.contents != nil) cur.contents = nil;
                     if (cur.backgroundColor != NULL) cur.backgroundColor = NULL;
                     if (cur.masksToBounds) cur.masksToBounds = NO;
@@ -322,16 +509,16 @@ static void enforce_direct_scanout_on_main(CAMetalLayer *layer)
         }
     }
 
-    update_presentation_on_main(win);
+    update_presentation_on_main(confirmedWin ?: load_tracked_window());
 }
 
 static void schedule_enforce_on_main(CAMetalLayer *layer)
 {
-    if (layer) g_ds_tracked_layer = layer;
+    if (layer) track_metal_layer(layer, NO);
     if (atomic_exchange(&g_ds_enforce_queued, 1)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         atomic_store(&g_ds_enforce_queued, 0);
-        enforce_direct_scanout_on_main(g_ds_tracked_layer);
+        enforce_direct_scanout_on_main(load_tracked_layer());
     });
 }
 
@@ -372,7 +559,7 @@ static void schedule_focus_return_retries_on_main(const char *reason, BOOL force
                         (long long)delay_ms, reason);
                 fflush(stderr);
             }
-            enforce_direct_scanout_on_main(g_ds_tracked_layer);
+            enforce_direct_scanout_on_main(load_tracked_layer());
         });
     }
 }
@@ -383,20 +570,20 @@ static void handle_window_focus_notification_on_main(NSNotification *note, const
     NSWindow *w = [note.object isKindOfClass:[NSWindow class]] ? (NSWindow *)note.object : nil;
     if (!w) return;
     uintptr_t ptr = (uintptr_t)(__bridge void *)w;
-    if (ptr == g_ds_closing_window_ptr) return;
+    if (ptr == load_closing_window_ptr()) return;
 
-    uintptr_t tracked = g_ds_tracked_window_ptr;
+    uintptr_t tracked = load_tracked_window_ptr();
     if (tracked != 0 && ptr != tracked && !is_borderless_fullscreen_window(w)) {
         return;
     }
     if (tracked == 0 && is_borderless_fullscreen_window(w)) {
-        g_ds_tracked_window_ptr = ptr;
+        store_tracked_window(w);
     }
     if (g_ds_log_enabled) {
         fprintf(stderr, "[mw4-rt][ds] %s\n", reason);
         fflush(stderr);
     }
-    schedule_enforce_on_main(g_ds_tracked_layer);
+    schedule_enforce_on_main(nil);
     schedule_focus_return_retries_on_main(reason, NO);
 }
 
@@ -407,7 +594,7 @@ static void mw4_ds_setPixelFormat(id self, SEL _cmd, MTLPixelFormat pf)
         return;
     }
     CAMetalLayer *layer = (CAMetalLayer *)self;
-    g_ds_tracked_layer = layer;
+    track_metal_layer(layer, NO);
     objc_setAssociatedObject(layer, kMW4RequestedPixelFormatKey, @(pf),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
@@ -432,7 +619,7 @@ static void mw4_ds_setWantsEDR(id self, SEL _cmd, BOOL edr)
         return;
     }
     CAMetalLayer *layer = (CAMetalLayer *)self;
-    g_ds_tracked_layer = layer;
+    track_metal_layer(layer, NO);
     ((void (*)(id, SEL, BOOL))g_ds_orig_setWantsEDR)(self, _cmd, edr);
 
     if (!g_ds_bgra8_enabled) return;
@@ -465,7 +652,8 @@ static void mw4_ds_setDrawableSize(id self, SEL _cmd, CGSize size)
     ((void (*)(id, SEL, CGSize))g_ds_orig_setDrawableSize)(self, _cmd, size);
     if (![self isKindOfClass:[CAMetalLayer class]]) return;
     if (size.width <= 0.0 || size.height <= 0.0) return;
-    schedule_enforce_on_main((CAMetalLayer *)self);
+    track_metal_layer((CAMetalLayer *)self, YES);
+    schedule_enforce_on_main(nil);
 }
 
 static id mw4_ds_nextDrawable(id self, SEL _cmd)
@@ -475,12 +663,12 @@ static id mw4_ds_nextDrawable(id self, SEL _cmd)
     }
     if (!atomic_exchange(&g_ds_initial_scheduled, 1)) {
         CAMetalLayer *layer = (CAMetalLayer *)self;
-        g_ds_tracked_layer = layer;
+        track_metal_layer(layer, YES);
         const int64_t delays_ms[3] = { 250, 1500, 5000 };
         for (int i = 0; i < 3; i++) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delays_ms[i] * NSEC_PER_MSEC),
                            dispatch_get_main_queue(), ^{
-                enforce_direct_scanout_on_main(g_ds_tracked_layer);
+                enforce_direct_scanout_on_main(load_tracked_layer());
             });
         }
     }
@@ -597,7 +785,7 @@ void mw4_direct_scanout_install(void)
                         object:nil queue:mainQ
                     usingBlock:^(__unused NSNotification *note) {
             if (NSApp && [NSApp isActive]) {
-                enforce_direct_scanout_on_main(g_ds_tracked_layer);
+                enforce_direct_scanout_on_main(load_tracked_layer());
                 schedule_focus_return_retries_on_main("did-become-active", YES);
             }
         }];
@@ -624,34 +812,18 @@ void mw4_direct_scanout_install(void)
                     usingBlock:^(NSNotification *note) {
             if (![NSThread isMainThread]) return;
             NSWindow *closing = [note.object isKindOfClass:[NSWindow class]] ? (NSWindow *)note.object : nil;
-            if (closing) {
-                uintptr_t ptr = (uintptr_t)(__bridge void *)closing;
-                g_ds_closing_window_ptr = ptr;
-                CAMetalLayer *curLayer = g_ds_tracked_layer;
-                BOOL clearLayer = (curLayer && [curLayer.delegate isKindOfClass:[NSView class]] &&
-                                   view_belongs_to_window((NSView *)curLayer.delegate, closing));
-                if (clearLayer) g_ds_tracked_layer = nil;
-                BOOL matched = (g_ds_tracked_window_ptr == ptr);
-                if (matched) g_ds_tracked_window_ptr = 0;
-                if (matched || clearLayer) atomic_store(&g_ds_initial_scheduled, 0);
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (g_ds_closing_window_ptr == ptr) g_ds_closing_window_ptr = 0;
-                });
-                if (matched) {
-                    cancel_focus_return_retries_on_main();
-                    restore_presentation_on_main("window-will-close");
-                } else {
-                    update_presentation_on_main(resolve_live_window_ptr(g_ds_tracked_window_ptr));
-                }
+            if (closing && handle_window_will_close(closing)) {
+                cancel_focus_return_retries_on_main();
+                restore_presentation_on_main("window-will-close");
             } else {
-                update_presentation_on_main(resolve_live_window_ptr(g_ds_tracked_window_ptr));
+                update_presentation_on_main(load_tracked_window());
             }
         }];
         [nc addObserverForName:NSWindowWillMiniaturizeNotification
                         object:nil queue:mainQ
                     usingBlock:^(NSNotification *note) {
             NSWindow *mini = [note.object isKindOfClass:[NSWindow class]] ? (NSWindow *)note.object : nil;
-            if (mini && (uintptr_t)(__bridge void *)mini == g_ds_tracked_window_ptr) {
+            if (mini && (uintptr_t)(__bridge void *)mini == load_tracked_window_ptr()) {
                 cancel_focus_return_retries_on_main();
                 restore_presentation_on_main("window-will-miniaturize");
             }
@@ -660,7 +832,7 @@ void mw4_direct_scanout_install(void)
                         object:nil queue:mainQ
                     usingBlock:^(__unused NSNotification *note) {
             if (NSApp && [NSApp isActive]) {
-                enforce_direct_scanout_on_main(g_ds_tracked_layer);
+                enforce_direct_scanout_on_main(load_tracked_layer());
                 schedule_focus_return_retries_on_main("window-did-deminiaturize", YES);
             }
         }];
@@ -677,21 +849,21 @@ void mw4_direct_scanout_install(void)
         [nc addObserverForName:NSWindowDidResizeNotification
                         object:nil queue:mainQ
                     usingBlock:^(NSNotification *note) {
-            if (note.object && (uintptr_t)(__bridge void *)note.object == g_ds_tracked_window_ptr) {
-                schedule_enforce_on_main(g_ds_tracked_layer);
+            if (note.object && (uintptr_t)(__bridge void *)note.object == load_tracked_window_ptr()) {
+                schedule_enforce_on_main(nil);
             }
         }];
         [nc addObserverForName:NSWindowDidChangeScreenNotification
                         object:nil queue:mainQ
                     usingBlock:^(NSNotification *note) {
-            if (note.object && (uintptr_t)(__bridge void *)note.object == g_ds_tracked_window_ptr) {
-                schedule_enforce_on_main(g_ds_tracked_layer);
+            if (note.object && (uintptr_t)(__bridge void *)note.object == load_tracked_window_ptr()) {
+                schedule_enforce_on_main(nil);
             }
         }];
         [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification
                         object:nil queue:mainQ
                     usingBlock:^(__unused NSNotification *note) {
-            schedule_enforce_on_main(g_ds_tracked_layer);
+            schedule_enforce_on_main(nil);
         }];
 
         fprintf(stderr, "[mw4-rt] armed Direct Scanout guard (SDR 10bit->BGRA8=%d, backing clear, HideDock|HideMenuBar)\n",

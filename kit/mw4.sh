@@ -1940,10 +1940,6 @@ mw4_tune_profiles() {
     } else {
       %direct_audio = %profile_preset_kv;
     }
-    if ($aim_input eq 'auto' && $ctrl_connected) {
-      $old_audio{'EnableGamepad@0'} = 'false';
-      $new_audio{'EnableGamepad@0'} = 'true';
-    }
     my %audio_vals = (%direct_audio, %g_always);
     my $audio_updated = update_files(\@existing_audio, \%audio_vals, 1, \%old_audio, \%new_audio, undef);
     if ($audio_updated) {
@@ -1959,6 +1955,19 @@ mw4_tune_profiles() {
       }
     } else {
       update_files(\@existing_audio, \%g_always, 0, {}, {}, undef);
+    }
+  }
+
+  # Decouple MW4_AIM_INPUT=auto from the one-shot preset/profile stamps and
+  # MW4_PERF_TUNE so existing prefixes, upgraders, and post-first-run profiles
+  # enable controller aiming once when a controller is connected without ever
+  # clobbering a later manual switch back to Mouse.
+  my $aim_auto_stamp = "$prefix/.sil-mw4-aim-auto-v1";
+  if ($aim_input eq 'auto' && $ctrl_connected && @existing_audio && !-e $aim_auto_stamp && !-l $aim_auto_stamp) {
+    my %aim_old = ('EnableGamepad@0' => 'false');
+    my %aim_new = ('EnableGamepad@0' => 'true');
+    if (update_files(\@existing_audio, {}, 1, \%aim_old, \%aim_new, undef)) {
+      atomic_write($aim_auto_stamp, "1\n");
     }
   }
 
@@ -2358,9 +2367,17 @@ mw4_launch() {
 
   # Keep game-dir x86_64 CRT/crack overrides off during wineboot, regedit, and sc
   # (appended immediately before game launch).
-  local crt_prefix="C:\\mw4"
+  # Disable Microsoft GameInputRedist.dll / gameinput.dll by default (opt-out
+  # MW4_DISABLE_GAMEINPUT=0) so MW4 falls back cleanly to Direct XInput
+  # (XINPUT9_1_0.dll) identical to BO6/BO7, unblocking PlayStation controllers
+  # (VID 0x054C rejected by sp26-cod.exe's GameInput callback) and avoiding
+  # GameInputRedist's Wine zero-containerId and polling-thread-exit bugs.
+  local crt_prefix="C:\\mw4" mw4_gameinput_ov=""
   [ -n "$sp26_sub" ] && crt_prefix="C:\\mw4\\${sp26_sub}"
-  export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
+  if [ "${MW4_DISABLE_GAMEINPUT:-1}" != 0 ]; then
+    mw4_gameinput_ov="*gameinputredist=d;gameinputredist=d;gameinput=d;"
+  fi
+  export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;${mw4_gameinput_ov}nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
 
   # 1. Initialize isolated Native ARM64 CrossArchitecture prefix (one-time).
   #    Never pre-start wineserver -p* ahead of wineboot --init on an empty prefix:
@@ -2503,6 +2520,19 @@ Windows Registry Editor Version 5.00
 [HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/200e]
 "Hidraw"=dword:00000000
 REG
+  if [ "${MW4_DISABLE_GAMEINPUT:-1}" != 0 ]; then
+    cat >> "$reg_file" <<'REG'
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\GameInputRedist\Exe\sp26-cod.exe]
+"DisableGameInput"=dword:00000001
+REG
+  else
+    cat >> "$reg_file" <<'REG'
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\GameInputRedist\Exe\sp26-cod.exe]
+"DisableGameInput"=dword:00000000
+REG
+  fi
   local ca_reg_sig ca_reg_stamp="$mw4_ca_prefix/.sil-mw4-ca-reg-sig" ca_reg_rc=1 ca_reg_try
   if [ "$prefix_fresh" = 0 ] && declare -F sil_ca_prefix_needs_service_repair >/dev/null 2>&1 &&
      sil_ca_prefix_needs_service_repair "$mw4_ca_prefix"; then
@@ -2796,10 +2826,11 @@ REG
     else
       unset SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS
     fi
+    declare -F sil_dx12_norm_mask >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
     if [ "$D3DM_BOUNDS_CHECK" = 1 ] && [ "${MW4_STAGE_BC:-1}" != 0 ]; then
       eff_stage_bc=1
       export SIL_BC_STAGE_MASK="${MW4_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
-      eff_sbm_tag=$(printf '%s' "${SIL_BC_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      eff_sbm_tag=$(sil_dx12_norm_mask "$SIL_BC_STAGE_MASK" sbm)
       [ -n "$eff_sbm_tag" ] || eff_sbm_tag="100"
     else
       unset SIL_BC_STAGE_MASK
@@ -2852,19 +2883,19 @@ REG
     case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
     if [ -n "${SIL_IR_COHERENT_MASK:-}" ]; then
       local eff_coh_tag=""
-      eff_coh_tag=$(printf '%s' "${SIL_IR_COHERENT_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      eff_coh_tag=$(sil_dx12_norm_mask "$SIL_IR_COHERENT_MASK" stage)
       [ -n "$eff_coh_tag" ] && ca_cache_tag="${ca_cache_tag}.coh${eff_coh_tag}"
     fi
     if [ -n "${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; then
       local eff_cm_tag=""
-      eff_cm_tag=$(printf '%s' "${SIL_IR_COMPAT_CLEAR_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      eff_cm_tag=$(sil_dx12_norm_mask "$SIL_IR_COMPAT_CLEAR_MASK" compat)
       if [ -n "$eff_cm_tag" ] && [ "$eff_cm_tag" != "0" ]; then
         ca_cache_tag="${ca_cache_tag}.cm${eff_cm_tag}"
         if [ -n "${SIL_IR_COMPAT_STAGE_MASK:-}" ]; then
           local eff_cms_tag=""
-          eff_cms_tag=$(printf '%s' "${SIL_IR_COMPAT_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+          eff_cms_tag=$(sil_dx12_norm_mask "$SIL_IR_COMPAT_STAGE_MASK" stage3)
           case "$eff_cms_tag" in
-            ""|all|1fe|1ff|01fe|01ff) ;;
+            ""|1fe) ;;
             *) ca_cache_tag="${ca_cache_tag}.cms${eff_cms_tag}" ;;
           esac
         fi

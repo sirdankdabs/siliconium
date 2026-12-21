@@ -256,3 +256,142 @@ sil_dx12_pre_metal_ca_abort() {   # <log_file> [start_line]
     END { exit !(ca_abort && !metal) }
   ' "$logf" 2>/dev/null
 }
+
+# Normalize a DX12 Metal 4 stage mask or compat-clear mask for shader cache
+# isolation using exact base-zero semantics matching dx12-metal4-opt-arm64.c's
+# strtoul(..., 0) and named stage tokens, emitting canonical lowercase hex
+# without 0x so distinct masks never collide (e.g. 100 -> 64, 0x100 -> 100).
+# Modes ($2, default "stage"):
+#   stage  : base-zero integer (& 0x1fe) or named tokens (all/none/graphics/vs/fs/ps/hs/ds/ms/as/gs/cs) -> lowercase hex
+#   stage3 : same as stage, formatted as 3-digit lowercase hex (e.g. 0x0fe -> 0fe, 100 -> 064, 0x100 -> 100)
+#   sbm    : base-zero integer (& 0x1fe) -> hex; symbolic token lists preserved sanitized (e.g. cs,fs -> cs_fs)
+#   compat : unsigned base-zero integer (& 0x780, rejecting +/-) -> hex (invalid -> 0)
+sil_dx12_norm_mask() {   # <raw_val> [mode: stage|stage3|sbm|compat]
+  local raw=${1:-} mode=${2:-stage} s="" num_s="" neg=0 val=0 mask=0 fmt='%x\n'
+  local hex="" oct="" dec="" lower="" tok="" lines=""
+  local re_hex='^0[xX]([0-9a-fA-F]+)$'
+  local re_oct='^0([0-7]+)$'
+  local re_dec='^([1-9][0-9]*)$'
+
+  [ "$mode" = "stage3" ] && fmt='%03x\n'
+
+  s=${raw#"${raw%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
+  [ -n "$s" ] || return 0
+
+  if [ "$mode" = "compat" ]; then
+    case "$s" in
+      -*|+*) printf '0\n'; return 0 ;;
+    esac
+    if [[ "$s" =~ $re_hex ]]; then
+      hex=${BASH_REMATCH[1]}
+      while [ "${#hex}" -gt 1 ] && [ "${hex#0}" != "$hex" ]; do hex=${hex#0}; done
+      if [ "${#hex}" -gt 16 ]; then
+        printf '780\n'
+        return 0
+      fi
+      if [ "${#hex}" -gt 4 ]; then hex=${hex:$(( ${#hex} - 4 ))}; fi
+      val=$(( 16#$hex ))
+      printf '%x\n' "$(( val & 0x780 ))"
+      return 0
+    elif [ "$s" = "0" ]; then
+      printf '0\n'
+      return 0
+    elif [[ "$s" =~ $re_oct ]]; then
+      oct=${BASH_REMATCH[1]}
+      while [ "${#oct}" -gt 1 ] && [ "${oct#0}" != "$oct" ]; do oct=${oct#0}; done
+      if [ "${#oct}" -gt 22 ]; then
+        printf '780\n'
+        return 0
+      fi
+      if [ "${#oct}" -gt 6 ]; then oct=${oct:$(( ${#oct} - 6 ))}; fi
+      val=$(( 8#$oct ))
+      printf '%x\n' "$(( val & 0x780 ))"
+      return 0
+    elif [[ "$s" =~ $re_dec ]]; then
+      dec=${BASH_REMATCH[1]}
+      if [ "${#dec}" -gt 18 ]; then
+        printf '780\n'
+        return 0
+      fi
+      val=$(( 10#$dec ))
+      printf '%x\n' "$(( val & 0x780 ))"
+      return 0
+    fi
+    printf '0\n'
+    return 0
+  fi
+
+  num_s="$s"
+  case "$num_s" in
+    +*) num_s=${num_s#+} ;;
+    -*) neg=1; num_s=${num_s#-} ;;
+  esac
+  if [[ "$num_s" =~ $re_hex ]]; then
+    hex=${BASH_REMATCH[1]}
+    while [ "${#hex}" -gt 1 ] && [ "${hex#0}" != "$hex" ]; do hex=${hex#0}; done
+    if [ "${#hex}" -gt 16 ]; then
+      printf "$fmt" "$(( 0x1fe ))"
+      return 0
+    fi
+    if [ "${#hex}" -gt 4 ]; then hex=${hex:$(( ${#hex} - 4 ))}; fi
+    val=$(( 16#$hex ))
+    [ "$neg" = 1 ] && val=$(( -val ))
+    printf "$fmt" "$(( val & 0x1fe ))"
+    return 0
+  elif [ "$num_s" = "0" ]; then
+    printf "$fmt" 0
+    return 0
+  elif [[ "$num_s" =~ $re_oct ]]; then
+    oct=${BASH_REMATCH[1]}
+    while [ "${#oct}" -gt 1 ] && [ "${oct#0}" != "$oct" ]; do oct=${oct#0}; done
+    if [ "${#oct}" -gt 22 ]; then
+      printf "$fmt" "$(( 0x1fe ))"
+      return 0
+    fi
+    if [ "${#oct}" -gt 6 ]; then oct=${oct:$(( ${#oct} - 6 ))}; fi
+    val=$(( 8#$oct ))
+    [ "$neg" = 1 ] && val=$(( -val ))
+    printf "$fmt" "$(( val & 0x1fe ))"
+    return 0
+  elif [[ "$num_s" =~ $re_dec ]]; then
+    dec=${BASH_REMATCH[1]}
+    if [ "${#dec}" -gt 18 ]; then
+      printf "$fmt" "$(( 0x1fe ))"
+      return 0
+    fi
+    val=$(( 10#$dec ))
+    [ "$neg" = 1 ] && val=$(( -val ))
+    printf "$fmt" "$(( val & 0x1fe ))"
+    return 0
+  fi
+
+  if [ "$mode" = "sbm" ]; then
+    printf '%s\n' "$s" | LC_ALL=C /usr/bin/tr 'A-Z,+| ' 'a-z____' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9_' | /usr/bin/cut -c1-16
+    return 0
+  fi
+
+  lower=$(printf '%s' "$s" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z')
+  case "$lower" in
+    all)      printf "$fmt" "$(( 0x1fe ))"; return 0 ;;
+    none)     printf "$fmt" 0; return 0 ;;
+    graphics) printf "$fmt" "$(( 0x0fe ))"; return 0 ;;
+  esac
+  lines=$(printf '%s\n' "$lower" | LC_ALL=C /usr/bin/tr ',|+	 ' '\n\n\n\n\n')
+  while IFS= read -r tok; do
+    [ -n "$tok" ] || continue
+    case "$tok" in
+      vs|vertex)            mask=$(( mask | 0x002 )) ;;
+      fs|ps|fragment|pixel) mask=$(( mask | 0x004 )) ;;
+      hs|hull)              mask=$(( mask | 0x008 )) ;;
+      ds|domain)            mask=$(( mask | 0x010 )) ;;
+      ms|mesh)              mask=$(( mask | 0x020 )) ;;
+      as|amplification)     mask=$(( mask | 0x040 )) ;;
+      gs|geometry)          mask=$(( mask | 0x080 )) ;;
+      cs|compute)           mask=$(( mask | 0x100 )) ;;
+      graphics)             mask=$(( mask | 0x0fe )) ;;
+      *)                    printf "$fmt" "$(( 0x1fe ))"; return 0 ;;
+    esac
+  done <<< "$lines"
+  printf "$fmt" "$(( mask & 0x1fe ))"
+}

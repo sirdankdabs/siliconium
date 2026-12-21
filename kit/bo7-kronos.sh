@@ -2188,10 +2188,15 @@ REG
       off|OFF|default|DEFAULT) unset SIL_IR_REDUCE_SINCOS ;;
       *)   export SIL_IR_REDUCE_SINCOS="0" ;;
     esac
+    declare -F sil_dx12_norm_mask >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
     if [ "$D3DM_BOUNDS_CHECK" = "1" ] && [ "${BO7_STAGE_BC:-${SIL_STAGE_BC:-1}}" != "0" ]; then
       eff_stage_bc=1
       export SIL_BC_STAGE_MASK="${BO7_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
-      eff_sbm_tag=$(printf '%s' "${SIL_BC_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z,+| ' 'a-z____' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9_' | /usr/bin/cut -c1-16)
+      if declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
+        eff_sbm_tag=$(sil_dx12_norm_mask "$SIL_BC_STAGE_MASK" sbm)
+      else
+        eff_sbm_tag=$(printf '%s' "${SIL_BC_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z,+| ' 'a-z____' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9_' | /usr/bin/cut -c1-16)
+      fi
       [ -n "$eff_sbm_tag" ] || eff_sbm_tag="100"
     else
       unset SIL_BC_STAGE_MASK
@@ -2269,17 +2274,29 @@ REG
     case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
     if [ -n "${SIL_IR_COHERENT_MASK:-}" ]; then
       local eff_coh_tag=""
-      eff_coh_tag=$(printf '%s' "${SIL_IR_COHERENT_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      if declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
+        eff_coh_tag=$(sil_dx12_norm_mask "$SIL_IR_COHERENT_MASK" stage)
+      else
+        eff_coh_tag=$(printf '%s' "${SIL_IR_COHERENT_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      fi
       [ -n "$eff_coh_tag" ] && ca_cache_tag="${ca_cache_tag}.coh${eff_coh_tag}"
     fi
     if [ -n "${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; then
       local eff_cm_tag=""
-      eff_cm_tag=$(printf '%s' "${SIL_IR_COMPAT_CLEAR_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      if declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
+        eff_cm_tag=$(sil_dx12_norm_mask "$SIL_IR_COMPAT_CLEAR_MASK" compat)
+      else
+        eff_cm_tag=$(printf '%s' "${SIL_IR_COMPAT_CLEAR_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      fi
       if [ -n "$eff_cm_tag" ] && [ "$eff_cm_tag" != "0" ]; then
         ca_cache_tag="${ca_cache_tag}.cm${eff_cm_tag}"
         if [ -n "${SIL_IR_COMPAT_STAGE_MASK:-}" ]; then
           local eff_cms_tag=""
-          eff_cms_tag=$(printf '%s' "${SIL_IR_COMPAT_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+          if declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
+            eff_cms_tag=$(sil_dx12_norm_mask "$SIL_IR_COMPAT_STAGE_MASK" stage3)
+          else
+            eff_cms_tag=$(printf '%s' "${SIL_IR_COMPAT_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+          fi
           case "$eff_cms_tag" in
             ""|all|1fe|1ff|01fe|01ff) ;;
             *) ca_cache_tag="${ca_cache_tag}.cms${eff_cms_tag}" ;;
