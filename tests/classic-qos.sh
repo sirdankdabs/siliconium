@@ -69,7 +69,7 @@ check_binary_gates() {
     fail "$bin x86_64 must not import mmap/mprotect/objc_msgSend"
   fi
   # arm64 slice must be a pure 0-constructor, 0-interposer no-op
-  if otool -arch arm64 -l "$bin" | grep -qE '__mod_init_func|__interpose'; then
+  if otool -arch arm64 -l "$bin" | grep -qE '__mod_init_func|__init_offsets|__interpose'; then
     fail "$bin arm64 slice must have zero constructors and zero interposers"
   fi
 }
