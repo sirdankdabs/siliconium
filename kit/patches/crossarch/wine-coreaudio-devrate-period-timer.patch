@@ -5,7 +5,8 @@
 #   (SIL_COREAUDIO_DEV_PERIOD=0 kill-switch).
 # - Keep BO7/IW8-Mod MP capture ring safe at device-scaled minimum frames.
 # - Guard AUDCLNT_STREAMFLAGS_EVENTCALLBACK timer thread lifecycle with
-#   atomic state, strict negative relative delay, and lock-protected start.
+#   atomic state, strict negative relative delay, lock-protected start/release,
+#   and full state rollback + HRESULT error propagation if timer creation fails.
 #
 --- a/dlls/winecoreaudio.drv/coreaudio.c
 +++ b/dlls/winecoreaudio.drv/coreaudio.c
@@ -14,14 +15,16 @@
      HANDLE timer_thread;
  
 -    BOOL playing, please_quit;
-+    BOOL playing, please_quit, timer_started;
++    BOOL playing, please_quit, timer_started, timer_starting;
      REFERENCE_TIME period;
      UINT32 period_frames;
      UINT32 bufsize_frames, resamp_bufsize_frames;
-@@ -1239,10 +1239,21 @@
-     return S_OK;
- }
+@@ -1237,12 +1237,23 @@
  
+     *n_samples_per_sec = rate;
+     return S_OK;
++}
++
 +static BOOL sil_coreaudio_dev_period_enabled(void)
 +{
 +    static int enabled = -1;
@@ -31,8 +34,8 @@
 +        enabled = !env || strcmp(env, "0") != 0;
 +    }
 +    return enabled != 0;
-+}
-+
+ }
+ 
  static NTSTATUS unix_create_stream(void *args)
  {
      struct create_stream_params *params = args;
@@ -107,16 +110,32 @@
          stream->cap_buffer = malloc(stream->cap_bufsize_frames * stream->fmt->nBlockAlign);
      }
      params->result = S_OK;
-@@ -1366,7 +1418,7 @@
+@@ -1363,12 +1415,20 @@
+ {
+     struct release_stream_params *params = args;
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
++    HANDLE timer_thread;
      SIZE_T size;
  
-     if(stream->timer_thread){
+-    if(stream->timer_thread){
 -        stream->please_quit = TRUE;
-+        __atomic_store_n(&stream->please_quit, TRUE, __ATOMIC_RELEASE);
-         NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
-         NtClose(stream->timer_thread);
+-        NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
+-        NtClose(stream->timer_thread);
++    os_unfair_lock_lock(&stream->lock);
++    __atomic_store_n(&stream->please_quit, TRUE, __ATOMIC_RELEASE);
++    __atomic_store_n(&stream->playing, FALSE, __ATOMIC_RELEASE);
++    timer_thread = stream->timer_thread;
++    stream->timer_thread = NULL;
++    stream->timer_started = FALSE;
++    os_unfair_lock_unlock(&stream->lock);
++
++    if(timer_thread){
++        NtWaitForSingleObject(timer_thread, FALSE, NULL);
++        NtClose(timer_thread);
      }
-@@ -1703,11 +1755,14 @@
+ 
+     if(stream->unit){
+@@ -1703,11 +1763,14 @@
      int adjust;
  
      delay.QuadPart = -stream->period;
@@ -133,7 +152,7 @@
          NtDelayExecution(FALSE, &delay);
          NtQueryPerformanceCounter(&last, NULL);
  
-@@ -1718,6 +1773,8 @@
+@@ -1718,6 +1781,8 @@
              adjust = -stream->period / 2;
  
          delay.QuadPart = -(stream->period + adjust);
@@ -142,35 +161,77 @@
          next.QuadPart += stream->period;
      }
  }
-@@ -1727,6 +1784,7 @@
+@@ -1727,20 +1792,65 @@
      struct start_params *params = args;
      struct coreaudio_stream *stream = handle_get_stream(params->stream);
      static const WCHAR name[] = {'a','u','d','i','o','_','c','l','i','e','n','t','_','t','i','m','e','r',0};
++    HANDLE timer_thread = NULL;
 +    BOOL spawn_timer = FALSE;
  
      os_unfair_lock_lock(&stream->lock);
  
-@@ -1735,12 +1793,17 @@
-     else if(stream->playing)
+     if((stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) && !stream->event)
+         params->result = AUDCLNT_E_EVENTHANDLE_NOT_SET;
+-    else if(stream->playing)
++    else if(stream->playing || stream->timer_starting)
          params->result = AUDCLNT_E_NOT_STOPPED;
++    else if(__atomic_load_n(&stream->please_quit, __ATOMIC_ACQUIRE))
++        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
      else{
 -        stream->playing = TRUE;
+-        params->result = S_OK;
 +        __atomic_store_n(&stream->playing, TRUE, __ATOMIC_RELEASE);
 +        if ((stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) && stream->event && !stream->timer_started)
 +        {
-+            stream->timer_started = TRUE;
++            stream->timer_starting = TRUE;
 +            spawn_timer = TRUE;
 +        }
-         params->result = S_OK;
++        else
++        {
++            params->result = S_OK;
++        }
      }
  
      os_unfair_lock_unlock(&stream->lock);
 -    if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
-+    if (spawn_timer) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
++
++    if (spawn_timer)
++    {
++        NTSTATUS status = create_unix_thread( &timer_thread, name, unix_timer_loop, stream );
++
++        os_unfair_lock_lock(&stream->lock);
++        stream->timer_starting = FALSE;
++        if (status)
++        {
++            __atomic_store_n(&stream->playing, FALSE, __ATOMIC_RELEASE);
++            stream->timer_started = FALSE;
++            if (status == STATUS_NO_MEMORY)
++                params->result = E_OUTOFMEMORY;
++            else
++            {
++                HRESULT hr = HRESULT_FROM_NT(status);
++                params->result = FAILED(hr) ? hr : E_FAIL;
++            }
++            os_unfair_lock_unlock(&stream->lock);
++            return STATUS_SUCCESS;
++        }
++        if (__atomic_load_n(&stream->please_quit, __ATOMIC_ACQUIRE))
++        {
++            os_unfair_lock_unlock(&stream->lock);
++            NtWaitForSingleObject(timer_thread, FALSE, NULL);
++            NtClose(timer_thread);
++            params->result = AUDCLNT_E_DEVICE_INVALIDATED;
++            return STATUS_SUCCESS;
++        }
++        stream->timer_thread = timer_thread;
++        stream->timer_started = TRUE;
++        params->result = S_OK;
++        os_unfair_lock_unlock(&stream->lock);
++    }
  
      return STATUS_SUCCESS;
  }
-@@ -1755,7 +1818,7 @@
+@@ -1755,7 +1865,7 @@
      if(!stream->playing)
          params->result = S_FALSE;
      else{
@@ -179,3 +240,12 @@
          params->result = S_OK;
      }
  
+@@ -1771,7 +1881,7 @@
+ 
+     os_unfair_lock_lock(&stream->lock);
+ 
+-    if(stream->playing)
++    if(stream->playing || stream->timer_starting)
+         params->result = AUDCLNT_E_NOT_STOPPED;
+     else if(stream->getbuf_last)
+         params->result = AUDCLNT_E_BUFFER_OPERATION_PENDING;

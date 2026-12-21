@@ -4,12 +4,14 @@
 # port (SIL_SOCK_SYNC_SEND=0 kill-switch):
 # - Full send completes in 1 RTT via file_complete_async() (userspace msync).
 # - Non-blocking partial write queues remaining tail via sock_send_queue_remaining()
-#   without dropping already-sent bytes.
+#   without dropping already-sent bytes; if tail queueing fails after bytes already
+#   entered the kernel, clears AFD_POLL_WRITE and reports exact partial sent_len.
 # - Hard errors and pure non-blocking EAGAIN run SERVER_SOCKET_IO_CLEAR_WRITE
 #   to clear AFD_POLL_WRITE, reselect polling, and reset caller event without
 #   queueing an async or touching IOSB.
 # - Blocking EAGAIN/partial falls back to standard 2-RTT write_q preserving
-#   async->sent_len / async->iov_cursor.
+#   async->sent_len / async->iov_cursor, with reachable partial-progress recovery
+#   before normal server-error exit if concurrent FIONBIO or server error occurs.
 #
 --- a/server/protocol.def
 +++ b/server/protocol.def
@@ -185,10 +187,12 @@
  }
  
  static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
-@@ -1369,11 +1440,16 @@
+@@ -1368,12 +1439,17 @@
+     HANDLE wait_handle;
      BOOL nonblocking;
      unsigned int status;
-     ULONG options;
+-    ULONG options;
++    ULONG options = 0, saved_options = 0;
 +    BOOL try_sync = sil_sock_sync_send_enabled() &&
 +                    event && !apc && !apc_user &&
 +                    !(server_flags & (SERVER_SOCKET_IO_FORCE_ASYNC | SERVER_SOCKET_IO_SYSTEM)) &&
@@ -204,7 +208,7 @@
          status = wine_server_call( req );
          wait_handle = wine_server_ptr_handle( reply->wait );
          options     = reply->options;
-@@ -1386,6 +1462,55 @@
+@@ -1386,7 +1462,90 @@
  
      if (!NT_ERROR(status) && is_icmp_over_dgram( fd ))
          sock_save_icmp_id( async );
@@ -223,48 +227,82 @@
 +            return STATUS_SUCCESS;
 +        }
 +        /* Non-blocking partial write: queue remaining tail immediately (never drop
-+         * async->sent_len via retry_server) and complete directly on success. */
++         * async->sent_len via retry_server) and complete directly on success.
++         * If tail queueing fails after bytes already reached the kernel, clear
++         * AFD_POLL_WRITE and report exact partial progress so caller never
++         * re-transmits bytes 0..sent_len-1. */
 +        if (status == STATUS_DEVICE_NOT_READY && nonblocking &&
 +            async->sent_len && async->iov_cursor < async->count)
 +        {
 +            status = sock_send_queue_remaining( handle, fd, async );
-+            if (!status)
++            if (status)
 +            {
-+                file_complete_async( handle, options, event, NULL, NULL, io, STATUS_SUCCESS, async->sent_len );
-+                if (async->fd != -1) close( async->fd );
-+                release_fileio( &async->io );
-+                return STATUS_SUCCESS;
++                SERVER_START_REQ( send_socket )
++                {
++                    req->flags = SERVER_SOCKET_IO_CLEAR_WRITE;
++                    req->async = server_async( handle, &async->io, NULL, NULL, NULL, 0 );
++                    wine_server_call( req );
++                }
++                SERVER_END_REQ;
 +            }
++            file_complete_async( handle, options, event, NULL, NULL, io, STATUS_SUCCESS, async->sent_len );
++            if (async->fd != -1) close( async->fd );
++            release_fileio( &async->io );
++            return STATUS_SUCCESS;
 +        }
 +        /* Blocking EAGAIN (full or partial): fall back to standard 2-RTT queued
 +         * async path so wineserver waits for POLLOUT and resumes at iov_cursor. */
 +        if (status == STATUS_DEVICE_NOT_READY && !nonblocking)
 +        {
++            saved_options = options;
 +            try_sync = FALSE;
 +            goto retry_server;
 +        }
-+        /* Hard error or non-blocking zero-byte EAGAIN (or tail-queue failure):
-+         * clear AFD_POLL_WRITE, reselect socket, reset caller event without
-+         * queueing an async, leave io untouched, and return status directly. */
++        /* Hard error or non-blocking zero-byte EAGAIN: clear AFD_POLL_WRITE,
++         * reselect socket, reset caller event without queueing an async, and
++         * return status directly. If a partial prefix already left the kernel,
++         * report the exact transmitted byte count instead of dropping it. */
 +        SERVER_START_REQ( send_socket )
 +        {
 +            req->flags = SERVER_SOCKET_IO_CLEAR_WRITE;
-+            req->async = server_async( handle, &async->io, event, NULL, NULL, 0 );
++            req->async = server_async( handle, &async->io, async->sent_len ? NULL : event, NULL, NULL, 0 );
 +            wine_server_call( req );
 +        }
 +        SERVER_END_REQ;
++        if (async->sent_len)
++        {
++            file_complete_async( handle, options, event, NULL, NULL, io, STATUS_SUCCESS, async->sent_len );
++            status = STATUS_SUCCESS;
++        }
 +        if (async->fd != -1) close( async->fd );
 +        release_fileio( &async->io );
 +        return status;
 +    }
  
++    /* Blocking retry partial-progress recovery: handle server errors AFTER
++     * try_send() already transmitted async->sent_len > 0 bytes (such as
++     * STATUS_DEVICE_NOT_READY from a concurrent FIONBIO toggle with a non-empty
++     * write_q, or a hard server error) BEFORE the normal server-error exit. */
++    if (NT_ERROR(status) && async->sent_len)
++    {
++        ULONG complete_options = options ? options : saved_options;
++
++        if (status == STATUS_DEVICE_NOT_READY && async->iov_cursor < async->count)
++            sock_send_queue_remaining( handle, fd, async );
++
++        file_complete_async( handle, complete_options, event, NULL, NULL, io, STATUS_SUCCESS, async->sent_len );
++        if (async->fd != -1) close( async->fd );
++        release_fileio( &async->io );
++        return STATUS_SUCCESS;
++    }
++
      if (status == STATUS_ALERTED)
      {
-@@ -1399,67 +1524,18 @@
-          * remaining data. Windows never reports partial write in this case and queues
+         status = try_send( fd, async );
+@@ -1400,62 +1559,29 @@
           * virtually unlimited amount of data for background write in this case. */
          if (status == STATUS_DEVICE_NOT_READY && async->sent_len && async->iov_cursor < async->count)
--        {
+         {
 -            struct iovec *iov = async->iov + async->iov_cursor;
 -            SIZE_T data_size, async_size, addr_size;
 -            struct async_send_ioctl *rem_async;
@@ -282,7 +320,9 @@
 -            async_size = offsetof( struct async_send_ioctl, iov[1] ) + data_size + addr_size
 -                         + sizeof(IO_STATUS_BLOCK) + sizeof(IO_STATUS_BLOCK32);
 -            if (!(rem_async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc )))
--            {
++            status = sock_send_queue_remaining( handle, fd, async );
++            if (status)
+             {
 -                status = STATUS_NO_MEMORY;
 -            }
 -            else
@@ -295,10 +335,14 @@
 -                rem_async->iov[0].iov_base = p;
 -                rem_async->iov[0].iov_len = data_size;
 -                for (i = 0; i < iov_count; ++i)
--                {
++                SERVER_START_REQ( send_socket )
+                 {
 -                    memcpy( p, iov[i].iov_base, iov[i].iov_len );
 -                    p += iov[i].iov_len;
--                }
++                    req->flags = SERVER_SOCKET_IO_CLEAR_WRITE;
++                    req->async = server_async( handle, &async->io, NULL, NULL, NULL, 0 );
++                    wine_server_call( req );
+                 }
 -                rem_async->unix_flags = async->unix_flags;
 -                memcpy( p, async->addr, addr_size );
 -                rem_async->addr = (const struct WS_sockaddr *)p;
@@ -320,20 +364,20 @@
 -                    async->iov_cursor = async->count;
 -                }
 -                else ERR( "Remaining write queue failed, status %#x.\n", status );
--            }
--        }
-+            status = sock_send_queue_remaining( handle, fd, async );
++                SERVER_END_REQ;
++                status = STATUS_SUCCESS;
++            }
++        }
++        else if (NT_ERROR(status) && async->sent_len)
++        {
++            SERVER_START_REQ( send_socket )
++            {
++                req->flags = SERVER_SOCKET_IO_CLEAR_WRITE;
++                req->async = server_async( handle, &async->io, NULL, NULL, NULL, 0 );
++                wine_server_call( req );
+             }
++            SERVER_END_REQ;
++            status = STATUS_SUCCESS;
+         }
  
          set_async_direct_result( &wait_handle, options, io, status, async->sent_len, FALSE );
-     }
-+    else if (status == STATUS_DEVICE_NOT_READY && async->sent_len && async->iov_cursor < async->count)
-+    {
-+        /* Guard against a concurrent FIONBIO toggle during a blocking partial-send retry:
-+         * queue the unsent tail instead of dropping already-written bytes. */
-+        status = sock_send_queue_remaining( handle, fd, async );
-+        if (status == STATUS_SUCCESS)
-+            file_complete_async( handle, options, event, NULL, NULL, io, STATUS_SUCCESS, async->sent_len );
-+    }
- 
-     if (status != STATUS_PENDING)
-     {

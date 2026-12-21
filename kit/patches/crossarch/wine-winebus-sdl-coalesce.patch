@@ -1,25 +1,28 @@
 # Clean-room LGPL-2.1 patch for Wine 12 CrossArch overlay v3.
-# Coalesce high-rate SDL2 analog axis reports (default 4 ms, configurable
-# via SIL_SDL_REPORT_MS=0..16) while flushing button/hat events immediately.
+# Coalesce high-rate SDL2 absolute analog axis reports (default 4 ms,
+# configurable via SIL_SDL_REPORT_MS=0..16) while flushing button, hat, and
+# relative joystick-ball events immediately (clearing relative ball deltas
+# after queueing so zero movement is lost or replayed).
 # Compiled with full SDL2 support (libSDL2-2.0.0.dylib) per Inv #14.
 #
 --- a/dlls/winebus.sys/bus_sdl.c
 +++ b/dlls/winebus.sys/bus_sdl.c
-@@ -60,6 +60,13 @@
+@@ -60,6 +60,14 @@
  #ifdef SONAME_LIBSDL2
  
  static pthread_mutex_t sdl_cs = PTHREAD_MUTEX_INITIALIZER;
 +
-+/* Minimum interval, in ms, between analog axis/ball input reports queued for
-+ * one device. Defaults to 4 ms (250 Hz) to prevent 500-1000 Hz Bluetooth/USB
-+ * pads from flooding hidclass.sys/wineserver (Wine Bug 59955). Button and
-+ * hat transitions always flush immediately for zero added click latency.
++/* Minimum interval, in ms, between absolute analog axis input reports queued
++ * for one device. Defaults to 4 ms (250 Hz) to prevent 500-1000 Hz Bluetooth/USB
++ * pads from flooding hidclass.sys/wineserver (Wine Bug 59955). Button, hat, and
++ * relative ball events always flush immediately (with relative ball deltas
++ * cleared right after queueing) for zero added latency and zero lost motion.
 + * SIL_SDL_REPORT_MS overrides it (0 disables coalescing; clamped to 0..16). */
 +static UINT report_interval_ms = 4;
  static const struct bus_options *options;
  
  static void *sdl_handle = NULL;
-@@ -149,6 +156,9 @@
+@@ -149,6 +157,9 @@
      int effect_state[256];
      LONG effect_flags;
      int axis_offset;
@@ -29,7 +32,7 @@
  };
  
  static inline struct sdl_device *impl_from_unix_device(struct unix_device *iface)
-@@ -814,11 +824,54 @@
+@@ -814,11 +825,54 @@
      pthread_mutex_unlock(&sdl_cs);
  }
  
@@ -58,7 +61,7 @@
 +    impl->last_report_ticks = ticks;
 +    bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
 +}
- 
++
 +static BOOL flush_pending_reports(void)
 +{
 +    struct sdl_device *impl;
@@ -77,7 +80,7 @@
 +    pthread_mutex_unlock(&sdl_cs);
 +    return any_pending;
 +}
-+
+ 
 +static BOOL set_report_from_joystick_event(struct sdl_device *impl, SDL_Event *event)
 +{
 +    struct unix_device *iface = &impl->unix_device;
@@ -85,7 +88,7 @@
      if (impl->sdl_controller) return TRUE; /* use controller events instead */
  
      switch (event->type)
-@@ -829,7 +882,7 @@
+@@ -829,7 +883,7 @@
              SDL_JoyButtonEvent *ie = &event->jbutton;
  
              hid_device_set_button(iface, ie->button, ie->state);
@@ -94,7 +97,7 @@
              break;
          }
          case SDL_JOYAXISMOTION:
-@@ -837,7 +890,7 @@
+@@ -837,7 +891,7 @@
              SDL_JoyAxisEvent *ie = &event->jaxis;
  
              if (!hid_device_set_abs_axis(iface, ie->axis, ie->value)) break;
@@ -103,16 +106,18 @@
              break;
          }
          case SDL_JOYBALLMOTION:
-@@ -846,7 +899,7 @@
+@@ -846,7 +900,9 @@
  
              if (!hid_device_set_rel_axis(iface, 2 * ie->ball, ie->xrel)) break;
              hid_device_set_rel_axis(iface, 2 * ie->ball + 1, ie->yrel);
 -            bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
-+            queue_report(impl, FALSE);
++            queue_report(impl, TRUE);
++            hid_device_set_rel_axis(iface, 2 * ie->ball, 0);
++            hid_device_set_rel_axis(iface, 2 * ie->ball + 1, 0);
              break;
          }
          case SDL_JOYHATMOTION:
-@@ -854,7 +907,7 @@
+@@ -854,7 +910,7 @@
              SDL_JoyHatEvent *ie = &event->jhat;
  
              set_hat_value(iface, ie->hat, ie->value);
@@ -121,7 +126,7 @@
              break;
          }
          default:
-@@ -868,7 +921,6 @@
+@@ -868,7 +924,6 @@
  static BOOL set_report_from_controller_event(struct sdl_device *impl, SDL_Event *event)
  {
      struct unix_device *iface = &impl->unix_device;
@@ -129,7 +134,7 @@
  
      switch (event->type)
      {
-@@ -904,7 +956,7 @@
+@@ -904,7 +959,7 @@
              if (button == 13) hid_device_move_hatswitch(iface, 0, ie->state ? -1 : +1, 0);
              if (button == 11) hid_device_move_hatswitch(iface, 0, ie->state ? +1 : -1, 0);
              hid_device_set_button(iface, button, ie->state);
@@ -138,7 +143,7 @@
              break;
          }
          case SDL_CONTROLLERAXISMOTION:
-@@ -915,7 +967,7 @@
+@@ -915,7 +970,7 @@
                  ie->value = -ie->value - 1; /* match XUSB / GIP protocol */
  
              hid_device_set_abs_axis(iface, ie->axis, ie->value);
@@ -147,7 +152,7 @@
              break;
          }
          default:
-@@ -1150,6 +1202,17 @@
+@@ -1150,6 +1205,17 @@
      pSDL_JoystickGetType = dlsym(sdl_handle, "SDL_JoystickGetType");
      pSDL_JoystickGetSerial = dlsym(sdl_handle, "SDL_JoystickGetSerial");
  
@@ -165,7 +170,7 @@
      /* SDL_QUIT does not stop winedevice; keep the existing signal handlers. */
      pSDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
      if (pSDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_HAPTIC) < 0)
-@@ -1202,8 +1265,12 @@
+@@ -1202,8 +1268,12 @@
  
      do
      {

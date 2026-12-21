@@ -27,6 +27,48 @@ if /usr/bin/tar -tJf "$overlay" | grep -Eq '(^\._|/\.|\.DS_Store|D3DMetal|CrossA
   echo "Forbidden GPTK or AppleDouble entry in $overlay" >&2
   exit 1
 fi
+# - Sanitized USTAR tar headers: uid=0, gid=0, uname="", gname="", mtime=0, pax_headers={}
+/usr/bin/python3 -I - "$overlay" <<'PY'
+import sys, tarfile
+with tarfile.open(sys.argv[1], "r:xz") as tf:
+    members = tf.getmembers()
+    assert members, "empty overlay archive"
+    for m in members:
+        if m.uid != 0 or m.gid != 0 or m.uname or m.gname or m.mtime != 0 or m.pax_headers:
+            sys.exit(
+                f"Unsanitized tar header on {m.name}: uid={m.uid} gid={m.gid} "
+                f"uname={m.uname!r} gname={m.gname!r} mtime={m.mtime} pax={m.pax_headers!r}"
+            )
+PY
+# - Verify H1, M8, M9 Codex fixes in source patches (and zero em dashes)
+/usr/bin/python3 -I - "$kit/patches/crossarch" <<'PY'
+from pathlib import Path
+import sys
+pdir = Path(sys.argv[1])
+h1 = (pdir / "wine-socket-sync-send-fastpath.patch").read_text(encoding="utf-8")
+m8 = (pdir / "wine-winebus-sdl-coalesce.patch").read_text(encoding="utf-8")
+m9 = (pdir / "wine-coreaudio-devrate-period-timer.patch").read_text(encoding="utf-8")
+for name, txt in (("H1", h1), ("M8", m8), ("M9", m9)):
+    assert "\u2014" not in txt, f"Em dash found in {name} patch"
+# H1: partial-progress recovery must precede normal STATUS_ALERTED / server-error exit
+pos_rec = h1.find("if (NT_ERROR(status) && async->sent_len)")
+pos_alrt = h1.find("if (status == STATUS_ALERTED)\n     {\n         status = try_send")
+assert pos_rec != -1 and pos_alrt != -1 and pos_rec < pos_alrt, "H1 recovery missing or misplaced"
+assert "if (status == STATUS_DEVICE_NOT_READY && async->iov_cursor < async->count)" in h1[pos_rec:pos_alrt]
+assert "file_complete_async( handle, complete_options, event, NULL, NULL, io, STATUS_SUCCESS, async->sent_len )" in h1[pos_rec:pos_alrt]
+# M8: SDL_JOYBALLMOTION must flush immediately and clear relative axes back to 0
+pos_ball = m8.find("case SDL_JOYBALLMOTION:")
+assert pos_ball != -1, "M8 SDL_JOYBALLMOTION hunk missing"
+ball_seg = m8[pos_ball:pos_ball + 600]
+assert "queue_report(impl, TRUE);" in ball_seg, "M8 ball must flush immediately"
+assert "hid_device_set_rel_axis(iface, 2 * ie->ball, 0);" in ball_seg, "M8 ball xrel not cleared"
+assert "hid_device_set_rel_axis(iface, 2 * ie->ball + 1, 0);" in ball_seg, "M8 ball yrel not cleared"
+# M9: CoreAudio timer creation failure rolls back playing/timer_started and sets failed params->result
+assert "NTSTATUS status = create_unix_thread(" in m9, "M9 must check create_unix_thread status"
+assert "__atomic_store_n(&stream->playing, FALSE, __ATOMIC_RELEASE);" in m9, "M9 must roll back playing"
+assert "stream->timer_started = FALSE;" in m9, "M9 must roll back timer_started"
+assert "HRESULT_FROM_NT(status)" in m9, "M9 must propagate failed HRESULT"
+PY
 # - All raw Mach-O binaries inside overlay must have minos <= 15.0
 for macho in "$scratch/overlay/bin/wineserver" "$scratch/overlay/$unix/"*.so; do
   minos=$(/usr/bin/otool -arch all -l "$macho" | awk '/minos /{print $2; exit}')
@@ -133,8 +175,79 @@ for game in bo7 mw4 mw19 iw8; do
     grep -aFq 'SDL_Init' "$top/$unix/winebus.so"
     grep -aFq 'libSDL2-2.0.0.dylib' "$top/$unix/winebus.so"
     grep -aFq 'SIL_SDL_REPORT_MS' "$top/$unix/winebus.so"
+    /usr/bin/otool -l "$top/$unix/winebus.so" | grep -Fq '@loader_path/../../'
     grep -aFq 'SIL_SOCK_SYNC_SEND' "$top/$unix/ntdll.so"
     grep -aFq 'SIL_COREAUDIO_DEV_PERIOD' "$top/$unix/winecoreaudio.so"
+    # Verify H1/M8/M9 fixes and runtime shim hooks in reconstructed Unix modules
+    /usr/bin/python3 -I - "$top/$unix" <<'PY'
+from pathlib import Path
+import struct, subprocess, sys
+
+unix = Path(sys.argv[1])
+
+def disasm_fn(path, sym):
+    nm = subprocess.check_output(["/usr/bin/nm", "-n", str(path)], text=True).splitlines()
+    syms = []
+    for line in nm:
+        p = line.split()
+        if len(p) == 3 and p[1] in ("t", "T"):
+            syms.append((int(p[0], 16), p[2]))
+    for i, (addr, name) in enumerate(syms):
+        if name == sym:
+            end = syms[i + 1][0] if i + 1 < len(syms) else addr + 0x800
+            return subprocess.check_output(
+                ["/usr/bin/objdump", "-d", f"--start-address={hex(addr)}", f"--stop-address={hex(end)}", str(path)],
+                text=True,
+            )
+    raise AssertionError(f"{sym} not found in {path}")
+
+def load_va_map(path):
+    data = path.read_bytes()
+    _, _, _, _, ncmds, _, _, _ = struct.unpack("<IIIIIIII", data[:32])
+    pos, segs = 32, []
+    for _ in range(ncmds):
+        cmd, csz = struct.unpack("<II", data[pos:pos + 8])
+        if cmd == 0x19:
+            vm, vs, fo, fs = struct.unpack("<QQQQ", data[pos + 24:pos + 56])
+            segs.append((vm, vs, fo, fs))
+        pos += csz
+    def va_to_foff(va):
+        for vm, vs, fo, fs in segs:
+            if vm <= va < vm + fs:
+                return fo + (va - vm)
+        raise AssertionError(f"VA {va:#x} unmapped in {path}")
+    nm = {}
+    for line in subprocess.check_output(["/usr/bin/nm", "-n", str(path)], text=True).splitlines():
+        p = line.split()
+        if len(p) == 3:
+            nm[p[2]] = int(p[0], 16)
+    return data, va_to_foff, nm
+
+# H1: _sock_send has reachable partial-progress recovery (3 calls to _sock_send_queue_remaining, >=2 _file_complete_async)
+ss = disasm_fn(unix / "ntdll.so", "_sock_send")
+assert ss.count("<_sock_send_queue_remaining>") >= 3, "H1: missing reachable _sock_send_queue_remaining recovery call"
+assert ss.count("<_file_complete_async>") >= 2, "H1: missing _file_complete_async on partial-progress recovery"
+
+# M8: _set_report_from_joystick_event flushes ball immediately and clears rel axes (4 calls to _hid_device_set_rel_axis)
+je = disasm_fn(unix / "winebus.so", "_set_report_from_joystick_event")
+assert je.count("<_hid_device_set_rel_axis>") >= 4, "M8: expected set+clear _hid_device_set_rel_axis calls"
+
+# M9: _unix_start checks _create_unix_thread status and rolls back playing with stlr wzr
+us = disasm_fn(unix / "winecoreaudio.so", "_unix_start")
+assert "<_create_unix_thread>" in us, "M9: missing _create_unix_thread call in _unix_start"
+assert "stlr\twzr," in us, "M9: missing atomic rollback of playing in _unix_start"
+
+# Runtime shim opcodes: ntdll.so (_usr1_handler + _restore_context+0x1c) and winecoreaudio.so (_unix_get_endpoint_ids+0x3c)
+data, v2f, nm = load_va_map(unix / "ntdll.so")
+u_pro = struct.unpack("<7I", data[v2f(nm["_usr1_handler"]):v2f(nm["_usr1_handler"]) + 28])
+assert u_pro[4] == 0xa9044ff4 and u_pro[5] == 0xa9057bfd and u_pro[6] == 0x910143fd
+rc = struct.unpack("<4I", data[v2f(nm["_restore_context"] + 0x1c):v2f(nm["_restore_context"] + 0x1c) + 16])
+assert rc[0] == 0xf9408420 and (rc[1] & 0xFC000000) == 0x94000000 and rc[2] == 0xf94082a8 and (rc[3] & 0xFF00001F) == 0x34000000
+
+data, v2f, nm = load_va_map(unix / "winecoreaudio.so")
+ep = struct.unpack("<3I", data[v2f(nm["_unix_get_endpoint_ids"] + 0x3c):v2f(nm["_unix_get_endpoint_ids"] + 0x3c) + 12])
+assert ep[0] == 0xb9400008 and (ep[1] & 0xFF00001F) == 0x34000008 and ep[2] == 0x7100051f
+PY
     for mod in ntdll winebus winecoreaudio; do
       minos=$(/usr/bin/otool -arch all -l "$top/$unix/$mod.so" | awk '/minos /{print $2; exit}')
       awk -v m="$minos" 'BEGIN { exit !(m + 0 <= 15.0) }' || {
