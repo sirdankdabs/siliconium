@@ -11,7 +11,9 @@
 #   queueing an async or touching IOSB.
 # - Blocking EAGAIN/partial falls back to standard 2-RTT write_q preserving
 #   async->sent_len / async->iov_cursor, with reachable partial-progress recovery
-#   before normal server-error exit if concurrent FIONBIO or server error occurs.
+#   on immediate server errors (concurrent FIONBIO / hard error) and deferred
+#   async completion (sync_fast_partial in async_send_proc on SO_SNDTIMEO timeout,
+#   cancel, or subsequent try_send() hard error) without altering stock async I/O.
 #
 --- a/server/protocol.def
 +++ b/server/protocol.def
@@ -109,7 +111,61 @@
      {
 --- a/dlls/ntdll/unix/socket.c
 +++ b/dlls/ntdll/unix/socket.c
-@@ -1360,6 +1360,77 @@
+@@ -143,6 +143,8 @@
+     unsigned int count;
+     unsigned int iov_cursor;
+     int fd;
++    BOOL sync_fast_partial;
++    client_ptr_t sync_fast_iosb;
+     struct iovec iov[1];
+ };
+ 
+@@ -1320,16 +1322,35 @@
+     if (*status == STATUS_ALERTED)
+     {
+         needs_close = FALSE;
+-        if ((fd = async->fd) == -1 && (*status = server_get_unix_fd( async->handle, 0, &fd, &needs_close, NULL, NULL )))
+-            return TRUE;
+-
+-        *status = try_send( fd, async );
+-        TRACE( "got status %#x\n", *status );
+-
+-        if (needs_close) close( fd );
++        if ((fd = async->fd) != -1 || !(*status = server_get_unix_fd( async->handle, 0, &fd, &needs_close, NULL, NULL )))
++        {
++            *status = try_send( fd, async );
++            TRACE( "got status %#x\n", *status );
+ 
+-        if (*status == STATUS_DEVICE_NOT_READY)
+-            return FALSE;
++            if (needs_close) close( fd );
++
++            if (*status == STATUS_DEVICE_NOT_READY)
++                return FALSE;
++        }
++    }
++    /* Deferred partial-progress recovery for the blocking sync fast-path:
++     * if bytes already reached the kernel before queueing onto wineserver
++     * and a terminal error, timeout, or cancel arrives later (either directly
++     * from wineserver or from a subsequent try_send() hard error), clear
++     * AFD_POLL_WRITE and complete with STATUS_SUCCESS and exact sent_len so
++     * Winsock reports the transmitted prefix without inviting duplicates. */
++    if (async->sync_fast_partial && async->sent_len && *status)
++    {
++        SERVER_START_REQ( send_socket )
++        {
++            req->flags = SERVER_SOCKET_IO_CLEAR_WRITE;
++            req->async = server_async( async->handle, &async->io, NULL, NULL, NULL, 0 );
++            wine_server_call( req );
++        }
++        SERVER_END_REQ;
++        if (async->sync_fast_iosb)
++            set_async_iosb( async->sync_fast_iosb, STATUS_SUCCESS, async->sent_len );
++        *status = STATUS_SUCCESS;
+     }
+     *info = async->sent_len;
+     if (async->fd != -1) close( async->fd );
+@@ -1360,6 +1381,79 @@
              WARN( "socket_fixup_send_data failed.\n" );
      }
      SERVER_END_REQ;
@@ -170,6 +226,8 @@
 +    rem_async->addr_len = async->addr_len;
 +    rem_async->iov_cursor = 0;
 +    rem_async->sent_len = 0;
++    rem_async->sync_fast_partial = FALSE;
++    rem_async->sync_fast_iosb = 0;
 +    rem_io = (IO_STATUS_BLOCK *)p;
 +    p += sizeof(IO_STATUS_BLOCK);
 +    rem_io->Pointer = p;
@@ -187,7 +245,7 @@
  }
  
  static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
-@@ -1368,12 +1439,17 @@
+@@ -1368,12 +1462,17 @@
      HANDLE wait_handle;
      BOOL nonblocking;
      unsigned int status;
@@ -208,11 +266,10 @@
          status = wine_server_call( req );
          wait_handle = wine_server_ptr_handle( reply->wait );
          options     = reply->options;
-@@ -1386,7 +1462,90 @@
- 
+@@ -1387,6 +1486,95 @@
      if (!NT_ERROR(status) && is_icmp_over_dgram( fd ))
          sock_save_icmp_id( async );
-+
+ 
 +    /* 1-RTT direct synchronous send fast-path: server confirmed socket is bound,
 +     * writable, write_q is empty, no IOCP completion is attached, and caller
 +     * event handle is valid, without allocating/queueing a server async object. */
@@ -255,6 +312,12 @@
 +        if (status == STATUS_DEVICE_NOT_READY && !nonblocking)
 +        {
 +            saved_options = options;
++            if (async->sent_len)
++            {
++                async->sync_fast_partial = TRUE;
++                if (options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT))
++                    async->sync_fast_iosb = iosb_client_ptr( io );
++            }
 +            try_sync = FALSE;
 +            goto retry_server;
 +        }
@@ -278,7 +341,7 @@
 +        release_fileio( &async->io );
 +        return status;
 +    }
- 
++
 +    /* Blocking retry partial-progress recovery: handle server errors AFTER
 +     * try_send() already transmitted async->sent_len > 0 bytes (such as
 +     * STATUS_DEVICE_NOT_READY from a concurrent FIONBIO toggle with a non-empty
@@ -299,7 +362,7 @@
      if (status == STATUS_ALERTED)
      {
          status = try_send( fd, async );
-@@ -1400,62 +1559,29 @@
+@@ -1400,62 +1588,29 @@
           * virtually unlimited amount of data for background write in this case. */
          if (status == STATUS_DEVICE_NOT_READY && async->sent_len && async->iov_cursor < async->count)
          {
@@ -381,3 +444,21 @@
          }
  
          set_async_direct_result( &wait_handle, options, io, status, async->sent_len, FALSE );
+@@ -1536,6 +1691,8 @@
+     async->addr_len = addr_len;
+     async->iov_cursor = 0;
+     async->sent_len = 0;
++    async->sync_fast_partial = FALSE;
++    async->sync_fast_iosb = 0;
+ 
+     return sock_send( handle, event, apc, apc_user, io, fd, async, force_async ? SERVER_SOCKET_IO_FORCE_ASYNC : 0 );
+ }
+@@ -1560,6 +1717,8 @@
+     async->addr_len = 0;
+     async->iov_cursor = 0;
+     async->sent_len = 0;
++    async->sync_fast_partial = FALSE;
++    async->sync_fast_iosb = 0;
+     async->control.len = 0;
+ 
+     return sock_send( handle, event, apc, apc_user, io, fd, async, SERVER_SOCKET_IO_FORCE_ASYNC );
