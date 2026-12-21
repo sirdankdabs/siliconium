@@ -65,9 +65,9 @@ check_binary_gates() {
   if otool -arch arm64 -L "$bin" | tail -n +3 | grep -qv '/usr/lib/libSystem.B.dylib'; then
     fail "$bin arm64 links unexpected library: $(otool -arch arm64 -L "$bin")"
   fi
-  local forbidden_re='(^|[[:space:]])(_mmap|_mprotect|_objc_msgSend)$'
+  local forbidden_re='(^|[[:space:]])(_mmap|_mprotect|_objc_msgSend|_pthread_create|_nanosleep)$'
   if nm -arch x86_64 -u "$bin" | grep -Eq "$forbidden_re"; then
-    fail "$bin x86_64 must not import mmap/mprotect/objc_msgSend"
+    fail "$bin x86_64 must not import mmap/mprotect/objc_msgSend/pthread_create/nanosleep"
   fi
   # arm64 slice must be a pure 0-constructor, 0-interposer no-op
   if otool -arch arm64 -l "$bin" | grep -qE '__mod_init_func|__init_offsets|__interpose'; then
@@ -75,19 +75,29 @@ check_binary_gates() {
   fi
 }
 
-# Negative self-check for L1: confirm the forbidden-import regex catches bare
-# _objc_msgSend emitted by Apple nm -arch x86_64 -u on a dylib that imports it.
+# Negative self-checks: confirm the forbidden-import regex catches bare
+# _objc_msgSend and _pthread_create emitted by Apple nm -arch x86_64 -u.
 cat > "$tmp/neg_objc.m" <<'EOF'
 #import <Foundation/Foundation.h>
 id sil_neg_objc_check(id obj) { return [obj description]; }
 EOF
 clang -O2 -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 -framework Foundation \
   -o "$tmp/neg_objc.dylib" "$tmp/neg_objc.m"
-if ! nm -arch x86_64 -u "$tmp/neg_objc.dylib" | grep -Eq '(^|[[:space:]])(_mmap|_mprotect|_objc_msgSend)$'; then
+if ! nm -arch x86_64 -u "$tmp/neg_objc.dylib" | grep -Eq '(^|[[:space:]])(_mmap|_mprotect|_objc_msgSend|_pthread_create|_nanosleep)$'; then
   fail "forbidden-import regex failed negative self-check on ObjC dylib importing _objc_msgSend"
 fi
+cat > "$tmp/neg_pth.c" <<'EOF'
+#include <pthread.h>
+static void *fn(void *a) { return a; }
+int sil_neg_pth_check(void) { pthread_t t; return pthread_create(&t, NULL, fn, NULL); }
+EOF
+clang -O2 -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
+  -o "$tmp/neg_pth.dylib" "$tmp/neg_pth.c"
+if ! nm -arch x86_64 -u "$tmp/neg_pth.dylib" | grep -Eq '(^|[[:space:]])(_mmap|_mprotect|_objc_msgSend|_pthread_create|_nanosleep)$'; then
+  fail "forbidden-import regex failed negative self-check on dylib importing _pthread_create"
+fi
 if [ -f "$kit/payload/steam/cod1-wmgl/winemetalgl.so" ]; then
-  if ! nm -arch x86_64 -u "$kit/payload/steam/cod1-wmgl/winemetalgl.so" | grep -Eq '(^|[[:space:]])(_mmap|_mprotect|_objc_msgSend)$'; then
+  if ! nm -arch x86_64 -u "$kit/payload/steam/cod1-wmgl/winemetalgl.so" | grep -Eq '(^|[[:space:]])(_mmap|_mprotect|_objc_msgSend|_pthread_create|_nanosleep)$'; then
     fail "forbidden-import regex failed negative self-check on winemetalgl.so"
   fi
 fi
@@ -139,12 +149,23 @@ typedef unsigned int (*fn_setname_qos)(const char *);
 struct ThreadProbe {
     const char *name;
     fn_setname_qos via_dlopen;
+    int force_eperm;
     unsigned int got_qos;
     int got_rel;
+    uint32_t got_lat;
+    uint32_t got_thr;
+    int port_delta;
 };
+
+static int count_mach_ports(void);
 
 static void *worker_fn(void *arg) {
     struct ThreadProbe *p = (struct ThreadProbe *)arg;
+    if (p->force_eperm) {
+        struct sched_param sp = { .sched_priority = 31 };
+        (void)pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
+    }
+    int ports_before = count_mach_ports();
     if (p->via_dlopen) {
         p->got_qos = p->via_dlopen(p->name);
         qos_class_t qc = QOS_CLASS_UNSPECIFIED;
@@ -155,15 +176,42 @@ static void *worker_fn(void *arg) {
         pthread_get_qos_class_np(pthread_self(), &qc, &p->got_rel);
         p->got_qos = (unsigned int)qc;
     }
+    int ports_after = count_mach_ports();
+    p->port_delta = ports_after - ports_before;
+    if (p->force_eperm) {
+        mach_port_t self_task = mach_task_self();
+        thread_t th = mach_thread_self();
+        thread_latency_qos_policy_data_t lq = { 0 };
+        mach_msg_type_number_t lc = THREAD_LATENCY_QOS_POLICY_COUNT;
+        boolean_t gd = FALSE;
+        if (thread_policy_get(th, THREAD_LATENCY_QOS_POLICY, (thread_policy_t)&lq, &lc, &gd) == KERN_SUCCESS)
+            p->got_lat = (uint32_t)lq.thread_latency_qos_tier;
+        thread_throughput_qos_policy_data_t tq = { 0 };
+        mach_msg_type_number_t tc = THREAD_THROUGHPUT_QOS_POLICY_COUNT;
+        gd = FALSE;
+        if (thread_policy_get(th, THREAD_THROUGHPUT_QOS_POLICY, (thread_policy_t)&tq, &tc, &gd) == KERN_SUCCESS)
+            p->got_thr = (uint32_t)tq.thread_throughput_qos_tier;
+        mach_port_deallocate(self_task, th);
+    }
     return NULL;
 }
 
-static unsigned int probe_thread(const char *name, fn_setname_qos via_dlopen) {
-    struct ThreadProbe tp = { name, via_dlopen, 0, -99 };
+static unsigned int probe_thread(const char *name, fn_setname_qos via_dlopen, int *delta_acc) {
+    struct ThreadProbe tp = { name, via_dlopen, 0, 0, -99, 0, 0, 0 };
     pthread_t th;
     if (pthread_create(&th, NULL, worker_fn, &tp) != 0) return 0;
     pthread_join(th, NULL);
+    if (delta_acc) *delta_acc += tp.port_delta;
     return tp.got_qos;
+}
+
+static struct ThreadProbe probe_thread_eperm(const char *name) {
+    struct ThreadProbe tp = { name, NULL, 1, 0, -99, 0, 0, 0 };
+    pthread_t th;
+    if (pthread_create(&th, NULL, worker_fn, &tp) == 0) {
+        pthread_join(th, NULL);
+    }
+    return tp;
 }
 
 static int count_mach_ports(void) {
@@ -231,7 +279,7 @@ static struct ExcPolicyState inspect_rosetta_excsrv(void) {
 
 int main(int argc, char **argv) {
     const char *so_path = (argc >= 2) ? argv[1] : NULL;
-    int wait_deferred = (argc >= 3 && strcmp(argv[2], "wait") == 0);
+    const char *mode = (argc >= 3) ? argv[2] : "full";
 
     fn_setname_qos dl_fn = NULL;
     if (so_path && so_path[0]) {
@@ -246,26 +294,71 @@ int main(int argc, char **argv) {
     _Atomic int *p_kt = (_Atomic int *)dlsym(RTLD_DEFAULT, "sil_classic_qos_excsrv_kr_thr");
     _Atomic int *p_kp = (_Atomic int *)dlsym(RTLD_DEFAULT, "sil_classic_qos_excsrv_kr_prec");
     _Atomic int *p_ke = (_Atomic int *)dlsym(RTLD_DEFAULT, "sil_classic_qos_excsrv_kr_ext");
-    _Atomic int *p_def = (_Atomic int *)dlsym(RTLD_DEFAULT, "sil_classic_qos_deferred_scans");
+    _Atomic int *p_scn = (_Atomic int *)dlsym(RTLD_DEFAULT, "sil_classic_qos_excsrv_scans");
 
-    /* Record port count after constructor scan, wait for deferred one-shot scan, then re-measure */
-    int ports_before = count_mach_ports();
-    if (wait_deferred) {
-        struct timespec ts = { 0, 650000000L }; /* 650 ms (> 500 ms deferred scan) */
-        nanosleep(&ts, NULL);
+    /* Snapshot BEFORE any pthread_setname_np call to prove constructor is
+     * pure config-only (zero threads spawned, zero Mach calls at load time). */
+    struct ExcPolicyState st_pre = inspect_rosetta_excsrv();
+    printf("PRE found=%d boosted=%d kr=(%d,%d,%d,%d) got=(lat=0x%x thr=0x%x prec=%d ts=%d) scans=%d\n",
+           st_pre.found,
+           p_exc ? atomic_load(p_exc) : -1,
+           p_kl ? atomic_load(p_kl) : -9,
+           p_kt ? atomic_load(p_kt) : -9,
+           p_kp ? atomic_load(p_kp) : -9,
+           p_ke ? atomic_load(p_ke) : -9,
+           st_pre.lat, st_pre.thr, st_pre.prec, st_pre.timeshare,
+           p_scn ? atomic_load(p_scn) : -1);
+
+    int port_delta = 0;
+
+    if (strcmp(mode, "generic") == 0) {
+        unsigned int q_oth = probe_thread("generic-worker", NULL, &port_delta);
+        struct ExcPolicyState st = inspect_rosetta_excsrv();
+        printf("GENERIC active=%d oth=0x%x tcnt=%u\n",
+               p_act ? *p_act : -1, q_oth, p_tcnt ? atomic_load(p_tcnt) : 0U);
+        printf("EXC found=%d boosted=%d kr=(%d,%d,%d,%d) got=(lat=0x%x thr=0x%x prec=%d ts=%d) scans=%d port_delta=%d\n",
+               st.found,
+               p_exc ? atomic_load(p_exc) : -1,
+               p_kl ? atomic_load(p_kl) : -9,
+               p_kt ? atomic_load(p_kt) : -9,
+               p_kp ? atomic_load(p_kp) : -9,
+               p_ke ? atomic_load(p_ke) : -9,
+               st.lat, st.thr, st.prec, st.timeshare,
+               p_scn ? atomic_load(p_scn) : -1,
+               port_delta);
+        return 0;
     }
-    int ports_after = count_mach_ports();
 
-    unsigned int q_enc  = probe_thread("mtld3d-encoder", dl_fn);
-    unsigned int q_sub  = probe_thread("mtld3d-submit", dl_fn);
-    unsigned int q_pres = probe_thread("mtld3d-present", NULL);
-    unsigned int q_comp = probe_thread("mtld3d-compile", NULL);
-    unsigned int q_dx1  = probe_thread("dxmt-encode-thre", dl_fn);
-    unsigned int q_dx2  = probe_thread("dxmt-finish-thre", dl_fn);
-    unsigned int q_dx3  = probe_thread("dxmt-present", NULL);
-    unsigned int q_prew = probe_thread("mtld3d-shader-prewarm", dl_fn);
-    unsigned int q_save = probe_thread("mtld3d-native-state-save", NULL);
-    unsigned int q_oth  = probe_thread("generic-worker", NULL);
+    if (strcmp(mode, "eperm") == 0) {
+        struct ThreadProbe tp = probe_thread_eperm("dxmt-encode-thre");
+        struct ExcPolicyState st = inspect_rosetta_excsrv();
+        printf("EPERM active=%d lat=0x%x thr=0x%x tcnt=%u port_delta=%d\n",
+               p_act ? *p_act : -1, tp.got_lat, tp.got_thr,
+               p_tcnt ? atomic_load(p_tcnt) : 0U,
+               tp.port_delta);
+        printf("EXC found=%d boosted=%d kr=(%d,%d,%d,%d) got=(lat=0x%x thr=0x%x prec=%d ts=%d) scans=%d port_delta=%d\n",
+               st.found,
+               p_exc ? atomic_load(p_exc) : -1,
+               p_kl ? atomic_load(p_kl) : -9,
+               p_kt ? atomic_load(p_kt) : -9,
+               p_kp ? atomic_load(p_kp) : -9,
+               p_ke ? atomic_load(p_ke) : -9,
+               st.lat, st.thr, st.prec, st.timeshare,
+               p_scn ? atomic_load(p_scn) : -1,
+               tp.port_delta);
+        return 0;
+    }
+
+    unsigned int q_enc  = probe_thread("mtld3d-encoder", dl_fn, &port_delta);
+    unsigned int q_sub  = probe_thread("mtld3d-submit", dl_fn, &port_delta);
+    unsigned int q_pres = probe_thread("mtld3d-present", NULL, &port_delta);
+    unsigned int q_comp = probe_thread("mtld3d-compile", NULL, &port_delta);
+    unsigned int q_dx1  = probe_thread("dxmt-encode-thre", dl_fn, &port_delta);
+    unsigned int q_dx2  = probe_thread("dxmt-finish-thre", dl_fn, &port_delta);
+    unsigned int q_dx3  = probe_thread("dxmt-present", NULL, &port_delta);
+    unsigned int q_prew = probe_thread("mtld3d-shader-prewarm", dl_fn, &port_delta);
+    unsigned int q_save = probe_thread("mtld3d-native-state-save", NULL, &port_delta);
+    unsigned int q_oth  = probe_thread("generic-worker", NULL, &port_delta);
 
     struct ExcPolicyState st = inspect_rosetta_excsrv();
 
@@ -275,7 +368,7 @@ int main(int argc, char **argv) {
            (unsigned int)QOS_CLASS_DEFAULT,
            q_enc, q_sub, q_pres, q_comp, q_dx1, q_dx2, q_dx3, q_prew, q_save, q_oth,
            p_tcnt ? atomic_load(p_tcnt) : 0U);
-    printf("EXC found=%d boosted=%d kr=(%d,%d,%d,%d) got=(lat=0x%x thr=0x%x prec=%d ts=%d) deferred=%d port_delta=%d\n",
+    printf("EXC found=%d boosted=%d kr=(%d,%d,%d,%d) got=(lat=0x%x thr=0x%x prec=%d ts=%d) scans=%d port_delta=%d\n",
            st.found,
            p_exc ? atomic_load(p_exc) : -1,
            p_kl ? atomic_load(p_kl) : -9,
@@ -283,8 +376,8 @@ int main(int argc, char **argv) {
            p_kp ? atomic_load(p_kp) : -9,
            p_ke ? atomic_load(p_ke) : -9,
            st.lat, st.thr, st.prec, st.timeshare,
-           p_def ? atomic_load(p_def) : -1,
-           ports_after - ports_before);
+           p_scn ? atomic_load(p_scn) : -1,
+           port_delta);
     return 0;
 }
 EOF
@@ -292,43 +385,63 @@ clang -O2 -Wall -Wextra -Werror -arch x86_64 -mmacosx-version-min=15.0 \
   -o "$tmp/probe_qos" "$tmp/probe_qos.c"
 codesign -fs - "$tmp/probe_qos" >/dev/null 2>&1
 
-# 4. Run full Rosetta x86_64 verification (including deferred 500 ms scan + 0 leaked Mach ports)
-out_full=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_qos" "$tmp/mock_backend.so" wait 'C:\bo1\plutonium-bootstrapper-win32.exe' 2>"$tmp/full.err")
+# 4. Run full Rosetta x86_64 verification (zero ctor work + lazy boost + 0 leaked Mach ports)
+out_full=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_qos" "$tmp/mock_backend.so" full 'C:\bo1\plutonium-bootstrapper-win32.exe' 2>"$tmp/full.err")
 [ -z "$(cat "$tmp/full.err")" ] || fail "default non-verbose run emitted stderr: $(cat "$tmp/full.err")"
+echo "$out_full" | grep -Fq 'PRE found=1 boosted=0 kr=(-1,-1,-1,-1) got=(lat=0x0 thr=0x0 prec=0 ts=1) scans=0' \
+  || fail "constructor must not touch exceptionserver before first pthread_setname_np: $out_full"
 echo "$out_full" | grep -Fq 'QOS active=1 ui=0x21 def=0x15 enc=0x21 sub=0x21 pres=0x21 comp=0x21 dx1=0x21 dx2=0x21 dx3=0x21 prew=0x15 save=0x15 oth=0x15 tcnt=7' \
   || fail "thread QoS elevation mismatch: $out_full"
-echo "$out_full" | grep -Fq 'EXC found=1 boosted=1 kr=(0,0,0,0) got=(lat=0xff0001 thr=0xfe0001 prec=5 ts=0) deferred=1 port_delta=0' \
-  || fail "Rosetta exceptionserver boost / port leak check failed: $out_full"
-pass "Rosetta x86_64 live QoS (mtld3d+DXMT -> USER_INTERACTIVE, prewarm/other untouched, exceptionserver Tier-0 KERN_SUCCESS, deferred scan, 0 leaked ports, 0-byte stderr)"
+echo "$out_full" | grep -Fq 'EXC found=1 boosted=1 kr=(0,0,0,0) got=(lat=0xff0001 thr=0xfe0001 prec=5 ts=0) scans=1 port_delta=0' \
+  || fail "Rosetta exceptionserver lazy boost / port leak check failed: $out_full"
+
+# Non-render-only process (e.g. OpenGL/DXVK) still lazily boosts exceptionserver once
+out_gen=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_qos" "$tmp/mock_backend.so" generic 'C:\cod2\CoD2SP_s.exe' 2>"$tmp/gen.err")
+[ -z "$(cat "$tmp/gen.err")" ] || fail "generic-only run emitted stderr: $(cat "$tmp/gen.err")"
+echo "$out_gen" | grep -Fq 'PRE found=1 boosted=0 kr=(-1,-1,-1,-1) got=(lat=0x0 thr=0x0 prec=0 ts=1) scans=0' \
+  || fail "generic-only pre-check failed: $out_gen"
+echo "$out_gen" | grep -Fq 'GENERIC active=1 oth=0x15 tcnt=0' \
+  || fail "generic-only thread QoS should remain default: $out_gen"
+echo "$out_gen" | grep -Fq 'EXC found=1 boosted=1 kr=(0,0,0,0) got=(lat=0xff0001 thr=0xfe0001 prec=5 ts=0) scans=1 port_delta=0' \
+  || fail "generic-only lazy exceptionserver boost failed: $out_gen"
+
+# EPERM fallback for Wine ntdll.so threads that reject pthread_set_qos_class_self_np
+out_ep=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_qos" "$tmp/mock_backend.so" eperm 'C:\bo2\plutonium-bootstrapper-win32.exe' 2>"$tmp/ep.err")
+[ -z "$(cat "$tmp/ep.err")" ] || fail "eperm fallback run emitted stderr: $(cat "$tmp/ep.err")"
+echo "$out_ep" | grep -Fq 'EPERM active=1 lat=0xff0001 thr=0xfe0001 tcnt=1 port_delta=0' \
+  || fail "Mach Tier-0 fallback for EPERM Wine threads failed: $out_ep"
+echo "$out_ep" | grep -Fq 'EXC found=1 boosted=1 kr=(0,0,0,0) got=(lat=0xff0001 thr=0xfe0001 prec=5 ts=0) scans=1 port_delta=0' \
+  || fail "eperm run exceptionserver boost failed: $out_ep"
+pass "Rosetta x86_64 live QoS (0-ctor-thread lazy boost, mtld3d+DXMT -> USER_INTERACTIVE, Wine EPERM Mach Tier-0 fallback, prewarm/other untouched, 0 leaked ports, 0-byte stderr)"
 
 # 5. Verbose log check
-err_log=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_CLASSIC_QOS_LOG=1 "$tmp/probe_qos" "$tmp/mock_backend.so" nowait 'C:\waw\CoDWaW.exe' 2>&1 >/dev/null)
+err_log=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_CLASSIC_QOS_LOG=1 "$tmp/probe_qos" "$tmp/mock_backend.so" full 'C:\waw\CoDWaW.exe' 2>&1 >/dev/null)
 echo "$err_log" | grep -Fq '[classic-qos] armed (thread_qos=1 rosetta_excsrv=1)' \
   || fail "SIL_CLASSIC_QOS_LOG=1 missing arm log: $err_log"
 echo "$err_log" | grep -Fq "[classic-qos] elevated thread 'mtld3d-encoder' -> USER_INTERACTIVE (rc=0)" \
   || fail "SIL_CLASSIC_QOS_LOG=1 missing mtld3d-encoder elevation log: $err_log"
-echo "$err_log" | grep -Fq '[classic-qos] boosted com.apple.rosetta.exceptionserver (ctor: lat=0 thr=0 prec=0 ext=0)' \
-  || fail "SIL_CLASSIC_QOS_LOG=1 missing exceptionserver boost log: $err_log"
+echo "$err_log" | grep -Fq '[classic-qos] boosted com.apple.rosetta.exceptionserver (render-thread: lat=0 thr=0 prec=0 ext=0)' \
+  || fail "SIL_CLASSIC_QOS_LOG=1 missing lazy exceptionserver boost log: $err_log"
 pass "SIL_CLASSIC_QOS_LOG=1 diagnostic logging verified"
 
 # 6. Master kill-switch (SIL_CLASSIC_QOS=0) + independent sub-switches
-out_off=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_CLASSIC_QOS=0 "$tmp/probe_qos" "$tmp/mock_backend.so" nowait 'C:\bo1\plutonium-bootstrapper-win32.exe' 2>"$tmp/off.err")
+out_off=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_CLASSIC_QOS=0 "$tmp/probe_qos" "$tmp/mock_backend.so" full 'C:\bo1\plutonium-bootstrapper-win32.exe' 2>"$tmp/off.err")
 [ -z "$(cat "$tmp/off.err")" ] || fail "SIL_CLASSIC_QOS=0 emitted stderr: $(cat "$tmp/off.err")"
 echo "$out_off" | grep -Fq 'QOS active=0 ui=0x21 def=0x15 enc=0x15 sub=0x15 pres=0x15 comp=0x15 dx1=0x15 dx2=0x15 dx3=0x15 prew=0x15 save=0x15 oth=0x15 tcnt=0' \
   || fail "SIL_CLASSIC_QOS=0 did not leave default QoS: $out_off"
-echo "$out_off" | grep -Fq 'EXC found=1 boosted=0 kr=(-1,-1,-1,-1) got=(lat=0x0 thr=0x0 prec=0 ts=1) deferred=0 port_delta=0' \
+echo "$out_off" | grep -Fq 'EXC found=1 boosted=0 kr=(-1,-1,-1,-1) got=(lat=0x0 thr=0x0 prec=0 ts=1) scans=0 port_delta=0' \
   || fail "SIL_CLASSIC_QOS=0 touched exceptionserver: $out_off"
 
-out_not=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_CLASSIC_THREAD_QOS=0 "$tmp/probe_qos" "$tmp/mock_backend.so" nowait 'C:\bo3\BlackOps3.exe' 2>/dev/null)
+out_not=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_CLASSIC_THREAD_QOS=0 "$tmp/probe_qos" "$tmp/mock_backend.so" full 'C:\bo3\BlackOps3.exe' 2>/dev/null)
 echo "$out_not" | grep -Fq 'QOS active=1 ui=0x21 def=0x15 enc=0x15 sub=0x15 pres=0x15 comp=0x15 dx1=0x15 dx2=0x15 dx3=0x15 prew=0x15 save=0x15 oth=0x15 tcnt=0' \
   || fail "SIL_CLASSIC_THREAD_QOS=0 should disable thread QoS only: $out_not"
 echo "$out_not" | grep -Fq 'EXC found=1 boosted=1 kr=(0,0,0,0)' \
   || fail "SIL_CLASSIC_THREAD_QOS=0 should keep exceptionserver boost: $out_not"
 
-out_noe=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_ROSETTA_EXCSRV_QOS=0 "$tmp/probe_qos" "$tmp/mock_backend.so" nowait 'C:\bo3\BlackOps3.exe' 2>/dev/null)
+out_noe=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_ROSETTA_EXCSRV_QOS=0 "$tmp/probe_qos" "$tmp/mock_backend.so" full 'C:\bo3\BlackOps3.exe' 2>/dev/null)
 echo "$out_noe" | grep -Fq 'QOS active=1 ui=0x21 def=0x15 enc=0x21 sub=0x21 pres=0x21 comp=0x21 dx1=0x21 dx2=0x21 dx3=0x21 prew=0x15 save=0x15 oth=0x15 tcnt=7' \
   || fail "SIL_ROSETTA_EXCSRV_QOS=0 should keep thread QoS: $out_noe"
-echo "$out_noe" | grep -Fq 'EXC found=1 boosted=0 kr=(-1,-1,-1,-1) got=(lat=0x0 thr=0x0 prec=0 ts=1)' \
+echo "$out_noe" | grep -Fq 'EXC found=1 boosted=0 kr=(-1,-1,-1,-1) got=(lat=0x0 thr=0x0 prec=0 ts=1) scans=0' \
   || fail "SIL_ROSETTA_EXCSRV_QOS=0 should leave exceptionserver untouched: $out_noe"
 pass "kill-switch matrix (SIL_CLASSIC_QOS=0, SIL_CLASSIC_THREAD_QOS=0, SIL_ROSETTA_EXCSRV_QOS=0)"
 
@@ -339,17 +452,20 @@ for helper in \
   'C:\windows\system32\regedit.exe' \
   'C:\windows\system32\start.exe' \
   'C:\Program Files (x86)\Steam\Steam.exe' \
+  'C:\Program Files (x86)\Steam\steamerrorreporter.exe' \
   'C:\Program Files (x86)\Battle.net\Battle.net.exe' \
+  'C:\Program Files (x86)\Battle.net\BlizzardError.exe' \
   'C:\plutonium\bin\plutonium-launcher-win32.exe' \
+  'C:\plutonium\bin\VibeCheck.exe' \
   'C:\iw4\iw4x-launcher.exe' \
   'C:\cod4x\cod4x18_dedrun.exe' \
   'C:\steam\dialog-guard.exe'; do
-  out_h=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_qos" "$tmp/mock_backend.so" nowait "$helper" 2>"$tmp/h.err")
+  out_h=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_qos" "$tmp/mock_backend.so" full "$helper" 2>"$tmp/h.err")
   [ -z "$(cat "$tmp/h.err")" ] || fail "helper $helper emitted stderr: $(cat "$tmp/h.err")"
   echo "$out_h" | grep -Fq 'QOS active=0 ' || fail "helper $helper unexpectedly activated: $out_h"
   echo "$out_h" | grep -Fq 'EXC found=1 boosted=0 ' || fail "helper $helper boosted exceptionserver: $out_h"
 done
-pass "helper/launcher denylist verified (10 helpers: inactive, 0-byte stderr)"
+pass "helper/launcher denylist verified (13 helpers including VibeCheck.exe: inactive, 0-byte stderr)"
 
 # 8. Real x87-bundle & x87sidecar (arm64) compatibility with DYLD_INSERT_LIBRARIES
 if [ -x "$kit/payload/x87/x87sidecar" ] && [ -x "$kit/payload/x87/x87-bundle" ]; then
@@ -610,5 +726,98 @@ chmod +x "$cbl_home/engine/lib/wine/x86_64-unix/wine" "$cbl_home/engine/bin/wine
   grep -Fxq "ARG=./cb-launcher.exe" "$rec_open"
 ' || fail "CB Launcher SIP-boundary classic QoS propagation test failed"
 pass "M7 SIP-boundary propagation verified through real /usr/bin/nohup & /usr/bin/env (Battle.net client/cmd/Shield/H2-Mod + CB Launcher cold/warm/open + SIL_CLASSIC_QOS=0)"
+
+# 11. Regression test for kit/launch.sh sil_wine_running + wait_wine_exit SIGPIPE
+#     under `set -uo pipefail` (root cause of prewarmed Plutonium/MW3 termination
+#     5.8 s after launcher handoff).
+wine_running_src=$(sed -n '/^sil_wine_running() {/,/^}/p' "$root/kit/launch.sh")
+wait_exit_src=$(sed -n '/^wait_wine_exit() {/,/^}/p' "$root/kit/launch.sh")
+[ -n "$wine_running_src" ] || fail "could not extract sil_wine_running from kit/launch.sh"
+[ -n "$wait_exit_src" ] || fail "could not extract wait_wine_exit from kit/launch.sh"
+if printf '%s\n' "$wine_running_src" | grep -Eq 'rc=0;[[:space:]]*exit'; then
+  fail "sil_wine_running must drain ps to EOF instead of early awk exit (SIGPIPE 141 under pipefail)"
+fi
+if grep -En 'ioreg.*awk.*exit\}|lsof.*head -1' "$root/kit/launch.sh"; then
+  fail "kit/launch.sh still contains early-exit pipe under set -uo pipefail"
+fi
+
+# 11a. Large (>300 KB) ps stream SIGPIPE test + wait_wine_exit prewarm_active=1 flow
+/bin/bash -uo pipefail -c '
+  '"$wine_running_src"'
+  '"$wait_exit_src"'
+
+  # Emit a match on line 1 followed by 3500 filler lines (~350 KB >> 64 KB macOS pipe buffer).
+  # An early awk exit causes ps to die with SIGPIPE (141) -> false under pipefail.
+  poll_file="'"$tmp/ps-polls"'"
+  events_file="'"$tmp/wait-events"'"
+  : > "$poll_file"
+  : > "$events_file"
+
+  ps() {
+    local count
+    count=$(wc -l < "$poll_file" | tr -d " ")
+    printf "poll\n" >> "$poll_file"
+    if [ "$count" -lt 4 ]; then
+      printf "C:\\plutonium\\bin\\plutonium-bootstrapper-win32.exe iw5mp C:\\mw3\n"
+    else
+      printf "/Applications/Siliconium.app/Contents/Resources/kit/payload/iw6/iw6-focus 0 wine iw6-restore.exe plutonium-bootstrapper-win32.exe\n"
+    fi
+    awk '\''BEGIN { for (i = 0; i < 3500; i++) printf "/usr/libexec/dummy-process-%04d --padding=0123456789abcdef0123456789abcdef0123456789abcdef\n", i }'\''
+  }
+
+  # Direct sil_wine_running check must return 0 (NOT 141)
+  sil_wine_running '\''plutonium-bootstrapper-win32\.exe|plutonium-launcher-win32\.exe'\''
+  rc=$?
+  [ "$rc" -eq 0 ] || { echo "sil_wine_running returned $rc (expected 0)" >&2; exit 1; }
+
+  # Now exercise wait_wine_exit with prewarm_active=1 and spawn=1 (exact MW3 online flow)
+  prewarm_active=1
+  WINEPREFIX="'"$tmp/fake-pfx"'"
+  WINESERVER="'"$tmp/fake-wineserver"'"
+  cat > "$WINESERVER" <<'\''EOF'\''
+#!/bin/sh
+printf "wineserver:%s\n" "$1" >> "'"$tmp/wait-events"'"
+EOF
+  chmod +x "$WINESERVER"
+  release_displaymode() { printf "release_displaymode\n" >> "$events_file"; }
+  mtld3d_save_cache() { printf "mtld3d_save_cache\n" >> "$events_file"; }
+  stop_focus_helper() { printf "stop_focus_helper\n" >> "$events_file"; }
+  prefix_wineserver_alive() { return 0; }
+  reap_orphan_winedevices() { :; }
+  sleep() { printf "sleep:%s\n" "$1" >> "$events_file"; }
+
+  wait_wine_exit '\''plutonium-bootstrapper-win32\.exe|plutonium-launcher-win32\.exe'\'' 1
+
+  # Must NOT have looped 20 times in the spawn wait (must have broken immediately on poll 1,
+  # then waited in the `while` loop until poll 4 returned false, then restored display & killed wineserver).
+  polls=$(wc -l < "$poll_file" | tr -d " ")
+  [ "$polls" -eq 5 ] || { echo "unexpected poll count=$polls (expected 5: 1 direct + 1 spawn + 3 while)" >&2; exit 1; }
+  grep -Fxq "sleep:1" "$events_file" || { echo "wait_wine_exit never waited in live-game loop" >&2; exit 1; }
+  if grep -Fxq "sleep:0.25" "$events_file"; then
+    echo "wait_wine_exit missed live game during spawn wait (SIGPIPE regression)" >&2
+    exit 1
+  fi
+  grep -Fxq "release_displaymode" "$events_file" || exit 1
+  grep -Fxq "wineserver:-k" "$events_file" || exit 1
+' || fail "sil_wine_running / wait_wine_exit prewarm SIGPIPE regression test failed"
+
+# 11b. Real host `ps -axww -o args=` test against an isolated dummy process
+dummy_tag="sil-qos-test-dummy-iw5-$$.exe"
+(exec -a "$dummy_tag" /bin/sleep 10) &
+dummy_pid=$!
+trap 'kill "$dummy_pid" 2>/dev/null || true; wait "$dummy_pid" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+/bin/bash -uo pipefail -c "
+  $wine_running_src
+  sil_wine_running '${dummy_tag//./\\.}'
+" || fail "sil_wine_running failed on real host ps table under pipefail"
+kill "$dummy_pid" 2>/dev/null || true
+wait "$dummy_pid" 2>/dev/null || true
+if /bin/bash -uo pipefail -c "
+  $wine_running_src
+  sil_wine_running '${dummy_tag//./\\.}'
+"; then
+  fail "sil_wine_running still matched exited dummy process"
+fi
+pass "kit/launch.sh sil_wine_running + wait_wine_exit prewarm SIGPIPE regression verified (mock >350 KB stream + real host ps)"
 
 echo "ALL CLASSIC QOS TESTS PASSED"

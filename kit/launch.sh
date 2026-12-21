@@ -195,8 +195,10 @@ log_cap_sweep() {
 }
 # Match a running Wine executable while ignoring Siliconium's own helpers
 # (iw6-focus receives the target exe name as its final argument).
+# Drain ps to EOF (never `exit` early inside awk) so `set -o pipefail` cannot
+# turn a matching ps|awk pipeline into SIGPIPE (exit 141 = false).
 sil_wine_running() {   # <eregex>
-  ps -axo args= | awk -v pat="$1" 'BEGIN{rc=1; p=tolower(pat)} {l=tolower($0)} l ~ p && l !~ /iw6-focus|iw6-restore\.exe|launch\.sh|awk/ {rc=0; exit} END{exit rc}'
+  ps -axww -o args= | awk -v pat="$1" 'BEGIN{rc=1; p=tolower(pat)} {l=tolower($0)} l ~ p && l !~ /iw6-focus|iw6-restore\.exe|launch\.sh|awk/ {rc=0} END{exit rc}'
 }
 . "$kit/tools/dl-progress.sh"
 # A community client's copy of a Steam game (CoD4X, IW7-Mod: tools/steam-copy.sh):
@@ -307,7 +309,7 @@ reap_orphan_winedevices() {   # <prefix>
   pfx_real=${pfx_real%/}
   [ -n "$pfx_real" ] && [ "$pfx_real" != "/" ] || return 0
   for pid in $(/usr/bin/pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe' 2>/dev/null || true); do
-    cwd=$(/usr/sbin/lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+    cwd=$(/usr/sbin/lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | awk '/^n/ && !seen { print substr($0, 2); seen=1 }')
     case "$cwd/" in "$pfx_real/"*) kill -KILL "$pid" 2>/dev/null || true ;; esac
   done
 }
@@ -1531,7 +1533,7 @@ dxvk_threads=$(sysctl -n hw.perflevel0.logicalcpu 2>/dev/null || sysctl -n hw.nc
 # Universal Apple Silicon hardware probes (M1-M5+, 8-128 GB RAM) used by
 # first-start graphics defaults for heavy D3D11 titles (BO3, BO4, WWII).
 sil_ram_gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 17179869184) / 1073741824 ))
-sil_gpu_cores=$(ioreg -rd1 -c IOAccelerator 2>/dev/null | awk -F'= ' '/gpu-core-count/{print $2; exit}')
+sil_gpu_cores=$(ioreg -rd1 -c IOAccelerator 2>/dev/null | awk -F'= ' '/gpu-core-count/ && !seen {print $2; seen=1}')
 [[ ${sil_gpu_cores:-} =~ ^[0-9]+$ ]] || sil_gpu_cores=10
 export SIL_RAM_GB="$sil_ram_gb" SIL_GPU_CORES="$sil_gpu_cores" SIL_P_CORES="$dxvk_threads"
 case "$t:$mode" in
@@ -3143,7 +3145,7 @@ if [ "$t" = steam ]; then
           [ -f "$dir/localization.txt.sil-orig" ] || cp -p "$dir/localization.txt" "$dir/localization.txt.sil-orig" 2>/dev/null || true
           bo2_sw=
           if [ -d "$dir/_Language Switcher" ]; then
-            bo2_sw=$(find "$dir/_Language Switcher" -maxdepth 2 -iname 'localization.txt' 2>/dev/null | awk -v lang="$bo2_pick" 'tolower($0) ~ "/" lang "/localization\\.txt$" { print; exit }')
+            bo2_sw=$(find "$dir/_Language Switcher" -maxdepth 2 -iname 'localization.txt' 2>/dev/null | awk -v lang="$bo2_pick" 'tolower($0) ~ "/" lang "/localization\\.txt$" && !seen { print; seen=1 }')
           fi
           if [ -n "$bo2_sw" ] && [ -f "$bo2_sw" ]; then
             cp -f "$bo2_sw" "$dir/localization.txt"

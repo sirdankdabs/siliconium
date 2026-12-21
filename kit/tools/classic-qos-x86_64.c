@@ -12,10 +12,13 @@
  *      QOS_CLASS_USER_INTERACTIVE (relative priority 0) the moment they name
  *      themselves, while leaving background shader-prewarm / cache-save
  *      threads untouched.
- *   2. Rosetta 2 com.apple.rosetta.exceptionserver Tier-0 Mach QoS boost:
- *      On load and once again ~500 ms later (detached one-shot thread that
- *      exits cleanly), scans task_threads(mach_task_self()) using
- *      THREAD_EXTENDED_INFO (plus pthread_from_mach_thread_np fallback) for
+ *   2. Lazy Rosetta 2 com.apple.rosetta.exceptionserver Tier-0 Mach QoS boost:
+ *      Triggered lazily from interposed pthread_setname_np() once Wine/WoW64
+ *      and x87_sidecar_handshake() have finished booting (zero pthread_create
+ *      and zero Mach calls inside __attribute__((constructor)), staying 100%
+ *      fork-safe and single-threaded during x87sidecar Rosetta patching).
+ *      Scans task_threads(mach_task_self()) using THREAD_EXTENDED_INFO (plus
+ *      pthread_from_mach_thread_np fallback) for
  *      "com.apple.rosetta.exceptionserver" and applies unprivileged
  *      THREAD_LATENCY_QOS_POLICY (LATENCY_QOS_TIER_0),
  *      THREAD_THROUGHPUT_QOS_POLICY (THROUGHPUT_QOS_TIER_0),
@@ -53,7 +56,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <time.h>
 
 /* Exported diagnostic state for runtime verification tests. */
 __attribute__((visibility("default"))) int sil_classic_qos_active = 0;
@@ -65,12 +67,15 @@ __attribute__((visibility("default"))) _Atomic int sil_classic_qos_excsrv_kr_lat
 __attribute__((visibility("default"))) _Atomic int sil_classic_qos_excsrv_kr_thr = -1;
 __attribute__((visibility("default"))) _Atomic int sil_classic_qos_excsrv_kr_prec = -1;
 __attribute__((visibility("default"))) _Atomic int sil_classic_qos_excsrv_kr_ext = -1;
-__attribute__((visibility("default"))) _Atomic int sil_classic_qos_deferred_scans = 0;
+__attribute__((visibility("default"))) _Atomic int sil_classic_qos_excsrv_scans = 0;
 
 static pthread_once_t g_cfg_once = PTHREAD_ONCE_INIT;
 static atomic_int g_thread_qos_enabled = 0;
 static atomic_int g_excsrv_qos_enabled = 0;
 static atomic_int g_log_enabled = 0;
+static atomic_int g_excsrv_scan_lock = 0;
+static atomic_int g_excsrv_lazy_tried = 0;
+static atomic_int g_excsrv_render_tried = 0;
 
 static int env_is_zero(const char *name)
 {
@@ -154,10 +159,16 @@ static int is_disallowed_helper(const char *arg)
         "cod4x18_dedrun.exe",
         "steamwebhelper.exe",
         "Steam.exe",
+        "steamerrorreporter.exe",
+        "steamservice.exe",
         "Battle.net.exe",
         "Battle.net Helper.exe",
+        "BlizzardError.exe",
+        "BlizzardBrowser.exe",
         "Agent.exe",
         "plutonium-launcher-win32.exe",
+        "VibeCheck.exe",
+        "VibeCheck",
         "iw4x-launcher.exe",
         "cb-launcher.exe",
         "HMW Launcher.exe",
@@ -236,24 +247,59 @@ static int is_classic_render_thread_name(const char *name)
     return 0;
 }
 
+static void maybe_boost_rosetta_exceptionserver_lazy(int is_render);
+
 static int sil_interposed_pthread_setname_np(const char *name)
 {
     int rc = pthread_setname_np(name);
     ensure_config_init();
-    if (rc == 0 &&
-        atomic_load_explicit(&g_thread_qos_enabled, memory_order_acquire) &&
-        is_classic_render_thread_name(name)) {
+    if (rc != 0) return rc;
+
+    int is_render = is_classic_render_thread_name(name);
+
+    if (atomic_load_explicit(&g_thread_qos_enabled, memory_order_acquire) && is_render) {
         int qrc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-        if (qrc == 0) {
+        int boosted = (qrc == 0);
+        int kr_lat = -1, kr_thr = -1;
+        if (!boosted) {
+            /* Wine ntdll.so threads may reject pthread_set_qos_class_self_np
+             * with EPERM (1) when created with custom scheduling state; fall
+             * back to unprivileged Mach Tier-0 latency/throughput QoS. */
+            mach_port_t self_task = mach_task_self();
+            thread_t self_th = mach_thread_self();
+            thread_latency_qos_policy_data_t lat_pol;
+            lat_pol.thread_latency_qos_tier = LATENCY_QOS_TIER_0;
+            kr_lat = (int)thread_policy_set(
+                self_th, THREAD_LATENCY_QOS_POLICY,
+                (thread_policy_t)&lat_pol, THREAD_LATENCY_QOS_POLICY_COUNT);
+            thread_throughput_qos_policy_data_t thr_pol;
+            thr_pol.thread_throughput_qos_tier = THROUGHPUT_QOS_TIER_0;
+            kr_thr = (int)thread_policy_set(
+                self_th, THREAD_THROUGHPUT_QOS_POLICY,
+                (thread_policy_t)&thr_pol, THREAD_THROUGHPUT_QOS_POLICY_COUNT);
+            (void)mach_port_deallocate(self_task, self_th);
+            if (kr_lat == KERN_SUCCESS || kr_thr == KERN_SUCCESS) {
+                boosted = 1;
+            }
+        }
+        if (boosted) {
             atomic_fetch_add_explicit(&sil_classic_qos_threads_boosted, 1U,
                                       memory_order_relaxed);
         }
         if (atomic_load_explicit(&g_log_enabled, memory_order_relaxed)) {
-            fprintf(stderr, "[classic-qos] elevated thread '%s' -> USER_INTERACTIVE (rc=%d)\n",
-                    name, qrc);
+            if (qrc == 0) {
+                fprintf(stderr, "[classic-qos] elevated thread '%s' -> USER_INTERACTIVE (rc=0)\n",
+                        name);
+            } else {
+                fprintf(stderr,
+                        "[classic-qos] elevated thread '%s' -> Mach Tier-0 fallback (qos_rc=%d lat=%d thr=%d)\n",
+                        name, qrc, kr_lat, kr_thr);
+            }
             fflush(stderr);
         }
     }
+
+    maybe_boost_rosetta_exceptionserver_lazy(is_render);
     return rc;
 }
 
@@ -360,21 +406,44 @@ static int boost_rosetta_exceptionserver(const char *phase)
     return boosted;
 }
 
-static void *deferred_excsrv_boost_thread(void *arg)
+static void maybe_boost_rosetta_exceptionserver_lazy(int is_render)
 {
-    (void)arg;
-    struct timespec ts;
-    ts.tv_sec = 0;
-    ts.tv_nsec = 500000000L; /* 500 ms */
-    (void)nanosleep(&ts, NULL);
+    if (!atomic_load_explicit(&g_excsrv_qos_enabled, memory_order_acquire))
+        return;
+    if (atomic_load_explicit(&sil_classic_qos_excsrv_boosted, memory_order_acquire))
+        return;
 
-    if (atomic_load_explicit(&g_excsrv_qos_enabled, memory_order_acquire)) {
-        (void)boost_rosetta_exceptionserver("deferred");
+    if (is_render) {
+        if (atomic_load_explicit(&g_excsrv_render_tried, memory_order_acquire))
+            return;
+    } else {
+        if (atomic_load_explicit(&g_excsrv_lazy_tried, memory_order_acquire))
+            return;
     }
-    atomic_fetch_add_explicit(&sil_classic_qos_deferred_scans, 1, memory_order_release);
-    return NULL;
+
+    if (atomic_exchange_explicit(&g_excsrv_scan_lock, 1, memory_order_acq_rel) != 0)
+        return;
+
+    if (!atomic_load_explicit(&sil_classic_qos_excsrv_boosted, memory_order_acquire)) {
+        int do_scan = 0;
+        if (is_render && !atomic_load_explicit(&g_excsrv_render_tried, memory_order_relaxed)) {
+            atomic_store_explicit(&g_excsrv_render_tried, 1, memory_order_release);
+            do_scan = 1;
+        } else if (!is_render && !atomic_load_explicit(&g_excsrv_lazy_tried, memory_order_relaxed)) {
+            atomic_store_explicit(&g_excsrv_lazy_tried, 1, memory_order_release);
+            do_scan = 1;
+        }
+        if (do_scan) {
+            (void)boost_rosetta_exceptionserver(is_render ? "render-thread" : "lazy");
+            atomic_fetch_add_explicit(&sil_classic_qos_excsrv_scans, 1, memory_order_release);
+        }
+    }
+
+    atomic_store_explicit(&g_excsrv_scan_lock, 0, memory_order_release);
 }
 
+/* Pure config-only constructor: zero pthread_create, zero Mach/thread calls
+ * before Wine main(), fork(), and x87_sidecar_handshake() finish. */
 __attribute__((constructor))
 static void sil_classic_qos_init(void)
 {
@@ -385,18 +454,6 @@ static void sil_classic_qos_init(void)
         fprintf(stderr, "[classic-qos] armed (thread_qos=%d rosetta_excsrv=%d)\n",
                 sil_classic_qos_thread_qos_enabled, sil_classic_qos_excsrv_enabled);
         fflush(stderr);
-    }
-
-    if (atomic_load_explicit(&g_excsrv_qos_enabled, memory_order_acquire)) {
-        (void)boost_rosetta_exceptionserver("ctor");
-
-        pthread_attr_t attr;
-        if (pthread_attr_init(&attr) == 0) {
-            (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-            pthread_t th;
-            (void)pthread_create(&th, &attr, deferred_excsrv_boost_thread, NULL);
-            (void)pthread_attr_destroy(&attr);
-        }
     }
 }
 
