@@ -2,20 +2,23 @@
 
 ## Unreleased
 
-### DX12 latency, shader spills, and CrossArch Wine 12 runtime
+### DX12 latency, shaders, and Wine 12 runtime
 
-- **Siliconium Metal Reflex (all DX12 titles):** Added clean-room JIT GPU-backpressure pacing (`depth=0` with true Metal 3/4 GPU completion cadence EWMA and bubble-safe slack loop), focus-scoped Mach Tier-0 Low Latency Boost, live `NvAPI_D3D_GetLatency` telemetry, 500 FPS splash-screen clamping (`< 2500 us`), and 500 ms Frame Generation yield. On an M1 Pro (16 GB, macOS 27.3), in-game latency dropped from 56 ms to 39 ms (-17 ms / -30.4%) in Black Ops 7 at -0.11% FPS, from 127 ms to 79 ms (-48 ms / -37.8%) in Modern Warfare 4 Campaign with +7.7% 1% lows and +54% 0.1% lows, and by -0.72 ms at -0.04% FPS in Black Ops: Cold War.
-- **Black Ops 6 Metal Reflex JIT v2 parity:** Unified `libbo6-crossarch-arm64.dylib` with the shared Siliconium Metal Reflex JIT v2 engine while preserving Inv #13 no-double-hook behavior.
-- **Post-Cmd+Tab Direct Scanout recovery (all DX12 titles):** Hardened `dx12-direct-scanout-arm64.m` and `mw4-direct-scanout-arm64.m` with `{0, 250, 750, 1500, 3000} ms` active-guarded retries, `NSWindowDidBecomeKey` / `NSWindowDidBecomeMain` observers, and backing-layer cleanup to prevent `Direct` to `Composited` drops after focus return.
-- **Black Ops 7 and Modern Warfare 4 IR shader-spill defaults:** Enabled verified Apple Silicon IR spill-reduction defaults (`D3DM_MIN_LOD_CLAMP=0`, `SIL_IR_UNALIGNED_TYPED=0`, `SIL_IR_REDUCE_SINCOS=0`, individually env-overridable) with universal DX12 shader cache-tag isolation across BO7, MW4, Cold War, BO6, MW2019, and IW8-Mod. On M1 Pro Astra Malorum, BO7 gained +4.8% FPS with Frame Generation off and +8.2% with Frame Generation on (53.49 to 57.88 FPS), cut >= 1 KB GPU register spills by 25.3% and total spill traffic by 20.6%, and reduced cold map load time from 85 s to 62 s (-27%). On MW4 Campaign, the same defaults added +1.34% FPS and cut app memory by 444 MiB with clean visuals and zero GPU faults. Cold War keeps its default IR settings.
-- **CrossArch Wine 12 Overlay v3 (`build8`):** Rebuilt `crossarch-overlay.tar.xz` on `wine-macfixes-11.23-build8-macos-arm64` with 8 clean-room LGPL-2.1 patches: packed 16+16-bit `msync` wake-skip (cutting BO7 `cerror_nocancel` CPU overhead from 23.72% to 0.92%, -96.1%), dedicated serial `USER_INTERACTIVE` `GCMouse` queue with coalescing, unlocked `crossarch-protect-lock` fast paths, SDL2 `winebus` report coalescing, negative relative `NtSetTimer` clamping, `wineserver` `add_tid` deduplication, CoreAudio native-rate period sizing, and 1-RTT synchronous `sock_send`. Updated Cold War, BO6, MW2019, and IW8-Mod `ntdll.dll` ABI allowlists so full Tier-B hooks stay active on `build8`.
+- **Lower input latency across DX12 games:** Added Siliconium Metal Reflex frame pacing with real GPU timing, active-window low-latency boost, automatic Frame Generation handoff, and live latency reporting across Black Ops 7, Black Ops 6, Modern Warfare 4, Cold War, MW2019, and Warzone (including Rosetta Metal 3 support). On an M1 Pro (16 GB), in-game latency dropped from 56 ms to 39 ms (-30%) in Black Ops 7 and from 127 ms to 79 ms (-38%) in Modern Warfare 4 with smoother 1% and 0.1% lows.
+- **Black Ops 7 and Modern Warfare 4 shader optimizations:** Added Apple Silicon shader optimizations and isolated shader caches across all DX12 games. On an M1 Pro, Black Ops 7 gained +4.8% FPS (+8.2% with Frame Generation on) and cut cold map load times from 85 s to 62 s, while Modern Warfare 4 gained +1.3% FPS and used ~440 MiB less memory.
+- **CrossArch Wine 12 runtime update (`build8`):** Updated the CrossArch Wine 12 runtime for much lower background CPU overhead, smoother mouse and controller input, cleaner audio timing, and faster networking across all CrossArch titles.
+- **Fullscreen Cmd+Tab recovery:** Improved direct fullscreen display recovery after Cmd+Tab across all DX12 games so sessions stay in direct display mode instead of falling back to composited output.
 
-### Classic stack and frame-rate controls
+### Controllers and Steam Library
 
-- **ProMotion / VRR frame-rate cap preset:** Added a `40` FPS option alongside `60`, `80`, `120`, `160`, and `240` FPS in game settings.
-- **WineMetalGL 4.9.1-sil1 (CoD 1 / United Offensive / COD1Plus):** Rebased Siliconium's 3-patch stack onto WineMetalGL 4.9.1 for interval-0 mailbox swaps, `LC_UUID` shader cache keying, resize edge-fill, and `NSScreen` refresh pacing while preserving direct display output, 1.0x HiDPI scaling, Cmd+Tab guards, GPU gamma, and right-stick look.
-- **Rosetta `winemac.so` polish:** Added an integer `CGEventGetIntegerValueField` raw-delta fallback when `IOHIDManager` is inactive, focus-scoped `NSActivityLatencyCritical` (`SIL_FOCUS_LATENCY_CRITICAL=0` opt-out), `__CX_UNIX_*` opt-out promotion, and updated `winemac.so` SHA-256 allowlists in both `kit/launch.sh` and `kit/bo3-modtools.sh`.
-- **Universal classic D3D9 / DX11 / Rosetta QoS shim:** Added `libsil-classic-qos-x86_64.dylib` (`SIL_CLASSIC_QOS=0` opt-out) to elevate `mtld3d` and `DXMT` frame threads to `QOS_CLASS_USER_INTERACTIVE` and boost `com.apple.rosetta.exceptionserver` to Mach Tier-0 QoS without rebuilding Rust or DXMT.
+- **Modern Warfare 4 controller fix:** Disabled bundled `GameInputRedist.dll` by default so PlayStation and other controllers use Direct XInput just like Black Ops 6 and Black Ops 7, and fixed automatic controller aiming so it enables cleanly on existing installs too.
+- **Open Steam Console:** Added an **Open Steam Console** button next to **Open Steam** in the Steam Library to open Steam straight to its Console tab whether Steam is already running or not.
+
+### Classic games and frame-rate controls
+
+- **Classic D3D9, DX11, and Rosetta responsiveness:** Boosted classic graphics and Rosetta runtime thread priority across classic games, including launches through Battle.net and CB Launcher.
+- **CoD 1, United Offensive, and COD1Plus:** Updated WineMetalGL to 4.9.1 with smoother pacing, better resize handling, and updated shader cache keying while keeping direct display output, 1x scaling, and right-stick look.
+- **Rosetta mouse input and `40` FPS preset:** Refined raw mouse fallback and focus priority under Rosetta, and added a `40` FPS option for ProMotion / VRR displays alongside `60`, `80`, `120`, `160`, and `240` FPS.
 
 ## 1.6.2
 
