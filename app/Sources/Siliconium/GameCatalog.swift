@@ -1377,128 +1377,134 @@ struct MW4Graphics: Equatable {
     }
 }
 
-/// Keep these choices in sync with mw19_resolve_engine and sil_iw8_use_{gptk4,fex}.
+/// Keep these choices in sync with mw19_resolve_engine and sil_iw8_crossarch_metal.
 struct IW8Preferences: Equatable {
-    enum Engine: String { case auto, rosetta, crossarch, fex, legacy }
+    enum Engine: String { case auto, rosetta, crossarch }
     enum Buffering: String { case automatic, double = "2", triple = "3" }
     var engine: Engine = .auto
-    var mw19Buffering: Buffering = .automatic
+    var buffering: Buffering = .automatic
     var metal = "auto"
     var metalFX = "auto"
+    var resolution = ""
 
     init() {}
 
     init(_ settings: [String: String], warzone: Bool) {
         let prefix = warzone ? "IW8MOD" : "MW19"
-        let requested = settings["\(prefix)_ENGINE"] ?? "auto"
-        engine = requested == "arm64" ? .crossarch : Engine(rawValue: requested) ?? .auto
         if warzone {
-            // Older versions offered two independent switches.
-            if settings["IW8MOD_GPTK4"] == "0" || engine == .fex {
-                engine = settings["IW8MOD_FEX"] == "0" || engine == .rosetta || engine == .legacy ? .legacy : .fex
-            }
-        } else if engine == .fex || engine == .legacy {
-            engine = .auto
+            // IW8-Mod (Warzone) runs exclusively on Wine 12 ARM64 CrossArch (macOS 27+).
+            // Ignore any legacy IW8MOD_ENGINE / IW8MOD_GPTK4 / IW8MOD_FEX keys.
+            engine = .crossarch
+            resolution = settings["IW8MOD_RES"] ?? ""
+        } else {
+            let requested = settings["\(prefix)_ENGINE"] ?? "auto"
+            engine = requested == "arm64" ? .crossarch : Engine(rawValue: requested) ?? .auto
         }
         if let value = settings["\(prefix)_D3DM_MTL4"], ["0", "1"].contains(value) { metal = value }
         if let value = settings["\(prefix)_METALFX"], ["0", "1"].contains(value) { metalFX = value }
-        if !warzone, let raw = settings["MW19_CA_DRAWABLES"] {
-            mw19Buffering = Buffering(rawValue: raw) ?? .automatic
+        if let raw = settings["\(prefix)_CA_DRAWABLES"] ?? (warzone ? settings["IW8MOD_MAX_DRAWABLES"] : nil) {
+            buffering = Buffering(rawValue: raw) ?? .automatic
         }
     }
 
     func save(to settings: inout [String: String], warzone: Bool) {
         let prefix = warzone ? "IW8MOD" : "MW19"
-        if engine != Self(settings, warzone: warzone).engine {
+        if warzone {
+            // Clear any legacy Rosetta/FEX/drawables/fast-IR switches on save.
+            settings["IW8MOD_ENGINE"] = nil
+            settings["IW8MOD_GPTK4"] = nil
+            settings["IW8MOD_FEX"] = nil
+            settings["IW8MOD_MAX_DRAWABLES"] = nil
+            settings["IW8MOD_FAST_IR"] = nil
+            settings["IW8MOD_RES"] = resolution.isEmpty ? nil : resolution
+        } else if engine != Self(settings, warzone: false).engine {
             settings["\(prefix)_ENGINE"] = engine == .auto ? nil : engine.rawValue
-            if warzone {
-                // A new explicit choice supersedes the old switches.
-                settings["IW8MOD_GPTK4"] = nil
-                settings["IW8MOD_FEX"] = nil
-            }
         }
         settings["\(prefix)_D3DM_MTL4"] = metal == "auto" ? nil : metal
         settings["\(prefix)_METALFX"] = metalFX == "auto" ? nil : metalFX
-        if !warzone {
-            settings["MW19_CA_DRAWABLES"] = mw19Buffering == .automatic ? nil : mw19Buffering.rawValue
-        }
+        settings["\(prefix)_CA_DRAWABLES"] = buffering == .automatic ? nil : buffering.rawValue
     }
 
     static let controllerSetup = "Connect your controller before launch, then select Controller as the input device in the game."
     static let supportedControllers = "DualShock 4, DualSense, DualSense Edge, Xbox, Switch Pro, Joy-Con and 8BitDo controllers over USB or Bluetooth."
     static let controllers = controllerSetup + " Supported models include " + supportedControllers
-    static let versions = "v1.64 (Warzone only) and v1.67 require Apple GPTK 4. Driverless v1.38 (MP + Warzone) and v1.44 can also use FEX + Mullion."
-    static let v138 = "MW2019 v1.38 (Multiplayer + Warzone) uses its own Wine prefix and defaults to Wine ARM64 CrossArch + GPTK 4 (Metal 3) on macOS 27+. Multiplayer and Rebirth Island are supported; Verdansk map loading is still under investigation."
-    static let verdansk = "Let shaders finish installing on the title screen. Verdansk uses its own Wine prefix."
-    static let verdanskFEX = "FEX opened Verdansk faster on a 16 GB M1 Pro, but the game paused for up to six seconds during the drop. Use Rosetta 2 with GPTK 4 for smoother gameplay."
+    static let versions = "Requires macOS 27+ and Apple GPTK 4 (CrossArchitecture). Supports v1.44 (Verdansk), v1.38 (MP + Warzone), v1.64 (Caldera), and v1.67."
+    static let v138 = "MW2019 v1.38 (Multiplayer + Warzone) runs on macOS 27+ with Wine 12 ARM64 CrossArch + Apple GPTK 4 (Metal 3) in its own Wine prefix. Multiplayer and Rebirth Island are supported; Verdansk map loading is still under investigation."
+    static let verdansk = "Runs on macOS 27+ with Wine 12 ARM64 CrossArch + Apple GPTK 4 + Metal Direct scanout in its own Wine prefix. Let shaders finish installing on the title screen."
     static let warzoneWarning = "Caldera can lose its 3D view in v1.64. Siliconium detects v1.67, but gameplay through IW8-Mod is unverified."
 }
 
 enum IW8Runtime: Equatable {
-    case rosetta, crossarch, fex, legacy, needsGPTK4
+    case rosetta, crossarch, needsGPTK4, needsMacOS27
 
-    static func resolve(_ settings: [String: String], warzone: Bool, hasDriver: Bool,
+    static func resolve(_ settings: [String: String], warzone: Bool, hasDriver: Bool = true,
                         nativeKit: Bool, crossArchKit: Bool,
                         buildFamily: IW8BuildFamily = .unknown,
-                        steamMW19: Bool = false) -> Self {
-        let engine = IW8Preferences(settings, warzone: warzone).engine
-        if engine == .crossarch && crossArchKit { return .crossarch }
-        if engine == .auto && crossArchKit && ((warzone && buildFamily == .v138) || (!warzone && steamMW19)) {
-            return .crossarch
+                        steamMW19: Bool = false,
+                        macOSMajor: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion) -> Self {
+        if warzone {
+            guard macOSMajor >= 27 else { return .needsMacOS27 }
+            return crossArchKit ? .crossarch : .needsGPTK4
         }
-        if nativeKit && engine != .fex && engine != .legacy { return .rosetta }
-        guard warzone && !hasDriver else { return .needsGPTK4 }
-        return settings["IW8MOD_FEX"] != "0" && engine != .rosetta && engine != .legacy ? .fex : .legacy
+        let engine = IW8Preferences(settings, warzone: false).engine
+        if engine == .crossarch && crossArchKit { return .crossarch }
+        if engine == .auto && crossArchKit && steamMW19 { return .crossarch }
+        if nativeKit { return .rosetta }
+        return .needsGPTK4
     }
 
-    var needsRosetta: Bool { self == .rosetta || self == .legacy }
+    var needsRosetta: Bool { self == .rosetta }
 
     func verdanskProgress(seconds: Int) -> String? {
-        guard self == .rosetta || self == .crossarch, seconds >= 15 else { return nil }
+        guard self == .crossarch, seconds >= 15 else { return nil }
         let elapsed = "\(seconds / 60) min \(seconds % 60) s"
         return "Opening Verdansk · \(elapsed) elapsed"
     }
 
     func v138Progress(seconds: Int) -> String? {
-        guard self == .rosetta || self == .crossarch, seconds >= 15 else { return nil }
+        guard self == .crossarch, seconds >= 15 else { return nil }
         let elapsed = "\(seconds / 60) min \(seconds % 60) s"
         return "Opening MW2019 1.38 · \(elapsed) elapsed"
     }
 
     var verdanskWarning: String? {
         switch self {
-        case .fex: return IW8Preferences.verdanskFEX
-        case .rosetta, .crossarch: return nil
-        case .legacy, .needsGPTK4: return "For Verdansk, import GPTK 4 and choose Rosetta 2."
+        case .crossarch, .rosetta: return nil
+        case .needsMacOS27: return "Verdansk requires macOS 27 or later with Wine 12 ARM64 CrossArch and Apple GPTK 4."
+        case .needsGPTK4: return "Import the full Apple GPTK 4 disk image (with CrossArchitecture) to play Verdansk."
         }
     }
 
     var v138Warning: String? {
         switch self {
-        case .rosetta, .crossarch: return nil
-        case .fex: return "FEX + Mullion can run Multiplayer and Rebirth Island on v1.38, but match exit transitions can crash. Import Apple GPTK 4 to use Wine ARM64 CrossArch (Metal 3)."
-        case .legacy, .needsGPTK4: return "For MW2019 v1.38, import Apple GPTK 4 to run Wine ARM64 CrossArch (Metal 3) on macOS 27+ or Rosetta 2."
+        case .crossarch, .rosetta: return nil
+        case .needsMacOS27: return "MW2019 v1.38 requires macOS 27 or later with Wine 12 ARM64 CrossArch and Apple GPTK 4."
+        case .needsGPTK4: return "Import the full Apple GPTK 4 disk image (with CrossArchitecture) to play MW2019 v1.38."
         }
     }
 
-    func automaticMetal(macOS: Int, warzone: Bool, isVerdansk: Bool, isV138: Bool = false) -> Int {
+    static var hostMemoryGB: Int {
+        Int(ProcessInfo.processInfo.physicalMemory / 1_073_741_824)
+    }
+
+    func automaticMetal(macOS: Int, warzone: Bool, isVerdansk: Bool, isV138: Bool = false, memoryGB: Int = IW8Runtime.hostMemoryGB) -> Int {
         if self == .crossarch && (!warzone || isVerdansk || isV138) { return 3 }
+        if self == .rosetta && !warzone && memoryGB <= 16 { return 3 }
         return macOS >= 27 ? 4 : 3
     }
 
-    func description(_ preferences: IW8Preferences, macOS: Int, warzone: Bool, isVerdansk: Bool, isV138: Bool = false, steamMW19: Bool = false) -> String {
+    func description(_ preferences: IW8Preferences, macOS: Int, warzone: Bool, isVerdansk: Bool, isV138: Bool = false, steamMW19: Bool = false, memoryGB: Int = IW8Runtime.hostMemoryGB) -> String {
         switch self {
         case .rosetta, .crossarch:
-            let automatic = automaticMetal(macOS: macOS, warzone: warzone, isVerdansk: isVerdansk, isV138: isV138)
+            let automatic = automaticMetal(macOS: macOS, warzone: warzone, isVerdansk: isVerdansk, isV138: isV138, memoryGB: memoryGB)
             let metal = preferences.metal == "auto" ? automatic : (preferences.metal == "1" ? 4 : 3)
             let engine = self == .crossarch
-                ? ((isV138 || steamMW19) ? "CrossArch · Wine 12" : "CrossArch (experimental)")
+                ? ((warzone || steamMW19) ? "CrossArch · Wine 12" : "CrossArch (experimental)")
                 : "Rosetta 2"
-            let scanout = (self == .crossarch && steamMW19) ? " · Direct" : ""
+            let scanout = (self == .crossarch && (warzone || steamMW19)) ? " · Direct" : ""
             return "\(engine) · GPTK 4 · Metal \(metal)" + (preferences.metalFX == "0" ? "" : " · MetalFX") + scanout
-        case .fex: return "FEX + Mullion" + (preferences.metalFX == "1" ? " · MetalFX" : "")
-        case .legacy: return "Legacy Rosetta 2"
-        case .needsGPTK4: return "GPTK 4 required"
+        case .needsGPTK4: return warzone ? "GPTK 4 CrossArch required" : "GPTK 4 required"
+        case .needsMacOS27: return "macOS 27 required"
         }
     }
 }
@@ -1509,6 +1515,7 @@ enum IW8Runtime: Equatable {
 /// name (read by launch.sh), `offValue` what turns it off.
 struct Patch: Identifiable {
     let key: String
+    var legacyKey: String? = nil
     var offValue = "0"
     var onValue = "1"
     var defaultOn = true
@@ -1516,6 +1523,29 @@ struct Patch: Identifiable {
     let info: String
     let games: Set<Game>
     var id: String { key }
+
+    func isEnabled(in settings: [String: String]) -> Bool {
+        if let v = settings[key], !v.isEmpty { return v != offValue }
+        if let legacyKey, let v = settings[legacyKey], !v.isEmpty { return v != offValue }
+        return defaultOn
+    }
+
+    func apply(_ desired: Bool, to settings: inout [String: String]) {
+        if let legacyKey { settings[legacyKey] = nil }
+        if !defaultOn {
+            if key == "MWR_PRELOAD" {
+                if desired {
+                    settings[key] = onValue
+                } else if settings[key] != nil {
+                    settings[key] = offValue
+                }
+            } else {
+                settings[key] = desired ? onValue : nil
+            }
+        } else {
+            settings[key] = desired ? nil : offValue
+        }
+    }
 }
 
 extension Patch {
@@ -1530,7 +1560,7 @@ extension Patch {
               games: [.waw, .bo1, .bo2, .iw5, .iw4, .horizonmw, .ownFiles, .boiii]),
         Patch(key: "RUMBLE_FIX", title: "Controller vibration without input delay",
               info: "Every vibration command is a round trip to the controller, and Wine made the controller's input wait for it twice: in XInput (the game waited too) and in its HID bus driver (winebus), which held the device lock during the write and so held back every stick and button report. Aiming and shooting lagged whenever the controller rumbled. Ours sends vibration from its own thread and writes it without blocking input.",
-              games: [.waw, .bo1, .bo2, .iw5, .iw4, .horizonmw, .iw8mod, .ownFiles, .boiii]),
+              games: [.waw, .bo1, .bo2, .iw5, .iw4, .horizonmw, .ownFiles, .boiii]),
         Patch(key: "RAW_INPUT", title: "Raw mouse input",
               info: "Reads the mouse directly, without macOS pointer acceleration or smoothing, so aim follows your hand 1:1.",
               games: [.waw, .bo1, .bo2, .ownFiles]),
@@ -1542,7 +1572,7 @@ extension Patch {
               games: [.waw, .bo1, .bo2, .iw5, .iw4, .cod4x, .ownFiles, .boiii]),
         Patch(key: "HIDE_ON_CMDTAB", title: "Hide fullscreen game on Cmd+Tab",
               info: "Automatically hides fullscreen games when you switch to another app so your desktop stays clean. Turn off if you want to capture or stream the game window directly in Discord's Applications tab or OBS.",
-              games: [.waw, .bo1, .bo2, .iw5, .iw4, .cod4x, .iw7mod, .horizonmw, .iw8mod, .ownFiles, .boiii]),
+              games: [.waw, .bo1, .bo2, .iw5, .iw4, .cod4x, .iw7mod, .horizonmw, .ownFiles, .boiii]),
         Patch(key: "D3D9_MTLD3D", title: "Direct Metal renderer (mtld3d)",
               info: "Translates Direct3D 9 straight to Apple Metal instead of Vulkan/MoltenVK (patched mtld3d v0.15.5, macOS 15+). Uses up to 45% less memory, loads shader caches in under a second, keeps HiDPI sharp on scaled displays, and reduces GPU frame times. Turn off to fall back to DXVK + MoltenVK.",
               games: [.waw, .bo1, .iw5, .iw4, .cod4x, .ownFiles]),
@@ -1591,7 +1621,7 @@ extension Patch {
               info: "Starts Black Ops II with a blank hardware profile so it detects settings Apple GPUs support (otherwise it can pick 8x MSAA, which they do not have).",
               games: [.bo2, .ownFiles]),
         Patch(key: "BO2_XAUDIO", title: "Gunfire sound fix",
-              info: "Uses the XAudio2 from the game's own DirectX redistributable: with Wine's, Black Ops II Zombies and Multiplayer play no gunfire and most weapon sounds on some Macs. Also used by Steam's Black Ops II Zombies and Multiplayer.",
+              info: "Uses native XAudio2 2.7 from the game's own DirectX redistributable so audio initializes reliably and gunfire plays on every Mac. Also used by Steam and Own Files Black Ops II (Campaign, Zombies and Multiplayer).",
               games: [.bo2]),
         // Modern Warfare 3 (Direct3D 9)
         Patch(key: "IW5_GRAPHICS", title: "Full-detail first start",
@@ -1630,7 +1660,7 @@ extension Patch {
               games: [.waw, .bo1, .iw5, .iw4]),
         Patch(key: "CURSOR_FIX", title: "Smooth frame rate with fast mice (macOS 26+)",
               info: "On macOS 26 and later, hiding the cursor makes every frame wait on mouse movement, so a 1000 Hz mouse lowered the frame rate. Black Ops II's invisible-cursor fix is applied to this game too. No effect on macOS 15.",
-              games: [.waw, .bo1, .iw5, .iw4, .horizonmw, .iw8mod, .ownFiles, .boiii]),
+              games: [.waw, .bo1, .iw5, .iw4, .horizonmw, .ownFiles, .boiii]),
         Patch(key: "IW6_TUNE", title: "Apple GPU tuning (Ghosts)",
               info: "Ghosts never loads NVIDIA's HBAO+, TXAA and APEX libraries (NVIDIA-only), and starts once with tessellation and motion blur off, the heaviest work for Apple GPUs. The game's options can turn them back on.",
               games: [.ownFiles]),
@@ -1690,36 +1720,33 @@ extension Patch {
         Patch(key: "HMW_FRAME_PACING", title: "Frame pacing",
               info: "DXMT spaces frames evenly at the frame-rate cap (your display's refresh rate by default).",
               games: [.horizonmw]),
-        // IW8-Mod (MW2019 Warzone)
-        Patch(key: "IW8MOD_BINK_FIX", title: "Bink2 cutscene corruption fix (GPTK 4)",
-              info: "Patches bink2w64.dll in memory at runtime (never modifies game files) when running on GPTK 4 to use synchronous CPU decoding, eliminating pixelated colored macroblocks in intro and loading videos.",
+        // IW8-Mod (MW2019 Warzone — Wine 12 ARM64 CrossArch + GPTK 4)
+        Patch(key: "IW8MOD_BINK_FIX", title: "Reduce colored blocks in cutscenes (Bink 2)",
+              info: "Patches bink2w64.dll in memory at runtime (never modifies game files) to use synchronous CPU decoding, eliminating pixelated colored macroblocks in intro and loading videos.",
               games: [.iw8mod]),
-        Patch(key: "IW8MOD_RETINA_SCALE", title: "1x logical resolution on Retina displays (FEX)",
-              info: "Passes --render-percent 50 to wsd on 2x Retina displays so the game sees your desktop's 1x resolution (e.g. 1920x1080 on a 4K screen) with crisp 100% Render Resolution instead of 4x Retina pixels. Greatly improves FPS and cuts swapchain VRAM by 4x.",
+        Patch(key: "IW8MOD_D3DM_FAST_IR", legacyKey: "IW8MOD_FAST_IR", defaultOn: false,
+              title: "Experimental fast D3DMetal IR (may flicker)",
+              info: "Disables D3DMetal shader bounds, position-invariance, and NaN/Inf clamping passes for slightly higher GPU FPS using a separate shader cache. Leave off (recommended) to prevent in-map texture flickering and shiny black/cyan pixel blocks on faces and bright lights.",
               games: [.iw8mod]),
-        Patch(key: "IW8MOD_PERF_TUNE", title: "Apple silicon performance and memory tuning",
-              info: "Adapts rendering to the GPU, performance cores and memory on your Mac. With GPTK 4, Verdansk keeps your texture streaming and NVIDIA Reflex choices. The low-memory preset limits streaming on Caldera. Siliconium answers No to the English “Set Optimal Settings?” prompt on GPTK 4 to keep your preset.",
+        Patch(key: "IW8MOD_PERF_TUNE", title: "Hardware-adaptive Apple Silicon preset",
+              info: "Adapts rendering, textures, shadows, worker threads, and VRAM budget to your Mac. Verdansk keeps your texture streaming and NVIDIA Reflex choices; the low-memory preset limits streaming on Caldera. Siliconium automatically answers No to the English “Set Optimal Settings?” prompt to keep your preset.",
               games: [.iw8mod]),
         Patch(key: "IW8MOD_BORDERLESS", title: "Borderless fullscreen",
-              info: "Uses the borderless fullscreen setting in the game profile on GPTK 4 and FEX.",
+              info: "Uses borderless fullscreen in the game profile to keep Metal Direct scanout and clean Cmd+Tab active.",
               games: [.iw8mod]),
-        Patch(key: "IW8MOD_HIDE_CONSOLE", title: "Auto-hide IW8-Mod console for Dock restore (FEX)",
-              info: "Automatically hides the secondary iw8-mod console window once Modern Warfare's 3D window opens so macOS Direct scanout works and clicking IW8-Mod in the Dock always restores a minimized game window.",
-              games: [.iw8mod]),
-        Patch(key: "IW8MOD_NOP_FIX", title: "Rosetta 2 compatibility fixes",
-              info: "Enables the HINT_NOP workaround for GPTK 4 on Rosetta 2. The legacy Rosetta engine also handles D3DMetal timing errors. Leave this enabled for both engines.",
-              games: [.iw8mod]),
-        Patch(key: "IW8MOD_D3DMETAL", title: "DirectX 12 via Apple D3DMetal (fallback)",
-              info: "Used when FEX mode is turned off. Overlays CrossOver's Apple D3DMetal libraries (d3d12.dll, dxgi.dll, D3DMetal.framework) into IW8-Mod's Rosetta engine clone so DX12 translates to Metal.",
-              games: [.iw8mod]),
-        Patch(key: "IW8MOD_AVX", title: "Advertise AVX to Rosetta 2",
-              info: "Makes AVX instructions available to Modern Warfare and IW8-Mod when running through Rosetta 2.",
-              games: [.iw8mod]),
-        Patch(key: "IW8MOD_DISPLAY_MODE", title: "Native display mode in fullscreen",
-              info: "Switches to a 1x display mode while the game runs through Wine and restores your desktop on exit.",
+        Patch(key: "IW8MOD_MIC_CAPTURE", defaultOn: false,
+              title: "Allow microphone input (disables Direct scanout)",
+              info: "Siliconium suppresses CoreAudio microphone enumeration by default on CrossArch to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on if you need voice chat.",
               games: [.iw8mod]),
         Patch(key: "IW8MOD_REFLEX_SLEEP", title: "Reflex Sleep FPS pacing (GPTK 4)",
-              info: "Paces frames when the game requests NVIDIA Reflex sleep caps (menus and unfocused windows) on GPTK 4. Turn off if troubleshooting frame pacing or a future GPTK update.",
+              info: "Paces frames when the game requests NVIDIA Reflex sleep caps (such as 60 FPS menus and 5 FPS unfocused windows) on GPTK 4. Turn off if troubleshooting frame pacing or a future GPTK update.",
+              games: [.iw8mod]),
+        Patch(key: "IW8MOD_HUD", defaultOn: false,
+              title: "Metal Performance HUD",
+              info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Call of Duty: Warzone.",
+              games: [.iw8mod]),
+        Patch(key: "IW8MOD_DISPLAY_MODE", title: "Smart display mode in fullscreen",
+              info: smartDisplayInfo,
               games: [.iw8mod]),
         Patch(key: "BOIII_SAFE_LUA", title: "Ask before unsafe Lua",
               info: "Some Workshop mods and modded servers use \"unsafe\" Lua functions: reading and writing files, running system commands, loading DLLs. boiii asks first (\"Unsafe Lua Function Called\"). If a mod needs them and the question gets in its way, turn this off: boiii then starts with -unsafe-lua and lets them run without asking. The risk: any mod from any server can then use them, and under Wine that reaches your whole Mac (drive Z:). Only turn it off if you trust the servers and mods you play.",
@@ -1846,8 +1873,8 @@ struct SteamTitlePatch: Identifiable {
                 x87,
                 SteamTitlePatch(key: "BO2_HW_PROFILE", title: "Safe hardware profile",
                     info: "Starts Black Ops II with an Apple GPU-safe hardware profile (avoids unsupported 8x MSAA)."),
-                SteamTitlePatch(key: "BO2_XAUDIO", title: "Gunfire sound fix (Zombies & MP)",
-                    info: "Uses native XAudio2 2.7 so gunfire and weapon sounds play reliably on every Mac."),
+                SteamTitlePatch(key: "BO2_XAUDIO", title: "Gunfire sound fix (Campaign, Zombies & MP)",
+                    info: "Uses native XAudio2 2.7 so Campaign audio initializes cleanly and gunfire and weapon sounds play reliably on every Mac."),
                 SteamTitlePatch(key: "BO2_SHARED_CACHE", title: "Share DXMT shader cache with Plutonium",
                     info: "Reuses compiled DXMT shaders between Steam's Black Ops II and Plutonium so maps do not start cold."),
                 SteamTitlePatch(key: "BO2_ASYNC", title: "Background shader compilation (DXMT)",
@@ -2016,7 +2043,7 @@ struct SteamTitlePatch: Identifiable {
                 SteamTitlePatch(key: "MW4_D3DM_FAST_IR", defaultOn: false, title: "Experimental fast D3DMetal IR (may corrupt icons)",
                     info: "Disables D3DMetal shader bounds, position-invariance, and NaN/Inf clamping passes using a separate shader cache. Turning bounds checks off can corrupt in-game button prompt icons and material colors; leave off (recommended)."),
                 SteamTitlePatch(key: "MW4_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
-                    info: "Sets graphics and audio defaults for your Mac on first setup. To prevent lighting glitches on faces and eyes, Siliconium keeps Shader Quality, Shading Quality and lighting guards safely configured at every launch, even with this preset off. Metal and audio compatibility fixes also stay active."),
+                    info: "Sets graphics and audio defaults for your Mac on first setup while preserving your in-game atmosphere and reflection tweaks. To prevent lighting glitches on faces and eyes, Siliconium keeps Shader Quality, Shading Quality, and core stability guards safely configured at every launch, even with this preset off. Metal and audio compatibility fixes also stay active."),
                 SteamTitlePatch(key: "MW4_MIC_CAPTURE", defaultOn: false, title: "Allow microphone input (disables Direct scanout)",
                     info: "Modern Warfare 4 Campaign is offline, so Siliconium suppresses CoreAudio microphone enumeration by default to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on only if you need microphone input."),
                 SteamTitlePatch(key: "MW4_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",

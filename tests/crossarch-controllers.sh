@@ -145,9 +145,9 @@ for f in "${reg_files[@]}"; do
     grep -Fq "Services\\winebus\\Devices\\$vp]" "$f" || fail "$f missing Hidraw=0 key for $vp"
   done
 done
-# Verify BOTH CrossArch and Rosetta winebus blocks in iw8mod.sh have DisableHidraw=1
-[ "$(grep -Fc '"DisableHidraw"=dword:00000001' "$kit/tools/iw8mod.sh")" -ge 2 ] ||
-  fail "iw8mod.sh must set DisableHidraw=1 in both CrossArch and Rosetta registry blocks"
+# Verify IW8-Mod CrossArch-only winebus registry block has DisableHidraw=1 (single lane; Rosetta removed)
+[ "$(grep -Fc '"DisableHidraw"=dword:00000001' "$kit/tools/iw8mod.sh")" -eq 1 ] ||
+  fail "iw8mod.sh must set DisableHidraw=1 in its single CrossArch registry block"
 
 # Verify wineserver pre-launch restart parity (mw4 + bo6 stop before start; coldwar preserves T9 server)
 awk '/mw4_stop_wineserver "\$WINESERVER"/{s=NR} /mw4_start_wineserver$/{if (s && NR-s<=2) ok=1} END{exit !ok}' "$kit/mw4.sh" ||
@@ -158,9 +158,9 @@ if grep -q 'coldwar_stop_wineserver' "$kit/coldwar.sh" && awk 'NR>45 && /coldwar
   fail "coldwar.sh must NOT stop wineserver before launch (would break T9 Mod Manager)"
 fi
 
-# Verify SIL_REFLEX_APP isolation for MW19 vs IW8-Mod, and BO6 does not double-inject standalone Reflex dylib
+# Verify SIL_REFLEX_APP isolation for MW19 (2 lanes) vs IW8-Mod (CrossArch-only 1 lane), and BO6 does not double-inject standalone Reflex dylib
 [ "$(grep -Fc 'SIL_REFLEX_APP=mw19' "$kit/mw19.sh")" -ge 2 ] || fail "mw19.sh missing SIL_REFLEX_APP=mw19 on both lanes"
-[ "$(grep -Fc 'SIL_REFLEX_APP=iw8mod' "$kit/tools/iw8mod.sh")" -ge 2 ] || fail "iw8mod.sh missing SIL_REFLEX_APP=iw8mod on both lanes"
+[ "$(grep -Fc 'SIL_REFLEX_APP=iw8mod' "$kit/tools/iw8mod.sh")" -eq 1 ] || fail "iw8mod.sh missing SIL_REFLEX_APP=iw8mod on its CrossArch lane"
 if grep -Fq 'libdx12-reflex-sleep-arm64.dylib' "$kit/bo6.sh"; then
   fail "bo6.sh must not inject libdx12-reflex-sleep-arm64.dylib alongside libbo6-crossarch-arm64.dylib"
 fi
@@ -251,12 +251,12 @@ aim_players="$aim_pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty
 aim_sub="$aim_players/76561198000000001"
 mkdir -p "$aim_players"
 aim_file="$aim_sub/g.cod26.1.0.l.txt"
-# Case 1: Fresh prefix Launch #1 (no profile dirs exist yet, even if s.1.0.cod26.txt stamps .sil-mw4-preset-v6)
+# Case 1: Fresh prefix Launch #1 (no profile dirs exist yet, even if s.1.0.cod26.txt stamps .sil-mw4-preset-v7)
 #         establishes .sil-mw4-aim-per-profile-v1; a newly created post-baseline profile dir without
 #         g.cod26.1.0.l.txt yet must NOT burn $aim_sub/.sil-mw4-aim-auto-v1 before the config exists.
 printf '1\n\nShaderQuality@0;19450;7764 = Low\nShadingQuality@0;14472;11445 = Low\n' > "$aim_players/s.1.0.cod26.txt"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
-[ -f "$aim_pfx/.sil-mw4-preset-v6" ] || fail "MW4 Launch #1 did not stamp graphics preset"
+[ -f "$aim_pfx/.sil-mw4-preset-v7" ] || fail "MW4 Launch #1 did not stamp graphics preset"
 [ -f "$aim_pfx/.sil-mw4-aim-per-profile-v1" ] || fail "MW4 Launch #1 did not write per-profile baseline marker"
 mkdir -p "$aim_sub"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
@@ -399,7 +399,7 @@ aim_notune_sub="$aim_notune_players/76561198000000003"
 mkdir -p "$aim_notune_players"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_notune" 1920 1080 16 16 8 1 1 1 1 auto 0 160
 [ -f "$aim_notune/.sil-mw4-aim-per-profile-v1" ] || fail "MW4 perf_tune=0 Launch #1 missing per-profile marker"
-[ ! -e "$aim_notune/.sil-mw4-preset-v6" ] || fail "MW4 perf_tune=0 unexpectedly stamped preset-v6"
+[ ! -e "$aim_notune/.sil-mw4-preset-v7" ] || fail "MW4 perf_tune=0 unexpectedly stamped preset-v7"
 mkdir -p "$aim_notune_sub"
 printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_notune_sub/g.cod26.1.0.l.txt"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_notune" 1920 1080 16 16 8 1 1 1 1 auto 0 160

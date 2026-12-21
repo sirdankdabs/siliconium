@@ -7,7 +7,18 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/iw8mod.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 home="$tmp/test home"
 . "$kit/tools/iw8mod.sh"
-IW8MOD_ENGINE=auto IW8MOD_GPTK4=1 IW8MOD_FEX=1
+# Stage a complete strict CrossArch GPTK 4 fixture so sil_iw8_use validates platform + folder.
+export IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3
+mkdir -p "$iw8_gptk4_fw/Versions/A" "$iw8_gptk4_ca_fw/Versions/A" \
+  "$iw8_gptk4_dir/external" "$iw8_gptk4_dir/wine/aarch64-unix" "$iw8_gptk4_dir/wine/aarch64-windows"
+printf 'stub\n' > "$iw8_gptk4_fw/Versions/A/D3DMetal"
+printf 'stub\n' > "$iw8_gptk4_ca_fw/Versions/A/CrossArchitecture"
+printf 'stub\n' > "$iw8_gptk4_dir/external/libd3dshared.dylib"
+printf 'stub\n' > "$iw8_gptk4_dir/wine/aarch64-unix/libcrossarchitecture.so"
+printf 'stub\n' > "$iw8_gptk4_dir/wine/aarch64-windows/libcrossarchitecture.dll"
+printf 'stub\n' > "$iw8_gptk4_dir/wine/aarch64-windows/d3d12.dll"
+printf 'stub\n' > "$iw8_gptk4_dir/wine/aarch64-windows/d3d12core.dll"
+printf 'stub\n' > "$iw8_gptk4_dir/wine/aarch64-windows/dxgi.dll"
 v144="$tmp/driverless"
 v164="$tmp/WZ Only"
 v167="$tmp/Steam"
@@ -20,9 +31,7 @@ reject() {
   if "$@"; then echo "Unexpected success: $*" >&2; exit 1; fi
 }
 check_paths() {
-  test "$iw8_gptk4_prefix" = "$home/prefix-iw8$1"
   test "$iw8_ca_prefix" = "$home/prefix-iw8-crossarch$1"
-  test "$iw8_fex_prefix" = "$home/prefix-iw8-fex$1"
   test "$iw8_cache_id" = "io.siliconium.iw8mod$2"
   test "$iw8_profile_version" = "$3"
 }
@@ -52,11 +61,13 @@ bundled_client="$kit/payload/iw8mod/version.dll"
 test -s "$bundled_client"
 (
   incomplete="$tmp/incomplete kit"
-  mkdir -p "$incomplete/tools" "$incomplete/payload/iw8mod/lua_addon/ui"
+  mkdir -p "$incomplete/tools" "$incomplete/payload/iw8mod/lua_addon/ui" "$incomplete/payload/bo7"
   cp "$kit/tools/iw8-defaults.py" "$incomplete/tools/"
   cp "$kit/payload/iw8mod/Bots.gsc" "$incomplete/payload/iw8mod/"
   cp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$incomplete/payload/iw8mod/lua_addon/ui/"
+  printf 'ov\n' > "$incomplete/payload/bo7/crossarch-overlay.tar.xz"
   kit="$incomplete"
+  iw8_ca_overlay="$incomplete/payload/bo7/crossarch-overlay.tar.xz"
   reject sil_iw8_use "$v144"
   [[ "$iw8_error" == *version.dll* && ! -e "$v144/version.dll" ]]
   # A same-size copy with a changed byte must fail the checksum.
@@ -94,7 +105,7 @@ test ! -e "$tmp/absent"
 mv "$tmp/client" "$client"
 echo 'PASS IW8 active manifest, BOM, size limit and invalid client guards'
 
-# The bootstrap file alone does not make a driverless build require GPTK 4.
+# Driverless 1.44 launches on CrossArch without requiring brynhildr.sys and parses _StartGame.bat.
 touch "$v144/bootstrap.data.bin"
 printf '%s\r\n' 'start "" "ModernWarfare.exe" --test %*' > "$v144/_StartGame.bat"
 sil_iw8_use "$v144"
@@ -102,11 +113,10 @@ test "$(find "$v144" -maxdepth 1 -iname version.dll)" = "$client"
 test "$(cat "$client")" = fixture
 check_paths -144 .144 1.44.0
 [ -z "$iw8_driver_path" ] && [ "${iw8_args[*]}" = --test ] || exit 1
-sil_iw8_use_fex
 reject sil_iw8_use "$tmp/missing"
 test -z "$iw8_dir"
 check_paths '' '' 1.64.5
-echo 'PASS IW8 1.44 driverless fallback and launch arguments'
+echo 'PASS IW8 1.44 CrossArch launch arguments and missing-folder reset'
 
 # Use a real script copy, independent of the kit, the prefix and the tuning
 # toggles. Recreate missing and empty files, auto-upgrade unmodified legacy
@@ -245,25 +255,28 @@ PY
 touch "$v164/brynhildr.sys" "$v167/Brynhildr.sys"
 printf '\0atvi-brynhildr\0' > "$v164/bootstrap.data.bin"
 printf '\0atvi-brynhildr_steam_iw8\0' > "$v167/bootstrap.data.bin"
+# Platform & strict CrossArch GPTK 4 hard gate: reject Intel, macOS < 27, or missing CrossArch DLLs before modifying game folder.
+(
+  mv "$iw8_gptk4_dir/wine/aarch64-windows/d3d12core.dll" "$tmp/d3d12core.bak"
+  for d in "$v164" "$v167"; do
+    reject sil_iw8_use "$d"
+    [[ "$iw8_error" == *'CrossArchitecture'* ]]
+    [[ ! -e "$d/.iw8-mod" && ! -e "$d/version.dll" ]]
+  done
+  mv "$tmp/d3d12core.bak" "$iw8_gptk4_dir/wine/aarch64-windows/d3d12core.dll"
+  IW8MOD_MACOS_VERSION=26.9 reject sil_iw8_use "$v164"
+  [[ "$iw8_error" == *'macOS 27'* && ! -e "$v164/version.dll" ]]
+  IW8MOD_ARCH=x86_64 reject sil_iw8_use "$v164"
+  [[ "$iw8_error" == *'Apple Silicon'* && ! -e "$v164/version.dll" ]]
+)
+# With complete CrossArch GPTK 4 on macOS 27+, stale IW8MOD_ENGINE=rosetta|fex|legacy is ignored cleanly.
 for d in "$v164" "$v167"; do
-  if sil_iw8_use "$d"; then echo "Accepted missing GPTK 4 for $d" >&2; exit 1; fi
-  [[ "$iw8_error" == *'GPTK 4'* ]]
-  [[ ! -e "$d/.iw8-mod" && ! -e "$d/version.dll" ]]
-done
-
-mkdir -p "$iw8_gptk4_fw" "$iw8_gptk4_dir/external" "$iw8_gptk4_dir/wine/x86_64-windows"
-touch "$iw8_gptk4_fw/D3DMetal" "$iw8_gptk4_dir/external/libd3dshared.dylib" \
-  "$iw8_gptk4_dir/wine/x86_64-windows/d3d12.dll"
-for d in "$v164" "$v167"; do
-  sil_iw8_use "$d"
+  IW8MOD_ENGINE=rosetta IW8MOD_FEX=1 IW8MOD_GPTK4=0 sil_iw8_use "$d"
   cmp "$bundled_client" "$d/version.dll"
   cmp "$kit/payload/iw8mod/Bots.gsc" "$d/.iw8-mod/custom_scripts/Bots.gsc"
   cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$d/.iw8-mod/assets/lua_addon/ui/LUIRoot.lua"
   check_paths '' '' 1.64.5
   [ -f "$iw8_driver_path" ]
-  [ "$(sil_iw8_resolve_engine)" = rosetta ]
-  if IW8MOD_ENGINE=fex sil_iw8_use "$d"; then echo 'Accepted FEX with driver' >&2; exit 1; fi
-  if IW8MOD_ENGINE=legacy sil_iw8_use "$d"; then echo 'Accepted legacy with driver' >&2; exit 1; fi
 done
 [[ ! "$v164/version.dll" -ef "$v167/version.dll" ]]
 test "$(cat "$client")" = fixture
@@ -278,229 +291,47 @@ printf '%s\n' 'driver_name = "atvi-brynhildr"' > "$v164/start_game_.py"
 sil_iw8_use "$v144"
 [ -z "$iw8_driver_path" ]
 check_paths -144 .144 1.44.0
-echo 'PASS IW8 1.64 / 1.67 GPTK 4 requirement and service selection'
+echo 'PASS IW8 macOS 27+ strict CrossArch gate, stale Rosetta/FEX ignore, and 1.64/1.67 driver selection'
 
 mkdir "$v164/drive_c"
-for pfx in "$iw8_gptk4_prefix" "$iw8_ca_prefix" "$iw8_fex_prefix" "$iw8_fex_prefix.linuxhost-home"; do
-  for link in "$pfx" "$pfx/drive_c"; do
-    ln -s "$v164" "$link"
-    reject sil_iw8_link_game "$pfx"
-    (
-      case "$pfx" in
-        "$iw8_ca_prefix") sil_iw8_has_gptk4_crossarch() { return 0; }; IW8MOD_ENGINE=crossarch ;;
-        "$iw8_fex_prefix"*) IW8MOD_ENGINE=fex ;;
-        *) IW8MOD_ENGINE=rosetta ;;
-      esac
-      reject sil_iw8_use "$v144"
-      [[ "$iw8_error" == *"linked Wine prefix"* ]]
-      if [ "$IW8MOD_ENGINE" = rosetta ]; then IW8MOD_ENGINE=fex; else IW8MOD_ENGINE=rosetta; fi
-      sil_iw8_use "$v144"
-      [ "$iw8_fex_data" = "$iw8_fex_dir/verdansk" ]
-    )
-    rm "$link"
-    mkdir "$link"
-  done
+for link in "$iw8_ca_prefix" "$iw8_ca_prefix/drive_c"; do
+  ln -s "$v164" "$link"
+  reject sil_iw8_link_game "$iw8_ca_prefix"
+  reject sil_iw8_use "$v144"
+  [[ "$iw8_error" == *"linked Wine prefix"* ]]
+  rm "$link"
+  mkdir "$link"
 done
-dest="$iw8_gptk4_prefix/drive_c/iw8mod"
+sil_iw8_use "$v144"
+dest="$iw8_ca_prefix/drive_c/iw8mod"
 ln -s "$v164" "$dest"
-sil_iw8_link_game "$iw8_gptk4_prefix"
+sil_iw8_link_game "$iw8_ca_prefix"
 [[ -L "$dest" && "$dest" -ef "$v144" ]]
 rm "$dest"
 mkdir "$dest"
-reject sil_iw8_link_game "$iw8_gptk4_prefix"
+reject sil_iw8_link_game "$iw8_ca_prefix"
 test -z "$(ls -A "$dest")"
-echo 'PASS IW8 prefix isolation and game links'
+echo 'PASS IW8 CrossArch prefix isolation and game links'
 
-cache="$tmp/Metal cache"
-id="$iw8_cache_id.rosetta.mtl1"
-shaders="$cache/$id/d3dm/ModernWarfare.exe/shaders.cache"
-pipeline="$shaders/local/pipeline_cache.bin"
-mkdir -p "$shaders/local" "$tmp/other"
-touch "$pipeline" "$shaders/local/keep" "$tmp/other/pipeline_cache.bin"
-ln -s "$tmp/other" "$shaders/linked"
-mkdir "$shaders/broken"
-ln -s "$tmp/absent" "$shaders/broken/pipeline_cache.bin"
-ln -s "$cache" "$tmp/alias"
-sil_iw8_refresh_cache "$tmp/alias/" "$id"
-(cd "$tmp"; sil_iw8_refresh_cache "Metal cache" "$id")
-ln -s "$cache/$id" "$cache/$iw8_cache_id.rosetta.mtl0"
-sil_iw8_refresh_cache "$cache" "$iw8_cache_id.rosetta.mtl0"
-sil_iw8_paths
-sil_iw8_refresh_cache "$cache" "$id"
-sil_iw8_paths 144
-ln -s "$tmp/absent" "$shaders/.sil-skip-tess-v1"
-sil_iw8_refresh_cache "$cache" "$id"
-test -f "$pipeline"
-rm "$shaders/.sil-skip-tess-v1"
-sil_iw8_refresh_cache "$cache" "$id"
-[[ ! -e "$pipeline" && -f "$shaders/local/keep" && -f "$tmp/other/pipeline_cache.bin" ]]
-test -L "$shaders/broken/pipeline_cache.bin"
-touch "$pipeline"
-sil_iw8_refresh_cache "$cache" "$id"
-test -f "$pipeline"
-
-# Metal creates the cache during the first game session. Cleanup marks it
-# without purging the pipelines compiled with tessellation skipping enabled.
-fresh="$iw8_cache_id.rosetta.mtl4"
-tree="$cache/$fresh/d3dm/ModernWarfare.exe/shaders.cache"
-stamp="$tree/.sil-skip-tess-v1"
-bin="$tree/gpu/pipeline_cache.bin"
-test -z "$(sil_iw8_refresh_cache "$cache" "$fresh" off)"
-pending=$(sil_iw8_refresh_cache "$cache" "$fresh" on)
-[[ "$pending" = "$fresh" && ! -e "$cache/$fresh" ]]
-ln -s "$tmp/absent" "$cache/$fresh"
-test -z "$(sil_iw8_refresh_cache "$cache" "$fresh" on)"
-sil_iw8_refresh_cache "$cache" "$pending" mark
-[[ -L "$cache/$fresh" && ! -e "$tmp/absent" ]]
-rm "$cache/$fresh"
-mkdir -p "$tree/gpu"
-printf first > "$bin"
-ln -s "$tmp/absent" "$stamp"
-sil_iw8_refresh_cache "$cache" "$pending" mark
-sil_iw8_refresh_cache "$cache" "$fresh" off
-[[ -L "$stamp" && ! -e "$tmp/absent" ]]
-rm "$stamp"
-sil_iw8_refresh_cache "$cache" "$pending" mark
-sil_iw8_refresh_cache "$cache" "$fresh" on
-[[ -f "$stamp" && "$(cat "$bin")" = first ]]
-sil_iw8_refresh_cache "$cache" "$fresh" off
-[[ ! -e "$stamp" && "$(cat "$bin")" = first ]]
-sil_iw8_refresh_cache "$cache" "$fresh" on
-[[ -f "$stamp" && ! -e "$bin" ]]
-printf rebuilt > "$bin"
-sil_iw8_refresh_cache "$cache" "$fresh" on
-[[ "$(cat "$bin")" = rebuilt && -f "$pipeline" ]]
-
-# Guarded Rosetta suffixes (.bc[01].nan[01][01]) share the same refresh lifecycle
-# while path traversal, malformed guard tags, and non-Rosetta suffixes are rejected.
-guarded="$iw8_cache_id.rosetta.mtl1.bc1.nan11"
-gtree="$cache/$guarded/d3dm/ModernWarfare.exe/shaders.cache"
-gstamp="$gtree/.sil-skip-tess-v1"
-gbin="$gtree/gpu/pipeline_cache.bin"
-gpending=$(sil_iw8_refresh_cache "$cache" "$guarded" on)
-[[ "$gpending" = "$guarded" && ! -e "$cache/$guarded" ]]
-mkdir -p "$gtree/gpu"
-printf guarded-first > "$gbin"
-sil_iw8_refresh_cache "$cache" "$gpending" mark
-[[ -f "$gstamp" && "$(cat "$gbin")" = guarded-first ]]
-sil_iw8_refresh_cache "$cache" "$guarded" off
-[[ ! -e "$gstamp" && "$(cat "$gbin")" = guarded-first ]]
-sil_iw8_refresh_cache "$cache" "$guarded" on
-[[ -f "$gstamp" && ! -e "$gbin" ]]
-printf guarded-rebuilt > "$gbin"
-sil_iw8_refresh_cache "$cache" "$guarded" on
-[[ "$(cat "$gbin")" = guarded-rebuilt ]]
-
-partial_guard="$iw8_cache_id.rosetta.mtl0.bc0.nan11"
-ptree="$cache/$partial_guard/d3dm/ModernWarfare.exe/shaders.cache"
-mkdir -p "$ptree/gpu"
-touch "$ptree/gpu/pipeline_cache.bin"
-sil_iw8_refresh_cache "$cache" "$partial_guard" on
-[[ -f "$ptree/.sil-skip-tess-v1" && ! -e "$ptree/gpu/pipeline_cache.bin" ]]
-
-os_guard="$iw8_cache_id.rosetta.mtl1.bc1.nan11.os26C62"
-otree="$cache/$os_guard/d3dm/ModernWarfare.exe/shaders.cache"
-opending=$(sil_iw8_refresh_cache "$cache" "$os_guard" on)
-[[ "$opending" = "$os_guard" && ! -e "$cache/$os_guard" ]]
-mkdir -p "$otree/gpu"
-touch "$otree/gpu/pipeline_cache.bin"
-sil_iw8_refresh_cache "$cache" "$os_guard" on
-[[ -f "$otree/.sil-skip-tess-v1" && ! -e "$otree/gpu/pipeline_cache.bin" ]]
-
-opt_os_guard="$iw8_cache_id.rosetta.mtl1.bc0.nan00.opt1.os26C62"
-ootree="$cache/$opt_os_guard/d3dm/ModernWarfare.exe/shaders.cache"
-mkdir -p "$ootree/gpu"
-touch "$ootree/gpu/pipeline_cache.bin"
-sil_iw8_refresh_cache "$cache" "$opt_os_guard" on
-[[ -f "$ootree/.sil-skip-tess-v1" && ! -e "$ootree/gpu/pipeline_cache.bin" ]]
-
-hoist_os_guard="$iw8_cache_id.rosetta.mtl1.bc0.nan00.reassoc1.hoist1.os26C62"
-hotree="$cache/$hoist_os_guard/d3dm/ModernWarfare.exe/shaders.cache"
-mkdir -p "$hotree/gpu"
-touch "$hotree/gpu/pipeline_cache.bin"
-sil_iw8_refresh_cache "$cache" "$hoist_os_guard" on
-[[ -f "$hotree/.sil-skip-tess-v1" && ! -e "$hotree/gpu/pipeline_cache.bin" ]]
-
-pi_fnf_guard="$iw8_cache_id.rosetta.mtl1.bc1.nan11.pi0.fnf0.hoist1.os26C62"
-pftree="$cache/$pi_fnf_guard/d3dm/ModernWarfare.exe/shaders.cache"
-mkdir -p "$pftree/gpu"
-touch "$pftree/gpu/pipeline_cache.bin"
-sil_iw8_refresh_cache "$cache" "$pi_fnf_guard" on
-[[ -f "$pftree/.sil-skip-tess-v1" && ! -e "$pftree/gpu/pipeline_cache.bin" ]]
-
-for bad_suffix in \
-  "$iw8_cache_id.rosetta.mtl1/.." \
-  "$iw8_cache_id.rosetta.mtl1.bc1.nan11/.." \
-  "$iw8_cache_id.rosetta.mtl1.bc2.nan11" \
-  "$iw8_cache_id.rosetta.mtl1.bc1.nan1" \
-  "$iw8_cache_id.rosetta.mtl1.bc1.nan11.pi2.fnf1" \
-  "$iw8_cache_id.rosetta.mtl1.bc1.nan11.pi1.fnf2" \
-  "$iw8_cache_id.rosetta.mtl1.bc1.nan11.extra" \
-  "$iw8_cache_id.rosetta.mtl1.bc1.nan11.os" \
-  "$iw8_cache_id.rosetta.mtl1.bc1.nan11.os26C62/.." \
-  "$iw8_cache_id.rosetta.mtl1.bc1.nan11.opt2.os26C62" \
-  "$iw8_cache_id.crossarch.mtl0" \
-  "../escape.rosetta.mtl1"
-do
-  test -z "$(sil_iw8_refresh_cache "$cache" "$bad_suffix" on)"
-done
-ca_tree="$cache/$iw8_cache_id.crossarch.mtl0/d3dm/ModernWarfare.exe/shaders.cache"
-mkdir -p "$ca_tree/gpu"
-touch "$ca_tree/gpu/pipeline_cache.bin"
-sil_iw8_refresh_cache "$cache" "$iw8_cache_id.crossarch.mtl0" on
-[[ -f "$ca_tree/gpu/pipeline_cache.bin" && ! -e "$ca_tree/.sil-skip-tess-v1" ]]
-
-sil_iw8_use "$v164"
-check_paths '' '' 1.64.5
-test -z "$(sil_iw8_refresh_cache "$cache" "$iw8_cache_id.rosetta.mtl4" on)"
-rm -f "$gstamp"
-sil_iw8_refresh_cache "$cache" "$guarded" on
-[[ -f "$gbin" && ! -e "$gstamp" ]]
-v164_guard="$iw8_cache_id.rosetta.mtl1.bc1.nan11"
-v164_gtree="$cache/$v164_guard/d3dm/ModernWarfare.exe/shaders.cache"
-test -z "$(sil_iw8_refresh_cache "$cache" "$v164_guard" on)"
-mkdir -p "$v164_gtree/gpu"
-touch "$v164_gtree/gpu/pipeline_cache.bin"
-sil_iw8_refresh_cache "$cache" "$v164_guard" on
-[[ -f "$v164_gtree/.sil-skip-tess-v1" && ! -e "$v164_gtree/gpu/pipeline_cache.bin" ]]
-echo 'PASS IW8 cache refresh once per build, guarded Rosetta suffixes, traversal rejection and link safety'
-
-# A partial import with only ARM64 modules must never silently select
-# experimental ARM64EC, even with the overlay installed.
+# Confirm MW2019 (kit/mw19.sh) retains Rosetta fallback intact while IW8-Mod is CrossArch-only.
 (
-  sil_iw8_has_gptk4_rosetta() { return 1; }
-  sil_iw8_has_gptk4_crossarch() { return 0; }
-  if sil_iw8_use "$v164"; then echo 'Auto selected ARM64EC' >&2; exit 1; fi
-  IW8MOD_ENGINE=crossarch
-  sil_iw8_use "$v164"
-  [ "$(sil_iw8_resolve_engine)" = crossarch ]
   sed -n '/^mw19_resolve_engine() {/,/^}/p' "$kit/mw19.sh" > "$tmp/engine.sh"
   . "$tmp/engine.sh"
   mw19_has_gptk4() { return 1; }
   mw19_has_gptk4_crossarch() { return 0; }
+  mw19_steam_mode=0
   [ "$(MW19_ENGINE=auto mw19_resolve_engine)" = rosetta ]
   [ "$(MW19_ENGINE=crossarch mw19_resolve_engine)" = crossarch ]
-)
-echo 'PASS CrossArchitecture requires explicit selection'
-
-# Verdansk must stay on the working engine until the CrossArch walkthroughs
-# are validated. Explicit ARM64 still needs a complete CrossArch import.
-(
-  sil_iw8_has_gptk4_crossarch() { return 0; }
-  sil_iw8_use "$v144"
-  check_paths -144 .144 1.44.0
-  [ "$(sil_iw8_resolve_engine)" = rosetta ]
-  [ "$(IW8MOD_ENGINE=rosetta sil_iw8_resolve_engine)" = rosetta ]
-  for IW8MOD_ENGINE in crossarch arm64; do
-    sil_iw8_use "$v144"
-    [ "$(sil_iw8_resolve_engine)" = crossarch ]
+  mw19_steam_mode=1
+  [ "$(MW19_ENGINE=auto mw19_resolve_engine)" = crossarch ]
+  # Verify removed Rosetta/FEX functions are completely absent from iw8mod.sh.
+  for removed in sil_iw8_gptk4_play sil_iw8_gptk4_ensure_engine sil_iw8_rosetta_metal sil_iw8_rosetta_wz144 sil_iw8_refresh_cache sil_iw8_fex_play sil_iw8_play sil_iw8_resolve_engine; do
+    if declare -F "$removed" >/dev/null 2>&1; then
+      echo "FAIL: removed legacy function still present: $removed" >&2; exit 1
+    fi
   done
-  sil_iw8_has_gptk4_crossarch() { return 1; }
-  sil_iw8_use "$v144"
-  [ "$(sil_iw8_resolve_engine)" = rosetta ]
-  sil_iw8_use_gptk4
 )
-echo 'PASS Verdansk explicit ARM64, stable auto and fallback to Rosetta'
+echo 'PASS IW8-Mod is strictly CrossArch-only while MW2019 Own Files & Steam engines stay intact'
 
 # Record the settings guard invocation without starting Wine or a game.
 (
@@ -597,7 +428,7 @@ ln -s "$tmp/outside/config.cfg" "$players/config-linked.cfg"
 # No config.cfg yet. A UUID profile already exists and the INI has custom data.
 printf '%s\r\n' 'setcl 1659218611 "0"' 'setcl 927356470 "Disabled"' 'setcl 123 "other"' > "$players/config-a.cfg"
 printf '%s\n' 'VideoMemoryScale = 0.85' 'Extra = keep' > "$players/adv_options.ini"
-sil_iw8_gptk4_tune_prefix "$pfx" .hw
+sil_iw8_tune_prefix "$pfx" .hw
 test -f "$players/config.cfg"
 grep -qx 'setcl 1659218611 "1"' "$players/config.cfg"
 grep -q 'setcl 1659218611 "1"' "$players/config-a.cfg"
@@ -616,7 +447,7 @@ echo 'PASS IW8 v5 missing config.cfg, existing UUID and symlink isolation'
 printf '%s\n' 'setcl 1659218611 "3"' 'setcl 1847523626 "Disabled"' 'setcl -653426476 "On"' > "$players/config-a.cfg"
 printf '%s\n' 'setcl 1659218611 "0"' > "$players/config-b.cfg"
 printf '%s\n' 'VideoMemoryScale = 0.75' 'RendererWorkerCount = 4' > "$players/adv_options.ini"
-sil_iw8_gptk4_tune_prefix "$pfx" .hw
+sil_iw8_tune_prefix "$pfx" .hw
 grep -qx 'setcl 1659218611 "3"' "$players/config-a.cfg"
 grep -qx 'setcl 1659218611 "1"' "$players/config-b.cfg"
 grep -qx 'setcl 1847523626 "Enabled"' "$players/config-a.cfg"
@@ -626,10 +457,10 @@ grep -qx 'VideoMemoryScale = 0.50' "$players/adv_options.ini"
 grep -qx 'RendererWorkerCount = 4' "$players/adv_options.ini"
 # A v5 installation predating the per-profile index may have custom settings.
 rm "$players/.hw.profiles"
-sil_iw8_gptk4_tune_prefix "$pfx" .hw
+sil_iw8_tune_prefix "$pfx" .hw
 grep -qx 'setcl 1659218611 "3"' "$players/config-a.cfg"
 cp -R "$players" "$tmp/unchanged"
-sil_iw8_gptk4_tune_prefix "$pfx" .hw
+sil_iw8_tune_prefix "$pfx" .hw
 diff -r "$tmp/unchanged" "$players"
 echo 'PASS IW8 v5 repeat launch, new UUID, memory guards and user settings'
 
@@ -712,11 +543,11 @@ cmp "$tmp/high" "$backup"
 # when both profiles are present in the same synthetic prefix.
 cmp "$tmp/wz" "$wzfile"
 test ! -e "$players/.sil-settings.F6066890.iw8.before-streaming"
-sil_iw8_gptk4_tune_prefix "$pfx" .hw
+sil_iw8_tune_prefix "$pfx" .hw
 cmp "$tmp/wz-off" "$wzfile"
 cmp "$tmp/wz" "$players/.sil-settings.F6066890.iw8.before-streaming"
 cp "$tmp/standard" "$mwfile"
-sil_iw8_gptk4_tune_prefix "$pfx" .hw
+sil_iw8_tune_prefix "$pfx" .hw
 cmp "$tmp/off" "$mwfile"
 cmp "$tmp/high" "$backup"
 for original in "$tmp/skipped"/settings.*.iw8; do
@@ -731,7 +562,7 @@ echo 'PASS IW8 SEMV 40 streaming masks, opt-outs, byte preservation and one-time
 # layouts may still contain our placeholder when a UUID profile appears.
 sil_iw8_paths 144
 fixture_memory=16
-docs="$iw8_gptk4_prefix/drive_c/users/player/Documents"
+docs="$iw8_ca_prefix/drive_c/users/player/Documents"
 plain="$docs/Call of Duty Modern Warfare/players"
 players="$docs/Call of Duty Modern Warfare (1.44.0)/players"
 mkdir -p "$plain" "$players"
@@ -739,7 +570,7 @@ touch "$plain/config.cfg"
 cp "$tmp/high" "$plain/settings.known.iw8"
 head -c 3000 "$tmp/high" > "$tmp/short"
 cp "$tmp/short" "$players/settings.short.iw8"
-sil_iw8_gptk4_tune_prefix "$iw8_gptk4_prefix" .hw
+sil_iw8_tune_prefix "$iw8_ca_prefix" .hw
 for d in "$players" "$plain"; do
   [[ -s "$d/config.cfg" && ! -e "$d/.hw" ]]
   reject grep -qxF config.cfg "$d/.hw.profiles"
@@ -748,7 +579,7 @@ for d in "$players" "$plain"; do
 done
 ln "$plain/config.cfg" "$tmp/placeholder"
 printf '%s\n' 'setcl 1659218611 "0"' 'setcl 1847523626 "Disabled"' 'setcl -1956509584 "0"' > "$players/config-a.cfg"
-sil_iw8_gptk4_tune_prefix "$iw8_gptk4_prefix" .hw
+sil_iw8_tune_prefix "$iw8_ca_prefix" .hw
 [[ "$tmp/placeholder" -ef "$plain/config.cfg" && ! -e "$plain/.hw" ]]
 rm "$tmp/placeholder"
 grep -qx 'setcl 1659218611 "1"' "$players/config-a.cfg"
@@ -760,7 +591,7 @@ for d in "$players" "$plain"; do
   printf '%s\n' 'setcl -1202901244 "66"' 'setcl 1659218611 "0"' > "$d/config.cfg"
   printf '%s\n' 'VideoMemoryScale = 0.85' > "$d/adv_options.ini"
 done
-sil_iw8_gptk4_tune_prefix "$iw8_gptk4_prefix" .hw
+sil_iw8_tune_prefix "$iw8_ca_prefix" .hw
 for d in "$players" "$plain"; do
   grep -q '^iw8-v5:' "$d/.hw"
   grep -qxF config.cfg "$d/.hw.profiles"
@@ -769,7 +600,7 @@ for d in "$players" "$plain"; do
   grep -qx 'VideoMemoryScale = 0.50' "$d/adv_options.ini"
   printf '%s\n' 'setcl -1202901244 "95"' 'setcl 1659218611 "2"' 'setcl 1847523626 "Enabled + Boost"' 'setcl -1956509584 "0"' > "$d/config.cfg"
 done
-sil_iw8_gptk4_tune_prefix "$iw8_gptk4_prefix" .hw
+sil_iw8_tune_prefix "$iw8_ca_prefix" .hw
 for d in "$players" "$plain"; do
   grep -qx 'setcl -1202901244 "95"' "$d/config.cfg"
   grep -qx 'setcl 1659218611 "2"' "$d/config.cfg"
@@ -783,88 +614,11 @@ cmp "$tmp/high" "$plain/settings.known.iw8"
 test ! -e "$plain/.sil-settings.known.iw8.before-streaming"
 echo 'PASS IW8 1.44 first real config, retained customizations and untouched binaries'
 
-printf '%s\n' 'setcl 1847523626 "Disabled"' 'setcl -1956509584 "0"' > "$tmp/fex.cfg"
-sil_iw8_fex_tune_config "$tmp/fex.cfg" 85 1 Low 1.44.0
-grep -qx 'setcl 1847523626 "Disabled"' "$tmp/fex.cfg"
-grep -qx 'setcl -1956509584 "1"' "$tmp/fex.cfg"
-grep -qx 'setcl 927356470 "Enabled"' "$tmp/fex.cfg"
-touch "$tmp/fex164.cfg"
-sil_iw8_fex_tune_config "$tmp/fex164.cfg" 85 1 Low 1.64.5
-grep -qx 'setcl 1847523626 "Enabled"' "$tmp/fex164.cfg"
-reject grep -q '^setcl -1956509584 ' "$tmp/fex164.cfg"
-ln -s "$tmp/fex.cfg" "$tmp/fex-link.cfg"
-reject sil_iw8_fex_tune_config "$tmp/fex-link.cfg" 85 1 Low 1.64.5
-echo 'PASS IW8 1.44 shadow caches are independent of NVIDIA Reflex in GPTK and FEX'
-
-# Exercise the launcher arguments, including the separate borderless switch.
-fex_profile() {
-  sil_iw8_fex_tune_config "$1/config.cfg" 85 1 Low "$2" v3:fixture 0.50 6 "$3" "$4"
-}
-fex="$tmp/FEX/Documents/Call of Duty Modern Warfare (1.44.0)/players"
-mkdir -p "$fex"
-cfg="$fex/config.cfg"
-ini="$fex/adv_options.ini"
-mark="$fex/.sil-iw8-perf-v3"
-printf '%s\n' 'Extra = keep' > "$ini"
-reject fex_profile "$fex" 1.44.0 1 1
-[[ ! -e "$mark" && "$(cat "$ini")" = 'Extra = keep' ]]
-printf '%s\n' 'setcl -1492172900 "Fullscreen"' > "$cfg"
-fex_profile "$fex" 1.44.0 0 1
-[[ ! -e "$mark" && "$(cat "$ini")" = 'Extra = keep' ]]
-test "$(cat "$cfg")" = 'setcl -1492172900 "Fullscreen borderless window"'
-fex_profile "$fex" 1.44.0 1 0
-grep -qx 'Extra = keep' "$ini"
-grep -qx 'VideoMemoryScale = 0.50' "$ini"
-grep -qx 'RendererWorkerCount = 6' "$ini"
-grep -qx 'setcl -1956509584 "1"' "$cfg"
-test "$(cat "$mark")" = v3:fixture
-
-# Upgrade a stamped v3 profile without resetting preferences or line endings.
-printf '%s\r\n' 'setcl 1659218611 "3"' 'setcl 1847523626 "Enabled + Boost"' \
-  'setcl 927356470 "Disabled"' 'setcl -1492172900 "Fullscreen"' > "$cfg"
-printf '%s\r\n' 'VideoMemoryScale = 0.72' > "$ini"
-cp "$cfg" "$tmp/fex.expected"
-cp "$ini" "$tmp/ini.expected"
-fex_profile "$fex" 1.44.0 0 0
-fex_profile "$fex" 1.64.5 1 0
-cmp "$tmp/fex.expected" "$cfg"
-printf '%s\r\n' 'setcl -1956509584 "1"' >> "$tmp/fex.expected"
-fex_profile "$fex" 1.44.0 1 0
-fex_profile "$fex" 1.44.0 1 0
-cmp "$tmp/fex.expected" "$cfg"
-cmp "$tmp/ini.expected" "$ini"
-printf 'setcl\t-1956509584 "0"' > "$cfg"
-cp "$cfg" "$tmp/fex.expected"
-fex_profile "$fex" 1.44.0 1 1
-cmp "$tmp/fex.expected" "$cfg"
-echo 'PASS FEX stamped Verdansk only fills a missing sun shadow flag'
-
-# Reject all linked targets before the first write, even in borderless mode.
-printf '%s\n' 'setcl -1492172900 "Fullscreen"' > "$cfg"
-printf 'old\n' > "$mark"
-cp -R "$fex" "$tmp/fex.pristine"
-for name in config.cfg adv_options.ini .sil-iw8-perf-v3; do
-  mv "$fex/$name" "$tmp/external"
-  ln -s "$tmp/external" "$fex/$name"
-  reject fex_profile "$fex" 1.44.0 1 1
-  if [ "$name" = config.cfg ]; then reject fex_profile "$fex" 1.44.0 0 1; fi
-  test -L "$fex/$name"
-  rm "$fex/$name"
-  mv "$tmp/external" "$fex/$name"
-  diff -r "$tmp/fex.pristine" "$fex"
-done
-ln -s "$tmp/FEX/Documents" "$tmp/linked-docs"
-reject fex_profile "$tmp/linked-docs/Call of Duty Modern Warfare (1.44.0)/players" 1.44.0 1 1
-ln "$cfg" "$tmp/fex.hardlink"
-reject fex_profile "$fex" 1.44.0 1 1
-diff -r "$tmp/fex.pristine" "$fex"
-echo 'PASS FEX skips linked directories, configs, INIs and stamps without partial writes'
-
 # Select the preset with synthetic hardware. No real mode changes, process
 # shutdown or Wine launches are allowed in these fixtures.
 (
   sil_iw8_paths 144
-  unset IW8MOD_WORKERS IW8MOD_VRAM_SCALE IW8MOD_MAX_DRAWABLES IW8MOD_RES
+  unset IW8MOD_WORKERS IW8MOD_VRAM_SCALE IW8MOD_CA_DRAWABLES IW8MOD_MAX_DRAWABLES IW8MOD_RES
   IW8MOD_PERF_TUNE=1 IW8MOD_DISPLAY_MODE=1
   SIL_DISPLAYMODE_BIN="$tmp/mock-display"
   mkdir -p "$home/logs"
@@ -894,24 +648,24 @@ DISPLAY
     brand="$1"; ram=$2; gc=$3; pc=$4
     local p="$tmp/matrix/$brand-$ram-$gc-$pc"
     mkdir -p "$p"
-    sil_iw8_gptk4_tune_prefix "$p" .hw 1
+    sil_iw8_tune_prefix "$p" .hw 1
     local got="$gpu_tier/$cfg_w/$workers/$render_res/$vram_scale/$tex_res/$iw8_drawables"
     if [[ "$got" != "$5" ]]; then echo "$brand $ram/$gc/$pc got $got expected $5" >&2; exit 1; fi
   }
-  # Tier / display width / workers / scale% / video memory / texture / drawables.
+  # Tier / display width / workers / scale% / video memory / texture / drawables (3 on >=16 GB, 2 on <=12 GB).
   check_mac 'Apple M1'         8  7  4  1/1920/3/80/0.50/3/2
   check_mac 'Apple M1 Pro'    16 16  8  1/1920/6/85/0.50/0/3
   check_mac 'Apple M1 Pro'    16 14  6  1/1920/4/85/0.50/0/3
   check_mac 'Apple M1 Pro'    32 16  8  1/1920/6/100/0.60/0/3
-  check_mac 'Apple M1 Max'    32 32  8  2/2560/6/100/0.75/0/2
-  check_mac 'Apple M1 Ultra'  64 64 16  3/2560/8/100/0.85/0/2
-  check_mac 'Apple M2 Pro'    16 16  8  1/1920/6/85/0.50/1/2
-  check_mac 'Apple M3 Pro'    18 18  6  2/2560/4/85/0.50/1/2
-  check_mac 'Apple M4 Max'    48 40 12  3/2560/8/100/0.85/0/2
-  check_mac 'Apple M5'        24 10  4  1/1920/3/100/0.60/1/2
-  check_mac 'Apple M9 Future' 64 40 12  4/3840/8/100/0.85/0/2
-  check_mac 'Apple M1 Pro'    16 0x10 unknown 1/1920/3/85/0.50/1/2
-  check_mac 'Apple M1 Pro'    16 12.3 8 1/1920/6/85/0.50/1/2
+  check_mac 'Apple M1 Max'    32 32  8  2/2560/6/100/0.75/0/3
+  check_mac 'Apple M1 Ultra'  64 64 16  3/2560/8/100/0.85/0/3
+  check_mac 'Apple M2 Pro'    16 16  8  1/1920/6/85/0.50/1/3
+  check_mac 'Apple M3 Pro'    18 18  6  2/2560/4/85/0.50/1/3
+  check_mac 'Apple M4 Max'    48 40 12  3/2560/8/100/0.85/0/3
+  check_mac 'Apple M5'        24 10  4  1/1920/3/100/0.60/1/3
+  check_mac 'Apple M9 Future' 64 40 12  4/3840/8/100/0.85/0/3
+  check_mac 'Apple M1 Pro'    16 0x10 unknown 1/1920/3/85/0.50/1/3
+  check_mac 'Apple M1 Pro'    16 12.3 8 1/1920/6/85/0.50/1/3
   brand='Apple M1 Pro'; ram=16; gc=16; pc=8
   p="$tmp/verdansk-pro"
   d="$p/drive_c/users/crossover/Documents/Call of Duty Modern Warfare (1.44.0)/players"
@@ -919,21 +673,25 @@ DISPLAY
   printf '%s\n' 'setcl 1659218611 "1"' 'setcl 1650431234 "50.000"' 'setcl -1202901244 "96"' 'setcl 1847523626 "Disabled"' > "$d/config.cfg"
   printf '%s\n' 'iw8-v5:M1:16g:16g:t1:8p:w6:1:Low:85:0.50' > "$d/.hw"
   echo 'config.cfg' > "$d/.hw.profiles"
-  sil_iw8_gptk4_tune_prefix "$p" .hw 1
+  sil_iw8_tune_prefix "$p" .hw 1
   grep -qx 'setcl 1659218611 "0"' "$d/config.cfg"
   grep -qx 'setcl 1650431234 "120.000"' "$d/config.cfg"
   grep -qx 'setcl -1202901244 "96"' "$d/config.cfg"
   grep -qx 'setcl 1847523626 "Disabled"' "$d/config.cfg"
   printf '%s\n' 'setcl 1659218611 "1"' 'setcl 1650431234 "90.000"' > "$d/config.cfg"
-  MOCK_HZ=160 sil_iw8_gptk4_tune_prefix "$p" .hw 1
+  MOCK_HZ=160 sil_iw8_tune_prefix "$p" .hw 1
   grep -qx 'setcl 1659218611 "1"' "$d/config.cfg"
   grep -qx 'setcl 1650431234 "90.000"' "$d/config.cfg"
-  IW8MOD_PERF_TUNE=0 sil_iw8_gptk4_tune_prefix "$p" .hw 1
-  [[ "$iw8_drawables" == 2 ]]
-  sil_iw8_gptk4_tune_prefix "$tmp/matrix" .hw 0
-  [[ "$iw8_drawables" == 2 && "$tex_res" == 1 ]]
-  IW8MOD_MAX_DRAWABLES=2 IW8MOD_WORKERS=5 IW8MOD_VRAM_SCALE=0.45 IW8MOD_RES='2048 1152' sil_iw8_gptk4_tune_prefix "$tmp/matrix" .hw 1
+  IW8MOD_PERF_TUNE=0 sil_iw8_tune_prefix "$p" .hw 1
+  [[ "$iw8_drawables" == 3 ]]
+  sil_iw8_tune_prefix "$tmp/matrix" .hw 0
+  [[ "$iw8_drawables" == 3 && "$tex_res" == 1 ]]
+  IW8MOD_CA_DRAWABLES=2 IW8MOD_WORKERS=5 IW8MOD_VRAM_SCALE=0.45 IW8MOD_RES='2048 1152' sil_iw8_tune_prefix "$tmp/matrix" .hw 1
   [[ "$iw8_drawables/$workers/$vram_scale/$target_res" == '2/5/0.45/2048 1152' ]]
+  IW8MOD_MAX_DRAWABLES=2 sil_iw8_tune_prefix "$tmp/matrix" .hw 1
+  [[ "$iw8_drawables" == 2 ]]
+  IW8MOD_CA_DRAWABLES=3 IW8MOD_MAX_DRAWABLES=2 sil_iw8_tune_prefix "$tmp/matrix" .hw 1
+  [[ "$iw8_drawables" == 3 ]]
 
   # Resolve the CrossArch graphics environment on a simulated M1 Pro, then
   # switch builds and Apple Silicon generations in the same shell to detect
@@ -943,11 +701,13 @@ DISPLAY
   unset IW8MOD_D3DM_POSITION_INVARIANCE IW8MOD_D3DM_EXE_OVERRIDE
   unset IW8MOD_FLUSH_FRAG_NAN MW19_FLUSH_FRAG_NAN IW8MOD_OS_BUILD
   unset IW8MOD_AIR_DISCARD_NORETURN IW8MOD_METALFE_REASSOCIATE IW8MOD_AGX3_HOIST
+  unset IW8MOD_D3DM_RGB32_TYPED_BUFFERS D3DM_SUPPORT_RGB32_TYPED_BUFFERS IW8MOD_STAGE_BC SIL_STAGE_BC IW8MOD_BC_STAGE_MASK SIL_BC_STAGE_MASK IW8MOD_IR_COHERENT_MASK SIL_IR_COHERENT_MASK IW8MOD_MTLFX_REACTIVE_MODE SIL_MTLFX_REACTIVE_MODE
   mock_os_build=26C62
+  custom_hash=$(printf 'custom.exe' | /usr/bin/shasum -a 256 | /usr/bin/awk '{print substr($1, 1, 6)}')
   check_crossarch_metal() {
     local want=$1 want_ov=$2 want_suffix=$3
     (
-      local flush_frag_nan
+      local flush_frag_nan iw8_eff_stage_bc=0 iw8_eff_rm="" iw8_eff_vram_cap=""
       sil_iw8_crossarch_metal
       local got="$D3DM_MTL4/$WINE_METAL_MAX_DRAWABLES/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_POSITION_INVARIANCE/$flush_frag_nan"
       if [[ "$got" != "$want" ]]; then echo "CrossArch got $got expected $want" >&2; exit 1; fi
@@ -957,105 +717,92 @@ DISPLAY
       fi
     )
   }
-  sil_iw8_gptk4_tune_prefix "$iw8_ca_prefix" .sil-iw8-ca-hw 1
+  sil_iw8_tune_prefix "$iw8_ca_prefix" .sil-iw8-ca-hw 1
   [[ "$tex_res/$render_res/$aa_mode" == '0/85/SMAA 1x' ]]
-  check_crossarch_metal 0/3/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62
-  IW8MOD_D3DM_FAST_IR=1 check_crossarch_metal 0/3/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.144.crossarch.mtl0.bc0.nan00.pi0.fnf0.os26C62
-  IW8MOD_FAST_IR=1 check_crossarch_metal 0/3/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.144.crossarch.mtl0.bc0.nan00.pi0.fnf0.os26C62
-  IW8MOD_MAX_DRAWABLES=2 sil_iw8_gptk4_tune_prefix "$iw8_ca_prefix" .sil-iw8-ca-hw 1
+  # M1 (Apple7) Verdansk 1.44 defaults: Metal 3, sbm=0x100, coh=0x100, nan=0,0, pi=0, gotg.exe (fnf1), rm=0
+  check_crossarch_metal 0/3/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.sbm100.coh100.os26C62
+  (
+    flush_frag_nan= iw8_eff_stage_bc=0 iw8_eff_rm="" iw8_eff_vram_cap=""
+    sil_iw8_crossarch_metal
+    test "$iw8_eff_stage_bc" = 1 && test "$SIL_STAGE_BC" = 1 && test "$SIL_BC_STAGE_MASK" = 0x100
+    test "$SIL_IR_COHERENT_MASK" = 0x100 && test "$iw8_eff_rm" = 0 && test "$SIL_MTLFX_REACTIVE_MODE" = 0
+  )
+  (
+    flush_frag_nan= iw8_eff_stage_bc=0 iw8_eff_rm="" iw8_eff_vram_cap=""
+    IW8MOD_STAGE_BC=0 IW8MOD_IR_COHERENT_MASK=off IW8MOD_MTLFX_REACTIVE_MODE=off sil_iw8_crossarch_metal
+    test "$iw8_eff_stage_bc" = 0 && test "$SIL_STAGE_BC" = 0 && test -z "${SIL_BC_STAGE_MASK+x}"
+    test -z "${SIL_IR_COHERENT_MASK+x}" && test -z "${SIL_MTLFX_REACTIVE_MODE+x}" && test -z "$iw8_eff_rm"
+    test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.os26C62"
+  )
+  # M2+ (Apple8+) Verdansk 1.44 keeps nan=1,1 + pi=1 alongside sbm=0x100 + coh=0x100 + gotg.exe
+  (
+    chip_gen=2
+    check_crossarch_metal 0/3/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.coh100.os26C62
+  )
+  IW8MOD_D3DM_FAST_IR=1 check_crossarch_metal 0/3/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.144.crossarch.mtl0.bc0.nan00.pi0.fnf0.coh100.os26C62
+  IW8MOD_FAST_IR=1 check_crossarch_metal 0/3/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.144.crossarch.mtl0.bc0.nan00.pi0.fnf0.coh100.os26C62
+  IW8MOD_CA_DRAWABLES=2 sil_iw8_tune_prefix "$iw8_ca_prefix" .sil-iw8-ca-hw 1
   IW8MOD_D3DM_MTL4=1 IW8MOD_D3DM_BOUNDS_CHECK=0 IW8MOD_D3DM_EXE_OVERRIDE=custom.exe \
-    check_crossarch_metal 1/2/0/1/1/1/1 custom.exe io.siliconium.iw8mod.144.crossarch.mtl1.bc0.nan11.pi1.ovcustomexe.os26C62
-  IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO=0 IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN=0 \
-    check_crossarch_metal 0/2/1/0/0/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi1.fnf1.os26C62
+    check_crossarch_metal 1/2/0/0/0/0/1 custom.exe "io.siliconium.iw8mod.144.crossarch.mtl1.bc0.nan00.pi0.ovcustomexe_${custom_hash}.coh100.os26C62"
+  IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO=1 IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN=1 IW8MOD_D3DM_POSITION_INVARIANCE=1 \
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.coh100.os26C62
   AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62
+    check_crossarch_metal 0/2/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.sbm100.coh100.os26C62
   IW8MOD_AGX3_HOIST=1 \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.hoist1.os26C62
+    check_crossarch_metal 0/2/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.hoist1.sbm100.coh100.os26C62
   IW8MOD_METALFE_REASSOCIATE=1 \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.reassoc1.os26C62
+    check_crossarch_metal 0/2/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.reassoc1.sbm100.coh100.os26C62
   IW8MOD_AIR_DISCARD_NORETURN=1 \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.air1.os26C62
+    check_crossarch_metal 0/2/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.air1.sbm100.coh100.os26C62
+  IW8MOD_D3DM_RGB32_TYPED_BUFFERS=0 \
+    check_crossarch_metal 0/2/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.rgb0.sbm100.coh100.os26C62
+  IW8MOD_STAGE_BC=0 \
+    check_crossarch_metal 0/2/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.coh100.os26C62
+  IW8MOD_BC_STAGE_MASK=0x140 \
+    check_crossarch_metal 0/2/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.sbm140.coh100.os26C62
+  # SIL_IR_FLUSH_FRAG_NAN cache isolation (.ffn0/.ffn1), precedence, off/default, and IW8MOD_METAL4_OPT=0 opt-out
+  SIL_IR_FLUSH_FRAG_NAN=0 \
+    check_crossarch_metal 0/2/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.sbm100.ffn0.coh100.os26C62
+  IW8MOD_IR_FLUSH_FRAG_NAN=1 SIL_IR_FLUSH_FRAG_NAN=0 \
+    check_crossarch_metal 0/2/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.sbm100.ffn1.coh100.os26C62
+  SIL_IR_FLOAT_TO_UNORM=1 IW8MOD_IR_FLUSH_FRAG_NAN=0 \
+    check_crossarch_metal 0/2/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.sbm100.ftu1.ffn0.coh100.os26C62
+  (
+    flush_frag_nan= iw8_eff_stage_bc=0 iw8_eff_rm="" iw8_eff_vram_cap=""
+    SIL_IR_FLUSH_FRAG_NAN=1 IW8MOD_IR_FLUSH_FRAG_NAN=off sil_iw8_crossarch_metal
+    test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>"
+    test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.sbm100.coh100.os26C62"
+  )
+  (
+    flush_frag_nan= iw8_eff_stage_bc=0 iw8_eff_rm="" iw8_eff_vram_cap=""
+    SIL_IR_FLUSH_FRAG_NAN=1 IW8MOD_METAL4_OPT=0 sil_iw8_crossarch_metal
+    test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>"
+    test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.os26C62"
+  )
   IW8MOD_OS_BUILD='../26C62-beta' \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62beta
+    check_crossarch_metal 0/2/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.sbm100.coh100.os26C62beta
   IW8MOD_OS_BUILD='' \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1
+    check_crossarch_metal 0/2/1/0/0/0/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.sbm100.coh100
   sil_iw8_paths 164
-  check_mac 'Apple M1 Pro' 16 16 8 1/1920/6/85/0.50/1/2
-  check_crossarch_metal 1/2/0/0/0/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf1.os26C62
+  check_mac 'Apple M1 Pro' 16 16 8 1/1920/6/85/0.50/1/3
+  check_crossarch_metal 1/3/0/0/0/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf1.os26C62
   # M10: position invariance and fragment-NaN/profile selection produce distinct suffixes
   IW8MOD_D3DM_POSITION_INVARIANCE=0 \
-    check_crossarch_metal 1/2/0/0/0/0/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi0.fnf1.os26C62
+    check_crossarch_metal 1/3/0/0/0/0/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi0.fnf1.os26C62
   IW8MOD_FLUSH_FRAG_NAN=0 \
-    check_crossarch_metal 1/2/0/0/0/1/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf0.os26C62
+    check_crossarch_metal 1/3/0/0/0/1/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf0.os26C62
   IW8MOD_D3DM_POSITION_INVARIANCE=0 IW8MOD_FLUSH_FRAG_NAN=0 \
-    check_crossarch_metal 1/2/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi0.fnf0.os26C62
+    check_crossarch_metal 1/3/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi0.fnf0.os26C62
   IW8MOD_D3DM_EXE_OVERRIDE=custom.exe \
-    check_crossarch_metal 1/2/0/0/0/1/1 custom.exe io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.ovcustomexe.os26C62
-  check_mac 'Apple M2 Pro' 16 16 8 1/1920/6/85/0.50/1/2
-  check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.pi1.fnf1.os26C62
-  check_mac 'Apple M3 Pro' 18 18 6 2/2560/4/85/0.50/1/2
-  check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.pi1.fnf1.os26C62
-  check_mac 'Apple M5 Pro' 64 20 12 2/2560/8/100/0.85/0/2
-  check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.pi1.fnf1.os26C62
-  IW8MOD_D3DM_FAST_IR=1 check_crossarch_metal 1/2/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi0.fnf0.os26C62
-  echo 'PASS CrossArch Verdansk/Caldera M1 preservation, M2+/M3+/M5+ shader guards, .pi/.fnf/.ov/.air1/.reassoc1/.hoist1/.os<build> cache isolation and overrides'
-
-  # Verify Rosetta 2 Metal / shader-guard defaults, cache suffix isolation,
-  # overrides, fast-IR opt-out, and M2+/M3+/M5+ vs M1 Caldera preservation.
-  check_rosetta_metal() {
-    local macos=$1 want=$2 want_suffix=$3
-    (
-      sil_iw8_macos_major() { echo "$macos"; }
-      export D3DM_EXE_OVERRIDE=stale.exe
-      sil_iw8_rosetta_metal
-      local got="$D3DM_MTL4/$WINE_METAL_MAX_DRAWABLES/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_POSITION_INVARIANCE/$MW19_FLUSH_FRAG_NAN"
-      if [[ "$got" != "$want" ]]; then echo "Rosetta got $got expected $want" >&2; exit 1; fi
-      if [[ -n "${D3DM_EXE_OVERRIDE+x}" ]]; then echo "Rosetta leaked D3DM_EXE_OVERRIDE=$D3DM_EXE_OVERRIDE" >&2; exit 1; fi
-      if [[ "$DIRHELPER_USER_DIR_SUFFIX" != "$want_suffix" ]]; then
-        echo "Rosetta suffix got $DIRHELPER_USER_DIR_SUFFIX expected $want_suffix" >&2; exit 1
-      fi
-    )
-  }
-  sil_iw8_paths 144
-  check_mac 'Apple M1 Pro' 16 16 8 1/1920/6/85/0.50/0/3
-  check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
-  IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/3/0/0/0/0/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc0.nan00.pi0.fnf0.os26C62
-  IW8MOD_D3DM_MTL4=0 IW8MOD_D3DM_BOUNDS_CHECK=0 IW8MOD_FLUSH_FRAG_NAN=0 \
-    check_rosetta_metal 27 0/3/0/1/1/1/0 io.siliconium.iw8mod.144.rosetta.mtl0.bc0.nan11.pi1.fnf0.os26C62
-  MW19_FLUSH_FRAG_NAN=0 \
-    check_rosetta_metal 27 1/3/1/1/1/1/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi1.fnf0.os26C62
-  IW8MOD_D3DM_POSITION_INVARIANCE=0 \
-    check_rosetta_metal 27 1/3/1/1/1/0/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi0.fnf1.os26C62
-  IW8MOD_D3DM_POSITION_INVARIANCE=0 IW8MOD_FLUSH_FRAG_NAN=0 \
-    check_rosetta_metal 27 1/3/1/1/1/0/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi0.fnf0.os26C62
-  IW8MOD_D3DM_BOUNDS_CHECK=0 IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO=0 IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN=0 \
-    check_rosetta_metal 27 1/3/0/0/0/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc0.nan00.pi1.fnf1.os26C62
-  AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
-    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
-  IW8MOD_METALFE_REASSOCIATE=1 \
-    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi1.fnf1.reassoc1.os26C62
-  IW8MOD_AGX3_HOIST=1 \
-    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi1.fnf1.hoist1.os26C62
-  (
-    sil_iw8_gptk4_tune_prefix "$tmp/matrix" .hw 0
-    check_rosetta_metal 26 0/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl0.bc1.nan11.pi1.fnf1.os26C62
-  )
-  check_mac 'Apple M5 Pro' 64 20 12 2/2560/8/100/0.85/0/2
-  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
-  check_rosetta_metal 26 0/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl0.bc1.nan11.pi1.fnf1.os26C62
-  IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/2/0/0/0/0/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc0.nan00.pi0.fnf0.os26C62
-  sil_iw8_paths 164
-  check_mac 'Apple M1 Pro' 16 16 8 1/1920/6/85/0.50/1/2
-  check_rosetta_metal 27 1/2/0/0/0/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc0.nan00.pi1.fnf1.os26C62
-  check_mac 'Apple M2 Pro' 16 16 8 1/1920/6/85/0.50/1/2
-  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
-  check_mac 'Apple M3 Pro' 18 18 6 2/2560/4/85/0.50/1/2
-  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
-  check_mac 'Apple M5 Pro' 64 20 12 2/2560/8/100/0.85/0/2
-  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
-  IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/2/0/0/0/0/0 io.siliconium.iw8mod.rosetta.mtl1.bc0.nan00.pi0.fnf0.os26C62
-  IW8MOD_OS_BUILD='' check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.pi1.fnf1
-  echo 'PASS Rosetta 1.44 & M2+/M3+/M5+ shader guards, .pi/.fnf/.air1/.reassoc1/.hoist1/.os<build> cache suffixes, fast-IR opt-out and Caldera M1 preservation'
+    check_crossarch_metal 1/3/0/0/0/1/1 custom.exe "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.ovcustomexe_${custom_hash}.os26C62"
+  check_mac 'Apple M2 Pro' 16 16 8 1/1920/6/85/0.50/1/3
+  check_crossarch_metal 1/3/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.pi1.fnf1.sbm100.os26C62
+  check_mac 'Apple M3 Pro' 18 18 6 2/2560/4/85/0.50/1/3
+  check_crossarch_metal 1/3/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.pi1.fnf1.sbm100.os26C62
+  check_mac 'Apple M5 Pro' 64 20 12 2/2560/8/100/0.85/0/3
+  check_crossarch_metal 1/3/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.pi1.fnf1.sbm100.os26C62
+  IW8MOD_D3DM_FAST_IR=1 check_crossarch_metal 1/3/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi0.fnf0.os26C62
+  echo 'PASS CrossArch Verdansk/Caldera M1 preservation, M2+/M3+/M5+ shader guards, .pi/.fnf/.ov/.rgb/.sbm/.air1/.reassoc1/.hoist1/.os<build> cache isolation and overrides'
 
   # Verify GPTK 4 version/ABI mismatch warnings on macOS 27.3+.
   warn_log="$tmp/gptk4-warn.log"
@@ -1100,20 +847,6 @@ DISPLAY
   grep -Fq 'failed to start service 1053' "$sc_log"
   ! compgen -G "$home/logs/.iw8-sc.*" >/dev/null
   echo 'PASS IW8 CrossArch sc logging captures Win32 errors and cleans temp files'
-
-  # Verify Rosetta wz144 SHA-256 gating (exact digest + 1.44.0 profile only).
-  sil_iw8_paths 144
-  iw8_dir="$v144"
-  iw8_exe_name="ModernWarfare.exe"
-  [[ "$(sil_iw8_rosetta_wz144)" == 0 ]]
-  [[ "$(sil_iw8_rosetta_wz144 "$tmp/nonexistent.exe")" == 0 ]]
-  (
-    sil_digest_file() { echo '742af29b060f94c3ff22b8c638455f927721836aee4c6b80f3525c2e633db997'; }
-    [[ "$(sil_iw8_rosetta_wz144)" == 1 ]]
-    sil_iw8_paths 164
-    [[ "$(sil_iw8_rosetta_wz144)" == 0 ]]
-  )
-  echo 'PASS Rosetta wz144 SHA-256 gate accepts only verified 1.44.0 executable'
 )
 echo 'PASS IW8 Apple silicon tiers, Verdansk M1 Pro migration, per-display refresh and overrides'
 
@@ -1183,9 +916,6 @@ echo 'PASS IW8-Mod controllers, MetalFX guard, pre-Metal abort check, driver syn
   printf 'x' > "$v138/Data/config/99/f6/99f6826060befc85f6ae6d73934040c2"
   printf '\357\273\277Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|Version!STRING:0\r\nretail|0||1.37.0.9000000\r\nretail|1|99f6826060befc85f6ae6d73934040c2|1.38.3.9489393\r\n' > "$v138/build.info"
 
-  sil_iw8_has_gptk4_rosetta() { return 0; }
-  sil_iw8_has_gptk4_crossarch() { return 0; }
-
   # Read-only discovery recognizes 1.38.3 undotted manifest without activating Verdansk 1.44.
   reject sil_iw8_is_verdansk "$v138"
   sil_iw8_select "$v138"
@@ -1195,34 +925,14 @@ echo 'PASS IW8-Mod controllers, MetalFX guard, pre-Metal abort check, driver syn
   test "$iw8_build_key" = 99f6826060befc85f6ae6d73934040c2
   test "$iw8_build_config_ok" = 1
   check_paths -138 .138 1.38.3
-  test "$iw8_fex_data" = "$iw8_fex_dir/138"
   test ! -e "$v138/.build.info"
-
-  # Option A: Automatic resolves to CrossArch on macOS 27+ for 1.38.3, falls back to Rosetta when CrossArch absent.
-  test "$(IW8MOD_ENGINE=auto sil_iw8_resolve_engine)" = crossarch
-  test "$(IW8MOD_ENGINE=rosetta sil_iw8_resolve_engine)" = rosetta
-  (
-    sil_iw8_has_gptk4_crossarch() { return 1; }
-    test "$(IW8MOD_ENGINE=auto sil_iw8_resolve_engine)" = rosetta
-  )
-  (
-    sil_iw8_has_gptk4_rosetta() { return 1; }
-    sil_iw8_has_gptk4_crossarch() { return 0; }
-    IW8MOD_ENGINE=auto sil_iw8_has_gptk4
-  )
 
   # CrossArch Metal 3 + shader guards default on 1.38.3 with isolated .138 cache suffix.
   (
     unset IW8MOD_D3DM_MTL4 IW8MOD_D3DM_BOUNDS_CHECK IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN
     chip_gen=5 IW8MOD_OS_BUILD=26A434 sil_iw8_crossarch_metal
     test "$D3DM_MTL4:$D3DM_BOUNDS_CHECK:$D3DM_SAMPLE_NAN_TO_ZERO:$D3DM_FLUSH_POS_INF_TO_NAN:$D3DM_EXE_OVERRIDE" = "0:1:1:1:gotg.exe"
-    test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.iw8mod.138.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26A434"
-  )
-
-  # Rosetta wz144 gate must stay strictly 0 on 1.38.3 even if digest mocked.
-  (
-    sil_digest_file() { echo 'da42a3b63632a3cfb1a111044e800c1c436a581bdac1cc2ca2e2885d4711a3e8'; }
-    test "$(sil_iw8_rosetta_wz144)" = 0
+    test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.iw8mod.138.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.coh100.os26A434"
   )
 
   # Without explicit approval, sil_iw8_use blocks undotted build.info cleanly (zero writes).
@@ -1309,15 +1019,168 @@ PY
   sil_iw8_tune_profiles "$p138" ".sil-iw8-ca-hw" "sig-138" 1 1 64 0.85 8 "1920x1080" 100 0 High "SMAA T2x" 1.38.3 60
   grep -Fq 'setcl 1950622058 "85"' "$players138/config.cfg"
   grep -Fq 'setcl -1457215672 "Low"' "$players138/config.cfg"
-  # FEX tune also omits 1847523626 on 1.38.3 and respects .sil-iw8-user-graphics.
-  fex138="$tmp/fex-138/config.cfg"
-  mkdir -p "${fex138%/*}"
-  printf 'setcl 1950622058 "85"\nsetcl -1202901244 "85"\nsetcl 1659218611 "1"\nsetcl -1457215672 "Low"\nsetcl 834974127 "SMAA 1x"\nsetcl -2074405569 "SMAA 1x"\nsetcl -2010075995 "TEXTURE_FILTER_ANISO16X"\n' > "$fex138"
-  fex_sha=$(/usr/bin/shasum -a 256 "$fex138" | awk '{print $1}')
-  printf '%s config.cfg\n' "$fex_sha" > "${fex138%/*}/.sil-iw8-user-graphics"
-  sil_iw8_fex_tune_config "$fex138" 100 0 High 1.38.3 "fex-sig" 0.85 6 1 1
-  ! grep -Fq '1847523626' "$fex138"
-  grep -Fq 'setcl 1950622058 "85"' "$fex138"
-  test -f "${fex138%/*}/.sil-iw8-perf-v3"
 )
 echo 'PASS IW8-Mod 1.38.3 discovery, safe .build.info repair, CrossArch Metal 3 default, Discord DLL check, and Graphics Config preservation'
+
+# End-to-end dry-run of sil_iw8_crossarch_play for Verdansk 1.44:
+# verifies Direct Scanout default, IW8MOD_MIC_CAPTURE=0 default, MW19_BINK_FIX=1,
+# WINEDEBUG=-all,err+virtual,err+seh, libdx12-metal4-opt-arm64.dylib dynamic VRAM cap
+# with SIL_STAGE_BC=0, quiet wineserver msync log, pre-Metal rc=5 single retry,
+# and complete iw8mod.log telemetry.
+(
+  e2e_home="$tmp/ca-e2e-home"
+  e2e_kit="$tmp/ca-e2e-kit"
+  e2e_game="$tmp/ca-e2e-wz144"
+  e2e_eng="$e2e_home/cache/iw8-crossarch-engine"
+  e2e_gptk="$e2e_home/cache/gptk4"
+  mkdir -p "$e2e_home/logs" "$e2e_home/cache" "$e2e_game" \
+    "$e2e_kit/tools" "$e2e_kit/payload/bo7" "$e2e_kit/payload/dx12" "$e2e_kit/payload/mw19" "$e2e_kit/payload/iw8mod/lua_addon/ui" \
+    "$e2e_eng/bin" "$e2e_eng/lib/wine/aarch64-windows" "$e2e_eng/lib/wine/aarch64-unix" \
+    "$e2e_eng/lib/external/CrossArchitecture.framework" \
+    "$e2e_gptk/D3DMetal.framework/Versions/A" "$e2e_gptk/CrossArchitecture.framework/Versions/A" \
+    "$e2e_gptk/external" "$e2e_gptk/wine/aarch64-unix" "$e2e_gptk/wine/aarch64-windows"
+  cp "$kit/tools/"{iw8mod.sh,iw8-profile.sh,iw8-defaults.py,iw8-crossarch-abi.sh,dx12-common.sh,dx12-display.sh,crossarch-engine.sh,crossarch-controllers.sh,digest.sh} "$e2e_kit/tools/"
+  cp "$kit/payload/iw8mod/"{version.dll,Bots.gsc} "$e2e_kit/payload/iw8mod/"
+  cp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$e2e_kit/payload/iw8mod/lua_addon/ui/"
+  printf 'ov\n' > "$e2e_kit/payload/bo7/crossarch-overlay.tar.xz"
+  cp "$kit/payload/mw19/libmw19-crossarch-arm64.dylib" "$e2e_kit/payload/mw19/"
+  cp "$kit/payload/dx12/"{libdx12-reflex-sleep-arm64.dylib,libdx12-direct-scanout-arm64.dylib} \
+    "$e2e_kit/payload/dx12/"
+  clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+    -install_name "@rpath/libdx12-shader-cache-arm64.dylib" \
+    -Wl,-weak_library,"$kit/tools/libCoreFSCache.tbd" \
+    -o "$e2e_kit/payload/dx12/libdx12-shader-cache-arm64.dylib" "$kit/tools/dx12-shader-cache-arm64.c"
+  clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+    -install_name "@rpath/libdx12-metal4-opt-arm64.dylib" \
+    -o "$e2e_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" \
+    "$kit/tools/dx12-metal4-opt-arm64.c" "$kit/tools/dx12-metal4-opt-arm64.S"
+  codesign -fs - "$e2e_kit/payload/dx12/libdx12-shader-cache-arm64.dylib" \
+    "$e2e_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" >/dev/null 2>&1
+  printf 'D3DMetal-4.0b4\n' > "$e2e_gptk/VERSION"
+  printf 'stub\n' > "$e2e_gptk/D3DMetal.framework/Versions/A/D3DMetal"
+  printf 'stub\n' > "$e2e_gptk/CrossArchitecture.framework/Versions/A/CrossArchitecture"
+  printf 'stub\n' > "$e2e_gptk/external/libd3dshared.dylib"
+  printf 'stub\n' > "$e2e_gptk/wine/aarch64-unix/libcrossarchitecture.so"
+  printf 'stub\n' > "$e2e_gptk/wine/aarch64-windows/libcrossarchitecture.dll"
+  printf 'stub\n' > "$e2e_gptk/wine/aarch64-windows/d3d12.dll"
+  printf 'stub\n' > "$e2e_gptk/wine/aarch64-windows/d3d12core.dll"
+  printf 'stub\n' > "$e2e_gptk/wine/aarch64-windows/dxgi.dll"
+  printf 'stub\n' > "$e2e_gptk/wine/aarch64-windows/nvngx-on-metalfx.dll"
+  touch "$e2e_eng/lib/wine/aarch64-unix/ntdll.so" "$e2e_eng/lib/wine/aarch64-windows/ntdll.dll" \
+    "$e2e_eng/lib/wine/aarch64-windows/libcrossarchitecture.dll" "$e2e_eng/lib/wine/aarch64-unix/libcrossarchitecture.so" \
+    "$e2e_eng/lib/external/CrossArchitecture.framework/CrossArchitecture"
+  printf 'Active|Version\n1|1.44.0.10435696\n' > "$e2e_game/.build.info"
+  printf 'exe\n' > "$e2e_game/ModernWarfare.exe"
+
+  cat > "$e2e_eng/bin/wineserver" <<'EOF'
+#!/bin/bash
+printf 'ws:%s|mlog=%s\n' "$*" "${MW4_MSYNC_LOG:-unset}" >> "$SIL_E2E_LOG"
+exit 0
+EOF
+  # Compile a tiny non-SIP arm64 fake wine executable so macOS preserves
+  # DYLD_INSERT_LIBRARIES AND verifies all 5 real arm64 dylibs load & coexist cleanly.
+  cat > "$tmp/e2e_wine.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static const char *ge(const char *k) { const char *v = getenv(k); return v ? v : ""; }
+
+int main(int argc, char **argv) {
+    const char *logp = ge("SIL_E2E_LOG");
+    FILE *f = fopen(logp, "a");
+    if (f) {
+        fprintf(f, "wine:");
+        for (int i = 1; i < argc; i++) fprintf(f, "%s%s", i > 1 ? " " : "", argv[i]);
+        fprintf(f, "|dbg=%s|mic=%s|bink=%s|bsync=%s|sbc=%s|sbm=%s|coh=%s|rm=%s|bll=%s|vram=%s|m4exe=%s|draw=%s|ov=%s|dyld=%s\n",
+                ge("WINEDEBUG"), ge("IW8MOD_MIC_CAPTURE"), ge("MW19_BINK_FIX"),
+                ge("MW19_BINK_SYNC_ONLY"), ge("SIL_STAGE_BC"), ge("SIL_BC_STAGE_MASK"),
+                ge("SIL_IR_COHERENT_MASK"), ge("SIL_MTLFX_REACTIVE_MODE"),
+                ge("SIL_REFLEX_BOOST_ON_LL"), ge("SIL_VRAM_BUDGET_MB"),
+                ge("SIL_METAL4_OPT_EXE"), ge("WINE_METAL_MAX_DRAWABLES"),
+                ge("WINEDLLOVERRIDES"), ge("DYLD_INSERT_LIBRARIES"));
+        fclose(f);
+    }
+    if (argc > 1 && strcmp(argv[1], "wineboot") == 0) {
+        const char *pfx = ge("WINEPREFIX");
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/drive_c", pfx); mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/drive_c/windows", pfx); mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/drive_c/windows/system32", pfx); mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/drive_c/users", pfx); mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/drive_c/users/crossover", pfx); mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/system.reg", pfx);
+        FILE *r = fopen(p, "w"); if (r) { fputs("WINE REGISTRY Version 2\n", r); fclose(r); }
+        snprintf(p, sizeof(p), "%s/user.reg", pfx);
+        r = fopen(p, "w"); if (r) { fputs("WINE REGISTRY Version 2\n", r); fclose(r); }
+    } else if (argc > 1 && strcmp(argv[1], "C:\\iw8mod\\ModernWarfare.exe") == 0) {
+        const char *flag = ge("SIL_E2E_FIRST_DONE");
+        if (access(flag, F_OK) != 0) {
+            FILE *ff = fopen(flag, "w"); if (ff) fclose(ff);
+            fprintf(stderr, "wine: Unhandled page fault on read access to 0000000000000000\n");
+            return 5;
+        }
+    }
+    return 0;
+}
+EOF
+  clang -arch arm64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0 \
+    -o "$e2e_eng/bin/wine" "$tmp/e2e_wine.c"
+  codesign -fs - "$e2e_eng/bin/wine" >/dev/null 2>&1
+  chmod +x "$e2e_eng/bin/wineserver"
+
+  export SIL_E2E_LOG="$e2e_home/e2e.log"
+  export SIL_E2E_FIRST_DONE="$e2e_home/first-done"
+  kit="$e2e_kit" home="$e2e_home"
+  . "$kit/tools/iw8mod.sh"
+  sil_iw8_crossarch_ensure_engine() { return 0; }
+  sil_iw8_watch_settings() { return 0; }
+  sil_dx12_detect_hw() {
+    mem_gb=16; ram_gb=16; gpu_cores=16; pcores=8; cpu_brand="Apple M1 Pro"
+    chip_gen=1; gpu_weight=16; gpu_score=256; gpu_tier=1; hw_detected=1
+  }
+  unset IW8MOD_MIC_CAPTURE IW8MOD_BINK_FIX IW8MOD_STAGE_BC IW8MOD_VRAM_BUDGET_MB IW8MOD_CA_DRAWABLES IW8MOD_MAX_DRAWABLES IW8MOD_MSYNC_LOG
+  IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3 IW8MOD_ENGINE=rosetta IW8MOD_FEX=1 \
+    IW8MOD_DISPLAY_MODE=0 SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
+    sil_iw8_use "$e2e_game"
+  IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3 IW8MOD_ENGINE=rosetta IW8MOD_FEX=1 \
+    IW8MOD_DISPLAY_MODE=0 SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
+    sil_iw8_crossarch_play
+
+  # Verify pre-Metal rc=5 triggered exactly one retry (2 game invocations total).
+  test "$(grep -Fc 'wine:C:\iw8mod\ModernWarfare.exe ' "$SIL_E2E_LOG")" -eq 2
+  # Verify Direct Scanout + Metal4 Opt (VRAM cap 6144 + sbm=0x100 + coh=0x100 + rm=0) + Reflex boost-on-LL + mic=0 + bink=1 + drawables=3 + WINEDEBUG + ucrtbase=b.
+  game_line=$(grep -F 'wine:C:\iw8mod\ModernWarfare.exe ' "$SIL_E2E_LOG" | head -n1)
+  echo "$game_line" | grep -Fq '|dbg=-all,err+virtual,err+seh|mic=0|bink=1|bsync=0|sbc=1|sbm=0x100|coh=0x100|rm=0|bll=1|vram=6144|m4exe=ModernWarfare.exe|draw=3|'
+  echo "$game_line" | grep -Fq 'd3d12,d3d12core,d3d11,d3d10,dxgi,ucrtbase=b'
+  echo "$game_line" | grep -Fq 'C:\iw8mod\vcruntime140,C:\iw8mod\msvcp140,C:\iw8mod\concrt140=n,b'
+  echo "$game_line" | grep -Fq 'libmw19-crossarch-arm64.dylib'
+  echo "$game_line" | grep -Fq 'libdx12-reflex-sleep-arm64.dylib'
+  echo "$game_line" | grep -Fq 'libdx12-direct-scanout-arm64.dylib'
+  echo "$game_line" | grep -Fq 'libdx12-shader-cache-arm64.dylib'
+  echo "$game_line" | grep -Fq 'libdx12-metal4-opt-arm64.dylib'
+  # Verify wineserver msync logging is quiet by default.
+  grep -Fq 'ws:-p60|mlog=unset' "$SIL_E2E_LOG"
+  # Verify telemetry & deprecated engine note logged cleanly in iw8mod.log.
+  grep -Fq 'sbm=0x100 coh=0x100' "$e2e_home/logs/iw8mod.log"
+  grep -Fq 'ds=1 sc=1 m4opt=1 rm=0 vram_cap=6144 mic=0 binkfix=1' "$e2e_home/logs/iw8mod.log"
+  grep -Fq 'Ignoring deprecated IW8MOD_ENGINE=rosetta' "$e2e_home/logs/iw8mod.log"
+  grep -Fq 'pre-Metal CrossArchitecture startup fault (exit 5); retrying once' "$e2e_home/logs/iw8mod.log"
+  test ! -e "$e2e_home/cache/iw8-crossarch/launch.pid"
+
+  # Verify SIL_IR_FLUSH_FRAG_NAN=1 alone attaches libdx12-metal4-opt-arm64.dylib + tags .ffn1 even when sbm/coh/rm/vram are all off
+  : > "$SIL_E2E_LOG"
+  : > "$e2e_home/logs/iw8mod.log"
+  IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3 IW8MOD_OS_BUILD=26C62 IW8MOD_STAGE_BC=0 IW8MOD_IR_COHERENT_MASK=off \
+    IW8MOD_MTLFX_REACTIVE_MODE=off IW8MOD_VRAM_BUDGET_MB=0 IW8MOD_IR_FLUSH_FRAG_NAN=1 \
+    IW8MOD_DISPLAY_MODE=0 SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
+    sil_iw8_crossarch_play
+  ffn_line=$(grep -F 'wine:C:\iw8mod\ModernWarfare.exe ' "$SIL_E2E_LOG" | head -n1)
+  echo "$ffn_line" | grep -Fq '|sbc=0|sbm=|coh=|rm=|bll=1|vram=|m4exe=ModernWarfare.exe|'
+  echo "$ffn_line" | grep -Fq 'libdx12-metal4-opt-arm64.dylib'
+  grep -Fq 'm4opt=1 ' "$e2e_home/logs/iw8mod.log"
+  grep -Fq 'cache=io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.ffn1.os26C62' "$e2e_home/logs/iw8mod.log"
+)
+echo 'PASS IW8-Mod 1.44 end-to-end CrossArch launch (Direct scanout, mic=0, bink=1, sbm=0x100+coh=0x100+rm=0+bll=1+vram=6144, rc=5 retry, quiet msync, lock cleanup)'

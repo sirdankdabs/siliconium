@@ -98,17 +98,7 @@ struct GameWindowTarget {
             }
         }
         if isIW8 {
-            // Under MetalSharp-Wine linuxhost (wsd), the game window's owner
-            // is "IW8-Mod" (skip the ~658x400 iw8-mod console; wait for the
-            // main 3D renderer window >= 800 px wide).
-            for window in visibleWindows {
-                guard (window[kCGWindowOwnerName as String] as? String) == "IW8-Mod",
-                      let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
-                      (bounds["Width"] ?? 0) >= 800,
-                      let pid = window[kCGWindowOwnerPID as String] as? Int32 else { continue }
-                return pid
-            }
-            // Under Native Rosetta 2 + Apple GPTK 4, wait for ModernWarfare.exe's
+            // Under Wine 12 ARM64 CrossArch + Apple GPTK 4, wait for ModernWarfare.exe's
             // main 3D window (>= 1000 px wide) so the 853x480 splash is skipped.
             let largeOwners = Set(visibleWindows.compactMap { window -> Int32? in
                 guard let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],

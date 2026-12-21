@@ -692,6 +692,9 @@ struct PlutoniumGameView: View {
         .sheet(isPresented: $showIW8GraphicsConfig) {
             IW8GraphicsConfigSheet().environmentObject(state)
         }
+        .onAppear {
+            if game == .iw8mod { state.refreshBO7Status() }
+        }
         .confirmationDialog("Remove the \(game.title) setup?", isPresented: $confirmRemove) {
             Button("Remove the \(game.title) setup", role: .destructive) { state.removeSetup(game.rawValue) }
             Button("Remove everything (engine and Plutonium)", role: .destructive) { state.removeSetup("all") }
@@ -1250,11 +1253,9 @@ struct SetupChecklist: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Set up").font(.system(size: 18, weight: .bold)).foregroundStyle(.white)
-            if game != .iw8mod || state.iw8Runtime(warzone: true).needsRosetta {
+            if game != .iw8mod {
                 Check(done: state.rosettaInstalled, title: "Rosetta 2",
                       detail: "Run in Terminal: softwareupdate --install-rosetta --agree-to-license")
-            }
-            if game != .iw8mod || state.iw8Runtime(warzone: true) == .legacy {
                 Check(done: state.engineInstalled, title: "Siliconium engine",
                       detail: "Downloads our engine, built from open source, and adds our patches. About 330 MB.") {
                     Button("Install") { state.installEngine() }.disabled(state.progress != nil)
@@ -1318,11 +1319,16 @@ struct SetupChecklist: View {
                     }
                 }
                 if game == .iw8mod {
-                    let legacy = state.iw8Runtime(warzone: true) == .legacy
-                    Check(done: state.iw8RuntimeReady(warzone: true), title: legacy ? "Legacy Rosetta 2" : "IW8-Mod engine",
-                          detail: legacy ? "Install CrossOver for D3DMetal or choose Automatic in Settings."
-                                         : "Choose Automatic in Settings and import the full Apple GPTK 4 disk image.") {
-                        Button("Settings…") { state.settingsGame = .iw8mod }
+                    let macOS27 = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+                    Check(done: macOS27, title: "macOS 27 or later",
+                          detail: "MW2019 Warzone (IW8-Mod) runs exclusively on macOS 27+ with Wine 12 ARM64 CrossArchitecture and Apple GPTK 4.")
+                    Check(done: state.snapshot.coldWarCrossArchKit, title: "Apple GPTK 4 (CrossArchitecture)",
+                          detail: macOS27
+                              ? "Import the full Apple GPTK 4 disk image (with D3DMetal 4 and CrossArchitecture) in Settings."
+                              : "Requires macOS 27 or later and the full Apple GPTK 4 disk image.") {
+                        if macOS27 {
+                            Button("Settings…") { state.settingsGame = .iw8mod }
+                        }
                     }
                     if state.snapshot.iw8BuildInfo.manifestState == .undotted {
                         Check(done: false, title: "Build manifest (.build.info)",

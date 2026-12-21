@@ -60,9 +60,10 @@
  *   7. CoreAudio eCapture Direct Scanout guard (disable mic privacy dot):
  *      Hooks winecoreaudio.so ___wine_unix_call_funcs[4] (unix_get_endpoint_ids)
  *      to return S_OK / num=0 for flow==1 (eCapture) while leaving eRender
- *      playback untouched. Enabled by default for SP/offline MW19
- *      (MW19_MIC_CAPTURE=1 restores mic); OFF by default for IW8-Mod Warzone
- *      multiplayer so voice chat stays ON (opt-in via IW8MOD_MIC_CAPTURE=0).
+ *      playback untouched. Enabled by default for both MW19 and IW8-Mod
+ *      (Warzone) so macOS's orange mic dot never forces WindowServer Composite
+ *      over Direct scanout (opt-in voice chat via MW19_MIC_CAPTURE=1 or
+ *      IW8MOD_MIC_CAPTURE=1, subject to global SIL_MIC_CAPTURE=0).
  *
  * Build:
  *   clang -arch arm64 -mmacosx-version-min=15.0 -shared -O2 -Wall -Wextra -Werror \
@@ -122,7 +123,12 @@ typedef struct {
 static determine_action_fn    g_orig_determine_action = NULL;
 static convert_to_x86_fn    g_orig_convert_to_x86   = NULL;
 static convert_to_arm_fn    g_orig_convert_to_arm   = NULL;
-static invalidate_region_fn g_orig_invalidate_region = NULL;
+static _Atomic uintptr_t    g_orig_invalidate_region_ptr = 0;
+
+static inline invalidate_region_fn load_invalidate_region(void)
+{
+    return (invalidate_region_fn)atomic_load_explicit(&g_orig_invalidate_region_ptr, memory_order_acquire);
+}
 static is_ec_bitmap_fn      g_is_ec_bitmap          = NULL;
 static uint64_t * const    *g_ec_bitmap_ptr         = NULL;
 
@@ -188,6 +194,7 @@ static atomic_uint g_hint_nop_hits = 0;
 static atomic_uint g_div_zero_hits = 0;
 static atomic_uint g_diag_hits = 0;
 static atomic_uint g_shadow_pe_hits = 0;
+static atomic_uint g_shadow_prejit_hits = 0;
 static int g_wz144_havok_guard = 0;
 static atomic_uint g_havok_guard_hits = 0;
 static int g_wz144_mempaged_guard = 0;
@@ -197,7 +204,8 @@ static int safe_read(uint64_t addr, void *dst, size_t sz);
 static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, const char *target);
 static int read_pe_export_name_and_size(uint64_t base, char *out_name, size_t out_sz, uint32_t *out_img_sz);
 static uint64_t redirect_shadow_pe_to_real(uint64_t fault_rip, uint64_t rdi, uint32_t mach_thread);
-static void try_redirect_shadow_pe_prejit(uint64_t pc);
+static void try_redirect_shadow_pe_prejit(uint64_t pc, int is_hex);
+static int shadow_pe_range_contains(uint64_t addr);
 static int g_shadow_ff25_enabled = 1;
 
 static void log_hex64(char *dst, uint64_t v)
@@ -258,6 +266,45 @@ static void log_unhandled_exc(uint32_t kind, uint32_t x86_exc, uint64_t rip, uin
 
 static atomic_uint g_fastfail_logged = 0;
 
+static int find_enclosing_pe_info(uint64_t pc, uint64_t *out_base, uint32_t *out_img_sz,
+                                  char *out_name, size_t out_name_sz)
+{
+    if (out_base) *out_base = 0;
+    if (out_img_sz) *out_img_sz = 0;
+    if (out_name && out_name_sz > 0) out_name[0] = '\0';
+    if (pc < 0x10000ULL || pc >= 0x7fffffffffffULL) return 0;
+
+    uint64_t scan = pc & ~0xFFFFULL;
+    for (int st = 0; st < 2560 && scan >= 0x10000ULL; st++, scan -= 0x10000ULL) {
+        uint8_t mz[2];
+        if (!safe_read(scan, mz, 2)) continue;
+        if (mz[0] == 'M' && mz[1] == 'Z') {
+            uint8_t hdr[0x100];
+            uint32_t pe = 0;
+            if (safe_read(scan, hdr, sizeof(hdr))) {
+                memcpy(&pe, hdr + 0x3c, 4);
+                if (pe <= 0x200) {
+                    uint8_t sig[0x60];
+                    if (safe_read(scan + pe, sig, sizeof(sig)) &&
+                        sig[0] == 'P' && sig[1] == 'E' && sig[2] == 0 && sig[3] == 0) {
+                        uint32_t isz = 0;
+                        memcpy(&isz, sig + 24 + 56, 4);
+                        if (isz >= 0x1000 && pc < scan + (uint64_t)isz) {
+                            if (out_base) *out_base = scan;
+                            if (out_img_sz) *out_img_sz = isz;
+                            if (out_name && out_name_sz > 0) {
+                                (void)read_pe_export_name_and_size(scan, out_name, out_name_sz, NULL);
+                            }
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static void log_fastfail_diag(uint32_t kind, uint32_t x86_exc, const uint8_t *x86_ctx, uint64_t rip)
 {
     if (atomic_fetch_add(&g_fastfail_logged, 1) >= 4) return;
@@ -292,38 +339,15 @@ static void log_fastfail_diag(uint32_t kind, uint32_t x86_exc, const uint8_t *x8
     /* Find enclosing PE image base (allow gaps across protected pages) */
     uint64_t pe_base = 0;
     uint32_t pe_img_sz = 0;
-    uint64_t scan = rip & ~0xFFFFULL;
-    for (int st = 0; st < 2560 && scan >= 0x10000ULL; st++, scan -= 0x10000ULL) {
-        uint8_t mz[2];
-        if (!safe_read(scan, mz, 2)) continue;
-        if (mz[0] == 'M' && mz[1] == 'Z') {
-            uint8_t hdr[0x100];
-            uint32_t pe = 0;
-            if (safe_read(scan, hdr, sizeof(hdr))) {
-                memcpy(&pe, hdr + 0x3c, 4);
-                if (pe <= 0x200) {
-                    uint8_t sig[0x60];
-                    if (safe_read(scan + pe, sig, sizeof(sig)) &&
-                        sig[0] == 'P' && sig[1] == 'E' && sig[2] == 0 && sig[3] == 0) {
-                        uint32_t isz = 0;
-                        memcpy(&isz, sig + 24 + 56, 4);
-                        if (isz >= 0x1000 && rip < scan + (uint64_t)isz) {
-                            pe_base = scan;
-                            pe_img_sz = isz;
-                            s = " base=0x"; while (*s) buf[n++] = *s++;
-                            log_hex64(buf + n, scan); n += 16;
-                            s = " rva=0x"; while (*s) buf[n++] = *s++;
-                            log_hex64(buf + n, rip - scan); n += 16;
-                            char nm[48];
-                            if (read_pe_export_name_and_size(scan, nm, sizeof(nm), NULL)) {
-                                s = " mod="; while (*s) buf[n++] = *s++;
-                                for (int k = 0; k < 31 && nm[k] >= 0x20 && nm[k] < 0x7f; k++) buf[n++] = nm[k];
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
+    char pe_nm[48];
+    if (find_enclosing_pe_info(rip, &pe_base, &pe_img_sz, pe_nm, sizeof(pe_nm))) {
+        s = " base=0x"; while (*s) buf[n++] = *s++;
+        log_hex64(buf + n, pe_base); n += 16;
+        s = " rva=0x"; while (*s) buf[n++] = *s++;
+        log_hex64(buf + n, rip - pe_base); n += 16;
+        if (pe_nm[0]) {
+            s = " mod="; while (*s) buf[n++] = *s++;
+            for (int k = 0; k < 31 && pe_nm[k] >= 0x20 && pe_nm[k] < 0x7f; k++) buf[n++] = pe_nm[k];
         }
     }
     buf[n++] = '\n';
@@ -416,6 +440,117 @@ static void log_fastfail_diag(uint32_t kind, uint32_t x86_exc, const uint8_t *x8
             buf[n++] = '\n';
             (void)write(STDERR_FILENO, buf, (size_t)n);
         }
+
+        /* Passive read-only decode of ntdll!call_seh_handlers DISPATCHER_CONTEXT
+         * at stk[5] (rsp+0x5d8), plus the underlying original EXCEPTION_RECORD
+         * (dc+0x8a8 == rsp+0xe80) and CONTEXT (dc+0x3b8 == rsp+0x990) that triggered
+         * SEH unwind before __GSHandlerCheck masked it with 0xC0000409. */
+        uint64_t dc_va = stk[5];
+        if (dc_va > rsp && dc_va < rsp + 0x2000ULL && (dc_va & 7ULL) == 0ULL) {
+            uint64_t dc[8];
+            if (safe_read(dc_va, dc, sizeof(dc)) &&
+                dc[6] >= 0x10000ULL && dc[6] < 0x7fffffffffffULL &&
+                dc[3] > dc_va && dc[3] < dc_va + 0x40000ULL) {
+                n = 0;
+                s = "[mw19-ca] fastfail seh_dc=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, dc_va); n += 16;
+                s = " ctrl_pc=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, dc[0]); n += 16;
+                s = " img=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, dc[1]); n += 16;
+                s = " est_frame=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, dc[3]); n += 16;
+                s = " handler=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, dc[6]); n += 16;
+                s = " hdata=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, dc[7]); n += 16;
+                s = " ctx=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, dc[5]); n += 16;
+                buf[n++] = '\n';
+                (void)write(STDERR_FILENO, buf, (size_t)n);
+
+                uint64_t orig_rec_va = dc_va + 0x8a8ULL;
+                uint64_t orig_ctx_va = dc_va + 0x3b8ULL;
+                uint8_t orec[48];
+                if (safe_read(orig_rec_va, orec, sizeof(orec))) {
+                    uint32_t ocode = 0, oflags = 0, onp = 0;
+                    uint64_t oaddr = 0, op0 = 0, op1 = 0;
+                    memcpy(&ocode,  orec + 0x00, 4);
+                    memcpy(&oflags, orec + 0x04, 4);
+                    memcpy(&oaddr,  orec + 0x10, 8);
+                    memcpy(&onp,    orec + 0x18, 4);
+                    memcpy(&op0,    orec + 0x20, 8);
+                    memcpy(&op1,    orec + 0x28, 8);
+                    if (((ocode & 0xC0000000U) == 0xC0000000U ||
+                         (ocode & 0xC0000000U) == 0x80000000U) &&
+                        onp <= 15U) {
+                        uint64_t orip = 0, orsp = 0, orbp = 0, orax = 0, orbx = 0, orcx = 0;
+                        int have_octx = 0;
+                        uint8_t octx[0x100];
+                        if (safe_read(orig_ctx_va, octx, sizeof(octx))) {
+                            uint32_t cflags = 0;
+                            uint64_t trsp = 0;
+                            memcpy(&cflags, octx + 0x30, 4);
+                            memcpy(&trsp,   octx + 0x98, 8);
+                            if ((cflags & 0x00100000U) != 0U &&
+                                trsp > orig_rec_va && trsp < orig_rec_va + 0x40000ULL) {
+                                memcpy(&orax, octx + 0x78, 8);
+                                memcpy(&orcx, octx + 0x80, 8);
+                                memcpy(&orbx, octx + 0x90, 8);
+                                memcpy(&orsp, octx + 0x98, 8);
+                                memcpy(&orbp, octx + 0xa0, 8);
+                                memcpy(&orip, octx + 0xf8, 8);
+                                have_octx = 1;
+                            }
+                        }
+                        n = 0;
+                        s = "[mw19-ca] fastfail orig_exc code=0x"; while (*s) buf[n++] = *s++;
+                        for (int i = 7; i >= 0; i--) buf[n++] = hx[(ocode >> (i * 4)) & 0xF];
+                        s = " flags=0x"; while (*s) buf[n++] = *s++;
+                        for (int i = 7; i >= 0; i--) buf[n++] = hx[(oflags >> (i * 4)) & 0xF];
+                        s = " addr=0x"; while (*s) buf[n++] = *s++;
+                        log_hex64(buf + n, oaddr); n += 16;
+                        s = " p0=0x"; while (*s) buf[n++] = *s++;
+                        log_hex64(buf + n, op0); n += 16;
+                        s = " p1=0x"; while (*s) buf[n++] = *s++;
+                        log_hex64(buf + n, op1); n += 16;
+                        if (have_octx) {
+                            s = " rip=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, orip); n += 16;
+                            s = " rsp=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, orsp); n += 16;
+                            s = " rbp=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, orbp); n += 16;
+                            s = " rax=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, orax); n += 16;
+                            s = " rbx=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, orbx); n += 16;
+                            s = " rcx=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, orcx); n += 16;
+                        }
+                        uint64_t orig_pc = (have_octx && orip >= 0x10000ULL) ? orip : oaddr;
+                        uint64_t ope_base = 0;
+                        uint32_t ope_sz = 0;
+                        char ope_nm[48];
+                        if (find_enclosing_pe_info(orig_pc, &ope_base, &ope_sz, ope_nm, sizeof(ope_nm))) {
+                            s = " base=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, ope_base); n += 16;
+                            s = " rva=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, orig_pc - ope_base); n += 16;
+                            if (ope_nm[0]) {
+                                s = " mod="; while (*s) buf[n++] = *s++;
+                                for (int k = 0; k < 31 && ope_nm[k] >= 0x20 && ope_nm[k] < 0x7f; k++) {
+                                    buf[n++] = ope_nm[k];
+                                }
+                            }
+                        }
+                        buf[n++] = '\n';
+                        (void)write(STDERR_FILENO, buf, (size_t)n);
+                    }
+                }
+            }
+        }
+
         /* Dump up to 4 candidate return addresses inside the PE's .text */
         int found = 0;
         for (int i = 6; i < 32 && found < 4; i++) {
@@ -796,7 +931,7 @@ static void try_guard_coreaudio_capture(const struct mach_header_64 *mh, intptr_
         if (g_mic_forced_off) {
             fprintf(stderr, "[mw19-ca] disabled CoreAudio mic capture (SIL_MIC_CAPTURE=0)\n");
         } else if (g_is_iw8mod) {
-            fprintf(stderr, "[mw19-ca] disabled CoreAudio mic capture for IW8-Mod (IW8MOD_MIC_CAPTURE=0)\n");
+            fprintf(stderr, "[mw19-ca] disabled unused CoreAudio mic capture for IW8-Mod (Direct scanout; set IW8MOD_MIC_CAPTURE=1 to enable)\n");
         } else {
             fprintf(stderr, "[mw19-ca] disabled unused CoreAudio mic capture (set MW19_MIC_CAPTURE=1 to enable)\n");
         }
@@ -1017,7 +1152,7 @@ void my_perm_query_c(uint64_t addr, PermResult *out)
             int is_hex  = ((probe[0] == 0x48 || probe[0] == 0x47) &&
                            probe[1] == 0x8B && probe[2] == 0xC4 && probe[9] == 0xE9);
             if (is_ff25 || is_hex) {
-                try_redirect_shadow_pe_prejit(addr);
+                try_redirect_shadow_pe_prejit(addr, is_hex);
             }
         }
     }
@@ -1632,7 +1767,7 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
     /* CrossArchExceptionInfo.kind: 1 = SIGSEGV, 2 = SIGILL, 3 = SIGFPE, 6 = SIGTRAP (BRK from JIT) */
     uint32_t kind = *(const uint32_t *)exc_info;
     if (kind != 2 && kind != 3 && kind != 6 &&
-        !((g_wz144_havok_guard || g_wz144_mempaged_guard) && kind == 1)) {
+        !((g_wz144_havok_guard || g_wz144_mempaged_guard || g_shadow_ff25_enabled) && kind == 1)) {
         return action;
     }
     if (g_ss_ready && kind == 6) {
@@ -1646,7 +1781,8 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
 
     /* Pre-filter SIGSEGV (kind == 1) directly from exc_info/ARM64 thread state
      * so we never invoke convert_to_x86_context on normal startup/Arxan/guard
-     * page faults. In CrossArch JIT, ss[0]=RAX, ss[4]=RSP, ss[14]=R14. */
+     * page faults. In CrossArch JIT, ss[0]=RAX, ss[4]=RSP, ss[7]=RDI, ss[14]=R14. */
+    int maybe_shadow_segv = 0;
     if (kind == 1) {
         uint64_t *ss = *(uint64_t * const *)((const uint8_t *)exc_info + 0x18);
         if (!ss) {
@@ -1703,28 +1839,37 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
             }
             return action;
         }
-        if (!g_wz144_havok_guard || (pre_acc != 1 && pre_acc != 4)) {
-            return action;
+        /* Shadow ARM64X PE SIGSEGV safety net: ARM64 prologues executed as x86-64
+         * (e.g. gdi32!StretchBlt `ff 43 02` -> inc [rbx+2], BitBlt `ff 03`,
+         * CreateCompatibleDC `30 03`) raise SIGSEGV (kind=1) rather than #UD.
+         * Pre-filter strictly to data R/W faults on the permanently-unmapped NULL
+         * page (<0x10000) or when RDI (ss[7]) points into a tracked shadow PE so
+         * normal PAGE_GUARD / Arxan faults never invoke convert_to_x86_context. */
+        if (g_shadow_ff25_enabled && (pre_acc == 1 || pre_acc == 2) &&
+            (pre_far < 0x10000ULL || shadow_pe_range_contains(ss[7]))) {
+            maybe_shadow_segv = 1;
         }
         int maybe_havok = 0;
-        if (pre_acc == 1 && (pre_far == ss[14] || pre_far == ss[0] + 0xb8ULL)) {
-            maybe_havok = 1;
-        } else if (ss[4] >= 0x10000ULL && ss[4] < 0x7fffffffffffULL - 8ULL) {
-            uint64_t ret_addr = 0;
-            static const uint8_t sig_call[13] = {
-                0xFF, 0x90, 0xB8, 0x00, 0x00, 0x00,
-                0x48, 0x8B, 0x05, 0x49, 0x4F, 0x37, 0x15
-            };
-            if (safe_read(ss[4], &ret_addr, sizeof(ret_addr)) &&
-                ret_addr >= 0x10006ULL && ret_addr < 0x7fffffffffffULL - 0x10ULL) {
-                uint8_t cb[13];
-                if (safe_read(ret_addr - 6ULL, cb, sizeof(cb)) &&
-                    memcmp(cb, sig_call, sizeof(sig_call)) == 0) {
-                    maybe_havok = 1;
+        if (g_wz144_havok_guard && (pre_acc == 1 || pre_acc == 4)) {
+            if (pre_acc == 1 && (pre_far == ss[14] || pre_far == ss[0] + 0xb8ULL)) {
+                maybe_havok = 1;
+            } else if (ss[4] >= 0x10000ULL && ss[4] < 0x7fffffffffffULL - 8ULL) {
+                uint64_t ret_addr = 0;
+                static const uint8_t sig_call[13] = {
+                    0xFF, 0x90, 0xB8, 0x00, 0x00, 0x00,
+                    0x48, 0x8B, 0x05, 0x49, 0x4F, 0x37, 0x15
+                };
+                if (safe_read(ss[4], &ret_addr, sizeof(ret_addr)) &&
+                    ret_addr >= 0x10006ULL && ret_addr < 0x7fffffffffffULL - 0x10ULL) {
+                    uint8_t cb[13];
+                    if (safe_read(ret_addr - 6ULL, cb, sizeof(cb)) &&
+                        memcmp(cb, sig_call, sizeof(sig_call)) == 0) {
+                        maybe_havok = 1;
+                    }
                 }
             }
         }
-        if (!maybe_havok) {
+        if (!maybe_havok && !maybe_shadow_segv) {
             return action;
         }
     }
@@ -1743,6 +1888,19 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
         return 4;
     }
     if (kind == 1) {
+        if (maybe_shadow_segv) {
+            uint64_t rip1 = 0, rdi1 = 0;
+            memcpy(&rip1, x86_ctx + 0x98, 8);
+            memcpy(&rdi1, x86_ctx + 0x38, 8);
+            if (rip1 >= 0x10000ULL && rip1 < 0x600000000000ULL) {
+                uint64_t real_target = redirect_shadow_pe_to_real(rip1, rdi1, mach_thread);
+                if (real_target) {
+                    memcpy(x86_ctx + 0x98, &real_target, 8);
+                    g_orig_convert_to_arm(mach_thread, ca_ctx, x86_ctx, exc_info);
+                    return 4;
+                }
+            }
+        }
         return action;
     }
 
@@ -1945,11 +2103,16 @@ static void try_hook_libca_got(void)
     }
 }
 
+/* Forward declaration so CrossArchitecture.framework / libcrossarchitecture.so
+ * load callbacks atomically publish _invalidate_region and flush any guest code
+ * invalidations queued before it was resolved (serialized under g_inval_lock). */
+static void register_invalidate_region(invalidate_region_fn fn);
+
 static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
 {
     if (!mh || mh->magic != MH_MAGIC_64) return;
     if (g_ca_hooked && g_fi_hooked && (!g_ss_enabled || g_ss_got_hooked) &&
-        g_tess_patched && g_orig_invalidate_region &&
+        g_tess_patched && load_invalidate_region() &&
         g_wm_flush_patched && g_ntdll_rc_patched &&
         (g_ca_mic_patched || g_mic_capture_enabled)) return;
 
@@ -1961,7 +2124,7 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
         try_patch_winemac_deadlock((const struct mach_header_64 *)mh, slide);
     }
 
-    /* 0b. CoreAudio eCapture Direct Scanout guard (MW19 default; IW8-Mod opt-in) */
+    /* 0b. CoreAudio eCapture Direct Scanout guard (MW19 & IW8-Mod default) */
     if (!g_ca_mic_patched && !g_mic_capture_enabled && strcasestr(dli.dli_fname, "winecoreaudio.so")) {
         try_guard_coreaudio_capture((const struct mach_header_64 *)mh, slide);
     }
@@ -1983,7 +2146,9 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
         if (p_det) g_orig_determine_action = (determine_action_fn)(uintptr_t)p_det;
         if (p_x86) g_orig_convert_to_x86   = (convert_to_x86_fn)(uintptr_t)p_x86;
         if (p_arm) g_orig_convert_to_arm   = (convert_to_arm_fn)(uintptr_t)p_arm;
-        if (p_inv) g_orig_invalidate_region = (invalidate_region_fn)(uintptr_t)p_inv;
+        if (p_inv) {
+            register_invalidate_region((invalidate_region_fn)(uintptr_t)p_inv);
+        }
         g_cafw_base = (uint64_t)(uintptr_t)mh;
         uint64_t p_fi  = find_macho_sym(mh64, slide, "_framework_init");
         uint64_t p_gpr = find_macho_sym(mh64, slide, "_set_context_gpr_state");
@@ -2031,7 +2196,7 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
             g_orig_determine_action  = (determine_action_fn)dlsym(RTLD_DEFAULT, "determine_action");
             g_orig_convert_to_x86    = (convert_to_x86_fn)dlsym(RTLD_DEFAULT, "convert_to_x86_context");
             g_orig_convert_to_arm    = (convert_to_arm_fn)dlsym(RTLD_DEFAULT, "convert_to_arm_context");
-            g_orig_invalidate_region = (invalidate_region_fn)dlsym(RTLD_DEFAULT, "invalidate_region");
+            register_invalidate_region((invalidate_region_fn)dlsym(RTLD_DEFAULT, "invalidate_region"));
             if (!g_orig_framework_init) g_orig_framework_init = (framework_init_fn)dlsym(RTLD_DEFAULT, "framework_init");
             if (!g_orig_set_gpr_state)  g_orig_set_gpr_state  = (set_gpr_state_fn)dlsym(RTLD_DEFAULT, "set_context_gpr_state");
             if (!g_orig_x86_resume)     g_orig_x86_resume     = dlsym(RTLD_DEFAULT, "x86_resume");
@@ -2075,18 +2240,68 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
 
 /* --- Bink2 cutscene macroblock-corruption fix (x86_64 guest DLL in memory) --- */
 
-static void invalidate_guest_code(uint64_t addr, size_t len)
+typedef struct {
+    uint64_t addr;
+    size_t   len;
+} PendingGuestInval;
+
+#define MAX_PENDING_INVAL 8
+static PendingGuestInval g_pending_inval[MAX_PENDING_INVAL];
+static uint32_t          g_pending_inval_cnt = 0;
+static atomic_uint       g_inval_lock = 0;
+
+static void register_invalidate_region(invalidate_region_fn fn)
 {
-    if (!g_orig_invalidate_region) return;
-    uint64_t pg = addr & ~0xFFFULL;
-    uint64_t end = (addr + len + 0xFFFULL) & ~0xFFFULL;
-    g_orig_invalidate_region(pthread_mach_thread_np(pthread_self()), pg, end - pg);
+    if (!fn) return;
+    PendingGuestInval local[MAX_PENDING_INVAL];
+    uint32_t n = 0;
+    while (atomic_exchange_explicit(&g_inval_lock, 1, memory_order_acquire) != 0) {}
+    atomic_store_explicit(&g_orig_invalidate_region_ptr, (uintptr_t)fn, memory_order_release);
+    n = g_pending_inval_cnt;
+    if (n > 0) {
+        if (n > MAX_PENDING_INVAL) n = MAX_PENDING_INVAL;
+        memcpy(local, g_pending_inval, n * sizeof(PendingGuestInval));
+        g_pending_inval_cnt = 0;
+    }
+    atomic_store_explicit(&g_inval_lock, 0, memory_order_release);
+    if (n > 0) {
+        uint32_t th = pthread_mach_thread_np(pthread_self());
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t pg = local[i].addr & ~0xFFFULL;
+            uint64_t end = (local[i].addr + local[i].len + 0xFFFULL) & ~0xFFFULL;
+            fn(th, pg, end - pg);
+        }
+        fprintf(stderr, "[mw19-ca] flushed %u deferred CrossArch guest code invalidation(s)\n", n);
+        fflush(stderr);
+    }
+}
+
+static int invalidate_guest_code(uint64_t addr, size_t len)
+{
+    invalidate_region_fn fn = load_invalidate_region();
+    if (!fn) {
+        while (atomic_exchange_explicit(&g_inval_lock, 1, memory_order_acquire) != 0) {}
+        fn = load_invalidate_region();
+        if (!fn && g_pending_inval_cnt < MAX_PENDING_INVAL) {
+            g_pending_inval[g_pending_inval_cnt].addr = addr;
+            g_pending_inval[g_pending_inval_cnt].len = len;
+            g_pending_inval_cnt++;
+        }
+        atomic_store_explicit(&g_inval_lock, 0, memory_order_release);
+    }
+    if (fn) {
+        uint64_t pg = addr & ~0xFFFULL;
+        uint64_t end = (addr + len + 0xFFFULL) & ~0xFFFULL;
+        fn(pthread_mach_thread_np(pthread_self()), pg, end - pg);
+        return 1;
+    }
+    return 0;
 }
 
 static int g_bink_done = 0;
 static int g_gfesdk_done = 0;
 
-static void try_patch_guest_dll_at(uint64_t base, int want_bink)
+static void try_patch_guest_dll_at(uint64_t base, int want_bink, int sync_only, uint32_t *out_img_sz)
 {
     uint8_t hdr[0x400];
     if (!safe_read(base, hdr, sizeof(hdr))) return;
@@ -2098,6 +2313,12 @@ static void try_patch_guest_dll_at(uint64_t base, int want_bink)
     uint16_t magic = 0;
     memcpy(&magic, hdr + pe + 24, 2);
     if (magic != 0x20b) return; /* PE32+ */
+
+    uint32_t img_sz = 0;
+    memcpy(&img_sz, hdr + pe + 24 + 56, 4);
+    if (out_img_sz && img_sz >= 0x10000U && img_sz <= 0x20000000U) {
+        *out_img_sz = img_sz;
+    }
 
     uint32_t exp_rva = 0, exp_sz = 0;
     memcpy(&exp_rva, hdr + pe + 24 + 112, 4);
@@ -2135,8 +2356,9 @@ static void try_patch_guest_dll_at(uint64_t base, int want_bink)
                     /* mov eax, -1022 (0xfffffc02); ret */
                     static const uint8_t ret_err[6] = { 0xB8, 0x02, 0xFC, 0xFF, 0xFF, 0xC3 };
                     if (patch_bytes(va, ret_err, sizeof(ret_err), 1)) {
-                        invalidate_guest_code(va, sizeof(ret_err));
-                        fprintf(stderr, "[mw19-ca] stubbed GfeSDK!NVGSDK_Create -> -1022 (prevents ARM64EC unwind fault)\n");
+                        int inval_ok = invalidate_guest_code(va, sizeof(ret_err));
+                        fprintf(stderr, "[mw19-ca] stubbed GfeSDK!NVGSDK_Create -> -1022 (base=0x%llx inval=%s)\n",
+                                (unsigned long long)base, inval_ok ? "ok" : "deferred");
                         fflush(stderr);
                         g_gfesdk_done = 1;
                     }
@@ -2170,12 +2392,13 @@ static void try_patch_guest_dll_at(uint64_t base, int want_bink)
     /* x86_64 guest stubs: xor eax, eax; ret */
     static const uint8_t ret0[3] = { 0x31, 0xC0, 0xC3 };
     int patched = 0;
-    if (va_gpu && patch_bytes(va_gpu, ret0, sizeof(ret0), 1)) {
-        invalidate_guest_code(va_gpu, sizeof(ret0));
+    int all_inval = 1;
+    if (!sync_only && va_gpu && patch_bytes(va_gpu, ret0, sizeof(ret0), 1)) {
+        if (!invalidate_guest_code(va_gpu, sizeof(ret0))) all_inval = 0;
         patched++;
     }
     if (va_skip && patch_bytes(va_skip, ret0, sizeof(ret0), 1)) {
-        invalidate_guest_code(va_skip, sizeof(ret0));
+        if (!invalidate_guest_code(va_skip, sizeof(ret0))) all_inval = 0;
         patched++;
     }
 
@@ -2191,7 +2414,7 @@ static void try_patch_guest_dll_at(uint64_t base, int want_bink)
         };
         memcpy(stub + 5, &rel32, 4);
         if (patch_bytes(va_asyncmulti, stub, sizeof(stub), 1)) {
-            invalidate_guest_code(va_asyncmulti, sizeof(stub));
+            if (!invalidate_guest_code(va_asyncmulti, sizeof(stub))) all_inval = 0;
             patched++;
         }
     } else {
@@ -2205,13 +2428,15 @@ static void try_patch_guest_dll_at(uint64_t base, int want_bink)
         };
         memcpy(stub + 6, &va_doframe, 8);
         if (patch_bytes(va_asyncmulti, stub, sizeof(stub), 1)) {
-            invalidate_guest_code(va_asyncmulti, sizeof(stub));
+            if (!invalidate_guest_code(va_asyncmulti, sizeof(stub))) all_inval = 0;
             patched++;
         }
     }
 
     if (patched > 0) {
-        fprintf(stderr, "[mw19-ca] applied %d Bink2 cutscene fixes (CPU sync decode)\n", patched);
+        fprintf(stderr, "[mw19-ca] applied %d Bink2 cutscene fixes (%s, base=0x%llx, inval=%s)\n",
+                patched, sync_only ? "sync-only decode" : "CPU sync decode",
+                (unsigned long long)base, all_inval ? "ok" : "deferred");
         fflush(stderr);
         g_bink_done = 1;
     }
@@ -2222,11 +2447,15 @@ static void *bink_patch_thread(void *arg)
     (void)arg;
     const char *env = getenv("MW19_BINK_FIX");
     int want_bink = (!env || env[0] != '0');
-    /* Scan quickly at startup for statically-loaded bink2w64.dll / GfeSDK.dll,
-     * then poll gently for up to 3 minutes for delay-loaded GfeSDK.dll after
-     * Arxan unpack completes. Exits immediately once both are patched. */
-    for (int attempt = 0; attempt < 1800; attempt++) {
-        mach_vm_address_t addr = 0x100000000ULL;
+    const char *sync_env = getenv("MW19_BINK_SYNC_ONLY");
+    int sync_only = (sync_env && sync_env[0] == '1') ? 1 : 0;
+    /* Fast 50 ms burst for the first 3 s to catch statically-loaded bink2w64.dll
+     * before BinkOpen/BinkGetGPUDataBuffersInfo runs, then 250 ms bounded polling
+     * up to ~60 s for delay-loaded GfeSDK.dll. Scans from 0x10000 (including 64 KiB-
+     * aligned PE headers inside coalesced readable regions) and exits immediately
+     * once all requested DLLs are patched. */
+    for (int attempt = 0; attempt < 288; attempt++) {
+        mach_vm_address_t addr = 0x10000ULL;
         while (addr < 0x700000000000ULL) {
             mach_vm_size_t sz = 0;
             vm_region_basic_info_data_64_t info;
@@ -2235,15 +2464,50 @@ static void *bink_patch_thread(void *arg)
             kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &sz,
                                               VM_REGION_BASIC_INFO_64,
                                               (vm_region_info_t)&info, &cnt, &obj);
+            if (obj != MACH_PORT_NULL) {
+                mach_port_deallocate(mach_task_self(), obj);
+            }
             if (kr != KERN_SUCCESS) break;
-            if ((info.protection & VM_PROT_READ) && sz >= 0x1000 && addr >= 0x100000000ULL) {
-                try_patch_guest_dll_at(addr, want_bink);
-                if (g_gfesdk_done && (!want_bink || g_bink_done)) return NULL;
+            if ((info.protection & VM_PROT_READ) && sz >= 0x1000 && addr >= 0x10000ULL) {
+                uint64_t region_end = addr + sz;
+                uint64_t cur = addr;
+                if ((cur & 0xFFFFULL) != 0ULL) {
+                    /* Check non-64K-aligned region start first, then advance to 64 KiB boundary. */
+                    uint8_t mz[2];
+                    if (safe_read(cur, mz, 2) && mz[0] == 'M' && mz[1] == 'Z') {
+                        uint32_t img_sz = 0;
+                        try_patch_guest_dll_at(cur, want_bink, sync_only, &img_sz);
+                        if (g_gfesdk_done && (!want_bink || g_bink_done)) return NULL;
+                    }
+                    cur = (cur + 0xFFFFULL) & ~0xFFFFULL;
+                }
+                /* Step 64 KiB boundaries inside coalesced mappings (cap interior walk to
+                 * <= 128 MiB per region so huge game heaps are never walked). */
+                uint64_t walk_end = region_end;
+                if (sz > 0x8000000ULL && cur + 0x10000ULL < walk_end) {
+                    walk_end = cur + 0x10000ULL;
+                }
+                while (cur + 0x1000ULL <= walk_end) {
+                    uint8_t mz[2];
+                    uint32_t img_sz = 0;
+                    if (safe_read(cur, mz, 2) && mz[0] == 'M' && mz[1] == 'Z') {
+                        try_patch_guest_dll_at(cur, want_bink, sync_only, &img_sz);
+                        if (g_gfesdk_done && (!want_bink || g_bink_done)) return NULL;
+                    }
+                    if (img_sz >= 0x10000U) {
+                        uint64_t step = ((uint64_t)img_sz + 0xFFFFULL) & ~0xFFFFULL;
+                        if (cur > UINT64_MAX - step) break;
+                        cur += step;
+                    } else {
+                        cur += 0x10000ULL;
+                    }
+                }
             }
             if (sz == 0) break;
+            if (addr > UINT64_MAX - sz) break;
             addr += sz;
         }
-        usleep(attempt < 40 ? 50000 : 100000);
+        usleep(attempt < 60 ? 50000 : 250000);
     }
     return NULL;
 }
@@ -2439,19 +2703,98 @@ static uint32_t patch_shadow_pe_stubs(uint64_t scan, uint64_t real_base,
     return patched_hex;
 }
 
-#define SHADOW_CACHE_SLOTS 32
-static atomic_ullong g_shadow_seen_base[SHADOW_CACHE_SLOTS];
+/* Cache ONLY confirmed non-ARM64X PEs (pure x86-64 images with no .hexpthk
+ * section, e.g. ModernWarfare.exe / steamclient64.dll) in a 64-slot ring.
+ * NEVER cache patched shadow ARM64X PEs: once patched, their stubs begin with
+ * `48 B8` so my_perm_query_c's `is_ff25 || is_hex` check already skips them,
+ * whereas if Arxan frees and reallocates a fresh unpatched shadow PE at the
+ * same VA, the unpatched bytes immediately trigger re-patching. */
+#define SHADOW_NON_ARM64X_SLOTS 64
+static atomic_ullong g_shadow_non_arm64x_base[SHADOW_NON_ARM64X_SLOTS];
+static atomic_uint   g_shadow_non_arm64x_next = 0;
 static atomic_uint   g_shadow_lock = 0;
 
-static void try_redirect_shadow_pe_prejit(uint64_t pc)
+#define SHADOW_PE_RANGE_SLOTS 16
+typedef struct {
+    atomic_ullong base;
+    atomic_ullong end;
+} ShadowPeRange;
+static ShadowPeRange g_shadow_pe_ranges[SHADOW_PE_RANGE_SLOTS];
+static atomic_uint   g_shadow_pe_range_next = 0;
+
+static void record_shadow_pe_range(uint64_t base, uint64_t end)
+{
+    if (!base || end <= base) return;
+    for (int i = 0; i < SHADOW_PE_RANGE_SLOTS; i++) {
+        uint64_t b = atomic_load_explicit(&g_shadow_pe_ranges[i].base, memory_order_relaxed);
+        if (b == base) {
+            atomic_store_explicit(&g_shadow_pe_ranges[i].end, end, memory_order_release);
+            return;
+        }
+    }
+    uint32_t idx = atomic_fetch_add_explicit(&g_shadow_pe_range_next, 1, memory_order_relaxed) % SHADOW_PE_RANGE_SLOTS;
+    atomic_store_explicit(&g_shadow_pe_ranges[idx].end, end, memory_order_relaxed);
+    atomic_store_explicit(&g_shadow_pe_ranges[idx].base, base, memory_order_release);
+}
+
+static int shadow_pe_range_contains(uint64_t addr)
+{
+    if (addr < 0x10000ULL || addr >= 0x600000000000ULL) return 0;
+    for (int i = 0; i < SHADOW_PE_RANGE_SLOTS; i++) {
+        uint64_t b = atomic_load_explicit(&g_shadow_pe_ranges[i].base, memory_order_acquire);
+        if (!b) continue;
+        uint64_t e = atomic_load_explicit(&g_shadow_pe_ranges[i].end, memory_order_relaxed);
+        if (addr >= b && addr < e) return 1;
+    }
+    return 0;
+}
+
+static void evict_non_arm64x_base_locked(uint64_t base)
+{
+    for (int i = 0; i < SHADOW_NON_ARM64X_SLOTS; i++) {
+        if (atomic_load_explicit(&g_shadow_non_arm64x_base[i], memory_order_relaxed) == base) {
+            atomic_store_explicit(&g_shadow_non_arm64x_base[i], 0ULL, memory_order_release);
+        }
+    }
+}
+
+static void cache_non_arm64x_base_locked(uint64_t base)
+{
+    int free_slot = -1;
+    for (int i = 0; i < SHADOW_NON_ARM64X_SLOTS; i++) {
+        uint64_t b = atomic_load_explicit(&g_shadow_non_arm64x_base[i], memory_order_relaxed);
+        if (b == base) return;
+        if (b == 0 && free_slot < 0) free_slot = i;
+    }
+    int slot = (free_slot >= 0)
+        ? free_slot
+        : (int)(atomic_fetch_add_explicit(&g_shadow_non_arm64x_next, 1, memory_order_relaxed) % SHADOW_NON_ARM64X_SLOTS);
+    atomic_store_explicit(&g_shadow_non_arm64x_base[slot], base, memory_order_release);
+}
+
+static int shadow_lock_acquire_bounded(void)
+{
+    for (uint32_t spins = 0; spins < 200000U; spins++) {
+        if (atomic_exchange_explicit(&g_shadow_lock, 1, memory_order_acquire) == 0) {
+            return 1;
+        }
+        __asm__ volatile("yield");
+    }
+    return 0;
+}
+
+static void try_redirect_shadow_pe_prejit(uint64_t pc, int is_hex)
 {
     uint64_t scan = pc & ~0xFFFFULL;
-    for (int step = 0; step < 32 && scan >= 0x10000ULL; step++, scan -= 0x10000ULL) {
-        /* Fast check if this 64KB base was already processed (either non-ARM64X or already redirected) */
-        for (int i = 0; i < SHADOW_CACHE_SLOTS; i++) {
-            uint64_t b = atomic_load_explicit(&g_shadow_seen_base[i], memory_order_acquire);
-            if (b == scan) return;
-            if (b == 0) break;
+    for (int step = 0; step < 64 && scan >= 0x10000ULL; step++, scan -= 0x10000ULL) {
+        /* Pure x86-64 PEs never contain ARM64EC .hexpthk thunks, so bypass the
+         * non-ARM64X cache whenever is_hex triggered (handles VA reuse even if
+         * a pure x86-64 PE previously occupied the same 64 KiB base). */
+        if (!is_hex) {
+            for (int i = 0; i < SHADOW_NON_ARM64X_SLOTS; i++) {
+                uint64_t b = atomic_load_explicit(&g_shadow_non_arm64x_base[i], memory_order_acquire);
+                if (b == scan) return;
+            }
         }
         uint8_t mz[2];
         if (!safe_read(scan, mz, 2) || mz[0] != 'M' || mz[1] != 'Z') continue;
@@ -2490,26 +2833,16 @@ static void try_redirect_shadow_pe_prejit(uint64_t pc)
         }
 
         /* Acquire spinlock to avoid concurrent double-patching of the same shadow copy */
-        while (atomic_exchange_explicit(&g_shadow_lock, 1, memory_order_acquire) != 0) {}
-        int already = 0;
-        int free_slot = -1;
-        for (int i = 0; i < SHADOW_CACHE_SLOTS; i++) {
-            uint64_t b = atomic_load_explicit(&g_shadow_seen_base[i], memory_order_relaxed);
-            if (b == scan) { already = 1; break; }
-            if (b == 0 && free_slot < 0) { free_slot = i; break; }
-        }
-        if (already) {
-            atomic_store_explicit(&g_shadow_lock, 0, memory_order_release);
-            return;
-        }
+        if (!shadow_lock_acquire_bounded()) return;
         if (!hex_va || hex_vsz < 16 || hex_va + hex_vsz > img_sz) {
             /* Normal pure x86-64 PE (e.g. ModernWarfare.exe / bink2w64.dll) -> cache and skip */
-            if (free_slot >= 0) {
-                atomic_store_explicit(&g_shadow_seen_base[free_slot], scan, memory_order_release);
-            }
+            cache_non_arm64x_base_locked(scan);
             atomic_store_explicit(&g_shadow_lock, 0, memory_order_release);
             return;
         }
+
+        evict_non_arm64x_base_locked(scan);
+        record_shadow_pe_range(scan, scan + (uint64_t)img_sz);
 
         char dll_name[64];
         memset(dll_name, 0, sizeof(dll_name));
@@ -2526,7 +2859,8 @@ static void try_redirect_shadow_pe_prejit(uint64_t pc)
             uint32_t hex_cnt = patch_shadow_pe_stubs(scan, real_base, text_va, text_vsz,
                                                      hex_va, hex_vsz, rdata_va, rdata_vsz,
                                                      0, NULL, &ff25_cnt);
-            if (hex_cnt > 0 || ff25_cnt > 0) {
+            if ((hex_cnt > 0 || ff25_cnt > 0) &&
+                atomic_fetch_add_explicit(&g_shadow_prejit_hits, 1, memory_order_relaxed) < 16U) {
                 char buf[220];
                 int l = snprintf(buf, sizeof(buf),
                     "[mw19-ca] pre-redirected shadow PE %s (base=0x%llx -> real=0x%llx, hex=%u, ff25=%u)\n",
@@ -2534,9 +2868,6 @@ static void try_redirect_shadow_pe_prejit(uint64_t pc)
                     (unsigned long long)real_base, hex_cnt, ff25_cnt);
                 if (l > 0 && (size_t)l < sizeof(buf)) (void)write(STDERR_FILENO, buf, (size_t)l);
             }
-        }
-        if (free_slot >= 0) {
-            atomic_store_explicit(&g_shadow_seen_base[free_slot], scan, memory_order_release);
         }
         atomic_store_explicit(&g_shadow_lock, 0, memory_order_release);
         return;
@@ -2548,7 +2879,7 @@ static uint64_t redirect_shadow_pe_to_real(uint64_t fault_rip, uint64_t rdi, uin
     if (fault_rip < 0x10000ULL || fault_rip >= 0x600000000000ULL) return 0;
 
     uint64_t scan = fault_rip & ~0xFFFFULL;
-    for (int step = 0; step < 32 && scan >= 0x10000ULL; step++, scan -= 0x10000ULL) {
+    for (int step = 0; step < 64 && scan >= 0x10000ULL; step++, scan -= 0x10000ULL) {
         uint8_t mz[2];
         if (!safe_read(scan, mz, 2) || mz[0] != 'M' || mz[1] != 'Z') continue;
 
@@ -2604,20 +2935,32 @@ static uint64_t redirect_shadow_pe_to_real(uint64_t fault_rip, uint64_t rdi, uin
         if (rdi >= scan + hex_va && rdi + 14ULL <= scan + hex_va + hex_vsz &&
             ((rdi - (scan + hex_va)) & 0xFULL) == 0) {
             matched_slot_rva = rdi - scan;
+        } else if (fault_rip >= scan + hex_va && fault_rip < scan + hex_va + hex_vsz) {
+            matched_slot_rva = (fault_rip - scan) & ~0xFULL;
         }
+
+        int locked = shadow_lock_acquire_bounded();
+        if (locked) {
+            evict_non_arm64x_base_locked(scan);
+        }
+        record_shadow_pe_range(scan, scan + (uint64_t)img_sz);
 
         uint32_t ff25_patched = 0;
         uint32_t patched_slots = patch_shadow_pe_stubs(scan, real_base, text_va, text_vsz,
                                                        hex_va, hex_vsz, rdata_va, rdata_vsz,
                                                        fault_rip, &matched_slot_rva, &ff25_patched);
-        if ((patched_slots > 0 || ff25_patched > 0) && g_orig_invalidate_region) {
+        if (locked) {
+            atomic_store_explicit(&g_shadow_lock, 0, memory_order_release);
+        }
+        invalidate_region_fn inv_fn = load_invalidate_region();
+        if ((patched_slots > 0 || ff25_patched > 0) && inv_fn) {
             uint64_t pg = (scan + (uint64_t)hex_va) & ~0xFFFULL;
             uint64_t end = (scan + (uint64_t)hex_va + (uint64_t)hex_vsz + 0xFFFULL) & ~0xFFFULL;
-            g_orig_invalidate_region(mach_thread, pg, end - pg);
+            inv_fn(mach_thread, pg, end - pg);
             if (ff25_patched > 0 && text_va && text_vsz) {
                 uint64_t tpg = (scan + (uint64_t)text_va) & ~0xFFFULL;
                 uint64_t tend = (scan + (uint64_t)text_va + (uint64_t)text_vsz + 0xFFFULL) & ~0xFFFULL;
-                g_orig_invalidate_region(mach_thread, tpg, tend - tpg);
+                inv_fn(mach_thread, tpg, tend - tpg);
             }
         }
 
@@ -2693,7 +3036,7 @@ static void mw19_ca_init(void)
         g_mic_forced_off = 1;
     } else if (g_is_iw8mod) {
         const char *imc = getenv("IW8MOD_MIC_CAPTURE");
-        g_mic_capture_enabled = (imc && imc[0] == '0' && imc[1] == '\0') ? 0 : 1;
+        g_mic_capture_enabled = (imc && imc[0] == '1') ? 1 : 0;
     } else {
         const char *mmc = getenv("MW19_MIC_CAPTURE");
         g_mic_capture_enabled = (mmc && mmc[0] == '1') ? 1 : 0;

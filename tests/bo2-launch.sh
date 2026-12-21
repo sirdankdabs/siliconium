@@ -184,7 +184,8 @@ echo "Plutonium online plan-full, cursor reg sync, and BO2 cfg parity checks pas
   [[ $args != *"com_maxfps"* ]]
   [[ $args != *"r_vsync"* ]]
 )
-grep -Fq 'on BO2_FRAME_PACING && cfg_set_cvar "$dir/players/config.cfg" com_maxfps 0' "$kit/launch.sh"
+grep -Fq 'on BO2_FRAME_PACING && cfg_set_cvar "$t6s_cfg" com_maxfps 0' "$kit/launch.sh"
+grep -Fq 'pgrep -iqf '\''plutonium-bootstrapper-win32\.exe|t6sp\.exe|t6sp-mod\.exe|iw4x(-launcher)?\.exe'\''' "$kit/launch.sh"
 for key in MAXFPS BO2_FRAME_PACING BO2_ASYNC DXMT_LATENCY_FIX; do
   grep -Fq "$key" "$kit/bo3-modtools.sh" || { echo "Missing $key in bo3-modtools.sh" >&2; exit 1; }
 done
@@ -313,3 +314,321 @@ HOME="$u_tmp" SIL_HOME="$u_home" /bin/bash "$kit/uninstall.sh" bo2c >/dev/null
 grep -Fxq 'KEEP_KEY=1' "$u_home/settings.conf"
 ! grep -Fq 'BO2C_DIR=' "$u_home/settings.conf"
 echo "Behavioral uninstall.sh bo2c shared campaign/wineserver preservation test passed"
+
+# Behavioral test 5: t6s (bo2s play) native XAudio2_7 override + BO2_XAUDIO=0 cleanup + safe-mode marker cleanup
+t6s_xa_dll="$t6s_tmp/native-xaudio2_7.dll"
+printf 'native-xa27' > "$t6s_xa_dll"
+printf 'sil_dx_ensure() { [ "$1" = xaudio2_7 ] || return 1; SIL_DX_DLL="%s"; return 0; }\n' "$t6s_xa_dll" > "$t6s_tmp/kit/tools/dx-redist.sh"
+: > "$t6s_game/__t6sp"
+: > "$t6s_game/__T6SP-Mod"
+rm -f "$t6s_tmp/pgc"
+env -i PATH="$t6s_tmp/bin:/usr/bin:/bin" HOME="$t6s_tmp" SIL_HOME="$t6s_home" GAME_MODE=0 X87=0 BO2_SCREEN=0 BO2_HW_PROFILE=0 BO2_SHARED_CACHE=0 CURSOR_FIX=0 BO2_XAUDIO=1 \
+  /bin/bash "$t6s_tmp/kit/launch.sh" bo2s play >"$t6s_tmp/out" 2>"$t6s_tmp/err"
+! grep -Fq 'command not found' "$t6s_tmp/err"
+cmp -s "$t6s_xa_dll" "$t6s_home/prefix-steam/drive_c/windows/syswow64/xaudio2_7.dll"
+grep -Fq '"xaudio2_7"="native"' "$t6s_home/prefix-steam/user.reg"
+[ ! -e "$t6s_game/__t6sp" ] && [ ! -e "$t6s_game/__T6SP-Mod" ]
+rm -f "$t6s_tmp/pgc"
+env -i PATH="$t6s_tmp/bin:/usr/bin:/bin" HOME="$t6s_tmp" SIL_HOME="$t6s_home" GAME_MODE=0 X87=0 BO2_SCREEN=0 BO2_HW_PROFILE=0 BO2_SHARED_CACHE=0 CURSOR_FIX=0 BO2_XAUDIO=0 \
+  /bin/bash "$t6s_tmp/kit/launch.sh" bo2s play >"$t6s_tmp/out" 2>"$t6s_tmp/err"
+! grep -Fq '"xaudio2_7"="native"' "$t6s_home/prefix-steam/user.reg"
+echo "Behavioral t6s native XAudio2_7 and marker cleanup tests passed"
+
+# Behavioral test 6: BO2 Own Files ("Your Own Game Files") XAudio2_7 (t6sp.exe + T6SP-Mod.exe),
+# localization.txt auto-repair/creation, fail-fast on missing sound banks / Campaign fastfiles,
+# symlink/read-only safety, case-safe library/players, canonical long-path mapping, and md_extra cleanup.
+own_tmp="$tmp/own-bo2"
+own_home="$own_tmp/home"
+own_kit="$own_tmp/kit"
+own_bin="$own_tmp/bin"
+mkdir -p "$own_home/engine/bin" "$own_home/engine/lib/wine/x86_64-unix" \
+  "$own_home/prefix-steam/drive_c/windows/syswow64" "$own_home/prefix-steam/dosdevices" \
+  "$own_home/mods/t6spmod/files" "$own_home/logs" \
+  "$own_kit/tools" "$own_kit/payload/steam/mods" "$own_kit/payload/bo2" "$own_bin"
+ln -s "$own_home/prefix-steam/drive_c" "$own_home/prefix-steam/dosdevices/c:"
+ln -s / "$own_home/prefix-steam/dosdevices/z:"
+cp "$kit/launch.sh" "$own_kit/"
+for sc in configure-ds4.sh sync-dxmt.sh steam-games.sh steam-mods.sh winpath.sh bo2-wine-load.awk; do
+  cp "$kit/tools/$sc" "$own_kit/tools/"
+done
+cp "$kit/payload/bo2/hardware.chp" "$own_kit/payload/bo2/"
+for sc in migrate dl-progress; do touch "$own_kit/tools/$sc.sh"; done
+printf 'sil_picker_folders() { :; }\n' > "$own_kit/tools/wine-folders.sh"
+printf 'use_wine() { :; }\n' > "$own_kit/tools/game-bundle.sh"
+printf 'bo2_share_cache() { return 1; }\nbo2_restore_cache() { return 0; }\n' > "$own_kit/tools/bo2-cache.sh"
+own_xa_dll="$own_tmp/native-xaudio2_7.dll"
+printf 'native-bo2-xa27' > "$own_xa_dll"
+printf 'sil_dx_ensure() { [ "$1" = xaudio2_7 ] || return 1; SIL_DX_DLL="%s"; return 0; }\n' "$own_xa_dll" > "$own_kit/tools/dx-redist.sh"
+printf '#!/bin/bash\n[ "${1:-}" = plan-full ] && echo "1920 1080 60 1920 1080 60 kept"\nexit 0\n' > "$own_kit/tools/displaymode"
+printf '#!/bin/bash\nexit 0\n' > "$own_home/engine/bin/wineserver"
+cat > "$own_home/engine/lib/wine/x86_64-unix/wine" <<SH
+#!/bin/bash
+printf '%s|%s\n' "\$(pwd -P)" "\$*" >> "$own_tmp/wine.log"
+[ "\${1:-}" = "./T6SP-Mod.exe" ] && : > __T6SP-Mod
+exit 0
+SH
+# Stub ps: reports the launched exe on the 1st poll of each run so launch.sh completes fast.
+cat > "$own_bin/ps" <<'SH'
+#!/bin/bash
+if [ "${1:-}" = "-axo" ]; then
+  c=$(cat "$OWN_PS_CNT" 2>/dev/null || echo 0)
+  c=$((c + 1))
+  echo "$c" > "$OWN_PS_CNT"
+  if [ "$c" -le 2 ]; then
+    printf '55555 ./%s\n' "${OWN_EXPECT_EXE:-t6sp.exe}"
+  fi
+  exit 0
+fi
+if [ "${1:-}" = "-o" ] && [ "${2:-}" = "%cpu=" ]; then
+  echo "85.0"
+  exit 0
+fi
+if [ "${1:-}" = "-o" ] && [ "${2:-}" = "comm=" ]; then
+  echo "${OWN_EXPECT_EXE:-t6sp.exe}"
+  exit 0
+fi
+exit 0
+SH
+printf '#!/bin/bash\nexit 1\n' > "$own_bin/pgrep"
+printf '#!/bin/bash\nexit 0\n' > "$own_bin/pkill"
+chmod +x "$own_kit/tools/displaymode" "$own_home/engine/bin/wineserver" "$own_home/engine/lib/wine/x86_64-unix/wine" "$own_bin/"*
+
+# Build local checksummed T6SP-Mod fixture so real steam_mod_fetch/install/remove run offline
+printf 'fake-t6sp-mod-exe' > "$own_home/mods/t6spmod/files/T6SP-Mod.exe"
+printf 'fake-t6sp-mod-dll' > "$own_home/mods/t6spmod/files/t6sp-mod.dll"
+{
+  printf '%s %s T6SP-Mod.exe\n' "$(shasum -a 256 "$own_home/mods/t6spmod/files/T6SP-Mod.exe" | awk '{print $1}')" "$(stat -f %z "$own_home/mods/t6spmod/files/T6SP-Mod.exe")"
+  printf '%s %s t6sp-mod.dll\n' "$(shasum -a 256 "$own_home/mods/t6spmod/files/t6sp-mod.dll" | awk '{print $1}')" "$(stat -f %z "$own_home/mods/t6spmod/files/t6sp-mod.dll")"
+} > "$own_kit/payload/steam/mods/t6spmod.files"
+
+make_bo2_dir() {
+  local d=$1 lang=${2:-english}
+  rm -rf "$d"
+  mkdir -p "$d/sound" "$d/zone/all" "$d/zone/$lang" "$d/players"
+  printf 'exe' > "$d/t6sp.exe"
+  printf 'api' > "$d/steam_api.dll"
+  printf '%s\r\nWIN_ERROR\r\nError\r\n' "$lang" > "$d/localization.txt"
+  printf 'sabs' > "$d/sound/cmn_root.all.sabs"
+  printf 'sabl' > "$d/sound/cmn_root.all.sabl"
+  printf 'lang' > "$d/sound/cmn_root.$lang.sabs"
+  printf 'pre'  > "$d/zone/all/code_pre_gfx.ff"
+  printf 'post' > "$d/zone/all/code_post_gfx.ff"
+}
+
+run_own_bo2() {   # <part> <dir> <expect_exe> [extra env...]
+  local part=$1 gdir=$2 exp=$3; shift 3
+  rm -f "$own_tmp/ps.cnt" "$own_tmp/wine.log"
+  : > "$own_home/logs/own-bo2-$part.log"
+  env -i PATH="$own_bin:/usr/bin:/bin" HOME="$own_tmp" SIL_HOME="$own_home" \
+    OWN_BO2_DIR="$gdir" OWN_PS_CNT="$own_tmp/ps.cnt" OWN_EXPECT_EXE="$exp" \
+    GAME_MODE=0 X87=0 BO2_SCREEN=0 BO2_HW_PROFILE=0 BO2_SHARED_CACHE=0 CURSOR_FIX=0 DISPLAY_MODE=0 \
+    "$@" /bin/bash "$own_kit/launch.sh" own "bo2-$part" >"$own_tmp/out" 2>"$own_tmp/err"
+}
+
+reset_own_reg() {
+  printf 'WINE REGISTRY Version 2\n\n[Environment]\n' > "$own_home/prefix-steam/user.reg"
+  printf 'WINE REGISTRY Version 2\n\n[Software\\\\Wine]\n' > "$own_home/prefix-steam/system.reg"
+}
+
+# 6a. Native XAudio2_7 for t6sp.exe (OWN_MOD_BO2=none) & T6SP-Mod.exe (OWN_MOD_BO2=t6spmod),
+#     BO2_XAUDIO=0 removes override from BOTH executables, __t6sp/__T6SP-Mod & md_extra cleaned up.
+own_game="$own_tmp/bo2-game"
+make_bo2_dir "$own_game" english
+reset_own_reg
+: > "$own_game/__t6sp"
+: > "$own_game/__T6SP-Mod"
+run_own_bo2 sp "$own_game" t6sp.exe OWN_MOD_BO2=none BO2_XAUDIO=1
+cmp -s "$own_xa_dll" "$own_home/prefix-steam/drive_c/windows/syswow64/xaudio2_7.dll"
+grep -Fq '[Software\\Wine\\AppDefaults\\t6sp.exe\\DllOverrides]' "$own_home/prefix-steam/user.reg"
+grep -Fq '"xaudio2_7"="native"' "$own_home/prefix-steam/user.reg"
+[ ! -e "$own_game/__t6sp" ] && [ ! -e "$own_game/__T6SP-Mod" ]
+grep -Fq 'BO2 preflight (mode=own:sp exe=t6sp.exe xaudio2_7=native lang=english cmn_root=ok' "$own_home/logs/own-bo2-sp.log"
+
+# Launch with default T6SP-Mod.exe: sets T6SP-Mod.exe xaudio2_7=native and cleans up mod + __T6SP-Mod on exit
+run_own_bo2 sp "$own_game" T6SP-Mod.exe BO2_XAUDIO=1
+grep -Fq '[Software\\Wine\\AppDefaults\\T6SP-Mod.exe\\DllOverrides]' "$own_home/prefix-steam/user.reg"
+grep -Fq 'BO2 preflight (mode=own:sp exe=T6SP-Mod.exe xaudio2_7=native lang=english cmn_root=ok' "$own_home/logs/own-bo2-sp.log"
+[ ! -e "$own_game/T6SP-Mod.exe" ] && [ ! -e "$own_game/t6sp-mod.dll" ] && [ ! -e "$own_game/__T6SP-Mod" ]
+
+# Verify md_extra=__T6SP-Mod is declared (and above wine stub created __T6SP-Mod during T6SP-Mod run and steam_mod_remove deleted it!)
+(
+  home="$own_home"
+  . "$own_kit/tools/steam-mods.sh"
+  steam_mod_def t6spmod
+  [[ " $md_extra " == *" __T6SP-Mod "* ]]
+)
+
+# BO2_XAUDIO=0 must remove xaudio2_7=native from BOTH t6sp.exe AND T6SP-Mod.exe
+run_own_bo2 sp "$own_game" T6SP-Mod.exe BO2_XAUDIO=0
+! grep -Fq '"xaudio2_7"="native"' "$own_home/prefix-steam/user.reg"
+grep -Fq 'BO2 preflight (mode=own:sp exe=T6SP-Mod.exe xaudio2_7=builtin lang=english cmn_root=ok' "$own_home/logs/own-bo2-sp.log"
+
+# 6b. Mismatched localization.txt auto-repair (polish -> english) preserves lines 2..N & backs up once
+printf 'polish\r\nWIN_ERROR\r\nCustomLine\r\n' > "$own_game/localization.txt"
+rm -f "$own_game/localization.txt.sil-orig"
+run_own_bo2 sp "$own_game" t6sp.exe OWN_MOD_BO2=none
+[ "$(head -n 1 "$own_game/localization.txt" | tr -d '\r')" = english ]
+grep -Fq 'CustomLine' "$own_game/localization.txt"
+[ "$(head -n 1 "$own_game/localization.txt.sil-orig" | tr -d '\r')" = polish ]
+grep -Fq 'BO2 offline auto-repair: localization.txt (polish -> english;' "$own_home/logs/own-bo2-sp.log"
+
+# 6c. Missing localization.txt with non-English-only pack (spanish) auto-creates localization.txt using localization_mp.txt template
+make_bo2_dir "$own_game" spanish
+rm -f "$own_game/localization.txt"
+printf 'english\r\nWIN_ERROR\r\nTemplateLine\r\n' > "$own_game/localization_mp.txt"
+run_own_bo2 sp "$own_game" t6sp.exe OWN_MOD_BO2=none
+[ "$(head -n 1 "$own_game/localization.txt" | tr -d '\r')" = spanish ]
+grep -Fq 'TemplateLine' "$own_game/localization.txt"
+grep -Fq 'BO2 offline auto-repair: localization.txt (missing -> spanish; missing localization.txt)' "$own_home/logs/own-bo2-sp.log"
+grep -Fq 'BO2 preflight (mode=own:sp exe=t6sp.exe xaudio2_7=native lang=spanish cmn_root=ok' "$own_home/logs/own-bo2-sp.log"
+
+# 6c-en. Missing localization.txt on English-only install MUST still create localization.txt
+#        (both with localization_mp.txt template and standalone without any template)
+make_bo2_dir "$own_game" english
+rm -f "$own_game/localization.txt"
+printf 'english\r\nWIN_ERROR\r\nEnglishTemplate\r\n' > "$own_game/localization_mp.txt"
+run_own_bo2 sp "$own_game" t6sp.exe OWN_MOD_BO2=none
+[ -f "$own_game/localization.txt" ]
+[ "$(head -n 1 "$own_game/localization.txt" | tr -d '\r')" = english ]
+grep -Fq 'EnglishTemplate' "$own_game/localization.txt"
+grep -Fq 'BO2 offline auto-repair: localization.txt (missing -> english; missing localization.txt)' "$own_home/logs/own-bo2-sp.log"
+
+make_bo2_dir "$own_game" english
+rm -f "$own_game/localization.txt"
+run_own_bo2 sp "$own_game" t6sp.exe OWN_MOD_BO2=none
+[ -f "$own_game/localization.txt" ]
+[ "$(head -n 1 "$own_game/localization.txt" | tr -d '\r')" = english ]
+grep -Fq 'BO2 offline auto-repair: localization.txt (missing -> english; missing localization.txt)' "$own_home/logs/own-bo2-sp.log"
+
+# 6c-sw. _Language Switcher template with wrong language OR 0-byte empty file must still write verified bo2_pick on line 1
+make_bo2_dir "$own_game" english
+rm -f "$own_game/localization.txt"
+mkdir -p "$own_game/_Language Switcher/English"
+printf 'polish\r\nWIN_ERROR\r\nSwitcherBody\r\n' > "$own_game/_Language Switcher/English/localization.txt"
+run_own_bo2 sp "$own_game" t6sp.exe OWN_MOD_BO2=none
+[ "$(head -n 1 "$own_game/localization.txt" | tr -d '\r')" = english ]
+grep -Fq 'SwitcherBody' "$own_game/localization.txt"
+
+make_bo2_dir "$own_game" english
+rm -f "$own_game/localization.txt"
+mkdir -p "$own_game/_Language Switcher/English"
+: > "$own_game/_Language Switcher/English/localization.txt"
+printf 'polish\r\nWIN_ERROR\r\nFallbackMpBody\r\n' > "$own_game/localization_mp.txt"
+run_own_bo2 sp "$own_game" t6sp.exe OWN_MOD_BO2=none
+[ "$(head -n 1 "$own_game/localization.txt" | tr -d '\r')" = english ]
+grep -Fq 'FallbackMpBody' "$own_game/localization.txt"
+
+# 6d. Symlinked localization.txt (broken lang OR dangling symlink) fails fast, preserves symlink,
+#     and cleans up staged T6SP-Mod files when default T6SP-Mod is enabled
+make_bo2_dir "$own_game" english
+printf 'polish\r\n' > "$own_tmp/ext-loc.txt"
+rm -f "$own_game/localization.txt"
+ln -s "$own_tmp/ext-loc.txt" "$own_game/localization.txt"
+if run_own_bo2 sp "$own_game" T6SP-Mod.exe; then
+  echo "Expected symlinked broken localization.txt to fail fast" >&2; exit 1
+fi
+grep -Fq 'symlink' "$own_tmp/err"
+[ "$(tr -d '\r\n' < "$own_tmp/ext-loc.txt")" = polish ]
+[ ! -e "$own_game/T6SP-Mod.exe" ] && [ ! -e "$own_game/t6sp-mod.dll" ] && [ ! -e "$own_home/cache/own-bo2/mod-installed.list" ]
+
+make_bo2_dir "$own_game" english
+rm -f "$own_game/localization.txt"
+ln -s "$own_tmp/does-not-exist-loc.txt" "$own_game/localization.txt"
+if run_own_bo2 sp "$own_game" T6SP-Mod.exe; then
+  echo "Expected dangling symlink localization.txt to fail fast" >&2; exit 1
+fi
+grep -Fq 'symlink' "$own_tmp/err"
+[ -L "$own_game/localization.txt" ]
+[ ! -e "$own_game/T6SP-Mod.exe" ] && [ ! -e "$own_game/t6sp-mod.dll" ]
+
+# 6d-orig. Dangling or non-regular localization.txt.sil-orig must prevent overwriting localization.txt & clean up T6SP-Mod
+make_bo2_dir "$own_game" english
+printf 'polish\r\nWIN_ERROR\r\nOriginalBody\r\n' > "$own_game/localization.txt"
+ln -s "$own_tmp/dangling-orig-target" "$own_game/localization.txt.sil-orig"
+if run_own_bo2 sp "$own_game" T6SP-Mod.exe; then
+  echo "Expected dangling localization.txt.sil-orig symlink to abort before overwriting localization.txt" >&2; exit 1
+fi
+grep -Fq 'localization.txt.sil-orig' "$own_tmp/err"
+[ "$(head -n 1 "$own_game/localization.txt" | tr -d '\r')" = polish ]
+grep -Fq 'OriginalBody' "$own_game/localization.txt"
+[ ! -e "$own_tmp/dangling-orig-target" ]
+[ ! -e "$own_game/T6SP-Mod.exe" ] && [ ! -e "$own_game/t6sp-mod.dll" ] && [ ! -e "$own_home/cache/own-bo2/mod-installed.list" ]
+
+# 6e. Read-only folder with mismatched localization.txt fails cleanly with actionable message (no mktemp crash)
+make_bo2_dir "$own_game" english
+printf 'polish\r\n' > "$own_game/localization.txt"
+chmod 555 "$own_game"
+if run_own_bo2 sp "$own_game" t6sp.exe OWN_MOD_BO2=none; then
+  chmod 755 "$own_game"
+  echo "Expected read-only folder with broken localization.txt to fail fast" >&2; exit 1
+fi
+chmod 755 "$own_game"
+grep -Fq 'not writable' "$own_tmp/err"
+
+# 6f. Fail-fast preflight on missing sound/, cmn_root.all.{sabs,sabl}, cmn_root.<lang>.sabs, and Campaign code_post_gfx.ff
+#     MUST clean up staged T6SP-Mod files when default T6SP-Mod is enabled
+make_bo2_dir "$own_game" english
+rm -rf "$own_game/sound"
+if run_own_bo2 sp "$own_game" T6SP-Mod.exe; then exit 1; fi
+grep -Fq 'missing its sound/ folder' "$own_tmp/err"
+[ ! -e "$own_game/T6SP-Mod.exe" ] && [ ! -e "$own_game/t6sp-mod.dll" ] && [ ! -e "$own_home/cache/own-bo2/mod-installed.list" ]
+
+make_bo2_dir "$own_game" english
+: > "$own_game/sound/cmn_root.all.sabl"   # 0-byte sound bank must fail fast and clean up T6SP-Mod
+if run_own_bo2 sp "$own_game" T6SP-Mod.exe; then exit 1; fi
+grep -Fq 'cmn_root.all.sabl' "$own_tmp/err"
+grep -Fq 'R_Init' "$own_tmp/err"
+[ ! -e "$own_game/T6SP-Mod.exe" ] && [ ! -e "$own_game/t6sp-mod.dll" ] && [ ! -e "$own_home/cache/own-bo2/mod-installed.list" ]
+
+make_bo2_dir "$own_game" english
+rm -f "$own_game/sound/cmn_root.english.sabs"
+if run_own_bo2 sp "$own_game" T6SP-Mod.exe; then exit 1; fi
+grep -Fq 'cmn_root.english.sabs' "$own_tmp/err"
+grep -Fq 'R_Init' "$own_tmp/err"
+[ ! -e "$own_game/T6SP-Mod.exe" ] && [ ! -e "$own_game/t6sp-mod.dll" ] && [ ! -e "$own_home/cache/own-bo2/mod-installed.list" ]
+
+make_bo2_dir "$own_game" english
+rm -f "$own_game/zone/all/code_post_gfx.ff"
+if run_own_bo2 sp "$own_game" T6SP-Mod.exe; then exit 1; fi
+grep -Fq 'code_post_gfx.ff' "$own_tmp/err"
+[ ! -e "$own_game/T6SP-Mod.exe" ] && [ ! -e "$own_game/t6sp-mod.dll" ] && [ ! -e "$own_home/cache/own-bo2/mod-installed.list" ]
+
+# 6f-dir. Directories masquerading as required assets (cmn_root.all.sabs, code_pre_gfx.ff) must be rejected & clean up T6SP-Mod
+make_bo2_dir "$own_game" english
+rm -f "$own_game/sound/cmn_root.all.sabs"
+mkdir -p "$own_game/sound/cmn_root.all.sabs"
+if run_own_bo2 sp "$own_game" T6SP-Mod.exe; then exit 1; fi
+grep -Fq 'cmn_root.all.sabs' "$own_tmp/err"
+[ ! -e "$own_game/T6SP-Mod.exe" ] && [ ! -e "$own_game/t6sp-mod.dll" ] && [ ! -e "$own_home/cache/own-bo2/mod-installed.list" ]
+
+make_bo2_dir "$own_game" english
+rm -f "$own_game/zone/all/code_pre_gfx.ff"
+mkdir -p "$own_game/zone/all/code_pre_gfx.ff"
+if run_own_bo2 sp "$own_game" T6SP-Mod.exe; then exit 1; fi
+grep -Fq 'code_pre_gfx.ff' "$own_tmp/err"
+[ ! -e "$own_game/T6SP-Mod.exe" ] && [ ! -e "$own_game/t6sp-mod.dll" ] && [ ! -e "$own_home/cache/own-bo2/mod-installed.list" ]
+
+# MP-only folder (no SP code_post_gfx.ff) must NOT false-fail on own bo2-mp
+printf 'mpexe' > "$own_game/t6mp.exe"
+printf 'mppost' > "$own_game/zone/all/code_post_gfx_mp.ff"
+run_own_bo2 mp "$own_game" t6mp.exe OWN_MOD_BO2=none
+grep -Fq 'BO2 preflight (mode=own:mp exe=t6mp.exe xaudio2_7=native lang=english cmn_root=ok' "$own_home/logs/own-bo2-mp.log"
+
+# 6g. Symlinked OWN_BO2_DIR pointing to a >80-char physical folder maps a short drive letter & stays consistent
+long_phys="$own_tmp/very_long_external_library_segment_one/very_long_segment_two/Call of Duty Black Ops II"
+make_bo2_dir "$long_phys" english
+[ "${#long_phys}" -gt 80 ]
+ln -s "$long_phys" "$own_tmp/short-bo2"
+run_own_bo2 sp "$own_tmp/short-bo2" T6SP-Mod.exe
+[ -L "$own_home/prefix-steam/dosdevices/p:" ]
+[ ! -e "$long_phys/T6SP-Mod.exe" ] && [ ! -e "$long_phys/t6sp-mod.dll" ]
+
+# 6h. winpath.sh maps canonical /private/var/.../drive_c path back to C:\ when WINEPREFIX uses /var/... symlink
+(
+  . "$kit/tools/winpath.sh"
+  WINEPREFIX="$own_home/prefix-steam"
+  phys_c_game="$(cd -P -- "$WINEPREFIX/drive_c" && pwd -P)/Program Files (x86)/Steam/steamapps/common/Call of Duty Black Ops II"
+  mkdir -p "$phys_c_game"
+  [ "$(sil_winpath "$phys_c_game")" = 'C:\Program Files (x86)\Steam\steamapps\common\Call of Duty Black Ops II' ]
+)
+echo "Behavioral BO2 Own Files XAudio2_7, preflight/auto-repair, symlink/RO safety, and winpath tests passed"

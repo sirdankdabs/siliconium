@@ -65,7 +65,7 @@
 #   BO2_FRAME_PACING=0 no DXMT frame pacing at the frame-rate cap
 #   BO2_MOUSE_LAG_FIX=0 disable Plutonium's high-polling-rate mouse fix in BO2
 #   BO2_HW_PROFILE=0   BO2 keeps its own hardware profile
-#   BO2_XAUDIO=0       Wine's XAudio2 for BO2 Zombies/MP, Plutonium and Steam (on
+#   BO2_XAUDIO=0       Wine's XAudio2 for BO2 Campaign/Zombies/MP, Plutonium and Steam (on
 #                      some Macs its gunfire and most weapon sounds are silent)
 #   BO2_MODS="..."     extra arguments for BO2 offline, e.g. "+set fs_game mods/dlc5"
 #   IW5_GRAPHICS=0     Modern Warfare 3 keeps its own first-start video defaults
@@ -131,6 +131,17 @@ case "${1:-}:${2:-}" in
   stop:mw19) exec /bin/bash "$kit/mw19.sh" stop ;;
   mw4:*|own:mw4-sp|own:mw4-play) exec /bin/bash "$kit/mw4.sh" launch ;;
   stop:mw4) exec /bin/bash "$kit/mw4.sh" stop ;;
+  iw8mod:warzone|iw8mod:play)
+    . "$kit/tools/iw8mod.sh"
+    sil_iw8_use "${IW8MOD_DIR:-}" || die "$iw8_error"
+    sil_iw8_crossarch_play
+    exit $?
+    ;;
+  stop:iw8mod)
+    . "$kit/tools/iw8mod.sh"
+    sil_iw8_crossarch_stop
+    exit 0
+    ;;
 esac
 engine="$home/engine"
 export WINEPREFIX="$home/prefix" CX_ROOT="$engine" WINESERVER="$engine/bin/wineserver"
@@ -152,12 +163,6 @@ elif [ "${1:-}" = battlenet ]; then
   # the Battle.net section (battlenet.sh): Battle.net in its own prefix, which
   # starts the game; its Wine server through the same link as Steam's
   export WINEPREFIX="$home/prefix-battlenet"
-  mkdir -p "$home/campaign"; ln -sfn "$engine/bin/wineserver" "$home/campaign/wineserver"
-  export WINESERVER="$home/campaign/wineserver"
-elif [ "${1:-}" = iw8mod ]; then
-  # IW8-Mod (Modern Warfare 2019 Warzone): isolated prefix with D3DMetal DX12
-  # and iw8-dwmapi.dll Rosetta NOP shim, keeping Steam and Plutonium untouched
-  export WINEPREFIX="$home/prefix-iw8"
   mkdir -p "$home/campaign"; ln -sfn "$engine/bin/wineserver" "$home/campaign/wineserver"
   export WINESERVER="$home/campaign/wineserver"
 fi
@@ -365,13 +370,11 @@ game=${1:-}; mode=${2:-}
   "$kit/tools/displaymode" restore-gamma 2>/dev/null || true
   if is_default_home; then
     pkill -f 'cod4x18_dedrun\.exe' 2>/dev/null || true
-    pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
     pkill -TERM -f 'KronosLauncher\.exe' 2>/dev/null || true
     pkill -TERM -f 'cod25-cod\.exe' 2>/dev/null || true
     pkill -TERM -if '(^|[[:space:]"])C:\\mw4\\(sp26\\)?sp26-cod\.exe([[:space:]"]|$)' 2>/dev/null || true
     pkill -TERM -if 'C:\\mw2019\\ModernWarfare\.exe' 2>/dev/null || true
     pkill -TERM -if 'C:\\iw8mod\\ModernWarfare\.exe' 2>/dev/null || true
-    pkill -TERM -f 'iw8-fex-engine/MetalSharp-Wine\.app' 2>/dev/null || true
   fi
   stop_all
   # Rosetta prefixes only (Wine 12 CrossArch prefixes are stopped with their own
@@ -397,13 +400,6 @@ game=${1:-}; mode=${2:-}
   if [ -f "$kit/mw4.sh" ] && { [ -d "$home/prefix-mw4-crossarch" ] || [ -f "$home/cache/mw4-crossarch/launch.pid" ]; }; then
     SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/mw4.sh" stop || true
   fi
-  # IW8-Mod versions share Wine, but keep separate prefix servers.
-  # The FEX prefixes use the shared MetalSharp host stopped above.
-  for pfx in "$home/prefix-iw8" "$home/prefix-iw8-144" "$home/prefix-iw8-138"; do
-    [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
-    WINEPREFIX="$pfx" "$WINESERVER" -k 2>/dev/null || true
-    reap_orphan_winedevices "$pfx"
-  done
   # Use the matching Wine 12 ARM64 server for every CrossArch prefix (covers
   # prefixes whose dedicated script was not present or already skipped).
   for pfx in "$home/prefix-bo7-crossarch" "$home/prefix-mw4-crossarch" "$home/prefix-mw19-crossarch" "$home/prefix-mw19-steam-crossarch" "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144" "$home/prefix-iw8-crossarch-138"; do
@@ -464,32 +460,14 @@ wait_wine_exit() {   # wait_wine_exit <eregex> [wait_for_spawn:0|1]
     reap_orphan_winedevices "$WINEPREFIX"
   fi
 }
-# IW8-Mod (MW2019 Warzone): uses Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 when
-# GPTK 4 is imported and IW8MOD_GPTK4 != 0; otherwise automatically runs the isolated
-# FEX + Mullion lane (or legacy CrossOver D3DMetal fallback when IW8MOD_FEX=0).
-if [ "$game" = iw8mod ] && { [ "$mode" = warzone ] || [ "$mode" = play ]; }; then
-  . "$kit/tools/iw8mod.sh"
-  sil_iw8_use "${IW8MOD_DIR:-}" || die "$iw8_error"
-  if sil_iw8_use_gptk4; then
-    sil_iw8_gptk4_play
-    exit $?
-  elif sil_iw8_use_fex; then
-    sil_iw8_fex_play
-    exit $?
-  fi
-  # Legacy Wine needs the selected native prefix before the shared wineboot.
-  [ ! -L "$iw8_gptk4_prefix" ] || die "Cannot launch IW8-Mod through a linked Wine prefix."
-  export WINEPREFIX="$iw8_gptk4_prefix"
-fi
 [ -x "$wine" ] || die "the engine is not installed"
 # CoD4X, IW7-Mod or Your Own Game Files without the Steam Library set up yet:
 # Steam's prefix, without Steam (Steam for Windows can be added to it later)
-if { [ "$game" = cod4x ] || [ "$game" = iw7mod ] || [ "$game" = horizonmw ] || [ "$game" = iw8mod ] || [ "$game" = own ]; } && [ ! -f "$WINEPREFIX/system.reg" ]; then
+if { [ "$game" = cod4x ] || [ "$game" = iw7mod ] || [ "$game" = horizonmw ] || [ "$game" = own ]; } && [ ! -f "$WINEPREFIX/system.reg" ]; then
   case "$game" in
     cod4x)     own_init_label="CoD4X" ;;
     iw7mod)    own_init_label="IW7-Mod" ;;
     horizonmw) own_init_label="Horizon MW" ;;
-    iw8mod)    own_init_label="IW8-Mod" ;;
     *)         own_init_label="offline games" ;;
   esac
   printf '==> %s\n' "Preparing Wine for $own_init_label"
@@ -770,11 +748,6 @@ case "$game:$mode" in
     hmw_force=0; [ "$mode" = update ] && hmw_force=1
     sil_hmw_use_launcher "${HMW_DIR:-}" "$hmw_force" || die "$hmw_error"
     dir=$hmw_dir t=steam hmw_open_launcher=1 ;;
-  # IW8-Mod (tools/iw8mod.sh): Call of Duty: Modern Warfare (2019) Warzone
-  # launched using the folder's _StartGame.bat arguments with D3DMetal DX12,
-  # Rosetta 2 HINT_NOP VEH fix and battlenet/ntdll.so privileged-instruction fix.
-  iw8mod:warzone|iw8mod:play)
-    dir=$iw8_dir t=iw8 ;;
   # Offline -> "Your Own Game Files" (disc / retail / offline Windows folders
   # chosen by the player, started directly without Steam with the same
   # Siliconium patches as Plutonium and the Steam Library). Auto-detects 32-bit
@@ -803,6 +776,9 @@ case "$game:$mode" in
     steam_title "$s_id" "$s_part" || die "unknown offline game: $mode"
     [ -n "$dir" ] && [ -d "$dir" ] ||
       die "Choose your $s_name folder in Your Own Game Files first"
+    # Canonicalize symlinked folders once before mod staging, sil_winpath, and
+    # launch so steam_mod_prepare/remove and Wine's drive mapping share one path.
+    dir_phys=$(cd -P -- "$dir" 2>/dev/null && pwd -P) && [ -n "$dir_phys" ] && dir=$dir_phys
     if [ "$s_id:$s_part" = mw2r:sp ]; then
       . "$kit/tools/h2mod.sh"
       sil_h2mod_prepare "$dir" || die "$h2_error"
@@ -866,10 +842,13 @@ if [ "$t" = steam ]; then
       add_exit_hook '[ -n "${bo3_lock:-}" ] && rm -f "$bo3_lock"'
     fi
     steam_mod_prepare "$dir" || die "$m_error"
-    # Cover early startup errors until the full steam_cleanup trap takes over.
-    if [ -n "${bo3_lock:-}" ]; then add_exit_hook 'steam_mod_remove "$dir"'; fi
     [ "$m_mod" = none ] || printf '==> Preparing %s…\n' "$s_name"
     [ -n "${m_dir:-}" ] && dir=$m_dir
+    # Cover early startup/preflight errors (including BO2 preflight die) until
+    # the full steam_cleanup trap takes over. steam_mod_remove is idempotent.
+    if [ "$m_mod" != none ] || [ -n "${bo3_lock:-}" ]; then
+      add_exit_hook 'steam_mod_remove "$dir"'
+    fi
     [ -n "${sil_copy_dir:-}" ] && add_exit_hook copy_release
   fi
 fi
@@ -881,7 +860,7 @@ if [ "$t" = t7 ]; then
     BOIII_DIR="$dir" bash "$kit/boiii.sh" download ||
       die "Could not download boiii.exe: check your internet connection and press Play again."
   fi
-elif [ "$t" = t6 ] || [ "$t" = t6c ] || [ "$t" = t6s ] || [ "$t" = steam ] || [ "$t" = bnet ] || [ "$t" = iw8 ]; then
+elif [ "$t" = t6 ] || [ "$t" = t6c ] || [ "$t" = t6s ] || [ "$t" = steam ] || [ "$t" = bnet ]; then
   :   # BO2 keeps the desktop's mode (see the t6:mp note above); Steam's and Battle.net's games were checked above
 elif [ "$t" = iw5 ]; then
   [ -n "$dir" ] && [ -d "$dir/main" ] && [ -d "$dir/zone" ] ||
@@ -1140,8 +1119,8 @@ cursor_fix=0
 case "$t" in
   t6|t6c|t6s) cursor_fix=1 ;;
   iw6) cursor_fix=1 ;;   # Ghosts turns it on itself; it needs the module too
-  # the Battle.net, IW8-Mod, and BOIII sections' games: as the Steam Library's (CURSOR_FIX=0: off)
-  bnet|iw8|t7) [ "${CURSOR_FIX:-1}" != 0 ] && cursor_fix=1 ;;
+  # the Battle.net and BOIII sections' games: as the Steam Library's (CURSOR_FIX=0: off)
+  bnet|t7) [ "${CURSOR_FIX:-1}" != 0 ] && cursor_fix=1 ;;
   steam)
     # every game of the Steam Library: they draw their own pointer, and Wine's
     # re-centred Mac cursor showed in the middle of the screen whenever the
@@ -1438,7 +1417,7 @@ hold_1x_size() { # "<width> <height>"
   keep=$(keep_hidpi)
   ( while kill -0 "$launch_pid" 2>/dev/null; do sleep 2; done
     sleep 3   # the launcher may close a moment before the game window is up
-    while pgrep -qf 'plutonium-bootstrapper-win32\.exe|t6sp\.exe|iw4x(-launcher)?\.exe'; do sleep 2; done
+    while pgrep -iqf 'plutonium-bootstrapper-win32\.exe|t6sp\.exe|t6sp-mod\.exe|iw4x(-launcher)?\.exe'; do sleep 2; done
   ) > /dev/null 2>&1 &
   watcher=$!
   held_1x_watcher=$watcher
@@ -1509,7 +1488,7 @@ console_aim() { # <game cfg>
 # on (its game has just closed and this one starts) is ended first, as
 # hold_1x_size would do: it puts the desktop's mode back, and read before that
 # the desktop's mode was the old hold's 1x one.
-case "$t" in t4|t5|t6|t6s|iw4|iw5|t7|steam|bnet|iw6|iw8) stop_displaymode ;; esac
+case "$t" in t4|t5|t6|t6s|iw4|iw5|t7|steam|bnet|iw6) stop_displaymode ;; esac
 restore_display
 desktop_rate=0
 # Single displaymode call replaces separate current + plan invocations.
@@ -1568,7 +1547,6 @@ case "$t:$mode" in
        [ "$(cfg_get_cvar "${dir:-}/players2/config.cfg" r_displayMode | tr '[:upper:]' '[:lower:]')" != windowed ]; then
       hold_1x_size "$dw $dh"
     fi ;;
-  iw8:*) [ "${IW8MOD_DISPLAY_MODE:-1}" != 0 ] && [ -n "${dw:-}" ] && [ -n "${dh:-}" ] && hold_1x_size "$dw $dh" ;;
   steam:*)
     case "$s_api:$s_kind" in
       d3d11x64:iw6)
@@ -2691,10 +2669,6 @@ if [ "$t" = bnet ]; then
   SIL_CLASSIC_QOS_DYLD="$bnet_qos_dyld" bnet_play
   exit $?
 fi
-if [ "$t" = iw8 ]; then
-  sil_iw8_play
-  exit $?
-fi
 
 # Direct3D 9 -> Metal (patched mtld3d v0.15.5, macOS 15+) in its own persistent
 # stamped engine clone so the base engine stays clean for DXVK fallback
@@ -3088,15 +3062,17 @@ if [ "$t" = steam ]; then
         "$home/cache/steam-waw/CoDWaW.dxvk-cache" ;;
     esac
   fi
-  # Black Ops, Black Ops II Zombies/Multiplayer and World at War: their own
-  # XAudio2 from the game's redist, as with Plutonium (Wine's left Black Ops'
-  # gunfire silent, BO2's on some Macs, and World at War's music broken);
-  # Black Ops also reads its video memory through DirectDraw (no3d reports
-  # 128 MB and caps the textures to it). Per executable. BO2's campaign
-  # (t6sp.exe, shared with the Black Ops II Campaign tile) keeps Wine's.
-  xa_dll= xa_cab= xa_on=
+  # Black Ops, Black Ops II (Campaign, Zombies and Multiplayer) and World at War:
+  # their own Microsoft XAudio2 from the game's redist (or verified one-time MS
+  # DirectX Jun2010 download), as with Plutonium. Wine's builtin FAudio xaudio2_7
+  # left Black Ops' gunfire silent, broke BO2's audio on some Macs, and could
+  # crash/stall BO2 Campaign's unguarded 6/8-ch 48 kHz voice setup right after
+  # R_Init; World at War's music broke under Wine's xaudio2_0. Black Ops also
+  # reads its video memory through DirectDraw (no3d reports 128 MB and caps the
+  # textures to it). Per executable.
+  xa_dll= xa_cab= xa_on= bo2_xa_mode=builtin
   case "$s_id:$s_part" in
-    bo2:zm|bo2:mp) xa_dll=XAudio2_7 xa_cab=Jun2010_XAudio_x86.cab xa_on=BO2_XAUDIO ;;
+    bo2:sp|bo2:zm|bo2:mp) xa_dll=XAudio2_7 xa_cab=Jun2010_XAudio_x86.cab xa_on=BO2_XAUDIO ;;
     bo1:*)
       xa_dll=XAudio2_7 xa_cab=Jun2010_XAudio_x86.cab xa_on=BO1_XAUDIO
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v renderer /d no3d /f
@@ -3106,79 +3082,194 @@ if [ "$t" = steam ]; then
   esac
   if [ -n "$xa_dll" ]; then
     xa_lc=$(printf '%s' "$xa_dll" | tr '[:upper:]' '[:lower:]')
-    if on "$xa_on" && sil_dx_ensure "$xa_lc" "$dir"; then
+    if on "$xa_on" && declare -F sil_dx_ensure >/dev/null 2>&1 && sil_dx_ensure "$xa_lc" "$dir"; then
+      mkdir -p "$WINEPREFIX/drive_c/windows/syswow64"
       cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/$xa_lc.dll" ||
         cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/$xa_lc.dll"
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v "$xa_lc" /d native /f
-    elif on "$xa_on"; then
-      printf '%s\n' "Warning: $xa_dll.dll could not be obtained (offline and no local DirectX redist found); audio may be missing." >> "$log"
-      reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v "$xa_lc" /f
+      [ "$s_id" = bo2 ] && bo2_xa_mode=native
     else
+      if on "$xa_on"; then
+        printf '%s\n' "Warning: $xa_dll.dll could not be obtained (offline and no local DirectX redist found); audio may be missing." >> "$log"
+      fi
       reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v "$xa_lc" /f
-    fi
-  fi
-  # Offline Black Ops II packs ("Your Own Game Files"): common community packs
-  # ship with localization.txt set to a language whose audio bank is missing
-  # (e.g. polish without sound/cmn_root.polish.sabs, causing a silent hang at a
-  # black screen right after R_Init) or with steam_api.dll left on the MP/ZM
-  # variant instead of steam_api.dll_sp. Auto-repair both safely (backing up the
-  # original localization.txt once) so Campaign boots out of the box.
-  if [ "${s_client:-}" = own ] && [ "$s_id" = bo2 ]; then
-    if [ -f "$dir/localization.txt" ] && [ -d "$dir/sound" ]; then
-      bo2_loc=$(head -n 1 "$dir/localization.txt" 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z_' | tr '[:upper:]' '[:lower:]')
-      if [ -z "$bo2_loc" ] || [ ! -f "$dir/sound/cmn_root.$bo2_loc.sabs" ] || [ ! -d "$dir/zone/$bo2_loc" ]; then
-        bo2_pick=
-        for bo2_cand in english spanish french german italian russian polish; do
-          if [ -f "$dir/sound/cmn_root.$bo2_cand.sabs" ] && [ -d "$dir/zone/$bo2_cand" ]; then
-            bo2_pick=$bo2_cand; break
-          fi
+      # Clear both Campaign executables so toggling T6SP-Mod leaves no stale override.
+      if [ "$s_id:$s_part" = bo2:sp ]; then
+        for bo2_xa_exe in t6sp.exe T6SP-Mod.exe; do
+          [ "$bo2_xa_exe" = "$s_exe" ] || reg delete "HKCU\\Software\\Wine\\AppDefaults\\$bo2_xa_exe\\DllOverrides" /v "$xa_lc" /f
         done
-        if [ -z "$bo2_pick" ]; then
-          for bo2_sabs in "$dir/sound"/cmn_root.*.sabs; do
-            bo2_cand=${bo2_sabs##*/cmn_root.}
-            bo2_cand=${bo2_cand%.sabs}
-            [ "$bo2_cand" = all ] && continue
-            if [ -f "$bo2_sabs" ] && [ -d "$dir/zone/$bo2_cand" ]; then
-              bo2_pick=$bo2_cand; break
-            fi
-          done
-        fi
-        if [ -n "$bo2_pick" ]; then
-          [ -f "$dir/localization.txt.sil-orig" ] || cp -p "$dir/localization.txt" "$dir/localization.txt.sil-orig" 2>/dev/null || true
-          bo2_sw=
-          if [ -d "$dir/_Language Switcher" ]; then
-            bo2_sw=$(find "$dir/_Language Switcher" -maxdepth 2 -iname 'localization.txt' 2>/dev/null | awk -v lang="$bo2_pick" 'tolower($0) ~ "/" lang "/localization\\.txt$" && !seen { print; seen=1 }')
-          fi
-          if [ -n "$bo2_sw" ] && [ -f "$bo2_sw" ]; then
-            cp -f "$bo2_sw" "$dir/localization.txt"
-          else
-            bo2_tmp=$(mktemp "$dir/localization.txt.XXXXXX") &&
-              awk -v lang="$bo2_pick" 'NR == 1 { printf "%s\r\n", lang; next } { print } END { if (NR == 0) printf "%s\r\n", lang }' "$dir/localization.txt" > "$bo2_tmp" &&
-              mv -f "$bo2_tmp" "$dir/localization.txt" || rm -f "${bo2_tmp:-}"
-          fi
-          printf '%s\n' "--- $(date) BO2 offline auto-repair: localization.txt ($bo2_loc -> $bo2_pick; missing sound/cmn_root.$bo2_loc.sabs or zone/$bo2_loc)" >> "$log"
-        fi
       fi
     fi
-    steam_bo2_library "$dir" "$s_part"
+  fi
+  # Black Ops II preflight & offline auto-repair ("Your Own Game Files"):
+  # BO2's async sound-bank loader (sub_52ba60 -> sub_576b30 -> sub_56bac0) has an
+  # engine bug where any missing startup bank (cmn_root.all.{sabs,sabl} or
+  # cmn_root.<lang>.sabs) leaves the bank's I/O-in-flight flag set forever, causing
+  # a silent infinite black-screen hang right after R_Init with zero ERROR output.
+  # Validate required files, repair or create mismatched/missing localization.txt
+  # (case-insensitively, preserving backups & lines 2..N), and switch steam_api.dll_sp.
+  bo2_loc_eff= bo2_sound_ok= bo2_steam_api_info=
+  if [ "$s_id" = bo2 ]; then
+    bo2_find_file() {
+      local d=$1 n=$2 hit=
+      [ -d "$d" ] || return 1
+      if [ -f "$d/$n" ] && [ -s "$d/$n" ]; then printf '%s' "$d/$n"; return 0; fi
+      hit=$(find "$d" -maxdepth 1 -type f -iname "$n" -print -quit 2>/dev/null || true)
+      [ -n "$hit" ] && [ -s "$hit" ] && { printf '%s' "$hit"; return 0; }
+      return 1
+    }
+    bo2_sound=$(steam_subdir "$dir" sound)
+    bo2_zone=$(steam_subdir "$dir" zone)
+    bo2_zone_all=$(steam_subdir "$bo2_zone" all)
+    bo2_loc_file=
+    if [ -f "$dir/localization.txt" ] || [ -L "$dir/localization.txt" ]; then
+      bo2_loc_file="$dir/localization.txt"
+    else
+      bo2_loc_file=$(find "$dir" -maxdepth 1 \( -type f -o -type l \) -iname 'localization.txt' -print -quit 2>/dev/null || true)
+    fi
+    bo2_lang_ok() {
+      local l=$1 zd
+      [ -n "$l" ] && [ "$l" != all ] || return 1
+      bo2_find_file "$bo2_sound" "cmn_root.$l.sabs" >/dev/null || return 1
+      zd=$(steam_subdir "$bo2_zone" "$l")
+      [ -d "$zd" ]
+    }
+    if [ "${s_client:-}" = own ]; then
+      [ -d "$bo2_sound" ] ||
+        die "Black Ops II is missing its sound/ folder ($dir). Re-copy or verify your complete Black Ops II game files before playing."
+      bo2_missing_banks=
+      for bo2_bank in cmn_root.all.sabs cmn_root.all.sabl; do
+        bo2_find_file "$bo2_sound" "$bo2_bank" >/dev/null || bo2_missing_banks="${bo2_missing_banks:+$bo2_missing_banks, }$bo2_bank"
+      done
+      [ -z "$bo2_missing_banks" ] ||
+        die "Black Ops II is missing required startup sound bank(s) in sound/ ($bo2_missing_banks), which causes a black-screen hang right after R_Init. Verify or re-copy your Black Ops II game files."
+      [ -d "$bo2_zone" ] && [ -d "$bo2_zone_all" ] ||
+        die "Black Ops II is missing its zone/all/ folder ($dir). Re-copy or verify your complete Black Ops II game files before playing."
+      if [ "$s_part" = sp ]; then
+        bo2_missing_zones=
+        for bo2_ff in code_pre_gfx.ff code_post_gfx.ff; do
+          bo2_find_file "$bo2_zone_all" "$bo2_ff" >/dev/null || bo2_missing_zones="${bo2_missing_zones:+$bo2_missing_zones, }$bo2_ff"
+        done
+        [ -z "$bo2_missing_zones" ] ||
+          die "Black Ops II Campaign is missing required fastfile(s) in zone/all/ ($bo2_missing_zones). Make sure your folder includes Campaign files (not Multiplayer/Zombies only)."
+      fi
+      bo2_loc_raw=
+      bo2_loc_missing=0
+      if [ -n "$bo2_loc_file" ] && [ -f "$bo2_loc_file" ]; then
+        bo2_loc_raw=$(head -n 1 "$bo2_loc_file" 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z_' | tr '[:upper:]' '[:lower:]')
+        bo2_loc=$bo2_loc_raw
+      else
+        bo2_loc=english
+        bo2_loc_missing=1
+      fi
+      if [ "$bo2_loc_missing" = 1 ] || ! bo2_lang_ok "$bo2_loc"; then
+        bo2_pick=
+        for bo2_cand in english spanish french german italian russian polish; do
+          if bo2_lang_ok "$bo2_cand"; then bo2_pick=$bo2_cand; break; fi
+        done
+        if [ -z "$bo2_pick" ]; then
+          while IFS= read -r bo2_sabs; do
+            [ -n "$bo2_sabs" ] || continue
+            bo2_cand=$(printf '%s' "${bo2_sabs##*/}" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+            bo2_cand=${bo2_cand#cmn_root.}
+            bo2_cand=${bo2_cand%.sabs}
+            if bo2_lang_ok "$bo2_cand"; then bo2_pick=$bo2_cand; break; fi
+          done < <(find "$bo2_sound" -maxdepth 1 -type f -iname 'cmn_root.*.sabs' 2>/dev/null)
+        fi
+        if [ -z "$bo2_pick" ]; then
+          die "Black Ops II is missing sound/cmn_root.${bo2_loc:-english}.sabs or zone/${bo2_loc:-english}/ (and no other complete language pack was found in sound/ and zone/). This causes a black-screen hang right after R_Init. Verify or re-copy your Black Ops II sound/ and zone/ folders."
+        fi
+        bo2_reason="missing sound/cmn_root.${bo2_loc:-english}.sabs or zone/${bo2_loc:-english}"
+        [ "$bo2_loc_missing" = 1 ] && bo2_reason="missing localization.txt"
+        bo2_loc_target=${bo2_loc_file:-"$dir/localization.txt"}
+        if [ -L "$bo2_loc_target" ]; then
+          die "Black Ops II needs localization.txt set to '$bo2_pick' ($bo2_reason), but $bo2_loc_target is a symlink. Update it manually before playing."
+        fi
+        if [ -n "$bo2_loc_file" ] && [ -f "$bo2_loc_file" ]; then
+          bo2_orig="$dir/localization.txt.sil-orig"
+          if [ -L "$bo2_orig" ] || { [ -e "$bo2_orig" ] && [ ! -f "$bo2_orig" ]; }; then
+            die "Black Ops II needs to back up $bo2_loc_file before repairing it, but $bo2_orig is not a regular file (symlink or directory). Remove it or update localization.txt manually."
+          elif [ ! -f "$bo2_orig" ]; then
+            if ! cp -p "$bo2_loc_file" "$bo2_orig" 2>/dev/null; then
+              die "Black Ops II needs localization.txt set to '$bo2_pick' (current: '${bo2_loc_raw:-missing}'), but could not back up $bo2_loc_file ($dir is not writable). Make the folder writable or update localization.txt manually."
+            fi
+          fi
+        fi
+        bo2_sw=
+        if [ -d "$dir/_Language Switcher" ]; then
+          bo2_sw=$(find "$dir/_Language Switcher" -maxdepth 2 -type f -iname 'localization.txt' 2>/dev/null | awk -v lang="$bo2_pick" 'tolower($0) ~ "/" lang "/localization\\.txt$" && !seen { print; seen=1 }')
+        fi
+        bo2_wrote=0
+        bo2_tmp=$(mktemp "$dir/localization.txt.XXXXXX" 2>/dev/null || true)
+        if [ -n "$bo2_tmp" ]; then
+          bo2_tmpl=
+          if [ -n "$bo2_sw" ] && [ -f "$bo2_sw" ] && [ -s "$bo2_sw" ]; then
+            bo2_tmpl=$bo2_sw
+          elif [ -n "$bo2_loc_file" ] && [ -f "$bo2_loc_file" ] && [ -s "$bo2_loc_file" ]; then
+            bo2_tmpl=$bo2_loc_file
+          else
+            for bo2_alt in localization_mp.txt localization_zm.txt; do
+              bo2_alt_f=$(bo2_find_file "$dir" "$bo2_alt" || true)
+              [ -n "$bo2_alt_f" ] && { bo2_tmpl=$bo2_alt_f; break; }
+            done
+          fi
+          if [ -n "$bo2_tmpl" ]; then
+            awk -v lang="$bo2_pick" 'NR == 1 { printf "%s\r\n", lang; next } { print } END { if (NR == 0) printf "%s\r\n", lang }' "$bo2_tmpl" > "$bo2_tmp" 2>/dev/null &&
+              mv -f "$bo2_tmp" "$bo2_loc_target" 2>/dev/null && bo2_wrote=1
+          else
+            printf '%s\r\n' "$bo2_pick" > "$bo2_tmp" 2>/dev/null &&
+              mv -f "$bo2_tmp" "$bo2_loc_target" 2>/dev/null && bo2_wrote=1
+          fi
+          [ "$bo2_wrote" = 1 ] || rm -f "$bo2_tmp" 2>/dev/null || true
+        fi
+        if [ "$bo2_wrote" != 1 ]; then
+          die "Black Ops II needs localization.txt set to '$bo2_pick' (current: '${bo2_loc_raw:-missing}'), but $dir is not writable. Make the folder writable or update localization.txt manually."
+        fi
+        printf '%s\n' "--- $(date) BO2 offline auto-repair: localization.txt (${bo2_loc_raw:-missing} -> $bo2_pick; $bo2_reason)" >> "$log"
+        bo2_loc=$bo2_pick
+      fi
+      steam_bo2_library "$dir" "$s_part"
+      bo2_loc_eff=$bo2_loc
+      bo2_sound_ok=ok
+    else
+      if [ -n "$bo2_loc_file" ] && [ -f "$bo2_loc_file" ]; then
+        bo2_loc_eff=$(head -n 1 "$bo2_loc_file" 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z_' | tr '[:upper:]' '[:lower:]')
+      fi
+      : "${bo2_loc_eff:=english}"
+      if bo2_find_file "$bo2_sound" cmn_root.all.sabs >/dev/null &&
+         bo2_find_file "$bo2_sound" cmn_root.all.sabl >/dev/null &&
+         bo2_lang_ok "$bo2_loc_eff"; then
+        bo2_sound_ok=ok
+      else
+        bo2_sound_ok=incomplete
+      fi
+    fi
+    bo2_api_f=$(bo2_find_file "$dir" steam_api.dll || true)
+    if [ -n "$bo2_api_f" ]; then
+      bo2_steam_api_info=$(stat -f %z "$bo2_api_f" 2>/dev/null || echo present)
+    else
+      bo2_steam_api_info=missing
+    fi
   fi
   # Black Ops II: the hardware profile made on an Apple GPU, once (matching
   # Plutonium T6: hardware.chp for SP, hardware_mp.chp for MP, hardware_zm.chp for ZM).
   if [ "$s_kind" = t6 ]; then
+    bo2_players=$(steam_subdir "$dir" players)
     case "${s_part:-sp}" in
-      mp) bo2_seed_profile "$dir/players" hardware_mp ;;
-      zm) bo2_seed_profile "$dir/players" hardware_zm ;;
-      *)  bo2_seed_profile "$dir/players" hardware ;;
+      mp) bo2_seed_profile "$bo2_players" hardware_mp ;;
+      zm) bo2_seed_profile "$bo2_players" hardware_zm ;;
+      *)  bo2_seed_profile "$bo2_players" hardware ;;
     esac
   fi
   # (fullscreen at the desktop's size every start, as the Steam Library's
   # other games: STEAM_SCREEN=0 leaves BO2's own choice)
-  [ "$s_kind" = t6 ] && [ "${STEAM_SCREEN:-1}" != 0 ] && bo2_hw_screen "$dir/players" - "$dir"/players/hardware*.chp
+  [ "$s_kind" = t6 ] && [ "${STEAM_SCREEN:-1}" != 0 ] && bo2_hw_screen "$bo2_players" - "$bo2_players"/hardware*.chp
   # "did not quit properly / run in safe mode?" markers (__<exe>) left by a
   # game stopped from the app or a crash: the app starts a game only when it
   # is not running, so they are stale here
   rm -f -- "$dir/__${s_exe%.exe}"
   case "${s_kind:-}" in
+    t6) rm -f -- "$dir/__t6sp" "$dir/__T6SP-Mod" ;;
     h1) rm -f -- "$dir/__h1Exe" "$dir/__h1_sp64_ship" "$dir/__h1_mp64_ship" ;;
     h2) rm -f -- "$dir/__h2Exe" "$dir/__MW2CR" ;;
   esac
@@ -3408,6 +3499,10 @@ if [ "$t" = steam ]; then
       grep -q '^"AutoLoginUser"="[^"]' "$WINEPREFIX/user.reg" 2>/dev/null && use_steam=1
   fi
   printf '%s\n' "--- $(date) $s_name: ${s_argv[*]:-}" >> "$log"
+  if [ "$s_id" = bo2 ]; then
+    printf 'Siliconium: BO2 preflight (mode=%s exe=%s xaudio2_7=%s lang=%s cmn_root=%s steam_api=%s)\n' \
+      "${s_client:-steam}:$s_part" "$s_exe" "${bo2_xa_mode:-builtin}" "${bo2_loc_eff:-?}" "${bo2_sound_ok:-?}" "${bo2_steam_api_info:-?}" >> "$log"
+  fi
   [ "$wmgl_active" = 1 ] && printf '%s\n' "Siliconium: WineMetalGL 4.9.1 active (direct OpenGL -> Metal${wmgl_gamma_file:+, GPU gamma LUT})" >> "$log"
   [ -n "${c1p_ver:-}" ] && printf '%s\n' "Siliconium: COD1Plus $c1p_ver active (APFS clone: $dir)" >> "$log"
   if [ "${m_mod:-}" = t7patch ]; then
@@ -3698,7 +3793,7 @@ PY
     if [ "${#sil_classic_qos_env_kv[@]}" -gt 0 ]; then
       steam_env+=("${sil_classic_qos_env_kv[@]}")
     fi
-    (cd "$dir" && env ${game_unset:+-u WINELOADER} ${steam_env[@]+"${steam_env[@]}"} "$game_wine" "./${m_start:-$s_exe}" ${s_argv[@]+"${s_argv[@]}"} >> "$log" 2>&1 &)
+    (cd -P -- "$dir" && env ${game_unset:+-u WINELOADER} ${steam_env[@]+"${steam_env[@]}"} "$game_wine" "./${m_start:-$s_exe}" ${s_argv[@]+"${s_argv[@]}"} >> "$log" 2>&1 &)
   fi
   # The game is running when its executable works the CPU; Steam says right
   # away when it will not start it. Match only actual game processes, never our
@@ -3771,6 +3866,11 @@ PY
   if [ -z "$game_pid" ] && [ "${s_client:-}" = iw7mod ]; then
     die "Infinite Warfare did not start. Check CB Launcher for sign-in or update messages."
   elif [ -z "$game_pid" ] && [ -n "${s_client:-}" ]; then
+    if [ "$s_client" = own ] && [ "$s_id" = bo2 ] &&
+       printf '%s' "$dir" | grep -iq '/steamapps/common/' &&
+       [ -z "$(find "$dir" -maxdepth 1 -type f -iname 'steam_api.dll_sp' -print -quit 2>/dev/null || true)" ]; then
+      die "$s_name did not start (see logs/${log##*/}). This folder is inside Steam's steamapps/common — if you own Black Ops II on Steam, play it from the Steam Library tab instead."
+    fi
     die "$s_name did not start (see logs/${log##*/})"
   elif [ -z "$game_pid" ]; then
     env -u WINELOADER bash "$kit/steam.sh" open
@@ -3858,13 +3958,32 @@ fi
 if [ "$t" = t6s ]; then
   if [ "${CAPTURE_DISPLAY:-0}" = 2 ]; then reg add 'HKCU\Software\Wine\AppDefaults\t6sp.exe\Mac Driver' /v CaptureDisplaysForFullscreen /d y /f
   else reg add 'HKCU\Software\Wine\AppDefaults\t6sp.exe\Mac Driver' /v CaptureDisplaysForFullscreen /d n /f; fi
-  # a hardware profile made on an Apple GPU (fullscreen 1920x1080), once, as for BO2
-  bo2_seed_profile "$dir/players" hardware
-  [ "${STEAM_SCREEN:-1}" != 0 ] && bo2_hw_screen "$dir/players" - "$dir"/players/hardware*.chp
-  if [ "${maxfps:-0}" != 0 ] && [ -f "$dir/players/config.cfg" ] && [ ! -L "$dir/players/config.cfg" ]; then
-    on BO2_FRAME_PACING && cfg_set_cvar "$dir/players/config.cfg" com_maxfps 0
-    [ "${BO2_VSYNC:-0}" != 1 ] && cfg_set_cvar "$dir/players/config.cfg" r_vsync 0
+  if on BO2_XAUDIO && declare -F sil_dx_ensure >/dev/null 2>&1 && sil_dx_ensure xaudio2_7 "$dir"; then
+    mkdir -p "$WINEPREFIX/drive_c/windows/syswow64"
+    cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" ||
+      cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll"
+    reg add 'HKCU\Software\Wine\AppDefaults\t6sp.exe\DllOverrides' /v xaudio2_7 /d native /f
+  else
+    reg delete 'HKCU\Software\Wine\AppDefaults\t6sp.exe\DllOverrides' /v xaudio2_7 /f
   fi
+  t6s_players="$dir/players"
+  if [ ! -d "$t6s_players" ]; then
+    t6s_p=$(find "$dir" -maxdepth 1 -mindepth 1 -type d -iname players -print -quit 2>/dev/null || true)
+    [ -n "$t6s_p" ] && t6s_players=$t6s_p
+  fi
+  # a hardware profile made on an Apple GPU (fullscreen 1920x1080), once, as for BO2
+  bo2_seed_profile "$t6s_players" hardware
+  [ "${STEAM_SCREEN:-1}" != 0 ] && bo2_hw_screen "$t6s_players" - "$t6s_players"/hardware*.chp
+  t6s_cfg="$t6s_players/config.cfg"
+  if [ ! -f "$t6s_cfg" ] && [ -d "$t6s_players" ]; then
+    t6s_c=$(find "$t6s_players" -maxdepth 1 -type f -iname config.cfg -print -quit 2>/dev/null || true)
+    [ -n "$t6s_c" ] && t6s_cfg=$t6s_c
+  fi
+  if [ "${maxfps:-0}" != 0 ] && [ -f "$t6s_cfg" ] && [ ! -L "$t6s_cfg" ]; then
+    on BO2_FRAME_PACING && cfg_set_cvar "$t6s_cfg" com_maxfps 0
+    [ "${BO2_VSYNC:-0}" != 1 ] && cfg_set_cvar "$t6s_cfg" r_vsync 0
+  fi
+  rm -f -- "$dir/__t6sp" "$dir/__T6SP-Mod"
   bs="$kit/bo2-steam.sh"
   reg_flush
   env -u WINELOADER bash "$kit/steam.sh" ready || exit 1

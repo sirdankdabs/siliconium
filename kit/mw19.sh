@@ -422,12 +422,20 @@ for line in txt.splitlines():
 
 mw19_start_ca_wineserver() {
   local shim="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
-  local log_target="${1:-/dev/null}"
+  local mlog=0 mtarget="/dev/null"
+  if [ "${MW19_MSYNC_LOG:-0}" != 0 ]; then
+    mlog=1
+    mtarget="${1:-/dev/null}"
+  fi
   declare -F sil_ca_start_wineserver >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/crossarch-engine.sh" ] || . "$kit/tools/crossarch-engine.sh"
   if declare -F sil_ca_start_wineserver >/dev/null 2>&1; then
-    sil_ca_start_wineserver "${WINESERVER:-}" -p60 "$shim" "${MW19_MSYNC_FIX:-1}" "$log_target" 1 || true
+    sil_ca_start_wineserver "${WINESERVER:-}" -p60 "$shim" "${MW19_MSYNC_FIX:-1}" "$mtarget" "$mlog" || true
   elif [ "${MW19_MSYNC_FIX:-1}" != 0 ] && [ -f "$shim" ]; then
-    MW4_MSYNC_LOG=1 DYLD_INSERT_LIBRARIES="$shim" "$WINESERVER" -p60 >> "$log_target" 2>&1 || true
+    if [ "$mlog" = 1 ]; then
+      MW4_MSYNC_LOG=1 DYLD_INSERT_LIBRARIES="$shim" "$WINESERVER" -p60 >> "$mtarget" 2>&1 || true
+    else
+      DYLD_INSERT_LIBRARIES="$shim" "$WINESERVER" -p60 >> "$mtarget" 2>&1 || true
+    fi
   else
     "$WINESERVER" -p60 2>/dev/null || true
   fi
@@ -601,6 +609,19 @@ mw19_tune_prefix() {   # <prefix> <stamp_name>
     target_res="$cfg_w $cfg_h"
   fi
 
+  if [ "$target_res" != "none" ] && [ -x "$dm_bin" ]; then
+    local plan_rc=0
+    sil_dx12_display_plan "$dm_bin" "$cfg_w" "$cfg_h" "${home:-}/logs/displaymode.log" "Modern Warfare" "$cur_w" "$cur_h" || plan_rc=$?
+    if [ "$plan_rc" -eq 2 ]; then
+      target_res="none"
+      cfg_w="$cur_w"; cfg_h="$cur_h"
+    elif [ "$plan_rc" -eq 0 ]; then
+      case "${sil_plan_w:-}" in [1-9]*) cfg_w="$sil_plan_w" ;; esac
+      case "${sil_plan_h:-}" in [1-9]*) cfg_h="$sil_plan_h" ;; esac
+      target_res="$cfg_w $cfg_h"
+    fi
+  fi
+
   if [ "$pcores" -ge 12 ]; then workers=8
   elif [ "$pcores" -ge 8 ]; then workers=6
   elif [ "$pcores" -ge 6 ]; then workers=4
@@ -650,14 +671,19 @@ mw19_tune_prefix() {   # <prefix> <stamp_name>
 }
 
 # Separate Metal caches and conservative shader settings for ARM64EC.
+# Sets caller-visible mw19_eff_stage_bc, mw19_eff_rm, mw19_eff_vram_cap, flush_frag_nan.
 # The verified Rosetta defaults and in-game quality profile are independent.
 mw19_crossarch_metal() {
   local precise=1 drawables=2
   local fast_ir="${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}}"
+  local raw_stage_bc="" raw_coh="" raw_uat="" raw_rsc="" raw_ftu="" raw_ffn="" raw_rm="" raw_vram_mb=""
   [ "$fast_ir" = 0 ] || precise=0
-  if [ "$chip_gen" = 1 ] && [ "$mem_gb" = 16 ] &&
-     [ "$gpu_cores" = 16 ] && [ "$pcores" = 8 ]; then
+  # Match IW8-Mod/BO7/BO6/Cold War/MW4 triple-buffering default across all
+  # Apple Silicon generations (M1-M6+): 3 drawables on >=16 GB, 2 on <=12 GB.
+  if [ "${mem_gb:-16}" -ge 16 ]; then
     drawables=3
+  else
+    drawables=2
   fi
   # Only MW2019 CrossArch reads this preference. Keep the launch override below.
   case "${MW19_CA_DRAWABLES:-}" in
@@ -684,6 +710,114 @@ mw19_crossarch_metal() {
   if [ "${MW19_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$MW19_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
   if [ "${MW19_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$MW19_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
   if [ "${MW19_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$MW19_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
+
+  # Shared Metal 4 optimizer interposer (libdx12-metal4-opt-arm64.dylib):
+  # - Per-stage D3DM_BOUNDS_CHECK (MW19_STAGE_BC=1 default, SIL_BC_STAGE_MASK=0x100
+  #   Compute-only / Graphics bc=0): eliminates AGX compiled-variants footprint
+  #   overflow on Metal 3/4 across M1-M5+ while preserving Compute OOB safety.
+  # - Dynamic DXGI/NVAPI VRAM budget cap on <=20 GB unified-memory Macs
+  #   (3584 / 6144 / 8192 MiB; unset on >=24 GB or when overridden to 0/off).
+  # - MetalFX reactiveMaskMode=0 when MetalFX & metal4-opt are active.
+  # - Keep SIL_IR_COHERENT_MASK and Wave A2 IR knobs opt-in on MW2019 1.67.
+  # - Explicitly export SIL_STAGE_BC=0 whenever per-stage BC is inactive so
+  #   attaching libdx12-metal4-opt-arm64.dylib for VRAM cap never falls back
+  #   to its internal Hook 1 default.
+  mw19_eff_stage_bc=0
+  mw19_eff_rm=""
+  mw19_eff_vram_cap=""
+  if [ "${MW19_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
+    declare -F sil_dx12_norm_mask >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
+    raw_uat="${MW19_IR_UNALIGNED_TYPED:-${SIL_IR_UNALIGNED_TYPED:-}}"
+    case "$raw_uat" in
+      0|1) export SIL_IR_UNALIGNED_TYPED="$raw_uat" ;;
+      off|OFF|default|DEFAULT) unset SIL_IR_UNALIGNED_TYPED ;;
+    esac
+    raw_rsc="${MW19_IR_REDUCE_SINCOS:-${SIL_IR_REDUCE_SINCOS:-}}"
+    case "$raw_rsc" in
+      0|1) export SIL_IR_REDUCE_SINCOS="$raw_rsc" ;;
+      off|OFF|default|DEFAULT) unset SIL_IR_REDUCE_SINCOS ;;
+    esac
+    raw_ftu="${MW19_IR_FLOAT_TO_UNORM:-${SIL_IR_FLOAT_TO_UNORM:-}}"
+    case "$raw_ftu" in
+      0|1) export SIL_IR_FLOAT_TO_UNORM="$raw_ftu" ;;
+      off|OFF|default|DEFAULT) unset SIL_IR_FLOAT_TO_UNORM ;;
+    esac
+    raw_ffn="${MW19_IR_FLUSH_FRAG_NAN:-${SIL_IR_FLUSH_FRAG_NAN:-}}"
+    case "$raw_ffn" in
+      0|1) export SIL_IR_FLUSH_FRAG_NAN="$raw_ffn" ;;
+      *)   unset SIL_IR_FLUSH_FRAG_NAN ;;
+    esac
+
+    raw_stage_bc="${MW19_STAGE_BC:-${SIL_STAGE_BC:-1}}"
+    if [ "$D3DM_BOUNDS_CHECK" != 0 ] && [ "$raw_stage_bc" != 0 ]; then
+      mw19_eff_stage_bc=1
+      export SIL_STAGE_BC=1
+      export SIL_BC_STAGE_MASK="${MW19_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
+    else
+      export SIL_STAGE_BC=0
+      unset SIL_BC_STAGE_MASK
+    fi
+
+    raw_coh="${MW19_IR_COHERENT_MASK:-${SIL_IR_COHERENT_MASK:-}}"
+    case "$raw_coh" in
+      ''|off|OFF|default|DEFAULT|all|ALL)
+        unset SIL_IR_COHERENT_MASK
+        ;;
+      *)
+        export SIL_IR_COHERENT_MASK="$raw_coh"
+        ;;
+    esac
+
+    if [ "${D3DM_ENABLE_METALFX:-1}" != 0 ]; then
+      raw_rm="${MW19_MTLFX_REACTIVE_MODE:-${SIL_MTLFX_REACTIVE_MODE:-0}}"
+      case "$raw_rm" in
+        0|1|2)
+          mw19_eff_rm="$raw_rm"
+          export SIL_MTLFX_REACTIVE_MODE="$mw19_eff_rm"
+          ;;
+        auto|AUTO)
+          mw19_eff_rm="0"
+          export SIL_MTLFX_REACTIVE_MODE="0"
+          ;;
+        *)
+          unset SIL_MTLFX_REACTIVE_MODE
+          ;;
+      esac
+    else
+      unset SIL_MTLFX_REACTIVE_MODE
+    fi
+
+    if [ -n "${MW19_VRAM_BUDGET_MB:-}" ]; then
+      raw_vram_mb="$MW19_VRAM_BUDGET_MB"
+    elif [ -n "${SIL_VRAM_BUDGET_MB:-}" ]; then
+      raw_vram_mb="$SIL_VRAM_BUDGET_MB"
+    elif [ -n "${mem_gb:-}" ]; then
+      if [ "$mem_gb" -le 12 ]; then
+        raw_vram_mb="3584"
+      elif [ "$mem_gb" -le 16 ]; then
+        raw_vram_mb="6144"
+      elif [ "$mem_gb" -le 20 ]; then
+        raw_vram_mb="8192"
+      fi
+    fi
+    case "$raw_vram_mb" in
+      ''|0|off|OFF|*[!0-9]*)
+        unset SIL_VRAM_BUDGET_MB
+        ;;
+      *)
+        if [ "$raw_vram_mb" -ge 2048 ] && [ "$raw_vram_mb" -le 131072 ]; then
+          mw19_eff_vram_cap="$raw_vram_mb"
+          export SIL_VRAM_BUDGET_MB="$mw19_eff_vram_cap"
+        else
+          unset SIL_VRAM_BUDGET_MB
+        fi
+        ;;
+    esac
+  else
+    unset SIL_STAGE_BC SIL_BC_STAGE_MASK SIL_IR_COHERENT_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB \
+          SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS SIL_IR_FLOAT_TO_UNORM SIL_IR_FLUSH_FRAG_NAN
+  fi
+
   local bc_tag=0 sn_tag=0 fi_tag=0 pi_tag=0 ov_tag="" ov_hash="" cache_suffix os_build
   [ "$D3DM_BOUNDS_CHECK" != 0 ] && bc_tag=1
   [ "$D3DM_SAMPLE_NAN_TO_ZERO" != 0 ] && sn_tag=1
@@ -705,8 +839,7 @@ mw19_crossarch_metal() {
   case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) cache_suffix="${cache_suffix}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
   case "${D3DM_LOD_BIAS:-}" in 0|1) cache_suffix="${cache_suffix}.ldb${D3DM_LOD_BIAS}" ;; esac
   if [ "${MW19_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
-    declare -F sil_dx12_norm_mask >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
-    if [ "$D3DM_BOUNDS_CHECK" != 0 ] && [ "${SIL_STAGE_BC:-0}" != 0 ]; then
+    if [ "$mw19_eff_stage_bc" = 1 ]; then
       local eff_sbm_tag="100"
       if [ -n "${SIL_BC_STAGE_MASK:-}" ] && declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
         eff_sbm_tag=$(sil_dx12_norm_mask "$SIL_BC_STAGE_MASK" sbm)
@@ -724,6 +857,7 @@ mw19_crossarch_metal() {
     case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) cache_suffix="${cache_suffix}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
     case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) cache_suffix="${cache_suffix}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac
     case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) cache_suffix="${cache_suffix}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
+    case "${SIL_IR_FLUSH_FRAG_NAN:-}" in 0|1) cache_suffix="${cache_suffix}.ffn${SIL_IR_FLUSH_FRAG_NAN}" ;; esac
     if [ -n "${SIL_IR_COHERENT_MASK:-}" ]; then
       local eff_coh_tag=""
       if declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
@@ -768,13 +902,15 @@ mw19_crossarch_metal() {
 # Isolate Rosetta Metal shader caches by backend, shader guards, LLVM/AIR
 # overrides, and macOS build. On Apple8+ (M2/M3/M4/M5+), D3DMetal enables
 # IRCompilerEnableShaderDetection, so keep Apple's bounds/NaN/Inf defaults on
-# while preserving M1 (Apple7) verified fast-IR defaults.
+# while preserving M1 (Apple7) verified fast-IR defaults. Default <=16 GB Macs
+# to Metal 3 (mtl4_def=0) under Rosetta 2 to prevent macOS jetsam Killed: 9 OOM.
 mw19_rosetta_metal() {
-  local mtl4_def="${1:-}" guard_default=0 precise=1 gen="${chip_gen:-1}"
+  local mtl4_def="${1:-}" guard_default=0 precise=1 gen="${chip_gen:-1}" ram="${mem_gb:-16}"
   local fast_ir="${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}}"
+  [[ "$ram" =~ ^[0-9]+$ ]] || ram=16
   if [ -z "$mtl4_def" ]; then
     mtl4_def=0
-    [ "$(mw19_macos_major)" -ge 27 ] && mtl4_def=1
+    [ "$(mw19_macos_major)" -ge 27 ] && [ "$ram" -gt 16 ] && mtl4_def=1
   fi
   [[ "$gen" =~ ^[0-9]+$ ]] || gen=1
   if [ "$gen" -ge 2 ]; then
@@ -1433,7 +1569,7 @@ mw19_launch_crossarch() {   # <mw19_dir> <mw19_exe_name>
   export GST_REGISTRY_1_0="$mw19_ca_cache/gstreamer-registry.bin"
   export WINEDEBUG="${WINEDEBUG:--all}"
 
-  export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;discord_game_sdk=n,b;steam_api64=n,b;version=n,b;powrprof=n,b;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
+  export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;discord_game_sdk=n,b;steam_api64=n,b;version=n,b;powrprof=n,b;ucrtbase=b;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
 
   # 1. Initialize isolated Native ARM64 CrossArchitecture prefix (one-time).
   #    Never pre-start wineserver -p* ahead of wineboot --init on an empty prefix:
@@ -1523,6 +1659,7 @@ Windows Registry Editor Version 5.00
 "nvapi64"="builtin"
 "nvngx"="builtin"
 "_nvngx"="builtin"
+"ucrtbase"="builtin"
 
 [HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion]
 "CurrentBuild"="19045"
@@ -1677,10 +1814,27 @@ REG
       "$(date +%FT%T)" >> "$home/logs/mw19.log" 2>/dev/null || true
   fi
   export D3DM_NVNGX_PATH="C:\\windows\\system32"
-  local flush_frag_nan
+  local flush_frag_nan mw19_eff_stage_bc=0 mw19_eff_rm="" mw19_eff_vram_cap=""
   mw19_crossarch_metal
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${MW19_HUD:-0}}"
   sil_dx12_gamemode on "$gpctl"
+
+  # One-time purge of stale tessellation entries in the active CrossArch
+  # D3DMetal pipeline_cache.bin (keeps bytecode_cache.bin, stage_cache.bin, and
+  # functions.data intact) so pre-existing cached HS+DS PSOs cannot bypass
+  # D3DMStageCache::CompileHull. Scoped strictly to this prefix + active suffix.
+  if [ "${MW19_SKIP_TESS:-1}" != "0" ] && [ -n "${DIRHELPER_USER_DIR_SUFFIX:-}" ]; then
+    local tess_stamp="$mw19_ca_prefix/.sil-mw19-ca-tess-cache-purged-v1"
+    if [ ! -L "$tess_stamp" ] && [ ! -f "$tess_stamp" ]; then
+      local _base_cache ca_d3dm_cache
+      _base_cache="$(/usr/bin/env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
+      ca_d3dm_cache="${_base_cache}${DIRHELPER_USER_DIR_SUFFIX}/d3dm/ModernWarfare.exe/shaders.cache"
+      if [ -n "$_base_cache" ] && [ ! -L "$ca_d3dm_cache" ] && [ -d "$ca_d3dm_cache" ]; then
+        rm -f "$ca_d3dm_cache"/*/pipeline_cache.bin 2>/dev/null || true
+      fi
+      : > "$tess_stamp" 2>/dev/null || true
+    fi
+  fi
 
   # Bind game-dir x86_64 MSVC CRT DLLs for ModernWarfare.exe/mods after wineboot/regedit/sc,
   # keeping vcruntime140_1, msvcp140_atomic_wait, and ucrtbase as Wine builtins.
@@ -1710,7 +1864,7 @@ REG
     eff_bink_fix="${STEAM_MW19_BINK_FIX:-0}"
   fi
   export MW19_BINK_FIX="$eff_bink_fix"
-  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [${mode_tag}Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} binkfix=${eff_bink_fix} mic=${eff_mic} fastir=${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$mw19_log"
+  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [${mode_tag}Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} stage_bc=${mw19_eff_stage_bc} bc_mask=${SIL_BC_STAGE_MASK:-all} vram_cap=${mw19_eff_vram_cap:-off} rm=${mw19_eff_rm:-auto} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} binkfix=${eff_bink_fix} mic=${eff_mic} fastir=${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$mw19_log"
   printf 'session log: %s\n' "$session_log" >> "$mw19_log"
 
   if [ "$mw19_steam_mode" = 1 ]; then
@@ -1750,10 +1904,10 @@ REG
   fi
   local m4_opt_dylib="$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
   if [ "${MW19_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] && [ -f "$m4_opt_dylib" ] &&
-     { [ "${SIL_STAGE_BC:-0}" != 0 ] || [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}${SIL_IR_UNALIGNED_TYPED:-}${SIL_IR_REDUCE_SINCOS:-}${SIL_IR_FLOAT_TO_UNORM:-}${SIL_IR_COHERENT_MASK:-}${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; }; then
+     { [ "$mw19_eff_stage_bc" = 1 ] || [ -n "$mw19_eff_rm" ] || [ -n "$mw19_eff_vram_cap" ] ||
+       [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}${SIL_IR_UNALIGNED_TYPED:-}${SIL_IR_REDUCE_SINCOS:-}${SIL_IR_FLOAT_TO_UNORM:-}${SIL_IR_FLUSH_FRAG_NAN:-}${SIL_IR_COHERENT_MASK:-}${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; }; then
     mw19_dyld="${mw19_dyld:+${mw19_dyld}:}$m4_opt_dylib"
     export SIL_METAL4_OPT_EXE="${SIL_METAL4_OPT_EXE:-ModernWarfare.exe}"
-    export SIL_STAGE_BC="${SIL_STAGE_BC:-0}"
   fi
   local mw19_attempt=1 game_debug="$WINEDEBUG"
   if [ "$game_debug" = "-all" ]; then
@@ -1763,7 +1917,9 @@ REG
   while :; do
     rc=0
     if [ -n "$mw19_dyld" ]; then
-      WINEDEBUG="$game_debug" SIL_REFLEX_APP=mw19 SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$mw19_dyld" \
+      WINEDEBUG="$game_debug" SIL_REFLEX_APP=mw19 SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" \
+        SIL_REFLEX_BOOST_ON_LL="${MW19_REFLEX_BOOST_ON_LL:-${SIL_REFLEX_BOOST_ON_LL:-1}}" \
+        SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$mw19_dyld" \
         MW19_SKIP_TESS="${MW19_SKIP_TESS:-1}" \
         MW19_BINK_FIX="$eff_bink_fix" \
         MW19_MIC_CAPTURE="$eff_mic" \
@@ -2072,10 +2228,11 @@ REG
     unset SteamAppId SteamGameId
   fi
 
-  # 8. Export Apple GPTK 4 (Metal 4 on macOS 27+, Metal 3 on macOS 15-26 + MetalFX Temporal)
+  # 8. Export Apple GPTK 4 (Metal 4 on macOS 27+ with >16 GB RAM, Metal 3 on
+  #    macOS 15-26 or <=16 GB Macs to prevent Rosetta jetsam OOM, + MetalFX Temporal)
   #    + verified LLVM/AIR compiler optimizations + isolated Metal shader cache + Game Mode.
   local mtl4_default="0"
-  [ "$(mw19_macos_major)" -ge 27 ] && mtl4_default="1"
+  [ "$(mw19_macos_major)" -ge 27 ] && [ "${mem_gb:-16}" -gt 16 ] && mtl4_default="1"
   export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
   export CX_APPLEGPTK_LIBD3DSHARED_PATH="$mw19_gptk4_dir/external/libd3dshared.dylib"
   export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"

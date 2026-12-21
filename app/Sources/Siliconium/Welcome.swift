@@ -392,7 +392,7 @@ struct PermissionsPanelContent: View {
                 icon: "mic.fill",
                 title: "Microphone (voice chat)",
                 badge: micBadge,
-                reason: "Optional — multiplayer and Zombies only; offline campaigns (BO6, MW4, Cold War, MW 2019) never need it. If skipped or kept off, Siliconium disables game microphone input so macOS never interrupts or freezes a game mid-session."
+                reason: "Optional — multiplayer and Zombies only; offline campaigns (BO6, MW4, Cold War, MW 2019) and Warzone with bots never need it. If skipped or kept off, Siliconium disables game microphone input so macOS never interrupts or freezes a game mid-session."
             ) {
                 microphoneControls
             } extra: {

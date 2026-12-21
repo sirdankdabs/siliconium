@@ -129,21 +129,36 @@ steam_dxvk64() {   # <prefix> <kit>
 # Standalone packs can hold a library per mode. Never replace the active
 # library when switching back from SP unless it still matches the SP copy.
 steam_bo2_library() {   # <game directory> <sp|mp|zm>
-  local active="$1/steam_api.dll" source tmp
+  local dir=$1 part=$2 active sp_src zmp_src source tmp
+  active="$dir/steam_api.dll"
+  if [ ! -e "$active" ] && [ ! -L "$active" ]; then
+    tmp=$(find "$dir" -maxdepth 1 -iname 'steam_api.dll' -print -quit 2>/dev/null || true)
+    [ -n "$tmp" ] && active=$tmp
+  fi
   [ ! -L "$active" ] || return 0
-  case "$2" in
-    sp) source="${active}_sp" ;;
-    mp|zm) source="${active}_zmp"; cmp -s "${active}_sp" "$active" || return 0 ;;
+  sp_src="$dir/steam_api.dll_sp"
+  if [ ! -e "$sp_src" ]; then
+    tmp=$(find "$dir" -maxdepth 1 -type f -iname 'steam_api.dll_sp' -print -quit 2>/dev/null || true)
+    [ -n "$tmp" ] && sp_src=$tmp
+  fi
+  zmp_src="$dir/steam_api.dll_zmp"
+  if [ ! -e "$zmp_src" ]; then
+    tmp=$(find "$dir" -maxdepth 1 -type f -iname 'steam_api.dll_zmp' -print -quit 2>/dev/null || true)
+    [ -n "$tmp" ] && zmp_src=$tmp
+  fi
+  case "$part" in
+    sp) source=$sp_src ;;
+    mp|zm) source=$zmp_src; [ -f "$sp_src" ] && cmp -s "$sp_src" "$active" || return 0 ;;
     *) return 0 ;;
   esac
-  [ -s "$source" ] && ! cmp -s "$source" "$active" || return 0
-  if [ -f "$active" ] && ! cmp -s "$active" "${active}_zmp" && ! cmp -s "$active" "${active}_sp"; then
+  [ -s "$source" ] && [ ! -L "$source" ] && ! cmp -s "$source" "$active" || return 0
+  if [ -f "$active" ] && ! cmp -s "$active" "$zmp_src" && ! cmp -s "$active" "$sp_src"; then
     # Preserve the original on initial setup. Respect a later custom DLL.
-    [ ! -e "$active.sil-orig" ] && cp -p "$active" "$active.sil-orig" || return 0
+    [ ! -e "$active.sil-orig" ] && [ ! -L "$active.sil-orig" ] && cp -p "$active" "$active.sil-orig" || return 0
   fi
-  tmp=$(mktemp "$active.XXXXXX") || return 0
+  tmp=$(mktemp "$active.XXXXXX" 2>/dev/null) || return 0
   if cp -p "$source" "$tmp" && mv -f "$tmp" "$active"; then
-    printf 'Siliconium: selected the BO2 %s library.\n' "$2" >> "$log"
+    printf 'Siliconium: selected the BO2 %s library.\n' "$part" >> "${log:-/dev/null}"
   else
     rm -f "$tmp"
   fi

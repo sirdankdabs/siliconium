@@ -34,7 +34,7 @@ Choose the complete game folder. These files help identify the right one.
 | Call of Duty 4 (CoD4X) | `iw3mp.exe`, `main/`, `zone/` |
 | Infinite Warfare (IW7-Mod) | `iw7_ship.exe`, `common.ff`, `main/` |
 | Modern Warfare Remastered (Horizon MW) | `h1_mp64_ship.exe`, `main/` or `zone/` *(HMW Launcher 2.x built in)* |
-| Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe`, plus `_StartGame.bat` if required by your build. Siliconium installs missing copies of `version.dll` and `Bots.gsc` when you play. Driverless 1.44 can use FEX. Builds 1.64 and 1.67 with a driver need a local GPTK 4 import. |
+| Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe`, plus `_StartGame.bat` if required by your build. Siliconium installs missing copies of `version.dll`, `Bots.gsc`, and the in-game Bot Manager pause-menu addon when you play. Requires macOS 27+ and a full local GPTK 4 import (with CrossArchitecture). |
 | Black Ops III (BOIII / Ezz) | `BlackOps3.exe`, `zone/` *(use Ezz’s launcher)* |
 | Call of Duty, United Offensive, CoD 2 | `CoDSP.exe`, `CoDUOSP.exe`, `CoD2SP_s.exe` or `CoD2SP.exe` |
 | CoD 4, World at War, MW2, MW3 | `iw3sp.exe`, `CoDWaW.exe`, `iw4sp.exe`, `iw5sp.exe` |
@@ -74,9 +74,9 @@ On the 16 GB M1 Pro, **Frame buffering → 2 buffers** reduced long frames durin
 
 **IW8-Mod client.** When you play, Siliconium copies the bundled [IW8-Mod client](https://docs.iw8.dev/installation/manual/) to `version.dll` next to `ModernWarfare.exe` only if the file is missing. It preserves existing clients. If an empty file, folder or symbolic link occupies that name, move it aside and click **Check again**.
 
-**Choosing an engine for Verdansk.** On macOS 27 with the full GPTK 4 import, select **CrossArch · Wine 12** to try the ARM64 engine for Verdansk 1.44.0.10435696. It uses Metal 3 by default. The compatibility fixes for this build require the matching GPTK 4.0b4 translator. Rosetta 2 with Wine 11 remains available. FEX with Mullion paused for up to 5.9 seconds during one test drop.
+**Engine and graphics for Warzone (IW8-Mod).** IW8-Mod requires **macOS 27 or later** and a full **Apple GPTK 4** import (with CrossArchitecture), running exclusively on **Wine 12 ARM64 CrossArch** with **Metal Direct scanout** enabled by default (microphone capture is suppressed by default to avoid macOS's orange mic indicator; enable **Allow microphone input** in IW8-Mod Settings if you need voice chat). Verdansk `1.44.0.10435696` and `v1.38` default to Metal 3 with GPTK 4.0b4+ Tier-B compatibility hooks, Reflex Sleep pacing, MetalFX Temporal, hardened Bink 2 cutscene decoding, fullscreen resolution and frame-buffering controls, and the built-in **IW8-Mod Graphics Config** editor (`config.cfg` with automatic backups).
 
-**Caldera.** Use GPTK 4 and Automatic (Rosetta 2) for version 1.64. The 3D scene can disappear while the HUD stays visible. Siliconium detects IW8-Mod 1.67, but Warzone gameplay on that build is unverified. MW2019 Offline 1.67 is a separate configuration.
+**Caldera.** Caldera 1.64 uses CrossArch + GPTK 4 on macOS 27+ (Metal 4 default). The 3D scene can still disappear while the HUD stays visible. Siliconium detects IW8-Mod 1.67, but Warzone gameplay on that build is unverified. MW2019 Offline 1.67 is a separate configuration.
 
 **Starting a private match in Verdansk.** Leave the title screen open until shaders finish installing. Choose **Warzone → Private Match & Practice → Warzone Private Match → Battle Royale → BR Solos → Start Match**. If the game replaces the preset, quit and reopen it once.
 
@@ -102,13 +102,13 @@ See [games and performance](../README.md#games-and-performance) for the full lib
 | Scene | Runtime | Earlier FPS | Average FPS |
 |:---|:---|---:|---:|
 | Verdansk 1.44, Karst Bridge | CrossArch | 30 | **87.6** |
-| Caldera 1.64, Industrial Docks | Rosetta 2 | - | **58.8** |
+| Caldera 1.64, Industrial Docks | Rosetta 2 *(earlier test)* | - | **58.8** |
 | MW2019, Hackney Yard with three bots | Rosetta 2 | 23.3 | **72.0** |
 | MW2019, Fog of War | Rosetta 2 | 19.4 | **68.6** |
 
 The earlier Verdansk figure is the player’s estimate. Caldera had no earlier test. The MW2019 samples before optimization lasted 8–16 seconds. Earlier and current results cover different routes and are approximate comparisons.
 
-**Verdansk 1.44 on M1 Pro.** With automatic tuning, Rosetta and CrossArch use three presentation buffers and adapt to the display refresh rate, memory and performance core count. On the 16 GB test model with eight performance cores the profile used six workers, High textures and 85% render scale at 1080p. It keeps both shadow caches enabled and respects the player's Reflex setting. Frame times still vary during drops and when entering new areas.
+**Verdansk 1.44 on M1 Pro.** With automatic tuning, CrossArch uses three presentation buffers on Macs with 16 GB or more memory (two on 8–12 GB Macs) and adapts to the display refresh rate, memory and performance core count. On the 16 GB test model with eight performance cores the profile used six workers, High textures and 85% render scale at 1080p. It keeps both shadow caches enabled and respects the player's Reflex setting. Frame times still vary during drops and when entering new areas.
 
 **Caldera 1.64.** The first two-minute ground test averaged 58.8 FPS at Industrial Docks with Normal textures and 85% render scale.
 

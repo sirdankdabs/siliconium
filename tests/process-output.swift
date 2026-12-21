@@ -43,10 +43,12 @@ struct ProcessOutputTests {
         precondition(ProcessOutput.errorLog(in: "Modern Warfare exited under Wine ARM64 (code 66). See \(session).") == session)
         let bo6Session = "logs/bo6/20261218T140000-crossarch-12345.log"
         precondition(ProcessOutput.errorLog(in: "Black Ops 6 exited under Wine ARM64 (code 66). See \(bo6Session).") == bo6Session)
+        let iw8Session = "logs/iw8-gptk4/20261221T123456-crossarch-1234.log"
+        precondition(ProcessOutput.errorLog(in: "IW8-Mod (Warzone) exited unexpectedly (code 5). See \(iw8Session).") == iw8Session)
         precondition(ProcessOutput.errorLog(in: "(see logs/wineboot.log)") == "logs/wineboot.log")
         precondition(ProcessOutput.errorLog(in: "See logs/setup-1.txt") == "logs/setup-1.txt")
         for invalid in ["logs/mw19/../private.log", "logs/../a.log", "/tmp/logs/mw19/other.log",
-                        "logs/mw19/file.log.exe", "logs/other/nested.log", "no diagnostic"] {
+                        "logs/mw19/file.log.exe", "logs/other/nested.log", "logs/iw8-linuxhost/20261221T123456-1234.log", "no diagnostic"] {
             precondition(ProcessOutput.errorLog(in: invalid) == nil)
         }
         print("PASS MW2019 session logs, top-level logs and invalid paths")

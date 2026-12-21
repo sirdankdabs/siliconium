@@ -468,6 +468,9 @@ struct OwnGameRow: View {
                 if let linked = linkedClient, state.gameFolderProblem(linked, folder) == nil {
                     Button("Use this folder in \(linked.client)") { state.useSteamFolder(linked, folder.path) }
                 }
+                if title.id == "mw19" {
+                    Button("Open MW2019 Warzone (IW8-Mod)") { state.goTo = .iw8mod }
+                }
                 Divider()
                 Button("Forget folder", role: .destructive) { state.forgetOwnFolder(for: title) }
                     .disabled(state.running != nil || state.progress != nil)
@@ -491,6 +494,14 @@ struct OwnGameRow: View {
                 .buttonStyle(.bordered)
                 .tint(.white)
                 .help("Open Horizon MW for Modern Warfare Remastered Multiplayer")
+            }
+            if title.id == "mw19" {
+                Button { state.goTo = .iw8mod } label: {
+                    Label("Warzone (IW8-Mod)", systemImage: "scope")
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+                .help("Open MW2019 Warzone (IW8-Mod) under Game Clients (macOS 27+ CrossArch)")
             }
         }
     }

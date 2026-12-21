@@ -5,13 +5,14 @@
  * ONLY inside sp26-cod.exe when MW4_RUNTIME_GUARD != 0 and MW4_DIRECT_SCANOUT != 0.
  *
  * Root cause proven by 2x2 live isolation on GPTK 4.0b4 + D3D12 (Metal 4):
- *   1. SDR 10-bit / sRGB -> 8-bit BGRA8Unorm swapchain format promotion:
+ *   1. SDR 10-bit -> 8-bit BGRA8Unorm swapchain format promotion:
  *      MW4 requests MTLPixelFormatRGB10A2Unorm (90) even in SDR (maxEDR <= 1.0,
  *      wantsExtendedDynamicRangeContent == NO). On 8-bit sRGB display modes this
- *      forces WindowServer composition. Promoting non-HDR RGB10A2Unorm (90),
- *      BGR10A2Unorm (94), or BGRA8Unorm_sRGB (81) -> BGRA8Unorm (80) lets
- *      D3DMetal's PresentMTL4 dynamically select GetBlitPipeline(BGRA8Unorm)
- *      with exact SDR gamma while enabling direct display scanout. HDR layers
+ *      forces WindowServer composition. Promoting non-HDR RGB10A2Unorm (90) or
+ *      BGR10A2Unorm (94) -> BGRA8Unorm (80) lets D3DMetal's PresentMTL4 dynamically
+ *      select GetBlitPipeline(BGRA8Unorm) with exact SDR gamma while enabling direct
+ *      display scanout. BGRA8Unorm_sRGB (81) is NEVER downgraded so Metal ROP
+ *      hardware linear->sRGB gamma encoding is preserved. HDR layers
  *      (wantsExtendedDynamicRangeContent == YES) and RGBA16Float (115) are never
  *      downgraded, and enabling HDR restores the exact requested 10-bit format.
  *   2. Borderless fullscreen backing-layer clearing:
@@ -89,8 +90,7 @@ static int env_is_truthy(const char *name)
 static BOOL is_promotable_sdr_pixel_format(MTLPixelFormat pf)
 {
     return (pf == MTLPixelFormatRGB10A2Unorm ||
-            pf == MTLPixelFormatBGR10A2Unorm ||
-            pf == MTLPixelFormatBGRA8Unorm_sRGB);
+            pf == MTLPixelFormatBGR10A2Unorm);
 }
 
 static BOOL rect_covers_screen(NSRect wf, NSScreen *scr)

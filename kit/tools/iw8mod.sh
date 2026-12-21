@@ -1,103 +1,60 @@
 # Siliconium: Call of Duty: Modern Warfare (2019) Warzone via IW8-Mod, sourced
 # by launch.sh.
 #
-# Primary lanes (when Apple GPTK 4 is imported and IW8MOD_GPTK4 != 0):
-# - Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4
-#   with Metal 3 on Verdansk 1.44 and Metal 4 on 1.64 / 1.67
-#   (experimental on macOS 27+ with CrossArchitecture.framework and
-#   IW8MOD_ENGINE=crossarch). Runs in strictly
-#   isolated prefix-iw8-crossarch + cache/iw8-crossarch-engine +
-#   cache/iw8-crossarch + logs/iw8-gptk4 (*-crossarch-*.log), with dynamic brynhildr.sys
-#   kernel hosting (winedevice-ec.exe + ntoskrnl.exe + ci.dll), MetalFX
-#   Temporal, verified LLVM/AIR shader flags, isolated Metal shader cache
-#   (DIRHELPER_USER_DIR_SUFFIX), hardware-adaptive WINE_METAL_MAX_DRAWABLES,
-#   native D3DMetal fragment-NaN flush (gotg.exe profile when FLUSH_FRAG_NAN=1),
-#   SymCrypt NIST ECC bcrypt.dll, macOS Game Mode, and M1-M6+ scaling.
-# - Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (default on macOS 15+,
-#   Metal 4 on macOS 27+) in prefix-iw8 + cache/iw8-gptk4-engine with
-#   libmw19-rosetta-nop-x86_64.dylib (HINT_NOP, Bink2, FlushFragNan, CompileHull),
-#   brynhildr.sys hosting, bcrypt.dll, LLVM/AIR flags, isolated Metal cache,
-#   and macOS Game Mode.
-#
-# Secondary lane for driverless builds like 1.44 (IW8MOD_GPTK4=0,
-# IW8MOD_ENGINE=fex, or GPTK 4 not imported):
-# - Downloads MetalSharp-Wine 14.0 (arm64, SHA-256 verified) on demand into
-#   $home/cache/iw8-fex-engine/MetalSharp-Wine.app (never bundled in Siliconium.app).
-# - Runs wine-linuxhost (voile-lkd + FEX x86-64 + Linux Wine + Mullion DX12)
-#   in its own isolated prefix ($home/prefix-iw8-fex) and cache
-#   ($home/cache/iw8-fex-engine/linuxhost), with:
-#   - LINUXHOST_FEX_SMC=mtrack
-#   - LINUXHOST_FEX_CONFIG:
-#     * With local patched fexdarwin-run (fex-iw8-perf.patch + voile-lkd-iw8-perf.patch):
-#       MULTIBLOCK=1 + persistent DISKCACHE=1/DISKCACHEANONCACHING=1 scoped to
-#       ModernWarfare (FEXDARWIN_DISKCACHE_MATCH=ModernWarfare), Arxan CodeValidation
-#       multiblock & sustained false-sharing promotion, PTRACE_DETACH SIGSTOP race fix,
-#       and low-contention TTAS+futex /dev/ntsync locking.
-#     * On stock fexdarwin-run (or IW8MOD_FEXDARWIN_PATCHED=0 rollback):
-#       MULTIBLOCK=0 VECTORTSOENABLED=0 MEMCPYSETTSOENABLED=0 X87REDUCEDPRECISION=1
-#       (avoids stock FEX CodeValidation lookup-miss livelock during Arxan unpack).
-#   - MULLION_PIPELINE_REPLAY=0 + d3d12.ignoreFailedPipelines = True +
-#     hardware-adaptive dxgi.maxDeviceMemory (caps DedicatedVideoMemory + Budget
-#     so MW19 fits in unified RAM with zero swap) + dedicated persistent
-#     MULLION_SHADER_CACHE_PATH + Metal 4 GPU fence waits, pass overlap,
-#     predicate hoisting, and root-constant pipeline specialization
-#   - kit/payload/steam/iw8-fex-dwmapi.dll (patches Neptune's broken
-#     ID3D10Blob::GetBufferPointer via GetCachedBlob -> 16-byte sentinel, strips
-#     that sentinel from Create{Graphics,Compute}PipelineState so Mullion's
-#     CheckCachedPipeline stops returning DRIVER_VERSION_MISMATCH and MW19 stops
-#     re-preloading shaders every launch, intercepts Nt{Get,Set}ContextThread
-#     CONTEXT_DEBUG_REGISTERS to avoid wineserver PTRACE_ATTACH stops, auto-dismisses
-#     startup optimal/safe prompts with No, and hides the auxiliary iw8-mod console)
-#   - Optional local patched libmullion-native.dylib (mullion-iw8-perf.patch:
-#     O(1) ICB pool, ExecuteIndirect indexed fast path, pure-C MullionPtrSet &
-#     batched Metal 4 residency updates) and wsd (voile-wsd-iw8-input.patch:
-#     direct IOHIDManager relative mouse + 250 Hz lossless coalescing + optional
-#     MetalFX Spatial upscaling)
-#
-# Fallback lane for driverless builds without GPTK 4 (IW8MOD_FEX=0
-# or IW8MOD_ENGINE=legacy):
-# - Runs in prefix-iw8 + cache/iw8-engine on Rosetta 2 + CrossOver D3DMetal
-#   with iw8-dwmapi.dll / iw8-hid.dll VEH shims (100% preserved).
+# Apple Silicon + macOS 27+ CrossArchitecture-only runtime:
+#   - Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4
+#     (Metal 3 default on Verdansk 1.44 / 1.38.3; Metal 4 on 1.64 / 1.67;
+#     overridable via IW8MOD_D3DM_MTL4=0|1).
+#   - Strictly isolated prefixes ($home/prefix-iw8-crossarch{,-144,-138}),
+#     engine ($home/cache/iw8-crossarch-engine), cache ($home/cache/iw8-crossarch),
+#     shader caches (io.siliconium.iw8mod{,.144,.138}.crossarch.*), and
+#     session logs ($home/logs/iw8-gptk4/*-crossarch-*.log).
+#   - Full DX12 parity: Direct Scanout default (libdx12-direct-scanout-arm64.dylib
+#     + IW8MOD_MIC_CAPTURE=0 default), Siliconium Metal Reflex JIT v2
+#     (libdx12-reflex-sleep-arm64.dylib), Metal Shader Cache Cap
+#     (libdx12-shader-cache-arm64.dylib), shared Metal 4 Optimizer
+#     (libdx12-metal4-opt-arm64.dylib: per-stage Compute-only bounds check
+#     sbm=0x100 + Compute-only coherent coh=0x100 on 1.44/1.38.3, MetalFX
+#     reactiveMaskMode=0, dynamic VRAM budget cap on <=20 GB Macs, and
+#     cache-isolated opt-in RGB32 / Wave A2 IR spill controls),
+#     Apple7 (M1) nan=0,0 + pi=0 with gotg.exe fragment-NaN flush on 1.44/1.38.3
+#     (M2+ keeps nan=1,1 + pi=1), Mach Tier-0 Reflex QoS boost on Low Latency, libmw19-crossarch-arm64.dylib (HINT_NOP, Bink2 sync
+#     decode, CompileHull skip, winemac.so AB-BA + ntdll.so SIGUSR1 stack guards,
+#     verified wz144 Havok & Mem_Paged guards), dynamic brynhildr.sys / Randgrid.sys
+#     kernel hosting, SymCrypt NIST ECC bcrypt.dll, SDL2 controller preservation,
+#     pre-Metal rc=134|5 startup retry, and macOS Game Mode.
 #
 # Launch arguments are read from the folder's _StartGame.bat (falling back to
 # the standard IW8-Mod Warzone token if no .bat is present). Only a stale
 # four-byte lock may be removed from the player's game folder.
+
+declare -F die >/dev/null 2>&1 || die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+declare -F log_cap >/dev/null 2>&1 || log_cap() {
+  local f=${1:-}
+  [ -n "$f" ] && [ -f "$f" ] || return 0
+  if [ "$(stat -f%z "$f" 2>/dev/null || echo 0)" -gt 2097152 ]; then
+    tail -c 1048576 "$f" > "$f.tmp" && mv -f "$f.tmp" "$f" || true
+  fi
+}
+
 . "$kit/tools/iw8-profile.sh"
 [ -f "$kit/tools/dx12-common.sh" ] && . "$kit/tools/dx12-common.sh"
 [ -f "$kit/tools/dx12-display.sh" ] && . "$kit/tools/dx12-display.sh"
 [ -f "$kit/tools/crossarch-engine.sh" ] && . "$kit/tools/crossarch-engine.sh"
 
-iw8_engine="$home/cache/iw8-engine"
 iw8_gptk4_dir="$home/cache/gptk4"
 iw8_gptk4_fw="$iw8_gptk4_dir/D3DMetal.framework"
 iw8_gptk4_ca_fw="$iw8_gptk4_dir/CrossArchitecture.framework"
-iw8_gptk4_engine="$home/cache/iw8-gptk4-engine"
-iw8_gptk4_cache="$home/cache/iw8-gptk4"
-iw8_gptk4_logs="$home/logs/iw8-gptk4"
 iw8_ca_engine="$home/cache/iw8-crossarch-engine"
 iw8_ca_cache="$home/cache/iw8-crossarch"
 iw8_ca_logs="$home/logs/iw8-gptk4"
 iw8_ca_wine_url="https://github.com/callumgare/wine-mac-builds/releases/download/wine-macfixes-11.23-build8-macos-arm64/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
 iw8_ca_wine_sha256="8c201d6b3f7967790c528579186efd4633e526f759dd956a9ab04cc3514352f9"
 iw8_ca_overlay="$kit/payload/bo7/crossarch-overlay.tar.xz"
-iw8_fex_dir="$home/cache/iw8-fex-engine"
-iw8_fex_app="$iw8_fex_dir/MetalSharp-Wine.app"
-iw8_fex_bin="$iw8_fex_app/Contents/MacOS/wine-linuxhost"
-iw8_fex_cache="$iw8_fex_dir/linuxhost"
-iw8_fex_logs="$home/logs/iw8-linuxhost"
-iw8_fex_url="https://github.com/MetalSharp/MetalSharp-Wine/releases/download/v14.0/MetalSharp-Wine-14.0-arm64.zip"
-iw8_fex_sha256="fd0cb70671c6f7897ff1861bb981712b7521b7d6b13d95900d686404d95b2da9"
-iw8_patches_ver="1.5.0"
-iw8_patches_url="https://github.com/sirdankdabs/siliconium/releases/download/v1.5.0/siliconium-iw8-fex-patches-1.5.0.tar.xz"
-iw8_patches_sha256="ebaa4b2ab4be4ccc9d0b30900c50251d3018aa075c1076e145bb369799b7418f"
-iw8_fexdarwin_sha256="54c8e16b80e9053bea24289e8f525d84203dd0583ac51cb3e56bab83063a27f5"
-iw8_mullion_sha256="11f0b395af69db6bf7561331ac3c0cc8c33bb9a4f0b3107abf8f32ff269164f2"
-iw8_wsd_sha256="b6a247b32efc31099ab826b16e61c56feea3c499d1aeb36728fe2a9b74e9cef6"
 iw8_dir=
 iw8_exe_name="ModernWarfare.exe"
 iw8_bat=
 iw8_args=()
-iw8_gptk=
 iw8_driver_path=
 iw8_error=
 iw8_build_family=unknown
@@ -107,12 +64,12 @@ iw8_build_key=
 iw8_build_config_ok=0
 iw8_discord_state=absent
 
-sil_iw8_macos_major() {
-  sil_ca_macos_major
-}
-
 sil_iw8_macos_version() {
   sil_ca_macos_version IW8MOD_MACOS_VERSION
+}
+
+sil_iw8_macos_major() {
+  sil_ca_macos_major "$(sil_iw8_macos_version)"
 }
 
 sil_iw8_macos_is_at_least_27_3() {
@@ -158,59 +115,28 @@ sil_iw8_warn_gptk4_compat() {   # <gptk4_ver> <log_file> [abi_checked] [ca_abi]
   fi
 }
 
-sil_iw8_has_gptk4_rosetta() {
-  [ -n "$(sil_iw8_gptk4_bin)" ] &&
-    [ -f "$iw8_gptk4_dir/external/libd3dshared.dylib" ] &&
-    [ -f "$iw8_gptk4_dir/wine/x86_64-windows/d3d12.dll" ] &&
-    [ -f "$kit/payload/bo7/native-wine/x86_64-unix/ntdll.so" ]
-}
-
 sil_iw8_has_gptk4_crossarch() {
-  sil_ca_has_gptk4_crossarch "$iw8_gptk4_dir" "$iw8_ca_overlay" "$(sil_iw8_macos_major).0" 0
+  sil_ca_has_gptk4_crossarch "$iw8_gptk4_dir" "$iw8_ca_overlay" "$(sil_iw8_macos_version)" 1
 }
 
-sil_iw8_has_gptk4() {
-  case "${IW8MOD_ENGINE:-auto}" in
-    crossarch|arm64) sil_iw8_has_gptk4_crossarch && return 0 ;;
-    auto)
-      if [ "${iw8_profile_version:-}" = 1.38.3 ] && sil_iw8_has_gptk4_crossarch; then
-        return 0
-      fi
-      ;;
-  esac
-  sil_iw8_has_gptk4_rosetta
-}
-
-sil_iw8_resolve_engine() {
-  local req="${IW8MOD_ENGINE:-auto}"
-  case "$req" in
-    crossarch|arm64)
-      if sil_iw8_has_gptk4_crossarch; then printf 'crossarch\n'; else printf 'rosetta\n'; fi
-      ;;
-    rosetta|native)
-      printf 'rosetta\n'
-      ;;
-    auto|*)
-      if [ "${iw8_profile_version:-}" = 1.38.3 ] && sil_iw8_has_gptk4_crossarch; then
-        printf 'crossarch\n'
-      else
-        # Keep existing 1.44 / 1.64 / 1.67 profiles on Rosetta under Automatic.
-        # The tested Verdansk ARM64EC fixes depend on one exact game build and translator revision.
-        printf 'rosetta\n'
-      fi
-      ;;
-  esac
-}
-
-sil_iw8_use_gptk4() {
-  [ "${IW8MOD_GPTK4:-1}" != 0 ] &&
-    [ "${IW8MOD_ENGINE:-auto}" != fex ] &&
-    [ "${IW8MOD_ENGINE:-auto}" != legacy ] &&
-    sil_iw8_has_gptk4
-}
-
-sil_iw8_use_fex() {
-  ! sil_iw8_use_gptk4 && [ "${IW8MOD_FEX:-1}" != 0 ] && [ "${IW8MOD_ENGINE:-fex}" != rosetta ] && [ "${IW8MOD_ENGINE:-fex}" != legacy ]
+sil_iw8_check_platform() {
+  local arch="${IW8MOD_ARCH:-$(uname -m)}"
+  local ver maj
+  if [ "$arch" != "arm64" ]; then
+    iw8_error="MW2019 Warzone (IW8-Mod) requires Apple Silicon (ARM64) and macOS 27+ with Apple GPTK 4 CrossArchitecture."
+    return 1
+  fi
+  ver=$(sil_iw8_macos_version)
+  maj=$(sil_ca_macos_major "$ver")
+  if [ "$maj" -lt 27 ]; then
+    iw8_error="MW2019 Warzone (IW8-Mod) requires macOS 27 or later with Apple GPTK 4 CrossArchitecture (detected macOS ${ver})."
+    return 1
+  fi
+  if ! sil_iw8_has_gptk4_crossarch; then
+    iw8_error="MW2019 Warzone (IW8-Mod) requires Apple Game Porting Toolkit 4 with CrossArchitecture.framework and ARM64 DX12 modules. Import your Apple Developer GPTK 4 .dmg in Settings."
+    return 1
+  fi
+  return 0
 }
 
 sil_iw8_find_file_ci() {   # <dir> <filename> -> prints matching path (fast even with 50k+ .ff files)
@@ -229,24 +155,6 @@ sil_iw8_find_file_ci() {   # <dir> <filename> -> prints matching path (fast even
     printf '%s\n' "$found"
     return 0
   fi
-  return 1
-}
-
-sil_iw8_find_gptk() {
-  local cand
-  for cand in \
-    "${IW8MOD_GPTK_DIR:-}" \
-    "$iw8_gptk4_dir" \
-    "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk" \
-    "$HOME/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk"
-  do
-    [ -n "$cand" ] || continue
-    if [ -f "$cand/external/libd3dshared.dylib" ] && [ -f "$cand/wine/x86_64-windows/d3d12.dll" ]; then
-      iw8_gptk=$cand
-      return 0
-    fi
-  done
-  iw8_gptk=
   return 1
 }
 
@@ -281,7 +189,7 @@ sil_iw8_detect_driver_name() {   # <dir> [driver_filename]
   fi
   if [ -z "$name" ]; then
     case "$drv_file" in
-      [Rr]andgrid.sys) name="atvi-randgrid_sr" ;;
+      [Rr]andgrid.[Ss][Yy][Ss]) name="atvi-randgrid_sr" ;;
       *)
         if sil_iw8_find_file_ci "$d" "steam_api64.dll" >/dev/null 2>&1; then
           name="atvi-brynhildr_steam_iw8"
@@ -712,80 +620,27 @@ PY
   iw8_discord_state="${out:-unknown}"
 }
 
-# Share the engine and tuning policy with Caldera. Keep all player data
-# and Metal caches private to the selected build across repeated selections.
+# Share the CrossArchitecture engine with Caldera while keeping player profiles,
+# prefixes, and Metal shader caches private to each build family.
 sil_iw8_paths() {
   local suffix=""
   iw8_cache_id=io.siliconium.iw8mod
   iw8_profile_version=1.64.5
-  iw8_fex_data="$iw8_fex_dir"
   case "${1:-}" in
     144)
       suffix=-144
       iw8_cache_id+=.144
       iw8_profile_version=1.44.0
-      iw8_fex_data="$iw8_fex_dir/verdansk"
       ;;
     138)
       suffix=-138
       iw8_cache_id+=.138
       iw8_profile_version=1.38.3
-      iw8_fex_data="$iw8_fex_dir/138"
       ;;
   esac
-  iw8_gptk4_prefix="$home/prefix-iw8$suffix"
   iw8_ca_prefix="$home/prefix-iw8-crossarch$suffix"
-  iw8_fex_prefix="$home/prefix-iw8-fex$suffix"
 }
 sil_iw8_paths
-
-# Refresh only this engine's cache. If Metal has not created the Verdansk
-# cache yet, return its ID so cleanup can mark it without deleting new data.
-sil_iw8_refresh_cache() {
-  local path=$1 mode=${3:-on} part entry marker tail suffix_re
-  case "$path" in /*) ;; *) return 0 ;; esac
-  while [[ "$path" == */ ]]; do path=${path%/}; done
-  [ ! -L "$path" ] && [ -d "$path" ] || return 0
-  case "$2" in
-    *$'\n'*) return 0 ;;
-    "$iw8_cache_id".rosetta.*) tail=${2#"$iw8_cache_id".rosetta.} ;;
-    *) return 0 ;;
-  esac
-  suffix_re='^mtl[0134](\.bc[01]\.nan[01][01])?(\.pi[01])?(\.fnf[01]|\.ov[A-Za-z0-9]+_[0-9a-f]{6})?(\.opt1|(\.air1)?(\.reassoc1)?(\.hoist1)?)?(\.mlc[01])?(\.ldb[01])?(\.os[A-Za-z0-9]+)?$'
-  [[ "$tail" =~ $suffix_re ]] || return 0
-  case "$mode" in
-    on) ;;
-    off|mark) [ "$iw8_profile_version" = 1.44.0 ] || return 0 ;;
-    *) return 0 ;;
-  esac
-  for part in "$2" d3dm ModernWarfare.exe shaders.cache; do
-    path="$path/$part"
-    [ ! -L "$path" ] || return 0
-    if [ ! -e "$path" ]; then
-      if [ "$mode" = on ] && [ "$iw8_profile_version" = 1.44.0 ]; then
-        printf '%s\n' "$2"
-      fi
-      return 0
-    fi
-    [ -d "$path" ] || return 0
-  done
-  marker="$path/.sil-skip-tess-v1"
-  [ ! -L "$marker" ] || return 0
-  if [ "$mode" = off ]; then
-    # Keep the pipelines until tessellation skipping is re-enabled.
-    [ -f "$marker" ] && [ ! -s "$marker" ] && rm -f "$marker" 2>/dev/null || true
-    return 0
-  fi
-  [ ! -e "$marker" ] || return 0
-  if [ "$mode" = on ]; then
-    for entry in "$path"/*; do
-      [ ! -L "$entry" ] && [ -d "$entry" ] || continue
-      [ ! -L "$entry/pipeline_cache.bin" ] && [ -f "$entry/pipeline_cache.bin" ] || continue
-      rm -f "$entry/pipeline_cache.bin" 2>/dev/null || return 0
-    done
-  fi
-  (set -C; : > "$marker") 2>/dev/null || true
-}
 
 sil_iw8_link_game() {
   local dest="$1/drive_c/iw8mod"
@@ -795,9 +650,11 @@ sil_iw8_link_game() {
 }
 
 # All IW8-Mod launch paths share this step, including shortcuts. Validate
-# the folder, manifest, prefix and engine before adding anything to the game folder.
+# the folder, manifest, prefix, and platform/CrossArch GPTK 4 before adding
+# anything to the game folder.
 sil_iw8_use() {   # <game folder>
   sil_iw8_select "$1" || return 1
+  sil_iw8_check_platform || return 1
   if [ "$iw8_manifest_state" = undotted ]; then
     if [ "${IW8MOD_REPAIR_BUILD_INFO:-0}" = 1 ]; then
       if ! iw8_error=$(sil_iw8_repair_build_info "$iw8_dir" 2>&1); then
@@ -842,886 +699,65 @@ sil_iw8_select() {
     144) sil_iw8_paths 144 ;;
     138) sil_iw8_paths 138 ;;
   esac
-  local pfx
-  local prefixes=("$iw8_gptk4_prefix")
-  if sil_iw8_use_fex; then
-    prefixes=("$iw8_fex_prefix" "$iw8_fex_prefix.linuxhost-home")
-  elif sil_iw8_use_gptk4 && [ "$(sil_iw8_resolve_engine)" = crossarch ]; then
-    prefixes=("$iw8_ca_prefix")
+  if [ -L "$iw8_ca_prefix" ] || [ -L "$iw8_ca_prefix/drive_c" ]; then
+    iw8_error="Cannot use IW8-Mod through a linked Wine prefix. Check ${iw8_ca_prefix##*/}."
+    return 1
   fi
-  for pfx in "${prefixes[@]}"; do
-    if [ -L "$pfx" ] || [ -L "$pfx/drive_c" ]; then
-      iw8_error="Cannot use IW8-Mod through a linked Wine prefix. Check ${pfx##*/}."
-      return 1
-    fi
-  done
   iw8_dir=$src
   iw8_exe_name=${exe_path##*/}
   sil_iw8_parse_bat "$iw8_dir"
   sil_iw8_inspect_discord_dll "$iw8_dir"
-
-  # Both 1.64 WZ and 1.67 Steam can report FileVersion 1.0. Select the
-  # runtime by actual driver files, not folder names or bootstrap.data.bin
-  # alone. Leave the FEX and legacy paths available for driverless builds (1.38 / 1.44).
   iw8_driver_path=$(sil_iw8_find_file_ci "$iw8_dir" "brynhildr.sys" ||
                     sil_iw8_find_file_ci "$iw8_dir" "Randgrid.sys" || true)
-  if sil_iw8_use_gptk4; then
-    return 0
-  fi
-  if [ -n "$iw8_driver_path" ]; then
-    iw8_error="IW8-Mod 1.64/1.67 with ${iw8_driver_path##*/} requires Apple GPTK 4. Import GPTK 4 and choose the default engine. FEX and legacy D3DMetal only support driverless builds such as 1.38 or 1.44."
-    return 1
-  fi
-  if sil_iw8_use_fex; then
-    return 0
-  fi
-  DISPLAY_MODE=${IW8MOD_DISPLAY_MODE:-1}
-  if [ "${IW8MOD_D3DMETAL:-1}" != 0 ]; then
-    if ! sil_iw8_find_gptk; then
-      iw8_error="Modern Warfare (2019) requires DirectX 12 via Apple D3DMetal when FEX mode is turned off. Import Apple GPTK 4, install CrossOver in /Applications/CrossOver.app, or re-enable Fast startup via FEX + Mullion."
-      return 1
-    fi
-  fi
   return 0
 }
 
-# On-demand download and SHA-256 verification of MetalSharp-Wine 14.0 (arm64)
-# into $home/cache/iw8-fex-engine, strictly isolated to IW8-Mod.
-sil_iw8_fex_ensure_engine() {
-  local tmpzip stage got_sha
-  if [ -x "$iw8_fex_bin" ]; then
-    if xattr -p com.apple.quarantine "$iw8_fex_bin" >/dev/null 2>&1; then
-      xattr -dr com.apple.quarantine "$iw8_fex_app" 2>/dev/null || true
-    fi
-    return 0
-  fi
-  mkdir -p "$iw8_fex_dir" || return 1
-  tmpzip="$iw8_fex_dir/MetalSharp-Wine-14.0-arm64.zip.part"
-  stage="$iw8_fex_dir/.stage"
-  rm -rf "$tmpzip" "$stage"
-  printf '==> %s\n' "Downloading FEX runtime for IW8-Mod (MetalSharp-Wine 14.0)"
-  if declare -F sil_curl_progress >/dev/null 2>&1; then
-    sil_curl_progress "Downloading FEX runtime for IW8-Mod" 460 "$tmpzip" -fSL --retry 3 "$iw8_fex_url" || {
-      rm -f "$tmpzip"
-      return 1
-    }
-  else
-    curl -fSL --retry 3 -o "$tmpzip" "$iw8_fex_url" || {
-      rm -f "$tmpzip"
-      return 1
-    }
-  fi
-  printf '==> %s\n' "Verifying FEX runtime download (SHA-256)"
-  got_sha=$(/usr/bin/shasum -a 256 "$tmpzip" 2>/dev/null | awk '{print $1}')
-  if [ "$got_sha" != "$iw8_fex_sha256" ]; then
-    rm -f "$tmpzip"
-    die "MetalSharp-Wine 14.0 download failed SHA-256 verification (got ${got_sha:-none})."
-  fi
-  printf '==> %s\n' "Extracting FEX runtime for IW8-Mod"
-  mkdir -p "$stage" || { rm -f "$tmpzip"; return 1; }
-  if ! /usr/bin/ditto -x -k "$tmpzip" "$stage"; then
-    rm -rf "$tmpzip" "$stage"
-    return 1
-  fi
-  rm -f "$tmpzip"
-  if [ ! -x "$stage/MetalSharp-Wine.app/Contents/MacOS/wine-linuxhost" ]; then
-    rm -rf "$stage"
-    die "Downloaded MetalSharp-Wine archive did not contain wine-linuxhost."
-  fi
-  xattr -dr com.apple.quarantine "$stage/MetalSharp-Wine.app" 2>/dev/null || true
-  rm -rf "$iw8_fex_app"
-  mv "$stage/MetalSharp-Wine.app" "$iw8_fex_app" || { rm -rf "$stage"; return 1; }
-  rm -rf "$stage"
-  printf '14.0\n' > "$iw8_fex_dir/.sil-version"
-  return 0
-}
-
-# On-demand download and SHA-256 verification of Siliconium's IW8-Mod runtime
-# patches (fexdarwin-run-patched, libmullion-native-patched.dylib, wsd-patched;
-# built from kit/patches/{fex,voile-lkd,mullion,voile-wsd}-iw8-*.patch).
-# Falls back cleanly to stock MetalSharp-Wine 14.0 if offline or disabled.
-sil_iw8_fex_ensure_patches() {
-  local stamp="$iw8_fex_dir/.sil-patches-version"
-  local f1="$iw8_fex_dir/fexdarwin-run-patched"
-  local f2="$iw8_fex_dir/libmullion-native-patched.dylib"
-  local f3="$iw8_fex_dir/wsd-patched"
-  local cur_ver tmptar stage got_sha s1 s2 s3 f
-  [ "${IW8MOD_FEX_PATCHES:-1}" != 0 ] || return 0
-  if [ "${IW8MOD_MULLION_PATCHED:-1}" = 0 ] &&
-     [ "${IW8MOD_WSD_PATCHED:-1}" = 0 ] &&
-     [ "${IW8MOD_FEXDARWIN_PATCHED:-1}" = 0 ]; then
-    return 0
-  fi
-  cur_ver=""
-  if [ -f "$stamp" ]; then cur_ver=$(tr -d '\r\n' < "$stamp" 2>/dev/null || true); fi
-  if [ -s "$f1" ] && [ -s "$f2" ] && [ -s "$f3" ]; then
-    if [ "$cur_ver" = "$iw8_patches_ver" ] || [ "$cur_ver" = "local" ]; then
-      for f in "$f1" "$f2" "$f3"; do
-        xattr -p com.apple.quarantine "$f" >/dev/null 2>&1 && xattr -d com.apple.quarantine "$f" 2>/dev/null || true
-      done
-      return 0
-    fi
-    s1=$(/usr/bin/shasum -a 256 "$f1" 2>/dev/null | awk '{print $1}')
-    s2=$(/usr/bin/shasum -a 256 "$f2" 2>/dev/null | awk '{print $1}')
-    s3=$(/usr/bin/shasum -a 256 "$f3" 2>/dev/null | awk '{print $1}')
-    if [ "$s1" = "$iw8_fexdarwin_sha256" ] && [ "$s2" = "$iw8_mullion_sha256" ] && [ "$s3" = "$iw8_wsd_sha256" ]; then
-      printf '%s\n' "$iw8_patches_ver" > "$stamp"
-      return 0
-    fi
-  fi
-  mkdir -p "$iw8_fex_dir" || return 0
-  tmptar="$iw8_fex_dir/siliconium-iw8-fex-patches-${iw8_patches_ver}.tar.xz.part"
-  stage="$iw8_fex_dir/.patches-stage"
-  rm -rf "$tmptar" "$stage"
-  printf '==> %s\n' "Downloading MW (2019) performance patches (14 MB)"
-  if declare -F sil_curl_progress >/dev/null 2>&1; then
-    sil_curl_progress "Downloading MW (2019) performance patches" 14 "$tmptar" -fSL --connect-timeout 15 --retry 3 "$iw8_patches_url" || {
-      rm -f "$tmptar"
-      return 0
-    }
-  else
-    curl -fSL --connect-timeout 15 --retry 3 -o "$tmptar" "$iw8_patches_url" || {
-      rm -f "$tmptar"
-      return 0
-    }
-  fi
-  got_sha=$(/usr/bin/shasum -a 256 "$tmptar" 2>/dev/null | awk '{print $1}')
-  if [ "$got_sha" != "$iw8_patches_sha256" ]; then
-    rm -f "$tmptar"
-    return 0
-  fi
-  mkdir -p "$stage" || { rm -f "$tmptar"; return 0; }
-  if ! /usr/bin/tar -xJf "$tmptar" -C "$stage"; then
-    rm -rf "$tmptar" "$stage"
-    return 0
-  fi
-  rm -f "$tmptar"
-  if [ ! -s "$stage/fexdarwin-run-patched" ] ||
-     [ ! -s "$stage/libmullion-native-patched.dylib" ] ||
-     [ ! -s "$stage/wsd-patched" ]; then
-    rm -rf "$stage"
-    return 0
-  fi
-  for f in fexdarwin-run-patched libmullion-native-patched.dylib wsd-patched; do
-    xattr -d com.apple.quarantine "$stage/$f" 2>/dev/null || true
-    chmod 755 "$stage/$f"
-    mv -f "$stage/$f" "$iw8_fex_dir/$f"
-  done
-  rm -rf "$stage"
-  printf '%s\n' "$iw8_patches_ver" > "$stamp"
-  return 0
-}
-
-sil_iw8_fex_stop() {
-  pkill -TERM -f 'metalsharp-apps/IW8-Mod' 2>/dev/null || true
-  pkill -TERM -f "$iw8_fex_dir/MetalSharp-Wine\\.app" 2>/dev/null || true
-}
-
-# Apply the FEX preset to an existing config. The launcher also supplies
-# the hardware signature, memory scale, worker count and independent toggles.
-sil_iw8_fex_tune_config() {
-  /usr/bin/python3 -I - "$@" <<'PY'
-import hashlib
-import os
-from pathlib import Path
-import stat
-import sys
-
-path, render_res, tex_res, shadow_res, version, *profile = sys.argv[1:]
-signature, scale, workers, tune, borderless = profile or ("", "", "", "1", "0")
-stamp, ini = ".sil-iw8-perf-v3", "adv_options.ini"
-
-# Keep the directory descriptor for all reads and atomic replacements.
-# macOS exposes its scratch directories through /var and /tmp aliases.
-if sys.platform == "darwin" and path.startswith(("/var/", "/tmp/")):
-    path = "/private" + path
-cfg = Path(path)
-flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-if not cfg.is_absolute() or ".." in cfg.parts or (profile and cfg.name != "config.cfg"):
-    sys.exit(1)
-
-def read(name, optional=False):
-    try:
-        info = os.stat(name, dir_fd=folder, follow_symlinks=False)
-    except FileNotFoundError:
-        if optional:
-            return ""
-        raise
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        sys.exit(1)
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
-    with os.fdopen(fd, encoding="utf-8", errors="surrogateescape", newline="") as f:
-        return f.read()
-
-def save(name, old, new):
-    if new == old:
-        return
-    tmp = f".sil-iw8-fex-{os.getpid()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                 0o600, dir_fd=folder)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(new.encode("utf-8", "surrogateescape"))
-        os.replace(tmp, name, src_dir_fd=folder, dst_dir_fd=folder)
-    except Exception:
-        os.unlink(tmp, dir_fd=folder)
-        raise
-
-try:
-    folder = os.open(cfg.anchor, flags)
-    for component in cfg.parts[1:-1]:
-        child = os.open(component, flags, dir_fd=folder)
-        os.close(folder)
-        folder = child
-    old = read(cfg.name)
-    user_graphics = set(read(".sil-iw8-user-graphics", optional=True).splitlines())
-    if profile and tune != "0":
-        previous = read(stamp, optional=True)
-        options = read(ini, optional=True)
-except OSError:
-    sys.exit(1)
-
-old_digest = hashlib.sha256(old.encode("utf-8", "surrogateescape")).hexdigest() if old else ""
-user_edited = bool(old_digest) and f"{old_digest} {cfg.name}" in user_graphics
-fresh = tune != "0" and not user_edited and (not profile or previous.rstrip("\r\n") != signature)
-updates = {
-    "-1202901244": render_res,
-    "1950622058": render_res,
-    "-2010075995": "TEXTURE_FILTER_ANISO16X",
-    "-1457215672": shadow_res,
-    "927356470": "Enabled",
-    "-653426476": "0_Off",
-    "834974127": "SMAA 1x",
-    "-2074405569": "SMAA 1x",
-    "1659218611": tex_res,
-    "-242905693": "1",
-    "-103947330": "1",
-    "1389640589": "Off",
-    "1607162157": "Off",
-    "-1534246785": "Off",
-}
-if version == "1.44.0":
-    updates["-1956509584"] = "1"
-elif version != "1.38.3":
-    updates["1847523626"] = "Enabled"
-if not fresh:
-    # A v3 Verdansk preset may predate the sun shadow fix. Only fill in
-    # the missing key. A player who set it to zero should keep that choice.
-    updates = {"-1956509584": "1"} if tune != "0" and version == "1.44.0" else {}
-
-newline = "\r\n" if "\r\n" in old else "\n"
-lines, seen = old.splitlines(keepends=True), set()
-for i, line in enumerate(lines):
-    parts = line.rstrip("\r\n").split(None, 2)
-    if len(parts) != 3 or parts[0] != "setcl":
-        continue
-    key, value = parts[1:]
-    seen.add(key)
-    if borderless != "0" and key == "-1492172900" and value in ('"Fullscreen"', '"Fullscreen Borderless"'):
-        lines[i] = line.replace(value, '"Fullscreen borderless window"')
-    elif fresh and key in updates:
-        lines[i] = f'setcl {key} "{updates[key]}"{newline}'
-new = "".join(lines)
-missing = [f'setcl {k} "{v}"{newline}' for k, v in updates.items() if k not in seen]
-if missing and new and not new.endswith(("\r", "\n")):
-    new += newline
-save(cfg.name, old, new + "".join(missing))
-
-if (fresh or (user_edited and not previous.strip())) and profile:
-    lines = options.splitlines() or ["// generated by Infinity Ward"]
-    values = {"version": "1", "VideoMemoryScale": scale, "RendererWorkerCount": workers,
-              "ConfigCloudStorageEnabled": "0"}
-    for i, line in enumerate(lines):
-        key = line.partition("=")[0].strip()
-        if key in values:
-            lines[i] = f"{key} = {values.pop(key)}"
-    lines.extend(f"{k} = {v}" for k, v in values.items())
-    newline = "\r\n" if "\r\n" in options else "\n"
-    save(ini, options, newline.join(lines) + newline)
-    save(stamp, previous, signature + "\n")
-PY
-}
-
-sil_iw8_fex_play() {
-  local sys32 stock_dwmapi udir docs_dir pdir cfg iw8_log session_log fex_pid rc
-  local lh_engine lh_launch lh_home fex_root cand moltenvk shared
-  local disp_info disp_w disp_h scale phys_w render_pct mem_gb gpu_cores pcores workers encode_threads
-  local mullion_budget max_vram_mb vram_scale tex_res shadow_res render_res hw_sig
-  local active_mullion patched_mullion mullion_patched_active active_wsd patched_wsd iw8_shader_cache darwin_mullion_cache wsd_metalfx
-  local active_fexdarwin patched_fexdarwin fexdarwin_patched_active iw8_fex_diskcache fex_cfg
-  local mac_locale guest_locale lh_binds lh_mullion_cfg fex_env
-  sil_iw8_fex_ensure_engine || die "Could not prepare IW8-Mod's FEX runtime (MetalSharp-Wine 14.0)."
-  sil_iw8_fex_ensure_patches
-
-  mkdir -p "$iw8_fex_cache" "$iw8_fex_logs" "$home/logs"
-  lh_engine="$iw8_fex_app/Contents/lib/linuxhost"
-  lh_launch="$lh_engine/bin/launch.sh"
-  lh_home="$iw8_fex_prefix.linuxhost-home"
-
-  # Optional local patched libmullion-native.dylib (built from kit/patches/mullion-iw8-perf.patch):
-  # preserves O(1) ICB pools, ExecuteIndirect null-PSO guard, native DrawIndexedIndirect, and
-  # pure-C residency tracking across MetalSharp-Wine re-extractions while keeping .stock for
-  # instant IW8MOD_MULLION_PATCHED=0 rollback (or clean restore if the local patched file is removed).
-  active_mullion="$lh_engine/graphics/lib/libmullion-native.dylib"
-  patched_mullion="$iw8_fex_dir/libmullion-native-patched.dylib"
-  mullion_patched_active=0
-  if [ -f "$active_mullion" ]; then
-    if [ "${IW8MOD_MULLION_PATCHED:-1}" != 0 ] && [ -f "$patched_mullion" ]; then
-      [ -f "${active_mullion}.stock" ] || cp -f "$active_mullion" "${active_mullion}.stock"
-      if ! cmp -s "$patched_mullion" "$active_mullion" 2>/dev/null; then
-        cp -f "$patched_mullion" "${active_mullion}.tmp" &&
-          chmod 755 "${active_mullion}.tmp" &&
-          mv -f "${active_mullion}.tmp" "$active_mullion"
-      fi
-      if cmp -s "$patched_mullion" "$active_mullion" 2>/dev/null; then
-        mullion_patched_active=1
-      fi
-    elif [ -f "${active_mullion}.stock" ]; then
-      if ! cmp -s "${active_mullion}.stock" "$active_mullion" 2>/dev/null; then
-        cp -f "${active_mullion}.stock" "${active_mullion}.tmp" &&
-          chmod 755 "${active_mullion}.tmp" &&
-          mv -f "${active_mullion}.tmp" "$active_mullion"
-      fi
-    fi
-  fi
-
-  # Optional local patched wsd (built from kit/patches/voile-wsd-iw8-input.patch):
-  # adds direct IOHIDManager relative mouse (bypasses LinearMouse/event-tap stalls),
-  # lossless 250 Hz relative coalescing (stops 1000 Hz IPC floods from starving WASD),
-  # and optional MetalFX Spatial upscaling, keeping .stock for IW8MOD_WSD_PATCHED=0 rollback.
-  active_wsd="$lh_engine/engine/wsd"
-  patched_wsd="$iw8_fex_dir/wsd-patched"
-  if [ -f "$active_wsd" ]; then
-    if [ "${IW8MOD_WSD_PATCHED:-1}" != 0 ] && [ -f "$patched_wsd" ]; then
-      [ -f "${active_wsd}.stock" ] || cp -f "$active_wsd" "${active_wsd}.stock"
-      if ! cmp -s "$patched_wsd" "$active_wsd" 2>/dev/null; then
-        cp -f "$patched_wsd" "${active_wsd}.tmp" &&
-          chmod 755 "${active_wsd}.tmp" &&
-          mv -f "${active_wsd}.tmp" "$active_wsd"
-      fi
-    elif [ -f "${active_wsd}.stock" ]; then
-      if ! cmp -s "${active_wsd}.stock" "$active_wsd" 2>/dev/null; then
-        cp -f "${active_wsd}.stock" "${active_wsd}.tmp" &&
-          chmod 755 "${active_wsd}.tmp" &&
-          mv -f "${active_wsd}.tmp" "$active_wsd"
-      fi
-    fi
-  fi
-
-  # Optional local patched fexdarwin-run (built from kit/patches/fex-iw8-perf.patch
-  # + kit/patches/voile-lkd-iw8-perf.patch): unlocks MULTIBLOCK=1 and persistent
-  # FEX DiskCache safely for Arxan, promotes sustained SMC false-sharing pages,
-  # fixes the PTRACE_DETACH SIGSTOP freeze, and eliminates /dev/ntsync spinlock
-  # contention while preserving .stock for instant IW8MOD_FEXDARWIN_PATCHED=0 rollback.
-  active_fexdarwin="$lh_engine/engine/fexdarwin-run"
-  patched_fexdarwin="$iw8_fex_dir/fexdarwin-run-patched"
-  fexdarwin_patched_active=0
-  if [ -f "$active_fexdarwin" ]; then
-    if [ "${IW8MOD_FEXDARWIN_PATCHED:-1}" != 0 ] && [ -f "$patched_fexdarwin" ]; then
-      [ -f "${active_fexdarwin}.stock" ] || cp -f "$active_fexdarwin" "${active_fexdarwin}.stock"
-      if ! cmp -s "$patched_fexdarwin" "$active_fexdarwin" 2>/dev/null; then
-        cp -f "$patched_fexdarwin" "${active_fexdarwin}.tmp" &&
-          chmod 755 "${active_fexdarwin}.tmp" &&
-          mv -f "${active_fexdarwin}.tmp" "$active_fexdarwin"
-      fi
-      if cmp -s "$patched_fexdarwin" "$active_fexdarwin" 2>/dev/null; then
-        fexdarwin_patched_active=1
-      fi
-    elif [ -f "${active_fexdarwin}.stock" ]; then
-      if ! cmp -s "${active_fexdarwin}.stock" "$active_fexdarwin" 2>/dev/null; then
-        cp -f "${active_fexdarwin}.stock" "${active_fexdarwin}.tmp" &&
-          chmod 755 "${active_fexdarwin}.tmp" &&
-          mv -f "${active_fexdarwin}.tmp" "$active_fexdarwin"
-      fi
-    fi
-  fi
-
-  # Locate already-unpacked Debian rootfs (created by wine-linuxhost on first run)
-  fex_root=
-  for cand in "$iw8_fex_cache"/root-*; do
-    [ -f "$cand/.complete" ] && { fex_root=$cand; break; }
-  done
-
-  # Initialize isolated prefix-iw8-fex (and unpack linuxhost rootfs + Neptune DLLs on first run)
-  if [ ! -f "$iw8_fex_prefix/system.reg" ] ||
-     [ ! -d "$iw8_fex_prefix/drive_c/windows/system32" ] ||
-     [ ! -f "$iw8_fex_prefix/drive_c/windows/system32/nptunix.dll" ] ||
-     [ -z "$fex_root" ]; then
-    printf '==> %s\n' "Preparing isolated FEX prefix for Modern Warfare (2019)"
-    env -u CX_ROOT -u WINESERVER -u WINEDLLPATH -u WINELOADER -u WINEMSYNC -u WINEESYNC \
-      WINEPREFIX="$iw8_fex_prefix" \
-      LINUXHOST_CACHE="$iw8_fex_cache" \
-      LINUXHOST_LOG="$iw8_fex_logs" \
-      LINUXHOST_GRAPHICS_BACKEND=neptune \
-      LINUXHOST_FEX_SMC=mtrack \
-      LINUXHOST_FEX_CONFIG="MULTIBLOCK=0 VECTORTSOENABLED=0 MEMCPYSETTSOENABLED=0" \
-      METALSHARP_APP_NAME="IW8-Mod" \
-      WINEDEBUG="-all" \
-      "$iw8_fex_bin" wineboot --init < /dev/null >> "$home/logs/iw8mod-fex-wineboot.log" 2>&1 || true
-    for cand in "$iw8_fex_cache"/root-*; do
-      [ -f "$cand/.complete" ] && { fex_root=$cand; break; }
-    done
-  fi
-
-  # Replace Wine's Documents symlink with a prefix-local directory so macOS TCC
-  # never blocks MW (2019) configs or IW8-Mod's storage.ini.
-  for udir in "$iw8_fex_prefix/drive_c/users"/*; do
-    [ -d "$udir" ] || continue
-    case "${udir##*/}" in Public) continue ;; esac
-    docs_dir="$udir/Documents"
-    if [ -L "$docs_dir" ]; then
-      rm -f "$docs_dir" && mkdir -p "$docs_dir/iw8-mod" \
-        "$docs_dir/Call of Duty Modern Warfare/players" \
-        "$docs_dir/Call of Duty Modern Warfare ($iw8_profile_version)/players"
-      if [ "$iw8_profile_version" != 1.44.0 ] && [ "$iw8_profile_version" != 1.38.3 ] && [ -f "$HOME/Documents/iw8-mod/storage.ini" ] && [ ! -f "$docs_dir/iw8-mod/storage.ini" ]; then
-        cp "$HOME/Documents/iw8-mod/storage.ini" "$docs_dir/iw8-mod/storage.ini" 2>/dev/null || true
-      fi
-    else
-      mkdir -p "$docs_dir/iw8-mod" \
-        "$docs_dir/Call of Duty Modern Warfare/players" \
-        "$docs_dir/Call of Duty Modern Warfare ($iw8_profile_version)/players"
-    fi
-  done
-
-  # Ensure Neptune DirectX 11/12 + WineMetalGL DLLs are active in system32
-  # (mirrors MetalSharp's bin/linuxhost neptune lane when calling bin/launch.sh directly).
-  sys32="$iw8_fex_prefix/drive_c/windows/system32"
-  mkdir -p "$sys32"
-  for cand in d3d11.dll d3d12.dll dxgi.dll; do
-    if [ -f "$lh_engine/windows/$cand" ]; then
-      cmp -s "$lh_engine/windows/$cand" "$sys32/$cand" 2>/dev/null ||
-        cp -f "$lh_engine/windows/$cand" "$sys32/$cand"
-    fi
-  done
-  if [ -f "$lh_engine/wine/lib/wine/x86_64-windows/nptunix.dll" ]; then
-    cmp -s "$lh_engine/wine/lib/wine/x86_64-windows/nptunix.dll" "$sys32/nptunix.dll" 2>/dev/null ||
-      cp -f "$lh_engine/wine/lib/wine/x86_64-windows/nptunix.dll" "$sys32/nptunix.dll"
-  fi
-  if [ -f "$lh_engine/windows/opengl/opengl32.dll" ]; then
-    cmp -s "$lh_engine/windows/opengl/opengl32.dll" "$sys32/opengl32.dll" 2>/dev/null ||
-      cp -f "$lh_engine/windows/opengl/opengl32.dll" "$sys32/opengl32.dll"
-  fi
-  if [ -f "$lh_engine/wine/lib/wine/x86_64-windows/winemetalgl.dll" ]; then
-    cmp -s "$lh_engine/wine/lib/wine/x86_64-windows/winemetalgl.dll" "$sys32/winemetalgl.dll" 2>/dev/null ||
-      cp -f "$lh_engine/wine/lib/wine/x86_64-windows/winemetalgl.dll" "$sys32/winemetalgl.dll"
-  fi
-
-  # Install iw8-fex-dwmapi.dll (Neptune GetCachedBlob -> valid 16-byte COM blob,
-  # plus automatic hiding of the auxiliary iw8-mod console window once the main
-  # 3D renderer opens so Dock-click restore and Direct scanout work cleanly)
-  # beside stock linuxhost dwmapi_wine.dll.
-  stock_dwmapi="$lh_engine/wine/lib/wine/x86_64-windows/dwmapi.dll"
-  if [ -f "$kit/payload/steam/iw8-fex-dwmapi.dll" ]; then
-    if [ -f "$stock_dwmapi" ]; then
-      cmp -s "$stock_dwmapi" "$sys32/dwmapi_wine.dll" 2>/dev/null ||
-        cp "$stock_dwmapi" "$sys32/dwmapi_wine.dll"
-    elif [ ! -f "$sys32/dwmapi_wine.dll" ] && [ -f "$sys32/dwmapi.dll" ] &&
-         ! cmp -s "$kit/payload/steam/iw8-fex-dwmapi.dll" "$sys32/dwmapi.dll" 2>/dev/null; then
-      cp "$sys32/dwmapi.dll" "$sys32/dwmapi_wine.dll"
-    fi
-    cmp -s "$kit/payload/steam/iw8-fex-dwmapi.dll" "$sys32/dwmapi.dll" 2>/dev/null ||
-      cp "$kit/payload/steam/iw8-fex-dwmapi.dll" "$sys32/dwmapi.dll"
-  fi
-
-  iw8_fex_diskcache="$iw8_fex_data/fex-disk-cache"
-  if [ "$fexdarwin_patched_active" = 1 ]; then
-    fex_cfg="MULTIBLOCK=${IW8MOD_FEX_MULTIBLOCK:-1} VECTORTSOENABLED=${IW8MOD_FEX_VECTOR_TSO:-0} MEMCPYSETTSOENABLED=${IW8MOD_FEX_MEMCPY_TSO:-0} X87REDUCEDPRECISION=1"
-    if [ "${IW8MOD_FEX_DISKCACHE:-1}" != 0 ]; then
-      mkdir -p "$iw8_fex_diskcache"
-      fex_cfg="$fex_cfg DISKCACHE=1 DISKCACHEANONCACHING=1"
-    fi
-  else
-    fex_cfg="MULTIBLOCK=0 VECTORTSOENABLED=0 MEMCPYSETTSOENABLED=0 X87REDUCEDPRECISION=1"
-  fi
-
-  # Dedicated persistent Mullion shader cache scoped to the active shader-flag
-  # signature so config updates or A/B flag changes never accumulate duplicate
-  # .metallib shards in the same directory (Mullion opens every shard serially at
-  # startup; bloated multi-config caches stall cold post-reboot intros for >100s).
-  eff_shader_blend="${MULLION_SHADER_BLEND:-0}"
-  eff_airconv_skip="${MULLION_AIRCONV_SKIP-anisotropic-gradients,minmax-filters,simdgroup-barrier,sign-bit-counts,constant-dividends}"
-  eff_minmax_filter="${MULLION_D3D12_MINMAX_FILTER:-0}"
-  eff_nan_to_zero="${MULLION_SAMPLE_NAN_TO_ZERO:-0}"
-  if [ "${IW8MOD_PERF_TUNE:-1}" != 0 ] && [ "$mullion_patched_active" = 1 ]; then
-    shader_sig="patched=1|blend=$eff_shader_blend|skip=$eff_airconv_skip|minmax=$eff_minmax_filter|nan=$eff_nan_to_zero|hoist=${MULLION_AIRCONV_HOIST_LOADS:-32}|o2=${DXMT_TEMP_O2:-0}"
-  else
-    shader_sig="patched=0|perf=${IW8MOD_PERF_TUNE:-1}|hoist=${MULLION_AIRCONV_HOIST_LOADS:-32}|o2=${DXMT_TEMP_O2:-0}"
-  fi
-  shader_cfg_tag="$(printf '%s' "$shader_sig" | /usr/bin/shasum -a 256 | cut -c1-8)"
-  iw8_shader_cache_root="$iw8_fex_data/mullion-shader-cache"
-  iw8_shader_cache="$iw8_shader_cache_root/cfg-$shader_cfg_tag"
-  mkdir -p "$iw8_shader_cache"
-
-  # Prune legacy unversioned shards and stale cfg-* caches only when no IW8-Mod
-  # virgl_render_server is currently using them.
-  if [ "${IW8MOD_KEEP_OLD_SHADER_CACHES:-0}" != 1 ] &&
-     ! pgrep -f "metalsharp-apps/IW8-Mod.*virgl_render_server" >/dev/null 2>&1; then
-    find "$iw8_shader_cache_root" -maxdepth 1 -type f \
-      \( -name 'pipelines_*.metallib' -o -name 'shaders_*.db*' -o -name '*-*-*-*-*.metallib' \) \
-      -delete 2>/dev/null || true
-    for old_cfg in "$iw8_shader_cache_root"/cfg-*; do
-      [ -d "$old_cfg" ] || continue
-      [ "$old_cfg" = "$iw8_shader_cache" ] && continue
-      rm -rf -- "$old_cfg" 2>/dev/null || true
-    done
-  fi
-
-  # Only APFS-clone Apple/stock Mullion cache when running stock unpatched Mullion
-  # (stock shaders never match patched AIRCONV_SKIP keys and would only bloat startup).
-  if [ "$iw8_profile_version" != 1.44.0 ] && [ "$mullion_patched_active" != 1 ] && [ -z "$(ls -A "$iw8_shader_cache" 2>/dev/null)" ]; then
-    darwin_mullion_cache="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)mullion"
-    if [ -n "$darwin_mullion_cache" ] && [ -d "$darwin_mullion_cache" ] &&
-       [ -n "$(ls -A "$darwin_mullion_cache" 2>/dev/null)" ]; then
-      cp -cR "$darwin_mullion_cache"/* "$iw8_shader_cache"/ 2>/dev/null ||
-        cp -R "$darwin_mullion_cache"/* "$iw8_shader_cache"/ 2>/dev/null || true
-    fi
-  fi
-
-  # Hardware-adaptive Apple Silicon profile (RAM, GPU cores, P-cores, display):
-  # Mullion's MULLION_BUDGET_FACTOR only scales QueryVideoMemoryInfo().Budget, leaving
-  # GetDesc().DedicatedVideoMemory at ~75% of system RAM (12 GB on a 16 GB Mac). MW19
-  # sizes its texture pool from VideoMemoryScale * DedicatedVideoMemory, wiring ~10 GB
-  # and forcing 6+ GB of fexdarwin-run to SSD swap. Setting dxgi.maxDeviceMemory caps
-  # BOTH DedicatedVideoMemory and Budget so MW19 + FEX fit comfortably in physical RAM.
-  local ram_gb cpu_brand chip_gen gpu_weight gpu_score gpu_tier hw_detected
-  sil_dx12_detect_hw 0
-
-  # Leave dedicated P-cores for MW19's main/render threads, virgl_render_server,
-  # wineserver, and wsd. Oversubscribing P-cores preempts voile-lkd's global
-  # /dev/ntsync spinlock (which wasted ~30% CPU in swtch_pri at RendererWorkerCount=7).
-  if [ "$pcores" -ge 12 ]; then
-    workers=6; encode_threads=6
-  elif [ "$pcores" -ge 10 ]; then
-    workers=5; encode_threads=4
-  elif [ "$pcores" -ge 6 ]; then
-    workers=4; encode_threads=4
-  elif [ "$pcores" -ge 4 ]; then
-    workers=3; encode_threads=3
-  else
-    workers=2; encode_threads=2
-  fi
-  [ -n "${IW8MOD_WORKERS:-}" ] && workers="$IW8MOD_WORKERS"
-  [ -n "${IW8MOD_ENCODE_THREADS:-}" ] && encode_threads="$IW8MOD_ENCODE_THREADS"
-
-  # 5-tier unified-memory + GPU preset (8 GB - 192 GB, Base/Pro/Max/Ultra):
-  #   tex_res: 0=High, 1=Normal, 2=Low
-  #   Pro/Max GPUs (>10 GPU cores) keep 100% native Render Resolution (1920x1080).
-  if [ "$mem_gb" -le 12 ]; then
-    # 8-12 GB Macs (Base Air/Pro): strict VRAM cap to prevent OOM/swap
-    max_vram_mb=3072; mullion_budget="0.45"; vram_scale="0.60"; tex_res="2"; shadow_res="Low"; render_res="80"
-  elif [ "$mem_gb" -le 20 ]; then
-    # 16-18 GB Macs: Base GPU (<=10 cores) vs Pro GPU (11-22 cores)
-    max_vram_mb=5120; mullion_budget="0.65"; vram_scale="0.65"; tex_res="1"; shadow_res="Low"
-    if [ "$gpu_cores" -le 10 ]; then render_res="85"; else render_res="100"; fi
-  elif [ "$mem_gb" -le 36 ]; then
-    # 24-36 GB Macs (Pro / Max)
-    if [ "$mem_gb" -ge 32 ]; then max_vram_mb=10240; else max_vram_mb=8192; fi
-    mullion_budget="0.72"; vram_scale="0.75"; render_res="100"
-    if [ "$mem_gb" -ge 32 ] && [ "$gpu_cores" -ge 24 ]; then
-      tex_res="0"; shadow_res="Normal"
-    elif [ "$gpu_cores" -ge 24 ]; then
-      tex_res="1"; shadow_res="Normal"
-    else
-      tex_res="1"; shadow_res="Low"
-    fi
-  else
-    # 48-192 GB Macs (Max / Ultra)
-    if [ "$mem_gb" -ge 96 ]; then max_vram_mb=24576; else max_vram_mb=16384; fi
-    mullion_budget="0.80"; vram_scale="0.85"; render_res="100"
-    if [ "$gpu_cores" -ge 24 ]; then
-      tex_res="0"; shadow_res="Normal"
-    else
-      tex_res="1"; shadow_res="Low"
-    fi
-  fi
-  [ -n "${IW8MOD_VRAM_BUDGET:-}" ] && mullion_budget="$IW8MOD_VRAM_BUDGET"
-  [ -n "${IW8MOD_MAX_VRAM_MB:-}" ] && max_vram_mb="$IW8MOD_MAX_VRAM_MB"
-
-  # Render-percent for wsd:
-  # - On 2x Retina displays (e.g. 4K at 1920x1080 logical, MacBook 14"/16"),
-  #   50% exposes the 1x logical size (4x fewer pixels & swapchain VRAM).
-  # - On ultra-wide / 4.5K / 5K / 6K displays (>1920 logical px wide) paired
-  #   with Base/Pro GPUs (<24 GPU cores), cap effective width near 1920 px
-  #   so 5K Studio Displays don't force 1440p fill on a 10-core GPU; Max/Ultra
-  #   GPUs (>=24 cores) get their full 1x logical resolution (up to 1440p).
-  render_pct=
-  if [ -n "${IW8MOD_RENDER_PERCENT:-}" ]; then
-    render_pct="$IW8MOD_RENDER_PERCENT"
-  elif [ "${IW8MOD_RETINA_SCALE:-1}" != 0 ]; then
-    disp_info=$(/usr/bin/osascript -l JavaScript -e 'ObjC.import("AppKit"); var s = $.NSScreen.mainScreen; s ? (Math.round(s.frame.size.width) + " " + Math.round(s.frame.size.height) + " " + Math.round(s.backingScaleFactor)) : "1920 1080 1"' 2>/dev/null || echo "1920 1080 1")
-    read -r disp_w disp_h scale <<< "$disp_info"
-    case "$disp_w" in ''|*[!0-9]*) disp_w=1920 ;; esac
-    case "$scale" in ''|*[!0-9]*) scale=1 ;; esac
-    [ "$scale" -lt 1 ] && scale=1
-    phys_w=$(( disp_w * scale ))
-    if [ "$gpu_cores" -lt 24 ] && [ "$disp_w" -gt 1920 ] && [ "$phys_w" -gt 1920 ]; then
-      render_pct=$(( (1920 * 100 + phys_w / 2) / phys_w ))
-    elif [ "$scale" -ge 2 ]; then
-      render_pct=$(( 100 / scale ))
-    else
-      render_pct=100
-    fi
-    [ "$render_pct" -lt 25 ] && render_pct=25
-    [ "$render_pct" -gt 100 ] && render_pct=100
-  else
-    render_pct=100
-  fi
-
-  hw_sig="v3:${mem_gb}g:${gpu_cores}g:${pcores}p:w${workers}:v${max_vram_mb}:${tex_res}:${shadow_res}:${render_res}"
-
-  # Keep true "Fullscreen borderless window" (exact MW 2019 enum string) so
-  # macOS enables Game Mode, Direct scanout, and clean minimize/restore.
-  # Also apply Siliconium's hardware-matched one-time graphics preset (stamped
-  # with the Mac's hardware tier so user edits on the same Mac are preserved,
-  # while moving a prefix to another Mac re-tunes cleanly) when IW8MOD_PERF_TUNE != 0.
-  if [ "${IW8MOD_BORDERLESS:-1}" != 0 ] || [ "${IW8MOD_PERF_TUNE:-1}" != 0 ]; then
-    for pdir in "$iw8_fex_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/players; do
-      cfg="$pdir/config.cfg"
-      sil_iw8_fex_tune_config "$cfg" "$render_res" "$tex_res" "$shadow_res" "$iw8_profile_version" \
-        "$hw_sig" "$vram_scale" "$workers" "${IW8MOD_PERF_TUNE:-1}" "${IW8MOD_BORDERLESS:-1}" || continue
-    done
-  fi
-
-  iw8_log="$home/logs/iw8mod.log"
-  log_cap "$iw8_log"
-  printf '%s\n' "--- $(date) IW8-Mod Warzone [FEX + Mullion] ($iw8_dir) build=${iw8_build_version:-unknown} manifest=${iw8_manifest_state:-missing} discord_dll=${iw8_discord_state:-absent} hw=${mem_gb}GB/${gpu_cores}gpu/${pcores}p workers=${workers} enc=${encode_threads} vram=${max_vram_mb}MB render=${render_pct}% budget=${mullion_budget} fexpatched=${fexdarwin_patched_active} mullionpatched=${mullion_patched_active} metalfx=${IW8MOD_METALFX:-0} perf=${IW8MOD_PERF_TUNE:-1}" >> "$iw8_log"
-  if [ "${iw8_discord_state:-}" = themida ]; then
-    printf '==> %s\n' "Warning: discord_game_sdk.dll appears Themida-packed and may stall startup on macOS."
-    printf 'WARNING: discord_game_sdk.dll appears Themida-packed and may stall startup.\n' >> "$iw8_log"
-  fi
-  [ -n "$iw8_bat" ] && printf 'bat=%s args=%s\n' "$iw8_bat" "${iw8_args[*]}" >> "$iw8_log"
-
-  # Optional extra user args from settings.conf
-  if [ -n "${GAME_ARGS:-}" ]; then
-    # shellcheck disable=SC2206
-    iw8_args+=($GAME_ARGS)
-  fi
-
-  # Clear stale Safe Mode marker so "Run In Safe Mode?" never interrupts startup.
-  sil_iw8_clear_lock "$iw8_dir"
-
-  if [ "$fexdarwin_patched_active" = 1 ]; then
-    printf '==> %s\n' "Starting Modern Warfare (IW8-Mod · FEX + Mullion) - Arxan unpack takes ~1 min..."
-  else
-    printf '==> %s\n' "Starting Modern Warfare (IW8-Mod · FEX + Mullion) - Arxan unpack takes ~2 min..."
-  fi
-
-  if [ "${IW8MOD_PERF_TUNE:-1}" != 0 ]; then
-    lh_mullion_cfg="d3d12.ignoreFailedPipelines = True; d3d12.timestampQueries = False; d3d12.keepAccelerationStructureInputs = False; dxgi.maxDeviceMemory = $max_vram_mb"
-  else
-    lh_mullion_cfg="d3d12.ignoreFailedPipelines = True"
-  fi
-
-  wsd_metalfx="${IW8MOD_METALFX:-0}"
-
-  moltenvk="$lh_engine/graphics/lib/libMoltenVK.dylib"
-  [ -f "$moltenvk" ] || moltenvk="$iw8_fex_app/Contents/lib/libMoltenVK.dylib"
-
-  mac_locale=$(defaults read -g AppleLocale 2>/dev/null | sed 's/@.*//' || true)
-  guest_locale="${LC_ALL:-${mac_locale:+$mac_locale.UTF-8}}"
-  [ -n "$guest_locale" ] || guest_locale="en_US.UTF-8"
-
-  session_log="$iw8_fex_logs/$(date +%Y%m%dT%H%M%S)-$$.log"
-
-  if [ -x "$lh_launch" ] && [ -n "$fex_root" ]; then
-    mkdir -p "$lh_home" && chmod 700 "$lh_home"
-    lh_binds=(--bind "/home/user/prefix=$iw8_fex_prefix")
-    for shared in mono gecko fonts; do
-      if [ -d "$iw8_fex_app/Contents/share/wine/$shared" ] &&
-         [ -d "$lh_engine/wine/share/wine/$shared" ] &&
-         [ -z "$(ls -A "$lh_engine/wine/share/wine/$shared" 2>/dev/null)" ]; then
-        lh_binds+=(--bind "/opt/wine/share/wine/$shared=$iw8_fex_app/Contents/share/wine/$shared:ro")
-      fi
-    done
-
-    fex_env=(
-      env -u CX_ROOT -u WINESERVER -u WINEDLLPATH -u WINELOADER -u WINEMSYNC -u WINEESYNC
-      LINUXHOST_ROOT="$fex_root"
-      LINUXHOST_MOLTENVK="$moltenvk"
-      LINUXHOST_FEX_SMC=mtrack
-      LINUXHOST_FEX_CONFIG="$fex_cfg"
-      MULLION_PIPELINE_REPLAY=0
-      MULLION_SHADER_CACHE_PATH="$iw8_shader_cache"
-      MULLION_CONFIG="$lh_mullion_cfg"
-      WSD_HIDMOUSE="${IW8MOD_HIDMOUSE:-1}"
-      WSD_MOUSE_COALESCE_US="${IW8MOD_MOUSE_COALESCE_US:-4000}"
-      WSD_METALFX="$wsd_metalfx"
-      MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-0}"
-      METALSHARP_APP_NAME="IW8-Mod"
-    )
-    if [ "$fexdarwin_patched_active" = 1 ] && [ "${IW8MOD_FEX_DISKCACHE:-1}" != 0 ]; then
-      fex_env+=(
-        FEXDARWIN_DISKCACHE_PATH="$iw8_fex_diskcache"
-        FEXDARWIN_DISKCACHE_MATCH="${IW8MOD_DISKCACHE_MATCH:-ModernWarfare}"
-      )
-      if [ -f "$lh_engine/wine/lib/wine/x86_64-unix/wine64-preloader" ]; then
-        fex_env+=(FEXDARWIN_DISKCACHE_ELF="${IW8MOD_DISKCACHE_ELF:-preloader}")
-      fi
-    fi
-    if [ "$fexdarwin_patched_active" = 1 ] && [ "${IW8MOD_FEX_NOTSO:-1}" != 0 ]; then
-      fex_env+=(FEXDARWIN_NOTSO_MODULES="${IW8MOD_NOTSO_MODULES:-ModernWarfare.exe,oo2core_7_win64.dll}")
-    fi
-    if [ "$fexdarwin_patched_active" = 1 ] && [ "${IW8MOD_FEX_QOS_INTERACTIVE:-1}" != 0 ]; then
-      fex_env+=(FEXDARWIN_QOS_INTERACTIVE=1)
-    fi
-    [ -f "$iw8_fex_app/Contents/Resources/MetalSharp-Wine.icns" ] &&
-      fex_env+=(LINUXHOST_ICON="$iw8_fex_app/Contents/Resources/MetalSharp-Wine.icns")
-    if [ "${IW8MOD_PERF_TUNE:-1}" != 0 ]; then
-      fex_env+=(
-        MULLION_BUDGET_FACTOR="$mullion_budget"
-        MULLION_D3D12_ENCODE_THREADS="$encode_threads"
-        MULLION_D3D12_PARALLEL_COMMANDS="${MULLION_D3D12_PARALLEL_COMMANDS:-2048}"
-        MULLION_LOSSY_TEXTURES=1
-        MULLION_D3D12_GPU_WAITS="${MULLION_D3D12_GPU_WAITS:-1}"
-        MULLION_D3D12_HOIST_PREDICATES="${MULLION_D3D12_HOIST_PREDICATES:-1}"
-        MULLION_SPECIALIZE="${MULLION_SPECIALIZE:-1}"
-        MULLION_D3D12_PASS_OVERLAP="${MULLION_D3D12_PASS_OVERLAP:-1}"
-        MULLION_D3D12_COARSE_HSR="${MULLION_D3D12_COARSE_HSR:-1}"
-        MULLION_D3D12_FAST_INDIRECT_INDEXED="${MULLION_D3D12_FAST_INDIRECT_INDEXED:-1}"
-        MULLION_D3D12_RAYTRACING="${MULLION_D3D12_RAYTRACING:-0}"
-      )
-      if [ "$mullion_patched_active" = 1 ]; then
-        fex_env+=(
-          MULLION_SHADER_BLEND="$eff_shader_blend"
-          MULLION_D3D12_FOLD_CROSS_LIST_CLEARS="${MULLION_D3D12_FOLD_CROSS_LIST_CLEARS:-1}"
-          MULLION_AIRCONV_SKIP="$eff_airconv_skip"
-          MULLION_D3D12_MINMAX_FILTER="$eff_minmax_filter"
-          MULLION_SAMPLE_NAN_TO_ZERO="$eff_nan_to_zero"
-        )
-      fi
-    fi
-
-    (
-      cd "$iw8_dir" || exit 1
-      exec "${fex_env[@]}" \
-        "$lh_launch" "$lh_engine" "$lh_home" "$iw8_dir" "/opt/game" \
-        --render-percent "$render_pct" \
-        --game-mode on \
-        "${lh_binds[@]}" \
-        --env "HOME=/home/user" \
-        --env "USER=user" \
-        --env "LOGNAME=user" \
-        --env "PATH=/opt/wine/bin:/usr/bin:/bin" \
-        --env "LANG=en_US.UTF-8" \
-        --env "LC_ALL=$guest_locale" \
-        --env "WINEPREFIX=/home/user/prefix" \
-        --env "WINEARCH=win64" \
-        --env "WINEDEBUG=${WINEDEBUG:--all}" \
-        --env "WINEDLLOVERRIDES=winemenubuilder.exe=d;d3d11,d3d12,dxgi,opengl32=n,b;version=n,b;dwmapi=n" \
-        --env "VTEST_SOCKET_NAME=/run/obelisk/vtest.sock" \
-        --env "NPT_DEBUG=force_vtest" \
-        --env "VK_DRIVER_FILES=/opt/wine/lib/vulkan/virtio_icd.x86_64.json" \
-        --env "VN_DEBUG=vtest" \
-        --env "IW8MOD_HIDE_CONSOLE=${IW8MOD_HIDE_CONSOLE:-1}" \
-        --env "IW8MOD_CTX_HOOK=${IW8MOD_CTX_HOOK:-1}" \
-        -- "Z:\\opt\\game\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"}
-    ) < /dev/null > "$session_log" 2>&1 &
-    fex_pid=$!
-    printf 'linuxhost session log: %s\n' "$session_log" >> "$iw8_log"
-  else
-    # Fallback to wine-linuxhost wrapper if rootfs/launch.sh layout differs
-    fex_env=(
-      env -u CX_ROOT -u WINESERVER -u WINEDLLPATH -u WINELOADER -u WINEMSYNC -u WINEESYNC
-      WINEPREFIX="$iw8_fex_prefix"
-      LINUXHOST_CACHE="$iw8_fex_cache"
-      LINUXHOST_LOG="$iw8_fex_logs"
-      LINUXHOST_GRAPHICS_BACKEND=neptune
-      LINUXHOST_FEX_SMC=mtrack
-      LINUXHOST_FEX_CONFIG="$fex_cfg"
-      MULLION_PIPELINE_REPLAY=0
-      MULLION_SHADER_CACHE_PATH="$iw8_shader_cache"
-      MULLION_BUDGET_FACTOR="$mullion_budget"
-      MULLION_CONFIG="$lh_mullion_cfg"
-      WSD_HIDMOUSE="${IW8MOD_HIDMOUSE:-1}"
-      WSD_MOUSE_COALESCE_US="${IW8MOD_MOUSE_COALESCE_US:-4000}"
-      WSD_METALFX="$wsd_metalfx"
-      MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-0}"
-      METALSHARP_APP_NAME="IW8-Mod"
-      METALSHARP_INSTALL_DIR="$iw8_dir"
-      WINEDLLOVERRIDES="version=n,b;dwmapi=n"
-      WINEDEBUG="${WINEDEBUG:--all}"
-      IW8MOD_HIDE_CONSOLE="${IW8MOD_HIDE_CONSOLE:-1}"
-      IW8MOD_CTX_HOOK="${IW8MOD_CTX_HOOK:-1}"
-    )
-    if [ "$fexdarwin_patched_active" = 1 ] && [ "${IW8MOD_FEX_DISKCACHE:-1}" != 0 ]; then
-      fex_env+=(
-        FEXDARWIN_DISKCACHE_PATH="$iw8_fex_diskcache"
-        FEXDARWIN_DISKCACHE_MATCH="${IW8MOD_DISKCACHE_MATCH:-ModernWarfare}"
-      )
-      if [ -f "$lh_engine/wine/lib/wine/x86_64-unix/wine64-preloader" ]; then
-        fex_env+=(FEXDARWIN_DISKCACHE_ELF="${IW8MOD_DISKCACHE_ELF:-preloader}")
-      fi
-    fi
-    if [ "$fexdarwin_patched_active" = 1 ] && [ "${IW8MOD_FEX_NOTSO:-1}" != 0 ]; then
-      fex_env+=(FEXDARWIN_NOTSO_MODULES="${IW8MOD_NOTSO_MODULES:-ModernWarfare.exe,oo2core_7_win64.dll}")
-    fi
-    if [ "$fexdarwin_patched_active" = 1 ] && [ "${IW8MOD_FEX_QOS_INTERACTIVE:-1}" != 0 ]; then
-      fex_env+=(FEXDARWIN_QOS_INTERACTIVE=1)
-    fi
-    if [ "${IW8MOD_PERF_TUNE:-1}" != 0 ]; then
-      fex_env+=(
-        MULLION_D3D12_ENCODE_THREADS="$encode_threads"
-        MULLION_D3D12_PARALLEL_COMMANDS="${MULLION_D3D12_PARALLEL_COMMANDS:-2048}"
-        MULLION_LOSSY_TEXTURES=1
-        MULLION_D3D12_GPU_WAITS="${MULLION_D3D12_GPU_WAITS:-1}"
-        MULLION_D3D12_HOIST_PREDICATES="${MULLION_D3D12_HOIST_PREDICATES:-1}"
-        MULLION_SPECIALIZE="${MULLION_SPECIALIZE:-1}"
-        MULLION_D3D12_PASS_OVERLAP="${MULLION_D3D12_PASS_OVERLAP:-1}"
-        MULLION_D3D12_COARSE_HSR="${MULLION_D3D12_COARSE_HSR:-1}"
-        MULLION_D3D12_FAST_INDIRECT_INDEXED="${MULLION_D3D12_FAST_INDIRECT_INDEXED:-1}"
-        MULLION_D3D12_RAYTRACING="${MULLION_D3D12_RAYTRACING:-0}"
-      )
-      if [ "$mullion_patched_active" = 1 ]; then
-        fex_env+=(
-          MULLION_SHADER_BLEND="$eff_shader_blend"
-          MULLION_D3D12_FOLD_CROSS_LIST_CLEARS="${MULLION_D3D12_FOLD_CROSS_LIST_CLEARS:-1}"
-          MULLION_AIRCONV_SKIP="$eff_airconv_skip"
-          MULLION_D3D12_MINMAX_FILTER="$eff_minmax_filter"
-          MULLION_SAMPLE_NAN_TO_ZERO="$eff_nan_to_zero"
-        )
-      fi
-    fi
-    (
-      cd "$iw8_dir" || exit 1
-      exec "${fex_env[@]}" \
-        "$iw8_fex_bin" "$iw8_dir/$iw8_exe_name" ${iw8_args[@]+"${iw8_args[@]}"}
-    ) < /dev/null >> "$iw8_log" 2>&1 &
-    fex_pid=$!
-  fi
-
-  trap 'kill -TERM "$fex_pid" 2>/dev/null || true; sleep 2; kill -KILL "$fex_pid" 2>/dev/null || true; sil_iw8_fex_stop' TERM INT
-  wait "$fex_pid"
-  rc=$?
-  trap - TERM INT
-
-  return "$rc"
-}
-
-# Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (Metal 4)
+# Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4
 # engine staging for IW8-Mod (macOS 27+, shares the signed ARM64 Wine download
-# archive with BO7/MW4, stages strictly isolated $home/cache/iw8-crossarch-engine).
+# archive with BO7/MW4/BO6/Cold War/MW19, stages strictly isolated
+# $home/cache/iw8-crossarch-engine).
 sil_iw8_crossarch_ensure_engine() (
   set -o pipefail
-  sil_iw8_has_gptk4_crossarch || die "Native ARM64 CrossArchitecture requires macOS 27+ and Apple GPTK 4 (with CrossArchitecture.framework)."
+  sil_iw8_check_platform || die "$iw8_error"
   . "$kit/tools/digest.sh" || die "Missing file integrity helpers."
 
-  local sig_expected dl_cache tar_file stage="" top ver_txt header
+  local sig_expected dl_cache tar_file stage="" top ver_txt header ca_bin
+  local sig_files=()
   ver_txt=$(cat "$iw8_gptk4_dir/VERSION" 2>/dev/null || true)
-  header="iw8-ca-v2"$'\n'"${iw8_ca_wine_sha256}"$'\n'"${ver_txt}"
+  header="iw8-ca-v3"$'\n'"${iw8_ca_wine_sha256}"$'\n'"${ver_txt}"
   [ -f "$iw8_gptk4_dir/VERSION" ] && header="${header}"$'\n'
-  sig_expected=$(sil_ca_engine_sig "$header" "$iw8_ca_overlay" \
-    "$iw8_gptk4_dir/external/libd3dshared.dylib" \
-    "$iw8_gptk4_dir/wine/aarch64-unix/libcrossarchitecture.so" \
-    "$iw8_gptk4_dir/wine/aarch64-windows/libcrossarchitecture.dll" \
-    "$iw8_gptk4_dir/wine/aarch64-windows/d3d12.dll")
+  sig_files=(
+    "$iw8_ca_overlay"
+    "$iw8_gptk4_dir/external/libd3dshared.dylib"
+    "$iw8_gptk4_dir/wine/aarch64-unix/libcrossarchitecture.so"
+    "$iw8_gptk4_dir/wine/aarch64-windows/libcrossarchitecture.dll"
+    "$iw8_gptk4_dir/wine/aarch64-windows/d3d12.dll"
+    "$iw8_gptk4_dir/wine/aarch64-windows/d3d12core.dll"
+    "$iw8_gptk4_dir/wine/aarch64-windows/dxgi.dll"
+  )
+  [ -f "$iw8_gptk4_dir/wine/aarch64-windows/nvapi64.dll" ] && sig_files+=("$iw8_gptk4_dir/wine/aarch64-windows/nvapi64.dll")
+  [ -f "$iw8_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" ] && sig_files+=("$iw8_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll")
+  ca_bin=$(sil_ca_gptk4_ca_bin "$iw8_gptk4_ca_fw" 2>/dev/null || true)
+  [ -n "$ca_bin" ] && [ -f "$ca_bin" ] && sig_files+=("$ca_bin")
+  sig_expected=$(sil_ca_engine_sig "$header" "${sig_files[@]}")
 
   if [ -x "$iw8_ca_engine/bin/wine" ] &&
      [ -x "$iw8_ca_engine/bin/wineserver" ] &&
      [ -f "$iw8_ca_engine/.sil-iw8-ca-sig" ] &&
      [ "$(cat "$iw8_ca_engine/.sil-iw8-ca-sig" 2>/dev/null || true)" = "$sig_expected" ] &&
      [ -d "$iw8_ca_engine/lib/wine/aarch64-unix/wine.app" ] &&
-     [ -e "$iw8_ca_engine/lib/external/CrossArchitecture.framework" ] &&
-     [ -e "$iw8_ca_engine/lib/external/D3DMetal.framework" ] &&
+     [ "$iw8_ca_engine/lib/external/CrossArchitecture.framework" -ef "$iw8_gptk4_ca_fw" ] &&
+     [ "$iw8_ca_engine/lib/external/D3DMetal.framework" -ef "$iw8_gptk4_fw" ] &&
+     [ "$iw8_ca_engine/lib/wine/aarch64-unix/d3d12.so" -ef "$iw8_gptk4_dir/external/libd3dshared.dylib" ] &&
+     cmp -s "$iw8_gptk4_dir/wine/aarch64-unix/libcrossarchitecture.so" "$iw8_ca_engine/lib/wine/aarch64-unix/libcrossarchitecture.so" 2>/dev/null &&
+     cmp -s "$iw8_gptk4_dir/wine/aarch64-windows/libcrossarchitecture.dll" "$iw8_ca_engine/lib/wine/aarch64-windows/libcrossarchitecture.dll" 2>/dev/null &&
+     cmp -s "$iw8_gptk4_dir/wine/aarch64-windows/d3d12.dll" "$iw8_ca_engine/lib/wine/aarch64-windows/d3d12.dll" 2>/dev/null &&
+     cmp -s "$iw8_gptk4_dir/wine/aarch64-windows/d3d12core.dll" "$iw8_ca_engine/lib/wine/aarch64-windows/d3d12core.dll" 2>/dev/null &&
+     cmp -s "$iw8_gptk4_dir/wine/aarch64-windows/dxgi.dll" "$iw8_ca_engine/lib/wine/aarch64-windows/dxgi.dll" 2>/dev/null &&
+     { [ ! -f "$iw8_gptk4_dir/wine/aarch64-windows/nvapi64.dll" ] ||
+       cmp -s "$iw8_gptk4_dir/wine/aarch64-windows/nvapi64.dll" "$iw8_ca_engine/lib/wine/aarch64-windows/nvapi64.dll" 2>/dev/null; } &&
+     { [ ! -f "$iw8_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" ] ||
+       cmp -s "$iw8_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$iw8_ca_engine/lib/wine/aarch64-windows/nvngx-on-metalfx.dll" 2>/dev/null; } &&
      { [ ! -f "$iw8_ca_engine/lib/wine/aarch64-unix/winebus.so" ] ||
        { [ -f "$kit/tools/crossarch-controllers.sh" ] && . "$kit/tools/crossarch-controllers.sh" && sil_ca_winebus_has_sdl "$iw8_ca_engine"; }; }; then
     return 0
@@ -1785,7 +821,7 @@ sil_iw8_controllers() {
 }
 
 sil_iw8_crossarch_stop() {
-  local dm_bin gpctl
+  local dm_bin gpctl pfx
   if [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ]; then
     pkill -TERM -if 'C:\\iw8mod\\ModernWarfare\.exe' 2>/dev/null || true
   fi
@@ -1794,21 +830,33 @@ sil_iw8_crossarch_stop() {
   if sil_dx12_display_should_restore_on_stop "${home:-}"; then
     sil_dx12_display_restore "$dm_bin" "$gpctl" "${home:-}" "${kit:-}" "" 1
   fi
-  if [ -d "$iw8_ca_prefix" ] && [ -x "$iw8_ca_engine/bin/wineserver" ]; then
-    WINEPREFIX="$iw8_ca_prefix" sil_ca_stop_wineserver "$iw8_ca_engine/bin/wineserver"
+  if [ ! -L "$home/cache" ] && [ ! -L "$iw8_ca_engine" ] && [ ! -L "$iw8_ca_engine/bin" ] &&
+     [ ! -L "$iw8_ca_engine/bin/wineserver" ] && [ -x "$iw8_ca_engine/bin/wineserver" ]; then
+    for pfx in "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144" "$home/prefix-iw8-crossarch-138"; do
+      [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
+      WINEPREFIX="$pfx" sil_ca_stop_wineserver "$iw8_ca_engine/bin/wineserver"
+    done
+    if [ -n "${iw8_ca_prefix:-}" ] &&
+       [ "$iw8_ca_prefix" != "$home/prefix-iw8-crossarch" ] &&
+       [ "$iw8_ca_prefix" != "$home/prefix-iw8-crossarch-144" ] &&
+       [ "$iw8_ca_prefix" != "$home/prefix-iw8-crossarch-138" ] &&
+       [ ! -L "$iw8_ca_prefix" ] && [ -d "$iw8_ca_prefix" ]; then
+      WINEPREFIX="$iw8_ca_prefix" sil_ca_stop_wineserver "$iw8_ca_engine/bin/wineserver"
+    fi
   fi
 }
 
-# Shared Apple Silicon M1-M6+ hardware-adaptive preset + always-enforced IW8
-# stability guards for both CrossArch and Rosetta GPTK 4 lanes.
+# Apple Silicon M1-M6+ hardware-adaptive preset + always-enforced IW8
+# stability guards for CrossArchitecture.
 # Sets callers' hw/display vars: mem_gb, gpu_cores, pcores, chip_gen, gpu_tier,
 # workers, vram_scale, tex_res, shadow_res, render_res, aa_mode, cfg_w, cfg_h,
-# target_res, dm_bin, iw8_drawables. Both CrossArch and Rosetta Metal 4
-# can use the Verdansk M1 Pro preset.
-sil_iw8_gptk4_tune_prefix() {   # <prefix> <stamp_name> [allow_verdansk_pro]
+# target_res, dm_bin, iw8_drawables.
+sil_iw8_tune_prefix() {   # <prefix> <stamp_name> [allow_verdansk_pro]
   local pfx=$1 stamp_name=$2
   local ram_gb cpu_brand gpu_weight gpu_score hw_detected cur_w=1920 cur_h=1080 cur_hz=60 hw_sig
-  local detected=1 game_hz="" plan_w plan_h plan_hz rest
+  local detected=1 game_hz="" sil_plan_w="" sil_plan_h="" sil_plan_hz="" sil_plan_kind="" plan_rc=0
+  local res_pattern='^[[:blank:]]*([1-9][0-9]{0,4})[[:blank:]]*([[:blank:]xX]|×)[[:blank:]]*([1-9][0-9]{0,4})[[:blank:]]*$'
+  local raw_drawables=""
   sil_dx12_detect_hw 650 strict
   detected=$hw_detected
 
@@ -1817,12 +865,10 @@ sil_iw8_gptk4_tune_prefix() {   # <prefix> <stamp_name> [allow_verdansk_pro]
   sil_dx12_display_current "$dm_bin"
 
   target_res="" cfg_w="$cur_w" cfg_h="$cur_h"
-  if [ -n "${IW8MOD_RES:-}" ]; then
-    target_res="$IW8MOD_RES"
-    if [ "$target_res" != "none" ]; then
-      read -r cfg_w cfg_h <<< "$target_res"
-    fi
-  elif [ "${IW8MOD_DISPLAY_MODE:-${DISPLAY_MODE:-1}}" = 0 ]; then
+  if [[ ${IW8MOD_RES:-} =~ $res_pattern ]] && [ "${BASH_REMATCH[1]}" -le 32767 ] && [ "${BASH_REMATCH[3]}" -le 32767 ]; then
+    cfg_w="${BASH_REMATCH[1]}"; cfg_h="${BASH_REMATCH[3]}"
+    target_res="$cfg_w $cfg_h"
+  elif [ "${IW8MOD_RES:-}" = "none" ] || [ "${IW8MOD_DISPLAY_MODE:-${DISPLAY_MODE:-1}}" = 0 ]; then
     target_res="none"
   else
     if [ "$gpu_tier" -lt 2 ] && [ "$cur_w" -gt 1920 ]; then
@@ -1833,6 +879,19 @@ sil_iw8_gptk4_tune_prefix() {   # <prefix> <stamp_name> [allow_verdansk_pro]
       cfg_w=3840; cfg_h=2160
     fi
     target_res="$cfg_w $cfg_h"
+  fi
+
+  if [ "$target_res" != "none" ] && [ -x "$dm_bin" ]; then
+    plan_rc=0
+    sil_dx12_display_plan "$dm_bin" "$cfg_w" "$cfg_h" "${home:-}/logs/displaymode.log" "IW8-Mod" "$cur_w" "$cur_h" || plan_rc=$?
+    if [ "$plan_rc" -eq 2 ]; then
+      target_res="none"
+      cfg_w="$cur_w"; cfg_h="$cur_h"
+    elif [ "$plan_rc" -eq 0 ]; then
+      case "${sil_plan_w:-}" in [1-9]*) cfg_w="$sil_plan_w" ;; esac
+      case "${sil_plan_h:-}" in [1-9]*) cfg_h="$sil_plan_h" ;; esac
+      target_res="$cfg_w $cfg_h"
+    fi
   fi
 
   if [ "$pcores" -ge 12 ]; then workers=8
@@ -1866,22 +925,28 @@ sil_iw8_gptk4_tune_prefix() {   # <prefix> <stamp_name> [allow_verdansk_pro]
   # display never resets the player's customized in-game graphics settings.
   hw_sig="iw8-v5:M${chip_gen}:${mem_gb}g:${gpu_cores}g:t${gpu_tier}:${pcores}p:w${workers}:${tex_res}:${shadow_res}:${render_res}:${vram_scale}"
 
-  iw8_drawables=2
+  # Match BO7/BO6/Cold War/MW4 triple-buffering default (3 on >=16 GB Macs,
+  # 2 on <=12 GB Macs) so Direct Scanout never stalls on CAMetalLayer.nextDrawable.
+  if [ "$mem_gb" -ge 16 ]; then
+    iw8_drawables=3
+  else
+    iw8_drawables=2
+  fi
   if [ "${3:-0}" = 1 ] && [ "$iw8_profile_version" = 1.44.0 ] &&
      [ "${IW8MOD_PERF_TUNE:-1}" != 0 ] && [ "$detected" = 1 ] &&
      [ "$cpu_brand" = "Apple M1 Pro" ] && [ "$mem_gb" -ge 16 ]; then
     # The 1.44 menu saved High as 0. Keep the RAM and P-core tiers, and
     # query the target display instead of copying the test monitor's 160 Hz.
     tex_res=0
-    iw8_drawables=3
     hw_sig="$hw_sig:verdansk-pro1"
-    if [ "$target_res" != none ] && [ -x "$dm_bin" ] &&
-       read -r plan_w plan_h plan_hz rest < <("$dm_bin" plan "$cfg_w" "$cfg_h" 2>/dev/null) &&
-       [ "$plan_w $plan_h" = "$cfg_w $cfg_h" ] && [[ "$plan_hz" =~ ^[1-9][0-9]{1,2}$ ]]; then
-      game_hz=$plan_hz
+    if [ "$target_res" != none ] && [[ "${sil_plan_hz:-}" =~ ^[1-9][0-9]{1,2}$ ]]; then
+      game_hz=$sil_plan_hz
     fi
   fi
-  iw8_drawables=${IW8MOD_MAX_DRAWABLES:-$iw8_drawables}
+  raw_drawables="${IW8MOD_CA_DRAWABLES:-${IW8MOD_MAX_DRAWABLES:-}}"
+  case "$raw_drawables" in
+    2|3) iw8_drawables="$raw_drawables" ;;
+  esac
 
   sil_iw8_tune_profiles "$pfx" "$stamp_name" "$hw_sig" \
     "${IW8MOD_PERF_TUNE:-1}" "${IW8MOD_BORDERLESS:-1}" "$mem_gb" "$vram_scale" "$workers" \
@@ -1889,32 +954,54 @@ sil_iw8_gptk4_tune_prefix() {   # <prefix> <stamp_name> [allow_verdansk_pro]
     die "Could not safely update the IW8 settings in the Wine prefix."
 }
 
-# Keep each version/backend's Metal cache isolated. The caller logs flush_frag_nan.
+# Keep each version/backend/IR-flag Metal shader cache isolated.
+# Sets caller-visible iw8_eff_stage_bc, iw8_eff_rm, iw8_eff_vram_cap, flush_frag_nan.
 sil_iw8_crossarch_metal() {
-  local mtl4_default=1 guard_default=0 precise=1 gen="${chip_gen:-1}"
+  local mtl4_default=1 bc_default=0 nan_default=0 precise=1 fnf_default=1 gen="${chip_gen:-1}"
   local fast_ir="${IW8MOD_D3DM_FAST_IR:-${IW8MOD_FAST_IR:-0}}"
+  local raw_mtl4="${IW8MOD_D3DM_MTL4:-}"
+  local raw_rgb32="" raw_mlc="" raw_ldb="" raw_uat="" raw_rsc="" raw_ftu="" raw_ffn=""
+  local raw_stage_bc="" raw_coh="" coh_default="" raw_rm="" raw_vram_mb=""
   [[ "$gen" =~ ^[0-9]+$ ]] || gen=1
   if [ "${iw8_profile_version:-}" = 1.44.0 ] || [ "${iw8_profile_version:-}" = 1.38.3 ]; then
-    # Metal 4 stalled on M1 Pro in Verdansk and crashed on 1.38.3. Preserve
-    # image quality on Metal 3 and keep non-finite shader samples guarded.
+    # Live Verdansk 1.44 A/B verified: Metal 3 beats Metal 4 in 16-bot grounded
+    # gameplay; Compute-only bounds check (sbm=0x100) + Compute-only coherent
+    # (coh=0x100) eliminate AGX variant-limit warnings across all Macs; Apple7
+    # (M1 family) defaults to nan=0,0 + pi=0 with gotg.exe fragment-NaN flush
+    # (+17-27% FPS, -350 MB Metal RAM, 100% pixel-clean), while Apple8+ (M2+)
+    # keeps nan=1,1 + pi=1 for M2+ NaN/Inf speckle & Z-invariance protection.
     mtl4_default=0
-    guard_default=1
+    bc_default=1
+    coh_default="0x100"
+    if [ "$gen" -ge 2 ]; then
+      nan_default=1
+      precise=1
+    else
+      nan_default=0
+      precise=0
+    fi
   elif [ "$gen" -ge 2 ]; then
     # M2/M3/M4/M5+ GPUs (Apple8+, where D3DMetal enables
     # IRCompilerEnableShaderDetection) keep Apple's D3DMetal bounds/NaN/Inf
     # defaults on while preserving M1 (Apple7) 1.64/1.67 fast defaults.
-    guard_default=1
+    bc_default=1
+    nan_default=1
   fi
   if [ "$fast_ir" != 0 ]; then
-    guard_default=0
+    bc_default=0
+    nan_default=0
     precise=0
+    fnf_default=0
   fi
-  export D3DM_MTL4="${IW8MOD_D3DM_MTL4:-$mtl4_default}"
-  export D3DM_BOUNDS_CHECK="${IW8MOD_D3DM_BOUNDS_CHECK:-$guard_default}"
-  export D3DM_SAMPLE_NAN_TO_ZERO="${IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO:-$guard_default}"
-  export D3DM_FLUSH_POS_INF_TO_NAN="${IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN:-$guard_default}"
+  case "$raw_mtl4" in
+    0|1) export D3DM_MTL4="$raw_mtl4" ;;
+    *)   export D3DM_MTL4="$mtl4_default" ;;
+  esac
+  export D3DM_BOUNDS_CHECK="${IW8MOD_D3DM_BOUNDS_CHECK:-$bc_default}"
+  export D3DM_SAMPLE_NAN_TO_ZERO="${IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO:-$nan_default}"
+  export D3DM_FLUSH_POS_INF_TO_NAN="${IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN:-$nan_default}"
   export D3DM_POSITION_INVARIANCE="${IW8MOD_D3DM_POSITION_INVARIANCE:-$precise}"
-  flush_frag_nan="${IW8MOD_FLUSH_FRAG_NAN:-${MW19_FLUSH_FRAG_NAN:-$precise}}"
+  flush_frag_nan="${IW8MOD_FLUSH_FRAG_NAN:-${MW19_FLUSH_FRAG_NAN:-$fnf_default}}"
   if [ -n "${IW8MOD_D3DM_EXE_OVERRIDE:-}" ]; then
     export D3DM_EXE_OVERRIDE="$IW8MOD_D3DM_EXE_OVERRIDE"
   elif [ "$flush_frag_nan" != 0 ]; then
@@ -1923,12 +1010,140 @@ sil_iw8_crossarch_metal() {
   else
     export D3DM_EXE_OVERRIDE="IW8Mod-Siliconium-CA"
   fi
+  raw_rgb32="${IW8MOD_D3DM_RGB32_TYPED_BUFFERS:-${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}}"
+  case "$raw_rgb32" in
+    0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$raw_rgb32" ;;
+    off|OFF|default|DEFAULT) unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS ;;
+  esac
+  raw_mlc="${IW8MOD_D3DM_MIN_LOD_CLAMP:-${D3DM_MIN_LOD_CLAMP:-}}"
+  case "$raw_mlc" in
+    0|1) export D3DM_MIN_LOD_CLAMP="$raw_mlc" ;;
+    off|OFF|default|DEFAULT) unset D3DM_MIN_LOD_CLAMP ;;
+  esac
+  raw_ldb="${IW8MOD_D3DM_LOD_BIAS:-${D3DM_LOD_BIAS:-}}"
+  case "$raw_ldb" in
+    0|1) export D3DM_LOD_BIAS="$raw_ldb" ;;
+    off|OFF|default|DEFAULT) unset D3DM_LOD_BIAS ;;
+  esac
   # Keep BO7's LLVM/AIR overrides unset by default on IW8 (2019 DX12 shaders):
   # live Rebirth Island / Caldera bisection showed those flags corrupt IW8
   # terrain and lighting shaders. Leave them absent unless explicitly requested.
   if [ "${IW8MOD_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$IW8MOD_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
   if [ "${IW8MOD_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$IW8MOD_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
   if [ "${IW8MOD_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$IW8MOD_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
+
+  # Shared Metal 4 optimizer interposer (libdx12-metal4-opt-arm64.dylib):
+  # - Per-stage D3DM_BOUNDS_CHECK (IW8MOD_STAGE_BC=1 default, SIL_BC_STAGE_MASK=0x100
+  #   Compute-only / Graphics bc=0): live-verified on Verdansk 1.44 (+8.4% aerial,
+  #   +3.4% skydive, -31% cutscene GPU time, lower RAM, 100% pixel-clean, rc=0).
+  # - Dynamic DXGI/NVAPI VRAM budget cap on <=20 GB unified-memory Macs
+  #   (3584 / 6144 / 8192 MiB; unset on >=24 GB or when overridden to 0/off).
+  # - MetalFX reactiveMaskMode and Wave A2 IR spill knobs remain opt-in & cache-isolated.
+  # - Explicitly export SIL_STAGE_BC=0 whenever per-stage BC is inactive (e.g.
+  #   IW8MOD_STAGE_BC=0 or D3DM_BOUNDS_CHECK=0) so attaching libdx12-metal4-opt-arm64.dylib
+  #   for VRAM cap never falls back to its internal Hook 1 default.
+  iw8_eff_stage_bc=0
+  iw8_eff_rm=""
+  iw8_eff_vram_cap=""
+  if [ "${IW8MOD_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
+    declare -F sil_dx12_norm_mask >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
+    raw_uat="${IW8MOD_IR_UNALIGNED_TYPED:-${SIL_IR_UNALIGNED_TYPED:-}}"
+    case "$raw_uat" in
+      0|1) export SIL_IR_UNALIGNED_TYPED="$raw_uat" ;;
+      off|OFF|default|DEFAULT) unset SIL_IR_UNALIGNED_TYPED ;;
+    esac
+    raw_rsc="${IW8MOD_IR_REDUCE_SINCOS:-${SIL_IR_REDUCE_SINCOS:-}}"
+    case "$raw_rsc" in
+      0|1) export SIL_IR_REDUCE_SINCOS="$raw_rsc" ;;
+      off|OFF|default|DEFAULT) unset SIL_IR_REDUCE_SINCOS ;;
+    esac
+    raw_ftu="${IW8MOD_IR_FLOAT_TO_UNORM:-${SIL_IR_FLOAT_TO_UNORM:-}}"
+    case "$raw_ftu" in
+      0|1) export SIL_IR_FLOAT_TO_UNORM="$raw_ftu" ;;
+      off|OFF|default|DEFAULT) unset SIL_IR_FLOAT_TO_UNORM ;;
+    esac
+    raw_ffn="${IW8MOD_IR_FLUSH_FRAG_NAN:-${SIL_IR_FLUSH_FRAG_NAN:-}}"
+    case "$raw_ffn" in
+      0|1) export SIL_IR_FLUSH_FRAG_NAN="$raw_ffn" ;;
+      *)   unset SIL_IR_FLUSH_FRAG_NAN ;;
+    esac
+
+    raw_stage_bc="${IW8MOD_STAGE_BC:-${SIL_STAGE_BC:-1}}"
+    if [ "$D3DM_BOUNDS_CHECK" != 0 ] && [ "$raw_stage_bc" != 0 ]; then
+      iw8_eff_stage_bc=1
+      export SIL_STAGE_BC=1
+      export SIL_BC_STAGE_MASK="${IW8MOD_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
+    else
+      export SIL_STAGE_BC=0
+      unset SIL_BC_STAGE_MASK
+    fi
+
+    # Compute-only coherent (coh=0x100) removes device_coherent L1 cache bypass
+    # from Graphics VS/FS shaders on Verdansk 1.44 / 1.38.3 (+30% skydive,
+    # 100% pixel-clean, 0 AGX warnings); opt out via IW8MOD_IR_COHERENT_MASK=off.
+    raw_coh="${IW8MOD_IR_COHERENT_MASK:-${SIL_IR_COHERENT_MASK:-$coh_default}}"
+    case "$raw_coh" in
+      ''|off|OFF|default|DEFAULT|all|ALL)
+        unset SIL_IR_COHERENT_MASK
+        ;;
+      *)
+        export SIL_IR_COHERENT_MASK="$raw_coh"
+        ;;
+    esac
+
+    if [ "${D3DM_ENABLE_METALFX:-1}" != 0 ]; then
+      # Default MetalFX reactiveMaskMode=0 (off) when MetalFX & metal4-opt are
+      # active (parity with BO6/Cold War/MW4; live-verified -6% GPU & zero
+      # ghosting with NVIDIA DLSS Quality on Verdansk 1.44).
+      raw_rm="${IW8MOD_MTLFX_REACTIVE_MODE:-${SIL_MTLFX_REACTIVE_MODE:-0}}"
+      case "$raw_rm" in
+        0|1|2)
+          iw8_eff_rm="$raw_rm"
+          export SIL_MTLFX_REACTIVE_MODE="$iw8_eff_rm"
+          ;;
+        auto|AUTO)
+          iw8_eff_rm="0"
+          export SIL_MTLFX_REACTIVE_MODE="0"
+          ;;
+        *)
+          unset SIL_MTLFX_REACTIVE_MODE
+          ;;
+      esac
+    else
+      unset SIL_MTLFX_REACTIVE_MODE
+    fi
+
+    if [ -n "${IW8MOD_VRAM_BUDGET_MB:-}" ]; then
+      raw_vram_mb="$IW8MOD_VRAM_BUDGET_MB"
+    elif [ -n "${SIL_VRAM_BUDGET_MB:-}" ]; then
+      raw_vram_mb="$SIL_VRAM_BUDGET_MB"
+    elif [ -n "${mem_gb:-}" ]; then
+      if [ "$mem_gb" -le 12 ]; then
+        raw_vram_mb="3584"
+      elif [ "$mem_gb" -le 16 ]; then
+        raw_vram_mb="6144"
+      elif [ "$mem_gb" -le 20 ]; then
+        raw_vram_mb="8192"
+      fi
+    fi
+    case "$raw_vram_mb" in
+      ''|0|off|OFF|*[!0-9]*)
+        unset SIL_VRAM_BUDGET_MB
+        ;;
+      *)
+        if [ "$raw_vram_mb" -ge 2048 ] && [ "$raw_vram_mb" -le 131072 ]; then
+          iw8_eff_vram_cap="$raw_vram_mb"
+          export SIL_VRAM_BUDGET_MB="$iw8_eff_vram_cap"
+        else
+          unset SIL_VRAM_BUDGET_MB
+        fi
+        ;;
+    esac
+  else
+    unset SIL_STAGE_BC SIL_BC_STAGE_MASK SIL_IR_COHERENT_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB \
+          SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS SIL_IR_FLOAT_TO_UNORM SIL_IR_FLUSH_FRAG_NAN
+  fi
+
   local bc_tag=0 sn_tag=0 fi_tag=0 pi_tag=0 ov_tag="" ov_hash="" cache_suffix os_build
   [ "$D3DM_BOUNDS_CHECK" != 0 ] && bc_tag=1
   [ "$D3DM_SAMPLE_NAN_TO_ZERO" != 0 ] && sn_tag=1
@@ -1947,11 +1162,11 @@ sil_iw8_crossarch_metal() {
   [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && cache_suffix="${cache_suffix}.air1"
   [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && cache_suffix="${cache_suffix}.reassoc1"
   [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && cache_suffix="${cache_suffix}.hoist1"
+  case "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" in 0|1) cache_suffix="${cache_suffix}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}" ;; esac
   case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) cache_suffix="${cache_suffix}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
   case "${D3DM_LOD_BIAS:-}" in 0|1) cache_suffix="${cache_suffix}.ldb${D3DM_LOD_BIAS}" ;; esac
   if [ "${IW8MOD_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
-    declare -F sil_dx12_norm_mask >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
-    if [ "$D3DM_BOUNDS_CHECK" != 0 ] && [ "${SIL_STAGE_BC:-0}" != 0 ]; then
+    if [ "$iw8_eff_stage_bc" = 1 ]; then
       local eff_sbm_tag="100"
       if [ -n "${SIL_BC_STAGE_MASK:-}" ] && declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
         eff_sbm_tag=$(sil_dx12_norm_mask "$SIL_BC_STAGE_MASK" sbm)
@@ -1967,6 +1182,7 @@ sil_iw8_crossarch_metal() {
     case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) cache_suffix="${cache_suffix}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
     case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) cache_suffix="${cache_suffix}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac
     case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) cache_suffix="${cache_suffix}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
+    case "${SIL_IR_FLUSH_FRAG_NAN:-}" in 0|1) cache_suffix="${cache_suffix}.ffn${SIL_IR_FLUSH_FRAG_NAN}" ;; esac
     if [ -n "${SIL_IR_COHERENT_MASK:-}" ]; then
       local eff_coh_tag=""
       eff_coh_tag=$(sil_dx12_norm_mask "$SIL_IR_COHERENT_MASK" stage)
@@ -1981,7 +1197,7 @@ sil_iw8_crossarch_metal() {
           local eff_cms_tag=""
           eff_cms_tag=$(sil_dx12_norm_mask "$SIL_IR_COMPAT_STAGE_MASK" stage3)
           case "$eff_cms_tag" in
-            ""|1fe) ;;
+            ""|all|1fe|1ff|01fe|01ff) ;;
             *) cache_suffix="${cache_suffix}.cms${eff_cms_tag}" ;;
           esac
         fi
@@ -1991,59 +1207,7 @@ sil_iw8_crossarch_metal() {
   os_build=$(sil_iw8_os_build)
   [ -n "$os_build" ] && cache_suffix="${cache_suffix}.os${os_build}"
   export DIRHELPER_USER_DIR_SUFFIX="$cache_suffix"
-  export WINE_METAL_MAX_DRAWABLES="${iw8_drawables:-2}"
-}
-
-# Keep Rosetta Metal caches isolated when shader guards are active so guarded
-# builds never reuse stale unguarded shader pipelines.
-sil_iw8_rosetta_metal() {
-  local mtl4_def="${1:-}" guard_default=0 precise=1 gen="${chip_gen:-1}"
-  local fast_ir="${IW8MOD_D3DM_FAST_IR:-${IW8MOD_FAST_IR:-0}}"
-  if [ -z "$mtl4_def" ]; then
-    mtl4_def=0
-    [ "$(sil_iw8_macos_major)" -ge 27 ] && mtl4_def=1
-  fi
-  [[ "$gen" =~ ^[0-9]+$ ]] || gen=1
-  if [ "${iw8_profile_version:-}" = 1.44.0 ] || [ "${iw8_profile_version:-}" = 1.38.3 ] || [ "$gen" -ge 2 ]; then
-    # Verdansk 1.44 and M2/M3/M4/M5+ GPUs (Apple8+, where D3DMetal enables
-    # IRCompilerEnableShaderDetection) keep Apple's D3DMetal bounds/NaN/Inf
-    # defaults on so non-finite compute and texture samples cannot blow out
-    # HDR bloom or temporal AA; M1 (Apple7) 1.64/1.67 stays untouched.
-    guard_default=1
-  fi
-  if [ "$fast_ir" != 0 ]; then
-    guard_default=0
-    precise=0
-  fi
-  export D3DM_MTL4="${IW8MOD_D3DM_MTL4:-$mtl4_def}"
-  export D3DM_BOUNDS_CHECK="${IW8MOD_D3DM_BOUNDS_CHECK:-$guard_default}"
-  export D3DM_SAMPLE_NAN_TO_ZERO="${IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO:-$guard_default}"
-  export D3DM_FLUSH_POS_INF_TO_NAN="${IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN:-$guard_default}"
-  export D3DM_POSITION_INVARIANCE="${IW8MOD_D3DM_POSITION_INVARIANCE:-$precise}"
-  export MW19_FLUSH_FRAG_NAN="${IW8MOD_FLUSH_FRAG_NAN:-${MW19_FLUSH_FRAG_NAN:-$precise}}"
-  # Keep BO7's LLVM/AIR overrides unset by default on IW8 (2019 DX12 shaders):
-  # live Rebirth Island / Caldera bisection showed those flags corrupt IW8
-  # terrain and lighting shaders. Leave them absent unless explicitly requested.
-  if [ "${IW8MOD_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$IW8MOD_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
-  if [ "${IW8MOD_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$IW8MOD_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
-  if [ "${IW8MOD_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$IW8MOD_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
-  local bc_tag=0 sn_tag=0 fi_tag=0 pi_tag=0 fnf_tag=0 cache_suffix os_build
-  [ "$D3DM_BOUNDS_CHECK" != 0 ] && bc_tag=1
-  [ "$D3DM_SAMPLE_NAN_TO_ZERO" != 0 ] && sn_tag=1
-  [ "$D3DM_FLUSH_POS_INF_TO_NAN" != 0 ] && fi_tag=1
-  [ "$D3DM_POSITION_INVARIANCE" != 0 ] && pi_tag=1
-  [ "$MW19_FLUSH_FRAG_NAN" != 0 ] && fnf_tag=1
-  cache_suffix="$iw8_cache_id.rosetta.mtl${D3DM_MTL4}.bc${bc_tag}.nan${sn_tag}${fi_tag}.pi${pi_tag}.fnf${fnf_tag}"
-  [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && cache_suffix="${cache_suffix}.air1"
-  [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && cache_suffix="${cache_suffix}.reassoc1"
-  [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && cache_suffix="${cache_suffix}.hoist1"
-  case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) cache_suffix="${cache_suffix}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
-  case "${D3DM_LOD_BIAS:-}" in 0|1) cache_suffix="${cache_suffix}.ldb${D3DM_LOD_BIAS}" ;; esac
-  os_build=$(sil_iw8_os_build)
-  [ -n "$os_build" ] && cache_suffix="${cache_suffix}.os${os_build}"
-  export DIRHELPER_USER_DIR_SUFFIX="$cache_suffix"
-  export WINE_METAL_MAX_DRAWABLES="${iw8_drawables:-2}"
-  unset D3DM_EXE_OVERRIDE
+  export WINE_METAL_MAX_DRAWABLES="${iw8_drawables:-3}"
 }
 
 # Log Wine sc operations cleanly without holding a pipe open if a Wine service
@@ -2079,41 +1243,70 @@ sil_iw8_crossarch_sc() {   # <wine> <log_file> <verb> <service> [arguments...]
   return "$rc"
 }
 
-# Gate Rosetta wz144 machine-code guards on the verified Verdansk 1.44.0 binary
-# (matching kit/tools/iw8-crossarch-abi.sh).
-sil_iw8_rosetta_wz144() {
-  local exe="${1:-${iw8_dir:+$iw8_dir/${iw8_exe_name:-ModernWarfare.exe}}}"
-  local expected="742af29b060f94c3ff22b8c638455f927721836aee4c6b80f3525c2e633db997"
-  if [ "${iw8_profile_version:-}" != 1.44.0 ] || [ -z "$exe" ] || [ ! -f "$exe" ]; then
-    printf '0\n'
-    return 0
-  fi
-  if ! declare -F sil_digest_file >/dev/null 2>&1; then
-    if [ -f "$kit/tools/digest.sh" ]; then
-      . "$kit/tools/digest.sh"
-    else
-      printf '0\n'
-      return 0
-    fi
-  fi
-  if [ "$(sil_digest_file "$exe" 2>/dev/null || true)" = "$expected" ]; then
-    printf '1\n'
-  else
-    printf '0\n'
-  fi
-}
-
 # Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 lane
-# for IW8-Mod (1.44 / 1.64 / 1.67). Strictly isolated in prefix-iw8-crossarch.
+# for IW8-Mod (1.44 / 1.38.3 / 1.64 / 1.67). Strictly isolated in
+# prefix-iw8-crossarch{,-144,-138}.
 sil_iw8_crossarch_play() {
+  sil_iw8_check_platform || die "$iw8_error"
+  mkdir -p "$home/cache" "$iw8_ca_cache" "$iw8_ca_logs" "$home/logs"
+
+  # Script-scoped so Bash 3.2 EXIT traps still see them after die() or signals unwind locals.
+  iw8_lock_held=0
+  dm_pid="" dm_switched=0 drv_name="" has_drv=0 _iw8_ca_cleaned=0 wine_bin=""
+  dm_bin=""
+  gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
+
+  sil_ca_acquire_lock "$iw8_ca_cache/launch.pid" "IW8-Mod (Warzone) is already starting or running."
+  iw8_lock_held=1
+
+  sil_iw8_start_ca_wineserver() {
+    local mlog=0 mtarget="/dev/null"
+    if [ "${IW8MOD_MSYNC_LOG:-0}" != 0 ]; then
+      mlog=1
+      mtarget="${1:-/dev/null}"
+    fi
+    sil_ca_start_wineserver "${WINESERVER:-}" -p60 "$kit/payload/mw4/libmw4-msync-vmmap.dylib" "${IW8MOD_MSYNC_FIX:-1}" "$mtarget" "$mlog" || true
+  }
+
+  sil_iw8_stop_ca_wineserver() {
+    sil_ca_stop_wineserver "${1:-${WINESERVER:-}}"
+  }
+
+  cleanup_iw8_crossarch() {
+    [ "${_iw8_ca_cleaned:-0}" = 1 ] && return 0
+    _iw8_ca_cleaned=1
+    trap - EXIT INT TERM
+    unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
+    # Restore HiDPI desktop & gamma BEFORE stopping driver service / wineserver.
+    sil_dx12_display_restore "${dm_bin:-}" "${gpctl:-}" "${home:-}" "$kit" "${dm_pid:-}" "${dm_switched:-0}"
+    if [ "${has_drv:-0}" = 1 ] && [ -n "${drv_name:-}" ] && [ -x "${wine_bin:-}" ]; then
+      WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
+        "$wine_bin" sc stop "$drv_name" </dev/null >/dev/null 2>&1 || true
+      sleep 0.2
+    fi
+    if [ -n "${WINESERVER:-}" ] && [ -x "$WINESERVER" ]; then
+      sil_iw8_stop_ca_wineserver "$WINESERVER"
+    fi
+    [ -n "${iw8_dir:-}" ] && sil_iw8_clear_lock "$iw8_dir"
+    if [ -n "${iw8_ca_prefix:-}" ]; then
+      rm -f -- "$iw8_ca_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/report/~crash 2>/dev/null || true
+    fi
+    if [ "${iw8_lock_held:-0}" = 1 ]; then
+      sil_ca_release_lock "$iw8_ca_cache/launch.pid"
+      iw8_lock_held=0
+    fi
+  }
+  trap cleanup_iw8_crossarch EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
   sil_iw8_crossarch_ensure_engine || die "Could not prepare Native ARM64 CrossArchitecture + Apple GPTK 4 engine for IW8-Mod."
   . "$kit/tools/digest.sh" || die "Missing file integrity helpers."
-  mkdir -p "$iw8_ca_prefix" "$iw8_ca_cache" "$iw8_ca_logs" "$home/logs"
+  mkdir -p "$iw8_ca_prefix"
 
   # Never leak Rosetta FrameGen, Rosetta NOP/audio dylibs, or base engine CX_ROOT into ARM64 CrossArch
-  unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE CX_ROOT WINELOADER ROSETTA_ADVERTISE_AVX
+  unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE CX_ROOT WINELOADER ROSETTA_ADVERTISE_AVX D3DM_MAX_FPS
 
-  # Script-scoped so Bash 3.2 EXIT traps still see wine_bin after die() or signals unwind locals.
   wine_bin="$iw8_ca_engine/bin/wine"
   export PATH="$iw8_ca_engine/bin:$PATH"
   export WINEPREFIX="$iw8_ca_prefix"
@@ -2126,21 +1319,11 @@ sil_iw8_crossarch_play() {
   export GST_REGISTRY_1_0="$iw8_ca_cache/gstreamer-registry.bin"
   export WINEDEBUG="${WINEDEBUG:--all}"
 
-  # Force Apple GPTK 4 DX12/DXGI/NVNGX builtins so MW 1.64's bundled Win7
-  # D3D12On7 d3d12.dll is never loaded; game-dir CRT overrides are appended
-  # after wineboot/regedit/sc so system tools keep stock Wine builtins.
-  export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;version=n,b;powrprof=n,b;discord_game_sdk=n,b;steam_api64=n,b;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
-
-  # Start persistent ARM64 wineserver with the msync mach_vm_map recovery shim
-  # so uninitialized stack hints in wineserver's msync_alloc_shm() never kill
-  # wineserver mid-match (which strands Warzone threads in msync_wait_multiple).
-  sil_iw8_start_ca_wineserver() {
-    sil_ca_start_wineserver "${WINESERVER:-}" -p60 "$kit/payload/mw4/libmw4-msync-vmmap.dylib" "${IW8MOD_MSYNC_FIX:-1}" "${1:-/dev/null}" 1 || true
-  }
-
-  sil_iw8_stop_ca_wineserver() {
-    sil_ca_stop_wineserver "${1:-${WINESERVER:-}}"
-  }
+  # Force Apple GPTK 4 DX12/DXGI/NVNGX and ARM64EC ucrtbase builtins so WZ 1.44 /
+  # MW 1.64's game-root Win7 D3D12On7 d3d12.dll and x86_64 ucrtbase.dll are never
+  # loaded; game-dir MSVC CRT overrides are appended after wineboot/regedit/sc so
+  # system tools keep stock Wine builtins.
+  export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;version=n,b;powrprof=n,b;discord_game_sdk=n,b;steam_api64=n,b;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi,ucrtbase=b"
 
   [ -f "$kit/tools/crossarch-prefix.sh" ] && . "$kit/tools/crossarch-prefix.sh"
   local prefix_fresh=0
@@ -2157,9 +1340,8 @@ sil_iw8_crossarch_play() {
     "$WINESERVER" -w < /dev/null >> "$home/logs/iw8mod-crossarch-wineboot.log" 2>&1 || true
   fi
 
-  # Keep Documents prefix-local so macOS TCC never blocks MW19/IW8-Mod configs,
-  # and migrate existing storage.ini / players configs from prefix-iw8 or FEX once.
-  local udir ubase docs_dir src_ini src_players
+  # Keep Documents prefix-local so macOS TCC never blocks MW19/IW8-Mod configs.
+  local udir ubase docs_dir src_ini
   for udir in "$iw8_ca_prefix/drive_c/users"/*; do
     [ -d "$udir" ] || continue
     ubase="${udir##*/}"
@@ -2175,8 +1357,7 @@ sil_iw8_crossarch_play() {
     [ "$iw8_profile_version" != 1.44.0 ] && [ "$iw8_profile_version" != 1.38.3 ] || continue
     if [ ! -f "$docs_dir/iw8-mod/storage.ini" ]; then
       for src_ini in \
-        "$iw8_gptk4_prefix/drive_c/users/$ubase/Documents/iw8-mod/storage.ini" \
-        "$iw8_fex_prefix/drive_c/users/$ubase/Documents/iw8-mod/storage.ini" \
+        "$home/prefix-iw8/drive_c/users/$ubase/Documents/iw8-mod/storage.ini" \
         "$HOME/Documents/iw8-mod/storage.ini"
       do
         if [ -f "$src_ini" ]; then
@@ -2184,12 +1365,6 @@ sil_iw8_crossarch_play() {
           break
         fi
       done
-    fi
-    if [ ! -f "$docs_dir/Call of Duty Modern Warfare/players/config.cfg" ]; then
-      src_players="$iw8_gptk4_prefix/drive_c/users/$ubase/Documents/Call of Duty Modern Warfare/players"
-      if [ -d "$src_players" ] && [ -f "$src_players/config.cfg" ]; then
-        /usr/bin/ditto "$src_players" "$docs_dir/Call of Duty Modern Warfare/players" 2>/dev/null || true
-      fi
     fi
   done
 
@@ -2258,6 +1433,7 @@ Windows Registry Editor Version 5.00
 "nvapi64"="builtin"
 "nvngx"="builtin"
 "_nvngx"="builtin"
+"ucrtbase"="builtin"
 
 [HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion]
 "CurrentBuild"="19045"
@@ -2333,37 +1509,13 @@ REG
 
   local mem_gb gpu_cores pcores chip_gen gpu_tier workers vram_scale tex_res shadow_res render_res aa_mode cfg_w cfg_h target_res
   local iw8_drawables
-  dm_bin=""
-  sil_iw8_gptk4_tune_prefix "$iw8_ca_prefix" ".sil-iw8-ca-hw" 1
+  sil_iw8_tune_prefix "$iw8_ca_prefix" ".sil-iw8-ca-hw" 1
 
   sil_iw8_clear_lock "$iw8_dir"
   rm -f -- "$iw8_ca_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/report/~crash 2>/dev/null || true
 
-  # Script-scoped so Bash 3.2 EXIT traps still see them after die() or signals unwind locals.
-  dm_pid="" dm_switched=0 drv_name="" has_drv=0 _iw8_ca_cleaned=0
-  gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
-  cleanup_iw8_crossarch() {
-    [ "${_iw8_ca_cleaned:-0}" = 1 ] && return 0
-    _iw8_ca_cleaned=1
-    trap - EXIT INT TERM
-    unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
-    # Restore HiDPI desktop & gamma BEFORE stopping driver service / wineserver.
-    sil_dx12_display_restore "${dm_bin:-}" "${gpctl:-}" "${home:-}" "$kit" "${dm_pid:-}" 1
-    if [ "${has_drv:-0}" = 1 ] && [ -n "${drv_name:-}" ] && [ -x "${wine_bin:-}" ]; then
-      WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
-        "$wine_bin" sc stop "$drv_name" </dev/null >/dev/null 2>&1 || true
-      sleep 0.2
-    fi
-    sil_iw8_stop_ca_wineserver "$WINESERVER"
-    sil_iw8_clear_lock "${iw8_dir:-}"
-    rm -f -- "$iw8_ca_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/report/~crash 2>/dev/null || true
-  }
-  trap cleanup_iw8_crossarch EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-
   if [ -x "$dm_bin" ] && [ "$target_res" != "none" ]; then
-    sil_dx12_display_hold "$dm_bin" "$cfg_w" "$cfg_h" "$home/logs/displaymode.log" "" $$ w
+    sil_dx12_display_hold "$dm_bin" "$cfg_w" "$cfg_h" "$home/logs/displaymode.log" "IW8-Mod" $$ wh
   fi
 
   # Export SDL2 controller hints (background GCController delivery + Input Monitoring probe)
@@ -2405,12 +1557,10 @@ REG
     fi
   fi
 
-  # Export Apple GPTK 4 (Metal + MetalFX Temporal) + verified LLVM/AIR flags +
-  # isolated Metal shader cache + direct-scanout drawables + macOS Game Mode.
+  # Export Apple GPTK 4 (Metal + MetalFX Temporal) + isolated Metal shader cache
+  # + Direct Scanout drawables + macOS Game Mode.
   export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
   export CX_APPLEGPTK_LIBD3DSHARED_PATH="$iw8_ca_engine/lib/external/libd3dshared.dylib"
-  local flush_frag_nan
-  sil_iw8_crossarch_metal
   export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
   export D3DM_ENABLE_METALFX="${IW8MOD_METALFX:-1}"
   if [ "$D3DM_ENABLE_METALFX" != "0" ] && ! sil_iw8_has_metalfx_dll "aarch64-windows" "$iw8_gptk4_dir" "$sys32"; then
@@ -2420,6 +1570,8 @@ REG
       "$(date +%FT%T)" >> "$iw8_log" 2>/dev/null || true
   fi
   export D3DM_NVNGX_PATH="C:\\windows\\system32"
+  local flush_frag_nan iw8_eff_stage_bc=0 iw8_eff_rm="" iw8_eff_vram_cap=""
+  sil_iw8_crossarch_metal
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${IW8MOD_HUD:-0}}"
   sil_dx12_gamemode on "$gpctl"
 
@@ -2436,14 +1588,70 @@ REG
     iw8_args+=($GAME_ARGS)
   fi
 
+  local rc=0 ca_nop_dylib="$kit/payload/mw19/libmw19-crossarch-arm64.dylib"
+  local reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-arm64.dylib"
+  local ds_dylib="$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib"
+  local sc_dylib="$kit/payload/dx12/libdx12-shader-cache-arm64.dylib"
+  local m4_opt_dylib="$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
+  local eff_sc_cap="${IW8MOD_MTL_CACHE_CAP_GB:-${SIL_MTL_CACHE_CAP_GB:-4}}"
+  local eff_bink_fix="${IW8MOD_BINK_FIX:-${MW19_BINK_FIX:-1}}"
+  local eff_mic="${IW8MOD_MIC_CAPTURE:-0}"
+  local eff_ds=0 eff_sc=0 eff_m4opt=0
+  local iw8_dyld="" ca_abi="" want_abi=""
+
+  cd "$iw8_ca_prefix/drive_c/iw8mod" || die "Could not enter IW8-Mod game folder."
+
   local session_log="$iw8_ca_logs/$(date +%Y%m%dT%H%M%S)-crossarch-$$.log"
-  local gptk4_ver mtl_ver=3
+  local gptk4_ver mtl_ver=3 ctrl_summary
   gptk4_ver=$(sil_iw8_gptk4_version)
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
-  local ctrl_summary
   ctrl_summary=$(sil_ca_controller_log_summary "$iw8_ca_engine")
-  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir build=${iw8_build_version:-unknown} manifest=${iw8_manifest_state:-missing} discord_dll=${iw8_discord_state:-absent} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${iw8_args[*]:-}" >> "$iw8_log"
+
+  if [ "${IW8MOD_CROSSARCH_NOP:-1}" != 0 ] && [ -f "$ca_nop_dylib" ]; then
+    case "$iw8_profile_version" in
+      1.44.0) want_abi=wz144 ;;
+      1.38.3) want_abi=wz138 ;;
+    esac
+    if [ -n "$want_abi" ]; then
+      . "$kit/tools/iw8-crossarch-abi.sh" || die "Missing ARM64EC compatibility check."
+      ca_abi=$(sil_iw8_crossarch_abi "$want_abi" "$iw8_exe_name" "$iw8_ca_engine")
+    fi
+    iw8_dyld="$ca_nop_dylib"
+  fi
+  if [ "${IW8MOD_REFLEX_SLEEP:-1}" != 0 ] && [ "${SIL_REFLEX_SLEEP:-1}" != 0 ] && [ -f "$reflex_dylib" ]; then
+    iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$reflex_dylib"
+  fi
+  if [ "${IW8MOD_DIRECT_SCANOUT:-1}" != 0 ] && [ "${SIL_DIRECT_SCANOUT:-1}" != 0 ] && [ -f "$ds_dylib" ]; then
+    eff_ds=1
+    iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$ds_dylib"
+  fi
+  if [ "$eff_sc_cap" != 0 ] && [ "${SIL_MTL_CACHE_CAP_GB:-4}" != 0 ] && [ -f "$sc_dylib" ]; then
+    eff_sc=1
+    iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$sc_dylib"
+  fi
+  if [ "${IW8MOD_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] && [ -f "$m4_opt_dylib" ] &&
+     { [ "$iw8_eff_stage_bc" = 1 ] || [ -n "$iw8_eff_vram_cap" ] || [ -n "$iw8_eff_rm" ] ||
+       [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}${SIL_IR_UNALIGNED_TYPED:-}${SIL_IR_REDUCE_SINCOS:-}${SIL_IR_FLOAT_TO_UNORM:-}${SIL_IR_FLUSH_FRAG_NAN:-}${SIL_IR_COHERENT_MASK:-}${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; }; then
+    eff_m4opt=1
+    iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$m4_opt_dylib"
+    export SIL_METAL4_OPT_EXE="${SIL_METAL4_OPT_EXE:-ModernWarfare.exe}"
+  fi
+
+  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir build=${iw8_build_version:-unknown} manifest=${iw8_manifest_state:-missing} discord_dll=${iw8_discord_state:-absent} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} coh=${SIL_IR_COHERENT_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ds=${eff_ds} sc=${eff_sc} m4opt=${eff_m4opt} rm=${iw8_eff_rm:-off} vram_cap=${iw8_eff_vram_cap:-off} mic=${eff_mic} binkfix=${eff_bink_fix} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${iw8_args[*]:-}" >> "$iw8_log"
   printf 'session log: %s\n' "$session_log" >> "$iw8_log"
+  case "${IW8MOD_ENGINE:-auto}" in
+    auto|crossarch|arm64|'') ;;
+    *) printf '%s NOTE: Ignoring deprecated IW8MOD_ENGINE=%s (IW8-Mod is CrossArchitecture-only on macOS 27+).\n' "$(date +%FT%T)" "$IW8MOD_ENGINE" >> "$iw8_log" ;;
+  esac
+  if [ "${IW8MOD_GPTK4:-1}" = 0 ] || [ "${IW8MOD_FEX:-0}" = 1 ]; then
+    printf '%s NOTE: Ignoring deprecated IW8MOD_GPTK4/IW8MOD_FEX override (IW8-Mod is CrossArchitecture-only on macOS 27+).\n' "$(date +%FT%T)" >> "$iw8_log"
+  fi
+  if [ -n "$want_abi" ]; then
+    printf 'ARM64EC profile=%s want=%s bounds=%s sample_nan=%s flush_inf=%s\n' "${ca_abi:-standard}" "$want_abi" "$D3DM_BOUNDS_CHECK" "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" >> "$iw8_log"
+    sil_iw8_warn_gptk4_compat "$gptk4_ver" "$iw8_log" 1 "$ca_abi"
+  else
+    sil_iw8_warn_gptk4_compat "$gptk4_ver" "$iw8_log" 0 ""
+  fi
   if [ "${iw8_discord_state:-}" = themida ]; then
     printf '==> %s\n' "Warning: discord_game_sdk.dll appears Themida-packed and may stall startup on macOS."
     printf 'WARNING: discord_game_sdk.dll appears Themida-packed and may stall startup.\n' >> "$iw8_log"
@@ -2456,62 +1664,33 @@ REG
   else
     printf '==> %s\n' "Starting MW2019 Warzone (IW8-Mod · Native ARM64 CrossArchitecture + Apple GPTK 4 Metal ${mtl_ver})…"
   fi
-  local rc=0 ca_nop_dylib="$kit/payload/mw19/libmw19-crossarch-arm64.dylib"
-  local reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-arm64.dylib"
-  local ds_dylib="$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib"
-  local sc_dylib="$kit/payload/dx12/libdx12-shader-cache-arm64.dylib"
-  local eff_sc_cap="${IW8MOD_MTL_CACHE_CAP_GB:-${SIL_MTL_CACHE_CAP_GB:-4}}"
-  local iw8_dyld="" ca_abi="" want_abi=""
   sil_iw8_watch_settings iw8mod "$wine_bin" "$iw8_log" "$iw8_profile_version"
-  cd "$iw8_ca_prefix/drive_c/iw8mod" || die "Could not enter IW8-Mod game folder."
-  if [ "${IW8MOD_CROSSARCH_NOP:-1}" != 0 ] && [ -f "$ca_nop_dylib" ]; then
-    case "$iw8_profile_version" in
-      1.44.0) want_abi=wz144 ;;
-      1.38.3) want_abi=wz138 ;;
-    esac
-    if [ -n "$want_abi" ]; then
-      . "$kit/tools/iw8-crossarch-abi.sh" || die "Missing ARM64EC compatibility check."
-      ca_abi=$(sil_iw8_crossarch_abi "$want_abi" "$iw8_exe_name" "$iw8_ca_engine")
-      printf 'ARM64EC profile=%s want=%s bounds=%s sample_nan=%s flush_inf=%s\n' "${ca_abi:-standard}" "$want_abi" "$D3DM_BOUNDS_CHECK" "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" >> "$iw8_log"
-      sil_iw8_warn_gptk4_compat "$gptk4_ver" "$iw8_log" 1 "$ca_abi"
-    else
-      sil_iw8_warn_gptk4_compat "$gptk4_ver" "$iw8_log" 0 ""
-    fi
-    iw8_dyld="$ca_nop_dylib"
-  else
-    sil_iw8_warn_gptk4_compat "$gptk4_ver" "$iw8_log" 0 ""
+
+  local iw8_attempt=1 game_debug="$WINEDEBUG"
+  if [ "$game_debug" = "-all" ]; then
+    game_debug="-all,err+virtual,err+seh"
   fi
-  if [ "${IW8MOD_REFLEX_SLEEP:-1}" != 0 ] && [ "${SIL_REFLEX_SLEEP:-1}" != 0 ] && [ -f "$reflex_dylib" ]; then
-    iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$reflex_dylib"
-  fi
-  if [ "${IW8MOD_DIRECT_SCANOUT:-1}" != 0 ] && [ "${SIL_DIRECT_SCANOUT:-1}" != 0 ] && [ -f "$ds_dylib" ]; then
-    iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$ds_dylib"
-  fi
-  if [ "$eff_sc_cap" != 0 ] && [ "${SIL_MTL_CACHE_CAP_GB:-4}" != 0 ] && [ -f "$sc_dylib" ]; then
-    iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$sc_dylib"
-  fi
-  local m4_opt_dylib="$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
-  if [ "${IW8MOD_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] && [ -f "$m4_opt_dylib" ] &&
-     { [ "${SIL_STAGE_BC:-0}" != 0 ] || [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}${SIL_IR_UNALIGNED_TYPED:-}${SIL_IR_REDUCE_SINCOS:-}${SIL_IR_FLOAT_TO_UNORM:-}${SIL_IR_COHERENT_MASK:-}${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; }; then
-    iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$m4_opt_dylib"
-    export SIL_METAL4_OPT_EXE="${SIL_METAL4_OPT_EXE:-ModernWarfare.exe}"
-    export SIL_STAGE_BC="${SIL_STAGE_BC:-0}"
-  fi
-  local iw8_attempt=1
   : > "$session_log"
   while :; do
     rc=0
     if [ -n "$iw8_dyld" ]; then
-      SIL_REFLEX_APP=iw8mod SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$iw8_dyld" \
+      WINEDEBUG="$game_debug" SIL_REFLEX_APP=iw8mod SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" \
+        SIL_REFLEX_BOOST_ON_LL="${IW8MOD_REFLEX_BOOST_ON_LL:-${SIL_REFLEX_BOOST_ON_LL:-1}}" \
+        SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$iw8_dyld" \
+        IW8MOD_MIC_CAPTURE="$eff_mic" \
         MW19_SKIP_TESS="${IW8MOD_SKIP_TESS:-${MW19_SKIP_TESS:-1}}" \
-        MW19_BINK_FIX="${IW8MOD_BINK_FIX:-${MW19_BINK_FIX:-1}}" \
+        MW19_BINK_FIX="$eff_bink_fix" \
+        MW19_BINK_SYNC_ONLY="${IW8MOD_BINK_SYNC_ONLY:-${MW19_BINK_SYNC_ONLY:-0}}" \
         "$wine_bin" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} >> "$session_log" 2>&1 || rc=$?
     else
-      "$wine_bin" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} >> "$session_log" 2>&1 || rc=$?
+      WINEDEBUG="$game_debug" "$wine_bin" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} >> "$session_log" 2>&1 || rc=$?
     fi
-    if [ "$iw8_attempt" = 1 ] && [ "$rc" = 134 ] && sil_iw8_pre_metal_ca_abort "$session_log"; then
-      printf '==> %s\n' "IW8-Mod hit a pre-Metal CrossArchitecture abort (exit 134). Retrying once…"
-      printf 'pre-Metal CrossArchitecture abort (exit 134); retrying once\n' >> "$iw8_log"
+    if [ "$iw8_attempt" = 1 ] && {
+         { [ "$rc" = 134 ] && sil_iw8_pre_metal_ca_abort "$session_log"; } ||
+         { [ "$rc" = 5 ] && ! grep -qE '\[D3DMetal:|\[sil-mtl-cache\]' "$session_log" 2>/dev/null && grep -q 'Unhandled page fault' "$session_log" 2>/dev/null; };
+       }; then
+      printf '==> %s\n' "IW8-Mod hit a pre-Metal CrossArchitecture startup fault (exit $rc). Retrying once…"
+      printf 'pre-Metal CrossArchitecture startup fault (exit %s); retrying once\n' "$rc" >> "$iw8_log"
       printf '\n--- retry attempt 2 ---\n' >> "$session_log"
       iw8_attempt=2
       sleep 1
@@ -2543,521 +1722,4 @@ REG
     die "IW8-Mod (Warzone) exited unexpectedly (code $rc). See logs/iw8-gptk4/$(basename "$session_log")."
   fi
   return 0
-}
-
-# Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (D3DMetal 4) lane for IW8-Mod (Warzone):
-# Reuses Siliconium's proven MW2019 GPTK 4 engine architecture (kit/payload/bo7/native-wine/
-# + user-imported $home/cache/gptk4 + kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib)
-# inside an isolated staged engine ($home/cache/iw8-gptk4-engine) and $home/prefix-iw8,
-# keeping FEX + Mullion ($home/prefix-iw8-fex / sil_iw8_fex_play) 100% untouched as fallback.
-sil_iw8_gptk4_ensure_engine() {
-  local base="$home/engine"
-  if [ ! -x "$base/lib/wine/x86_64-unix/wine" ] || [ ! -x "$base/bin/wineserver" ]; then
-    printf '==> %s\n' "Installing Siliconium Wine engine (one-time setup)"
-    /bin/bash "$kit/install-engine.sh" || die "Could not install Siliconium Wine engine."
-  fi
-
-  local native_payload="$kit/payload/bo7/native-wine"
-  . "$kit/tools/native-wine.sh" || die "Missing native Wine helpers."
-  sil_native_prepare "$base" "$native_payload" "$iw8_gptk4_dir" "$iw8_gptk4_engine" \
-    ".sil-iw8-gptk4-sig" "IW8-Mod (Warzone)" || die "Could not prepare the IW8-Mod (Warzone) engine."
-}
-
-sil_iw8_gptk4_play() {
-  if [ "$(sil_iw8_resolve_engine)" = "crossarch" ]; then
-    sil_iw8_crossarch_play
-    return $?
-  fi
-  if ! sil_iw8_has_gptk4_rosetta; then
-    die "Apple GPTK 4 x86_64 Wine modules are missing for Rosetta 2 fallback. Re-import your Apple Developer GPTK 4 .dmg or use CrossArchitecture on macOS 27+."
-  fi
-  if [ ! -f "/Library/Apple/usr/libexec/oah/libRosettaRuntime" ]; then
-    die "Rosetta 2 is required for Native Rosetta 2 + Apple GPTK 4 fallback. Install Rosetta 2, use Native ARM64 CrossArchitecture on macOS 27+, or switch to FEX + Mullion."
-  fi
-  sil_iw8_gptk4_ensure_engine || die "Could not prepare Native Rosetta 2 + Apple GPTK 4 engine for IW8-Mod."
-  mkdir -p "$iw8_gptk4_prefix" "$iw8_gptk4_cache" "$iw8_gptk4_logs" "$home/logs"
-
-  unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE CX_ROOT
-
-  export WINEPREFIX="$iw8_gptk4_prefix"
-  export WINELOADER="$iw8_gptk4_engine/lib/wine/x86_64-unix/wine"
-  export WINESERVER="$iw8_gptk4_engine/bin/wineserver"
-  export WINEDLLPATH="$iw8_gptk4_engine/lib/wine"
-  export WINEARCH=win64
-  export WINEESYNC=1
-  export WINEMSYNC=1
-  if [ "${IW8MOD_AVX:-1}" != 0 ]; then
-    export ROSETTA_ADVERTISE_AVX=1
-  fi
-  export WINE_MAC_MOUSELOOK="${WINE_MAC_MOUSELOOK:-2}"
-  export GST_PLUGIN_SYSTEM_PATH_1_0="$iw8_gptk4_engine/lib64/gstreamer-1.0"
-  export GST_PLUGIN_PATH_1_0=""
-  export GST_REGISTRY_1_0="$iw8_gptk4_cache/gstreamer-registry.bin"
-  export WINEDLLOVERRIDES="winemenubuilder.exe=d;dxdiag.exe=d;ci=n;version=n,b;powrprof=n,b;discord_game_sdk=n,b;steam_api64=n,b;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
-  export WINEDEBUG="${WINEDEBUG:--all}"
-
-  if [ ! -f "$iw8_gptk4_prefix/system.reg" ] || [ ! -d "$iw8_gptk4_prefix/drive_c/windows/system32" ]; then
-    printf '==> %s\n' "Preparing Wine prefix for IW8-Mod (Warzone · Apple GPTK 4)"
-    WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
-      "$WINELOADER" wineboot --init < /dev/null > "$home/logs/iw8mod-gptk4-wineboot.log" 2>&1 ||
-      die "Failed to initialize IW8-Mod Wine prefix (see logs/iw8mod-gptk4-wineboot.log)."
-    "$WINESERVER" -w 2>/dev/null || true
-  fi
-
-  local udir docs_dir
-  for udir in "$iw8_gptk4_prefix/drive_c/users"/*; do
-    [ -d "$udir" ] || continue
-    case "${udir##*/}" in Public) continue ;; esac
-    docs_dir="$udir/Documents"
-    if [ -L "$docs_dir" ]; then
-      rm -f "$docs_dir" && mkdir -p "$docs_dir/iw8-mod" \
-        "$docs_dir/Call of Duty Modern Warfare/players" \
-        "$docs_dir/Call of Duty Modern Warfare ($iw8_profile_version)/players"
-      if [ "$iw8_profile_version" != 1.44.0 ] && [ "$iw8_profile_version" != 1.38.3 ] && [ -f "$HOME/Documents/iw8-mod/storage.ini" ] && [ ! -f "$docs_dir/iw8-mod/storage.ini" ]; then
-        cp "$HOME/Documents/iw8-mod/storage.ini" "$docs_dir/iw8-mod/storage.ini" 2>/dev/null || true
-      fi
-    else
-      mkdir -p "$docs_dir/iw8-mod" \
-        "$docs_dir/Call of Duty Modern Warfare/players" \
-        "$docs_dir/Call of Duty Modern Warfare ($iw8_profile_version)/players"
-    fi
-  done
-
-  sil_iw8_link_game "$iw8_gptk4_prefix" || die "Could not safely link the selected IW8-Mod folder."
-
-  local sys32="$iw8_gptk4_prefix/drive_c/windows/system32"
-  mkdir -p "$sys32"
-  if [ -f "$iw8_gptk4_engine/lib/wine/x86_64-windows/dwmapi.dll" ]; then
-    cmp -s "$iw8_gptk4_engine/lib/wine/x86_64-windows/dwmapi.dll" "$sys32/dwmapi.dll" 2>/dev/null ||
-      cp -f "$iw8_gptk4_engine/lib/wine/x86_64-windows/dwmapi.dll" "$sys32/dwmapi.dll"
-  fi
-  if [ -f "$iw8_gptk4_engine/lib/wine/x86_64-windows/hid.dll" ]; then
-    cmp -s "$iw8_gptk4_engine/lib/wine/x86_64-windows/hid.dll" "$sys32/hid.dll" 2>/dev/null ||
-      cp -f "$iw8_gptk4_engine/lib/wine/x86_64-windows/hid.dll" "$sys32/hid.dll"
-  fi
-  local mod_name mod_src
-  for mod_name in ci.dll bcrypt.dll; do
-    mod_src="$kit/payload/bo7/native-wine/x86_64-windows/$mod_name"
-    [ -f "$mod_src" ] || continue
-    cmp -s "$mod_src" "$sys32/$mod_name" 2>/dev/null || cp -f "$mod_src" "$sys32/$mod_name"
-  done
-  local dll bn
-  for dll in "$iw8_gptk4_dir/wine/x86_64-windows"/*.dll; do
-    [ -f "$dll" ] || continue
-    bn=$(basename "$dll")
-    [ "$bn" = "nvngx-on-metalfx.dll" ] && continue
-    cmp -s "$dll" "$sys32/$bn" 2>/dev/null || cp -f "$dll" "$sys32/$bn"
-  done
-  if [ -f "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" ]; then
-    cmp -s "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$sys32/nvngx.dll" 2>/dev/null ||
-      cp -f "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$sys32/nvngx.dll"
-    cmp -s "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$sys32/_nvngx.dll" 2>/dev/null ||
-      cp -f "$iw8_gptk4_dir/wine/x86_64-windows/nvngx-on-metalfx.dll" "$sys32/_nvngx.dll"
-  fi
-
-  local reg_file="$iw8_gptk4_prefix/drive_c/iw8-gptk4-setup.reg"
-  cat > "$reg_file" <<'REG'
-Windows Registry Editor Version 5.00
-
-[HKEY_CURRENT_USER\Software\Wine\Mac Driver]
-"AllowSetGamma"=dword:00000000
-"CaptureDisplaysForFullscreen"="n"
-"RetinaMode"="n"
-
-[HKEY_CURRENT_USER\Software\Wine\DllOverrides]
-"ci"="native"
-"d3d10"="builtin"
-"d3d11"="builtin"
-"d3d12"="builtin"
-"d3d12core"="builtin"
-"dxgi"="builtin"
-"nvapi64"="builtin"
-"nvngx"="builtin"
-"_nvngx"="builtin"
-
-[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion]
-"CurrentBuild"="19045"
-"CurrentBuildNumber"="19045"
-
-[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\GraphicsDrivers]
-"HwSchMode"=dword:00000002
-"TdrDelay"=dword:0000001e
-"TdrDdiDelay"=dword:0000001e
-
-[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus]
-"DisableHidraw"=dword:00000001
-"Enable SDL"=dword:00000001
-"Map Controllers"=dword:00000001
-
-[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/05c4]
-"Hidraw"=dword:00000000
-
-[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/09cc]
-"Hidraw"=dword:00000000
-
-[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/0ba0]
-"Hidraw"=dword:00000000
-
-[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/0ce6]
-"Hidraw"=dword:00000000
-
-[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\054c/0df2]
-"Hidraw"=dword:00000000
-
-[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/2006]
-"Hidraw"=dword:00000000
-
-[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/2007]
-"Hidraw"=dword:00000000
-
-[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/2008]
-"Hidraw"=dword:00000000
-
-[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/2009]
-"Hidraw"=dword:00000000
-
-[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/200e]
-"Hidraw"=dword:00000000
-REG
-  local pre_reg_sig
-  pre_reg_sig=$(cat "$iw8_gptk4_prefix/.sil-iw8-gptk4-reg-sig" 2>/dev/null || true)
-  sil_native_registry "$reg_file" "$iw8_gptk4_prefix/.sil-iw8-gptk4-reg-sig" "iw8mod-gptk4-wineboot.log"
-  if [ "$(cat "$iw8_gptk4_prefix/.sil-iw8-gptk4-reg-sig" 2>/dev/null || true)" != "$pre_reg_sig" ]; then
-    "$WINESERVER" -k 2>/dev/null || true
-    "$WINESERVER" -w 2>/dev/null || true
-  fi
-
-  local mem_gb gpu_cores pcores chip_gen gpu_tier workers vram_scale tex_res shadow_res render_res aa_mode cfg_w cfg_h target_res
-  local iw8_drawables mtl4_default=0
-  dm_bin=""
-  [ "$(sil_iw8_macos_major)" -ge 27 ] && mtl4_default=1
-  sil_iw8_gptk4_tune_prefix "$iw8_gptk4_prefix" ".sil-iw8-gptk4-hw" "${IW8MOD_D3DM_MTL4:-$mtl4_default}"
-
-  sil_iw8_clear_lock "$iw8_dir"
-  rm -f -- "$iw8_gptk4_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/report/~crash 2>/dev/null || true
-
-  # Script-scoped so Bash 3.2 EXIT traps still see them after die() or signals unwind locals.
-  dm_pid="" dm_switched=0 drv_name="" has_bryn=0 _iw8_ros_cleaned=0
-  _base_cache="" _iw8_new_cache=""
-  gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
-  cleanup_iw8_gptk4() {
-    [ "${_iw8_ros_cleaned:-0}" = 1 ] && return 0
-    _iw8_ros_cleaned=1
-    trap - EXIT INT TERM
-    unset DYLD_INSERT_LIBRARIES
-    # Restore HiDPI desktop & gamma BEFORE stopping driver service / wineserver.
-    sil_dx12_display_restore "${dm_bin:-}" "${gpctl:-}" "${home:-}" "$kit" "${dm_pid:-}" 1
-    if [ "${has_bryn:-0}" = 1 ] && [ -n "${drv_name:-}" ] && [ -x "${WINELOADER:-}" ]; then
-      WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe=d;dxdiag.exe=d;ci=n" \
-        "$WINELOADER" sc stop "$drv_name" </dev/null >/dev/null 2>&1 || true
-      sleep 0.2
-    fi
-    [ -n "${WINESERVER:-}" ] && "$WINESERVER" -k 2>/dev/null || true
-    if [ -n "${_iw8_new_cache:-}" ]; then
-      sil_iw8_refresh_cache "${_base_cache:-}" "$_iw8_new_cache" mark
-    fi
-    sil_iw8_clear_lock "${iw8_dir:-}"
-    rm -f -- "$iw8_gptk4_prefix"/drive_c/users/*/Documents/"Call of Duty Modern Warfare"*/report/~crash 2>/dev/null || true
-  }
-  trap cleanup_iw8_gptk4 EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-
-  if [ -x "$dm_bin" ] && [ "$target_res" != "none" ]; then
-    sil_dx12_display_hold "$dm_bin" "$cfg_w" "$cfg_h" "$home/logs/displaymode.log" "" $$ w
-  fi
-
-  # Export SDL2 controller hints (background GCController delivery + Input Monitoring probe)
-  # BEFORE wineserver/winebus.sys boots so PS4/PS5/Switch/Xbox controllers work over USB & Bluetooth.
-  sil_iw8_controllers
-  [ "${SDL_STICKS:-1}" != 0 ] && export SIL_BATCH_SDL_STICKS=1
-
-  # Persistent wineserver (-p60 with no space so Wine does not treat 60 as positional arg)
-  "$WINESERVER" -p60 2>/dev/null || true
-  local bryn_path="$iw8_driver_path"
-  if [ -n "$bryn_path" ] && [ -f "$bryn_path" ]; then
-    has_bryn=1
-    drv_name=$(sil_iw8_detect_driver_name "$iw8_dir" "${bryn_path##*/}")
-    local win_bryn="C:\\iw8mod\\${bryn_path##*/}"
-    if ! "$WINELOADER" sc query "$drv_name" >/dev/null 2>&1; then
-      "$WINELOADER" sc create "$drv_name" type= kernel start= demand binPath= "$win_bryn" >/dev/null 2>&1 || true
-    else
-      "$WINELOADER" sc config "$drv_name" binPath= "$win_bryn" >/dev/null 2>&1 || true
-    fi
-    if ! "$WINELOADER" sc query "$drv_name" 2>/dev/null | grep -q "RUNNING"; then
-      "$WINELOADER" sc start "$drv_name" >/dev/null 2>&1 || true
-      sleep 1
-    fi
-  fi
-
-  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
-  export CX_APPLEGPTK_LIBD3DSHARED_PATH="$iw8_gptk4_dir/external/libd3dshared.dylib"
-  export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
-  export D3DM_ENABLE_METALFX="${IW8MOD_METALFX:-1}"
-  if [ "$D3DM_ENABLE_METALFX" != "0" ] && ! sil_iw8_has_metalfx_dll "x86_64-windows" "$iw8_gptk4_dir" "$sys32"; then
-    export D3DM_ENABLE_METALFX=0
-    printf '==> %s\n' "Warning: Apple GPTK 4 is missing nvngx-on-metalfx.dll; disabling MetalFX (D3DM_ENABLE_METALFX=0) for this session."
-    printf '%s WARNING: Apple GPTK 4 is missing nvngx-on-metalfx.dll (x86_64); degrading D3DM_ENABLE_METALFX=0.\n' \
-      "$(date +%FT%T)" >> "$home/logs/iw8mod.log" 2>/dev/null || true
-  fi
-  export D3DM_NVNGX_PATH="C:\\windows\\system32"
-  sil_iw8_rosetta_metal "$mtl4_default"
-  export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${IW8MOD_HUD:-0}}"
-  export MW19_BINK_FIX="${IW8MOD_BINK_FIX:-1}"
-  export MW19_SKIP_TESS="${IW8MOD_SKIP_TESS:-1}"
-  sil_dx12_gamemode on "$gpctl"
-
-  local nop_dylib="$kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib"
-  local tess_mode=on
-  if [ "$iw8_profile_version" = 1.44.0 ] &&
-      { [[ "$MW19_SKIP_TESS" == 0* ]] || [ "${IW8MOD_NOP_FIX:-1}" = 0 ] || [ ! -f "$nop_dylib" ]; }; then
-    tess_mode=off
-  fi
-  if [ "$MW19_SKIP_TESS" != "0" ] || [ "$iw8_profile_version" = 1.44.0 ]; then
-    _base_cache="$(/usr/bin/env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
-    _iw8_new_cache=$(sil_iw8_refresh_cache "$_base_cache" "$DIRHELPER_USER_DIR_SUFFIX" "$tess_mode")
-  fi
-
-  sil_dx12_apply_maxfps "${IW8MOD_MAX_FPS:-${MAXFPS:-}}"
-
-  if [ -n "${GAME_ARGS:-}" ]; then
-    # shellcheck disable=SC2206
-    iw8_args+=($GAME_ARGS)
-  fi
-
-  local iw8_log="$home/logs/iw8mod.log"
-  log_cap "$iw8_log" 2>/dev/null || true
-  local session_log="$iw8_gptk4_logs/$(date +%Y%m%dT%H%M%S)-$$.log"
-  local gptk4_ver mtl_ver=3 rosetta_wz144
-  gptk4_ver=$(sil_iw8_gptk4_version)
-  [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
-  rosetta_wz144=$(sil_iw8_rosetta_wz144)
-  local ctrl_summary
-  ctrl_summary=$(sil_ca_controller_log_summary "$iw8_gptk4_engine")
-  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir build=${iw8_build_version:-unknown} manifest=${iw8_manifest_state:-missing} discord_dll=${iw8_discord_state:-absent} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} wz144=${rosetta_wz144} binkfix=${MW19_BINK_FIX} fragnan=${MW19_FLUSH_FRAG_NAN} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} maxfps=${D3DM_MAX_FPS:-auto} args=${iw8_args[*]:-}" >> "$iw8_log"
-  printf 'session log: %s\n' "$session_log" >> "$iw8_log"
-  if [ "${iw8_discord_state:-}" = themida ]; then
-    printf '==> %s\n' "Warning: discord_game_sdk.dll appears Themida-packed and may stall startup on macOS."
-    printf 'WARNING: discord_game_sdk.dll appears Themida-packed and may stall startup.\n' >> "$iw8_log"
-  fi
-  sil_iw8_warn_gptk4_compat "$gptk4_ver" "$iw8_log" 0 ""
-
-  if [ "$iw8_profile_version" = 1.44.0 ]; then
-    printf '==> %s\n' "Opening Verdansk (Rosetta 2 · Metal ${mtl_ver})…"
-  elif [ "$iw8_profile_version" = 1.38.3 ]; then
-    printf '==> %s\n' "Opening MW2019 1.38 (Rosetta 2 · Metal ${mtl_ver})…"
-  else
-    printf '==> %s\n' "Starting MW2019 Warzone (IW8-Mod · Native Rosetta 2 + Apple GPTK 4 Metal ${mtl_ver})…"
-  fi
-  local rc=0 reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-x86_64.dylib" iw8_dyld=""
-  sil_iw8_watch_settings iw8mod "$WINELOADER" "$iw8_log" "$iw8_profile_version"
-  cd "$iw8_gptk4_prefix/drive_c/iw8mod" || die "Could not enter IW8-Mod game folder."
-  if [ "${IW8MOD_NOP_FIX:-1}" != 0 ] && [ -f "$nop_dylib" ]; then
-    iw8_dyld="$nop_dylib"
-  fi
-  if [ "${IW8MOD_REFLEX_SLEEP:-1}" != 0 ] && [ "${SIL_REFLEX_SLEEP:-1}" != 0 ] && [ -f "$reflex_dylib" ]; then
-    iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$reflex_dylib"
-  fi
-  if [ -n "$iw8_dyld" ]; then
-    env SIL_REFLEX_APP=iw8mod SIL_IW8_WZ144="$rosetta_wz144" MW19_HOT_NOP=0 SIL_REFLEX_EXE="ModernWarfare.exe" DYLD_INSERT_LIBRARIES="$iw8_dyld" \
-      "$WINELOADER" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} > "$session_log" 2>&1 || rc=$?
-  else
-    "$WINELOADER" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} > "$session_log" 2>&1 || rc=$?
-  fi
-
-  printf 'exit rc=%s at %s\n' "$rc" "$(date)" >> "$iw8_log"
-  cleanup_iw8_gptk4
-  trap - EXIT INT TERM
-
-  if [ "$rc" -ne 0 ] && [ "$rc" -ne 137 ] && [ "$rc" -ne 143 ]; then
-    die "IW8-Mod (Warzone) exited unexpectedly (code $rc). See logs/iw8-gptk4/$(basename "$session_log")."
-  fi
-  return 0
-}
-
-sil_iw8_engine_prepare() {
-  local new="$iw8_engine.new" entry stamp="$iw8_engine/.sil-stamp" sig dll
-  local use_bnet=0
-  [ -f "$kit/payload/battlenet/ntdll.so" ] && [ -f "$kit/payload/battlenet/win32u.so" ] &&
-    grep -Fxq 'base=own 0.2.3' "$engine/siliconium.version" 2>/dev/null && use_bnet=1
-
-  sig=$(stat -f '%m:%z' \
-    "$engine/siliconium.version" \
-    "$engine/lib/wine/x86_64-unix/ntdll.so" \
-    "$engine/lib/wine/x86_64-unix/win32u.so" \
-    "$engine/lib/wine/x86_64-unix/winemac.so" \
-    "$engine/lib/wine/x86_64-unix/winebus.so" \
-    "$engine/lib/wine/x86_64-unix/winecoreaudio.so" \
-    "$kit/payload/battlenet/ntdll.so" \
-    "$kit/payload/battlenet/win32u.so" \
-    "${iw8_gptk:+$iw8_gptk/external/libd3dshared.dylib}" \
-    "${iw8_gptk:+$iw8_gptk/wine/x86_64-windows/d3d12.dll}" \
-    "${iw8_gptk:+$iw8_gptk/wine/x86_64-windows/dxgi.dll}" 2>/dev/null | tr '\n' ';')
-  sig="$sig;bnet=$use_bnet;d3dm=${IW8MOD_D3DMETAL:-1}"
-
-  if [ -x "$iw8_engine/lib/wine/x86_64-unix/wine" ] && [ -f "$stamp" ] &&
-     [ "$(cat "$stamp" 2>/dev/null)" = "$sig" ]; then
-    return 0
-  fi
-
-  printf '==> %s\n' "Preparing IW8-Mod engine (D3DMetal + Rosetta fixes)"
-  rm -rf "$new"
-  mkdir -p "$new/lib" || return 1
-  for entry in "$engine"/*; do
-    [ "${entry##*/}" = lib ] || ln -s "$entry" "$new/" || { rm -rf "$new"; return 1; }
-  done
-  for entry in "$engine/lib"/*; do
-    [ "${entry##*/}" = wine ] || ln -s "$entry" "$new/lib/" || { rm -rf "$new"; return 1; }
-  done
-  if ! cp -cRp "$engine/lib/wine" "$new/lib/wine"; then
-    rm -rf "$new"; return 1
-  fi
-  if [ "$use_bnet" = 1 ]; then
-    cp "$kit/payload/battlenet/ntdll.so" "$new/lib/wine/x86_64-unix/ntdll.so" &&
-    cp "$kit/payload/battlenet/win32u.so" "$new/lib/wine/x86_64-unix/win32u.so" &&
-    codesign -fs - "$new/lib/wine/x86_64-unix/ntdll.so" "$new/lib/wine/x86_64-unix/win32u.so" 2>/dev/null || {
-      rm -rf "$new"; return 1
-    }
-  fi
-  if [ "${IW8MOD_D3DMETAL:-1}" != 0 ] && [ -n "$iw8_gptk" ]; then
-    for dll in d3d12 dxgi d3d11 atidxx64 nvapi64 nvngx; do
-      [ -f "$iw8_gptk/wine/x86_64-windows/${dll}.dll" ] || continue
-      cp "$iw8_gptk/wine/x86_64-windows/${dll}.dll" "$new/lib/wine/x86_64-windows/${dll}.dll" || {
-        rm -rf "$new"; return 1
-      }
-      ln -sf "$iw8_gptk/external/libd3dshared.dylib" "$new/lib/wine/x86_64-unix/${dll}.so" || {
-        rm -rf "$new"; return 1
-      }
-    done
-    rm -f "$new/lib/wine/x86_64-windows/d3d12core.dll"
-  fi
-  printf '%s' "$sig" > "$new/.sil-stamp"
-  rm -rf "$iw8_engine" && mv "$new" "$iw8_engine"
-}
-
-sil_iw8_play() {
-  if sil_iw8_use_fex; then
-    sil_iw8_fex_play
-    return $?
-  fi
-  local sys32 dll iw8_wine iw8_log overrides
-  sil_iw8_engine_prepare || die "Could not prepare IW8-Mod's engine clone"
-
-  iw8_wine="$iw8_engine/lib/wine/x86_64-unix/wine"
-  export WINELOADER="$iw8_wine"
-  export WINEDLLPATH="$iw8_engine/lib/wine/x86_64-windows:$iw8_engine/lib/wine/x86_64-unix"
-  export WINEARCH=win64
-  export WINEESYNC=1 WINEMSYNC=1
-  if [ "${IW8MOD_AVX:-1}" != 0 ]; then
-    export ROSETTA_ADVERTISE_AVX=1
-  fi
-  if [ "${IW8MOD_D3DMETAL:-1}" != 0 ]; then
-    export D3DM_ENABLE_METALFX=1
-    export MTL_HUD_ENABLED=${MTL_HUD_ENABLED:-0}
-  fi
-
-  # Initialize dedicated prefix-iw8 on first launch
-  if [ ! -f "$WINEPREFIX/system.reg" ]; then
-    printf '==> %s\n' "Preparing Wine prefix for Modern Warfare (2019)"
-    mkdir -p "$WINEPREFIX" "$home/logs"
-    WINEDEBUG=-all "$iw8_wine" wineboot --init > "$home/logs/iw8mod-wineboot.log" 2>&1 || true
-    "$WINESERVER" -w 2>/dev/null || true
-  fi
-
-  # Replace Wine's Documents symlink to ~/Documents with a prefix-local folder
-  # so macOS TCC never blocks ModernWarfare.exe (Call of Duty Modern Warfare/
-  # players) or IW8-Mod (iw8-mod/storage.ini) from saving configs and profiles.
-  local udir docs_dir
-  for udir in "$WINEPREFIX/drive_c/users"/*; do
-    [ -d "$udir" ] || continue
-    case "${udir##*/}" in Public) continue ;; esac
-    docs_dir="$udir/Documents"
-    if [ -L "$docs_dir" ]; then
-      rm -f "$docs_dir" && mkdir -p "$docs_dir/iw8-mod" \
-        "$docs_dir/Call of Duty Modern Warfare/players" \
-        "$docs_dir/Call of Duty Modern Warfare ($iw8_profile_version)/players"
-      if [ "$iw8_profile_version" != 1.44.0 ] && [ "$iw8_profile_version" != 1.38.3 ] && [ -f "$HOME/Documents/iw8-mod/storage.ini" ] && [ ! -f "$docs_dir/iw8-mod/storage.ini" ]; then
-        cp "$HOME/Documents/iw8-mod/storage.ini" "$docs_dir/iw8-mod/storage.ini" 2>/dev/null || true
-      fi
-    elif [ ! -d "$docs_dir" ]; then
-      mkdir -p "$docs_dir/iw8-mod" \
-        "$docs_dir/Call of Duty Modern Warfare/players" \
-        "$docs_dir/Call of Duty Modern Warfare ($iw8_profile_version)/players"
-    fi
-  done
-
-  # Report Windows 10 22H2 (build 19045) for ModernWarfare.exe / DX12
-  WINEDEBUG=-all "$iw8_wine" reg add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion' /v CurrentBuild /t REG_SZ /d 19045 /f >/dev/null 2>&1 || true
-  WINEDEBUG=-all "$iw8_wine" reg add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion' /v CurrentBuildNumber /t REG_SZ /d 19045 /f >/dev/null 2>&1 || true
-  WINEDEBUG=-all "$iw8_wine" reg add 'HKCU\Software\Wine\Mac Driver' /v RetinaMode /t REG_SZ /d N /f >/dev/null 2>&1 || true
-  WINEDEBUG=-all "$iw8_wine" reg add 'HKCU\Software\Wine\Mac Driver' /v CaptureDisplaysForFullscreen /t REG_SZ /d n /f >/dev/null 2>&1 || true
-  "$WINESERVER" -w 2>/dev/null || true
-
-  sys32="$WINEPREFIX/drive_c/windows/system32"
-  mkdir -p "$sys32"
-  if [ "${IW8MOD_D3DMETAL:-1}" != 0 ] && [ -n "$iw8_gptk" ]; then
-    for dll in d3d12 dxgi d3d11 atidxx64 nvapi64 nvngx; do
-      [ -f "$iw8_gptk/wine/x86_64-windows/${dll}.dll" ] || continue
-      cmp -s "$iw8_gptk/wine/x86_64-windows/${dll}.dll" "$sys32/${dll}.dll" 2>/dev/null ||
-        cp "$iw8_gptk/wine/x86_64-windows/${dll}.dll" "$sys32/${dll}.dll"
-    done
-    rm -f "$sys32/d3d12core.dll"
-  fi
-
-  # Install iw8-dwmapi.dll + iw8-hid.dll (Rosetta 2 HINT_NOP VEH skip shims)
-  # beside Wine's own dwmapi_wine.dll and hid_wine.dll. Pre-Ricochet builds
-  # (e.g. v1.44) import HID.DLL rather than dwmapi.dll; shipping both covers
-  # every ModernWarfare.exe build without modifying the game folder.
-  overrides="mscoree,mshtml,winemenubuilder.exe=;version=n,b"
-  if [ "${IW8MOD_D3DMETAL:-1}" != 0 ]; then
-    overrides="$overrides;d3d12,dxgi,d3d11,atidxx64,nvapi64,nvngx=b;d3d12core=d"
-  fi
-  if [ "${IW8MOD_NOP_FIX:-1}" != 0 ]; then
-    if [ -f "$kit/payload/steam/iw8-dwmapi.dll" ]; then
-      cmp -s "$engine/lib/wine/x86_64-windows/dwmapi.dll" "$sys32/dwmapi_wine.dll" 2>/dev/null ||
-        cp "$engine/lib/wine/x86_64-windows/dwmapi.dll" "$sys32/dwmapi_wine.dll"
-      cmp -s "$kit/payload/steam/iw8-dwmapi.dll" "$sys32/dwmapi.dll" 2>/dev/null ||
-        cp "$kit/payload/steam/iw8-dwmapi.dll" "$sys32/dwmapi.dll"
-      overrides="$overrides;dwmapi=n"
-    fi
-    if [ -f "$kit/payload/steam/iw8-hid.dll" ]; then
-      cmp -s "$engine/lib/wine/x86_64-windows/hid.dll" "$sys32/hid_wine.dll" 2>/dev/null ||
-        cp "$engine/lib/wine/x86_64-windows/hid.dll" "$sys32/hid_wine.dll"
-      cmp -s "$kit/payload/steam/iw8-hid.dll" "$sys32/hid.dll" 2>/dev/null ||
-        cp "$kit/payload/steam/iw8-hid.dll" "$sys32/hid.dll"
-      overrides="$overrides;hid=n"
-    fi
-  else
-    # Restore stock Wine dwmapi.dll and hid.dll if the Rosetta NOP fix was turned off
-    cmp -s "$engine/lib/wine/x86_64-windows/dwmapi.dll" "$sys32/dwmapi.dll" 2>/dev/null ||
-      cp "$engine/lib/wine/x86_64-windows/dwmapi.dll" "$sys32/dwmapi.dll"
-    cmp -s "$engine/lib/wine/x86_64-windows/hid.dll" "$sys32/hid.dll" 2>/dev/null ||
-      cp "$engine/lib/wine/x86_64-windows/hid.dll" "$sys32/hid.dll"
-  fi
-  export WINEDLLOVERRIDES="$overrides"
-  # (1x display mode hold + restore on exit is managed by launch.sh's DISPLAY_MODE block)
-
-  iw8_log="$home/logs/iw8mod.log"
-  log_cap "$iw8_log"
-  printf '%s\n' "--- $(date) IW8-Mod Warzone ($iw8_dir)" >> "$iw8_log"
-  [ -n "$iw8_bat" ] && printf 'bat=%s args=%s\n' "$iw8_bat" "${iw8_args[*]}" >> "$iw8_log"
-
-  # Optional extra user args from settings.conf
-  if [ -n "${GAME_ARGS:-}" ]; then
-    # shellcheck disable=SC2206
-    iw8_args+=($GAME_ARGS)
-  fi
-
-  # Clear stale Safe Mode marker left after an abrupt exit so "Run In Safe Mode?"
-  # never interrupts startup.
-  sil_iw8_clear_lock "$iw8_dir"
-
-  printf '==> %s\n' "Starting Modern Warfare (IW8-Mod · Warzone) — Arxan unpack takes ~8-10 min on Apple silicon..."
-  (cd "$iw8_dir" && "$iw8_wine" "$iw8_exe_name" "${iw8_args[@]}" >> "$iw8_log" 2>&1)
-  local rc=$?
-
-  "$WINESERVER" -k 2>/dev/null || true
-  "$WINESERVER" -w 2>/dev/null || true
-
-  return "$rc"
 }

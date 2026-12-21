@@ -6,24 +6,18 @@ import Foundation
 
 enum IW8GraphicsLane: String, CaseIterable, Identifiable {
     case crossarch
-    case rosetta
-    case fex
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .crossarch: "CrossArch · Wine 12"
-        case .rosetta: "Rosetta 2 · Wine 11"
-        case .fex: "FEX + Mullion"
         }
     }
 
     var backupFolderName: String {
         switch self {
         case .crossarch: "CrossArch"
-        case .rosetta: "Rosetta"
-        case .fex: "FEX"
         }
     }
 
@@ -36,8 +30,6 @@ enum IW8GraphicsLane: String, CaseIterable, Identifiable {
         }
         switch self {
         case .crossarch: return "prefix-iw8-crossarch\(suffix)"
-        case .rosetta: return "prefix-iw8\(suffix)"
-        case .fex: return "prefix-iw8-fex\(suffix)"
         }
     }
 }
@@ -144,8 +136,8 @@ enum IW8GraphicsConfigStore {
         }
     }
 
-    static func availableLanes(hasDriver: Bool) -> [IW8GraphicsLane] {
-        hasDriver ? [.crossarch, .rosetta] : [.crossarch, .rosetta, .fex]
+    static func availableLanes(hasDriver: Bool = false) -> [IW8GraphicsLane] {
+        [.crossarch]
     }
 
     static func backupDirectory(home: URL, family: IW8BuildFamily, lane: IW8GraphicsLane) -> URL {
@@ -331,7 +323,7 @@ enum IW8GraphicsConfigStore {
     static func isGameRunning() -> Bool {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        proc.arguments = ["-if", #"[M]odernWarfare[.]exe|[i]w8mod (play|warzone)|[m]etalsharp-apps/IW8-Mod"#]
+        proc.arguments = ["-if", #"[M]odernWarfare[.]exe|[i]w8mod (play|warzone)"#]
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         do {

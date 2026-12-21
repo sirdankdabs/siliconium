@@ -343,6 +343,7 @@ struct TrampObserved {
     uint8_t  cm8_byte;
     uint8_t  cm9_byte;
     uint8_t  cm10_byte;
+    uint8_t  ffn_byte;
 };
 struct TrampObserved g_obs;
 uint64_t g_saved_sp_before = 0;
@@ -425,6 +426,8 @@ __asm__(
     "    strb w14, [x9, #144]\n"
     "    ldrb w14, [x1, #0x6d]\n"
     "    strb w14, [x9, #145]\n"
+    "    ldrb w14, [x1, #0x9b]\n"
+    "    strb w14, [x9, #146]\n"
     "    add  sp, sp, #0xa0\n"
     "    mov  x0, #0xACED\n"
     "    ret\n"
@@ -462,6 +465,7 @@ int main(int argc, char **argv) {
     atomic_int *p_irs  = (atomic_int *)dlsym(RTLD_DEFAULT, "g_mw4_rt_ir_sincos_verified");
     atomic_int *p_irf  = (atomic_int *)dlsym(RTLD_DEFAULT, "g_mw4_rt_ir_ftu_verified");
     atomic_int *p_irc  = (atomic_int *)dlsym(RTLD_DEFAULT, "g_mw4_rt_ir_coherent_verified");
+    atomic_int *p_irff = (atomic_int *)dlsym(RTLD_DEFAULT, "g_mw4_rt_ir_ffn_verified");
     atomic_int *p_rmp  = (atomic_int *)dlsym(RTLD_DEFAULT, "g_mw4_rt_reactive_patched");
     atomic_int *p_wm   = (atomic_int *)dlsym(RTLD_DEFAULT, "g_mw4_rt_wm_flush_patched");
     atomic_int *p_rc   = (atomic_int *)dlsym(RTLD_DEFAULT, "g_mw4_rt_ntdll_rc_patched");
@@ -473,6 +477,7 @@ int main(int argc, char **argv) {
     int        *p_uat  = (int        *)dlsym(RTLD_DEFAULT, "g_mw4_rt_ir_unaligned_typed");
     int        *p_rsc  = (int        *)dlsym(RTLD_DEFAULT, "g_mw4_rt_ir_reduce_sincos");
     int        *p_ftu  = (int        *)dlsym(RTLD_DEFAULT, "g_mw4_rt_ir_float_to_unorm");
+    int        *p_ffn  = (int        *)dlsym(RTLD_DEFAULT, "g_mw4_rt_ir_flush_frag_nan");
     int        *p_coha = (int        *)dlsym(RTLD_DEFAULT, "g_mw4_rt_ir_coherent_active");
     uint32_t   *p_cohm = (uint32_t   *)dlsym(RTLD_DEFAULT, "g_mw4_rt_ir_coherent_mask");
     int        *p_rmm  = (int        *)dlsym(RTLD_DEFAULT, "g_mw4_rt_reactive_mode");
@@ -481,9 +486,9 @@ int main(int argc, char **argv) {
     fn_verify2  ver2   = (fn_verify2)dlsym(RTLD_DEFAULT, "mw4_rt_verify_words2");
     fn_verify_ct ver_ct = (fn_verify_ct)dlsym(RTLD_DEFAULT, "mw4_rt_verify_compat_tail");
     fn_verify_rm ver_rm = (fn_verify_rm)dlsym(RTLD_DEFAULT, "mw4_rt_verify_reactive_mode_body");
-    if (!p_bc || !p_ir || !p_irct || !p_iru || !p_irs || !p_irf || !p_irc || !p_rmp ||
+    if (!p_bc || !p_ir || !p_irct || !p_iru || !p_irs || !p_irf || !p_irc || !p_irff || !p_rmp ||
         !p_wm || !p_rc || !p_sw || !p_res || !p_mask || !p_cm || !p_cms ||
-        !p_uat || !p_rsc || !p_ftu || !p_coha || !p_cohm || !p_rmm ||
+        !p_uat || !p_rsc || !p_ftu || !p_ffn || !p_coha || !p_cohm || !p_rmm ||
         !p_tr || !ver4 || !ver2 || !ver_ct || !ver_rm) {
         return fail("missing exported mw4-runtime symbols");
     }
@@ -681,8 +686,9 @@ int main(int argc, char **argv) {
         }
         if (atomic_load(p_irct) != 1 ||
             atomic_load(p_iru) != 1 || atomic_load(p_irs) != 1 ||
-            atomic_load(p_irf) != 1 || atomic_load(p_irc) != 1) {
-            return fail("libmetalirconverter opt-in IR setter (+0x6a..+0x6d/+0x9c/+0x9d/+0x9e/+0xa1) verification failed");
+            atomic_load(p_irf) != 1 || atomic_load(p_irc) != 1 ||
+            atomic_load(p_irff) != 1) {
+            return fail("libmetalirconverter opt-in IR setter (+0x6a..+0x6d/+0x9b/+0x9c/+0x9d/+0x9e/+0xa1) verification failed");
         }
         fn_IRCompilerCreate ir_create = (fn_IRCompilerCreate)dlsym(RTLD_DEFAULT, "IRCompilerCreate");
         fn_IRCompilerSetCompatibilityFlags ir_compat =
@@ -695,9 +701,11 @@ int main(int argc, char **argv) {
             (fn_IRCompilerSetBool)dlsym(RTLD_DEFAULT, "_Z27IRCompilerPatchFloatToUnormP10IRCompilerb");
         fn_IRCompilerSetBool ir_set_coh =
             (fn_IRCompilerSetBool)dlsym(RTLD_DEFAULT, "_Z33IRCompilerSupportGloballyCoherentP10IRCompilerb");
+        fn_IRCompilerSetBool ir_set_ffn =
+            (fn_IRCompilerSetBool)dlsym(RTLD_DEFAULT, "_Z37IRCompilerFlushFragmentColorNanToZeroP10IRCompilerb");
         fn_IRCompilerDestroy ir_destroy = (fn_IRCompilerDestroy)dlsym(RTLD_DEFAULT, "IRCompilerDestroy");
         if (!ir_create || !ir_compat || !ir_destroy ||
-            !ir_set_uat || !ir_set_rsc || !ir_set_ftu || !ir_set_coh) {
+            !ir_set_uat || !ir_set_rsc || !ir_set_ftu || !ir_set_coh || !ir_set_ffn) {
             return fail("missing libmetalirconverter IRCompiler setter symbols");
         }
         void *comp = ir_create();
@@ -716,11 +724,13 @@ int main(int argc, char **argv) {
             uint8_t init_uat = (*p_uat >= 0) ? (uint8_t)(!*p_uat) : (uint8_t)(st & 1U);
             uint8_t init_rsc = (*p_rsc >= 0) ? (uint8_t)(!*p_rsc) : (uint8_t)((st + 1U) & 1U);
             uint8_t init_ftu = (*p_ftu >= 0) ? (uint8_t)(!*p_ftu) : (uint8_t)(st & 1U);
+            uint8_t init_ffn = (*p_ffn >= 0) ? (uint8_t)(!*p_ffn) : (uint8_t)((st + 1U) & 1U);
             uint8_t want_coh = (*p_coha) ? (((*p_cohm >> st) & 1U) ? 1U : 0U) : (uint8_t)((st + 1U) & 1U);
             uint8_t init_coh = (*p_coha) ? (uint8_t)(!want_coh) : want_coh;
             uint8_t exp_uat  = (*p_uat >= 0) ? (uint8_t)(*p_uat) : init_uat;
             uint8_t exp_rsc  = (*p_rsc >= 0) ? (uint8_t)(*p_rsc) : init_rsc;
             uint8_t exp_ftu  = (*p_ftu >= 0) ? (uint8_t)(*p_ftu) : init_ftu;
+            uint8_t exp_ffn  = (*p_ffn >= 0) ? (uint8_t)(*p_ffn) : init_ffn;
 
             uint64_t init_flags = (bc_untouched ? (uint64_t)exp_bc : (exp_bc ? 0ULL : 1ULL)) |
                                   (check_nan ? (exp_nan ? 0ULL : (1ULL << 5)) : (1ULL << 5)) |
@@ -730,6 +740,7 @@ int main(int argc, char **argv) {
             ir_set_rsc(comp, init_rsc);
             ir_set_ftu(comp, init_ftu);
             ir_set_coh(comp, init_coh);
+            ir_set_ffn(comp, init_ffn);
             memset(&g_obs, 0, sizeof(g_obs));
             uint64_t r = call_tramp_with_sentinels(p_tr, comp, st);
             if (r != 0xACEDULL) return fail("Hook 1 trampoline return mismatch");
@@ -748,11 +759,13 @@ int main(int argc, char **argv) {
                 return 1;
             }
             if (g_obs.uat_byte != exp_uat || g_obs.rsc_byte != exp_rsc ||
-                g_obs.ftu_byte != exp_ftu || g_obs.coh_byte != want_coh) {
+                g_obs.ftu_byte != exp_ftu || g_obs.coh_byte != want_coh ||
+                g_obs.ffn_byte != exp_ffn) {
                 fprintf(stderr,
-                        "FAIL: Hook 1 opt-in IR mismatch at stage=%u (uat=%u/%u rsc=%u/%u ftu=%u/%u coh=%u/%u)\n",
+                        "FAIL: Hook 1 opt-in IR mismatch at stage=%u (uat=%u/%u rsc=%u/%u ftu=%u/%u coh=%u/%u ffn=%u/%u)\n",
                         st, g_obs.uat_byte, exp_uat, g_obs.rsc_byte, exp_rsc,
-                        g_obs.ftu_byte, exp_ftu, g_obs.coh_byte, want_coh);
+                        g_obs.ftu_byte, exp_ftu, g_obs.coh_byte, want_coh,
+                        g_obs.ffn_byte, exp_ffn);
                 return 1;
             }
             int cm_applies = (*p_cm != 0U) && (((*p_cms >> st) & 1U) != 0U);
@@ -811,6 +824,13 @@ DYLD_INSERT_LIBRARIES="$dylib" SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0 S
 DYLD_INSERT_LIBRARIES="$dylib" MW4_STAGE_BC=0 SIL_IR_UNALIGNED_TYPED=0 "$tmp/mw4-runtime-test" "$tmp" ir_only 0x100
 DYLD_INSERT_LIBRARIES="$dylib" D3DM_BOUNDS_CHECK=0 SIL_IR_REDUCE_SINCOS=0 "$tmp/mw4-runtime-test" "$tmp" ir_only 0x100
 DYLD_INSERT_LIBRARIES="$dylib" SIL_IR_UNALIGNED_TYPED=bogus SIL_IR_REDUCE_SINCOS=auto "$tmp/mw4-runtime-test" "$tmp" full 0x100
+# Opt-in SIL_IR_FLUSH_FRAG_NAN=0|1 via exported IRCompilerFlushFragmentColorNanToZero (must stay armed when SIL_STAGE_BC=0 / MW4_STAGE_BC=0 / D3DM_BOUNDS_CHECK=0)
+DYLD_INSERT_LIBRARIES="$dylib" SIL_IR_FLUSH_FRAG_NAN=0 "$tmp/mw4-runtime-test" "$tmp" full 0x100
+DYLD_INSERT_LIBRARIES="$dylib" SIL_IR_FLUSH_FRAG_NAN=1 "$tmp/mw4-runtime-test" "$tmp" full 0x100
+DYLD_INSERT_LIBRARIES="$dylib" SIL_STAGE_BC=0 SIL_IR_FLUSH_FRAG_NAN=1 "$tmp/mw4-runtime-test" "$tmp" ir_only 0x100
+DYLD_INSERT_LIBRARIES="$dylib" MW4_STAGE_BC=0 SIL_IR_FLUSH_FRAG_NAN=0 "$tmp/mw4-runtime-test" "$tmp" ir_only 0x100
+DYLD_INSERT_LIBRARIES="$dylib" D3DM_BOUNDS_CHECK=0 SIL_IR_FLUSH_FRAG_NAN=1 "$tmp/mw4-runtime-test" "$tmp" ir_only 0x100
+DYLD_INSERT_LIBRARIES="$dylib" SIL_IR_FLUSH_FRAG_NAN=bogus "$tmp/mw4-runtime-test" "$tmp" full 0x100
 # Opt-in CompatibilityFlags bit-clear knobs (+0x6a..+0x6d: bit 9=0x200 nnan|ninf, bit 10=0x400 Apple7/8 compute barriers)
 DYLD_INSERT_LIBRARIES="$dylib" SIL_IR_COMPAT_CLEAR_MASK=0x200 "$tmp/mw4-runtime-test" "$tmp" full 0x100
 DYLD_INSERT_LIBRARIES="$dylib" SIL_IR_COMPAT_CLEAR_MASK=0x400 SIL_IR_COMPAT_STAGE_MASK=cs "$tmp/mw4-runtime-test" "$tmp" full 0x100
@@ -841,7 +861,7 @@ if [ -f "$reflex_dylib" ]; then
   echo "PASS: libmw4-runtime-arm64.dylib coexists cleanly with libdx12-reflex-sleep-arm64.dylib"
 fi
 
-echo "==> 5. Direct Scanout guard (SDR 90/94/81->80, HDR restore, opt-outs, non-game silence)"
+echo "==> 5. Direct Scanout guard (SDR 90/94->80, sRGB 81 preserved, HDR restore, opt-outs, non-game silence)"
 cat > "$tmp/mw4-ds-probe.m" <<'EOF'
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -886,7 +906,7 @@ int main(int argc, char **argv)
 
     MTLPixelFormat want90 = expect_bgra8 ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGB10A2Unorm;
     MTLPixelFormat want94 = expect_bgra8 ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatBGR10A2Unorm;
-    MTLPixelFormat want81 = expect_bgra8 ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatBGRA8Unorm_sRGB;
+    MTLPixelFormat want81 = MTLPixelFormatBGRA8Unorm_sRGB; /* Never downgrade _sRGB (81): preserves Metal ROP gamma */
 
     if (sdr90 != want90 || hdr90 != MTLPixelFormatRGB10A2Unorm || sdr90_again != want90 ||
         sdr94 != want94 || sdr81 != want81 || f16 != MTLPixelFormatRGBA16Float) {
@@ -905,7 +925,7 @@ cp "$tmp/sp26-cod.exe" "$tmp/ds-wineserver"
 mv "$tmp/ds-wineserver" "$tmp/wineserver-ds"
 codesign -fs - "$tmp/wineserver-ds"
 
-# Default ON in sp26-cod.exe: armed=1, bgra8=1 (90/94/81 -> 80, HDR restores 90, 115 untouched)
+# Default ON in sp26-cod.exe: armed=1, bgra8=1 (90/94 -> 80, sRGB 81 preserved, HDR restores 90, 115 untouched)
 DYLD_INSERT_LIBRARIES="$dylib" MW4_STAGE_BC=0 MW4_SURFACE_FLUSH_GUARD=0 MW4_SIGUSR1_GUARD=0 MW4_DIALOG_GUARD=0 MW4_AUTO_FOCUS=0 \
   "$tmp/sp26-cod.exe" armed bgra8
 # MW4_DIRECT_SCANOUT_BGRA8=0: armed=1, pixelFormat stays 90/94/81
@@ -921,7 +941,7 @@ rg_off_err=$(DYLD_INSERT_LIBRARIES="$dylib" MW4_RUNTIME_GUARD=0 "$tmp/sp26-cod.e
 # Non-game process silence + unhooked CAMetalLayer
 ds_ng_err=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/wineserver-ds" off pass 2>&1)
 [ -z "$ds_ng_err" ] || { echo "FAIL: non-game wineserver-ds emitted stderr: $ds_ng_err" >&2; exit 1; }
-echo "PASS: Direct Scanout guard (SDR 90/94/81->80, HDR restore, opt-outs, non-game 0-byte silence)"
+echo "PASS: Direct Scanout guard (SDR 90/94->80, sRGB 81 preserved, HDR restore, opt-outs, non-game 0-byte silence)"
 
 # Non-game process silence check
 cp "$tmp/mw4-runtime-test" "$tmp/wineserver"

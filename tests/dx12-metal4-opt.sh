@@ -81,6 +81,12 @@ _IRCompilerSetCompatibilityFlags:
     .long 0xd65f03c0 // ret
 
 .p2align 2
+.globl __Z37IRCompilerFlushFragmentColorNanToZeroP10IRCompilerb
+__Z37IRCompilerFlushFragmentColorNanToZeroP10IRCompilerb:
+    .long 0x39026c01 // strb w1, [x0, #0x9b]
+    .long 0xd65f03c0 // ret
+
+.p2align 2
 .globl __Z36IRCompilerReduceLargeSinCosArgumentsP10IRCompilerb
 __Z36IRCompilerReduceLargeSinCosArgumentsP10IRCompilerb:
     .long 0x39027001 // strb w1, [x0, #0x9c]
@@ -541,6 +547,7 @@ int main(int argc, char **argv) {
     }
 
     atomic_int *p_bc  = (atomic_int *)dlsym(RTLD_DEFAULT, "g_sil_m4_stage_bc_patched");
+    atomic_int *p_ffv = (atomic_int *)dlsym(RTLD_DEFAULT, "g_sil_m4_ir_ffn_verified");
     atomic_int *p_rmp = (atomic_int *)dlsym(RTLD_DEFAULT, "g_sil_m4_reactive_patched");
     atomic_int *p_wm  = (atomic_int *)dlsym(RTLD_DEFAULT, "g_sil_m4_wm_flush_patched");
     atomic_int *p_rc  = (atomic_int *)dlsym(RTLD_DEFAULT, "g_sil_m4_ntdll_rc_patched");
@@ -553,8 +560,9 @@ int main(int argc, char **argv) {
     int *p_sig_en     = (int *)dlsym(RTLD_DEFAULT, "g_sil_m4_sigusr1_enabled");
     uint32_t *p_mask  = (uint32_t *)dlsym(RTLD_DEFAULT, "g_sil_m4_stage_bc_mask");
     int *p_rm_val     = (int *)dlsym(RTLD_DEFAULT, "g_sil_m4_reactive_mode");
-    if (!p_bc || !p_rmp || !p_wm || !p_rc || !p_vc || !p_nv || !p_po || !p_vb || !p_vs ||
-        !p_wm_en || !p_sig_en || !p_mask || !p_rm_val) {
+    int *p_ffn_val    = (int *)dlsym(RTLD_DEFAULT, "g_sil_m4_ir_flush_frag_nan");
+    if (!p_bc || !p_ffv || !p_rmp || !p_wm || !p_rc || !p_vc || !p_nv || !p_po || !p_vb || !p_vs ||
+        !p_wm_en || !p_sig_en || !p_mask || !p_rm_val || !p_ffn_val) {
         fprintf(stderr, "missing exported symbols\n");
         return 5;
     }
@@ -565,7 +573,7 @@ int main(int argc, char **argv) {
         if (fn_rm) rm_ret = fn_rm();
     }
 
-    if (strcmp(mode, "full") == 0) {
+    if (strcmp(mode, "full") == 0 || strcmp(mode, "ir_only") == 0) {
         fn_compile fn_c = (fn_compile)dlsym(
             hd3,
             "_ZN14D3DMStageCache19CompileAndLinkStageEP10IRCompilerRK18D3DMShaderBytecode"
@@ -573,12 +581,16 @@ int main(int argc, char **argv) {
             "char_traitsIcEENS9_9allocatorIcEEEENSE_ISG_EEEE");
         if (!fn_c) { fprintf(stderr, "missing CompileAndLinkStage\n"); return 6; }
 
+        int bc_untouched = (strcmp(mode, "ir_only") == 0);
         uint8_t comp[0x100];
         uint32_t want_mask = *p_mask;
         for (uint32_t st = 1; st <= 8; st++) {
             memset(comp, 0xaa, sizeof(comp));
-            comp[0x64] = (want_mask & (1U << st)) ? 0U : 1U;
+            uint8_t init_bc = bc_untouched ? (uint8_t)(st & 1U) : ((want_mask & (1U << st)) ? 0U : 1U);
+            uint8_t init_ffn = (*p_ffn_val >= 0) ? (uint8_t)(!*p_ffn_val) : (uint8_t)((st + 1U) & 1U);
+            comp[0x64] = init_bc;
             comp[0x66] = 0U;
+            comp[0x9b] = init_ffn;
             comp[0x9c] = 0U;
             comp[0x9d] = 1U;
             comp[0x9e] = 1U;
@@ -587,10 +599,15 @@ int main(int argc, char **argv) {
 
             uint32_t packed = fn_c(NULL, comp, NULL, NULL, st, NULL);
             uint8_t got_bc = (uint8_t)(packed & 0xffU);
-            uint8_t exp_bc = (want_mask & (1U << st)) ? 1U : 0U;
+            uint8_t exp_bc = bc_untouched ? init_bc : ((want_mask & (1U << st)) ? 1U : 0U);
             if (got_bc != exp_bc) {
                 fprintf(stderr, "stage=%u bc=%u want=%u\n", st, got_bc, exp_bc);
                 return 7;
+            }
+            uint8_t exp_ffn = (*p_ffn_val >= 0) ? (uint8_t)(*p_ffn_val) : init_ffn;
+            if (comp[0x9b] != exp_ffn) {
+                fprintf(stderr, "stage=%u ffn=%u want=%u\n", st, comp[0x9b], exp_ffn);
+                return 17;
             }
             if (getenv("SIL_IR_UNALIGNED_TYPED") && comp[0x9e] != (uint8_t)atoi(getenv("SIL_IR_UNALIGNED_TYPED"))) {
                 fprintf(stderr, "unaligned mismatch\n"); return 8;
@@ -803,11 +820,12 @@ int main(int argc, char **argv) {
         atomic_store(p_po, -1);
     }
 
-    printf("STAT bc=%d rmp=%d rm_ret=%d rm_cfg=%d wm=%d rc=%d wm_en=%d sig_en=%d mask=0x%x vram_b=%llu vram_s=%llu vc=%d nv=%d\n",
+    printf("STAT bc=%d rmp=%d rm_ret=%d rm_cfg=%d wm=%d rc=%d wm_en=%d sig_en=%d mask=0x%x vram_b=%llu vram_s=%llu vc=%d nv=%d ffn_v=%d ffn_c=%d\n",
            atomic_load(p_bc), atomic_load(p_rmp), rm_ret, *p_rm_val,
            atomic_load(p_wm), atomic_load(p_rc), *p_wm_en, *p_sig_en, *p_mask,
            (unsigned long long)(*p_vb >> 20), (unsigned long long)(*p_vs >> 20),
-           atomic_load(p_vc), atomic_load(p_nv));
+           atomic_load(p_vc), atomic_load(p_nv),
+           atomic_load(p_ffv), *p_ffn_val);
     return 0;
 }
 EOF
@@ -879,13 +897,40 @@ test -z "$LAST_ERR"
 echo "$LAST_OUT" | grep -Fq "STAT bc=0 rmp=0 rm_ret=2 rm_cfg=-1 wm=0 rc=0"
 echo "PASS  deny-first process scoping (0-byte stderr on start.exe/helpers/KronosLauncher/T9ModManager/MW4) and kill switches"
 
-# 7. BO7 (cod25-cod.exe): all 4 hooks ON, full trampoline + IR knobs + winemac AB-BA trylock + reactiveMaskMode
+# 7. BO7 (cod25-cod.exe): all 4 hooks ON, full trampoline + IR knobs + SIL_IR_FLUSH_FRAG_NAN + winemac AB-BA trylock + reactiveMaskMode
 PROBE_ARGS=('C:\bo7\cod25\cod25-cod.exe')
-run_probe TEST_MODE=full SIL_MTLFX_REACTIVE_MODE=0 \
+run_probe TEST_MODE=full SIL_MTLFX_REACTIVE_MODE=0 SIL_IR_FLUSH_FRAG_NAN=1 \
   SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=1 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x600
 echo "$LAST_OUT" | grep -Fq "STAT bc=1 rmp=1 rm_ret=0 rm_cfg=0 wm=1 rc=1 wm_en=1 sig_en=1 mask=0x100" || {
   echo "FAIL: BO7 full activation mismatch: $LAST_OUT (err=$LAST_ERR)" >&2; exit 1
 }
+echo "$LAST_OUT" | grep -Fq "ffn_v=1 ffn_c=1" || {
+  echo "FAIL: SIL_IR_FLUSH_FRAG_NAN=1 state mismatch: $LAST_OUT" >&2; exit 1
+}
+printf '%s\n' "$LAST_ERR" | grep -Fq "+ffn=1" || {
+  echo "FAIL: SIL_IR_FLUSH_FRAG_NAN=1 log missing +ffn=1: $LAST_ERR" >&2; exit 1
+}
+
+# SIL_IR_FLUSH_FRAG_NAN=0|1 must STILL arm CompileAndLinkStage when SIL_STAGE_BC=0, BO7_STAGE_BC=0, or D3DM_BOUNDS_CHECK=0 (without touching +0x64!)
+for disable_bc in SIL_STAGE_BC=0 BO7_STAGE_BC=0 D3DM_BOUNDS_CHECK=0; do
+  run_probe TEST_MODE=ir_only "$disable_bc" SIL_IR_FLUSH_FRAG_NAN=1
+  echo "$LAST_OUT" | grep -Fq "STAT bc=1 rmp=0 rm_ret=2 rm_cfg=-1" || {
+    echo "FAIL: $disable_bc disarmed SIL_IR_FLUSH_FRAG_NAN=1: $LAST_OUT (err=$LAST_ERR)" >&2; exit 1
+  }
+  echo "$LAST_OUT" | grep -Fq "ffn_v=1 ffn_c=1" || {
+    echo "FAIL: $disable_bc ffn_v/ffn_c mismatch: $LAST_OUT" >&2; exit 1
+  }
+  printf '%s\n' "$LAST_ERR" | grep -Fq "[dx12-m4opt] enabled IR compiler overrides (+ffn=1)" || {
+    echo "FAIL: $disable_bc expected IR overrides log: $LAST_ERR" >&2; exit 1
+  }
+done
+run_probe TEST_MODE=ir_only SIL_STAGE_BC=0 SIL_IR_FLUSH_FRAG_NAN=0
+echo "$LAST_OUT" | grep -Fq "STAT bc=1" && echo "$LAST_OUT" | grep -Fq "ffn_v=1 ffn_c=0"
+printf '%s\n' "$LAST_ERR" | grep -Fq "[dx12-m4opt] enabled IR compiler overrides (+ffn=0)"
+
+# Invalid SIL_IR_FLUSH_FRAG_NAN fails closed to -1 (does not arm CompileAndLinkStage when SIL_STAGE_BC=0)
+run_probe SIL_STAGE_BC=0 SIL_IR_FLUSH_FRAG_NAN=bogus
+echo "$LAST_OUT" | grep -Fq "STAT bc=0" && echo "$LAST_OUT" | grep -Fq "ffn_c=-1"
 
 # Custom stage mask (cs,fs -> 0x104) & reactive mode=1 & unset reactive mode (untouched=2)
 run_probe TEST_MODE=full SIL_BC_STAGE_MASK=cs,fs SIL_MTLFX_REACTIVE_MODE=1
@@ -914,6 +959,12 @@ done
 PROBE_ARGS=('C:\mw19\ModernWarfare.exe')
 run_probe SIL_METAL4_OPT_EXE=ModernWarfare.exe SIL_MTLFX_REACTIVE_MODE=0
 echo "$LAST_OUT" | grep -Fq "STAT bc=1 rmp=1 rm_ret=0 rm_cfg=0 wm=0 rc=0 wm_en=0 sig_en=0 mask=0x100"
+run_probe TEST_MODE=vram SIL_METAL4_OPT_EXE=ModernWarfare.exe SIL_REFLEX_APP=iw8mod IW8MOD_STAGE_BC=0 IW8MOD_VRAM_BUDGET_MB=6144
+echo "$LAST_OUT" | grep -Fq "STAT bc=0 rmp=0 rm_ret=2 rm_cfg=-1 wm=0 rc=0 wm_en=0 sig_en=0 mask=0x100"
+echo "$LAST_OUT" | grep -Fq "vram_b=6144 vram_s=2048 vc=1 nv=1"
+run_probe SIL_METAL4_OPT_EXE=ModernWarfare.exe SIL_REFLEX_APP=iw8mod IW8MOD_METAL4_OPT=0 IW8MOD_VRAM_BUDGET_MB=6144
+echo "$LAST_OUT" | grep -Fq "STAT bc=0 rmp=0 rm_ret=2 rm_cfg=-1 wm=0 rc=0"
+echo "$LAST_OUT" | grep -Fq "vram_b=0 vram_s=0 vc=0 nv=0"
 
 PROBE_ARGS=('C:\custom\CustomGame.exe')
 run_probe SIL_METAL4_OPT_EXE=CustomGame.exe SIL_MTLFX_REACTIVE_MODE=0
@@ -925,10 +976,13 @@ PROBE_ARGS=('C:\bo7\cod25\cod25-cod.exe')
 out_bad_ir=$(DYLD_INSERT_LIBRARIES="$dylib" \
   TEST_IR_PATH="$tmp/bad_ir/libmetalirconverter.dylib" \
   TEST_D3DM_PATH="$tmp/good/D3DMetal.framework/D3DMetal" \
-  SIL_MTLFX_REACTIVE_MODE=0 \
+  SIL_MTLFX_REACTIVE_MODE=0 SIL_IR_FLUSH_FRAG_NAN=1 \
   "$tmp/m4opt_probe" "${PROBE_ARGS[@]}" 2>/dev/null)
 echo "$out_bad_ir" | grep -Fq "STAT bc=0 rmp=1 rm_ret=0 rm_cfg=0" || {
   echo "FAIL: bad libmetalirconverter did not fail closed on Hook 1: $out_bad_ir" >&2; exit 1
+}
+echo "$out_bad_ir" | grep -Fq "ffn_v=0 ffn_c=1" || {
+  echo "FAIL: missing FlushFragmentColorNanToZero did not fail closed: $out_bad_ir" >&2; exit 1
 }
 
 out_bad_d3dm=$(DYLD_INSERT_LIBRARIES="$dylib" \
@@ -1015,18 +1069,31 @@ if [ -f "$host_d3dm" ]; then
 
   out_live_vram=$(DYLD_INSERT_LIBRARIES="$dylib" \
     TEST_D3DM_PATH="$host_d3dm" \
-    SIL_MTLFX_REACTIVE_MODE=0 SIL_VRAM_BUDGET_MB=6144 \
+    SIL_MTLFX_REACTIVE_MODE=0 SIL_VRAM_BUDGET_MB=6144 SIL_IR_FLUSH_FRAG_NAN=1 \
     "$tmp/m4opt_probe" 'C:\bo7\cod25\cod25-cod.exe' 2>"$live_err")
   echo "$out_live_vram" | grep -Fq "STAT bc=1 rmp=1 rm_ret=0 rm_cfg=0" || {
     echo "FAIL: live host Hook 1+2 regressed with Hook 5 armed: $out_live_vram" >&2; exit 1
   }
-  echo "$out_live_vram" | grep -Fq "vram_b=6144 vram_s=2048 vc=1 nv=1" || {
-    echo "FAIL: live host GPTK 4 D3DMetal Hook 5 verification failed: $out_live_vram (err=$(cat "$live_err"))" >&2; exit 1
+  echo "$out_live_vram" | grep -Fq "vram_b=6144 vram_s=2048 vc=1 nv=1 ffn_v=1 ffn_c=1" || {
+    echo "FAIL: live host GPTK 4 D3DMetal Hook 5 / FFN verification failed: $out_live_vram (err=$(cat "$live_err"))" >&2; exit 1
+  }
+  grep -Fq "+ffn=1" "$live_err" || {
+    echo "FAIL: live host Hook 1 log missing +ffn=1: $(cat "$live_err")" >&2; exit 1
   }
   grep -Fq "[dx12-m4opt] capped DXGI VRAM budget -> 6144 MiB dedicated / 2048 MiB shared (pressure-adaptive, desc, nvapi)" "$live_err" || {
     echo "FAIL: live host Hook 5 log line mismatch: $(cat "$live_err")" >&2; exit 1
   }
-  echo "PASS  live host GPTK 4 D3DMetal.framework Hook 1 + Hook 2 + Hook 5 (DXGI + desc + NVAPI) opcode verification"
+  out_live_ffn_only=$(DYLD_INSERT_LIBRARIES="$dylib" \
+    TEST_D3DM_PATH="$host_d3dm" \
+    SIL_STAGE_BC=0 SIL_IR_FLUSH_FRAG_NAN=1 \
+    "$tmp/m4opt_probe" 'C:\bo7\cod25\cod25-cod.exe' 2>"$live_err")
+  echo "$out_live_ffn_only" | grep -Fq "STAT bc=1" && echo "$out_live_ffn_only" | grep -Fq "ffn_v=1 ffn_c=1" || {
+    echo "FAIL: live host SIL_STAGE_BC=0 + SIL_IR_FLUSH_FRAG_NAN=1 failed: $out_live_ffn_only (err=$(cat "$live_err"))" >&2; exit 1
+  }
+  grep -Fq "[dx12-m4opt] enabled IR compiler overrides (+ffn=1)" "$live_err" || {
+    echo "FAIL: live host SIL_STAGE_BC=0 FFN log mismatch: $(cat "$live_err")" >&2; exit 1
+  }
+  echo "PASS  live host GPTK 4 D3DMetal.framework Hook 1 (+FFN & SIL_STAGE_BC=0) + Hook 2 + Hook 5 opcode verification"
 fi
 
 # 11. Wave A2 IR defaults (BO7) & universal DX12 CrossArch cache-tag isolation (BO7/CW/BO6/MW19/IW8-Mod)
@@ -1055,7 +1122,7 @@ echo "27.3"
 EOF
 chmod +x "$a2_bin/sysctl" "$a2_bin/ioreg" "$a2_bin/sw_vers"
 
-# BO7 CrossArch: Wave A2 defaults ON (.mlc0.uat0.rsc0) and individually overridable to 1
+# BO7 CrossArch: Wave A2 reverted to Apple defaults (<unset>) + SIL_IR_FLUSH_FRAG_NAN=1 default (.ffn1); opt-in overrides isolated
 sed -n '/^  local nan_default="0"$/,/^  if \[ "\$fg_mode" != "0" \]/p' "$kit/bo7-kronos.sh" |
   awk '/^  local nan_default="0"$/ { seen++ } seen == 2' | sed '$d' > "$tmp/bo7-a2-env.sh"
 test -s "$tmp/bo7-a2-env.sh"
@@ -1067,18 +1134,20 @@ run_bo7_a2() {
     kit="'"$a2_kit"'"
     f() {
       . "'"$tmp/bo7-a2-env.sh"'"
-      printf "%s/%s/%s/%s\n" "${D3DM_MIN_LOD_CLAMP-<unset>}" "${SIL_IR_UNALIGNED_TYPED-<unset>}" \
-        "${SIL_IR_REDUCE_SINCOS-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
+      printf "%s/%s/%s/%s/%s\n" "${D3DM_MIN_LOD_CLAMP-<unset>}" "${SIL_IR_UNALIGNED_TYPED-<unset>}" \
+        "${SIL_IR_REDUCE_SINCOS-<unset>}" "${SIL_IR_FLUSH_FRAG_NAN-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
     }
     f
   '
 }
 test "$(run_bo7_a2 BO7_OS_BUILD=26C62)" = \
-  "0/0/0/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
-test "$(run_bo7_a2 BO7_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=1 SIL_IR_UNALIGNED_TYPED=1 SIL_IR_REDUCE_SINCOS=1)" = \
-  "1/1/1/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc1.uat1.rsc1.os26C62"
-test "$(run_bo7_a2 BO7_OS_BUILD=26C62 D3DM_LOD_BIAS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)" = \
-  "0/0/0/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.ldb0.uat0.rsc0.ftu0.cm200.os26C62"
+  "<unset>/<unset>/<unset>/1/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ffn1.os26C62"
+test "$(run_bo7_a2 BO7_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
+  "0/0/0/1/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.ffn1.os26C62"
+test "$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_IR_FLUSH_FRAG_NAN=0 D3DM_LOD_BIAS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)" = \
+  "<unset>/<unset>/<unset>/0/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ldb0.ftu0.ffn0.cm200.os26C62"
+test "$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_IR_FLUSH_FRAG_NAN=off)" = \
+  "<unset>/<unset>/<unset>/<unset>/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.os26C62"
 
 # Cold War: default untouched (no mlc/uat/rsc), isolated when env-overridden, SIL_IR_* gated on COLDWAR_METAL4_OPT!=0
 run_cw_a2() {
@@ -1095,7 +1164,11 @@ test "$(run_cw_a2 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SI
   "0/0/0/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
 test "$(run_cw_a2 D3DM_LOD_BIAS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)" = \
   "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.ldb0.ftu0.cm200.os26C62"
-test "$(run_cw_a2 COLDWAR_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0)" = \
+test "$(run_cw_a2 SIL_IR_FLUSH_FRAG_NAN=0)" = \
+  "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.ffn0.os26C62"
+test "$(run_cw_a2 SIL_IR_FLOAT_TO_UNORM=0 COLDWAR_IR_FLUSH_FRAG_NAN=1)" = \
+  "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.ftu0.ffn1.os26C62"
+test "$(run_cw_a2 COLDWAR_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_FLUSH_FRAG_NAN=1)" = \
   "0/0/<unset>/io.siliconium.coldwar.crossarch.mtl1.rgb0.mlc0.os26C62"
 
 # BO6: default untouched, isolated when env-overridden
@@ -1111,10 +1184,14 @@ run_bo6_a2() {
 test "$(run_bo6_a2)" = "<unset>/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.os26C62"
 test "$(run_bo6_a2 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
   "0/0/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
-test "$(run_bo6_a2 BO6_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0)" = \
+test "$(run_bo6_a2 SIL_IR_FLUSH_FRAG_NAN=0)" = \
+  "<unset>/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.ffn0.os26C62"
+test "$(run_bo6_a2 SIL_IR_FLOAT_TO_UNORM=0 BO6_IR_FLUSH_FRAG_NAN=1)" = \
+  "<unset>/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.ftu0.ffn1.os26C62"
+test "$(run_bo6_a2 BO6_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_FLUSH_FRAG_NAN=1)" = \
   "0/0/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.rgb0.mlc0.os26C62"
 
-# MW19 & IW8-Mod CrossArch: default untouched, isolated when env-overridden
+# MW19 & IW8-Mod CrossArch: MW19 defaults sbm=0x100 + VRAM cap + rm=0 (Wave A2 IR knobs opt-in)
 sed -n '/^mw19_crossarch_metal() {/,/^}/p' "$kit/mw19.sh" > "$tmp/mw19-a2.sh"
 test -s "$tmp/mw19-a2.sh"
 run_mw19_a2() {
@@ -1125,11 +1202,31 @@ run_mw19_a2() {
     printf "%s\n" "$DIRHELPER_USER_DIR_SUFFIX"
   '
 }
-test "$(run_mw19_a2 MW19_OS_BUILD=26C62)" = "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62"
+test "$(run_mw19_a2 MW19_OS_BUILD=26C62)" = "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62"
 test "$(run_mw19_a2 MW19_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
-  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.mlc0.uat0.rsc0.os26C62"
+  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.mlc0.sbm100.uat0.rsc0.os26C62"
 test "$(run_mw19_a2 MW19_OS_BUILD=26C62 D3DM_LOD_BIAS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)" = \
-  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.ldb0.ftu0.cm200.os26C62"
+  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.ldb0.sbm100.ftu0.cm200.os26C62"
+test "$(run_mw19_a2 MW19_OS_BUILD=26C62 SIL_IR_FLUSH_FRAG_NAN=0)" = \
+  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.ffn0.os26C62"
+test "$(run_mw19_a2 MW19_OS_BUILD=26C62 SIL_IR_FLOAT_TO_UNORM=0 MW19_IR_FLUSH_FRAG_NAN=1)" = \
+  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.ftu0.ffn1.os26C62"
+test "$(run_mw19_a2 MW19_OS_BUILD=26C62 MW19_METAL4_OPT=0 SIL_IR_FLUSH_FRAG_NAN=1)" = \
+  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62"
+mw19_vram_check() {
+  env -i PATH="$a2_bin:/usr/bin:/bin" "$@" /bin/bash -eu -c '
+    kit="'"$a2_kit"'" chip_gen=5 gpu_cores=10 pcores=4 flush_frag_nan=1
+    . "'"$tmp/mw19-a2.sh"'"
+    mw19_crossarch_metal
+    printf "sbc=%s vram=%s mask=%s coh=%s rm=%s drw=%s\n" "${SIL_STAGE_BC-<unset>}" "${SIL_VRAM_BUDGET_MB-<unset>}" "${SIL_BC_STAGE_MASK-<unset>}" "${SIL_IR_COHERENT_MASK-<unset>}" "${SIL_MTLFX_REACTIVE_MODE-<unset>}" "${WINE_METAL_MAX_DRAWABLES-<unset>}"
+  '
+}
+test "$(mw19_vram_check mem_gb=12)" = "sbc=1 vram=3584 mask=0x100 coh=<unset> rm=0 drw=2"
+test "$(mw19_vram_check mem_gb=16)" = "sbc=1 vram=6144 mask=0x100 coh=<unset> rm=0 drw=3"
+test "$(mw19_vram_check mem_gb=20)" = "sbc=1 vram=8192 mask=0x100 coh=<unset> rm=0 drw=3"
+test "$(mw19_vram_check mem_gb=24)" = "sbc=1 vram=<unset> mask=0x100 coh=<unset> rm=0 drw=3"
+test "$(mw19_vram_check mem_gb=16 MW19_STAGE_BC=0 MW19_MTLFX_REACTIVE_MODE=off)" = "sbc=0 vram=6144 mask=<unset> coh=<unset> rm=<unset> drw=3"
+test "$(mw19_vram_check mem_gb=16 MW19_METAL4_OPT=0)" = "sbc=<unset> vram=<unset> mask=<unset> coh=<unset> rm=<unset> drw=3"
 
 sed -n '/^sil_iw8_os_build() {/,/^}/p; /^sil_iw8_crossarch_metal() {/,/^}/p' "$kit/tools/iw8mod.sh" > "$tmp/iw8-a2.sh"
 test -s "$tmp/iw8-a2.sh"
@@ -1145,8 +1242,35 @@ run_iw8_a2() {
 test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62)" = "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf1.os26C62"
 test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
   "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf1.mlc0.uat0.rsc0.os26C62"
+test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 IW8MOD_D3DM_RGB32_TYPED_BUFFERS=0)" = \
+  "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf1.rgb0.os26C62"
+test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 IW8MOD_D3DM_BOUNDS_CHECK=1 IW8MOD_STAGE_BC=1)" = \
+  "io.siliconium.iw8mod.crossarch.mtl1.bc1.nan00.pi1.fnf1.sbm100.os26C62"
+test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 SIL_IR_FLUSH_FRAG_NAN=0)" = \
+  "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf1.ffn0.os26C62"
+test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 SIL_IR_FLOAT_TO_UNORM=0 IW8MOD_IR_FLUSH_FRAG_NAN=1)" = \
+  "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf1.ftu0.ffn1.os26C62"
+test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 IW8MOD_METAL4_OPT=0 SIL_IR_FLUSH_FRAG_NAN=1)" = \
+  "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf1.os26C62"
+# Verify IW8-Mod dynamic VRAM budget tiers, default sbm=0x100 + coh=0x100 + rm=0, and clean opt-outs
+iw8_vram_check() {
+  env -i PATH="$a2_bin:/usr/bin:/bin" "$@" /bin/bash -eu -c '
+    chip_gen=1 iw8_cache_id=io.siliconium.iw8mod.144 iw8_profile_version=1.44.0 iw8_drawables=3 flush_frag_nan=1
+    . "'"$kit/tools/dx12-common.sh"'"
+    . "'"$tmp/iw8-a2.sh"'"
+    sil_iw8_crossarch_metal
+    printf "sbc=%s vram=%s mask=%s coh=%s rm=%s\n" "${SIL_STAGE_BC-<unset>}" "${SIL_VRAM_BUDGET_MB-<unset>}" "${SIL_BC_STAGE_MASK-<unset>}" "${SIL_IR_COHERENT_MASK-<unset>}" "${SIL_MTLFX_REACTIVE_MODE-<unset>}"
+  '
+}
+test "$(iw8_vram_check mem_gb=8)"  = "sbc=1 vram=3584 mask=0x100 coh=0x100 rm=0"
+test "$(iw8_vram_check mem_gb=16)" = "sbc=1 vram=6144 mask=0x100 coh=0x100 rm=0"
+test "$(iw8_vram_check mem_gb=20)" = "sbc=1 vram=8192 mask=0x100 coh=0x100 rm=0"
+test "$(iw8_vram_check mem_gb=24)" = "sbc=1 vram=<unset> mask=0x100 coh=0x100 rm=0"
+test "$(iw8_vram_check mem_gb=16 IW8MOD_VRAM_BUDGET_MB=0)" = "sbc=1 vram=<unset> mask=0x100 coh=0x100 rm=0"
+test "$(iw8_vram_check mem_gb=16 IW8MOD_STAGE_BC=0 IW8MOD_IR_COHERENT_MASK=off IW8MOD_MTLFX_REACTIVE_MODE=off)" = "sbc=0 vram=6144 mask=<unset> coh=<unset> rm=<unset>"
+test "$(iw8_vram_check mem_gb=16 IW8MOD_METAL4_OPT=0)" = "sbc=<unset> vram=<unset> mask=<unset> coh=<unset> rm=<unset>"
 
-# MW4 CrossArch: Wave A2 defaults ON (.mlc0.uat0.rsc0) and individually overridable to 1 / off / MW4_METAL4_OPT=0
+# MW4 CrossArch: Wave A2 reverted to Apple defaults (<unset>) + opt-in overrides (.mlc/.uat/.rsc/.ffn) & MW4_METAL4_OPT=0
 sed -n '/^  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal$/,/^  export DIRHELPER_USER_DIR_SUFFIX=/p' "$kit/mw4.sh" > "$tmp/mw4-a2-env.sh"
 test -s "$tmp/mw4-a2-env.sh"
 mkdir -p "$a2_kit/payload/mw4"
@@ -1158,22 +1282,22 @@ run_mw4_a2() {
     mw4_ca_engine=/tmp/eng kit="'"$a2_kit"'"
     f() {
       . "'"$tmp/mw4-a2-env.sh"'"
-      printf "%s/%s/%s/%s\n" "${D3DM_MIN_LOD_CLAMP-<unset>}" "${SIL_IR_UNALIGNED_TYPED-<unset>}" \
-        "${SIL_IR_REDUCE_SINCOS-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
+      printf "%s/%s/%s/%s/%s\n" "${D3DM_MIN_LOD_CLAMP-<unset>}" "${SIL_IR_UNALIGNED_TYPED-<unset>}" \
+        "${SIL_IR_REDUCE_SINCOS-<unset>}" "${SIL_IR_FLUSH_FRAG_NAN-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
     }
     f
   '
 }
 test "$(run_mw4_a2 MW4_OS_BUILD=26C62)" = \
-  "0/0/0/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62"
-test "$(run_mw4_a2 MW4_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=1 SIL_IR_UNALIGNED_TYPED=1 SIL_IR_REDUCE_SINCOS=1)" = \
-  "1/1/1/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc1.uat1.rsc1.g40b4.os26C62"
-test "$(run_mw4_a2 MW4_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=off SIL_IR_UNALIGNED_TYPED=off SIL_IR_REDUCE_SINCOS=off)" = \
-  "<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62"
-test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_METAL4_OPT=0)" = \
-  "0/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.g40b4.os26C62"
+  "<unset>/<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
+  "0/0/0/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_IR_FLUSH_FRAG_NAN=0)" = \
+  "<unset>/<unset>/<unset>/0/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.ffn0.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_FLUSH_FRAG_NAN=0)" = \
+  "0/<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.g40b4.os26C62"
 
-echo "PASS  Wave A2 BO7+MW4 IR defaults (mlc0/uat0/rsc0), =1/=off opt-outs, and universal DX12 cache-tag isolation (BO7/MW4/CW/BO6/MW19/IW8-Mod)"
+echo "PASS  Wave A2 reverted to Apple defaults on BO7+MW4, BO7 FFN=1 default (.ffn1), opt-in overrides, and universal DX12 cache-tag isolation (BO7/MW4/CW/BO6/MW19/IW8-Mod)"
 
 # 12. M10 differential verification: compile the ACTUAL native C parse_stage_mask() and
 #     parse_opt_compat_clear_env() directly from dx12-metal4-opt-arm64.c and assert

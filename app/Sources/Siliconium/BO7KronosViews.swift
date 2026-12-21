@@ -821,15 +821,15 @@ struct BO7GPTK4Card: View {
     private var isCrossArchOwn: Bool { requiresCrossArch || isMW4 || isBO6 }
     private var isIW8: Bool { !isBO7 && !isCrossArchOwn }
     private var installed: Bool {
-        if isBO6 { return state.bo7Status.gptk4Installed || state.snapshot.coldWarCrossArchKit }
-        if isBO7 || isCrossArchOwn { return state.bo7Status.gptk4Installed }
+        if isCrossArchOwn { return state.bo7Status.gptk4Installed || state.snapshot.coldWarCrossArchKit }
+        if isBO7 { return state.bo7Status.gptk4Installed }
         return state.snapshot.iw8NativeKit || state.snapshot.iw8CrossArchKit
     }
     private var versionText: String {
         state.bo7Status.gptk4Version.isEmpty ? "D3DMetal 4" : state.bo7Status.gptk4Version
     }
     private var hasRequiredCrossArch: Bool {
-        isBO6 ? state.snapshot.coldWarCrossArchKit : state.bo7Status.crossArchInstalled
+        isCrossArchOwn ? state.snapshot.coldWarCrossArchKit : state.bo7Status.crossArchInstalled
     }
     private var missingCrossArchForOwn: Bool { isCrossArchOwn && installed && !hasRequiredCrossArch }
     private var installedDescription: String {

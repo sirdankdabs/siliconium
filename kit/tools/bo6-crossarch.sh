@@ -292,7 +292,7 @@ bo6_norm_mask() {   # <raw_val> [mode: stage|stage3|sbm|compat]
 
 bo6_graphics() {
   local os_major cpu_brand gen fast_ir=0 bc_def=1 nan_def=0 drawables=3 cache_tag os_build=""
-  local rgb32="" m4_opt_dylib="" eff_stage_bc=0 eff_sbm_tag="" raw_rm=""
+  local rgb32="" m4_opt_dylib="" eff_stage_bc=0 eff_sbm_tag="" raw_rm="" raw_ffn=""
   local mem_bytes="" gfx_mem_gb="" raw_vram_mb="" vram_is_auto=0
   local eng="${bo6_ca_engine:-${engine:-${home:-}/cache/bo6-crossarch-engine}}"
   local gdir="${bo6_gptk4_dir:-${gptk:-${home:-}/cache/gptk4}}"
@@ -381,6 +381,11 @@ bo6_graphics() {
   if [ "${BO6_METAL4_OPT:-1}" != "0" ] && [ "${SIL_METAL4_OPT:-1}" != "0" ] &&
      [ -n "$m4_opt_dylib" ] && [ -f "$m4_opt_dylib" ]; then
     bo6_eff_m4opt=1
+    raw_ffn="${BO6_IR_FLUSH_FRAG_NAN:-${SIL_IR_FLUSH_FRAG_NAN:-}}"
+    case "$raw_ffn" in
+      0|1) export SIL_IR_FLUSH_FRAG_NAN="$raw_ffn" ;;
+      *)   unset SIL_IR_FLUSH_FRAG_NAN ;;
+    esac
     if [ "$D3DM_BOUNDS_CHECK" = "1" ] && [ "${BO6_STAGE_BC:-${SIL_STAGE_BC:-1}}" != "0" ]; then
       eff_stage_bc=1
       export SIL_BC_STAGE_MASK="${BO6_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
@@ -442,7 +447,7 @@ bo6_graphics() {
         ;;
     esac
   else
-    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB
+    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB SIL_IR_FLUSH_FRAG_NAN
   fi
 
   if [ -n "${BO6_D3DM_EXE_OVERRIDE:-}" ]; then
@@ -522,6 +527,7 @@ bo6_graphics() {
     case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) cache_tag="${cache_tag}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
     case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) cache_tag="${cache_tag}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac
     case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) cache_tag="${cache_tag}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
+    case "${SIL_IR_FLUSH_FRAG_NAN:-}" in 0|1) cache_tag="${cache_tag}.ffn${SIL_IR_FLUSH_FRAG_NAN}" ;; esac
     if [ -n "${SIL_IR_COHERENT_MASK:-}" ]; then
       local eff_coh_tag=""
       eff_coh_tag=$(bo6_norm_mask "$SIL_IR_COHERENT_MASK" stage)

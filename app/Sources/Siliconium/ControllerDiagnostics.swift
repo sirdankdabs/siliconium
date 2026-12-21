@@ -275,7 +275,7 @@ enum ControllerDiagnostics {
     /// Value exported as `SIL_MIC_CAPTURE` to child scripts and Wine processes.
     /// - `"1"` ONLY when macOS has authorized Microphone AND the player has not
     ///   explicitly chosen `.skip`. Preserves default multiplayer voice chat
-    ///   (BO7 / IW8-Mod) for players who already granted Microphone access.
+    ///   (BO7) for players who already granted Microphone access.
     /// - `"0"` whenever Microphone is `.notDetermined`, `.denied`, `.restricted`,
     ///   or explicitly kept off (`.skip`), preventing mid-game TCC dialogs or freezes.
     static func silMicCaptureEnvValue(

@@ -469,7 +469,7 @@ mw4_snapshot_fresh_defaults() {
   local pfx=$1 tune=${2:-1} gpid=${3:-}
   [ "$tune" != 0 ] || return 0
   [ -d "$pfx" ] && [ ! -L "$pfx" ] || return 0
-  [ ! -e "$pfx/.sil-mw4-preset-v6" ] && [ ! -e "$pfx/.sil-mw4-preset-v5" ] &&
+  [ ! -e "$pfx/.sil-mw4-preset-v7" ] && [ ! -e "$pfx/.sil-mw4-preset-v6" ] && [ ! -e "$pfx/.sil-mw4-preset-v5" ] &&
     [ ! -e "$pfx/.sil-mw4-preset-v4" ] &&
     [ ! -e "$pfx/.sil-mw4-preset-v3" ] && [ ! -e "$pfx/.sil-mw4-preset-v2" ] &&
     [ ! -e "$pfx/.sil-mw4-preset-v1" ] &&
@@ -881,28 +881,28 @@ mw4_tune_profiles() {
 
   sub hardware_defaults {
     my ($m_gb, $g_tier, $g_score, $pc, $ov_w, $ov_vram) = @_;
-    my ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $bullet_imp);
+    my ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $weather_q, $bullet_imp);
     if ($m_gb <= 12) {
-      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $bullet_imp) =
-        ('2', '0.450000', 'Low', '1', 'aniso 8x', 'Off', 'Off', 'false');
+      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $weather_q, $bullet_imp) =
+        ('2', '0.450000', 'Low', '1', 'aniso 8x', 'Off', 'Off', 'Off', 'false');
     } elsif ($m_gb <= 16) {
-      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $bullet_imp) =
-        ('1', '0.550000', 'High', '0', 'aniso 16x', 'Low', 'Low', 'true');
+      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $weather_q, $bullet_imp) =
+        ('1', '0.550000', 'High', '0', 'aniso 16x', 'Low', 'Low', 'Low', 'true');
     } elsif ($m_gb <= 20) {
-      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $bullet_imp) =
-        ('1', '0.550000', 'High', '0', 'aniso 16x', 'Low', 'Low', 'true');
+      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $weather_q, $bullet_imp) =
+        ('1', '0.550000', 'High', '0', 'aniso 16x', 'Low', 'Low', 'Low', 'true');
     } elsif ($m_gb <= 28) {
-      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $bullet_imp) =
-        ('0', '0.620000', 'High', '0', 'aniso 16x', 'Low', 'Low', 'true');
+      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $weather_q, $bullet_imp) =
+        ('0', '0.620000', 'High', '0', 'aniso 16x', 'Low', 'Low', 'Low', 'true');
     } elsif ($m_gb <= 40) {
-      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $bullet_imp) =
-        ('0', '0.680000', 'High', '0', 'aniso 16x', 'Low', 'Low', 'true');
+      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $weather_q, $bullet_imp) =
+        ('0', '0.680000', 'High', '0', 'aniso 16x', 'Low', 'Low', 'Low', 'true');
     } elsif ($m_gb <= 56) {
-      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $bullet_imp) =
-        ('0', '0.750000', 'High', '0', 'aniso 16x', 'Low', 'Low', 'true');
+      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $weather_q, $bullet_imp) =
+        ('0', '0.750000', 'High', '0', 'aniso 16x', 'Low', 'Low', 'Low', 'true');
     } else {
-      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $bullet_imp) =
-        ('0', '0.800000', 'High', '0', 'aniso 16x', 'Low', 'Low', 'true');
+      ($tex_q, $vram_scale, $world_stream, $st_lod_skip, $tex_filter, $ao_q, $sss_q, $weather_q, $bullet_imp) =
+        ('0', '0.800000', 'High', '0', 'aniso 16x', 'Low', 'Low', 'Low', 'true');
     }
     $vram_scale = $ov_vram if defined $ov_vram && $ov_vram ne '';
 
@@ -952,6 +952,14 @@ mw4_tune_profiles() {
       $vol_q = 'QUALITY_LOW'; $refl_half = 'true';
     }
 
+    # Tier 3-4 (>=24 GB Macs) scale AmbientLightingQuality=Medium and SSRQuality=Low;
+    # Tier 1-2 and <=20 GB keep AmbientLightingQuality=Low/Off and SSRQuality=Off.
+    my $ssr_q = 'Off';
+    if ($g_tier >= 3 && $m_gb >= 24) {
+      $ao_q  = 'Medium';
+      $ssr_q = 'Low';
+    }
+
     # Never enable Frame Generation automatically on Tier 1/2 Macs (interpolating from low real FPS
     # causes severe camera blur/latency); auto-enable only on high-FPS Tier 3/4 (>=24 GB) Metal 4 Macs.
     my $dlss_fg_on = ($native_dlss_fg_avail && ($ca_dlss_fg eq '1' || ($ca_dlss_fg eq 'auto' && $g_tier >= 3 && $m_gb >= 24))) ? 'true' : 'false';
@@ -982,6 +990,9 @@ mw4_tune_profiles() {
       'ReflectionProbeRelighting'       => '2',
       'VolumetricQuality@0'             => $vol_q,
       'VolumetricQuality@1'             => $vol_q,
+      'WeatherGridVolumesQuality'       => $weather_q,
+      'SSRQuality@0'                    => $ssr_q,
+      'SSRQuality@1'                    => $ssr_q,
       'AmbientLightingQuality'          => $ao_q,
       'ScreenSpaceShadowQuality'        => $sss_q,
       'ParticleQuality'                 => $part_q,
@@ -990,6 +1001,16 @@ mw4_tune_profiles() {
       'VideoMemoryScaleMP'              => $vram_scale,
       'RendererWorkerCount'             => $workers,
     };
+  }
+
+  sub legacy_v6_hardware_defaults {
+    my ($m_gb, $g_tier, $g_score, $pc, $ov_w, $ov_vram) = @_;
+    my $d = hardware_defaults($m_gb, $g_tier, $g_score, $pc, $ov_w, $ov_vram);
+    $d->{'WeatherGridVolumesQuality'} = 'Off';
+    $d->{'SSRQuality@0'}              = 'Off';
+    $d->{'SSRQuality@1'}              = 'Off';
+    $d->{'AmbientLightingQuality'}    = ($m_gb <= 12) ? 'Off' : 'Low';
+    return $d;
   }
 
   sub legacy_v4_hardware_defaults {
@@ -1082,6 +1103,9 @@ mw4_tune_profiles() {
       'ReflectionProbeRelighting'       => '2',
       'VolumetricQuality@0'             => $vol_q,
       'VolumetricQuality@1'             => $vol_q,
+      'WeatherGridVolumesQuality'       => 'Off',
+      'SSRQuality@0'                    => 'Off',
+      'SSRQuality@1'                    => 'Off',
       'AmbientLightingQuality'          => $ao_q,
       'ScreenSpaceShadowQuality'        => $sss_q,
       'ParticleQuality'                 => $part_q,
@@ -1175,6 +1199,9 @@ mw4_tune_profiles() {
       'ReflectionProbeRelighting'       => '1',
       'VolumetricQuality@0'             => $vol_q,
       'VolumetricQuality@1'             => $vol_q,
+      'WeatherGridVolumesQuality'       => 'Off',
+      'SSRQuality@0'                    => 'Off',
+      'SSRQuality@1'                    => 'Off',
       'AmbientLightingQuality'          => 'Off',
       'ScreenSpaceShadowQuality'        => 'Off',
       'ParticleQuality'                 => $part_q,
@@ -1240,6 +1267,9 @@ mw4_tune_profiles() {
       'ReflectionProbeRelighting'       => '1',
       'VolumetricQuality@0'             => $vol_q,
       'VolumetricQuality@1'             => $vol_q,
+      'WeatherGridVolumesQuality'       => 'Off',
+      'SSRQuality@0'                    => 'Off',
+      'SSRQuality@1'                    => 'Off',
       'AmbientLightingQuality'          => $ao_q,
       'ScreenSpaceShadowQuality'        => 'Off',
       'ParticleQuality'                 => $part_q,
@@ -1386,19 +1416,21 @@ mw4_tune_profiles() {
   }
 
   my $cur_hw = hardware_defaults($mem_gb, $gpu_tier, $gpu_score, $pcores, $explicit_workers, $explicit_vram);
-  my $hw_sig = sprintf('mw4-v6:M%d:%dg:%dg:s%d:t%d:%dp:w%s:v%s',
+  my $hw_sig = sprintf('mw4-v7:M%d:%dg:%dg:s%d:t%d:%dp:w%s:v%s',
     $chip_gen, $mem_gb, $gpu_cores, $gpu_score, $gpu_tier, $pcores,
     $cur_hw->{RendererWorkerCount}, $cur_hw->{VideoMemoryScaleMP});
   my $profile_sig = sprintf('mw4-profile-v1:M%d:%dg:%dg:t%d:%dp',
     $chip_gen, $mem_gb, $gpu_cores, $gpu_tier, $pcores);
 
+  my $preset_v7 = "$prefix/.sil-mw4-preset-v7";
   my $preset_v6 = "$prefix/.sil-mw4-preset-v6";
   my $preset_v5 = "$prefix/.sil-mw4-preset-v5";
   my $preset_v4 = "$prefix/.sil-mw4-preset-v4";
   my $preset_v3 = "$prefix/.sil-mw4-preset-v3";
   my $preset_v2 = "$prefix/.sil-mw4-preset-v2";
   my $preset_v1 = "$prefix/.sil-mw4-preset-v1";
-  my $previous  = (-f $preset_v6 && !-l $preset_v6) ? $preset_v6
+  my $previous  = (-f $preset_v7 && !-l $preset_v7) ? $preset_v7
+                : (-f $preset_v6 && !-l $preset_v6) ? $preset_v6
                 : (-f $preset_v5 && !-l $preset_v5) ? $preset_v5
                 : (-f $preset_v4 && !-l $preset_v4) ? $preset_v4
                 : (-f $preset_v3 && !-l $preset_v3) ? $preset_v3
@@ -1410,10 +1442,10 @@ mw4_tune_profiles() {
 
   my $aa_pref = ($ca_mfx eq '1') ? 'DLSS' : 'SMAA';
 
-  # Core always-enforced safety keys (run even when MW4_PERF_TUNE=0 or MW4_LIGHTING_GUARD=0)
+  # Core always-enforced safety keys (run even when MW4_PERF_TUNE=0 or MW4_LIGHTING_GUARD=0).
+  # ShaderQuality=Low MUST stay locked to prevent black operator skin on Apple8+/M5+.
   my @always_core = (
     ['ShaderQuality',            'Low'],
-    ['ShadingQuality',           'Low'],
     ['Tessellation',             '0_Off'],
     ['DxrMode@0',                'Off'],
     ['DxrMode@1',                'Off'],
@@ -1425,17 +1457,13 @@ mw4_tune_profiles() {
     ['AudioWantedChannelsNumber','2'],
   );
 
-  # Promoted lighting/artifact guards (always_kv when MW4_LIGHTING_GUARD!=0; initial preset when 0).
-  # AmbientLightingQuality=Low and ScreenSpaceShadowQuality=Low are live-verified speckle-free
-  # and restore grounded contact shadows, so they live in preset/hardware defaults instead of forcing Off.
+  # Stability, UMA, reset, and shading guards (always_kv when MW4_LIGHTING_GUARD!=0; initial preset when 0).
+  # WeatherGridVolumesQuality, SSRQuality@0/@1, WaterCausticsMode, and DofEnable live in one-time
+  # @preset_list/hardware_defaults (matching BO6/BO7) so user in-game lighting tweaks persist across launches.
   my @lighting_guards = (
-    ['SSRQuality@0',              'Off'],
-    ['SSRQuality@1',              'Off'],
+    ['ShadingQuality',            'Low'],
     ['GPUUploadHeaps',            'false'],
-    ['DofEnable',                 'Off'],
     ['SubdivisionLevel',          '0'],
-    ['WeatherGridVolumesQuality', 'Off'],
-    ['WaterCausticsMode',         'Off'],
     ['DxrDenoiser',               'Default'],
     ['DLSSModelUI',               'CNN'],
     ['RecommendedSet',            'true'],
@@ -1479,14 +1507,15 @@ mw4_tune_profiles() {
     ['MaxFpsInMenu',                     '60'],
     ['MaxFpsOutOfFocus',                 '5'],
     ['SustainabilityMenuSceneResolution','full'],
-    ['SSRQuality@0',                     'Off'],
-    ['SSRQuality@1',                     'Off'],
+    ['ShadingQuality',                   'Low'],
+    ['SSRQuality@0',                     $cur_hw->{'SSRQuality@0'}],
+    ['SSRQuality@1',                     $cur_hw->{'SSRQuality@1'}],
     ['ScreenSpaceShadowQuality',         $cur_hw->{ScreenSpaceShadowQuality}],
     ['AmbientLightingQuality',           $cur_hw->{AmbientLightingQuality}],
     ['ReflectionProbeRelighting',        '2'],
     ['DeferredPhysics',                  $cur_hw->{DeferredPhysics}],
     ['STLodSkip',                        $cur_hw->{STLodSkip}],
-    ['WeatherGridVolumesQuality',        'Off'],
+    ['WeatherGridVolumesQuality',        $cur_hw->{WeatherGridVolumesQuality}],
     ['WaterCausticsMode',                'Off'],
     ['WaterWaveWetness',                 $cur_hw->{WaterWaveWetness}],
     ['MarksEntsPlayerOnly',              $cur_hw->{MarksEntsPlayerOnly}],
@@ -1679,7 +1708,7 @@ mw4_tune_profiles() {
           }
           atomic_write($target, $body);
           if ($perf_tune ne '0') {
-            atomic_write($preset_v6, "$hw_sig\n");
+            atomic_write($preset_v7, "$hw_sig\n");
             $thermal_done{gfx} = 1;
             if ($explicit_res ne '') {
               atomic_write($res_stamp, "$explicit_res\n");
@@ -1768,14 +1797,20 @@ mw4_tune_profiles() {
       } else {
         %initial = %first_preset;
       }
-    } elsif ($cur_sig =~ /^mw4-v6:M\d+:(\d+)g:(\d+)g:s(\d+):t(\d+):(\d+)p:w(\d+):v([0-9.]+)$/) {
+    } elsif ($cur_sig =~ /^mw4-v7:M\d+:(\d+)g:(\d+)g:s(\d+):t(\d+):(\d+)p:w(\d+):v([0-9.]+)$/) {
       my $old_hw = hardware_defaults(int($1), int($4), int($3), int($5), $6, $7);
       for my $k (keys %$cur_hw) {
         $old_defaults{$k} = $old_hw->{$k} if exists $old_hw->{$k} && !exists $old_defaults{$k};
         $new_defaults{$k} = $cur_hw->{$k} if !exists $new_defaults{$k};
       }
+    } elsif ($cur_sig =~ /^mw4-v6:M\d+:(\d+)g:(\d+)g:s(\d+):t(\d+):(\d+)p:w(\d+):v([0-9.]+)$/) {
+      my $old_hw = legacy_v6_hardware_defaults(int($1), int($4), int($3), int($5), $6, $7);
+      for my $k (keys %$cur_hw) {
+        $old_defaults{$k} = $old_hw->{$k} if exists $old_hw->{$k} && !exists $old_defaults{$k};
+        $new_defaults{$k} = $cur_hw->{$k} if !exists $new_defaults{$k};
+      }
     } elsif ($cur_sig =~ /^mw4-v5:M\d+:(\d+)g:(\d+)g:s(\d+):t(\d+):(\d+)p:w(\d+):v([0-9.]+)$/) {
-      my $old_hw = hardware_defaults(int($1), int($4), int($3), int($5), $6, $7);
+      my $old_hw = legacy_v6_hardware_defaults(int($1), int($4), int($3), int($5), $6, $7);
       for my $k (keys %$cur_hw) {
         $old_defaults{$k} = $old_hw->{$k} if exists $old_hw->{$k} && !exists $old_defaults{$k};
         $new_defaults{$k} = $cur_hw->{$k} if !exists $new_defaults{$k};
@@ -1906,7 +1941,7 @@ mw4_tune_profiles() {
   my %graphics = (%initial, %res_sync, %always_kv);
   my $found_gfx = update_files(\@existing_gfx, \%graphics, 1, \%old_defaults, \%new_defaults, $low_mem_vram_cap);
   if ($found_gfx && $apply_preset) {
-    atomic_write($preset_v6, "$hw_sig\n");
+    atomic_write($preset_v7, "$hw_sig\n");
   }
   if ($found_gfx && $perf_tune ne '0') {
     $thermal_done{gfx} = 1;
@@ -2030,7 +2065,7 @@ mw4_tune_profiles() {
     atomic_write($thermal_stamp, join("\n", sort keys %thermal_done) . "\n");
   }
 
-  if (-f $initial_snap && !-l $initial_snap && (-e $preset_v6 || -e $preset_v5 || -e $preset_v4 || -e $preset_v3 || -e $preset_v2) && (-e $preset_v1 || -e $profile_stamp || -l $profile_stamp)) {
+  if (-f $initial_snap && !-l $initial_snap && (-e $preset_v7 || -e $preset_v6 || -e $preset_v5 || -e $preset_v4 || -e $preset_v3 || -e $preset_v2) && (-e $preset_v1 || -e $profile_stamp || -l $profile_stamp)) {
     unlink($initial_snap);
   }
 # MW4_TUNE_PERL_END
@@ -2904,15 +2939,13 @@ REG
     0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$MW4_D3DM_RGB32_TYPED_BUFFERS" ;;
     *)   export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$rgb32_def" ;;
   esac
-  # Wave A2 verified Apple7-9 IR spill reductions (+1.34% FPS, +7.7% 1% low,
-  # +54% 0.1% low, -444 MiB App RAM, 0 faults, visually clean on MW4 MAYHEM):
-  # default D3DM_MIN_LOD_CLAMP=0, SIL_IR_UNALIGNED_TYPED=0, SIL_IR_REDUCE_SINCOS=0
-  # (each individually overridable to 1 or off/default via env for A/B testing).
-  local mw4_mlc="${MW4_D3DM_MIN_LOD_CLAMP:-${D3DM_MIN_LOD_CLAMP:-0}}"
+  # Keep Apple IR defaults (MIN_LOD_CLAMP=1, UNALIGNED_TYPED=1, REDUCE_SINCOS=1) unset by
+  # default to prevent unclamped mip-0 lightmap/probe sampling and typed-buffer/trig corruption;
+  # opt-in overrides remain supported via MW4_*/D3DM_*/SIL_IR_* with .mlc/.uat/.rsc isolation.
+  local mw4_mlc="${MW4_D3DM_MIN_LOD_CLAMP:-${D3DM_MIN_LOD_CLAMP:-}}"
   case "$mw4_mlc" in
     0|1) export D3DM_MIN_LOD_CLAMP="$mw4_mlc" ;;
-    off|OFF|default|DEFAULT) unset D3DM_MIN_LOD_CLAMP ;;
-    *)   export D3DM_MIN_LOD_CLAMP="0" ;;
+    *)   unset D3DM_MIN_LOD_CLAMP ;;
   esac
   local runtime_dylib="${kit:+${kit}/payload/mw4/libmw4-runtime-arm64.dylib}"
   local eff_mw4_rt=0 eff_stage_bc=0 eff_sbm_tag="" eff_snm_tag="" eff_rm=""
@@ -2920,23 +2953,26 @@ REG
      { [ -z "${kit:-}" ] || [ -f "$runtime_dylib" ]; }; then
     eff_mw4_rt=1
     if [ "${MW4_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
-      local mw4_uat="${MW4_IR_UNALIGNED_TYPED:-${SIL_IR_UNALIGNED_TYPED:-0}}"
+      local mw4_uat="${MW4_IR_UNALIGNED_TYPED:-${SIL_IR_UNALIGNED_TYPED:-}}"
       case "$mw4_uat" in
         0|1) export SIL_IR_UNALIGNED_TYPED="$mw4_uat" ;;
-        off|OFF|default|DEFAULT) unset SIL_IR_UNALIGNED_TYPED ;;
-        *)   export SIL_IR_UNALIGNED_TYPED="0" ;;
+        *)   unset SIL_IR_UNALIGNED_TYPED ;;
       esac
-      local mw4_rsc="${MW4_IR_REDUCE_SINCOS:-${SIL_IR_REDUCE_SINCOS:-0}}"
+      local mw4_rsc="${MW4_IR_REDUCE_SINCOS:-${SIL_IR_REDUCE_SINCOS:-}}"
       case "$mw4_rsc" in
         0|1) export SIL_IR_REDUCE_SINCOS="$mw4_rsc" ;;
-        off|OFF|default|DEFAULT) unset SIL_IR_REDUCE_SINCOS ;;
-        *)   export SIL_IR_REDUCE_SINCOS="0" ;;
+        *)   unset SIL_IR_REDUCE_SINCOS ;;
+      esac
+      local mw4_ffn="${MW4_IR_FLUSH_FRAG_NAN:-${SIL_IR_FLUSH_FRAG_NAN:-}}"
+      case "$mw4_ffn" in
+        0|1) export SIL_IR_FLUSH_FRAG_NAN="$mw4_ffn" ;;
+        *)   unset SIL_IR_FLUSH_FRAG_NAN ;;
       esac
     else
-      unset SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS
+      unset SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS SIL_IR_FLUSH_FRAG_NAN
     fi
     declare -F sil_dx12_norm_mask >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
-    if [ "$D3DM_BOUNDS_CHECK" = 1 ] && [ "${MW4_STAGE_BC:-1}" != 0 ]; then
+    if [ "$D3DM_BOUNDS_CHECK" = 1 ] && [ "${MW4_STAGE_BC:-${SIL_STAGE_BC:-1}}" != 0 ]; then
       eff_stage_bc=1
       export SIL_BC_STAGE_MASK="${MW4_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
       eff_sbm_tag=$(sil_dx12_norm_mask "$SIL_BC_STAGE_MASK" sbm)
@@ -2970,7 +3006,7 @@ REG
       unset SIL_MTLFX_REACTIVE_MODE
     fi
   else
-    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS
+    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS SIL_IR_FLUSH_FRAG_NAN
   fi
   if [ "${MW4_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$MW4_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
   if [ "${MW4_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$MW4_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
@@ -2990,6 +3026,7 @@ REG
     case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
     case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac
     case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
+    case "${SIL_IR_FLUSH_FRAG_NAN:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.ffn${SIL_IR_FLUSH_FRAG_NAN}" ;; esac
     if [ -n "${SIL_IR_COHERENT_MASK:-}" ]; then
       local eff_coh_tag=""
       eff_coh_tag=$(sil_dx12_norm_mask "$SIL_IR_COHERENT_MASK" stage)
@@ -3131,7 +3168,7 @@ REG
   local attempt=1 rc=0 launch_epoch=0 session_log=""
   while :; do
     session_log="$mw4_logs/$(date +%Y%m%dT%H%M%S)-crossarch-$$-a${attempt}.log"
-    printf '%s\n' "--- $(date) Call of Duty: Modern Warfare 4 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} attempt=${attempt}] dir=$mw4_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(s${gpu_score}/T${gpu_tier})/${pcores}p driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} pi=${D3DM_POSITION_INVARIANCE} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-0} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} fastir=${MW4_D3DM_FAST_IR:-0} ov=${D3DM_EXE_OVERRIDE} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} dlss_fg=${ca_dlss_fg} refl=${MW4_REFLECTION_STAGES:-keep} lg=${MW4_LIGHTING_GUARD:-1} aim=${MW4_AIM_INPUT:-auto} reflex=${eff_reflex} mic=${eff_mic} rt=${eff_mw4_rt:-0} ds=${eff_ds:-0} rm=${eff_rm:-off} sc=${use_sc:-0} drawables=${WINE_METAL_MAX_DRAWABLES} psolib=${mw4_psolib_count} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]}" >> "$mw4_log"
+    printf '%s\n' "--- $(date) Call of Duty: Modern Warfare 4 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} attempt=${attempt}] dir=$mw4_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(s${gpu_score}/T${gpu_tier})/${pcores}p driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} pi=${D3DM_POSITION_INVARIANCE} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-0} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} ffn=${SIL_IR_FLUSH_FRAG_NAN:-def} fastir=${MW4_D3DM_FAST_IR:-0} ov=${D3DM_EXE_OVERRIDE} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} dlss_fg=${ca_dlss_fg} refl=${MW4_REFLECTION_STAGES:-keep} lg=${MW4_LIGHTING_GUARD:-1} aim=${MW4_AIM_INPUT:-auto} reflex=${eff_reflex} mic=${eff_mic} rt=${eff_mw4_rt:-0} ds=${eff_ds:-0} rm=${eff_rm:-off} sc=${use_sc:-0} drawables=${WINE_METAL_MAX_DRAWABLES} psolib=${mw4_psolib_count} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]}" >> "$mw4_log"
     printf 'session log: %s\n' "$session_log" >> "$mw4_log"
 
     if [ "$attempt" = 1 ]; then

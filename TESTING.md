@@ -57,7 +57,7 @@ Run the macOS tests against the helper in a built app.
 
 The suite uses temporary folders, sample Wine output and disposable processes. It checks fatal signals, fresh and reused game logs, split debugger output, privacy, duplicate handling and monitor shutdown. Normal exits, nonzero return codes, Stop, Force Quit, launcher errors, handled exceptions and old log entries must produce zero new crash reports. A crash without a fatal signal on a watched process or attributable Wine exception output can go unreported.
 
-## Native Wine for MW2019, Black Ops 7 and IW8-Mod
+## Native Wine for MW2019 and Black Ops 7
 
 Set `export KIT="$PWD/dist/Siliconium.app/Contents/Resources/kit"` to check a built bundle. Run `python3 engine/native-wine-compat.py "$KIT"` and `bash tests/native-wine.sh`. The first checks the original Wine module and the three fallbacks. The second stages each launcher with simulated OS versions and a stub loader, including cache repair, OS changes and a failed registry import. These checks leave player prefixes alone.
 

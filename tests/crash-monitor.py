@@ -140,7 +140,6 @@ def test_catalog(root):
         'bo2-zombies': 'plutonium-bootstrapper-win32.exe', 'horizonmw': 'hmw-mod.exe',
         'own-wwii-zm': 's2_mp64_ship.exe', 'mw19/20261213T132446-123': 'ModernWarfare.exe',
         'bo7-kronos/20261213T132446-native-123': 'cod25-cod.exe',
-        'iw8-linuxhost/20261213T132446-123': 'ModernWarfare.exe',
         'iw8-gptk4/20261213T132446-123': 'ModernWarfare.exe',
         'bo6/20261218T161843-crossarch-123': 'sp24-cod.exe',
         'coldwar/latest': 'BlackOpsColdWar.exe',

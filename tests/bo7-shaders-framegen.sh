@@ -476,12 +476,13 @@ run_ca_env() {
     bo7_crossarch_engine=/tmp/eng win_cod25="Z:\\bo7" WINEDLLOVERRIDES="ci=n" gpctl=/nonexistent kit="${TEST_KIT_DIR:-/tmp/kit}"
     f() {
       . "'"$tmp/ca-env.sh"'"
-      printf "bc=%s nan=%s,%s rgb=%s mlc=%s uat=%s rsc=%s sbm=%s rm=%s air=%s re=%s hoist=%s cache=%s fg=%s\n" \
+      printf "bc=%s nan=%s,%s rgb=%s mlc=%s uat=%s rsc=%s ffn=%s sbm=%s rm=%s air=%s re=%s hoist=%s cache=%s fg=%s\n" \
         "$D3DM_BOUNDS_CHECK" "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" \
         "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS-<unset>}" \
         "${D3DM_MIN_LOD_CLAMP-<unset>}" \
         "${SIL_IR_UNALIGNED_TYPED-<unset>}" \
         "${SIL_IR_REDUCE_SINCOS-<unset>}" \
+        "${SIL_IR_FLUSH_FRAG_NAN-<unset>}" \
         "${SIL_BC_STAGE_MASK-<unset>}" \
         "${SIL_MTLFX_REACTIVE_MODE-<unset>}" \
         "${AIR_DISCARD_FRAGMENT_NORETURN-<unset>}" \
@@ -501,8 +502,9 @@ run_ros_env() {
     bo7_gptk4_dir=/tmp/gptk4 gpctl=/nonexistent kit=/tmp/kit
     f() {
       . "'"$tmp/ros-env.sh"'"
-      printf "bc=%s nan=%s,%s air=%s re=%s hoist=%s cache=%s fg=%s\n" \
+      printf "bc=%s nan=%s,%s ov=%s air=%s re=%s hoist=%s cache=%s fg=%s\n" \
         "$D3DM_BOUNDS_CHECK" "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" \
+        "$D3DM_EXE_OVERRIDE" \
         "${AIR_DISCARD_FRAGMENT_NORETURN-<unset>}" \
         "${METALFE_EARLY_REASSOCIATE-<unset>}" \
         "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF-<unset>}" \
@@ -512,87 +514,94 @@ run_ros_env() {
   '
 }
 
-# Live kern.osversion is appended by default when BO7_OS_BUILD is unset (CrossArch defaults RGB32=0 + Wave A2 mlc=0; Rosetta untouched).
+gotg_ov_hash=$(printf '%s' 'gotg.exe' | /usr/bin/shasum -a 256 | /usr/bin/awk '{print substr($1, 1, 6)}')
+custom_ov_hash=$(printf '%s' 'custom.exe' | /usr/bin/shasum -a 256 | /usr/bin/awk '{print substr($1, 1, 6)}')
+
+# Live kern.osversion is appended by default when BO7_OS_BUILD is unset (CrossArch keeps RGB32=0, Wave A2 reverted; Rosetta defaults gotg.exe for fragment NaN-to-zero).
 out=$(run_ca_env 2 1)
-test "$out" = "bc=1 nan=1,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.rgb0.mlc0${live_os_build:+.os$live_os_build} fg=0"
+test "$out" = "bc=1 nan=1,1 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.rgb0${live_os_build:+.os$live_os_build} fg=0"
 out=$(run_ros_env 2 1)
-test "$out" = "bc=1 nan=1,1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.snan1.fnan1${live_os_build:+.os$live_os_build} fg=0"
+test "$out" = "bc=1 nan=1,1 ov=gotg.exe air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.snan1.fnan1.ovgotgexe_${gotg_ov_hash}${live_os_build:+.os$live_os_build} fg=0"
 
 # M2 Pro & M5 Pro (Apple8+): bounds=1, nan=1,1, LLVM unset even if ambient set, BO7_FRAMEGEN=2 ignored in CrossArch
 for chip in 2 5; do
   out=$(run_ca_env "$chip" 2 BO7_OS_BUILD=26C62 AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 BO7_FRAMEGEN=2)
-  test "$out" = "bc=1 nan=1,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.rgb0.mlc0.os26C62 fg=0"
+  test "$out" = "bc=1 nan=1,1 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.rgb0.os26C62 fg=0"
   out=$(run_ros_env "$chip" 2 BO7_OS_BUILD=26C62 AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1)
-  test "$out" = "bc=1 nan=1,1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.snan1.fnan1.os26C62 fg=2"
+  test "$out" = "bc=1 nan=1,1 ov=gotg.exe air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.snan1.fnan1.ovgotgexe_${gotg_ov_hash}.os26C62 fg=2"
 done
 
 # M1 Pro (Apple7): bounds=1, nan=0,0, LLVM unset, separate cache tag in both Rosetta and CrossArch
 out=$(run_ca_env 1 1 BO7_OS_BUILD=26C62)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.mlc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.os26C62 fg=0"
 out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62)
-test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 ov=gotg.exe air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.ovgotgexe_${gotg_ov_hash}.os26C62 fg=0"
 
-# With libdx12-metal4-opt-arm64.dylib present: SIL_BC_STAGE_MASK=0x100, SIL_MTLFX_REACTIVE_MODE=0, Wave A2 defaults (mlc0, uat0, rsc0) & opt-outs
+# With libdx12-metal4-opt-arm64.dylib present: SIL_BC_STAGE_MASK=0x100, SIL_MTLFX_REACTIVE_MODE=0, SIL_IR_FLUSH_FRAG_NAN=1 (.ffn1), Wave A2 reverted to Apple defaults (<unset>), & opt-in/opt-out overrides
 mock_m4_kit="$tmp/mock-m4-kit"
 mkdir -p "$mock_m4_kit/payload/dx12"
 ln -s "$kit/tools" "$mock_m4_kit/tools"
 : > "$mock_m4_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
 out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=0 rsc=0 sbm=0x100 rm=0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62 fg=0"
-out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=1 SIL_IR_UNALIGNED_TYPED=1 SIL_IR_REDUCE_SINCOS=1)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=1 uat=1 rsc=1 sbm=0x100 rm=0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc1.uat1.rsc1.os26C62 fg=0"
-out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=off SIL_IR_UNALIGNED_TYPED=off SIL_IR_REDUCE_SINCOS=off)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> sbm=0x100 rm=0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=1 sbm=0x100 rm=0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ffn1.os26C62 fg=0"
+out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=0 rsc=0 ffn=1 sbm=0x100 rm=0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.ffn1.os26C62 fg=0"
+out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 BO7_IR_FLUSH_FRAG_NAN=0)
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=0 sbm=0x100 rm=0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ffn0.os26C62 fg=0"
+out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 BO7_IR_FLUSH_FRAG_NAN=off)
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=0x100 rm=0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.os26C62 fg=0"
 out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 D3DM_LOD_BIAS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=0 rsc=0 sbm=0x100 rm=0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.ldb0.uat0.rsc0.ftu0.cm200.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=1 sbm=0x100 rm=0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ldb0.ftu0.ffn1.cm200.os26C62 fg=0"
 out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 BO7_BC_STAGE_MASK="cs,fs" BO7_MTLFX_REACTIVE_MODE=1)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=0 rsc=0 sbm=cs,fs rm=1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm104.rgb0.mlc0.uat0.rsc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=1 sbm=cs,fs rm=1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm104.rgb0.ffn1.os26C62 fg=0"
 out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 BO7_STAGE_BC=0 BO7_MTLFX_REACTIVE_MODE=off BO7_D3DM_RGB32_TYPED_BUFFERS=1)
-test "$out" = "bc=1 nan=0,0 rgb=1 mlc=0 uat=0 rsc=0 sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb1.mlc0.uat0.rsc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=1 mlc=<unset> uat=<unset> rsc=<unset> ffn=1 sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb1.ffn1.os26C62 fg=0"
 out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 BO7_METAL4_OPT=0)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.mlc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.os26C62 fg=0"
 
 # Explicit NaN/Inf overrides (including asymmetric 1,0 vs 0,1 split) and OS build sanitization work in both paths.
 out=$(run_ca_env 2 1 BO7_OS_BUILD="26C-62 / !@#" BO7_D3DM_SAMPLE_NAN_TO_ZERO=0 BO7_D3DM_FLUSH_POS_INF_TO_NAN=0)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.mlc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.os26C62 fg=0"
 out=$(run_ca_env 2 1 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=1 BO7_D3DM_FLUSH_POS_INF_TO_NAN=0)
-test "$out" = "bc=1 nan=1,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.rgb0.mlc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=1,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.rgb0.os26C62 fg=0"
 out=$(run_ca_env 2 1 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=0 BO7_D3DM_FLUSH_POS_INF_TO_NAN=1)
-test "$out" = "bc=1 nan=0,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.fnan1.rgb0.mlc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,1 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.fnan1.rgb0.os26C62 fg=0"
 out=$(run_ros_env 2 1 BO7_OS_BUILD="" BO7_D3DM_SAMPLE_NAN_TO_ZERO=0 BO7_D3DM_FLUSH_POS_INF_TO_NAN=0)
-test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1 fg=0"
+test "$out" = "bc=1 nan=0,0 ov=gotg.exe air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.ovgotgexe_${gotg_ov_hash} fg=0"
 out=$(run_ros_env 2 1 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=1 BO7_D3DM_FLUSH_POS_INF_TO_NAN=0)
-test "$out" = "bc=1 nan=1,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.snan1.os26C62 fg=0"
+test "$out" = "bc=1 nan=1,0 ov=gotg.exe air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.snan1.ovgotgexe_${gotg_ov_hash}.os26C62 fg=0"
 out=$(run_ros_env 2 1 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=0 BO7_D3DM_FLUSH_POS_INF_TO_NAN=1)
-test "$out" = "bc=1 nan=0,1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.fnan1.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,1 ov=gotg.exe air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.fnan1.ovgotgexe_${gotg_ov_hash}.os26C62 fg=0"
 
 # Explicit opt-in for LLVM/Bridgeplay/RGB32 isolates cache (distinct .hoist1 vs .reassoc1 vs .air1)
 out=$(run_ca_env 5 2 BO7_OS_BUILD=26C62 BO7_AGX3_HOIST=1 BO7_CROSSARCH_BRIDGEPLAY=2)
-test "$out" = "bc=1 nan=1,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=1 cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.hoist1.rgb0.mlc0.os26C62 fg=2"
+test "$out" = "bc=1 nan=1,1 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=1 cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.hoist1.rgb0.os26C62 fg=2"
 out=$(run_ca_env 5 2 BO7_OS_BUILD=26C62 BO7_METALFE_REASSOCIATE=1)
-test "$out" = "bc=1 nan=1,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=1 hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.reassoc1.rgb0.mlc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=1,1 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=1 hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.reassoc1.rgb0.os26C62 fg=0"
 out=$(run_ca_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_RGB32_TYPED_BUFFERS=1)
-test "$out" = "bc=1 nan=0,0 rgb=1 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb1.mlc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=1 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb1.os26C62 fg=0"
 out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0)
-test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.rgb0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 ov=gotg.exe air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.ovgotgexe_${gotg_ov_hash}.rgb0.os26C62 fg=0"
 
-# M10: position invariance (.pi1) and D3DMetal executable profile (.ov<tag>) never collide in Rosetta or CrossArch
+# M10: position invariance (.pi1) and D3DMetal executable profile (.ov<tag>_<hash>) never collide in Rosetta or CrossArch
 out=$(run_ca_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=1)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.pi1.rgb0.mlc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.pi1.rgb0.os26C62 fg=0"
 out=$(run_ca_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_EXE_OVERRIDE=gotg.exe)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.ovgotgexe.rgb0.mlc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.ovgotgexe_${gotg_ov_hash}.rgb0.os26C62 fg=0"
 out=$(run_ca_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=1 BO7_D3DM_EXE_OVERRIDE=gotg.exe)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.pi1.ovgotgexe.rgb0.mlc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.pi1.ovgotgexe_${gotg_ov_hash}.rgb0.os26C62 fg=0"
 out=$(run_ca_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_EXE_OVERRIDE=custom.exe)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.ovcustomexe.rgb0.mlc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> ffn=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.ovcustomexe_${custom_ov_hash}.rgb0.os26C62 fg=0"
 out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=1)
-test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.pi1.os26C62 fg=0"
-out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_EXE_OVERRIDE=gotg.exe)
-test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.ovgotgexe.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 ov=gotg.exe air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.pi1.ovgotgexe_${gotg_ov_hash}.os26C62 fg=0"
+out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 BO7_IR_FLUSH_FRAG_NAN=0)
+test "$out" = "bc=1 nan=0,0 ov=KronosBO7-native-poc air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.os26C62 fg=0"
+out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_EXE_OVERRIDE=KronosBO7-native-poc)
+test "$out" = "bc=1 nan=0,0 ov=KronosBO7-native-poc air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.os26C62 fg=0"
 out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=1 BO7_D3DM_EXE_OVERRIDE=gotg.exe)
-test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.pi1.ovgotgexe.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 ov=gotg.exe air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.pi1.ovgotgexe_${gotg_ov_hash}.os26C62 fg=0"
 out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_EXE_OVERRIDE=custom.exe)
-test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.ovcustomexe.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 ov=custom.exe air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.ovcustomexe_${custom_ov_hash}.os26C62 fg=0"
 
 # Verify CrossArch WINE_METAL_MAX_DRAWABLES defaults to 3 on >=16 GB Macs (prevents
 # Direct Scanout + Metal 4 Frame Generation stalls) and 2 on <=12 GB Macs when FG is off.
@@ -636,26 +645,26 @@ for spec in \
   "8:3584" "12:3584" "16:6144" "18:8192" "20:8192" "24:<unset>" "32:<unset>" "64:<unset>"; do
   IFS=: read -r ram want <<< "$spec"
   out=$(run_ca_vram "$ram" BO7_OS_BUILD=26C62)
-  test "$out" = "vram=${want} cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
+  test "$out" = "vram=${want} cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ffn1.os26C62"
 done
 for off_val in 0 off OFF 1024 999999 abc; do
   test "$(run_ca_vram 16 BO7_OS_BUILD=26C62 BO7_VRAM_BUDGET_MB="$off_val")" = \
-    "vram=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
+    "vram=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ffn1.os26C62"
 done
 test "$(run_ca_vram 16 BO7_OS_BUILD=26C62 SIL_VRAM_BUDGET_MB=0)" = \
-  "vram=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
+  "vram=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ffn1.os26C62"
 test "$(run_ca_vram 16 BO7_OS_BUILD=26C62 BO7_VRAM_BUDGET_MB=5120 SIL_VRAM_BUDGET_MB=4096)" = \
-  "vram=5120 cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
+  "vram=5120 cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ffn1.os26C62"
 test "$(run_ca_vram 32 BO7_OS_BUILD=26C62 BO7_VRAM_BUDGET_MB=5120)" = \
-  "vram=5120 cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
+  "vram=5120 cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ffn1.os26C62"
 test "$(run_ca_vram 16 BO7_OS_BUILD=26C62 SIL_VRAM_BUDGET_MB=4096)" = \
-  "vram=4096 cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
+  "vram=4096 cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ffn1.os26C62"
 test "$(run_ca_vram 16 BO7_OS_BUILD=26C62 BO7_METAL4_OPT=0)" = \
-  "vram=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.mlc0.os26C62"
+  "vram=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.os26C62"
 test "$(run_ca_vram 16 BO7_OS_BUILD=26C62 SIL_METAL4_OPT=0)" = \
-  "vram=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.mlc0.os26C62"
+  "vram=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.os26C62"
 test "$(run_ca_vram 16 BO7_OS_BUILD=26C62 TEST_KIT_DIR="$tmp/no-m4-kit")" = \
-  "vram=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.mlc0.os26C62"
+  "vram=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.os26C62"
 echo "PASS BO7 Rosetta + CrossArch D3DMetal defaults (M2+ NaN guards), >=16GB 3-drawable FG safety, Hook 5 VRAM scaling (8..64GB), .os<build> cache isolation, and Bridgeplay separation"
 
 # 5. Verify BO7 CrossArch msync shim wiring on wineboot/regedit/launch, GPTK 4 DLL engine sig,

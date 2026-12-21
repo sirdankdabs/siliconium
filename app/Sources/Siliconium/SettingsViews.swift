@@ -103,117 +103,142 @@ private struct DiscordPresenceSection: View {
     }
 }
 
-private struct IW8RuntimeControls: View {
+private struct IW8WarzoneRuntimeControls: View {
     @EnvironmentObject var state: AppState
     @Binding var preferences: IW8Preferences
-    let warzone: Bool
-    var steamMW19: Bool = false
     @State private var showGraphicsConfig = false
 
     private var macOSMajor: Int { ProcessInfo.processInfo.operatingSystemVersion.majorVersion }
     private var supportsMetal4: Bool { macOSMajor >= 27 }
+    private var automaticMetal: Int {
+        IW8Runtime.crossarch.automaticMetal(macOS: macOSMajor, warzone: true,
+                                            isVerdansk: state.snapshot.iw8IsVerdansk,
+                                            isV138: state.snapshot.iw8IsV138)
+    }
+
+    var body: some View {
+        Section("Warzone") {
+            Picker("Fullscreen resolution", selection: $preferences.resolution) {
+                Text("Automatic").tag("")
+                Text("1920 × 1080").tag("1920 1080")
+                Text("2560 × 1440").tag("2560 1440")
+                Text("Keep desktop resolution").tag("none")
+                if let saved = state.settings["IW8MOD_RES"], !["", "none", "1920 1080", "2560 1440"].contains(saved) {
+                    Text("Custom (\(saved))").tag(saved)
+                }
+            }
+            Text("Automatic follows Smart display mode. Choose 1080p for smoother play or 1440p for more detail. Your desktop resolution returns when you quit.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        Section("Engine and graphics") {
+            LabeledContent("Engine", value: "Wine 12 ARM64 · CrossArchitecture")
+            Picker("Frame buffering", selection: $preferences.buffering) {
+                Text("Automatic").tag(IW8Preferences.Buffering.automatic)
+                Text("2 buffers").tag(IW8Preferences.Buffering.double)
+                Text("3 buffers").tag(IW8Preferences.Buffering.triple)
+            }
+            Text("Automatic uses 3 buffers on Macs with 16 GB or more memory and 2 buffers on 8–12 GB Macs.")
+                .font(.caption).foregroundStyle(.secondary)
+            Picker("GPTK 4 renderer", selection: $preferences.metal) {
+                Text("Automatic (Metal \(automaticMetal))").tag("auto")
+                Text("Metal 4 · macOS 27+").tag("1").disabled(!supportsMetal4)
+                Text("Metal 3").tag("0")
+            }
+            Picker("MetalFX", selection: $preferences.metalFX) {
+                Text("Automatic (on)").tag("auto")
+                Text("On").tag("1")
+                Text("Off").tag("0")
+            }
+            Text(state.snapshot.iw8VersionInfo)
+                .font(.system(size: 11)).foregroundStyle(.secondary)
+            Text("Uses Wine 12 ARM64 CrossArch + Apple GPTK 4 with Metal Direct scanout on macOS 27+. Choose DLSS in the game to use MetalFX Temporal where available.")
+                .font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+        Section("In-game graphics config") {
+            HStack {
+                Button("Edit Graphics Config…") { showGraphicsConfig = true }
+                    .disabled(state.running != nil)
+                Spacer()
+            }
+            Text(state.snapshot.iw8IsV138
+                 ? "Edit render resolution, textures, shadows, anti-aliasing and filtering directly in config.cfg with automatic backups — especially useful on v1.38 where the in-game Graphics menu returns to gameplay."
+                 : "Edit render resolution, textures, shadows, anti-aliasing and filtering directly in config.cfg with automatic backups.")
+                .font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+        .sheet(isPresented: $showGraphicsConfig) {
+            IW8GraphicsConfigSheet().environmentObject(state)
+        }
+        Section("Apple Game Porting Toolkit 4") {
+            if !supportsMetal4 {
+                Label("MW2019 Warzone (IW8-Mod) requires macOS 27 or later.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            } else {
+                BO7GPTK4Card(compact: true, gameLabel: "IW8-Mod", requiresCrossArch: true)
+            }
+        }
+    }
+}
+
+private struct IW8RuntimeControls: View {
+    @EnvironmentObject var state: AppState
+    @Binding var preferences: IW8Preferences
+    var steamMW19: Bool = false
+
+    private var macOSMajor: Int { ProcessInfo.processInfo.operatingSystemVersion.majorVersion }
+    private var supportsMetal4: Bool { macOSMajor >= 27 }
     private var usesCrossArch: Bool {
-        (preferences.engine == .crossarch
-            || (preferences.engine == .auto && ((warzone && state.snapshot.iw8IsV138) || (!warzone && steamMW19))))
+        (preferences.engine == .crossarch || (preferences.engine == .auto && steamMW19))
             && state.snapshot.iw8CrossArchKit
     }
     private var automaticMetal: Int {
         // Reflect the pending picker choice, including a fallback to Rosetta.
         let runtime: IW8Runtime = usesCrossArch ? .crossarch : .rosetta
-        return runtime.automaticMetal(macOS: macOSMajor, warzone: warzone,
-                                      isVerdansk: state.snapshot.iw8IsVerdansk,
-                                      isV138: warzone && state.snapshot.iw8IsV138)
+        return runtime.automaticMetal(macOS: macOSMajor, warzone: false, isVerdansk: false, isV138: false)
     }
-    private var legacy: Bool { preferences.engine == .legacy || preferences.engine == .fex }
 
     var body: some View {
         Section("Engine and graphics") {
             Picker("Engine", selection: $preferences.engine) {
-                Text(warzone ? "Automatic"
-                     : (steamMW19 && state.snapshot.iw8CrossArchKit ? "Automatic (CrossArch · Wine 12)" : "Automatic (Rosetta 2)"))
+                Text(steamMW19 && state.snapshot.iw8CrossArchKit ? "Automatic (CrossArch · Wine 12)" : "Automatic (Rosetta 2)")
                     .tag(IW8Preferences.Engine.auto)
                 Text("Rosetta 2 · Wine 11").tag(IW8Preferences.Engine.rosetta)
                 Text(steamMW19 ? "CrossArch · Wine 12" : "CrossArch · Wine 12 (experimental)").tag(IW8Preferences.Engine.crossarch)
                     .disabled(!supportsMetal4)
-                if warzone {
-                    Text("FEX + Mullion · v1.38 / v1.44").tag(IW8Preferences.Engine.fex)
-                        .disabled(state.snapshot.iw8HasDriver)
-                    Text("Legacy Rosetta 2 · v1.38 / v1.44").tag(IW8Preferences.Engine.legacy)
-                        .disabled(state.snapshot.iw8HasDriver)
-                }
             }
-            if warzone && state.snapshot.iw8HasDriver && legacy {
-                Text("Switch to Automatic and import GPTK 4 to run this version.").foregroundStyle(.orange)
-            } else if warzone && state.snapshot.iw8IsVerdansk && preferences.engine == .fex {
-                Text(IW8Preferences.verdanskFEX).foregroundStyle(.orange)
-            } else if preferences.engine == .crossarch && !state.snapshot.iw8CrossArchKit {
-                Text(warzone ? "CrossArch needs macOS 27+ and a full GPTK 4 import. Siliconium will use Automatic instead."
-                             : "CrossArch needs macOS 27+ and a full GPTK 4 import. Siliconium will try Rosetta 2 instead.").foregroundStyle(.orange)
+            if preferences.engine == .crossarch && !state.snapshot.iw8CrossArchKit {
+                Text("CrossArch needs macOS 27+ and a full GPTK 4 import. Siliconium will try Rosetta 2 instead.").foregroundStyle(.orange)
             }
-            if !warzone && usesCrossArch {
-                Picker("Frame buffering", selection: $preferences.mw19Buffering) {
+            if usesCrossArch {
+                Picker("Frame buffering", selection: $preferences.buffering) {
                     Text("Automatic").tag(IW8Preferences.Buffering.automatic)
                     Text("2 buffers").tag(IW8Preferences.Buffering.double)
                     Text("3 buffers").tag(IW8Preferences.Buffering.triple)
                 }
-                Text("On a 16 GB M1 Pro with Metal 3, camera turns were smoother with 2 buffers in Hackney Yard. Fog of War ran slightly faster with 3. Changes apply to both modes on the next launch.")
+                Text("Automatic uses 3 buffers on Macs with 16 GB or more memory and 2 buffers on 8–12 GB Macs. On a 16 GB M1 Pro with Metal 3, camera turns were smoother with 2 buffers in Hackney Yard. Changes apply to both modes on the next launch.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
-            if !legacy {
-                Picker("GPTK 4 renderer", selection: $preferences.metal) {
-                    Text("Automatic (Metal \(automaticMetal))").tag("auto")
-                    Text("Metal 4 · macOS 27+").tag("1").disabled(!supportsMetal4)
-                    Text("Metal 3").tag("0")
-                }
+            Picker("GPTK 4 renderer", selection: $preferences.metal) {
+                Text("Automatic (Metal \(automaticMetal))").tag("auto")
+                Text("Metal 4 · macOS 27+").tag("1").disabled(!supportsMetal4)
+                Text("Metal 3").tag("0")
             }
-            if preferences.engine != .legacy {
-                Picker("MetalFX", selection: $preferences.metalFX) {
-                    Text(warzone ? "Automatic (on for GPTK 4)" : "Automatic (on)").tag("auto")
-                    Text("On").tag("1")
-                    Text("Off").tag("0")
-                }
+            Picker("MetalFX", selection: $preferences.metalFX) {
+                Text("Automatic (on)").tag("auto")
+                Text("On").tag("1")
+                Text("Off").tag("0")
             }
-            if warzone {
-                Text(state.snapshot.iw8VersionInfo)
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-            }
-            if warzone && state.snapshot.iw8IsV138 && !legacy {
-                Text(state.snapshot.iw8CrossArchKit
-                     ? "Automatic uses CrossArch (Wine 12 · GPTK 4 · Metal 3) on macOS 27+. You can also switch to Rosetta 2 or FEX + Mullion."
-                     : "Automatic uses Rosetta 2 and Wine 11. On macOS 27+ with a full GPTK 4 import, Automatic uses CrossArch (Wine 12 · Metal 3).")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-            } else if warzone && state.snapshot.iw8IsVerdansk && !legacy && state.snapshot.iw8CrossArchKit {
-                Text("Automatic uses Rosetta 2. For a faster start on Verdansk 1.44.0.10435696 with GPTK 4.0b4, choose CrossArch and leave the GPTK 4 renderer on Automatic.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-            } else if !warzone && steamMW19 && !legacy {
+            if steamMW19 {
                 Text(state.snapshot.iw8CrossArchKit
                      ? "Automatic uses Wine 12 ARM64 CrossArch + GPTK 4 (Metal 3) with Metal Direct scanout on macOS 27+. Choose DLSS in the game to use MetalFX Temporal where available."
                      : "Automatic uses Rosetta 2 and Wine 11. On macOS 27+ with a full GPTK 4 import, Automatic uses Wine 12 ARM64 CrossArch + Direct scanout.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
-            } else if !legacy {
-                Text(warzone ? "With GPTK 4, Automatic uses Rosetta 2 and Wine 11 (or CrossArch Metal 3 on v1.38 for macOS 27+). Without GPTK 4, driverless v1.38 / v1.44 can use FEX + Mullion. Choose DLSS in the game to use MetalFX Temporal where available."
-                             : "Automatic uses Rosetta 2 and Wine 11. CrossArch is experimental on macOS 27+. Choose DLSS in the game to use MetalFX Temporal where available.")
+            } else {
+                Text("Automatic uses Rosetta 2 and Wine 11. CrossArch is experimental on macOS 27+. Choose DLSS in the game to use MetalFX Temporal where available.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
-            }
-        }
-        if warzone {
-            Section("In-game graphics config") {
-                HStack {
-                    Button("Edit Graphics Config…") { showGraphicsConfig = true }
-                        .disabled(state.running != nil)
-                    Spacer()
-                }
-                Text(state.snapshot.iw8IsV138
-                     ? "Edit render resolution, textures, shadows, anti-aliasing and filtering directly in config.cfg with automatic backups — especially useful on v1.38 where the in-game Graphics menu returns to gameplay."
-                     : "Edit render resolution, textures, shadows, anti-aliasing and filtering directly in config.cfg with automatic backups.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-            }
-            .sheet(isPresented: $showGraphicsConfig) {
-                IW8GraphicsConfigSheet().environmentObject(state)
             }
         }
         Section("Apple Game Porting Toolkit 4") {
-            BO7GPTK4Card(compact: true, gameLabel: warzone ? "IW8-Mod" : "Call of Duty: Modern Warfare")
+            BO7GPTK4Card(compact: true, gameLabel: "Call of Duty: Modern Warfare")
         }
     }
 }
@@ -232,17 +257,11 @@ struct IW8GraphicsConfigSheet: View {
     @State private var statusIsError = false
 
     private var buildFamily: IW8BuildFamily { state.snapshot.iw8BuildInfo.family }
-    private var lanes: [IW8GraphicsLane] { IW8GraphicsConfigStore.availableLanes(hasDriver: state.snapshot.iw8HasDriver) }
+    private var lanes: [IW8GraphicsLane] { IW8GraphicsConfigStore.availableLanes() }
     private var buildLabel: String { IW8GraphicsConfigStore.buildTag(for: buildFamily) }
     private var hasLoadedConfig: Bool { !originalText.isEmpty && configURL != nil }
 
-    private func defaultLane() -> IW8GraphicsLane {
-        switch state.iw8Runtime(warzone: true) {
-        case .crossarch: return .crossarch
-        case .fex: return lanes.contains(.fex) ? .fex : .rosetta
-        default: return .rosetta
-        }
-    }
+    private func defaultLane() -> IW8GraphicsLane { .crossarch }
 
     private func backupDir(for lane: IW8GraphicsLane) -> URL {
         IW8GraphicsConfigStore.backupDirectory(home: Paths.home, family: buildFamily, lane: lane)
@@ -307,24 +326,26 @@ struct IW8GraphicsConfigSheet: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("IW8-Mod Graphics Config").font(.title3.bold())
-                    Text("Build v\(buildLabel) · edits config.cfg directly with automatic backups")
+                    Text("\(selectedLane.title) · Build v\(buildLabel) · edits config.cfg directly with automatic backups")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Reload") { reload() }
             }
 
-            Picker("Engine profile", selection: $selectedLane) {
-                ForEach(lanes) { lane in
-                    Text(lane.title).tag(lane)
+            if lanes.count > 1 {
+                Picker("Engine profile", selection: $selectedLane) {
+                    ForEach(lanes) { lane in
+                        Text(lane.title).tag(lane)
+                    }
                 }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .onChange(of: selectedLane) { _, _ in reload() }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .onChange(of: selectedLane) { _, _ in reload() }
 
-            Text("Select the engine profile you launch with. Editing this config leaves your Siliconium engine choice unchanged.")
-                .font(.caption).foregroundStyle(.secondary)
+                Text("Select the engine profile you launch with. Editing this config leaves your Siliconium engine choice unchanged.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
@@ -628,11 +649,19 @@ struct SettingsView: View {
     @State private var discordPresence = true
 
     var body: some View {
-        SettingsPanel(title: game.title, tall: game == .iw8mod, close: close, save: save, content: form)
+        SettingsPanel(title: game.title, tall: game == .iw8mod,
+                      restoreDefaults: game == .iw8mod ? restoreIW8Defaults : nil,
+                      close: close, save: save, content: form)
             .onAppear {
                 load()
                 if game == .iw8mod { state.refreshBO7Status() }
             }
+    }
+
+    private func restoreIW8Defaults() {
+        iw8 = IW8Preferences()
+        fps = state.settings["MAXFPS"] == nil ? "monitor" : "global"
+        for p in Patch.for(.iw8mod) { patches[p.key] = p.defaultOn }
     }
 
     private var form: some View {
@@ -645,13 +674,13 @@ struct SettingsView: View {
                 } : nil)
             }
             if game == .iw8mod {
-                IW8RuntimeControls(preferences: $iw8, warzone: true)
+                IW8WarzoneRuntimeControls(preferences: $iw8)
             }
             Section("Play") {
                 if !game.usesPlutonium && game != .cod4x && game != .iw7mod && game != .horizonmw && game != .iw8mod && game != .ownFiles {
                     TextField("Player name (offline)", text: $name)
                 }
-                Picker(game == .iw8mod ? "Frame-rate cap (GPTK 4)" : "Frame-rate cap", selection: $fps) {
+                Picker("Frame-rate cap", selection: $fps) {
                     if game == .iw8mod, let global = state.settings["MAXFPS"] {
                         Text("Global default (\(global == "0" ? "No cap" : "\(global) FPS"))").tag("global")
                     }
@@ -666,8 +695,10 @@ struct SettingsView: View {
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
+            let gamePatches = Patch.for(game)
+            let hasOptInPatches = gamePatches.contains { !$0.defaultOn }
             Section {
-                ForEach(Patch.for(game)) { patch in
+                ForEach(gamePatches) { patch in
                     PatchToggle(title: patch.title, info: patch.info,
                                 isOn: Binding(get: { patches[patch.key] ?? patch.defaultOn }, set: { patches[patch.key] = $0 }))
                 }
@@ -675,11 +706,15 @@ struct SettingsView: View {
                 HStack {
                     Text("Patches")
                     Spacer()
-                    Button("Turn all on") { for p in Patch.for(game) { patches[p.key] = true } }
-                        .buttonStyle(.link).font(.system(size: 11))
+                    Button(hasOptInPatches ? "Restore defaults" : "Turn all on") {
+                        for p in gamePatches { patches[p.key] = p.defaultOn }
+                    }
+                    .buttonStyle(.link).font(.system(size: 11))
                 }
             } footer: {
-                Text("All patches are on by default. Changes apply the next time the game starts.")
+                Text(hasOptInPatches
+                     ? "Changes apply the next time the game starts."
+                     : "All patches are on by default. Changes apply the next time the game starts.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
             if game == .bo2 {
@@ -798,11 +833,7 @@ struct SettingsView: View {
             fps = s["MAXFPS"] ?? "monitor"
         }
         for p in Patch.for(game) {
-            if let v = s[p.key] {
-                patches[p.key] = (v != p.offValue)
-            } else {
-                patches[p.key] = p.defaultOn
-            }
+            patches[p.key] = p.isEnabled(in: s.values)
         }
         deadzone = Double(s["STICK_DEADZONE"] ?? "") ?? 0.08
         name = s["PLAYER_NAME"] ?? "Player"
@@ -824,15 +855,10 @@ struct SettingsView: View {
         let s = state.settings
         for p in Patch.for(game) {
             let desired = patches[p.key] ?? p.defaultOn
-            if p.key == "MWR_PRELOAD" {
-                if desired {
-                    state.settings[p.key] = p.onValue
-                } else if s[p.key] != nil {
-                    state.settings[p.key] = p.offValue
-                }
-            } else {
-                state.settings[p.key] = desired ? nil : p.offValue
+            if p.key.hasSuffix("_MIC_CAPTURE"), desired, s[p.key] != p.onValue, state.micPermissionPolicy == .skip {
+                state.settings["MIC_PERMISSION_POLICY"] = nil
             }
+            p.apply(desired, to: &state.settings.values)
         }
         state.setDiscordPresenceEnabled(discordPresence)
         state.refreshStatusSnapshot()
@@ -939,7 +965,7 @@ struct SteamTitleSettingsView: View {
                     BO7GPTK4Card(compact: true)
                 }
             } else if target.id == "mw19" {
-                IW8RuntimeControls(preferences: $iw8, warzone: false, steamMW19: !target.isOffline)
+                IW8RuntimeControls(preferences: $iw8, steamMW19: !target.isOffline)
             } else if target.id == "coldwar" {
                 ColdWarRuntimeControls(graphics: $coldWarGraphics)
             } else if target.id == "bo6" {
@@ -1423,9 +1449,9 @@ struct LogView: View {
             ("bo6", [("crossarch", "prefix-bo6-crossarch")]),
             ("mw19", [("rosetta", "prefix-mw19-native"), ("crossarch", "prefix-mw19-crossarch"),
                       ("steam-rosetta", "prefix-mw19-steam-native"), ("steam-crossarch", "prefix-mw19-steam-crossarch")]),
-            ("iw8", [("rosetta", "prefix-iw8"), ("crossarch", "prefix-iw8-crossarch"),
-                     ("144", "prefix-iw8-144"), ("144-ca", "prefix-iw8-crossarch-144"),
-                     ("fex", "prefix-iw8-fex"), ("144-fex", "prefix-iw8-fex-144")]),
+            ("iw8", [("crossarch", "prefix-iw8-crossarch"),
+                     ("144-ca", "prefix-iw8-crossarch-144"),
+                     ("138-ca", "prefix-iw8-crossarch-138")]),
             ("coldwar", [("crossarch", "prefix-coldwar-crossarch"), ("rosetta", "prefix-coldwar-native")])
         ]
         return specs.compactMap { game, modes in

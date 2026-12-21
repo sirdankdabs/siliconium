@@ -94,7 +94,7 @@ coldwar_graphics() {
   # Mirror MW2019's ARM64 defaults without reading or saving its preferences.
   local drawables=2 cores fast_ir=0 cpu_brand="" gen="" nan_def=0 os_build="" suffix
   local gdir="${gptk:-${home:-}/cache/gptk4}"
-  local m4_opt_dylib="" eff_stage_bc=0 eff_sbm_tag="" raw_rm=""
+  local m4_opt_dylib="" eff_stage_bc=0 eff_sbm_tag="" raw_rm="" raw_ffn=""
   local mem_bytes="" gfx_mem_gb="" raw_vram_mb="" vram_is_auto=0
   if [ -n "${coldwar_auto_vram_mb:-}" ] && [ "${SIL_VRAM_BUDGET_MB:-}" = "$coldwar_auto_vram_mb" ]; then
     unset SIL_VRAM_BUDGET_MB
@@ -161,6 +161,11 @@ coldwar_graphics() {
   if [ "${COLDWAR_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] &&
      [ -n "$m4_opt_dylib" ] && [ -f "$m4_opt_dylib" ]; then
     coldwar_eff_m4opt=1
+    raw_ffn="${COLDWAR_IR_FLUSH_FRAG_NAN:-${SIL_IR_FLUSH_FRAG_NAN:-}}"
+    case "$raw_ffn" in
+      0|1) export SIL_IR_FLUSH_FRAG_NAN="$raw_ffn" ;;
+      *)   unset SIL_IR_FLUSH_FRAG_NAN ;;
+    esac
     if [ "${D3DM_BOUNDS_CHECK:-1}" = 1 ] && [ "${COLDWAR_STAGE_BC:-${SIL_STAGE_BC:-1}}" != 0 ]; then
       eff_stage_bc=1
       export SIL_BC_STAGE_MASK="${COLDWAR_BC_STAGE_MASK:-${SIL_BC_STAGE_MASK:-0x100}}"
@@ -224,7 +229,7 @@ coldwar_graphics() {
         ;;
     esac
   else
-    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB
+    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB SIL_IR_FLUSH_FRAG_NAN
   fi
   if [ -n "${COLDWAR_D3DM_EXE_OVERRIDE:-}" ]; then
     export D3DM_EXE_OVERRIDE="$COLDWAR_D3DM_EXE_OVERRIDE"
@@ -275,6 +280,7 @@ coldwar_graphics() {
     case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) suffix="${suffix}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
     case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) suffix="${suffix}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac
     case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) suffix="${suffix}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
+    case "${SIL_IR_FLUSH_FRAG_NAN:-}" in 0|1) suffix="${suffix}.ffn${SIL_IR_FLUSH_FRAG_NAN}" ;; esac
     if [ -n "${SIL_IR_COHERENT_MASK:-}" ]; then
       local eff_coh_tag=""
       eff_coh_tag=$(coldwar_norm_mask "$SIL_IR_COHERENT_MASK" stage)

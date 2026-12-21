@@ -111,7 +111,7 @@ steam_mod_def() {
     # SteamAppId, T6SP-Mod.exe runs the game in its own process (its window
     # is the game's): it is the executable, so every per-executable setting
     # (x87, display capture) follows it.
-    t6spmod) md_game=bo2 md_parts=sp md_exe=T6SP-Mod.exe
+    t6spmod) md_game=bo2 md_parts=sp md_exe=T6SP-Mod.exe md_extra=__T6SP-Mod
              md_base=https://github.com/Rattpak/T6SP-Mod-Release/releases/download/v1.0.0-Beta/ ;;
     # Steam BO3 uses one executable for all modes. Only that executable gets
     # the manual package's DirectSound override. Skip Mod Tools map tests

@@ -136,13 +136,23 @@ mkdir -p "$cw_m4_kit/payload/dx12"
   COLDWAR_STAGE_BC=0 COLDWAR_MTLFX_REACTIVE_MODE=off COLDWAR_D3DM_RGB32_TYPED_BUFFERS=1 coldwar_graphics
   test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}" = "1/<unset>/<unset>"
   test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.rgb1
-  unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS
-  COLDWAR_METAL4_OPT=0 coldwar_graphics
-  test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>/<unset>/<unset>"
+  unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS SIL_IR_FLUSH_FRAG_NAN
+  SIL_IR_FLUSH_FRAG_NAN=0 coldwar_graphics
+  test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.ffn0"
+  unset SIL_IR_FLUSH_FRAG_NAN
+  COLDWAR_IR_FLUSH_FRAG_NAN=1 SIL_IR_FLUSH_FRAG_NAN=0 coldwar_graphics
+  test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.ffn1"
+  unset SIL_IR_FLUSH_FRAG_NAN
+  COLDWAR_IR_FLUSH_FRAG_NAN=off SIL_IR_FLUSH_FRAG_NAN=1 coldwar_graphics
+  test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0"
+  unset SIL_IR_FLUSH_FRAG_NAN
+  COLDWAR_METAL4_OPT=0 SIL_IR_FLUSH_FRAG_NAN=1 coldwar_graphics
+  test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>/<unset>/<unset>/<unset>"
   test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.rgb0
+  unset SIL_IR_FLUSH_FRAG_NAN
   kit="$tmp/empty-cw-kit"
-  coldwar_graphics
-  test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>/<unset>/<unset>"
+  SIL_IR_FLUSH_FRAG_NAN=1 coldwar_graphics
+  test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>/<unset>/<unset>/<unset>"
   test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.rgb0
 )
 # Verify kit/coldwar.sh wires libdx12-metal4-opt-arm64.dylib strictly on game launch and isolates T9ModManager.exe

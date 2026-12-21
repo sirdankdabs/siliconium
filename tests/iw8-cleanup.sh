@@ -12,7 +12,7 @@ game="$tmp/game"
 mkdir -p "$tmp/bin" "$game/sp26" "$app/tools" "$home/logs" "$home/engine/bin" "$cache" "$metal"
 # Exercise the actual traps in a new shell without loading the launchers or
 # touching Wine. Stopping during setup must not resume the launch afterwards.
-for fn in cleanup_mw19 cleanup_mw19_crossarch cleanup_iw8_gptk4 cleanup_iw8_crossarch; do
+for fn in cleanup_mw19 cleanup_mw19_crossarch cleanup_iw8_crossarch; do
   case "$fn" in
     cleanup_mw19*) launcher="$kit/mw19.sh" ;;
     *) launcher="$kit/tools/iw8mod.sh" ;;
@@ -43,6 +43,8 @@ for script in migrate dx-redist dl-progress winpath configure-ds4; do touch "$ap
 echo 'use_wine() { :; }' > "$app/tools/game-bundle.sh"
 run_fixture() {
   env -i PATH="$tmp/bin:/usr/bin:/bin" HOME="$tmp/user" SIL_HOME="$home" OWN_MW4_DIR="$game" \
+    ${IW8MOD_ARCH:+IW8MOD_ARCH="$IW8MOD_ARCH"} \
+    ${IW8MOD_MACOS_VERSION:+IW8MOD_MACOS_VERSION="$IW8MOD_MACOS_VERSION"} \
     /bin/bash "$app/$1.sh" "${@:2}"
 }
 
@@ -58,17 +60,17 @@ run_fixture mw4 stop
 test -L "$game/sp26/__sp26-cod"
 echo 'PASS MW4 restore order and four-byte marker guard'
 
-# Test the handoff from folder detection to legacy wineboot in isolation.
-# Stop the fixture script immediately after its first-run setup block.
-awk '/^\[ -d "\$WINEPREFIX\/drive_c"/ {found=1; exit} {print} END {if (!found) exit 1}' \
-  "$app/launch.sh" > "$app/bootstrap.sh"
+# Test CrossArch early dispatch from launch.sh without needing Rosetta $home/engine.
 iw8="$tmp/Warzone #1"
 bots="$iw8/.iw8-mod/custom_scripts/Bots.gsc"
 bot_ui="$iw8/.iw8-mod/assets/lua_addon/ui/LUIRoot.lua"
-mkdir -p "$iw8" "$app/payload" "$home/engine/lib/wine/x86_64-unix" "$home/prefix-iw8"
-cp "$kit/tools/"{iw8mod.sh,iw8-profile.sh,iw8-defaults.py} "$app/tools/"
+mkdir -p "$iw8" "$app/payload/bo7" "$home/cache/gptk4/D3DMetal.framework/Versions/A" \
+  "$home/cache/gptk4/CrossArchitecture.framework/Versions/A" \
+  "$home/cache/gptk4/external" "$home/cache/gptk4/wine/aarch64-unix" "$home/cache/gptk4/wine/aarch64-windows"
+cp "$kit/tools/"{iw8mod.sh,iw8-profile.sh,iw8-defaults.py,dx12-common.sh,dx12-display.sh,crossarch-engine.sh} "$app/tools/"
 cp -R "$kit/payload/iw8mod" "$app/payload/"
-touch "$home/prefix-iw8/system.reg" "$iw8/ModernWarfare.exe"
+printf 'overlay\n' > "$app/payload/bo7/crossarch-overlay.tar.xz"
+touch "$iw8/ModernWarfare.exe"
 printf 'Active|Version\n1|1.44.0\n' > "$iw8/.build.info"
 cat > "$tmp/iw" <<IW
 IW8MOD_DIR=$iw8
@@ -79,22 +81,35 @@ IW8MOD_METALFX=1
 IW8MOD_FEX=1
 IW
 cp "$tmp/iw" "$home/settings.conf"
-cat > "$home/engine/lib/wine/x86_64-unix/wine" <<'STUB'
-#!/bin/bash
-test -s "$IW8MOD_DIR/version.dll" || exit 1
-test -s "$IW8MOD_DIR/.iw8-mod/custom_scripts/Bots.gsc" || exit 1
-test -s "$IW8MOD_DIR/.iw8-mod/assets/lua_addon/ui/LUIRoot.lua" || exit 1
-echo "$WINEPREFIX|$*" >> "$SIL_HOME/boots"
-STUB
-chmod +x "$home/engine/lib/wine/x86_64-unix/wine"
-run_fixture bootstrap iw8mod warzone
-test "$(cat "$home/boots")" = "$home/prefix-iw8-144|wineboot --init"
+# Missing CrossArch GPTK 4 must fail cleanly BEFORE installing version.dll / Bots.gsc.
+if IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3 run_fixture launch iw8mod warzone 2>"$tmp/no-ca.err"; then exit 1; fi
+grep -Fq 'CrossArchitecture' "$tmp/no-ca.err"
+test ! -e "$iw8/version.dll"
+test ! -e "$bots"
+# Populate strict CrossArch GPTK 4 files; macOS < 27 must still fail cleanly with zero writes.
+printf 'stub\n' > "$home/cache/gptk4/D3DMetal.framework/Versions/A/D3DMetal"
+printf 'stub\n' > "$home/cache/gptk4/CrossArchitecture.framework/Versions/A/CrossArchitecture"
+printf 'stub\n' > "$home/cache/gptk4/external/libd3dshared.dylib"
+printf 'stub\n' > "$home/cache/gptk4/wine/aarch64-unix/libcrossarchitecture.so"
+printf 'stub\n' > "$home/cache/gptk4/wine/aarch64-windows/libcrossarchitecture.dll"
+printf 'stub\n' > "$home/cache/gptk4/wine/aarch64-windows/d3d12.dll"
+printf 'stub\n' > "$home/cache/gptk4/wine/aarch64-windows/d3d12core.dll"
+printf 'stub\n' > "$home/cache/gptk4/wine/aarch64-windows/dxgi.dll"
+if IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=26.5 run_fixture launch iw8mod warzone 2>"$tmp/old-os.err"; then exit 1; fi
+grep -Fq 'macOS 27' "$tmp/old-os.err"
+test ! -e "$iw8/version.dll"
+test ! -e "$bots"
+# Early dispatch installs defaults and reaches sil_iw8_crossarch_play even when Rosetta $home/engine is absent.
+sed 's|sil_iw8_crossarch_play|echo "CA_LAUNCH:$iw8_ca_prefix" > "$home/ca-launched"|' \
+  "$app/launch.sh" > "$app/bootstrap.sh"
+IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3 run_fixture bootstrap iw8mod warzone
+test "$(cat "$home/ca-launched")" = "CA_LAUNCH:$home/prefix-iw8-crossarch-144"
 test ! -L "$bots"
 test ! -L "$bot_ui"
 cmp "$kit/payload/iw8mod/Bots.gsc" "$bots"
 cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
 cmp "$kit/payload/iw8mod/version.dll" "$iw8/version.dll"
-echo 'PASS 1.44 legacy setup installs version.dll, Bots.gsc and Bot Manager addon before wineboot'
+echo 'PASS 1.44 CrossArch early dispatch gates macOS 27+ / GPTK 4 and installs version.dll, Bots.gsc and Bot Manager addon'
 
 for g in mw19 iw8; do
   mkdir -p "$home/prefix-$g-crossarch/drive_c" "$cache/$g-crossarch-engine/bin" "$cache/$g-crossarch"
@@ -106,9 +121,15 @@ for pfx in "${prefixes_144[@]}"; do
   mkdir -p "$home/$pfx/drive_c"
   ln -s "$iw8" "$home/$pfx/drive_c/iw8mod"
 done
-check_iw8_stops() {
-  # Rosetta uses the shared server and all ARM64 prefixes use the same
-  # CrossArchitecture engine. The FEX host has no macOS wineserver.
+check_iw8_crossarch_stops() {
+  for suffix in '' -144 -138; do
+    grep -Fxq "$cache/iw8-crossarch-engine/bin/wineserver|$home/prefix-iw8-crossarch$suffix|-k" "$home/stops"
+  done
+  test "$(grep -F "|$home/prefix-iw8" "$home/stops" | grep -Fc '|-k')" -eq 3
+  ! grep -F "|$home/prefix-iw8" "$home/stops" | grep -Fvq 'prefix-iw8-crossarch'
+}
+check_iw8_uninstall_stops() {
+  # Uninstall still stops and cleans legacy Rosetta/FEX prefixes alongside CrossArch.
   for suffix in '' -144 -138; do
     grep -Fxq "$home/engine/bin/wineserver|$home/prefix-iw8$suffix|-k" "$home/stops"
     grep -Fxq "$cache/iw8-crossarch-engine/bin/wineserver|$home/prefix-iw8-crossarch$suffix|-k" "$home/stops"
@@ -119,14 +140,20 @@ check_iw8_stops() {
 : > "$home/display"
 : > "$home/stops"
 : > "$home/term-patterns"
+run_fixture launch stop iw8mod
+printf 'restore\nrestore-gamma\n' | cmp - "$home/display"
+check_iw8_crossarch_stops
+: > "$home/display"
+: > "$home/stops"
+: > "$home/term-patterns"
 run_fixture launch stop
 cmp "$kit/payload/iw8mod/version.dll" "$iw8/version.dll"
 cmp "$kit/payload/iw8mod/Bots.gsc" "$bots"
 cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
 printf 'restore\nrestore-gamma\n' | cmp - "$home/display"
 grep -Fxq "$cache/mw19-crossarch-engine/bin/wineserver|$home/prefix-mw19-crossarch|-k" "$home/stops"
-check_iw8_stops
-echo 'PASS shared stop uses matching 1.44, 1.64 and MW19 servers'
+check_iw8_crossarch_stops
+echo 'PASS shared stop and stop iw8mod use CrossArch servers for 1.44, 1.38, 1.64 and MW19'
 
 mkdir -p "$home"/prefix-{mw19-native,iw8,iw8-fex,iw8-fex.linuxhost-home} \
   "$cache"/{mw19-native,iw8-gptk4,iw8-engine,iw8-fex-engine,bo7-crossarch-downloads,gptk4} \
@@ -173,7 +200,7 @@ cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
 cmp "$kit/payload/iw8mod/version.dll" "$iw8/version.dll"
 cmp "$tmp/keep" "$home/settings.conf"
 test "$(wc -l < "$home/stops")" -eq 6
-check_iw8_stops
+check_iw8_uninstall_stops
 for p in "$home"/prefix-* "$cache"/{iw8,mw19}* "$metal/io.siliconium."{mw19,iw8mod}.* "$home/logs"/{iw8,mw19}*; do
   [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "Reset left $p" >&2; exit 1; }
 done
@@ -190,11 +217,11 @@ for pfx in "${prefixes_144[@]}"; do ln -s "$game" "$home/$pfx"; done
 mkdir -p "$cache/iw8-crossarch-engine/bin"
 cp "$home/engine/bin/wineserver" "$cache/iw8-crossarch-engine/bin/"
 : > "$home/stops"
-: > "$home/boots"
+rm -f "$home/ca-launched"
 cp "$tmp/iw" "$home/settings.conf"
-if run_fixture bootstrap iw8mod play 2>"$tmp/legacy-error"; then exit 1; fi
-grep -Fq 'linked Wine prefix' "$tmp/legacy-error"
-test ! -s "$home/boots"
+if IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3 run_fixture bootstrap iw8mod play 2>"$tmp/linked-error"; then exit 1; fi
+grep -Fq 'linked Wine prefix' "$tmp/linked-error"
+test ! -e "$home/ca-launched"
 run_fixture launch stop
 run_fixture uninstall iw8mod
 if grep -Fq "|$home/prefix-iw8" "$home/stops"; then exit 1; fi

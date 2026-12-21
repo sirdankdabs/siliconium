@@ -36,8 +36,22 @@ struct CatalogTests {
             let reflex = SteamTitlePatch.forTitle(titleId, isOffline: titleId != "bo7").filter { $0.key == key }
             precondition(reflex.count == 1 && reflex[0].defaultOn && reflex[0].offValue == "0")
         }
-        let iw8Reflex = Patch.for(.iw8mod).filter { $0.key == "IW8MOD_REFLEX_SLEEP" }
-        precondition(iw8Reflex.count == 1 && iw8Reflex[0].offValue == "0")
+        let iw8Patches = Patch.for(.iw8mod)
+        let iw8Keys = Set(iw8Patches.map(\.key))
+        let iw8Reflex = iw8Patches.filter { $0.key == "IW8MOD_REFLEX_SLEEP" }
+        precondition(iw8Reflex.count == 1 && iw8Reflex[0].defaultOn && iw8Reflex[0].offValue == "0")
+        let iw8Mic = iw8Patches.filter { $0.key == "IW8MOD_MIC_CAPTURE" }
+        precondition(iw8Mic.count == 1 && !iw8Mic[0].defaultOn && iw8Mic[0].onValue == "1")
+        let iw8FastIR = iw8Patches.filter { $0.key == "IW8MOD_D3DM_FAST_IR" }
+        precondition(iw8FastIR.count == 1 && !iw8FastIR[0].defaultOn && iw8FastIR[0].onValue == "1")
+        let iw8HUD = iw8Patches.filter { $0.key == "IW8MOD_HUD" }
+        precondition(iw8HUD.count == 1 && !iw8HUD[0].defaultOn && iw8HUD[0].onValue == "1")
+        let iw8Bink = iw8Patches.filter { $0.key == "IW8MOD_BINK_FIX" }
+        precondition(iw8Bink.count == 1 && iw8Bink[0].defaultOn && iw8Bink[0].offValue == "0")
+        for removedKey in ["IW8MOD_NOP_FIX", "IW8MOD_D3DMETAL", "IW8MOD_AVX", "IW8MOD_RETINA_SCALE",
+                           "IW8MOD_HIDE_CONSOLE", "RUMBLE_FIX", "HIDE_ON_CMDTAB", "CURSOR_FIX"] {
+            precondition(!iw8Keys.contains(removedKey), "Dead IW8-Mod toggle must be removed: \(removedKey)")
+        }
         let bo7Display = SteamTitlePatch.forTitle("bo7").filter { $0.key == "BO7_DISPLAY_MODE" }
         precondition(bo7Display.count == 1 && bo7Display[0].fallbackKey == "DISPLAY_MODE" && bo7Display[0].defaultOn)
         var bo6Own = otherTitles.merging(["COLDWAR_CA_DRAWABLES": "2"]) { $1 }
@@ -147,17 +161,18 @@ struct CatalogTests {
     }
 
     static func checkVerdansk() throws {
-        precondition(IW8Runtime.fex.verdanskWarning == IW8Preferences.verdanskFEX)
         precondition(IW8Preferences.verdansk.contains("shaders"))
-        for runtime in [IW8Runtime.rosetta, .crossarch] {
-            precondition(runtime.verdanskWarning == nil)
-            precondition(runtime.verdanskProgress(seconds: 10) == nil)
-            precondition(runtime.verdanskProgress(seconds: 425) == "Opening Verdansk · 7 min 5 s elapsed")
-        }
-        for runtime in [IW8Runtime.fex, .legacy, .needsGPTK4] {
+        precondition(IW8Preferences.verdansk.contains("macOS 27+"))
+        precondition(IW8Preferences.verdansk.contains("Direct scanout"))
+        precondition(IW8Runtime.crossarch.verdanskWarning == nil)
+        precondition(IW8Runtime.crossarch.verdanskProgress(seconds: 10) == nil)
+        precondition(IW8Runtime.crossarch.verdanskProgress(seconds: 425) == "Opening Verdansk · 7 min 5 s elapsed")
+        for runtime in [IW8Runtime.needsMacOS27, .needsGPTK4] {
             precondition(runtime.verdanskWarning != nil)
             precondition(runtime.verdanskProgress(seconds: 425) == nil)
         }
+        precondition(IW8Runtime.needsMacOS27.verdanskWarning?.contains("macOS 27") == true)
+        precondition(IW8Runtime.needsGPTK4.verdanskWarning?.contains("CrossArchitecture") == true)
         let header = "\u{feff}Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|Version!STRING:0\r\n"
         let manifest = header + "retail|0||1.64.1\r\nretail|1||1.44.0.10435696\r\n"
         precondition(IW8Folder.isVerdansk(buildInfo: manifest))
@@ -225,7 +240,9 @@ struct CatalogTests {
         let incomplete = installation()
         precondition(incomplete.clientProblem == problem && incomplete.hasDriver)
         precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: incomplete.hasDriver,
-                                        nativeKit: false, crossArchKit: false) == .needsGPTK4)
+                                        nativeKit: false, crossArchKit: false, macOSMajor: 27) == .needsGPTK4)
+        precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: incomplete.hasDriver,
+                                        nativeKit: true, crossArchKit: true, macOSMajor: 26) == .needsMacOS27)
         let renamed = root.appendingPathComponent("Archive #2", isDirectory: true)
         try fm.moveItem(at: child, to: renamed)
         precondition(IW8Folder.selectedRoot(root)?.resolvingSymlinksInPath().path == renamed.resolvingSymlinksInPath().path)
@@ -238,95 +255,141 @@ struct CatalogTests {
     /// Exercise shared choices without importing GPTK or touching a game folder.
     static func checkIW8Runtimes() {
         func engine(_ settings: [String: String], warzone: Bool = true, driver: Bool = true,
-                    native: Bool = true, crossArch: Bool = true) -> IW8Runtime {
+                    native: Bool = true, crossArch: Bool = true, macOS: Int = 27) -> IW8Runtime {
             IW8Runtime.resolve(settings, warzone: warzone, hasDriver: driver,
-                               nativeKit: native, crossArchKit: crossArch)
+                               nativeKit: native, crossArchKit: crossArch, macOSMajor: macOS)
         }
 
-        for warzone in [true, false] {
-            let prefix = warzone ? "IW8MOD" : "MW19"
-            let key = prefix + "_ENGINE"
-            precondition(engine([:], warzone: warzone) == .rosetta)
-            precondition(engine([:], warzone: warzone, native: false) == .needsGPTK4)
-            precondition(engine([key: "crossarch"], warzone: warzone, native: false) == .crossarch)
-            precondition(engine([key: "arm64"], warzone: warzone, crossArch: false) == .rosetta)
-            precondition(engine([key: "crossarch"], warzone: warzone, native: false, crossArch: false) == .needsGPTK4)
-
-            var settings = ["BO7_ENGINE": "crossarch", "OWN_MW4_DIR": "example"]
-            let original = settings
-            var preferences = IW8Preferences(settings, warzone: warzone)
-            for verdansk in [false, true] {
-                precondition(IW8Runtime.rosetta.description(preferences, macOS: 26, warzone: warzone, isVerdansk: verdansk).contains("Metal 3"))
-                precondition(IW8Runtime.rosetta.description(preferences, macOS: 27, warzone: warzone, isVerdansk: verdansk).contains("Metal 4"))
+        // Warzone (IW8-Mod): strictly macOS 27+ Wine 12 ARM64 CrossArch + GPTK 4.
+        // Never falls back to Rosetta 2, Legacy Rosetta, or FEX, regardless of stale keys or build family.
+        for family in [IW8BuildFamily.v138, .v144, .v164, .v167, .unknown] {
+            precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: true, buildFamily: family, macOSMajor: 27) == .crossarch)
+            precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: false, nativeKit: false, crossArchKit: true, buildFamily: family, macOSMajor: 27) == .crossarch)
+            precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: false, buildFamily: family, macOSMajor: 27) == .needsGPTK4)
+            precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: true, buildFamily: family, macOSMajor: 26) == .needsMacOS27)
+            for stale in ["rosetta", "fex", "legacy", "auto", "arm64"] {
+                precondition(IW8Runtime.resolve(["IW8MOD_ENGINE": stale, "IW8MOD_GPTK4": "0", "IW8MOD_FEX": "0"],
+                                                warzone: true, hasDriver: false, nativeKit: true, crossArchKit: true,
+                                                buildFamily: family, macOSMajor: 27) == .crossarch)
             }
-            preferences.engine = .crossarch
-            for verdansk in [false, true] {
-                func renderer(_ preference: String) -> String {
-                    var selected = preferences
-                    selected.metal = preference
-                    return IW8Runtime.crossarch.description(selected, macOS: 27, warzone: warzone, isVerdansk: verdansk)
-                }
-                precondition(renderer("auto").contains(warzone && !verdansk ? "Metal 4" : "Metal 3"))
-                precondition(renderer("0").contains("Metal 3"))
-                precondition(renderer("1").contains("Metal 4"))
-            }
-            preferences.metal = "0"
-            preferences.metalFX = "0"
-            preferences.save(to: &settings, warzone: warzone)
-            precondition(settings[key] == "crossarch" && settings[prefix + "_D3DM_MTL4"] == "0")
-            precondition(settings[prefix + "_METALFX"] == "0")
-            precondition(IW8Preferences(settings, warzone: warzone) == preferences)
-            IW8Preferences().save(to: &settings, warzone: warzone)
-            precondition(settings == original)
         }
-        var buffers = ["MW19_MAX_DRAWABLES": "3", "IW8MOD_ENGINE": "crossarch"]
+        precondition(!IW8Runtime.crossarch.needsRosetta)
+        precondition(!IW8Runtime.needsMacOS27.needsRosetta)
+        precondition(!IW8Runtime.needsGPTK4.needsRosetta)
+        precondition(IW8Runtime.rosetta.needsRosetta)
+
+        // Warzone CrossArch descriptions: non-experimental, Direct scanout, Metal 3 on 1.44/1.38, Metal 4 on 1.64/1.67.
+        let wz144Desc = IW8Runtime.crossarch.description(IW8Preferences(), macOS: 27, warzone: true, isVerdansk: true)
+        precondition(wz144Desc.contains("CrossArch · Wine 12") && wz144Desc.contains("Metal 3")
+                     && wz144Desc.contains("MetalFX") && wz144Desc.contains("Direct")
+                     && !wz144Desc.contains("experimental") && !wz144Desc.contains("Rosetta"))
+        let wz138Desc = IW8Runtime.crossarch.description(IW8Preferences(), macOS: 27, warzone: true, isVerdansk: false, isV138: true)
+        precondition(wz138Desc.contains("CrossArch · Wine 12") && wz138Desc.contains("Metal 3") && wz138Desc.contains("Direct"))
+        let wz164Desc = IW8Runtime.crossarch.description(IW8Preferences(), macOS: 27, warzone: true, isVerdansk: false)
+        precondition(wz164Desc.contains("CrossArch · Wine 12") && wz164Desc.contains("Metal 4") && wz164Desc.contains("Direct"))
+        precondition(IW8Runtime.needsMacOS27.description(IW8Preferences(), macOS: 26, warzone: true, isVerdansk: true) == "macOS 27 required")
+        precondition(IW8Runtime.needsGPTK4.description(IW8Preferences(), macOS: 27, warzone: true, isVerdansk: true) == "GPTK 4 CrossArch required")
+        precondition(IW8Runtime.crossarch.automaticMetal(macOS: 27, warzone: true, isVerdansk: true) == 3)
+        precondition(IW8Runtime.crossarch.automaticMetal(macOS: 27, warzone: true, isVerdansk: false, isV138: true) == 3)
+        precondition(IW8Runtime.crossarch.automaticMetal(macOS: 27, warzone: true, isVerdansk: false) == 4)
+        precondition(IW8Runtime.crossarch.v138Progress(seconds: 75) == "Opening MW2019 1.38 · 1 min 15 s elapsed")
+        precondition(IW8Runtime.crossarch.v138Warning == nil)
+        precondition(IW8Runtime.needsMacOS27.v138Warning != nil && IW8Runtime.needsGPTK4.v138Warning != nil)
+
+        // Warzone preferences round-trip: buffering, metal, metalFX, resolution, and legacy key migration/cleanup.
+        var wzSettings = ["BO7_ENGINE": "crossarch", "OWN_MW4_DIR": "example",
+                          "IW8MOD_ENGINE": "rosetta", "IW8MOD_GPTK4": "0", "IW8MOD_FEX": "0",
+                          "IW8MOD_MAX_DRAWABLES": "2"]
+        var wzPrefs = IW8Preferences(wzSettings, warzone: true)
+        precondition(wzPrefs.engine == .crossarch && wzPrefs.buffering == .double && wzPrefs.resolution.isEmpty)
+        // Canonical IW8MOD_CA_DRAWABLES takes precedence over legacy IW8MOD_MAX_DRAWABLES.
+        precondition(IW8Preferences(["IW8MOD_CA_DRAWABLES": "3", "IW8MOD_MAX_DRAWABLES": "2"], warzone: true).buffering == .triple)
+        wzPrefs.buffering = .double
+        wzPrefs.metal = "1"
+        wzPrefs.metalFX = "0"
+        wzPrefs.resolution = "1920 1080"
+        wzPrefs.save(to: &wzSettings, warzone: true)
+        precondition(wzSettings["IW8MOD_ENGINE"] == nil && wzSettings["IW8MOD_GPTK4"] == nil
+                     && wzSettings["IW8MOD_FEX"] == nil && wzSettings["IW8MOD_MAX_DRAWABLES"] == nil)
+        precondition(wzSettings["IW8MOD_CA_DRAWABLES"] == "2" && wzSettings["IW8MOD_D3DM_MTL4"] == "1"
+                     && wzSettings["IW8MOD_METALFX"] == "0" && wzSettings["IW8MOD_RES"] == "1920 1080")
+        precondition(IW8Preferences(wzSettings, warzone: true) == wzPrefs)
+        // Saving defaults clears both IW8MOD_CA_DRAWABLES and legacy IW8MOD_MAX_DRAWABLES / IW8MOD_FAST_IR.
+        wzSettings["IW8MOD_MAX_DRAWABLES"] = "2"
+        wzSettings["IW8MOD_FAST_IR"] = "1"
+        IW8Preferences().save(to: &wzSettings, warzone: true)
+        precondition(wzSettings == ["BO7_ENGINE": "crossarch", "OWN_MW4_DIR": "example"])
+        precondition(IW8Preferences(["IW8MOD_CA_DRAWABLES": "9"], warzone: true).buffering == .automatic)
+        precondition(IW8Preferences(["IW8MOD_MAX_DRAWABLES": "9"], warzone: true).buffering == .automatic)
+
+        // Legacy IW8MOD_FAST_IR fallback on load and cleanup on save (both disable and migrate-to-canonical).
+        let fastIRPatch = Patch.for(.iw8mod).first(where: { $0.key == "IW8MOD_D3DM_FAST_IR" })!
+        precondition(!fastIRPatch.isEnabled(in: [:]))
+        precondition(fastIRPatch.isEnabled(in: ["IW8MOD_FAST_IR": "1"]))
+        precondition(!fastIRPatch.isEnabled(in: ["IW8MOD_FAST_IR": "0"]))
+        precondition(!fastIRPatch.isEnabled(in: ["IW8MOD_FAST_IR": ""]))
+        precondition(!fastIRPatch.isEnabled(in: ["IW8MOD_D3DM_FAST_IR": "0", "IW8MOD_FAST_IR": "1"]))
+        precondition(fastIRPatch.isEnabled(in: ["IW8MOD_D3DM_FAST_IR": "1", "IW8MOD_FAST_IR": "0"]))
+        var legacyFastIR = ["BO7_ENGINE": "crossarch", "IW8MOD_FAST_IR": "1"]
+        fastIRPatch.apply(false, to: &legacyFastIR)
+        precondition(legacyFastIR == ["BO7_ENGINE": "crossarch"])
+        legacyFastIR["IW8MOD_FAST_IR"] = "1"
+        fastIRPatch.apply(true, to: &legacyFastIR)
+        precondition(legacyFastIR == ["BO7_ENGINE": "crossarch", "IW8MOD_D3DM_FAST_IR": "1"])
+
+        // MW2019 (Own Files & Steam Library): 100% preserved Rosetta 2 + CrossArch resolution.
+        precondition(engine([:], warzone: false) == .rosetta)
+        precondition(engine([:], warzone: false, native: false) == .needsGPTK4)
+        precondition(engine(["MW19_ENGINE": "crossarch"], warzone: false, native: false) == .crossarch)
+        precondition(engine(["MW19_ENGINE": "arm64"], warzone: false, crossArch: false) == .rosetta)
+        precondition(engine(["MW19_ENGINE": "crossarch"], warzone: false, native: false, crossArch: false) == .needsGPTK4)
+        precondition(engine([:], warzone: false, driver: false, native: false) == .needsGPTK4)
+
+        var mwSettings = ["BO7_ENGINE": "crossarch", "OWN_MW4_DIR": "example"]
+        let mwOriginal = mwSettings
+        var mwPrefs = IW8Preferences(mwSettings, warzone: false)
+        // Rosetta MW2019: Metal 3 on macOS < 27 and on <= 16 GB Macs (OOM safety); Metal 4 on > 16 GB (18/24 GB+) macOS 27+.
+        precondition(IW8Runtime.rosetta.automaticMetal(macOS: 26, warzone: false, isVerdansk: false, memoryGB: 16) == 3)
+        precondition(IW8Runtime.rosetta.automaticMetal(macOS: 26, warzone: false, isVerdansk: false, memoryGB: 24) == 3)
+        precondition(IW8Runtime.rosetta.automaticMetal(macOS: 27, warzone: false, isVerdansk: false, memoryGB: 16) == 3)
+        precondition(IW8Runtime.rosetta.automaticMetal(macOS: 27, warzone: false, isVerdansk: false, memoryGB: 18) == 4)
+        precondition(IW8Runtime.rosetta.automaticMetal(macOS: 27, warzone: false, isVerdansk: false, memoryGB: 24) == 4)
+        precondition(IW8Runtime.rosetta.description(mwPrefs, macOS: 26, warzone: false, isVerdansk: false, memoryGB: 24).contains("Metal 3"))
+        precondition(IW8Runtime.rosetta.description(mwPrefs, macOS: 27, warzone: false, isVerdansk: false, memoryGB: 16).contains("Metal 3"))
+        precondition(IW8Runtime.rosetta.description(mwPrefs, macOS: 27, warzone: false, isVerdansk: false, memoryGB: 18).contains("Metal 4"))
+        precondition(IW8Runtime.rosetta.description(mwPrefs, macOS: 27, warzone: false, isVerdansk: false, memoryGB: 24).contains("Metal 4"))
+        var mwMetal4Override = mwPrefs
+        mwMetal4Override.metal = "1"
+        precondition(IW8Runtime.rosetta.description(mwMetal4Override, macOS: 27, warzone: false, isVerdansk: false, memoryGB: 16).contains("Metal 4"))
+        mwPrefs.engine = .crossarch
+        precondition(IW8Runtime.crossarch.description(mwPrefs, macOS: 27, warzone: false, isVerdansk: false, memoryGB: 24).contains("Metal 3"))
+        // BO2_XAUDIO copy covers Campaign, Zombies and Multiplayer.
+        let bo2SteamXAudio = SteamTitlePatch.forTitle("bo2", isOffline: true).first(where: { $0.key == "BO2_XAUDIO" })
+        precondition(bo2SteamXAudio != nil && bo2SteamXAudio!.title.contains("Campaign"))
+        let bo2PlutXAudio = Patch.for(.bo2).first(where: { $0.key == "BO2_XAUDIO" })
+        precondition(bo2PlutXAudio != nil && bo2PlutXAudio!.info.contains("Campaign"))
+        mwPrefs.metal = "0"
+        mwPrefs.metalFX = "0"
+        mwPrefs.save(to: &mwSettings, warzone: false)
+        precondition(mwSettings["MW19_ENGINE"] == "crossarch" && mwSettings["MW19_D3DM_MTL4"] == "0" && mwSettings["MW19_METALFX"] == "0")
+        precondition(IW8Preferences(mwSettings, warzone: false) == mwPrefs)
+        IW8Preferences().save(to: &mwSettings, warzone: false)
+        precondition(mwSettings == mwOriginal)
+
+        var buffers = ["MW19_MAX_DRAWABLES": "3", "IW8MOD_CA_DRAWABLES": "3"]
         let originalBuffers = buffers
         var mw = IW8Preferences(buffers, warzone: false)
-        precondition(mw.mw19Buffering == .automatic)
+        precondition(mw.buffering == .automatic)
         for mode in [IW8Preferences.Buffering.double, .triple] {
-            mw.mw19Buffering = mode
+            mw.buffering = mode
             mw.save(to: &buffers, warzone: false)
             precondition(buffers["MW19_CA_DRAWABLES"] == mode.rawValue)
-            let wz = IW8Preferences(buffers, warzone: true)
-            precondition(wz.mw19Buffering == .automatic)
-            wz.save(to: &buffers, warzone: true)
+            precondition(IW8Preferences(buffers, warzone: true).buffering == .triple)
             precondition(IW8Preferences(buffers, warzone: false) == mw)
         }
         IW8Preferences().save(to: &buffers, warzone: false)
         precondition(buffers == originalBuffers)
-        precondition(IW8Preferences(["MW19_CA_DRAWABLES": "9"], warzone: false).mw19Buffering == .automatic)
-        // MW19 always needs GPTK. Only driverless Warzone can fall back.
-        precondition(engine([:], warzone: false, driver: false, native: false) == .needsGPTK4)
-        precondition(engine([:], driver: false, native: false) == .fex)
-        precondition(engine(["IW8MOD_FEX": "0"], driver: false, native: false) == .legacy)
-        precondition(engine(["IW8MOD_ENGINE": "rosetta"], driver: false, native: false) == .legacy)
-        for key in ["fex", "legacy"] {
-            precondition(engine(["IW8MOD_ENGINE": key]) == .needsGPTK4)
-        }
-        var old = ["IW8MOD_GPTK4": "0", "IW8MOD_FEX": "0"]
-        precondition(engine(old) == .needsGPTK4)
-        precondition(engine(old, driver: false) == .legacy)
-        let saved = old
-        IW8Preferences(old, warzone: true).save(to: &old, warzone: true)
-        precondition(saved == old)
-        IW8Preferences().save(to: &old, warzone: true)
-        precondition(old.isEmpty && engine(old) == .rosetta)
-
-        // v1.38 Option A: Automatic resolves to CrossArch (Metal 3) on macOS 27+
-        // when CrossArch kit is present, falls back to Rosetta 2 otherwise, and
-        // preserves 1.44 / 1.64 / 1.67 Automatic on Rosetta 2.
-        precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: true, buildFamily: .v138) == .crossarch)
-        precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: false, nativeKit: false, crossArchKit: true, buildFamily: .v138) == .crossarch)
-        precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: false, buildFamily: .v138) == .rosetta)
-        precondition(IW8Runtime.resolve(["IW8MOD_ENGINE": "rosetta"], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: true, buildFamily: .v138) == .rosetta)
-        precondition(IW8Runtime.resolve(["IW8MOD_ENGINE": "fex"], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: true, buildFamily: .v138) == .fex)
-        precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: false, nativeKit: true, crossArchKit: true, buildFamily: .v144) == .rosetta)
-        precondition(IW8Runtime.resolve([:], warzone: true, hasDriver: true, nativeKit: true, crossArchKit: true, buildFamily: .v164) == .rosetta)
-        precondition(IW8Runtime.crossarch.automaticMetal(macOS: 27, warzone: true, isVerdansk: false, isV138: true) == 3)
-        precondition(IW8Runtime.crossarch.description(IW8Preferences(), macOS: 27, warzone: true, isVerdansk: false, isV138: true).contains("Metal 3"))
-        precondition(IW8Runtime.crossarch.v138Progress(seconds: 75) == "Opening MW2019 1.38 · 1 min 15 s elapsed")
-        precondition(IW8Runtime.crossarch.v138Warning == nil)
-        precondition(IW8Runtime.fex.v138Warning != nil)
+        precondition(IW8Preferences(["MW19_CA_DRAWABLES": "9"], warzone: false).buffering == .automatic)
 
         // Steam Library MW 2019: Automatic defaults to CrossArch + Wine 12 + Direct scanout
         // on macOS 27+ when CrossArch kit is present, falling back to Rosetta 2 otherwise,
@@ -433,7 +496,9 @@ struct CatalogTests {
         precondition(IW8Folder.inspectDiscordDLL(in: child) == .unknown)
         precondition(fm.fileExists(atPath: child.appendingPathComponent("discord_game_sdk.dll.sil-backup").path))
 
-        // IW8GraphicsConfigStore: prefix isolation, parsing, presets, backups, optimistic lock, stamp.
+        // IW8GraphicsConfigStore: CrossArch-only lane, prefix isolation, parsing, presets, backups, optimistic lock, stamp.
+        precondition(IW8GraphicsLane.allCases == [.crossarch])
+        precondition(IW8GraphicsConfigStore.availableLanes() == [.crossarch])
         let fakeHome = root.appendingPathComponent("sil-home", isDirectory: true)
         let players138 = fakeHome.appendingPathComponent("prefix-iw8-crossarch-138/drive_c/users/crossover/Documents/Call of Duty Modern Warfare (1.38.3)/players", isDirectory: true)
         try fm.createDirectory(at: players138, withIntermediateDirectories: true)

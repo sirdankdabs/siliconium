@@ -2,12 +2,12 @@ import Foundation
 
 enum ProcessOutput {
     /// Known per-game session log subdirectories under `logs/`.
-    static let sessionLogDirectories = ["mw19", "mw4", "bo6", "bo7-kronos", "iw8-gptk4", "iw8-linuxhost", "coldwar"]
+    static let sessionLogDirectories = ["mw19", "mw4", "bo6", "bo7-kronos", "iw8-gptk4", "coldwar"]
 
     /// Launchers name the relevant log in their error. Allow only a basename
     /// under logs/ or known per-game session directories, including a final full stop.
     static func errorLog(in message: String) -> String? {
-        let pattern = #"(?<![\w./\\-])logs/(?:(?:mw19|mw4|bo6|bo7-kronos|iw8-gptk4|iw8-linuxhost|coldwar)/)?[A-Za-z0-9_-][A-Za-z0-9._-]*\.(?:log|txt)(?=\.?($|[\s),\]]))"#
+        let pattern = #"(?<![\w./\\-])logs/(?:(?:mw19|mw4|bo6|bo7-kronos|iw8-gptk4|coldwar)/)?[A-Za-z0-9_-][A-Za-z0-9._-]*\.(?:log|txt)(?=\.?($|[\s),\]]))"#
         guard let range = message.range(of: pattern, options: .regularExpression) else { return nil }
         return String(message[range])
     }

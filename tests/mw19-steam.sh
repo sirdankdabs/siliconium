@@ -379,8 +379,8 @@ exit 0
 EOF
   cat > "$ca_eng/bin/wine" <<'EOF'
 #!/bin/bash
-printf 'wine:%s|user=%s|pfx=%s|appid=%s|gameid=%s|abi=%s|bink=%s|mic=%s|reflex=%s|rexe=%s\n' \
-  "$*" "${USER:-}" "${WINEPREFIX:-}" "${SteamAppId:-}" "${SteamGameId:-}" "${SIL_IW8_CA_ABI:-}" "${MW19_BINK_FIX:-}" "${MW19_MIC_CAPTURE:-}" "${SIL_REFLEX_APP:-}" "${SIL_REFLEX_EXE:-}" \
+printf 'wine:%s|user=%s|pfx=%s|appid=%s|gameid=%s|abi=%s|bink=%s|mic=%s|reflex=%s|rexe=%s|boost=%s|m4exe=%s|sbc=%s|sbm=%s|rm=%s|vram=%s|ov=%s\n' \
+  "$*" "${USER:-}" "${WINEPREFIX:-}" "${SteamAppId:-}" "${SteamGameId:-}" "${SIL_IW8_CA_ABI:-}" "${MW19_BINK_FIX:-}" "${MW19_MIC_CAPTURE:-}" "${SIL_REFLEX_APP:-}" "${SIL_REFLEX_EXE:-}" "${SIL_REFLEX_BOOST_ON_LL:-}" "${SIL_METAL4_OPT_EXE:-}" "${SIL_STAGE_BC:-}" "${SIL_BC_STAGE_MASK:-}" "${SIL_MTLFX_REACTIVE_MODE:-}" "${SIL_VRAM_BUDGET_MB:-}" "${WINEDLLOVERRIDES:-}" \
   >> "$SIL_HOME/ca-events.log"
 case "${1:-}" in
   wineboot)
@@ -391,6 +391,9 @@ case "${1:-}" in
   regedit)
     if [ -f "$WINEPREFIX/drive_c/mw19-steam-sync.reg" ]; then
       cp "$WINEPREFIX/drive_c/mw19-steam-sync.reg" "$SIL_HOME/ca-steam-sync.reg"
+    fi
+    if [ -f "$WINEPREFIX/drive_c/mw19-crossarch-setup.reg" ]; then
+      cp "$WINEPREFIX/drive_c/mw19-crossarch-setup.reg" "$SIL_HOME/ca-setup.reg"
     fi
     ;;
   sc)
@@ -428,7 +431,18 @@ exit 0
 EOF
   chmod +x "$ca_eng/bin/wineserver" "$ca_eng/bin/wine"
 
-  sed -e "s|^kit=\$(cd -- \"\$(dirname -- \"\$0\")\" && pwd)\$|kit=\"$kit\"|" \
+  ca_kit="$tmp/ca-e2e-kit"
+  mkdir -p "$ca_kit/payload/dx12"
+  ln -s "$kit/tools" "$ca_kit/tools"
+  ln -s "$kit/payload/mw19" "$ca_kit/payload/mw19"
+  ln -s "$kit/payload/mw4" "$ca_kit/payload/mw4"
+  ln -s "$kit/payload/bo7" "$ca_kit/payload/bo7"
+  for d in "$kit/payload/dx12"/*.dylib; do
+    [ -f "$d" ] && ln -s "$d" "$ca_kit/payload/dx12/$(basename "$d")"
+  done
+  [ -f "$ca_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" ] || : > "$ca_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
+
+  sed -e "s|^kit=\$(cd -- \"\$(dirname -- \"\$0\")\" && pwd)\$|kit=\"$ca_kit\"|" \
       -e '/^case "\${1:-}" in$/,$d' "$kit/mw19.sh" > "$tmp/ca-e2e-mw19-lib.sh"
   export SIL_HOME="$home"
   export PATH="$fakebin:$PATH"
@@ -479,9 +493,14 @@ EOF
   grep -Fq 'wine:sc stop atvi-brynhildr_steam|user=crossover|' "$home/ca-events.log"
   grep -Fq 'wine:Steam.exe -silent -cef-disable-gpu -cef-disable-gpu-compositing -cef-disable-sandbox|user=crossover|' "$home/ca-events.log"
   grep -Fq 'wine:Steam.exe -shutdown|user=crossover|' "$home/ca-events.log"
-  grep -Fq 'wine:C:\mw2019\ModernWarfare.exe hdeyguxs3zaumvlgvybm2vyc|user=crossover|pfx='"$home/prefix-mw19-steam-crossarch"'|appid=2000950|gameid=2000950|abi=|bink=0|mic=0|reflex=mw19|rexe=ModernWarfare.exe' "$home/ca-events.log"
+  test -f "$ca_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
+  grep -Fq 'wine:C:\mw2019\ModernWarfare.exe hdeyguxs3zaumvlgvybm2vyc|user=crossover|pfx='"$home/prefix-mw19-steam-crossarch"'|appid=2000950|gameid=2000950|abi=|bink=0|mic=0|reflex=mw19|rexe=ModernWarfare.exe|boost=1|m4exe=ModernWarfare.exe|sbc=1|sbm=0x100|rm=0|' "$home/ca-events.log"
+  grep -Fq 'ucrtbase=b' "$home/ca-events.log"
+  grep -Fq '"ucrtbase"="builtin"' "$home/ca-setup.reg"
   grep -Fq '[Steam · Native ARM64 CrossArchitecture' "$home/logs/mw19.log"
+  grep -Fq 'stage_bc=1 bc_mask=0x100' "$home/logs/mw19.log"
   grep -Fq 'binkfix=0 mic=0' "$home/logs/mw19.log"
+  test -f "$home/prefix-mw19-steam-crossarch/.sil-mw19-ca-tess-cache-purged-v1"
   grep -Fq '[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\Steam Client Service]' "$home/ca-steam-sync.reg"
   grep -Fq '"ImagePath"=hex(2):22,00,43,00,3a,00,5c,00' "$home/ca-steam-sync.reg"
   ! grep -Fq 'str(2):' "$home/ca-steam-sync.reg"

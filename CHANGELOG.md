@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.6.5
+
+### Warzone (IW8-Mod 1.44 & 1.64)
+
+- **macOS 27+ CrossArch-only runtime:** Removed legacy Rosetta 2 and FEX + Mullion paths from Warzone (IW8-Mod) so it runs natively on Wine 12 ARM64 CrossArchitecture + Apple GPTK 4 on macOS 27+, with clearer macOS 27+ and CrossArchitecture setup checks and simplified graphics settings.
+- **Direct scanout & cutscene fix:** Disabled unused microphone capture by default to remove macOS's orange mic dot and unlock Metal Direct scanout with post-Cmd+Tab recovery (turn **Allow microphone input** on in Settings if you need voice chat), and fixed pixelated Bink 2 cutscenes with hardened synchronous CPU decoding.
+- **Verdansk DX12, MetalFX & Reflex gains:** Added full DX12 settings parity (fullscreen resolution, frame buffering, Metal Performance HUD, dynamic VRAM limits, startup crash retry), tuned Verdansk 1.44 / 1.38.3 shaders on Metal 3 (Compute-only bounds check and coherence across all Apple Silicon Macs plus Apple M1 fast shader defaults — +17–27% FPS and ~350 MB less Metal memory on M1 Pro with zero shader cache limit warnings), tuned MetalFX Temporal for crisp in-game NVIDIA DLSS Quality (-6% GPU time, zero ghosting), and enabled automatic Reflex real-time thread boost while focused.
+
+### Modern Warfare (2019) (Steam & Offline)
+
+- **Fixed CrossArch `code 9` crash across Apple M1–M5:** Fixed shadow PE address-reuse crashes in the CrossArch interposer with a pre-filtered `SIGSEGV` safety net and richer passive crash diagnostics — without modifying game files or game memory (Ricochet-safe).
+- **16 GB memory protection & display fixes:** Added dynamic VRAM limits, Compute-only bounds check, MetalFX tuning, triple buffering on all 16 GB+ Macs, and automatic Reflex boost on CrossArch; defaulted Rosetta 2 MW2019 to Metal 3 on 16 GB and smaller Macs (keeping Metal 4 on 18 GB+ Macs on macOS 27+) to prevent macOS out-of-memory kills; and eliminated 3-second startup stalls on notched MacBook displays.
+
+### Black Ops II Campaign (Your Own Game Files & Steam)
+
+- **Fixed `R_Init` crash & black-screen hang:** Enabled native Microsoft `XAudio2_7` audio by default for Black Ops II Campaign alongside Zombies and Multiplayer so Campaign starts reliably on every Mac.
+- **Offline folder preflight & `T6SP-Mod` reliability:** Added case-insensitive folder and `localization.txt` detection with automatic repair, clear error messages when required sound banks or campaign fastfiles are missing, Steam Library guidance for Steam-managed folders, canonical path matching on symlinked volumes, and clean display-hold and safe-mode marker handling for `T6SP-Mod`.
+
+### Black Ops 7 & Modern Warfare 4
+
+- **Accurate SDR colors & Direct scanout:** Preserved `BGRA8Unorm_sRGB` hardware linear-to-sRGB gamma encoding during Direct scanout promotion across DX12 titles so SDR colors stay accurate without washed-out or crushed tones.
+- **Shader & visual stability:** Added fragment NaN-to-zero flushing by default in Black Ops 7 to prevent bright/dark NaN blocks on water and bloom, restored Apple's default IR compiler flags in Black Ops 7 and Modern Warfare 4 for clean water, reflections, and shaders, and updated Modern Warfare 4's first-run preset (`v7`) to preserve your atmosphere and reflection tweaks while scaling higher-tier Macs cleanly.
+
 ## 1.6.4
 
 ### Steam Library: Modern Warfare (2019)

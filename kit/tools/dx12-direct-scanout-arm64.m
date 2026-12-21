@@ -12,14 +12,15 @@
  *                             libmw4-runtime-arm64.dylib already armed it)
  *
  * Root cause proven by 2x2 live isolation on GPTK 4.0b4 + D3D12 (Metal 4):
- *   1. SDR 10-bit / sRGB -> 8-bit BGRA8Unorm swapchain format promotion:
- *      When !wantsExtendedDynamicRangeContent, promotes RGB10A2Unorm (90),
- *      BGR10A2Unorm (94), or BGRA8Unorm_sRGB (81) -> BGRA8Unorm (80) so 8-bit
- *      sRGB displays can scan out directly while D3DMetal's PresentMTL4/MTL3
- *      dynamically selects GetBlitPipeline(BGRA8Unorm) with exact SDR gamma.
- *      HDR layers (wantsExtendedDynamicRangeContent == YES) and RGBA16Float
- *      (115) are never downgraded, and enabling HDR restores the requested
- *      10-bit format automatically.
+ *   1. SDR 10-bit -> 8-bit BGRA8Unorm swapchain format promotion:
+ *      When !wantsExtendedDynamicRangeContent, promotes RGB10A2Unorm (90) or
+ *      BGR10A2Unorm (94) -> BGRA8Unorm (80) so 8-bit sRGB displays can scan out
+ *      directly while D3DMetal's PresentMTL4/MTL3 dynamically selects
+ *      GetBlitPipeline(BGRA8Unorm) with exact SDR gamma. BGRA8Unorm_sRGB (81)
+ *      is NEVER downgraded so Metal ROP hardware linear->sRGB gamma encoding is
+ *      preserved. HDR layers (wantsExtendedDynamicRangeContent == YES) and
+ *      RGBA16Float (115) are never downgraded, and enabling HDR restores the
+ *      requested 10-bit format automatically.
  *   2. Borderless fullscreen backing-layer clearing:
  *      Clears WineContentView / NSNextStepFrame ancestor backing layers
  *      (contents = nil, backgroundColor = NULL, masksToBounds = NO) on active
@@ -35,7 +36,7 @@
  *   SIL_DIRECT_SCANOUT=0           Master kill switch (0-byte stderr no-op)
  *   <TITLE>_DIRECT_SCANOUT=0       Per-title kill switch (BO6, BO7, COLDWAR,
  *                                  MW19, IW8MOD, MW4)
- *   SIL_DIRECT_SCANOUT_BGRA8=0     Disable SDR 10-bit/sRGB -> BGRA8 promotion
+ *   SIL_DIRECT_SCANOUT_BGRA8=0     Disable SDR 10-bit -> BGRA8 promotion
  *   <TITLE>_DIRECT_SCANOUT_BGRA8=0 Per-title SDR promotion opt-out
  *   SIL_DX12_FG_FOCUS_RECOVERY=0   Disable MetalFX focus-return history reset
  *   SIL_DIRECT_SCANOUT_LOG=1       Verbose [dx12-ds] diagnostic logging
@@ -292,8 +293,7 @@ static int is_bgra8_opted_out(const char *leaf, int is_iw8)
 static BOOL is_promotable_sdr_pixel_format(MTLPixelFormat pf)
 {
     return (pf == MTLPixelFormatRGB10A2Unorm ||
-            pf == MTLPixelFormatBGR10A2Unorm ||
-            pf == MTLPixelFormatBGRA8Unorm_sRGB);
+            pf == MTLPixelFormatBGR10A2Unorm);
 }
 
 static BOOL rect_covers_screen(NSRect wf, NSScreen *scr)

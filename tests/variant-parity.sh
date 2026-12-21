@@ -207,8 +207,8 @@ echo "Part 2 (Steam BO3 STEAM_SCREEN=0 & Mod Tools parity) passed"
   tr -d '\r' < "$gdir/players/config_zm.cfg" | grep -Fxq 'seta vid_xpos "120"'
   tr -d '\r' < "$gdir/players/config_zm.cfg" | grep -Fxq 'seta vid_ypos "80"'
 )
-grep -Fq 'mp) bo2_seed_profile "$dir/players" hardware_mp ;;' "$kit/launch.sh"
-grep -Fq 'zm) bo2_seed_profile "$dir/players" hardware_zm ;;' "$kit/launch.sh"
+grep -Fq 'mp) bo2_seed_profile "$bo2_players" hardware_mp ;;' "$kit/launch.sh"
+grep -Fq 'zm) bo2_seed_profile "$bo2_players" hardware_zm ;;' "$kit/launch.sh"
 echo "Part 3 (Steam/Own BO2 config persistence, SKIP_INTRO, hardware_{mp,zm}.chp) passed"
 
 # --- Part 4: Ghosts framed-windowed CLI safety & t=iw6 parity ---

@@ -289,6 +289,7 @@ static int g_jit_enabled = 1;
 static int g_auto_present_jit = 0;
 static int g_jit_depth = 0;           /* default 0 = true Reflex JIT (0 queued frames ahead of active GPU) */
 static int g_boost_enabled = 1;
+static int g_boost_on_ll = 0;         /* optional SIL_REFLEX_BOOST_ON_LL=1: arm Mach Tier-0 QoS boost on bLowLatencyMode=1 */
 static int g_splash_clamp_enabled = 1;
 static int g_thermal_cap_enabled = 0; /* default OFF */
 
@@ -2170,7 +2171,7 @@ int32_t SIL_RFX_SET_SLEEP_C(void *dev, const void *params_ptr)
      * Store raw unclamped interval in g_reflex_base_min_us so later display-Hz or
      * thermal-state updates recompute cleanly without getting stuck at 60 Hz fallback. */
     uint32_t ll = p.bLowLatencyMode ? 1U : 0U;
-    uint32_t boost = (ll && p.bLowLatencyBoost) ? 1U : 0U;
+    uint32_t boost = (ll && (p.bLowLatencyBoost || g_boost_on_ll)) ? 1U : 0U;
     uint32_t raw_base_us = ll ? raw_us : 0U;
     uint32_t hz = query_display_hz_c();
 
@@ -2990,6 +2991,7 @@ void bo6_reflex_engine_init(int debug_enabled)
     g_jit_enabled = !env_is_zero("SIL_REFLEX_JIT");
     g_auto_present_jit = env_is_truthy("SIL_REFLEX_AUTO_PRESENT_JIT");
     g_boost_enabled = !env_is_zero("SIL_REFLEX_BOOST");
+    g_boost_on_ll = env_is_truthy("SIL_REFLEX_BOOST_ON_LL");
     g_splash_clamp_enabled = !env_is_zero("SIL_REFLEX_SPLASH_CLAMP");
     g_thermal_cap_enabled = env_is_truthy("SIL_THERMAL_CAP");
 
@@ -3136,6 +3138,7 @@ static void dx12_reflex_sleep_init(void)
     g_jit_enabled = !env_is_zero("SIL_REFLEX_JIT");
     g_auto_present_jit = env_is_truthy("SIL_REFLEX_AUTO_PRESENT_JIT");
     g_boost_enabled = !env_is_zero("SIL_REFLEX_BOOST");
+    g_boost_on_ll = env_is_truthy("SIL_REFLEX_BOOST_ON_LL");
     g_splash_clamp_enabled = !env_is_zero("SIL_REFLEX_SPLASH_CLAMP");
     g_thermal_cap_enabled = env_is_truthy("SIL_THERMAL_CAP");
 

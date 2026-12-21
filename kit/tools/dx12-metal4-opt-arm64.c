@@ -42,6 +42,7 @@
  *          - SIL_IR_UNALIGNED_TYPED=0|1    -> *(uint8_t*)(IRCompiler + 0x9e)
  *          - SIL_IR_REDUCE_SINCOS=0|1      -> *(uint8_t*)(IRCompiler + 0x9c)
  *          - SIL_IR_FLOAT_TO_UNORM=0|1     -> *(uint8_t*)(IRCompiler + 0xa1)
+ *          - SIL_IR_FLUSH_FRAG_NAN=0|1     -> IRCompilerFlushFragmentColorNanToZero(ir, bool)
  *          - SIL_IR_COHERENT_MASK=<m>      -> *(uint8_t*)(IRCompiler + 0x9d)
  *          - SIL_IR_COMPAT_CLEAR_MASK=<hex> (+ optional SIL_IR_COMPAT_STAGE_MASK)
  *        Yields cleanly if libmw4-runtime-arm64.dylib already patched D3DMetal.
@@ -81,6 +82,7 @@
 #include <mach/mach_vm.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -200,6 +202,8 @@ typedef struct {
     uint64_t current_reservation;
 } sil_dxgi_vram_info_t;
 
+typedef void (*sil_ir_set_bool_fn)(void *, bool);
+
 /* C helpers called from dx12-metal4-opt-arm64.S (and exported for offline unit tests) */
 void sil_m4_stage_bc_apply_c(void *ir_compiler, uint32_t stage);
 __attribute__((visibility("default"))) void *sil_m4_clamp_dxgi_adapter(void *adapter);
@@ -233,6 +237,7 @@ __attribute__((visibility("default"))) atomic_int g_sil_m4_ir_unaligned_verified
 __attribute__((visibility("default"))) atomic_int g_sil_m4_ir_sincos_verified      = 0;
 __attribute__((visibility("default"))) atomic_int g_sil_m4_ir_ftu_verified         = 0;
 __attribute__((visibility("default"))) atomic_int g_sil_m4_ir_coherent_verified    = 0;
+__attribute__((visibility("default"))) atomic_int g_sil_m4_ir_ffn_verified         = 0;
 __attribute__((visibility("default"))) atomic_int g_sil_m4_stage_bc_patched        = 0;
 __attribute__((visibility("default"))) atomic_int g_sil_m4_reactive_patched        = 0;
 __attribute__((visibility("default"))) atomic_int g_sil_m4_wm_flush_patched        = 0;
@@ -246,6 +251,7 @@ __attribute__((visibility("default"))) uint32_t   g_sil_m4_compat_stage_mask    
 __attribute__((visibility("default"))) int        g_sil_m4_ir_unaligned_typed      = -1;
 __attribute__((visibility("default"))) int        g_sil_m4_ir_reduce_sincos        = -1;
 __attribute__((visibility("default"))) int        g_sil_m4_ir_float_to_unorm       = -1;
+__attribute__((visibility("default"))) int        g_sil_m4_ir_flush_frag_nan       = -1;
 __attribute__((visibility("default"))) int        g_sil_m4_ir_coherent_active      = 0;
 __attribute__((visibility("default"))) uint32_t   g_sil_m4_ir_coherent_mask        = SIL_BC_STAGE_MASK_ALL;
 __attribute__((visibility("default"))) int        g_sil_m4_reactive_mode           = -1;
@@ -263,6 +269,7 @@ static atomic_uint_least64_t g_stage_bc0[SIL_BC_MAX_STAGES];
 static atomic_uint_least64_t g_stage_first_logged = 0;
 
 /* Pending image headers for cross-image load-order independence */
+static _Atomic(sil_ir_set_bool_fn)  g_sil_m4_ir_ffn_fn   = NULL;
 static const struct mach_header_64 *g_pending_d3dm_mh    = NULL;
 static intptr_t                     g_pending_d3dm_slide = 0;
 static const struct mach_header_64 *g_ntdll_mh           = NULL;
@@ -617,10 +624,18 @@ void sil_m4_stage_bc_apply_c(void *ir_compiler, uint32_t stage)
     }
 
     if (ir_compiler != NULL) {
-        if (g_bc_mask_enabled) {
+        if (g_bc_mask_enabled &&
+            atomic_load_explicit(&g_sil_m4_ir_verified, memory_order_relaxed)) {
             uint8_t *bc_byte = (uint8_t *)ir_compiler + IR_COMPILER_BOUNDS_CHECK_OFFSET;
             if (*bc_byte != want_bc) {
                 *bc_byte = want_bc;
+            }
+        }
+        if (g_sil_m4_ir_flush_frag_nan >= 0) {
+            sil_ir_set_bool_fn fn_ffn =
+                atomic_load_explicit(&g_sil_m4_ir_ffn_fn, memory_order_acquire);
+            if (fn_ffn != NULL) {
+                fn_ffn(ir_compiler, g_sil_m4_ir_flush_frag_nan != 0);
             }
         }
         if (g_sil_m4_sample_nan_active &&
@@ -728,8 +743,32 @@ static int verify_ir_setter2(const struct mach_header_64 *mh, intptr_t slide,
     return safe_read(addr, got, sizeof(got)) && sil_m4_verify_words2(got, expected);
 }
 
+static int ir_hook_ready(void)
+{
+    if (atomic_load_explicit(&g_sil_m4_ir_verified, memory_order_acquire)) return 1;
+    if (g_sil_m4_ir_flush_frag_nan >= 0 &&
+        atomic_load_explicit(&g_sil_m4_ir_ffn_verified, memory_order_acquire)) {
+        return 1;
+    }
+    return 0;
+}
+
 static void verify_metalirconverter(const struct mach_header_64 *mh, intptr_t slide)
 {
+    if (!atomic_load_explicit(&g_sil_m4_ir_ffn_verified, memory_order_acquire)) {
+        uint64_t p_ffn = find_macho_sym(mh, slide,
+                "__Z37IRCompilerFlushFragmentColorNanToZeroP10IRCompilerb");
+        if (p_ffn) {
+            atomic_store_explicit(&g_sil_m4_ir_ffn_fn,
+                                  (sil_ir_set_bool_fn)(uintptr_t)p_ffn,
+                                  memory_order_release);
+            atomic_store_explicit(&g_sil_m4_ir_ffn_verified, 1, memory_order_release);
+        } else if (g_sil_m4_ir_flush_frag_nan >= 0) {
+            fprintf(stderr, "[dx12-m4opt] fail-closed: libmetalirconverter IRCompilerFlushFragmentColorNanToZero missing\n");
+            fflush(stderr);
+        }
+    }
+
     if (atomic_load_explicit(&g_sil_m4_ir_verified, memory_order_acquire)) return;
     uint64_t p_compat = find_macho_sym(mh, slide, "_IRCompilerSetCompatibilityFlags");
     if (!p_compat) return;
@@ -796,7 +835,7 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
 {
     if (!g_stage_bc_enabled || atomic_load_explicit(&g_sil_m4_stage_bc_patched, memory_order_acquire)) return;
     if (mw4_rt_flag_is_set("g_mw4_rt_stage_bc_patched")) return;
-    if (!atomic_load_explicit(&g_sil_m4_ir_verified, memory_order_acquire)) {
+    if (!ir_hook_ready()) {
         g_pending_d3dm_mh = mh;
         g_pending_d3dm_slide = slide;
         return;
@@ -845,19 +884,31 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         pos += (size_t)snprintf(extra + pos, sizeof(extra) - pos, " +rsc=%d", g_sil_m4_ir_reduce_sincos);
     }
     if (g_sil_m4_ir_float_to_unorm >= 0 &&
-        atomic_load_explicit(&g_sil_m4_ir_ftu_verified, memory_order_relaxed)) {
-        pos += (size_t)snprintf(extra + pos, sizeof(extra) - pos, " +ftu=%d", g_sil_m4_ir_float_to_unorm);
+        atomic_load_explicit(&g_sil_m4_ir_ftu_verified, memory_order_relaxed) &&
+        pos < sizeof(extra)) {
+        int n = snprintf(extra + pos, sizeof(extra) - pos, " +ftu=%d", g_sil_m4_ir_float_to_unorm);
+        if (n > 0) pos += (size_t)n < (sizeof(extra) - pos) ? (size_t)n : (sizeof(extra) - pos - 1);
+    }
+    if (g_sil_m4_ir_flush_frag_nan >= 0 &&
+        atomic_load_explicit(&g_sil_m4_ir_ffn_verified, memory_order_relaxed) &&
+        pos < sizeof(extra)) {
+        int n = snprintf(extra + pos, sizeof(extra) - pos, " +ffn=%d", g_sil_m4_ir_flush_frag_nan);
+        if (n > 0) pos += (size_t)n < (sizeof(extra) - pos) ? (size_t)n : (sizeof(extra) - pos - 1);
     }
     if (g_sil_m4_ir_coherent_active &&
-        atomic_load_explicit(&g_sil_m4_ir_coherent_verified, memory_order_relaxed)) {
-        pos += (size_t)snprintf(extra + pos, sizeof(extra) - pos, " +coh=0x%03x", g_sil_m4_ir_coherent_mask);
+        atomic_load_explicit(&g_sil_m4_ir_coherent_verified, memory_order_relaxed) &&
+        pos < sizeof(extra)) {
+        int n = snprintf(extra + pos, sizeof(extra) - pos, " +coh=0x%03x", g_sil_m4_ir_coherent_mask);
+        if (n > 0) pos += (size_t)n < (sizeof(extra) - pos) ? (size_t)n : (sizeof(extra) - pos - 1);
     }
     if (g_sil_m4_compat_clear_mask != 0U &&
-        atomic_load_explicit(&g_sil_m4_ir_compat_tail_verified, memory_order_relaxed)) {
-        pos += (size_t)snprintf(extra + pos, sizeof(extra) - pos, " +cm=0x%03x@0x%03x",
-                                g_sil_m4_compat_clear_mask, g_sil_m4_compat_stage_mask);
+        atomic_load_explicit(&g_sil_m4_ir_compat_tail_verified, memory_order_relaxed) &&
+        pos < sizeof(extra)) {
+        (void)snprintf(extra + pos, sizeof(extra) - pos, " +cm=0x%03x@0x%03x",
+                       g_sil_m4_compat_clear_mask, g_sil_m4_compat_stage_mask);
     }
-    if (g_bc_mask_enabled) {
+    if (g_bc_mask_enabled &&
+        atomic_load_explicit(&g_sil_m4_ir_verified, memory_order_relaxed)) {
         fprintf(stderr,
                 "[dx12-m4opt] enabled per-stage D3DM_BOUNDS_CHECK (mask=0x%03x VS=%u FS=%u HS=%u DS=%u MS=%u AS=%u GS=%u CS=%u%s)\n",
                 g_sil_m4_stage_bc_mask,
@@ -1439,10 +1490,11 @@ static void on_image_added(const struct mach_header *mh, intptr_t slide)
 
     /* Hook 1: libmetalirconverter.dylib + D3DMetal.framework/D3DMetal */
     if (g_stage_bc_enabled && !atomic_load_explicit(&g_sil_m4_stage_bc_patched, memory_order_acquire)) {
-        if (!atomic_load_explicit(&g_sil_m4_ir_verified, memory_order_acquire) &&
+        if ((!atomic_load_explicit(&g_sil_m4_ir_verified, memory_order_acquire) ||
+             !atomic_load_explicit(&g_sil_m4_ir_ffn_verified, memory_order_acquire)) &&
             strcasestr(fname, "libmetalirconverter.dylib")) {
             verify_metalirconverter(mh64, slide);
-            if (atomic_load_explicit(&g_sil_m4_ir_verified, memory_order_acquire) && g_pending_d3dm_mh) {
+            if (ir_hook_ready() && g_pending_d3dm_mh) {
                 try_hook_d3dmetal(g_pending_d3dm_mh, g_pending_d3dm_slide);
             }
         }
@@ -1511,11 +1563,33 @@ static void dx12_metal4_opt_init(void)
     if (target == SIL_TARGET_BO7 && env_is_zero("BO7_METAL4_OPT")) return;
     if (target == SIL_TARGET_BO6 && env_is_zero("BO6_METAL4_OPT")) return;
     if (target == SIL_TARGET_COLDWAR && env_is_zero("COLDWAR_METAL4_OPT")) return;
+    if (target == SIL_TARGET_MW19) {
+        const char *app = getenv("SIL_REFLEX_APP");
+        if (app && strcasecmp(app, "iw8mod") == 0) {
+            if (env_is_zero("IW8MOD_METAL4_OPT")) return;
+        } else if (app && strcasecmp(app, "mw19") == 0) {
+            if (env_is_zero("MW19_METAL4_OPT")) return;
+        } else {
+            if (env_is_zero("IW8MOD_METAL4_OPT") || env_is_zero("MW19_METAL4_OPT")) return;
+        }
+    }
 
+    int mw19_stage_bc_off = 0;
+    if (target == SIL_TARGET_MW19) {
+        const char *app = getenv("SIL_REFLEX_APP");
+        if (app && strcasecmp(app, "iw8mod") == 0) {
+            mw19_stage_bc_off = env_is_zero("IW8MOD_STAGE_BC");
+        } else if (app && strcasecmp(app, "mw19") == 0) {
+            mw19_stage_bc_off = env_is_zero("MW19_STAGE_BC");
+        } else {
+            mw19_stage_bc_off = env_is_zero("IW8MOD_STAGE_BC") || env_is_zero("MW19_STAGE_BC");
+        }
+    }
     int title_stage_bc_off =
         (target == SIL_TARGET_BO7     && env_is_zero("BO7_STAGE_BC")) ||
         (target == SIL_TARGET_BO6     && env_is_zero("BO6_STAGE_BC")) ||
-        (target == SIL_TARGET_COLDWAR && env_is_zero("COLDWAR_STAGE_BC"));
+        (target == SIL_TARGET_COLDWAR && env_is_zero("COLDWAR_STAGE_BC")) ||
+        mw19_stage_bc_off;
 
     g_bc_mask_enabled = !env_is_zero("SIL_STAGE_BC") &&
                         !title_stage_bc_off &&
@@ -1545,6 +1619,7 @@ static void dx12_metal4_opt_init(void)
     g_sil_m4_ir_unaligned_typed = parse_opt_bool_env("SIL_IR_UNALIGNED_TYPED");
     g_sil_m4_ir_reduce_sincos   = parse_opt_bool_env("SIL_IR_REDUCE_SINCOS");
     g_sil_m4_ir_float_to_unorm  = parse_opt_bool_env("SIL_IR_FLOAT_TO_UNORM");
+    g_sil_m4_ir_flush_frag_nan  = parse_opt_bool_env("SIL_IR_FLUSH_FRAG_NAN");
     const char *coh_env = getenv("SIL_IR_COHERENT_MASK");
     if (coh_env && coh_env[0]) {
         g_sil_m4_ir_coherent_mask = parse_stage_mask(coh_env,
@@ -1572,6 +1647,16 @@ static void dx12_metal4_opt_init(void)
         else if (target == SIL_TARGET_COLDWAR) {
             vram_env = getenv("COLDWAR_VRAM_BUDGET_MB");
             if (!vram_env || !vram_env[0]) vram_env = getenv("CW_VRAM_BUDGET_MB");
+        } else if (target == SIL_TARGET_MW19) {
+            const char *app = getenv("SIL_REFLEX_APP");
+            if (app && strcasecmp(app, "iw8mod") == 0) {
+                vram_env = getenv("IW8MOD_VRAM_BUDGET_MB");
+            } else if (app && strcasecmp(app, "mw19") == 0) {
+                vram_env = getenv("MW19_VRAM_BUDGET_MB");
+            } else {
+                vram_env = getenv("IW8MOD_VRAM_BUDGET_MB");
+                if (!vram_env || !vram_env[0]) vram_env = getenv("MW19_VRAM_BUDGET_MB");
+            }
         }
     }
     uint64_t vram_mb = parse_u64_range_str(vram_env, SIL_VRAM_BUDGET_MIN_MB, SIL_VRAM_BUDGET_MAX_MB);
@@ -1592,6 +1677,7 @@ static void dx12_metal4_opt_init(void)
                        (g_sil_m4_ir_unaligned_typed >= 0) ||
                        (g_sil_m4_ir_reduce_sincos >= 0) ||
                        (g_sil_m4_ir_float_to_unorm >= 0) ||
+                       (g_sil_m4_ir_flush_frag_nan >= 0) ||
                        g_sil_m4_ir_coherent_active ||
                        (g_sil_m4_compat_clear_mask != 0U);
     g_stage_bc_enabled = g_bc_mask_enabled || any_extra_ir;
@@ -1606,6 +1692,17 @@ static void dx12_metal4_opt_init(void)
         if (target == SIL_TARGET_BO7)          bc_env = getenv("BO7_BC_STAGE_MASK");
         else if (target == SIL_TARGET_BO6)     bc_env = getenv("BO6_BC_STAGE_MASK");
         else if (target == SIL_TARGET_COLDWAR) bc_env = getenv("COLDWAR_BC_STAGE_MASK");
+        else if (target == SIL_TARGET_MW19) {
+            const char *app = getenv("SIL_REFLEX_APP");
+            if (app && strcasecmp(app, "iw8mod") == 0) {
+                bc_env = getenv("IW8MOD_BC_STAGE_MASK");
+            } else if (app && strcasecmp(app, "mw19") == 0) {
+                bc_env = getenv("MW19_BC_STAGE_MASK");
+            } else {
+                bc_env = getenv("IW8MOD_BC_STAGE_MASK");
+                if (!bc_env || !bc_env[0]) bc_env = getenv("MW19_BC_STAGE_MASK");
+            }
+        }
     }
     g_sil_m4_stage_bc_mask = parse_stage_mask(bc_env,
                                               SIL_BC_STAGE_MASK_COMPUTE_ONLY,

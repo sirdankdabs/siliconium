@@ -107,7 +107,7 @@ sub parse_kv {
     ['DynamicSceneResolution@0', 'false'], ['VRS@0', 'false'], ['HDR@0', 'Off'],
     ['SSRQuality@0', 'Off'], ['SSRQuality@1', 'Off'], ['ScreenSpaceShadowQuality@0', 'Low'],
     ['AmbientLightingQuality@0', 'Low'], ['GPUUploadHeaps@0', 'false'], ['DofEnable@0', 'Off'],
-    ['SubdivisionLevel@0', '0'], ['WeatherGridVolumesQuality@0', 'Off'], ['WaterCausticsMode@0', 'Off'],
+    ['SubdivisionLevel@0', '0'], ['WeatherGridVolumesQuality@0', 'Low'], ['WaterCausticsMode@0', 'Off'],
     ['DxrDenoiser@0', 'Default'], ['DLSSModelUI@0', 'CNN'], ['RecommendedSet@0', 'true'],
     ['WindowMaximized@0', 'false'], ['SkipIntro@1', 'true'],
     ['VideoMemoryScaleMP@0', '0.550000'], ['RendererWorkerCount@0', '6'],
@@ -125,10 +125,10 @@ sub parse_kv {
   ) {
     assert_eq($kv->{$pair->[0]}, $pair->[1], "Launch-1 pre-seed $pair->[0]");
   }
-  assert_true(-f "$pfx/.sil-mw4-preset-v6", 'Launch-1 perf_tune=1 must write .sil-mw4-preset-v6');
+  assert_true(-f "$pfx/.sil-mw4-preset-v7", 'Launch-1 perf_tune=1 must write .sil-mw4-preset-v7');
   assert_true(-f "$pfx/.sil-mw4-thermal-v1", 'Launch-1 perf_tune=1 must write .sil-mw4-thermal-v1');
 
-  # Launch-1 with MW4_PERF_TUNE=0: seeds ONLY always_kv and does NOT stamp .sil-mw4-preset-v6.
+  # Launch-1 with MW4_PERF_TUNE=0: seeds ONLY always_kv (core + stability/shading guards) and does NOT stamp .sil-mw4-preset-v7.
   my $pfx0 = "$tmp/fresh-launch1-optout";
   make_path("$pfx0/drive_c/users/player");
   run_tune({}, $pfx0, 1920, 1080, 16, 16, 8, 1, 1, 1, 1, 'auto', 0, 160);
@@ -136,19 +136,26 @@ sub parse_kv {
   assert_true(-f $cfg0, 'Launch-1 perf_tune=0 must still pre-seed safety keys');
   my $kv0 = parse_kv(read_file($cfg0));
   assert_eq($kv0->{'ShaderQuality@0'}, 'Low', 'opt-out pre-seed keeps ShaderQuality=Low');
-  assert_eq($kv0->{'SSRQuality@0'}, 'Off', 'opt-out pre-seed keeps lighting guard SSR=Off');
+  assert_eq($kv0->{'ShadingQuality@0'}, 'Low', 'opt-out pre-seed keeps lighting guard ShadingQuality=Low');
+  assert_eq($kv0->{'GPUUploadHeaps@0'}, 'false', 'opt-out pre-seed keeps stability guard GPUUploadHeaps=false');
+  assert_true(!exists $kv0->{'SSRQuality@0'}, 'opt-out pre-seed leaves demoted SSRQuality unforced');
+  assert_true(!exists $kv0->{'WeatherGridVolumesQuality@0'}, 'opt-out pre-seed leaves demoted WeatherGridVolumesQuality unforced');
+  assert_true(!exists $kv0->{'WaterCausticsMode@0'}, 'opt-out pre-seed leaves demoted WaterCausticsMode unforced');
+  assert_true(!exists $kv0->{'DofEnable@0'}, 'opt-out pre-seed leaves demoted DofEnable unforced');
   assert_true(!exists $kv0->{'AmbientLightingQuality@0'}, 'opt-out pre-seed leaves AmbientLightingQuality unforced');
   assert_true(!exists $kv0->{'ScreenSpaceShadowQuality@0'}, 'opt-out pre-seed leaves ScreenSpaceShadowQuality unforced');
   assert_true(!exists $kv0->{'TextureQuality@0'}, 'opt-out pre-seed omits TextureQuality');
   assert_true(!exists $kv0->{'VideoMemoryScaleMP@0'}, 'opt-out pre-seed omits VideoMemoryScaleMP');
-  assert_true(!-e "$pfx0/.sil-mw4-preset-v6", 'opt-out pre-seed must NOT stamp .sil-mw4-preset-v6');
+  assert_true(!-e "$pfx0/.sil-mw4-preset-v7", 'opt-out pre-seed must NOT stamp .sil-mw4-preset-v7');
 
-  # Launch-1 with MW4_PERF_TUNE=0 AND MW4_LIGHTING_GUARD=0: seeds ONLY core safety keys.
+  # Launch-1 with MW4_PERF_TUNE=0 AND MW4_LIGHTING_GUARD=0: seeds ONLY core safety keys (ShaderQuality stays locked; ShadingQuality omitted).
   my $pfx00 = "$tmp/fresh-launch1-optout-nolg";
   make_path("$pfx00/drive_c/users/player");
   run_tune({ MW4_LIGHTING_GUARD => '0' }, $pfx00, 1920, 1080, 16, 16, 8, 1, 1, 1, 1, 'auto', 0, 160);
   my $kv00 = parse_kv(read_file("$pfx00/drive_c/users/player/AppData/Local/Activision/Call of Duty/players/s.1.0.cod26.txt"));
   assert_eq($kv00->{'ShaderQuality@0'}, 'Low', 'core ShaderQuality stays guarded');
+  assert_true(!exists $kv00->{'ShadingQuality@0'}, 'MW4_LIGHTING_GUARD=0 omits ShadingQuality on opt-out pre-seed');
+  assert_true(!exists $kv00->{'GPUUploadHeaps@0'}, 'MW4_LIGHTING_GUARD=0 omits GPUUploadHeaps on opt-out pre-seed');
   assert_true(!exists $kv00->{'SSRQuality@0'}, 'MW4_LIGHTING_GUARD=0 omits SSRQuality on opt-out pre-seed');
   assert_true(!exists $kv00->{'AmbientLightingQuality@0'}, 'MW4_LIGHTING_GUARD=0 omits AmbientLightingQuality on opt-out pre-seed');
 
@@ -162,23 +169,24 @@ sub parse_kv {
   run_tune({}, $pfx_sym, 1920, 1080, 16, 16, 8, 1, 1, 1, 1, 'auto', 1, 160);
   assert_true(-l "$pdir_sym/s.1.0.cod26.txt", 'symlink must remain a symlink');
   assert_eq(read_file($outside), "ShaderQuality\@0;19450;7764 = Default\n", 'outside target must be untouched');
-  assert_true(!-e "$pfx_sym/.sil-mw4-preset-v6", 'symlink cannot consume preset stamp');
+  assert_true(!-e "$pfx_sym/.sil-mw4-preset-v7", 'symlink cannot consume preset stamp');
 
   # Existing config in Documents/Call of Duty/players is tuned and prevents duplicate AppData pre-seed.
   my $pfx_doc = "$tmp/docs-only";
   my $doc_p = "$pfx_doc/drive_c/users/player/Documents/Call of Duty/players";
   make_path($doc_p);
-  write_file("$doc_p/s.1.0.cod26.txt", "ShaderQuality\@0;19450;7764 = Default\nSSRQuality\@0;63075;11445 = High\n");
+  write_file("$doc_p/s.1.0.cod26.txt", "ShaderQuality\@0;19450;7764 = Default\nShadingQuality\@0;14472;11445 = High\nSSRQuality\@0;63075;11445 = High\n");
   run_tune({}, $pfx_doc, 1920, 1080, 16, 16, 8, 1, 1, 1, 1, 'auto', 1, 160);
   my $d_kv = parse_kv(read_file("$doc_p/s.1.0.cod26.txt"));
   assert_eq($d_kv->{'ShaderQuality@0'}, 'Low', 'Documents players ShaderQuality repaired');
-  assert_eq($d_kv->{'SSRQuality@0'}, 'Off', 'Documents players SSRQuality repaired');
+  assert_eq($d_kv->{'ShadingQuality@0'}, 'Low', 'Documents players ShadingQuality repaired');
+  assert_eq($d_kv->{'SSRQuality@0'}, 'Off', 'Documents players first-setup preset tunes SSRQuality');
   assert_true(!-e "$pfx_doc/drive_c/users/player/AppData/Local/Activision/Call of Duty/players/s.1.0.cod26.txt",
     'existing Documents config prevents duplicate AppData pre-seed');
   print "PASS Launch-1 pre-seed Pass-1 schema, opt-out, symlink safety, and Documents players support\n";
 }
 
-# --- B. Hardened always_kv, MW4_LIGHTING_GUARD=0, Preservation, No Redundant Writes, v4/v3/v2 Migration, Session-1->2 ---
+# --- B. Hardened always_kv, MW4_LIGHTING_GUARD=0, Demoted Atmosphere/SSR Persistence, v6/v5/v4/v3/v2->v7 Migration, Session-1->2 ---
 for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
   my ($chip, $ram, $gpu, $perf, $tier, $score) = @$case;
   my $pfx = "$tmp/M${chip} prefix";
@@ -186,11 +194,11 @@ for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
   make_path("$players/player");
   my $live = "$players/s.1.0.cod26.txt";
   my $audio = "$players/player/g.cod26.1.0.l.txt";
-  my $stamp6 = "$pfx/.sil-mw4-preset-v6";
+  my $stamp7 = "$pfx/.sil-mw4-preset-v7";
   my $profile = "$pfx/.sil-mw4-profile-preset-v1";
   my $vram_str = $ram == 16 ? '0.550000' : '0.620000';
   my $w_str = $perf == 8 ? '6' : '8';
-  my $sig6 = "mw4-v6:M${chip}:${ram}g:${gpu}g:s${score}:t${tier}:${perf}p:w${w_str}:v${vram_str}\n";
+  my $sig7 = "mw4-v7:M${chip}:${ram}g:${gpu}g:s${score}:t${tier}:${perf}p:w${w_str}:v${vram_str}\n";
 
   my $make_settings = sub {
     my ($shader, $shading, $ssr, $sss, $ao, $heaps, $dof, $subdiv, $weather, $caustics, $den, $dlss_m, $rec) = @_;
@@ -222,13 +230,16 @@ for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
     );
   };
 
-  write_file($stamp6, $sig6);
+  write_file($stamp7, $sig7);
   write_file($profile, "mw4-profile-v1:M1:16g:16g:t1:8p\n");
   write_file($audio, "Volume\@0;54363;21371 = 0.250000\r\n");
   my $broken = $make_settings->('Default','High','High','High','High','true','On','4','Ultra','High Quality','DLSS Ray Reconstruction','TRANSFORMER','false');
-  # On stamped v6 prefixes, custom AO/SSS values are preserved while SSR/Shader/Shading/Heaps/DoF/etc stay locked.
-  my $repaired = $make_settings->('Low','Low','Off','High','High','false','Off','0','Off','Off','Default','CNN','true');
-  my $core_only = $make_settings->('Low','Low','High','High','High','true','On','4','Ultra','High Quality','DLSS Ray Reconstruction','TRANSFORMER','false');
+  # On stamped v7 prefixes, demoted preference/atmosphere keys (SSR, WeatherGridVolumes, WaterCaustics, DofEnable, AO, SSS)
+  # are preserved across launches while ShaderQuality + stability/shading guards (ShadingQuality, GPUUploadHeaps, SubdivisionLevel,
+  # DxrDenoiser, DLSSModelUI, RecommendedSet) stay locked.
+  my $repaired = $make_settings->('Low','Low','High','High','High','false','On','0','Ultra','High Quality','Default','CNN','true');
+  # Under MW4_LIGHTING_GUARD=0, ONLY @always_core (ShaderQuality=Low) stays locked; ShadingQuality + the 5 stability guards are relaxed.
+  my $core_only = $make_settings->('Low','High','High','High','High','true','On','4','Ultra','High Quality','DLSS Ray Reconstruction','TRANSFORMER','false');
 
   write_file("$live.bak", $broken);
   write_file("$live.tmp", $broken);
@@ -239,7 +250,7 @@ for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
   for my $tune (1, 0) {
     write_file($live, $broken);
     run_tune({}, $pfx, 1920, 1080, $ram, $gpu, $perf, $tier, $chip, 1, 1, 'auto', $tune, $score);
-    assert_eq(read_file($live), $repaired, "M$chip tune=$tune hardened always_kv repair (custom AO/SSS preserved)");
+    assert_eq(read_file($live), $repaired, "M$chip tune=$tune hardened always_kv repair (custom SSR/Weather/Caustics/DoF/AO/SSS preserved)");
     assert_eq(read_file("$live.bak"), $broken, "M$chip .bak untouched");
     assert_eq(read_file("$live.tmp"), $broken, "M$chip .tmp untouched");
     assert_eq(read_file("$players/s.1.0.cod25.txt"), $broken, "M$chip cod25 untouched");
@@ -254,14 +265,48 @@ for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
     assert_true($b[1] == $a[1] && $b[9] == $a[9], "M$chip tune=$tune must not rewrite unchanged config");
   }
 
-  # MW4_LIGHTING_GUARD=0 relaxes promoted lighting keys while keeping core ShaderQuality/ShadingQuality locked.
+  # MW4_LIGHTING_GUARD=0 relaxes ShadingQuality + stability guards while keeping core ShaderQuality=Low locked.
   write_file($live, $broken);
   run_tune({ MW4_LIGHTING_GUARD => '0' }, $pfx, 1920, 1080, $ram, $gpu, $perf, $tier, $chip, 1, 1, 'auto', 1, $score);
-  assert_eq(read_file($live), $core_only, "M$chip MW4_LIGHTING_GUARD=0 preserves custom lighting while locking core shaders");
+  assert_eq(read_file($live), $core_only, "M$chip MW4_LIGHTING_GUARD=0 preserves ShadingQuality=High and custom lighting while locking core ShaderQuality=Low");
 
-  # Non-destructive one-time v5 -> v6 migration lowers exact old default DLSSSharpnessMP 0.800000 -> 0.000000
-  # while preserving custom non-0.80 sharpness and ALL other user settings (MaxFpsInGame, EnableGamepad, FG, etc.).
-  unlink($stamp6);
+  # Non-destructive one-time v6 -> v7 migration: upgrades untouched WeatherGridVolumesQuality Off->Low on >=16 GB
+  # while preserving custom user edits (custom Weather, custom SSR, custom AO, custom DLSSSharpnessMP=0.800000).
+  unlink($stamp7);
+  my $legacy6 = "$pfx/.sil-mw4-preset-v6";
+  write_file($legacy6, "mw4-v6:M${chip}:${ram}g:${gpu}g:s${score}:t${tier}:${perf}p:w${w_str}:v${vram_str}\n");
+  my $v6_raw = join("\r\n",
+    "ShaderQuality\@0;19450;7764 = Low",
+    "ShadingQuality\@0;14472;11445 = Low",
+    "WeatherGridVolumesQuality\@0;38459;58629 = Off // one of Off, Low, Medium, High, Ultra",
+    "SSRQuality\@0;63075;11445 = Off // one of Off, Low, Medium, High",
+    "SSRQuality\@1;63075;43096 = Off // one of Off, Low, Medium, High",
+    "AmbientLightingQuality\@0;20439;58629 = Low // one of Off, Low, Medium, High, Ultra",
+    "DLSSSharpnessMP\@0;14317;40397 = 0.800000 // 0.000000 to 1.000000",
+    "Resolution\@0;56178;35888 = 1600x900",
+    "MaxFpsInGame\@0;13305;58861 = 250",
+  );
+  write_file($live, $v6_raw);
+  run_tune({}, $pfx, 1920, 1080, $ram, $gpu, $perf, $tier, $chip, 1, 1, 'auto', 1, $score);
+  my $m6 = parse_kv(read_file($live));
+  assert_eq($m6->{'WeatherGridVolumesQuality@0'}, 'Low', "M$chip v6->v7 upgrades untouched WeatherGridVolumesQuality Off->Low");
+  assert_eq($m6->{'SSRQuality@0'}, 'Off', "M$chip v6->v7 keeps T1/T2 SSRQuality\@0=Off");
+  assert_eq($m6->{'AmbientLightingQuality@0'}, 'Low', "M$chip v6->v7 keeps T1/T2 AmbientLightingQuality=Low");
+  assert_eq($m6->{'DLSSSharpnessMP@0'}, '0.800000', "M$chip v6->v7 preserves user-chosen 0.800000 DLSSSharpnessMP");
+  assert_eq($m6->{'Resolution@0'}, '1600x900', "M$chip v6->v7 preserves custom Resolution");
+  assert_eq($m6->{'MaxFpsInGame@0'}, '250', "M$chip v6->v7 preserves MaxFpsInGame");
+  assert_eq(read_file($stamp7), $sig7, "M$chip v6->v7 writes v7 stamp");
+  # Custom WeatherGridVolumesQuality=Medium on v6 must NOT be overwritten during v6->v7.
+  unlink($stamp7);
+  (my $v6_custom_w = $v6_raw) =~ s/WeatherGridVolumesQuality\@0;38459;58629 = Off/WeatherGridVolumesQuality\@0;38459;58629 = Medium/;
+  write_file($live, $v6_custom_w);
+  run_tune({}, $pfx, 1920, 1080, $ram, $gpu, $perf, $tier, $chip, 1, 1, 'auto', 1, $score);
+  assert_eq(parse_kv(read_file($live))->{'WeatherGridVolumesQuality@0'}, 'Medium', "M$chip v6->v7 preserves custom WeatherGridVolumesQuality");
+  unlink($legacy6);
+
+  # Non-destructive one-time v5 -> v7 migration lowers exact old default DLSSSharpnessMP 0.800000 -> 0.000000
+  # and upgrades untouched WeatherGridVolumesQuality Off->Low while preserving ALL custom user settings.
+  unlink($stamp7);
   my $legacy5 = "$pfx/.sil-mw4-preset-v5";
   write_file($legacy5, "mw4-v5:M${chip}:${ram}g:${gpu}g:s${score}:t${tier}:${perf}p:w${w_str}:v${vram_str}\n");
   write_file($audio, "Volume\@0;54363;21371 = 0.250000\r\nEnableGamepad\@0;57752;20945 = true\r\n");
@@ -269,6 +314,7 @@ for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
     "ShaderQuality\@0;19450;7764 = Low",
     "ShadingQuality\@0;14472;11445 = Low",
     "DynamicSceneResolution\@0;57752;48403 = false",
+    "WeatherGridVolumesQuality\@0;38459;58629 = Off // one of Off, Low, Medium, High, Ultra",
     "DLSSSharpnessMP\@0;14317;40397 = 0.800000 // 0.000000 to 1.000000",
     "DLSSFrameGeneration\@0;57752;48403 = " . ($tier == 1 ? 'true' : 'false'),
     "WorldStreamingQuality\@0;6770;11445 = High",
@@ -282,40 +328,41 @@ for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
   write_file($live, $v5_raw);
   run_tune({}, $pfx, 1920, 1080, $ram, $gpu, $perf, $tier, $chip, 1, 1, 'auto', 1, $score);
   my $m5 = parse_kv(read_file($live));
-  assert_eq($m5->{'DLSSSharpnessMP@0'}, '0.000000', "M$chip v5->v6 migrates default DLSSSharpnessMP 0.800000->0.000000");
-  assert_eq($m5->{'DLSSFrameGeneration@0'}, ($tier == 1 ? 'true' : 'false'), "M$chip v5->v6 preserves user DLSSFrameGeneration");
-  assert_eq($m5->{'WorldStreamingQuality@0'}, 'High', "M$chip v5->v6 preserves WorldStreamingQuality=High");
-  assert_eq($m5->{'STLodSkip@0'}, '0', "M$chip v5->v6 preserves STLodSkip=0");
-  assert_eq($m5->{'ShadingQuality@0'}, 'Low', "M$chip v5->v6 keeps ShadingQuality=Low");
-  assert_eq($m5->{'ShaderQuality@0'}, 'Low', "M$chip v5->v6 keeps ShaderQuality=Low");
-  assert_eq($m5->{'DynamicSceneResolution@0'}, 'false', "M$chip v5->v6 keeps DynamicSceneResolution=false");
-  assert_eq($m5->{'AmbientLightingQuality@0'}, 'Low', "M$chip v5->v6 preserves AmbientLightingQuality=Low");
-  assert_eq($m5->{'Resolution@0'}, '1600x900', "M$chip v5->v6 preserves custom Resolution");
-  assert_eq($m5->{'TextureQuality@0'}, '2', "M$chip v5->v6 preserves custom TextureQuality");
-  assert_eq($m5->{'VideoMemoryScaleMP@0'}, '0.480000', "M$chip v5->v6 preserves custom VideoMemoryScaleMP");
-  assert_eq($m5->{'MaxFpsInGame@0'}, '250', "M$chip v5->v6 preserves MaxFpsInGame");
-  assert_eq(parse_kv(read_file($audio))->{'EnableGamepad@0'}, 'true', "M$chip v5->v6 preserves EnableGamepad");
-  assert_eq(read_file($stamp6), $sig6, "M$chip v5->v6 writes v6 stamp");
+  assert_eq($m5->{'DLSSSharpnessMP@0'}, '0.000000', "M$chip v5->v7 migrates default DLSSSharpnessMP 0.800000->0.000000");
+  assert_eq($m5->{'WeatherGridVolumesQuality@0'}, 'Low', "M$chip v5->v7 upgrades untouched WeatherGridVolumesQuality Off->Low");
+  assert_eq($m5->{'DLSSFrameGeneration@0'}, ($tier == 1 ? 'true' : 'false'), "M$chip v5->v7 preserves user DLSSFrameGeneration");
+  assert_eq($m5->{'WorldStreamingQuality@0'}, 'High', "M$chip v5->v7 preserves WorldStreamingQuality=High");
+  assert_eq($m5->{'STLodSkip@0'}, '0', "M$chip v5->v7 preserves STLodSkip=0");
+  assert_eq($m5->{'ShadingQuality@0'}, 'Low', "M$chip v5->v7 keeps ShadingQuality=Low");
+  assert_eq($m5->{'ShaderQuality@0'}, 'Low', "M$chip v5->v7 keeps ShaderQuality=Low");
+  assert_eq($m5->{'DynamicSceneResolution@0'}, 'false', "M$chip v5->v7 keeps DynamicSceneResolution=false");
+  assert_eq($m5->{'AmbientLightingQuality@0'}, 'Low', "M$chip v5->v7 preserves AmbientLightingQuality=Low");
+  assert_eq($m5->{'Resolution@0'}, '1600x900', "M$chip v5->v7 preserves custom Resolution");
+  assert_eq($m5->{'TextureQuality@0'}, '2', "M$chip v5->v7 preserves custom TextureQuality");
+  assert_eq($m5->{'VideoMemoryScaleMP@0'}, '0.480000', "M$chip v5->v7 preserves custom VideoMemoryScaleMP");
+  assert_eq($m5->{'MaxFpsInGame@0'}, '250', "M$chip v5->v7 preserves MaxFpsInGame");
+  assert_eq(parse_kv(read_file($audio))->{'EnableGamepad@0'}, 'true', "M$chip v5->v7 preserves EnableGamepad");
+  assert_eq(read_file($stamp7), $sig7, "M$chip v5->v7 writes v7 stamp");
 
-  # Once stamped v6, re-choosing 0.800000 persists on relaunch (migration is strictly one-time).
-  (my $v6_custom_80 = read_file($live)) =~ s/DLSSSharpnessMP\@0;14317;40397 = 0\.000000/DLSSSharpnessMP\@0;14317;40397 = 0.800000/;
-  write_file($live, $v6_custom_80);
+  # Once stamped v7, re-choosing 0.800000 persists on relaunch (migration is strictly one-time).
+  (my $v7_custom_80 = read_file($live)) =~ s/DLSSSharpnessMP\@0;14317;40397 = 0\.000000/DLSSSharpnessMP\@0;14317;40397 = 0.800000/;
+  write_file($live, $v7_custom_80);
   run_tune({}, $pfx, 1920, 1080, $ram, $gpu, $perf, $tier, $chip, 1, 1, 'auto', 1, $score);
-  assert_eq(parse_kv(read_file($live))->{'DLSSSharpnessMP@0'}, '0.800000', "M$chip post-v6 custom 0.800000 persists");
+  assert_eq(parse_kv(read_file($live))->{'DLSSSharpnessMP@0'}, '0.800000', "M$chip post-v7 custom 0.800000 persists");
 
-  # Custom non-0.80 sharpness on v5 is NEVER overwritten during v5 -> v6 migration.
-  unlink($stamp6);
+  # Custom non-0.80 sharpness on v5 is NEVER overwritten during v5 -> v7 migration.
+  unlink($stamp7);
   (my $v5_custom = $v5_raw) =~ s/0\.800000/0.350000/;
   write_file($live, $v5_custom);
   run_tune({}, $pfx, 1920, 1080, $ram, $gpu, $perf, $tier, $chip, 1, 1, 'auto', 1, $score);
-  assert_eq(parse_kv(read_file($live))->{'DLSSSharpnessMP@0'}, '0.350000', "M$chip v5->v6 preserves custom non-0.80 DLSSSharpnessMP");
-  assert_eq(read_file($stamp6), $sig6, "M$chip v5->v6 custom sharpness still stamps v6");
+  assert_eq(parse_kv(read_file($live))->{'DLSSSharpnessMP@0'}, '0.350000', "M$chip v5->v7 preserves custom non-0.80 DLSSSharpnessMP");
+  assert_eq(read_file($stamp7), $sig7, "M$chip v5->v7 custom sharpness still stamps v7");
   unlink($legacy5);
   write_file($audio, "Volume\@0;54363;21371 = 0.250000\r\n");
 
-  # Non-destructive v4 -> v6 migration heals blurry 16 GB LOD/streaming/aniso, lowers DLSSSharpnessMP,
+  # Non-destructive v4 -> v7 migration heals blurry 16 GB LOD/streaming/aniso, lowers DLSSSharpnessMP,
   # disables T1/T2 auto-FG, and applies zero-visual-loss cleanups while preserving custom user settings.
-  unlink($stamp6);
+  unlink($stamp7);
   my $legacy4 = "$pfx/.sil-mw4-preset-v4";
   write_file($legacy4, "mw4-v4:M${chip}:${ram}g:${gpu}g:s${score}:t${tier}:${perf}p:w${w_str}:v${vram_str}\n");
   my $v4_raw = join("\r\n",
@@ -346,30 +393,31 @@ for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
   write_file($live, $v4_raw);
   run_tune({}, $pfx, 1920, 1080, $ram, $gpu, $perf, $tier, $chip, 1, 1, 'auto', 1, $score);
   my $m4 = parse_kv(read_file($live));
-  assert_eq($m4->{'DLSSSharpnessMP@0'}, '0.000000', "M$chip v4->v6 lowers default DLSSSharpnessMP 0.800000->0.000000");
-  assert_eq($m4->{'DLSSFrameGeneration@0'}, 'false', "M$chip v4->v6 disables T1/T2 auto-FG");
-  assert_eq($m4->{'WorldStreamingQuality@0'}, 'High', "M$chip v4->v6 restores WorldStreamingQuality=High");
-  assert_eq($m4->{'STLodSkip@0'}, '0', "M$chip v4->v6 restores STLodSkip=0");
-  assert_eq($m4->{'TextureFilter@0'}, 'aniso 16x', "M$chip v4->v6 restores TextureFilter=aniso 16x");
-  assert_eq($m4->{'IntelXeLL@1'}, 'false', "M$chip v4->v6 disables IntelXeLL");
-  assert_eq($m4->{'OfflineGameUpdaterUsage@0'}, 'minimum', "M$chip v4->v6 sets OfflineGameUpdaterUsage=minimum");
-  assert_eq($m4->{'DofWeaponDisable@0'}, 'true', "M$chip v4->v6 disables weapon DoF");
-  assert_eq($m4->{'DofWorldDisable@0'}, 'true', "M$chip v4->v6 disables world DoF");
-  assert_eq($m4->{'DepthOfFieldQuality@0'}, 'Low', "M$chip v4->v6 sets DepthOfFieldQuality=Low");
-  assert_eq($m4->{'WaterWaveWetness@0'}, 'false', "M$chip v4->v6 sets WaterWaveWetness=false on T1/T2");
-  assert_eq($m4->{'MarksEntsPlayerOnly@0'}, ($tier == 1 ? 'true' : 'false'), "M$chip v4->v6 sets MarksEntsPlayerOnly");
-  assert_eq($m4->{'BulletImpacts@0'}, 'true', "M$chip v4->v6 keeps BulletImpacts=true on >=16 GB");
-  assert_eq($m4->{'AmbientLightingQuality@0'}, 'Medium', "M$chip v4->v6 preserves custom AmbientLightingQuality");
-  assert_eq($m4->{'ScreenSpaceShadowQuality@0'}, 'High', "M$chip v4->v6 preserves custom ScreenSpaceShadowQuality");
-  assert_eq($m4->{'Resolution@0'}, '1600x900', "M$chip v4->v6 preserves custom Resolution");
-  assert_eq($m4->{'TextureQuality@0'}, '2', "M$chip v4->v6 preserves custom TextureQuality");
-  assert_eq($m4->{'VideoMemoryScaleMP@0'}, '0.480000', "M$chip v4->v6 preserves custom VideoMemoryScaleMP");
-  assert_eq($m4->{'MaxFpsInGame@0'}, '250', "M$chip v4->v6 preserves MaxFpsInGame");
-  assert_eq(read_file($stamp6), $sig6, "M$chip v4->v6 writes v6 stamp");
+  assert_eq($m4->{'DLSSSharpnessMP@0'}, '0.000000', "M$chip v4->v7 lowers default DLSSSharpnessMP 0.800000->0.000000");
+  assert_eq($m4->{'DLSSFrameGeneration@0'}, 'false', "M$chip v4->v7 disables T1/T2 auto-FG");
+  assert_eq($m4->{'WorldStreamingQuality@0'}, 'High', "M$chip v4->v7 restores WorldStreamingQuality=High");
+  assert_eq($m4->{'STLodSkip@0'}, '0', "M$chip v4->v7 restores STLodSkip=0");
+  assert_eq($m4->{'TextureFilter@0'}, 'aniso 16x', "M$chip v4->v7 restores TextureFilter=aniso 16x");
+  assert_eq($m4->{'IntelXeLL@1'}, 'false', "M$chip v4->v7 disables IntelXeLL");
+  assert_eq($m4->{'OfflineGameUpdaterUsage@0'}, 'minimum', "M$chip v4->v7 sets OfflineGameUpdaterUsage=minimum");
+  assert_eq($m4->{'DofWeaponDisable@0'}, 'true', "M$chip v4->v7 disables weapon DoF");
+  assert_eq($m4->{'DofWorldDisable@0'}, 'true', "M$chip v4->v7 disables world DoF");
+  assert_eq($m4->{'DepthOfFieldQuality@0'}, 'Low', "M$chip v4->v7 sets DepthOfFieldQuality=Low");
+  assert_eq($m4->{'WaterWaveWetness@0'}, 'false', "M$chip v4->v7 sets WaterWaveWetness=false on T1/T2");
+  assert_eq($m4->{'MarksEntsPlayerOnly@0'}, ($tier == 1 ? 'true' : 'false'), "M$chip v4->v7 sets MarksEntsPlayerOnly");
+  assert_eq($m4->{'BulletImpacts@0'}, 'true', "M$chip v4->v7 keeps BulletImpacts=true on >=16 GB");
+  assert_eq($m4->{'SSRQuality@0'}, 'High', "M$chip v4->v7 preserves custom SSRQuality");
+  assert_eq($m4->{'AmbientLightingQuality@0'}, 'Medium', "M$chip v4->v7 preserves custom AmbientLightingQuality");
+  assert_eq($m4->{'ScreenSpaceShadowQuality@0'}, 'High', "M$chip v4->v7 preserves custom ScreenSpaceShadowQuality");
+  assert_eq($m4->{'Resolution@0'}, '1600x900', "M$chip v4->v7 preserves custom Resolution");
+  assert_eq($m4->{'TextureQuality@0'}, '2', "M$chip v4->v7 preserves custom TextureQuality");
+  assert_eq($m4->{'VideoMemoryScaleMP@0'}, '0.480000', "M$chip v4->v7 preserves custom VideoMemoryScaleMP");
+  assert_eq($m4->{'MaxFpsInGame@0'}, '250', "M$chip v4->v7 preserves MaxFpsInGame");
+  assert_eq(read_file($stamp7), $sig7, "M$chip v4->v7 writes v7 stamp");
   unlink($legacy4);
 
-  # Non-destructive v3 -> v6 migration upgrades untouched v3 defaults while preserving custom settings.
-  unlink($stamp6);
+  # Non-destructive v3 -> v7 migration upgrades untouched v3 defaults while preserving custom settings.
+  unlink($stamp7);
   my $legacy3 = "$pfx/.sil-mw4-preset-v3";
   write_file($legacy3, "mw4-v3:M${chip}:${ram}g:${gpu}g:s${score}:t${tier}:${perf}p:w${w_str}:v${vram_str}\n");
   my $v3_raw = join("\r\n",
@@ -394,34 +442,34 @@ for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
   write_file($live, $v3_raw);
   run_tune({}, $pfx, 1920, 1080, $ram, $gpu, $perf, $tier, $chip, 1, 1, 'auto', 1, $score);
   my $m3 = parse_kv(read_file($live));
-  assert_eq($m3->{'AmbientLightingQuality@0'}, 'Low', "M$chip v3->v6 upgrades untouched AO Off->Low");
-  assert_eq($m3->{'ScreenSpaceShadowQuality@0'}, 'Low', "M$chip v3->v6 upgrades untouched SSS Off->Low");
-  assert_eq($m3->{'ReflectionProbeRelighting@0'}, '2', "M$chip v3->v6 upgrades untouched ReflectionProbeRelighting 1->2");
-  assert_eq($m3->{'DLSSFrameGeneration@0'}, 'false', "M$chip v3->v6 keeps/sets FG false on T1/T2");
-  assert_eq($m3->{'DLSSPerfModeMP@0'}, ($tier == 1 ? 'Maximum Performance' : 'Balanced'), "M$chip v3->v6 updates DLSSPerfModeMP");
-  assert_eq($m3->{'WorldStreamingQuality@0'}, 'High', "M$chip v3->v6 keeps WorldStreamingQuality=High on >=16 GB");
-  assert_eq($m3->{'STLodSkip@0'}, '0', "M$chip v3->v6 keeps STLodSkip=0 on >=16 GB");
-  assert_eq($m3->{'TextureFilter@0'}, 'aniso 16x', "M$chip v3->v6 keeps TextureFilter=aniso 16x on >=16 GB");
-  assert_eq($m3->{'Resolution@0'}, '1600x900', "M$chip v3->v6 preserves custom Resolution");
-  assert_eq($m3->{'TextureQuality@0'}, '2', "M$chip v3->v6 preserves custom TextureQuality");
-  assert_eq($m3->{'VideoMemoryScaleMP@0'}, '0.480000', "M$chip v3->v6 preserves custom VideoMemoryScaleMP");
-  assert_eq($m3->{'MaxFpsInGame@0'}, '250', "M$chip v3->v6 preserves MaxFpsInGame");
-  assert_eq(read_file($stamp6), $sig6, "M$chip v3->v6 writes v6 stamp");
+  assert_eq($m3->{'AmbientLightingQuality@0'}, 'Low', "M$chip v3->v7 upgrades untouched AO Off->Low");
+  assert_eq($m3->{'ScreenSpaceShadowQuality@0'}, 'Low', "M$chip v3->v7 upgrades untouched SSS Off->Low");
+  assert_eq($m3->{'ReflectionProbeRelighting@0'}, '2', "M$chip v3->v7 upgrades untouched ReflectionProbeRelighting 1->2");
+  assert_eq($m3->{'DLSSFrameGeneration@0'}, 'false', "M$chip v3->v7 keeps/sets FG false on T1/T2");
+  assert_eq($m3->{'DLSSPerfModeMP@0'}, ($tier == 1 ? 'Maximum Performance' : 'Balanced'), "M$chip v3->v7 updates DLSSPerfModeMP");
+  assert_eq($m3->{'WorldStreamingQuality@0'}, 'High', "M$chip v3->v7 keeps WorldStreamingQuality=High on >=16 GB");
+  assert_eq($m3->{'STLodSkip@0'}, '0', "M$chip v3->v7 keeps STLodSkip=0 on >=16 GB");
+  assert_eq($m3->{'TextureFilter@0'}, 'aniso 16x', "M$chip v3->v7 keeps TextureFilter=aniso 16x on >=16 GB");
+  assert_eq($m3->{'Resolution@0'}, '1600x900', "M$chip v3->v7 preserves custom Resolution");
+  assert_eq($m3->{'TextureQuality@0'}, '2', "M$chip v3->v7 preserves custom TextureQuality");
+  assert_eq($m3->{'VideoMemoryScaleMP@0'}, '0.480000', "M$chip v3->v7 preserves custom VideoMemoryScaleMP");
+  assert_eq($m3->{'MaxFpsInGame@0'}, '250', "M$chip v3->v7 preserves MaxFpsInGame");
+  assert_eq(read_file($stamp7), $sig7, "M$chip v3->v7 writes v7 stamp");
   unlink($legacy3);
 
-  # Non-destructive v2 -> v6 migration preserves custom graphics and volume while upgrading untouched v2 defaults.
-  unlink($stamp6);
+  # Non-destructive v2 -> v7 migration preserves custom graphics and volume while upgrading untouched v2 defaults.
+  unlink($stamp7);
   my $legacy2 = "$pfx/.sil-mw4-preset-v2";
   write_file($legacy2, "mw4-v2:M${chip}:${ram}g:${gpu}g:t${tier}:${perf}p\n");
   write_file($live, $broken);
   run_tune({}, $pfx, 1920, 1080, $ram, $gpu, $perf, $tier, $chip, 1, 1, 'auto', 1, $score);
   (my $repaired_v2 = $repaired) =~ s/ReflectionProbeRelighting\@0;42543;9045 = 1/ReflectionProbeRelighting\@0;42543;9045 = 2/;
-  assert_eq(read_file($live), $repaired_v2, "M$chip v2->v6 preserves custom Resolution/TextureQuality/VRAM/AO/SSS");
-  assert_eq(read_file($stamp6), $sig6, "M$chip v2->v6 writes v6 stamp");
+  assert_eq(read_file($live), $repaired_v2, "M$chip v2->v7 preserves custom Resolution/TextureQuality/VRAM/SSR/Weather/AO/SSS");
+  assert_eq(read_file($stamp7), $sig7, "M$chip v2->v7 writes v7 stamp");
   unlink($legacy2);
 
   # Session-1 -> Session-2 lock-out prevention (existing un-stamped prefix + .sil-mw4-initial-v1.json).
-  unlink($stamp6, $profile);
+  unlink($stamp7, $profile);
   my $snap = "$pfx/.sil-mw4-initial-v1.json";
   my $raw_gfx = join("\r\n",
     "ShaderQuality\@0;19450;7764 = Default",
@@ -433,6 +481,7 @@ for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
     "SSRQuality\@0;63075;11445 = High",
     "ScreenSpaceShadowQuality\@0;42742;43096 = High",
     "AmbientLightingQuality\@0;20439;58629 = High",
+    "WeatherGridVolumesQuality\@0;38459;58629 = High",
     "GPUUploadHeaps\@0;57752;20945 = true",
     "DofEnable\@0;29449;43096 = On",
     "RecommendedSet\@0;57752;48403 = false",
@@ -446,11 +495,12 @@ for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
       'Resolution' => 'Auto:1920x1080', 'ResolutionMultiplier' => '59',
       'AATechniquePreferredMP' => 'SMAA', 'TextureQuality' => '0',
       'SSRQuality@0' => 'Medium', 'ScreenSpaceShadowQuality' => 'High',
-      'AmbientLightingQuality' => 'Medium', 'GPUUploadHeaps' => 'true',
+      'AmbientLightingQuality' => 'Medium', 'WeatherGridVolumesQuality' => 'High',
+      'DofEnable' => 'On', 'GPUUploadHeaps' => 'true',
     },
     audio => { 'AudioMixPreset' => 'treyarchMix', 'Volume' => '0.800000' },
   }));
-  # Simulate Session-1 player editing Resolution, TextureQuality, Volume, SSR, and AO (leaving SSS untouched).
+  # Simulate Session-1 player editing Resolution, TextureQuality, Volume, SSR, and AO (leaving SSS/Weather/DoF untouched).
   (my $edited_gfx = $raw_gfx) =~ s/Auto:1920x1080/2560x1440/;
   $edited_gfx =~ s/TextureQuality\@0;61129;7764 = 0/TextureQuality\@0;61129;7764 = 2/;
   (my $edited_audio = $raw_audio) =~ s/0\.800000/0.350000/;
@@ -463,18 +513,19 @@ for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
   assert_eq($gkv->{'TextureQuality@0'}, '2', 'Session-1 custom texture quality preserved');
   assert_eq($gkv->{'ResolutionMultiplier@0'}, '100', 'untouched render scale upgraded');
   assert_eq($gkv->{'AATechniquePreferredMP@0'}, 'DLSS', 'untouched AA upgraded');
-  assert_eq($gkv->{'SSRQuality@0'}, 'Off', 'Session-1->2 lock-out prevented for SSRQuality');
+  assert_eq($gkv->{'SSRQuality@0'}, 'High', 'Session-1 player-edited SSRQuality preserved (demoted from lighting_guards)');
   assert_eq($gkv->{'ScreenSpaceShadowQuality@0'}, 'Low', 'untouched ScreenSpaceShadowQuality tuned to Low on >=16GB');
   assert_eq($gkv->{'AmbientLightingQuality@0'}, 'High', 'Session-1 player-edited AmbientLightingQuality preserved');
+  assert_eq($gkv->{'WeatherGridVolumesQuality@0'}, 'Low', 'untouched WeatherGridVolumesQuality tuned to Low on >=16GB');
   assert_eq($gkv->{'GPUUploadHeaps@0'}, 'false', 'Session-1->2 lock-out prevented for GPUUploadHeaps');
-  assert_eq($gkv->{'DofEnable@0'}, 'Off', 'Session-1->2 lock-out prevented for DofEnable');
+  assert_eq($gkv->{'DofEnable@0'}, 'Off', 'untouched DofEnable tuned to Off in one-time preset');
   assert_eq($gkv->{'RecommendedSet@0'}, 'true', 'RecommendedSet locked true');
   assert_eq($akv->{'Volume@0'}, '0.350000', 'Session-1 custom volume preserved');
   assert_eq($akv->{'AudioMixPreset@0'}, 'headphones', 'untouched audio mix upgraded');
-  assert_true(-f $stamp6 && -f $profile && !-e $snap, 'stamps written and snapshot cleaned up');
+  assert_true(-f $stamp7 && -f $profile && !-e $snap, 'stamps written and snapshot cleaned up');
 
   # Rotated s.1.0.cod26.txt0 / g.cod26.1.0.l.txt0 repaired while .bak/.tmp stay untouched.
-  unlink($live, $audio, $stamp6, $profile);
+  unlink($live, $audio, $stamp7, $profile);
   my $rot_g = "$players/s.1.0.cod26.txt0";
   my $rot_a = "$players/player/g.cod26.1.0.l.txt0";
   write_file($rot_g, $raw_gfx);
@@ -485,28 +536,74 @@ for my $case ([1, 16, 16, 8, 1, 160], [5, 24, 20, 12, 2, 380]) {
   run_tune({}, $pfx, 1920, 1080, $ram, $gpu, $perf, $tier, $chip, 1, 1, 'auto', 1, $score);
   my $rkv = parse_kv(read_file($rot_g));
   assert_eq($rkv->{'ShaderQuality@0'}, 'Low', 'rotated .txt0 ShaderQuality');
-  assert_eq($rkv->{'SSRQuality@0'}, 'Off', 'rotated .txt0 SSRQuality');
+  assert_eq($rkv->{'ShadingQuality@0'}, 'Low', 'rotated .txt0 ShadingQuality');
+  assert_eq($rkv->{'SSRQuality@0'}, 'Off', 'rotated .txt0 initial preset tunes SSRQuality');
   assert_eq(read_file("$rot_g.bak"), $raw_gfx, 'rotated .txt0.bak untouched');
   assert_eq(read_file("$rot_g.tmp"), $raw_gfx, 'rotated .txt0.tmp untouched');
   assert_eq(read_file("$rot_a.bak"), $raw_audio, 'rotated audio .bak untouched');
   assert_true(!-e $live, 'existing .txt0 prevents fabricating duplicate s.1.0.cod26.txt');
-  print "PASS M${chip} ${ram} GB hardened always_kv, MW4_LIGHTING_GUARD=0, v5/v4/v3/v2->v6 migration, Session-1->2, and .txt0\n";
+  print "PASS M${chip} ${ram} GB hardened always_kv, MW4_LIGHTING_GUARD=0, v6/v5/v4/v3/v2->v7 migration, Session-1->2, and .txt0\n";
+}
+
+# Tier 3/4 (>=24 GB) non-destructive v6 -> v7 migration upgrades untouched Weather (Off->Low), AO (Low->Medium), SSR@0/@1 (Off->Low),
+# while preserving any custom user values.
+{
+  my $pfx = "$tmp/t3-v6-to-v7";
+  my $players = "$pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players";
+  make_path($players);
+  my $live = "$players/s.1.0.cod26.txt";
+  write_file("$pfx/.sil-mw4-preset-v6", "mw4-v6:M3:36g:40g:s560:t3:12p:w8:v0.680000\n");
+  write_file($live, join("\r\n",
+    "ShaderQuality\@0;19450;7764 = Low",
+    "ShadingQuality\@0;14472;11445 = Low",
+    "WeatherGridVolumesQuality\@0;38459;58629 = Off // one of Off, Low, Medium, High, Ultra",
+    "AmbientLightingQuality\@0;20439;58629 = Low // one of Off, Low, Medium, High, Ultra",
+    "SSRQuality\@0;63075;11445 = Off // one of Off, Low, Medium, High",
+    "SSRQuality\@1;63075;43096 = Off // one of Off, Low, Medium, High",
+    "ReflectionProbeRelighting\@0;42543;9045 = 2 // 1 to 4",
+  ));
+  run_tune({}, $pfx, 1920, 1080, 36, 40, 12, 3, 3, 1, 1, 'auto', 1, 560);
+  my $kv = parse_kv(read_file($live));
+  assert_eq($kv->{'WeatherGridVolumesQuality@0'}, 'Low', 'T3 36GB v6->v7 Weather Off->Low');
+  assert_eq($kv->{'AmbientLightingQuality@0'}, 'Medium', 'T3 36GB v6->v7 AO Low->Medium');
+  assert_eq($kv->{'SSRQuality@0'}, 'Low', 'T3 36GB v6->v7 SSR@0 Off->Low');
+  assert_eq($kv->{'SSRQuality@1'}, 'Low', 'T3 36GB v6->v7 SSR@1 Off->Low');
+  assert_eq($kv->{'ReflectionProbeRelighting@0'}, '2', 'T3 36GB v6->v7 keeps ReflectionProbeRelighting=2');
+  assert_true(-f "$pfx/.sil-mw4-preset-v7", 'T3 36GB v6->v7 writes v7 stamp');
+
+  # Custom T3/T4 values on v6 are NEVER overwritten during v6 -> v7 migration.
+  unlink("$pfx/.sil-mw4-preset-v7");
+  write_file($live, join("\r\n",
+    "ShaderQuality\@0;19450;7764 = Low",
+    "ShadingQuality\@0;14472;11445 = Low",
+    "WeatherGridVolumesQuality\@0;38459;58629 = High // one of Off, Low, Medium, High, Ultra",
+    "AmbientLightingQuality\@0;20439;58629 = Off // one of Off, Low, Medium, High, Ultra",
+    "SSRQuality\@0;63075;11445 = High // one of Off, Low, Medium, High",
+    "SSRQuality\@1;63075;43096 = Medium // one of Off, Low, Medium, High",
+  ));
+  run_tune({}, $pfx, 1920, 1080, 36, 40, 12, 3, 3, 1, 1, 'auto', 1, 560);
+  my $ckv = parse_kv(read_file($live));
+  assert_eq($ckv->{'WeatherGridVolumesQuality@0'}, 'High', 'T3 36GB v6->v7 preserves custom Weather=High');
+  assert_eq($ckv->{'AmbientLightingQuality@0'}, 'Off', 'T3 36GB v6->v7 preserves custom AO=Off');
+  assert_eq($ckv->{'SSRQuality@0'}, 'High', 'T3 36GB v6->v7 preserves custom SSR@0=High');
+  assert_eq($ckv->{'SSRQuality@1'}, 'Medium', 'T3 36GB v6->v7 preserves custom SSR@1=Medium');
+  print "PASS Tier 3/4 (>=24 GB) non-destructive v6->v7 Weather/AO/SSR upgrade & custom-edit preservation\n";
 }
 
 # --- C. Full All-Mac Matrix: 5 GPU Tiers (T1a/T1b/T2/T3/T4) x 7 RAM Buckets (8..128 GB) x P-core Workers ---
 my @skus = (
-  # label,          chip, ram, gpu, pc, tier, score, exp_vram,   exp_tex, exp_tf,      exp_ws, exp_lod, exp_bul, exp_w,  exp_dlss,              exp_model,        exp_shad,   exp_vol,          exp_refl, exp_ao, exp_sss, exp_phys,         exp_wet, exp_mrk, exp_fg,  exp_http
-  ['M1-8GB-T1a',      1,   8,   8,  4,  1,    80,   '0.450000', '2',     'aniso 8x',  'Low',  '1',     'false', '3',    'Maximum Performance', 'Medium Quality', 'Very_Low', 'QUALITY_LOW',    'true',   'Off',  'Off',   'Low Quality',    'false', 'true',  'false', '1024'],
-  ['M1Pro-16GB-T1b',  1,  16,  16,  8,  1,   160,   '0.550000', '1',     'aniso 16x', 'High', '0',     'true',  '6',    'Maximum Performance', 'Medium Quality', 'Very_Low', 'QUALITY_LOW',    'true',   'Low',  'Low',   'Low Quality',    'false', 'true',  'false', '2048'],
-  ['M3Pro-18GB-T2',   3,  18,  18,  6,  2,   252,   '0.550000', '1',     'aniso 16x', 'High', '0',     'true',  '4',    'Balanced',            'High Quality',   'Low',      'QUALITY_LOW',    'true',   'Low',  'Low',   'Low Quality',    'false', 'false', 'false', '2048'],
-  ['M4Pro-24GB-T2',   4,  24,  20, 10,  2,   320,   '0.620000', '0',     'aniso 16x', 'High', '0',     'true',  '7',    'Balanced',            'High Quality',   'Low',      'QUALITY_LOW',    'false',  'Low',  'Low',   'Low Quality',    'false', 'false', 'false', '2048'],
-  ['M3Max-36GB-T3',   3,  36,  40, 12,  3,   560,   '0.680000', '0',     'aniso 16x', 'High', '0',     'true',  '8',    'Maximum Quality',     'High Quality',   'Medium',   'QUALITY_MEDIUM', 'false',  'Low',  'Low',   'Medium Quality', 'true',  'false', 'true',  '4096'],
-  ['M4Max-48GB-T4',   4,  48,  40, 12,  4,   640,   '0.750000', '0',     'aniso 16x', 'High', '0',     'true',  '8',    'Maximum Quality',     'High Quality',   'High',     'QUALITY_HIGH',   'false',  'Low',  'Low',   'High Quality',   'true',  'false', 'true',  '4096'],
-  ['M5Ultra-128GB-T4',5, 128,  80, 16,  4,  1520,   '0.800000', '0',     'aniso 16x', 'High', '0',     'true',  '10',   'Maximum Quality',     'High Quality',   'High',     'QUALITY_HIGH',   'false',  'Low',  'Low',   'High Quality',   'true',  'false', 'true',  '4096'],
+  # label,          chip, ram, gpu, pc, tier, score, exp_vram,   exp_tex, exp_tf,      exp_ws, exp_lod, exp_bul, exp_w,  exp_dlss,              exp_model,        exp_shad,   exp_vol,          exp_refl, exp_ao,   exp_sss, exp_wx, exp_ssr, exp_phys,         exp_wet, exp_mrk, exp_fg,  exp_http
+  ['M1-8GB-T1a',      1,   8,   8,  4,  1,    80,   '0.450000', '2',     'aniso 8x',  'Low',  '1',     'false', '3',    'Maximum Performance', 'Medium Quality', 'Very_Low', 'QUALITY_LOW',    'true',   'Off',    'Off',   'Off',  'Off',   'Low Quality',    'false', 'true',  'false', '1024'],
+  ['M1Pro-16GB-T1b',  1,  16,  16,  8,  1,   160,   '0.550000', '1',     'aniso 16x', 'High', '0',     'true',  '6',    'Maximum Performance', 'Medium Quality', 'Very_Low', 'QUALITY_LOW',    'true',   'Low',    'Low',   'Low',  'Off',   'Low Quality',    'false', 'true',  'false', '2048'],
+  ['M3Pro-18GB-T2',   3,  18,  18,  6,  2,   252,   '0.550000', '1',     'aniso 16x', 'High', '0',     'true',  '4',    'Balanced',            'High Quality',   'Low',      'QUALITY_LOW',    'true',   'Low',    'Low',   'Low',  'Off',   'Low Quality',    'false', 'false', 'false', '2048'],
+  ['M4Pro-24GB-T2',   4,  24,  20, 10,  2,   320,   '0.620000', '0',     'aniso 16x', 'High', '0',     'true',  '7',    'Balanced',            'High Quality',   'Low',      'QUALITY_LOW',    'false',  'Low',    'Low',   'Low',  'Off',   'Low Quality',    'false', 'false', 'false', '2048'],
+  ['M3Max-36GB-T3',   3,  36,  40, 12,  3,   560,   '0.680000', '0',     'aniso 16x', 'High', '0',     'true',  '8',    'Maximum Quality',     'High Quality',   'Medium',   'QUALITY_MEDIUM', 'false',  'Medium', 'Low',   'Low',  'Low',   'Medium Quality', 'true',  'false', 'true',  '4096'],
+  ['M4Max-48GB-T4',   4,  48,  40, 12,  4,   640,   '0.750000', '0',     'aniso 16x', 'High', '0',     'true',  '8',    'Maximum Quality',     'High Quality',   'High',     'QUALITY_HIGH',   'false',  'Medium', 'Low',   'Low',  'Low',   'High Quality',   'true',  'false', 'true',  '4096'],
+  ['M5Ultra-128GB-T4',5, 128,  80, 16,  4,  1520,   '0.800000', '0',     'aniso 16x', 'High', '0',     'true',  '10',   'Maximum Quality',     'High Quality',   'High',     'QUALITY_HIGH',   'false',  'Medium', 'Low',   'Low',  'Low',   'High Quality',   'true',  'false', 'true',  '4096'],
 );
 
 for my $s (@skus) {
-  my ($lbl, $chip, $ram, $gpu, $pc, $tier, $score, $vram, $tex, $tf, $ws, $lod, $bul, $w, $dlss, $model, $shad, $vol, $refl, $ao, $sss, $phys, $wet, $mrk, $fg, $http) = @$s;
+  my ($lbl, $chip, $ram, $gpu, $pc, $tier, $score, $vram, $tex, $tf, $ws, $lod, $bul, $w, $dlss, $model, $shad, $vol, $refl, $ao, $sss, $wx, $ssr, $phys, $wet, $mrk, $fg, $http) = @$s;
   my $pfx = "$tmp/sku-$lbl";
   my $pdir = "$pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players";
   make_path("$pdir/12345");
@@ -531,6 +628,9 @@ for my $s (@skus) {
   assert_eq($kv->{'ReflectionProbeRelighting@0'}, '2', "$lbl ReflectionProbeRelighting");
   assert_eq($kv->{'AmbientLightingQuality@0'}, $ao, "$lbl AmbientLightingQuality");
   assert_eq($kv->{'ScreenSpaceShadowQuality@0'}, $sss, "$lbl ScreenSpaceShadowQuality");
+  assert_eq($kv->{'WeatherGridVolumesQuality@0'}, $wx, "$lbl WeatherGridVolumesQuality");
+  assert_eq($kv->{'SSRQuality@0'}, $ssr, "$lbl SSRQuality\@0");
+  assert_eq($kv->{'SSRQuality@1'}, $ssr, "$lbl SSRQuality\@1");
   assert_eq($kv->{'DeferredPhysics@0'}, $phys, "$lbl DeferredPhysics");
   assert_eq($kv->{'WaterWaveWetness@0'}, $wet, "$lbl WaterWaveWetness");
   assert_eq($kv->{'MarksEntsPlayerOnly@0'}, $mrk, "$lbl MarksEntsPlayerOnly");
@@ -539,7 +639,6 @@ for my $s (@skus) {
   assert_eq($kv->{'DofWeaponDisable@0'}, 'true', "$lbl DofWeaponDisable");
   assert_eq($kv->{'DofWorldDisable@0'}, 'true', "$lbl DofWorldDisable");
   assert_eq($kv->{'DepthOfFieldQuality@0'}, 'Low', "$lbl DepthOfFieldQuality");
-  assert_eq($kv->{'SSRQuality@0'}, 'Off', "$lbl SSRQuality\@0 stays Off");
   assert_eq($kv->{'DLSSFrameGeneration@0'}, $fg, "$lbl DLSSFrameGeneration");
   assert_eq($gkv->{'HTTPStreamLimitMBytes@0'}, $http, "$lbl HTTPStreamLimitMBytes");
 }
@@ -568,7 +667,7 @@ print "PASS M1-M5+ 5-tier GPU x 7-bucket RAM x P-core worker matrix (8 GB throug
     my $pfx = "$tmp/vram-${ram}-${pt}";
     my $pdir = "$pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players";
     make_path($pdir);
-    write_file("$pfx/.sil-mw4-preset-v6", "mw4-v6:M4:${ram}g:20g:s320:t2:10p:w7:v0.550000\n");
+    write_file("$pfx/.sil-mw4-preset-v7", "mw4-v7:M4:${ram}g:20g:s320:t2:10p:w7:v0.550000\n");
     write_file("$pdir/s.1.0.cod26.txt", "VideoMemoryScaleMP\@0;59710;7707 = 0.900000 // 0.000000 to 2.000000\nMaxFpsInGame\@0;13305;58861 = 250 // 30 to 300\n");
     run_tune({}, $pfx, 1920, 1080, $ram, 20, 10, 2, 4, 1, 1, 'auto', $pt, 320);
     my $kv = parse_kv(read_file("$pdir/s.1.0.cod26.txt"));
@@ -588,7 +687,7 @@ print "PASS M1-M5+ 5-tier GPU x 7-bucket RAM x P-core worker matrix (8 GB throug
   my $pfx_val = "$tmp/inline-validate";
   my $vp = "$pfx_val/drive_c/users/player/AppData/Local/Activision/Call of Duty/players";
   make_path($vp);
-  write_file("$pfx_val/.sil-mw4-preset-v6", "mw4-v6:M1:16g:16g:s160:t1:8p:w6:v0.550000\n");
+  write_file("$pfx_val/.sil-mw4-preset-v7", "mw4-v7:M1:16g:16g:s160:t1:8p:w6:v0.550000\n");
   write_file("$vp/s.1.0.cod26.txt", join("\n",
     "ShaderQuality\@0;19450;7764 = CustomOnly // one of CustomOnly, WeirdOnly",
     "SubdivisionLevel\@0;36080;58629 = 5 // 2 to 8",

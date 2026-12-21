@@ -136,11 +136,11 @@ run_ds_check() {
   fi
 }
 
-WANT_ACTIVE="DS active=1 sdr90=80 hdr90r=90 sdr90a=80 sdr94=80 hdr94r=94 sdr81=80 hdr=90 f16=115"
+WANT_ACTIVE="DS active=1 sdr90=80 hdr90r=90 sdr90a=80 sdr94=80 hdr94r=94 sdr81=81 hdr=90 f16=115"
 WANT_NO_BGRA8="DS active=1 sdr90=90 hdr90r=90 sdr90a=90 sdr94=94 hdr94r=94 sdr81=81 hdr=90 f16=115"
 WANT_INACTIVE="DS active=0 sdr90=90 hdr90r=90 sdr90a=90 sdr94=94 hdr94r=94 sdr81=81 hdr=90 f16=115"
 
-# 3. All 5 DX12 CrossArch titles activate + promote SDR 90/94/81->80 while preserving HDR & RGBA16Float
+# 3. All 5 DX12 CrossArch titles activate + promote SDR 90/94->80 while preserving BGRA8Unorm_sRGB (81), HDR & RGBA16Float
 for exe in \
   'C:\bo6\sp24\sp24-cod.exe' \
   'C:\bo7\cod25-cod.exe' \
@@ -152,7 +152,7 @@ done
 # Custom SIL_DIRECT_SCANOUT_EXE override
 run_ds_check 'Z:\custom\MyDX12Game.exe' "$WANT_ACTIVE" armed SIL_DIRECT_SCANOUT_EXE="MyDX12Game.exe"
 run_ds_check 'C:\bo6\sp24\sp24-cod.exe' "$WANT_INACTIVE" silent SIL_DIRECT_SCANOUT_EXE="MyDX12Game.exe"
-pass "all 5 DX12 titles armed (SDR 90/94/81->80, HDR toggle restore, RGBA16Float untouched)"
+pass "all 5 DX12 titles armed (SDR 90/94->80, sRGB 81 preserved, HDR toggle restore, RGBA16Float untouched)"
 
 # 4. Non-game & helper processes must stay 100% inactive with 0-byte stderr
 for helper in \
@@ -346,7 +346,7 @@ if [ -f "$root/kit/tools/mw4-runtime-arm64.c" ] && [ -f "$root/kit/tools/mw4-dir
   if echo "$out" | grep -Fq '[dx12-ds] armed Direct Scanout guard'; then
     fail "dx12-direct-scanout double-installed alongside mw4-runtime: $out"
   fi
-  echo "$out" | grep -Fq "DS active=0 sdr90=80 hdr90r=90 sdr90a=80 sdr94=80 hdr94r=94 sdr81=80 hdr=90 f16=115" \
+  echo "$out" | grep -Fq "DS active=0 sdr90=80 hdr90r=90 sdr90a=80 sdr94=80 hdr94r=94 sdr81=81 hdr=90 f16=115" \
     || fail "mw4-runtime SDR/HDR behavior broken in coexistence: $out"
   # Also verify libmw4-runtime-arm64.dylib does NOT mutate CALayer superclass IMP
   out_mw4_ca=$(DYLD_INSERT_LIBRARIES="$mw4_rt:$dylib" "$tmp/probe_focus" 'C:\mw4\sp26\sp26-cod.exe' 2>&1) \

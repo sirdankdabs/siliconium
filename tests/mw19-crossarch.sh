@@ -100,9 +100,12 @@ echo 'PASS MW19 ARM64 session log retains Wine output, startup state and game ex
 echo 'PASS MW19 verifies ARM64 service state, bounded retries and native sc errors'
 unset MW19_D3DM_MTL4 MW19_D3DM_FAST_IR MW19_FAST_IR MW19_D3DM_BOUNDS_CHECK MW19_D3DM_SAMPLE_NAN_TO_ZERO \
   MW19_D3DM_FLUSH_POS_INF_TO_NAN MW19_D3DM_POSITION_INVARIANCE MW19_FLUSH_FRAG_NAN MW19_D3DM_EXE_OVERRIDE \
-  MW19_MAX_DRAWABLES MW19_CA_DRAWABLES MW19_AIR_DISCARD_NORETURN MW19_METALFE_REASSOCIATE MW19_AGX3_HOIST MW19_OS_BUILD
+  MW19_MAX_DRAWABLES MW19_CA_DRAWABLES MW19_AIR_DISCARD_NORETURN MW19_METALFE_REASSOCIATE MW19_AGX3_HOIST MW19_OS_BUILD \
+  MW19_METAL4_OPT SIL_METAL4_OPT MW19_STAGE_BC SIL_STAGE_BC MW19_BC_STAGE_MASK SIL_BC_STAGE_MASK \
+  MW19_VRAM_BUDGET_MB SIL_VRAM_BUDGET_MB MW19_MTLFX_REACTIVE_MODE SIL_MTLFX_REACTIVE_MODE \
+  MW19_IR_COHERENT_MASK SIL_IR_COHERENT_MASK MW19_IR_FLUSH_FRAG_NAN SIL_IR_FLUSH_FRAG_NAN D3DM_ENABLE_METALFX
 check_metal() {
-  local want=$1 want_suffix=$2 want_ov=${3:-}
+  local want=$1 want_suffix=$2 want_ov=${3:-} want_opt=${4:-}
   (
     mw19_crossarch_metal
     local got="$D3DM_MTL4:$WINE_METAL_MAX_DRAWABLES:$D3DM_BOUNDS_CHECK:$D3DM_SAMPLE_NAN_TO_ZERO:$D3DM_FLUSH_POS_INF_TO_NAN:$D3DM_POSITION_INVARIANCE:$flush_frag_nan"
@@ -111,35 +114,73 @@ check_metal() {
     if [ -n "$want_ov" ]; then
       test "$D3DM_EXE_OVERRIDE" = "$want_ov"
     fi
+    if [ -n "$want_opt" ]; then
+      local got_opt="${mw19_eff_stage_bc}:${SIL_STAGE_BC:-unset}:${SIL_BC_STAGE_MASK:-unset}:${SIL_VRAM_BUDGET_MB:-unset}:${SIL_MTLFX_REACTIVE_MODE:-unset}"
+      test "$got_opt" = "$want_opt"
+    fi
   )
 }
 export MW19_OS_BUILD=26C62
 chip_gen=1 mem_gb=16 pcores=8 gpu_cores=16
-check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
-MW19_CA_DRAWABLES=2 check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
-MW19_CA_DRAWABLES=2 MW19_MAX_DRAWABLES=3 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
-MW19_CA_DRAWABLES=4 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
-MW19_D3DM_MTL4=1 MW19_MAX_DRAWABLES=2 check_metal 1:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl1.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
-MW19_D3DM_FAST_IR=1 MW19_D3DM_BOUNDS_CHECK=1 check_metal 0:3:1:0:0:0:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan00.pi0.fnf0.os26C62 MW19-Siliconium-CA
-MW19_FAST_IR=1 check_metal 0:3:0:0:0:0:0 io.siliconium.mw19.crossarch.mtl0.bc0.nan00.pi0.fnf0.os26C62 MW19-Siliconium-CA
-MW19_D3DM_FLUSH_POS_INF_TO_NAN=0 MW19_D3DM_SAMPLE_NAN_TO_ZERO=0 check_metal 0:3:1:0:0:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan00.pi1.fnf1.os26C62 gotg.exe
+check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe 1:1:0x100:6144:0
+MW19_CA_DRAWABLES=2 check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe
+MW19_CA_DRAWABLES=2 MW19_MAX_DRAWABLES=3 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe
+MW19_CA_DRAWABLES=4 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe
+MW19_D3DM_MTL4=1 MW19_MAX_DRAWABLES=2 check_metal 1:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl1.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe
+MW19_D3DM_FAST_IR=1 MW19_D3DM_BOUNDS_CHECK=1 check_metal 0:3:1:0:0:0:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan00.pi0.fnf0.sbm100.os26C62 MW19-Siliconium-CA
+MW19_FAST_IR=1 check_metal 0:3:0:0:0:0:0 io.siliconium.mw19.crossarch.mtl0.bc0.nan00.pi0.fnf0.os26C62 MW19-Siliconium-CA 0:0:unset:6144:0
+MW19_D3DM_FLUSH_POS_INF_TO_NAN=0 MW19_D3DM_SAMPLE_NAN_TO_ZERO=0 check_metal 0:3:1:0:0:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan00.pi1.fnf1.sbm100.os26C62 gotg.exe
+# Opt-outs: MW19_STAGE_BC=0 disables Hook 1 explicitly (SIL_STAGE_BC=0) while keeping VRAM cap;
+# MW19_METAL4_OPT=0 disables all metal4-opt env vars cleanly.
+MW19_STAGE_BC=0 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe 0:0:unset:6144:0
+MW19_METAL4_OPT=0 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe 0:unset:unset:unset:unset
+D3DM_ENABLE_METALFX=0 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe 1:1:0x100:6144:unset
+MW19_IR_COHERENT_MASK=0x100 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.coh100.os26C62 gotg.exe
+# SIL_IR_FLUSH_FRAG_NAN cache isolation (.ffn0/.ffn1), precedence, off/default, and MW19_METAL4_OPT=0 opt-out
+SIL_IR_FLUSH_FRAG_NAN=0 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.ffn0.os26C62 gotg.exe
+SIL_IR_FLUSH_FRAG_NAN=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.ffn1.os26C62 gotg.exe
+MW19_IR_FLUSH_FRAG_NAN=1 SIL_IR_FLUSH_FRAG_NAN=0 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.ffn1.os26C62 gotg.exe
+SIL_IR_FLOAT_TO_UNORM=1 MW19_IR_FLUSH_FRAG_NAN=0 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.ftu1.ffn0.os26C62 gotg.exe
+(
+  SIL_IR_FLUSH_FRAG_NAN=1 MW19_IR_FLUSH_FRAG_NAN=off mw19_crossarch_metal
+  test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>"
+  test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62"
+)
+(
+  SIL_IR_FLUSH_FRAG_NAN=1 MW19_METAL4_OPT=0 mw19_crossarch_metal
+  test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>"
+  test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62"
+)
+grep -Fq '${SIL_IR_FLOAT_TO_UNORM:-}${SIL_IR_FLUSH_FRAG_NAN:-}' "$kit/mw19.sh"
 # M10: position invariance & fragment-NaN/profile selection must never share cache namespaces
-MW19_D3DM_POSITION_INVARIANCE=0 check_metal 0:3:1:1:1:0:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.fnf1.os26C62 gotg.exe
-MW19_FLUSH_FRAG_NAN=0 check_metal 0:3:1:1:1:1:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf0.os26C62 MW19-Siliconium-CA
-MW19_D3DM_POSITION_INVARIANCE=0 MW19_FLUSH_FRAG_NAN=0 check_metal 0:3:1:1:1:0:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.fnf0.os26C62 MW19-Siliconium-CA
-MW19_D3DM_EXE_OVERRIDE=custom.exe check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.ovcustomexe_464de0.os26C62 custom.exe
-MW19_D3DM_POSITION_INVARIANCE=0 MW19_D3DM_EXE_OVERRIDE=custom.exe check_metal 0:3:1:1:1:0:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.ovcustomexe_464de0.os26C62 custom.exe
+MW19_D3DM_POSITION_INVARIANCE=0 check_metal 0:3:1:1:1:0:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.fnf1.sbm100.os26C62 gotg.exe
+MW19_FLUSH_FRAG_NAN=0 check_metal 0:3:1:1:1:1:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf0.sbm100.os26C62 MW19-Siliconium-CA
+MW19_D3DM_POSITION_INVARIANCE=0 MW19_FLUSH_FRAG_NAN=0 check_metal 0:3:1:1:1:0:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.fnf0.sbm100.os26C62 MW19-Siliconium-CA
+MW19_D3DM_EXE_OVERRIDE=custom.exe check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.ovcustomexe_464de0.sbm100.os26C62 custom.exe
+MW19_D3DM_POSITION_INVARIANCE=0 MW19_D3DM_EXE_OVERRIDE=custom.exe check_metal 0:3:1:1:1:0:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.ovcustomexe_464de0.sbm100.os26C62 custom.exe
 AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
-  check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
-MW19_AGX3_HOIST=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.hoist1.os26C62 gotg.exe
-MW19_METALFE_REASSOCIATE=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.reassoc1.os26C62 gotg.exe
-MW19_AIR_DISCARD_NORETURN=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.air1.os26C62 gotg.exe
-MW19_OS_BUILD='../26C62-beta' check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62beta gotg.exe
-MW19_OS_BUILD='' check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1 gotg.exe
-chip_gen=2
-check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
-MW19_CA_DRAWABLES=3 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
-echo 'PASS MW19 CrossArch Metal 3, shader defaults, M1 Pro drawables, .pi/.fnf/.ov/.air1/.reassoc1/.hoist1/.os<build> isolation and overrides'
+  check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe
+MW19_AGX3_HOIST=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.hoist1.sbm100.os26C62 gotg.exe
+MW19_METALFE_REASSOCIATE=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.reassoc1.sbm100.os26C62 gotg.exe
+MW19_AIR_DISCARD_NORETURN=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.air1.sbm100.os26C62 gotg.exe
+MW19_OS_BUILD='../26C62-beta' check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62beta gotg.exe
+MW19_OS_BUILD='' check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100 gotg.exe
+# All Apple Silicon M1-M5+ generations get drawables=3 on >=16 GB, 2 on <=12 GB,
+# and dynamic VRAM budget cap on <=20 GB (3584/6144/8192 MiB; unset >=24 GB).
+chip_gen=5 mem_gb=16 gpu_cores=10 pcores=4
+check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe 1:1:0x100:6144:0
+mem_gb=8
+check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe 1:1:0x100:3584:0
+mem_gb=12
+check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe 1:1:0x100:3584:0
+mem_gb=18
+check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe 1:1:0x100:8192:0
+mem_gb=24
+check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe 1:1:0x100:unset:0
+MW19_VRAM_BUDGET_MB=5120 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe 1:1:0x100:5120:0
+mem_gb=16 MW19_VRAM_BUDGET_MB=off check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe 1:1:0x100:unset:0
+MW19_CA_DRAWABLES=2 check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe
+echo 'PASS MW19 CrossArch Metal 3, M1-M5+ drawables, sbm=0x100, VRAM budget tiers, MetalFX rm=0, .pi/.fnf/.ov/.sbm/.coh/.os isolation'
 
 check_rosetta() {
   local macos=$1 want=$2 want_suffix=$3
@@ -153,15 +194,24 @@ check_rosetta() {
     test "$DIRHELPER_USER_DIR_SUFFIX" = "$want_suffix"
   )
 }
-chip_gen=1
+# <=16 GB Macs default to Metal 3 under Rosetta 2 on macOS 27+ (prevents jetsam OOM);
+# >16 GB (18/24+ GB) Macs keep Metal 4 on macOS 27+; macOS <=26 always Metal 3.
+chip_gen=1 mem_gb=24
 check_rosetta 27 1:2:0:0:0:1:1 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.pi1.fnf1.os26C62
 check_rosetta 26 0:2:0:0:0:1:1 io.siliconium.mw19.rosetta.mtl0.bc0.nan00.pi1.fnf1.os26C62
-MW19_D3DM_BOUNDS_CHECK=1 check_rosetta 27 1:2:1:0:0:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan00.pi1.fnf1.os26C62
+mem_gb=16
+check_rosetta 27 0:2:0:0:0:1:1 io.siliconium.mw19.rosetta.mtl0.bc0.nan00.pi1.fnf1.os26C62
+MW19_D3DM_MTL4=1 check_rosetta 27 1:2:0:0:0:1:1 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.pi1.fnf1.os26C62
+mem_gb=24 MW19_D3DM_BOUNDS_CHECK=1 check_rosetta 27 1:2:1:0:0:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan00.pi1.fnf1.os26C62
 for gen in 2 3 5; do
-  chip_gen=$gen
+  chip_gen=$gen mem_gb=16
+  check_rosetta 27 0:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl0.bc1.nan11.pi1.fnf1.os26C62
+  chip_gen=$gen mem_gb=18
+  check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
+  chip_gen=$gen mem_gb=24
   check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
 done
-chip_gen=2
+chip_gen=2 mem_gb=24
 MW19_D3DM_FAST_IR=1 check_rosetta 27 1:2:0:0:0:0:0 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.pi0.fnf0.os26C62
 MW19_FAST_IR=1 check_rosetta 27 1:2:0:0:0:0:0 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.pi0.fnf0.os26C62
 # M10: Rosetta position invariance & fragment-NaN flush combinations produce distinct namespaces
@@ -174,7 +224,7 @@ MW19_AGX3_HOIST=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1
 AIR_DISCARD_FRAGMENT_NORETURN=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
 MW19_OS_BUILD='' check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi1.fnf1
 unset MW19_OS_BUILD
-echo 'PASS MW19 Rosetta M1 preservation, M2+/M3+/M5+ shader guards, .pi/.fnf/.air1/.reassoc1/.hoist1/.os<build> isolation and fast-IR opt-out'
+echo 'PASS MW19 Rosetta <=16 GB Metal 3 OOM protection, >16 GB Metal 4, M2+/M3+/M5+ shader guards, and namespace isolation'
 
 # Verify GPTK 4 version and ABI mismatch warnings on macOS 27.3+.
 (
@@ -221,8 +271,11 @@ WS
   chmod +x "$fake_ws"
   kit="$fake_kit" WINESERVER=fake_ws_fn
   : > "$ws_log"
+  unset MW19_MSYNC_LOG
   mw19_start_ca_wineserver "$tmp/ws-out.log"
+  MW19_MSYNC_LOG=1 mw19_start_ca_wineserver "$tmp/ws-out.log"
   MW19_MSYNC_FIX=0 mw19_start_ca_wineserver "$tmp/ws-out.log"
+  grep -Fxq -- "-p60|$fake_kit/payload/mw4/libmw4-msync-vmmap.dylib|" "$ws_log"
   grep -Fxq -- "-p60|$fake_kit/payload/mw4/libmw4-msync-vmmap.dylib|1" "$ws_log"
   grep -Fxq -- "-p60||" "$ws_log"
   : > "$ws_log"
@@ -407,14 +460,129 @@ EOF
   mw19_ca_check 2 SIL_REFLEX_APP=mw19 MW19_MIC_CAPTURE=1
   mw19_ca_check 2 SIL_REFLEX_APP=mw19 MW19_MIC_CAPTURE=1 SIL_MIC_CAPTURE=1
   mw19_ca_check 0 SIL_REFLEX_APP=mw19 MW19_MIC_CAPTURE=1 SIL_MIC_CAPTURE=0
-  # IW8-Mod MP (wz144 & wz138): voice ON by default (Invariant #4); IW8MOD_MIC_CAPTURE=0 or SIL_MIC_CAPTURE=0 suppresses
-  mw19_ca_check 2 SIL_REFLEX_APP=iw8mod
-  mw19_ca_check 2 SIL_IW8_CA_ABI=wz138
-  mw19_ca_check 2 SIL_REFLEX_APP=iw8mod SIL_MIC_CAPTURE=1
+  # IW8-Mod (wz144 & wz138): suppressed by default for Direct Scanout; IW8MOD_MIC_CAPTURE=1 enables unless SIL_MIC_CAPTURE=0
+  mw19_ca_check 0 SIL_REFLEX_APP=iw8mod
+  mw19_ca_check 0 SIL_IW8_CA_ABI=wz138
+  mw19_ca_check 0 SIL_REFLEX_APP=iw8mod SIL_MIC_CAPTURE=1
+  mw19_ca_check 2 SIL_REFLEX_APP=iw8mod IW8MOD_MIC_CAPTURE=1
+  mw19_ca_check 2 SIL_IW8_CA_ABI=wz138 IW8MOD_MIC_CAPTURE=1
+  mw19_ca_check 2 SIL_REFLEX_APP=iw8mod IW8MOD_MIC_CAPTURE=1 SIL_MIC_CAPTURE=1
+  mw19_ca_check 0 SIL_REFLEX_APP=iw8mod IW8MOD_MIC_CAPTURE=1 SIL_MIC_CAPTURE=0
   mw19_ca_check 0 SIL_REFLEX_APP=iw8mod IW8MOD_MIC_CAPTURE=0
   mw19_ca_check 0 SIL_REFLEX_APP=iw8mod SIL_MIC_CAPTURE=0
   mw19_ca_check 0 SIL_IW8_CA_ABI=wz138 SIL_MIC_CAPTURE=0
-  echo 'PASS MW19 & IW8-Mod CoreAudio eCapture guard (IW8-Mod default MP voice ON preserved, SIL_MIC_CAPTURE=0 force-suppress)'
+  echo 'PASS MW19 & IW8-Mod CoreAudio eCapture guard (Direct scanout default OFF, opt-in IW8MOD_MIC_CAPTURE=1, SIL_MIC_CAPTURE=0 force-suppress)'
+
+  # Verify bink_patch_thread scans from 0x10000 (catches non-HIGH_ENTROPY_VA bink2w64.dll < 4 GiB),
+  # finds 64 KiB-aligned PE32+ images inside coalesced mappings, patches Bink2 CPU sync / sync-only
+  # / opt-out modes, and stubs GfeSDK!NVGSDK_Create -> -1022.
+  grep -Fq 'mach_vm_address_t addr = 0x10000ULL;' "$kit/tools/mw19-crossarch-nop.c"
+  cat > "$tmp/mw19_bink_probe.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+static void build_pe(uint8_t *base, const char *dll_name,
+                     const char **names, const uint32_t *rvas, uint32_t n) {
+    memset(base, 0, 0x10000);
+    base[0] = 'M'; base[1] = 'Z';
+    uint32_t pe = 0x80;
+    memcpy(base + 0x3c, &pe, 4);
+    base[pe] = 'P'; base[pe + 1] = 'E';
+    uint16_t magic = 0x20b;
+    uint32_t img_sz = 0x10000;
+    uint32_t exp_rva = 0x2000, exp_sz = 0x400;
+    memcpy(base + pe + 24, &magic, 2);
+    memcpy(base + pe + 24 + 56, &img_sz, 4);
+    memcpy(base + pe + 24 + 112, &exp_rva, 4);
+    memcpy(base + pe + 24 + 116, &exp_sz, 4);
+
+    uint32_t name_rva = 0x2100;
+    uint32_t funcs_rva = 0x2140;
+    uint32_t names_rva = 0x2180;
+    uint32_t ords_rva = 0x21c0;
+    uint32_t exp_dir[10] = { 0, 0, 0, name_rva, 1, n, n, funcs_rva, names_rva, ords_rva };
+    memcpy(base + exp_rva, exp_dir, sizeof(exp_dir));
+    strcpy((char *)(base + name_rva), dll_name);
+
+    uint32_t str_cur = 0x2200;
+    for (uint32_t i = 0; i < n; i++) {
+        memcpy(base + funcs_rva + i * 4, &rvas[i], 4);
+        memcpy(base + names_rva + i * 4, &str_cur, 4);
+        uint16_t ord = (uint16_t)i;
+        memcpy(base + ords_rva + i * 2, &ord, 2);
+        strcpy((char *)(base + str_cur), names[i]);
+        str_cur += (uint32_t)strlen(names[i]) + 1;
+        /* Distinct sentinel prologue at each export RVA */
+        memset(base + rvas[i], 0x90, 32);
+    }
+}
+
+int main(void) {
+    /* Allocate one contiguous 320 KiB mapping so we can place 64 KiB-aligned
+     * PE32+ images strictly inside a coalesced VM region (matching Win32
+     * 64 KiB allocation granularity even when macOS mmap returns a 16 KiB base). */
+    uint8_t *region = mmap(NULL, 0x50000, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (region == MAP_FAILED) return 11;
+    region[0] = 0xAA;
+
+    uint8_t *bink = (uint8_t *)(((uintptr_t)region + 0x10000ULL) & ~0xFFFFULL);
+    if (bink == region) bink += 0x10000;
+    const char *bink_names[4] = {
+        "BinkDoFrame", "BinkDoFrameAsyncMulti", "BinkGetGPUDataBuffersInfo", "BinkShouldSkip"
+    };
+    const uint32_t bink_rvas[4] = { 0x4000, 0x4100, 0x4200, 0x4300 };
+    build_pe(bink, "bink2w64.dll", bink_names, bink_rvas, 4);
+
+    uint8_t *gfe = bink + 0x10000;
+    const char *gfe_names[1] = { "NVGSDK_Create" };
+    const uint32_t gfe_rvas[1] = { 0x4000 };
+    build_pe(gfe, "GfeSDK.dll", gfe_names, gfe_rvas, 1);
+
+    /* Wait up to 2 s for background bink_patch_thread (50 ms fast burst). */
+    const char *want_bink = getenv("MW19_BINK_FIX");
+    int expect_bink = (!want_bink || want_bink[0] != '0');
+    for (int i = 0; i < 40; i++) {
+        int gfe_ok = (gfe[0x4000] == 0xB8);
+        int bink_ok = (!expect_bink || bink[0x4300] == 0x31);
+        if (gfe_ok && bink_ok) break;
+        usleep(50000);
+    }
+
+    int gpu_patched = (bink[0x4200] == 0x31 && bink[0x4201] == 0xC0 && bink[0x4202] == 0xC3);
+    int skip_patched = (bink[0x4300] == 0x31 && bink[0x4301] == 0xC0 && bink[0x4302] == 0xC3);
+    int async_patched = (bink[0x4100] == 0x48 && bink[0x4101] == 0x83 && bink[0x4102] == 0xEC &&
+                         bink[0x4103] == 0x28 && bink[0x4104] == 0xE8 && bink[0x4112] == 0xC3);
+    int32_t rel = 0;
+    memcpy(&rel, bink + 0x4105, 4);
+    int async_target_ok = async_patched && ((int64_t)0x4109 + (int64_t)rel == (int64_t)0x4000);
+    int gfe_patched = (gfe[0x4000] == 0xB8 && gfe[0x4001] == 0x02 && gfe[0x4002] == 0xFC &&
+                       gfe[0x4003] == 0xFF && gfe[0x4004] == 0xFF && gfe[0x4005] == 0xC3);
+    printf("BINK gpu=%d skip=%d async=%d gfe=%d\n",
+           gpu_patched, skip_patched, async_target_ok, gfe_patched);
+    return 0;
+}
+EOF
+  clang -arch arm64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0 \
+    -o "$tmp/mw19_bink_probe" "$tmp/mw19_bink_probe.c"
+  codesign -fs - "$tmp/mw19_bink_probe" >/dev/null 2>&1
+  bink_out=$(SIL_REFLEX_APP=iw8mod MW19_BINK_FIX=1 DYLD_INSERT_LIBRARIES="$mw19_dylib" \
+    "$tmp/mw19_bink_probe" 'C:\iw8mod\ModernWarfare.exe' 2>&1)
+  echo "$bink_out" | grep -Fq 'BINK gpu=1 skip=1 async=1 gfe=1'
+  echo "$bink_out" | grep -Fq 'applied 3 Bink2 cutscene fixes (CPU sync decode, base=0x'
+  echo "$bink_out" | grep -Fq 'stubbed GfeSDK!NVGSDK_Create -> -1022'
+  bink_sync_out=$(SIL_REFLEX_APP=iw8mod MW19_BINK_FIX=1 MW19_BINK_SYNC_ONLY=1 DYLD_INSERT_LIBRARIES="$mw19_dylib" \
+    "$tmp/mw19_bink_probe" 'C:\iw8mod\ModernWarfare.exe' 2>&1)
+  echo "$bink_sync_out" | grep -Fq 'BINK gpu=0 skip=1 async=1 gfe=1'
+  echo "$bink_sync_out" | grep -Fq 'applied 2 Bink2 cutscene fixes (sync-only decode, base=0x'
+  bink_off_out=$(SIL_REFLEX_APP=iw8mod MW19_BINK_FIX=0 DYLD_INSERT_LIBRARIES="$mw19_dylib" \
+    "$tmp/mw19_bink_probe" 'C:\iw8mod\ModernWarfare.exe' 2>&1)
+  echo "$bink_off_out" | grep -Fq 'BINK gpu=0 skip=0 async=0 gfe=1'
+  echo 'PASS MW19 & IW8-Mod Bink2 cutscene patcher (coalesced 64 KiB scan, CPU sync / sync-only / opt-out, GfeSDK stub)'
 fi
 
 # Verify MW2019 Steam Library mode: driver selection (brynhildr.sys & Randgrid.sys),
@@ -593,3 +761,285 @@ SH
   grep -Fxq "ros:$mw19_steam_prefix:-k" "$stop_log"
 )
 echo 'PASS MW19 Steam Library driver selection, prefix bridge, registry sync, and stop coverage'
+
+# Verify mw19_tune_prefix display_plan pre-check (notched Apple M5 1800x1169 @ 120 Hz):
+# unavailable 1x mode degrades cleanly to target_res=none (zero 3s hold stall);
+# available 1x planned mode adopts the planned dimensions.
+(
+  sed -n '/^die() {/p; /^mw19_tune_prefix() {/,/^}/p' "$kit/mw19.sh" > "$tmp/tune.sh"
+  . "$kit/tools/dx12-common.sh"
+  . "$kit/tools/dx12-display.sh"
+  . "$tmp/tune.sh"
+  home="$tmp/plan-home"
+  mkdir -p "$home/logs" "$home/pfx"
+  sil_dx12_detect_hw() {
+    chip_gen=5 mem_gb=16 gpu_cores=10 pcores=4 gpu_tier=1 cpu_brand="Apple M5"
+  }
+  sil_iw8_tune_profiles() {
+    printf 'tuned:%s\n' "$9" > "$tmp/tuned-size"
+    return 0
+  }
+  dm_fake="$tmp/dm-plan-fake"
+  cat > "$dm_fake" <<'EOF'
+#!/bin/bash
+case "${1:-}" in
+  current) echo "1800 1169 120" ;;
+  plan)
+    if [ "${PLAN_AVAIL:-0}" = 1 ]; then
+      echo "1800 1125 120 1x"
+    else
+      echo "1800 1169 120 none"
+    fi
+    ;;
+esac
+EOF
+  chmod +x "$dm_fake"
+  SIL_DISPLAYMODE_BIN="$dm_fake" PLAN_AVAIL=0 mw19_tune_prefix "$home/pfx" ".sil-test-sig"
+  test "$target_res" = "none"
+  test "$cfg_w:$cfg_h" = "1800:1169"
+  grep -Fq 'Modern Warfare: 1800x1169 at 1x unavailable. Keeping 1800x1169 desktop.' "$home/logs/displaymode.log"
+  grep -Fxq 'tuned:1800x1169' "$tmp/tuned-size"
+
+  SIL_DISPLAYMODE_BIN="$dm_fake" PLAN_AVAIL=1 mw19_tune_prefix "$home/pfx" ".sil-test-sig"
+  test "$target_res" = "1800 1125"
+  test "$cfg_w:$cfg_h" = "1800:1125"
+  grep -Fxq 'tuned:1800x1125' "$tmp/tuned-size"
+)
+echo 'PASS MW19 display_plan pre-check handles notched M5 1800x1169 1x-unavailable and planned 1x modes'
+
+# White-box unit test for mw19-crossarch-nop.c:
+#   1. Shadow PE VA-reuse re-patching (g_shadow_non_arm64x_base never caches patched shadow ARM64X PEs;
+#      is_hex bypasses cache even if VA previously held a pure x86-64 PE)
+#   2. kind==1 (SIGSEGV) shadow-PE safety net redirects ARM64-as-x86 NULL-page fault cleanly,
+#      while normal PAGE_GUARD/Arxan faults never invoke convert_to_x86_context
+#   3. Passive log_fastfail_diag decodes DispatcherContext + orig_rec + orig_context (+ PE RVA)
+cat > "$tmp/test_shadow_and_fastfail.c" <<'EOF'
+#include <assert.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "mw19-crossarch-nop.c"
+
+static void build_arm64x_pe(uint8_t *base, const char *dll_name, int with_hexpthk)
+{
+    memset(base, 0, 0x30000);
+    base[0] = 'M'; base[1] = 'Z';
+    uint32_t pe = 0x80;
+    memcpy(base + 0x3c, &pe, 4);
+    base[pe] = 'P'; base[pe + 1] = 'E';
+    uint16_t nsec = with_hexpthk ? 3 : 2;
+    uint16_t opt_sz = 0xf0;
+    uint16_t magic = 0x20b;
+    uint32_t entry = 0x10000;
+    uint32_t img_sz = 0x30000;
+    uint32_t exp_rva = 0x20200, exp_sz = 0x100;
+    memcpy(base + pe + 6, &nsec, 2);
+    memcpy(base + pe + 20, &opt_sz, 2);
+    memcpy(base + pe + 24, &magic, 2);
+    memcpy(base + pe + 24 + 16, &entry, 4);
+    memcpy(base + pe + 24 + 56, &img_sz, 4);
+    memcpy(base + pe + 24 + 112, &exp_rva, 4);
+    memcpy(base + pe + 24 + 116, &exp_sz, 4);
+
+    /* Export directory with DLL name */
+    uint32_t name_rva = 0x20240;
+    memcpy(base + exp_rva + 12, &name_rva, 4);
+    strcpy((char *)(base + name_rva), dll_name);
+
+    uint32_t sec_off = pe + 24 + opt_sz;
+    /* Section 0: .text at 0x10000, size 0x4000 */
+    memcpy(base + sec_off, ".text\0\0\0", 8);
+    uint32_t tvsz = 0x4000, tva = 0x10000;
+    memcpy(base + sec_off + 8, &tvsz, 4);
+    memcpy(base + sec_off + 12, &tva, 4);
+    /* Section 1: .rdata at 0x20000, size 0x4000 */
+    memcpy(base + sec_off + 40, ".rdata\0\0", 8);
+    uint32_t rvsz = 0x4000, rva = 0x20000;
+    memcpy(base + sec_off + 48, &rvsz, 4);
+    memcpy(base + sec_off + 52, &rva, 4);
+    /* Put an FF 25 rel32 IAT stub at .text + 0x200 -> .rdata + 0x10 */
+    uint8_t *ff = base + 0x10200;
+    ff[0] = 0xFF; ff[1] = 0x25;
+    int32_t disp = (int32_t)(0x20010 - (0x10200 + 6));
+    memcpy(ff + 2, &disp, 4);
+
+    /* ARM64 StretchBlt prologue at .text + 0x100 (`ff 43 02 d1` -> x86 inc [rbx+2]) */
+    base[0x10100] = 0xFF; base[0x10101] = 0x43; base[0x10102] = 0x02; base[0x10103] = 0xD1;
+
+    if (with_hexpthk) {
+        /* Section 2: .hexpthk at 0x18000, size 0x100 */
+        memcpy(base + sec_off + 80, ".hexpthk", 8);
+        uint32_t hvsz = 0x100, hva = 0x18000;
+        memcpy(base + sec_off + 88, &hvsz, 4);
+        memcpy(base + sec_off + 92, &hva, 4);
+        /* Slot 0 at 0x18000: 48 8B C4 48 89 58 20 55 5D E9 <rel32 to 0x10100> CC CC */
+        uint8_t *thk = base + 0x18000;
+        static const uint8_t hdr9[9] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5D };
+        memcpy(thk, hdr9, 9);
+        thk[9] = 0xE9;
+        int32_t rel = (int32_t)(0x10100 - (0x18000 + 14));
+        memcpy(thk + 10, &rel, 4);
+        thk[14] = 0xCC; thk[15] = 0xCC;
+    }
+}
+
+static int g_mock_convert_x86_calls = 0;
+static uint64_t g_mock_fault_rip = 0;
+static uint64_t g_mock_fault_rdi = 0;
+static uint64_t g_mock_resumed_rip = 0;
+
+static int mock_determine_action(uint32_t t, void *c, void *e) { (void)t; (void)c; (void)e; return 1; }
+static void mock_convert_to_x86(uint32_t t, void *c, void *e, void *out)
+{
+    (void)t; (void)c; (void)e;
+    g_mock_convert_x86_calls++;
+    uint8_t *x = (uint8_t *)out;
+    memset(x, 0, 0x100);
+    memcpy(x + 0x38, &g_mock_fault_rdi, 8);
+    memcpy(x + 0x98, &g_mock_fault_rip, 8);
+}
+static void mock_convert_to_arm(uint32_t t, void *c, void *in, void *e)
+{
+    (void)t; (void)c; (void)e;
+    memcpy(&g_mock_resumed_rip, (const uint8_t *)in + 0x98, 8);
+}
+
+int main(void)
+{
+    /* Map synthetic real Wine DLL above 0x600000000000 (where find_real_wine_dll scans) */
+    uint8_t *real_base = mmap((void *)0x600100000000ULL, 0x30000,
+                              PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    assert(real_base != MAP_FAILED && (uintptr_t)real_base >= 0x600000000000ULL);
+    build_arm64x_pe(real_base, "gdi32.dll", 1);
+
+    /* Map shadow PE region below 0x600000000000 on a 64 KiB boundary */
+    uint8_t *sh_raw = mmap(NULL, 0x50000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(sh_raw != MAP_FAILED);
+    uint8_t *shadow = (uint8_t *)(((uintptr_t)sh_raw + 0xFFFFULL) & ~0xFFFFULL);
+    assert((uintptr_t)shadow < 0x600000000000ULL);
+
+    /* 1a. First allocation at shadow VA: pre-JIT patches both .hexpthk and FF 25 */
+    build_arm64x_pe(shadow, "gdi32.dll", 1);
+    try_redirect_shadow_pe_prejit((uint64_t)(uintptr_t)(shadow + 0x18000), 1);
+    uint64_t want_hex = (uint64_t)(uintptr_t)(real_base + 0x18000);
+    uint64_t want_ff  = (uint64_t)(uintptr_t)(real_base + 0x10200);
+    uint64_t got_hex = 0, got_ff = 0;
+    assert(shadow[0x18000] == 0x48 && shadow[0x18001] == 0xB8 && shadow[0x1800a] == 0xFF && shadow[0x1800b] == 0xE0);
+    memcpy(&got_hex, shadow + 0x18002, 8);
+    assert(got_hex == want_hex);
+    assert(shadow[0x10200] == 0x48 && shadow[0x10201] == 0xB8);
+    memcpy(&got_ff, shadow + 0x10202, 8);
+    assert(got_ff == want_ff);
+
+    /* 1b. Simulate VirtualFree + VirtualAlloc VA reuse at the EXACT SAME VA:
+     * fresh unpatched shadow PE must be re-patched on BOTH is_hex=0 (FF 25) and is_hex=1! */
+    build_arm64x_pe(shadow, "gdi32.dll", 1);
+    assert(shadow[0x18000] == 0x48 && shadow[0x18001] == 0x8B);
+    try_redirect_shadow_pe_prejit((uint64_t)(uintptr_t)(shadow + 0x10200), 0);
+    assert(shadow[0x18000] == 0x48 && shadow[0x18001] == 0xB8);
+    assert(shadow[0x10200] == 0x48 && shadow[0x10201] == 0xB8);
+
+    /* 1c. Simulate pure x86-64 PE cached in g_shadow_non_arm64x_base, then VA reused by
+     * shadow ARM64X PE: is_hex=1 must bypass non-ARM64X cache, evict VA, and patch! */
+    build_arm64x_pe(shadow, "purex64.dll", 0);
+    try_redirect_shadow_pe_prejit((uint64_t)(uintptr_t)(shadow + 0x10200), 0);
+    build_arm64x_pe(shadow, "gdi32.dll", 1);
+    try_redirect_shadow_pe_prejit((uint64_t)(uintptr_t)(shadow + 0x18000), 1);
+    assert(shadow[0x18000] == 0x48 && shadow[0x18001] == 0xB8);
+
+    /* 2. kind==1 (SIGSEGV) safety net in my_determine_action */
+    g_orig_determine_action = mock_determine_action;
+    g_orig_convert_to_x86   = mock_convert_to_x86;
+    g_orig_convert_to_arm   = mock_convert_to_arm;
+    g_shadow_ff25_enabled   = 1;
+    g_wz144_havok_guard     = 0;
+    g_wz144_mempaged_guard  = 0;
+
+    /* 2a. Normal PAGE_GUARD / Arxan fault (pre_far >= 0x10000, rdi outside shadow PE):
+     * must return 1 WITHOUT ever calling convert_to_x86_context! */
+    uint64_t ss[33];
+    memset(ss, 0, sizeof(ss));
+    struct { uint32_t kind; uint32_t pad; uint64_t acc; uint64_t far; uint64_t *ss; } exc;
+    exc.kind = 1; exc.pad = 0; exc.acc = 1; exc.far = 0x20000000ULL; exc.ss = ss;
+    g_mock_convert_x86_calls = 0;
+    assert(my_determine_action(1, (void *)1, &exc) == 1);
+    assert(g_mock_convert_x86_calls == 0);
+
+    /* 2b. Unpatched shadow gdi32!StretchBlt ARM64-as-x86 NULL-page SIGSEGV (pre_far=2):
+     * must return 4, redirect RIP to real_base + .hexpthk[0], and patch shadow PE! */
+    build_arm64x_pe(shadow, "gdi32.dll", 1);
+    exc.kind = 1; exc.acc = 1; exc.far = 0x2ULL; exc.ss = ss;
+    g_mock_fault_rip = (uint64_t)(uintptr_t)(shadow + 0x10100);
+    g_mock_fault_rdi = 0;
+    g_mock_resumed_rip = 0;
+    assert(my_determine_action(1, (void *)1, &exc) == 4);
+    assert(g_mock_resumed_rip == want_hex);
+    assert(shadow[0x18000] == 0x48 && shadow[0x18001] == 0xB8);
+
+    /* 3. Passive log_fastfail_diag DispatcherContext + orig_rec + orig_context decode */
+    uint8_t *fake_stk = mmap(NULL, 0x8000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(fake_stk != MAP_FAILED);
+    memset(fake_stk, 0, 0x8000);
+    uint64_t rsp_va = (uint64_t)(uintptr_t)fake_stk;
+    uint64_t dc_va  = rsp_va + 0x5d8ULL;
+    uint64_t octx_va = dc_va + 0x3b8ULL;
+    uint64_t orec_va = dc_va + 0x8a8ULL;
+    uint64_t est_frame = rsp_va + 0x1540ULL;
+    uint64_t orig_rsp  = rsp_va + 0x1530ULL;
+    uint64_t orig_rbp  = rsp_va + 0x6000ULL;
+    uint64_t orig_rip  = (uint64_t)(uintptr_t)(shadow + 0x10100);
+    /* stk[5] = &DispatcherContext */
+    memcpy(fake_stk + 5 * 8, &dc_va, 8);
+    uint64_t dc[8] = {
+        orig_rip, (uint64_t)(uintptr_t)shadow, 0x1234, est_frame,
+        0, rsp_va + 0x100ULL, (uint64_t)(uintptr_t)(shadow + 0x10200), 0x5678
+    };
+    memcpy(fake_stk + 0x5d8, dc, sizeof(dc));
+    /* orig_rec at dc + 0x8a8 (rsp + 0xe80) */
+    uint32_t ocode = 0xC0000005U, oflags = 0U, onp = 2U;
+    uint64_t op0 = 0ULL, op1 = 0x2ULL;
+    memcpy(fake_stk + (orec_va - rsp_va) + 0x00, &ocode, 4);
+    memcpy(fake_stk + (orec_va - rsp_va) + 0x04, &oflags, 4);
+    memcpy(fake_stk + (orec_va - rsp_va) + 0x10, &orig_rip, 8);
+    memcpy(fake_stk + (orec_va - rsp_va) + 0x18, &onp, 4);
+    memcpy(fake_stk + (orec_va - rsp_va) + 0x20, &op0, 8);
+    memcpy(fake_stk + (orec_va - rsp_va) + 0x28, &op1, 8);
+    /* orig_ctx at dc + 0x3b8 (rsp + 0x990) */
+    uint32_t cflags = 0x0010000bU;
+    uint64_t orax = 0x1111ULL, orbx = 0x2222ULL, orcx = 0x3333ULL;
+    memcpy(fake_stk + (octx_va - rsp_va) + 0x30, &cflags, 4);
+    memcpy(fake_stk + (octx_va - rsp_va) + 0x78, &orax, 8);
+    memcpy(fake_stk + (octx_va - rsp_va) + 0x80, &orcx, 8);
+    memcpy(fake_stk + (octx_va - rsp_va) + 0x90, &orbx, 8);
+    memcpy(fake_stk + (octx_va - rsp_va) + 0x98, &orig_rsp, 8);
+    memcpy(fake_stk + (octx_va - rsp_va) + 0xa0, &orig_rbp, 8);
+    memcpy(fake_stk + (octx_va - rsp_va) + 0xf8, &orig_rip, 8);
+
+    uint8_t x86_ctx[0x100];
+    memset(x86_ctx, 0, sizeof(x86_ctx));
+    uint64_t rcx_ff = 2ULL;
+    memcpy(x86_ctx + 0x28, &rcx_ff, 8);
+    memcpy(x86_ctx + 0x50, &rsp_va, 8);
+    atomic_store(&g_fastfail_logged, 0);
+    log_fastfail_diag(6, 1, x86_ctx, (uint64_t)(uintptr_t)(shadow + 0x10200));
+
+    printf("WHITEBOX_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=15.0 \
+  -I"$kit/tools" -o "$tmp/test_shadow_and_fastfail" \
+  "$tmp/test_shadow_and_fastfail.c" "$kit/tools/mw19-crossarch-tramp.S"
+codesign -fs - "$tmp/test_shadow_and_fastfail" >/dev/null 2>&1
+wb_out=$("$tmp/test_shadow_and_fastfail" 2>&1)
+echo "$wb_out" | grep -Fxq 'WHITEBOX_OK'
+echo "$wb_out" | grep -Fq '[mw19-ca] fastfail seh_dc=0x'
+echo "$wb_out" | grep -Fq '[mw19-ca] fastfail orig_exc code=0xc0000005 flags=0x00000000'
+echo "$wb_out" | grep -Fq 'p0=0x0000000000000000 p1=0x0000000000000002'
+echo "$wb_out" | grep -Fq 'rva=0x0000000000010100 mod=gdi32.dll'
+echo 'PASS mw19-crossarch-nop shadow-PE VA reuse, kind=1 SIGSEGV safety net, and passive fastfail SEH decode'

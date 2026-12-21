@@ -669,7 +669,7 @@ pass "pre-Metal CrossArch rc=134 auto-retries once while post-Metal rc=134 never
         BO6_D3DM_SAMPLE_NAN_TO_ZERO BO6_D3DM_FLUSH_POS_INF_TO_NAN BO6_D3DM_POSITION_INVARIANCE \
         BO6_D3DM_EXE_OVERRIDE BO6_FLUSH_FRAG_NAN BO6_SKIP_TESS BO6_CACHE_SUFFIX \
         BO6_AIR_DISCARD_NORETURN BO6_METALFE_REASSOCIATE BO6_AGX3_HOIST \
-        BO6_VRAM_BUDGET_MB SIL_VRAM_BUDGET_MB
+        BO6_VRAM_BUDGET_MB SIL_VRAM_BUDGET_MB BO6_IR_FLUSH_FRAG_NAN SIL_IR_FLUSH_FRAG_NAN
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_OSBUILD="26C62" bo6_graphics
   [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.os26C62" ] || \
@@ -692,12 +692,31 @@ pass "pre-Metal CrossArch rc=134 auto-retries once while post-Metal rc=134 never
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((32*GB)) BO6_VRAM_BUDGET_MB=5120 MOCK_OSBUILD="26C62" bo6_graphics
   [ "${SIL_VRAM_BUDGET_MB-<unset>}" = "5120" ] || fail "BO6_VRAM_BUDGET_MB=5120 override failed on 32GB"
   unset SIL_VRAM_BUDGET_MB
-  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) BO6_METAL4_OPT=0 MOCK_OSBUILD="26C62" bo6_graphics
-  [ "${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>" ] || fail "BO6_METAL4_OPT=0 did not unset SIL_VRAM_BUDGET_MB"
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) BO6_METAL4_OPT=0 SIL_IR_FLUSH_FRAG_NAN=1 MOCK_OSBUILD="26C62" bo6_graphics
+  [ "${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>/<unset>" ] || \
+    fail "BO6_METAL4_OPT=0 did not unset SIL_VRAM_BUDGET_MB/SIL_IR_FLUSH_FRAG_NAN"
+  [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.rgb0.os26C62" ] || \
+    fail "BO6_METAL4_OPT=0 leaked .ffn tag: $DIRHELPER_USER_DIR_SUFFIX"
+  unset SIL_IR_FLUSH_FRAG_NAN
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) SIL_IR_FLUSH_FRAG_NAN=0 MOCK_OSBUILD="26C62" bo6_graphics
+  [ "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.ffn0.os26C62" ] || \
+    fail "BO6 SIL_IR_FLUSH_FRAG_NAN=0 cache isolation mismatch: ${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+  unset SIL_IR_FLUSH_FRAG_NAN
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) BO6_IR_FLUSH_FRAG_NAN=1 SIL_IR_FLUSH_FRAG_NAN=0 MOCK_OSBUILD="26C62" bo6_graphics
+  [ "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.ffn1.os26C62" ] || \
+    fail "BO6 BO6_IR_FLUSH_FRAG_NAN=1 precedence/tag mismatch: ${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+  unset SIL_IR_FLUSH_FRAG_NAN
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) BO6_IR_FLUSH_FRAG_NAN=off SIL_IR_FLUSH_FRAG_NAN=1 MOCK_OSBUILD="26C62" bo6_graphics
+  [ "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.os26C62" ] || \
+    fail "BO6 BO6_IR_FLUSH_FRAG_NAN=off did not unset/omit .ffn: ${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+  unset SIL_IR_FLUSH_FRAG_NAN
   (
     kit="$tmp/no-m4-bo6-kit"
-    BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) MOCK_OSBUILD="26C62" bo6_graphics
-    [ "${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>" ] || fail "missing dylib did not unset SIL_VRAM_BUDGET_MB"
+    BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) SIL_IR_FLUSH_FRAG_NAN=1 MOCK_OSBUILD="26C62" bo6_graphics
+    [ "${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>/<unset>" ] || \
+      fail "missing dylib did not unset SIL_VRAM_BUDGET_MB/SIL_IR_FLUSH_FRAG_NAN"
+    [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.rgb0.os26C62" ] || \
+      fail "missing dylib leaked .ffn tag: $DIRHELPER_USER_DIR_SUFFIX"
   )
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M2 Pro" MOCK_OSBUILD="26C62" bo6_graphics

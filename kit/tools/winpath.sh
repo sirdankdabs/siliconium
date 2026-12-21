@@ -182,7 +182,7 @@ sil_upgrade_steamapps_drive() {   # <common_dir> <steamapps_dir> <common_name>
 
 # Windows path of a Mac path, for the current $WINEPREFIX
 sil_winpath() {
-  local path=${1:-} root letter rest win c_root parent base parent_base gp gp_base parent_lc gp_lc
+  local path=${1:-} root letter rest win c_root c_root_phys parent base parent_base gp gp_base parent_lc gp_lc
   [ "$path" != "/" ] && path=${path%/}
   root=$(sil_unsafe_root "$path")
   if [ -n "$root" ] && letter=$(sil_drive_for "$root"); then
@@ -198,6 +198,16 @@ sil_winpath() {
         printf '%s' "C:${rest:-\\}"
         return 0 ;;
     esac
+    if [ -d "$c_root" ]; then
+      c_root_phys=$(cd -P -- "$c_root" 2>/dev/null && pwd -P || true)
+      case "$path/" in
+        "${c_root_phys:-/nonexistent}/"*)
+          rest=${path#"$c_root_phys"}
+          rest=${rest//\//\\}
+          printf '%s' "C:${rest:-\\}"
+          return 0 ;;
+      esac
+    fi
     win="Z:${path//\//\\}"
   else
     win="Z:${path//\//\\}"

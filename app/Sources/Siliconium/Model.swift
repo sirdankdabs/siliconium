@@ -26,7 +26,6 @@ struct StatusSnapshot: Equatable, Sendable {
     var folderProblems: [Game: String] = [:]
     var boiiiInstalled = false
     var hmwInstalled = false
-    var iw8HasD3DMetal = false
     var iw8HasDriver = false
     var iw8BuildInfo: IW8BuildInfo = .missing
     var iw8DiscordDLL: IW8DiscordDLLState = .absent
@@ -114,16 +113,6 @@ struct StatusSnapshot: Equatable, Sendable {
                 || has("CrossArchitecture.framework/Versions/A/CrossArchitecture"))
             && has("wine/aarch64-windows/dxgi.dll")
             && has("wine/aarch64-windows/d3d12core.dll")
-        let crossover = "Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk"
-        let candidates: [String?] = [
-            settings["IW8MOD_GPTK_DIR"], gptk.path, "/" + crossover,
-            fm.homeDirectoryForCurrentUser.appendingPathComponent(crossover).path
-        ]
-        snap.iw8HasD3DMetal = candidates.compactMap { $0 }.contains { path in
-            guard !path.isEmpty else { return false }
-            let dir = URL(fileURLWithPath: path)
-            return has("external/libd3dshared.dylib", in: dir) && has("wine/x86_64-windows/d3d12.dll", in: dir)
-        }
         for game in Game.allCases {
             guard let key = game.folderKey, let path = settings[key], !path.isEmpty else { continue }
             let url = URL(fileURLWithPath: path)
@@ -861,7 +850,8 @@ final class AppState: ObservableObject {
     var hmwInstalled: Bool { snapshot.hmwInstalled }
     func iw8Runtime(warzone: Bool, steamMW19: Bool = false) -> IW8Runtime {
         IW8Runtime.resolve(settings.values, warzone: warzone, hasDriver: snapshot.iw8HasDriver,
-                           nativeKit: snapshot.iw8NativeKit, crossArchKit: snapshot.iw8CrossArchKit,
+                           nativeKit: snapshot.iw8NativeKit,
+                           crossArchKit: warzone ? snapshot.coldWarCrossArchKit : snapshot.iw8CrossArchKit,
                            buildFamily: warzone ? snapshot.iw8BuildInfo.family : .unknown,
                            steamMW19: steamMW19)
     }
@@ -876,10 +866,9 @@ final class AppState: ObservableObject {
 
     func iw8RuntimeReady(warzone: Bool, steamMW19: Bool = false) -> Bool {
         switch iw8Runtime(warzone: warzone, steamMW19: steamMW19) {
-        case .needsGPTK4: return false
-        case .crossarch, .fex: return true
+        case .needsGPTK4, .needsMacOS27: return false
+        case .crossarch: return true
         case .rosetta: return rosettaInstalled
-        case .legacy: return rosettaInstalled && engineInstalled && (snapshot.iw8HasD3DMetal || settings["IW8MOD_D3DMETAL"] == "0")
         }
     }
 
@@ -4040,6 +4029,13 @@ final class AppState: ObservableObject {
 
     func play(_ game: Game, mode: PlayMode, lan: Bool = false, envOverrides: [String: String] = [:]) {
         guard progress == nil, running == nil, !loggingOutSteam else { return }
+        if game == .iw8mod, !iw8RuntimeReady(warzone: true) {
+            let msg = iw8Runtime(warzone: true) == .needsMacOS27
+                ? "MW2019 Warzone (IW8-Mod) requires macOS 27 or later."
+                : "Import the full Apple Game Porting Toolkit 4 disk image (with CrossArchitecture) in IW8-Mod Settings first."
+            failDirectLaunch(msg, goTo: .iw8mod)
+            return
+        }
         if game == .iw8mod && snapshot.iw8BuildInfo.manifestState == .undotted {
             let alert = NSAlert()
             alert.messageText = "Create .build.info copy before launching?"
@@ -4087,6 +4083,8 @@ final class AppState: ObservableObject {
             runScript("launch.sh", ["stop", "mw4"], title: nil)
         } else if stoppingGame == .iw7mod {
             runScript("launch.sh", ["stop", "iw7mod"], title: nil)
+        } else if stoppingGame == .iw8mod {
+            runScript("launch.sh", ["stop", "iw8mod"], title: nil)
         } else {
             runningMW4 = false
             runScript("launch.sh", ["stop"], title: nil)
@@ -4097,7 +4095,7 @@ final class AppState: ObservableObject {
     nonisolated static var engineRunning: Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-if", #"codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp(_s)?\.exe|cod2mp_s\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|cod4x18_dedrun\.exe|codwaw\.exe|codwawmp\.exe|t4mp\.exe|t4sp\.exe|iw4sp\.exe|iw4mp\.exe|iw4x(-launcher)?\.exe|blackops\.exe|blackopsmp\.exe|t5mp\.exe|t5sp\.exe|iw5sp\.exe|iw5mp\.exe|t6sp\.exe|t6sp-mod\.exe|t6mp\.exe|t6zm\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|modlauncher\.exe|iw7_ship\.exe|iw7-mod\.exe|cb-launcher\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|blackops4\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|h2-mod\.exe|modernwarfare\.exe([[:space:]]|$)|metalsharp-apps/iw8-mod|blackopscoldwar\.exe|t9modmanager\.exe|sp24-cod\.exe|kronoslauncher\.exe|cod25-cod\.exe|metalsharp-apps/kronos-bo7|sp26-cod\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe"#]
+        p.arguments = ["-if", #"codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp(_s)?\.exe|cod2mp_s\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|cod4x18_dedrun\.exe|codwaw\.exe|codwawmp\.exe|t4mp\.exe|t4sp\.exe|iw4sp\.exe|iw4mp\.exe|iw4x(-launcher)?\.exe|blackops\.exe|blackopsmp\.exe|t5mp\.exe|t5sp\.exe|iw5sp\.exe|iw5mp\.exe|t6sp\.exe|t6sp-mod\.exe|t6mp\.exe|t6zm\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|modlauncher\.exe|iw7_ship\.exe|iw7-mod\.exe|cb-launcher\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|blackops4\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|h2-mod\.exe|modernwarfare\.exe([[:space:]]|$)|blackopscoldwar\.exe|t9modmanager\.exe|sp24-cod\.exe|kronoslauncher\.exe|cod25-cod\.exe|metalsharp-apps/kronos-bo7|sp26-cod\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe"#]
         p.standardOutput = FileHandle.nullDevice
         guard ProcessOutput.runAndWait(p) else { return false }
         return p.terminationStatus == 0
@@ -5141,7 +5139,15 @@ final class AppState: ObservableObject {
                 return
             }
             guard isReady(game) else {
-                failDirectLaunch(folderProblem(for: game) ?? "Finish setting up \(game.title) (\(game.client)) in Siliconium first.", goTo: game)
+                let message: String
+                if game == .iw8mod && folderUsable(for: .iw8mod) {
+                    message = iw8Runtime(warzone: true) == .needsMacOS27
+                        ? "MW2019 Warzone (IW8-Mod) requires macOS 27 or later."
+                        : "MW2019 Warzone (IW8-Mod) requires Apple GPTK 4 with CrossArchitecture. Import the full .dmg in IW8-Mod Settings."
+                } else {
+                    message = folderProblem(for: game) ?? "Finish setting up \(game.title) (\(game.client)) in Siliconium first."
+                }
+                failDirectLaunch(message, goTo: game)
                 return
             }
             if game == .horizonmw && target.modeId == "launcher" {

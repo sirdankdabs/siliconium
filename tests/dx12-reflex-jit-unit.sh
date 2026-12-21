@@ -968,10 +968,25 @@ static void test_boost_and_focus_lifecycle(void)
     dx12_reflex_on_app_active_changed(1);
     assert(atomic_load(&g_reflex_boost_applied) == 1);
 
-    /* bLowLatencyBoost=0 restores default task + thread QoS */
+    /* bLowLatencyBoost=0 restores default task + thread QoS when g_boost_on_ll=0 */
     p.bLowLatencyBoost = 0;
     assert(dx12_nvapi_set_sleep_mode_c(NULL, &p) == 0);
     assert(atomic_load(&g_reflex_boost_applied) == 0);
+
+    /* Optional SIL_REFLEX_BOOST_ON_LL=1: arms boost on bLowLatencyMode=1 even when bLowLatencyBoost=0,
+     * drops cleanly on resign-active and when bLowLatencyMode=0. */
+    g_boost_on_ll = 1;
+    assert(dx12_nvapi_set_sleep_mode_c(NULL, &p) == 0);
+    assert(atomic_load(&g_reflex_boost_applied) == 1);
+    dx12_reflex_on_app_active_changed(0);
+    assert(atomic_load(&g_reflex_boost_applied) == 0);
+    dx12_reflex_on_app_active_changed(1);
+    assert(atomic_load(&g_reflex_boost_applied) == 1);
+    p.bLowLatencyMode = 0;
+    assert(dx12_nvapi_set_sleep_mode_c(NULL, &p) == 0);
+    assert(atomic_load(&g_reflex_boost_applied) == 0);
+    g_boost_on_ll = 0;
+    p.bLowLatencyMode = 1;
 
     /* Fresh pthread QOS_CLASS_UNSPECIFIED -> USER_INTERACTIVE -> QOS_CLASS_DEFAULT restore */
     pthread_t th;

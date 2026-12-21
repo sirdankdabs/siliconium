@@ -24,13 +24,10 @@ sw_vers() { echo "$simulated"; }
 mw19_native_payload="$kit/payload/bo7/native-wine"
 mw19_engine="$home/cache/mw19-native-engine"
 bo7_native_engine="$home/cache/bo7-native-engine"
-iw8_gptk4_engine="$home/cache/iw8-gptk4-engine"
 mw19_gptk4_dir=$gptk
 bo7_gptk4_dir=$gptk
-iw8_gptk4_dir=$gptk
 sed -n '/^mw19_ensure_engine() {/,/^}/p' "$bundle/mw19.sh" > "$tmp/stage.sh"
 sed -n '/^bo7_ensure_native_engine() {/,/^}/p' "$bundle/bo7-kronos.sh" >> "$tmp/stage.sh"
-sed -n '/^sil_iw8_gptk4_ensure_engine() {/,/^}/p' "$bundle/tools/iw8mod.sh" >> "$tmp/stage.sh"
 . "$tmp/stage.sh"
 
 check_engine() {
@@ -76,7 +73,6 @@ check_engine() {
 }
 check_engine mw19_ensure_engine "$mw19_engine"
 check_engine bo7_ensure_native_engine "$bo7_native_engine"
-check_engine sil_iw8_gptk4_ensure_engine "$iw8_gptk4_engine"
 
 WINELOADER="$mw19_engine/lib/wine/x86_64-unix/wine"
 cat > "$WINELOADER" <<'STUB'

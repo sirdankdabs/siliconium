@@ -199,121 +199,127 @@ run_env() {
   '
 }
 
-# Live kern.osversion + GPTK4 version tag appended by default when MW4_OS_BUILD is unset (M1 16 GB -> draw=3, rm=0, Wave A2 mlc0.uat0.rsc0).
+# Live kern.osversion + GPTK4 version tag appended by default when MW4_OS_BUILD is unset (M1 16 GB -> draw=3, rm=0; Wave A2 reverted to Apple defaults).
 out=$(run_env 1 16 D3DMetal-4.0b4)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4${live_os_build:+.os$live_os_build} air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4${live_os_build:+.os$live_os_build} air=<unset> re=<unset> hoist=<unset>"
 
 # Chip-aware M1 vs M2/M3/M4/M5+ defaults:
-# - M1 (chip_gen=1): bc=1, sbm=0x100, nan=0,0, pi=0, rgb32=0, mlc=0, uat=0, rsc=0, gotg.exe, draw=3 on >=16 GB, rm=0
-# - M2-M5+ (chip_gen>=2): bc=1, sbm=0x100, nan=1,1, pi=1, rgb32=0, mlc=0, uat=0, rsc=0, gotg.exe, draw=3 on >=16 GB, rm=0
+# - M1 (chip_gen=1): bc=1, sbm=0x100, nan=0,0, pi=0, rgb32=0, mlc/uat/rsc/ffn=<unset>, gotg.exe, draw=3 on >=16 GB, rm=0
+# - M2-M5+ (chip_gen>=2): bc=1, sbm=0x100, nan=1,1, pi=1, rgb32=0, mlc/uat/rsc/ffn=<unset>, gotg.exe, draw=3 on >=16 GB, rm=0
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 for gen in 2 3 4 5; do
   out=$(run_env "$gen" 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62)
-  test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+  test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 done
 
 # Per-stage BC, runtime guard, RGB32, and missing-dylib opt-outs & non-colliding cache tags.
 mkdir -p "$tmp/empty-kit"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_STAGE_BC=0)
-test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 SIL_STAGE_BC=0 MW4_IR_FLUSH_FRAG_NAN=0)
+test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.ffn0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_RUNTIME_GUARD=0)
-test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=0 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.mlc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=0 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_RUNTIME_ARM64=0)
-test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=0 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.mlc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=0 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 TEST_KIT="$tmp/empty-kit")
-test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=0 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.mlc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=0 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_BC_STAGE_MASK=0x104 MW4_D3DM_RGB32_TYPED_BUFFERS=1)
-test "$out" = "mtl=1 bc=1 sbm=0x104 nan=0,0 pi=0 rgb32=1 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm104.nan00.pi0.rgb1.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x104 nan=0,0 pi=0 rgb32=1 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm104.nan00.pi0.rgb1.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 3 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 SIL_SAMPLE_NAN_STAGE_MASK=0x004)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm004.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm004.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 
 # SIL_MTLFX_REACTIVE_MODE defaults to 0 when MetalFX & mw4-runtime are active;
 # explicit 0|1|2|off|unset|auto overrides work cleanly (2/off/unset/invalid leave Apple's default untouched),
 # MetalFX=0 and runtime-off unset it, and cache suffix is untouched (runtime-only knob).
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_MTLFX_REACTIVE_MODE=1)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=1 srm=1 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=1 srm=1 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_MTLFX_REACTIVE_MODE=auto)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 for off_rm in 2 off unset 3 bogus; do
   out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_MTLFX_REACTIVE_MODE="$off_rm")
-  test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+  test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
   out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 SIL_MTLFX_REACTIVE_MODE="$off_rm")
-  test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+  test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 done
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 SIL_MTLFX_REACTIVE_MODE=1)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=1 srm=1 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=1 srm=1 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_MTLFX_REACTIVE_MODE=off SIL_MTLFX_REACTIVE_MODE=0)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_METALFX=0 SIL_MTLFX_REACTIVE_MODE=0)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_RUNTIME_GUARD=0 SIL_MTLFX_REACTIVE_MODE=0)
-test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=0 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.mlc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=0 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 
-# Wave A2 IR defaults (D3DM_MIN_LOD_CLAMP=0, SIL_IR_UNALIGNED_TYPED=0, SIL_IR_REDUCE_SINCOS=0) + =1/=off/opt-in overrides.
+# Opt-in IR overrides (D3DM_MIN_LOD_CLAMP, SIL_IR_UNALIGNED_TYPED, SIL_IR_REDUCE_SINCOS, MW4_IR_FLUSH_FRAG_NAN) stay unset by default and isolate caches when set.
+out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=1 SIL_IR_UNALIGNED_TYPED=1 SIL_IR_REDUCE_SINCOS=1)
 test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc1.uat1.rsc1.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
-out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=off SIL_IR_UNALIGNED_TYPED=off SIL_IR_REDUCE_SINCOS=off)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
-out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_METAL4_OPT=0)
+out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_IR_FLUSH_FRAG_NAN=0)
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.ffn0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_IR_FLUSH_FRAG_NAN=1)
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.ffn1.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 MW4_IR_FLUSH_FRAG_NAN=0)
 test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
-out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 SIL_METAL4_OPT=0)
+out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 SIL_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_REDUCE_SINCOS=0 SIL_IR_FLUSH_FRAG_NAN=1)
 test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 D3DM_LOD_BIAS=0)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.ldb0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.ldb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COHERENT_MASK=0x100)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.ftu0.coh100.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.uat0.rsc0.ftu0.coh100.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 SIL_IR_COMPAT_CLEAR_MASK=0x200)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.cm200.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.cm200.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 SIL_IR_COMPAT_CLEAR_MASK=0x600 SIL_IR_COMPAT_STAGE_MASK=0x0fe)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.cm600.cms0fe.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.cm600.cms0fe.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 SIL_IR_COMPAT_CLEAR_MASK=0x200 SIL_IR_COMPAT_STAGE_MASK=0x1ff)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.cm200.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.cm200.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 SIL_IR_COMPAT_CLEAR_MASK=0)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
-out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_RUNTIME_GUARD=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)
-test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=0 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.mlc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_RUNTIME_GUARD=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_FLUSH_FRAG_NAN=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)
+test "$out" = "mtl=1 bc=1 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=0 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 
 # RAM & FG-aware drawables:
 # - 3 on ALL >=16 GB Macs (prevents PresentMTL4 nextDrawable half-FPS stall if FG is toggled ON in-game);
 # - 2 on <=12 GB (8 GB / 12 GB) Macs when FG is off (3 if MW4_DLSS_FG=1 with Metal 4 + MetalFX);
 # - Explicit MW4_CA_DRAWABLES=2|3 wins over MW4_MAX_DRAWABLES=2|3.
 out=$(run_env 1 8 D3DMetal-4.0b4 MW4_OS_BUILD=26C62)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 12 D3DMetal-4.0b4 MW4_OS_BUILD=26C62)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 8 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_DLSS_FG=1)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 8 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_DLSS_FG=1 MW4_D3DM_MTL4=0)
-test "$out" = "mtl=0 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl0.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=0 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl0.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 4 24 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 TEST_GPU_TIER=2)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 3 36 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 TEST_GPU_TIER=3)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 3 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 TEST_GPU_TIER=3)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 3 36 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 TEST_GPU_TIER=3 MW4_DLSS_FG=0)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 3 36 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 TEST_GPU_TIER=3 MW4_D3DM_MTL4=0)
-test "$out" = "mtl=0 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl0.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=0 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl0.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 3 36 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 TEST_GPU_TIER=3 MW4_METALFX=0)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=off srm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_DLSS_FG=1)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_DLSS_FG=1 MW4_D3DM_MTL4=0)
-test "$out" = "mtl=0 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl0.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=0 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl0.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 8 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_CA_DRAWABLES=3 MW4_MAX_DRAWABLES=2)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_CA_DRAWABLES=2 MW4_MAX_DRAWABLES=3)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 3 36 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 TEST_GPU_TIER=3 MW4_CA_DRAWABLES=auto MW4_MAX_DRAWABLES=2)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 1 8 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_CA_DRAWABLES=auto MW4_MAX_DRAWABLES=3)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 
 # Explicit 'auto' values normalize cleanly and never leak into env vars or cache suffix.
 out=$(run_env 3 24 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 TEST_GPU_TIER=3 MW4_D3DM_MTL4=auto MW4_D3DM_SAMPLE_NAN_TO_ZERO=auto MW4_D3DM_FLUSH_POS_INF_TO_NAN=auto MW4_CA_DRAWABLES=auto)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 
 # Split cache tags: (1,0), (0,1), (0,0), (1,1), pi0 vs pi1, rgb0 vs rgb1, ov tag, GPTK version tag, OS build tag never collide.
 out10=$(run_env 2 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_D3DM_FLUSH_POS_INF_TO_NAN=0)
@@ -322,32 +328,32 @@ out00=$(run_env 2 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_D3DM_SAMPLE_NAN_TO_ZE
 outpi0=$(run_env 2 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_D3DM_POSITION_INVARIANCE=0)
 outov=$(run_env 2 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_D3DM_EXE_OVERRIDE=sp26-cod.exe)
 outb5=$(run_env 2 16 D3DMetal-4.0b5 MW4_OS_BUILD=26C62)
-test "$out10" = "mtl=1 bc=1 sbm=0x100 nan=1,0 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan10.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
-test "$out01" = "mtl=1 bc=1 sbm=0x100 nan=0,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan01.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
-test "$out00" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
-test "$outpi0" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
-test "$outov" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=sp26-cod.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.ovsp26codexe.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
-test "$outb5" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b5.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out10" = "mtl=1 bc=1 sbm=0x100 nan=1,0 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan10.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out01" = "mtl=1 bc=1 sbm=0x100 nan=0,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan01.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out00" = "mtl=1 bc=1 sbm=0x100 nan=0,0 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$outpi0" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$outov" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=sp26-cod.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.ovsp26codexe.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$outb5" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.g40b5.os26C62 air=<unset> re=<unset> hoist=<unset>"
 
 # MW4_D3DM_FAST_IR=1 disables bounds/sbm/NaN/Inf/PI/RGB32 by default while respecting explicit individual overrides.
 out=$(run_env 4 24 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_D3DM_FAST_IR=1)
-test "$out" = "mtl=1 bc=0 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc0.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=0 sbm=<unset> nan=0,0 pi=0 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc0.nan00.pi0.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 4 24 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_D3DM_FAST_IR=1 MW4_D3DM_POSITION_INVARIANCE=1)
-test "$out" = "mtl=1 bc=0 sbm=<unset> nan=0,0 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc0.nan00.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=0 sbm=<unset> nan=0,0 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc0.nan00.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 
 # OS build sanitization, empty OS build, empty GPTK version, ambient LLVM unset hygiene, opt-in LLVM, Metal 3, custom cache suffix.
 out=$(run_env 2 16 D3DMetal-4.0b4 MW4_OS_BUILD="26C-62 / !@#")
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 2 16 "" MW4_OS_BUILD="")
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 5 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1)
-test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 5 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_D3DM_BOUNDS_CHECK=0 MW4_AGX3_HOIST=1 MW4_MAX_DRAWABLES=2)
-test "$out" = "mtl=1 bc=0 sbm=<unset> nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc0.nan11.pi1.rgb0.mlc0.uat0.rsc0.hoist1.g40b4.os26C62 air=<unset> re=<unset> hoist=1"
+test "$out" = "mtl=1 bc=0 sbm=<unset> nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc0.nan11.pi1.rgb0.hoist1.g40b4.os26C62 air=<unset> re=<unset> hoist=1"
 out=$(run_env 5 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_D3DM_BOUNDS_CHECK=0 MW4_METALFE_REASSOCIATE=1 MW4_MAX_DRAWABLES=2)
-test "$out" = "mtl=1 bc=0 sbm=<unset> nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc0.nan11.pi1.rgb0.mlc0.uat0.rsc0.reassoc1.g40b4.os26C62 air=<unset> re=1 hoist=<unset>"
+test "$out" = "mtl=1 bc=0 sbm=<unset> nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=2 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl1.bc0.nan11.pi1.rgb0.reassoc1.g40b4.os26C62 air=<unset> re=1 hoist=<unset>"
 out=$(run_env 5 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_D3DM_MTL4=0)
-test "$out" = "mtl=0 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl0.bc1.sbm100.nan11.pi1.rgb0.mlc0.uat0.rsc0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
+test "$out" = "mtl=0 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.crossarch.mtl0.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62 air=<unset> re=<unset> hoist=<unset>"
 out=$(run_env 5 16 D3DMetal-4.0b4 MW4_OS_BUILD=26C62 MW4_CACHE_SUFFIX=io.siliconium.mw4.custom)
 test "$out" = "mtl=1 bc=1 sbm=0x100 nan=1,1 pi=1 rgb32=0 ov=gotg.exe draw=3 rt=1 rm=0 srm=0 cache=io.siliconium.mw4.custom air=<unset> re=<unset> hoist=<unset>"
 echo 'PASS MW4 chip-aware M1/M2-M5+ D3DMetal guards, per-stage BC (0x100), default SIL_MTLFX_REACTIVE_MODE=0, RGB32=0, >=16 GB drawables=3, opt-in IR tags, FAST_IR, and split caches'

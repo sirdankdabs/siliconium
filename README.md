@@ -92,7 +92,7 @@ Choose the full installation folder. Use these files to identify it.
 | Call of Duty 4 (CoD4X) | `iw3mp.exe`, `main/`, `zone/` |
 | Infinite Warfare (IW7-Mod) | `iw7_ship.exe`, `common.ff`, `main/` |
 | Modern Warfare Remastered (Horizon MW) | `h1_mp64_ship.exe`, `main/` or `zone/` *(HMW Launcher 2.x built in)* |
-| Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe`, plus `_StartGame.bat` if required by your build. Siliconium installs missing copies of `version.dll`, `Bots.gsc`, and the in-game Bot Manager pause-menu addon when you play. Driverless 1.44 can use FEX. Builds 1.64 and 1.67 with a driver need a local GPTK 4 import. |
+| Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe`, plus `_StartGame.bat` if required by your build. Siliconium installs missing copies of `version.dll`, `Bots.gsc`, and the in-game Bot Manager pause-menu addon when you play. Requires macOS 27+ and a full local GPTK 4 import (with CrossArchitecture). |
 | Black Ops III (BOIII / Ezz) | `BlackOps3.exe`, `zone/` *(use Ezz’s launcher)* |
 | Call of Duty, United Offensive, CoD 2 | `CoDSP.exe`, `CoDUOSP.exe`, `CoD2SP_s.exe` or `CoD2SP.exe` |
 | CoD 4, World at War, MW2, MW3 | `iw3sp.exe`, `CoDWaW.exe`, `iw4sp.exe`, `iw5sp.exe` |
@@ -108,13 +108,13 @@ Choose the full installation folder. Use these files to identify it.
 
 ## macOS compatibility
 
-**Black Ops: Cold War, Black Ops 6 and Modern Warfare 4 require macOS 27 or later.** On macOS 15 and 26, the other games below can use Rosetta 2 with [Game Porting Toolkit 4](https://developer.apple.com/games/game-porting-toolkit/) (GPTK 4).
+**Warzone (IW8-Mod), Black Ops: Cold War, Black Ops 6 and Modern Warfare 4 require macOS 27 or later.** On macOS 15 and 26, Modern Warfare (2019) and Black Ops 7 can use Rosetta 2 with [Game Porting Toolkit 4](https://developer.apple.com/games/game-porting-toolkit/) (GPTK 4).
 
 | Game | macOS 15 and 26 | macOS 27+ |
 |:---|:---|:---|
-| Modern Warfare (2019) | Rosetta 2 | **Rosetta 2** or CrossArch |
-| Warzone · Verdansk 1.44 | Rosetta 2 or FEX | **Rosetta 2**, CrossArch or FEX |
-| Warzone · Caldera 1.64 | Rosetta 2 | **Rosetta 2** or CrossArch |
+| Modern Warfare (2019) | Rosetta 2 | **CrossArch** (Steam) · **Rosetta 2** or CrossArch (Offline) |
+| Warzone · Verdansk 1.44 (IW8-Mod) | Unavailable | **CrossArch** only |
+| Warzone · Caldera 1.64 (IW8-Mod) | Unavailable | **CrossArch** only |
 | Black Ops: Cold War | Unavailable | **CrossArch** only |
 | Black Ops 6 | Unavailable | **CrossArch** only |
 | Black Ops 7 | Rosetta 2 | **CrossArch** or Rosetta 2 |
@@ -122,10 +122,10 @@ Choose the full installation folder. Use these files to identify it.
 
 To enable CrossArch on macOS 27+, import the full GPTK 4 disk image once in any supported game’s settings. **Automatic** then selects the engine in **bold**.
 
-**Why macOS 27+ is required for Cold War, Black Ops 6 and Modern Warfare 4:** Apple’s `CrossArchitecture.framework` requires macOS 27+ (`minos 27.0`), and these three titles rely on Wine 12 ARM64EC kernel support (`Randgrid.sys`) and/or CrossArch JIT single-step and instruction-rewrite hooks that Rosetta 2 does not expose.  
-**Why MW2019, Warzone and Black Ops 7 also run on macOS 15–26:** Apple’s `D3DMetal.framework` supports macOS 14+ (`minos 14.0`), so those titles run under Rosetta 2 with Wine 11 x86_64 and Metal 3 on macOS 15–26, and can also use CrossArch + Metal 4 on macOS 27+.
+**Why macOS 27+ is required for Warzone (IW8-Mod), Cold War, Black Ops 6 and Modern Warfare 4:** Apple’s `CrossArchitecture.framework` requires macOS 27+ (`minos 27.0`), and these titles rely on Wine 12 ARM64EC kernel support (`Randgrid.sys` / `brynhildr.sys`), Metal Direct scanout, and/or CrossArch JIT single-step and instruction-rewrite hooks that Rosetta 2 does not expose.  
+**Why MW2019 and Black Ops 7 also run on macOS 15–26:** Apple’s `D3DMetal.framework` supports macOS 14+ (`minos 14.0`), so those titles can run under Rosetta 2 with Wine 11 x86_64 and Metal 3 on macOS 15–26, and use CrossArch on macOS 27+.
 
-CrossArch is experimental for MW2019 and Warzone. Driverless builds of Verdansk 1.44 can also use FEX + Mullion without GPTK 4. [Engine setup](docs/SETUP.md#graphics-and-engines)
+CrossArch is experimental for MW2019 Offline (1.67); Steam MW2019 and Warzone (IW8-Mod) use CrossArch with Metal Direct scanout by default on macOS 27+. [Engine setup](docs/SETUP.md#graphics-and-engines)
 
 ## Games and performance
 
@@ -149,14 +149,14 @@ CrossArch is experimental for MW2019 and Warzone. Driverless builds of Verdansk 
 | **Modern Warfare Remastered** (2016) | Horizon MW · Steam · Offline | **150–160** | Campaign, Multiplayer and HMW Launcher 2.x |
 | **WWII** (2017) | Steam · Offline | **70–78** | Campaign, Multiplayer and Nazi Zombies |
 | **Black Ops 4** (2018) | Battle.net · Shield | **≈62** | 1080p scale. Offline Zombies, Multiplayer and Blackout |
-| **Modern Warfare** (2019) | Offline · IW8-Mod | **68.6**&nbsp;/&nbsp;**72.0** | 1080p campaign / local bots. Warzone below |
+| **Modern Warfare** (2019) | Steam · Offline · IW8-Mod | **68.6**&nbsp;/&nbsp;**72.0** | 1080p campaign / local bots. Warzone below |
 | **MW2 Campaign Remastered** (2020) | Battle.net · H2-Mod · Offline | **≈100** | Campaign and offline file check |
 | **Black Ops: Cold War** (2020) | Offline · T9 Mod | **79–84** | 1080p with CrossArch, MetalFX and T9 Mod Manager |
 | **Black Ops 6** (2024) | Offline | **50** | 1080p campaign with CrossArch and MetalFX |
 | **Black Ops 7** (2025) | Kronos in Steam Library | **36.0** | 1080p Zombies sample. Select packs and languages |
 | **Modern Warfare 4** (2026) | Offline | **34.5–37.3** | 1080p campaign with CrossArch and MetalFX |
 
-**Warzone on IW8-Mod** averaged **87.6 FPS** in [Verdansk](docs/assets/warzone-verdansk.jpg) and **58.8 FPS** in [Caldera](docs/assets/warzone-caldera.jpg) at 1080p. Each map has its own settings and shader cache.
+**Warzone on IW8-Mod** (macOS 27+ CrossArch) averaged **87.6 FPS** in [Verdansk](docs/assets/warzone-verdansk.jpg) at 1080p with Metal Direct scanout; an earlier Caldera 1.64 test averaged **58.8 FPS** in [Caldera](docs/assets/warzone-caldera.jpg). Each build has its own CrossArch prefix, settings and shader cache.
 
 <details>
 <summary><b>Test conditions, game modes and known limits</b></summary>
@@ -167,7 +167,7 @@ CrossArch is experimental for MW2019 and Warzone. Driverless builds of Verdansk 
 
 **Modern Warfare Remastered.** The player reported 150–160 FPS. Resolution and graphics settings were not recorded.
 
-**Modern Warfare (2019) and Warzone.** Each average covers about two minutes at 1080p on a 16 GB M1 Pro. Rosetta 2 ran Fog of War, Hackney Yard with three bots and Caldera 1.64 at Industrial Docks. CrossArch ran Verdansk 1.44 at Karst Bridge. Stutters can occur. Caldera can lose the 3D scene while the HUD stays visible. Warzone gameplay on 1.67 is unverified.
+**Modern Warfare (2019) and Warzone.** Each average covers about two minutes at 1080p on a 16 GB M1 Pro. MW2019 Offline ran Fog of War and Hackney Yard with three bots on Rosetta 2; CrossArch ran Verdansk 1.44 at Karst Bridge (the earlier Caldera 1.64 sample at Industrial Docks predates IW8-Mod moving exclusively to macOS 27+ CrossArch). Stutters can occur. Caldera can lose the 3D scene while the HUD stays visible. Warzone gameplay on 1.67 is unverified.
 
 **Black Ops: Cold War.** The Die Maschine figures come from 1080p Zombies play on a 16 GB M1 Pro with CrossArch, Metal 4 and MetalFX Temporal (Quality), standalone or alongside T9 Mod Manager. Menus pace at 60 FPS and inactive windows drop to 15 FPS via Siliconium’s Reflex sleep hook.
 
