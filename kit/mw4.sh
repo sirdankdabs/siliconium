@@ -1927,11 +1927,8 @@ mw4_tune_profiles() {
 
   my @existing_audio = find_config_files('audio');
   my $profile_stamp = "$prefix/.sil-mw4-profile-preset-v1";
-  my $had_profile_stamp = (-e $profile_stamp || -l $profile_stamp) ? 1 : 0;
-  my $had_legacy_prefix_aim = (-e "$prefix/.sil-mw4-aim-auto-v1" || -l "$prefix/.sil-mw4-aim-auto-v1") ? 1 : 0;
   my $aim_per_profile_marker = "$prefix/.sil-mw4-aim-per-profile-v1";
   my $had_per_profile_marker = (-e $aim_per_profile_marker || -l $aim_per_profile_marker) ? 1 : 0;
-  my $had_earlier_prefix = ($had_profile_stamp || $had_legacy_prefix_aim || $previous ne '') ? 1 : 0;
   if ($perf_tune ne '0' && !-e $preset_v1 && !-e $profile_stamp && !-l $profile_stamp) {
     my $snap_audio = (ref($snap_data->{audio}) eq 'HASH') ? $snap_data->{audio} : undef;
     my (%old_audio, %new_audio, %direct_audio);
@@ -1963,12 +1960,12 @@ mw4_tune_profiles() {
     }
   }
 
-  # Track MW4_AIM_INPUT=auto per profile directory ($profile_dir/.sil-mw4-aim-auto-v1)
-  # so brand-new profiles (including Launch #1 -> Launch #2 deferral and second
-  # profiles in the same prefix) enable controller aiming once when a gamepad is
-  # connected, while preserving deliberate Mouse & Keyboard choices on existing
-  # profiles during upgrades from earlier releases.
-  my $preserve_existing_on_upgrade = (!$had_per_profile_marker && $had_earlier_prefix) ? 1 : 0;
+  # Track MW4_AIM_INPUT=auto per profile directory ($profile_dir/.sil-mw4-aim-auto-v1).
+  # Require positive evidence ($had_per_profile_marker == 1) that a profile was newly
+  # created after per-profile tracking started before auto-flipping EnableGamepad@0,
+  # so any profile already present on upgrade (including unstamped MW4_PERF_TUNE=0
+  # Mouse & Keyboard profiles) is preserved untouched.
+  my $preserve_existing_on_upgrade = !$had_per_profile_marker ? 1 : 0;
   my %audio_by_dir;
   for my $fp (@existing_audio) {
     (my $pdir = $fp) =~ s{/[^/]+$}{};
@@ -2410,13 +2407,56 @@ mw4_launch() {
   local crt_prefix="C:\\mw4" mw4_gameinput_ov="" mw4_base_ov="" mw4_user_ov="${WINEDLLOVERRIDES:-}"
   [ -n "$sp26_sub" ] && crt_prefix="C:\\mw4\\${sp26_sub}"
   if [ "${MW4_DISABLE_GAMEINPUT:-1}" != 0 ]; then
-    mw4_gameinput_ov="*gameinputredist=d;gameinputredist=d;gameinput=d;"
+    mw4_gameinput_ov="*gameinputredist=d;gameinputredist=d;gameinput=d;*gameinput=d;"
+    if [ -n "$mw4_user_ov" ]; then
+      local _ov_rem="${mw4_user_ov};" _ov_ent="" _ov_lhs="" _ov_rhs="" _ov_mrem="" _ov_mod="" _ov_base="" _ov_kept="" _ov_out=""
+      while [ -n "$_ov_rem" ]; do
+        _ov_ent=${_ov_rem%%;*}
+        _ov_rem=${_ov_rem#*;}
+        [ -n "$_ov_ent" ] || continue
+        case "$_ov_ent" in
+          *=*)
+            _ov_lhs=${_ov_ent%%=*}
+            _ov_rhs=${_ov_ent#*=}
+            _ov_mrem="${_ov_lhs},"
+            _ov_kept=""
+            while [ -n "$_ov_mrem" ]; do
+              _ov_mod=${_ov_mrem%%,*}
+              _ov_mrem=${_ov_mrem#*,}
+              _ov_base=$_ov_mod
+              _ov_base=${_ov_base#"${_ov_base%%[![:space:]]*}"}
+              _ov_base=${_ov_base%"${_ov_base##*[![:space:]]}"}
+              _ov_base=${_ov_base##*\\}
+              _ov_base=${_ov_base##*/}
+              _ov_base=${_ov_base##*:}
+              while [ "${_ov_base#\*}" != "$_ov_base" ]; do _ov_base=${_ov_base#\*}; done
+              case "$_ov_base" in
+                *.[dD][lL][lL]) _ov_base=${_ov_base%.[dD][lL][lL]} ;;
+              esac
+              case "$_ov_base" in
+                [gG][aA][mM][eE][iI][nN][pP][uU][tT]|[gG][aA][mM][eE][iI][nN][pP][uU][tT][rR][eE][dD][iI][sS][tT])
+                  continue
+                  ;;
+              esac
+              [ -n "$_ov_mod" ] || continue
+              _ov_kept="${_ov_kept:+${_ov_kept},}${_ov_mod}"
+            done
+            [ -n "$_ov_kept" ] && _ov_out="${_ov_out:+${_ov_out};}${_ov_kept}=${_ov_rhs}"
+            ;;
+          *)
+            _ov_out="${_ov_out:+${_ov_out};}${_ov_ent}"
+            ;;
+        esac
+      done
+      mw4_user_ov="$_ov_out"
+    fi
   fi
   mw4_base_ov="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;${mw4_gameinput_ov}nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
   while [ "${mw4_user_ov#;}" != "$mw4_user_ov" ]; do mw4_user_ov=${mw4_user_ov#;}; done
   while [ "${mw4_user_ov%;}" != "$mw4_user_ov" ]; do mw4_user_ov=${mw4_user_ov%;}; done
   # Preserve unrelated incoming WINEDLLOVERRIDES entries while keeping
-  # Siliconium's required runtime overrides last (Wine loadorder is last-entry-wins).
+  # Siliconium's required runtime overrides last (Wine loadorder is last-entry-wins;
+  # path-qualified and wildcard GameInput entries are stripped when MW4_DISABLE_GAMEINPUT!=0).
   export WINEDLLOVERRIDES="${mw4_user_ov:+${mw4_user_ov};}${mw4_base_ov}"
 
   # 1. Initialize isolated Native ARM64 CrossArchitecture prefix (one-time).

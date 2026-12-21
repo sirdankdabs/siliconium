@@ -50,7 +50,11 @@
 
 /* Callbacks implemented in dx12-reflex-sleep.c (hidden visibility). */
 __attribute__((visibility("hidden")))
-extern uint64_t dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t submit_ns);
+extern uint64_t dx12_reflex_get_active_present_id(void);
+__attribute__((visibility("hidden")))
+extern uint64_t dx12_reflex_on_gpu_present_submitted_ex(uint64_t submit_seq,
+                                                         uint64_t submit_ns,
+                                                         uint64_t explicit_present_id);
 __attribute__((visibility("hidden")))
 extern void dx12_reflex_on_gpu_present_completed_gen(uint64_t submit_seq,
                                                      uint64_t inflight_gen,
@@ -480,9 +484,11 @@ static void mtl4_mark_wait_queue(id queue)
 {
     if (queue == nil) return;
     atomic_store_explicit(&g_mtl4_present_seen, 1ULL, memory_order_release);
+    uint64_t pid = dx12_reflex_get_active_present_id();
+    NSNumber *marker = [NSNumber numberWithUnsignedLongLong:pid];
 
     os_unfair_lock_lock(&g_mtl4_wait_lock);
-    objc_setAssociatedObject(queue, &kMtl4WaitAssocKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    objc_setAssociatedObject(queue, &kMtl4WaitAssocKey, marker, OBJC_ASSOCIATION_RETAIN);
     os_unfair_lock_unlock(&g_mtl4_wait_lock);
 }
 
@@ -497,10 +503,12 @@ static int mtl4_peek_wait_queue(id queue)
     return found;
 }
 
-static int mtl4_consume_wait_queue(id queue)
+static int mtl4_consume_wait_queue(id queue, uint64_t *present_id_out)
 {
+    if (present_id_out) *present_id_out = 0ULL;
     if (queue == nil) return 0;
     int found = 0;
+    uint64_t pid = 0ULL;
     id prev = nil;
 
     os_unfair_lock_lock(&g_mtl4_wait_lock);
@@ -510,7 +518,10 @@ static int mtl4_consume_wait_queue(id queue)
         found = 1;
     }
     os_unfair_lock_unlock(&g_mtl4_wait_lock);
-    (void)prev;
+    if (found && [prev isKindOfClass:[NSNumber class]]) {
+        pid = [(NSNumber *)prev unsignedLongLongValue];
+    }
+    if (present_id_out) *present_id_out = pid;
     return found;
 }
 
@@ -561,7 +572,8 @@ static void m4_swizzled_commit_count_options(id self, SEL _cmd,
     }
 
     id useOpts = options;
-    int is_present = (count > 0U) ? mtl4_consume_wait_queue(self) : 0;
+    uint64_t marker_pid = 0ULL;
+    int is_present = (count > 0U) ? mtl4_consume_wait_queue(self, &marker_pid) : 0;
 
     if (is_present && count > 0U) {
         if (useOpts == nil && g_cls_mtl4_commit_options != Nil) {
@@ -570,7 +582,7 @@ static void m4_swizzled_commit_count_options(id self, SEL _cmd,
         if (useOpts != nil && [useOpts respondsToSelector:g_sel_addFeedbackHandler]) {
             uint64_t now = now_uptime_ns();
             uint64_t seq = atomic_fetch_add_explicit(&g_submit_seq, 1ULL, memory_order_acq_rel);
-            uint64_t gen = dx12_reflex_on_gpu_present_submitted(seq, now);
+            uint64_t gen = dx12_reflex_on_gpu_present_submitted_ex(seq, now, marker_pid);
             __block atomic_int fired = 0;
             void (^fbBlock)(id) = ^(id fb) {
                 if (atomic_exchange_explicit(&fired, 1, memory_order_acq_rel) != 0) return;
@@ -770,16 +782,20 @@ static void mtl3_mark_present_cb(id cb)
 {
     if (cb == nil) return;
     atomic_store_explicit(&g_mtl3_present_seen, 1ULL, memory_order_release);
+    uint64_t pid = dx12_reflex_get_active_present_id();
+    NSNumber *marker = [NSNumber numberWithUnsignedLongLong:pid];
 
     os_unfair_lock_lock(&g_mtl3_tag_lock);
-    objc_setAssociatedObject(cb, &kMtl3PresentAssocKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    objc_setAssociatedObject(cb, &kMtl3PresentAssocKey, marker, OBJC_ASSOCIATION_RETAIN);
     os_unfair_lock_unlock(&g_mtl3_tag_lock);
 }
 
-static int mtl3_consume_present_cb(id cb)
+static int mtl3_consume_present_cb(id cb, uint64_t *present_id_out)
 {
+    if (present_id_out) *present_id_out = 0ULL;
     if (cb == nil) return 0;
     int found = 0;
+    uint64_t pid = 0ULL;
     id prev = nil;
 
     os_unfair_lock_lock(&g_mtl3_tag_lock);
@@ -789,7 +805,10 @@ static int mtl3_consume_present_cb(id cb)
         found = 1;
     }
     os_unfair_lock_unlock(&g_mtl3_tag_lock);
-    (void)prev;
+    if (found && [prev isKindOfClass:[NSNumber class]]) {
+        pid = [(NSNumber *)prev unsignedLongLongValue];
+    }
+    if (present_id_out) *present_id_out = pid;
     return found;
 }
 
@@ -868,10 +887,11 @@ static void m3_swizzled_commit(id self, SEL _cmd)
     if (!orig) return;
 
     if (!is_super) {
-        if (mtl3_consume_present_cb(self)) {
+        uint64_t marker_pid = 0ULL;
+        if (mtl3_consume_present_cb(self, &marker_pid)) {
             uint64_t now = now_uptime_ns();
             uint64_t seq = atomic_fetch_add_explicit(&g_submit_seq, 1ULL, memory_order_acq_rel);
-            uint64_t gen = dx12_reflex_on_gpu_present_submitted(seq, now);
+            uint64_t gen = dx12_reflex_on_gpu_present_submitted_ex(seq, now, marker_pid);
             [(id<MTLCommandBuffer>)self addCompletedHandler:^(id<MTLCommandBuffer> b) {
                 uint64_t gs_ns = sec_to_ns_checked(b.GPUStartTime);
                 uint64_t ge_ns = sec_to_ns_checked(b.GPUEndTime);

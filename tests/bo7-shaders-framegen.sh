@@ -552,11 +552,19 @@ test "$out" = "bc=1 nan=0,0 rgb=1 mlc=0 uat=0 rsc=0 sbm=<unset> rm=<unset> air=<
 out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 BO7_METAL4_OPT=0)
 test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.mlc0.os26C62 fg=0"
 
-# Explicit NaN/Inf overrides and OS build sanitization work in both paths.
+# Explicit NaN/Inf overrides (including asymmetric 1,0 vs 0,1 split) and OS build sanitization work in both paths.
 out=$(run_ca_env 2 1 BO7_OS_BUILD="26C-62 / !@#" BO7_D3DM_SAMPLE_NAN_TO_ZERO=0 BO7_D3DM_FLUSH_POS_INF_TO_NAN=0)
 test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb0.mlc0.os26C62 fg=0"
+out=$(run_ca_env 2 1 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=1 BO7_D3DM_FLUSH_POS_INF_TO_NAN=0)
+test "$out" = "bc=1 nan=1,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.rgb0.mlc0.os26C62 fg=0"
+out=$(run_ca_env 2 1 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=0 BO7_D3DM_FLUSH_POS_INF_TO_NAN=1)
+test "$out" = "bc=1 nan=0,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.fnan1.rgb0.mlc0.os26C62 fg=0"
 out=$(run_ros_env 2 1 BO7_OS_BUILD="" BO7_D3DM_SAMPLE_NAN_TO_ZERO=0 BO7_D3DM_FLUSH_POS_INF_TO_NAN=0)
 test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1 fg=0"
+out=$(run_ros_env 2 1 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=1 BO7_D3DM_FLUSH_POS_INF_TO_NAN=0)
+test "$out" = "bc=1 nan=1,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.snan1.os26C62 fg=0"
+out=$(run_ros_env 2 1 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=0 BO7_D3DM_FLUSH_POS_INF_TO_NAN=1)
+test "$out" = "bc=1 nan=0,1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.fnan1.os26C62 fg=0"
 
 # Explicit opt-in for LLVM/Bridgeplay/RGB32 isolates cache
 out=$(run_ca_env 5 2 BO7_OS_BUILD=26C62 BO7_AGX3_HOIST=1 BO7_CROSSARCH_BRIDGEPLAY=2)

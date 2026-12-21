@@ -1638,8 +1638,12 @@ REG
   if [ "${BO7_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$BO7_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
   if [ "${BO7_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$BO7_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
   local nat_cache_tag="mtl${D3DM_MTL4}.bc${D3DM_BOUNDS_CHECK}"
-  if [ "$D3DM_SAMPLE_NAN_TO_ZERO" != "0" ] || [ "$D3DM_FLUSH_POS_INF_TO_NAN" != "0" ]; then
+  if [ "$D3DM_SAMPLE_NAN_TO_ZERO" != "0" ] && [ "$D3DM_FLUSH_POS_INF_TO_NAN" != "0" ]; then
     nat_cache_tag="${nat_cache_tag}.nan1"
+  elif [ "$D3DM_SAMPLE_NAN_TO_ZERO" != "0" ]; then
+    nat_cache_tag="${nat_cache_tag}.snan1"
+  elif [ "$D3DM_FLUSH_POS_INF_TO_NAN" != "0" ]; then
+    nat_cache_tag="${nat_cache_tag}.fnan1"
   fi
   if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
     nat_cache_tag="${nat_cache_tag}.opt1"
@@ -2257,8 +2261,12 @@ REG
   if [ "$eff_stage_bc" = "1" ]; then
     ca_cache_tag="${ca_cache_tag}.sbm${eff_sbm_tag}"
   fi
-  if [ "$D3DM_SAMPLE_NAN_TO_ZERO" != "0" ] || [ "$D3DM_FLUSH_POS_INF_TO_NAN" != "0" ]; then
+  if [ "$D3DM_SAMPLE_NAN_TO_ZERO" != "0" ] && [ "$D3DM_FLUSH_POS_INF_TO_NAN" != "0" ]; then
     ca_cache_tag="${ca_cache_tag}.nan1"
+  elif [ "$D3DM_SAMPLE_NAN_TO_ZERO" != "0" ]; then
+    ca_cache_tag="${ca_cache_tag}.snan1"
+  elif [ "$D3DM_FLUSH_POS_INF_TO_NAN" != "0" ]; then
+    ca_cache_tag="${ca_cache_tag}.fnan1"
   fi
   if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
     ca_cache_tag="${ca_cache_tag}.opt1"

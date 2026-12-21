@@ -250,14 +250,17 @@ typedef kern_return_t (*bo6_vm_protect_fn)(vm_map_t, mach_vm_address_t, mach_vm_
 typedef kern_return_t (*bo6_vm_write_fn)(vm_map_t, mach_vm_address_t, vm_offset_t,
                                          mach_msg_type_number_t);
 typedef void (*bo6_icache_inval_fn)(void *, size_t);
+typedef void (*bo6_patch_fatal_fn)(const char *reason, uint64_t addr, kern_return_t kr);
 
 static int safe_read(uint64_t addr, void *dst, size_t sz);
+static void bo6_patch_fatal_abort(const char *reason, uint64_t addr, kern_return_t kr);
 static Bo6PatchStatus patch_bytes_with_ops(uint64_t addr, const uint8_t *bytes, size_t len,
                                            int is_exec,
                                            bo6_vm_read_fn fn_read,
                                            bo6_vm_protect_fn fn_protect,
                                            bo6_vm_write_fn fn_write,
-                                           bo6_icache_inval_fn fn_icache);
+                                           bo6_icache_inval_fn fn_icache,
+                                           bo6_patch_fatal_fn fn_fatal);
 static Bo6PatchStatus patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len, int is_exec);
 static int read_pe_export_name_and_size(uint64_t base, char *out_name, size_t out_sz, uint32_t *out_img_sz);
 static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, const char *target);
@@ -331,12 +334,27 @@ static int safe_read(uint64_t addr, void *dst, size_t sz)
                                   (mach_vm_address_t)dst, &got) == KERN_SUCCESS && got == sz;
 }
 
+static void bo6_patch_fatal_abort(const char *reason, uint64_t addr, kern_return_t kr)
+{
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf),
+                     "[bo6-ca] FATAL: %s (addr=0x%llx kr=%d)\n",
+                     reason ? reason : "failed to restore RX protection after patch",
+                     (unsigned long long)addr, (int)kr);
+    if (n > 0) {
+        size_t wn = ((size_t)n < sizeof(buf)) ? (size_t)n : (sizeof(buf) - 1U);
+        (void)write(STDERR_FILENO, buf, wn);
+    }
+    _exit(70);
+}
+
 static Bo6PatchStatus patch_bytes_with_ops(uint64_t addr, const uint8_t *bytes, size_t len,
                                            int is_exec,
                                            bo6_vm_read_fn fn_read,
                                            bo6_vm_protect_fn fn_protect,
                                            bo6_vm_write_fn fn_write,
-                                           bo6_icache_inval_fn fn_icache)
+                                           bo6_icache_inval_fn fn_icache,
+                                           bo6_patch_fatal_fn fn_fatal)
 {
     if (len == 0 || len > BO6_PATCH_MAX_BYTES || !bytes ||
         !fn_read || !fn_protect || !fn_write) {
@@ -372,10 +390,16 @@ static Bo6PatchStatus patch_bytes_with_ops(uint64_t addr, const uint8_t *bytes, 
     if (wkr != KERN_SUCCESS) {
         kern_return_t rkr = fn_protect(self_task, (mach_vm_address_t)pg, (mach_vm_size_t)span,
                                        FALSE, final_prot);
-        if (is_exec && fn_icache && rkr == KERN_SUCCESS) {
-            fn_icache((void *)(uintptr_t)addr, len);
+        if (rkr == KERN_SUCCESS) {
+            if (is_exec && fn_icache) {
+                fn_icache((void *)(uintptr_t)addr, len);
+            }
+            return BO6_PATCH_ERR_CLEAN;
         }
-        return (rkr == KERN_SUCCESS) ? BO6_PATCH_ERR_CLEAN : BO6_PATCH_ERR_DIRTY;
+        if (is_exec && fn_fatal) {
+            fn_fatal("failed to restore RX protection after patch", addr, rkr);
+        }
+        return BO6_PATCH_ERR_DIRTY;
     }
 
     kern_return_t rkr = fn_protect(self_task, (mach_vm_address_t)pg, (mach_vm_size_t)span,
@@ -400,6 +424,13 @@ static Bo6PatchStatus patch_bytes_with_ops(uint64_t addr, const uint8_t *bytes, 
     if (rb_wkr == KERN_SUCCESS && rb_rkr == KERN_SUCCESS) {
         return BO6_PATCH_ERR_CLEAN;
     }
+    if (is_exec && fn_fatal) {
+        if (rb_rkr != KERN_SUCCESS) {
+            fn_fatal("failed to restore RX protection after patch", addr, rb_rkr);
+        } else {
+            fn_fatal("failed to roll back executable patch after RX restore failure", addr, rb_wkr);
+        }
+    }
     return BO6_PATCH_ERR_DIRTY;
 }
 
@@ -407,7 +438,8 @@ static Bo6PatchStatus patch_bytes(uint64_t addr, const uint8_t *bytes, size_t le
 {
     return patch_bytes_with_ops(addr, bytes, len, is_exec,
                                 mach_vm_read_overwrite, mach_vm_protect,
-                                mach_vm_write, sys_icache_invalidate);
+                                mach_vm_write, sys_icache_invalidate,
+                                bo6_patch_fatal_abort);
 }
 
 /* --- Tier A.1: CoreAudio eCapture Direct Scanout unlock --- */
@@ -1558,16 +1590,25 @@ static int my_framework_init(uint32_t mach_thread, void *params)
                             g_translate_or_lookup = (translate_or_lookup_fn)(uintptr_t)(g_cafw_base + CAFW_OFF_TRANSLATE_LOOKUP);
                             ss_patched = 1;
                         } else {
-                            (void)patch_bytes(g_cafw_base + CAFW_OFF_DEC_IS32_CSET, (const uint8_t *)&is32_orig, 4, 1);
-                            (void)patch_bytes(g_cafw_base + CAFW_OFF_JIT_DEC_MODE, (const uint8_t *)&dec_orig, 4, 1);
-                            (void)patch_bytes(g_cafw_base + CAFW_OFF_TOGGLE_SS, (const uint8_t *)&orig_toggle, 4, 1);
+                            if (patch_bytes(g_cafw_base + CAFW_OFF_DEC_IS32_CSET, (const uint8_t *)&is32_orig, 4, 1) != BO6_PATCH_OK ||
+                                patch_bytes(g_cafw_base + CAFW_OFF_JIT_DEC_MODE, (const uint8_t *)&dec_orig, 4, 1) != BO6_PATCH_OK ||
+                                patch_bytes(g_cafw_base + CAFW_OFF_TOGGLE_SS, (const uint8_t *)&orig_toggle, 4, 1) != BO6_PATCH_OK) {
+                                bo6_patch_fatal_abort("failed to roll back single-step patches after JIT_GEN_MODE failure",
+                                                      g_cafw_base + CAFW_OFF_JIT_GEN_MODE, KERN_FAILURE);
+                            }
                         }
                     } else {
-                        (void)patch_bytes(g_cafw_base + CAFW_OFF_JIT_DEC_MODE, (const uint8_t *)&dec_orig, 4, 1);
-                        (void)patch_bytes(g_cafw_base + CAFW_OFF_TOGGLE_SS, (const uint8_t *)&orig_toggle, 4, 1);
+                        if (patch_bytes(g_cafw_base + CAFW_OFF_JIT_DEC_MODE, (const uint8_t *)&dec_orig, 4, 1) != BO6_PATCH_OK ||
+                            patch_bytes(g_cafw_base + CAFW_OFF_TOGGLE_SS, (const uint8_t *)&orig_toggle, 4, 1) != BO6_PATCH_OK) {
+                            bo6_patch_fatal_abort("failed to roll back single-step patches after DEC_IS32_CSET failure",
+                                                  g_cafw_base + CAFW_OFF_DEC_IS32_CSET, KERN_FAILURE);
+                        }
                     }
                 } else {
-                    (void)patch_bytes(g_cafw_base + CAFW_OFF_TOGGLE_SS, (const uint8_t *)&orig_toggle, 4, 1);
+                    if (patch_bytes(g_cafw_base + CAFW_OFF_TOGGLE_SS, (const uint8_t *)&orig_toggle, 4, 1) != BO6_PATCH_OK) {
+                        bo6_patch_fatal_abort("failed to roll back TOGGLE_SS patch after JIT_DEC_MODE failure",
+                                              g_cafw_base + CAFW_OFF_JIT_DEC_MODE, KERN_FAILURE);
+                    }
                 }
             }
         }

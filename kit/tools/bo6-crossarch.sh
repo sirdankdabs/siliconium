@@ -490,8 +490,12 @@ bo6_graphics() {
   if [ "$eff_stage_bc" = "1" ]; then
     cache_tag="${cache_tag}.sbm${eff_sbm_tag}"
   fi
-  if [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != "0" ] || [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != "0" ]; then
+  if [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != "0" ] && [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != "0" ]; then
     cache_tag="${cache_tag}.nan1"
+  elif [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != "0" ]; then
+    cache_tag="${cache_tag}.snan1"
+  elif [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != "0" ]; then
+    cache_tag="${cache_tag}.fnan1"
   fi
   if [ "${D3DM_POSITION_INVARIANCE:-0}" != "0" ]; then
     cache_tag="${cache_tag}.pi1"

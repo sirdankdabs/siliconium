@@ -1988,6 +1988,7 @@ fi
 cat > "$tmp/bo6_m11_unit.c" <<'EOF'
 #include "kit/tools/bo6-crossarch-nop.c"
 #include <assert.h>
+#include <sys/wait.h>
 
 static uint8_t       g_bo6_target[32];
 static vm_prot_t     g_bo6_cur_prot = VM_PROT_READ | VM_PROT_EXECUTE;
@@ -1997,6 +1998,10 @@ static kern_return_t g_bo6_prot_ret[8];
 static int           g_bo6_write_calls = 0;
 static kern_return_t g_bo6_write_ret[4];
 static int           g_bo6_icache_calls = 0;
+static int           g_bo6_fatal_calls = 0;
+static uint64_t      g_bo6_fatal_addr = 0ULL;
+static kern_return_t g_bo6_fatal_kr = KERN_SUCCESS;
+static const char   *g_bo6_fatal_reason = NULL;
 
 static void reset_bo6_mocks(const uint8_t *orig, size_t len, vm_prot_t init_prot)
 {
@@ -2006,6 +2011,10 @@ static void reset_bo6_mocks(const uint8_t *orig, size_t len, vm_prot_t init_prot
     g_bo6_prot_calls = 0;
     g_bo6_write_calls = 0;
     g_bo6_icache_calls = 0;
+    g_bo6_fatal_calls = 0;
+    g_bo6_fatal_addr = 0ULL;
+    g_bo6_fatal_kr = KERN_SUCCESS;
+    g_bo6_fatal_reason = NULL;
     for (int i = 0; i < 8; i++) {
         g_bo6_prot_log[i] = 0;
         g_bo6_prot_ret[i] = KERN_SUCCESS;
@@ -2013,6 +2022,14 @@ static void reset_bo6_mocks(const uint8_t *orig, size_t len, vm_prot_t init_prot
     for (int i = 0; i < 4; i++) {
         g_bo6_write_ret[i] = KERN_SUCCESS;
     }
+}
+
+static void mock_bo6_fatal(const char *reason, uint64_t addr, kern_return_t kr)
+{
+    g_bo6_fatal_calls++;
+    g_bo6_fatal_reason = reason;
+    g_bo6_fatal_addr = addr;
+    g_bo6_fatal_kr = kr;
 }
 
 static kern_return_t mock_bo6_read(vm_map_t t, mach_vm_address_t a, mach_vm_size_t s,
@@ -2066,43 +2083,97 @@ int main(void)
                                   0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
     const uint64_t target_va = (uint64_t)(uintptr_t)g_bo6_target;
 
-    /* 1. Write fails -> RX restored cleanly, bytes untouched */
+    /* 1. Write fails -> RX restored cleanly, bytes untouched, no fatal */
     reset_bo6_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
     g_bo6_write_ret[0] = KERN_PROTECTION_FAILURE;
     assert(patch_bytes_with_ops(target_va, payload, sizeof(payload), 1,
                                 mock_bo6_read, mock_bo6_protect, mock_bo6_write,
-                                mock_bo6_icache) == BO6_PATCH_ERR_CLEAN);
+                                mock_bo6_icache, mock_bo6_fatal) == BO6_PATCH_ERR_CLEAN);
     assert(g_bo6_cur_prot == (VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(g_bo6_fatal_calls == 0);
     assert(memcmp(g_bo6_target, orig, sizeof(orig)) == 0);
 
-    /* 2. First RX restore fails -> original bytes rolled back & retry RX succeeds */
+    /* 1b. Write fails AND RX restore fails -> invokes fatal handler & returns BO6_PATCH_ERR_DIRTY */
+    reset_bo6_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
+    g_bo6_write_ret[0] = KERN_PROTECTION_FAILURE;
+    g_bo6_prot_ret[1] = KERN_PROTECTION_FAILURE;
+    assert(patch_bytes_with_ops(target_va, payload, sizeof(payload), 1,
+                                mock_bo6_read, mock_bo6_protect, mock_bo6_write,
+                                mock_bo6_icache, mock_bo6_fatal) == BO6_PATCH_ERR_DIRTY);
+    assert(g_bo6_fatal_calls == 1);
+    assert(g_bo6_fatal_addr == target_va);
+    assert(g_bo6_fatal_kr == KERN_PROTECTION_FAILURE);
+
+    /* 2. First RX restore fails -> original bytes rolled back & retry RX succeeds, no fatal */
     reset_bo6_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
     g_bo6_prot_ret[1] = KERN_PROTECTION_FAILURE;
     assert(patch_bytes_with_ops(target_va, payload, sizeof(payload), 1,
                                 mock_bo6_read, mock_bo6_protect, mock_bo6_write,
-                                mock_bo6_icache) == BO6_PATCH_ERR_CLEAN);
+                                mock_bo6_icache, mock_bo6_fatal) == BO6_PATCH_ERR_CLEAN);
     assert(g_bo6_write_calls == 2);
     assert(g_bo6_prot_calls == 3);
     assert(g_bo6_cur_prot == (VM_PROT_READ | VM_PROT_EXECUTE));
     assert(g_bo6_icache_calls == 1);
+    assert(g_bo6_fatal_calls == 0);
     assert(memcmp(g_bo6_target, orig, sizeof(orig)) == 0);
 
-    /* 3. Irreversible RX restore failure -> BO6_PATCH_ERR_DIRTY */
+    /* 3. Irreversible RX restore failure -> invokes fatal handler & returns BO6_PATCH_ERR_DIRTY */
     reset_bo6_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
     g_bo6_prot_ret[1] = KERN_PROTECTION_FAILURE;
     g_bo6_prot_ret[2] = KERN_PROTECTION_FAILURE;
     assert(patch_bytes_with_ops(target_va, payload, sizeof(payload), 1,
                                 mock_bo6_read, mock_bo6_protect, mock_bo6_write,
-                                mock_bo6_icache) == BO6_PATCH_ERR_DIRTY);
+                                mock_bo6_icache, mock_bo6_fatal) == BO6_PATCH_ERR_DIRTY);
+    assert(g_bo6_fatal_calls == 1);
+    assert(g_bo6_fatal_addr == target_va);
+    assert(g_bo6_fatal_kr == KERN_PROTECTION_FAILURE);
+    assert(g_bo6_fatal_reason && strstr(g_bo6_fatal_reason, "failed to restore RX protection after patch") != NULL);
 
-    /* 4. Success -> BO6_PATCH_OK, bytes updated, RX executable */
+    /* 3b. Non-exec double-R-restore failure does NOT invoke exec fatal handler */
+    reset_bo6_mocks(orig, sizeof(orig), VM_PROT_READ);
+    g_bo6_prot_ret[1] = KERN_PROTECTION_FAILURE;
+    g_bo6_prot_ret[2] = KERN_PROTECTION_FAILURE;
+    assert(patch_bytes_with_ops(target_va, payload, sizeof(payload), 0,
+                                mock_bo6_read, mock_bo6_protect, mock_bo6_write,
+                                mock_bo6_icache, mock_bo6_fatal) == BO6_PATCH_ERR_DIRTY);
+    assert(g_bo6_fatal_calls == 0);
+
+    /* 4. Success -> BO6_PATCH_OK, bytes updated, RX executable, no fatal */
     reset_bo6_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
     assert(patch_bytes_with_ops(target_va, payload, sizeof(payload), 1,
                                 mock_bo6_read, mock_bo6_protect, mock_bo6_write,
-                                mock_bo6_icache) == BO6_PATCH_OK);
+                                mock_bo6_icache, mock_bo6_fatal) == BO6_PATCH_OK);
     assert(g_bo6_cur_prot == (VM_PROT_READ | VM_PROT_EXECUTE));
     assert(g_bo6_icache_calls == 1);
+    assert(g_bo6_fatal_calls == 0);
     assert(memcmp(g_bo6_target, payload, sizeof(payload)) == 0);
+
+    /* 5. Production bo6_patch_fatal_abort in forked child: exits cleanly (70) with clear FATAL stderr */
+    int pfd[2];
+    assert(pipe(pfd) == 0);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        reset_bo6_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
+        g_bo6_prot_ret[1] = KERN_PROTECTION_FAILURE;
+        g_bo6_prot_ret[2] = KERN_PROTECTION_FAILURE;
+        (void)patch_bytes_with_ops(target_va, payload, sizeof(payload), 1,
+                                   mock_bo6_read, mock_bo6_protect, mock_bo6_write,
+                                   mock_bo6_icache, bo6_patch_fatal_abort);
+        _exit(0); /* unreachable */
+    }
+    close(pfd[1]);
+    char errbuf[512];
+    memset(errbuf, 0, sizeof(errbuf));
+    ssize_t nr = read(pfd[0], errbuf, sizeof(errbuf) - 1);
+    close(pfd[0]);
+    int cst = 0;
+    assert(waitpid(pid, &cst, 0) == pid);
+    assert(WIFEXITED(cst) && WEXITSTATUS(cst) == 70);
+    assert(nr > 0 && strstr(errbuf, "[bo6-ca] FATAL: failed to restore RX protection after patch") != NULL);
 
     printf("BO6_M11_UNIT_OK\n");
     return 0;

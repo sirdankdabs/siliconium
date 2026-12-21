@@ -243,8 +243,12 @@ coldwar_graphics() {
   if [ "$eff_stage_bc" = 1 ]; then
     suffix="${suffix}.sbm${eff_sbm_tag}"
   fi
-  if [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != 0 ] || [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != 0 ]; then
+  if [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != 0 ] && [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != 0 ]; then
     suffix="${suffix}.nan1"
+  elif [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != 0 ]; then
+    suffix="${suffix}.snan1"
+  elif [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != 0 ]; then
+    suffix="${suffix}.fnan1"
   fi
   if [ "${D3DM_POSITION_INVARIANCE:-0}" != 0 ]; then
     suffix="${suffix}.pi1"

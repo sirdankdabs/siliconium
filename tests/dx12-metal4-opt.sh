@@ -1305,18 +1305,54 @@ for sbm_runner in \
   "bo7:run_bo7_a2:BO7_OS_BUILD=26C62" \
   "mw4:run_mw4_a2:MW4_OS_BUILD=26C62" \
   "cw:run_cw_a2:" \
-  "bo6:run_bo6_a2:"; do
+  "bo6:run_bo6_a2:" \
+  "mw19:run_mw19_a2:MW19_OS_BUILD=26C62 SIL_STAGE_BC=1" \
+  "iw8:run_iw8_a2:IW8MOD_OS_BUILD=26C62 IW8MOD_D3DM_BOUNDS_CHECK=1 SIL_STAGE_BC=1"; do
   IFS=: read -r lbl fn extra <<< "$sbm_runner"
   if [ -n "$extra" ]; then
-    b_vfc=$("$fn" "$extra" SIL_BC_STAGE_MASK=vertex,fragment,compute)
-    b_vfg=$("$fn" "$extra" SIL_BC_STAGE_MASK=vertex,fragment,geometry)
+    # shellcheck disable=SC2086
+    b_vfc=$("$fn" $extra SIL_BC_STAGE_MASK=vertex,fragment,compute)
+    # shellcheck disable=SC2086
+    b_vfg=$("$fn" $extra SIL_BC_STAGE_MASK=vertex,fragment,geometry)
+    # shellcheck disable=SC2086
+    b_vs=$("$fn" $extra SIL_SAMPLE_NAN_STAGE_MASK=100 SIL_BC_STAGE_MASK=vertex)
+    # shellcheck disable=SC2086
+    b_cs=$("$fn" $extra SIL_SAMPLE_NAN_STAGE_MASK=100 SIL_BC_STAGE_MASK=compute)
   else
     b_vfc=$("$fn" SIL_BC_STAGE_MASK=vertex,fragment,compute)
     b_vfg=$("$fn" SIL_BC_STAGE_MASK=vertex,fragment,geometry)
+    b_vs=$("$fn" SIL_SAMPLE_NAN_STAGE_MASK=100 SIL_BC_STAGE_MASK=vertex)
+    b_cs=$("$fn" SIL_SAMPLE_NAN_STAGE_MASK=100 SIL_BC_STAGE_MASK=compute)
   fi
   printf '%s\n' "$b_vfc" | grep -Fq '.sbm106.' || { echo "FAIL: $lbl sbm(v,f,c) missing .sbm106.: $b_vfc" >&2; exit 1; }
   printf '%s\n' "$b_vfg" | grep -Fq '.sbm86.'  || { echo "FAIL: $lbl sbm(v,f,g) missing .sbm86.: $b_vfg" >&2; exit 1; }
-  [ "$b_vfc" != "$b_vfg" ]
+  printf '%s\n' "$b_vs"  | grep -Fq '.sbm2.'   || { echo "FAIL: $lbl sbm(vertex) missing .sbm2.: $b_vs" >&2; exit 1; }
+  printf '%s\n' "$b_cs"  | grep -Fq '.sbm100.' || { echo "FAIL: $lbl sbm(compute) missing .sbm100.: $b_cs" >&2; exit 1; }
+  [ "$b_vfc" != "$b_vfg" ] && [ "$b_vs" != "$b_cs" ]
 done
-echo "PASS  M10 differential C-vs-shell mask parity (all modes, ULONG_MAX/overflow, tabs/spaces, symbolic lists) + 6-launcher .snm/.sbm isolation"
+# Verify MW19 / IW8-Mod omit .sbm when SIL_STAGE_BC=0 or D3DM_BOUNDS_CHECK=0
+case "$(run_mw19_a2 MW19_OS_BUILD=26C62 SIL_STAGE_BC=0 SIL_BC_STAGE_MASK=vertex)" in *.sbm*) echo "FAIL: mw19 SIL_STAGE_BC=0 leaked .sbm" >&2; exit 1 ;; esac
+case "$(run_mw19_a2 MW19_OS_BUILD=26C62 MW19_D3DM_BOUNDS_CHECK=0 SIL_STAGE_BC=1 SIL_BC_STAGE_MASK=vertex)" in *.sbm*) echo "FAIL: mw19 bc=0 leaked .sbm" >&2; exit 1 ;; esac
+case "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 IW8MOD_D3DM_BOUNDS_CHECK=0 SIL_STAGE_BC=1 SIL_BC_STAGE_MASK=vertex)" in *.sbm*) echo "FAIL: iw8 bc=0 leaked .sbm" >&2; exit 1 ;; esac
+# Verify BO7, BO6, Cold War distinguish D3DM_SAMPLE_NAN_TO_ZERO vs D3DM_FLUSH_POS_INF_TO_NAN
+bo7_sn=$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=1 BO7_D3DM_FLUSH_POS_INF_TO_NAN=0)
+bo7_fi=$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=0 BO7_D3DM_FLUSH_POS_INF_TO_NAN=1)
+bo7_both=$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=1 BO7_D3DM_FLUSH_POS_INF_TO_NAN=1)
+printf '%s\n' "$bo7_sn"   | grep -Fq '.snan1.' || { echo "FAIL: bo7 snan1 missing: $bo7_sn" >&2; exit 1; }
+printf '%s\n' "$bo7_fi"   | grep -Fq '.fnan1.' || { echo "FAIL: bo7 fnan1 missing: $bo7_fi" >&2; exit 1; }
+printf '%s\n' "$bo7_both" | grep -Fq '.nan1.'  || { echo "FAIL: bo7 nan1 missing: $bo7_both" >&2; exit 1; }
+[ "$bo7_sn" != "$bo7_fi" ] && [ "$bo7_sn" != "$bo7_both" ] && [ "$bo7_fi" != "$bo7_both" ]
+bo6_sn=$(run_bo6_a2 BO6_D3DM_SAMPLE_NAN_TO_ZERO=1 BO6_D3DM_FLUSH_POS_INF_TO_NAN=0)
+bo6_fi=$(run_bo6_a2 BO6_D3DM_SAMPLE_NAN_TO_ZERO=0 BO6_D3DM_FLUSH_POS_INF_TO_NAN=1)
+bo6_both=$(run_bo6_a2 BO6_D3DM_SAMPLE_NAN_TO_ZERO=1 BO6_D3DM_FLUSH_POS_INF_TO_NAN=1)
+printf '%s\n' "$bo6_sn"   | grep -Fq '.snan1.' || { echo "FAIL: bo6 snan1 missing: $bo6_sn" >&2; exit 1; }
+printf '%s\n' "$bo6_fi"   | grep -Fq '.fnan1.' || { echo "FAIL: bo6 fnan1 missing: $bo6_fi" >&2; exit 1; }
+printf '%s\n' "$bo6_both" | grep -Fq '.nan1.'  || { echo "FAIL: bo6 nan1 missing: $bo6_both" >&2; exit 1; }
+cw_sn=$(run_cw_a2 COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=1 COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN=0)
+cw_fi=$(run_cw_a2 COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=0 COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN=1)
+cw_both=$(run_cw_a2 COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=1 COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN=1)
+printf '%s\n' "$cw_sn"   | grep -Fq '.snan1.' || { echo "FAIL: cw snan1 missing: $cw_sn" >&2; exit 1; }
+printf '%s\n' "$cw_fi"   | grep -Fq '.fnan1.' || { echo "FAIL: cw fnan1 missing: $cw_fi" >&2; exit 1; }
+printf '%s\n' "$cw_both" | grep -Fq '.nan1.'  || { echo "FAIL: cw nan1 missing: $cw_both" >&2; exit 1; }
+echo "PASS  M10 differential C-vs-shell mask parity (all modes, ULONG_MAX/overflow, tabs/spaces, symbolic lists) + 6-launcher .snm/.sbm and NaN/Inf split isolation"
 echo "ALL DX12 METAL 4 OPT INTERPOSER CHECKS PASSED"

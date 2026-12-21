@@ -158,6 +158,12 @@ MOCK_CPU="Apple M1 Pro" MOCK_MACOS="26.5" bo6_graphics
 MOCK_CPU="Apple M1 Pro" BO6_AIR_DISCARD_NORETURN=1 BO6_SKIP_TESS=1 BO6_FLUSH_FRAG_NAN=0 bo6_graphics
 [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.ov1.nt1.opt1.rgb0" ] || \
   fail "cache suffix flags mismatch: $DIRHELPER_USER_DIR_SUFFIX"
+MOCK_CPU="Apple M1 Pro" BO6_D3DM_SAMPLE_NAN_TO_ZERO=1 BO6_D3DM_FLUSH_POS_INF_TO_NAN=0 bo6_graphics
+[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.snan1.rgb0" ] || \
+  fail "BO6 sample-NaN-only cache suffix mismatch: $DIRHELPER_USER_DIR_SUFFIX"
+MOCK_CPU="Apple M1 Pro" BO6_D3DM_SAMPLE_NAN_TO_ZERO=0 BO6_D3DM_FLUSH_POS_INF_TO_NAN=1 bo6_graphics
+[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.fnan1.rgb0" ] || \
+  fail "BO6 flush-Inf-only cache suffix mismatch: $DIRHELPER_USER_DIR_SUFFIX"
 # Explicit Metal 4 optimizer interposer presence / opt-out / sanitization / RGB32=1 checks
 bo6_m4_kit="$tmp/bo6-m4-kit"
 mkdir -p "$bo6_m4_kit/payload/dx12"

@@ -207,6 +207,7 @@ _Static_assert(sizeof(((NvLatencyResultParamsV1 *)0)->frameReport) == 0x3c00, "f
 #define DX12_DBG_SAMPLE_CAP                  256U
 #define DX12_RENDER_PROBE_MAX_PER_EPOCH      8U
 #define DX12_MIN_RENDER_CB_NS                50000ULL      /* ignore < 50 us empty fence CBs */
+#define DX12_DXGI_STATUS_OCCLUDED            ((int32_t)0x087A0001)
 
 #if !defined(SIL_REFLEX_UNIT_TEST)
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -260,11 +261,16 @@ typedef struct {
     uint64_t gpu_submit_ns;
     uint64_t submit_seq;
     uint64_t inflight_gen;
+    uint64_t comp_gpu_start_ns;
+    uint64_t comp_gpu_end_ns;
     uint8_t  jit_slept;
     uint8_t  has_sleep_sim;
     uint8_t  submitted;
     uint8_t  completed;
     uint8_t  retired;
+    uint8_t  await_tail;
+    uint8_t  comp_valid;
+    uint8_t  published;
 } PendingFrameRecord;
 
 typedef struct {
@@ -397,6 +403,12 @@ uint64_t SIL_RFX_PRESENT_HEAD_C(void);
 void     SIL_RFX_PRESENT_TAIL_C(uint64_t present_id, int32_t hr);
 void     SIL_RFX_NOTE_FG_C(void);
 
+__attribute__((visibility("hidden")))
+uint64_t dx12_reflex_get_active_present_id(void);
+__attribute__((visibility("hidden")))
+uint64_t dx12_reflex_on_gpu_present_submitted_ex(uint64_t submit_seq,
+                                                 uint64_t submit_ns,
+                                                 uint64_t explicit_present_id);
 __attribute__((visibility("hidden")))
 uint64_t dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t submit_ns);
 __attribute__((visibility("hidden")))
@@ -1029,13 +1041,29 @@ typedef kern_return_t (*sil_vm_protect_fn)(vm_map_t, mach_vm_address_t, mach_vm_
 typedef kern_return_t (*sil_vm_write_fn)(vm_map_t, mach_vm_address_t, vm_offset_t,
                                          mach_msg_type_number_t);
 typedef void (*sil_icache_inval_fn)(void *, size_t);
+typedef void (*sil_patch_fatal_fn)(const char *reason, uint64_t addr, kern_return_t kr);
+
+static void sil_patch_fatal_abort(const char *reason, uint64_t addr, kern_return_t kr)
+{
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf),
+                     SIL_RFX_TAG " FATAL: %s (addr=0x%llx kr=%d)\n",
+                     reason ? reason : "failed to restore RX protection after patch",
+                     (unsigned long long)addr, (int)kr);
+    if (n > 0) {
+        size_t wn = ((size_t)n < sizeof(buf)) ? (size_t)n : (sizeof(buf) - 1U);
+        (void)write(STDERR_FILENO, buf, wn);
+    }
+    _exit(70);
+}
 
 static SilPatchStatus patch_bytes_with_ops(uint64_t addr, const uint8_t *bytes, size_t len,
                                            int is_exec,
                                            sil_vm_read_fn fn_read,
                                            sil_vm_protect_fn fn_protect,
                                            sil_vm_write_fn fn_write,
-                                           sil_icache_inval_fn fn_icache)
+                                           sil_icache_inval_fn fn_icache,
+                                           sil_patch_fatal_fn fn_fatal)
 {
     if (len == 0 || len > SIL_PATCH_MAX_BYTES || !bytes ||
         !fn_read || !fn_protect || !fn_write) {
@@ -1071,10 +1099,16 @@ static SilPatchStatus patch_bytes_with_ops(uint64_t addr, const uint8_t *bytes, 
     if (wkr != KERN_SUCCESS) {
         /* Write failed: target bytes were not overwritten; restore RX/R protection. */
         kern_return_t rkr = fn_protect(self_task, pg, pgsz, FALSE, final_prot);
-        if (is_exec && fn_icache && rkr == KERN_SUCCESS) {
-            fn_icache((void *)(uintptr_t)addr, len);
+        if (rkr == KERN_SUCCESS) {
+            if (is_exec && fn_icache) {
+                fn_icache((void *)(uintptr_t)addr, len);
+            }
+            return SIL_PATCH_ERR_CLEAN;
         }
-        return (rkr == KERN_SUCCESS) ? SIL_PATCH_ERR_CLEAN : SIL_PATCH_ERR_DIRTY;
+        if (is_exec && fn_fatal) {
+            fn_fatal("failed to restore RX protection after patch", addr, rkr);
+        }
+        return SIL_PATCH_ERR_DIRTY;
     }
 
     /* Restore final RX/R protection after successful write. */
@@ -1098,6 +1132,13 @@ static SilPatchStatus patch_bytes_with_ops(uint64_t addr, const uint8_t *bytes, 
     if (rb_wkr == KERN_SUCCESS && rb_rkr == KERN_SUCCESS) {
         return SIL_PATCH_ERR_CLEAN;
     }
+    if (is_exec && fn_fatal) {
+        if (rb_rkr != KERN_SUCCESS) {
+            fn_fatal("failed to restore RX protection after patch", addr, rb_rkr);
+        } else {
+            fn_fatal("failed to roll back executable patch after RX restore failure", addr, rb_wkr);
+        }
+    }
     return SIL_PATCH_ERR_DIRTY;
 }
 
@@ -1109,13 +1150,15 @@ static SilPatchStatus install_relay_hook_with_ops(uint64_t target_addr,
                                                   sil_vm_read_fn fn_read,
                                                   sil_vm_protect_fn fn_protect,
                                                   sil_vm_write_fn fn_write,
-                                                  sil_icache_inval_fn fn_icache)
+                                                  sil_icache_inval_fn fn_icache,
+                                                  sil_patch_fatal_fn fn_fatal)
 {
     if (!resume_slot) return SIL_PATCH_ERR_CLEAN;
     *resume_slot = resume_addr;
     atomic_thread_fence(memory_order_release);
     SilPatchStatus st = patch_bytes_with_ops(target_addr, detour, detour_len, 1,
-                                             fn_read, fn_protect, fn_write, fn_icache);
+                                             fn_read, fn_protect, fn_write, fn_icache,
+                                             fn_fatal);
     if (st == SIL_PATCH_ERR_CLEAN) {
         /* Target was never modified or was cleanly rolled back to exact original bytes + RX. */
         *resume_slot = 0ULL;
@@ -1139,7 +1182,8 @@ static SilPatchStatus patch_bytes(uint64_t addr, const uint8_t *bytes, size_t le
 {
     return patch_bytes_with_ops(addr, bytes, len, is_exec,
                                 mach_vm_read_overwrite, mach_vm_protect,
-                                mach_vm_write, sys_icache_invalidate);
+                                mach_vm_write, sys_icache_invalidate,
+                                sil_patch_fatal_abort);
 }
 
 static SilPatchStatus install_relay_hook(uint64_t target_addr, uint64_t resume_addr,
@@ -1149,7 +1193,8 @@ static SilPatchStatus install_relay_hook(uint64_t target_addr, uint64_t resume_a
     return install_relay_hook_with_ops(target_addr, resume_addr, resume_slot,
                                        detour, detour_len,
                                        mach_vm_read_overwrite, mach_vm_protect,
-                                       mach_vm_write, sys_icache_invalidate);
+                                       mach_vm_write, sys_icache_invalidate,
+                                       sil_patch_fatal_abort);
 }
 
 static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, const char *target)
@@ -1410,9 +1455,16 @@ static int pop_cpu_frame_by_id_locked(uint64_t want_id, PendingFrameRecord *out)
     return 0;
 }
 
-uint64_t dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t submit_ns)
+uint64_t dx12_reflex_get_active_present_id(void)
 {
-    uint64_t active_pid = t_active_present_id;
+    return t_active_present_id;
+}
+
+uint64_t dx12_reflex_on_gpu_present_submitted_ex(uint64_t submit_seq,
+                                                 uint64_t submit_ns,
+                                                 uint64_t explicit_present_id)
+{
+    uint64_t want_pid = (explicit_present_id != 0ULL) ? explicit_present_id : t_active_present_id;
     os_unfair_lock_lock(&g_telemetry_lock);
 
     uint64_t prev_sub = atomic_exchange_explicit(&g_last_present_submit_ns, submit_ns,
@@ -1441,14 +1493,15 @@ uint64_t dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t subm
     if (evicted_live && cur > 0) cur--;
     atomic_store_explicit(&g_presents_in_flight, cur + 1, memory_order_release);
 
-    /* Direct same-thread Present1 attribution via t_active_present_id first; fall back
-     * to oldest unmatched pending record ONLY when t_active_present_id == 0 (off-thread
-     * Metal submission). */
+    /* Direct attribution via Metal marker explicit_present_id (works across worker
+     * threads) or same-thread t_active_present_id first; fall back to pending CPU
+     * queue ONLY when there is a single unambiguous pending presentation. */
     PendingFrameRecord rec;
     int matched = 0;
-    if (active_pid != 0ULL) {
-        matched = pop_cpu_frame_by_id_locked(active_pid, &rec);
-    } else if (g_cpu_q_head != g_cpu_q_tail) {
+    uint32_t pending_cnt = g_cpu_q_tail - g_cpu_q_head;
+    if (want_pid != 0ULL) {
+        matched = pop_cpu_frame_by_id_locked(want_pid, &rec);
+    } else if (pending_cnt == 1U) {
         rec = g_cpu_frame_q[g_cpu_q_head & (DX12_CPU_FRAME_Q_SZ - 1U)];
         g_cpu_q_head++;
         matched = 1;
@@ -1466,12 +1519,21 @@ uint64_t dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t subm
     rec.gpu_submit_ns = submit_ns;
     rec.submit_seq = submit_seq;
     rec.inflight_gen = cur_gen;
+    rec.comp_gpu_start_ns = 0ULL;
+    rec.comp_gpu_end_ns = 0ULL;
     rec.submitted = 1U;
     rec.completed = 0U;
     rec.retired = 0U;
+    rec.comp_valid = 0U;
+    rec.published = 0U;
     g_inflight_frames[ring_idx] = rec;
     os_unfair_lock_unlock(&g_telemetry_lock);
     return cur_gen;
+}
+
+uint64_t dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t submit_ns)
+{
+    return dx12_reflex_on_gpu_present_submitted_ex(submit_seq, submit_ns, 0ULL);
 }
 
 void dx12_reflex_on_gpu_render_probe(uint64_t epoch, uint64_t gpu_start_ns, uint64_t gpu_end_ns)
@@ -1508,96 +1570,30 @@ int dx12_reflex_epoch_has_render_probe(uint64_t epoch)
     return (atomic_load_explicit(&g_render_probe_done_epoch, memory_order_acquire) == epoch) ? 1 : 0;
 }
 
-void dx12_reflex_on_gpu_present_completed_gen(uint64_t submit_seq,
-                                              uint64_t inflight_gen,
-                                              uint64_t render_start_ns,
-                                              uint64_t present_start_ns,
-                                              uint64_t gpu_end_ns,
-                                              int had_error)
+static void publish_completed_frame_locked(PendingFrameRecord *slot,
+                                           uint64_t now,
+                                           uint64_t *sim_to_gpu_us_out)
 {
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    uint64_t sim_to_gpu_us = 0ULL;
-
-    os_unfair_lock_lock(&g_telemetry_lock);
-    if (submit_seq == 0ULL) {
-        os_unfair_lock_unlock(&g_telemetry_lock);
+    if (sim_to_gpu_us_out) *sim_to_gpu_us_out = 0ULL;
+    if (!slot || slot->published != 0U || slot->retired != 0U || slot->comp_valid == 0U) {
         return;
     }
-
-    uint64_t cur_gen = atomic_load_explicit(&g_inflight_gen, memory_order_acquire);
-    PendingFrameRecord *slot = &g_inflight_frames[submit_seq & (DX12_INFLIGHT_RING_SZ - 1U)];
-    /* Validate exact submit_seq, active generation, and single-completion flag
-     * BEFORE decrementing g_presents_in_flight or updating any telemetry/EWMA. */
-    if (slot->submit_seq != submit_seq ||
-        slot->inflight_gen != cur_gen ||
-        (inflight_gen != 0ULL && inflight_gen != cur_gen) ||
-        slot->completed != 0U ||
-        slot->retired != 0U) {
-        os_unfair_lock_unlock(&g_telemetry_lock);
+    uint64_t gpu_start_ns = slot->comp_gpu_start_ns;
+    uint64_t gpu_end_ns   = slot->comp_gpu_end_ns;
+    if (gpu_end_ns == 0ULL || gpu_start_ns > gpu_end_ns) {
+        slot->comp_valid = 0U;
         return;
     }
-    slot->completed = 1U;
-    dx12_decrement_inflight_sat();
-
-    if (had_error || gpu_end_ns == 0ULL) {
-        os_unfair_lock_unlock(&g_telemetry_lock);
-        return;
-    }
-
-    PendingFrameRecord rec = *slot;
-    int have_rec = 1;
-
-    /* Causal lower bound for render-start probes: strictly reject any pre-Sleep
-     * leftover CB from the previous frame, while keeping pure non-Sleep / single-
-     * frame probes valid. */
-    uint64_t min_allowed_render_ns = 0ULL;
-    if (have_rec && rec.sim_start_ns > 0ULL &&
-        (rec.has_sleep_sim || rec.sim_start_ns < rec.present_start_ns)) {
-        min_allowed_render_ns = rec.sim_start_ns;
-    }
-
-    /* If caller did not pass an explicit render_start_ns, select the earliest
-     * causally-valid real (>=50 us) render probe recorded for this frame epoch. */
-    if (render_start_ns == 0ULL && submit_seq != 0ULL) {
-        RenderProbeSlot *pslot = &g_render_probes[submit_seq & (DX12_INFLIGHT_RING_SZ - 1U)];
-        if (pslot->epoch == submit_seq && pslot->count > 0U) {
-            uint64_t best = 0ULL;
-            for (uint32_t i = 0; i < pslot->count && i < DX12_RENDER_PROBE_MAX_PER_EPOCH; i++) {
-                uint64_t cand = pslot->starts_ns[i];
-                if (cand == 0ULL || cand > gpu_end_ns) continue;
-                if ((gpu_end_ns - cand) > 500000000ULL) continue;
-                if (min_allowed_render_ns != 0ULL && cand < min_allowed_render_ns) continue;
-                if (best == 0ULL || cand < best) best = cand;
-            }
-            render_start_ns = best;
-        }
-    }
-
-    /* Validate candidate render_start_ns causally against rec.sim_start_ns so an
-     * earlier frame's stray post-Present fence CB can never poison GPUStartTime. */
-    int present_valid = (present_start_ns > 0ULL && present_start_ns <= gpu_end_ns &&
-                         (gpu_end_ns - present_start_ns) <= 500000000ULL);
-    int render_valid  = (render_start_ns > 0ULL && render_start_ns <= gpu_end_ns &&
-                         (gpu_end_ns - render_start_ns) <= 500000000ULL &&
-                         !(min_allowed_render_ns != 0ULL && render_start_ns < min_allowed_render_ns));
-
-    uint64_t gpu_start_ns = 0ULL;
-    if (render_valid) {
-        gpu_start_ns = (present_valid && present_start_ns < render_start_ns)
-                           ? present_start_ns
-                           : render_start_ns;
-    } else if (present_valid) {
-        gpu_start_ns = present_start_ns;
-    } else {
-        os_unfair_lock_unlock(&g_telemetry_lock);
-        return;
-    }
-
     uint64_t gpu_dur_ns = gpu_end_ns - gpu_start_ns;
     if (gpu_dur_ns > 500000000ULL) {
-        os_unfair_lock_unlock(&g_telemetry_lock);
+        slot->comp_valid = 0U;
         return;
     }
+
+    slot->published = 1U;
+    slot->comp_valid = 0U;
+    PendingFrameRecord rec = *slot;
+    int have_rec = 1;
 
     /* 1. Update rolling active GPU span EWMA (alpha = 1/8, diagnostics / GetLatency;
      *    on Metal 4 split-queue pipelining this spans overlapping frames, e.g. ~49 ms). */
@@ -1734,7 +1730,7 @@ void dx12_reflex_on_gpu_present_completed_gen(uint64_t submit_seq,
     if (drv_start_us < sim_start_us) drv_start_us = sim_start_us;
     if (drv_start_us > drv_end_us) drv_start_us = drv_end_us;
 
-    rep.frameID                = have_rec ? rec.frame_id : submit_seq;
+    rep.frameID                = have_rec ? rec.frame_id : rec.submit_seq;
     rep.inputSampleTime        = sim_start_us;
     rep.simStartTime           = sim_start_us;
     rep.simEndTime             = pres_start_us;
@@ -1761,8 +1757,114 @@ void dx12_reflex_on_gpu_present_completed_gen(uint64_t submit_seq,
         g_lat_ring_count++;
     }
 
-    if (gpu_end_us >= sim_start_us) {
-        sim_to_gpu_us = gpu_end_us - sim_start_us;
+    if (sim_to_gpu_us_out && gpu_end_us >= sim_start_us) {
+        *sim_to_gpu_us_out = gpu_end_us - sim_start_us;
+    }
+}
+
+void dx12_reflex_on_gpu_present_completed_gen(uint64_t submit_seq,
+                                              uint64_t inflight_gen,
+                                              uint64_t render_start_ns,
+                                              uint64_t present_start_ns,
+                                              uint64_t gpu_end_ns,
+                                              int had_error)
+{
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t sim_to_gpu_us = 0ULL;
+
+    os_unfair_lock_lock(&g_telemetry_lock);
+    if (submit_seq == 0ULL) {
+        os_unfair_lock_unlock(&g_telemetry_lock);
+        return;
+    }
+
+    uint64_t cur_gen = atomic_load_explicit(&g_inflight_gen, memory_order_acquire);
+    PendingFrameRecord *slot = &g_inflight_frames[submit_seq & (DX12_INFLIGHT_RING_SZ - 1U)];
+    /* Validate exact submit_seq, active generation, and single-completion flag
+     * BEFORE decrementing g_presents_in_flight or updating any telemetry/EWMA. */
+    if (slot->submit_seq != submit_seq ||
+        slot->inflight_gen != cur_gen ||
+        (inflight_gen != 0ULL && inflight_gen != cur_gen) ||
+        slot->completed != 0U ||
+        slot->retired != 0U) {
+        os_unfair_lock_unlock(&g_telemetry_lock);
+        return;
+    }
+    slot->completed = 1U;
+    dx12_decrement_inflight_sat();
+
+    if (had_error || gpu_end_ns == 0ULL) {
+        slot->comp_valid = 0U;
+        os_unfair_lock_unlock(&g_telemetry_lock);
+        return;
+    }
+
+    PendingFrameRecord rec = *slot;
+    int have_rec = 1;
+
+    /* Causal lower bound for render-start probes: strictly reject any pre-Sleep
+     * leftover CB from the previous frame, while keeping pure non-Sleep / single-
+     * frame probes valid. */
+    uint64_t min_allowed_render_ns = 0ULL;
+    if (have_rec && rec.sim_start_ns > 0ULL &&
+        (rec.has_sleep_sim || rec.sim_start_ns < rec.present_start_ns)) {
+        min_allowed_render_ns = rec.sim_start_ns;
+    }
+
+    /* If caller did not pass an explicit render_start_ns, select the earliest
+     * causally-valid real (>=50 us) render probe recorded for this frame epoch. */
+    if (render_start_ns == 0ULL && submit_seq != 0ULL) {
+        RenderProbeSlot *pslot = &g_render_probes[submit_seq & (DX12_INFLIGHT_RING_SZ - 1U)];
+        if (pslot->epoch == submit_seq && pslot->count > 0U) {
+            uint64_t best = 0ULL;
+            for (uint32_t i = 0; i < pslot->count && i < DX12_RENDER_PROBE_MAX_PER_EPOCH; i++) {
+                uint64_t cand = pslot->starts_ns[i];
+                if (cand == 0ULL || cand > gpu_end_ns) continue;
+                if ((gpu_end_ns - cand) > 500000000ULL) continue;
+                if (min_allowed_render_ns != 0ULL && cand < min_allowed_render_ns) continue;
+                if (best == 0ULL || cand < best) best = cand;
+            }
+            render_start_ns = best;
+        }
+    }
+
+    /* Validate candidate render_start_ns causally against rec.sim_start_ns so an
+     * earlier frame's stray post-Present fence CB can never poison GPUStartTime. */
+    int present_valid = (present_start_ns > 0ULL && present_start_ns <= gpu_end_ns &&
+                         (gpu_end_ns - present_start_ns) <= 500000000ULL);
+    int render_valid  = (render_start_ns > 0ULL && render_start_ns <= gpu_end_ns &&
+                         (gpu_end_ns - render_start_ns) <= 500000000ULL &&
+                         !(min_allowed_render_ns != 0ULL && render_start_ns < min_allowed_render_ns));
+
+    uint64_t gpu_start_ns = 0ULL;
+    if (render_valid) {
+        gpu_start_ns = (present_valid && present_start_ns < render_start_ns)
+                           ? present_start_ns
+                           : render_start_ns;
+    } else if (present_valid) {
+        gpu_start_ns = present_start_ns;
+    } else {
+        slot->comp_valid = 0U;
+        os_unfair_lock_unlock(&g_telemetry_lock);
+        return;
+    }
+
+    uint64_t gpu_dur_ns = gpu_end_ns - gpu_start_ns;
+    if (gpu_dur_ns > 500000000ULL) {
+        slot->comp_valid = 0U;
+        os_unfair_lock_unlock(&g_telemetry_lock);
+        return;
+    }
+
+    slot->comp_gpu_start_ns = gpu_start_ns;
+    slot->comp_gpu_end_ns = gpu_end_ns;
+    slot->comp_valid = 1U;
+
+    /* Hold latency ring and GPU feedback publication until Present1 returns a
+     * non-error, non-occluded HRESULT so failed/occluded presents can never
+     * pollute telemetry even when GPU completion beats Present1 tail. */
+    if (slot->await_tail == 0U && slot->retired == 0U && slot->published == 0U) {
+        publish_completed_frame_locked(slot, now, &sim_to_gpu_us);
     }
 
     os_unfair_lock_unlock(&g_telemetry_lock);
@@ -2239,6 +2341,7 @@ uint64_t SIL_RFX_PRESENT_HEAD_C(void)
     rec.present_end_ns = now;
     rec.jit_slept = (uint8_t)(jit_slept ? 1U : 0U);
     rec.has_sleep_sim = has_sleep_sim;
+    rec.await_tail = 1U;
 
     os_unfair_lock_lock(&g_telemetry_lock);
     if ((g_cpu_q_tail - g_cpu_q_head) >= DX12_CPU_FRAME_Q_SZ) {
@@ -2254,18 +2357,22 @@ uint64_t SIL_RFX_PRESENT_HEAD_C(void)
 void SIL_RFX_PRESENT_TAIL_C(uint64_t present_id, int32_t hr)
 {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t sim_to_gpu_us = 0ULL;
     if (present_id != 0ULL && t_active_present_id == present_id) {
         t_active_present_id = 0ULL;
     }
 
+    int retire_frame = (hr < 0 || hr == DX12_DXGI_STATUS_OCCLUDED) ? 1 : 0;
+
     os_unfair_lock_lock(&g_telemetry_lock);
     if (present_id != 0ULL) {
-        if (hr < 0) {
-            /* Failed Present1 (HRESULT < 0): explicitly retire present_id from BOTH
-             * the pending CPU queue AND any already-promoted in-flight GPU submission
-             * so neither can mis-attribute or leak in-flight count on late callbacks. */
+        uint64_t cur_gen = atomic_load_explicit(&g_inflight_gen, memory_order_acquire);
+        if (retire_frame) {
+            /* Failed (HRESULT < 0) or DXGI_STATUS_OCCLUDED Present1: explicitly retire
+             * present_id from BOTH the pending CPU queue AND any already-promoted
+             * in-flight GPU submission so neither can mis-attribute, leak in-flight
+             * count, or publish failed/occluded telemetry. */
             (void)pop_cpu_frame_by_id_locked(present_id, NULL);
-            uint64_t cur_gen = atomic_load_explicit(&g_inflight_gen, memory_order_acquire);
             for (uint32_t i = 0; i < DX12_INFLIGHT_RING_SZ; i++) {
                 PendingFrameRecord *r = &g_inflight_frames[i];
                 if (r->submit_seq != 0ULL && r->frame_id == present_id) {
@@ -2274,51 +2381,35 @@ void SIL_RFX_PRESENT_TAIL_C(uint64_t present_id, int32_t hr)
                     }
                     r->retired = 1U;
                     r->completed = 1U;
+                    r->await_tail = 0U;
+                    r->comp_valid = 0U;
                 }
             }
-            os_unfair_lock_unlock(&g_telemetry_lock);
-            return;
-        }
-
-        /* Non-error Present1 (hr >= 0): if present_id is STILL unsubmitted in the pending
-         * CPU queue (e.g. DXGI_STATUS_OCCLUDED 0x087A0001 or an early return producing no
-         * GPU submission), retire it cleanly so it NEVER displaces the FIFO for later frames. */
-        if (!pop_cpu_frame_by_id_locked(present_id, NULL)) {
-            int updated = 0;
-            int check_lat_ring = 0;
+        } else if (!pop_cpu_frame_by_id_locked(present_id, NULL)) {
+            /* Successful Present1 that already promoted to g_inflight_frames: finalize
+             * present_end_ns, clear await_tail, and publish buffered GPU completion if
+             * GPU already finished before Present1 returned. */
             for (uint32_t i = 0; i < DX12_INFLIGHT_RING_SZ; i++) {
                 PendingFrameRecord *r = &g_inflight_frames[i];
                 if (r->submit_seq != 0ULL && r->frame_id == present_id && r->retired == 0U) {
                     if (now >= r->present_start_ns) {
                         r->present_end_ns = now;
                     }
-                    updated = 1;
-                    if (r->completed != 0U) {
-                        check_lat_ring = 1;
+                    r->await_tail = 0U;
+                    if (r->completed != 0U && r->comp_valid != 0U &&
+                        r->published == 0U && r->inflight_gen == cur_gen) {
+                        publish_completed_frame_locked(r, now, &sim_to_gpu_us);
                     }
                     break;
-                }
-            }
-            if (!updated || check_lat_ring) {
-                uint32_t lcnt = g_lat_ring_count;
-                if (lcnt > DX12_LATENCY_RING_SZ) lcnt = DX12_LATENCY_RING_SZ;
-                uint32_t oldest = (g_lat_ring_head - lcnt) & (DX12_LATENCY_RING_SZ - 1U);
-                uint64_t end_us = now / 1000ULL;
-                for (uint32_t i = 0; i < lcnt; i++) {
-                    NvLatencyFrameReport *rep = &g_lat_ring[(oldest + i) & (DX12_LATENCY_RING_SZ - 1U)];
-                    if (rep->frameID == present_id) {
-                        uint64_t clamped = end_us;
-                        if (clamped > rep->gpuRenderEndTime) clamped = rep->gpuRenderEndTime;
-                        if (clamped >= rep->presentStartTime) {
-                            rep->presentEndTime = clamped;
-                        }
-                        break;
-                    }
                 }
             }
         }
     }
     os_unfair_lock_unlock(&g_telemetry_lock);
+
+    if (g_debug_enabled && sim_to_gpu_us > 0ULL) {
+        dx12_dbg_record_sim_to_gpu(now, sim_to_gpu_us);
+    }
     if (hr < 0) return;
 
     if (g_debug_enabled) {
@@ -2422,12 +2513,18 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
 
     if (patch_bytes(p_set, (const uint8_t *)patch_set, sizeof(patch_set), 1) != SIL_PATCH_OK) return;
     if (patch_bytes(p_get, (const uint8_t *)patch_get, sizeof(patch_get), 1) != SIL_PATCH_OK) {
-        (void)patch_bytes(p_set, (const uint8_t *)expected_set, sizeof(patch_set), 1);
+        if (patch_bytes(p_set, (const uint8_t *)expected_set, sizeof(patch_set), 1) != SIL_PATCH_OK) {
+            sil_patch_fatal_abort("failed to roll back SetSleepMode hook after GetSleepStatus failure", p_set, KERN_FAILURE);
+        }
         return;
     }
     if (patch_bytes(p_slp, (const uint8_t *)patch_slp, sizeof(patch_slp), 1) != SIL_PATCH_OK) {
-        (void)patch_bytes(p_get, (const uint8_t *)expected_get, sizeof(patch_get), 1);
-        (void)patch_bytes(p_set, (const uint8_t *)expected_set, sizeof(patch_set), 1);
+        if (patch_bytes(p_get, (const uint8_t *)expected_get, sizeof(patch_get), 1) != SIL_PATCH_OK) {
+            sil_patch_fatal_abort("failed to roll back GetSleepStatus hook after Sleep failure", p_get, KERN_FAILURE);
+        }
+        if (patch_bytes(p_set, (const uint8_t *)expected_set, sizeof(patch_set), 1) != SIL_PATCH_OK) {
+            sil_patch_fatal_abort("failed to roll back SetSleepMode hook after Sleep failure", p_set, KERN_FAILURE);
+        }
         return;
     }
 
