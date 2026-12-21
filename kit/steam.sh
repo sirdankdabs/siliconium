@@ -15,6 +15,7 @@
 #   steam.sh setup             creates prefix-steam, installs Steam for Windows
 #                              (Valve's installer) and opens it to sign in
 #   steam.sh open              opens Steam's window (sign in, downloads)
+#   steam.sh open-console      opens Steam's Console tab (starts Steam if needed)
 #   steam.sh storage           lists Steam libraries (built-in + external drives):
 #                              <win_path>|<mac_path>|<label>|<connected>|<fstype>|<free_bytes>|<total_bytes>|<builtin>|<external>
 #   steam.sh drives            lists mounted external drives & their Wine letters:
@@ -507,8 +508,8 @@ start_steam() {
   restore_overlay_dlls
   relay_setup
   refresh_packageinfo_if_stale
-  (cd "$steamdir" && nohup "$wine" Steam.exe "$@" -cef-disable-gpu -cef-disable-gpu-compositing \
-    -cef-disable-sandbox > "$home/logs/steam.log" 2>&1 &)
+  (cd "$steamdir" && nohup "$wine" Steam.exe -cef-disable-gpu -cef-disable-gpu-compositing \
+    -cef-disable-sandbox "$@" > "$home/logs/steam.log" 2>&1 &)
 }
 # a URL or command for the Steam that is open (or a new one)
 steam_cmd() { (cd "$steamdir" && "$wine" Steam.exe "$@" > /dev/null 2>&1 &); }
@@ -579,7 +580,7 @@ load_owned() {
 }
 case "${1:-}" in
   library|lookup|state|gamedir|detect) prepare_scan "$1" ;;
-  setup|open|start|ready|launch|download|download-all|download-tool|store|workshop|sync-ownership|add-library|remove-library|cancel-download)
+  setup|open|open-console|console|start|ready|launch|download|download-all|download-tool|store|workshop|sync-ownership|add-library|remove-library|cancel-download)
     [ -f "$kit/tools/sync-dxmt.sh" ] && . "$kit/tools/sync-dxmt.sh" && install_own_winemetal || true
     ;;
 esac
@@ -642,6 +643,15 @@ open)
     steam_cmd steam://open/main
   else
     start_steam
+  fi
+  ;;
+open-console|console)
+  need_steam
+  if running; then
+    sil_ext_sync_prefix "$WINEPREFIX" "$wine"
+    steam_cmd -console steam://open/console
+  else
+    start_steam -console steam://open/console
   fi
   ;;
 quit)
@@ -950,6 +960,6 @@ launch)
   ensure_running silent || exit 1
   steam_cmd -applaunch "${2:?appid}" ;;
 *)
-  die "usage: steam.sh status | library | storage | drives | add-library <dir> | remove-library <win_path> | setup | open | quit | download <id> | cancel-download <id> | download-all | download-tool <id> | store <id> | workshop <id> | sync-ownership | start | ready | wait | gamedir <appid> | state <appid> | detect <appid...> | lookup <id> | launch <appid>"
+  die "usage: steam.sh status | library | storage | drives | add-library <dir> | remove-library <win_path> | setup | open | open-console | quit | download <id> | cancel-download <id> | download-all | download-tool <id> | store <id> | workshop <id> | sync-ownership | start | ready | wait | gamedir <appid> | state <appid> | detect <appid...> | lookup <id> | launch <appid>"
   ;;
 esac

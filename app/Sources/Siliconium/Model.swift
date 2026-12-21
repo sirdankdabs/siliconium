@@ -1700,6 +1700,7 @@ final class AppState: ObservableObject {
         runScript("steam.sh", ["setup"], title: "Installing Steam for Windows") { [weak self] in self?.refreshSteamLibrary() }
     }
     func openSteamLibrary() { runScript("steam.sh", ["open"], title: nil) { [weak self] in self?.refreshSteamLibrary() } }
+    func openSteamConsole() { runScript("steam.sh", ["open-console"], title: nil) { [weak self] in self?.refreshSteamLibrary() } }
     var canQuitSteam: Bool {
         running == nil && !bo2SessionActive && progress == nil &&
             steamDownloadLaunching.isEmpty && steamDownloadCancelling.isEmpty
