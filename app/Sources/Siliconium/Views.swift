@@ -1559,6 +1559,7 @@ struct SteamLibraryView: View {
     @EnvironmentObject var state: AppState
     var search = ""
     @State private var showStorageSheet = false
+    @State private var confirmLogOutSteam = false
 
     private var steamInstalled: Bool { state.steamCampaign["steam"] == "installed" }
     private var signedIn: Bool { state.steamCampaign["signedin"] == "yes" }
@@ -1609,6 +1610,11 @@ struct SteamLibraryView: View {
                     }
                     .disabled(!state.canOpenSteamConsole)
                     .help("Open Steam directly to its Console tab")
+                    Button { confirmLogOutSteam = true } label: {
+                        Label("Log Out", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                    .disabled(!state.canLogOutSteam)
+                    .help("Sign out of Steam to switch accounts. Installed games and external drives stay untouched.")
                     quitSteamButton
                     Button { state.syncSteamOwnership() } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
@@ -1685,6 +1691,12 @@ struct SteamLibraryView: View {
         .sheet(isPresented: $state.showBO7GPTK4Sheet) {
             BO7GPTK4SetupSheet()
                 .environmentObject(state)
+        }
+        .confirmationDialog("Log out of Steam?", isPresented: $confirmLogOutSteam) {
+            Button("Log Out", role: .destructive) { state.logOutSteam() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Closes Steam and clears your saved Steam sign-in. Your installed games, saves and external drives are not touched.")
         }
         .task {
             // Steam's downloads move on their own: poll faster (2s) while downloading so

@@ -6,6 +6,7 @@
 # folders it downloads.
 #
 #   steam.sh quit              asks Steam to exit, never kills a shared Wine server
+#   steam.sh logout            closes Steam and clears saved Steam sign-in (keeps installed games)
 #   steam.sh status            steam=installed|missing  signedin=yes|no  running=yes|no
 #   steam.sh library           one line per game in the catalog:
 #                              <id>|<state>|<folder>|<part>:<state>,...|<DLC installed>|<tool>:<state>,...|<owned>|<progress>
@@ -508,6 +509,7 @@ start_steam() {
   restore_overlay_dlls
   relay_setup
   refresh_packageinfo_if_stale
+  steam_record_session_mark
   (cd "$steamdir" && nohup "$wine" Steam.exe -cef-disable-gpu -cef-disable-gpu-compositing \
     -cef-disable-sandbox "$@" > "$home/logs/steam.log" 2>&1 &)
 }
@@ -518,6 +520,7 @@ start_steam_checked() {
   restore_overlay_dlls
   relay_setup
   refresh_packageinfo_if_stale
+  steam_record_session_mark
   (
     cd "$steamdir" || exit 1
     trap '' HUP
@@ -533,6 +536,11 @@ start_steam_checked() {
     fi
     sleep "$step_s"
   done
+  if ! kill -0 "$pid" 2>/dev/null; then
+    wait "$pid" || rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    die "Could not start Steam for Windows (exit $rc). See logs/steam.log."
+  fi
   return 0
 }
 # a URL or command for the Steam that is open (or a new one)
@@ -554,27 +562,33 @@ steam_cmd_checked() {
     fi
     sleep "$step_s"
   done
+  if ! kill -0 "$pid" 2>/dev/null; then
+    wait "$pid" || rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    die "Could not open Steam Console (exit $rc). See logs/steam-console.log."
+  fi
   return 0
 }
 wait_steam_console_ipc() {
-  local tries=${SIL_STEAM_CONSOLE_WAIT_TRIES:-20} step_s=${SIL_STEAM_CONSOLE_WAIT_STEP:-0.25} i
+  local mark=${1:-} tries=${SIL_STEAM_CONSOLE_WAIT_TRIES:-20} step_s=${SIL_STEAM_CONSOLE_WAIT_STEP:-0.25} i
   for ((i = 0; i < tries; i++)); do
     running || return 1
-    steam_logged_on && return 0
+    steam_session_logged_on "$mark" && return 0
     sleep "$step_s"
   done
   running || return 1
-  steam_logged_on && return 0
+  steam_session_logged_on "$mark" && return 0
   return 2
 }
 open_steam_console() {
-  local wait_rc=0 grace=${SIL_STEAM_CONSOLE_IPC_GRACE:-1}
+  local wait_rc=0 grace=${SIL_STEAM_CONSOLE_IPC_GRACE:-1} mark
   need_engine
   need_steam
   if running; then
-    if ! steam_logged_on; then
+    mark=$(steam_session_mark)
+    if ! steam_session_logged_on "$mark"; then
       step "Waiting for Steam to finish starting..."
-      wait_steam_console_ipc || wait_rc=$?
+      wait_steam_console_ipc "$mark" || wait_rc=$?
       if [ "$wait_rc" -eq 0 ]; then
         [ "$grace" = 0 ] || sleep "$grace"
         if running; then
@@ -602,11 +616,222 @@ shutdown_steam() {
   local i
   steam_cmd -shutdown
   for ((i=0; i<40; i++)); do
-    running || return 0
+    if ! running; then
+      steam_clear_session_mark
+      return 0
+    fi
     sleep 0.5
   done
   running && die "Steam is still running. Finish any open game and close Steam before retrying."
+  steam_clear_session_mark
   return 0
+}
+# Atomically strip only "Accounts" and "ConnectCache" blocks from Steam's
+# config/config.vdf while preserving all other settings verbatim.
+strip_steam_config_auth() {
+  local cfg=$1
+  [ -f "$cfg" ] && [ ! -L "$cfg" ] || return 0
+  /usr/bin/python3 -I - "$cfg" <<'PY'
+import os, stat, sys, tempfile
+
+path = sys.argv[1]
+try:
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(0)
+    with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
+        text = f.read()
+except OSError:
+    sys.exit(0)
+
+n = len(text)
+remove_spans = []
+
+def skip_ws_comments(pos):
+    while pos < n:
+        ch = text[pos]
+        if ch in " \t\r\n":
+            pos += 1
+        elif ch == "/" and pos + 1 < n and text[pos + 1] == "/":
+            nl = text.find("\n", pos + 2)
+            pos = n if nl == -1 else nl + 1
+        else:
+            break
+    return pos
+
+def parse_quoted(pos):
+    if pos >= n or text[pos] != '"':
+        return None, pos
+    pos += 1
+    chars = []
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\" and pos + 1 < n:
+            chars.append(text[pos + 1])
+            pos += 2
+        elif ch == '"':
+            return "".join(chars), pos + 1
+        else:
+            chars.append(ch)
+            pos += 1
+    return None, pos
+
+def expand_span_to_lines(start, end):
+    ls = text.rfind("\n", 0, start)
+    ls = 0 if ls == -1 else ls + 1
+    if text[ls:start].strip(" \t") == "":
+        start = ls
+    while end < n and text[end] in " \t":
+        end += 1
+    if end < n and text[end] == "\r":
+        end += 1
+    if end < n and text[end] == "\n":
+        end += 1
+    return start, end
+
+def parse_entries(pos, stop_brace):
+    while True:
+        pos = skip_ws_comments(pos)
+        if pos >= n:
+            return pos, not stop_brace
+        if text[pos] == "}":
+            return (pos + 1, True) if stop_brace else (pos, False)
+        key_start = pos
+        key, pos = parse_quoted(pos)
+        if key is None:
+            return pos, False
+        pos = skip_ws_comments(pos)
+        if pos >= n:
+            return pos, False
+        strip_key = key.lower() in ("accounts", "connectcache")
+        if text[pos] == "{":
+            val_pos, ok = parse_entries(pos + 1, True)
+            if not ok:
+                return val_pos, False
+            if strip_key:
+                remove_spans.append(expand_span_to_lines(key_start, val_pos))
+            pos = val_pos
+        elif text[pos] == '"':
+            val, val_pos = parse_quoted(pos)
+            if val is None:
+                return val_pos, False
+            if strip_key:
+                remove_spans.append(expand_span_to_lines(key_start, val_pos))
+            pos = val_pos
+        else:
+            return pos, False
+
+_, ok = parse_entries(0, False)
+if not ok or not remove_spans:
+    sys.exit(0)
+
+# Merge overlapping/nested spans (e.g. ConnectCache inside Accounts) cleanly.
+remove_spans.sort()
+merged = []
+for s, e in remove_spans:
+    if merged and s <= merged[-1][1]:
+        if e > merged[-1][1]:
+            merged[-1] = (merged[-1][0], e)
+    else:
+        merged.append((s, e))
+
+parts = []
+cur = 0
+for s, e in merged:
+    parts.append(text[cur:s])
+    cur = e
+parts.append(text[cur:])
+new_text = "".join(parts)
+if new_text == text:
+    sys.exit(0)
+
+fd, tmp = tempfile.mkstemp(prefix=".sil-vdf-", dir=os.path.dirname(path))
+try:
+    os.chmod(tmp, stat.S_IMODE(st.st_mode))
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(new_text)
+    os.replace(tmp, path)
+finally:
+    if os.path.exists(tmp):
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+PY
+}
+# Reset Steam auto-login registry keys directly in user.reg when Wine is absent.
+reset_steam_user_reg_offline() {
+  local reg=$1
+  [ -f "$reg" ] && [ ! -L "$reg" ] || return 0
+  /usr/bin/python3 -I - "$reg" <<'PY'
+import os, stat, sys, tempfile
+
+path = sys.argv[1]
+try:
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(0)
+    with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
+        lines = f.readlines()
+except OSError:
+    sys.exit(0)
+
+steam_updates = {
+    '"AutoLoginUser"': '"AutoLoginUser"=""\n',
+    '"RememberPassword"': '"RememberPassword"=dword:00000000\n',
+    '"AlreadyRetriedOfflineMode"': '"AlreadyRetriedOfflineMode"=dword:00000000\n',
+}
+active_updates = {
+    '"ActiveUser"': '"ActiveUser"=dword:00000000\n',
+    '"pid"': '"pid"=dword:00000000\n',
+}
+
+section = None
+changed = False
+out = []
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("["):
+        low = stripped.lower()
+        if low.startswith("[software\\\\valve\\\\steam]"):
+            section = "steam"
+        elif low.startswith("[software\\\\valve\\\\steam\\\\activeprocess]"):
+            section = "active"
+        else:
+            section = None
+        out.append(line)
+        continue
+    table = steam_updates if section == "steam" else (active_updates if section == "active" else None)
+    if table is not None and "=" in stripped:
+        key = stripped.split("=", 1)[0].strip()
+        matched = None
+        for k, replacement in table.items():
+            if key.lower() == k.lower():
+                matched = replacement
+                break
+        if matched is not None:
+            if line != matched:
+                changed = True
+            out.append(matched)
+            continue
+    out.append(line)
+
+if not changed:
+    sys.exit(0)
+
+fd, tmp = tempfile.mkstemp(prefix=".sil-reg-", dir=os.path.dirname(path))
+try:
+    os.chmod(tmp, stat.S_IMODE(st.st_mode))
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.writelines(out)
+    os.replace(tmp, path)
+finally:
+    if os.path.exists(tmp):
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+PY
 }
 # Steam drops commands while it is starting. Reusing a signed-in client
 # needs no new log line. A fresh client must produce its own login.
@@ -736,6 +961,46 @@ open-console|console)
 quit)
   need_steam
   if running; then shutdown_steam; fi
+  ;;
+logout)
+  need_steam
+  if running; then
+    need_engine
+    step "Closing Steam for Windows..."
+    shutdown_steam
+  fi
+  step "Clearing saved Steam sign-in..."
+  steam_clear_session_mark
+  rm -f "$steamdir/config/loginusers.vdf"
+  for udir in "$WINEPREFIX"/drive_c/users/*; do
+    [ -d "$udir" ] && [ ! -L "$udir" ] || continue
+    rm -f "$udir/AppData/Local/Steam/local.vdf"
+    if [ -d "$udir/AppData/Local/Steam/htmlcache" ] && [ ! -L "$udir/AppData/Local/Steam/htmlcache" ]; then
+      rm -rf "$udir/AppData/Local/Steam/htmlcache"
+    fi
+  done
+  for f in "$steamdir"/ssfn*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    [ -d "$f" ] && [ ! -L "$f" ] && continue
+    rm -f "$f"
+  done
+  strip_steam_config_auth "$steamdir/config/config.vdf"
+  rm -f "$steamdir/appcache/packageinfo.vdf" \
+        "$home/cache/steam-license.stamp" \
+        "$steamdir/logs/connection_log.txt"
+  if [ -f "$WINEPREFIX/user.reg" ]; then
+    if [ -x "$wine" ]; then
+      "$wine" reg add 'HKCU\Software\Valve\Steam' /v AutoLoginUser /t REG_SZ /d "" /f >/dev/null 2>&1 || true
+      "$wine" reg add 'HKCU\Software\Valve\Steam' /v RememberPassword /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
+      "$wine" reg add 'HKCU\Software\Valve\Steam' /v AlreadyRetriedOfflineMode /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
+      "$wine" reg add 'HKCU\Software\Valve\Steam\ActiveProcess' /v ActiveUser /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
+      "$wine" reg add 'HKCU\Software\Valve\Steam\ActiveProcess' /v pid /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
+      [ -x "$WINESERVER" ] && "$WINESERVER" -w 2>/dev/null || true
+    else
+      reset_steam_user_reg_offline "$WINEPREFIX/user.reg"
+    fi
+  fi
+  step "Logged out of Steam"
   ;;
 storage)
   [ -d "$WINEPREFIX" ] || exit 0
@@ -1039,6 +1304,6 @@ launch)
   ensure_running silent || exit 1
   steam_cmd -applaunch "${2:?appid}" ;;
 *)
-  die "usage: steam.sh status | library | storage | drives | add-library <dir> | remove-library <win_path> | setup | open | open-console | quit | download <id> | cancel-download <id> | download-all | download-tool <id> | store <id> | workshop <id> | sync-ownership | start | ready | wait | gamedir <appid> | state <appid> | detect <appid...> | lookup <id> | launch <appid>"
+  die "usage: steam.sh status | library | storage | drives | add-library <dir> | remove-library <win_path> | setup | open | open-console | quit | logout | download <id> | cancel-download <id> | download-all | download-tool <id> | store <id> | workshop <id> | sync-ownership | start | ready | wait | gamedir <appid> | state <appid> | detect <appid...> | lookup <id> | launch <appid>"
   ;;
 esac

@@ -80,6 +80,10 @@ struct PlutoniumLauncherView: View {
                 .padding(.bottom, 32)
             }
         }
+        .sheet(isPresented: $state.showMW3DownloadSheet) {
+            MW3DownloadSheet()
+                .environmentObject(state)
+        }
         .confirmationDialog("Remove Plutonium setup?", isPresented: $confirmRemoveAll) {
             Button("Remove everything (engine and Plutonium)", role: .destructive) { state.removeSetup("all") }
             Button("Cancel", role: .cancel) {}
@@ -99,7 +103,8 @@ struct PlutoniumGameRow: View {
     private var problem: String? { state.folderProblem(for: game) }
     private var folderUsable: Bool { folder != nil && problem == nil }
     private var isPlaying: Bool { state.running == game }
-    private var canPlay: Bool { plutoniumReady && folderUsable && state.running == nil && state.progress == nil }
+    private var isDownloadingMW3: Bool { game == .iw5 && state.mw3Download != nil }
+    private var canPlay: Bool { plutoniumReady && folderUsable && state.running == nil && state.progress == nil && !isDownloadingMW3 }
 
     var body: some View {
         SteamRowLayout(spacing: 14) {
@@ -128,16 +133,55 @@ struct PlutoniumGameRow: View {
                     .fixedSize()
             }
             HStack(spacing: 5) {
-                Circle().fill(dotColor).frame(width: 6, height: 6).accessibilityHidden(true)
-                Text(statusText).font(.system(size: 11)).opacity(0.75).fixedSize()
-                if let folder {
+                if isDownloadingMW3 {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                        .frame(width: 10, height: 10)
+                } else {
+                    Circle().fill(dotColor).frame(width: 6, height: 6).accessibilityHidden(true)
+                }
+                Text(statusText).font(.system(size: 11)).opacity(isDownloadingMW3 ? 0.9 : 0.75).fixedSize()
+                if !isDownloadingMW3, let folder {
                     Text("· \(folder.lastPathComponent)")
                         .font(.system(size: 11)).opacity(0.65)
                         .lineLimit(1).truncationMode(.middle)
                         .help(folder.path)
                 }
             }
-            if let problem {
+            if game == .iw5, let dl = state.mw3Download {
+                let pct = dl.displayOverallPercent
+                VStack(alignment: .leading, spacing: 3) {
+                    if dl.stage == "downloading" && pct > 0 {
+                        ProgressView(value: pct, total: 100)
+                            .progressViewStyle(.linear)
+                            .tint(Color(red: 0.35, green: 0.75, blue: 1))
+                            .frame(maxWidth: 320)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .tint(Color(red: 0.35, green: 0.75, blue: 1))
+                            .frame(maxWidth: 320)
+                    }
+                    HStack(spacing: 8) {
+                        Text(inlineMW3ProgressCaption(dl))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let stats = dl.liveStatsText {
+                            Text(stats)
+                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.85))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+                }
+                .padding(.top, 2)
+                .contentShape(Rectangle())
+                .onTapGesture { state.showMW3DownloadSheet = true }
+            } else if let problem {
                 Label(problem, systemImage: "exclamationmark.triangle.fill")
                     .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
                     .font(.system(size: 11))
@@ -149,8 +193,13 @@ struct PlutoniumGameRow: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if game == .iw5 && !folderUsable {
+                Text("MW3 Dedicated Server from Steam (~15 GB)")
+                    .font(.system(size: 11))
+                    .opacity(0.65)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            if folderUsable && game == .iw5 {
+            if folderUsable && game == .iw5 && !isDownloadingMW3 {
                 Label("Look for Survival in the community server list.", systemImage: "info.circle")
                     .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
                     .font(.system(size: 11))
@@ -162,7 +211,12 @@ struct PlutoniumGameRow: View {
     }
 
     @ViewBuilder private var actions: some View {
-        if folderUsable {
+        if isDownloadingMW3 {
+            Button("Show Progress") { state.showMW3DownloadSheet = true }
+                .buttonStyle(.borderedProminent)
+            Button("Cancel") { state.cancelMW3Download() }
+                .buttonStyle(.bordered)
+        } else if folderUsable {
             ForEach(game.modes) { mode in
                 if mode.id == game.modes.first?.id {
                     Button { state.play(game, mode: mode) } label: {
@@ -187,6 +241,10 @@ struct PlutoniumGameRow: View {
             Menu {
                 Button("Change folder…") { state.chooseFolder(for: game) }
                     .disabled(state.running != nil || state.progress != nil)
+                if game == .iw5 {
+                    Button("Download / Verify Game Files…") { state.openMW3DownloadSheet() }
+                        .disabled(state.running != nil || state.progress != nil)
+                }
                 if let folder {
                     Button("Show the game's folder") { NSWorkspace.shared.open(folder) }
                 }
@@ -228,12 +286,26 @@ struct PlutoniumGameRow: View {
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel("More options for \(game.title)")
             .help("More options for \(game.title)")
-        } else {
-            if game == .iw5 {
+        } else if game == .iw5 {
+            Button { state.openMW3DownloadSheet() } label: {
+                Label("Download Game Files", systemImage: "arrow.down.circle.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(state.running != nil || state.progress != nil)
+            .help("Download the official 32-bit Modern Warfare 3 Dedicated Server files from Steam (~15 GB).")
+            Button { state.chooseFolder(for: game) } label: {
+                Label(folder == nil ? "Choose Folder…" : "Change Folder…", systemImage: "folder.badge.plus")
+            }
+            .buttonStyle(.bordered)
+            .disabled(state.running != nil || state.progress != nil)
+            .accessibilityLabel("Choose folder for \(game.title)")
+            .help(state.expectedFolderDetail(game))
+            if problem != nil {
                 Button("32-bit files…") { state.showIW5FilesHelp() }
                     .buttonStyle(.bordered)
                     .help("Modern Warfare 3 on Plutonium requires 32-bit game files")
             }
+        } else {
             Button { state.chooseFolder(for: game) } label: {
                 Label(folder == nil ? "Choose Folder…" : "Change Folder…", systemImage: "folder.badge.plus")
             }
@@ -244,7 +316,21 @@ struct PlutoniumGameRow: View {
         }
     }
 
+    private func inlineMW3ProgressCaption(_ dl: AppState.MW3DownloadProgress) -> String {
+        if state.mw3AuthPrompt != nil {
+            return "Choose Show Progress to finish Steam sign-in."
+        }
+        if dl.stage == "downloading" && dl.depotIndex > 0 {
+            let pctPart = dl.displayOverallPercent > 0 ? String(format: " · %.0f%%", dl.displayOverallPercent) : ""
+            return "Depot \(dl.depotIndex) of \(dl.depotTotal)\(pctPart)"
+        }
+        return dl.stageMessage
+    }
+
     private var statusText: String {
+        if isDownloadingMW3 {
+            return state.mw3Download?.stage == "waiting_signin" ? "Waiting for Steam" : "Downloading"
+        }
         if isPlaying { return "Playing" }
         if problem != nil { return "Folder issue" }
         if folderUsable {
@@ -255,7 +341,7 @@ struct PlutoniumGameRow: View {
     }
 
     private var dotColor: Color {
-        if isPlaying { return Color(red: 0.35, green: 0.75, blue: 1) }
+        if isDownloadingMW3 || isPlaying { return Color(red: 0.35, green: 0.75, blue: 1) }
         if problem != nil { return .orange }
         if folderUsable { return plutoniumReady ? Color(red: 0.30, green: 0.82, blue: 0.48) : .orange }
         return .white.opacity(0.35)

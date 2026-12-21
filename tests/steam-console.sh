@@ -42,14 +42,22 @@ if [ -f "$SIL_HOME/steam-polls" ]; then
   n=$((n + 1))
   printf '%s\n' "$n" > "$SIL_HOME/steam-polls"
   if [ -f "$SIL_HOME/login-on-poll" ] && [ "$n" -ge "$(cat "$SIL_HOME/login-on-poll")" ]; then
-    printf '[01] [Logged On, test]\n' > "$SIL_HOME/prefix-steam/drive_c/Program Files (x86)/Steam/logs/connection_log.txt"
+    if [ -f "$SIL_HOME/append-login" ]; then
+      printf '[99] [Logged On, current]\n' >> "$SIL_HOME/prefix-steam/drive_c/Program Files (x86)/Steam/logs/connection_log.txt"
+    else
+      printf '[01] [Logged On, test]\n' > "$SIL_HOME/prefix-steam/drive_c/Program Files (x86)/Steam/logs/connection_log.txt"
+    fi
   fi
   if [ -f "$SIL_HOME/exit-on-poll" ] && [ "$n" -ge "$(cat "$SIL_HOME/exit-on-poll")" ]; then
     rm -f "$SIL_HOME/steam-running"
   fi
 fi
 if [ -e "$SIL_HOME/steam-running" ]; then
-  echo "  4321 Steam.exe"
+  if [ -f "$SIL_HOME/steam-etime" ]; then
+    printf '  4321 %s Steam.exe\n' "$(cat "$SIL_HOME/steam-etime")"
+  else
+    echo "  4321 Steam.exe"
+  fi
 fi
 EOF
 
@@ -80,6 +88,9 @@ fi
     i=$((i + 1))
   done
 } > "$SIL_HOME/wine-requests.log"
+if [ -n "${SIL_MOCK_WINE_DELAY:-}" ]; then
+  /bin/sleep "$SIL_MOCK_WINE_DELAY"
+fi
 exit "${SIL_MOCK_WINE_RC:-0}"
 EOF
 
@@ -163,6 +174,15 @@ if out=$(SIL_MOCK_WINE_RC=42 run_steam open-console 2>&1); then
 fi
 printf '%s\n' "$out" | grep -Fq "ERROR: Could not start Steam for Windows (exit 42)"
 
+# 2c. Cold start failure during the FINAL polling sleep is caught (STEAM-1).
+rm -f "$req_log" "$home/steam-running"
+if out=$(SIL_STEAM_START_CHECK_TRIES=1 SIL_STEAM_START_CHECK_STEP=0.15 SIL_MOCK_WINE_DELAY=0.04 SIL_MOCK_WINE_RC=43 \
+    SIL_HOME="$home" PATH="$fakebin:$PATH" /bin/bash "$steam_sh" open-console 2>&1); then
+  echo "ERROR: expected cold open-console failure when wine exits 43 during final sleep" >&2
+  exit 1
+fi
+printf '%s\n' "$out" | grep -Fq "ERROR: Could not start Steam for Windows (exit 43)"
+
 # 3. Case B: Steam ALREADY running and signed in via open-console and console alias (exact 3 args).
 for subcmd in open-console console; do
   rm -f "$req_log" "$ws_log" "$home/steam-polls" "$home/login-on-poll" "$home/exit-on-poll"
@@ -210,7 +230,7 @@ printf '%s\n' "$out" | grep -Fq "ERROR: Steam is still starting up or waiting fo
 [ ! -e "$req_log" ]
 
 # 3e. Warm IPC Wine failure propagates ERROR instead of succeeding silently.
-rm -f "$req_log"
+rm -f "$req_log" "$home/steam-etime" "$home/append-login" "$home/cache/steam-session.mark"
 touch "$home/steam-running"
 printf '[01] [Logged On, test]\n' > "$conn_log"
 if out=$(SIL_MOCK_WINE_RC=17 run_steam open-console 2>&1); then
@@ -218,6 +238,83 @@ if out=$(SIL_MOCK_WINE_RC=17 run_steam open-console 2>&1); then
   exit 1
 fi
 printf '%s\n' "$out" | grep -Fq "ERROR: Could not open Steam Console (exit 17)"
+
+# 3f. Warm IPC failure during the FINAL polling sleep is caught (STEAM-1).
+rm -f "$req_log" "$home/steam-etime" "$home/append-login" "$home/cache/steam-session.mark"
+touch "$home/steam-running"
+printf '[01] [Logged On, test]\n' > "$conn_log"
+if out=$(SIL_STEAM_CMD_CHECK_TRIES=1 SIL_STEAM_CMD_CHECK_STEP=0.15 SIL_MOCK_WINE_DELAY=0.04 SIL_MOCK_WINE_RC=19 \
+    SIL_HOME="$home" PATH="$fakebin:$PATH" /bin/bash "$steam_sh" open-console 2>&1); then
+  echo "ERROR: expected warm open-console failure when wine exits 19 during final sleep" >&2
+  exit 1
+fi
+printf '%s\n' "$out" | grep -Fq "ERROR: Could not open Steam Console (exit 19)"
+
+# 3g. Stale historical Logged On followed by a new Startup message MUST NOT bypass readiness polling (STEAM-1).
+rm -f "$req_log" "$ws_log" "$home/steam-etime" "$home/exit-on-poll" "$home/cache/steam-session.mark"
+touch "$home/steam-running" "$home/append-login"
+printf '[2026-12-20 10:00:00] [Logged On, 5, 16]\n[2026-12-20 11:00:00] Startup - updater built Dec 10 2026\n' > "$conn_log"
+printf '0\n' > "$home/steam-polls"
+printf '2\n' > "$home/login-on-poll"
+out=$(run_steam open-console 2>&1)
+printf '%s\n' "$out" | grep -Fq "==> Waiting for Steam to finish starting..."
+wait_for_request
+assert_wine_args "stale-history-with-startup open-console" \
+  "Steam.exe" "-console" "steam://open/console"
+
+# 3h. Stale historical Logged On with NO startup line after cold start_steam MUST NOT bypass readiness polling (STEAM-1).
+rm -f "$req_log" "$ws_log" "$home/steam-running" "$home/steam-etime" "$home/steam-polls" "$home/login-on-poll" "$home/exit-on-poll" "$home/append-login"
+printf '[2026-12-20 10:00:00] [Logged On, 5, 16]\n' > "$conn_log"
+# Cold steam.sh open records steam-session.mark at the historical log offset.
+run_steam open
+wait_for_request
+rm -f "$req_log"
+touch "$home/steam-running"
+# Without a new login written after launch, open-console must NOT immediately forward.
+if out=$(run_steam open-console 2>&1); then
+  echo "ERROR: expected timeout error when only stale pre-launch Logged On exists" >&2
+  exit 1
+fi
+printf '%s\n' "$out" | grep -Fq "==> Waiting for Steam to finish starting..."
+printf '%s\n' "$out" | grep -Fq "ERROR: Steam is still starting up or waiting for you to sign in."
+[ ! -e "$req_log" ]
+# Once the new session appends its own Logged On entry, open-console waits and succeeds.
+touch "$home/append-login"
+printf '0\n' > "$home/steam-polls"
+printf '2\n' > "$home/login-on-poll"
+out=$(run_steam open-console 2>&1)
+printf '%s\n' "$out" | grep -Fq "==> Waiting for Steam to finish starting..."
+wait_for_request
+assert_wine_args "stale-history-session-mark open-console" \
+  "Steam.exe" "-console" "steam://open/console"
+
+# 3i. Stale historical Logged On without session mark is also rejected when log mtime predates Steam process start (etime) (STEAM-1).
+rm -f "$req_log" "$ws_log" "$home/steam-polls" "$home/login-on-poll" "$home/exit-on-poll" "$home/append-login" "$home/cache/steam-session.mark"
+touch "$home/steam-running"
+printf '[2026-12-20 10:00:00] [Logged On, 5, 16]\n' > "$conn_log"
+/usr/bin/python3 -c 'import os, sys, time; t = time.time() - 120; os.utime(sys.argv[1], (t, t))' "$conn_log"
+printf '00:01\n' > "$home/steam-etime"
+if out=$(run_steam open-console 2>&1); then
+  echo "ERROR: expected timeout error when connection_log.txt mtime predates Steam process start" >&2
+  exit 1
+fi
+printf '%s\n' "$out" | grep -Fq "==> Waiting for Steam to finish starting..."
+printf '%s\n' "$out" | grep -Fq "ERROR: Steam is still starting up or waiting for you to sign in."
+[ ! -e "$req_log" ]
+
+# 3j. Stale historical Logged On timestamp followed by an unrecognized new-mtime line is ALSO rejected when timestamp predates Steam start (STEAM-1).
+rm -f "$req_log" "$ws_log" "$home/steam-polls" "$home/login-on-poll" "$home/exit-on-poll" "$home/append-login" "$home/cache/steam-session.mark"
+touch "$home/steam-running"
+printf '[2020-01-01 10:00:00] [Logged On, 5, 16]\n[2026-12-20 11:00:01] [0,0] InitConnection\n' > "$conn_log"
+printf '00:01\n' > "$home/steam-etime"
+if out=$(run_steam open-console 2>&1); then
+  echo "ERROR: expected timeout error when Logged On timestamp predates Steam process start" >&2
+  exit 1
+fi
+printf '%s\n' "$out" | grep -Fq "==> Waiting for Steam to finish starting..."
+printf '%s\n' "$out" | grep -Fq "ERROR: Steam is still starting up or waiting for you to sign in."
+[ ! -e "$req_log" ]
+rm -f "$home/steam-etime" "$home/append-login" "$home/cache/steam-session.mark"
 
 # 4. Regression check: steam.sh open still works in both cold and warm (including pre-login) states.
 rm -f "$req_log" "$home/steam-running" "$conn_log" "$home/steam-polls" "$home/login-on-poll" "$home/exit-on-poll"

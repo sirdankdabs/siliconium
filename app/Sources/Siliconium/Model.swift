@@ -191,6 +191,7 @@ final class AppState: ObservableObject {
     @Published private(set) var runningMW4 = false
     @Published private(set) var openingSteam = false
     @Published private(set) var openingSteamConsole = false
+    @Published private(set) var loggingOutSteam = false
     @Published var running: Game? {            // a game started from here
         didSet {
             if running == nil {
@@ -569,7 +570,7 @@ final class AppState: ObservableObject {
         alert.informativeText = """
             Steam updated Modern Warfare 3 to 64-bit in September 2026. Plutonium's IW5 client only runs the 32-bit game, so the 64-bit folder Steam installs cannot be used.
 
-            Siliconium needs a 32-bit copy of the game: a folder with main/, zone/ and mss32.dll. It does not download game files. Plutonium brings its own iw5mp.exe, so the original executable is not needed.
+            Use Download Game Files on the Modern Warfare 3 row to fetch the official 32-bit Dedicated Server files from Steam (~15 GB), or choose an existing 32-bit folder with main/, zone/ and mss32.dll. Plutonium brings its own iw5mp.exe, so the original executable is not needed.
             """
         alert.addButton(withTitle: "OK")
         alert.runModal()
@@ -856,6 +857,105 @@ final class AppState: ObservableObject {
         case code(String)
         case password(String)
     }
+
+    struct MW3Status: Equatable, Sendable {
+        var steamInstalled = false
+        var steamSignedIn = false
+        var steamHasToken = false
+        var steamRunning = false
+        var depotDownloaderInstalled = false
+        var defaultDir = ""
+        var iw5Dir = ""
+        var resumableDir = ""
+        var completedDepots = 0
+    }
+
+    struct MW3DownloadProgress: Equatable, Sendable {
+        var installDir: String
+        var stage: String = "preparing"
+        var stageMessage: String = "Preparing download..."
+        var depotIndex: Int = 0
+        var depotTotal: Int = 2
+        var depotId: String = ""
+        var depotLabel: String = ""
+        var overallPercent: Double = 0
+        var depotPercent: Double = 0
+        var currentFile: String = ""
+        var speedMBps: Double = 0
+        var depotBytesDone: Int64 = 0
+        var depotBytesTotal: Int64 = 0
+        var overallBytesDone: Int64 = 0
+        var overallBytesTotal: Int64 = 0
+        var etaSeconds: Int = -1
+        var phase: String = ""
+
+        var displayDepotPercent: Double {
+            if depotBytesTotal > 0 && phase == "downloading" && depotBytesDone > 0 {
+                return max(depotPercent, min(99.9, (Double(depotBytesDone) / Double(depotBytesTotal)) * 100.0))
+            }
+            return depotPercent
+        }
+
+        var displayOverallPercent: Double {
+            if overallBytesTotal > 0 && phase == "downloading" && overallBytesDone > 0 {
+                return max(overallPercent, min(99.9, (Double(overallBytesDone) / Double(overallBytesTotal)) * 100.0))
+            }
+            return overallPercent
+        }
+
+        var formattedETA: String? {
+            guard etaSeconds > 0 else { return nil }
+            if etaSeconds < 60 { return "<1 min left" }
+            let mins = (etaSeconds + 30) / 60
+            if mins < 60 { return "~\(mins) min left" }
+            let hrs = mins / 60
+            let rem = mins % 60
+            return rem > 0 ? "~\(hrs)h \(rem)m left" : "~\(hrs)h left"
+        }
+
+        var liveStatsText: String? {
+            switch phase {
+            case "downloading":
+                var parts: [String] = []
+                if overallBytesTotal > 0 && overallBytesDone > 0 {
+                    let doneStr = ByteCountFormatter.string(fromByteCount: overallBytesDone, countStyle: .file)
+                    let totStr = ByteCountFormatter.string(fromByteCount: overallBytesTotal, countStyle: .file)
+                    parts.append("\(doneStr) / \(totStr)")
+                } else if depotBytesTotal > 0 && depotBytesDone > 0 {
+                    let doneStr = ByteCountFormatter.string(fromByteCount: depotBytesDone, countStyle: .file)
+                    let totStr = ByteCountFormatter.string(fromByteCount: depotBytesTotal, countStyle: .file)
+                    parts.append("\(doneStr) / \(totStr)")
+                }
+                if speedMBps >= 0.05 {
+                    parts.append(String(format: "%.1f MB/s", speedMBps))
+                }
+                if let eta = formattedETA {
+                    parts.append(eta)
+                }
+                return parts.isEmpty ? nil : parts.joined(separator: " · ")
+            case "validating":
+                if depotBytesDone > 0 {
+                    let doneStr = ByteCountFormatter.string(fromByteCount: depotBytesDone, countStyle: .file)
+                    if depotBytesTotal > 0 {
+                        let totStr = ByteCountFormatter.string(fromByteCount: depotBytesTotal, countStyle: .file)
+                        return "Validating · \(doneStr) / \(totStr)"
+                    }
+                    return "Validating · \(doneStr)"
+                }
+                return "Validating existing files..."
+            default:
+                return nil
+            }
+        }
+    }
+
+    enum MW3AuthPrompt: Equatable, Sendable {
+        case qr(width: Int, height: Int, bits: String)
+        case qrURL(String)
+        case mobileApproval(String)
+        case code(String)
+        case password(String)
+    }
     struct SteamStorageLibrary: Identifiable, Equatable, Sendable {
         let winPath: String
         let macPath: String
@@ -939,6 +1039,15 @@ final class AppState: ObservableObject {
     @Published var bo7GPTK4Error: String? = nil
     private var bo7DownloadProcess: Process? = nil
     private var bo7DownloadInput: Pipe? = nil
+    /// Plutonium Modern Warfare 3 (IW5) Dedicated Server depot downloader state.
+    private var mw3StatusRefreshing = false
+    @Published var mw3Status = MW3Status()
+    @Published var mw3Download: MW3DownloadProgress? = nil
+    @Published var mw3AuthPrompt: MW3AuthPrompt? = nil
+    @Published var mw3DownloadError: String? = nil
+    @Published var showMW3DownloadSheet = false
+    private var mw3DownloadProcess: Process? = nil
+    private var mw3DownloadInput: Pipe? = nil
 
     nonisolated private static func parseSteamLibraryLine(_ line: Substring) -> (String, SteamEntry)? {
         func pairs(_ field: String) -> [SteamEntry.Part] {
@@ -1214,6 +1323,257 @@ final class AppState: ObservableObject {
         if let proc, proc.isRunning {
             proc.terminate()
         }
+        let mw3Proc = mw3DownloadProcess
+        mw3DownloadProcess = nil
+        mw3DownloadInput = nil
+        if let mw3Proc, mw3Proc.isRunning {
+            mw3Proc.terminate()
+        }
+    }
+
+    nonisolated private static func parseMW3StatusOutput(_ raw: String) -> MW3Status {
+        var kv: [String: String] = [:]
+        for line in raw.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                kv[String(parts[0])] = String(parts[1])
+            }
+        }
+        var st = MW3Status()
+        st.steamInstalled = kv["steam_installed"] == "yes"
+        st.steamSignedIn = kv["steam_signedin"] == "yes"
+        st.steamHasToken = kv["steam_has_token"] == "yes"
+        st.steamRunning = kv["steam_running"] == "yes"
+        st.depotDownloaderInstalled = kv["depot_downloader"] == "installed"
+        st.defaultDir = kv["default_dir"] ?? ""
+        st.iw5Dir = kv["iw5_dir"] ?? ""
+        st.resumableDir = kv["resumable_dir"] ?? ""
+        st.completedDepots = Int(kv["completed_depots"] ?? "0") ?? 0
+        return st
+    }
+
+    func refreshMW3Status() {
+        guard !mw3StatusRefreshing else { return }
+        mw3StatusRefreshing = true
+        Task.detached(priority: .utility) {
+            let raw = Self.capture("mw3-depot.sh", ["status"])
+            let status = Self.parseMW3StatusOutput(raw)
+            await MainActor.run {
+                self.mw3StatusRefreshing = false
+                if self.mw3Status != status { self.mw3Status = status }
+            }
+        }
+    }
+
+    func openMW3DownloadSheet() {
+        refreshMW3Status()
+        refreshSteamStorage()
+        showMW3DownloadSheet = true
+    }
+
+    func startMW3Download(installDir: String, useQR: Bool = false, revalidate: Bool = false) {
+        guard mw3DownloadProcess == nil else { return }
+        let trimmedDir = installDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDir.isEmpty else { return }
+
+        mw3DownloadError = nil
+        mw3AuthPrompt = nil
+        mw3Download = MW3DownloadProgress(
+            installDir: trimmedDir,
+            stage: "preparing",
+            stageMessage: "Preparing Modern Warfare 3 download..."
+        )
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        var args = [Paths.kit.appendingPathComponent("mw3-depot.sh").path, "download", trimmedDir]
+        if useQR { args.append("--qr") }
+        if revalidate { args.append("--revalidate") }
+        p.arguments = args
+        p.environment = Paths.processEnvironment()
+        p.qualityOfService = .userInitiated
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = outPipe
+        p.standardError = outPipe
+
+        mw3DownloadProcess = p
+        mw3DownloadInput = inPipe
+        logStore.append("Modern Warfare 3 Depot Downloader started")
+
+        let lineBuf = LineStreamBuffer()
+        let deliverMW3Lines: @MainActor ([String]) -> Void = { [weak self] batch in
+            guard let self else { return }
+            for rawLine in batch {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty else { continue }
+                if line.hasPrefix("MW3_EVENT|") {
+                    self.handleMW3Event(line)
+                } else if line.hasPrefix("MW3_LOG|") {
+                    self.logStore.append(String(line.dropFirst(8)))
+                } else if line.hasPrefix("==> ") {
+                    let msg = String(line.dropFirst(4))
+                    self.logStore.append(line)
+                    if var dl = self.mw3Download, dl.stage == "preparing" || dl.stage == "installing_steam" {
+                        dl.stageMessage = msg
+                        self.mw3Download = dl
+                    }
+                } else if line.hasPrefix("ERROR: ") {
+                    let msg = String(line.dropFirst(7))
+                    self.logStore.append(line)
+                    self.mw3DownloadError = msg
+                } else {
+                    self.logStore.append(line)
+                }
+            }
+        }
+
+        outPipe.fileHandleForReading.readabilityHandler = { h in
+            let data = h.availableData
+            if data.isEmpty {
+                h.readabilityHandler = nil
+                let trailing = lineBuf.finish()
+                guard !trailing.isEmpty else { return }
+                Task { @MainActor in deliverMW3Lines(trailing) }
+                return
+            }
+            let batch = lineBuf.append(data)
+            guard !batch.isEmpty else { return }
+            Task { @MainActor in deliverMW3Lines(batch) }
+        }
+
+        p.terminationHandler = { [weak self] proc in
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            let tail = lineBuf.drainAndFinish(from: outPipe.fileHandleForReading)
+            Task { @MainActor [weak self] in
+                if !tail.isEmpty { deliverMW3Lines(tail) }
+                guard let self else { return }
+                let wasCancelled = (self.mw3DownloadProcess == nil)
+                self.mw3DownloadProcess = nil
+                self.mw3DownloadInput = nil
+                self.mw3AuthPrompt = nil
+                self.mw3Download = nil
+                self.settings = Settings.load()
+                self.refreshMW3Status()
+                self.refreshSteamLibrary()
+                if !wasCancelled && proc.terminationStatus == 0 && self.mw3DownloadError == nil {
+                    let finalPath = self.settings["IW5_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? trimmedDir
+                    self.saveFolder(URL(fileURLWithPath: finalPath), for: .iw5, key: "IW5_DIR")
+                    self.showMW3DownloadSheet = false
+                    self.showToast("Modern Warfare 3 is ready to play")
+                } else if !wasCancelled && proc.terminationStatus != 0 && self.mw3DownloadError == nil {
+                    self.mw3DownloadError = "Download stopped unexpectedly (code \(proc.terminationStatus)). Check Show Logs for details."
+                }
+            }
+        }
+
+        do {
+            try p.run()
+        } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            mw3DownloadProcess = nil
+            mw3DownloadInput = nil
+            mw3Download = nil
+            mw3DownloadError = "Could not start Modern Warfare 3 downloader: \(error.localizedDescription)"
+        }
+    }
+
+    private func handleMW3Event(_ line: String) {
+        let parts = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2 else { return }
+        switch parts[1] {
+        case "STAGE":
+            if parts.count >= 4, var dl = mw3Download {
+                dl.stage = parts[2]
+                dl.stageMessage = parts[3]
+                if parts[2] != "qr" && parts[2] != "waiting_signin" && parts[2] != "downloading" {
+                    dl.currentFile = ""
+                }
+                mw3Download = dl
+            }
+        case "QR":
+            if parts.count >= 5, let w = Int(parts[2]), let h = Int(parts[3]) {
+                mw3AuthPrompt = .qr(width: w, height: h, bits: parts[4])
+            }
+        case "QR_URL":
+            if parts.count >= 3, !parts[2].isEmpty {
+                mw3AuthPrompt = .qrURL(parts[2])
+            }
+        case "AUTH_MOBILE":
+            let msg = parts.count >= 3 ? parts[2] : "Approve sign-in in your Steam Mobile App"
+            mw3AuthPrompt = .mobileApproval(msg)
+        case "AUTH_CODE":
+            let msg = parts.count >= 3 ? parts[2] : "Enter your Steam Guard code"
+            mw3AuthPrompt = .code(msg)
+        case "AUTH_PASSWORD":
+            let msg = parts.count >= 3 ? parts[2] : "Enter your Steam password"
+            mw3AuthPrompt = .password(msg)
+        case "AUTH_OK":
+            mw3AuthPrompt = nil
+        case "PROGRESS":
+            // MW3_EVENT|PROGRESS|<depotIdx>|<depotTotal>|<depotId>|<depotLabel>|<overallPct>|<depotPct>|<currentFile>
+            if parts.count >= 9, var dl = mw3Download {
+                let newDepotIdx = Int(parts[2]) ?? dl.depotIndex
+                let newDepotId = parts[4]
+                if newDepotIdx != dl.depotIndex || (!newDepotId.isEmpty && newDepotId != dl.depotId) {
+                    dl.depotBytesDone = 0
+                    dl.depotBytesTotal = 0
+                    dl.depotPercent = 0
+                }
+                dl.stage = "downloading"
+                dl.depotIndex = newDepotIdx
+                dl.depotTotal = Int(parts[3]) ?? dl.depotTotal
+                dl.depotId = newDepotId
+                dl.depotLabel = parts[5]
+                dl.overallPercent = Double(parts[6]) ?? dl.overallPercent
+                dl.depotPercent = Double(parts[7]) ?? dl.depotPercent
+                dl.currentFile = parts[8]
+                mw3Download = dl
+            }
+        case "SPEED":
+            // MW3_EVENT|SPEED|<mbps>|<depotDone>|<depotTotal>|<overallDone>|<overallTotal>|<etaSec>|<phase>
+            if parts.count >= 9, var dl = mw3Download {
+                dl.speedMBps = Double(parts[2]) ?? dl.speedMBps
+                dl.depotBytesDone = Int64(parts[3]) ?? dl.depotBytesDone
+                dl.depotBytesTotal = Int64(parts[4]) ?? dl.depotBytesTotal
+                dl.overallBytesDone = Int64(parts[5]) ?? dl.overallBytesDone
+                dl.overallBytesTotal = Int64(parts[6]) ?? dl.overallBytesTotal
+                dl.etaSeconds = Int(parts[7]) ?? -1
+                dl.phase = parts[8]
+                mw3Download = dl
+            }
+        case "COMPLETE":
+            mw3AuthPrompt = nil
+            if var dl = mw3Download {
+                dl.stage = "done"
+                dl.overallPercent = 100
+                dl.depotPercent = 100
+                mw3Download = dl
+            }
+        default:
+            break
+        }
+    }
+
+    func submitMW3AuthInput(_ text: String) {
+        guard let pipe = mw3DownloadInput else { return }
+        let payload = (text.trimmingCharacters(in: .newlines) + "\n").data(using: .utf8) ?? Data()
+        try? pipe.fileHandleForWriting.write(contentsOf: payload)
+        if case .code = mw3AuthPrompt { mw3AuthPrompt = nil }
+        if case .password = mw3AuthPrompt { mw3AuthPrompt = nil }
+    }
+
+    func cancelMW3Download() {
+        let proc = mw3DownloadProcess
+        mw3DownloadProcess = nil
+        mw3DownloadInput = nil
+        proc?.terminate()
+        mw3AuthPrompt = nil
+        mw3Download = nil
+        mw3DownloadError = nil
+        refreshMW3Status()
     }
 
     func locateBO7Folder(onLinked: ((String) -> Void)? = nil) {
@@ -1725,8 +2085,28 @@ final class AppState: ObservableObject {
     }
     var canQuitSteam: Bool {
         running == nil && !bo2SessionActive && progress == nil &&
-            !openingSteam && !openingSteamConsole &&
-            steamDownloadLaunching.isEmpty && steamDownloadCancelling.isEmpty
+            !openingSteam && !openingSteamConsole && !loggingOutSteam &&
+            steamDownloadLaunching.isEmpty && steamDownloadCancelling.isEmpty &&
+            mw3Download == nil
+    }
+    var canLogOutSteam: Bool {
+        engineInstalled && running == nil && !bo2SessionActive && progress == nil &&
+            !openingSteam && !openingSteamConsole && !loggingOutSteam &&
+            steamDownloadLaunching.isEmpty && steamDownloadCancelling.isEmpty &&
+            mw3Download == nil
+    }
+    func logOutSteam() {
+        guard canLogOutSteam else { return }
+        loggingOutSteam = true
+        runScript("steam.sh", ["logout"], title: "Logging out of Steam...") { [weak self] in
+            guard let self else { return }
+            self.loggingOutSteam = false
+            self.refreshSteamLibrary()
+            self.refreshMW3Status()
+            if self.error == nil {
+                self.showToast("Logged out of Steam")
+            }
+        }
     }
     func quitSteam() {
         guard canQuitSteam else { return }
@@ -4516,6 +4896,10 @@ final class AppState: ObservableObject {
                    process.terminationStatus != 0, self?.error == nil {
                     self?.error = "Could not open Steam Console (exit \(process.terminationStatus)). Choose Show Logs for details and try again."
                 }
+                if script == "steam.sh", args.first == "logout",
+                   process.terminationStatus != 0, self?.error == nil {
+                    self?.error = "Could not log out of Steam (exit \(process.terminationStatus)). Choose Show Logs for details and try again."
+                }
                 let hadError = self?.error != nil
                 if hadError {
                     self?.dismissDirectLaunchHUD()
@@ -4558,6 +4942,7 @@ final class AppState: ObservableObject {
             if script == "steam.sh", let firstArg = args.first {
                 if firstArg == "open" { openingSteam = false }
                 if firstArg == "open-console" || firstArg == "console" { openingSteamConsole = false }
+                if firstArg == "logout" { loggingOutSteam = false }
             }
             self.error = "Cannot run \(script): \(error.localizedDescription)"
             progress = nil
