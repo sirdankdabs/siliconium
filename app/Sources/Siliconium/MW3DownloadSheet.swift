@@ -9,7 +9,6 @@ struct MW3DownloadSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var installDir: String = ""
-    @State private var useQR: Bool = false
     @State private var revalidate: Bool = false
     @State private var authCodeInput: String = ""
     @State private var didInitFields: Bool = false
@@ -17,12 +16,19 @@ struct MW3DownloadSheet: View {
     private static let requiredBytes: Int64 = 18_390_000_000 // ~17.1 GiB (2 depots + 2 GiB headroom)
 
     private var status: AppState.MW3Status { state.mw3Status }
-    private var isDownloading: Bool { state.mw3Download != nil }
+    private var isDownloading: Bool { state.mw3Download != nil || state.mw3DownloadCancelling }
+    private var isCancelling: Bool { state.mw3DownloadCancelling }
     private var isResuming: Bool {
         status.completedDepots == 1 && !status.resumableDir.isEmpty && installDir == status.resumableDir
     }
-    private var hasReusableSteamLogin: Bool {
-        status.steamSignedIn && status.steamHasToken
+    private var hasExistingBrokenIW5: Bool {
+        state.folder(for: .iw5) != nil && !state.iw5Usable
+    }
+    private var canOfferRevalidate: Bool {
+        state.iw5Usable || hasExistingBrokenIW5 || FileManager.default.fileExists(atPath: installDir)
+    }
+    private var destinationProblem: String? {
+        Self.destinationValidationProblem(for: installDir)
     }
     private var availableSpaceBytes: Int64? {
         Self.freeSpaceBytes(for: installDir)
@@ -34,17 +40,19 @@ struct MW3DownloadSheet: View {
     }
     private var canStart: Bool {
         !isDownloading &&
+        !isCancelling &&
+        !state.loggingOutSteam &&
         !installDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        destinationProblem == nil &&
         state.running == nil &&
         state.progress == nil &&
         !hasLowSpace
     }
     private var primaryButtonTitle: String {
         if isResuming { return "Resume Download" }
+        if revalidate && hasExistingBrokenIW5 { return "Verify & Repair" }
         if revalidate { return "Verify & Download" }
-        if !useQR && !hasReusableSteamLogin && status.steamInstalled {
-            return "Sign In & Download"
-        }
+        if hasExistingBrokenIW5 { return "Download / Repair Game Files" }
         return "Download Game Files"
     }
 
@@ -87,14 +95,15 @@ struct MW3DownloadSheet: View {
         if installDir.isEmpty {
             if !status.resumableDir.isEmpty {
                 installDir = status.resumableDir
-            } else if let existing = state.folder(for: .iw5), state.iw5Usable {
+            } else if let existing = state.folder(for: .iw5),
+                      Self.destinationValidationProblem(for: existing.path) == nil {
                 installDir = existing.path
             } else if !status.defaultDir.isEmpty {
                 installDir = status.defaultDir
             }
         }
         if !didInitFields && (!status.defaultDir.isEmpty || !status.resumableDir.isEmpty) {
-            if state.iw5Usable && !isResuming {
+            if (state.iw5Usable || hasExistingBrokenIW5) && !isResuming {
                 revalidate = true
             }
             didInitFields = true
@@ -204,12 +213,17 @@ struct MW3DownloadSheet: View {
                 }
             }
 
-            if isResuming {
-                Label("Depot 1 of 2 is already downloaded. Starting will resume with Depot 2.", systemImage: "arrow.clockwise.circle.fill")
+            if let destErr = destinationProblem {
+                Label(destErr, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if isResuming {
+                Label("Depot 1 of 2 is already staged. Starting will resume with Depot 2.", systemImage: "arrow.clockwise.circle.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.green)
             } else {
-                Text("Saved outside Steam's library so Steam cannot overwrite these 32-bit files.")
+                Text("Files download into a private staging folder and merge after 32-bit verification, leaving unrelated files untouched.")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
@@ -261,42 +275,20 @@ struct MW3DownloadSheet: View {
     private var steamSignInSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                if useQR {
-                    Image(systemName: "qrcode")
-                        .foregroundStyle(Color.accentColor)
-                    Text("Signs in with the Steam mobile app QR code.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if hasReusableSteamLogin {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                    Text("Signed in to Steam. Siliconium will close Steam briefly while files download.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Image(systemName: "info.circle.fill")
-                        .foregroundStyle(Color.accentColor)
-                    Text("Opens Steam so you can sign in (tick Remember me), then closes Steam and downloads here.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Image(systemName: "qrcode")
+                    .foregroundStyle(Color.accentColor)
+                Text("Signs in once with the Steam mobile app QR code to download both 32-bit depots. Your Steam account name is never passed in process arguments or written to logs.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
 
-            HStack(spacing: 16) {
-                Toggle("Sign in with Steam QR code instead", isOn: $useQR)
+            if canOfferRevalidate {
+                Toggle("Re-verify and repair existing files", isOn: $revalidate)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                if state.iw5Usable {
-                    Toggle("Re-verify existing files", isOn: $revalidate)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
             }
         }
         .padding(11)
@@ -393,6 +385,7 @@ struct MW3DownloadSheet: View {
     }
 
     private func activeTitle(_ dl: AppState.MW3DownloadProgress) -> String {
+        if dl.stage == "cancelling" || isCancelling { return "Cancelling download" }
         if state.mw3AuthPrompt != nil { return "Waiting for Steam sign-in" }
         switch dl.stage {
         case "waiting_signin": return "Waiting for Steam sign-in"
@@ -542,20 +535,22 @@ struct MW3DownloadSheet: View {
     private var footer: some View {
         HStack {
             if isDownloading {
-                Button("Cancel Download", role: .destructive) {
+                Button(isCancelling ? "Cancelling…" : "Cancel Download", role: .destructive) {
                     state.cancelMW3Download()
                 }
+                .disabled(isCancelling)
                 Spacer()
                 Button("Hide and Keep Downloading") {
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
+                .disabled(isCancelling)
             } else {
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
                 Button {
-                    state.startMW3Download(installDir: installDir, useQR: useQR, revalidate: revalidate)
+                    state.startMW3Download(installDir: installDir, useQR: true, revalidate: revalidate)
                 } label: {
                     Label(primaryButtonTitle, systemImage: "arrow.down.circle.fill")
                 }
@@ -566,7 +561,35 @@ struct MW3DownloadSheet: View {
         }
     }
 
-    // MARK: Disk Space Helper
+    // MARK: Destination Validation & Disk Space Helpers
+
+    private static func destinationValidationProblem(for path: String) -> String? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath()
+        let low = url.path.lowercased()
+        if low == "/" {
+            return "Choose a dedicated subfolder, not the root directory."
+        }
+        if low.contains("/steamapps/common/") || low.hasSuffix("/steamapps/common") {
+            return "Choose a folder outside Steam's steamapps/common directory so Steam cannot overwrite these 32-bit files."
+        }
+        let forbiddenPrefixes = ["/system", "/library", "/applications", "/usr", "/bin", "/sbin", "/etc", "/private/etc", "/dev"]
+        for pref in forbiddenPrefixes {
+            if low == pref || low.hasPrefix(pref + "/") {
+                return "Choose a user or external drive folder outside macOS system directories."
+            }
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) {
+            for x64 in ["bink2w64.dll", "steam_api64.dll", "iw5mp_server.exe"] {
+                if fm.fileExists(atPath: url.appendingPathComponent(x64).path) {
+                    return "That folder contains Steam's 64-bit Modern Warfare 3 (\(x64)). Choose a separate folder."
+                }
+            }
+        }
+        return nil
+    }
 
     private static func freeSpaceBytes(for path: String) -> Int64? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)

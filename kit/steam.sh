@@ -570,25 +570,39 @@ steam_cmd_checked() {
   return 0
 }
 wait_steam_console_ipc() {
-  local mark=${1:-} tries=${SIL_STEAM_CONSOLE_WAIT_TRIES:-20} step_s=${SIL_STEAM_CONSOLE_WAIT_STEP:-0.25} i
+  local obs_mark=${1:-} tries=${SIL_STEAM_CONSOLE_WAIT_TRIES:-20} step_s=${SIL_STEAM_CONSOLE_WAIT_STEP:-0.25} i
   for ((i = 0; i < tries; i++)); do
     running || return 1
-    steam_session_logged_on "$mark" && return 0
+    if [ -n "$obs_mark" ]; then
+      steam_session_logged_on "$obs_mark" && return 0
+    else
+      steam_session_logged_on && return 0
+    fi
     sleep "$step_s"
   done
   running || return 1
-  steam_session_logged_on "$mark" && return 0
+  if [ -n "$obs_mark" ]; then
+    steam_session_logged_on "$obs_mark" && return 0
+  else
+    steam_session_logged_on && return 0
+  fi
   return 2
 }
 open_steam_console() {
-  local wait_rc=0 grace=${SIL_STEAM_CONSOLE_IPC_GRACE:-1} mark
+  local wait_rc=0 grace=${SIL_STEAM_CONSOLE_IPC_GRACE:-1} obs_mark="" conn now_sec
   need_engine
   need_steam
   if running; then
-    mark=$(steam_session_mark)
-    if ! steam_session_logged_on "$mark"; then
+    if ! steam_session_logged_on; then
+      # When both launch marker and process age are absent/ambiguous, snapshot
+      # the current log offset and wait ONLY for a newly written current-session login.
+      if ! steam_session_mark >/dev/null 2>&1 && ! steam_etime_seconds "${STEAM_CLIENT_ETIME:-}" >/dev/null 2>&1; then
+        conn=$(steam_connection_mark)
+        now_sec=$(date +%s 2>/dev/null || echo 0)
+        obs_mark="${conn}:${now_sec}:${STEAM_CLIENT_PID:-0}"
+      fi
       step "Waiting for Steam to finish starting..."
-      wait_steam_console_ipc "$mark" || wait_rc=$?
+      wait_steam_console_ipc "$obs_mark" || wait_rc=$?
       if [ "$wait_rc" -eq 0 ]; then
         [ "$grace" = 0 ] || sleep "$grace"
         if running; then
@@ -610,27 +624,82 @@ open_steam_console() {
     start_steam_checked -console steam://open/console
   fi
 }
+# Wait for wineserver -w with a bounded deadline. Never kills wineserver itself;
+# only stops the local waiter if the deadline expires.
+wait_wineserver_bounded() {
+  local max_tries=${SIL_STEAM_WINESERVER_WAIT_TRIES:-20} step_s=${SIL_STEAM_WINESERVER_WAIT_STEP:-0.5}
+  local wpid rc=0 i
+  [ -x "${WINESERVER:-}" ] || return 0
+  "$WINESERVER" -w >/dev/null 2>&1 &
+  wpid=$!
+  for ((i = 0; i < max_tries; i++)); do
+    if ! kill -0 "$wpid" 2>/dev/null; then
+      wait "$wpid" || rc=$?
+      return "$rc"
+    fi
+    sleep "$step_s"
+  done
+  if ! kill -0 "$wpid" 2>/dev/null; then
+    wait "$wpid" || rc=$?
+    return "$rc"
+  fi
+  kill "$wpid" 2>/dev/null || true
+  wait "$wpid" 2>/dev/null || true
+  return 124
+}
 # Steam may be saving data or waiting for the player. Never kill a server
 # shared by Steam, its helpers and a running game to complete maintenance.
+# Positively verifies that Steam.exe AND all prefix-scoped Steam helpers have
+# exited before returning 0, failing safely if process inspection fails.
 shutdown_steam() {
-  local i
-  steam_cmd -shutdown
-  for ((i=0; i<40; i++)); do
-    if ! running; then
+  local i tries=${SIL_STEAM_SHUTDOWN_TRIES:-30} step_s=${SIL_STEAM_SHUTDOWN_STEP:-0.5} st=0
+  steam_prefix_processes_state || st=$?
+  if [ "$st" -eq 2 ]; then
+    die "Could not verify whether Steam is running (process inspection failed). Close Steam manually and try again."
+  fi
+  if [ "$st" -eq 1 ]; then
+    steam_clear_session_mark
+    return 0
+  fi
+  if [ -n "${STEAM_CLIENT_PID:-}" ]; then
+    steam_cmd -shutdown
+  fi
+  for ((i = 0; i < tries; i++)); do
+    st=0
+    steam_prefix_processes_state || st=$?
+    if [ "$st" -eq 2 ]; then
+      die "Could not verify Steam shutdown (process inspection failed). Close Steam manually and try again."
+    fi
+    if [ "$st" -eq 1 ]; then
       steam_clear_session_mark
       return 0
     fi
-    sleep 0.5
+    sleep "$step_s"
   done
-  running && die "Steam is still running. Finish any open game and close Steam before retrying."
+  st=0
+  steam_prefix_processes_state || st=$?
+  if [ "$st" -eq 2 ]; then
+    die "Could not verify Steam shutdown (process inspection failed). Close Steam manually and try again."
+  fi
+  if [ "$st" -eq 0 ]; then
+    die "Steam is still running. Finish any open game and close Steam before retrying."
+  fi
   steam_clear_session_mark
   return 0
 }
 # Atomically strip only "Accounts" and "ConnectCache" blocks from Steam's
 # config/config.vdf while preserving all other settings verbatim.
+# Handles UTF-8 BOM safely and fails non-zero on read errors, non-regular files,
+# write errors, or malformed VDF (preserving the original file untouched).
 strip_steam_config_auth() {
   local cfg=$1
-  [ -f "$cfg" ] && [ ! -L "$cfg" ] || return 0
+  if [ ! -e "$cfg" ] && [ ! -L "$cfg" ]; then
+    return 0
+  fi
+  if [ -L "$cfg" ] || [ ! -f "$cfg" ]; then
+    printf 'ERROR: Refusing to modify non-regular Steam config.vdf.\n' >&2
+    return 1
+  fi
   /usr/bin/python3 -I - "$cfg" <<'PY'
 import os, stat, sys, tempfile
 
@@ -638,12 +707,16 @@ path = sys.argv[1]
 try:
     st = os.lstat(path)
     if not stat.S_ISREG(st.st_mode):
-        sys.exit(0)
+        sys.stderr.write("ERROR: Steam config.vdf is not a regular file.\n")
+        sys.exit(1)
     with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
-        text = f.read()
-except OSError:
-    sys.exit(0)
+        raw_text = f.read()
+except OSError as exc:
+    sys.stderr.write(f"ERROR: Could not read Steam config.vdf: {exc.strerror or exc}\n")
+    sys.exit(1)
 
+has_bom = raw_text.startswith("\ufeff")
+text = raw_text[1:] if has_bom else raw_text
 n = len(text)
 remove_spans = []
 
@@ -722,7 +795,10 @@ def parse_entries(pos, stop_brace):
             return pos, False
 
 _, ok = parse_entries(0, False)
-if not ok or not remove_spans:
+if not ok:
+    sys.stderr.write("ERROR: Steam config.vdf is malformed; left untouched.\n")
+    sys.exit(1)
+if not remove_spans:
     sys.exit(0)
 
 # Merge overlapping/nested spans (e.g. ConnectCache inside Accounts) cleanly.
@@ -741,18 +817,22 @@ for s, e in merged:
     parts.append(text[cur:s])
     cur = e
 parts.append(text[cur:])
-new_text = "".join(parts)
-if new_text == text:
+new_text = ("\ufeff" if has_bom else "") + "".join(parts)
+if new_text == raw_text:
     sys.exit(0)
 
-fd, tmp = tempfile.mkstemp(prefix=".sil-vdf-", dir=os.path.dirname(path))
+tmp = ""
 try:
+    fd, tmp = tempfile.mkstemp(prefix=".sil-vdf-", dir=os.path.dirname(path))
     os.chmod(tmp, stat.S_IMODE(st.st_mode))
     with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
         f.write(new_text)
     os.replace(tmp, path)
+except OSError as exc:
+    sys.stderr.write(f"ERROR: Could not write Steam config.vdf: {exc.strerror or exc}\n")
+    sys.exit(1)
 finally:
-    if os.path.exists(tmp):
+    if tmp and os.path.exists(tmp):
         try:
             os.unlink(tmp)
         except OSError:
@@ -760,9 +840,16 @@ finally:
 PY
 }
 # Reset Steam auto-login registry keys directly in user.reg when Wine is absent.
+# Fails non-zero on read/write errors or non-regular files.
 reset_steam_user_reg_offline() {
   local reg=$1
-  [ -f "$reg" ] && [ ! -L "$reg" ] || return 0
+  if [ ! -e "$reg" ] && [ ! -L "$reg" ]; then
+    return 0
+  fi
+  if [ -L "$reg" ] || [ ! -f "$reg" ]; then
+    printf 'ERROR: Refusing to modify non-regular user.reg.\n' >&2
+    return 1
+  fi
   /usr/bin/python3 -I - "$reg" <<'PY'
 import os, stat, sys, tempfile
 
@@ -770,11 +857,13 @@ path = sys.argv[1]
 try:
     st = os.lstat(path)
     if not stat.S_ISREG(st.st_mode):
-        sys.exit(0)
+        sys.stderr.write("ERROR: Steam user.reg is not a regular file.\n")
+        sys.exit(1)
     with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
         lines = f.readlines()
-except OSError:
-    sys.exit(0)
+except OSError as exc:
+    sys.stderr.write(f"ERROR: Could not read Steam user.reg: {exc.strerror or exc}\n")
+    sys.exit(1)
 
 steam_updates = {
     '"AutoLoginUser"': '"AutoLoginUser"=""\n',
@@ -819,14 +908,18 @@ for line in lines:
 if not changed:
     sys.exit(0)
 
-fd, tmp = tempfile.mkstemp(prefix=".sil-reg-", dir=os.path.dirname(path))
+tmp = ""
 try:
+    fd, tmp = tempfile.mkstemp(prefix=".sil-reg-", dir=os.path.dirname(path))
     os.chmod(tmp, stat.S_IMODE(st.st_mode))
     with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
         f.writelines(out)
     os.replace(tmp, path)
+except OSError as exc:
+    sys.stderr.write(f"ERROR: Could not write Steam user.reg: {exc.strerror or exc}\n")
+    sys.exit(1)
 finally:
-    if os.path.exists(tmp):
+    if tmp and os.path.exists(tmp):
         try:
             os.unlink(tmp)
         except OSError:
@@ -964,41 +1057,97 @@ quit)
   ;;
 logout)
   need_steam
-  if running; then
-    need_engine
+  logout_st=0
+  steam_prefix_processes_state || logout_st=$?
+  if [ "$logout_st" -eq 2 ]; then
+    die "Could not verify whether Steam is running (process inspection failed). Close Steam manually and try again."
+  fi
+  if [ "$logout_st" -eq 0 ]; then
+    if [ -n "${STEAM_CLIENT_PID:-}" ]; then
+      need_engine
+    fi
     step "Closing Steam for Windows..."
     shutdown_steam
   fi
   step "Clearing saved Steam sign-in..."
-  steam_clear_session_mark
-  rm -f "$steamdir/config/loginusers.vdf"
+  logout_errors=()
+  logout_rm_file() {
+    local target=$1 label=$2
+    if [ -e "$target" ] || [ -L "$target" ]; then
+      if ! rm -f "$target" 2>/dev/null || [ -e "$target" ] || [ -L "$target" ]; then
+        logout_errors+=("could not remove $label")
+      fi
+    fi
+  }
+  logout_rm_dir() {
+    local target=$1 label=$2
+    if [ -d "$target" ] && [ ! -L "$target" ]; then
+      if ! rm -rf "$target" 2>/dev/null || [ -e "$target" ]; then
+        logout_errors+=("could not remove $label")
+      fi
+    fi
+  }
+
+  logout_rm_file "$home/cache/steam-session.mark" "steam-session.mark"
+  logout_rm_file "$steamdir/config/loginusers.vdf" "loginusers.vdf"
   for udir in "$WINEPREFIX"/drive_c/users/*; do
     [ -d "$udir" ] && [ ! -L "$udir" ] || continue
-    rm -f "$udir/AppData/Local/Steam/local.vdf"
-    if [ -d "$udir/AppData/Local/Steam/htmlcache" ] && [ ! -L "$udir/AppData/Local/Steam/htmlcache" ]; then
-      rm -rf "$udir/AppData/Local/Steam/htmlcache"
+    logout_rm_file "$udir/AppData/Local/Steam/local.vdf" "local.vdf"
+    logout_rm_dir "$udir/AppData/Local/Steam/htmlcache" "htmlcache"
+  done
+  for f in "$steamdir"/ssfn*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    [ -d "$f" ] && [ ! -L "$f" ] && continue
+    logout_rm_file "$f" "$(basename -- "$f")"
+  done
+  if ! strip_steam_config_auth "$steamdir/config/config.vdf"; then
+    logout_errors+=("could not clear saved account blocks from config.vdf")
+  fi
+  logout_rm_file "$steamdir/appcache/packageinfo.vdf" "packageinfo.vdf"
+  logout_rm_file "$home/cache/steam-license.stamp" "steam-license.stamp"
+  logout_rm_file "$steamdir/logs/connection_log.txt" "connection_log.txt"
+
+  if [ -f "$WINEPREFIX/user.reg" ] || [ -L "$WINEPREFIX/user.reg" ]; then
+    if [ -x "$wine" ]; then
+      reg_ok=1
+      "$wine" reg add 'HKCU\Software\Valve\Steam' /v AutoLoginUser /t REG_SZ /d "" /f >/dev/null 2>&1 || reg_ok=0
+      "$wine" reg add 'HKCU\Software\Valve\Steam' /v RememberPassword /t REG_DWORD /d 0 /f >/dev/null 2>&1 || reg_ok=0
+      "$wine" reg add 'HKCU\Software\Valve\Steam' /v AlreadyRetriedOfflineMode /t REG_DWORD /d 0 /f >/dev/null 2>&1 || reg_ok=0
+      "$wine" reg add 'HKCU\Software\Valve\Steam\ActiveProcess' /v ActiveUser /t REG_DWORD /d 0 /f >/dev/null 2>&1 || reg_ok=0
+      "$wine" reg add 'HKCU\Software\Valve\Steam\ActiveProcess' /v pid /t REG_DWORD /d 0 /f >/dev/null 2>&1 || reg_ok=0
+      if [ "$reg_ok" -ne 1 ]; then
+        logout_errors+=("could not reset Steam registry keys via Wine")
+      elif ! wait_wineserver_bounded; then
+        logout_errors+=("timed out waiting for Steam Wine server to flush registry changes")
+      fi
+    else
+      if ! reset_steam_user_reg_offline "$WINEPREFIX/user.reg"; then
+        logout_errors+=("could not reset Steam registry keys in user.reg")
+      fi
+    fi
+  fi
+
+  # Post-verification: confirm critical auth artifacts are truly gone before reporting success.
+  if [ -e "$steamdir/config/loginusers.vdf" ] || [ -L "$steamdir/config/loginusers.vdf" ]; then
+    logout_errors+=("loginusers.vdf still present")
+  fi
+  for udir in "$WINEPREFIX"/drive_c/users/*; do
+    [ -d "$udir" ] && [ ! -L "$udir" ] || continue
+    if [ -e "$udir/AppData/Local/Steam/local.vdf" ] || [ -L "$udir/AppData/Local/Steam/local.vdf" ]; then
+      logout_errors+=("local.vdf still present")
     fi
   done
   for f in "$steamdir"/ssfn*; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     [ -d "$f" ] && [ ! -L "$f" ] && continue
-    rm -f "$f"
+    logout_errors+=("sentry file still present")
   done
-  strip_steam_config_auth "$steamdir/config/config.vdf"
-  rm -f "$steamdir/appcache/packageinfo.vdf" \
-        "$home/cache/steam-license.stamp" \
-        "$steamdir/logs/connection_log.txt"
-  if [ -f "$WINEPREFIX/user.reg" ]; then
-    if [ -x "$wine" ]; then
-      "$wine" reg add 'HKCU\Software\Valve\Steam' /v AutoLoginUser /t REG_SZ /d "" /f >/dev/null 2>&1 || true
-      "$wine" reg add 'HKCU\Software\Valve\Steam' /v RememberPassword /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
-      "$wine" reg add 'HKCU\Software\Valve\Steam' /v AlreadyRetriedOfflineMode /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
-      "$wine" reg add 'HKCU\Software\Valve\Steam\ActiveProcess' /v ActiveUser /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
-      "$wine" reg add 'HKCU\Software\Valve\Steam\ActiveProcess' /v pid /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
-      [ -x "$WINESERVER" ] && "$WINESERVER" -w 2>/dev/null || true
-    else
-      reset_steam_user_reg_offline "$WINEPREFIX/user.reg"
-    fi
+  if [ -e "$steamdir/logs/connection_log.txt" ] || [ -L "$steamdir/logs/connection_log.txt" ]; then
+    logout_errors+=("connection_log.txt still present")
+  fi
+
+  if [ "${#logout_errors[@]}" -gt 0 ]; then
+    die "Steam logout was incomplete (${logout_errors[0]}). Close Steam, check folder permissions, and try again."
   fi
   step "Logged out of Steam"
   ;;

@@ -103,7 +103,7 @@ struct PlutoniumGameRow: View {
     private var problem: String? { state.folderProblem(for: game) }
     private var folderUsable: Bool { folder != nil && problem == nil }
     private var isPlaying: Bool { state.running == game }
-    private var isDownloadingMW3: Bool { game == .iw5 && state.mw3Download != nil }
+    private var isDownloadingMW3: Bool { game == .iw5 && (state.mw3Download != nil || state.mw3DownloadCancelling) }
     private var canPlay: Bool { plutoniumReady && folderUsable && state.running == nil && state.progress == nil && !isDownloadingMW3 }
 
     var body: some View {
@@ -214,8 +214,9 @@ struct PlutoniumGameRow: View {
         if isDownloadingMW3 {
             Button("Show Progress") { state.showMW3DownloadSheet = true }
                 .buttonStyle(.borderedProminent)
-            Button("Cancel") { state.cancelMW3Download() }
+            Button(state.mw3DownloadCancelling ? "Cancelling…" : "Cancel") { state.cancelMW3Download() }
                 .buttonStyle(.bordered)
+                .disabled(state.mw3DownloadCancelling)
         } else if folderUsable {
             ForEach(game.modes) { mode in
                 if mode.id == game.modes.first?.id {
@@ -288,11 +289,12 @@ struct PlutoniumGameRow: View {
             .help("More options for \(game.title)")
         } else if game == .iw5 {
             Button { state.openMW3DownloadSheet() } label: {
-                Label("Download Game Files", systemImage: "arrow.down.circle.fill")
+                Label(folder != nil && problem != nil ? "Download / Repair Game Files" : "Download Game Files",
+                      systemImage: "arrow.down.circle.fill")
             }
             .buttonStyle(.borderedProminent)
-            .disabled(state.running != nil || state.progress != nil)
-            .help("Download the official 32-bit Modern Warfare 3 Dedicated Server files from Steam (~15 GB).")
+            .disabled(state.running != nil || state.progress != nil || state.loggingOutSteam || state.mw3DownloadCancelling)
+            .help("Download or repair the official 32-bit Modern Warfare 3 Dedicated Server files from Steam (~15 GB).")
             Button { state.chooseFolder(for: game) } label: {
                 Label(folder == nil ? "Choose Folder…" : "Change Folder…", systemImage: "folder.badge.plus")
             }
@@ -329,6 +331,7 @@ struct PlutoniumGameRow: View {
 
     private var statusText: String {
         if isDownloadingMW3 {
+            if state.mw3DownloadCancelling || state.mw3Download?.stage == "cancelling" { return "Cancelling" }
             return state.mw3Download?.stage == "waiting_signin" ? "Waiting for Steam" : "Downloading"
         }
         if isPlaying { return "Playing" }

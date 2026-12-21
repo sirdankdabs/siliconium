@@ -504,21 +504,111 @@ final class AppState: ObservableObject {
         Self.checkGameFolderProblem(game, url)
     }
 
+    nonisolated private static func isValidPE32(_ url: URL, minSize: UInt64 = 1024) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        let fileSize = UInt64(max(0, st.st_size))
+        guard fileSize >= minSize else { return false }
+        if fileSize >= 4096 && st.st_blocks == 0 { return false }
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? fh.close() }
+        guard let dos = try? fh.read(upToCount: 64), dos.count == 64 else { return false }
+        guard dos[0] == 0x4D && dos[1] == 0x5A else { return false } // "MZ"
+        let eLfanew = UInt32(dos[60])
+            | (UInt32(dos[61]) << 8)
+            | (UInt32(dos[62]) << 16)
+            | (UInt32(dos[63]) << 24)
+        guard eLfanew >= 0x40, UInt64(eLfanew) + 26 <= fileSize else { return false }
+        guard (try? fh.seek(toOffset: UInt64(eLfanew))) != nil,
+              let pe = try? fh.read(upToCount: 26), pe.count == 26 else { return false }
+        guard pe[0] == 0x50 && pe[1] == 0x45 && pe[2] == 0x00 && pe[3] == 0x00 else { return false } // "PE\0\0"
+        let machine = UInt16(pe[4]) | (UInt16(pe[5]) << 8)
+        let optSize = UInt16(pe[20]) | (UInt16(pe[21]) << 8)
+        let optMagic = UInt16(pe[24]) | (UInt16(pe[25]) << 8)
+        return machine == 0x014C && optSize >= 2 && optMagic == 0x010B
+    }
+
+    nonisolated private static func isValidIWDArchive(_ url: URL) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        let fileSize = UInt64(max(0, st.st_size))
+        guard fileSize >= 22 else { return false }
+        if fileSize >= 4096 && st.st_blocks == 0 { return false }
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? fh.close() }
+        guard let head = try? fh.read(upToCount: 4), head.count == 4 else { return false }
+        guard head[0] == 0x50 && head[1] == 0x4B && head[2] == 0x03 && head[3] == 0x04 else { return false }
+        // Verify End of Central Directory (EOCD) signature exists near EOF so truncated archives fail.
+        let tailLen: UInt64 = min(fileSize, 65_557)
+        guard (try? fh.seek(toOffset: fileSize - tailLen)) != nil,
+              let tail = try? fh.read(upToCount: Int(tailLen)), tail.count >= 22 else { return false }
+        let eocd: [UInt8] = [0x50, 0x4B, 0x05, 0x06]
+        let bytes = Array(tail)
+        for i in stride(from: bytes.count - 22, through: 0, by: -1) {
+            if bytes[i] == eocd[0] && bytes[i + 1] == eocd[1] && bytes[i + 2] == eocd[2] && bytes[i + 3] == eocd[3] {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated private static func isValidFastFile(_ url: URL, minSize: UInt64 = 4096) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        let fileSize = UInt64(max(0, st.st_size))
+        guard fileSize >= minSize, st.st_blocks > 0 else { return false }
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? fh.close() }
+        guard let head = try? fh.read(upToCount: 8), head.count == 8 else { return false }
+        return head == Data("IWffu100".utf8) || head == Data("IWff0100".utf8)
+    }
+
     nonisolated static func checkIW5Problem(_ f: URL) -> String? {
         let fm = FileManager.default
         func has(_ p: String) -> Bool { fm.fileExists(atPath: f.appendingPathComponent(p).path) }
+        if has("bink2w64.dll") || has("steam_api64.dll") || has("iw5mp_server.exe") {
+            return "It is Steam's 64-bit Modern Warfare 3 (the September 2026 update). Plutonium's IW5 client only runs the 32-bit game."
+        }
         if !has("main") || !has("zone") {
             return "It has no main/ and zone/ folders: pick the Modern Warfare 3 game folder."
         }
-        if !has("mss32.dll") {
-            if has("bink2w64.dll") || has("steam_api64.dll") || has("iw5mp_server.exe") {
-                return "It is Steam's 64-bit Modern Warfare 3 (the September 2026 update). Plutonium's IW5 client only runs the 32-bit game."
-            }
+        let mss = f.appendingPathComponent("mss32.dll")
+        if !fm.fileExists(atPath: mss.path) {
             return "It has no mss32.dll: the 32-bit game files are missing (Plutonium needs the 32-bit Modern Warfare 3, not the 64-bit update)."
         }
-        let mainFiles = (try? fm.contentsOfDirectory(atPath: f.appendingPathComponent("main").path)) ?? []
-        if !mainFiles.contains(where: { $0.lowercased().hasPrefix("iw_") && $0.lowercased().hasSuffix(".iwd") }) {
-            return "Its main folder has no iw_00.iwd (only the localized files): the game's data is missing. Copy the whole main folder of Modern Warfare 3."
+        if !isValidPE32(mss) {
+            return "mss32.dll is not a valid 32-bit Windows PE32 library (it may be 64-bit or incomplete). Use Download / Repair Game Files."
+        }
+        let bink = f.appendingPathComponent("binkw32.dll")
+        if !fm.fileExists(atPath: bink.path) || !isValidPE32(bink) {
+            return "binkw32.dll is missing or not a valid 32-bit Windows PE32 library. Use Download / Repair Game Files."
+        }
+        let loc = f.appendingPathComponent("localization.txt")
+        if let locData = try? Data(contentsOf: loc),
+           let locStr = String(data: locData.prefix(256), encoding: .utf8),
+           locStr.trimmingCharacters(in: .whitespacesAndNewlines).count >= 3 {
+            // valid
+        } else {
+            return "localization.txt is missing or empty. Use Download / Repair Game Files."
+        }
+        let mainURL = f.appendingPathComponent("main")
+        let mainFiles = (try? fm.contentsOfDirectory(atPath: mainURL.path)) ?? []
+        let hasValidIW = mainFiles.contains { name in
+            let low = name.lowercased()
+            return low.hasPrefix("iw_") && low.hasSuffix(".iwd") && isValidIWDArchive(mainURL.appendingPathComponent(name))
+        }
+        if !hasValidIW {
+            return "Its main folder has no valid iw_00.iwd archives (missing or truncated). Use Download / Repair Game Files."
+        }
+        let hasValidLocalized = mainFiles.contains { name in
+            let low = name.lowercased()
+            return low.hasPrefix("localized_") && low.hasSuffix(".iwd") && isValidIWDArchive(mainURL.appendingPathComponent(name))
+        }
+        if !hasValidLocalized {
+            return "Its main folder has no valid localized language archives (localized_*_iw*.iwd). Use Download / Repair Game Files."
         }
         let zone = f.appendingPathComponent("zone")
         guard let e = fm.enumerator(at: zone, includingPropertiesForKeys: [.isRegularFileKey]) else {
@@ -530,10 +620,13 @@ final class AppState: ObservableObject {
             seen += 1
             if seen > 50_000 { break }
             let n = u.lastPathComponent.lowercased()
-            if n.hasPrefix("so_survival_") && n.hasSuffix(".ff") { survival = true; break }
+            if n.hasPrefix("so_survival_") && n.hasSuffix(".ff") && isValidFastFile(u) {
+                survival = true
+                break
+            }
         }
         if !survival {
-            return "That folder has zone/, but no Modern Warfare 3 Survival maps (so_survival_*.ff): choose the Modern Warfare 3 game folder."
+            return "That folder has zone/, but no valid Modern Warfare 3 Survival maps (so_survival_*.ff). Use Download / Repair Game Files."
         }
         return nil
     }
@@ -1043,11 +1136,20 @@ final class AppState: ObservableObject {
     private var mw3StatusRefreshing = false
     @Published var mw3Status = MW3Status()
     @Published var mw3Download: MW3DownloadProgress? = nil
+    @Published private(set) var mw3DownloadCancelling = false
     @Published var mw3AuthPrompt: MW3AuthPrompt? = nil
     @Published var mw3DownloadError: String? = nil
     @Published var showMW3DownloadSheet = false
     private var mw3DownloadProcess: Process? = nil
     private var mw3DownloadInput: Pipe? = nil
+    private var mw3DownloadOpID: UInt64 = 0
+    private var mw3CancellingOpIDs: Set<UInt64> = []
+    private var mw3CancelKillTask: Task<Void, Never>? = nil
+    private var mw3LastCompleteState: String = ""
+
+    var mw3DownloadActive: Bool {
+        mw3Download != nil || mw3DownloadCancelling || mw3DownloadProcess != nil
+    }
 
     nonisolated private static func parseSteamLibraryLine(_ line: Substring) -> (String, SteamEntry)? {
         func pairs(_ field: String) -> [SteamEntry.Part] {
@@ -1323,12 +1425,29 @@ final class AppState: ObservableObject {
         if let proc, proc.isRunning {
             proc.terminate()
         }
+        mw3CancelKillTask?.cancel()
+        mw3CancelKillTask = nil
         let mw3Proc = mw3DownloadProcess
-        mw3DownloadProcess = nil
-        mw3DownloadInput = nil
-        if let mw3Proc, mw3Proc.isRunning {
-            mw3Proc.terminate()
+        if let mw3Proc {
+            mw3CancellingOpIDs.insert(mw3DownloadOpID)
+            mw3DownloadCancelling = true
+            try? mw3DownloadInput?.fileHandleForWriting.close()
+            mw3DownloadInput = nil
+            if mw3Proc.isRunning {
+                mw3Proc.terminate()
+                let deadline = Date().addingTimeInterval(2.0)
+                while mw3Proc.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if mw3Proc.isRunning {
+                    kill(mw3Proc.processIdentifier, SIGKILL)
+                }
+            }
         }
+        mw3DownloadProcess = nil
+        mw3Download = nil
+        mw3AuthPrompt = nil
+        mw3DownloadCancelling = false
     }
 
     nonisolated private static func parseMW3StatusOutput(_ raw: String) -> MW3Status {
@@ -1371,11 +1490,14 @@ final class AppState: ObservableObject {
         showMW3DownloadSheet = true
     }
 
-    func startMW3Download(installDir: String, useQR: Bool = false, revalidate: Bool = false) {
-        guard mw3DownloadProcess == nil else { return }
+    func startMW3Download(installDir: String, useQR: Bool = true, revalidate: Bool = false) {
+        guard mw3DownloadProcess == nil, !mw3DownloadCancelling, !loggingOutSteam else { return }
         let trimmedDir = installDir.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedDir.isEmpty else { return }
 
+        mw3DownloadOpID &+= 1
+        let opID = mw3DownloadOpID
+        mw3LastCompleteState = ""
         mw3DownloadError = nil
         mw3AuthPrompt = nil
         mw3Download = MW3DownloadProgress(
@@ -1386,9 +1508,9 @@ final class AppState: ObservableObject {
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
-        var args = [Paths.kit.appendingPathComponent("mw3-depot.sh").path, "download", trimmedDir]
-        if useQR { args.append("--qr") }
+        var args = [Paths.kit.appendingPathComponent("mw3-depot.sh").path, "download", trimmedDir, "--qr"]
         if revalidate { args.append("--revalidate") }
+        _ = useQR // QR authentication is always enforced to keep Steam usernames out of argv.
         p.arguments = args
         p.environment = Paths.processEnvironment()
         p.qualityOfService = .userInitiated
@@ -1405,14 +1527,12 @@ final class AppState: ObservableObject {
 
         let lineBuf = LineStreamBuffer()
         let deliverMW3Lines: @MainActor ([String]) -> Void = { [weak self] batch in
-            guard let self else { return }
+            guard let self, self.mw3DownloadOpID == opID, !self.mw3CancellingOpIDs.contains(opID) else { return }
             for rawLine in batch {
                 let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !line.isEmpty else { continue }
                 if line.hasPrefix("MW3_EVENT|") {
                     self.handleMW3Event(line)
-                } else if line.hasPrefix("MW3_LOG|") {
-                    self.logStore.append(String(line.dropFirst(8)))
                 } else if line.hasPrefix("==> ") {
                     let msg = String(line.dropFirst(4))
                     self.logStore.append(line)
@@ -1424,9 +1544,8 @@ final class AppState: ObservableObject {
                     let msg = String(line.dropFirst(7))
                     self.logStore.append(line)
                     self.mw3DownloadError = msg
-                } else {
-                    self.logStore.append(line)
                 }
+                // Drop any unrecognized raw output lines so no child account/path strings enter app logs.
             }
         }
 
@@ -1447,22 +1566,29 @@ final class AppState: ObservableObject {
         p.terminationHandler = { [weak self] proc in
             outPipe.fileHandleForReading.readabilityHandler = nil
             let tail = lineBuf.drainAndFinish(from: outPipe.fileHandleForReading)
+            try? inPipe.fileHandleForWriting.close()
             Task { @MainActor [weak self] in
-                if !tail.isEmpty { deliverMW3Lines(tail) }
                 guard let self else { return }
-                let wasCancelled = (self.mw3DownloadProcess == nil)
+                let wasCancelled = self.mw3CancellingOpIDs.remove(opID) != nil
+                guard self.mw3DownloadOpID == opID else { return }
+                self.mw3CancelKillTask?.cancel()
+                self.mw3CancelKillTask = nil
+                if !wasCancelled && !tail.isEmpty { deliverMW3Lines(tail) }
                 self.mw3DownloadProcess = nil
                 self.mw3DownloadInput = nil
                 self.mw3AuthPrompt = nil
                 self.mw3Download = nil
+                self.mw3DownloadCancelling = false
                 self.settings = Settings.load()
+                self.refreshStatusSnapshot()
                 self.refreshMW3Status()
                 self.refreshSteamLibrary()
                 if !wasCancelled && proc.terminationStatus == 0 && self.mw3DownloadError == nil {
                     let finalPath = self.settings["IW5_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? trimmedDir
                     self.saveFolder(URL(fileURLWithPath: finalPath), for: .iw5, key: "IW5_DIR")
                     self.showMW3DownloadSheet = false
-                    self.showToast("Modern Warfare 3 is ready to play")
+                    let linkedReady = self.mw3LastCompleteState == "linked" && self.plutoniumSignedIn && self.prefixReady
+                    self.showToast(linkedReady ? "Modern Warfare 3 is ready to play" : "Modern Warfare 3 game files downloaded")
                 } else if !wasCancelled && proc.terminationStatus != 0 && self.mw3DownloadError == nil {
                     self.mw3DownloadError = "Download stopped unexpectedly (code \(proc.terminationStatus)). Check Show Logs for details."
                 }
@@ -1473,9 +1599,11 @@ final class AppState: ObservableObject {
             try p.run()
         } catch {
             outPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe.fileHandleForWriting.close()
             mw3DownloadProcess = nil
             mw3DownloadInput = nil
             mw3Download = nil
+            mw3DownloadCancelling = false
             mw3DownloadError = "Could not start Modern Warfare 3 downloader: \(error.localizedDescription)"
         }
     }
@@ -1546,6 +1674,7 @@ final class AppState: ObservableObject {
             }
         case "COMPLETE":
             mw3AuthPrompt = nil
+            mw3LastCompleteState = parts.count >= 3 ? parts[2] : "linked"
             if var dl = mw3Download {
                 dl.stage = "done"
                 dl.overallPercent = 100
@@ -1558,7 +1687,7 @@ final class AppState: ObservableObject {
     }
 
     func submitMW3AuthInput(_ text: String) {
-        guard let pipe = mw3DownloadInput else { return }
+        guard !mw3DownloadCancelling, let pipe = mw3DownloadInput else { return }
         let payload = (text.trimmingCharacters(in: .newlines) + "\n").data(using: .utf8) ?? Data()
         try? pipe.fileHandleForWriting.write(contentsOf: payload)
         if case .code = mw3AuthPrompt { mw3AuthPrompt = nil }
@@ -1566,14 +1695,29 @@ final class AppState: ObservableObject {
     }
 
     func cancelMW3Download() {
-        let proc = mw3DownloadProcess
-        mw3DownloadProcess = nil
+        guard let proc = mw3DownloadProcess, !mw3DownloadCancelling else { return }
+        let opID = mw3DownloadOpID
+        mw3CancellingOpIDs.insert(opID)
+        mw3DownloadCancelling = true
+        try? mw3DownloadInput?.fileHandleForWriting.close()
         mw3DownloadInput = nil
-        proc?.terminate()
         mw3AuthPrompt = nil
-        mw3Download = nil
         mw3DownloadError = nil
-        refreshMW3Status()
+        if var dl = mw3Download {
+            dl.stage = "cancelling"
+            dl.stageMessage = "Cancelling download and cleaning up..."
+            dl.currentFile = ""
+            mw3Download = dl
+        }
+        proc.terminate()
+        mw3CancelKillTask?.cancel()
+        mw3CancelKillTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard let self, !Task.isCancelled else { return }
+            if self.mw3DownloadOpID == opID, self.mw3DownloadProcess === proc, proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+        }
     }
 
     func locateBO7Folder(onLinked: ((String) -> Void)? = nil) {
@@ -2061,11 +2205,18 @@ final class AppState: ObservableObject {
     func setupSteam() {
         runScript("steam.sh", ["setup"], title: "Installing Steam for Windows") { [weak self] in self?.refreshSteamLibrary() }
     }
+    var hasActiveSteamDownload: Bool {
+        !steamDownloadLaunching.isEmpty ||
+            !steamDownloadCancelling.isEmpty ||
+            steamLibrary.values.contains { entry in
+                entry.state == "downloading" || entry.tools.values.contains("downloading")
+            }
+    }
     var canOpenSteam: Bool {
-        engineInstalled && !openingSteam && !openingSteamConsole && progress == nil
+        engineInstalled && !openingSteam && !openingSteamConsole && !loggingOutSteam && progress == nil
     }
     var canOpenSteamConsole: Bool {
-        engineInstalled && !openingSteam && !openingSteamConsole && progress == nil
+        engineInstalled && !openingSteam && !openingSteamConsole && !loggingOutSteam && progress == nil
     }
     func openSteamLibrary() {
         guard canOpenSteam else { return }
@@ -2087,16 +2238,16 @@ final class AppState: ObservableObject {
         running == nil && !bo2SessionActive && progress == nil &&
             !openingSteam && !openingSteamConsole && !loggingOutSteam &&
             steamDownloadLaunching.isEmpty && steamDownloadCancelling.isEmpty &&
-            mw3Download == nil
+            !mw3DownloadActive
     }
     var canLogOutSteam: Bool {
         engineInstalled && running == nil && !bo2SessionActive && progress == nil &&
             !openingSteam && !openingSteamConsole && !loggingOutSteam &&
-            steamDownloadLaunching.isEmpty && steamDownloadCancelling.isEmpty &&
-            mw3Download == nil
+            !hasActiveSteamDownload && !mw3DownloadActive
     }
     func logOutSteam() {
         guard canLogOutSteam else { return }
+        self.error = nil
         loggingOutSteam = true
         runScript("steam.sh", ["logout"], title: "Logging out of Steam...") { [weak self] in
             guard let self else { return }

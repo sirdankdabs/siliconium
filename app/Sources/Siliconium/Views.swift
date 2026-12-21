@@ -1614,7 +1614,11 @@ struct SteamLibraryView: View {
                         Label("Log Out", systemImage: "rectangle.portrait.and.arrow.right")
                     }
                     .disabled(!state.canLogOutSteam)
-                    .help("Sign out of Steam to switch accounts. Installed games and external drives stay untouched.")
+                    .help(state.hasActiveSteamDownload
+                          ? "Finish or cancel active Steam downloads before logging out of Steam."
+                          : (state.mw3DownloadActive
+                             ? "Finish or cancel the Modern Warfare 3 download before logging out of Steam."
+                             : "Sign out of Steam to switch accounts. Installed games and external drives stay untouched."))
                     quitSteamButton
                     Button { state.syncSteamOwnership() } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
@@ -1708,8 +1712,7 @@ struct SteamLibraryView: View {
                 if NSApp.isActive || (state.running == nil && !state.bo2SessionActive) {
                     state.refreshSteamLibrary()
                 }
-                let activeDownload = !state.steamDownloadLaunching.isEmpty ||
-                    state.steamLibrary.values.contains { $0.state == "downloading" }
+                let activeDownload = state.hasActiveSteamDownload
                 try? await Task.sleep(for: .seconds(activeDownload ? 2 : 5))
             }
         }
