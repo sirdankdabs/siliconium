@@ -740,7 +740,7 @@ struct PlutoniumGameView: View {
                         BigButton(title: mode.title, symbol: mode.symbol, primary: mode.id == modes.first?.id) {
                             state.play(game, mode: mode)
                         }
-                        .disabled(state.running != nil || state.progress != nil)
+                        .disabled(state.running != nil || state.progress != nil || state.loggingOutSteam)
                     }
                     BigButton(title: "Settings", symbol: "slider.horizontal.3", outlined: true) { state.settingsGame = game }
                         .help("Settings and patches")
@@ -1583,7 +1583,7 @@ struct SteamLibraryView: View {
                     Check(done: steamInstalled, title: "Steam for Windows",
                           detail: "Downloads Valve's Steam installer and installs it in its own Wine prefix, apart from the other games.") {
                         Button("Install Steam") { state.setupSteam() }
-                            .disabled(!state.engineInstalled || state.progress != nil)
+                            .disabled(!state.engineInstalled || state.progress != nil || state.loggingOutSteam)
                     }
                     Check(done: signedIn, title: "Signed in to Steam",
                           detail: "Sign in with your Steam account and tick Remember me, so Siliconium can open Steam in the background.") {
@@ -1623,7 +1623,7 @@ struct SteamLibraryView: View {
                     Button { state.syncSteamOwnership() } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
-                    .disabled(state.running != nil || state.progress != nil)
+                    .disabled(state.running != nil || state.progress != nil || state.loggingOutSteam)
                     .help("Re-sync owned games with Steam (use after buying, refunding, or switching Steam accounts)")
                     Button {
                         state.refreshSteamStorage()
@@ -1641,7 +1641,7 @@ struct SteamLibraryView: View {
                             Label("Download All", systemImage: "arrow.down.circle.fill")
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(state.progress != nil)
+                        .disabled(state.progress != nil || state.loggingOutSteam)
                         .help("Asks Steam to download every game you own here, with its multiplayer, zombies and DLC")
                     }
                     Text("Keep Steam open during downloads.")
@@ -2047,6 +2047,7 @@ struct SteamTitleRow: View {
                 if steamReady {
                     Divider()
                     Button("Store page") { state.openSteamStore(title.id) }
+                        .disabled(!state.canOpenSteamStoreOrWorkshop)
                 }
             } label: { Image(systemName: "ellipsis.circle") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -2064,6 +2065,7 @@ struct SteamTitleRow: View {
                 Button("Locate existing BO7 folder…") { state.locateBO7Folder() }
                 if steamReady {
                     Button("Store page") { state.openSteamStore(title.id) }
+                        .disabled(!state.canOpenSteamStoreOrWorkshop)
                 }
             } label: { Image(systemName: "ellipsis.circle") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -2090,7 +2092,7 @@ struct SteamTitleRow: View {
                     } else {
                         Button("Download the rest") { state.downloadSteamGame(title.id) }
                             .help("Downloads the parts not in Steam yet (if your account owns them)")
-                            .disabled(state.progress != nil)
+                            .disabled(state.progress != nil || state.loggingOutSteam)
                     }
                 }
                 if !title.mods.isEmpty { modPicker }
@@ -2102,7 +2104,7 @@ struct SteamTitleRow: View {
                     let restriction = SteamTitle.modeRestriction(title.id, mode.id, fix: chosenFix)
                     let partMissing = isModeMissing(mode)
                     let prominent = mode.id == firstPlayable?.id
-                    let disabled = restriction != nil || partMissing || state.running != nil || state.progress != nil
+                    let disabled = restriction != nil || partMissing || state.running != nil || state.progress != nil || state.loggingOutSteam
                     let helpText = restriction ?? (partMissing ? "\(mode.title) is not downloaded in Steam yet. Press Download the rest to install it." : "")
                     if prominent {
                         Button { playSteamMode(mode) } label: { Label(mode.title, systemImage: mode.symbol) }
@@ -2117,6 +2119,7 @@ struct SteamTitleRow: View {
                 }
                 if title.workshop {
                     Button { state.openSteamWorkshop(title.id) } label: { Label("Workshop", systemImage: "puzzlepiece.extension") }
+                        .disabled(!steamReady || !state.canOpenSteamStoreOrWorkshop)
                         .help("The game's Steam Workshop: mods and maps. Steam downloads what you subscribe to; the game lists it in its Mods menu.")
                 }
                 if title.tools != nil { toolsButton }
@@ -2192,6 +2195,7 @@ struct SteamTitleRow: View {
                         Button("Show my Mod Tools work (maps and mods)") { state.showBO3ModToolsWork() }
                     }
                     Button("Store page") { state.openSteamStore(title.id) }
+                        .disabled(!steamReady || !state.canOpenSteamStoreOrWorkshop)
                 } label: { Image(systemName: "ellipsis.circle") }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("More options for \(title.title)")
@@ -2204,9 +2208,10 @@ struct SteamTitleRow: View {
                     .foregroundStyle(.white.opacity(0.85))
                 } else {
                     Button("Cancel", role: .destructive) { state.cancelSteamDownload(title.id) }
-                        .disabled(state.running != nil || state.progress != nil)
+                        .disabled(state.running != nil || state.progress != nil || state.loggingOutSteam)
                         .help("Cancels this Steam download and removes its incomplete download cache")
                     Button("Open Steam") { state.openSteamLibrary() }
+                        .disabled(!state.canOpenSteam)
                 }
             default:
                 if isLaunchingDownload {
@@ -2225,19 +2230,20 @@ struct SteamTitleRow: View {
                     Button { state.openSteamStore(title.id) } label: {
                         Label("View in Store", systemImage: "bag")
                     }
-                    .disabled(!steamReady)
+                    .disabled(!steamReady || !state.canOpenSteamStoreOrWorkshop)
                     Menu {
                         Button("Try Download anyway") { state.downloadSteamGame(title.id) }
                     } label: { Image(systemName: "ellipsis.circle") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .accessibilityLabel("More options for \(title.title)")
-                    .disabled(!steamReady || state.progress != nil)
+                    .disabled(!steamReady || state.progress != nil || state.loggingOutSteam)
                     .help("If you just bought this game or share it via Steam Family Sharing, reopen Steam or try downloading anyway")
                 } else {
-                    Button("Store") { state.openSteamStore(title.id) }.disabled(!steamReady)
+                    Button("Store") { state.openSteamStore(title.id) }
+                        .disabled(!steamReady || !state.canOpenSteamStoreOrWorkshop)
                     Button("Download") { state.downloadSteamGame(title.id) }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!steamReady || state.progress != nil)
+                        .disabled(!steamReady || state.progress != nil || state.loggingOutSteam)
                 }
             }
     }
@@ -2250,13 +2256,14 @@ struct SteamTitleRow: View {
         case "installed":
             Button { state.openBO3ModTools() } label: { Label("Mod Tools", systemImage: "hammer.fill") }
                 .help("Opens the Black Ops III Mod Tools launcher (Radiant, the Asset Editor, compile, light, link and run your map). Your maps and mods stay in Siliconium's Mod Tools workspace, never in Steam's folders, and show in Documents › Black Ops III Mod Tools on your Mac (⋯ › Show my Mod Tools work).")
-                .disabled(state.running != nil || state.progress != nil)
+                .disabled(state.running != nil || state.progress != nil || state.loggingOutSteam)
         case "downloading":
             HStack(spacing: 6) {
                 Button("Cancel", role: .destructive) { state.cancelSteamDownload("\(title.id):tool") }
                     .controlSize(.small)
-                    .disabled(state.running != nil || state.progress != nil)
+                    .disabled(state.running != nil || state.progress != nil || state.loggingOutSteam)
                 Button { state.openSteamLibrary() } label: { Label("Mod Tools…", systemImage: "arrow.down.circle") }
+                    .disabled(!state.canOpenSteam)
                     .help("Steam is downloading the Black Ops III Mod Tools: this opens Steam to see its progress.")
             }
         default:
@@ -2271,7 +2278,7 @@ struct SteamTitleRow: View {
             } else {
                 Button { state.downloadSteamTool(title.id) } label: { Label("Mod Tools", systemImage: "hammer") }
                     .help("Downloads Call of Duty: Black Ops III - Mod Tools (Steam app 455130, free with the game) to make your own maps and mods: about 25 GB (28 GB on disk). Steam asks to confirm. Their optional \"Additional Assets\" (about 100 GB) are not downloaded.")
-                    .disabled(!steamReady || state.progress != nil)
+                    .disabled(!steamReady || state.progress != nil || state.loggingOutSteam)
             }
         }
     }
@@ -2403,7 +2410,7 @@ struct SteamStorageSheet: View {
     let close: () -> Void
     @State private var libraryToRemove: AppState.SteamStorageLibrary? = nil
 
-    private var busy: Bool { state.running != nil || state.progress != nil }
+    private var busy: Bool { state.running != nil || state.progress != nil || state.loggingOutSteam }
 
     /// Mounted external drives that do not already have a registered Steam library on them.
     private var unregisteredDrives: [AppState.ExternalDriveInfo] {
@@ -2514,6 +2521,7 @@ struct SteamStorageSheet: View {
 
             HStack(spacing: 10) {
                 Button("Open Steam") { state.openSteamLibrary() }
+                    .disabled(!state.canOpenSteam)
                 Button {
                     state.refreshSteamStorage()
                 } label: {

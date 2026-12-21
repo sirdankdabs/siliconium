@@ -43,7 +43,10 @@ if [ -f "$SIL_HOME/steam-polls" ]; then
   n=$(cat "$SIL_HOME/steam-polls")
   n=$((n + 1))
   printf '%s\n' "$n" > "$SIL_HOME/steam-polls"
-  if [ -f "$SIL_HOME/login-on-poll" ] && [ "$n" -ge "$(cat "$SIL_HOME/login-on-poll")" ]; then
+  if [ -f "$SIL_HOME/restart-on-poll" ] && [ "$n" -ge "$(cat "$SIL_HOME/restart-on-poll")" ]; then
+    printf '5432\n' > "$SIL_HOME/steam-pid"
+    printf '00:00\n' > "$SIL_HOME/steam-etime"
+  elif [ -f "$SIL_HOME/login-on-poll" ] && [ "$n" -ge "$(cat "$SIL_HOME/login-on-poll")" ]; then
     ts=$(date '+%Y-%m-%d %H:%M:%S')
     if [ -f "$SIL_HOME/append-login" ]; then
       printf '[%s] [Logged On, current]\n' "$ts" >> "$SIL_HOME/prefix-steam/drive_c/Program Files (x86)/Steam/logs/connection_log.txt"
@@ -142,7 +145,8 @@ assert_wine_args() {
 reset_state() {
   rm -f "$req_log" "$ws_log" "$home/steam-running" "$home/steam-etime" "$home/steam-pid" \
         "$conn_log" "$home/steam-polls" "$home/login-on-poll" "$home/exit-on-poll" \
-        "$home/append-login" "$home/cache/steam-session.mark"
+        "$home/restart-on-poll" "$home/append-login" "$home/cache/steam-session.mark"
+  rm -rf "$home/cache/steam-lifecycle.lock"
 }
 
 # 1. Missing Steam.exe fails cleanly before spawning Wine.
@@ -403,6 +407,82 @@ run_steam open-console
 wait_for_request
 assert_wine_args "post-restart open-console" \
   "Steam.exe" "-console" "steam://open/console"
+
+# 3n. Epoch-only PID-bound marker + unparseable/invalid timestamp + recent mtime MUST BE REJECTED (STEAM-1).
+reset_state
+mkdir -p "$home/cache"
+touch "$home/steam-running"
+printf '4321\n' > "$home/steam-pid"
+now_s=$(date +%s)
+printf '0:0:%s:4321\n' "$now_s" > "$home/cache/steam-session.mark"
+printf '[not-a-valid-timestamp] [Logged On, 5, 16]\n' > "$conn_log"
+if out=$(run_steam open-console 2>&1); then
+  echo "ERROR: expected rejection for invalid timestamp with epoch-only PID-bound marker and recent mtime" >&2
+  exit 1
+fi
+printf '%s\n' "$out" | grep -Fq "ERROR: Steam is still starting up or waiting for you to sign in."
+[ ! -e "$req_log" ]
+# Once a valid timestamp >= marker epoch is written, readiness succeeds.
+printf '[%s] [Logged On, 5, 16]\n' "$(date -r "$now_s" '+%Y-%m-%d %H:%M:%S')" >> "$conn_log"
+run_steam open-console
+wait_for_request
+assert_wine_args "epoch-only-valid-ts open-console" \
+  "Steam.exe" "-console" "steam://open/console"
+
+# 3o. Legacy 2-field marker without process age MUST BE REJECTED and never bound blindly to current PID (STEAM-1).
+reset_state
+mkdir -p "$home/cache"
+touch "$home/steam-running"
+printf '4321\n' > "$home/steam-pid"
+printf '[%s] [Logged On, 5, 16]\n' "$(date '+%Y-%m-%d %H:%M:%S')" > "$conn_log"
+conn_inode=$(stat -f '%i' "$conn_log")
+printf '%s:0\n' "$conn_inode" > "$home/cache/steam-session.mark"
+if out=$(run_steam open-console 2>&1); then
+  echo "ERROR: expected rejection for unassociated legacy 2-field marker without process age" >&2
+  exit 1
+fi
+printf '%s\n' "$out" | grep -Fq "ERROR: Steam is still starting up or waiting for you to sign in."
+[ ! -e "$req_log" ]
+# Confirm the legacy 2-field marker was NOT silently rewritten to bind PID 4321.
+[ "$(cat "$home/cache/steam-session.mark")" = "${conn_inode}:0" ]
+
+# 3o2. Legacy 2-field marker WITH process age still enforces strict >= proc_start timestamp (never trusts legacy offset 0) (STEAM-1).
+reset_state
+mkdir -p "$home/cache"
+touch "$home/steam-running"
+printf '4321\n' > "$home/steam-pid"
+printf '00:01\n' > "$home/steam-etime"
+now_s=$(date +%s)
+old_ts=$(date -r $((now_s - 5)) '+%Y-%m-%d %H:%M:%S')
+printf '[%s] [Logged On, 5, 16]\n' "$old_ts" > "$conn_log"
+conn_inode=$(stat -f '%i' "$conn_log")
+printf '%s:0\n' "$conn_inode" > "$home/cache/steam-session.mark"
+if out=$(run_steam open-console 2>&1); then
+  echo "ERROR: expected rejection for legacy 2-field marker when login predates process start" >&2
+  exit 1
+fi
+printf '%s\n' "$out" | grep -Fq "ERROR: Steam is still starting up or waiting for you to sign in."
+[ ! -e "$req_log" ]
+
+# 3p. PID restart during IPC grace interval MUST revalidate new PID and reject unready restarted instance (STEAM-1).
+reset_state
+touch "$home/steam-running"
+printf '4321\n' > "$home/steam-pid"
+printf '00:05\n' > "$home/steam-etime"
+printf '0\n' > "$home/steam-polls"
+printf '2\n' > "$home/login-on-poll"
+printf '3\n' > "$home/restart-on-poll"
+if out=$(SIL_HOME="$home" PATH="$fakebin:$PATH" \
+    SIL_STEAM_START_CHECK_TRIES=3 SIL_STEAM_START_CHECK_STEP=0.02 \
+    SIL_STEAM_CMD_CHECK_TRIES=3 SIL_STEAM_CMD_CHECK_STEP=0.02 \
+    SIL_STEAM_CONSOLE_WAIT_TRIES=3 SIL_STEAM_CONSOLE_WAIT_STEP=0.02 \
+    SIL_STEAM_CONSOLE_IPC_GRACE=2 \
+    /bin/bash "$steam_sh" open-console 2>&1); then
+  echo "ERROR: expected rejection when Steam.exe restarts with a new unready PID during IPC grace interval" >&2
+  exit 1
+fi
+printf '%s\n' "$out" | grep -Fq "ERROR: Steam restarted while opening Steam Console"
+[ ! -e "$req_log" ]
 
 # 4. Regression check: steam.sh open still works in both cold and warm (including pre-login) states.
 reset_state

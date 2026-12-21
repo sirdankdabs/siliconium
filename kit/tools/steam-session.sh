@@ -30,13 +30,21 @@ steam_path_in_scope() {
 }
 
 # Check whether a PID is still present in the process table (works for both real
-# macOS PIDs and mocked ps tables in unit tests).
+# macOS PIDs and mocked ps tables in unit tests). Never exits early inside awk
+# so large process tables cannot trigger SIGPIPE under pipefail.
 # Returns: 0 = still present, 1 = absent, 2 = ps probe failed.
 steam_ps_has_pid() {
-  local target=${1:-} ps_pids
-  [ -n "$target" ] || return 1
+  local target=${1:-} ps_pids rc=0
+  case "$target" in ''|*[!0-9]*) return 2 ;; esac
   ps_pids=$(ps -axww -o pid= 2>/dev/null) || return 2
-  printf '%s\n' "$ps_pids" | LC_ALL=C awk -v t="$target" '$1 == t { found = 1; exit } END { exit !found }'
+  printf '%s\n' "$ps_pids" | LC_ALL=C awk -v t="$target" '
+    $1 == t { found = 1 }
+    END { exit (found ? 0 : 1) }
+  ' || rc=$?
+  if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then
+    return "$rc"
+  fi
+  return 2
 }
 
 # Positive, prefix-scoped check for Steam.exe AND all Steam helper processes
@@ -78,11 +86,11 @@ steam_prefix_processes_state() {
     [ -n "$pid" ] || continue
     lsof_rc=0
     lsof_out=$(lsof -nP -a -p "$pid" -d cwd -Fn 2>/dev/null) || lsof_rc=$?
-    cwd=$(printf '%s\n' "$lsof_out" | sed -n 's/^n//p' | head -n 1)
+    cwd=$(printf '%s\n' "$lsof_out" | LC_ALL=C awk '/^n/ && !seen { print substr($0, 2); seen = 1 }')
     if [ "$lsof_rc" -ne 0 ] || [ -z "$cwd" ]; then
       alive_rc=0
       steam_ps_has_pid "$pid" || alive_rc=$?
-      if [ "$alive_rc" -eq 0 ] || [ "$alive_rc" -eq 2 ]; then
+      if [ "$alive_rc" -ne 1 ]; then
         return 2
       fi
       continue
@@ -130,7 +138,7 @@ steam_client_running() {
     lsof_rc=0
     lsof_out=$(lsof -nP -a -p "$pid" -d cwd -Fn 2>/dev/null) || lsof_rc=$?
     [ "$lsof_rc" -eq 0 ] || continue
-    cwd=$(printf '%s\n' "$lsof_out" | sed -n 's/^n//p' | head -n 1)
+    cwd=$(printf '%s\n' "$lsof_out" | LC_ALL=C awk '/^n/ && !seen { print substr($0, 2); seen = 1 }')
     if [ -n "$cwd" ] && [ "$cwd" -ef "$steamdir" ]; then
       STEAM_CLIENT_PID=$pid
       STEAM_CLIENT_ETIME=$etime
@@ -217,7 +225,12 @@ steam_session_mark() {
   else
     f4=0
   fi
-  # A bare 0:0 with no launch epoch is indistinguishable from missing state.
+  # Reject bare 0:0 and unassociated legacy 2-field markers (no epoch and no PID):
+  # without launch timestamp or PID attribution they are ambiguous and must not
+  # be blindly bound to the current Steam.exe PID.
+  if [ "$f3" -eq 0 ] && [ "$f4" -eq 0 ]; then
+    return 1
+  fi
   if [ "$f1" = "0" ] && [ "$f3" = "0" ]; then
     return 1
   fi
@@ -295,7 +308,11 @@ steam_session_logged_on() {
         m_epoch=${m_epoch:-0}
         m_pid=${m_pid:-0}
         if [ -z "$extra" ] && { [ "$m_inode" -gt 0 ] || [ "$m_epoch" -gt 0 ]; }; then
-          has_mark=1
+          # Unassociated legacy 2-field markers (no epoch and no PID) are ambiguous;
+          # never trust their offset or bind them blindly to the current PID.
+          if [ "$m_epoch" -gt 0 ] || [ "$m_pid" -gt 0 ]; then
+            has_mark=1
+          fi
         fi
         ;;
     esac
@@ -366,22 +383,25 @@ steam_session_logged_on() {
     min_ts=$(date -r "$min_epoch" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)
   fi
 
+  local has_trusted_offset=0 cur_mark cur_inode cur_size
   if [ "$has_mark" -eq 1 ] && [ "$m_inode" -gt 0 ]; then
-    from_arg="${m_inode}:${m_size}"
-    strict_ts=0
-    # If the file was rotated (different inode), require strict timestamp proof when available.
-    local cur_mark cur_inode
     cur_mark=$(steam_connection_mark)
     cur_inode=${cur_mark%:*}
-    if [ "$cur_inode" != "$m_inode" ] && [ -n "$min_ts" ]; then
-      strict_ts=1
+    cur_size=${cur_mark#*:}
+    if [ "$cur_inode" = "$m_inode" ] && [ "$cur_size" -ge "$m_size" ]; then
+      has_trusted_offset=1
     fi
-  elif [ "$has_mark" -eq 1 ] && [ "$m_epoch" -gt 0 ]; then
-    # Log file did not exist when launch mark was recorded; mtime >= m_epoch already verified.
-    from_arg="0:0"
+  fi
+
+  if [ "$has_trusted_offset" -eq 1 ]; then
+    from_arg="${m_inode}:${m_size}"
     strict_ts=0
   else
-    # Markerless readiness relies solely on process start epoch: require exact >= proc_start timestamp.
+    # Without a trustworthy same-inode byte offset (including epoch-only
+    # PID-restart markers, rotated/truncated logs, and markerless readiness),
+    # ALWAYS require a valid >= min_ts timestamp rather than accepting
+    # unparseable timestamps via recent file mtime.
+    [ -n "$min_ts" ] || return 1
     from_arg="0:0"
     strict_ts=1
   fi

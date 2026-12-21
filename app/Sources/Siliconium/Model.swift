@@ -192,6 +192,8 @@ final class AppState: ObservableObject {
     @Published private(set) var openingSteam = false
     @Published private(set) var openingSteamConsole = false
     @Published private(set) var loggingOutSteam = false
+    @Published private(set) var steamActionCount = 0
+    @Published private(set) var steamLibraryRefreshFailed = false
     @Published var running: Game? {            // a game started from here
         didSet {
             if running == nil {
@@ -261,7 +263,14 @@ final class AppState: ObservableObject {
     private var setupNoteModel: SetupNoteModel?
 
     init() {
-        let loaded = Settings.load()
+        let loaded: Settings
+        do {
+            loaded = try Settings.load()
+        } catch {
+            var fallback = Settings()
+            fallback.preserveDiskOnSave = true
+            loaded = fallback
+        }
         self.settings = loaded
         self.snapshot = StatusSnapshot.computeFast(settings: loaded)
         DiscordPresence.shared.setEnabled(loaded["DISCORD_PRESENCE"] != "0")
@@ -292,6 +301,20 @@ final class AppState: ObservableObject {
         }
         refreshStatusSnapshot()
         refreshBO7Status()
+    }
+
+    /// Reloads settings.conf from disk, preserving the last known valid Settings
+    /// in memory if the file cannot be read or decoded as UTF-8 (M15).
+    @discardableResult
+    private func reloadSettingsFromDisk() -> Bool {
+        do {
+            self.settings = try Settings.load()
+            return true
+        } catch {
+            self.settings.preserveDiskOnSave = true
+            self.logStore.append("Settings reload skipped (preserving last known valid settings): \(error)")
+            return false
+        }
     }
 
     /// Recomputes filesystem/Plutonium/folder validation off the main thread.
@@ -504,7 +527,7 @@ final class AppState: ObservableObject {
         Self.checkGameFolderProblem(game, url)
     }
 
-    nonisolated private static func isValidPE32(_ url: URL, minSize: UInt64 = 1024) -> Bool {
+    nonisolated static func isValidPE32(_ url: URL, minSize: UInt64 = 1024) -> Bool {
         var st = stat()
         guard lstat(url.path, &st) == 0 else { return false }
         guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
@@ -524,12 +547,38 @@ final class AppState: ObservableObject {
               let pe = try? fh.read(upToCount: 26), pe.count == 26 else { return false }
         guard pe[0] == 0x50 && pe[1] == 0x45 && pe[2] == 0x00 && pe[3] == 0x00 else { return false } // "PE\0\0"
         let machine = UInt16(pe[4]) | (UInt16(pe[5]) << 8)
+        let numSections = UInt16(pe[6]) | (UInt16(pe[7]) << 8)
         let optSize = UInt16(pe[20]) | (UInt16(pe[21]) << 8)
         let optMagic = UInt16(pe[24]) | (UInt16(pe[25]) << 8)
-        return machine == 0x014C && optSize >= 2 && optMagic == 0x010B
+        // Require valid 32-bit x86 PE32 header with >= 1 section and standard PE32 optional header (>= 96 bytes).
+        guard machine == 0x014C, numSections >= 1, numSections <= 96, optSize >= 96, optMagic == 0x010B else {
+            return false
+        }
+        let sectionTableOffset = UInt64(eLfanew) + 24 + UInt64(optSize)
+        let sectionTableBytes = UInt64(numSections) * 40
+        guard sectionTableOffset + sectionTableBytes <= fileSize else { return false }
+        guard (try? fh.seek(toOffset: sectionTableOffset)) != nil,
+              let secData = try? fh.read(upToCount: Int(sectionTableBytes)),
+              secData.count == Int(sectionTableBytes) else { return false }
+        let sBytes = Array(secData)
+        for idx in 0..<Int(numSections) {
+            let base = idx * 40
+            let rawSize = UInt32(sBytes[base + 16])
+                | (UInt32(sBytes[base + 17]) << 8)
+                | (UInt32(sBytes[base + 18]) << 16)
+                | (UInt32(sBytes[base + 19]) << 24)
+            let rawPtr = UInt32(sBytes[base + 20])
+                | (UInt32(sBytes[base + 21]) << 8)
+                | (UInt32(sBytes[base + 22]) << 16)
+                | (UInt32(sBytes[base + 23]) << 24)
+            if rawSize > 0 {
+                guard UInt64(rawPtr) + UInt64(rawSize) <= fileSize else { return false }
+            }
+        }
+        return true
     }
 
-    nonisolated private static func isValidIWDArchive(_ url: URL) -> Bool {
+    nonisolated static func isValidIWDArchive(_ url: URL) -> Bool {
         var st = stat()
         guard lstat(url.path, &st) == 0 else { return false }
         guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
@@ -540,21 +589,87 @@ final class AppState: ObservableObject {
         defer { try? fh.close() }
         guard let head = try? fh.read(upToCount: 4), head.count == 4 else { return false }
         guard head[0] == 0x50 && head[1] == 0x4B && head[2] == 0x03 && head[3] == 0x04 else { return false }
-        // Verify End of Central Directory (EOCD) signature exists near EOF so truncated archives fail.
+        // Validate EOCD record and Central Directory entries (PK\x01\x02), not just EOCD magic bytes.
         let tailLen: UInt64 = min(fileSize, 65_557)
-        guard (try? fh.seek(toOffset: fileSize - tailLen)) != nil,
+        let tailStart = fileSize - tailLen
+        guard (try? fh.seek(toOffset: tailStart)) != nil,
               let tail = try? fh.read(upToCount: Int(tailLen)), tail.count >= 22 else { return false }
-        let eocd: [UInt8] = [0x50, 0x4B, 0x05, 0x06]
         let bytes = Array(tail)
+        func u16(_ arr: [UInt8], _ off: Int) -> UInt16 {
+            UInt16(arr[off]) | (UInt16(arr[off + 1]) << 8)
+        }
+        func u32(_ arr: [UInt8], _ off: Int) -> UInt32 {
+            UInt32(arr[off])
+                | (UInt32(arr[off + 1]) << 8)
+                | (UInt32(arr[off + 2]) << 16)
+                | (UInt32(arr[off + 3]) << 24)
+        }
         for i in stride(from: bytes.count - 22, through: 0, by: -1) {
-            if bytes[i] == eocd[0] && bytes[i + 1] == eocd[1] && bytes[i + 2] == eocd[2] && bytes[i + 3] == eocd[3] {
-                return true
+            guard bytes[i] == 0x50 && bytes[i + 1] == 0x4B && bytes[i + 2] == 0x05 && bytes[i + 3] == 0x06 else {
+                continue
+            }
+            let commentLen = Int(u16(bytes, i + 20))
+            guard i + 22 + commentLen == bytes.count else { continue }
+            let diskNum = u16(bytes, i + 4)
+            let cdStartDisk = u16(bytes, i + 6)
+            let diskEntries = u16(bytes, i + 8)
+            let totalEntries = u16(bytes, i + 10)
+            let cdSize = UInt64(u32(bytes, i + 12))
+            let cdOffset = UInt64(u32(bytes, i + 16))
+            let eocdOffset = tailStart + UInt64(i)
+            guard diskNum == 0, cdStartDisk == 0, totalEntries >= 1, diskEntries == totalEntries else {
+                continue
+            }
+            guard cdSize >= 46, cdOffset >= 30, cdOffset + cdSize == eocdOffset else { continue }
+            guard (try? fh.seek(toOffset: cdOffset)) != nil else { continue }
+            if cdSize <= 8 * 1024 * 1024 {
+                guard let cdData = try? fh.read(upToCount: Int(cdSize)), cdData.count == Int(cdSize) else {
+                    continue
+                }
+                let cd = Array(cdData)
+                var pos = 0
+                var parsedEntries = 0
+                var allValid = true
+                while pos < cd.count && parsedEntries < Int(totalEntries) {
+                    guard pos + 46 <= cd.count,
+                          cd[pos] == 0x50, cd[pos + 1] == 0x4B, cd[pos + 2] == 0x01, cd[pos + 3] == 0x02 else {
+                        allValid = false
+                        break
+                    }
+                    let nameLen = Int(u16(cd, pos + 28))
+                    let extraLen = Int(u16(cd, pos + 30))
+                    let entryCommentLen = Int(u16(cd, pos + 32))
+                    let localHdrOffset = UInt64(u32(cd, pos + 42))
+                    let recLen = 46 + nameLen + extraLen + entryCommentLen
+                    guard pos + recLen <= cd.count, localHdrOffset + 30 <= cdOffset else {
+                        allValid = false
+                        break
+                    }
+                    pos += recLen
+                    parsedEntries += 1
+                }
+                if allValid && parsedEntries == Int(totalEntries) && pos == cd.count {
+                    return true
+                }
+            } else {
+                guard let cdHeadData = try? fh.read(upToCount: 46), cdHeadData.count == 46 else { continue }
+                let cdHead = Array(cdHeadData)
+                guard cdHead[0] == 0x50, cdHead[1] == 0x4B, cdHead[2] == 0x01, cdHead[3] == 0x02 else {
+                    continue
+                }
+                let nameLen = UInt64(u16(cdHead, 28))
+                let extraLen = UInt64(u16(cdHead, 30))
+                let entryCommentLen = UInt64(u16(cdHead, 32))
+                let localHdrOffset = UInt64(u32(cdHead, 42))
+                if 46 + nameLen + extraLen + entryCommentLen <= cdSize && localHdrOffset + 30 <= cdOffset {
+                    return true
+                }
             }
         }
         return false
     }
 
-    nonisolated private static func isValidFastFile(_ url: URL, minSize: UInt64 = 4096) -> Bool {
+    nonisolated static func isValidFastFile(_ url: URL, minSize: UInt64 = 4096) -> Bool {
         var st = stat()
         guard lstat(url.path, &st) == 0 else { return false }
         guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
@@ -596,19 +711,19 @@ final class AppState: ObservableObject {
         }
         let mainURL = f.appendingPathComponent("main")
         let mainFiles = (try? fm.contentsOfDirectory(atPath: mainURL.path)) ?? []
-        let hasValidIW = mainFiles.contains { name in
+        let iwArchives = mainFiles.filter { name in
             let low = name.lowercased()
-            return low.hasPrefix("iw_") && low.hasSuffix(".iwd") && isValidIWDArchive(mainURL.appendingPathComponent(name))
+            return low.hasPrefix("iw_") && low.hasSuffix(".iwd")
         }
-        if !hasValidIW {
-            return "Its main folder has no valid iw_00.iwd archives (missing or truncated). Use Download / Repair Game Files."
+        if iwArchives.isEmpty || iwArchives.contains(where: { !isValidIWDArchive(mainURL.appendingPathComponent($0)) }) {
+            return "Its main folder has missing or corrupted iw_*.iwd archives. Use Download / Repair Game Files."
         }
-        let hasValidLocalized = mainFiles.contains { name in
+        let localizedArchives = mainFiles.filter { name in
             let low = name.lowercased()
-            return low.hasPrefix("localized_") && low.hasSuffix(".iwd") && isValidIWDArchive(mainURL.appendingPathComponent(name))
+            return low.hasPrefix("localized_") && low.hasSuffix(".iwd")
         }
-        if !hasValidLocalized {
-            return "Its main folder has no valid localized language archives (localized_*_iw*.iwd). Use Download / Repair Game Files."
+        if localizedArchives.isEmpty || localizedArchives.contains(where: { !isValidIWDArchive(mainURL.appendingPathComponent($0)) }) {
+            return "Its main folder has missing or corrupted localized language archives (localized_*_iw*.iwd). Use Download / Repair Game Files."
         }
         let zone = f.appendingPathComponent("zone")
         guard let e = fm.enumerator(at: zone, includingPropertiesForKeys: [.isRegularFileKey]) else {
@@ -742,13 +857,17 @@ final class AppState: ObservableObject {
 
     func refreshSteamCampaign() {
         Task.detached {
+            let (raw, ok) = Self.captureChecked("steam.sh", ["status"])
             var d: [String: String] = [:]
-            for line in Self.capture("steam.sh", ["status"]).split(separator: "\n") {
-                let p = line.split(separator: "=", maxSplits: 1)
-                if p.count == 2 { d[String(p[0])] = String(p[1]) }
+            if ok {
+                for line in raw.split(separator: "\n") {
+                    let p = line.split(separator: "=", maxSplits: 1)
+                    if p.count == 2 { d[String(p[0])] = String(p[1]) }
+                }
             }
             let result = d
             await MainActor.run {
+                guard ok, !result.isEmpty else { return }
                 if self.steamCampaign != result { self.steamCampaign = result }
             }
         }
@@ -1140,10 +1259,13 @@ final class AppState: ObservableObject {
     @Published var mw3AuthPrompt: MW3AuthPrompt? = nil
     @Published var mw3DownloadError: String? = nil
     @Published var showMW3DownloadSheet = false
+    nonisolated static let mw3SupervisorGraceSeconds: TimeInterval = 8.0
     private var mw3DownloadProcess: Process? = nil
     private var mw3DownloadInput: Pipe? = nil
     private var mw3DownloadOpID: UInt64 = 0
+    private var mw3ActiveOpID: UInt64? = nil
     private var mw3CancellingOpIDs: Set<UInt64> = []
+    private var mw3RetiredOpIDs: Set<UInt64> = []
     private var mw3CancelKillTask: Task<Void, Never>? = nil
     private var mw3LastCompleteState: String = ""
 
@@ -1319,7 +1441,7 @@ final class AppState: ObservableObject {
                 self.bo7AuthPrompt = nil
                 let finishedPack = self.bo7Download?.packTitle ?? packTitle
                 self.bo7Download = nil
-                self.settings = Settings.load()
+                self.reloadSettingsFromDisk()
                 self.refreshBO7Status()
                 if !wasCancelled && proc.terminationStatus == 0 && self.bo7DownloadError == nil {
                     self.showToast("Black Ops 7 (\(finishedPack)) downloaded")
@@ -1429,18 +1551,26 @@ final class AppState: ObservableObject {
         mw3CancelKillTask = nil
         let mw3Proc = mw3DownloadProcess
         if let mw3Proc {
-            mw3CancellingOpIDs.insert(mw3DownloadOpID)
+            let opID = mw3ActiveOpID ?? mw3DownloadOpID
+            mw3CancellingOpIDs.insert(opID)
+            mw3RetiredOpIDs.insert(opID)
+            mw3ActiveOpID = nil
             mw3DownloadCancelling = true
             try? mw3DownloadInput?.fileHandleForWriting.close()
             mw3DownloadInput = nil
             if mw3Proc.isRunning {
                 mw3Proc.terminate()
-                let deadline = Date().addingTimeInterval(2.0)
-                while mw3Proc.isRunning && Date() < deadline {
+                // Coordinate with Python's 3s SIGTERM -> 2s SIGKILL process-group escalation + temp HOME wipe.
+                let deadline = ProcessInfo.processInfo.systemUptime + Self.mw3SupervisorGraceSeconds
+                while mw3Proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
                     Thread.sleep(forTimeInterval: 0.05)
                 }
                 if mw3Proc.isRunning {
                     kill(mw3Proc.processIdentifier, SIGKILL)
+                    let reapDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+                    while mw3Proc.isRunning && ProcessInfo.processInfo.systemUptime < reapDeadline {
+                        Thread.sleep(forTimeInterval: 0.02)
+                    }
                 }
             }
         }
@@ -1485,9 +1615,25 @@ final class AppState: ObservableObject {
     }
 
     func openMW3DownloadSheet() {
+        guard !loggingOutSteam else { return }
         refreshMW3Status()
         refreshSteamStorage()
         showMW3DownloadSheet = true
+    }
+
+    nonisolated static func mw3CanDeliverOutput(
+        opID: UInt64,
+        activeOpID: UInt64?,
+        latestOpID: UInt64,
+        hasProcess: Bool,
+        retiredOpIDs: Set<UInt64>,
+        cancellingOpIDs: Set<UInt64>
+    ) -> Bool {
+        activeOpID == opID &&
+            latestOpID == opID &&
+            hasProcess &&
+            !retiredOpIDs.contains(opID) &&
+            !cancellingOpIDs.contains(opID)
     }
 
     func startMW3Download(installDir: String, useQR: Bool = true, revalidate: Bool = false) {
@@ -1497,6 +1643,7 @@ final class AppState: ObservableObject {
 
         mw3DownloadOpID &+= 1
         let opID = mw3DownloadOpID
+        mw3ActiveOpID = opID
         mw3LastCompleteState = ""
         mw3DownloadError = nil
         mw3AuthPrompt = nil
@@ -1525,9 +1672,17 @@ final class AppState: ObservableObject {
         mw3DownloadInput = inPipe
         logStore.append("Modern Warfare 3 Depot Downloader started")
 
-        let lineBuf = LineStreamBuffer()
+        let relay = MW3StreamRelay(opID: opID)
         let deliverMW3Lines: @MainActor ([String]) -> Void = { [weak self] batch in
-            guard let self, self.mw3DownloadOpID == opID, !self.mw3CancellingOpIDs.contains(opID) else { return }
+            guard let self,
+                  Self.mw3CanDeliverOutput(
+                      opID: opID,
+                      activeOpID: self.mw3ActiveOpID,
+                      latestOpID: self.mw3DownloadOpID,
+                      hasProcess: self.mw3DownloadProcess != nil,
+                      retiredOpIDs: self.mw3RetiredOpIDs,
+                      cancellingOpIDs: self.mw3CancellingOpIDs
+                  ) else { return }
             for rawLine in batch {
                 let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !line.isEmpty else { continue }
@@ -1550,47 +1705,51 @@ final class AppState: ObservableObject {
         }
 
         outPipe.fileHandleForReading.readabilityHandler = { h in
-            let data = h.availableData
-            if data.isEmpty {
-                h.readabilityHandler = nil
-                let trailing = lineBuf.finish()
-                guard !trailing.isEmpty else { return }
-                Task { @MainActor in deliverMW3Lines(trailing) }
-                return
-            }
-            let batch = lineBuf.append(data)
-            guard !batch.isEmpty else { return }
-            Task { @MainActor in deliverMW3Lines(batch) }
+            relay.handleReadable(h, deliver: deliverMW3Lines)
         }
 
         p.terminationHandler = { [weak self] proc in
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            let tail = lineBuf.drainAndFinish(from: outPipe.fileHandleForReading)
             try? inPipe.fileHandleForWriting.close()
-            Task { @MainActor [weak self] in
+            let termStatus = proc.terminationStatus
+            relay.handleTermination(readHandle: outPipe.fileHandleForReading) { [weak self] tail in
                 guard let self else { return }
-                let wasCancelled = self.mw3CancellingOpIDs.remove(opID) != nil
                 guard self.mw3DownloadOpID == opID else { return }
+                guard self.mw3ActiveOpID == opID, !self.mw3RetiredOpIDs.contains(opID) else { return }
+                let wasCancelled = self.mw3CancellingOpIDs.contains(opID)
                 self.mw3CancelKillTask?.cancel()
                 self.mw3CancelKillTask = nil
+                // Deliver final drained output strictly BEFORE retiring/clearing operation state (M12).
                 if !wasCancelled && !tail.isEmpty { deliverMW3Lines(tail) }
+                // Permanently invalidate this operation ID so no late queued delivery can mutate finished state.
+                self.mw3RetiredOpIDs.insert(opID)
+                self.mw3ActiveOpID = nil
+                self.mw3CancellingOpIDs.remove(opID)
                 self.mw3DownloadProcess = nil
                 self.mw3DownloadInput = nil
                 self.mw3AuthPrompt = nil
                 self.mw3Download = nil
                 self.mw3DownloadCancelling = false
-                self.settings = Settings.load()
+                let reloaded = self.reloadSettingsFromDisk()
                 self.refreshStatusSnapshot()
                 self.refreshMW3Status()
                 self.refreshSteamLibrary()
-                if !wasCancelled && proc.terminationStatus == 0 && self.mw3DownloadError == nil {
-                    let finalPath = self.settings["IW5_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? trimmedDir
-                    self.saveFolder(URL(fileURLWithPath: finalPath), for: .iw5, key: "IW5_DIR")
+                if !wasCancelled && termStatus == 0 && self.mw3DownloadError == nil {
+                    let persistedPath = (reloaded ? self.settings["IW5_DIR"] : Settings.readUTF8Value(forKey: "IW5_DIR"))
+                        .flatMap { $0.isEmpty ? nil : $0 }
+                    let finalPath = persistedPath ?? trimmedDir
+                    let finalURL = URL(fileURLWithPath: finalPath)
+                    // mw3-depot.py already persisted IW5_DIR atomically with non-UTF-8 byte preservation;
+                    // refresh in-memory state only without re-serializing settings.conf (M15).
+                    self.settings["IW5_DIR"] = finalPath
+                    self.snapshot.folders[.iw5] = finalURL
+                    self.snapshot.folderProblems[.iw5] = nil
+                    self.refreshStatusSnapshot()
+                    self.refreshToken += 1
                     self.showMW3DownloadSheet = false
                     let linkedReady = self.mw3LastCompleteState == "linked" && self.plutoniumSignedIn && self.prefixReady
                     self.showToast(linkedReady ? "Modern Warfare 3 is ready to play" : "Modern Warfare 3 game files downloaded")
-                } else if !wasCancelled && proc.terminationStatus != 0 && self.mw3DownloadError == nil {
-                    self.mw3DownloadError = "Download stopped unexpectedly (code \(proc.terminationStatus)). Check Show Logs for details."
+                } else if !wasCancelled && termStatus != 0 && self.mw3DownloadError == nil {
+                    self.mw3DownloadError = "Download stopped unexpectedly (code \(termStatus)). Check Show Logs for details."
                 }
             }
         }
@@ -1600,6 +1759,9 @@ final class AppState: ObservableObject {
         } catch {
             outPipe.fileHandleForReading.readabilityHandler = nil
             try? inPipe.fileHandleForWriting.close()
+            mw3RetiredOpIDs.insert(opID)
+            mw3ActiveOpID = nil
+            mw3CancellingOpIDs.remove(opID)
             mw3DownloadProcess = nil
             mw3DownloadInput = nil
             mw3Download = nil
@@ -1712,9 +1874,9 @@ final class AppState: ObservableObject {
         proc.terminate()
         mw3CancelKillTask?.cancel()
         mw3CancelKillTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(6))
+            try? await Task.sleep(for: .seconds(Self.mw3SupervisorGraceSeconds))
             guard let self, !Task.isCancelled else { return }
-            if self.mw3DownloadOpID == opID, self.mw3DownloadProcess === proc, proc.isRunning {
+            if self.mw3ActiveOpID == opID, self.mw3DownloadOpID == opID, self.mw3DownloadProcess === proc, proc.isRunning {
                 kill(proc.processIdentifier, SIGKILL)
             }
         }
@@ -1730,7 +1892,7 @@ final class AppState: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         runScript("bo7-kronos.sh", ["locate", url.path], title: "Linking Black Ops 7 folder") { [weak self] in
             guard let self else { return }
-            self.settings = Settings.load()
+            self.reloadSettingsFromDisk()
             self.refreshBO7Status()
             if self.error == nil {
                 // The launcher can resolve a selected cod25 subfolder to its parent.
@@ -1811,14 +1973,18 @@ final class AppState: ObservableObject {
 
             let rawStatus = Self.capture("bo7-kronos.sh", ["status"])
             let newStatus = Self.parseBO7StatusOutput(rawStatus)
-            let newSettings = Settings.load()
+            let newSettings = try? Settings.load()
             let finalExit = exitCode
             let finalOutput = output
             let finalTrashed = trashed
 
             await MainActor.run {
                 self.bo7GPTK4Importing = false
-                self.settings = newSettings
+                if let newSettings {
+                    self.settings = newSettings
+                } else {
+                    self.settings.preserveDiskOnSave = true
+                }
                 self.bo7Status = newStatus
                 self.refreshStatusSnapshot()
                 for line in finalOutput.split(separator: "\n") {
@@ -1850,7 +2016,7 @@ final class AppState: ObservableObject {
         bo7GPTK4Error = nil
         runScript("bo7-kronos.sh", ["gptk-remove"], title: nil) { [weak self] in
             guard let self else { return }
-            self.settings = Settings.load()
+            self.reloadSettingsFromDisk()
             self.refreshStatusSnapshot()
             self.refreshBO7Status()
             if self.error == nil {
@@ -1939,7 +2105,7 @@ final class AppState: ObservableObject {
         guard confirmRuntimeReset("Black Ops 7", details: "Siliconium will reset the game settings and folder link, and move the Wine prefixes, profiles, cached engines and logs to the Trash.") else { return false }
         runScript("uninstall.sh", ["bo7"], title: "Resetting Black Ops 7 runtime") { [weak self] in
             guard let self else { return }
-            self.settings = Settings.load()
+            self.reloadSettingsFromDisk()
             self.refreshBO7Status()
             if self.error == nil {
                 self.showToast("Reset Black Ops 7 Wine prefixes (your game files were kept)")
@@ -1952,7 +2118,7 @@ final class AppState: ObservableObject {
         guard running == nil, progress == nil else { return }
         runScript("uninstall.sh", ["mw19"], title: "Resetting Modern Warfare (2019) runtime") { [weak self] in
             guard let self else { return }
-            self.settings = Settings.load()
+            self.reloadSettingsFromDisk()
             self.refreshStatusSnapshot()
             if self.error == nil {
                 self.showToast("Reset Modern Warfare (2019) runtimes and settings. Your game folder was kept.")
@@ -1965,7 +2131,7 @@ final class AppState: ObservableObject {
         guard confirmRuntimeReset("Black Ops: Cold War", details: "Siliconium will reset per-game settings and move the Wine prefix, profile, cached engine, T9 Mod Manager, Metal caches and logs to the Trash.") else { return false }
         runScript("uninstall.sh", ["coldwar"], title: "Resetting Black Ops: Cold War runtime") { [weak self] in
             guard let self else { return }
-            self.settings = Settings.load()
+            self.reloadSettingsFromDisk()
             self.refreshStatusSnapshot()
             if self.error == nil {
                 self.showToast("Reset Black Ops: Cold War runtime and settings (your game files were kept)")
@@ -1979,7 +2145,7 @@ final class AppState: ObservableObject {
         guard confirmRuntimeReset("Black Ops 6", details: "Siliconium will reset per-game settings and move the Wine prefix, profile, cached engine, Metal caches and logs to the Trash.") else { return false }
         runScript("uninstall.sh", ["bo6"], title: "Resetting Black Ops 6 runtime") { [weak self] in
             guard let self else { return }
-            self.settings = Settings.load()
+            self.reloadSettingsFromDisk()
             self.refreshStatusSnapshot()
             if self.error == nil {
                 self.showToast("Reset Black Ops 6 runtime and settings (your game files were kept)")
@@ -1993,7 +2159,7 @@ final class AppState: ObservableObject {
         guard confirmRuntimeReset("Modern Warfare 4", details: "Siliconium will reset the game settings and move the Wine prefix, profile, cached engine and logs to the Trash.") else { return false }
         runScript("uninstall.sh", ["mw4"], title: "Resetting Modern Warfare 4 runtime") { [weak self] in
             guard let self else { return }
-            self.settings = Settings.load()
+            self.reloadSettingsFromDisk()
             self.refreshStatusSnapshot()
             if self.error == nil {
                 self.showToast("Reset Modern Warfare 4 Wine prefix (your game files were kept)")
@@ -2057,15 +2223,25 @@ final class AppState: ObservableObject {
         refreshSteamCampaign()
         refreshSteamStorage()
         Task.detached {
+            let (raw, ok) = Self.captureChecked("steam.sh", ["library"])
             var d: [String: SteamEntry] = [:]
-            for line in Self.capture("steam.sh", ["library"]).split(separator: "\n") {
-                if let (id, entry) = Self.parseSteamLibraryLine(line) {
-                    d[id] = entry
+            if ok {
+                for line in raw.split(separator: "\n") {
+                    if let (id, entry) = Self.parseSteamLibraryLine(line) {
+                        d[id] = entry
+                    }
                 }
             }
             let result = d
             await MainActor.run {
                 self.steamLibraryRefreshing = false
+                guard ok, !result.isEmpty else {
+                    // Preserve previous known download state on refresh failure so Log Out
+                    // cannot be unlocked transiently during an active Steam download (M17).
+                    self.steamLibraryRefreshFailed = true
+                    return
+                }
+                self.steamLibraryRefreshFailed = false
                 if self.steamLibrary != result { self.steamLibrary = result }
             }
         }
@@ -2158,7 +2334,7 @@ final class AppState: ObservableObject {
             : FileManager.default.homeDirectoryForCurrentUser
     }
     func chooseAndAddSteamLibrary(startingAt initialURL: URL? = nil) {
-        guard running == nil, progress == nil else { return }
+        guard running == nil, progress == nil, !loggingOutSteam else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -2171,7 +2347,7 @@ final class AppState: ObservableObject {
         runAddSteamLibrary(url)
     }
     func addConnectedDriveToSteam(_ drive: ExternalDriveInfo) {
-        guard running == nil, progress == nil else { return }
+        guard running == nil, progress == nil, !loggingOutSteam else { return }
         let url = URL(fileURLWithPath: drive.mountPoint)
         guard confirmWritableDrive(url) else { return }
         if !FileManager.default.isWritableFile(atPath: url.path) {
@@ -2193,7 +2369,7 @@ final class AppState: ObservableObject {
         }
     }
     func removeSteamLibrary(_ lib: SteamStorageLibrary) {
-        guard running == nil, progress == nil, !lib.isBuiltIn else { return }
+        guard running == nil, progress == nil, !loggingOutSteam, !lib.isBuiltIn else { return }
         runScript("steam.sh", ["remove-library", lib.winPath], title: "Updating Steam storage") { [weak self] in
             guard let self else { return }
             self.refreshSteamLibrary()
@@ -2203,6 +2379,7 @@ final class AppState: ObservableObject {
         }
     }
     func setupSteam() {
+        guard !loggingOutSteam, progress == nil else { return }
         runScript("steam.sh", ["setup"], title: "Installing Steam for Windows") { [weak self] in self?.refreshSteamLibrary() }
     }
     var hasActiveSteamDownload: Bool {
@@ -2217,6 +2394,25 @@ final class AppState: ObservableObject {
     }
     var canOpenSteamConsole: Bool {
         engineInstalled && !openingSteam && !openingSteamConsole && !loggingOutSteam && progress == nil
+    }
+    nonisolated static func canOpenSteamStoreOrWorkshopState(
+        engineInstalled: Bool,
+        openingSteam: Bool,
+        openingSteamConsole: Bool,
+        loggingOutSteam: Bool,
+        hasProgress: Bool
+    ) -> Bool {
+        engineInstalled && !openingSteam && !openingSteamConsole && !loggingOutSteam && !hasProgress
+    }
+
+    var canOpenSteamStoreOrWorkshop: Bool {
+        Self.canOpenSteamStoreOrWorkshopState(
+            engineInstalled: engineInstalled,
+            openingSteam: openingSteam,
+            openingSteamConsole: openingSteamConsole,
+            loggingOutSteam: loggingOutSteam,
+            hasProgress: progress != nil
+        )
     }
     func openSteamLibrary() {
         guard canOpenSteam else { return }
@@ -2237,13 +2433,43 @@ final class AppState: ObservableObject {
     var canQuitSteam: Bool {
         running == nil && !bo2SessionActive && progress == nil &&
             !openingSteam && !openingSteamConsole && !loggingOutSteam &&
+            steamActionCount == 0 &&
             steamDownloadLaunching.isEmpty && steamDownloadCancelling.isEmpty &&
             !mw3DownloadActive
     }
-    var canLogOutSteam: Bool {
-        engineInstalled && running == nil && !bo2SessionActive && progress == nil &&
+    nonisolated static func canLogOutSteamState(
+        engineInstalled: Bool,
+        hasRunningGame: Bool,
+        bo2SessionActive: Bool,
+        hasProgress: Bool,
+        openingSteam: Bool,
+        openingSteamConsole: Bool,
+        loggingOutSteam: Bool,
+        steamActionCount: Int,
+        steamLibraryRefreshFailed: Bool,
+        hasActiveSteamDownload: Bool,
+        mw3DownloadActive: Bool
+    ) -> Bool {
+        engineInstalled && !hasRunningGame && !bo2SessionActive && !hasProgress &&
             !openingSteam && !openingSteamConsole && !loggingOutSteam &&
+            steamActionCount == 0 && !steamLibraryRefreshFailed &&
             !hasActiveSteamDownload && !mw3DownloadActive
+    }
+
+    var canLogOutSteam: Bool {
+        Self.canLogOutSteamState(
+            engineInstalled: engineInstalled,
+            hasRunningGame: running != nil,
+            bo2SessionActive: bo2SessionActive,
+            hasProgress: progress != nil,
+            openingSteam: openingSteam,
+            openingSteamConsole: openingSteamConsole,
+            loggingOutSteam: loggingOutSteam,
+            steamActionCount: steamActionCount,
+            steamLibraryRefreshFailed: steamLibraryRefreshFailed,
+            hasActiveSteamDownload: hasActiveSteamDownload,
+            mw3DownloadActive: mw3DownloadActive
+        )
     }
     func logOutSteam() {
         guard canLogOutSteam else { return }
@@ -2266,11 +2492,13 @@ final class AppState: ObservableObject {
         }
     }
     func syncSteamOwnership() {
+        guard !loggingOutSteam, !openingSteam, !openingSteamConsole, running == nil, progress == nil else { return }
         runScript("steam.sh", ["sync-ownership"], title: "Syncing Steam library") { [weak self] in
             self?.refreshSteamLibrary()
         }
     }
     func downloadSteamGame(_ id: String) {
+        guard !loggingOutSteam else { return }
         if id == "bo7" {
             refreshBO7Status()
             showBO7DownloadSheet = true
@@ -2290,6 +2518,7 @@ final class AppState: ObservableObject {
             cancelBO7Download()
             return
         }
+        guard !loggingOutSteam else { return }
         // If still waiting for Steam to open / launch the install dialog, terminate immediately.
         if let proc = steamDownloadProcesses.removeValue(forKey: id) {
             proc.terminate()
@@ -2316,7 +2545,7 @@ final class AppState: ObservableObject {
             playBO7Kronos()
             return
         }
-        guard progress == nil, running == nil else { return }
+        guard progress == nil, running == nil, !loggingOutSteam else { return }
         let selection = modOverride ?? steamMod(title)?.id
         if let reason = SteamTitle.modeRestriction(title.id, mode.id, fix: selection) {
             failDirectLaunch(reason, goTo: .steam)
@@ -2324,7 +2553,7 @@ final class AppState: ObservableObject {
         }
         let effectiveModId = SteamTitle.launchFix(title.id, mode.id, fix: selection)
         let launch: @MainActor () -> Void = { [weak self] in
-            guard let self, self.progress == nil, self.running == nil else { return }
+            guard let self, self.progress == nil, self.running == nil, !self.loggingOutSteam else { return }
             let usesCBLauncher = title.id == "iw" && effectiveModId == "iw7mod"
             self.running = usesCBLauncher ? .iw7mod : .steam
             self.settings["LAST_GAME"] = self.running?.rawValue
@@ -2359,12 +2588,20 @@ final class AppState: ObservableObject {
         launch()
     }
     func downloadAllSteamGames() {
+        guard !loggingOutSteam, progress == nil else { return }
         runScript("steam.sh", ["download-all"], title: "Asking Steam to download every game") { [weak self] in
             self?.refreshSteamLibrary()
         }
     }
-    func openSteamStore(_ id: String) { runScript("steam.sh", ["store", id], title: nil) }
+    func openSteamStore(_ id: String) {
+        guard canOpenSteamStoreOrWorkshop else { return }
+        steamActionCount += 1
+        runScript("steam.sh", ["store", id], title: nil) { [weak self] in
+            self?.steamActionCount = max(0, (self?.steamActionCount ?? 1) - 1)
+        }
+    }
     func downloadSteamTool(_ id: String) {
+        guard !loggingOutSteam else { return }
         let key = "\(id):tool"
         guard !steamDownloadLaunching.contains(key) else { return }
         steamDownloadLaunching.insert(key)
@@ -2375,7 +2612,7 @@ final class AppState: ObservableObject {
         }
     }
     func openBO3ModTools() {
-        guard progress == nil, running == nil else { return }
+        guard progress == nil, running == nil, !loggingOutSteam else { return }
         running = .steam
         settings["LAST_GAME"] = Game.steam.rawValue
         settings.save()
@@ -2389,7 +2626,13 @@ final class AppState: ObservableObject {
     func showBO3ModToolsWork() {
         runScript("bo3-modtools.sh", ["work", "--reveal"], title: nil)
     }
-    func openSteamWorkshop(_ id: String) { runScript("steam.sh", ["workshop", id], title: nil) }
+    func openSteamWorkshop(_ id: String) {
+        guard canOpenSteamStoreOrWorkshop else { return }
+        steamActionCount += 1
+        runScript("steam.sh", ["workshop", id], title: nil) { [weak self] in
+            self?.steamActionCount = max(0, (self?.steamActionCount ?? 1) - 1)
+        }
+    }
     func openInLinkedGame(_ game: Game, _ steamFolder: String) {
         if let key = game.folderKey, let current = settings[key], !current.isEmpty,
            gameFolderProblem(game, URL(fileURLWithPath: current)) == nil {
@@ -3508,7 +3751,7 @@ final class AppState: ObservableObject {
         running = nil
         runScript("uninstall.sh", [what], title: titles[what] ?? "Removing") { [weak self] in
             guard let self else { return }
-            self.settings = Settings.load()
+            self.reloadSettingsFromDisk()
             DiscordPresence.shared.setEnabled(self.discordPresenceEnabled)
             self.refreshStatusSnapshot()
             self.refreshBO3()
@@ -3672,7 +3915,7 @@ final class AppState: ObservableObject {
     }
 
     func play(_ game: Game, mode: PlayMode, lan: Bool = false, envOverrides: [String: String] = [:]) {
-        guard progress == nil, running == nil else { return }
+        guard progress == nil, running == nil, !loggingOutSteam else { return }
         if game == .iw8mod && snapshot.iw8BuildInfo.manifestState == .undotted {
             let alert = NSAlert()
             alert.messageText = "Create .build.info copy before launching?"
@@ -3683,7 +3926,7 @@ final class AppState: ObservableObject {
             guard repairIW8BuildInfo() else { return }
         }
         let launch: @MainActor () -> Void = { [weak self] in
-            guard let self, self.progress == nil, self.running == nil else { return }
+            guard let self, self.progress == nil, self.running == nil, !self.loggingOutSteam else { return }
             self.running = game
             self.beginDiscordActivity(forID: game.rawValue, fallback: game.title)
             self.settings["LAST_GAME"] = game.rawValue
@@ -4098,6 +4341,26 @@ final class AppState: ObservableObject {
         p.arguments = [Paths.kit.appendingPathComponent(script).path] + args
         p.environment = Paths.processEnvironment()
         return ProcessOutput.capture(p)
+    }
+
+    nonisolated static func captureChecked(_ script: String, _ args: [String]) -> (output: String, succeeded: Bool) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = [Paths.kit.appendingPathComponent(script).path] + args
+        p.environment = Paths.processEnvironment()
+        let output = Pipe()
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = output
+        p.standardError = FileHandle.nullDevice
+        var data = Data()
+        guard ProcessOutput.runAndWait(p, drain: {
+            data = output.fileHandleForReading.readDataToEndOfFile()
+        }) else {
+            return ("", false)
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        let ok = p.terminationReason == .exit && p.terminationStatus == 0
+        return (text, ok)
     }
 
     private func showSetupNote(hint: String? = nil) {
@@ -4864,7 +5127,7 @@ final class AppState: ObservableObject {
     /// multi-byte UTF-8 sequences intact across chunk boundaries and drains
     /// kernel-buffered bytes non-blockingly on termination so trailing errors are
     /// never lost and lingering grandchild FDs never hang terminationHandler.
-    private final class LineStreamBuffer: @unchecked Sendable {
+    final class LineStreamBuffer: @unchecked Sendable {
         private let lock = NSLock()
         private var pending = Data()
         private var finished = false
@@ -4951,6 +5214,58 @@ final class AppState: ObservableObject {
             let remaining = end > pending.startIndex ? [String(decoding: pending[pending.startIndex..<end], as: UTF8.self)] : []
             pending.removeAll(keepingCapacity: false)
             return remaining
+        }
+    }
+
+    /// Serializes readability callbacks and final pipe drain onto a dedicated
+    /// serial queue before enqueueing FIFO deliveries on DispatchQueue.main so
+    /// all streamed batches execute strictly before termination cleanup (M12).
+    final class MW3StreamRelay: @unchecked Sendable {
+        private let ioQueue: DispatchQueue
+        private let lineBuf: LineStreamBuffer
+        private var closed = false
+
+        init(opID: UInt64, lineBuf: LineStreamBuffer = LineStreamBuffer()) {
+            self.ioQueue = DispatchQueue(label: "io.siliconium.mw3.stream.\(opID)", qos: .userInitiated)
+            self.lineBuf = lineBuf
+        }
+
+        func handleReadable(_ handle: FileHandle, deliver: @escaping @MainActor ([String]) -> Void) {
+            ioQueue.sync {
+                guard !self.closed else { return }
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    self.closed = true
+                    let trailing = self.lineBuf.finish()
+                    guard !trailing.isEmpty else { return }
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { deliver(trailing) }
+                    }
+                    return
+                }
+                let batch = self.lineBuf.append(data)
+                guard !batch.isEmpty else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { deliver(batch) }
+                }
+            }
+        }
+
+        func handleTermination(readHandle: FileHandle, finish: @escaping @MainActor ([String]) -> Void) {
+            readHandle.readabilityHandler = nil
+            ioQueue.async {
+                let tail: [String]
+                if self.closed {
+                    tail = []
+                } else {
+                    self.closed = true
+                    tail = self.lineBuf.drainAndFinish(from: readHandle)
+                }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { finish(tail) }
+                }
+            }
         }
     }
 
@@ -5094,6 +5409,7 @@ final class AppState: ObservableObject {
                 if firstArg == "open" { openingSteam = false }
                 if firstArg == "open-console" || firstArg == "console" { openingSteamConsole = false }
                 if firstArg == "logout" { loggingOutSteam = false }
+                if firstArg == "store" || firstArg == "workshop" { steamActionCount = max(0, steamActionCount - 1) }
             }
             self.error = "Cannot run \(script): \(error.localizedDescription)"
             progress = nil

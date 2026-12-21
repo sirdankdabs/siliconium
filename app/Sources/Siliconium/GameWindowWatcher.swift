@@ -378,7 +378,7 @@ enum Paths {
             inputMonitoringGranted: imGranted,
             accessibilityGranted: BluetoothControllerAccess.isAccessibilityGranted
         )
-        let micPolicy = MicPermissionPolicy.parse(Settings.load()["MIC_PERMISSION_POLICY"])
+        let micPolicy = MicPermissionPolicy.parse((try? Settings.load())?["MIC_PERMISSION_POLICY"])
         env["SIL_MIC_CAPTURE"] = ControllerDiagnostics.silMicCaptureEnvValue(
             auth: MicrophoneAccess.state,
             policy: micPolicy
@@ -471,12 +471,47 @@ enum Paths {
     }
 }
 
+enum SettingsLoadError: Error, Equatable, CustomStringConvertible {
+    case unreadable(String)
+    case invalidUTF8
+
+    var description: String {
+        switch self {
+        case .unreadable(let reason): return "could not read settings.conf (\(reason))"
+        case .invalidUTF8: return "settings.conf contains non-UTF-8 bytes"
+        }
+    }
+}
+
 struct Settings: Equatable, Sendable {
     var values: [String: String] = [:]
+    /// Set when an existing settings.conf on disk could not be read or decoded as UTF-8
+    /// so a fallback in-memory Settings never overwrites unrelated disk settings.
+    var preserveDiskOnSave = false
 
-    static func load() -> Settings {
+    static func load(from url: URL = Paths.settings) throws -> Settings {
+        var st = stat()
+        if lstat(url.path, &st) != 0 {
+            let err = errno
+            if err == ENOENT {
+                return Settings()
+            }
+            throw SettingsLoadError.unreadable(String(cString: strerror(err)))
+        }
+        let mode = st.st_mode & S_IFMT
+        guard mode == S_IFREG || mode == S_IFLNK else {
+            throw SettingsLoadError.unreadable("not a regular file")
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            throw SettingsLoadError.unreadable(error.localizedDescription)
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw SettingsLoadError.invalidUTF8
+        }
         var s = Settings()
-        guard let text = try? String(contentsOf: Paths.settings, encoding: .utf8) else { return s }
         for line in text.split(separator: "\n") {
             // Only leading blanks go: a folder's name can end in a space ("CoD ").
             let l = line.drop { $0 == " " || $0 == "\t" }
@@ -489,11 +524,41 @@ struct Settings: Equatable, Sendable {
         return s
     }
 
-    func save() {
-        try? FileManager.default.createDirectory(at: Paths.home, withIntermediateDirectories: true)
+    /// Reads a single UTF-8 key value line-by-line from raw disk bytes without
+    /// modifying settings.conf, even if unrelated lines contain non-UTF-8 bytes.
+    static func readUTF8Value(forKey targetKey: String, from url: URL = Paths.settings) -> String? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        var found: String? = nil
+        var start = data.startIndex
+        while start <= data.endIndex {
+            let end = data[start...].firstIndex(of: 0x0A) ?? data.endIndex
+            var lineEnd = end
+            if lineEnd > start && data[data.index(before: lineEnd)] == 0x0D {
+                lineEnd = data.index(before: lineEnd)
+            }
+            if lineEnd > start, let line = String(data: data[start..<lineEnd], encoding: .utf8) {
+                let l = line.drop { $0 == " " || $0 == "\t" }
+                if !l.hasPrefix("#"), let eq = l.firstIndex(of: "=") {
+                    let key = l[..<eq].trimmingCharacters(in: .whitespaces)
+                    if key == targetKey {
+                        var value = String(l[l.index(after: eq)...])
+                        if !key.hasSuffix("_DIR") { value = value.trimmingCharacters(in: .whitespaces) }
+                        found = value
+                    }
+                }
+            }
+            if end == data.endIndex { break }
+            start = data.index(after: end)
+        }
+        return found
+    }
+
+    func save(to url: URL = Paths.settings) {
+        guard !preserveDiskOnSave else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let body = values.keys.sorted().map { "\($0)=\(values[$0]!)" }.joined(separator: "\n")
         try? ("# Siliconium settings (written by the app)\n" + body + "\n")
-            .write(to: Paths.settings, atomically: true, encoding: .utf8)
+            .write(to: url, atomically: true, encoding: .utf8)
     }
 
     subscript(key: String) -> String? {
