@@ -231,6 +231,11 @@ for path in kit.rglob("*"):
             metadata = (entry.name, entry.linkname, *entry.pax_headers.values())
             if any(home + "/" in v or home.replace("/", "-") + "-" in v for v in metadata):
                 sys.exit(f"Build-machine path in archive metadata: {rel}")
+            if entry.uid != 0 or entry.gid != 0 or entry.uname or entry.gname:
+                sys.exit(
+                    f"Build-machine owner metadata in archive {rel}/{name}: "
+                    f"uid={entry.uid} gid={entry.gid} uname={entry.uname!r} gname={entry.gname!r}"
+                )
             if name.is_absolute() or ".." in name.parts or not (entry.isfile() or entry.isdir()):
                 sys.exit(f"Invalid archive member: {rel}/{name}")
             if entry.isdir():

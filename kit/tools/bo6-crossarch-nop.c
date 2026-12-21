@@ -38,7 +38,7 @@
  *        opt-out via BO6_REFLEX_SLEEP=0 / SIL_REFLEX_SLEEP=0): shares the
  *        clean-room dx12-reflex-sleep.c (-DSIL_BO6_EMBEDDED_REFLEX=1) +
  *        dx12-reflex-metal4-arm64.m engine directly inside this unified dylib
- *        (preserving Inv #13 — never chained with libdx12-reflex-sleep-arm64),
+ *        (preserving Inv #13; never chained with libdx12-reflex-sleep-arm64),
  *        hooking D3DMetal.framework's verified NvAPI_D3D_SetSleepMode /
  *        GetSleepStatus / Sleep / GetLatency (0x13c28) stubs plus pure static
  *        W^X Present1 (head+tail) & Metal 3/4 FrameGenerator::Evaluate relays

@@ -632,7 +632,7 @@ int main(void) {
         BOOL pres_t0 = ((g_sim_pres & (NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar)) ==
                         (NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar));
 
-        /* Phase 2: Re-dirty at t=350ms (AFTER legacy 250ms timer expired — reproduces Arm 1C FG ON bug!).
+        /* Phase 2: Re-dirty at t=350ms (AFTER legacy 250ms timer expired; reproduces Arm 1C FG ON bug!).
          * The new 750ms retry must re-clear win.backgroundColor, contentLayer.contents, and frameLayer.contents. */
         [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.30]];
         dirty_window_backing(win, contentLayer, frameLayer, ml, fakeSurface);

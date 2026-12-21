@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 import bsdiff4
 
 
-BASE_SHA256 = "8e927ee9cb8aa65085f4e354042c2a52ac076a5380bafd7977c8e4ba314721c0"
+BASE_SHA256 = "8c201d6b3f7967790c528579186efd4633e526f759dd956a9ab04cc3514352f9"
 UNIX = Path("lib/wine/aarch64-unix")
 PATCHED = {UNIX / (name + ".so") for name in (
     "dnsapi", "mountmgr", "nsiproxy", "ntdll", "opengl32", "winebus",
