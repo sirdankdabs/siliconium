@@ -1125,11 +1125,11 @@ run_mw19_a2() {
     printf "%s\n" "$DIRHELPER_USER_DIR_SUFFIX"
   '
 }
-test "$(run_mw19_a2 MW19_OS_BUILD=26C62)" = "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62"
+test "$(run_mw19_a2 MW19_OS_BUILD=26C62)" = "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62"
 test "$(run_mw19_a2 MW19_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
-  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.mlc0.uat0.rsc0.os26C62"
+  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.mlc0.uat0.rsc0.os26C62"
 test "$(run_mw19_a2 MW19_OS_BUILD=26C62 D3DM_LOD_BIAS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)" = \
-  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.ldb0.ftu0.cm200.os26C62"
+  "io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.ldb0.ftu0.cm200.os26C62"
 
 sed -n '/^sil_iw8_os_build() {/,/^}/p; /^sil_iw8_crossarch_metal() {/,/^}/p' "$kit/tools/iw8mod.sh" > "$tmp/iw8-a2.sh"
 test -s "$tmp/iw8-a2.sh"
@@ -1142,9 +1142,9 @@ run_iw8_a2() {
     printf "%s\n" "$DIRHELPER_USER_DIR_SUFFIX"
   '
 }
-test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62)" = "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.os26C62"
+test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62)" = "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf1.os26C62"
 test "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
-  "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.mlc0.uat0.rsc0.os26C62"
+  "io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf1.mlc0.uat0.rsc0.os26C62"
 
 # MW4 CrossArch: Wave A2 defaults ON (.mlc0.uat0.rsc0) and individually overridable to 1 / off / MW4_METAL4_OPT=0
 sed -n '/^  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal$/,/^  export DIRHELPER_USER_DIR_SUFFIX=/p' "$kit/mw4.sh" > "$tmp/mw4-a2-env.sh"
@@ -1386,5 +1386,26 @@ for opt_spec in \
   case "$o_air|$o_re|$o_ho|$o_all" in *.opt1*) echo "FAIL: $lbl still emitted collapsed .opt1" >&2; exit 1 ;; esac
   [ "$o_air" != "$o_re" ] && [ "$o_air" != "$o_ho" ] && [ "$o_re" != "$o_ho" ] && [ "$o_re" != "$o_all" ]
 done
-echo "PASS  M10 differential C-vs-shell mask parity (all modes, ULONG_MAX/overflow, tabs/spaces, symbolic lists) + 6-launcher .snm/.sbm, .snan1/.fnan1, and .air1/.reassoc1/.hoist1 isolation"
+# Verify M10 position invariance + fragment-NaN/profile isolation across MW19, IW8-Mod, and BO7
+mw19_11=$(run_mw19_a2 MW19_OS_BUILD=26C62 MW19_D3DM_POSITION_INVARIANCE=1 MW19_FLUSH_FRAG_NAN=1)
+mw19_01=$(run_mw19_a2 MW19_OS_BUILD=26C62 MW19_D3DM_POSITION_INVARIANCE=0 MW19_FLUSH_FRAG_NAN=1)
+mw19_10=$(run_mw19_a2 MW19_OS_BUILD=26C62 MW19_D3DM_POSITION_INVARIANCE=1 MW19_FLUSH_FRAG_NAN=0)
+mw19_00=$(run_mw19_a2 MW19_OS_BUILD=26C62 MW19_D3DM_POSITION_INVARIANCE=0 MW19_FLUSH_FRAG_NAN=0)
+mw19_ov=$(run_mw19_a2 MW19_OS_BUILD=26C62 MW19_D3DM_EXE_OVERRIDE=custom.exe)
+test "$(printf '%s\n' "$mw19_11" "$mw19_01" "$mw19_10" "$mw19_00" "$mw19_ov" | sort -u | wc -l | tr -d ' ')" -eq 5
+
+iw8_11=$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 IW8MOD_D3DM_POSITION_INVARIANCE=1 IW8MOD_FLUSH_FRAG_NAN=1)
+iw8_01=$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 IW8MOD_D3DM_POSITION_INVARIANCE=0 IW8MOD_FLUSH_FRAG_NAN=1)
+iw8_10=$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 IW8MOD_D3DM_POSITION_INVARIANCE=1 IW8MOD_FLUSH_FRAG_NAN=0)
+iw8_00=$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 IW8MOD_D3DM_POSITION_INVARIANCE=0 IW8MOD_FLUSH_FRAG_NAN=0)
+iw8_ov=$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 IW8MOD_D3DM_EXE_OVERRIDE=custom.exe)
+test "$(printf '%s\n' "$iw8_11" "$iw8_01" "$iw8_10" "$iw8_00" "$iw8_ov" | sort -u | wc -l | tr -d ' ')" -eq 5
+
+bo7_0d=$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=0)
+bo7_1d=$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=1)
+bo7_0g=$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=0 BO7_D3DM_EXE_OVERRIDE=gotg.exe)
+bo7_1g=$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=1 BO7_D3DM_EXE_OVERRIDE=gotg.exe)
+bo7_0c=$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=0 BO7_D3DM_EXE_OVERRIDE=custom.exe)
+test "$(printf '%s\n' "$bo7_0d" "$bo7_1d" "$bo7_0g" "$bo7_1g" "$bo7_0c" | sort -u | wc -l | tr -d ' ')" -eq 5
+echo "PASS  M10 differential C-vs-shell mask parity (all modes, ULONG_MAX/overflow, tabs/spaces, symbolic lists) + 6-launcher .snm/.sbm, .snan1/.fnan1, .air1/.reassoc1/.hoist1, and .pi/.fnf/.ov isolation"
 echo "ALL DX12 METAL 4 OPT INTERPOSER CHECKS PASSED"

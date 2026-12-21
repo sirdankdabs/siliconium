@@ -96,6 +96,8 @@ static void reset_all_state(void)
     atomic_store(&g_bubble_count, 0ULL);
     atomic_store(&g_pending_sim_start_ns, 0ULL);
     atomic_store(&g_last_present_head_ns, 0ULL);
+    atomic_store(&g_present_head_seen, 0);
+    g_last_present_id = 0ULL;
     atomic_store(&g_pending_jit_slept, 0U);
     atomic_store(&g_frame_id_counter, 1ULL);
     g_cpu_q_head = 0U;
@@ -1435,6 +1437,123 @@ static void test_m2_present1_id_and_hr_retirement(void)
     assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
     assert(res.frameReport[63].frameID == idDelayOk);
     assert(res.frameReport[63].presentEndTime > res.frameReport[63].presentStartTime);
+
+    /* 4e. M2(b) zero-ID delayed submissions while Present1 tracking is active:
+     *     An off-thread zero-ID Metal marker (explicit_pid == 0, t_active_present_id == 0)
+     *     whose CPU Present1 fails or returns DXGI_STATUS_OCCLUDED before commit leaves the
+     *     pending CPU queue empty; when the delayed zero-ID commit runs with Present1 tracking
+     *     active (g_present_head_seen != 0), it MUST mark suppress_telemetry = 1 and publish
+     *     ZERO telemetry on GPU completion (while keeping intentional GPU-only fallback when
+     *     g_present_head_seen == 0 working as a positive control). */
+    reset_all_state();
+    uint64_t idZeroFail = dx12_reflex_present_head_c();
+    assert(atomic_load(&g_present_head_seen) == 1);
+    dx12_reflex_present_tail_c(idZeroFail, (int32_t)0x80004005U /* E_FAIL */);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    uint64_t t_zf = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    OffThreadSubmitArg zfArg = { 25ULL, t_zf, 0ULL };
+    pthread_t thZf;
+    assert(pthread_create(&thZf, NULL, off_thread_submit_worker, &zfArg) == 0);
+    assert(pthread_join(thZf, NULL) == 0);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+    assert(g_inflight_frames[25U & (DX12_INFLIGHT_RING_SZ - 1U)].suppress_telemetry == 1U);
+    dx12_reflex_on_gpu_present_completed(25ULL, t_zf + 500000ULL, t_zf + 9000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_inflight_frames[25U & (DX12_INFLIGHT_RING_SZ - 1U)].published == 0U);
+    assert(g_lat_ring_count == 0U);
+    assert(atomic_load(&g_last_gpu_end_ns) == 0ULL);
+    assert(atomic_load(&g_last_gpu_feedback_ns) == 0ULL);
+    assert(atomic_load(&g_gpu_feedback_count) == 0ULL);
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) == 0ULL);
+    assert(atomic_load(&g_ewma_gpu_active_ns) == 0ULL);
+
+    /* Same zero-ID delayed commit after DXGI_STATUS_OCCLUDED with empty pending queue */
+    uint64_t idZeroOcc = dx12_reflex_present_head_c();
+    dx12_reflex_present_tail_c(idZeroOcc, (int32_t)0x087A0001U /* DXGI_STATUS_OCCLUDED */);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    uint64_t t_zo = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    OffThreadSubmitArg zoArg = { 26ULL, t_zo, 0ULL };
+    pthread_t thZo;
+    assert(pthread_create(&thZo, NULL, off_thread_submit_worker, &zoArg) == 0);
+    assert(pthread_join(thZo, NULL) == 0);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+    assert(g_inflight_frames[26U & (DX12_INFLIGHT_RING_SZ - 1U)].suppress_telemetry == 1U);
+    dx12_reflex_on_gpu_present_completed(26ULL, t_zo + 500000ULL, t_zo + 9000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_inflight_frames[26U & (DX12_INFLIGHT_RING_SZ - 1U)].published == 0U);
+    assert(g_lat_ring_count == 0U);
+    assert(atomic_load(&g_last_gpu_end_ns) == 0ULL);
+    assert(atomic_load(&g_last_gpu_feedback_ns) == 0ULL);
+    assert(atomic_load(&g_gpu_feedback_count) == 0ULL);
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) == 0ULL);
+    assert(atomic_load(&g_ewma_gpu_active_ns) == 0ULL);
+
+    /* Even if an earlier S_OK Present1 left a settled record without submitting,
+     * a subsequent failed Present1 + delayed zero-ID commit MUST NOT steal the
+     * earlier settled record! */
+    uint64_t idPriorOk = dx12_reflex_present_head_c();
+    dx12_reflex_present_tail_c(idPriorOk, 0 /* S_OK with no GPU commit */);
+    uint64_t idZeroFailAfterOk = dx12_reflex_present_head_c();
+    dx12_reflex_present_tail_c(idZeroFailAfterOk, (int32_t)0x80004005U /* E_FAIL */);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    uint64_t t_zfa = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    OffThreadSubmitArg zfaArg = { 28ULL, t_zfa, 0ULL };
+    pthread_t thZfa;
+    assert(pthread_create(&thZfa, NULL, off_thread_submit_worker, &zfaArg) == 0);
+    assert(pthread_join(thZfa, NULL) == 0);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+    assert(g_inflight_frames[28U & (DX12_INFLIGHT_RING_SZ - 1U)].suppress_telemetry == 1U);
+    dx12_reflex_on_gpu_present_completed(28ULL, t_zfa + 500000ULL, t_zfa + 9000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_lat_ring_count == 0U);
+    assert(atomic_load(&g_gpu_feedback_count) == 0ULL);
+
+    /* Settled S_OK Present1 followed by one zero-ID commit attributes once to that
+     * settled record, and a second spurious zero-ID commit MUST suppress telemetry. */
+    reset_all_state();
+    uint64_t idZeroOk = dx12_reflex_present_head_c();
+    nanosleep(&ms2, NULL);
+    dx12_reflex_present_tail_c(idZeroOk, 0 /* S_OK */);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    uint64_t t_zok = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    OffThreadSubmitArg zokArg1 = { 29ULL, t_zok, 0ULL };
+    pthread_t thZok1;
+    assert(pthread_create(&thZok1, NULL, off_thread_submit_worker, &zokArg1) == 0);
+    assert(pthread_join(thZok1, NULL) == 0);
+    assert(g_inflight_frames[29U & (DX12_INFLIGHT_RING_SZ - 1U)].frame_id == idZeroOk);
+    assert(g_inflight_frames[29U & (DX12_INFLIGHT_RING_SZ - 1U)].suppress_telemetry == 0U);
+    dx12_reflex_on_gpu_present_completed(29ULL, t_zok + 500000ULL, t_zok + 9000000ULL, 0);
+    assert(g_lat_ring_count == 1U);
+    assert(atomic_load(&g_gpu_feedback_count) == 1ULL);
+
+    OffThreadSubmitArg zokArg2 = { 30ULL, t_zok + 10000000ULL, 0ULL };
+    pthread_t thZok2;
+    assert(pthread_create(&thZok2, NULL, off_thread_submit_worker, &zokArg2) == 0);
+    assert(pthread_join(thZok2, NULL) == 0);
+    assert(g_inflight_frames[30U & (DX12_INFLIGHT_RING_SZ - 1U)].suppress_telemetry == 1U);
+    dx12_reflex_on_gpu_present_completed(30ULL, t_zok + 10500000ULL, t_zok + 19000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_lat_ring_count == 1U);
+    assert(atomic_load(&g_gpu_feedback_count) == 1ULL);
+
+    /* Positive control: intentional GPU-only fallback when g_present_head_seen == 0
+     * still publishes valid synthetic GPU telemetry on zero-ID commit & completion. */
+    reset_all_state();
+    assert(atomic_load(&g_present_head_seen) == 0);
+    uint64_t t_gpu_only = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    OffThreadSubmitArg goArg = { 27ULL, t_gpu_only, 0ULL };
+    pthread_t thGo;
+    assert(pthread_create(&thGo, NULL, off_thread_submit_worker, &goArg) == 0);
+    assert(pthread_join(thGo, NULL) == 0);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+    assert(g_inflight_frames[27U & (DX12_INFLIGHT_RING_SZ - 1U)].suppress_telemetry == 0U);
+    dx12_reflex_on_gpu_present_completed(27ULL, t_gpu_only + 500000ULL, t_gpu_only + 9000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_inflight_frames[27U & (DX12_INFLIGHT_RING_SZ - 1U)].published == 1U);
+    assert(g_lat_ring_count == 1U);
+    assert(atomic_load(&g_gpu_feedback_count) == 1ULL);
+    assert(atomic_load(&g_last_gpu_end_ns) == t_gpu_only + 9000000ULL);
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) > 0ULL);
 
     /* 5. Failed Present1 BEFORE promotion retires ONLY that pending CPU record. */
     reset_all_state();
@@ -2986,14 +3105,17 @@ int main(void) {
                     [q4 commit:arrA count:1 options:optsA];
                     [q4 signalDrawable:drwA];
                     [drwA present];
+                    if (dispatch_semaphore_wait(semA, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0) {
+                        fprintf(stderr, "3d interleaved two-queue Metal 4 commit A timed out\n");
+                        return 49;
+                    }
                     fn_slp(NULL);
                     fn_p1(NULL, 0, 0, NULL);
                     [q4_pres commit:arrB count:1 options:optsB];
                     [q4_pres signalDrawable:drwB];
                     [drwB present];
-                    if (dispatch_semaphore_wait(semA, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0 ||
-                        dispatch_semaphore_wait(semB, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0) {
-                        fprintf(stderr, "3d interleaved two-queue Metal 4 commit timed out\n");
+                    if (dispatch_semaphore_wait(semB, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0) {
+                        fprintf(stderr, "3d interleaved two-queue Metal 4 commit B timed out\n");
                         return 49;
                     }
                 }

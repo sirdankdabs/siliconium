@@ -421,11 +421,20 @@ touch "$hotree/gpu/pipeline_cache.bin"
 sil_iw8_refresh_cache "$cache" "$hoist_os_guard" on
 [[ -f "$hotree/.sil-skip-tess-v1" && ! -e "$hotree/gpu/pipeline_cache.bin" ]]
 
+pi_fnf_guard="$iw8_cache_id.rosetta.mtl1.bc1.nan11.pi0.fnf0.hoist1.os26C62"
+pftree="$cache/$pi_fnf_guard/d3dm/ModernWarfare.exe/shaders.cache"
+mkdir -p "$pftree/gpu"
+touch "$pftree/gpu/pipeline_cache.bin"
+sil_iw8_refresh_cache "$cache" "$pi_fnf_guard" on
+[[ -f "$pftree/.sil-skip-tess-v1" && ! -e "$pftree/gpu/pipeline_cache.bin" ]]
+
 for bad_suffix in \
   "$iw8_cache_id.rosetta.mtl1/.." \
   "$iw8_cache_id.rosetta.mtl1.bc1.nan11/.." \
   "$iw8_cache_id.rosetta.mtl1.bc2.nan11" \
   "$iw8_cache_id.rosetta.mtl1.bc1.nan1" \
+  "$iw8_cache_id.rosetta.mtl1.bc1.nan11.pi2.fnf1" \
+  "$iw8_cache_id.rosetta.mtl1.bc1.nan11.pi1.fnf2" \
   "$iw8_cache_id.rosetta.mtl1.bc1.nan11.extra" \
   "$iw8_cache_id.rosetta.mtl1.bc1.nan11.os" \
   "$iw8_cache_id.rosetta.mtl1.bc1.nan11.os26C62/.." \
@@ -950,37 +959,46 @@ DISPLAY
   }
   sil_iw8_gptk4_tune_prefix "$iw8_ca_prefix" .sil-iw8-ca-hw 1
   [[ "$tex_res/$render_res/$aa_mode" == '0/85/SMAA 1x' ]]
-  check_crossarch_metal 0/3/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.os26C62
-  IW8MOD_D3DM_FAST_IR=1 check_crossarch_metal 0/3/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.144.crossarch.mtl0.bc0.nan00.os26C62
-  IW8MOD_FAST_IR=1 check_crossarch_metal 0/3/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.144.crossarch.mtl0.bc0.nan00.os26C62
+  check_crossarch_metal 0/3/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62
+  IW8MOD_D3DM_FAST_IR=1 check_crossarch_metal 0/3/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.144.crossarch.mtl0.bc0.nan00.pi0.fnf0.os26C62
+  IW8MOD_FAST_IR=1 check_crossarch_metal 0/3/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.144.crossarch.mtl0.bc0.nan00.pi0.fnf0.os26C62
   IW8MOD_MAX_DRAWABLES=2 sil_iw8_gptk4_tune_prefix "$iw8_ca_prefix" .sil-iw8-ca-hw 1
   IW8MOD_D3DM_MTL4=1 IW8MOD_D3DM_BOUNDS_CHECK=0 IW8MOD_D3DM_EXE_OVERRIDE=custom.exe \
-    check_crossarch_metal 1/2/0/1/1/1/1 custom.exe io.siliconium.iw8mod.144.crossarch.mtl1.bc0.nan11.os26C62
+    check_crossarch_metal 1/2/0/1/1/1/1 custom.exe io.siliconium.iw8mod.144.crossarch.mtl1.bc0.nan11.pi1.ovcustomexe.os26C62
   IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO=0 IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN=0 \
-    check_crossarch_metal 0/2/1/0/0/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.os26C62
+    check_crossarch_metal 0/2/1/0/0/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi1.fnf1.os26C62
   AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.os26C62
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62
   IW8MOD_AGX3_HOIST=1 \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.hoist1.os26C62
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.hoist1.os26C62
   IW8MOD_METALFE_REASSOCIATE=1 \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.reassoc1.os26C62
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.reassoc1.os26C62
   IW8MOD_AIR_DISCARD_NORETURN=1 \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.air1.os26C62
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.air1.os26C62
   IW8MOD_OS_BUILD='../26C62-beta' \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.os26C62beta
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62beta
   IW8MOD_OS_BUILD='' \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.pi1.fnf1
   sil_iw8_paths 164
   check_mac 'Apple M1 Pro' 16 16 8 1/1920/6/85/0.50/1/2
-  check_crossarch_metal 1/2/0/0/0/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.os26C62
+  check_crossarch_metal 1/2/0/0/0/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf1.os26C62
+  # M10: position invariance and fragment-NaN/profile selection produce distinct suffixes
+  IW8MOD_D3DM_POSITION_INVARIANCE=0 \
+    check_crossarch_metal 1/2/0/0/0/0/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi0.fnf1.os26C62
+  IW8MOD_FLUSH_FRAG_NAN=0 \
+    check_crossarch_metal 1/2/0/0/0/1/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.fnf0.os26C62
+  IW8MOD_D3DM_POSITION_INVARIANCE=0 IW8MOD_FLUSH_FRAG_NAN=0 \
+    check_crossarch_metal 1/2/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi0.fnf0.os26C62
+  IW8MOD_D3DM_EXE_OVERRIDE=custom.exe \
+    check_crossarch_metal 1/2/0/0/0/1/1 custom.exe io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi1.ovcustomexe.os26C62
   check_mac 'Apple M2 Pro' 16 16 8 1/1920/6/85/0.50/1/2
-  check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.os26C62
+  check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.pi1.fnf1.os26C62
   check_mac 'Apple M3 Pro' 18 18 6 2/2560/4/85/0.50/1/2
-  check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.os26C62
+  check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.pi1.fnf1.os26C62
   check_mac 'Apple M5 Pro' 64 20 12 2/2560/8/100/0.85/0/2
-  check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.os26C62
-  IW8MOD_D3DM_FAST_IR=1 check_crossarch_metal 1/2/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.os26C62
-  echo 'PASS CrossArch Verdansk/Caldera M1 preservation, M2+/M3+/M5+ shader guards, .air1/.reassoc1/.hoist1/.os<build> cache isolation and overrides'
+  check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.pi1.fnf1.os26C62
+  IW8MOD_D3DM_FAST_IR=1 check_crossarch_metal 1/2/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.pi0.fnf0.os26C62
+  echo 'PASS CrossArch Verdansk/Caldera M1 preservation, M2+/M3+/M5+ shader guards, .pi/.fnf/.ov/.air1/.reassoc1/.hoist1/.os<build> cache isolation and overrides'
 
   # Verify Rosetta 2 Metal / shader-guard defaults, cache suffix isolation,
   # overrides, fast-IR opt-out, and M2+/M3+/M5+ vs M1 Caldera preservation.
@@ -1000,40 +1018,44 @@ DISPLAY
   }
   sil_iw8_paths 144
   check_mac 'Apple M1 Pro' 16 16 8 1/1920/6/85/0.50/0/3
-  check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.os26C62
-  IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/3/0/0/0/0/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc0.nan00.os26C62
+  check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
+  IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/3/0/0/0/0/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc0.nan00.pi0.fnf0.os26C62
   IW8MOD_D3DM_MTL4=0 IW8MOD_D3DM_BOUNDS_CHECK=0 IW8MOD_FLUSH_FRAG_NAN=0 \
-    check_rosetta_metal 27 0/3/0/1/1/1/0 io.siliconium.iw8mod.144.rosetta.mtl0.bc0.nan11.os26C62
+    check_rosetta_metal 27 0/3/0/1/1/1/0 io.siliconium.iw8mod.144.rosetta.mtl0.bc0.nan11.pi1.fnf0.os26C62
   MW19_FLUSH_FRAG_NAN=0 \
-    check_rosetta_metal 27 1/3/1/1/1/1/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.os26C62
+    check_rosetta_metal 27 1/3/1/1/1/1/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi1.fnf0.os26C62
+  IW8MOD_D3DM_POSITION_INVARIANCE=0 \
+    check_rosetta_metal 27 1/3/1/1/1/0/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi0.fnf1.os26C62
+  IW8MOD_D3DM_POSITION_INVARIANCE=0 IW8MOD_FLUSH_FRAG_NAN=0 \
+    check_rosetta_metal 27 1/3/1/1/1/0/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi0.fnf0.os26C62
   IW8MOD_D3DM_BOUNDS_CHECK=0 IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO=0 IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN=0 \
-    check_rosetta_metal 27 1/3/0/0/0/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc0.nan00.os26C62
+    check_rosetta_metal 27 1/3/0/0/0/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc0.nan00.pi1.fnf1.os26C62
   AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
-    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.os26C62
+    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
   IW8MOD_METALFE_REASSOCIATE=1 \
-    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.reassoc1.os26C62
+    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi1.fnf1.reassoc1.os26C62
   IW8MOD_AGX3_HOIST=1 \
-    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.hoist1.os26C62
+    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi1.fnf1.hoist1.os26C62
   (
     sil_iw8_gptk4_tune_prefix "$tmp/matrix" .hw 0
-    check_rosetta_metal 26 0/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl0.bc1.nan11.os26C62
+    check_rosetta_metal 26 0/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl0.bc1.nan11.pi1.fnf1.os26C62
   )
   check_mac 'Apple M5 Pro' 64 20 12 2/2560/8/100/0.85/0/2
-  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.os26C62
-  check_rosetta_metal 26 0/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl0.bc1.nan11.os26C62
-  IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/2/0/0/0/0/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc0.nan00.os26C62
+  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
+  check_rosetta_metal 26 0/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl0.bc1.nan11.pi1.fnf1.os26C62
+  IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/2/0/0/0/0/0 io.siliconium.iw8mod.144.rosetta.mtl1.bc0.nan00.pi0.fnf0.os26C62
   sil_iw8_paths 164
   check_mac 'Apple M1 Pro' 16 16 8 1/1920/6/85/0.50/1/2
-  check_rosetta_metal 27 1/2/0/0/0/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc0.nan00.os26C62
+  check_rosetta_metal 27 1/2/0/0/0/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc0.nan00.pi1.fnf1.os26C62
   check_mac 'Apple M2 Pro' 16 16 8 1/1920/6/85/0.50/1/2
-  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.os26C62
+  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
   check_mac 'Apple M3 Pro' 18 18 6 2/2560/4/85/0.50/1/2
-  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.os26C62
+  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
   check_mac 'Apple M5 Pro' 64 20 12 2/2560/8/100/0.85/0/2
-  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.os26C62
-  IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/2/0/0/0/0/0 io.siliconium.iw8mod.rosetta.mtl1.bc0.nan00.os26C62
-  IW8MOD_OS_BUILD='' check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11
-  echo 'PASS Rosetta 1.44 & M2+/M3+/M5+ shader guards, .air1/.reassoc1/.hoist1/.os<build> cache suffixes, fast-IR opt-out and Caldera M1 preservation'
+  check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
+  IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/2/0/0/0/0/0 io.siliconium.iw8mod.rosetta.mtl1.bc0.nan00.pi0.fnf0.os26C62
+  IW8MOD_OS_BUILD='' check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.pi1.fnf1
+  echo 'PASS Rosetta 1.44 & M2+/M3+/M5+ shader guards, .pi/.fnf/.air1/.reassoc1/.hoist1/.os<build> cache suffixes, fast-IR opt-out and Caldera M1 preservation'
 
   # Verify GPTK 4 version/ABI mismatch warnings on macOS 27.3+.
   warn_log="$tmp/gptk4-warn.log"
@@ -1194,7 +1216,7 @@ echo 'PASS IW8-Mod controllers, MetalFX guard, pre-Metal abort check, driver syn
     unset IW8MOD_D3DM_MTL4 IW8MOD_D3DM_BOUNDS_CHECK IW8MOD_D3DM_SAMPLE_NAN_TO_ZERO IW8MOD_D3DM_FLUSH_POS_INF_TO_NAN
     chip_gen=5 IW8MOD_OS_BUILD=26A434 sil_iw8_crossarch_metal
     test "$D3DM_MTL4:$D3DM_BOUNDS_CHECK:$D3DM_SAMPLE_NAN_TO_ZERO:$D3DM_FLUSH_POS_INF_TO_NAN:$D3DM_EXE_OVERRIDE" = "0:1:1:1:gotg.exe"
-    test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.iw8mod.138.crossarch.mtl0.bc1.nan11.os26A434"
+    test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.iw8mod.138.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26A434"
   )
 
   # Rosetta wz144 gate must stay strictly 0 on 1.38.3 even if digest mocked.

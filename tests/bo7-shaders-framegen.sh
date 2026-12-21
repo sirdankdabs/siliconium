@@ -576,6 +576,24 @@ test "$out" = "bc=1 nan=0,0 rgb=1 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<
 out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0)
 test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.rgb0.os26C62 fg=0"
 
+# M10: position invariance (.pi1) and D3DMetal executable profile (.ov<tag>) never collide in Rosetta or CrossArch
+out=$(run_ca_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=1)
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.pi1.rgb0.mlc0.os26C62 fg=0"
+out=$(run_ca_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_EXE_OVERRIDE=gotg.exe)
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.ovgotgexe.rgb0.mlc0.os26C62 fg=0"
+out=$(run_ca_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=1 BO7_D3DM_EXE_OVERRIDE=gotg.exe)
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.pi1.ovgotgexe.rgb0.mlc0.os26C62 fg=0"
+out=$(run_ca_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_EXE_OVERRIDE=custom.exe)
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.ovcustomexe.rgb0.mlc0.os26C62 fg=0"
+out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=1)
+test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.pi1.os26C62 fg=0"
+out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_EXE_OVERRIDE=gotg.exe)
+test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.ovgotgexe.os26C62 fg=0"
+out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_POSITION_INVARIANCE=1 BO7_D3DM_EXE_OVERRIDE=gotg.exe)
+test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.pi1.ovgotgexe.os26C62 fg=0"
+out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_EXE_OVERRIDE=custom.exe)
+test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.ovcustomexe.os26C62 fg=0"
+
 # Verify CrossArch WINE_METAL_MAX_DRAWABLES defaults to 3 on >=16 GB Macs (prevents
 # Direct Scanout + Metal 4 Frame Generation stalls) and 2 on <=12 GB Macs when FG is off.
 run_ca_drawables() {
@@ -775,3 +793,61 @@ EOF
   grep -Fq "sc start lumen_randgrid_sat" "$sc_log"
 '
 echo "PASS BO7 CrossArch clean wineboot --init + msync shim on regedit/launch, service self-heal, zero-fork kill -0 watcher, bo7_service_ready, GPTK 4 DLL engine sig, MetalFX guard, and 4.0b4+ warning"
+
+# 6. H6 follow-up: Verify BO7 DepotDownloader prep is consolidated onto kit/tools/depotdownloader.sh
+#    (pinned SHA-256 verification on every reuse, HTTPS-only redirects, zero recursive/unverified
+#    quarantine removal, and inherited SIL_DEPOTDOWNLOADER_TEST_BIN ignored).
+grep -Fq '. "$kit/tools/depotdownloader.sh"' "$kit/bo7-kronos.sh"
+if grep -Fq 'xattr -dr com.apple.quarantine "$bo7_dd_dir"' "$kit/bo7-kronos.sh"; then
+  echo "FAIL: bo7-kronos.sh still recursively strips quarantine from bo7_dd_dir" >&2
+  exit 1
+fi
+dd_home="$tmp/bo7-dd-home"
+mkdir -p "$dd_home/cache/bo7-depotdownloader" "$dd_home/cache/depotdownloader" "$dd_home/fakebin"
+printf '#!/bin/bash\nexit 0\n' > "$dd_home/cache/bo7-depotdownloader/DepotDownloader"
+chmod 755 "$dd_home/cache/bo7-depotdownloader/DepotDownloader"
+printf '#!/bin/bash\nexit 0\n' > "$dd_home/cache/depotdownloader/DepotDownloader"
+chmod 755 "$dd_home/cache/depotdownloader/DepotDownloader"
+# Tampered cached binaries AND inherited SIL_DEPOTDOWNLOADER_TEST_BIN must all report depot_downloader=missing
+st_tampered=$(SIL_HOME="$dd_home" SIL_DEPOTDOWNLOADER_TEST_BIN="$dd_home/cache/depotdownloader/DepotDownloader" \
+  /bin/bash "$kit/bo7-kronos.sh" status)
+printf '%s\n' "$st_tampered" | grep -qx 'depot_downloader=missing'
+
+sed -n '/^bo7_ensure_depotdownloader() {/,/^}/p' "$kit/bo7-kronos.sh" > "$tmp/bo7-dd-fn.sh"
+test -s "$tmp/bo7-dd-fn.sh"
+/bin/bash -eu -c '
+  kit="'"$kit"'"
+  home="'"$dd_home"'"
+  bo7_dd_dir="$home/cache/bo7-depotdownloader"
+  bo7_dd_bin=""
+  bo7_dd_xdg="$bo7_dd_dir/xdg-data"
+  step() { :; }
+  die() { printf "ERROR: %s\n" "$*" >&2; exit 1; }
+  . "$kit/tools/depotdownloader.sh"
+  . "'"$tmp/bo7-dd-fn.sh"'"
+
+  # 1. Tampered cache + inherited SIL_DEPOTDOWNLOADER_TEST_BIN must NOT be accepted;
+  #    must attempt HTTPS-only download (--proto =https --proto-redir =https) after removing tampered cache.
+  curl_args_log="'"$tmp"'/bo7-curl-args.log"
+  cat > "$home/fakebin/curl" <<EOF
+#!/bin/bash
+printf "%s\n" "\$*" > "$curl_args_log"
+exit 22
+EOF
+  chmod +x "$home/fakebin/curl"
+  if ( PATH="$home/fakebin:$PATH" SIL_DEPOTDOWNLOADER_TEST_BIN="$bo7_dd_dir/DepotDownloader" bo7_ensure_depotdownloader ) >/dev/null 2>&1; then
+    echo "FAIL: bo7_ensure_depotdownloader accepted tampered cache or SIL_DEPOTDOWNLOADER_TEST_BIN" >&2
+    exit 1
+  fi
+  test ! -e "$home/cache/depotdownloader/DepotDownloader"
+  grep -Fq -- "--proto =https" "$curl_args_log"
+  grep -Fq -- "--proto-redir =https" "$curl_args_log"
+
+  # 2. Legacy verified arm64 BO7 binary migrates cleanly into shared verified cache
+  stub_sha=$(/usr/bin/shasum -a 256 "$bo7_dd_dir/DepotDownloader" | awk "{print \$1}")
+  SIL_DD_ARM64_BIN_SHA256="$stub_sha" bo7_ensure_depotdownloader
+  test "$bo7_dd_bin" = "$home/cache/depotdownloader/DepotDownloader"
+  test -x "$bo7_dd_bin"
+  test -d "$bo7_dd_xdg"
+'
+echo "PASS BO7 DepotDownloader consolidated onto verified depotdownloader.sh (SHA-256 reuse, HTTPS-only redirects, zero unverified quarantine removal, test-bin isolated)"

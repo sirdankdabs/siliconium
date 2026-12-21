@@ -352,6 +352,8 @@ static atomic_uint_least64_t g_bubble_count = 0;
 
 static atomic_uint_least64_t g_pending_sim_start_ns = 0;
 static atomic_uint_least64_t g_last_present_head_ns = 0;
+static atomic_int            g_present_head_seen = 0;
+static uint64_t              g_last_present_id = 0ULL;
 static atomic_uint           g_pending_jit_slept = 0;
 static atomic_uint_least64_t g_frame_id_counter = 1ULL;
 
@@ -1544,6 +1546,21 @@ uint64_t dx12_reflex_on_gpu_present_submitted_ex(uint64_t submit_seq,
          * do NOT consume a pending FIFO record and suppress telemetry publication
          * so unresolved attribution never publishes bogus presentation telemetry. */
         ambiguous_unresolved = 1;
+    } else if (atomic_load_explicit(&g_present_head_seen, memory_order_acquire) != 0) {
+        /* Present1 CPU-head tracking is active in this process and the pending CPU
+         * queue is empty. If the most recent Present1 settled S_OK without yet
+         * matching a GPU commit (e.g. post-Present1 async Metal commit with a
+         * zero-ID marker), attribute once to that exact settled record; otherwise
+         * (e.g. an off-thread zero-ID Metal marker whose CPU Present1 failed or
+         * returned DXGI_STATUS_OCCLUDED before commit, or a duplicate zero-ID
+         * commit) suppress synthetic telemetry publication while keeping
+         * intentional GPU-only fallback (g_present_head_seen == 0) intact. */
+        if (g_last_present_id != 0ULL &&
+            pop_settled_ok_frame_by_id_locked(g_last_present_id, &rec)) {
+            matched = 1;
+        } else {
+            ambiguous_unresolved = 1;
+        }
     }
 
     if (reject_retired) {
@@ -2443,6 +2460,8 @@ uint64_t SIL_RFX_PRESENT_HEAD_C(void)
     rec.await_tail = 1U;
 
     os_unfair_lock_lock(&g_telemetry_lock);
+    atomic_store_explicit(&g_present_head_seen, 1, memory_order_release);
+    g_last_present_id = present_id;
     if ((g_cpu_q_tail - g_cpu_q_head) >= DX12_CPU_FRAME_Q_SZ) {
         g_cpu_q_head++; /* drop oldest unmatched CPU record */
     }

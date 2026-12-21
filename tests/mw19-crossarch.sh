@@ -96,38 +96,47 @@ echo 'PASS MW19 ARM64 session log retains Wine output, startup state and game ex
 )
 echo 'PASS MW19 verifies ARM64 service state, bounded retries and native sc errors'
 unset MW19_D3DM_MTL4 MW19_D3DM_FAST_IR MW19_FAST_IR MW19_D3DM_BOUNDS_CHECK MW19_D3DM_SAMPLE_NAN_TO_ZERO \
-  MW19_D3DM_FLUSH_POS_INF_TO_NAN MW19_D3DM_POSITION_INVARIANCE MW19_FLUSH_FRAG_NAN MW19_MAX_DRAWABLES MW19_CA_DRAWABLES \
-  MW19_AIR_DISCARD_NORETURN MW19_METALFE_REASSOCIATE MW19_AGX3_HOIST MW19_OS_BUILD
+  MW19_D3DM_FLUSH_POS_INF_TO_NAN MW19_D3DM_POSITION_INVARIANCE MW19_FLUSH_FRAG_NAN MW19_D3DM_EXE_OVERRIDE \
+  MW19_MAX_DRAWABLES MW19_CA_DRAWABLES MW19_AIR_DISCARD_NORETURN MW19_METALFE_REASSOCIATE MW19_AGX3_HOIST MW19_OS_BUILD
 check_metal() {
-  local want=$1 want_suffix=$2
+  local want=$1 want_suffix=$2 want_ov=${3:-}
   (
     mw19_crossarch_metal
     local got="$D3DM_MTL4:$WINE_METAL_MAX_DRAWABLES:$D3DM_BOUNDS_CHECK:$D3DM_SAMPLE_NAN_TO_ZERO:$D3DM_FLUSH_POS_INF_TO_NAN:$D3DM_POSITION_INVARIANCE:$flush_frag_nan"
     test "$got" = "$want"
     test "$DIRHELPER_USER_DIR_SUFFIX" = "$want_suffix"
+    if [ -n "$want_ov" ]; then
+      test "$D3DM_EXE_OVERRIDE" = "$want_ov"
+    fi
   )
 }
 export MW19_OS_BUILD=26C62
 chip_gen=1 mem_gb=16 pcores=8 gpu_cores=16
-check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
-MW19_CA_DRAWABLES=2 check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
-MW19_CA_DRAWABLES=2 MW19_MAX_DRAWABLES=3 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
-MW19_CA_DRAWABLES=4 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
-MW19_D3DM_MTL4=1 MW19_MAX_DRAWABLES=2 check_metal 1:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl1.bc1.nan11.os26C62
-MW19_D3DM_FAST_IR=1 MW19_D3DM_BOUNDS_CHECK=1 check_metal 0:3:1:0:0:0:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan00.os26C62
-MW19_FAST_IR=1 check_metal 0:3:0:0:0:0:0 io.siliconium.mw19.crossarch.mtl0.bc0.nan00.os26C62
-MW19_D3DM_FLUSH_POS_INF_TO_NAN=0 MW19_D3DM_SAMPLE_NAN_TO_ZERO=0 check_metal 0:3:1:0:0:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan00.os26C62
+check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
+MW19_CA_DRAWABLES=2 check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
+MW19_CA_DRAWABLES=2 MW19_MAX_DRAWABLES=3 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
+MW19_CA_DRAWABLES=4 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
+MW19_D3DM_MTL4=1 MW19_MAX_DRAWABLES=2 check_metal 1:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl1.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
+MW19_D3DM_FAST_IR=1 MW19_D3DM_BOUNDS_CHECK=1 check_metal 0:3:1:0:0:0:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan00.pi0.fnf0.os26C62 MW19-Siliconium-CA
+MW19_FAST_IR=1 check_metal 0:3:0:0:0:0:0 io.siliconium.mw19.crossarch.mtl0.bc0.nan00.pi0.fnf0.os26C62 MW19-Siliconium-CA
+MW19_D3DM_FLUSH_POS_INF_TO_NAN=0 MW19_D3DM_SAMPLE_NAN_TO_ZERO=0 check_metal 0:3:1:0:0:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan00.pi1.fnf1.os26C62 gotg.exe
+# M10: position invariance & fragment-NaN/profile selection must never share cache namespaces
+MW19_D3DM_POSITION_INVARIANCE=0 check_metal 0:3:1:1:1:0:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.fnf1.os26C62 gotg.exe
+MW19_FLUSH_FRAG_NAN=0 check_metal 0:3:1:1:1:1:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf0.os26C62 MW19-Siliconium-CA
+MW19_D3DM_POSITION_INVARIANCE=0 MW19_FLUSH_FRAG_NAN=0 check_metal 0:3:1:1:1:0:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.fnf0.os26C62 MW19-Siliconium-CA
+MW19_D3DM_EXE_OVERRIDE=custom.exe check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.ovcustomexe.os26C62 custom.exe
+MW19_D3DM_POSITION_INVARIANCE=0 MW19_D3DM_EXE_OVERRIDE=custom.exe check_metal 0:3:1:1:1:0:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.ovcustomexe.os26C62 custom.exe
 AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
-  check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
-MW19_AGX3_HOIST=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.hoist1.os26C62
-MW19_METALFE_REASSOCIATE=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.reassoc1.os26C62
-MW19_AIR_DISCARD_NORETURN=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.air1.os26C62
-MW19_OS_BUILD='../26C62-beta' check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62beta
-MW19_OS_BUILD='' check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11
+  check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
+MW19_AGX3_HOIST=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.hoist1.os26C62 gotg.exe
+MW19_METALFE_REASSOCIATE=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.reassoc1.os26C62 gotg.exe
+MW19_AIR_DISCARD_NORETURN=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.air1.os26C62 gotg.exe
+MW19_OS_BUILD='../26C62-beta' check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62beta gotg.exe
+MW19_OS_BUILD='' check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1 gotg.exe
 chip_gen=2
-check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
-MW19_CA_DRAWABLES=3 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
-echo 'PASS MW19 CrossArch Metal 3, shader defaults, M1 Pro drawables, .air1/.reassoc1/.hoist1/.os<build> isolation and overrides'
+check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
+MW19_CA_DRAWABLES=3 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
+echo 'PASS MW19 CrossArch Metal 3, shader defaults, M1 Pro drawables, .pi/.fnf/.ov/.air1/.reassoc1/.hoist1/.os<build> isolation and overrides'
 
 check_rosetta() {
   local macos=$1 want=$2 want_suffix=$3
@@ -142,23 +151,27 @@ check_rosetta() {
   )
 }
 chip_gen=1
-check_rosetta 27 1:2:0:0:0:1:1 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.os26C62
-check_rosetta 26 0:2:0:0:0:1:1 io.siliconium.mw19.rosetta.mtl0.bc0.nan00.os26C62
-MW19_D3DM_BOUNDS_CHECK=1 check_rosetta 27 1:2:1:0:0:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan00.os26C62
+check_rosetta 27 1:2:0:0:0:1:1 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.pi1.fnf1.os26C62
+check_rosetta 26 0:2:0:0:0:1:1 io.siliconium.mw19.rosetta.mtl0.bc0.nan00.pi1.fnf1.os26C62
+MW19_D3DM_BOUNDS_CHECK=1 check_rosetta 27 1:2:1:0:0:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan00.pi1.fnf1.os26C62
 for gen in 2 3 5; do
   chip_gen=$gen
-  check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.os26C62
+  check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
 done
 chip_gen=2
-MW19_D3DM_FAST_IR=1 check_rosetta 27 1:2:0:0:0:0:0 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.os26C62
-MW19_FAST_IR=1 check_rosetta 27 1:2:0:0:0:0:0 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.os26C62
-MW19_AIR_DISCARD_NORETURN=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.air1.os26C62
-MW19_METALFE_REASSOCIATE=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.reassoc1.os26C62
-MW19_AGX3_HOIST=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.hoist1.os26C62
-AIR_DISCARD_FRAGMENT_NORETURN=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.os26C62
-MW19_OS_BUILD='' check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11
+MW19_D3DM_FAST_IR=1 check_rosetta 27 1:2:0:0:0:0:0 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.pi0.fnf0.os26C62
+MW19_FAST_IR=1 check_rosetta 27 1:2:0:0:0:0:0 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.pi0.fnf0.os26C62
+# M10: Rosetta position invariance & fragment-NaN flush combinations produce distinct namespaces
+MW19_D3DM_POSITION_INVARIANCE=0 check_rosetta 27 1:2:1:1:1:0:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi0.fnf1.os26C62
+MW19_FLUSH_FRAG_NAN=0 check_rosetta 27 1:2:1:1:1:1:0 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi1.fnf0.os26C62
+MW19_D3DM_POSITION_INVARIANCE=0 MW19_FLUSH_FRAG_NAN=0 check_rosetta 27 1:2:1:1:1:0:0 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi0.fnf0.os26C62
+MW19_AIR_DISCARD_NORETURN=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi1.fnf1.air1.os26C62
+MW19_METALFE_REASSOCIATE=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi1.fnf1.reassoc1.os26C62
+MW19_AGX3_HOIST=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi1.fnf1.hoist1.os26C62
+AIR_DISCARD_FRAGMENT_NORETURN=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi1.fnf1.os26C62
+MW19_OS_BUILD='' check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.pi1.fnf1
 unset MW19_OS_BUILD
-echo 'PASS MW19 Rosetta M1 preservation, M2+/M3+/M5+ shader guards, .air1/.reassoc1/.hoist1/.os<build> isolation and fast-IR opt-out'
+echo 'PASS MW19 Rosetta M1 preservation, M2+/M3+/M5+ shader guards, .pi/.fnf/.air1/.reassoc1/.hoist1/.os<build> isolation and fast-IR opt-out'
 
 # Verify GPTK 4 version and ABI mismatch warnings on macOS 27.3+.
 (

@@ -591,16 +591,35 @@ mw19_crossarch_metal() {
   export D3DM_FLUSH_POS_INF_TO_NAN="${MW19_D3DM_FLUSH_POS_INF_TO_NAN:-$precise}"
   export D3DM_POSITION_INVARIANCE="${MW19_D3DM_POSITION_INVARIANCE:-$precise}"
   flush_frag_nan="${MW19_FLUSH_FRAG_NAN:-$precise}"
+  if [ -n "${MW19_D3DM_EXE_OVERRIDE:-}" ]; then
+    export D3DM_EXE_OVERRIDE="$MW19_D3DM_EXE_OVERRIDE"
+  elif [ "$flush_frag_nan" != "0" ]; then
+    # D3DMetal 4's built-in gotg.exe profile is identical to the default profile
+    # except profile+0x26=1 (IRCompilerFlushFragmentColorNanToZero=true), enabling
+    # fragment NaN-to-zero flush natively in CrossArch without DYLD_INSERT_LIBRARIES.
+    export D3DM_EXE_OVERRIDE="gotg.exe"
+  else
+    export D3DM_EXE_OVERRIDE="MW19-Siliconium-CA"
+  fi
   # Keep BO7's LLVM/AIR overrides unset by default on IW8 (2019 DX12 shaders)
   # to prevent terrain/lighting corruption; opt-in via MW19_*=1 for experiments.
   if [ "${MW19_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$MW19_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
   if [ "${MW19_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$MW19_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
   if [ "${MW19_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$MW19_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
-  local bc_tag=0 sn_tag=0 fi_tag=0 cache_suffix os_build
+  local bc_tag=0 sn_tag=0 fi_tag=0 pi_tag=0 ov_tag="" cache_suffix os_build
   [ "$D3DM_BOUNDS_CHECK" != 0 ] && bc_tag=1
   [ "$D3DM_SAMPLE_NAN_TO_ZERO" != 0 ] && sn_tag=1
   [ "$D3DM_FLUSH_POS_INF_TO_NAN" != 0 ] && fi_tag=1
-  cache_suffix="io.siliconium.mw19.crossarch.mtl${D3DM_MTL4}.bc${bc_tag}.nan${sn_tag}${fi_tag}"
+  [ "$D3DM_POSITION_INVARIANCE" != 0 ] && pi_tag=1
+  cache_suffix="io.siliconium.mw19.crossarch.mtl${D3DM_MTL4}.bc${bc_tag}.nan${sn_tag}${fi_tag}.pi${pi_tag}"
+  if [ "$D3DM_EXE_OVERRIDE" = "gotg.exe" ]; then
+    cache_suffix="${cache_suffix}.fnf1"
+  elif [ "$D3DM_EXE_OVERRIDE" = "MW19-Siliconium-CA" ]; then
+    cache_suffix="${cache_suffix}.fnf0"
+  else
+    ov_tag=$(printf '%s' "$D3DM_EXE_OVERRIDE" | LC_ALL=C /usr/bin/tr -cd 'A-Za-z0-9' | /usr/bin/cut -c1-24)
+    cache_suffix="${cache_suffix}.ov${ov_tag:-custom}"
+  fi
   [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && cache_suffix="${cache_suffix}.air1"
   [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && cache_suffix="${cache_suffix}.reassoc1"
   [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && cache_suffix="${cache_suffix}.hoist1"
@@ -697,11 +716,13 @@ mw19_rosetta_metal() {
   if [ "${MW19_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$MW19_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
   if [ "${MW19_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$MW19_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
   if [ "${MW19_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$MW19_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
-  local bc_tag=0 sn_tag=0 fi_tag=0 cache_suffix os_build
+  local bc_tag=0 sn_tag=0 fi_tag=0 pi_tag=0 fnf_tag=0 cache_suffix os_build
   [ "$D3DM_BOUNDS_CHECK" != 0 ] && bc_tag=1
   [ "$D3DM_SAMPLE_NAN_TO_ZERO" != 0 ] && sn_tag=1
   [ "$D3DM_FLUSH_POS_INF_TO_NAN" != 0 ] && fi_tag=1
-  cache_suffix="io.siliconium.mw19.rosetta.mtl${D3DM_MTL4}.bc${bc_tag}.nan${sn_tag}${fi_tag}"
+  [ "$D3DM_POSITION_INVARIANCE" != 0 ] && pi_tag=1
+  [ "$MW19_FLUSH_FRAG_NAN" != 0 ] && fnf_tag=1
+  cache_suffix="io.siliconium.mw19.rosetta.mtl${D3DM_MTL4}.bc${bc_tag}.nan${sn_tag}${fi_tag}.pi${pi_tag}.fnf${fnf_tag}"
   [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && cache_suffix="${cache_suffix}.air1"
   [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && cache_suffix="${cache_suffix}.reassoc1"
   [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && cache_suffix="${cache_suffix}.hoist1"
@@ -1030,16 +1051,6 @@ REG
   export D3DM_NVNGX_PATH="C:\\windows\\system32"
   local flush_frag_nan
   mw19_crossarch_metal
-  if [ -n "${MW19_D3DM_EXE_OVERRIDE:-}" ]; then
-    export D3DM_EXE_OVERRIDE="$MW19_D3DM_EXE_OVERRIDE"
-  elif [ "$flush_frag_nan" != "0" ]; then
-    # D3DMetal 4's built-in gotg.exe profile is identical to the default profile
-    # except profile+0x26=1 (IRCompilerFlushFragmentColorNanToZero=true), enabling
-    # fragment NaN-to-zero flush natively in CrossArch without DYLD_INSERT_LIBRARIES.
-    export D3DM_EXE_OVERRIDE="gotg.exe"
-  else
-    export D3DM_EXE_OVERRIDE="MW19-Siliconium-CA"
-  fi
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${MW19_HUD:-0}}"
   sil_dx12_gamemode on "$gpctl"
 

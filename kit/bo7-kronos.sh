@@ -13,7 +13,8 @@
 #   bo7-kronos.sh gptk-remove             remove locally imported Apple GPTK 4 framework
 #
 # Isolated completely from MW2019, IW8-Mod, Steam, Battle.net, and Plutonium:
-#   - DepotDownloader (arm64):  $home/cache/bo7-depotdownloader/
+#   - DepotDownloader (shared): $home/cache/depotdownloader/ (SHA-256 verified)
+#   - BO7 auth/work state:      $home/cache/bo7-depotdownloader/
 #   - Native Wine engine:       $home/cache/bo7-native-engine/
 #   - Native Wine prefix:       $home/prefix-bo7-native/
 #   - Native cache & logs:      $home/cache/bo7-native/, $home/logs/bo7-kronos/
@@ -27,17 +28,17 @@ home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
 sil_dx12_load_settings "$home/settings.conf"
 mkdir -p "$home/logs" "$home/cache"
 . "$kit/tools/dl-progress.sh"
+. "$kit/tools/depotdownloader.sh"
 [ -f "$kit/tools/crossarch-controllers.sh" ] && . "$kit/tools/crossarch-controllers.sh"
 
 step() { printf '==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-# On-demand DepotDownloader 3.4.0 (native Apple Silicon arm64)
+# On-demand DepotDownloader 3.4.0 (SHA-256 verified via kit/tools/depotdownloader.sh;
+# BO7 retains its own work directory and isolated XDG_DATA_HOME for saved tokens)
 bo7_dd_dir="$home/cache/bo7-depotdownloader"
-bo7_dd_bin="$bo7_dd_dir/DepotDownloader"
+bo7_dd_bin=""
 bo7_dd_xdg="$bo7_dd_dir/xdg-data"
-bo7_dd_url="https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_3.4.0/DepotDownloader-macos-arm64.zip"
-bo7_dd_sha256="60e80c7c496f3f9a079cd3c62036b35d088c27bc0149baf38f009eb57a52f6a5"
 
 # Isolated BO7 prefixes, engines, caches, and logs
 # - Native ARM64 CrossArchitecture + Wine 12 + Apple GPTK 4 (macOS 27+, default when imported)
@@ -158,37 +159,14 @@ PERL
 }
 
 bo7_ensure_depotdownloader() {
-  local tmpzip stage got_sha
-  if [ -x "$bo7_dd_bin" ]; then
-    xattr -p com.apple.quarantine "$bo7_dd_bin" >/dev/null 2>&1 &&
-      xattr -dr com.apple.quarantine "$bo7_dd_dir" 2>/dev/null || true
-    return 0
-  fi
+  declare -F sil_ensure_depotdownloader >/dev/null 2>&1 || . "$kit/tools/depotdownloader.sh"
   mkdir -p "$bo7_dd_dir" "$bo7_dd_xdg" || return 1
   chmod 700 "$bo7_dd_xdg" 2>/dev/null || true
-  tmpzip="$bo7_dd_dir/DepotDownloader-macos-arm64.zip.part"
-  stage="$bo7_dd_dir/.stage"
-  rm -rf "$tmpzip" "$stage"
-  step "Downloading Kronos Depot Downloader (Apple Silicon · 31 MB)"
-  sil_curl_progress "Downloading Kronos Depot Downloader" 31 "$tmpzip" -fSL --retry 3 "$bo7_dd_url" || {
-    rm -f "$tmpzip"
-    return 1
-  }
-  step "Verifying Depot Downloader (SHA-256)"
-  got_sha=$(/usr/bin/shasum -a 256 "$tmpzip" 2>/dev/null | awk '{print $1}')
-  if [ "$got_sha" != "$bo7_dd_sha256" ]; then
-    rm -f "$tmpzip"
-    die "DepotDownloader failed SHA-256 verification (got ${got_sha:-none})."
-  fi
-  step "Extracting Depot Downloader"
-  mkdir -p "$stage" || { rm -f "$tmpzip"; return 1; }
-  /usr/bin/ditto -x -k "$tmpzip" "$stage" || { rm -rf "$tmpzip" "$stage"; return 1; }
-  rm -f "$tmpzip"
-  [ -f "$stage/DepotDownloader" ] || { rm -rf "$stage"; die "Downloaded archive did not contain DepotDownloader."; }
-  chmod 755 "$stage/DepotDownloader"
-  xattr -dr com.apple.quarantine "$stage" 2>/dev/null || true
-  mv -f "$stage/DepotDownloader" "$bo7_dd_bin" || { rm -rf "$stage"; return 1; }
-  rm -rf "$stage"
+  unset SIL_DEPOTDOWNLOADER_TEST_BIN
+  local SIL_DD_ARCH="arm64"
+  sil_ensure_depotdownloader || return 1
+  [ -n "${SIL_DD_BIN:-}" ] || return 1
+  bo7_dd_bin="$SIL_DD_BIN"
   return 0
 }
 
@@ -1644,6 +1622,14 @@ REG
   if [ "$D3DM_FLUSH_POS_INF_TO_NAN" != "0" ]; then
     nat_cache_tag="${nat_cache_tag}.fnan1"
   fi
+  if [ "$D3DM_POSITION_INVARIANCE" != "0" ]; then
+    nat_cache_tag="${nat_cache_tag}.pi1"
+  fi
+  if [ "$D3DM_EXE_OVERRIDE" != "KronosBO7-native-poc" ]; then
+    local nat_ov_tag=""
+    nat_ov_tag=$(printf '%s' "$D3DM_EXE_OVERRIDE" | LC_ALL=C /usr/bin/tr -cd 'A-Za-z0-9' | /usr/bin/cut -c1-24)
+    nat_cache_tag="${nat_cache_tag}.ov${nat_ov_tag:-custom}"
+  fi
   [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && nat_cache_tag="${nat_cache_tag}.air1"
   [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && nat_cache_tag="${nat_cache_tag}.reassoc1"
   [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && nat_cache_tag="${nat_cache_tag}.hoist1"
@@ -2266,6 +2252,14 @@ REG
   if [ "$D3DM_FLUSH_POS_INF_TO_NAN" != "0" ]; then
     ca_cache_tag="${ca_cache_tag}.fnan1"
   fi
+  if [ "$D3DM_POSITION_INVARIANCE" != "0" ]; then
+    ca_cache_tag="${ca_cache_tag}.pi1"
+  fi
+  if [ "$D3DM_EXE_OVERRIDE" != "KronosBO7-native-poc" ]; then
+    local ca_ov_tag=""
+    ca_ov_tag=$(printf '%s' "$D3DM_EXE_OVERRIDE" | LC_ALL=C /usr/bin/tr -cd 'A-Za-z0-9' | /usr/bin/cut -c1-24)
+    ca_cache_tag="${ca_cache_tag}.ov${ca_ov_tag:-custom}"
+  fi
   [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && ca_cache_tag="${ca_cache_tag}.air1"
   [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && ca_cache_tag="${ca_cache_tag}.reassoc1"
   [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && ca_cache_tag="${ca_cache_tag}.hoist1"
@@ -2543,13 +2537,17 @@ PERL
     ca_state=installed
   fi
   bo7_active_engine=$(bo7_resolve_engine)
+  bo7_dd_state=missing
+  if ( unset SIL_DEPOTDOWNLOADER_TEST_BIN; SIL_DD_ARCH="arm64" sil_dd_is_installed ); then
+    bo7_dd_state=installed
+  fi
 
-  PERL5LIB= PERL5OPT= /usr/bin/perl - "$dir" "$def_dir" "$cached_user" "$has_token" "$bo7_dd_bin" "$gptk4_state" "$gptk4_ver" "$ca_state" "$bo7_active_engine" <<'PERL'
+  PERL5LIB= PERL5OPT= /usr/bin/perl - "$dir" "$def_dir" "$cached_user" "$has_token" "$bo7_dd_state" "$gptk4_state" "$gptk4_ver" "$ca_state" "$bo7_active_engine" <<'PERL'
   use strict;
   use warnings;
   use JSON::PP ();
 
-  my ($install_dir, $def_dir, $cached_user, $has_token, $dd_bin,
+  my ($install_dir, $def_dir, $cached_user, $has_token, $dd_state,
       $gptk4_state, $gptk4_ver, $ca_state, $bo7_active_engine) = @ARGV;
 
   my %packs_done;
@@ -2618,7 +2616,7 @@ PERL
   print "langs=" . join(",", @langs_done) . "\n";
   print "cached_user=$cached_user\n";
   print "has_saved_token=$has_token\n";
-  print "depot_downloader=" . (-f $dd_bin ? "installed" : "missing") . "\n";
+  print "depot_downloader=$dd_state\n";
   print "kronos_wine=missing\n";
   print "gptk4=$gptk4_state\n";
   print "gptk4_version=$gptk4_ver\n";
