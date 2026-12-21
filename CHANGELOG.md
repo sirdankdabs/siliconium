@@ -1,25 +1,25 @@
 # Changelog
 
-## Unreleased
+## 1.6.3
 
-### DX12 latency, shaders, and Wine 12 runtime
+### DX12 & Runtime
 
-- **Lower input latency across DX12 games:** Added Siliconium Metal Reflex frame pacing with real GPU timing, active-window low-latency boost, automatic Frame Generation handoff, and live latency reporting across Black Ops 7, Black Ops 6, Modern Warfare 4, Cold War, MW2019, and Warzone (including Rosetta Metal 3 support). On an M1 Pro (16 GB), in-game latency dropped from 56 ms to 39 ms (-30%) in Black Ops 7 and from 127 ms to 79 ms (-38%) in Modern Warfare 4 with smoother 1% and 0.1% lows.
-- **Black Ops 7 and Modern Warfare 4 shader optimizations:** Added Apple Silicon shader optimizations and separated DX12 shader caches by active renderer, bounds-check, NaN/position-invariance, D3DMetal executable profile, compiler, IR, and macOS build settings. On an M1 Pro, Black Ops 7 gained +4.8% FPS (+8.2% with Frame Generation on) and cut cold map load times from 85 s to 62 s, while Modern Warfare 4 gained +1.3% FPS and used ~440 MiB less memory.
-- **CrossArch Wine 12 runtime update (`build8`):** Updated the CrossArch Wine 12 runtime for much lower background CPU overhead, smoother mouse and controller input, cleaner audio timing, and faster networking across all CrossArch titles.
-- **Fullscreen Cmd+Tab recovery:** Improved fullscreen direct display recovery after Cmd+Tab on ARM64 CrossArch DX12 games so sessions are less likely to fall back to composited output.
+- **Lower DX12 input latency:** Added Siliconium Metal Reflex frame pacing with real GPU timing, active-window boost, automatic Frame Generation handoff, and live latency reporting across Black Ops 7, Black Ops 6, Modern Warfare 4, Cold War, MW2019, and Warzone (-30% latency in BO7, -38% in MW4 on M1 Pro).
+- **BO7 & MW4 shader optimizations:** Faster FPS and map loads (+4.8% FPS / +8.2% with Frame Generation and 85 s to 62 s cold map loads in BO7; +1.3% FPS and ~440 MiB less RAM in MW4) with isolated DX12 shader caches across renderer, compiler, executable profile, and macOS build settings.
+- **CrossArch Wine 12 update:** Lower background CPU usage, smoother mouse/controller input and audio timing, and more reliable networking across all CrossArch titles.
+- **Cmd+Tab fullscreen recovery:** Improved direct fullscreen display recovery after Cmd+Tab on ARM64 DX12 games.
 
-### Steam Library, Plutonium, and controllers
+### Steam Library, Plutonium & Controllers
 
-- **Steam Library:** Added **Open Steam Console** and **Log Out** buttons next to **Open Steam**. **Open Steam Console** waits for the current Steam session with strict post-start readiness checks before opening Steam's Console tab (or launches Steam directly into it), and **Log Out** locks competing Steam actions, verifies Steam and its Wine server have stopped before modifying saved sign-in data, confirms saved credentials and registry keys are cleared, and keeps installed games, libraries, and saves intact.
-- **Plutonium Modern Warfare 3:** Added **Download Game Files** to download and verify the official 32-bit MW3 Dedicated Server files from Steam inside Siliconium via Steam mobile app QR sign-in (single scan for both depots on the primary app, with automatic fallback if needed), with live per-depot progress, verified transactional staging and rollback that leaves unrelated files untouched, incremental disk-space resume/repair, and automatic folder linking to Plutonium when configured.
-- **Modern Warfare 4 controller fix:** Disabled bundled `GameInputRedist.dll` by default so PlayStation and other controllers use Direct XInput just like Black Ops 6 and Black Ops 7, and added per-profile automatic aiming so newly created profiles enable controller aiming once when a gamepad is connected while keeping existing profile folders untouched on upgrade.
+- **Steam Library:** Added **Open Steam Console** and **Log Out** next to **Open Steam** (keeps installed games, external libraries, and saves untouched).
+- **Plutonium MW3 downloader:** Added **Download / Repair Game Files** to download, verify, resume, and auto-link the official 32-bit MW3 files from Steam via QR code, with safe staging/rollback and complete 32-bit archive validation (including MW3's official 22-byte empty patch `.iwd` files).
+- **MW4 controller fix:** Disabled bundled `GameInputRedist.dll` by default so PlayStation (wired and Bluetooth) and other controllers use Direct XInput like BO6 and BO7, and enabled controller aiming automatically once on new profiles without changing existing profiles.
 
-### Classic games and frame-rate controls
+### Classic Games & FPS
 
-- **Classic D3D9, DX11, and Rosetta responsiveness:** Boosted classic graphics and Rosetta runtime thread priority lazily on direct classic launches (including Wine Mach Tier-0 fallback and launches through Battle.net and CB Launcher), and fixed a launch tracking issue that could end prewarmed Plutonium or classic game sessions (such as Modern Warfare 3) shortly after launcher handoff on busy Macs.
-- **CoD 1, United Offensive, and COD1Plus:** Updated WineMetalGL to 4.9.1 with smoother pacing, better resize handling, and updated shader cache keying while keeping direct display output, 1x scaling, and right-stick look.
-- **Rosetta mouse input and `40` FPS preset:** Refined raw mouse fallback and focus priority under Rosetta, and added a `40` FPS option for ProMotion / VRR displays alongside `60`, `80`, `120`, `160`, and `240` FPS.
+- **Classic responsiveness & launch fix:** Boosted D3D9, DX11, and Rosetta thread priority lazily on classic launches (including Battle.net and CB Launcher), and fixed a launch tracking bug that could close prewarmed Plutonium or classic games (such as MW3) shortly after opening.
+- **CoD 1, United Offensive, and COD1Plus:** Updated WineMetalGL to 4.9.1 with smoother pacing and better window resizing while keeping direct display output, 1x scaling, and right-stick look.
+- **Rosetta mouse & `40` FPS preset:** Refined Rosetta raw mouse input and focus priority, and added a `40` FPS option for ProMotion / VRR displays alongside `60`, `80`, `120`, `160`, and `240` FPS.
 
 ## 1.6.2
 

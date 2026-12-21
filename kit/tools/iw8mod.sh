@@ -751,7 +751,7 @@ sil_iw8_refresh_cache() {
     "$iw8_cache_id".rosetta.*) tail=${2#"$iw8_cache_id".rosetta.} ;;
     *) return 0 ;;
   esac
-  suffix_re='^mtl[0134](\.bc[01]\.nan[01][01])?(\.pi[01])?(\.fnf[01])?(\.opt1|(\.air1)?(\.reassoc1)?(\.hoist1)?)?(\.mlc[01])?(\.ldb[01])?(\.os[A-Za-z0-9]+)?$'
+  suffix_re='^mtl[0134](\.bc[01]\.nan[01][01])?(\.pi[01])?(\.fnf[01]|\.ov[A-Za-z0-9]+_[0-9a-f]{6})?(\.opt1|(\.air1)?(\.reassoc1)?(\.hoist1)?)?(\.mlc[01])?(\.ldb[01])?(\.os[A-Za-z0-9]+)?$'
   [[ "$tail" =~ $suffix_re ]] || return 0
   case "$mode" in
     on) ;;
@@ -1929,7 +1929,7 @@ sil_iw8_crossarch_metal() {
   if [ "${IW8MOD_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$IW8MOD_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
   if [ "${IW8MOD_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$IW8MOD_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
   if [ "${IW8MOD_AGX3_HOIST:-0}" != 0 ]; then export LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF="$IW8MOD_AGX3_HOIST"; else unset LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF; fi
-  local bc_tag=0 sn_tag=0 fi_tag=0 pi_tag=0 ov_tag="" cache_suffix os_build
+  local bc_tag=0 sn_tag=0 fi_tag=0 pi_tag=0 ov_tag="" ov_hash="" cache_suffix os_build
   [ "$D3DM_BOUNDS_CHECK" != 0 ] && bc_tag=1
   [ "$D3DM_SAMPLE_NAN_TO_ZERO" != 0 ] && sn_tag=1
   [ "$D3DM_FLUSH_POS_INF_TO_NAN" != 0 ] && fi_tag=1
@@ -1941,7 +1941,8 @@ sil_iw8_crossarch_metal() {
     cache_suffix="${cache_suffix}.fnf0"
   else
     ov_tag=$(printf '%s' "$D3DM_EXE_OVERRIDE" | LC_ALL=C /usr/bin/tr -cd 'A-Za-z0-9' | /usr/bin/cut -c1-24)
-    cache_suffix="${cache_suffix}.ov${ov_tag:-custom}"
+    ov_hash=$(printf '%s' "$D3DM_EXE_OVERRIDE" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print substr($1, 1, 6)}')
+    cache_suffix="${cache_suffix}.ov${ov_tag:-custom}_${ov_hash}"
   fi
   [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && cache_suffix="${cache_suffix}.air1"
   [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && cache_suffix="${cache_suffix}.reassoc1"

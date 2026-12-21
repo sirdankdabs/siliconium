@@ -16,14 +16,59 @@ SIL_DD_X64_BIN_SHA256="8433ea659f93fffb3c0da3400c2fd71393238db35d7780cf5a449fe8b
 SIL_DD_BIN=""
 SIL_DD_PREP_PID=""
 
+_sil_dd_canon_path() {
+  local raw=${1:-} base="" dir=""
+  [ -n "$raw" ] || return 1
+  while [ "$raw" != "/" ] && [ "${raw%/}" != "$raw" ]; do
+    raw=${raw%/}
+  done
+  if [ -d "$raw" ]; then
+    (cd -P -- "$raw" 2>/dev/null && pwd -P) && return 0
+  fi
+  dir=$(dirname -- "$raw")
+  base=$(basename -- "$raw")
+  if [ -d "$dir" ]; then
+    dir=$(cd -P -- "$dir" 2>/dev/null && pwd -P) || dir=$dir
+    if [ "$dir" = "/" ]; then
+      printf '/%s\n' "$base"
+    else
+      printf '%s/%s\n' "$dir" "$base"
+    fi
+    return 0
+  fi
+  printf '%s\n' "$raw"
+}
+
+_sil_dd_is_prod_home() {
+  local cand_canon=$1 prod_raw=$2 prod_canon
+  [ -n "$prod_raw" ] || return 1
+  prod_canon=$(_sil_dd_canon_path "$prod_raw") || prod_canon=$prod_raw
+  case "$cand_canon" in
+    "$prod_canon"|"$prod_canon/"*) return 0 ;;
+  esac
+  return 1
+}
+
 _sil_dd_test_override_allowed() {
   # Test-only binary override is strictly isolated from production execution:
-  # requires explicit SIL_TEST_MODE=1, a non-empty override path, and an
-  # isolated non-production Siliconium home directory.
+  # requires explicit SIL_TEST_MODE=1, a non-empty override path, and a
+  # canonicalized home directory outside default and migrated production homes.
   [ "${SIL_TEST_MODE:-0}" = "1" ] || return 1
   [ -n "${SIL_DEPOTDOWNLOADER_TEST_BIN:-}" ] || return 1
-  local prod_home="$HOME/Library/Application Support/Siliconium"
-  [ -n "${home:-}" ] && [ "$home" != "$prod_home" ] || return 1
+  [ -n "${home:-}" ] || return 1
+  local home_canon uid_val cache_dir
+  home_canon=$(_sil_dd_canon_path "$home") || return 1
+  if _sil_dd_is_prod_home "$home_canon" "$HOME/Library/Application Support/Siliconium"; then
+    return 1
+  fi
+  uid_val=$(id -u 2>/dev/null || echo 501)
+  if _sil_dd_is_prod_home "$home_canon" "/Users/Shared/Siliconium-$uid_val"; then
+    return 1
+  fi
+  cache_dir=$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)
+  if [ -n "$cache_dir" ] && _sil_dd_is_prod_home "$home_canon" "${cache_dir%/}/Siliconium"; then
+    return 1
+  fi
   return 0
 }
 

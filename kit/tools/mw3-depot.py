@@ -63,6 +63,7 @@ MERGE_JOURNAL_FILE = ".siliconium-mw3-merge-journal.json"
 STATE_FILE = ".siliconium-iw5-depots.json"
 STAGE_CONTROL_FILES = frozenset({STATE_FILE, STAGE_OWNER_FILE, MERGE_JOURNAL_FILE})
 SESSIONS_SUBDIR = "mw3-dl-sessions"
+SESSION_META_FILE = ".siliconium-session.json"
 HEADROOM_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB max headroom
 MIN_HEADROOM_BYTES = 256 * 1024 * 1024   # 256 MiB min headroom for incremental resume/merge
 
@@ -228,6 +229,53 @@ def _force_remove_tree(path: str) -> bool:
     return not os.path.lexists(path)
 
 
+def _write_session_meta(
+    session_dir: str,
+    supervisor_pid: int,
+    child_pgid: int = 0,
+    child_exe: str = "",
+    unconfirmed: bool = False,
+) -> None:
+    if not session_dir or not os.path.isdir(session_dir) or os.path.islink(session_dir):
+        return
+    meta_path = os.path.join(session_dir, SESSION_META_FILE)
+    payload = {
+        "version": 1,
+        "supervisor_pid": int(supervisor_pid),
+        "child_pgid": int(child_pgid),
+        "child_exe": str(child_exe or ""),
+        "unconfirmed": bool(unconfirmed),
+    }
+    try:
+        _write_json_durable(meta_path, payload, mode=0o600)
+    except OSError:
+        pass
+
+
+def _read_session_meta(session_dir: str) -> tuple[bool, dict | None]:
+    """
+    Read SESSION_META_FILE from session_dir without following symlinks.
+    Returns (is_corrupt_or_unreadable, meta_dict_or_None).
+    """
+    meta_path = os.path.join(session_dir, SESSION_META_FILE)
+    if not os.path.lexists(meta_path):
+        return False, None
+    try:
+        st = os.lstat(meta_path)
+    except OSError:
+        return True, None
+    if not stat.S_ISREG(st.st_mode):
+        return True, None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return True, None
+        return False, data
+    except Exception:
+        return True, None
+
+
 def cleanup_session_dir() -> bool:
     global ACTIVE_SESSION_DIR, ACTIVE_PROC, ACTIVE_PROC_UNCONFIRMED
     sdir = ACTIVE_SESSION_DIR
@@ -235,16 +283,20 @@ def cleanup_session_dir() -> bool:
         ACTIVE_SESSION_DIR = None
         return True
     if ACTIVE_PROC_UNCONFIRMED:
+        if ACTIVE_PROC is not None:
+            _write_session_meta(sdir, os.getpid(), child_pgid=ACTIVE_PROC.pid, unconfirmed=True)
         return False
     if ACTIVE_PROC is not None:
         if not terminate_process_group(ACTIVE_PROC):
             ACTIVE_PROC_UNCONFIRMED = True
+            _write_session_meta(sdir, os.getpid(), child_pgid=ACTIVE_PROC.pid, unconfirmed=True)
             emit(
                 "ERROR: Could not confirm termination of DepotDownloader process group; "
                 "preserving temporary Steam session folder to avoid racing a live process. "
                 "Stop any remaining DepotDownloader process and retry."
             )
             return False
+        _write_session_meta(sdir, os.getpid(), child_pgid=0, unconfirmed=False)
         ACTIVE_PROC = None
     ok = _force_remove_tree(sdir)
     if not ok:
@@ -286,6 +338,8 @@ def _pid_is_mw3_orchestrator(pid: int) -> bool:
 def sweep_abandoned_sessions(cache_dir: str, sessions_root: str) -> tuple[int, list[str]]:
     """
     Remove abandoned private session directories left behind by SIGKILL or crashes.
+    Checks BOTH supervisor PID AND persisted downloader process group (child_pgid)
+    so a subsequent sweep never deletes a session whose downloader group is still alive.
     Returns (removed_count, error_messages) and surfaces every cleanup failure.
     """
     removed = 0
@@ -310,6 +364,28 @@ def sweep_abandoned_sessions(cache_dir: str, sessions_root: str) -> tuple[int, l
                 continue
             if owner_pid > 0 and _pid_is_mw3_orchestrator(owner_pid):
                 continue
+
+            meta_bad, meta = _read_session_meta(full)
+            if meta_bad:
+                msg = f"could not read Steam session metadata ({name}); preserving folder"
+                errors.append(msg)
+                emit(f"==> Warning: {msg}.")
+                continue
+            if meta is not None:
+                sup_pid = meta.get("supervisor_pid", 0)
+                if isinstance(sup_pid, int) and sup_pid > 0:
+                    if sup_pid == os.getpid() or _pid_is_mw3_orchestrator(sup_pid):
+                        continue
+                child_pgid = meta.get("child_pgid", 0)
+                if isinstance(child_pgid, int) and child_pgid > 0 and _pgid_alive(child_pgid):
+                    msg = (
+                        f"abandoned Steam session ({name}) still has a live downloader "
+                        f"process group (pgid {child_pgid}); preserving folder"
+                    )
+                    errors.append(msg)
+                    emit(f"==> Warning: {msg}.")
+                    continue
+
             if _force_remove_tree(full):
                 removed += 1
             else:
@@ -1019,7 +1095,7 @@ def verify_pe32_binary(path: str, min_size: int = 4096) -> tuple[bool, str]:
                 if virt_size == 0 and raw_size == 0:
                     return False, f"empty PE section header at index {idx}"
                 if raw_size > 0:
-                    if raw_ptr < sec_table_end:
+                    if raw_ptr < size_of_headers:
                         return False, f"PE section {idx} overlaps header region"
                     if raw_ptr + raw_size > st.st_size:
                         return False, f"PE section {idx} extends past EOF"
@@ -1031,7 +1107,7 @@ def verify_pe32_binary(path: str, min_size: int = 4096) -> tuple[bool, str]:
     return True, ""
 
 
-def _verify_iwd_archive(path: str) -> bool:
+def _verify_iwd_archive(path: str, allow_empty: bool = False) -> bool:
     """Verify .iwd is a non-sparse, structurally complete ZIP archive (EOCD + central dir + local header bounds)."""
     try:
         st = os.lstat(path)
@@ -1041,6 +1117,16 @@ def _verify_iwd_archive(path: str) -> bool:
         return False
     if st.st_size >= 4096 and st.st_blocks == 0:
         return False
+    # Official MW3 ships valid 22-byte empty ZIP patch placeholders (e.g. iw_24.iwd,
+    # localized_english_iw04/06/08/10.iwd): exact PK\x05\x06 EOCD + 18 zero bytes.
+    if st.st_size == 22:
+        if not allow_empty or st.st_blocks == 0:
+            return False
+        try:
+            with open(path, "rb") as f:
+                return f.read(22) == (b"PK\x05\x06" + b"\x00" * 18)
+        except OSError:
+            return False
     try:
         with zipfile.ZipFile(path, "r") as zf:
             infos = zf.infolist()
@@ -1117,26 +1203,30 @@ def verify_iw5_folder(
         return False, "Required main/ or zone/ directory is missing."
 
     # Validate EVERY base and English .iwd archive (not just one representative archive!).
-    iw_count = 0
-    loc_iwd_count = 0
+    # Allow official 22-byte empty ZIP placeholders (e.g. iw_24.iwd, localized_english_iw04.iwd)
+    # while still requiring at least one real non-empty base archive and one non-empty English archive.
+    iw_nonempty = 0
+    loc_nonempty = 0
     try:
         for name in sorted(os.listdir(main_dir)):
             low = name.lower()
             full = os.path.join(main_dir, name)
             if low.startswith("iw_") and low.endswith(".iwd"):
-                if not _verify_iwd_archive(full):
+                if not _verify_iwd_archive(full, allow_empty=True):
                     return False, f"Base game archive main/{name} is corrupted or truncated."
-                iw_count += 1
+                if os.lstat(full).st_size > 22:
+                    iw_nonempty += 1
             elif low.startswith("localized_english_iw") and low.endswith(".iwd"):
-                if not _verify_iwd_archive(full):
+                if not _verify_iwd_archive(full, allow_empty=True):
                     return False, f"English language archive main/{name} is corrupted or truncated."
-                loc_iwd_count += 1
+                if os.lstat(full).st_size > 22:
+                    loc_nonempty += 1
     except OSError:
         return False, "Could not inspect main/ directory."
 
-    if iw_count == 0:
+    if iw_nonempty == 0:
         return False, "Base game archives (main/iw_*.iwd) are missing or corrupted."
-    if loc_iwd_count == 0:
+    if loc_nonempty == 0:
         return False, "English language archives (main/localized_english_iw*.iwd) are missing or corrupted."
 
     # Validate EVERY so_survival_*.ff FastFile under zone/ (never stop at the first valid one!).
@@ -1166,7 +1256,7 @@ def verify_iw5_folder(
         for _, (rel, _, _) in sorted(merged.items()):
             low_rel = rel.lower()
             full_p = os.path.join(install_dir, rel)
-            if low_rel.endswith(".iwd") and not _verify_iwd_archive(full_p):
+            if low_rel.endswith(".iwd") and not _verify_iwd_archive(full_p, allow_empty=True):
                 return False, f"Manifest archive {rel} failed ZIP central-directory verification."
             if os.path.basename(low_rel).startswith("so_survival_") and low_rel.endswith(".ff"):
                 if not _verify_fastfile(full_p):
@@ -1380,9 +1470,29 @@ def _write_json_durable(path: str, payload: dict, mode: int = 0o600) -> None:
             f.flush()
             try:
                 os.fsync(f.fileno())
-            except OSError:
-                pass
+            except OSError as exc:
+                if exc.errno not in (
+                    errno.EINVAL,
+                    errno.ENOTSUP,
+                    getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                ):
+                    raise
         os.replace(tmp, path)
+        try:
+            dir_fd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as exc:
+            if exc.errno not in (
+                errno.EINVAL,
+                errno.ENOTSUP,
+                getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                errno.EBADF,
+                errno.EACCES,
+            ):
+                raise
     finally:
         if os.path.lexists(tmp):
             try:
@@ -1464,10 +1574,14 @@ def validate_stage_ownership(stage_dir: str, install_dir: str | None = None) -> 
         return False, "Staging ownership marker belongs to a different destination folder."
 
     # Inspect every nested entry without following symlinks.
+    # Official DepotDownloader v3.4.0 creates .DepotDownloader/staging/ (and nested
+    # subdirectories inside it); allow ONLY that staging subtree under .DepotDownloader/
+    # while still recursively enforcing ownership, regular-file, and no-symlink checks.
+    dd_root_abs = os.path.abspath(os.path.join(stage_dir, ".DepotDownloader"))
     stack = [stage_dir]
     while stack:
         cur = stack.pop()
-        in_dd = os.path.abspath(cur) == os.path.abspath(os.path.join(stage_dir, ".DepotDownloader"))
+        in_dd = os.path.abspath(cur) == dd_root_abs
         try:
             entries = os.listdir(cur)
         except OSError as exc:
@@ -1483,7 +1597,7 @@ def validate_stage_ownership(stage_dir: str, install_dir: str | None = None) -> 
             if est.st_uid != my_uid:
                 return False, f"Staging directory contains an entry not owned by the current user ({name})."
             if stat.S_ISDIR(est.st_mode):
-                if in_dd:
+                if in_dd and name != "staging":
                     return False, f"Staging .DepotDownloader contains an unexpected subdirectory ({name})."
                 stack.append(full)
             elif not stat.S_ISREG(est.st_mode):
@@ -1542,6 +1656,20 @@ def ensure_owned_stage_dir(install_dir: str) -> tuple[bool, str, str]:
         ok_own, own_err = validate_stage_ownership(stage_dir, install_dir)
         if not ok_own:
             return False, "", own_err
+        # Clean up any stray .sil-mw3-json-* temp files left by an interrupted atomic JSON write
+        # before entry validation (ownership/symlink checks already passed above).
+        try:
+            for name in os.listdir(stage_dir):
+                if name.startswith(".sil-mw3-json-"):
+                    tmp_p = os.path.join(stage_dir, name)
+                    try:
+                        st_tmp = os.lstat(tmp_p)
+                        if stat.S_ISREG(st_tmp.st_mode) and st_tmp.st_uid == os.getuid():
+                            os.unlink(tmp_p)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
         journal_path = os.path.join(stage_dir, MERGE_JOURNAL_FILE)
         rollback_dir = os.path.join(stage_dir, ROLLBACK_DIR_NAME)
         if os.path.lexists(journal_path) or os.path.lexists(rollback_dir):
@@ -1658,10 +1786,35 @@ def _backup_file_to_rollback(dst: str, backup_path: str) -> None:
                 pass
 
 
+def commit_merge_journal(stage_dir: str) -> tuple[bool, str]:
+    """
+    Durably record status='committed' in the merge journal BEFORE removing .rollback/.
+    If the process is interrupted during post-commit cleanup, rollback_merge() observes
+    the durable committed state and finishes cleanup without undoing verified files (H2-B).
+    """
+    journal_path = os.path.join(stage_dir, MERGE_JOURNAL_FILE)
+    if not os.path.lexists(journal_path):
+        return True, ""
+    try:
+        with open(journal_path, "r", encoding="utf-8") as f:
+            journal = json.load(f)
+        if not isinstance(journal, dict):
+            return False, "merge journal is invalid"
+        journal["status"] = "committed"
+        _write_json_durable(journal_path, journal, mode=0o600)
+        return True, ""
+    except Exception as exc:
+        return False, f"could not commit merge journal ({exc})"
+
+
 def rollback_merge(stage_dir: str, install_dir: str) -> tuple[bool, str]:
     """
     Restore every previously replaced file from <stage_dir>/.rollback/ and delete
     every newly created file recorded in the durable merge journal.
+    - If the journal durably recorded status='committed', finishes post-commit
+      cleanup without modifying the verified installation.
+    - If an in-progress journal is missing any required backup for a replaced file,
+      aborts before deleting newly created files so recovery never leaves a mixed install.
     """
     real_install = os.path.realpath(install_dir)
     rollback_dir = os.path.join(stage_dir, ROLLBACK_DIR_NAME)
@@ -1675,12 +1828,53 @@ def rollback_merge(stage_dir: str, install_dir: str) -> tuple[bool, str]:
                 loaded = json.load(f)
                 if isinstance(loaded, dict):
                     journal = loaded
+                else:
+                    errors.append("merge journal is invalid")
         except Exception as exc:
             errors.append(f"could not read merge journal ({exc})")
+    elif os.path.lexists(rollback_dir):
+        try:
+            if os.path.isdir(rollback_dir) and not os.path.islink(rollback_dir) and os.listdir(rollback_dir):
+                return False, "rollback backups exist without a merge journal"
+        except OSError as exc:
+            return False, f"could not inspect rollback directory ({exc.strerror or exc})"
+
+    if errors:
+        return False, "; ".join(errors)
+
+    # Durable committed state: installation was already verified; only finish cleanup.
+    if journal is not None and journal.get("status") == "committed":
+        if os.path.lexists(rollback_dir) and not _force_remove_tree(rollback_dir):
+            return False, "could not remove committed rollback directory"
+        if os.path.lexists(journal_path):
+            try:
+                os.unlink(journal_path)
+            except OSError as exc:
+                return False, f"could not remove committed merge journal ({exc.strerror or exc})"
+        return True, ""
 
     if journal is not None:
         replaced = journal.get("replaced", [])
         if isinstance(replaced, list):
+            # Pre-check that EVERY replaced entry still has its backup before mutating anything.
+            for entry in replaced:
+                if not isinstance(entry, dict):
+                    continue
+                rel = entry.get("rel", "")
+                backup_name = entry.get("backup", "")
+                if not rel or not backup_name:
+                    continue
+                dst = os.path.join(real_install, rel)
+                src = os.path.join(stage_dir, rel)
+                backup_path = os.path.join(rollback_dir, backup_name)
+                was_replaced = bool(entry.get("replaced", False))
+                if not was_replaced and not os.path.lexists(src) and os.path.lexists(dst):
+                    was_replaced = True
+                if was_replaced and not os.path.lexists(backup_path):
+                    errors.append(f"missing rollback backup for replaced file {rel}")
+            if errors:
+                return False, "; ".join(errors)
+
             for entry in reversed(replaced):
                 if not isinstance(entry, dict):
                     continue
@@ -1900,6 +2094,9 @@ def merge_stage_to_install(
         )
 
     if not keep_rollback:
+        ok_commit, commit_err = commit_merge_journal(stage_dir)
+        if not ok_commit:
+            return False, f"Could not commit merge journal ({commit_err})."
         _force_remove_tree(rollback_dir)
         if os.path.lexists(journal_path):
             try:
@@ -1981,8 +2178,8 @@ def compute_staged_reusable_bytes(
             return 0
         if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
             return 0
-        if st.st_size < 4096:
-            return st.st_size
+        if st.st_size <= 0:
+            return 0
         alloc = st.st_blocks * 512
         return min(st.st_size, alloc) if alloc > 0 else 0
 
@@ -2014,6 +2211,65 @@ def compute_staged_reusable_bytes(
     return min(gross_pending, reusable)
 
 
+def _volume_lacks_hardlinks(path: str) -> bool:
+    """Return True if path resides on a filesystem without hardlink support (e.g. exFAT/FAT)."""
+    probe = os.path.abspath(path)
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        lib = _get_libsystem()
+        # macOS 64-bit struct statfs is 2168 bytes; f_fstypename (16 bytes) sits at offset 72.
+        buf = ctypes.create_string_buffer(2200)
+        rc = lib.statfs(os.fsencode(probe), buf)
+        if rc != 0:
+            return False
+        fstype = buf.raw[72:88].split(b"\x00", 1)[0].decode("ascii", "ignore").lower()
+        return fstype in ("exfat", "msdos", "fat32", "smbfs")
+    except Exception:
+        return False
+
+
+def _compute_copy_rollback_bytes(install_dir: str, stage_dir: str) -> int:
+    """
+    On filesystems without hardlinks (exFAT), transactional replacement copies
+    pre-existing destination files into .rollback/ before replacing them. Reserve
+    that extra copy space so merges on nearly full exFAT drives do not run out of space.
+    """
+    if not install_dir or not os.path.isdir(install_dir) or not _volume_lacks_hardlinks(install_dir):
+        return 0
+    max_cap = sum(est for _, _, _, est in DEPOTS)
+    manifest_dir = os.path.join(stage_dir, ".DepotDownloader")
+    ok_inv, manifest_files, _, _ = collect_manifest_inventory(manifest_dir, require_all=False)
+    total = 0
+    if ok_inv and manifest_files:
+        for _, (rel, _, _) in manifest_files.items():
+            dst = os.path.join(install_dir, rel)
+            try:
+                st = os.lstat(dst)
+                if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                    total += st.st_size
+            except OSError:
+                pass
+    else:
+        for root, dirs, files in os.walk(install_dir, followlinks=False):
+            rel_root = os.path.relpath(root, install_dir)
+            if rel_root == ".":
+                dirs[:] = [d for d in dirs if d != STAGE_DIR_NAME]
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+            for fname in files:
+                p = os.path.join(root, fname)
+                try:
+                    st = os.lstat(p)
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        total += st.st_size
+                except OSError:
+                    pass
+    return min(max_cap, total)
+
+
 def compute_required_free_bytes(
     install_dir: str,
     remaining_depots: list[tuple[str, str, str, int]],
@@ -2027,7 +2283,8 @@ def compute_required_free_bytes(
     reusable = compute_staged_reusable_bytes(stage_dir, remaining_depots)
     remaining_net = max(0, gross_pending - reusable)
     headroom = min(HEADROOM_BYTES, max(MIN_HEADROOM_BYTES, remaining_net // 16))
-    return remaining_net + headroom
+    copy_rb = _compute_copy_rollback_bytes(install_dir, stage_dir)
+    return remaining_net + headroom + copy_rb
 
 
 def check_free_space(
@@ -2198,15 +2455,25 @@ def link_plutonium_config(
     if not _is_valid_windows_drive_path(win_path):
         return "error", "winpath.sh returned an empty or invalid Windows drive path"
 
-    # Verify the mapped drive letter resolves in the Plutonium prefix.
+    # Verify the mapped drive letter resolves in the Plutonium prefix (including Z:)
+    # AND that the complete resulting path resolves to the selected installation dir.
     drv = win_path[0].lower()
     if drv == "c":
-        if not os.path.isdir(os.path.join(prefix_dir, "drive_c")):
+        drive_root = os.path.join(prefix_dir, "drive_c")
+        if not os.path.isdir(drive_root):
             return "error", "Plutonium prefix drive_c directory is missing"
-    elif drv != "z":
-        dev_link = os.path.join(prefix_dir, "dosdevices", f"{drv}:")
-        if not os.path.islink(dev_link) or not os.path.isdir(dev_link):
+    else:
+        drive_root = os.path.join(prefix_dir, "dosdevices", f"{drv}:")
+        if not os.path.islink(drive_root) or not os.path.isdir(drive_root):
             return "error", f"Plutonium prefix drive mapping ({drv}:) is missing or broken"
+
+    win_tail = win_path[2:].replace("\\", "/").lstrip("/")
+    mapped_host = os.path.join(drive_root, win_tail) if win_tail else drive_root
+    try:
+        if not os.path.isdir(mapped_host) or not os.path.samefile(mapped_host, install_dir):
+            return "error", f"Plutonium prefix drive mapping ({drv}:) does not resolve to the selected MW3 folder"
+    except OSError:
+        return "error", f"Plutonium prefix drive mapping ({drv}:) could not be resolved to the selected MW3 folder"
 
     try:
         res = subprocess.run(
@@ -2331,9 +2598,6 @@ class DepotTelemetryTracker:
                 self.last_disk_bytes = max(0, cur_disk)
             if new_dep_id == self.active_depot_id:
                 return
-            if self.active_depot_id and self.active_depot_id not in self.completed_depots:
-                self.completed_depots.add(self.active_depot_id)
-                self.completed_overall_bytes += max(0, self.depot_bytes_done)
             self.active_depot_id = new_dep_id
             self.depot_total_bytes = new_depot_est
             self.depot_bytes_done = 0
@@ -2481,6 +2745,13 @@ def run_depots_session(
             start_new_session=True,
         )
         ACTIVE_PROC = proc
+        _write_session_meta(
+            session_dir,
+            os.getpid(),
+            child_pgid=proc.pid,
+            child_exe=os.path.basename(dd_bin),
+            unconfirmed=False,
+        )
     except BaseException:
         try:
             os.close(master)
@@ -2695,16 +2966,30 @@ def run_depots_session(
             mark_auth_cleared()
             return False
 
-        # Depot transition markers
+        def _completed_other_count(cur_dep_id: str) -> int:
+            return sum(
+                1
+                for dep_k, man_k in EXPECTED_DEPOTS.items()
+                if dep_k != cur_dep_id and (dep_k in completed_in_run or done_depots.get(dep_k) == man_k)
+            )
+
+        # Depot manifest preparation (upstream fetches manifests for ALL depots before transfer starts).
+        # Never mark a previous depot complete or jump overall percent during manifest preparation.
         m_proc = PROC_DEPOT_RE.search(clean)
         if m_proc:
             mark_auth_cleared()
             dep_id = m_proc.group(1)
-            switch_active_depot(dep_id)
-            overall = ((active_depot_idx - 1) / max(1, total_depots)) * 100.0
-            emit(
-                f"MW3_EVENT|PROGRESS|{active_depot_idx}|{total_depots}|{active_depot_id}|{active_depot_label}|{overall:.1f}|0.0|Preparing depot {active_depot_id}"
-            )
+            if dep_id in DEPOT_BY_ID:
+                p_idx, _, p_label, _ = DEPOT_BY_ID[dep_id]
+                done_cnt = sum(
+                    1
+                    for dep_k, man_k in EXPECTED_DEPOTS.items()
+                    if dep_k in completed_in_run or done_depots.get(dep_k) == man_k
+                )
+                overall = (done_cnt / max(1, total_depots)) * 100.0
+                emit(
+                    f"MW3_EVENT|PROGRESS|{p_idx}|{total_depots}|{dep_id}|{p_label}|{overall:.1f}|0.0|Preparing depot {dep_id}"
+                )
             return False
 
         m_dl = DL_DEPOT_RE.search(clean)
@@ -2714,7 +2999,7 @@ def run_depots_session(
             switch_active_depot(dep_id)
             phase_hint[0] = "downloading"
             emit(f"MW3_EVENT|STAGE|downloading|Downloading Depot {active_depot_idx} of {total_depots}: {active_depot_label}")
-            overall = ((active_depot_idx - 1) + last_pct / 100.0) / max(1, total_depots) * 100.0
+            overall = ((_completed_other_count(active_depot_id) + last_pct / 100.0) / max(1, total_depots)) * 100.0
             emit(
                 f"MW3_EVENT|PROGRESS|{active_depot_idx}|{total_depots}|{active_depot_id}|{active_depot_label}|{overall:.1f}|{last_pct:.1f}|Downloading depot {active_depot_id}"
             )
@@ -2747,7 +3032,12 @@ def run_depots_session(
                 cur_disk = scan_allocated_bytes(stage_dir)
                 tracker.on_depot_completed(dep_id, downloaded_bytes=dl_bytes, cur_net=None, cur_disk=cur_disk)
                 active_state[3] = tracker.get_completed_overall_bytes()
-                overall = (active_depot_idx / max(1, total_depots)) * 100.0
+                done_cnt = sum(
+                    1
+                    for dep_k, man_k in EXPECTED_DEPOTS.items()
+                    if dep_k == dep_id or dep_k in completed_in_run or done_depots.get(dep_k) == man_k
+                )
+                overall = (done_cnt / max(1, total_depots)) * 100.0
                 emit(
                     f"MW3_EVENT|PROGRESS|{active_depot_idx}|{total_depots}|{active_depot_id}|{active_depot_label}|{overall:.1f}|100.0|Depot {dep_id} complete"
                 )
@@ -2758,7 +3048,7 @@ def run_depots_session(
             mark_auth_cleared()
             phase_hint[0] = "allocating"
             rel = shorten_safe_stage_relpath(m_pre.group(1), stage_dir, install_dir)
-            overall = ((active_depot_idx - 1) + last_pct / 100.0) / max(1, total_depots) * 100.0
+            overall = ((_completed_other_count(active_depot_id) + last_pct / 100.0) / max(1, total_depots)) * 100.0
             emit(
                 f"MW3_EVENT|PROGRESS|{active_depot_idx}|{total_depots}|{active_depot_id}|{active_depot_label}|{overall:.1f}|{last_pct:.1f}|Pre-allocating {rel}"
             )
@@ -2769,7 +3059,7 @@ def run_depots_session(
             mark_auth_cleared()
             phase_hint[0] = "validating"
             rel = shorten_safe_stage_relpath(m_val.group(1), stage_dir, install_dir)
-            overall = ((active_depot_idx - 1) + last_pct / 100.0) / max(1, total_depots) * 100.0
+            overall = ((_completed_other_count(active_depot_id) + last_pct / 100.0) / max(1, total_depots)) * 100.0
             emit(
                 f"MW3_EVENT|PROGRESS|{active_depot_idx}|{total_depots}|{active_depot_id}|{active_depot_label}|{overall:.1f}|{last_pct:.1f}|Validating {rel}"
             )
@@ -2785,7 +3075,7 @@ def run_depots_session(
             now = time.time()
             if now - last_emit_t >= 0.25 or pct >= 99.9:
                 last_emit_t = now
-                overall = ((active_depot_idx - 1) + pct / 100.0) / max(1, total_depots) * 100.0
+                overall = ((_completed_other_count(active_depot_id) + pct / 100.0) / max(1, total_depots)) * 100.0
                 emit(
                     f"MW3_EVENT|PROGRESS|{active_depot_idx}|{total_depots}|{active_depot_id}|{active_depot_label}|{overall:.1f}|{pct:.1f}|{rel}"
                 )
@@ -2965,9 +3255,23 @@ def run_depots_session(
         if not terminate_process_group(proc):
             terminated_ok = False
             ACTIVE_PROC_UNCONFIRMED = True
+            _write_session_meta(
+                session_dir,
+                os.getpid(),
+                child_pgid=proc.pid,
+                child_exe=os.path.basename(dd_bin),
+                unconfirmed=True,
+            )
         else:
             ACTIVE_PROC = None
             ACTIVE_PROC_UNCONFIRMED = False
+            _write_session_meta(
+                session_dir,
+                os.getpid(),
+                child_pgid=0,
+                child_exe="",
+                unconfirmed=False,
+            )
         try:
             os.close(master)
         except OSError:
@@ -3109,7 +3413,13 @@ def main() -> int:
     # (BEFORE destination validation, stage preparation, or free-space checks!).
     cache_base = args.cache_dir if args.cache_dir else tempfile.gettempdir()
     sessions_root = os.path.join(cache_base, SESSIONS_SUBDIR)
-    sweep_abandoned_sessions(cache_base, sessions_root)
+    _, sweep_errs = sweep_abandoned_sessions(cache_base, sessions_root)
+    if any("live downloader process group" in err for err in sweep_errs):
+        emit(
+            "ERROR: A previous DepotDownloader process is still running from an interrupted download. "
+            "Stop any remaining DepotDownloader process and retry."
+        )
+        return 1
 
     if not args.dd or not args.dir:
         emit("ERROR: Missing --dd or --dir for Modern Warfare 3 download.")
@@ -3162,6 +3472,7 @@ def main() -> int:
     try:
         session_dir = tempfile.mkdtemp(prefix=f"sess-{os.getpid()}-", dir=sessions_root)
         os.chmod(session_dir, 0o700)
+        _write_session_meta(session_dir, os.getpid(), child_pgid=0, unconfirmed=False)
         ACTIVE_SESSION_DIR = session_dir
     except OSError as exc:
         emit(f"ERROR: Could not create temporary session directory ({exc.strerror or exc}).")
@@ -3278,7 +3589,11 @@ def main() -> int:
             emit(f"ERROR: Installed files failed final verification: {final_err}")
             return 1
 
-        # 4. Remove .rollback/, journal, and Siliconium's owned staging folder ONLY after all replacements & verification succeed
+        # 4. Durably commit the merge journal BEFORE removing .rollback/, journal, and staging folder (H2-B)
+        ok_commit, commit_err = commit_merge_journal(stage_dir)
+        if not ok_commit:
+            emit(f"ERROR: Verified files were installed, but final merge commit failed ({commit_err}).")
+            return 1
         rollback_dir = os.path.join(stage_dir, ROLLBACK_DIR_NAME)
         journal_path = os.path.join(stage_dir, MERGE_JOURNAL_FILE)
         _force_remove_tree(rollback_dir)
@@ -3340,6 +3655,8 @@ def main() -> int:
             cleanup_session_dir()
         else:
             ACTIVE_PROC_UNCONFIRMED = True
+            if ACTIVE_SESSION_DIR and ACTIVE_PROC is not None:
+                _write_session_meta(ACTIVE_SESSION_DIR, os.getpid(), child_pgid=ACTIVE_PROC.pid, unconfirmed=True)
             emit(
                 "ERROR: Could not confirm termination of DepotDownloader process group on cancellation; "
                 "temporary Steam session folder was preserved to avoid racing a live process."

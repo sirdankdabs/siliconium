@@ -72,66 +72,200 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 # Store/Workshop/Open/Launch commands cannot race logout or start Steam
 # while sign-in state is being cleared (M17).
 steam_lock_dir="$home/cache/steam-lifecycle.lock"
+steam_lock_ctl="$home/cache/.steam-lifecycle.ctl"
 steam_lock_owned=0
+steam_lock_attempt=0
 release_steam_lifecycle_lock() {
   local owner="" owner_pid=""
-  [ "$steam_lock_owned" -eq 1 ] || return 0
+  [ "$steam_lock_owned" -eq 1 ] || [ "$steam_lock_attempt" -eq 1 ] || return 0
   steam_lock_owned=0
-  if [ -f "$steam_lock_dir/owner" ]; then
-    IFS= read -r owner < "$steam_lock_dir/owner" 2>/dev/null || owner=""
-    owner_pid=${owner%%:*}
-    if [ -n "$owner_pid" ] && [ "$owner_pid" != "$$" ]; then
-      return 0
+  steam_lock_attempt=0
+  /usr/bin/python3 -I - "$steam_lock_dir" "$steam_lock_ctl" "$$" <<'PY' 2>/dev/null || {
+import fcntl, os, shutil, sys
+
+lock_dir, ctl_path, my_pid = sys.argv[1:4]
+fd = None
+try:
+    fd = os.open(ctl_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+except OSError:
+    fd = None
+
+try:
+    owner_path = os.path.join(lock_dir, "owner")
+    try:
+        with open(owner_path, "r", encoding="utf-8", errors="replace") as f:
+            owner = f.readline().strip()
+    except OSError:
+        owner = ""
+    owner_pid = owner.split(":", 1)[0] if owner else ""
+    if owner_pid and owner_pid != my_pid:
+        sys.exit(0)
+    if owner_pid == my_pid:
+        shutil.rmtree(lock_dir, ignore_errors=True)
+finally:
+    if fd is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+PY
+    if [ -f "$steam_lock_dir/owner" ]; then
+      IFS= read -r owner < "$steam_lock_dir/owner" 2>/dev/null || owner=""
+      owner_pid=${owner%%:*}
+      if [ -n "$owner_pid" ] && [ "$owner_pid" != "$$" ]; then
+        return 0
+      fi
     fi
-  fi
-  rm -rf "$steam_lock_dir" 2>/dev/null || true
+    rm -rf "$steam_lock_dir" 2>/dev/null || true
+  }
 }
 acquire_steam_lifecycle_lock() {
-  local cmd=${1:-operation} attempt owner="" owner_pid="" owner_cmd="" i
+  local cmd=${1:-operation} rc=0 out=""
   mkdir -p "$home/cache" 2>/dev/null || die "Could not prepare Steam cache directory."
-  for attempt in 1 2 3; do
-    if mkdir "$steam_lock_dir" 2>/dev/null; then
-      steam_lock_owned=1
-      trap 'release_steam_lifecycle_lock' EXIT
-      trap 'release_steam_lifecycle_lock; exit 130' INT
-      trap 'release_steam_lifecycle_lock; exit 143' TERM
-      printf '%s:%s\n' "$$" "$cmd" > "$steam_lock_dir/.owner.$$" 2>/dev/null || true
-      mv -f "$steam_lock_dir/.owner.$$" "$steam_lock_dir/owner" 2>/dev/null || true
-      return 0
-    fi
-    if [ ! -d "$steam_lock_dir" ]; then
-      rm -f "$steam_lock_dir" 2>/dev/null || true
-      continue
-    fi
-    owner=""
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-      if [ -f "$steam_lock_dir/owner" ]; then
-        IFS= read -r owner < "$steam_lock_dir/owner" 2>/dev/null || owner=""
-        [ -n "$owner" ] && break
-      fi
-      [ -d "$steam_lock_dir" ] || break
-      sleep 0.05
-    done
-    [ -d "$steam_lock_dir" ] || continue
-    owner_pid=${owner%%:*}
-    owner_cmd=${owner#*:}
-    [ "$owner_cmd" != "$owner" ] || owner_cmd="another operation"
-    if [ -n "$owner_pid" ]; then
-      case "$owner_pid" in
-        *[!0-9]*) ;;
-        *)
-          if kill -0 "$owner_pid" 2>/dev/null; then
-            die "Another Steam operation ($owner_cmd) is already in progress. Wait for it to finish and try again."
-          fi
-          ;;
-      esac
-    fi
-    # Previous holder exited without running cleanup (e.g. SIGKILL); reclaim atomically.
-    if mv "$steam_lock_dir" "${steam_lock_dir}.stale.$$" 2>/dev/null; then
-      rm -rf "${steam_lock_dir}.stale.$$" 2>/dev/null || true
-    fi
-  done
-  die "Another Steam operation is already in progress. Wait for it to finish and try again."
+  steam_lock_attempt=1
+  trap 'release_steam_lifecycle_lock' EXIT
+  trap 'release_steam_lifecycle_lock; exit 130' INT
+  trap 'release_steam_lifecycle_lock; exit 143' TERM
+  out=$(/usr/bin/python3 -I - "$steam_lock_dir" "$steam_lock_ctl" "$$" "$cmd" <<'PY'
+import errno, fcntl, os, shutil, stat, sys, time
+
+lock_dir, ctl_path, my_pid_s, cmd = sys.argv[1:5]
+my_pid = int(my_pid_s)
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+def fail_write(msg):
+    print(msg)
+    sys.exit(2)
+
+try:
+    ctl_fd = os.open(ctl_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+except OSError as exc:
+    fail_write(f"Could not open Steam lifecycle lock control file ({exc.strerror or exc}).")
+
+try:
+    for attempt in range(4):
+        fcntl.flock(ctl_fd, fcntl.LOCK_EX)
+        need_retry = False
+        try:
+            try:
+                st = os.lstat(lock_dir)
+            except FileNotFoundError:
+                st = None
+            except OSError as exc:
+                fail_write(f"Could not inspect Steam lifecycle lock ({exc.strerror or exc}).")
+
+            if st is not None:
+                if not stat.S_ISDIR(st.st_mode):
+                    try:
+                        os.unlink(lock_dir)
+                    except OSError as exc:
+                        fail_write(f"Could not replace invalid Steam lifecycle lock ({exc.strerror or exc}).")
+                else:
+                    owner_path = os.path.join(lock_dir, "owner")
+                    owner = ""
+                    try:
+                        ost = os.lstat(owner_path)
+                        if stat.S_ISREG(ost.st_mode):
+                            with open(owner_path, "r", encoding="utf-8", errors="replace") as f:
+                                owner = f.readline().strip()
+                    except FileNotFoundError:
+                        owner = ""
+                    except OSError:
+                        owner = ""
+
+                    if not owner:
+                        if attempt < 3 and (time.time() - st.st_mtime) < 0.5:
+                            need_retry = True
+                        else:
+                            stale_dir = f"{lock_dir}.stale.{my_pid}"
+                            shutil.rmtree(stale_dir, ignore_errors=True)
+                            try:
+                                os.rename(lock_dir, stale_dir)
+                            except OSError as exc:
+                                fail_write(f"Could not reclaim stale Steam lifecycle lock ({exc.strerror or exc}).")
+                            shutil.rmtree(stale_dir, ignore_errors=True)
+                    else:
+                        if ":" in owner:
+                            owner_pid_s, owner_cmd = owner.split(":", 1)
+                        else:
+                            owner_pid_s, owner_cmd = owner, "another operation"
+                        if not owner_cmd:
+                            owner_cmd = "another operation"
+                        if owner_pid_s.isdigit() and int(owner_pid_s) > 0 and pid_alive(int(owner_pid_s)):
+                            print(owner_cmd)
+                            sys.exit(3)
+                        # Dead PID: reclaim atomically while holding LOCK_EX on ctl_fd so no
+                        # concurrent waiter can observe and remove a subsequent holder's lock.
+                        stale_dir = f"{lock_dir}.stale.{my_pid}"
+                        shutil.rmtree(stale_dir, ignore_errors=True)
+                        try:
+                            os.rename(lock_dir, stale_dir)
+                        except OSError as exc:
+                            fail_write(f"Could not reclaim stale Steam lifecycle lock ({exc.strerror or exc}).")
+                        shutil.rmtree(stale_dir, ignore_errors=True)
+
+            if need_retry:
+                continue
+
+            try:
+                os.mkdir(lock_dir, 0o700)
+            except OSError as exc:
+                fail_write(f"Could not create Steam lifecycle lock ({exc.strerror or exc}).")
+
+            tmp_owner = os.path.join(lock_dir, f".owner.{my_pid}")
+            final_owner = os.path.join(lock_dir, "owner")
+            try:
+                ofd = os.open(tmp_owner, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(ofd, "w", encoding="utf-8") as f:
+                    f.write(f"{my_pid}:{cmd}\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_owner, final_owner)
+            except OSError as exc:
+                try:
+                    os.unlink(tmp_owner)
+                except OSError:
+                    pass
+                shutil.rmtree(lock_dir, ignore_errors=True)
+                fail_write(f"Could not publish Steam lifecycle lock owner ({exc.strerror or exc}).")
+
+            sys.exit(0)
+        finally:
+            try:
+                fcntl.flock(ctl_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if need_retry:
+            time.sleep(0.05)
+
+    print("another operation")
+    sys.exit(3)
+finally:
+    os.close(ctl_fd)
+PY
+  ) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    steam_lock_owned=1
+    return 0
+  fi
+  steam_lock_attempt=0
+  trap - EXIT INT TERM
+  if [ "$rc" -eq 3 ]; then
+    die "Another Steam operation (${out:-another operation}) is already in progress. Wait for it to finish and try again."
+  fi
+  die "${out:-Could not acquire Steam lifecycle lock.}"
 }
 
 # The catalog: <id> <Steam apps, the main one first>. The main app is the one
@@ -1096,12 +1230,13 @@ PY
 #   AlreadyRetriedOfflineMode, ActiveProcess\ActiveUser, and ActiveProcess\pid
 #   are actually cleared on disk (catching silent no-op Wine reg calls)
 verify_steam_logout_state() {
-  local h=$1 pref=$2 sdir=$3 reg_used_wine=${4:-0}
-  /usr/bin/python3 -I - "$h" "$pref" "$sdir" "$reg_used_wine" <<'PY'
+  local h=$1 pref=$2 sdir=$3 reg_used_wine=${4:-0} had_user_reg=${5:-0}
+  /usr/bin/python3 -I - "$h" "$pref" "$sdir" "$reg_used_wine" "$had_user_reg" <<'PY'
 import errno, os, re, stat, sys
 
-home_dir, prefix_dir, steam_dir, reg_used_wine_s = sys.argv[1:5]
+home_dir, prefix_dir, steam_dir, reg_used_wine_s, had_user_reg_s = sys.argv[1:6]
 reg_used_wine = (reg_used_wine_s == "1")
+had_user_reg = (had_user_reg_s == "1")
 errors = []
 
 def check_absent(path, label):
@@ -1160,9 +1295,10 @@ for name in steam_entries:
         if not stat.S_ISDIR(st.st_mode):
             errors.append(f"sentry file {name} still present")
 
-# 4. Per-user local.vdf and htmlcache (including symlinks and non-directories)
-users_dir = os.path.join(prefix_dir, "drive_c", "users")
-if check_optional_dir_accessible(users_dir, "Wine users directory"):
+# 4. Per-user local.vdf and htmlcache (strict intermediate directory containment, H3-A)
+drive_c_dir = os.path.join(prefix_dir, "drive_c")
+users_dir = os.path.join(drive_c_dir, "users")
+if check_optional_dir_accessible(drive_c_dir, "Wine drive_c directory") and check_optional_dir_accessible(users_dir, "Wine users directory"):
     try:
         user_entries = os.listdir(users_dir)
     except OSError as exc:
@@ -1192,7 +1328,12 @@ if check_optional_dir_accessible(users_dir, "Wine users directory"):
                 errors.append(f"user {u} Steam AppData is inaccessible ({exc.strerror or exc})")
                 steam_local_exists = False
                 break
+            if stat.S_ISLNK(pst.st_mode):
+                errors.append(f"user {u} {part} is a symlink")
+                steam_local_exists = False
+                break
             if not stat.S_ISDIR(pst.st_mode):
+                errors.append(f"user {u} {part} is not a directory")
                 steam_local_exists = False
                 break
         if steam_local_exists:
@@ -1287,12 +1428,14 @@ if cfg_st is not None:
             elif found_auth_keys:
                 errors.append(f"config.vdf still contains {found_auth_keys[0]}")
 
-# 6. Post-verify user.reg final registry state
+# 6. Post-verify user.reg final registry state (H3-B: fail if pre-existing user.reg disappeared)
 reg_path = os.path.join(prefix_dir, "user.reg")
 try:
     reg_st = os.lstat(reg_path)
 except FileNotFoundError:
     reg_st = None
+    if had_user_reg or reg_used_wine:
+        errors.append("user.reg disappeared during logout")
 except OSError as exc:
     errors.append(f"user.reg is inaccessible ({exc.strerror or exc})")
     reg_st = None
@@ -1548,11 +1691,39 @@ logout)
 
   logout_rm_file "$home/cache/steam-session.mark" "steam-session.mark"
   logout_rm_file "$steamdir/config/loginusers.vdf" "loginusers.vdf"
-  for udir in "$WINEPREFIX"/drive_c/users/*; do
-    [ -d "$udir" ] && [ ! -L "$udir" ] || continue
-    logout_rm_file "$udir/AppData/Local/Steam/local.vdf" "local.vdf"
-    logout_rm_path "$udir/AppData/Local/Steam/htmlcache" "htmlcache"
-  done
+  if [ -L "$WINEPREFIX/drive_c" ]; then
+    logout_errors+=("Wine drive_c directory is a symlink")
+  elif [ -d "$WINEPREFIX/drive_c" ]; then
+    if [ -L "$WINEPREFIX/drive_c/users" ]; then
+      logout_errors+=("Wine users directory is a symlink")
+    elif [ -d "$WINEPREFIX/drive_c/users" ]; then
+      for udir in "$WINEPREFIX"/drive_c/users/*; do
+        [ -d "$udir" ] && [ ! -L "$udir" ] || continue
+        uname=$(basename -- "$udir")
+        u_cur="$udir"
+        u_chain_ok=1
+        for u_part in AppData Local Steam; do
+          u_cur="$u_cur/$u_part"
+          if [ -L "$u_cur" ]; then
+            logout_errors+=("user $uname $u_part is a symlink")
+            u_chain_ok=0
+            break
+          elif [ ! -e "$u_cur" ]; then
+            u_chain_ok=0
+            break
+          elif [ ! -d "$u_cur" ]; then
+            logout_errors+=("user $uname $u_part is not a directory")
+            u_chain_ok=0
+            break
+          fi
+        done
+        if [ "$u_chain_ok" -eq 1 ]; then
+          logout_rm_file "$u_cur/local.vdf" "local.vdf"
+          logout_rm_path "$u_cur/htmlcache" "htmlcache"
+        fi
+      done
+    fi
+  fi
   for f in "$steamdir"/ssfn*; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     [ -d "$f" ] && [ ! -L "$f" ] && continue
@@ -1566,6 +1737,7 @@ logout)
   logout_rm_file "$steamdir/logs/connection_log.txt" "connection_log.txt"
 
   reg_used_wine=0
+  had_user_reg=0
   user_reg_state=$(inspect_steam_user_reg "$WINEPREFIX/user.reg")
   case "$user_reg_state" in
     absent)
@@ -1577,6 +1749,7 @@ logout)
       logout_errors+=("user.reg is inaccessible")
       ;;
     regular)
+      had_user_reg=1
       if [ -x "$wine" ]; then
         reg_ok=1
         "$wine" reg add 'HKCU\Software\Valve\Steam' /v AutoLoginUser /t REG_SZ /d "" /f >/dev/null 2>&1 || reg_ok=0
@@ -1588,11 +1761,12 @@ logout)
           logout_errors+=("could not reset Steam registry keys via Wine")
         else
           reg_used_wine=1
-          ws_post_rc=0
-          wait_wineserver_bounded || ws_post_rc=$?
-          if [ "$ws_post_rc" -ne 0 ]; then
-            logout_errors+=("timed out waiting for Steam Wine server to flush registry changes")
-          fi
+        fi
+        # Always bound-wait wineserver after any Wine reg invocation, including partial failure (H4-B).
+        ws_post_rc=0
+        wait_wineserver_bounded || ws_post_rc=$?
+        if [ "$ws_post_rc" -ne 0 ]; then
+          logout_errors+=("timed out waiting for Steam Wine server to flush registry changes")
         fi
       else
         if ! reset_steam_user_reg_offline "$WINEPREFIX/user.reg"; then
@@ -1607,7 +1781,7 @@ logout)
 
   # Post-verification (H3): confirm absent auth files, clean config.vdf, and flushed user.reg values.
   verify_out=""
-  if ! verify_out=$(verify_steam_logout_state "$home" "$WINEPREFIX" "$steamdir" "$reg_used_wine"); then
+  if ! verify_out=$(verify_steam_logout_state "$home" "$WINEPREFIX" "$steamdir" "$reg_used_wine" "$had_user_reg"); then
     while IFS= read -r vline; do
       [ -n "$vline" ] && logout_errors+=("$vline")
     done <<< "$verify_out"

@@ -158,6 +158,22 @@ bo7_detect_steam_login_user() {
 PERL
 }
 
+BO7_DD_CLEANUP_DONE=0
+_bo7_dd_cleanup() {
+  [ "$BO7_DD_CLEANUP_DONE" -eq 0 ] || return 0
+  BO7_DD_CLEANUP_DONE=1
+  if declare -F sil_dd_cleanup_prep >/dev/null 2>&1; then
+    sil_dd_cleanup_prep
+  elif declare -F sil_curl_progress_cleanup >/dev/null 2>&1; then
+    sil_curl_progress_cleanup
+  fi
+}
+_bo7_dd_on_signal() {
+  local code=$1
+  _bo7_dd_cleanup
+  exit "$code"
+}
+
 bo7_ensure_depotdownloader() {
   declare -F sil_ensure_depotdownloader >/dev/null 2>&1 || . "$kit/tools/depotdownloader.sh"
   mkdir -p "$bo7_dd_dir" "$bo7_dd_xdg" || return 1
@@ -1626,9 +1642,10 @@ REG
     nat_cache_tag="${nat_cache_tag}.pi1"
   fi
   if [ "$D3DM_EXE_OVERRIDE" != "KronosBO7-native-poc" ]; then
-    local nat_ov_tag=""
+    local nat_ov_tag="" nat_ov_hash=""
     nat_ov_tag=$(printf '%s' "$D3DM_EXE_OVERRIDE" | LC_ALL=C /usr/bin/tr -cd 'A-Za-z0-9' | /usr/bin/cut -c1-24)
-    nat_cache_tag="${nat_cache_tag}.ov${nat_ov_tag:-custom}"
+    nat_ov_hash=$(printf '%s' "$D3DM_EXE_OVERRIDE" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print substr($1, 1, 6)}')
+    nat_cache_tag="${nat_cache_tag}.ov${nat_ov_tag:-custom}_${nat_ov_hash}"
   fi
   [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && nat_cache_tag="${nat_cache_tag}.air1"
   [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && nat_cache_tag="${nat_cache_tag}.reassoc1"
@@ -2256,9 +2273,10 @@ REG
     ca_cache_tag="${ca_cache_tag}.pi1"
   fi
   if [ "$D3DM_EXE_OVERRIDE" != "KronosBO7-native-poc" ]; then
-    local ca_ov_tag=""
+    local ca_ov_tag="" ca_ov_hash=""
     ca_ov_tag=$(printf '%s' "$D3DM_EXE_OVERRIDE" | LC_ALL=C /usr/bin/tr -cd 'A-Za-z0-9' | /usr/bin/cut -c1-24)
-    ca_cache_tag="${ca_cache_tag}.ov${ca_ov_tag:-custom}"
+    ca_ov_hash=$(printf '%s' "$D3DM_EXE_OVERRIDE" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print substr($1, 1, 6)}')
+    ca_cache_tag="${ca_cache_tag}.ov${ca_ov_tag:-custom}_${ca_ov_hash}"
   fi
   [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && ca_cache_tag="${ca_cache_tag}.air1"
   [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && ca_cache_tag="${ca_cache_tag}.reassoc1"
@@ -2659,11 +2677,18 @@ download)
   [ -n "$target_dir" ] || target_dir=$(bo7_default_install_dir)
   shift 3 || shift $#
 
+  BO7_DD_CLEANUP_DONE=0
+  trap '_bo7_dd_cleanup' EXIT
+  trap '_bo7_dd_on_signal 143' TERM
+  trap '_bo7_dd_on_signal 130' INT
+  trap '_bo7_dd_on_signal 129' HUP
+
   mkdir -p "$target_dir" || die "Cannot create folder \"$target_dir\". Check permissions and try again."
   bo7_ensure_depotdownloader || die "Could not prepare Kronos Depot Downloader."
   bo7_save_setting "BO7_DIR" "$target_dir"
   bo7_ensure_launcher_exe "$target_dir"
 
+  trap - EXIT TERM INT HUP
   exec /usr/bin/python3 -I "$kit/tools/bo7-depot.py" \
     --dd "$bo7_dd_bin" \
     --pack "$pack" \

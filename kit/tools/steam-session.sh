@@ -244,7 +244,17 @@ steam_logged_on() {
     now=$(steam_connection_mark)
     if [ "${from%:*}" = "${now%:*}" ] && [ "${now#*:}" -ge "${from#*:}" ]; then
       offset=${from#*:}
+    elif [ "$#" -ge 2 ]; then
+      # Log rotated or truncated between outer offset validation and inner consumption:
+      # falling back to byte offset 0 MUST enforce strict >= min_ts timestamps (STEAM-1-A).
+      strict_ts=1
     fi
+  fi
+  if [ "$strict_ts" = "1" ]; then
+    case "$min_ts" in
+      [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]" "[0-9][0-9]:[0-9][0-9]:[0-9][0-9]) ;;
+      *) return 1 ;;
+    esac
   fi
   LC_ALL=C tail -c "+$((offset + 1))" "$steamdir/logs/connection_log.txt" 2>/dev/null |
     LC_ALL=C awk -v min_ts="$min_ts" -v strict_ts="$strict_ts" '

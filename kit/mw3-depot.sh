@@ -162,7 +162,11 @@ download)
 
   # Sweep abandoned private session directories immediately at startup, BEFORE
   # destination validation, downloader preparation, or disk-space checks (H7).
-  /usr/bin/python3 -I "$kit/tools/mw3-depot.py" --sweep-sessions --cache-dir "$home/cache" || true
+  sweep_rc=0
+  /usr/bin/python3 -I "$kit/tools/mw3-depot.py" --sweep-sessions --cache-dir "$home/cache" || sweep_rc=$?
+  if [ "$sweep_rc" -ne 0 ]; then
+    printf '==> Warning: could not clean up all prior temporary Steam sessions (exit %s).\n' "$sweep_rc" >&2
+  fi
 
   validate_target_dir "$target_dir"
 

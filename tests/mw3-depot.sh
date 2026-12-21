@@ -27,7 +27,7 @@ trap cleanup EXIT
 #    Plutonium prefix & winpath check + MW3 telemetry baselines.
 # ---------------------------------------------------------------------------
 /usr/bin/python3 - "$kit/tools/mw3-depot.py" "$kit" "$tmp" <<'PY'
-import errno, hashlib, importlib.util, io, json, os, stat, struct, subprocess, sys, zipfile
+import errno, hashlib, importlib.util, io, json, os, shutil, stat, struct, subprocess, sys, zipfile
 
 mod_path, kit_dir, tmp_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 spec = importlib.util.spec_from_file_location("mw3_depot", mod_path)
@@ -302,7 +302,9 @@ def build_owned_stage_fixture(dest_root: str) -> str:
     assert ok_st, f"ensure_owned_stage_dir failed: {st_err}"
     os.makedirs(os.path.join(sdir, "main"), exist_ok=True)
     os.makedirs(os.path.join(sdir, "zone", "english"), exist_ok=True)
-    os.makedirs(os.path.join(sdir, ".DepotDownloader"), exist_ok=True)
+    os.makedirs(os.path.join(sdir, ".DepotDownloader", "staging", "main"), exist_ok=True)
+    os.makedirs(os.path.join(sdir, ".DepotDownloader", "staging", "zone", "english"), exist_ok=True)
+    open(os.path.join(sdir, ".DepotDownloader", "staging", "main", "part.bin"), "wb").write(b"staging-part")
     for rel, content in (
         ("mss32.dll", mss_bytes),
         ("binkw32.dll", bink_bytes),
@@ -351,12 +353,85 @@ open(os.path.join(stage_noown, mod.STAGE_OWNER_FILE), "w", encoding="utf-8").wri
 ok_own_nobind, _ = mod.validate_stage_ownership(stage_noown, dest_noown)
 assert not ok_own_nobind, "H2: owner marker missing install_dir binding must be rejected"
 
-# Nested symlink inside owned stage must be rejected
+# Nested symlink inside owned stage (including .DepotDownloader/staging/) must be rejected
 mod.write_stage_owner_marker(stage_noown, dest_noown)
 os.symlink("/etc/hosts", os.path.join(stage_noown, "main", "evil_link"))
 ok_own_sym, _ = mod.validate_stage_ownership(stage_noown, dest_noown)
 assert not ok_own_sym, "H2: nested symlink inside stage must be rejected"
 os.unlink(os.path.join(stage_noown, "main", "evil_link"))
+
+# H2-A: Official .DepotDownloader/staging/ accepted, symlinks inside staging/ rejected, other subdirs rejected!
+ok_own_staging, staging_err = mod.validate_stage_ownership(stage_noown, dest_noown)
+assert ok_own_staging, f"H2-A: official .DepotDownloader/staging/ layout must be accepted: {staging_err}"
+os.symlink("/etc/hosts", os.path.join(stage_noown, ".DepotDownloader", "staging", "bad_link"))
+ok_own_st_sym, _ = mod.validate_stage_ownership(stage_noown, dest_noown)
+assert not ok_own_st_sym, "H2-A: symlink inside .DepotDownloader/staging/ must be rejected"
+os.unlink(os.path.join(stage_noown, ".DepotDownloader", "staging", "bad_link"))
+os.makedirs(os.path.join(stage_noown, ".DepotDownloader", "unexpected_dir"), exist_ok=True)
+ok_own_bad_dd, _ = mod.validate_stage_ownership(stage_noown, dest_noown)
+assert not ok_own_bad_dd, "H2-A: unexpected subdirectory inside .DepotDownloader/ must be rejected"
+os.rmdir(os.path.join(stage_noown, ".DepotDownloader", "unexpected_dir"))
+
+# H2-B: Interrupted post-commit cleanup preserves verified install; missing rollback backup refuses mixed rollback; stray .sil-mw3-json-* cleaned!
+dest_h2b_commit = os.path.join(tmp_dir, "h2b-committed")
+stage_h2b_commit = build_owned_stage_fixture(dest_h2b_commit)
+open(os.path.join(dest_h2b_commit, "mss32.dll"), "wb").write(b"OLD-MSS")
+ok_mc, err_mc = mod.merge_stage_to_install(stage_h2b_commit, dest_h2b_commit, keep_rollback=True)
+assert ok_mc, f"H2-B: merge with keep_rollback failed: {err_mc}"
+ok_cm, err_cm = mod.commit_merge_journal(stage_h2b_commit)
+assert ok_cm, f"H2-B: commit_merge_journal failed: {err_cm}"
+shutil.rmtree(os.path.join(stage_h2b_commit, mod.ROLLBACK_DIR_NAME))
+ok_rec_c, err_rec_c = mod.rollback_merge(stage_h2b_commit, dest_h2b_commit)
+assert ok_rec_c, f"H2-B: committed cleanup must succeed: {err_rec_c}"
+assert open(os.path.join(dest_h2b_commit, "mss32.dll"), "rb").read() == mss_bytes, "H2-B: committed install must stay intact"
+assert os.path.isfile(os.path.join(dest_h2b_commit, "localization.txt")), "H2-B: newly installed file must remain after committed cleanup"
+
+dest_h2b_mix = os.path.join(tmp_dir, "h2b-missing-bak")
+stage_h2b_mix = build_owned_stage_fixture(dest_h2b_mix)
+open(os.path.join(dest_h2b_mix, "mss32.dll"), "wb").write(b"OLD-MSS")
+ok_mm, _ = mod.merge_stage_to_install(stage_h2b_mix, dest_h2b_mix, keep_rollback=True)
+assert ok_mm
+shutil.rmtree(os.path.join(stage_h2b_mix, mod.ROLLBACK_DIR_NAME))
+ok_rec_mix, err_rec_mix = mod.rollback_merge(stage_h2b_mix, dest_h2b_mix)
+assert not ok_rec_mix and "missing rollback backup" in err_rec_mix, \
+    f"H2-B: in-progress journal with missing backup must fail cleanly, got ({ok_rec_mix}, {err_rec_mix})"
+assert os.path.isfile(os.path.join(dest_h2b_mix, "localization.txt")), \
+    "H2-B: failed rollback must not delete created files into a mixed install"
+assert os.path.isfile(os.path.join(stage_h2b_mix, mod.MERGE_JOURNAL_FILE)), \
+    "H2-B: failed rollback must preserve journal"
+
+dest_h2b_tmp = os.path.join(tmp_dir, "h2b-stray-json-tmp")
+stage_h2b_tmp = build_owned_stage_fixture(dest_h2b_tmp)
+open(os.path.join(stage_h2b_tmp, ".sil-mw3-json-interrupted"), "wb").write(b"{partial")
+ok_stray, _, stray_err = mod.ensure_owned_stage_dir(dest_h2b_tmp)
+assert ok_stray, f"H2-B: stray .sil-mw3-json-* temp file must be cleaned on admission: {stray_err}"
+assert not os.path.lexists(os.path.join(stage_h2b_tmp, ".sil-mw3-json-interrupted"))
+
+# M14-A: PE32 section starting inside SizeOfHeaders (after section table) must be rejected!
+pe_overlap = bytearray(make_pe(total_size=8192))
+struct.pack_into("<I", pe_overlap, 0x80 + 24 + 0xE0 + 20, 0x200)  # raw_ptr=0x200 < SizeOfHeaders(0x400)
+pe_overlap_p = os.path.join(tmp_dir, "bad_pe_hdr_overlap.dll")
+open(pe_overlap_p, "wb").write(bytes(pe_overlap))
+ok_ov_pe, _ = mod.verify_pe32_binary(pe_overlap_p)
+assert not ok_ov_pe, "M14-A: PE32 section starting inside SizeOfHeaders must be rejected"
+
+# H7-A: Abandoned session with dead supervisor PID but live downloader pgid MUST be preserved by sweep!
+h7_sess_root = os.path.join(tmp_dir, "h7-live-pgid-sessions")
+os.makedirs(h7_sess_root, mode=0o700, exist_ok=True)
+live_group_proc = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+try:
+    h7_sess_dir = os.path.join(h7_sess_root, "sess-999999-livepgid")
+    os.makedirs(h7_sess_dir, mode=0o700, exist_ok=True)
+    mod._write_session_meta(h7_sess_dir, 999999, child_pgid=live_group_proc.pid, unconfirmed=True)
+    rm_cnt, sw_errs = mod.sweep_abandoned_sessions(tmp_dir, h7_sess_root)
+    assert rm_cnt == 0, f"H7-A: sweep MUST NOT remove session with live child pgid, removed={rm_cnt}"
+    assert os.path.isdir(h7_sess_dir), "H7-A: session directory with live child pgid must be preserved"
+    assert any("live downloader process group" in e for e in sw_errs), f"H7-A: sweep must report live pgid error: {sw_errs}"
+finally:
+    mod.terminate_process_group(live_group_proc)
+rm_cnt2, sw_errs2 = mod.sweep_abandoned_sessions(tmp_dir, h7_sess_root)
+assert rm_cnt2 == 1 and not sw_errs2 and not os.path.exists(h7_sess_dir), \
+    f"H7-A: sweep should remove session once child pgid is dead: rm={rm_cnt2} errs={sw_errs2}"
 
 # Symlinked ancestor of stage must be rejected
 sym_anc_stage = os.path.join(sym_parent, "h2-sym-anc", mod.STAGE_DIR_NAME)
@@ -629,6 +704,26 @@ assert l_bad == "error", f"M15: failing winpath.sh MUST return error, got {l_bad
 assert open(os.path.join(mock_plut, "config.json"), encoding="utf-8").read() == '{"token":"keep"}\n', \
     "M15: config.json must stay untouched when winpath.sh fails"
 
+# M15-A negative: missing dosdevices/z: MUST fail link_plutonium_config when winpath returns Z:\!
+z_kit = os.path.join(tmp_dir, "m15-z-kit")
+os.makedirs(os.path.join(z_kit, "tools"), exist_ok=True)
+open(os.path.join(z_kit, "tools", "winpath.sh"), "w", encoding="utf-8").write(
+    'sil_winpath() { printf "Z:%s" "${1//\\//\\\\}"; }\n'
+)
+open(os.path.join(z_kit, "tools", "plutonium-config.py"), "w", encoding="utf-8").write(
+    open(os.path.join(kit_dir, "tools", "plutonium-config.py"), encoding="utf-8").read()
+)
+z_pfx = os.path.join(tmp_dir, "m15-z-prefix")
+z_plut = os.path.join(z_pfx, "drive_c", "users", "crossover", "AppData", "Local", "Plutonium")
+os.makedirs(os.path.join(z_pfx, "dosdevices"), exist_ok=True)
+os.makedirs(z_plut, exist_ok=True)
+open(os.path.join(z_plut, "config.json"), "w", encoding="utf-8").write('{"token":"keep-z"}\n')
+l_zbad, l_zerr = mod.link_plutonium_config(z_kit, z_plut, long_dest, plutonium_prefix=z_pfx)
+assert l_zbad == "error", f"M15-A: missing dosdevices/z: MUST fail linking, got {l_zbad}: {l_zerr}"
+os.symlink("/", os.path.join(z_pfx, "dosdevices", "z:"))
+l_zok, l_zok_err = mod.link_plutonium_config(z_kit, z_plut, long_dest, plutonium_prefix=z_pfx)
+assert l_zok == "linked", f"M15-A: valid dosdevices/z: should link cleanly, got {l_zok}: {l_zok_err}"
+
 # ---------------------------------------------------------------------------
 # MW3 telemetry: per-depot baselines & monotonic overall progress across Depot 1 -> Depot 2
 # ---------------------------------------------------------------------------
@@ -663,6 +758,17 @@ assert d2_after == 1_000_000_000, f"Telemetry: Depot 2 bytes should be 1 GB, got
 assert ov_after == d1_est + 1_000_000_000, f"Telemetry: overall bytes should be Depot1+1GB, got {ov_after}"
 assert mbps2 > 1.0 and eta2 > 0, f"Telemetry: expected positive speed/ETA on Depot 2, got mbps={mbps2}, eta={eta2}"
 
+# Upstream DepotDownloader prepares manifests for ALL depots before transferring Depot 1:
+# verify on_switch_depot without on_depot_completed NEVER prematurely completes Depot 1!
+t_up = mod.DepotTelemetryTracker("42682", d1_est, 0, d1_est + d2_est, 0, 0)
+t_up.on_switch_depot("42683", d2_est, cur_net=0, cur_disk=0)
+t_up.on_switch_depot("42682", d1_est, cur_net=0, cur_disk=0)
+t_up.on_depot_completed("42682", downloaded_bytes=d1_est, cur_net=d1_est, cur_disk=d1_est)
+t_up.on_switch_depot("42683", d2_est, cur_net=d1_est, cur_disk=d1_est)
+_, _, up_d2, _, up_ov, _, _ = t_up.sample(now=130.0, cur_net=d1_est + 500_000_000, cur_disk=d1_est + 500_000_000)
+assert up_d2 == 500_000_000 and up_ov == d1_est + 500_000_000, \
+    f"Telemetry: upstream manifest prep must not drop Depot 1 completion (d2={up_d2}, ov={up_ov})"
+
 print("UNIT OK")
 PY
 
@@ -679,6 +785,7 @@ plut_root="$home/prefix/drive_c/users/crossover/AppData/Local/Plutonium"
 mock_dd="$tmp/mock-depotdownloader"
 
 mkdir -p "$steamdir/config" "$steamdir/logs" "$plut_root" "$home/prefix/dosdevices" "$home/cache"
+ln -s / "$home/prefix/dosdevices/z:"
 touch "$steamdir/Steam.exe"
 printf '{"token":"plut-test-token"}\n' > "$plut_root/config.json"
 
@@ -859,10 +966,14 @@ def write_manifest(dd_meta, dep_id, man_id, entries):
     open(mp + ".sha", "wb").write(hashlib.sha1(raw).digest())
 
 dd_meta = os.path.join(out_dir, ".DepotDownloader")
-os.makedirs(dd_meta, exist_ok=True)
+os.makedirs(os.path.join(dd_meta, "staging", "main"), exist_ok=True)
+os.makedirs(os.path.join(dd_meta, "staging", "zone", "english"), exist_ok=True)
+
+# Mirror official DepotDownloader v3.4.0 order: prepare all depot manifests first, then download each depot.
+for dep_id in depots:
+    print(f"Processing depot {dep_id}", flush=True)
 
 for dep_id, man_id in zip(depots, manifests):
-    print(f"Processing depot {dep_id}", flush=True)
     print(f"Downloading depot {dep_id}", flush=True)
 
     if mode_flag in ("hang_depot2", "hang_depot2_sighup") and dep_id == "42683":
@@ -892,15 +1003,18 @@ for dep_id, man_id in zip(depots, manifests):
             mss = make_pe(0x014C, 0x010B, 8192)
         bink = make_pe(0x014C, 0x010B, 8192)
         iw00 = make_zip("iw00.dat")
+        iw24_empty = b"PK\x05\x06" + b"\x00" * 18
         asi = make_pe(0x014C, 0x010B, 4096)
         open(os.path.join(out_dir, "mss32.dll"), "wb").write(mss)
         open(os.path.join(out_dir, "binkw32.dll"), "wb").write(bink)
         open(os.path.join(out_dir, "main", "iw_00.iwd"), "wb").write(iw00)
+        open(os.path.join(out_dir, "main", "iw_24.iwd"), "wb").write(iw24_empty)
         open(os.path.join(out_dir, "miles", "mssmp3.asi"), "wb").write(asi)
         write_manifest(dd_meta, dep_id, man_id, [
             ("mss32.dll", mss),
             ("binkw32.dll", bink),
             ("main\\iw_00.iwd", iw00),
+            ("main\\iw_24.iwd", iw24_empty),
             ("miles\\mssmp3.asi", asi, 0x20, None),
         ])
         print(f"50.00% {os.path.join(out_dir, 'main', 'iw_00.iwd')}", flush=True)
@@ -1088,7 +1202,8 @@ for sig_case in TERM HUP; do
   dl_pid=$!
 
   for _ in $(seq 1 100); do
-    [ -f "$ready_marker" ] && [ -s "$gpid_file" ] && break
+    [ -f "$ready_marker" ] && [ -s "$gpid_file" ] && \
+      grep -Fq '"42682": "2661317971072643596"' "$target_sig/.siliconium-mw3-stage/.siliconium-iw5-depots.json" 2>/dev/null && break
     /bin/sleep 0.05
   done
   [ -f "$ready_marker" ]
@@ -1328,9 +1443,13 @@ MOCKCURL
     echo "ERROR: H6 VIOLATION - sil_ensure_depotdownloader accepted test override without SIL_TEST_MODE=1!" >&2
     exit 1
   fi
-  # Even WITH SIL_TEST_MODE=1, test override MUST be refused against the default production Siliconium home!
+  # Even WITH SIL_TEST_MODE=1, test override MUST be refused against the default production Siliconium home (with or without trailing slash)!
   if home="$HOME/Library/Application Support/Siliconium" SIL_TEST_MODE=1 SIL_DEPOTDOWNLOADER_TEST_BIN="$fake_override" _sil_dd_test_override_allowed; then
     echo "ERROR: H6 VIOLATION - test override allowed for production Siliconium home!" >&2
+    exit 1
+  fi
+  if home="$HOME/Library/Application Support/Siliconium/" SIL_TEST_MODE=1 SIL_DEPOTDOWNLOADER_TEST_BIN="$fake_override" _sil_dd_test_override_allowed; then
+    echo "ERROR: H6-B VIOLATION - test override allowed for production Siliconium home with trailing slash!" >&2
     exit 1
   fi
   # Explicitly enabled SIL_TEST_MODE=1 with isolated home IS accepted for tests:

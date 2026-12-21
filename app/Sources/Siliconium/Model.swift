@@ -542,27 +542,51 @@ final class AppState: ObservableObject {
             | (UInt32(dos[61]) << 8)
             | (UInt32(dos[62]) << 16)
             | (UInt32(dos[63]) << 24)
-        guard eLfanew >= 0x40, UInt64(eLfanew) + 26 <= fileSize else { return false }
+        guard eLfanew >= 0x40, UInt64(eLfanew) + 24 <= fileSize else { return false }
         guard (try? fh.seek(toOffset: UInt64(eLfanew))) != nil,
-              let pe = try? fh.read(upToCount: 26), pe.count == 26 else { return false }
+              let pe = try? fh.read(upToCount: 24), pe.count == 24 else { return false }
         guard pe[0] == 0x50 && pe[1] == 0x45 && pe[2] == 0x00 && pe[3] == 0x00 else { return false } // "PE\0\0"
         let machine = UInt16(pe[4]) | (UInt16(pe[5]) << 8)
         let numSections = UInt16(pe[6]) | (UInt16(pe[7]) << 8)
         let optSize = UInt16(pe[20]) | (UInt16(pe[21]) << 8)
-        let optMagic = UInt16(pe[24]) | (UInt16(pe[25]) << 8)
         // Require valid 32-bit x86 PE32 header with >= 1 section and standard PE32 optional header (>= 96 bytes).
-        guard machine == 0x014C, numSections >= 1, numSections <= 96, optSize >= 96, optMagic == 0x010B else {
+        guard machine == 0x014C, numSections >= 1, numSections <= 96, optSize >= 96 else {
             return false
         }
-        let sectionTableOffset = UInt64(eLfanew) + 24 + UInt64(optSize)
+        let optOffset = UInt64(eLfanew) + 24
+        let sectionTableOffset = optOffset + UInt64(optSize)
         let sectionTableBytes = UInt64(numSections) * 40
-        guard sectionTableOffset + sectionTableBytes <= fileSize else { return false }
-        guard (try? fh.seek(toOffset: sectionTableOffset)) != nil,
-              let secData = try? fh.read(upToCount: Int(sectionTableBytes)),
+        let sectionTableEnd = sectionTableOffset + sectionTableBytes
+        guard sectionTableEnd <= fileSize else { return false }
+        guard let optData = try? fh.read(upToCount: Int(optSize)), optData.count == Int(optSize) else {
+            return false
+        }
+        let optBytes = Array(optData)
+        let optMagic = UInt16(optBytes[0]) | (UInt16(optBytes[1]) << 8)
+        guard optMagic == 0x010B else { return false }
+        let sizeOfImage = UInt32(optBytes[56])
+            | (UInt32(optBytes[57]) << 8)
+            | (UInt32(optBytes[58]) << 16)
+            | (UInt32(optBytes[59]) << 24)
+        let sizeOfHeaders = UInt32(optBytes[60])
+            | (UInt32(optBytes[61]) << 8)
+            | (UInt32(optBytes[62]) << 16)
+            | (UInt32(optBytes[63]) << 24)
+        guard UInt64(sizeOfHeaders) >= sectionTableEnd,
+              UInt64(sizeOfHeaders) <= fileSize,
+              UInt64(sizeOfImage) >= UInt64(sizeOfHeaders) else {
+            return false
+        }
+        guard let secData = try? fh.read(upToCount: Int(sectionTableBytes)),
               secData.count == Int(sectionTableBytes) else { return false }
         let sBytes = Array(secData)
+        var hasRawData = false
         for idx in 0..<Int(numSections) {
             let base = idx * 40
+            let virtSize = UInt32(sBytes[base + 8])
+                | (UInt32(sBytes[base + 9]) << 8)
+                | (UInt32(sBytes[base + 10]) << 16)
+                | (UInt32(sBytes[base + 11]) << 24)
             let rawSize = UInt32(sBytes[base + 16])
                 | (UInt32(sBytes[base + 17]) << 8)
                 | (UInt32(sBytes[base + 18]) << 16)
@@ -571,14 +595,20 @@ final class AppState: ObservableObject {
                 | (UInt32(sBytes[base + 21]) << 8)
                 | (UInt32(sBytes[base + 22]) << 16)
                 | (UInt32(sBytes[base + 23]) << 24)
+            // Reject empty/zeroed section headers (M14-A).
+            guard virtSize > 0 || rawSize > 0 else { return false }
             if rawSize > 0 {
-                guard UInt64(rawPtr) + UInt64(rawSize) <= fileSize else { return false }
+                guard UInt64(rawPtr) >= UInt64(sizeOfHeaders),
+                      UInt64(rawPtr) + UInt64(rawSize) <= fileSize else {
+                    return false
+                }
+                hasRawData = true
             }
         }
-        return true
+        return hasRawData
     }
 
-    nonisolated static func isValidIWDArchive(_ url: URL) -> Bool {
+    nonisolated static func isValidIWDArchive(_ url: URL, allowEmpty: Bool = false) -> Bool {
         var st = stat()
         guard lstat(url.path, &st) == 0 else { return false }
         guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
@@ -587,6 +617,15 @@ final class AppState: ObservableObject {
         if fileSize >= 4096 && st.st_blocks == 0 { return false }
         guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? fh.close() }
+        // Official MW3 ships valid 22-byte empty ZIP patch placeholders (e.g. iw_24.iwd,
+        // localized_english_iw04/06/08/10.iwd): exact PK\x05\x06 EOCD + 18 zero bytes.
+        if fileSize == 22 {
+            guard allowEmpty, st.st_blocks > 0,
+                  let emptyEOCD = try? fh.read(upToCount: 22),
+                  emptyEOCD.count == 22 else { return false }
+            let expected = Data([0x50, 0x4B, 0x05, 0x06] + Array(repeating: UInt8(0), count: 18))
+            return emptyEOCD == expected
+        }
         guard let head = try? fh.read(upToCount: 4), head.count == 4 else { return false }
         guard head[0] == 0x50 && head[1] == 0x4B && head[2] == 0x03 && head[3] == 0x04 else { return false }
         // Validate EOCD record and Central Directory entries (PK\x01\x02), not just EOCD magic bytes.
@@ -622,48 +661,71 @@ final class AppState: ObservableObject {
             }
             guard cdSize >= 46, cdOffset >= 30, cdOffset + cdSize == eocdOffset else { continue }
             guard (try? fh.seek(toOffset: cdOffset)) != nil else { continue }
-            if cdSize <= 8 * 1024 * 1024 {
-                guard let cdData = try? fh.read(upToCount: Int(cdSize)), cdData.count == Int(cdSize) else {
-                    continue
+            // Stream all Central Directory records in bounded chunks regardless of CD size (M14-A).
+            var remaining = cdSize
+            var buf: [UInt8] = []
+            var pos = 0
+            func refill() -> Bool {
+                guard remaining > 0 else { return false }
+                if pos > 0 {
+                    buf.removeFirst(pos)
+                    pos = 0
                 }
-                let cd = Array(cdData)
-                var pos = 0
-                var parsedEntries = 0
-                var allValid = true
-                while pos < cd.count && parsedEntries < Int(totalEntries) {
-                    guard pos + 46 <= cd.count,
-                          cd[pos] == 0x50, cd[pos + 1] == 0x4B, cd[pos + 2] == 0x01, cd[pos + 3] == 0x02 else {
-                        allValid = false
-                        break
+                let toRead = Int(min(remaining, 256 * 1024))
+                guard let chunk = try? fh.read(upToCount: toRead), !chunk.isEmpty else { return false }
+                let got = UInt64(chunk.count)
+                guard got <= remaining else { return false }
+                remaining -= got
+                buf.append(contentsOf: chunk)
+                return true
+            }
+            func ensure(_ needed: Int) -> Bool {
+                while buf.count - pos < needed {
+                    if !refill() { return false }
+                }
+                return true
+            }
+            var cdConsumed: UInt64 = 0
+            var parsedEntries = 0
+            var allValid = true
+            while parsedEntries < Int(totalEntries) {
+                guard ensure(46),
+                      buf[pos] == 0x50, buf[pos + 1] == 0x4B, buf[pos + 2] == 0x01, buf[pos + 3] == 0x02 else {
+                    allValid = false
+                    break
+                }
+                let nameLen = Int(u16(buf, pos + 28))
+                let extraLen = Int(u16(buf, pos + 30))
+                let entryCommentLen = Int(u16(buf, pos + 32))
+                let localHdrOffset = UInt64(u32(buf, pos + 42))
+                let varLen = nameLen + extraLen + entryCommentLen
+                let recLen = UInt64(46 + varLen)
+                guard cdConsumed + recLen <= cdSize, localHdrOffset + 30 <= cdOffset else {
+                    allValid = false
+                    break
+                }
+                pos += 46
+                var toSkip = varLen
+                while toSkip > 0 {
+                    let avail = buf.count - pos
+                    if avail >= toSkip {
+                        pos += toSkip
+                        toSkip = 0
+                    } else {
+                        toSkip -= avail
+                        pos = buf.count
+                        if !refill() {
+                            allValid = false
+                            break
+                        }
                     }
-                    let nameLen = Int(u16(cd, pos + 28))
-                    let extraLen = Int(u16(cd, pos + 30))
-                    let entryCommentLen = Int(u16(cd, pos + 32))
-                    let localHdrOffset = UInt64(u32(cd, pos + 42))
-                    let recLen = 46 + nameLen + extraLen + entryCommentLen
-                    guard pos + recLen <= cd.count, localHdrOffset + 30 <= cdOffset else {
-                        allValid = false
-                        break
-                    }
-                    pos += recLen
-                    parsedEntries += 1
                 }
-                if allValid && parsedEntries == Int(totalEntries) && pos == cd.count {
-                    return true
-                }
-            } else {
-                guard let cdHeadData = try? fh.read(upToCount: 46), cdHeadData.count == 46 else { continue }
-                let cdHead = Array(cdHeadData)
-                guard cdHead[0] == 0x50, cdHead[1] == 0x4B, cdHead[2] == 0x01, cdHead[3] == 0x02 else {
-                    continue
-                }
-                let nameLen = UInt64(u16(cdHead, 28))
-                let extraLen = UInt64(u16(cdHead, 30))
-                let entryCommentLen = UInt64(u16(cdHead, 32))
-                let localHdrOffset = UInt64(u32(cdHead, 42))
-                if 46 + nameLen + extraLen + entryCommentLen <= cdSize && localHdrOffset + 30 <= cdOffset {
-                    return true
-                }
+                if !allValid { break }
+                cdConsumed += recLen
+                parsedEntries += 1
+            }
+            if allValid && parsedEntries == Int(totalEntries) && cdConsumed == cdSize && remaining == 0 && pos == buf.count {
+                return true
             }
         }
         return false
@@ -715,14 +777,20 @@ final class AppState: ObservableObject {
             let low = name.lowercased()
             return low.hasPrefix("iw_") && low.hasSuffix(".iwd")
         }
-        if iwArchives.isEmpty || iwArchives.contains(where: { !isValidIWDArchive(mainURL.appendingPathComponent($0)) }) {
+        let iwURLs = iwArchives.map { mainURL.appendingPathComponent($0) }
+        if iwURLs.isEmpty
+            || iwURLs.contains(where: { !isValidIWDArchive($0, allowEmpty: true) })
+            || !iwURLs.contains(where: { isValidIWDArchive($0, allowEmpty: false) }) {
             return "Its main folder has missing or corrupted iw_*.iwd archives. Use Download / Repair Game Files."
         }
         let localizedArchives = mainFiles.filter { name in
             let low = name.lowercased()
             return low.hasPrefix("localized_") && low.hasSuffix(".iwd")
         }
-        if localizedArchives.isEmpty || localizedArchives.contains(where: { !isValidIWDArchive(mainURL.appendingPathComponent($0)) }) {
+        let localizedURLs = localizedArchives.map { mainURL.appendingPathComponent($0) }
+        if localizedURLs.isEmpty
+            || localizedURLs.contains(where: { !isValidIWDArchive($0, allowEmpty: true) })
+            || !localizedURLs.contains(where: { isValidIWDArchive($0, allowEmpty: false) }) {
             return "Its main folder has missing or corrupted localized language archives (localized_*_iw*.iwd). Use Download / Repair Game Files."
         }
         let zone = f.appendingPathComponent("zone")
@@ -730,17 +798,19 @@ final class AppState: ObservableObject {
             return "That folder has no readable zone folder: pick the Modern Warfare 3 game folder."
         }
         var seen = 0
-        var survival = false
+        var survivalCount = 0
         while let u = e.nextObject() as? URL {
             seen += 1
             if seen > 50_000 { break }
             let n = u.lastPathComponent.lowercased()
-            if n.hasPrefix("so_survival_") && n.hasSuffix(".ff") && isValidFastFile(u) {
-                survival = true
-                break
+            if n.hasPrefix("so_survival_") && n.hasSuffix(".ff") {
+                if !isValidFastFile(u) {
+                    return "Its zone folder has a corrupted Modern Warfare 3 Survival map (\(u.lastPathComponent)). Use Download / Repair Game Files."
+                }
+                survivalCount += 1
             }
         }
-        if !survival {
+        if survivalCount == 0 {
             return "That folder has zone/, but no valid Modern Warfare 3 Survival maps (so_survival_*.ff). Use Download / Repair Game Files."
         }
         return nil
@@ -1636,6 +1706,23 @@ final class AppState: ObservableObject {
             !cancellingOpIDs.contains(opID)
     }
 
+    /// Permits surfacing non-empty cancel-time cleanup ERROR lines from mw3-depot.sh
+    /// before operation retirement while keeping progress/auth events suppressed (H7-A, M12).
+    nonisolated static func mw3CanDeliverCancelError(
+        opID: UInt64,
+        activeOpID: UInt64?,
+        latestOpID: UInt64,
+        hasProcess: Bool,
+        retiredOpIDs: Set<UInt64>,
+        cancellingOpIDs: Set<UInt64>
+    ) -> Bool {
+        activeOpID == opID &&
+            latestOpID == opID &&
+            hasProcess &&
+            !retiredOpIDs.contains(opID) &&
+            cancellingOpIDs.contains(opID)
+    }
+
     func startMW3Download(installDir: String, useQR: Bool = true, revalidate: Bool = false) {
         guard mw3DownloadProcess == nil, !mw3DownloadCancelling, !loggingOutSteam else { return }
         let trimmedDir = installDir.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1674,18 +1761,36 @@ final class AppState: ObservableObject {
 
         let relay = MW3StreamRelay(opID: opID)
         let deliverMW3Lines: @MainActor ([String]) -> Void = { [weak self] batch in
-            guard let self,
-                  Self.mw3CanDeliverOutput(
-                      opID: opID,
-                      activeOpID: self.mw3ActiveOpID,
-                      latestOpID: self.mw3DownloadOpID,
-                      hasProcess: self.mw3DownloadProcess != nil,
-                      retiredOpIDs: self.mw3RetiredOpIDs,
-                      cancellingOpIDs: self.mw3CancellingOpIDs
-                  ) else { return }
+            guard let self else { return }
+            let allowFull = Self.mw3CanDeliverOutput(
+                opID: opID,
+                activeOpID: self.mw3ActiveOpID,
+                latestOpID: self.mw3DownloadOpID,
+                hasProcess: self.mw3DownloadProcess != nil,
+                retiredOpIDs: self.mw3RetiredOpIDs,
+                cancellingOpIDs: self.mw3CancellingOpIDs
+            )
+            let allowCancelError = !allowFull && Self.mw3CanDeliverCancelError(
+                opID: opID,
+                activeOpID: self.mw3ActiveOpID,
+                latestOpID: self.mw3DownloadOpID,
+                hasProcess: self.mw3DownloadProcess != nil,
+                retiredOpIDs: self.mw3RetiredOpIDs,
+                cancellingOpIDs: self.mw3CancellingOpIDs
+            )
+            guard allowFull || allowCancelError else { return }
             for rawLine in batch {
                 let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !line.isEmpty else { continue }
+                if allowCancelError {
+                    if line.hasPrefix("ERROR: ") {
+                        let msg = String(line.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !msg.isEmpty else { continue }
+                        self.logStore.append(line)
+                        self.mw3DownloadError = msg
+                    }
+                    continue
+                }
                 if line.hasPrefix("MW3_EVENT|") {
                     self.handleMW3Event(line)
                 } else if line.hasPrefix("==> ") {
@@ -1696,7 +1801,8 @@ final class AppState: ObservableObject {
                         self.mw3Download = dl
                     }
                 } else if line.hasPrefix("ERROR: ") {
-                    let msg = String(line.dropFirst(7))
+                    let msg = String(line.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !msg.isEmpty else { continue }
                     self.logStore.append(line)
                     self.mw3DownloadError = msg
                 }
@@ -1719,7 +1825,9 @@ final class AppState: ObservableObject {
                 self.mw3CancelKillTask?.cancel()
                 self.mw3CancelKillTask = nil
                 // Deliver final drained output strictly BEFORE retiring/clearing operation state (M12).
-                if !wasCancelled && !tail.isEmpty { deliverMW3Lines(tail) }
+                // Cancelled operations still surface non-empty cleanup ERROR lines (H7-A) without
+                // resurrecting progress or auth prompts.
+                if !tail.isEmpty { deliverMW3Lines(tail) }
                 // Permanently invalidate this operation ID so no late queued delivery can mutate finished state.
                 self.mw3RetiredOpIDs.insert(opID)
                 self.mw3ActiveOpID = nil

@@ -198,13 +198,13 @@ struct PlutoniumGameRow: View {
                     .font(.system(size: 11))
                     .opacity(0.65)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-            if folderUsable && game == .iw5 && !isDownloadingMW3 {
-                Label("Look for Survival in the community server list.", systemImage: "info.circle")
-                    .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
-                    .font(.system(size: 11))
-                    .opacity(0.7)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let avoid = game.avoid {
+                    Label(avoid, systemImage: "exclamationmark.triangle.fill")
+                        .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .foregroundStyle(.white)

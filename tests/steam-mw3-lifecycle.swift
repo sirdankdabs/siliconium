@@ -58,11 +58,19 @@ struct SteamMW3LifecycleTests {
             writeLE16(&bytes, at: peOff + 6, numSections)
             writeLE16(&bytes, at: peOff + 20, optSize)
             writeLE16(&bytes, at: peOff + 24, optMagic)
+            if optSize >= 96 && peOff + 24 + 64 <= bytes.count {
+                let optOff = peOff + 24
+                let secTableEnd = optOff + Int(optSize) + Int(numSections) * 40
+                let sizeOfHeaders = max(secTableEnd, min(Int(rawPtr), bytes.count))
+                writeLE32(&bytes, at: optOff + 56, UInt32(bytes.count))      // SizeOfImage
+                writeLE32(&bytes, at: optOff + 60, UInt32(sizeOfHeaders))    // SizeOfHeaders
+            }
         }
         let secOff = peOff + 24 + Int(optSize)
         if numSections >= 1 && secOff + 40 <= bytes.count {
             let name: [UInt8] = Array(".text\0\0\0".utf8)
             for i in 0..<8 { bytes[secOff + i] = name[i] }
+            writeLE32(&bytes, at: secOff + 8, rawSize)  // VirtualSize
             writeLE32(&bytes, at: secOff + 16, rawSize)
             writeLE32(&bytes, at: secOff + 20, rawPtr)
         }
@@ -235,6 +243,11 @@ struct SteamMW3LifecycleTests {
         try makePE32(size: 2048, numSections: 1, optSize: 224, rawPtr: 512, rawSize: 512).write(to: goodPE)
         precondition(AppState.isValidPE32(goodPE), "must accept valid 32-bit PE32")
 
+        // M14-A negative: PE32 with a zeroed section header (rawSize == 0, virtSize == 0) must be rejected
+        let zeroedSec = dir.appendingPathComponent("zeroed-sec.dll")
+        try makePE32(size: 2048, numSections: 1, optSize: 224, rawPtr: 512, rawSize: 0).write(to: zeroedSec)
+        precondition(!AppState.isValidPE32(zeroedSec), "M14-A: must reject PE32 with zeroed section header")
+
         // ZIP / IWD negative & positive cases
         let fakeEOCD = dir.appendingPathComponent("fake-eocd.iwd")
         try makeFakeEOCDWithoutCentralDir().write(to: fakeEOCD)
@@ -264,6 +277,21 @@ struct SteamMW3LifecycleTests {
         try ff.write(to: zoneDir.appendingPathComponent("so_survival_mp_dome.ff"))
 
         precondition(AppState.checkIW5Problem(iw5) == nil, "complete valid IW5 folder must pass checkIW5Problem")
+
+        // Real MW3 22-byte empty ZIP patch placeholders (e.g. iw_24.iwd, localized_english_iw04.iwd) must be accepted
+        let officialEmptyZip = Data([0x50, 0x4B, 0x05, 0x06] + Array(repeating: UInt8(0), count: 18))
+        try officialEmptyZip.write(to: mainDir.appendingPathComponent("iw_24.iwd"))
+        try officialEmptyZip.write(to: mainDir.appendingPathComponent("localized_english_iw04.iwd"))
+        precondition(AppState.checkIW5Problem(iw5) == nil, "official 22-byte empty ZIP patch .iwd files must pass checkIW5Problem")
+        // Reject malformed >22-byte 0-entry ZIP even with allowEmpty: true
+        precondition(!AppState.isValidIWDArchive(emptyZip, allowEmpty: true), "malformed 52-byte 0-entry ZIP must still be rejected")
+        try FileManager.default.removeItem(at: mainDir.appendingPathComponent("iw_24.iwd"))
+        try FileManager.default.removeItem(at: mainDir.appendingPathComponent("localized_english_iw04.iwd"))
+
+        // M14-A negative: one valid Survival FastFile followed by a corrupted Survival FastFile must fail
+        try Data("NOT_A_FASTFILE".utf8).write(to: zoneDir.appendingPathComponent("so_survival_mp_seatown.ff"))
+        precondition(AppState.checkIW5Problem(iw5) != nil, "M14-A: corrupted second Survival FastFile must fail checkIW5Problem")
+        try FileManager.default.removeItem(at: zoneDir.appendingPathComponent("so_survival_mp_seatown.ff"))
 
         // Corrupt second archive iw_01.iwd with fake EOCD (no central dir) MUST fail checkIW5Problem
         try makeFakeEOCDWithoutCentralDir().write(to: mainDir.appendingPathComponent("iw_01.iwd"))

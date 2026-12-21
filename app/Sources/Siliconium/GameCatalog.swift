@@ -96,6 +96,7 @@ enum Game: String, CaseIterable, Identifiable {
     var avoid: String? {
         switch self {
         case .bo2: "Turn off Depth of Field in the game to prevent slowdowns on Mac."
+        case .iw5: "Requires the 32-bit version (not Steam's 64-bit update)."
         default: nil
         }
     }

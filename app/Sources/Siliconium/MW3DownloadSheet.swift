@@ -1,5 +1,6 @@
 import AppKit
 import CoreImage.CIFilterBuiltins
+import CryptoKit
 import Darwin
 import SwiftUI
 
@@ -663,18 +664,255 @@ struct MW3DownloadSheet: View {
         guard lstat(path, &st) == 0 else { return 0 }
         guard (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == expectedUID else { return 0 }
         let fileSize = Int64(max(0, st.st_size))
-        if fileSize < 4096 {
-            return fileSize
+        if fileSize <= 0 {
+            return 0
         }
         let alloc = Int64(max(0, st.st_blocks)) * 512
         return alloc > 0 ? min(fileSize, alloc) : 0
+    }
+
+    nonisolated private static func readVarint(_ data: Data, _ pos: inout Int) -> UInt64? {
+        var result: UInt64 = 0
+        var shift: UInt64 = 0
+        while pos < data.count {
+            let b = data[pos]
+            pos += 1
+            result |= UInt64(b & 0x7F) << shift
+            if (b & 0x80) == 0 {
+                return result
+            }
+            shift += 7
+            if shift > 63 { return nil }
+        }
+        return nil
+    }
+
+    nonisolated private static func skipProtoField(_ data: Data, _ pos: inout Int, wireType: UInt64) -> Bool {
+        switch wireType {
+        case 0:
+            return readVarint(data, &pos) != nil
+        case 1:
+            guard pos + 8 <= data.count else { return false }
+            pos += 8
+            return true
+        case 2:
+            guard let ln = readVarint(data, &pos), ln <= UInt64(data.count - pos) else { return false }
+            pos += Int(ln)
+            return true
+        case 5:
+            guard pos + 4 <= data.count else { return false }
+            pos += 4
+            return true
+        default:
+            return false
+        }
+    }
+
+    nonisolated private static func normalizeManifestRelPath(_ raw: String) -> String? {
+        var rel = raw.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: .whitespacesAndNewlines)
+        while rel.hasPrefix("./") {
+            rel.removeFirst(2)
+        }
+        guard !rel.isEmpty, !rel.hasPrefix("/"), !rel.contains("\0") else { return nil }
+        let parts = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return nil }
+        return parts.joined(separator: "/")
+    }
+
+    nonisolated private static func parseManifestFiles(
+        manifestPath: String,
+        expectedDepotID: String,
+        expectedManifestID: String,
+        expectedUID: uid_t
+    ) -> [(rel: String, size: Int64)]? {
+        guard isOwnedRegularFile(manifestPath, expectedUID: expectedUID),
+              isOwnedRegularFile(manifestPath + ".sha", expectedUID: expectedUID),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
+              !data.isEmpty,
+              let shaData = try? Data(contentsOf: URL(fileURLWithPath: manifestPath + ".sha")),
+              shaData.count == 20 else {
+            return nil
+        }
+        let digest = Data(Insecure.SHA1.hash(data: data))
+        guard digest == shaData else { return nil }
+
+        func readLE32(_ offset: Int) -> UInt32 {
+            UInt32(data[offset])
+                | (UInt32(data[offset + 1]) << 8)
+                | (UInt32(data[offset + 2]) << 16)
+                | (UInt32(data[offset + 3]) << 24)
+        }
+
+        var pos = 0
+        let n = data.count
+        var payloadSlice: Data?
+        var metaSlice: Data?
+        var sawSig = false
+        var sawEOF = false
+
+        while pos + 4 <= n {
+            let magic = readLE32(pos)
+            pos += 4
+            if magic == 0x32C415AB {
+                sawEOF = true
+                break
+            }
+            guard pos + 4 <= n else { return nil }
+            let ln = Int(readLE32(pos))
+            pos += 4
+            guard ln >= 0, pos + ln <= n else { return nil }
+            let chunk = Data(data[pos ..< (pos + ln)])
+            pos += ln
+            switch magic {
+            case 0x71F617D0:
+                guard payloadSlice == nil else { return nil }
+                payloadSlice = chunk
+            case 0x1F4812BE:
+                guard metaSlice == nil else { return nil }
+                metaSlice = chunk
+            case 0x1B81B817:
+                guard !sawSig else { return nil }
+                sawSig = true
+            default:
+                return nil
+            }
+        }
+        guard let payload = payloadSlice, let meta = metaSlice, sawSig, sawEOF, pos == n else {
+            return nil
+        }
+
+        var mpos = 0
+        var depotID: UInt64 = 0
+        var manifestGID: UInt64 = 0
+        var filenamesEncrypted: UInt64 = 0
+        while mpos < meta.count {
+            guard let tag = readVarint(meta, &mpos) else { return nil }
+            let fnum = tag >> 3
+            let wtype = tag & 7
+            if wtype == 0 {
+                guard let val = readVarint(meta, &mpos) else { return nil }
+                if fnum == 1 { depotID = val }
+                else if fnum == 2 { manifestGID = val }
+                else if fnum == 4 { filenamesEncrypted = val }
+            } else if !skipProtoField(meta, &mpos, wireType: wtype) {
+                return nil
+            }
+        }
+        guard filenamesEncrypted == 0,
+              String(depotID) == expectedDepotID,
+              String(manifestGID) == expectedManifestID else {
+            return nil
+        }
+
+        var files: [(rel: String, size: Int64)] = []
+        var ppos = 0
+        while ppos < payload.count {
+            guard let tag = readVarint(payload, &ppos) else { return nil }
+            let fnum = tag >> 3
+            let wtype = tag & 7
+            if fnum == 1 && wtype == 2 {
+                guard let ln = readVarint(payload, &ppos), ln <= UInt64(payload.count - ppos) else { return nil }
+                let entryData = Data(payload[ppos ..< (ppos + Int(ln))])
+                ppos += Int(ln)
+                var epos = 0
+                var fname = ""
+                var fsize: UInt64 = 0
+                var fflags: UInt64 = 0
+                while epos < entryData.count {
+                    guard let etag = readVarint(entryData, &epos) else { return nil }
+                    let efnum = etag >> 3
+                    let ewtype = etag & 7
+                    if efnum == 1 && ewtype == 2 {
+                        guard let fln = readVarint(entryData, &epos), fln <= UInt64(entryData.count - epos) else { return nil }
+                        guard let decoded = String(data: entryData[epos ..< (epos + Int(fln))], encoding: .utf8) else { return nil }
+                        fname = decoded
+                        epos += Int(fln)
+                    } else if efnum == 2 && ewtype == 0 {
+                        guard let v = readVarint(entryData, &epos) else { return nil }
+                        fsize = v
+                    } else if efnum == 3 && ewtype == 0 {
+                        guard let v = readVarint(entryData, &epos) else { return nil }
+                        fflags = v
+                    } else if !skipProtoField(entryData, &epos, wireType: ewtype) {
+                        return nil
+                    }
+                }
+                if (fflags & (0x40 | 0x200)) != 0 {
+                    continue
+                }
+                guard let rel = normalizeManifestRelPath(fname) else { return nil }
+                files.append((rel: rel, size: Int64(min(fsize, UInt64(Int64.max)))))
+            } else if !skipProtoField(payload, &ppos, wireType: wtype) {
+                return nil
+            }
+        }
+        return files.isEmpty ? nil : files
+    }
+
+    nonisolated private static func volumeLacksHardlinks(at path: String) -> Bool {
+        var url = URL(fileURLWithPath: path)
+        let fm = FileManager.default
+        while !fm.fileExists(atPath: url.path) {
+            let parent = url.deletingLastPathComponent()
+            if parent.path == url.path { break }
+            url = parent
+        }
+        var sfs = statfs()
+        guard statfs(url.path, &sfs) == 0 else { return false }
+        let fsName = withUnsafePointer(to: &sfs.f_fstypename) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MFSTYPENAMELEN)) {
+                String(cString: $0).lowercased()
+            }
+        }
+        return fsName == "exfat" || fsName == "msdos" || fsName == "fat32" || fsName == "smbfs"
+    }
+
+    nonisolated private static func copyRollbackReserveBytes(
+        installURL: URL,
+        manifestRelPaths: [String]
+    ) -> Int64 {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: installURL.path), volumeLacksHardlinks(at: installURL.path) else {
+            return 0
+        }
+        let maxCap = depot1Bytes + depot2Bytes
+        var total: Int64 = 0
+        if !manifestRelPaths.isEmpty {
+            for rel in manifestRelPaths {
+                let p = installURL.appendingPathComponent(rel).path
+                var st = stat()
+                if lstat(p, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 {
+                    total += Int64(st.st_size)
+                }
+            }
+        } else {
+            var stack: [(URL, Bool)] = [(installURL, true)]
+            while let (cur, isRoot) = stack.popLast() {
+                guard let names = try? fm.contentsOfDirectory(atPath: cur.path) else { continue }
+                for name in names {
+                    if isRoot && name == stageDirName { continue }
+                    let child = cur.appendingPathComponent(name)
+                    var st = stat()
+                    guard lstat(child.path, &st) == 0 else { continue }
+                    let ft = st.st_mode & S_IFMT
+                    if ft == S_IFLNK { continue }
+                    if ft == S_IFDIR {
+                        stack.append((child, false))
+                    } else if ft == S_IFREG && st.st_size > 0 {
+                        total += Int64(st.st_size)
+                    }
+                }
+            }
+        }
+        return min(maxCap, total)
     }
 
     nonisolated static func inspectStageSpace(for installPath: String, revalidate: Bool) -> StageSpaceSummary {
         let trimmed = installPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .fresh }
 
-        let stageURL = URL(fileURLWithPath: trimmed).appendingPathComponent(stageDirName)
+        let installURL = URL(fileURLWithPath: trimmed)
+        let stageURL = installURL.appendingPathComponent(stageDirName)
         guard !hasSymlinkAncestor(stageURL.path) else { return .fresh }
         let myUID = getuid()
         var stDir = stat()
@@ -684,7 +922,18 @@ struct MW3DownloadSheet: View {
             return .fresh
         }
         let ownerPath = stageURL.appendingPathComponent(stageOwnerFile).path
-        guard isOwnedRegularFile(ownerPath, expectedUID: myUID) else {
+        guard isOwnedRegularFile(ownerPath, expectedUID: myUID),
+              let ownerRaw = try? Data(contentsOf: URL(fileURLWithPath: ownerPath)),
+              let ownerObj = try? JSONSerialization.jsonObject(with: ownerRaw) as? [String: Any],
+              ownerObj["owner"] as? String == "siliconium-mw3-stage",
+              (ownerObj["uid"] as? NSNumber)?.uint32Value == myUID,
+              let recordedInstall = ownerObj["install_dir"] as? String,
+              !recordedInstall.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .fresh
+        }
+        let recordedReal = URL(fileURLWithPath: recordedInstall).resolvingSymlinksInPath().path
+        let stageParentReal = stageURL.deletingLastPathComponent().resolvingSymlinksInPath().path
+        guard recordedReal == stageParentReal else {
             return .fresh
         }
 
@@ -692,7 +941,6 @@ struct MW3DownloadSheet: View {
         var doneDepots: [String: String] = [:]
         var inProgress: Set<String> = []
         var lastVerifyFailed = false
-        var depotBytesMap: [String: Int64] = [:]
 
         let stateURL = stageURL.appendingPathComponent(stateFile)
         if isOwnedRegularFile(stateURL.path, expectedUID: myUID),
@@ -707,13 +955,6 @@ struct MW3DownloadSheet: View {
             if let lvf = obj["last_verify_failed"] as? Bool {
                 lastVerifyFailed = lvf
             }
-            if let dbm = obj["depot_bytes"] as? [String: Any] {
-                for (k, v) in dbm {
-                    if let n = v as? NSNumber {
-                        depotBytesMap[k] = n.int64Value
-                    }
-                }
-            }
         }
 
         let manifestDir = stageURL.appendingPathComponent(".DepotDownloader")
@@ -723,32 +964,78 @@ struct MW3DownloadSheet: View {
             (depot2ID, depot2Manifest, depot2Bytes),
         ]
 
-        var completedCount = 0
-        var completedAllocatedEstimate: Int64 = 0
-        var grossPending: Int64 = 0
-
+        // Parse available pinned manifests and verify actual staged files for completed depots
+        // so Swift matches Python's build_download_queue() & compute_staged_reusable_bytes().
+        var parsedManifests: [String: [(rel: String, size: Int64)]] = [:]
         for dep in depots {
             let manPath = manifestDir.appendingPathComponent("\(dep.id)_\(dep.manifest).manifest").path
-            let shaPath = manPath + ".sha"
-            let hasManifest = isOwnedRegularFile(manPath, expectedUID: myUID) && isOwnedRegularFile(shaPath, expectedUID: myUID)
-            let isDone = !revalidate &&
-                !lastVerifyFailed &&
-                !inProgress.contains(dep.id) &&
-                doneDepots[dep.id] == dep.manifest &&
-                hasManifest
-            if isDone {
-                completedCount += 1
-                completedAllocatedEstimate += depotBytesMap[dep.id] ?? dep.est
-            } else {
-                grossPending += dep.est
+            if let entries = parseManifestFiles(
+                manifestPath: manPath,
+                expectedDepotID: dep.id,
+                expectedManifestID: dep.manifest,
+                expectedUID: myUID
+            ) {
+                parsedManifests[dep.id] = entries
             }
         }
 
-        // Sum non-sparse, non-temp, owned regular staged files inside stage_dir (no symlinks).
+        var completedCount = 0
+        var grossPending: Int64 = 0
+        var pendingDepots: [(id: String, manifest: String, est: Int64)] = []
+        var completedPaths: Set<String> = []
+
+        for dep in depots {
+            let stateClaimsDone = !revalidate &&
+                !lastVerifyFailed &&
+                !inProgress.contains(dep.id) &&
+                doneDepots[dep.id] == dep.manifest
+
+            var verifiedComplete = false
+            if stateClaimsDone, let entries = parsedManifests[dep.id] {
+                verifiedComplete = true
+                for entry in entries {
+                    let fpath = stageURL.appendingPathComponent(entry.rel).path
+                    var fst = stat()
+                    guard lstat(fpath, &fst) == 0,
+                          (fst.st_mode & S_IFMT) == S_IFREG,
+                          fst.st_uid == myUID,
+                          Int64(fst.st_size) == entry.size,
+                          (entry.size == 0 || fst.st_blocks > 0) else {
+                        verifiedComplete = false
+                        break
+                    }
+                }
+            }
+
+            if verifiedComplete, let entries = parsedManifests[dep.id] {
+                completedCount += 1
+                for entry in entries {
+                    completedPaths.insert(entry.rel.lowercased())
+                }
+            } else {
+                grossPending += dep.est
+                pendingDepots.append(dep)
+            }
+        }
+
+        var pendingManifestFiles: [String: (rel: String, size: Int64)] = [:]
+        var allPendingHaveManifests = !pendingDepots.isEmpty
+        for dep in pendingDepots {
+            if let entries = parsedManifests[dep.id] {
+                for entry in entries {
+                    pendingManifestFiles[entry.rel.lowercased()] = entry
+                }
+            } else {
+                allPendingHaveManifests = false
+            }
+        }
+
+        // Sum total non-sparse, non-temp, owned regular staged files for resumability detection.
         var totalStagedAllocated: Int64 = 0
+        var fallbackReusable: Int64 = 0
         let controlFiles: Set<String> = [stateFile, stageOwnerFile, mergeJournalFile]
-        var stack: [(URL, Bool)] = [(stageURL, true)]
-        while let (curURL, isRoot) = stack.popLast() {
+        var stack: [(URL, String, Bool)] = [(stageURL, "", true)]
+        while let (curURL, relRoot, isRoot) = stack.popLast() {
             guard let names = try? fm.contentsOfDirectory(atPath: curURL.path) else { continue }
             for name in names {
                 if isRoot && (name == ".DepotDownloader" || name == rollbackDirName || controlFiles.contains(name)) {
@@ -764,25 +1051,47 @@ struct MW3DownloadSheet: View {
                 if ftype == S_IFLNK || st.st_uid != myUID {
                     continue
                 }
+                let childRel = relRoot.isEmpty ? name : "\(relRoot)/\(name)"
                 if ftype == S_IFDIR {
-                    stack.append((childURL, false))
+                    stack.append((childURL, childRel, false))
                 } else if ftype == S_IFREG {
-                    totalStagedAllocated += allocatedFileBytes(childURL.path, expectedUID: myUID)
+                    let alloc = allocatedFileBytes(childURL.path, expectedUID: myUID)
+                    totalStagedAllocated += alloc
+                    let lowRel = childRel.lowercased()
+                    if completedPaths.contains(lowRel) && pendingManifestFiles[lowRel] == nil {
+                        continue
+                    }
+                    if let expected = pendingManifestFiles[lowRel] {
+                        fallbackReusable += min(expected.size, alloc)
+                    } else {
+                        fallbackReusable += alloc
+                    }
                 }
             }
         }
 
-        // Credit ONLY reusable bytes belonging to pending depots (never double-crediting completed depots).
         let reusableForPending: Int64
         if grossPending == 0 {
             reusableForPending = 0
-        } else if completedCount == 0 {
-            reusableForPending = min(grossPending, totalStagedAllocated)
+        } else if allPendingHaveManifests && !pendingManifestFiles.isEmpty {
+            var exactReusable: Int64 = 0
+            for (_, entry) in pendingManifestFiles {
+                let alloc = allocatedFileBytes(stageURL.appendingPathComponent(entry.rel).path, expectedUID: myUID)
+                exactReusable += min(entry.size, alloc)
+            }
+            reusableForPending = min(grossPending, exactReusable)
         } else {
-            reusableForPending = min(grossPending, max(0, totalStagedAllocated - completedAllocatedEstimate))
+            reusableForPending = min(grossPending, fallbackReusable)
         }
 
-        let required = incrementalRequiredBytes(grossPending: grossPending, reusableStaged: reusableForPending)
+        var allManifestRels: [String] = []
+        for dep in depots {
+            if let entries = parsedManifests[dep.id] {
+                allManifestRels.append(contentsOf: entries.map(\.rel))
+            }
+        }
+        let copyRollback = copyRollbackReserveBytes(installURL: installURL, manifestRelPaths: allManifestRels)
+        let required = incrementalRequiredBytes(grossPending: grossPending, reusableStaged: reusableForPending) + copyRollback
         return StageSpaceSummary(
             hasOwnedStage: true,
             completedDepots: completedCount,
