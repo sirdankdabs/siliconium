@@ -5,18 +5,18 @@
 ### DX12 latency, shaders, and Wine 12 runtime
 
 - **Lower input latency across DX12 games:** Added Siliconium Metal Reflex frame pacing with real GPU timing, active-window low-latency boost, automatic Frame Generation handoff, and live latency reporting across Black Ops 7, Black Ops 6, Modern Warfare 4, Cold War, MW2019, and Warzone (including Rosetta Metal 3 support). On an M1 Pro (16 GB), in-game latency dropped from 56 ms to 39 ms (-30%) in Black Ops 7 and from 127 ms to 79 ms (-38%) in Modern Warfare 4 with smoother 1% and 0.1% lows.
-- **Black Ops 7 and Modern Warfare 4 shader optimizations:** Added Apple Silicon shader optimizations and isolated shader caches across all DX12 games. On an M1 Pro, Black Ops 7 gained +4.8% FPS (+8.2% with Frame Generation on) and cut cold map load times from 85 s to 62 s, while Modern Warfare 4 gained +1.3% FPS and used ~440 MiB less memory.
+- **Black Ops 7 and Modern Warfare 4 shader optimizations:** Added Apple Silicon shader optimizations and collision-free shader cache isolation across all DX12 games. On an M1 Pro, Black Ops 7 gained +4.8% FPS (+8.2% with Frame Generation on) and cut cold map load times from 85 s to 62 s, while Modern Warfare 4 gained +1.3% FPS and used ~440 MiB less memory.
 - **CrossArch Wine 12 runtime update (`build8`):** Updated the CrossArch Wine 12 runtime for much lower background CPU overhead, smoother mouse and controller input, cleaner audio timing, and faster networking across all CrossArch titles.
-- **Fullscreen Cmd+Tab recovery:** Improved direct fullscreen display recovery after Cmd+Tab across all DX12 games so sessions stay in direct display mode instead of falling back to composited output.
+- **Fullscreen Cmd+Tab recovery:** Improved fullscreen direct display recovery after Cmd+Tab on ARM64 CrossArch DX12 games so sessions are less likely to fall back to composited output.
 
 ### Controllers and Steam Library
 
-- **Modern Warfare 4 controller fix:** Disabled bundled `GameInputRedist.dll` by default so PlayStation and other controllers use Direct XInput just like Black Ops 6 and Black Ops 7, and fixed automatic controller aiming so it enables cleanly on existing installs too.
-- **Open Steam Console:** Added an **Open Steam Console** button next to **Open Steam** in the Steam Library to open Steam straight to its Console tab whether Steam is already running or not.
+- **Modern Warfare 4 controller fix:** Disabled bundled `GameInputRedist.dll` by default so PlayStation and other controllers use Direct XInput just like Black Ops 6 and Black Ops 7, and updated per-profile automatic aiming so new profiles enable controller aiming once when a gamepad is connected without overwriting existing Mouse & Keyboard preferences.
+- **Open Steam Console:** Added an **Open Steam Console** button next to **Open Steam** in the Steam Library to open Steam straight to its Console tab whether Steam is already running or not, with startup readiness handling and clear error reporting.
 
 ### Classic games and frame-rate controls
 
-- **Classic D3D9, DX11, and Rosetta responsiveness:** Boosted classic graphics and Rosetta runtime thread priority across classic games, including launches through Battle.net and CB Launcher.
+- **Classic D3D9, DX11, and Rosetta responsiveness:** Boosted classic graphics and Rosetta runtime thread priority on direct classic launches, including launches through Battle.net and CB Launcher.
 - **CoD 1, United Offensive, and COD1Plus:** Updated WineMetalGL to 4.9.1 with smoother pacing, better resize handling, and updated shader cache keying while keeping direct display output, 1x scaling, and right-stick look.
 - **Rosetta mouse input and `40` FPS preset:** Refined raw mouse fallback and focus priority under Rosetta, and added a `40` FPS option for ProMotion / VRR displays alongside `60`, `80`, `120`, `160`, and `240` FPS.
 

@@ -1587,9 +1587,10 @@ struct SteamLibraryView: View {
                     Check(done: signedIn, title: "Signed in to Steam",
                           detail: "Sign in with your Steam account and tick Remember me, so Siliconium can open Steam in the background.") {
                         HStack {
-                            Button("Open Steam") { state.openSteamLibrary() }.disabled(!steamInstalled)
+                            Button("Open Steam") { state.openSteamLibrary() }
+                                .disabled(!steamInstalled || !state.canOpenSteam)
                             Button("Open Steam Console") { state.openSteamConsole() }
-                                .disabled(!steamInstalled)
+                                .disabled(!steamInstalled || !state.canOpenSteamConsole)
                                 .help("Open Steam directly to its Console tab")
                             quitSteamButton
                         }
@@ -1602,9 +1603,11 @@ struct SteamLibraryView: View {
                     Button { state.openSteamLibrary() } label: {
                         Label("Open Steam", systemImage: "arrow.up.forward.app")
                     }
+                    .disabled(!state.canOpenSteam)
                     Button { state.openSteamConsole() } label: {
                         Label("Open Steam Console", systemImage: "terminal")
                     }
+                    .disabled(!state.canOpenSteamConsole)
                     .help("Open Steam directly to its Console tab")
                     quitSteamButton
                     Button { state.syncSteamOwnership() } label: {

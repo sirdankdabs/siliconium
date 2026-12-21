@@ -124,7 +124,7 @@ mkdir -p "$cw_m4_kit/payload/dx12"
   unset SIL_VRAM_BUDGET_MB
   MOCK_MEM=$((16*GB)) COLDWAR_BC_STAGE_MASK="cs,fs" COLDWAR_MTLFX_REACTIVE_MODE=1 coldwar_graphics
   test "${SIL_BC_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}" = "cs,fs/1"
-  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbmcs_fs.rgb0
+  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbm104.rgb0
   COLDWAR_STAGE_BC=0 COLDWAR_MTLFX_REACTIVE_MODE=off COLDWAR_D3DM_RGB32_TYPED_BUFFERS=1 coldwar_graphics
   test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}" = "1/<unset>/<unset>"
   test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.rgb1

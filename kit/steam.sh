@@ -511,8 +511,91 @@ start_steam() {
   (cd "$steamdir" && nohup "$wine" Steam.exe -cef-disable-gpu -cef-disable-gpu-compositing \
     -cef-disable-sandbox "$@" > "$home/logs/steam.log" 2>&1 &)
 }
+start_steam_checked() {
+  local pid rc=0 i tries=${SIL_STEAM_START_CHECK_TRIES:-6} step_s=${SIL_STEAM_START_CHECK_STEP:-0.1}
+  sil_ext_sync_prefix "$WINEPREFIX" "$wine"
+  configure_ds4_xinput || printf '%s\n' 'Warning: could not set up PlayStation controller XInput mapping.' >&2
+  restore_overlay_dlls
+  relay_setup
+  refresh_packageinfo_if_stale
+  (
+    cd "$steamdir" || exit 1
+    trap '' HUP
+    exec "$wine" Steam.exe -cef-disable-gpu -cef-disable-gpu-compositing \
+      -cef-disable-sandbox "$@"
+  ) < /dev/null > "$home/logs/steam.log" 2>&1 &
+  pid=$!
+  for ((i = 0; i < tries; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" || rc=$?
+      [ "$rc" -eq 0 ] && return 0
+      die "Could not start Steam for Windows (exit $rc). See logs/steam.log."
+    fi
+    sleep "$step_s"
+  done
+  return 0
+}
 # a URL or command for the Steam that is open (or a new one)
 steam_cmd() { (cd "$steamdir" && "$wine" Steam.exe "$@" > /dev/null 2>&1 &); }
+steam_cmd_checked() {
+  local pid rc=0 i tries=${SIL_STEAM_CMD_CHECK_TRIES:-20} step_s=${SIL_STEAM_CMD_CHECK_STEP:-0.1}
+  local cmd_log="$home/logs/steam-console.log"
+  (
+    cd "$steamdir" || exit 1
+    trap '' HUP
+    exec "$wine" Steam.exe "$@"
+  ) < /dev/null > "$cmd_log" 2>&1 &
+  pid=$!
+  for ((i = 0; i < tries; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" || rc=$?
+      [ "$rc" -eq 0 ] && return 0
+      die "Could not open Steam Console (exit $rc). See logs/steam-console.log."
+    fi
+    sleep "$step_s"
+  done
+  return 0
+}
+wait_steam_console_ipc() {
+  local tries=${SIL_STEAM_CONSOLE_WAIT_TRIES:-20} step_s=${SIL_STEAM_CONSOLE_WAIT_STEP:-0.25} i
+  for ((i = 0; i < tries; i++)); do
+    running || return 1
+    steam_logged_on && return 0
+    sleep "$step_s"
+  done
+  running || return 1
+  steam_logged_on && return 0
+  return 2
+}
+open_steam_console() {
+  local wait_rc=0 grace=${SIL_STEAM_CONSOLE_IPC_GRACE:-1}
+  need_engine
+  need_steam
+  if running; then
+    if ! steam_logged_on; then
+      step "Waiting for Steam to finish starting..."
+      wait_steam_console_ipc || wait_rc=$?
+      if [ "$wait_rc" -eq 0 ]; then
+        [ "$grace" = 0 ] || sleep "$grace"
+        if running; then
+          sil_ext_sync_prefix "$WINEPREFIX" "$wine"
+          steam_cmd_checked -console steam://open/console
+        else
+          start_steam_checked -console steam://open/console
+        fi
+      elif [ "$wait_rc" -eq 1 ]; then
+        start_steam_checked -console steam://open/console
+      else
+        die "Steam is still starting up or waiting for you to sign in. Finish signing in to Steam, then try Open Steam Console again."
+      fi
+    else
+      sil_ext_sync_prefix "$WINEPREFIX" "$wine"
+      steam_cmd_checked -console steam://open/console
+    fi
+  else
+    start_steam_checked -console steam://open/console
+  fi
+}
 # Steam may be saving data or waiting for the player. Never kill a server
 # shared by Steam, its helpers and a running game to complete maintenance.
 shutdown_steam() {
@@ -557,6 +640,7 @@ ensure_running() {
   if [ "$started" = 1 ] && [ -z "${1:-}" ]; then sleep 2; fi
   return 0
 }
+need_engine() { [ -x "$wine" ] || die "Siliconium engine is not installed: install the Siliconium engine first"; }
 need_steam() { [ -f "$steamdir/Steam.exe" ] || die "Steam is not installed: press Install Steam first"; }
 
 # Owned AppIDs from Steam's local appcache/packageinfo.vdf (sets owned_known=0|1
@@ -637,6 +721,7 @@ setup)
   running || start_steam
   ;;
 open)
+  need_engine
   need_steam
   if running; then
     sil_ext_sync_prefix "$WINEPREFIX" "$wine"
@@ -646,13 +731,7 @@ open)
   fi
   ;;
 open-console|console)
-  need_steam
-  if running; then
-    sil_ext_sync_prefix "$WINEPREFIX" "$wine"
-    steam_cmd -console steam://open/console
-  else
-    start_steam -console steam://open/console
-  fi
+  open_steam_console
   ;;
 quit)
   need_steam

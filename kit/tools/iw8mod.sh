@@ -1941,6 +1941,11 @@ sil_iw8_crossarch_metal() {
   case "${D3DM_LOD_BIAS:-}" in 0|1) cache_suffix="${cache_suffix}.ldb${D3DM_LOD_BIAS}" ;; esac
   if [ "${IW8MOD_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
     declare -F sil_dx12_norm_mask >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
+    if [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}" ]; then
+      local eff_snm_tag=""
+      eff_snm_tag=$(sil_dx12_norm_mask "$SIL_SAMPLE_NAN_STAGE_MASK" stage3)
+      [ -n "$eff_snm_tag" ] && cache_suffix="${cache_suffix}.snm${eff_snm_tag}"
+    fi
     case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) cache_suffix="${cache_suffix}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
     case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) cache_suffix="${cache_suffix}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac
     case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) cache_suffix="${cache_suffix}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
@@ -2467,7 +2472,7 @@ REG
   fi
   local m4_opt_dylib="$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
   if [ "${IW8MOD_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] && [ -f "$m4_opt_dylib" ] &&
-     [ -n "${SIL_IR_UNALIGNED_TYPED:-}${SIL_IR_REDUCE_SINCOS:-}${SIL_IR_FLOAT_TO_UNORM:-}${SIL_IR_COHERENT_MASK:-}${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; then
+     [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}${SIL_IR_UNALIGNED_TYPED:-}${SIL_IR_REDUCE_SINCOS:-}${SIL_IR_FLOAT_TO_UNORM:-}${SIL_IR_COHERENT_MASK:-}${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; then
     iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$m4_opt_dylib"
     export SIL_METAL4_OPT_EXE="${SIL_METAL4_OPT_EXE:-ModernWarfare.exe}"
     export SIL_STAGE_BC="${SIL_STAGE_BC:-0}"

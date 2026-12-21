@@ -168,7 +168,7 @@ mkdir -p "$bo6_m4_kit/payload/dx12"
   [ "$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${SIL_BC_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}/$DIRHELPER_USER_DIR_SUFFIX" = "0/0x100/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0" ] || \
     fail "BO6 m4opt default mismatch: $DIRHELPER_USER_DIR_SUFFIX"
   MOCK_CPU="Apple M1 Pro" BO6_BC_STAGE_MASK="cs,fs" BO6_MTLFX_REACTIVE_MODE=1 bo6_graphics
-  [ "${SIL_BC_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}/$DIRHELPER_USER_DIR_SUFFIX" = "cs,fs/1/io.siliconium.bo6.crossarch.mtl1.bc1.sbmcs_fs.rgb0" ] || \
+  [ "${SIL_BC_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}/$DIRHELPER_USER_DIR_SUFFIX" = "cs,fs/1/io.siliconium.bo6.crossarch.mtl1.bc1.sbm104.rgb0" ] || \
     fail "BO6 custom stage mask mismatch: $DIRHELPER_USER_DIR_SUFFIX"
   MOCK_CPU="Apple M1 Pro" BO6_STAGE_BC=0 BO6_MTLFX_REACTIVE_MODE=off BO6_D3DM_RGB32_TYPED_BUFFERS=1 bo6_graphics
   [ "$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.rgb1" ] || \

@@ -79,32 +79,15 @@ coldwar_check_kit() {
     die "Import Apple GPTK 4 with CrossArchitecture in Cold War settings."
 }
 
-coldwar_norm_mask() {   # <raw_val> [mode: stage|sbm|compat]
-  declare -F sil_dx12_norm_mask >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
-  if declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
-    sil_dx12_norm_mask "${1:-}" "${2:-stage}"
-    return 0
+coldwar_norm_mask() {   # <raw_val> [mode: stage|stage3|sbm|compat]
+  if ! declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
+    if [ -f "${kit:-}/tools/dx12-common.sh" ]; then
+      . "$kit/tools/dx12-common.sh"
+    elif [ -f "${BASH_SOURCE[0]%/*}/dx12-common.sh" ]; then
+      . "${BASH_SOURCE[0]%/*}/dx12-common.sh"
+    fi
   fi
-  local raw=${1:-} mode=${2:-stage} s="" bitmask=510 fmt='%x\n'
-  [ "$mode" = "compat" ] && bitmask=1920
-  [ "$mode" = "stage3" ] && fmt='%03x\n'
-  s=${raw#"${raw%%[![:space:]]*}"}
-  s=${s%"${s##*[![:space:]]}"}
-  [ -n "$s" ] || return 0
-  local re_hex='^0[xX]([0-9a-fA-F]+)$' re_oct='^0([0-7]+)$' re_dec='^([1-9][0-9]*)$'
-  if [[ "$s" =~ $re_hex ]]; then
-    printf "$fmt" "$(( 16#${BASH_REMATCH[1]} & bitmask ))"
-  elif [ "$s" = "0" ]; then
-    printf "$fmt" 0
-  elif [[ "$s" =~ $re_oct ]]; then
-    printf "$fmt" "$(( 8#${BASH_REMATCH[1]} & bitmask ))"
-  elif [[ "$s" =~ $re_dec ]]; then
-    printf "$fmt" "$(( 10#${BASH_REMATCH[1]} & bitmask ))"
-  elif [ "$mode" = "compat" ]; then
-    printf '0\n'
-  else
-    printf '%s\n' "$s" | LC_ALL=C /usr/bin/tr 'A-Z,+| ' 'a-z____' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9_' | /usr/bin/cut -c1-16
-  fi
+  sil_dx12_norm_mask "${1:-}" "${2:-stage}"
 }
 
 coldwar_graphics() {
@@ -281,6 +264,11 @@ coldwar_graphics() {
   case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) suffix="${suffix}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
   case "${D3DM_LOD_BIAS:-}" in 0|1) suffix="${suffix}.ldb${D3DM_LOD_BIAS}" ;; esac
   if [ "$coldwar_eff_m4opt" = 1 ]; then
+    if [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}" ]; then
+      local eff_snm_tag=""
+      eff_snm_tag=$(coldwar_norm_mask "$SIL_SAMPLE_NAN_STAGE_MASK" stage3)
+      [ -n "$eff_snm_tag" ] && suffix="${suffix}.snm${eff_snm_tag}"
+    fi
     case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) suffix="${suffix}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
     case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) suffix="${suffix}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac
     case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) suffix="${suffix}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac

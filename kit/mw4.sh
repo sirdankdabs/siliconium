@@ -1927,6 +1927,11 @@ mw4_tune_profiles() {
 
   my @existing_audio = find_config_files('audio');
   my $profile_stamp = "$prefix/.sil-mw4-profile-preset-v1";
+  my $had_profile_stamp = (-e $profile_stamp || -l $profile_stamp) ? 1 : 0;
+  my $had_legacy_prefix_aim = (-e "$prefix/.sil-mw4-aim-auto-v1" || -l "$prefix/.sil-mw4-aim-auto-v1") ? 1 : 0;
+  my $aim_per_profile_marker = "$prefix/.sil-mw4-aim-per-profile-v1";
+  my $had_per_profile_marker = (-e $aim_per_profile_marker || -l $aim_per_profile_marker) ? 1 : 0;
+  my $had_earlier_prefix = ($had_profile_stamp || $had_legacy_prefix_aim || $previous ne '') ? 1 : 0;
   if ($perf_tune ne '0' && !-e $preset_v1 && !-e $profile_stamp && !-l $profile_stamp) {
     my $snap_audio = (ref($snap_data->{audio}) eq 'HASH') ? $snap_data->{audio} : undef;
     my (%old_audio, %new_audio, %direct_audio);
@@ -1958,17 +1963,47 @@ mw4_tune_profiles() {
     }
   }
 
-  # Decouple MW4_AIM_INPUT=auto from the one-shot preset/profile stamps and
-  # MW4_PERF_TUNE so existing prefixes, upgraders, and post-first-run profiles
-  # enable controller aiming once when a controller is connected without ever
-  # clobbering a later manual switch back to Mouse.
-  my $aim_auto_stamp = "$prefix/.sil-mw4-aim-auto-v1";
-  if ($aim_input eq 'auto' && $ctrl_connected && @existing_audio && !-e $aim_auto_stamp && !-l $aim_auto_stamp) {
-    my %aim_old = ('EnableGamepad@0' => 'false');
-    my %aim_new = ('EnableGamepad@0' => 'true');
-    if (update_files(\@existing_audio, {}, 1, \%aim_old, \%aim_new, undef)) {
-      atomic_write($aim_auto_stamp, "1\n");
+  # Track MW4_AIM_INPUT=auto per profile directory ($profile_dir/.sil-mw4-aim-auto-v1)
+  # so brand-new profiles (including Launch #1 -> Launch #2 deferral and second
+  # profiles in the same prefix) enable controller aiming once when a gamepad is
+  # connected, while preserving deliberate Mouse & Keyboard choices on existing
+  # profiles during upgrades from earlier releases.
+  my $preserve_existing_on_upgrade = (!$had_per_profile_marker && $had_earlier_prefix) ? 1 : 0;
+  my %audio_by_dir;
+  for my $fp (@existing_audio) {
+    (my $pdir = $fp) =~ s{/[^/]+$}{};
+    push @{$audio_by_dir{$pdir}}, $fp if $pdir ne '' && under_prefix($pdir) && -d $pdir;
+  }
+  for my $pdir (sort keys %audio_by_dir) {
+    my $p_stamp = "$pdir/.sil-mw4-aim-auto-v1";
+    next if -e $p_stamp || -l $p_stamp;
+    my $files = $audio_by_dir{$pdir};
+    my $has_gp_key = 0;
+    for my $fp (@$files) {
+      open(my $fh, '<:raw', $fp) or next;
+      local $/;
+      my $txt = <$fh>;
+      close($fh);
+      if (defined $txt && $txt =~ /^(?:\xEF\xBB\xBF)?[ \t]*EnableGamepad\@0(?:;[^=\r\n]*)?[ \t]*=/m) {
+        $has_gp_key = 1;
+        last;
+      }
     }
+    next unless $has_gp_key;
+    if ($preserve_existing_on_upgrade) {
+      atomic_write($p_stamp, "preserved\n");
+    } elsif ($aim_input eq 'auto' && $ctrl_connected) {
+      my %aim_old = ('EnableGamepad@0' => 'false');
+      my %aim_new = ('EnableGamepad@0' => 'true');
+      if (update_files($files, {}, 1, \%aim_old, \%aim_new, undef)) {
+        atomic_write($p_stamp, "1\n");
+      }
+    } else {
+      atomic_write($p_stamp, "0\n");
+    }
+  }
+  if (!$had_per_profile_marker && -d $prefix && !-l $prefix && !-l $aim_per_profile_marker) {
+    atomic_write($aim_per_profile_marker, "1\n");
   }
 
   my $thermal_changed = join(',', sort keys %thermal_done) ne join(',', sort keys %orig_thermal_done);
@@ -2372,12 +2407,17 @@ mw4_launch() {
   # (XINPUT9_1_0.dll) identical to BO6/BO7, unblocking PlayStation controllers
   # (VID 0x054C rejected by sp26-cod.exe's GameInput callback) and avoiding
   # GameInputRedist's Wine zero-containerId and polling-thread-exit bugs.
-  local crt_prefix="C:\\mw4" mw4_gameinput_ov=""
+  local crt_prefix="C:\\mw4" mw4_gameinput_ov="" mw4_base_ov="" mw4_user_ov="${WINEDLLOVERRIDES:-}"
   [ -n "$sp26_sub" ] && crt_prefix="C:\\mw4\\${sp26_sub}"
   if [ "${MW4_DISABLE_GAMEINPUT:-1}" != 0 ]; then
     mw4_gameinput_ov="*gameinputredist=d;gameinputredist=d;gameinput=d;"
   fi
-  export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;${mw4_gameinput_ov}nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
+  mw4_base_ov="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;${mw4_gameinput_ov}nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
+  while [ "${mw4_user_ov#;}" != "$mw4_user_ov" ]; do mw4_user_ov=${mw4_user_ov#;}; done
+  while [ "${mw4_user_ov%;}" != "$mw4_user_ov" ]; do mw4_user_ov=${mw4_user_ov%;}; done
+  # Preserve unrelated incoming WINEDLLOVERRIDES entries while keeping
+  # Siliconium's required runtime overrides last (Wine loadorder is last-entry-wins).
+  export WINEDLLOVERRIDES="${mw4_user_ov:+${mw4_user_ov};}${mw4_base_ov}"
 
   # 1. Initialize isolated Native ARM64 CrossArchitecture prefix (one-time).
   #    Never pre-start wineserver -p* ahead of wineboot --init on an empty prefix:
@@ -2836,7 +2876,7 @@ REG
       unset SIL_BC_STAGE_MASK
     fi
     if [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}" ]; then
-      eff_snm_tag=$(printf '%s' "${SIL_SAMPLE_NAN_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9' | /usr/bin/cut -c1-16)
+      eff_snm_tag=$(sil_dx12_norm_mask "$SIL_SAMPLE_NAN_STAGE_MASK" stage3)
     fi
     # Default MetalFX reactiveMaskMode=0 (off) when MetalFX & mw4-runtime are active
     # (-1.23 ms GPU, ~75% less hair stipple, zero ghosting, Metal 4 FG compatible).

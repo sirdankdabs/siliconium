@@ -2269,6 +2269,13 @@ REG
   case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
   case "${D3DM_LOD_BIAS:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.ldb${D3DM_LOD_BIAS}" ;; esac
   if [ "$eff_m4_opt" = "1" ]; then
+    if [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}" ]; then
+      local eff_snm_tag=""
+      if declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
+        eff_snm_tag=$(sil_dx12_norm_mask "$SIL_SAMPLE_NAN_STAGE_MASK" stage3)
+      fi
+      [ -n "$eff_snm_tag" ] && ca_cache_tag="${ca_cache_tag}.snm${eff_snm_tag}"
+    fi
     case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
     case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac
     case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac

@@ -258,128 +258,134 @@ sil_dx12_pre_metal_ca_abort() {   # <log_file> [start_line]
 }
 
 # Normalize a DX12 Metal 4 stage mask or compat-clear mask for shader cache
-# isolation using exact base-zero semantics matching dx12-metal4-opt-arm64.c's
-# strtoul(..., 0) and named stage tokens, emitting canonical lowercase hex
-# without 0x so distinct masks never collide (e.g. 100 -> 64, 0x100 -> 100).
+# isolation using exact native-parity semantics matching parse_stage_mask() and
+# parse_opt_compat_clear_env() in dx12-metal4-opt-arm64.c / mw4-runtime-arm64.c:
+#   - Full 64-bit unsigned long strtoul(..., 0) range (up to ULONG_MAX
+#     18446744073709551615, clamping overflow to ULONG_MAX) with exact C
+#     isspace() leading-whitespace and trailing-character handling.
+#   - Full symbolic stage grammar (all/none/graphics and space/,/|/+ delimited
+#     stage tokens -> canonical lowercase hex bitmask, never truncated strings).
 # Modes ($2, default "stage"):
-#   stage  : base-zero integer (& 0x1fe) or named tokens (all/none/graphics/vs/fs/ps/hs/ds/ms/as/gs/cs) -> lowercase hex
-#   stage3 : same as stage, formatted as 3-digit lowercase hex (e.g. 0x0fe -> 0fe, 100 -> 064, 0x100 -> 100)
-#   sbm    : base-zero integer (& 0x1fe) -> hex; symbolic token lists preserved sanitized (e.g. cs,fs -> cs_fs)
-#   compat : unsigned base-zero integer (& 0x780, rejecting +/-) -> hex (invalid -> 0)
+#   stage  : parse_stage_mask (& 0x1fe) -> lowercase hex
+#   stage3 : parse_stage_mask (& 0x1fe) -> 3-digit lowercase hex (e.g. 0x0fe -> 0fe, 100 -> 064)
+#   sbm    : same canonical hex bitmask as stage (default fallback 100 handled by caller when empty)
+#   compat : parse_opt_compat_clear_env (& 0x780, rejecting leading +/-) -> lowercase hex (invalid -> 0)
 sil_dx12_norm_mask() {   # <raw_val> [mode: stage|stage3|sbm|compat]
-  local raw=${1:-} mode=${2:-stage} s="" num_s="" neg=0 val=0 mask=0 fmt='%x\n'
-  local hex="" oct="" dec="" lower="" tok="" lines=""
+  local raw=${1:-} mode=${2:-stage}
+  local ws=$' \t\n\v\f\r'
+  local num_s="" neg=0 digits="" overflow=0 val=0 bitmask=510 fmt='%x\n'
+  local d_hi=0 d_lo=0 is_num=0
+  local lower="" rem="" tok="" mask=0
   local re_hex='^0[xX]([0-9a-fA-F]+)$'
-  local re_oct='^0([0-7]+)$'
+  local re_oct='^0([0-7]*)$'
   local re_dec='^([1-9][0-9]*)$'
 
-  [ "$mode" = "stage3" ] && fmt='%03x\n'
-
-  s=${raw#"${raw%%[![:space:]]*}"}
-  s=${s%"${s##*[![:space:]]}"}
-  [ -n "$s" ] || return 0
-
+  [ -n "$raw" ] || return 0
   if [ "$mode" = "compat" ]; then
-    case "$s" in
+    bitmask=1920
+    case "$raw" in
       -*|+*) printf '0\n'; return 0 ;;
     esac
-    if [[ "$s" =~ $re_hex ]]; then
-      hex=${BASH_REMATCH[1]}
-      while [ "${#hex}" -gt 1 ] && [ "${hex#0}" != "$hex" ]; do hex=${hex#0}; done
-      if [ "${#hex}" -gt 16 ]; then
-        printf '780\n'
-        return 0
-      fi
-      if [ "${#hex}" -gt 4 ]; then hex=${hex:$(( ${#hex} - 4 ))}; fi
-      val=$(( 16#$hex ))
-      printf '%x\n' "$(( val & 0x780 ))"
-      return 0
-    elif [ "$s" = "0" ]; then
-      printf '0\n'
-      return 0
-    elif [[ "$s" =~ $re_oct ]]; then
-      oct=${BASH_REMATCH[1]}
-      while [ "${#oct}" -gt 1 ] && [ "${oct#0}" != "$oct" ]; do oct=${oct#0}; done
-      if [ "${#oct}" -gt 22 ]; then
-        printf '780\n'
-        return 0
-      fi
-      if [ "${#oct}" -gt 6 ]; then oct=${oct:$(( ${#oct} - 6 ))}; fi
-      val=$(( 8#$oct ))
-      printf '%x\n' "$(( val & 0x780 ))"
-      return 0
-    elif [[ "$s" =~ $re_dec ]]; then
-      dec=${BASH_REMATCH[1]}
-      if [ "${#dec}" -gt 18 ]; then
-        printf '780\n'
-        return 0
-      fi
-      val=$(( 10#$dec ))
-      printf '%x\n' "$(( val & 0x780 ))"
-      return 0
-    fi
-    printf '0\n'
-    return 0
+  elif [ "$mode" = "stage3" ]; then
+    fmt='%03x\n'
   fi
 
-  num_s="$s"
+  # Strip ONLY leading C isspace() bytes (matching strtoul; trailing whitespace rejects numeric parse).
+  num_s=${raw#"${raw%%[!$ws]*}"}
   case "$num_s" in
     +*) num_s=${num_s#+} ;;
     -*) neg=1; num_s=${num_s#-} ;;
   esac
+
   if [[ "$num_s" =~ $re_hex ]]; then
-    hex=${BASH_REMATCH[1]}
-    while [ "${#hex}" -gt 1 ] && [ "${hex#0}" != "$hex" ]; do hex=${hex#0}; done
-    if [ "${#hex}" -gt 16 ]; then
-      printf "$fmt" "$(( 0x1fe ))"
-      return 0
+    is_num=1
+    digits=${BASH_REMATCH[1]}
+    digits=${digits#"${digits%%[!0]*}"}
+    [ -n "$digits" ] || digits=0
+    if [ "${#digits}" -gt 16 ]; then
+      overflow=1
+    else
+      if [ "${#digits}" -gt 4 ]; then digits=${digits:$(( ${#digits} - 4 ))}; fi
+      val=$(( 16#$digits & 0x7ff ))
     fi
-    if [ "${#hex}" -gt 4 ]; then hex=${hex:$(( ${#hex} - 4 ))}; fi
-    val=$(( 16#$hex ))
-    [ "$neg" = 1 ] && val=$(( -val ))
-    printf "$fmt" "$(( val & 0x1fe ))"
-    return 0
-  elif [ "$num_s" = "0" ]; then
-    printf "$fmt" 0
-    return 0
   elif [[ "$num_s" =~ $re_oct ]]; then
-    oct=${BASH_REMATCH[1]}
-    while [ "${#oct}" -gt 1 ] && [ "${oct#0}" != "$oct" ]; do oct=${oct#0}; done
-    if [ "${#oct}" -gt 22 ]; then
-      printf "$fmt" "$(( 0x1fe ))"
-      return 0
+    is_num=1
+    digits=${BASH_REMATCH[1]}
+    digits=${digits#"${digits%%[!0]*}"}
+    [ -n "$digits" ] || digits=0
+    if [ "${#digits}" -gt 22 ]; then
+      overflow=1
+    elif [ "${#digits}" -eq 22 ]; then
+      case "$digits" in
+        [2-7]*) overflow=1 ;;
+      esac
     fi
-    if [ "${#oct}" -gt 6 ]; then oct=${oct:$(( ${#oct} - 6 ))}; fi
-    val=$(( 8#$oct ))
-    [ "$neg" = 1 ] && val=$(( -val ))
-    printf "$fmt" "$(( val & 0x1fe ))"
-    return 0
+    if [ "$overflow" = 0 ]; then
+      if [ "${#digits}" -gt 4 ]; then digits=${digits:$(( ${#digits} - 4 ))}; fi
+      val=$(( 8#$digits & 0x7ff ))
+    fi
   elif [[ "$num_s" =~ $re_dec ]]; then
-    dec=${BASH_REMATCH[1]}
-    if [ "${#dec}" -gt 18 ]; then
-      printf "$fmt" "$(( 0x1fe ))"
-      return 0
+    is_num=1
+    digits=${BASH_REMATCH[1]}
+    if [ "${#digits}" -gt 20 ]; then
+      overflow=1
+    elif [ "${#digits}" -eq 20 ]; then
+      d_hi=$(( 10#${digits:0:10} ))
+      d_lo=$(( 10#${digits:10:10} ))
+      if [ "$d_hi" -gt 1844674407 ] || { [ "$d_hi" -eq 1844674407 ] && [ "$d_lo" -gt 3709551615 ]; }; then
+        overflow=1
+      fi
     fi
-    val=$(( 10#$dec ))
-    [ "$neg" = 1 ] && val=$(( -val ))
-    printf "$fmt" "$(( val & 0x1fe ))"
+    if [ "$overflow" = 0 ]; then
+      if [ "${#digits}" -le 18 ]; then
+        val=$(( 10#$digits & 0x7ff ))
+      else
+        d_hi=${digits:0:$(( ${#digits} - 9 ))}
+        d_lo=${digits:$(( ${#digits} - 9 ))}
+        # 10^9 mod 2048 == 512
+        val=$(( ((10#$d_hi & 0x7ff) * 512 + (10#$d_lo & 0x7ff)) & 0x7ff ))
+      fi
+    fi
+  fi
+
+  if [ "$is_num" = 1 ]; then
+    if [ "$overflow" = 1 ]; then
+      val=$(( 0x7ff ))
+    elif [ "$neg" = 1 ]; then
+      val=$(( (-val) & 0x7ff ))
+    fi
+    printf "$fmt" "$(( val & bitmask ))"
     return 0
   fi
 
-  if [ "$mode" = "sbm" ]; then
-    printf '%s\n' "$s" | LC_ALL=C /usr/bin/tr 'A-Z,+| ' 'a-z____' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9_' | /usr/bin/cut -c1-16
+  if [ "$mode" = "compat" ]; then
+    printf '0\n'
     return 0
   fi
 
-  lower=$(printf '%s' "$s" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z')
+  # Preserve any trailing newlines when lowercasing (exact strcasecmp parity).
+  lower=$(printf '%sx' "$raw" | LC_ALL=C /usr/bin/tr 'A-Z' 'a-z')
+  lower=${lower%x}
   case "$lower" in
     all)      printf "$fmt" "$(( 0x1fe ))"; return 0 ;;
     none)     printf "$fmt" 0; return 0 ;;
     graphics) printf "$fmt" "$(( 0x0fe ))"; return 0 ;;
   esac
-  lines=$(printf '%s\n' "$lower" | LC_ALL=C /usr/bin/tr ',|+	 ' '\n\n\n\n\n')
-  while IFS= read -r tok; do
-    [ -n "$tok" ] || continue
+
+  # Native token loop only treats ASCII space, ',', '|', '+' as delimiters.
+  case "$lower" in
+    *$'\n'*|*$'\r'*|*$'\t'*|*$'\v'*|*$'\f'*)
+      printf "$fmt" "$(( 0x1fe ))"
+      return 0
+      ;;
+  esac
+
+  rem="$lower"
+  while [ -n "$rem" ]; do
+    rem=${rem#"${rem%%[! ,|+]*}"}
+    [ -n "$rem" ] || break
+    tok=${rem%%[ ,|+]*}
+    rem=${rem:${#tok}}
     case "$tok" in
       vs|vertex)            mask=$(( mask | 0x002 )) ;;
       fs|ps|fragment|pixel) mask=$(( mask | 0x004 )) ;;
@@ -392,6 +398,6 @@ sil_dx12_norm_mask() {   # <raw_val> [mode: stage|stage3|sbm|compat]
       graphics)             mask=$(( mask | 0x0fe )) ;;
       *)                    printf "$fmt" "$(( 0x1fe ))"; return 0 ;;
     esac
-  done <<< "$lines"
+  done
   printf "$fmt" "$(( mask & 0x1fe ))"
 }

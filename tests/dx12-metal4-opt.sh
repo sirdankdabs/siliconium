@@ -1119,7 +1119,7 @@ sed -n '/^mw19_crossarch_metal() {/,/^}/p' "$kit/mw19.sh" > "$tmp/mw19-a2.sh"
 test -s "$tmp/mw19-a2.sh"
 run_mw19_a2() {
   env -i PATH="$a2_bin:/usr/bin:/bin" "$@" /bin/bash -eu -c '
-    chip_gen=1 mem_gb=16 gpu_cores=16 pcores=8 flush_frag_nan=1
+    kit="'"$a2_kit"'" chip_gen=1 mem_gb=16 gpu_cores=16 pcores=8 flush_frag_nan=1
     . "'"$tmp/mw19-a2.sh"'"
     mw19_crossarch_metal
     printf "%s\n" "$DIRHELPER_USER_DIR_SUFFIX"
@@ -1174,4 +1174,149 @@ test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_METAL4_OPT=0)" = \
   "0/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.g40b4.os26C62"
 
 echo "PASS  Wave A2 BO7+MW4 IR defaults (mlc0/uat0/rsc0), =1/=off opt-outs, and universal DX12 cache-tag isolation (BO7/MW4/CW/BO6/MW19/IW8-Mod)"
+
+# 12. M10 differential verification: compile the ACTUAL native C parse_stage_mask() and
+#     parse_opt_compat_clear_env() directly from dx12-metal4-opt-arm64.c and assert
+#     100% agreement with sil_dx12_norm_mask() across decimal, hex, octal, 19/20-digit
+#     ULONG_MAX & overflow boundaries, signed inputs, whitespace/tabs, and multi-token
+#     symbolic lists, plus SIL_SAMPLE_NAN_STAGE_MASK / SIL_BC_STAGE_MASK across all 6 launchers.
+cat > "$tmp/m10_diff.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#define SIL_BC_STAGE_MASK_ALL          0x1FEU
+#define SIL_BC_STAGE_MASK_GRAPHICS     0x0FEU
+#define SIL_BC_STAGE_MASK_COMPUTE_ONLY 0x100U
+#define SIL_IR_COMPAT_CLEAR_SUPPORTED  0x780U
+EOF
+sed -n '/^static uint32_t parse_opt_compat_clear_env/,/^}/p' "$src_c" >> "$tmp/m10_diff.c"
+sed -n '/^static uint32_t parse_stage_mask/,/^}/p' "$src_c" >> "$tmp/m10_diff.c"
+cat >> "$tmp/m10_diff.c" <<'EOF'
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    const char *mode = argv[1];
+    const char *val  = argv[2];
+    if (strcmp(mode, "compat") == 0) {
+        setenv("TEST_COMPAT_VAR", val, 1);
+        uint32_t m = parse_opt_compat_clear_env("TEST_COMPAT_VAR");
+        printf("%x\n", m);
+    } else if (strcmp(mode, "stage3") == 0) {
+        uint32_t m = parse_stage_mask(val, SIL_BC_STAGE_MASK_ALL, SIL_BC_STAGE_MASK_ALL);
+        printf("%03x\n", m);
+    } else if (strcmp(mode, "sbm") == 0) {
+        uint32_t m = parse_stage_mask(val, SIL_BC_STAGE_MASK_COMPUTE_ONLY, SIL_BC_STAGE_MASK_ALL);
+        printf("%x\n", m);
+    } else {
+        uint32_t m = parse_stage_mask(val, SIL_BC_STAGE_MASK_ALL, SIL_BC_STAGE_MASK_ALL);
+        printf("%x\n", m);
+    }
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=15.0 -o "$tmp/m10_diff" "$tmp/m10_diff.c"
+codesign -fs - "$tmp/m10_diff" >/dev/null 2>&1
+
+# Confirm mw4-runtime-arm64.c uses the exact same parse_stage_mask & parse_opt_compat_clear_env logic
+mw4_c="$root/kit/tools/mw4-runtime-arm64.c"
+diff -u \
+  <(sed -n '/^static uint32_t parse_opt_compat_clear_env/,/^}/p; /^static uint32_t parse_stage_mask/,/^}/p' "$src_c" | sed 's/\[dx12-m4opt\]/[LOG]/') \
+  <(sed -n '/^static uint32_t parse_opt_compat_clear_env/,/^}/p; /^static uint32_t parse_stage_mask/,/^}/p' "$mw4_c" | sed 's/\[mw4-rt\]/[LOG]/')
+
+(
+  . "$kit/tools/dx12-common.sh"
+  m10_cases=(
+    "0" "2" "4" "100" "200" "256" "510" "511" "512" "1920"
+    "1000000000000000000" "1000000000000000002" "1000000000000000256"
+    "9223372036854775807" "9223372036854775808"
+    "18446744073709551614" "18446744073709551615" "18446744073709551616"
+    "99999999999999999999999"
+    "-0" "+0" "-1" "-100" "+100" "-0x100" "+0x100" "-0x200" " -0x200" " +0x200"
+    "-18446744073709551615" "-18446744073709551614" "-18446744073709551616"
+    "-" "+"
+    "0x0" "0x004" "0x100" "0X100" "0x1ff" "0x0fe" "0x200" "0x780"
+    "0x00000000000000000000100" "0xffffffffffffffff" "0x10000000000000000"
+    "0x" "0x10g"
+    "00" "0100" "0777" "000000000000000000000000100"
+    "01777777777777777777777" "02000000000000000000000" "010000000000000000000000"
+    "08" "0128"
+    "  0x100" $'\t0x100' $'\t100' "0x100 " "100 " "   " $'\t' $'cs\tfs'
+    "  cs  " " all " " none " " graphics "
+    "all" "ALL" "none" "NONE" "graphics" "GRAPHICS"
+    "vs" "vertex" "fs" "ps" "fragment" "pixel" "hs" "hull" "ds" "domain"
+    "ms" "mesh" "as" "amplification" "gs" "geometry" "cs" "compute"
+    "cs,fs" "vertex,fragment,compute" "vertex,fragment,geometry"
+    "vertex|pixel+hull domain,mesh|amplification+geometry,compute"
+    "graphics,cs" ",,,|+++" "all,cs" "none,cs" "bogus" "cs,bogus" "vs,*"
+  )
+  for mode in stage stage3 sbm compat; do
+    for raw in "${m10_cases[@]}"; do
+      got_sh=$(sil_dx12_norm_mask "$raw" "$mode")
+      got_c=$("$tmp/m10_diff" "$mode" "$raw" 2>/dev/null)
+      if [ "$got_sh" != "$got_c" ]; then
+        printf 'FAIL: M10 differential mismatch mode=%s input=[%q] sh=[%s] c=[%s]\n' \
+          "$mode" "$raw" "$got_sh" "$got_c" >&2
+        exit 1
+      fi
+    done
+  done
+  # Explicit spot-checks for the Codex Round 2 reported collision classes
+  test "$(sil_dx12_norm_mask "vertex,fragment,compute" sbm)" = "106"
+  test "$(sil_dx12_norm_mask "vertex,fragment,geometry" sbm)" = "86"
+  test "$(sil_dx12_norm_mask "1000000000000000000" stage)" = "0"
+  test "$(sil_dx12_norm_mask "1000000000000000000" stage3)" = "000"
+  test "$(sil_dx12_norm_mask "1000000000000000000" compat)" = "0"
+  test "$(sil_dx12_norm_mask "100" stage3)" = "064"
+  test "$(sil_dx12_norm_mask "0x100" stage3)" = "100"
+)
+
+# Verify SIL_SAMPLE_NAN_STAGE_MASK (.snm064 vs .snm100 vs .snm106 vs .snm086) across all 6 DX12 launchers
+# and symbolic SIL_BC_STAGE_MASK (.sbm106 vs .sbm86) across the 4 sbm launchers.
+for runner in \
+  "bo7:run_bo7_a2:BO7_OS_BUILD=26C62" \
+  "mw4:run_mw4_a2:MW4_OS_BUILD=26C62" \
+  "cw:run_cw_a2:" \
+  "bo6:run_bo6_a2:" \
+  "mw19:run_mw19_a2:MW19_OS_BUILD=26C62" \
+  "iw8:run_iw8_a2:IW8MOD_OS_BUILD=26C62"; do
+  IFS=: read -r lbl fn extra <<< "$runner"
+  if [ -n "$extra" ]; then
+    o_dec=$("$fn" "$extra" SIL_SAMPLE_NAN_STAGE_MASK=100)
+    o_hex=$("$fn" "$extra" SIL_SAMPLE_NAN_STAGE_MASK=0x100)
+    o_vfc=$("$fn" "$extra" SIL_SAMPLE_NAN_STAGE_MASK=vertex,fragment,compute)
+    o_vfg=$("$fn" "$extra" SIL_SAMPLE_NAN_STAGE_MASK=vertex,fragment,geometry)
+  else
+    o_dec=$("$fn" SIL_SAMPLE_NAN_STAGE_MASK=100)
+    o_hex=$("$fn" SIL_SAMPLE_NAN_STAGE_MASK=0x100)
+    o_vfc=$("$fn" SIL_SAMPLE_NAN_STAGE_MASK=vertex,fragment,compute)
+    o_vfg=$("$fn" SIL_SAMPLE_NAN_STAGE_MASK=vertex,fragment,geometry)
+  fi
+  printf '%s\n' "$o_dec" | grep -Fq '.snm064.' || { echo "FAIL: $lbl snm(100) missing .snm064.: $o_dec" >&2; exit 1; }
+  printf '%s\n' "$o_hex" | grep -Fq '.snm100.' || { echo "FAIL: $lbl snm(0x100) missing .snm100.: $o_hex" >&2; exit 1; }
+  printf '%s\n' "$o_vfc" | grep -Fq '.snm106.' || { echo "FAIL: $lbl snm(v,f,c) missing .snm106.: $o_vfc" >&2; exit 1; }
+  printf '%s\n' "$o_vfg" | grep -Fq '.snm086.' || { echo "FAIL: $lbl snm(v,f,g) missing .snm086.: $o_vfg" >&2; exit 1; }
+  [ "$o_dec" != "$o_hex" ] && [ "$o_vfc" != "$o_vfg" ]
+done
+
+for sbm_runner in \
+  "bo7:run_bo7_a2:BO7_OS_BUILD=26C62" \
+  "mw4:run_mw4_a2:MW4_OS_BUILD=26C62" \
+  "cw:run_cw_a2:" \
+  "bo6:run_bo6_a2:"; do
+  IFS=: read -r lbl fn extra <<< "$sbm_runner"
+  if [ -n "$extra" ]; then
+    b_vfc=$("$fn" "$extra" SIL_BC_STAGE_MASK=vertex,fragment,compute)
+    b_vfg=$("$fn" "$extra" SIL_BC_STAGE_MASK=vertex,fragment,geometry)
+  else
+    b_vfc=$("$fn" SIL_BC_STAGE_MASK=vertex,fragment,compute)
+    b_vfg=$("$fn" SIL_BC_STAGE_MASK=vertex,fragment,geometry)
+  fi
+  printf '%s\n' "$b_vfc" | grep -Fq '.sbm106.' || { echo "FAIL: $lbl sbm(v,f,c) missing .sbm106.: $b_vfc" >&2; exit 1; }
+  printf '%s\n' "$b_vfg" | grep -Fq '.sbm86.'  || { echo "FAIL: $lbl sbm(v,f,g) missing .sbm86.: $b_vfg" >&2; exit 1; }
+  [ "$b_vfc" != "$b_vfg" ]
+done
+echo "PASS  M10 differential C-vs-shell mask parity (all modes, ULONG_MAX/overflow, tabs/spaces, symbolic lists) + 6-launcher .snm/.sbm isolation"
 echo "ALL DX12 METAL 4 OPT INTERPOSER CHECKS PASSED"

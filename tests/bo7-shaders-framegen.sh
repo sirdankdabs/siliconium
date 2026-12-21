@@ -535,6 +535,7 @@ test "$out" = "bc=1 nan=0,0 air=<unset> re=<unset> hoist=<unset> cache=io.silico
 # With libdx12-metal4-opt-arm64.dylib present: SIL_BC_STAGE_MASK=0x100, SIL_MTLFX_REACTIVE_MODE=0, Wave A2 defaults (mlc0, uat0, rsc0) & opt-outs
 mock_m4_kit="$tmp/mock-m4-kit"
 mkdir -p "$mock_m4_kit/payload/dx12"
+ln -s "$kit/tools" "$mock_m4_kit/tools"
 : > "$mock_m4_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
 out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62)
 test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=0 rsc=0 sbm=0x100 rm=0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62 fg=0"
@@ -545,7 +546,7 @@ test "$out" = "bc=1 nan=0,0 rgb=0 mlc=<unset> uat=<unset> rsc=<unset> sbm=0x100 
 out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 D3DM_LOD_BIAS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)
 test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=0 rsc=0 sbm=0x100 rm=0 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.ldb0.uat0.rsc0.ftu0.cm200.os26C62 fg=0"
 out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 BO7_BC_STAGE_MASK="cs,fs" BO7_MTLFX_REACTIVE_MODE=1)
-test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=0 rsc=0 sbm=cs,fs rm=1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbmcs_fs.rgb0.mlc0.uat0.rsc0.os26C62 fg=0"
+test "$out" = "bc=1 nan=0,0 rgb=0 mlc=0 uat=0 rsc=0 sbm=cs,fs rm=1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm104.rgb0.mlc0.uat0.rsc0.os26C62 fg=0"
 out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 BO7_STAGE_BC=0 BO7_MTLFX_REACTIVE_MODE=off BO7_D3DM_RGB32_TYPED_BUFFERS=1)
 test "$out" = "bc=1 nan=0,0 rgb=1 mlc=0 uat=0 rsc=0 sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb1.mlc0.uat0.rsc0.os26C62 fg=0"
 out=$(run_ca_env 1 1 TEST_KIT_DIR="$mock_m4_kit" BO7_OS_BUILD=26C62 BO7_METAL4_OPT=0)

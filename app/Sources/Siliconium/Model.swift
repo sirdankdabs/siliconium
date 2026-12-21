@@ -189,6 +189,8 @@ final class AppState: ObservableObject {
     @Published private(set) var runningColdWar = false
     @Published private(set) var runningBO6 = false
     @Published private(set) var runningMW4 = false
+    @Published private(set) var openingSteam = false
+    @Published private(set) var openingSteamConsole = false
     @Published var running: Game? {            // a game started from here
         didSet {
             if running == nil {
@@ -1699,10 +1701,31 @@ final class AppState: ObservableObject {
     func setupSteam() {
         runScript("steam.sh", ["setup"], title: "Installing Steam for Windows") { [weak self] in self?.refreshSteamLibrary() }
     }
-    func openSteamLibrary() { runScript("steam.sh", ["open"], title: nil) { [weak self] in self?.refreshSteamLibrary() } }
-    func openSteamConsole() { runScript("steam.sh", ["open-console"], title: nil) { [weak self] in self?.refreshSteamLibrary() } }
+    var canOpenSteam: Bool {
+        engineInstalled && !openingSteam && !openingSteamConsole && progress == nil
+    }
+    var canOpenSteamConsole: Bool {
+        engineInstalled && !openingSteam && !openingSteamConsole && progress == nil
+    }
+    func openSteamLibrary() {
+        guard canOpenSteam else { return }
+        openingSteam = true
+        runScript("steam.sh", ["open"], title: nil) { [weak self] in
+            self?.openingSteam = false
+            self?.refreshSteamLibrary()
+        }
+    }
+    func openSteamConsole() {
+        guard canOpenSteamConsole else { return }
+        openingSteamConsole = true
+        runScript("steam.sh", ["open-console"], title: "Opening Steam Console...") { [weak self] in
+            self?.openingSteamConsole = false
+            self?.refreshSteamLibrary()
+        }
+    }
     var canQuitSteam: Bool {
         running == nil && !bo2SessionActive && progress == nil &&
+            !openingSteam && !openingSteamConsole &&
             steamDownloadLaunching.isEmpty && steamDownloadCancelling.isEmpty
     }
     func quitSteam() {
@@ -4489,6 +4512,10 @@ final class AppState: ObservableObject {
                 if stepAside, process.terminationStatus != 0, self?.error == nil {
                     self?.error = "Plutonium stopped unexpectedly. Choose Show Logs for details and try again."
                 }
+                if script == "steam.sh", args.first == "open-console" || args.first == "console",
+                   process.terminationStatus != 0, self?.error == nil {
+                    self?.error = "Could not open Steam Console (exit \(process.terminationStatus)). Choose Show Logs for details and try again."
+                }
                 let hadError = self?.error != nil
                 if hadError {
                     self?.dismissDirectLaunchHUD()
@@ -4527,6 +4554,10 @@ final class AppState: ObservableObject {
                 runningBO6 = false
                 runningMW4 = false
                 running = nil
+            }
+            if script == "steam.sh", let firstArg = args.first {
+                if firstArg == "open" { openingSteam = false }
+                if firstArg == "open-console" || firstArg == "console" { openingSteamConsole = false }
             }
             self.error = "Cannot run \(script): \(error.localizedDescription)"
             progress = nil
