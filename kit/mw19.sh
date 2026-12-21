@@ -601,9 +601,9 @@ mw19_crossarch_metal() {
   [ "$D3DM_SAMPLE_NAN_TO_ZERO" != 0 ] && sn_tag=1
   [ "$D3DM_FLUSH_POS_INF_TO_NAN" != 0 ] && fi_tag=1
   cache_suffix="io.siliconium.mw19.crossarch.mtl${D3DM_MTL4}.bc${bc_tag}.nan${sn_tag}${fi_tag}"
-  if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
-    cache_suffix="${cache_suffix}.opt1"
-  fi
+  [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && cache_suffix="${cache_suffix}.air1"
+  [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && cache_suffix="${cache_suffix}.reassoc1"
+  [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && cache_suffix="${cache_suffix}.hoist1"
   case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) cache_suffix="${cache_suffix}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
   case "${D3DM_LOD_BIAS:-}" in 0|1) cache_suffix="${cache_suffix}.ldb${D3DM_LOD_BIAS}" ;; esac
   if [ "${MW19_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
@@ -702,9 +702,9 @@ mw19_rosetta_metal() {
   [ "$D3DM_SAMPLE_NAN_TO_ZERO" != 0 ] && sn_tag=1
   [ "$D3DM_FLUSH_POS_INF_TO_NAN" != 0 ] && fi_tag=1
   cache_suffix="io.siliconium.mw19.rosetta.mtl${D3DM_MTL4}.bc${bc_tag}.nan${sn_tag}${fi_tag}"
-  if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
-    cache_suffix="${cache_suffix}.opt1"
-  fi
+  [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && cache_suffix="${cache_suffix}.air1"
+  [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && cache_suffix="${cache_suffix}.reassoc1"
+  [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && cache_suffix="${cache_suffix}.hoist1"
   case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) cache_suffix="${cache_suffix}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
   case "${D3DM_LOD_BIAS:-}" in 0|1) cache_suffix="${cache_suffix}.ldb${D3DM_LOD_BIAS}" ;; esac
   os_build="${MW19_OS_BUILD:-}"

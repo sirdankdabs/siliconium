@@ -1335,24 +1335,56 @@ case "$(run_mw19_a2 MW19_OS_BUILD=26C62 SIL_STAGE_BC=0 SIL_BC_STAGE_MASK=vertex)
 case "$(run_mw19_a2 MW19_OS_BUILD=26C62 MW19_D3DM_BOUNDS_CHECK=0 SIL_STAGE_BC=1 SIL_BC_STAGE_MASK=vertex)" in *.sbm*) echo "FAIL: mw19 bc=0 leaked .sbm" >&2; exit 1 ;; esac
 case "$(run_iw8_a2 IW8MOD_OS_BUILD=26C62 IW8MOD_D3DM_BOUNDS_CHECK=0 SIL_STAGE_BC=1 SIL_BC_STAGE_MASK=vertex)" in *.sbm*) echo "FAIL: iw8 bc=0 leaked .sbm" >&2; exit 1 ;; esac
 # Verify BO7, BO6, Cold War distinguish D3DM_SAMPLE_NAN_TO_ZERO vs D3DM_FLUSH_POS_INF_TO_NAN
+# AND never reuse historical ambiguous .nan1 when both are enabled (.snan1.fnan1 instead).
 bo7_sn=$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=1 BO7_D3DM_FLUSH_POS_INF_TO_NAN=0)
 bo7_fi=$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=0 BO7_D3DM_FLUSH_POS_INF_TO_NAN=1)
 bo7_both=$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=1 BO7_D3DM_FLUSH_POS_INF_TO_NAN=1)
-printf '%s\n' "$bo7_sn"   | grep -Fq '.snan1.' || { echo "FAIL: bo7 snan1 missing: $bo7_sn" >&2; exit 1; }
-printf '%s\n' "$bo7_fi"   | grep -Fq '.fnan1.' || { echo "FAIL: bo7 fnan1 missing: $bo7_fi" >&2; exit 1; }
-printf '%s\n' "$bo7_both" | grep -Fq '.nan1.'  || { echo "FAIL: bo7 nan1 missing: $bo7_both" >&2; exit 1; }
+printf '%s\n' "$bo7_sn"   | grep -Fq '.snan1.'        || { echo "FAIL: bo7 snan1 missing: $bo7_sn" >&2; exit 1; }
+printf '%s\n' "$bo7_fi"   | grep -Fq '.fnan1.'        || { echo "FAIL: bo7 fnan1 missing: $bo7_fi" >&2; exit 1; }
+printf '%s\n' "$bo7_both" | grep -Fq '.snan1.fnan1.'  || { echo "FAIL: bo7 snan1.fnan1 missing: $bo7_both" >&2; exit 1; }
+case "$bo7_both" in *.nan1.*) echo "FAIL: bo7 reused ambiguous .nan1.: $bo7_both" >&2; exit 1 ;; esac
 [ "$bo7_sn" != "$bo7_fi" ] && [ "$bo7_sn" != "$bo7_both" ] && [ "$bo7_fi" != "$bo7_both" ]
 bo6_sn=$(run_bo6_a2 BO6_D3DM_SAMPLE_NAN_TO_ZERO=1 BO6_D3DM_FLUSH_POS_INF_TO_NAN=0)
 bo6_fi=$(run_bo6_a2 BO6_D3DM_SAMPLE_NAN_TO_ZERO=0 BO6_D3DM_FLUSH_POS_INF_TO_NAN=1)
 bo6_both=$(run_bo6_a2 BO6_D3DM_SAMPLE_NAN_TO_ZERO=1 BO6_D3DM_FLUSH_POS_INF_TO_NAN=1)
-printf '%s\n' "$bo6_sn"   | grep -Fq '.snan1.' || { echo "FAIL: bo6 snan1 missing: $bo6_sn" >&2; exit 1; }
-printf '%s\n' "$bo6_fi"   | grep -Fq '.fnan1.' || { echo "FAIL: bo6 fnan1 missing: $bo6_fi" >&2; exit 1; }
-printf '%s\n' "$bo6_both" | grep -Fq '.nan1.'  || { echo "FAIL: bo6 nan1 missing: $bo6_both" >&2; exit 1; }
+printf '%s\n' "$bo6_sn"   | grep -Fq '.snan1.'        || { echo "FAIL: bo6 snan1 missing: $bo6_sn" >&2; exit 1; }
+printf '%s\n' "$bo6_fi"   | grep -Fq '.fnan1.'        || { echo "FAIL: bo6 fnan1 missing: $bo6_fi" >&2; exit 1; }
+printf '%s\n' "$bo6_both" | grep -Fq '.snan1.fnan1.'  || { echo "FAIL: bo6 snan1.fnan1 missing: $bo6_both" >&2; exit 1; }
+case "$bo6_both" in *.nan1.*) echo "FAIL: bo6 reused ambiguous .nan1.: $bo6_both" >&2; exit 1 ;; esac
 cw_sn=$(run_cw_a2 COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=1 COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN=0)
 cw_fi=$(run_cw_a2 COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=0 COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN=1)
 cw_both=$(run_cw_a2 COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=1 COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN=1)
-printf '%s\n' "$cw_sn"   | grep -Fq '.snan1.' || { echo "FAIL: cw snan1 missing: $cw_sn" >&2; exit 1; }
-printf '%s\n' "$cw_fi"   | grep -Fq '.fnan1.' || { echo "FAIL: cw fnan1 missing: $cw_fi" >&2; exit 1; }
-printf '%s\n' "$cw_both" | grep -Fq '.nan1.'  || { echo "FAIL: cw nan1 missing: $cw_both" >&2; exit 1; }
-echo "PASS  M10 differential C-vs-shell mask parity (all modes, ULONG_MAX/overflow, tabs/spaces, symbolic lists) + 6-launcher .snm/.sbm and NaN/Inf split isolation"
+printf '%s\n' "$cw_sn"   | grep -Fq '.snan1.'        || { echo "FAIL: cw snan1 missing: $cw_sn" >&2; exit 1; }
+printf '%s\n' "$cw_fi"   | grep -Fq '.fnan1.'        || { echo "FAIL: cw fnan1 missing: $cw_fi" >&2; exit 1; }
+printf '%s\n' "$cw_both" | grep -Fq '.snan1.fnan1.'  || { echo "FAIL: cw snan1.fnan1 missing: $cw_both" >&2; exit 1; }
+case "$cw_both" in *.nan1.*) echo "FAIL: cw reused ambiguous .nan1.: $cw_both" >&2; exit 1 ;; esac
+# Verify ALL 6 DX12 launchers encode AIR discard / MetalFE reassociate / AGX3 hoist separately
+# (.air1 / .reassoc1 / .hoist1) instead of collapsing them into .opt1!
+for opt_spec in \
+  "bo7:run_bo7_a2:BO7:BO7_OS_BUILD=26C62" \
+  "mw4:run_mw4_a2:MW4:MW4_OS_BUILD=26C62" \
+  "cw:run_cw_a2:COLDWAR:" \
+  "bo6:run_bo6_a2:BO6:" \
+  "mw19:run_mw19_a2:MW19:MW19_OS_BUILD=26C62" \
+  "iw8:run_iw8_a2:IW8MOD:IW8MOD_OS_BUILD=26C62"; do
+  IFS=: read -r lbl fn pfx extra <<< "$opt_spec"
+  if [ -n "$extra" ]; then
+    o_air=$("$fn" "$extra" "${pfx}_AIR_DISCARD_NORETURN=1")
+    o_re=$("$fn" "$extra" "${pfx}_METALFE_REASSOCIATE=1")
+    o_ho=$("$fn" "$extra" "${pfx}_AGX3_HOIST=1")
+    o_all=$("$fn" "$extra" "${pfx}_AIR_DISCARD_NORETURN=1" "${pfx}_METALFE_REASSOCIATE=1" "${pfx}_AGX3_HOIST=1")
+  else
+    o_air=$("$fn" "${pfx}_AIR_DISCARD_NORETURN=1")
+    o_re=$("$fn" "${pfx}_METALFE_REASSOCIATE=1")
+    o_ho=$("$fn" "${pfx}_AGX3_HOIST=1")
+    o_all=$("$fn" "${pfx}_AIR_DISCARD_NORETURN=1" "${pfx}_METALFE_REASSOCIATE=1" "${pfx}_AGX3_HOIST=1")
+  fi
+  printf '%s\n' "$o_air" | grep -Fq '.air1'     || { echo "FAIL: $lbl air1 missing: $o_air" >&2; exit 1; }
+  printf '%s\n' "$o_re"  | grep -Fq '.reassoc1' || { echo "FAIL: $lbl reassoc1 missing: $o_re" >&2; exit 1; }
+  printf '%s\n' "$o_ho"  | grep -Fq '.hoist1'   || { echo "FAIL: $lbl hoist1 missing: $o_ho" >&2; exit 1; }
+  printf '%s\n' "$o_all" | grep -Fq '.air1.reassoc1.hoist1' || { echo "FAIL: $lbl combined opt tags missing: $o_all" >&2; exit 1; }
+  case "$o_air|$o_re|$o_ho|$o_all" in *.opt1*) echo "FAIL: $lbl still emitted collapsed .opt1" >&2; exit 1 ;; esac
+  [ "$o_air" != "$o_re" ] && [ "$o_air" != "$o_ho" ] && [ "$o_re" != "$o_ho" ] && [ "$o_re" != "$o_all" ]
+done
+echo "PASS  M10 differential C-vs-shell mask parity (all modes, ULONG_MAX/overflow, tabs/spaces, symbolic lists) + 6-launcher .snm/.sbm, .snan1/.fnan1, and .air1/.reassoc1/.hoist1 isolation"
 echo "ALL DX12 METAL 4 OPT INTERPOSER CHECKS PASSED"

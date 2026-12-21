@@ -751,7 +751,7 @@ sil_iw8_refresh_cache() {
     "$iw8_cache_id".rosetta.*) tail=${2#"$iw8_cache_id".rosetta.} ;;
     *) return 0 ;;
   esac
-  suffix_re='^mtl[0134](\.bc[01]\.nan[01][01])?(\.opt1)?(\.os[A-Za-z0-9]+)?$'
+  suffix_re='^mtl[0134](\.bc[01]\.nan[01][01])?(\.opt1|(\.air1)?(\.reassoc1)?(\.hoist1)?)?(\.mlc[01])?(\.ldb[01])?(\.os[A-Za-z0-9]+)?$'
   [[ "$tail" =~ $suffix_re ]] || return 0
   case "$mode" in
     on) ;;
@@ -1934,9 +1934,9 @@ sil_iw8_crossarch_metal() {
   [ "$D3DM_SAMPLE_NAN_TO_ZERO" != 0 ] && sn_tag=1
   [ "$D3DM_FLUSH_POS_INF_TO_NAN" != 0 ] && fi_tag=1
   cache_suffix="$iw8_cache_id.crossarch.mtl${D3DM_MTL4}.bc${bc_tag}.nan${sn_tag}${fi_tag}"
-  if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
-    cache_suffix="${cache_suffix}.opt1"
-  fi
+  [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && cache_suffix="${cache_suffix}.air1"
+  [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && cache_suffix="${cache_suffix}.reassoc1"
+  [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && cache_suffix="${cache_suffix}.hoist1"
   case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) cache_suffix="${cache_suffix}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
   case "${D3DM_LOD_BIAS:-}" in 0|1) cache_suffix="${cache_suffix}.ldb${D3DM_LOD_BIAS}" ;; esac
   if [ "${IW8MOD_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
@@ -2022,9 +2022,9 @@ sil_iw8_rosetta_metal() {
   [ "$D3DM_SAMPLE_NAN_TO_ZERO" != 0 ] && sn_tag=1
   [ "$D3DM_FLUSH_POS_INF_TO_NAN" != 0 ] && fi_tag=1
   cache_suffix="$iw8_cache_id.rosetta.mtl${D3DM_MTL4}.bc${bc_tag}.nan${sn_tag}${fi_tag}"
-  if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
-    cache_suffix="${cache_suffix}.opt1"
-  fi
+  [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && cache_suffix="${cache_suffix}.air1"
+  [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && cache_suffix="${cache_suffix}.reassoc1"
+  [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && cache_suffix="${cache_suffix}.hoist1"
   case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) cache_suffix="${cache_suffix}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
   case "${D3DM_LOD_BIAS:-}" in 0|1) cache_suffix="${cache_suffix}.ldb${D3DM_LOD_BIAS}" ;; esac
   os_build=$(sil_iw8_os_build)

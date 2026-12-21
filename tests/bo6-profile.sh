@@ -115,7 +115,7 @@ MOCK_CPU="Apple M3 Pro" MOCK_MEM=$((16*GB)) MOCK_PCORES=6 MOCK_GPU=18 bo6_plan_d
 MOCK_CPU="Apple M3 Pro" bo6_graphics
 [ "$gpu_tier/$workers/$vram_scale/$vt_mem_mode/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$vol_q/$target_res" = "2/4/0.480000/Medium/High Quality/Medium/Maximum Quality/aniso 16x/Off/QUALITY_LOW/2560 1440" ] || \
   fail "M3 Pro 16GB decoupled mismatch: $gpu_tier/$workers/$vram_scale/$vt_mem_mode/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$vol_q/$target_res"
-[ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.nan1.rgb0" ] || \
+[ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.snan1.fnan1.rgb0" ] || \
   fail "M3 Pro nan/cache mismatch: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX"
 
 # 1d2. M4 Pro 24GB (20GPU, 10P) — 24GB unlocks Large VT + TextureQuality=0 + 0.60 VRAM
@@ -156,8 +156,14 @@ MOCK_CPU="Apple M1 Pro" MOCK_MACOS="26.5" bo6_graphics
 [ "$D3DM_MTL4/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.bo6.crossarch.mtl0.bc1${sbm_part}.rgb0" ] || \
   fail "macOS <27 did not force D3DM_MTL4=0"
 MOCK_CPU="Apple M1 Pro" BO6_AIR_DISCARD_NORETURN=1 BO6_SKIP_TESS=1 BO6_FLUSH_FRAG_NAN=0 bo6_graphics
-[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.ov1.nt1.opt1.rgb0" ] || \
+[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.ov1.nt1.air1.rgb0" ] || \
   fail "cache suffix flags mismatch: $DIRHELPER_USER_DIR_SUFFIX"
+MOCK_CPU="Apple M1 Pro" BO6_METALFE_REASSOCIATE=1 bo6_graphics
+[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.reassoc1.rgb0" ] || \
+  fail "BO6 MetalFE reassociate cache suffix mismatch: $DIRHELPER_USER_DIR_SUFFIX"
+MOCK_CPU="Apple M1 Pro" BO6_AGX3_HOIST=1 bo6_graphics
+[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.hoist1.rgb0" ] || \
+  fail "BO6 AGX3 hoist cache suffix mismatch: $DIRHELPER_USER_DIR_SUFFIX"
 MOCK_CPU="Apple M1 Pro" BO6_D3DM_SAMPLE_NAN_TO_ZERO=1 BO6_D3DM_FLUSH_POS_INF_TO_NAN=0 bo6_graphics
 [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.snan1.rgb0" ] || \
   fail "BO6 sample-NaN-only cache suffix mismatch: $DIRHELPER_USER_DIR_SUFFIX"

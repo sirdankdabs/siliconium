@@ -701,11 +701,11 @@ pass "pre-Metal CrossArch rc=134 auto-retries once while post-Metal rc=134 never
   )
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M2 Pro" MOCK_OSBUILD="26C62" bo6_graphics
-  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.nan1.rgb0.os26C62" ] || \
+  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb0.os26C62" ] || \
     fail "M2 Pro NaN/.os<build> mismatch: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX"
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M2 Max" BO6_OS_BUILD="26C62-beta/1!" bo6_graphics
-  [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.nan1.rgb0.os26C62beta1" ] || \
+  [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb0.os26C62beta1" ] || \
     fail "BO6_OS_BUILD sanitization mismatch: $DIRHELPER_USER_DIR_SUFFIX"
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M2 Pro" BO6_D3DM_SAMPLE_NAN_TO_ZERO=0 BO6_D3DM_FLUSH_POS_INF_TO_NAN=0 BO6_OS_BUILD="26C62" bo6_graphics

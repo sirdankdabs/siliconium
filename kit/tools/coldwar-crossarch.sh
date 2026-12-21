@@ -243,11 +243,10 @@ coldwar_graphics() {
   if [ "$eff_stage_bc" = 1 ]; then
     suffix="${suffix}.sbm${eff_sbm_tag}"
   fi
-  if [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != 0 ] && [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != 0 ]; then
-    suffix="${suffix}.nan1"
-  elif [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != 0 ]; then
+  if [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != 0 ]; then
     suffix="${suffix}.snan1"
-  elif [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != 0 ]; then
+  fi
+  if [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != 0 ]; then
     suffix="${suffix}.fnan1"
   fi
   if [ "${D3DM_POSITION_INVARIANCE:-0}" != 0 ]; then
@@ -259,9 +258,9 @@ coldwar_graphics() {
   if [ "${COLDWAR_SKIP_TESS:-0}" = 1 ]; then
     suffix="${suffix}.nt1"
   fi
-  if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
-    suffix="${suffix}.opt1"
-  fi
+  [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && suffix="${suffix}.air1"
+  [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && suffix="${suffix}.reassoc1"
+  [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && suffix="${suffix}.hoist1"
   if [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
     suffix="${suffix}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
   fi

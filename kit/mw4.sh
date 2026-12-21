@@ -9,7 +9,7 @@
 #   - Isolated engine staging: $home/cache/mw4-crossarch-engine/
 #   - Isolated Wine prefix:    $home/prefix-mw4-crossarch/
 #   - Isolated cache & logs:   $home/cache/mw4-crossarch/, $home/logs/mw4/
-#   - Isolated Metal cache:    DIRHELPER_USER_DIR_SUFFIX=io.siliconium.mw4.crossarch.mtl{0,1}.bc{0,1}[.sbm<mask>].nan{0,1}{0,1}[.snm<mask>].pi{0,1}.rgb{0,1}[.ov<tag>][.opt1][.g<gptk>][.os<build>]
+#   - Isolated Metal cache:    DIRHELPER_USER_DIR_SUFFIX=io.siliconium.mw4.crossarch.mtl{0,1}.bc{0,1}[.sbm<mask>].nan{0,1}{0,1}[.snm<mask>].pi{0,1}.rgb{0,1}[.ov<tag>][.air1][.reassoc1][.hoist1][.g<gptk>][.os<build>]
 #   - Read-only reuse of kit/payload/bo7/crossarch-overlay.tar.xz, cached ARM64 Wine archive,
 #     and user-imported Apple GPTK 4 ($home/cache/gptk4/{D3DMetal,CrossArchitecture}.framework).
 #   - Launches directly from OWN_MW4_DIR via prefix symlink (C:\mw4) with zero file
@@ -1341,6 +1341,20 @@ mw4_tune_profiles() {
     return @dirs;
   }
 
+  sub find_profile_dirs {
+    my @pdirs;
+    for my $pdir (collect_player_dirs()) {
+      opendir(my $dh, $pdir) or next;
+      my @entries = sort grep { $_ ne '.' && $_ ne '..' } readdir($dh);
+      closedir($dh);
+      for my $e (@entries) {
+        my $sub = "$pdir/$e";
+        push @pdirs, $sub if -d $sub && under_prefix($sub);
+      }
+    }
+    return @pdirs;
+  }
+
   sub find_config_files {
     my ($kind) = @_;
     my @files;
@@ -1962,41 +1976,49 @@ mw4_tune_profiles() {
 
   # Track MW4_AIM_INPUT=auto per profile directory ($profile_dir/.sil-mw4-aim-auto-v1).
   # Require positive evidence ($had_per_profile_marker == 1) that a profile was newly
-  # created after per-profile tracking started before auto-flipping EnableGamepad@0,
-  # so any profile already present on upgrade (including unstamped MW4_PERF_TUNE=0
-  # Mouse & Keyboard profiles) is preserved untouched.
+  # created after per-profile tracking started before auto-flipping EnableGamepad@0.
+  # During baseline discovery (!$had_per_profile_marker), record EVERY existing profile
+  # directory independently of whether g.cod26.1.0.l.txt or EnableGamepad@0 is currently
+  # present or readable, so a pre-existing profile whose config is restored later is
+  # never erroneously auto-converted.
   my $preserve_existing_on_upgrade = !$had_per_profile_marker ? 1 : 0;
-  my %audio_by_dir;
-  for my $fp (@existing_audio) {
-    (my $pdir = $fp) =~ s{/[^/]+$}{};
-    push @{$audio_by_dir{$pdir}}, $fp if $pdir ne '' && under_prefix($pdir) && -d $pdir;
-  }
-  for my $pdir (sort keys %audio_by_dir) {
-    my $p_stamp = "$pdir/.sil-mw4-aim-auto-v1";
-    next if -e $p_stamp || -l $p_stamp;
-    my $files = $audio_by_dir{$pdir};
-    my $has_gp_key = 0;
-    for my $fp (@$files) {
-      open(my $fh, '<:raw', $fp) or next;
-      local $/;
-      my $txt = <$fh>;
-      close($fh);
-      if (defined $txt && $txt =~ /^(?:\xEF\xBB\xBF)?[ \t]*EnableGamepad\@0(?:;[^=\r\n]*)?[ \t]*=/m) {
-        $has_gp_key = 1;
-        last;
-      }
-    }
-    next unless $has_gp_key;
-    if ($preserve_existing_on_upgrade) {
+  if ($preserve_existing_on_upgrade) {
+    for my $pdir (find_profile_dirs()) {
+      my $p_stamp = "$pdir/.sil-mw4-aim-auto-v1";
+      next if -e $p_stamp || -l $p_stamp;
       atomic_write($p_stamp, "preserved\n");
-    } elsif ($aim_input eq 'auto' && $ctrl_connected) {
-      my %aim_old = ('EnableGamepad@0' => 'false');
-      my %aim_new = ('EnableGamepad@0' => 'true');
-      if (update_files($files, {}, 1, \%aim_old, \%aim_new, undef)) {
-        atomic_write($p_stamp, "1\n");
+    }
+  } else {
+    my %audio_by_dir;
+    for my $fp (@existing_audio) {
+      (my $pdir = $fp) =~ s{/[^/]+$}{};
+      push @{$audio_by_dir{$pdir}}, $fp if $pdir ne '' && under_prefix($pdir) && -d $pdir;
+    }
+    for my $pdir (sort keys %audio_by_dir) {
+      my $p_stamp = "$pdir/.sil-mw4-aim-auto-v1";
+      next if -e $p_stamp || -l $p_stamp;
+      my $files = $audio_by_dir{$pdir};
+      my $has_gp_key = 0;
+      for my $fp (@$files) {
+        open(my $fh, '<:raw', $fp) or next;
+        local $/;
+        my $txt = <$fh>;
+        close($fh);
+        if (defined $txt && $txt =~ /^(?:\xEF\xBB\xBF)?[ \t]*EnableGamepad\@0(?:;[^=\r\n]*)?[ \t]*=/m) {
+          $has_gp_key = 1;
+          last;
+        }
       }
-    } else {
-      atomic_write($p_stamp, "0\n");
+      next unless $has_gp_key;
+      if ($aim_input eq 'auto' && $ctrl_connected) {
+        my %aim_old = ('EnableGamepad@0' => 'false');
+        my %aim_new = ('EnableGamepad@0' => 'true');
+        if (update_files($files, {}, 1, \%aim_old, \%aim_new, undef)) {
+          atomic_write($p_stamp, "1\n");
+        }
+      } else {
+        atomic_write($p_stamp, "0\n");
+      }
     }
   }
   if (!$had_per_profile_marker && -d $prefix && !-l $prefix && !-l $aim_per_profile_marker) {
@@ -2410,6 +2432,8 @@ mw4_launch() {
     mw4_gameinput_ov="*gameinputredist=d;gameinputredist=d;gameinput=d;*gameinput=d;"
     if [ -n "$mw4_user_ov" ]; then
       local _ov_rem="${mw4_user_ov};" _ov_ent="" _ov_lhs="" _ov_rhs="" _ov_mrem="" _ov_mod="" _ov_base="" _ov_kept="" _ov_out=""
+      local _ov_tab=$'\t' _ov_sep=""
+      _ov_sep=", ${_ov_tab}"
       while [ -n "$_ov_rem" ]; do
         _ov_ent=${_ov_rem%%;*}
         _ov_rem=${_ov_rem#*;}
@@ -2418,14 +2442,20 @@ mw4_launch() {
           *=*)
             _ov_lhs=${_ov_ent%%=*}
             _ov_rhs=${_ov_ent#*=}
-            _ov_mrem="${_ov_lhs},"
+            _ov_mrem=$_ov_lhs
             _ov_kept=""
-            while [ -n "$_ov_mrem" ]; do
-              _ov_mod=${_ov_mrem%%,*}
-              _ov_mrem=${_ov_mrem#*,}
+            # Match Wine ntdll loadorder.c module-separator grammar: commas, spaces, and tabs.
+            while :; do
+              while :; do
+                case "$_ov_mrem" in
+                  ,*|" "*|"${_ov_tab}"*) _ov_mrem=${_ov_mrem#?} ;;
+                  *) break ;;
+                esac
+              done
+              [ -n "$_ov_mrem" ] || break
+              _ov_mod=${_ov_mrem%%[${_ov_sep}]*}
+              _ov_mrem=${_ov_mrem#"$_ov_mod"}
               _ov_base=$_ov_mod
-              _ov_base=${_ov_base#"${_ov_base%%[![:space:]]*}"}
-              _ov_base=${_ov_base%"${_ov_base##*[![:space:]]}"}
               _ov_base=${_ov_base##*\\}
               _ov_base=${_ov_base##*/}
               _ov_base=${_ov_base##*:}
@@ -2438,7 +2468,6 @@ mw4_launch() {
                   continue
                   ;;
               esac
-              [ -n "$_ov_mod" ] || continue
               _ov_kept="${_ov_kept:+${_ov_kept},}${_ov_mod}"
             done
             [ -n "$_ov_kept" ] && _ov_out="${_ov_out:+${_ov_out};}${_ov_kept}=${_ov_rhs}"
@@ -2987,9 +3016,9 @@ REG
     mw4_ov_tag=$(printf '%s' "${D3DM_EXE_OVERRIDE:-}" | LC_ALL=C /usr/bin/tr -cd 'A-Za-z0-9' | /usr/bin/cut -c1-24)
     ca_cache_tag="${ca_cache_tag}.ov${mw4_ov_tag:-none}"
   fi
-  if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
-    ca_cache_tag="${ca_cache_tag}.opt1"
-  fi
+  [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && ca_cache_tag="${ca_cache_tag}.air1"
+  [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && ca_cache_tag="${ca_cache_tag}.reassoc1"
+  [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && ca_cache_tag="${ca_cache_tag}.hoist1"
   local mw4_gptk_tag=""
   if [ -n "${gptk4_ver:-}" ]; then
     mw4_gptk_tag=$(printf '%s' "${gptk4_ver#D3DMetal-}" | LC_ALL=C /usr/bin/tr -cd 'A-Za-z0-9' | /usr/bin/cut -c1-16)

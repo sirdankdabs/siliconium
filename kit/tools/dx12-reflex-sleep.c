@@ -204,6 +204,8 @@ _Static_assert(sizeof(((NvLatencyResultParamsV1 *)0)->frameReport) == 0x3c00, "f
 #define DX12_CPU_FRAME_Q_SZ                  16U
 #define DX12_INFLIGHT_RING_SZ                64U
 #define DX12_LATENCY_RING_SZ                 64U
+#define DX12_RETIRED_PID_RING_SZ             64U
+#define DX12_SETTLED_OK_RING_SZ              16U
 #define DX12_DBG_SAMPLE_CAP                  256U
 #define DX12_RENDER_PROBE_MAX_PER_EPOCH      8U
 #define DX12_MIN_RENDER_CB_NS                50000ULL      /* ignore < 50 us empty fence CBs */
@@ -271,6 +273,7 @@ typedef struct {
     uint8_t  await_tail;
     uint8_t  comp_valid;
     uint8_t  published;
+    uint8_t  suppress_telemetry;
 } PendingFrameRecord;
 
 typedef struct {
@@ -357,6 +360,10 @@ static PendingFrameRecord    g_cpu_frame_q[DX12_CPU_FRAME_Q_SZ];
 static uint32_t              g_cpu_q_head = 0;
 static uint32_t              g_cpu_q_tail = 0;
 static PendingFrameRecord    g_inflight_frames[DX12_INFLIGHT_RING_SZ];
+static uint64_t              g_retired_present_ids[DX12_RETIRED_PID_RING_SZ];
+static uint32_t              g_retired_pid_head = 0;
+static PendingFrameRecord    g_settled_ok_frames[DX12_SETTLED_OK_RING_SZ];
+static uint32_t              g_settled_ok_head = 0;
 static RenderProbeSlot       g_render_probes[DX12_INFLIGHT_RING_SZ];
 static atomic_uint_least64_t g_render_probe_done_epoch = 0ULL;
 
@@ -1455,6 +1462,46 @@ static int pop_cpu_frame_by_id_locked(uint64_t want_id, PendingFrameRecord *out)
     return 0;
 }
 
+static void record_retired_present_id_locked(uint64_t pid)
+{
+    if (pid == 0ULL) return;
+    g_retired_present_ids[g_retired_pid_head & (DX12_RETIRED_PID_RING_SZ - 1U)] = pid;
+    g_retired_pid_head++;
+}
+
+static int is_retired_present_id_locked(uint64_t pid)
+{
+    if (pid == 0ULL) return 0;
+    uint32_t count = (g_retired_pid_head < DX12_RETIRED_PID_RING_SZ)
+                         ? g_retired_pid_head
+                         : DX12_RETIRED_PID_RING_SZ;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t idx = (g_retired_pid_head - 1U - i) & (DX12_RETIRED_PID_RING_SZ - 1U);
+        if (g_retired_present_ids[idx] == pid) return 1;
+    }
+    return 0;
+}
+
+static void record_settled_ok_frame_locked(const PendingFrameRecord *rec)
+{
+    if (!rec || rec->frame_id == 0ULL) return;
+    g_settled_ok_frames[g_settled_ok_head & (DX12_SETTLED_OK_RING_SZ - 1U)] = *rec;
+    g_settled_ok_head++;
+}
+
+static int pop_settled_ok_frame_by_id_locked(uint64_t want_id, PendingFrameRecord *out)
+{
+    if (want_id == 0ULL) return 0;
+    for (uint32_t i = 0; i < DX12_SETTLED_OK_RING_SZ; i++) {
+        if (g_settled_ok_frames[i].frame_id == want_id) {
+            if (out) *out = g_settled_ok_frames[i];
+            memset(&g_settled_ok_frames[i], 0, sizeof(g_settled_ok_frames[i]));
+            return 1;
+        }
+    }
+    return 0;
+}
+
 uint64_t dx12_reflex_get_active_present_id(void)
 {
     return t_active_present_id;
@@ -1466,6 +1513,62 @@ uint64_t dx12_reflex_on_gpu_present_submitted_ex(uint64_t submit_seq,
 {
     uint64_t want_pid = (explicit_present_id != 0ULL) ? explicit_present_id : t_active_present_id;
     os_unfair_lock_lock(&g_telemetry_lock);
+
+    /* Direct attribution via Metal marker explicit_present_id (works across worker
+     * threads) or same-thread t_active_present_id first; fall back to pending CPU
+     * queue ONLY when there is a single unambiguous pending presentation. */
+    PendingFrameRecord rec;
+    int matched = 0;
+    int reject_retired = 0;
+    int ambiguous_unresolved = 0;
+    uint32_t pending_cnt = g_cpu_q_tail - g_cpu_q_head;
+    if (want_pid != 0ULL) {
+        if (is_retired_present_id_locked(want_pid)) {
+            reject_retired = 1;
+        } else if (pop_cpu_frame_by_id_locked(want_pid, &rec)) {
+            matched = 1;
+        } else if (pop_settled_ok_frame_by_id_locked(want_pid, &rec)) {
+            matched = 1;
+        } else {
+            /* Unresolved explicit present_id (retired & evicted from the retired
+             * ring, duplicate submit, or unknown ID): reject to prevent synthetic
+             * resurrection of retired telemetry. */
+            reject_retired = 1;
+        }
+    } else if (pending_cnt == 1U) {
+        rec = g_cpu_frame_q[g_cpu_q_head & (DX12_CPU_FRAME_Q_SZ - 1U)];
+        g_cpu_q_head++;
+        matched = 1;
+    } else if (pending_cnt > 1U) {
+        /* Multiple pending presentations exist without explicit/TLS attribution:
+         * do NOT consume a pending FIFO record and suppress telemetry publication
+         * so unresolved attribution never publishes bogus presentation telemetry. */
+        ambiguous_unresolved = 1;
+    }
+
+    if (reject_retired) {
+        uint64_t cur_gen = atomic_load_explicit(&g_inflight_gen, memory_order_acquire);
+        uint32_t ring_idx = (uint32_t)(submit_seq & (DX12_INFLIGHT_RING_SZ - 1U));
+        PendingFrameRecord *existing = &g_inflight_frames[ring_idx];
+        if (existing->submit_seq != 0ULL &&
+            existing->inflight_gen == cur_gen &&
+            existing->completed == 0U &&
+            existing->retired == 0U) {
+            dx12_decrement_inflight_sat();
+        }
+        memset(&rec, 0, sizeof(rec));
+        rec.frame_id = want_pid;
+        rec.gpu_submit_ns = submit_ns;
+        rec.submit_seq = submit_seq;
+        rec.inflight_gen = cur_gen;
+        rec.submitted = 1U;
+        rec.completed = 1U;
+        rec.retired = 1U;
+        rec.suppress_telemetry = 1U;
+        g_inflight_frames[ring_idx] = rec;
+        os_unfair_lock_unlock(&g_telemetry_lock);
+        return cur_gen;
+    }
 
     uint64_t prev_sub = atomic_exchange_explicit(&g_last_present_submit_ns, submit_ns,
                                                  memory_order_acq_rel);
@@ -1493,28 +1596,22 @@ uint64_t dx12_reflex_on_gpu_present_submitted_ex(uint64_t submit_seq,
     if (evicted_live && cur > 0) cur--;
     atomic_store_explicit(&g_presents_in_flight, cur + 1, memory_order_release);
 
-    /* Direct attribution via Metal marker explicit_present_id (works across worker
-     * threads) or same-thread t_active_present_id first; fall back to pending CPU
-     * queue ONLY when there is a single unambiguous pending presentation. */
-    PendingFrameRecord rec;
-    int matched = 0;
-    uint32_t pending_cnt = g_cpu_q_tail - g_cpu_q_head;
-    if (want_pid != 0ULL) {
-        matched = pop_cpu_frame_by_id_locked(want_pid, &rec);
-    } else if (pending_cnt == 1U) {
-        rec = g_cpu_frame_q[g_cpu_q_head & (DX12_CPU_FRAME_Q_SZ - 1U)];
-        g_cpu_q_head++;
-        matched = 1;
-    }
     if (!matched) {
         memset(&rec, 0, sizeof(rec));
         rec.frame_id = atomic_fetch_add_explicit(&g_frame_id_counter, 1ULL, memory_order_relaxed);
-        uint64_t sim = atomic_exchange_explicit(&g_pending_sim_start_ns, 0ULL, memory_order_acq_rel);
-        rec.has_sleep_sim = (sim != 0ULL && sim <= submit_ns) ? 1U : 0U;
-        rec.sim_start_ns = rec.has_sleep_sim ? sim : submit_ns;
-        rec.present_start_ns = submit_ns;
-        rec.present_end_ns = submit_ns;
-        rec.jit_slept = (uint8_t)atomic_exchange_explicit(&g_pending_jit_slept, 0U, memory_order_acq_rel);
+        if (ambiguous_unresolved) {
+            rec.sim_start_ns = submit_ns;
+            rec.present_start_ns = submit_ns;
+            rec.present_end_ns = submit_ns;
+            rec.suppress_telemetry = 1U;
+        } else {
+            uint64_t sim = atomic_exchange_explicit(&g_pending_sim_start_ns, 0ULL, memory_order_acq_rel);
+            rec.has_sleep_sim = (sim != 0ULL && sim <= submit_ns) ? 1U : 0U;
+            rec.sim_start_ns = rec.has_sleep_sim ? sim : submit_ns;
+            rec.present_start_ns = submit_ns;
+            rec.present_end_ns = submit_ns;
+            rec.jit_slept = (uint8_t)atomic_exchange_explicit(&g_pending_jit_slept, 0U, memory_order_acq_rel);
+        }
     }
     rec.gpu_submit_ns = submit_ns;
     rec.submit_seq = submit_seq;
@@ -1575,7 +1672,8 @@ static void publish_completed_frame_locked(PendingFrameRecord *slot,
                                            uint64_t *sim_to_gpu_us_out)
 {
     if (sim_to_gpu_us_out) *sim_to_gpu_us_out = 0ULL;
-    if (!slot || slot->published != 0U || slot->retired != 0U || slot->comp_valid == 0U) {
+    if (!slot || slot->published != 0U || slot->retired != 0U ||
+        slot->suppress_telemetry != 0U || slot->comp_valid == 0U) {
         return;
     }
     uint64_t gpu_start_ns = slot->comp_gpu_start_ns;
@@ -1793,7 +1891,7 @@ void dx12_reflex_on_gpu_present_completed_gen(uint64_t submit_seq,
     slot->completed = 1U;
     dx12_decrement_inflight_sat();
 
-    if (had_error || gpu_end_ns == 0ULL) {
+    if (had_error || gpu_end_ns == 0ULL || slot->suppress_telemetry != 0U) {
         slot->comp_valid = 0U;
         os_unfair_lock_unlock(&g_telemetry_lock);
         return;
@@ -1863,7 +1961,8 @@ void dx12_reflex_on_gpu_present_completed_gen(uint64_t submit_seq,
     /* Hold latency ring and GPU feedback publication until Present1 returns a
      * non-error, non-occluded HRESULT so failed/occluded presents can never
      * pollute telemetry even when GPU completion beats Present1 tail. */
-    if (slot->await_tail == 0U && slot->retired == 0U && slot->published == 0U) {
+    if (slot->await_tail == 0U && slot->retired == 0U &&
+        slot->suppress_telemetry == 0U && slot->published == 0U) {
         publish_completed_frame_locked(slot, now, &sim_to_gpu_us);
     }
 
@@ -2370,9 +2469,11 @@ void SIL_RFX_PRESENT_TAIL_C(uint64_t present_id, int32_t hr)
         if (retire_frame) {
             /* Failed (HRESULT < 0) or DXGI_STATUS_OCCLUDED Present1: explicitly retire
              * present_id from BOTH the pending CPU queue AND any already-promoted
-             * in-flight GPU submission so neither can mis-attribute, leak in-flight
-             * count, or publish failed/occluded telemetry. */
+             * in-flight GPU submission, and record it in g_retired_present_ids[] so
+             * a delayed worker handoff can never resurrect retired telemetry. */
+            record_retired_present_id_locked(present_id);
             (void)pop_cpu_frame_by_id_locked(present_id, NULL);
+            (void)pop_settled_ok_frame_by_id_locked(present_id, NULL);
             for (uint32_t i = 0; i < DX12_INFLIGHT_RING_SZ; i++) {
                 PendingFrameRecord *r = &g_inflight_frames[i];
                 if (r->submit_seq != 0ULL && r->frame_id == present_id) {
@@ -2383,24 +2484,37 @@ void SIL_RFX_PRESENT_TAIL_C(uint64_t present_id, int32_t hr)
                     r->completed = 1U;
                     r->await_tail = 0U;
                     r->comp_valid = 0U;
+                    r->suppress_telemetry = 1U;
                 }
             }
-        } else if (!pop_cpu_frame_by_id_locked(present_id, NULL)) {
-            /* Successful Present1 that already promoted to g_inflight_frames: finalize
-             * present_end_ns, clear await_tail, and publish buffered GPU completion if
-             * GPU already finished before Present1 returned. */
-            for (uint32_t i = 0; i < DX12_INFLIGHT_RING_SZ; i++) {
-                PendingFrameRecord *r = &g_inflight_frames[i];
-                if (r->submit_seq != 0ULL && r->frame_id == present_id && r->retired == 0U) {
-                    if (now >= r->present_start_ns) {
-                        r->present_end_ns = now;
+        } else {
+            PendingFrameRecord popped;
+            if (pop_cpu_frame_by_id_locked(present_id, &popped)) {
+                /* Successful Present1 returned before async Metal worker commit: retain
+                 * its finalized CPU record in g_settled_ok_frames[] for delayed handoff. */
+                if (now >= popped.present_start_ns) {
+                    popped.present_end_ns = now;
+                }
+                popped.await_tail = 0U;
+                record_settled_ok_frame_locked(&popped);
+            } else {
+                /* Successful Present1 that already promoted to g_inflight_frames: finalize
+                 * present_end_ns, clear await_tail, and publish buffered GPU completion if
+                 * GPU already finished before Present1 returned. */
+                for (uint32_t i = 0; i < DX12_INFLIGHT_RING_SZ; i++) {
+                    PendingFrameRecord *r = &g_inflight_frames[i];
+                    if (r->submit_seq != 0ULL && r->frame_id == present_id && r->retired == 0U) {
+                        if (now >= r->present_start_ns) {
+                            r->present_end_ns = now;
+                        }
+                        r->await_tail = 0U;
+                        if (r->completed != 0U && r->comp_valid != 0U &&
+                            r->suppress_telemetry == 0U &&
+                            r->published == 0U && r->inflight_gen == cur_gen) {
+                            publish_completed_frame_locked(r, now, &sim_to_gpu_us);
+                        }
+                        break;
                     }
-                    r->await_tail = 0U;
-                    if (r->completed != 0U && r->comp_valid != 0U &&
-                        r->published == 0U && r->inflight_gen == cur_gen) {
-                        publish_completed_frame_locked(r, now, &sim_to_gpu_us);
-                    }
-                    break;
                 }
             }
         }

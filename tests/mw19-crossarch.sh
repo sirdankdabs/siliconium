@@ -119,13 +119,15 @@ MW19_FAST_IR=1 check_metal 0:3:0:0:0:0:0 io.siliconium.mw19.crossarch.mtl0.bc0.n
 MW19_D3DM_FLUSH_POS_INF_TO_NAN=0 MW19_D3DM_SAMPLE_NAN_TO_ZERO=0 check_metal 0:3:1:0:0:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan00.os26C62
 AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
   check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
-MW19_AGX3_HOIST=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.opt1.os26C62
+MW19_AGX3_HOIST=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.hoist1.os26C62
+MW19_METALFE_REASSOCIATE=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.reassoc1.os26C62
+MW19_AIR_DISCARD_NORETURN=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.air1.os26C62
 MW19_OS_BUILD='../26C62-beta' check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62beta
 MW19_OS_BUILD='' check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11
 chip_gen=2
 check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
 MW19_CA_DRAWABLES=3 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.os26C62
-echo 'PASS MW19 CrossArch Metal 3, shader defaults, M1 Pro drawables, .opt1/.os<build> isolation and overrides'
+echo 'PASS MW19 CrossArch Metal 3, shader defaults, M1 Pro drawables, .air1/.reassoc1/.hoist1/.os<build> isolation and overrides'
 
 check_rosetta() {
   local macos=$1 want=$2 want_suffix=$3
@@ -150,11 +152,13 @@ done
 chip_gen=2
 MW19_D3DM_FAST_IR=1 check_rosetta 27 1:2:0:0:0:0:0 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.os26C62
 MW19_FAST_IR=1 check_rosetta 27 1:2:0:0:0:0:0 io.siliconium.mw19.rosetta.mtl1.bc0.nan00.os26C62
-MW19_AIR_DISCARD_NORETURN=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.opt1.os26C62
+MW19_AIR_DISCARD_NORETURN=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.air1.os26C62
+MW19_METALFE_REASSOCIATE=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.reassoc1.os26C62
+MW19_AGX3_HOIST=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.hoist1.os26C62
 AIR_DISCARD_FRAGMENT_NORETURN=1 check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11.os26C62
 MW19_OS_BUILD='' check_rosetta 27 1:2:1:1:1:1:1 io.siliconium.mw19.rosetta.mtl1.bc1.nan11
 unset MW19_OS_BUILD
-echo 'PASS MW19 Rosetta M1 preservation, M2+/M3+/M5+ shader guards, .opt1/.os<build> isolation and fast-IR opt-out'
+echo 'PASS MW19 Rosetta M1 preservation, M2+/M3+/M5+ shader guards, .air1/.reassoc1/.hoist1/.os<build> isolation and fast-IR opt-out'
 
 # Verify GPTK 4 version and ABI mismatch warnings on macOS 27.3+.
 (

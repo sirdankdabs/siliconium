@@ -242,21 +242,26 @@ done
 
 # 6b. Behavioral test: MW4_AIM_INPUT + SIL_CONTROLLER_CONNECTED on */g.cod26.1.0.l.txt
 #     (per-profile $profile_dir/.sil-mw4-aim-auto-v1 tracking: preserves deliberate existing
-#     Mouse & Keyboard preferences on upgrade, auto-enables brand-new/post-first-run profiles
-#     once when a controller is connected, tracks multiple profiles independently, and stays
-#     decoupled from MW4_PERF_TUNE=0).
+#     Mouse & Keyboard preferences on upgrade, stamps ALL pre-existing profile dirs during
+#     baseline discovery even when g.cod26.1.0.l.txt or EnableGamepad@0 is missing/unreadable,
+#     auto-enables brand-new post-baseline profiles once when a controller is connected,
+#     tracks multiple profiles independently, and stays decoupled from MW4_PERF_TUNE=0).
 aim_pfx="$tmp/mw4-aim"
 aim_players="$aim_pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
 aim_sub="$aim_players/76561198000000001"
-mkdir -p "$aim_sub"
+mkdir -p "$aim_players"
 aim_file="$aim_sub/g.cod26.1.0.l.txt"
-# Case 1: Fresh prefix Launch #1 (g.cod26.1.0.l.txt absent, even if s.1.0.cod26.txt stamps .sil-mw4-preset-v6)
-#         must NOT stamp $aim_sub/.sil-mw4-aim-auto-v1 before the profile config exists.
+# Case 1: Fresh prefix Launch #1 (no profile dirs exist yet, even if s.1.0.cod26.txt stamps .sil-mw4-preset-v6)
+#         establishes .sil-mw4-aim-per-profile-v1; a newly created post-baseline profile dir without
+#         g.cod26.1.0.l.txt yet must NOT burn $aim_sub/.sil-mw4-aim-auto-v1 before the config exists.
 printf '1\n\nShaderQuality@0;19450;7764 = Low\nShadingQuality@0;14472;11445 = Low\n' > "$aim_players/s.1.0.cod26.txt"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
-[ ! -e "$aim_sub/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim burned per-profile stamp before g.cod26.1.0.l.txt existed"
 [ -f "$aim_pfx/.sil-mw4-preset-v6" ] || fail "MW4 Launch #1 did not stamp graphics preset"
-# Launch #2 once g.cod26.1.0.l.txt appears -> seeds EnableGamepad@0 = true and writes $aim_sub/.sil-mw4-aim-auto-v1
+[ -f "$aim_pfx/.sil-mw4-aim-per-profile-v1" ] || fail "MW4 Launch #1 did not write per-profile baseline marker"
+mkdir -p "$aim_sub"
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+[ ! -e "$aim_sub/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim burned per-profile stamp before g.cod26.1.0.l.txt existed"
+# Next launch once g.cod26.1.0.l.txt appears -> seeds EnableGamepad@0 = true and writes $aim_sub/.sil-mw4-aim-auto-v1
 printf '1\n\nEnableGamepad@0;57752;48403 = false\nEnableGamepadHandheld@0;57752;20945 = true\nAudioMixPreset@0;5555;35888 = headphones\n' > "$aim_file"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
 grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_file" || fail "MW4 auto aim seed did not enable gamepad: $(cat "$aim_file")"
@@ -335,13 +340,51 @@ grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_unstamped_sub/g.cod26.1.0.l
 grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_unstamped_sub2/g.cod26.1.0.l.txt" ||
   fail "MW4 newly created Profile 2 on unstamped MW4_PERF_TUNE=0 prefix did not auto-enable gamepad"
 
+# Case 2c (MW4-1 baseline discovery completeness): pre-existing profile directories present
+#          at baseline migration whose g.cod26.1.0.l.txt is missing, lacks EnableGamepad@0,
+#          or is temporarily unreadable MUST ALL be stamped preserved during baseline discovery,
+#          so when their configs are later restored with EnableGamepad@0 = false they are NEVER
+#          auto-converted, while a brand-new profile dir created afterwards still auto-enables!
+aim_bl="$tmp/mw4-aim-baseline-dirs"
+aim_bl_players="$aim_bl/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
+aim_bl_empty="$aim_bl_players/76561198000000021"
+aim_bl_nokey="$aim_bl_players/76561198000000022"
+aim_bl_unreadable="$aim_bl_players/76561198000000023"
+mkdir -p "$aim_bl_empty" "$aim_bl_nokey" "$aim_bl_unreadable"
+printf '1\n\nAudioMixPreset@0;5555;35888 = headphones\n' > "$aim_bl_nokey/g.cod26.1.0.l.txt"
+printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_bl_unreadable/g.cod26.1.0.l.txt"
+chmod 000 "$aim_bl_unreadable/g.cod26.1.0.l.txt"
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_bl" 1920 1080 16 16 8 1 1 1 1 auto 0 160
+chmod 600 "$aim_bl_unreadable/g.cod26.1.0.l.txt"
+[ -f "$aim_bl/.sil-mw4-aim-per-profile-v1" ] || fail "MW4-1 baseline missing prefix marker"
+[ -f "$aim_bl_empty/.sil-mw4-aim-auto-v1" ] || fail "MW4-1 baseline missed empty existing profile dir"
+[ -f "$aim_bl_nokey/.sil-mw4-aim-auto-v1" ] || fail "MW4-1 baseline missed existing profile dir lacking EnableGamepad@0"
+[ -f "$aim_bl_unreadable/.sil-mw4-aim-auto-v1" ] || fail "MW4-1 baseline missed existing profile dir with unreadable config"
+# Now restore deliberate M&K configs in all 3 pre-existing dirs AND add a brand-new 4th profile dir
+printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_bl_empty/g.cod26.1.0.l.txt"
+printf '1\n\nEnableGamepad@0;57752;48403 = false\nAudioMixPreset@0;5555;35888 = headphones\n' > "$aim_bl_nokey/g.cod26.1.0.l.txt"
+aim_bl_new="$aim_bl_players/76561198000000024"
+mkdir -p "$aim_bl_new"
+printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_bl_new/g.cod26.1.0.l.txt"
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_bl" 1920 1080 16 16 8 1 1 1 1 auto 0 160
+grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_bl_empty/g.cod26.1.0.l.txt" ||
+  fail "MW4-1 auto-converted previously empty existing profile dir after config restore"
+grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_bl_nokey/g.cod26.1.0.l.txt" ||
+  fail "MW4-1 auto-converted existing profile dir that lacked EnableGamepad@0 at baseline"
+grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_bl_unreadable/g.cod26.1.0.l.txt" ||
+  fail "MW4-1 auto-converted existing profile dir whose config was unreadable at baseline"
+grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_bl_new/g.cod26.1.0.l.txt" ||
+  fail "MW4-1 failed to auto-enable brand-new profile dir created after baseline"
+
 # Case 3: Fresh profile initialized without a controller connected stays false even if a controller is plugged in later
 aim_mk="$tmp/mw4-aim-mk"
-aim_mk_sub="$aim_mk/drive_c/users/player/AppData/Local/Activision/Call of Duty/players/76561198000000005"
-mkdir -p "$aim_mk_sub"
-# Launch #1 establishes per-profile tracking before g.cod26.1.0.l.txt is created by the game
+aim_mk_players="$aim_mk/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
+aim_mk_sub="$aim_mk_players/76561198000000005"
+mkdir -p "$aim_mk_players"
+# Launch #1 establishes per-profile tracking before the profile directory is created by the game
 SIL_CONTROLLER_CONNECTED=0 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_mk" 1920 1080 16 16 8 1 1 1 1 auto 1 160
 [ -f "$aim_mk/.sil-mw4-aim-per-profile-v1" ] || fail "MW4 Launch #1 missing per-profile marker"
+mkdir -p "$aim_mk_sub"
 printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_mk_sub/g.cod26.1.0.l.txt"
 SIL_CONTROLLER_CONNECTED=0 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_mk" 1920 1080 16 16 8 1 1 1 1 auto 1 160
 grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_mk_sub/g.cod26.1.0.l.txt" || fail "MW4 auto aim flipped without controller"
@@ -351,17 +394,19 @@ grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_mk_sub/g.cod26.1.0.l.txt" |
 
 # Case 4: Fresh MW4_PERF_TUNE=0 (perf_tune=0) prefix Launch #1 -> Launch #2 auto-enables once when controller connected
 aim_notune="$tmp/mw4-aim-notune"
-aim_notune_sub="$aim_notune/drive_c/users/player/AppData/Local/Activision/Call of Duty/players/76561198000000003"
-mkdir -p "$aim_notune_sub"
+aim_notune_players="$aim_notune/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
+aim_notune_sub="$aim_notune_players/76561198000000003"
+mkdir -p "$aim_notune_players"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_notune" 1920 1080 16 16 8 1 1 1 1 auto 0 160
 [ -f "$aim_notune/.sil-mw4-aim-per-profile-v1" ] || fail "MW4 perf_tune=0 Launch #1 missing per-profile marker"
 [ ! -e "$aim_notune/.sil-mw4-preset-v6" ] || fail "MW4 perf_tune=0 unexpectedly stamped preset-v6"
+mkdir -p "$aim_notune_sub"
 printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_notune_sub/g.cod26.1.0.l.txt"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_notune" 1920 1080 16 16 8 1 1 1 1 auto 0 160
 grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_notune_sub/g.cod26.1.0.l.txt" ||
   fail "MW4 auto aim failed with MW4_PERF_TUNE=0: $(cat "$aim_notune_sub/g.cod26.1.0.l.txt")"
 [ -f "$aim_notune_sub/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim missing per-profile .sil-mw4-aim-auto-v1 with MW4_PERF_TUNE=0"
-echo "PASS MW4_AIM_INPUT + SIL_CONTROLLER_CONNECTED (per-profile stamps, stamped & unstamped upgrade M&K preservation, Launch #1->#2 defer, multi-profile, MW4_PERF_TUNE=0, explicit controller/mouse)"
+echo "PASS MW4_AIM_INPUT + SIL_CONTROLLER_CONNECTED (per-profile stamps, baseline discovery of empty/no-key/unreadable dirs, stamped & unstamped upgrade M&K preservation, Launch #1->#2 defer, multi-profile, MW4_PERF_TUNE=0, explicit controller/mouse)"
 
 # 6c. Behavioral test: MW4 GameInputRedist.dll default disablement + MW4_DISABLE_GAMEINPUT=0 opt-out,
 #     incoming WINEDLLOVERRIDES preservation with deterministic precedence (MW4-2), and full
@@ -390,7 +435,8 @@ if printf '%s\n' "$gi_off_out" | grep -Fqi 'gameinput'; then
 fi
 
 # MW4-2: preserve unrelated incoming WINEDLLOVERRIDES entries while stripping path-qualified,
-#        wildcard, bare, mixed-case, .dll, and comma-grouped GameInput conflicts when disabled.
+#        wildcard, bare, mixed-case, .dll, comma-, space-, and tab-grouped GameInput conflicts
+#        (matching Wine ntdll loadorder.c separator grammar).
 gi_merge_def=$(env -i PATH=/usr/bin:/bin WINEDLLOVERRIDES="dinput8=n,b;custom_mod=n" /bin/bash -eu -c '
   sp26_sub="sp26"
   f() { . "'"$tmp/mw4-gi-ov.sh"'"; printf "%s\n" "$WINEDLLOVERRIDES"; }
@@ -400,7 +446,7 @@ gi_merge_def=$(env -i PATH=/usr/bin:/bin WINEDLLOVERRIDES="dinput8=n,b;custom_mo
   fail "MW4 WINEDLLOVERRIDES did not preserve incoming entries with deterministic precedence: got=$gi_merge_def"
 
 gi_merge_strip=$(env -i PATH=/usr/bin:/bin \
-  WINEDLLOVERRIDES='C:\mw4\sp26\gameinputredist=n;C:/mw4/sp26/GameInput.DLL=n;c:GameInputRedist.dll=n,b;dinput8,C:\Program Files\MW4\GameInputRedist.dll,*GameInput=n,b;*\gameinputredist=n;custom_gameinput_helper=n;gameinput=n' \
+  WINEDLLOVERRIDES='C:\mw4\sp26\gameinputredist=n;C:/mw4/sp26/GameInput.DLL=n;c:GameInputRedist.dll=n,b;dinput8,C:\MW4\GameInputRedist.dll,*GameInput=n,b;*\gameinputredist=n;custom_gameinput_helper=n;gameinput=n' \
   /bin/bash -eu -c '
     sp26_sub="sp26"
     f() { . "'"$tmp/mw4-gi-ov.sh"'"; printf "%s\n" "$WINEDLLOVERRIDES"; }
@@ -408,6 +454,17 @@ gi_merge_strip=$(env -i PATH=/usr/bin:/bin \
   ')
 [ "$gi_merge_strip" = "dinput8=n,b;custom_gameinput_helper=n;${gi_def_out}" ] ||
   fail "MW4 WINEDLLOVERRIDES did not strip path-qualified/wildcard GameInput conflicts: got=$gi_merge_strip"
+
+# Space- and tab-separated module groups in both orders (GameInput first vs unrelated first, mixed separators)
+gi_merge_ws=$(env -i PATH=/usr/bin:/bin \
+  WINEDLLOVERRIDES=$'C:\\mw4\\sp26\\gameinputredist.dll dinput8=n;xinput1_4 C:\\mw4\\sp26\\GameInput.dll=n,b;dsound\t*GameInputRedist.dll\tcustom_mod=n; , \t C:/mw4/gameinput.dll \t , *gameinputredist , winmm =b;gameinput *gameinputredist=n' \
+  /bin/bash -eu -c '
+    sp26_sub="sp26"
+    f() { . "'"$tmp/mw4-gi-ov.sh"'"; printf "%s\n" "$WINEDLLOVERRIDES"; }
+    f
+  ')
+[ "$gi_merge_ws" = "dinput8=n;xinput1_4=n,b;dsound,custom_mod=n;winmm=b;${gi_def_out}" ] ||
+  fail "MW4 WINEDLLOVERRIDES mishandled space/tab-grouped overrides: got=$gi_merge_ws"
 
 gi_merge_only_gi=$(env -i PATH=/usr/bin:/bin WINEDLLOVERRIDES='C:\mw4\sp26\gameinputredist=n;*gameinput=n' /bin/bash -eu -c '
   sp26_sub="sp26"

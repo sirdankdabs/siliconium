@@ -640,6 +640,7 @@ int main(void)
     for (size_t i = 0; i < sizeof(payload); ++i) payload[i] = (unsigned char)((i * 31u + 7u) & 0xffu);
     HANDLE sock_h = (HANDLE)(uintptr_t)0x120;
     HANDLE ev_h   = (HANDLE)(uintptr_t)0x240;
+    int passed = 0;
 
     /* 1. Short write + deferred SO_SNDTIMEO timeout (overlapped blocking socket) */
     {{
@@ -661,6 +662,7 @@ int main(void)
         assert(g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
         assert(g_env.wire_len == 4096 && memcmp(g_env.wire, payload, 4096) == 0);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 1b. Short write + STATUS_ALERTED additional partial write + deferred SO_SNDTIMEO */
@@ -684,6 +686,7 @@ int main(void)
         assert(io.Status == STATUS_SUCCESS && io.Information == 6144);
         assert(g_env.wire_len == 6144 && memcmp(g_env.wire, payload, 6144) == 0);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 1c. Initial zero-byte EAGAIN -> queued STATUS_PENDING -> STATUS_ALERTED partial write -> deferred SO_SNDTIMEO */
@@ -709,6 +712,7 @@ int main(void)
         assert(g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
         assert(g_env.wire_len == 4096 && memcmp(g_env.wire, payload, 4096) == 0);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 1d. Initial zero-byte EAGAIN -> queued STATUS_PENDING -> STATUS_ALERTED partial write -> deferred ECONNRESET */
@@ -733,6 +737,7 @@ int main(void)
         assert(g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
         assert(g_env.wire_len == 4096 && memcmp(g_env.wire, payload, 4096) == 0);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 1e. Initial zero-byte EAGAIN -> queued STATUS_PENDING -> STATUS_ALERTED partial write -> next STATUS_ALERTED try_send() ECONNRESET */
@@ -758,6 +763,7 @@ int main(void)
         assert(g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
         assert(g_env.wire_len == 3072 && memcmp(g_env.wire, payload, 3072) == 0);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 1f. Initial zero-byte EAGAIN -> non-overlapped sync socket (sb==0) -> STATUS_ALERTED partial write -> deferred ECONNRESET */
@@ -779,6 +785,7 @@ int main(void)
         assert(g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
         assert(g_env.wire_len == 5120 && memcmp(g_env.wire, payload, 5120) == 0);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 1g. Initial zero-byte EAGAIN -> retry STATUS_ALERTED partial write -> STATUS_PENDING -> deferred SO_SNDTIMEO */
@@ -803,6 +810,7 @@ int main(void)
         assert(g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
         assert(g_env.wire_len == 2048 && memcmp(g_env.wire, payload, 2048) == 0);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 2a. Short write + deferred hard error (ECONNRESET) directly from wineserver */
@@ -823,6 +831,7 @@ int main(void)
         assert(fin_st == STATUS_SUCCESS && io.Status == STATUS_SUCCESS && io.Information == 4096);
         assert(g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 2b. Short write + deferred ECONNRESET on non-overlapped sync socket (server/async.c sb==0) */
@@ -840,6 +849,7 @@ int main(void)
         assert(st == STATUS_SUCCESS && ws2_eval(st, &io, &sent) == 0 && sent == 4096);
         assert(io.Status == STATUS_SUCCESS && io.Information == 4096);
         assert(g_env.clear_write_calls == 1 && g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 2c. Short write + deferred STATUS_ALERTED followed by try_send() hard ECONNRESET */
@@ -860,6 +870,7 @@ int main(void)
         assert(ws2_eval(st, &io, &sent) == 0 && sent == 4096);
         assert(fin_st == STATUS_SUCCESS && io.Status == STATUS_SUCCESS && io.Information == 4096);
         assert(g_env.clear_write_calls == 1 && g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 2d. Short write + deferred STATUS_ALERTED with server_get_unix_fd() failure (no leak) */
@@ -880,6 +891,7 @@ int main(void)
         assert(ws2_eval(st, &io, &sent) == 0 && sent == 4096);
         assert(fin_st == STATUS_SUCCESS && io.Status == STATUS_SUCCESS && io.Information == 4096);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 3a. Short write + immediate FIONBIO transition (non-empty write_q -> STATUS_DEVICE_NOT_READY) */
@@ -898,6 +910,7 @@ int main(void)
         assert(memcmp(g_env.rem_data, payload + 4096, 12288) == 0);
         cleanup_rem_async();
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 3b. Short write + immediate FIONBIO transition (empty write_q -> STATUS_ALERTED nonblocking) */
@@ -917,6 +930,7 @@ int main(void)
         assert(memcmp(g_env.rem_data, payload + 5120, 11264) == 0);
         cleanup_rem_async();
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 4a. Short write + tail allocation failure (non-blocking fast-path) */
@@ -932,6 +946,7 @@ int main(void)
         assert(st == STATUS_SUCCESS && ws2_eval(st, &io, &sent) == 0 && sent == 4096);
         assert(!g_env.has_rem_async && g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 4b. Short write + immediate FIONBIO + tail allocation failure */
@@ -947,6 +962,7 @@ int main(void)
         ULONG sent = 0;
         assert(st == STATUS_SUCCESS && ws2_eval(st, &io, &sent) == 0 && sent == 4096);
         assert(!g_env.has_rem_async && g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 4c. Short write + STATUS_ALERTED FIONBIO + tail allocation failure */
@@ -964,6 +980,7 @@ int main(void)
         assert(st == STATUS_SUCCESS && ws2_eval(st, &io, &sent) == 0 && sent == 5120);
         assert(!g_env.has_rem_async && g_env.clear_write_calls == 1);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 5a. Control: stock overlapped send (FORCE_ASYNC) MUST preserve deferred SO_SNDTIMEO / ECONNRESET */
@@ -981,6 +998,7 @@ int main(void)
         assert(mock_deliver_apc(STATUS_IO_TIMEOUT, &fin_st, &fin_info) == TRUE);
         assert(fin_st == STATUS_IO_TIMEOUT && io.Status == STATUS_IO_TIMEOUT && io.Information == 4096);
         assert(g_env.clear_write_calls == 0 && g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 5b. Control: blocking fast-path pure EAGAIN (sent_len == 0) MUST preserve deferred SO_SNDTIMEO */
@@ -998,6 +1016,7 @@ int main(void)
         assert(mock_deliver_apc(STATUS_IO_TIMEOUT, &fin_st, &fin_info) == TRUE);
         assert(fin_st == STATUS_IO_TIMEOUT && io.Status == STATUS_IO_TIMEOUT && io.Information == 0);
         assert(g_env.clear_write_calls == 0 && g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 5c. Control: blocking fast-path short write + deferred STATUS_ALERTED full completion */
@@ -1020,6 +1039,7 @@ int main(void)
         assert(g_env.clear_write_calls == 0);
         assert(g_env.wire_len == 16384 && memcmp(g_env.wire, payload, 16384) == 0);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
     /* 5d. Control: blocking fast-path pure EAGAIN (sent_len == 0) on non-overlapped sync socket MUST preserve deferred SO_SNDTIMEO without touching IOSB */
@@ -1036,9 +1056,11 @@ int main(void)
         assert(st == STATUS_IO_TIMEOUT);
         assert(io.Status == STATUS_PENDING && io.Information == 0);
         assert(g_env.clear_write_calls == 0 && g_env.live_allocs == 0 && g_env.live_fds == 0);
+        passed++;
     }}
 
-    puts("PASS  H1 socket sync-send fault-injection unit tests (19 scenarios)");
+    assert(passed == 20);
+    printf("PASS  H1 socket sync-send fault-injection unit tests (%d scenarios)\\n", passed);
     return 0;
 }}
 """

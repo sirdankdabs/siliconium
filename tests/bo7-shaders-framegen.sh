@@ -514,16 +514,16 @@ run_ros_env() {
 
 # Live kern.osversion is appended by default when BO7_OS_BUILD is unset (CrossArch defaults RGB32=0 + Wave A2 mlc=0; Rosetta untouched).
 out=$(run_ca_env 2 1)
-test "$out" = "bc=1 nan=1,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.nan1.rgb0.mlc0${live_os_build:+.os$live_os_build} fg=0"
+test "$out" = "bc=1 nan=1,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.rgb0.mlc0${live_os_build:+.os$live_os_build} fg=0"
 out=$(run_ros_env 2 1)
-test "$out" = "bc=1 nan=1,1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.nan1${live_os_build:+.os$live_os_build} fg=0"
+test "$out" = "bc=1 nan=1,1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.snan1.fnan1${live_os_build:+.os$live_os_build} fg=0"
 
 # M2 Pro & M5 Pro (Apple8+): bounds=1, nan=1,1, LLVM unset even if ambient set, BO7_FRAMEGEN=2 ignored in CrossArch
 for chip in 2 5; do
   out=$(run_ca_env "$chip" 2 BO7_OS_BUILD=26C62 AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 BO7_FRAMEGEN=2)
-  test "$out" = "bc=1 nan=1,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.nan1.rgb0.mlc0.os26C62 fg=0"
+  test "$out" = "bc=1 nan=1,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.rgb0.mlc0.os26C62 fg=0"
   out=$(run_ros_env "$chip" 2 BO7_OS_BUILD=26C62 AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1)
-  test "$out" = "bc=1 nan=1,1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.nan1.os26C62 fg=2"
+  test "$out" = "bc=1 nan=1,1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.snan1.fnan1.os26C62 fg=2"
 done
 
 # M1 Pro (Apple7): bounds=1, nan=0,0, LLVM unset, separate cache tag in both Rosetta and CrossArch
@@ -566,9 +566,11 @@ test "$out" = "bc=1 nan=1,0 air=<unset> re=<unset> hoist=<unset> cache=io.silico
 out=$(run_ros_env 2 1 BO7_OS_BUILD=26C62 BO7_D3DM_SAMPLE_NAN_TO_ZERO=0 BO7_D3DM_FLUSH_POS_INF_TO_NAN=1)
 test "$out" = "bc=1 nan=0,1 air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.rosetta.mtl1.bc1.fnan1.os26C62 fg=0"
 
-# Explicit opt-in for LLVM/Bridgeplay/RGB32 isolates cache
+# Explicit opt-in for LLVM/Bridgeplay/RGB32 isolates cache (distinct .hoist1 vs .reassoc1 vs .air1)
 out=$(run_ca_env 5 2 BO7_OS_BUILD=26C62 BO7_AGX3_HOIST=1 BO7_CROSSARCH_BRIDGEPLAY=2)
-test "$out" = "bc=1 nan=1,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=1 cache=io.siliconium.bo7.crossarch.mtl1.bc1.nan1.opt1.rgb0.mlc0.os26C62 fg=2"
+test "$out" = "bc=1 nan=1,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=1 cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.hoist1.rgb0.mlc0.os26C62 fg=2"
+out=$(run_ca_env 5 2 BO7_OS_BUILD=26C62 BO7_METALFE_REASSOCIATE=1)
+test "$out" = "bc=1 nan=1,1 rgb=0 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=1 hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.reassoc1.rgb0.mlc0.os26C62 fg=0"
 out=$(run_ca_env 1 1 BO7_OS_BUILD=26C62 BO7_D3DM_RGB32_TYPED_BUFFERS=1)
 test "$out" = "bc=1 nan=0,0 rgb=1 mlc=0 uat=<unset> rsc=<unset> sbm=<unset> rm=<unset> air=<unset> re=<unset> hoist=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.rgb1.mlc0.os26C62 fg=0"
 out=$(run_ros_env 1 1 BO7_OS_BUILD=26C62 D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0)

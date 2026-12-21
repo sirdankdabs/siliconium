@@ -101,6 +101,10 @@ static void reset_all_state(void)
     g_cpu_q_head = 0U;
     g_cpu_q_tail = 0U;
     memset(g_inflight_frames, 0, sizeof(g_inflight_frames));
+    memset(g_retired_present_ids, 0, sizeof(g_retired_present_ids));
+    g_retired_pid_head = 0U;
+    memset(g_settled_ok_frames, 0, sizeof(g_settled_ok_frames));
+    g_settled_ok_head = 0U;
     memset(g_render_probes, 0, sizeof(g_render_probes));
     atomic_store(&g_render_probe_done_epoch, 0ULL);
     memset(g_lat_ring, 0, sizeof(g_lat_ring));
@@ -1315,21 +1319,122 @@ static void test_m2_present1_id_and_hr_retirement(void)
     assert(res.frameReport[63].presentEndTime > res.frameReport[62].presentEndTime);
 
     /* 4c. Ambiguous off-thread submission (explicit_pid == 0 and t_active_present_id == 0)
-     *     when multiple pending presentations exist MUST NOT consume either pending FIFO record! */
+     *     when multiple pending presentations exist MUST NOT consume either pending FIFO record
+     *     AND MUST suppress telemetry publication when its GPU completion arrives! */
     reset_all_state();
     uint64_t idAmbA = dx12_reflex_present_head_c();
     uint64_t idAmbB = dx12_reflex_present_head_c();
     assert((g_cpu_q_tail - g_cpu_q_head) == 2U);
-    OffThreadSubmitArg ambArg = { 18ULL, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 0ULL };
+    uint64_t t_amb = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    OffThreadSubmitArg ambArg = { 18ULL, t_amb, 0ULL };
     pthread_t thAmb;
     assert(pthread_create(&thAmb, NULL, off_thread_submit_worker, &ambArg) == 0);
     assert(pthread_join(thAmb, NULL) == 0);
     assert((g_cpu_q_tail - g_cpu_q_head) == 2U); /* neither A nor B was stolen! */
+    assert(atomic_load(&g_presents_in_flight) == 1);
     assert(g_inflight_frames[18U & (DX12_INFLIGHT_RING_SZ - 1U)].frame_id != idAmbA);
     assert(g_inflight_frames[18U & (DX12_INFLIGHT_RING_SZ - 1U)].frame_id != idAmbB);
+    assert(g_inflight_frames[18U & (DX12_INFLIGHT_RING_SZ - 1U)].suppress_telemetry == 1U);
+    /* GPU completion for ambiguous unresolved submission MUST decrement in_flight cleanly
+     * and publish ZERO telemetry (latency ring, gpu_end, feedback count, EWMA untouched). */
+    dx12_reflex_on_gpu_present_completed(18ULL, t_amb + 500000ULL, t_amb + 9000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_inflight_frames[18U & (DX12_INFLIGHT_RING_SZ - 1U)].published == 0U);
+    assert(g_lat_ring_count == 0U);
+    assert(atomic_load(&g_last_gpu_end_ns) == 0ULL);
+    assert(atomic_load(&g_last_gpu_feedback_ns) == 0ULL);
+    assert(atomic_load(&g_gpu_feedback_count) == 0ULL);
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) == 0ULL);
+    assert(atomic_load(&g_ewma_gpu_active_ns) == 0ULL);
     dx12_reflex_present_tail_c(idAmbA, (int32_t)0x087A0001U);
     dx12_reflex_present_tail_c(idAmbB, (int32_t)0x087A0001U);
     assert(g_cpu_q_head == g_cpu_q_tail);
+
+    /* 4d. M2(b) delayed off-thread worker submission AFTER Present1 fails or returns
+     *     DXGI_STATUS_OCCLUDED: captured explicit_present_id MUST be rejected (slot tagged
+     *     retired, g_presents_in_flight untouched, GPU completion publishes ZERO telemetry).
+     *     Also verify retired-ring eviction (>64 retires) still rejects stale explicit IDs,
+     *     while delayed worker submission for a settled S_OK Present1 attributes cleanly. */
+    reset_all_state();
+    uint64_t idDelayFail = dx12_reflex_present_head_c();
+    dx12_reflex_present_tail_c(idDelayFail, (int32_t)0x80004005U /* E_FAIL */);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    uint64_t t_df = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    OffThreadSubmitArg dfArg = { 19ULL, t_df, idDelayFail };
+    pthread_t thDf;
+    assert(pthread_create(&thDf, NULL, off_thread_submit_worker, &dfArg) == 0);
+    assert(pthread_join(thDf, NULL) == 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_inflight_frames[19U & (DX12_INFLIGHT_RING_SZ - 1U)].retired == 1U);
+    assert(g_inflight_frames[19U & (DX12_INFLIGHT_RING_SZ - 1U)].suppress_telemetry == 1U);
+    dx12_reflex_on_gpu_present_completed(19ULL, t_df + 500000ULL, t_df + 9000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_lat_ring_count == 0U);
+    assert(atomic_load(&g_last_gpu_end_ns) == 0ULL);
+    assert(atomic_load(&g_last_gpu_feedback_ns) == 0ULL);
+    assert(atomic_load(&g_gpu_feedback_count) == 0ULL);
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) == 0ULL);
+    assert(atomic_load(&g_ewma_gpu_active_ns) == 0ULL);
+
+    uint64_t idDelayOcc = dx12_reflex_present_head_c();
+    dx12_reflex_present_tail_c(idDelayOcc, (int32_t)0x087A0001U /* DXGI_STATUS_OCCLUDED */);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    uint64_t t_do = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    OffThreadSubmitArg doArg = { 22ULL, t_do, idDelayOcc };
+    pthread_t thDo;
+    assert(pthread_create(&thDo, NULL, off_thread_submit_worker, &doArg) == 0);
+    assert(pthread_join(thDo, NULL) == 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_inflight_frames[22U & (DX12_INFLIGHT_RING_SZ - 1U)].retired == 1U);
+    assert(g_inflight_frames[22U & (DX12_INFLIGHT_RING_SZ - 1U)].suppress_telemetry == 1U);
+    dx12_reflex_on_gpu_present_completed(22ULL, t_do + 500000ULL, t_do + 9000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_lat_ring_count == 0U);
+    assert(atomic_load(&g_last_gpu_end_ns) == 0ULL);
+    assert(atomic_load(&g_last_gpu_feedback_ns) == 0ULL);
+    assert(atomic_load(&g_gpu_feedback_count) == 0ULL);
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) == 0ULL);
+    assert(atomic_load(&g_ewma_gpu_active_ns) == 0ULL);
+
+    /* Overflow g_retired_present_ids[64] with 70 additional failures: stale idDelayFail
+     * MUST still be rejected rather than resurrected as a synthetic frame! */
+    for (int r = 0; r < 70; r++) {
+        uint64_t tmp_id = dx12_reflex_present_head_c();
+        dx12_reflex_present_tail_c(tmp_id, (int32_t)0x80004005U);
+    }
+    OffThreadSubmitArg evArg = { 23ULL, t_do + 10000000ULL, idDelayFail };
+    pthread_t thEv;
+    assert(pthread_create(&thEv, NULL, off_thread_submit_worker, &evArg) == 0);
+    assert(pthread_join(thEv, NULL) == 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_inflight_frames[23U & (DX12_INFLIGHT_RING_SZ - 1U)].retired == 1U);
+    dx12_reflex_on_gpu_present_completed(23ULL, t_do + 10500000ULL, t_do + 19000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_lat_ring_count == 0U);
+    assert(atomic_load(&g_gpu_feedback_count) == 0ULL);
+
+    /* Positive control: Present1 returns S_OK BEFORE delayed worker submits explicit_pid ->
+     * settled-OK handoff attributes accurately and publishes exactly 1 valid report. */
+    uint64_t idDelayOk = dx12_reflex_present_head_c();
+    nanosleep(&ms2, NULL);
+    dx12_reflex_present_tail_c(idDelayOk, 0 /* S_OK */);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    uint64_t t_dok = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    OffThreadSubmitArg dokArg = { 24ULL, t_dok, idDelayOk };
+    pthread_t thDok;
+    assert(pthread_create(&thDok, NULL, off_thread_submit_worker, &dokArg) == 0);
+    assert(pthread_join(thDok, NULL) == 0);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+    assert(g_inflight_frames[24U & (DX12_INFLIGHT_RING_SZ - 1U)].retired == 0U);
+    assert(g_inflight_frames[24U & (DX12_INFLIGHT_RING_SZ - 1U)].suppress_telemetry == 0U);
+    dx12_reflex_on_gpu_present_completed(24ULL, t_dok + 500000ULL, t_dok + 9000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_lat_ring_count == 1U);
+    memset(&res, 0, sizeof(res));
+    res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    assert(res.frameReport[63].frameID == idDelayOk);
+    assert(res.frameReport[63].presentEndTime > res.frameReport[63].presentStartTime);
 
     /* 5. Failed Present1 BEFORE promotion retires ONLY that pending CPU record. */
     reset_all_state();
@@ -2299,7 +2404,7 @@ int main(void)
             uintptr_t p_old = 0;
             __weak SilMockQ4 *weakAbandoned = nil;
             @autoreleasepool {
-                SilMockQ4 *abandoned = [SilMockQ4 new];
+                __attribute__((objc_precise_lifetime)) SilMockQ4 *abandoned = [SilMockQ4 new];
                 weakAbandoned = abandoned;
                 p_old = (uintptr_t)(__bridge void *)abandoned;
                 objc_setAssociatedObject(abandoned, &kTestDeallocObserverKey,
@@ -2307,6 +2412,7 @@ int main(void)
                 [abandoned waitForDrawable:dummyDrw];
                 assert(mtl4_peek_wait_queue(abandoned) == 1);
                 assert(weakAbandoned != nil);
+                (void)[abandoned self];
             }
             /* Dealloc & associated-object teardown MUST have run deterministically! */
             assert(weakAbandoned == nil);
@@ -2412,13 +2518,14 @@ int main(void)
             uintptr_t p_old = 0;
             __weak SilMockCB3 *weakCb = nil;
             @autoreleasepool {
-                SilMockCB3 *abandoned = [SilMockCB3 new];
+                __attribute__((objc_precise_lifetime)) SilMockCB3 *abandoned = [SilMockCB3 new];
                 weakCb = abandoned;
                 p_old = (uintptr_t)(__bridge void *)abandoned;
                 objc_setAssociatedObject(abandoned, &kTestDeallocObserverKey,
                                          [SilMockDeallocObserver new], OBJC_ASSOCIATION_RETAIN);
                 [abandoned presentDrawable:dummyDrw];
                 assert(weakCb != nil);
+                (void)[abandoned self];
                 /* Abandoned without commit -> dealloc must auto-free associated marker! */
             }
             assert(weakCb == nil);

@@ -414,6 +414,13 @@ touch "$ootree/gpu/pipeline_cache.bin"
 sil_iw8_refresh_cache "$cache" "$opt_os_guard" on
 [[ -f "$ootree/.sil-skip-tess-v1" && ! -e "$ootree/gpu/pipeline_cache.bin" ]]
 
+hoist_os_guard="$iw8_cache_id.rosetta.mtl1.bc0.nan00.reassoc1.hoist1.os26C62"
+hotree="$cache/$hoist_os_guard/d3dm/ModernWarfare.exe/shaders.cache"
+mkdir -p "$hotree/gpu"
+touch "$hotree/gpu/pipeline_cache.bin"
+sil_iw8_refresh_cache "$cache" "$hoist_os_guard" on
+[[ -f "$hotree/.sil-skip-tess-v1" && ! -e "$hotree/gpu/pipeline_cache.bin" ]]
+
 for bad_suffix in \
   "$iw8_cache_id.rosetta.mtl1/.." \
   "$iw8_cache_id.rosetta.mtl1.bc1.nan11/.." \
@@ -954,7 +961,11 @@ DISPLAY
   AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
     check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.os26C62
   IW8MOD_AGX3_HOIST=1 \
-    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.opt1.os26C62
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.hoist1.os26C62
+  IW8MOD_METALFE_REASSOCIATE=1 \
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.reassoc1.os26C62
+  IW8MOD_AIR_DISCARD_NORETURN=1 \
+    check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.air1.os26C62
   IW8MOD_OS_BUILD='../26C62-beta' \
     check_crossarch_metal 0/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan11.os26C62beta
   IW8MOD_OS_BUILD='' \
@@ -969,7 +980,7 @@ DISPLAY
   check_mac 'Apple M5 Pro' 64 20 12 2/2560/8/100/0.85/0/2
   check_crossarch_metal 1/2/1/1/1/1/1 gotg.exe io.siliconium.iw8mod.crossarch.mtl1.bc1.nan11.os26C62
   IW8MOD_D3DM_FAST_IR=1 check_crossarch_metal 1/2/0/0/0/0/0 IW8Mod-Siliconium-CA io.siliconium.iw8mod.crossarch.mtl1.bc0.nan00.os26C62
-  echo 'PASS CrossArch Verdansk/Caldera M1 preservation, M2+/M3+/M5+ shader guards, .opt1/.os<build> cache isolation and overrides'
+  echo 'PASS CrossArch Verdansk/Caldera M1 preservation, M2+/M3+/M5+ shader guards, .air1/.reassoc1/.hoist1/.os<build> cache isolation and overrides'
 
   # Verify Rosetta 2 Metal / shader-guard defaults, cache suffix isolation,
   # overrides, fast-IR opt-out, and M2+/M3+/M5+ vs M1 Caldera preservation.
@@ -1000,7 +1011,9 @@ DISPLAY
   AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
     check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.os26C62
   IW8MOD_METALFE_REASSOCIATE=1 \
-    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.opt1.os26C62
+    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.reassoc1.os26C62
+  IW8MOD_AGX3_HOIST=1 \
+    check_rosetta_metal 27 1/3/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl1.bc1.nan11.hoist1.os26C62
   (
     sil_iw8_gptk4_tune_prefix "$tmp/matrix" .hw 0
     check_rosetta_metal 26 0/2/1/1/1/1/1 io.siliconium.iw8mod.144.rosetta.mtl0.bc1.nan11.os26C62
@@ -1020,7 +1033,7 @@ DISPLAY
   check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11.os26C62
   IW8MOD_D3DM_FAST_IR=1 check_rosetta_metal 27 1/2/0/0/0/0/0 io.siliconium.iw8mod.rosetta.mtl1.bc0.nan00.os26C62
   IW8MOD_OS_BUILD='' check_rosetta_metal 27 1/2/1/1/1/1/1 io.siliconium.iw8mod.rosetta.mtl1.bc1.nan11
-  echo 'PASS Rosetta 1.44 & M2+/M3+/M5+ shader guards, .opt1/.os<build> cache suffixes, fast-IR opt-out and Caldera M1 preservation'
+  echo 'PASS Rosetta 1.44 & M2+/M3+/M5+ shader guards, .air1/.reassoc1/.hoist1/.os<build> cache suffixes, fast-IR opt-out and Caldera M1 preservation'
 
   # Verify GPTK 4 version/ABI mismatch warnings on macOS 27.3+.
   warn_log="$tmp/gptk4-warn.log"

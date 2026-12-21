@@ -490,11 +490,10 @@ bo6_graphics() {
   if [ "$eff_stage_bc" = "1" ]; then
     cache_tag="${cache_tag}.sbm${eff_sbm_tag}"
   fi
-  if [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != "0" ] && [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != "0" ]; then
-    cache_tag="${cache_tag}.nan1"
-  elif [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != "0" ]; then
+  if [ "${D3DM_SAMPLE_NAN_TO_ZERO:-0}" != "0" ]; then
     cache_tag="${cache_tag}.snan1"
-  elif [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != "0" ]; then
+  fi
+  if [ "${D3DM_FLUSH_POS_INF_TO_NAN:-0}" != "0" ]; then
     cache_tag="${cache_tag}.fnan1"
   fi
   if [ "${D3DM_POSITION_INVARIANCE:-0}" != "0" ]; then
@@ -506,9 +505,9 @@ bo6_graphics() {
   if [ "${BO6_SKIP_TESS:-0}" = "1" ]; then
     cache_tag="${cache_tag}.nt1"
   fi
-  if [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ]; then
-    cache_tag="${cache_tag}.opt1"
-  fi
+  [ -n "${AIR_DISCARD_FRAGMENT_NORETURN:-}" ] && cache_tag="${cache_tag}.air1"
+  [ -n "${METALFE_EARLY_REASSOCIATE:-}" ] && cache_tag="${cache_tag}.reassoc1"
+  [ -n "${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] && cache_tag="${cache_tag}.hoist1"
   if [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
     cache_tag="${cache_tag}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
   fi
