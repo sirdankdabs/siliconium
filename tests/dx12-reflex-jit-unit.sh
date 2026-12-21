@@ -57,6 +57,7 @@ cat > "$tmp/unit_test.c" <<'EOF'
 #include "kit/tools/dx12-reflex-sleep.c"
 
 #include <assert.h>
+#include <dispatch/dispatch.h>
 #include <math.h>
 
 static void reset_all_state(void)
@@ -105,6 +106,7 @@ static void reset_all_state(void)
     g_lat_ring_head = 0U;
     g_lat_ring_count = 0U;
     g_prev_completed_gpu_end_ns = 0ULL;
+    t_active_present_id = 0ULL;
     dx12_reflex_sync_task_boost();
     dx12_reflex_sync_thread_qos();
 }
@@ -1123,23 +1125,82 @@ static void test_m1_generation_tagged_inflight(void)
     assert(atomic_load(&g_presents_in_flight) == 0);
 }
 
+typedef struct {
+    dispatch_semaphore_t a_entered;
+    dispatch_semaphore_t b_submitted;
+    uint64_t id_a;
+    uint64_t id_b;
+    uint64_t sub_a_ns;
+    uint64_t sub_b_ns;
+} ReversedPresentCtx;
+
+static void *reversed_present_thread_a(void *arg)
+{
+    ReversedPresentCtx *ctx = (ReversedPresentCtx *)arg;
+    struct timespec ms2 = { 0, 2000000L };
+    struct timespec ms4 = { 0, 4000000L };
+    ctx->id_a = dx12_reflex_present_head_c();
+    assert(ctx->id_a > 0ULL && t_active_present_id == ctx->id_a);
+    dispatch_semaphore_signal(ctx->a_entered);
+    dispatch_semaphore_wait(ctx->b_submitted, DISPATCH_TIME_FOREVER);
+    nanosleep(&ms2, NULL);
+    ctx->sub_a_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dx12_reflex_on_gpu_present_submitted(11ULL, ctx->sub_a_ns);
+    nanosleep(&ms4, NULL);
+    dx12_reflex_present_tail_c(ctx->id_a, 0);
+    assert(t_active_present_id == 0ULL);
+    return NULL;
+}
+
+static void *reversed_present_thread_b(void *arg)
+{
+    ReversedPresentCtx *ctx = (ReversedPresentCtx *)arg;
+    struct timespec ms2 = { 0, 2000000L };
+    dispatch_semaphore_wait(ctx->a_entered, DISPATCH_TIME_FOREVER);
+    nanosleep(&ms2, NULL);
+    ctx->id_b = dx12_reflex_present_head_c();
+    assert(ctx->id_b > ctx->id_a && t_active_present_id == ctx->id_b);
+    ctx->sub_b_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dx12_reflex_on_gpu_present_submitted(10ULL, ctx->sub_b_ns);
+    dispatch_semaphore_signal(ctx->b_submitted);
+    nanosleep(&ms2, NULL);
+    dx12_reflex_present_tail_c(ctx->id_b, 0);
+    assert(t_active_present_id == 0ULL);
+    return NULL;
+}
+
+typedef struct {
+    uint64_t seq;
+    uint64_t sub_ns;
+} OffThreadSubmitArg;
+
+static void *off_thread_submit_worker(void *arg)
+{
+    OffThreadSubmitArg *a = (OffThreadSubmitArg *)arg;
+    assert(t_active_present_id == 0ULL);
+    dx12_reflex_on_gpu_present_submitted(a->seq, a->sub_ns);
+    return NULL;
+}
+
 static void test_m2_present1_id_and_hr_retirement(void)
 {
     struct timespec ms2 = { 0, 2000000L };
-    struct timespec ms4 = { 0, 4000000L };
     NvLatencyResultParamsV1 res;
 
-    /* 1. Submission-before-Present-return: Metal submits INSIDE Present1() before
-     *    present_tail runs -> presentEndTime MUST still reflect the full Present interval! */
+    /* 1. Submission-before-Present-return (direct same-thread attribution via
+     *    t_active_present_id): Metal submits INSIDE Present1() before present_tail
+     *    runs -> presentEndTime MUST still reflect the full Present interval! */
     reset_all_state();
     uint64_t id1 = dx12_reflex_present_head_c();
-    assert(id1 > 0ULL);
+    assert(id1 > 0ULL && t_active_present_id == id1);
     nanosleep(&ms2, NULL);
     uint64_t sub1_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     dx12_reflex_on_gpu_present_submitted(1ULL, sub1_ns);
     assert(g_cpu_q_head == g_cpu_q_tail); /* promoted to in-flight ring! */
+    assert(g_inflight_frames[1U & (DX12_INFLIGHT_RING_SZ - 1U)].submitted == 1U);
     nanosleep(&ms2, NULL);
     dx12_reflex_present_tail_c(id1, 0 /* S_OK */);
+    assert(t_active_present_id == 0ULL);
     uint64_t end1_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     dx12_reflex_on_gpu_present_completed(1ULL, sub1_ns + 500000ULL, end1_ns + 5000000ULL, 0);
 
@@ -1160,6 +1221,7 @@ static void test_m2_present1_id_and_hr_retirement(void)
     dx12_reflex_on_gpu_present_completed(2ULL, sub2_ns + 100000ULL, sub2_ns + 1000000ULL, 0);
     nanosleep(&ms2, NULL);
     dx12_reflex_present_tail_c(id2, 0);
+    assert(t_active_present_id == 0ULL);
     memset(&res, 0, sizeof(res));
     res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
     assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
@@ -1168,86 +1230,202 @@ static void test_m2_present1_id_and_hr_retirement(void)
     assert(r2->presentEndTime > r2->presentStartTime);
     assert(r2->presentEndTime <= r2->gpuRenderEndTime);
 
-    /* 3. Overlapping Present1 calls: tail(idA) MUST update ONLY A (never B),
-     *    and tail(idB) MUST update ONLY B! */
+    /* 3. Reversed submission order across two threads (M2 direct attribution):
+     *    Present A enters on Thread A, Present B enters on Thread B, B submits FIRST
+     *    on Thread B -> B MUST get B's CPU record (NOT A's), and A MUST get A's! */
     reset_all_state();
-    uint64_t idA = dx12_reflex_present_head_c();
-    nanosleep(&ms2, NULL);
-    uint64_t idB = dx12_reflex_present_head_c();
-    assert(idB > idA);
-    nanosleep(&ms2, NULL);
-    dx12_reflex_present_tail_c(idA, 0);
-    nanosleep(&ms4, NULL);
-    dx12_reflex_present_tail_c(idB, 0);
+    ReversedPresentCtx rctx;
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.a_entered = dispatch_semaphore_create(0);
+    rctx.b_submitted = dispatch_semaphore_create(0);
+    pthread_t thA, thB;
+    assert(pthread_create(&thA, NULL, reversed_present_thread_a, &rctx) == 0);
+    assert(pthread_create(&thB, NULL, reversed_present_thread_b, &rctx) == 0);
+    assert(pthread_join(thA, NULL) == 0);
+    assert(pthread_join(thB, NULL) == 0);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    assert(atomic_load(&g_presents_in_flight) == 2);
 
-    uint64_t now_ov = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    dx12_reflex_on_gpu_present_submitted(10ULL, now_ov);
-    dx12_reflex_on_gpu_present_submitted(11ULL, now_ov + 1000000ULL);
-    dx12_reflex_on_gpu_present_completed(10ULL, now_ov + 2000000ULL, now_ov + 10000000ULL, 0);
-    dx12_reflex_on_gpu_present_completed(11ULL, now_ov + 10000000ULL, now_ov + 18000000ULL, 0);
+    uint64_t comp_base = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2000000ULL;
+    dx12_reflex_on_gpu_present_completed(10ULL, comp_base, comp_base + 8000000ULL, 0);
+    dx12_reflex_on_gpu_present_completed(11ULL, comp_base + 8000000ULL, comp_base + 16000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
     memset(&res, 0, sizeof(res));
     res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
     assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
-    const NvLatencyFrameReport *rA = &res.frameReport[62];
-    const NvLatencyFrameReport *rB = &res.frameReport[63];
-    assert(rA->frameID == idA && rB->frameID == idB);
-    assert(rA->presentEndTime > rA->presentStartTime);
+    const NvLatencyFrameReport *rB = &res.frameReport[62]; /* seq 10 (B submitted first) */
+    const NvLatencyFrameReport *rA = &res.frameReport[63]; /* seq 11 (A submitted second) */
+    assert(rB->frameID == rctx.id_b);
+    assert(rA->frameID == rctx.id_a);
+    assert(rB->presentStartTime > rA->presentStartTime); /* B entered AFTER A */
+    assert(rA->presentEndTime > rB->presentEndTime);     /* A exited AFTER B */
     assert(rB->presentEndTime > rB->presentStartTime);
-    assert(rB->presentEndTime > rA->presentEndTime + 2500ULL);
+    assert(rA->presentEndTime > rA->presentStartTime);
 
-    /* 4. Failed Present1 (E_FAIL / DXGI_ERROR_DEVICE_REMOVED) retires pending CPU record
-     *    so next successful submission NEVER mis-attaches to the failed frame! */
+    /* 4. Off-thread submission fallback (t_active_present_id == 0 on worker thread):
+     *    pops oldest unmatched pending CPU record while Present1 is still active. */
+    reset_all_state();
+    uint64_t idOff = dx12_reflex_present_head_c();
+    nanosleep(&ms2, NULL);
+    OffThreadSubmitArg oarg = { 15ULL, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) };
+    pthread_t thOff;
+    assert(pthread_create(&thOff, NULL, off_thread_submit_worker, &oarg) == 0);
+    assert(pthread_join(thOff, NULL) == 0);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    nanosleep(&ms2, NULL);
+    dx12_reflex_present_tail_c(idOff, 0);
+    dx12_reflex_on_gpu_present_completed(15ULL, oarg.sub_ns + 500000ULL, oarg.sub_ns + 10000000ULL, 0);
+    memset(&res, 0, sizeof(res));
+    res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    assert(res.frameReport[63].frameID == idOff);
+    assert(res.frameReport[63].presentEndTime > res.frameReport[63].presentStartTime);
+
+    /* 5. Failed Present1 BEFORE promotion retires ONLY that pending CPU record. */
     reset_all_state();
     uint64_t idFail1 = dx12_reflex_present_head_c();
     assert((g_cpu_q_tail - g_cpu_q_head) == 1U);
     dx12_reflex_present_tail_c(idFail1, (int32_t)0x80004005U /* E_FAIL */);
-    assert(g_cpu_q_tail == g_cpu_q_head);
+    assert(g_cpu_q_tail == g_cpu_q_head && t_active_present_id == 0ULL);
 
-    /* Overlapping failed Present in the middle of the queue removes ONLY that ID */
     uint64_t idKeep1 = dx12_reflex_present_head_c();
     uint64_t idFail2 = dx12_reflex_present_head_c();
     uint64_t idKeep2 = dx12_reflex_present_head_c();
     assert((g_cpu_q_tail - g_cpu_q_head) == 3U);
     dx12_reflex_present_tail_c(idFail2, (int32_t)0x887A0005U /* DXGI_ERROR_DEVICE_REMOVED */);
     assert((g_cpu_q_tail - g_cpu_q_head) == 2U);
-
-    /* DXGI_STATUS_OCCLUDED (0x087a0001 >= 0) is NOT an error and MUST remain queued */
-    nanosleep(&ms2, NULL);
-    dx12_reflex_present_tail_c(idKeep1, (int32_t)0x087a0001U);
+    t_active_present_id = idKeep1;
+    uint64_t t_k = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dx12_reflex_on_gpu_present_submitted(20ULL, t_k);
+    dx12_reflex_present_tail_c(idKeep1, 0);
+    t_active_present_id = idKeep2;
+    dx12_reflex_on_gpu_present_submitted(21ULL, t_k + 1000000ULL);
     dx12_reflex_present_tail_c(idKeep2, 0);
-    assert((g_cpu_q_tail - g_cpu_q_head) == 2U);
-
-    uint64_t now_f = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    dx12_reflex_on_gpu_present_submitted(20ULL, now_f);
-    dx12_reflex_on_gpu_present_submitted(21ULL, now_f + 1000000ULL);
-    dx12_reflex_on_gpu_present_completed(20ULL, now_f + 2000000ULL, now_f + 10000000ULL, 0);
-    dx12_reflex_on_gpu_present_completed(21ULL, now_f + 10000000ULL, now_f + 18000000ULL, 0);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    dx12_reflex_on_gpu_present_completed(20ULL, t_k + 2000000ULL, t_k + 10000000ULL, 0);
+    dx12_reflex_on_gpu_present_completed(21ULL, t_k + 10000000ULL, t_k + 18000000ULL, 0);
     memset(&res, 0, sizeof(res));
     res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
     assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
     assert(res.frameReport[62].frameID == idKeep1);
     assert(res.frameReport[63].frameID == idKeep2);
-    assert(res.frameReport[62].presentEndTime > res.frameReport[62].presentStartTime);
+
+    /* 6. Failed Present1 AFTER promotion (already in g_inflight_frames!):
+     *    MUST decrement g_presents_in_flight cleanly and mark slot retired so
+     *    a late GPU completion callback is completely ignored (zero drift/telemetry). */
+    reset_all_state();
+    uint64_t t_p = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t idLive = dx12_reflex_present_head_c();
+    dx12_reflex_on_gpu_present_submitted(30ULL, t_p);
+    dx12_reflex_present_tail_c(idLive, 0);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+
+    uint64_t idFailProm = dx12_reflex_present_head_c();
+    dx12_reflex_on_gpu_present_submitted(31ULL, t_p + 1000000ULL);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    assert(atomic_load(&g_presents_in_flight) == 2);
+    dx12_reflex_present_tail_c(idFailProm, (int32_t)0x887A0005U /* DXGI_ERROR_DEVICE_REMOVED */);
+    assert(t_active_present_id == 0ULL);
+    assert(atomic_load(&g_presents_in_flight) == 1); /* decremented 2 -> 1 immediately! */
+
+    /* Late callback for retired seq 31 MUST be completely ignored */
+    dx12_reflex_on_gpu_present_completed(31ULL, t_p + 2000000ULL, t_p + 15000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+    assert(g_lat_ring_count == 0U);
+    assert(atomic_load(&g_last_gpu_end_ns) == 0ULL);
+
+    /* Live seq 30 completes normally and is the ONLY latency ring entry */
+    dx12_reflex_on_gpu_present_completed(30ULL, t_p + 2000000ULL, t_p + 16000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_lat_ring_count == 1U);
+    memset(&res, 0, sizeof(res));
+    res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    assert(res.frameReport[63].frameID == idLive);
+
+    /* Failed Present AFTER promotion AND AFTER GPU completion MUST NOT underflow in_flight */
+    uint64_t idFailDone = dx12_reflex_present_head_c();
+    dx12_reflex_on_gpu_present_submitted(32ULL, t_p + 20000000ULL);
+    dx12_reflex_on_gpu_present_completed(32ULL, t_p + 21000000ULL, t_p + 30000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    dx12_reflex_present_tail_c(idFailDone, (int32_t)0x80004005U);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_inflight_frames[32U & (DX12_INFLIGHT_RING_SZ - 1U)].retired == 1U);
+
+    /* 7. Non-submitting DXGI_STATUS_OCCLUDED (0x087A0001) & early S_OK (0) without
+     *    GPU submission MUST be retired from g_cpu_frame_q on tail so FIFO stays clean! */
+    reset_all_state();
+    uint64_t idOcc = dx12_reflex_present_head_c();
+    assert((g_cpu_q_tail - g_cpu_q_head) == 1U);
+    dx12_reflex_present_tail_c(idOcc, (int32_t)0x087A0001U /* DXGI_STATUS_OCCLUDED */);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    assert(t_active_present_id == 0ULL);
+
+    uint64_t idEarlyOk = dx12_reflex_present_head_c();
+    assert((g_cpu_q_tail - g_cpu_q_head) == 1U);
+    dx12_reflex_present_tail_c(idEarlyOk, 0 /* S_OK with no GPU submission */);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    assert(t_active_present_id == 0ULL);
+
+    uint64_t idNext = dx12_reflex_present_head_c();
+    nanosleep(&ms2, NULL);
+    uint64_t t_n = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dx12_reflex_on_gpu_present_submitted(40ULL, t_n);
+    assert(g_cpu_q_head == g_cpu_q_tail);
+    nanosleep(&ms2, NULL);
+    dx12_reflex_present_tail_c(idNext, 0);
+    dx12_reflex_on_gpu_present_completed(40ULL, t_n + 500000ULL, t_n + 12000000ULL, 0);
+    memset(&res, 0, sizeof(res));
+    res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    assert(g_lat_ring_count == 1U);
+    assert(res.frameReport[63].frameID == idNext);
+    assert(res.frameReport[63].presentEndTime > res.frameReport[63].presentStartTime);
 }
 
-/* M11 mock ops for deterministic patch_bytes_with_ops verification */
-static int g_mock_prot_calls = 0;
-static vm_prot_t g_mock_prot_log[8];
+/* M11 mock ops with real target backing buffer & simulated protection state */
+static uint8_t       g_mock_target[32];
+static vm_prot_t     g_mock_cur_prot = VM_PROT_READ | VM_PROT_EXECUTE;
+static int           g_mock_prot_calls = 0;
+static vm_prot_t     g_mock_prot_log[8];
 static kern_return_t g_mock_prot_ret[8];
-static int g_mock_write_calls = 0;
-static kern_return_t g_mock_write_ret = KERN_SUCCESS;
-static int g_mock_icache_calls = 0;
+static int           g_mock_read_calls = 0;
+static kern_return_t g_mock_read_ret = KERN_SUCCESS;
+static int           g_mock_write_calls = 0;
+static kern_return_t g_mock_write_ret[4];
+static int           g_mock_icache_calls = 0;
 
-static void reset_patch_mocks(void)
+static void reset_patch_mocks(const uint8_t *orig, size_t len, vm_prot_t init_prot)
 {
+    memset(g_mock_target, 0, sizeof(g_mock_target));
+    if (orig && len <= sizeof(g_mock_target)) {
+        memcpy(g_mock_target, orig, len);
+    }
+    g_mock_cur_prot = init_prot;
     g_mock_prot_calls = 0;
+    g_mock_read_calls = 0;
+    g_mock_read_ret = KERN_SUCCESS;
     g_mock_write_calls = 0;
-    g_mock_write_ret = KERN_SUCCESS;
     g_mock_icache_calls = 0;
     for (int i = 0; i < 8; i++) {
         g_mock_prot_log[i] = 0;
         g_mock_prot_ret[i] = KERN_SUCCESS;
     }
+    for (int i = 0; i < 4; i++) {
+        g_mock_write_ret[i] = KERN_SUCCESS;
+    }
+}
+
+static kern_return_t mock_vm_read(vm_map_t t, mach_vm_address_t a, mach_vm_size_t s,
+                                  mach_vm_address_t dst, mach_vm_size_t *out_sz)
+{
+    (void)t; (void)a;
+    g_mock_read_calls++;
+    if (g_mock_read_ret != KERN_SUCCESS) return g_mock_read_ret;
+    if (s > sizeof(g_mock_target)) return KERN_INVALID_ARGUMENT;
+    memcpy((void *)(uintptr_t)dst, g_mock_target, (size_t)s);
+    if (out_sz) *out_sz = s;
+    return KERN_SUCCESS;
 }
 
 static kern_return_t mock_vm_protect(vm_map_t t, mach_vm_address_t a, mach_vm_size_t s,
@@ -1255,19 +1433,27 @@ static kern_return_t mock_vm_protect(vm_map_t t, mach_vm_address_t a, mach_vm_si
 {
     (void)t; (void)a; (void)s; (void)set_max;
     int idx = g_mock_prot_calls++;
+    kern_return_t ret = KERN_SUCCESS;
     if (idx < 8) {
         g_mock_prot_log[idx] = prot;
-        return g_mock_prot_ret[idx];
+        ret = g_mock_prot_ret[idx];
     }
-    return KERN_SUCCESS;
+    if (ret == KERN_SUCCESS) {
+        g_mock_cur_prot = prot & ~VM_PROT_COPY;
+    }
+    return ret;
 }
 
 static kern_return_t mock_vm_write(vm_map_t t, mach_vm_address_t a, vm_offset_t b,
                                    mach_msg_type_number_t l)
 {
-    (void)t; (void)a; (void)b; (void)l;
-    g_mock_write_calls++;
-    return g_mock_write_ret;
+    (void)t; (void)a;
+    int idx = g_mock_write_calls++;
+    kern_return_t ret = (idx < 4) ? g_mock_write_ret[idx] : KERN_SUCCESS;
+    if (ret != KERN_SUCCESS) return ret;
+    if ((size_t)l > sizeof(g_mock_target)) return KERN_INVALID_ARGUMENT;
+    memcpy(g_mock_target, (const void *)(uintptr_t)b, (size_t)l);
+    return KERN_SUCCESS;
 }
 
 static void mock_icache_inval(void *addr, size_t len)
@@ -1278,54 +1464,114 @@ static void mock_icache_inval(void *addr, size_t len)
 
 static void test_m11_patch_bytes_rx_restore(void)
 {
-    const uint8_t payload[16] = { 1, 2, 3, 4 };
+    const uint8_t orig[16]    = { 0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44,
+                                  0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xfe, 0xed };
+    const uint8_t payload[16] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                  0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10 };
+    const uint64_t target_va  = (uint64_t)(uintptr_t)g_mock_target;
+    const uint64_t resume_va  = target_va + 16ULL;
+    uint64_t resume_slot      = 0ULL;
 
-    /* 1. vm_write fails -> RX restore MUST still run and helper MUST return 0 */
-    reset_patch_mocks();
-    g_mock_write_ret = KERN_PROTECTION_FAILURE;
-    assert(patch_bytes_with_ops(0x100000ULL, payload, sizeof(payload), 1,
-                                mock_vm_protect, mock_vm_write, mock_icache_inval) == 0);
+    /* 1. vm_write fails -> RX restored cleanly, target untouched, relay resume cleared */
+    reset_patch_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
+    g_mock_write_ret[0] = KERN_PROTECTION_FAILURE;
+    assert(install_relay_hook_with_ops(target_va, resume_va, &resume_slot,
+                                       payload, sizeof(payload),
+                                       mock_vm_read, mock_vm_protect, mock_vm_write,
+                                       mock_icache_inval) == SIL_PATCH_ERR_CLEAN);
+    assert(g_mock_read_calls == 1);
     assert(g_mock_prot_calls == 2);
     assert(g_mock_prot_log[0] == (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY));
     assert(g_mock_prot_log[1] == (VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(g_mock_cur_prot == (VM_PROT_READ | VM_PROT_EXECUTE));
     assert(g_mock_write_calls == 1);
+    assert(memcmp(g_mock_target, orig, sizeof(orig)) == 0);
+    assert(resume_slot == 0ULL);
 
-    /* 2. vm_write succeeds, RX restore fails -> MUST return 0 (never report installed!) */
-    reset_patch_mocks();
-    g_mock_prot_ret[1] = KERN_PROTECTION_FAILURE;
-    assert(patch_bytes_with_ops(0x100000ULL, payload, sizeof(payload), 1,
-                                mock_vm_protect, mock_vm_write, mock_icache_inval) == 0);
-    assert(g_mock_prot_calls == 2);
+    /* 2. First RX restore fails -> original bytes rolled back & retry RX succeeds!
+     *    Target MUST contain exact original bytes, stay RX executable, and clear relay resume! */
+    reset_patch_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
+    g_mock_prot_ret[1] = KERN_PROTECTION_FAILURE; /* first RX restore fails */
+    g_mock_prot_ret[2] = KERN_SUCCESS;            /* retry RX restore after rollback succeeds */
+    assert(install_relay_hook_with_ops(target_va, resume_va, &resume_slot,
+                                       payload, sizeof(payload),
+                                       mock_vm_read, mock_vm_protect, mock_vm_write,
+                                       mock_icache_inval) == SIL_PATCH_ERR_CLEAN);
+    assert(g_mock_write_calls == 2); /* initial detour write + rollback write of saved bytes */
+    assert(g_mock_prot_calls == 3);  /* RW, failed RX, retry RX */
     assert(g_mock_prot_log[1] == (VM_PROT_READ | VM_PROT_EXECUTE));
-    assert(g_mock_write_calls == 1);
+    assert(g_mock_prot_log[2] == (VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(g_mock_cur_prot == (VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(g_mock_icache_calls == 1);
+    assert(memcmp(g_mock_target, orig, sizeof(orig)) == 0);
+    assert(resume_slot == 0ULL);
 
-    /* 3. RW|COPY fails, fallback RW succeeds, write + RX succeed -> returns 1 & invalidates icache */
-    reset_patch_mocks();
+    /* 3. Irreversible RX restore failure (both RX attempts fail) -> returns SIL_PATCH_ERR_DIRTY
+     *    AND caller MUST preserve relay resume pointer (NEVER clear to 0)! */
+    reset_patch_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
+    g_mock_prot_ret[1] = KERN_PROTECTION_FAILURE;
+    g_mock_prot_ret[2] = KERN_PROTECTION_FAILURE;
+    assert(install_relay_hook_with_ops(target_va, resume_va, &resume_slot,
+                                       payload, sizeof(payload),
+                                       mock_vm_read, mock_vm_protect, mock_vm_write,
+                                       mock_icache_inval) == SIL_PATCH_ERR_DIRTY);
+    assert(g_mock_write_calls == 2);
+    assert(g_mock_prot_calls == 3);
+    assert(resume_slot == resume_va);
+
+    /* 4. Rollback write failure after failed RX restore -> returns SIL_PATCH_ERR_DIRTY
+     *    AND preserves relay resume pointer so detour bytes never jump to 0x0! */
+    reset_patch_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
+    g_mock_prot_ret[1] = KERN_PROTECTION_FAILURE;
+    g_mock_write_ret[1] = KERN_PROTECTION_FAILURE;
+    assert(install_relay_hook_with_ops(target_va, resume_va, &resume_slot,
+                                       payload, sizeof(payload),
+                                       mock_vm_read, mock_vm_protect, mock_vm_write,
+                                       mock_icache_inval) == SIL_PATCH_ERR_DIRTY);
+    assert(memcmp(g_mock_target, payload, sizeof(payload)) == 0);
+    assert(resume_slot == resume_va);
+
+    /* 5. RW|COPY fails, fallback RW succeeds, write + RX succeed -> SIL_PATCH_OK,
+     *    target patched, RX executable, icache invalidated, relay resume active */
+    reset_patch_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
     g_mock_prot_ret[0] = KERN_PROTECTION_FAILURE;
-    assert(patch_bytes_with_ops(0x100000ULL, payload, sizeof(payload), 1,
-                                mock_vm_protect, mock_vm_write, mock_icache_inval) == 1);
+    resume_slot = 0ULL;
+    assert(install_relay_hook_with_ops(target_va, resume_va, &resume_slot,
+                                       payload, sizeof(payload),
+                                       mock_vm_read, mock_vm_protect, mock_vm_write,
+                                       mock_icache_inval) == SIL_PATCH_OK);
     assert(g_mock_prot_calls == 3);
     assert(g_mock_prot_log[1] == (VM_PROT_READ | VM_PROT_WRITE));
     assert(g_mock_prot_log[2] == (VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(g_mock_cur_prot == (VM_PROT_READ | VM_PROT_EXECUTE));
     assert(g_mock_icache_calls == 1);
+    assert(memcmp(g_mock_target, payload, sizeof(payload)) == 0);
+    assert(resume_slot == resume_va);
 
-    /* 4. Both RW attempts fail -> vm_write NOT called, returns 0 */
-    reset_patch_mocks();
+    /* 6. Both RW attempts fail -> vm_write NOT called, returns SIL_PATCH_ERR_CLEAN, resume cleared */
+    reset_patch_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
     g_mock_prot_ret[0] = KERN_PROTECTION_FAILURE;
     g_mock_prot_ret[1] = KERN_PROTECTION_FAILURE;
-    assert(patch_bytes_with_ops(0x100000ULL, payload, sizeof(payload), 1,
-                                mock_vm_protect, mock_vm_write, mock_icache_inval) == 0);
+    assert(install_relay_hook_with_ops(target_va, resume_va, &resume_slot,
+                                       payload, sizeof(payload),
+                                       mock_vm_read, mock_vm_protect, mock_vm_write,
+                                       mock_icache_inval) == SIL_PATCH_ERR_CLEAN);
     assert(g_mock_write_calls == 0);
     assert(g_mock_icache_calls == 0);
+    assert(memcmp(g_mock_target, orig, sizeof(orig)) == 0);
+    assert(resume_slot == 0ULL);
 
-    /* 5. Non-exec write fails -> VM_PROT_READ restored, no icache call, returns 0 */
-    reset_patch_mocks();
-    g_mock_write_ret = KERN_INVALID_ADDRESS;
-    assert(patch_bytes_with_ops(0x100000ULL, payload, sizeof(payload), 0,
-                                mock_vm_protect, mock_vm_write, mock_icache_inval) == 0);
+    /* 7. Non-exec write fails -> VM_PROT_READ restored, no icache call, SIL_PATCH_ERR_CLEAN */
+    reset_patch_mocks(orig, sizeof(orig), VM_PROT_READ);
+    g_mock_write_ret[0] = KERN_INVALID_ADDRESS;
+    assert(patch_bytes_with_ops(target_va, payload, sizeof(payload), 0,
+                                mock_vm_read, mock_vm_protect, mock_vm_write,
+                                mock_icache_inval) == SIL_PATCH_ERR_CLEAN);
     assert(g_mock_prot_calls == 2);
     assert(g_mock_prot_log[1] == VM_PROT_READ);
+    assert(g_mock_cur_prot == VM_PROT_READ);
     assert(g_mock_icache_calls == 0);
+    assert(memcmp(g_mock_target, orig, sizeof(orig)) == 0);
 }
 
 int main(void)
@@ -1504,6 +1750,41 @@ static atomic_uint g_q4_commit_opts_calls = 0;
 @interface SilMockQ3 : NSObject
 @end
 @implementation SilMockQ3
+@end
+
+@interface SilMockCB3 : NSObject {
+    NSMutableArray *_handlers;
+}
+@property (nonatomic) double GPUStartTime;
+@property (nonatomic) double GPUEndTime;
+@property (nonatomic, strong) NSError *error;
+- (void)presentDrawable:(id)drawable;
+- (void)presentDrawable:(id)drawable atTime:(CFTimeInterval)t;
+- (void)presentDrawable:(id)drawable afterMinimumDuration:(CFTimeInterval)d;
+- (void)addCompletedHandler:(void (^)(id))handler;
+- (void)commit;
+@end
+@implementation SilMockCB3
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _handlers = [NSMutableArray array];
+        _GPUStartTime = 2.000;
+        _GPUEndTime = 2.016;
+    }
+    return self;
+}
+- (void)presentDrawable:(__unused id)drawable {}
+- (void)presentDrawable:(__unused id)drawable atTime:(__unused CFTimeInterval)t {}
+- (void)presentDrawable:(__unused id)drawable afterMinimumDuration:(__unused CFTimeInterval)d {}
+- (void)addCompletedHandler:(void (^)(id))handler {
+    if (handler) [_handlers addObject:[handler copy]];
+}
+- (void)commit {
+    NSArray *copy = [_handlers copy];
+    [_handlers removeAllObjects];
+    for (void (^blk)(id) in copy) blk(self);
+}
 @end
 
 @interface SilMockBaseDev : NSObject
@@ -1737,21 +2018,124 @@ int main(void)
         [qA commit:dummyBufs count:1 options:[SilMockCommitOpts new]];
         assert(atomic_load(&g_mock_submits) == il_sub_b + 2U);
 
-        /* 3c. Bounded table cleanup under >64 abandoned queue waits */
-        for (int k = 0; k < 100; k++) {
+        /* 3c. Abandoned queue teardown + exact pointer address reuse (M5 object-lifetime identity):
+         *     deallocating a waited-but-never-committed queue MUST clear its ObjC associated
+         *     marker automatically so a replacement queue at the exact same address NEVER inherits it! */
+        uint32_t reuse_sub_b = atomic_load(&g_mock_submits);
+        uintptr_t abandoned_ptrs[256];
+        int abandoned_cnt = 0;
+        int reused_q4_hits = 0;
+        for (int k = 0; k < 256; k++) {
+            uintptr_t p_old = 0;
             @autoreleasepool {
-                NSObject *fakeDeadQ = [NSObject new];
-                mtl4_mark_wait_queue(fakeDeadQ);
+                SilMockQ4 *abandoned = [SilMockQ4 new];
+                p_old = (uintptr_t)(__bridge void *)abandoned;
+                [abandoned waitForDrawable:dummyDrw];
+                assert(mtl4_peek_wait_queue(abandoned) == 1);
+            }
+            abandoned_ptrs[abandoned_cnt++] = p_old;
+            @autoreleasepool {
+                SilMockQ4 *fresh = [SilMockQ4 new];
+                uintptr_t p_new = (uintptr_t)(__bridge void *)fresh;
+                for (int j = 0; j < abandoned_cnt; j++) {
+                    if (abandoned_ptrs[j] == p_new) {
+                        reused_q4_hits++;
+                        break;
+                    }
+                }
+                assert(mtl4_peek_wait_queue(fresh) == 0);
+                [fresh commit:dummyBufs count:1 options:[SilMockCommitOpts new]];
             }
         }
-        [qA waitForDrawable:dummyDrw];
-        [qA commit:dummyBufs count:1 options:[SilMockCommitOpts new]];
-        assert(atomic_load(&g_mock_submits) == il_sub_b + 3U);
+        assert(reused_q4_hits > 0);
+        assert(atomic_load(&g_mock_submits) == reuse_sub_b);
 
-        printf("METAL_SWIZZLE_UNIT_OK h2_dev_hooks=%u submits=%u completes=%u\n",
+        /* 3d. Delayed commit (> 600 ms): ZERO arbitrary 500 ms TTL expiry loss! */
+        uint32_t delay_sub_b = atomic_load(&g_mock_submits);
+        uint32_t delay_cmp_b = atomic_load(&g_mock_completes);
+        [qA waitForDrawable:dummyDrw];
+        struct timespec delay650 = { 0, 650000000L }; /* 650 ms > old 500 ms TTL */
+        nanosleep(&delay650, NULL);
+        assert(mtl4_peek_wait_queue(qA) == 1);
+        [qA commit:dummyBufs count:1 options:[SilMockCommitOpts new]];
+        assert(atomic_load(&g_mock_submits) == delay_sub_b + 1U);
+        assert(atomic_load(&g_mock_completes) == delay_cmp_b + 1U);
+
+        /* 3e. Zero fixed-table eviction under 100 simultaneous live waited queues! */
+        uint32_t live_sub_b = atomic_load(&g_mock_submits);
+        [qA waitForDrawable:dummyDrw];
+        NSMutableArray<SilMockQ4 *> *liveQueues = [NSMutableArray arrayWithCapacity:100];
+        for (int k = 0; k < 100; k++) {
+            SilMockQ4 *lq = [SilMockQ4 new];
+            [lq waitForDrawable:dummyDrw];
+            [liveQueues addObject:lq];
+        }
+        assert(mtl4_peek_wait_queue(qA) == 1);
+        [qA commit:dummyBufs count:1 options:[SilMockCommitOpts new]];
+        for (SilMockQ4 *lq in liveQueues) {
+            [lq commit:dummyBufs count:1 options:[SilMockCommitOpts new]];
+        }
+        assert(atomic_load(&g_mock_submits) == live_sub_b + 101U);
+
+        /* 3f. Metal 3 command buffer abandonment + exact address reuse + zero eviction */
+        arm_mtl3_cmdbuf_class([SilMockCB3 class]);
+        uint32_t m3_sub_b = atomic_load(&g_mock_submits);
+        uint32_t m3_cmp_b = atomic_load(&g_mock_completes);
+        @autoreleasepool {
+            SilMockCB3 *cbOk = [SilMockCB3 new];
+            [cbOk presentDrawable:dummyDrw];
+            [cbOk commit];
+        }
+        assert(atomic_load(&g_mock_submits) == m3_sub_b + 1U);
+        assert(atomic_load(&g_mock_completes) == m3_cmp_b + 1U);
+
+        uint32_t m3_reuse_sub_b = atomic_load(&g_mock_submits);
+        uintptr_t abandoned_cb3[256];
+        int abandoned_cb3_cnt = 0;
+        int reused_cb3_hits = 0;
+        for (int k = 0; k < 256; k++) {
+            uintptr_t p_old = 0;
+            @autoreleasepool {
+                SilMockCB3 *abandoned = [SilMockCB3 new];
+                p_old = (uintptr_t)(__bridge void *)abandoned;
+                [abandoned presentDrawable:dummyDrw];
+                /* Abandoned without commit -> dealloc must auto-free associated marker! */
+            }
+            abandoned_cb3[abandoned_cb3_cnt++] = p_old;
+            @autoreleasepool {
+                SilMockCB3 *fresh = [SilMockCB3 new];
+                uintptr_t p_new = (uintptr_t)(__bridge void *)fresh;
+                for (int j = 0; j < abandoned_cb3_cnt; j++) {
+                    if (abandoned_cb3[j] == p_new) {
+                        reused_cb3_hits++;
+                        break;
+                    }
+                }
+                /* Commit WITHOUT presentDrawable: must NOT inherit abandoned marker! */
+                [fresh commit];
+            }
+        }
+        assert(reused_cb3_hits > 0);
+        assert(atomic_load(&g_mock_submits) == m3_reuse_sub_b);
+
+        /* 100 simultaneous live Metal 3 command buffers -> ZERO eviction! */
+        uint32_t m3_live_sub_b = atomic_load(&g_mock_submits);
+        NSMutableArray<SilMockCB3 *> *liveCbs = [NSMutableArray arrayWithCapacity:100];
+        for (int k = 0; k < 100; k++) {
+            SilMockCB3 *cb = [SilMockCB3 new];
+            [cb presentDrawable:dummyDrw];
+            [liveCbs addObject:cb];
+        }
+        for (SilMockCB3 *cb in liveCbs) {
+            [cb commit];
+        }
+        assert(atomic_load(&g_mock_submits) == m3_live_sub_b + 100U);
+
+        printf("METAL_SWIZZLE_UNIT_OK h2_dev_hooks=%u submits=%u completes=%u reused_q4=%d reused_cb3=%d\n",
                (unsigned)atomic_load(&g_dev_hook_cnt),
                (unsigned)atomic_load(&g_mock_submits),
-               (unsigned)atomic_load(&g_mock_completes));
+               (unsigned)atomic_load(&g_mock_completes),
+               reused_q4_hits, reused_cb3_hits);
     }
     return 0;
 }

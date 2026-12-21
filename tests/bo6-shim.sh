@@ -1152,7 +1152,7 @@ bo6_ca_check 0 BO6_MIC_CAPTURE=1 SIL_MIC_CAPTURE=0
 bo6_ca_check 0 SIL_MIC_CAPTURE=0
 pass "BO6 CoreAudio eCapture guard (default off, BO6_MIC_CAPTURE=1 opt-in, SIL_MIC_CAPTURE=0 force-suppress)"
 
-# 5h. BO6 FG focus-return pipeline drain parity (Invariant #13 — built into libbo6-crossarch-arm64.dylib)
+# 5h. BO6 FG focus-return pipeline drain parity (Invariant #13: built into libbo6-crossarch-arm64.dylib)
 cat > "$tmp/probe_bo6_fg_rec.c" <<'EOF'
 #include <dlfcn.h>
 #include <pthread.h>
@@ -1983,5 +1983,138 @@ if [ -n "$host_eng" ]; then
 else
   echo "SKIP: no staged host crossarch engine found under $host_base"
 fi
+
+# 7. M11 unit test for bo6-crossarch-nop.c:patch_bytes_with_ops() atomic rollback & RX restore
+cat > "$tmp/bo6_m11_unit.c" <<'EOF'
+#include "kit/tools/bo6-crossarch-nop.c"
+#include <assert.h>
+
+static uint8_t       g_bo6_target[32];
+static vm_prot_t     g_bo6_cur_prot = VM_PROT_READ | VM_PROT_EXECUTE;
+static int           g_bo6_prot_calls = 0;
+static vm_prot_t     g_bo6_prot_log[8];
+static kern_return_t g_bo6_prot_ret[8];
+static int           g_bo6_write_calls = 0;
+static kern_return_t g_bo6_write_ret[4];
+static int           g_bo6_icache_calls = 0;
+
+static void reset_bo6_mocks(const uint8_t *orig, size_t len, vm_prot_t init_prot)
+{
+    memset(g_bo6_target, 0, sizeof(g_bo6_target));
+    memcpy(g_bo6_target, orig, len);
+    g_bo6_cur_prot = init_prot;
+    g_bo6_prot_calls = 0;
+    g_bo6_write_calls = 0;
+    g_bo6_icache_calls = 0;
+    for (int i = 0; i < 8; i++) {
+        g_bo6_prot_log[i] = 0;
+        g_bo6_prot_ret[i] = KERN_SUCCESS;
+    }
+    for (int i = 0; i < 4; i++) {
+        g_bo6_write_ret[i] = KERN_SUCCESS;
+    }
+}
+
+static kern_return_t mock_bo6_read(vm_map_t t, mach_vm_address_t a, mach_vm_size_t s,
+                                   mach_vm_address_t dst, mach_vm_size_t *out_sz)
+{
+    (void)t; (void)a;
+    if (s > sizeof(g_bo6_target)) return KERN_INVALID_ARGUMENT;
+    memcpy((void *)(uintptr_t)dst, g_bo6_target, (size_t)s);
+    if (out_sz) *out_sz = s;
+    return KERN_SUCCESS;
+}
+
+static kern_return_t mock_bo6_protect(vm_map_t t, mach_vm_address_t a, mach_vm_size_t s,
+                                      boolean_t set_max, vm_prot_t prot)
+{
+    (void)t; (void)a; (void)s; (void)set_max;
+    int idx = g_bo6_prot_calls++;
+    kern_return_t ret = KERN_SUCCESS;
+    if (idx < 8) {
+        g_bo6_prot_log[idx] = prot;
+        ret = g_bo6_prot_ret[idx];
+    }
+    if (ret == KERN_SUCCESS) {
+        g_bo6_cur_prot = prot & ~VM_PROT_COPY;
+    }
+    return ret;
+}
+
+static kern_return_t mock_bo6_write(vm_map_t t, mach_vm_address_t a, vm_offset_t b,
+                                    mach_msg_type_number_t l)
+{
+    (void)t; (void)a;
+    int idx = g_bo6_write_calls++;
+    kern_return_t ret = (idx < 4) ? g_bo6_write_ret[idx] : KERN_SUCCESS;
+    if (ret != KERN_SUCCESS) return ret;
+    memcpy(g_bo6_target, (const void *)(uintptr_t)b, (size_t)l);
+    return KERN_SUCCESS;
+}
+
+static void mock_bo6_icache(void *addr, size_t len)
+{
+    (void)addr; (void)len;
+    g_bo6_icache_calls++;
+}
+
+int main(void)
+{
+    const uint8_t orig[16]    = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+                                  0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x0f };
+    const uint8_t payload[16] = { 0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe,
+                                  0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
+    const uint64_t target_va = (uint64_t)(uintptr_t)g_bo6_target;
+
+    /* 1. Write fails -> RX restored cleanly, bytes untouched */
+    reset_bo6_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
+    g_bo6_write_ret[0] = KERN_PROTECTION_FAILURE;
+    assert(patch_bytes_with_ops(target_va, payload, sizeof(payload), 1,
+                                mock_bo6_read, mock_bo6_protect, mock_bo6_write,
+                                mock_bo6_icache) == BO6_PATCH_ERR_CLEAN);
+    assert(g_bo6_cur_prot == (VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(memcmp(g_bo6_target, orig, sizeof(orig)) == 0);
+
+    /* 2. First RX restore fails -> original bytes rolled back & retry RX succeeds */
+    reset_bo6_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
+    g_bo6_prot_ret[1] = KERN_PROTECTION_FAILURE;
+    assert(patch_bytes_with_ops(target_va, payload, sizeof(payload), 1,
+                                mock_bo6_read, mock_bo6_protect, mock_bo6_write,
+                                mock_bo6_icache) == BO6_PATCH_ERR_CLEAN);
+    assert(g_bo6_write_calls == 2);
+    assert(g_bo6_prot_calls == 3);
+    assert(g_bo6_cur_prot == (VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(g_bo6_icache_calls == 1);
+    assert(memcmp(g_bo6_target, orig, sizeof(orig)) == 0);
+
+    /* 3. Irreversible RX restore failure -> BO6_PATCH_ERR_DIRTY */
+    reset_bo6_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
+    g_bo6_prot_ret[1] = KERN_PROTECTION_FAILURE;
+    g_bo6_prot_ret[2] = KERN_PROTECTION_FAILURE;
+    assert(patch_bytes_with_ops(target_va, payload, sizeof(payload), 1,
+                                mock_bo6_read, mock_bo6_protect, mock_bo6_write,
+                                mock_bo6_icache) == BO6_PATCH_ERR_DIRTY);
+
+    /* 4. Success -> BO6_PATCH_OK, bytes updated, RX executable */
+    reset_bo6_mocks(orig, sizeof(orig), VM_PROT_READ | VM_PROT_EXECUTE);
+    assert(patch_bytes_with_ops(target_va, payload, sizeof(payload), 1,
+                                mock_bo6_read, mock_bo6_protect, mock_bo6_write,
+                                mock_bo6_icache) == BO6_PATCH_OK);
+    assert(g_bo6_cur_prot == (VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(g_bo6_icache_calls == 1);
+    assert(memcmp(g_bo6_target, payload, sizeof(payload)) == 0);
+
+    printf("BO6_M11_UNIT_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -Wno-unused-function -fobjc-arc -arch arm64 \
+  -mmacosx-version-min=15.0 -DSIL_BO6_EMBEDDED_REFLEX=1 -I"$root" \
+  -weak_framework Metal -framework Foundation \
+  -o "$tmp/bo6_m11_unit" "$tmp/bo6_m11_unit.c" "$src_s" "$src_reflex_c" "$src_reflex_m"
+codesign -fs - "$tmp/bo6_m11_unit" >/dev/null 2>&1
+m11_out=$(BO6_CROSSARCH_NOP=0 "$tmp/bo6_m11_unit" 2>&1) || fail "BO6 M11 unit test failed: $m11_out"
+echo "$m11_out" | grep -q 'BO6_M11_UNIT_OK' || fail "BO6 M11 unit missing OK: $m11_out"
+pass "BO6 patch_bytes_with_ops() M11 atomic rollback & RX restore unit tests verified"
 
 echo "ALL BO6 SHIM VERIFICATION CHECKS PASSED"

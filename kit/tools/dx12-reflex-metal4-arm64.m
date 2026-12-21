@@ -19,9 +19,10 @@
  *     order.
  *   - All +1 Cocoa `new*` factory swizzles use opaque `void *` pass-through so
  *     ARC never alters retain counts on D3DMetal-owned queues or drawables.
- *   - Queue-local (lock-protected, bounded TTL) Metal 4 waitForDrawable: tracking
- *     keyed by queue pointer so cross-thread wait/commit and interleaved
- *     multi-queue waits never lose present classification.
+ *   - Object-lifetime bound Metal 4 waitForDrawable: and Metal 3 presentDrawable:
+ *     tracking via Objective-C associated objects (auto-freed on object dealloc,
+ *     zero address-reuse false matches, zero arbitrary TTL expiry, zero fixed
+ *     table eviction, safe across cross-thread wait/commit and interleaved queues).
  *   - Supports both single-use and reusable MTL4CommitOptions instances safely:
  *     macOS Metal 4 drains MTL4CommitOptions feedback handlers on commit, so
  *     attaching a one-shot (`atomic_int fired`) feedback block per tracked commit
@@ -78,9 +79,6 @@ extern void dx12_reflex_on_display_hz_updated(uint32_t hz);
 
 #define MAX_SWIZZLED_CLASSES     16
 #define MAX_SEEN_CLASSES         32
-#define MTL3_TAG_RING_SZ         64
-#define MTL4_WAIT_TABLE_SZ       64
-#define MTL4_WAIT_TTL_NS         500000000ULL /* 500 ms stale wait expiry */
 #define M4_MAX_PROBES_PER_EPOCH  8U
 
 typedef void  (*mtl4_wait_imp_t)(id, SEL, id);
@@ -147,16 +145,6 @@ typedef struct {
 } MtlDeviceHook;
 
 typedef struct {
-    uintptr_t cb_ptr;
-    uint64_t  tag_ns;
-} Mtl3PresentTag;
-
-typedef struct {
-    uintptr_t queue_ptr;
-    uint64_t  wait_ns;
-} Mtl4WaitTag;
-
-typedef struct {
     void *self_ptr;
     Class cls;
     IMP   orig_imp;
@@ -209,10 +197,10 @@ static atomic_uint_least64_t g_mtl3_present_seen = 0ULL;
 static atomic_uint_least64_t g_mtl3_probe_state = 0ULL; /* (epoch << 4) | count */
 
 static os_unfair_lock  g_mtl4_wait_lock = OS_UNFAIR_LOCK_INIT;
-static Mtl4WaitTag     g_mtl4_waits[MTL4_WAIT_TABLE_SZ];
+static const char      kMtl4WaitAssocKey = 0;
 
 static os_unfair_lock  g_mtl3_tag_lock = OS_UNFAIR_LOCK_INIT;
-static Mtl3PresentTag  g_mtl3_present_tags[MTL3_TAG_RING_SZ];
+static const char      kMtl3PresentAssocKey = 0;
 
 static __thread int                t_in_m4_commit = 0;
 static __thread SwizzleActiveFrame t_act_q4_wait = { NULL, Nil, NULL };
@@ -487,95 +475,42 @@ static IMP resolve_dev_orig(Class start_cls, DevOrigField field, IMP skip_imp, C
     return NULL;
 }
 
-/* --- Queue-local (NOT thread-local) Metal 4 waitForDrawable: tracking --- */
+/* --- Object-lifetime bound Metal 4 waitForDrawable: tracking via ObjC associated objects --- */
 static void mtl4_mark_wait_queue(id queue)
 {
-    uintptr_t ptr = (uintptr_t)(__bridge void *)queue;
-    if (ptr == 0U) return;
-    uint64_t now = now_uptime_ns();
+    if (queue == nil) return;
     atomic_store_explicit(&g_mtl4_present_seen, 1ULL, memory_order_release);
 
     os_unfair_lock_lock(&g_mtl4_wait_lock);
-    int empty_idx = -1;
-    int oldest_idx = 0;
-    uint64_t oldest_ns = UINT64_MAX;
-    for (int i = 0; i < MTL4_WAIT_TABLE_SZ; i++) {
-        uintptr_t qp = g_mtl4_waits[i].queue_ptr;
-        if (qp == ptr) {
-            g_mtl4_waits[i].wait_ns = now;
-            os_unfair_lock_unlock(&g_mtl4_wait_lock);
-            return;
-        }
-        if (qp != 0U && now >= g_mtl4_waits[i].wait_ns &&
-            (now - g_mtl4_waits[i].wait_ns) >= MTL4_WAIT_TTL_NS) {
-            /* Opportunistically evict expired/dead queue markers. */
-            g_mtl4_waits[i].queue_ptr = 0U;
-            g_mtl4_waits[i].wait_ns = 0ULL;
-            qp = 0U;
-        }
-        if (qp == 0U && empty_idx < 0) {
-            empty_idx = i;
-        } else if (qp != 0U && g_mtl4_waits[i].wait_ns < oldest_ns) {
-            oldest_ns = g_mtl4_waits[i].wait_ns;
-            oldest_idx = i;
-        }
-    }
-    int dst = (empty_idx >= 0) ? empty_idx : oldest_idx;
-    g_mtl4_waits[dst].queue_ptr = ptr;
-    g_mtl4_waits[dst].wait_ns = now;
+    objc_setAssociatedObject(queue, &kMtl4WaitAssocKey, @YES, OBJC_ASSOCIATION_RETAIN);
     os_unfair_lock_unlock(&g_mtl4_wait_lock);
 }
 
 static int mtl4_peek_wait_queue(id queue)
 {
-    uintptr_t ptr = (uintptr_t)(__bridge void *)queue;
-    if (ptr == 0U) return 0;
-    uint64_t now = now_uptime_ns();
+    if (queue == nil) return 0;
     int found = 0;
 
     os_unfair_lock_lock(&g_mtl4_wait_lock);
-    for (int i = 0; i < MTL4_WAIT_TABLE_SZ; i++) {
-        if (g_mtl4_waits[i].queue_ptr == ptr) {
-            uint64_t wns = g_mtl4_waits[i].wait_ns;
-            if (now < wns || (now - wns) < MTL4_WAIT_TTL_NS) {
-                found = 1;
-            } else {
-                g_mtl4_waits[i].queue_ptr = 0U;
-                g_mtl4_waits[i].wait_ns = 0ULL;
-            }
-            break;
-        }
-    }
+    found = (objc_getAssociatedObject(queue, &kMtl4WaitAssocKey) != nil) ? 1 : 0;
     os_unfair_lock_unlock(&g_mtl4_wait_lock);
     return found;
 }
 
 static int mtl4_consume_wait_queue(id queue)
 {
-    uintptr_t ptr = (uintptr_t)(__bridge void *)queue;
-    if (ptr == 0U) return 0;
-    uint64_t now = now_uptime_ns();
+    if (queue == nil) return 0;
     int found = 0;
+    id prev = nil;
 
     os_unfair_lock_lock(&g_mtl4_wait_lock);
-    for (int i = 0; i < MTL4_WAIT_TABLE_SZ; i++) {
-        uintptr_t qp = g_mtl4_waits[i].queue_ptr;
-        if (qp == ptr) {
-            uint64_t wns = g_mtl4_waits[i].wait_ns;
-            g_mtl4_waits[i].queue_ptr = 0U;
-            g_mtl4_waits[i].wait_ns = 0ULL;
-            if (now < wns || (now - wns) < MTL4_WAIT_TTL_NS) {
-                found = 1;
-            }
-            break;
-        }
-        if (qp != 0U && now >= g_mtl4_waits[i].wait_ns &&
-            (now - g_mtl4_waits[i].wait_ns) >= MTL4_WAIT_TTL_NS) {
-            g_mtl4_waits[i].queue_ptr = 0U;
-            g_mtl4_waits[i].wait_ns = 0ULL;
-        }
+    prev = objc_getAssociatedObject(queue, &kMtl4WaitAssocKey);
+    if (prev != nil) {
+        objc_setAssociatedObject(queue, &kMtl4WaitAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
+        found = 1;
     }
     os_unfair_lock_unlock(&g_mtl4_wait_lock);
+    (void)prev;
     return found;
 }
 
@@ -830,50 +765,31 @@ static void arm_mtl4_queue_class(Class cls)
     os_unfair_lock_unlock(&g_m4_lock);
 }
 
-/* --- Metal 3 MTLCommandBuffer fallback swizzled implementations --- */
+/* --- Metal 3 MTLCommandBuffer fallback swizzled implementations (object-lifetime bound) --- */
 static void mtl3_mark_present_cb(id cb)
 {
-    uintptr_t ptr = (uintptr_t)(__bridge void *)cb;
-    uint64_t now = now_uptime_ns();
+    if (cb == nil) return;
     atomic_store_explicit(&g_mtl3_present_seen, 1ULL, memory_order_release);
 
     os_unfair_lock_lock(&g_mtl3_tag_lock);
-    int empty_idx = -1;
-    int oldest_idx = 0;
-    uint64_t oldest_ns = UINT64_MAX;
-    for (int i = 0; i < MTL3_TAG_RING_SZ; i++) {
-        if (g_mtl3_present_tags[i].cb_ptr == ptr) {
-            g_mtl3_present_tags[i].tag_ns = now;
-            os_unfair_lock_unlock(&g_mtl3_tag_lock);
-            return;
-        }
-        if (g_mtl3_present_tags[i].cb_ptr == 0 && empty_idx < 0) {
-            empty_idx = i;
-        } else if (g_mtl3_present_tags[i].tag_ns < oldest_ns) {
-            oldest_ns = g_mtl3_present_tags[i].tag_ns;
-            oldest_idx = i;
-        }
-    }
-    int dst = (empty_idx >= 0) ? empty_idx : oldest_idx;
-    g_mtl3_present_tags[dst].cb_ptr = ptr;
-    g_mtl3_present_tags[dst].tag_ns = now;
+    objc_setAssociatedObject(cb, &kMtl3PresentAssocKey, @YES, OBJC_ASSOCIATION_RETAIN);
     os_unfair_lock_unlock(&g_mtl3_tag_lock);
 }
 
 static int mtl3_consume_present_cb(id cb)
 {
-    uintptr_t ptr = (uintptr_t)(__bridge void *)cb;
+    if (cb == nil) return 0;
     int found = 0;
+    id prev = nil;
+
     os_unfair_lock_lock(&g_mtl3_tag_lock);
-    for (int i = 0; i < MTL3_TAG_RING_SZ; i++) {
-        if (g_mtl3_present_tags[i].cb_ptr == ptr) {
-            g_mtl3_present_tags[i].cb_ptr = 0;
-            g_mtl3_present_tags[i].tag_ns = 0ULL;
-            found = 1;
-            break;
-        }
+    prev = objc_getAssociatedObject(cb, &kMtl3PresentAssocKey);
+    if (prev != nil) {
+        objc_setAssociatedObject(cb, &kMtl3PresentAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
+        found = 1;
     }
     os_unfair_lock_unlock(&g_mtl3_tag_lock);
+    (void)prev;
     return found;
 }
 

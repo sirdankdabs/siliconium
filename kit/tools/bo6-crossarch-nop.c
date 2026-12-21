@@ -57,7 +57,7 @@
  *     9. Sustained 16 KB false-sharing page promotion + pre-JIT shadow PE
  *        redirect (BO6_CA_FS_PROMOTE=1).
  *    10. Genuine x86-64 RFLAGS.TF single-step exception delivery
- *        (BO6_CA_SINGLE_STEP=1 default under gptk4b4 — required for VMProtect;
+ *        (BO6_CA_SINGLE_STEP=1 default under gptk4b4, required for VMProtect;
  *        opt-out via BO6_CA_SINGLE_STEP=0).
  *
  *   Tier C (strictly opt-in, default OFF; zero game-specific hardcoded RVAs):
@@ -235,8 +235,30 @@ static atomic_uint g_ss_hits = 0;
 #define ARM64_INSN_BRK_SS_REP       0xd42001a0U /* brk #13 */
 #define ESR_ELx_EC_SOFTSTP_CUR      (0x33U << 26)
 
+#define BO6_PATCH_MAX_BYTES 32U
+
+typedef enum {
+    BO6_PATCH_ERR_DIRTY = -1, /* target modified and rollback/protection restore failed */
+    BO6_PATCH_ERR_CLEAN = 0,  /* target untouched or cleanly rolled back with restored prot */
+    BO6_PATCH_OK        = 1   /* target patched and final protection restored */
+} Bo6PatchStatus;
+
+typedef kern_return_t (*bo6_vm_read_fn)(vm_map_t, mach_vm_address_t, mach_vm_size_t,
+                                        mach_vm_address_t, mach_vm_size_t *);
+typedef kern_return_t (*bo6_vm_protect_fn)(vm_map_t, mach_vm_address_t, mach_vm_size_t,
+                                           boolean_t, vm_prot_t);
+typedef kern_return_t (*bo6_vm_write_fn)(vm_map_t, mach_vm_address_t, vm_offset_t,
+                                         mach_msg_type_number_t);
+typedef void (*bo6_icache_inval_fn)(void *, size_t);
+
 static int safe_read(uint64_t addr, void *dst, size_t sz);
-static int patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len, int is_exec);
+static Bo6PatchStatus patch_bytes_with_ops(uint64_t addr, const uint8_t *bytes, size_t len,
+                                           int is_exec,
+                                           bo6_vm_read_fn fn_read,
+                                           bo6_vm_protect_fn fn_protect,
+                                           bo6_vm_write_fn fn_write,
+                                           bo6_icache_inval_fn fn_icache);
+static Bo6PatchStatus patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len, int is_exec);
 static int read_pe_export_name_and_size(uint64_t base, char *out_name, size_t out_sz, uint32_t *out_img_sz);
 static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, const char *target);
 static int is_arm64_relocatable(uint32_t insn);
@@ -309,34 +331,83 @@ static int safe_read(uint64_t addr, void *dst, size_t sz)
                                   (mach_vm_address_t)dst, &got) == KERN_SUCCESS && got == sz;
 }
 
-static int patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len, int is_exec)
+static Bo6PatchStatus patch_bytes_with_ops(uint64_t addr, const uint8_t *bytes, size_t len,
+                                           int is_exec,
+                                           bo6_vm_read_fn fn_read,
+                                           bo6_vm_protect_fn fn_protect,
+                                           bo6_vm_write_fn fn_write,
+                                           bo6_icache_inval_fn fn_icache)
 {
-    if (len == 0) return 0;
+    if (len == 0 || len > BO6_PATCH_MAX_BYTES || !bytes ||
+        !fn_read || !fn_protect || !fn_write) {
+        return BO6_PATCH_ERR_CLEAN;
+    }
     uint64_t pgsz = (uint64_t)vm_page_size;
     if (pgsz < 0x1000ULL) pgsz = 0x4000ULL;
     uint64_t pg = addr & ~(pgsz - 1ULL);
     size_t span = (size_t)((((addr + len - 1ULL) & ~(pgsz - 1ULL)) - pg) + pgsz);
+    mach_port_t self_task = mach_task_self();
 
-    kern_return_t kr = mach_vm_protect(mach_task_self(), pg, span, FALSE,
-                                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) {
-        kr = mach_vm_protect(mach_task_self(), pg, span, FALSE,
-                             VM_PROT_READ | VM_PROT_WRITE);
+    /* Save original bytes BEFORE altering protection or writing so any failed RX/R
+     * restoration can immediately roll back to the exact original instructions. */
+    uint8_t saved[BO6_PATCH_MAX_BYTES];
+    mach_vm_size_t got = 0;
+    if (fn_read(self_task, (mach_vm_address_t)addr, (mach_vm_size_t)len,
+                (mach_vm_address_t)(uintptr_t)saved, &got) != KERN_SUCCESS ||
+        got != (mach_vm_size_t)len) {
+        return BO6_PATCH_ERR_CLEAN;
     }
-    if (kr != KERN_SUCCESS) return 0;
 
-    kern_return_t wkr = mach_vm_write(mach_task_self(), addr, (vm_offset_t)bytes,
-                                      (mach_msg_type_number_t)len);
+    kern_return_t kr = fn_protect(self_task, (mach_vm_address_t)pg, (mach_vm_size_t)span, FALSE,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        kr = fn_protect(self_task, (mach_vm_address_t)pg, (mach_vm_size_t)span, FALSE,
+                        VM_PROT_READ | VM_PROT_WRITE);
+    }
+    if (kr != KERN_SUCCESS) return BO6_PATCH_ERR_CLEAN;
 
     vm_prot_t final_prot = is_exec ? (VM_PROT_READ | VM_PROT_EXECUTE) : VM_PROT_READ;
-    kern_return_t rkr = mach_vm_protect(mach_task_self(), pg, span, FALSE, final_prot);
-    if (is_exec && (wkr == KERN_SUCCESS || rkr == KERN_SUCCESS)) {
-        sys_icache_invalidate((void *)(uintptr_t)addr, len);
+    kern_return_t wkr = fn_write(self_task, (mach_vm_address_t)addr, (vm_offset_t)bytes,
+                                 (mach_msg_type_number_t)len);
+    if (wkr != KERN_SUCCESS) {
+        kern_return_t rkr = fn_protect(self_task, (mach_vm_address_t)pg, (mach_vm_size_t)span,
+                                       FALSE, final_prot);
+        if (is_exec && fn_icache && rkr == KERN_SUCCESS) {
+            fn_icache((void *)(uintptr_t)addr, len);
+        }
+        return (rkr == KERN_SUCCESS) ? BO6_PATCH_ERR_CLEAN : BO6_PATCH_ERR_DIRTY;
     }
-    if (wkr != KERN_SUCCESS || rkr != KERN_SUCCESS) {
-        return 0;
+
+    kern_return_t rkr = fn_protect(self_task, (mach_vm_address_t)pg, (mach_vm_size_t)span,
+                                   FALSE, final_prot);
+    if (rkr == KERN_SUCCESS) {
+        if (is_exec && fn_icache) {
+            fn_icache((void *)(uintptr_t)addr, len);
+        }
+        return BO6_PATCH_OK;
     }
-    return 1;
+
+    /* Write succeeded but initial RX/R restore failed: immediately restore original
+     * saved bytes while still writable, retry RX/R protection, and flush icache so
+     * execution never enters half-patched or non-executable code. */
+    kern_return_t rb_wkr = fn_write(self_task, (mach_vm_address_t)addr, (vm_offset_t)saved,
+                                    (mach_msg_type_number_t)len);
+    kern_return_t rb_rkr = fn_protect(self_task, (mach_vm_address_t)pg, (mach_vm_size_t)span,
+                                      FALSE, final_prot);
+    if (is_exec && fn_icache) {
+        fn_icache((void *)(uintptr_t)addr, len);
+    }
+    if (rb_wkr == KERN_SUCCESS && rb_rkr == KERN_SUCCESS) {
+        return BO6_PATCH_ERR_CLEAN;
+    }
+    return BO6_PATCH_ERR_DIRTY;
+}
+
+static Bo6PatchStatus patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len, int is_exec)
+{
+    return patch_bytes_with_ops(addr, bytes, len, is_exec,
+                                mach_vm_read_overwrite, mach_vm_protect,
+                                mach_vm_write, sys_icache_invalidate);
 }
 
 /* --- Tier A.1: CoreAudio eCapture Direct Scanout unlock --- */
@@ -380,7 +451,7 @@ static void try_guard_coreaudio_capture(const struct mach_header_64 *mh, intptr_
     }
     g_orig_ca_get_endpoint_ids = (wine_unix_call_fn)(uintptr_t)fn_addr;
     uint64_t repl = (uint64_t)(uintptr_t)&my_coreaudio_get_endpoint_ids;
-    if (patch_bytes(slot_va, (const uint8_t *)&repl, sizeof(repl), 0)) {
+    if (patch_bytes(slot_va, (const uint8_t *)&repl, sizeof(repl), 0) == BO6_PATCH_OK) {
         g_ca_mic_patched = 1;
         if (g_mic_forced_off) {
             fprintf(stderr, "[bo6-ca] disabled CoreAudio mic capture (SIL_MIC_CAPTURE=0)\n");
@@ -508,7 +579,7 @@ static void try_patch_winemac_deadlock(const struct mach_header_64 *mh, intptr_t
     patch[3] = 0xD503201FU; /* nop */
     uint64_t fn_va = (uint64_t)(uintptr_t)&bo6_macdrv_flush_hide_view;
     memcpy(&patch[4], &fn_va, 8);
-    if (patch_bytes(site, (const uint8_t *)patch, sizeof(patch), 1)) {
+    if (patch_bytes(site, (const uint8_t *)patch, sizeof(patch), 1) == BO6_PATCH_OK) {
         g_wm_flush_patched = 1;
         fprintf(stderr, "[bo6-ca] guarded winemac.so macdrv_surface_flush against AB-BA deadlock\n");
         fflush(stderr);
@@ -606,7 +677,7 @@ static void try_patch_ntdll_restore_context(void)
     detour[1] = 0xD61F0200U; /* br x16 */
     uint64_t tramp_va = (uint64_t)(uintptr_t)&bo6_restore_context_check_tramp;
     memcpy(&detour[2], &tramp_va, 8);
-    if (patch_bytes(site, (const uint8_t *)detour, sizeof(detour), 1)) {
+    if (patch_bytes(site, (const uint8_t *)detour, sizeof(detour), 1) == BO6_PATCH_OK) {
         g_ntdll_rc_patched = 1;
         fprintf(stderr, "[bo6-ca] guarded ntdll.so _restore_context against SIGUSR1 guest-stack clobber\n");
         fflush(stderr);
@@ -789,10 +860,12 @@ static void try_hook_win32u_show_window(const struct mach_header_64 *mh, intptr_
     detour[1] = 0xD61F0200U;
     uint64_t hook_va = (uint64_t)(uintptr_t)&my_ntuser_show_window;
     memcpy(&detour[2], &hook_va, 8);
-    if (patch_bytes(p_sw, (const uint8_t *)detour, sizeof(detour), 1)) {
+    Bo6PatchStatus st = patch_bytes(p_sw, (const uint8_t *)detour, sizeof(detour), 1);
+    if (st == BO6_PATCH_OK) {
         g_w32_show_patched = 1;
-    } else {
+    } else if (st == BO6_PATCH_ERR_CLEAN) {
         g_orig_ntuser_show_window = NULL;
+        munmap(tpg, 0x4000);
     }
 }
 
@@ -1280,14 +1353,30 @@ static void try_patch_ntdll_null_ctx(void)
     sys_icache_invalidate(tpg, 0x4000);
 
     int cnt = 0;
-    if (ok_get && patch_bytes(tgt_get, (const uint8_t *)det_get, sizeof(det_get), 1)) cnt++;
-    if (ok_set && patch_bytes(tgt_set, (const uint8_t *)det_set, sizeof(det_set), 1)) cnt++;
+    int any_dirty = 0;
+    if (ok_get) {
+        Bo6PatchStatus st = patch_bytes(tgt_get, (const uint8_t *)det_get, sizeof(det_get), 1);
+        if (st == BO6_PATCH_OK) cnt++;
+        else if (st == BO6_PATCH_ERR_DIRTY) any_dirty = 1;
+    }
+    if (ok_set) {
+        Bo6PatchStatus st = patch_bytes(tgt_set, (const uint8_t *)det_set, sizeof(det_set), 1);
+        if (st == BO6_PATCH_OK) cnt++;
+        else if (st == BO6_PATCH_ERR_DIRTY) any_dirty = 1;
+    }
     int installed_ue = 0;
-    if (ok_ue && patch_bytes(tgt_ue, (const uint8_t *)det_ue, sizeof(det_ue), 1)) {
-        installed_ue = 1;
-        fprintf(stderr, "[bo6-ca] guarded ntdll RtlUnwindEx (+0x%llx)\n",
-                (unsigned long long)(tgt_ue - base));
-        fflush(stderr);
+    if (ok_ue) {
+        Bo6PatchStatus st = patch_bytes(tgt_ue, (const uint8_t *)det_ue, sizeof(det_ue), 1);
+        if (st == BO6_PATCH_OK) {
+            installed_ue = 1;
+            fprintf(stderr, "[bo6-ca] guarded ntdll RtlUnwindEx (+0x%llx)\n",
+                    (unsigned long long)(tgt_ue - base));
+            fflush(stderr);
+        } else if (st == BO6_PATCH_ERR_DIRTY) {
+            any_dirty = 1;
+        } else {
+            g_bo6_rtl_unwind_tramp = 0;
+        }
     }
     if (cnt > 0) {
         fprintf(stderr, "[bo6-ca] guarded ntdll Nt{Get,Set}ContextThread (%d patched)\n", cnt);
@@ -1295,7 +1384,7 @@ static void try_patch_ntdll_null_ctx(void)
     }
     if (cnt > 0 || installed_ue) {
         g_ntctx_patched = 1;
-    } else {
+    } else if (!any_dirty) {
         munmap(tpg, 0x4000);
     }
 }
@@ -1461,13 +1550,25 @@ static int my_framework_init(uint32_t mach_thread, void *params)
                 0x0b0802f7U,
                 0x790022d7U
             };
-            if (patch_bytes(g_cafw_base + CAFW_OFF_TOGGLE_SS, (const uint8_t *)&brk_insn, 4, 1) &&
-                patch_bytes(g_cafw_base + CAFW_OFF_JIT_DEC_MODE, (const uint8_t *)&dec_new, 4, 1) &&
-                patch_bytes(g_cafw_base + CAFW_OFF_DEC_IS32_CSET, (const uint8_t *)&is32_new, 4, 1) &&
-                patch_bytes(g_cafw_base + CAFW_OFF_JIT_GEN_MODE, (const uint8_t *)gen_new, 16, 1)) {
-                g_init_ss_cache = (init_ss_cache_fn)(uintptr_t)(g_cafw_base + CAFW_OFF_INIT_SS_CACHE);
-                g_translate_or_lookup = (translate_or_lookup_fn)(uintptr_t)(g_cafw_base + CAFW_OFF_TRANSLATE_LOOKUP);
-                ss_patched = 1;
+            if (patch_bytes(g_cafw_base + CAFW_OFF_TOGGLE_SS, (const uint8_t *)&brk_insn, 4, 1) == BO6_PATCH_OK) {
+                if (patch_bytes(g_cafw_base + CAFW_OFF_JIT_DEC_MODE, (const uint8_t *)&dec_new, 4, 1) == BO6_PATCH_OK) {
+                    if (patch_bytes(g_cafw_base + CAFW_OFF_DEC_IS32_CSET, (const uint8_t *)&is32_new, 4, 1) == BO6_PATCH_OK) {
+                        if (patch_bytes(g_cafw_base + CAFW_OFF_JIT_GEN_MODE, (const uint8_t *)gen_new, 16, 1) == BO6_PATCH_OK) {
+                            g_init_ss_cache = (init_ss_cache_fn)(uintptr_t)(g_cafw_base + CAFW_OFF_INIT_SS_CACHE);
+                            g_translate_or_lookup = (translate_or_lookup_fn)(uintptr_t)(g_cafw_base + CAFW_OFF_TRANSLATE_LOOKUP);
+                            ss_patched = 1;
+                        } else {
+                            (void)patch_bytes(g_cafw_base + CAFW_OFF_DEC_IS32_CSET, (const uint8_t *)&is32_orig, 4, 1);
+                            (void)patch_bytes(g_cafw_base + CAFW_OFF_JIT_DEC_MODE, (const uint8_t *)&dec_orig, 4, 1);
+                            (void)patch_bytes(g_cafw_base + CAFW_OFF_TOGGLE_SS, (const uint8_t *)&orig_toggle, 4, 1);
+                        }
+                    } else {
+                        (void)patch_bytes(g_cafw_base + CAFW_OFF_JIT_DEC_MODE, (const uint8_t *)&dec_orig, 4, 1);
+                        (void)patch_bytes(g_cafw_base + CAFW_OFF_TOGGLE_SS, (const uint8_t *)&orig_toggle, 4, 1);
+                    }
+                } else {
+                    (void)patch_bytes(g_cafw_base + CAFW_OFF_TOGGLE_SS, (const uint8_t *)&orig_toggle, 4, 1);
+                }
             }
         }
     }
@@ -1690,30 +1791,30 @@ static void try_hook_libca_got(void)
                     uint64_t stripped = val & 0x0000FFFFFFFFFFFFULL;
                     if (!g_ca_hooked && target_addr && stripped == target_addr) {
                         uint64_t repl = (uint64_t)(uintptr_t)&my_determine_action;
-                        if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0)) {
+                        if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0) == BO6_PATCH_OK) {
                             fprintf(stderr, "[bo6-ca] hooked libcrossarchitecture.so determine_action GOT slot\n");
                             fflush(stderr);
                             g_ca_hooked = 1;
                         }
                     } else if (!g_fi_hooked && fi_addr && stripped == fi_addr) {
                         uint64_t repl = (uint64_t)(uintptr_t)&my_framework_init;
-                        if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0)) {
+                        if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0) == BO6_PATCH_OK) {
                             fprintf(stderr, "[bo6-ca] hooked libcrossarchitecture.so framework_init GOT slot\n");
                             fflush(stderr);
                             g_fi_hooked = 1;
                         }
                     } else if (g_ss_enabled && !g_ss_got_hooked && x86_addr && stripped == x86_addr) {
                         uint64_t repl = (uint64_t)(uintptr_t)&my_convert_to_x86;
-                        if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0)) ss_slots |= 1u;
+                        if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0) == BO6_PATCH_OK) ss_slots |= 1u;
                     } else if (g_ss_enabled && !g_ss_got_hooked && arm_addr && stripped == arm_addr) {
                         uint64_t repl = (uint64_t)(uintptr_t)&my_convert_to_arm;
-                        if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0)) ss_slots |= 2u;
+                        if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0) == BO6_PATCH_OK) ss_slots |= 2u;
                     } else if (g_ss_enabled && !g_ss_got_hooked && gpr_addr && stripped == gpr_addr) {
                         uint64_t repl = (uint64_t)(uintptr_t)&my_set_gpr_state;
-                        if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0)) ss_slots |= 4u;
+                        if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0) == BO6_PATCH_OK) ss_slots |= 4u;
                     } else if (g_ss_enabled && !g_ss_got_hooked && res_addr && stripped == res_addr) {
                         uint64_t repl = (uint64_t)(uintptr_t)&bo6_x86_resume_tramp;
-                        if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0)) ss_slots |= 8u;
+                        if (patch_bytes(slot_addr, (const uint8_t *)&repl, sizeof(repl), 0) == BO6_PATCH_OK) ss_slots |= 8u;
                     }
                 }
             }
@@ -1842,7 +1943,7 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
                 };
                 if (safe_read(sym, got_hull, sizeof(got_hull)) &&
                     memcmp(got_hull, expected_hull, sizeof(expected_hull)) == 0 &&
-                    patch_bytes(sym, ret_null, sizeof(ret_null), 1)) {
+                    patch_bytes(sym, ret_null, sizeof(ret_null), 1) == BO6_PATCH_OK) {
                     fprintf(stderr, "[bo6-ca] skipped D3DMStageCache::CompileHull (arm64)\n");
                     fflush(stderr);
                     g_tess_patched = 1;
@@ -1922,7 +2023,7 @@ static void try_patch_bink_at(uint64_t base)
             0xC3
         };
         memcpy(stub + 5, &rel32, 4);
-        if (patch_bytes(va_asyncmulti, stub, sizeof(stub), 1)) {
+        if (patch_bytes(va_asyncmulti, stub, sizeof(stub), 1) == BO6_PATCH_OK) {
             invalidate_guest_code(va_asyncmulti, sizeof(stub));
             patched++;
         }
@@ -1936,7 +2037,7 @@ static void try_patch_bink_at(uint64_t base)
             0xC3
         };
         memcpy(stub + 6, &va_doframe, 8);
-        if (patch_bytes(va_asyncmulti, stub, sizeof(stub), 1)) {
+        if (patch_bytes(va_asyncmulti, stub, sizeof(stub), 1) == BO6_PATCH_OK) {
             invalidate_guest_code(va_asyncmulti, sizeof(stub));
             patched++;
         }
@@ -2117,7 +2218,7 @@ static uint32_t patch_shadow_pe_stubs(uint64_t scan, uint64_t real_base,
             };
             memcpy(tramp + 2, &real_slot, 8);
             if (mach_vm_write(mach_task_self(), slot_va, (vm_offset_t)tramp, sizeof(tramp)) == KERN_SUCCESS ||
-                patch_bytes(slot_va, tramp, sizeof(tramp), 1)) {
+                patch_bytes(slot_va, tramp, sizeof(tramp), 1) == BO6_PATCH_OK) {
                 patched_hex++;
             }
         }
@@ -2145,7 +2246,7 @@ static uint32_t patch_shadow_pe_stubs(uint64_t scan, uint64_t real_base,
             };
             memcpy(tramp + 2, &real_slot, 8);
             if (mach_vm_write(mach_task_self(), slot_va, (vm_offset_t)tramp, sizeof(tramp)) == KERN_SUCCESS ||
-                patch_bytes(slot_va, tramp, sizeof(tramp), 1)) {
+                patch_bytes(slot_va, tramp, sizeof(tramp), 1) == BO6_PATCH_OK) {
                 patched_ff25++;
             }
         }

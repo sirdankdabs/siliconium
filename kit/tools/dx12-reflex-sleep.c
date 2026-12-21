@@ -262,7 +262,9 @@ typedef struct {
     uint64_t inflight_gen;
     uint8_t  jit_slept;
     uint8_t  has_sleep_sim;
+    uint8_t  submitted;
     uint8_t  completed;
+    uint8_t  retired;
 } PendingFrameRecord;
 
 typedef struct {
@@ -318,11 +320,12 @@ static atomic_int            g_tb_ready = 0;
 static uint32_t              g_tb_numer = 1U;
 static uint32_t              g_tb_denom = 1U;
 
-/* Boost synchronization lock + per-thread QoS save/restore. */
+/* Boost synchronization lock + per-thread QoS save/restore & active Present1 ID. */
 static os_unfair_lock        g_boost_lock = OS_UNFAIR_LOCK_INIT;
 static __thread int          t_thread_boost_applied = 0;
 static __thread qos_class_t  t_thread_saved_qos = QOS_CLASS_DEFAULT;
 static __thread int          t_thread_saved_relprio = 0;
+static __thread uint64_t     t_active_present_id = 0ULL;
 
 /* JIT backpressure + GPU completion telemetry state. */
 static os_unfair_lock        g_telemetry_lock = OS_UNFAIR_LOCK_INIT;
@@ -1011,17 +1014,33 @@ static int dx12_reflex_sleep_until_ns(uint64_t target_ns,
 }
 
 /* --- Mach-O symbol lookup & safe memory patching --- */
+#define SIL_PATCH_MAX_BYTES 32U
+
+typedef enum {
+    SIL_PATCH_ERR_DIRTY = -1, /* target modified and rollback/protection restore failed */
+    SIL_PATCH_ERR_CLEAN = 0,  /* target untouched or cleanly rolled back with restored prot */
+    SIL_PATCH_OK        = 1   /* target patched and final protection restored */
+} SilPatchStatus;
+
+typedef kern_return_t (*sil_vm_read_fn)(vm_map_t, mach_vm_address_t, mach_vm_size_t,
+                                        mach_vm_address_t, mach_vm_size_t *);
 typedef kern_return_t (*sil_vm_protect_fn)(vm_map_t, mach_vm_address_t, mach_vm_size_t,
                                            boolean_t, vm_prot_t);
 typedef kern_return_t (*sil_vm_write_fn)(vm_map_t, mach_vm_address_t, vm_offset_t,
                                          mach_msg_type_number_t);
 typedef void (*sil_icache_inval_fn)(void *, size_t);
 
-static int patch_bytes_with_ops(uint64_t addr, const uint8_t *bytes, size_t len, int is_exec,
-                                sil_vm_protect_fn fn_protect, sil_vm_write_fn fn_write,
-                                sil_icache_inval_fn fn_icache)
+static SilPatchStatus patch_bytes_with_ops(uint64_t addr, const uint8_t *bytes, size_t len,
+                                           int is_exec,
+                                           sil_vm_read_fn fn_read,
+                                           sil_vm_protect_fn fn_protect,
+                                           sil_vm_write_fn fn_write,
+                                           sil_icache_inval_fn fn_icache)
 {
-    if (len == 0 || !bytes || !fn_protect || !fn_write) return 0;
+    if (len == 0 || len > SIL_PATCH_MAX_BYTES || !bytes ||
+        !fn_read || !fn_protect || !fn_write) {
+        return SIL_PATCH_ERR_CLEAN;
+    }
     mach_vm_size_t page_sz = (mach_vm_size_t)vm_page_size;
     if (page_sz < 0x1000ULL) page_sz = 0x1000ULL;
     mach_vm_address_t page_mask = page_sz - 1ULL;
@@ -1029,26 +1048,80 @@ static int patch_bytes_with_ops(uint64_t addr, const uint8_t *bytes, size_t len,
     mach_vm_size_t pgsz = ((addr + len + page_mask) & ~page_mask) - pg;
     mach_port_t self_task = mach_task_self();
 
+    /* Save original bytes BEFORE altering protection or writing so any failed RX/R
+     * restoration can immediately roll back to the exact original instructions. */
+    uint8_t saved[SIL_PATCH_MAX_BYTES];
+    mach_vm_size_t got = 0;
+    if (fn_read(self_task, (mach_vm_address_t)addr, (mach_vm_size_t)len,
+                (mach_vm_address_t)(uintptr_t)saved, &got) != KERN_SUCCESS ||
+        got != (mach_vm_size_t)len) {
+        return SIL_PATCH_ERR_CLEAN;
+    }
+
     kern_return_t kr = fn_protect(self_task, pg, pgsz, FALSE,
                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
         kr = fn_protect(self_task, pg, pgsz, FALSE, VM_PROT_READ | VM_PROT_WRITE);
-        if (kr != KERN_SUCCESS) return 0;
+        if (kr != KERN_SUCCESS) return SIL_PATCH_ERR_CLEAN;
     }
 
+    vm_prot_t final_prot = is_exec ? (VM_PROT_READ | VM_PROT_EXECUTE) : VM_PROT_READ;
     kern_return_t wkr = fn_write(self_task, (mach_vm_address_t)addr, (vm_offset_t)bytes,
                                  (mach_msg_type_number_t)len);
+    if (wkr != KERN_SUCCESS) {
+        /* Write failed: target bytes were not overwritten; restore RX/R protection. */
+        kern_return_t rkr = fn_protect(self_task, pg, pgsz, FALSE, final_prot);
+        if (is_exec && fn_icache && rkr == KERN_SUCCESS) {
+            fn_icache((void *)(uintptr_t)addr, len);
+        }
+        return (rkr == KERN_SUCCESS) ? SIL_PATCH_ERR_CLEAN : SIL_PATCH_ERR_DIRTY;
+    }
 
-    /* Always attempt to restore RX/R protection on every exit after RW succeeded. */
-    vm_prot_t final_prot = is_exec ? (VM_PROT_READ | VM_PROT_EXECUTE) : VM_PROT_READ;
+    /* Restore final RX/R protection after successful write. */
     kern_return_t rkr = fn_protect(self_task, pg, pgsz, FALSE, final_prot);
-    if (is_exec && fn_icache && (wkr == KERN_SUCCESS || rkr == KERN_SUCCESS)) {
+    if (rkr == KERN_SUCCESS) {
+        if (is_exec && fn_icache) {
+            fn_icache((void *)(uintptr_t)addr, len);
+        }
+        return SIL_PATCH_OK;
+    }
+
+    /* Write succeeded but initial RX/R restore failed: immediately restore original
+     * saved bytes while still writable, retry RX/R protection, and flush icache so
+     * execution stays clean and executable. */
+    kern_return_t rb_wkr = fn_write(self_task, (mach_vm_address_t)addr, (vm_offset_t)saved,
+                                    (mach_msg_type_number_t)len);
+    kern_return_t rb_rkr = fn_protect(self_task, pg, pgsz, FALSE, final_prot);
+    if (is_exec && fn_icache) {
         fn_icache((void *)(uintptr_t)addr, len);
     }
-    if (wkr != KERN_SUCCESS || rkr != KERN_SUCCESS) {
-        return 0;
+    if (rb_wkr == KERN_SUCCESS && rb_rkr == KERN_SUCCESS) {
+        return SIL_PATCH_ERR_CLEAN;
     }
-    return 1;
+    return SIL_PATCH_ERR_DIRTY;
+}
+
+static SilPatchStatus install_relay_hook_with_ops(uint64_t target_addr,
+                                                  uint64_t resume_addr,
+                                                  uint64_t *resume_slot,
+                                                  const uint8_t *detour,
+                                                  size_t detour_len,
+                                                  sil_vm_read_fn fn_read,
+                                                  sil_vm_protect_fn fn_protect,
+                                                  sil_vm_write_fn fn_write,
+                                                  sil_icache_inval_fn fn_icache)
+{
+    if (!resume_slot) return SIL_PATCH_ERR_CLEAN;
+    *resume_slot = resume_addr;
+    atomic_thread_fence(memory_order_release);
+    SilPatchStatus st = patch_bytes_with_ops(target_addr, detour, detour_len, 1,
+                                             fn_read, fn_protect, fn_write, fn_icache);
+    if (st == SIL_PATCH_ERR_CLEAN) {
+        /* Target was never modified or was cleanly rolled back to exact original bytes + RX. */
+        *resume_slot = 0ULL;
+        atomic_thread_fence(memory_order_release);
+    }
+    return st;
 }
 
 #if !defined(SIL_REFLEX_UNIT_TEST)
@@ -1062,10 +1135,21 @@ static int safe_read(uint64_t addr, void *dst, size_t sz)
                                   &out) == KERN_SUCCESS && out == sz;
 }
 
-static int patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len, int is_exec)
+static SilPatchStatus patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len, int is_exec)
 {
     return patch_bytes_with_ops(addr, bytes, len, is_exec,
-                                mach_vm_protect, mach_vm_write, sys_icache_invalidate);
+                                mach_vm_read_overwrite, mach_vm_protect,
+                                mach_vm_write, sys_icache_invalidate);
+}
+
+static SilPatchStatus install_relay_hook(uint64_t target_addr, uint64_t resume_addr,
+                                         uint64_t *resume_slot,
+                                         const uint8_t *detour, size_t detour_len)
+{
+    return install_relay_hook_with_ops(target_addr, resume_addr, resume_slot,
+                                       detour, detour_len,
+                                       mach_vm_read_overwrite, mach_vm_protect,
+                                       mach_vm_write, sys_icache_invalidate);
 }
 
 static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, const char *target)
@@ -1305,8 +1389,30 @@ static inline void dx12_decrement_inflight_sat(void)
     }
 }
 
+static int pop_cpu_frame_by_id_locked(uint64_t want_id, PendingFrameRecord *out)
+{
+    uint32_t count = g_cpu_q_tail - g_cpu_q_head;
+    for (uint32_t i = 0; i < count && i < DX12_CPU_FRAME_Q_SZ; i++) {
+        uint32_t pos = g_cpu_q_head + i;
+        PendingFrameRecord *r = &g_cpu_frame_q[pos & (DX12_CPU_FRAME_Q_SZ - 1U)];
+        if (r->frame_id == want_id) {
+            if (out) *out = *r;
+            for (uint32_t j = i; j + 1U < count; j++) {
+                uint32_t dst = g_cpu_q_head + j;
+                uint32_t src = g_cpu_q_head + j + 1U;
+                g_cpu_frame_q[dst & (DX12_CPU_FRAME_Q_SZ - 1U)] =
+                    g_cpu_frame_q[src & (DX12_CPU_FRAME_Q_SZ - 1U)];
+            }
+            g_cpu_q_tail--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 uint64_t dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t submit_ns)
 {
+    uint64_t active_pid = t_active_present_id;
     os_unfair_lock_lock(&g_telemetry_lock);
 
     uint64_t prev_sub = atomic_exchange_explicit(&g_last_present_submit_ns, submit_ns,
@@ -1325,7 +1431,8 @@ uint64_t dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t subm
     PendingFrameRecord *existing = &g_inflight_frames[ring_idx];
     int evicted_live = (existing->submit_seq != 0ULL &&
                         existing->inflight_gen == cur_gen &&
-                        existing->completed == 0U) ? 1 : 0;
+                        existing->completed == 0U &&
+                        existing->retired == 0U) ? 1 : 0;
 
     /* Maintain an exact outstanding count (no lossy saturation at 8 on increment);
      * the 8-frame safety clamp is applied solely inside dx12_reflex_compute_jit_wake_ns(). */
@@ -1334,11 +1441,19 @@ uint64_t dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t subm
     if (evicted_live && cur > 0) cur--;
     atomic_store_explicit(&g_presents_in_flight, cur + 1, memory_order_release);
 
+    /* Direct same-thread Present1 attribution via t_active_present_id first; fall back
+     * to oldest unmatched pending record ONLY when t_active_present_id == 0 (off-thread
+     * Metal submission). */
     PendingFrameRecord rec;
-    if (g_cpu_q_head != g_cpu_q_tail) {
+    int matched = 0;
+    if (active_pid != 0ULL) {
+        matched = pop_cpu_frame_by_id_locked(active_pid, &rec);
+    } else if (g_cpu_q_head != g_cpu_q_tail) {
         rec = g_cpu_frame_q[g_cpu_q_head & (DX12_CPU_FRAME_Q_SZ - 1U)];
         g_cpu_q_head++;
-    } else {
+        matched = 1;
+    }
+    if (!matched) {
         memset(&rec, 0, sizeof(rec));
         rec.frame_id = atomic_fetch_add_explicit(&g_frame_id_counter, 1ULL, memory_order_relaxed);
         uint64_t sim = atomic_exchange_explicit(&g_pending_sim_start_ns, 0ULL, memory_order_acq_rel);
@@ -1351,7 +1466,9 @@ uint64_t dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t subm
     rec.gpu_submit_ns = submit_ns;
     rec.submit_seq = submit_seq;
     rec.inflight_gen = cur_gen;
+    rec.submitted = 1U;
     rec.completed = 0U;
+    rec.retired = 0U;
     g_inflight_frames[ring_idx] = rec;
     os_unfair_lock_unlock(&g_telemetry_lock);
     return cur_gen;
@@ -1414,7 +1531,8 @@ void dx12_reflex_on_gpu_present_completed_gen(uint64_t submit_seq,
     if (slot->submit_seq != submit_seq ||
         slot->inflight_gen != cur_gen ||
         (inflight_gen != 0ULL && inflight_gen != cur_gen) ||
-        slot->completed != 0U) {
+        slot->completed != 0U ||
+        slot->retired != 0U) {
         os_unfair_lock_unlock(&g_telemetry_lock);
         return;
     }
@@ -2129,55 +2247,48 @@ uint64_t SIL_RFX_PRESENT_HEAD_C(void)
     g_cpu_frame_q[g_cpu_q_tail & (DX12_CPU_FRAME_Q_SZ - 1U)] = rec;
     g_cpu_q_tail++;
     os_unfair_lock_unlock(&g_telemetry_lock);
+    t_active_present_id = present_id;
     return present_id;
 }
 
 void SIL_RFX_PRESENT_TAIL_C(uint64_t present_id, int32_t hr)
 {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (present_id != 0ULL && t_active_present_id == present_id) {
+        t_active_present_id = 0ULL;
+    }
 
     os_unfair_lock_lock(&g_telemetry_lock);
     if (present_id != 0ULL) {
         if (hr < 0) {
-            /* Failed Present1 (HRESULT < 0): explicitly retire present_id from the
-             * pending CPU queue so it never mis-attaches to a subsequent frame. */
-            uint32_t count = g_cpu_q_tail - g_cpu_q_head;
-            for (uint32_t i = 0; i < count && i < DX12_CPU_FRAME_Q_SZ; i++) {
-                uint32_t pos = g_cpu_q_head + i;
-                if (g_cpu_frame_q[pos & (DX12_CPU_FRAME_Q_SZ - 1U)].frame_id == present_id) {
-                    for (uint32_t j = i; j + 1U < count; j++) {
-                        uint32_t dst = g_cpu_q_head + j;
-                        uint32_t src = g_cpu_q_head + j + 1U;
-                        g_cpu_frame_q[dst & (DX12_CPU_FRAME_Q_SZ - 1U)] =
-                            g_cpu_frame_q[src & (DX12_CPU_FRAME_Q_SZ - 1U)];
+            /* Failed Present1 (HRESULT < 0): explicitly retire present_id from BOTH
+             * the pending CPU queue AND any already-promoted in-flight GPU submission
+             * so neither can mis-attribute or leak in-flight count on late callbacks. */
+            (void)pop_cpu_frame_by_id_locked(present_id, NULL);
+            uint64_t cur_gen = atomic_load_explicit(&g_inflight_gen, memory_order_acquire);
+            for (uint32_t i = 0; i < DX12_INFLIGHT_RING_SZ; i++) {
+                PendingFrameRecord *r = &g_inflight_frames[i];
+                if (r->submit_seq != 0ULL && r->frame_id == present_id) {
+                    if (r->inflight_gen == cur_gen && r->completed == 0U && r->retired == 0U) {
+                        dx12_decrement_inflight_sat();
                     }
-                    g_cpu_q_tail--;
-                    break;
+                    r->retired = 1U;
+                    r->completed = 1U;
                 }
             }
             os_unfair_lock_unlock(&g_telemetry_lock);
             return;
         }
 
-        /* Successful Present1 (hr >= 0): stamp present_end_ns on the exact matching
-         * present_id whether still queued, promoted to in-flight, or already completed. */
-        int updated = 0;
-        int check_lat_ring = 0;
-        uint32_t count = g_cpu_q_tail - g_cpu_q_head;
-        for (uint32_t i = 0; i < count && i < DX12_CPU_FRAME_Q_SZ; i++) {
-            PendingFrameRecord *r = &g_cpu_frame_q[(g_cpu_q_head + i) & (DX12_CPU_FRAME_Q_SZ - 1U)];
-            if (r->frame_id == present_id) {
-                if (now >= r->present_start_ns) {
-                    r->present_end_ns = now;
-                }
-                updated = 1;
-                break;
-            }
-        }
-        if (!updated) {
+        /* Non-error Present1 (hr >= 0): if present_id is STILL unsubmitted in the pending
+         * CPU queue (e.g. DXGI_STATUS_OCCLUDED 0x087A0001 or an early return producing no
+         * GPU submission), retire it cleanly so it NEVER displaces the FIFO for later frames. */
+        if (!pop_cpu_frame_by_id_locked(present_id, NULL)) {
+            int updated = 0;
+            int check_lat_ring = 0;
             for (uint32_t i = 0; i < DX12_INFLIGHT_RING_SZ; i++) {
                 PendingFrameRecord *r = &g_inflight_frames[i];
-                if (r->submit_seq != 0ULL && r->frame_id == present_id) {
+                if (r->submit_seq != 0ULL && r->frame_id == present_id && r->retired == 0U) {
                     if (now >= r->present_start_ns) {
                         r->present_end_ns = now;
                     }
@@ -2188,21 +2299,21 @@ void SIL_RFX_PRESENT_TAIL_C(uint64_t present_id, int32_t hr)
                     break;
                 }
             }
-        }
-        if (!updated || check_lat_ring) {
-            uint32_t lcnt = g_lat_ring_count;
-            if (lcnt > DX12_LATENCY_RING_SZ) lcnt = DX12_LATENCY_RING_SZ;
-            uint32_t oldest = (g_lat_ring_head - lcnt) & (DX12_LATENCY_RING_SZ - 1U);
-            uint64_t end_us = now / 1000ULL;
-            for (uint32_t i = 0; i < lcnt; i++) {
-                NvLatencyFrameReport *rep = &g_lat_ring[(oldest + i) & (DX12_LATENCY_RING_SZ - 1U)];
-                if (rep->frameID == present_id) {
-                    uint64_t clamped = end_us;
-                    if (clamped > rep->gpuRenderEndTime) clamped = rep->gpuRenderEndTime;
-                    if (clamped >= rep->presentStartTime) {
-                        rep->presentEndTime = clamped;
+            if (!updated || check_lat_ring) {
+                uint32_t lcnt = g_lat_ring_count;
+                if (lcnt > DX12_LATENCY_RING_SZ) lcnt = DX12_LATENCY_RING_SZ;
+                uint32_t oldest = (g_lat_ring_head - lcnt) & (DX12_LATENCY_RING_SZ - 1U);
+                uint64_t end_us = now / 1000ULL;
+                for (uint32_t i = 0; i < lcnt; i++) {
+                    NvLatencyFrameReport *rep = &g_lat_ring[(oldest + i) & (DX12_LATENCY_RING_SZ - 1U)];
+                    if (rep->frameID == present_id) {
+                        uint64_t clamped = end_us;
+                        if (clamped > rep->gpuRenderEndTime) clamped = rep->gpuRenderEndTime;
+                        if (clamped >= rep->presentStartTime) {
+                            rep->presentEndTime = clamped;
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -2309,12 +2420,12 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
     make_arm64_detour(patch_get, (uint64_t)(uintptr_t)&SIL_RFX_GET_STATUS_TRAMP);
     make_arm64_detour(patch_slp, (uint64_t)(uintptr_t)&SIL_RFX_SLEEP_TRAMP);
 
-    if (!patch_bytes(p_set, (const uint8_t *)patch_set, sizeof(patch_set), 1)) return;
-    if (!patch_bytes(p_get, (const uint8_t *)patch_get, sizeof(patch_get), 1)) {
+    if (patch_bytes(p_set, (const uint8_t *)patch_set, sizeof(patch_set), 1) != SIL_PATCH_OK) return;
+    if (patch_bytes(p_get, (const uint8_t *)patch_get, sizeof(patch_get), 1) != SIL_PATCH_OK) {
         (void)patch_bytes(p_set, (const uint8_t *)expected_set, sizeof(patch_set), 1);
         return;
     }
-    if (!patch_bytes(p_slp, (const uint8_t *)patch_slp, sizeof(patch_slp), 1)) {
+    if (patch_bytes(p_slp, (const uint8_t *)patch_slp, sizeof(patch_slp), 1) != SIL_PATCH_OK) {
         (void)patch_bytes(p_get, (const uint8_t *)expected_get, sizeof(patch_get), 1);
         (void)patch_bytes(p_set, (const uint8_t *)expected_set, sizeof(patch_set), 1);
         return;
@@ -2350,7 +2461,7 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
             memcmp(&got_gl[9], expected_gl_tail, sizeof(expected_gl_tail)) == 0) {
             uint32_t patch_gl[4];
             make_arm64_detour(patch_gl, (uint64_t)(uintptr_t)&SIL_RFX_GET_LATENCY_TRAMP);
-            if (patch_bytes(p_get_lat, (const uint8_t *)patch_gl, sizeof(patch_gl), 1)) {
+            if (patch_bytes(p_get_lat, (const uint8_t *)patch_gl, sizeof(patch_gl), 1) == SIL_PATCH_OK) {
                 get_lat_hooked = 1;
             }
         }
@@ -2369,14 +2480,11 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         uint32_t got[4];
         if (safe_read(p_fg_mpl, got, sizeof(got)) &&
             memcmp(got, expected_fg_mpl, sizeof(expected_fg_mpl)) == 0) {
-            SIL_RFX_ORIG_FG_MPL_RESUME = p_fg_mpl + 16ULL;
-            atomic_thread_fence(memory_order_release);
             uint32_t patch[4];
             make_arm64_detour(patch, (uint64_t)(uintptr_t)&SIL_RFX_FG_MPL_TRAMP);
-            if (patch_bytes(p_fg_mpl, (const uint8_t *)patch, sizeof(patch), 1)) {
+            if (install_relay_hook(p_fg_mpl, p_fg_mpl + 16ULL, &SIL_RFX_ORIG_FG_MPL_RESUME,
+                                   (const uint8_t *)patch, sizeof(patch)) == SIL_PATCH_OK) {
                 fg_hooked++;
-            } else {
-                SIL_RFX_ORIG_FG_MPL_RESUME = 0;
             }
         }
     }
@@ -2393,14 +2501,11 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         uint32_t got[4];
         if (safe_read(p_fg_mtl, got, sizeof(got)) &&
             memcmp(got, expected_fg_mtl, sizeof(expected_fg_mtl)) == 0) {
-            SIL_RFX_ORIG_FG_MTL_RESUME = p_fg_mtl + 16ULL;
-            atomic_thread_fence(memory_order_release);
             uint32_t patch[4];
             make_arm64_detour(patch, (uint64_t)(uintptr_t)&SIL_RFX_FG_MTL_TRAMP);
-            if (patch_bytes(p_fg_mtl, (const uint8_t *)patch, sizeof(patch), 1)) {
+            if (install_relay_hook(p_fg_mtl, p_fg_mtl + 16ULL, &SIL_RFX_ORIG_FG_MTL_RESUME,
+                                   (const uint8_t *)patch, sizeof(patch)) == SIL_PATCH_OK) {
                 fg_hooked++;
-            } else {
-                SIL_RFX_ORIG_FG_MTL_RESUME = 0;
             }
         }
     }
@@ -2418,14 +2523,11 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         uint32_t got[4];
         if (safe_read(p_pres1, got, sizeof(got)) &&
             memcmp(got, expected_pres1, sizeof(expected_pres1)) == 0) {
-            SIL_RFX_ORIG_PRES1_RESUME = p_pres1 + 16ULL;
-            atomic_thread_fence(memory_order_release);
             uint32_t patch[4];
             make_arm64_detour(patch, (uint64_t)(uintptr_t)&SIL_RFX_PRESENT1_TRAMP);
-            if (patch_bytes(p_pres1, (const uint8_t *)patch, sizeof(patch), 1)) {
+            if (install_relay_hook(p_pres1, p_pres1 + 16ULL, &SIL_RFX_ORIG_PRES1_RESUME,
+                                   (const uint8_t *)patch, sizeof(patch)) == SIL_PATCH_OK) {
                 present1_hooked = 1;
-            } else {
-                SIL_RFX_ORIG_PRES1_RESUME = 0;
             }
         }
     }
@@ -2555,13 +2657,15 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         }
     }
 
-    g_dx12_orig_qi_resume = p_qi + sizeof(expected_qi);
-    atomic_thread_fence(memory_order_release);
     uint8_t patch_qi[19];
     make_x64_detour(patch_qi, sizeof(patch_qi), (uint64_t)(uintptr_t)&dx12_nvapi_qi_tramp);
-    if (!patch_bytes(p_qi, patch_qi, sizeof(patch_qi), 1)) {
-        g_dx12_orig_qi_resume = 0;
-        g_dx12_x64_get_latency_ok = 0;
+    SilPatchStatus st_qi = install_relay_hook(p_qi, p_qi + sizeof(expected_qi),
+                                              &g_dx12_orig_qi_resume,
+                                              patch_qi, sizeof(patch_qi));
+    if (st_qi != SIL_PATCH_OK) {
+        if (st_qi == SIL_PATCH_ERR_CLEAN) {
+            g_dx12_x64_get_latency_ok = 0;
+        }
         return;
     }
 
@@ -2576,14 +2680,12 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         uint8_t got[17];
         if (safe_read(p_fg_mpl, got, sizeof(got)) &&
             memcmp(got, expected_fg_mpl, sizeof(expected_fg_mpl)) == 0) {
-            g_dx12_orig_fg_mpl_resume = p_fg_mpl + sizeof(expected_fg_mpl);
-            atomic_thread_fence(memory_order_release);
             uint8_t patch[17];
             make_x64_detour(patch, sizeof(patch), (uint64_t)(uintptr_t)&dx12_fg_mpl_tramp);
-            if (patch_bytes(p_fg_mpl, patch, sizeof(patch), 1)) {
+            if (install_relay_hook(p_fg_mpl, p_fg_mpl + sizeof(expected_fg_mpl),
+                                   &g_dx12_orig_fg_mpl_resume,
+                                   patch, sizeof(patch)) == SIL_PATCH_OK) {
                 fg_hooked++;
-            } else {
-                g_dx12_orig_fg_mpl_resume = 0;
             }
         }
     }
@@ -2598,14 +2700,12 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         uint8_t got[17];
         if (safe_read(p_fg_mtl, got, sizeof(got)) &&
             memcmp(got, expected_fg_mtl, sizeof(expected_fg_mtl)) == 0) {
-            g_dx12_orig_fg_mtl_resume = p_fg_mtl + sizeof(expected_fg_mtl);
-            atomic_thread_fence(memory_order_release);
             uint8_t patch[17];
             make_x64_detour(patch, sizeof(patch), (uint64_t)(uintptr_t)&dx12_fg_mtl_tramp);
-            if (patch_bytes(p_fg_mtl, patch, sizeof(patch), 1)) {
+            if (install_relay_hook(p_fg_mtl, p_fg_mtl + sizeof(expected_fg_mtl),
+                                   &g_dx12_orig_fg_mtl_resume,
+                                   patch, sizeof(patch)) == SIL_PATCH_OK) {
                 fg_hooked++;
-            } else {
-                g_dx12_orig_fg_mtl_resume = 0;
             }
         }
     }
@@ -2622,14 +2722,12 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         uint8_t got[19];
         if (safe_read(p_pres1, got, sizeof(got)) &&
             memcmp(got, expected_pres1, sizeof(expected_pres1)) == 0) {
-            g_dx12_orig_present1_resume = p_pres1 + sizeof(expected_pres1);
-            atomic_thread_fence(memory_order_release);
             uint8_t patch[19];
             make_x64_detour(patch, sizeof(patch), (uint64_t)(uintptr_t)&dx12_present1_tramp);
-            if (patch_bytes(p_pres1, patch, sizeof(patch), 1)) {
+            if (install_relay_hook(p_pres1, p_pres1 + sizeof(expected_pres1),
+                                   &g_dx12_orig_present1_resume,
+                                   patch, sizeof(patch)) == SIL_PATCH_OK) {
                 present1_hooked = 1;
-            } else {
-                g_dx12_orig_present1_resume = 0;
             }
         }
     }
@@ -2750,7 +2848,7 @@ static void try_guard_coreaudio_capture(const struct mach_header_64 *mh, intptr_
     g_orig_ca_get_endpoint_ids = (wine_unix_call_fn)(uintptr_t)fn_addr;
     atomic_thread_fence(memory_order_release);
     uint64_t repl = (uint64_t)(uintptr_t)&dx12_coreaudio_get_endpoint_ids;
-    if (patch_bytes(slot_va, (const uint8_t *)&repl, sizeof(repl), 0)) {
+    if (patch_bytes(slot_va, (const uint8_t *)&repl, sizeof(repl), 0) == SIL_PATCH_OK) {
         atomic_store_explicit(&g_ca_mic_patched, 1, memory_order_release);
         if (g_mic_forced_off) {
             fprintf(stderr, "[dx12-reflex] disabled CoreAudio mic capture (SIL_MIC_CAPTURE=0)\n");
