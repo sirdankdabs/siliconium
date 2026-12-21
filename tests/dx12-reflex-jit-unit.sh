@@ -41,7 +41,8 @@ for spec in \
   lipo -verify_arch "$arch" "$bin" || fail "$bin wrong arch"
   otool -l "$bin" | grep -q 'minos 15.0' || fail "$bin missing minos 15.0"
   codesign --verify --strict "$bin" 2>/dev/null || fail "$bin codesign invalid"
-  if nm -u "$bin" | grep -qE '_(mmap|mprotect|pthread_jit_write_protect)|MAP_JIT|OBJC_CLASS_\$_MTL4'; then
+  otool -L "$bin" | grep -qE 'Metal\.framework.*weak' || fail "$bin missing weak Metal.framework link"
+  if nm -u "$bin" | grep -qE '(^|[[:space:]])_(mmap|mprotect|pthread_jit_write_protect)($|[[:space:]])|MAP_JIT|OBJC_CLASS_\$_MTL4'; then
     fail "$bin contains forbidden dynamic-JIT or hard macOS 26+ MTL4 import"
   fi
   if strings "$bin" | grep -q '/Users/'; then
@@ -80,6 +81,7 @@ static void reset_all_state(void)
     atomic_store(&g_reflex_next_wake_ns, 0ULL);
     atomic_store(&g_reflex_last_sleep_ns, 0ULL);
     atomic_store(&g_reflex_last_fg_ns, 0ULL);
+    atomic_store(&g_inflight_gen, 1ULL);
     atomic_store(&g_presents_in_flight, 0);
     atomic_store(&g_last_present_submit_ns, 0ULL);
     atomic_store(&g_last_gpu_end_ns, 0ULL);
@@ -1009,10 +1011,330 @@ static void test_halved_mach_wait_precision(void)
     assert(med_err_ms < 1.5);
 }
 
+static void test_m1_generation_tagged_inflight(void)
+{
+    /* 1. Submit A -> Resign active -> Return -> Submit B -> Late completion of A:
+     *    in_flight MUST stay 1 (not 0!) and stale telemetry from A MUST be rejected. */
+    reset_all_state();
+    uint64_t t = 40000000000ULL;
+    push_fake_cpu_frame(701ULL, t - 4000000ULL, t - 500000ULL, t, 1);
+    uint64_t genA = dx12_reflex_on_gpu_present_submitted(1ULL, t);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+
+    /* Focus loss invalidates generation and clears outstanding count */
+    dx12_reflex_on_app_active_changed(0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    dx12_reflex_on_app_active_changed(1);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+
+    /* Submit B in new generation */
+    uint64_t tB = t + 100000000ULL;
+    push_fake_cpu_frame(702ULL, tB - 4000000ULL, tB - 500000ULL, tB, 1);
+    uint64_t genB = dx12_reflex_on_gpu_present_submitted(2ULL, tB);
+    assert(genB > genA);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+
+    /* Late completion of A (both normal and error) MUST be ignored completely */
+    dx12_reflex_on_gpu_present_completed(1ULL, t + 1000000ULL, t + 17000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+    assert(atomic_load(&g_last_gpu_end_ns) == 0ULL);
+    assert(atomic_load(&g_last_gpu_feedback_ns) == 0ULL);
+    assert(atomic_load(&g_ewma_gpu_cadence_ns) == 0ULL);
+    assert(g_lat_ring_count == 0U);
+
+    dx12_reflex_on_gpu_present_completed_gen(1ULL, genA, 0ULL, t + 1000000ULL, t + 17000000ULL, 1);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+    assert(g_lat_ring_count == 0U);
+
+    /* Completion of B succeeds exactly once */
+    dx12_reflex_on_gpu_present_completed_gen(2ULL, genB, 0ULL, tB + 1000000ULL, tB + 16000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(atomic_load(&g_last_gpu_end_ns) == tB + 16000000ULL);
+    assert(g_lat_ring_count == 1U);
+
+    /* Duplicate completion of B is ignored (single-completion guard) */
+    dx12_reflex_on_gpu_present_completed_gen(2ULL, genB, 0ULL, tB + 1000000ULL, tB + 20000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_lat_ring_count == 1U);
+    assert(atomic_load(&g_last_gpu_end_ns) == tB + 16000000ULL);
+
+    /* 2. >= 500 ms submission gap also advances generation and rejects late A */
+    reset_all_state();
+    uint64_t g0 = dx12_reflex_on_gpu_present_submitted(10ULL, t);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+    uint64_t g1 = dx12_reflex_on_gpu_present_submitted(11ULL, t + 600000000ULL); /* 600 ms gap */
+    assert(g1 > g0);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+    dx12_reflex_on_gpu_present_completed(10ULL, t + 1000000ULL, t + 15000000ULL, 0);
+    dx12_reflex_on_gpu_present_completed(10ULL, 0ULL, 0ULL, 1);
+    assert(atomic_load(&g_presents_in_flight) == 1);
+    assert(g_lat_ring_count == 0U);
+    dx12_reflex_on_gpu_present_completed(11ULL, t + 601000000ULL, t + 615000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0);
+    assert(g_lat_ring_count == 1U);
+
+    /* 3. Same submit_seq reused across generations with explicit gen tag rejects stale callback */
+    reset_all_state();
+    uint64_t gen1 = dx12_reflex_on_gpu_present_submitted(5ULL, t);
+    dx12_reflex_on_app_active_changed(0);
+    dx12_reflex_on_app_active_changed(1);
+    uint64_t gen2 = dx12_reflex_on_gpu_present_submitted(5ULL, t + 10000000ULL);
+    assert(gen2 > gen1 && atomic_load(&g_presents_in_flight) == 1);
+    dx12_reflex_on_gpu_present_completed_gen(5ULL, gen1, 0ULL, t + 1000000ULL, t + 9000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 1 && g_lat_ring_count == 0U);
+    dx12_reflex_on_gpu_present_completed_gen(5ULL, gen2, 0ULL, t + 11000000ULL, t + 25000000ULL, 0);
+    assert(atomic_load(&g_presents_in_flight) == 0 && g_lat_ring_count == 1U);
+
+    /* 4. Exact outstanding count > 8 (no lossy saturation at 8 on increment);
+     *    8-frame safety clamp applies ONLY inside dx12_reflex_compute_jit_wake_ns(). */
+    reset_all_state();
+    for (uint64_t s = 1; s <= 12; s++) {
+        dx12_reflex_on_gpu_present_submitted(s, t + s * 2000000ULL);
+    }
+    assert(atomic_load(&g_presents_in_flight) == 12);
+
+    Dx12JitInputs in8, in12;
+    memset(&in8, 0, sizeof(in8));
+    in8.now_ns                 = t + 30000000ULL;
+    in8.low_latency_mode       = 1U;
+    in8.jit_enabled            = 1;
+    in8.jit_depth              = 0;
+    in8.app_active             = 1;
+    in8.presents_in_flight     = 8;
+    in8.last_gpu_end_ns        = t + 28000000ULL;
+    in8.last_gpu_feedback_ns   = t + 28000000ULL;
+    in8.last_present_submit_ns = t + 24000000ULL;
+    in8.gpu_cadence_ns         = 8000000ULL;
+    in8.cpu_prep_ns            = 2000000ULL;
+    in12 = in8;
+    in12.presents_in_flight = 12;
+    int uj8 = 0, uj12 = 0;
+    assert(dx12_reflex_compute_jit_wake_ns(&in8, &uj8) ==
+           dx12_reflex_compute_jit_wake_ns(&in12, &uj12));
+    assert(uj8 == 1 && uj12 == 1);
+
+    for (uint64_t s = 1; s <= 4; s++) {
+        dx12_reflex_on_gpu_present_completed(s, t + s * 3000000ULL, t + s * 3000000ULL + 1000000ULL, 0);
+    }
+    assert(atomic_load(&g_presents_in_flight) == 8);
+    for (uint64_t s = 5; s <= 12; s++) {
+        dx12_reflex_on_gpu_present_completed(s, t + s * 3000000ULL, t + s * 3000000ULL + 1000000ULL, 0);
+    }
+    assert(atomic_load(&g_presents_in_flight) == 0);
+}
+
+static void test_m2_present1_id_and_hr_retirement(void)
+{
+    struct timespec ms2 = { 0, 2000000L };
+    struct timespec ms4 = { 0, 4000000L };
+    NvLatencyResultParamsV1 res;
+
+    /* 1. Submission-before-Present-return: Metal submits INSIDE Present1() before
+     *    present_tail runs -> presentEndTime MUST still reflect the full Present interval! */
+    reset_all_state();
+    uint64_t id1 = dx12_reflex_present_head_c();
+    assert(id1 > 0ULL);
+    nanosleep(&ms2, NULL);
+    uint64_t sub1_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dx12_reflex_on_gpu_present_submitted(1ULL, sub1_ns);
+    assert(g_cpu_q_head == g_cpu_q_tail); /* promoted to in-flight ring! */
+    nanosleep(&ms2, NULL);
+    dx12_reflex_present_tail_c(id1, 0 /* S_OK */);
+    uint64_t end1_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dx12_reflex_on_gpu_present_completed(1ULL, sub1_ns + 500000ULL, end1_ns + 5000000ULL, 0);
+
+    memset(&res, 0, sizeof(res));
+    res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    const NvLatencyFrameReport *r1 = &res.frameReport[63];
+    assert(r1->frameID == id1);
+    assert(r1->presentEndTime > r1->presentStartTime);
+    assert((r1->presentEndTime - r1->presentStartTime) >= 3000ULL);
+
+    /* 2. Completion-before-Present-return: even if GPU completes before Present1 returns,
+     *    tail updates the matching completed report while keeping presentEndTime <= gpuRenderEndTime. */
+    uint64_t id2 = dx12_reflex_present_head_c();
+    nanosleep(&ms2, NULL);
+    uint64_t sub2_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dx12_reflex_on_gpu_present_submitted(2ULL, sub2_ns);
+    dx12_reflex_on_gpu_present_completed(2ULL, sub2_ns + 100000ULL, sub2_ns + 1000000ULL, 0);
+    nanosleep(&ms2, NULL);
+    dx12_reflex_present_tail_c(id2, 0);
+    memset(&res, 0, sizeof(res));
+    res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    const NvLatencyFrameReport *r2 = &res.frameReport[63];
+    assert(r2->frameID == id2);
+    assert(r2->presentEndTime > r2->presentStartTime);
+    assert(r2->presentEndTime <= r2->gpuRenderEndTime);
+
+    /* 3. Overlapping Present1 calls: tail(idA) MUST update ONLY A (never B),
+     *    and tail(idB) MUST update ONLY B! */
+    reset_all_state();
+    uint64_t idA = dx12_reflex_present_head_c();
+    nanosleep(&ms2, NULL);
+    uint64_t idB = dx12_reflex_present_head_c();
+    assert(idB > idA);
+    nanosleep(&ms2, NULL);
+    dx12_reflex_present_tail_c(idA, 0);
+    nanosleep(&ms4, NULL);
+    dx12_reflex_present_tail_c(idB, 0);
+
+    uint64_t now_ov = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dx12_reflex_on_gpu_present_submitted(10ULL, now_ov);
+    dx12_reflex_on_gpu_present_submitted(11ULL, now_ov + 1000000ULL);
+    dx12_reflex_on_gpu_present_completed(10ULL, now_ov + 2000000ULL, now_ov + 10000000ULL, 0);
+    dx12_reflex_on_gpu_present_completed(11ULL, now_ov + 10000000ULL, now_ov + 18000000ULL, 0);
+    memset(&res, 0, sizeof(res));
+    res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    const NvLatencyFrameReport *rA = &res.frameReport[62];
+    const NvLatencyFrameReport *rB = &res.frameReport[63];
+    assert(rA->frameID == idA && rB->frameID == idB);
+    assert(rA->presentEndTime > rA->presentStartTime);
+    assert(rB->presentEndTime > rB->presentStartTime);
+    assert(rB->presentEndTime > rA->presentEndTime + 2500ULL);
+
+    /* 4. Failed Present1 (E_FAIL / DXGI_ERROR_DEVICE_REMOVED) retires pending CPU record
+     *    so next successful submission NEVER mis-attaches to the failed frame! */
+    reset_all_state();
+    uint64_t idFail1 = dx12_reflex_present_head_c();
+    assert((g_cpu_q_tail - g_cpu_q_head) == 1U);
+    dx12_reflex_present_tail_c(idFail1, (int32_t)0x80004005U /* E_FAIL */);
+    assert(g_cpu_q_tail == g_cpu_q_head);
+
+    /* Overlapping failed Present in the middle of the queue removes ONLY that ID */
+    uint64_t idKeep1 = dx12_reflex_present_head_c();
+    uint64_t idFail2 = dx12_reflex_present_head_c();
+    uint64_t idKeep2 = dx12_reflex_present_head_c();
+    assert((g_cpu_q_tail - g_cpu_q_head) == 3U);
+    dx12_reflex_present_tail_c(idFail2, (int32_t)0x887A0005U /* DXGI_ERROR_DEVICE_REMOVED */);
+    assert((g_cpu_q_tail - g_cpu_q_head) == 2U);
+
+    /* DXGI_STATUS_OCCLUDED (0x087a0001 >= 0) is NOT an error and MUST remain queued */
+    nanosleep(&ms2, NULL);
+    dx12_reflex_present_tail_c(idKeep1, (int32_t)0x087a0001U);
+    dx12_reflex_present_tail_c(idKeep2, 0);
+    assert((g_cpu_q_tail - g_cpu_q_head) == 2U);
+
+    uint64_t now_f = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dx12_reflex_on_gpu_present_submitted(20ULL, now_f);
+    dx12_reflex_on_gpu_present_submitted(21ULL, now_f + 1000000ULL);
+    dx12_reflex_on_gpu_present_completed(20ULL, now_f + 2000000ULL, now_f + 10000000ULL, 0);
+    dx12_reflex_on_gpu_present_completed(21ULL, now_f + 10000000ULL, now_f + 18000000ULL, 0);
+    memset(&res, 0, sizeof(res));
+    res.version = DX12_NV_LATENCY_RESULT_PARAMS_VER1;
+    assert(dx12_nvapi_get_latency_c(NULL, &res) == 0);
+    assert(res.frameReport[62].frameID == idKeep1);
+    assert(res.frameReport[63].frameID == idKeep2);
+    assert(res.frameReport[62].presentEndTime > res.frameReport[62].presentStartTime);
+}
+
+/* M11 mock ops for deterministic patch_bytes_with_ops verification */
+static int g_mock_prot_calls = 0;
+static vm_prot_t g_mock_prot_log[8];
+static kern_return_t g_mock_prot_ret[8];
+static int g_mock_write_calls = 0;
+static kern_return_t g_mock_write_ret = KERN_SUCCESS;
+static int g_mock_icache_calls = 0;
+
+static void reset_patch_mocks(void)
+{
+    g_mock_prot_calls = 0;
+    g_mock_write_calls = 0;
+    g_mock_write_ret = KERN_SUCCESS;
+    g_mock_icache_calls = 0;
+    for (int i = 0; i < 8; i++) {
+        g_mock_prot_log[i] = 0;
+        g_mock_prot_ret[i] = KERN_SUCCESS;
+    }
+}
+
+static kern_return_t mock_vm_protect(vm_map_t t, mach_vm_address_t a, mach_vm_size_t s,
+                                     boolean_t set_max, vm_prot_t prot)
+{
+    (void)t; (void)a; (void)s; (void)set_max;
+    int idx = g_mock_prot_calls++;
+    if (idx < 8) {
+        g_mock_prot_log[idx] = prot;
+        return g_mock_prot_ret[idx];
+    }
+    return KERN_SUCCESS;
+}
+
+static kern_return_t mock_vm_write(vm_map_t t, mach_vm_address_t a, vm_offset_t b,
+                                   mach_msg_type_number_t l)
+{
+    (void)t; (void)a; (void)b; (void)l;
+    g_mock_write_calls++;
+    return g_mock_write_ret;
+}
+
+static void mock_icache_inval(void *addr, size_t len)
+{
+    (void)addr; (void)len;
+    g_mock_icache_calls++;
+}
+
+static void test_m11_patch_bytes_rx_restore(void)
+{
+    const uint8_t payload[16] = { 1, 2, 3, 4 };
+
+    /* 1. vm_write fails -> RX restore MUST still run and helper MUST return 0 */
+    reset_patch_mocks();
+    g_mock_write_ret = KERN_PROTECTION_FAILURE;
+    assert(patch_bytes_with_ops(0x100000ULL, payload, sizeof(payload), 1,
+                                mock_vm_protect, mock_vm_write, mock_icache_inval) == 0);
+    assert(g_mock_prot_calls == 2);
+    assert(g_mock_prot_log[0] == (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY));
+    assert(g_mock_prot_log[1] == (VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(g_mock_write_calls == 1);
+
+    /* 2. vm_write succeeds, RX restore fails -> MUST return 0 (never report installed!) */
+    reset_patch_mocks();
+    g_mock_prot_ret[1] = KERN_PROTECTION_FAILURE;
+    assert(patch_bytes_with_ops(0x100000ULL, payload, sizeof(payload), 1,
+                                mock_vm_protect, mock_vm_write, mock_icache_inval) == 0);
+    assert(g_mock_prot_calls == 2);
+    assert(g_mock_prot_log[1] == (VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(g_mock_write_calls == 1);
+
+    /* 3. RW|COPY fails, fallback RW succeeds, write + RX succeed -> returns 1 & invalidates icache */
+    reset_patch_mocks();
+    g_mock_prot_ret[0] = KERN_PROTECTION_FAILURE;
+    assert(patch_bytes_with_ops(0x100000ULL, payload, sizeof(payload), 1,
+                                mock_vm_protect, mock_vm_write, mock_icache_inval) == 1);
+    assert(g_mock_prot_calls == 3);
+    assert(g_mock_prot_log[1] == (VM_PROT_READ | VM_PROT_WRITE));
+    assert(g_mock_prot_log[2] == (VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(g_mock_icache_calls == 1);
+
+    /* 4. Both RW attempts fail -> vm_write NOT called, returns 0 */
+    reset_patch_mocks();
+    g_mock_prot_ret[0] = KERN_PROTECTION_FAILURE;
+    g_mock_prot_ret[1] = KERN_PROTECTION_FAILURE;
+    assert(patch_bytes_with_ops(0x100000ULL, payload, sizeof(payload), 1,
+                                mock_vm_protect, mock_vm_write, mock_icache_inval) == 0);
+    assert(g_mock_write_calls == 0);
+    assert(g_mock_icache_calls == 0);
+
+    /* 5. Non-exec write fails -> VM_PROT_READ restored, no icache call, returns 0 */
+    reset_patch_mocks();
+    g_mock_write_ret = KERN_INVALID_ADDRESS;
+    assert(patch_bytes_with_ops(0x100000ULL, payload, sizeof(payload), 0,
+                                mock_vm_protect, mock_vm_write, mock_icache_inval) == 0);
+    assert(g_mock_prot_calls == 2);
+    assert(g_mock_prot_log[1] == VM_PROT_READ);
+    assert(g_mock_icache_calls == 0);
+}
+
 int main(void)
 {
     test_jit_wake_math();
     test_bubble_backoff_and_underflow();
+    test_m1_generation_tagged_inflight();
+    test_m2_present1_id_and_hr_retirement();
+    test_m11_patch_bytes_rx_restore();
     test_get_latency_struct_and_ring();
     test_causal_render_start_and_split_queue_monotonicity();
     test_depth1_no_sawtooth_simulation();
@@ -1035,7 +1357,416 @@ for arch in arm64 x86_64; do
   echo "  [$arch] $(echo "$uout" | grep BO7_JITTER_SIM)"
   echo "  [$arch] $(echo "$uout" | grep PRECISION_OK)"
 done
-pass "pure C unit tests on arm64 + x86_64 (JIT math, bubble backoff/decay, FG yield, Cmd+Tab, GetLatency 64-frame ring/version guard, splash clamp, ProMotion thermal cap, Mach Tier-0 boost, halved mach_wait_until precision)"
+pass "pure C unit tests on arm64 + x86_64 (JIT math, bubble backoff/decay, M1 generation-tagged in-flight, M2 Present1 ID/HRESULT retirement, M11 patch_bytes RX restore, FG yield, Cmd+Tab, GetLatency 64-frame ring/version guard, splash clamp, ProMotion thermal cap, Mach Tier-0 boost, halved mach_wait_until precision)"
+
+# 2b. Deterministic ObjC Metal swizzle & queue-local M4 wait unit tests (H2, M4, M5) on BOTH arm64 and x86_64
+cat > "$tmp/metal_swizzle_unit.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <assert.h>
+#import <pthread.h>
+#import <stdatomic.h>
+#import <stdint.h>
+#import <stdio.h>
+
+/* Mock callbacks required by dx12-reflex-metal4-arm64.m */
+static atomic_uint g_mock_submits = 0;
+static atomic_uint g_mock_completes = 0;
+static atomic_uint g_mock_probes = 0;
+static atomic_uint g_mock_active_changes = 0;
+static atomic_int  g_mock_last_active = -1;
+static atomic_uint_least64_t g_mock_last_gen = 0;
+
+__attribute__((visibility("hidden")))
+uint64_t dx12_reflex_on_gpu_present_submitted(uint64_t submit_seq, uint64_t submit_ns)
+{
+    (void)submit_seq; (void)submit_ns;
+    atomic_fetch_add(&g_mock_submits, 1);
+    return 42ULL;
+}
+
+__attribute__((visibility("hidden")))
+void dx12_reflex_on_gpu_present_completed_gen(uint64_t submit_seq, uint64_t inflight_gen,
+                                              uint64_t render_start_ns, uint64_t present_start_ns,
+                                              uint64_t gpu_end_ns, int had_error)
+{
+    (void)submit_seq; (void)render_start_ns; (void)present_start_ns; (void)gpu_end_ns; (void)had_error;
+    atomic_store(&g_mock_last_gen, inflight_gen);
+    atomic_fetch_add(&g_mock_completes, 1);
+}
+
+__attribute__((visibility("hidden")))
+void dx12_reflex_on_gpu_render_probe(uint64_t epoch, uint64_t gpu_start_ns, uint64_t gpu_end_ns)
+{
+    (void)epoch; (void)gpu_start_ns; (void)gpu_end_ns;
+    atomic_fetch_add(&g_mock_probes, 1);
+}
+
+__attribute__((visibility("hidden")))
+int dx12_reflex_epoch_has_render_probe(uint64_t epoch)
+{
+    (void)epoch;
+    return 0;
+}
+
+__attribute__((visibility("hidden")))
+void dx12_reflex_on_app_active_changed(int is_active)
+{
+    atomic_store(&g_mock_last_active, is_active);
+    atomic_fetch_add(&g_mock_active_changes, 1);
+}
+
+__attribute__((visibility("hidden")))
+void dx12_reflex_on_thermal_state_changed(int thermal_state) { (void)thermal_state; }
+
+__attribute__((visibility("hidden")))
+void dx12_reflex_on_display_hz_updated(uint32_t hz) { (void)hz; }
+
+#import "kit/tools/dx12-reflex-metal4-arm64.m"
+
+/* Synthetic Metal 4 feedback & options classes for deterministic H2/M4/M5 testing */
+@interface SilMockFeedback : NSObject
+@property (nonatomic) double GPUStartTime;
+@property (nonatomic) double GPUEndTime;
+@property (nonatomic, strong) NSError *error;
+@end
+@implementation SilMockFeedback
+@end
+
+@interface SilMockCommitOpts : NSObject {
+    NSMutableArray *_handlers;
+}
+- (void)addFeedbackHandler:(void (^)(id))handler;
+- (void)fireAll;
+@end
+@implementation SilMockCommitOpts
+- (instancetype)init {
+    self = [super init];
+    if (self) _handlers = [NSMutableArray array];
+    return self;
+}
+- (void)addFeedbackHandler:(void (^)(id))handler {
+    if (handler) [_handlers addObject:[handler copy]];
+}
+- (void)fireAll {
+    NSArray *copy = [_handlers copy];
+    [_handlers removeAllObjects];
+    SilMockFeedback *fb = [SilMockFeedback new];
+    fb.GPUStartTime = 1.000;
+    fb.GPUEndTime = 1.016;
+    fb.error = nil;
+    for (void (^blk)(id) in copy) blk(fb);
+}
+@end
+
+static atomic_uint g_base_q3_calls = 0;
+static atomic_uint g_base_q3_max_calls = 0;
+static atomic_uint g_base_q4_calls = 0;
+static atomic_uint g_base_q4_desc_calls = 0;
+static atomic_uint g_partial_q4_calls = 0;
+static atomic_uint g_super_sub_q3_calls = 0;
+static atomic_uint g_q4_wait_calls = 0;
+static atomic_uint g_q4_commit_opts_calls = 0;
+
+@interface SilMockQ4 : NSObject
+- (void)waitForDrawable:(id)drawable;
+- (void)commit:(const void *)cmdBufs count:(NSUInteger)count options:(id)options;
+- (void)commit:(const void *)cmdBufs count:(NSUInteger)count;
+@end
+@implementation SilMockQ4
+- (void)waitForDrawable:(__unused id)drawable {
+    atomic_fetch_add(&g_q4_wait_calls, 1);
+}
+- (void)commit:(__unused const void *)cmdBufs count:(__unused NSUInteger)count options:(id)options {
+    atomic_fetch_add(&g_q4_commit_opts_calls, 1);
+    if ([options isKindOfClass:[SilMockCommitOpts class]]) {
+        [(SilMockCommitOpts *)options fireAll];
+    }
+}
+- (void)commit:(const void *)cmdBufs count:(NSUInteger)count {
+    [self commit:cmdBufs count:count options:nil];
+}
+@end
+
+@interface SilMockInheritedSubQ4 : SilMockQ4
+@end
+@implementation SilMockInheritedSubQ4
+@end
+
+@interface SilMockSuperSubQ4 : SilMockQ4
+@end
+@implementation SilMockSuperSubQ4
+- (void)commit:(const void *)cmdBufs count:(NSUInteger)count options:(id)options {
+    [super commit:cmdBufs count:count options:options];
+}
+@end
+
+@interface SilMockQ3 : NSObject
+@end
+@implementation SilMockQ3
+@end
+
+@interface SilMockBaseDev : NSObject
+- (id)newCommandQueue;
+- (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCount;
+- (id)newMTL4CommandQueue;
+- (id)newMTL4CommandQueueWithDescriptor:(id)desc error:(NSError *__autoreleasing *)err;
+@end
+@implementation SilMockBaseDev
+- (id)newCommandQueue {
+    atomic_fetch_add(&g_base_q3_calls, 1);
+    return [SilMockQ3 new];
+}
+- (id)newCommandQueueWithMaxCommandBufferCount:(__unused NSUInteger)maxCount {
+    atomic_fetch_add(&g_base_q3_max_calls, 1);
+    return [SilMockQ3 new];
+}
+- (id)newMTL4CommandQueue {
+    atomic_fetch_add(&g_base_q4_calls, 1);
+    return [SilMockQ4 new];
+}
+- (id)newMTL4CommandQueueWithDescriptor:(__unused id)desc error:(__unused NSError *__autoreleasing *)err {
+    atomic_fetch_add(&g_base_q4_desc_calls, 1);
+    return [SilMockQ4 new];
+}
+@end
+
+/* Subclass inheriting ALL factories from SilMockBaseDev (exact H2 repro!) */
+@interface SilMockInheritedSubDev : SilMockBaseDev
+@end
+@implementation SilMockInheritedSubDev
+@end
+
+/* Subclass overriding ONLY newMTL4CommandQueue while inheriting newCommandQueue */
+@interface SilMockPartialSubDev : SilMockBaseDev
+@end
+@implementation SilMockPartialSubDev
+- (id)newMTL4CommandQueue {
+    atomic_fetch_add(&g_partial_q4_calls, 1);
+    return [SilMockInheritedSubQ4 new];
+}
+@end
+
+/* Subclass overriding newCommandQueue and delegating via [super newCommandQueue] */
+@interface SilMockSuperCallingSubDev : SilMockBaseDev
+@end
+@implementation SilMockSuperCallingSubDev
+- (id)newCommandQueue {
+    atomic_fetch_add(&g_super_sub_q3_calls, 1);
+    return [super newCommandQueue];
+}
+@end
+
+/* Reverse-order hierarchy: hook subclass FIRST, then base class SECOND */
+@interface SilMockRevBaseDev : NSObject
+- (id)newCommandQueue;
+@end
+@implementation SilMockRevBaseDev
+- (id)newCommandQueue { return [SilMockQ3 new]; }
+@end
+
+@interface SilMockRevSubDev : SilMockRevBaseDev
+@end
+@implementation SilMockRevSubDev
+@end
+
+typedef struct {
+    SilMockBaseDev *baseDev;
+    SilMockInheritedSubDev *subDev;
+    SilMockPartialSubDev *partDev;
+    SilMockSuperCallingSubDev *supDev;
+    atomic_int *null_failures;
+} RaceArg;
+
+static void *concurrent_swizzle_worker(void *arg)
+{
+    RaceArg *ra = (RaceArg *)arg;
+    @autoreleasepool {
+        for (int i = 0; i < 150; i++) {
+            arm_device_and_probe_queues((id<MTLDevice>)ra->baseDev);
+            arm_device_and_probe_queues((id<MTLDevice>)ra->subDev);
+            arm_device_and_probe_queues((id<MTLDevice>)ra->partDev);
+            arm_device_and_probe_queues((id<MTLDevice>)ra->supDev);
+            if (![ra->baseDev newCommandQueue]) atomic_fetch_add(ra->null_failures, 1);
+            if (![ra->subDev newCommandQueue]) atomic_fetch_add(ra->null_failures, 1);
+            if (![ra->subDev newMTL4CommandQueue]) atomic_fetch_add(ra->null_failures, 1);
+            if (![ra->partDev newCommandQueue]) atomic_fetch_add(ra->null_failures, 1);
+            if (![ra->partDev newMTL4CommandQueue]) atomic_fetch_add(ra->null_failures, 1);
+            if (![ra->supDev newCommandQueue]) atomic_fetch_add(ra->null_failures, 1);
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    SilMockQ4 *queue;
+    id drawable;
+    dispatch_semaphore_t waited;
+} CrossThreadWaitArg;
+
+static void *wait_on_thread_a(void *arg)
+{
+    CrossThreadWaitArg *wa = (CrossThreadWaitArg *)arg;
+    @autoreleasepool {
+        [wa->queue waitForDrawable:wa->drawable];
+        dispatch_semaphore_signal(wa->waited);
+    }
+    return NULL;
+}
+
+int main(void)
+{
+    @autoreleasepool {
+        dx12_reflex_metal_init(0);
+        /* Point g_cls_mtl4_commit_options to our deterministic mock so M4/M5 tests
+         * run identically on both arm64 and x86_64 across macOS 15-27! */
+        g_cls_mtl4_commit_options = [SilMockCommitOpts class];
+
+        /* --- 1. H2: Inheritance-safe device & queue swizzling (ZERO NULL shadow slots) --- */
+        SilMockBaseDev *baseDev = [SilMockBaseDev new];
+        SilMockInheritedSubDev *inhSub = [SilMockInheritedSubDev new];
+        SilMockPartialSubDev *partSub = [SilMockPartialSubDev new];
+        SilMockSuperCallingSubDev *supSub = [SilMockSuperCallingSubDev new];
+
+        arm_device_and_probe_queues((id<MTLDevice>)baseDev);
+        uint32_t cnt_after_base = atomic_load(&g_dev_hook_cnt);
+        assert(cnt_after_base == 1U);
+
+        /* Registering a subclass that inherits all hooked factories MUST NOT publish
+         * a NULL shadow slot and MUST still invoke the real superclass factories! */
+        arm_device_and_probe_queues((id<MTLDevice>)inhSub);
+        assert(atomic_load(&g_dev_hook_cnt) == cnt_after_base);
+
+        uint32_t q3_before = atomic_load(&g_base_q3_calls);
+        uint32_t q3m_before = atomic_load(&g_base_q3_max_calls);
+        uint32_t q4_before = atomic_load(&g_base_q4_calls);
+        uint32_t q4d_before = atomic_load(&g_base_q4_desc_calls);
+        id r1 = [inhSub newCommandQueue];
+        id r2 = [inhSub newCommandQueueWithMaxCommandBufferCount:8];
+        id r3 = [inhSub newMTL4CommandQueue];
+        NSError *err = nil;
+        id r4 = [inhSub newMTL4CommandQueueWithDescriptor:nil error:&err];
+        assert(r1 != nil && atomic_load(&g_base_q3_calls) == q3_before + 1U);
+        assert(r2 != nil && atomic_load(&g_base_q3_max_calls) == q3m_before + 1U);
+        assert(r3 != nil && atomic_load(&g_base_q4_calls) == q4_before + 1U);
+        assert(r4 != nil && atomic_load(&g_base_q4_desc_calls) == q4d_before + 1U);
+
+        /* Partial override subclass: inherited newCommandQueue resolves to base,
+         * overridden newMTL4CommandQueue resolves to subclass! */
+        arm_device_and_probe_queues((id<MTLDevice>)partSub);
+        uint32_t pq3_b = atomic_load(&g_base_q3_calls);
+        uint32_t pq4_b = atomic_load(&g_partial_q4_calls);
+        id pr1 = [partSub newCommandQueue];
+        id pr2 = [partSub newMTL4CommandQueue];
+        assert(pr1 != nil && atomic_load(&g_base_q3_calls) == pq3_b + 1U);
+        assert(pr2 != nil && atomic_load(&g_partial_q4_calls) == pq4_b + 1U);
+
+        /* Override subclass calling [super newCommandQueue]: zero recursion, invokes both! */
+        arm_device_and_probe_queues((id<MTLDevice>)supSub);
+        uint32_t sq3_sub_b = atomic_load(&g_super_sub_q3_calls);
+        uint32_t sq3_base_b = atomic_load(&g_base_q3_calls);
+        id sr1 = [supSub newCommandQueue];
+        assert(sr1 != nil);
+        assert(atomic_load(&g_super_sub_q3_calls) == sq3_sub_b + 1U);
+        assert(atomic_load(&g_base_q3_calls) == sq3_base_b + 1U);
+
+        /* Reverse registration order: subclass hooked FIRST, superclass hooked SECOND */
+        SilMockRevSubDev *revSub = [SilMockRevSubDev new];
+        SilMockRevBaseDev *revBase = [SilMockRevBaseDev new];
+        arm_device_and_probe_queues((id<MTLDevice>)revSub);
+        arm_device_and_probe_queues((id<MTLDevice>)revBase);
+        assert([revSub newCommandQueue] != nil);
+        assert([revBase newCommandQueue] != nil);
+
+        /* Queue subclass inheritance (both inherited-only and [super ...] calling) */
+        SilMockSuperSubQ4 *supQ4 = [SilMockSuperSubQ4 new];
+        arm_mtl4_queue_class([SilMockInheritedSubQ4 class]);
+        arm_mtl4_queue_class([SilMockSuperSubQ4 class]);
+        const void *dummyBufs[1] = { (const void *)0x1 };
+        id dummyDrw = [NSObject new];
+        uint32_t sub_before = atomic_load(&g_mock_submits);
+        [supQ4 waitForDrawable:dummyDrw];
+        [supQ4 commit:dummyBufs count:1 options:[SilMockCommitOpts new]];
+        assert(atomic_load(&g_mock_submits) == sub_before + 1U);
+        assert(atomic_load(&g_mock_last_gen) == 42ULL);
+
+        /* --- 2. M4: Concurrent multi-threaded registration + immediate reentrant calls --- */
+        atomic_int null_failures = 0;
+        RaceArg ra = { baseDev, inhSub, partSub, supSub, &null_failures };
+        pthread_t threads[8];
+        for (int t = 0; t < 8; t++) {
+            assert(pthread_create(&threads[t], NULL, concurrent_swizzle_worker, &ra) == 0);
+        }
+        for (int t = 0; t < 8; t++) {
+            assert(pthread_join(threads[t], NULL) == 0);
+        }
+        assert(atomic_load(&null_failures) == 0);
+
+        /* --- 3. M5: Queue-local (NOT thread-local) waitForDrawable: tracking --- */
+        SilMockQ4 *qA = [SilMockQ4 new];
+        SilMockQ4 *qB = [SilMockQ4 new];
+        arm_mtl4_queue_class([SilMockQ4 class]);
+
+        /* 3a. Cross-thread: Thread A waits on qA, Thread B (main) commits qA! */
+        uint32_t ct_sub_b = atomic_load(&g_mock_submits);
+        uint32_t ct_cmp_b = atomic_load(&g_mock_completes);
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        CrossThreadWaitArg wa = { qA, dummyDrw, sem };
+        pthread_t wt;
+        assert(pthread_create(&wt, NULL, wait_on_thread_a, &wa) == 0);
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        pthread_join(wt, NULL);
+        [qA commit:dummyBufs count:1 options:[SilMockCommitOpts new]];
+        assert(atomic_load(&g_mock_submits) == ct_sub_b + 1U);
+        assert(atomic_load(&g_mock_completes) == ct_cmp_b + 1U);
+
+        /* 3b. Interleaved two-queue on ONE thread:
+         *     wait(qA), wait(qB), commit(qA) -> present #1, commit(qB) -> present #2,
+         *     commit(qA) without wait -> non-present (NOT present #3)! */
+        uint32_t il_sub_b = atomic_load(&g_mock_submits);
+        uint32_t il_cmp_b = atomic_load(&g_mock_completes);
+        [qA waitForDrawable:dummyDrw];
+        [qB waitForDrawable:dummyDrw];
+        [qA commit:dummyBufs count:1 options:[SilMockCommitOpts new]];
+        assert(atomic_load(&g_mock_submits) == il_sub_b + 1U);
+        assert(atomic_load(&g_mock_completes) == il_cmp_b + 1U);
+        [qB commit:dummyBufs count:1]; /* commit:count: path must ALSO see qB's marker! */
+        assert(atomic_load(&g_mock_submits) == il_sub_b + 2U);
+        assert(atomic_load(&g_mock_completes) == il_cmp_b + 2U);
+        /* Non-present follow-up commit on qA MUST NOT be misclassified as present */
+        [qA commit:dummyBufs count:1 options:[SilMockCommitOpts new]];
+        assert(atomic_load(&g_mock_submits) == il_sub_b + 2U);
+
+        /* 3c. Bounded table cleanup under >64 abandoned queue waits */
+        for (int k = 0; k < 100; k++) {
+            @autoreleasepool {
+                NSObject *fakeDeadQ = [NSObject new];
+                mtl4_mark_wait_queue(fakeDeadQ);
+            }
+        }
+        [qA waitForDrawable:dummyDrw];
+        [qA commit:dummyBufs count:1 options:[SilMockCommitOpts new]];
+        assert(atomic_load(&g_mock_submits) == il_sub_b + 3U);
+
+        printf("METAL_SWIZZLE_UNIT_OK h2_dev_hooks=%u submits=%u completes=%u\n",
+               (unsigned)atomic_load(&g_dev_hook_cnt),
+               (unsigned)atomic_load(&g_mock_submits),
+               (unsigned)atomic_load(&g_mock_completes));
+    }
+    return 0;
+}
+EOF
+
+for arch in arm64 x86_64; do
+  clang -O2 -Wall -Wextra -Werror -Wno-unused-function -fobjc-arc -arch "$arch" \
+    -mmacosx-version-min=15.0 -I"$root" -weak_framework Metal -framework Foundation \
+    -o "$tmp/metal_swizzle_$arch" "$tmp/metal_swizzle_unit.m"
+  codesign -fs - "$tmp/metal_swizzle_$arch" >/dev/null 2>&1
+  msout=$("$tmp/metal_swizzle_$arch" 2>&1) || fail "metal swizzle unit test failed ($arch): $msout"
+  echo "$msout" | grep -q 'METAL_SWIZZLE_UNIT_OK' || fail "metal swizzle unit missing OK ($arch): $msout"
+  echo "  [$arch] $msout"
+done
+pass "ObjC Metal swizzle unit tests on arm64 + x86_64 (H2 superclass/subclass inheritance & [super ...] safety, M4 atomic concurrent swizzle stress, M5 cross-thread & interleaved two-queue waitForDrawable: tracking)"
 
 # 3. Live End-to-End ARM64 Integration Test (Real Metal 4 + Metal 3 GPU commits + NvAPI_D3D_GetLatency + Debug 1s telemetry + Splash clamp)
 mkdir -p "$tmp/arm_fw"
@@ -1385,6 +2116,73 @@ int main(void) {
                         }
                     }
                 }
+
+                /* 3d. M5 live Metal 4 cross-thread wait/commit + interleaved two-queue test */
+                @autoreleasepool {
+                    fn_slp(NULL);
+                    fn_p1(NULL, 0, 0, NULL);
+                    [alloc reset];
+                    [cb4 beginCommandBufferWithAllocator:alloc];
+                    [cb4 endCommandBuffer];
+                    id<CAMetalDrawable> ctDrw = [layer nextDrawable];
+                    if (!ctDrw) return 46;
+                    dispatch_semaphore_t ctWaitDone = dispatch_semaphore_create(0);
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                        [q4_pres waitForDrawable:ctDrw];
+                        dispatch_semaphore_signal(ctWaitDone);
+                    });
+                    dispatch_semaphore_wait(ctWaitDone, DISPATCH_TIME_FOREVER);
+                    MTL4CommitOptions *ctOpts = [MTL4CommitOptions new];
+                    dispatch_semaphore_t ctDone = dispatch_semaphore_create(0);
+                    [ctOpts addFeedbackHandler:^(__unused id<MTL4CommitFeedback> fb) {
+                        dispatch_semaphore_signal(ctDone);
+                    }];
+                    const id<MTL4CommandBuffer> ctArr[1] = { cb4 };
+                    [q4_pres commit:ctArr count:1 options:ctOpts];
+                    [q4_pres signalDrawable:ctDrw];
+                    [ctDrw present];
+                    if (dispatch_semaphore_wait(ctDone, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0) {
+                        fprintf(stderr, "3d cross-thread Metal 4 commit timed out\n");
+                        return 47;
+                    }
+                }
+                @autoreleasepool {
+                    /* Interleaved wait(q4) -> wait(q4_pres) -> commit(q4) -> commit(q4_pres) on one thread */
+                    fn_slp(NULL);
+                    fn_p1(NULL, 0, 0, NULL);
+                    [renAlloc reset];
+                    [renCb beginCommandBufferWithAllocator:renAlloc];
+                    [renCb endCommandBuffer];
+                    [alloc reset];
+                    [cb4 beginCommandBufferWithAllocator:alloc];
+                    [cb4 endCommandBuffer];
+                    id<CAMetalDrawable> drwA = [layer nextDrawable];
+                    id<CAMetalDrawable> drwB = [layer nextDrawable];
+                    if (!drwA || !drwB) return 48;
+                    [q4 waitForDrawable:drwA];
+                    [q4_pres waitForDrawable:drwB];
+                    MTL4CommitOptions *optsA = [MTL4CommitOptions new];
+                    MTL4CommitOptions *optsB = [MTL4CommitOptions new];
+                    dispatch_semaphore_t semA = dispatch_semaphore_create(0);
+                    dispatch_semaphore_t semB = dispatch_semaphore_create(0);
+                    [optsA addFeedbackHandler:^(__unused id<MTL4CommitFeedback> fb) { dispatch_semaphore_signal(semA); }];
+                    [optsB addFeedbackHandler:^(__unused id<MTL4CommitFeedback> fb) { dispatch_semaphore_signal(semB); }];
+                    const id<MTL4CommandBuffer> arrA[1] = { renCb };
+                    const id<MTL4CommandBuffer> arrB[1] = { cb4 };
+                    [q4 commit:arrA count:1 options:optsA];
+                    [q4 signalDrawable:drwA];
+                    [drwA present];
+                    fn_slp(NULL);
+                    fn_p1(NULL, 0, 0, NULL);
+                    [q4_pres commit:arrB count:1 options:optsB];
+                    [q4_pres signalDrawable:drwB];
+                    [drwB present];
+                    if (dispatch_semaphore_wait(semA, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0 ||
+                        dispatch_semaphore_wait(semB, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) != 0) {
+                        fprintf(stderr, "3d interleaved two-queue Metal 4 commit timed out\n");
+                        return 49;
+                    }
+                }
             }
         }
 
@@ -1467,8 +2265,8 @@ int main(void) {
             }
         }
         const NvLatencyFrameReport *newest = &lat.frameReport[63];
-        /* 6 single-use M4 + 5 reused-options M4 + 4 split-queue M4 (nil/commit:count:) + 4 M3 + 1 flush M3 = 20 frames on macOS 26+ */
-        if (populated < (m4_tested ? 19 : 4)) {
+        /* 6 single-use M4 + 5 reused-options M4 + 4 split-queue M4 + 3 M5 cross-thread/interleaved M4 + 4 M3 + 1 flush M3 = 23 frames on macOS 26+ */
+        if (populated < (m4_tested ? 22 : 4)) {
             fprintf(stderr, "populated=%d too low (m4_tested=%d)\n", populated, m4_tested);
             return 35;
         }
@@ -1535,7 +2333,7 @@ sout=$(FAKE_FW="$tmp/arm_fw/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$dylib_ar
 echo "$sout" | grep -q 'SPLASH_OFF_MS=' || fail "missing splash off output: $sout"
 pass "SIL_REFLEX_SPLASH_CLAMP=0 kill-switch verified ($(echo "$sout" | grep SPLASH_OFF_MS))"
 
-# 5. Live x86_64 Rosetta NvAPI_D3D_GetLatency (0x1a587f9c) + fail-closed version + ms_abi check
+# 5. Live x86_64 Rosetta Metal 3 Telemetry + NvAPI_D3D_GetLatency (0x1a587f9c) + Focus-Loss Boost Restore (M3)
 mkdir -p "$tmp/x64_fw"
 cat > "$tmp/fake_d3dm_x64_gl.S" <<'EOF'
 .text
@@ -1576,49 +2374,195 @@ __ZN5nvapi20NvAPI_D3D_GetLatencyEP8IUnknownP25_NV_LATENCY_RESULT_PARAMS:
     .byte 0x64,0x24,0x60,0x44,0x0f,0x28,0x6c,0x24,0x70,0x44,0x0f,0x28,0xb4,0x24,0x80,0x00
     .byte 0x00,0x00,0x44,0x0f,0x28,0xbc,0x24,0x90,0x00,0x00,0x00,0x48,0x81,0xc4,0xa8,0x00
     .byte 0x00,0x00,0x5f,0x5e,0xc3
+.p2align 4
+.globl __ZN13DXGISwapChain8Present1EjjPK23DXGI_PRESENT_PARAMETERS
+__ZN13DXGISwapChain8Present1EjjPK23DXGI_PRESENT_PARAMETERS:
+    .byte 0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x81,0xec,0x88,0x01,0x00,0x00
+    xorl %eax, %eax
+    addq $0x188, %rsp
+    popq %rbx; popq %rbp; popq %rdi; popq %rsi; popq %r12; popq %r13; popq %r14; popq %r15
+    retq
 EOF
 clang -arch x86_64 -dynamiclib -mmacosx-version-min=15.0 -install_name "@rpath/D3DMetal.framework" \
   -o "$tmp/x64_fw/D3DMetal.framework" "$tmp/fake_d3dm_x64_gl.S"
 codesign -fs - "$tmp/x64_fw/D3DMetal.framework" >/dev/null 2>&1
 
-cat > "$tmp/x64_gl_probe.c" <<'EOF'
-#include <dlfcn.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+cat > "$tmp/x64_gl_probe.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
+#import <stdatomic.h>
+#import <stdint.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <time.h>
 
-typedef void *(__attribute__((ms_abi)) *qi_fn)(uint32_t);
+typedef struct {
+    uint32_t version;
+    uint8_t  bLowLatencyMode;
+    uint8_t  bLowLatencyBoost;
+    uint8_t  pad0[2];
+    uint32_t minimumIntervalUs;
+    uint8_t  bUseMarkersToOptimize;
+    uint8_t  rsvd[31];
+} NvSetSleepModeParamsV1;
+
+typedef struct {
+    uint64_t frameID;
+    uint64_t inputSampleTime;
+    uint64_t simStartTime;
+    uint64_t simEndTime;
+    uint64_t renderSubmitStartTime;
+    uint64_t renderSubmitEndTime;
+    uint64_t presentStartTime;
+    uint64_t presentEndTime;
+    uint64_t driverStartTime;
+    uint64_t driverEndTime;
+    uint64_t osRenderQueueStartTime;
+    uint64_t osRenderQueueEndTime;
+    uint64_t gpuRenderStartTime;
+    uint64_t gpuRenderEndTime;
+    uint32_t gpuActiveRenderTimeUs;
+    uint32_t gpuFrameTimeUs;
+    uint8_t  rsvd[120];
+} NvLatencyFrameReport;
+
+typedef struct {
+    uint32_t             version;
+    uint32_t             pad0;
+    NvLatencyFrameReport frameReport[64];
+    uint8_t              rsvd[32];
+} NvLatencyResultParamsV1;
+
+typedef void   *(__attribute__((ms_abi)) *qi_fn)(uint32_t);
+typedef int32_t (__attribute__((ms_abi)) *set_fn)(void *, const void *);
+typedef int32_t (__attribute__((ms_abi)) *slp_fn)(void *);
 typedef int32_t (__attribute__((ms_abi)) *gl_fn)(void *, void *);
+typedef int32_t (__attribute__((ms_abi)) *p1_fn)(void *, uint32_t, uint32_t, const void *);
 
 int main(void) {
-    void *h = dlopen(getenv("FAKE_FW"), RTLD_NOW);
-    qi_fn fn_qi = (qi_fn)dlsym(h, "nvapi_QueryInterface");
-    if (!fn_qi) return 10;
-    gl_fn fn_gl = (gl_fn)fn_qi(0x1a587f9cU);
-    if (!fn_gl) return 11;
+    @autoreleasepool {
+        void *h = dlopen(getenv("FAKE_FW"), RTLD_NOW);
+        if (!h) return 9;
+        qi_fn fn_qi = (qi_fn)dlsym(h, "nvapi_QueryInterface");
+        p1_fn fn_p1 = (p1_fn)dlsym(h, "_ZN13DXGISwapChain8Present1EjjPK23DXGI_PRESENT_PARAMETERS");
+        if (!fn_qi || !fn_p1) return 10;
+        set_fn fn_set = (set_fn)fn_qi(0xac1ca9e0U);
+        slp_fn fn_slp = (slp_fn)fn_qi(0x852cd1d2U);
+        gl_fn  fn_gl  = (gl_fn)fn_qi(0x1a587f9cU);
+        if (!fn_set || !fn_slp || !fn_gl) return 11;
 
-    uint8_t buf[0x3c28];
-    memset(buf, 0xaa, sizeof(buf));
-    uint32_t bad_v = 0x13c27U;
-    memcpy(buf, &bad_v, 4);
-    if (fn_gl(NULL, buf) != -1 || buf[8] != 0xaa) return 12;
+        /* 1. Fail-closed version check */
+        NvLatencyResultParamsV1 lat;
+        memset(&lat, 0xaa, sizeof(lat));
+        lat.version = 0x13c27U;
+        if (fn_gl(NULL, &lat) != -1 || lat.frameReport[0].frameID != 0xaaaaaaaaaaaaaaaaULL) return 12;
 
-    uint32_t good_v = 0x13c28U;
-    memcpy(buf, &good_v, 4);
-    if (fn_gl(NULL, buf) != 0 || buf[8] != 0x00 || buf[0x3c08] != 0xaa) return 13;
+        /* 2. Enable LowLatency + Boost to trigger live Metal 3 bridge + Mach Tier-0 boost */
+        NvSetSleepModeParamsV1 sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.version = 0x1002cU;
+        sp.bLowLatencyMode = 1;
+        sp.bLowLatencyBoost = 1;
+        sp.minimumIntervalUs = 0;
+        if (fn_set(NULL, &sp) != 0) return 13;
 
-    printf("X64_GET_LATENCY_OK\n");
+        /* 3. Submit live Metal 3 frames under Rosetta x86_64 */
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return 14;
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = dev;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.framebufferOnly = YES;
+        layer.drawableSize = CGSizeMake(64, 64);
+
+        id<MTLCommandQueue> q3 = [dev newCommandQueue];
+        if (!q3) return 15;
+        __block atomic_int caller_done = 0;
+        for (int f = 0; f < 5; f++) {
+            @autoreleasepool {
+                fn_slp(NULL);
+                struct timespec work = { 0, 1000000L };
+                nanosleep(&work, NULL);
+                fn_p1(NULL, 0, 0, NULL);
+
+                id<CAMetalDrawable> drw = [layer nextDrawable];
+                if (!drw || !layer.framebufferOnly) return 16;
+                id<MTLCommandBuffer> cb3 = [q3 commandBuffer];
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [cb3 addCompletedHandler:^(__unused id<MTLCommandBuffer> b) {
+                    atomic_fetch_add(&caller_done, 1);
+                    dispatch_semaphore_signal(sem);
+                }];
+                [cb3 presentDrawable:drw];
+                [cb3 commit];
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            }
+        }
+        if (atomic_load(&caller_done) != 5) return 17;
+
+        struct timespec settle = { 0, 20000000L };
+        nanosleep(&settle, NULL);
+
+        /* 4. Verify LIVE populated monotonic GetLatency reports under Rosetta x86_64 */
+        memset(&lat, 0xaa, sizeof(lat));
+        lat.version = 0x13c28U;
+        if (fn_gl(NULL, &lat) != 0) return 18;
+        if (lat.rsvd[0] != 0xaa) return 19;
+
+        int populated = 0;
+        uint64_t prev_fid = 0ULL;
+        for (int i = 0; i < 64; i++) {
+            const NvLatencyFrameReport *r = &lat.frameReport[i];
+            if (r->gpuRenderEndTime > 0ULL) {
+                populated++;
+                if (r->frameID <= prev_fid) return 20;
+                prev_fid = r->frameID;
+                if (r->simStartTime == 0ULL ||
+                    r->simStartTime > r->simEndTime ||
+                    r->presentStartTime > r->presentEndTime ||
+                    r->driverStartTime > r->driverEndTime ||
+                    r->driverEndTime > r->osRenderQueueStartTime ||
+                    r->osRenderQueueStartTime > r->osRenderQueueEndTime ||
+                    r->osRenderQueueEndTime > r->gpuRenderStartTime ||
+                    r->gpuRenderStartTime > r->gpuRenderEndTime) {
+                    return 21;
+                }
+            }
+        }
+        if (populated < 5) {
+            fprintf(stderr, "x64 populated=%d (expected >= 5)\n", populated);
+            return 22;
+        }
+
+        /* 5. Verify live focus-loss boost restoration and refocus re-enable under Rosetta x86_64 */
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"NSApplicationWillResignActiveNotification" object:nil];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"NSApplicationDidBecomeActiveNotification" object:nil];
+
+        const NvLatencyFrameReport *newest = &lat.frameReport[63];
+        printf("X64_LIVE_METAL_OK populated=%d m3_cbs=%d sim_to_gpu_us=%llu fbOnly=%d\n",
+               populated, atomic_load(&caller_done),
+               (unsigned long long)(newest->gpuRenderEndTime - newest->simStartTime),
+               (int)layer.framebufferOnly);
+    }
     return 0;
 }
 EOF
-clang -arch x86_64 -O2 -Wall -Wextra -Werror -mmacosx-version-min=15.0 -o "$tmp/x64_gl_probe" "$tmp/x64_gl_probe.c"
+clang -arch x86_64 -O2 -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=15.0 \
+  -framework Foundation -framework Metal -framework QuartzCore \
+  -o "$tmp/x64_gl_probe" "$tmp/x64_gl_probe.m"
 codesign -fs - "$tmp/x64_gl_probe" >/dev/null 2>&1
 xout=$(FAKE_FW="$tmp/x64_fw/D3DMetal.framework" DYLD_INSERT_LIBRARIES="$dylib_x64" \
-  "$tmp/x64_gl_probe" 'C:\mw19\ModernWarfare.exe' 2>&1) || fail "x64 GetLatency probe failed: $xout"
-echo "$xout" | grep -q 'getLatency=1' || fail "x64 did not hook GetLatency: $xout"
-echo "$xout" | grep -q 'X64_GET_LATENCY_OK' || fail "x64 GetLatency output invalid: $xout"
-pass "x86_64 Rosetta NvAPI_D3D_GetLatency (0x1a587f9c) hook + fail-closed version guard verified"
+  SIL_DISPLAY_HZ=160 SIL_DX12_REFLEX_DEBUG=1 \
+  "$tmp/x64_gl_probe" 'C:\mw19\ModernWarfare.exe' 2>&1) || fail "x64 live Metal 3 / GetLatency probe failed: $xout"
+echo "$xout" | grep -q 'getLatency=1 jit=1 boost=1 splashClamp=1 thermalCap=0 depth=0' || fail "x64 did not log full Reflex flags: $xout"
+echo "$xout" | grep -q 'X64_LIVE_METAL_OK .* fbOnly=1' || fail "x64 live Metal output invalid: $xout"
+echo "$xout" | grep -q 'Mach Tier-0 QoS boost ENABLED' || fail "x64 missing QoS boost ENABLED log: $xout"
+echo "$xout" | grep -q 'Mach Tier-0 QoS boost RESTORED' || fail "x64 missing resign-active QoS boost RESTORED log: $xout"
+echo "  $(echo "$xout" | grep X64_LIVE_METAL_OK)"
+pass "x86_64 Rosetta live Metal 3 telemetry + populated NvAPI_D3D_GetLatency (0x1a587f9c) + focus-loss Mach QoS boost restore verified"
 
 # 6. Coexistence test with libdx12-direct-scanout-arm64.dylib in BOTH load orders
 ds_src="$root/kit/tools/dx12-direct-scanout-arm64.m"

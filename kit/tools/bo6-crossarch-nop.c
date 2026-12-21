@@ -325,15 +325,16 @@ static int patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len, int is_e
     }
     if (kr != KERN_SUCCESS) return 0;
 
-    if (mach_vm_write(mach_task_self(), addr, (vm_offset_t)bytes,
-                      (mach_msg_type_number_t)len) != KERN_SUCCESS) {
-        return 0;
-    }
+    kern_return_t wkr = mach_vm_write(mach_task_self(), addr, (vm_offset_t)bytes,
+                                      (mach_msg_type_number_t)len);
 
     vm_prot_t final_prot = is_exec ? (VM_PROT_READ | VM_PROT_EXECUTE) : VM_PROT_READ;
-    mach_vm_protect(mach_task_self(), pg, span, FALSE, final_prot);
-    if (is_exec) {
+    kern_return_t rkr = mach_vm_protect(mach_task_self(), pg, span, FALSE, final_prot);
+    if (is_exec && (wkr == KERN_SUCCESS || rkr == KERN_SUCCESS)) {
         sys_icache_invalidate((void *)(uintptr_t)addr, len);
+    }
+    if (wkr != KERN_SUCCESS || rkr != KERN_SUCCESS) {
+        return 0;
     }
     return 1;
 }

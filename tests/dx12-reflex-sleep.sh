@@ -40,8 +40,12 @@ for spec in \
     fail "$bin contains leaked /Users/ path string"
   fi
   nm -arch "$arch" -gU "$bin" | grep -q ' _sil_dx12_reflex_sleep_active$' || fail "$bin missing exported sentinel _sil_dx12_reflex_sleep_active"
+  otool -L "$bin" | grep -qE 'Metal\.framework.*weak' || fail "$bin missing weak Metal.framework link"
+  if nm -arch "$arch" -u "$bin" | grep -qE '(^|[[:space:]])_(mmap|mprotect|pthread_jit_write_protect)($|[[:space:]])|MAP_JIT|OBJC_CLASS_\$_MTL4'; then
+    fail "$bin contains forbidden dynamic-JIT or hard macOS 26+ MTL4 import"
+  fi
 done
-pass "binary gates (single-arch arm64 & x86_64, minos 15.0, @rpath install_name, strict codesign, zero leaked paths, sentinel export)"
+pass "binary gates (single-arch arm64 & x86_64, minos 15.0, @rpath install_name, weak Metal, zero mmap/MAP_JIT/hard MTL4, strict codesign, zero leaked paths, sentinel export)"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -52,10 +56,11 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 -mmacosx-vers
   -install_name "@rpath/libdx12-reflex-sleep-arm64.dylib" \
   -weak_framework Metal -framework Foundation \
   -o "$tmp/test-arm64.dylib" "$src_c" "$src_arm" "$src_m4" || fail "arm64 compile failed"
-clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
+clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch x86_64 -mmacosx-version-min=15.0 \
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/libdx12-reflex-sleep-x86_64.dylib" \
-  -o "$tmp/test-x86_64.dylib" "$src_c" "$src_x64" || fail "x86_64 compile failed"
+  -weak_framework Metal -framework Foundation \
+  -o "$tmp/test-x86_64.dylib" "$src_c" "$src_x64" "$src_m4" || fail "x86_64 compile failed"
 pass "clean -O2 -Wall -Wextra -Werror compile for both arm64 and x86_64"
 
 # 3. Bit-for-bit verification against real host D3DMetal.framework (arm64 + x86_64)

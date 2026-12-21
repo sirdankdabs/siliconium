@@ -241,6 +241,7 @@ _dx12_present1_tramp:
     pushq %rdi
     subq  $0xe8, %rsp
     movl  %r8d, %ebx
+    movq  $0, 0xe0(%rsp)
     testb $1, %bl
     jnz   .Ldx12_p1_skip_head
     movq  %rcx, 0xc0(%rsp)
@@ -258,6 +259,7 @@ _dx12_present1_tramp:
     movaps %xmm14, 0xa0(%rsp)
     movaps %xmm15, 0xb0(%rsp)
     callq _dx12_reflex_present_head_c
+    movq  %rax, 0xe0(%rsp)
     movaps 0xb0(%rsp), %xmm15
     movaps 0xa0(%rsp), %xmm14
     movaps 0x90(%rsp), %xmm13
@@ -287,6 +289,8 @@ _dx12_present1_tramp:
     movaps %xmm13, 0x90(%rsp)
     movaps %xmm14, 0xa0(%rsp)
     movaps %xmm15, 0xb0(%rsp)
+    movq  0xe0(%rsp), %rdi
+    movl  %eax, %esi
     callq _dx12_reflex_present_tail_c
     movaps 0xb0(%rsp), %xmm15
     movaps 0xa0(%rsp), %xmm14

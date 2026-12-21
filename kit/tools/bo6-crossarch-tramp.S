@@ -465,11 +465,13 @@ _bo6_present1_tramp:
     mov x29, sp
     stp x18, x19, [sp, #16]
     mov w19, w2
+    str xzr, [sp, #72]
     tbnz w19, #0, .Lbo6_present1_skip_head
     stp x0, x1, [sp, #32]
     stp x2, x3, [sp, #48]
     str x8, [sp, #64]
     bl  _bo6_reflex_present_head_c
+    str x0, [sp, #72]
     ldr x8, [sp, #64]
     ldp x2, x3, [sp, #48]
     ldp x0, x1, [sp, #32]
@@ -478,6 +480,8 @@ _bo6_present1_tramp:
     bl  _bo6_present1_orig_relay
     tbnz w19, #0, .Lbo6_present1_skip_pace
     str x0, [sp, #32]
+    mov w1, w0
+    ldr x0, [sp, #72]
     bl  _bo6_reflex_present_tail_c
     ldr x0, [sp, #32]
 .Lbo6_present1_skip_pace:
