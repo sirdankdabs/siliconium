@@ -1,8 +1,14 @@
-# WineBus loads SDL before the game runs (sometimes at prefix prewarm).
-# Use SDL's built-in Nintendo mappings on both transports. Respect an
-# explicit driver preference, including a global HIDAPI opt-out.
-if [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] && [ -z "${SDL_JOYSTICK_HIDAPI+x}" ]; then
-  export SDL_JOYSTICK_HIDAPI_SWITCH=1
+# WineBus loads SDL inside background winedevice.exe (sometimes at prefix prewarm).
+# Keep background joystick events active across Steam/game focus transitions and
+# enable SDL's built-in PlayStation/Nintendo HIDAPI drivers on both USB and
+# Bluetooth, while honoring explicit caller or global HIDAPI opt-outs.
+if [ -z "${SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS+x}" ]; then
+  export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1
+fi
+if [ -z "${SDL_JOYSTICK_HIDAPI+x}" ]; then
+  [ -z "${SDL_JOYSTICK_HIDAPI_PS4+x}" ] && export SDL_JOYSTICK_HIDAPI_PS4=1
+  [ -z "${SDL_JOYSTICK_HIDAPI_PS5+x}" ] && export SDL_JOYSTICK_HIDAPI_PS5=1
+  [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] && export SDL_JOYSTICK_HIDAPI_SWITCH=1
 fi
 
 # Wine normally prefers raw HID for the DS4 and DualSense. Select their existing

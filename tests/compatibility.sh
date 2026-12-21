@@ -11,7 +11,7 @@ mkdir -p "$home" "$dir" "$CX_ROOT"
 . "$kit/tools/steam-mods.sh"
 on() { [ "${!1:-1}" != 0 ]; }
 select_title() {
-  s_id=$1 s_part=$2 m_mod=none m_start= m_iwpad_auto=0
+  s_id=$1 s_part=$2 m_mod=none m_start= m_iwpad_auto=0 m_iwpad_auto64=0
   steam_title "$s_id" "$s_part"
 }
 probe="$kit/payload/steam/miles-waveout.exe"
@@ -38,6 +38,76 @@ probe="$kit/payload/steam/miles-waveout.exe"
   steam_mod_remove "$dir"
   [ ! -e "$dir/iw-pad32.dll" ] && [ ! -e "$dir/iw-pad.exe" ] || exit 1
   cmp "$dir/$s_exe" "$probe"
+)
+# MW3 (Steam 64-bit, Own Game Files 64-bit, Own Game Files 32-bit known 1.9.461
+# and 32-bit unknown builds) must install Siliconium's bundled universal x64/x86
+# controller adapters (multi-slot XInput + WinMM PS4/third-party fallback + MW3
+# unbindall binding recovery) and remove them cleanly on exit.
+(
+  make_pe() {   # <path> <magic_hex> <ts_hex> <size_hex>
+    /usr/bin/python3 -I - "$1" "$2" "$3" "$4" <<'PY'
+import struct, sys
+path, magic, ts, sz = sys.argv[1], int(sys.argv[2], 16), int(sys.argv[3], 16), int(sys.argv[4], 16)
+buf = bytearray(0x200)
+buf[0:2] = b"MZ"
+struct.pack_into("<I", buf, 60, 0x80)
+buf[0x80:0x84] = b"PE\0\0"
+struct.pack_into("<H", buf, 0x84, 0x8664 if magic == 0x020B else 0x014C)
+struct.pack_into("<I", buf, 0x88, ts)
+struct.pack_into("<H", buf, 0x98, magic)
+struct.pack_into("<I", buf, 0x98 + 56, sz)
+with open(path, "wb") as f:
+    f.write(buf)
+PY
+  }
+  mkdir -p "$m_store/iwpad/files"
+  for name in iw-pad.exe iw-pad.dll iw-pad32.dll; do
+    printf 'upstream' > "$m_store/iwpad/files/$name"
+  done
+  for client in '' own; do
+    s_client=$client
+    if [ "$s_client" = own ]; then m_record="$home/cache/own-mw3/mod-installed.list"
+    else m_record="$home/cache/steam-mw3/mod-installed.list"; fi
+    # 1. 64-bit Steam/Own MW3 (0x6a743a58 / 0x44be000) -> iw-pad64-auto.dll
+    rm -rf "$dir" && mkdir -p "$dir"
+    select_title mw3 sp
+    make_pe "$dir/iw5sp.exe" 020b 6a743a58 44be000
+    steam_mod_iwpad_check "$dir"
+    [ "$m_iwpad_auto:$m_iwpad_auto64" = 0:1 ]
+    m_mod=iwpad
+    steam_mod_def "$m_mod"
+    steam_mod_install "$dir"
+    cmp "$dir/iw-pad.dll" "$kit/payload/steam/iw-pad64-auto.dll"
+    cmp "$dir/iw-pad32.dll" "$m_store/iwpad/files/iw-pad32.dll"
+    LC_ALL=C grep -aFq 'MW3: restoring default controller bindings' "$dir/iw-pad.dll"
+    LC_ALL=C grep -aFq 'switched to XInput pad in slot %d' "$dir/iw-pad.dll"
+    LC_ALL=C grep -aFq 'controller backend: %s' "$dir/iw-pad.dll"
+    steam_mod_remove "$dir"
+    [ ! -e "$dir/iw-pad.dll" ] && [ ! -e "$dir/iw-pad32.dll" ] && [ ! -e "$dir/iw-pad.exe" ] || exit 1
+
+    # 2. Known 32-bit MW3 1.9.461 (0x50b8e96c / 0x2444000) -> iw-pad32-auto.dll
+    rm -rf "$dir" && mkdir -p "$dir"
+    select_title mw3 sp
+    make_pe "$dir/iw5sp.exe" 010b 50b8e96c 2444000
+    steam_mod_iwpad_check "$dir"
+    [ "$m_iwpad_auto:$m_iwpad_auto64" = 1:0 ]
+    m_mod=iwpad
+    steam_mod_def "$m_mod"
+    steam_mod_install "$dir"
+    cmp "$dir/iw-pad32.dll" "$kit/payload/steam/iw-pad32-auto.dll"
+    cmp "$dir/iw-pad.dll" "$m_store/iwpad/files/iw-pad.dll"
+    LC_ALL=C grep -aFq 'MW3: restoring default controller bindings' "$dir/iw-pad32.dll"
+    steam_mod_remove "$dir"
+    [ ! -e "$dir/iw-pad.dll" ] && [ ! -e "$dir/iw-pad32.dll" ] && [ ! -e "$dir/iw-pad.exe" ] || exit 1
+
+    # 3. Other 32-bit MW3 build (e.g. 1.4.382 / unpacked) -> iw-pad32-auto.dll
+    rm -rf "$dir" && mkdir -p "$dir"
+    select_title mw3 sp
+    make_pe "$dir/iw5sp.exe" 010b 4ea85000 2440000
+    steam_mod_iwpad_check "$dir"
+    [ "$m_iwpad_auto:$m_iwpad_auto64" = 1:0 ]
+  done
+  rm -rf "$dir" && mkdir -p "$dir"
 )
 # Omit network and file installation, exercise the real title/mod decisions.
 steam_mod_fetch() { :; }
@@ -148,10 +218,10 @@ for status in disabled installed partial pending; do
 done
 echo 'WaW controller selection, profiles and IW-Pad messages passed'
 
-unset SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_SWITCH
-( . "$kit/tools/configure-ds4.sh"; [ "$SDL_JOYSTICK_HIDAPI_SWITCH" = 1 ] )
-( export SDL_JOYSTICK_HIDAPI=0; . "$kit/tools/configure-ds4.sh"; [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] )
-( export SDL_JOYSTICK_HIDAPI_SWITCH=0; . "$kit/tools/configure-ds4.sh"; [ "$SDL_JOYSTICK_HIDAPI_SWITCH" = 0 ] )
+unset SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH
+( . "$kit/tools/configure-ds4.sh"; [ "$SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:$SDL_JOYSTICK_HIDAPI_PS4:$SDL_JOYSTICK_HIDAPI_PS5:$SDL_JOYSTICK_HIDAPI_SWITCH" = 1:1:1:1 ] )
+( export SDL_JOYSTICK_HIDAPI=0; . "$kit/tools/configure-ds4.sh"; [ "$SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS" = 1 ] && [ -z "${SDL_JOYSTICK_HIDAPI_PS4+x}" ] && [ -z "${SDL_JOYSTICK_HIDAPI_PS5+x}" ] && [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] )
+( export SDL_JOYSTICK_HIDAPI_PS4=0 SDL_JOYSTICK_HIDAPI_SWITCH=0 SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=0; . "$kit/tools/configure-ds4.sh"; [ "$SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:$SDL_JOYSTICK_HIDAPI_PS4:$SDL_JOYSTICK_HIDAPI_PS5:$SDL_JOYSTICK_HIDAPI_SWITCH" = 0:0:1:0 ] )
 select_title bo3 sp
 [ "$s_pad:$s_kind" = native:t7 ]
 for part in sp mp zm; do

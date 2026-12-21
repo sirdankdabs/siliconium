@@ -105,7 +105,9 @@ struct XInputSelector {
 // static off-center axes on flight sticks/pedals cannot hijack XInput.
 struct DualPadArbitrator {
   bool preferWinmm = false;
+  bool winmmBaselineValid = false;
   uint16_t lastWinmmButtons = 0;
+  uint8_t lastWinmmLt = 0, lastWinmmRt = 0;
   uint32_t nextProbe = 0;
 
   template <class PollXInput, class PollWinmm>
@@ -122,6 +124,9 @@ struct DualPadArbitrator {
       PadSnapshot wSnap{};
       if (pollWinmm(wSnap)) {
         lastWinmmButtons = wSnap.buttons;
+        lastWinmmLt = wSnap.lt;
+        lastWinmmRt = wSnap.rt;
+        winmmBaselineValid = true;
         out = wSnap;
         return true;
       }
@@ -131,10 +136,16 @@ struct DualPadArbitrator {
       PadSnapshot wSnap{};
       if (pollWinmm(wSnap)) {
         lastWinmmButtons = wSnap.buttons;
+        lastWinmmLt = wSnap.lt;
+        lastWinmmRt = wSnap.rt;
+        winmmBaselineValid = true;
         out = wSnap;
         return true;
       }
       lastWinmmButtons = 0;
+      lastWinmmLt = 0;
+      lastWinmmRt = 0;
+      winmmBaselineValid = false;
       return false;
     }
     if (int32_t(now - nextProbe) >= 0) {
@@ -142,14 +153,23 @@ struct DualPadArbitrator {
       PadSnapshot wSnap{};
       if (pollWinmm(wSnap)) {
         const uint16_t newlyPressed = uint16_t(wSnap.buttons & ~lastWinmmButtons);
+        const bool newlyTrigger = winmmBaselineValid &&
+                                  ((wSnap.lt > 128 && lastWinmmLt <= 128) ||
+                                   (wSnap.rt > 128 && lastWinmmRt <= 128));
         lastWinmmButtons = wSnap.buttons;
-        if (newlyPressed != 0) {
+        lastWinmmLt = wSnap.lt;
+        lastWinmmRt = wSnap.rt;
+        winmmBaselineValid = true;
+        if (newlyPressed != 0 || newlyTrigger) {
           preferWinmm = true;
           out = wSnap;
           return true;
         }
       } else {
         lastWinmmButtons = 0;
+        lastWinmmLt = 0;
+        lastWinmmRt = 0;
+        winmmBaselineValid = false;
       }
     }
     out = xSnap;
@@ -188,9 +208,55 @@ inline bool wcontains_ci(const wchar_t* hay, const wchar_t* needle) {
   return false;
 }
 
+// Wine exposes XInput-mapped controllers (including DS4/DualSense/Switch via
+// WineBus SDL) through WinMM with their original USB VID/PID but the standard
+// 5-axis, 10-button XInput layout (X/Y LS, U/R RS, shared Z triggers, no V).
+inline bool is_xinput_winmm_layout(const WinmmCaps& c) {
+  const bool hasZ = (c.caps & kCapHasZ) != 0;
+  const bool hasR = (c.caps & kCapHasR) != 0;
+  const bool hasU = (c.caps & kCapHasU) != 0;
+  const bool hasV = (c.caps & kCapHasV) != 0;
+  return hasZ && hasR && hasU && !hasV && c.numAxes <= 5 && c.numButtons <= 10;
+}
+
+// Licensed and third-party wired PS4 controllers (Hori, Nacon, Razer Raiju,
+// PowerA, PDP/Victrix, Qanba, Astro, Scuf, Mad Catz, Brook/Zeroplus/generic
+// USB PS4 clones) use the exact 6-axis, 13-14 button DS4 HID layout even when
+// Wine's WinMM driver reports szPname as "Wine joystick driver".
+inline bool is_ps4_hid_vendor(const WinmmCaps& c) {
+  switch (c.vendor) {
+    case 0x054Cu:  // Sony
+    case 0x0738u:  // Mad Catz PS4
+    case 0x0C12u:  // Zeroplus / Brook / PS4 USB clones
+    case 0x0E6Fu:  // PDP / Victrix PS4
+    case 0x0F0Du:  // Hori PS4
+    case 0x11C0u:  // Snakebyte / Betop PS4
+    case 0x146Bu:  // Nacon / Bigben PS4
+    case 0x20D6u:  // PowerA PS4
+    case 0x2563u:  // ShenZhen ShanWan PS4 clones
+    case 0x2C22u:  // Qanba PS4
+    case 0x2E95u:  // Scuf PS4
+    case 0x7545u:  // Generic PS4 USB clones
+    case 0x9886u:  // Astro C40 PS4
+      return true;
+    case 0x1532u:  // Razer Raiju / Panthera PS4
+      return c.product == 0x0401u || (c.product >= 0x1000u && c.product <= 0x100Fu);
+    default:
+      return false;
+  }
+}
+
 inline WinmmFamily classify_winmm(const WinmmCaps& c) {
-  if (c.vendor == 0x054Cu || wcontains_ci(c.name, L"dualsense") || wcontains_ci(c.name, L"dualshock") ||
-      wcontains_ci(c.name, L"wireless controller") || wcontains_ci(c.name, L"playstation")) {
+  if (is_xinput_winmm_layout(c)) {
+    return WinmmFamily::xboxGeneric;
+  }
+  const bool sixAxisDs4Shape = (c.caps & (kCapHasZ | kCapHasR | kCapHasU | kCapHasV)) ==
+                                   (kCapHasZ | kCapHasR | kCapHasU | kCapHasV) &&
+                               c.numButtons >= 13;
+  if (c.vendor == 0x054Cu || (sixAxisDs4Shape && is_ps4_hid_vendor(c)) ||
+      wcontains_ci(c.name, L"dualsense") || wcontains_ci(c.name, L"dualshock") ||
+      wcontains_ci(c.name, L"wireless controller") || wcontains_ci(c.name, L"playstation") ||
+      wcontains_ci(c.name, L"ps4")) {
     return WinmmFamily::sony;
   }
   if (c.vendor == 0x057Eu || wcontains_ci(c.name, L"pro controller") ||
@@ -284,8 +350,8 @@ inline PadSnapshot translate_winmm(const WinmmCaps& c, const WinmmRaw& r) {
     map_buttons(kNintendo, sizeof(kNintendo) / sizeof(kNintendo[0]));
     if (out.lt < 16 && (r.buttons & (1u << 6))) out.lt = 255;
     if (out.rt < 16 && (r.buttons & (1u << 7))) out.rt = 255;
-  } else if (c.numButtons >= 12 && !hasV && !(hasZ && hasR && hasU)) {
-    // 12-button generic 4-axis HID gamepad (buttons 6/7 are digital L2/R2)
+  } else if (c.numButtons >= 12 && !is_xinput_winmm_layout(c)) {
+    // 12+-button generic 4-axis or 6-axis HID gamepad (buttons 6/7 are digital L2/R2)
     constexpr uint16_t kGeneric12[] = {
       kBtnA, kBtnB, kBtnX, kBtnY, kLShoulder, kRShoulder, 0, 0, kBack, kStart, kLThumb, kRThumb
     };

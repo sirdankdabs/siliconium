@@ -201,3 +201,57 @@ if grep -Fq "|$home/prefix-iw8" "$home/stops"; then exit 1; fi
 for pfx in "${prefixes_144[@]}"; do test ! -L "$home/$pfx"; done
 test "$(cat "$game/untouched")" = 1234
 echo 'PASS linked 1.44 prefixes are never followed'
+
+# Verify MW2019 Steam prefixes stop cleanly and uninstall unlinks Steam symlinks
+# without touching prefix-steam's installation or login data.
+mkdir -p "$home/prefix-steam/drive_c/Program Files (x86)/Steam" \
+  "$home/prefix-steam/drive_c/Program Files (x86)/Common Files/Steam" \
+  "$home/prefix-steam/drive_c/users/crossover/AppData/Local/Steam" \
+  "$home/prefix-mw19-steam-native/drive_c/Program Files (x86)/Common Files" \
+  "$home/prefix-mw19-steam-native/drive_c/users/crossover/AppData/Local" \
+  "$home/prefix-mw19-steam-crossarch/drive_c/Program Files (x86)/Common Files" \
+  "$home/prefix-mw19-steam-crossarch/drive_c/users/tester/AppData/Local" \
+  "$cache/mw19-crossarch-engine/bin"
+cp "$home/engine/bin/wineserver" "$cache/mw19-crossarch-engine/bin/"
+printf 'steam-keep\n' > "$home/prefix-steam/drive_c/Program Files (x86)/Steam/Steam.exe"
+printf 'svc-keep\n' > "$home/prefix-steam/drive_c/Program Files (x86)/Common Files/Steam/steamservice.exe"
+printf 'token-keep\n' > "$home/prefix-steam/drive_c/users/crossover/AppData/Local/Steam/local.vdf"
+ln -s "$home/prefix-steam/drive_c/Program Files (x86)/Steam" \
+  "$home/prefix-mw19-steam-native/drive_c/Program Files (x86)/Steam"
+ln -s "$home/prefix-steam/drive_c/Program Files (x86)/Common Files/Steam" \
+  "$home/prefix-mw19-steam-native/drive_c/Program Files (x86)/Common Files/Steam"
+ln -s "$home/prefix-steam/drive_c/users/crossover/AppData/Local/Steam" \
+  "$home/prefix-mw19-steam-native/drive_c/users/crossover/AppData/Local/Steam"
+ln -s "$home/prefix-steam/drive_c/Program Files (x86)/Steam" \
+  "$home/prefix-mw19-steam-crossarch/drive_c/Program Files (x86)/Steam"
+ln -s "$home/prefix-steam/drive_c/Program Files (x86)/Common Files/Steam" \
+  "$home/prefix-mw19-steam-crossarch/drive_c/Program Files (x86)/Common Files/Steam"
+ln -s "$home/prefix-steam/drive_c/users/crossover/AppData/Local/Steam" \
+  "$home/prefix-mw19-steam-crossarch/drive_c/users/tester/AppData/Local/Steam"
+touch "$home/logs/mw19-steam.log" "$home/logs/mw19-steam-wineboot.log"
+: > "$home/stops"
+run_fixture launch stop
+grep -Fxq "$home/engine/bin/wineserver|$home/prefix-mw19-steam-native|-k" "$home/stops"
+grep -Fxq "$cache/mw19-crossarch-engine/bin/wineserver|$home/prefix-mw19-steam-crossarch|-k" "$home/stops"
+: > "$home/stops"
+run_fixture uninstall mw19
+grep -Fxq "$home/engine/bin/wineserver|$home/prefix-mw19-steam-native|-k" "$home/stops"
+grep -Fxq "$cache/mw19-crossarch-engine/bin/wineserver|$home/prefix-mw19-steam-crossarch|-k" "$home/stops"
+test ! -e "$home/prefix-mw19-steam-native"
+test ! -e "$home/prefix-mw19-steam-crossarch"
+test ! -e "$home/logs/mw19-steam.log"
+test ! -e "$home/logs/mw19-steam-wineboot.log"
+test "$(cat "$home/prefix-steam/drive_c/Program Files (x86)/Steam/Steam.exe")" = "steam-keep"
+test "$(cat "$home/prefix-steam/drive_c/Program Files (x86)/Common Files/Steam/steamservice.exe")" = "svc-keep"
+test "$(cat "$home/prefix-steam/drive_c/users/crossover/AppData/Local/Steam/local.vdf")" = "token-keep"
+# Ensure trashed MW19 Steam prefixes no longer hold live symlinks into prefix-steam.
+for trashed in "$tmp/user/.Trash"/prefix-mw19-steam-*; do
+  [ -d "$trashed" ] || continue
+  test ! -L "$trashed/drive_c/Program Files (x86)/Steam"
+  test ! -L "$trashed/drive_c/Program Files (x86)/Common Files/Steam"
+  for u in "$trashed"/drive_c/users/*; do
+    [ -d "$u" ] || continue
+    test ! -L "$u/AppData/Local/Steam"
+  done
+done
+echo 'PASS MW19 Steam prefixes stop, unlink symlinks before Trash, and preserve prefix-steam'

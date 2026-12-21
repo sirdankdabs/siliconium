@@ -74,6 +74,9 @@ steam_title() {
     # Nazi Zombies: the multiplayer executable with +zombiesMode 1 (as Steam's
     # own Zombies launch option and the campaign's Nazi Zombies button ask)
     wwii:zm)  s_exe=s2_mp64_ship.exe  s_app=476620 s_api=d3d11x64 s_own=0 s_kind=s2 s_pad=native s_name="WWII Nazi Zombies" ;;
+    # Call of Duty: Modern Warfare (2019) (IW8, Direct3D 12 via Apple GPTK 4;
+    # launched via kit/mw19.sh launch --steam with Ricochet driver hosting)
+    mw19:play) s_exe=ModernWarfare.exe s_app=2000950 s_api=d3d12 s_own=0 s_kind=iw8 s_pad=native s_name="Modern Warfare" ;;
     # Call of Duty 4: Modern Warfare Remastered (Raven/Sledgehammer h1 engine):
     # Campaign (h1_sp64_ship.exe) and Multiplayer / Horizon MW (h1_mp64_ship.exe / hmw-mod.exe)
     mwr:sp)   s_exe=h1_sp64_ship.exe  s_app=393080 s_api=d3d11x64 s_own=0 s_kind=h1 s_pad=native s_name="Modern Warfare Remastered" ;;

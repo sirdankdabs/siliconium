@@ -1,0 +1,141 @@
+--- a/src/iw-pad.cpp
++++ b/src/iw-pad.cpp
+@@ -676,7 +676,7 @@
+ }
+ 
+ cod1_input::LookClock cod1Clock;
+-float cod1_frame_seconds(int engineMs) {
++[[maybe_unused]] float cod1_frame_seconds(int engineMs) {
+   static const int64_t frequency = [] {
+     LARGE_INTEGER f{};
+     return QueryPerformanceFrequency(&f) ? f.QuadPart : 0LL;
+@@ -950,6 +950,12 @@
+     if (!told) { told = true; logmsg("no XInput pad in any slot or WinMM joystick"); }
+     pad = {};
+     return;
++  }
++  static int lastBackend = 0;
++  int backend = (arb.preferWinmm || xsel.slot < 0) ? 2 : 1;
++  if (backend != lastBackend) {
++    lastBackend = backend;
++    logmsg("controller backend: %s", backend == 1 ? "XInput" : "WinMM");
+   }
+   float dz = ownf(gpad_deadzone, 0.2f);
+   pad.buttons = snap.buttons;
+@@ -1410,6 +1416,33 @@
+     cbuf(cmd);
+   }
+   logmsg("default controller binds applied");
++}
++
++// MW3 can execute players2/config.cfg (which starts with unbindall) after IW-Pad's
++// first Com_EventLoop tick, wiping one-shot binds. Re-check periodically while no
++// controller buttons are bound, without overwriting custom player bindings.
++void ensure_mw3_binds(DWORD now, bool enabled) {
++  static DWORD lastCheck = 0, interval = 0;
++  static bool verified = false;
++  if (!enabled) { interval = 0; return; }
++  if (now - lastCheck < interval) return;
++  lastCheck = now;
++  for (int b = 0; b < START; b++) {
++    if (auto val = binding_of(pad_key(b)); val && *val) {
++      if (!verified) logmsg("MW3: controller bindings verified");
++      verified = true;
++      interval = 500;
++      return;
++    }
++  }
++  char cmd[64];
++  for (int i = 0; i < int(std::size(kDefaultBinds)); i++) {
++    snprintf(cmd, sizeof cmd, "bind %s \"%s\"\n", kPadKeyName[i], kDefaultBinds[i]);
++    cbuf(cmd);
++  }
++  if (verified || !interval) logmsg("MW3: restoring default controller bindings");
++  verified = false;
++  interval = !interval ? 250 : interval < 4000 ? interval * 2 : 4000;
+ }
+ 
+ // --- aim assist (ported from iw3sp_mod Gamepad.cpp / IW4x Controller/Engine/View.cpp)
+@@ -3492,6 +3525,8 @@
+   if (g->waw) {
+     static waw_buttons::Bindings wawBindings;
+     wawBindings.check(GetTickCount(), pad.connected && ownb(gpad_enabled, true));
++  } else if (g->iw5) {
++    ensure_mw3_binds(GetTickCount(), pad.connected && ownb(gpad_enabled, true));
+   } else if (pad.connected) ensure_binds();
+   // Console-style use: with the pad in use, +usereload has to be held to pick up/use (a tap reloads).
+   // PC default g_useholdtime is 0, so a press uses at once. Keyboard/mouse keep that (like IW4x).
+@@ -3613,7 +3648,7 @@
+ // kGames[] (or when IWPAD_FORCE_SCAN=1). Aborts cleanly without patching a single byte if any core symbol fails.
+ Game gAutoMw3;
+ 
+-bool resolve_mw3_x86(uint8_t* exe, IMAGE_NT_HEADERS* nt, Game& out) {
++bool resolve_mw3_x86(uint8_t* exe, IMAGE_NT_HEADERS* nt, Game& out, bool logFail = true) {
+   if (!nt || nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+     return false;
+   const uintptr_t imgBase = uintptr_t(exe);
+@@ -4012,12 +4047,14 @@
+   if (!callMouseMove || !mouseMove || !callEventLoop[0] || !callEventLoop[1] || !eventLoop || !keyEvent ||
+       !cbuf || !sysMilliseconds || !keynumToString || !dvarBool || !dvarFloat || !keyCatchers ||
+       !viewPitch || !viewYaw || !frameMsec || !snapFlags || !keyBindIdx || !bindCommands || !localizedKeyNames) {
+-    logmsg("auto-scan MW3 x86 failed (ts %08lx, size %lx): mm=%x/%x ev=%x/%x/%x ke=%x cb=%x ms=%x kts=%x dv=%x/%x kc=%x vp=%x/%x fm=%x sf=%x kb=%x bc=%x lkn=%x",
+-           nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage,
+-           unsigned(callMouseMove), unsigned(mouseMove), unsigned(callEventLoop[0]), unsigned(callEventLoop[1]),
+-           unsigned(eventLoop), unsigned(keyEvent), unsigned(cbuf), unsigned(sysMilliseconds), unsigned(keynumToString),
+-           unsigned(dvarBool), unsigned(dvarFloat), unsigned(keyCatchers), unsigned(viewPitch), unsigned(viewYaw),
+-           unsigned(frameMsec), unsigned(snapFlags), unsigned(keyBindIdx), unsigned(bindCommands), unsigned(localizedKeyNames));
++    if (logFail) {
++      logmsg("auto-scan MW3 x86 failed (ts %08lx, size %lx): mm=%x/%x ev=%x/%x/%x ke=%x cb=%x ms=%x kts=%x dv=%x/%x kc=%x vp=%x/%x fm=%x sf=%x kb=%x bc=%x lkn=%x",
++             nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage,
++             unsigned(callMouseMove), unsigned(mouseMove), unsigned(callEventLoop[0]), unsigned(callEventLoop[1]),
++             unsigned(eventLoop), unsigned(keyEvent), unsigned(cbuf), unsigned(sysMilliseconds), unsigned(keynumToString),
++             unsigned(dvarBool), unsigned(dvarFloat), unsigned(keyCatchers), unsigned(viewPitch), unsigned(viewYaw),
++             unsigned(frameMsec), unsigned(snapFlags), unsigned(keyBindIdx), unsigned(bindCommands), unsigned(localizedKeyNames));
++    }
+     return false;
+   }
+ 
+@@ -4936,16 +4973,17 @@
+   }
+ #ifndef _WIN64
+   if (!g) {
+-    // SteamStub-packed CoDWaW.exe unpacks .text after process start; retry briefly when the host is CoDWaW.exe.
++    // SteamStub-packed CoDWaW.exe / 32-bit iw5sp.exe unpack .text after process start; retry briefly.
+     wchar_t exePath[MAX_PATH]{};
+     DWORD nPath = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+-    bool isWawHost = false;
+-    if (nPath >= 10) {
++    bool isWawHost = false, isMw3Host = false;
++    if (nPath >= 9) {
+       const wchar_t* base = exePath + nPath;
+       while (base > exePath && base[-1] != L'\\' && base[-1] != L'/') --base;
+       isWawHost = _wcsicmp(base, L"CoDWaW.exe") == 0;
++      isMw3Host = _wcsicmp(base, L"iw5sp.exe") == 0 || _wcsicmp(base, L"iw5-mod.exe") == 0;
+     }
+-    const int maxAttempts = isWawHost ? 200 : 1;
++    const int maxAttempts = (isWawHost || isMw3Host) ? 200 : 1;
+     for (int attempt = 0; attempt < maxAttempts && !g; ++attempt) {
+       uint8_t* tried = nullptr;
+       for (auto cand : { reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr)), reinterpret_cast<uint8_t*>(kBase) }) {
+@@ -4955,17 +4993,19 @@
+         if (!VirtualQuery(cand, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || *reinterpret_cast<WORD*>(cand) != IMAGE_DOS_SIGNATURE)
+           continue;
+         auto* candNt = reinterpret_cast<IMAGE_NT_HEADERS*>(cand + reinterpret_cast<IMAGE_DOS_HEADER*>(cand)->e_lfanew);
+-        if (resolve_waw_x86(cand, candNt, gAutoWaw)) {
++        if (!isMw3Host && resolve_waw_x86(cand, candNt, gAutoWaw)) {
+           exe = cand;
+           nt = candNt;
+           g = &gAutoWaw;
+           if (attempt > 0) logmsg("WaW image unpacked after %d ms", attempt * 50);
+           break;
+         }
+-        if (attempt == 0 && resolve_mw3_x86(cand, candNt, gAutoMw3)) {
++        if ((attempt == 0 || isMw3Host) && !isWawHost &&
++            resolve_mw3_x86(cand, candNt, gAutoMw3, attempt == 0 || attempt + 1 == maxAttempts)) {
+           exe = cand;
+           nt = candNt;
+           g = &gAutoMw3;
++          if (attempt > 0) logmsg("MW3 image unpacked after %d ms", attempt * 50);
+           break;
+         }
+       }

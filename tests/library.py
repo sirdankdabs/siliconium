@@ -109,12 +109,14 @@ class Library(unittest.TestCase):
         (self.manifest("455130", "bo3") / "bin").mkdir()
         (self.steam / "steamapps/common/bo3/bin/modlauncher.exe").touch()
         library = self.steam_rows()
-        self.assertEqual(len(library), 15)
+        self.assertEqual(len(library), 16)
         self.assertEqual(sum(len(row[2].split(",")) for row in library.values()), len(apps))
         for row in library.values():
             self.assertEqual(row[0], "installed")
             self.assertTrue(all(part.endswith(":installed") for part in row[2].split(",")))
         self.assertEqual(library["bo3"][4], "ModTools:installed")
+        self.assertEqual(library["mw19"][2], "Game:installed")
+        self.assertEqual(self.probe("steam.sh", "gamedir", "2000950").strip(), library["mw19"][1])
         self.assertFalse((self.home / "campaign").exists())
 
     def test_partial_and_external(self):

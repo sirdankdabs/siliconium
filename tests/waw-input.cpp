@@ -86,6 +86,23 @@ static void test_dual_pad_arbitrator() {
   assert(arb.poll(840, pollX, pollW, out));
   assert(!arb.preferWinmm && out.ly == 20000);
 
+  // Static resting trigger already high on a fresh arbitrator must NOT hijack XInput,
+  // while a genuine rising-edge trigger press on a WinMM-only pad switches cleanly.
+  DualPadArbitrator arbTrig;
+  PadSnapshot xIdle{}, wTrig{};
+  wTrig.lt = 255;
+  assert(arbTrig.poll(100, [&](PadSnapshot& d) { d = xIdle; return true; },
+                      [&](PadSnapshot& d) { d = wTrig; return true; }, out));
+  assert(!arbTrig.preferWinmm && out.lt == 0);
+  wTrig.lt = 0;
+  assert(arbTrig.poll(400, [&](PadSnapshot& d) { d = xIdle; return true; },
+                      [&](PadSnapshot& d) { d = wTrig; return true; }, out));
+  assert(!arbTrig.preferWinmm);
+  wTrig.rt = 220;
+  assert(arbTrig.poll(700, [&](PadSnapshot& d) { d = xIdle; return true; },
+                      [&](PadSnapshot& d) { d = wTrig; return true; }, out));
+  assert(arbTrig.preferWinmm && out.rt == 220);
+
   // When no XInput controller exists, WinMM streams immediately without waiting for a button.
   hasX = false;
   xSnap = {};
@@ -193,6 +210,63 @@ static void test_winmm_controllers() {
   s = translate_winmm(gen, rGen);
   assert(s.lx > 32000 && s.ly > 32000 && s.rx < -32000 && s.ry < -32000);
   assert(s.lt == 255 && (s.buttons & (kBtnY | kStart)) == (kBtnY | kStart));
+
+  // 6. Wine XInput-mapped DS4 / DualSense / Switch Pro via WinMM: keeps Sony/Nintendo VID/PID
+  //    but exposes standard 5-axis (X,Y,Z,R,U, no V), 10-button XInput layout.
+  for (uint16_t vid : { uint16_t(0x054Cu), uint16_t(0x057Eu) }) {
+    WinmmCaps wxi{};
+    wxi.vendor = vid;
+    wxi.product = vid == 0x054Cu ? 0x09CCu : 0x2009u;
+    wxi.caps = kCapHasZ | kCapHasR | kCapHasU;  // no V
+    wxi.numAxes = 5;
+    wxi.numButtons = 10;
+    wxi.name = L"Wine joystick driver";
+    assert(is_xinput_winmm_layout(wxi));
+    assert(classify_winmm(wxi) == WinmmFamily::xboxGeneric);
+    WinmmRaw rw{};
+    rw.u = 65535; rw.r = 0;   // RS right + up
+    rw.z = 65535;             // LT via shared Z axis
+    rw.buttons = (1u << 0) | (1u << 7) | (1u << 9);  // A, Start, R3 (Xbox 10-button order)
+    s = translate_winmm(wxi, rw);
+    assert(s.rx > 32000 && s.ry > 32000 && s.lt == 255 && s.rt == 0);
+    assert((s.buttons & (kBtnA | kStart | kRThumb)) == (kBtnA | kStart | kRThumb));
+  }
+
+  // 7. Third-party / licensed / clone wired PS4 USB controller under Wine WinMM:
+  //    szPname is "Wine joystick driver", 6 axes (hasZ|hasR|hasU|hasV), 14 buttons.
+  for (uint16_t vid : { uint16_t(0x0F0Du), uint16_t(0x146Bu), uint16_t(0x20D6u), uint16_t(0x0C12u) }) {
+    WinmmCaps ps4t{};
+    ps4t.vendor = vid;
+    ps4t.product = 0x0001u;
+    ps4t.caps = kCapHasZ | kCapHasR | kCapHasU | kCapHasV;
+    ps4t.numAxes = 6;
+    ps4t.numButtons = 14;
+    ps4t.name = L"Wine joystick driver";
+    assert(classify_winmm(ps4t) == WinmmFamily::sony);
+    WinmmRaw rp{};
+    rp.z = 65535; rp.r = 0;     // RS right + up
+    rp.v = 65535; rp.u = 0;     // L2 full
+    rp.buttons = (1u << 1) | (1u << 6) | (1u << 9) | (1u << 11);  // Cross->A, digital L2, Options->Start, R3
+    s = translate_winmm(ps4t, rp);
+    assert(s.rx > 32000 && s.ry > 32000 && s.lt == 255 && s.rt == 0);
+    assert((s.buttons & (kBtnA | kStart | kRThumb)) == (kBtnA | kStart | kRThumb));
+    assert((s.buttons & (kBack | kLThumb)) == 0);
+  }
+
+  // 8. Unknown 6-axis 12-button generic HID pad must NOT fall into 10-button Xbox layout
+  //    (where L2/R2 bits 6/7 would fire Back/Start and L3/R3 bits 10/11 would be dropped).
+  WinmmCaps gen6{};
+  gen6.vendor = 0x9999u;
+  gen6.caps = kCapHasZ | kCapHasR | kCapHasU | kCapHasV;
+  gen6.numAxes = 6;
+  gen6.numButtons = 12;
+  gen6.name = L"Wine joystick driver";
+  WinmmRaw rg6{};
+  rg6.buttons = (1u << 6) | (1u << 7) | (1u << 10) | (1u << 11);  // digital L2, R2, L3, R3
+  s = translate_winmm(gen6, rg6);
+  assert(s.lt == 255 && s.rt == 255);
+  assert((s.buttons & (kLThumb | kRThumb)) == (kLThumb | kRThumb));
+  assert((s.buttons & (kBack | kStart)) == 0);
 }
 
 static void test_stick_and_menu_helpers() {

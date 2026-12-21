@@ -1742,6 +1742,9 @@ struct SteamTitleRow: View {
         title.isBO7Kronos ? state.bo7Status.folder : (entry?.folder ?? "")
     }
     private var notOwned: Bool { !title.isBO7Kronos && gameState == "missing" && entry?.owned == false }
+    private var isMW19: Bool { title.id == "mw19" }
+    private var mw19MissingGPTK4: Bool { isMW19 && state.iw8Runtime(warzone: false, steamMW19: true) == .needsGPTK4 }
+    private var mw19RuntimeReady: Bool { !isMW19 || state.iw8RuntimeReady(warzone: false, steamMW19: true) }
 
     var body: some View {
         // The details and the buttons side by side, or the buttons under the
@@ -1838,6 +1841,13 @@ struct SteamTitleRow: View {
                         Circle().fill(dotColor).frame(width: 6, height: 6)
                     }
                     Text(statusText).font(.system(size: 11)).opacity(isLaunchingDownload || isCancellingDownload || gameState == "downloading" ? 0.9 : 0.65)
+                    if isMW19, gameState == "installed", mw19RuntimeReady {
+                        Text("· " + state.iw8Description(warzone: false, steamMW19: true))
+                            .font(.system(size: 10)).opacity(0.75)
+                        Image(systemName: "gamecontroller.fill").font(.system(size: 10)).opacity(0.7)
+                            .accessibilityLabel(IW8Preferences.controllers)
+                            .help(IW8Preferences.controllers)
+                    }
                     if gameState == "installed",
                        !resolvedFolder.isEmpty,
                        let driveName = state.steamStorageLabel(for: resolvedFolder) {
@@ -2096,25 +2106,40 @@ struct SteamTitleRow: View {
                     }
                 }
                 if !title.mods.isEmpty { modPicker }
-                let chosenFix = state.steamMod(title)?.id
-                let firstPlayable = title.modes.first {
-                    !isModeMissing($0) && SteamTitle.modeRestriction(title.id, $0.id, fix: chosenFix) == nil
-                }
-                ForEach(title.modes) { mode in
-                    let restriction = SteamTitle.modeRestriction(title.id, mode.id, fix: chosenFix)
-                    let partMissing = isModeMissing(mode)
-                    let prominent = mode.id == firstPlayable?.id
-                    let disabled = restriction != nil || partMissing || state.running != nil || state.progress != nil || state.loggingOutSteam
-                    let helpText = restriction ?? (partMissing ? "\(mode.title) is not downloaded in Steam yet. Press Download the rest to install it." : "")
-                    if prominent {
-                        Button { playSteamMode(mode) } label: { Label(mode.title, systemImage: mode.symbol) }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(disabled)
-                            .help(helpText)
-                    } else {
-                        Button { playSteamMode(mode) } label: { Label(mode.title, systemImage: mode.symbol) }
-                            .disabled(disabled)
-                            .help(helpText)
+                if mw19MissingGPTK4 {
+                    Button {
+                        state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: false, folderPath: entry?.folder)
+                    } label: {
+                        Label("Import GPTK 4…", systemImage: "shippingbox.and.arrow.backward.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .disabled(state.running != nil || state.progress != nil || state.loggingOutSteam)
+                    .accessibilityLabel("Import GPTK 4 for \(title.title)")
+                    .help("Import Apple Game Porting Toolkit 4 (D3DMetal 4) from your Apple Developer .dmg to run \(title.title)")
+                } else {
+                    let chosenFix = state.steamMod(title)?.id
+                    let firstPlayable = title.modes.first {
+                        !isModeMissing($0) && SteamTitle.modeRestriction(title.id, $0.id, fix: chosenFix) == nil
+                    }
+                    ForEach(title.modes) { mode in
+                        let restriction = SteamTitle.modeRestriction(title.id, mode.id, fix: chosenFix)
+                        let partMissing = isModeMissing(mode)
+                        let prominent = mode.id == firstPlayable?.id
+                        let disabled = !mw19RuntimeReady || restriction != nil || partMissing || state.running != nil || state.progress != nil || state.loggingOutSteam
+                        let helpText = !mw19RuntimeReady
+                            ? "Rosetta 2 is required for Call of Duty: Modern Warfare."
+                            : (restriction ?? (partMissing ? "\(mode.title) is not downloaded in Steam yet. Press Download the rest to install it." : ""))
+                        if prominent {
+                            Button { playSteamMode(mode) } label: { Label(mode.title, systemImage: mode.symbol) }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(disabled)
+                                .help(helpText)
+                        } else {
+                            Button { playSteamMode(mode) } label: { Label(mode.title, systemImage: mode.symbol) }
+                                .disabled(disabled)
+                                .help(helpText)
+                        }
                     }
                 }
                 if title.workshop {
@@ -2143,9 +2168,9 @@ struct SteamTitleRow: View {
                     Button("Settings…") {
                         state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: false, folderPath: entry?.folder)
                     }
-                    let readyModes = title.modes.filter {
+                    let readyModes = mw19RuntimeReady ? title.modes.filter {
                         !isModeMissing($0) && SteamTitle.modeRestriction(title.id, $0.id, fix: state.steamMod(title)?.id) == nil
-                    }
+                    } : []
                     let activeMod = state.steamMod(title)
                     if !readyModes.isEmpty {
                         Divider()
@@ -2374,6 +2399,8 @@ struct SteamTitleRow: View {
         }
         switch gameState {
         case "installed":
+            if mw19MissingGPTK4 { return "Downloaded · Import GPTK 4 to play" }
+            if isMW19 && !mw19RuntimeReady { return "Downloaded · Rosetta 2 required" }
             return entry?.owned == false ? "Downloaded · Not in your Steam library" : "Downloaded"
         case "downloading":
             return entry?.downloadProgressText ?? "Downloading in Steam"
@@ -2385,7 +2412,7 @@ struct SteamTitleRow: View {
     }
     private var dotColor: Color {
         switch gameState {
-        case "installed": Color(red: 0.30, green: 0.82, blue: 0.48)
+        case "installed": (isMW19 && !mw19RuntimeReady) ? .orange : Color(red: 0.30, green: 0.82, blue: 0.48)
         case "downloading": Color(red: 0.35, green: 0.75, blue: 1)
         default: notOwned ? .white.opacity(0.20) : .white.opacity(0.35)
         }

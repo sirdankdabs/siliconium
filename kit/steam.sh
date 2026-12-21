@@ -288,6 +288,7 @@ bo3 311210:Game
 iw 292730:Game
 mwr 393080:Campaign 393100:Multiplayer
 wwii 476600:Campaign 476620:Multiplayer
+mw19 2000950:Game
 EOF
 }
 # a game's Steam apps (numbers only), the main one first
@@ -1778,6 +1779,15 @@ logout)
       logout_errors+=("could not inspect user.reg")
       ;;
   esac
+
+  # Also clear any synced Steam auto-login keys in MW2019's isolated Steam prefixes.
+  for mw19_steam_pfx in "$home/prefix-mw19-steam-native" "$home/prefix-mw19-steam-crossarch"; do
+    if [ -f "$mw19_steam_pfx/user.reg" ] && [ ! -L "$mw19_steam_pfx/user.reg" ]; then
+      if ! reset_steam_user_reg_offline "$mw19_steam_pfx/user.reg"; then
+        logout_errors+=("could not reset Steam registry keys in $(basename -- "$mw19_steam_pfx")/user.reg")
+      fi
+    fi
+  done
 
   # Post-verification (H3): confirm absent auth files, clean config.vdf, and flushed user.reg values.
   verify_out=""

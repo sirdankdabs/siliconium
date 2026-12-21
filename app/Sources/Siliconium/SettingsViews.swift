@@ -107,15 +107,19 @@ private struct IW8RuntimeControls: View {
     @EnvironmentObject var state: AppState
     @Binding var preferences: IW8Preferences
     let warzone: Bool
+    var steamMW19: Bool = false
     @State private var showGraphicsConfig = false
 
     private var macOSMajor: Int { ProcessInfo.processInfo.operatingSystemVersion.majorVersion }
     private var supportsMetal4: Bool { macOSMajor >= 27 }
+    private var usesCrossArch: Bool {
+        (preferences.engine == .crossarch
+            || (preferences.engine == .auto && ((warzone && state.snapshot.iw8IsV138) || (!warzone && steamMW19))))
+            && state.snapshot.iw8CrossArchKit
+    }
     private var automaticMetal: Int {
         // Reflect the pending picker choice, including a fallback to Rosetta.
-        let useCrossArch = (preferences.engine == .crossarch || (warzone && preferences.engine == .auto && state.snapshot.iw8IsV138))
-            && state.snapshot.iw8CrossArchKit
-        let runtime: IW8Runtime = useCrossArch ? .crossarch : .rosetta
+        let runtime: IW8Runtime = usesCrossArch ? .crossarch : .rosetta
         return runtime.automaticMetal(macOS: macOSMajor, warzone: warzone,
                                       isVerdansk: state.snapshot.iw8IsVerdansk,
                                       isV138: warzone && state.snapshot.iw8IsV138)
@@ -125,9 +129,11 @@ private struct IW8RuntimeControls: View {
     var body: some View {
         Section("Engine and graphics") {
             Picker("Engine", selection: $preferences.engine) {
-                Text(warzone ? "Automatic" : "Automatic (Rosetta 2)").tag(IW8Preferences.Engine.auto)
+                Text(warzone ? "Automatic"
+                     : (steamMW19 && state.snapshot.iw8CrossArchKit ? "Automatic (CrossArch · Wine 12)" : "Automatic (Rosetta 2)"))
+                    .tag(IW8Preferences.Engine.auto)
                 Text("Rosetta 2 · Wine 11").tag(IW8Preferences.Engine.rosetta)
-                Text("CrossArch · Wine 12 (experimental)").tag(IW8Preferences.Engine.crossarch)
+                Text(steamMW19 ? "CrossArch · Wine 12" : "CrossArch · Wine 12 (experimental)").tag(IW8Preferences.Engine.crossarch)
                     .disabled(!supportsMetal4)
                 if warzone {
                     Text("FEX + Mullion · v1.38 / v1.44").tag(IW8Preferences.Engine.fex)
@@ -144,7 +150,7 @@ private struct IW8RuntimeControls: View {
                 Text(warzone ? "CrossArch needs macOS 27+ and a full GPTK 4 import. Siliconium will use Automatic instead."
                              : "CrossArch needs macOS 27+ and a full GPTK 4 import. Siliconium will try Rosetta 2 instead.").foregroundStyle(.orange)
             }
-            if !warzone && preferences.engine == .crossarch && state.snapshot.iw8CrossArchKit {
+            if !warzone && usesCrossArch {
                 Picker("Frame buffering", selection: $preferences.mw19Buffering) {
                     Text("Automatic").tag(IW8Preferences.Buffering.automatic)
                     Text("2 buffers").tag(IW8Preferences.Buffering.double)
@@ -178,6 +184,11 @@ private struct IW8RuntimeControls: View {
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             } else if warzone && state.snapshot.iw8IsVerdansk && !legacy && state.snapshot.iw8CrossArchKit {
                 Text("Automatic uses Rosetta 2. For a faster start on Verdansk 1.44.0.10435696 with GPTK 4.0b4, choose CrossArch and leave the GPTK 4 renderer on Automatic.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            } else if !warzone && steamMW19 && !legacy {
+                Text(state.snapshot.iw8CrossArchKit
+                     ? "Automatic uses Wine 12 ARM64 CrossArch + GPTK 4 (Metal 3) with Metal Direct scanout on macOS 27+. Choose DLSS in the game to use MetalFX Temporal where available."
+                     : "Automatic uses Rosetta 2 and Wine 11. On macOS 27+ with a full GPTK 4 import, Automatic uses Wine 12 ARM64 CrossArch + Direct scanout.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             } else if !legacy {
                 Text(warzone ? "With GPTK 4, Automatic uses Rosetta 2 and Wine 11 (or CrossArch Metal 3 on v1.38 for macOS 27+). Without GPTK 4, driverless v1.38 / v1.44 can use FEX + Mullion. Choose DLSS in the game to use MetalFX Temporal where available."
@@ -928,7 +939,7 @@ struct SteamTitleSettingsView: View {
                     BO7GPTK4Card(compact: true)
                 }
             } else if target.id == "mw19" {
-                IW8RuntimeControls(preferences: $iw8, warzone: false)
+                IW8RuntimeControls(preferences: $iw8, warzone: false, steamMW19: !target.isOffline)
             } else if target.id == "coldwar" {
                 ColdWarRuntimeControls(graphics: $coldWarGraphics)
             } else if target.id == "bo6" {
@@ -1089,7 +1100,7 @@ struct SteamTitleSettingsView: View {
                                 close()
                             }
                         } message: {
-                            Text("This resets per-game settings and moves both Wine prefixes, their profiles, engines, logs and caches to the Trash. Siliconium keeps your game folder and GPTK 4 import.")
+                            Text("This resets per-game settings and moves the MW2019 Wine prefixes, their profiles, engines, logs and caches to the Trash. Siliconium keeps your game files, Steam installation and GPTK 4 import.")
                         }
                 }
             } else if target.id == "coldwar" {
@@ -1410,7 +1421,8 @@ struct LogView: View {
             ("mw4", [("crossarch", "prefix-mw4-crossarch")]),
             ("bo7", [("rosetta", "prefix-bo7-native"), ("crossarch", "prefix-bo7-crossarch"), ("fex", "prefix-bo7-fex")]),
             ("bo6", [("crossarch", "prefix-bo6-crossarch")]),
-            ("mw19", [("rosetta", "prefix-mw19-native"), ("crossarch", "prefix-mw19-crossarch")]),
+            ("mw19", [("rosetta", "prefix-mw19-native"), ("crossarch", "prefix-mw19-crossarch"),
+                      ("steam-rosetta", "prefix-mw19-steam-native"), ("steam-crossarch", "prefix-mw19-steam-crossarch")]),
             ("iw8", [("rosetta", "prefix-iw8"), ("crossarch", "prefix-iw8-crossarch"),
                      ("144", "prefix-iw8-144"), ("144-ca", "prefix-iw8-crossarch-144"),
                      ("fex", "prefix-iw8-fex"), ("144-fex", "prefix-iw8-fex-144")]),

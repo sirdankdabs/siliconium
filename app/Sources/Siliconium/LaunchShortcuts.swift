@@ -559,6 +559,7 @@ enum LaunchCommandParser {
 
     private static func normalizeSteamMode(_ raw: String?, game: String) -> String {
         if game == "bo7" { return "kronos" }
+        if game == "mw19" { return "play" }
         switch raw?.lowercased() {
         case "mp", "multiplayer": return "mp"
         case "zm", "zombies": return "zm"
@@ -1222,7 +1223,9 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
 
         // Steam Library downloaded games
         let steamReady = SteamTitle.catalog.filter {
-            $0.isBO7Kronos ? state.bo7Status.installed : state.steamLibrary[$0.id]?.state == "installed"
+            if $0.isBO7Kronos { return state.bo7Status.installed }
+            guard state.steamLibrary[$0.id]?.state == "installed" else { return false }
+            return $0.id != "mw19" || state.iw8RuntimeReady(warzone: false, steamMW19: true)
         }
         if !steamReady.isEmpty {
             if !menu.items.isEmpty { menu.addItem(.separator()) }

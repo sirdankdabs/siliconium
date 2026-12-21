@@ -89,10 +89,11 @@ echo 'PASS MW19 checks prefix directories and replaces private copies without fo
   mw19_gptk4_ca_fw="$mw19_gptk4_dir/CrossArchitecture.framework"
   mw19_ca_overlay="$base"
   game="$tmp/ModernWarfare.exe"
+  steam_game="$tmp/ModernWarfare-steam.exe"
   archive="$home/cache/bo7-crossarch-downloads/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
   mkdir -p "$kit/tools" "$kit/payload/mw19" "${archive%/*}" "$mw19_gptk4_fw" "$mw19_gptk4_ca_fw" \
     "$mw19_gptk4_dir"/{external,wine/aarch64-unix,wine/aarch64-windows}
-  touch "$game" "$tmp/other.exe" "$mw19_gptk4_dir/external/libd3dshared.dylib" \
+  touch "$game" "$steam_game" "$tmp/other.exe" "$mw19_gptk4_dir/external/libd3dshared.dylib" \
     "$mw19_gptk4_dir/wine/aarch64-unix/libcrossarchitecture.so" \
     "$mw19_gptk4_dir/wine/aarch64-windows/"{libcrossarchitecture,d3d12}.dll
   cp "$delta" "$kit/payload/mw19/"
@@ -102,6 +103,8 @@ echo 'PASS MW19 checks prefix directories and replaces private copies without fo
 sil_digest_file() (
   if [ "$1" -ef "$game" ]; then
     echo f2db05ac8b69e6a4042c896a8cabe03b3074e2df72cf610de606b76f6bdd192a
+  elif [ "$1" -ef "$steam_game" ]; then
+    echo f9d5ea88b4537e2e5eb4ada4f678362e5689698e7a76bd0ea80c74fe15dd9b8b
   else
     . "$source_kit/tools/digest.sh"
     sil_digest_file "$1"
@@ -144,6 +147,8 @@ SH
   cmp "$base" "$output"
   mw19_ensure_crossarch_engine "$tmp/other.exe"
   cmp "$base" "$output"
+  mw19_ensure_crossarch_engine "$steam_game"
+  test "$(/usr/bin/shasum -a 256 < "$output" | awk '{print $1}')" = "$sil_mw19_context_kernel"
   ln -s "$game" "$tmp/linked.exe"
   mw19_ensure_crossarch_engine "$tmp/linked.exe"
   cmp "$base" "$output"

@@ -43,7 +43,7 @@ Run `bash tests/plutonium-setup.sh` and `/usr/bin/python3 -B tests/setup-note.py
 
 For a compatible retail build, select IW-Pad, connect one controller and launch Campaign or Zombies. Under **World at War settings → Controller → IW-Pad button icons**, test Automatic, Xbox and PlayStation across launches. Check an interaction hint, switch to keyboard and back, and check again after a map change. The keyboard should show the actual configured key. The controller should show a button image. Confirm the selected family in `iw-pad-waw.log` after exit. Multiplayer and builds with native controller support should keep their usual input path.
 
-Run `bash tests/compatibility.sh` to check adapter selection, installation and removal. Rebuild the bundled 32-bit adapter with `bash kit/patches/build-iw-pad.sh` using MinGW-w64 GCC 16. The script verifies the pinned IW-Pad v0.1.3 archive and applies the MW3, WaW and CoD1 patches in order.
+Run `bash tests/compatibility.sh` to check adapter selection, installation and removal. Rebuild the bundled 32-bit and 64-bit adapters (`iw-pad32-auto.dll` and `iw-pad64-auto.dll`) with `bash kit/patches/build-iw-pad.sh` using MinGW-w64 GCC 16. The script verifies the pinned IW-Pad v0.1.3 archive and applies the MW3, WaW and CoD1 patches in order.
 
 ## Crash reports
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.6.4
+
+### Steam Library: Modern Warfare (2019)
+
+- **Modern Warfare (2019) on Steam (Online supported):** Added MW2019 to the Steam Library with online play supported, using Wine 12 ARM64 CrossArch, Apple GPTK 4, MetalFX, and Direct scanout by default on macOS 27+ (Rosetta 2 fallback on macOS 15-26).
+- **Isolated Steam & Ricochet setup:** Includes Ricochet driver support, automatic Steam Client Service sync, and saved Steam sign-in without modifying game files or game memory, plus an anti-cheat risk notice.
+- **MW2019 stability & mic toggle:** Added CrossArch crash fixes, startup retry, and an **Allow microphone input** option in settings (off by default to keep Direct scanout active).
+
+### Classic Games & Controllers
+
+- **Universal 64-bit & 32-bit IW-Pad:** Expanded controller support across 64-bit and 32-bit MW3 and MW2, IW4X SP, CoD 2, United Offensive, and World at War (Steam and Own Files).
+- **MW3 bindings & third-party pads:** Automatically restores MW3 controller bindings when reset by `config.cfg`, improves trigger switching, and adds support for third-party USB PS4 and generic 6-axis controllers.
+- **Controller focus reliability:** Enabled PlayStation/Nintendo SDL HIDAPI drivers and background joystick input by default so USB and Bluetooth controllers stay responsive across Steam and game window switches.
+
 ## 1.6.3
 
 ### DX12 & Runtime

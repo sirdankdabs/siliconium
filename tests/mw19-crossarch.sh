@@ -10,11 +10,14 @@ sed -n \
 . "$tmp/functions.sh"
 mw19_has_gptk4_crossarch() { return 0; }
 test "$(MW19_ENGINE=auto mw19_resolve_engine)" = rosetta
+test "$(mw19_steam_mode=1 MW19_ENGINE=auto mw19_resolve_engine)" = crossarch
+test "$(mw19_steam_mode=1 MW19_ENGINE=rosetta mw19_resolve_engine)" = rosetta
 test "$(MW19_ENGINE=rosetta mw19_resolve_engine)" = rosetta
 test "$(MW19_ENGINE=arm64 mw19_resolve_engine)" = crossarch
 mw19_has_gptk4_crossarch() { return 1; }
+test "$(mw19_steam_mode=1 MW19_ENGINE=auto mw19_resolve_engine)" = rosetta
 test "$(MW19_ENGINE=crossarch mw19_resolve_engine)" = rosetta
-echo 'PASS MW19 ARM64 selection and Rosetta fallback'
+echo 'PASS MW19 ARM64 selection, Steam CrossArch default, and Rosetta fallback'
 (
   sed -n '/^die() {/p; /^mw19_crossarch_result() {/,/^}/p' "$kit/mw19.sh" > "$tmp/result.sh"
   . "$tmp/result.sh"
@@ -124,8 +127,8 @@ MW19_D3DM_FLUSH_POS_INF_TO_NAN=0 MW19_D3DM_SAMPLE_NAN_TO_ZERO=0 check_metal 0:3:
 MW19_D3DM_POSITION_INVARIANCE=0 check_metal 0:3:1:1:1:0:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.fnf1.os26C62 gotg.exe
 MW19_FLUSH_FRAG_NAN=0 check_metal 0:3:1:1:1:1:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf0.os26C62 MW19-Siliconium-CA
 MW19_D3DM_POSITION_INVARIANCE=0 MW19_FLUSH_FRAG_NAN=0 check_metal 0:3:1:1:1:0:0 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.fnf0.os26C62 MW19-Siliconium-CA
-MW19_D3DM_EXE_OVERRIDE=custom.exe check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.ovcustomexe.os26C62 custom.exe
-MW19_D3DM_POSITION_INVARIANCE=0 MW19_D3DM_EXE_OVERRIDE=custom.exe check_metal 0:3:1:1:1:0:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.ovcustomexe.os26C62 custom.exe
+MW19_D3DM_EXE_OVERRIDE=custom.exe check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.ovcustomexe_464de0.os26C62 custom.exe
+MW19_D3DM_POSITION_INVARIANCE=0 MW19_D3DM_EXE_OVERRIDE=custom.exe check_metal 0:3:1:1:1:0:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi0.ovcustomexe_464de0.os26C62 custom.exe
 AIR_DISCARD_FRAGMENT_NORETURN=1 METALFE_EARLY_REASSOCIATE=1 LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF=1 \
   check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.os26C62 gotg.exe
 MW19_AGX3_HOIST=1 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.hoist1.os26C62 gotg.exe
@@ -245,12 +248,13 @@ eng="$tmp/engine"
 mkdir -p "$eng/lib/wine/aarch64-windows"
 touch "$eng/lib/wine/aarch64-windows/"{ntdll,libcrossarchitecture}.dll
 mkdir -p "$eng/lib/wine/aarch64-unix" "$eng/lib/external/CrossArchitecture.framework"
-touch "$tmp/mw" "$tmp/wz" "$tmp/wz138" "$eng/lib/wine/aarch64-unix/libcrossarchitecture.so" "$eng/lib/external/CrossArchitecture.framework/CrossArchitecture"
+touch "$tmp/mw" "$tmp/mw_steam" "$tmp/wz" "$tmp/wz138" "$eng/lib/wine/aarch64-unix/libcrossarchitecture.so" "$eng/lib/external/CrossArchitecture.framework/CrossArchitecture"
 sil_digest_file() {
   case "${1##*/}" in
     ntdll.dll) echo "${wine_override:-a05f032e31980a075d7dad18b6b33132ef88fcdf21124ea89ca7048591d03208}" ;;
     libcrossarchitecture.dll) echo ac9f3084ebac6506b8712608d78b3bb4afe198edd393106d74df9a09ba3d8144 ;;
     mw) echo f2db05ac8b69e6a4042c896a8cabe03b3074e2df72cf610de606b76f6bdd192a ;;
+    mw_steam) echo f9d5ea88b4537e2e5eb4ada4f678362e5689698e7a76bd0ea80c74fe15dd9b8b ;;
     wz) echo 742af29b060f94c3ff22b8c638455f927721836aee4c6b80f3525c2e633db997 ;;
     wz138) echo da42a3b63632a3cfb1a111044e800c1c436a581bdac1cc2ca2e2885d4711a3e8 ;;
     libcrossarchitecture.so) echo 66bbc0c74a120be7dd4b15f42e73508127dfedfd0dd72deb0d104e817f9d1a33 ;;
@@ -258,7 +262,10 @@ sil_digest_file() {
   esac
 }
 test "$(sil_iw8_crossarch_abi mw167 "$tmp/mw" "$eng")" = mw167
+test "$(sil_iw8_crossarch_abi mw167 "$tmp/mw_steam" "$eng")" = mw167
 test "$(wine_override=4b8ce816a6bd1d9845366104b3f49fbc7749d019a1976876cbdc24dbec1fe8ac sil_iw8_crossarch_abi mw167 "$tmp/mw" "$eng")" = mw167
+test "$(wine_override=4b8ce816a6bd1d9845366104b3f49fbc7749d019a1976876cbdc24dbec1fe8ac sil_iw8_crossarch_abi mw167 "$tmp/mw_steam" "$eng")" = mw167
+test -z "$(override=changed sil_iw8_crossarch_abi mw167 "$tmp/mw_steam" "$eng")"
 test "$(sil_iw8_crossarch_abi wz144 "$tmp/wz" "$eng")" = wz144
 test "$(sil_iw8_crossarch_abi wz138 "$tmp/wz138" "$eng")" = wz138
 test -z "$(sil_iw8_crossarch_abi wz138 "$tmp/wz" "$eng")"
@@ -409,3 +416,180 @@ EOF
   mw19_ca_check 0 SIL_IW8_CA_ABI=wz138 SIL_MIC_CAPTURE=0
   echo 'PASS MW19 & IW8-Mod CoreAudio eCapture guard (IW8-Mod default MP voice ON preserved, SIL_MIC_CAPTURE=0 force-suppress)'
 fi
+
+# Verify MW2019 Steam Library mode: driver selection (brynhildr.sys & Randgrid.sys),
+# Steam prefix bridge (symlinks, MachineGuid, HKCU Valve\Steam sync, ActiveProcess reset,
+# signed-out clearing, cache hit, prefix-steam preservation), and mw19_stop Steam prefixes.
+(
+  sed -n \
+    '/^die() {/p; /^step() {/p; /^mw19_find_file_ci() {/,/^}/p; /^mw19_detect_driver_name_explicit() {/,/^}/p; /^mw19_select_driver() {/,/^}/p; /^mw19_detect_driver_name() {/,/^}/p; /^mw19_start_ca_wineserver() {/,/^}/p; /^mw19_stop_wineserver() {/,/^}/p; /^mw19_steam_prepare_prefix() {/,/^}/p; /^mw19_stop() {/,/^}/p' \
+    "$kit/mw19.sh" > "$tmp/steam-mw19.sh"
+  . "$kit/tools/dx12-common.sh"
+  . "$tmp/steam-mw19.sh"
+
+  # 1. Driver selection & service name detection (Steam 1.67, Randgrid, and dual-driver folders)
+  d_steam="$tmp/drv-steam"
+  mkdir -p "$d_steam"
+  touch "$d_steam/brynhildr.sys" "$d_steam/steam_api64.dll"
+  printf '"InstallScript" { "Run Process" { "service" "atvi-brynhildr_steam_iw8" } }\n' > "$d_steam/InstallScript_2000950.VDF"
+  test "$(mw19_select_driver "$d_steam")" = "$d_steam/brynhildr.sys"
+  test "$(mw19_detect_driver_name "$d_steam" brynhildr.sys)" = "atvi-brynhildr_steam_iw8"
+
+  d_rand="$tmp/drv-rand"
+  mkdir -p "$d_rand"
+  touch "$d_rand/Randgrid.sys"
+  test "$(mw19_select_driver "$d_rand")" = "$d_rand/Randgrid.sys"
+  test "$(mw19_detect_driver_name "$d_rand" Randgrid.sys)" = "atvi-randgrid_sr"
+
+  d_both_rand="$tmp/drv-both-rand"
+  mkdir -p "$d_both_rand"
+  touch "$d_both_rand/brynhildr.sys" "$d_both_rand/Randgrid.sys"
+  printf 'dummy\0atvi-randgrid_sr\0dummy' > "$d_both_rand/bootstrap.data.bin"
+  test "$(mw19_select_driver "$d_both_rand")" = "$d_both_rand/Randgrid.sys"
+  test "$(mw19_detect_driver_name "$d_both_rand" Randgrid.sys)" = "atvi-randgrid_sr"
+
+  d_both_bryn="$tmp/drv-both-bryn"
+  mkdir -p "$d_both_bryn"
+  touch "$d_both_bryn/brynhildr.sys" "$d_both_bryn/Randgrid.sys"
+  printf 'dummy\0atvi-brynhildr_steam_iw8\0dummy' > "$d_both_bryn/bootstrap.data.bin"
+  test "$(mw19_select_driver "$d_both_bryn")" = "$d_both_bryn/brynhildr.sys"
+  test "$(mw19_detect_driver_name "$d_both_bryn" brynhildr.sys)" = "atvi-brynhildr_steam_iw8"
+
+  # 2. Steam prefix bridge (symlinks + DPAPI MachineGuid + HKCU Valve\Steam + signed-out sync)
+  home="$tmp/steam-bridge-home"
+  src_pfx="$home/prefix-steam"
+  dst_pfx="$home/prefix-mw19-steam-native"
+  ext_drv="$tmp/fake-ext-drive"
+  mkdir -p "$home/logs" "$ext_drv" \
+    "$src_pfx/drive_c/Program Files (x86)/Steam/config" \
+    "$src_pfx/drive_c/Program Files (x86)/Common Files/Steam" \
+    "$src_pfx/drive_c/users/crossover/AppData/Local/Steam" \
+    "$src_pfx/dosdevices" \
+    "$dst_pfx/drive_c/users/player1" \
+    "$dst_pfx/dosdevices"
+  printf 'steam-exe\n' > "$src_pfx/drive_c/Program Files (x86)/Steam/Steam.exe"
+  printf 'steam-svc\n' > "$src_pfx/drive_c/Program Files (x86)/Common Files/Steam/steamservice.exe"
+  printf 'refresh-token\n' > "$src_pfx/drive_c/users/crossover/AppData/Local/Steam/local.vdf"
+  ln -s "$ext_drv" "$src_pfx/dosdevices/e:"
+  cat > "$src_pfx/system.reg" <<'SYSREG'
+WINE REGISTRY Version 2
+
+[Software\\Microsoft\\Cryptography] 1700000000
+"MachineGuid"="11111111-2222-3333-4444-555555555555"
+
+[Software\\Wow6432Node\\Valve\\Steam] 1700000000
+"InstallPath"="C:\\Program Files (x86)\\Steam"
+
+[Software\\Wow6432Node\\Valve\\SteamService] 1700000000
+"installpath_default"="C:\\Program Files (x86)\\Steam"
+"Version"=hex(b):22,ed,22,6b,00,00,00,00
+
+[System\\ControlSet001\\Services\\Steam Client Service] 1700000000
+"DisplayName"="Steam Client Service"
+"ImagePath"=str(2):"\"C:\\Program Files (x86)\\Common Files\\Steam\\steamservice.exe\" /RunAsService"
+"Start"=dword:00000003
+"Type"=dword:00000010
+
+[Software\\Wine\\Drives] 1700000000
+"e:"="hd"
+SYSREG
+  cat > "$src_pfx/user.reg" <<'USRREG'
+WINE REGISTRY Version 2
+
+[Software\\Valve\\Steam] 1700000000
+"AutoLoginUser"="testplayer"
+"RememberPassword"=dword:00000001
+"Language"="english"
+"RunningAppID"=dword:00001234
+
+[Software\\Valve\\Steam\\ActiveProcess] 1700000000
+"ActiveUser"=dword:00009999
+"pid"=dword:00004321
+USRREG
+  cp "$src_pfx/system.reg" "$tmp/src-sys.orig"
+  cp "$src_pfx/user.reg" "$tmp/src-usr.orig"
+
+  fake_wine="$tmp/fake-steam-wine"
+  fake_ws="$tmp/fake-steam-ws"
+  reg_calls="$tmp/steam-reg-calls"
+  captured_reg="$tmp/captured-steam.reg"
+  cat > "$fake_wine" <<WINE
+#!/bin/bash
+printf '%s\n' "\$*" >> "$reg_calls"
+cp "\$WINEPREFIX/drive_c/mw19-steam-sync.reg" "$captured_reg"
+exit 0
+WINE
+  cat > "$fake_ws" <<'WS'
+#!/bin/bash
+exit 0
+WS
+  chmod +x "$fake_wine" "$fake_ws"
+  : > "$reg_calls"
+
+  mw19_steam_prepare_prefix "$dst_pfx" rosetta "$fake_wine" "$fake_ws" "$home/logs/mw19-steam-wineboot.log"
+  test -L "$dst_pfx/drive_c/Program Files (x86)/Steam"
+  test "$(readlink "$dst_pfx/drive_c/Program Files (x86)/Steam")" = "$src_pfx/drive_c/Program Files (x86)/Steam"
+  test -L "$dst_pfx/drive_c/Program Files (x86)/Common Files/Steam"
+  test "$(readlink "$dst_pfx/drive_c/Program Files (x86)/Common Files/Steam")" = "$src_pfx/drive_c/Program Files (x86)/Common Files/Steam"
+  test -L "$dst_pfx/drive_c/users/player1/AppData/Local/Steam"
+  test "$(readlink "$dst_pfx/drive_c/users/player1/AppData/Local/Steam")" = "$src_pfx/drive_c/users/crossover/AppData/Local/Steam"
+  test -L "$dst_pfx/dosdevices/e:"
+  test "$(readlink "$dst_pfx/dosdevices/e:")" = "$ext_drv"
+  test ! -e "$dst_pfx/drive_c/mw19-steam-sync.reg"
+  test "$(wc -l < "$reg_calls")" -eq 1
+  grep -Fq '"MachineGuid"="11111111-2222-3333-4444-555555555555"' "$captured_reg"
+  grep -Fq '[HKEY_LOCAL_MACHINE\Software\Wow6432Node\Valve\SteamService]' "$captured_reg"
+  grep -Fq '[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\Steam Client Service]' "$captured_reg"
+  grep -Fq '"ImagePath"=hex(2):22,00,43,00,3a,00,5c,00' "$captured_reg"
+  ! grep -Fq 'str(2):' "$captured_reg"
+  grep -Fq '"e:"="hd"' "$captured_reg"
+  grep -Fq '"AutoLoginUser"="testplayer"' "$captured_reg"
+  grep -Fq '"RememberPassword"=dword:00000001' "$captured_reg"
+  grep -Fq '"pid"=dword:00000000' "$captured_reg"
+  ! grep -Fq 'RunningAppID' "$captured_reg"
+  ! grep -Fq '00004321' "$captured_reg"
+  cmp "$tmp/src-sys.orig" "$src_pfx/system.reg"
+  cmp "$tmp/src-usr.orig" "$src_pfx/user.reg"
+  test "$(cat "$src_pfx/drive_c/users/crossover/AppData/Local/Steam/local.vdf")" = "refresh-token"
+
+  # Second call with identical prefix-steam state must hit SHA-256 cache (0 extra regedit calls).
+  mw19_steam_prepare_prefix "$dst_pfx" rosetta "$fake_wine" "$fake_ws" "$home/logs/mw19-steam-wineboot.log"
+  test "$(wc -l < "$reg_calls")" -eq 1
+
+  # After sign-out in prefix-steam, prepare_prefix must detect the change and re-sync cleared keys.
+  cat > "$src_pfx/user.reg" <<'USRREG2'
+WINE REGISTRY Version 2
+
+[Software\\Valve\\Steam] 1700000001
+"AutoLoginUser"=""
+"RememberPassword"=dword:00000000
+USRREG2
+  mw19_steam_prepare_prefix "$dst_pfx" rosetta "$fake_wine" "$fake_ws" "$home/logs/mw19-steam-wineboot.log"
+  test "$(wc -l < "$reg_calls")" -eq 2
+  ! grep -Fq '"testplayer"' "$captured_reg"
+  grep -Fq '"RememberPassword"=dword:00000000' "$captured_reg"
+
+  # 3. mw19_stop stops Steam MW19 prefixes as well as Own Files prefixes.
+  mw19_ca_prefix="$home/prefix-mw19-crossarch"
+  mw19_prefix="$home/prefix-mw19-native"
+  mw19_steam_ca_prefix="$home/prefix-mw19-steam-crossarch"
+  mw19_steam_prefix="$home/prefix-mw19-steam-native"
+  mw19_ca_engine="$home/cache/mw19-crossarch-engine"
+  mw19_engine="$home/cache/mw19-native-engine"
+  mkdir -p "$mw19_steam_ca_prefix" "$mw19_ca_engine/bin" "$mw19_engine/bin"
+  stop_log="$tmp/steam-mw19-stops"
+  : > "$stop_log"
+  cat > "$mw19_ca_engine/bin/wineserver" <<SH
+#!/bin/bash
+printf 'ca:%s:%s\n' "\$WINEPREFIX" "\$*" >> "$stop_log"
+SH
+  cat > "$mw19_engine/bin/wineserver" <<SH
+#!/bin/bash
+printf 'ros:%s:%s\n' "\$WINEPREFIX" "\$*" >> "$stop_log"
+SH
+  chmod +x "$mw19_ca_engine/bin/wineserver" "$mw19_engine/bin/wineserver"
+  SIL_DISPLAYMODE_BIN=/nonexistent mw19_stop
+  grep -Fxq "ca:$mw19_steam_ca_prefix:-k" "$stop_log"
+  grep -Fxq "ros:$mw19_steam_prefix:-k" "$stop_log"
+)
+echo 'PASS MW19 Steam Library driver selection, prefix bridge, registry sync, and stop coverage'

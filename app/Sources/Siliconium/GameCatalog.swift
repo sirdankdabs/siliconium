@@ -383,7 +383,7 @@ struct SteamTitle: Identifiable {
     /// Classic, WaW, MW2 and MW3 campaigns: one fix for all supported titles
     static let iwPad = Mod(id: "iwpad", title: "IW-Pad", parts: "Campaign",
         about: "Real controller support for the campaign (analog sticks, console aim assist, Xbox/PlayStation button prompts, menu navigation, and sensitivity/deadzone settings under Options > Controls > Look) in place of Siliconium's keyboard-and-mouse controller mapping; keyboard and mouse keep working. Supports wired and Bluetooth controllers (Xbox, PlayStation, Nintendo Switch, 8BitDo, Logitech and generic XInput/DirectInput pads) on CoD1 (1.1/1.5), United Offensive (1.41), CoD2 (1.3), 64-bit/32-bit MW2 & MW3, and all 32-bit World at War Campaign & Zombies builds (1.0–1.7, Steam & Offline). Multiplayer uses its own input path. Siliconium downloads it from its GitHub release the first time and takes its files out of the game's folder when the game quits.",
-        source: "https://github.com/GalvarinoDev/IW-Pad", license: "GPL-3.0 (by GalvarinoDev, adapted for WaW/MW3 x86 by Siliconium)")
+        source: "https://github.com/GalvarinoDev/IW-Pad", license: "GPL-3.0 (by GalvarinoDev, universal x86/x64 controller adapter by Siliconium)")
 
     /// Modern Warfare 2 (2009) Steam: Modern Warfare 2 Enhanced (github.com/stxlvn/mw2_enhanced)
     static let mw2Enhanced = Mod(id: "mw2enhanced", title: "MW2 Enhanced", parts: "Campaign",
@@ -489,6 +489,11 @@ struct SteamTitle: Identifiable {
               colors: [Color(red: 0.62, green: 0.55, blue: 0.36), Color(red: 0.16, green: 0.14, blue: 0.08)],
               known: "Loading a campaign mission takes about 2-3 minutes. The first time Multiplayer or Nazi Zombies opens, Activision's license appears in the game.",
               modes: [.init(id: "sp", title: "Campaign", exe: "s2_sp64_ship.exe"), .init(id: "mp", title: "Multiplayer", exe: "s2_mp64_ship.exe"), .init(id: "zm", title: "Nazi Zombies", exe: "s2_mp64_ship.exe")]),
+        .init(id: "mw19", title: "Call of Duty: Modern Warfare", year: "2019", badge: "MW19",
+              colors: [Color(red: 0.22, green: 0.48, blue: 0.62), Color(red: 0.04, green: 0.10, blue: 0.16)],
+              avoid: "Online anti-cheat risk: running Ricochet under Wine on macOS is unsupported and can trigger shadowbans or account bans. Steam mode keeps game memory unmodified by default, but test with a secondary account first.",
+              known: "Uses Wine 12 ARM64 CrossArch + Apple GPTK 4 + Direct scanout on macOS 27+ (falls back to Rosetta 2 on macOS 15-26). Uses an isolated Wine prefix with Ricochet driver hosting and shaders. Let shaders finish installing on the menu, and choose No if asked for optimal settings.",
+              modes: [.init(id: "play", title: "Play", exe: "ModernWarfare.exe")]),
         .init(id: "bo7", title: "Call of Duty: Black Ops 7", year: "2025", badge: "BO7",
               colors: [Color(red: 0.96, green: 0.36, blue: 0.08), Color(red: 0.14, green: 0.05, blue: 0.02)],
               known: "Automatic uses Wine 12 ARM64 on compatible Macs and falls back to Rosetta 2. Adjust MetalFX and frame generation in Settings.",
@@ -1434,10 +1439,13 @@ enum IW8Runtime: Equatable {
 
     static func resolve(_ settings: [String: String], warzone: Bool, hasDriver: Bool,
                         nativeKit: Bool, crossArchKit: Bool,
-                        buildFamily: IW8BuildFamily = .unknown) -> Self {
+                        buildFamily: IW8BuildFamily = .unknown,
+                        steamMW19: Bool = false) -> Self {
         let engine = IW8Preferences(settings, warzone: warzone).engine
         if engine == .crossarch && crossArchKit { return .crossarch }
-        if warzone && engine == .auto && buildFamily == .v138 && crossArchKit { return .crossarch }
+        if engine == .auto && crossArchKit && ((warzone && buildFamily == .v138) || (!warzone && steamMW19)) {
+            return .crossarch
+        }
         if nativeKit && engine != .fex && engine != .legacy { return .rosetta }
         guard warzone && !hasDriver else { return .needsGPTK4 }
         return settings["IW8MOD_FEX"] != "0" && engine != .rosetta && engine != .legacy ? .fex : .legacy
@@ -1478,13 +1486,16 @@ enum IW8Runtime: Equatable {
         return macOS >= 27 ? 4 : 3
     }
 
-    func description(_ preferences: IW8Preferences, macOS: Int, warzone: Bool, isVerdansk: Bool, isV138: Bool = false) -> String {
+    func description(_ preferences: IW8Preferences, macOS: Int, warzone: Bool, isVerdansk: Bool, isV138: Bool = false, steamMW19: Bool = false) -> String {
         switch self {
         case .rosetta, .crossarch:
             let automatic = automaticMetal(macOS: macOS, warzone: warzone, isVerdansk: isVerdansk, isV138: isV138)
             let metal = preferences.metal == "auto" ? automatic : (preferences.metal == "1" ? 4 : 3)
-            let engine = self == .crossarch ? (isV138 ? "CrossArch · Wine 12" : "CrossArch (experimental)") : "Rosetta 2"
-            return "\(engine) · GPTK 4 · Metal \(metal)" + (preferences.metalFX == "0" ? "" : " · MetalFX")
+            let engine = self == .crossarch
+                ? ((isV138 || steamMW19) ? "CrossArch · Wine 12" : "CrossArch (experimental)")
+                : "Rosetta 2"
+            let scanout = (self == .crossarch && steamMW19) ? " · Direct" : ""
+            return "\(engine) · GPTK 4 · Metal \(metal)" + (preferences.metalFX == "0" ? "" : " · MetalFX") + scanout
         case .fex: return "FEX + Mullion" + (preferences.metalFX == "1" ? " · MetalFX" : "")
         case .legacy: return "Legacy Rosetta 2"
         case .needsGPTK4: return "GPTK 4 required"
@@ -1942,21 +1953,32 @@ struct SteamTitlePatch: Identifiable {
                 screen, displayMode, hideCmdTab, cursorFix, rumbleFix
             ]
         case "mw19":
-            return [
-                SteamTitlePatch(key: "MW19_HOT_NOP", defaultOn: true, title: "Reduce Rosetta stalls in MW2019 Offline",
-                    info: "On the supported 1.67 build, Siliconium uses an equivalent instruction in private memory when Rosetta repeatedly stops on the same CPU no-op. This helps local matches and campaign. Game files stay unchanged. Turn this off to use the original Rosetta handling."),
-                SteamTitlePatch(key: "MW19_BINK_FIX", defaultOn: true, title: "Reduce colored blocks in cutscenes (Bink 2)",
-                    info: "Keep this on for the intro and campaign. Siliconium decodes video on the CPU and leaves game files unchanged. The campaign preview can still show a white rectangle or brief colored blocks when you switch modes."),
+            var list: [SteamTitlePatch] = []
+            if isOffline {
+                list.append(SteamTitlePatch(key: "MW19_HOT_NOP", defaultOn: true, title: "Reduce Rosetta stalls in MW2019 Offline",
+                    info: "On the supported 1.67 build, Siliconium uses an equivalent instruction in private memory when Rosetta repeatedly stops on the same CPU no-op. This helps local matches and campaign. Game files stay unchanged. Turn this off to use the original Rosetta handling."))
+                list.append(SteamTitlePatch(key: "MW19_BINK_FIX", defaultOn: true, title: "Reduce colored blocks in cutscenes (Bink 2)",
+                    info: "Keep this on for the intro and campaign. Siliconium decodes video on the CPU and leaves game files unchanged. The campaign preview can still show a white rectangle or brief colored blocks when you switch modes."))
+            } else {
+                list.append(SteamTitlePatch(key: "STEAM_MW19_BINK_FIX", defaultOn: false, title: "Reduce colored blocks in cutscenes (Bink 2, patches memory)",
+                    info: "Off by default in Steam Library so Siliconium never patches bink2w64.dll in memory while online. Turn on only if cutscenes show colored blocks and you accept the extra anti-cheat risk."))
+            }
+            list.append(contentsOf: [
                 SteamTitlePatch(key: "MW19_D3DM_FAST_IR", defaultOn: false, title: "Experimental fast D3DMetal IR (may flicker)",
                     info: "Disables D3DMetal shader bounds, position-invariance, and NaN/Inf clamping passes for slightly higher GPU FPS. Leave off (recommended) to prevent in-map texture flickering and shiny black/cyan pixel blocks on faces and bright lights."),
                 SteamTitlePatch(key: "MW19_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
-                    info: "Tunes rendering, textures, shadows and worker count for your Mac. On Macs with up to 20 GB of memory, Siliconium reapplies the memory budget and shadow caches and turns off on-demand texture streaming in supported profiles at launch. With tuning enabled on GPTK 4, Siliconium automatically answers No to the English “Set Optimal Settings?” prompt to keep your selected preset."),
+                    info: isOffline
+                        ? "Tunes rendering, textures, shadows and worker count for your Mac. On Macs with up to 20 GB of memory, Siliconium reapplies the memory budget and shadow caches and turns off on-demand texture streaming in supported profiles at launch. With tuning enabled on GPTK 4, Siliconium automatically answers No to the English “Set Optimal Settings?” prompt to keep your selected preset."
+                        : "Tunes rendering, textures, shadows and worker count for your Mac. On Macs with up to 20 GB of memory, Siliconium reapplies the memory budget and shadow caches and turns off on-demand texture streaming in supported profiles at launch. Choose No manually if the game asks to set optimal settings."),
+                SteamTitlePatch(key: "MW19_MIC_CAPTURE", defaultOn: false, title: "Allow microphone input (disables Direct scanout)",
+                    info: "Siliconium suppresses CoreAudio microphone enumeration by default on CrossArch to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on if you need voice chat."),
                 SteamTitlePatch(key: "MW19_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",
                     info: reflexSleepInfo),
                 SteamTitlePatch(key: "MW19_HUD", defaultOn: false, title: "Metal Performance HUD",
                     info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Call of Duty: Modern Warfare."),
                 displayMode
-            ]
+            ])
+            return list
         case "coldwar":
             return [
                 SteamTitlePatch(key: "COLDWAR_BINK_FIX", defaultOn: false, title: "Reduce colored blocks in cutscenes (Bink 2)",

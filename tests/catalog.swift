@@ -117,6 +117,22 @@ struct CatalogTests {
             LibrarySearch.matches("Black Ops 2", title: $0.title, id: $0.id, badge: $0.badge, year: $0.year)
         }
         precondition(blackOps.map(\.id) == ["bo2"])
+        let steamMW19 = SteamTitle.catalog.filter {
+            LibrarySearch.matches("MW 2019", title: $0.title, id: $0.id, badge: $0.badge, year: $0.year)
+        }
+        precondition(steamMW19.map(\.id) == ["mw19"])
+        precondition(steamMW19[0].modes.map(\.id) == ["play"])
+        precondition(steamMW19[0].modes.map(\.exe) == ["ModernWarfare.exe"])
+        let steamMW19Patches = SteamTitlePatch.forTitle("mw19", isOffline: false)
+        let ownMW19Patches = SteamTitlePatch.forTitle("mw19", isOffline: true)
+        precondition(!steamMW19Patches.contains { $0.key == "MW19_HOT_NOP" })
+        precondition(!steamMW19Patches.contains { $0.key == "MW19_BINK_FIX" })
+        let steamBink = steamMW19Patches.filter { $0.key == "STEAM_MW19_BINK_FIX" }
+        precondition(steamBink.count == 1 && !steamBink[0].defaultOn)
+        let steamMic = steamMW19Patches.filter { $0.key == "MW19_MIC_CAPTURE" }
+        precondition(steamMic.count == 1 && !steamMic[0].defaultOn)
+        precondition(ownMW19Patches.contains { $0.key == "MW19_HOT_NOP" && $0.defaultOn })
+        precondition(ownMW19Patches.contains { $0.key == "MW19_BINK_FIX" && $0.defaultOn })
         for query in ["Cold War", "Black Ops Cold War", "T9", "BOCW", "BO5"] {
             precondition(results(query) == ["coldwar"])
         }
@@ -311,6 +327,17 @@ struct CatalogTests {
         precondition(IW8Runtime.crossarch.v138Progress(seconds: 75) == "Opening MW2019 1.38 · 1 min 15 s elapsed")
         precondition(IW8Runtime.crossarch.v138Warning == nil)
         precondition(IW8Runtime.fex.v138Warning != nil)
+
+        // Steam Library MW 2019: Automatic defaults to CrossArch + Wine 12 + Direct scanout
+        // on macOS 27+ when CrossArch kit is present, falling back to Rosetta 2 otherwise,
+        // while Own Files MW 2019 Automatic remains on Rosetta 2.
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, steamMW19: true) == .crossarch)
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: false, crossArchKit: true, steamMW19: true) == .crossarch)
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: false, steamMW19: true) == .rosetta)
+        precondition(IW8Runtime.resolve(["MW19_ENGINE": "rosetta"], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, steamMW19: true) == .rosetta)
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, steamMW19: false) == .rosetta)
+        let steamDesc = IW8Runtime.crossarch.description(IW8Preferences(), macOS: 27, warzone: false, isVerdansk: false, steamMW19: true)
+        precondition(steamDesc.contains("CrossArch · Wine 12") && steamDesc.contains("Metal 3") && steamDesc.contains("Direct") && !steamDesc.contains("experimental"))
     }
 
     static func checkIW8v138AndGraphicsConfig() throws {

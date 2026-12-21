@@ -859,21 +859,23 @@ final class AppState: ObservableObject {
     var bo3Version: String? { bo3Installed ? bo3["installed"] : nil }
     var boiiiInstalled: Bool { snapshot.boiiiInstalled }
     var hmwInstalled: Bool { snapshot.hmwInstalled }
-    func iw8Runtime(warzone: Bool) -> IW8Runtime {
+    func iw8Runtime(warzone: Bool, steamMW19: Bool = false) -> IW8Runtime {
         IW8Runtime.resolve(settings.values, warzone: warzone, hasDriver: snapshot.iw8HasDriver,
                            nativeKit: snapshot.iw8NativeKit, crossArchKit: snapshot.iw8CrossArchKit,
-                           buildFamily: warzone ? snapshot.iw8BuildInfo.family : .unknown)
+                           buildFamily: warzone ? snapshot.iw8BuildInfo.family : .unknown,
+                           steamMW19: steamMW19)
     }
 
-    func iw8Description(warzone: Bool) -> String {
-        iw8Runtime(warzone: warzone).description(IW8Preferences(settings.values, warzone: warzone),
-                                                macOS: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
-                                                warzone: warzone, isVerdansk: snapshot.iw8IsVerdansk,
-                                                isV138: warzone && snapshot.iw8IsV138)
+    func iw8Description(warzone: Bool, steamMW19: Bool = false) -> String {
+        iw8Runtime(warzone: warzone, steamMW19: steamMW19)
+            .description(IW8Preferences(settings.values, warzone: warzone),
+                         macOS: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+                         warzone: warzone, isVerdansk: snapshot.iw8IsVerdansk,
+                         isV138: warzone && snapshot.iw8IsV138, steamMW19: steamMW19)
     }
 
-    func iw8RuntimeReady(warzone: Bool) -> Bool {
-        switch iw8Runtime(warzone: warzone) {
+    func iw8RuntimeReady(warzone: Bool, steamMW19: Bool = false) -> Bool {
+        switch iw8Runtime(warzone: warzone, steamMW19: steamMW19) {
         case .needsGPTK4: return false
         case .crossarch, .fex: return true
         case .rosetta: return rosettaInstalled
@@ -2654,6 +2656,13 @@ final class AppState: ObservableObject {
             return
         }
         guard progress == nil, running == nil, !loggingOutSteam else { return }
+        if title.id == "mw19", !iw8RuntimeReady(warzone: false, steamMW19: true) {
+            let msg = iw8Runtime(warzone: false, steamMW19: true) == .needsGPTK4
+                ? "Import Apple Game Porting Toolkit 4 (D3DMetal 4) in Modern Warfare Settings first."
+                : "Rosetta 2 is required for Call of Duty: Modern Warfare."
+            failDirectLaunch(msg, goTo: .steam)
+            return
+        }
         let selection = modOverride ?? steamMod(title)?.id
         if let reason = SteamTitle.modeRestriction(title.id, mode.id, fix: selection) {
             failDirectLaunch(reason, goTo: .steam)
@@ -2673,6 +2682,17 @@ final class AppState: ObservableObject {
             }
             if title.id == "waw", mode.id == "sp", effectiveModId == "iwpad" {
                 env["WAW_IWPAD_ICONS"] = BluetoothControllerAccess.wawButtonIcons(preference: self.settings["WAW_IWPAD_ICONS"])
+            }
+            if title.id == "mw19" {
+                self.runScript("launch.sh", ["steam", "mw19-play"], title: "Opening Call of Duty: Modern Warfare…", env: env,
+                          gameWindow: .init(executable: "ModernWarfare.exe", isMW19Native: true,
+                                            acceptsFullscreenWindows: true, acceptsRaisedWindows: true)) { [weak self] in
+                    self?.running = nil
+                    Self.restoreDisplayMode { AppState.shared.refreshDisplay() }
+                    self?.refreshSteamLibrary()
+                    self?.finishDirectLaunchIfNeeded()
+                }
+                return
             }
             let exe: String
             switch (title.id, mode.id, effectiveModId) {
@@ -2758,7 +2778,7 @@ final class AppState: ObservableObject {
                                       "292730": .iw7mod, "393100": .horizonmw]
         let current = settings
         Task.detached(priority: .utility) {
-            let ids = clients.keys.sorted() + ["2000950"]
+            let ids = clients.keys.sorted()
             let output = Self.capture("steam.sh", ["detect"] + ids)
             var changes = [String: String]()
             for line in output.split(separator: "\n") {
@@ -2770,10 +2790,6 @@ final class AppState: ObservableObject {
                     if let old = current[key], !old.isEmpty,
                        Self.checkGameFolderProblem(game, URL(fileURLWithPath: old)) == nil { continue }
                     if Self.checkGameFolderProblem(game, candidate) == nil { changes[key] = path }
-                } else if id == "2000950", let title = OwnGameTitle.catalog.first(where: { $0.id == "mw19" }) {
-                    if let old = current[title.folderKey], !old.isEmpty,
-                       Self.checkOwnFolderProblem(title, URL(fileURLWithPath: old)) == nil { continue }
-                    if Self.checkOwnFolderProblem(title, candidate) == nil { changes[title.folderKey] = path }
                 }
             }
             guard !changes.isEmpty else { return }
@@ -4957,6 +4973,15 @@ final class AppState: ObservableObject {
             }
             return LaunchTarget(source: .own, gameId: "mwr", modeId: "sp", stayOpen: stayOpen)
 
+        case "mw19":
+            if await lookup("mw19").entry?.state == "installed" {
+                return LaunchTarget(source: .steam, gameId: "mw19", modeId: "play", stayOpen: stayOpen)
+            }
+            if let own = OwnGameTitle.catalog.first(where: { $0.id == "mw19" }), ownFolder(for: own) != nil {
+                return LaunchTarget(source: .own, gameId: "mw19", modeId: "play", stayOpen: stayOpen)
+            }
+            return LaunchTarget(source: .steam, gameId: "mw19", modeId: "play", stayOpen: stayOpen)
+
         default:
             if SteamTitle.catalog.contains(where: { $0.id == game }) {
                 let steamMode = (m == "mp" || m == "multiplayer") ? "mp" : ((m == "zm" || m == "zombies") ? "zm" : "sp")
@@ -5045,6 +5070,13 @@ final class AppState: ObservableObject {
                     failDirectLaunch("\(title.title) \(mode.title) is not downloaded in Steam yet. Press Download the rest in Steam Library.", goTo: .steam)
                     return
                 }
+            }
+            if title.id == "mw19", !iw8RuntimeReady(warzone: false, steamMW19: true) {
+                let msg = iw8Runtime(warzone: false, steamMW19: true) == .needsGPTK4
+                    ? "Import Apple Game Porting Toolkit 4 (D3DMetal 4) in Modern Warfare Settings first."
+                    : "Rosetta 2 is required for Call of Duty: Modern Warfare."
+                failDirectLaunch(msg, goTo: .steam)
+                return
             }
             playSteam(title, mode, modOverride: target.fixOverride)
 

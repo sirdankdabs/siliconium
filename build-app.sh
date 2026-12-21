@@ -299,7 +299,7 @@ native_kit="$app/Contents/Resources/kit"
 for resource in "$overlay" bo7-kronos.sh mw4.sh mw19.sh coldwar.sh bo6.sh uninstall.sh \
                 tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,coldwar-crossarch,coldwar-crossarch-abi,coldwar-profile,coldwar-start,bo6-crossarch,bo6-crossarch-abi,bo6-profile,crossarch-overlay,crossarch-controllers,crossarch-engine,dx12-common,dx12-display,sync-dxmt,steam-games,steam-mods}.sh \
                 tools/coldwar-arm64.reg tools/bo6-arm64.reg tools/iw8-defaults.py payload/iw8mod/{version.dll,Bots.gsc} payload/iw8mod/lua_addon/ui/LUIRoot.lua \
-                payload/steam/iw-pad32-auto.dll \
+                payload/steam/iw-pad32-auto.dll payload/steam/iw-pad64-auto.dll \
                 payload/mtld3d/x86_64-unix/mtld3d.so payload/iw6/iw6-focus \
                 payload/mw19/mw19-settings-guard.exe payload/mw19/wine-arm64ec-guest-context.bsdiff \
                 payload/bo7/party-check payload/bo7/native-wine/x86_64-unix/winecoreaudio.so; do

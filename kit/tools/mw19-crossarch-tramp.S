@@ -331,3 +331,59 @@ _my_x86_resume_tramp:
     adrp x23, _g_orig_x86_resume@PAGE
     ldr  x23, [x23, _g_orig_x86_resume@PAGEOFF]
     br   x23
+
+// Async-signal-safe guard for ntdll.so _restore_context (+0x1c).
+// When SIGUSR1 interrupts an x86-64 thread via libcrossarchitecture.so's park
+// helper (amd64_ctx != NULL), libcrossarchitecture always restores x86 state
+// directly from ucontext/amd64_ctx and never runs KiRestoreEmulatedContext.
+// Skipping _restore_context's 0x390-byte memcpy onto (ctx->Sp & ~0xf) - 0x390
+// prevents corrupting live guest Windows stack frames below ctx->Sp.
+.p2align 4
+.globl _mw19_restore_context_check_tramp
+_mw19_restore_context_check_tramp:
+    ldr  x9, [x29, #8]
+    and  x9, x9, #0xffffffffffff
+    adrp x10, _g_mw19_usr1_restore_ret@PAGE
+    ldr  x10, [x10, _g_mw19_usr1_restore_ret@PAGEOFF]
+    cmp  x9, x10
+    b.ne .Lmw19_rc_normal
+
+    ldr  x9, [x29]
+    cbz  x9, .Lmw19_rc_normal
+    ldr  x10, [x9, #8]
+    and  x10, x10, #0xffffffffffff
+    adrp x11, _g_mw19_libca_3558_ret@PAGE
+    ldr  x11, [x11, _g_mw19_libca_3558_ret@PAGEOFF]
+    cmp  x10, x11
+    b.ne .Lmw19_rc_normal
+
+    ldur x10, [x9, #-0x10]
+    cbz  x10, .Lmw19_rc_normal
+
+    adrp x10, _g_mw19_usr1_stack_fix_hits@PAGE
+    add  x10, x10, _g_mw19_usr1_stack_fix_hits@PAGEOFF
+.Lmw19_rc_inc:
+    ldxr  w11, [x10]
+    add   w11, w11, #1
+    stxr  w12, w11, [x10]
+    cbnz  w12, .Lmw19_rc_inc
+
+    ldr  x8, [x21, #0x100]
+    adrp x16, _g_mw19_restore_ctx_direct@PAGE
+    ldr  x16, [x16, _g_mw19_restore_ctx_direct@PAGEOFF]
+    br   x16
+
+.Lmw19_rc_normal:
+    ldr  x0, [x21, #0x108]
+    adrp x16, _g_mw19_is_emulated_code@PAGE
+    ldr  x16, [x16, _g_mw19_is_emulated_code@PAGEOFF]
+    blr  x16
+    ldr  x8, [x21, #0x100]
+    cbz  w0, .Lmw19_rc_go_direct
+    adrp x16, _g_mw19_restore_ctx_emul@PAGE
+    ldr  x16, [x16, _g_mw19_restore_ctx_emul@PAGEOFF]
+    br   x16
+.Lmw19_rc_go_direct:
+    adrp x16, _g_mw19_restore_ctx_direct@PAGE
+    ldr  x16, [x16, _g_mw19_restore_ctx_direct@PAGEOFF]
+    br   x16

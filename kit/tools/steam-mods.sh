@@ -193,7 +193,7 @@ steam_mod_def() {
   esac
 }
 
-m_mod=none m_error= m_start= m_iwpad_warn= m_iwpad_auto=0 m_dir=
+m_mod=none m_error= m_start= m_iwpad_warn= m_iwpad_auto=0 m_iwpad_auto64=0 m_dir=
 m_store="$home/mods"
 steam_mod_for() { case " $md_game " in *" $1 "*) return 0 ;; esac; return 1; }
 if [ "${s_client:-}" = own ]; then m_record="$home/cache/own-${s_id:-x}/mod-installed.list"
@@ -273,6 +273,7 @@ steam_mod_iwpad_check() {   # <game folder>
   local dir=$1 f o magic ts sz hex_ts hex_sz match
   m_iwpad_warn=
   m_iwpad_auto=0
+  m_iwpad_auto64=0
   if [ "$s_id" = mw3 ]; then
     match=$(find "$dir" -maxdepth 1 -iname 'iw5-mod.exe' -print -quit 2>/dev/null || true)
     if [ -n "$match" ]; then
@@ -284,6 +285,7 @@ steam_mod_iwpad_check() {   # <game folder>
     match=$(find "$dir" -maxdepth 1 -iname 'iw4x-sp.exe' -print -quit 2>/dev/null || true)
     if [ -n "$match" ]; then
       s_exe=${match##*/}
+      [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] && m_iwpad_auto=1
       return 0
     fi
   fi
@@ -326,10 +328,24 @@ steam_mod_iwpad_check() {   # <game folder>
     cod1:3f80eabf:146289e|cod1:40443fda:1467000|cod1:40443fda:146b000|cod1:40443fda:146389e)
       m_iwpad_auto=1
       return 0 ;;
-    uo:412653f0:452a000|uo:412653f0:4524000) return 0 ;;
-    cod2:442ca3f7:18cc000|cod2:442ca3f7:18ca000|cod2:00564544:18c4a46) return 0 ;;
-    mw3:6a743a58:44be000|mw3:50b8e96c:2444000) return 0 ;;
-    mw2:6aaaa257:4942000|mw2:4b7215e1:2150000|mw2:4af4bdcc:2153000) return 0 ;;
+    uo:412653f0:452a000|uo:412653f0:4524000)
+      [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] && m_iwpad_auto=1
+      return 0 ;;
+    cod2:442ca3f7:18cc000|cod2:442ca3f7:18ca000|cod2:00564544:18c4a46)
+      [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] && m_iwpad_auto=1
+      return 0 ;;
+    mw3:6a743a58:44be000)
+      [ -f "$kit/payload/steam/iw-pad64-auto.dll" ] && m_iwpad_auto64=1
+      return 0 ;;
+    mw3:50b8e96c:2444000)
+      [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] && m_iwpad_auto=1
+      return 0 ;;
+    mw2:6aaaa257:4942000)
+      [ -f "$kit/payload/steam/iw-pad64-auto.dll" ] && m_iwpad_auto64=1
+      return 0 ;;
+    mw2:4b7215e1:2150000|mw2:4af4bdcc:2153000)
+      [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] && m_iwpad_auto=1
+      return 0 ;;
   esac
   # Any other 32-bit PE32 MW3 SP build (1.4.382, 1.5.387, 1.9.433, 1.9.446,
   # cracked/unpacked 1.9.461, retail DVD, etc.): use iw-pad32-auto.dll which
@@ -348,7 +364,7 @@ steam_mod_iwpad_check() {   # <game folder>
 # game's Mod Tools (md_tools); any other is left out there
 steam_mod_prepare() {   # <game folder>
   local dir=$1 key want
-  m_dir= m_mod=none m_start= m_iwpad_auto=0 m_iwpad_warn= m_error=
+  m_dir= m_mod=none m_start= m_iwpad_auto=0 m_iwpad_auto64=0 m_iwpad_warn= m_error=
   if [ "${s_client:-}" = own ]; then
     key="OWN_MOD_$(printf '%s' "$s_id" | tr '[:lower:]' '[:upper:]')"
     if [ -z "${!key+x}" ] && [ "$s_id" = bo2 ] && [ "$s_part" = sp ]; then
@@ -779,10 +795,15 @@ steam_mod_install() {   # <game folder> [file_mod]
     # own data subfolder below (Main/, uo/, main/), never into a classic/ dir.
     case "$fmod:$path" in iwpad:classic/*) continue ;; esac
     src="$m_store/$fmod/files/$path" dst="$dir/$path" kind=f
-    # Use the bundled GPL adapter for CoD1 input, MW3 and WaW scanning.
+    # Use Siliconium's bundled GPL adapters (universal XInput/WinMM polling,
+    # MW3/WaW scanning and binding verification, CoD1 input).
     if [ "${m_iwpad_auto:-0}" = 1 ] && [ "$fmod" = iwpad ] && [ "$path" = iw-pad32.dll ] &&
        [ -f "$kit/payload/steam/iw-pad32-auto.dll" ]; then
       src="$kit/payload/steam/iw-pad32-auto.dll"
+      kind=x
+    elif [ "${m_iwpad_auto64:-0}" = 1 ] && [ "$fmod" = iwpad ] && [ "$path" = iw-pad.dll ] &&
+         [ -f "$kit/payload/steam/iw-pad64-auto.dll" ]; then
+      src="$kit/payload/steam/iw-pad64-auto.dll"
       kind=x
     fi
     # a settings file: the player's own copy once there is one

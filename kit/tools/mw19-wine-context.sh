@@ -5,12 +5,17 @@ sil_mw19_context_kernel=f7213b6136b97f830d3dab586b63f58286ae8729ef586b36d615b766
 sil_mw19_context_delta=71f6a0c085f983cbf546e0995a6a101452c53a54287051cee1219c9de5b20413
 
 sil_mw19_wine_kernel() {  # <game exe> -> expected Wine module digest
-  if [[ ${MW19_ARM64EC_CONTEXT:-1} == 1 && -f $1 && ! -L $1 ]] &&
-     [ "$(sil_digest_file "$1")" = "$sil_iw8_mw167_sha256" ]; then
-    printf '%s\n' "$sil_mw19_context_kernel"
-  else
-    printf '%s\n' "$sil_mw19_original_kernel"
+  local game_sha=""
+  if [[ ${MW19_ARM64EC_CONTEXT:-1} == 1 && -f $1 && ! -L $1 ]]; then
+    game_sha=$(sil_digest_file "$1")
+    case "$game_sha" in
+      "$sil_iw8_mw167_sha256"|"${sil_iw8_mw167_steam_sha256:-}")
+        printf '%s\n' "$sil_mw19_context_kernel"
+        return 0
+        ;;
+    esac
   fi
+  printf '%s\n' "$sil_mw19_original_kernel"
 }
 
 sil_mw19_kernel_matches() {  # <engine> <digest>

@@ -127,6 +127,7 @@ case "${1:-}:${2:-}" in
   bo7:*|steam:bo7-kronos) exec /bin/bash "$kit/bo7-kronos.sh" launch ;;
   stop:bo7) exec /bin/bash "$kit/bo7-kronos.sh" stop ;;
   mw19:*|own:mw19-play|own:mw19-sp) exec /bin/bash "$kit/mw19.sh" launch ;;
+  steam:mw19-play|steam:mw19-sp) exec /bin/bash "$kit/mw19.sh" launch --steam ;;
   stop:mw19) exec /bin/bash "$kit/mw19.sh" stop ;;
   mw4:*|own:mw4-sp|own:mw4-play) exec /bin/bash "$kit/mw4.sh" launch ;;
   stop:mw4) exec /bin/bash "$kit/mw4.sh" stop ;;
@@ -375,7 +376,7 @@ game=${1:-}; mode=${2:-}
   stop_all
   # Rosetta prefixes only (Wine 12 CrossArch prefixes are stopped with their own
   # Wine 12 servers or delegated DX12 stop handlers below).
-  for pfx in "$home/prefix-bo2c" "$home/prefix-steam" "$home/prefix-battlenet" "$home/prefix-iw6" "$home/prefix-bo7-native" "$home/prefix-mw19-native"; do
+  for pfx in "$home/prefix-bo2c" "$home/prefix-steam" "$home/prefix-battlenet" "$home/prefix-iw6" "$home/prefix-bo7-native" "$home/prefix-mw19-native" "$home/prefix-mw19-steam-native"; do
     [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
     WINEPREFIX="$pfx" "$WINESERVER" -k 2>/dev/null || true
     reap_orphan_winedevices "$pfx"
@@ -390,7 +391,7 @@ game=${1:-}; mode=${2:-}
   if [ -f "$kit/bo7-kronos.sh" ] && { [ -d "$home/prefix-bo7-crossarch" ] || [ -d "$home/prefix-bo7-native" ]; }; then
     SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/bo7-kronos.sh" stop || true
   fi
-  if [ -f "$kit/mw19.sh" ] && { [ -d "$home/prefix-mw19-crossarch" ] || [ -d "$home/prefix-mw19-native" ]; }; then
+  if [ -f "$kit/mw19.sh" ] && { [ -d "$home/prefix-mw19-crossarch" ] || [ -d "$home/prefix-mw19-native" ] || [ -d "$home/prefix-mw19-steam-crossarch" ] || [ -d "$home/prefix-mw19-steam-native" ]; }; then
     SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/mw19.sh" stop || true
   fi
   if [ -f "$kit/mw4.sh" ] && { [ -d "$home/prefix-mw4-crossarch" ] || [ -f "$home/cache/mw4-crossarch/launch.pid" ]; }; then
@@ -405,11 +406,12 @@ game=${1:-}; mode=${2:-}
   done
   # Use the matching Wine 12 ARM64 server for every CrossArch prefix (covers
   # prefixes whose dedicated script was not present or already skipped).
-  for pfx in "$home/prefix-bo7-crossarch" "$home/prefix-mw4-crossarch" "$home/prefix-mw19-crossarch" "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144" "$home/prefix-iw8-crossarch-138"; do
+  for pfx in "$home/prefix-bo7-crossarch" "$home/prefix-mw4-crossarch" "$home/prefix-mw19-crossarch" "$home/prefix-mw19-steam-crossarch" "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144" "$home/prefix-iw8-crossarch-138"; do
     [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
     ca_name=${pfx##*/prefix-}
     ca_name=${ca_name%-144}
     ca_name=${ca_name%-138}
+    [ "$ca_name" = "mw19-steam-crossarch" ] && ca_name="mw19-crossarch"
     ca_engine="$home/cache/${ca_name}-engine"
     if [ ! -L "$home/cache" ] && [ ! -L "$ca_engine" ] && [ ! -L "$ca_engine/bin" ] &&
        [ ! -L "$ca_engine/bin/wineserver" ] && [ -x "$ca_engine/bin/wineserver" ]; then
@@ -3414,6 +3416,7 @@ if [ "$t" = steam ]; then
   [ -n "${m2e_ver:-}" ] && printf '%s\n' "Siliconium: MW2 Enhanced $m2e_ver active${m_start:+ (combined with IW-Pad)}" >> "$log"
   [ -n "${m_iwpad_warn:-}" ] && { printf '%s\n' "Siliconium: $m_iwpad_warn" >> "$log"; printf '==> %s\n' "$m_iwpad_warn"; }
   [ "${m_iwpad_auto:-0}" = 1 ] && printf '%s\n' "Siliconium: using bundled IW-Pad controller adapter (iw-pad32-auto.dll)" >> "$log"
+  [ "${m_iwpad_auto64:-0}" = 1 ] && printf '%s\n' "Siliconium: using bundled IW-Pad controller adapter (iw-pad64-auto.dll)" >> "$log"
   # "Set Optimal Settings?" / "Run In Safe Mode?": answered No as they appear
   # (kit/tools/dialog-guard.c), so the settings are never replaced
   guard="$kit/payload/steam/dialog-guard.exe"

@@ -87,6 +87,29 @@ stop_iw8_server() {  # <prefix> <engine> [fallback engine]
   done
 }
 
+# Unlink Steam bridge symlinks inside MW2019 Steam prefixes before trashing
+# so prefix-steam's installation and sign-in data are never referenced in Trash.
+unlink_mw19_steam_links() {  # <prefix>
+  local pfx=$1 udir
+  [ ! -L "$pfx" ] && [ -d "$pfx" ] || return 0
+  if [ ! -L "$pfx/drive_c" ] && [ ! -L "$pfx/drive_c/Program Files (x86)" ]; then
+    [ -L "$pfx/drive_c/Program Files (x86)/Steam" ] && rm -f "$pfx/drive_c/Program Files (x86)/Steam"
+    if [ ! -L "$pfx/drive_c/Program Files (x86)/Common Files" ] &&
+       [ -L "$pfx/drive_c/Program Files (x86)/Common Files/Steam" ]; then
+      rm -f "$pfx/drive_c/Program Files (x86)/Common Files/Steam"
+    fi
+  fi
+  if [ ! -L "$pfx/drive_c" ] && [ ! -L "$pfx/drive_c/users" ] && [ -d "$pfx/drive_c/users" ]; then
+    for udir in "$pfx"/drive_c/users/*; do
+      [ ! -L "$udir" ] && [ -d "$udir" ] || continue
+      if [ ! -L "$udir/AppData" ] && [ ! -L "$udir/AppData/Local" ] && [ -L "$udir/AppData/Local/Steam" ]; then
+        rm -f "$udir/AppData/Local/Steam"
+      fi
+    done
+  fi
+  return 0
+}
+
 trash_iw8_metal() {  # <mw19|iw8mod|iw8mod.144|iw8mod.138>
   local root id p
   [ -n "${1:-}" ] || return 0
@@ -321,8 +344,14 @@ iw8mod|mw19)
   stop_iw8_server "$home/$native" "$home/cache/$cache-engine" "$home/engine"
   stop_iw8_server "$home/prefix-$id-crossarch" "$home/cache/$id-crossarch-engine"
   if [ "$1" = mw19 ]; then
-    # This is the runtime reset action. Users can launch again from OWN_MW19_DIR.
+    stop_iw8_server "$home/prefix-mw19-steam-native" "$home/cache/mw19-native-engine" "$home/engine"
+    stop_iw8_server "$home/prefix-mw19-steam-crossarch" "$home/cache/mw19-crossarch-engine"
+    unlink_mw19_steam_links "$home/prefix-mw19-steam-native"
+    unlink_mw19_steam_links "$home/prefix-mw19-steam-crossarch"
+    # This is the runtime reset action. Users can launch again from OWN_MW19_DIR or Steam Library.
     forget '[[:space:]]*MW19_[A-Z0-9_]*[[:space:]]*' '[[:space:]]*STEAM_MW19_[A-Z0-9_]*[[:space:]]*'
+    trash "$home/prefix-mw19-steam-native"
+    trash "$home/prefix-mw19-steam-crossarch"
   else
     # Stop 1.44 and 1.38 with the same engines before moving any shared runtime.
     stop_iw8_server "$home/prefix-iw8-144" "$home/cache/iw8-gptk4-engine" "$home/engine"
@@ -357,7 +386,7 @@ iw8mod|mw19)
   trash "$home/cache/$id-crossarch"
   trash_iw8_metal "$1"
   [ "$1" != mw19 ] || trash "$home/logs/mw19"
-  for log in "$home/logs/$1.log" "$home/logs/$1-wineboot.log" "$home/logs/$1"-*-wineboot.log; do
+  for log in "$home/logs/$1.log" "$home/logs/$1-wineboot.log" "$home/logs/$1"-*-wineboot.log "$home/logs/$1-steam"*.log; do
     trash "$log"
   done
   step "$title runtime can be set up again (game files were kept)"
@@ -486,6 +515,10 @@ all)
   stop_iw8_server "$home/prefix-battlenet" "$home/engine"
   stop_iw8_server "$home/prefix-mw19-native" "$home/cache/mw19-native-engine" "$home/engine"
   stop_iw8_server "$home/prefix-mw19-crossarch" "$home/cache/mw19-crossarch-engine"
+  stop_iw8_server "$home/prefix-mw19-steam-native" "$home/cache/mw19-native-engine" "$home/engine"
+  stop_iw8_server "$home/prefix-mw19-steam-crossarch" "$home/cache/mw19-crossarch-engine"
+  unlink_mw19_steam_links "$home/prefix-mw19-steam-native"
+  unlink_mw19_steam_links "$home/prefix-mw19-steam-crossarch"
   stop_iw8_server "$home/prefix-iw8" "$home/cache/iw8-gptk4-engine" "$home/engine"
   stop_iw8_server "$home/prefix-iw8-144" "$home/cache/iw8-gptk4-engine" "$home/engine"
   stop_iw8_server "$home/prefix-iw8-138" "$home/cache/iw8-gptk4-engine" "$home/engine"
@@ -501,6 +534,7 @@ all)
   step "Removing the engine, Plutonium, Direct3D 12 runtimes and settings"
   for d in engine prefix prefix-iw6 battlenet \
            prefix-mw19-native prefix-mw19-crossarch \
+           prefix-mw19-steam-native prefix-mw19-steam-crossarch \
            prefix-iw8 prefix-iw8-144 prefix-iw8-138 prefix-iw8-crossarch prefix-iw8-crossarch-144 prefix-iw8-crossarch-138 \
            prefix-iw8-fex prefix-iw8-fex.linuxhost-home prefix-iw8-fex-144 prefix-iw8-fex-144.linuxhost-home prefix-iw8-fex-138 prefix-iw8-fex-138.linuxhost-home \
            prefix-coldwar-crossarch prefix-coldwar-native \

@@ -1,21 +1,28 @@
 #!/bin/bash
-# Siliconium: Call of Duty: Modern Warfare (2019) under Your Own Game Files
+# Siliconium: Call of Duty: Modern Warfare (2019) (Your Own Game Files & Steam Library)
 #
-#   mw19.sh launch    launch ModernWarfare.exe via Rosetta 2 + Wine 11.0 + Apple GPTK 4
-#                     (Metal 4 on macOS 27+, Metal 3 on macOS 15–26).
-#                     Experimental Wine 12 ARM64EC on macOS 27+ only when
-#                     MW19_ENGINE=crossarch and the runtime is available.
-#   mw19.sh stop      stop MW2019, Ricochet driver, wineserver, Game Mode, and restore HiDPI display
+#   mw19.sh launch [--steam]
+#                     Own Files: Rosetta 2 + Wine 11.0 + Apple GPTK 4 by default,
+#                     or Wine 12 ARM64 CrossArch when MW19_ENGINE=crossarch.
+#                     With --steam: launches Steam AppID 2000950 from Steam Library
+#                     in isolated Steam MW2019 prefixes bridged to prefix-steam,
+#                     defaulting to Wine 12 ARM64 CrossArch + GPTK 4 + Direct scanout
+#                     on macOS 27+ (falling back to Rosetta 2 on macOS 15–26).
+#   mw19.sh stop      stop MW2019, Ricochet driver, Steam client, wineserver, Game Mode, and restore HiDPI display
 #   mw19.sh reset     reset MW2019's isolated Wine prefixes & staged engines (keeps game files)
 #
-# Strictly isolated from Black Ops 7, MW4, IW8-Mod (Warzone), Steam, Battle.net, and Plutonium:
-#   - CrossArch (macOS 27+):   $home/cache/mw19-crossarch-engine/, $home/prefix-mw19-crossarch/,
+# Strictly isolated from Black Ops 7, MW4, IW8-Mod (Warzone), Steam's classic prefix, Battle.net, and Plutonium:
+#   - CrossArch (macOS 27+):   $home/cache/mw19-crossarch-engine/,
+#                              $home/prefix-mw19-crossarch/ (Own Files),
+#                              $home/prefix-mw19-steam-crossarch/ (Steam Library),
 #                              $home/cache/mw19-crossarch/, DIRHELPER io.siliconium.mw19.crossarch.mtl*
-#   - Rosetta 2 (macOS 15+): $home/cache/mw19-native-engine/, $home/prefix-mw19-native/,
+#   - Rosetta 2 (macOS 15+):   $home/cache/mw19-native-engine/,
+#                              $home/prefix-mw19-native/ (Own Files),
+#                              $home/prefix-mw19-steam-native/ (Steam Library),
 #                              $home/cache/mw19-native/, DIRHELPER io.siliconium.mw19.rosetta.mtl*
 #   - Shared logs:             $home/logs/mw19/
-#   - Launches directly from OWN_MW19_DIR via prefix symlink (C:\mw2019) with zero file
-#     duplication and zero modification of the player's game files.
+#   - Launches directly from OWN_MW19_DIR or Steam's AppID 2000950 folder via prefix
+#     symlink (C:\mw2019) with zero file duplication and zero modification of game files.
 set -uo pipefail
 
 kit=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -35,11 +42,15 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 mw19_engine="$home/cache/mw19-native-engine"
 mw19_prefix="$home/prefix-mw19-native"
+mw19_steam_prefix="$home/prefix-mw19-steam-native"
 mw19_cache="$home/cache/mw19-native"
 mw19_ca_engine="$home/cache/mw19-crossarch-engine"
 mw19_ca_prefix="$home/prefix-mw19-crossarch"
+mw19_steam_ca_prefix="$home/prefix-mw19-steam-crossarch"
 mw19_ca_cache="$home/cache/mw19-crossarch"
 mw19_logs="$home/logs/mw19"
+mw19_steam_mode=0
+mw19_steam_started=0
 mw19_gptk4_dir="$home/cache/gptk4"
 mw19_gptk4_fw="$mw19_gptk4_dir/D3DMetal.framework"
 mw19_gptk4_ca_fw="$mw19_gptk4_dir/CrossArchitecture.framework"
@@ -121,9 +132,16 @@ mw19_resolve_engine() {
     crossarch|arm64)
       if mw19_has_gptk4_crossarch; then printf 'crossarch\n'; else printf 'rosetta\n'; fi
       ;;
+    auto)
+      if [ "${mw19_steam_mode:-0}" = 1 ] && mw19_has_gptk4_crossarch; then
+        printf 'crossarch\n'
+      else
+        printf 'rosetta\n'
+      fi
+      ;;
     rosetta|native|*)
-      # Keep the verified campaign and multiplayer engine until both modes
-      # also pass real gameplay tests under ARM64EC.
+      # Keep the verified campaign and multiplayer engine for Own Files until
+      # both modes also pass real gameplay tests under ARM64EC.
       printf 'rosetta\n'
       ;;
   esac
@@ -295,34 +313,76 @@ mw19_ensure_engine() {
 # Dynamically detect the Ricochet kernel driver service name from the game folder
 # (bootstrap.data.bin, start_game_.py, !start_cod.bat, or installscript_*.vdf) so
 # Steam, Battle.net, 1.64 WZ, and custom offline builds all work without hardcoding.
-mw19_detect_driver_name() {   # <game_dir> [driver_filename]
-  local d=$1 drv_file=${2:-} name="" f=""
+mw19_detect_driver_name_explicit() {   # <game_dir>
+  local d=$1 name="" f=""
   f=$(mw19_find_file_ci "$d" "bootstrap.data.bin" 2>/dev/null || true)
   if [ -n "$f" ] && [ -f "$f" ]; then
-    name=$(/usr/bin/strings "$f" 2>/dev/null | grep -oE 'atvi-(brynhildr|randgrid)[A-Za-z0-9_-]*' | head -1 || true)
+    name=$(/usr/bin/strings "$f" 2>/dev/null | LC_ALL=C awk '
+      !found && match($0, /atvi-(brynhildr|randgrid)[A-Za-z0-9_-]*/) {
+        print substr($0, RSTART, RLENGTH); found = 1
+      }' || true)
   fi
   if [ -z "$name" ]; then
     f=$(mw19_find_file_ci "$d" "start_game_.py" 2>/dev/null || true)
     if [ -n "$f" ] && [ -f "$f" ]; then
-      name=$(sed -nE "s/^[[:space:]]*driver_name[[:space:]]*=[[:space:]]*['\"]([A-Za-z0-9_-]+)['\"].*/\1/p" "$f" | head -1 || true)
+      name=$(LC_ALL=C awk '
+        !found && /^[[:space:]]*driver_name[[:space:]]*=[[:space:]]*[\x27"][A-Za-z0-9_-]+[\x27"]/ {
+          line = $0
+          sub(/^[[:space:]]*driver_name[[:space:]]*=[[:space:]]*[\x27"]/, "", line)
+          sub(/[\x27"].*$/, "", line)
+          print line; found = 1
+        }' "$f" 2>/dev/null || true)
     fi
   fi
   if [ -z "$name" ]; then
     f=$(mw19_find_file_ci "$d" "!start_cod.bat" 2>/dev/null || true)
     if [ -n "$f" ] && [ -f "$f" ]; then
-      name=$(sed -nE 's/^[[:space:]]*[Ss][Ee][Tt][[:space:]]+DRIVERNAME=([A-Za-z0-9_-]+).*/\1/p' "$f" | head -1 || true)
+      name=$(LC_ALL=C awk '
+        !found && /^[[:space:]]*[Ss][Ee][Tt][[:space:]]+DRIVERNAME=[A-Za-z0-9_-]+/ {
+          line = $0
+          sub(/^[[:space:]]*[Ss][Ee][Tt][[:space:]]+DRIVERNAME=/, "", line)
+          sub(/[^A-Za-z0-9_-].*$/, "", line)
+          print line; found = 1
+        }' "$f" 2>/dev/null || true)
     fi
   fi
   if [ -z "$name" ]; then
-    for f in "$d"/installscript_*.vdf; do
-      [ -f "$f" ] || continue
-      name=$(grep -oE 'atvi-(brynhildr|randgrid)[A-Za-z0-9_-]*' "$f" 2>/dev/null | head -1 || true)
+    while IFS= read -r f; do
+      [ -n "$f" ] && [ -f "$f" ] || continue
+      name=$(LC_ALL=C awk '
+        !found && match($0, /atvi-(brynhildr|randgrid)[A-Za-z0-9_-]*/) {
+          print substr($0, RSTART, RLENGTH); found = 1
+        }' "$f" 2>/dev/null || true)
       [ -n "$name" ] && break
-    done
+    done < <(find "$d" -maxdepth 1 -type f -iname 'installscript_*.vdf' 2>/dev/null | LC_ALL=C sort)
   fi
+  printf '%s\n' "$name"
+}
+
+mw19_select_driver() {   # <game_dir> -> prints path to matching brynhildr.sys or Randgrid.sys
+  local d=$1 bryn="" rand="" explicit=""
+  bryn=$(mw19_find_file_ci "$d" "brynhildr.sys" 2>/dev/null || true)
+  rand=$(mw19_find_file_ci "$d" "Randgrid.sys" 2>/dev/null || true)
+  if [ -n "$bryn" ] && [ -n "$rand" ]; then
+    explicit=$(mw19_detect_driver_name_explicit "$d")
+    case "$explicit" in
+      *[Rr][Aa][Nn][Dd][Gg][Rr][Ii][Dd]*) printf '%s\n' "$rand"; return 0 ;;
+      *) printf '%s\n' "$bryn"; return 0 ;;
+    esac
+  fi
+  if [ -n "$bryn" ]; then
+    printf '%s\n' "$bryn"
+  elif [ -n "$rand" ]; then
+    printf '%s\n' "$rand"
+  fi
+}
+
+mw19_detect_driver_name() {   # <game_dir> [driver_filename]
+  local d=$1 drv_file=${2:-} name=""
+  name=$(mw19_detect_driver_name_explicit "$d")
   if [ -z "$name" ]; then
     case "$drv_file" in
-      [Rr]andgrid.sys) name="atvi-randgrid_sr" ;;
+      [Rr]andgrid.[Ss][Yy][Ss]) name="atvi-randgrid_sr" ;;
       *)
         if mw19_find_file_ci "$d" "steam_api64.dll" >/dev/null 2>&1; then
           name="atvi-brynhildr_steam_iw8"
@@ -400,7 +460,9 @@ mw19_pre_metal_ca_abort() {   # <session_log>
 }
 
 mw19_stop() {
-  local dm_bin gpctl
+  local dm_bin gpctl steam_ca_pfx steam_pfx
+  steam_ca_pfx="${mw19_steam_ca_prefix:-${home:-}/prefix-mw19-steam-crossarch}"
+  steam_pfx="${mw19_steam_prefix:-${home:-}/prefix-mw19-steam-native}"
   declare -F sil_dx12_display_restore >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-display.sh" ] || . "$kit/tools/dx12-display.sh"
   if [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ]; then
     pkill -TERM -if 'C:\\mw2019\\ModernWarfare\.exe' 2>/dev/null || true
@@ -409,6 +471,22 @@ mw19_stop() {
   dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
   if sil_dx12_display_should_restore_on_stop "${home:-}"; then
     sil_dx12_display_restore "$dm_bin" "$gpctl" "${home:-}" "$kit" "" 1
+  fi
+  if [ -n "${home:-}" ] && [ ! -L "$steam_ca_pfx" ] && [ -d "$steam_ca_pfx" ] && [ -x "$mw19_ca_engine/bin/wineserver" ]; then
+    if declare -F mw19_steam_shutdown >/dev/null 2>&1 && [ -x "$mw19_ca_engine/bin/wine" ]; then
+      mw19_steam_shutdown "$mw19_ca_engine/bin/wine" "$steam_ca_pfx" || true
+    fi
+    WINEPREFIX="$steam_ca_pfx" mw19_stop_wineserver "$mw19_ca_engine/bin/wineserver"
+  fi
+  if [ -n "${home:-}" ] && [ ! -L "$steam_pfx" ] && [ -d "$steam_pfx" ]; then
+    if declare -F mw19_steam_shutdown >/dev/null 2>&1 && [ -x "$mw19_engine/lib/wine/x86_64-unix/wine" ]; then
+      mw19_steam_shutdown "$mw19_engine/lib/wine/x86_64-unix/wine" "$steam_pfx" || true
+    fi
+    if [ -x "$mw19_engine/bin/wineserver" ]; then
+      WINEPREFIX="$steam_pfx" mw19_stop_wineserver "$mw19_engine/bin/wineserver"
+    elif [ -x "$home/engine/bin/wineserver" ]; then
+      WINEPREFIX="$steam_pfx" mw19_stop_wineserver "$home/engine/bin/wineserver"
+    fi
   fi
   if [ -d "$mw19_ca_prefix" ] && [ -x "$mw19_ca_engine/bin/wineserver" ]; then
     WINEPREFIX="$mw19_ca_prefix" mw19_stop_wineserver "$mw19_ca_engine/bin/wineserver"
@@ -801,6 +879,523 @@ mw19_crossarch_service_ready() {   # <wine> <service> <driver path>
   return 1
 }
 
+# --- Steam Library bridge (AppID 2000950) ------------------------------------
+# Runs genuine Steam MW2019 in isolated GPTK 4 prefixes (prefix-mw19-steam-*)
+# linked to prefix-steam's Steam installation and saved sign-in so steam_api64.dll
+# authenticates cleanly without putting GPTK 4 or Ricochet DLLs into prefix-steam.
+
+mw19_run_steam_sh() {
+  local host_user="${mw19_host_user:-${USER:-}}"
+  env -u WINEPREFIX -u WINESERVER -u WINELOADER -u WINEDLLPATH -u WINEDLLOVERRIDES \
+      -u WINEARCH -u WINEESYNC -u WINEMSYNC -u DYLD_INSERT_LIBRARIES -u CX_ROOT \
+      -u D3DM_MTL4 -u D3DM_EXE_OVERRIDE -u D3DM_ENABLE_METALFX -u DIRHELPER_USER_DIR_SUFFIX \
+      ${host_user:+"USER=$host_user"} \
+      /bin/bash "$kit/steam.sh" "$@"
+}
+
+# Detect the Wine username inside prefix-steam (typically "crossover") so Wine 12
+# CrossArch uses the same GetUserNameA() DPAPI key to decrypt local.vdf tokens.
+mw19_steam_detect_user() {
+  local src_pfx="$home/prefix-steam"
+  [ ! -L "$src_pfx" ] && [ -d "$src_pfx/drive_c/users" ] && [ ! -L "$src_pfx/drive_c/users" ] || return 1
+  /usr/bin/python3 -I - "$src_pfx" <<'PY'
+import os, re, stat, sys
+
+src_pfx = sys.argv[1]
+users = os.path.join(src_pfx, "drive_c", "users")
+if not os.path.isdir(users) or os.path.islink(users):
+    sys.exit(1)
+
+skip = {"public", "default", "all users", "default user"}
+candidates = []
+for name in sorted(os.listdir(users)):
+    if name.startswith(".") or name.casefold() in skip:
+        continue
+    if not re.match(r"^[A-Za-z0-9._-]+$", name):
+        continue
+    u = os.path.join(users, name)
+    try:
+        st = os.lstat(u)
+    except OSError:
+        continue
+    if stat.S_ISDIR(st.st_mode):
+        candidates.append((name, u))
+
+def score_user(name, u):
+    cur = u
+    for part in ("AppData", "Local", "Steam"):
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return 1 if name.casefold() == "crossover" else 0
+        except OSError:
+            return -1
+        if not stat.S_ISDIR(st.st_mode):
+            return -1
+    lv = os.path.join(cur, "local.vdf")
+    try:
+        if stat.S_ISREG(os.lstat(lv).st_mode):
+            return 3
+    except OSError:
+        pass
+    return 2
+
+best = None
+best_score = -1
+for name, u in candidates:
+    sc = score_user(name, u)
+    if sc > best_score:
+        best_score = sc
+        best = name
+
+if best is None or best_score < 0:
+    sys.exit(1)
+print(best)
+PY
+}
+
+mw19_steam_handoff() {
+  [ "${MW19_STEAM_CLIENT:-1}" != 0 ] || return 0
+  local src_pfx="$home/prefix-steam"
+  local steamdir="$src_pfx/drive_c/Program Files (x86)/Steam"
+  [ ! -L "$src_pfx" ] && [ -f "$steamdir/Steam.exe" ] ||
+    die "Install Steam for Windows in Siliconium's Steam Library first."
+  [ -s "$steamdir/config/loginusers.vdf" ] ||
+    die "Sign in to Steam in Siliconium's Steam Library first (tick Remember me), then launch Call of Duty: Modern Warfare again."
+  . "$kit/tools/steam-session.sh"
+  local st=0
+  steam_client_running || st=$?
+  if [ "$st" -eq 0 ]; then
+    step "Handing off Steam session to Modern Warfare…"
+    mw19_run_steam_sh quit ||
+      die "Close Steam or finish any active Steam download before launching Call of Duty: Modern Warfare."
+  fi
+}
+
+mw19_steam_prepare_prefix() {   # <target_prefix> <engine_mode: rosetta|crossarch> <wine_bin> <wineserver_bin> <log_file>
+  local pfx=$1 mode=$2 wbin=$3 wsbin=$4 log_file=$5
+  local src_pfx="$home/prefix-steam"
+  local src_steam="$src_pfx/drive_c/Program Files (x86)/Steam"
+  [ ! -L "$src_pfx" ] && [ -d "$src_pfx" ] || die "Install Steam for Windows in Siliconium's Steam Library first."
+  [ ! -L "$src_steam" ] && [ -d "$src_steam" ] && [ -f "$src_steam/Steam.exe" ] ||
+    die "Install Steam for Windows in Siliconium's Steam Library first."
+  [ ! -L "$pfx" ] && [ -d "$pfx" ] && [ ! -L "$pfx/drive_c" ] && [ -d "$pfx/drive_c" ] ||
+    die "Invalid Modern Warfare Steam prefix layout."
+  [ ! -L "$pfx/drive_c/users" ] && [ -d "$pfx/drive_c/users" ] ||
+    die "Invalid Modern Warfare Steam prefix users folder."
+
+  # 1. Link Steam installation directory (and Common Files\Steam for Steam Client Service)
+  #    into the isolated MW2019 Steam prefix.
+  local pfx_pf86="$pfx/drive_c/Program Files (x86)"
+  [ ! -L "$pfx_pf86" ] || die "Invalid Program Files (x86) link in Modern Warfare Steam prefix."
+  mkdir -p "$pfx_pf86"
+  local pfx_steam="$pfx_pf86/Steam"
+  if [ -d "$pfx_steam" ] && [ ! -L "$pfx_steam" ]; then
+    rmdir "$pfx_steam" 2>/dev/null ||
+      die "Unexpected Steam folder in Modern Warfare's Steam prefix. Reset MW2019 runtimes in Settings and try again."
+  fi
+  ln -sfn "$src_steam" "$pfx_steam" || die "Could not link Steam into Modern Warfare's Steam prefix."
+
+  local src_common="$src_pfx/drive_c/Program Files (x86)/Common Files"
+  local src_common_steam="$src_common/Steam"
+  if [ ! -L "$src_common" ] && [ ! -L "$src_common_steam" ] && [ -d "$src_common_steam" ]; then
+    local pfx_common="$pfx_pf86/Common Files"
+    [ ! -L "$pfx_common" ] || die "Invalid Common Files link in Modern Warfare Steam prefix."
+    mkdir -p "$pfx_common"
+    local pfx_common_steam="$pfx_common/Steam"
+    if [ -d "$pfx_common_steam" ] && [ ! -L "$pfx_common_steam" ]; then
+      rmdir "$pfx_common_steam" 2>/dev/null ||
+        die "Unexpected Common Files/Steam folder in Modern Warfare's Steam prefix. Reset MW2019 runtimes in Settings and try again."
+    fi
+    ln -sfn "$src_common_steam" "$pfx_common_steam" ||
+      die "Could not link Steam Service files into Modern Warfare's Steam prefix."
+  fi
+
+  # 2. Link AppData/Local/Steam (local.vdf refresh token & htmlcache) from prefix-steam.
+  local src_steam_local=""
+  src_steam_local=$(/usr/bin/python3 -I - "$src_pfx" <<'PY'
+import os, stat, sys
+
+src_pfx = sys.argv[1]
+users = os.path.join(src_pfx, "drive_c", "users")
+if not os.path.isdir(users) or os.path.islink(users):
+    sys.exit(1)
+
+skip = {"public", "default", "all users", "default user"}
+candidates = []
+for name in sorted(os.listdir(users)):
+    if name.startswith(".") or name.casefold() in skip:
+        continue
+    u = os.path.join(users, name)
+    try:
+        st = os.lstat(u)
+    except OSError:
+        continue
+    if stat.S_ISDIR(st.st_mode):
+        candidates.append((name, u))
+
+def safe_steam_local(u):
+    cur = u
+    for part in ("AppData", "Local", "Steam"):
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return cur, False, False
+        except OSError:
+            return None, False, False
+        if not stat.S_ISDIR(st.st_mode):
+            return None, False, False
+    has_local = False
+    lv = os.path.join(cur, "local.vdf")
+    try:
+        has_local = stat.S_ISREG(os.lstat(lv).st_mode)
+    except OSError:
+        has_local = False
+    return cur, True, has_local
+
+picked = None
+for score_target in (3, 2, 1, 0):
+    for name, u in candidates:
+        path, exists, has_local = safe_steam_local(u)
+        if path is None:
+            continue
+        score = 3 if has_local else (2 if exists else (1 if name.casefold() == "crossover" else 0))
+        if score == score_target:
+            picked = path
+            break
+    if picked is not None:
+        break
+
+if picked is None:
+    sys.exit(1)
+
+# Create AppData/Local/Steam only if every existing parent is a real directory.
+cur = os.path.dirname(os.path.dirname(os.path.dirname(picked)))
+for part in ("AppData", "Local", "Steam"):
+    cur = os.path.join(cur, part)
+    try:
+        st = os.lstat(cur)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.exit(1)
+    except FileNotFoundError:
+        os.mkdir(cur, 0o755)
+print(picked)
+PY
+  ) || die "Could not locate Steam user data in Steam's prefix."
+
+  local src_steam_user=""
+  src_steam_user=$(basename -- "$(dirname -- "$(dirname -- "$(dirname -- "$src_steam_local")")")")
+  if [[ "$src_steam_user" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$src_steam_user" != "." ] && [ "$src_steam_user" != ".." ]; then
+    [ ! -L "$pfx/drive_c/users/$src_steam_user" ] || die "Invalid Steam user link in Modern Warfare Steam prefix."
+    mkdir -p "$pfx/drive_c/users/$src_steam_user"
+  fi
+
+  local udir ubase
+  for udir in "$pfx"/drive_c/users/*; do
+    [ ! -L "$udir" ] && [ -d "$udir" ] || continue
+    ubase=$(basename -- "$udir")
+    case "$(printf '%s' "$ubase" | tr 'A-Z' 'a-z')" in
+      .*|public|default|"all users"|"default user") continue ;;
+    esac
+    [ ! -L "$udir/AppData" ] && [ ! -L "$udir/AppData/Local" ] ||
+      die "Invalid AppData link in Modern Warfare Steam prefix."
+    mkdir -p "$udir/AppData/Local"
+    if [ -d "$udir/AppData/Local/Steam" ] && [ ! -L "$udir/AppData/Local/Steam" ]; then
+      rmdir "$udir/AppData/Local/Steam" 2>/dev/null ||
+        die "Unexpected AppData/Local/Steam folder in Modern Warfare's Steam prefix. Reset MW2019 runtimes in Settings and try again."
+    fi
+    ln -sfn "$src_steam_local" "$udir/AppData/Local/Steam" ||
+      die "Could not link Steam user data into Modern Warfare's Steam prefix."
+  done
+
+  # 3. Mirror external drive letters from prefix-steam and external-drives.conf.
+  mkdir -p "$pfx/dosdevices"
+  if [ ! -L "$src_pfx/dosdevices" ] && [ -d "$src_pfx/dosdevices" ]; then
+    local dlink dname dtarget
+    for dlink in "$src_pfx/dosdevices"/[d-y]:; do
+      [ -L "$dlink" ] || continue
+      dname=$(basename -- "$dlink")
+      dtarget=$(readlink "$dlink" 2>/dev/null || true)
+      [ -n "$dtarget" ] && ln -sfn "$dtarget" "$pfx/dosdevices/$dname" 2>/dev/null || true
+    done
+  fi
+  if [ -f "$kit/tools/external-drives.sh" ]; then
+    . "$kit/tools/external-drives.sh"
+    sil_ext_sync_prefix "$pfx" "" || true
+  fi
+
+  # 4. Sync MachineGuid (Wine DPAPI local.vdf key), Steam install paths, drive types,
+  #    and HKCU\Software\Valve\Steam login settings from prefix-steam (SHA-256 cached).
+  local reg_file="$pfx/drive_c/mw19-steam-sync.reg"
+  local reg_stamp="$pfx/.sil-mw19-steam-reg-sig"
+  local reg_sig=""
+  umask 077
+  /usr/bin/python3 -I - "$src_pfx" "$pfx" "$reg_file" <<'PY' || die "Could not prepare Steam registry sync for Modern Warfare."
+import os, re, stat, sys
+
+src_pfx, dst_pfx, out_path = sys.argv[1:4]
+
+def read_reg_sections(path, wanted):
+    results = {w: [] for w in wanted}
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return results
+        with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
+            lines = f.readlines()
+    except OSError:
+        return results
+
+    cur_sec = None
+    buf = []
+    def flush_entry():
+        nonlocal buf
+        if cur_sec is not None and buf:
+            results[cur_sec].append("".join(buf))
+        buf = []
+
+    for idx, line in enumerate(lines):
+        if idx == 0 and line.startswith("\ufeff"):
+            line = line[1:]
+        s = line.strip()
+        if s.startswith("["):
+            flush_entry()
+            cur_sec = None
+            m = re.match(r"^\[([^\]]+)\]", s)
+            if m:
+                key = m.group(1).lower()
+                if key in results:
+                    cur_sec = key
+            continue
+        if cur_sec is None:
+            continue
+        if buf:
+            buf.append(line)
+            if not s.endswith("\\"):
+                flush_entry()
+            continue
+        if not s or s.startswith("#") or s.startswith(";"):
+            continue
+        if "=" in s:
+            buf = [line]
+            if not s.endswith("\\"):
+                flush_entry()
+    flush_entry()
+    return results
+
+sys_secs = read_reg_sections(os.path.join(src_pfx, "system.reg"), [
+    r"software\\microsoft\\cryptography",
+    r"software\\valve\\steam",
+    r"software\\wow6432node\\valve\\steam",
+    r"software\\wow6432node\\valve\\steamservice",
+    r"system\\controlset001\\services\\steam client service",
+    r"software\\wine\\drives",
+])
+usr_secs = read_reg_sections(os.path.join(src_pfx, "user.reg"), [
+    r"software\\valve\\steam",
+])
+
+def convert_wine_reg_entry(entry):
+    # Convert Wine's internal str(2):"..." (REG_EXPAND_SZ) syntax into standard
+    # Windows Registry Editor Version 5.00 hex(2): UTF-16LE bytes so regedit
+    # imports service ImagePath values cleanly without syntax errors.
+    stripped = entry.rstrip("\r\n")
+    m = re.match(r'^((?:"(?:\\.|[^"\\])*"|@)\s*)=str\(2\):"(.*)"$', stripped)
+    if not m:
+        return entry if entry.endswith("\n") else entry + "\n"
+    lhs, raw = m.group(1), m.group(2)
+    unescaped = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in ("\\", '"'):
+                unescaped.append(nxt)
+                i += 2
+                continue
+        unescaped.append(ch)
+        i += 1
+    data = ("".join(unescaped) + "\0").encode("utf-16le")
+    hex_bytes = ",".join(f"{b:02x}" for b in data)
+    return f"{lhs}=hex(2):{hex_bytes}\n"
+
+def extract_named(entries, keep_names=None, drop_names=None):
+    out = []
+    for entry in entries:
+        first = entry.splitlines()[0].strip()
+        k = first.split("=", 1)[0].strip().lower()
+        if keep_names is not None and k not in keep_names:
+            continue
+        if drop_names is not None and k in drop_names:
+            continue
+        out.append(convert_wine_reg_entry(entry))
+    return out
+
+out = ["Windows Registry Editor Version 5.00\n\n"]
+
+mguid = extract_named(sys_secs[r"software\\microsoft\\cryptography"], keep_names={'"machineguid"'})
+if mguid:
+    out.append("[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Cryptography]\n")
+    out.extend(mguid)
+    out.append("\n")
+
+for sec_key, hklm_path in (
+    (r"software\\valve\\steam", r"HKEY_LOCAL_MACHINE\Software\Valve\Steam"),
+    (r"software\\wow6432node\\valve\\steam", r"HKEY_LOCAL_MACHINE\Software\Wow6432Node\Valve\Steam"),
+):
+    vals = extract_named(sys_secs[sec_key], drop_names={'"steampid"', '"activeuser"'})
+    out.append(f"[{hklm_path}]\n")
+    if not any(v.strip().lower().startswith('"installpath"=') for v in vals):
+        out.append('"InstallPath"="C:\\\\Program Files (x86)\\\\Steam"\n')
+    out.extend(vals)
+    out.append("\n")
+
+for sec_key, hklm_path in (
+    (r"software\\wow6432node\\valve\\steamservice", r"HKEY_LOCAL_MACHINE\Software\Wow6432Node\Valve\SteamService"),
+    (r"system\\controlset001\\services\\steam client service", r"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\Steam Client Service"),
+):
+    vals = extract_named(sys_secs[sec_key])
+    if vals:
+        out.append(f"[{hklm_path}]\n")
+        out.extend(vals)
+        out.append("\n")
+
+drives = {}
+for entry in sys_secs[r"software\\wine\\drives"]:
+    first = entry.strip()
+    m = re.match(r'^"([a-zA-Z]:)"=(.+)$', first)
+    if m:
+        drives[m.group(1).lower()] = m.group(2)
+dd_dir = os.path.join(dst_pfx, "dosdevices")
+if os.path.isdir(dd_dir) and not os.path.islink(dd_dir):
+    for name in sorted(os.listdir(dd_dir)):
+        if len(name) == 2 and name[1] == ":" and "d" <= name[0].lower() <= "y":
+            drives.setdefault(name.lower(), '"hd"')
+if drives:
+    out.append("[HKEY_LOCAL_MACHINE\\Software\\Wine\\Drives]\n")
+    for k in sorted(drives):
+        out.append(f'"{k}"={drives[k]}\n')
+    out.append("\n")
+
+out.append("[HKEY_CURRENT_USER\\Software\\Valve\\Steam]\n")
+out.append('"AutoLoginUser"=""\n')
+out.append('"RememberPassword"=dword:00000000\n')
+out.append('"AlreadyRetriedOfflineMode"=dword:00000000\n')
+out.append('"SteamPath"="c:/program files (x86)/steam"\n')
+out.append('"SteamExe"="c:/program files (x86)/steam/steam.exe"\n')
+steam_usr_vals = extract_named(
+    usr_secs[r"software\\valve\\steam"],
+    drop_names={'"runningappid"', '"startupmodetmp"', '"steambeta"'},
+)
+out.extend(steam_usr_vals)
+out.append("\n")
+
+out.append("[HKEY_CURRENT_USER\\Software\\Valve\\Steam\\ActiveProcess]\n")
+out.append('"ActiveUser"=dword:00000000\n')
+out.append('"pid"=dword:00000000\n')
+
+with open(out_path, "w", encoding="utf-8", errors="surrogateescape") as f:
+    f.writelines(out)
+os.chmod(out_path, 0o600)
+PY
+  umask 022
+
+  reg_sig=$(/usr/bin/shasum -a 256 "$reg_file" 2>/dev/null | awk '{print $1}') || true
+  if [ -n "$reg_sig" ] && [ "$(cat "$reg_stamp" 2>/dev/null || true)" != "$reg_sig" ]; then
+    local rc=0
+    if [ "$mode" = "crossarch" ]; then
+      mw19_start_ca_wineserver "$log_file"
+      WINEPREFIX="$pfx" WINESERVER="$wsbin" WINEDEBUG="-all,+err" \
+        "$wbin" regedit "C:\\mw19-steam-sync.reg" </dev/null >> "$log_file" 2>&1 || rc=$?
+      mw19_stop_wineserver "$wsbin"
+    else
+      WINEPREFIX="$pfx" WINESERVER="$wsbin" WINEDEBUG="-all,+err" \
+        WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
+        "$wbin" regedit "C:\\mw19-steam-sync.reg" </dev/null >> "$log_file" 2>&1 || rc=$?
+      WINEPREFIX="$pfx" "$wsbin" -k 2>/dev/null || true
+      WINEPREFIX="$pfx" "$wsbin" -w 2>/dev/null || true
+    fi
+    rm -f "$reg_file"
+    [ "$rc" -eq 0 ] || die "Could not sync Steam settings into Modern Warfare's Steam prefix (exit $rc)."
+    printf '%s\n' "$reg_sig" > "$reg_stamp" || true
+  else
+    rm -f "$reg_file"
+  fi
+}
+
+mw19_steam_start() {   # <wine_bin> <steam_log>
+  [ "${MW19_STEAM_CLIENT:-1}" != 0 ] || return 0
+  local wbin=$1 steam_log=$2
+  local steamdir="$home/prefix-steam/drive_c/Program Files (x86)/Steam"
+  local target_steam="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
+  [ -f "$target_steam/Steam.exe" ] || die "Steam.exe was not found in Modern Warfare's Steam prefix."
+  . "$kit/tools/steam-session.sh"
+  local mark
+  mark=$(steam_connection_mark)
+  steam_record_session_mark
+  step "Signing in to Steam for Call of Duty: Modern Warfare…"
+  (
+    cd "$target_steam" || exit 1
+    unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE CX_ROOT \
+          CX_ACTIVE_GRAPHICS_BACKEND CX_APPLEGPTK_LIBD3DSHARED_PATH \
+          D3DM_MTL4 D3DM_EXE_OVERRIDE D3DM_ENABLE_METALFX D3DM_SUPPORT_DXR \
+          D3DM_BOUNDS_CHECK D3DM_SAMPLE_NAN_TO_ZERO D3DM_FLUSH_POS_INF_TO_NAN \
+          D3DM_POSITION_INVARIANCE DIRHELPER_USER_DIR_SUFFIX
+    export WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=;d3d11=b;dxgi=b"
+    export WINEDEBUG="-all,+err"
+    trap '' HUP
+    exec "$wbin" Steam.exe -silent -cef-disable-gpu -cef-disable-gpu-compositing -cef-disable-sandbox
+  ) < /dev/null > "$steam_log" 2>&1 &
+  if ! steam_wait_login "$mark" "${MW19_STEAM_LOGIN_TRIES:-240}"; then
+    die "Steam did not finish signing in for Call of Duty: Modern Warfare. Open Steam in Steam Library, sign in with Remember me enabled, and try again. See logs/$(basename -- "$steam_log")."
+  fi
+  mw19_steam_started=1
+  if [ "${MW19_STEAM_IPC_GRACE:-1}" != 0 ]; then
+    sleep "${MW19_STEAM_IPC_GRACE:-1}"
+  fi
+}
+
+mw19_steam_shutdown() {   # <wine_bin> <target_prefix>
+  local wbin=$1 pfx=$2
+  local steamdir="$home/prefix-steam/drive_c/Program Files (x86)/Steam"
+  local target_steam="$pfx/drive_c/Program Files (x86)/Steam"
+  [ -x "$wbin" ] && [ -f "$target_steam/Steam.exe" ] || return 0
+  [ -f "$kit/tools/steam-session.sh" ] || return 0
+  . "$kit/tools/steam-session.sh"
+  if ! steam_client_running; then
+    return 0
+  fi
+  (
+    cd "$target_steam" || exit 0
+    unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE CX_ROOT \
+          CX_ACTIVE_GRAPHICS_BACKEND CX_APPLEGPTK_LIBD3DSHARED_PATH \
+          D3DM_MTL4 D3DM_EXE_OVERRIDE D3DM_ENABLE_METALFX D3DM_SUPPORT_DXR \
+          DIRHELPER_USER_DIR_SUFFIX
+    local suser=""
+    if declare -F mw19_steam_detect_user >/dev/null 2>&1; then
+      suser=$(mw19_steam_detect_user 2>/dev/null || true)
+    fi
+    if [[ "$suser" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$suser" != "." ] && [ "$suser" != ".." ]; then
+      export USER="$suser"
+    fi
+    export WINEPREFIX="$pfx"
+    export WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=;d3d11=b;dxgi=b"
+    export WINEDEBUG="-all"
+    "$wbin" Steam.exe -shutdown < /dev/null > /dev/null 2>&1
+  ) || true
+  local i tries="${MW19_STEAM_SHUTDOWN_TRIES:-16}"
+  for ((i = 0; i < tries; i++)); do
+    steam_client_running || break
+    sleep 0.5
+  done
+  steam_clear_session_mark
+  return 0
+}
+
 mw19_launch_crossarch() {   # <mw19_dir> <mw19_exe_name>
   # Script-scoped mw19_dir/wine_bin so Bash 3.2 EXIT traps still see them after die() unwinds locals.
   mw19_dir=$1
@@ -812,6 +1407,19 @@ mw19_launch_crossarch() {   # <mw19_dir> <mw19_exe_name>
   mkdir -p "$mw19_ca_prefix" "$mw19_ca_cache" "$mw19_logs"
 
   unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE CX_ROOT WINELOADER ROSETTA_ADVERTISE_AVX
+
+  mw19_host_user="${USER:-}"
+  local mw19_steam_user=""
+  if [ "$mw19_steam_mode" = 1 ]; then
+    mw19_steam_user=$(mw19_steam_detect_user 2>/dev/null || true)
+    if [[ "$mw19_steam_user" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$mw19_steam_user" != "." ] && [ "$mw19_steam_user" != ".." ]; then
+      # Match prefix-steam's Wine username (e.g. crossover) so Wine 12 crypt32
+      # DPAPI decrypts Steam's local.vdf saved login token seamlessly.
+      export USER="$mw19_steam_user"
+    else
+      mw19_steam_user=""
+    fi
+  fi
 
   wine_bin="$mw19_ca_engine/bin/wine"
   export PATH="$mw19_ca_engine/bin:$PATH"
@@ -832,20 +1440,26 @@ mw19_launch_crossarch() {   # <mw19_dir> <mw19_exe_name>
   #    doing so causes services.exe to fail with ERROR_DIRECTORY (267) and drop
   #    PlugPlay/winebus/winehid. Run with WINEMSYNC=0 WINEESYNC=0 + wineserver -w.
   [ -f "$kit/tools/crossarch-prefix.sh" ] && . "$kit/tools/crossarch-prefix.sh"
+  local ca_boot_log="$home/logs/mw19-crossarch-wineboot.log"
+  [ "$mw19_steam_mode" = 1 ] && ca_boot_log="$home/logs/mw19-steam-crossarch-wineboot.log"
   local prefix_fresh=0
   if [ ! -f "$mw19_ca_prefix/system.reg" ] || [ ! -d "$mw19_ca_prefix/drive_c/windows/system32" ]; then
     prefix_fresh=1
     step "Preparing isolated Native ARM64 CrossArchitecture prefix for Call of Duty: Modern Warfare (one-time setup)"
-    : > "$home/logs/mw19-crossarch-wineboot.log"
+    : > "$ca_boot_log"
     mw19_stop_wineserver "$WINESERVER"
     WINEMSYNC=0 WINEESYNC=0 WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
-      "$wine_bin" wineboot --init < /dev/null >> "$home/logs/mw19-crossarch-wineboot.log" 2>&1 ||
-      die "Failed to initialize Modern Warfare CrossArchitecture Wine prefix (see logs/mw19-crossarch-wineboot.log)."
-    "$WINESERVER" -w < /dev/null >> "$home/logs/mw19-crossarch-wineboot.log" 2>&1 || true
+      "$wine_bin" wineboot --init < /dev/null >> "$ca_boot_log" 2>&1 ||
+      die "Failed to initialize Modern Warfare CrossArchitecture Wine prefix (see logs/$(basename -- "$ca_boot_log"))."
+    "$WINESERVER" -w < /dev/null >> "$ca_boot_log" 2>&1 || true
   fi
 
   # Keep Documents prefix-local and migrate existing players/ configs from prefix-mw19-native once
   sil_mw19_prefix_dirs "$mw19_ca_prefix" || die "The MW2019 ARM64 prefix contains an invalid Windows folder."
+  if [ -n "${mw19_steam_user:-}" ] && [ -d "$mw19_ca_prefix/drive_c/users" ] && [ ! -L "$mw19_ca_prefix/drive_c/users" ]; then
+    [ ! -L "$mw19_ca_prefix/drive_c/users/$mw19_steam_user" ] || die "Invalid Steam user link in Modern Warfare ARM64 prefix."
+    mkdir -p "$mw19_ca_prefix/drive_c/users/$mw19_steam_user"
+  fi
   . "$kit/tools/mw19-import-players.sh" || die "Missing profile import helper."
   mw19_profile_dirs "$mw19_ca_prefix" prepare || die "Cannot isolate the Modern Warfare profile."
 
@@ -958,29 +1572,34 @@ REG
   if [ "$prefix_fresh" = 0 ] && declare -F sil_ca_prefix_needs_service_repair >/dev/null 2>&1 &&
      sil_ca_prefix_needs_service_repair "$mw19_ca_prefix"; then
     step "Repairing Modern Warfare Wine controller services (keeps saves and settings)"
-    sil_ca_repair_prefix_services "$mw19_ca_prefix" "$wine_bin" "$WINESERVER" "$home/logs/mw19-crossarch-wineboot.log" "$ca_reg_stamp" ||
-      die "Failed to repair Modern Warfare Wine controller services (see logs/mw19-crossarch-wineboot.log)."
+    sil_ca_repair_prefix_services "$mw19_ca_prefix" "$wine_bin" "$WINESERVER" "$ca_boot_log" "$ca_reg_stamp" ||
+      die "Failed to repair Modern Warfare Wine controller services (see logs/$(basename -- "$ca_boot_log"))."
   fi
   ca_reg_sig=$(sil_digest_files "$reg_file" "$mw19_ca_engine/lib/wine/aarch64-unix/ntdll.so") ||
     die "Could not verify CrossArchitecture Wine setup files."
   if [ "$(cat "$ca_reg_stamp" 2>/dev/null || true)" != "$ca_reg_sig" ]; then
     for ca_reg_try in 1 2 3; do
       ca_reg_rc=0
-      mw19_start_ca_wineserver "$home/logs/mw19-crossarch-wineboot.log"
-      WINEDEBUG="-all,+err" "$wine_bin" regedit "C:\\${reg_file##*/}" </dev/null >>"$home/logs/mw19-crossarch-wineboot.log" 2>&1 || ca_reg_rc=$?
+      mw19_start_ca_wineserver "$ca_boot_log"
+      WINEDEBUG="-all,+err" "$wine_bin" regedit "C:\\${reg_file##*/}" </dev/null >>"$ca_boot_log" 2>&1 || ca_reg_rc=$?
       [ "$ca_reg_rc" -eq 0 ] && break
       mw19_stop_wineserver "$WINESERVER"
       sleep 1
     done
     if [ "$ca_reg_rc" -ne 0 ]; then
       rm -f "$reg_file"
-      die "CrossArchitecture Wine registry setup failed (exit $ca_reg_rc). See logs/mw19-crossarch-wineboot.log."
+      die "CrossArchitecture Wine registry setup failed (exit $ca_reg_rc). See logs/$(basename -- "$ca_boot_log")."
     fi
     printf '%s\n' "$ca_reg_sig" > "$ca_reg_stamp" || die "Could not save CrossArchitecture Wine setup status."
     # Restart wineserver so winebus.sys re-reads WineBus\Devices\054c/* on clean startup
     mw19_stop_wineserver "$WINESERVER"
   fi
   rm -f "$reg_file"
+
+  if [ "$mw19_steam_mode" = 1 ]; then
+    mw19_steam_handoff
+    mw19_steam_prepare_prefix "$mw19_ca_prefix" crossarch "$wine_bin" "$WINESERVER" "$ca_boot_log"
+  fi
 
   # 4-5. Hardware detection, display policy, and M1-M6+ preset + safety locks
   local mem_gb gpu_cores pcores chip_gen gpu_tier workers vram_scale tex_res shadow_res render_res aa_mode cfg_w cfg_h target_res
@@ -1006,6 +1625,9 @@ REG
         "$wine_bin" sc stop "$drv_name" </dev/null >/dev/null 2>&1 || true
       sleep 0.2
     fi
+    if [ "${mw19_steam_mode:-0}" = 1 ] && [ "${mw19_steam_started:-0}" = 1 ] && [ -x "${wine_bin:-}" ]; then
+      mw19_steam_shutdown "$wine_bin" "$mw19_ca_prefix" || true
+    fi
     mw19_stop_wineserver "$WINESERVER"
     mw19_profile_dirs "$mw19_ca_prefix" cleanup 2>/dev/null || true
     sil_iw8_clear_lock "${mw19_dir:-}"
@@ -1027,14 +1649,19 @@ REG
   mw19_stop_wineserver "$WINESERVER"
   mw19_start_ca_wineserver "$home/logs/mw19.log"
   local drv_path="" win_drv=""
-  drv_path=$(mw19_find_file_ci "$mw19_dir" "brynhildr.sys" 2>/dev/null || true)
-  [ -z "$drv_path" ] && drv_path=$(mw19_find_file_ci "$mw19_dir" "Randgrid.sys" 2>/dev/null || true)
+  drv_path=$(mw19_select_driver "$mw19_dir")
   if [ -n "$drv_path" ] && [ -f "$drv_path" ]; then
     has_drv=1
     drv_name=$(mw19_detect_driver_name "$mw19_dir" "${drv_path##*/}")
     win_drv="C:\\mw2019\\${drv_path##*/}"
     mw19_crossarch_service_ready "$wine_bin" "$drv_name" "$win_drv" ||
       die "Could not confirm the Modern Warfare game service is running under Wine ARM64. See logs/mw19.log. Choose Automatic (Rosetta 2) in Settings and launch again."
+  fi
+  if [ "$mw19_steam_mode" = 1 ]; then
+    mw19_steam_start "$wine_bin" "$home/logs/mw19-steam-crossarch.log"
+    export SteamAppId=2000950 SteamGameId=2000950
+  else
+    unset SteamAppId SteamGameId
   fi
 
   # 8. Export Apple GPTK 4 (Metal 3/4 + MetalFX Temporal) + verified LLVM/AIR flags +
@@ -1077,12 +1704,24 @@ REG
   gptk4_ver=$(mw19_gptk4_version)
   ctrl_summary=$(sil_ca_controller_log_summary "$mw19_ca_engine")
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
-  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} fastir=${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$mw19_log"
+  local mode_tag="" eff_bink_fix="${MW19_BINK_FIX:-1}" eff_mic="${MW19_MIC_CAPTURE:-0}"
+  if [ "$mw19_steam_mode" = 1 ]; then
+    mode_tag="Steam · "
+    eff_bink_fix="${STEAM_MW19_BINK_FIX:-0}"
+  fi
+  export MW19_BINK_FIX="$eff_bink_fix"
+  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [${mode_tag}Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} binkfix=${eff_bink_fix} mic=${eff_mic} fastir=${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$mw19_log"
   printf 'session log: %s\n' "$session_log" >> "$mw19_log"
 
-  step "Offline multiplayer: let shaders finish, then press X (Create Local Game) before opening Weapons."
+  if [ "$mw19_steam_mode" = 1 ]; then
+    step "Steam Library: let shaders finish installing on the menu; choose No if asked for optimal settings."
+  else
+    step "Offline multiplayer: let shaders finish, then press X (Create Local Game) before opening Weapons."
+  fi
   step "Launching Call of Duty: Modern Warfare (Native ARM64 CrossArchitecture + Apple GPTK 4 Metal ${mtl_ver})…"
-  sil_iw8_watch_settings mw19 "$wine_bin" "$mw19_log"
+  if [ "$mw19_steam_mode" != 1 ]; then
+    sil_iw8_watch_settings mw19 "$wine_bin" "$mw19_log"
+  fi
   cd "$mw19_ca_prefix/drive_c/mw2019" || die "Could not enter Modern Warfare game folder."
 
   local rc=0 ca_nop_dylib="$kit/payload/mw19/libmw19-crossarch-arm64.dylib"
@@ -1116,32 +1755,47 @@ REG
     export SIL_METAL4_OPT_EXE="${SIL_METAL4_OPT_EXE:-ModernWarfare.exe}"
     export SIL_STAGE_BC="${SIL_STAGE_BC:-0}"
   fi
-  local mw19_attempt=1
+  local mw19_attempt=1 game_debug="$WINEDEBUG"
+  if [ "$game_debug" = "-all" ]; then
+    game_debug="-all,err+virtual,err+seh"
+  fi
   : > "$session_log"
   while :; do
     rc=0
     if [ -n "$mw19_dyld" ]; then
-      SIL_REFLEX_APP=mw19 SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$mw19_dyld" \
+      WINEDEBUG="$game_debug" SIL_REFLEX_APP=mw19 SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$mw19_dyld" \
         MW19_SKIP_TESS="${MW19_SKIP_TESS:-1}" \
-        MW19_BINK_FIX="${MW19_BINK_FIX:-1}" \
+        MW19_BINK_FIX="$eff_bink_fix" \
+        MW19_MIC_CAPTURE="$eff_mic" \
         "$wine_bin" "C:\\mw2019\\${mw19_exe_name}" ${launch_args[@]+"${launch_args[@]}"} >> "$session_log" 2>&1 || rc=$?
     else
-      "$wine_bin" "C:\\mw2019\\${mw19_exe_name}" ${launch_args[@]+"${launch_args[@]}"} >> "$session_log" 2>&1 || rc=$?
+      WINEDEBUG="$game_debug" "$wine_bin" "C:\\mw2019\\${mw19_exe_name}" ${launch_args[@]+"${launch_args[@]}"} >> "$session_log" 2>&1 || rc=$?
     fi
-    if [ "$mw19_attempt" = 1 ] && [ "$rc" = 134 ] && mw19_pre_metal_ca_abort "$session_log"; then
-      step "Modern Warfare hit a pre-Metal CrossArchitecture abort (exit 134). Retrying once…"
-      printf 'pre-Metal CrossArchitecture abort (exit 134); retrying once\n' >> "$mw19_log"
+    if [ "$mw19_attempt" = 1 ] && {
+         { [ "$rc" = 134 ] && mw19_pre_metal_ca_abort "$session_log"; } ||
+         { [ "$rc" = 5 ] && ! grep -qE '\[D3DMetal:|\[sil-mtl-cache\]' "$session_log" 2>/dev/null && grep -q 'Unhandled page fault' "$session_log" 2>/dev/null; };
+       }; then
+      step "Modern Warfare hit a pre-Metal CrossArchitecture startup fault (exit $rc). Retrying once…"
+      printf 'pre-Metal CrossArchitecture startup fault (exit %s); retrying once\n' "$rc" >> "$mw19_log"
       printf '\n--- retry attempt 2 ---\n' >> "$session_log"
       mw19_attempt=2
       sleep 1
       sil_iw8_clear_lock "$mw19_dir"
+      if [ "$mw19_steam_mode" = 1 ] && [ "${mw19_steam_started:-0}" = 1 ]; then
+        mw19_steam_shutdown "$wine_bin" "$mw19_ca_prefix" || true
+        mw19_steam_started=0
+      fi
       mw19_stop_wineserver "$WINESERVER"
       mw19_start_ca_wineserver "$home/logs/mw19.log"
       if [ "${has_drv:-0}" = 1 ] && [ -n "${drv_name:-}" ] && [ -n "${win_drv:-}" ]; then
         WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
           mw19_crossarch_service_ready "$wine_bin" "$drv_name" "$win_drv" || true
       fi
-      sil_iw8_watch_settings mw19 "$wine_bin" "$mw19_log"
+      if [ "$mw19_steam_mode" = 1 ]; then
+        mw19_steam_start "$wine_bin" "$home/logs/mw19-steam-crossarch.log"
+      else
+        sil_iw8_watch_settings mw19 "$wine_bin" "$mw19_log"
+      fi
       continue
     fi
     break
@@ -1175,9 +1829,21 @@ mw19_launch() {
   mw19_check_platform
 
   # Script-scoped mw19_dir so Bash 3.2 EXIT traps still see it after die() unwinds locals.
-  mw19_dir="${OWN_MW19_DIR:-}"
-  [ -n "$mw19_dir" ] && [ -d "$mw19_dir" ] ||
-    die "Choose your Call of Duty: Modern Warfare (2019) folder in Your Own Game Files first."
+  if [ "$mw19_steam_mode" = 1 ]; then
+    mw19_prefix="$mw19_steam_prefix"
+    mw19_ca_prefix="$mw19_steam_ca_prefix"
+    if [ -n "${MW19_STEAM_DIR:-}" ]; then
+      mw19_dir="$MW19_STEAM_DIR"
+    else
+      mw19_dir=$(mw19_run_steam_sh gamedir 2000950 2>/dev/null || true)
+    fi
+    [ -n "$mw19_dir" ] && [ -d "$mw19_dir" ] ||
+      die "Call of Duty: Modern Warfare (2019) is not downloaded in Steam yet."
+  else
+    mw19_dir="${OWN_MW19_DIR:-}"
+    [ -n "$mw19_dir" ] && [ -d "$mw19_dir" ] ||
+      die "Choose your Call of Duty: Modern Warfare (2019) folder in Your Own Game Files first."
+  fi
   local mw19_exe_path
   mw19_exe_path=$(mw19_find_file_ci "$mw19_dir" "ModernWarfare.exe" 2>/dev/null || true)
   [ -n "$mw19_exe_path" ] && [ -f "$mw19_exe_path" ] ||
@@ -1210,11 +1876,13 @@ mw19_launch() {
   export WINEDEBUG="${WINEDEBUG:--all}"
 
   # 1. Initialize isolated Native Rosetta 2 Wine 11.0 prefix (one-time)
+  local ros_boot_log_name="mw19-wineboot.log"
+  [ "$mw19_steam_mode" = 1 ] && ros_boot_log_name="mw19-steam-wineboot.log"
   if [ ! -f "$mw19_prefix/system.reg" ] || [ ! -d "$mw19_prefix/drive_c/windows/system32" ]; then
     step "Preparing isolated Wine prefix for Call of Duty: Modern Warfare (one-time setup)"
     WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
-      "$WINELOADER" wineboot --init < /dev/null > "$home/logs/mw19-wineboot.log" 2>&1 ||
-      die "Failed to initialize Modern Warfare Wine prefix (see logs/mw19-wineboot.log)."
+      "$WINELOADER" wineboot --init < /dev/null > "$home/logs/$ros_boot_log_name" 2>&1 ||
+      die "Failed to initialize Modern Warfare Wine prefix (see logs/$ros_boot_log_name)."
     "$WINESERVER" -w 2>/dev/null || true
   fi
 
@@ -1318,10 +1986,15 @@ Windows Registry Editor Version 5.00
 REG
   local pre_reg_sig
   pre_reg_sig=$(cat "$mw19_prefix/.sil-mw19-reg-sig" 2>/dev/null || true)
-  sil_native_registry "$reg_file" "$mw19_prefix/.sil-mw19-reg-sig" "mw19-wineboot.log"
+  sil_native_registry "$reg_file" "$mw19_prefix/.sil-mw19-reg-sig" "$ros_boot_log_name"
   if [ "$(cat "$mw19_prefix/.sil-mw19-reg-sig" 2>/dev/null || true)" != "$pre_reg_sig" ]; then
     "$WINESERVER" -k 2>/dev/null || true
     "$WINESERVER" -w 2>/dev/null || true
+  fi
+
+  if [ "$mw19_steam_mode" = 1 ]; then
+    mw19_steam_handoff
+    mw19_steam_prepare_prefix "$mw19_prefix" rosetta "$WINELOADER" "$WINESERVER" "$home/logs/$ros_boot_log_name"
   fi
 
   # 4-5. Hardware detection, display policy, and M1-M6+ preset + safety locks
@@ -1349,6 +2022,9 @@ REG
         "$WINELOADER" sc stop "$drv_name" </dev/null >/dev/null 2>&1 || true
       sleep 0.2
     fi
+    if [ "${mw19_steam_mode:-0}" = 1 ] && [ "${mw19_steam_started:-0}" = 1 ] && [ -x "${WINELOADER:-}" ]; then
+      mw19_steam_shutdown "$WINELOADER" "$mw19_prefix" || true
+    fi
     [ -n "${WINESERVER:-}" ] && "$WINESERVER" -k 2>/dev/null || true
     mw19_profile_dirs "$mw19_prefix" cleanup 2>/dev/null || true
     sil_iw8_clear_lock "${mw19_dir:-}"
@@ -1369,8 +2045,7 @@ REG
   # Start persistent wineserver (-p60 with no space) and (if present) Ricochet driver
   "$WINESERVER" -p60 2>/dev/null || true
   local bryn_path=""
-  bryn_path=$(mw19_find_file_ci "$mw19_dir" "brynhildr.sys" 2>/dev/null || true)
-  [ -z "$bryn_path" ] && bryn_path=$(mw19_find_file_ci "$mw19_dir" "Randgrid.sys" 2>/dev/null || true)
+  bryn_path=$(mw19_select_driver "$mw19_dir")
   if [ -n "$bryn_path" ] && [ -f "$bryn_path" ]; then
     has_brynhildr=1
     local bryn_name=${bryn_path##*/}
@@ -1383,8 +2058,18 @@ REG
     fi
     if ! "$WINELOADER" sc query "$drv_name" 2>/dev/null | grep -q "RUNNING"; then
       "$WINELOADER" sc start "$drv_name" >/dev/null 2>&1 || true
-      sleep 1
+      local drv_try
+      for drv_try in 1 2 3 4 5 6; do
+        sleep 1
+        "$WINELOADER" sc query "$drv_name" 2>/dev/null | grep -q "RUNNING" && break
+      done
     fi
+  fi
+  if [ "$mw19_steam_mode" = 1 ]; then
+    mw19_steam_start "$WINELOADER" "$home/logs/mw19-steam.log"
+    export SteamAppId=2000950 SteamGameId=2000950
+  else
+    unset SteamAppId SteamGameId
   fi
 
   # 8. Export Apple GPTK 4 (Metal 4 on macOS 27+, Metal 3 on macOS 15-26 + MetalFX Temporal)
@@ -1404,7 +2089,11 @@ REG
   export D3DM_NVNGX_PATH="C:\\windows\\system32"
   mw19_rosetta_metal "$mtl4_default"
   export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${MW19_HUD:-0}}"
-  export MW19_BINK_FIX="${MW19_BINK_FIX:-1}"
+  if [ "$mw19_steam_mode" = 1 ]; then
+    export MW19_BINK_FIX="${STEAM_MW19_BINK_FIX:-0}"
+  else
+    export MW19_BINK_FIX="${MW19_BINK_FIX:-1}"
+  fi
   export MW19_SKIP_TESS="${MW19_SKIP_TESS:-1}"
   sil_dx12_gamemode on "$gpctl"
 
@@ -1445,19 +2134,28 @@ REG
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
   local ctrl_summary
   ctrl_summary=$(sil_ca_controller_log_summary "$mw19_engine")
-  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} binkfix=${MW19_BINK_FIX} fastir=${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}} fragnan=${MW19_FLUSH_FRAG_NAN:-1} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$mw19_log"
+  local mode_tag=""
+  [ "$mw19_steam_mode" = 1 ] && mode_tag="Steam · "
+  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [${mode_tag}Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} binkfix=${MW19_BINK_FIX} fastir=${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}} fragnan=${MW19_FLUSH_FRAG_NAN:-1} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$mw19_log"
   printf 'session log: %s\n' "$session_log" >> "$mw19_log"
   mw19_warn_gptk4_compat "$gptk4_ver" "$mw19_log" 0 ""
 
-  step "Offline multiplayer: let shaders finish, then press X (Create Local Game) before opening Weapons."
+  if [ "$mw19_steam_mode" = 1 ]; then
+    step "Steam Library: let shaders finish installing on the menu; choose No if asked for optimal settings."
+  else
+    step "Offline multiplayer: let shaders finish, then press X (Create Local Game) before opening Weapons."
+  fi
   step "Launching Call of Duty: Modern Warfare (Native Rosetta 2 + Apple GPTK 4 Metal ${mtl_ver})…"
-  sil_iw8_watch_settings mw19 "$WINELOADER" "$mw19_log"
+  if [ "$mw19_steam_mode" != 1 ]; then
+    sil_iw8_watch_settings mw19 "$WINELOADER" "$mw19_log"
+  fi
   cd "$mw19_prefix/drive_c/mw2019" || die "Could not enter Modern Warfare game folder."
 
   local rc=0 hot_nop=0 reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-x86_64.dylib" mw19_dyld=""
   if [ -f "$mw19_nop_dylib" ]; then
-    # The runtime also checks the offline 1.67 PE metadata and each NOP.
-    if [ "$drv_name" = atvi-brynhildr_steam_iw8 ] && [ "${MW19_HOT_NOP:-1}" = 1 ]; then
+    # Never patch ModernWarfare.exe .text in memory in Steam mode (anti-cheat safety);
+    # rely strictly on the macOS POSIX SIGILL handler instead.
+    if [ "$mw19_steam_mode" != 1 ] && [ "$drv_name" = atvi-brynhildr_steam_iw8 ] && [ "${MW19_HOT_NOP:-1}" = 1 ]; then
       hot_nop=1
     fi
     mw19_dyld="$mw19_nop_dylib"
@@ -1484,13 +2182,21 @@ REG
 }
 
 case "${1:-}" in
-launch) mw19_launch ;;
+launch)
+  shift
+  case "${1:-}" in
+    --steam) mw19_steam_mode=1 ;;
+    "") ;;
+    *) die "usage: mw19.sh launch [--steam] | stop | reset" ;;
+  esac
+  mw19_launch
+  ;;
 stop)   mw19_stop ;;
 reset)
   mw19_stop
   exec /bin/bash "$kit/uninstall.sh" mw19
   ;;
 *)
-  die "usage: mw19.sh launch | stop | reset"
+  die "usage: mw19.sh launch [--steam] | stop | reset"
   ;;
 esac

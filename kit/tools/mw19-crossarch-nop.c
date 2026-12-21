@@ -128,6 +128,23 @@ static uint64_t * const    *g_ec_bitmap_ptr         = NULL;
 
 static const struct mach_header_64 *g_libca_mh = NULL;
 static intptr_t g_libca_slide = 0;
+static const struct mach_header_64 *g_ntdll_mh = NULL;
+static intptr_t g_ntdll_slide = 0;
+static volatile int g_ntdll_rc_patched = 0;
+static volatile int g_wm_flush_patched = 0;
+static void *(*g_wm_get_win_data)(void *) = NULL;
+static void  (*g_wm_release_win_data)(void *) = NULL;
+static void  (*g_wm_set_view_hidden)(void *, int) = NULL;
+static pthread_mutex_t *g_wm_win_data_mutex = NULL;
+
+uint64_t g_mw19_usr1_restore_ret   = 0;
+uint64_t g_mw19_libca_3558_ret     = 0;
+uint64_t g_mw19_is_emulated_code   = 0;
+uint64_t g_mw19_restore_ctx_direct = 0;
+uint64_t g_mw19_restore_ctx_emul   = 0;
+uint32_t g_mw19_usr1_stack_fix_hits = 0;
+
+extern void mw19_restore_context_check_tramp(void);
 
 static int g_is_mw19 = -1;
 static int g_is_iw8mod = 0;
@@ -177,6 +194,7 @@ static int g_wz144_mempaged_guard = 0;
 static atomic_uint g_mempaged_guard_hits = 0;
 
 static int safe_read(uint64_t addr, void *dst, size_t sz);
+static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, const char *target);
 static int read_pe_export_name_and_size(uint64_t base, char *out_name, size_t out_sz, uint32_t *out_img_sz);
 static uint64_t redirect_shadow_pe_to_real(uint64_t fault_rip, uint64_t rdi, uint32_t mach_thread);
 static void try_redirect_shadow_pe_prejit(uint64_t pc);
@@ -236,6 +254,193 @@ static void log_unhandled_exc(uint32_t kind, uint32_t x86_exc, uint64_t rip, uin
     }
     buf[n++] = '\n';
     (void)write(STDERR_FILENO, buf, (size_t)n);
+}
+
+static atomic_uint g_fastfail_logged = 0;
+
+static void log_fastfail_diag(uint32_t kind, uint32_t x86_exc, const uint8_t *x86_ctx, uint64_t rip)
+{
+    if (atomic_fetch_add(&g_fastfail_logged, 1) >= 4) return;
+    static const char hx[] = "0123456789abcdef";
+    uint64_t rax = 0, rcx = 0, rdx = 0, rsp = 0, rbp = 0;
+    memcpy(&rax, x86_ctx + 0x18, 8);
+    memcpy(&rcx, x86_ctx + 0x28, 8);
+    memcpy(&rdx, x86_ctx + 0x30, 8);
+    memcpy(&rbp, x86_ctx + 0x48, 8);
+    memcpy(&rsp, x86_ctx + 0x50, 8);
+
+    char buf[1024];
+    int n = 0;
+    const char *s;
+    s = "[mw19-ca] fastfail kind="; while (*s) buf[n++] = *s++;
+    buf[n++] = hx[kind & 0xF];
+    s = " exc=0x"; while (*s) buf[n++] = *s++;
+    for (int i = 7; i >= 0; i--) buf[n++] = hx[(x86_exc >> (i * 4)) & 0xF];
+    s = " rip=0x"; while (*s) buf[n++] = *s++;
+    log_hex64(buf + n, rip); n += 16;
+    s = " rcx=0x"; while (*s) buf[n++] = *s++;
+    log_hex64(buf + n, rcx); n += 16;
+    s = " rax=0x"; while (*s) buf[n++] = *s++;
+    log_hex64(buf + n, rax); n += 16;
+    s = " rdx=0x"; while (*s) buf[n++] = *s++;
+    log_hex64(buf + n, rdx); n += 16;
+    s = " rsp=0x"; while (*s) buf[n++] = *s++;
+    log_hex64(buf + n, rsp); n += 16;
+    s = " rbp=0x"; while (*s) buf[n++] = *s++;
+    log_hex64(buf + n, rbp); n += 16;
+
+    /* Find enclosing PE image base (allow gaps across protected pages) */
+    uint64_t pe_base = 0;
+    uint32_t pe_img_sz = 0;
+    uint64_t scan = rip & ~0xFFFFULL;
+    for (int st = 0; st < 2560 && scan >= 0x10000ULL; st++, scan -= 0x10000ULL) {
+        uint8_t mz[2];
+        if (!safe_read(scan, mz, 2)) continue;
+        if (mz[0] == 'M' && mz[1] == 'Z') {
+            uint8_t hdr[0x100];
+            uint32_t pe = 0;
+            if (safe_read(scan, hdr, sizeof(hdr))) {
+                memcpy(&pe, hdr + 0x3c, 4);
+                if (pe <= 0x200) {
+                    uint8_t sig[0x60];
+                    if (safe_read(scan + pe, sig, sizeof(sig)) &&
+                        sig[0] == 'P' && sig[1] == 'E' && sig[2] == 0 && sig[3] == 0) {
+                        uint32_t isz = 0;
+                        memcpy(&isz, sig + 24 + 56, 4);
+                        if (isz >= 0x1000 && rip < scan + (uint64_t)isz) {
+                            pe_base = scan;
+                            pe_img_sz = isz;
+                            s = " base=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, scan); n += 16;
+                            s = " rva=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, rip - scan); n += 16;
+                            char nm[48];
+                            if (read_pe_export_name_and_size(scan, nm, sizeof(nm), NULL)) {
+                                s = " mod="; while (*s) buf[n++] = *s++;
+                                for (int k = 0; k < 31 && nm[k] >= 0x20 && nm[k] < 0x7f; k++) buf[n++] = nm[k];
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    buf[n++] = '\n';
+    (void)write(STDERR_FILENO, buf, (size_t)n);
+
+    /* Line 2: surrounding code bytes [rip-16..rip+16] */
+    uint8_t surrounding[32];
+    if (rip >= 16 && safe_read(rip - 16, surrounding, sizeof(surrounding))) {
+        n = 0;
+        s = "[mw19-ca] fastfail code="; while (*s) buf[n++] = *s++;
+        for (int i = 0; i < 32; i++) {
+            buf[n++] = hx[surrounding[i] >> 4];
+            buf[n++] = hx[surrounding[i] & 0xF];
+        }
+        buf[n++] = '\n';
+        (void)write(STDERR_FILENO, buf, (size_t)n);
+
+        /* Decode MSVC __report_gsfailure `lea rcx, [rip+disp32]` (48 8D 0D) at rip+2 */
+        if (surrounding[16] == 0xCD && surrounding[17] == 0x29 &&
+            surrounding[18] == 0x48 && surrounding[19] == 0x8D && surrounding[20] == 0x0D) {
+            int32_t disp = 0;
+            memcpy(&disp, surrounding + 21, 4);
+            uint64_t ep_va = (rip + 9ULL) + (int64_t)disp;
+            uint64_t ep[2] = {0, 0};
+            if (safe_read(ep_va, ep, sizeof(ep))) {
+                uint32_t ecode = 0;
+                uint64_t eaddr = 0, crip = 0, crsp = 0, crbp = 0, crcx = 0;
+                if (ep[0] >= 0x10000ULL) {
+                    (void)safe_read(ep[0], &ecode, 4);
+                    (void)safe_read(ep[0] + 0x10ULL, &eaddr, 8);
+                }
+                if (ep[1] >= 0x10000ULL) {
+                    (void)safe_read(ep[1] + 0x80ULL, &crcx, 8);
+                    (void)safe_read(ep[1] + 0x98ULL, &crsp, 8);
+                    (void)safe_read(ep[1] + 0xa0ULL, &crbp, 8);
+                    (void)safe_read(ep[1] + 0xf8ULL, &crip, 8);
+                }
+                n = 0;
+                s = "[mw19-ca] fastfail gs_ep=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, ep_va); n += 16;
+                s = " ecode=0x"; while (*s) buf[n++] = *s++;
+                for (int i = 7; i >= 0; i--) buf[n++] = hx[(ecode >> (i * 4)) & 0xF];
+                s = " eaddr=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, eaddr); n += 16;
+                s = " crip=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, crip); n += 16;
+                s = " crsp=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, crsp); n += 16;
+                s = " crbp=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, crbp); n += 16;
+                s = " crcx=0x"; while (*s) buf[n++] = *s++;
+                log_hex64(buf + n, crcx); n += 16;
+                if (pe_base && crip >= pe_base && crip < pe_base + (uint64_t)pe_img_sz) {
+                    s = " crva=0x"; while (*s) buf[n++] = *s++;
+                    log_hex64(buf + n, crip - pe_base); n += 16;
+                }
+                buf[n++] = '\n';
+                (void)write(STDERR_FILENO, buf, (size_t)n);
+
+                uint64_t target_pc = crip >= 0x10000ULL ? crip : eaddr;
+                uint8_t ccode[64];
+                if (target_pc >= 0x10020ULL && safe_read(target_pc - 32ULL, ccode, sizeof(ccode))) {
+                    n = 0;
+                    s = "[mw19-ca] fastfail gs_code="; while (*s) buf[n++] = *s++;
+                    for (int i = 0; i < 64; i++) {
+                        buf[n++] = hx[ccode[i] >> 4];
+                        buf[n++] = hx[ccode[i] & 0xF];
+                    }
+                    buf[n++] = '\n';
+                    (void)write(STDERR_FILENO, buf, (size_t)n);
+                }
+            }
+        }
+    }
+
+    /* Stack dump: 32 qwords (256 bytes) from rsp..rsp+0x100 in 4 lines + caller code bytes */
+    uint64_t stk[32];
+    if (rsp >= 0x10000ULL && safe_read(rsp, stk, sizeof(stk))) {
+        for (int row = 0; row < 4; row++) {
+            n = 0;
+            s = "[mw19-ca] fastfail stk+0x"; while (*s) buf[n++] = *s++;
+            uint32_t off = (uint32_t)(row * 64);
+            buf[n++] = hx[(off >> 4) & 0xF];
+            buf[n++] = hx[off & 0xF];
+            buf[n++] = '=';
+            for (int i = 0; i < 8; i++) {
+                if (i) buf[n++] = ',';
+                log_hex64(buf + n, stk[row * 8 + i]); n += 16;
+            }
+            buf[n++] = '\n';
+            (void)write(STDERR_FILENO, buf, (size_t)n);
+        }
+        /* Dump up to 4 candidate return addresses inside the PE's .text */
+        int found = 0;
+        for (int i = 6; i < 32 && found < 4; i++) {
+            uint64_t v = stk[i];
+            if (pe_base && v >= pe_base + 0x1000ULL && v < pe_base + (uint64_t)pe_img_sz) {
+                uint8_t cb[48];
+                if (v >= 32 && safe_read(v - 32ULL, cb, sizeof(cb))) {
+                    n = 0;
+                    s = "[mw19-ca] fastfail frame["; while (*s) buf[n++] = *s++;
+                    buf[n++] = hx[(i >> 4) & 0xF];
+                    buf[n++] = hx[i & 0xF];
+                    s = "] rva=0x"; while (*s) buf[n++] = *s++;
+                    log_hex64(buf + n, v - pe_base); n += 16;
+                    s = " code="; while (*s) buf[n++] = *s++;
+                    for (int j = 0; j < 48; j++) {
+                        buf[n++] = hx[cb[j] >> 4];
+                        buf[n++] = hx[cb[j] & 0xF];
+                    }
+                    buf[n++] = '\n';
+                    (void)write(STDERR_FILENO, buf, (size_t)n);
+                    found++;
+                }
+            }
+        }
+    }
 }
 
 static const char *path_leaf(const char *s)
@@ -313,6 +518,218 @@ static int patch_bytes(uint64_t addr, const uint8_t *bytes, size_t len, int is_e
         sys_icache_invalidate((void *)(uintptr_t)addr, len);
     }
     return 1;
+}
+
+/* --- winemac.so macdrv_surface_flush AB-BA deadlock guard (MW19_WINEMAC_FIX=1) --- */
+static void mw19_macdrv_flush_hide_view(void *hwnd)
+{
+    if (!hwnd || !g_wm_win_data_mutex || !g_wm_get_win_data ||
+        !g_wm_release_win_data || !g_wm_set_view_hidden) {
+        return;
+    }
+    if (pthread_mutex_trylock(g_wm_win_data_mutex) == 0) {
+        void *data = g_wm_get_win_data(hwnd);
+        if (data) {
+            void *view = *(void **)((uint8_t *)data + 0x10);
+            if (view) {
+                g_wm_set_view_hidden(view, 1);
+                *(void **)((uint8_t *)data + 0x10) = NULL;
+            }
+            g_wm_release_win_data(data);
+        }
+        pthread_mutex_unlock(g_wm_win_data_mutex);
+    }
+}
+
+static int check_winemac_flush_site(uint64_t site, uint64_t p_get, uint64_t p_hid, uint64_t p_rel)
+{
+    uint32_t insns[11];
+    if (!safe_read(site, insns, sizeof(insns))) return 0;
+    if ((insns[0] & 0xFC000000U) != 0x94000000U ||
+        insns[1] != 0xb4000140U ||
+        insns[2] != 0xf9400808U ||
+        insns[3] != 0xb40000e8U ||
+        (insns[7] & 0xFC000000U) != 0x94000000U ||
+        (insns[10] & 0xFC000000U) != 0x94000000U) {
+        return 0;
+    }
+    int32_t imm0  = ((int32_t)(insns[0]  << 6)) >> 6;
+    int32_t imm7  = ((int32_t)(insns[7]  << 6)) >> 6;
+    int32_t imm10 = ((int32_t)(insns[10] << 6)) >> 6;
+    if (site + (int64_t)imm0 * 4LL != p_get) return 0;
+    if (site + 28ULL + (int64_t)imm7 * 4LL != p_hid) return 0;
+    if (site + 40ULL + (int64_t)imm10 * 4LL != p_rel) return 0;
+    return 1;
+}
+
+static uint64_t find_winemac_flush_site(const struct mach_header_64 *mh, intptr_t slide,
+                                        uint64_t p_get, uint64_t p_hid, uint64_t p_rel)
+{
+    uint64_t fast = (uint64_t)(uintptr_t)mh + 0x2c258ULL;
+    if (check_winemac_flush_site(fast, p_get, p_hid, p_rel)) return fast;
+
+    const uint8_t *lc_ptr = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)lc_ptr;
+        if (lc->cmdsize < sizeof(*lc)) break;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            const struct section_64 *sects = (const struct section_64 *)(seg + 1);
+            for (uint32_t j = 0; j < seg->nsects; j++) {
+                if (strncmp(sects[j].sectname, "__text", 16) != 0) continue;
+                uint64_t base = (uint64_t)((intptr_t)sects[j].addr + slide);
+                uint64_t sz = sects[j].size;
+                for (uint64_t off = 0; off + 44ULL <= sz; off += 4ULL) {
+                    uint32_t w = 0;
+                    if (!safe_read(base + off, &w, 4)) break;
+                    if ((w & 0xFC000000U) == 0x94000000U) {
+                        int32_t imm = ((int32_t)(w << 6)) >> 6;
+                        if (base + off + (int64_t)imm * 4LL == p_get &&
+                            check_winemac_flush_site(base + off, p_get, p_hid, p_rel)) {
+                            return base + off;
+                        }
+                    }
+                }
+            }
+        }
+        lc_ptr += lc->cmdsize;
+    }
+    return 0;
+}
+
+static void try_patch_winemac_deadlock(const struct mach_header_64 *mh, intptr_t slide)
+{
+    if (g_wm_flush_patched) return;
+    uint64_t p_get = find_macho_sym(mh, slide, "_get_win_data");
+    uint64_t p_rel = find_macho_sym(mh, slide, "_release_win_data");
+    uint64_t p_hid = find_macho_sym(mh, slide, "_macdrv_set_view_hidden");
+    if (!p_get || !p_rel || !p_hid) return;
+
+    uint32_t rel_insns[3];
+    if (!safe_read(p_rel, rel_insns, sizeof(rel_insns))) return;
+    uint32_t adrp = rel_insns[1], addi = rel_insns[2];
+    if ((adrp & 0x9F00001FU) != 0x90000000U || (addi & 0xFFC003FFU) != 0x91000000U) return;
+    int64_t immlo = (int64_t)((adrp >> 29) & 3U);
+    int64_t immhi = (int64_t)((adrp >> 5) & 0x7FFFFU);
+    int64_t imm = (immhi << 2) | immlo;
+    if (imm & (1LL << 20)) imm -= (1LL << 21);
+    uint64_t page = ((p_rel + 4ULL) & ~0xFFFULL) + (uint64_t)(imm << 12);
+    uint64_t off12 = (uint64_t)((addi >> 10) & 0xFFFU);
+    uint64_t mutex_addr = page + off12;
+
+    uint64_t site = find_winemac_flush_site(mh, slide, p_get, p_hid, p_rel);
+    if (!site) return;
+
+    g_wm_get_win_data = (void *(*)(void *))(uintptr_t)p_get;
+    g_wm_release_win_data = (void (*)(void *))(uintptr_t)p_rel;
+    g_wm_set_view_hidden = (void (*)(void *, int))(uintptr_t)p_hid;
+    g_wm_win_data_mutex = (pthread_mutex_t *)(uintptr_t)mutex_addr;
+
+    uint32_t patch[6];
+    patch[0] = 0x58000090U; /* ldr x16, .+16 */
+    patch[1] = 0xD63F0200U; /* blr x16 */
+    patch[2] = 0x14000009U; /* b +0x24 (-> site + 0x2c) */
+    patch[3] = 0xD503201FU; /* nop */
+    uint64_t fn_va = (uint64_t)(uintptr_t)&mw19_macdrv_flush_hide_view;
+    memcpy(&patch[4], &fn_va, 8);
+    if (patch_bytes(site, (const uint8_t *)patch, sizeof(patch), 1)) {
+        g_wm_flush_patched = 1;
+        fprintf(stderr, "[mw19-ca] guarded winemac.so macdrv_surface_flush against AB-BA deadlock\n");
+        fflush(stderr);
+    }
+}
+
+/* --- ntdll.so _restore_context SIGUSR1 guest-stack clobber guard (MW19_CA_SIGUSR1_STACK_FIX=1) --- */
+static uint64_t find_libca_3558_ret(const struct mach_header_64 *mh, intptr_t slide)
+{
+    if (!mh || mh->magic != MH_MAGIC_64) return 0;
+    const uint8_t *lc_ptr = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)lc_ptr;
+        if (lc->cmdsize < sizeof(*lc)) break;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            const struct section_64 *sects = (const struct section_64 *)(seg + 1);
+            for (uint32_t j = 0; j < seg->nsects; j++) {
+                if (strncmp(sects[j].sectname, "__text", 16) != 0) continue;
+                uint64_t base = (uint64_t)((intptr_t)sects[j].addr + slide);
+                uint64_t sz = sects[j].size;
+                for (uint64_t off = 0; off + 16ULL <= sz; off += 4ULL) {
+                    uint32_t w[4];
+                    if (!safe_read(base + off, w, sizeof(w))) break;
+                    /* blr x8; ldr x8, [x21, #0x1788]; cbz x8, ...; strb w24, [x8] */
+                    if (w[0] == 0xd63f0100U && w[1] == 0xf94bc6a8U &&
+                        (w[2] & 0xff00001fU) == 0xb4000008U && w[3] == 0x39000118U) {
+                        return base + off + 4ULL;
+                    }
+                }
+            }
+        }
+        lc_ptr += lc->cmdsize;
+    }
+    return 0;
+}
+
+static void try_patch_ntdll_restore_context(void)
+{
+    if (g_ntdll_rc_patched || !g_ntdll_mh || !g_libca_mh) return;
+
+    uint64_t p_usr1 = find_macho_sym(g_ntdll_mh, g_ntdll_slide, "_usr1_handler");
+    uint64_t p_rc   = find_macho_sym(g_ntdll_mh, g_ntdll_slide, "_restore_context");
+    if (!p_usr1 || !p_rc) return;
+
+    uint32_t u_pro[7];
+    if (!safe_read(p_usr1, u_pro, sizeof(u_pro))) return;
+    if (u_pro[4] != 0xa9044ff4U || u_pro[5] != 0xa9057bfdU || u_pro[6] != 0x910143fdU) {
+        return;
+    }
+
+    uint64_t usr1_ret = 0;
+    for (uint64_t off = 0; off < 0x800ULL; off += 4ULL) {
+        uint32_t insn = 0;
+        if (!safe_read(p_usr1 + off, &insn, 4)) break;
+        if ((insn & 0xFC000000U) == 0x94000000U) {
+            int32_t imm26 = ((int32_t)(insn << 6)) >> 6;
+            if (p_usr1 + off + (int64_t)imm26 * 4LL == p_rc) {
+                usr1_ret = p_usr1 + off + 4ULL;
+                break;
+            }
+        }
+    }
+    if (!usr1_ret) return;
+
+    uint64_t libca_ret = find_libca_3558_ret(g_libca_mh, g_libca_slide);
+    if (!libca_ret) return;
+
+    uint64_t site = p_rc + 0x1cULL;
+    uint32_t orig[4];
+    if (!safe_read(site, orig, sizeof(orig))) return;
+    if (orig[0] != 0xf9408420U || (orig[1] & 0xFC000000U) != 0x94000000U ||
+        orig[2] != 0xf94082a8U || (orig[3] & 0xFF00001FU) != 0x34000000U) {
+        return;
+    }
+    int32_t bl_imm26 = ((int32_t)(orig[1] << 6)) >> 6;
+    uint64_t is_emul_va = (site + 4ULL) + (int64_t)bl_imm26 * 4LL;
+    int32_t cbz_imm19 = ((int32_t)(orig[3] << 8)) >> 13;
+    uint64_t direct_va = (site + 12ULL) + (int64_t)cbz_imm19 * 4LL;
+    uint64_t emul_va = site + 16ULL;
+
+    g_mw19_usr1_restore_ret   = usr1_ret & 0x0000FFFFFFFFFFFFULL;
+    g_mw19_libca_3558_ret     = libca_ret & 0x0000FFFFFFFFFFFFULL;
+    g_mw19_is_emulated_code   = is_emul_va;
+    g_mw19_restore_ctx_direct = direct_va;
+    g_mw19_restore_ctx_emul   = emul_va;
+
+    uint32_t detour[4];
+    detour[0] = 0x58000050U; /* ldr x16, .+8 */
+    detour[1] = 0xD61F0200U; /* br x16 */
+    uint64_t tramp_va = (uint64_t)(uintptr_t)&mw19_restore_context_check_tramp;
+    memcpy(&detour[2], &tramp_va, 8);
+    if (patch_bytes(site, (const uint8_t *)detour, sizeof(detour), 1)) {
+        g_ntdll_rc_patched = 1;
+        fprintf(stderr, "[mw19-ca] guarded ntdll.so _restore_context against SIGUSR1 guest-stack clobber\n");
+        fflush(stderr);
+    }
 }
 
 static int is_iw8mod_app(void)
@@ -1346,6 +1763,13 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
     }
 
     if (kind == 2 || kind == 6) {
+        uint8_t prev2[2] = {0, 0};
+        if ((code[0] == 0xCD && code[1] == 0x29) ||
+            (rip >= 0x10002ULL && safe_read(rip - 2ULL, prev2, 2) &&
+             prev2[0] == 0xCD && prev2[1] == 0x29)) {
+            log_fastfail_diag(kind, x86_exc, x86_ctx, rip);
+            return action;
+        }
         int len = decode_hint_nop(code, (int)sizeof(code));
         if (len > 0) {
             rip += (uint64_t)len;
@@ -1526,14 +1950,27 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
     if (!mh || mh->magic != MH_MAGIC_64) return;
     if (g_ca_hooked && g_fi_hooked && (!g_ss_enabled || g_ss_got_hooked) &&
         g_tess_patched && g_orig_invalidate_region &&
+        g_wm_flush_patched && g_ntdll_rc_patched &&
         (g_ca_mic_patched || g_mic_capture_enabled)) return;
 
     Dl_info dli;
     if (!dladdr(mh, &dli) || !dli.dli_fname) return;
 
-    /* 0. CoreAudio eCapture Direct Scanout guard (MW19 SP default; IW8-Mod opt-in) */
+    /* 0a. winemac.so macdrv_surface_flush AB-BA deadlock guard */
+    if (!g_wm_flush_patched && strcasestr(dli.dli_fname, "winemac.so")) {
+        try_patch_winemac_deadlock((const struct mach_header_64 *)mh, slide);
+    }
+
+    /* 0b. CoreAudio eCapture Direct Scanout guard (MW19 default; IW8-Mod opt-in) */
     if (!g_ca_mic_patched && !g_mic_capture_enabled && strcasestr(dli.dli_fname, "winecoreaudio.so")) {
         try_guard_coreaudio_capture((const struct mach_header_64 *)mh, slide);
+    }
+
+    /* 0c. ntdll.so _restore_context SIGUSR1 guest-stack clobber guard */
+    if (!g_ntdll_mh && strcasestr(dli.dli_fname, "ntdll.so")) {
+        g_ntdll_mh = (const struct mach_header_64 *)mh;
+        g_ntdll_slide = slide;
+        try_patch_ntdll_restore_context();
     }
 
     /* 1. Capture CrossArchitecture.framework symbols even if opened RTLD_LOCAL */
@@ -1554,11 +1991,12 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
         if (p_fi)  g_orig_framework_init = (framework_init_fn)(uintptr_t)p_fi;
         if (p_gpr) g_orig_set_gpr_state  = (set_gpr_state_fn)(uintptr_t)p_gpr;
         if (p_res) g_orig_x86_resume     = (void *)(uintptr_t)p_res;
+        try_patch_ntdll_restore_context();
         try_hook_libca_got();
     }
 
     /* 2. Hook libcrossarchitecture.so __got entry for determine_action / framework_init */
-    if ((!g_ca_hooked || !g_fi_hooked || (g_ss_enabled && !g_ss_got_hooked)) && strcasestr(dli.dli_fname, "libcrossarchitecture.so")) {
+    if ((!g_ca_hooked || !g_fi_hooked || (g_ss_enabled && !g_ss_got_hooked) || !g_ntdll_rc_patched) && strcasestr(dli.dli_fname, "libcrossarchitecture.so")) {
         g_libca_mh = (const struct mach_header_64 *)mh;
         g_libca_slide = slide;
         if (!g_orig_perm_query) {
@@ -1598,6 +2036,7 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
             if (!g_orig_set_gpr_state)  g_orig_set_gpr_state  = (set_gpr_state_fn)dlsym(RTLD_DEFAULT, "set_context_gpr_state");
             if (!g_orig_x86_resume)     g_orig_x86_resume     = dlsym(RTLD_DEFAULT, "x86_resume");
         }
+        try_patch_ntdll_restore_context();
         try_hook_libca_got();
     }
 
@@ -1949,7 +2388,7 @@ static uint32_t patch_shadow_pe_stubs(uint64_t scan, uint64_t real_base,
                 int32_t rel = 0;
                 memcpy(&rel, thk + 10, 4);
                 uint64_t tgt = slot_va + 14ULL + (int64_t)rel;
-                if (tgt == fault_rip || tgt == fault_rip - 2ULL) {
+                if (fault_rip >= tgt && fault_rip <= tgt + 8ULL) {
                     *matched_slot_rva_io = (uint64_t)hex_va + (uint64_t)off;
                 }
             }
@@ -2243,6 +2682,10 @@ static void mw19_ca_init(void)
     }
     const char *sff = getenv("MW19_CA_SHADOW_FF25");
     if (sff && sff[0] == '0') g_shadow_ff25_enabled = 0;
+    const char *ssf = getenv("MW19_CA_SIGUSR1_STACK_FIX");
+    if (ssf && ssf[0] == '0') g_ntdll_rc_patched = 1;
+    const char *wmf = getenv("MW19_WINEMAC_FIX");
+    if (wmf && wmf[0] == '0') g_wm_flush_patched = 1;
     g_is_iw8mod = is_iw8mod_app();
     const char *sil_mc = getenv("SIL_MIC_CAPTURE");
     if (sil_mc && sil_mc[0] == '0' && sil_mc[1] == '\0') {
