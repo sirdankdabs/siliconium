@@ -51,6 +51,7 @@ m9 = (pdir / "wine-coreaudio-devrate-period-timer.patch").read_text(encoding="ut
 for name, txt in (("H1", h1), ("M8", m8), ("M9", m9)):
     assert "\u2014" not in txt, f"Em dash found in {name} patch"
 # H1: partial-progress recovery must precede normal STATUS_ALERTED / server-error exit,
+# blocking retry must arm sync_fast_partial unconditionally (even on initial zero-byte EAGAIN),
 # and async_send_proc must preserve partial progress on deferred errors/timeouts for sync_fast_partial
 pos_rec = h1.find("if (NT_ERROR(status) && async->sent_len)")
 pos_alrt = h1.find("if (status == STATUS_ALERTED)\n     {\n         status = try_send")
@@ -61,7 +62,11 @@ assert "BOOL sync_fast_partial;" in h1, "H1: missing sync_fast_partial flag on a
 assert "client_ptr_t sync_fast_iosb;" in h1, "H1: missing sync_fast_iosb field on async_send_ioctl"
 assert "if (async->sync_fast_partial && async->sent_len && *status)" in h1, "H1: missing deferred recovery in async_send_proc"
 assert h1.count("sync_fast_partial = FALSE;") >= 3, "H1: sync_fast_partial must be initialized to FALSE at all allocation sites"
-assert "async->sync_fast_partial = TRUE;" in h1, "H1: missing sync_fast_partial = TRUE on blocking partial fallback"
+pos_retry = h1.find("if (status == STATUS_DEVICE_NOT_READY && !nonblocking)")
+assert pos_retry != -1, "H1: missing blocking retry fallback"
+retry_seg = h1[pos_retry:pos_retry + 420]
+assert "async->sync_fast_partial = TRUE;" in retry_seg, "H1: missing sync_fast_partial = TRUE on blocking retry fallback"
+assert "if (async->sent_len)" not in retry_seg, "H1: sync_fast_partial must be armed unconditionally on blocking retry, not gated by initial sent_len"
 # M8: SDL_JOYBALLMOTION must flush immediately and clear relative axes back to 0
 pos_ball = m8.find("case SDL_JOYBALLMOTION:")
 assert pos_ball != -1, "M8 SDL_JOYBALLMOTION hunk missing"
@@ -133,15 +138,18 @@ idx_helper_start = next(i for i, l in enumerate(h_helpers) if l.startswith("stat
 idx_helper_end = next(i for i, l in enumerate(h_helpers) if l.startswith("static NTSTATUS sock_send( HANDLE handle, HANDLE event") and i > idx_helper_start + 15)
 helpers_code = "\n".join(h_helpers[idx_helper_start:idx_helper_end])
 
-# Trim trailing context of h_async (ends at `if (async->fd != -1) close( async->fd );`)
-async_body = "\n".join(h_async)
+# Slice h_async up to `if (async->fd != -1) close( async->fd );`
+idx_async_end = next(i for i, l in enumerate(h_async) if "if (async->fd != -1) close( async->fd );" in l)
+async_body = "\n".join(h_async[:idx_async_end + 1])
 # h_ss1 ends at `options = reply->options;`
 ss1_body = "\n".join(h_ss1)
 # h_ss2 ends at `status = try_send( fd, async );`
 ss2_body = "\n".join(h_ss2)
-# h_ss3 starts at `if (status == STATUS_DEVICE_NOT_READY && async->sent_len && async->iov_cursor < async->count)`
+# h_ss3 runs from `if (status == STATUS_DEVICE_NOT_READY && async->sent_len && async->iov_cursor < async->count)`
+# through `set_async_direct_result( &wait_handle, options, io, status, async->sent_len, FALSE );`
 idx_ss3_start = next(i for i, l in enumerate(h_ss3) if "if (status == STATUS_DEVICE_NOT_READY && async->sent_len && async->iov_cursor < async->count)" in l)
-ss3_body = "\n".join(h_ss3[idx_ss3_start:])
+idx_ss3_end = next(i for i, l in enumerate(h_ss3) if "set_async_direct_result( &wait_handle, options, io, status, async->sent_len, FALSE );" in l)
+ss3_body = "\n".join(h_ss3[idx_ss3_start:idx_ss3_end + 1])
 
 harness = f"""#include <assert.h>
 #include <stddef.h>
@@ -297,6 +305,8 @@ struct mock_env {{
     unsigned char wire[32768];
     size_t wire_len;
     NTSTATUS wait_apc_status;
+    NTSTATUS wait_apc_seq[8];
+    int wait_apc_seq_cnt;
     BOOL run_apc_in_wait;
 }} g_env;
 
@@ -511,6 +521,21 @@ static BOOL mock_deliver_apc(NTSTATUS apc_status, NTSTATUS *final_status, ULONG_
 static NTSTATUS wait_async(HANDLE handle, BOOL alertable)
 {{
     (void)handle; (void)alertable;
+    if (g_env.wait_apc_seq_cnt > 0)
+    {{
+        NTSTATUS st = STATUS_PENDING;
+        ULONG_PTR info = 0;
+        BOOL done = FALSE;
+        for (int i = 0; i < g_env.wait_apc_seq_cnt; ++i)
+        {{
+            done = mock_deliver_apc(g_env.wait_apc_seq[i], &st, &info);
+            if (i + 1 < g_env.wait_apc_seq_cnt)
+                assert(done == FALSE);
+            else
+                assert(done == TRUE);
+        }}
+        return st;
+    }}
     if (g_env.run_apc_in_wait)
     {{
         NTSTATUS st = STATUS_PENDING;
@@ -658,6 +683,125 @@ int main(void)
         assert(ws2_eval(st, &io, &sent) == 0 && sent == 6144);
         assert(io.Status == STATUS_SUCCESS && io.Information == 6144);
         assert(g_env.wire_len == 6144 && memcmp(g_env.wire, payload, 6144) == 0);
+        assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+    }}
+
+    /* 1c. Initial zero-byte EAGAIN -> queued STATUS_PENDING -> STATUS_ALERTED partial write -> deferred SO_SNDTIMEO */
+    {{
+        env_reset();
+        IO_STATUS_BLOCK io = {{ .Status = STATUS_PENDING, .Information = 0 }};
+        push_srv(STATUS_ALERTED, 0, 0, FALSE, FALSE);       /* 1-RTT fast-path auth */
+        push_try_err(STATUS_DEVICE_NOT_READY);               /* initial zero-byte EAGAIN */
+        push_srv(STATUS_PENDING, 0, 0, FALSE, TRUE);         /* blocking fallback queued onto write_q */
+        push_try_write(4096);                                /* later STATUS_ALERTED partial write */
+        struct async_send_ioctl *a = make_send(sock_h, payload, sizeof(payload));
+        NTSTATUS st = sock_send(sock_h, ev_h, NULL, NULL, &io, 7, a, 0);
+        assert(st == STATUS_PENDING && g_env.has_queued_async && g_env.wire_len == 0);
+        NTSTATUS fin_st = 0xdeadbeef;
+        ULONG_PTR fin_info = 0;
+        assert(mock_deliver_apc(STATUS_ALERTED, &fin_st, &fin_info) == FALSE); /* partial progress, keeps waiting */
+        assert(g_env.has_queued_async && g_env.live_allocs == 1 && g_env.wire_len == 4096);
+        assert(mock_deliver_apc(STATUS_IO_TIMEOUT, &fin_st, &fin_info) == TRUE);
+        ULONG sent = 0;
+        assert(ws2_eval(st, &io, &sent) == 0 && sent == 4096);
+        assert(fin_st == STATUS_SUCCESS && fin_info == 4096);
+        assert(io.Status == STATUS_SUCCESS && io.Information == 4096);
+        assert(g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
+        assert(g_env.wire_len == 4096 && memcmp(g_env.wire, payload, 4096) == 0);
+        assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+    }}
+
+    /* 1d. Initial zero-byte EAGAIN -> queued STATUS_PENDING -> STATUS_ALERTED partial write -> deferred ECONNRESET */
+    {{
+        env_reset();
+        IO_STATUS_BLOCK io = {{ .Status = STATUS_PENDING, .Information = 0 }};
+        push_srv(STATUS_ALERTED, 0, 0, FALSE, FALSE);
+        push_try_err(STATUS_DEVICE_NOT_READY);
+        push_srv(STATUS_PENDING, 0, 0, FALSE, TRUE);
+        push_try_write(4096);
+        struct async_send_ioctl *a = make_send(sock_h, payload, sizeof(payload));
+        NTSTATUS st = sock_send(sock_h, ev_h, NULL, NULL, &io, 7, a, 0);
+        assert(st == STATUS_PENDING && g_env.has_queued_async);
+        NTSTATUS fin_st = 0xdeadbeef;
+        ULONG_PTR fin_info = 0;
+        assert(mock_deliver_apc(STATUS_ALERTED, &fin_st, &fin_info) == FALSE);
+        assert(mock_deliver_apc(STATUS_CONNECTION_RESET, &fin_st, &fin_info) == TRUE);
+        ULONG sent = 0;
+        assert(ws2_eval(st, &io, &sent) == 0 && sent == 4096);
+        assert(fin_st == STATUS_SUCCESS && fin_info == 4096);
+        assert(io.Status == STATUS_SUCCESS && io.Information == 4096);
+        assert(g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
+        assert(g_env.wire_len == 4096 && memcmp(g_env.wire, payload, 4096) == 0);
+        assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+    }}
+
+    /* 1e. Initial zero-byte EAGAIN -> queued STATUS_PENDING -> STATUS_ALERTED partial write -> next STATUS_ALERTED try_send() ECONNRESET */
+    {{
+        env_reset();
+        IO_STATUS_BLOCK io = {{ .Status = STATUS_PENDING, .Information = 0 }};
+        push_srv(STATUS_ALERTED, 0, 0, FALSE, FALSE);
+        push_try_err(STATUS_DEVICE_NOT_READY);
+        push_srv(STATUS_PENDING, 0, 0, FALSE, TRUE);
+        push_try_write(3072);
+        push_try_err(STATUS_CONNECTION_RESET);
+        struct async_send_ioctl *a = make_send(sock_h, payload, sizeof(payload));
+        NTSTATUS st = sock_send(sock_h, ev_h, NULL, NULL, &io, 7, a, 0);
+        assert(st == STATUS_PENDING && g_env.has_queued_async);
+        NTSTATUS fin_st = 0xdeadbeef;
+        ULONG_PTR fin_info = 0;
+        assert(mock_deliver_apc(STATUS_ALERTED, &fin_st, &fin_info) == FALSE);
+        assert(mock_deliver_apc(STATUS_ALERTED, &fin_st, &fin_info) == TRUE);
+        ULONG sent = 0;
+        assert(ws2_eval(st, &io, &sent) == 0 && sent == 3072);
+        assert(fin_st == STATUS_SUCCESS && fin_info == 3072);
+        assert(io.Status == STATUS_SUCCESS && io.Information == 3072);
+        assert(g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
+        assert(g_env.wire_len == 3072 && memcmp(g_env.wire, payload, 3072) == 0);
+        assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+    }}
+
+    /* 1f. Initial zero-byte EAGAIN -> non-overlapped sync socket (sb==0) -> STATUS_ALERTED partial write -> deferred ECONNRESET */
+    {{
+        env_reset();
+        IO_STATUS_BLOCK io = {{ .Status = STATUS_PENDING, .Information = 0 }};
+        push_srv(STATUS_ALERTED, 0, FILE_SYNCHRONOUS_IO_NONALERT, FALSE, FALSE);
+        push_try_err(STATUS_DEVICE_NOT_READY);
+        push_srv(STATUS_PENDING, 0x555, FILE_SYNCHRONOUS_IO_NONALERT, FALSE, TRUE);
+        push_try_write(5120);
+        g_env.wait_apc_seq[0] = STATUS_ALERTED;
+        g_env.wait_apc_seq[1] = STATUS_CONNECTION_RESET;
+        g_env.wait_apc_seq_cnt = 2;
+        struct async_send_ioctl *a = make_send(sock_h, payload, sizeof(payload));
+        NTSTATUS st = sock_send(sock_h, ev_h, NULL, NULL, &io, 7, a, 0);
+        ULONG sent = 0;
+        assert(st == STATUS_SUCCESS && ws2_eval(st, &io, &sent) == 0 && sent == 5120);
+        assert(io.Status == STATUS_SUCCESS && io.Information == 5120);
+        assert(g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
+        assert(g_env.wire_len == 5120 && memcmp(g_env.wire, payload, 5120) == 0);
+        assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
+    }}
+
+    /* 1g. Initial zero-byte EAGAIN -> retry STATUS_ALERTED partial write -> STATUS_PENDING -> deferred SO_SNDTIMEO */
+    {{
+        env_reset();
+        IO_STATUS_BLOCK io = {{ .Status = STATUS_PENDING, .Information = 0 }};
+        push_srv(STATUS_ALERTED, 0, 0, FALSE, FALSE);
+        push_try_err(STATUS_DEVICE_NOT_READY);
+        push_srv(STATUS_ALERTED, 0x666, 0, FALSE, TRUE);
+        push_try_write(2048);
+        struct async_send_ioctl *a = make_send(sock_h, payload, sizeof(payload));
+        NTSTATUS st = sock_send(sock_h, ev_h, NULL, NULL, &io, 7, a, 0);
+        assert(st == STATUS_PENDING && g_env.has_queued_async && g_env.direct_result_calls == 1);
+        assert(g_env.direct_result_status == STATUS_PENDING && g_env.direct_result_info == 2048);
+        NTSTATUS fin_st = 0xdeadbeef;
+        ULONG_PTR fin_info = 0;
+        assert(mock_deliver_apc(STATUS_IO_TIMEOUT, &fin_st, &fin_info) == TRUE);
+        ULONG sent = 0;
+        assert(ws2_eval(st, &io, &sent) == 0 && sent == 2048);
+        assert(fin_st == STATUS_SUCCESS && fin_info == 2048);
+        assert(io.Status == STATUS_SUCCESS && io.Information == 2048);
+        assert(g_env.clear_write_calls == 1 && g_env.afd_poll_write == 0);
+        assert(g_env.wire_len == 2048 && memcmp(g_env.wire, payload, 2048) == 0);
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
     }}
 
@@ -878,7 +1022,23 @@ int main(void)
         assert(g_env.live_allocs == 0 && g_env.live_fds == 0);
     }}
 
-    puts("PASS  H1 socket sync-send fault-injection unit tests (13 scenarios)");
+    /* 5d. Control: blocking fast-path pure EAGAIN (sent_len == 0) on non-overlapped sync socket MUST preserve deferred SO_SNDTIMEO without touching IOSB */
+    {{
+        env_reset();
+        IO_STATUS_BLOCK io = {{ .Status = STATUS_PENDING, .Information = 0 }};
+        push_srv(STATUS_ALERTED, 0, FILE_SYNCHRONOUS_IO_NONALERT, FALSE, FALSE);
+        push_try_err(STATUS_DEVICE_NOT_READY);
+        push_srv(STATUS_PENDING, 0x555, FILE_SYNCHRONOUS_IO_NONALERT, FALSE, TRUE);
+        g_env.run_apc_in_wait = TRUE;
+        g_env.wait_apc_status = STATUS_IO_TIMEOUT;
+        struct async_send_ioctl *a = make_send(sock_h, payload, sizeof(payload));
+        NTSTATUS st = sock_send(sock_h, ev_h, NULL, NULL, &io, 7, a, 0);
+        assert(st == STATUS_IO_TIMEOUT);
+        assert(io.Status == STATUS_PENDING && io.Information == 0);
+        assert(g_env.clear_write_calls == 0 && g_env.live_allocs == 0 && g_env.live_fds == 0);
+    }}
+
+    puts("PASS  H1 socket sync-send fault-injection unit tests (19 scenarios)");
     return 0;
 }}
 """
@@ -1042,10 +1202,16 @@ def load_va_map(path):
             nm[p[2]] = int(p[0], 16)
     return data, va_to_foff, nm
 
-# H1: _sock_send has reachable partial-progress recovery and _async_send_proc preserves sync_fast_partial on deferred errors/timeouts
+# H1: _sock_send has reachable partial-progress recovery, arms sync_fast_partial unconditionally
+# on blocking retry (not gated by initial sent_len), and _async_send_proc preserves sync_fast_partial on deferred errors/timeouts
 ss = disasm_fn(unix / "ntdll.so", "_sock_send")
 assert ss.count("<_sock_send_queue_remaining>") >= 3, "H1: missing reachable _sock_send_queue_remaining recovery call"
 assert ss.count("<_file_complete_async>") >= 2, "H1: missing _file_complete_async on partial-progress recovery"
+ss_lines = ss.splitlines()
+idx_sfp = next((i for i, l in enumerate(ss_lines) if ", #0x240]" in l and "\tstr\t" in l), None)
+assert idx_sfp is not None and idx_sfp >= 2, "H1: missing sync_fast_partial store in _sock_send"
+prev_win = "\n".join(ss_lines[max(0, idx_sfp - 3):idx_sfp])
+assert "#0x230]" not in prev_win and "\tcbz\t" not in prev_win, f"H1: sync_fast_partial store still gated by sent_len:\n{prev_win}"
 asp = disasm_fn(unix / "ntdll.so", "_async_send_proc")
 assert "<_try_send>" in asp, "H1: missing _try_send in _async_send_proc"
 assert "<_wine_server_call>" in asp, "H1: missing SERVER_SOCKET_IO_CLEAR_WRITE server call in _async_send_proc"
