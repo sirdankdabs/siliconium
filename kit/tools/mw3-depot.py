@@ -27,6 +27,7 @@ import argparse
 import atexit
 import codecs
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -56,14 +57,24 @@ DEPOT_BY_ID = {d[0]: (idx, d[1], d[2], d[3]) for idx, d in enumerate(DEPOTS, sta
 EXPECTED_DEPOTS = {d[0]: d[1] for d in DEPOTS}
 
 STAGE_DIR_NAME = ".siliconium-mw3-stage"
+STAGE_OWNER_FILE = ".siliconium-mw3-owner"
+ROLLBACK_DIR_NAME = ".rollback"
+MERGE_JOURNAL_FILE = ".siliconium-mw3-merge-journal.json"
 STATE_FILE = ".siliconium-iw5-depots.json"
+STAGE_CONTROL_FILES = frozenset({STATE_FILE, STAGE_OWNER_FILE, MERGE_JOURNAL_FILE})
 SESSIONS_SUBDIR = "mw3-dl-sessions"
-HEADROOM_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety margin
+HEADROOM_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB max headroom
+MIN_HEADROOM_BYTES = 256 * 1024 * 1024   # 256 MiB min headroom for incremental resume/merge
 
 MANIFEST_PAYLOAD_MAGIC = 0x71F617D0
 MANIFEST_METADATA_MAGIC = 0x1F4812BE
 MANIFEST_SIGNATURE_MAGIC = 0x1B81B817
 MANIFEST_EOF_MAGIC = 0x32C415AB
+
+# SteamKit 3.2.0 EDepotFileFlag bitmask (pinned by DepotDownloader 3.4.0)
+DEPOT_FILE_FLAG_EXECUTABLE = 0x20
+DEPOT_FILE_FLAG_DIRECTORY = 0x40
+DEPOT_FILE_FLAG_SYMLINK = 0x200
 
 IMAGE_FILE_MACHINE_I386 = 0x014C
 IMAGE_NT_OPTIONAL_HDR32_MAGIC = 0x010B
@@ -85,8 +96,12 @@ EMIT_LOCK = threading.Lock()
 ACTIVE_PROC: subprocess.Popen | None = None
 ACTIVE_SESSION_DIR: str | None = None
 ACTIVE_STAGE_DIR: str | None = None
+ACTIVE_INSTALL_DIR: str | None = None
 ACTIVE_DONE_DEPOTS: dict[str, str] | None = None
+ACTIVE_PROC_UNCONFIRMED = False
 TEARDOWN_IN_PROGRESS = False
+_SPAWN_GUARD_ACTIVE = False
+_PENDING_SIGNAL: int | None = None
 _LIBSYSTEM = None
 
 
@@ -124,51 +139,64 @@ def _pgid_alive(pgid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
-        return False
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
 
 
-def terminate_process_group(proc: subprocess.Popen | None, grace_sec: float = 3.0) -> None:
-    """Terminate child and its entire process group; wait until confirmed gone."""
+def terminate_process_group(proc: subprocess.Popen | None, grace_sec: float = 2.5) -> bool:
+    """
+    Terminate child and its entire process group; return True ONLY when both
+    proc.poll() is not None AND os.killpg(pgid, 0) raises ESRCH.
+    """
     if proc is None:
-        return
+        return True
     pgid = proc.pid
-    if proc.poll() is None or _pgid_alive(pgid):
+
+    def _confirmed_gone() -> bool:
+        return (proc.poll() is not None) and (not _pgid_alive(pgid))
+
+    if _confirmed_gone():
+        return True
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except OSError:
         try:
-            os.killpg(pgid, signal.SIGTERM)
+            proc.terminate()
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + max(0.2, grace_sec)
+    while time.monotonic() < deadline:
+        if _confirmed_gone():
+            return True
+        time.sleep(0.05)
+
+    if not _confirmed_gone():
+        try:
+            os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         except OSError:
             try:
-                proc.terminate()
+                proc.kill()
             except OSError:
                 pass
-
-        deadline = time.monotonic() + max(0.2, grace_sec)
-        while time.monotonic() < deadline:
-            if proc.poll() is not None and not _pgid_alive(pgid):
-                break
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline:
+            if _confirmed_gone():
+                return True
             time.sleep(0.05)
 
-        if proc.poll() is None or _pgid_alive(pgid):
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-            kill_deadline = time.monotonic() + 2.0
-            while time.monotonic() < kill_deadline:
-                if proc.poll() is not None and not _pgid_alive(pgid):
-                    break
-                time.sleep(0.05)
-    try:
-        proc.wait(timeout=1.0)
-    except Exception:
-        pass
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
+
+    return _confirmed_gone()
 
 
 def _force_remove_tree(path: str) -> bool:
@@ -201,15 +229,32 @@ def _force_remove_tree(path: str) -> bool:
 
 
 def cleanup_session_dir() -> bool:
-    global ACTIVE_SESSION_DIR
+    global ACTIVE_SESSION_DIR, ACTIVE_PROC, ACTIVE_PROC_UNCONFIRMED
     sdir = ACTIVE_SESSION_DIR
-    ACTIVE_SESSION_DIR = None
     if not sdir or not os.path.lexists(sdir):
+        ACTIVE_SESSION_DIR = None
         return True
+    if ACTIVE_PROC_UNCONFIRMED:
+        return False
+    if ACTIVE_PROC is not None:
+        if not terminate_process_group(ACTIVE_PROC):
+            ACTIVE_PROC_UNCONFIRMED = True
+            emit(
+                "ERROR: Could not confirm termination of DepotDownloader process group; "
+                "preserving temporary Steam session folder to avoid racing a live process. "
+                "Stop any remaining DepotDownloader process and retry."
+            )
+            return False
+        ACTIVE_PROC = None
     ok = _force_remove_tree(sdir)
     if not ok:
-        emit("==> Warning: could not remove temporary Steam session folder; it will be retried on next start.")
-    return ok
+        emit(
+            "ERROR: Could not remove temporary Steam session folder; "
+            "check permissions or retry so Siliconium can finish cleanup."
+        )
+        return False
+    ACTIVE_SESSION_DIR = None
+    return True
 
 
 def _pid_is_mw3_orchestrator(pid: int) -> bool:
@@ -223,8 +268,8 @@ def _pid_is_mw3_orchestrator(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
-        return False
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
     try:
         out = subprocess.check_output(
             ["/bin/ps", "-p", str(pid), "-o", "command="],
@@ -238,13 +283,20 @@ def _pid_is_mw3_orchestrator(pid: int) -> bool:
         return True
 
 
-def sweep_abandoned_sessions(cache_dir: str, sessions_root: str) -> int:
-    """Remove abandoned private session directories left behind by SIGKILL or crashes."""
+def sweep_abandoned_sessions(cache_dir: str, sessions_root: str) -> tuple[int, list[str]]:
+    """
+    Remove abandoned private session directories left behind by SIGKILL or crashes.
+    Returns (removed_count, error_messages) and surfaces every cleanup failure.
+    """
     removed = 0
+    errors: list[str] = []
     if sessions_root and os.path.isdir(sessions_root) and not os.path.islink(sessions_root):
         try:
             entries = os.listdir(sessions_root)
-        except OSError:
+        except OSError as exc:
+            msg = f"could not inspect abandoned Steam session directory ({exc.strerror or exc})"
+            errors.append(msg)
+            emit(f"==> Warning: {msg}.")
             entries = []
         for name in entries:
             if not name.startswith("sess-"):
@@ -261,13 +313,18 @@ def sweep_abandoned_sessions(cache_dir: str, sessions_root: str) -> int:
             if _force_remove_tree(full):
                 removed += 1
             else:
-                emit("==> Warning: could not clean up an abandoned temporary session folder.")
+                msg = f"could not remove abandoned temporary Steam session folder ({name})"
+                errors.append(msg)
+                emit(f"==> Warning: {msg}.")
 
     # Also sweep legacy mw3-session-* dirs directly under cache_dir if no other mw3-depot.py is live.
     if cache_dir and os.path.isdir(cache_dir) and not os.path.islink(cache_dir):
         try:
             legacy = [n for n in os.listdir(cache_dir) if n.startswith("mw3-session-")]
-        except OSError:
+        except OSError as exc:
+            msg = f"could not inspect cache directory for legacy Steam sessions ({exc.strerror or exc})"
+            errors.append(msg)
+            emit(f"==> Warning: {msg}.")
             legacy = []
         if legacy:
             other_live = False
@@ -290,13 +347,20 @@ def sweep_abandoned_sessions(cache_dir: str, sessions_root: str) -> int:
                 for name in legacy:
                     if _force_remove_tree(os.path.join(cache_dir, name)):
                         removed += 1
-    return removed
+                    else:
+                        msg = f"could not remove legacy temporary Steam session folder ({name})"
+                        errors.append(msg)
+                        emit(f"==> Warning: {msg}.")
+    return removed, errors
 
 
 def _install_signal_handlers() -> None:
     def _on_signal(signum, _frame):
-        global TEARDOWN_IN_PROGRESS
+        global TEARDOWN_IN_PROGRESS, _PENDING_SIGNAL
         if TEARDOWN_IN_PROGRESS:
+            return
+        if _SPAWN_GUARD_ACTIVE:
+            _PENDING_SIGNAL = signum
             return
         TEARDOWN_IN_PROGRESS = True
         raise _CancelledBySignal(signum)
@@ -312,6 +376,31 @@ atexit.register(cleanup_session_dir)
 # ---------------------------------------------------------------------------
 # Canonical destination validation & containment (H2)
 # ---------------------------------------------------------------------------
+
+
+def _is_macos_root_symlink(path: str) -> bool:
+    """Allow only macOS's standard /var -> private/var and /tmp -> private/tmp root symlinks."""
+    if path not in ("/var", "/tmp"):
+        return False
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return False
+    return (path == "/var" and target in ("private/var", "/private/var")) or (
+        path == "/tmp" and target in ("private/tmp", "/private/tmp")
+    )
+
+
+def _find_symlink_ancestor(path: str) -> str | None:
+    """Return the first non-system symlink component along path, or None."""
+    abs_p = os.path.abspath(os.path.expanduser(path))
+    parts = [p for p in abs_p.split("/") if p]
+    cur = ""
+    for comp in parts:
+        cur = cur + "/" + comp
+        if os.path.islink(cur) and not _is_macos_root_symlink(cur):
+            return cur
+    return None
 
 
 def canonicalize_target_path(raw_path: str) -> str:
@@ -381,9 +470,12 @@ def validate_destination_dir(raw_path: str, steam_prefix: str = "") -> tuple[boo
         return False, "", "Choose a destination folder for Modern Warfare 3."
 
     raw_abs = os.path.abspath(os.path.expanduser(raw_path.strip()))
-    # Reject symlinked target directly or non-directory file at target.
+    # Reject symlinked target directly, symlinked ancestors, or non-directory file at target.
     if os.path.islink(raw_abs):
         return False, "", "Destination folder cannot be a symbolic link. Choose a real folder."
+    sym_anc = _find_symlink_ancestor(raw_abs)
+    if sym_anc is not None:
+        return False, "", "Destination folder cannot reside under a symbolic link. Choose a real folder."
     if os.path.exists(raw_abs) and not os.path.isdir(raw_abs):
         return False, "", "Selected destination is a file, not a folder. Choose a folder."
 
@@ -505,12 +597,13 @@ def _skip_proto_field(buf: bytes, pos: int, wire_type: int) -> int:
     raise ValueError(f"unsupported wire type {wire_type}")
 
 
-def _parse_file_mapping(buf: bytes) -> tuple[str, int, int] | None:
+def _parse_file_mapping(buf: bytes) -> tuple[str, int, int, bytes] | None:
     pos = 0
     end = len(buf)
     filename = ""
     size = 0
     flags = 0
+    sha_content = b""
     while pos < end:
         tag, pos = _read_varint(buf, pos)
         fnum = tag >> 3
@@ -525,44 +618,74 @@ def _parse_file_mapping(buf: bytes) -> tuple[str, int, int] | None:
             size, pos = _read_varint(buf, pos)
         elif fnum == 3 and wtype == 0:
             flags, pos = _read_varint(buf, pos)
+        elif fnum == 5 and wtype == 2:
+            ln, pos = _read_varint(buf, pos)
+            if pos + ln > end:
+                raise ValueError("truncated sha_content")
+            sha_content = buf[pos : pos + ln]
+            if sha_content and len(sha_content) != 20:
+                raise ValueError("invalid sha_content length")
+            pos += ln
         else:
             pos = _skip_proto_field(buf, pos, wtype)
     if not filename:
         return None
-    return filename, size, flags
+    return filename, size, flags, sha_content
 
 
-def parse_steam_depot_manifest(manifest_path: str) -> tuple[int, int, list[tuple[str, int, int]], int] | None:
+def parse_steam_depot_manifest(manifest_path: str) -> tuple[int, int, list[tuple[str, int, int, bytes]], int] | None:
     """
-    Parse a Steam DepotManifest binary file saved by DepotDownloader.
-    Verifies companion .sha (SHA-1) if present.
-    Returns (depot_id, manifest_gid, [(rel_path, size, flags), ...], compressed_size) or None.
+    Parse a Steam DepotManifest binary file saved by DepotDownloader v3.4.0.
+    Strictly requires:
+    - Present regular non-symlink companion .sha file containing the exact 20-byte SHA-1 digest.
+    - Complete SteamKit 3.2.0 binary framing (PAYLOAD, METADATA, SIGNATURE, EOF magic at exact EOF).
+    - Unencrypted filenames (filenames_encrypted == 0).
+    Returns (depot_id, manifest_gid, [(rel_path, size, flags, sha1_bytes), ...], compressed_size) or None.
     """
-    if not manifest_path or not os.path.isfile(manifest_path) or os.path.islink(manifest_path):
+    if not manifest_path:
         return None
     try:
-        data = open(manifest_path, "rb").read()
+        mst = os.lstat(manifest_path)
     except OSError:
         return None
+    if not stat.S_ISREG(mst.st_mode) or mst.st_size == 0:
+        return None
+    try:
+        with open(manifest_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    if not data:
+        return None
 
+    # Require present, non-symlink, exact 20-byte SHA-1 checksum companion (.sha).
     sha_path = manifest_path + ".sha"
-    if os.path.isfile(sha_path) and not os.path.islink(sha_path):
-        try:
-            expected_sha = open(sha_path, "rb").read()
-            if expected_sha and hashlib.sha1(data).digest() != expected_sha:
-                return None
-        except OSError:
-            return None
+    try:
+        sst = os.lstat(sha_path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(sst.st_mode) or sst.st_size != 20:
+        return None
+    try:
+        with open(sha_path, "rb") as sf:
+            expected_sha = sf.read()
+    except OSError:
+        return None
+    if len(expected_sha) != 20 or hashlib.sha1(data).digest() != expected_sha:
+        return None
 
     pos = 0
     n = len(data)
     payload_bytes = None
     meta_bytes = None
+    saw_signature = False
+    saw_eof = False
 
     while pos + 4 <= n:
         magic = struct.unpack_from("<I", data, pos)[0]
         pos += 4
         if magic == MANIFEST_EOF_MAGIC:
+            saw_eof = True
             break
         if pos + 4 > n:
             return None
@@ -573,15 +696,21 @@ def parse_steam_depot_manifest(manifest_path: str) -> tuple[int, int, list[tuple
         chunk = data[pos : pos + length]
         pos += length
         if magic == MANIFEST_PAYLOAD_MAGIC:
+            if payload_bytes is not None:
+                return None
             payload_bytes = chunk
         elif magic == MANIFEST_METADATA_MAGIC:
+            if meta_bytes is not None:
+                return None
             meta_bytes = chunk
         elif magic == MANIFEST_SIGNATURE_MAGIC:
-            pass
+            if saw_signature:
+                return None
+            saw_signature = True
         else:
             return None
 
-    if payload_bytes is None or meta_bytes is None:
+    if payload_bytes is None or meta_bytes is None or not saw_signature or not saw_eof or pos != n:
         return None
 
     # Parse ContentManifestMetadata
@@ -600,12 +729,16 @@ def parse_steam_depot_manifest(manifest_path: str) -> tuple[int, int, list[tuple
     except ValueError:
         return None
 
+    if meta_fields.get(4, 0) != 0:
+        # filenames_encrypted must be 0
+        return None
+
     depot_id = int(meta_fields.get(1, 0))
     manifest_gid = int(meta_fields.get(2, 0))
     compressed_size = int(meta_fields.get(6) or meta_fields.get(5) or 0)
 
     # Parse ContentManifestPayload
-    files: list[tuple[str, int, int]] = []
+    files: list[tuple[str, int, int, bytes]] = []
     try:
         ppos = 0
         while ppos < len(payload_bytes):
@@ -648,12 +781,113 @@ def _normalize_manifest_relpath(raw_name: str) -> str | None:
     return os.path.join(*parts)
 
 
+def _sha1_file(path: str) -> bytes | None:
+    h = hashlib.sha1()
+    try:
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.digest()
+    except OSError:
+        return None
+
+
+def _verify_file_against_manifest_entry(
+    root_dir: str,
+    rel: str,
+    expected_size: int,
+    expected_sha: bytes,
+    label_prefix: str,
+    verify_hashes: bool = True,
+) -> tuple[bool, str]:
+    full = os.path.join(root_dir, rel)
+    try:
+        st = os.lstat(full)
+    except OSError:
+        return False, f"{label_prefix} {rel} is missing."
+    if not stat.S_ISREG(st.st_mode):
+        return False, f"{label_prefix} {rel} is not a regular file."
+    if st.st_size != expected_size:
+        return False, f"{label_prefix} {rel} size mismatch (incomplete or truncated)."
+    if expected_size >= 4096 and st.st_blocks == 0:
+        return False, f"{label_prefix} {rel} is an unallocated sparse placeholder."
+    if verify_hashes:
+        if expected_size > 0 and len(expected_sha) != 20:
+            return False, f"{label_prefix} {rel} is missing a valid SHA-1 content hash in the manifest."
+        if len(expected_sha) == 20:
+            got_sha = _sha1_file(full)
+            if got_sha is None:
+                return False, f"{label_prefix} {rel} could not be read for SHA-1 verification."
+            if got_sha != expected_sha:
+                return False, f"{label_prefix} {rel} failed SHA-1 content integrity verification."
+    return True, ""
+
+
+def collect_manifest_inventory(
+    manifest_dir: str,
+    require_all: bool = True,
+) -> tuple[bool, dict[str, tuple[str, int, bytes]], set[str], str]:
+    """
+    Build the exact pinned manifest inventory (last-depot-wins across 42682 + 42683).
+    Skips only EDepotFileFlag.Directory (0x40) and EDepotFileFlag.Symlink (0x200).
+    Includes EDepotFileFlag.Executable (0x20) and all regular files.
+    Returns (ok, {rel_lower: (rel_path, size, sha1_bytes)}, allowed_dirs_lower, error_message).
+    """
+    merged: dict[str, tuple[str, int, bytes]] = {}
+    allowed_dirs: set[str] = set()
+
+    def _add_ancestors(rel_path: str, include_self: bool = False) -> None:
+        parts = rel_path.split(os.sep)
+        limit = len(parts) if include_self else len(parts) - 1
+        cur = ""
+        for comp in parts[:limit]:
+            cur = comp if not cur else os.path.join(cur, comp)
+            allowed_dirs.add(cur.lower())
+
+    for depot_id, manifest_id, _, _ in DEPOTS:
+        mpath = os.path.join(manifest_dir, f"{depot_id}_{manifest_id}.manifest")
+        if not require_all and not os.path.lexists(mpath):
+            continue
+        parsed = parse_steam_depot_manifest(mpath)
+        if parsed is None:
+            return False, {}, set(), f"Pinned manifest for depot {depot_id} is missing or corrupted."
+        got_dep, got_man, files, _ = parsed
+        if str(got_dep) != depot_id or str(got_man) != manifest_id:
+            return False, {}, set(), f"Manifest metadata mismatch for depot {depot_id}."
+        count = 0
+        for raw_name, size, flags, sha_content in files:
+            if flags & DEPOT_FILE_FLAG_DIRECTORY:
+                rel_d = _normalize_manifest_relpath(raw_name)
+                if rel_d is None:
+                    return False, {}, set(), f"Manifest for depot {depot_id} contains an unsafe directory path."
+                _add_ancestors(rel_d, include_self=True)
+                continue
+            if flags & DEPOT_FILE_FLAG_SYMLINK:
+                continue
+            rel = _normalize_manifest_relpath(raw_name)
+            if rel is None:
+                return False, {}, set(), f"Manifest for depot {depot_id} contains an unsafe file path."
+            if size > 0 and len(sha_content) != 20:
+                return False, {}, set(), f"Manifest entry {rel} for depot {depot_id} is missing a SHA-1 content hash."
+            merged[rel.lower()] = (rel, size, sha_content)
+            _add_ancestors(rel, include_self=False)
+            count += 1
+        if count == 0:
+            return False, {}, set(), f"Manifest for depot {depot_id} listed no files."
+
+    return True, merged, allowed_dirs, ""
+
+
 def verify_depot_manifest_files(
     root_dir: str,
     manifest_dir: str,
     depot_id: str,
     manifest_id: str,
     overridden_paths: set[str] | None = None,
+    verify_hashes: bool = True,
 ) -> tuple[bool, str]:
     """Verify a single depot manifest's integrity and confirm every file it lists is intact on disk."""
     mpath = os.path.join(manifest_dir, f"{depot_id}_{manifest_id}.manifest")
@@ -664,78 +898,67 @@ def verify_depot_manifest_files(
     if str(got_dep) != depot_id or str(got_man) != manifest_id:
         return False, f"Depot {depot_id} manifest metadata does not match expected pinned IDs."
 
-    reg_files = []
-    for raw_name, size, flags in files:
-        if flags & 0x40:  # EDepotFileFlag.Directory
+    reg_files: list[tuple[str, int, bytes]] = []
+    for raw_name, size, flags, sha_content in files:
+        if flags & DEPOT_FILE_FLAG_DIRECTORY:
             continue
-        if flags & 0x20:  # EDepotFileFlag.Symlink
+        if flags & DEPOT_FILE_FLAG_SYMLINK:
             continue
         rel = _normalize_manifest_relpath(raw_name)
         if rel is None:
             return False, f"Depot {depot_id} manifest contains an invalid file path."
-        reg_files.append((rel, size))
+        reg_files.append((rel, size, sha_content))
 
     if not reg_files:
         return False, f"Depot {depot_id} manifest contains no downloadable files."
 
     skip_set = overridden_paths or set()
-    for rel, expected_size in reg_files:
+    for rel, expected_size, expected_sha in reg_files:
         if rel.lower() in skip_set:
             continue
-        full = os.path.join(root_dir, rel)
-        try:
-            st = os.lstat(full)
-        except OSError:
-            return False, f"Expected file {rel} from depot {depot_id} is missing."
-        if not stat.S_ISREG(st.st_mode):
-            return False, f"Expected file {rel} from depot {depot_id} is not a regular file."
-        if st.st_size != expected_size:
-            return False, f"File {rel} size mismatch (incomplete or truncated)."
-        if expected_size >= 4096 and st.st_blocks == 0:
-            return False, f"File {rel} is an unallocated sparse placeholder."
+        ok_f, err_f = _verify_file_against_manifest_entry(
+            root_dir,
+            rel,
+            expected_size,
+            expected_sha,
+            f"Expected file (depot {depot_id})",
+            verify_hashes=verify_hashes,
+        )
+        if not ok_f:
+            return False, err_f
     return True, ""
 
 
-def verify_all_manifests_complete(root_dir: str, manifest_dir: str) -> tuple[bool, str]:
+def verify_all_manifests_complete(
+    root_dir: str,
+    manifest_dir: str,
+    verify_hashes: bool = True,
+) -> tuple[bool, str]:
     """Verify all pinned depot manifests (last-depot-wins for overlapping paths) match files on disk."""
-    merged: dict[str, tuple[int, str]] = {}
-    for depot_id, manifest_id, _, _ in DEPOTS:
-        mpath = os.path.join(manifest_dir, f"{depot_id}_{manifest_id}.manifest")
-        parsed = parse_steam_depot_manifest(mpath)
-        if parsed is None:
-            return False, f"Pinned manifest for depot {depot_id} is missing or corrupted."
-        got_dep, got_man, files, _ = parsed
-        if str(got_dep) != depot_id or str(got_man) != manifest_id:
-            return False, f"Manifest metadata mismatch for depot {depot_id}."
-        count = 0
-        for raw_name, size, flags in files:
-            if flags & 0x40 or flags & 0x20:
-                continue
-            rel = _normalize_manifest_relpath(raw_name)
-            if rel is None:
-                return False, f"Manifest for depot {depot_id} contains an unsafe file path."
-            merged[rel.lower()] = (size, rel)
-            count += 1
-        if count == 0:
-            return False, f"Manifest for depot {depot_id} listed no files."
+    ok_inv, merged, _, inv_err = collect_manifest_inventory(manifest_dir, require_all=True)
+    if not ok_inv:
+        return False, inv_err
 
-    for _, (expected_size, rel) in merged.items():
-        full = os.path.join(root_dir, rel)
-        try:
-            st = os.lstat(full)
-        except OSError:
-            return False, f"Required depot file {rel} is missing."
-        if not stat.S_ISREG(st.st_mode):
-            return False, f"Required depot file {rel} is not a regular file."
-        if st.st_size != expected_size:
-            return False, f"Required depot file {rel} is truncated or size-mismatched."
-        if expected_size >= 4096 and st.st_blocks == 0:
-            return False, f"Required depot file {rel} is an unpopulated sparse file."
+    for _, (rel, expected_size, expected_sha) in sorted(merged.items()):
+        ok_f, err_f = _verify_file_against_manifest_entry(
+            root_dir,
+            rel,
+            expected_size,
+            expected_sha,
+            "Required depot file",
+            verify_hashes=verify_hashes,
+        )
+        if not ok_f:
+            return False, err_f
     return True, ""
 
 
-def verify_pe32_binary(path: str, min_size: int = 1024) -> tuple[bool, str]:
-    """Validate a real 32-bit x86 Windows PE32 executable/DLL (rejects stubs & PE32+ 64-bit)."""
+def verify_pe32_binary(path: str, min_size: int = 4096) -> tuple[bool, str]:
+    """
+    Validate a real 32-bit x86 Windows PE32 executable/DLL.
+    Rejects small stubs, PE32+ 64-bit, zero sections, short optional headers,
+    and out-of-bounds section headers.
+    """
     try:
         st = os.lstat(path)
     except OSError:
@@ -743,8 +966,8 @@ def verify_pe32_binary(path: str, min_size: int = 1024) -> tuple[bool, str]:
     if not stat.S_ISREG(st.st_mode):
         return False, "not a regular file"
     if st.st_size < min_size:
-        return False, "truncated"
-    if st.st_size >= 4096 and st.st_blocks == 0:
+        return False, f"too small ({st.st_size} bytes, minimum {min_size})"
+    if st.st_blocks == 0:
         return False, "sparse/unallocated"
     try:
         with open(path, "rb") as f:
@@ -752,26 +975,64 @@ def verify_pe32_binary(path: str, min_size: int = 1024) -> tuple[bool, str]:
             if len(dos) < 64 or dos[:2] != b"MZ":
                 return False, "missing DOS MZ header"
             e_lfanew = struct.unpack_from("<I", dos, 0x3C)[0]
-            if e_lfanew < 0x40 or e_lfanew + 26 > st.st_size:
+            if e_lfanew < 0x40 or e_lfanew + 24 > st.st_size:
                 return False, "invalid PE header offset"
             f.seek(e_lfanew)
-            pe_hdr = f.read(26)
-            if len(pe_hdr) < 26 or pe_hdr[:4] != b"PE\x00\x00":
+            pe_hdr = f.read(24)
+            if len(pe_hdr) < 24 or pe_hdr[:4] != b"PE\x00\x00":
                 return False, "missing PE signature"
             machine = struct.unpack_from("<H", pe_hdr, 4)[0]
+            num_sections = struct.unpack_from("<H", pe_hdr, 6)[0]
             opt_size = struct.unpack_from("<H", pe_hdr, 20)[0]
-            opt_magic = struct.unpack_from("<H", pe_hdr, 24)[0]
             if machine != IMAGE_FILE_MACHINE_I386:
                 return False, f"not 32-bit x86 PE (machine 0x{machine:04x})"
-            if opt_size < 2 or opt_magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC:
+            if num_sections < 1 or num_sections > 96:
+                return False, f"invalid PE section count ({num_sections})"
+            if opt_size < 96:
+                return False, f"truncated PE32 optional header ({opt_size} bytes)"
+            opt_off = e_lfanew + 24
+            sec_off = opt_off + opt_size
+            sec_table_size = num_sections * 40
+            sec_table_end = sec_off + sec_table_size
+            if sec_table_end > st.st_size:
+                return False, "PE headers and section table extend past EOF"
+            opt_buf = f.read(opt_size)
+            if len(opt_buf) < opt_size:
+                return False, "truncated PE32 optional header"
+            opt_magic = struct.unpack_from("<H", opt_buf, 0)[0]
+            if opt_magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC:
                 return False, f"not 32-bit PE32 optional header (magic 0x{opt_magic:04x})"
+            size_of_image = struct.unpack_from("<I", opt_buf, 56)[0]
+            size_of_headers = struct.unpack_from("<I", opt_buf, 60)[0]
+            if size_of_headers < sec_table_end or size_of_headers > st.st_size:
+                return False, "invalid PE32 SizeOfHeaders"
+            if size_of_image < size_of_headers:
+                return False, "invalid PE32 SizeOfImage"
+
+            sec_buf = f.read(sec_table_size)
+            if len(sec_buf) < sec_table_size:
+                return False, "truncated PE32 section table"
+            has_raw_data = False
+            for idx in range(num_sections):
+                off = idx * 40
+                virt_size, _virt_addr, raw_size, raw_ptr = struct.unpack_from("<IIII", sec_buf, off + 8)
+                if virt_size == 0 and raw_size == 0:
+                    return False, f"empty PE section header at index {idx}"
+                if raw_size > 0:
+                    if raw_ptr < sec_table_end:
+                        return False, f"PE section {idx} overlaps header region"
+                    if raw_ptr + raw_size > st.st_size:
+                        return False, f"PE section {idx} extends past EOF"
+                    has_raw_data = True
+            if not has_raw_data:
+                return False, "PE32 binary has no section with raw file data"
     except OSError:
         return False, "unreadable"
     return True, ""
 
 
 def _verify_iwd_archive(path: str) -> bool:
-    """Verify .iwd is a non-sparse, structurally complete ZIP archive (reads EOCD/central dir)."""
+    """Verify .iwd is a non-sparse, structurally complete ZIP archive (EOCD + central dir + local header bounds)."""
     try:
         st = os.lstat(path)
     except OSError:
@@ -782,7 +1043,18 @@ def _verify_iwd_archive(path: str) -> bool:
         return False
     try:
         with zipfile.ZipFile(path, "r") as zf:
-            return len(zf.infolist()) > 0
+            infos = zf.infolist()
+            if not infos:
+                return False
+            for info in infos:
+                if info.header_offset < 0 or info.header_offset + 30 + info.compress_size > st.st_size:
+                    return False
+        with open(path, "rb") as f:
+            for check_info in (infos[0], infos[-1]):
+                f.seek(check_info.header_offset)
+                if f.read(4) != b"PK\x03\x04":
+                    return False
+        return True
     except (zipfile.BadZipFile, OSError, RuntimeError):
         return False
 
@@ -808,7 +1080,7 @@ def verify_iw5_folder(
     manifest_dir: str | None = None,
     require_manifests: bool = False,
 ) -> tuple[bool, str]:
-    """Validate a complete 32-bit MW3 folder for Plutonium IW5 (PE32 + archives + manifests)."""
+    """Validate a complete 32-bit MW3 folder for Plutonium IW5 (PE32 + ALL archives/FFs + manifests & SHA-1)."""
     if not os.path.isdir(install_dir):
         return False, "Target folder does not exist."
 
@@ -823,7 +1095,7 @@ def verify_iw5_folder(
 
     for dll in ("mss32.dll", "binkw32.dll"):
         actual = top_lower.get(dll, dll)
-        ok_pe, reason = verify_pe32_binary(os.path.join(install_dir, actual))
+        ok_pe, reason = verify_pe32_binary(os.path.join(install_dir, actual), min_size=4096)
         if not ok_pe:
             return False, f"Required 32-bit library {dll} failed PE32 verification ({reason})."
 
@@ -844,43 +1116,61 @@ def verify_iw5_folder(
     if not os.path.isdir(main_dir) or not os.path.isdir(zone_dir):
         return False, "Required main/ or zone/ directory is missing."
 
-    has_iw = False
-    has_localized = False
+    # Validate EVERY base and English .iwd archive (not just one representative archive!).
+    iw_count = 0
+    loc_iwd_count = 0
     try:
-        for name in os.listdir(main_dir):
+        for name in sorted(os.listdir(main_dir)):
             low = name.lower()
             full = os.path.join(main_dir, name)
-            if low.startswith("iw_") and low.endswith(".iwd") and _verify_iwd_archive(full):
-                has_iw = True
-            elif low.startswith("localized_english_iw") and low.endswith(".iwd") and _verify_iwd_archive(full):
-                has_localized = True
+            if low.startswith("iw_") and low.endswith(".iwd"):
+                if not _verify_iwd_archive(full):
+                    return False, f"Base game archive main/{name} is corrupted or truncated."
+                iw_count += 1
+            elif low.startswith("localized_english_iw") and low.endswith(".iwd"):
+                if not _verify_iwd_archive(full):
+                    return False, f"English language archive main/{name} is corrupted or truncated."
+                loc_iwd_count += 1
     except OSError:
         return False, "Could not inspect main/ directory."
 
-    if not has_iw:
+    if iw_count == 0:
         return False, "Base game archives (main/iw_*.iwd) are missing or corrupted."
-    if not has_localized:
+    if loc_iwd_count == 0:
         return False, "English language archives (main/localized_english_iw*.iwd) are missing or corrupted."
 
-    has_survival = False
+    # Validate EVERY so_survival_*.ff FastFile under zone/ (never stop at the first valid one!).
+    survival_count = 0
     for root, _, files in os.walk(zone_dir):
-        for name in files:
+        for name in sorted(files):
             low = name.lower()
             if low.startswith("so_survival_") and low.endswith(".ff"):
-                if _verify_fastfile(os.path.join(root, name)):
-                    has_survival = True
-                    break
-        if has_survival:
-            break
+                full_ff = os.path.join(root, name)
+                if not _verify_fastfile(full_ff):
+                    rel_ff = os.path.relpath(full_ff, install_dir)
+                    return False, f"Survival map FastFile {rel_ff} is corrupted or truncated."
+                survival_count += 1
 
-    if not has_survival:
+    if survival_count == 0:
         return False, "Required Modern Warfare 3 Survival maps (zone/**/so_survival_*.ff) are missing or corrupted."
 
     if require_manifests:
         mdir = manifest_dir or os.path.join(install_dir, ".DepotDownloader")
-        ok_man, man_err = verify_all_manifests_complete(install_dir, mdir)
+        ok_man, man_err = verify_all_manifests_complete(install_dir, mdir, verify_hashes=True)
         if not ok_man:
             return False, man_err
+        # Also validate every manifest-listed .iwd and so_survival_*.ff structurally.
+        ok_inv, merged, _, inv_err = collect_manifest_inventory(mdir, require_all=True)
+        if not ok_inv:
+            return False, inv_err
+        for _, (rel, _, _) in sorted(merged.items()):
+            low_rel = rel.lower()
+            full_p = os.path.join(install_dir, rel)
+            if low_rel.endswith(".iwd") and not _verify_iwd_archive(full_p):
+                return False, f"Manifest archive {rel} failed ZIP central-directory verification."
+            if os.path.basename(low_rel).startswith("so_survival_") and low_rel.endswith(".ff"):
+                if not _verify_fastfile(full_p):
+                    return False, f"Manifest Survival map {rel} failed FastFile verification."
 
     return True, ""
 
@@ -952,25 +1242,43 @@ def read_proc_net_in(pid: int) -> int | None:
     return None
 
 
+def _is_stage_temp_filename(name: str) -> bool:
+    return (
+        name.startswith(".sil-")
+        or name.endswith(".tmp")
+        or name.endswith(".part")
+    )
+
+
 def scan_allocated_bytes(root_dir: str) -> int:
     total = 0
-    if not os.path.isdir(root_dir):
+    if not os.path.isdir(root_dir) or os.path.islink(root_dir):
         return 0
     stack = [root_dir]
     while stack:
         cur = stack.pop()
+        is_root = cur == root_dir
         try:
             with os.scandir(cur) as it:
                 for ent in it:
-                    if ent.name == ".DepotDownloader":
+                    if is_root and ent.name in (".DepotDownloader", ROLLBACK_DIR_NAME):
+                        continue
+                    if is_root and ent.name in STAGE_CONTROL_FILES:
+                        continue
+                    if _is_stage_temp_filename(ent.name):
                         continue
                     try:
+                        if ent.is_symlink():
+                            continue
                         if ent.is_dir(follow_symlinks=False):
                             stack.append(ent.path)
                         elif ent.is_file(follow_symlinks=False):
                             st = ent.stat(follow_symlinks=False)
-                            alloc = st.st_blocks * 512
-                            total += min(st.st_size, alloc) if alloc > 0 else 0
+                            if st.st_size < 4096:
+                                total += st.st_size
+                            else:
+                                alloc = st.st_blocks * 512
+                                total += min(st.st_size, alloc) if alloc > 0 else 0
                     except OSError:
                         pass
         except OSError:
@@ -1061,22 +1369,220 @@ def build_download_queue(stage_dir: str, state: dict, revalidate: bool) -> list[
     return queue
 
 
-def cleanup_orphan_sparse_files(stage_dir: str, completed_depots: dict[str, str] | None = None) -> int:
+def _write_json_durable(path: str, payload: dict, mode: int = 0o600) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".sil-mw3-json-", dir=parent)
+    try:
+        os.chmod(tmp, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, sort_keys=True)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def write_stage_owner_marker(stage_dir: str, install_dir: str) -> None:
+    owner_path = os.path.join(stage_dir, STAGE_OWNER_FILE)
+    payload = {
+        "owner": "siliconium-mw3-stage",
+        "version": 1,
+        "uid": os.getuid(),
+        "install_dir": os.path.realpath(install_dir),
+    }
+    _write_json_durable(owner_path, payload, mode=0o600)
+
+
+def validate_stage_ownership(stage_dir: str, install_dir: str | None = None) -> tuple[bool, str]:
     """
-    Ownership-scoped cleanup: operates STRICTLY inside Siliconium's staging folder
-    (<dest>/.siliconium-mw3-stage/). Never touches pre-existing user files or
-    unrelated .DepotDownloader metadata in <dest>.
+    Validate Siliconium ownership of <dest>/.siliconium-mw3-stage/ before reusing,
+    cleaning, or merging:
+    - Rejects symlinked stage dir or any non-system symlinked ancestor.
+    - Requires regular non-symlink .siliconium-mw3-owner owned by current UID with
+      matching metadata and install_dir.
+    - Rejects any nested symlinks, special files, or foreign-UID entries inside stage_dir.
     """
     if not stage_dir or os.path.basename(stage_dir.rstrip("/")) != STAGE_DIR_NAME:
-        return 0
-    if not os.path.isdir(stage_dir) or os.path.islink(stage_dir):
+        return False, "Invalid staging directory path."
+    sym_anc = _find_symlink_ancestor(stage_dir)
+    if sym_anc is not None:
+        return False, f"Staging directory or an ancestor is a symbolic link ({os.path.basename(sym_anc)})."
+    try:
+        st_dir = os.lstat(stage_dir)
+    except OSError:
+        return False, "Staging directory does not exist."
+    if not stat.S_ISDIR(st_dir.st_mode):
+        return False, "Staging path is not a directory."
+    my_uid = os.getuid()
+    if st_dir.st_uid != my_uid:
+        return False, "Staging directory is not owned by the current user."
+
+    expected_real_install = ""
+    if install_dir:
+        sym_inst = _find_symlink_ancestor(install_dir)
+        if sym_inst is not None:
+            return False, f"Destination folder or an ancestor is a symbolic link ({os.path.basename(sym_inst)})."
+        expected_real_install = os.path.realpath(install_dir)
+        stage_parent_real = os.path.realpath(os.path.dirname(os.path.abspath(stage_dir)))
+        if stage_parent_real != expected_real_install:
+            return False, "Staging directory does not reside directly inside the destination folder."
+
+    owner_path = os.path.join(stage_dir, STAGE_OWNER_FILE)
+    try:
+        st_own = os.lstat(owner_path)
+    except OSError:
+        return False, "Existing staging directory is missing its Siliconium ownership marker."
+    if not stat.S_ISREG(st_own.st_mode):
+        return False, "Staging ownership marker is not a regular file."
+    if st_own.st_uid != my_uid:
+        return False, "Staging ownership marker is not owned by the current user."
+    try:
+        with open(owner_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception:
+        return False, "Staging ownership marker is corrupted."
+    if not isinstance(meta, dict):
+        return False, "Staging ownership marker is invalid."
+    if meta.get("owner") != "siliconium-mw3-stage" or meta.get("uid") != my_uid:
+        return False, "Staging ownership marker does not match this user."
+    recorded_install = meta.get("install_dir")
+    if not isinstance(recorded_install, str) or not recorded_install.strip():
+        return False, "Staging ownership marker is missing destination binding."
+    stage_parent_real = os.path.realpath(os.path.dirname(os.path.abspath(stage_dir)))
+    if os.path.realpath(recorded_install) != stage_parent_real:
+        return False, "Staging ownership marker belongs to a different destination folder."
+    if expected_real_install and os.path.realpath(recorded_install) != expected_real_install:
+        return False, "Staging ownership marker belongs to a different destination folder."
+
+    # Inspect every nested entry without following symlinks.
+    stack = [stage_dir]
+    while stack:
+        cur = stack.pop()
+        in_dd = os.path.abspath(cur) == os.path.abspath(os.path.join(stage_dir, ".DepotDownloader"))
+        try:
+            entries = os.listdir(cur)
+        except OSError as exc:
+            return False, f"Could not inspect staging directory ({exc.strerror or exc})."
+        for name in entries:
+            full = os.path.join(cur, name)
+            try:
+                est = os.lstat(full)
+            except OSError:
+                return False, f"Could not inspect staged entry ({name})."
+            if stat.S_ISLNK(est.st_mode):
+                return False, f"Staging directory contains an unexpected symbolic link ({name})."
+            if est.st_uid != my_uid:
+                return False, f"Staging directory contains an entry not owned by the current user ({name})."
+            if stat.S_ISDIR(est.st_mode):
+                if in_dd:
+                    return False, f"Staging .DepotDownloader contains an unexpected subdirectory ({name})."
+                stack.append(full)
+            elif not stat.S_ISREG(est.st_mode):
+                return False, f"Staging directory contains a non-regular file ({name})."
+
+    return True, ""
+
+
+def validate_stage_entries(stage_dir: str, require_all_manifests: bool = False) -> tuple[bool, str]:
+    """
+    Reject any unexpected non-manifest files or directories inside stage_dir.
+    Control files (.siliconium-mw3-owner, .siliconium-iw5-depots.json, merge journal),
+    .DepotDownloader/, and .rollback/ are ignored; every other entry MUST belong to
+    a validated pinned manifest (42682 or 42683).
+    """
+    manifest_dir = os.path.join(stage_dir, ".DepotDownloader")
+    ok_inv, manifest_files, allowed_dirs, inv_err = collect_manifest_inventory(
+        manifest_dir, require_all=require_all_manifests
+    )
+    if not ok_inv:
+        return False, inv_err
+
+    for root, dirs, files in os.walk(stage_dir, followlinks=False):
+        rel_root = os.path.relpath(root, stage_dir)
+        if rel_root == ".":
+            dirs[:] = [d for d in dirs if d not in (".DepotDownloader", ROLLBACK_DIR_NAME)]
+        for dname in list(dirs):
+            full_d = os.path.join(root, dname)
+            if os.path.islink(full_d):
+                return False, f"Staging directory contains an unexpected symbolic link ({dname})."
+            rel_d = dname if rel_root == "." else os.path.join(rel_root, dname)
+            if rel_d.lower() not in allowed_dirs:
+                return False, f"Staging directory contains an unexpected non-manifest directory ({rel_d})."
+        for fname in files:
+            if rel_root == "." and fname in STAGE_CONTROL_FILES:
+                continue
+            full_f = os.path.join(root, fname)
+            if os.path.islink(full_f):
+                return False, f"Staging directory contains an unexpected symbolic link ({fname})."
+            rel_f = fname if rel_root == "." else os.path.join(rel_root, fname)
+            if rel_f.lower() not in manifest_files:
+                return False, f"Staging directory contains an unexpected non-manifest file ({rel_f})."
+    return True, ""
+
+
+def ensure_owned_stage_dir(install_dir: str) -> tuple[bool, str, str]:
+    """
+    Create a new Siliconium-owned staging dir or validate ownership & recover any
+    interrupted merge on an existing staging dir before reuse.
+    """
+    sym_inst = _find_symlink_ancestor(install_dir)
+    if sym_inst is not None:
+        return False, "", "Destination folder cannot reside under a symbolic link."
+    stage_dir = os.path.join(install_dir, STAGE_DIR_NAME)
+    if os.path.lexists(stage_dir):
+        ok_own, own_err = validate_stage_ownership(stage_dir, install_dir)
+        if not ok_own:
+            return False, "", own_err
+        journal_path = os.path.join(stage_dir, MERGE_JOURNAL_FILE)
+        rollback_dir = os.path.join(stage_dir, ROLLBACK_DIR_NAME)
+        if os.path.lexists(journal_path) or os.path.lexists(rollback_dir):
+            ok_rb, rb_err = rollback_merge(stage_dir, install_dir)
+            if not ok_rb:
+                return False, "", f"Could not recover an interrupted prior installation ({rb_err})."
+        ok_ent, ent_err = validate_stage_entries(stage_dir, require_all_manifests=False)
+        if not ok_ent:
+            return False, "", ent_err
+        return True, stage_dir, ""
+
+    try:
+        os.mkdir(stage_dir, 0o700)
+        os.chmod(stage_dir, 0o700)
+        write_stage_owner_marker(stage_dir, install_dir)
+    except OSError as exc:
+        return False, "", f"Could not create staging directory ({exc.strerror or exc})."
+    return True, stage_dir, ""
+
+
+def cleanup_orphan_sparse_files(
+    stage_dir: str,
+    completed_depots: dict[str, str] | None = None,
+    install_dir: str | None = None,
+) -> int:
+    """
+    Ownership-scoped cleanup: verifies Siliconium ownership marker and operates
+    STRICTLY inside Siliconium's staging folder (<dest>/.siliconium-mw3-stage/).
+    Never touches pre-existing user files or unrelated .DepotDownloader metadata in <dest>.
+    """
+    ok_own, _ = validate_stage_ownership(stage_dir, install_dir)
+    if not ok_own:
         return 0
 
     removed = 0
-    for root, dirs, files in os.walk(stage_dir):
-        dirs[:] = [d for d in dirs if d != ".DepotDownloader"]
+    for root, dirs, files in os.walk(stage_dir, followlinks=False):
+        rel_root = os.path.relpath(root, stage_dir)
+        if rel_root == ".":
+            dirs[:] = [d for d in dirs if d not in (".DepotDownloader", ROLLBACK_DIR_NAME)]
         for name in files:
-            if name == STATE_FILE:
+            if rel_root == "." and name in STAGE_CONTROL_FILES:
                 continue
             p = os.path.join(root, name)
             try:
@@ -1095,51 +1601,213 @@ def cleanup_orphan_sparse_files(stage_dir: str, completed_depots: dict[str, str]
                 except OSError:
                     pass
 
+    # Clean up corrupted or non-pinned manifests in stage/.DepotDownloader while keeping
+    # valid pinned manifests so resumable staged files remain verifiable and credited (M13/H2).
     if completed_depots is not None:
         dd_dir = os.path.join(stage_dir, ".DepotDownloader")
         if os.path.isdir(dd_dir) and not os.path.islink(dd_dir):
             try:
                 for name in os.listdir(dd_dir):
-                    m = re.match(r"^(\d+)_(\d+)\.manifest(?:\.sha)?$", name)
+                    m = re.match(r"^(\d+)_(\d+)\.manifest$", name)
                     if not m:
                         continue
                     dep_id, man_id = m.group(1), m.group(2)
-                    if dep_id in EXPECTED_DEPOTS and completed_depots.get(dep_id) != man_id:
-                        try:
-                            os.unlink(os.path.join(dd_dir, name))
-                        except OSError:
-                            pass
+                    full_m = os.path.join(dd_dir, name)
+                    is_pinned = dep_id in EXPECTED_DEPOTS and EXPECTED_DEPOTS[dep_id] == man_id
+                    if not is_pinned or parse_steam_depot_manifest(full_m) is None:
+                        for target in (full_m, full_m + ".sha"):
+                            try:
+                                if os.path.lexists(target):
+                                    os.unlink(target)
+                            except OSError:
+                                pass
             except OSError:
                 pass
     return removed
 
 
-def merge_stage_to_install(stage_dir: str, install_dir: str) -> tuple[bool, str]:
+def _backup_file_to_rollback(dst: str, backup_path: str) -> None:
+    """Back up an existing destination file into .rollback/ without moving dst yet."""
+    try:
+        os.link(dst, backup_path)
+        return
+    except OSError:
+        pass
+    # Fallback for filesystems without hardlinks (e.g. exFAT): atomic copy + fsync.
+    rb_dir = os.path.dirname(backup_path)
+    fd, tmp_bak = tempfile.mkstemp(prefix=".bak-", dir=rb_dir)
+    try:
+        st = os.lstat(dst)
+        with open(dst, "rb") as src_f, os.fdopen(fd, "wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+            dst_f.flush()
+            try:
+                os.fsync(dst_f.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp_bak, stat.S_IMODE(st.st_mode))
+        except OSError:
+            pass
+        os.replace(tmp_bak, backup_path)
+    finally:
+        if os.path.lexists(tmp_bak):
+            try:
+                os.unlink(tmp_bak)
+            except OSError:
+                pass
+
+
+def rollback_merge(stage_dir: str, install_dir: str) -> tuple[bool, str]:
     """
-    Atomically move verified depot files from <dest>/.siliconium-mw3-stage/ into <dest>.
-    Verifies every target path stays contained inside <dest> (rejecting symlink escapes)
-    and never removes or modifies unrelated files or unrelated .DepotDownloader data in <dest>.
+    Restore every previously replaced file from <stage_dir>/.rollback/ and delete
+    every newly created file recorded in the durable merge journal.
     """
+    real_install = os.path.realpath(install_dir)
+    rollback_dir = os.path.join(stage_dir, ROLLBACK_DIR_NAME)
+    journal_path = os.path.join(stage_dir, MERGE_JOURNAL_FILE)
+    errors: list[str] = []
+
+    journal: dict | None = None
+    if os.path.lexists(journal_path):
+        try:
+            with open(journal_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    journal = loaded
+        except Exception as exc:
+            errors.append(f"could not read merge journal ({exc})")
+
+    if journal is not None:
+        replaced = journal.get("replaced", [])
+        if isinstance(replaced, list):
+            for entry in reversed(replaced):
+                if not isinstance(entry, dict):
+                    continue
+                rel = entry.get("rel", "")
+                backup_name = entry.get("backup", "")
+                if not rel or not backup_name:
+                    continue
+                dst = os.path.join(real_install, rel)
+                src = os.path.join(stage_dir, rel)
+                backup_path = os.path.join(rollback_dir, backup_name)
+                was_replaced = bool(entry.get("replaced", False))
+                if not was_replaced and os.path.lexists(backup_path) and not os.path.lexists(src):
+                    # Crash occurred right after os.replace(src, dst) before journal commit.
+                    was_replaced = True
+                if was_replaced and os.path.lexists(backup_path):
+                    try:
+                        # Move the newly merged file back into stage_dir if stage slot is empty.
+                        if os.path.lexists(dst) and not os.path.islink(dst) and not os.path.lexists(src):
+                            os.makedirs(os.path.dirname(src), exist_ok=True)
+                            try:
+                                os.replace(dst, src)
+                            except OSError:
+                                pass
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        os.replace(backup_path, dst)
+                    except OSError as exc:
+                        errors.append(f"restore {rel}: {exc.strerror or exc}")
+                elif os.path.lexists(backup_path):
+                    try:
+                        os.unlink(backup_path)
+                    except OSError:
+                        pass
+
+        created_files = journal.get("created_files", [])
+        if isinstance(created_files, list):
+            for entry in reversed(created_files):
+                rel = entry.get("rel", "") if isinstance(entry, dict) else (entry if isinstance(entry, str) else "")
+                was_created = bool(entry.get("created", True)) if isinstance(entry, dict) else True
+                if not rel:
+                    continue
+                dst = os.path.join(real_install, rel)
+                src = os.path.join(stage_dir, rel)
+                if not was_created and not os.path.lexists(src) and os.path.lexists(dst):
+                    was_created = True
+                if was_created and os.path.lexists(dst) and not os.path.islink(dst) and os.path.isfile(dst):
+                    try:
+                        if not os.path.lexists(src):
+                            os.makedirs(os.path.dirname(src), exist_ok=True)
+                            os.replace(dst, src)
+                        else:
+                            os.unlink(dst)
+                    except OSError as exc:
+                        errors.append(f"remove {rel}: {exc.strerror or exc}")
+
+        created_dirs = journal.get("created_dirs", [])
+        if isinstance(created_dirs, list):
+            for rel_dir in reversed(created_dirs):
+                if not isinstance(rel_dir, str) or not rel_dir:
+                    continue
+                full_d = os.path.join(real_install, rel_dir)
+                try:
+                    if os.path.isdir(full_d) and not os.path.islink(full_d):
+                        os.rmdir(full_d)
+                except OSError:
+                    pass
+
+    if errors:
+        return False, "; ".join(errors)
+
+    if os.path.lexists(rollback_dir):
+        _force_remove_tree(rollback_dir)
+    if os.path.lexists(journal_path):
+        try:
+            os.unlink(journal_path)
+        except OSError as exc:
+            return False, f"could not remove merge journal ({exc.strerror or exc})"
+    return True, ""
+
+
+def merge_stage_to_install(
+    stage_dir: str,
+    install_dir: str,
+    keep_rollback: bool = False,
+) -> tuple[bool, str]:
+    """
+    Transactionally move ONLY files listed in the validated pinned manifests
+    (42682 + 42683) from <dest>/.siliconium-mw3-stage/ into <dest>.
+    - Verifies Siliconium stage ownership marker, zero symlinked ancestors,
+      and zero unexpected non-manifest entries inside stage_dir.
+    - Never recursively sweeps arbitrary staged files into <dest>.
+    - Backs up every pre-existing destination file into .siliconium-mw3-stage/.rollback/
+      with a durable journal; if ANY replacement hits an I/O error, rolls back EVERY
+      previously replaced file and removes newly placed files cleanly.
+    """
+    ok_own, own_err = validate_stage_ownership(stage_dir, install_dir)
+    if not ok_own:
+        return False, own_err
+
     real_install = os.path.realpath(install_dir)
     if not os.path.isdir(real_install):
         return False, "Destination directory disappeared before merge."
 
-    files_to_move: list[tuple[str, str]] = []
-    for root, dirs, files in os.walk(stage_dir):
-        rel_root = os.path.relpath(root, stage_dir)
-        if rel_root == ".":
-            dirs[:] = [d for d in dirs if d != ".DepotDownloader"]
-        for name in files:
-            if rel_root == "." and name == STATE_FILE:
-                continue
-            src = os.path.join(root, name)
-            if os.path.islink(src):
-                return False, f"Refusing to merge unexpected symbolic link ({name})."
-            rel = name if rel_root == "." else os.path.join(rel_root, name)
-            files_to_move.append((src, rel))
+    # Reject any unexpected non-manifest entries inside stage_dir before touching <dest>.
+    ok_ent, ent_err = validate_stage_entries(stage_dir, require_all_manifests=True)
+    if not ok_ent:
+        return False, ent_err
 
-    if not files_to_move:
-        return False, "Staging directory contained no verified files to merge."
+    # Build merge inventory EXCLUSIVELY from validated pinned manifests (42682 + 42683).
+    manifest_dir = os.path.join(stage_dir, ".DepotDownloader")
+    ok_inv, manifest_files, _, inv_err = collect_manifest_inventory(manifest_dir, require_all=True)
+    if not ok_inv:
+        return False, inv_err
+    if not manifest_files:
+        return False, "Pinned manifests contained no files to merge."
+
+    files_to_move: list[tuple[str, str]] = []
+    for _, (rel, expected_size, _) in sorted(manifest_files.items()):
+        src = os.path.join(stage_dir, rel)
+        try:
+            st_src = os.lstat(src)
+        except OSError:
+            return False, f"Staged manifest file {rel} is missing before merge."
+        if not stat.S_ISREG(st_src.st_mode):
+            return False, f"Refusing to merge non-regular staged file ({rel})."
+        if st_src.st_size != expected_size:
+            return False, f"Staged manifest file {rel} size changed before merge."
+        files_to_move.append((src, rel))
 
     # Pre-validate containment on every destination directory and file BEFORE moving anything.
     for _, rel in files_to_move:
@@ -1157,37 +1825,234 @@ def merge_stage_to_install(stage_dir: str, install_dir: str) -> tuple[bool, str]
         if os.path.isdir(dst):
             return False, f"Destination path conflict: {rel} is an existing directory."
 
+    rollback_dir = os.path.join(stage_dir, ROLLBACK_DIR_NAME)
+    journal_path = os.path.join(stage_dir, MERGE_JOURNAL_FILE)
+    if os.path.lexists(rollback_dir):
+        _force_remove_tree(rollback_dir)
+
+    journal: dict = {
+        "version": 1,
+        "install_dir": real_install,
+        "status": "in_progress",
+        "replaced": [],
+        "created_files": [],
+        "created_dirs": [],
+    }
+    created_dirs_set: set[str] = set()
+
     try:
-        for src, rel in files_to_move:
+        os.mkdir(rollback_dir, 0o700)
+        os.chmod(rollback_dir, 0o700)
+        _write_json_durable(journal_path, journal, mode=0o600)
+
+        for idx, (src, rel) in enumerate(files_to_move):
+            parts = rel.split(os.sep)
+            cur = real_install
+            rel_accum = ""
+            for comp in parts[:-1]:
+                cur = os.path.join(cur, comp)
+                rel_accum = comp if not rel_accum else os.path.join(rel_accum, comp)
+                if os.path.islink(cur):
+                    raise OSError(errno.ELOOP, f"symbolic link in destination ({comp})")
+                if not os.path.exists(cur):
+                    os.mkdir(cur)
+                    if rel_accum not in created_dirs_set:
+                        created_dirs_set.add(rel_accum)
+                        journal["created_dirs"].append(rel_accum)
+
             dst = os.path.join(real_install, rel)
             dst_parent = os.path.dirname(dst)
-            os.makedirs(dst_parent, exist_ok=True)
             real_parent = os.path.realpath(dst_parent)
             if not _is_same_or_child_ci(real_parent, real_install):
-                return False, "Destination path escaped target directory via symlink."
-            os.replace(src, dst)
+                raise OSError(errno.EPERM, "destination path escaped target directory via symlink")
+
+            if os.path.lexists(dst):
+                if os.path.islink(dst) or not os.path.isfile(dst):
+                    raise OSError(errno.EEXIST, f"destination conflict at {rel}")
+                backup_name = f"{idx:06d}.bak"
+                backup_path = os.path.join(rollback_dir, backup_name)
+                _backup_file_to_rollback(dst, backup_path)
+                rec = {"rel": rel, "backup": backup_name, "replaced": False}
+                journal["replaced"].append(rec)
+                _write_json_durable(journal_path, journal, mode=0o600)
+                os.replace(src, dst)
+                rec["replaced"] = True
+                _write_json_durable(journal_path, journal, mode=0o600)
+            else:
+                rec = {"rel": rel, "created": False}
+                journal["created_files"].append(rec)
+                _write_json_durable(journal_path, journal, mode=0o600)
+                os.replace(src, dst)
+                rec["created"] = True
+                _write_json_durable(journal_path, journal, mode=0o600)
     except OSError as exc:
-        return False, f"Could not move verified files into destination ({exc.strerror or exc})."
+        rb_ok, rb_err = rollback_merge(stage_dir, real_install)
+        if rb_ok:
+            return (
+                False,
+                f"Could not move verified files into destination ({exc.strerror or exc}); "
+                "all partial changes were rolled back.",
+            )
+        return (
+            False,
+            f"Could not move verified files into destination ({exc.strerror or exc}); "
+            f"rollback reported errors ({rb_err}).",
+        )
+
+    if not keep_rollback:
+        _force_remove_tree(rollback_dir)
+        if os.path.lexists(journal_path):
+            try:
+                os.unlink(journal_path)
+            except OSError:
+                pass
 
     return True, ""
 
 
-def check_free_space(install_dir: str, remaining_depots: list[tuple[str, str, str, int]]) -> tuple[bool, int, int]:
+def compute_staged_reusable_bytes(
+    stage_dir: str,
+    remaining_depots: list[tuple[str, str, str, int]],
+) -> int:
+    """
+    Calculate reusable allocated bytes already inside <dest>/.siliconium-mw3-stage/
+    belonging to the pending depots (M13). Never credits 0-block sparse files,
+    symlinks, temp files, foreign-UID files, or already-completed depots.
+    """
+    if not remaining_depots or not stage_dir:
+        return 0
+    if _find_symlink_ancestor(stage_dir) is not None:
+        return 0
+    try:
+        st_dir = os.lstat(stage_dir)
+    except OSError:
+        return 0
+    my_uid = os.getuid()
+    if not stat.S_ISDIR(st_dir.st_mode) or st_dir.st_uid != my_uid:
+        return 0
+
+    # Require valid Siliconium ownership marker owned by current UID before crediting bytes.
+    owner_path = os.path.join(stage_dir, STAGE_OWNER_FILE)
+    try:
+        st_own = os.lstat(owner_path)
+    except OSError:
+        return 0
+    if not stat.S_ISREG(st_own.st_mode) or st_own.st_uid != my_uid:
+        return 0
+
+    pending_ids = {d[0] for d in remaining_depots}
+    gross_pending = sum(est for _, _, _, est in remaining_depots)
+    manifest_dir = os.path.join(stage_dir, ".DepotDownloader")
+
+    # Collect paths belonging to already-completed depots so they are NOT double-credited.
+    completed_paths: set[str] = set()
+    for dep_id, man_id, _, _ in DEPOTS:
+        if dep_id in pending_ids:
+            continue
+        parsed = parse_steam_depot_manifest(os.path.join(manifest_dir, f"{dep_id}_{man_id}.manifest"))
+        if parsed is None:
+            continue
+        for raw_name, _, flags, _ in parsed[2]:
+            if flags & (DEPOT_FILE_FLAG_DIRECTORY | DEPOT_FILE_FLAG_SYMLINK):
+                continue
+            rel = _normalize_manifest_relpath(raw_name)
+            if rel:
+                completed_paths.add(rel.lower())
+
+    # Check if every pending depot has a valid pinned manifest on disk.
+    pending_manifest_files: dict[str, tuple[str, int]] = {}
+    all_pending_have_manifests = True
+    for dep_id, man_id, _, _ in remaining_depots:
+        parsed = parse_steam_depot_manifest(os.path.join(manifest_dir, f"{dep_id}_{man_id}.manifest"))
+        if parsed is None or str(parsed[0]) != dep_id or str(parsed[1]) != man_id:
+            all_pending_have_manifests = False
+            continue
+        for raw_name, size, flags, _ in parsed[2]:
+            if flags & (DEPOT_FILE_FLAG_DIRECTORY | DEPOT_FILE_FLAG_SYMLINK):
+                continue
+            rel = _normalize_manifest_relpath(raw_name)
+            if rel:
+                pending_manifest_files[rel.lower()] = (rel, size)
+
+    def _file_alloc_bytes(path: str) -> int:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return 0
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
+            return 0
+        if st.st_size < 4096:
+            return st.st_size
+        alloc = st.st_blocks * 512
+        return min(st.st_size, alloc) if alloc > 0 else 0
+
+    reusable = 0
+    if all_pending_have_manifests and pending_manifest_files:
+        for _, (rel, expected_size) in pending_manifest_files.items():
+            alloc = _file_alloc_bytes(os.path.join(stage_dir, rel))
+            reusable += min(expected_size, alloc)
+    else:
+        for root, dirs, files in os.walk(stage_dir, followlinks=False):
+            rel_root = os.path.relpath(root, stage_dir)
+            if rel_root == ".":
+                dirs[:] = [d for d in dirs if d not in (".DepotDownloader", ROLLBACK_DIR_NAME)]
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+            for fname in files:
+                if rel_root == "." and fname in STAGE_CONTROL_FILES:
+                    continue
+                if _is_stage_temp_filename(fname):
+                    continue
+                rel = fname if rel_root == "." else os.path.join(rel_root, fname)
+                rel_low = rel.lower()
+                if rel_low in completed_paths and rel_low not in pending_manifest_files:
+                    continue
+                alloc = _file_alloc_bytes(os.path.join(root, fname))
+                if rel_low in pending_manifest_files:
+                    alloc = min(pending_manifest_files[rel_low][1], alloc)
+                reusable += alloc
+
+    return min(gross_pending, reusable)
+
+
+def compute_required_free_bytes(
+    install_dir: str,
+    remaining_depots: list[tuple[str, str, str, int]],
+) -> int:
+    """
+    Compute incremental free disk space required, crediting reusable staged bytes
+    in <install_dir>/.siliconium-mw3-stage/. Matches MW3DownloadSheet.swift identically.
+    """
+    gross_pending = sum(est for _, _, _, est in remaining_depots)
+    stage_dir = os.path.join(install_dir, STAGE_DIR_NAME)
+    reusable = compute_staged_reusable_bytes(stage_dir, remaining_depots)
+    remaining_net = max(0, gross_pending - reusable)
+    headroom = min(HEADROOM_BYTES, max(MIN_HEADROOM_BYTES, remaining_net // 16))
+    return remaining_net + headroom
+
+
+def check_free_space(
+    install_dir: str,
+    remaining_depots: list[tuple[str, str, str, int]],
+    avail_override: int | None = None,
+) -> tuple[bool, int, int]:
     """Return (ok, avail_bytes, required_bytes) for the destination volume."""
     env_override = os.environ.get("SIL_MW3_MIN_FREE_BYTES", "").strip()
     if env_override.isdigit():
         required = int(env_override)
     else:
-        required = sum(est for _, _, _, est in remaining_depots) + HEADROOM_BYTES
+        required = compute_required_free_bytes(install_dir, remaining_depots)
 
-    probe = os.path.abspath(install_dir)
-    while not os.path.exists(probe):
-        parent = os.path.dirname(probe)
-        if parent == probe:
-            break
-        probe = parent
-    st = os.statvfs(probe)
-    avail = st.f_bavail * st.f_frsize
+    if avail_override is not None:
+        avail = avail_override
+    else:
+        probe = os.path.abspath(install_dir)
+        while not os.path.exists(probe):
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
+        st = os.statvfs(probe)
+        avail = st.f_bavail * st.f_frsize
     return avail >= required, avail, required
 
 
@@ -1245,9 +2110,52 @@ def persist_iw5_setting(settings_path: str, install_dir: str) -> tuple[bool, str
     return True, ""
 
 
-def link_plutonium_config(kit_dir: str, plutonium_root: str, install_dir: str) -> tuple[str, str]:
+def _resolve_plutonium_prefix(plutonium_root: str, plutonium_prefix: str = "") -> str:
+    """Resolve the real Plutonium Wine prefix (never .../drive_c)."""
+    if plutonium_prefix and plutonium_prefix.strip():
+        return os.path.abspath(os.path.expanduser(plutonium_prefix.strip()))
+    norm_root = os.path.abspath(os.path.expanduser(plutonium_root)).rstrip("/")
+    parts = norm_root.split("/")
+    if "drive_c" in parts:
+        idx = len(parts) - 1 - parts[::-1].index("drive_c")
+        return "/".join(parts[:idx]) or "/"
+    # Fallback: Plutonium root is 6 components below WINEPREFIX:
+    # drive_c/users/crossover/AppData/Local/Plutonium
+    cur = norm_root
+    for _ in range(6):
+        cur = os.path.dirname(cur)
+    return cur
+
+
+def _is_valid_windows_drive_path(win_path: str) -> bool:
+    if not win_path or "\n" in win_path or "\r" in win_path or "\x00" in win_path:
+        return False
+    if not re.match(r"^[A-Za-z]:\\", win_path):
+        return False
+    # Ensure no path component after <Drive>:\ contains Windows-illegal chars or trailing space/dot.
+    rest = win_path[3:]
+    if rest:
+        for comp in rest.split("\\"):
+            if not comp:
+                continue
+            if comp.endswith(" ") or comp.endswith("."):
+                if comp not in (".", ".."):
+                    return False
+            if any(ch in comp for ch in '<>:"|?*'):
+                return False
+    return True
+
+
+def link_plutonium_config(
+    kit_dir: str,
+    plutonium_root: str,
+    install_dir: str,
+    plutonium_prefix: str = "",
+) -> tuple[str, str]:
     """
     Update Plutonium config.json iw5Path when Plutonium is already set up.
+    Explicitly uses the real Plutonium WINEPREFIX and strictly checks winpath.sh
+    exit status, output validity, drive mapping, and resulting JSON state.
     Returns (status, error_message) where status is 'linked', 'not_setup', or 'error'.
     """
     if not plutonium_root:
@@ -1262,24 +2170,43 @@ def link_plutonium_config(kit_dir: str, plutonium_root: str, install_dir: str) -
     if not pl_script or not os.path.isfile(pl_script):
         return "error", "plutonium-config.py helper is missing"
 
-    win_path = install_dir
-    winpath_sh = os.path.join(kit_dir, "tools", "winpath.sh")
-    prefix_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(plutonium_root)))))
-    if os.path.isfile(winpath_sh) and os.path.isdir(prefix_dir):
-        try:
-            proc_wp = subprocess.run(
-                ["/bin/bash", "-c", '. "$1" && sil_winpath "$2"', "_", winpath_sh, install_dir],
-                env=dict(os.environ, WINEPREFIX=prefix_dir),
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                check=False,
-            )
-            if proc_wp.returncode == 0 and proc_wp.stdout.strip():
-                win_path = proc_wp.stdout.strip()
-        except Exception:
-            pass
+    winpath_sh = os.path.join(kit_dir, "tools", "winpath.sh") if kit_dir else ""
+    if not winpath_sh or not os.path.isfile(winpath_sh):
+        return "error", "winpath.sh helper is missing"
+
+    prefix_dir = _resolve_plutonium_prefix(plutonium_root, plutonium_prefix)
+    if not prefix_dir or not os.path.isdir(prefix_dir):
+        return "error", "Plutonium Wine prefix directory is missing"
+
+    try:
+        proc_wp = subprocess.run(
+            ["/bin/bash", "-c", '. "$1" && sil_winpath "$2"', "_", winpath_sh, install_dir],
+            env=dict(os.environ, WINEPREFIX=prefix_dir),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=False,
+        )
+    except Exception as exc:
+        return "error", f"failed to run winpath.sh ({exc})"
+
+    if proc_wp.returncode != 0:
+        return "error", f"winpath.sh failed with exit status {proc_wp.returncode}"
+
+    win_path = proc_wp.stdout.strip()
+    if not _is_valid_windows_drive_path(win_path):
+        return "error", "winpath.sh returned an empty or invalid Windows drive path"
+
+    # Verify the mapped drive letter resolves in the Plutonium prefix.
+    drv = win_path[0].lower()
+    if drv == "c":
+        if not os.path.isdir(os.path.join(prefix_dir, "drive_c")):
+            return "error", "Plutonium prefix drive_c directory is missing"
+    elif drv != "z":
+        dev_link = os.path.join(prefix_dir, "dosdevices", f"{drv}:")
+        if not os.path.islink(dev_link) or not os.path.isdir(dev_link):
+            return "error", f"Plutonium prefix drive mapping ({drv}:) is missing or broken"
 
     try:
         res = subprocess.run(
@@ -1295,12 +2222,175 @@ def link_plutonium_config(kit_dir: str, plutonium_root: str, install_dir: str) -
 
     if res.returncode != 0:
         return "error", f"plutonium-config.py exited with status {res.returncode} (config.json may be malformed or unwritable)"
+
+    # Post-verify config.json actually contains the linked Windows path.
+    try:
+        with open(cfg, "r", encoding="utf-8") as f:
+            updated = json.load(f)
+        if not isinstance(updated, dict) or updated.get("iw5Path") != win_path:
+            return "error", "Plutonium config.json verification failed after linking"
+    except Exception as exc:
+        return "error", f"Plutonium config.json could not be verified ({exc})"
+
     return "linked", ""
 
 
 # ---------------------------------------------------------------------------
 # Supervised multi-depot QR DepotDownloader runner (H5, H7, M16)
 # ---------------------------------------------------------------------------
+
+
+class DepotTelemetryTracker:
+    """
+    Maintains per-depot network and disk byte baselines across a single
+    multi-depot DepotDownloader process while tracking a separately accumulated
+    overall progress total and monotonic session transfer speed/ETA.
+    """
+
+    def __init__(
+        self,
+        first_depot_id: str,
+        first_depot_est: int,
+        prior_done_bytes: int,
+        overall_est_total: int,
+        initial_disk_bytes: int,
+        initial_net_bytes: int = 0,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.active_depot_id = first_depot_id
+        self.depot_total_bytes = first_depot_est
+        self.depot_bytes_done = 0
+        self.completed_overall_bytes = max(0, prior_done_bytes)
+        self.overall_est_total = max(0, overall_est_total)
+        self.initial_disk_bytes = max(0, initial_disk_bytes)
+        self.depot_disk_baseline = max(0, initial_disk_bytes)
+        self.depot_net_baseline = max(0, initial_net_bytes)
+        self.last_net_bytes = max(0, initial_net_bytes)
+        self.last_disk_bytes = max(0, initial_disk_bytes)
+        self.depot_sizes: dict[str, int] = {d[0]: d[3] for d in DEPOTS}
+        self.completed_depots: set[str] = set()
+        self._prev_raw_bytes: int | None = None
+        self._prev_t: float | None = None
+        self._ema_mbps: float | None = None
+
+    def get_active_depot_id(self) -> str:
+        with self._lock:
+            return self.active_depot_id
+
+    def get_depot_total_bytes(self) -> int:
+        with self._lock:
+            return self.depot_total_bytes
+
+    def get_completed_overall_bytes(self) -> int:
+        with self._lock:
+            return self.completed_overall_bytes
+
+    def get_overall_total_bytes(self) -> int:
+        with self._lock:
+            return max(
+                self.overall_est_total,
+                self.completed_overall_bytes + self.depot_total_bytes,
+                sum(self.depot_sizes.values()),
+            )
+
+    def on_depot_completed(
+        self,
+        dep_id: str,
+        downloaded_bytes: int | None = None,
+        cur_net: int | None = None,
+        cur_disk: int | None = None,
+    ) -> None:
+        with self._lock:
+            if cur_net is not None:
+                self.last_net_bytes = max(self.last_net_bytes, cur_net)
+            elif downloaded_bytes is not None and downloaded_bytes > 0:
+                self.last_net_bytes = max(self.last_net_bytes, self.depot_net_baseline + downloaded_bytes)
+            if cur_disk is not None:
+                self.last_disk_bytes = max(0, cur_disk)
+            if dep_id not in self.completed_depots:
+                self.completed_depots.add(dep_id)
+                dep_total = self.depot_sizes.get(dep_id, DEPOT_BY_ID.get(dep_id, (0, "", "", 0))[3])
+                if downloaded_bytes is not None and downloaded_bytes > 0 and dep_id == self.active_depot_id:
+                    dep_total = max(dep_total, downloaded_bytes)
+                self.completed_overall_bytes += max(0, dep_total)
+            self.depot_bytes_done = 0
+            self.depot_net_baseline = self.last_net_bytes
+            self.depot_disk_baseline = self.last_disk_bytes
+
+    def on_switch_depot(
+        self,
+        new_dep_id: str,
+        new_depot_est: int,
+        cur_net: int | None = None,
+        cur_disk: int | None = None,
+    ) -> None:
+        with self._lock:
+            if cur_net is not None:
+                self.last_net_bytes = max(self.last_net_bytes, cur_net)
+            if cur_disk is not None:
+                self.last_disk_bytes = max(0, cur_disk)
+            if new_dep_id == self.active_depot_id:
+                return
+            if self.active_depot_id and self.active_depot_id not in self.completed_depots:
+                self.completed_depots.add(self.active_depot_id)
+                self.completed_overall_bytes += max(0, self.depot_bytes_done)
+            self.active_depot_id = new_dep_id
+            self.depot_total_bytes = new_depot_est
+            self.depot_bytes_done = 0
+            self.depot_net_baseline = self.last_net_bytes
+            self.depot_disk_baseline = self.last_disk_bytes
+
+    def sample(
+        self,
+        now: float,
+        cur_net: int | None,
+        cur_disk: int,
+        manifest_size: int = 0,
+    ) -> tuple[bool, float, int, int, int, int, int]:
+        """
+        Update counters from current cumulative process net/disk measurements.
+        Returns (did_advance, mbps, depot_done, depot_total, overall_done, overall_total, eta_sec).
+        """
+        with self._lock:
+            if manifest_size > 0:
+                self.depot_total_bytes = manifest_size
+                self.depot_sizes[self.active_depot_id] = manifest_size
+            if cur_net is not None:
+                self.last_net_bytes = max(self.last_net_bytes, cur_net)
+            self.last_disk_bytes = max(0, cur_disk)
+
+            net_delta = max(0, cur_net - self.depot_net_baseline) if cur_net is not None else 0
+            disk_delta = max(0, cur_disk - self.depot_disk_baseline)
+            cur_depot_b = max(net_delta, disk_delta)
+            tot = self.depot_total_bytes
+            if tot > 0:
+                cur_depot_b = min(cur_depot_b, tot)
+
+            did_advance = cur_depot_b > self.depot_bytes_done
+            if cur_depot_b > self.depot_bytes_done:
+                self.depot_bytes_done = cur_depot_b
+
+            ov_done = self.completed_overall_bytes + self.depot_bytes_done
+            ov_total = max(self.overall_est_total, self.completed_overall_bytes + tot, ov_done)
+
+            raw_session_b = max(
+                self.last_net_bytes,
+                max(0, cur_disk - self.initial_disk_bytes),
+            )
+            inst_mbps = 0.0
+            if self._prev_raw_bytes is not None and self._prev_t is not None and now > self._prev_t:
+                delta_b = max(0, raw_session_b - self._prev_raw_bytes)
+                inst_mbps = delta_b / (now - self._prev_t) / (1024.0 * 1024.0)
+                self._ema_mbps = inst_mbps if self._ema_mbps is None else (0.6 * inst_mbps + 0.4 * self._ema_mbps)
+            self._prev_raw_bytes = raw_session_b
+            self._prev_t = now
+
+            mbps = self._ema_mbps if self._ema_mbps is not None else inst_mbps
+            eta_sec = -1
+            if mbps >= 0.05 and ov_total > ov_done:
+                eta_sec = int((ov_total - ov_done) / (mbps * 1024.0 * 1024.0))
+
+            return did_advance, mbps, self.depot_bytes_done, tot, ov_done, ov_total, eta_sec
 
 
 def run_depots_session(
@@ -1323,7 +2413,7 @@ def run_depots_session(
     Never passes any -username in argv and never forwards raw child output lines.
     Returns (ok, generic_error_msg, app_unavail).
     """
-    global ACTIVE_PROC
+    global ACTIVE_PROC, ACTIVE_PROC_UNCONFIRMED, _SPAWN_GUARD_ACTIVE, _PENDING_SIGNAL, TEARDOWN_IN_PROGRESS
 
     if not pending_depots:
         return True, "", False
@@ -1355,33 +2445,78 @@ def run_depots_session(
     auth_timeout_sec = float(os.environ.get("SIL_MW3_AUTH_TIMEOUT_SEC", "300"))
     inactivity_timeout_sec = float(os.environ.get("SIL_MW3_INACTIVITY_TIMEOUT_SEC", "180"))
     prompt_timeout_sec = float(os.environ.get("SIL_MW3_PROMPT_TIMEOUT_SEC", "15"))
+    eof_wait_sec = float(os.environ.get("SIL_MW3_EOF_WAIT_SEC", "15"))
 
     master, slave = pty.openpty()
     try:
-        attrs = termios.tcgetattr(slave)
-        attrs[3] &= ~termios.ECHO
-        termios.tcsetattr(slave, termios.TCSANOW, attrs)
-    except Exception:
-        pass
+        try:
+            attrs = termios.tcgetattr(slave)
+            attrs[3] &= ~termios.ECHO
+            termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        except Exception:
+            pass
+        baseline_disk = scan_allocated_bytes(stage_dir)
+    except BaseException:
+        for fd in (master, slave):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
 
-    baseline_disk = scan_allocated_bytes(stage_dir)
-    proc = subprocess.Popen(
-        cmd,
-        stdin=slave,
-        stdout=slave,
-        stderr=slave,
-        cwd=session_dir,
-        env=env,
-        close_fds=True,
-        start_new_session=True,
-    )
-    os.close(slave)
-    ACTIVE_PROC = proc
+    # Close the signal race between Popen() and ACTIVE_PROC registration (H7).
+    _PENDING_SIGNAL = None
+    _SPAWN_GUARD_ACTIVE = True
+    ACTIVE_PROC_UNCONFIRMED = False
+    proc: subprocess.Popen | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            cwd=session_dir,
+            env=env,
+            close_fds=True,
+            start_new_session=True,
+        )
+        ACTIVE_PROC = proc
+    except BaseException:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        raise
+    finally:
+        _SPAWN_GUARD_ACTIVE = False
+        try:
+            os.close(slave)
+        except OSError:
+            pass
+
+    if _PENDING_SIGNAL is not None:
+        sig = _PENDING_SIGNAL
+        _PENDING_SIGNAL = None
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        TEARDOWN_IN_PROGRESS = True
+        raise _CancelledBySignal(sig)
 
     total_depots = len(DEPOTS)
     first_dep = pending_depots[0]
     active_depot_id = first_dep[0]
     active_depot_idx, _, active_depot_label, active_depot_est = DEPOT_BY_ID[active_depot_id]
+
+    tracker = DepotTelemetryTracker(
+        first_depot_id=active_depot_id,
+        first_depot_est=active_depot_est,
+        prior_done_bytes=prior_done_bytes,
+        overall_est_total=overall_est_total,
+        initial_disk_bytes=baseline_disk,
+        initial_net_bytes=0,
+    )
 
     buf = ""
     utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -1397,8 +2532,6 @@ def run_depots_session(
     stdin_fd = sys.stdin.fileno()
     stdin_open = True
     stop_telemetry = threading.Event()
-    depot_bytes_done = [0]
-    depot_total_bytes = [active_depot_est]
     phase_hint = ["connecting"]
     completed_in_run: set[str] = set()
     active_state = [active_depot_id, active_depot_idx, active_depot_label, prior_done_bytes]
@@ -1406,51 +2539,34 @@ def run_depots_session(
     start_mono = time.monotonic()
     last_activity_mono = [start_mono]
     last_buf_change_mono = start_mono
-    prev_disk_bytes = [0]
 
     def mark_activity() -> None:
         last_activity_mono[0] = time.monotonic()
 
     def telemetry_loop():
-        prev_bytes = None
-        prev_t = None
-        ema_mbps = None
         prev_read = None
         prev_read_t = None
         while not stop_telemetry.wait(1.0):
             if proc.poll() is not None:
                 break
             now = time.time()
-            cur_dep_id = active_state[0]
+            cur_dep_id = tracker.get_active_depot_id()
             cur_man_id = EXPECTED_DEPOTS.get(cur_dep_id, "")
             mf_sz = read_manifest_compressed_size(stage_dir, cur_dep_id, cur_man_id)
-            if mf_sz > 0:
-                depot_total_bytes[0] = mf_sz
             net_b = read_proc_net_in(proc.pid)
-            disk_delta = max(0, scan_allocated_bytes(stage_dir) - baseline_disk)
-            cur_b = max(net_b or 0, disk_delta)
+            cur_disk = scan_allocated_bytes(stage_dir)
+            did_advance, mbps, cur_b, tot, ov_done, ov_total, eta_sec = tracker.sample(
+                now=now,
+                cur_net=net_b,
+                cur_disk=cur_disk,
+                manifest_size=mf_sz,
+            )
+            active_state[3] = tracker.get_completed_overall_bytes()
 
-            if cur_b > prev_disk_bytes[0]:
-                prev_disk_bytes[0] = cur_b
+            if did_advance:
                 mark_activity()
 
-            if cur_b > 0:
-                tot = depot_total_bytes[0]
-                if tot > 0:
-                    cur_b = min(cur_b, tot)
-                depot_bytes_done[0] = cur_b
-                inst_mbps = 0.0
-                if prev_bytes is not None and prev_t is not None and now > prev_t:
-                    inst_mbps = max(0.0, (cur_b - prev_bytes) / (now - prev_t) / (1024.0 * 1024.0))
-                    ema_mbps = inst_mbps if ema_mbps is None else (0.6 * inst_mbps + 0.4 * ema_mbps)
-                prev_bytes = cur_b
-                prev_t = now
-                mbps = ema_mbps if ema_mbps is not None else inst_mbps
-                ov_done = active_state[3] + cur_b
-                ov_total = max(overall_est_total, active_state[3] + tot)
-                eta_sec = -1
-                if mbps >= 0.05 and ov_total > ov_done:
-                    eta_sec = int((ov_total - ov_done) / (mbps * 1024.0 * 1024.0))
+            if cur_b > 0 or phase_hint[0] == "downloading":
                 emit(
                     f"MW3_EVENT|SPEED|{mbps:.1f}|{cur_b}|{tot}|{ov_done}|{ov_total}|{eta_sec}|downloading"
                 )
@@ -1461,14 +2577,16 @@ def run_depots_session(
                     if prev_read is not None and r_b > prev_read:
                         mark_activity()
                     if phase_hint[0] == "validating" or (r_b > 32 * 1024 * 1024 and w_b < 8 * 1024 * 1024):
-                        mbps = 0.0
+                        val_mbps = 0.0
                         if prev_read is not None and prev_read_t is not None and now > prev_read_t:
-                            mbps = max(0.0, (r_b - prev_read) / (now - prev_read_t) / (1024.0 * 1024.0))
+                            val_mbps = max(0.0, (r_b - prev_read) / (now - prev_read_t) / (1024.0 * 1024.0))
                         prev_read = r_b
                         prev_read_t = now
-                        tot = depot_total_bytes[0]
+                        tot = tracker.get_depot_total_bytes()
+                        ov_base = tracker.get_completed_overall_bytes()
+                        ov_tot = tracker.get_overall_total_bytes()
                         emit(
-                            f"MW3_EVENT|SPEED|{mbps:.1f}|{r_b}|{tot}|{active_state[3]}|{overall_est_total}|-1|validating"
+                            f"MW3_EVENT|SPEED|{val_mbps:.1f}|{r_b}|{tot}|{ov_base}|{ov_tot}|-1|validating"
                         )
 
     telemetry_thread = threading.Thread(target=telemetry_loop, daemon=True)
@@ -1491,16 +2609,17 @@ def run_depots_session(
             return
         idx, _, label, est = DEPOT_BY_ID[dep_id]
         if dep_id != active_depot_id:
+            cur_disk = scan_allocated_bytes(stage_dir)
+            tracker.on_switch_depot(dep_id, est, cur_net=None, cur_disk=cur_disk)
             active_depot_id = dep_id
             active_depot_idx = idx
             active_depot_label = label
             active_depot_est = est
             last_pct = 0.0
-            depot_bytes_done[0] = 0
-            depot_total_bytes[0] = est
             active_state[0] = dep_id
             active_state[1] = idx
             active_state[2] = label
+            active_state[3] = tracker.get_completed_overall_bytes()
 
     def mark_auth_cleared() -> None:
         nonlocal auth_cleared
@@ -1604,16 +2723,30 @@ def run_depots_session(
         m_done = DONE_DEPOT_RE.search(clean)
         if m_done:
             dep_id = m_done.group(1)
+            dl_bytes = int(m_done.group(2)) if m_done.group(2).isdigit() else 0
             if dep_id in EXPECTED_DEPOTS:
                 switch_active_depot(dep_id)
                 man_id = EXPECTED_DEPOTS[dep_id]
                 manifest_dir = os.path.join(stage_dir, ".DepotDownloader")
-                if os.path.isfile(os.path.join(manifest_dir, f"{dep_id}_{man_id}.manifest")):
+                mpath = os.path.join(manifest_dir, f"{dep_id}_{man_id}.manifest")
+                parsed = parse_steam_depot_manifest(mpath)
+                if parsed is not None and str(parsed[0]) == dep_id and str(parsed[1]) == man_id:
                     completed_in_run.add(dep_id)
                     in_progress.discard(dep_id)
                     done_depots[dep_id] = man_id
                     state["in_progress"] = sorted(in_progress)
+                    dep_bytes_map = state.setdefault("depot_bytes", {})
+                    if isinstance(dep_bytes_map, dict):
+                        actual_dep_bytes = sum(
+                            sz
+                            for _, sz, fl, _ in parsed[2]
+                            if not (fl & (DEPOT_FILE_FLAG_DIRECTORY | DEPOT_FILE_FLAG_SYMLINK))
+                        )
+                        dep_bytes_map[dep_id] = actual_dep_bytes
                     save_state(stage_dir, state)
+                cur_disk = scan_allocated_bytes(stage_dir)
+                tracker.on_depot_completed(dep_id, downloaded_bytes=dl_bytes, cur_net=None, cur_disk=cur_disk)
+                active_state[3] = tracker.get_completed_overall_bytes()
                 overall = (active_depot_idx / max(1, total_depots)) * 100.0
                 emit(
                     f"MW3_EVENT|PROGRESS|{active_depot_idx}|{total_depots}|{active_depot_id}|{active_depot_label}|{overall:.1f}|100.0|Depot {dep_id} complete"
@@ -1726,6 +2859,7 @@ def run_depots_session(
         return False
 
     abort_early = False
+    terminated_ok = True
     try:
         while True:
             now_mono = time.monotonic()
@@ -1806,21 +2940,45 @@ def run_depots_session(
         if not abort_early:
             buf += utf8_dec.decode(b"", final=True)
             if buf.strip():
-                process_line(buf)
+                if process_line(buf):
+                    abort_early = True
             flush_qr_if_ready()
-            rc = proc.wait()
+
+        # M16: NEVER call unbounded proc.wait() after PTY EOF / EIO.
+        if not abort_early:
+            try:
+                rc = proc.wait(timeout=max(0.5, eof_wait_sec))
+            except subprocess.TimeoutExpired:
+                generic_error = (
+                    "DepotDownloader closed its terminal output without exiting in time. "
+                    "Retry to resume."
+                )
+                abort_early = True
+                terminated_ok = terminate_process_group(proc)
+                rc = 124
         else:
-            terminate_process_group(proc)
+            terminated_ok = terminate_process_group(proc)
             rc = 124
     finally:
         stop_telemetry.set()
         telemetry_thread.join(timeout=1.5)
-        terminate_process_group(proc)
-        ACTIVE_PROC = None
+        if not terminate_process_group(proc):
+            terminated_ok = False
+            ACTIVE_PROC_UNCONFIRMED = True
+        else:
+            ACTIVE_PROC = None
+            ACTIVE_PROC_UNCONFIRMED = False
         try:
             os.close(master)
         except OSError:
             pass
+
+    if not terminated_ok:
+        generic_error = (
+            "Could not confirm termination of the DepotDownloader process group; "
+            "preserving temporary Steam session folder to avoid racing a live process."
+        )
+        return False, generic_error, False
 
     if abort_early or chunk_failed:
         rc = rc or 1
@@ -1834,7 +2992,7 @@ def run_depots_session(
         verified_ids: list[tuple[str, str]] = []
         for dep_id, man_id, _, _ in check_order:
             ok_dep, dep_err = verify_depot_manifest_files(
-                stage_dir, manifest_dir, dep_id, man_id, overridden_paths=claimed_by_later
+                stage_dir, manifest_dir, dep_id, man_id, overridden_paths=claimed_by_later, verify_hashes=True
             )
             if not ok_dep:
                 generic_error = dep_err
@@ -1842,12 +3000,17 @@ def run_depots_session(
                 break
             parsed = parse_steam_depot_manifest(os.path.join(manifest_dir, f"{dep_id}_{man_id}.manifest"))
             if parsed is not None:
-                for raw_name, _, flags in parsed[2]:
-                    if flags & 0x40 or flags & 0x20:
+                dep_bytes_map = state.setdefault("depot_bytes", {})
+                actual_dep_bytes = 0
+                for raw_name, sz, flags, _ in parsed[2]:
+                    if flags & (DEPOT_FILE_FLAG_DIRECTORY | DEPOT_FILE_FLAG_SYMLINK):
                         continue
+                    actual_dep_bytes += sz
                     rel = _normalize_manifest_relpath(raw_name)
                     if rel:
                         claimed_by_later.add(rel.lower())
+                if isinstance(dep_bytes_map, dict):
+                    dep_bytes_map[dep_id] = actual_dep_bytes
             verified_ids.append((dep_id, man_id))
         if rc == 0:
             for dep_id, man_id in verified_ids:
@@ -1870,24 +3033,33 @@ def run_depots_session(
 
 
 def main() -> int:
-    global ACTIVE_SESSION_DIR, ACTIVE_STAGE_DIR, ACTIVE_DONE_DEPOTS, TEARDOWN_IN_PROGRESS
+    global ACTIVE_SESSION_DIR, ACTIVE_STAGE_DIR, ACTIVE_INSTALL_DIR, ACTIVE_DONE_DEPOTS, ACTIVE_PROC, ACTIVE_PROC_UNCONFIRMED, TEARDOWN_IN_PROGRESS
 
     _install_signal_handlers()
 
     ap = argparse.ArgumentParser()
+    ap.add_argument("--sweep-sessions", action="store_true", help="Sweep abandoned temporary Steam sessions and exit")
     ap.add_argument("--validate-dir", default="", help="Validate a target MW3 directory path and exit 0/1")
     ap.add_argument("--count-completed", default="", help="Count verified resumable depots in a target dir's stage")
+    ap.add_argument("--is-resumable", default="", help="Exit 0 if target dir has a valid owned resumable stage")
     ap.add_argument("--dd", default="", help="Path to native DepotDownloader binary")
     ap.add_argument("--dir", default="", help="Unified target MW3 directory")
     ap.add_argument("--steam-prefix", default="", help="Path to Siliconium prefix-steam")
     ap.add_argument("--cache-dir", default="", help="Directory for private 0700 ephemeral session dirs")
     ap.add_argument("--settings", default="", help="Path to Siliconium settings.conf")
     ap.add_argument("--plutonium-root", default="", help="Path to Plutonium AppData folder")
+    ap.add_argument("--plutonium-prefix", default="", help="Path to Plutonium Wine prefix")
     ap.add_argument("--kit", default="", help="Path to Siliconium kit directory")
     ap.add_argument("--qr", action="store_true", help="Sign in with Steam QR code (always used for zero argv leaks)")
     ap.add_argument("--revalidate", action="store_true", help="Re-verify and repair all depots")
     ap.add_argument("--max-downloads", type=int, default=16)
     args = ap.parse_args()
+
+    if args.sweep_sessions:
+        cache_base = args.cache_dir if args.cache_dir else tempfile.gettempdir()
+        sessions_root = os.path.join(cache_base, SESSIONS_SUBDIR)
+        _, sweep_errs = sweep_abandoned_sessions(cache_base, sessions_root)
+        return 1 if sweep_errs else 0
 
     if args.validate_dir:
         ok, _, err = validate_destination_dir(args.validate_dir, args.steam_prefix)
@@ -1898,7 +3070,8 @@ def main() -> int:
 
     if args.count_completed:
         stage_dir = os.path.join(args.count_completed, STAGE_DIR_NAME)
-        if not os.path.isdir(stage_dir):
+        ok_own, _ = validate_stage_ownership(stage_dir, args.count_completed)
+        if not ok_own:
             print(0)
             return 0
         st = load_state(stage_dir)
@@ -1913,11 +3086,30 @@ def main() -> int:
             if dep_id in in_prog:
                 continue
             if done_map.get(dep_id) == man_id:
-                ok_dep, _ = verify_depot_manifest_files(stage_dir, mdir, dep_id, man_id)
+                ok_dep, _ = verify_depot_manifest_files(stage_dir, mdir, dep_id, man_id, verify_hashes=False)
                 if ok_dep:
                     count += 1
         print(count)
         return 0
+
+    if args.is_resumable:
+        stage_dir = os.path.join(args.is_resumable, STAGE_DIR_NAME)
+        ok_own, _ = validate_stage_ownership(stage_dir, args.is_resumable)
+        if not ok_own:
+            return 1
+        st = load_state(stage_dir)
+        if st.get("last_verify_failed") or scan_allocated_bytes(stage_dir) > 0:
+            return 0
+        done_map = st.get("depots", {}) if isinstance(st.get("depots"), dict) else {}
+        if any(done_map.get(d) == m for d, m in EXPECTED_DEPOTS.items()):
+            return 0
+        return 1
+
+    # H7: Sweep abandoned private session directories IMMEDIATELY at startup
+    # (BEFORE destination validation, stage preparation, or free-space checks!).
+    cache_base = args.cache_dir if args.cache_dir else tempfile.gettempdir()
+    sessions_root = os.path.join(cache_base, SESSIONS_SUBDIR)
+    sweep_abandoned_sessions(cache_base, sessions_root)
 
     if not args.dd or not args.dir:
         emit("ERROR: Missing --dd or --dir for Modern Warfare 3 download.")
@@ -1930,15 +3122,16 @@ def main() -> int:
 
     try:
         os.makedirs(install_dir, exist_ok=True)
-        stage_dir = os.path.join(install_dir, STAGE_DIR_NAME)
-        if os.path.islink(stage_dir):
-            emit("ERROR: Staging directory cannot be a symbolic link.")
-            return 1
-        os.makedirs(stage_dir, exist_ok=True)
     except OSError as exc:
         emit(f"ERROR: Could not prepare destination folder ({exc.strerror or exc}).")
         return 1
 
+    ok_stage, stage_dir, stage_err = ensure_owned_stage_dir(install_dir)
+    if not ok_stage:
+        emit(f"ERROR: {stage_err}")
+        return 1
+
+    ACTIVE_INSTALL_DIR = install_dir
     ACTIVE_STAGE_DIR = stage_dir
     state = load_state(stage_dir)
     done_depots = state.setdefault("depots", {})
@@ -1959,17 +3152,12 @@ def main() -> int:
         )
         return 1
 
-    cache_base = args.cache_dir if args.cache_dir else tempfile.gettempdir()
-    sessions_root = os.path.join(cache_base, SESSIONS_SUBDIR)
     try:
         os.makedirs(sessions_root, mode=0o700, exist_ok=True)
         os.chmod(sessions_root, 0o700)
     except OSError as exc:
         emit(f"ERROR: Could not prepare private temporary session directory ({exc.strerror or exc}).")
         return 1
-
-    # Sweep any abandoned private session dirs left by a prior SIGKILL or power loss.
-    sweep_abandoned_sessions(cache_base, sessions_root)
 
     try:
         session_dir = tempfile.mkdtemp(prefix=f"sess-{os.getpid()}-", dir=sessions_root)
@@ -2045,11 +3233,12 @@ def main() -> int:
                     emit("==> Retrying Modern Warfare 3 download with fallback Steam app 42690...")
                     continue
 
-                cleanup_orphan_sparse_files(stage_dir, done_depots)
+                if ACTIVE_PROC is None:
+                    cleanup_orphan_sparse_files(stage_dir, done_depots, install_dir)
                 emit(f"ERROR: {dl_err}")
                 return 1
 
-        # 1. Verify staged 32-bit files + PE32 headers + pinned manifest completeness BEFORE touching <dest>
+        # 1. Verify staged 32-bit files + PE32 headers + pinned manifest completeness & SHA-1 BEFORE touching <dest>
         emit("MW3_EVENT|STAGE|verifying|Verifying 32-bit Modern Warfare 3 files...")
         stage_manifest_dir = os.path.join(stage_dir, ".DepotDownloader")
         ok_stage_verify, stage_verify_err = verify_iw5_folder(
@@ -2065,9 +3254,9 @@ def main() -> int:
             emit(f"ERROR: Downloaded files failed verification: {stage_verify_err}")
             return 1
 
-        # 2. Atomically merge verified depot files from stage_dir into <dest> (preserving pre-existing unrelated files!)
+        # 2. Transactionally merge ONLY manifest-listed files from stage_dir into <dest> (with .rollback/ journal!)
         emit("MW3_EVENT|STAGE|verifying|Installing verified files into destination folder...")
-        ok_merge, merge_err = merge_stage_to_install(stage_dir, install_dir)
+        ok_merge, merge_err = merge_stage_to_install(stage_dir, install_dir, keep_rollback=True)
         if not ok_merge:
             done_depots.clear()
             state["depots"] = done_depots
@@ -2076,11 +3265,12 @@ def main() -> int:
             emit(f"ERROR: Could not finish installing verified files: {merge_err}")
             return 1
 
-        # 3. Verify final merged destination against pinned manifests & PE32 rules
+        # 3. Verify final merged destination against pinned manifests, SHA-1 hashes & PE32 rules
         ok_final, final_err = verify_iw5_folder(
             install_dir, manifest_dir=stage_manifest_dir, require_manifests=True
         )
         if not ok_final:
+            rollback_merge(stage_dir, install_dir)
             done_depots.clear()
             state["depots"] = done_depots
             state["last_verify_failed"] = True
@@ -2088,7 +3278,15 @@ def main() -> int:
             emit(f"ERROR: Installed files failed final verification: {final_err}")
             return 1
 
-        # 4. Remove ONLY Siliconium's owned staging folder (never touching pre-existing files or .DepotDownloader in <dest>)
+        # 4. Remove .rollback/, journal, and Siliconium's owned staging folder ONLY after all replacements & verification succeed
+        rollback_dir = os.path.join(stage_dir, ROLLBACK_DIR_NAME)
+        journal_path = os.path.join(stage_dir, MERGE_JOURNAL_FILE)
+        _force_remove_tree(rollback_dir)
+        if os.path.lexists(journal_path):
+            try:
+                os.unlink(journal_path)
+            except OSError:
+                pass
         if not _force_remove_tree(stage_dir):
             emit("==> Warning: could not remove temporary MW3 staging folder.")
 
@@ -2104,8 +3302,10 @@ def main() -> int:
             )
             return 1
 
-        # 6. Strictly link Plutonium config.json (reporting downloaded vs linked vs error separately)
-        link_state, link_err = link_plutonium_config(args.kit, args.plutonium_root, install_dir)
+        # 6. Strictly link Plutonium config.json using explicit Plutonium WINEPREFIX + checked winpath.sh
+        link_state, link_err = link_plutonium_config(
+            args.kit, args.plutonium_root, install_dir, plutonium_prefix=args.plutonium_prefix
+        )
         if link_state == "error":
             emit(
                 "MW3_EVENT|STAGE|downloaded|"
@@ -2117,24 +3317,41 @@ def main() -> int:
             )
             return 1
 
+        # Confirm ephemeral Steam session dir removal before reporting completion.
+        if not cleanup_session_dir():
+            return 1
+
         if link_state == "linked":
-            emit("MW3_EVENT|STAGE|done|Modern Warfare 3 is ready to play.")
+            emit("MW3_EVENT|STAGE|done|Downloaded and linked Modern Warfare 3 game files.")
             emit("MW3_EVENT|COMPLETE|linked")
         else:
-            emit("MW3_EVENT|STAGE|done|Modern Warfare 3 files downloaded and verified. Complete Plutonium setup to play.")
+            emit("MW3_EVENT|STAGE|done|Downloaded and verified Modern Warfare 3 game files. Complete Plutonium setup to link them.")
             emit("MW3_EVENT|COMPLETE|downloaded")
         return 0
 
     except _CancelledBySignal as exc:
         TEARDOWN_IN_PROGRESS = True
-        terminate_process_group(ACTIVE_PROC)
-        if ACTIVE_STAGE_DIR:
-            cleanup_orphan_sparse_files(ACTIVE_STAGE_DIR, ACTIVE_DONE_DEPOTS)
-        cleanup_session_dir()
+        term_ok = (not ACTIVE_PROC_UNCONFIRMED) and terminate_process_group(ACTIVE_PROC)
+        if term_ok:
+            ACTIVE_PROC = None
+            ACTIVE_PROC_UNCONFIRMED = False
+            if ACTIVE_STAGE_DIR:
+                cleanup_orphan_sparse_files(ACTIVE_STAGE_DIR, ACTIVE_DONE_DEPOTS, ACTIVE_INSTALL_DIR)
+            cleanup_session_dir()
+        else:
+            ACTIVE_PROC_UNCONFIRMED = True
+            emit(
+                "ERROR: Could not confirm termination of DepotDownloader process group on cancellation; "
+                "temporary Steam session folder was preserved to avoid racing a live process."
+            )
         return 128 + exc.signum
     finally:
         TEARDOWN_IN_PROGRESS = True
-        terminate_process_group(ACTIVE_PROC)
+        if ACTIVE_PROC is not None and not ACTIVE_PROC_UNCONFIRMED:
+            if terminate_process_group(ACTIVE_PROC):
+                ACTIVE_PROC = None
+            else:
+                ACTIVE_PROC_UNCONFIRMED = True
         cleanup_session_dir()
 
 

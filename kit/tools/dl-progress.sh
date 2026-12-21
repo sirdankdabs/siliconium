@@ -14,6 +14,40 @@ sil_fmt_eta() {   # <seconds>
   fi
 }
 
+# Track active curl and progress-watcher PIDs so signal handlers can terminate
+# and reap both processes before removing partial download files.
+SIL_CURL_PID=""
+SIL_PROGRESS_PID=""
+
+sil_terminate_and_reap_pid() {   # <pid>
+  local pid=${1:-} i=0
+  [ -n "$pid" ] || return 0
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+      sleep 0.05
+      i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+      i=0
+      while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+        sleep 0.05
+        i=$((i + 1))
+      done
+    fi
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+
+sil_curl_progress_cleanup() {
+  local cpid=${SIL_CURL_PID:-} wpid=${SIL_PROGRESS_PID:-}
+  SIL_CURL_PID=""
+  SIL_PROGRESS_PID=""
+  sil_terminate_and_reap_pid "$wpid"
+  sil_terminate_and_reap_pid "$cpid"
+}
+
 # Run curl while streaming "==> <label>: ..." progress, speed and ETA to stdout.
 #   sil_curl_progress <label> <expected_mb_or_0> <out_file> <curl_args...>
 # The caller passes curl flags and URL without "-o <out_file>" (added here).
@@ -24,10 +58,16 @@ sil_curl_progress() {
   local cpid wpid="" rc=0
   curl "$@" -o "$out" &
   cpid=$!
+  SIL_CURL_PID=$cpid
   (
+    local spid=""
+    trap 'if [ -n "${spid:-}" ]; then kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; fi; exit 0' TERM INT HUP
     local t0="" b0=0 last_mb=-1 sz now dt db mb spd exp_b rem eta pct extra msg last_msg=""
     while kill -0 "$cpid" 2>/dev/null; do
-      sleep 1
+      sleep 1 &
+      spid=$!
+      wait "$spid" 2>/dev/null || true
+      spid=""
       kill -0 "$cpid" 2>/dev/null || break
       [ -f "$out" ] || continue
       sz=$(stat -f %z "$out" 2>/dev/null || echo 0)
@@ -71,9 +111,11 @@ sil_curl_progress() {
     done
   ) &
   wpid=$!
+  SIL_PROGRESS_PID=$wpid
   wait "$cpid"
   rc=$?
-  kill "$wpid" 2>/dev/null || true
-  wait "$wpid" 2>/dev/null || true
+  SIL_CURL_PID=""
+  sil_terminate_and_reap_pid "$wpid"
+  SIL_PROGRESS_PID=""
   return "$rc"
 }

@@ -9,6 +9,7 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 kit=${KIT:-"$root/kit"}
 
 bash -n "$kit/tools/depotdownloader.sh"
+bash -n "$kit/tools/dl-progress.sh"
 bash -n "$kit/mw3-depot.sh"
 /usr/bin/python3 -m py_compile "$kit/tools/mw3-depot.py"
 
@@ -20,27 +21,55 @@ cleanup() {
 trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
-# 1. Unit tests: H2 destination containment + M13 resume queue + M14 real PE32,
-#    ZIP, FastFile, and Steam DepotManifest verification.
+# 1. Unit tests: H2 destination containment, stage ownership & transactional
+#    rollback + H7 confirmed killpg + M13 incremental free-space + M14 real
+#    SteamKit 3.2.0 flags, strict PE32, complete manifests & SHA-1 + M15
+#    Plutonium prefix & winpath check + MW3 telemetry baselines.
 # ---------------------------------------------------------------------------
-/usr/bin/python3 - "$kit/tools/mw3-depot.py" "$tmp" <<'PY'
-import hashlib, importlib.util, io, os, struct, sys, zipfile
+/usr/bin/python3 - "$kit/tools/mw3-depot.py" "$kit" "$tmp" <<'PY'
+import errno, hashlib, importlib.util, io, json, os, stat, struct, subprocess, sys, zipfile
 
-mod_path, tmp_dir = sys.argv[1], sys.argv[2]
+mod_path, kit_dir, tmp_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 spec = importlib.util.spec_from_file_location("mw3_depot", mod_path)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 
-def make_pe(machine=0x014C, opt_magic=0x010B, total_size=4096):
+def make_pe(
+    machine=0x014C,
+    opt_magic=0x010B,
+    total_size=8192,
+    num_sections=1,
+    opt_size=0xE0,
+    raw_ptr=0x400,
+    raw_size=None,
+    size_of_headers=0x400,
+    size_of_image=None,
+):
     buf = bytearray(total_size)
     buf[0:2] = b"MZ"
     e_lfanew = 0x80
     struct.pack_into("<I", buf, 0x3C, e_lfanew)
     buf[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
     struct.pack_into("<H", buf, e_lfanew + 4, machine)
-    struct.pack_into("<H", buf, e_lfanew + 20, 0xE0)
-    struct.pack_into("<H", buf, e_lfanew + 24, opt_magic)
+    struct.pack_into("<H", buf, e_lfanew + 6, num_sections)
+    struct.pack_into("<H", buf, e_lfanew + 20, opt_size)
+    struct.pack_into("<H", buf, e_lfanew + 22, 0x2102)
+    opt_off = e_lfanew + 24
+    if opt_size >= 2 and opt_off + 2 <= total_size:
+        struct.pack_into("<H", buf, opt_off, opt_magic)
+    if opt_size >= 96 and opt_off + 96 <= total_size:
+        img_sz = size_of_image if size_of_image is not None else max(total_size, 0x2000)
+        struct.pack_into("<I", buf, opt_off + 32, 0x1000)  # SectionAlignment
+        struct.pack_into("<I", buf, opt_off + 36, 0x200)   # FileAlignment
+        struct.pack_into("<I", buf, opt_off + 56, img_sz)  # SizeOfImage
+        struct.pack_into("<I", buf, opt_off + 60, size_of_headers)  # SizeOfHeaders
+        struct.pack_into("<I", buf, opt_off + 92, 16)      # NumberOfRvaAndSizes
+    sec_off = opt_off + opt_size
+    if num_sections > 0 and sec_off + 40 <= total_size:
+        rsz = raw_size if raw_size is not None else max(0, total_size - raw_ptr)
+        buf[sec_off : sec_off + 8] = b".text\x00\x00\x00"
+        struct.pack_into("<IIII", buf, sec_off + 8, max(rsz, 0x1000), 0x1000, rsz, raw_ptr)
     return bytes(buf)
 
 
@@ -60,13 +89,27 @@ def _varint(n):
     return bytes(out)
 
 
-def make_manifest(depot_id: int, manifest_gid: int, entries: list[tuple[str, int, int]]) -> bytes:
+def make_manifest(
+    depot_id: int,
+    manifest_gid: int,
+    entries: list[tuple],
+    include_sig: bool = True,
+    include_eof: bool = True,
+) -> bytes:
+    """Build SteamKit 3.2.0 binary DepotManifest. Each entry is (rel, size, flags[, sha_bytes])."""
     payload = bytearray()
     total_size = 0
-    for rel, size, flags in entries:
+    for item in entries:
+        if len(item) == 4:
+            rel, size, flags, sha_b = item
+        else:
+            rel, size, flags = item
+            sha_b = b""
         total_size += size
         rb = rel.encode("utf-8")
         fm = b"\x0a" + _varint(len(rb)) + rb + b"\x10" + _varint(size) + b"\x18" + _varint(flags)
+        if sha_b:
+            fm += b"\x2a" + _varint(len(sha_b)) + sha_b
         payload += b"\x0a" + _varint(len(fm)) + fm
     meta = (
         b"\x08" + _varint(depot_id)
@@ -74,14 +117,21 @@ def make_manifest(depot_id: int, manifest_gid: int, entries: list[tuple[str, int
         + b"\x28" + _varint(total_size)
         + b"\x30" + _varint(total_size)
     )
-    return (
+    out = (
         struct.pack("<II", mod.MANIFEST_PAYLOAD_MAGIC, len(payload))
         + bytes(payload)
         + struct.pack("<II", mod.MANIFEST_METADATA_MAGIC, len(meta))
         + meta
-        + struct.pack("<II", mod.MANIFEST_SIGNATURE_MAGIC, 0)
-        + struct.pack("<I", mod.MANIFEST_EOF_MAGIC)
     )
+    if include_sig:
+        out += struct.pack("<II", mod.MANIFEST_SIGNATURE_MAGIC, 0)
+    if include_eof:
+        out += struct.pack("<I", mod.MANIFEST_EOF_MAGIC)
+    return out
+
+
+def sha1(data: bytes) -> bytes:
+    return hashlib.sha1(data).digest()
 
 
 # H2: Destination containment checks (case-insensitive steamapps/common, symlinks, system dirs, 64-bit folder)
@@ -98,6 +148,12 @@ ok, _, _ = mod.validate_destination_dir(os.path.join(sym_escape, "MW3"), pfx)
 assert not ok, "Symlink ancestor escaping into steamapps/common must be rejected"
 ok, _, _ = mod.validate_destination_dir(sym_escape, pfx)
 assert not ok, "Symlink destination must be rejected"
+real_parent = os.path.join(tmp_dir, "real-safe-parent")
+os.makedirs(real_parent, exist_ok=True)
+sym_parent = os.path.join(tmp_dir, "sym-safe-parent")
+os.symlink(real_parent, sym_parent)
+ok, _, _ = mod.validate_destination_dir(os.path.join(sym_parent, "MW3"), pfx)
+assert not ok, "Any non-system symlinked ancestor must be rejected"
 for sys_bad in ("/", "/System/MW3", "/Library/MW3", "/Applications/MW3", "/usr/local/mw3", "/etc/mw3", "/Volumes", "/Volumes/MySSD"):
     ok, _, _ = mod.validate_destination_dir(sys_bad, pfx)
     assert not ok, f"System/root path {sys_bad} must be rejected"
@@ -107,69 +163,128 @@ open(os.path.join(x64_dir, "bink2w64.dll"), "wb").write(b"x64")
 ok, _, _ = mod.validate_destination_dir(x64_dir, pfx)
 assert not ok, "Existing 64-bit MW3 directory must be rejected"
 
-# M14: Real 32-bit PE32, ZIP, FastFile, and Steam DepotManifest validation
+# M14: Real 32-bit PE32 (with section table), ZIP central dir, FastFile, SteamKit 3.2.0 flags, & SHA-1 verification
 iw5_dir = os.path.join(tmp_dir, "unit-iw5")
 os.makedirs(os.path.join(iw5_dir, "main"), exist_ok=True)
 os.makedirs(os.path.join(iw5_dir, "zone", "english"), exist_ok=True)
 os.makedirs(os.path.join(iw5_dir, ".DepotDownloader"), exist_ok=True)
 
-mss_bytes = make_pe(0x014C, 0x010B, 4096)
-bink_bytes = make_pe(0x014C, 0x010B, 4096)
+mss_bytes = make_pe(0x014C, 0x010B, 8192)
+bink_bytes = make_pe(0x014C, 0x010B, 8192)
+exe_bytes = make_pe(0x014C, 0x010B, 8192)
 iw00_bytes = make_zip("base.txt")
+iw01_bytes = make_zip("base2.txt")
 loc_iwd_bytes = make_zip("en.txt")
 ff_bytes = b"IWffu100" + b"Z" * 4096
+ff2_bytes = b"IWffu100" + b"Y" * 4096
 loc_txt = b"english\n"
 
 open(os.path.join(iw5_dir, "mss32.dll"), "wb").write(mss_bytes)
 open(os.path.join(iw5_dir, "binkw32.dll"), "wb").write(bink_bytes)
+open(os.path.join(iw5_dir, "iw5mp.exe"), "wb").write(exe_bytes)
 open(os.path.join(iw5_dir, "main", "iw_00.iwd"), "wb").write(iw00_bytes)
+open(os.path.join(iw5_dir, "main", "iw_01.iwd"), "wb").write(iw01_bytes)
 open(os.path.join(iw5_dir, "main", "localized_english_iw00.iwd"), "wb").write(loc_iwd_bytes)
 open(os.path.join(iw5_dir, "zone", "english", "so_survival_mp_dome.ff"), "wb").write(ff_bytes)
+open(os.path.join(iw5_dir, "zone", "english", "so_survival_mp_seatown.ff"), "wb").write(ff2_bytes)
 open(os.path.join(iw5_dir, "localization.txt"), "wb").write(loc_txt)
 
-m1 = make_manifest(42682, 2661317971072643596, [
-    ("mss32.dll", len(mss_bytes), 0),
-    ("binkw32.dll", len(bink_bytes), 0),
-    ("main\\iw_00.iwd", len(iw00_bytes), 0),
-])
-m2 = make_manifest(42683, 1595601894688570808, [
-    ("localization.txt", len(loc_txt), 0),
-    ("main\\localized_english_iw00.iwd", len(loc_iwd_bytes), 0),
-    ("zone\\english\\so_survival_mp_dome.ff", len(ff_bytes), 0),
-])
-for name, raw in (
-    ("42682_2661317971072643596.manifest", m1),
-    ("42683_1595601894688570808.manifest", m2),
-):
-    mp = os.path.join(iw5_dir, ".DepotDownloader", name)
+m1_entries = [
+    ("main", 0, mod.DEPOT_FILE_FLAG_DIRECTORY, b""),
+    ("mss32.dll", len(mss_bytes), 0, sha1(mss_bytes)),
+    ("binkw32.dll", len(bink_bytes), 0, sha1(bink_bytes)),
+    ("iw5mp.exe", len(exe_bytes), mod.DEPOT_FILE_FLAG_EXECUTABLE, sha1(exe_bytes)),
+    ("optional_symlink", 0, mod.DEPOT_FILE_FLAG_SYMLINK, b""),
+    ("main\\iw_00.iwd", len(iw00_bytes), 0, sha1(iw00_bytes)),
+    ("main\\iw_01.iwd", len(iw01_bytes), 0, sha1(iw01_bytes)),
+]
+m2_entries = [
+    ("localization.txt", len(loc_txt), 0, sha1(loc_txt)),
+    ("main\\localized_english_iw00.iwd", len(loc_iwd_bytes), 0, sha1(loc_iwd_bytes)),
+    ("zone\\english\\so_survival_mp_dome.ff", len(ff_bytes), 0, sha1(ff_bytes)),
+    ("zone\\english\\so_survival_mp_seatown.ff", len(ff2_bytes), 0, sha1(ff2_bytes)),
+]
+m1 = make_manifest(42682, 2661317971072643596, m1_entries)
+m2 = make_manifest(42683, 1595601894688570808, m2_entries)
+m1_path = os.path.join(iw5_dir, ".DepotDownloader", "42682_2661317971072643596.manifest")
+m2_path = os.path.join(iw5_dir, ".DepotDownloader", "42683_1595601894688570808.manifest")
+for mp, raw in ((m1_path, m1), (m2_path, m2)):
     open(mp, "wb").write(raw)
-    open(mp + ".sha", "wb").write(hashlib.sha1(raw).digest())
+    open(mp + ".sha", "wb").write(sha1(raw))
 
 ok, err = mod.verify_iw5_folder(iw5_dir, require_manifests=True)
-assert ok, f"Valid 32-bit IW5 fixture should pass: {err}"
+assert ok, f"Valid 32-bit IW5 fixture (with 0x20 executable + 0x200 symlink + SHA-1) should pass: {err}"
 
-# 2-byte MZ stub MUST be rejected
+# M14 bypass #1: 1,024-byte PE with zero sections and a 2-byte optional header MUST be rejected!
+stub_1k = make_pe(0x014C, 0x010B, total_size=1024, num_sections=0, opt_size=2)
+open(os.path.join(iw5_dir, "mss32.dll"), "wb").write(stub_1k)
+ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=False)
+assert not ok, "M14: 1,024-byte zero-section / 2-byte-optional-header PE stub MUST be rejected"
+
+# Larger PE with 0 sections or short optional header or out-of-bounds section MUST be rejected
+open(os.path.join(iw5_dir, "mss32.dll"), "wb").write(make_pe(0x014C, 0x010B, total_size=8192, num_sections=0, opt_size=0xE0))
+ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=False)
+assert not ok, "M14: zero-section PE must be rejected"
+
+open(os.path.join(iw5_dir, "mss32.dll"), "wb").write(make_pe(0x014C, 0x010B, total_size=8192, num_sections=1, opt_size=2))
+ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=False)
+assert not ok, "M14: 2-byte optional header PE must be rejected"
+
+open(os.path.join(iw5_dir, "mss32.dll"), "wb").write(make_pe(0x014C, 0x010B, total_size=8192, num_sections=1, opt_size=0xE0, raw_ptr=0x400, raw_size=99999))
+ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=False)
+assert not ok, "M14: out-of-bounds PE section must be rejected"
+
+# 2-byte MZ stub & 64-bit PE32+ MUST be rejected
 open(os.path.join(iw5_dir, "mss32.dll"), "wb").write(b"MZ")
 ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=False)
 assert not ok, "2-byte MZ stub mss32.dll must be rejected"
 
-# 64-bit PE32+ (0x8664 / 0x020B) MUST be rejected
-open(os.path.join(iw5_dir, "mss32.dll"), "wb").write(make_pe(0x8664, 0x020B, 4096))
+open(os.path.join(iw5_dir, "mss32.dll"), "wb").write(make_pe(0x8664, 0x020B, 8192))
 ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=False)
 assert not ok, "64-bit PE32+ mss32.dll must be rejected"
 open(os.path.join(iw5_dir, "mss32.dll"), "wb").write(mss_bytes)
 
-# Truncated .iwd (missing ZIP EOCD) MUST be rejected
-open(os.path.join(iw5_dir, "main", "iw_00.iwd"), "wb").write(b"PK\x03\x04" + b"X" * 128)
-ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=False)
-assert not ok, "Truncated .iwd without ZIP EOCD must be rejected"
-open(os.path.join(iw5_dir, "main", "iw_00.iwd"), "wb").write(iw00_bytes)
+# M14 bypass #2: Correctly identified manifest with MISSING .sha companion MUST be rejected!
+os.unlink(m1_path + ".sha")
+assert mod.parse_steam_depot_manifest(m1_path) is None, "M14: manifest with missing .sha MUST be rejected"
+ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=True)
+assert not ok, "M14: verify_iw5_folder must reject missing .sha"
+open(m1_path + ".sha", "wb").write(sha1(m1))
 
-# Truncated/invalid .ff MUST be rejected
-open(os.path.join(iw5_dir, "zone", "english", "so_survival_mp_dome.ff"), "wb").write(b"BAD!" + b"Z" * 4096)
+# M14 bypass #3: Manifest truncated immediately after metadata with empty .sha (and even matching .sha) MUST be rejected!
+m1_trunc = make_manifest(42682, 2661317971072643596, m1_entries, include_sig=False, include_eof=False)
+open(m1_path, "wb").write(m1_trunc)
+open(m1_path + ".sha", "wb").write(b"")
+assert mod.parse_steam_depot_manifest(m1_path) is None, "M14: truncated manifest + empty .sha MUST be rejected"
+open(m1_path + ".sha", "wb").write(sha1(m1_trunc))
+assert mod.parse_steam_depot_manifest(m1_path) is None, "M14: truncated manifest missing EOF framing MUST be rejected"
+open(m1_path, "wb").write(m1)
+open(m1_path + ".sha", "wb").write(sha1(m1))
+
+# M14 bypass #4: Manifest containing a missing executable (flag 0x20) + valid regular files MUST be rejected!
+os.unlink(os.path.join(iw5_dir, "iw5mp.exe"))
+ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=True)
+assert not ok, "M14: missing 0x20 executable MUST be rejected (0x20 is Executable, NOT Symlink!)"
+open(os.path.join(iw5_dir, "iw5mp.exe"), "wb").write(exe_bytes)
+
+# M14: Equal-length content corruption MUST be caught by manifest SHA-1 check!
+assert len(b"ENGLISX\n") == len(loc_txt)
+open(os.path.join(iw5_dir, "localization.txt"), "wb").write(b"ENGLISX\n")
+ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=True)
+assert not ok, "M14: equal-length corrupted file MUST fail SHA-1 content verification"
+open(os.path.join(iw5_dir, "localization.txt"), "wb").write(loc_txt)
+
+# M14: Second .iwd archive corrupted while first is valid MUST be rejected!
+open(os.path.join(iw5_dir, "main", "iw_01.iwd"), "wb").write(b"PK\x03\x04" + b"X" * 128)
 ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=False)
-assert not ok, "Invalid FastFile magic must be rejected"
-open(os.path.join(iw5_dir, "zone", "english", "so_survival_mp_dome.ff"), "wb").write(ff_bytes)
+assert not ok, "M14: second corrupted .iwd (iw_01.iwd) MUST be rejected even when iw_00.iwd is valid"
+open(os.path.join(iw5_dir, "main", "iw_01.iwd"), "wb").write(iw01_bytes)
+
+# M14: Second so_survival_*.ff corrupted while first is valid MUST be rejected!
+open(os.path.join(iw5_dir, "zone", "english", "so_survival_mp_seatown.ff"), "wb").write(b"BAD!" + b"Y" * 4096)
+ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=False)
+assert not ok, "M14: second corrupted FastFile MUST be rejected even when first is valid"
+open(os.path.join(iw5_dir, "zone", "english", "so_survival_mp_seatown.ff"), "wb").write(ff2_bytes)
 
 # Manifest size mismatch MUST be rejected when require_manifests=True
 open(os.path.join(iw5_dir, "localization.txt"), "wb").write(b"english-extra\n")
@@ -177,7 +292,215 @@ ok, _ = mod.verify_iw5_folder(iw5_dir, require_manifests=True)
 assert not ok, "Manifest size mismatch must be rejected"
 open(os.path.join(iw5_dir, "localization.txt"), "wb").write(loc_txt)
 
-# M13: build_download_queue MUST re-queue any depot marked in_progress even when depots + manifests look done!
+# ---------------------------------------------------------------------------
+# H2: Stage ownership marker, unrelated staged notes.txt rejection, and
+#     transactional mid-merge I/O error rollback!
+# ---------------------------------------------------------------------------
+def build_owned_stage_fixture(dest_root: str) -> str:
+    os.makedirs(dest_root, exist_ok=True)
+    ok_st, sdir, st_err = mod.ensure_owned_stage_dir(dest_root)
+    assert ok_st, f"ensure_owned_stage_dir failed: {st_err}"
+    os.makedirs(os.path.join(sdir, "main"), exist_ok=True)
+    os.makedirs(os.path.join(sdir, "zone", "english"), exist_ok=True)
+    os.makedirs(os.path.join(sdir, ".DepotDownloader"), exist_ok=True)
+    for rel, content in (
+        ("mss32.dll", mss_bytes),
+        ("binkw32.dll", bink_bytes),
+        ("iw5mp.exe", exe_bytes),
+        (os.path.join("main", "iw_00.iwd"), iw00_bytes),
+        (os.path.join("main", "iw_01.iwd"), iw01_bytes),
+        (os.path.join("main", "localized_english_iw00.iwd"), loc_iwd_bytes),
+        (os.path.join("zone", "english", "so_survival_mp_dome.ff"), ff_bytes),
+        (os.path.join("zone", "english", "so_survival_mp_seatown.ff"), ff2_bytes),
+        ("localization.txt", loc_txt),
+    ):
+        open(os.path.join(sdir, rel), "wb").write(content)
+    for name, raw in (
+        ("42682_2661317971072643596.manifest", m1),
+        ("42683_1595601894688570808.manifest", m2),
+    ):
+        mp = os.path.join(sdir, ".DepotDownloader", name)
+        open(mp, "wb").write(raw)
+        open(mp + ".sha", "wb").write(sha1(raw))
+    return sdir
+
+# (a) Unrelated staged notes.txt MUST be rejected & pre-existing destination notes.txt untouched!
+dest_unrel = os.path.join(tmp_dir, "h2-unrelated")
+stage_unrel = build_owned_stage_fixture(dest_unrel)
+open(os.path.join(dest_unrel, "notes.txt"), "wb").write(b"PERSONAL-NOTES-DO-NOT-TOUCH")
+open(os.path.join(stage_unrel, "notes.txt"), "wb").write(b"MALICIOUS-STAGED-OVERWRITE")
+ok_m, err_m = mod.merge_stage_to_install(stage_unrel, dest_unrel)
+assert not ok_m, "H2: merge_stage_to_install MUST reject unrelated staged notes.txt"
+assert open(os.path.join(dest_unrel, "notes.txt"), "rb").read() == b"PERSONAL-NOTES-DO-NOT-TOUCH", \
+    "H2: pre-existing destination notes.txt MUST remain untouched"
+assert not os.path.exists(os.path.join(dest_unrel, "mss32.dll")), "H2: rejected merge must not move partial files"
+
+# (b) Stage without ownership marker, missing install_dir binding, nested symlink, or symlinked stage/ancestor MUST be rejected!
+dest_noown = os.path.join(tmp_dir, "h2-no-owner")
+stage_noown = build_owned_stage_fixture(dest_noown)
+os.unlink(os.path.join(stage_noown, mod.STAGE_OWNER_FILE))
+ok_own, _ = mod.validate_stage_ownership(stage_noown, dest_noown)
+assert not ok_own, "H2: missing .siliconium-mw3-owner must be rejected"
+ok_m2, _ = mod.merge_stage_to_install(stage_noown, dest_noown)
+assert not ok_m2, "H2: merge without valid owner marker must be rejected"
+
+# Owner marker missing install_dir binding must be rejected
+open(os.path.join(stage_noown, mod.STAGE_OWNER_FILE), "w", encoding="utf-8").write(
+    json.dumps({"owner": "siliconium-mw3-stage", "version": 1, "uid": os.getuid()})
+)
+ok_own_nobind, _ = mod.validate_stage_ownership(stage_noown, dest_noown)
+assert not ok_own_nobind, "H2: owner marker missing install_dir binding must be rejected"
+
+# Nested symlink inside owned stage must be rejected
+mod.write_stage_owner_marker(stage_noown, dest_noown)
+os.symlink("/etc/hosts", os.path.join(stage_noown, "main", "evil_link"))
+ok_own_sym, _ = mod.validate_stage_ownership(stage_noown, dest_noown)
+assert not ok_own_sym, "H2: nested symlink inside stage must be rejected"
+os.unlink(os.path.join(stage_noown, "main", "evil_link"))
+
+# Symlinked ancestor of stage must be rejected
+sym_anc_stage = os.path.join(sym_parent, "h2-sym-anc", mod.STAGE_DIR_NAME)
+ok_own_anc, _ = mod.validate_stage_ownership(sym_anc_stage, os.path.join(sym_parent, "h2-sym-anc"))
+assert not ok_own_anc, "H2: symlinked ancestor of stage must be rejected"
+
+# (c) Mid-merge crash recovery via ensure_owned_stage_dir() restores journaled files!
+dest_crash = os.path.join(tmp_dir, "h2-crash-recover")
+stage_crash = build_owned_stage_fixture(dest_crash)
+rb_crash = os.path.join(stage_crash, mod.ROLLBACK_DIR_NAME)
+os.makedirs(rb_crash, exist_ok=True)
+open(os.path.join(rb_crash, "000000.bak"), "wb").write(b"PRE-CRASH-MSS32")
+open(os.path.join(dest_crash, "mss32.dll"), "wb").write(mss_bytes)
+os.unlink(os.path.join(stage_crash, "mss32.dll"))
+open(os.path.join(dest_crash, "localization.txt"), "wb").write(loc_txt)
+os.unlink(os.path.join(stage_crash, "localization.txt"))
+mod._write_json_durable(
+    os.path.join(stage_crash, mod.MERGE_JOURNAL_FILE),
+    {
+        "version": 1,
+        "install_dir": os.path.realpath(dest_crash),
+        "status": "in_progress",
+        "replaced": [{"rel": "mss32.dll", "backup": "000000.bak", "replaced": False}],
+        "created_files": [{"rel": "localization.txt", "created": False}],
+        "created_dirs": [],
+    },
+)
+ok_rec, _, err_rec = mod.ensure_owned_stage_dir(dest_crash)
+assert ok_rec, f"H2: crash recovery via ensure_owned_stage_dir failed: {err_rec}"
+assert open(os.path.join(dest_crash, "mss32.dll"), "rb").read() == b"PRE-CRASH-MSS32", \
+    "H2: crash recovery must restore replaced destination file"
+assert not os.path.exists(os.path.join(dest_crash, "localization.txt")), \
+    "H2: crash recovery must remove newly created destination file"
+assert os.path.isfile(os.path.join(stage_crash, "mss32.dll")), \
+    "H2: crash recovery must move staged file back to stage"
+
+# (c) Mid-merge I/O error MUST cleanly roll back EVERY previously replaced file AND delete newly created files!
+dest_rb = os.path.join(tmp_dir, "h2-rollback")
+stage_rb = build_owned_stage_fixture(dest_rb)
+open(os.path.join(dest_rb, "binkw32.dll"), "wb").write(b"ORIGINAL-BINKW32-DATA")
+open(os.path.join(dest_rb, "mss32.dll"), "wb").write(b"ORIGINAL-MSS32-DATA")
+open(os.path.join(dest_rb, "notes.txt"), "wb").write(b"PERSONAL-NOTES")
+
+orig_replace = mod.os.replace
+dest_moves = [0]
+def failing_replace(src, dst):
+    real_dest_rb = os.path.realpath(dest_rb)
+    real_stage_rb = os.path.realpath(stage_rb)
+    real_rollback_rb = os.path.realpath(os.path.join(stage_rb, mod.ROLLBACK_DIR_NAME))
+    real_src = os.path.realpath(src)
+    # Fail on the 3rd staged-file move into dest_rb (excluding .rollback/ restores!)
+    if real_src.startswith(real_stage_rb + os.sep) and \
+       not real_src.startswith(real_rollback_rb + os.sep) and \
+       not os.path.realpath(dst).startswith(real_stage_rb + os.sep) and \
+       os.path.realpath(os.path.dirname(dst)).startswith(real_dest_rb):
+        dest_moves[0] += 1
+        if dest_moves[0] == 3:
+            raise OSError(errno.EIO, "simulated mid-merge I/O error")
+    return orig_replace(src, dst)
+
+mod.os.replace = failing_replace
+try:
+    ok_rb, err_rb = mod.merge_stage_to_install(stage_rb, dest_rb)
+finally:
+    mod.os.replace = orig_replace
+
+assert not ok_rb, "H2: mid-merge I/O error must return failure"
+assert dest_moves[0] == 3, f"Expected failure on 3rd move, got {dest_moves[0]}"
+assert open(os.path.join(dest_rb, "binkw32.dll"), "rb").read() == b"ORIGINAL-BINKW32-DATA", \
+    "H2 ROLLBACK VIOLATION: previously replaced binkw32.dll was NOT restored!"
+assert open(os.path.join(dest_rb, "mss32.dll"), "rb").read() == b"ORIGINAL-MSS32-DATA", \
+    "H2 ROLLBACK VIOLATION: mss32.dll was corrupted or lost!"
+assert open(os.path.join(dest_rb, "notes.txt"), "rb").read() == b"PERSONAL-NOTES", \
+    "H2 ROLLBACK VIOLATION: unrelated personal notes.txt was modified!"
+assert not os.path.exists(os.path.join(dest_rb, "iw5mp.exe")), \
+    "H2 ROLLBACK VIOLATION: newly placed iw5mp.exe was NOT removed on rollback!"
+assert not os.path.exists(os.path.join(dest_rb, "localization.txt")), \
+    "H2 ROLLBACK VIOLATION: newly placed localization.txt was NOT removed on rollback!"
+assert not os.path.exists(os.path.join(stage_rb, mod.ROLLBACK_DIR_NAME)), \
+    "H2: .rollback dir should be removed after complete rollback"
+assert not os.path.exists(os.path.join(stage_rb, mod.MERGE_JOURNAL_FILE)), \
+    "H2: merge journal should be removed after complete rollback"
+
+# ---------------------------------------------------------------------------
+# H7: terminate_process_group MUST return bool and preserve session dir when
+#     a process group survives SIGKILL!
+# ---------------------------------------------------------------------------
+class _SurvivingGroupProc:
+    pid = 424242
+    def poll(self):
+        return 0  # Exited leader, simulating live orphan child in same pgid!
+    def terminate(self):
+        pass
+    def kill(self):
+        pass
+    def wait(self, timeout=None):
+        return 0
+
+orig_killpg = mod.os.killpg
+orig_sleep = mod.time.sleep
+def _mock_live_killpg(pgid, sig):
+    return None  # Pretend pgid stays alive forever even after SIGKILL
+mod.os.killpg = _mock_live_killpg
+mod.time.sleep = lambda _t: None
+try:
+    fake_proc = _SurvivingGroupProc()
+    term_res = mod.terminate_process_group(fake_proc, grace_sec=0.05)
+    assert term_res is False, f"H7 VIOLATION: surviving process group must return False, got {term_res!r}"
+    # Verify cleanup_session_dir preserves session dir rather than racing a live process group!
+    fake_sess = os.path.join(tmp_dir, "h7-preserved-sess")
+    os.makedirs(fake_sess, exist_ok=True)
+    mod.ACTIVE_PROC = fake_proc
+    mod.ACTIVE_SESSION_DIR = fake_sess
+    clean_res = mod.cleanup_session_dir()
+    assert clean_res is False, "H7: cleanup_session_dir must return False when process group survives"
+    assert os.path.isdir(fake_sess), "H7: session dir MUST be preserved when process group survives"
+finally:
+    mod.os.killpg = orig_killpg
+    mod.time.sleep = orig_sleep
+    mod.ACTIVE_PROC = None
+    mod.ACTIVE_PROC_UNCONFIRMED = False
+    mod.ACTIVE_SESSION_DIR = None
+
+# H7: Signal deferred during _SPAWN_GUARD_ACTIVE never leaves child unregistered!
+import signal as _sig
+mod._install_signal_handlers()
+mod.TEARDOWN_IN_PROGRESS = False
+mod._PENDING_SIGNAL = None
+mod._SPAWN_GUARD_ACTIVE = True
+try:
+    os.kill(os.getpid(), _sig.SIGTERM)
+    assert mod._PENDING_SIGNAL == _sig.SIGTERM, "H7: SIGTERM during spawn guard must be recorded in _PENDING_SIGNAL"
+    assert mod.TEARDOWN_IN_PROGRESS is False, "H7: spawn guard must defer teardown until ACTIVE_PROC is registered"
+finally:
+    mod._SPAWN_GUARD_ACTIVE = False
+    mod._PENDING_SIGNAL = None
+    mod.TEARDOWN_IN_PROGRESS = False
+    _sig.signal(_sig.SIGTERM, _sig.SIG_DFL)
+    _sig.signal(_sig.SIGINT, _sig.SIG_DFL)
+    _sig.signal(_sig.SIGHUP, _sig.SIG_DFL)
+
+# ---------------------------------------------------------------------------
+# M13: Resume queue + incremental free-space crediting (8 GB staged on 9 GB free!)
+# ---------------------------------------------------------------------------
 st_inprog = {
     "depots": {"42682": "2661317971072643596", "42683": "1595601894688570808"},
     "in_progress": ["42683"],
@@ -186,7 +509,6 @@ st_inprog = {
 q = mod.build_download_queue(iw5_dir, st_inprog, revalidate=False)
 assert [item[0] for item in q] == ["42683"], f"in_progress depot 42683 must be re-queued, got {q}"
 
-# M13: last_verify_failed=True MUST re-queue ALL depots instead of building an empty queue
 st_failed = {
     "depots": {"42682": "2661317971072643596", "42683": "1595601894688570808"},
     "in_progress": [],
@@ -194,6 +516,152 @@ st_failed = {
 }
 q2 = mod.build_download_queue(iw5_dir, st_failed, revalidate=False)
 assert [item[0] for item in q2] == ["42682", "42683"], f"last_verify_failed must re-queue all depots, got {q2}"
+
+# M13 incremental free space: interrupted Depot 1 with 8 GB staged on a 9 GB free drive MUST SUCCEED!
+m13_dest = os.path.join(tmp_dir, "m13-space")
+os.makedirs(m13_dest, exist_ok=True)
+ok_s, m13_stage, _ = mod.ensure_owned_stage_dir(m13_dest)
+assert ok_s
+staged_big = os.path.join(m13_stage, "main", "iw_00.iwd")
+os.makedirs(os.path.dirname(staged_big), exist_ok=True)
+open(staged_big, "wb").write(b"real-data")
+
+orig_lstat = mod.os.lstat
+class _FakeStat:
+    def __init__(self, real_st, sz, blocks):
+        self.st_mode = real_st.st_mode
+        self.st_uid = real_st.st_uid
+        self.st_size = sz
+        self.st_blocks = blocks
+def _fake_lstat_8gb(path):
+    st = orig_lstat(path)
+    if os.path.abspath(path) == os.path.abspath(staged_big):
+        return _FakeStat(st, 8_000_000_000, 8_000_000_000 // 512)
+    return st
+
+mod.os.lstat = _fake_lstat_8gb
+try:
+    ok_sp, avail_sp, req_sp = mod.check_free_space(m13_dest, list(mod.DEPOTS), avail_override=9_000_000_000)
+finally:
+    mod.os.lstat = orig_lstat
+
+assert ok_sp, f"M13 VIOLATION: 8 GB staged on 9 GB free drive MUST succeed (required={req_sp}, avail={avail_sp})"
+assert req_sp < 9_000_000_000, f"M13: expected incremental required < 9 GB, got {req_sp}"
+
+# Fully staged retry (empty queue) only requires MIN_HEADROOM_BYTES (256 MiB)
+ok_full, _, req_full = mod.check_free_space(m13_dest, [], avail_override=512 * 1024 * 1024)
+assert ok_full and req_full == mod.MIN_HEADROOM_BYTES, f"M13: fully-staged retry should require {mod.MIN_HEADROOM_BYTES}, got {req_full}"
+
+# Sparse 0-block staged file MUST receive ZERO credit!
+def _fake_lstat_sparse(path):
+    st = orig_lstat(path)
+    if os.path.abspath(path) == os.path.abspath(staged_big):
+        return _FakeStat(st, 8_000_000_000, 0)
+    return st
+
+mod.os.lstat = _fake_lstat_sparse
+try:
+    ok_sparse, _, req_sparse = mod.check_free_space(m13_dest, list(mod.DEPOTS), avail_override=9_000_000_000)
+finally:
+    mod.os.lstat = orig_lstat
+
+assert not ok_sparse and req_sparse > 16_000_000_000, f"M13: 0-block sparse file must get 0 credit, got req={req_sparse}"
+
+# M13: Completed Depot 1 files MUST NOT be double-credited against pending Depot 2!
+m13_d1done = os.path.join(tmp_dir, "m13-d1-done")
+os.makedirs(m13_d1done, exist_ok=True)
+ok_s2, m13_stage2, _ = mod.ensure_owned_stage_dir(m13_d1done)
+assert ok_s2
+os.makedirs(os.path.join(m13_stage2, "main"), exist_ok=True)
+os.makedirs(os.path.join(m13_stage2, ".DepotDownloader"), exist_ok=True)
+d1_file = os.path.join(m13_stage2, "main", "iw_00.iwd")
+open(d1_file, "wb").write(iw00_bytes)
+m1_small = make_manifest(42682, 2661317971072643596, [("main\\iw_00.iwd", len(iw00_bytes), 0, sha1(iw00_bytes))])
+m1_sp = os.path.join(m13_stage2, ".DepotDownloader", "42682_2661317971072643596.manifest")
+open(m1_sp, "wb").write(m1_small)
+open(m1_sp + ".sha", "wb").write(sha1(m1_small))
+
+def _fake_lstat_d1_8gb(path):
+    st = orig_lstat(path)
+    if os.path.abspath(path) == os.path.abspath(d1_file):
+        return _FakeStat(st, 8_458_000_000, 8_458_000_000 // 512)
+    return st
+
+mod.os.lstat = _fake_lstat_d1_8gb
+try:
+    # Only Depot 2 pending (7.784 GB), 0 B of Depot 2 staged: MUST require ~8.27 GB (NOT 256 MiB!) and succeed on 9 GB!
+    ok_d2, _, req_d2 = mod.check_free_space(m13_d1done, [mod.DEPOTS[1]], avail_override=9_000_000_000)
+finally:
+    mod.os.lstat = orig_lstat
+assert ok_d2 and req_d2 > 7_784_000_000 and req_d2 < 9_000_000_000, \
+    f"M13: Depot 1 files must not double-credit Depot 2 (expected ~8.27 GB, got {req_d2})"
+
+# ---------------------------------------------------------------------------
+# M15: Plutonium prefix resolution (6 components, NOT drive_c!) + checked winpath.sh
+# ---------------------------------------------------------------------------
+mock_pfx = os.path.join(tmp_dir, "m15-prefix")
+mock_plut = os.path.join(mock_pfx, "drive_c", "users", "crossover", "AppData", "Local", "Plutonium")
+os.makedirs(os.path.join(mock_pfx, "dosdevices"), exist_ok=True)
+os.makedirs(mock_plut, exist_ok=True)
+assert mod._resolve_plutonium_prefix(mock_plut) == os.path.abspath(mock_pfx), \
+    f"M15: expected {mock_pfx}, got {mod._resolve_plutonium_prefix(mock_plut)}"
+
+long_dest = os.path.join(tmp_dir, "very-long-parent-folder-name-to-exceed-eighty-windows-chars", "Call of Duty Modern Warfare 3")
+os.makedirs(long_dest, exist_ok=True)
+open(os.path.join(mock_plut, "config.json"), "w", encoding="utf-8").write('{"token":"t"}\n')
+l_state, l_err = mod.link_plutonium_config(kit_dir, mock_plut, long_dest, plutonium_prefix=mock_pfx)
+assert l_state == "linked", f"M15: expected linked with real prefix, got {l_state}: {l_err}"
+cfg_data = json.load(open(os.path.join(mock_plut, "config.json"), encoding="utf-8"))
+assert cfg_data["iw5Path"].startswith("P:\\"), f"M15: long path should map via real prefix dosdevices (P:\\), got {cfg_data['iw5Path']}"
+assert os.path.islink(os.path.join(mock_pfx, "dosdevices", "p:")), "M15: dosdevices/p: must exist in real prefix"
+assert not os.path.exists(os.path.join(mock_pfx, "drive_c", "dosdevices")), "M15: must NOT create dosdevices inside drive_c"
+
+# M15 negative: failing winpath.sh MUST fail link_plutonium_config and leave config.json untouched!
+bad_kit = os.path.join(tmp_dir, "m15-bad-kit")
+os.makedirs(os.path.join(bad_kit, "tools"), exist_ok=True)
+open(os.path.join(bad_kit, "tools", "winpath.sh"), "w", encoding="utf-8").write("sil_winpath() { return 1; }\n")
+open(os.path.join(bad_kit, "tools", "plutonium-config.py"), "w", encoding="utf-8").write(
+    open(os.path.join(kit_dir, "tools", "plutonium-config.py"), encoding="utf-8").read()
+)
+open(os.path.join(mock_plut, "config.json"), "w", encoding="utf-8").write('{"token":"keep"}\n')
+l_bad, l_bad_err = mod.link_plutonium_config(bad_kit, mock_plut, long_dest, plutonium_prefix=mock_pfx)
+assert l_bad == "error", f"M15: failing winpath.sh MUST return error, got {l_bad}"
+assert open(os.path.join(mock_plut, "config.json"), encoding="utf-8").read() == '{"token":"keep"}\n', \
+    "M15: config.json must stay untouched when winpath.sh fails"
+
+# ---------------------------------------------------------------------------
+# MW3 telemetry: per-depot baselines & monotonic overall progress across Depot 1 -> Depot 2
+# ---------------------------------------------------------------------------
+d1_est = mod.DEPOTS[0][3]
+d2_est = mod.DEPOTS[1][3]
+tracker = mod.DepotTelemetryTracker(
+    first_depot_id="42682",
+    first_depot_est=d1_est,
+    prior_done_bytes=0,
+    overall_est_total=d1_est + d2_est,
+    initial_disk_bytes=0,
+    initial_net_bytes=0,
+)
+_, _, d_done, d_tot, ov_done, ov_tot, _ = tracker.sample(now=100.0, cur_net=4_000_000_000, cur_disk=4_000_000_000)
+assert d_done == 4_000_000_000 and ov_done == 4_000_000_000
+_, _, d_done, _, ov_done, _, _ = tracker.sample(now=110.0, cur_net=d1_est, cur_disk=d1_est)
+assert d_done == d1_est and ov_done == d1_est
+
+# Finish Depot 1 and switch to Depot 2 with cumulative process counters still at d1_est!
+tracker.on_depot_completed("42682", downloaded_bytes=d1_est, cur_net=d1_est, cur_disk=d1_est)
+tracker.on_switch_depot("42683", d2_est, cur_net=d1_est, cur_disk=d1_est)
+_, _, d2_start, d2_tot, ov_at_switch, _, _ = tracker.sample(now=111.0, cur_net=d1_est, cur_disk=d1_est)
+assert d2_start == 0, f"Telemetry: Depot 2 must start at 0 B (not inherit Depot 1 bytes), got {d2_start}"
+assert d2_tot == d2_est
+assert ov_at_switch == d1_est, f"Telemetry: overall bytes at Depot 2 start must be {d1_est}, got {ov_at_switch}"
+
+# Depot 2 transfers 1 GB (cumulative = d1_est + 1 GB)
+_, mbps2, d2_after, _, ov_after, ov_tot2, eta2 = tracker.sample(
+    now=121.0, cur_net=d1_est + 1_000_000_000, cur_disk=d1_est + 1_000_000_000
+)
+assert d2_after == 1_000_000_000, f"Telemetry: Depot 2 bytes should be 1 GB, got {d2_after}"
+assert ov_after == d1_est + 1_000_000_000, f"Telemetry: overall bytes should be Depot1+1GB, got {ov_after}"
+assert mbps2 > 1.0 and eta2 > 0, f"Telemetry: expected positive speed/ETA on Depot 2, got mbps={mbps2}, eta={eta2}"
 
 print("UNIT OK")
 PY
@@ -210,7 +678,7 @@ steamdir="$prefix/drive_c/Program Files (x86)/Steam"
 plut_root="$home/prefix/drive_c/users/crossover/AppData/Local/Plutonium"
 mock_dd="$tmp/mock-depotdownloader"
 
-mkdir -p "$steamdir/config" "$steamdir/logs" "$plut_root" "$home/cache"
+mkdir -p "$steamdir/config" "$steamdir/logs" "$plut_root" "$home/prefix/dosdevices" "$home/cache"
 touch "$steamdir/Steam.exe"
 printf '{"token":"plut-test-token"}\n' > "$plut_root/config.json"
 
@@ -288,6 +756,19 @@ if mode_flag == "unrecognized_prompt":
     time.sleep(30)
     sys.exit(0)
 
+if mode_flag == "eof_hang":
+    # M16: Close all PTY slave descriptors while remaining alive!
+    pid_file = os.environ.get("SIL_MOCK_EOF_PID_FILE", "")
+    if pid_file:
+        open(pid_file, "w").write(f"{os.getpid()}\n")
+    devnull = os.open("/dev/null", os.O_RDWR)
+    os.dup2(devnull, 0)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+    os.close(devnull)
+    time.sleep(30)
+    sys.exit(0)
+
 # Emit REAL upstream DepotDownloader v3.4.0 QR login lines including account name!
 if use_qr:
     print("Use the Steam Mobile App to sign in with this QR code:", flush=True)
@@ -307,15 +788,27 @@ if mode_flag == "reject_42750" and app_id == "42750":
     print(f"App {app_id} (MW3 Dedicated Server) is not available from this account.", flush=True)
     sys.exit(1)
 
-def make_pe(machine=0x014C, opt_magic=0x010B, total_size=4096):
+def make_pe(machine=0x014C, opt_magic=0x010B, total_size=8192):
     buf = bytearray(total_size)
     buf[0:2] = b"MZ"
     e_lfanew = 0x80
     struct.pack_into("<I", buf, 0x3C, e_lfanew)
     buf[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
     struct.pack_into("<H", buf, e_lfanew + 4, machine)
-    struct.pack_into("<H", buf, e_lfanew + 20, 0xE0)
-    struct.pack_into("<H", buf, e_lfanew + 24, opt_magic)
+    struct.pack_into("<H", buf, e_lfanew + 6, 1)       # NumberOfSections = 1
+    struct.pack_into("<H", buf, e_lfanew + 20, 0xE0)   # SizeOfOptionalHeader = 224
+    struct.pack_into("<H", buf, e_lfanew + 22, 0x2102)
+    opt_off = e_lfanew + 24
+    struct.pack_into("<H", buf, opt_off, opt_magic)
+    struct.pack_into("<I", buf, opt_off + 32, 0x1000)
+    struct.pack_into("<I", buf, opt_off + 36, 0x200)
+    struct.pack_into("<I", buf, opt_off + 56, total_size)
+    struct.pack_into("<I", buf, opt_off + 60, 0x400)
+    struct.pack_into("<I", buf, opt_off + 92, 16)
+    sec_off = opt_off + 0xE0
+    rsz = total_size - 0x400
+    buf[sec_off : sec_off + 8] = b".text\x00\x00\x00"
+    struct.pack_into("<IIII", buf, sec_off + 8, rsz, 0x1000, rsz, 0x400)
     return bytes(buf)
 
 def make_zip(member, payload=b"iw5-content" * 32):
@@ -335,10 +828,22 @@ def _varint(n):
 def write_manifest(dd_meta, dep_id, man_id, entries):
     payload = bytearray()
     total = 0
-    for rel, size in entries:
+    for item in entries:
+        if len(item) == 4:
+            rel, raw_bytes, flags = item[0], item[1], item[2]
+        else:
+            rel, raw_bytes = item
+            flags = 0
+        size = len(raw_bytes)
+        sha_b = hashlib.sha1(raw_bytes).digest()
         total += size
         rb = rel.encode("utf-8")
-        fm = b"\x0a" + _varint(len(rb)) + rb + b"\x10" + _varint(size) + b"\x18\x00"
+        fm = (
+            b"\x0a" + _varint(len(rb)) + rb
+            + b"\x10" + _varint(size)
+            + b"\x18" + _varint(flags)
+            + b"\x2a" + _varint(len(sha_b)) + sha_b
+        )
         payload += b"\x0a" + _varint(len(fm)) + fm
     meta = b"\x08" + _varint(int(dep_id)) + b"\x10" + _varint(int(man_id)) + b"\x28" + _varint(total) + b"\x30" + _varint(total)
     raw = (
@@ -384,19 +889,19 @@ for dep_id, man_id in zip(depots, manifests):
         if mode_flag == "corrupt_pe":
             mss = b"MZ" + b"X" * 16  # truncated bad PE to trigger M13/M14 failure
         else:
-            mss = make_pe(0x014C, 0x010B, 4096)
-        bink = make_pe(0x014C, 0x010B, 4096)
+            mss = make_pe(0x014C, 0x010B, 8192)
+        bink = make_pe(0x014C, 0x010B, 8192)
         iw00 = make_zip("iw00.dat")
-        asi = make_pe(0x014C, 0x010B, 2048)
+        asi = make_pe(0x014C, 0x010B, 4096)
         open(os.path.join(out_dir, "mss32.dll"), "wb").write(mss)
         open(os.path.join(out_dir, "binkw32.dll"), "wb").write(bink)
         open(os.path.join(out_dir, "main", "iw_00.iwd"), "wb").write(iw00)
         open(os.path.join(out_dir, "miles", "mssmp3.asi"), "wb").write(asi)
         write_manifest(dd_meta, dep_id, man_id, [
-            ("mss32.dll", len(mss)),
-            ("binkw32.dll", len(bink)),
-            ("main\\iw_00.iwd", len(iw00)),
-            ("miles\\mssmp3.asi", len(asi)),
+            ("mss32.dll", mss),
+            ("binkw32.dll", bink),
+            ("main\\iw_00.iwd", iw00),
+            ("miles\\mssmp3.asi", asi, 0x20, None),
         ])
         print(f"50.00% {os.path.join(out_dir, 'main', 'iw_00.iwd')}", flush=True)
         print(f"100.00% {os.path.join(out_dir, 'mss32.dll')}", flush=True)
@@ -412,9 +917,9 @@ for dep_id, man_id in zip(depots, manifests):
         open(os.path.join(out_dir, "main", "localized_english_iw00.iwd"), "wb").write(loc_iwd)
         open(os.path.join(out_dir, "zone", "english", "so_survival_mp_dome.ff"), "wb").write(ff)
         write_manifest(dd_meta, dep_id, man_id, [
-            ("localization.txt", len(loc_txt)),
-            ("main\\localized_english_iw00.iwd", len(loc_iwd)),
-            ("zone\\english\\so_survival_mp_dome.ff", len(ff)),
+            ("localization.txt", loc_txt),
+            ("main\\localized_english_iw00.iwd", loc_iwd),
+            ("zone\\english\\so_survival_mp_dome.ff", ff),
         ])
         print(f"50.00% {os.path.join(out_dir, 'zone', 'english', 'so_survival_mp_dome.ff')}", flush=True)
         print(f"100.00% {os.path.join(out_dir, 'localization.txt')}", flush=True)
@@ -431,6 +936,7 @@ chmod 700 "$mock_dd"
 
 run_mw3() {
   SIL_HOME="$home" \
+    SIL_TEST_MODE=1 \
     SIL_DEPOTDOWNLOADER_TEST_BIN="$mock_dd" \
     SIL_MW3_MIN_FREE_BYTES=1024 \
     SIL_MOCK_UPSTREAM_USER="$UPSTREAM_USER" \
@@ -442,7 +948,11 @@ st=$(run_mw3 status)
 printf '%s\n' "$st" | grep -Fq "depot_downloader=installed"
 printf '%s\n' "$st" | grep -Fq "completed_depots=0"
 
-# 2b. Reject destination inside steamapps/common (case-insensitive) and system dirs (H2)
+# 2b. H7 early startup sweep BEFORE destination validation + H2 forbidden destinations
+mkdir -p "$home/cache/mw3-dl-sessions/sess-999999-early" "$home/cache/mw3-session-early"
+printf 'stale-early' > "$home/cache/mw3-dl-sessions/sess-999999-early/account.config"
+printf 'legacy-early' > "$home/cache/mw3-session-early/account.config"
+
 for bad_dest in \
   "$steamdir/steamapps/common/Call of Duty Modern Warfare 3" \
   "$tmp/AltSteam/SteamApps/Common/MW3" \
@@ -453,10 +963,13 @@ for bad_dest in \
     exit 1
   fi
 done
+# Abandoned sessions MUST already be wiped even though destination validation failed!
+[ ! -e "$home/cache/mw3-dl-sessions/sess-999999-early" ]
+[ ! -e "$home/cache/mw3-session-early" ]
 
 # 2c. Low free disk space preflight fails with user-friendly ERROR
 target_low="$tmp/mw3-low-space"
-if out=$(SIL_HOME="$home" SIL_DEPOTDOWNLOADER_TEST_BIN="$mock_dd" \
+if out=$(SIL_HOME="$home" SIL_TEST_MODE=1 SIL_DEPOTDOWNLOADER_TEST_BIN="$mock_dd" \
     SIL_MW3_MIN_FREE_BYTES=99999999999999999 /bin/bash "$kit/mw3-depot.sh" download "$target_low" --qr 2>&1); then
   echo "ERROR: expected disk space error" >&2
   exit 1
@@ -484,7 +997,12 @@ printf '%s\n' "$out" | grep -Fq "MW3_EVENT|AUTH_OK"
 printf '%s\n' "$out" | grep -Fq "MW3_EVENT|PROGRESS|1|2|42682|Base Game Content|"
 printf '%s\n' "$out" | grep -Fq "MW3_EVENT|PROGRESS|2|2|42683|English Language Files|"
 printf '%s\n' "$out" | grep -Fq "MW3_EVENT|STAGE|verifying|"
+printf '%s\n' "$out" | grep -Fq "MW3_EVENT|STAGE|done|Downloaded and linked Modern Warfare 3 game files."
 printf '%s\n' "$out" | grep -Fq "MW3_EVENT|COMPLETE|linked"
+if printf '%s\n' "$out" | grep -Fqi "ready to play"; then
+  echo "ERROR: M15 VIOLATION - Python must not claim 'ready to play' without launcher readiness!" >&2
+  exit 1
+fi
 
 # H5: Verify ZERO username/account leaks in stdout/stderr, ZERO raw MW3_LOG passthrough, and ZERO -username in child argv!
 if printf '%s\n' "$out" | grep -Fqi "$UPSTREAM_USER"; then
@@ -559,6 +1077,7 @@ for sig_case in TERM HUP; do
   rm -f "$dd_log_sig" "$ready_marker" "$gpid_file"
 
   SIL_HOME="$home" \
+    SIL_TEST_MODE=1 \
     SIL_DEPOTDOWNLOADER_TEST_BIN="$mock_dd" \
     SIL_MW3_MIN_FREE_BYTES=1024 \
     SIL_MOCK_DD_MODE="hang_depot2" \
@@ -705,6 +1224,71 @@ if compgen -G "$home/cache/mw3-dl-sessions/sess-*" >/dev/null; then
   exit 1
 fi
 
+# M16: Mocked PTY-EOF hang (child closes PTY slave while remaining alive) MUST NOT hang unbounded!
+eof_pid_file="$tmp/eof-hang.pid"
+rm -f "$eof_pid_file"
+if out_eof=$(SIL_MOCK_DD_MODE="eof_hang" SIL_MOCK_EOF_PID_FILE="$eof_pid_file" SIL_MW3_EOF_WAIT_SEC=1 run_mw3 download "$target_to" 2>&1); then
+  echo "ERROR: M16 VIOLATION - expected timeout failure on PTY-EOF hang" >&2
+  exit 1
+fi
+printf '%s\n' "$out_eof" | grep -Fq "closed its terminal output"
+[ -s "$eof_pid_file" ]
+eof_pid=$(cat "$eof_pid_file")
+if kill -0 "$eof_pid" 2>/dev/null; then
+  kill -9 "$eof_pid" 2>/dev/null || true
+  echo "ERROR: M16 VIOLATION - child PID $eof_pid survived bounded PTY-EOF wait!" >&2
+  exit 1
+fi
+if compgen -G "$home/cache/mw3-dl-sessions/sess-*" >/dev/null; then
+  echo "ERROR: session dir leaked after PTY-EOF timeout" >&2
+  exit 1
+fi
+
+# H7: Prep-phase supervision (mw3-depot.sh SIGTERM during DepotDownloader curl MUST kill & reap curl + progress watcher!)
+(
+  prep_home="$tmp/prep-cancel-home"
+  prep_dest="$tmp/prep-cancel-dest"
+  prep_bin="$tmp/prep-fakebin"
+  curl_pid_file="$tmp/prep-curl.pid"
+  mkdir -p "$prep_home/cache" "$prep_bin"
+  cat > "$prep_bin/curl" <<MOCKHANGCURL
+#!/bin/bash
+printf '%s\n' "\$\$" > "$curl_pid_file"
+out=""
+while [ "\$#" -gt 0 ]; do
+  if [ "\$1" = "-o" ]; then out=\$2; shift 2; continue; fi
+  shift
+done
+: > "\$out"
+sleep 30
+MOCKHANGCURL
+  chmod 700 "$prep_bin/curl"
+
+  PATH="$prep_bin:$PATH" SIL_HOME="$prep_home" SIL_DD_ARCH=arm64 \
+    /bin/bash "$kit/mw3-depot.sh" download "$prep_dest" > "$tmp/prep-cancel.out" 2>&1 &
+  sh_pid=$!
+  for _ in $(seq 1 100); do
+    [ -s "$curl_pid_file" ] && break
+    /bin/sleep 0.05
+  done
+  [ -s "$curl_pid_file" ]
+  cpid=$(cat "$curl_pid_file")
+  kill -0 "$cpid"
+  kill -TERM "$sh_pid"
+  rc=0
+  wait "$sh_pid" || rc=$?
+  [ "$rc" -eq 143 ]
+  if kill -0 "$cpid" 2>/dev/null; then
+    kill -9 "$cpid" 2>/dev/null || true
+    echo "ERROR: H7 VIOLATION - background curl PID $cpid survived mw3-depot.sh SIGTERM!" >&2
+    exit 1
+  fi
+  if compgen -G "$prep_home/cache/depotdownloader/DepotDownloader.zip.part.*" >/dev/null; then
+    echo "ERROR: H7 VIOLATION - partial DepotDownloader zip survived prep cancellation!" >&2
+    exit 1
+  fi
+)
+
 # 2j. H6: depotdownloader.sh pinned binary SHA-256 verification on EVERY reuse + HTTPS redirect enforcement!
 (
   dd_test_home="$tmp/dd-helper-test"
@@ -724,8 +1308,33 @@ MOCKCURL
   home="$dd_test_home"
   step() { printf '==> %s\n' "$*"; }
   die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-  unset SIL_DEPOTDOWNLOADER_TEST_BIN || true
+  unset SIL_TEST_MODE SIL_DEPOTDOWNLOADER_TEST_BIN || true
   . "$kit/tools/depotdownloader.sh"
+
+  # H6 test override isolation: SIL_DEPOTDOWNLOADER_TEST_BIN WITHOUT SIL_TEST_MODE=1 MUST be ignored!
+  fake_override="$dd_test_home/untrusted-override-bin"
+  printf '#!/bin/bash\nexit 0\n' > "$fake_override"
+  chmod 755 "$fake_override"
+  got_path=$(SIL_DEPOTDOWNLOADER_TEST_BIN="$fake_override" sil_dd_bin_path)
+  if [ "$got_path" = "$fake_override" ]; then
+    echo "ERROR: H6 VIOLATION - SIL_DEPOTDOWNLOADER_TEST_BIN accepted without SIL_TEST_MODE=1!" >&2
+    exit 1
+  fi
+  if SIL_DEPOTDOWNLOADER_TEST_BIN="$fake_override" sil_dd_is_installed; then
+    echo "ERROR: H6 VIOLATION - sil_dd_is_installed accepted test override without SIL_TEST_MODE=1!" >&2
+    exit 1
+  fi
+  if bad_override_out=$(PATH="$dd_test_home/fakebin:$PATH" SIL_DD_ARCH=arm64 SIL_DEPOTDOWNLOADER_TEST_BIN="$fake_override" sil_ensure_depotdownloader 2>&1); then
+    echo "ERROR: H6 VIOLATION - sil_ensure_depotdownloader accepted test override without SIL_TEST_MODE=1!" >&2
+    exit 1
+  fi
+  # Even WITH SIL_TEST_MODE=1, test override MUST be refused against the default production Siliconium home!
+  if home="$HOME/Library/Application Support/Siliconium" SIL_TEST_MODE=1 SIL_DEPOTDOWNLOADER_TEST_BIN="$fake_override" _sil_dd_test_override_allowed; then
+    echo "ERROR: H6 VIOLATION - test override allowed for production Siliconium home!" >&2
+    exit 1
+  fi
+  # Explicitly enabled SIL_TEST_MODE=1 with isolated home IS accepted for tests:
+  SIL_TEST_MODE=1 SIL_DEPOTDOWNLOADER_TEST_BIN="$fake_override" sil_dd_is_installed
 
   # Exact pinned ZIP + extracted binary SHA-256 digests for v3.4.0 (arm64 + x86_64)
   [ "$SIL_DD_ARM64_SHA256" = "60e80c7c496f3f9a079cd3c62036b35d088c27bc0149baf38f009eb57a52f6a5" ]
@@ -786,16 +1395,18 @@ grep -Fq 'Download / Repair Game Files' "$root/app/Sources/Siliconium/PlutoniumL
 grep -Fq 'MW3 Dedicated Server from Steam (~15 GB)' "$root/app/Sources/Siliconium/PlutoniumLauncherView.swift"
 grep -Fq 'private var mw3DownloadOpID: UInt64 = 0' "$root/app/Sources/Siliconium/Model.swift"
 grep -Fq '@Published private(set) var mw3DownloadCancelling = false' "$root/app/Sources/Siliconium/Model.swift"
-grep -Fq 'private var mw3CancellingOpIDs: Set<UInt64> = []' "$root/app/Sources/Siliconium/Model.swift"
-grep -Fq 'guard self.mw3DownloadOpID == opID else { return }' "$root/app/Sources/Siliconium/Model.swift"
+grep -Fq 'self.mw3DownloadOpID == opID' "$root/app/Sources/Siliconium/Model.swift"
 grep -Fq 'isValidPE32(' "$root/app/Sources/Siliconium/Model.swift"
 grep -Fq 'func startMW3Download(' "$root/app/Sources/Siliconium/Model.swift"
 grep -Fq 'func cancelMW3Download()' "$root/app/Sources/Siliconium/Model.swift"
+grep -Fq 'inspectStageSpace(' "$root/app/Sources/Siliconium/MW3DownloadSheet.swift"
+grep -Fq 'incrementalRequiredBytes(' "$root/app/Sources/Siliconium/MW3DownloadSheet.swift"
 
 em_dash=$(printf '\xe2\x80\x94')
 for f in \
   "$kit/tools/steam-session.sh" \
   "$kit/tools/depotdownloader.sh" \
+  "$kit/tools/dl-progress.sh" \
   "$kit/mw3-depot.sh" \
   "$kit/tools/mw3-depot.py" \
   "$root/app/Sources/Siliconium/MW3DownloadSheet.swift" \

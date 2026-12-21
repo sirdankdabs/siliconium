@@ -12,18 +12,29 @@
 set -uo pipefail
 
 MW3_TEMP_PROBE=""
-_mw3_on_signal() {
-  local code=$1
+MW3_CLEANUP_DONE=0
+_mw3_cleanup() {
+  [ "$MW3_CLEANUP_DONE" -eq 0 ] || return 0
+  MW3_CLEANUP_DONE=1
+  if declare -F sil_dd_cleanup_prep >/dev/null 2>&1; then
+    sil_dd_cleanup_prep
+  elif declare -F sil_curl_progress_cleanup >/dev/null 2>&1; then
+    sil_curl_progress_cleanup
+  fi
   if [ -n "${MW3_TEMP_PROBE:-}" ] && [ -e "$MW3_TEMP_PROBE" ]; then
     rm -f "$MW3_TEMP_PROBE" 2>/dev/null || true
   fi
-  # Clean up any partial DepotDownloader download/stage dirs owned by this shell PID.
   if [ -n "${home:-}" ]; then
     local dd_dir="${SIL_DEPOTDOWNLOADER_DIR:-$home/cache/depotdownloader}"
     rm -rf "$dd_dir/DepotDownloader.zip.part.$$" "$dd_dir/.stage.$$" "$dd_dir/.DepotDownloader.copy.$$" 2>/dev/null || true
   fi
+}
+_mw3_on_signal() {
+  local code=$1
+  _mw3_cleanup
   exit "$code"
 }
+trap '_mw3_cleanup' EXIT
 trap '_mw3_on_signal 143' TERM
 trap '_mw3_on_signal 130' INT
 trap '_mw3_on_signal 129' HUP
@@ -45,7 +56,8 @@ emit_stage() { printf 'MW3_EVENT|STAGE|%s|%s\n' "$1" "$2"; }
 
 default_mw3_dir="$home/games/Call of Duty Modern Warfare 3"
 settings_conf="$home/settings.conf"
-plutonium_root="$home/prefix/drive_c/users/crossover/AppData/Local/Plutonium"
+plutonium_prefix="$home/prefix"
+plutonium_root="$plutonium_prefix/drive_c/users/crossover/AppData/Local/Plutonium"
 
 saved_iw5_dir() {
   [ -f "$settings_conf" ] || return 0
@@ -56,6 +68,12 @@ count_completed_depots() {
   local dir=$1
   [ -d "$dir/.siliconium-mw3-stage" ] || { printf '0\n'; return 0; }
   /usr/bin/python3 -I "$kit/tools/mw3-depot.py" --count-completed "$dir" 2>/dev/null || printf '0\n'
+}
+
+has_resumable_stage() {
+  local dir=$1
+  [ -d "$dir/.siliconium-mw3-stage" ] || return 1
+  /usr/bin/python3 -I "$kit/tools/mw3-depot.py" --is-resumable "$dir" >/dev/null 2>&1
 }
 
 validate_target_dir() {
@@ -116,7 +134,7 @@ status)
   for cand in "$cur_iw5" "$default_mw3_dir"; do
     [ -n "$cand" ] && [ -d "$cand" ] || continue
     c=$(count_completed_depots "$cand")
-    if [ "$c" -gt 0 ] && [ "$c" -lt 2 ]; then
+    if [ "$c" -gt 0 ] || has_resumable_stage "$cand"; then
       resumable_dir=$cand
       completed=$c
       break
@@ -142,6 +160,10 @@ download)
     shift
   done
 
+  # Sweep abandoned private session directories immediately at startup, BEFORE
+  # destination validation, downloader preparation, or disk-space checks (H7).
+  /usr/bin/python3 -I "$kit/tools/mw3-depot.py" --sweep-sessions --cache-dir "$home/cache" || true
+
   validate_target_dir "$target_dir"
 
   if ! sil_dd_is_installed; then
@@ -156,6 +178,7 @@ download)
     --cache-dir "$home/cache"
     --settings "$settings_conf"
     --plutonium-root "$plutonium_root"
+    --plutonium-prefix "$plutonium_prefix"
     --kit "$kit"
     --qr
   )

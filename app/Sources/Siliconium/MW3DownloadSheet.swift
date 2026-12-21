@@ -1,5 +1,6 @@
 import AppKit
 import CoreImage.CIFilterBuiltins
+import Darwin
 import SwiftUI
 
 /// Native macOS sheet for downloading the official 32-bit Modern Warfare 3
@@ -12,14 +13,60 @@ struct MW3DownloadSheet: View {
     @State private var revalidate: Bool = false
     @State private var authCodeInput: String = ""
     @State private var didInitFields: Bool = false
+    @State private var stageSummary: StageSpaceSummary = .fresh
 
-    private static let requiredBytes: Int64 = 18_390_000_000 // ~17.1 GiB (2 depots + 2 GiB headroom)
+    nonisolated private static let depot1ID = "42682"
+    nonisolated private static let depot1Manifest = "2661317971072643596"
+    nonisolated private static let depot1Bytes: Int64 = 8_458_000_000
+    nonisolated private static let depot2ID = "42683"
+    nonisolated private static let depot2Manifest = "1595601894688570808"
+    nonisolated private static let depot2Bytes: Int64 = 7_784_000_000
+    nonisolated private static let maxHeadroomBytes: Int64 = 2 * 1024 * 1024 * 1024 // 2 GiB cap
+    nonisolated private static let minHeadroomBytes: Int64 = 256 * 1024 * 1024      // 256 MiB floor
+    nonisolated private static let stageDirName = ".siliconium-mw3-stage"
+    nonisolated private static let stageOwnerFile = ".siliconium-mw3-owner"
+    nonisolated private static let stateFile = ".siliconium-iw5-depots.json"
+    nonisolated private static let mergeJournalFile = ".siliconium-mw3-merge-journal.json"
+    nonisolated private static let rollbackDirName = ".rollback"
+
+    struct StageSpaceSummary: Equatable, Sendable {
+        var hasOwnedStage: Bool
+        var completedDepots: Int
+        var lastVerifyFailed: Bool
+        var stagedAllocatedBytes: Int64
+        var reusablePendingBytes: Int64
+        var requiredFreeBytes: Int64
+
+        var isResumable: Bool {
+            hasOwnedStage && (completedDepots > 0 || stagedAllocatedBytes > 0 || lastVerifyFailed)
+        }
+
+        var isFullyStagedRetry: Bool {
+            hasOwnedStage && completedDepots == 2 && !lastVerifyFailed
+        }
+
+        static var fresh: StageSpaceSummary {
+            let gross = MW3DownloadSheet.depot1Bytes + MW3DownloadSheet.depot2Bytes
+            let req = MW3DownloadSheet.incrementalRequiredBytes(grossPending: gross, reusableStaged: 0)
+            return StageSpaceSummary(
+                hasOwnedStage: false,
+                completedDepots: 0,
+                lastVerifyFailed: false,
+                stagedAllocatedBytes: 0,
+                reusablePendingBytes: 0,
+                requiredFreeBytes: req
+            )
+        }
+    }
 
     private var status: AppState.MW3Status { state.mw3Status }
     private var isDownloading: Bool { state.mw3Download != nil || state.mw3DownloadCancelling }
     private var isCancelling: Bool { state.mw3DownloadCancelling }
     private var isResuming: Bool {
-        status.completedDepots == 1 && !status.resumableDir.isEmpty && installDir == status.resumableDir
+        if stageSummary.isResumable && !revalidate {
+            return true
+        }
+        return status.completedDepots > 0 && !status.resumableDir.isEmpty && installDir == status.resumableDir && !revalidate
     }
     private var hasExistingBrokenIW5: Bool {
         state.folder(for: .iw5) != nil && !state.iw5Usable
@@ -33,10 +80,12 @@ struct MW3DownloadSheet: View {
     private var availableSpaceBytes: Int64? {
         Self.freeSpaceBytes(for: installDir)
     }
+    private var requiredSpaceBytes: Int64 {
+        stageSummary.requiredFreeBytes
+    }
     private var hasLowSpace: Bool {
         guard let avail = availableSpaceBytes else { return false }
-        let needed: Int64 = isResuming ? 10_000_000_000 : Self.requiredBytes
-        return avail < needed
+        return avail < requiredSpaceBytes
     }
     private var canStart: Bool {
         !isDownloading &&
@@ -49,6 +98,7 @@ struct MW3DownloadSheet: View {
         !hasLowSpace
     }
     private var primaryButtonTitle: String {
+        if stageSummary.isFullyStagedRetry && !revalidate { return "Finish Verification & Install" }
         if isResuming { return "Resume Download" }
         if revalidate && hasExistingBrokenIW5 { return "Verify & Repair" }
         if revalidate { return "Verify & Download" }
@@ -85,10 +135,22 @@ struct MW3DownloadSheet: View {
             state.refreshMW3Status()
             state.refreshSteamStorage()
             syncInitialFields()
+            refreshStageSummary()
         }
         .onChange(of: state.mw3Status) { _, _ in
             syncInitialFields()
+            refreshStageSummary()
         }
+        .onChange(of: installDir) { _, _ in
+            refreshStageSummary()
+        }
+        .onChange(of: revalidate) { _, _ in
+            refreshStageSummary()
+        }
+    }
+
+    private func refreshStageSummary() {
+        stageSummary = Self.inspectStageSpace(for: installDir, revalidate: revalidate)
     }
 
     private func syncInitialFields() {
@@ -103,7 +165,8 @@ struct MW3DownloadSheet: View {
             }
         }
         if !didInitFields && (!status.defaultDir.isEmpty || !status.resumableDir.isEmpty) {
-            if (state.iw5Usable || hasExistingBrokenIW5) && !isResuming {
+            let summary = Self.inspectStageSpace(for: installDir, revalidate: false)
+            if (state.iw5Usable || hasExistingBrokenIW5) && !summary.isResumable {
                 revalidate = true
             }
             didInitFields = true
@@ -163,10 +226,11 @@ struct MW3DownloadSheet: View {
                 Spacer()
                 if let avail = availableSpaceBytes {
                     let freeText = ByteCountFormatter.string(fromByteCount: avail, countStyle: .file)
+                    let needText = ByteCountFormatter.string(fromByteCount: requiredSpaceBytes, countStyle: .file)
                     HStack(spacing: 4) {
                         Image(systemName: hasLowSpace ? "exclamationmark.triangle.fill" : "internaldrive")
                             .font(.system(size: 10))
-                        Text(hasLowSpace ? "\(freeText) free (need ~17 GB)" : "\(freeText) free")
+                        Text(hasLowSpace ? "\(freeText) free (need \(needText))" : "\(freeText) free")
                             .font(.system(size: 11, weight: .medium).monospacedDigit())
                     }
                     .foregroundStyle(hasLowSpace ? .orange : .secondary)
@@ -218,6 +282,19 @@ struct MW3DownloadSheet: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if stageSummary.isFullyStagedRetry && !revalidate {
+                Label("Both depots are already staged. Starting will verify and finish installing.", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.green)
+            } else if stageSummary.hasOwnedStage && stageSummary.completedDepots == 1 && !revalidate {
+                Label("Depot 1 of 2 is already staged. Starting will resume with Depot 2.", systemImage: "arrow.clockwise.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.green)
+            } else if stageSummary.hasOwnedStage && stageSummary.stagedAllocatedBytes > 0 {
+                let stagedText = ByteCountFormatter.string(fromByteCount: stageSummary.stagedAllocatedBytes, countStyle: .file)
+                Label("Resumable staged files (\(stagedText)) found. Only remaining data will be downloaded.", systemImage: "arrow.clockwise.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.green)
             } else if isResuming {
                 Label("Depot 1 of 2 is already staged. Starting will resume with Depot 2.", systemImage: "arrow.clockwise.circle.fill")
                     .font(.system(size: 11))
@@ -563,10 +640,191 @@ struct MW3DownloadSheet: View {
 
     // MARK: Destination Validation & Disk Space Helpers
 
-    private static func destinationValidationProblem(for path: String) -> String? {
+    nonisolated static func incrementalRequiredBytes(grossPending: Int64, reusableStaged: Int64) -> Int64 {
+        let clampedPending = max(0, grossPending)
+        let clampedReusable = min(clampedPending, max(0, reusableStaged))
+        let remainingNet = max(0, clampedPending - clampedReusable)
+        let headroom = min(maxHeadroomBytes, max(minHeadroomBytes, remainingNet / 16))
+        return remainingNet + headroom
+    }
+
+    nonisolated private static func isStageTempFilename(_ name: String) -> Bool {
+        name.hasPrefix(".sil-") || name.hasSuffix(".tmp") || name.hasSuffix(".part")
+    }
+
+    nonisolated private static func isOwnedRegularFile(_ path: String, expectedUID: uid_t) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFREG && st.st_uid == expectedUID
+    }
+
+    nonisolated private static func allocatedFileBytes(_ path: String, expectedUID: uid_t) -> Int64 {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return 0 }
+        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == expectedUID else { return 0 }
+        let fileSize = Int64(max(0, st.st_size))
+        if fileSize < 4096 {
+            return fileSize
+        }
+        let alloc = Int64(max(0, st.st_blocks)) * 512
+        return alloc > 0 ? min(fileSize, alloc) : 0
+    }
+
+    nonisolated static func inspectStageSpace(for installPath: String, revalidate: Bool) -> StageSpaceSummary {
+        let trimmed = installPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .fresh }
+
+        let stageURL = URL(fileURLWithPath: trimmed).appendingPathComponent(stageDirName)
+        guard !hasSymlinkAncestor(stageURL.path) else { return .fresh }
+        let myUID = getuid()
+        var stDir = stat()
+        guard lstat(stageURL.path, &stDir) == 0,
+              (stDir.st_mode & S_IFMT) == S_IFDIR,
+              stDir.st_uid == myUID else {
+            return .fresh
+        }
+        let ownerPath = stageURL.appendingPathComponent(stageOwnerFile).path
+        guard isOwnedRegularFile(ownerPath, expectedUID: myUID) else {
+            return .fresh
+        }
+
+        // Parse .siliconium-iw5-depots.json if present (matches mw3-depot.py load_state).
+        var doneDepots: [String: String] = [:]
+        var inProgress: Set<String> = []
+        var lastVerifyFailed = false
+        var depotBytesMap: [String: Int64] = [:]
+
+        let stateURL = stageURL.appendingPathComponent(stateFile)
+        if isOwnedRegularFile(stateURL.path, expectedUID: myUID),
+           let raw = try? Data(contentsOf: stateURL),
+           let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
+            if let dm = obj["depots"] as? [String: String] {
+                doneDepots = dm
+            }
+            if let ip = obj["in_progress"] as? [String] {
+                inProgress = Set(ip)
+            }
+            if let lvf = obj["last_verify_failed"] as? Bool {
+                lastVerifyFailed = lvf
+            }
+            if let dbm = obj["depot_bytes"] as? [String: Any] {
+                for (k, v) in dbm {
+                    if let n = v as? NSNumber {
+                        depotBytesMap[k] = n.int64Value
+                    }
+                }
+            }
+        }
+
+        let manifestDir = stageURL.appendingPathComponent(".DepotDownloader")
+        let fm = FileManager.default
+        let depots: [(id: String, manifest: String, est: Int64)] = [
+            (depot1ID, depot1Manifest, depot1Bytes),
+            (depot2ID, depot2Manifest, depot2Bytes),
+        ]
+
+        var completedCount = 0
+        var completedAllocatedEstimate: Int64 = 0
+        var grossPending: Int64 = 0
+
+        for dep in depots {
+            let manPath = manifestDir.appendingPathComponent("\(dep.id)_\(dep.manifest).manifest").path
+            let shaPath = manPath + ".sha"
+            let hasManifest = isOwnedRegularFile(manPath, expectedUID: myUID) && isOwnedRegularFile(shaPath, expectedUID: myUID)
+            let isDone = !revalidate &&
+                !lastVerifyFailed &&
+                !inProgress.contains(dep.id) &&
+                doneDepots[dep.id] == dep.manifest &&
+                hasManifest
+            if isDone {
+                completedCount += 1
+                completedAllocatedEstimate += depotBytesMap[dep.id] ?? dep.est
+            } else {
+                grossPending += dep.est
+            }
+        }
+
+        // Sum non-sparse, non-temp, owned regular staged files inside stage_dir (no symlinks).
+        var totalStagedAllocated: Int64 = 0
+        let controlFiles: Set<String> = [stateFile, stageOwnerFile, mergeJournalFile]
+        var stack: [(URL, Bool)] = [(stageURL, true)]
+        while let (curURL, isRoot) = stack.popLast() {
+            guard let names = try? fm.contentsOfDirectory(atPath: curURL.path) else { continue }
+            for name in names {
+                if isRoot && (name == ".DepotDownloader" || name == rollbackDirName || controlFiles.contains(name)) {
+                    continue
+                }
+                if isStageTempFilename(name) {
+                    continue
+                }
+                let childURL = curURL.appendingPathComponent(name)
+                var st = stat()
+                guard lstat(childURL.path, &st) == 0 else { continue }
+                let ftype = st.st_mode & S_IFMT
+                if ftype == S_IFLNK || st.st_uid != myUID {
+                    continue
+                }
+                if ftype == S_IFDIR {
+                    stack.append((childURL, false))
+                } else if ftype == S_IFREG {
+                    totalStagedAllocated += allocatedFileBytes(childURL.path, expectedUID: myUID)
+                }
+            }
+        }
+
+        // Credit ONLY reusable bytes belonging to pending depots (never double-crediting completed depots).
+        let reusableForPending: Int64
+        if grossPending == 0 {
+            reusableForPending = 0
+        } else if completedCount == 0 {
+            reusableForPending = min(grossPending, totalStagedAllocated)
+        } else {
+            reusableForPending = min(grossPending, max(0, totalStagedAllocated - completedAllocatedEstimate))
+        }
+
+        let required = incrementalRequiredBytes(grossPending: grossPending, reusableStaged: reusableForPending)
+        return StageSpaceSummary(
+            hasOwnedStage: true,
+            completedDepots: completedCount,
+            lastVerifyFailed: lastVerifyFailed,
+            stagedAllocatedBytes: totalStagedAllocated,
+            reusablePendingBytes: reusableForPending,
+            requiredFreeBytes: required
+        )
+    }
+
+    nonisolated private static func isMacOSRootSymlink(_ path: String) -> Bool {
+        guard path == "/var" || path == "/tmp" else { return false }
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else { return false }
+        return (path == "/var" && (target == "private/var" || target == "/private/var")) ||
+               (path == "/tmp" && (target == "private/tmp" || target == "/private/tmp"))
+    }
+
+    nonisolated private static func hasSymlinkAncestor(_ path: String) -> Bool {
+        let absPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        var cur = ""
+        for comp in absPath.split(separator: "/") {
+            cur += "/" + comp
+            var st = stat()
+            if lstat(cur, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK && !isMacOSRootSymlink(cur) {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated private static func destinationValidationProblem(for path: String) -> String? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let url = URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath()
+        let rawURL = URL(fileURLWithPath: trimmed).standardizedFileURL
+        var rawSt = stat()
+        if lstat(rawURL.path, &rawSt) == 0 && (rawSt.st_mode & S_IFMT) == S_IFLNK {
+            return "Destination folder cannot be a symbolic link. Choose a real folder."
+        }
+        if hasSymlinkAncestor(rawURL.path) {
+            return "Destination folder cannot reside under a symbolic link. Choose a real folder."
+        }
+        let url = rawURL.resolvingSymlinksInPath()
         let low = url.path.lowercased()
         if low == "/" {
             return "Choose a dedicated subfolder, not the root directory."
@@ -591,7 +849,7 @@ struct MW3DownloadSheet: View {
         return nil
     }
 
-    private static func freeSpaceBytes(for path: String) -> Int64? {
+    nonisolated private static func freeSpaceBytes(for path: String) -> Int64? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         var url = URL(fileURLWithPath: trimmed)

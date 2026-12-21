@@ -14,6 +14,48 @@ SIL_DD_X64_SHA256="3214b689564d73e9342a8a4aef693de6ad3d293801b0f300a4466f60ec75b
 SIL_DD_X64_BIN_SHA256="8433ea659f93fffb3c0da3400c2fd71393238db35d7780cf5a449fe8b8b10dba"
 
 SIL_DD_BIN=""
+SIL_DD_PREP_PID=""
+
+_sil_dd_test_override_allowed() {
+  # Test-only binary override is strictly isolated from production execution:
+  # requires explicit SIL_TEST_MODE=1, a non-empty override path, and an
+  # isolated non-production Siliconium home directory.
+  [ "${SIL_TEST_MODE:-0}" = "1" ] || return 1
+  [ -n "${SIL_DEPOTDOWNLOADER_TEST_BIN:-}" ] || return 1
+  local prod_home="$HOME/Library/Application Support/Siliconium"
+  [ -n "${home:-}" ] && [ "$home" != "$prod_home" ] || return 1
+  return 0
+}
+
+sil_dd_cleanup_prep() {
+  local pid=${SIL_DD_PREP_PID:-} i=0 dd_dir
+  SIL_DD_PREP_PID=""
+  if declare -F sil_curl_progress_cleanup >/dev/null 2>&1; then
+    sil_curl_progress_cleanup
+  fi
+  if [ -n "$pid" ]; then
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+        sleep 0.05
+        i=$((i + 1))
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+        i=0
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+          sleep 0.05
+          i=$((i + 1))
+        done
+      fi
+    fi
+    wait "$pid" 2>/dev/null || true
+  fi
+  if [ -n "${home:-}" ]; then
+    dd_dir=$(sil_dd_cache_dir)
+    rm -rf "$dd_dir/DepotDownloader.zip.part.$$" "$dd_dir/.stage.$$" "$dd_dir/.DepotDownloader.copy.$$" 2>/dev/null || true
+  fi
+}
 
 sil_dd_cache_dir() {
   printf '%s\n' "${SIL_DEPOTDOWNLOADER_DIR:-$home/cache/depotdownloader}"
@@ -43,7 +85,7 @@ sil_dd_verify_binary() {
 }
 
 sil_dd_bin_path() {
-  if [ -n "${SIL_DEPOTDOWNLOADER_TEST_BIN:-}" ]; then
+  if _sil_dd_test_override_allowed; then
     printf '%s\n' "$SIL_DEPOTDOWNLOADER_TEST_BIN"
     return 0
   fi
@@ -52,7 +94,7 @@ sil_dd_bin_path() {
 
 sil_dd_is_installed() {
   local bin arch bo7_bin
-  if [ -n "${SIL_DEPOTDOWNLOADER_TEST_BIN:-}" ]; then
+  if _sil_dd_test_override_allowed; then
     [ -f "$SIL_DEPOTDOWNLOADER_TEST_BIN" ] && [ ! -L "$SIL_DEPOTDOWNLOADER_TEST_BIN" ] && [ -x "$SIL_DEPOTDOWNLOADER_TEST_BIN" ]
     return $?
   fi
@@ -71,8 +113,8 @@ sil_dd_is_installed() {
 }
 
 sil_ensure_depotdownloader() {
-  local dd_dir dd_bin arch url sha bin_sha label exp_mb bo7_bin tmpcopy tmpzip stage got_sha
-  if [ -n "${SIL_DEPOTDOWNLOADER_TEST_BIN:-}" ]; then
+  local dd_dir dd_bin arch url sha bin_sha label exp_mb bo7_bin tmpcopy tmpzip stage got_sha dl_rc=0 ext_rc=0
+  if _sil_dd_test_override_allowed; then
     if [ -f "$SIL_DEPOTDOWNLOADER_TEST_BIN" ] && [ ! -L "$SIL_DEPOTDOWNLOADER_TEST_BIN" ] && [ -x "$SIL_DEPOTDOWNLOADER_TEST_BIN" ]; then
       SIL_DD_BIN="$SIL_DEPOTDOWNLOADER_TEST_BIN"
       return 0
@@ -149,10 +191,15 @@ sil_ensure_depotdownloader() {
       die "Could not download DepotDownloader from GitHub. Check your internet connection and try again."
     }
   else
-    curl -fSL --proto '=https' --proto-redir '=https' --retry 3 -o "$tmpzip" "$url" || {
+    curl -fSL --proto '=https' --proto-redir '=https' --retry 3 -o "$tmpzip" "$url" &
+    SIL_DD_PREP_PID=$!
+    dl_rc=0
+    wait "$SIL_DD_PREP_PID" || dl_rc=$?
+    SIL_DD_PREP_PID=""
+    if [ "$dl_rc" -ne 0 ]; then
       rm -f "$tmpzip"
       die "Could not download DepotDownloader from GitHub. Check your internet connection and try again."
-    }
+    fi
   fi
 
   step "Verifying DepotDownloader (SHA-256)"
@@ -164,7 +211,15 @@ sil_ensure_depotdownloader() {
 
   step "Extracting DepotDownloader"
   mkdir -p "$stage" || { rm -f "$tmpzip"; return 1; }
-  /usr/bin/ditto -x -k "$tmpzip" "$stage" || { rm -rf "$tmpzip" "$stage"; die "Could not extract DepotDownloader archive."; }
+  /usr/bin/ditto -x -k "$tmpzip" "$stage" &
+  SIL_DD_PREP_PID=$!
+  ext_rc=0
+  wait "$SIL_DD_PREP_PID" || ext_rc=$?
+  SIL_DD_PREP_PID=""
+  if [ "$ext_rc" -ne 0 ]; then
+    rm -rf "$tmpzip" "$stage"
+    die "Could not extract DepotDownloader archive."
+  fi
   rm -f "$tmpzip"
 
   if [ ! -f "$stage/DepotDownloader" ] || [ -L "$stage/DepotDownloader" ]; then
