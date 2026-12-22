@@ -1,0 +1,374 @@
+--- a/dlls/winemac.drv/cocoa_event.h
++++ b/dlls/winemac.drv/cocoa_event.h
+@@ -54,6 +54,7 @@
+     - (void) postEvent:(macdrv_event*)inEvent;
+     - (void) discardEventsMatchingMask:(macdrv_event_mask)mask forWindow:(NSWindow*)window;
+     - (void) discardEventsPassingTest:(BOOL (^)(macdrv_event* event))block;
++    - (BOOL) discardPendingDisplaysChanged;
+ 
+     - (BOOL) query:(macdrv_query*)query timeout:(NSTimeInterval)timeout flags:(NSUInteger)flags;
+     - (BOOL) query:(macdrv_query*)query timeout:(NSTimeInterval)timeout;
+--- a/dlls/winemac.drv/cocoa_event.m
++++ b/dlls/winemac.drv/cocoa_event.m
+@@ -318,6 +318,29 @@
+         }];
+     }
+ 
++    - (BOOL) discardPendingDisplaysChanged
++    {
++        __block BOOL hadActivating = FALSE;
++        NSIndexSet* indexes;
++
++        [eventsLock lock];
++
++        indexes = [events indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL *stop){
++            macdrv_event* event = ((MacDrvEvent*)obj)->event;
++            if (event->type == DISPLAYS_CHANGED)
++            {
++                if (event->deliver > 0 && event->displays_changed.activating)
++                    hadActivating = TRUE;
++                return TRUE;
++            }
++            return FALSE;
++        }];
++        [events removeObjectsAtIndexes:indexes];
++
++        [eventsLock unlock];
++        return hadActivating;
++    }
++
+     - (BOOL) query:(macdrv_query*)query timeout:(NSTimeInterval)timeout flags:(NSUInteger)flags
+     {
+         int type;
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -19,6 +19,9 @@
+  */
+ 
+ #include <limits.h>
++#include <math.h>
++#include <stdint.h>
++#include <string.h>
+ #include <IOKit/hid/IOHIDManager.h>
+ #import "cocoa_app.h"
+ #import "cocoa_cursorclipping.h"
+@@ -153,12 +156,14 @@
+ 
+ static pthread_mutex_t sil_latency_activity_lock = PTHREAD_MUTEX_INITIALIZER;
+ static id sil_latency_critical_activity;
++static uint64_t sil_latency_critical_gen;
+ 
+ static void sil_set_latency_critical(BOOL active)
+ {
+     id toEnd = nil;
+ 
+     pthread_mutex_lock(&sil_latency_activity_lock);
++    sil_latency_critical_gen++;
+     if (active && !enable_app_nap)
+     {
+         if (!sil_latency_critical_activity)
+@@ -180,6 +185,189 @@
+     }
+ }
+ 
++/* Keep NSActivityLatencyCritical active across the deactivate/hide XPC
++ * transition (~500 ms retry window + [NSApp hide:] orderOut) so AppKit
++ * deactivation/IMK/SkyLight calls do not stall the Main Thread and block
++ * synchronous OnMainThread focus calls. */
++static void sil_defer_end_latency_critical(uint64_t delay_ms)
++{
++    uint64_t gen;
++
++    pthread_mutex_lock(&sil_latency_activity_lock);
++    if (!sil_latency_critical_activity)
++    {
++        pthread_mutex_unlock(&sil_latency_activity_lock);
++        return;
++    }
++    gen = ++sil_latency_critical_gen;
++    pthread_mutex_unlock(&sil_latency_activity_lock);
++
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay_ms * NSEC_PER_MSEC)),
++                   dispatch_get_main_queue(), ^{
++        id toEnd = nil;
++
++        if ([NSApp isActive]) return;
++        pthread_mutex_lock(&sil_latency_activity_lock);
++        if (sil_latency_critical_gen == gen && sil_latency_critical_activity)
++        {
++            toEnd = sil_latency_critical_activity;
++            sil_latency_critical_activity = nil;
++        }
++        pthread_mutex_unlock(&sil_latency_activity_lock);
++
++        if (toEnd)
++        {
++            [[NSProcessInfo processInfo] endActivity:toEnd];
++            [toEnd release];
++        }
++    });
++}
++
++/* Siliconium (SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED=1 restores stock behavior):
++ * Suppress no-op DISPLAYS_CHANGED storms on Cmd+Tab when hardware display
++ * topology/modes/scales did not change (e.g. Dock/Menu Bar presentation
++ * toggles mutating only NSScreen.visibleFrame, or unconditional activation
++ * synthesis), preventing multi-second __wine_display_device_init mutex +
++ * wineserver registry + WM_DISPLAYCHANGE HWND_BROADCAST stalls across Wine
++ * processes. */
++static BOOL sil_always_displays_changed(void)
++{
++    static dispatch_once_t once;
++    static BOOL always;
++
++    dispatch_once(&once, ^{
++        const char *value = getenv("SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED");
++        always = value && !strcmp(value, "1");
++    });
++    return always;
++}
++
++#define SIL_MAX_FINGERPRINT_DISPLAYS 32
++
++struct sil_display_entry
++{
++    CGDirectDisplayID id;
++    CGDirectDisplayID mirrors;
++    int32_t bounds_x;
++    int32_t bounds_y;
++    int32_t bounds_w;
++    int32_t bounds_h;
++    int32_t rotation_deg;
++    int32_t mode_id;
++    uint32_t mode_w;
++    uint32_t mode_h;
++    uint32_t pixel_w;
++    uint32_t pixel_h;
++    uint32_t refresh_mhz;
++    uint32_t io_flags;
++    uint32_t backing_scale_x100;
++};
++
++struct sil_display_fingerprint
++{
++    uint32_t count;
++    uint32_t retina_flag;
++    struct sil_display_entry entries[SIL_MAX_FINGERPRINT_DISPLAYS];
++};
++
++static BOOL sil_has_display_fingerprint;
++static struct sil_display_fingerprint sil_last_display_fingerprint;
++
++static BOOL sil_capture_display_fingerprint(struct sil_display_fingerprint *out)
++{
++    uint32_t total = 0, count = 0, i;
++    CGDirectDisplayID ids[SIL_MAX_FINGERPRINT_DISPLAYS];
++    NSArray<NSScreen*>* screens;
++
++    memset(out, 0, sizeof(*out));
++
++    if (CGGetActiveDisplayList(0, NULL, &total) != kCGErrorSuccess ||
++        total == 0 || total > SIL_MAX_FINGERPRINT_DISPLAYS)
++        return FALSE;
++
++    if (CGGetActiveDisplayList(total, ids, &count) != kCGErrorSuccess ||
++        count == 0 || count > SIL_MAX_FINGERPRINT_DISPLAYS)
++        return FALSE;
++
++    screens = [NSScreen screens];
++    out->count = count;
++    out->retina_flag = retina_on ? 1 : 0;
++
++    for (i = 0; i < count; i++)
++    {
++        CGDirectDisplayID did = ids[i];
++        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
++        struct sil_display_entry *e = &out->entries[i];
++        CGRect bounds;
++        double refresh;
++
++        if (!mode)
++            return FALSE;
++
++        bounds = CGDisplayBounds(did);
++        refresh = CGDisplayModeGetRefreshRate(mode);
++
++        e->id = did;
++        e->mirrors = CGDisplayMirrorsDisplay(did);
++        e->bounds_x = (int32_t)llround(bounds.origin.x);
++        e->bounds_y = (int32_t)llround(bounds.origin.y);
++        e->bounds_w = (int32_t)llround(bounds.size.width);
++        e->bounds_h = (int32_t)llround(bounds.size.height);
++        e->rotation_deg = (int32_t)llround(CGDisplayRotation(did));
++        e->mode_id = CGDisplayModeGetIODisplayModeID(mode);
++        e->mode_w = (uint32_t)CGDisplayModeGetWidth(mode);
++        e->mode_h = (uint32_t)CGDisplayModeGetHeight(mode);
++        e->pixel_w = (uint32_t)CGDisplayModeGetPixelWidth(mode);
++        e->pixel_h = (uint32_t)CGDisplayModeGetPixelHeight(mode);
++        e->refresh_mhz = (refresh > 0.0 && refresh < 100000.0) ? (uint32_t)llround(refresh * 1000.0) : 0;
++        e->io_flags = CGDisplayModeGetIOFlags(mode);
++        CGDisplayModeRelease(mode);
++
++        for (NSScreen *screen in screens)
++        {
++            NSNumber *num = [[screen deviceDescription] objectForKey:@"NSScreenNumber"];
++            if (num && [num unsignedIntValue] == did)
++            {
++                CGFloat scale = [screen backingScaleFactor];
++                e->backing_scale_x100 = (scale > 0.0 && scale < 100.0) ? (uint32_t)llround(scale * 100.0) : 0;
++                break;
++            }
++        }
++    }
++
++    return TRUE;
++}
++
++static void sil_seed_display_fingerprint(void)
++{
++    struct sil_display_fingerprint fp;
++
++    if (sil_capture_display_fingerprint(&fp))
++    {
++        sil_last_display_fingerprint = fp;
++        sil_has_display_fingerprint = TRUE;
++    }
++}
++
++static BOOL sil_display_state_changed(void)
++{
++    struct sil_display_fingerprint fp;
++
++    if (!sil_capture_display_fingerprint(&fp))
++    {
++        sil_has_display_fingerprint = FALSE;
++        return TRUE;
++    }
++    if (!sil_has_display_fingerprint ||
++        memcmp(&fp, &sil_last_display_fingerprint, sizeof(fp)) != 0)
++    {
++        sil_last_display_fingerprint = fp;
++        sil_has_display_fingerprint = TRUE;
++        return TRUE;
++    }
++    return FALSE;
++}
++
+ /* The game paints the whole display, so keep the Dock and the menu bar out of
+  * the way: with a window that covers the screen but is not captured (BO2's
+  * menus or any borderless fullscreen game), taking the pointer to the top or
+@@ -524,6 +712,7 @@
+             }
+ 
+             keyboardType = LMGetKbdType();
++            sil_seed_display_fingerprint();
+ 
+             if ([NSApp isActive])
+                 [self applicationDidBecomeActive:nil];
+@@ -1200,17 +1389,28 @@
+     {
+         macdrv_event* event;
+         WineEventQueue* queue;
++        BOOL effectiveActivating = activating;
+ 
+         event = macdrv_create_event(DISPLAYS_CHANGED, nil);
+-        event->displays_changed.activating = activating;
+-
++
+         [eventQueuesLock lock];
++
++        if (!sil_always_displays_changed())
++        {
++            for (queue in eventQueues)
++            {
++                if ([queue discardPendingDisplaysChanged])
++                    effectiveActivating = TRUE;
++            }
++        }
++
++        event->displays_changed.activating = effectiveActivating;
+ 
+         // If we're activating, then we just need one of our threads to get the
+         // event, so it can send it directly to the desktop window.  Otherwise,
+         // we need all of the threads to get it because we don't know which owns
+         // the desktop window and only that one will do anything with it.
+-        if (activating) event->deliver = 1;
++        if (effectiveActivating) event->deliver = 1;
+ 
+         for (queue in eventQueues)
+             [queue postEvent:event];
+@@ -3175,10 +3372,14 @@
+         // This can lead them to refuse to draw or acknowledge clicks in certain
+         // portions of their windows.
+         //
+-        // To solve this, we synthesize a displays-changed event whenever we're
+-        // activated.  This will provoke a re-synchronization of Wine's notion of
+-        // the desktop rect with the actual state.
+-        [self sendDisplaysChanged:TRUE];
++        // To solve this, we synthesize a displays-changed event on activation
++        // only when hardware display topology/modes/scales actually changed
++        // (or latent modes were just realized).  Skipping no-op notifications
++        // avoids multi-second multi-process display-device rebuild storms on
++        // Cmd+Tab.
++        BOOL displayChanged = sil_display_state_changed();
++        if (sil_always_displays_changed() || [modesToRealize count] > 0 || displayChanged)
++            [self sendDisplaysChanged:TRUE];
+ 
+         // The cursor probably moved while we were inactive.  Accumulated mouse
+         // movement deltas are invalidated.  Make sure the next mouse move event
+@@ -3196,14 +3397,19 @@
+ 
+     - (void)applicationDidChangeScreenParameters:(NSNotification *)notification
+     {
++        BOOL displayChanged = sil_display_state_changed();
++
+         primaryScreenHeightValid = FALSE;
+-        [self sendDisplaysChanged:FALSE];
+-        [self adjustWindowLevels];
++        if (sil_always_displays_changed() || displayChanged)
++        {
++            [self sendDisplaysChanged:FALSE];
+ 
+-        // When the display configuration changes, the cursor position may jump.
+-        // Accumulated mouse movement deltas are invalidated.  Make sure the next
+-        // mouse move event starts over from an absolute baseline.
+-        forceNextMouseMoveAbsolute = TRUE;
++            // When the display configuration changes, the cursor position may jump.
++            // Accumulated mouse movement deltas are invalidated.  Make sure the next
++            // mouse move event starts over from an absolute baseline.
++            forceNextMouseMoveAbsolute = TRUE;
++        }
++        [self adjustWindowLevels];
+     }
+ 
+     - (void)applicationDidResignActive:(NSNotification *)notification
+@@ -3234,9 +3440,6 @@
+         if (use_transparent_cursor()) [self updateCursor:FALSE];
+         [self releaseMouseCapture];
+ 
+-        if (!temporarilyIgnoreResignEventsForDialog && sil_focus_latency_critical_enabled())
+-            sil_set_latency_critical(FALSE);
+-
+         if (hide_on_deactivate() && !temporarilyIgnoreResignEventsForDialog && !overlay)
+         {
+             if (front && ![front isEqual:[NSRunningApplication currentApplication]])
+@@ -3244,6 +3447,9 @@
+             if (sil_active_since && CFAbsoluteTimeGetCurrent() - sil_active_since >= 3.0)
+                 sil_hide_if_other_app_in_front(5);
+         }
++
++        if (!temporarilyIgnoreResignEventsForDialog && sil_focus_latency_critical_enabled())
++            sil_defer_end_latency_critical(600);
+     }
+ 
+     - (void) applicationDidUnhide:(NSNotification*)aNotification
+@@ -3322,6 +3528,9 @@
+     {
+         macdrv_event* event;
+ 
++        if (sil_focus_latency_critical_enabled())
++            sil_set_latency_critical(TRUE);
++
+         /* (before the event: the game's thread restores its window at once) */
+         sil_left_by_player = FALSE;
+         event = macdrv_create_event(APP_ACTIVATED, nil);

@@ -2683,13 +2683,11 @@ final class AppState: ObservableObject {
                 }
                 return
             }
-            let exe: String
-            switch (title.id, mode.id, effectiveModId) {
-            case ("iw", _, "iw7mod"): exe = "iw7-mod.exe"
-            case ("cod4", "sp", "iw3spmod"): exe = "iw3sp_mod.exe"
-            case ("bo2", "sp", "t6spmod"): exe = "T6SP-Mod.exe"
-            default: exe = mode.exe
-            }
+            let steamFolderURL = self.steamLibrary[title.id]
+                .flatMap { $0.folder.isEmpty ? nil : URL(fileURLWithPath: $0.folder) }
+            let exe = Self.watchedClassicExecutable(titleId: title.id, modeId: mode.id,
+                                                    modId: effectiveModId, fallbackExe: mode.exe,
+                                                    in: steamFolderURL)
             self.runScript("launch.sh", ["steam", "\(title.id)-\(mode.id)"], title: "Loading…", env: env,
                       gameWindow: .init(executable: exe, acceptsFullscreenWindows: title.id == "ghosts" || title.id == "aw" || title.id == "iw" || title.id == "mwr",
                                         acceptsRaisedWindows: title.id == "cod1" || title.id == "uo" || title.id == "cod2" || title.id == "wwii")) { [weak self] in
@@ -3277,6 +3275,27 @@ final class AppState: ObservableObject {
         return nil
     }
 
+    nonisolated static func watchedClassicExecutable(titleId: String, modeId: String,
+                                                     modId: String?, fallbackExe: String,
+                                                     in folder: URL?) -> String {
+        if titleId == "mw2r" { return "h2-mod.exe" }
+        switch (titleId, modeId, modId) {
+        case ("iw", _, "iw7mod"): return "iw7-mod.exe"
+        case ("cod4", "sp", "iw3spmod"): return "iw3sp_mod.exe"
+        case ("bo2", "sp", "t6spmod"): return "T6SP-Mod.exe"
+        case ("mw3", "sp", "iwpad"):
+            if let folder, resolveEntryCaseInsensitive("iw5-mod.exe", in: folder) != nil {
+                return "iw5-mod.exe"
+            }
+        case ("mw2", "sp", "iwpad"), ("mw2", "sp", "mw2enhanced_iwpad"):
+            if let folder, resolveEntryCaseInsensitive("iw4x-sp.exe", in: folder) != nil {
+                return "iw4x-sp.exe"
+            }
+        default: break
+        }
+        return fallbackExe
+    }
+
     nonisolated static func resolveOwnExecutable(_ title: OwnGameTitle, in url: URL) -> String? {
         for candidate in title.candidateExes {
             if let found = resolveEntryCaseInsensitive(candidate, in: url) {
@@ -3570,13 +3589,13 @@ final class AppState: ObservableObject {
             if title.id == "waw", activeMode.id == "sp", effectiveModId == "iwpad" {
                 env["WAW_IWPAD_ICONS"] = BluetoothControllerAccess.wawButtonIcons(preference: self.settings["WAW_IWPAD_ICONS"])
             }
+            let ownFolderURL = self.ownFolder(for: title)
             let resolvedExe: String
             if let overrideMode {
                 resolvedExe = overrideMode.exe
             } else {
-                resolvedExe = self.ownFolder(for: title).flatMap { Self.resolveOwnExecutable(title, in: $0) } ?? title.mode.exe
+                resolvedExe = ownFolderURL.flatMap { Self.resolveOwnExecutable(title, in: $0) } ?? title.mode.exe
             }
-            let exe: String
             if title.id == "mw19" {
                 self.runScript("launch.sh", ["own", "mw19-play"], title: "Opening Call of Duty: Modern Warfare…", env: env,
                           gameWindow: .init(executable: "ModernWarfare.exe", isMW19Native: true,
@@ -3609,15 +3628,9 @@ final class AppState: ObservableObject {
                 }
                 return
             }
-            if title.id == "mw2r" {
-                exe = "h2-mod.exe"
-            } else {
-                switch (activeMode.id, effectiveModId) {
-                case ("sp", "iw3spmod"): exe = "iw3sp_mod.exe"
-                case ("sp", "t6spmod"): exe = "T6SP-Mod.exe"
-                default: exe = resolvedExe
-                }
-            }
+            let exe = Self.watchedClassicExecutable(titleId: title.id, modeId: activeMode.id,
+                                                    modId: effectiveModId, fallbackExe: resolvedExe,
+                                                    in: ownFolderURL)
             self.runScript("launch.sh", ["own", "\(title.id)-\(activeMode.id)"], title: "Loading…", env: env,
                       gameWindow: .init(executable: exe,
                                         acceptsFullscreenWindows: title.id == "ghosts" || title.id == "aw" || title.id == "mwr" || title.id == "mw2r",
@@ -4095,7 +4108,7 @@ final class AppState: ObservableObject {
     nonisolated static var engineRunning: Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-if", #"codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp(_s)?\.exe|cod2mp_s\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|cod4x18_dedrun\.exe|codwaw\.exe|codwawmp\.exe|t4mp\.exe|t4sp\.exe|iw4sp\.exe|iw4mp\.exe|iw4x(-launcher)?\.exe|blackops\.exe|blackopsmp\.exe|t5mp\.exe|t5sp\.exe|iw5sp\.exe|iw5mp\.exe|t6sp\.exe|t6sp-mod\.exe|t6mp\.exe|t6zm\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|modlauncher\.exe|iw7_ship\.exe|iw7-mod\.exe|cb-launcher\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|blackops4\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|h2-mod\.exe|modernwarfare\.exe([[:space:]]|$)|blackopscoldwar\.exe|t9modmanager\.exe|sp24-cod\.exe|kronoslauncher\.exe|cod25-cod\.exe|metalsharp-apps/kronos-bo7|sp26-cod\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe"#]
+        p.arguments = ["-if", #"codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp(_s)?\.exe|cod2mp_s\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|cod4x18_dedrun\.exe|codwaw\.exe|codwawmp\.exe|t4mp\.exe|t4sp\.exe|iw4sp\.exe|iw4mp\.exe|iw4x(-sp|-launcher)?\.exe|blackops\.exe|blackopsmp\.exe|t5mp\.exe|t5sp\.exe|iw5sp\.exe|iw5-mod\.exe|iw5mp\.exe|t6sp\.exe|t6sp-mod\.exe|t6mp\.exe|t6zm\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|modlauncher\.exe|iw7_ship\.exe|iw7-mod\.exe|cb-launcher\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|blackops4\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|h2-mod\.exe|modernwarfare\.exe([[:space:]]|$)|blackopscoldwar\.exe|t9modmanager\.exe|sp24-cod\.exe|kronoslauncher\.exe|cod25-cod\.exe|metalsharp-apps/kronos-bo7|sp26-cod\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe"#]
         p.standardOutput = FileHandle.nullDevice
         guard ProcessOutput.runAndWait(p) else { return false }
         return p.terminationStatus == 0

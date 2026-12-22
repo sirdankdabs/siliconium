@@ -111,7 +111,7 @@ let resident: Process? = {
     return (try? helper.run()) != nil ? helper : nil
 }()
 
-@MainActor func restoreOnActivation() {
+let restoreOnActivation: @MainActor @Sendable () -> Void = {
     pending?.cancel()
     let work = DispatchWorkItem {
         guard workspace.frontmostApplication?.processIdentifier == gamePID else { return }
@@ -207,11 +207,87 @@ let gameCoversScreen: @MainActor @Sendable () -> Bool = {
     return false
 }
 
+/// Live frontmost PID via Process Manager (uncached), falling back to NSWorkspace.
+let liveFrontmostPID: () -> pid_t? = {
+    typealias GetFront = @convention(c) (UnsafeMutablePointer<UInt32>) -> Int32
+    typealias GetPID = @convention(c) (UnsafePointer<UInt32>, UnsafeMutablePointer<pid_t>) -> Int32
+    let pFront = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "GetFrontProcess")
+    let pPID = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "GetProcessPID")
+    guard let pFront, let pPID else {
+        return { workspace.frontmostApplication?.processIdentifier }
+    }
+    let getFront = unsafeBitCast(pFront, to: GetFront.self)
+    let getPID = unsafeBitCast(pPID, to: GetPID.self)
+    return {
+        var psn: [UInt32] = [0, 0]
+        var pid: pid_t = 0
+        if getFront(&psn) == 0 && getPID(&psn, &pid) == 0 && pid > 0 { return pid }
+        return workspace.frontmostApplication?.processIdentifier
+    }
+}()
+
+/// Inspect on-screen normal windows (layer 0) belonging to `pid`.
+/// Returns `(frontWid, wantedValid)` where `frontWid` is the top normal window
+/// (preferring >= 50x50) and `wantedValid` is true iff `wantedWid != 0` is
+/// still on-screen, layer 0, and owned by `pid`.
+@Sendable func inspectWindowsForPID(_ pid: pid_t, wantedWid: CGWindowID = 0) -> (frontWid: CGWindowID, wantedValid: Bool) {
+    guard pid > 0,
+          let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return (0, false)
+    }
+    var frontLarge: CGWindowID = 0
+    var fallback: CGWindowID = 0
+    var wantedValid = false
+    for info in list {
+        guard (info[kCGWindowOwnerPID as String] as? Int32) == pid else { continue }
+        let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+        guard layer == 0,
+              let wid = info[kCGWindowNumber as String] as? UInt32, wid != 0 else { continue }
+        if wantedWid != 0 && wid == wantedWid {
+            wantedValid = true
+        }
+        if frontLarge == 0 {
+            if let bounds = info[kCGWindowBounds as String] as? [String: Any],
+               let width = bounds["Width"] as? Double, let height = bounds["Height"] as? Double,
+               width >= 50.0, height >= 50.0 {
+                frontLarge = wid
+            }
+            if fallback == 0 { fallback = wid }
+        }
+        if frontLarge != 0 && (wantedWid == 0 || wantedValid) {
+            break
+        }
+    }
+    return (frontLarge != 0 ? frontLarge : fallback, wantedValid)
+}
+
+/// Top on-screen normal window (layer 0) belonging to `pid`, or 0 if none.
+@Sendable func frontWindowForPID(_ pid: pid_t) -> CGWindowID {
+    inspectWindowsForPID(pid).frontWid
+}
+
+/// WindowServer's own "make this the front process" (what a click on the
+/// window does); answers nil when the private functions are not there.
+let setFrontProcess: (pid_t, CGWindowID) -> Int32? = {
+    typealias PSNForPID = @convention(c) (pid_t, UnsafeMutablePointer<UInt32>) -> Int32
+    typealias SetFront = @convention(c) (UnsafeMutablePointer<UInt32>, UInt32, UInt32) -> Int32
+    let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    guard let p = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "GetProcessForPID"),   // RTLD_DEFAULT
+          let f = sky.flatMap({ dlsym($0, "_SLPSSetFrontProcessWithOptions") }) else { return { _, _ in nil } }
+    let psnForPID = unsafeBitCast(p, to: PSNForPID.self), setFront = unsafeBitCast(f, to: SetFront.self)
+    return { pid, window in
+        var psn: [UInt32] = [0, 0]   // ProcessSerialNumber (high, low)
+        guard psnForPID(pid, &psn) == 0 else { return nil }
+        return setFront(&psn, window, 0x200)   // kCPSUserGenerated
+    }
+}()
+
 // The game has been the active app at least once (its first frames drawn)
 var wasFront = false
 var isFront = false
 var lastFrontAt: Date?
 var pendingHide: DispatchWorkItem?
+var hideRestoreGen: UInt64 = 0
 // SIL_RESTORE_GAMMA_ON_DEACTIVATE=1 (Call of Duty 1 / United Offensive):
 // id Tech 3 sets a ~2x overbright hardware gamma ramp via SetDeviceGammaRamp
 // once at startup. Without display capture (CaptureDisplaysForFullscreen=n),
@@ -221,12 +297,45 @@ var pendingHide: DispatchWorkItem?
 // winemac's SIL_REAPPLY_GAMMA=1 re-applies the game's ramp on Cmd-Tab back.
 let restoreGammaOnDeactivate = ProcessInfo.processInfo.environment["SIL_RESTORE_GAMMA_ON_DEACTIVATE"] == "1"
 let hideOnDeactivate = ProcessInfo.processInfo.environment["SIL_HIDE_ON_DEACTIVATE"] != "0"
+let preserveHideFocus = ProcessInfo.processInfo.environment["SIL_WINEMAC_PRESERVE_HIDE_FOCUS"] != "0"
 var gammaRestored = false
+
+let restoreTargetFocusIfHijacked: @MainActor @Sendable (pid_t, CGWindowID, UInt64, UInt32, UInt32, UInt32, Bool) -> Void = {
+    targetPID, targetWid, gen, keyDown0, lMouse0, rMouse0, forceReassert in
+    guard targetPID > 0, targetPID != gamePID, hideRestoreGen == gen, !isFront else { return }
+    guard let game = NSRunningApplication(processIdentifier: gamePID), !game.isActive, game.isHidden else { return }
+    guard !isScreenCaptureActive() else { return }
+    if CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown) != lMouse0
+        || CGEventSource.counterForEventType(.combinedSessionState, eventType: .rightMouseDown) != rMouse0
+        || CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown) != keyDown0 {
+        return
+    }
+    if CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand) { return }
+    guard let target = NSRunningApplication(processIdentifier: targetPID),
+          !target.isTerminated, !target.isHidden,
+          target.activationPolicy == .regular else { return }
+    let frontPID = liveFrontmostPID() ?? 0
+    if frontPID == gamePID { return }
+    if frontPID != targetPID {
+        let nowFront = frontPID > 0 ? NSRunningApplication(processIdentifier: frontPID) : workspace.frontmostApplication
+        if let nowFront, isSystemOverlay(nowFront) { return }
+    }
+    let (frontWid, targetWidValid) = inspectWindowsForPID(targetPID, wantedWid: targetWid)
+    let preferredWid = (targetWid != 0 && targetWidValid) ? targetWid : frontWid
+    if !forceReassert && frontPID == targetPID && (preferredWid == 0 || frontWid == preferredWid) {
+        return
+    }
+    if setFrontProcess(targetPID, preferredWid) != 0 {
+        _ = target.activate(options: [])
+    }
+}
+
 let updateVisibility: @MainActor @Sendable () -> Void = {
     let front = workspace.frontmostApplication
     if front?.processIdentifier == gamePID {
         pendingHide?.cancel()
         pendingHide = nil
+        hideRestoreGen &+= 1
         if !isFront {
             isFront = true
             lastFrontAt = Date()
@@ -266,7 +375,8 @@ let updateVisibility: @MainActor @Sendable () -> Void = {
             let work = DispatchWorkItem {
                 MainActor.assumeIsolated {
                     pendingHide = nil
-                    let currentFront = workspace.frontmostApplication
+                    let currentFront = liveFrontmostPID().flatMap { NSRunningApplication(processIdentifier: $0) }
+                        ?? workspace.frontmostApplication
                     if currentFront?.processIdentifier == gamePID
                         || isSystemOverlay(currentFront)
                         || isScreenCaptureActive() {
@@ -275,7 +385,24 @@ let updateVisibility: @MainActor @Sendable () -> Void = {
                     if hideOnDeactivate && gameCoversScreen(),
                        let game = NSRunningApplication(processIdentifier: gamePID),
                        !game.isActive, !game.isHidden {
+                        let targetPID = currentFront?.processIdentifier ?? 0
+                        let targetWid = preserveHideFocus ? frontWindowForPID(targetPID) : 0
+                        let keyDown0 = preserveHideFocus ? CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown) : 0
+                        let lMouse0 = preserveHideFocus ? CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown) : 0
+                        let rMouse0 = preserveHideFocus ? CGEventSource.counterForEventType(.combinedSessionState, eventType: .rightMouseDown) : 0
+                        hideRestoreGen &+= 1
+                        let gen = hideRestoreGen
                         _ = game.hide()
+                        if preserveHideFocus && targetPID > 0 && targetPID != gamePID {
+                            restoreTargetFocusIfHijacked(targetPID, targetWid, gen, keyDown0, lMouse0, rMouse0, true)
+                            for delayMs in [15, 60, 150] {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) {
+                                    MainActor.assumeIsolated {
+                                        restoreTargetFocusIfHijacked(targetPID, targetWid, gen, keyDown0, lMouse0, rMouse0, false)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -322,21 +449,6 @@ func gameWindowOnScreen() -> (CGWindowID, Bool)? {
     return fallback.map { ($0, true) }
 }
 func say(_ text: String) { FileHandle.standardOutput.write(Data("Siliconium: \(text)\n".utf8)) }
-/// WindowServer's own "make this the front process" (what a click on the
-/// game's window does); answers nil when the private functions are not there.
-let setFrontProcess: (pid_t, CGWindowID) -> Int32? = {
-    typealias PSNForPID = @convention(c) (pid_t, UnsafeMutablePointer<UInt32>) -> Int32
-    typealias SetFront = @convention(c) (UnsafeMutablePointer<UInt32>, UInt32, UInt32) -> Int32
-    let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
-    guard let p = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "GetProcessForPID"),   // RTLD_DEFAULT
-          let f = sky.flatMap({ dlsym($0, "_SLPSSetFrontProcessWithOptions") }) else { return { _, _ in nil } }
-    let psnForPID = unsafeBitCast(p, to: PSNForPID.self), setFront = unsafeBitCast(f, to: SetFront.self)
-    return { pid, window in
-        var psn: [UInt32] = [0, 0]   // ProcessSerialNumber (high, low)
-        guard psnForPID(pid, &psn) == 0 else { return nil }
-        return setFront(&psn, window, 0x200)   // kCPSUserGenerated
-    }
-}()
 let frontFrom = (ProcessInfo.processInfo.environment["SIL_FOCUS_FROM"] ?? "").split(separator: ":").map { $0.lowercased() }
 var frontTries = 0
 var frontFirstFrom = ""

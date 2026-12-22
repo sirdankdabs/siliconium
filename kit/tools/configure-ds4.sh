@@ -60,3 +60,31 @@ configure_ds4_xinput() {
     return 1
   fi
 }
+
+# Log a concise, privacy-safe 1-line controller preflight summary into a game
+# session log using SIL_INPUT_MONITORING / SIL_CONTROLLERS passed by the app.
+sil_log_controller_preflight() {   # <log> <pad_mode> [mod_name]
+  local log=$1 pad=${2:-native} mod=${3:-none} im ctrls
+  [ -n "$log" ] || return 0
+  case "${SIL_INPUT_MONITORING:-}" in
+    0|1) im=$SIL_INPUT_MONITORING ;;
+    *)   im=unknown ;;
+  esac
+  ctrls=${SIL_CONTROLLERS:-}
+  ctrls=${ctrls//$'\r'/}
+  ctrls=${ctrls//$'\n'/ }
+  ctrls=${ctrls//$'\t'/ }
+  ctrls=${ctrls// /_}
+  [ -n "$ctrls" ] || ctrls=none
+  printf 'Siliconium: controller preflight (input_mon=%s controllers=%s pad=%s mod=%s)\n' \
+    "$im" "$ctrls" "$pad" "$mod" >> "$log"
+  # Match only the structured transport field emitted by Swift's
+  # ControllerDiagnostics.summary (e.g. DualSense(054c:0ce6,BT,tcc=1)), never
+  # product-name substrings like "BT" or "Bluetooth" on wired USB devices.
+  if [ "$im" = 0 ]; then
+    case "$ctrls" in
+      *,BT,tcc=*|*,BT\)*)
+        printf '%s\n' 'Siliconium: Bluetooth controller detected without macOS Input Monitoring; remove and re-add Siliconium in System Settings -> Privacy & Security -> Input Monitoring (wired USB works without it).' >> "$log" ;;
+    esac
+  fi
+}

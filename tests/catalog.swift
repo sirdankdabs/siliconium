@@ -368,6 +368,24 @@ struct CatalogTests {
         precondition(bo2SteamXAudio != nil && bo2SteamXAudio!.title.contains("Campaign"))
         let bo2PlutXAudio = Patch.for(.bo2).first(where: { $0.key == "BO2_XAUDIO" })
         precondition(bo2PlutXAudio != nil && bo2PlutXAudio!.info.contains("Campaign"))
+        // WAW_XAUDIO parity across Plutonium WaW, Steam WaW, and Own Files WaW.
+        let wawPlutXAudio = Patch.for(.waw).first(where: { $0.key == "WAW_XAUDIO" })
+        precondition(wawPlutXAudio != nil && wawPlutXAudio!.defaultOn
+                     && wawPlutXAudio!.offValue == "0" && wawPlutXAudio!.onValue == "1"
+                     && wawPlutXAudio!.title == "Original music & sound fix (XAudio2 2.0)")
+        precondition(!Patch.for(.bo1).contains(where: { $0.key == "WAW_XAUDIO" }))
+        precondition(!Patch.for(.bo2).contains(where: { $0.key == "WAW_XAUDIO" }))
+        for offline in [false, true] {
+            let wawTitleXAudio = SteamTitlePatch.forTitle("waw", isOffline: offline).first(where: { $0.key == "WAW_XAUDIO" })
+            precondition(wawTitleXAudio != nil && wawTitleXAudio!.defaultOn
+                         && wawTitleXAudio!.title == wawPlutXAudio!.title)
+        }
+        var wawAudioSettings: [String: String] = [:]
+        precondition(wawPlutXAudio!.isEnabled(in: wawAudioSettings))
+        wawPlutXAudio!.apply(false, to: &wawAudioSettings)
+        precondition(wawAudioSettings["WAW_XAUDIO"] == "0" && !wawPlutXAudio!.isEnabled(in: wawAudioSettings))
+        wawPlutXAudio!.apply(true, to: &wawAudioSettings)
+        precondition(wawAudioSettings["WAW_XAUDIO"] == nil && wawPlutXAudio!.isEnabled(in: wawAudioSettings))
         mwPrefs.metal = "0"
         mwPrefs.metalFX = "0"
         mwPrefs.save(to: &mwSettings, warzone: false)
@@ -538,11 +556,33 @@ struct CatalogTests {
         precondition((try? IW8GraphicsConfigStore.transform(origCfg + origCfg)) == nil)
     }
 
+    static func checkOwnFilesBannerAndWatcher() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let ownViews = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/OwnFilesViews.swift"), encoding: .utf8)
+        precondition(!ownViews.contains("hasCrossArchFolder"))
+        precondition(!ownViews.contains("MW4, BO6 and Cold War"))
+        precondition(!ownViews.contains("MW4, BO6 or Cold War"))
+        precondition(ownViews.contains("BluetoothControllerBanner"))
+        precondition(ownViews.contains("all games"))
+        precondition(ownViews.contains("System Settings → Privacy & Security → Input Monitoring"))
+        precondition(ownViews.contains("“−”") && ownViews.contains("“+”"))
+
+        let model = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/Model.swift"), encoding: .utf8)
+        precondition(model.contains("func watchedClassicExecutable("))
+        precondition(model.contains("case (\"mw3\", \"sp\", \"iwpad\"):"))
+        precondition(model.contains("resolveEntryCaseInsensitive(\"iw5-mod.exe\", in: folder)"))
+        precondition(model.contains("case (\"mw2\", \"sp\", \"iwpad\"), (\"mw2\", \"sp\", \"mw2enhanced_iwpad\"):"))
+        precondition(model.contains("resolveEntryCaseInsensitive(\"iw4x-sp.exe\", in: folder)"))
+        precondition(model.contains(#"iw4x(-sp|-launcher)?\.exe"#))
+        precondition(model.contains(#"iw5-mod\.exe"#))
+    }
+
     static func main() throws {
         checkLibraryNavigation()
         try checkVerdansk()
         checkIW8Runtimes()
         try checkIW8v138AndGraphicsConfig()
+        try checkOwnFilesBannerAndWatcher()
         for (fix, sp, mp) in [("none", "none", "none"), ("iwpad", "iwpad", "blocked"),
                               ("cod1plus", "blocked", "cod1plus"), ("cod1plus_iwpad", "iwpad", "cod1plus")] {
             for (mode, expected) in [("sp", sp), ("mp", mp)] {

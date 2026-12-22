@@ -50,10 +50,44 @@ wine="$engine/lib/wine/x86_64-unix/wine"
 . "$kit/tools/battlenet-games.sh"
 # Battle.net runs from its own clone of the engine (bnet_use_engine, see
 # tools/battlenet-games.sh), for every command that may start it. Sync DXMT
-# winemetal.so into $engine first so Open Battle.net also gets updated payloads.
+# winemetal.so and core Wine Unix modules (winemac.so, ntdll.so) into $engine
+# first so Open Battle.net also receives updated payloads without launch.sh.
+bnet_sync_own_engine_module() {   # <module_name>
+  local mod=$1
+  local driver="$engine/lib/wine/x86_64-unix/$mod"
+  local patched="$kit/payload/x86_64-unix/$mod" allow digest staged
+  [ -f "$kit/launch.sh" ] && [ -f "$patched" ] && [ -f "$driver" ] &&
+    grep -Fxq 'base=own 0.2.3' "$engine/siliconium.version" 2>/dev/null || return 0
+  cmp -s "$driver" "$patched" && return 0
+  allow=$(awk -v m="$mod" '
+    $1 == "install_own_engine_module" && $2 == m { in_blk = 1 }
+    in_blk {
+      for (i = 1; i <= NF; i++) {
+        if (length($i) == 64 && $i ~ /^[0-9a-f]+$/) printf "%s ", $i
+      }
+      if ($0 ~ /\|\|/) exit
+    }
+  ' "$kit/launch.sh" 2>/dev/null)
+  [ -n "$allow" ] || return 0
+  digest=$(/usr/bin/shasum -a 256 < "$driver" 2>/dev/null) || return 1
+  case " $allow " in
+    *" ${digest%% *} "*) ;;
+    *) return 0 ;;
+  esac
+  staged=$(mktemp "$driver.XXXXXX") || return 1
+  if ! cp -p "$patched" "$staged" ||
+     { ! codesign -v "$staged" 2>/dev/null && ! codesign -fs - "$staged" 2>/dev/null; } ||
+     { [ ! -e "$driver.sil-original" ] && ! ln "$driver" "$driver.sil-original"; } ||
+     ! mv -f "$staged" "$driver"; then
+    rm -f "$staged"
+    return 1
+  fi
+}
 case "${1:-}" in
   setup|open|download|start|launch)
     [ -f "$kit/tools/sync-dxmt.sh" ] && . "$kit/tools/sync-dxmt.sh" && install_own_winemetal || true
+    bnet_sync_own_engine_module winemac.so || true
+    bnet_sync_own_engine_module ntdll.so || true
     bnet_use_engine
     ;;
 esac

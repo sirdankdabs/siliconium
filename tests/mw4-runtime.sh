@@ -953,4 +953,180 @@ if [ -n "$err_out" ]; then
   exit 1
 fi
 echo "PASS: non-game wineserver is completely silent (0 bytes stderr) and unhooked"
+
+echo "==> 6. CrossArch winemac.so DISPLAYS_CHANGED dedup + conhost.exe Accessory swizzle (libmw4-runtime-arm64.dylib)"
+cat > "$tmp/mock_mw4_wm_cmdtab.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <stdint.h>
+
+int g_mw4_mock_send_displays = 0;
+int g_mw4_mock_did_become_active = 0;
+int g_mw4_mock_transform_fg = 0;
+int g_mw4_mock_try_activate = 0;
+
+@interface WineApplicationController : NSObject {
+@public
+    NSMutableDictionary *latentDisplayModes;
+}
+- (void)sendDisplaysChanged:(BOOL)activating;
+- (void)applicationDidBecomeActive:(NSNotification *)note;
+- (void)cgDisplay:(uint32_t)display wasReconfiguredWithFlags:(uint32_t)flags;
+- (void)transformProcessToForeground:(BOOL)activateIfTransformed;
+- (void)tryToActivateIgnoringOtherApps:(BOOL)ignore;
+@end
+
+@implementation WineApplicationController
+- (instancetype)init {
+    self = [super init];
+    if (self) { latentDisplayModes = [[NSMutableDictionary alloc] init]; }
+    return self;
+}
+- (void)sendDisplaysChanged:(BOOL)activating {
+    (void)activating;
+    g_mw4_mock_send_displays++;
+}
+- (void)applicationDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    g_mw4_mock_did_become_active++;
+    [latentDisplayModes removeAllObjects];
+    [self sendDisplaysChanged:YES];
+}
+- (void)cgDisplay:(uint32_t)display wasReconfiguredWithFlags:(uint32_t)flags {
+    (void)display; (void)flags;
+    [self sendDisplaysChanged:NO];
+}
+- (void)transformProcessToForeground:(BOOL)activateIfTransformed {
+    g_mw4_mock_transform_fg++;
+    if (NSApp) { [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]; }
+    if (activateIfTransformed) { [self tryToActivateIgnoringOtherApps:YES]; }
+}
+- (void)tryToActivateIgnoringOtherApps:(BOOL)ignore {
+    (void)ignore;
+    g_mw4_mock_try_activate++;
+}
+@end
+EOF
+mkdir -p "$tmp/wm-cmdtab"
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -framework AppKit -install_name "@rpath/winemac.so" \
+  -o "$tmp/wm-cmdtab/winemac.so" "$tmp/mock_mw4_wm_cmdtab.m"
+codesign -fs - "$tmp/wm-cmdtab/winemac.so" >/dev/null 2>&1
+
+cat > "$tmp/probe_mw4_wm_cmdtab.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <dlfcn.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import <stdatomic.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+
+static NSApplicationActivationPolicy g_pol = NSApplicationActivationPolicyProhibited;
+static NSApplicationActivationPolicy sim_pol(id self, SEL _cmd) { (void)self; (void)_cmd; return g_pol; }
+static BOOL sim_set_pol(id self, SEL _cmd, NSApplicationActivationPolicy p) { (void)self; (void)_cmd; g_pol = p; return YES; }
+
+int main(void) {
+    @autoreleasepool {
+        const char *wm_path = getenv("TEST_MW4_WM");
+        const char *mode = getenv("TEST_MW4_WM_MODE");
+        if (!wm_path || !mode) return 2;
+
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(activationPolicy)), (IMP)sim_pol);
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(setActivationPolicy:)), (IMP)sim_set_pol);
+        [NSApplication sharedApplication];
+
+        void *h = dlopen(wm_path, RTLD_NOW | RTLD_GLOBAL);
+        if (!h) return 3;
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationWillFinishLaunchingNotification object:NSApp];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+
+        Class cls = objc_getClass("WineApplicationController");
+        if (!cls) return 4;
+        id ctrl = [[cls alloc] init];
+        int *p_send = (int *)dlsym(h, "g_mw4_mock_send_displays");
+        int *p_act  = (int *)dlsym(h, "g_mw4_mock_did_become_active");
+        int *p_tf   = (int *)dlsym(h, "g_mw4_mock_transform_fg");
+        int *p_try  = (int *)dlsym(h, "g_mw4_mock_try_activate");
+        if (!p_send || !p_act || !p_tf || !p_try) return 5;
+
+        if (strcmp(mode, "dedup") == 0) {
+            for (int i = 0; i < 4; i++) {
+                ((void (*)(id, SEL, id))objc_msgSend)(ctrl, sel_registerName("applicationDidBecomeActive:"), nil);
+                ((void (*)(id, SEL, uint32_t, uint32_t))objc_msgSend)(
+                    ctrl, sel_registerName("cgDisplay:wasReconfiguredWithFlags:"), 1U, 0U);
+            }
+            int noop = *p_send;
+            Ivar iv = class_getInstanceVariable(cls, "latentDisplayModes");
+            NSMutableDictionary *latent = iv ? object_getIvar(ctrl, iv) : nil;
+            if (latent) latent[@(1)] = @"mode";
+            ((void (*)(id, SEL, id))objc_msgSend)(ctrl, sel_registerName("applicationDidBecomeActive:"), nil);
+            int after_latent = *p_send;
+            ((void (*)(id, SEL, id))objc_msgSend)(ctrl, sel_registerName("applicationDidBecomeActive:"), nil);
+            int after_latent_noop = *p_send;
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(ctrl, sel_registerName("transformProcessToForeground:"), YES);
+            printf("MW4_WM dedup noop=%d act=%d latent=%d latent_noop=%d tf=%d try=%d pol=%ld\n",
+                   noop, *p_act, after_latent, after_latent_noop, *p_tf, *p_try, (long)g_pol);
+        } else {
+            atomic_int *p_ds = (atomic_int *)dlsym(RTLD_DEFAULT, "g_mw4_rt_direct_scanout_armed");
+            int ds_armed = p_ds ? atomic_load(p_ds) : -1;
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(ctrl, sel_registerName("transformProcessToForeground:"), YES);
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(ctrl, sel_registerName("tryToActivateIgnoringOtherApps:"), YES);
+            printf("MW4_WM console ds=%d tf=%d try=%d pol=%ld\n",
+                   ds_armed, *p_tf, *p_try, (long)g_pol);
+        }
+    }
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -framework AppKit -o "$tmp/wm-cmdtab/sp26-cod.exe" "$tmp/probe_mw4_wm_cmdtab.m"
+codesign -fs - "$tmp/wm-cmdtab/sp26-cod.exe" >/dev/null 2>&1
+for cname in conhost.exe wineconsole.exe cmd.exe; do
+  cp -f "$tmp/wm-cmdtab/sp26-cod.exe" "$tmp/wm-cmdtab/$cname"
+  codesign -fs - "$tmp/wm-cmdtab/$cname" >/dev/null 2>&1
+done
+
+# Game process (sp26-cod.exe): dedup active, latent pass-through, opt-out works
+out_m_dd=$(TEST_MW4_WM="$tmp/wm-cmdtab/winemac.so" TEST_MW4_WM_MODE=dedup \
+  DYLD_INSERT_LIBRARIES="$dylib" MW4_STAGE_BC=0 MW4_SURFACE_FLUSH_GUARD=0 MW4_SIGUSR1_GUARD=0 MW4_DIALOG_GUARD=0 MW4_AUTO_FOCUS=0 \
+  "$tmp/wm-cmdtab/sp26-cod.exe" 2>/dev/null)
+printf '%s\n' "$out_m_dd" | grep -Fq 'MW4_WM dedup noop=0 act=6 latent=1 latent_noop=1 tf=1 try=1 pol=0' \
+  || { echo "FAIL: mw4-runtime DISPLAYS_CHANGED dedup failed: $out_m_dd" >&2; exit 1; }
+
+out_m_alw=$(TEST_MW4_WM="$tmp/wm-cmdtab/winemac.so" TEST_MW4_WM_MODE=dedup \
+  SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED=1 \
+  DYLD_INSERT_LIBRARIES="$dylib" MW4_STAGE_BC=0 MW4_SURFACE_FLUSH_GUARD=0 MW4_SIGUSR1_GUARD=0 MW4_DIALOG_GUARD=0 MW4_AUTO_FOCUS=0 \
+  "$tmp/wm-cmdtab/sp26-cod.exe" 2>/dev/null)
+printf '%s\n' "$out_m_alw" | grep -Fq 'MW4_WM dedup noop=8 act=6 latent=9 latent_noop=10 tf=1 try=1 pol=0' \
+  || { echo "FAIL: mw4-runtime SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED=1 failed: $out_m_alw" >&2; exit 1; }
+
+# Console helpers (conhost.exe, wineconsole.exe, cmd.exe): Accessory (1), ds=0, 0-byte stderr
+for cname in conhost.exe wineconsole.exe cmd.exe; do
+  out_m_c=$(TEST_MW4_WM="$tmp/wm-cmdtab/winemac.so" TEST_MW4_WM_MODE=console \
+    DYLD_INSERT_LIBRARIES="$dylib" "$tmp/wm-cmdtab/$cname" 2>"$tmp/wm-cmdtab/c.err")
+  printf '%s\n' "$out_m_c" | grep -Fq 'MW4_WM console ds=0 tf=0 try=0 pol=1' \
+    || { echo "FAIL: mw4-runtime $cname Accessory failed: $out_m_c" >&2; exit 1; }
+  [ ! -s "$tmp/wm-cmdtab/c.err" ] || { echo "FAIL: mw4-runtime $cname emitted stderr: $(cat "$tmp/wm-cmdtab/c.err")" >&2; exit 1; }
+done
+
+# Opt-out SIL_WINEMAC_REGULAR_CONHOST=1 restores Regular (0) policy
+out_m_reg=$(TEST_MW4_WM="$tmp/wm-cmdtab/winemac.so" TEST_MW4_WM_MODE=console \
+  SIL_WINEMAC_REGULAR_CONHOST=1 \
+  DYLD_INSERT_LIBRARIES="$dylib" "$tmp/wm-cmdtab/conhost.exe" 2>"$tmp/wm-cmdtab/cr.err")
+printf '%s\n' "$out_m_reg" | grep -Fq 'MW4_WM console ds=0 tf=1 try=2 pol=0' \
+  || { echo "FAIL: mw4-runtime SIL_WINEMAC_REGULAR_CONHOST=1 failed: $out_m_reg" >&2; exit 1; }
+[ ! -s "$tmp/wm-cmdtab/cr.err" ] || { echo "FAIL: mw4-runtime SIL_WINEMAC_REGULAR_CONHOST=1 emitted stderr" >&2; exit 1; }
+
+# Also verify staged kit/payload/mw4/libmw4-runtime-arm64.dylib binary invariants (if present)
+staged_mw4="$root/kit/payload/mw4/libmw4-runtime-arm64.dylib"
+if [ -f "$staged_mw4" ]; then
+  codesign --verify --strict "$staged_mw4"
+  lipo -verify_arch arm64 "$staged_mw4"
+  ! nm -u "$staged_mw4" | grep -Eq ' (_mmap|_mprotect)$'
+  ! LC_ALL=C grep -aFq "$HOME/" "$staged_mw4"
+  LC_ALL=C grep -aFq 'SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED' "$staged_mw4"
+  LC_ALL=C grep -aFq 'SIL_WINEMAC_REGULAR_CONHOST' "$staged_mw4"
+fi
+echo "PASS: CrossArch winemac.so DISPLAYS_CHANGED dedup + conhost/wineconsole/cmd Accessory swizzle verified"
 echo "ALL MW4 RUNTIME CHECKS PASSED"

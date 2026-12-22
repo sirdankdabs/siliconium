@@ -139,7 +139,8 @@ start)
     d3cbebc31c425a6edeb275f1fa1dc43af6db66af452febafb799e42a534bad6f \
     ecd38a1b1eb54e8626b02916dc0c8ad670f9c73d01b2c349d251469297e0d720 \
     d72f4350b1a9533fa772482e6734da57b4b5f611711d57994756a71fa0778715 \
-    7d48fea8725d61f3fad9068e5693ee69f61680c961eafe6acf80b60501516531 || true
+    7d48fea8725d61f3fad9068e5693ee69f61680c961eafe6acf80b60501516531 \
+    8062ae779b0fa10f5913d0cff992ef69bd16243ae1f1c6789bc562147d713ca8 || true
   mt_sync_module winebus.so \
     b6790857a870c4fb717b048f9524e9754548c21ccd89a30c1b04a8c4d68b64da \
     3c859730eaf6256ce2fac5fae0641d9db00bbf70ff591661b62fca7e26a82bca \
@@ -177,7 +178,11 @@ start)
     2e976572e0a8ca15ac7a6df317d5a749c956c19d9cd44a9627f9c21e2028e4ed \
     83509a4ac62cdaf219323e2349f0cd8ee4421c7018d0b98c0d1e00425bc94b30 \
     22b7ca4e6bab572c54bac7172944d2cf4dd196482cea16333a9b78a4282da1d8 \
-    df03e116ae509ba5a89dddba7b685adc45b99863f8642f85a66b93edb5f3c4b3 || true
+    df03e116ae509ba5a89dddba7b685adc45b99863f8642f85a66b93edb5f3c4b3 \
+    b5d7d9df4d61caf1c1c1f04b22a26b765c6fb4b5ba529f813bb4a1caa087960d \
+    08e935394e5fa2007ae9be5f44d9c5adeb4ea0a57298f2684cfa33f7bda689dd \
+    a966a2aa05ce3560242febe51dab9ca931d5e1f0cb11228ea18231fbdb693bc5 \
+    24312ae4de1846aa71d7d6f0df0ecd02d3f4d1c48bd6bae6e2dfc081f14e93ac || true
   [ -n "$game" ] && [ -f "$game/BlackOps3.exe" ] || die "Black Ops III is not downloaded in Steam: the Mod Tools need the game"
   [ "$state" = installed ] && [ -n "$tools" ] || die "the Mod Tools are not downloaded yet: press Mod Tools in the Steam Library"
   launcher=bin/modlauncher.exe

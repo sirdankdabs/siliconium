@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.6.6
+
+### Cmd+Tab (All Games)
+
+- **Instant Cmd+Tab with zero freezes:** Fixed the 2-3 second Cmd+Tab freeze caused by spurious Wine display-change storms across all classic games, Battle.net, and CrossArch DX12 titles (`Warzone`, `MW2019`, `Cold War`, `BO6`, `BO7`, `MW4`).
+- **Focus stays on your previous app:** Kept Wine console helpers (`conhost.exe`) out of the Cmd+Tab switcher and fixed macOS 27 stealing focus away from your previous window when hiding the game, so no extra click is needed.
+
+### World at War & Classic Stability
+
+- **Fixed Plutonium World at War audio:** `Open Plutonium` now installs `XAudio2 2.0` properly, switching between BO1/BO2/MW3 no longer removes it, and the **Original music & sound fix (XAudio2 2.0)** toggle is now available in Plutonium WaW Settings.
+- **Classic & Battle.net smoothness fix:** Restored opt-in thread QoS in classic and Battle.net `ntdll.so` (fixing a 1.6.1 regression that elevated background Wine threads and hurt 1% lows).
+
+### Controllers & Your Own Game Files
+
+- **Better MW3 / MW2 / classic `IW-Pad` reliability:** Fixed `IWPAD_EXE` launch handling across all `IW-Pad` titles (`CoD 1`, `UO`, `CoD 2`, `WaW`, `MW2`, `MW3`), added safe runtime fallback to `pad-mapper` when an offline build is unsupported, and preserved PlayStation/Switch HIDAPI settings across active Wine sessions.
+- **Clearer Bluetooth Input Monitoring guidance:** Updated the `Your Own Game Files` banner so Bluetooth controller users on all games (including MW3) get clear instructions to re-add Siliconium in Input Monitoring after updating.
+
 ## 1.6.5
 
 ### Warzone (IW8-Mod 1.44 & 1.64)

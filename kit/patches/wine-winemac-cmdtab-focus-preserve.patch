@@ -1,0 +1,429 @@
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -18,10 +18,14 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <crt_externs.h>
++#include <dlfcn.h>
+ #include <limits.h>
+ #include <math.h>
+ #include <stdint.h>
+ #include <string.h>
++#include <strings.h>
++#include <unistd.h>
+ #include <IOKit/hid/IOHIDManager.h>
+ #import "cocoa_app.h"
+ #import "cocoa_cursorclipping.h"
+@@ -547,18 +551,312 @@
+            [bid isEqualToString:@"com.apple.controlcenter"] ||
+            [bid isEqualToString:@"com.apple.notificationcenterui"] ||
+            [bid isEqualToString:@"com.apple.Spotlight"];
++}
++
++static const char *sil_path_basename(const char *path)
++{
++    const char *last = path;
++    const char *p;
++
++    if (!path) return NULL;
++    for (p = path; *p; p++)
++    {
++        if (*p == '/' || *p == '\\')
++            last = p + 1;
++    }
++    return last;
++}
++
++static BOOL sil_is_wine_loader_name(const char *name)
++{
++    return name && (!strcasecmp(name, "wine") ||
++                    !strcasecmp(name, "wine64") ||
++                    !strcasecmp(name, "wine-preloader") ||
++                    !strcasecmp(name, "wine64-preloader"));
+ }
+ 
++static BOOL sil_is_console_exe_name(const char *name)
++{
++    return name && (!strcasecmp(name, "conhost.exe") ||
++                    !strcasecmp(name, "wineconsole.exe") ||
++                    !strcasecmp(name, "cmd.exe"));
++}
++
++/* Siliconium (SIL_WINEMAC_REGULAR_CONHOST=1 restores stock Regular policy):
++ * Keep Wine console helpers (conhost.exe, wineconsole.exe, cmd.exe) at
++ * NSApplicationActivationPolicyAccessory instead of promoting them to
++ * Regular (Foreground). Under Siliconium Game.app, executableURL is
++ * "wine", so inspect argv[0] (and argv[1] when argv[0] is the loader).
++ * Console windows still render on screen (layer 0) and remain clickable,
++ * but never enter macOS's Cmd+Tab MRU switcher or intercept focus. */
++__attribute__((noinline))
++static BOOL sil_is_console_helper_process(void)
++{
++    static dispatch_once_t once;
++    static BOOL isConsole;
++
++    dispatch_once(&once, ^{
++        const char *opt = getenv("SIL_WINEMAC_REGULAR_CONHOST");
++        int *argcp;
++        char ***argvp;
++        const char *base0;
++
++        if (opt && !strcmp(opt, "1"))
++        {
++            isConsole = FALSE;
++            return;
++        }
++        argcp = _NSGetArgc();
++        argvp = _NSGetArgv();
++        if (!argcp || !argvp || !*argvp || *argcp <= 0)
++        {
++            isConsole = FALSE;
++            return;
++        }
++        base0 = sil_path_basename((*argvp)[0]);
++        if (sil_is_console_exe_name(base0))
++        {
++            isConsole = TRUE;
++            return;
++        }
++        if (*argcp > 1 && sil_is_wine_loader_name(base0))
++        {
++            const char *base1 = sil_path_basename((*argvp)[1]);
++            if (sil_is_console_exe_name(base1))
++            {
++                isConsole = TRUE;
++                return;
++            }
++        }
++        isConsole = FALSE;
++    });
++    return isConsole;
++}
++
++/* Siliconium (SIL_WINEMAC_PRESERVE_HIDE_FOCUS=0 disables target focus
++ * preservation across [NSApp hide:nil]): on macOS 27, hiding an already-
++ * inactive fullscreen game can make WindowManagement (_doHideMaybeFakingIt:
++ * -> proposeKeyWindowWithInfo:) hijack frontmost focus away from the app
++ * the player Cmd+Tabbed to (e.g. from Terminal on Display 1 to another app
++ * on Display 2). Yield activation before hiding and re-assert the captured
++ * target app + front window via SkyLight if macOS redirects focus away. */
++static BOOL sil_preserve_hide_focus_enabled(void)
++{
++    static dispatch_once_t once;
++    static BOOL enabled;
++
++    dispatch_once(&once, ^{
++        const char *value = getenv("SIL_WINEMAC_PRESERVE_HIDE_FOCUS");
++        enabled = !value || strcmp(value, "0") != 0;
++    });
++    return enabled;
++}
++
++static uint64_t sil_hide_restore_gen;
++
++static pid_t sil_live_frontmost_pid(void)
++{
++    typedef int32_t (*get_front_fn)(uint32_t *);
++    typedef int32_t (*get_pid_fn)(const uint32_t *, pid_t *);
++    static dispatch_once_t once;
++    static get_front_fn p_get_front;
++    static get_pid_fn p_get_pid;
++
++    dispatch_once(&once, ^{
++        p_get_front = (get_front_fn)dlsym(RTLD_DEFAULT, "GetFrontProcess");
++        p_get_pid = (get_pid_fn)dlsym(RTLD_DEFAULT, "GetProcessPID");
++    });
++
++    if (p_get_front && p_get_pid)
++    {
++        uint32_t psn[2] = { 0, 0 };
++        pid_t pid = 0;
++        if (p_get_front(psn) == 0 && p_get_pid(psn, &pid) == 0 && pid > 0)
++            return pid;
++    }
++
++    NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
++    return front ? front.processIdentifier : 0;
++}
++
++static NSRunningApplication *sil_frontmost_application(void)
++{
++    pid_t pid = sil_live_frontmost_pid();
++    if (pid > 0)
++    {
++        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
++        if (app) return app;
++    }
++    return [[NSWorkspace sharedWorkspace] frontmostApplication];
++}
++
++__attribute__((noinline))
++static CGWindowID sil_inspect_windows_for_pid(pid_t pid, CGWindowID wantedWid, BOOL *wantedValidOut)
++{
++    CFArrayRef list;
++    CFIndex i, count;
++    CGWindowID frontLarge = 0;
++    CGWindowID fallback = 0;
++    BOOL wantedValid = FALSE;
++
++    if (wantedValidOut) *wantedValidOut = FALSE;
++    if (pid <= 0) return 0;
++    list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
++                                      kCGNullWindowID);
++    if (!list) return 0;
++
++    count = CFArrayGetCount(list);
++    for (i = 0; i < count; i++)
++    {
++        NSDictionary *info = (NSDictionary *)CFArrayGetValueAtIndex(list, i);
++        NSNumber *ownerNum = [info objectForKey:(NSString *)kCGWindowOwnerPID];
++        NSNumber *layerNum;
++        NSNumber *widNum;
++        NSDictionary *bounds;
++        CGWindowID wid;
++
++        if (!ownerNum || [ownerNum intValue] != pid)
++            continue;
++        layerNum = [info objectForKey:(NSString *)kCGWindowLayer];
++        if (layerNum && [layerNum intValue] != 0)
++            continue;
++        widNum = [info objectForKey:(NSString *)kCGWindowNumber];
++        wid = widNum ? [widNum unsignedIntValue] : 0;
++        if (!wid)
++            continue;
++
++        if (wantedWid && wid == wantedWid)
++            wantedValid = TRUE;
++
++        if (!frontLarge)
++        {
++            bounds = [info objectForKey:(NSString *)kCGWindowBounds];
++            if (bounds)
++            {
++                double w = [[bounds objectForKey:@"Width"] doubleValue];
++                double h = [[bounds objectForKey:@"Height"] doubleValue];
++                if (w >= 50.0 && h >= 50.0)
++                    frontLarge = wid;
++            }
++            if (!fallback)
++                fallback = wid;
++        }
++
++        if (frontLarge && (!wantedWid || wantedValid))
++            break;
++    }
++
++    CFRelease(list);
++    if (wantedValidOut) *wantedValidOut = wantedValid;
++    return frontLarge ? frontLarge : fallback;
++}
++
++__attribute__((noinline))
++static CGWindowID sil_front_window_for_pid(pid_t pid)
++{
++    return sil_inspect_windows_for_pid(pid, 0, NULL);
++}
++
++__attribute__((noinline))
++static BOOL sil_set_front_process_window(pid_t pid, CGWindowID wid)
++{
++    typedef int32_t (*psn_for_pid_fn)(pid_t, uint32_t *);
++    typedef int32_t (*set_front_fn)(uint32_t *, uint32_t, uint32_t);
++    static dispatch_once_t once;
++    static psn_for_pid_fn p_psn_for_pid;
++    static set_front_fn p_set_front;
++
++    dispatch_once(&once, ^{
++        void *sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
++        p_psn_for_pid = (psn_for_pid_fn)dlsym(RTLD_DEFAULT, "GetProcessForPID");
++        if (sky)
++            p_set_front = (set_front_fn)dlsym(sky, "_SLPSSetFrontProcessWithOptions");
++    });
++
++    if (!p_psn_for_pid || !p_set_front)
++        return FALSE;
++
++    uint32_t psn[2] = { 0, 0 };
++    if (p_psn_for_pid(pid, psn) != 0)
++        return FALSE;
++
++    return p_set_front(psn, (uint32_t)wid, 0x200 /* kCPSUserGenerated */) == 0;
++}
++
++__attribute__((noinline))
++static void sil_restore_target_focus_if_hijacked(pid_t targetPID, CGWindowID targetWid,
++                                                 uint64_t gen, uint32_t keyDown0,
++                                                 uint32_t lMouse0, uint32_t rMouse0,
++                                                 BOOL forceReassert)
++{
++    pid_t selfPID = getpid();
++    pid_t frontPID;
++    NSRunningApplication *target;
++    NSRunningApplication *nowFront;
++    CGEventFlags flags;
++    CGWindowID frontWid;
++    CGWindowID preferredWid;
++    BOOL targetWidValid = FALSE;
++
++    if (targetPID <= 0 || targetPID == selfPID) return;
++    if (sil_hide_restore_gen != gen) return;
++    if (!sil_left_by_player || [NSApp isActive] || ![NSApp isHidden]) return;
++    if (sil_capture_ui_active()) return;
++
++    /* Never fight subsequent user clicks, keyboard switches, or shortcuts. */
++    if (CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, kCGEventLeftMouseDown) != lMouse0 ||
++        CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, kCGEventRightMouseDown) != rMouse0 ||
++        CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, kCGEventKeyDown) != keyDown0)
++        return;
++    flags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
++    if (flags & kCGEventFlagMaskCommand)
++        return;
++
++    target = [NSRunningApplication runningApplicationWithProcessIdentifier:targetPID];
++    if (!target || target.terminated || target.hidden ||
++        target.activationPolicy != NSApplicationActivationPolicyRegular)
++        return;
++
++    frontPID = sil_live_frontmost_pid();
++    if (frontPID == selfPID)
++        return;
++
++    if (frontPID != targetPID)
++    {
++        nowFront = frontPID > 0
++            ? [NSRunningApplication runningApplicationWithProcessIdentifier:frontPID]
++            : [[NSWorkspace sharedWorkspace] frontmostApplication];
++        if (nowFront && sil_is_system_overlay(nowFront))
++            return;
++    }
++
++    frontWid = sil_inspect_windows_for_pid(targetPID, targetWid, &targetWidValid);
++    preferredWid = (targetWid && targetWidValid) ? targetWid : frontWid;
++
++    if (!forceReassert && frontPID == targetPID &&
++        (!preferredWid || frontWid == preferredWid))
++        return;
++
++    if (!sil_set_front_process_window(targetPID, preferredWid))
++        [target activateWithOptions:0];
++}
++
+ static void sil_hide_if_other_app_in_front(int tries)
+ {
+     NSRunningApplication* front;
+     NSWindow* window;
+     BOOL fullscreen = FALSE;
++    pid_t selfPID = getpid();
++    pid_t targetPID;
++    CGWindowID targetWid = 0;
++    uint32_t keyDown0 = 0, lMouse0 = 0, rMouse0 = 0;
++    uint64_t gen = 0;
++    BOOL preserveFocus;
+ 
+     if ([NSApp isActive] || [NSApp isHidden]) return;
+     if (sil_capture_ui_active()) return;
+-    front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+-    if (!front || [front isEqual:[NSRunningApplication currentApplication]])
++    front = sil_frontmost_application();
++    if (!front || front.processIdentifier == selfPID)
+     {
+         /* the system has not named the new app yet */
+         if (tries > 0)
+@@ -579,8 +877,41 @@
+         }
+     }
+     if (!fullscreen) return;
++
++    preserveFocus = sil_preserve_hide_focus_enabled();
++    targetPID = front.processIdentifier;
++    if (preserveFocus)
++    {
++        targetWid = sil_front_window_for_pid(targetPID);
++        keyDown0 = CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, kCGEventKeyDown);
++        lMouse0 = CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, kCGEventLeftMouseDown);
++        rMouse0 = CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, kCGEventRightMouseDown);
++        gen = ++sil_hide_restore_gen;
++        if ([NSApp respondsToSelector:@selector(yieldActivationToApplication:)])
++            [NSApp yieldActivationToApplication:front];
++    }
++
+     [NSApp hide:nil];
+     sil_desktop_mode_while_away(TRUE);
++
++    if (preserveFocus && targetPID > 0 && targetPID != selfPID)
++    {
++        static const uint64_t delays_ms[] = { 15, 60, 150 };
++        size_t i;
++
++        sil_restore_target_focus_if_hijacked(targetPID, targetWid, gen,
++                                             keyDown0, lMouse0, rMouse0, TRUE);
++        for (i = 0; i < sizeof(delays_ms) / sizeof(delays_ms[0]); i++)
++        {
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays_ms[i] * NSEC_PER_MSEC)),
++                           dispatch_get_main_queue(), ^{
++                @autoreleasepool {
++                    sil_restore_target_focus_if_hijacked(targetPID, targetWid, gen,
++                                                         keyDown0, lMouse0, rMouse0, FALSE);
++                }
++            });
++        }
++    }
+ }
+ 
+ @implementation WineApplication
+@@ -850,6 +1184,13 @@
+                 }
+             }
+ 
++            if (sil_is_console_helper_process())
++            {
++                if ([NSApp activationPolicy] != NSApplicationActivationPolicyAccessory)
++                    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
++                return;
++            }
++
+             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+ 
+             if (activateIfTransformed)
+@@ -3094,6 +3435,7 @@
+ 
+         if ([NSApp isActive]) return;  /* Nothing to do. */
+         if (sil_left_by_player) return;  /* the player left it (see there) */
++        if (sil_is_console_helper_process()) return;
+ 
+         if (!ignore ||
+             ![NSApplication instancesRespondToSelector:@selector(yieldActivationToApplication:)])
+@@ -3392,6 +3734,7 @@
+             sil_set_latency_critical(TRUE);
+         sil_active_since = CFAbsoluteTimeGetCurrent();
+         sil_left_by_player = FALSE;
++        sil_hide_restore_gen++;
+         sil_desktop_mode_while_away(FALSE);
+     }
+ 
+@@ -3419,7 +3762,7 @@
+ 
+         [self invalidateGotFocusEvents];
+ 
+-        NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
++        NSRunningApplication* front = sil_frontmost_application();
+         BOOL overlay = hide_on_deactivate() && !temporarilyIgnoreResignEventsForDialog &&
+             (sil_capture_ui_active() ||
+              (front && ![front isEqual:[NSRunningApplication currentApplication]] && sil_is_system_overlay(front)));
+@@ -3454,6 +3797,7 @@
+ 
+     - (void) applicationDidUnhide:(NSNotification*)aNotification
+     {
++        sil_hide_restore_gen++;
+         [self adjustWindowLevels];
+     }
+ 
+@@ -3533,6 +3877,7 @@
+ 
+         /* (before the event: the game's thread restores its window at once) */
+         sil_left_by_player = FALSE;
++        sil_hide_restore_gen++;
+         event = macdrv_create_event(APP_ACTIVATED, nil);
+         event->deliver = 1;
+ 

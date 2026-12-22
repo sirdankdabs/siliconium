@@ -57,6 +57,7 @@
 #                      them (drawing every material) on the loading screen
 #   WAW_XAUDIO=0       WaW uses Wine's XAudio2 2.0 instead of its own (music,
 #                      power-ups and the Mystery Box are silent with Wine's)
+#   WAW_PERF_TUNE=0    leave WaW graphics/audio perf tuning (incl. snd_losOcclusion) untouched
 #   WAW_PIPELINES=0    WaW does not merge the pipeline list shipped for its maps
 #   BO1_XAUDIO=0       Wine's XAudio2 (BO1 gunfire is silent)
 #   BO1_VIDMEM=0       BO1 sees 128 MB of video memory (low-res textures)
@@ -542,6 +543,47 @@ dxmt_config() {
   printf '%s' "$config"
 }
 
+# Update a known Siliconium 0.2.3 module when Wine is stopped.
+install_own_engine_module() {
+  local driver="$engine/lib/wine/x86_64-unix/$1"
+  local patched="$kit/payload/x86_64-unix/$1" digest staged
+  shift
+  [ -f "$patched" ] && grep -Fxq 'base=own 0.2.3' "$engine/siliconium.version" 2>/dev/null || return 0
+  cmp -s "$driver" "$patched" && return 0
+  digest=$(shasum -a 256 < "$driver") || return 1
+  case " $* " in
+    *" ${digest%% *} "*) ;;
+    *) return 0 ;;
+  esac
+  staged=$(mktemp "$driver.XXXXXX") || return 1
+  if ! cp -p "$patched" "$staged" ||
+     { ! codesign -v "$staged" 2>/dev/null && ! codesign -fs - "$staged" 2>/dev/null; } ||
+     { [ ! -e "$driver.sil-original" ] && ! ln "$driver" "$driver.sil-original"; } ||
+     ! mv -f "$staged" "$driver"; then
+    rm -f "$staged"
+    return 1
+  fi
+}
+
+# Reuse launch.sh's canonical allowlist block on early-exit routes (e.g.
+# plutonium:online) without duplicating module SHA-256 lists.
+sync_own_engine_module_from_allowlist() {   # <module_name>
+  local mod=$1 allow
+  [ -f "$kit/launch.sh" ] || return 0
+  allow=$(awk -v m="$mod" '
+    $1 == "install_own_engine_module" && $2 == m { in_blk = 1 }
+    in_blk {
+      for (i = 1; i <= NF; i++) {
+        if (length($i) == 64 && $i ~ /^[0-9a-f]+$/) printf "%s ", $i
+      }
+      if ($0 ~ /\|\|/) exit
+    }
+  ' "$kit/launch.sh" 2>/dev/null)
+  [ -n "$allow" ] || return 0
+  # shellcheck disable=SC2086
+  install_own_engine_module "$mod" $allow
+}
+
 case "$game:$mode" in
   plutonium:online)
     pl_root="$WINEPREFIX/drive_c/users/crossover/AppData/Local/Plutonium"
@@ -550,9 +592,16 @@ case "$game:$mode" in
     # This route exits before regular game setup. Upgrade existing engines too.
     install_own_winemetal ||
       printf '%s\n' 'Warning: could not install the unified DXMT translator update.' >&2
-    # This shortcut bypasses the normal game block. Only initialize a
-    # prefix we can restart, never interrupt an existing Plutonium session.
+    # This shortcut bypasses the normal game block. Only update core Wine Unix
+    # modules or initialize a prefix when no wineserver is active (never
+    # interrupt an existing Plutonium session).
     if ! pgrep -f "$engine/bin/wineserver" >/dev/null 2>&1; then
+      sync_own_engine_module_from_allowlist ntdll.so ||
+        printf '%s\n' 'Warning: could not install the ntdll update.' >&2
+      sync_own_engine_module_from_allowlist winecoreaudio.so ||
+        printf '%s\n' 'Warning: could not install the audio driver update.' >&2
+      sync_own_engine_module_from_allowlist winemac.so ||
+        printf '%s\n' 'Warning: could not install the Mac window driver update (mouse, cursor, Cmd-Tab).' >&2
       configure_ds4_xinput || printf '%s\n' 'Warning: could not set up PlayStation controller XInput mapping.' >&2
     fi
     # Refresh saved game paths with short Windows drive letters before opening
@@ -566,7 +615,7 @@ case "$game:$mode" in
     done
     # Apply core macOS/DXMT/mtld3d/audio environment so games started directly
     # from Plutonium's own window also get Cmd+Tab hide, low-latency pacing,
-    # non-captured fullscreen, and native XAudio2_7 when enabled.
+    # non-captured fullscreen, and native XAudio2_7 / XAudio2_0 when enabled.
     if [ "${HIDE_ON_CMDTAB:-1}" != 0 ]; then
       export SIL_HIDE_ON_DEACTIVATE=1
       "$wine" reg add 'HKCU\Environment' /v __CX_UNIX_SIL_HIDE_ON_DEACTIVATE /d 1 /f > /dev/null 2>&1 || true
@@ -581,6 +630,15 @@ case "$game:$mode" in
       unset SIL_BO2_TRANSPARENT_CURSOR
       "$wine" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR /f > /dev/null 2>&1 || true
     fi
+    for _pl_env in SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED SIL_WINEMAC_REGULAR_CONHOST SIL_WINEMAC_PRESERVE_HIDE_FOCUS \
+                   SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH; do
+      if [ -n "${!_pl_env:-}" ]; then
+        export "$_pl_env=${!_pl_env}"
+        "$wine" reg add 'HKCU\Environment' /v "__CX_UNIX_${_pl_env}" /d "${!_pl_env}" /f > /dev/null 2>&1 || true
+      else
+        "$wine" reg delete 'HKCU\Environment' /v "__CX_UNIX_${_pl_env}" /f > /dev/null 2>&1 || true
+      fi
+    done
     export WINE_MAC_MOUSELOOK="${WINE_MAC_MOUSELOOK:-2}"
     export CX_GRAPHICS_BACKEND=dxmt
     case "${KEEP_HIDPI:-1}" in 0) pl_keep=0 ;; 2) pl_keep=2 ;; *) pl_keep=3 ;; esac
@@ -618,10 +676,25 @@ case "$game:$mode" in
       done
     fi
     if { [ "${BO1_XAUDIO:-1}" != 0 ] || [ "${BO2_XAUDIO:-1}" != 0 ]; } &&
+       declare -F sil_dx_ensure >/dev/null 2>&1 &&
        sil_dx_ensure xaudio2_7 "${BO1_DIR:-}" "${BO2_DIR:-${OWN_BO2_DIR:-}}"; then
-      cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" ||
-        cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll"
-      "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-bootstrapper-win32.exe\DllOverrides' /v xaudio2_7 /d native /f > /dev/null 2>&1 || true
+      mkdir -p "$WINEPREFIX/drive_c/windows/syswow64"
+      if cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" ||
+         cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll"; then
+        "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-bootstrapper-win32.exe\DllOverrides' /v xaudio2_7 /d native /f > /dev/null 2>&1 || true
+      fi
+    fi
+    if [ "${WAW_XAUDIO:-1}" = 0 ]; then
+      "$wine" reg delete 'HKCU\Software\Wine\AppDefaults\plutonium-bootstrapper-win32.exe\DllOverrides' /v xaudio2_0 /f > /dev/null 2>&1 || true
+    elif declare -F sil_dx_ensure >/dev/null 2>&1; then
+      if sil_dx_ensure xaudio2_0 "${WAW_DIR:-}" "${OWN_WAW_DIR:-}" &&
+         mkdir -p "$WINEPREFIX/drive_c/windows/syswow64" &&
+         { cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_0.dll" ||
+           cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_0.dll"; }; then
+        "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-bootstrapper-win32.exe\DllOverrides' /v xaudio2_0 /d native /f > /dev/null 2>&1 || true
+      else
+        "$wine" reg delete 'HKCU\Software\Wine\AppDefaults\plutonium-bootstrapper-win32.exe\DllOverrides' /v xaudio2_0 /f > /dev/null 2>&1 || true
+      fi
     fi
     "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-launcher-win32.exe\Direct3D' /v renderer /d gl /f > /dev/null 2>&1 || true
     "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-bootstrapper-win32.exe\Mac Driver' /v CaptureDisplaysForFullscreen /d n /f > /dev/null 2>&1 || true
@@ -1000,27 +1073,6 @@ fi
 # working directory and every path handed to it are ones Windows can use.
 [ -n "${dir:-}" ] && sil_winpath "$dir" > /dev/null
 
-# Update a known Siliconium 0.2.3 module after Wine has stopped.
-install_own_engine_module() {
-  local driver="$engine/lib/wine/x86_64-unix/$1"
-  local patched="$kit/payload/x86_64-unix/$1" digest staged
-  shift
-  [ -f "$patched" ] && grep -Fxq 'base=own 0.2.3' "$engine/siliconium.version" 2>/dev/null || return 0
-  cmp -s "$driver" "$patched" && return 0
-  digest=$(shasum -a 256 < "$driver") || return 1
-  case " $* " in
-    *" ${digest%% *} "*) ;;
-    *) return 0 ;;
-  esac
-  staged=$(mktemp "$driver.XXXXXX") || return 1
-  if ! cp -p "$patched" "$staged" ||
-     { ! codesign -v "$staged" 2>/dev/null && ! codesign -fs - "$staged" 2>/dev/null; } ||
-     { [ ! -e "$driver.sil-original" ] && ! ln "$driver" "$driver.sil-original"; } ||
-     ! mv -f "$staged" "$driver"; then
-    rm -f "$staged"
-    return 1
-  fi
-}
 # Our MoltenVK wrapper (payload/lib64/libMoltenVK.dylib, tools/mvkcache.c) for
 # engines installed with an earlier one (install-engine.sh signs its copy
 # again, so both digests of each earlier build are listed): since 2026-11-24
@@ -1047,13 +1099,15 @@ install_own_moltenvk \
   af8dd8ec76e9e45f1aaff10ae0179495d3b74b3fa10f8fe1224f5edf57cc174b \
   70afe20d589926bfa0cb25ddb9d48908e4669a320168fc1e0281231002d8b53a ||
   printf '%s\n' 'Warning: could not install the shader cache update (MoltenVK).' >&2
-# ntdll.so with the renamed SIL_ variables (the 0.9.x builds read the old ones)
-# and 64-bit PE32+ x87sidecar exclusion (keeps x87sidecar strictly i386-only)
+# ntdll.so with the renamed SIL_ variables (the 0.9.x builds read the old ones),
+# 64-bit PE32+ x87sidecar exclusion (keeps x87sidecar strictly i386-only), and
+# opt-in BO_QOS (restoring v1.6.0 scheduling for v1.6.1..v1.6.5 engines)
 install_own_engine_module ntdll.so \
   d3cbebc31c425a6edeb275f1fa1dc43af6db66af452febafb799e42a534bad6f \
   ecd38a1b1eb54e8626b02916dc0c8ad670f9c73d01b2c349d251469297e0d720 \
   d72f4350b1a9533fa772482e6734da57b4b5f611711d57994756a71fa0778715 \
-  7d48fea8725d61f3fad9068e5693ee69f61680c961eafe6acf80b60501516531 ||
+  7d48fea8725d61f3fad9068e5693ee69f61680c961eafe6acf80b60501516531 \
+  8062ae779b0fa10f5913d0cff992ef69bd16243ae1f1c6789bc562147d713ca8 ||
   printf '%s\n' 'Warning: could not install the ntdll update.' >&2
 unset SIL_BATCH_SDL_STICKS SIL_BO1_BATCH_SWITCH_STICKS
 if [ "${SDL_STICKS:-${SWITCH_STICKS:-1}}" != 0 ] && { { [ "$t" != t5 ] && { [ "$t" != steam ] || [ "${s_id:-}" != bo1 ]; }; } || [ "${BO1_SWITCH_STICKS:-1}" != 0 ]; }; then
@@ -1165,7 +1219,11 @@ install_own_engine_module winemac.so \
   2e976572e0a8ca15ac7a6df317d5a749c956c19d9cd44a9627f9c21e2028e4ed \
   83509a4ac62cdaf219323e2349f0cd8ee4421c7018d0b98c0d1e00425bc94b30 \
   22b7ca4e6bab572c54bac7172944d2cf4dd196482cea16333a9b78a4282da1d8 \
-  df03e116ae509ba5a89dddba7b685adc45b99863f8642f85a66b93edb5f3c4b3 ||
+  df03e116ae509ba5a89dddba7b685adc45b99863f8642f85a66b93edb5f3c4b3 \
+  b5d7d9df4d61caf1c1c1f04b22a26b765c6fb4b5ba529f813bb4a1caa087960d \
+  08e935394e5fa2007ae9be5f44d9c5adeb4ea0a57298f2684cfa33f7bda689dd \
+  a966a2aa05ce3560242febe51dab9ca931d5e1f0cb11228ea18231fbdb693bc5 \
+  24312ae4de1846aa71d7d6f0df0ecd02d3f4d1c48bd6bae6e2dfc081f14e93ac ||
   printf '%s\n' 'Warning: could not install the Mac window driver update (mouse, cursor, Cmd-Tab).' >&2
 # (exported here for the games started from this script, Ghosts included; the
 # prefix's copy for programs that a launcher starts is set further down)
@@ -1719,14 +1777,17 @@ def patch_hive(path, lines, changes):
                 handled_secs.add(cur_sec)
                 pending_add = dict(by_sec[cur_sec][1])
             continue
-        if cur_sec is not None and pending_add and line.startswith('"'):
+        if cur_sec is not None and line.startswith('"'):
             parsed = parse_val_line(line)
             if parsed is not None:
                 nlow = parsed[0].lower()
-                if nlow in pending_add:
+                if pending_add and nlow in pending_add:
                     vline, val = pending_add.pop(nlow)
                     if val != "-":
                         out.append(vline)
+                    continue
+                if cur_sec in handled_secs and cur_sec in by_sec and nlow in by_sec[cur_sec][1]:
+                    # Already updated or deleted in the first occurrence of this section.
                     continue
         out.append(line)
     flush_pending()
@@ -2017,8 +2078,16 @@ if [ "$t" = iw6 ]; then
   fi
   if [ "${SIL_BO2_TRANSPARENT_CURSOR:-1}" = 0 ]; then unset SIL_BO2_TRANSPARENT_CURSOR
   else export SIL_BO2_TRANSPARENT_CURSOR=1; fi
+  for _iw6_sdl in SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH; do
+    if [ -n "${!_iw6_sdl:-}" ]; then
+      set_env "__CX_UNIX_${_iw6_sdl}" "${!_iw6_sdl}"
+    elif grep -q "^\"__CX_UNIX_${_iw6_sdl}\"=" "$WINEPREFIX/user.reg" 2>/dev/null; then
+      clear_env "__CX_UNIX_${_iw6_sdl}"
+    fi
+  done
   log="$home/logs/iw6-play.log"
   : > "$log"
+  declare -F sil_log_controller_preflight >/dev/null 2>&1 && sil_log_controller_preflight "$log" native none
   reg add 'HKCU\Software\Wine\AppDefaults\iw6sp64_ship.exe\Mac Driver' /v CaptureDisplaysForFullscreen /d n /f
   reg_flush
   cd -- "$dir" || die "Could not open the Ghosts game folder."
@@ -2159,8 +2228,11 @@ set_env __CX_UNIX_WINE_MAC_MOUSELOOK "$ml_mode"
 # __CX_UNIX_* mechanism so launcher-spawned games (Steam, Battle.net,
 # Plutonium, IW4X, CB Launcher) honor explicit opt-outs (e.g.
 # SIL_DXMT_OCCLUSION_GUARD=0, SIL_WMGL_OCCLUSION_GUARD=0,
-# SIL_FOCUS_LATENCY_CRITICAL=0, SIL_MTLD3D_VBLANK_GUARD=0, SIL_MTLD3D_BG_PREWARM=0).
-for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_WMGL_OCCLUSION_GUARD SIL_FOCUS_LATENCY_CRITICAL SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM SIL_CLASSIC_QOS SIL_CLASSIC_THREAD_QOS SIL_ROSETTA_EXCSRV_QOS SIL_CLASSIC_QOS_LOG; do
+# SIL_FOCUS_LATENCY_CRITICAL=0, SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED=1,
+# SIL_WINEMAC_REGULAR_CONHOST=1, SIL_WINEMAC_PRESERVE_HIDE_FOCUS=0,
+# SDL_JOYSTICK_* HIDAPI/background-event settings for winedevice.exe,
+# SIL_MTLD3D_VBLANK_GUARD=0, SIL_MTLD3D_BG_PREWARM=0).
+for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_WMGL_OCCLUSION_GUARD SIL_FOCUS_LATENCY_CRITICAL SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED SIL_WINEMAC_REGULAR_CONHOST SIL_WINEMAC_PRESERVE_HIDE_FOCUS SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM SIL_CLASSIC_QOS SIL_CLASSIC_THREAD_QOS SIL_ROSETTA_EXCSRV_QOS SIL_CLASSIC_QOS_LOG; do
   _occ_cx="__CX_UNIX_${_occ_v}"
   if [ -n "${!_occ_v:-}" ]; then
     export "$_occ_v=${!_occ_v}"
@@ -2606,9 +2678,11 @@ done
 
 # --- Wine settings -------------------------------------------------------------
 bootstrapper='HKCU\Software\Wine\AppDefaults\plutonium-bootstrapper-win32.exe'
-# World at War's native XAudio2_0 is only for T4: the bootstrapper key is shared
-# with Black Ops and BO2, so do not leave the override on for them.
-if [ "$t" != t4 ] && grep -q '"xaudio2_0"="native"' "$WINEPREFIX/user.reg" 2>/dev/null; then
+# World at War's native XAudio2_0 override on plutonium-bootstrapper-win32.exe
+# is ignored by Black Ops / BO2 (which load xaudio2_7) and MW3 (Miles), so keep
+# it across non-T4 launches (allowing Plutonium Online -> T4 to retain native
+# audio) and only remove it when WAW_XAUDIO=0.
+if ! on WAW_XAUDIO && { grep -q '"xaudio2_0"="native"' "$WINEPREFIX/user.reg" 2>/dev/null || [ "${prewarm_active:-0}" = 1 ]; }; then
   reg delete "$bootstrapper\\DllOverrides" /v xaudio2_0 /f
 fi
 # Direct3D is DXVK's (9) or DXMT's (11); wined3d only backs DirectDraw, where
@@ -3070,7 +3144,7 @@ if [ "$t" = steam ]; then
   # R_Init; World at War's music broke under Wine's xaudio2_0. Black Ops also
   # reads its video memory through DirectDraw (no3d reports 128 MB and caps the
   # textures to it). Per executable.
-  xa_dll= xa_cab= xa_on= bo2_xa_mode=builtin
+  xa_dll= xa_cab= xa_on= bo2_xa_mode=builtin waw_xa_status=builtin/disabled
   case "$s_id:$s_part" in
     bo2:sp|bo2:zm|bo2:mp) xa_dll=XAudio2_7 xa_cab=Jun2010_XAudio_x86.cab xa_on=BO2_XAUDIO ;;
     bo1:*)
@@ -3082,16 +3156,32 @@ if [ "$t" = steam ]; then
   esac
   if [ -n "$xa_dll" ]; then
     xa_lc=$(printf '%s' "$xa_dll" | tr '[:upper:]' '[:lower:]')
+    xa_installed=0
     if on "$xa_on" && declare -F sil_dx_ensure >/dev/null 2>&1 && sil_dx_ensure "$xa_lc" "$dir"; then
       mkdir -p "$WINEPREFIX/drive_c/windows/syswow64"
-      cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/$xa_lc.dll" ||
-        cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/$xa_lc.dll"
-      reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v "$xa_lc" /d native /f
-      [ "$s_id" = bo2 ] && bo2_xa_mode=native
-    else
-      if on "$xa_on"; then
-        printf '%s\n' "Warning: $xa_dll.dll could not be obtained (offline and no local DirectX redist found); audio may be missing." >> "$log"
+      if cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/$xa_lc.dll" ||
+         cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/$xa_lc.dll"; then
+        reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v "$xa_lc" /d native /f
+        xa_installed=1
+        [ "$s_id" = bo2 ] && bo2_xa_mode=native
+        if [ "$s_id" = waw ]; then
+          waw_xa_status=native/verified
+          if declare -F sil_dx_meta >/dev/null 2>&1 && declare -F sil_dx_sha_ok >/dev/null 2>&1 &&
+             sil_dx_meta xaudio2_0 && ! sil_dx_sha_ok "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_0.dll" "$sil_dx_sha"; then
+            waw_xa_status=native/unverified
+          fi
+        fi
+      else
+        printf '%s\n' "Warning: could not copy $xa_dll.dll into the Wine prefix; falling back to builtin audio." >> "$log"
+        [ "$s_id" = waw ] && waw_xa_status=builtin/copy-failed
       fi
+    elif on "$xa_on"; then
+      printf '%s\n' "Warning: $xa_dll.dll could not be obtained (offline and no local DirectX redist found); audio may be missing." >> "$log"
+      [ "$s_id" = waw ] && waw_xa_status=builtin/unavailable
+    else
+      [ "$s_id" = waw ] && waw_xa_status=builtin/disabled
+    fi
+    if [ "$xa_installed" != 1 ]; then
       reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v "$xa_lc" /f
       # Clear both Campaign executables so toggling T6SP-Mod leaves no stale override.
       if [ "$s_id:$s_part" = bo2:sp ]; then
@@ -3503,6 +3593,13 @@ if [ "$t" = steam ]; then
     printf 'Siliconium: BO2 preflight (mode=%s exe=%s xaudio2_7=%s lang=%s cmn_root=%s steam_api=%s)\n' \
       "${s_client:-steam}:$s_part" "$s_exe" "${bo2_xa_mode:-builtin}" "${bo2_loc_eff:-?}" "${bo2_sound_ok:-?}" "${bo2_steam_api_info:-?}" >> "$log"
   fi
+  if [ "$s_id" = waw ]; then
+    printf 'Siliconium: WaW preflight (mode=%s exe=%s WAW_XAUDIO=%s xaudio2_0=%s WAW_PERF_TUNE=%s mod=%s)\n' \
+      "${s_client:-steam}:$s_part" "$s_exe" "${WAW_XAUDIO:-1}" "${waw_xa_status:-builtin/disabled}" "${WAW_PERF_TUNE:-1}" "${m_mod:-none}" >> "$log"
+  fi
+  ctl_pad_mode=${s_pad:-native}
+  [ "$ctl_pad_mode" = map ] && ! on CONTROLLER_MAP && ctl_pad_mode=map-off
+  declare -F sil_log_controller_preflight >/dev/null 2>&1 && sil_log_controller_preflight "$log" "$ctl_pad_mode" "${m_mod:-none}"
   [ "$wmgl_active" = 1 ] && printf '%s\n' "Siliconium: WineMetalGL 4.9.1 active (direct OpenGL -> Metal${wmgl_gamma_file:+, GPU gamma LUT})" >> "$log"
   [ -n "${c1p_ver:-}" ] && printf '%s\n' "Siliconium: COD1Plus $c1p_ver active (APFS clone: $dir)" >> "$log"
   if [ "${m_mod:-}" = t7patch ]; then
@@ -3517,10 +3614,11 @@ if [ "$t" = steam ]; then
   guard="$kit/payload/steam/dialog-guard.exe"
   guard_pid= pad_pid= bots_pid=
   # Only trust a new log. An earlier failed scan must never enable a second
-  # input path alongside a successful launch.
+  # input path alongside a successful launch. Covers every IW-Pad title
+  # (CoD1, UO, CoD2, WaW, MW2, MW3).
   iwpad_check=
-  if [ "$s_id" = waw ] && [ "${m_start:-}" = iw-pad.exe ]; then
-    iwpad_before=
+  iwpad_before=
+  if [ "${m_start:-}" = iw-pad.exe ]; then
     # The adapter renames its previous log before opening the next one.
     if [ ! -e "$dir/iw-pad.log" ] || iwpad_before=$(stat -f %i "$dir/iw-pad.log" 2>/dev/null); then
       iwpad_check=1
@@ -3591,61 +3689,104 @@ if [ "$t" = steam ]; then
     printf 'Siliconium: WaW %s input=%s launcher=%s\n' "$s_part" "$s_pad" "${m_start:-game}" >> "$log"
   fi
   unset SIL_COD1_MP_STICK
+  steam_start_pad_mapper() {   # [startup|runtime]
+    local mode=${1:-startup}
+    [ -z "${pad_pid:-}" ] || return 0
+    on CONTROLLER_MAP && [ -f "$kit/payload/steam/pad-mapper.exe" ] || return 1
+    # Call of Duty 4, Modern Warfare 2 and 3: every button holds a numpad
+    # key bound to its exact command in the game's settings
+    # (steam_pad_binds); the keyboard keeps the player's bindings.
+    # In runtime fallback mode (after the game has already loaded its config),
+    # never edit saved configs underneath the running process: match numpad
+    # keys only if already bound at startup, else use stock PC bindings.
+    pad_ads=
+    if [ "$s_id" = waw ]; then
+      # Keep the previous mapper layout if already bound. A new
+      # retail profile has no keypad bindings until after launch.
+      pad_ads=$(steam_waw_mapper_layout)
+    elif [ "$s_kind" = iw ]; then
+      if [ "$mode" = runtime ]; then
+        local sp_cfg= iw_sub= iw_prof=
+        case "$s_id" in
+          mw3) sp_cfg="$(steam_subdir "$dir" players2)/config.cfg" ;;
+          mw2) sp_cfg="$(steam_subdir "$dir" players)/config.cfg" ;;
+          cod4)
+            if [ -n "${c4_home:-}" ]; then iw_sub="$c4_home/players"
+            else iw_sub=$(steam_subdir "$dir" players); fi
+            iw_prof=$(tr -d '\r\n' < "$iw_sub/profiles/active.txt" 2>/dev/null || true)
+            [ -n "$iw_prof" ] && sp_cfg="$iw_sub/profiles/$iw_prof/config.cfg" ;;
+        esac
+        if [ -n "$sp_cfg" ] && LC_ALL=C grep -Eiq '^bind[[:space:]]+KP_INS[[:space:]]+"\+speed_throw"' "$sp_cfg" 2>/dev/null; then
+          pad_ads=keys
+        fi
+      else
+        pad_ads=keys
+        # (CoD4X: the profiles in its AppData folder, c4_home. No comment
+        # inside the <( ) below: macOS's bash 3.2 parses it again when it
+        # runs, and an apostrophe in a comment there ended the whole
+        # Steam block with "bad substitution" in 1.1.0 and 1.1.1)
+        while IFS= read -r c; do steam_pad_binds "$c"; done \
+          < <(if [ -n "${c4_home:-}" ]; then find "$c4_home/players" -maxdepth 3 -name 'config*.cfg' 2>/dev/null
+              else find "$(steam_subdir "$dir" players)" "$(steam_subdir "$dir" players2)" -maxdepth 3 -name 'config*.cfg' 2>/dev/null; fi)
+      fi
+    elif [ "$s_id" = cod1 ]; then
+      if [ "$mode" = runtime ]; then
+        if LC_ALL=C grep -Eiq '^bind[[:space:]]+KP_INS[[:space:]]+"\+speed"' "$(steam_cod1_profile "$dir")" 2>/dev/null; then
+          pad_ads="keys q3"
+        fi
+      else
+        # Call of Duty: the same keys, its own commands (X also holds F11)
+        pad_ads=$(steam_cod1_mapper_layout "$cod1_base_dir" "$dir")
+        if [ "$s_part" = mp ]; then
+          printf 'Siliconium: CoD1 Multiplayer controller mapper (%s)\n' "$pad_ads" >> "$log"
+          if [ "${wmgl_active:-0}" = 1 ]; then
+            export SIL_COD1_MP_STICK="SilCoD1-$$-$RANDOM-$RANDOM"
+          fi
+        fi
+        steam_pad_binds "$(steam_cod1_profile "$dir")"
+      fi
+    elif [ "$s_id" = uo ]; then
+      uo_dir=$(steam_subdir "$dir" uo)
+      if [ "$mode" = runtime ]; then
+        if LC_ALL=C grep -Eiq '^bind[[:space:]]+KP_INS[[:space:]]+"\+speed"' "$uo_dir/uoconfig.cfg" 2>/dev/null; then
+          pad_ads="keys q3"
+        fi
+      else
+        # United Offensive: as Call of Duty, its settings in uo/ (CoDUOMP.exe
+        # also uses WineMetalGL's shared right-stick memory when active)
+        pad_ads=$(steam_cod1_mapper_layout "$dir" "$dir")
+        if [ "$s_part" = mp ]; then
+          printf 'Siliconium: United Offensive Multiplayer controller mapper (%s)\n' "$pad_ads" >> "$log"
+          if [ "${wmgl_active:-0}" = 1 ]; then
+            export SIL_COD1_MP_STICK="SilCoD1-$$-$RANDOM-$RANDOM"
+          fi
+        fi
+        for c in "$uo_dir/uoconfig.cfg" "$uo_dir/uoconfig_mp.cfg"; do steam_pad_binds "$c"; done
+      fi
+    elif [ "$s_id" = cod2 ]; then
+      cod2_main=$(steam_subdir "$dir" main)
+      cod2_players=$(steam_subdir "$cod2_main" players)
+      if [ "$mode" = runtime ]; then
+        local cod2_prof=
+        [ -f "$cod2_players/active.txt" ] && cod2_prof=$(tr -d '\r\n' < "$cod2_players/active.txt" 2>/dev/null || true)
+        if [ -n "$cod2_prof" ] && LC_ALL=C grep -Eiq '^bind[[:space:]]+KP_INS[[:space:]]+"\+speed"' "$cod2_players/$cod2_prof/config.cfg" 2>/dev/null; then
+          pad_ads="keys q3"
+        fi
+      else
+        # Call of Duty 2: as Call of Duty; its settings are in the
+        # profiles it makes on the first start (main/players)
+        pad_ads="keys q3"
+        while IFS= read -r c; do steam_pad_binds "$c"; done \
+          < <(find "$cod2_players" -maxdepth 3 -name 'config*.cfg' 2>/dev/null)
+      fi
+    fi
+    pad_log=/dev/null
+    [ -z "${SIL_COD1_MP_STICK:-}" ] || pad_log=$log
+    env -u WINELOADER "$plain_wine" "$kit/payload/steam/pad-mapper.exe" 21600 $pad_ads >> "$pad_log" 2>&1 &
+    pad_pid=$!
+  }
   case "$s_pad" in
-    map) if on CONTROLLER_MAP && [ -f "$kit/payload/steam/pad-mapper.exe" ]; then
-             # Call of Duty 4, Modern Warfare 2 and 3: every button holds a numpad
-             # key bound to its exact command in the game's settings
-             # (steam_pad_binds); the keyboard keeps the player's bindings
-             pad_ads=
-             if [ "$s_id" = waw ]; then
-               # Keep the previous mapper layout if already bound. A new
-               # retail profile has no keypad bindings until after launch.
-               pad_ads=$(steam_waw_mapper_layout)
-             elif [ "$s_kind" = iw ]; then
-               pad_ads=keys
-               # (CoD4X: the profiles in its AppData folder, c4_home. No comment
-               # inside the <( ) below: macOS's bash 3.2 parses it again when it
-               # runs, and an apostrophe in a comment there ended the whole
-               # Steam block with "bad substitution" in 1.1.0 and 1.1.1)
-               while IFS= read -r c; do steam_pad_binds "$c"; done \
-                 < <(if [ -n "${c4_home:-}" ]; then find "$c4_home/players" -maxdepth 3 -name 'config*.cfg' 2>/dev/null
-                     else find "$(steam_subdir "$dir" players)" "$(steam_subdir "$dir" players2)" -maxdepth 3 -name 'config*.cfg' 2>/dev/null; fi)
-             elif [ "$s_id" = cod1 ]; then
-               # Call of Duty: the same keys, its own commands (X also holds F11)
-               pad_ads=$(steam_cod1_mapper_layout "$cod1_base_dir" "$dir")
-               if [ "$s_part" = mp ]; then
-                 printf 'Siliconium: CoD1 Multiplayer controller mapper (%s)\n' "$pad_ads" >> "$log"
-                 if [ "${wmgl_active:-0}" = 1 ]; then
-                   export SIL_COD1_MP_STICK="SilCoD1-$$-$RANDOM-$RANDOM"
-                 fi
-               fi
-               steam_pad_binds "$(steam_cod1_profile "$dir")"
-             elif [ "$s_id" = uo ]; then
-               # United Offensive: as Call of Duty, its settings in uo/ (CoDUOMP.exe
-               # also uses WineMetalGL's shared right-stick memory when active)
-               pad_ads=$(steam_cod1_mapper_layout "$dir" "$dir")
-               if [ "$s_part" = mp ]; then
-                 printf 'Siliconium: United Offensive Multiplayer controller mapper (%s)\n' "$pad_ads" >> "$log"
-                 if [ "${wmgl_active:-0}" = 1 ]; then
-                   export SIL_COD1_MP_STICK="SilCoD1-$$-$RANDOM-$RANDOM"
-                 fi
-               fi
-               uo_dir=$(steam_subdir "$dir" uo)
-               for c in "$uo_dir/uoconfig.cfg" "$uo_dir/uoconfig_mp.cfg"; do steam_pad_binds "$c"; done
-             elif [ "$s_id" = cod2 ]; then
-               # Call of Duty 2: as Call of Duty; its settings are in the
-               # profiles it makes on the first start (main/players)
-               pad_ads="keys q3"
-               cod2_main=$(steam_subdir "$dir" main)
-               cod2_players=$(steam_subdir "$cod2_main" players)
-               while IFS= read -r c; do steam_pad_binds "$c"; done \
-                 < <(find "$cod2_players" -maxdepth 3 -name 'config*.cfg' 2>/dev/null)
-             fi
-             pad_log=/dev/null
-             [ -z "${SIL_COD1_MP_STICK:-}" ] || pad_log=$log
-             env -u WINELOADER "$plain_wine" "$kit/payload/steam/pad-mapper.exe" 21600 $pad_ads >> "$pad_log" 2>&1 &
-             pad_pid=$!
-           fi ;;
+    map) steam_start_pad_mapper || true ;;
   esac
   if [ "${cod4x_bots:-0}" = 1 ]; then
     pkill -f 'cod4x18_dedrun\.exe' 2>/dev/null || true
@@ -3724,10 +3865,16 @@ PY
     steam_env=()
     [ "${s_client:-}" != own ] && steam_env=(SteamAppId="$s_app" SteamGameId="$s_app")
     [ "$s_kind" = q3 ] && steam_env+=(WINEPATH='C:\Program Files (x86)\Steam')
-    # IW-Pad launcher (iw-pad.exe) picks CoDUOSP.exe over CoDSP.exe when both
-    # share a folder (Steam / Deluxe Edition) unless IWPAD_EXE names the exe.
-    if [ "${m_start:-}" = iw-pad.exe ] && { [ "$s_kind" = q3 ] || [ "$s_id" = waw ]; }; then
+    # Always pass IWPAD_EXE="$s_exe" when launching via iw-pad.exe (CoD1, UO,
+    # CoD2, WaW, MW2, MW3) so case-mismatched or multi-exe folders launch the
+    # exact target executable. Because iw-pad.exe skips creating
+    # noship_create_steam_appid.txt when IWPAD_EXE is set, create it here for
+    # MW2/MW3 (already tracked in md_extra and removed cleanly on exit).
+    if [ "${m_start:-}" = iw-pad.exe ] && [ -n "${s_exe:-}" ]; then
       steam_env+=(IWPAD_EXE="$s_exe")
+      if [ "$s_id" = mw2 ] || [ "$s_id" = mw3 ]; then
+        [ -e "$dir/noship_create_steam_appid.txt" ] || : > "$dir/noship_create_steam_appid.txt" 2>/dev/null || true
+      fi
     fi
     game_wine=$wine game_unset=
     # (Advanced Warfare / Infinite Warfare's engine clone, or mtld3d's D3D9->Metal
@@ -3909,36 +4056,72 @@ PY
     # (Ghosts' multiplayer passes its executable: a Ghosts name keeps the hiding)
     focus_helper "${m_start:+${m_start##*/}:}$s_exe" 0
   fi
-  # An unsupported T4 image returns before installing any hooks. Do not
-  # infer failure from a timeout, a partial hook set or an unplugged pad.
+  # Monitor IW-Pad initialization for every title using iw-pad.exe (CoD1, UO,
+  # CoD2, WaW, MW2, MW3). If IW-Pad rejects the build or fails to initialize,
+  # copy iw-pad.log for diagnostics and fall back cleanly to pad-mapper.exe.
+  iwpad_limit=${SIL_IWPAD_CHECK_LIMIT:-15}
+  iwpad_poll_sec=${SIL_IWPAD_POLL_SEC:-2}
   while [ -n "$(game_pids "$s_exe")" ] || steam_t7patch_retry; do
     if [ -n "$t7_check_until" ] && [ "$SECONDS" -le "$t7_check_until" ]; then
       steam_t7patch_check_crash
     fi
     if [ -n "$iwpad_check" ]; then
       iwpad_check=$((iwpad_check + 1))
-      case "$(steam_waw_iwpad_status "$dir/iw-pad.log" "$iwpad_before")" in
+      iwpad_log_dst="logs/iw-pad-${s_id:-game}.log"
+      iwpad_st=$(steam_waw_iwpad_status "$dir/iw-pad.log" "$iwpad_before")
+      case "$iwpad_st" in
         disabled)
           iwpad_check=
-          if [ "${waw_has_gpad:-0}" = 1 ]; then
-            printf '%s\n' 'Siliconium: IW-Pad rejected this WaW build before hooks. Keeping native controller support.' >> "$log"
-          elif on CONTROLLER_MAP && [ -f "$kit/payload/steam/pad-mapper.exe" ]; then
-            printf '%s\n' 'Siliconium: IW-Pad rejected this WaW build before hooks. Using controller mapper.' >> "$log"
-            pad_ads=$(steam_waw_mapper_layout)
-            env -u WINELOADER "$plain_wine" "$kit/payload/steam/pad-mapper.exe" 21600 $pad_ads > /dev/null 2>&1 &
-            pad_pid=$!
+          [ -s "$dir/iw-pad.log" ] && cp -f "$dir/iw-pad.log" "$home/$iwpad_log_dst" 2>/dev/null || true
+          iwpad_reason=$(LC_ALL=C grep -m1 -E '^(auto-scan .* failed|unsupported game build|no game image found)' "$dir/iw-pad.log" 2>/dev/null | tr -d '\r' || true)
+          if [ "$s_id" = waw ] && [ "${waw_has_gpad:-0}" = 1 ]; then
+            printf 'Siliconium: IW-Pad rejected this %s build%s. Keeping native controller support (see %s).\n' \
+              "$s_name" "${iwpad_reason:+ ($iwpad_reason)}" "$iwpad_log_dst" >> "$log"
+          elif steam_start_pad_mapper runtime; then
+            printf 'Siliconium: IW-Pad rejected this %s build%s. Using controller mapper (see %s).\n' \
+              "$s_name" "${iwpad_reason:+ ($iwpad_reason)}" "$iwpad_log_dst" >> "$log"
+          else
+            printf 'Siliconium: IW-Pad rejected this %s build%s (see %s).\n' \
+              "$s_name" "${iwpad_reason:+ ($iwpad_reason)}" "$iwpad_log_dst" >> "$log"
           fi ;;
-        installed) iwpad_check= ;;
+        installed)
+          iwpad_check=
+          [ -s "$dir/iw-pad.log" ] && cp -f "$dir/iw-pad.log" "$home/$iwpad_log_dst" 2>/dev/null || true
+          if [ "${SIL_INPUT_MONITORING:-}" = 0 ] && LC_ALL=C grep -Fq 'no XInput pad in any slot or WinMM joystick' "$dir/iw-pad.log" 2>/dev/null; then
+            printf 'Siliconium: IW-Pad hooked %s but Wine saw no controller while macOS Input Monitoring is off (see %s).\n' \
+              "$s_name" "$iwpad_log_dst" >> "$log"
+          fi ;;
         partial)
-          printf '%s\n' 'Siliconium: IW-Pad installed only some hooks. Choose None and relaunch to use the mapper.' >> "$log"
-          iwpad_check= ;;
-        *) if [ "$iwpad_check" -gt 15 ]; then
-             printf '%s\n' 'Siliconium: IW-Pad initialization unconfirmed. Check iw-pad-waw.log.' >> "$log"
+          iwpad_check=
+          [ -s "$dir/iw-pad.log" ] && cp -f "$dir/iw-pad.log" "$home/$iwpad_log_dst" 2>/dev/null || true
+          printf 'Siliconium: IW-Pad installed only some hooks for %s (see %s). Choose None and relaunch to use the mapper.\n' \
+            "$s_name" "$iwpad_log_dst" >> "$log" ;;
+        *) if [ "$iwpad_check" -gt "$iwpad_limit" ]; then
              iwpad_check=
+             iwpad_new_log=0
+             if [ -f "$dir/iw-pad.log" ] && [ ! -L "$dir/iw-pad.log" ] && [ -s "$dir/iw-pad.log" ]; then
+               if [ -z "$iwpad_before" ] || [ "$(stat -f %i "$dir/iw-pad.log" 2>/dev/null || true)" != "$iwpad_before" ]; then
+                 iwpad_new_log=1
+                 cp -f "$dir/iw-pad.log" "$home/$iwpad_log_dst" 2>/dev/null || true
+               fi
+             fi
+             # Never spawn pad-mapper.exe on an ambiguous timeout (whether the
+             # log is missing, empty, reused-inode, or still initializing): only
+             # a confirmed pre-hook rejection ("disabled") can safely enable a
+             # second input path without risking duplicate controller input.
+             if [ "$iwpad_new_log" = 1 ]; then
+               iwpad_reason=$(LC_ALL=C grep -m1 -E '(auto-scan .* failed|unsupported game build|no game image found|failed)' "$dir/iw-pad.log" 2>/dev/null | tr -d '\r' || true)
+               [ -n "$iwpad_reason" ] || iwpad_reason="did not reach hooks installed"
+               printf 'Siliconium: IW-Pad initialization unconfirmed for %s (%s). Check %s (choose None and relaunch to use the controller mapper).\n' \
+                 "$s_name" "$iwpad_reason" "$iwpad_log_dst" >> "$log"
+             else
+               printf 'Siliconium: IW-Pad initialization unconfirmed for %s (no new iw-pad.log written). Check %s or choose None and relaunch to use the controller mapper.\n' \
+                 "$s_name" "$iwpad_log_dst" >> "$log"
+             fi
            fi ;;
       esac
     fi
-    sleep 2
+    sleep "$iwpad_poll_sec"
   done
   mtld3d_save_cache
   if [ -z "${s_client:-}" ] || [ "${s_client:-}" = own ]; then steam_mod_remove "$dir"; fi
@@ -4265,6 +4448,7 @@ PY
   fi
   # shellcheck disable=SC2086
   : > "$log"
+  declare -F sil_log_controller_preflight >/dev/null 2>&1 && sil_log_controller_preflight "$log" native none
   printf '==> %s\n' "Starting Black Ops III..."
   focus_helper "${boiii_exe##*/}"
   boiii_watch_pid=
@@ -4604,10 +4788,15 @@ if [ "$t" = t5 ]; then
   # so standalone / "Own game file source" installs without redist/ work too.
   if ! on BO1_XAUDIO; then
     reg delete "$bootstrapper\\DllOverrides" /v xaudio2_7 /f
-  elif sil_dx_ensure xaudio2_7 "$dir"; then
-    cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" ||
-      cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll"
-    reg add "$bootstrapper\\DllOverrides" /v xaudio2_7 /d native /f
+  elif declare -F sil_dx_ensure >/dev/null 2>&1 && sil_dx_ensure xaudio2_7 "$dir"; then
+    mkdir -p "$WINEPREFIX/drive_c/windows/syswow64"
+    if cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" ||
+       cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll"; then
+      reg add "$bootstrapper\\DllOverrides" /v xaudio2_7 /d native /f
+    else
+      printf '%s\n' "Warning: could not copy XAudio2_7.dll into the Wine prefix; Black Ops gunfire audio may be silent." >&2
+      reg delete "$bootstrapper\\DllOverrides" /v xaudio2_7 /f
+    fi
   else
     printf '%s\n' "Warning: XAudio2_7.dll could not be obtained (offline and no local DirectX redist found); Black Ops gunfire audio may be silent." >&2
     reg delete "$bootstrapper\\DllOverrides" /v xaudio2_7 /f
@@ -4678,12 +4867,28 @@ elif [ "$t" = t4 ]; then
   # leaves the game's streamed music/2D sounds silent here (the round-change
   # music, the power-up jingles, the Mystery Box). Use Microsoft's verified
   # native XAudio2_0 (from local redist or one-time official DirectX Jun2010
-  # download) for T4 only, since the bootstrapper key is shared with the others.
-  if on WAW_XAUDIO && sil_dx_ensure xaudio2_0 "$dir"; then
-    cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_0.dll" ||
-      cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_0.dll"
-    reg add "$bootstrapper\\DllOverrides" /v xaudio2_0 /d native /f
+  # download) on plutonium-bootstrapper-win32.exe (ignored by BO1/BO2/MW3).
+  waw_xa_status=builtin/disabled
+  if on WAW_XAUDIO && declare -F sil_dx_ensure >/dev/null 2>&1 && sil_dx_ensure xaudio2_0 "$dir"; then
+    mkdir -p "$WINEPREFIX/drive_c/windows/syswow64"
+    if cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_0.dll" ||
+       cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_0.dll"; then
+      reg add "$bootstrapper\\DllOverrides" /v xaudio2_0 /d native /f
+      waw_xa_status=native/verified
+      if declare -F sil_dx_meta >/dev/null 2>&1 && declare -F sil_dx_sha_ok >/dev/null 2>&1 &&
+         sil_dx_meta xaudio2_0 && ! sil_dx_sha_ok "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_0.dll" "$sil_dx_sha"; then
+        waw_xa_status=native/unverified
+      fi
+    else
+      printf '%s\n' "Warning: could not copy XAudio2_0.dll into the Wine prefix; World at War audio may be missing." >&2
+      reg delete "$bootstrapper\\DllOverrides" /v xaudio2_0 /f
+      waw_xa_status=builtin/copy-failed
+    fi
   else
+    if on WAW_XAUDIO; then
+      printf '%s\n' "Warning: XAudio2_0.dll could not be obtained (offline and no local DirectX redist found); World at War audio may be missing." >&2
+      waw_xa_status=builtin/unavailable
+    fi
     reg delete "$bootstrapper\\DllOverrides" /v xaudio2_0 /f
   fi
 elif [ "$t" = iw5 ]; then
@@ -4813,10 +5018,14 @@ else
   # Wine's builtin left its gunfire and most weapon sounds silent on some Macs
   # (GitHub issue #2). Use Microsoft's verified native XAudio2_7 (from local
   # redist or one-time official DirectX Jun2010 download).
-  if on BO2_XAUDIO && sil_dx_ensure xaudio2_7 "$dir"; then
-    cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" ||
-      cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll"
-    reg add "$bootstrapper\\DllOverrides" /v xaudio2_7 /d native /f
+  if on BO2_XAUDIO && declare -F sil_dx_ensure >/dev/null 2>&1 && sil_dx_ensure xaudio2_7 "$dir"; then
+    mkdir -p "$WINEPREFIX/drive_c/windows/syswow64"
+    if cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll" ||
+       cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/xaudio2_7.dll"; then
+      reg add "$bootstrapper\\DllOverrides" /v xaudio2_7 /d native /f
+    else
+      reg delete "$bootstrapper\\DllOverrides" /v xaudio2_7 /f
+    fi
   else
     reg delete "$bootstrapper\\DllOverrides" /v xaudio2_7 /f
   fi
@@ -4940,6 +5149,7 @@ if [ "$t" = iw4 ]; then
   # Only fall back to launching iw4x.exe directly when offline; when online,
   # retry once after clearing a potentially stale cache/iw4x.db before failing.
   : > "$log"
+  declare -F sil_log_controller_preflight >/dev/null 2>&1 && sil_log_controller_preflight "$log" native none
   iw4_first=0
   if [ ! -f iw4x.exe ] || { [ ! -d iw4x ] && [ ! -d main/iw4x ]; }; then
     iw4_first=1
@@ -5002,6 +5212,11 @@ case "$t:$mode" in
 esac
 # (Plutonium's launcher starts the bootstrapper, which runs the game)
 : > "$log"
+declare -F sil_log_controller_preflight >/dev/null 2>&1 && sil_log_controller_preflight "$log" native none
+if [ "$t" = t4 ]; then
+  printf 'Siliconium: WaW preflight (mode=plutonium:%s exe=plutonium-bootstrapper-win32.exe WAW_XAUDIO=%s xaudio2_0=%s WAW_PERF_TUNE=%s mod=none)\n' \
+    "$mode" "${WAW_XAUDIO:-1}" "${waw_xa_status:-builtin/disabled}" "${WAW_PERF_TUNE:-1}" >> "$log"
+fi
 printf '==> %s\n' "Starting Plutonium…"
 focus_helper plutonium-bootstrapper-win32.exe
 if [ "${4:-}" != --lan ] && [ "$mode" != declassified ]; then

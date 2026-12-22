@@ -50,6 +50,8 @@
 #import <string.h>
 #import <time.h>
 
+#import "dx12-winemac-cmdtab-arm64.h"
+
 static int g_ds_bgra8_enabled = 1;
 static int g_ds_log_enabled = 0;
 
@@ -760,6 +762,14 @@ static void install_menubar_main_thread_guard(void)
                                   (IMP)mw4_ds_menubar_did_layout, &g_ds_orig_menubar_did_layout);
 }
 
+__attribute__((constructor))
+static void mw4_winemac_console_init(void)
+{
+    if (env_is_zero("MW4_RUNTIME_GUARD") || env_is_zero("MW4_RUNTIME_ARM64")) return;
+    if (!sil_wm_is_console_helper_process()) return;
+    sil_winemac_cmdtab_install_console_accessory("mw4-ds", env_is_truthy("MW4_DIRECT_SCANOUT_LOG"));
+}
+
 void mw4_direct_scanout_install(void)
 {
     static dispatch_once_t once;
@@ -777,6 +787,7 @@ void mw4_direct_scanout_install(void)
         swizzle_instance_method(metalCls, @selector(nextDrawable),
                                 (IMP)mw4_ds_nextDrawable, &g_ds_orig_nextDrawable);
         install_menubar_main_thread_guard();
+        sil_winemac_cmdtab_install_displays_dedup("mw4-ds", g_ds_log_enabled);
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         NSOperationQueue *mainQ = [NSOperationQueue mainQueue];

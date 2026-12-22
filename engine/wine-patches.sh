@@ -13,6 +13,7 @@ series=(
   winemac-mouselook winemac-transparent-cursor winemac-game-presentation
   winemac-mouselook-position winemac-reapply-gamma winemac-hide-on-deactivate
   winemac-mouselook-input winemac-mouselook-hid winemac-borderless-direct-display
+  winemac-displays-changed-dedup winemac-cmdtab-focus-preserve
   xinput-async-vibration
 )
 patch_file() {

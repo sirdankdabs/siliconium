@@ -1021,4 +1021,250 @@ for fn in m10_bo7 m10_mw4 m10_mw19 m10_bo6 m10_cw m10_iw8; do
 done
 pass "M10 collision-free stage-mask normalization verified across all 6 DX12 launchers (.coh64 vs .coh100 vs .coh40)"
 
+# ----------------------------------------------------------------------------
+# 12. CrossArch Wine 12 winemac.so Cmd+Tab DISPLAYS_CHANGED dedup + conhost.exe
+#     Accessory swizzle (both libdx12-direct-scanout-arm64.dylib & libmw4-runtime-arm64.dylib)
+# ----------------------------------------------------------------------------
+ca_overlay="$root/kit/payload/bo7/crossarch-overlay.tar.xz"
+if [ -f "$ca_overlay" ]; then
+  tar -xJf "$ca_overlay" -C "$tmp" ./lib/wine/aarch64-unix/winemac.so
+  ca_wm="$tmp/lib/wine/aarch64-unix/winemac.so"
+  nm "$ca_wm" > "$tmp/ca_nm.txt"
+  for req_sym in \
+    '-[WineApplicationController sendDisplaysChanged:]' \
+    '-[WineApplicationController applicationDidBecomeActive:]' \
+    '-[WineApplicationController transformProcessToForeground:]' \
+    '-[WineApplicationController tryToActivateIgnoringOtherApps:]' \
+    '_OBJC_IVAR_$_WineApplicationController.latentDisplayModes'; do
+    grep -Fq -- "$req_sym" "$tmp/ca_nm.txt" || fail "CrossArch overlay winemac.so missing $req_sym"
+  done
+  pass "CrossArch overlay aarch64-unix/winemac.so WineApplicationController selectors & ivar verified"
+fi
+
+# Build a synthetic dlopen'able mock winemac.so defining WineApplicationController
+# with exact Wine 12 ObjC signatures (v20@0:8B16, v24@0:8@16, latentDisplayModes ivar)
+# to exercise lazy _dyld_register_func_for_add_image + WillFinishLaunching arming.
+cat > "$tmp/mock_ca_winemac.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <stdint.h>
+
+int g_mock_send_displays_calls = 0;
+int g_mock_did_become_active_calls = 0;
+int g_mock_transform_fg_calls = 0;
+int g_mock_try_activate_calls = 0;
+
+@interface WineApplicationController : NSObject {
+@public
+    NSMutableDictionary *latentDisplayModes;
+}
+- (void)sendDisplaysChanged:(BOOL)activating;
+- (void)applicationDidBecomeActive:(NSNotification *)note;
+- (void)cgDisplay:(uint32_t)display wasReconfiguredWithFlags:(uint32_t)flags;
+- (void)transformProcessToForeground:(BOOL)activateIfTransformed;
+- (void)tryToActivateIgnoringOtherApps:(BOOL)ignore;
+@end
+
+@implementation WineApplicationController
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        latentDisplayModes = [[NSMutableDictionary alloc] init];
+    }
+    return self;
+}
+- (void)sendDisplaysChanged:(BOOL)activating {
+    (void)activating;
+    g_mock_send_displays_calls++;
+}
+- (void)applicationDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    g_mock_did_become_active_calls++;
+    [latentDisplayModes removeAllObjects];
+    [self sendDisplaysChanged:YES];
+}
+- (void)cgDisplay:(uint32_t)display wasReconfiguredWithFlags:(uint32_t)flags {
+    (void)display; (void)flags;
+    [self sendDisplaysChanged:NO];
+}
+- (void)transformProcessToForeground:(BOOL)activateIfTransformed {
+    g_mock_transform_fg_calls++;
+    if (NSApp) {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    }
+    if (activateIfTransformed) {
+        [self tryToActivateIgnoringOtherApps:YES];
+    }
+}
+- (void)tryToActivateIgnoringOtherApps:(BOOL)ignore {
+    (void)ignore;
+    g_mock_try_activate_calls++;
+}
+@end
+EOF
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -framework AppKit -install_name "@rpath/winemac.so" \
+  -o "$tmp/winemac.so" "$tmp/mock_ca_winemac.m"
+codesign -fs - "$tmp/winemac.so" >/dev/null 2>&1
+
+# Probe harness (mocks NSApplication activationPolicy in-process so it NEVER touches WindowServer focus)
+cat > "$tmp/probe_winemac_cmdtab.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <dlfcn.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+
+static NSApplicationActivationPolicy g_sim_policy = NSApplicationActivationPolicyProhibited;
+
+static NSApplicationActivationPolicy sim_activationPolicy(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return g_sim_policy;
+}
+static BOOL sim_setActivationPolicy(id self, SEL _cmd, NSApplicationActivationPolicy pol) {
+    (void)self; (void)_cmd;
+    g_sim_policy = pol;
+    return YES;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        const char *wm_path = getenv("TEST_MOCK_WINEMAC");
+        const char *mode = getenv("TEST_WM_MODE");
+        if (!wm_path || !mode) {
+            fprintf(stderr, "missing TEST_MOCK_WINEMAC / TEST_WM_MODE\n");
+            return 2;
+        }
+        (void)argc; (void)argv;
+
+        /* Stub activationPolicy BEFORE touching NSApplication so real WindowServer focus is untouched. */
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(activationPolicy)),
+                                 (IMP)sim_activationPolicy);
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(setActivationPolicy:)),
+                                 (IMP)sim_setActivationPolicy);
+        [NSApplication sharedApplication];
+
+        void *h = dlopen(wm_path, RTLD_NOW | RTLD_GLOBAL);
+        if (!h) {
+            fprintf(stderr, "dlopen(%s) failed: %s\n", wm_path, dlerror());
+            return 3;
+        }
+        /* Post WillFinishLaunching (as Wine's [NSApp run] does after dlopen("winemac.so")). */
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationWillFinishLaunchingNotification
+                                                            object:NSApp];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+
+        Class cls = objc_getClass("WineApplicationController");
+        if (!cls) {
+            fprintf(stderr, "missing WineApplicationController\n");
+            return 4;
+        }
+        id ctrl = [[cls alloc] init];
+        int *p_send = (int *)dlsym(h, "g_mock_send_displays_calls");
+        int *p_act  = (int *)dlsym(h, "g_mock_did_become_active_calls");
+        int *p_tf   = (int *)dlsym(h, "g_mock_transform_fg_calls");
+        int *p_try  = (int *)dlsym(h, "g_mock_try_activate_calls");
+        if (!p_send || !p_act || !p_tf || !p_try) return 5;
+
+        if (strcmp(mode, "dedup") == 0) {
+            for (int i = 0; i < 5; i++) {
+                ((void (*)(id, SEL, id))objc_msgSend)(ctrl, sel_registerName("applicationDidBecomeActive:"), nil);
+                ((void (*)(id, SEL, uint32_t, uint32_t))objc_msgSend)(
+                    ctrl, sel_registerName("cgDisplay:wasReconfiguredWithFlags:"), 1U, 0U);
+            }
+            int after_noop = *p_send;
+            int act_calls = *p_act;
+
+            /* Seed latentDisplayModes to verify realized latent modes ALWAYS pass through. */
+            Ivar iv = class_getInstanceVariable(cls, "latentDisplayModes");
+            NSMutableDictionary *latent = iv ? object_getIvar(ctrl, iv) : nil;
+            if (latent) {
+                latent[@(1)] = @"latent-mode";
+            }
+            ((void (*)(id, SEL, id))objc_msgSend)(ctrl, sel_registerName("applicationDidBecomeActive:"), nil);
+            int after_latent = *p_send;
+
+            /* Next call with empty latentDisplayModes must be deduplicated again. */
+            ((void (*)(id, SEL, id))objc_msgSend)(ctrl, sel_registerName("applicationDidBecomeActive:"), nil);
+            int after_latent_noop = *p_send;
+
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(ctrl, sel_registerName("transformProcessToForeground:"), YES);
+            printf("DEDUP noop=%d act=%d latent=%d latent_noop=%d tf=%d try=%d pol=%ld\n",
+                   after_noop, act_calls, after_latent, after_latent_noop,
+                   *p_tf, *p_try, (long)g_sim_policy);
+        } else if (strcmp(mode, "console") == 0) {
+            int *ds_ptr = (int *)dlsym(RTLD_DEFAULT, "sil_dx12_direct_scanout_active");
+            int ds_active = ds_ptr ? *ds_ptr : 0;
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(ctrl, sel_registerName("transformProcessToForeground:"), YES);
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(ctrl, sel_registerName("tryToActivateIgnoringOtherApps:"), YES);
+            printf("CONSOLE ds=%d tf=%d try=%d pol=%ld\n",
+                   ds_active, *p_tf, *p_try, (long)g_sim_policy);
+        } else {
+            return 6;
+        }
+    }
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -framework AppKit -o "$tmp/probe_winemac_cmdtab" "$tmp/probe_winemac_cmdtab.m"
+codesign -fs - "$tmp/probe_winemac_cmdtab" >/dev/null 2>&1
+
+# Copy executable to real console/loader basenames to test exact argv[0]/argv[1] detection
+for name in conhost.exe wineconsole.exe cmd.exe wine; do
+  cp -f "$tmp/probe_winemac_cmdtab" "$tmp/$name"
+  codesign -fs - "$tmp/$name" >/dev/null 2>&1
+done
+
+# 12a. dx12-direct-scanout DISPLAYS_CHANGED dedup + latent pass-through + opt-out
+out_dd=$(TEST_MOCK_WINEMAC="$tmp/winemac.so" TEST_WM_MODE=dedup \
+  DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_winemac_cmdtab" 'C:\bo7\cod25-cod.exe' 2>"$tmp/dd.err")
+printf '%s\n' "$out_dd" | grep -Fq 'DEDUP noop=0 act=5 latent=1 latent_noop=1 tf=1 try=1 pol=0' \
+  || fail "dx12-ds DISPLAYS_CHANGED dedup failed: stdout='$out_dd' stderr='$(cat "$tmp/dd.err")'"
+
+out_dd_always=$(TEST_MOCK_WINEMAC="$tmp/winemac.so" TEST_WM_MODE=dedup \
+  SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED=1 \
+  DYLD_INSERT_LIBRARIES="$dylib" "$tmp/probe_winemac_cmdtab" 'C:\bo7\cod25-cod.exe' 2>/dev/null)
+printf '%s\n' "$out_dd_always" | grep -Fq 'DEDUP noop=10 act=5 latent=11 latent_noop=12 tf=1 try=1 pol=0' \
+  || fail "SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED=1 opt-out failed: $out_dd_always"
+
+# 12b. dx12-direct-scanout console helpers (conhost.exe, wineconsole.exe, cmd.exe, wine conhost.exe):
+#      Accessory policy (1), 0 orig foreground/activate calls, DS inactive (0), 0-byte stderr!
+for cname in conhost.exe wineconsole.exe cmd.exe; do
+  out_c=$(TEST_MOCK_WINEMAC="$tmp/winemac.so" TEST_WM_MODE=console \
+    DYLD_INSERT_LIBRARIES="$dylib" "$tmp/$cname" 2>"$tmp/c.err")
+  printf '%s\n' "$out_c" | grep -Fq 'CONSOLE ds=0 tf=0 try=0 pol=1' \
+    || fail "dx12-ds $cname Accessory swizzle failed: stdout='$out_c' stderr='$(cat "$tmp/c.err")'"
+  [ ! -s "$tmp/c.err" ] || fail "dx12-ds $cname emitted unexpected stderr: $(cat "$tmp/c.err")"
+done
+out_wine_c=$(TEST_MOCK_WINEMAC="$tmp/winemac.so" TEST_WM_MODE=console \
+  DYLD_INSERT_LIBRARIES="$dylib" "$tmp/wine" 'C:\windows\system32\conhost.exe' 2>"$tmp/wc.err")
+printf '%s\n' "$out_wine_c" | grep -Fq 'CONSOLE ds=0 tf=0 try=0 pol=1' \
+  || fail "dx12-ds wine+conhost.exe Accessory swizzle failed: stdout='$out_wine_c' stderr='$(cat "$tmp/wc.err")'"
+[ ! -s "$tmp/wc.err" ] || fail "dx12-ds wine+conhost.exe emitted unexpected stderr: $(cat "$tmp/wc.err")"
+
+# Opt-out SIL_WINEMAC_REGULAR_CONHOST=1 restores stock Regular (0) policy
+out_c_reg=$(TEST_MOCK_WINEMAC="$tmp/winemac.so" TEST_WM_MODE=console \
+  SIL_WINEMAC_REGULAR_CONHOST=1 \
+  DYLD_INSERT_LIBRARIES="$dylib" "$tmp/conhost.exe" 2>"$tmp/cr.err")
+printf '%s\n' "$out_c_reg" | grep -Fq 'CONSOLE ds=0 tf=1 try=2 pol=0' \
+  || fail "SIL_WINEMAC_REGULAR_CONHOST=1 opt-out failed: $out_c_reg"
+[ ! -s "$tmp/cr.err" ] || fail "SIL_WINEMAC_REGULAR_CONHOST=1 emitted stderr: $(cat "$tmp/cr.err")"
+
+# 12c. Coexistence with libmw4-runtime-arm64.dylib (both loaded -> zero double-swizzle)
+if [ -n "${mw4_rt:-}" ] && [ -f "$mw4_rt" ]; then
+  out_co_dd=$(TEST_MOCK_WINEMAC="$tmp/winemac.so" TEST_WM_MODE=dedup \
+    DYLD_INSERT_LIBRARIES="$mw4_rt:$dylib" "$tmp/probe_winemac_cmdtab" 'C:\mw4\sp26\sp26-cod.exe' 2>/dev/null)
+  printf '%s\n' "$out_co_dd" | grep -Fq 'DEDUP noop=0 act=5 latent=1 latent_noop=1 tf=1 try=1 pol=0' \
+    || fail "mw4+dx12 coexistence DISPLAYS_CHANGED dedup failed: $out_co_dd"
+
+  out_co_c=$(TEST_MOCK_WINEMAC="$tmp/winemac.so" TEST_WM_MODE=console \
+    DYLD_INSERT_LIBRARIES="$mw4_rt:$dylib" "$tmp/conhost.exe" 2>"$tmp/coc.err")
+  printf '%s\n' "$out_co_c" | grep -Fq 'CONSOLE ds=0 tf=0 try=0 pol=1' \
+    || fail "mw4+dx12 coexistence conhost Accessory failed: stdout='$out_co_c' stderr='$(cat "$tmp/coc.err")'"
+  [ ! -s "$tmp/coc.err" ] || fail "mw4+dx12 coexistence conhost emitted stderr: $(cat "$tmp/coc.err")"
+fi
+pass "CrossArch winemac.so DISPLAYS_CHANGED dedup (noop/latent/opt-out) + conhost/wineconsole/cmd Accessory swizzle + mw4 coexistence verified"
+
 echo "ALL DX12 DIRECT SCANOUT TESTS PASSED"

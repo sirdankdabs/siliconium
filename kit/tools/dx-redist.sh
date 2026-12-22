@@ -16,6 +16,7 @@
 
 SIL_DX_REDIST_URL="https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe"
 SIL_DX_REDIST_SHA256="053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b"
+: "${SIL_DX_REDIST_DOWNLOAD_FAILED:=0}"
 
 sil_dx_meta() {
   # Sets sil_dx_cab, sil_dx_member, sil_dx_sha for lowercase key ($1)
@@ -60,6 +61,7 @@ sil_dx_extract_cab() {   # <cab> <member> <dest> <expected_sha256>
 }
 
 sil_dx_fetch_microsoft() {
+  [ "${SIL_DX_REDIST_DOWNLOAD_FAILED:-0}" = 1 ] && return 1
   local cache="$home/cache/dx-redist" tmp exe key sil_dx_cab sil_dx_member sil_dx_sha
   mkdir -p "$cache" || return 1
   tmp=$(mktemp -d) || return 1
@@ -82,6 +84,7 @@ sil_dx_fetch_microsoft() {
     return 0
   fi
   rm -rf "$tmp"
+  SIL_DX_REDIST_DOWNLOAD_FAILED=1
   return 1
 }
 

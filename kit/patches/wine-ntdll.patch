@@ -742,12 +742,12 @@
 +#include <pthread/qos.h>
 +/* bo: macOS schedules a thread by its quality of service. Wine's threads get
 + * the default one, so a game's threads could be moved to the efficiency cores
-+ * or behind other work, which showed as stutter. Give them the highest
-+ * (BO_QOS=0 leaves the default). */
++ * or behind other work. Opt in with BO_QOS=1 (default off; elevating every
++ * thread hurts 1% lows on background/polling threads). */
 +void macos_set_thread_qos(void)
 +{
 +    static int enabled = -1;
-+    if (enabled < 0) { const char *e = getenv( "BO_QOS" ); enabled = !e || *e != '0'; }
++    if (enabled < 0) { const char *e = getenv( "BO_QOS" ); enabled = e && *e == '1'; }
 +    if (enabled) pthread_set_qos_class_self_np( QOS_CLASS_USER_INTERACTIVE, 0 );
 +}
 +#endif

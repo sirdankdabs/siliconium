@@ -15,16 +15,25 @@ struct OwnFilesView: View {
     @State private var connectedBT: [ConnectedController] = []
     @State private var controllerDiagnosis: ControllerAccessDiagnosis = .ready
 
-    private var hasCrossArchFolder: Bool {
-        ["mw4", "bo6", "coldwar"].contains { state.snapshot.ownFolders[$0] != nil }
+    private var shouldShowControllerBanner: Bool {
+        Self.shouldShowControllerBanner(
+            isBusy: state.running != nil || state.progress != nil,
+            diagnosis: controllerDiagnosis,
+            hasBluetoothController: !connectedBT.isEmpty,
+            awaitingRelaunch: state.awaitingInputMonitoringRelaunch,
+            dismissed: bannerDismissed
+        )
     }
 
-    private var shouldShowControllerBanner: Bool {
-        guard state.running == nil, state.progress == nil else { return false }
-        guard controllerDiagnosis != .ready else { return false }
-        let hasBT = !connectedBT.isEmpty
-        if !hasBT && !hasCrossArchFolder && !state.awaitingInputMonitoringRelaunch { return false }
-        if bannerDismissed && !hasBT && !state.awaitingInputMonitoringRelaunch { return false }
+    nonisolated static func shouldShowControllerBanner(
+        isBusy: Bool,
+        diagnosis: ControllerAccessDiagnosis,
+        hasBluetoothController: Bool,
+        awaitingRelaunch: Bool,
+        dismissed: Bool
+    ) -> Bool {
+        guard !isBusy, diagnosis != .ready else { return false }
+        if dismissed && !hasBluetoothController && !awaitingRelaunch { return false }
         return true
     }
 
@@ -74,7 +83,7 @@ struct OwnFilesView: View {
             }
 
             if shouldShowControllerBanner {
-                CrossArchControllerBanner(
+                BluetoothControllerBanner(
                     diagnosis: controllerDiagnosis,
                     bluetoothControllers: connectedBT,
                     awaitingRelaunch: state.awaitingInputMonitoringRelaunch,
@@ -112,7 +121,7 @@ struct OwnFilesView: View {
     }
 }
 
-private struct CrossArchControllerBanner: View {
+private struct BluetoothControllerBanner: View {
     let diagnosis: ControllerAccessDiagnosis
     let bluetoothControllers: [ConnectedController]
     let awaitingRelaunch: Bool
@@ -143,21 +152,21 @@ private struct CrossArchControllerBanner: View {
             return "Siliconium is running from a disk image or temporary folder. Move Siliconium.app to /Applications before allowing Input Monitoring for Bluetooth controllers."
         }
         if awaitingRelaunch {
-            return "Turned on Input Monitoring in System Settings? Reopen Siliconium so MW4, BO6 and Cold War inherit Bluetooth controller access."
+            return "Turned on Input Monitoring in System Settings? Reopen Siliconium so all games inherit Bluetooth controller access."
         }
         if case .accessibilityInsteadOfInputMonitoring = diagnosis {
-            return "Accessibility is on, but Bluetooth PlayStation, Xbox and Switch controllers require Privacy & Security → Input Monitoring (not Accessibility)."
+            return "Accessibility is on, but Bluetooth PlayStation, Xbox and Switch controllers require System Settings → Privacy & Security → Input Monitoring (not Accessibility) for all games."
         }
         if let pad = bluetoothControllers.first {
             if diagnosis == .needsInputMonitoringReadd {
-                return "\(pad.displayName) over Bluetooth needs refreshed Input Monitoring (after an update, remove with “−” and re-add /Applications/Siliconium.app with “+”). Wired USB works without it."
+                return "\(pad.displayName) over Bluetooth needs refreshed Input Monitoring for all games: in System Settings → Privacy & Security → Input Monitoring, select Siliconium, remove it with “−”, and re-add /Applications/Siliconium.app with “+”. Wired USB works without it."
             }
-            return "\(pad.displayName) over Bluetooth needs macOS Input Monitoring to respond in MW4, BO6 and Cold War (wired USB works without it)."
+            return "\(pad.displayName) over Bluetooth needs macOS Input Monitoring to respond in all games (after updating Siliconium, remove it with “−” and re-add /Applications/Siliconium.app with “+” in System Settings → Privacy & Security → Input Monitoring). Wired USB works without it."
         }
         if diagnosis == .needsInputMonitoringReadd {
-            return "Using a Bluetooth PlayStation, Xbox or Switch controller? Refresh Input Monitoring after updating Siliconium (wired USB works without it)."
+            return "Using a Bluetooth PlayStation, Xbox or Switch controller? After updating Siliconium, remove Siliconium with “−” and re-add /Applications/Siliconium.app with “+” in System Settings → Privacy & Security → Input Monitoring so all games receive controller input (wired USB works without it)."
         }
-        return "Using a Bluetooth PlayStation, Xbox or Switch controller? Enable macOS Input Monitoring before launching MW4, BO6 or Cold War (wired USB works without it)."
+        return "Using a Bluetooth PlayStation, Xbox or Switch controller? Enable macOS Input Monitoring in System Settings → Privacy & Security → Input Monitoring so all games receive controller input (after updating Siliconium, remove with “−” and re-add with “+”; wired USB works without it)."
     }
 
     var body: some View {

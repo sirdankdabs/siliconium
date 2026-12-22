@@ -62,6 +62,8 @@
 #import <strings.h>
 #import <time.h>
 
+#import "dx12-winemac-cmdtab-arm64.h"
+
 /* Exported sentinels for sibling shims and runtime verification tests. */
 int sil_dx12_direct_scanout_active = 0;
 _Atomic uint64_t sil_ds_focus_return_gen = 0;
@@ -1112,6 +1114,13 @@ static void dx12_direct_scanout_init(void)
 {
     if (env_is_zero("SIL_DIRECT_SCANOUT")) return;
 
+    if (sil_wm_is_console_helper_process()) {
+        sil_winemac_cmdtab_install_console_accessory(
+            "dx12-ds",
+            env_is_truthy("SIL_DIRECT_SCANOUT_LOG") || env_is_truthy("MW4_DIRECT_SCANOUT_LOG"));
+        return;
+    }
+
     const char *matched_leaf = find_matched_leaf();
     if (!matched_leaf) return;
 
@@ -1137,6 +1146,7 @@ static void dx12_direct_scanout_init(void)
     swizzle_instance_method(metalCls, @selector(nextDrawable),
                             (IMP)dx12_ds_nextDrawable, &g_ds_orig_nextDrawable);
     install_menubar_main_thread_guard();
+    sil_winemac_cmdtab_install_displays_dedup("dx12-ds", g_ds_log_enabled);
 
     if (g_ds_fg_recovery_enabled) {
         _dyld_register_func_for_add_image(on_dyld_image_added_ds);

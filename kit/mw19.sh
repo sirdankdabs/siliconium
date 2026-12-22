@@ -298,12 +298,46 @@ mw19_ensure_crossarch_engine() (  # <game exe>
     die "Could not finalize CrossArchitecture engine for Modern Warfare."
 )
 
+mw19_sync_own_engine_module() {   # <base_engine> <module_name>
+  local base=$1 mod=$2
+  local driver="$base/lib/wine/x86_64-unix/$mod"
+  local patched="$kit/payload/x86_64-unix/$mod" allow digest staged
+  [ -f "$kit/launch.sh" ] && [ -f "$patched" ] && [ -f "$driver" ] &&
+    grep -Fxq 'base=own 0.2.3' "$base/siliconium.version" 2>/dev/null || return 0
+  cmp -s "$driver" "$patched" && return 0
+  allow=$(awk -v m="$mod" '
+    $1 == "install_own_engine_module" && $2 == m { in_blk = 1 }
+    in_blk {
+      for (i = 1; i <= NF; i++) {
+        if (length($i) == 64 && $i ~ /^[0-9a-f]+$/) printf "%s ", $i
+      }
+      if ($0 ~ /\|\|/) exit
+    }
+  ' "$kit/launch.sh" 2>/dev/null)
+  [ -n "$allow" ] || return 0
+  digest=$(/usr/bin/shasum -a 256 < "$driver" 2>/dev/null) || return 1
+  case " $allow " in
+    *" ${digest%% *} "*) ;;
+    *) return 0 ;;
+  esac
+  staged=$(mktemp "$driver.XXXXXX") || return 1
+  if ! cp -p "$patched" "$staged" ||
+     { ! codesign -v "$staged" 2>/dev/null && ! codesign -fs - "$staged" 2>/dev/null; } ||
+     { [ ! -e "$driver.sil-original" ] && ! ln "$driver" "$driver.sil-original"; } ||
+     ! mv -f "$staged" "$driver"; then
+    rm -f "$staged"
+    return 1
+  fi
+}
+
 mw19_ensure_engine() {
   local base="$home/engine"
   if [ ! -x "$base/lib/wine/x86_64-unix/wine" ] || [ ! -x "$base/bin/wineserver" ]; then
     step "Installing Siliconium Wine engine (one-time setup)"
     /bin/bash "$kit/install-engine.sh" || die "Could not install Siliconium Wine engine."
   fi
+  mw19_sync_own_engine_module "$base" winemac.so || true
+  mw19_sync_own_engine_module "$base" ntdll.so || true
 
   . "$kit/tools/native-wine.sh" || die "Missing native Wine helpers."
   sil_native_prepare "$base" "$mw19_native_payload" "$mw19_gptk4_dir" "$mw19_engine" \
