@@ -263,10 +263,18 @@ import)
 plutonium)
   install_plutonium "${2:-}"
   ;;
+update-plutonium)
+  plutonium_binaries_installed || die "Plutonium is not installed yet"
+  if pgrep -if 'plutonium-(launcher|bootstrapper)-win32\.exe' >/dev/null 2>&1; then
+    die "Close Plutonium and any running Plutonium game before updating."
+  fi
+  step "Checking Plutonium for updates"
+  /usr/bin/python3 -I "$kit/tools/plutonium-update.py" update "$plutonium" || exit $?
+  ;;
 sign-in)
   signin_plutonium
   ;;
 *)
-  die "usage: setup-prefix.sh init | init-iw6 | setup <game> <folder> [installer folder] | import <prefix> | plutonium | sign-in"
+  die "usage: setup-prefix.sh init | init-iw6 | setup <game> <folder> [installer folder] | import <prefix> | plutonium | update-plutonium | sign-in"
   ;;
 esac

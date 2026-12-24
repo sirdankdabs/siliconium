@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.7
+
+### Plutonium Auto-Update
+
+- **Automatic Plutonium updates:** Siliconium now checks Plutonium's official CDN manifest (`prod.json` → `info.json`) and updates changed files by SHA-1 before opening Plutonium or launching an online game, without needing Wine/.NET `plutonium.exe`. Falls back cleanly to the installed version if offline (`PLUTONIUM_AUTO_UPDATE=0` to opt out).
+- **Check for Updates & revision badge:** Added a **Check for Updates** button in the Plutonium Launcher view and a live revision pill (e.g. `r5417`) next to the **Plutonium** title header.
+- **Preserves user & Siliconium files:** Updates never overwrite `config.json`, `dxvk.conf`, `mtld3d_shaders.bin`, `games/`, `players/` or `mods/`.
+
 ## 1.6.6
 
 ### Cmd+Tab (All Games)

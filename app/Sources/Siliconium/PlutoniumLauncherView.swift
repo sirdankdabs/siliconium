@@ -53,6 +53,11 @@ struct PlutoniumLauncherView: View {
                     }
                     .disabled(state.progress != nil || state.running != nil)
                     .help("Open Plutonium to manage your account sign-in.")
+                    Button { state.updatePlutonium() } label: {
+                        Label("Check for Updates", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(state.progress != nil || state.running != nil)
+                    .help("Check Plutonium's official updater and install the latest revision.")
                     if state.running?.usesPlutonium == true {
                         Button { state.stop() } label: { Label("Stop the game", systemImage: "stop.fill") }
                             .buttonStyle(.bordered).tint(.white)

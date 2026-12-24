@@ -631,10 +631,22 @@ struct GameDetail: View {
                 .shadow(color: .black.opacity(0.3), radius: 14, y: 6)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
-                Text(game.title)
-                    .font(.system(size: hasScrollingList ? 30 : 32, weight: .bold))
-                    .lineLimit(2).minimumScaleFactor(0.88)
-                    .accessibilityAddTraits(.isHeader)
+                HStack(alignment: .center, spacing: 10) {
+                    Text(game.title)
+                        .font(.system(size: hasScrollingList ? 30 : 32, weight: .bold))
+                        .lineLimit(2).minimumScaleFactor(0.88)
+                        .accessibilityAddTraits(.isHeader)
+                    if game == .plutonium, let rev = state.plutoniumRevision {
+                        Text(verbatim: "r\(rev)")
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.white.opacity(0.12), in: Capsule())
+                            .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.5))
+                            .help("Installed Plutonium revision")
+                    }
+                }
                 Text(game == .iw8mod
                      ? (state.snapshot.iw8IsV138 ? "IW8-Mod · v1.38 (MP + Warzone)"
                         : (state.snapshot.iw8IsVerdansk ? "IW8-Mod · Verdansk · v1.44" : game.subtitle))

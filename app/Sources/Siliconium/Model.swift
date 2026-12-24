@@ -17,6 +17,7 @@ struct StatusSnapshot: Equatable, Sendable {
     var steamPrefixReady = false
     var plutoniumInstalled = false
     var plutoniumSignedIn = false
+    var plutoniumRevision: Int? = nil
     var plutoniumPaths: [String: String] = [:]
     var crossOverVersion: String? = nil
     var rosettaInstalled = false
@@ -72,6 +73,11 @@ struct StatusSnapshot: Equatable, Sendable {
         if fm.fileExists(atPath: p.appendingPathComponent("bin/plutonium-launcher-win32.exe").path),
            fm.fileExists(atPath: p.appendingPathComponent("bin/plutonium-bootstrapper-win32.exe").path) {
             snap.plutoniumInstalled = true
+            if let infoData = try? Data(contentsOf: p.appendingPathComponent("info.json")),
+               let infoJson = try? JSONSerialization.jsonObject(with: infoData) as? [String: Any],
+               let rev = infoJson["revision"] as? Int, rev > 0 {
+                snap.plutoniumRevision = rev
+            }
             if let data = try? Data(contentsOf: p.appendingPathComponent("config.json")),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 if let token = json["token"] as? String,
@@ -425,6 +431,7 @@ final class AppState: ObservableObject {
     var prefixReady: Bool { snapshot.prefixReady }
     var plutoniumInstalled: Bool { snapshot.plutoniumInstalled }
     var plutoniumSignedIn: Bool { snapshot.plutoniumSignedIn }
+    var plutoniumRevision: Int? { snapshot.plutoniumRevision }
     func plutoniumLinked(_ game: Game) -> Bool {
         guard let id = game.plutoniumID, let folder = folder(for: game) else { return false }
         return snapshot.plutoniumPaths[id] == folder.standardizedFileURL.path
@@ -3932,6 +3939,11 @@ final class AppState: ObservableObject {
         let arg = target?.rawValue ?? "plutonium"
         runScript("launch.sh", [arg, "online"], title: "Opening Plutonium", stepAside: true,
                   noteHint: "Manage your Plutonium session here. Siliconium brings its window back when you close Plutonium.")
+    }
+
+    /// Check Plutonium's official CDN manifest and install any updated client files.
+    func updatePlutonium() {
+        runScript("setup-prefix.sh", ["update-plutonium"], title: "Checking Plutonium for updates")
     }
 
     func openDiscord() {

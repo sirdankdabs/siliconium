@@ -584,11 +584,22 @@ sync_own_engine_module_from_allowlist() {   # <module_name>
   install_own_engine_module "$mod" $allow
 }
 
+sil_plutonium_auto_update() {
+  [ "${PLUTONIUM_AUTO_UPDATE:-1}" != 0 ] || return 0
+  [ -f "$plutonium/bin/plutonium-launcher-win32.exe" ] || return 0
+  [ -f "$kit/tools/plutonium-update.py" ] || return 0
+  if sil_wine_running 'plutonium-(launcher|bootstrapper)-win32\.exe'; then
+    return 0
+  fi
+  /usr/bin/python3 -I "$kit/tools/plutonium-update.py" update "$plutonium" --best-effort --timeout 8 --quiet-up-to-date || true
+}
+
 case "$game:$mode" in
   plutonium:online)
     pl_root="$WINEPREFIX/drive_c/users/crossover/AppData/Local/Plutonium"
     pl_bin="$pl_root/bin"
     [ -f "$pl_bin/plutonium-launcher-win32.exe" ] || die "Plutonium is not installed in the prefix. Run Install first."
+    sil_plutonium_auto_update
     # This route exits before regular game setup. Upgrade existing engines too.
     install_own_winemetal ||
       printf '%s\n' 'Warning: could not install the unified DXMT translator update.' >&2
@@ -5222,6 +5233,7 @@ focus_helper plutonium-bootstrapper-win32.exe
 if [ "${4:-}" != --lan ] && [ "$mode" != declassified ]; then
   launcher="$plutonium/bin/plutonium-launcher-win32.exe"
   [ -f "$launcher" ] || die "Plutonium is not installed in the prefix. Run Install first."
+  sil_plutonium_auto_update
   cd "$plutonium/bin" || exit 1
   sil_prepare_classic_qos_env
   if [ "$mode" = online ]; then
