@@ -13,9 +13,12 @@ printf 'Source\tGame\tMode\tExecutable or action\tMods\tAppID\tAPI\tFamily\tInpu
 while IFS=$'\t' read -r source game mode exe mods; do
   printf '%s\t%s\t%s\t%s\t%s' "$source" "$game" "$mode" "$exe" "$mods"
   case "$source:$game" in
+    Own:cod3) [ "$mode:$exe" = "sp:Call of Duty 3 (USA).iso" ] && [ -f "$kit/cod3.sh" ] || exit 1 ;;
     Own:coldwar) [ "$mode:$exe" = "play:BlackOpsColdWar.exe" ] && [ -f "$kit/coldwar.sh" ] || exit 1 ;;
-    Own:bo6) [ "$mode:$exe" = "sp:sp24/sp24-cod.exe" ] && [ -f "$kit/bo6.sh" ] || exit 1 ;;
+    Own:bo6) [ "$mode:$exe" = "play:sp24/sp24-cod.exe" ] && [ -f "$kit/bo6.sh" ] || exit 1 ;;
     Own:mw19) [ -f "$kit/mw19.sh" ] ;;
+    Own:vanguard) [ "$mode" = "play" ] && [ -f "$kit/iw-dx12.sh" ] || exit 1 ;;
+    Own:mwii|Own:mwiii) [ "$mode" = "sp" -o "$mode" = "mp" -o "$mode" = "play" ] && [ -f "$kit/iw-dx12.sh" ] || exit 1 ;;
     Own:mw4) [ -f "$kit/mw4.sh" ] ;;
     Steam:*|Own:*)
       steam_title "$game" "$mode" || { echo "Unknown $game-$mode" >&2; exit 1; }

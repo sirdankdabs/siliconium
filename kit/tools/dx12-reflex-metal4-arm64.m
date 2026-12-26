@@ -1305,7 +1305,11 @@ void dx12_reflex_metal_init(int debug_enabled)
     g_m4_debug = debug_enabled;
 
     const char *tap = getenv("SIL_REFLEX_METAL_TAP");
+    const char *jit = getenv("SIL_REFLEX_JIT");
+    int jit_disabled = (jit && jit[0] == '0' && jit[1] == '\0');
     if (tap && tap[0] == '0' && tap[1] == '\0') {
+        atomic_store_explicit(&g_m4_tap_disabled, 1, memory_order_release);
+    } else if (jit_disabled && !(tap && tap[0] == '1' && tap[1] == '\0')) {
         atomic_store_explicit(&g_m4_tap_disabled, 1, memory_order_release);
     }
 

@@ -21,6 +21,9 @@
 //   _g_bo6_orig_present1_resume (uint64_t)
 //   _g_bo6_orig_fg_mpl_resume  (uint64_t)
 //   _g_bo6_orig_fg_mtl_resume  (uint64_t)
+//   _g_bo6_orig_syscall_handler (void*)
+//   _g_bo6_fast_ssn_ntqit      (uint32_t)
+//   _g_bo6_fast_ssn_asynckey   (uint32_t)
 
 // NEON-safe wrapper for CrossArchitecture permission_tracker_query (Tier B, gptk4b4)
 .p2align 4
@@ -540,3 +543,259 @@ _bo6_fg_mtl_orig_relay:
     adrp x16, _g_bo6_orig_fg_mtl_resume@PAGE
     ldr  x16, [x16, _g_bo6_orig_fg_mtl_resume@PAGEOFF]
     br   x16
+
+// Fast-path wrapper for CrossArchitecture slots[1] (_syscall_handler, Tier B, gptk4b4).
+// Entry ABI from CrossArchitecture.framework:_runtime_syscall_boundary (0x6284c):
+//   x0  = guest next RIP (instruction immediately after `syscall`)
+//   x1  = ca_ctx | (1ULL << 63)
+//   x18 = Wine Windows TEB (custom-x18 ABI active)
+//   sp  = host stack ([ca_ctx + 0x160])
+//   q4..q15 = live guest XMM4..XMM15 (q0..q3 saved at [ca_ctx + 0x190..0x1c0])
+//   [ca_ctx + 0x10..0x88] = saved guest x86-64 GPRs x0..x15 (RAX..R15)
+// Non-hot SSNs execute a few register instructions with zero stack/NEON traffic
+// and tail-branch untouched to _g_bo6_orig_syscall_handler.
+.p2align 4
+.globl _bo6_syscall_handler_tramp
+_bo6_syscall_handler_tramp:
+    and  x10, x1, #0x7fffffffffffffff
+    ldr  x11, [x10, #0x10]
+    adrp x12, _g_bo6_fast_ssn_ntqit@PAGE
+    ldr  w12, [x12, _g_bo6_fast_ssn_ntqit@PAGEOFF]
+    cbz  w12, .Lbo6_sysc_chk_ak
+    cmp  x11, x12
+    b.eq .Lbo6_sysc_try_fast
+.Lbo6_sysc_chk_ak:
+    adrp x12, _g_bo6_fast_ssn_asynckey@PAGE
+    ldr  w12, [x12, _g_bo6_fast_ssn_asynckey@PAGEOFF]
+    cbz  w12, .Lbo6_sysc_orig
+    cmp  x11, x12
+    b.eq .Lbo6_sysc_try_fast
+.Lbo6_sysc_orig:
+    adrp x16, _g_bo6_orig_syscall_handler@PAGE
+    ldr  x16, [x16, _g_bo6_orig_syscall_handler@PAGEOFF]
+    br   x16
+
+.Lbo6_sysc_try_fast:
+    sub  sp, sp, #0x100
+    stp  x29, x30, [sp, #0x00]
+    mov  x29, sp
+    stp  x0,  x1,  [sp, #0x10]
+    stp  x18, x19, [sp, #0x20]
+    stp  q4,  q5,  [sp, #0x40]
+    stp  q6,  q7,  [sp, #0x60]
+    stp  q8,  q9,  [sp, #0x80]
+    stp  q10, q11, [sp, #0xa0]
+    stp  q12, q13, [sp, #0xc0]
+    stp  q14, q15, [sp, #0xe0]
+
+    mov  x2, x18
+    bl   _bo6_syscall_fast_c
+    mov  w16, w0
+
+    ldp  q4,  q5,  [sp, #0x40]
+    ldp  q6,  q7,  [sp, #0x60]
+    ldp  q8,  q9,  [sp, #0x80]
+    ldp  q10, q11, [sp, #0xa0]
+    ldp  q12, q13, [sp, #0xc0]
+    ldp  q14, q15, [sp, #0xe0]
+    ldp  x18, x19, [sp, #0x20]
+    ldp  x0,  x1,  [sp, #0x10]
+    ldp  x29, x30, [sp, #0x00]
+    add  sp, sp, #0x100
+
+    cbz  w16, .Lbo6_sysc_orig
+
+    mov  x16, x0
+    and  x17, x1, #0x7fffffffffffffff
+    str  xzr, [x17, #0x180]
+    ldp  q0,  q1,  [x17, #0x190]
+    ldp  q2,  q3,  [x17, #0x1b0]
+    ldp  x0,  x1,  [x17, #0x10]
+    ldp  x2,  x3,  [x17, #0x20]
+    ldp  x4,  x5,  [x17, #0x30]
+    ldp  x6,  x7,  [x17, #0x40]
+    ldp  x8,  x9,  [x17, #0x50]
+    ldp  x10, x11, [x17, #0x60]
+    ldp  x12, x13, [x17, #0x70]
+    ldp  x14, x15, [x17, #0x80]
+    adrp x23, _g_bo6_syscall_x86_resume@PAGE
+    ldr  x23, [x23, _g_bo6_syscall_x86_resume@PAGEOFF]
+    br   x23
+
+// Pure static W^X VM lifecycle syscall wrappers for ntdll.so:_syscalls.
+// Preserves x0..x7, x18 (Wine TEB), and (when copy_stack=1) 32 bytes of incoming
+// stack arguments bit-for-bit (handling _wrap_NtMapViewOfSection's [sp,#0x8] and
+// NtMapViewOfSectionEx's [sp,#0x0]), bumping _g_bo6_align_rw_cache_gen and
+// _g_bo6_rwx_vm_gen BEFORE and AFTER the original syscall so neither cache can
+// ever retain stale mappings across free/alloc/map/unmap/PAGE_GUARD transitions.
+.macro BO6_INC_ATOMIC sym
+    adrp x14, \sym@PAGE
+    add  x14, x14, \sym@PAGEOFF
+1:  ldaxr x15, [x14]
+    add  x15, x15, #1
+    stlxr w13, x15, [x14]
+    cbnz w13, 1b
+.endm
+
+.macro BO6_VM_GEN_WRAPPER name, orig_sym, copy_stack
+.p2align 4
+.private_extern _\name
+_\name:
+.if \copy_stack
+    ldp  x9,  x10, [sp, #0]
+    ldp  x11, x12, [sp, #16]
+    sub  sp, sp, #64
+    stp  x9,  x10, [sp, #0]
+    stp  x11, x12, [sp, #16]
+    stp  x29, x30, [sp, #32]
+    str  x18,      [sp, #48]
+    add  x29, sp, #32
+.else
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    str  x18,      [sp, #16]
+.endif
+
+    BO6_INC_ATOMIC _g_bo6_align_rw_cache_gen
+    BO6_INC_ATOMIC _g_bo6_rwx_vm_gen
+
+    adrp x16, _\orig_sym@PAGE
+    ldr  x16, [x16, _\orig_sym@PAGEOFF]
+    blr  x16
+
+    BO6_INC_ATOMIC _g_bo6_align_rw_cache_gen
+    BO6_INC_ATOMIC _g_bo6_rwx_vm_gen
+
+.if \copy_stack
+    ldr  x18,      [sp, #48]
+    ldp  x29, x30, [sp, #32]
+    add  sp, sp, #64
+.else
+    ldr  x18,      [sp, #16]
+    ldp  x29, x30, [sp], #32
+.endif
+    ret
+.endm
+
+// Range-scoped NtAllocateVirtualMemory wrapper: preserves TEB (x18), clears only
+// the affected [base, base+size) pages (<= 16 MB) instead of wiping the entire
+// 65,536-slot RWX elide & false-sharing caches on every heap/zone-streaming alloc,
+// and notifies C on PAGE_EXECUTE_READWRITE allocations for missing-import shims.
+.p2align 4
+.private_extern _bo6_vm_wrap_alloc
+_bo6_vm_wrap_alloc:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    str  x18, [sp, #16]
+    bl   _bo6_nt_alloc_vm_unix_c
+    ldr  x18, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret
+
+.p2align 4
+.private_extern _bo6_vm_wrap_free
+_bo6_vm_wrap_free:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    str  x18, [sp, #16]
+    bl   _bo6_nt_free_vm_unix_c
+    ldr  x18, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret
+
+.p2align 4
+.private_extern _bo6_vm_wrap_protect
+_bo6_vm_wrap_protect:
+    stp  x29, x30, [sp, #-32]!
+    mov  x29, sp
+    str  x18, [sp, #16]
+    bl   _bo6_nt_protect_vm_unix_c
+    ldr  x18, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret
+
+BO6_VM_GEN_WRAPPER bo6_vm_wrap_alloc_ex, g_bo6_orig_nt_alloc_vm_ex, 0
+BO6_VM_GEN_WRAPPER bo6_vm_wrap_unmap,    g_bo6_orig_nt_unmap_view,  0
+BO6_VM_GEN_WRAPPER bo6_vm_wrap_unmap_ex, g_bo6_orig_nt_unmap_ex,    0
+BO6_VM_GEN_WRAPPER bo6_vm_wrap_map,      g_bo6_orig_nt_map_view,    1
+BO6_VM_GEN_WRAPPER bo6_vm_wrap_map_ex,   g_bo6_orig_nt_map_view_ex, 1
+
+// Pure static W^X CrossArchitecture.framework decode_insn (+0x5af8) trampoline
+// for zero-guest-write Bink2 & Native ARM64 Oodle Kraken JIT rewriting
+// (SIL_BINK_JIT=1 / SIL_OODLE_JIT=1). Fast path avoids NEON spill when pc is
+// outside bink2w64.dll and oo2core_8_win64.dll.
+.p2align 4
+.private_extern _bo6_decode_insn_tramp
+_bo6_decode_insn_tramp:
+    adrp x11, _g_bo6_bink_jit_base@PAGE
+    ldr  x11, [x11, _g_bo6_bink_jit_base@PAGEOFF]
+    cbz  x11, .Lbo6_dec_chk_oodle
+    ldr  x9,  [x0, #0x08]
+    add  x10, x9, w1, uxtw
+    sub  x10, x10, x11
+    adrp x11, _g_bo6_bink_jit_size@PAGE
+    ldr  x11, [x11, _g_bo6_bink_jit_size@PAGEOFF]
+    cmp  x10, x11
+    b.lo .Lbo6_dec_slow
+.Lbo6_dec_chk_oodle:
+    adrp x11, _g_bo6_oodle_jit_base@PAGE
+    ldr  x11, [x11, _g_bo6_oodle_jit_base@PAGEOFF]
+    cbz  x11, _bo6_orig_decode_insn_tramp
+    ldr  x9,  [x0, #0x08]
+    add  x10, x9, w1, uxtw
+    sub  x10, x10, x11
+    adrp x11, _g_bo6_oodle_jit_size@PAGE
+    ldr  x11, [x11, _g_bo6_oodle_jit_size@PAGEOFF]
+    cmp  x10, x11
+    b.lo .Lbo6_dec_slow
+.p2align 4
+.private_extern _bo6_orig_decode_insn_tramp
+_bo6_orig_decode_insn_tramp:
+    .long 0xd503237f            // pacibsp
+    sub  sp, sp, #0x90
+    stp  x28, x27, [sp, #0x30]
+    stp  x26, x25, [sp, #0x40]
+    adrp x16, _g_bo6_decode_insn_resume@PAGE
+    ldr  x16, [x16, _g_bo6_decode_insn_resume@PAGEOFF]
+    br   x16
+
+.Lbo6_dec_slow:
+    stp  x29, x30, [sp, #-16]!
+    mov  x29, sp
+    sub  sp, sp, #0x200
+    stp  q0,  q1,  [sp, #0x000]
+    stp  q2,  q3,  [sp, #0x020]
+    stp  q4,  q5,  [sp, #0x040]
+    stp  q6,  q7,  [sp, #0x060]
+    stp  q8,  q9,  [sp, #0x080]
+    stp  q10, q11, [sp, #0x0a0]
+    stp  q12, q13, [sp, #0x0c0]
+    stp  q14, q15, [sp, #0x0e0]
+    stp  q16, q17, [sp, #0x100]
+    stp  q18, q19, [sp, #0x120]
+    stp  q20, q21, [sp, #0x140]
+    stp  q22, q23, [sp, #0x160]
+    stp  q24, q25, [sp, #0x180]
+    stp  q26, q27, [sp, #0x1a0]
+    stp  q28, q29, [sp, #0x1c0]
+    stp  q30, q31, [sp, #0x1e0]
+    bl   _bo6_decode_insn_slow_c
+    ldp  q0,  q1,  [sp, #0x000]
+    ldp  q2,  q3,  [sp, #0x020]
+    ldp  q4,  q5,  [sp, #0x040]
+    ldp  q6,  q7,  [sp, #0x060]
+    ldp  q8,  q9,  [sp, #0x080]
+    ldp  q10, q11, [sp, #0x0a0]
+    ldp  q12, q13, [sp, #0x0c0]
+    ldp  q14, q15, [sp, #0x0e0]
+    ldp  q16, q17, [sp, #0x100]
+    ldp  q18, q19, [sp, #0x120]
+    ldp  q20, q21, [sp, #0x140]
+    ldp  q22, q23, [sp, #0x160]
+    ldp  q24, q25, [sp, #0x180]
+    ldp  q26, q27, [sp, #0x1a0]
+    ldp  q28, q29, [sp, #0x1c0]
+    ldp  q30, q31, [sp, #0x1e0]
+    add  sp, sp, #0x200
+    ldp  x29, x30, [sp], #16
+    ret

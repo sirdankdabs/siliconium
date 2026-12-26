@@ -42,14 +42,37 @@ sil_ca_setup_controller_env() {
 
   export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS="${SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:-1}"
 
+  # Use physical Xbox/PlayStation button positions on Nintendo Switch / GameCube /
+  # 8BitDo Switch-mode pads by default (matches CoD prompts & muscle memory);
+  # opt into printed Nintendo A/B & X/Y labels via SIL_NINTENDO_BUTTON_LABELS=1
+  # or an explicit SDL_GAMECONTROLLER_USE_BUTTON_LABELS override. Zero effect on PS/Xbox.
+  if [ -n "${SDL_GAMECONTROLLER_USE_BUTTON_LABELS:-}" ]; then
+    export SDL_GAMECONTROLLER_USE_BUTTON_LABELS
+  elif [ "${SIL_NINTENDO_BUTTON_LABELS:-0}" = "1" ]; then
+    export SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1
+  else
+    export SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0
+  fi
+
   # Never force SDL_JOYSTICK_HIDAPI=0; only honor an explicit caller override.
+  # Keep SDL_JOYSTICK_MFI and SDL_JOYSTICK_IOKIT untouched so macOS-native MFi/BLE
+  # controllers retain fallback support.
   if [ "${SDL_JOYSTICK_HIDAPI:-}" != "0" ]; then
+    export SDL_JOYSTICK_HIDAPI_PS3="${SDL_JOYSTICK_HIDAPI_PS3:-1}"
     export SDL_JOYSTICK_HIDAPI_PS4="${SDL_JOYSTICK_HIDAPI_PS4:-1}"
     export SDL_JOYSTICK_HIDAPI_PS5="${SDL_JOYSTICK_HIDAPI_PS5:-1}"
     export SDL_JOYSTICK_HIDAPI_SWITCH="${SDL_JOYSTICK_HIDAPI_SWITCH:-1}"
+    export SDL_JOYSTICK_HIDAPI_JOY_CONS="${SDL_JOYSTICK_HIDAPI_JOY_CONS:-1}"
+    export SDL_JOYSTICK_HIDAPI_COMBINE_JOY_CONS="${SDL_JOYSTICK_HIDAPI_COMBINE_JOY_CONS:-1}"
+    export SDL_JOYSTICK_HIDAPI_GAMECUBE="${SDL_JOYSTICK_HIDAPI_GAMECUBE:-1}"
+    export SDL_JOYSTICK_HIDAPI_STADIA="${SDL_JOYSTICK_HIDAPI_STADIA:-1}"
+    export SDL_JOYSTICK_HIDAPI_LUNA="${SDL_JOYSTICK_HIDAPI_LUNA:-1}"
+    export SDL_JOYSTICK_HIDAPI_XBOX="${SDL_JOYSTICK_HIDAPI_XBOX:-1}"
 
     # PS4 BT rumble is opt-in (SIL_PS4_BT_RUMBLE=1 or explicit SDL override)
     # for Bluetooth stability and third-party DS4 clone safety.
+    # Leave unset by default: Wine 12 CrossArch winebus.so does not override it,
+    # and SDL 2.32.10 defaults unset to 0.
     if [ -n "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE+x}" ]; then
       export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE
     elif [ "${SIL_PS4_BT_RUMBLE:-0}" = "1" ]; then

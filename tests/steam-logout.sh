@@ -709,7 +709,7 @@ grep -Fq "==> Logged out of Steam" "$tmp/bg-logout.out"
 [ ! -e "$home/cache/steam-lifecycle.lock" ]
 # Stale dead-PID lock is reclaimed cleanly.
 populate_fixture
-mkdir -p "$home/prefix-mw19-steam-native"
+mkdir -p "$home/prefix-mw19-steam-native" "$home/prefix-coldwar-steam-crossarch"
 cat > "$home/prefix-mw19-steam-native/user.reg" <<'MW19REG'
 WINE REGISTRY Version 2
 
@@ -721,6 +721,7 @@ WINE REGISTRY Version 2
 "ActiveUser"=dword:00001234
 "pid"=dword:00005678
 MW19REG
+cp "$home/prefix-mw19-steam-native/user.reg" "$home/prefix-coldwar-steam-crossarch/user.reg"
 /bin/bash -c 'exit 0' &
 dead_pid=$!
 wait "$dead_pid"
@@ -733,6 +734,10 @@ grep -Fq '"AutoLoginUser"=""' "$home/prefix-mw19-steam-native/user.reg"
 grep -Fq '"RememberPassword"=dword:00000000' "$home/prefix-mw19-steam-native/user.reg"
 grep -Fq '"ActiveUser"=dword:00000000' "$home/prefix-mw19-steam-native/user.reg"
 grep -Fq '"pid"=dword:00000000' "$home/prefix-mw19-steam-native/user.reg"
+grep -Fq '"AutoLoginUser"=""' "$home/prefix-coldwar-steam-crossarch/user.reg"
+grep -Fq '"RememberPassword"=dword:00000000' "$home/prefix-coldwar-steam-crossarch/user.reg"
+grep -Fq '"ActiveUser"=dword:00000000' "$home/prefix-coldwar-steam-crossarch/user.reg"
+grep -Fq '"pid"=dword:00000000' "$home/prefix-coldwar-steam-crossarch/user.reg"
 
 # 7. SwiftUI & AppState wiring checks (H3 + M17 + M15 + M12).
 grep -Fq '@Published private(set) var loggingOutSteam = false' "$root/app/Sources/Siliconium/Model.swift"

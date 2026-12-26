@@ -23,6 +23,9 @@ Windows Registry Editor Version 5.00
 "CurrentBuild"="19045"
 "CurrentBuildNumber"="19045"
 
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Policies\System]
+"EnableLUA"=dword:00000000
+
 [HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\GraphicsDrivers]
 "HwSchMode"=dword:00000002
 "TdrDelay"=dword:0000001e

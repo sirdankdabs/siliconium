@@ -161,3 +161,65 @@ grep -q 'could not confirm' "$log"
 dm_bin="$home/missing" launch missing '1920 1080' 0
 grep -q 'could not confirm' "$log"
 echo 'PASS MW4 logs unavailable display modes and stops polling for a missing or exited helper'
+
+# Verify MW4_RES Auto re-sync (explicit -> Automatic re-syncs planned size & unlinks .sil-mw4-res-v1;
+# subsequent Automatic launches preserve in-game edits) and primary Monitor@0;2059;35888 sync.
+sed -n '/^# MW4_TUNE_PERL_BEGIN$/,/^# MW4_TUNE_PERL_END$/p' "$kit/mw4.sh" > "$home/tune.pl"
+test -s "$home/tune.pl"
+pfx="$home/res-sync-pfx"
+players="$pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
+mkdir -p "$players"
+MW4_RES="2560 1440" /usr/bin/perl "$home/tune.pl" "$pfx" 2560 1440 16 16 8 1 1 1 1 auto 1 160
+cfg="$players/s.1.0.cod26.txt"
+grep -q '^Resolution@0;56178;35888 = 2560x1440$' "$cfg"
+grep -q '^WindowWidth@0;64387;12850 = 2560$' "$cfg"
+grep -q '^WindowHeight@0;64387;17138 = 1440$' "$cfg"
+test -f "$pfx/.sil-mw4-res-v1"
+# Revert MW4_RES to Automatic ("") with planned 1920x1080 -> must re-sync back to 1920x1080 and remove stamp.
+MW4_RES="" /usr/bin/perl "$home/tune.pl" "$pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -q '^Resolution@0;56178;35888 = 1920x1080$' "$cfg"
+grep -q '^WindowWidth@0;64387;12850 = 1920$' "$cfg"
+grep -q '^WindowHeight@0;64387;17138 = 1080$' "$cfg"
+grep -q '^WindowMaximized@0;57752;48403 = false$' "$cfg"
+test ! -e "$pfx/.sil-mw4-res-v1"
+# Subsequent Automatic launch must preserve player's manual in-game Resolution edit.
+sed -i '' 's/^Resolution@0;56178;35888 = 1920x1080$/Resolution@0;56178;35888 = 1600x900/' "$cfg"
+MW4_RES="" /usr/bin/perl "$home/tune.pl" "$pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -q '^Resolution@0;56178;35888 = 1600x900$' "$cfg"
+echo 'PASS MW4_RES Automatic re-sync restores planned resolution once on revert and preserves later in-game edits'
+
+sed -n '/^mw4_sync_primary_monitor() {/,/^}$/p' "$kit/mw4.sh" > "$home/mon.sh"
+test -s "$home/mon.sh"
+. "$home/mon.sh"
+mon_dm="$home/mon-dm"
+cat > "$mon_dm" <<'SH'
+#!/bin/sh
+if [ "$1" = name ]; then
+  printf '%s\n' "${TEST_MON_NAME:-}"
+fi
+SH
+chmod +x "$mon_dm"
+printf '1\r\n\r\nMonitor@0;2059;35888 = Built-in Retina Display // Monitor name\r\nResolution@0;56178;35888 = 1920x1080\r\n' > "$cfg"
+# Opt-outs leave Monitor untouched
+SIL_SYNC_PRIMARY_MONITOR=0 SIL_DISPLAYMODE_BIN="$mon_dm" TEST_MON_NAME="XB273K V6" mw4_sync_primary_monitor "$pfx"
+grep -q 'Monitor@0;2059;35888 = Built-in Retina Display // Monitor name' "$cfg"
+MW4_SYNC_PRIMARY_MONITOR=0 SIL_DISPLAYMODE_BIN="$mon_dm" TEST_MON_NAME="XB273K V6" mw4_sync_primary_monitor "$pfx"
+grep -q 'Monitor@0;2059;35888 = Built-in Retina Display // Monitor name' "$cfg"
+# Empty or unsafe names leave Monitor untouched
+SIL_DISPLAYMODE_BIN="$mon_dm" TEST_MON_NAME="" mw4_sync_primary_monitor "$pfx"
+SIL_DISPLAYMODE_BIN="$mon_dm" TEST_MON_NAME='Bad"Name' mw4_sync_primary_monitor "$pfx"
+grep -q 'Monitor@0;2059;35888 = Built-in Retina Display // Monitor name' "$cfg"
+# Valid primary display name syncs unquoted Monitor@0;2059;35888 while preserving CRLF & comment
+SIL_DISPLAYMODE_BIN="$mon_dm" TEST_MON_NAME="XB273K V6" mw4_sync_primary_monitor "$pfx"
+/usr/bin/perl -e '
+  open my $fh, "<:raw", $ARGV[0] or die $!;
+  local $/; my $s = <$fh>;
+  die "Monitor mismatch: $s" unless $s eq "1\r\n\r\nMonitor\@0;2059;35888 = XB273K V6 // Monitor name\r\nResolution\@0;56178;35888 = 1920x1080\r\n";
+' "$cfg"
+# Symlink safety: never writes through symlinked config
+outside_mon="$home/outside-mon.txt"
+printf 'Monitor@0;2059;35888 = KeepMe\n' > "$outside_mon"
+ln -sf "$outside_mon" "$players/s.1.0.cod26.txt0"
+SIL_DISPLAYMODE_BIN="$mon_dm" TEST_MON_NAME="XB273K V6" mw4_sync_primary_monitor "$pfx"
+grep -qx 'Monitor@0;2059;35888 = KeepMe' "$outside_mon"
+echo 'PASS MW4 primary Monitor@0;2059;35888 sync updates unquoted display name safely with CRLF, opt-out, and symlink guards'

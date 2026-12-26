@@ -16,8 +16,8 @@ kit=${KIT:-"$root/kit"}
 [ -f "$kit/launch.sh" ] || { echo "Missing $kit/launch.sh" >&2; exit 1; }
 
 for _sc in "$kit/launch.sh" "$kit/bo3-modtools.sh" "$kit/tools/configure-ds4.sh" \
-           "$kit/tools/steam-games.sh" "$kit/tools/dx-redist.sh" \
-           "$kit/bo7-kronos.sh" "$kit/mw19.sh" "$kit/battlenet.sh"; do
+           "$kit/tools/rosetta-hot-pages.sh" "$kit/tools/steam-games.sh" "$kit/tools/dx-redist.sh" \
+           "$kit/bo7-kronos.sh" "$kit/mw19.sh" "$kit/battlenet.sh" "$kit/steam.sh" "$kit/setup-prefix.sh"; do
   bash -n "$_sc"
 done
 
@@ -45,7 +45,7 @@ mkdir -p "$sb_kit/tools" "$sb_kit/payload/i386-windows" "$sb_kit/payload/dxvk64"
   "$sb_home/logs" "$sb_home/cache" "$sb_bin" "$sb/tmp"
 
 cp "$kit/launch.sh" "$sb_kit/"
-for sc in configure-ds4 sync-dxmt steam-games steam-mods steam-session steam-registration; do
+for sc in configure-ds4 rosetta-hot-pages sync-dxmt steam-games steam-mods steam-session steam-registration; do
   cp "$kit/tools/$sc.sh" "$sb_kit/tools/"
 done
 cp "$kit/tools/bo2-wine-load.awk" "$sb_kit/tools/"
@@ -170,6 +170,7 @@ printf 'MOCK-DXVK64-D3D9\n' > "$sb_kit/payload/dxvk64/d3d9.dll"
 printf 'MOCK-PAD-MAPPER\n' > "$sb_kit/payload/steam/pad-mapper.exe"
 printf 'MOCK-IWPAD32-AUTO\n' > "$sb_kit/payload/steam/iw-pad32-auto.dll"
 printf 'MOCK-IWPAD64-AUTO\n' > "$sb_kit/payload/steam/iw-pad64-auto.dll"
+printf 'MOCK-IWPAD-AUTO-EXE\n' > "$sb_kit/payload/steam/iw-pad-auto.exe"
 : > "$sb_kit/payload/steam/mods/iwpad.files"
 for _iwf in iw-pad.dll iw-pad32.dll iw-pad.exe classic/z_iwpad.pk3 classic/zz_iwpad.pk3 classic/zz_iwpad.iwd; do
   printf 'MOCK-IWPAD-%s\n' "$_iwf" > "$sb_home/mods/iwpad/files/$_iwf"
@@ -198,12 +199,14 @@ reg_log="$sb/reg.log"
 argv_log="$sb/argv.log"
 pad_log="$sb/pad.log"
 iwpad_env_log="$sb/iwpad_env.log"
+rhp_env_log="$sb/rhp_env.log"
 cat > "$sb_home/engine/bin/wineserver" <<'SH'
 #!/bin/bash
 exit 0
 SH
 cat > "$sb_home/engine/lib/wine/x86_64-unix/wine" <<SH
 #!/bin/bash
+printf 'SIL_ROSETTA_HOT_PAGES=%s X87_JIT_HOT_PAGES=%s ARGS=%s\n' "\${SIL_ROSETTA_HOT_PAGES-<unset>}" "\${X87_JIT_HOT_PAGES-<unset>}" "\$*" >> "$rhp_env_log"
 if [ "\${1:-}" = reg ]; then
   printf '%s\n' "\$*" >> "$reg_log"
   exit 0
@@ -213,7 +216,7 @@ case "\${1:-}" in
     printf '%s\n' "\$*" >> "$pad_log"
     exit 0 ;;
   ./iw-pad.exe)
-    printf 'IWPAD_EXE=%s\nNOSHIP=%s\n' "\${IWPAD_EXE:-}" "\$([ -f noship_create_steam_appid.txt ] && echo 1 || echo 0)" > "$iwpad_env_log"
+    printf 'IWPAD_EXE=%s\nIWPAD_ICONS=%s\nNOSHIP=%s\n' "\${IWPAD_EXE:-}" "\${IWPAD_ICONS:-}" "\$([ -f noship_create_steam_appid.txt ] && echo 1 || echo 0)" > "$iwpad_env_log"
     case "\${TEST_IWPAD_MODE:-}" in
       installed)
         printf 'IW-Pad loaded\nhooks installed\n' > iw-pad.log ;;
@@ -599,10 +602,12 @@ printf 'seta r_fullscreen "1"\n' > "$g_mw3/players2/config.cfg"
 LAUNCH_ARGS=(own mw3-sp)
 run_sb OWN_MW3_DIR="$g_mw3" OWN_MOD_MW3=iwpad TEST_PS_ALIVE=3 TEST_IWPAD_MODE=installed \
   SIL_IWPAD_POLL_SEC=0 SIL_INPUT_MONITORING=1 SIL_CONTROLLERS="Xbox_Pad(045e:0b12,USB,tcc=0)" \
+  IWPAD_ICONS=xbox \
   SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 SDL_JOYSTICK_HIDAPI=1 SDL_JOYSTICK_HIDAPI_PS4=1 \
   SDL_JOYSTICK_HIDAPI_PS5=1 SDL_JOYSTICK_HIDAPI_SWITCH=1
 [ ! -e "$sb/tmp/winetemp-sandbox-stale" ]
 grep -Fxq 'IWPAD_EXE=iw5sp.exe' "$iwpad_env_log"
+grep -Fxq 'IWPAD_ICONS=xbox' "$iwpad_env_log"
 grep -Fxq 'NOSHIP=1' "$iwpad_env_log"
 [ ! -e "$g_mw3/noship_create_steam_appid.txt" ]
 [ ! -s "$pad_log" ]
@@ -611,8 +616,16 @@ grep -Fq 'Siliconium: controller preflight (input_mon=1 controllers=Xbox_Pad(045
 [ -s "$sb_home/logs/iw-pad-mw3.log" ]
 for _jk in __cx_unix_sdl_joystick_allow_background_events __cx_unix_sdl_joystick_hidapi \
            __cx_unix_sdl_joystick_hidapi_ps4 __cx_unix_sdl_joystick_hidapi_ps5 \
-           __cx_unix_sdl_joystick_hidapi_switch; do
+           __cx_unix_sdl_joystick_hidapi_ps3 __cx_unix_sdl_joystick_hidapi_switch \
+           __cx_unix_sdl_joystick_hidapi_joy_cons __cx_unix_sdl_joystick_hidapi_combine_joy_cons \
+           __cx_unix_sdl_joystick_hidapi_gamecube __cx_unix_sdl_joystick_hidapi_stadia \
+           __cx_unix_sdl_joystick_hidapi_luna __cx_unix_sdl_joystick_hidapi_xbox \
+           __cx_unix_sil_batch_sdl_sticks; do
   hive_has_kv "$sb_home/prefix-steam/user.reg" 'environment' "$_jk" '"1"'
+done
+for _jk0 in __cx_unix_sdl_joystick_hidapi_ps4_rumble __cx_unix_sdl_joystick_hidapi_ps5_rumble \
+            __cx_unix_sdl_gamecontroller_use_button_labels; do
+  hive_has_kv "$sb_home/prefix-steam/user.reg" 'environment' "$_jk0" '"0"'
 done
 
 # 7b. Own Files MW3 SP (64-bit Steam build 6a743a58:44be000) + IW-Pad
@@ -716,7 +729,7 @@ run_sb OWN_MW3_DIR="$g_mw3" OWN_MOD_MW3=iwpad CONTROLLER_MAP=1 TEST_PS_ALIVE=3 T
 grep -Fq 'IW-Pad initialization unconfirmed for Modern Warfare 3 (did not reach hooks installed). Check logs/iw-pad-mw3.log' "$sb_home/logs/own-mw3-sp.log"
 grep -Fq 'waiting for SteamStub unpack' "$sb_home/logs/iw-pad-mw3.log"
 
-# 7e. Universal IWPAD_EXE + iwpad_check confirmed-disabled fallback across MW2, CoD1, UO, CoD2
+# 7e. Universal IWPAD_EXE + IWPAD_ICONS + iwpad_check confirmed-disabled fallback across MW2, CoD1, UO, CoD2
 for _case in "mw2:$g_mw2:iw4sp.exe:1" "cod1:$g_cod1:CoDSP.exe:0" "uo:$g_uo:CoDUOSP.exe:0" "cod2:$g_cod2:CoD2SP_s.exe:0"; do
   IFS=: read -r _cid _cdir _cexe _cnoship <<< "$_case"
   _cup=$(printf '%s' "$_cid" | tr '[:lower:]' '[:upper:]')
@@ -724,8 +737,9 @@ for _case in "mw2:$g_mw2:iw4sp.exe:1" "cod1:$g_cod1:CoDSP.exe:0" "uo:$g_uo:CoDUO
   rm -f "$sb_home/logs/own-${_cid}-sp.log" "$sb_home/logs/iw-pad-${_cid}.log"
   LAUNCH_ARGS=(own "${_cid}-sp")
   run_sb "OWN_${_cup}_DIR=$_cdir" "OWN_MOD_${_cup}=iwpad" CONTROLLER_MAP=1 TEST_PS_ALIVE=3 \
-    TEST_IWPAD_MODE=disabled SIL_IWPAD_POLL_SEC=0
+    TEST_IWPAD_MODE=disabled SIL_IWPAD_POLL_SEC=0 IWPAD_ICONS=ps
   grep -Fxq "IWPAD_EXE=$_cexe" "$iwpad_env_log"
+  grep -Fxq "IWPAD_ICONS=ps" "$iwpad_env_log"
   grep -Fxq "NOSHIP=$_cnoship" "$iwpad_env_log"
   [ ! -e "$_cdir/noship_create_steam_appid.txt" ]
   grep -Fq 'pad-mapper.exe 21600' "$pad_log"
@@ -755,8 +769,9 @@ for _usb_tok in "8BitDo_Ultimate_BT(2dc8:3106,USB,tcc=0)" "Bluetooth_USB_Dongle(
   assert_false grep -Fq 'Bluetooth controller detected without macOS Input Monitoring' "$sb_home/logs/own-mw3-sp.log"
 done
 
-# 7g. plutonium:online mirrors SDL_JOYSTICK_* + SIL_WINEMAC_* opt-outs, upgrades
-#     allowlisted ntdll.so/winemac.so when idle (and skips when wineserver is active),
+# 7g. plutonium:online mirrors universal SDL2 + SIL_BATCH_SDL_STICKS via
+#     configure_ds4_cx_env + SIL_WINEMAC_* opt-outs, upgrades allowlisted
+#     ntdll.so/winemac.so when idle (and skips when wineserver is active),
 #     and Plutonium logs preflight
 reset_hives
 LAUNCH_ARGS=(plutonium online)
@@ -764,11 +779,25 @@ run_sb SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED=1 SIL_WINEMAC_REGULAR_CONHOST=1 SIL_W
 grep -Fq 'reg add HKCU\Environment /v __CX_UNIX_SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED /d 1 /f' "$reg_log"
 grep -Fq 'reg add HKCU\Environment /v __CX_UNIX_SIL_WINEMAC_REGULAR_CONHOST /d 1 /f' "$reg_log"
 grep -Fq 'reg add HKCU\Environment /v __CX_UNIX_SIL_WINEMAC_PRESERVE_HIDE_FOCUS /d 0 /f' "$reg_log"
-grep -Fq 'reg add HKCU\Environment /v __CX_UNIX_SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS /d 1 /f' "$reg_log"
-grep -Fq 'reg add HKCU\Environment /v __CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4 /d 1 /f' "$reg_log"
-grep -Fq 'reg add HKCU\Environment /v __CX_UNIX_SDL_JOYSTICK_HIDAPI_PS5 /d 1 /f' "$reg_log"
-grep -Fq 'reg add HKCU\Environment /v __CX_UNIX_SDL_JOYSTICK_HIDAPI_SWITCH /d 1 /f' "$reg_log"
-grep -Fq 'reg delete HKCU\Environment /v __CX_UNIX_SDL_JOYSTICK_HIDAPI /f' "$reg_log"
+for _jk in __cx_unix_sdl_joystick_allow_background_events __cx_unix_sdl_joystick_hidapi \
+           __cx_unix_sdl_joystick_hidapi_ps4 __cx_unix_sdl_joystick_hidapi_ps5 \
+           __cx_unix_sdl_joystick_hidapi_ps3 __cx_unix_sdl_joystick_hidapi_switch \
+           __cx_unix_sdl_joystick_hidapi_joy_cons __cx_unix_sdl_joystick_hidapi_combine_joy_cons \
+           __cx_unix_sdl_joystick_hidapi_gamecube __cx_unix_sdl_joystick_hidapi_stadia \
+           __cx_unix_sdl_joystick_hidapi_luna __cx_unix_sdl_joystick_hidapi_xbox \
+           __cx_unix_sil_batch_sdl_sticks; do
+  hive_has_kv "$sb_home/prefix/user.reg" 'environment' "$_jk" '"1"'
+done
+for _jk0 in __cx_unix_sdl_joystick_hidapi_ps4_rumble __cx_unix_sdl_joystick_hidapi_ps5_rumble \
+            __cx_unix_sdl_gamecontroller_use_button_labels; do
+  hive_has_kv "$sb_home/prefix/user.reg" 'environment' "$_jk0" '"0"'
+done
+# Explicit SDL_JOYSTICK_HIDAPI=0 removes per-device HIDAPI __CX_UNIX_* keys cleanly
+reset_hives
+LAUNCH_ARGS=(plutonium online)
+run_sb SDL_JOYSTICK_HIDAPI=0
+hive_has_kv "$sb_home/prefix/user.reg" 'environment' '__cx_unix_sdl_joystick_hidapi' '"0"'
+assert_false hive_has_kv "$sb_home/prefix/user.reg" 'environment' '__cx_unix_sdl_joystick_hidapi_ps4' '"1"'
 
 # When SIL_WINEMAC_* are unset on plutonium:online, stale HKCU\Environment keys are deleted
 reset_hives
@@ -875,7 +904,8 @@ SH
 
   for _entry in "bo7-kronos.sh:bo7_sync_own_engine_module:2" \
                 "mw19.sh:mw19_sync_own_engine_module:2" \
-                "battlenet.sh:bnet_sync_own_engine_module:1"; do
+                "battlenet.sh:bnet_sync_own_engine_module:1" \
+                "steam.sh:steam_sync_own_engine_module:1"; do
     IFS=: read -r _sc _fn _arity <<< "$_entry"
     _body=$(awk -v f="$_fn" '$0 ~ ("^" f "\\(\\)") { p=1 } p { print; if (/^}/) exit }' "$kit/$_sc")
     [ -n "$_body" ] || { echo "Missing $_fn in $kit/$_sc" >&2; exit 1; }
@@ -927,7 +957,95 @@ awk '/^mw19_ensure_engine\(\)/,/^}/' "$kit/mw19.sh" | grep -Fq 'mw19_sync_own_en
 awk '/^mw19_ensure_engine\(\)/,/^}/' "$kit/mw19.sh" | grep -Fq 'mw19_sync_own_engine_module "$base" ntdll.so'
 awk '/setup\|open\|download\|start\|launch\)/,/esac/' "$kit/battlenet.sh" | grep -Fq 'bnet_sync_own_engine_module winemac.so'
 awk '/setup\|open\|download\|start\|launch\)/,/esac/' "$kit/battlenet.sh" | grep -Fq 'bnet_sync_own_engine_module ntdll.so'
+awk '/setup\|open\|open-console\|console\|quit\|logout/,/esac/' "$kit/steam.sh" | grep -Fq 'steam_sync_own_engine_module winemac.so'
+awk '/setup\|open\|open-console\|console\|quit\|logout/,/esac/' "$kit/steam.sh" | grep -Fq 'steam_sync_own_engine_module ntdll.so'
 assert_false grep -Fq 'python3' <(awk '/^bo7_sync_own_engine_module\(\)/,/^}/' "$kit/bo7-kronos.sh")
-echo "8. Rosetta DX12 (bo7-kronos.sh, mw19.sh) and battlenet.sh winemac.so/ntdll.so sync tests passed"
+echo "8. Rosetta DX12 (bo7-kronos.sh, mw19.sh), battlenet.sh, and steam.sh winemac.so/ntdll.so sync tests passed"
+
+# --- 9. Rosetta 2 hot-pages macOS-version & title scoping ---------------------
+(
+  # 9a. Helper policy matrix across macOS 15 (Sequoia) vs macOS 26/27+ and overrides
+  run_rhp() {
+    env -i PATH="$PATH" HOME="$HOME" "$@" /bin/bash -c '
+      . "'"$kit"'/tools/rosetta-hot-pages.sh"
+      [ -n "${TEST_CONF:-}" ] && sil_rosetta_hot_pages_load_settings "$TEST_CONF"
+      for sc in $TEST_SCOPES; do
+        sil_rosetta_hot_pages_resolve "$sc"
+      done
+      printf "SIL=%s X87=%s\n" "${SIL_ROSETTA_HOT_PAGES-<unset>}" "${X87_JIT_HOT_PAGES-<unset>}"
+    '
+  }
+  [ "$(run_rhp SIL_MACOS_MAJOR=15 TEST_SCOPES="plutonium")" = "SIL=0 X87=<unset>" ]
+  [ "$(run_rhp SIL_MACOS_MAJOR=15 TEST_SCOPES="other")" = "SIL=0 X87=<unset>" ]
+  [ "$(run_rhp SIL_MACOS_MAJOR=26 TEST_SCOPES="plutonium")" = "SIL=1 X87=<unset>" ]
+  [ "$(run_rhp SIL_MACOS_MAJOR=27 TEST_SCOPES="plutonium")" = "SIL=1 X87=<unset>" ]
+  [ "$(run_rhp SIL_MACOS_MAJOR=27 TEST_SCOPES="other")" = "SIL=0 X87=<unset>" ]
+  # Re-resolving other -> plutonium must not mistake policy default 0 for user override
+  [ "$(run_rhp SIL_MACOS_MAJOR=27 TEST_SCOPES="other plutonium")" = "SIL=1 X87=<unset>" ]
+  # Explicit user overrides always win (env and settings.conf)
+  [ "$(run_rhp SIL_MACOS_MAJOR=27 SIL_ROSETTA_HOT_PAGES=0 TEST_SCOPES="plutonium")" = "SIL=0 X87=<unset>" ]
+  [ "$(run_rhp SIL_MACOS_MAJOR=15 SIL_ROSETTA_HOT_PAGES=1 TEST_SCOPES="plutonium")" = "SIL=1 X87=<unset>" ]
+  [ "$(run_rhp SIL_MACOS_MAJOR=15 X87_JIT_HOT_PAGES=2048 TEST_SCOPES="plutonium")" = "SIL=<unset> X87=2048" ]
+  [ "$(run_rhp SIL_MACOS_MAJOR=27 X87_JIT_HOT_PAGES=0 TEST_SCOPES="plutonium")" = "SIL=<unset> X87=0" ]
+  rhp_conf="$tmp/rhp-settings.conf"
+  printf 'SIL_ROSETTA_HOT_PAGES=1 # explicit test\n' > "$rhp_conf"
+  [ "$(run_rhp SIL_MACOS_MAJOR=15 TEST_CONF="$rhp_conf" TEST_SCOPES="other")" = "SIL=1 X87=<unset>" ]
+  [ "$(run_rhp SIL_MACOS_MAJOR=15 SIL_ROSETTA_HOT_PAGES=0 TEST_CONF="$rhp_conf" TEST_SCOPES="other")" = "SIL=0 X87=<unset>" ]
+
+  # 9b. End-to-end sandboxed launch.sh checks across macOS 15 vs 27 and Plutonium vs Steam vs prewarm
+  : > "$rhp_env_log"
+  LAUNCH_ARGS=(plutonium online)
+  run_sb SIL_MACOS_MAJOR=15
+  [ -s "$rhp_env_log" ]
+  assert_false grep -vq '^SIL_ROSETTA_HOT_PAGES=0 ' "$rhp_env_log"
+  grep -Fq 'reg add HKCU\Environment /v __CX_UNIX_SIL_ROSETTA_HOT_PAGES /d 0 /f' "$reg_log"
+
+  : > "$rhp_env_log"
+  LAUNCH_ARGS=(plutonium online)
+  run_sb SIL_MACOS_MAJOR=27
+  [ -s "$rhp_env_log" ]
+  assert_false grep -vq '^SIL_ROSETTA_HOT_PAGES=1 ' "$rhp_env_log"
+  grep -Fq 'reg add HKCU\Environment /v __CX_UNIX_SIL_ROSETTA_HOT_PAGES /d 1 /f' "$reg_log"
+
+  : > "$rhp_env_log"
+  LAUNCH_ARGS=(bo2 zombies Player --lan)
+  run_sb SIL_MACOS_MAJOR=15
+  [ -s "$rhp_env_log" ]
+  assert_false grep -vq '^SIL_ROSETTA_HOT_PAGES=0 ' "$rhp_env_log"
+  grep -Fq '"__CX_UNIX_SIL_ROSETTA_HOT_PAGES"="0"' "$sb_home/prefix/user.reg"
+
+  : > "$rhp_env_log"
+  LAUNCH_ARGS=(bo2 zombies Player --lan)
+  run_sb SIL_MACOS_MAJOR=27
+  [ -s "$rhp_env_log" ]
+  assert_false grep -vq '^SIL_ROSETTA_HOT_PAGES=1 ' "$rhp_env_log"
+  grep -Fq '"__CX_UNIX_SIL_ROSETTA_HOT_PAGES"="1"' "$sb_home/prefix/user.reg"
+
+  : > "$rhp_env_log"
+  LAUNCH_ARGS=(steam bo1-sp)
+  run_sb SIL_MACOS_MAJOR=27
+  [ -s "$rhp_env_log" ]
+  assert_false grep -vq '^SIL_ROSETTA_HOT_PAGES=0 ' "$rhp_env_log"
+  grep -Fq '"__CX_UNIX_SIL_ROSETTA_HOT_PAGES"="0"' "$sb_home/prefix-steam/user.reg"
+
+  : > "$rhp_env_log"
+  LAUNCH_ARGS=(prewarm)
+  run_sb SIL_MACOS_MAJOR=27
+  [ -s "$rhp_env_log" ]
+  assert_false grep -vq '^SIL_ROSETTA_HOT_PAGES=0 ' "$rhp_env_log"
+
+  : > "$rhp_env_log"
+  LAUNCH_ARGS=(bo2 zombies Player --lan)
+  run_sb SIL_MACOS_MAJOR=15 SIL_ROSETTA_HOT_PAGES=1
+  [ -s "$rhp_env_log" ]
+  assert_false grep -vq '^SIL_ROSETTA_HOT_PAGES=1 ' "$rhp_env_log"
+
+  # 9c. Verify helper wiring across standalone classic Wine scripts
+  for _rhp_sc in "$kit/steam.sh" "$kit/bo3-modtools.sh" "$kit/battlenet.sh" "$kit/setup-prefix.sh"; do
+    grep -Fq 'rosetta-hot-pages.sh' "$_rhp_sc"
+    grep -Fq 'sil_rosetta_hot_pages_resolve' "$_rhp_sc"
+  done
+)
+echo "9. Rosetta 2 hot-pages macOS version & title scoping tests passed"
 
 echo "All classic audio tests passed"

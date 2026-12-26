@@ -166,18 +166,25 @@ rm -rf "$new"
 # --- Base: our engine ------------------------------------------------------------
 . "$kit/tools/dl-progress.sh"
 own=
-archive=${SIL_ENGINE_ARCHIVE:-"$downloads/siliconium-engine-$engine_version.tar.xz"}
+managed_archive="$downloads/siliconium-engine-$engine_version.tar.xz"
+archive=${SIL_ENGINE_ARCHIVE:-"$managed_archive"}
 archive_ready=0
 if [ -f "$archive" ] && [ "$(sha "$archive")" = "$engine_sha" ]; then
   archive_ready=1
 else
-  step "Downloading the Siliconium engine $engine_version (~130 MB)"
-  if sil_curl_progress "Downloading Siliconium engine $engine_version" 130 "$archive.part" -fsSL --retry 3 "$engine_url" &&
-     [ "$(sha "$archive.part")" = "$engine_sha" ]; then
-    mv -f "$archive.part" "$archive"
+  # Never overwrite a user-supplied SIL_ENGINE_ARCHIVE override; download into managed storage.
+  archive="$managed_archive"
+  if [ -f "$archive" ] && [ "$(sha "$archive")" = "$engine_sha" ]; then
     archive_ready=1
+  else
+    step "Downloading the Siliconium engine $engine_version (~130 MB)"
+    if sil_curl_progress "Downloading Siliconium engine $engine_version" 130 "$archive.part" -fsSL --retry 3 "$engine_url" &&
+       [ "$(sha "$archive.part")" = "$engine_sha" ]; then
+      mv -f "$archive.part" "$archive"
+      archive_ready=1
+    fi
+    rm -f "$archive.part"
   fi
-  rm -f "$archive.part"
   # (the archive is not kept after an install: an update downloads it again)
   # An update that cannot download it keeps the installed engine of this
   # version as it is, rather than switching it to CrossOver's runtime
@@ -190,7 +197,14 @@ fi
 if [ "$archive_ready" = 1 ]; then
   step "Unpacking the engine"
   tmp=$(mktemp -d)
-  tar -xJf "$archive" -C "$tmp" || die "cannot unpack the engine"
+  if ! tar -xJf "$archive" -C "$tmp"; then
+    rm -rf "$tmp" "$new"
+    die "cannot unpack the engine"
+  fi
+  if [ ! -d "$tmp/engine" ]; then
+    rm -rf "$tmp" "$new"
+    die "engine archive did not contain an engine directory"
+  fi
   mv "$tmp/engine" "$new"; rm -rf "$tmp"
   own=1
   base="own $engine_version"
@@ -337,8 +351,10 @@ step "Installing the x87 accelerator"
 x87_install "$new"
 
 step "Declaring Wine a game (macOS Game Mode)"
-/usr/bin/python3 -I "$kit/tools/gamemode-plist.py" "$L/x86_64-unix/wine" > /dev/null &&
-  codesign -fs - "$L/x86_64-unix/wine" 2>/dev/null
+/usr/bin/python3 -I "$kit/tools/gamemode-plist.py" "$L/x86_64-unix/wine" > /dev/null ||
+  die "could not embed the macOS Game Mode Info.plist into Wine"
+codesign -fs - "$L/x86_64-unix/wine" 2>/dev/null ||
+  die "could not sign the prepared Wine binary"
 
 # keep the shader cache of the previous engine
 for c in "$engine"/lib64/mvkcache.bin.*; do [ -f "$c" ] && cp -p "$c" "$new/lib64/"; done

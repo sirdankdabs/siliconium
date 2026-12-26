@@ -21,7 +21,10 @@
 #   uninstall.sh mw19   reset both runtimes and caches, keep the chosen folder
 #   uninstall.sh coldwar reset Cold War's runtime, T9 Mod Manager and caches,
 #                       keep the chosen folder
-#   uninstall.sh bo6    reset Black Ops 6's runtime and caches, keep the chosen folder
+#   uninstall.sh bo6    reset Black Ops 6's runtimes and caches, keep chosen folders
+#   uninstall.sh mwii   reset Modern Warfare II's runtimes and caches, keep chosen folder
+#   uninstall.sh mwiii  reset Modern Warfare III's runtimes and caches, keep chosen folder
+#   uninstall.sh vanguard reset Vanguard's runtimes and caches, keep chosen folder
 #   uninstall.sh mw4    reset Modern Warfare 4's runtime and caches, keep the chosen folder
 #   uninstall.sh iw6    forget the Ghosts folder and trash its campaign prefix
 #   uninstall.sh boiii  forget the Black Ops III (Windows) folder
@@ -110,7 +113,22 @@ unlink_mw19_steam_links() {  # <prefix>
   return 0
 }
 
+auto_clean_shaders_enabled() {
+  local val="${STORAGE_AUTO_CLEAN_UNINSTALL:-}"
+  if [ -z "$val" ] && [ -f "$home/settings.conf" ] && [ ! -L "$home/settings.conf" ]; then
+    val=$(sed -n 's/^[[:space:]]*STORAGE_AUTO_CLEAN_UNINSTALL=//p' "$home/settings.conf" 2>/dev/null | tail -n 1 | tr -d '[:space:]')
+  fi
+  [ "$val" != "0" ]
+}
+
+sweep_game_shaders() {
+  [ -n "${1:-}" ] && [ -x "$kit/storage-cleanup.sh" ] || return 0
+  auto_clean_shaders_enabled || return 0
+  /bin/bash "$kit/storage-cleanup.sh" --clean --scope shaders --game "$1" --from-uninstall >/dev/null 2>&1 || true
+}
+
 trash_iw8_metal() {  # <mw19|iw8mod|iw8mod.144|iw8mod.138>
+  auto_clean_shaders_enabled || return 0
   local root id p
   [ -n "${1:-}" ] || return 0
   root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
@@ -133,6 +151,7 @@ trash_iw8_metal() {  # <mw19|iw8mod|iw8mod.144|iw8mod.138>
 }
 
 trash_coldwar_metal() {
+  auto_clean_shaders_enabled || return 0
   local root p
   root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
   root=${root%/}
@@ -149,6 +168,7 @@ trash_coldwar_metal() {
 }
 
 trash_bo6_metal() {
+  auto_clean_shaders_enabled || return 0
   local root p
   root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
   root=${root%/}
@@ -165,6 +185,7 @@ trash_bo6_metal() {
 }
 
 trash_bo7_metal() {
+  auto_clean_shaders_enabled || return 0
   local root p
   root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
   root=${root%/}
@@ -181,6 +202,7 @@ trash_bo7_metal() {
 }
 
 trash_mw4_metal() {
+  auto_clean_shaders_enabled || return 0
   local root p
   root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
   root=${root%/}
@@ -196,9 +218,159 @@ trash_mw4_metal() {
   done
 }
 
+restore_mw4_hd_state() {
+  local mw4_proxy_pid mw4_own_dir="" mw4_own_canon="" mw4_tsv mw4_track
+  # Stop any lingering MW4Textures proxy before tearing down runtime state.
+  if [ -f "$home/cache/mw4-crossarch/hd-proxy.pid" ] && [ ! -L "$home/cache/mw4-crossarch/hd-proxy.pid" ]; then
+    mw4_proxy_pid=$(tr -dc '0-9' < "$home/cache/mw4-crossarch/hd-proxy.pid" 2>/dev/null || true)
+    if [ -n "$mw4_proxy_pid" ] && kill -0 "$mw4_proxy_pid" 2>/dev/null; then
+      case "$(/bin/ps -p "$mw4_proxy_pid" -o command= 2>/dev/null || true)" in
+        *MW4Textures*) kill -TERM "$mw4_proxy_pid" 2>/dev/null || true ;;
+      esac
+    fi
+  fi
+  if [ -f "$home/settings.conf" ] && [ ! -L "$home/settings.conf" ]; then
+    mw4_own_dir=$(sed -n 's/^OWN_MW4_DIR=//p' "$home/settings.conf" 2>/dev/null | tail -n 1 | tr -d '\r')
+    if [ -n "$mw4_own_dir" ] && [ -d "$mw4_own_dir" ] && [ ! -L "$mw4_own_dir" ]; then
+      mw4_own_canon=$(cd -P -- "$mw4_own_dir" 2>/dev/null && pwd -P) || mw4_own_canon="$mw4_own_dir"
+    else
+      mw4_own_dir=""
+    fi
+  fi
+  # Clean up ONLY Siliconium-created xpak_cache symlinks inside the configured MW4 folder.
+  for mw4_tsv in "$home/cache/mw4-hd-state/hd-xpak-links.tsv" "$home/cache/mw4-crossarch/hd-xpak-links.tsv"; do
+    local tsv_dir
+    tsv_dir=$(dirname -- "$mw4_tsv")
+    [ ! -L "$tsv_dir" ] && [ -f "$mw4_tsv" ] && [ ! -L "$mw4_tsv" ] || continue
+    while IFS=$'\t' read -r mw4_lp mw4_exp; do
+      [ -n "$mw4_lp" ] && [ -n "$mw4_exp" ] && [ -L "$mw4_lp" ] || continue
+      if [ -n "$mw4_own_dir" ]; then
+        case "$mw4_lp" in
+          "$mw4_own_dir/xpak_cache"|"$mw4_own_dir/sp26/xpak_cache"|"$mw4_own_canon/xpak_cache"|"$mw4_own_canon/sp26/xpak_cache") ;;
+          *) continue ;;
+        esac
+        local lp_parent
+        lp_parent=$(dirname -- "$mw4_lp")
+        [ ! -L "$lp_parent" ] || continue
+      else
+        continue
+      fi
+      if [ "$(/usr/bin/readlink "$mw4_lp" 2>/dev/null || true)" = "$mw4_exp" ]; then
+        rm -f -- "$mw4_lp" 2>/dev/null || true
+      fi
+    done < "$mw4_tsv"
+    rm -f -- "$mw4_tsv" 2>/dev/null || true
+  done
+  # Restore Goldberg configs.main.ini backup strictly inside the configured MW4 folder.
+  local mw4_tracked_path="" mw4_tracked_sha=""
+  for mw4_track in "$home/cache/mw4-hd-state/hd-goldberg-ini.path" "$home/cache/mw4-crossarch/hd-goldberg-ini.path"; do
+    local tr_dir
+    tr_dir=$(dirname -- "$mw4_track")
+    if [ ! -L "$tr_dir" ] && [ -f "$mw4_track" ] && [ ! -L "$mw4_track" ]; then
+      mw4_tracked_path=$(sed -n '1p' "$mw4_track" 2>/dev/null | tr -d '\r\n')
+      mw4_tracked_sha=$(sed -n 's/^sha256=//p' "$mw4_track" 2>/dev/null | head -n 1 | tr -d '\r\n')
+      rm -f -- "$mw4_track" 2>/dev/null || true
+      break
+    fi
+  done
+  if [ -n "$mw4_own_dir" ]; then
+    local mw4_gb_ini="" mw4_gb_bak="" mw4_gb_dir="" mw4_cur_sha=""
+    for mw4_gb_ini in \
+      "$mw4_own_dir/sp26/steam_settings/configs.main.ini" \
+      "$mw4_own_dir/steam_settings/configs.main.ini"; do
+      mw4_gb_dir=$(dirname -- "$mw4_gb_ini")
+      mw4_gb_bak="${mw4_gb_ini}.siliconium-bak"
+      local sp_parent
+      sp_parent=$(dirname -- "$mw4_gb_dir")
+      [ ! -L "$sp_parent" ] && [ ! -L "$mw4_gb_dir" ] && [ ! -L "$mw4_gb_ini" ] && [ -f "$mw4_gb_bak" ] && [ ! -L "$mw4_gb_bak" ] || continue
+      if [ -n "$mw4_tracked_path" ]; then
+        local gb_canon="$mw4_gb_ini"
+        if [ -d "$mw4_gb_dir" ]; then
+          gb_canon="$(cd -P -- "$mw4_gb_dir" 2>/dev/null && pwd -P)/configs.main.ini"
+        fi
+        [ "$mw4_tracked_path" = "$mw4_gb_ini" ] || [ "$mw4_tracked_path" = "$gb_canon" ] || continue
+      fi
+      if [ -f "$mw4_gb_ini" ] && [ -n "$mw4_tracked_sha" ]; then
+        mw4_cur_sha=$(/usr/bin/shasum -a 256 "$mw4_gb_ini" 2>/dev/null | awk '{print $1}') || mw4_cur_sha=""
+      fi
+      if [ -z "$mw4_tracked_sha" ] || [ "$mw4_cur_sha" = "$mw4_tracked_sha" ] || [ ! -f "$mw4_gb_ini" ]; then
+        mv -f "$mw4_gb_bak" "$mw4_gb_ini" 2>/dev/null || true
+      else
+        if /usr/bin/perl - "$mw4_gb_ini" "$mw4_gb_bak" <<'MW4_UN_REVERT' 2>/dev/null
+use strict;
+use warnings;
+use File::Basename qw(dirname);
+use File::Temp qw(tempfile);
+my ($ini, $bak) = @ARGV;
+exit 1 if -l $ini || !-f $ini || -l $bak || !-f $bak;
+sub rraw { open(my $f, '<:raw', $_[0]) or die $!; local $/; my $d = <$f>; close $f; $d }
+my ($br, $cr) = (rraw($bak), rraw($ini));
+my $eol = ($cr =~ /\r\n/) ? "\r\n" : "\n";
+my $nl = ($cr =~ /\r?\n\z/) ? 1 : 0;
+my ($bo, $bl, $in) = (undef, undef, 0);
+for my $l (split /\r?\n/, $br) {
+  if ($l =~ /^\s*\[([^\]]+)\]\s*$/) { my $s = lc($1); $s =~ s/^\s+|\s+$//g; $in = ($s eq 'main::connectivity') ? 1 : 0; next; }
+  if ($in) { $bo = $1 if !defined($bo) && $l =~ /^\s*offline\s*=\s*(.*)$/i; $bl = $1 if !defined($bl) && $l =~ /^\s*disable_lan_only\s*=\s*(.*)$/i; }
+}
+my @ls = split /\r?\n/, $cr, -1; pop @ls if $nl;
+my @out; $in = 0;
+for my $l (@ls) {
+  if ($l =~ /^\s*\[([^\]]+)\]\s*$/) { my $s = lc($1); $s =~ s/^\s+|\s+$//g; $in = ($s eq 'main::connectivity') ? 1 : 0; push @out, $l; next; }
+  if ($in) {
+    if ($l =~ /^(\s*)offline(\s*=\s*).*$/i) { push @out, "${1}offline${2}${bo}" if defined $bo; next; }
+    if ($l =~ /^(\s*)disable_lan_only(\s*=\s*).*$/i) { push @out, "${1}disable_lan_only${2}${bl}" if defined $bl; next; }
+  }
+  push @out, $l;
+}
+my $out_d = join($eol, @out) . ($nl ? $eol : '');
+my @st = stat($ini); my $mode = @st ? ($st[2] & 07777) : 0644;
+my ($tfh, $tmp) = tempfile('.sil-mw4-gb-un-XXXXXX', DIR => dirname($ini), UNLINK => 0);
+binmode($tfh, ':raw'); chmod($mode, $tfh); print {$tfh} $out_d or die $!; close($tfh) or die $!;
+rename($tmp, $ini) or die $!;
+MW4_UN_REVERT
+        then
+          rm -f -- "$mw4_gb_bak" 2>/dev/null || true
+        fi
+      fi
+    done
+  fi
+  rmdir "$home/cache/mw4-hd-state" 2>/dev/null || true
+}
+
+trash_iw_dx12_metal() {  # <mwii|mwiii|vanguard>
+  auto_clean_shaders_enabled || return 0
+  local id=${1:-} root p
+  [ -n "$id" ] || return 0
+  root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
+  root=${root%/}
+  [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
+  case "$home" in
+    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium") ;;
+    *) [[ "$root" = "$home"/* ]] || return 0 ;;
+  esac
+  for p in "$root"/io.siliconium."$id".*; do
+    [ -L "$p" ] || [ -e "$p" ] || continue
+    trash "$p"
+  done
+}
+
 trash_iw8_engine() {
   local p
   for p in "$1" "$1.old" "$1.old".* "$1.new" "$1".tmp.?????? "$1.pid" "$1.lock"; do trash "$p"; done
+}
+
+# Trash $home/cache/crossarch-base ONLY when zero CrossArchitecture engines or
+# CrossArchitecture prefixes remain under $home. Preserves the shared base while
+# any other DX12 CrossArch title still uses it.
+cleanup_unused_crossarch_base() {
+  local base="$home/cache/crossarch-base" p=""
+  [ -e "$base" ] || [ -L "$base" ] || return 0
+  [ ! -L "$home" ] && [ ! -L "$home/cache" ] || return 0
+  for p in "$home/cache"/*-crossarch-engine "$home"/prefix-*-crossarch "$home"/prefix-*-crossarch-*; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    return 0
+  done
+  trash "$base"
 }
 
 case "${1:-}" in
@@ -207,6 +379,7 @@ waw)
   step "Removing the World at War setup"
   forget WAW_DIR
   trash "$home/cache/t4"
+  sweep_game_shaders waw
   step "World at War can be set up again"
   ;;
 bo1)
@@ -217,12 +390,14 @@ bo1)
   trash "$home/cache/bo1-mp"
   trash "$home/cache/plutonium-bootstrapper-win32.dxvk-cache"
   for f in "$home"/engine/lib64/mvkcache.bin.*; do trash "$f"; done
+  sweep_game_shaders bo1
   step "Black Ops can be set up again"
   ;;
 boiii)
   stop_games
   step "Removing the Black Ops III (Windows) setup"
   forget BOIII_DIR
+  sweep_game_shaders boiii
   step "Black Ops III (Windows) can be set up again"
   ;;
 bo2s)
@@ -258,12 +433,14 @@ bo2c)
     [ "${_f##*/}" = wineserver ] && continue
     trash "$_f"
   done
+  sweep_game_shaders bo2c
   step "The campaign can be set up again"
   ;;
 bo2)
   stop_games
   step "Removing the Black Ops II setup"
   forget BO2_DIR BO2_MODS
+  sweep_game_shaders bo2
   step "Black Ops II can be set up again"
   ;;
 iw5)
@@ -271,6 +448,7 @@ iw5)
   step "Removing the Modern Warfare 3 setup"
   forget IW5_DIR
   trash "$home/cache/iw5"
+  sweep_game_shaders iw5
   step "Modern Warfare 3 can be set up again"
   ;;
 iw4)
@@ -278,6 +456,7 @@ iw4)
   step "Removing the Modern Warfare 2 setup"
   forget IW4_DIR
   trash "$home/cache/iw4"
+  sweep_game_shaders iw4
   step "Modern Warfare 2 can be set up again"
   ;;
 cod4x)
@@ -289,6 +468,7 @@ cod4x)
   # Steam's files leave it first, so the Trash never holds the game itself
   bash "$kit/tools/steam-copy.sh" release-all cod4x > /dev/null 2>&1
   trash "$home/cod4x"
+  sweep_game_shaders cod4x
   step "CoD4X can be set up again"
   ;;
 iw7mod)
@@ -308,6 +488,7 @@ iw7mod)
       mv "$c/iw7-mod" "$home/iw7mod/kept/${c##*/}/iw7-mod"
   done
   for c in "$home/iw7mod"/*; do [ "${c##*/}" = kept ] || trash "$c"; done
+  sweep_game_shaders iw7mod
   step "IW7-Mod can be set up again"
   ;;
 horizonmw)
@@ -322,6 +503,7 @@ horizonmw)
       mv "$c/players2" "$home/horizonmw/kept/${c##*/}/players2"
   done
   for c in "$home/horizonmw"/*; do [ "${c##*/}" = kept ] || trash "$c"; done
+  sweep_game_shaders horizonmw
   step "Horizon MW can be set up again"
   ;;
 iw8mod|mw19)
@@ -389,6 +571,8 @@ iw8mod|mw19)
   for log in "$home/logs/$1.log" "$home/logs/$1-wineboot.log" "$home/logs/$1"-*-wineboot.log "$home/logs/$1-steam"*.log; do
     trash "$log"
   done
+  sweep_game_shaders "$1"
+  cleanup_unused_crossarch_base
   step "$title runtime can be set up again (game files were kept)"
   ;;
 coldwar)
@@ -398,13 +582,16 @@ coldwar)
   done
   step "Removing the Black Ops: Cold War runtime setup"
   stop_iw8_server "$home/prefix-coldwar-crossarch" "$home/cache/coldwar-crossarch-engine"
+  stop_iw8_server "$home/prefix-coldwar-steam-crossarch" "$home/cache/coldwar-crossarch-engine"
   stop_iw8_server "$home/prefix-coldwar-native" "$home/engine"
+  unlink_mw19_steam_links "$home/prefix-coldwar-steam-crossarch"
   if is_default_home; then
     pkill -TERM -if '(^|[[:space:]"])C:\\(coldwar\\BlackOpsColdWar|T9Mod\\T9ModManager)\.exe([[:space:]"]|$)' 2>/dev/null || true
   fi
-  # This is the runtime reset action. Users can launch again from OWN_COLDWAR_DIR.
+  # This is the runtime reset action. Users can launch again from OWN_COLDWAR_DIR or Steam Library.
   forget '[[:space:]]*COLDWAR_[A-Z0-9_]*[[:space:]]*' '[[:space:]]*STEAM_COLDWAR_[A-Z0-9_]*[[:space:]]*'
   trash "$home/prefix-coldwar-crossarch"
+  trash "$home/prefix-coldwar-steam-crossarch"
   trash "$home/prefix-coldwar-native"
   trash_iw8_engine "$home/cache/coldwar-crossarch-engine"
   trash "$home/cache/coldwar-crossarch"
@@ -417,9 +604,11 @@ coldwar)
   done
   trash_coldwar_metal
   trash "$home/logs/coldwar"
-  for log in "$home/logs/coldwar.log" "$home/logs/coldwar-wineboot.log" "$home/logs/coldwar"-*-wineboot.log; do
+  for log in "$home/logs/coldwar.log" "$home/logs/coldwar-wineboot.log" "$home/logs/coldwar"-*-wineboot.log "$home/logs/coldwar-steam"*.log; do
     trash "$log"
   done
+  sweep_game_shaders coldwar
+  cleanup_unused_crossarch_base
   step "Black Ops: Cold War runtime can be set up again (game files were kept)"
   ;;
 bo6)
@@ -429,12 +618,22 @@ bo6)
   done
   step "Removing the Black Ops 6 runtime setup"
   stop_iw8_server "$home/prefix-bo6-crossarch" "$home/cache/bo6-crossarch-engine"
+  stop_iw8_server "$home/prefix-bo6-steam-crossarch" "$home/cache/bo6-crossarch-engine"
   if is_default_home; then
-    pkill -TERM -if '(^|[[:space:]"])C:\\bo6\\((sp24\\)?sp24-cod|cod)\.exe([[:space:]"]|$)' 2>/dev/null || true
+    pkill -TERM -if '(^|[[:space:]"])C:\\bo6\\((sp24\\)?sp24-cod|t10-mod|cod-cod24|(cod24\\)?cod24-cod|(mp24\\)?mp24-cod|cod)\.exe([[:space:]"]|$)' 2>/dev/null || true
   fi
-  # This is the runtime reset action. Users can launch again from OWN_BO6_DIR.
+  # This is the runtime reset action. Preserve both OWN_BO6_DIR and BO6_STEAM_DIR
+  # so users can launch again immediately after resetting prefixes/caches.
+  bo6_keep_steam_dir=""
+  if [ -f "$home/settings.conf" ]; then
+    bo6_keep_steam_dir=$(grep -E '^[[:space:]]*BO6_STEAM_DIR=' "$home/settings.conf" 2>/dev/null | tail -n 1 || true)
+  fi
   forget '[[:space:]]*BO6_[A-Z0-9_]*[[:space:]]*' '[[:space:]]*STEAM_BO6_[A-Z0-9_]*[[:space:]]*'
+  if [ -n "$bo6_keep_steam_dir" ] && [ -f "$home/settings.conf" ]; then
+    printf '%s\n' "$bo6_keep_steam_dir" >> "$home/settings.conf"
+  fi
   trash "$home/prefix-bo6-crossarch"
+  trash "$home/prefix-bo6-steam-crossarch"
   trash_iw8_engine "$home/cache/bo6-crossarch-engine"
   trash "$home/cache/bo6-crossarch"
   trash_bo6_metal
@@ -442,7 +641,43 @@ bo6)
   for log in "$home/logs/bo6.log" "$home/logs/bo6-wineboot.log" "$home/logs/bo6"-*-wineboot.log; do
     trash "$log"
   done
+  sweep_game_shaders bo6
+  cleanup_unused_crossarch_base
   step "Black Ops 6 runtime can be set up again (game files were kept)"
+  ;;
+mwii|mwiii|vanguard)
+  # Never traverse a redirected cache or logs directory during a reset.
+  for d in "$home" "$home/cache" "$home/logs" "$home/settings.conf" "$HOME/.Trash"; do
+    [ ! -L "$d" ] || die "Cannot reset the $1 runtime through a symbolic link ($d)."
+  done
+  iw_id=$1
+  case "$iw_id" in
+    mwii)     iw_P=MWII;     iw_title="Modern Warfare II";  iw_pat='(^|[[:space:]"])C:\\mwii\\([^"]*\\)?(sp22-cod|cod22-cod|cod)\.exe([[:space:]"]|$)' ;;
+    mwiii)    iw_P=MWIII;    iw_title="Modern Warfare III"; iw_pat='(^|[[:space:]"])C:\\mwiii\\([^"]*\\)?(sp23-cod|cod23-cod|cod)\.exe([[:space:]"]|$)' ;;
+    vanguard) iw_P=VANGUARD; iw_title="Vanguard";           iw_pat='(^|[[:space:]"])C:\\vanguard\\([^"]*\\)?Vanguard\.exe([[:space:]"]|$)' ;;
+  esac
+  step "Removing the $iw_title runtime setup"
+  stop_iw8_server "$home/prefix-$iw_id-crossarch" "$home/cache/$iw_id-crossarch-engine"
+  stop_iw8_server "$home/prefix-$iw_id-native" "$home/cache/$iw_id-native-engine" "$home/engine"
+  if is_default_home; then
+    pkill -TERM -if "$iw_pat" 2>/dev/null || true
+  fi
+  # Runtime reset: clears <P>_* and STEAM_<P>_* while keeping OWN_<P>_DIR intact.
+  forget "[[:space:]]*${iw_P}_[A-Z0-9_]*[[:space:]]*" "[[:space:]]*STEAM_${iw_P}_[A-Z0-9_]*[[:space:]]*"
+  trash "$home/prefix-$iw_id-crossarch"
+  trash "$home/prefix-$iw_id-native"
+  trash_iw8_engine "$home/cache/$iw_id-crossarch-engine"
+  trash_iw8_engine "$home/cache/$iw_id-native-engine"
+  trash "$home/cache/$iw_id-crossarch"
+  trash "$home/cache/$iw_id-native"
+  trash_iw_dx12_metal "$iw_id"
+  trash "$home/logs/$iw_id"
+  for log in "$home/logs/$iw_id.log" "$home/logs/$iw_id-wineboot.log" "$home/logs/$iw_id"-*-wineboot.log; do
+    trash "$log"
+  done
+  sweep_game_shaders "$iw_id"
+  cleanup_unused_crossarch_base
+  step "$iw_title runtime can be set up again (game files were kept)"
   ;;
 bo7)
   # Never traverse a redirected cache or logs directory during a reset.
@@ -475,6 +710,8 @@ bo7)
              "$home/logs/bo7-wineboot.log" "$home/logs/bo7"-*-wineboot.log; do
     trash "$log"
   done
+  sweep_game_shaders bo7
+  cleanup_unused_crossarch_base
   step "Black Ops 7 runtime can be set up again (game files were kept)"
   ;;
 mw4)
@@ -483,11 +720,14 @@ mw4)
     [ ! -L "$d" ] || die "Cannot reset the Modern Warfare 4 runtime through a symbolic link ($d)."
   done
   step "Removing the Modern Warfare 4 runtime setup"
+  restore_mw4_hd_state
+
   stop_iw8_server "$home/prefix-mw4-crossarch" "$home/cache/mw4-crossarch-engine"
   if is_default_home; then
     pkill -TERM -if '(^|[[:space:]"])C:\\mw4\\(sp26\\)?sp26-cod\.exe([[:space:]"]|$)' 2>/dev/null || true
   fi
-  # This is the runtime reset action. Users can launch again from OWN_MW4_DIR.
+  # This is the runtime reset action. Users can launch again from OWN_MW4_DIR,
+  # and any cached High-Res Textures in cache/mw4-hd-textures or external drives stay preserved.
   forget '[[:space:]]*MW4_[A-Z0-9_]*[[:space:]]*' '[[:space:]]*STEAM_MW4_[A-Z0-9_]*[[:space:]]*'
   trash "$home/prefix-mw4-crossarch"
   trash_iw8_engine "$home/cache/mw4-crossarch-engine"
@@ -497,6 +737,8 @@ mw4)
   for log in "$home/logs/mw4.log" "$home/logs/mw4-wineboot.log" "$home/logs/mw4"-*-wineboot.log; do
     trash "$log"
   done
+  sweep_game_shaders mw4
+  cleanup_unused_crossarch_base
   step "Modern Warfare 4 runtime can be set up again (game files were kept)"
   ;;
 iw6)
@@ -507,6 +749,7 @@ iw6)
   step "Removing the Ghosts campaign setup"
   forget IW6_DIR IW6_ASYNC IW6_FRAME_PACING IW6_MAXFPS IW6_TUNE IW6_GPU_ID
   trash "$home/prefix-iw6"
+  sweep_game_shaders iw6
   step "Ghosts can be set up again"
   ;;
 all)
@@ -526,19 +769,32 @@ all)
   stop_iw8_server "$home/prefix-iw8-crossarch-144" "$home/cache/iw8-crossarch-engine"
   stop_iw8_server "$home/prefix-iw8-crossarch-138" "$home/cache/iw8-crossarch-engine"
   stop_iw8_server "$home/prefix-coldwar-crossarch" "$home/cache/coldwar-crossarch-engine"
+  stop_iw8_server "$home/prefix-coldwar-steam-crossarch" "$home/cache/coldwar-crossarch-engine"
   stop_iw8_server "$home/prefix-coldwar-native" "$home/engine"
+  unlink_mw19_steam_links "$home/prefix-coldwar-steam-crossarch"
   stop_iw8_server "$home/prefix-bo6-crossarch" "$home/cache/bo6-crossarch-engine"
+  stop_iw8_server "$home/prefix-bo6-steam-crossarch" "$home/cache/bo6-crossarch-engine"
   stop_iw8_server "$home/prefix-bo7-native" "$home/cache/bo7-native-engine" "$home/engine"
   stop_iw8_server "$home/prefix-bo7-crossarch" "$home/cache/bo7-crossarch-engine"
+  stop_iw8_server "$home/prefix-mwii-crossarch" "$home/cache/mwii-crossarch-engine"
+  stop_iw8_server "$home/prefix-mwii-native" "$home/cache/mwii-native-engine" "$home/engine"
+  stop_iw8_server "$home/prefix-mwiii-crossarch" "$home/cache/mwiii-crossarch-engine"
+  stop_iw8_server "$home/prefix-mwiii-native" "$home/cache/mwiii-native-engine" "$home/engine"
+  stop_iw8_server "$home/prefix-vanguard-crossarch" "$home/cache/vanguard-crossarch-engine"
+  stop_iw8_server "$home/prefix-vanguard-native" "$home/cache/vanguard-native-engine" "$home/engine"
   stop_iw8_server "$home/prefix-mw4-crossarch" "$home/cache/mw4-crossarch-engine"
+  restore_mw4_hd_state
   step "Removing the engine, Plutonium, Direct3D 12 runtimes and settings"
   for d in engine prefix prefix-iw6 battlenet \
            prefix-mw19-native prefix-mw19-crossarch \
            prefix-mw19-steam-native prefix-mw19-steam-crossarch \
+           prefix-mwii-native prefix-mwii-crossarch \
+           prefix-mwiii-native prefix-mwiii-crossarch \
+           prefix-vanguard-native prefix-vanguard-crossarch \
            prefix-iw8 prefix-iw8-144 prefix-iw8-138 prefix-iw8-crossarch prefix-iw8-crossarch-144 prefix-iw8-crossarch-138 \
            prefix-iw8-fex prefix-iw8-fex.linuxhost-home prefix-iw8-fex-144 prefix-iw8-fex-144.linuxhost-home prefix-iw8-fex-138 prefix-iw8-fex-138.linuxhost-home \
-           prefix-coldwar-crossarch prefix-coldwar-native \
-           prefix-bo6-crossarch \
+           prefix-coldwar-crossarch prefix-coldwar-steam-crossarch prefix-coldwar-native \
+           prefix-bo6-crossarch prefix-bo6-steam-crossarch \
            prefix-bo7-native prefix-bo7-crossarch prefix-bo7-fex prefix-bo7-fex.linuxhost-home \
            prefix-mw4-crossarch \
            t9mod logs downloads; do
@@ -560,10 +816,16 @@ all)
   trash_coldwar_metal
   trash_bo6_metal
   trash_bo7_metal
+  trash_iw_dx12_metal mwii
+  trash_iw_dx12_metal mwiii
+  trash_iw_dx12_metal vanguard
   trash_mw4_metal
-  # BO3's choice stays with BO3
+  # Sweep remaining tracked game shader caches before trashing settings.conf so
+  # STORAGE_AUTO_CLEAN_UNINSTALL is still readable.
+  sweep_game_shaders all
+  # Keep preferences for the separate installations that remain on disk.
   if [ -f "$home/settings.conf" ]; then
-    grep '^BO3_' "$home/settings.conf" > "$home/settings.keep" || true
+    grep -E '^(BO3_|COD3_|OWN_COD3_ISO=)' "$home/settings.conf" > "$home/settings.keep" || true
     trash "$home/settings.conf"
     if [ -s "$home/settings.keep" ]; then mv "$home/settings.keep" "$home/settings.conf"; else rm -f "$home/settings.keep"; fi
   fi
@@ -591,9 +853,10 @@ bo3)
   fi
   trash "$home/bo3/T7 Server Browser.app"
   rm -f "$home/bo3/version"
+  sweep_game_shaders bo3
   step "BO3 Mac Client removed"
   ;;
 *)
-  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw7mod | horizonmw | iw8mod | bo7 | mw19 | coldwar | bo6 | mw4 | iw6 | bo2s | bo2c | boiii | all | bo3"
+  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw7mod | horizonmw | iw8mod | bo7 | mw19 | mwii | mwiii | vanguard | coldwar | bo6 | mw4 | iw6 | bo2s | bo2c | boiii | all | bo3"
   ;;
 esac

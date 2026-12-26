@@ -68,10 +68,13 @@ mkdir -p "$iw8" "$app/payload/bo7" "$home/cache/gptk4/D3DMetal.framework/Version
   "$home/cache/gptk4/CrossArchitecture.framework/Versions/A" \
   "$home/cache/gptk4/external" "$home/cache/gptk4/wine/aarch64-unix" "$home/cache/gptk4/wine/aarch64-windows"
 cp "$kit/tools/"{iw8mod.sh,iw8-profile.sh,iw8-defaults.py,dx12-common.sh,dx12-display.sh,crossarch-engine.sh} "$app/tools/"
+test ! -e "$kit/payload/iw8mod/version.dll"
 cp -R "$kit/payload/iw8mod" "$app/payload/"
 printf 'overlay\n' > "$app/payload/bo7/crossarch-overlay.tar.xz"
 touch "$iw8/ModernWarfare.exe"
 printf 'Active|Version\n1|1.44.0\n' > "$iw8/.build.info"
+mkdir -p "$home/iw8mod"
+printf 'user-supplied-iw8-client\n' > "$home/iw8mod/version.dll"
 cat > "$tmp/iw" <<IW
 IW8MOD_DIR=$iw8
 IW8MOD_ENGINE=legacy
@@ -108,8 +111,8 @@ test ! -L "$bots"
 test ! -L "$bot_ui"
 cmp "$kit/payload/iw8mod/Bots.gsc" "$bots"
 cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
-cmp "$kit/payload/iw8mod/version.dll" "$iw8/version.dll"
-echo 'PASS 1.44 CrossArch early dispatch gates macOS 27+ / GPTK 4 and installs version.dll, Bots.gsc and Bot Manager addon'
+cmp "$home/iw8mod/version.dll" "$iw8/version.dll"
+echo 'PASS 1.44 CrossArch early dispatch gates macOS 27+ / GPTK 4 and stages user version.dll, Bots.gsc and Bot Manager addon'
 
 for g in mw19 iw8; do
   mkdir -p "$home/prefix-$g-crossarch/drive_c" "$cache/$g-crossarch-engine/bin" "$cache/$g-crossarch"
@@ -147,7 +150,7 @@ check_iw8_crossarch_stops
 : > "$home/stops"
 : > "$home/term-patterns"
 run_fixture launch stop
-cmp "$kit/payload/iw8mod/version.dll" "$iw8/version.dll"
+cmp "$home/iw8mod/version.dll" "$iw8/version.dll"
 cmp "$kit/payload/iw8mod/Bots.gsc" "$bots"
 cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
 printf 'restore\nrestore-gamma\n' | cmp - "$home/display"
@@ -197,7 +200,7 @@ test -f "$home/logs/iw8mod.log"
 run_fixture uninstall iw8mod
 cmp "$kit/payload/iw8mod/Bots.gsc" "$bots"
 cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
-cmp "$kit/payload/iw8mod/version.dll" "$iw8/version.dll"
+cmp "$home/iw8mod/version.dll" "$iw8/version.dll"
 cmp "$tmp/keep" "$home/settings.conf"
 test "$(wc -l < "$home/stops")" -eq 6
 check_iw8_uninstall_stops

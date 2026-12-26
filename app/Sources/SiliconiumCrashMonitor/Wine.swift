@@ -15,7 +15,7 @@ struct Wine {
         "libcrossarchitecture","opengl32","xaudio2_7","winmm","mss32"
     ]
     private static let crossArchRoutes: Set<String> = [
-        "bo6", "coldwar", "mw4", "bo7-kronos", "mw19", "iw8-gptk4"
+        "bo6", "coldwar", "vanguard", "mwii", "mwiii", "mw4", "bo7-kronos", "mw19", "iw8-gptk4"
     ]
     private static let assertionSite = try! NSRegularExpression(pattern:
         #"\(([A-Za-z0-9_.-]+\.(?:cpp|mm|c|h):[0-9]+)(?:\s+([A-Za-z0-9_]+))?\)"#)

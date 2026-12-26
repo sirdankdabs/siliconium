@@ -15,7 +15,7 @@ enum GameTab: String, CaseIterable, Identifiable {
     var games: [Game] {
         switch self {
         case .libraries: [.steam, .battlenet, .plutonium, .ownFiles]
-        case .clients: [.cod4x, .iw4, .boiii, .bo3, .iw7mod, .horizonmw, .iw8mod, .t9mod, .alterware]
+        case .clients: [.cod4x, .iw4, .boiii, .bo3, .iw7mod, .horizonmw, .iw8mod, .t9mod, .t10mod, .kronos, .alterware]
         }
     }
 
@@ -42,10 +42,17 @@ enum LibrarySearch {
         // otherwise also match the original Black Ops from 2010.
         if needle.hasSuffix(year) && (name + year).hasSuffix(needle) { return true }
         switch id {
+        case "cod3":
+            return ["cod3ps2", "playstation2", "pal", "ntsc", "cod3pal", "cod3ntsc",
+                    "slus21426", "sles54166", "sles54167", "sles54168"].contains(needle)
         case "coldwar": return needle == "bocw" || needle == "bo5"
-        case "bo6": return needle == "cod24" || needle == "sp24" || needle == "t10"
+        case "vanguard": return ["vg", "s4", "cod21", "codvanguard"].contains(needle)
+        case "mwii": return ["mw2022", "mw22", "cod22", "sp22", "iw9"].contains(needle)
+        case "mwiii": return ["mw2023", "mw23", "cod23", "sp23", "jup"].contains(needle)
+        case "bo6": return needle == "cod24" || needle == "sp24" || needle == "t10" || needle == "t10mod"
         case "mw19": return needle == "mw2019"
-        case "bo1", "bo2", "bo3": return ("blackops" + id.suffix(1)).contains(needle)
+        // Keep the platform search "PS2" from matching the end of "Black Ops 2".
+        case "bo1", "bo2", "bo3": return needle != "ps2" && ("blackops" + id.suffix(1)).contains(needle)
         case "wwii": return "ww2".contains(needle)
         default: return false
         }
@@ -53,7 +60,7 @@ enum LibrarySearch {
 }
 
 enum Game: String, CaseIterable, Identifiable {
-    case plutonium, waw, bo1, bo2, iw5, iw4, ownFiles, bo3, boiii, steam, battlenet, cod4x, iw7mod, horizonmw, iw8mod, t9mod, alterware
+    case plutonium, waw, bo1, bo2, iw5, iw4, ownFiles, bo3, boiii, steam, battlenet, cod4x, iw7mod, horizonmw, iw8mod, t9mod, t10mod, kronos, alterware
     var id: String { rawValue }
 
     /// The four games managed inside the unified Plutonium Launcher section.
@@ -88,6 +95,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw7mod: "Infinite Warfare"
         case .horizonmw: "Modern Warfare Remastered"
         case .t9mod: "Black Ops: Cold War"
+        case .t10mod: "Black Ops 6"
+        case .kronos: "Black Ops 7"
         case .iw8mod: "MW2019 Warzone"
         case .alterware: "Ghosts, Advanced Warfare"
         }
@@ -118,6 +127,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw7mod: "2016"
         case .horizonmw: "2016"
         case .t9mod: "2020"
+        case .t10mod: "2024"
+        case .kronos: "2025"
         case .iw8mod: "2019"
         }
     }
@@ -134,7 +145,9 @@ enum Game: String, CaseIterable, Identifiable {
         case .cod4x: "CoD4X"
         case .iw7mod: "IW7-Mod (CBServers)"
         case .horizonmw: "Horizon MW"
-        case .t9mod: "T9 Mod"
+        case .t9mod: "T9-Mod"
+        case .t10mod: "T10-Mod"
+        case .kronos: "Kronos Launcher"
         case .iw8mod: "IW8-Mod (Warzone)"
         case .alterware: "AlterWare"
         }
@@ -145,6 +158,7 @@ enum Game: String, CaseIterable, Identifiable {
         switch self {
         case .iw7mod: "CBServers"
         case .iw8mod: "IW8-Mod"
+        case .kronos: "Kronos"
         default: client
         }
     }
@@ -155,7 +169,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .bo2: "Plutonium · Zombies, Multiplayer"
         case .iw5: "Plutonium · Multiplayer"
         case .iw4: "IW4X · Multiplayer"
-        case .ownFiles: "Offline play from your Windows game folders"
+        case .ownFiles: "Offline play from Windows folders or a PS2 disc image"
         case .bo3: "Native Mac game · community servers"
         case .boiii: "BOIII · Ezz community servers"
         case .waw: "Plutonium · Zombies, Campaign, Multiplayer"
@@ -164,8 +178,10 @@ enum Game: String, CaseIterable, Identifiable {
         case .cod4x: "CoD4X · Multiplayer"
         case .iw7mod: "IW7-Mod (CBServers) · Campaign, Multiplayer, Zombies, custom maps"
         case .horizonmw: "Horizon MW · Multiplayer"
-        case .t9mod: "T9 Mod · Zombies"
-        case .iw8mod: "IW8-Mod · Warzone with bots · v1.44, v1.64 and v1.67"
+        case .t9mod: "T9-Mod · Zombies"
+        case .t10mod: "T10-Mod · Multiplayer"
+        case .kronos: "Kronos Launcher · Campaign, Multiplayer, Zombies, Warzone"
+        case .iw8mod: "IW8-Mod · 1.38 (MP + Warzone), 1.44 (Warzone), 1.64 / 1.67 (Warzone)"
         case .alterware: "AlterWare · not available on Apple silicon"
         }
     }
@@ -186,6 +202,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw7mod: "sparkles"
         case .horizonmw: "globe"
         case .t9mod: "puzzlepiece.extension.fill"
+        case .t10mod: "bolt.shield.fill"
+        case .kronos: "play.rectangle.fill"
         case .iw8mod: "scope"
         case .alterware: "info.circle"
         }
@@ -208,6 +226,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw7mod: "IW7"
         case .horizonmw: "H1"
         case .t9mod: "T9"
+        case .t10mod: "T10"
+        case .kronos: "BO7"
         case .iw8mod: "IW8"
         }
     }
@@ -227,6 +247,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw7mod: [Color(red: 0.32, green: 0.46, blue: 0.62), Color(red: 0.06, green: 0.09, blue: 0.15)]
         case .horizonmw: [Color(red: 0.22, green: 0.58, blue: 0.44), Color(red: 0.05, green: 0.15, blue: 0.11)]
         case .t9mod: [Color(red: 0.78, green: 0.22, blue: 0.13), Color(red: 0.08, green: 0.18, blue: 0.25)]
+        case .t10mod: [Color(red: 0.90, green: 0.42, blue: 0.10), Color(red: 0.14, green: 0.08, blue: 0.05)]
+        case .kronos: [Color(red: 0.96, green: 0.36, blue: 0.08), Color(red: 0.14, green: 0.05, blue: 0.02)]
         case .iw8mod: [Color(red: 0.24, green: 0.44, blue: 0.56), Color(red: 0.05, green: 0.11, blue: 0.17)]
         case .alterware: [Color(white: 0.36), Color(white: 0.12)]
         }
@@ -254,10 +276,11 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw7mod: "IW7MOD_DIR"
         case .horizonmw: "HMW_DIR"
         case .iw8mod: "IW8MOD_DIR"
+        case .t9mod: "T9MOD_DIR"
         default: nil
         }
     }
-    var usesEngine: Bool { self != .bo3 && self != .alterware }
+    var usesEngine: Bool { self != .bo3 && self != .alterware && self != .t10mod && self != .kronos }
     var plutoniumID: String? {
         switch self {
         case .waw: "t4"
@@ -410,6 +433,17 @@ struct SteamTitle: Identifiable {
     static let iw7mod = Mod(id: "iw7mod", title: "IW7-Mod (CBServers)", parts: "Every mode",
         about: "Play starts IW7-Mod through CB Launcher. Sign in there for friends and invites. Campaign, Multiplayer, Zombies and custom maps use the same copy and saves as the IW7-Mod tab. Your Steam files stay untouched. Choose None to play the original game.",
         source: "https://github.com/CBServers/iw7-mod", license: "GPL-3.0 (CBServers' fork of AuroraMod's IW7-Mod)")
+    /// Black Ops Cold War: T9-Mod opens its own client tab linked to whichever
+    /// Cold War installation (Steam Library or Your Own Game Files) was linked first
+    static let t9mod = Mod(id: "t9mod", title: "T9-Mod", parts: "Its own tab",
+        about: "Not a fix: opens the Black Ops: Cold War (T9-Mod) tab, where T9-Mod Manager plays your linked Cold War folder (from Steam Library or Your Own Game Files, keeping whichever folder was linked first).",
+        source: "https://github.com/FanaticSoftware/T9ModManager", license: "Downloaded from GitHub",
+        warning: "Use mods only in solo or private Zombies matches. The developer warns that online use can result in an account ban.",
+        opensLinked: true)
+    /// Black Ops 6: T10-Mod direct launcher fix for Your Own Game Files (Multiplayer only, Nebula build)
+    static let t10mod = Mod(id: "t10mod", title: "T10-Mod", parts: "Multiplayer",
+        about: "Launches Call of Duty: Black Ops 6 Multiplayer directly via your own t10-mod.exe without Steam. Requires the Nebula Black Ops 6 build (supported builds: 1.0.1.19637111 Beta through 1.22.0.24145749 Season 6) and t10-mod.exe from the Nebula Discord server — place t10-mod.exe inside your Black Ops 6 folder (or ~/Library/Application Support/Siliconium/t10mod/t10-mod.exe). More information is available in the Siliconium Discord. Automatically enabled for full (>120 GB) Own Files builds; optional for Campaign-only (<60 GB) builds so existing Campaign installs stay untouched.",
+        source: "https://github.com/sirdankdabs/siliconium", license: "Community client (user-supplied t10-mod.exe, not bundled)")
     static let catalog: [SteamTitle] = [
         .init(id: "cod1", title: "Call of Duty", year: "2003", badge: "CoD",
               colors: [Color(red: 0.55, green: 0.47, blue: 0.33), Color(red: 0.14, green: 0.11, blue: 0.07)],
@@ -492,14 +526,29 @@ struct SteamTitle: Identifiable {
         .init(id: "mw19", title: "Call of Duty: Modern Warfare", year: "2019", badge: "MW19",
               colors: [Color(red: 0.22, green: 0.48, blue: 0.62), Color(red: 0.04, green: 0.10, blue: 0.16)],
               avoid: "Online anti-cheat risk: running Ricochet under Wine on macOS is unsupported and can trigger shadowbans or account bans. Steam mode keeps game memory unmodified by default, but test with a secondary account first.",
-              known: "Uses Wine 12 ARM64 CrossArch + Apple GPTK 4 + Direct scanout on macOS 27+ (falls back to Rosetta 2 on macOS 15-26). Uses an isolated Wine prefix with Ricochet driver hosting and shaders. Let shaders finish installing on the menu, and choose No if asked for optimal settings.",
+              known: "Requires macOS 27+ with Wine 12 ARM64 CrossArch + Apple GPTK 4 + Metal Direct scanout in an isolated Wine prefix with Ricochet driver hosting and shaders. Let shaders finish installing on the menu, and choose No if asked for optimal settings.",
               modes: [.init(id: "play", title: "Play", exe: "ModernWarfare.exe")]),
+        .init(id: "coldwar", title: "Call of Duty: Black Ops Cold War", year: "2020", badge: "T9",
+              colors: Game.t9mod.colors, linked: .t9mod,
+              note: "First launch compiles Metal shaders for a few minutes and may appear frozen—please wait for it to finish. Later launches open much faster once cached.",
+              avoid: "Online anti-cheat risk: running Black Ops Cold War online under Wine or CrossArchitecture on macOS is unsupported by Activision and carries a real risk of shadowbans or account bans. Test with a secondary account first.",
+              known: "Uses Wine 12 ARM64 CrossArch + Apple GPTK 4 + Metal 4 on macOS 27+ with Siliconium's Cold War compatibility patches, MetalFX (DLSS), Reflex Sleep pacing, Direct scanout, and an isolated Wine prefix. Choose No if asked for optimal settings.",
+              modes: [.init(id: "play", title: "Play", exe: "BlackOpsColdWar.exe")],
+              mods: [t9mod]),
         .init(id: "bo7", title: "Call of Duty: Black Ops 7", year: "2025", badge: "BO7",
               colors: [Color(red: 0.96, green: 0.36, blue: 0.08), Color(red: 0.14, green: 0.05, blue: 0.02)],
-              known: "Automatic uses Wine 12 ARM64 on compatible Macs and falls back to Rosetta 2. Adjust MetalFX and frame generation in Settings.",
+              known: "Requires macOS 27+ with Wine 12 ARM64 CrossArch + Apple GPTK 4 + Metal 4. Adjust MetalFX and native Metal 4 frame generation in Settings.",
               modes: [.init(id: "kronos", title: "Play", exe: "cod25-cod.exe")],
               isBO7Kronos: true),
     ]
+}
+
+/// Detected Black Ops 6 build classification matching `kit/bo6.sh detect`.
+enum BO6BuildKind: String, Equatable, Sendable {
+    case none
+    case campaign
+    case full
+    case steam
 }
 
 /// Modular Kronos Depot Downloader packs for Call of Duty: Black Ops 7 (AppID 1938090).
@@ -589,34 +638,75 @@ struct BattleNetTitle: Identifiable {
     ]
 }
 
-/// A game under Offline -> "Your Own Game Files" (disc / retail / offline
-/// Windows folders chosen by the player; Campaign only, same catalog names,
-/// row design and community fixes as the Steam Library, launched directly
-/// without Steam via `launch.sh own`). Only checks for the game's executable
-/// so differing retail/offline folder layouts are always accepted.
+/// Windows game folders and the Call of Duty 3 PS2 disc under Your Own Game Files.
 struct OwnGameTitle: Identifiable {
-    let id: String              // cod1 | uo | cod2 | cod4 | waw | mw2 | mw3 | bo2 | ghosts | aw | mwr | wwii | mw19 | mw2r | coldwar | mw4
+    let id: String
     let title: String
     let year: String
     let badge: String
     let colors: [Color]
-    let folderKey: String       // settings.conf OWN_<ID>_DIR
+    let folderKey: String       // settings.conf OWN_<ID>_DIR or OWN_COD3_ISO
     var legacyFolderKey: String? = nil
     var altExes: [String] = []  // optional alternative executable names in retail/offline copies
     var avoid: String? = nil
     var known: String? = nil
     let mode: SteamTitle.Mode
-    // Only CoD 1 offers a second executable in Your Own Game Files.
+    // CoD 1 offers Campaign + Multiplayer; Modern Warfare III offers Campaign + MP / Zombies.
     // Remastered has a separate Horizon MW action and MW2019 uses Play.
     var additionalModes: [SteamTitle.Mode] {
-        guard id == "cod1" else { return [] }
-        return SteamTitle.catalog.first { $0.id == id }?.modes.filter { $0.id == "mp" } ?? []
+        if id == "cod1" {
+            return SteamTitle.catalog.first { $0.id == id }?.modes.filter { $0.id == "mp" } ?? []
+        }
+        if id == "mwiii" {
+            return [.init(id: "mp", title: "MP / Zombies", exe: "cod23-cod.exe")]
+        }
+        return []
     }
     var mods: [SteamTitle.Mod] = []
     /// Default fix when the player has not explicitly chosen one (nil = None)
     var defaultModId: String? = nil
 
+    static let mwiiCampaignExes = [
+        "sp22/sp22-cod.exe", "sp22-cod.exe",
+        "_retail_/sp22/sp22-cod.exe", "_retail_/sp22-cod.exe",
+    ]
+    static let mwiiWrapperFolderNames = [
+        "Call of Duty - Modern Warfare II",
+        "Call of Duty Modern Warfare II",
+    ]
+    static let mwiiiCampaignExes = [
+        "sp23/sp23-cod.exe", "sp23-cod.exe",
+        "_retail_/sp23/sp23-cod.exe", "_retail_/sp23-cod.exe",
+    ]
+    static let mwiiiMPZombiesExes = [
+        "cod23-cod.exe", "cod23/cod23-cod.exe",
+        "_retail_/cod23-cod.exe", "_retail_/cod23/cod23-cod.exe",
+        "cod.exe", "_retail_/cod.exe",
+    ]
+    static let mwiiiWrapperFolderNames = [
+        "Call of Duty - Modern Warfare III",
+        "Call of Duty Modern Warfare III",
+    ]
+    static let vanguardWrapperFolderNames = [
+        "CODV",
+        "Call of Duty - Vanguard",
+        "Call of Duty Vanguard",
+    ]
+
     var candidateExes: [String] { [mode.exe] + altExes }
+
+    func candidateExes(forMode modeId: String) -> [String] {
+        if id == "mwii" {
+            return Self.mwiiCampaignExes
+        }
+        if id == "mwiii" {
+            if modeId == "sp" { return Self.mwiiiCampaignExes }
+            if modeId == "mp" { return Self.mwiiiMPZombiesExes }
+        }
+        if modeId == mode.id { return candidateExes }
+        if let extra = additionalModes.first(where: { $0.id == modeId }) { return [extra.exe] }
+        return candidateExes
+    }
 
     static let catalog: [OwnGameTitle] = [
         .init(id: "cod1", title: "Call of Duty", year: "2003", badge: "CoD",
@@ -634,6 +724,10 @@ struct OwnGameTitle: Identifiable {
               folderKey: "OWN_COD2_DIR", altExes: ["CoD2SP.exe"],
               mode: .init(id: "sp", title: "Campaign", exe: "CoD2SP_s.exe"),
               mods: [SteamTitle.iwPad]),
+        .init(id: "cod3", title: "Call of Duty 3 (PS2)", year: "2006", badge: "CoD3",
+              colors: [Color(red: 0.23, green: 0.45, blue: 0.62), Color(red: 0.07, green: 0.14, blue: 0.25)],
+              folderKey: "OWN_COD3_ISO",
+              mode: .init(id: "sp", title: "Campaign", exe: "Call of Duty 3 (USA).iso")),
         .init(id: "cod4", title: "Call of Duty 4: Modern Warfare", year: "2007", badge: "IW3",
               colors: [Color(red: 0.36, green: 0.50, blue: 0.30), Color(red: 0.08, green: 0.13, blue: 0.07)],
               folderKey: "OWN_COD4_DIR",
@@ -695,13 +789,37 @@ struct OwnGameTitle: Identifiable {
         .init(id: "coldwar", title: "Black Ops: Cold War", year: "2020", badge: "T9",
               colors: Game.t9mod.colors,
               folderKey: "OWN_COLDWAR_DIR",
-              known: "Play opens T9 Mod Manager and Cold War. For the game alone, choose Play without T9 Mod from the More menu.",
-              mode: .init(id: "play", title: "Play", exe: "BlackOpsColdWar.exe")),
+              known: "First launch compiles Metal shaders for a few minutes and may appear frozen—please wait for it to finish; later launches open much faster once cached. Choose T9-Mod in the fix menu to open the T9-Mod tab and play with T9-Mod Manager.",
+              mode: .init(id: "play", title: "Play", exe: "BlackOpsColdWar.exe"),
+              mods: [SteamTitle.t9mod]),
+        .init(id: "vanguard", title: "Call of Duty: Vanguard", year: "2021", badge: "VG",
+              colors: [Color(red: 0.72, green: 0.34, blue: 0.18), Color(red: 0.16, green: 0.08, blue: 0.05)],
+              folderKey: "OWN_VANGUARD_DIR",
+              altExes: ["Call of Duty/Vanguard.exe", "_retail_/Vanguard.exe"],
+              known: "Launches Campaign, Multiplayer, and Zombies via Vanguard.exe on macOS 27+ with Wine 12 ARM64 CrossArch + Apple GPTK 4 + Metal Direct scanout.",
+              mode: .init(id: "play", title: "Play", exe: "Vanguard.exe")),
+        .init(id: "mwii", title: "Call of Duty: Modern Warfare II", year: "2022", badge: "MWII",
+              colors: [Color(red: 0.16, green: 0.62, blue: 0.44), Color(red: 0.04, green: 0.15, blue: 0.11)],
+              folderKey: "OWN_MWII_DIR",
+              altExes: ["sp22-cod.exe", "_retail_/sp22/sp22-cod.exe", "_retail_/sp22-cod.exe"],
+              known: "Launches Campaign (sp22-cod.exe) on macOS 27+ with Wine 12 ARM64 CrossArch + Apple GPTK 4 + Metal Direct scanout.",
+              mode: .init(id: "sp", title: "Campaign", exe: "sp22/sp22-cod.exe")),
+        .init(id: "mwiii", title: "Call of Duty: Modern Warfare III", year: "2023", badge: "MWIII",
+              colors: [Color(red: 0.84, green: 0.20, blue: 0.22), Color(red: 0.18, green: 0.04, blue: 0.05)],
+              folderKey: "OWN_MWIII_DIR",
+              altExes: ["sp23-cod.exe", "cod23-cod.exe", "cod23/cod23-cod.exe", "cod.exe",
+                        "_retail_/sp23/sp23-cod.exe", "_retail_/sp23-cod.exe",
+                        "_retail_/cod23-cod.exe", "_retail_/cod23/cod23-cod.exe", "_retail_/cod.exe"],
+              known: "Supports Campaign (sp23-cod.exe) and Multiplayer / Zombies (cod23-cod.exe) on macOS 27+ with Wine 12 ARM64 CrossArch + Apple GPTK 4 + Metal Direct scanout.",
+              mode: .init(id: "sp", title: "Campaign", exe: "sp23/sp23-cod.exe")),
         .init(id: "bo6", title: "Call of Duty: Black Ops 6", year: "2024", badge: "BO6",
               colors: [Color(red: 0.90, green: 0.42, blue: 0.10), Color(red: 0.14, green: 0.08, blue: 0.05)],
-              folderKey: "OWN_BO6_DIR", altExes: ["sp24-cod.exe"],
-              known: "Startup unpacking and shader compilation can take a few minutes. Keep the full campaign folder on this Mac to play offline.",
-              mode: .init(id: "sp", title: "Campaign", exe: "sp24/sp24-cod.exe")),
+              folderKey: "OWN_BO6_DIR",
+              altExes: ["sp24-cod.exe", "cod-cod24.exe", "cod24-cod.exe", "mp24-cod.exe",
+                        "cod.exe", "t10-mod.exe", "cod24/cod24-cod.exe", "cod24/mp24-cod.exe"],
+              known: "Startup unpacking and shader compilation can take a few minutes. Campaign-only builds (<60 GB) launch directly via sp24-cod.exe; full builds (>120 GB) automatically use T10-Mod.",
+              mode: .init(id: "play", title: "Play", exe: "sp24/sp24-cod.exe"),
+              mods: [SteamTitle.t10mod]),
         .init(id: "mw4", title: "Call of Duty: Modern Warfare 4", year: "2026", badge: "MW4",
               colors: [Color(red: 0.36, green: 0.72, blue: 0.42), Color(red: 0.05, green: 0.14, blue: 0.08)],
               folderKey: "OWN_MW4_DIR", altExes: ["sp26-cod.exe"],
@@ -768,6 +886,192 @@ enum IW8FolderError: LocalizedError {
     }
 }
 
+/// Metadata and validation for user-supplied third-party game clients that
+/// Siliconium never bundles (BO6 T10-Mod, MW2019 Warzone IW8-Mod, BO7 Kronos).
+enum UserClientRequirement: String, CaseIterable, Identifiable, Sendable {
+    case t10Mod
+    case iw8Mod
+    case kronos
+
+    nonisolated static let siliconiumDiscordURLString = "https://discord.gg/4hpEXFqvNR"
+    nonisolated static let siliconiumDiscordURL = URL(string: siliconiumDiscordURLString)!
+
+    var id: String { rawValue }
+
+    var game: Game {
+        switch self {
+        case .t10Mod: return .t10mod
+        case .iw8Mod: return .iw8mod
+        case .kronos: return .kronos
+        }
+    }
+
+    var gameTitle: String {
+        switch self {
+        case .t10Mod: return "Call of Duty: Black Ops 6"
+        case .iw8Mod: return "MW2019 Warzone"
+        case .kronos: return "Call of Duty: Black Ops 7"
+        }
+    }
+
+    var clientTitle: String {
+        switch self {
+        case .t10Mod: return "T10-Mod"
+        case .iw8Mod: return "IW8-Mod"
+        case .kronos: return "Kronos Launcher"
+        }
+    }
+
+    var filename: String {
+        switch self {
+        case .t10Mod: return "t10-mod.exe"
+        case .iw8Mod: return "version.dll"
+        case .kronos: return "KronosLauncher.exe"
+        }
+    }
+
+    var fileExtension: String {
+        switch self {
+        case .iw8Mod: return "dll"
+        case .t10Mod, .kronos: return "exe"
+        }
+    }
+
+    var sharedSubdir: String {
+        switch self {
+        case .t10Mod: return "t10mod"
+        case .iw8Mod: return "iw8mod"
+        case .kronos: return "kronos"
+        }
+    }
+
+    var sharedRelativePath: String {
+        "\(sharedSubdir)/\(filename)"
+    }
+
+    var sourceServerName: String {
+        switch self {
+        case .t10Mod, .iw8Mod: return "Nebula Discord server"
+        case .kronos: return "Kronos Discord server"
+        }
+    }
+
+    var sheetTitle: String {
+        "\(filename) Required"
+    }
+
+    var sheetSubtitle: String {
+        switch self {
+        case .t10Mod: return "\(gameTitle) · \(clientTitle) (Multiplayer)"
+        case .iw8Mod, .kronos: return "\(gameTitle) · \(clientTitle)"
+        }
+    }
+
+    var missingHeadline: String {
+        "\(filename) is not installed yet."
+    }
+
+    var instructionsText: String {
+        switch self {
+        case .t10Mod:
+            return "Siliconium does not bundle third-party clients. T10-Mod is Multiplayer only and requires the Nebula Black Ops 6 build along with t10-mod.exe from the Nebula Discord server. Place t10-mod.exe inside your Black Ops 6 game folder."
+        case .iw8Mod:
+            return "Siliconium does not bundle third-party clients. Obtain version.dll (IW8-Mod) from the Nebula Discord server and place it next to ModernWarfare.exe inside your MW2019 folder (supported builds: 1.38 MP + Warzone, 1.44 Warzone, and 1.64 / 1.67 Warzone)."
+        case .kronos:
+            return "Siliconium does not bundle third-party clients. Obtain KronosLauncher.exe from the Kronos Discord server and place it inside your Black Ops 7 game folder."
+        }
+    }
+
+    var discordInfoText: String {
+        "More information is available in the Siliconium Discord:"
+    }
+
+    var sharedFolderNote: String {
+        "Optional: Siliconium also checks ~/Library/Application Support/Siliconium/\(sharedRelativePath)."
+    }
+
+    var expectsDLL: Bool {
+        fileExtension.lowercased() == "dll"
+    }
+
+    /// Checks that a file on disk is a non-symlink, nonempty regular file, and optionally
+    /// verifies a valid Windows PE header (`MZ`, in-bounds `e_lfanew`, `PE\0\0` signature,
+    /// `IMAGE_FILE_EXECUTABLE_IMAGE`, and DLL vs EXE characteristic bit when requested).
+    nonisolated static func isValidRegularFile(_ url: URL, requirePE: Bool = false, expectedDLL: Bool? = nil) -> Bool {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = attrs[.size] as? Int, size > 0 else {
+            return false
+        }
+        if !requirePE { return true }
+        guard size >= 64,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { try? handle.close() }
+        guard let dos = try? handle.read(upToCount: 64), dos.count == 64 else {
+            return false
+        }
+        guard dos[0] == 0x4D && dos[1] == 0x5A else {
+            return false
+        }
+        let peOff = UInt32(dos[0x3C])
+            | (UInt32(dos[0x3D]) << 8)
+            | (UInt32(dos[0x3E]) << 16)
+            | (UInt32(dos[0x3F]) << 24)
+        let peOffset = UInt64(peOff)
+        guard peOffset >= 0x40, peOffset + 24 <= UInt64(size) else {
+            return false
+        }
+        guard (try? handle.seek(toOffset: peOffset)) != nil,
+              let peHeader = try? handle.read(upToCount: 24),
+              peHeader.count == 24 else {
+            return false
+        }
+        guard peHeader[0] == 0x50 && peHeader[1] == 0x45 && peHeader[2] == 0x00 && peHeader[3] == 0x00 else {
+            return false
+        }
+        let characteristics = UInt16(peHeader[22]) | (UInt16(peHeader[23]) << 8)
+        // IMAGE_FILE_EXECUTABLE_IMAGE (0x0002)
+        guard (characteristics & 0x0002) != 0 else {
+            return false
+        }
+        if let expectedDLL {
+            let isDLL = (characteristics & 0x2000) != 0 // IMAGE_FILE_DLL
+            if isDLL != expectedDLL { return false }
+        }
+        return true
+    }
+
+    /// Inspects a directory for an invalid, empty, duplicate, or symlinked entry matching `filename`.
+    nonisolated func localEntryConflict(in folder: URL) -> String? {
+        let fm = FileManager.default
+        let lowerTarget = filename.lowercased()
+        guard let entries = try? fm.contentsOfDirectory(atPath: folder.path) else { return nil }
+        let matches = entries.filter { $0.lowercased() == lowerTarget }
+        if matches.isEmpty { return nil }
+        if matches.count > 1 {
+            return "Keep only one copy of \(filename) inside your \(gameTitle) folder."
+        }
+        let url = folder.appendingPathComponent(matches[0])
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path) else { return nil }
+        let fileType = attrs[.type] as? FileAttributeType
+        let size = attrs[.size] as? Int ?? 0
+        if fileType != .typeRegular {
+            return "The existing \(matches[0]) in your \(gameTitle) folder must be a regular file (not a folder or symbolic link). Replace it with a valid \(filename)."
+        }
+        if size == 0 {
+            return "The existing \(matches[0]) in your \(gameTitle) folder is empty. Replace it with a valid \(filename)."
+        }
+        if !Self.isValidRegularFile(url, requirePE: true, expectedDLL: expectsDLL) {
+            let kindLabel = expectsDLL ? "Windows DLL" : "Windows executable"
+            return "The existing \(matches[0]) in your \(gameTitle) folder is not a valid \(kindLabel). Replace it with a valid \(filename) from the \(sourceServerName)."
+        }
+        return nil
+    }
+}
+
 struct IW8Folder {
     let hasDriver: Bool
     let buildInfo: IW8BuildInfo
@@ -778,11 +1082,11 @@ struct IW8Folder {
     var isVerdansk: Bool { buildInfo.isVerdansk }
     var isV138: Bool { buildInfo.isV138 }
 
-    init(_ folder: URL, bundledClient: URL) {
+    init(_ folder: URL, sharedClient: URL) {
         hasDriver = Self.hasFile(in: folder, named: ["brynhildr.sys", "Randgrid.sys"])
         buildInfo = Self.inspectBuild(in: folder)
         discordDLLState = Self.inspectDiscordDLL(in: folder)
-        clientProblem = Self.checkClient(in: folder, bundledClient: bundledClient)
+        clientProblem = Self.checkClient(in: folder, sharedClient: sharedClient)
         switch buildInfo.manifestState {
         case .conflict:
             manifestProblem = "Both .build.info and build.info exist with different contents. Keep only the matching manifest in your game folder."
@@ -799,13 +1103,18 @@ struct IW8Folder {
     private static let knownThemidaDiscordSHA256 = "11a82098c7e1dc817ebf4992bbf22fbf5a7441fda36124984aeff3e6dd2723f8"
     private static let knownGoodDiscordSHA256 = "527768710ddb0953fce5eb1700c2566b6451135d76f1d0610b63907cd5ba94c5"
 
-    /// The launcher installs the bundled client only when the destination is absent.
-    private static func checkClient(in folder: URL, bundledClient: URL) -> String? {
+    /// Validates the user-supplied IW8-Mod client (`version.dll`) next to ModernWarfare.exe
+    /// or in the shared user drop-in folder (`~/Library/Application Support/Siliconium/iw8mod/version.dll`).
+    private static func checkClient(in folder: URL, sharedClient: URL) -> String? {
         let fm = FileManager.default
         func valid(_ file: URL) throws -> Bool {
             // Read the entry itself so a link, even a dangling one, blocks installation.
             let attrs = try fm.attributesOfItem(atPath: file.path)
-            return attrs[.type] as? FileAttributeType == .typeRegular && (attrs[.size] as? Int ?? 0) > 0
+            guard attrs[.type] as? FileAttributeType == .typeRegular,
+                  (attrs[.size] as? Int ?? 0) > 0 else {
+                return false
+            }
+            return UserClientRequirement.isValidRegularFile(file, requirePE: true, expectedDLL: true)
         }
         let unreadable = "Siliconium couldn’t check version.dll. Check the permissions on your game folder."
         var name = "version.dll"
@@ -817,11 +1126,11 @@ struct IW8Folder {
         }
         do {
             guard try valid(folder.appendingPathComponent(name)) else {
-                return "The existing version.dll must be a nonempty regular file. Move it aside so Siliconium can install the IW8-Mod client when you play."
+                return "The existing version.dll must be a nonempty regular file. Replace it with a valid IW8-Mod version.dll download."
             }
         } catch CocoaError.fileReadNoSuchFile {
-            guard (try? valid(bundledClient)) == true else {
-                return "The IW8-Mod client is missing. Reinstall Siliconium or place version.dll next to ModernWarfare.exe."
+            guard (try? valid(sharedClient)) == true else {
+                return "IW8-Mod client (version.dll) is not installed yet. Download version.dll from the Nebula Discord server (more information is available in the Siliconium Discord: \(UserClientRequirement.siliconiumDiscordURLString)) and place it next to ModernWarfare.exe (or in ~/Library/Application Support/Siliconium/iw8mod/version.dll)."
             }
         } catch {
             return unreadable
@@ -1346,8 +1655,285 @@ struct BO6Graphics: Equatable {
     }
 }
 
-/// Modern Warfare 4 Campaign CrossArch graphics, display and aiming preferences.
-struct MW4Graphics: Equatable {
+/// MetalFX / DLSS upscaling quality presets for Modern Warfare 4 (`MW4_UPSCALING_QUALITY`).
+enum MW4UpscalingQuality: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case auto = "auto"
+    case nativeResolution = "Native Resolution"
+    case maximumQuality = "Maximum Quality"
+    case balanced = "Balanced"
+    case maximumPerformance = "Maximum Performance"
+    case ultraPerformance = "Ultra Performance"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: "Automatic"
+        case .nativeResolution: "Native Resolution"
+        case .maximumQuality: "Maximum Quality"
+        case .balanced: "Balanced"
+        case .maximumPerformance: "Maximum Performance"
+        case .ultraPerformance: "Ultra Performance"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .auto:
+            "Follows Siliconium’s hardware-matched preset for your Mac."
+        case .nativeResolution:
+            "Renders at full resolution with MetalFX anti-aliasing (sharpest image, highest GPU load)."
+        case .maximumQuality:
+            "High internal resolution for noticeably sharper textures and cleaner edges."
+        case .balanced:
+            "Strong balance of crisp textures and smooth frame rates."
+        case .maximumPerformance:
+            "Higher frame rates with softer distant textures."
+        case .ultraPerformance:
+            "Maximum frame rate for lower-power GPUs or very high display resolutions."
+        }
+    }
+}
+
+/// In-game texture resolution overrides for Modern Warfare 4 (`MW4_TEXTURE_QUALITY`, `TextureQuality` 0–3).
+enum MW4TextureQuality: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case auto = "auto"
+    case high = "0"
+    case normal = "1"
+    case low = "2"
+    case veryLow = "3"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: "Automatic"
+        case .high: "High"
+        case .normal: "Normal"
+        case .low: "Low"
+        case .veryLow: "Very Low"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .auto: "Uses Siliconium’s safe default for your Mac’s memory."
+        case .high: "Sharpest surface detail; uses the most unified memory (best on 24 GB+ Macs)."
+        case .normal: "Good balance of detail and memory use (recommended for 16 GB Macs)."
+        case .low: "Reduced texture memory footprint for smoother play on 8–16 GB Macs."
+        case .veryLow: "Lowest texture memory usage for 8–12 GB Macs."
+        }
+    }
+}
+
+/// High-Res on-demand texture streaming modes for Modern Warfare 4 (`MW4_HD_TEXTURES`).
+enum MW4HDTexturesMode: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case off = "off"
+    case cache = "cache"
+    case live = "live"
+    case mirror = "mirror"
+
+    var id: String { rawValue }
+
+    var isEnabled: Bool { self != .off }
+
+    var title: String {
+        switch self {
+        case .off: "Off (Default)"
+        case .cache: "Stream + Local Cache (Recommended)"
+        case .live: "Stream On-Demand Only"
+        case .mirror: "Use Existing Local Pack / Cache"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .off: "Off"
+        case .cache: "Stream + Local Cache"
+        case .live: "Stream On-Demand"
+        case .mirror: "Existing Local Pack"
+        }
+    }
+
+    var badgeLabel: String? {
+        switch self {
+        case .off: nil
+        case .cache: "HD Cache"
+        case .live: "HD Live"
+        case .mirror: "HD Local"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .off:
+            "Base game textures only (lowest RAM and disk usage)."
+        case .cache:
+            "Streams textures as you play and caches downloaded chunks locally so missions don’t re-download every launch (and remain playable offline)."
+        case .live:
+            "Streams live directly into MW4 without Siliconium’s extra cache."
+        case .mirror:
+            "Serves read-only from a local texture mirror (objects/ + index.sqlite) or links an existing xpak_cache folder you already have."
+        }
+    }
+}
+
+/// Read-only diagnostics snapshot returned by `Contents/Helpers/MW4Textures inspect`.
+struct MW4TexturesInspection: Codable, Equatable, Sendable {
+    var schemaVersion: Int = 1
+    var gameDirExists: Bool = false
+    var cdnCatalogCount: Int = 0
+    var cdnStubCount: Int = 0
+    var totalChunks: Int = 0
+    var standardBytes: Int64 = 0
+    var highBytes: Int64 = 0
+    var ultraBytes: Int64 = 0
+    var fsType: String = ""
+    var symlinksSupported: Bool = false
+    var isReadOnly: Bool = false
+    var iCloudDatalessCount: Int = 0
+    var xpakCacheExists: Bool = false
+    var xpakCacheBytes: Int64 = 0
+    var xpakShardCount: Int = 0
+    var xpakCacheIsSymlink: Bool = false
+    var xpakCacheSymlinkTarget: String? = nil
+    var sp26XpakCacheExists: Bool = false
+    var sp26XpakCacheIsSymlink: Bool = false
+    var sp26XpakCacheSymlinkTarget: String? = nil
+    var goldbergIniPresent: Bool = false
+    var goldbergOffline: Bool = false
+    var goldbergBackupPresent: Bool = false
+    var managedCacheDir: String = ""
+    var managedCacheBytes: Int64 = 0
+    var managedCacheChunks: Int = 0
+    var managedCacheFreeBytes: Int64 = 0
+    var mirrorKind: String = "none"
+    var mirrorValid: Bool = false
+    var mirrorChunks: Int = 0
+    var mirrorBytes: Int64 = 0
+    var mirrorNote: String = ""
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        gameDirExists = try c.decodeIfPresent(Bool.self, forKey: .gameDirExists) ?? false
+        cdnCatalogCount = try c.decodeIfPresent(Int.self, forKey: .cdnCatalogCount) ?? 0
+        cdnStubCount = try c.decodeIfPresent(Int.self, forKey: .cdnStubCount) ?? 0
+        totalChunks = try c.decodeIfPresent(Int.self, forKey: .totalChunks) ?? 0
+        standardBytes = try c.decodeIfPresent(Int64.self, forKey: .standardBytes) ?? 0
+        highBytes = try c.decodeIfPresent(Int64.self, forKey: .highBytes) ?? 0
+        ultraBytes = try c.decodeIfPresent(Int64.self, forKey: .ultraBytes) ?? 0
+        fsType = try c.decodeIfPresent(String.self, forKey: .fsType) ?? ""
+        symlinksSupported = try c.decodeIfPresent(Bool.self, forKey: .symlinksSupported) ?? false
+        isReadOnly = try c.decodeIfPresent(Bool.self, forKey: .isReadOnly) ?? false
+        iCloudDatalessCount = try c.decodeIfPresent(Int.self, forKey: .iCloudDatalessCount) ?? 0
+        xpakCacheExists = try c.decodeIfPresent(Bool.self, forKey: .xpakCacheExists) ?? false
+        xpakCacheBytes = try c.decodeIfPresent(Int64.self, forKey: .xpakCacheBytes) ?? 0
+        xpakShardCount = try c.decodeIfPresent(Int.self, forKey: .xpakShardCount) ?? 0
+        xpakCacheIsSymlink = try c.decodeIfPresent(Bool.self, forKey: .xpakCacheIsSymlink) ?? false
+        let rawRootTarget = try c.decodeIfPresent(String.self, forKey: .xpakCacheSymlinkTarget)
+        xpakCacheSymlinkTarget = (rawRootTarget?.isEmpty == false) ? rawRootTarget : nil
+        sp26XpakCacheExists = try c.decodeIfPresent(Bool.self, forKey: .sp26XpakCacheExists) ?? false
+        sp26XpakCacheIsSymlink = try c.decodeIfPresent(Bool.self, forKey: .sp26XpakCacheIsSymlink) ?? false
+        let rawSp26Target = try c.decodeIfPresent(String.self, forKey: .sp26XpakCacheSymlinkTarget)
+        sp26XpakCacheSymlinkTarget = (rawSp26Target?.isEmpty == false) ? rawSp26Target : nil
+        goldbergIniPresent = try c.decodeIfPresent(Bool.self, forKey: .goldbergIniPresent) ?? false
+        goldbergOffline = try c.decodeIfPresent(Bool.self, forKey: .goldbergOffline) ?? false
+        goldbergBackupPresent = try c.decodeIfPresent(Bool.self, forKey: .goldbergBackupPresent) ?? false
+        managedCacheDir = try c.decodeIfPresent(String.self, forKey: .managedCacheDir) ?? ""
+        managedCacheBytes = try c.decodeIfPresent(Int64.self, forKey: .managedCacheBytes) ?? 0
+        managedCacheChunks = try c.decodeIfPresent(Int.self, forKey: .managedCacheChunks) ?? 0
+        managedCacheFreeBytes = try c.decodeIfPresent(Int64.self, forKey: .managedCacheFreeBytes) ?? 0
+        mirrorKind = try c.decodeIfPresent(String.self, forKey: .mirrorKind) ?? "none"
+        mirrorValid = try c.decodeIfPresent(Bool.self, forKey: .mirrorValid) ?? false
+        mirrorChunks = try c.decodeIfPresent(Int.self, forKey: .mirrorChunks) ?? 0
+        mirrorBytes = try c.decodeIfPresent(Int64.self, forKey: .mirrorBytes) ?? 0
+        mirrorNote = try c.decodeIfPresent(String.self, forKey: .mirrorNote) ?? ""
+    }
+
+    var formattedFSType: String {
+        switch fsType.lowercased() {
+        case "apfs": "APFS"
+        case "hfs": "Mac OS Extended (HFS+)"
+        case "exfat": "exFAT"
+        case "msdos": "FAT32"
+        case "ntfs": "NTFS"
+        default: fsType.isEmpty ? "Unknown" : fsType.uppercased()
+        }
+    }
+
+    /// True when a real (non-symlink) non-empty `xpak_cache` directory already exists in the game folder.
+    var hasRealNonEmptyXpakCache: Bool {
+        let rootRealNonEmpty = xpakCacheExists && !xpakCacheIsSymlink && (xpakCacheBytes > 0 || xpakShardCount > 0)
+        let sp26RealNonEmpty = sp26XpakCacheExists && !sp26XpakCacheIsSymlink && (xpakCacheBytes > 0 || xpakShardCount > 0 || !xpakCacheExists)
+        return rootRealNonEmpty || sp26RealNonEmpty
+    }
+
+    /// True when Goldberg `configs.main.ini` is present with `offline=1`, or a Siliconium backup exists.
+    var shouldShowGoldbergToggle: Bool {
+        (goldbergIniPresent && goldbergOffline) || goldbergBackupPresent
+    }
+}
+
+/// Validation result returned by `Contents/Helpers/MW4Textures validate-mirror`.
+struct MW4MirrorValidation: Codable, Equatable, Sendable {
+    var kind: String = "invalid"
+    var valid: Bool = false
+    var chunks: Int = 0
+    var bytes: Int64 = 0
+    var shards: Int = 0
+    var note: String = ""
+
+    init(kind: String = "invalid", valid: Bool = false, chunks: Int = 0, bytes: Int64 = 0, shards: Int = 0, note: String = "") {
+        self.kind = kind
+        self.valid = valid
+        self.chunks = chunks
+        self.bytes = bytes
+        self.shards = shards
+        self.note = note
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "invalid"
+        valid = try c.decodeIfPresent(Bool.self, forKey: .valid) ?? false
+        chunks = try c.decodeIfPresent(Int.self, forKey: .chunks) ?? 0
+        bytes = try c.decodeIfPresent(Int64.self, forKey: .bytes) ?? 0
+        shards = try c.decodeIfPresent(Int.self, forKey: .shards) ?? 0
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+    }
+}
+
+/// Result returned by `Contents/Helpers/MW4Textures clear-cache`.
+struct MW4CacheClearResult: Codable, Equatable, Sendable {
+    var ok: Bool = false
+    var removedBytes: Int64 = 0
+    var removedFiles: Int = 0
+    var error: String? = nil
+
+    init(ok: Bool = false, removedBytes: Int64 = 0, removedFiles: Int = 0, error: String? = nil) {
+        self.ok = ok
+        self.removedBytes = removedBytes
+        self.removedFiles = removedFiles
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        removedBytes = try c.decodeIfPresent(Int64.self, forKey: .removedBytes) ?? 0
+        removedFiles = try c.decodeIfPresent(Int.self, forKey: .removedFiles) ?? 0
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+/// Modern Warfare 4 Campaign CrossArch graphics, display, aiming and high-res texture preferences.
+struct MW4Graphics: Equatable, Sendable {
+    static let defaultHDCacheLimitGB = 24
+    static let hdCacheLimitOptionsGB = [16, 24, 32, 48, 64]
+
     var buffering: IW8Preferences.Buffering = .automatic
     var metal = "auto"
     var metalFX = "auto"
@@ -1355,6 +1941,14 @@ struct MW4Graphics: Equatable {
     var resolution = ""
     var reflectionStages = "keep"
     var aimInput = "auto"
+    var upscalingQuality: MW4UpscalingQuality = .auto
+    var textureQuality: MW4TextureQuality = .auto
+    var hdTexturesMode: MW4HDTexturesMode = .off
+    var hdCacheDir = ""
+    var hdCacheLimitGB = MW4Graphics.defaultHDCacheLimitGB
+    var hdMirrorDir = ""
+    var hdLinkXpakCache = false
+    var hdGoldbergNet = false
 
     init(_ settings: [String: String] = [:]) {
         buffering = IW8Preferences.Buffering(rawValue: settings["MW4_CA_DRAWABLES"] ?? "") ?? .automatic
@@ -1364,6 +1958,42 @@ struct MW4Graphics: Equatable {
         resolution = settings["MW4_RES"] ?? ""
         if let v = settings["MW4_REFLECTION_STAGES"], ["1", "2"].contains(v) { reflectionStages = v }
         if let v = settings["MW4_AIM_INPUT"], ["controller", "mouse"].contains(v) { aimInput = v }
+        if let v = settings["MW4_UPSCALING_QUALITY"], let q = MW4UpscalingQuality(rawValue: v) {
+            upscalingQuality = q
+        }
+        if let v = settings["MW4_TEXTURE_QUALITY"], let q = MW4TextureQuality(rawValue: v) {
+            textureQuality = q
+        }
+        if let v = settings["MW4_HD_TEXTURES"], let mode = MW4HDTexturesMode(rawValue: v) {
+            hdTexturesMode = mode
+        }
+        hdCacheDir = settings["MW4_HD_CACHE_DIR"] ?? ""
+        if let rawLimit = settings["MW4_HD_CACHE_LIMIT_GB"],
+           let gb = Int(rawLimit),
+           (8...128).contains(gb) {
+            hdCacheLimitGB = gb
+        }
+        hdMirrorDir = settings["MW4_HD_MIRROR_DIR"] ?? ""
+        hdLinkXpakCache = settings["MW4_HD_LINK_XPAK_CACHE"] == "1"
+        hdGoldbergNet = settings["MW4_HD_GOLDBERG_NET"] == "1"
+    }
+
+    mutating func syncHDTextureSettings(from other: MW4Graphics) {
+        hdTexturesMode = other.hdTexturesMode
+        hdCacheDir = other.hdCacheDir
+        hdCacheLimitGB = other.hdCacheLimitGB
+        hdMirrorDir = other.hdMirrorDir
+        hdLinkXpakCache = other.hdLinkXpakCache
+        hdGoldbergNet = other.hdGoldbergNet
+    }
+
+    func saveHDTextureSettings(to settings: inout [String: String]) {
+        settings["MW4_HD_TEXTURES"] = hdTexturesMode == .off ? nil : hdTexturesMode.rawValue
+        settings["MW4_HD_CACHE_DIR"] = hdCacheDir.isEmpty ? nil : hdCacheDir
+        settings["MW4_HD_CACHE_LIMIT_GB"] = hdCacheLimitGB == Self.defaultHDCacheLimitGB ? nil : String(hdCacheLimitGB)
+        settings["MW4_HD_MIRROR_DIR"] = hdMirrorDir.isEmpty ? nil : hdMirrorDir
+        settings["MW4_HD_LINK_XPAK_CACHE"] = hdLinkXpakCache ? "1" : nil
+        settings["MW4_HD_GOLDBERG_NET"] = hdGoldbergNet ? "1" : nil
     }
 
     func save(to settings: inout [String: String]) {
@@ -1374,6 +2004,116 @@ struct MW4Graphics: Equatable {
         settings["MW4_RES"] = resolution.isEmpty ? nil : resolution
         settings["MW4_REFLECTION_STAGES"] = reflectionStages == "keep" ? nil : reflectionStages
         settings["MW4_AIM_INPUT"] = aimInput == "auto" ? nil : aimInput
+        settings["MW4_UPSCALING_QUALITY"] = upscalingQuality == .auto ? nil : upscalingQuality.rawValue
+        settings["MW4_TEXTURE_QUALITY"] = textureQuality == .auto ? nil : textureQuality.rawValue
+        saveHDTextureSettings(to: &settings)
+    }
+}
+
+/// Shared DX12 runtime preferences for MWII, MWIII, and Vanguard (`kit/iw-dx12.sh`).
+struct IWDX12Preferences: Equatable {
+    static let titleIds: Set<String> = ["mwii", "mwiii", "vanguard"]
+
+    var engine: IW8Preferences.Engine = .crossarch
+    var buffering: IW8Preferences.Buffering = .automatic
+    var metal = "auto"
+    var metalFX = "auto"
+    var resolution = ""
+
+    init() {}
+
+    init(_ settings: [String: String], prefix: String) {
+        let p = prefix.uppercased()
+        // MWII, MWIII, and Vanguard run exclusively on Wine 12 ARM64 CrossArch (macOS 27+).
+        engine = .crossarch
+        if let v = settings["\(p)_CA_DRAWABLES"] {
+            buffering = IW8Preferences.Buffering(rawValue: v) ?? .automatic
+        }
+        if let v = settings["\(p)_D3DM_MTL4"], ["0", "1"].contains(v) { metal = v }
+        if let v = settings["\(p)_METALFX"], ["0", "1"].contains(v) { metalFX = v }
+        resolution = settings["\(p)_RES"] ?? ""
+    }
+
+    func save(to settings: inout [String: String], prefix: String) {
+        let p = prefix.uppercased()
+        settings["\(p)_ENGINE"] = nil
+        settings["\(p)_CA_DRAWABLES"] = buffering == .automatic ? nil : buffering.rawValue
+        settings["\(p)_D3DM_MTL4"] = metal == "auto" ? nil : metal
+        settings["\(p)_METALFX"] = metalFX == "auto" ? nil : metalFX
+        settings["\(p)_RES"] = resolution.isEmpty ? nil : resolution
+    }
+}
+
+enum IWDX12Runtime: Equatable {
+    case crossarch, needsGPTK4, needsMacOS27
+
+    static func resolve(_ settings: [String: String], prefix: String,
+                        nativeKit: Bool, crossArchKit: Bool,
+                        macOSMajor: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion) -> Self {
+        guard macOSMajor >= 27 else { return .needsMacOS27 }
+        return crossArchKit ? .crossarch : .needsGPTK4
+    }
+
+    var needsRosetta: Bool { false }
+
+    func automaticMetal(macOS: Int, memoryGB: Int = IW8Runtime.hostMemoryGB) -> Int {
+        macOS >= 27 ? 4 : 3
+    }
+
+    func description(_ prefs: IWDX12Preferences, macOS: Int, memoryGB: Int = IW8Runtime.hostMemoryGB) -> String {
+        switch self {
+        case .crossarch:
+            let metal = prefs.metal == "auto" ? automaticMetal(macOS: macOS, memoryGB: memoryGB) : (prefs.metal == "1" ? 4 : 3)
+            return "CrossArch · Wine 12 · GPTK 4 · Metal \(metal)" + (prefs.metalFX == "0" ? "" : " · MetalFX") + " · Direct"
+        case .needsGPTK4:
+            return "GPTK 4 CrossArch required"
+        case .needsMacOS27:
+            return "macOS 27 required"
+        }
+    }
+}
+
+/// Validation helper for the Steam Library online anti-cheat ban risk warning popup
+/// (Modern Warfare (2019) and Black Ops Cold War).
+enum MW19BanWarning {
+    static let steamProtectedIds: [String] = ["mw19", "coldwar"]
+
+    static func requiresWarning(steamTitleId: String) -> Bool {
+        steamProtectedIds.contains(steamTitleId)
+    }
+
+    static func displayName(for titleIds: [String]) -> String {
+        let ordered = steamProtectedIds.filter { titleIds.contains($0) }
+        switch ordered {
+        case ["mw19"]:
+            return "Call of Duty: Modern Warfare (2019)"
+        case ["coldwar"]:
+            return "Call of Duty: Black Ops Cold War"
+        case ["mw19", "coldwar"]:
+            return "Call of Duty: Modern Warfare (2019) & Black Ops Cold War"
+        default:
+            return "Call of Duty: Modern Warfare (2019)"
+        }
+    }
+
+    enum Action: Equatable, Sendable {
+        case play
+        case download
+
+        var actionLabel: String {
+            switch self {
+            case .play: "Play"
+            case .download: "Download"
+            }
+        }
+
+        var reminderLine: String {
+            "Enter \"Yes\" (case-sensitive) to enable Accept. This warning appears every time you click \(actionLabel)."
+        }
+    }
+
+    static func isConfirmed(_ input: String) -> Bool {
+        input.trimmingCharacters(in: .whitespacesAndNewlines) == "Yes"
     }
 }
 
@@ -1381,7 +2121,7 @@ struct MW4Graphics: Equatable {
 struct IW8Preferences: Equatable {
     enum Engine: String { case auto, rosetta, crossarch }
     enum Buffering: String { case automatic, double = "2", triple = "3" }
-    var engine: Engine = .auto
+    var engine: Engine = .crossarch
     var buffering: Buffering = .automatic
     var metal = "auto"
     var metalFX = "auto"
@@ -1391,14 +2131,10 @@ struct IW8Preferences: Equatable {
 
     init(_ settings: [String: String], warzone: Bool) {
         let prefix = warzone ? "IW8MOD" : "MW19"
+        // Both IW8-Mod (Warzone) and Modern Warfare (2019) run exclusively on Wine 12 ARM64 CrossArch (macOS 27+).
+        engine = .crossarch
         if warzone {
-            // IW8-Mod (Warzone) runs exclusively on Wine 12 ARM64 CrossArch (macOS 27+).
-            // Ignore any legacy IW8MOD_ENGINE / IW8MOD_GPTK4 / IW8MOD_FEX keys.
-            engine = .crossarch
             resolution = settings["IW8MOD_RES"] ?? ""
-        } else {
-            let requested = settings["\(prefix)_ENGINE"] ?? "auto"
-            engine = requested == "arm64" ? .crossarch : Engine(rawValue: requested) ?? .auto
         }
         if let value = settings["\(prefix)_D3DM_MTL4"], ["0", "1"].contains(value) { metal = value }
         if let value = settings["\(prefix)_METALFX"], ["0", "1"].contains(value) { metalFX = value }
@@ -1417,8 +2153,8 @@ struct IW8Preferences: Equatable {
             settings["IW8MOD_MAX_DRAWABLES"] = nil
             settings["IW8MOD_FAST_IR"] = nil
             settings["IW8MOD_RES"] = resolution.isEmpty ? nil : resolution
-        } else if engine != Self(settings, warzone: false).engine {
-            settings["\(prefix)_ENGINE"] = engine == .auto ? nil : engine.rawValue
+        } else {
+            settings["MW19_ENGINE"] = nil
         }
         settings["\(prefix)_D3DM_MTL4"] = metal == "auto" ? nil : metal
         settings["\(prefix)_METALFX"] = metalFX == "auto" ? nil : metalFX
@@ -1428,32 +2164,25 @@ struct IW8Preferences: Equatable {
     static let controllerSetup = "Connect your controller before launch, then select Controller as the input device in the game."
     static let supportedControllers = "DualShock 4, DualSense, DualSense Edge, Xbox, Switch Pro, Joy-Con and 8BitDo controllers over USB or Bluetooth."
     static let controllers = controllerSetup + " Supported models include " + supportedControllers
-    static let versions = "Requires macOS 27+ and Apple GPTK 4 (CrossArchitecture). Supports v1.44 (Verdansk), v1.38 (MP + Warzone), v1.64 (Caldera), and v1.67."
-    static let v138 = "MW2019 v1.38 (Multiplayer + Warzone) runs on macOS 27+ with Wine 12 ARM64 CrossArch + Apple GPTK 4 (Metal 3) in its own Wine prefix. Multiplayer and Rebirth Island are supported; Verdansk map loading is still under investigation."
-    static let verdansk = "Runs on macOS 27+ with Wine 12 ARM64 CrossArch + Apple GPTK 4 + Metal Direct scanout in its own Wine prefix. Let shaders finish installing on the title screen."
-    static let warzoneWarning = "Caldera can lose its 3D view in v1.64. Siliconium detects v1.67, but gameplay through IW8-Mod is unverified."
+    static let versions = "Requires macOS 27+ and Apple GPTK 4 (CrossArchitecture). Supported builds: 1.38 (MP + Warzone), 1.44 (Warzone), and 1.64 / 1.67 (Warzone)."
+    static let v138 = "Build 1.38 (MP + Warzone) runs on macOS 27+ with Wine 12 ARM64 CrossArch + Apple GPTK 4 (Metal 3) in its own Wine prefix. Multiplayer and Rebirth Island are supported; Verdansk map loading is still under investigation."
+    static let verdansk = "Build 1.44 (Warzone) runs on macOS 27+ with Wine 12 ARM64 CrossArch + Apple GPTK 4 + Metal Direct scanout in its own Wine prefix. Let shaders finish installing on the title screen."
+    static let warzoneWarning = "Supported builds: 1.38 (MP + Warzone), 1.44 (Warzone), and 1.64 / 1.67 (Warzone)."
 }
 
 enum IW8Runtime: Equatable {
-    case rosetta, crossarch, needsGPTK4, needsMacOS27
+    case crossarch, needsGPTK4, needsMacOS27
 
     static func resolve(_ settings: [String: String], warzone: Bool, hasDriver: Bool = true,
                         nativeKit: Bool, crossArchKit: Bool,
                         buildFamily: IW8BuildFamily = .unknown,
                         steamMW19: Bool = false,
                         macOSMajor: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion) -> Self {
-        if warzone {
-            guard macOSMajor >= 27 else { return .needsMacOS27 }
-            return crossArchKit ? .crossarch : .needsGPTK4
-        }
-        let engine = IW8Preferences(settings, warzone: false).engine
-        if engine == .crossarch && crossArchKit { return .crossarch }
-        if engine == .auto && crossArchKit && steamMW19 { return .crossarch }
-        if nativeKit { return .rosetta }
-        return .needsGPTK4
+        guard macOSMajor >= 27 else { return .needsMacOS27 }
+        return crossArchKit ? .crossarch : .needsGPTK4
     }
 
-    var needsRosetta: Bool { self == .rosetta }
+    var needsRosetta: Bool { false }
 
     func verdanskProgress(seconds: Int) -> String? {
         guard self == .crossarch, seconds >= 15 else { return nil }
@@ -1469,7 +2198,7 @@ enum IW8Runtime: Equatable {
 
     var verdanskWarning: String? {
         switch self {
-        case .crossarch, .rosetta: return nil
+        case .crossarch: return nil
         case .needsMacOS27: return "Verdansk requires macOS 27 or later with Wine 12 ARM64 CrossArch and Apple GPTK 4."
         case .needsGPTK4: return "Import the full Apple GPTK 4 disk image (with CrossArchitecture) to play Verdansk."
         }
@@ -1477,7 +2206,7 @@ enum IW8Runtime: Equatable {
 
     var v138Warning: String? {
         switch self {
-        case .crossarch, .rosetta: return nil
+        case .crossarch: return nil
         case .needsMacOS27: return "MW2019 v1.38 requires macOS 27 or later with Wine 12 ARM64 CrossArch and Apple GPTK 4."
         case .needsGPTK4: return "Import the full Apple GPTK 4 disk image (with CrossArchitecture) to play MW2019 v1.38."
         }
@@ -1489,21 +2218,16 @@ enum IW8Runtime: Equatable {
 
     func automaticMetal(macOS: Int, warzone: Bool, isVerdansk: Bool, isV138: Bool = false, memoryGB: Int = IW8Runtime.hostMemoryGB) -> Int {
         if self == .crossarch && (!warzone || isVerdansk || isV138) { return 3 }
-        if self == .rosetta && !warzone && memoryGB <= 16 { return 3 }
         return macOS >= 27 ? 4 : 3
     }
 
     func description(_ preferences: IW8Preferences, macOS: Int, warzone: Bool, isVerdansk: Bool, isV138: Bool = false, steamMW19: Bool = false, memoryGB: Int = IW8Runtime.hostMemoryGB) -> String {
         switch self {
-        case .rosetta, .crossarch:
+        case .crossarch:
             let automatic = automaticMetal(macOS: macOS, warzone: warzone, isVerdansk: isVerdansk, isV138: isV138, memoryGB: memoryGB)
             let metal = preferences.metal == "auto" ? automatic : (preferences.metal == "1" ? 4 : 3)
-            let engine = self == .crossarch
-                ? ((warzone || steamMW19) ? "CrossArch · Wine 12" : "CrossArch (experimental)")
-                : "Rosetta 2"
-            let scanout = (self == .crossarch && (warzone || steamMW19)) ? " · Direct" : ""
-            return "\(engine) · GPTK 4 · Metal \(metal)" + (preferences.metalFX == "0" ? "" : " · MetalFX") + scanout
-        case .needsGPTK4: return warzone ? "GPTK 4 CrossArch required" : "GPTK 4 required"
+            return "CrossArch · Wine 12 · GPTK 4 · Metal \(metal)" + (preferences.metalFX == "0" ? "" : " · MetalFX") + " · Direct"
+        case .needsGPTK4: return "GPTK 4 CrossArch required"
         case .needsMacOS27: return "macOS 27 required"
         }
     }
@@ -1985,8 +2709,6 @@ struct SteamTitlePatch: Identifiable {
         case "mw19":
             var list: [SteamTitlePatch] = []
             if isOffline {
-                list.append(SteamTitlePatch(key: "MW19_HOT_NOP", defaultOn: true, title: "Reduce Rosetta stalls in MW2019 Offline",
-                    info: "On the supported 1.67 build, Siliconium uses an equivalent instruction in private memory when Rosetta repeatedly stops on the same CPU no-op. This helps local matches and campaign. Game files stay unchanged. Turn this off to use the original Rosetta handling."))
                 list.append(SteamTitlePatch(key: "MW19_BINK_FIX", defaultOn: true, title: "Reduce colored blocks in cutscenes (Bink 2)",
                     info: "Keep this on for the intro and campaign. Siliconium decodes video on the CPU and leaves game files unchanged. The campaign preview can still show a white rectangle or brief colored blocks when you switch modes."))
             } else {
@@ -2019,10 +2741,73 @@ struct SteamTitlePatch: Identifiable {
                     info: "Tunes worker threads, VRAM budget, MetalFX/DLSS and initial graphics settings for your Mac once per hardware profile while keeping ray tracing, water tessellation and HDR safely off on every launch."),
                 SteamTitlePatch(key: "COLDWAR_KEEP_SETTINGS", defaultOn: true, title: "Keep settings after a crash",
                     info: "Skip the Safe Mode prompt and keep your current settings. Turn this off to let Cold War offer recovery options after a crash."),
+                SteamTitlePatch(key: "COLDWAR_MIC_CAPTURE", defaultOn: false, title: "Allow microphone input (disables Direct scanout)",
+                    info: "Siliconium suppresses CoreAudio microphone enumeration by default on CrossArch to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on if you need voice chat."),
                 SteamTitlePatch(key: "COLDWAR_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",
                     info: reflexSleepInfo),
                 SteamTitlePatch(key: "COLDWAR_HUD", defaultOn: false, title: "Metal Performance HUD",
                     info: "Show frame rate and GPU timing while playing Cold War."),
+                displayMode
+            ]
+        case "mwiii":
+            return [
+                SteamTitlePatch(key: "MWIII_D3DM_FAST_IR", defaultOn: false, title: "Experimental fast D3DMetal IR (may flicker)",
+                    info: "Disables D3DMetal shader bounds checks and NaN/Inf guards for slightly higher GPU FPS using a separate shader cache. Leave off (recommended) for heap safety and clean rendering."),
+                SteamTitlePatch(key: "MWIII_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
+                    info: "Tunes worker threads, VRAM budget, Virtual Texturing memory mode, MetalFX/DLSS and initial graphics settings for your Mac once per hardware profile while keeping Shader Quality, Tessellation, ray tracing, HDR, VRS and UMA safety caps configured on every launch."),
+                SteamTitlePatch(key: "MWIII_DISMISS_OPTIMAL", defaultOn: true, title: "Keep settings and skip recovery prompts",
+                    info: "Automatically declines the “Set Optimal Settings?” and “Run in Safe Mode?” prompts to keep your current preset. Turn off to let Modern Warfare III offer recovery prompts after a crash."),
+                SteamTitlePatch(key: "MWIII_DIRECT_SCANOUT", defaultOn: true, title: "Metal Direct scanout recovery (CrossArch)",
+                    info: "Maintains opaque fullscreen Metal Direct scanout and recovers it cleanly after Cmd+Tab on macOS 27+ CrossArch."),
+                SteamTitlePatch(key: "MWIII_METAL4_OPT", defaultOn: true, title: "Metal 4 IR optimizer (CrossArch)",
+                    info: "Applies Siliconium's safe D3DMetal Metal 4 IR optimizations (fragment NaN flush without killing WriteBufferImmediate, compute-coherent IR, and VRAM budget cap) on macOS 27+ CrossArch."),
+                SteamTitlePatch(key: "MWIII_STAGE_BC", defaultOn: true, title: "Compute-only shader bounds check",
+                    info: "Limits D3DMetal shader bounds checks to compute shaders for higher GPU performance without visual artifacts."),
+                SteamTitlePatch(key: "MWIII_MIC_CAPTURE", defaultOn: false, title: "Allow microphone input (disables Direct scanout)",
+                    info: "Siliconium suppresses CoreAudio microphone enumeration by default on CrossArch to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on if you need voice chat."),
+                SteamTitlePatch(key: "MWIII_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",
+                    info: reflexSleepInfo),
+                SteamTitlePatch(key: "MWIII_HUD", defaultOn: false, title: "Metal Performance HUD",
+                    info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Call of Duty: Modern Warfare III."),
+                displayMode
+            ]
+        case "mwii":
+            return [
+                SteamTitlePatch(key: "MWII_D3DM_FAST_IR", defaultOn: false, title: "Experimental fast D3DMetal IR (may flicker)",
+                    info: "Disables D3DMetal shader bounds checks and NaN/Inf guards for slightly higher GPU FPS using a separate shader cache. Leave off (recommended) for heap safety and clean rendering."),
+                SteamTitlePatch(key: "MWII_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
+                    info: "Tunes worker threads, VRAM budget, Virtual Texturing memory mode, MetalFX/DLSS and initial graphics settings for your Mac once per hardware profile while keeping Shader Quality, Tessellation, ray tracing, HDR, VRS and UMA safety caps configured on every launch."),
+                SteamTitlePatch(key: "MWII_DISMISS_OPTIMAL", defaultOn: true, title: "Keep settings and skip recovery prompts",
+                    info: "Automatically declines the “Set Optimal Settings?” and “Run in Safe Mode?” prompts to keep your current preset. Turn off to let Modern Warfare II offer recovery prompts after a crash."),
+                SteamTitlePatch(key: "MWII_DIRECT_SCANOUT", defaultOn: true, title: "Metal Direct scanout recovery (CrossArch)",
+                    info: "Maintains opaque fullscreen Metal Direct scanout and recovers it cleanly after Cmd+Tab on macOS 27+ CrossArch."),
+                SteamTitlePatch(key: "MWII_METAL4_OPT", defaultOn: true, title: "Metal 4 IR optimizer (CrossArch)",
+                    info: "Applies Siliconium's safe D3DMetal Metal 4 IR optimizations (fragment NaN flush without killing WriteBufferImmediate, compute-coherent IR, and VRAM budget cap) on macOS 27+ CrossArch."),
+                SteamTitlePatch(key: "MWII_STAGE_BC", defaultOn: true, title: "Compute-only shader bounds check",
+                    info: "Limits D3DMetal shader bounds checks to compute shaders for higher GPU performance without visual artifacts."),
+                SteamTitlePatch(key: "MWII_MIC_CAPTURE", defaultOn: false, title: "Allow microphone input (disables Direct scanout)",
+                    info: "Siliconium suppresses CoreAudio microphone enumeration by default on CrossArch to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on if you need voice chat."),
+                SteamTitlePatch(key: "MWII_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",
+                    info: reflexSleepInfo),
+                SteamTitlePatch(key: "MWII_HUD", defaultOn: false, title: "Metal Performance HUD",
+                    info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Call of Duty: Modern Warfare II."),
+                displayMode
+            ]
+        case "vanguard":
+            let p = titleId.uppercased()
+            return [
+                SteamTitlePatch(key: "\(p)_DIRECT_SCANOUT", defaultOn: true, title: "Metal Direct scanout recovery (CrossArch)",
+                    info: "Maintains opaque fullscreen Metal Direct scanout and recovers it cleanly after Cmd+Tab on macOS 27+ CrossArch."),
+                SteamTitlePatch(key: "\(p)_METAL4_OPT", defaultOn: true, title: "Metal 4 IR optimizer (CrossArch)",
+                    info: "Applies Siliconium's safe D3DMetal Metal 4 IR optimizations on macOS 27+ CrossArch."),
+                SteamTitlePatch(key: "\(p)_STAGE_BC", defaultOn: true, title: "Compute-only shader bounds check",
+                    info: "Limits D3DMetal shader bounds checks to compute shaders for higher GPU performance without visual artifacts."),
+                SteamTitlePatch(key: "\(p)_MIC_CAPTURE", defaultOn: false, title: "Allow microphone input (disables Direct scanout)",
+                    info: "Siliconium suppresses CoreAudio microphone enumeration by default on CrossArch to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on if you need voice chat."),
+                SteamTitlePatch(key: "\(p)_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",
+                    info: reflexSleepInfo),
+                SteamTitlePatch(key: "\(p)_HUD", defaultOn: false, title: "Metal Performance HUD",
+                    info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing."),
                 displayMode
             ]
         case "bo6":
@@ -2034,7 +2819,7 @@ struct SteamTitlePatch: Identifiable {
                 SteamTitlePatch(key: "BO6_DISMISS_OPTIMAL", defaultOn: true, title: "Keep settings and skip recovery prompts",
                     info: "Automatically declines the “Set Optimal Settings?” and “Run in Safe Mode?” prompts to keep your current preset. Turn off to let Black Ops 6 offer recovery prompts after a crash."),
                 SteamTitlePatch(key: "BO6_MIC_CAPTURE", defaultOn: false, title: "Allow microphone input (disables Direct scanout)",
-                    info: "Black Ops 6 Campaign is offline, so Siliconium suppresses CoreAudio microphone enumeration by default to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on only if you need microphone input."),
+                    info: "Siliconium suppresses CoreAudio microphone enumeration by default to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on if you need microphone input or voice chat."),
                 SteamTitlePatch(key: "BO6_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",
                     info: reflexSleepInfo),
                 SteamTitlePatch(key: "BO6_HUD", defaultOn: false, title: "Metal Performance HUD",

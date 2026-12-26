@@ -76,6 +76,17 @@ def is_allowed_url(url: str, allow_loopback_http: bool = False) -> bool:
     return any(host == d or host.endswith("." + d) for d in ALLOWED_HOSTS)
 
 
+def _build_safe_opener(allow_loopback_http: bool = False) -> urllib.request.OpenerDirector:
+    class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            resolved = urllib.parse.urljoin(req.full_url, newurl)
+            if not is_allowed_url(resolved, allow_loopback_http=allow_loopback_http):
+                raise ValueError(f"Refusing untrusted redirect URL: {resolved}")
+            return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+    return urllib.request.build_opener(_ValidatedRedirectHandler())
+
+
 def is_protected_relpath(norm: str) -> bool:
     norm_lower = norm.lower()
     base_lower = posixpath.basename(norm_lower)
@@ -88,6 +99,8 @@ def is_protected_relpath(norm: str) -> bool:
         if norm_lower == prefix.rstrip("/") or norm_lower.startswith(prefix):
             return True
     parts = norm_lower.split("/")
+    if parts[0] == "storage" and len(parts) <= 2:
+        return True
     if len(parts) >= 3 and parts[0] == "storage" and parts[2] in PROTECTED_STORAGE_SUBDIRS:
         return True
     return False
@@ -166,6 +179,11 @@ def yeet_obsolete_files(
     yeet_patterns: Iterable[str],
     manifest_paths_lower: Set[str],
 ) -> int:
+    if os.path.islink(pl_dir):
+        raise ValueError(f"Refusing symlinked Plutonium directory: {pl_dir}")
+    required_bins = ("bin/plutonium-launcher-win32.exe", "bin/plutonium-bootstrapper-win32.exe")
+    if not all(b in manifest_paths_lower for b in required_bins):
+        return 0
     pl_root_real = os.path.realpath(pl_dir)
     valid_patterns: List[str] = []
     seen_patterns: Set[str] = set()
@@ -279,7 +297,11 @@ def fetch_json(url: str, timeout: float, allow_loopback_http: bool = False) -> D
     if not is_allowed_url(url, allow_loopback_http=allow_loopback_http):
         raise ValueError(f"Refusing untrusted manifest URL: {url}")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    opener = _build_safe_opener(allow_loopback_http=allow_loopback_http)
+    with opener.open(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+        if final_url and not is_allowed_url(final_url, allow_loopback_http=allow_loopback_http):
+            raise ValueError(f"Refusing untrusted redirected manifest URL: {final_url}")
         raw = resp.read(8 * 1024 * 1024)
     data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
@@ -395,21 +417,22 @@ def fetch_manifests(
 
         for entry in m_files:
             if not isinstance(entry, dict):
-                continue
+                raise ValueError(f"Malformed file entry in Plutonium manifest {m_url}")
             raw_name = entry.get("name")
             size = entry.get("size")
             digest = entry.get("hash")
             rel = validate_relpath(raw_name)
+            if rel is None:
+                continue
             if (
-                rel is None
-                or not isinstance(size, int)
+                not isinstance(size, int)
                 or isinstance(size, bool)
                 or size < 0
                 or not isinstance(digest, str)
                 or len(digest) != 40
                 or not all(ch in HEX_CHARS for ch in digest)
             ):
-                continue
+                raise ValueError(f"Malformed metadata for {rel} in Plutonium manifest {m_url}")
             digest_lower = digest.lower()
             merged_by_key[rel.lower()] = (rel, size, digest_lower, eff_base + digest_lower)
 
@@ -419,7 +442,7 @@ def fetch_manifests(
     return total_rev, launch_target, merged_files, yeet_patterns
 
 
-def download_and_replace(
+def download_to_staged_temp(
     url: str,
     dest_path: str,
     expected_size: int,
@@ -427,11 +450,13 @@ def download_and_replace(
     timeout: float,
     allow_loopback_http: bool,
     pl_dir: Optional[str] = None,
-) -> None:
+) -> Tuple[str, int]:
     if not is_allowed_url(url, allow_loopback_http=allow_loopback_http):
         raise ValueError(f"Refusing untrusted file URL: {url}")
     parent = os.path.dirname(dest_path)
     if pl_dir is not None:
+        if os.path.islink(pl_dir):
+            raise ValueError(f"Refusing symlinked Plutonium directory: {pl_dir}")
         pl_root_real = os.path.realpath(pl_dir)
         rel_parts = os.path.relpath(dest_path, pl_dir).split(os.sep)
         if has_symlink_component(pl_dir, rel_parts):
@@ -446,8 +471,12 @@ def download_and_replace(
         h = hashlib.sha1()
         total = 0
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=timeout) as resp, os.fdopen(fd, "wb") as out:
+        opener = _build_safe_opener(allow_loopback_http=allow_loopback_http)
+        with opener.open(req, timeout=timeout) as resp, os.fdopen(fd, "wb") as out:
             fd = -1
+            final_url = resp.geturl()
+            if final_url and not is_allowed_url(final_url, allow_loopback_http=allow_loopback_http):
+                raise ValueError(f"Refusing untrusted redirected file URL: {final_url}")
             while True:
                 chunk = resp.read(256 * 1024)
                 if not chunk:
@@ -466,24 +495,55 @@ def download_and_replace(
             raise ValueError(f"SHA-1 mismatch (got {digest}, expected {expected_sha1})")
 
         lower = dest_path.lower()
-        if lower.endswith(".exe"):
-            mode = 0o755
-        else:
-            mode = 0o644
+        mode = 0o755 if lower.endswith(".exe") else 0o644
         try:
-            existing_mode = os.stat(dest_path).st_mode
-            if existing_mode & stat.S_IXUSR:
+            existing_mode = os.lstat(dest_path).st_mode
+            if stat.S_ISREG(existing_mode) and (existing_mode & stat.S_IXUSR):
                 mode |= 0o111
         except OSError:
             pass
         os.chmod(tmp_path, mode)
-        os.replace(tmp_path, dest_path)
+        return tmp_path, mode
     except Exception:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def download_and_replace(
+    url: str,
+    dest_path: str,
+    expected_size: int,
+    expected_sha1: str,
+    timeout: float,
+    allow_loopback_http: bool,
+    pl_dir: Optional[str] = None,
+) -> None:
+    tmp_path, _ = download_to_staged_temp(
+        url=url,
+        dest_path=dest_path,
+        expected_size=expected_size,
+        expected_sha1=expected_sha1,
+        timeout=timeout,
+        allow_loopback_http=allow_loopback_http,
+        pl_dir=pl_dir,
+    )
+    try:
+        if pl_dir is not None:
+            if os.path.islink(pl_dir):
+                raise ValueError(f"Refusing symlinked Plutonium directory: {pl_dir}")
+            rel_parts = os.path.relpath(dest_path, pl_dir).split(os.sep)
+            if has_symlink_component(pl_dir, rel_parts):
+                raise ValueError(f"Refusing symlink path in Plutonium directory: {dest_path}")
+        os.replace(tmp_path, dest_path)
+    except Exception:
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -513,8 +573,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_update(args: argparse.Namespace) -> int:
     pl_dir = os.path.abspath(args.plutonium_dir)
-    if not os.path.isdir(pl_dir):
-        msg = f"Plutonium folder not found: {pl_dir}"
+    if os.path.islink(pl_dir) or not os.path.isdir(pl_dir):
+        msg = f"Plutonium folder not found or is a symbolic link: {pl_dir}"
         if args.best_effort:
             warn(msg)
             return 0
@@ -556,9 +616,39 @@ def cmd_update(args: argparse.Namespace) -> int:
             step(f"Plutonium is up to date (r{remote_rev})")
         return 0
 
+    # Reject file/directory prefix conflicts within the manifest before touching disk.
+    manifest_dir_prefixes: Set[str] = set()
+    for rel, _, _, _ in files:
+        parts = rel.lower().split("/")
+        for depth in range(1, len(parts)):
+            manifest_dir_prefixes.add("/".join(parts[:depth]))
+    for rel, _, _, _ in files:
+        if rel.lower() in manifest_dir_prefixes:
+            msg = f"Plutonium manifest contains file/directory path conflict: {rel}"
+            if args.best_effort:
+                warn(f"{msg}; continuing with installed version.")
+                return 0
+            err(msg)
+            return 1
+
     pending: List[Tuple[str, int, str, str]] = []
     for rel, size, digest, url in files:
         dest = os.path.join(pl_dir, *rel.split("/"))
+        rel_parts = rel.split("/")
+        if has_symlink_component(pl_dir, rel_parts):
+            msg = f"Refusing symlink path in Plutonium directory: {dest}"
+            if args.best_effort:
+                warn(f"{msg}; continuing with installed version.")
+                return 0
+            err(msg)
+            return 1
+        if os.path.lexists(dest) and not os.path.isfile(dest):
+            msg = f"Refusing to replace existing non-regular path in Plutonium directory: {rel}"
+            if args.best_effort:
+                warn(f"{msg}; continuing with installed version.")
+                return 0
+            err(msg)
+            return 1
         needs = False
         if not os.path.isfile(dest) or os.path.islink(dest):
             needs = True
@@ -589,12 +679,15 @@ def cmd_update(args: argparse.Namespace) -> int:
     else:
         step(f"Updating Plutonium to r{remote_rev} ({len(pending)} files, {total_mb:.1f} MB)")
 
+    # Stage and verify ALL pending files before committing ANY replacement so
+    # an interrupted or failed update never leaves a mixed-revision install.
+    staged: List[Tuple[str, str, str, int]] = []  # (rel, dest, tmp_path, size)
     done_bytes = 0
-    for idx, (rel, size, digest, url) in enumerate(pending, start=1):
-        dest = os.path.join(pl_dir, *rel.split("/"))
-        step(f"Updating Plutonium r{remote_rev} ({idx}/{len(pending)}): {os.path.basename(rel)}")
-        try:
-            download_and_replace(
+    try:
+        for idx, (rel, size, digest, url) in enumerate(pending, start=1):
+            dest = os.path.join(pl_dir, *rel.split("/"))
+            step(f"Updating Plutonium r{remote_rev} ({idx}/{len(pending)}): {os.path.basename(rel)}")
+            tmp_path, _ = download_to_staged_temp(
                 url=url,
                 dest_path=dest,
                 expected_size=size,
@@ -603,14 +696,68 @@ def cmd_update(args: argparse.Namespace) -> int:
                 allow_loopback_http=allow_loopback,
                 pl_dir=pl_dir,
             )
-        except Exception as exc:
-            msg = f"Failed to update {rel} ({exc})"
-            if args.best_effort:
-                warn(f"{msg}; continuing with installed version.")
-                return 0
-            err(msg)
-            return 1
-        done_bytes += size
+            staged.append((rel, dest, tmp_path, size))
+            done_bytes += size
+    except Exception as exc:
+        for _, _, tmp_path, _ in staged:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        msg = f"Failed to stage Plutonium update ({exc})"
+        if args.best_effort:
+            warn(f"{msg}; continuing with installed version.")
+            return 0
+        err(msg)
+        return 1
+
+    # Commit staged files atomically with rollback copies on unexpected OS errors.
+    backups: List[Tuple[str, Optional[str]]] = []
+    try:
+        if os.path.islink(pl_dir):
+            raise ValueError(f"Refusing symlinked Plutonium directory: {pl_dir}")
+        for rel, dest, tmp_path, _ in staged:
+            rel_parts = os.path.relpath(dest, pl_dir).split(os.sep)
+            if has_symlink_component(pl_dir, rel_parts):
+                raise ValueError(f"Refusing symlink path in Plutonium directory: {dest}")
+            bak_path: Optional[str] = None
+            if os.path.lexists(dest):
+                if os.path.islink(dest) or not os.path.isfile(dest):
+                    raise ValueError(f"Refusing to replace non-regular path in Plutonium directory: {dest}")
+                bak_fd, bak_path = tempfile.mkstemp(prefix=".plutonium-bak.", dir=os.path.dirname(dest))
+                os.close(bak_fd)
+                os.unlink(bak_path)
+                os.replace(dest, bak_path)
+            backups.append((dest, bak_path))
+            os.replace(tmp_path, dest)
+    except Exception as exc:
+        for _, _, tmp_path, _ in staged:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        for dest, bak_path in reversed(backups):
+            try:
+                if bak_path is not None and os.path.exists(bak_path):
+                    os.replace(bak_path, dest)
+                elif os.path.exists(dest):
+                    os.unlink(dest)
+            except OSError:
+                pass
+        msg = f"Failed to commit Plutonium update ({exc})"
+        if args.best_effort:
+            warn(f"{msg}; continuing with installed version.")
+            return 0
+        err(msg)
+        return 1
+    else:
+        for _, bak_path in backups:
+            if bak_path is not None and os.path.exists(bak_path):
+                try:
+                    os.unlink(bak_path)
+                except OSError:
+                    pass
 
     removed = yeet_obsolete_files(pl_dir, yeet_patterns, manifest_paths_lower)
     write_local_info(pl_dir, remote_rev, launch_target)

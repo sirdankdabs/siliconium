@@ -84,6 +84,8 @@ static atomic_int g_sil_wm_dedup_enabled = 0;
 static atomic_int g_sil_wm_dedup_done = 0;
 static atomic_int g_sil_wm_console_enabled = 0;
 static atomic_int g_sil_wm_console_done = 0;
+static atomic_int g_sil_wm_cursor_enabled = 0;
+static atomic_int g_sil_wm_cursor_done = 0;
 static atomic_int g_sil_wm_hooks_registered = 0;
 static atomic_int g_sil_wm_log_enabled = 0;
 static const char *g_sil_wm_log_tag = "dx12-ds";
@@ -93,6 +95,26 @@ static struct sil_wm_ca_display_fingerprint g_sil_wm_last_fp;
 static _Thread_local int g_sil_wm_force_displays_changed = 0;
 
 static IMP g_sil_wm_orig_sendDisplaysChanged = NULL;
+static IMP g_sil_wm_orig_updateCursor = NULL;
+static IMP g_sil_wm_orig_hideCursor = NULL;
+static IMP g_sil_wm_orig_unhideCursor = NULL;
+static IMP g_sil_wm_orig_setCursorPosition = NULL;
+static IMP g_sil_wm_orig_startClippingCursor = NULL;
+static IMP g_sil_wm_orig_stopClippingCursor = NULL;
+
+static Ivar g_sil_wm_ivar_cursor = NULL;
+static Ivar g_sil_wm_ivar_lastTargetWindow = NULL;
+static Ivar g_sil_wm_ivar_cursorIsCurrent = NULL;
+static Ivar g_sil_wm_ivar_cursorHidden = NULL;
+static Ivar g_sil_wm_ivar_clientWantsCursorHidden = NULL;
+
+static BOOL g_sil_wm_clipping_active = NO;
+static BOOL g_sil_wm_center_warp_hidden = NO;
+static CGPoint g_sil_wm_last_warp_pos = {0.0, 0.0};
+static NSTimeInterval g_sil_wm_last_warp_time = 0.0;
+static int g_sil_wm_center_warp_streak = 0;
+static BOOL g_sil_wm_cursor_monitor_armed = NO;
+static __unsafe_unretained id g_sil_wm_cursor_ctrl = nil;
 static IMP g_sil_wm_orig_didBecomeActive = NULL;
 static Ivar g_sil_wm_ivar_latentDisplayModes = NULL;
 static IMP g_sil_wm_orig_transformToForeground = NULL;
@@ -377,13 +399,260 @@ static BOOL sil_wm_install_override(Class cls, SEL sel, Method m, IMP replacemen
     return YES;
 }
 
+static BOOL sil_wm_method_matches_void_noarg(Method m)
+{
+    if (!m || method_getNumberOfArguments(m) != 2) return NO;
+    const char *enc = method_getTypeEncoding(m);
+    return (enc && enc[0] == 'v');
+}
+
+static BOOL sil_wm_method_matches_bool_noarg(Method m)
+{
+    if (!m || method_getNumberOfArguments(m) != 2) return NO;
+    const char *enc = method_getTypeEncoding(m);
+    return (enc && (enc[0] == 'B' || enc[0] == 'c'));
+}
+
+static BOOL sil_wm_method_matches_bool_struct(Method m, const char *prefix)
+{
+    if (!m || !prefix || method_getNumberOfArguments(m) != 3) return NO;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc || (enc[0] != 'B' && enc[0] != 'c')) return NO;
+    char arg2[32];
+    memset(arg2, 0, sizeof(arg2));
+    method_getArgumentType(m, 2, arg2, sizeof(arg2));
+    return (strncmp(arg2, prefix, strlen(prefix)) == 0);
+}
+
+static NSCursor *sil_wm_transparent_cursor(void)
+{
+    static dispatch_once_t once;
+    static NSCursor *cursor = nil;
+    dispatch_once(&once, ^{
+        NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(1.0, 1.0)];
+        cursor = [[NSCursor alloc] initWithImage:img hotSpot:NSZeroPoint];
+    });
+    return cursor;
+}
+
+static BOOL sil_wm_read_bool_ivar(id obj, Ivar iv)
+{
+    if (!obj || !iv) return NO;
+    const uint8_t *p = (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv);
+    return (*p != 0) ? YES : NO;
+}
+
+static void sil_wm_write_bool_ivar(id obj, Ivar iv, BOOL val)
+{
+    if (!obj || !iv) return;
+    uint8_t *p = (uint8_t *)(__bridge void *)obj + ivar_getOffset(iv);
+    *p = val ? 1 : 0;
+}
+
+static BOOL sil_wm_is_near_game_center(CGPoint cgPos)
+{
+    if (!NSApp) return NO;
+    NSWindow *w = [NSApp keyWindow] ?: [NSApp mainWindow];
+    if (!w) return NO;
+    NSRect wf = w.frame;
+    if (wf.size.width < 640.0 || wf.size.height < 360.0) return NO;
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (!screens || screens.count == 0) return NO;
+    CGFloat primaryH = screens[0].frame.size.height;
+    CGFloat cx = wf.origin.x + wf.size.width * 0.5;
+    CGFloat cy = primaryH - (wf.origin.y + wf.size.height * 0.5);
+    return (fabs(cgPos.x - cx) <= 16.0 && fabs(cgPos.y - cy) <= 16.0);
+}
+
+static void sil_wm_apply_transparent_cursor_state(id ctrl, BOOL force)
+{
+    if (!ctrl || !NSApp) return;
+    g_sil_wm_cursor_ctrl = ctrl;
+
+    BOOL clientHidden = sil_wm_read_bool_ivar(ctrl, g_sil_wm_ivar_clientWantsCursorHidden);
+    BOOL wantsHidden = clientHidden || g_sil_wm_center_warp_hidden;
+    BOOL curHidden = sil_wm_read_bool_ivar(ctrl, g_sil_wm_ivar_cursorHidden);
+    BOOL curIsCurrent = sil_wm_read_bool_ivar(ctrl, g_sil_wm_ivar_cursorIsCurrent);
+    id lastTarget = g_sil_wm_ivar_lastTargetWindow ? object_getIvar(ctrl, g_sil_wm_ivar_lastTargetWindow) : nil;
+    BOOL hasActiveWin = (lastTarget != nil || [NSApp keyWindow] != nil || [NSApp mainWindow] != nil);
+
+    if ([NSApp isActive] && (force || hasActiveWin)) {
+        if (curHidden) {
+            [NSCursor unhide];
+            sil_wm_write_bool_ivar(ctrl, g_sil_wm_ivar_cursorHidden, NO);
+        }
+        NSCursor *desired = nil;
+        if (wantsHidden) {
+            desired = sil_wm_transparent_cursor();
+        } else {
+            NSCursor *cur = g_sil_wm_ivar_cursor ? (NSCursor *)object_getIvar(ctrl, g_sil_wm_ivar_cursor) : nil;
+            desired = cur ?: [NSCursor arrowCursor];
+        }
+        if (force || [NSCursor currentCursor] != desired) {
+            [desired set];
+        }
+        sil_wm_write_bool_ivar(ctrl, g_sil_wm_ivar_cursorIsCurrent, YES);
+    } else {
+        g_sil_wm_center_warp_hidden = NO;
+        g_sil_wm_center_warp_streak = 0;
+        if (curIsCurrent) {
+            [[NSCursor arrowCursor] set];
+            sil_wm_write_bool_ivar(ctrl, g_sil_wm_ivar_cursorIsCurrent, NO);
+        }
+        if (curHidden) {
+            [NSCursor unhide];
+            sil_wm_write_bool_ivar(ctrl, g_sil_wm_ivar_cursorHidden, NO);
+        }
+    }
+}
+
+static void sil_wm_swizzled_updateCursor(id self, SEL _cmd, BOOL force)
+{
+    (void)_cmd;
+    sil_wm_apply_transparent_cursor_state(self, force);
+}
+
+static void sil_wm_swizzled_hideCursor(id self, SEL _cmd)
+{
+    g_sil_wm_cursor_ctrl = self;
+    g_sil_wm_center_warp_hidden = NO;
+    IMP orig = g_sil_wm_orig_hideCursor;
+    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
+    if (NSApp && [NSApp isActive]) {
+        sil_wm_apply_transparent_cursor_state(self, YES);
+    }
+}
+
+static void sil_wm_swizzled_unhideCursor(id self, SEL _cmd)
+{
+    g_sil_wm_cursor_ctrl = self;
+    g_sil_wm_center_warp_hidden = NO;
+    g_sil_wm_center_warp_streak = 0;
+    IMP orig = g_sil_wm_orig_unhideCursor;
+    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
+    if (NSApp && [NSApp isActive]) {
+        sil_wm_apply_transparent_cursor_state(self, YES);
+    }
+}
+
+static BOOL sil_wm_swizzled_startClippingCursor(id self, SEL _cmd, CGRect rect)
+{
+    g_sil_wm_cursor_ctrl = self;
+    IMP orig = g_sil_wm_orig_startClippingCursor;
+    BOOL ok = orig ? ((BOOL (*)(id, SEL, CGRect))orig)(self, _cmd, rect) : NO;
+    if (ok) {
+        g_sil_wm_clipping_active = YES;
+        if (rect.size.width <= 4.0 && rect.size.height <= 4.0 && NSApp && [NSApp isActive]) {
+            g_sil_wm_center_warp_hidden = YES;
+            sil_wm_apply_transparent_cursor_state(self, YES);
+        } else {
+            BOOL was_hidden = g_sil_wm_center_warp_hidden;
+            g_sil_wm_center_warp_hidden = NO;
+            g_sil_wm_center_warp_streak = 0;
+            if (was_hidden && NSApp && [NSApp isActive]) {
+                sil_wm_apply_transparent_cursor_state(self, YES);
+            }
+        }
+    }
+    return ok;
+}
+
+static BOOL sil_wm_swizzled_stopClippingCursor(id self, SEL _cmd)
+{
+    g_sil_wm_cursor_ctrl = self;
+    g_sil_wm_clipping_active = NO;
+    g_sil_wm_center_warp_hidden = NO;
+    g_sil_wm_center_warp_streak = 0;
+    IMP orig = g_sil_wm_orig_stopClippingCursor;
+    BOOL ok = orig ? ((BOOL (*)(id, SEL))orig)(self, _cmd) : NO;
+    if (NSApp && [NSApp isActive]) {
+        sil_wm_apply_transparent_cursor_state(self, YES);
+    }
+    return ok;
+}
+
+static BOOL sil_wm_swizzled_setCursorPosition(id self, SEL _cmd, CGPoint pos)
+{
+    g_sil_wm_cursor_ctrl = self;
+    IMP orig = g_sil_wm_orig_setCursorPosition;
+    BOOL ok = orig ? ((BOOL (*)(id, SEL, CGPoint))orig)(self, _cmd, pos) : NO;
+    if (ok && NSApp && [NSApp isActive]) {
+        BOOL was_hidden = g_sil_wm_center_warp_hidden;
+        if (g_sil_wm_clipping_active && sil_wm_is_near_game_center(pos)) {
+            NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
+            if ((now - g_sil_wm_last_warp_time) <= 0.5 &&
+                fabs(pos.x - g_sil_wm_last_warp_pos.x) <= 2.0 &&
+                fabs(pos.y - g_sil_wm_last_warp_pos.y) <= 2.0) {
+                if (g_sil_wm_center_warp_streak < 8) g_sil_wm_center_warp_streak++;
+                if (g_sil_wm_center_warp_streak >= 3 && !g_sil_wm_center_warp_hidden) {
+                    g_sil_wm_center_warp_hidden = YES;
+                }
+            } else {
+                g_sil_wm_center_warp_streak = 1;
+            }
+            g_sil_wm_last_warp_pos = pos;
+            g_sil_wm_last_warp_time = now;
+        } else if (!sil_wm_is_near_game_center(pos)) {
+            g_sil_wm_center_warp_streak = 0;
+            g_sil_wm_center_warp_hidden = NO;
+        }
+        BOOL wantsHidden = sil_wm_read_bool_ivar(self, g_sil_wm_ivar_clientWantsCursorHidden) ||
+                           g_sil_wm_center_warp_hidden;
+        if (wantsHidden) {
+            [sil_wm_transparent_cursor() set];
+        } else if (was_hidden) {
+            sil_wm_apply_transparent_cursor_state(self, YES);
+        }
+    }
+    return ok;
+}
+
+static void sil_wm_arm_cursor_event_monitor_on_main(void)
+{
+    if (g_sil_wm_cursor_monitor_armed) return;
+    g_sil_wm_cursor_monitor_armed = YES;
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskCursorUpdate
+                                          handler:^NSEvent *(NSEvent *ev) {
+        if (NSApp && [NSApp isActive] && g_sil_wm_cursor_ctrl) {
+            BOOL wantsHidden = sil_wm_read_bool_ivar(g_sil_wm_cursor_ctrl,
+                                                     g_sil_wm_ivar_clientWantsCursorHidden) ||
+                               g_sil_wm_center_warp_hidden;
+            if (wantsHidden) {
+                [sil_wm_transparent_cursor() set];
+            }
+        }
+        return ev;
+    }];
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:NSApplicationWillResignActiveNotification
+                    object:nil queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+        g_sil_wm_center_warp_hidden = NO;
+        g_sil_wm_center_warp_streak = 0;
+        if (g_sil_wm_cursor_ctrl) {
+            sil_wm_apply_transparent_cursor_state(g_sil_wm_cursor_ctrl, YES);
+        } else {
+            [[NSCursor arrowCursor] set];
+        }
+    }];
+    [nc addObserverForName:NSApplicationDidBecomeActiveNotification
+                    object:nil queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+        if (g_sil_wm_cursor_ctrl) {
+            sil_wm_apply_transparent_cursor_state(g_sil_wm_cursor_ctrl, YES);
+        }
+    }];
+}
+
 static void sil_wm_try_arm_winemac_swizzles(void)
 {
     int want_dedup = atomic_load_explicit(&g_sil_wm_dedup_enabled, memory_order_acquire) &&
                      !atomic_load_explicit(&g_sil_wm_dedup_done, memory_order_acquire);
     int want_console = atomic_load_explicit(&g_sil_wm_console_enabled, memory_order_acquire) &&
                        !atomic_load_explicit(&g_sil_wm_console_done, memory_order_acquire);
-    if (!want_dedup && !want_console) return;
+    int want_cursor = atomic_load_explicit(&g_sil_wm_cursor_enabled, memory_order_acquire) &&
+                      !atomic_load_explicit(&g_sil_wm_cursor_done, memory_order_acquire);
+    if (!want_dedup && !want_console && !want_cursor) return;
 
     Class cls = objc_getClass("WineApplicationController");
     if (!cls) return;
@@ -466,6 +735,82 @@ static void sil_wm_try_arm_winemac_swizzles(void)
         }
     }
 
+    if (atomic_load_explicit(&g_sil_wm_cursor_enabled, memory_order_relaxed) &&
+        !atomic_load_explicit(&g_sil_wm_cursor_done, memory_order_relaxed)) {
+        const void *cursorKey = (const void *)sel_registerName("sil_winemac_cursor_guard_armed");
+        if (objc_getAssociatedObject(cls, cursorKey) != nil) {
+            atomic_store_explicit(&g_sil_wm_cursor_done, 1, memory_order_release);
+        } else {
+            Ivar ivCur = class_getInstanceVariable(cls, "cursor");
+            Ivar ivLast = class_getInstanceVariable(cls, "lastTargetWindow");
+            Ivar ivCurIs = class_getInstanceVariable(cls, "cursorIsCurrent");
+            Ivar ivHid = class_getInstanceVariable(cls, "cursorHidden");
+            Ivar ivWants = class_getInstanceVariable(cls, "clientWantsCursorHidden");
+            SEL selUpd = sel_registerName("updateCursor:");
+            Method mUpd = class_getInstanceMethod(cls, selUpd);
+            BOOL ivTypesOk = (ivCur && ivar_getTypeEncoding(ivCur) && ivar_getTypeEncoding(ivCur)[0] == '@') &&
+                             (ivCurIs && ivar_getTypeEncoding(ivCurIs) && (ivar_getTypeEncoding(ivCurIs)[0] == 'B' || ivar_getTypeEncoding(ivCurIs)[0] == 'c')) &&
+                             (ivHid && ivar_getTypeEncoding(ivHid) && (ivar_getTypeEncoding(ivHid)[0] == 'B' || ivar_getTypeEncoding(ivHid)[0] == 'c')) &&
+                             (ivWants && ivar_getTypeEncoding(ivWants) && (ivar_getTypeEncoding(ivWants)[0] == 'B' || ivar_getTypeEncoding(ivWants)[0] == 'c'));
+            if (ivTypesOk && sil_wm_method_matches_void_bool(mUpd)) {
+                g_sil_wm_ivar_cursor = ivCur;
+                g_sil_wm_ivar_lastTargetWindow = (ivLast && ivar_getTypeEncoding(ivLast) && ivar_getTypeEncoding(ivLast)[0] == '@') ? ivLast : NULL;
+                g_sil_wm_ivar_cursorIsCurrent = ivCurIs;
+                g_sil_wm_ivar_cursorHidden = ivHid;
+                g_sil_wm_ivar_clientWantsCursorHidden = ivWants;
+
+                if (sil_wm_install_override(cls, selUpd, mUpd,
+                                            (IMP)sil_wm_swizzled_updateCursor,
+                                            &g_sil_wm_orig_updateCursor)) {
+                    SEL selHide = sel_registerName("hideCursor");
+                    Method mHide = class_getInstanceMethod(cls, selHide);
+                    if (sil_wm_method_matches_void_noarg(mHide)) {
+                        sil_wm_install_override(cls, selHide, mHide,
+                                                (IMP)sil_wm_swizzled_hideCursor,
+                                                &g_sil_wm_orig_hideCursor);
+                    }
+                    SEL selUnhide = sel_registerName("unhideCursor");
+                    Method mUnhide = class_getInstanceMethod(cls, selUnhide);
+                    if (sil_wm_method_matches_void_noarg(mUnhide)) {
+                        sil_wm_install_override(cls, selUnhide, mUnhide,
+                                                (IMP)sil_wm_swizzled_unhideCursor,
+                                                &g_sil_wm_orig_unhideCursor);
+                    }
+                    SEL selStartClip = sel_registerName("startClippingCursor:");
+                    Method mStartClip = class_getInstanceMethod(cls, selStartClip);
+                    if (sil_wm_method_matches_bool_struct(mStartClip, "{CGRect")) {
+                        sil_wm_install_override(cls, selStartClip, mStartClip,
+                                                (IMP)sil_wm_swizzled_startClippingCursor,
+                                                &g_sil_wm_orig_startClippingCursor);
+                    }
+                    SEL selStopClip = sel_registerName("stopClippingCursor");
+                    Method mStopClip = class_getInstanceMethod(cls, selStopClip);
+                    if (sil_wm_method_matches_bool_noarg(mStopClip)) {
+                        sil_wm_install_override(cls, selStopClip, mStopClip,
+                                                (IMP)sil_wm_swizzled_stopClippingCursor,
+                                                &g_sil_wm_orig_stopClippingCursor);
+                    }
+                    SEL selSetPos = sel_registerName("setCursorPosition:");
+                    Method mSetPos = class_getInstanceMethod(cls, selSetPos);
+                    if (sil_wm_method_matches_bool_struct(mSetPos, "{CGPoint")) {
+                        sil_wm_install_override(cls, selSetPos, mSetPos,
+                                                (IMP)sil_wm_swizzled_setCursorPosition,
+                                                &g_sil_wm_orig_setCursorPosition);
+                    }
+
+                    objc_setAssociatedObject(cls, cursorKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    atomic_store_explicit(&g_sil_wm_cursor_done, 1, memory_order_release);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        sil_wm_arm_cursor_event_monitor_on_main();
+                    });
+                    fprintf(stderr, "[%s] armed CrossArch winemac transparent-cursor FPS guard\n",
+                            g_sil_wm_log_tag);
+                    fflush(stderr);
+                }
+            }
+        }
+    }
+
     os_unfair_lock_unlock(&g_sil_wm_lock);
 }
 
@@ -476,7 +821,9 @@ static void sil_wm_on_dyld_image_added(const struct mach_header *mh, intptr_t sl
     int need = (atomic_load_explicit(&g_sil_wm_dedup_enabled, memory_order_acquire) &&
                 !atomic_load_explicit(&g_sil_wm_dedup_done, memory_order_acquire)) ||
                (atomic_load_explicit(&g_sil_wm_console_enabled, memory_order_acquire) &&
-                !atomic_load_explicit(&g_sil_wm_console_done, memory_order_acquire));
+                !atomic_load_explicit(&g_sil_wm_console_done, memory_order_acquire)) ||
+               (atomic_load_explicit(&g_sil_wm_cursor_enabled, memory_order_acquire) &&
+                !atomic_load_explicit(&g_sil_wm_cursor_done, memory_order_acquire));
     if (!need) return;
 
     Dl_info dli;
@@ -539,6 +886,20 @@ static void sil_winemac_cmdtab_install_console_accessory(const char *log_tag, in
     atomic_store_explicit(&g_sil_wm_console_enabled, 1, memory_order_release);
     sil_wm_try_arm_winemac_swizzles();
     if (!atomic_load_explicit(&g_sil_wm_console_done, memory_order_acquire)) {
+        sil_wm_register_lazy_hooks_once();
+    }
+}
+
+__attribute__((unused))
+static void sil_winemac_install_cursor_guard(const char *log_tag, int verbose_log)
+{
+    const char *v = getenv("SIL_DX12_CURSOR_FIX");
+    if (v && v[0] == '0' && v[1] == '\0') return;
+    if (log_tag) g_sil_wm_log_tag = log_tag;
+    if (verbose_log) atomic_store_explicit(&g_sil_wm_log_enabled, 1, memory_order_relaxed);
+    atomic_store_explicit(&g_sil_wm_cursor_enabled, 1, memory_order_release);
+    sil_wm_try_arm_winemac_swizzles();
+    if (!atomic_load_explicit(&g_sil_wm_cursor_done, memory_order_acquire)) {
         sil_wm_register_lazy_hooks_once();
     }
 }

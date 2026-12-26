@@ -159,10 +159,15 @@ sil_ext_letter_for() {   # <target_dir> [extra_prefix]
   mkdir -p "$sil_ext_home" 2> /dev/null || return 1
   case "$dir" in /Volumes/?*) uuid=$(sil_ext_vol_uuid "$dir") ;; esac
   if [ -f "$conf" ]; then
-    # 1. Exact path match
+    # 1. Exact path match (verify Volume UUID matches when both recorded and mounted
+    #    UUIDs are known so two different drives named /Volumes/Games never collide!)
     while IFS=$'\t' read -r l mp u; do
       [ -n "$l" ] && [ -n "$mp" ] || continue
       if [ "${mp%/}" = "$dir" ]; then
+        if [ -n "$uuid" ] && [ "$uuid" != "-" ] && [ -n "$u" ] && [ "$u" != "-" ] && [ "$u" != "$uuid" ]; then
+          used+="$l "
+          continue
+        fi
         printf '%s\n' "$l"
         return 0
       fi
@@ -247,8 +252,27 @@ sil_ext_sync_prefix() {   # <prefix> [wine_bin]
   [ -n "$pfx" ] && [ -d "$pfx/dosdevices" ] || return 0
   conf=$(sil_ext_conf)
   if [ -f "$conf" ]; then
+    local live_u=""
     while IFS=$'\t' read -r l mp u; do
       [ -n "$l" ] && [ -n "$mp" ] || continue
+      if [ -n "$u" ] && [ "$u" != "-" ] && [ -d "$mp" ]; then
+        case "$mp" in
+          /Volumes/?*)
+            live_u=$(sil_ext_vol_uuid "$mp" 2>/dev/null || true)
+            if [ -n "$live_u" ] && [ "$live_u" != "-" ] && [ "$live_u" != "$u" ]; then
+              # Remove any stale dosdevices symlink pointing this drive letter at the
+              # mismatched volume so Wine never resolves the old letter to the wrong disk.
+              if [ -L "$pfx/dosdevices/$l:" ]; then
+                local cur_target
+                cur_target=$(readlink "$pfx/dosdevices/$l:" 2>/dev/null || true)
+                if [ "${cur_target%/}" = "${mp%/}" ]; then
+                  rm -f "$pfx/dosdevices/$l:" 2>/dev/null || true
+                fi
+              fi
+              continue
+            fi ;;
+        esac
+      fi
       sil_ext_link_drive "$pfx" "$l" "$mp" "$wine_bin" || true
     done < "$conf"
   fi
@@ -298,11 +322,20 @@ sil_ext_win_to_mac() {   # <prefix> <win_path>
     return 0
   fi
   # Fallback: check persisted external-drives.conf in case prefix symlink isn't synced yet
-  local conf l mp u
+  local conf l mp u live_u
   conf=$(sil_ext_conf)
   if [ -f "$conf" ]; then
     while IFS=$'\t' read -r l mp u; do
       if [ "$l" = "$d" ] && [ -n "$mp" ]; then
+        if [ -n "$u" ] && [ "$u" != "-" ] && [ -d "$mp" ]; then
+          case "$mp" in
+            /Volumes/?*)
+              live_u=$(sil_ext_vol_uuid "$mp" 2>/dev/null || true)
+              if [ -n "$live_u" ] && [ "$live_u" != "-" ] && [ "$live_u" != "$u" ]; then
+                continue
+              fi ;;
+          esac
+        fi
         printf '%s%s\n' "${mp%/}" "$rest"
         return 0
       fi

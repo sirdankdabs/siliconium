@@ -378,7 +378,7 @@ enum IW8GraphicsConfigStore {
         }
     }
 
-    private static func recordUserGraphicsStamp(for configURL: URL, contents: String) {
+    private static func recordUserGraphicsStamp(for configURL: URL, contents: String) throws {
         let digest = SHA256.hash(data: Data(contents.utf8)).map { String(format: "%02x", $0) }.joined()
         let entry = "\(digest) \(configURL.lastPathComponent)"
         let stampURL = configURL.deletingLastPathComponent().appendingPathComponent(".sil-iw8-user-graphics")
@@ -390,7 +390,13 @@ enum IW8GraphicsConfigStore {
         }
         lines.append(entry)
         let payload = Data((lines.joined(separator: "\n") + "\n").utf8)
-        try? writeAtomic(data: payload, to: stampURL)
+        do {
+            try writeAtomic(data: payload, to: stampURL)
+        } catch {
+            throw IW8GraphicsConfigError.message(
+                "Saved config.cfg, but failed to record Siliconium's graphics stamp (\(error.localizedDescription)). Check folder permissions before launching."
+            )
+        }
     }
 
     /// Save updated graphics values with automatic verified backup and optimistic concurrency check.
@@ -414,7 +420,7 @@ enum IW8GraphicsConfigStore {
             throw IW8GraphicsConfigError.message("Validation failed after applying settings. Original file was kept.")
         }
         if updated == expectedOriginal {
-            recordUserGraphicsStamp(for: configURL, contents: updated)
+            try recordUserGraphicsStamp(for: configURL, contents: updated)
             return
         }
 
@@ -438,6 +444,6 @@ enum IW8GraphicsConfigStore {
         guard try readRegularText(at: configURL) == updated else {
             throw IW8GraphicsConfigError.message("Write verification failed. A backup was saved in Siliconium.")
         }
-        recordUserGraphicsStamp(for: configURL, contents: updated)
+        try recordUserGraphicsStamp(for: configURL, contents: updated)
     }
 }

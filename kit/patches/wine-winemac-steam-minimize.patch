@@ -1,0 +1,436 @@
+Steam for Windows (steamwebhelper.exe / Steam.exe) borderless minimize fix:
+1. Preserve NSWindowStyleMaskMiniaturizable in setWindowFeatures: while a
+   Steam window is minimizing or miniaturized, and never toggle
+   NSWindowStyleMaskClosable on borderless-to-borderless transitions (avoiding
+   mid-miniaturize AppKit frame rebuilds triggered by macdrv_WindowPosChanged).
+2. Guard orderBelow:orAbove:activate: and shadow invalidation while a Steam
+   window is minimizing or suppressed.
+3. Keep AppKit's native miniature (Dock reopen + WINDOW_DID_UNMINIMIZE), retry
+   dropped miniaturize once, and suppress any stale on-screen CGWindow backing
+   surface (alpha=0, ignoresMouseEvents=YES, hasShadow=NO) while restoring
+   opacity, shadow, mouse events, and redraw cleanly before deminiaturize, on
+   Win32 restore, Window menu selection, Dock reopen, order-out, or close.
+Enabled by default for Steam processes; set SIL_STEAM_MINIMIZE_FIX=0 to disable.
+Apply after wine-winemac-cmdtab-focus-preserve.patch.
+
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -36,6 +36,12 @@
+     BOOL fullscreen;
+     BOOL wantShadow;
+     BOOL pendingMinimize;
++    BOOL steamMinimizing;
++    NSUInteger steamMinimizeGeneration;
++    BOOL steamSurfaceSuppressed;
++    BOOL steamIgnoredMouse;
++    BOOL steamSavedHasShadow;
++    CGFloat steamSavedAlpha;
+     BOOL pendingOrderOut;
+     BOOL savedVisibleState;
+     BOOL drawnSinceShown;
+@@ -94,6 +100,7 @@
+ @property (readonly, nonatomic) BOOL floating;
+ @property (readonly, getter=isFullscreen, nonatomic) BOOL fullscreen;
+ @property (readonly, getter=isFakingClose, nonatomic) BOOL fakingClose;
++@property (readonly, nonatomic) BOOL steamSurfaceSuppressed;
+ @property (readonly, nonatomic) NSRect wine_fractionalFrame;
+ 
+ /* Whether this window, when ordered in and not miniaturized, would appear to
+@@ -112,5 +119,6 @@
+     - (void) updateForCursorClipping;
+ 
+     - (void) setRetinaMode:(BOOL)mode;
++    - (void) restoreFromSuppressedSteamMinimize;
+ 
+ @end
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -25,6 +25,7 @@
+ #import <Metal/Metal.h>
+ #import <QuartzCore/QuartzCore.h>
+ #include <dlfcn.h>
++#include <unistd.h>
+ 
+ #import "cocoa_window.h"
+ 
+@@ -607,7 +608,8 @@
+             // If the window may be transparent, then we have to invalidate the
+             // shadow every time we draw.  Also, if this is the first time we've
+             // drawn since changing from transparent to opaque.
+-            if (shapeImage || window.usePerPixelAlpha || window.shapeChangedSinceLastDraw)
++            if ((shapeImage || window.usePerPixelAlpha || window.shapeChangedSinceLastDraw) &&
++                !window.steamSurfaceSuppressed && ![window isMiniaturized])
+             {
+                 window.shapeChangedSinceLastDraw = FALSE;
+                 [window invalidateShadow];
+@@ -1088,6 +1090,7 @@
+     static WineWindow* causing_becomeKeyWindow;
+ 
+     @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, fakingClose, closing, latentParentWindow, hwnd, queue;
++    @synthesize steamSurfaceSuppressed;
+     @synthesize drawnSinceShown;
+     @synthesize shapeChangedSinceLastDraw;
+     @synthesize usePerPixelAlpha;
+@@ -1274,6 +1277,11 @@
+         NSUInteger currentStyle = [self styleMask];
+         NSUInteger newStyle = style_mask_for_features(wf) | (currentStyle & ~usedStyles);
+ 
++        if (sil_steam_minimize_fix_enabled() &&
++            (steamMinimizing || [self isMiniaturized]) &&
++            (currentStyle & NSWindowStyleMaskMiniaturizable))
++            newStyle |= NSWindowStyleMaskMiniaturizable;
++
+         self.preventsAppActivation = wf->prevents_app_activation;
+         wantShadow = wf->shadow;
+ 
+@@ -1282,7 +1290,9 @@
+             NSString* title = [[[self title] copy] autorelease];
+             BOOL showingButtons = (currentStyle & (NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)) != 0;
+             BOOL shouldShowButtons = (newStyle & (NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)) != 0;
+-            if (shouldShowButtons != showingButtons && !((newStyle ^ currentStyle) & NSWindowStyleMaskClosable))
++            if (shouldShowButtons != showingButtons &&
++                !((newStyle ^ currentStyle) & NSWindowStyleMaskClosable) &&
++                ((currentStyle | newStyle) & NSWindowStyleMaskTitled))
+             {
+                 // -setStyleMask: is buggy on 10.7+ with respect to NSWindowStyleMaskResizable.
+                 // If transitioning from NSWindowStyleMaskTitled | NSWindowStyleMaskResizable to
+@@ -1326,7 +1336,10 @@
+ 
+         resizable = wf->resizable;
+         [self adjustFeaturesForState];
+-        [self setHasShadow:(fullscreen ? NO : wantShadow)];
++        if (steamSurfaceSuppressed)
++            steamSavedHasShadow = (fullscreen ? NO : wantShadow);
++        else
++            [self setHasShadow:(fullscreen ? NO : wantShadow)];
+     }
+ 
+     // Indicates if the window would be visible if the app were not hidden.
+@@ -1392,8 +1405,173 @@
+ 
+         [self.queue query:query timeout:0.3];
+         macdrv_release_query(query);
++    }
++
++    static BOOL sil_is_steam_exe_name(NSString *path)
++    {
++        if (!path || ![path length]) return NO;
++        NSString *base = [[path stringByReplacingOccurrencesOfString:@"\\" withString:@"/"] lastPathComponent];
++        return base &&
++               ([base caseInsensitiveCompare:@"steamwebhelper.exe"] == NSOrderedSame ||
++                [base caseInsensitiveCompare:@"steam.exe"] == NSOrderedSame);
++    }
++
++    static BOOL sil_is_wine_loader_exe_name(NSString *path)
++    {
++        if (!path || ![path length]) return NO;
++        NSString *base = [[path stringByReplacingOccurrencesOfString:@"\\" withString:@"/"] lastPathComponent];
++        return base &&
++               ([base caseInsensitiveCompare:@"wine"] == NSOrderedSame ||
++                [base caseInsensitiveCompare:@"wine64"] == NSOrderedSame ||
++                [base caseInsensitiveCompare:@"wine-preloader"] == NSOrderedSame ||
++                [base caseInsensitiveCompare:@"wine64-preloader"] == NSOrderedSame);
++    }
++
++    static BOOL sil_is_steam_process(void)
++    {
++        NSString *exe = [NSRunningApplication currentApplication].executableURL.lastPathComponent;
++        if (sil_is_steam_exe_name(exe)) return YES;
++        NSArray *args = [[NSProcessInfo processInfo] arguments];
++        if ([args count] > 0)
++        {
++            NSString *arg0 = [args objectAtIndex:0];
++            if (sil_is_steam_exe_name(arg0)) return YES;
++            if ([args count] > 1 && sil_is_wine_loader_exe_name(arg0))
++            {
++                if (sil_is_steam_exe_name([args objectAtIndex:1])) return YES;
++            }
++        }
++        return NO;
++    }
++
++    static BOOL sil_steam_minimize_fix_enabled(void)
++    {
++        const char *opt = getenv("SIL_STEAM_MINIMIZE_FIX");
++        if (opt && !strcmp(opt, "0")) return NO;
++        return sil_is_steam_process();
++    }
++
++    - (BOOL) isEligibleForSteamMinimizeFix
++    {
++        return sil_steam_minimize_fix_enabled() &&
++               ![self parentWindow] && !self.floating && !self.disabled &&
++               !self.noForeground && ![NSApp isHidden] && !self.closing &&
++               !([self styleMask] & NSWindowStyleMaskFullScreen) &&
++               !stage_manager_enabled();
++    }
++
++    /* Do not order the panel out or close it while miniaturized. Wine relies on
++     * AppKit's native miniature for Dock reopen and WINDOW_DID_UNMINIMIZE. */
++    - (void) restoreSteamSurface
++    {
++        ++steamMinimizeGeneration;
++        steamMinimizing = NO;
++        if (!steamSurfaceSuppressed) return;
++        steamSurfaceSuppressed = NO;
++        [self setAlphaValue:steamSavedAlpha];
++        [self setIgnoresMouseEvents:steamIgnoredMouse];
++        [self setHasShadow:steamSavedHasShadow];
++        [[self contentView] setNeedsDisplay:YES];
++    }
++
++    - (void) suppressStaleSteamSurface
++    {
++        if (steamSurfaceSuppressed || [self alphaValue] <= 0) return;
++        const char *dbg = getenv("SIL_STEAM_MINIMIZE_DEBUG");
++        if (dbg && !strcmp(dbg, "1"))
++            fprintf(stderr, "[sil-steam-min] suppressing stale Steam window %ld (mini=%d)\n",
++                    (long)[self windowNumber], (int)[self isMiniaturized]);
++        steamSavedAlpha = [self alphaValue];
++        steamIgnoredMouse = [self ignoresMouseEvents];
++        steamSavedHasShadow = [self hasShadow];
++        steamSurfaceSuppressed = YES;
++        [self setIgnoresMouseEvents:YES];
++        [self setHasShadow:NO];
++        [self setAlphaValue:0];
++    }
++
++    - (BOOL) isStaleSteamWindowOnscreen:(NSInteger)number
++    {
++        CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)number);
++        if (!list) return NO;
++        NSDictionary *entry = [(NSArray *)list firstObject];
++        BOOL stale = [entry[(NSString *)kCGWindowIsOnscreen] boolValue] &&
++                     [entry[(NSString *)kCGWindowNumber] integerValue] == number &&
++                     [entry[(NSString *)kCGWindowOwnerPID] intValue] == getpid() &&
++                     [entry[(NSString *)kCGWindowLayer] integerValue] == 0;
++        CFRelease(list);
++        return stale;
++    }
++
++    - (void) checkSteamMiniatureWithRetry:(BOOL)allowRetry
++    {
++        if (![self isEligibleForSteamMinimizeFix]) return;
++
++        const NSInteger number = [self windowNumber];
++        const NSUInteger token = ++steamMinimizeGeneration;
++        if (number <= 0) return;
++
++        if (!allowRetry)
++        {
++            static const int64_t delays_ms[] = { 50, 250, 600 };
++            size_t i;
++            for (i = 0; i < sizeof(delays_ms) / sizeof(delays_ms[0]); i++)
++            {
++                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delays_ms[i] * NSEC_PER_MSEC),
++                               dispatch_get_main_queue(), ^{
++                    if (steamMinimizeGeneration != token || steamSurfaceSuppressed ||
++                        number != [self windowNumber] || ![self isMiniaturized] ||
++                        ![self isEligibleForSteamMinimizeFix]) return;
++                    if ([self isStaleSteamWindowOnscreen:number])
++                        [self suppressStaleSteamSurface];
++                });
++            }
++            return;
++        }
++
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
++                       dispatch_get_main_queue(), ^{
++            if (steamMinimizeGeneration != token || steamSurfaceSuppressed ||
++                !steamMinimizing || number != [self windowNumber] ||
++                ![self isEligibleForSteamMinimizeFix]) return;
++            if ([self isMiniaturized])
++            {
++                if ([self isStaleSteamWindowOnscreen:number])
++                    [self suppressStaleSteamSurface];
++            }
++            else
++            {
++                if (!([self styleMask] & NSWindowStyleMaskMiniaturizable))
++                    [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
++                [super miniaturize:nil];
++            }
++        });
++
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 650 * NSEC_PER_MSEC),
++                       dispatch_get_main_queue(), ^{
++            if (steamMinimizeGeneration != token || steamSurfaceSuppressed ||
++                !steamMinimizing || number != [self windowNumber] ||
++                ![self isEligibleForSteamMinimizeFix]) return;
++            if ([self isStaleSteamWindowOnscreen:number])
++                [self suppressStaleSteamSurface];
++        });
+     }
+ 
++    - (void) restoreFromSuppressedSteamMinimize
++    {
++        [self restoreSteamSurface];
++        [self postDidUnminimizeEvent];
++        [self orderBelow:nil orAbove:nil activate:YES];
++    }
++
++    - (void) setWineAlphaValue:(CGFloat)alpha
++    {
++        if (steamSurfaceSuppressed)
++            steamSavedAlpha = alpha;
++        else
++            [self setAlphaValue:alpha];
++    }
++
+     - (void) setMacDrvState:(const struct macdrv_window_state*)state
+     {
+         NSWindowCollectionBehavior behavior;
+@@ -1432,10 +1610,14 @@
+             [[WineApplicationController sharedController] adjustWindowLevels];
+         }
+ 
++        if (!state->minimized && (steamMinimizing || steamSurfaceSuppressed))
++            [self restoreSteamSurface];
++
+         if (state->minimized_valid)
+         {
+             macdrv_event_mask discard = event_mask_for_type(WINDOW_DID_UNMINIMIZE);
+ 
++            if (!state->minimized) [self restoreSteamSurface];
+             pendingMinimize = FALSE;
+             if (state->minimized && ![self isMiniaturized])
+             {
+@@ -1459,7 +1641,11 @@
+                     else
+                     {
+                         [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
++                        if (sil_steam_minimize_fix_enabled())
++                            steamMinimizing = YES;
+                         [super miniaturize:nil];
++                        if (steamMinimizing)
++                            [self checkSteamMiniatureWithRetry:YES];
+                         discard |= event_mask_for_type(WINDOW_BROUGHT_FORWARD) |
+                                    event_mask_for_type(WINDOW_GOT_FOCUS) |
+                                    event_mask_for_type(WINDOW_LOST_FOCUS);
+@@ -1832,7 +2018,7 @@
+     - (void) orderBelow:(WineWindow*)prev orAbove:(WineWindow*)next activate:(BOOL)activate
+     {
+         WineApplicationController* controller = [WineApplicationController sharedController];
+-        if (![self isMiniaturized])
++        if (![self isMiniaturized] && !(sil_steam_minimize_fix_enabled() && (steamMinimizing || steamSurfaceSuppressed)))
+         {
+             BOOL needAdjustWindowLevels = FALSE;
+             BOOL wasVisible;
+@@ -1946,8 +2132,12 @@
+             if (pendingMinimize)
+             {
+                 [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
++                if (sil_steam_minimize_fix_enabled())
++                    steamMinimizing = YES;
+                 [super miniaturize:nil];
+                 pendingMinimize = FALSE;
++                if (steamMinimizing)
++                    [self checkSteamMiniatureWithRetry:YES];
+             }
+ 
+             NSEnableScreenUpdates();
+@@ -1968,6 +2158,8 @@
+         BOOL wasVisible = [self isVisible];
+         BOOL wasOnActiveSpace = [self isOnActiveSpace];
+ 
++        ++steamMinimizeGeneration;
++        steamMinimizing = NO;
+         [self endWindowDragging];
+         [controller windowWillOrderOut:self];
+ 
+@@ -2002,6 +2194,7 @@
+         }
+         else
+             [self orderOut:nil];
++        [self restoreSteamSurface];
+         [self checkWineDisplayLink];
+         [self setBackgroundColor:[NSColor clearColor]];
+         [self setOpaque:NO];
+@@ -2700,6 +2893,8 @@
+     /* We don't call this.  It's the action method of the items in the Window menu. */
+     - (void) makeKeyAndOrderFront:(id)sender
+     {
++        if (steamMinimizing || steamSurfaceSuppressed)
++            [self restoreSteamSurface];
+         if ([self isMiniaturized])
+             [self deminiaturize:nil];
+         [self orderBelow:nil orAbove:nil activate:NO];
+@@ -2891,6 +3086,12 @@
+             [parent grabDockIconSnapshotFromWindow:self force:YES];
+     }
+ 
++    - (void) deminiaturize:(id)sender
++    {
++        [self restoreSteamSurface];
++        [super deminiaturize:sender];
++    }
++
+     - (void) toggleFullScreen:(id)sender
+     {
+         if (!self.disabled && !maximized)
+@@ -3219,6 +3420,7 @@
+     {
+         WineApplicationController* controller = [WineApplicationController sharedController];
+ 
++        [self restoreSteamSurface];
+         if (!ignore_windowDeminiaturize)
+             [self postDidUnminimizeEvent];
+         ignore_windowDeminiaturize = FALSE;
+@@ -3296,6 +3498,7 @@
+ 
+         [self checkWineDisplayLink];
+ 
++        [self checkSteamMiniatureWithRetry:NO];
+         event = macdrv_create_event(WINDOW_DID_MINIMIZE, self);
+         [queue postEvent:event];
+         macdrv_release_event(event);
+@@ -3386,6 +3589,7 @@
+         WineWindow* child;
+ 
+         if (fakingClose) return;
++        [self restoreSteamSurface];
+         if (latentParentWindow)
+         {
+             [latentParentWindow->latentChildWindows removeObjectIdenticalTo:self];
+@@ -3913,7 +4117,7 @@
+     WineWindow* window = (WineWindow*)w;
+ 
+     OnMainThread(^{
+-        [window setAlphaValue:alpha];
++        [window setWineAlphaValue:alpha];
+     });
+ }
+ }
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2543,7 +2543,7 @@
+     {
+         for (WineWindow* w in [NSApp windows])
+         {
+-            if ([w isKindOfClass:[WineWindow class]] && ![w isMiniaturized] && [w isVisible] && [w presentsVisibleContent])
++            if ([w isKindOfClass:[WineWindow class]] && ![w isMiniaturized] && !w.steamSurfaceSuppressed && [w isVisible] && [w presentsVisibleContent])
+                 return YES;
+         }
+ 
+@@ -3658,7 +3658,8 @@
+ 
+         for (WineWindow *window in [NSApp windows])
+         {
+-            if (![window isKindOfClass:[WineWindow class]] || ![window isMiniaturized])
++            if (![window isKindOfClass:[WineWindow class]] ||
++                (![window isMiniaturized] && !window.steamSurfaceSuppressed))
+                 continue;
+ 
+             bestOption = window;
+@@ -3668,7 +3669,10 @@
+                 break;
+         }
+ 
+-        [bestOption deminiaturize:self];
++        if (bestOption.steamSurfaceSuppressed && ![bestOption isMiniaturized])
++            [bestOption restoreFromSuppressedSteamMinimize];
++        else
++            [bestOption deminiaturize:self];
+     }
+ 
+     - (void) setRetinaMode:(BOOL)mode

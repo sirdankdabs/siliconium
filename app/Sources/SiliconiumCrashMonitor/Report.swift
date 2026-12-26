@@ -20,13 +20,16 @@ enum Games {
     }
 
     static let routes = try! NSRegularExpression(pattern:
-        #"^(?:(steam|own)-(?:cod[124]|uo|waw|mw[234]|bo[1236]|ghosts|aw|iw|mwr|wwii|mw2r)-(sp|mp|zm)|battlenet-(?:bo4|mw2r)|(?:plutonium|waw|bo[12]|iw5)-(?:mp|zombies|campaign|online|declassified)|iw4-(?:play|launcher|bots)|iw6-play|bo2-steam-campaign|boiii-play|cod4x|horizonmw|iw7mod|iw8mod|mw19|coldwar|bo6|mw4|bo7-kronos|bo3-modtools|steam|battlenet)\.log$"#)
-    static let folders: Set<String> = ["bo7-kronos", "mw19", "coldwar", "bo6", "mw4", "iw8-gptk4"]
+        #"^(?:(steam|own)-(?:cod[124]|uo|waw|mw[234]|bo[1236]|ghosts|aw|iw|mwr|wwii|mw2r)-(sp|mp|zm)|battlenet-(?:bo4|mw2r)|(?:plutonium|waw|bo[12]|iw5)-(?:mp|zombies|campaign|online|declassified)|iw4-(?:play|launcher|bots)|iw6-play|bo2-steam-campaign|boiii-play|cod4x|horizonmw|iw7mod|iw8mod|mw19|coldwar|vanguard|mwii|mwiii|bo6|mw4|bo7-kronos|bo3-modtools|steam|battlenet)\.log$"#)
+    static let folders: Set<String> = ["bo7-kronos", "mw19", "coldwar", "vanguard", "mwii", "mwiii", "bo6", "mw4", "iw8-gptk4"]
 
     private static let crossArchRouteImages: [String: String] = [
         "bo6": "sp24-cod.exe",
         "mw4": "sp26-cod.exe",
         "coldwar": "blackopscoldwar.exe",
+        "vanguard": "vanguard.exe",
+        "mwii": "sp22-cod.exe",
+        "mwiii": "sp23-cod.exe",
         "bo7-kronos": "cod25-cod.exe",
         "mw19": "modernwarfare.exe",
         "iw8-gptk4": "modernwarfare.exe",
@@ -42,7 +45,7 @@ enum Games {
         let parent = url.deletingLastPathComponent().lastPathComponent
         if folders.contains(parent) {
             if parent == "coldwar" && name == "latest.log" { return parent }
-            return name.range(of: #"^\d{8}T\d{6}-((?:native|crossarch)-)?\d+\.log$"#, options: .regularExpression) == nil
+            return name.range(of: #"^\d{8}T\d{6}-((?:native|crossarch)-)?\d+(?:-a\d+)?\.log$"#, options: .regularExpression) == nil
                 ? nil : parent
         }
         guard routes.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil else { return nil }

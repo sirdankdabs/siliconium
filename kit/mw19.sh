@@ -62,7 +62,7 @@ mw19_nop_dylib="$kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib"
 
 mw19_macos_major() {
   declare -F sil_ca_macos_major >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/crossarch-engine.sh" ] || . "$kit/tools/crossarch-engine.sh"
-  sil_ca_macos_major
+  sil_ca_macos_major "$(mw19_macos_version)"
 }
 
 mw19_macos_version() {
@@ -129,45 +129,30 @@ mw19_has_gptk4_crossarch() {
 mw19_resolve_engine() {
   local req="${MW19_ENGINE:-auto}"
   case "$req" in
-    crossarch|arm64)
-      if mw19_has_gptk4_crossarch; then printf 'crossarch\n'; else printf 'rosetta\n'; fi
-      ;;
-    auto)
-      if [ "${mw19_steam_mode:-0}" = 1 ] && mw19_has_gptk4_crossarch; then
-        printf 'crossarch\n'
-      else
-        printf 'rosetta\n'
+    auto|crossarch|arm64|'') ;;
+    *)
+      if [ "${1:-}" != "--quiet" ]; then
+        printf '==> Note: Ignoring deprecated MW19_ENGINE=%s (Modern Warfare is CrossArchitecture-only on macOS 27+).\n' "$req" >&2
       fi
       ;;
-    rosetta|native|*)
-      # Keep the verified campaign and multiplayer engine for Own Files until
-      # both modes also pass real gameplay tests under ARM64EC.
-      printf 'rosetta\n'
-      ;;
   esac
+  printf 'crossarch\n'
 }
 
 mw19_check_platform() {
-  local is_arm64 os_ver os_major engine_mode
+  local is_arm64 os_ver os_major
   is_arm64=$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)
   if [ "$is_arm64" != "1" ] && [ "$(uname -m 2>/dev/null || true)" != "arm64" ]; then
     die "Call of Duty: Modern Warfare (2019) requires an Apple Silicon Mac (M1 or newer)."
   fi
-  os_ver=$(SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion 2>/dev/null || echo "0")
+  os_ver=$(mw19_macos_version)
   os_major=${os_ver%%.*}
   case "$os_major" in ''|*[!0-9]*) os_major=0 ;; esac
-  if [ "$os_major" -lt 15 ]; then
-    die "Call of Duty: Modern Warfare (2019) requires macOS 15 Sequoia or newer (detected macOS ${os_ver})."
+  if [ "$os_major" -lt 27 ]; then
+    die "Call of Duty: Modern Warfare (2019) requires macOS 27 or newer for Wine ARM64 CrossArchitecture (detected macOS ${os_ver})."
   fi
-  engine_mode=$(mw19_resolve_engine)
-  if [ "$engine_mode" = "crossarch" ]; then
-    return 0
-  fi
-  if [ ! -f "/Library/Apple/usr/libexec/oah/libRosettaRuntime" ]; then
-    die "Rosetta 2 is required for the default engine. Install it in Terminal with: softwareupdate --install-rosetta --agree-to-license"
-  fi
-  if ! mw19_has_gptk4; then
-    die "Apple Game Porting Toolkit 4 (D3DMetal 4) is required for Call of Duty: Modern Warfare (2019). Click Import GPTK 4… on the Modern Warfare row or in its Settings panel to import your Apple Developer GPTK 4 .dmg."
+  if ! mw19_has_gptk4_crossarch; then
+    die "Call of Duty: Modern Warfare (2019) requires macOS 27+ and Apple Game Porting Toolkit 4 (with CrossArchitecture). Click Import GPTK 4… on the Modern Warfare row or in its Settings panel to import the full Apple Developer GPTK 4 .dmg."
   fi
 }
 
@@ -177,6 +162,7 @@ mw19_ensure_crossarch_engine() (  # <game exe>
   . "$kit/tools/digest.sh" || die "Missing file integrity helpers."
   . "$kit/tools/iw8-crossarch-abi.sh" || die "Missing IW8 version check."
   . "$kit/tools/mw19-wine-context.sh" || die "Missing MW2019 Wine module checks."
+  [ -f "$kit/tools/crossarch-engine.sh" ] && . "$kit/tools/crossarch-engine.sh"
 
   local sig_expected dl_cache tar_file stage="" top got_sha f bn
   local kernel_sha delta="$kit/payload/mw19/wine-arm64ec-guest-context.bsdiff"
@@ -203,7 +189,9 @@ mw19_ensure_crossarch_engine() (  # <game exe>
      [ -e "$mw19_ca_engine/lib/external/CrossArchitecture.framework" ] &&
      [ -e "$mw19_ca_engine/lib/external/D3DMetal.framework" ] &&
      { [ ! -f "$mw19_ca_engine/lib/wine/aarch64-unix/winebus.so" ] ||
-       { [ -f "$kit/tools/crossarch-controllers.sh" ] && . "$kit/tools/crossarch-controllers.sh" && sil_ca_winebus_has_sdl "$mw19_ca_engine"; }; }; then
+       { [ -f "$kit/tools/crossarch-controllers.sh" ] && . "$kit/tools/crossarch-controllers.sh" && sil_ca_winebus_has_sdl "$mw19_ca_engine"; }; } &&
+     { ! declare -F sil_ca_engine_layout_ok >/dev/null 2>&1 ||
+       sil_ca_engine_layout_ok "$mw19_ca_engine" "$home" "${SIL_CA_WINE_VERSION:-wine-macfixes-11.23-build8-macos-arm64}" "$mw19_ca_wine_sha256" "$mw19_ca_overlay"; }; then
     return 0
   fi
 
@@ -216,47 +204,57 @@ mw19_ensure_crossarch_engine() (  # <game exe>
   dl_cache="$home/cache/bo7-crossarch-downloads"
   tar_file="$dl_cache/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
   mkdir -p "$dl_cache"
-  if [ ! -f "$tar_file" ] || [ "$(/usr/bin/shasum -a 256 "$tar_file" 2>/dev/null | awk '{print $1}')" != "$mw19_ca_wine_sha256" ]; then
-    rm -f "$tar_file.part"
-    step "Downloading Signed ARM64 Wine Runtime for CrossArchitecture (one-time · 172 MB)"
-    sil_curl_progress "Downloading Native ARM64 Wine Runtime" 172 "$tar_file.part" -fSL --retry 3 "$mw19_ca_wine_url" || {
-      rm -f "$tar_file.part"
-      die "Failed to download signed ARM64 Wine runtime."
-    }
-    got_sha=$(/usr/bin/shasum -a 256 "$tar_file.part" 2>/dev/null | awk '{print $1}')
-    [ "$got_sha" = "$mw19_ca_wine_sha256" ] || { rm -f "$tar_file.part"; die "ARM64 Wine runtime failed SHA-256 verification."; }
-    mv -f "$tar_file.part" "$tar_file"
-  fi
-
-  step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for Modern Warfare"
   stage=$(mktemp -d "$home/cache/mw19-crossarch-engine.tmp.XXXXXX") || die "Could not create CrossArchitecture staging folder."
-  /usr/bin/tar -xJf "$tar_file" -C "$stage" || die "Failed to extract ARM64 Wine runtime."
-  top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-  [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
+  if declare -F sil_ca_stage_shared_engine >/dev/null 2>&1; then
+    step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for Modern Warfare"
+    # Materialize ntoskrnl.exe as a private per-game copy so MW2019's bspatch & digest checks never touch the shared base.
+    top=$(sil_ca_stage_shared_engine "$home" "$tar_file" "" "$mw19_ca_wine_url" \
+      "${SIL_CA_WINE_VERSION:-wine-macfixes-11.23-build8-macos-arm64}" "$mw19_ca_wine_sha256" \
+      "$mw19_ca_overlay" "$stage" "Downloading Native ARM64 Wine Runtime" \
+      "lib/wine/aarch64-windows/ntoskrnl.exe") ||
+      die "Failed to download or stage shared ARM64 Wine runtime for Modern Warfare."
+  else
+    if [ ! -f "$tar_file" ] || [ "$(/usr/bin/shasum -a 256 "$tar_file" 2>/dev/null | awk '{print $1}')" != "$mw19_ca_wine_sha256" ]; then
+      rm -f "$tar_file.part"
+      step "Downloading Signed ARM64 Wine Runtime for CrossArchitecture (one-time · 172 MB)"
+      sil_curl_progress "Downloading Native ARM64 Wine Runtime" 172 "$tar_file.part" -fSL --retry 3 "$mw19_ca_wine_url" || {
+        rm -f "$tar_file.part"
+        die "Failed to download signed ARM64 Wine runtime."
+      }
+      got_sha=$(/usr/bin/shasum -a 256 "$tar_file.part" 2>/dev/null | awk '{print $1}')
+      [ "$got_sha" = "$mw19_ca_wine_sha256" ] || { rm -f "$tar_file.part"; die "ARM64 Wine runtime failed SHA-256 verification."; }
+      mv -f "$tar_file.part" "$tar_file"
+    fi
 
-  # Overlay Siliconium's optimized Wine 12 CrossArchitecture modules while
-  # preserving stock SDL2-enabled winebus.so if the overlay lacks SDL support
-  # (required for DualShock 4, DualSense, Xbox, and Switch Pro XInput routing).
-  cp -f "$top/lib/wine/aarch64-unix/winebus.so" "$top/lib/wine/aarch64-unix/winebus.so.stock" 2>/dev/null || true
-  /bin/bash "$kit/tools/crossarch-overlay.sh" "$mw19_ca_overlay" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
-  if [ "$kernel_sha" = "$sil_mw19_context_kernel" ]; then
-    sil_mw19_stage_wine_context "$top" "$delta" || die "Could not verify or apply the MW2019 ARM64 Wine update. Choose Automatic (Rosetta 2)."
-  fi
-  sil_mw19_kernel_matches "$top" "$kernel_sha" || die "MW2019 ARM64 Wine module verification failed."
-  if [ -f "$top/lib/wine/aarch64-unix/winebus.so.stock" ]; then
-    if [ -f "$kit/tools/crossarch-controllers.sh" ]; then
-      . "$kit/tools/crossarch-controllers.sh"
-      if ! sil_ca_winebus_has_sdl "$top"; then
+    step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for Modern Warfare"
+    /usr/bin/tar -xJf "$tar_file" -C "$stage" || die "Failed to extract ARM64 Wine runtime."
+    top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+    [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
+
+    # Overlay Siliconium's optimized Wine 12 CrossArchitecture modules while
+    # preserving stock SDL2-enabled winebus.so if the overlay lacks SDL support
+    # (required for DualShock 4, DualSense, Xbox, and Switch Pro XInput routing).
+    cp -f "$top/lib/wine/aarch64-unix/winebus.so" "$top/lib/wine/aarch64-unix/winebus.so.stock" 2>/dev/null || true
+    /bin/bash "$kit/tools/crossarch-overlay.sh" "$mw19_ca_overlay" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
+    if [ -f "$top/lib/wine/aarch64-unix/winebus.so.stock" ]; then
+      if [ -f "$kit/tools/crossarch-controllers.sh" ]; then
+        . "$kit/tools/crossarch-controllers.sh"
+        if ! sil_ca_winebus_has_sdl "$top"; then
+          mv -f "$top/lib/wine/aarch64-unix/winebus.so.stock" "$top/lib/wine/aarch64-unix/winebus.so"
+        else
+          rm -f "$top/lib/wine/aarch64-unix/winebus.so.stock"
+        fi
+      elif ! { /usr/bin/strings "$top/lib/wine/aarch64-unix/winebus.so" 2>/dev/null || true; } | grep -Fq 'SDL_Init'; then
         mv -f "$top/lib/wine/aarch64-unix/winebus.so.stock" "$top/lib/wine/aarch64-unix/winebus.so"
       else
         rm -f "$top/lib/wine/aarch64-unix/winebus.so.stock"
       fi
-    elif ! { /usr/bin/strings "$top/lib/wine/aarch64-unix/winebus.so" 2>/dev/null || true; } | grep -Fq 'SDL_Init'; then
-      mv -f "$top/lib/wine/aarch64-unix/winebus.so.stock" "$top/lib/wine/aarch64-unix/winebus.so"
-    else
-      rm -f "$top/lib/wine/aarch64-unix/winebus.so.stock"
     fi
   fi
+  if [ "$kernel_sha" = "$sil_mw19_context_kernel" ]; then
+    sil_mw19_stage_wine_context "$top" "$delta" || die "Could not verify or apply the MW2019 ARM64 Wine update."
+  fi
+  sil_mw19_kernel_matches "$top" "$kernel_sha" || die "MW2019 ARM64 Wine module verification failed."
 
   # Link user-imported Apple GPTK 4 frameworks & ARM64 Wine modules (never bundled in Siliconium)
   mkdir -p "$top/lib/external"
@@ -286,6 +284,7 @@ mw19_ensure_crossarch_engine() (  # <game exe>
     cp -f "$f" "$top/lib/wine/aarch64-windows/$bn" || die "Could not stage $bn."
   done
   if [ -f "$mw19_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" ]; then
+    rm -f "$top/lib/wine/aarch64-windows/nvngx.dll" "$top/lib/wine/aarch64-windows/_nvngx.dll"
     cp -f "$mw19_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$top/lib/wine/aarch64-windows/nvngx.dll"
     cp -f "$mw19_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$top/lib/wine/aarch64-windows/_nvngx.dll"
   fi
@@ -1468,8 +1467,12 @@ out.append("[HKEY_CURRENT_USER\\Software\\Valve\\Steam\\ActiveProcess]\n")
 out.append('"ActiveUser"=dword:00000000\n')
 out.append('"pid"=dword:00000000\n')
 
-with open(out_path, "w", encoding="utf-8", errors="surrogateescape") as f:
-    f.writelines(out)
+# Write Windows Registry Editor Version 5.00 files as UTF-16LE with BOM so
+# Wine 12 regedit decodes UTF-16LE hex(2): (REG_EXPAND_SZ) values such as
+# Steam Client Service ImagePath cleanly without embedding NUL bytes.
+payload = "".join(out).replace("\r\n", "\n").replace("\n", "\r\n")
+with open(out_path, "wb") as f:
+    f.write(b"\xff\xfe" + payload.encode("utf-16le", errors="replace"))
 os.chmod(out_path, 0o600)
 PY
   umask 022
@@ -1826,7 +1829,7 @@ REG
     drv_name=$(mw19_detect_driver_name "$mw19_dir" "${drv_path##*/}")
     win_drv="C:\\mw2019\\${drv_path##*/}"
     mw19_crossarch_service_ready "$wine_bin" "$drv_name" "$win_drv" ||
-      die "Could not confirm the Modern Warfare game service is running under Wine ARM64. See logs/mw19.log. Choose Automatic (Rosetta 2) in Settings and launch again."
+      die "Could not confirm the Modern Warfare game service is running under Wine ARM64. See logs/mw19.log."
   fi
   if [ "$mw19_steam_mode" = 1 ]; then
     mw19_steam_start "$wine_bin" "$home/logs/mw19-steam-crossarch.log"
@@ -1900,6 +1903,10 @@ REG
   export MW19_BINK_FIX="$eff_bink_fix"
   printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [${mode_tag}Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} stage_bc=${mw19_eff_stage_bc} bc_mask=${SIL_BC_STAGE_MASK:-all} vram_cap=${mw19_eff_vram_cap:-off} rm=${mw19_eff_rm:-auto} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} binkfix=${eff_bink_fix} mic=${eff_mic} fastir=${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$mw19_log"
   printf 'session log: %s\n' "$session_log" >> "$mw19_log"
+  case "${MW19_ENGINE:-auto}" in
+    auto|crossarch|arm64|'') ;;
+    *) printf '%s NOTE: Ignoring deprecated MW19_ENGINE=%s (Modern Warfare is CrossArchitecture-only on macOS 27+).\n' "$(date +%FT%T)" "$MW19_ENGINE" >> "$mw19_log" ;;
+  esac
 
   if [ "$mw19_steam_mode" = 1 ]; then
     step "Steam Library: let shaders finish installing on the menu; choose No if asked for optimal settings."
@@ -2010,7 +2017,7 @@ mw19_crossarch_result() {
   printf '\n[MW2019] Wine ARM64 CrossArch · %s · Metal %s · service at launch=%s · exit=%s\n' \
     "$gptk4_ver" "$mtl_ver" "$service_at_launch" "$rc" >> "$session_log" || true
   if [ "$rc" -eq 66 ]; then
-    die "Modern Warfare exited under Wine ARM64 (code 66). If discord_game_sdk.dll showed a warning, choose Automatic (Rosetta 2) in Settings and launch again. See logs/mw19/$(basename "$session_log")."
+    die "Modern Warfare exited under Wine ARM64 (code 66). See logs/mw19/$(basename "$session_log")."
   fi
   die "Call of Duty: Modern Warfare exited unexpectedly (code $rc). See logs/mw19/$(basename "$session_log")."
 }
@@ -2040,10 +2047,9 @@ mw19_launch() {
     die "ModernWarfare.exe was not found in \"$mw19_dir\"."
   local mw19_exe_name=${mw19_exe_path##*/}
 
-  if [ "$(mw19_resolve_engine)" = "crossarch" ]; then
-    mw19_launch_crossarch "$mw19_dir" "$mw19_exe_name"
-    return $?
-  fi
+  mw19_resolve_engine >/dev/null
+  mw19_launch_crossarch "$mw19_dir" "$mw19_exe_name"
+  return $?
 
   mw19_ensure_engine || die "Could not prepare Native Rosetta 2 + Apple GPTK 4 engine."
   mkdir -p "$mw19_prefix" "$mw19_cache" "$mw19_logs"
@@ -2329,6 +2335,10 @@ REG
   [ "$mw19_steam_mode" = 1 ] && mode_tag="Steam · "
   printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [${mode_tag}Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} binkfix=${MW19_BINK_FIX} fastir=${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}} fragnan=${MW19_FLUSH_FRAG_NAN:-1} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$mw19_log"
   printf 'session log: %s\n' "$session_log" >> "$mw19_log"
+  case "${MW19_ENGINE:-auto}" in
+    auto|crossarch|arm64|'') ;;
+    *) printf '%s NOTE: Ignoring deprecated MW19_ENGINE=%s (Modern Warfare is CrossArchitecture-only on macOS 27+).\n' "$(date +%FT%T)" "$MW19_ENGINE" >> "$mw19_log" ;;
+  esac
   mw19_warn_gptk4_compat "$gptk4_ver" "$mw19_log" 0 ""
 
   if [ "$mw19_steam_mode" = 1 ]; then

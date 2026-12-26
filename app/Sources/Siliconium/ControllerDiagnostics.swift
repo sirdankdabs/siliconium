@@ -56,8 +56,30 @@ struct ConnectedController: Equatable, Hashable, Identifiable {
     let productID: Int
     let transport: String
     let requiresTCCProperty: Bool?
+    /// Local-only hashed identifier differentiating two identical physical controllers
+    /// (never emitted in `diagnosticToken` or logs).
+    let physicalID: String?
 
-    var id: String { "\(vendorID):\(productID):\(transport.lowercased()):\(displayName)" }
+    init(
+        name: String,
+        vendorID: Int,
+        productID: Int,
+        transport: String,
+        requiresTCCProperty: Bool?,
+        physicalID: String? = nil
+    ) {
+        self.name = name
+        self.vendorID = vendorID
+        self.productID = productID
+        self.transport = transport
+        self.requiresTCCProperty = requiresTCCProperty
+        self.physicalID = physicalID
+    }
+
+    var id: String {
+        let suffix = (physicalID?.isEmpty == false) ? ":\(physicalID!)" : ""
+        return "\(vendorID):\(productID):\(transport.lowercased()):\(displayName)\(suffix)"
+    }
 
     var isBluetooth: Bool {
         transport.lowercased().hasPrefix("bluetooth")
@@ -189,21 +211,36 @@ enum ControllerDiagnostics {
         var byKey: [String: ConnectedController] = [:]
         for c in raw {
             let txKey = c.isBluetooth ? "bt" : c.transport.lowercased()
+            let physSuffix = (c.physicalID?.isEmpty == false) ? ":\(c.physicalID!)" : ""
             let key = (c.vendorID != 0 || c.productID != 0)
-                ? "\(c.vendorID):\(c.productID):\(txKey)"
-                : "\(c.displayName.lowercased()):\(txKey)"
+                ? "\(c.vendorID):\(c.productID):\(txKey)\(physSuffix)"
+                : "\(c.displayName.lowercased()):\(txKey)\(physSuffix)"
             if let existing = byKey[key] {
-                if (!existing.requiresInputMonitoring && c.requiresInputMonitoring)
-                    || (existing.name.isEmpty && !c.name.isEmpty) {
-                    byKey[key] = c
-                }
+                let mergedName = existing.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? c.name
+                    : existing.name
+                let mergedTCC: Bool? = (existing.requiresTCCProperty == true || c.requiresTCCProperty == true)
+                    ? true
+                    : (existing.requiresTCCProperty ?? c.requiresTCCProperty)
+                let mergedTransport = existing.isBluetooth
+                    ? existing.transport
+                    : (c.isBluetooth ? c.transport : (existing.transport.isEmpty ? c.transport : existing.transport))
+                byKey[key] = ConnectedController(
+                    name: mergedName,
+                    vendorID: existing.vendorID != 0 ? existing.vendorID : c.vendorID,
+                    productID: existing.productID != 0 ? existing.productID : c.productID,
+                    transport: mergedTransport,
+                    requiresTCCProperty: mergedTCC,
+                    physicalID: existing.physicalID ?? c.physicalID
+                )
             } else {
                 byKey[key] = c
             }
         }
         return byKey.values.sorted {
             if $0.displayName != $1.displayName { return $0.displayName < $1.displayName }
-            return $0.connectionLabel < $1.connectionLabel
+            if $0.connectionLabel != $1.connectionLabel { return $0.connectionLabel < $1.connectionLabel }
+            return ($0.physicalID ?? "") < ($1.physicalID ?? "")
         }
     }
 

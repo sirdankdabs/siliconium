@@ -22,12 +22,22 @@ run_ctrl_env() {
     sil_ca_setup_controller_env
     printf "im=%s\n" "${SIL_INPUT_MONITORING-<unset>}"
     printf "bg=%s\n" "${SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS-<unset>}"
+    printf "use_labels=%s\n" "${SDL_GAMECONTROLLER_USE_BUTTON_LABELS-<unset>}"
     printf "hidapi=%s\n" "${SDL_JOYSTICK_HIDAPI-<unset>}"
+    printf "ps3=%s\n" "${SDL_JOYSTICK_HIDAPI_PS3-<unset>}"
     printf "ps4=%s\n" "${SDL_JOYSTICK_HIDAPI_PS4-<unset>}"
     printf "ps4_rumble=%s\n" "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE-<unset>}"
     printf "ps5=%s\n" "${SDL_JOYSTICK_HIDAPI_PS5-<unset>}"
     printf "ps5_rumble=%s\n" "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE-<unset>}"
     printf "switch=%s\n" "${SDL_JOYSTICK_HIDAPI_SWITCH-<unset>}"
+    printf "joy_cons=%s\n" "${SDL_JOYSTICK_HIDAPI_JOY_CONS-<unset>}"
+    printf "combine_jc=%s\n" "${SDL_JOYSTICK_HIDAPI_COMBINE_JOY_CONS-<unset>}"
+    printf "gamecube=%s\n" "${SDL_JOYSTICK_HIDAPI_GAMECUBE-<unset>}"
+    printf "stadia=%s\n" "${SDL_JOYSTICK_HIDAPI_STADIA-<unset>}"
+    printf "luna=%s\n" "${SDL_JOYSTICK_HIDAPI_LUNA-<unset>}"
+    printf "xbox=%s\n" "${SDL_JOYSTICK_HIDAPI_XBOX-<unset>}"
+    printf "mfi=%s\n" "${SDL_JOYSTICK_MFI-<unset>}"
+    printf "iokit=%s\n" "${SDL_JOYSTICK_IOKIT-<unset>}"
   '
 }
 
@@ -35,16 +45,27 @@ run_ctrl_env() {
 out=$(run_ctrl_env SIL_INPUT_MONITORING=0 SIL_XCODE_SELECT_BIN=/nonexistent SIL_PYTHON3_BIN=/nonexistent)
 printf '%s\n' "$out" | grep -Fxq 'im=0' || fail "1a im != 0: $out"
 printf '%s\n' "$out" | grep -Fxq 'bg=1' || fail "1a bg != 1: $out"
+printf '%s\n' "$out" | grep -Fxq 'use_labels=0' || fail "1a use_labels != 0: $out"
 printf '%s\n' "$out" | grep -Fxq 'hidapi=<unset>' || fail "1a hidapi forced: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps3=1' || fail "1a ps3 != 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps4=1' || fail "1a ps4 != 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=<unset>' || fail "1a ps4_rumble should default unset: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps5=1' || fail "1a ps5 != 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=<unset>' || fail "1a ps5_rumble should default unset: $out"
 printf '%s\n' "$out" | grep -Fxq 'switch=1' || fail "1a switch != 1: $out"
+printf '%s\n' "$out" | grep -Fxq 'joy_cons=1' || fail "1a joy_cons != 1: $out"
+printf '%s\n' "$out" | grep -Fxq 'combine_jc=1' || fail "1a combine_jc != 1: $out"
+printf '%s\n' "$out" | grep -Fxq 'gamecube=1' || fail "1a gamecube != 1: $out"
+printf '%s\n' "$out" | grep -Fxq 'stadia=1' || fail "1a stadia != 1: $out"
+printf '%s\n' "$out" | grep -Fxq 'luna=1' || fail "1a luna != 1: $out"
+printf '%s\n' "$out" | grep -Fxq 'xbox=1' || fail "1a xbox != 1: $out"
+printf '%s\n' "$out" | grep -Fxq 'mfi=<unset>' || fail "1a SDL_JOYSTICK_MFI should stay unset: $out"
+printf '%s\n' "$out" | grep -Fxq 'iokit=<unset>' || fail "1a SDL_JOYSTICK_IOKIT should stay unset: $out"
 
 # 1b. SIL_INPUT_MONITORING=1 with no CLT / no python3
 out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_XCODE_SELECT_BIN=/nonexistent SIL_PYTHON3_BIN=/nonexistent)
 printf '%s\n' "$out" | grep -Fxq 'im=1' || fail "1b im != 1: $out"
+printf '%s\n' "$out" | grep -Fxq 'use_labels=0' || fail "1b use_labels != 0: $out"
 printf '%s\n' "$out" | grep -Fxq 'hidapi=<unset>' || fail "1b hidapi forced: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps4=1' || fail "1b ps4 != 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=<unset>' || fail "1b ps4_rumble should default unset: $out"
@@ -64,7 +85,8 @@ out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_PS4_BT_RUMBLE=0 SIL_PS5_BT_RUMBLE=
 printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=<unset>' || fail "1d ps4_rumble=0 should stay unset: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=<unset>' || fail "1d ps5_rumble=0 should stay unset: $out"
 
-# 1e. Explicit caller overrides SDL_JOYSTICK_HIDAPI_PS4/PS5_RUMBLE and SDL_JOYSTICK_HIDAPI=0 respected
+# 1e. Explicit caller overrides SDL_JOYSTICK_HIDAPI_PS4/PS5_RUMBLE, SDL_JOYSTICK_HIDAPI=0 master opt-out,
+#     per-driver opt-outs, and SIL_NINTENDO_BUTTON_LABELS / SDL_GAMECONTROLLER_USE_BUTTON_LABELS precedence
 out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1 SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1)
 printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=1' || fail "1e explicit ps4_rumble override lost: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=1' || fail "1e explicit ps5_rumble override lost: $out"
@@ -72,7 +94,20 @@ out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_PS5_BT_RUMBLE=1 SDL_JOYSTICK_HIDAP
 printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=0' || fail "1e explicit ps5_rumble=0 override lost: $out"
 out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SDL_JOYSTICK_HIDAPI=0)
 printf '%s\n' "$out" | grep -Fxq 'hidapi=0' || fail "1e explicit SDL_JOYSTICK_HIDAPI=0 override lost: $out"
-echo "PASS sil_ca_setup_controller_env (SIL_INPUT_MONITORING 0/1/unknown, no-CLT safe, PS4/PS5 rumble opt-in)"
+printf '%s\n' "$out" | grep -Fxq 'use_labels=0' || fail "1e use_labels should still default 0 under SDL_JOYSTICK_HIDAPI=0: $out"
+for k in ps3 ps4 ps5 switch joy_cons combine_jc gamecube stadia luna xbox; do
+  printf '%s\n' "$out" | grep -Fxq "${k}=<unset>" || fail "1e ${k} forced despite SDL_JOYSTICK_HIDAPI=0: $out"
+done
+out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SDL_JOYSTICK_HIDAPI_XBOX=0 SDL_JOYSTICK_HIDAPI_PS3=0)
+printf '%s\n' "$out" | grep -Fxq 'xbox=0' || fail "1e explicit SDL_JOYSTICK_HIDAPI_XBOX=0 override lost: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps3=0' || fail "1e explicit SDL_JOYSTICK_HIDAPI_PS3=0 override lost: $out"
+out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_NINTENDO_BUTTON_LABELS=1)
+printf '%s\n' "$out" | grep -Fxq 'use_labels=1' || fail "1e SIL_NINTENDO_BUTTON_LABELS=1 failed: $out"
+out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_NINTENDO_BUTTON_LABELS=1 SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0)
+printf '%s\n' "$out" | grep -Fxq 'use_labels=0' || fail "1e explicit SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0 lost: $out"
+out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_NINTENDO_BUTTON_LABELS=0 SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1)
+printf '%s\n' "$out" | grep -Fxq 'use_labels=1' || fail "1e explicit SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1 lost: $out"
+echo "PASS sil_ca_setup_controller_env (SIL_INPUT_MONITORING 0/1/unknown, no-CLT safe, expanded HIDAPI, button labels, PS4/PS5 rumble opt-in)"
 
 # 2. Unit tests for sil_ca_winebus_has_sdl and sil_ca_controller_log_summary (including SIGPIPE safety under pipefail)
 (
@@ -158,11 +193,23 @@ if grep -q 'coldwar_stop_wineserver' "$kit/coldwar.sh" && awk 'NR>45 && /coldwar
   fail "coldwar.sh must NOT stop wineserver before launch (would break T9 Mod Manager)"
 fi
 
-# Verify SIL_REFLEX_APP isolation for MW19 (2 lanes) vs IW8-Mod (CrossArch-only 1 lane), and BO6 does not double-inject standalone Reflex dylib
+# Verify SIL_REFLEX_APP isolation for MW19 (2 lanes) vs IW8-Mod (CrossArch-only 1 lane),
+# and BO6 only gates libdx12-reflex-sleep-arm64.dylib on [ "$bo6_use_t10" = 1 ] while excluding sp24-cod.exe (Inv #13)
 [ "$(grep -Fc 'SIL_REFLEX_APP=mw19' "$kit/mw19.sh")" -ge 2 ] || fail "mw19.sh missing SIL_REFLEX_APP=mw19 on both lanes"
 [ "$(grep -Fc 'SIL_REFLEX_APP=iw8mod' "$kit/tools/iw8mod.sh")" -eq 1 ] || fail "iw8mod.sh missing SIL_REFLEX_APP=iw8mod on its CrossArch lane"
 if grep -Fq 'libdx12-reflex-sleep-arm64.dylib' "$kit/bo6.sh"; then
-  fail "bo6.sh must not inject libdx12-reflex-sleep-arm64.dylib alongside libbo6-crossarch-arm64.dylib"
+  awk '
+    /if \[ "\$bo6_use_t10" = 1 \].*-f "\$reflex_dylib"/ { in_gate=1 }
+    in_gate && /bo6_dyld=.*\$reflex_dylib/ { gated_ok=1 }
+    in_gate && /^[[:space:]]*fi[[:space:]]*$/ { in_gate=0 }
+    !in_gate && /bo6_dyld=.*(\$reflex_dylib|libdx12-reflex-sleep-arm64\.dylib)/ { bad=1 }
+    /SIL_REFLEX_EXE=/ {
+      has_exe=1
+      if ($0 ~ /sp24-cod\.exe/) bad_sp24=1
+    }
+    END { exit !(gated_ok && has_exe && !bad && !bad_sp24) }
+  ' "$kit/bo6.sh" ||
+    fail "bo6.sh must gate \$reflex_dylib strictly on [ \"\$bo6_use_t10\" = 1 ] and exclude sp24-cod.exe from SIL_REFLEX_EXE"
 fi
 
 # Verify BO7 maxfps precedence, restore-before-restore-gamma order, and native-wine.sh fixes
@@ -571,5 +618,139 @@ echo "PASS MW4 GameInputRedist disablement, incoming WINEDLLOVERRIDES merge (MW4
   done
 )
 echo "PASS always-on <=16 GB VideoMemoryScale clamp in MW4 and BO6 (preserves >=24 GB and *_PERF_TUNE=0)"
+
+# 7. MW4 controller hardening regressions:
+#    - crossarch-prefix.sh Services\winehid validation (without requiring dynamic Services\xinput)
+#    - MW4 winebus 057e/0337 GameCube parity + winexinput.sys / xinput*.dll sync
+#    - MW4 aim_cfg inspection & non-intrusive controller diagnostic notices
+(
+  . "$kit/tools/crossarch-prefix.sh"
+  mkdir -p "$tmp/pfx-wh-ok" "$tmp/pfx-wh-missing" "$tmp/pfx-wh-hollow" "$tmp/pfx-min-ok"
+  # 7a-1: Full Wine hive with MountMgr + PlugPlay + winebus + winehid (NO Services\xinput) -> healthy
+  cat > "$tmp/pfx-wh-ok/system.reg" <<'REG'
+WINE REGISTRY Version 2
+
+[System\\ControlSet001\\Services\\MountMgr] 1797391100
+"ImagePath"=str(2):"C:\\windows\\system32\\drivers\\mountmgr.sys"
+
+[System\\ControlSet001\\Services\\PlugPlay] 1797391106
+"ImagePath"=str(2):"C:\\windows\\system32\\plugplay.exe"
+
+[System\\ControlSet001\\Services\\winebus] 1797391108
+"ImagePath"=str(2):"C:\\windows\\system32\\drivers\\winebus.sys"
+
+[System\\ControlSet001\\Services\\winehid] 1797391109
+"ImagePath"=str(2):"C:\\windows\\system32\\drivers\\winehid.sys"
+REG
+  if sil_ca_prefix_needs_service_repair "$tmp/pfx-wh-ok"; then
+    fail "7a-1 healthy full prefix without Services\\xinput falsely flagged for repair"
+  fi
+
+  # 7a-2: Full Wine hive missing Services\winehid -> MUST flag for repair
+  cat > "$tmp/pfx-wh-missing/system.reg" <<'REG'
+WINE REGISTRY Version 2
+
+[System\\ControlSet001\\Services\\MountMgr] 1797391100
+[System\\ControlSet001\\Services\\PlugPlay] 1797391106
+[System\\ControlSet001\\Services\\winebus] 1797391108
+"ImagePath"=str(2):"C:\\windows\\system32\\drivers\\winebus.sys"
+REG
+  sil_ca_prefix_needs_service_repair "$tmp/pfx-wh-missing" ||
+    fail "7a-2 full prefix missing Services\\winehid was not flagged for repair"
+
+  # 7a-3: Hollow Services\winehid (lacks winehid.sys ImagePath) -> MUST flag for repair
+  cat > "$tmp/pfx-wh-hollow/system.reg" <<'REG'
+WINE REGISTRY Version 2
+
+[System\\ControlSet001\\Services\\PlugPlay] 1797391106
+[System\\ControlSet001\\Services\\winebus] 1797391108
+"ImagePath"=str(2):"C:\\windows\\system32\\drivers\\winebus.sys"
+[System\\ControlSet001\\Services\\winehid] 1797391109
+"Start"=dword:00000003
+REG
+  sil_ca_prefix_needs_service_repair "$tmp/pfx-wh-hollow" ||
+    fail "7a-3 hollow Services\\winehid was not flagged for repair"
+
+  # 7a-4: Minimal synthetic PlugPlay+winebus fixture (no MountMgr/winehid) -> stays healthy
+  cat > "$tmp/pfx-min-ok/system.reg" <<'REG'
+[System\\ControlSet001\\Services\\PlugPlay] 1797391106
+[System\\ControlSet001\\Services\\winebus] 1797391108
+"ImagePath"=str(2):"C:\\windows\\system32\\drivers\\winebus.sys"
+REG
+  if sil_ca_prefix_needs_service_repair "$tmp/pfx-min-ok"; then
+    fail "7a-4 minimal synthetic PlugPlay+winebus fixture falsely flagged for repair"
+  fi
+)
+
+# 7b: MW4 057e/0337 GameCube adapter Hidraw=0 + winexinput.sys / xinput*.dll sync
+grep -Fq 'Services\winebus\Devices\057e/0337]' "$kit/mw4.sh" || fail "mw4.sh missing 057e/0337 GameCube Hidraw=0 key"
+grep -Fq 'Services\winebus\Devices\057e/0337]' "$gi_reg_dump" || fail "MW4 generated setup.reg missing 057e/0337 key"
+for mod in xinput1_4.dll xinput9_1_0.dll xinput1_3.dll; do
+  awk -v m="$mod" '/for mod_name in ci\.dll / && index($0, m) { ok=1 } END { exit !ok }' "$kit/mw4.sh" ||
+    fail "mw4.sh system32 sync missing $mod"
+done
+awk '/for mod_name in winebus\.sys / && /winexinput\.sys/ { ok=1 } END { exit !ok }' "$kit/mw4.sh" ||
+  fail "mw4.sh drivers sync missing winexinput.sys"
+
+# 7c: Behavioral test for mw4_inspect_aim_cfg + mw4_log_controller_diagnostics
+sed -n '/^mw4_inspect_aim_cfg() {/,/^}$/p; /^mw4_log_controller_diagnostics() {/,/^}$/p' "$kit/mw4.sh" > "$tmp/mw4-diag.sh"
+[ -s "$tmp/mw4-diag.sh" ] || fail "could not extract mw4_inspect_aim_cfg / mw4_log_controller_diagnostics from kit/mw4.sh"
+
+(
+  step() { printf 'STEP: %s\n' "$*"; }
+  . "$tmp/mw4-diag.sh"
+
+  dpfx="$tmp/mw4-diag-pfx"
+  dplayers="$dpfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
+  mkdir -p "$dplayers"
+  [ "$(mw4_inspect_aim_cfg "$dpfx")" = "none" ] || fail "7c expected none on fresh prefix"
+
+  # Symlinked config file outside prefix must be ignored
+  printf 'EnableGamepad@0;57752;48403 = false\n' > "$tmp/outside-g.txt"
+  mkdir -p "$dplayers/76561198000000100"
+  ln -s "$tmp/outside-g.txt" "$dplayers/76561198000000100/g.cod26.1.0.l.txt"
+  [ "$(mw4_inspect_aim_cfg "$dpfx")" = "none" ] || fail "7c followed symlinked g.cod26.1.0.l.txt"
+  rm -f "$dplayers/76561198000000100/g.cod26.1.0.l.txt"
+
+  # Single profile with UTF-8 BOM, CRLF, and trailing comment -> false
+  printf '\357\273\277EnableGamepad@0;57752;48403 = false // mouse\r\nEnableGamepadHandheld@0;57752;20945 = true\r\n' \
+    > "$dplayers/76561198000000100/g.cod26.1.0.l.txt"
+  [ "$(mw4_inspect_aim_cfg "$dpfx")" = "false" ] || fail "7c expected false for BOM+CRLF profile"
+
+  # Preserved M&K + controller connected + auto -> emits actionable notice + log, does NOT alter config
+  dlog="$tmp/mw4-diag-1.log"
+  dout=$(SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto SIL_INPUT_MONITORING=1 SIL_CONTROLLERS='DualSense(054c:0ce6,USB,tcc=0)' \
+    mw4_log_controller_diagnostics "$dpfx" "$dlog" "input_mon=1 winebus_sdl=1")
+  printf '%s\n' "$dout" | grep -Fq 'EnableGamepad@0=false' || fail "7c missing preserved-M&K notice: $dout"
+  grep -Fq 'aim_mode=auto aim_cfg=false ctrl_connected=1' "$dlog" || fail "7c missing aim_cfg=false in log: $(cat "$dlog")"
+  grep -Fq 'EnableGamepad@0;57752;48403 = false' "$dplayers/76561198000000100/g.cod26.1.0.l.txt" || fail "7c diagnostics modified user config"
+  if printf '%s\n' "$dout" | grep -Fq 'Input Monitoring'; then
+    fail "7c unexpectedly emitted BT TCC warning when input_mon=1"
+  fi
+
+  # Deliberate mouse mode or no controller -> stays quiet on stdout
+  dlog_mk="$tmp/mw4-diag-mk.log"
+  dout_mk=$(SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=mouse SIL_INPUT_MONITORING=1 SIL_CONTROLLERS='DualSense(054c:0ce6,USB,tcc=0)' \
+    mw4_log_controller_diagnostics "$dpfx" "$dlog_mk" "")
+  [ -z "$dout_mk" ] || fail "7c unexpected stdout notice in explicit mouse mode: $dout_mk"
+
+  # BT controller + SIL_INPUT_MONITORING=0 -> emits Input Monitoring warning; USB + SIL_INPUT_MONITORING=0 stays quiet
+  dlog_bt="$tmp/mw4-diag-bt.log"
+  dout_bt=$(SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=controller SIL_INPUT_MONITORING=0 SIL_CONTROLLERS='DualSense(054c:0ce6,BT,tcc=1)' \
+    mw4_log_controller_diagnostics "$dpfx" "$dlog_bt" "")
+  printf '%s\n' "$dout_bt" | grep -Fq 'Input Monitoring' || fail "7c missing BT Input Monitoring warning: $dout_bt"
+  grep -Fq 'SIL_INPUT_MONITORING=0' "$dlog_bt" || fail "7c missing BT TCC log line: $(cat "$dlog_bt")"
+  dout_usb=$(SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=controller SIL_INPUT_MONITORING=0 SIL_CONTROLLERS='DualSense(054c:0ce6,USB,tcc=0)' \
+    mw4_log_controller_diagnostics "$dpfx" "$tmp/mw4-diag-usb.log" "")
+  [ -z "$dout_usb" ] || fail "7c falsely emitted BT TCC warning for wired USB controller: $dout_usb"
+
+  # Second profile true -> mixed; both true -> true
+  mkdir -p "$dplayers/76561198000000200"
+  printf '1\n\nEnableGamepad@0;57752;48403 = true\n' > "$dplayers/76561198000000200/g.cod26.1.0.l.txt"
+  [ "$(mw4_inspect_aim_cfg "$dpfx")" = "mixed" ] || fail "7c expected mixed across false+true profiles"
+  printf '1\n\nEnableGamepad@0;57752;48403 = true\n' > "$dplayers/76561198000000100/g.cod26.1.0.l.txt"
+  [ "$(mw4_inspect_aim_cfg "$dpfx")" = "true" ] || fail "7c expected true when all profiles enabled"
+)
+echo "PASS MW4 controller hardening (Services\\winehid repair, 057e/0337, winexinput/xinput sync, aim_cfg & BT TCC diagnostics)"
 
 echo "ALL crossarch-controllers checks passed"

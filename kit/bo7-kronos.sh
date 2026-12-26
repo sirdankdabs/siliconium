@@ -399,12 +399,42 @@ bo7_snapshot_fresh_defaults() {   # <prefix> [game_pid]
 PERL
 }
 
-bo7_ensure_launcher_exe() {   # <dir>
-  local d=$1
-  [ -d "$d" ] || return 0
-  if [ ! -f "$d/KronosLauncher.exe" ] && [ -f "$kit/payload/bo7/KronosLauncher.exe" ]; then
-    cp -f "$kit/payload/bo7/KronosLauncher.exe" "$d/KronosLauncher.exe"
+bo7_expected_kronos_path() {
+  printf '%s/kronos/KronosLauncher.exe\n' "$home"
+}
+
+bo7_is_regular_nonempty() {   # <path>
+  local p=${1:-}
+  [ -n "$p" ] && [ ! -L "$p" ] && [ -f "$p" ] && [ -s "$p" ]
+}
+
+# Locate user-supplied KronosLauncher.exe without ever following symlinks.
+# Siliconium never bundles KronosLauncher.exe inside the app bundle.
+# Search order:
+#   1. <game_dir>/KronosLauncher.exe (user-placed directly in game folder, case-insensitive)
+#   2. $home/kronos/KronosLauncher.exe (shared Application Support drop-in, case-insensitive)
+bo7_find_launcher_exe() {   # [game_dir]
+  local gdir=${1:-} found="" shared_dir="$home/kronos"
+  if [ -n "$gdir" ] && [ -d "$gdir" ]; then
+    found=$(sil_dx12_find_file_ci "$gdir" "KronosLauncher.exe" 2>/dev/null || true)
+    if [ -n "$found" ] && bo7_is_regular_nonempty "$found"; then
+      printf '%s\n' "$found"
+      return 0
+    fi
   fi
+  if [ -d "$shared_dir" ] && [ ! -L "$shared_dir" ]; then
+    found=$(sil_dx12_find_file_ci "$shared_dir" "KronosLauncher.exe" 2>/dev/null || true)
+    if [ -n "$found" ] && bo7_is_regular_nonempty "$found"; then
+      printf '%s\n' "$found"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+bo7_kronos_missing_error() {
+  printf '%s\n' \
+    "KronosLauncher.exe is not installed yet. Download KronosLauncher.exe from the Kronos Discord server and place it inside your Black Ops 7 folder (or in ~/Library/Application Support/Siliconium/kronos/KronosLauncher.exe), then try again. More information is available in the Siliconium Discord: https://discord.gg/4hpEXFqvNR"
 }
 
 bo7_gptk4_bin() {
@@ -600,14 +630,14 @@ bo7_has_gptk4_crossarch() {
 bo7_resolve_engine() {
   local req="${BO7_ENGINE:-auto}"
   case "$req" in
-    rosetta|native) printf 'rosetta\n' ;;
-    crossarch|arm64)
-      if bo7_has_gptk4_crossarch; then printf 'crossarch\n'; else printf 'rosetta\n'; fi
-      ;;
+    auto|crossarch|arm64|'') ;;
     *)
-      if bo7_has_gptk4_crossarch; then printf 'crossarch\n'; else printf 'rosetta\n'; fi
+      if [ "${1:-}" != "--quiet" ]; then
+        printf '==> Note: Ignoring deprecated BO7_ENGINE=%s (Black Ops 7 is CrossArchitecture-only on macOS 27+).\n' "$req" >&2
+      fi
       ;;
   esac
+  printf 'crossarch\n'
 }
 
 bo7_crossarch_engine_sig() {
@@ -643,27 +673,37 @@ bo7_ensure_crossarch_engine() {
      [ -e "$bo7_crossarch_engine/lib/external/D3DMetal.framework" ] &&
      [ -f "$bo7_crossarch_engine/lib/wine/aarch64-windows/dxgi.dll" ] &&
      [ -f "$bo7_crossarch_engine/lib/wine/aarch64-windows/d3d12core.dll" ] &&
-     { [ ! -f "$bo7_crossarch_engine/lib/wine/aarch64-unix/winebus.so" ] || sil_ca_winebus_has_sdl "$bo7_crossarch_engine"; }; then
+     { [ ! -f "$bo7_crossarch_engine/lib/wine/aarch64-unix/winebus.so" ] || sil_ca_winebus_has_sdl "$bo7_crossarch_engine"; } &&
+     { ! declare -F sil_ca_engine_layout_ok >/dev/null 2>&1 ||
+       sil_ca_engine_layout_ok "$bo7_crossarch_engine" "$home" "${SIL_CA_WINE_VERSION:-wine-macfixes-11.23-build8-macos-arm64}" "$bo7_ca_wine_sha256" "$bo7_ca_overlay"; }; then
     return 0
   fi
 
   dl_cache="$home/cache/bo7-crossarch-downloads"
   tar_file="$dl_cache/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
   mkdir -p "$dl_cache" "$home/cache"
-  tar_file=$(sil_ca_ensure_wine_archive "$tar_file" "" "$bo7_ca_wine_url" "$bo7_ca_wine_sha256" "Downloading Native ARM64 Wine Runtime") ||
-    die "Failed to download or verify signed ARM64 Wine runtime."
-
-  step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine"
   stage=$(mktemp -d "$home/cache/bo7-crossarch-engine.tmp.XXXXXX") || die "Could not create CrossArchitecture staging folder."
   trap 'rm -rf "${stage:-}"' RETURN
-  /usr/bin/tar -xJf "$tar_file" -C "$stage" || die "Failed to extract ARM64 Wine runtime."
-  top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-  [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
+  if declare -F sil_ca_stage_shared_engine >/dev/null 2>&1; then
+    step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine"
+    top=$(sil_ca_stage_shared_engine "$home" "$tar_file" "" "$bo7_ca_wine_url" \
+      "${SIL_CA_WINE_VERSION:-wine-macfixes-11.23-build8-macos-arm64}" "$bo7_ca_wine_sha256" \
+      "$bo7_ca_overlay" "$stage" "Downloading Native ARM64 Wine Runtime") ||
+      die "Failed to download or stage shared ARM64 Wine runtime."
+  else
+    tar_file=$(sil_ca_ensure_wine_archive "$tar_file" "" "$bo7_ca_wine_url" "$bo7_ca_wine_sha256" "Downloading Native ARM64 Wine Runtime") ||
+      die "Failed to download or verify signed ARM64 Wine runtime."
 
-  # Overlay Siliconium's optimized Wine 12 CrossArchitecture modules, preserving stock SDL2 winebus.so when needed.
-  cp -f "$top/lib/wine/aarch64-unix/winebus.so" "$top/lib/wine/aarch64-unix/winebus.so.stock" 2>/dev/null || true
-  /bin/bash "$kit/tools/crossarch-overlay.sh" "$bo7_ca_overlay" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
-  sil_ca_restore_sdl_winebus "$top" "$top/lib/wine/aarch64-unix/winebus.so.stock"
+    step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine"
+    /usr/bin/tar -xJf "$tar_file" -C "$stage" || die "Failed to extract ARM64 Wine runtime."
+    top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+    [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
+
+    # Overlay Siliconium's optimized Wine 12 CrossArchitecture modules, preserving stock SDL2 winebus.so when needed.
+    cp -f "$top/lib/wine/aarch64-unix/winebus.so" "$top/lib/wine/aarch64-unix/winebus.so.stock" 2>/dev/null || true
+    /bin/bash "$kit/tools/crossarch-overlay.sh" "$bo7_ca_overlay" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
+    sil_ca_restore_sdl_winebus "$top" "$top/lib/wine/aarch64-unix/winebus.so.stock"
+  fi
 
   # Link user-imported Apple GPTK 4 frameworks & ARM64 Wine modules (never bundled in Siliconium)
   sil_ca_link_gptk4_runtime "$top" "$bo7_gptk4_dir" || die "Could not stage Apple GPTK 4 CrossArchitecture modules."
@@ -1760,6 +1800,10 @@ REG
   fi
   printf '%s\n' "--- $(date) Black Ops 7 [Native Rosetta 2 + Wine 11.0 + Apple GPTK 4 (${gptk4_ver}) + Bridgeplay FG=${fg_label}] dir=$bo7_dir cod25=$cod25_root res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p metalfx=${D3DM_ENABLE_METALFX}${ctrl_summary:+ ${ctrl_summary}} launcher=${use_launcher}" >> "$bo7_log"
   printf 'session log: %s\n' "$session_log" >> "$bo7_log"
+  case "${BO7_ENGINE:-auto}" in
+    auto|crossarch|arm64|'') ;;
+    *) printf '%s NOTE: Ignoring deprecated BO7_ENGINE=%s (Black Ops 7 is CrossArchitecture-only on macOS 27+).\n' "$(date +%FT%T)" "$BO7_ENGINE" >> "$bo7_log" ;;
+  esac
 
   local rc=0
   if [ "$use_launcher" = 1 ]; then
@@ -1778,7 +1822,7 @@ REG
     # Keep DIRHELPER_USER_DIR_SUFFIX intact on KronosLauncher.exe: it spawns cod25-cod.exe
     # via CreateProcessW, so cod25-cod.exe inherits the isolated Metal shader cache suffix
     # (and D3DMetal scopes shaders.cache under d3dm/<exe>/ separately from the launcher).
-    "$WINELOADER" "Z:${bo7_dir//\//\\}\\KronosLauncher.exe" > "$session_log" 2>&1 || rc=$?
+    "$WINELOADER" "Z:${bo7_dir//\//\\}\\${bo7_launcher_exe_name:-KronosLauncher.exe}" > "$session_log" 2>&1 || rc=$?
     # If Kronos Launcher exits while cod25-cod.exe is still launching or running, keep
     # Randgrid, wineserver, and the displaymode watcher alive until the game finishes.
     local _wait_i=0 _live_cod=""
@@ -2461,6 +2505,10 @@ REG
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
   printf '%s\n' "--- $(date) Black Ops 7 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} + DLSS_FG=${ca_dlss_fg} + Bridgeplay=${fg_label}] dir=$bo7_dir cod25=$cod25_root res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} ffn=${SIL_IR_FLUSH_FRAG_NAN:-def} ov=${D3DM_EXE_OVERRIDE} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} drawables=${WINE_METAL_MAX_DRAWABLES} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} rm=${eff_rm:-off} vram_cap=${eff_vram_cap:-off}${ctrl_summary:+ ${ctrl_summary}} cache=${DIRHELPER_USER_DIR_SUFFIX} launcher=${use_launcher}" >> "$bo7_log"
   printf 'session log: %s\n' "$session_log" >> "$bo7_log"
+  case "${BO7_ENGINE:-auto}" in
+    auto|crossarch|arm64|'') ;;
+    *) printf '%s NOTE: Ignoring deprecated BO7_ENGINE=%s (Black Ops 7 is CrossArchitecture-only on macOS 27+).\n' "$(date +%FT%T)" "$BO7_ENGINE" >> "$bo7_log" ;;
+  esac
 
   bo7_snapshot_fresh_defaults "$bo7_crossarch_prefix" "$$" &
   local rc=0 bo7_attempt=1
@@ -2483,9 +2531,9 @@ REG
       rc=0
       rm -f "$cod25_root/__cod25-cod" "$bo7_dir/__cod25-cod"
       if [ -n "$bo7_ca_dyld" ]; then
-        SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$bo7_ca_dyld" "$wine_bin" "Z:${bo7_dir//\//\\}\\KronosLauncher.exe" >> "$session_log" 2>&1 || rc=$?
+        SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$bo7_ca_dyld" "$wine_bin" "Z:${bo7_dir//\//\\}\\${bo7_launcher_exe_name:-KronosLauncher.exe}" >> "$session_log" 2>&1 || rc=$?
       else
-        "$wine_bin" "Z:${bo7_dir//\//\\}\\KronosLauncher.exe" >> "$session_log" 2>&1 || rc=$?
+        "$wine_bin" "Z:${bo7_dir//\//\\}\\${bo7_launcher_exe_name:-KronosLauncher.exe}" >> "$session_log" 2>&1 || rc=$?
       fi
       local _wait_i=0 _live_cod=""
       while true; do
@@ -2600,19 +2648,27 @@ PERL
   if bo7_has_gptk4_crossarch; then
     ca_state=installed
   fi
-  bo7_active_engine=$(bo7_resolve_engine)
+  bo7_active_engine=$(bo7_resolve_engine --quiet)
   bo7_dd_state=missing
   if ( unset SIL_DEPOTDOWNLOADER_TEST_BIN; SIL_DD_ARCH="arm64" sil_dd_is_installed ); then
     bo7_dd_state=installed
   fi
+  kronos_launcher_state=missing
+  kronos_launcher_path=$(bo7_expected_kronos_path)
+  kronos_found=$(bo7_find_launcher_exe "$dir" 2>/dev/null || true)
+  if [ -n "$kronos_found" ]; then
+    kronos_launcher_state=installed
+    kronos_launcher_path="$kronos_found"
+  fi
 
-  PERL5LIB= PERL5OPT= /usr/bin/perl - "$dir" "$def_dir" "$cached_user" "$has_token" "$bo7_dd_state" "$gptk4_state" "$gptk4_ver" "$ca_state" "$bo7_active_engine" <<'PERL'
+  PERL5LIB= PERL5OPT= /usr/bin/perl - "$dir" "$def_dir" "$cached_user" "$has_token" "$bo7_dd_state" "$gptk4_state" "$gptk4_ver" "$ca_state" "$bo7_active_engine" "$kronos_launcher_state" "$kronos_launcher_path" <<'PERL'
   use strict;
   use warnings;
   use JSON::PP ();
 
   my ($install_dir, $def_dir, $cached_user, $has_token, $dd_state,
-      $gptk4_state, $gptk4_ver, $ca_state, $bo7_active_engine) = @ARGV;
+      $gptk4_state, $gptk4_ver, $ca_state, $bo7_active_engine,
+      $kronos_launcher_state, $kronos_launcher_path) = @ARGV;
 
   my %packs_done;
   my @langs_done;
@@ -2682,6 +2738,8 @@ PERL
   print "has_saved_token=$has_token\n";
   print "depot_downloader=$dd_state\n";
   print "kronos_wine=missing\n";
+  print "kronos_launcher=$kronos_launcher_state\n";
+  print "kronos_launcher_path=$kronos_launcher_path\n";
   print "gptk4=$gptk4_state\n";
   print "gptk4_version=$gptk4_ver\n";
   print "crossarch=$ca_state\n";
@@ -2697,13 +2755,13 @@ gptk-status)
     printf 'gptk4_version=%s\n' "$(bo7_gptk4_installed_version)"
     printf 'gptk4_path=%s\n' "$bo7_gptk4_fw"
     if bo7_has_gptk4_crossarch; then printf 'crossarch=installed\n'; else printf 'crossarch=missing\n'; fi
-    printf 'engine=%s\n' "$(bo7_resolve_engine)"
+    printf 'engine=%s\n' "$(bo7_resolve_engine --quiet)"
   else
     printf 'gptk4=missing\n'
     printf 'gptk4_version=\n'
     printf 'gptk4_path=%s\n' "$bo7_gptk4_fw"
     printf 'crossarch=missing\n'
-    printf 'engine=rosetta\n'
+    printf 'engine=%s\n' "$(bo7_resolve_engine --quiet)"
   fi
   ;;
 
@@ -2732,7 +2790,6 @@ download)
   mkdir -p "$target_dir" || die "Cannot create folder \"$target_dir\". Check permissions and try again."
   bo7_ensure_depotdownloader || die "Could not prepare Kronos Depot Downloader."
   bo7_save_setting "BO7_DIR" "$target_dir"
-  bo7_ensure_launcher_exe "$target_dir"
 
   trap - EXIT TERM INT HUP
   exec /usr/bin/python3 -I "$kit/tools/bo7-depot.py" \
@@ -2749,14 +2806,13 @@ locate)
   [ -n "$target_dir" ] && [ -d "$target_dir" ] || die "Choose an existing Black Ops 7 folder."
   target_dir=$(cd -P -- "$target_dir" 2>/dev/null && pwd -P) || target_dir=${target_dir%/}
   # If the user selected the inner cod25/ folder directly and its parent looks like the BO7 root, link parent
-  if [ "$(basename -- "$target_dir")" = "cod25" ] && [ -f "$(dirname -- "$target_dir")/KronosLauncher.exe" ]; then
+  if [ "$(basename -- "$target_dir")" = "cod25" ] && sil_dx12_find_file_ci "$(dirname -- "$target_dir")" "KronosLauncher.exe" >/dev/null 2>&1; then
     target_dir=$(dirname -- "$target_dir")
   fi
-  if [ ! -d "$target_dir/cod25" ] && [ ! -f "$target_dir/cod25-cod.exe" ] && [ ! -f "$target_dir/KronosLauncher.exe" ] && [ ! -f "$target_dir/.siliconium-bo7-packs.json" ]; then
+  if [ ! -d "$target_dir/cod25" ] && [ ! -f "$target_dir/cod25-cod.exe" ] && ! sil_dx12_find_file_ci "$target_dir" "KronosLauncher.exe" >/dev/null 2>&1 && [ ! -f "$target_dir/.siliconium-bo7-packs.json" ]; then
     die "That folder does not look like a Black Ops 7 installation (expected a cod25/ subfolder or cod25-cod.exe)."
   fi
   bo7_save_setting "BO7_DIR" "$target_dir"
-  bo7_ensure_launcher_exe "$target_dir"
   step "Linked Black Ops 7 folder: $target_dir"
   ;;
 
@@ -2775,8 +2831,32 @@ launch)
   [ -n "$bo7_dir" ] && [ -d "$bo7_dir" ] ||
     die "Black Ops 7 is not downloaded yet. Click Download on Black Ops 7 in Steam Library first."
 
-  bo7_ensure_launcher_exe "$bo7_dir"
-  [ -f "$bo7_dir/KronosLauncher.exe" ] || die "KronosLauncher.exe is missing from $bo7_dir."
+  cod25_root="$bo7_dir"
+  [ -d "$bo7_dir/cod25" ] && cod25_root="$bo7_dir/cod25"
+
+  # Validate user-supplied KronosLauncher.exe BEFORE touching display mode, Game Mode, or Wine.
+  bo7_launcher_exe_name="KronosLauncher.exe"
+  bo7_kronos_src=""
+  bo7_needs_launcher=0
+  bo7_pre_randgrid=""
+  if [ -f "$bo7_dir/Randgrid.sys" ]; then
+    bo7_pre_randgrid="$bo7_dir/Randgrid.sys"
+  elif [ -f "$cod25_root/Randgrid.sys" ]; then
+    bo7_pre_randgrid="$cod25_root/Randgrid.sys"
+  fi
+  if [ "${BO7_USE_LAUNCHER:-1}" = 1 ] || [ ! -f "$cod25_root/cod25-cod.exe" ] || [ ! -f "$cod25_root/XINPUT9_1_0.dll" ] || [ -z "$bo7_pre_randgrid" ]; then
+    bo7_needs_launcher=1
+  fi
+  if [ "$bo7_needs_launcher" = 1 ]; then
+    local_kronos_link=$(/usr/bin/find "$bo7_dir" -mindepth 1 -maxdepth 1 -type l -iname 'KronosLauncher.exe' -print -quit 2>/dev/null || true)
+    if [ -n "$local_kronos_link" ] || [ -L "$bo7_dir/KronosLauncher.exe" ]; then
+      die "Refusing to overwrite symlinked KronosLauncher.exe in \"$bo7_dir\"."
+    fi
+    bo7_kronos_src=$(bo7_find_launcher_exe "$bo7_dir" 2>/dev/null || true)
+    if [ -z "$bo7_kronos_src" ]; then
+      die "$(bo7_kronos_missing_error)"
+    fi
+  fi
 
   # Shared pre-launch checks (sparse cleanup, Carry-Forward guard, shader cache)
   # Run via stock macOS /usr/bin/perl so launching BO7 never requires Xcode CLT.
@@ -2882,24 +2962,31 @@ launch)
   }
 PERL
 
-  cod25_root="$bo7_dir"
-  [ -d "$bo7_dir/cod25" ] && cod25_root="$bo7_dir/cod25"
-
-  # Prefer Native ARM64 CrossArchitecture + Optimized Wine 12 + Metal 4 on macOS 27+ when
-  # CrossArchitecture.framework is imported from GPTK 4; automatically fall back to Native
-  # Rosetta 2 + Wine 11.0 + GPTK 4 on macOS 15-26 or when BO7_ENGINE=rosetta is chosen.
-  active_engine=$(bo7_resolve_engine)
-  if [ "$active_engine" = "crossarch" ]; then
-    bo7_sync_shadercache_dir "$cod25_root" "d3dmetal-crossarch"
-    bo7_launch_crossarch "$bo7_dir" "$cod25_root"
-    exit $?
+  # Black Ops 7 runs exclusively on Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (macOS 27+).
+  bo7_resolve_engine >/dev/null
+  bo7_os_ver=$(bo7_macos_version)
+  bo7_os_maj=$(bo7_macos_major)
+  case "$bo7_os_maj" in ''|*[!0-9]*) bo7_os_maj=0 ;; esac
+  if [ "$bo7_os_maj" -lt 27 ] || ! bo7_has_gptk4_crossarch; then
+    die "Black Ops 7 requires macOS 27+ and Apple GPTK 4 (with CrossArchitecture). Click Setup GPTK 4 on the Black Ops 7 row or in Settings to import the full Apple Developer GPTK 4 .dmg."
   fi
 
-  bo7_has_gptk4_native ||
-    die "Apple Game Porting Toolkit 4 (D3DMetal 4) is required for Call of Duty: Black Ops 7. Click Setup GPTK 4 on the Black Ops 7 row or in Settings to import your Apple Developer GPTK 4 .dmg."
+  # Stage user-supplied KronosLauncher.exe atomically into the game folder when loaded from shared drop-in.
+  if [ "$bo7_needs_launcher" = 1 ]; then
+    existing_kronos=$(sil_dx12_find_file_ci "$bo7_dir" "KronosLauncher.exe" 2>/dev/null || true)
+    if [ -n "$existing_kronos" ] && bo7_is_regular_nonempty "$existing_kronos"; then
+      bo7_launcher_exe_name="${existing_kronos##*/}"
+    else
+      [ ! -L "$bo7_dir" ] || die "Black Ops 7 game folder cannot be a symlink when staging KronosLauncher.exe."
+      [ ! -L "$bo7_dir/KronosLauncher.exe" ] || die "Refusing to overwrite symlinked KronosLauncher.exe in \"$bo7_dir\"."
+      bo7_sync_module "$bo7_kronos_src" "$bo7_dir/KronosLauncher.exe" ||
+        die "Could not stage KronosLauncher.exe into \"$bo7_dir\". Check folder permissions and try again."
+      bo7_launcher_exe_name="KronosLauncher.exe"
+    fi
+  fi
 
-  bo7_sync_shadercache_dir "$cod25_root" "d3dmetal"
-  bo7_launch_native "$bo7_dir" "$cod25_root"
+  bo7_sync_shadercache_dir "$cod25_root" "d3dmetal-crossarch"
+  bo7_launch_crossarch "$bo7_dir" "$cod25_root"
   exit $?
   ;;
 

@@ -421,6 +421,42 @@ printf '%s\n' "$status_out" | grep -qx 'packs=Campaign:missing,Multiplayer:missi
 printf '%s\n' "$status_out" | grep -qx 'langs=spanish_latam'
 printf '%s\n' "$status_out" | grep -qx 'cached_user=active_user'
 printf '%s\n' "$status_out" | grep -qx 'has_saved_token=no'
+printf '%s\n' "$status_out" | grep -qx 'engine=crossarch'
+# Deprecated BO7_ENGINE=rosetta still reports engine=crossarch quietly in status,
+# emits a deprecation notice on normal bo7_resolve_engine calls, and fails closed on launch
+# without CrossArchitecture or on macOS < 27 (never falling back to Rosetta 2).
+status_dep_err="$tmp/status-dep.err"
+status_dep=$(PATH="$no_py_bin:$PATH" SIL_HOME="$status_home" BO7_DIR="$status_game" BO7_ENGINE=rosetta \
+  /bin/bash "$kit/bo7-kronos.sh" status 2>"$status_dep_err")
+printf '%s\n' "$status_dep" | grep -qx 'engine=crossarch'
+test ! -s "$status_dep_err"
+gptk_missing_out=$(PATH="$no_py_bin:$PATH" SIL_HOME="$status_home" BO7_ENGINE=rosetta \
+  /bin/bash "$kit/bo7-kronos.sh" gptk-status 2>"$status_dep_err")
+printf '%s\n' "$gptk_missing_out" | grep -qx 'gptk4=missing'
+printf '%s\n' "$gptk_missing_out" | grep -qx 'engine=crossarch'
+test ! -s "$status_dep_err"
+printf 'stub\n' > "$status_game/KronosLauncher.exe"
+mkdir -p "$status_home/cache/gptk4/D3DMetal.framework/Versions/A" \
+  "$status_home/cache/gptk4/external" "$status_home/cache/gptk4/wine/x86_64-windows"
+printf 'D3DMetal-4.0b4\n' > "$status_home/cache/gptk4/VERSION"
+printf 'stub\n' > "$status_home/cache/gptk4/D3DMetal.framework/Versions/A/D3DMetal"
+printf 'stub\n' > "$status_home/cache/gptk4/external/libd3dshared.dylib"
+printf 'stub\n' > "$status_home/cache/gptk4/wine/x86_64-windows/d3d12.dll"
+if SIL_HOME="$status_home" BO7_DIR="$status_game" BO7_OS_VERSION=27.3 BO7_ENGINE=rosetta \
+     /bin/bash "$kit/bo7-kronos.sh" launch >"$tmp/bo7-noca.out" 2>&1; then
+  echo "FAIL: bo7-kronos.sh launch should fail closed without CrossArchitecture.framework" >&2
+  exit 1
+fi
+grep -Fq 'Ignoring deprecated BO7_ENGINE=rosetta' "$tmp/bo7-noca.out"
+grep -Fq 'Black Ops 7 requires macOS 27+ and Apple GPTK 4 (with CrossArchitecture)' "$tmp/bo7-noca.out"
+test ! -e "$status_home/prefix-bo7-native"
+if SIL_HOME="$status_home" BO7_DIR="$status_game" BO7_OS_VERSION=26.4 \
+     /bin/bash "$kit/bo7-kronos.sh" launch >"$tmp/bo7-pre27.out" 2>&1; then
+  echo "FAIL: bo7-kronos.sh launch should fail closed on macOS < 27" >&2
+  exit 1
+fi
+grep -Fq 'Black Ops 7 requires macOS 27+ and Apple GPTK 4 (with CrossArchitecture)' "$tmp/bo7-pre27.out"
+test ! -e "$status_home/prefix-bo7-native"
 
 # Verify bo7_snapshot_fresh_defaults works under shadowed failing python3 & respects .sil-bo7-native-preset-v5
 sed -n '/^bo7_snapshot_fresh_defaults() {/,/^}/p' "$kit/bo7-kronos.sh" > "$tmp/snap.sh"
@@ -860,3 +896,56 @@ EOF
   test -d "$bo7_dd_xdg"
 '
 echo "PASS BO7 DepotDownloader consolidated onto verified depotdownloader.sh (SHA-256 reuse, HTTPS-only redirects, zero unverified quarantine removal, test-bin isolated)"
+
+# 7. User-supplied KronosLauncher.exe (never bundled in Siliconium):
+#    - kit/payload/bo7/KronosLauncher.exe must never exist
+#    - launch fails fast before Wine/GPTK when missing (even if a fake file exists in kit/payload/bo7)
+#    - status reports kronos_launcher=missing|installed cleanly without python3
+#    - symlinked KronosLauncher.exe in game dir is rejected
+#    - shared $SIL_HOME/kronos/KronosLauncher.exe drop-in is discovered cleanly
+test ! -e "$kit/payload/bo7/KronosLauncher.exe"
+test ! -L "$kit/payload/bo7/KronosLauncher.exe"
+k_kit="$tmp/kronos-kit"
+mkdir -p "$k_kit/tools" "$k_kit/payload/bo7"
+cp "$kit/bo7-kronos.sh" "$k_kit/"
+cp "$kit/tools/migrate.sh" "$kit/tools/dx12-common.sh" "$kit/tools/dx12-display.sh" \
+   "$kit/tools/crossarch-engine.sh" "$kit/tools/dl-progress.sh" "$kit/tools/depotdownloader.sh" "$k_kit/tools/"
+[ -f "$kit/tools/crossarch-controllers.sh" ] && cp "$kit/tools/crossarch-controllers.sh" "$k_kit/tools/"
+chmod +x "$k_kit/bo7-kronos.sh"
+printf 'fake-bundled-kronos' > "$k_kit/payload/bo7/KronosLauncher.exe"
+k_home="$tmp/kronos-home"
+k_game="$tmp/kronos-bo7"
+mkdir -p "$k_home" "$k_game/cod25"
+printf 'cod25' > "$k_game/cod25/cod25-cod.exe"
+st_k_miss=$(PATH="$no_py_bin:$PATH" SIL_HOME="$k_home" BO7_DIR="$k_game" /bin/bash "$k_kit/bo7-kronos.sh" status)
+printf '%s\n' "$st_k_miss" | grep -qx 'kronos_launcher=missing'
+if SIL_HOME="$k_home" BO7_DIR="$k_game" BO7_OS_VERSION=27.3 /bin/bash "$k_kit/bo7-kronos.sh" launch >"$tmp/bo7-k-miss.out" 2>&1; then
+  echo "FAIL: bo7-kronos.sh launch should fail when user-supplied KronosLauncher.exe is missing (must ignore kit/payload/bo7)" >&2
+  exit 1
+fi
+grep -Fq "KronosLauncher.exe is not installed yet" "$tmp/bo7-k-miss.out"
+grep -Fq "Kronos Discord server" "$tmp/bo7-k-miss.out"
+grep -Fq "https://discord.gg/4hpEXFqvNR" "$tmp/bo7-k-miss.out"
+grep -Fq "Siliconium/kronos/KronosLauncher.exe" "$tmp/bo7-k-miss.out"
+test ! -e "$k_game/KronosLauncher.exe"
+# Symlinked KronosLauncher.exe in game dir must be rejected
+printf 'external' > "$tmp/ext-kronos.exe"
+ln -s "$tmp/ext-kronos.exe" "$k_game/kronoslauncher.exe"
+if SIL_HOME="$k_home" BO7_DIR="$k_game" BO7_OS_VERSION=27.3 /bin/bash "$k_kit/bo7-kronos.sh" launch >"$tmp/bo7-k-sym.out" 2>&1; then
+  echo "FAIL: symlinked KronosLauncher.exe in game dir must be rejected" >&2
+  exit 1
+fi
+grep -Fq "Refusing to overwrite symlinked KronosLauncher.exe" "$tmp/bo7-k-sym.out"
+rm -f "$k_game/kronoslauncher.exe"
+# Shared drop-in $SIL_HOME/kronos/KronosLauncher.exe is detected cleanly by status (zero python3)
+mkdir -p "$k_home/kronos"
+printf 'user-kronos-shared' > "$k_home/kronos/KronosLauncher.exe"
+st_k_shared=$(PATH="$no_py_bin:$PATH" SIL_HOME="$k_home" BO7_DIR="$k_game" /bin/bash "$k_kit/bo7-kronos.sh" status)
+printf '%s\n' "$st_k_shared" | grep -qx 'kronos_launcher=installed'
+printf '%s\n' "$st_k_shared" | grep -qx "kronos_launcher_path=$k_home/kronos/KronosLauncher.exe"
+# Game-folder placement takes precedence over shared drop-in
+printf 'user-kronos-local' > "$k_game/KronosLauncher.exe"
+st_k_local=$(PATH="$no_py_bin:$PATH" SIL_HOME="$k_home" BO7_DIR="$k_game" /bin/bash "$k_kit/bo7-kronos.sh" status)
+printf '%s\n' "$st_k_local" | grep -qx 'kronos_launcher=installed'
+printf '%s\n' "$st_k_local" | grep -qx "kronos_launcher_path=$k_game/KronosLauncher.exe"
+echo "PASS BO7 requires user-supplied KronosLauncher.exe (zero bundled payload, Discord guidance, symlink guard, shared drop-in)"

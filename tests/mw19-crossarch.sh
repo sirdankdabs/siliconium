@@ -5,19 +5,28 @@ kit=${KIT:-"$(cd "$(dirname "$0")/../kit" && pwd)"}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/mw19-graphics.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 sed -n \
-  '/^mw19_macos_version() {/,/^}/p; /^mw19_macos_is_at_least_27_3() {/,/^}/p; /^mw19_gptk4_compare_4_0b4() {/,/^}/p; /^mw19_warn_gptk4_compat() {/,/^}/p; /^mw19_resolve_engine() {/,/^}/p; /^mw19_start_ca_wineserver() {/,/^}/p; /^mw19_stop_wineserver() {/,/^}/p; /^mw19_crossarch_metal() {/,/^}/p; /^mw19_rosetta_metal() {/,/^}/p' \
+  '/^die() {/p; /^mw19_macos_major() {/,/^}/p; /^mw19_macos_version() {/,/^}/p; /^mw19_macos_is_at_least_27_3() {/,/^}/p; /^mw19_gptk4_compare_4_0b4() {/,/^}/p; /^mw19_warn_gptk4_compat() {/,/^}/p; /^mw19_resolve_engine() {/,/^}/p; /^mw19_check_platform() {/,/^}/p; /^mw19_start_ca_wineserver() {/,/^}/p; /^mw19_stop_wineserver() {/,/^}/p; /^mw19_crossarch_metal() {/,/^}/p; /^mw19_rosetta_metal() {/,/^}/p' \
   "$kit/mw19.sh" > "$tmp/functions.sh"
 . "$tmp/functions.sh"
 mw19_has_gptk4_crossarch() { return 0; }
-test "$(MW19_ENGINE=auto mw19_resolve_engine)" = rosetta
+test "$(MW19_ENGINE=auto mw19_resolve_engine)" = crossarch
 test "$(mw19_steam_mode=1 MW19_ENGINE=auto mw19_resolve_engine)" = crossarch
-test "$(mw19_steam_mode=1 MW19_ENGINE=rosetta mw19_resolve_engine)" = rosetta
-test "$(MW19_ENGINE=rosetta mw19_resolve_engine)" = rosetta
+test "$(mw19_steam_mode=1 MW19_ENGINE=rosetta mw19_resolve_engine 2>"$tmp/dep-steam.err")" = crossarch
+grep -Fq 'Ignoring deprecated MW19_ENGINE=rosetta' "$tmp/dep-steam.err"
+test "$(MW19_ENGINE=rosetta mw19_resolve_engine 2>"$tmp/dep-own.err")" = crossarch
+grep -Fq 'Ignoring deprecated MW19_ENGINE=rosetta' "$tmp/dep-own.err"
+test "$(MW19_ENGINE=rosetta mw19_resolve_engine --quiet 2>"$tmp/dep-quiet.err")" = crossarch
+test ! -s "$tmp/dep-quiet.err"
 test "$(MW19_ENGINE=arm64 mw19_resolve_engine)" = crossarch
+MW19_MACOS_VERSION=27.3 mw19_check_platform
+if (MW19_MACOS_VERSION=26.4 mw19_check_platform) 2>"$tmp/pre27.err"; then exit 1; fi
+grep -Fq 'requires macOS 27 or newer for Wine ARM64 CrossArchitecture' "$tmp/pre27.err"
 mw19_has_gptk4_crossarch() { return 1; }
-test "$(mw19_steam_mode=1 MW19_ENGINE=auto mw19_resolve_engine)" = rosetta
-test "$(MW19_ENGINE=crossarch mw19_resolve_engine)" = rosetta
-echo 'PASS MW19 ARM64 selection, Steam CrossArch default, and Rosetta fallback'
+test "$(mw19_steam_mode=1 MW19_ENGINE=auto mw19_resolve_engine)" = crossarch
+test "$(MW19_ENGINE=crossarch mw19_resolve_engine)" = crossarch
+if (MW19_MACOS_VERSION=27.3 mw19_check_platform) 2>"$tmp/noca.err"; then exit 1; fi
+grep -Fq 'requires macOS 27+ and Apple Game Porting Toolkit 4 (with CrossArchitecture)' "$tmp/noca.err"
+echo 'PASS MW19 CrossArch-only selection (Own Files + Steam), deprecated MW19_ENGINE=rosetta notice, and fail-closed platform gate'
 (
   sed -n '/^die() {/p; /^mw19_crossarch_result() {/,/^}/p' "$kit/mw19.sh" > "$tmp/result.sh"
   . "$tmp/result.sh"

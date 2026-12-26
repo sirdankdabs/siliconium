@@ -1,13 +1,19 @@
 --- a/src/iw-pad.cpp
 +++ b/src/iw-pad.cpp
-@@ -1173,6 +1173,13 @@
+@@ -1173,6 +1173,19 @@
  }
  
  const char* binding_of(int k);
 +// T4 x86 has two binding slots at offsets 8 and 12 in each 16-byte key.
-+// Treat any occupied secondary slot as the player's vehicle binding.
++// Return the secondary command string so layout changes replace only managed
++// vehicle binds and never overwrite custom player secondary bindings.
++const char* waw_secondary_of(int k) {
++  uint32_t p = *at<uint32_t*>(g->keyBindStr + k * g->keyStride + 4);
++  return p ? reinterpret_cast<const char*>(uintptr_t(p)) : nullptr;
++}
 +bool waw_has_secondary(int k) {
-+  return *at<uint32_t*>(g->keyBindStr + k * g->keyStride + 4) != 0;
++  const char* s = waw_secondary_of(k);
++  return s && *s;
 +}
 +#include "iw-pad-waw-buttons.hpp"
 +

@@ -13,7 +13,7 @@ stage=${top%/*}
 version=$(SYSTEM_VERSION_COMPAT=0 /usr/bin/sw_vers -productVersion)
 major=${version%%.*}
 [[ $major =~ ^[0-9]+$ && $major -ge 27 ]] || fail "requires macOS 27 or newer"
-[[ ${stage##*/} == *-crossarch-engine.tmp.?????? && ! -L $stage &&
+[[ ( ${stage##*/} == *-crossarch-engine.tmp.?????? || ${stage##*/} == crossarch-base-*.tmp.?????? ) && ! -L $stage &&
    ${top##*/} != . && ${top##*/} != .. && -d $top && ! -L $top ]] ||
   fail "expected a temporary CrossArchitecture engine"
 [[ -f $overlay && ! -L $overlay ]] || fail "missing overlay"

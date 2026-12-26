@@ -131,7 +131,7 @@ struct BO7DownloadSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Black Ops 7 · Kronos Depot Downloader")
                     .font(.system(size: 16, weight: .bold))
-                Text("Siliconium links the downloaded files to Kronos Launcher automatically.")
+                Text("Downloads your Black Ops 7 files automatically. Place KronosLauncher.exe inside your Black Ops 7 folder to launch.")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -711,14 +711,20 @@ struct BO7DownloadSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Spacer()
                 if status.installed {
-                    if status.gptk4Installed {
+                    let bo7MacOS27 = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+                    let bo7CrossArchReady = bo7MacOS27 && (status.crossArchInstalled || state.snapshot.coldWarCrossArchKit)
+                    if bo7CrossArchReady {
                         Button {
                             dismiss()
-                            state.playBO7Kronos()
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(250))
+                                guard state.bo7Download == nil else { return }
+                                state.playBO7Kronos()
+                            }
                         } label: {
                             Label("Play Black Ops 7", systemImage: "play.fill")
                         }
-                        .disabled(state.running != nil || state.progress != nil)
+                        .disabled(state.running != nil || state.progress != nil || isDownloading)
                     } else {
                         Button {
                             dismiss()
@@ -730,7 +736,7 @@ struct BO7DownloadSheet: View {
                             Label("Import GPTK 4…", systemImage: "shippingbox.and.arrow.backward.fill")
                         }
                         .tint(.orange)
-                        .disabled(state.running != nil || state.progress != nil)
+                        .disabled(!bo7MacOS27 || state.running != nil || state.progress != nil)
                     }
                 }
                 if !allCoreInstalled || revalidate || selectedPackId.hasPrefix("lang:") {
@@ -809,41 +815,33 @@ struct BO7GPTK4Card: View {
     @EnvironmentObject var state: AppState
     var compact: Bool = false
     var gameLabel: String = "Black Ops 7"
-    var requiresCrossArch: Bool = false
+    var requiresCrossArch: Bool = true
 
     @AppStorage("bo7GPTK4TrashDMG") private var trashAfterImport: Bool = true
     @State private var isDropTargeted: Bool = false
     @State private var confirmRemoval = false
 
     private var isBO7: Bool { gameLabel == "Black Ops 7" }
-    private var isMW4: Bool { gameLabel == "Call of Duty: Modern Warfare 4" }
-    private var isBO6: Bool { gameLabel == "Call of Duty: Black Ops 6" }
-    private var isCrossArchOwn: Bool { requiresCrossArch || isMW4 || isBO6 }
-    private var isIW8: Bool { !isBO7 && !isCrossArchOwn }
+    private var isMW19: Bool { gameLabel == "Call of Duty: Modern Warfare" }
     private var installed: Bool {
-        if isCrossArchOwn { return state.bo7Status.gptk4Installed || state.snapshot.coldWarCrossArchKit }
-        if isBO7 { return state.bo7Status.gptk4Installed }
-        return state.snapshot.iw8NativeKit || state.snapshot.iw8CrossArchKit
+        if isBO7 { return state.bo7Status.gptk4Installed || state.snapshot.coldWarCrossArchKit }
+        if isMW19 { return state.bo7Status.gptk4Installed || state.snapshot.iw8CrossArchKit }
+        return state.bo7Status.gptk4Installed || state.snapshot.coldWarCrossArchKit
     }
     private var versionText: String {
         state.bo7Status.gptk4Version.isEmpty ? "D3DMetal 4" : state.bo7Status.gptk4Version
     }
     private var hasRequiredCrossArch: Bool {
-        isCrossArchOwn ? state.snapshot.coldWarCrossArchKit : state.bo7Status.crossArchInstalled
+        if isBO7 { return state.bo7Status.crossArchInstalled || state.snapshot.coldWarCrossArchKit }
+        if isMW19 { return state.snapshot.iw8CrossArchKit }
+        return state.snapshot.coldWarCrossArchKit
     }
-    private var missingCrossArchForOwn: Bool { isCrossArchOwn && installed && !hasRequiredCrossArch }
+    private var missingCrossArchForOwn: Bool { installed && !hasRequiredCrossArch }
     private var installedDescription: String {
         if missingCrossArchForOwn {
-            return "\(gameLabel) needs CrossArchitecture. Import the full GPTK 4 disk image on macOS 27 or later."
+            return "\(gameLabel) requires CrossArchitecture. Import the full GPTK 4 disk image on macOS 27 or later."
         }
-        if isIW8 {
-            return state.snapshot.iw8NativeKit
-                ? "Supports Metal 4 on macOS 27 or later and Metal 3 on earlier versions."
-                : "Only experimental CrossArch is available. Import the full GPTK 4 disk image to use Rosetta 2."
-        }
-        return hasRequiredCrossArch
-            ? "Wine 12 ARM64, CrossArchitecture and Metal 4 are available for \(gameLabel)."
-            : "Rosetta 2 is available. To enable CrossArchitecture and Metal 4, import the full GPTK 4 disk image on macOS 27 or later."
+        return "Wine 12 ARM64, CrossArchitecture and Metal 4 are available for \(gameLabel)."
     }
 
     var body: some View {
@@ -965,9 +963,7 @@ struct BO7GPTK4Card: View {
                             .foregroundStyle(isDropTargeted ? Color.accentColor : .orange)
                         Text(isDropTargeted ? "Drop to import GPTK 4" : "Drop the GPTK 4 disk image here")
                             .font(.system(size: 12, weight: .semibold))
-                        Text(isCrossArchOwn ? "\(gameLabel) needs the full .dmg with CrossArchitecture and macOS 27 or later."
-                                            : (isIW8 ? "Use the full disk image to include the Wine modules and D3DMetal 4."
-                                                     : "For CrossArchitecture, use the full .dmg. You can also import the evaluation environment or D3DMetal.framework."))
+                        Text("\(gameLabel) requires the full .dmg with CrossArchitecture and macOS 27 or later.")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -1067,7 +1063,7 @@ struct BO7GPTK4SetupSheet: View {
             let short = ownTitle.title.replacingOccurrences(of: "Call of Duty: ", with: "")
             return "\(short) · D3DMetal 4 and CrossArchitecture"
         }
-        return "Black Ops 7 · D3DMetal 4"
+        return "Black Ops 7 · D3DMetal 4 and CrossArchitecture"
     }
 
     var body: some View {
@@ -1085,7 +1081,7 @@ struct BO7GPTK4SetupSheet: View {
                 Spacer(minLength: 0)
             }
 
-            let card = BO7GPTK4Card(gameLabel: ownTitle?.title ?? "Black Ops 7", requiresCrossArch: ownTitle != nil)
+            let card = BO7GPTK4Card(gameLabel: ownTitle?.title ?? "Black Ops 7", requiresCrossArch: true)
             if state.bo7GPTK4Error != nil {
                 // Import errors can include multiple lines of tool output.
                 ScrollView { card }
@@ -1099,10 +1095,15 @@ struct BO7GPTK4SetupSheet: View {
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                if ownTitle == nil && state.bo7Status.installed && state.bo7Status.gptk4Installed {
+                if ownTitle == nil && state.bo7Status.installed
+                    && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+                    && (state.bo7Status.crossArchInstalled || state.snapshot.coldWarCrossArchKit) {
                     Button {
                         dismiss()
-                        state.playBO7Kronos()
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(250))
+                            state.playBO7Kronos()
+                        }
                     } label: {
                         Label("Play Black Ops 7", systemImage: "play.fill")
                     }
@@ -1114,5 +1115,457 @@ struct BO7GPTK4SetupSheet: View {
         .padding(22)
         .frame(width: 560)
         .onAppear { state.refreshBO7Status() }
+    }
+}
+
+/// Sidebar Game Client tab for Call of Duty: Black Ops 7 (Kronos Launcher).
+/// Uses the same card, missing-client banner, Discord card, and content-list layout
+/// as Black Ops 6 (`BO6T10ModTabView`), while staying synced with Steam Library's
+/// Kronos Depot Downloader.
+struct BO7KronosShortcutView: View {
+    @EnvironmentObject var state: AppState
+    @State private var importError: String? = nil
+
+    private var status: AppState.BO7Status { state.bo7Status }
+    private var isDownloading: Bool { state.bo7Download != nil }
+    private var bo7Title: SteamTitle {
+        SteamTitle.catalog.first { $0.isBO7Kronos } ?? SteamTitle.catalog.last!
+    }
+
+    private var bo7FolderURL: URL? {
+        status.folder.isEmpty ? state.bo7GameFolder() : URL(fileURLWithPath: status.folder)
+    }
+
+    private var activeKronosPath: String? {
+        state.kronosLauncherPath(for: bo7FolderURL)
+    }
+
+    private var clientConflictDetail: String? {
+        state.userClientConflictDetail(for: .kronos, in: bo7FolderURL)
+    }
+
+    private var bo7MacOS27: Bool {
+        ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+    }
+
+    private var bo7CrossArchReady: Bool {
+        bo7MacOS27 && (status.crossArchInstalled || state.snapshot.coldWarCrossArchKit)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if let dl = state.bo7Download {
+                downloadingCard(dl)
+            } else if status.installed {
+                installedCard
+            } else {
+                notDownloadedCard
+            }
+
+            if status.installed && state.bo7RequiresKronosLauncher(in: bo7FolderURL) && activeKronosPath == nil {
+                missingKronosBanner(folder: bo7FolderURL)
+            }
+
+            if let err = importError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .padding(.top, 1)
+                    Text(err)
+                        .font(.system(size: 11.5))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button { importError = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .accessibilityLabel("Dismiss import error")
+                }
+                .padding(10)
+                .background(Color.red.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.red.opacity(0.38), lineWidth: 1))
+            }
+
+            Divider()
+
+            aboutSection
+        }
+        .foregroundStyle(.white)
+        .onAppear {
+            state.refreshBO7Status()
+            state.refreshSteamStorage()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            state.refreshBO7Status()
+        }
+        .sheet(isPresented: $state.showBO7DownloadSheet) {
+            BO7DownloadSheet().environmentObject(state)
+        }
+        .sheet(isPresented: $state.showBO7GPTK4Sheet) {
+            BO7GPTK4SetupSheet().environmentObject(state)
+        }
+    }
+
+    private func missingKronosBanner(folder: URL?) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.orange)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("KronosLauncher.exe not detected yet")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.orange)
+                Text("Download KronosLauncher.exe from the Kronos Discord server and place it inside your Black Ops 7 game folder (or in ~/Library/Application Support/Siliconium/kronos/KronosLauncher.exe) before launching. More information is available in the Siliconium Discord.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .fixedSize(horizontal: false, vertical: true)
+                if let conflict = clientConflictDetail, !conflict.isEmpty {
+                    Text(conflict)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    if let folder {
+                        Button("Open Game Folder") {
+                            NSWorkspace.shared.open(folder)
+                        }
+                        .buttonStyle(.bordered).tint(.orange)
+                        .controlSize(.small)
+                    }
+                    Button("Import KronosLauncher.exe…") {
+                        importError = nil
+                        switch state.promptImportUserClient(for: .kronos, into: folder) {
+                        case .success:
+                            importError = nil
+                        case .failure(let err):
+                            let msg = err.localizedDescription
+                            if !msg.isEmpty { importError = msg }
+                        }
+                    }
+                    .buttonStyle(.bordered).tint(.white)
+                    .controlSize(.small)
+                    Button("Siliconium Discord") {
+                        state.openDiscord()
+                    }
+                    .buttonStyle(.bordered).tint(.white)
+                    .controlSize(.small)
+                }
+                .padding(.top, 2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
+    }
+
+    private var aboutSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("About Kronos Launcher", systemImage: "play.rectangle.fill")
+                    .font(.headline)
+                Text("Kronos Launcher runs your Steam Library installation of Call of Duty: Black Ops 7 on Wine 12 ARM64 CrossArchitecture with Apple GPTK 4 on macOS 27 or later. Siliconium does not bundle third-party clients: place KronosLauncher.exe from the Kronos Discord server inside your Black Ops 7 game folder (or in ~/Library/Application Support/Siliconium/kronos/KronosLauncher.exe).")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.84))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "bubble.left.and.bubble.right.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Color(red: 0.45, green: 0.65, blue: 1.0))
+                    .frame(width: 22)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(UserClientRequirement.kronos.discordInfoText)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                    Link(UserClientRequirement.siliconiumDiscordURLString,
+                         destination: UserClientRequirement.siliconiumDiscordURL)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.55, green: 0.78, blue: 1.0))
+                }
+                Spacer(minLength: 8)
+                Button("Siliconium Discord") {
+                    state.openDiscord()
+                }
+                .buttonStyle(.bordered).tint(.white)
+                .controlSize(.small)
+            }
+            .padding(12)
+            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.12), lineWidth: 1))
+
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Available Content Packs", systemImage: "checklist")
+                    .font(.system(size: 13, weight: .semibold))
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(BO7Pack.corePacks) { pack in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(pack.title)
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.95))
+                                .frame(width: 112, alignment: .leading)
+                            Text(pack.subtitle)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.white.opacity(0.80))
+                            if pack.id == "warzone" {
+                                Text("May crash")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.orange.opacity(0.95))
+                                    .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                    .background(Color.orange.opacity(0.16), in: Capsule())
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+                Text("14 additional language packs are also available in Kronos Depot Downloader. Downloads are shared with Steam Library.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.62))
+                    .padding(.top, 2)
+            }
+            .padding(14)
+            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.10), lineWidth: 1))
+        }
+    }
+
+    private var installedHeaderTitle: String {
+        if status.everythingInstalled {
+            return "Detected from Steam Library (All Packs)"
+        }
+        if status.installedCorePackCount > 0 {
+            return "Detected from Steam Library (\(status.installedCorePackCount)/4 packs)"
+        }
+        return "Detected from Steam Library"
+    }
+
+    private var installedCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.seal.fill")
+                    .foregroundStyle(Color(red: 0.30, green: 0.82, blue: 0.48))
+                Text(installedHeaderTitle)
+                    .font(.system(size: 13.5, weight: .semibold))
+                Spacer()
+                if !status.folder.isEmpty,
+                   let driveName = state.steamStorageLabel(for: status.folder) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "externaldrive.fill").font(.system(size: 9))
+                        Text(driveName).font(.system(size: 10.5, weight: .medium)).lineLimit(1)
+                    }
+                    .foregroundStyle(.white.opacity(0.80))
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(.white.opacity(0.12), in: Capsule())
+                }
+                if let kronosPath = activeKronosPath {
+                    Label("KronosLauncher.exe ready", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.30, green: 0.82, blue: 0.48))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Color.green.opacity(0.16), in: Capsule())
+                        .help(kronosPath)
+                }
+            }
+
+            if let folder = bo7FolderURL {
+                HStack(spacing: 6) {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.65))
+                    Text(folder.path)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(folder.path)
+                }
+            }
+
+            if !status.orderedParts.isEmpty || !status.installedLanguages.isEmpty {
+                WrappingRow(spacing: 5, lineSpacing: 5) {
+                    ForEach(status.orderedParts, id: \.name) { part in
+                        PartChip(name: part.name, state: part.state)
+                    }
+                    if !status.installedLanguages.isEmpty {
+                        Text("+\(status.installedLanguages.count) Lang")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(Color(red: 0.76, green: 0.70, blue: 1).opacity(0.25), in: Capsule())
+                    }
+                }
+            }
+
+            if !bo7MacOS27 {
+                Label("Black Ops 7 requires macOS 27 or later with Apple GPTK 4 (CrossArchitecture).", systemImage: "exclamationmark.triangle.fill")
+                    .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 12) {
+                if bo7MacOS27 && !bo7CrossArchReady {
+                    BigButton(title: "Import GPTK 4…", symbol: "shippingbox.and.arrow.backward.fill", primary: true) {
+                        state.refreshBO7Status()
+                        state.showBO7GPTK4Sheet = true
+                    }
+                    .disabled(state.running != nil || state.progress != nil)
+                } else {
+                    BigButton(title: "Play Black Ops 7", symbol: "play.fill", primary: true) {
+                        state.playBO7Kronos()
+                    }
+                    .disabled(!bo7CrossArchReady || state.running != nil || state.progress != nil || isDownloading)
+                }
+
+                BigButton(title: "Settings", symbol: "slider.horizontal.3", outlined: true) {
+                    state.steamSettingsTarget = SteamSettingsTarget(
+                        id: "bo7",
+                        title: bo7Title.title,
+                        isOffline: false,
+                        folderPath: status.folder.isEmpty ? nil : status.folder
+                    )
+                }
+                .help("Black Ops 7 settings")
+
+                if state.runningBO7 {
+                    Button { state.stop() } label: { Label("Stop the game", systemImage: "stop.fill") }
+                        .buttonStyle(.bordered).tint(.white)
+                }
+            }
+
+            WrappingRow(spacing: 10, lineSpacing: 8) {
+                let target = LaunchTarget(source: .steam, gameId: "bo7", modeId: "kronos")
+                Menu {
+                    Button("Create App Shortcut…") { ShortcutCreator.promptCreateApp(for: target, state: state) }
+                    Button("Copy Launch Link") { ShortcutCreator.copyLink(for: target, state: state) }
+                } label: {
+                    Label("Shortcut", systemImage: "arrow.up.forward.app")
+                }
+                .fixedSize()
+
+                Button(status.everythingInstalled ? "Manage Packs…" : "Download More…") {
+                    state.refreshBO7Status()
+                    state.showBO7DownloadSheet = true
+                }
+                .disabled(state.running != nil || state.progress != nil)
+
+                Button("Change Folder…") {
+                    state.locateBO7Folder()
+                }
+                .disabled(state.running != nil || state.progress != nil)
+                .help("Locate an existing Call of Duty: Black Ops 7 game folder.")
+
+                if let folder = bo7FolderURL {
+                    Button("Open Game Folder") {
+                        NSWorkspace.shared.open(folder)
+                    }
+                }
+
+                Button("Steam Library") { state.goTo = .steam }
+            }
+        }
+        .padding(18)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func downloadingCard(_ dl: AppState.BO7DownloadProgress) -> some View {
+        let depotPct = dl.displayDepotPercent
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("Downloading \(dl.packTitle) in Steam Library…")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                if dl.depotTotal > 0 {
+                    Text(depotPct > 0
+                         ? String(format: "Depot %d/%d · %.1f%%", max(1, dl.depotIndex), dl.depotTotal, depotPct)
+                         : "Depot \(max(1, dl.depotIndex))/\(dl.depotTotal)")
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.78))
+                }
+            }
+            if dl.depotTotal > 0 && depotPct > 0 {
+                ProgressView(value: depotPct, total: 100)
+                    .progressViewStyle(.linear)
+                    .tint(Color(red: 0.96, green: 0.48, blue: 0.16))
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(Color(red: 0.96, green: 0.48, blue: 0.16))
+            }
+            Text(state.bo7AuthPrompt != nil ? "Choose Sign In to continue the download." : dl.currentFile)
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.7))
+                .lineLimit(1).truncationMode(.middle)
+            HStack(spacing: 12) {
+                BigButton(
+                    title: state.bo7AuthPrompt != nil ? "Sign In…" : "Show Progress…",
+                    symbol: state.bo7AuthPrompt != nil ? "qrcode.viewfinder" : "arrow.down.circle",
+                    primary: true
+                ) {
+                    state.showBO7DownloadSheet = true
+                }
+                Button("Cancel", role: .destructive) { state.cancelBO7Download() }
+                    .buttonStyle(.bordered).tint(.red)
+            }
+        }
+        .padding(18)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var notDownloadedCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 22))
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Black Ops 7 is not downloaded yet")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("Download Black Ops 7 using Kronos Depot Downloader or locate an existing folder, then place KronosLauncher.exe from the Kronos Discord server inside it to play.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if !bo7MacOS27 {
+                Label("Black Ops 7 requires macOS 27 or later with Apple GPTK 4 (CrossArchitecture).", systemImage: "exclamationmark.triangle.fill")
+                    .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 12) {
+                BigButton(title: "Download Black Ops 7…", symbol: "arrow.down.circle.fill", primary: true) {
+                    state.refreshBO7Status()
+                    state.showBO7DownloadSheet = true
+                }
+                .disabled(state.running != nil || state.progress != nil)
+
+                BigButton(title: "Steam Library", symbol: "cart.fill", outlined: true) {
+                    state.goTo = .steam
+                }
+            }
+
+            WrappingRow(spacing: 10, lineSpacing: 8) {
+                Button("Locate Existing Folder…") {
+                    state.locateBO7Folder()
+                }
+                .disabled(state.running != nil || state.progress != nil)
+                .help("Link an existing Call of Duty: Black Ops 7 folder on your Mac or external drive.")
+            }
+        }
+        .padding(18)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
     }
 }

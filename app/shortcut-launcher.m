@@ -90,7 +90,11 @@ int main(int argc, const char *argv[]) {
                 dispatch_semaphore_signal(sem);
             }];
 
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+        long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+        if (timedOut != 0) {
+            showMissingAlert(@"Siliconium took too long to respond. Open Siliconium once from Applications, then try this shortcut again.");
+            return 1;
+        }
         if (openError) {
             showMissingAlert(openError.localizedDescription ?: @"Open Siliconium once and try this shortcut again.");
             return 1;

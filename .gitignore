@@ -11,7 +11,12 @@ dist/
 # Python
 __pycache__/
 
-# Private investigation notes
+# Private investigation notes & scratch artifacts
 /Siliconium-Notes/
 /tests/bo7-lab/
 /reports/kronos-diagnostics/
+/.zword/
+/build/test_gs_4k.png
+/build/test_pso_cache/
+/engine/cod3-native/build/
+/COD3-ARM64-PROMPT.md

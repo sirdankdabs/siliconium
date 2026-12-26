@@ -15,6 +15,12 @@ struct MW3DownloadSheet: View {
     @State private var authCodeInput: String = ""
     @State private var didInitFields: Bool = false
     @State private var stageSummary: StageSpaceSummary = .fresh
+    @State private var cachedDestinationProblem: String? = nil
+    @State private var cachedFreeSpaceBytes: Int64? = nil
+    @State private var cachedInstallDirExists: Bool = false
+    @State private var isInspectingStage: Bool = false
+    @State private var stageInspectTask: Task<Void, Never>? = nil
+    @State private var stageInspectGen: UInt64 = 0
 
     nonisolated private static let depot1ID = "42682"
     nonisolated private static let depot1Manifest = "2661317971072643596"
@@ -73,13 +79,13 @@ struct MW3DownloadSheet: View {
         state.folder(for: .iw5) != nil && !state.iw5Usable
     }
     private var canOfferRevalidate: Bool {
-        state.iw5Usable || hasExistingBrokenIW5 || FileManager.default.fileExists(atPath: installDir)
+        state.iw5Usable || hasExistingBrokenIW5 || cachedInstallDirExists
     }
     private var destinationProblem: String? {
-        Self.destinationValidationProblem(for: installDir)
+        cachedDestinationProblem
     }
     private var availableSpaceBytes: Int64? {
-        Self.freeSpaceBytes(for: installDir)
+        cachedFreeSpaceBytes
     }
     private var requiredSpaceBytes: Int64 {
         stageSummary.requiredFreeBytes
@@ -91,6 +97,7 @@ struct MW3DownloadSheet: View {
     private var canStart: Bool {
         !isDownloading &&
         !isCancelling &&
+        !isInspectingStage &&
         !state.loggingOutSteam &&
         !installDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         destinationProblem == nil &&
@@ -136,11 +143,16 @@ struct MW3DownloadSheet: View {
             state.refreshMW3Status()
             state.refreshSteamStorage()
             syncInitialFields()
-            refreshStageSummary()
+            refreshStageSummary(autoInitRevalidate: !didInitFields && (!status.defaultDir.isEmpty || !status.resumableDir.isEmpty))
+        }
+        .onDisappear {
+            stageInspectTask?.cancel()
+            stageInspectTask = nil
+            isInspectingStage = false
         }
         .onChange(of: state.mw3Status) { _, _ in
             syncInitialFields()
-            refreshStageSummary()
+            refreshStageSummary(autoInitRevalidate: !didInitFields && (!status.defaultDir.isEmpty || !status.resumableDir.isEmpty))
         }
         .onChange(of: installDir) { _, _ in
             refreshStageSummary()
@@ -150,8 +162,38 @@ struct MW3DownloadSheet: View {
         }
     }
 
-    private func refreshStageSummary() {
-        stageSummary = Self.inspectStageSpace(for: installDir, revalidate: revalidate)
+    private func refreshStageSummary(autoInitRevalidate: Bool = false) {
+        stageInspectTask?.cancel()
+        stageInspectGen &+= 1
+        let gen = stageInspectGen
+        let targetDir = installDir
+        let targetRevalidate = revalidate
+        let shouldCheckAutoReval = autoInitRevalidate && !didInitFields
+        isInspectingStage = true
+        stageInspectTask = Task.detached(priority: .userInitiated) {
+            let problem = Self.destinationValidationProblem(for: targetDir)
+            let freeBytes = Self.freeSpaceBytes(for: targetDir)
+            let dirExists = !targetDir.isEmpty && FileManager.default.fileExists(atPath: targetDir)
+            let summary = Self.inspectStageSpace(
+                for: targetDir,
+                revalidate: shouldCheckAutoReval ? false : targetRevalidate
+            )
+            await MainActor.run {
+                guard !Task.isCancelled, self.stageInspectGen == gen, self.installDir == targetDir else { return }
+                self.cachedDestinationProblem = problem
+                self.cachedFreeSpaceBytes = freeBytes
+                self.cachedInstallDirExists = dirExists
+                if shouldCheckAutoReval && !self.didInitFields {
+                    self.didInitFields = true
+                    if (self.state.iw5Usable || self.hasExistingBrokenIW5) && !summary.isResumable && !self.revalidate {
+                        self.revalidate = true
+                        return
+                    }
+                }
+                self.stageSummary = summary
+                self.isInspectingStage = false
+            }
+        }
     }
 
     private func syncInitialFields() {
@@ -164,13 +206,6 @@ struct MW3DownloadSheet: View {
             } else if !status.defaultDir.isEmpty {
                 installDir = status.defaultDir
             }
-        }
-        if !didInitFields && (!status.defaultDir.isEmpty || !status.resumableDir.isEmpty) {
-            let summary = Self.inspectStageSpace(for: installDir, revalidate: false)
-            if (state.iw5Usable || hasExistingBrokenIW5) && !summary.isResumable {
-                revalidate = true
-            }
-            didInitFields = true
         }
     }
 
@@ -653,6 +688,27 @@ struct MW3DownloadSheet: View {
         name.hasPrefix(".sil-") || name.hasSuffix(".tmp") || name.hasSuffix(".part")
     }
 
+    nonisolated private static func isMacOSMetadataFile(_ path: String, name: String, expectedUID: uid_t) -> Bool {
+        let isDSStore = name == ".DS_Store"
+        let isAppleDouble = name.hasPrefix("._") && name.count > 2
+        guard isDSStore || isAppleDouble else { return false }
+        var st = stat()
+        guard lstat(path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == expectedUID else {
+            return false
+        }
+        if isDSStore { return true }
+        let fileSize = Int64(st.st_size)
+        guard fileSize >= 4 && fileSize <= 2 * 1024 * 1024 else { return false }
+        let fd = open(path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var magic: [UInt8] = [0, 0, 0, 0]
+        let n = read(fd, &magic, 4)
+        return n == 4 && magic[0] == 0x00 && magic[1] == 0x05 && magic[2] == 0x16 && magic[3] == 0x07
+    }
+
     nonisolated private static func isOwnedRegularFile(_ path: String, expectedUID: uid_t) -> Bool {
         var st = stat()
         guard lstat(path, &st) == 0 else { return false }
@@ -886,6 +942,7 @@ struct MW3DownloadSheet: View {
                 }
             }
         } else {
+            let myUID = getuid()
             var stack: [(URL, Bool)] = [(installURL, true)]
             while let (cur, isRoot) = stack.popLast() {
                 guard let names = try? fm.contentsOfDirectory(atPath: cur.path) else { continue }
@@ -899,6 +956,7 @@ struct MW3DownloadSheet: View {
                     if ft == S_IFDIR {
                         stack.append((child, false))
                     } else if ft == S_IFREG && st.st_size > 0 {
+                        if isMacOSMetadataFile(child.path, name: name, expectedUID: myUID) { continue }
                         total += Int64(st.st_size)
                     }
                 }
@@ -1055,6 +1113,9 @@ struct MW3DownloadSheet: View {
                 if ftype == S_IFDIR {
                     stack.append((childURL, childRel, false))
                 } else if ftype == S_IFREG {
+                    if isMacOSMetadataFile(childURL.path, name: name, expectedUID: myUID) {
+                        continue
+                    }
                     let alloc = allocatedFileBytes(childURL.path, expectedUID: myUID)
                     totalStagedAllocated += alloc
                     let lowRel = childRel.lowercased()

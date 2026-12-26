@@ -76,7 +76,7 @@ final class DiscordPresence: @unchecked Sendable {
         }
     }
 
-    // MARK: - Canonical Title Names (All 22 Supported Games)
+    // MARK: - Canonical Title Names
 
     /// Returns a clean, official Call of Duty title for Discord Activity `details`
     /// across all Siliconium launch paths (Steam, Own Files, Battle.net, Plutonium,
@@ -86,6 +86,7 @@ final class DiscordPresence: @unchecked Sendable {
         case "cod1": return "Call of Duty"
         case "uo": return "Call of Duty: United Offensive"
         case "cod2": return "Call of Duty 2"
+        case "cod3": return "Call of Duty 3"
         case "cod4", "cod4x": return "Call of Duty 4: Modern Warfare"
         case "waw": return "Call of Duty: World at War"
         case "mw2", "iw4": return "Call of Duty: Modern Warfare 2"
@@ -103,8 +104,11 @@ final class DiscordPresence: @unchecked Sendable {
         case "iw8mod": return "Call of Duty: Warzone"
         case "mw2r": return "Call of Duty: Modern Warfare 2 Campaign Remastered"
         case "coldwar", "t9mod": return "Call of Duty: Black Ops Cold War"
-        case "bo6": return "Call of Duty: Black Ops 6"
-        case "bo7": return "Call of Duty: Black Ops 7"
+        case "vanguard": return "Call of Duty: Vanguard"
+        case "mwii": return "Call of Duty: Modern Warfare II"
+        case "mwiii": return "Call of Duty: Modern Warfare III"
+        case "bo6", "t10mod": return "Call of Duty: Black Ops 6"
+        case "bo7", "kronos": return "Call of Duty: Black Ops 7"
         case "mw4": return "Call of Duty: Modern Warfare 4"
         default:
             guard let fallback, !fallback.isEmpty else { return nil }

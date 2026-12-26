@@ -31,13 +31,21 @@ probe="$kit/payload/steam/miles-waveout.exe"
   done
   steam_mod_install "$dir"
   cmp "$dir/iw-pad32.dll" "$kit/payload/steam/iw-pad32-auto.dll"
+  cmp "$dir/iw-pad.dll" "$kit/payload/steam/iw-pad64-auto.dll"
+  cmp "$dir/iw-pad.exe" "$kit/payload/steam/iw-pad-auto.exe"
   LC_ALL=C grep -aFq 'WaW: controller button icons ready' "$dir/iw-pad32.dll"
   LC_ALL=C grep -aFq 'WaW: controller bindings verified' "$dir/iw-pad32.dll"
   LC_ALL=C grep -aFq 'WAW_IWPAD_ICONS' "$dir/iw-pad32.dll"
-  cmp "$dir/iw-pad.dll" "$m_store/iwpad/files/iw-pad.dll"
+  LC_ALL=C grep -aFq 'IWPAD_ICONS' "$dir/iw-pad32.dll"
+  LC_ALL=C grep -aFq 'controller: restoring %d missing bindings (%s)' "$dir/iw-pad32.dll"
   steam_mod_remove "$dir"
-  [ ! -e "$dir/iw-pad32.dll" ] && [ ! -e "$dir/iw-pad.exe" ] || exit 1
+  [ ! -e "$dir/iw-pad32.dll" ] && [ ! -e "$dir/iw-pad.dll" ] && [ ! -e "$dir/iw-pad.exe" ] || exit 1
   cmp "$dir/$s_exe" "$probe"
+  # Reject unknown third-party iw-pad.dll without modifying or deleting it
+  printf 'custom-third-party-dll' > "$dir/iw-pad.dll"
+  if steam_mod_install "$dir"; then exit 1; fi
+  [ "$(cat "$dir/iw-pad.dll")" = custom-third-party-dll ]
+  rm -f "$dir/iw-pad.dll"
 )
 # MW3 (Steam 64-bit, Own Game Files 64-bit, Own Game Files 32-bit known 1.9.461
 # and 32-bit unknown builds) must install Siliconium's bundled universal x64/x86
@@ -78,8 +86,10 @@ PY
     steam_mod_def "$m_mod"
     steam_mod_install "$dir"
     cmp "$dir/iw-pad.dll" "$kit/payload/steam/iw-pad64-auto.dll"
-    cmp "$dir/iw-pad32.dll" "$m_store/iwpad/files/iw-pad32.dll"
+    cmp "$dir/iw-pad32.dll" "$kit/payload/steam/iw-pad32-auto.dll"
+    cmp "$dir/iw-pad.exe" "$kit/payload/steam/iw-pad-auto.exe"
     LC_ALL=C grep -aFq 'MW3: restoring default controller bindings' "$dir/iw-pad.dll"
+    LC_ALL=C grep -aFq 'controller: restoring %d missing bindings (%s)' "$dir/iw-pad.dll"
     LC_ALL=C grep -aFq 'switched to XInput pad in slot %d' "$dir/iw-pad.dll"
     LC_ALL=C grep -aFq 'controller backend: %s' "$dir/iw-pad.dll"
     steam_mod_remove "$dir"
@@ -95,17 +105,75 @@ PY
     steam_mod_def "$m_mod"
     steam_mod_install "$dir"
     cmp "$dir/iw-pad32.dll" "$kit/payload/steam/iw-pad32-auto.dll"
-    cmp "$dir/iw-pad.dll" "$m_store/iwpad/files/iw-pad.dll"
+    cmp "$dir/iw-pad.dll" "$kit/payload/steam/iw-pad64-auto.dll"
+    cmp "$dir/iw-pad.exe" "$kit/payload/steam/iw-pad-auto.exe"
     LC_ALL=C grep -aFq 'MW3: restoring default controller bindings' "$dir/iw-pad32.dll"
     steam_mod_remove "$dir"
     [ ! -e "$dir/iw-pad.dll" ] && [ ! -e "$dir/iw-pad32.dll" ] && [ ! -e "$dir/iw-pad.exe" ] || exit 1
 
-    # 3. Other 32-bit MW3 build (e.g. 1.4.382 / unpacked) -> iw-pad32-auto.dll
+    # 3. Other / SteamStub-repacked 32-bit & 64-bit MW3 SP builds -> reach auto/code matcher
     rm -rf "$dir" && mkdir -p "$dir"
     select_title mw3 sp
     make_pe "$dir/iw5sp.exe" 010b 4ea85000 2440000
     steam_mod_iwpad_check "$dir"
     [ "$m_iwpad_auto:$m_iwpad_auto64" = 1:0 ]
+    make_pe "$dir/iw5sp.exe" 020b 70000000 44c0000
+    steam_mod_iwpad_check "$dir"
+    [ "$m_iwpad_auto:$m_iwpad_auto64" = 0:1 ]
+    # Corrupt / DLL masquerading as iw5sp.exe must still fail pre-check
+    cp "$kit/payload/dxmt/x86_64-windows/d3d11.dll" "$dir/iw5sp.exe"
+    if steam_mod_iwpad_check "$dir"; then exit 1; fi
+
+    # 4. MW2 (known + repacked 64-bit & 32-bit builds)
+    rm -rf "$dir" && mkdir -p "$dir"
+    select_title mw2 sp
+    make_pe "$dir/iw4sp.exe" 020b 6aaaa257 4942000
+    steam_mod_iwpad_check "$dir"
+    [ "$m_iwpad_auto:$m_iwpad_auto64" = 0:1 ]
+    make_pe "$dir/iw4sp.exe" 020b 70000000 4945000
+    steam_mod_iwpad_check "$dir"
+    [ "$m_iwpad_auto:$m_iwpad_auto64" = 0:1 ]
+    make_pe "$dir/iw4sp.exe" 010b 4b7215e1 2150000
+    steam_mod_iwpad_check "$dir"
+    [ "$m_iwpad_auto:$m_iwpad_auto64" = 1:0 ]
+    make_pe "$dir/iw4sp.exe" 010b 70000000 2158000
+    steam_mod_iwpad_check "$dir"
+    [ "$m_iwpad_auto:$m_iwpad_auto64" = 1:0 ]
+    m_mod=iwpad
+    steam_mod_def "$m_mod"
+    steam_mod_install "$dir"
+    cmp "$dir/iw-pad32.dll" "$kit/payload/steam/iw-pad32-auto.dll"
+    cmp "$dir/iw-pad.dll" "$kit/payload/steam/iw-pad64-auto.dll"
+    cmp "$dir/iw-pad.exe" "$kit/payload/steam/iw-pad-auto.exe"
+    steam_mod_remove "$dir"
+    [ ! -e "$dir/iw-pad.dll" ] && [ ! -e "$dir/iw-pad32.dll" ] && [ ! -e "$dir/iw-pad.exe" ] || exit 1
+    cp "$kit/payload/dxmt/x86_64-windows/d3d11.dll" "$dir/iw4sp.exe"
+    if steam_mod_iwpad_check "$dir"; then exit 1; fi
+  done
+  # 5. CoD1, UO, CoD2 install all 3 bundled payloads + classic archive and clean up
+  mkdir -p "$m_store/iwpad/files/classic"
+  printf 'cod1pk3' > "$m_store/iwpad/files/classic/z_iwpad.pk3"
+  printf 'uopk3'   > "$m_store/iwpad/files/classic/zz_iwpad.pk3"
+  printf 'cod2iwd' > "$m_store/iwpad/files/classic/zz_iwpad.iwd"
+  s_client= m_record="$home/cache/steam-classic/mod-installed.list"
+  for spec in "cod1:CoDSP.exe:40443fda:1467000:Main/z_iwpad.pk3" \
+              "uo:CoDUOSP.exe:412653f0:452a000:uo/zz_iwpad.pk3" \
+              "cod2:CoD2SP_s.exe:442ca3f7:18cc000:main/zz_iwpad.iwd"; do
+    IFS=: read -r cid cexe cts csz cpack <<< "$spec"
+    rm -rf "$dir" && mkdir -p "$dir"
+    select_title "$cid" sp
+    make_pe "$dir/$cexe" 010b "$cts" "$csz"
+    steam_mod_iwpad_check "$dir"
+    [ "$m_iwpad_auto" = 1 ]
+    m_mod=iwpad
+    steam_mod_def "$m_mod"
+    steam_mod_install "$dir"
+    cmp "$dir/iw-pad32.dll" "$kit/payload/steam/iw-pad32-auto.dll"
+    cmp "$dir/iw-pad.dll" "$kit/payload/steam/iw-pad64-auto.dll"
+    cmp "$dir/iw-pad.exe" "$kit/payload/steam/iw-pad-auto.exe"
+    [ -f "$dir/$cpack" ]
+    steam_mod_remove "$dir"
+    [ ! -e "$dir/iw-pad.dll" ] && [ ! -e "$dir/iw-pad32.dll" ] && [ ! -e "$dir/iw-pad.exe" ] && [ ! -e "$dir/$cpack" ] || exit 1
   done
   rm -rf "$dir" && mkdir -p "$dir"
 )
@@ -218,10 +286,21 @@ for status in disabled installed partial pending; do
 done
 echo 'WaW controller selection, profiles and IW-Pad messages passed'
 
-unset SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH
-( . "$kit/tools/configure-ds4.sh"; [ "$SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:$SDL_JOYSTICK_HIDAPI_PS4:$SDL_JOYSTICK_HIDAPI_PS5:$SDL_JOYSTICK_HIDAPI_SWITCH" = 1:1:1:1 ] )
-( export SDL_JOYSTICK_HIDAPI=0; . "$kit/tools/configure-ds4.sh"; [ "$SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS" = 1 ] && [ -z "${SDL_JOYSTICK_HIDAPI_PS4+x}" ] && [ -z "${SDL_JOYSTICK_HIDAPI_PS5+x}" ] && [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] )
-( export SDL_JOYSTICK_HIDAPI_PS4=0 SDL_JOYSTICK_HIDAPI_SWITCH=0 SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=0; . "$kit/tools/configure-ds4.sh"; [ "$SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:$SDL_JOYSTICK_HIDAPI_PS4:$SDL_JOYSTICK_HIDAPI_PS5:$SDL_JOYSTICK_HIDAPI_SWITCH" = 0:0:1:0 ] )
+unset SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 \
+  SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_PS3 SDL_JOYSTICK_HIDAPI_SWITCH \
+  SDL_JOYSTICK_HIDAPI_JOY_CONS SDL_JOYSTICK_HIDAPI_COMBINE_JOY_CONS SDL_JOYSTICK_HIDAPI_GAMECUBE \
+  SDL_JOYSTICK_HIDAPI_STADIA SDL_JOYSTICK_HIDAPI_LUNA SDL_JOYSTICK_HIDAPI_XBOX \
+  SDL_JOYSTICK_HIDAPI_PS4_RUMBLE SDL_JOYSTICK_HIDAPI_PS5_RUMBLE \
+  SDL_GAMECONTROLLER_USE_BUTTON_LABELS SIL_BATCH_SDL_STICKS SIL_PS4_BT_RUMBLE SIL_PS5_BT_RUMBLE \
+  SIL_NINTENDO_BUTTON_LABELS SDL_STICKS SWITCH_STICKS
+( . "$kit/tools/configure-ds4.sh"
+  [ "$SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:$SDL_JOYSTICK_HIDAPI:$SDL_JOYSTICK_HIDAPI_PS4:$SDL_JOYSTICK_HIDAPI_PS5:$SDL_JOYSTICK_HIDAPI_PS3:$SDL_JOYSTICK_HIDAPI_SWITCH:$SDL_JOYSTICK_HIDAPI_XBOX" = 1:1:1:1:1:1:1 ]
+  [ "$SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:$SDL_JOYSTICK_HIDAPI_PS5_RUMBLE:$SDL_GAMECONTROLLER_USE_BUTTON_LABELS:$SIL_BATCH_SDL_STICKS" = 0:0:0:1 ] )
+( export SDL_JOYSTICK_HIDAPI=0; . "$kit/tools/configure-ds4.sh"; [ "$SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:$SDL_JOYSTICK_HIDAPI" = 1:0 ] && [ -z "${SDL_JOYSTICK_HIDAPI_PS4+x}" ] && [ -z "${SDL_JOYSTICK_HIDAPI_PS5+x}" ] && [ -z "${SDL_JOYSTICK_HIDAPI_SWITCH+x}" ] )
+( export SDL_JOYSTICK_HIDAPI_PS4=0 SDL_JOYSTICK_HIDAPI_SWITCH=0 SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=0 SIL_PS4_BT_RUMBLE=1 SIL_NINTENDO_BUTTON_LABELS=1
+  . "$kit/tools/configure-ds4.sh"
+  [ "$SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:$SDL_JOYSTICK_HIDAPI_PS4:$SDL_JOYSTICK_HIDAPI_PS5:$SDL_JOYSTICK_HIDAPI_SWITCH" = 0:0:1:0 ]
+  [ "$SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:$SDL_JOYSTICK_HIDAPI_PS5_RUMBLE:$SDL_GAMECONTROLLER_USE_BUTTON_LABELS" = 1:0:1 ] )
 select_title bo3 sp
 [ "$s_pad:$s_kind" = native:t7 ]
 for part in sp mp zm; do

@@ -133,178 +133,49 @@ EOF
 )
 echo "PASS MW19 Steam handoff, clean Steam.exe startup, login wait, graceful shutdown, and opt-out"
 
-# 3. End-to-end dry-run of mw19_launch with mw19_steam_mode=1 (Rosetta path):
-#    verifies isolated prefix-mw19-steam-native, ci.dll/bcrypt.dll staging,
-#    atvi-brynhildr_steam_iw8 driver create/start/stop, SteamAppId=2000950,
-#    MW19_HOT_NOP=1, libmw19-rosetta-nop-x86_64.dylib, graceful Steam shutdown,
-#    and untouched prefix-steam + game files.
+# 3. CrossArch-only fail-closed gate on MW19 Steam:
+#    when CrossArchitecture.framework is missing (even if x86_64 GPTK 4 exists and MW19_ENGINE=rosetta
+#    is requested) or macOS < 27, mw19_launch fails closed and NEVER creates prefix-mw19-steam-native.
 (
   home="$tmp/e2e-home"
   src_pfx="$home/prefix-steam"
   src_steam="$src_pfx/drive_c/Program Files (x86)/Steam"
   game_dir="$src_steam/steamapps/common/Call of Duty Modern Warfare"
-  eng="$home/cache/mw19-native-engine"
   gptk="$home/cache/gptk4"
-  fakebin="$tmp/e2e-bin"
-  mkdir -p "$home/logs" "$home/cache" "$fakebin" \
+  mkdir -p "$home/logs" "$home/cache" \
     "$src_steam/config" "$src_steam/logs" \
     "$src_pfx/drive_c/users/crossover/AppData/Local/Steam" \
     "$game_dir" \
-    "$eng/lib/wine/x86_64-unix" "$eng/bin" \
     "$gptk/external" "$gptk/wine/x86_64-windows" "$gptk/D3DMetal.framework/Versions/A"
 
-  printf 'steam-exe\n' > "$src_steam/Steam.exe"
-  printf '"users" { "76561198000000001" { "RememberPassword" "1" } }\n' > "$src_steam/config/loginusers.vdf"
-  printf 'token-data\n' > "$src_pfx/drive_c/users/crossover/AppData/Local/Steam/local.vdf"
-  printf 'WINE REGISTRY Version 2\n\n[Software\\\\Microsoft\\\\Cryptography] 1700000000\n"MachineGuid"="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"\n' > "$src_pfx/system.reg"
-  printf 'WINE REGISTRY Version 2\n\n[Software\\\\Valve\\\\Steam] 1700000000\n"AutoLoginUser"="steamplayer"\n"RememberPassword"=dword:00000001\n' > "$src_pfx/user.reg"
-
   printf 'mw-exe\n' > "$game_dir/ModernWarfare.exe"
-  printf 'bryn-sys\n' > "$game_dir/brynhildr.sys"
-  printf 'steam-api\n' > "$game_dir/steam_api64.dll"
-  printf '"InstallScript" { "Run Process" { "svc" "atvi-brynhildr_steam_iw8" } }\n' > "$game_dir/installscript_2000950.vdf"
   printf 'D3DMetal-4.0b4\n' > "$gptk/VERSION"
   printf 'stub\n' > "$gptk/external/libd3dshared.dylib"
   printf 'stub\n' > "$gptk/D3DMetal.framework/Versions/A/D3DMetal"
   printf 'stub\n' > "$gptk/wine/x86_64-windows/d3d12.dll"
-  printf 'stub\n' > "$gptk/wine/x86_64-windows/nvngx-on-metalfx.dll"
 
-  cat > "$fakebin/ps" <<'EOF'
-#!/bin/bash
-if [ -e "$SIL_HOME/e2e-steam-alive" ]; then
-  echo "  8888 00:05 C:\\Program Files (x86)\\Steam\\Steam.exe"
-fi
-EOF
-  cat > "$fakebin/lsof" <<'EOF'
-#!/bin/bash
-printf 'n%s\n' "$SIL_HOME/prefix-steam/drive_c/Program Files (x86)/Steam"
-EOF
-  chmod +x "$fakebin/ps" "$fakebin/lsof"
-
-  cat > "$eng/bin/wineserver" <<'EOF'
-#!/bin/bash
-printf 'ws:%s:%s\n' "${WINEPREFIX:-}" "$*" >> "$SIL_HOME/e2e-events.log"
-exit 0
-EOF
-  cat > "$eng/lib/wine/x86_64-unix/wine" <<'EOF'
-#!/bin/bash
-printf 'wine:%s|pfx=%s|appid=%s|gameid=%s|hotnop=%s|bink=%s|reflex=%s|rexe=%s|ov=%s\n' \
-  "$*" "${WINEPREFIX:-}" "${SteamAppId:-}" "${SteamGameId:-}" "${MW19_HOT_NOP:-}" "${MW19_BINK_FIX:-}" "${SIL_REFLEX_APP:-}" "${SIL_REFLEX_EXE:-}" "${WINEDLLOVERRIDES:-}" \
-  >> "$SIL_HOME/e2e-events.log"
-case "${1:-}" in
-  wineboot)
-    mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/drive_c/users/crossover"
-    printf 'WINE REGISTRY Version 2\n' > "$WINEPREFIX/system.reg"
-    printf 'WINE REGISTRY Version 2\n' > "$WINEPREFIX/user.reg"
-    ;;
-  sc)
-    case "${2:-}" in
-      query)
-        if [ -f "$SIL_HOME/e2e-drv-running" ]; then
-          printf 'STATE : 4 RUNNING\n'
-          exit 0
-        elif [ -f "$SIL_HOME/e2e-drv-created" ]; then
-          printf 'STATE : 1 STOPPED\n'
-          exit 0
-        else
-          exit 1
-        fi
-        ;;
-      create)
-        touch "$SIL_HOME/e2e-drv-created"
-        ;;
-      start)
-        touch "$SIL_HOME/e2e-drv-running"
-        ;;
-      stop)
-        rm -f "$SIL_HOME/e2e-drv-running"
-        ;;
-    esac
-    ;;
-  Steam.exe)
-    case "$*" in
-      *"-silent"*)
-        touch "$SIL_HOME/e2e-steam-alive"
-        printf '[2026-12-21 10:00:00] [Logged On, 1, 1] [U:1:12345]\n' >> "$SIL_HOME/prefix-steam/drive_c/Program Files (x86)/Steam/logs/connection_log.txt"
-        ;;
-      *"-shutdown"*)
-        rm -f "$SIL_HOME/e2e-steam-alive"
-        ;;
-    esac
-    ;;
-esac
-exit 0
-EOF
-  chmod +x "$eng/bin/wineserver" "$eng/lib/wine/x86_64-unix/wine"
-
-  # Load mw19.sh functions without executing the trailing CLI dispatch block.
   sed -e "s|^kit=\$(cd -- \"\$(dirname -- \"\$0\")\" && pwd)\$|kit=\"$kit\"|" \
       -e '/^case "\${1:-}" in$/,$d' "$kit/mw19.sh" > "$tmp/e2e-mw19-lib.sh"
   export SIL_HOME="$home"
-  export PATH="$fakebin:$PATH"
   . "$tmp/e2e-mw19-lib.sh"
-  mw19_check_platform() { return 0; }
-  mw19_ensure_engine() { return 0; }
-  mw19_run_steam_sh() {
-    if [ "${1:-}" = "gamedir" ] && [ "${2:-}" = "2000950" ]; then
-      printf '%s\n' "$game_dir"
-    fi
-    return 0
-  }
-  sil_native_registry() {
-    local reg_file=$1 stamp=$2
-    printf 'reg-ok\n' > "$stamp"
-    rm -f "$reg_file"
-  }
-  sil_iw8_watch_settings() {
-    printf 'WATCH_SETTINGS_CALLED\n' >> "$SIL_HOME/e2e-events.log"
-    return 0
-  }
-
   mw19_steam_mode=1
-  # Even if Own Files settings export MW19_HOT_NOP=1 and MW19_BINK_FIX=1, Steam mode
-  # must keep both disabled (clean memory: hotnop=0, bink=0) and skip mw19-settings-guard.exe.
-  MW19_ENGINE=rosetta DISPLAY_MODE=0 MW19_HOT_NOP=1 MW19_BINK_FIX=1 \
-    MW19_STEAM_LOGIN_TRIES=10 MW19_STEAM_IPC_GRACE=0 \
-    SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
-    mw19_launch
+  export MW19_STEAM_DIR="$game_dir"
 
-  # Verify isolated Steam MW19 prefix used, Own Files prefix untouched.
-  test -d "$home/prefix-mw19-steam-native"
-  test ! -e "$home/prefix-mw19-native"
-  test -f "$home/prefix-mw19-steam-native/drive_c/windows/system32/ci.dll"
-  test -f "$home/prefix-mw19-steam-native/drive_c/windows/system32/bcrypt.dll"
-  test -f "$home/prefix-mw19-steam-native/drive_c/windows/system32/d3d12.dll"
-  test -L "$home/prefix-mw19-steam-native/drive_c/mw2019"
-  test "$(readlink "$home/prefix-mw19-steam-native/drive_c/mw2019")" = "$game_dir"
-  # Verify Ricochet driver create + start + stop, Steam.exe start + shutdown, and ModernWarfare.exe launch parity.
-  grep -Fq 'wine:sc create atvi-brynhildr_steam_iw8 type= kernel start= demand binPath= C:\mw2019\brynhildr.sys|' "$home/e2e-events.log"
-  grep -Fq 'wine:sc start atvi-brynhildr_steam_iw8|' "$home/e2e-events.log"
-  grep -Fq 'wine:sc stop atvi-brynhildr_steam_iw8|' "$home/e2e-events.log"
-  grep -Fq 'wine:Steam.exe -silent -cef-disable-gpu -cef-disable-gpu-compositing -cef-disable-sandbox|' "$home/e2e-events.log"
-  grep -Fq 'wine:Steam.exe -shutdown|' "$home/e2e-events.log"
-  grep -Fq 'wine:C:\mw2019\ModernWarfare.exe hdeyguxs3zaumvlgvybm2vyc|pfx='"$home/prefix-mw19-steam-native"'|appid=2000950|gameid=2000950|hotnop=0|bink=0|reflex=mw19|rexe=ModernWarfare.exe|' "$home/e2e-events.log"
-  ! grep -Fq 'WATCH_SETTINGS_CALLED' "$home/e2e-events.log"
-  test -f "$kit/payload/mw19/libmw19-rosetta-nop-x86_64.dylib"
-  grep -Fq 'steam_api64=n,b' "$home/e2e-events.log"
-  grep -Fq 'ci=n' "$home/e2e-events.log"
-  grep -Fq '[Steam · Native Rosetta 2' "$home/logs/mw19.log"
-  grep -Fq 'binkfix=0' "$home/logs/mw19.log"
-  # Explicit STEAM_MW19_BINK_FIX=1 opt-in enables Bink fix while still keeping hotnop=0.
-  : > "$home/e2e-events.log"
-  MW19_ENGINE=rosetta DISPLAY_MODE=0 MW19_HOT_NOP=1 STEAM_MW19_BINK_FIX=1 \
-    MW19_STEAM_LOGIN_TRIES=10 MW19_STEAM_IPC_GRACE=0 \
-    SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
-    mw19_launch
-  grep -Fq 'wine:C:\mw2019\ModernWarfare.exe hdeyguxs3zaumvlgvybm2vyc|pfx='"$home/prefix-mw19-steam-native"'|appid=2000950|gameid=2000950|hotnop=0|bink=1|reflex=mw19|rexe=ModernWarfare.exe|' "$home/e2e-events.log"
-  ! grep -Fq 'WATCH_SETTINGS_CALLED' "$home/e2e-events.log"
-  # Verify Steam exited cleanly on cleanup and original files were never touched.
-  test ! -e "$home/e2e-steam-alive"
-  test "$(cat "$game_dir/ModernWarfare.exe")" = "mw-exe"
-  test "$(cat "$game_dir/brynhildr.sys")" = "bryn-sys"
-  test "$(cat "$src_pfx/drive_c/users/crossover/AppData/Local/Steam/local.vdf")" = "token-data"
+  if (MW19_MACOS_VERSION=26.4 MW19_ENGINE=rosetta mw19_launch) >"$tmp/steam-pre27.out" 2>&1; then
+    echo "FAIL: mw19_launch should fail closed on macOS < 27" >&2
+    exit 1
+  fi
+  grep -Fq 'requires macOS 27 or newer for Wine ARM64 CrossArchitecture' "$tmp/steam-pre27.out"
+  test ! -e "$home/prefix-mw19-steam-native"
+
+  if (MW19_MACOS_VERSION=27.3 MW19_ENGINE=rosetta mw19_launch) >"$tmp/steam-noca.out" 2>&1; then
+    echo "FAIL: mw19_launch should fail closed when CrossArchitecture.framework is absent" >&2
+    exit 1
+  fi
+  grep -Fq 'requires macOS 27+ and Apple Game Porting Toolkit 4 (with CrossArchitecture)' "$tmp/steam-noca.out"
+  test ! -e "$home/prefix-mw19-steam-native"
 )
-echo "PASS MW19 Steam end-to-end launch parity (isolated prefix, Ricochet driver, SteamAppId=2000950, MW19 patches, graceful shutdown)"
+echo "PASS MW19 Steam CrossArch-only fail-closed gate (no Rosetta 2 fallback on macOS < 27 or missing CrossArchitecture)"
 
 # 4. End-to-end dry-run of mw19_launch with mw19_steam_mode=1 and default MW19_ENGINE=auto
 #    on CrossArch (Wine 12 ARM64 + Apple GPTK 4 + Direct scanout):
@@ -501,10 +372,28 @@ EOF
   grep -Fq 'stage_bc=1 bc_mask=0x100' "$home/logs/mw19.log"
   grep -Fq 'binkfix=0 mic=0' "$home/logs/mw19.log"
   test -f "$home/prefix-mw19-steam-crossarch/.sil-mw19-ca-tess-cache-purged-v1"
-  grep -Fq '[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\Steam Client Service]' "$home/ca-steam-sync.reg"
-  grep -Fq '"ImagePath"=hex(2):22,00,43,00,3a,00,5c,00' "$home/ca-steam-sync.reg"
-  ! grep -Fq 'str(2):' "$home/ca-steam-sync.reg"
+  /usr/bin/python3 -I - "$home/ca-steam-sync.reg" <<'PY'
+import sys
+raw = open(sys.argv[1], "rb").read()
+assert raw.startswith(b"\xff\xfe"), "ca-steam-sync.reg must start with UTF-16LE BOM"
+txt = raw.decode("utf-16")
+assert "[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\Steam Client Service]" in txt
+assert '"ImagePath"=hex(2):22,00,43,00,3a,00,5c,00' in txt
+assert "str(2):" not in txt
+PY
   ! grep -Fq 'WATCH_SETTINGS_CALLED' "$home/ca-events.log"
   test ! -e "$home/ca-steam-alive"
+
+  # Deprecated MW19_ENGINE=rosetta is ignored with a log notice, keeps prefix-mw19-steam-crossarch,
+  # never creates prefix-mw19-steam-native, and honors explicit STEAM_MW19_BINK_FIX=1 opt-in.
+  : > "$home/ca-events.log"
+  MW19_ENGINE=rosetta STEAM_MW19_BINK_FIX=1 DISPLAY_MODE=0 MW19_MSYNC_FIX=0 \
+    MW19_STEAM_LOGIN_TRIES=10 MW19_STEAM_IPC_GRACE=0 \
+    SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
+    mw19_launch 2>"$tmp/ca-dep.err"
+  grep -Fq 'Ignoring deprecated MW19_ENGINE=rosetta' "$tmp/ca-dep.err"
+  grep -Fq 'NOTE: Ignoring deprecated MW19_ENGINE=rosetta' "$home/logs/mw19.log"
+  test ! -e "$home/prefix-mw19-steam-native"
+  grep -Fq 'wine:C:\mw2019\ModernWarfare.exe hdeyguxs3zaumvlgvybm2vyc|user=crossover|pfx='"$home/prefix-mw19-steam-crossarch"'|appid=2000950|gameid=2000950|abi=|bink=1|mic=0|' "$home/ca-events.log"
 )
-echo "PASS MW19 Steam default CrossArch + Direct scanout + Steam Service end-to-end launch"
+echo "PASS MW19 Steam CrossArch-only + Direct scanout + deprecated MW19_ENGINE=rosetta ignored + Steam Service end-to-end launch"

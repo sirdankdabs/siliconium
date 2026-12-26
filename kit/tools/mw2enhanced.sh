@@ -262,6 +262,7 @@ sil_mw2enhanced_prepare() {   # <game folder> <with_iwpad: 0|1> [append]
     printf '[update]\ncheck=0\n\n[input]\nsdlpads=0\n' > "$ini"
   else
     sil_m2e_ini_set "$ini" update check 0 || true
+    sil_m2e_ini_set "$ini" input sdlpads 0 || true
   fi
 
   # When combined with IW-Pad: disable mw2_enhanced's R_TextWidth hook (0x9b30) via

@@ -29,14 +29,16 @@ sil_ca_stop_wineserver_bounded() {  # <prefix> <wineserver_bin> [max_ticks]
 }
 
 # Returns 0 (needs repair) ONLY when an existing prefix's system.reg lacks
-# Services\PlugPlay OR lacks winebus.sys ImagePath under Services\winebus.
+# Services\PlugPlay, lacks winebus.sys ImagePath under Services\winebus, OR
+# has a missing/hollow Services\winehid (without winehid.sys ImagePath).
+# Never requires Services\xinput (created dynamically by PlugPlay on first XInput attach).
 # Healthy prefixes (and uninitialized/symlinked paths) return 1 cleanly.
 sil_ca_prefix_needs_service_repair() {  # <prefix>
   local pfx=$1 reg="$1/system.reg"
   [ -n "$pfx" ] && [ -d "$pfx" ] && [ ! -L "$pfx" ] || return 1
   [ -f "$reg" ] && [ ! -L "$reg" ] || return 1
   LC_ALL=C grep -Fq '[System\\ControlSet001\\Services\\PlugPlay]' "$reg" || return 0
-  if LC_ALL=C awk '
+  if ! LC_ALL=C awk '
     BEGIN { in_wb = 0; found = 0 }
     /^\[System\\\\ControlSet001\\\\Services\\\\winebus\]/ { in_wb = 1; next }
     /^\[/ { if (in_wb) exit !found; next }
@@ -46,9 +48,26 @@ sil_ca_prefix_needs_service_repair() {  # <prefix>
     }
     END { exit !found }
   ' "$reg"; then
-    return 1
+    return 0
   fi
-  return 0
+  # Validate Services\winehid whenever the section exists (hollow-key guard) OR when
+  # system.reg is a full Wine hive (has MountMgr, present in all real Wine prefixes).
+  if LC_ALL=C grep -Fq '[System\\ControlSet001\\Services\\winehid]' "$reg" ||
+     LC_ALL=C grep -Fq '[System\\ControlSet001\\Services\\MountMgr]' "$reg"; then
+    if ! LC_ALL=C awk '
+      BEGIN { in_wh = 0; found = 0 }
+      /^\[System\\\\ControlSet001\\\\Services\\\\winehid\]/ { in_wh = 1; next }
+      /^\[/ { if (in_wh) exit !found; next }
+      in_wh && tolower($0) ~ /^"imagepath"=str\(2\):"c:\\\\windows\\\\system32\\\\drivers\\\\winehid\.sys"/ {
+        found = 1
+        exit 0
+      }
+      END { exit !found }
+    ' "$reg"; then
+      return 0
+    fi
+  fi
+  return 1
 }
 
 # Non-destructively repairs a broken CrossArch prefix whose Wine Windows services
@@ -78,6 +97,11 @@ sil_ca_repair_prefix_services() {  # <prefix> <wine_bin> <wineserver_bin> <log_f
     WINEPREFIX="$pfx" WINESERVER="$ws" WINEMSYNC=0 WINEESYNC=0 \
     WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
     "$wbin" reg delete 'HKLM\System\CurrentControlSet\Services\winebus' /f \
+    </dev/null >>"${log:-/dev/null}" 2>&1 || true
+  env -u DYLD_INSERT_LIBRARIES \
+    WINEPREFIX="$pfx" WINESERVER="$ws" WINEMSYNC=0 WINEESYNC=0 \
+    WINEDEBUG="-all,+err" WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=" \
+    "$wbin" reg delete 'HKLM\System\CurrentControlSet\Services\winehid' /f \
     </dev/null >>"${log:-/dev/null}" 2>&1 || true
   env -u DYLD_INSERT_LIBRARIES WINEPREFIX="$pfx" "$ws" -w </dev/null >>"${log:-/dev/null}" 2>&1 || true
 

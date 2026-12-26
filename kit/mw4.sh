@@ -9,7 +9,7 @@
 #   - Isolated engine staging: $home/cache/mw4-crossarch-engine/
 #   - Isolated Wine prefix:    $home/prefix-mw4-crossarch/
 #   - Isolated cache & logs:   $home/cache/mw4-crossarch/, $home/logs/mw4/
-#   - Isolated Metal cache:    DIRHELPER_USER_DIR_SUFFIX=io.siliconium.mw4.crossarch.mtl{0,1}.bc{0,1}[.sbm<mask>].nan{0,1}{0,1}[.snm<mask>].pi{0,1}.rgb{0,1}[.ov<tag>][.air1][.reassoc1][.hoist1][.g<gptk>][.os<build>]
+#   - Isolated Metal cache:    DIRHELPER_USER_DIR_SUFFIX=io.siliconium.mw4.crossarch.mtl{0,1}.bc{0,1}[.sbm<mask>].nan{0,1}{0,1}[.snm<mask>].pi{0,1}.rgb{0,1}[.rtz{0,1}][.ov<tag>][.air1][.reassoc1][.hoist1][.g<gptk>][.os<build>]
 #   - Read-only reuse of kit/payload/bo7/crossarch-overlay.tar.xz, cached ARM64 Wine archive,
 #     and user-imported Apple GPTK 4 ($home/cache/gptk4/{D3DMetal,CrossArchitecture}.framework).
 #   - Launches directly from OWN_MW4_DIR via prefix symlink (C:\mw4) with zero file
@@ -344,28 +344,43 @@ mw4_ensure_crossarch_engine() (
      cmp -s "$eng/lib/wine/aarch64-windows/d3d12.dll" "$gdir/wine/aarch64-windows/d3d12.dll" &&
      { [ ! -f "$gdir/wine/aarch64-windows/nvapi64.dll" ] || cmp -s "$eng/lib/wine/aarch64-windows/nvapi64.dll" "$gdir/wine/aarch64-windows/nvapi64.dll"; } &&
      { [ ! -f "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll" ] || cmp -s "$eng/lib/wine/aarch64-windows/nvngx-on-metalfx.dll" "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll"; } &&
-     { [ ! -f "$eng/lib/wine/aarch64-unix/winebus.so" ] || sil_ca_winebus_has_sdl "$eng"; }; then
+     { [ ! -f "$eng/lib/wine/aarch64-unix/winebus.so" ] || sil_ca_winebus_has_sdl "$eng"; } &&
+     { ! declare -F sil_ca_engine_layout_ok >/dev/null 2>&1 ||
+       sil_ca_engine_layout_ok "$eng" "$home" "${SIL_CA_WINE_VERSION:-wine-macfixes-11.23-build8-macos-arm64}" "$mw4_ca_wine_sha256" "$mw4_ca_overlay"; }; then
     return 0
   fi
 
-  mw4_check_disk_space "$home/cache" 1536000 "stage the Modern Warfare 4 CrossArchitecture engine"
+  local need_kb=1536000
+  if declare -F sil_ca_find_shared_base >/dev/null 2>&1 &&
+     sil_ca_find_shared_base "$home" "${SIL_CA_WINE_VERSION:-wine-macfixes-11.23-build8-macos-arm64}" "$mw4_ca_wine_sha256" "$mw4_ca_overlay" >/dev/null 2>&1; then
+    need_kb=102400
+  fi
+  mw4_check_disk_space "$home/cache" "$need_kb" "stage the Modern Warfare 4 CrossArchitecture engine"
   mkdir -p "$dl_cache"
   stage=$(mktemp -d "$home/cache/mw4-crossarch-engine.tmp.XXXXXX") || die "Could not create CrossArchitecture staging folder."
 
-  tar_file=$(sil_ca_ensure_wine_archive "$dl_cache/wine-macfixes-11.23-build8-macos-arm64.tar.xz" "" \
-    "$mw4_ca_wine_url" "$mw4_ca_wine_sha256" "Downloading Native ARM64 Wine Runtime" "$stage") ||
-    die "Failed to download or verify signed ARM64 Wine runtime."
+  if declare -F sil_ca_stage_shared_engine >/dev/null 2>&1; then
+    step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for Modern Warfare 4"
+    top=$(sil_ca_stage_shared_engine "$home" "$dl_cache/wine-macfixes-11.23-build8-macos-arm64.tar.xz" "" \
+      "$mw4_ca_wine_url" "${SIL_CA_WINE_VERSION:-wine-macfixes-11.23-build8-macos-arm64}" "$mw4_ca_wine_sha256" \
+      "$mw4_ca_overlay" "$stage" "Downloading Native ARM64 Wine Runtime") ||
+      die "Failed to download or stage shared ARM64 Wine runtime for Modern Warfare 4."
+  else
+    tar_file=$(sil_ca_ensure_wine_archive "$dl_cache/wine-macfixes-11.23-build8-macos-arm64.tar.xz" "" \
+      "$mw4_ca_wine_url" "$mw4_ca_wine_sha256" "Downloading Native ARM64 Wine Runtime" "$stage") ||
+      die "Failed to download or verify signed ARM64 Wine runtime."
 
-  step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for Modern Warfare 4"
-  /usr/bin/tar -xJf "$tar_file" -C "$stage" || die "Failed to extract ARM64 Wine runtime."
-  top=$(/usr/bin/find "$stage" -mindepth 1 -maxdepth 1 -type d -print -quit)
-  [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
+    step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for Modern Warfare 4"
+    /usr/bin/tar -xJf "$tar_file" -C "$stage" || die "Failed to extract ARM64 Wine runtime."
+    top=$(/usr/bin/find "$stage" -mindepth 1 -maxdepth 1 -type d -print -quit)
+    [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
 
-  # Overlay Siliconium's optimized Wine 12 CrossArchitecture modules, preserving the
-  # stock SDL2-enabled winebus.so when the overlay's winebus.so lacks SDL2 support.
-  cp -f "$top/lib/wine/aarch64-unix/winebus.so" "$stage/winebus.so.stock" 2>/dev/null || true
-  /bin/bash "$kit/tools/crossarch-overlay.sh" "$mw4_ca_overlay" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
-  sil_ca_restore_sdl_winebus "$top" "$stage/winebus.so.stock"
+    # Overlay Siliconium's optimized Wine 12 CrossArchitecture modules, preserving the
+    # stock SDL2-enabled winebus.so when the overlay's winebus.so lacks SDL2 support.
+    cp -f "$top/lib/wine/aarch64-unix/winebus.so" "$stage/winebus.so.stock" 2>/dev/null || true
+    /bin/bash "$kit/tools/crossarch-overlay.sh" "$mw4_ca_overlay" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
+    sil_ca_restore_sdl_winebus "$top" "$stage/winebus.so.stock"
+  fi
 
   sil_ca_link_gptk4_runtime "$top" "$gdir" || die "Could not stage GPTK 4 modules for Modern Warfare 4."
   [ -x "$top/bin/wine" ] && [ -x "$top/bin/wineserver" ] && [ -s "$top/lib/wine/aarch64-unix/d3d12.so" ] ||
@@ -449,9 +464,629 @@ mw4_clear_locks() {
   done
 }
 
+# MW4_HD_TEXTURES_BEGIN
+mw4_hd_mode() {
+  local raw
+  raw=$(printf '%s' "${MW4_HD_TEXTURES:-off}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+  case "$raw" in
+    live|cache|mirror) printf '%s\n' "$raw" ;;
+    *) printf 'off\n' ;;
+  esac
+}
+
+mw4_hd_cache_limit_gb() {
+  local raw="${MW4_HD_CACHE_LIMIT_GB:-24}"
+  case "$raw" in
+    ''|*[!0-9]*) printf '24\n'; return 0 ;;
+  esac
+  if [ "$raw" -lt 8 ]; then
+    printf '8\n'
+  elif [ "$raw" -gt 128 ]; then
+    printf '128\n'
+  else
+    printf '%s\n' "$raw"
+  fi
+}
+
+mw4_hd_cache_dir() {
+  local dir="${MW4_HD_CACHE_DIR:-$home/cache/mw4-hd-textures}"
+  while [ "$dir" != "/" ] && [ "${dir%/}" != "$dir" ]; do
+    dir=${dir%/}
+  done
+  [ -n "$dir" ] || dir="$home/cache/mw4-hd-textures"
+  printf '%s\n' "$dir"
+}
+
+mw4_hd_fs_supports_symlinks() {   # <dir>
+  local dir=${1:-}
+  [ -n "$dir" ] && [ -d "$dir" ] && [ -w "$dir" ] || return 1
+  if [ -n "${SIL_MW4_TEST_FS_TYPE:-}" ]; then
+    case "$(printf '%s' "$SIL_MW4_TEST_FS_TYPE" | tr '[:upper:]' '[:lower:]')" in
+      apfs|hfs) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  /bin/df -T apfs,hfs "$dir" >/dev/null 2>&1
+}
+
+mw4_hd_dir_is_ccs_mirror() {   # <dir>
+  local dir=${1:-}
+  [ -n "$dir" ] && [ -d "$dir" ] && [ -d "$dir/objects" ] && [ ! -L "$dir/objects" ]
+}
+
+mw4_hd_dir_is_xpak_cache() {   # <dir>
+  local dir=${1:-} f
+  [ -n "$dir" ] && [ -d "$dir" ] || return 1
+  [ ! -d "$dir/objects" ] || return 1
+  [ -f "$dir/xpak_settings.bin" ] && return 0
+  for f in "$dir"/cache_*_2.xpak "$dir"/cache_*_2.xpakdata; do
+    [ -f "$f" ] && return 0
+  done
+  return 1
+}
+
+mw4_hd_cleanup_xpak_links() {   # [marker_file]
+  local marker="${1:-${mw4_ca_cache:-$home/cache/mw4-crossarch}/hd-xpak-links.tsv}"
+  local link_path expected actual
+  [ -f "$marker" ] && [ ! -L "$marker" ] || return 0
+  while IFS=$'\t' read -r link_path expected; do
+    [ -n "$link_path" ] && [ -n "$expected" ] || continue
+    [ -L "$link_path" ] || continue
+    actual=$(/usr/bin/readlink "$link_path" 2>/dev/null || true)
+    if [ "$actual" = "$expected" ]; then
+      rm -f -- "$link_path" 2>/dev/null || true
+    fi
+  done < "$marker"
+  rm -f -- "$marker" 2>/dev/null || true
+}
+
+mw4_hd_is_tracked_link() {   # <marker_file> <link_path>
+  local marker=$1 want=$2 lp exp actual
+  [ -f "$marker" ] && [ ! -L "$marker" ] && [ -L "$want" ] || return 1
+  actual=$(/usr/bin/readlink "$want" 2>/dev/null || true)
+  while IFS=$'\t' read -r lp exp; do
+    if [ "$lp" = "$want" ] && [ "$actual" = "$exp" ]; then
+      return 0
+    fi
+  done < "$marker"
+  return 1
+}
+
+mw4_hd_state_dir() {
+  printf '%s/cache/mw4-hd-state\n' "$home"
+}
+
+mw4_hd_manage_xpak_links() {   # <game_dir> <sp26_dir> <hd_mode> <link_opt> <cache_dir> <mirror_dir> [log_file]
+  local gdir=${1:-} sdir=${2:-} hd_mode=${3:-off} link_opt=${4:-0}
+  local cache_dir=${5:-} mirror_dir=${6:-} logf=${7:-/dev/null}
+  local state_dir
+  state_dir=$(mw4_hd_state_dir)
+  local marker="$state_dir/hd-xpak-links.tsv"
+  local legacy_marker="${mw4_ca_cache:-$home/cache/mw4-crossarch}/hd-xpak-links.tsv"
+  if [ ! -f "$marker" ] && [ -f "$legacy_marker" ] && [ ! -L "$legacy_marker" ]; then
+    mkdir -p "$state_dir" 2>/dev/null || true
+    cp -f "$legacy_marker" "$marker" 2>/dev/null && rm -f "$legacy_marker" 2>/dev/null || true
+  fi
+
+  if [ "$hd_mode" = "off" ] || [ "$link_opt" != "1" ]; then
+    mw4_hd_cleanup_xpak_links "$marker"
+    mw4_hd_cleanup_xpak_links "$legacy_marker"
+    return 0
+  fi
+
+  [ -n "$gdir" ] && [ -d "$gdir" ] && [ -n "$sdir" ] && [ -d "$sdir" ] || return 0
+  if ! mw4_hd_fs_supports_symlinks "$gdir" || { [ "$sdir" != "$gdir" ] && ! mw4_hd_fs_supports_symlinks "$sdir"; }; then
+    step "Notice: Modern Warfare 4 folder is on a read-only or non-APFS/HFS+ volume (e.g., exFAT); skipping optional xpak_cache link."
+    printf '%s Notice: skipping xpak_cache symlink (filesystem unsupported or read-only for %s)\n' "$(date +%FT%T)" "$gdir" >> "$logf" 2>/dev/null || true
+    return 0
+  fi
+
+  local root_xc="$gdir/xpak_cache"
+  local sp26_xc="$sdir/xpak_cache"
+  local want_target=""
+  if [ -n "$mirror_dir" ] && mw4_hd_dir_is_xpak_cache "$mirror_dir"; then
+    want_target="$mirror_dir"
+  elif [ -n "$cache_dir" ] && [ "$cache_dir" != "/" ] && [ ! -L "$cache_dir" ]; then
+    local cache_was_new=0
+    [ ! -e "$cache_dir" ] && cache_was_new=1
+    mkdir -p "$cache_dir/xpak_cache" 2>/dev/null || {
+      printf '%s Notice: could not create %s/xpak_cache; skipping xpak_cache symlink\n' "$(date +%FT%T)" "$cache_dir" >> "$logf" 2>/dev/null || true
+      return 0
+    }
+    if [ "$cache_was_new" = 1 ] && [ ! -e "$cache_dir/.siliconium-mw4-texcache" ] && [ ! -L "$cache_dir/.siliconium-mw4-texcache" ]; then
+      : > "$cache_dir/.siliconium-mw4-texcache" 2>/dev/null || true
+    fi
+    want_target="$cache_dir/xpak_cache"
+  else
+    return 0
+  fi
+
+  local new_entries=""
+  local root_real=0 sp26_real=0
+  [ -e "$root_xc" ] && [ ! -L "$root_xc" ] && root_real=1
+  if [ "$sdir" != "$gdir" ] && [ -e "$sp26_xc" ] && [ ! -L "$sp26_xc" ]; then
+    sp26_real=1
+  fi
+
+  if [ "$root_real" = 1 ]; then
+    # Preserve existing real <root>/xpak_cache; only unify sp26/xpak_cache -> ../xpak_cache if absent or ours.
+    if [ "$sdir" != "$gdir" ] && [ "$sp26_real" = 0 ]; then
+      if [ ! -L "$sp26_xc" ] || mw4_hd_is_tracked_link "$marker" "$sp26_xc"; then
+        ln -sfn "../xpak_cache" "$sp26_xc" 2>/dev/null &&
+          new_entries="${sp26_xc}	../xpak_cache"
+      fi
+    fi
+  elif [ "$sp26_real" = 1 ]; then
+    # Preserve existing real sp26/xpak_cache; link <root>/xpak_cache to it if absent or ours.
+    local sp26_base="${sdir##*/}"
+    if [ ! -L "$root_xc" ] || mw4_hd_is_tracked_link "$marker" "$root_xc"; then
+      ln -sfn "${sp26_base}/xpak_cache" "$root_xc" 2>/dev/null &&
+        new_entries="${root_xc}	${sp26_base}/xpak_cache"
+    fi
+  else
+    if [ ! -L "$root_xc" ] || mw4_hd_is_tracked_link "$marker" "$root_xc"; then
+      if ln -sfn "$want_target" "$root_xc" 2>/dev/null; then
+        new_entries="${root_xc}	${want_target}"
+      fi
+    fi
+    if [ "$sdir" != "$gdir" ]; then
+      if [ ! -L "$sp26_xc" ] || mw4_hd_is_tracked_link "$marker" "$sp26_xc"; then
+        if ln -sfn "$want_target" "$sp26_xc" 2>/dev/null; then
+          new_entries="${new_entries:+${new_entries}
+}${sp26_xc}	${want_target}"
+        fi
+      fi
+    fi
+  fi
+
+  # Remove any previously tracked link that is no longer part of new_entries.
+  if [ -f "$marker" ] && [ ! -L "$marker" ]; then
+    local old_lp old_exp n_lp n_exp actual keep
+    while IFS=$'\t' read -r old_lp old_exp; do
+      [ -n "$old_lp" ] && [ -n "$old_exp" ] || continue
+      keep=0
+      if [ -n "$new_entries" ]; then
+        while IFS=$'\t' read -r n_lp n_exp; do
+          [ "$n_lp" = "$old_lp" ] && keep=1 && break
+        done <<< "$new_entries"
+      fi
+      if [ "$keep" = 0 ] && [ -L "$old_lp" ]; then
+        actual=$(/usr/bin/readlink "$old_lp" 2>/dev/null || true)
+        [ "$actual" = "$old_exp" ] && rm -f -- "$old_lp" 2>/dev/null || true
+      fi
+    done < "$marker"
+  fi
+
+  if [ -n "$new_entries" ]; then
+    mkdir -p "$(dirname -- "$marker")" 2>/dev/null || true
+    printf '%s\n' "$new_entries" > "$marker" 2>/dev/null || true
+  else
+    rm -f -- "$marker" 2>/dev/null || true
+  fi
+}
+
+mw4_hd_manage_goldberg_ini() {   # <sp26_dir> <hd_mode> <goldberg_opt> [log_file]
+  local sdir=${1:-} hd_mode=${2:-off} goldberg_opt=${3:-0} logf=${4:-/dev/null}
+  [ -n "$sdir" ] && [ -d "$sdir" ] || return 0
+  local ss_dir="$sdir/steam_settings"
+  local ini="$ss_dir/configs.main.ini"
+  local bak="${ini}.siliconium-bak"
+  local state_dir
+  state_dir=$(mw4_hd_state_dir)
+  local track="$state_dir/hd-goldberg-ini.path"
+  local legacy_track="${mw4_ca_cache:-$home/cache/mw4-crossarch}/hd-goldberg-ini.path"
+  if [ ! -f "$track" ] && [ -f "$legacy_track" ] && [ ! -L "$legacy_track" ]; then
+    mkdir -p "$state_dir" 2>/dev/null || true
+    cp -f "$legacy_track" "$track" 2>/dev/null && rm -f "$legacy_track" 2>/dev/null || true
+  fi
+
+  if [ -L "$ss_dir" ] || [ -L "$ini" ] || [ -L "$bak" ]; then
+    return 0
+  fi
+
+  local ini_canon="$ini"
+  if [ -d "$ss_dir" ]; then
+    local ss_canon
+    ss_canon=$(cd -P -- "$ss_dir" 2>/dev/null && pwd -P) || ss_canon="$ss_dir"
+    ini_canon="$ss_canon/configs.main.ini"
+  fi
+
+  if [ "$hd_mode" = "off" ] || [ "$goldberg_opt" != "1" ]; then
+    if [ -f "$bak" ] && [ ! -L "$bak" ] && [ ! -L "$ini" ] && [ -f "$track" ] && [ ! -L "$track" ]; then
+      local tracked_path="" tracked_sha="" cur_sha=""
+      tracked_path=$(sed -n '1p' "$track" 2>/dev/null | tr -d '\r\n')
+      tracked_sha=$(sed -n 's/^sha256=//p' "$track" 2>/dev/null | head -n 1 | tr -d '\r\n')
+      if [ "$tracked_path" = "$ini" ] || [ "$tracked_path" = "$ini_canon" ]; then
+        if [ -f "$ini" ]; then
+          cur_sha=$(/usr/bin/shasum -a 256 "$ini" 2>/dev/null | awk '{print $1}') || cur_sha=""
+        fi
+        if [ -z "$tracked_sha" ] || [ "$cur_sha" = "$tracked_sha" ] || [ ! -f "$ini" ]; then
+          if mv -f "$bak" "$ini" 2>/dev/null; then
+            printf '%s Restored Goldberg configs.main.ini from .siliconium-bak\n' "$(date +%FT%T)" >> "$logf" 2>/dev/null || true
+          fi
+        else
+          # User edited unrelated keys after Siliconium enabled connectivity:
+          # revert ONLY offline and disable_lan_only back to backup values.
+          if /usr/bin/perl - "$ini" "$bak" <<'MW4_GB_REVERT_PERL' 2>/dev/null
+use strict;
+use warnings;
+use File::Basename qw(dirname);
+use File::Temp qw(tempfile);
+
+my ($ini, $bak) = @ARGV;
+exit 1 if -l $ini || !-f $ini || -l $bak || !-f $bak;
+
+sub read_raw {
+  open(my $fh, '<:raw', $_[0]) or die "open: $!";
+  local $/;
+  my $d = <$fh>;
+  close($fh);
+  return $d;
+}
+
+my $bak_raw = read_raw($bak);
+my $cur_raw = read_raw($ini);
+my $eol = ($cur_raw =~ /\r\n/) ? "\r\n" : "\n";
+my $had_nl = ($cur_raw =~ /\r?\n\z/) ? 1 : 0;
+
+my ($bak_had_conn, $bak_offline, $bak_lan) = (0, undef, undef);
+my $in_c = 0;
+for my $l (split /\r?\n/, $bak_raw) {
+  if ($l =~ /^\s*\[([^\]]+)\]\s*$/) {
+    my $s = lc($1); $s =~ s/^\s+|\s+$//g;
+    $in_c = ($s eq 'main::connectivity') ? 1 : 0;
+    $bak_had_conn = 1 if $in_c;
+    next;
+  }
+  if ($in_c) {
+    $bak_offline = $1 if !defined($bak_offline) && $l =~ /^\s*offline\s*=\s*(.*)$/i;
+    $bak_lan = $1 if !defined($bak_lan) && $l =~ /^\s*disable_lan_only\s*=\s*(.*)$/i;
+  }
+}
+
+my @lines = split /\r?\n/, $cur_raw, -1;
+pop @lines if $had_nl;
+my @out;
+$in_c = 0;
+for my $l (@lines) {
+  if ($l =~ /^\s*\[([^\]]+)\]\s*$/) {
+    my $s = lc($1); $s =~ s/^\s+|\s+$//g;
+    $in_c = ($s eq 'main::connectivity') ? 1 : 0;
+    push @out, $l;
+    next;
+  }
+  if ($in_c) {
+    if ($l =~ /^(\s*)offline(\s*=\s*).*$/i) {
+      push @out, "${1}offline${2}${bak_offline}" if defined $bak_offline;
+      next;
+    }
+    if ($l =~ /^(\s*)disable_lan_only(\s*=\s*).*$/i) {
+      push @out, "${1}disable_lan_only${2}${bak_lan}" if defined $bak_lan;
+      next;
+    }
+  }
+  push @out, $l;
+}
+
+my $reverted = join($eol, @out) . ($had_nl ? $eol : '');
+my @st = stat($ini);
+my $mode = @st ? ($st[2] & 07777) : 0644;
+my $dir = dirname($ini);
+my ($tfh, $tmp) = tempfile('.sil-mw4-gb-rev-XXXXXX', DIR => $dir, UNLINK => 0);
+binmode($tfh, ':raw');
+chmod($mode, $tfh);
+print {$tfh} $reverted or die "write: $!";
+close($tfh) or die "close: $!";
+rename($tmp, $ini) or die "rename: $!";
+MW4_GB_REVERT_PERL
+          then
+            rm -f -- "$bak" 2>/dev/null || true
+            printf '%s Surgically reverted Goldberg connectivity keys while preserving user edits in configs.main.ini\n' "$(date +%FT%T)" >> "$logf" 2>/dev/null || true
+          fi
+        fi
+        rm -f -- "$track" "$legacy_track" 2>/dev/null || true
+      fi
+    else
+      rm -f -- "$track" "$legacy_track" 2>/dev/null || true
+    fi
+    return 0
+  fi
+
+  [ -f "$ini" ] || return 0
+  local gb_rc=0
+  /usr/bin/perl - "$ini" "$bak" <<'MW4_GB_PERL' 2>/dev/null || gb_rc=$?
+  use strict;
+  use warnings;
+  use File::Basename qw(dirname);
+  use File::Temp qw(tempfile);
+
+  my ($ini, $bak) = @ARGV;
+  exit 0 if -l $ini || !-f $ini || -l $bak;
+  open(my $fh, '<:raw', $ini) or die "open: $!";
+  local $/;
+  my $orig = <$fh>;
+  close($fh);
+  exit 0 unless defined $orig;
+
+  my $eol = ($orig =~ /\r\n/) ? "\r\n" : "\n";
+  my @lines = split /\r?\n/, $orig, -1;
+  my $had_trailing_nl = ($orig =~ /\r?\n\z/) ? 1 : 0;
+  pop @lines if $had_trailing_nl;
+
+  my $in_conn = 0;
+  my $saw_conn = 0;
+  my $set_offline = 0;
+  my $set_lan = 0;
+  my @out;
+
+  my $flush_missing = sub {
+    push @out, "offline=0" unless $set_offline;
+    push @out, "disable_lan_only=1" unless $set_lan;
+    $set_offline = 1;
+    $set_lan = 1;
+  };
+
+  for my $line (@lines) {
+    if ($line =~ /^\s*\[([^\]]+)\]\s*$/) {
+      my $sec = lc($1);
+      $sec =~ s/^\s+|\s+$//g;
+      if ($in_conn) {
+        $flush_missing->();
+        $in_conn = 0;
+      }
+      if ($sec eq 'main::connectivity') {
+        $in_conn = 1;
+        $saw_conn = 1;
+      }
+      push @out, $line;
+      next;
+    }
+    if ($in_conn) {
+      if ($line =~ /^(\s*)offline(\s*=\s*).*$/i) {
+        push @out, "${1}offline${2}0";
+        $set_offline = 1;
+        next;
+      }
+      if ($line =~ /^(\s*)disable_lan_only(\s*=\s*).*$/i) {
+        push @out, "${1}disable_lan_only${2}1";
+        $set_lan = 1;
+        next;
+      }
+    }
+    push @out, $line;
+  }
+
+  if ($in_conn) {
+    $flush_missing->();
+  } elsif (!$saw_conn) {
+    push @out, '' if @out && $out[-1] ne '';
+    push @out, '[main::connectivity]', 'offline=0', 'disable_lan_only=1';
+  }
+
+  my $updated = join($eol, @out) . ($had_trailing_nl ? $eol : '');
+  exit 10 if $updated eq $orig;
+
+  my @st = stat($ini);
+  my $mode = @st ? ($st[2] & 07777) : 0644;
+  my $dir = dirname($ini);
+
+  sub atomic_write_raw {
+    my ($path, $data, $perm, $d) = @_;
+    my ($tfh, $tmp) = tempfile('.sil-mw4-gb-XXXXXX', DIR => $d, UNLINK => 0);
+    my $ok = eval {
+      binmode($tfh, ':raw');
+      chmod($perm, $tfh);
+      print {$tfh} $data or die "write: $!";
+      close($tfh) or die "close: $!";
+      $tfh = undef;
+      rename($tmp, $path) or die "rename: $!";
+      1;
+    };
+    if (!$ok) {
+      close($tfh) if defined $tfh;
+      unlink($tmp) if defined $tmp && -e $tmp;
+      die $@;
+    }
+  }
+
+  if (!-e $bak && !-l $bak) {
+    atomic_write_raw($bak, $orig, $mode, $dir);
+  }
+  atomic_write_raw($ini, $updated, $mode, $dir);
+MW4_GB_PERL
+  if [ "$gb_rc" -ne 0 ] && [ "$gb_rc" -ne 10 ]; then
+    printf '%s Notice: could not update Goldberg configs.main.ini (read-only or unwritable)\n' "$(date +%FT%T)" >> "$logf" 2>/dev/null || true
+    return 0
+  fi
+  if [ -f "$bak" ] && [ ! -L "$bak" ]; then
+    local existing_path="" existing_sha=""
+    if [ -f "$track" ] && [ ! -L "$track" ]; then
+      existing_path=$(sed -n '1p' "$track" 2>/dev/null || true)
+      existing_sha=$(sed -n 's/^sha256=//p' "$track" 2>/dev/null | head -n 1 || true)
+    fi
+    # Only record the managed digest when no digest is tracked yet for this INI path.
+    # Preserving the original managed digest ensures that any subsequent user edits
+    # (whether or not connectivity keys were re-applied) trigger selective restoration
+    # on disable/uninstall rather than overwriting user edits with the original backup.
+    if [ "$existing_path" != "$ini_canon" ] || [ -z "$existing_sha" ]; then
+      local patched_sha="" track_dir="" track_tmp=""
+      patched_sha=$(/usr/bin/shasum -a 256 "$ini" 2>/dev/null | awk '{print $1}') || patched_sha=""
+      track_dir=$(dirname -- "$track")
+      if [ ! -L "$track_dir" ]; then
+        mkdir -p "$track_dir" 2>/dev/null || true
+        if [ ! -L "$track" ]; then
+          track_tmp=$(mktemp "$track_dir/.hd-gb-track.XXXXXX" 2>/dev/null || true)
+          if [ -n "$track_tmp" ]; then
+            if [ -n "$patched_sha" ]; then
+              printf '%s\nsha256=%s\n' "$ini_canon" "$patched_sha" > "$track_tmp" 2>/dev/null || true
+            else
+              printf '%s\n' "$ini_canon" > "$track_tmp" 2>/dev/null || true
+            fi
+            mv -f "$track_tmp" "$track" 2>/dev/null || rm -f "$track_tmp" 2>/dev/null || true
+          fi
+        fi
+      fi
+    fi
+    rm -f -- "$legacy_track" 2>/dev/null || true
+    if [ "$gb_rc" -eq 0 ]; then
+      printf '%s Enabled Goldberg configs.main.ini connectivity (backup: .siliconium-bak)\n' "$(date +%FT%T)" >> "$logf" 2>/dev/null || true
+    fi
+  fi
+}
+
+mw4_stop_hd_textures() {
+  local cache_root="${mw4_ca_cache:-$home/cache/mw4-crossarch}"
+  local pid_file="$cache_root/hd-proxy.pid"
+  local port_file="$cache_root/hd-proxy.port"
+  local pid="${mw4_hd_proxy_pid:-}"
+  if [ -z "$pid" ] && [ -f "$pid_file" ] && [ ! -L "$pid_file" ]; then
+    local fpid
+    fpid=$(tr -dc '0-9' < "$pid_file" 2>/dev/null || true)
+    if [ -n "$fpid" ] && kill -0 "$fpid" 2>/dev/null; then
+      case "$(/bin/ps -p "$fpid" -o command= 2>/dev/null || true)" in
+        *MW4Textures*) pid="$fpid" ;;
+      esac
+    fi
+  fi
+  if [ -n "$pid" ] && [ "$pid" != "$$" ]; then
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      local _i
+      for ((_i=0; _i<20; _i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    fi
+    if [ -n "${mw4_hd_proxy_pid:-}" ] && [ "$pid" = "$mw4_hd_proxy_pid" ]; then
+      wait "$pid" 2>/dev/null || true
+    fi
+  fi
+  mw4_hd_proxy_pid=""
+  unset MW4_CDN_PROXY_PORT
+  rm -f -- "$pid_file" "$port_file" 2>/dev/null || true
+}
+
+mw4_prepare_hd_textures() {   # [game_dir] [sp26_dir] [log_file]
+  local gdir=${1:-${mw4_dir:-}}
+  local sdir=${2:-${sp26_dir:-$gdir}}
+  local logf=${3:-${mw4_log:-/dev/null}}
+  local hd_mode cache_dir limit_gb mirror_dir link_opt goldberg_opt
+  hd_mode=$(mw4_hd_mode)
+  cache_dir=$(mw4_hd_cache_dir)
+  limit_gb=$(mw4_hd_cache_limit_gb)
+  mirror_dir="${MW4_HD_MIRROR_DIR:-}"
+  link_opt="${MW4_HD_LINK_XPAK_CACHE:-0}"
+  goldberg_opt="${MW4_HD_GOLDBERG_NET:-0}"
+
+  unset MW4_CDN_PROXY_PORT
+  mw4_hd_proxy_pid=""
+
+  # Always reconcile reversible opt-in helpers (no-op if untouched and default off).
+  mw4_hd_manage_goldberg_ini "$sdir" "$hd_mode" "$goldberg_opt" "$logf"
+  mw4_hd_manage_xpak_links "$gdir" "$sdir" "$hd_mode" "$link_opt" "$cache_dir" "$mirror_dir" "$logf"
+
+  if [ "$hd_mode" = "off" ] || [ "$hd_mode" = "live" ]; then
+    return 0
+  fi
+
+  # For mirror mode pointing to an existing engine xpak_cache folder (no objects/),
+  # no local HTTP chunk proxy is needed.
+  if [ "$hd_mode" = "mirror" ]; then
+    if [ -z "$mirror_dir" ] || [ ! -d "$mirror_dir" ]; then
+      step "Warning: MW4 High-Res Textures mirror folder is missing; launching with base textures."
+      printf '%s Warning: MW4_HD_TEXTURES=mirror but MW4_HD_MIRROR_DIR is missing (%s)\n' "$(date +%FT%T)" "$mirror_dir" >> "$logf" 2>/dev/null || true
+      return 0
+    fi
+    if mw4_hd_dir_is_xpak_cache "$mirror_dir"; then
+      printf '%s High-Res Textures mirror mode using existing xpak_cache directly (%s)\n' "$(date +%FT%T)" "$mirror_dir" >> "$logf" 2>/dev/null || true
+      return 0
+    fi
+    if ! mw4_hd_dir_is_ccs_mirror "$mirror_dir"; then
+      step "Warning: MW4 High-Res Textures folder does not look like a local mirror or xpak_cache; launching with base textures."
+      printf '%s Warning: invalid MW4_HD_MIRROR_DIR (%s)\n' "$(date +%FT%T)" "$mirror_dir" >> "$logf" 2>/dev/null || true
+      return 0
+    fi
+  fi
+
+  local tex_bin="${MW4_TEXTURES_BIN:-$kit/../../Helpers/MW4Textures}"
+  if [ ! -x "$tex_bin" ]; then
+    step "Warning: MW4 High-Res Textures helper not found; launching without local texture cache proxy."
+    printf '%s Warning: MW4Textures helper missing at %s; continuing without proxy\n' "$(date +%FT%T)" "$tex_bin" >> "$logf" 2>/dev/null || true
+    return 0
+  fi
+
+  local cache_root="${mw4_ca_cache:-$home/cache/mw4-crossarch}"
+  local log_root="${mw4_logs:-$home/logs/mw4}"
+  mkdir -p "$cache_root" "$log_root" 2>/dev/null || true
+  local port_file="$cache_root/hd-proxy.port"
+  local pid_file="$cache_root/hd-proxy.pid"
+  local proxy_log="$log_root/hd-textures-proxy.log"
+  rm -f -- "$port_file" "$pid_file" 2>/dev/null || true
+
+  local proxy_args=(proxy --cache-dir "$cache_dir" --limit-gb "$limit_gb" --port-file "$port_file" --pid-file "$pid_file")
+  if [ -n "$mirror_dir" ] && mw4_hd_dir_is_ccs_mirror "$mirror_dir"; then
+    proxy_args+=(--mirror-dir "$mirror_dir")
+  fi
+  if [ "$hd_mode" = "mirror" ]; then
+    proxy_args+=(--offline-only)
+  fi
+
+  env -u DYLD_INSERT_LIBRARIES -u DIRHELPER_USER_DIR_SUFFIX -u MTL_HUD_ENABLED -u MTL_HUD_LOG_ENABLED \
+    "$tex_bin" "${proxy_args[@]}" </dev/null >> "$proxy_log" 2>&1 &
+  mw4_hd_proxy_pid=$!
+
+  local _i=0 port=""
+  for ((_i=0; _i<50; _i++)); do
+    if [ -f "$port_file" ] && [ ! -L "$port_file" ]; then
+      port=$(tr -dc '0-9' < "$port_file" 2>/dev/null || true)
+      if [ -n "$port" ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; then
+        break
+      fi
+      port=""
+    fi
+    kill -0 "$mw4_hd_proxy_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+
+  if [ -n "$port" ] && kill -0 "$mw4_hd_proxy_pid" 2>/dev/null; then
+    export MW4_CDN_PROXY_PORT="$port"
+    printf '%s MW4 High-Res Textures proxy active (mode=%s port=%s limit=%sGB cache=%s)\n' \
+      "$(date +%FT%T)" "$hd_mode" "$port" "$limit_gb" "$cache_dir" >> "$logf" 2>/dev/null || true
+  else
+    step "Warning: MW4 High-Res Textures proxy could not start; launching MW4 normally."
+    printf '%s Warning: MW4Textures proxy failed to bind within 5s (see %s)\n' "$(date +%FT%T)" "$proxy_log" >> "$logf" 2>/dev/null || true
+    mw4_stop_hd_textures
+  fi
+  return 0
+}
+# MW4_HD_TEXTURES_END
+
 mw4_start_wineserver() {
-  local shim="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
-  sil_ca_start_wineserver "$WINESERVER" -p60 "$shim" "${MW4_MSYNC_FIX:-1}" /dev/null || true
+  local msync_shim="$kit/payload/mw4/libmw4-msync-vmmap.dylib"
+  local net_shim="$kit/payload/mw4/libmw4-wineserver-net-arm64.dylib"
+  local ws_shims="" hd_mode="off" ws_net_fix="" ws_proxy_port=""
+  if [ "${MW4_MSYNC_FIX:-1}" != "0" ] && [ -f "$msync_shim" ]; then
+    ws_shims="$msync_shim"
+  fi
+  if declare -F mw4_hd_mode >/dev/null 2>&1; then
+    hd_mode=$(mw4_hd_mode)
+  fi
+  if [ "$hd_mode" != "off" ] && [ -f "$net_shim" ]; then
+    ws_shims="${ws_shims:+${ws_shims}:}$net_shim"
+    ws_net_fix="1"
+    ws_proxy_port="${MW4_CDN_PROXY_PORT:-}"
+  fi
+  if [ -n "$ws_shims" ]; then
+    if [ -n "$ws_net_fix" ]; then
+      MW4_WS_NET_FIX="$ws_net_fix" MW4_CDN_PROXY_PORT="$ws_proxy_port" \
+        sil_ca_start_wineserver "$WINESERVER" -p60 "$ws_shims" 1 /dev/null || true
+    else
+      sil_ca_start_wineserver "$WINESERVER" -p60 "$ws_shims" 1 /dev/null || true
+    fi
+  else
+    sil_ca_start_wineserver "$WINESERVER" -p60 "" 0 /dev/null || true
+  fi
 }
 
 mw4_stop_wineserver() {
@@ -856,6 +1491,31 @@ mw4_tune_profiles() {
     if ($1 <= 32767 && $2 <= 32767) {
       $explicit_res = "${1}x${2}";
     }
+  }
+
+  my $explicit_upscaling = '';
+  if (defined $ENV{MW4_UPSCALING_QUALITY}) {
+    (my $u = $ENV{MW4_UPSCALING_QUALITY}) =~ s/^\s+|\s+$//g;
+    my %valid_upscaling = (
+      'ultra performance'   => 'Ultra Performance',
+      'maximum performance' => 'Maximum Performance',
+      'balanced'            => 'Balanced',
+      'maximum quality'     => 'Maximum Quality',
+      'native resolution'   => 'Native Resolution',
+    );
+    $explicit_upscaling = $valid_upscaling{lc($u)} // '';
+  }
+  my $explicit_tex_q = '';
+  if (defined $ENV{MW4_TEXTURE_QUALITY} && $ENV{MW4_TEXTURE_QUALITY} =~ /^\s*([0-3])\s*$/) {
+    $explicit_tex_q = $1;
+  }
+  my $hd_mode = lc($ENV{MW4_HD_TEXTURES} // 'off');
+  $hd_mode =~ s/^\s+|\s+$//g;
+  $hd_mode = 'off' unless $hd_mode =~ /^(?:live|cache|mirror)$/;
+  my $hd_stream_mb = '32768';
+  if (defined $ENV{MW4_HD_STREAM_LIMIT_MB} && $ENV{MW4_HD_STREAM_LIMIT_MB} =~ /^\s*(\d+)\s*$/) {
+    my $n = int($1);
+    $hd_stream_mb = "$n" if $n >= 512 && $n <= 65536;
   }
 
   my $native_dlss_fg_avail = ($ca_mtl4 eq '1' && $ca_mfx eq '1') ? 1 : 0;
@@ -1478,6 +2138,12 @@ mw4_tune_profiles() {
   if ($reflection_stages eq '1' || $reflection_stages eq '2') {
     $always_kv{'ReflectionProbeRelighting'} = $reflection_stages;
   }
+  if ($explicit_upscaling ne '' && $ca_mfx ne '0') {
+    $always_kv{'DLSSPerfModeMP'} = $explicit_upscaling;
+  }
+  if ($explicit_tex_q ne '') {
+    $always_kv{'TextureQuality'} = $explicit_tex_q;
+  }
 
   my @preset_list = (
     ['Resolution',                       "${cfg_w}x${cfg_h}"],
@@ -1852,8 +2518,10 @@ mw4_tune_profiles() {
     }
   }
 
-  # Explicit MW4_RES change sync (only updates when user explicitly changes MW4_RES).
+  # Explicit MW4_RES change sync (only updates when user explicitly changes MW4_RES,
+  # or re-syncs back to planned Automatic size when reverting from explicit MW4_RES to Automatic).
   my %res_sync;
+  my $res_reverted = 0;
   if ($perf_tune ne '0') {
     if ($explicit_res ne '') {
       my $prev_res = read_small_text($res_stamp);
@@ -1867,7 +2535,15 @@ mw4_tune_profiles() {
         );
       }
     } elsif (-f $res_stamp && !-l $res_stamp) {
-      unlink($res_stamp);
+      $res_reverted = 1;
+      if ($cfg_w > 0 && $cfg_h > 0) {
+        %res_sync = (
+          'Resolution'      => "${cfg_w}x${cfg_h}",
+          'WindowWidth'     => "$cfg_w",
+          'WindowHeight'    => "$cfg_h",
+          'WindowMaximized' => 'false',
+        );
+      }
     }
   }
 
@@ -1949,6 +2625,9 @@ mw4_tune_profiles() {
       atomic_write($res_stamp, "$explicit_res\n");
     }
   }
+  if ($res_reverted && -f $res_stamp && !-l $res_stamp) {
+    unlink($res_stamp);
+  }
 
   # Tune */g.cod26.1.0.l.txt* (audio, HTTP texture streaming, and MW4_AIM_INPUT).
   my $http_stream_mb = compute_http_stream_mb($mem_gb);
@@ -1960,14 +2639,18 @@ mw4_tune_profiles() {
     'EffectsVolume'         => '1.000000',
     'VoiceVolume'           => '1.000000',
     'Volume'                => '1.000000',
-    'HTTPStreamUsageLimit'  => 'true',
-    'HTTPStreamLimitMBytes' => $http_stream_mb,
+    'HTTPStreamUsageLimit'  => ($hd_mode ne 'off') ? 'false' : 'true',
+    'HTTPStreamLimitMBytes' => ($hd_mode ne 'off') ? $hd_stream_mb : $http_stream_mb,
   );
 
   my %g_always = (
     'WindowsSonicEnable'        => 'false',
     'AudioWantedChannelsNumber' => '2',
   );
+  if ($hd_mode ne 'off') {
+    $g_always{'HTTPStreamUsageLimit'}  = 'false';
+    $g_always{'HTTPStreamLimitMBytes'} = $hd_stream_mb;
+  }
   if ($aim_input eq 'controller') {
     $g_always{'EnableGamepad@0'} = 'true';
   } elsif ($aim_input eq 'mouse') {
@@ -1976,6 +2659,7 @@ mw4_tune_profiles() {
 
   my @existing_audio = find_config_files('audio');
   my $profile_stamp = "$prefix/.sil-mw4-profile-preset-v1";
+  my $hd_stream_stamp = "$prefix/.sil-mw4-hd-stream-v1";
   my $aim_per_profile_marker = "$prefix/.sil-mw4-aim-per-profile-v1";
   my $had_per_profile_marker = (-e $aim_per_profile_marker || -l $aim_per_profile_marker) ? 1 : 0;
   if ($perf_tune ne '0' && !-e $preset_v1 && !-e $profile_stamp && !-l $profile_stamp) {
@@ -1998,7 +2682,17 @@ mw4_tune_profiles() {
       $thermal_done{http} = 1;
     }
   } else {
-    if ($perf_tune ne '0' && !$thermal_done{http}) {
+    if ($hd_mode eq 'off' && $perf_tune ne '0' && -f $hd_stream_stamp && !-l $hd_stream_stamp) {
+      my $prev_hd_mb = read_small_text($hd_stream_stamp);
+      my %restore_old = ('HTTPStreamUsageLimit' => 'false');
+      my %restore_new = ('HTTPStreamUsageLimit' => 'true');
+      if ($prev_hd_mb =~ /^\d+$/) {
+        $restore_old{'HTTPStreamLimitMBytes'} = $prev_hd_mb;
+        $restore_new{'HTTPStreamLimitMBytes'} = $http_stream_mb;
+      }
+      update_files(\@existing_audio, \%g_always, 1, \%restore_old, \%restore_new, undef);
+      unlink($hd_stream_stamp);
+    } elsif ($hd_mode eq 'off' && $perf_tune ne '0' && !$thermal_done{http}) {
       my %http_old = ('HTTPStreamUsageLimit' => 'false', 'HTTPStreamLimitMBytes' => '0');
       my %http_new = ('HTTPStreamUsageLimit' => 'true',  'HTTPStreamLimitMBytes' => $http_stream_mb);
       if (update_files(\@existing_audio, \%g_always, 1, \%http_old, \%http_new, undef)) {
@@ -2007,6 +2701,9 @@ mw4_tune_profiles() {
     } else {
       update_files(\@existing_audio, \%g_always, 0, {}, {}, undef);
     }
+  }
+  if ($hd_mode ne 'off' && @existing_audio && !-l $hd_stream_stamp) {
+    atomic_write($hd_stream_stamp, "$hd_stream_mb\n");
   }
 
   # Track MW4_AIM_INPUT=auto per profile directory ($profile_dir/.sil-mw4-aim-auto-v1).
@@ -2072,6 +2769,199 @@ mw4_tune_profiles() {
 MW4_TUNE_PERL
 }
 
+# Sync primary display name (from displaymode name / CGMainDisplayID) into MW4's
+# Monitor@0;2059;35888 setting (unquoted in s.1.0.cod26.txt) so fullscreen borderless
+# opens on the active primary display. Stock /usr/bin/perl, zero python3, symlink-safe.
+# Opt-out via SIL_SYNC_PRIMARY_MONITOR=0 or MW4_SYNC_PRIMARY_MONITOR=0.
+mw4_sync_primary_monitor() {   # <prefix>
+  [ "${SIL_SYNC_PRIMARY_MONITOR:-1}" != "0" ] || return 0
+  [ "${MW4_SYNC_PRIMARY_MONITOR:-1}" != "0" ] || return 0
+  local pfx="${1:-}" dm_bin mon_name
+  [ -n "$pfx" ] && [ ! -L "$pfx" ] && [ -d "$pfx/drive_c/users" ] && [ ! -L "$pfx/drive_c/users" ] || return 0
+  dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
+  [ -x "$dm_bin" ] || return 0
+  mon_name=$(env -u DYLD_INSERT_LIBRARIES "$dm_bin" name 2>/dev/null | tr -d '\r\n') || return 0
+  case "$mon_name" in
+    ''|*\"*|*\\*) return 0 ;;
+  esac
+  /usr/bin/perl - "$pfx" "$mon_name" <<'MW4_MON_PERL' 2>/dev/null || true
+  use strict;
+  use warnings;
+  use Cwd qw(abs_path);
+  use File::Basename qw(dirname);
+  use File::Temp qw(tempfile);
+
+  my ($pfx, $mon) = @ARGV;
+  my $prefix = abs_path($pfx // '');
+  exit 0 unless defined $prefix && -d $prefix && !-l $pfx && defined $mon && $mon ne '';
+
+  sub under_prefix {
+    my ($p) = @_;
+    return 0 unless defined $p && !-l $p;
+    my $r = abs_path($p);
+    return defined $r && ($r eq $prefix || index($r, "$prefix/") == 0);
+  }
+
+  my $users = "$prefix/drive_c/users";
+  exit 0 unless under_prefix($users) && -d $users;
+  opendir(my $udh, $users) or exit 0;
+  my @ulist = sort grep { $_ ne '.' && $_ ne '..' } readdir($udh);
+  closedir($udh);
+
+  for my $u (@ulist) {
+    next if $u eq 'Public' || $u eq 'Default' || $u eq 'All Users' || $u eq 'Default User';
+    my $up = "$users/$u";
+    next unless under_prefix($up) && -d $up;
+    for my $chain (
+      ['AppData', 'Local', 'Activision', 'Call of Duty', 'players'],
+      ['Documents', 'Call of Duty', 'players'],
+    ) {
+      my $cur = $up;
+      my $ok = 1;
+      for my $seg (@$chain) {
+        $cur .= "/$seg";
+        if (-l $cur || !-d $cur) { $ok = 0; last; }
+      }
+      next unless $ok && under_prefix($cur);
+      opendir(my $pdh, $cur) or next;
+      my @files = sort grep { /^s\.1\.0\.cod26\.txt(?:\d+)?$/ } readdir($pdh);
+      closedir($pdh);
+      for my $f (@files) {
+        my $fp = "$cur/$f";
+        next unless -f $fp && under_prefix($fp);
+        open(my $fh, '<:raw', $fp) or next;
+        local $/;
+        my $orig = <$fh>;
+        close($fh);
+        next unless defined $orig;
+        my $updated = $orig;
+        $updated =~ s{^((?:\xEF\xBB\xBF)?[ \t]*Monitor\@0(?:;[^=\r\n]*)?[ \t]*=[ \t]*)((?:(?!\/\/)[^\r\n])*?)([ \t]*(?:\/\/[^\r\n]*)?)(\r?)$}{
+          my ($head, $cur_val, $tail, $cr) = ($1, $2, $3, $4);
+          (my $trimmed = $cur_val) =~ s/^\s+|\s+$//g;
+          ($trimmed ne $mon) ? ($head . $mon . $tail . $cr) : ($head . $cur_val . $tail . $cr);
+        }mge;
+        if ($updated ne $orig) {
+          my @st = stat($fp);
+          my $mode = @st ? ($st[2] & 07777) : 0644;
+          my ($tfh, $tmp) = tempfile('.sil-mw4-mon-XXXXXX', DIR => dirname($fp), UNLINK => 0);
+          my $wrote = eval {
+            binmode($tfh, ':raw');
+            chmod($mode, $tfh);
+            print {$tfh} $updated or die "write: $!";
+            close($tfh) or die "close: $!";
+            $tfh = undef;
+            rename($tmp, $fp) or die "rename: $!";
+            1;
+          };
+          if (!$wrote) {
+            close($tfh) if defined $tfh;
+            unlink($tmp) if defined $tmp && -e $tmp;
+          }
+        }
+      }
+    }
+  }
+MW4_MON_PERL
+}
+
+# Inspect effective EnableGamepad@0 state across MW4 profile configs without modifying files.
+# Prints one of: true, false, mixed, none.
+mw4_inspect_aim_cfg() {   # <prefix>
+  local pfx="${1:-}"
+  [ -n "$pfx" ] && [ -d "$pfx" ] && [ ! -L "$pfx" ] || { printf 'none\n'; return 0; }
+  local base_real users="$pfx/drive_c/users"
+  base_real=$(cd -P -- "$pfx" 2>/dev/null && pwd -P) || { printf 'none\n'; return 0; }
+  [ -d "$users" ] && [ ! -L "$users" ] || { printf 'none\n'; return 0; }
+  local has_true=0 has_false=0 u pdir pdir_real sub f bn suf val
+  for u in "$users"/*; do
+    [ -d "$u" ] && [ ! -L "$u" ] || continue
+    for pdir in \
+      "$u/AppData/Local/Activision/Call of Duty/players" \
+      "$u/Documents/Call of Duty/players"; do
+      [ -d "$pdir" ] && [ ! -L "$pdir" ] || continue
+      pdir_real=$(cd -P -- "$pdir" 2>/dev/null && pwd -P) || continue
+      case "$pdir_real" in
+        "$base_real"/*) ;;
+        *) continue ;;
+      esac
+      for sub in "$pdir"/*; do
+        [ -d "$sub" ] && [ ! -L "$sub" ] || continue
+        for f in "$sub"/g.cod26.1.0.l.txt*; do
+          [ -f "$f" ] && [ ! -L "$f" ] || continue
+          bn="${f##*/}"
+          suf="${bn#g.cod26.1.0.l.txt}"
+          case "$suf" in
+            "") ;;
+            *[!0-9]*) continue ;;
+          esac
+          val=$(LC_ALL=C /usr/bin/awk '
+            {
+              sub(/\r$/, "")
+              if (NR == 1) sub(/^\357\273\277/, "")
+              if ($0 ~ /^[ \t]*EnableGamepad@0(;[^=]*)?[ \t]*=/) {
+                v = $0
+                sub(/^[^=]*=[ \t]*/, "", v)
+                sub(/[ \t]*(\/\/.*)?$/, "", v)
+                v = tolower(v)
+                if (v == "true" || v == "false") res = v
+              }
+            }
+            END { if (res != "") print res }
+          ' "$f" 2>/dev/null || true)
+          case "$val" in
+            true) has_true=1 ;;
+            false) has_false=1 ;;
+          esac
+        done
+      done
+    done
+  done
+  if [ "$has_true" = 1 ] && [ "$has_false" = 1 ]; then
+    printf 'mixed\n'
+  elif [ "$has_true" = 1 ]; then
+    printf 'true\n'
+  elif [ "$has_false" = 1 ]; then
+    printf 'false\n'
+  else
+    printf 'none\n'
+  fi
+}
+
+# Log non-intrusive MW4 controller diagnostics (effective aim_cfg state + actionable notices
+# when a connected controller is blocked by preserved EnableGamepad@0=false or missing macOS
+# Input Monitoring permission for Bluetooth). Never modifies user profile configs.
+mw4_log_controller_diagnostics() {   # <prefix> <mw4_log> [ctrl_summary]
+  local pfx="${1:-}" logf="${2:-}" summary="${3:-}"
+  local aim_cfg aim_mode ctrls
+  aim_cfg=$(mw4_inspect_aim_cfg "$pfx")
+  aim_mode="${MW4_AIM_INPUT:-auto}"
+  ctrls="${SIL_CONTROLLERS:-}"
+  if [ -n "$logf" ]; then
+    printf '%s controller diagnostics: aim_mode=%s aim_cfg=%s ctrl_connected=%s input_mon=%s%s\n' \
+      "$(date +%FT%T)" "$aim_mode" "$aim_cfg" "${SIL_CONTROLLER_CONNECTED:-0}" "${SIL_INPUT_MONITORING:-unknown}" \
+      "${summary:+ ${summary}}" >> "$logf"
+  fi
+  if [ "${SIL_CONTROLLER_CONNECTED:-0}" = 1 ] && [ "$aim_mode" = auto ] &&
+     { [ "$aim_cfg" = false ] || [ "$aim_cfg" = mixed ]; }; then
+    step "Notice: Controller connected, but MW4's existing profile has Aiming Input Device set to Mouse (EnableGamepad@0=false) and is preserved in Automatic mode. To aim with controller, choose MW4 Settings -> Aiming input device -> Controller (or change it in-game under Settings -> Controller)."
+    if [ -n "$logf" ]; then
+      printf '%s Notice: SIL_CONTROLLER_CONNECTED=1 with MW4_AIM_INPUT=auto and aim_cfg=%s (preserved M&K profile); switch MW4 Settings -> Aiming input device -> Controller or in-game Settings -> Controller\n' \
+        "$(date +%FT%T)" "$aim_cfg" >> "$logf"
+    fi
+  fi
+  if [ "${SIL_INPUT_MONITORING:-}" = 0 ] && [ -n "$ctrls" ]; then
+    case "$ctrls" in
+      *,BT,*|*,BT\)*|*"(BT"*|*"Bluetooth"*)
+        step "Warning: Bluetooth controller detected, but macOS Input Monitoring permission is off. Enable Siliconium in System Settings -> Privacy & Security -> Input Monitoring and relaunch if Bluetooth controller input does not respond."
+        if [ -n "$logf" ]; then
+          printf '%s Warning: Bluetooth controller detected in SIL_CONTROLLERS with SIL_INPUT_MONITORING=0; enable Input Monitoring for Siliconium in System Settings\n' \
+            "$(date +%FT%T)" >> "$logf"
+        fi
+        ;;
+    esac
+  fi
+}
+
 # Reap MW4 crash handlers without touching unrelated Siliconium titles or
 # live sessions when invoked under a custom sandbox SIL_HOME.
 mw4_reap_crash_handlers() {
@@ -2125,6 +3015,9 @@ mw4_stop() {
     pkill -TERM -if '(^|[[:space:]"])C:\\mw4\\(sp26\\)?sp26-cod\.exe([[:space:]"]|$)' 2>/dev/null || true
   fi
   mw4_reap_crash_handlers
+  if declare -F mw4_stop_hd_textures >/dev/null 2>&1; then
+    mw4_stop_hd_textures
+  fi
   gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
   dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
   if declare -F sil_dx12_display_restore >/dev/null 2>&1; then
@@ -2417,7 +3310,7 @@ mw4_launch() {
   mw4_dir="" sp26_dir="" sp26_sub="" mw4_exe_path="" exe_rel=""
   dm_bin="${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}"
   gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
-  dm_pid="" dm_switched=0 wine_pid="" prompts_pid="" drv_name="" has_randgrid=0
+  dm_pid="" dm_switched=0 wine_pid="" prompts_pid="" mw4_hd_proxy_pid="" drv_name="" has_randgrid=0
   mw4_lock_held=0 mw4_cleaned=0 mw4_cancelled=0 wine_bin=""
 
   mw4_check_runtime_symlinks
@@ -2558,13 +3451,13 @@ mw4_launch() {
     die "Unsafe Modern Warfare 4 Wine prefix layout."
   mkdir -p "$sys32" "$sys32/drivers"
   local mod_name mod_src
-  for mod_name in ci.dll bcrypt.dll winedevice-ec.exe winedevice.exe services.exe ntoskrnl.exe ntdll.dll kernelbase.dll kernel32.dll win32u.dll winemac.drv; do
+  for mod_name in ci.dll bcrypt.dll winedevice-ec.exe winedevice.exe services.exe ntoskrnl.exe ntdll.dll kernelbase.dll kernel32.dll win32u.dll winemac.drv xinput1_4.dll xinput9_1_0.dll xinput1_3.dll; do
     mod_src="$mw4_ca_engine/lib/wine/aarch64-windows/$mod_name"
     [ -f "$mod_src" ] || continue
     (mw4_sync_module "$mod_src" "$sys32/$mod_name") ||
       die "Could not synchronize $mod_name in Modern Warfare 4's ARM64 prefix."
   done
-  for mod_name in winebus.sys winehid.sys hidclass.sys hidparse.sys; do
+  for mod_name in winebus.sys winehid.sys hidclass.sys hidparse.sys winexinput.sys; do
     mod_src="$mw4_ca_engine/lib/wine/aarch64-windows/$mod_name"
     [ -f "$mod_src" ] || continue
     (mw4_sync_module "$mod_src" "$sys32/drivers/$mod_name") ||
@@ -2662,6 +3555,9 @@ Windows Registry Editor Version 5.00
 "Hidraw"=dword:00000000
 
 [HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/200e]
+"Hidraw"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\winebus\Devices\057e/0337]
 "Hidraw"=dword:00000000
 REG
   if [ "${MW4_DISABLE_GAMEINPUT:-1}" != 0 ]; then
@@ -2768,6 +3664,7 @@ REG
   local perf_tune="${MW4_PERF_TUNE:-1}"
   mw4_tune_profiles "$mw4_ca_prefix" "$cfg_w" "$cfg_h" "$mem_gb" "$gpu_cores" "$pcores" "$gpu_tier" "$chip_gen" "$ca_mtl4" "$ca_mfx" "$ca_dlss_fg" "$perf_tune" "$gpu_score" 2>/dev/null ||
     die "Could not update the MW4 settings. Check that the game is closed and the profile is writable."
+  mw4_sync_primary_monitor "$mw4_ca_prefix"
 
   # Clear stale Safe Mode crash marker so "Run in Safe Mode?" never blocks launch
   mw4_clear_locks "$mw4_dir" "$sp26_dir"
@@ -2784,6 +3681,13 @@ REG
       kill -TERM "$prompts_pid" 2>/dev/null || true
       wait "$prompts_pid" 2>/dev/null || true
       prompts_pid=""
+    fi
+    if declare -F mw4_stop_hd_textures >/dev/null 2>&1; then
+      mw4_stop_hd_textures
+    elif [ -n "${mw4_hd_proxy_pid:-}" ]; then
+      kill -TERM "$mw4_hd_proxy_pid" 2>/dev/null || true
+      wait "$mw4_hd_proxy_pid" 2>/dev/null || true
+      mw4_hd_proxy_pid=""
     fi
     if [ -n "${wine_pid:-}" ] && kill -0 "$wine_pid" 2>/dev/null; then
       kill -TERM "$wine_pid" 2>/dev/null || true
@@ -2860,9 +3764,11 @@ REG
   fi
 
   # 7. Stop any lingering wineserver from an earlier session so winedevice/winebus
-  #    re-reads fresh controller env, then start persistent ARM64 wineserver
+  #    re-reads fresh controller env, prepare optional High-Res Textures helpers
+  #    (default off = strict no-op), then start persistent ARM64 wineserver
   #    (with msync mach_vm_map KERN_NO_SPACE guard) & Ricochet Randgrid.sys driver.
   mw4_stop_wineserver "$WINESERVER"
+  mw4_prepare_hd_textures "$mw4_dir" "$sp26_dir" "$mw4_log"
   mw4_start_wineserver
   local rg_path win_rg=""
   rg_path=$(mw4_find_file_ci "$mw4_dir" "Randgrid.sys" 2>/dev/null || true)
@@ -2892,11 +3798,21 @@ REG
   #    - D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0 cuts shader/heap overhead across ALL M1-M5+
   #      (overridable via MW4_D3DM_RGB32_TYPED_BUFFERS=1).
   #    - Chip-aware NaN/Inf/Position-Invariance:
-  #      * Apple7 (M1 family, chip_gen <= 1): default nan=0,0 + pi=0 (live-proven spotless
-  #        across Stadium + MAYHEM APC with gotg.exe + hardened lighting; -6.83 ms GPU total).
-  #      * Apple8/9/10+ (M2/M3/M4/M5+, chip_gen >= 2): default nan=1,1 + pi=1 (preserves M2+
-  #        NaN/Inf speckle protection & Z-invariance; Apple10/M5 hardware-zeroes SAMPLE_NAN_TO_ZERO).
-  #      All individual MW4_D3DM_* overrides and MW4_D3DM_FAST_IR=1 remain supported & cache-isolated.
+  #      * All M1-M5+ Macs (chip_gen >= 1): default nan=1,1 (D3DM_SAMPLE_NAN_TO_ZERO=1,
+  #        D3DM_FLUSH_POS_INF_TO_NAN=1), matching Apple GPTK 4 D3DMCompiler (0x96850..0x96b00)
+  #        which requires software SAMPLE_NAN_TO_ZERO + FLUSH_POS_INF_TO_NAN on Apple7/8/9
+  #        (gotg.exe patchStoreOutput only flushes FP32 Fragment SV_Target outputs, whereas
+  #        patchSampleCore flushNanToZero zeroes NaN & +/-Inf across Compute + Fragment + Vertex,
+  #        preventing 8x8/16x16 world-space black compute-tile poisoning near HDR fire/volumetric
+  #        /probe edges on M1; Apple10/M5 hardware-zeroes SAMPLE_NAN_TO_ZERO).
+  #      * Apple7 (M1 family, chip_gen <= 1): default pi=0; Apple8+ (M2-M5+, chip_gen >= 2): pi=1.
+  #      All individual MW4_D3DM_* overrides, MW4_SAMPLE_NAN_STAGE_MASK, and MW4_D3DM_FAST_IR=1
+  #      remain supported & cache-isolated.
+  #    - Keep D3DM_FORCE_RTZ_TEXWRITE unset (opt-in via MW4_D3DM_FORCE_RTZ_TEXWRITE=0|1 or
+  #      D3DM_FORCE_RTZ_TEXWRITE=0|1 with .rtz0/.rtz1 cache isolation): Apple7 AGXG13X lacks
+  #      hardware texture-write RTZ (supportsTextureWriteRoundingMode:1 = NO), so AGXCompilerCore
+  #      (getTextureWriteRTZMode mode 2) lowers .rtz via software buildEmulatedIsF16Format +
+  #      buildSaturateF32ToF16Limits ALU on every FP32 texture/framebuffer write.
   #    - Keep the three LLVM/AIR compiler overrides unset by default (opt-in via MW4_*=1).
   #    - Default drawables: 3 on all >=16 GB Macs (+8.3 MB at 1080p BGRA8; prevents
   #      the PresentMTL4 nextDrawable half-FPS deadlock whenever a player toggles
@@ -2914,7 +3830,7 @@ REG
   export D3DM_NVNGX_PATH="C:\\windows\\system32"
   local bc_def=1 nan_def=1 pi_def=1 rgb32_def=0
   if [ "${chip_gen:-1}" -le 1 ] 2>/dev/null; then
-    nan_def=0; pi_def=0
+    pi_def=0
   fi
   if [ "${MW4_D3DM_FAST_IR:-0}" = "1" ]; then
     bc_def=0; nan_def=0; pi_def=0; rgb32_def=0
@@ -2939,9 +3855,14 @@ REG
     0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$MW4_D3DM_RGB32_TYPED_BUFFERS" ;;
     *)   export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$rgb32_def" ;;
   esac
-  # Keep Apple IR defaults (MIN_LOD_CLAMP=1, UNALIGNED_TYPED=1, REDUCE_SINCOS=1) unset by
-  # default to prevent unclamped mip-0 lightmap/probe sampling and typed-buffer/trig corruption;
-  # opt-in overrides remain supported via MW4_*/D3DM_*/SIL_IR_* with .mlc/.uat/.rsc isolation.
+  # Keep Apple IR defaults (FORCE_RTZ_TEXWRITE=0, MIN_LOD_CLAMP=1, UNALIGNED_TYPED=1, REDUCE_SINCOS=1)
+  # unset by default to avoid software RTZ clamp ALU on Apple7 and prevent unclamped mip-0 lightmap/probe
+  # sampling and typed-buffer/trig corruption; opt-in overrides remain supported with .rtz/.mlc/.uat/.rsc isolation.
+  local mw4_rtz="${MW4_D3DM_FORCE_RTZ_TEXWRITE:-${D3DM_FORCE_RTZ_TEXWRITE:-}}"
+  case "$mw4_rtz" in
+    0|1) export D3DM_FORCE_RTZ_TEXWRITE="$mw4_rtz" ;;
+    *)   unset D3DM_FORCE_RTZ_TEXWRITE ;;
+  esac
   local mw4_mlc="${MW4_D3DM_MIN_LOD_CLAMP:-${D3DM_MIN_LOD_CLAMP:-}}"
   case "$mw4_mlc" in
     0|1) export D3DM_MIN_LOD_CLAMP="$mw4_mlc" ;;
@@ -2980,9 +3901,16 @@ REG
     else
       unset SIL_BC_STAGE_MASK
     fi
-    if [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}" ]; then
-      eff_snm_tag=$(sil_dx12_norm_mask "$SIL_SAMPLE_NAN_STAGE_MASK" stage3)
-    fi
+    local raw_snm="${MW4_SAMPLE_NAN_STAGE_MASK:-${SIL_SAMPLE_NAN_STAGE_MASK:-}}"
+    case "$raw_snm" in
+      ""|off|OFF|unset|UNSET|auto|AUTO)
+        unset SIL_SAMPLE_NAN_STAGE_MASK
+        ;;
+      *)
+        export SIL_SAMPLE_NAN_STAGE_MASK="$raw_snm"
+        eff_snm_tag=$(sil_dx12_norm_mask "$SIL_SAMPLE_NAN_STAGE_MASK" stage3)
+        ;;
+    esac
     # Default MetalFX reactiveMaskMode=0 (off) when MetalFX & mw4-runtime are active
     # (-1.23 ms GPU, ~75% less hair stipple, zero ghosting, Metal 4 FG compatible).
     # Honor explicit MW4_MTLFX_REACTIVE_MODE / SIL_MTLFX_REACTIVE_MODE (0|1|2|off|unset):
@@ -3006,7 +3934,7 @@ REG
       unset SIL_MTLFX_REACTIVE_MODE
     fi
   else
-    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS SIL_IR_FLUSH_FRAG_NAN
+    unset SIL_BC_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS SIL_IR_FLUSH_FRAG_NAN
   fi
   if [ "${MW4_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$MW4_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
   if [ "${MW4_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$MW4_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
@@ -3020,6 +3948,7 @@ REG
     ca_cache_tag="${ca_cache_tag}.snm${eff_snm_tag}"
   fi
   ca_cache_tag="${ca_cache_tag}.pi${D3DM_POSITION_INVARIANCE}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
+  case "${D3DM_FORCE_RTZ_TEXWRITE:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.rtz${D3DM_FORCE_RTZ_TEXWRITE}" ;; esac
   case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
   case "${D3DM_LOD_BIAS:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.ldb${D3DM_LOD_BIAS}" ;; esac
   if [ "$eff_mw4_rt" = 1 ]; then
@@ -3161,6 +4090,8 @@ REG
   local prompts_bin="$kit/../../Helpers/MW4DialogueKeys"
   cd "$mw4_ca_prefix/drive_c/mw4" || die "Could not enter Modern Warfare 4 game folder."
 
+  mw4_log_controller_diagnostics "$mw4_ca_prefix" "$mw4_log" "$ctrl_summary"
+
   if [ "$mem_gb" -le 12 ]; then
     step "Notice: ${mem_gb} GB unified memory detected; using low-RAM preset (VideoMemoryScale=0.45, drawables=${WINE_METAL_MAX_DRAWABLES}). Close browsers/heavy apps for best stability."
   fi
@@ -3168,7 +4099,7 @@ REG
   local attempt=1 rc=0 launch_epoch=0 session_log=""
   while :; do
     session_log="$mw4_logs/$(date +%Y%m%dT%H%M%S)-crossarch-$$-a${attempt}.log"
-    printf '%s\n' "--- $(date) Call of Duty: Modern Warfare 4 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} attempt=${attempt}] dir=$mw4_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(s${gpu_score}/T${gpu_tier})/${pcores}p driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} pi=${D3DM_POSITION_INVARIANCE} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-0} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} ffn=${SIL_IR_FLUSH_FRAG_NAN:-def} fastir=${MW4_D3DM_FAST_IR:-0} ov=${D3DM_EXE_OVERRIDE} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} dlss_fg=${ca_dlss_fg} refl=${MW4_REFLECTION_STAGES:-keep} lg=${MW4_LIGHTING_GUARD:-1} aim=${MW4_AIM_INPUT:-auto} reflex=${eff_reflex} mic=${eff_mic} rt=${eff_mw4_rt:-0} ds=${eff_ds:-0} rm=${eff_rm:-off} sc=${use_sc:-0} drawables=${WINE_METAL_MAX_DRAWABLES} psolib=${mw4_psolib_count} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]}" >> "$mw4_log"
+    printf '%s\n' "--- $(date) Call of Duty: Modern Warfare 4 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} attempt=${attempt}] dir=$mw4_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(s${gpu_score}/T${gpu_tier})/${pcores}p driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} pi=${D3DM_POSITION_INVARIANCE} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-0} rtz=${D3DM_FORCE_RTZ_TEXWRITE:-def} snm=${SIL_SAMPLE_NAN_STAGE_MASK:-off} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} ffn=${SIL_IR_FLUSH_FRAG_NAN:-def} fastir=${MW4_D3DM_FAST_IR:-0} ov=${D3DM_EXE_OVERRIDE} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} dlss_fg=${ca_dlss_fg} refl=${MW4_REFLECTION_STAGES:-keep} lg=${MW4_LIGHTING_GUARD:-1} aim=${MW4_AIM_INPUT:-auto} reflex=${eff_reflex} mic=${eff_mic} rt=${eff_mw4_rt:-0} ds=${eff_ds:-0} rm=${eff_rm:-off} sc=${use_sc:-0} drawables=${WINE_METAL_MAX_DRAWABLES} psolib=${mw4_psolib_count} hd=${MW4_HD_TEXTURES:-off} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]}" >> "$mw4_log"
     printf 'session log: %s\n' "$session_log" >> "$mw4_log"
 
     if [ "$attempt" = 1 ]; then

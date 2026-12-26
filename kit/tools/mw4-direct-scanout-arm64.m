@@ -713,12 +713,21 @@ static void mw4_ds_menu_push_items(id self, SEL _cmd)
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             @autoreleasepool {
-                ((void (*)(id, SEL))orig)(self, _cmd);
+                if (![NSThread isMainThread]) return;
+                @try {
+                    ((void (*)(id, SEL))orig)(self, _cmd);
+                } @catch (NSException *ex) {
+                    (void)ex;
+                }
             }
         });
         return;
     }
-    ((void (*)(id, SEL))orig)(self, _cmd);
+    @try {
+        ((void (*)(id, SEL))orig)(self, _cmd);
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
 }
 
 static void mw4_ds_menubar_did_layout(id self, SEL _cmd)
@@ -732,12 +741,21 @@ static void mw4_ds_menubar_did_layout(id self, SEL _cmd)
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             @autoreleasepool {
-                ((void (*)(id, SEL))orig)(self, _cmd);
+                if (![NSThread isMainThread]) return;
+                @try {
+                    ((void (*)(id, SEL))orig)(self, _cmd);
+                } @catch (NSException *ex) {
+                    (void)ex;
+                }
             }
         });
         return;
     }
-    ((void (*)(id, SEL))orig)(self, _cmd);
+    @try {
+        ((void (*)(id, SEL))orig)(self, _cmd);
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
 }
 
 static void swizzle_void_noarg_if_present(const char *clsName, const char *selName,
@@ -788,6 +806,7 @@ void mw4_direct_scanout_install(void)
                                 (IMP)mw4_ds_nextDrawable, &g_ds_orig_nextDrawable);
         install_menubar_main_thread_guard();
         sil_winemac_cmdtab_install_displays_dedup("mw4-ds", g_ds_log_enabled);
+        sil_winemac_install_cursor_guard("mw4-ds", g_ds_log_enabled);
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         NSOperationQueue *mainQ = [NSOperationQueue mainQueue];

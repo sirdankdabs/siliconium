@@ -19,6 +19,11 @@ mkdir -p "$app/tools" "$bin"
 cp "$sourceKit/uninstall.sh" "$app/uninstall.sh"
 cp "$sourceKit/tools/migrate.sh" "$app/tools/migrate.sh"
 cp "$sourceKit/tools/steam-copy.sh" "$app/tools/steam-copy.sh"
+if [ -f "$sourceKit/storage-cleanup.sh" ] && [ -f "$sourceKit/tools/storage-cleanup.py" ]; then
+  cp "$sourceKit/storage-cleanup.sh" "$app/storage-cleanup.sh"
+  cp "$sourceKit/tools/storage-cleanup.py" "$app/tools/storage-cleanup.py"
+  chmod 755 "$app/storage-cleanup.sh"
+fi
 sed 's|/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl|"$kit"/unused-policy-stub|g' \
   "$sourceKit/launch.sh" > "$app/launch.sh"
 chmod 755 "$app/uninstall.sh" "$app/launch.sh" "$app/tools/steam-copy.sh"
@@ -78,6 +83,7 @@ install_fake_engine() {  # <engine_dir>
 run_uninstall() {  # <user_home> <sil_home> <arg>
   local uhome=$1 shome=$2 arg=$3
   env -i PATH="$bin:/usr/bin:/bin" HOME="$uhome" SIL_HOME="$shome" \
+    SIL_TEST_MODE=1 SIL_STORAGE_TEST_ACTIVE_GAMES=none \
     /bin/bash "$app/uninstall.sh" "$arg" >/dev/null
 }
 
@@ -234,10 +240,12 @@ echo "PASS 2: classic per-game resets (waw, bo1, iw4, iw5, iw6) clear only targe
 t3_user="$tmp/t3-user"
 t3_home="$t3_user/Library/Application Support/Siliconium"
 t3_metal="$t3_home/darwin-cache"
-mkdir -p "$t3_home/logs" "$t3_home/cache/gptk4" "$t3_home/cache/bo7-crossarch-downloads" "$t3_metal"
+mkdir -p "$t3_home/logs" "$t3_home/cache/gptk4" "$t3_home/cache/bo7-crossarch-downloads" \
+         "$t3_home/cache/crossarch-base/wine-macfixes-test" "$t3_metal"
 install_fake_engine "$t3_home/engine"
 printf 'gptk4-user-import\n' > "$t3_home/cache/gptk4/D3DMetal.framework"
 printf 'shared-wine12-archive\n' > "$t3_home/cache/bo7-crossarch-downloads/wine12.tar.xz"
+printf 'shared-base-sig\n' > "$t3_home/cache/crossarch-base/wine-macfixes-test/.sil-base-sig"
 
 for g in bo6 bo7 mw4 mw19 coldwar iw8mod; do
   mkdir -p "$tmp/games/dx12-$g/players"
@@ -245,12 +253,24 @@ for g in bo6 bo7 mw4 mw19 coldwar iw8mod; do
 done
 
 # Populate bo6 artifacts
-mkdir -p "$t3_home/prefix-bo6-crossarch/drive_c" "$t3_home/cache/bo6-crossarch" \
-         "$t3_home/cache/bo6-crossarch-engine.old" "$t3_home/logs/bo6" \
-         "$t3_metal/io.siliconium.bo6.crossarch.mtl4.os27"
+mkdir -p "$t3_home/prefix-bo6-crossarch/drive_c" "$t3_home/prefix-bo6-steam-crossarch/drive_c" \
+         "$t3_home/cache/bo6-crossarch" "$t3_home/cache/bo6-crossarch-engine.old" \
+         "$t3_home/logs/bo6" "$t3_metal/io.siliconium.bo6.crossarch.mtl4.os27"
 install_fake_engine "$t3_home/cache/bo6-crossarch-engine"
 printf '99999\n' > "$t3_home/cache/bo6-crossarch-engine.pid"
 touch "$t3_home/logs/bo6.log" "$t3_home/logs/bo6-wineboot.log" "$t3_home/logs/bo6-crossarch-wineboot.log"
+
+# Populate mwii / mwiii / vanguard artifacts
+for iw_g in mwii mwiii vanguard; do
+  mkdir -p "$tmp/games/dx12-$iw_g/players" \
+           "$t3_home/prefix-$iw_g-crossarch/drive_c" "$t3_home/prefix-$iw_g-native/drive_c" \
+           "$t3_home/cache/$iw_g-crossarch" "$t3_home/cache/$iw_g-native" \
+           "$t3_home/logs/$iw_g" "$t3_metal/io.siliconium.$iw_g.crossarch.mtl1.os27"
+  printf 'dx12-save-%s\n' "$iw_g" > "$tmp/games/dx12-$iw_g/players/savegame.svg"
+  install_fake_engine "$t3_home/cache/$iw_g-crossarch-engine"
+  install_fake_engine "$t3_home/cache/$iw_g-native-engine"
+  touch "$t3_home/logs/$iw_g.log" "$t3_home/logs/$iw_g-wineboot.log" "$t3_home/logs/$iw_g-crossarch-wineboot.log"
+done
 
 # Populate bo7 artifacts (including all wineboot log patterns)
 mkdir -p "$t3_home/prefix-bo7-native/drive_c" "$t3_home/prefix-bo7-crossarch/drive_c" \
@@ -279,14 +299,23 @@ install_fake_engine "$t3_home/cache/mw19-native-engine"
 install_fake_engine "$t3_home/cache/mw19-crossarch-engine"
 touch "$t3_home/logs/mw19.log" "$t3_home/logs/mw19-wineboot.log" "$t3_home/logs/mw19-crossarch-wineboot.log"
 
-# Populate coldwar artifacts (including .t9-previous and .t9-recovered-*)
+# Populate coldwar artifacts (including Steam prefix, .t9-previous and .t9-recovered-*)
 mkdir -p "$t3_home/prefix-coldwar-crossarch/drive_c" "$t3_home/prefix-coldwar-native/drive_c" \
+         "$t3_home/prefix-coldwar-steam-crossarch/drive_c/Program Files (x86)" \
+         "$t3_home/prefix-coldwar-steam-crossarch/drive_c/users/crossover/AppData/Local" \
+         "$t3_home/prefix-steam/drive_c/Program Files (x86)/Steam" \
+         "$t3_home/prefix-steam/drive_c/users/crossover/AppData/Local/Steam" \
          "$t3_home/cache/coldwar-crossarch" "$t3_home/t9mod" "$t3_home/cache/t9mod" \
          "$t3_home/.t9-previous" "$t3_home/.t9-recovered-20261218-120000" \
          "$t3_home/.t9-recovered-20261218-130000" "$t3_home/logs/coldwar" \
          "$t3_metal/io.siliconium.coldwar.crossarch.mtl4.os27"
+ln -s "$t3_home/prefix-steam/drive_c/Program Files (x86)/Steam" \
+      "$t3_home/prefix-coldwar-steam-crossarch/drive_c/Program Files (x86)/Steam"
+ln -s "$t3_home/prefix-steam/drive_c/users/crossover/AppData/Local/Steam" \
+      "$t3_home/prefix-coldwar-steam-crossarch/drive_c/users/crossover/AppData/Local/Steam"
+printf 'keep-steam\n' > "$t3_home/prefix-steam/drive_c/Program Files (x86)/Steam/Steam.exe"
 install_fake_engine "$t3_home/cache/coldwar-crossarch-engine"
-touch "$t3_home/logs/coldwar.log" "$t3_home/logs/coldwar-wineboot.log" "$t3_home/logs/coldwar-crossarch-wineboot.log"
+touch "$t3_home/logs/coldwar.log" "$t3_home/logs/coldwar-wineboot.log" "$t3_home/logs/coldwar-crossarch-wineboot.log" "$t3_home/logs/coldwar-steam-crossarch.log"
 
 # Populate iw8mod artifacts
 mkdir -p "$t3_home/prefix-iw8/drive_c" "$t3_home/prefix-iw8-144/drive_c" \
@@ -305,8 +334,18 @@ touch "$t3_home/logs/iw8mod.log" "$t3_home/logs/iw8mod-wineboot.log" "$t3_home/l
 
 cat > "$t3_home/settings.conf" <<EOF
 OWN_BO6_DIR=$tmp/games/dx12-bo6
+BO6_STEAM_DIR=$tmp/games/steam-bo6
 BO6_METALFX=1
 STEAM_BO6_DISPLAY_MODE=1
+OWN_MWII_DIR=$tmp/games/dx12-mwii
+MWII_ENGINE=crossarch
+STEAM_MWII_MAXFPS=120
+OWN_MWIII_DIR=$tmp/games/dx12-mwiii
+MWIII_ENGINE=crossarch
+STEAM_MWIII_MAXFPS=120
+OWN_VANGUARD_DIR=$tmp/games/dx12-vanguard
+VANGUARD_ENGINE=crossarch
+STEAM_VANGUARD_MAXFPS=120
 BO7_ENGINE=crossarch
 BO7_FRAMEGEN=2
 STEAM_BO7_MAXFPS=120
@@ -324,9 +363,9 @@ IW8MOD_ENGINE=crossarch
 KEEP_GLOBAL=1
 EOF
 
-# 3A: bo6
+# 3A: bo6 (clears both Own + Steam prefixes, preserves OWN_BO6_DIR and BO6_STEAM_DIR)
 run_uninstall "$t3_user" "$t3_home" bo6
-for p in "$t3_home/prefix-bo6-crossarch" "$t3_home/cache/bo6-crossarch" \
+for p in "$t3_home/prefix-bo6-crossarch" "$t3_home/prefix-bo6-steam-crossarch" "$t3_home/cache/bo6-crossarch" \
          "$t3_home/cache/bo6-crossarch-engine" "$t3_home/cache/bo6-crossarch-engine.old" \
          "$t3_home/cache/bo6-crossarch-engine.pid" "$t3_home/logs/bo6" \
          "$t3_home/logs/bo6.log" "$t3_home/logs/bo6-wineboot.log" \
@@ -334,12 +373,33 @@ for p in "$t3_home/prefix-bo6-crossarch" "$t3_home/cache/bo6-crossarch" \
          "$t3_metal/io.siliconium.bo6.crossarch.mtl4.os27"; do
   assert_gone "$p"
 done
-! grep -q '^BO6_' "$t3_home/settings.conf"
+! grep -q '^BO6_METALFX=' "$t3_home/settings.conf"
 ! grep -q '^STEAM_BO6_' "$t3_home/settings.conf"
 grep -Fxq "OWN_BO6_DIR=$tmp/games/dx12-bo6" "$t3_home/settings.conf"
+grep -Fxq "BO6_STEAM_DIR=$tmp/games/steam-bo6" "$t3_home/settings.conf"
 assert_exists "$t3_home/prefix-bo7-crossarch"
 assert_exists "$t3_home/cache/bo7-crossarch-downloads/wine12.tar.xz"
+assert_exists "$t3_home/cache/crossarch-base/wine-macfixes-test/.sil-base-sig"
 assert_exists "$t3_home/cache/gptk4/D3DMetal.framework"
+
+# 3A2: mwii, mwiii, vanguard
+for iw_spec in "mwii:MWII" "mwiii:MWIII" "vanguard:VANGUARD"; do
+  iw_g=${iw_spec%%:*}
+  iw_P=${iw_spec##*:}
+  run_uninstall "$t3_user" "$t3_home" "$iw_g"
+  for p in "$t3_home/prefix-$iw_g-crossarch" "$t3_home/prefix-$iw_g-native" \
+           "$t3_home/cache/$iw_g-crossarch" "$t3_home/cache/$iw_g-native" \
+           "$t3_home/cache/$iw_g-crossarch-engine" "$t3_home/cache/$iw_g-native-engine" \
+           "$t3_home/logs/$iw_g" "$t3_home/logs/$iw_g.log" \
+           "$t3_home/logs/$iw_g-wineboot.log" "$t3_home/logs/$iw_g-crossarch-wineboot.log" \
+           "$t3_metal/io.siliconium.$iw_g.crossarch.mtl1.os27"; do
+    assert_gone "$p"
+  done
+  ! grep -q "^${iw_P}_" "$t3_home/settings.conf"
+  ! grep -q "^STEAM_${iw_P}_" "$t3_home/settings.conf"
+  grep -Fxq "OWN_${iw_P}_DIR=$tmp/games/dx12-$iw_g" "$t3_home/settings.conf"
+  [ "$(cat "$tmp/games/dx12-$iw_g/players/savegame.svg")" = "dx12-save-$iw_g" ]
+done
 
 # 3B: bo7 (MUST preserve cache/bo7-crossarch-downloads AND remove all BO7 wineboot logs)
 run_uninstall "$t3_user" "$t3_home" bo7
@@ -359,6 +419,7 @@ done
 ! grep -q '^STEAM_BO7_' "$t3_home/settings.conf"
 [ "$(cat "$t3_home/cache/bo7-crossarch-downloads/wine12.tar.xz")" = "shared-wine12-archive" ]
 [ "$(cat "$t3_home/cache/gptk4/D3DMetal.framework")" = "gptk4-user-import" ]
+assert_exists "$t3_home/cache/crossarch-base/wine-macfixes-test/.sil-base-sig"
 assert_exists "$t3_home/prefix-mw4-crossarch"
 
 # 3C: mw4
@@ -391,9 +452,9 @@ done
 grep -Fxq "OWN_MW19_DIR=$tmp/games/dx12-mw19" "$t3_home/settings.conf"
 assert_exists "$t3_home/prefix-coldwar-crossarch"
 
-# 3E: coldwar (MUST remove .t9-previous and all .t9-recovered-* directories)
+# 3E: coldwar (MUST remove Steam prefix without touching prefix-steam, plus .t9-previous and all .t9-recovered-* directories)
 run_uninstall "$t3_user" "$t3_home" coldwar
-for p in "$t3_home/prefix-coldwar-crossarch" "$t3_home/prefix-coldwar-native" \
+for p in "$t3_home/prefix-coldwar-crossarch" "$t3_home/prefix-coldwar-steam-crossarch" "$t3_home/prefix-coldwar-native" \
          "$t3_home/cache/coldwar-crossarch" "$t3_home/cache/coldwar-crossarch-engine" \
          "$t3_home/t9mod" "$t3_home/cache/t9mod" \
          "$t3_home/.t9-previous" \
@@ -401,12 +462,15 @@ for p in "$t3_home/prefix-coldwar-crossarch" "$t3_home/prefix-coldwar-native" \
          "$t3_home/.t9-recovered-20261218-130000" \
          "$t3_home/logs/coldwar" "$t3_home/logs/coldwar.log" \
          "$t3_home/logs/coldwar-wineboot.log" "$t3_home/logs/coldwar-crossarch-wineboot.log" \
+         "$t3_home/logs/coldwar-steam-crossarch.log" \
          "$t3_metal/io.siliconium.coldwar.crossarch.mtl4.os27"; do
   assert_gone "$p"
 done
+assert_exists "$t3_home/prefix-steam/drive_c/Program Files (x86)/Steam/Steam.exe"
 ! grep -q '^COLDWAR_' "$t3_home/settings.conf"
 ! grep -q '^STEAM_COLDWAR_' "$t3_home/settings.conf"
 grep -Fxq "OWN_COLDWAR_DIR=$tmp/games/dx12-coldwar" "$t3_home/settings.conf"
+assert_exists "$t3_home/cache/crossarch-base/wine-macfixes-test/.sil-base-sig"
 assert_exists "$t3_home/prefix-iw8-crossarch"
 
 # 3F: iw8mod
@@ -430,6 +494,8 @@ done
 grep -Fxq 'KEEP_GLOBAL=1' "$t3_home/settings.conf"
 
 # Every user game folder, save file, shared wine12 download cache, and GPTK4 import stayed intact.
+# After the last CrossArch game (iw8mod) is removed, unused cache/crossarch-base is cleaned up.
+assert_gone "$t3_home/cache/crossarch-base"
 [ "$(cat "$t3_home/cache/bo7-crossarch-downloads/wine12.tar.xz")" = "shared-wine12-archive" ]
 [ "$(cat "$t3_home/cache/gptk4/D3DMetal.framework")" = "gptk4-user-import" ]
 [ -s "$t3_home/pkill.log" ]
@@ -449,25 +515,38 @@ t4_metal="$t4_home/darwin-cache"
 mkdir -p "$t4_home/prefix/drive_c" "$t4_home/prefix-iw6/drive_c" \
          "$t4_home/battlenet/engine" "$t4_home/prefix-steam/drive_c" \
          "$t4_home/prefix-battlenet/drive_c" \
-         "$t4_home/prefix-bo6-crossarch/drive_c" "$t4_home/prefix-bo7-crossarch/drive_c" \
+         "$t4_home/prefix-bo6-crossarch/drive_c" "$t4_home/prefix-bo6-steam-crossarch/drive_c" \
+         "$t4_home/prefix-bo7-crossarch/drive_c" \
+         "$t4_home/prefix-mwii-crossarch/drive_c" "$t4_home/prefix-mwii-native/drive_c" \
+         "$t4_home/prefix-mwiii-crossarch/drive_c" "$t4_home/prefix-vanguard-crossarch/drive_c" \
          "$t4_home/prefix-mw4-crossarch/drive_c" "$t4_home/prefix-coldwar-crossarch/drive_c" \
          "$t4_home/prefix-mw19-native/drive_c" "$t4_home/prefix-iw8/drive_c" \
          "$t4_home/t9mod" "$t4_home/logs" "$t4_home/downloads" \
          "$t4_home/cache/gptk4" "$t4_home/cache/bo7-crossarch-downloads" \
+         "$t4_home/cache/crossarch-base/wine-macfixes-test" \
          "$t4_home/cache/t4" "$t4_home/cache/.hidden-cache" \
          "$t4_metal/io.siliconium.bo6.crossarch.mtl4" \
          "$t4_metal/io.siliconium.bo7.crossarch.mtl4" \
+         "$t4_metal/io.siliconium.mwii.crossarch.mtl1" \
+         "$t4_metal/io.siliconium.mwiii.crossarch.mtl1" \
+         "$t4_metal/io.siliconium.vanguard.crossarch.mtl1" \
          "$t4_metal/io.siliconium.mw4.crossarch.mtl4" \
          "$t4_metal/io.siliconium.coldwar.crossarch.mtl4" \
          "$t4_metal/io.siliconium.mw19.rosetta.mtl3" \
          "$t4_metal/io.siliconium.iw8mod.crossarch.mtl4" \
          "$t4_metal/io.siliconium.iw8mod.144.crossarch.mtl4"
 install_fake_engine "$t4_home/engine"
+mkdir -p "$t4_home/cod3/native/SLUS-21426_5E843024" "$t4_home/cod3/memcards"
+echo native > "$t4_home/cod3/native/SLUS-21426_5E843024/campaign.ps2"
+echo fallback > "$t4_home/cod3/memcards/Mcd001.ps2"
 printf 'imported-gptk4\n' > "$t4_home/cache/gptk4/D3DMetal.framework"
 printf 'keep-steam-lib\n' > "$t4_home/prefix-steam/drive_c/steam-marker"
 printf 'keep-bnet-lib\n' > "$t4_home/prefix-battlenet/drive_c/bnet-marker"
 cat > "$t4_home/settings.conf" <<EOF
 BO3_CLIENT=mac
+COD3_RUNTIME=pcsx2
+COD3_SEARCH_ISO=0
+OWN_COD3_ISO=$tmp/games/cod3.iso
 BO1_DIR=$tmp/games/bo1
 MW4_METALFX=1
 EOF
@@ -475,14 +554,19 @@ EOF
 run_uninstall "$t4_user" "$t4_home" all
 
 for p in "$t4_home/engine" "$t4_home/prefix" "$t4_home/prefix-iw6" "$t4_home/battlenet" \
-         "$t4_home/prefix-bo6-crossarch" "$t4_home/prefix-bo7-crossarch" \
+         "$t4_home/prefix-bo6-crossarch" "$t4_home/prefix-bo6-steam-crossarch" "$t4_home/prefix-bo7-crossarch" \
+         "$t4_home/prefix-mwii-crossarch" "$t4_home/prefix-mwii-native" \
+         "$t4_home/prefix-mwiii-crossarch" "$t4_home/prefix-vanguard-crossarch" \
          "$t4_home/prefix-mw4-crossarch" "$t4_home/prefix-coldwar-crossarch" \
          "$t4_home/prefix-mw19-native" "$t4_home/prefix-iw8" \
          "$t4_home/t9mod" "$t4_home/logs" "$t4_home/downloads" \
-         "$t4_home/cache/bo7-crossarch-downloads" "$t4_home/cache/t4" \
+         "$t4_home/cache/bo7-crossarch-downloads" "$t4_home/cache/crossarch-base" "$t4_home/cache/t4" \
          "$t4_home/cache/.hidden-cache" \
          "$t4_metal/io.siliconium.bo6.crossarch.mtl4" \
          "$t4_metal/io.siliconium.bo7.crossarch.mtl4" \
+         "$t4_metal/io.siliconium.mwii.crossarch.mtl1" \
+         "$t4_metal/io.siliconium.mwiii.crossarch.mtl1" \
+         "$t4_metal/io.siliconium.vanguard.crossarch.mtl1" \
          "$t4_metal/io.siliconium.mw4.crossarch.mtl4" \
          "$t4_metal/io.siliconium.coldwar.crossarch.mtl4" \
          "$t4_metal/io.siliconium.mw19.rosetta.mtl3" \
@@ -496,6 +580,11 @@ done
 [ "$(cat "$t4_home/prefix-steam/drive_c/steam-marker")" = "keep-steam-lib" ]
 [ "$(cat "$t4_home/prefix-battlenet/drive_c/bnet-marker")" = "keep-bnet-lib" ]
 grep -Fxq 'BO3_CLIENT=mac' "$t4_home/settings.conf"
+grep -Fxq 'COD3_RUNTIME=pcsx2' "$t4_home/settings.conf"
+grep -Fxq 'COD3_SEARCH_ISO=0' "$t4_home/settings.conf"
+grep -Fxq "OWN_COD3_ISO=$tmp/games/cod3.iso" "$t4_home/settings.conf"
+grep -Fxq native "$t4_home/cod3/native/SLUS-21426_5E843024/campaign.ps2"
+grep -Fxq fallback "$t4_home/cod3/memcards/Mcd001.ps2"
 ! grep -q '^BO1_DIR=' "$t4_home/settings.conf"
 ! grep -q '^MW4_METALFX=' "$t4_home/settings.conf"
 grep -Fq "|$t4_home/prefix-iw6|-k" "$t4_home/wineserver.log"
@@ -536,7 +625,7 @@ t5_sym="$tmp/t5-sym-home"
 t5_real_cache="$tmp/t5-real-cache"
 mkdir -p "$t5_sym/logs" "$t5_real_cache"
 ln -s "$t5_real_cache" "$t5_sym/cache"
-for target in bo6 bo7 mw4 mw19 coldwar iw8mod; do
+for target in bo6 bo7 mw4 mw19 mwii mwiii vanguard coldwar iw8mod; do
   if env -i PATH="$bin:/usr/bin:/bin" HOME="$t5_user" SIL_HOME="$t5_sym" \
      /bin/bash "$app/uninstall.sh" "$target" >/dev/null 2>"$tmp/sym.err"; then
     printf 'FAIL: %s accepted symlinked cache\n' "$target" >&2
@@ -608,5 +697,49 @@ if env -i PATH="$bin:/usr/bin:/bin" HOME="$t6_user" SIL_HOME="$t6_home" \
 fi
 grep -Fq 'usage: uninstall.sh' "$tmp/usage.err"
 echo "PASS 6: bo2, boiii, bo2s, cod4x, iw7mod/horizonmw kept-profile preservation and usage error verified"
+
+# ==============================================================================
+# TEST 7: STORAGE_AUTO_CLEAN_UNINSTALL hook (default ON sweeps DXMT/D3DM/Metal;
+#         STORAGE_AUTO_CLEAN_UNINSTALL=0 preserves shader caches on game reset)
+# ==============================================================================
+t7_user="$tmp/t7-user"
+t7_home="$t7_user/Library/Application Support/Siliconium"
+t7_metal="$t7_home/darwin-cache"
+mkdir -p "$t7_home/prefix-bo6-crossarch/drive_c" "$t7_home/logs" "$t7_home/cache" \
+         "$t7_metal/io.siliconium.bo6.crossarch.mtl1.os27" \
+         "$t7_metal/d3dm/sp24-cod.exe" \
+         "$t7_metal/dxmt/iw6sp64_ship.exe" \
+         "$t7_home/prefix-iw6/drive_c"
+printf 'shader-bo6\n' > "$t7_metal/io.siliconium.bo6.crossarch.mtl1.os27/cache.bin"
+printf 'd3dm-bo6\n' > "$t7_metal/d3dm/sp24-cod.exe/cache.bin"
+printf 'dxmt-iw6\n' > "$t7_metal/dxmt/iw6sp64_ship.exe/cache.bin"
+
+# 7A: Opt-out STORAGE_AUTO_CLEAN_UNINSTALL=0 preserves shaders while resetting prefix
+cat > "$t7_home/settings.conf" <<EOF
+STORAGE_AUTO_CLEAN_UNINSTALL=0
+OWN_BO6_DIR=$tmp/games/dx12-bo6
+EOF
+run_uninstall "$t7_user" "$t7_home" bo6
+assert_gone "$t7_home/prefix-bo6-crossarch"
+assert_exists "$t7_metal/io.siliconium.bo6.crossarch.mtl1.os27/cache.bin"
+assert_exists "$t7_metal/d3dm/sp24-cod.exe/cache.bin"
+
+# 7B: Default (STORAGE_AUTO_CLEAN_UNINSTALL=1) sweeps both Metal & D3DM/DXMT game shaders
+mkdir -p "$t7_home/prefix-bo6-crossarch/drive_c"
+cat > "$t7_home/settings.conf" <<EOF
+STORAGE_AUTO_CLEAN_UNINSTALL=1
+OWN_BO6_DIR=$tmp/games/dx12-bo6
+EOF
+run_uninstall "$t7_user" "$t7_home" bo6
+assert_gone "$t7_home/prefix-bo6-crossarch"
+assert_gone "$t7_metal/io.siliconium.bo6.crossarch.mtl1.os27"
+assert_gone "$t7_metal/d3dm/sp24-cod.exe"
+# Unrelated game shader cache stayed intact
+assert_exists "$t7_metal/dxmt/iw6sp64_ship.exe/cache.bin"
+
+run_uninstall "$t7_user" "$t7_home" iw6
+assert_gone "$t7_home/prefix-iw6"
+assert_gone "$t7_metal/dxmt/iw6sp64_ship.exe"
+echo "PASS 7: STORAGE_AUTO_CLEAN_UNINSTALL=0 preserves shaders and default=1 sweeps per-game Metal/D3DM/DXMT shaders via storage-cleanup.sh"
 
 echo "All uninstall-matrix tests passed"

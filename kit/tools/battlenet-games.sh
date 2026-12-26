@@ -225,14 +225,42 @@ bnet_cmd() {
       ${qos_kv[@]+"${qos_kv[@]}"} \
       "$wine" "$exe" --in-process-gpu "$@" > /dev/null 2>&1 &)
 }
-# A Battle.net that is starting ignores commands: start it, wait for its login
+# A Battle.net that is starting ignores commands: start it if needed, wait for
+# a verified current-session login, and propagate timeout failures cleanly.
 bnet_ensure_running() {
-  bnet_running && return 0
-  local mark="$home/cache/.battlenet-start"
-  mkdir -p "$home/cache"; : > "$mark"
+  local mark="$home/cache/.battlenet-start" ready=0
+  mkdir -p "$home/cache"
+  if bnet_running; then
+    # If Battle.net was already started by Siliconium this session and finished
+    # signing in after the start marker, return immediately; otherwise wait
+    # briefly for an in-progress startup to finish signing in.
+    if [ -f "$mark" ] && bnet_signed_in "$mark"; then
+      return 0
+    fi
+    if [ ! -f "$mark" ] && bnet_signed_in; then
+      return 0
+    fi
+    for _ in $(seq 1 120); do
+      if [ -f "$mark" ]; then
+        bnet_signed_in "$mark" && { ready=1; break; }
+      else
+        bnet_signed_in && { ready=1; break; }
+      fi
+      bnet_running || break
+      sleep 0.5
+    done
+    [ "$ready" = 1 ] && return 0
+    bnet_running && return 1
+  fi
+  : > "$mark"
   bnet_start_client
-  for _ in $(seq 1 360); do bnet_signed_in "$mark" && break; sleep 0.5; done
+  for _ in $(seq 1 360); do
+    bnet_signed_in "$mark" && { ready=1; break; }
+    sleep 0.5
+  done
+  [ "$ready" = 1 ] || return 1
   sleep 2
+  return 0
 }
 
 # --- Playing (sourced by launch.sh: t=bnet) -----------------------------------

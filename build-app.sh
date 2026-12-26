@@ -7,9 +7,25 @@ root=$(cd -- "$(dirname -- "$0")" && pwd)
 # installs (engine modules, BO3 client): a UI-only release does not change it,
 # so the app does not reinstall those files when it is updated.
 version=$(cat "$root/app/VERSION" 2>/dev/null || cat "$root/kit/VERSION")
-app="$root/dist/Siliconium.app"
+app="${SIL_BUILD_APP_OUT:-$root/dist/Siliconium.app}"
 build="$root/.build"
 sign_id="${SIL_SIGN_IDENTITY:--}"
+
+# Swift's driver (`swift`, `swift build`, `swiftc`) can leave O_NONBLOCK on
+# inherited pipe open file descriptions in non-TTY subshells, which triggers
+# EAGAIN / `make: write error` in downstream tools.
+clear_stdio_nonblock() {
+  /usr/bin/python3 -I -c '
+import fcntl, os
+for fd in (0, 1, 2):
+    try:
+        fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+        if fl & os.O_NONBLOCK:
+            fcntl.fcntl(fd, fcntl.F_SETFL, fl & ~os.O_NONBLOCK)
+    except OSError:
+        pass
+'
+}
 
 echo "==> Compiling the app"
 swift_args=(-c release -Xswiftc -file-prefix-map -Xswiftc "$root=." --package-path "$root/app" --scratch-path "$build/swift")
@@ -20,6 +36,7 @@ if [ -d "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/De
 fi
 swift build "${swift_args[@]}"
 bin=$(swift build "${swift_args[@]}" --show-bin-path)/Siliconium
+clear_stdio_nonblock
 
 echo "==> Compiling the app icon"
 # Keep Swift and the other tools on the user's selected toolchain. Only the
@@ -38,6 +55,7 @@ if [[ -x "$icon_dev/usr/bin/actool" && -d "$icon_dev/../Applications/Icon Compos
 else
   echo "    Using the classic icon (Icon Composer unavailable)"
   swift "$root/app/make-icon.swift" "$root/docs/assets/icon.png" "$build/AppIcon.iconset"
+  clear_stdio_nonblock
   iconutil -c icns -o "$build/AppIcon.icns" "$build/AppIcon.iconset"
 fi
 
@@ -105,6 +123,8 @@ echo "==> Compiling the Black Ops 6 ARM64 interposer"
 bo6_arm64=libbo6-crossarch-arm64.dylib
 clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
   -DSIL_BO6_EMBEDDED_REFLEX=1 \
+  -DSIL_BO6_EMBEDDED_OODLE=1 \
+  -I"$root/kit/tools/oodle-arm64" \
   -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
   -install_name "@rpath/$bo6_arm64" \
   -weak_framework Metal -framework Foundation \
@@ -112,7 +132,10 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 -mmacosx-vers
   "$root/kit/tools/bo6-crossarch-nop.c" \
   "$root/kit/tools/bo6-crossarch-tramp.S" \
   "$root/kit/tools/dx12-reflex-sleep.c" \
-  "$root/kit/tools/dx12-reflex-metal4-arm64.m"
+  "$root/kit/tools/dx12-reflex-metal4-arm64.m" \
+  "$root/kit/tools/oodle-arm64/kraken_arm64.c" \
+  "$root/kit/tools/oodle-arm64/kraken_huff6_arm64.S" \
+  "$root/kit/tools/oodle-arm64/oodle_arm64_tramp.S"
 codesign -fs "$sign_id" "$build/$bo6_arm64"
 
 echo "==> Compiling the MW4 ARM64 wineserver msync interposer"
@@ -122,6 +145,14 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.
   -install_name "@rpath/$mw4_msync" \
   -o "$build/$mw4_msync" "$root/kit/tools/mw4-msync-vmmap.c"
 codesign -fs "$sign_id" "$build/$mw4_msync"
+
+echo "==> Compiling the MW4 ARM64 wineserver network interposer"
+mw4_ws_net=libmw4-wineserver-net-arm64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$mw4_ws_net" \
+  -o "$build/$mw4_ws_net" "$root/kit/tools/mw4-wineserver-net-arm64.c"
+codesign -fs "$sign_id" "$build/$mw4_ws_net"
 
 echo "==> Compiling the MW4 ARM64 native runtime interposer"
 mw4_runtime=libmw4-runtime-arm64.dylib
@@ -156,6 +187,14 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch x86_64 -mmacosx-ver
   "$root/kit/tools/dx12-reflex-sleep-x86_64.S" \
   "$root/kit/tools/dx12-reflex-metal4-arm64.m"
 codesign -fs "$sign_id" "$build/$dx12_reflex_x86_64"
+
+echo "==> Compiling shared DX12 Rosetta NOP/RWX interposer (x86_64)"
+dx12_rosetta_nop_x86_64=libdx12-rosetta-nop-x86_64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -arch x86_64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$dx12_rosetta_nop_x86_64" \
+  -o "$build/$dx12_rosetta_nop_x86_64" "$root/kit/tools/dx12-rosetta-nop.c"
+codesign -fs "$sign_id" "$build/$dx12_rosetta_nop_x86_64"
 
 echo "==> Compiling shared DX12 Direct Scanout ARM64 interposer"
 dx12_direct_scanout_arm64=libdx12-direct-scanout-arm64.dylib
@@ -213,11 +252,28 @@ from pathlib import Path
 kit, scratch = map(Path, sys.argv[1:])
 home = os.environ["HOME"]
 forbidden = {"d3dmetal.framework", "crossarchitecture.framework", "libd3dshared.dylib",
-             "d3dmetal", "crossarchitecture", "libcrossarchitecture.so", "libcrossarchitecture.dll"}
+             "d3dmetal", "crossarchitecture", "libcrossarchitecture.so", "libcrossarchitecture.dll",
+             "nvngx-on-metalfx.dll", "nvngx-on-metalfx.so"}
+forbidden_clients = {"version.dll", "t10-mod.exe", "kronoslauncher.exe"}
+allowed_wine_builtin = (
+    "payload/bo7/crossarch-overlay.tar.xz",
+    "lib/wine/aarch64-windows/version.dll",
+    "a7ffdce29622ca321a84ca8f6934926a266c54e82f97f93a1885a5bbaf6043d6",
+)
 
-def check_name(path):
+def check_name(path, *, archive_rel=None, data_sha256=None):
     if any(part.casefold() in forbidden for part in path.parts):
         sys.exit(f"Apple GPTK component cannot be packaged: {path}")
+    if path.name.casefold() in forbidden_clients:
+        if (
+            archive_rel is not None
+            and archive_rel.as_posix() == allowed_wine_builtin[0]
+            and path.as_posix() == allowed_wine_builtin[1]
+            and data_sha256 == allowed_wine_builtin[2]
+        ):
+            return
+        label = f"{archive_rel}/{path}" if archive_rel is not None else str(path)
+        sys.exit(f"Forbidden third-party binary cannot be packaged: {label}")
 
 for path in kit.rglob("*"):
     rel = path.relative_to(kit)
@@ -229,7 +285,8 @@ for path in kit.rglob("*"):
     with tarfile.open(path, "r|xz") as archive:
         for entry in archive:
             name = Path(entry.name)
-            check_name(name)
+            if name.name.casefold() not in forbidden_clients:
+                check_name(name)
             metadata = (entry.name, entry.linkname, *entry.pax_headers.values())
             if any(home + "/" in v or home.replace("/", "-") + "-" in v for v in metadata):
                 sys.exit(f"Build-machine path in archive metadata: {rel}")
@@ -245,11 +302,36 @@ for path in kit.rglob("*"):
             # Extract regular files only, never links or archive permissions.
             dest = scratch / rel / name
             dest.parent.mkdir(parents=True, exist_ok=True)
+            import hashlib
+            h = hashlib.sha256()
             with archive.extractfile(entry) as src, dest.open("xb") as out:
-                shutil.copyfileobj(src, out)
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    out.write(chunk)
+            check_name(name, archive_rel=rel, data_sha256=h.hexdigest())
 PYKIT
 
 echo "==> Assembling $app"
+if [ -L "$app" ]; then
+  echo "Refusing symlink build output path: $app" >&2
+  exit 1
+fi
+case "$app" in
+  *.app) ;;
+  *)
+    echo "Refusing build output path that is not a .app bundle: $app" >&2
+    exit 1
+    ;;
+esac
+if [ -e "$app" ]; then
+  if [ ! -d "$app" ] || { [ ! -e "$app/Contents/MacOS/Siliconium" ] && ! /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null | grep -qx 'io\.github\.siliconium'; }; then
+    echo "Refusing to replace existing non-Siliconium path: $app" >&2
+    exit 1
+  fi
+fi
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/Siliconium"
@@ -258,6 +340,26 @@ cp "${bin%/*}/SiliconiumCrashMonitor" "$app/Contents/Helpers/SiliconiumCrashMoni
 swiftc -O -target arm64-apple-macosx15.0 -file-prefix-map "$root=." \
   "$root/app/MW4DialogueKeys/Detector.swift" "$root/app/MW4DialogueKeys/Prompts.swift" \
   -o "$app/Contents/Helpers/MW4DialogueKeys"
+swiftc -O -target arm64-apple-macosx15.0 -file-prefix-map "$root=." \
+  "$root/app/MW4Textures/main.swift" \
+  "$root/app/MW4Textures/Inspect.swift" \
+  "$root/app/MW4Textures/CacheDB.swift" \
+  "$root/app/MW4Textures/ProxyServer.swift" \
+  -lsqlite3 \
+  -o "$app/Contents/Helpers/MW4Textures"
+swiftc -O -target arm64-apple-macosx15.0 -file-prefix-map "$root=." \
+  "$root/app/Sources/Siliconium/COD3Files.swift" "$root/app/COD3Disc/main.swift" \
+  -o "$app/Contents/Helpers/COD3Disc"
+clear_stdio_nonblock
+echo "==> Compiling SiliconiumCOD3 native ARM64 engine"
+cod3_jobs=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo 4)
+make -C "$root/engine/cod3-native" -j"$cod3_jobs" \
+  BUILD_DIR="$build/cod3-native" \
+  MINOS_FLAGS="-mmacosx-version-min=15.0" \
+  FILE_PREFIX_FLAGS="-ffile-prefix-map=$root=." \
+  SiliconiumCOD3
+cp "$build/cod3-native/bin/SiliconiumCOD3" "$app/Contents/Helpers/SiliconiumCOD3"
+chmod 755 "$app/Contents/Helpers/SiliconiumCOD3"
 # Xcode 26's MetalToolchain mounts under $HOME/Library/Developer/DVTDownloads
 # and injects an LC_RPATH pointing there; strip any user-home LC_RPATH.
 for executable in "$app/Contents/MacOS/Siliconium" "$app/Contents/Helpers/"*; do
@@ -280,8 +382,8 @@ cp "$build"/libbo7-framegen-{x86_64,arm64}.dylib "$build"/libbo7-rosetta-audio-x
 cp "$build/libmw19-rosetta-nop-x86_64.dylib" "$build/$mw19_arm64" "$app/Contents/Resources/kit/payload/mw19/"
 cp "$build/$coldwar_arm64" "$app/Contents/Resources/kit/payload/coldwar/"
 cp "$build/$bo6_arm64" "$app/Contents/Resources/kit/payload/bo6/"
-cp "$build/$mw4_msync" "$build/$mw4_runtime" "$app/Contents/Resources/kit/payload/mw4/"
-cp "$build/$dx12_reflex_arm64" "$build/$dx12_reflex_x86_64" "$build/$dx12_direct_scanout_arm64" "$build/$dx12_shader_cache_arm64" "$build/$dx12_metal4_opt_arm64" "$app/Contents/Resources/kit/payload/dx12/"
+cp "$build/$mw4_msync" "$build/$mw4_ws_net" "$build/$mw4_runtime" "$app/Contents/Resources/kit/payload/mw4/"
+cp "$build/$dx12_reflex_arm64" "$build/$dx12_reflex_x86_64" "$build/$dx12_rosetta_nop_x86_64" "$build/$dx12_direct_scanout_arm64" "$build/$dx12_shader_cache_arm64" "$build/$dx12_metal4_opt_arm64" "$app/Contents/Resources/kit/payload/dx12/"
 cp "$build/$classic_qos_x86_64" "$app/Contents/Resources/kit/payload/lib64/"
 bo3_hosts="$app/Contents/Resources/kit/payload/bo3/1 - Install/BO3MacFix"
 bash "$root/bo3/BO3MacFix/scripts/host-tools.sh" "$bo3_hosts"
@@ -296,19 +398,45 @@ LC_ALL=C grep -aFq 'BO2 pipeline profile' "$app/Contents/Resources/kit/payload/d
 # Deployment targets alone cannot catch unguarded weak imports in Wine.
 native_kit="$app/Contents/Resources/kit"
 /usr/bin/python3 -I "$root/engine/native-wine-compat.py" "$native_kit"
-for resource in "$overlay" bo7-kronos.sh mw4.sh mw19.sh coldwar.sh bo6.sh uninstall.sh \
-                tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,coldwar-crossarch,coldwar-crossarch-abi,coldwar-profile,coldwar-start,bo6-crossarch,bo6-crossarch-abi,bo6-profile,crossarch-overlay,crossarch-controllers,crossarch-engine,dx12-common,dx12-display,sync-dxmt,steam-games,steam-mods}.sh \
-                tools/coldwar-arm64.reg tools/bo6-arm64.reg tools/iw8-defaults.py payload/iw8mod/{version.dll,Bots.gsc} payload/iw8mod/lua_addon/ui/LUIRoot.lua \
+for resource in "$overlay" bo7-kronos.sh mw4.sh mw19.sh coldwar.sh bo6.sh iw-dx12.sh uninstall.sh \
+                tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,coldwar-crossarch,coldwar-crossarch-abi,coldwar-profile,coldwar-start,coldwar-steam,bo6-crossarch,bo6-crossarch-abi,bo6-profile,crossarch-overlay,crossarch-prefix,crossarch-controllers,crossarch-engine,dx12-common,dx12-display,sync-dxmt,steam-games,steam-mods}.sh \
+                tools/coldwar-arm64.reg tools/bo6-arm64.reg tools/iw8-defaults.py payload/iw8mod/Bots.gsc payload/iw8mod/lua_addon/ui/LUIRoot.lua \
                 payload/steam/iw-pad32-auto.dll payload/steam/iw-pad64-auto.dll \
+                payload/steam/iw-pad-auto.exe payload/steam/pad-mapper.exe \
                 payload/mtld3d/x86_64-unix/mtld3d.so payload/iw6/iw6-focus \
                 payload/mw19/mw19-settings-guard.exe payload/mw19/wine-arm64ec-guest-context.bsdiff \
+                payload/bo6/tar.exe \
                 payload/bo7/party-check payload/bo7/native-wine/x86_64-unix/winecoreaudio.so; do
   [ -s "$native_kit/$resource" ] && cmp -s "$root/kit/$resource" "$native_kit/$resource" ||
     { echo "Missing or mismatched native Wine resource $resource" >&2; exit 1; }
 done
+for forbidden in payload/iw8mod/version.dll payload/bo6/t10-mod.exe payload/bo7/KronosLauncher.exe; do
+  [ ! -e "$native_kit/$forbidden" ] && [ ! -L "$native_kit/$forbidden" ] ||
+    { echo "Forbidden third-party binary bundled in app: $forbidden" >&2; exit 1; }
+done
+bad_bundled_clients=$(find "$app" \( -iname 'version.dll' -o -iname 't10-mod.exe' -o -iname 'KronosLauncher.exe' \) -print 2>/dev/null || true)
+[ -z "$bad_bundled_clients" ] ||
+  { echo "Forbidden third-party binary found in assembled bundle:" >&2; printf '%s\n' "$bad_bundled_clients" >&2; exit 1; }
 [ -x "$native_kit/payload/bo7/party-check" ] || exit 1
 [ -x "$native_kit/payload/iw6/iw6-focus" ] || exit 1
 [ -x "$app/Contents/Helpers/MW4DialogueKeys" ] || exit 1
+[ -x "$app/Contents/Helpers/MW4Textures" ] || { echo "Missing MW4Textures helper" >&2; exit 1; }
+lipo -verify_arch arm64 "$app/Contents/Helpers/MW4Textures"
+mw4_tex_bad_deps=$(otool -L "$app/Contents/Helpers/MW4Textures" | tail -n +2 | awk '{print $1}' |
+  grep -Ev '^(/System/Library/|/usr/lib/)' || true)
+[ -z "$mw4_tex_bad_deps" ] || { echo "MW4Textures links non-system libraries:" >&2; echo "$mw4_tex_bad_deps" >&2; exit 1; }
+mw4_tex_minos=$(vtool -show-build "$app/Contents/Helpers/MW4Textures" | awk '/minos / { print $2; exit }')
+[ -n "$mw4_tex_minos" ] && LC_ALL=C awk -v m="$mw4_tex_minos" 'BEGIN { split(m, v, /[.-]/); exit !(v[1] < 15 || (v[1] == 15 && v[2] + 0 == 0 && v[3] + 0 == 0)) }' ||
+  { echo "MW4Textures minos exceeds 15.0: ${mw4_tex_minos:-unknown}" >&2; exit 1; }
+[ -x "$app/Contents/Helpers/COD3Disc" ] || exit 1
+[ -x "$app/Contents/Helpers/SiliconiumCOD3" ] || { echo "Missing SiliconiumCOD3 helper" >&2; exit 1; }
+lipo -verify_arch arm64 "$app/Contents/Helpers/SiliconiumCOD3"
+cod3_bad_deps=$(otool -L "$app/Contents/Helpers/SiliconiumCOD3" | tail -n +2 | awk '{print $1}' |
+  grep -Ev '^(/System/Library/|/usr/lib/)' || true)
+[ -z "$cod3_bad_deps" ] || { echo "SiliconiumCOD3 links non-system libraries:" >&2; echo "$cod3_bad_deps" >&2; exit 1; }
+cod3_minos=$(vtool -show-build "$app/Contents/Helpers/SiliconiumCOD3" | awk '/minos / { print $2; exit }')
+[ -n "$cod3_minos" ] && LC_ALL=C awk -v m="$cod3_minos" 'BEGIN { split(m, v, /[.-]/); exit !(v[1] < 15 || (v[1] == 15 && v[2] + 0 == 0 && v[3] + 0 == 0)) }' ||
+  { echo "SiliconiumCOD3 minos exceeds 15.0: ${cod3_minos:-unknown}" >&2; exit 1; }
 cmp "$build/libbo7-framegen-x86_64.dylib" "$native_kit/payload/bo7/libbo7-framegen-x86_64.dylib"
 lipo -verify_arch x86_64 "$native_kit/payload/bo7/libbo7-framegen-x86_64.dylib"
 codesign --verify --strict "$native_kit/payload/bo7/libbo7-framegen-x86_64.dylib"
@@ -333,6 +461,9 @@ codesign --verify --strict "$native_kit/payload/bo6/$bo6_arm64"
 cmp "$build/$mw4_msync" "$native_kit/payload/mw4/$mw4_msync"
 lipo -verify_arch arm64 "$native_kit/payload/mw4/$mw4_msync"
 codesign --verify --strict "$native_kit/payload/mw4/$mw4_msync"
+cmp "$build/$mw4_ws_net" "$native_kit/payload/mw4/$mw4_ws_net"
+lipo -verify_arch arm64 "$native_kit/payload/mw4/$mw4_ws_net"
+codesign --verify --strict "$native_kit/payload/mw4/$mw4_ws_net"
 cmp "$build/$mw4_runtime" "$native_kit/payload/mw4/$mw4_runtime"
 lipo -verify_arch arm64 "$native_kit/payload/mw4/$mw4_runtime"
 codesign --verify --strict "$native_kit/payload/mw4/$mw4_runtime"
@@ -342,6 +473,9 @@ codesign --verify --strict "$native_kit/payload/dx12/$dx12_reflex_arm64"
 cmp "$build/$dx12_reflex_x86_64" "$native_kit/payload/dx12/$dx12_reflex_x86_64"
 lipo -verify_arch x86_64 "$native_kit/payload/dx12/$dx12_reflex_x86_64"
 codesign --verify --strict "$native_kit/payload/dx12/$dx12_reflex_x86_64"
+cmp "$build/$dx12_rosetta_nop_x86_64" "$native_kit/payload/dx12/$dx12_rosetta_nop_x86_64"
+lipo -verify_arch x86_64 "$native_kit/payload/dx12/$dx12_rosetta_nop_x86_64"
+codesign --verify --strict "$native_kit/payload/dx12/$dx12_rosetta_nop_x86_64"
 cmp "$build/$dx12_direct_scanout_arm64" "$native_kit/payload/dx12/$dx12_direct_scanout_arm64"
 lipo -verify_arch arm64 "$native_kit/payload/dx12/$dx12_direct_scanout_arm64"
 codesign --verify --strict "$native_kit/payload/dx12/$dx12_direct_scanout_arm64"

@@ -315,10 +315,11 @@ _cw_x86_resume_tramp:
     br   x23
 
 // NEON-safe fast-path wrapper for CrossArchitecture x86 decoder (gptk4b4 +0x5af8).
-// Rewrites Cold War's unaligned 64-bit reader-lock acquire (RVA 0x095d3780/78e/7b1
-// -> 32-bit atomics) and Bink prefetch StreamClose non-blocking FileStream_CheckBatch
-// race (RVA 0x0c5d0bda/bde/be4/be8 -> blocking WaitForPrefetchSlot 0x0c5d0f90)
-// at JIT decode time without modifying BlackOpsColdWar.exe .text.
+// Rewrites Cold War's unaligned 64-bit reader-lock acquire (Own Files RVA
+// 0x095d3780/78e/7b1 and Steam RVA 0x0959f090/09e/0c1 -> 32-bit atomics) and
+// Bink prefetch StreamClose non-blocking FileStream_CheckBatch race (Own Files
+// RVA 0x0c5d0bda/bde/be4/be8 and Steam RVA 0x0c58abaa/bae/bb4/bb8 -> blocking
+// WaitForPrefetchSlot +0x3a3) at JIT decode time without modifying .text.
 .p2align 4
 .globl _cw_decode_insn_tramp
 _cw_decode_insn_tramp:
@@ -331,6 +332,12 @@ _cw_decode_insn_tramp:
     b.eq .Lcw_dec_slow
     cmp  w11, #0x7b1
     b.eq .Lcw_dec_slow
+    cmp  w11, #0x090
+    b.eq .Lcw_dec_slow
+    cmp  w11, #0x09e
+    b.eq .Lcw_dec_slow
+    cmp  w11, #0x0c1
+    b.eq .Lcw_dec_slow
     cmp  w11, #0xbda
     b.eq .Lcw_dec_slow
     cmp  w11, #0xbde
@@ -338,6 +345,14 @@ _cw_decode_insn_tramp:
     cmp  w11, #0xbe4
     b.eq .Lcw_dec_slow
     cmp  w11, #0xbe8
+    b.eq .Lcw_dec_slow
+    cmp  w11, #0xbaa
+    b.eq .Lcw_dec_slow
+    cmp  w11, #0xbae
+    b.eq .Lcw_dec_slow
+    cmp  w11, #0xbb4
+    b.eq .Lcw_dec_slow
+    cmp  w11, #0xbb8
     b.eq .Lcw_dec_slow
 .Lcw_dec_orig:
     adrp x16, _g_cw_orig_decode_insn@PAGE

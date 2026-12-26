@@ -62,6 +62,8 @@ ROLLBACK_DIR_NAME = ".rollback"
 MERGE_JOURNAL_FILE = ".siliconium-mw3-merge-journal.json"
 STATE_FILE = ".siliconium-iw5-depots.json"
 STAGE_CONTROL_FILES = frozenset({STATE_FILE, STAGE_OWNER_FILE, MERGE_JOURNAL_FILE})
+APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
+APPLEDOUBLE_MAX_BYTES = 2 * 1024 * 1024  # generous cap for macOS AppleDouble xattr/resource sidecars
 SESSIONS_SUBDIR = "mw3-dl-sessions"
 SESSION_META_FILE = ".siliconium-session.json"
 HEADROOM_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB max headroom
@@ -1340,10 +1342,42 @@ def _is_stage_temp_filename(name: str) -> bool:
     )
 
 
+def _is_macos_metadata_file(path: str, name: str, expected_uid: int | None = None) -> bool:
+    """
+    Return True ONLY for benign macOS filesystem metadata sidecars:
+    - .DS_Store (regular non-symlink owned file)
+    - AppleDouble ._<name> files created by macOS on exFAT/FAT32/NTFS/SMB
+      (regular non-symlink owned file starting with the 4-byte AppleDouble
+      magic 0x00051607).
+    Rejects symlinks, directories, foreign-UID files, and non-AppleDouble files
+    merely prefixed with '._'.
+    """
+    if name != ".DS_Store" and not (name.startswith("._") and len(name) > 2):
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if expected_uid is not None and st.st_uid != expected_uid:
+        return False
+    if name == ".DS_Store":
+        return True
+    if st.st_size < 4 or st.st_size > APPLEDOUBLE_MAX_BYTES:
+        return False
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == APPLEDOUBLE_MAGIC
+    except OSError:
+        return False
+
+
 def scan_allocated_bytes(root_dir: str) -> int:
     total = 0
     if not os.path.isdir(root_dir) or os.path.islink(root_dir):
         return 0
+    my_uid = os.getuid()
     stack = [root_dir]
     while stack:
         cur = stack.pop()
@@ -1363,6 +1397,8 @@ def scan_allocated_bytes(root_dir: str) -> int:
                         if ent.is_dir(follow_symlinks=False):
                             stack.append(ent.path)
                         elif ent.is_file(follow_symlinks=False):
+                            if _is_macos_metadata_file(ent.path, ent.name, expected_uid=my_uid):
+                                continue
                             st = ent.stat(follow_symlinks=False)
                             if st.st_size < 4096:
                                 total += st.st_size
@@ -1610,6 +1646,7 @@ def validate_stage_entries(stage_dir: str, require_all_manifests: bool = False) 
     """
     Reject any unexpected non-manifest files or directories inside stage_dir.
     Control files (.siliconium-mw3-owner, .siliconium-iw5-depots.json, merge journal),
+    benign macOS metadata sidecars (.DS_Store and verified AppleDouble ._* files),
     .DepotDownloader/, and .rollback/ are ignored; every other entry MUST belong to
     a validated pinned manifest (42682 or 42683).
     """
@@ -1620,6 +1657,7 @@ def validate_stage_entries(stage_dir: str, require_all_manifests: bool = False) 
     if not ok_inv:
         return False, inv_err
 
+    my_uid = os.getuid()
     for root, dirs, files in os.walk(stage_dir, followlinks=False):
         rel_root = os.path.relpath(root, stage_dir)
         if rel_root == ".":
@@ -1637,6 +1675,8 @@ def validate_stage_entries(stage_dir: str, require_all_manifests: bool = False) 
             full_f = os.path.join(root, fname)
             if os.path.islink(full_f):
                 return False, f"Staging directory contains an unexpected symbolic link ({fname})."
+            if _is_macos_metadata_file(full_f, fname, expected_uid=my_uid):
+                continue
             rel_f = fname if rel_root == "." else os.path.join(rel_root, fname)
             if rel_f.lower() not in manifest_files:
                 return False, f"Staging directory contains an unexpected non-manifest file ({rel_f})."
@@ -1656,11 +1696,12 @@ def ensure_owned_stage_dir(install_dir: str) -> tuple[bool, str, str]:
         ok_own, own_err = validate_stage_ownership(stage_dir, install_dir)
         if not ok_own:
             return False, "", own_err
-        # Clean up any stray .sil-mw3-json-* temp files left by an interrupted atomic JSON write
-        # before entry validation (ownership/symlink checks already passed above).
+        # Clean up any stray .sil-mw3-json-* / .sil-mw3-state-* temp files left by
+        # an interrupted atomic JSON write before entry validation (ownership/symlink
+        # checks already passed above).
         try:
             for name in os.listdir(stage_dir):
-                if name.startswith(".sil-mw3-json-"):
+                if name.startswith((".sil-mw3-json-", ".sil-mw3-state-")):
                     tmp_p = os.path.join(stage_dir, name)
                     try:
                         st_tmp = os.lstat(tmp_p)
@@ -1705,6 +1746,7 @@ def cleanup_orphan_sparse_files(
         return 0
 
     removed = 0
+    my_uid = os.getuid()
     for root, dirs, files in os.walk(stage_dir, followlinks=False):
         rel_root = os.path.relpath(root, stage_dir)
         if rel_root == ".":
@@ -1713,6 +1755,8 @@ def cleanup_orphan_sparse_files(
             if rel_root == "." and name in STAGE_CONTROL_FILES:
                 continue
             p = os.path.join(root, name)
+            if _is_macos_metadata_file(p, name, expected_uid=my_uid):
+                continue
             try:
                 st = os.lstat(p)
             except OSError:
@@ -1834,8 +1878,15 @@ def rollback_merge(stage_dir: str, install_dir: str) -> tuple[bool, str]:
             errors.append(f"could not read merge journal ({exc})")
     elif os.path.lexists(rollback_dir):
         try:
-            if os.path.isdir(rollback_dir) and not os.path.islink(rollback_dir) and os.listdir(rollback_dir):
-                return False, "rollback backups exist without a merge journal"
+            if os.path.isdir(rollback_dir) and not os.path.islink(rollback_dir):
+                my_uid = os.getuid()
+                real_backups = [
+                    n
+                    for n in os.listdir(rollback_dir)
+                    if not _is_macos_metadata_file(os.path.join(rollback_dir, n), n, expected_uid=my_uid)
+                ]
+                if real_backups:
+                    return False, "rollback backups exist without a merge journal"
         except OSError as exc:
             return False, f"could not inspect rollback directory ({exc.strerror or exc})"
 
@@ -2199,11 +2250,14 @@ def compute_staged_reusable_bytes(
                     continue
                 if _is_stage_temp_filename(fname):
                     continue
+                full_p = os.path.join(root, fname)
+                if _is_macos_metadata_file(full_p, fname, expected_uid=my_uid):
+                    continue
                 rel = fname if rel_root == "." else os.path.join(rel_root, fname)
                 rel_low = rel.lower()
                 if rel_low in completed_paths and rel_low not in pending_manifest_files:
                     continue
-                alloc = _file_alloc_bytes(os.path.join(root, fname))
+                alloc = _file_alloc_bytes(full_p)
                 if rel_low in pending_manifest_files:
                     alloc = min(pending_manifest_files[rel_low][1], alloc)
                 reusable += alloc
@@ -2254,6 +2308,7 @@ def _compute_copy_rollback_bytes(install_dir: str, stage_dir: str) -> int:
             except OSError:
                 pass
     else:
+        my_uid = os.getuid()
         for root, dirs, files in os.walk(install_dir, followlinks=False):
             rel_root = os.path.relpath(root, install_dir)
             if rel_root == ".":
@@ -2261,6 +2316,8 @@ def _compute_copy_rollback_bytes(install_dir: str, stage_dir: str) -> int:
             dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
             for fname in files:
                 p = os.path.join(root, fname)
+                if _is_macos_metadata_file(p, fname, expected_uid=my_uid):
+                    continue
                 try:
                     st = os.lstat(p)
                     if stat.S_ISREG(st.st_mode) and st.st_size > 0:

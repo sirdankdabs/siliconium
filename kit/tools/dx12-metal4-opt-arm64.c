@@ -117,6 +117,8 @@ typedef enum {
     SIL_TARGET_BO6,
     SIL_TARGET_COLDWAR,
     SIL_TARGET_MW19,
+    SIL_TARGET_MWII,
+    SIL_TARGET_MWIII,
     SIL_TARGET_OPTIN,
     SIL_TARGET_TEST
 } sil_target_kind_t;
@@ -262,6 +264,8 @@ __attribute__((visibility("default"))) int        g_sil_m4_sigusr1_enabled      
 static int g_bc_mask_enabled  = 1;
 static int g_stage_bc_enabled = 1;
 static int g_verbose          = 0;
+static int g_wm_flush_explicit = 0;
+static int g_sigusr1_explicit  = 0;
 
 /* Stage BC telemetry */
 static atomic_uint_least64_t g_stage_bc1[SIL_BC_MAX_STAGES];
@@ -354,6 +358,15 @@ static int leaf_matches_exe_list(const char *leaf, const char *list)
     return 0;
 }
 
+static int is_mwii_reflex_app(const char *app)
+{
+    if (!app || !app[0]) return 0;
+    if (strncasecmp(app, "mwiii", 5) == 0) return 0;
+    return (strcasecmp(app, "mwii") == 0 ||
+            strncasecmp(app, "mwii-", 5) == 0 ||
+            strncasecmp(app, "mwii_", 5) == 0);
+}
+
 static sil_target_kind_t detect_target_process(void)
 {
     int *argcp = _NSGetArgc();
@@ -417,6 +430,23 @@ static sil_target_kind_t detect_target_process(void)
             if (leaf_matches_exe_list(leaf, extra_exe)) {
                 matched = SIL_TARGET_MW19;
             }
+        } else if (strcasecmp(leaf, "cod22-cod.exe") == 0 ||
+                   strcasecmp(leaf, "sp22-cod.exe") == 0) {
+            matched = SIL_TARGET_MWII;
+        } else if (strcasecmp(leaf, "cod23-cod.exe") == 0 ||
+                   strcasecmp(leaf, "sp23-cod.exe") == 0) {
+            matched = SIL_TARGET_MWIII;
+        } else if (strcasecmp(leaf, "cod.exe") == 0 && leaf_matches_exe_list(leaf, extra_exe)) {
+            const char *app = getenv("SIL_REFLEX_APP");
+            if (app && strncasecmp(app, "mwiii", 5) == 0) {
+                matched = SIL_TARGET_MWIII;
+            } else if (is_mwii_reflex_app(app)) {
+                matched = SIL_TARGET_MWII;
+            } else if (!app || !app[0]) {
+                matched = SIL_TARGET_MWIII;
+            } else if (matched == SIL_TARGET_NONE) {
+                matched = SIL_TARGET_OPTIN;
+            }
         } else if (strcasecmp(leaf, "dx12-metal4-opt-test") == 0) {
             if (matched == SIL_TARGET_NONE) matched = SIL_TARGET_TEST;
         } else if (leaf_matches_exe_list(leaf, extra_exe)) {
@@ -435,6 +465,18 @@ static int mw4_rt_flag_is_set(const char *sym_name)
     atomic_int *flag = (atomic_int *)dlsym(RTLD_DEFAULT, sym_name);
     if (!flag) return 0;
     return atomic_load_explicit(flag, memory_order_acquire) != 0;
+}
+
+static int bo6_ca_shim_owns_wine_guards(sil_target_kind_t target)
+{
+    if (env_is_zero("BO6_CROSSARCH_NOP")) return 0;
+    atomic_int *active = (atomic_int *)dlsym(RTLD_DEFAULT, "g_bo6_ca_active");
+    if (active && atomic_load_explicit(active, memory_order_acquire) != 0) return 1;
+    if (target == SIL_TARGET_MWIII || target == SIL_TARGET_MWII || target == SIL_TARGET_BO6) {
+        const char *ins = getenv("DYLD_INSERT_LIBRARIES");
+        if (ins && strstr(ins, "libbo6-crossarch-arm64.dylib") != NULL) return 1;
+    }
+    return 0;
 }
 
 static int safe_read(uint64_t addr, void *dst, size_t sz)
@@ -1048,6 +1090,7 @@ static void try_patch_winemac_deadlock(const struct mach_header_64 *mh, intptr_t
         atomic_load_explicit(&g_sil_m4_wm_flush_patched, memory_order_acquire)) {
         return;
     }
+    if (!g_wm_flush_explicit && bo6_ca_shim_owns_wine_guards(SIL_TARGET_NONE)) return;
     uint64_t p_get = find_macho_sym(mh, slide, "_get_win_data");
     uint64_t p_rel = find_macho_sym(mh, slide, "_release_win_data");
     uint64_t p_hid = find_macho_sym(mh, slide, "_macdrv_set_view_hidden");
@@ -1128,6 +1171,7 @@ static void try_patch_ntdll_restore_context(void)
         !g_ntdll_mh || !g_libca_mh) {
         return;
     }
+    if (!g_sigusr1_explicit && bo6_ca_shim_owns_wine_guards(SIL_TARGET_NONE)) return;
 
     uint64_t p_usr1 = find_macho_sym(g_ntdll_mh, g_ntdll_slide, "_usr1_handler");
     uint64_t p_rc   = find_macho_sym(g_ntdll_mh, g_ntdll_slide, "_restore_context");
@@ -1563,6 +1607,8 @@ static void dx12_metal4_opt_init(void)
     if (target == SIL_TARGET_BO7 && env_is_zero("BO7_METAL4_OPT")) return;
     if (target == SIL_TARGET_BO6 && env_is_zero("BO6_METAL4_OPT")) return;
     if (target == SIL_TARGET_COLDWAR && env_is_zero("COLDWAR_METAL4_OPT")) return;
+    if (target == SIL_TARGET_MWII && env_is_zero("MWII_METAL4_OPT")) return;
+    if (target == SIL_TARGET_MWIII && env_is_zero("MWIII_METAL4_OPT")) return;
     if (target == SIL_TARGET_MW19) {
         const char *app = getenv("SIL_REFLEX_APP");
         if (app && strcasecmp(app, "iw8mod") == 0) {
@@ -1589,20 +1635,28 @@ static void dx12_metal4_opt_init(void)
         (target == SIL_TARGET_BO7     && env_is_zero("BO7_STAGE_BC")) ||
         (target == SIL_TARGET_BO6     && env_is_zero("BO6_STAGE_BC")) ||
         (target == SIL_TARGET_COLDWAR && env_is_zero("COLDWAR_STAGE_BC")) ||
+        (target == SIL_TARGET_MWII    && env_is_zero("MWII_STAGE_BC")) ||
+        (target == SIL_TARGET_MWIII   && env_is_zero("MWIII_STAGE_BC")) ||
         mw19_stage_bc_off;
 
     g_bc_mask_enabled = !env_is_zero("SIL_STAGE_BC") &&
                         !title_stage_bc_off &&
                         !env_is_zero("D3DM_BOUNDS_CHECK");
 
-    /* Hooks 3 & 4 (winemac.so AB-BA + ntdll.so SIGUSR1) default ON for BO7/opt-in/test,
-       and auto-disabled for BO6/Cold War/MW19 whose dedicated shims already own them
-       (preventing load-order conflicts if inserted ahead of those shims). */
-    int default_wine_guards = (target == SIL_TARGET_BO7 ||
-                               target == SIL_TARGET_OPTIN ||
-                               target == SIL_TARGET_TEST) ? 1 : 0;
+    /* Hooks 3 & 4 (winemac.so AB-BA + ntdll.so SIGUSR1) default ON for BO7/MWII/MWIII(standalone)/opt-in/test,
+       and auto-disabled for BO6/Cold War/MW19 or whenever libbo6-crossarch-arm64.dylib is co-loaded
+       (single-owner isolation, preventing load-order conflicts if inserted ahead of that shim). */
+    int bo6_owns = bo6_ca_shim_owns_wine_guards(target);
+    int default_wine_guards = (!bo6_owns &&
+                               (target == SIL_TARGET_BO7 ||
+                                target == SIL_TARGET_MWII ||
+                                target == SIL_TARGET_MWIII ||
+                                target == SIL_TARGET_OPTIN ||
+                                target == SIL_TARGET_TEST)) ? 1 : 0;
     int ov_wm  = parse_opt_bool_env("SIL_SURFACE_FLUSH_GUARD");
     int ov_sig = parse_opt_bool_env("SIL_SIGUSR1_GUARD");
+    g_wm_flush_explicit = (ov_wm >= 0) ? 1 : 0;
+    g_sigusr1_explicit  = (ov_sig >= 0) ? 1 : 0;
     g_sil_m4_wm_flush_enabled = (ov_wm  >= 0) ? ov_wm  : default_wine_guards;
     g_sil_m4_sigusr1_enabled  = (ov_sig >= 0) ? ov_sig : default_wine_guards;
 
@@ -1644,6 +1698,8 @@ static void dx12_metal4_opt_init(void)
     if (!vram_env || !vram_env[0]) {
         if (target == SIL_TARGET_BO7)          vram_env = getenv("BO7_VRAM_BUDGET_MB");
         else if (target == SIL_TARGET_BO6)     vram_env = getenv("BO6_VRAM_BUDGET_MB");
+        else if (target == SIL_TARGET_MWII)    vram_env = getenv("MWII_VRAM_BUDGET_MB");
+        else if (target == SIL_TARGET_MWIII)   vram_env = getenv("MWIII_VRAM_BUDGET_MB");
         else if (target == SIL_TARGET_COLDWAR) {
             vram_env = getenv("COLDWAR_VRAM_BUDGET_MB");
             if (!vram_env || !vram_env[0]) vram_env = getenv("CW_VRAM_BUDGET_MB");
@@ -1691,6 +1747,8 @@ static void dx12_metal4_opt_init(void)
     if (!bc_env || !bc_env[0]) {
         if (target == SIL_TARGET_BO7)          bc_env = getenv("BO7_BC_STAGE_MASK");
         else if (target == SIL_TARGET_BO6)     bc_env = getenv("BO6_BC_STAGE_MASK");
+        else if (target == SIL_TARGET_MWII)    bc_env = getenv("MWII_BC_STAGE_MASK");
+        else if (target == SIL_TARGET_MWIII)   bc_env = getenv("MWIII_BC_STAGE_MASK");
         else if (target == SIL_TARGET_COLDWAR) bc_env = getenv("COLDWAR_BC_STAGE_MASK");
         else if (target == SIL_TARGET_MW19) {
             const char *app = getenv("SIL_REFLEX_APP");

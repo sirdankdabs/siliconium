@@ -27,6 +27,15 @@ wine="$engine/lib/wine/x86_64-unix/wine"
 plutonium="$WINEPREFIX/drive_c/users/crossover/AppData/Local/Plutonium"
 cfg="$plutonium/config.json"
 . "$kit/tools/winpath.sh"
+[ -f "$kit/tools/configure-ds4.sh" ] && . "$kit/tools/configure-ds4.sh"
+if [ -f "$kit/tools/rosetta-hot-pages.sh" ]; then
+  . "$kit/tools/rosetta-hot-pages.sh"
+  sil_rosetta_hot_pages_load_settings "$home/settings.conf"
+  case "${1:-}" in
+    setup|create|plutonium|sign-in) sil_rosetta_hot_pages_resolve plutonium ;;
+    *)                              sil_rosetta_hot_pages_resolve other ;;
+  esac
+fi
 step() { printf '==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [ -x "$wine" ] || die "install the engine first"
@@ -42,6 +51,14 @@ plutonium_ready() {
     /usr/bin/python3 -I "$kit/tools/plutonium-config.py" signed-in "$cfg"
 }
 
+configure_prefix_controllers() {
+  declare -F configure_ds4_env >/dev/null 2>&1 || return 0
+  configure_ds4_env
+  configure_ds4_xinput "$WINEPREFIX" "$wine" ||
+    printf '%s\n' 'Warning: could not set up PlayStation controller XInput mapping.' >&2
+  configure_ds4_cx_env "$WINEPREFIX" || true
+}
+
 init_prefix() {
   local log=${1:-wineboot.log}
   if [ ! -f "$WINEPREFIX/system.reg" ] || [ ! -d "$WINEPREFIX/drive_c" ]; then
@@ -52,6 +69,7 @@ init_prefix() {
     [ -f "$WINEPREFIX/system.reg" ] && [ -d "$WINEPREFIX/drive_c" ] ||
       die "Wine could not create the prefix (see logs/$log)"
   fi
+  configure_prefix_controllers
 }
 
 # Plutonium's official installer (the "Download" button on plutonium.pw)
@@ -239,7 +257,11 @@ setup)
   if [ "$game" = iw5 ]; then
     [ -d "$folder/main" ] && [ -f "$folder/mss32.dll" ] || die "choose the 32-bit Modern Warfare 3 folder"
   fi
-  if ! plutonium_ready; then install_plutonium "$installer"; fi
+  if ! plutonium_ready; then
+    install_plutonium "$installer"
+  elif ! pgrep -if 'plutonium-(launcher|bootstrapper)-win32\.exe' >/dev/null 2>&1; then
+    configure_prefix_controllers
+  fi
   /usr/bin/python3 -I "$kit/tools/plutonium-config.py" link "$cfg" "$game" "$(sil_winpath "$folder")" ||
     die "Could not save the game folder in Plutonium. Close Plutonium and try Install again."
   step "Game folder linked to Plutonium"
@@ -258,6 +280,7 @@ import)
   step "Updating it for this engine"
   "$wine" wineboot -u > "$home/logs/wineboot.log" 2>&1
   "$WINESERVER" -w 2>/dev/null
+  configure_prefix_controllers
   step "Prefix ready"
   ;;
 plutonium)

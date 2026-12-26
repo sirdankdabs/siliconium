@@ -667,8 +667,11 @@ sil_iw8_use() {   # <game folder>
       return 1
     fi
   fi
-  if ! iw8_error=$(/usr/bin/python3 -I "$kit/tools/iw8-defaults.py" "$iw8_dir" 2>&1); then
-    iw8_error="Could not install IW8-Mod defaults. $iw8_error"
+  if ! iw8_error=$(SIL_HOME="$home" /usr/bin/python3 -I "$kit/tools/iw8-defaults.py" "$iw8_dir" "$home" 2>&1); then
+    case "$iw8_error" in
+      "IW8-Mod client"*) ;;
+      *) iw8_error="Could not install IW8-Mod defaults. $iw8_error" ;;
+    esac
     return 1
   fi
 }
@@ -759,7 +762,9 @@ sil_iw8_crossarch_ensure_engine() (
      { [ ! -f "$iw8_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" ] ||
        cmp -s "$iw8_gptk4_dir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$iw8_ca_engine/lib/wine/aarch64-windows/nvngx-on-metalfx.dll" 2>/dev/null; } &&
      { [ ! -f "$iw8_ca_engine/lib/wine/aarch64-unix/winebus.so" ] ||
-       { [ -f "$kit/tools/crossarch-controllers.sh" ] && . "$kit/tools/crossarch-controllers.sh" && sil_ca_winebus_has_sdl "$iw8_ca_engine"; }; }; then
+       { [ -f "$kit/tools/crossarch-controllers.sh" ] && . "$kit/tools/crossarch-controllers.sh" && sil_ca_winebus_has_sdl "$iw8_ca_engine"; }; } &&
+     { ! declare -F sil_ca_engine_layout_ok >/dev/null 2>&1 ||
+       sil_ca_engine_layout_ok "$iw8_ca_engine" "$home" "${SIL_CA_WINE_VERSION:-wine-macfixes-11.23-build8-macos-arm64}" "$iw8_ca_wine_sha256" "$iw8_ca_overlay"; }; then
     return 0
   fi
 
@@ -770,19 +775,25 @@ sil_iw8_crossarch_ensure_engine() (
 
   dl_cache="$home/cache/bo7-crossarch-downloads"
   tar_file="$dl_cache/wine-macfixes-11.23-build8-macos-arm64.tar.xz"
-  tar_file=$(sil_ca_ensure_wine_archive "$tar_file" "" "$iw8_ca_wine_url" "$iw8_ca_wine_sha256" "Downloading Native ARM64 Wine Runtime") ||
-    die "Failed to download or verify signed ARM64 Wine runtime."
-
   printf '==> %s\n' "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for IW8-Mod (Warzone)"
   stage=$(mktemp -d "$home/cache/iw8-crossarch-engine.tmp.XXXXXX") || die "Could not create CrossArchitecture staging folder."
-  /usr/bin/tar -xJf "$tar_file" -C "$stage" || die "Failed to extract ARM64 Wine runtime."
-  top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-  [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
+  if declare -F sil_ca_stage_shared_engine >/dev/null 2>&1; then
+    top=$(sil_ca_stage_shared_engine "$home" "$tar_file" "" "$iw8_ca_wine_url" \
+      "${SIL_CA_WINE_VERSION:-wine-macfixes-11.23-build8-macos-arm64}" "$iw8_ca_wine_sha256" \
+      "$iw8_ca_overlay" "$stage" "Downloading Native ARM64 Wine Runtime") ||
+      die "Failed to download or stage shared ARM64 Wine runtime for IW8-Mod."
+  else
+    tar_file=$(sil_ca_ensure_wine_archive "$tar_file" "" "$iw8_ca_wine_url" "$iw8_ca_wine_sha256" "Downloading Native ARM64 Wine Runtime") ||
+      die "Failed to download or verify signed ARM64 Wine runtime."
+    /usr/bin/tar -xJf "$tar_file" -C "$stage" || die "Failed to extract ARM64 Wine runtime."
+    top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+    [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
 
-  # Overlay Siliconium's optimized Wine 12 CrossArchitecture modules, preserving stock SDL2 winebus.so when needed.
-  cp -f "$top/lib/wine/aarch64-unix/winebus.so" "$top/lib/wine/aarch64-unix/winebus.so.stock" 2>/dev/null || true
-  /bin/bash "$kit/tools/crossarch-overlay.sh" "$iw8_ca_overlay" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
-  sil_ca_restore_sdl_winebus "$top" "$top/lib/wine/aarch64-unix/winebus.so.stock"
+    # Overlay Siliconium's optimized Wine 12 CrossArchitecture modules, preserving stock SDL2 winebus.so when needed.
+    cp -f "$top/lib/wine/aarch64-unix/winebus.so" "$top/lib/wine/aarch64-unix/winebus.so.stock" 2>/dev/null || true
+    /bin/bash "$kit/tools/crossarch-overlay.sh" "$iw8_ca_overlay" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
+    sil_ca_restore_sdl_winebus "$top" "$top/lib/wine/aarch64-unix/winebus.so.stock"
+  fi
 
   # Link user-imported Apple GPTK 4 frameworks & ARM64 Wine modules (never bundled in Siliconium)
   sil_ca_link_gptk4_runtime "$top" "$iw8_gptk4_dir" || die "Could not stage Apple GPTK 4 CrossArchitecture modules."

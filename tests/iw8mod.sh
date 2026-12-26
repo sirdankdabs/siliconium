@@ -56,33 +56,40 @@ rm "$info"
 mv "$tmp/build" "$info"
 sil_iw8_is_verdansk "$v144"
 
-# Exercise a damaged bundle without moving any files in the real kit.
-bundled_client="$kit/payload/iw8mod/version.dll"
-test -s "$bundled_client"
-(
-  incomplete="$tmp/incomplete kit"
-  mkdir -p "$incomplete/tools" "$incomplete/payload/iw8mod/lua_addon/ui" "$incomplete/payload/bo7"
-  cp "$kit/tools/iw8-defaults.py" "$incomplete/tools/"
-  cp "$kit/payload/iw8mod/Bots.gsc" "$incomplete/payload/iw8mod/"
-  cp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$incomplete/payload/iw8mod/lua_addon/ui/"
-  printf 'ov\n' > "$incomplete/payload/bo7/crossarch-overlay.tar.xz"
-  kit="$incomplete"
-  iw8_ca_overlay="$incomplete/payload/bo7/crossarch-overlay.tar.xz"
-  reject sil_iw8_use "$v144"
-  [[ "$iw8_error" == *version.dll* && ! -e "$v144/version.dll" ]]
-  # A same-size copy with a changed byte must fail the checksum.
-  cp "$bundled_client" "$kit/payload/iw8mod/version.dll"
-  printf '\0' | dd of="$kit/payload/iw8mod/version.dll" bs=1 conv=notrunc 2>/dev/null
-  reject sil_iw8_use "$v144"
-  [[ "$iw8_error" == *version.dll* && ! -e "$v144/version.dll" ]]
-)
+# Siliconium never bundles version.dll: users download it themselves and place it
+# next to ModernWarfare.exe or in $SIL_HOME/iw8mod/version.dll.
+test ! -e "$kit/payload/iw8mod/version.dll"
+test ! -L "$kit/payload/iw8mod/version.dll"
+reject sil_iw8_use "$v144"
+[[ "$iw8_error" == *"Download version.dll"* && "$iw8_error" == *"Nebula Discord server"* && "$iw8_error" == *"https://discord.gg/4hpEXFqvNR"* && "$iw8_error" == *"iw8mod/version.dll"* && ! -e "$v144/version.dll" && ! -e "$v144/.iw8-mod" ]]
+
+# Reject invalid shared drop-ins (symlinked dir, symlinked file, empty file) without mutating game dir.
+ln -s "$tmp" "$home/iw8mod"
+reject sil_iw8_use "$v144"
+[[ "$iw8_error" == *iw8mod* && ! -e "$v144/version.dll" && ! -e "$v144/.iw8-mod" ]]
+rm "$home/iw8mod"
+mkdir -p "$home/iw8mod"
+touch "$home/iw8mod/version.dll"
+reject sil_iw8_use "$v144"
+[[ "$iw8_error" == *version.dll* && ! -e "$v144/version.dll" && ! -e "$v144/.iw8-mod" ]]
+rm "$home/iw8mod/version.dll"
+printf 'user-dropin-client' > "$tmp/dropin-src"
+ln -s "$tmp/dropin-src" "$home/iw8mod/version.dll"
+reject sil_iw8_use "$v144"
+[[ "$iw8_error" == *version.dll* && ! -e "$v144/version.dll" && ! -e "$v144/.iw8-mod" ]]
+rm "$home/iw8mod/version.dll"
+
+# Valid shared user drop-in in $SIL_HOME/iw8mod/version.dll stages a standalone copy into game dir.
+user_dropin="$home/iw8mod/version.dll"
+mv "$tmp/dropin-src" "$user_dropin"
 for attempt in install restore; do
   sil_iw8_use "$v144"
-  cmp "$bundled_client" "$v144/version.dll"
-  [[ ! -L "$v144/version.dll" && ! "$bundled_client" -ef "$v144/version.dll" ]]
+  cmp "$user_dropin" "$v144/version.dll"
+  [[ ! -L "$v144/version.dll" && ! "$user_dropin" -ef "$v144/version.dll" ]]
   rm "$v144/version.dll"
 done
-echo 'PASS IW8 installs and restores a standalone version.dll and rejects missing or damaged payloads'
+rm "$user_dropin"
+echo 'PASS IW8 requires user-supplied version.dll, rejects missing/invalid drop-ins, and stages standalone copies'
 
 # Only an absent client may be installed. Reject invalid entries in place,
 # including dangling links, regardless of their capitalization.
@@ -256,6 +263,7 @@ touch "$v164/brynhildr.sys" "$v167/Brynhildr.sys"
 printf '\0atvi-brynhildr\0' > "$v164/bootstrap.data.bin"
 printf '\0atvi-brynhildr_steam_iw8\0' > "$v167/bootstrap.data.bin"
 # Platform & strict CrossArch GPTK 4 hard gate: reject Intel, macOS < 27, or missing CrossArch DLLs before modifying game folder.
+printf 'shared-user-client' > "$user_dropin"
 (
   mv "$iw8_gptk4_dir/wine/aarch64-windows/d3d12core.dll" "$tmp/d3d12core.bak"
   for d in "$v164" "$v167"; do
@@ -272,12 +280,13 @@ printf '\0atvi-brynhildr_steam_iw8\0' > "$v167/bootstrap.data.bin"
 # With complete CrossArch GPTK 4 on macOS 27+, stale IW8MOD_ENGINE=rosetta|fex|legacy is ignored cleanly.
 for d in "$v164" "$v167"; do
   IW8MOD_ENGINE=rosetta IW8MOD_FEX=1 IW8MOD_GPTK4=0 sil_iw8_use "$d"
-  cmp "$bundled_client" "$d/version.dll"
+  cmp "$user_dropin" "$d/version.dll"
   cmp "$kit/payload/iw8mod/Bots.gsc" "$d/.iw8-mod/custom_scripts/Bots.gsc"
   cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$d/.iw8-mod/assets/lua_addon/ui/LUIRoot.lua"
   check_paths '' '' 1.64.5
   [ -f "$iw8_driver_path" ]
 done
+rm -f "$user_dropin"
 [[ ! "$v164/version.dll" -ef "$v167/version.dll" ]]
 test "$(cat "$client")" = fixture
 [ "$(sil_iw8_detect_driver_name "$v164" brynhildr.sys)" = atvi-brynhildr ]
@@ -313,17 +322,20 @@ reject sil_iw8_link_game "$iw8_ca_prefix"
 test -z "$(ls -A "$dest")"
 echo 'PASS IW8 CrossArch prefix isolation and game links'
 
-# Confirm MW2019 (kit/mw19.sh) retains Rosetta fallback intact while IW8-Mod is CrossArch-only.
+# Confirm both IW8-Mod and MW2019 (kit/mw19.sh Own Files & Steam) are strictly CrossArch-only.
 (
   sed -n '/^mw19_resolve_engine() {/,/^}/p' "$kit/mw19.sh" > "$tmp/engine.sh"
   . "$tmp/engine.sh"
   mw19_has_gptk4() { return 1; }
   mw19_has_gptk4_crossarch() { return 0; }
   mw19_steam_mode=0
-  [ "$(MW19_ENGINE=auto mw19_resolve_engine)" = rosetta ]
+  [ "$(MW19_ENGINE=auto mw19_resolve_engine)" = crossarch ]
   [ "$(MW19_ENGINE=crossarch mw19_resolve_engine)" = crossarch ]
+  [ "$(MW19_ENGINE=rosetta mw19_resolve_engine 2>"$tmp/mw19-dep.err")" = crossarch ]
+  grep -Fq 'Ignoring deprecated MW19_ENGINE=rosetta' "$tmp/mw19-dep.err"
   mw19_steam_mode=1
   [ "$(MW19_ENGINE=auto mw19_resolve_engine)" = crossarch ]
+  [ "$(MW19_ENGINE=rosetta mw19_resolve_engine --quiet)" = crossarch ]
   # Verify removed Rosetta/FEX functions are completely absent from iw8mod.sh.
   for removed in sil_iw8_gptk4_play sil_iw8_gptk4_ensure_engine sil_iw8_rosetta_metal sil_iw8_rosetta_wz144 sil_iw8_refresh_cache sil_iw8_fex_play sil_iw8_play sil_iw8_resolve_engine; do
     if declare -F "$removed" >/dev/null 2>&1; then
@@ -331,7 +343,7 @@ echo 'PASS IW8 CrossArch prefix isolation and game links'
     fi
   done
 )
-echo 'PASS IW8-Mod is strictly CrossArch-only while MW2019 Own Files & Steam engines stay intact'
+echo 'PASS IW8-Mod and MW2019 (Own Files & Steam) are strictly CrossArch-only'
 
 # Record the settings guard invocation without starting Wine or a game.
 (
@@ -936,6 +948,7 @@ echo 'PASS IW8-Mod controllers, MetalFX guard, pre-Metal abort check, driver syn
   )
 
   # Without explicit approval, sil_iw8_use blocks undotted build.info cleanly (zero writes).
+  printf 'v138-user-client' > "$v138/version.dll"
   reject sil_iw8_use "$v138"
   [[ "$iw8_error" == *6036* && ! -e "$v138/.build.info" ]]
 
@@ -1040,7 +1053,7 @@ echo 'PASS IW8-Mod 1.38.3 discovery, safe .build.info repair, CrossArch Metal 3 
     "$e2e_gptk/D3DMetal.framework/Versions/A" "$e2e_gptk/CrossArchitecture.framework/Versions/A" \
     "$e2e_gptk/external" "$e2e_gptk/wine/aarch64-unix" "$e2e_gptk/wine/aarch64-windows"
   cp "$kit/tools/"{iw8mod.sh,iw8-profile.sh,iw8-defaults.py,iw8-crossarch-abi.sh,dx12-common.sh,dx12-display.sh,crossarch-engine.sh,crossarch-controllers.sh,digest.sh} "$e2e_kit/tools/"
-  cp "$kit/payload/iw8mod/"{version.dll,Bots.gsc} "$e2e_kit/payload/iw8mod/"
+  cp "$kit/payload/iw8mod/Bots.gsc" "$e2e_kit/payload/iw8mod/"
   cp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$e2e_kit/payload/iw8mod/lua_addon/ui/"
   printf 'ov\n' > "$e2e_kit/payload/bo7/crossarch-overlay.tar.xz"
   cp "$kit/payload/mw19/libmw19-crossarch-arm64.dylib" "$e2e_kit/payload/mw19/"
@@ -1071,6 +1084,7 @@ echo 'PASS IW8-Mod 1.38.3 discovery, safe .build.info repair, CrossArch Metal 3 
     "$e2e_eng/lib/external/CrossArchitecture.framework/CrossArchitecture"
   printf 'Active|Version\n1|1.44.0.10435696\n' > "$e2e_game/.build.info"
   printf 'exe\n' > "$e2e_game/ModernWarfare.exe"
+  printf 'user-client\n' > "$e2e_game/version.dll"
 
   cat > "$e2e_eng/bin/wineserver" <<'EOF'
 #!/bin/bash

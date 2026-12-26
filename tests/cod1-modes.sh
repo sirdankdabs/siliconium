@@ -73,6 +73,8 @@ for s_client in '' own; do
       iwpad)
         [ "$s_exe:$m_start:$s_pad:$m_iwpad_auto:$m_dir" = "CoDSP.exe:iw-pad.exe:native:1:" ]
         cmp "$dir/iw-pad32.dll" "$kit/payload/steam/iw-pad32-auto.dll"
+        cmp "$dir/iw-pad.dll" "$kit/payload/steam/iw-pad64-auto.dll"
+        cmp "$dir/iw-pad.exe" "$kit/payload/steam/iw-pad-auto.exe"
         cmp "$dir/Main/z_iwpad.pk3" "$m_store/iwpad/files/classic/z_iwpad.pk3"
         if grep -q '^add .*mss32' "$tmp/registry"; then exit 1; fi ;;
       cod1plus)
@@ -107,10 +109,22 @@ for s_client in '' own; do
     check cod1plus_iwpad mp cod1plus
     [ ! -e "$dir/Main/z_iwpad.pk3" ]
   done
+  # Unknown third-party iw-pad.dll must be refused and left untouched.
   cp "$m_store/iwpad/files/iw-pad.dll" "$dir/"
-  check iwpad sp iwpad
-  steam_mod_remove "$dir"
+  STEAM_MOD_COD1=iwpad OWN_MOD_COD1=iwpad s_part=sp
+  steam_title cod1 sp
+  if steam_mod_prepare "$dir"; then exit 1; fi
+  [[ "$m_error" = *'iw-pad.dll'* ]]
   cmp "$dir/iw-pad.dll" "$m_store/iwpad/files/iw-pad.dll"
+  rm "$dir/iw-pad.dll"
+  # Allowlisted prior-SHA Siliconium IW-Pad binaries must self-heal atomically and clean up on exit.
+  if command -v git >/dev/null 2>&1 && git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -C "$root" show 51423ff:kit/payload/steam/iw-pad32-auto.dll > "$dir/iw-pad32.dll"
+    git -C "$root" show abb92f1:kit/payload/steam/iw-pad64-auto.dll > "$dir/iw-pad.dll"
+    check iwpad sp iwpad
+    steam_mod_remove "$dir"
+    [ ! -e "$dir/iw-pad.dll" ] && [ ! -e "$dir/iw-pad32.dll" ] && [ ! -e "$dir/iw-pad.exe" ] || exit 1
+  fi
   cp "$m_store/iwpad/files/classic/z_iwpad.pk3" "$dir/Main/"
   check cod1plus_iwpad mp cod1plus
   cmp "$dir/Main/z_iwpad.pk3" "$m_store/iwpad/files/classic/z_iwpad.pk3"

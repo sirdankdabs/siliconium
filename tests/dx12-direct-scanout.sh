@@ -179,6 +179,8 @@ for helper in \
   'C:\bo7\ReportCodBug.exe' \
   'C:\bo7\CrashHandler.exe' \
   'C:\bo6\sp24\codCrashHandler.exe' \
+  'C:\mwii\sp22\sp22-codCrashHandler.exe' \
+  'C:\mwii\CrashLogsGenerator.exe' \
   'C:\bo7\KronosLauncher.exe' \
   'C:\cw\T9ModManager.exe' \
   'C:\mw19\mw19-settings-guard.exe' \
@@ -316,9 +318,17 @@ run_ds_check 'C:\cw\BlackOpsColdWar.exe' "$WANT_INACTIVE" silent COLDWAR_DIRECT_
 run_ds_check 'C:\mw19\ModernWarfare.exe' "$WANT_INACTIVE" silent MW19_DIRECT_SCANOUT=0
 run_ds_check 'C:\mw19\ModernWarfare.exe' "$WANT_INACTIVE" silent SIL_REFLEX_APP=iw8mod IW8MOD_DIRECT_SCANOUT=0
 run_ds_check 'C:\mw19\ModernWarfare.exe' "$WANT_ACTIVE" armed SIL_REFLEX_APP=mw19 IW8MOD_DIRECT_SCANOUT=0
+run_ds_check 'C:\mwii\sp22\sp22-cod.exe' "$WANT_ACTIVE" armed
+run_ds_check 'C:\mwii\cod22-cod.exe' "$WANT_ACTIVE" armed
+run_ds_check 'C:\mwii\sp22\sp22-cod.exe' "$WANT_INACTIVE" silent MWII_DIRECT_SCANOUT=0
+run_ds_check 'C:\mwii\cod22-cod.exe' "$WANT_INACTIVE" silent MWII_DIRECT_SCANOUT=0
+run_ds_check 'C:\mwii\cod.exe' "$WANT_INACTIVE" silent SIL_DIRECT_SCANOUT_EXE=cod.exe SIL_REFLEX_APP=mwii MWII_DIRECT_SCANOUT=0
+run_ds_check 'C:\mwii\cod.exe' "$WANT_ACTIVE" armed SIL_DIRECT_SCANOUT_EXE=cod.exe SIL_REFLEX_APP=mwii MWIII_DIRECT_SCANOUT=0
+run_ds_check 'C:\mwiii\cod.exe' "$WANT_INACTIVE" silent SIL_DIRECT_SCANOUT_EXE=cod.exe SIL_REFLEX_APP=mwiii MWIII_DIRECT_SCANOUT=0
+run_ds_check 'C:\mwiii\cod.exe' "$WANT_ACTIVE" armed SIL_DIRECT_SCANOUT_EXE=cod.exe SIL_REFLEX_APP=mwiii MWII_DIRECT_SCANOUT=0
 run_ds_check 'C:\mw4\sp26\sp26-cod.exe' "$WANT_INACTIVE" silent MW4_DIRECT_SCANOUT=0
 run_ds_check 'C:\mw4\sp26\sp26-cod.exe' "$WANT_INACTIVE" silent MW4_RUNTIME_GUARD=0
-pass "master & per-title opt-out matrix (SIL/BO6/BO7/COLDWAR/MW19/IW8MOD/MW4)"
+pass "master & per-title opt-out matrix (SIL/BO6/BO7/COLDWAR/MW19/IW8MOD/MWII/MWIII/MW4 + cod.exe non-collision)"
 
 # 6. Master & per-title BGRA8 opt-outs (stays armed for backing clear + HideDock|HideMenuBar without format promotion)
 run_ds_check 'C:\bo6\sp24\sp24-cod.exe' "$WANT_NO_BGRA8" armed SIL_DIRECT_SCANOUT_BGRA8=0
@@ -327,6 +337,8 @@ run_ds_check 'C:\bo7\cod25-cod.exe' "$WANT_NO_BGRA8" armed BO7_DIRECT_SCANOUT_BG
 run_ds_check 'C:\cw\BlackOpsColdWar.exe' "$WANT_NO_BGRA8" armed COLDWAR_DIRECT_SCANOUT_BGRA8=0
 run_ds_check 'C:\mw19\ModernWarfare.exe' "$WANT_NO_BGRA8" armed MW19_DIRECT_SCANOUT_BGRA8=0
 run_ds_check 'C:\mw19\ModernWarfare.exe' "$WANT_NO_BGRA8" armed SIL_REFLEX_APP=iw8mod IW8MOD_DIRECT_SCANOUT_BGRA8=0
+run_ds_check 'C:\mwii\cod22-cod.exe' "$WANT_NO_BGRA8" armed MWII_DIRECT_SCANOUT_BGRA8=0
+run_ds_check 'C:\mwiii\cod23-cod.exe' "$WANT_NO_BGRA8" armed MWIII_DIRECT_SCANOUT_BGRA8=0
 run_ds_check 'C:\mw4\sp26\sp26-cod.exe' "$WANT_NO_BGRA8" armed MW4_DIRECT_SCANOUT_BGRA8=0
 pass "master & per-title BGRA8 opt-out matrix"
 
@@ -460,6 +472,54 @@ clang -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0
   "$tmp/menubar_guard_probe.m" -framework AppKit -o "$tmp/menubar_guard_probe"
 codesign -s - "$tmp/menubar_guard_probe" >/dev/null 2>&1
 
+cat > "$tmp/menubar_wq_probe.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+static void *wine_style_thread(void *arg) {
+    NSMenu *mainMenu = (__bridge NSMenu *)arg;
+    usleep(50000); /* Wait for thread 0 to exit so main queue drains on wqthread */
+    @autoreleasepool {
+        SEL pushSel = sel_registerName("_agent_pushMenuBarItems");
+        if (!class_getInstanceMethod([NSMenu class], pushSel)) {
+            printf("MENUBAR_SELECTOR_ABSENT\n");
+            fflush(stdout);
+            _exit(0);
+        }
+        ((void (*)(id, SEL))objc_msgSend)(mainMenu, pushSel);
+        /* Give libdispatch worker thread time to drain dispatch_get_main_queue() */
+        usleep(200000);
+        printf("WQ_SURVIVED=1\n");
+        fflush(stdout);
+    }
+    _exit(0);
+}
+
+int main(int argc, char **argv) {
+    (void)argc; (void)argv;
+    NSApplication *app = [NSApplication sharedApplication];
+    NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:@"MainMenu"];
+    NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:@"App" action:NULL keyEquivalent:@""];
+    NSMenu *sub = [[NSMenu alloc] initWithTitle:@"App"];
+    [sub addItemWithTitle:@"Quit" action:NULL keyEquivalent:@"q"];
+    [appItem setSubmenu:sub];
+    [mainMenu addItem:appItem];
+    app.mainMenu = mainMenu;
+    pthread_t th;
+    if (pthread_create(&th, NULL, wine_style_thread, (__bridge_retained void *)mainMenu) != 0) return 1;
+    pthread_detach(th);
+    pthread_exit(NULL);
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  "$tmp/menubar_wq_probe.m" -framework AppKit -o "$tmp/menubar_wq_probe"
+codesign -s - "$tmp/menubar_wq_probe" >/dev/null 2>&1
+
 mb_raw=$("$tmp/menubar_guard_probe" "Z:\\cw\\BlackOpsColdWar.exe" 2>/dev/null)
 if printf '%s\n' "$mb_raw" | grep -Fq 'MENUBAR_SELECTOR_ABSENT'; then
   pass "AppKit MenuBarAgent selector absent on this OS (fail-closed no-op)"
@@ -473,20 +533,27 @@ else
   grep -Fq '[dx12-ds] bounced off-main-thread AppKit MenuBar update to main queue' "$tmp/mb_dx12.err" \
     || fail "missing dx12-ds MenuBar bounce log: $(cat "$tmp/mb_dx12.err")"
 
+  mb_wq_dx12=$(DYLD_INSERT_LIBRARIES="$dylib" "$tmp/menubar_wq_probe" "Z:\\cw\\BlackOpsColdWar.exe" 2>"$tmp/mb_wq_dx12.err")
+  printf '%s\n' "$mb_wq_dx12" | grep -Fq 'WQ_SURVIVED=1' \
+    || fail "dx12-direct-scanout crashed when main queue drains on wqthread (Wine): $mb_wq_dx12 / $(cat "$tmp/mb_wq_dx12.err")"
+
   mb_optout=$(SIL_MENUBAR_MAINTHREAD_GUARD=0 DYLD_INSERT_LIBRARIES="$dylib" "$tmp/menubar_guard_probe" "Z:\\cw\\BlackOpsColdWar.exe" 2>/dev/null)
   printf '%s\n' "$mb_optout" | grep -Fq 'CAUGHT=1' \
     || fail "SIL_MENUBAR_MAINTHREAD_GUARD=0 should restore raw behavior: $mb_optout"
 
-  # Also verify mw4-direct-scanout-arm64.m mirror prevents the exact same crash
+  # Also verify mw4-direct-scanout-arm64.m mirror prevents the exact same crash (both main-runloop and Wine wqthread)
   if [ -n "${mw4_rt:-}" ] && [ -f "$mw4_rt" ]; then
     mb_mw4=$(DYLD_INSERT_LIBRARIES="$mw4_rt" "$tmp/menubar_guard_probe" "Z:\\mw4\\sp26-cod.exe" 2>"$tmp/mb_mw4.err")
     printf '%s\n' "$mb_mw4" | grep -Fq 'CAUGHT=0' \
       || fail "mw4-direct-scanout failed to prevent off-main MenuBarAgent exception: $mb_mw4 / $(cat "$tmp/mb_mw4.err")"
     grep -Fq '[mw4-ds] bounced off-main-thread AppKit MenuBar update to main queue' "$tmp/mb_mw4.err" \
       || fail "missing mw4-ds MenuBar bounce log: $(cat "$tmp/mb_mw4.err")"
+    mb_wq_mw4=$(DYLD_INSERT_LIBRARIES="$mw4_rt" "$tmp/menubar_wq_probe" "Z:\\mw4\\sp26-cod.exe" 2>"$tmp/mb_wq_mw4.err")
+    printf '%s\n' "$mb_wq_mw4" | grep -Fq 'WQ_SURVIVED=1' \
+      || fail "mw4-direct-scanout crashed when main queue drains on wqthread (Wine): $mb_wq_mw4 / $(cat "$tmp/mb_wq_mw4.err")"
   fi
 
-  pass "macOS 27.3 AppKit MenuBarAgent off-main-thread crash guard verified (raw=exception -> dx12-ds & mw4-ds=0 exceptions + opt-out)"
+  pass "macOS 27.3 AppKit MenuBarAgent off-main-thread crash guard verified (raw=exception -> dx12-ds & mw4-ds=0 exceptions + Wine wqthread + opt-out)"
 fi
 
 # ----------------------------------------------------------------------------

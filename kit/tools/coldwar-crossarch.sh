@@ -378,22 +378,32 @@ coldwar_prepare_engine() (
      cmp -s "$engine/lib/wine/aarch64-unix/libcrossarchitecture.so" "$gptk/wine/aarch64-unix/libcrossarchitecture.so" &&
      cmp -s "$engine/lib/wine/aarch64-windows/libcrossarchitecture.dll" "$gptk/wine/aarch64-windows/libcrossarchitecture.dll" &&
      cmp -s "$engine/lib/wine/aarch64-windows/d3d12.dll" "$gptk/wine/aarch64-windows/d3d12.dll" &&
-     { [ ! -f "$engine/lib/wine/aarch64-unix/winebus.so" ] || sil_ca_winebus_has_sdl "$engine"; }; then
+     { [ ! -f "$engine/lib/wine/aarch64-unix/winebus.so" ] || sil_ca_winebus_has_sdl "$engine"; } &&
+     { ! declare -F sil_ca_engine_layout_ok >/dev/null 2>&1 ||
+       sil_ca_engine_layout_ok "$engine" "$home" "$version" "$digest" "$overlay"; }; then
     return 0
   fi
   stage=$(mktemp -d "$engine.tmp.XXXXXX")
   trap 'if [[ -n $stage && $stage == "$engine".tmp.?????? ]]; then /bin/rm -rf "$stage"; fi' EXIT
-  source=$(sil_ca_ensure_wine_archive "$home/cache/bo7-crossarch-downloads/$archive" "$cache/$archive" \
-    "$url" "$digest" "Downloading Wine ARM64 for Cold War" "$stage") ||
-    die "Cannot download or verify Wine ARM64."
-  echo "==> Preparing Wine ARM64 and Apple GPTK 4 for Cold War"
-  /usr/bin/tar -xJf "$source" -C "$stage"
-  top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d -print -quit)
-  [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Invalid Wine ARM64 package."
-  unix="$top/lib/wine/aarch64-unix"
-  cp "$unix/winebus.so" "$stage/winebus.stock"
-  /bin/bash "$kit/tools/crossarch-overlay.sh" "$overlay" "$top"
-  sil_ca_restore_sdl_winebus "$top" "$stage/winebus.stock"
+  if declare -F sil_ca_stage_shared_engine >/dev/null 2>&1; then
+    echo "==> Preparing Wine ARM64 and Apple GPTK 4 for Cold War"
+    top=$(sil_ca_stage_shared_engine "$home" "$home/cache/bo7-crossarch-downloads/$archive" "$cache/$archive" \
+      "$url" "$version" "$digest" "$overlay" "$stage" "Downloading Wine ARM64 for Cold War") ||
+      die "Cannot download or stage Wine ARM64."
+    unix="$top/lib/wine/aarch64-unix"
+  else
+    source=$(sil_ca_ensure_wine_archive "$home/cache/bo7-crossarch-downloads/$archive" "$cache/$archive" \
+      "$url" "$digest" "Downloading Wine ARM64 for Cold War" "$stage") ||
+      die "Cannot download or verify Wine ARM64."
+    echo "==> Preparing Wine ARM64 and Apple GPTK 4 for Cold War"
+    /usr/bin/tar -xJf "$source" -C "$stage"
+    top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d -print -quit)
+    [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Invalid Wine ARM64 package."
+    unix="$top/lib/wine/aarch64-unix"
+    cp "$unix/winebus.so" "$stage/winebus.stock"
+    /bin/bash "$kit/tools/crossarch-overlay.sh" "$overlay" "$top"
+    sil_ca_restore_sdl_winebus "$top" "$stage/winebus.stock"
+  fi
   sil_ca_link_gptk4_runtime "$top" "$gptk" || die "Could not stage GPTK 4 modules for Cold War."
   [ -x "$top/bin/wineserver" ] && [ -s "$unix/d3d12.so" ] || die "Incomplete Cold War ARM64 runtime."
   printf '%s\n' "$signature" > "$top/.sil-coldwar-arm64"
@@ -435,14 +445,16 @@ coldwar_documents() {
       unlink "$docs"
     fi
     mkdir -p "$docs"
-    source="$HOME/Documents/Call Of Duty Black Ops Cold War/player/config.ini"
-    dest="$docs/Call Of Duty Black Ops Cold War"
-    if [ ! -L "$home/prefix-coldwar-native" ] && [ -f "$home/prefix-coldwar-native/system.reg" ] &&
-       [ ! -L "$HOME/Documents/Call Of Duty Black Ops Cold War" ] && [ ! -L "${source%/*}" ] && [ ! -e "$dest" ] &&
-       [ ! -L "$dest" ] && [ -s "$source" ] && [ -f "$source" ] && [ ! -L "$source" ]; then
-      mkdir "$dest"
-      mkdir "$dest/player"
-      cp -n "$source" "$dest/player/config.ini" || echo "==> Cold War will create a new local configuration."
+    if [ "${cw_steam_mode:-0}" != 1 ]; then
+      source="$HOME/Documents/Call Of Duty Black Ops Cold War/player/config.ini"
+      dest="$docs/Call Of Duty Black Ops Cold War"
+      if [ ! -L "$home/prefix-coldwar-native" ] && [ -f "$home/prefix-coldwar-native/system.reg" ] &&
+         [ ! -L "$HOME/Documents/Call Of Duty Black Ops Cold War" ] && [ ! -L "${source%/*}" ] && [ ! -e "$dest" ] &&
+         [ ! -L "$dest" ] && [ -s "$source" ] && [ -f "$source" ] && [ ! -L "$source" ]; then
+        mkdir "$dest"
+        mkdir "$dest/player"
+        cp -n "$source" "$dest/player/config.ini" || echo "==> Cold War will create a new local configuration."
+      fi
     fi
   done
 }
@@ -466,6 +478,10 @@ coldwar_prefix() {
     "$WINESERVER" -w </dev/null >>"$log" 2>&1 || true
   fi
   sil_mw19_prefix_dirs "$WINEPREFIX" && [ ! -L "$drive/users" ] || die "Unsafe Cold War prefix layout."
+  if [ "${cw_steam_mode:-0}" = 1 ] && [ -n "${cw_steam_user:-}" ] && [ -d "$drive/users" ] && [ ! -L "$drive/users" ]; then
+    [ ! -L "$drive/users/$cw_steam_user" ] || die "Invalid Steam user link in Cold War Steam prefix."
+    mkdir -p "$drive/users/$cw_steam_user"
+  fi
   coldwar_documents
   for name in bcrypt.dll ntdll.dll kernelbase.dll kernel32.dll win32u.dll winemac.drv \
       winedevice-ec.exe winedevice.exe services.exe ntoskrnl.exe nvngx.dll _nvngx.dll; do

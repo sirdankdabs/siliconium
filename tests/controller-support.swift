@@ -86,13 +86,44 @@ struct ControllerSupportTests {
         let switchPro = ConnectedController(name: "Pro Controller", vendorID: 0x057e, productID: 0x2009, transport: "Bluetooth", requiresTCCProperty: true)
         precondition(switchPro.family == .nintendo && switchPro.isBluetooth && switchPro.requiresInputMonitoring)
 
-        // Multi-interface deduplication keeps requiresInputMonitoring = true.
+        // Multi-interface deduplication keeps requiresInputMonitoring = true AND non-empty name regardless of order.
         let dup1 = ConnectedController(name: "", vendorID: 0x054c, productID: 0x0ce6, transport: "Bluetooth", requiresTCCProperty: false)
         let dup2 = ConnectedController(name: "DualSense", vendorID: 0x054c, productID: 0x0ce6, transport: "Bluetooth", requiresTCCProperty: true)
         let deduped = ControllerDiagnostics.deduplicated([dup1, dup2, ds5EdgeUsb])
         precondition(deduped.count == 2)
         precondition(deduped[0].displayName == "DualSense" && deduped[0].requiresInputMonitoring)
         precondition(deduped[1].displayName == "DualSense Edge" && !deduped[1].requiresInputMonitoring)
+
+        let usbTccOnly = ConnectedController(name: "", vendorID: 0x1234, productID: 0x5678, transport: "USB", requiresTCCProperty: true, physicalID: "aaa111")
+        let usbNameOnly = ConnectedController(name: "Custom USB Pad", vendorID: 0x1234, productID: 0x5678, transport: "USB", requiresTCCProperty: false, physicalID: "aaa111")
+        let mergedOrder = ControllerDiagnostics.deduplicated([usbTccOnly, usbNameOnly])
+        precondition(mergedOrder.count == 1)
+        precondition(mergedOrder[0].displayName == "Custom USB Pad" && mergedOrder[0].requiresInputMonitoring)
+
+        // Two identical physical controllers with distinct physicalIDs remain separate without leaking physicalID into diagnosticToken.
+        let padA = ConnectedController(name: "DualSense", vendorID: 0x054c, productID: 0x0ce6, transport: "USB", requiresTCCProperty: false, physicalID: "phys-a")
+        let padB = ConnectedController(name: "DualSense", vendorID: 0x054c, productID: 0x0ce6, transport: "USB", requiresTCCProperty: false, physicalID: "phys-b")
+        let twoPads = ControllerDiagnostics.deduplicated([padA, padB])
+        precondition(twoPads.count == 2 && twoPads[0].id != twoPads[1].id)
+        precondition(!twoPads[0].diagnosticToken.contains("phys-a") && !twoPads[1].diagnosticToken.contains("phys-b"))
+
+        // Additional controller families: DS4 v1, DS4 USB Adapter, DS3, 3rd-party PS, Switch Joy-Con, 8BitDo/Logitech/Stadia.
+        let ds4v1Usb = ConnectedController(name: "Wireless Controller", vendorID: 0x054c, productID: 0x05c4, transport: "USB", requiresTCCProperty: false)
+        precondition(ds4v1Usb.family == .playstation && ds4v1Usb.displayName == "DualShock 4" && !ds4v1Usb.requiresInputMonitoring)
+        let ds4Adapter = ConnectedController(name: "DUALSHOCK 4 USB Wireless Adaptor", vendorID: 0x054c, productID: 0x0ba0, transport: "USB", requiresTCCProperty: false)
+        precondition(ds4Adapter.family == .playstation && ds4Adapter.displayName == "DualShock 4 USB Adapter")
+        let ds3Usb = ConnectedController(name: "PLAYSTATION(R)3 Controller", vendorID: 0x054c, productID: 0x0268, transport: "USB", requiresTCCProperty: false)
+        precondition(ds3Usb.family == .playstation && ds3Usb.displayName == "DualShock 3")
+        let thirdPartyPS = ConnectedController(name: "Nacon PlayStation 4 Controller", vendorID: 0x146b, productID: 0x0d01, transport: "USB", requiresTCCProperty: false)
+        precondition(thirdPartyPS.family == .playstation)
+        let joyConL = ConnectedController(name: "Joy-Con (L)", vendorID: 0x057e, productID: 0x2006, transport: "Bluetooth", requiresTCCProperty: true)
+        precondition(joyConL.family == .nintendo && joyConL.requiresInputMonitoring)
+        let eightBitDo = ConnectedController(name: "8BitDo Ultimate 2C", vendorID: 0x2dc8, productID: 0x310a, transport: "USB", requiresTCCProperty: false)
+        precondition(eightBitDo.family == .generic && !eightBitDo.requiresInputMonitoring)
+        let logitechF310 = ConnectedController(name: "Logitech Dual Action", vendorID: 0x046d, productID: 0xc216, transport: "USB", requiresTCCProperty: false)
+        precondition(logitechF310.family == .generic)
+        let stadiaBt = ConnectedController(name: "Stadia Controller", vendorID: 0x18d1, productID: 0x9400, transport: "Bluetooth", requiresTCCProperty: true)
+        precondition(stadiaBt.family == .generic && stadiaBt.isBluetooth && stadiaBt.requiresInputMonitoring)
 
         // Summary diagnostics
         precondition(ControllerDiagnostics.summary(

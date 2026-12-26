@@ -5,7 +5,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 series=(
   coreaudio-bo1-period coreaudio-bo1-steam coreaudio-all-period
-  coreaudio-bo7-capture-ring
+  coreaudio-bo7-capture-ring coreaudio-external-output
   dsound-sse2-mixer
   ntdll ntdll-hide-wine-exports ntdll-steamwebhelper ntdll-pipe2 ntdll-rosetta-hot-pages
   battlenet/wine-win32u-memory-size
@@ -14,6 +14,7 @@ series=(
   winemac-mouselook-position winemac-reapply-gamma winemac-hide-on-deactivate
   winemac-mouselook-input winemac-mouselook-hid winemac-borderless-direct-display
   winemac-displays-changed-dedup winemac-cmdtab-focus-preserve
+  winemac-steam-minimize
   xinput-async-vibration
 )
 patch_file() {

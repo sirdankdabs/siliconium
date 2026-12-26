@@ -225,6 +225,10 @@ for needle in \
   SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED \
   SIL_WINEMAC_REGULAR_CONHOST \
   SIL_WINEMAC_PRESERVE_HIDE_FOCUS \
+  SIL_STEAM_MINIMIZE_FIX \
+  SIL_STEAM_MINIMIZE_DEBUG \
+  steamwebhelper.exe \
+  steam.exe \
   conhost.exe \
   wineconsole.exe \
   cmd.exe \
@@ -261,6 +265,15 @@ for required in (
     "_sil_inspect_windows_for_pid",
     "_sil_front_window_for_pid",
     "_sil_hide_restore_gen",
+    "_sil_steam_minimize_fix_enabled",
+    "-[WineWindow isEligibleForSteamMinimizeFix]",
+    "-[WineWindow isStaleSteamWindowOnscreen:]",
+    "-[WineWindow checkSteamMiniatureWithRetry:]",
+    "-[WineWindow suppressStaleSteamSurface]",
+    "-[WineWindow restoreSteamSurface]",
+    "-[WineWindow restoreFromSuppressedSteamMinimize]",
+    "-[WineWindow setWineAlphaValue:]",
+    "-[WineWindow deminiaturize:]",
 ):
     if required not in syms:
         sys.exit(f"FAIL: winemac.so missing required symbol {required}")
@@ -352,7 +365,7 @@ for stub in ("_CGEventSourceCounterForEventType", "_CGEventSourceFlagsState"):
         sys.exit(f"FAIL: _sil_restore_target_focus_if_hijacked missing user-input guard call {stub}")
 
 undef_syms = subprocess.check_output(["nm", "-u", wm], text=True)
-for imp in ("__NSGetArgc", "__NSGetArgv", "_CGWindowListCopyWindowInfo", "_CGEventSourceCounterForEventType", "_CGEventSourceFlagsState"):
+for imp in ("__NSGetArgc", "__NSGetArgv", "_CGWindowListCopyWindowInfo", "_kCGWindowIsOnscreen", "_CGEventSourceCounterForEventType", "_CGEventSourceFlagsState"):
     if imp not in undef_syms:
         sys.exit(f"FAIL: winemac.so missing expected system import {imp}")
 
@@ -381,7 +394,21 @@ if [ -f "$root/kit/patches/wine-winemac-cmdtab-focus-preserve.patch" ]; then
       fail "kit/patches/wine-winemac-cmdtab-focus-preserve.patch missing $pneedle"
   done
 fi
-echo "PASS  winemac.so disassembly invariants (DISPLAYS_CHANGED dedup, deferred latency-critical, conhost Accessory policy, Cmd+Tab target focus preservation)"
+if [ -f "$root/kit/patches/wine-winemac-steam-minimize.patch" ]; then
+  for pneedle in \
+    SIL_STEAM_MINIMIZE_FIX \
+    sil_steam_minimize_fix_enabled \
+    checkSteamMiniatureWithRetry: \
+    suppressStaleSteamSurface \
+    restoreSteamSurface \
+    restoreFromSuppressedSteamMinimize \
+    setWineAlphaValue: \
+    steamSurfaceSuppressed; do
+    grep -Fq "$pneedle" "$root/kit/patches/wine-winemac-steam-minimize.patch" || \
+      fail "kit/patches/wine-winemac-steam-minimize.patch missing $pneedle"
+  done
+fi
+echo "PASS  winemac.so disassembly invariants (DISPLAYS_CHANGED dedup, deferred latency-critical, conhost Accessory policy, Cmd+Tab target focus preservation, Steam minimize fix)"
 
 # 3c. Verify kit/payload/iw6/iw6-focus (thin arm64, minos <= 14.0, strict
 #     deterministic ad-hoc codesign, 0 STABS/path leaks, system-only deps,
@@ -498,6 +525,7 @@ expected_baselines = {
     ],
     "winemac.so": [
         "9e1546c897a168aec2387f771a058a9afae0eea0c392a98339137e6fc464bf9f",
+        "61605201fb844ee08a49201a5576acbada102db678eac8fefbf77b8e6a93932f",
     ],
 }
 

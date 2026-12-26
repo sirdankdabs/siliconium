@@ -233,6 +233,90 @@ steam_mod_self_ok() {   # <copy> <the fix's internal name>
 }
 steam_mod_le() { od -An -t "u$2" -j "$3" -N "$2" "$1" 2> /dev/null | tr -d ' \n'; }   # <file> <bytes> <offset>
 
+# Returns 0 if <file> has a valid PE header (MZ + PE\0\0). Sets steam_pe_magic
+# to OptionalHeader Magic (267=PE32, 523=PE32+). Returns 1 for non-PE files.
+steam_mod_pe_magic() {   # <file>
+  local f=$1 o sig
+  steam_pe_magic=
+  [ -f "$f" ] && [ "$(steam_mod_le "$f" 2 0)" = 23117 ] || return 1
+  o=$(steam_mod_le "$f" 4 60)
+  [ "${o:-0}" -ge 64 ] || return 1
+  sig=$(steam_mod_le "$f" 4 "$o")
+  [ "$sig" = 17744 ] || return 1
+  steam_pe_magic=$(steam_mod_le "$f" 2 $((o + 24)))
+  [ -n "$steam_pe_magic" ]
+}
+
+steam_mod_is_pe32() {   # <file>
+  local steam_pe_magic
+  steam_mod_pe_magic "$1" && [ "$steam_pe_magic" = 267 ]
+}
+
+# Print 32 or 64 if <file> is a valid PE32/PE32+ Windows executable (not a DLL)
+# with non-zero SizeOfImage; return 1 otherwise.
+steam_mod_pe_exe_arch() {   # <file>
+  local f=$1 o sig mach chars magic sz
+  [ -f "$f" ] && [ "$(steam_mod_le "$f" 2 0)" = 23117 ] || return 1
+  o=$(steam_mod_le "$f" 4 60)
+  [ "${o:-0}" -ge 64 ] || return 1
+  sig=$(steam_mod_le "$f" 4 "$o")
+  [ "$sig" = 17744 ] || return 1
+  mach=$(steam_mod_le "$f" 2 $((o + 4)))
+  chars=$(steam_mod_le "$f" 2 $((o + 22)))
+  magic=$(steam_mod_le "$f" 2 $((o + 24)))
+  sz=$(steam_mod_le "$f" 4 $((o + 24 + 56)))
+  [ "${sz:-0}" -gt 0 ] 2>/dev/null || return 1
+  [ $(( ${chars:-0} & 8192 )) -eq 0 ] 2>/dev/null || return 1
+  case "$mach:$magic" in
+    332:267)   echo 32; return 0 ;;
+    34404:523) echo 64; return 0 ;;
+  esac
+  return 1
+}
+
+steam_mod_iwpad_bundled_src() {   # <relative mod file path>
+  local b=
+  case "$1" in
+    iw-pad32.dll) b="$kit/payload/steam/iw-pad32-auto.dll" ;;
+    iw-pad.dll)   b="$kit/payload/steam/iw-pad64-auto.dll" ;;
+    iw-pad.exe)   b="$kit/payload/steam/iw-pad-auto.exe" ;;
+  esac
+  [ -n "$b" ] && [ -f "$b" ] && printf '%s\n' "$b"
+}
+
+# Known upstream IW-Pad (v0.0.9 / v0.1.3) and historical Siliconium bundled
+# SHA-256 digests so self-healing upgrades stale IW-Pad files without claiming
+# unknown third-party DLLs/EXEs.
+steam_mod_iwpad_known_sha() {   # <relative mod file path> <existing file>
+  local path=$1 file=$2 sha known
+  sha=$(shasum -a 256 "$file" 2>/dev/null | cut -d' ' -f1)
+  [ -n "$sha" ] || return 1
+  for known in \
+    iw-pad32.dll:0607f3b4081b73a2da197658f6f6a03b4d2f5500ad549b4ceac6db9c24fa0730 \
+    iw-pad32.dll:044861f8daf6bad7663b25a43a0e57bd815e7963cadb6adcafb05cd13a38bbc7 \
+    iw-pad32.dll:7e197ce251180609fbc64674139996e6d7834f7474e324ec537517fe2751b18c \
+    iw-pad32.dll:d586bf6098540aabc02709f750a4796e518704ce8e609ac07de4d685a263e858 \
+    iw-pad32.dll:a18a0273716406f2febccae68777d27fb6b3e3cbee057c24d79b86f36623e7f9 \
+    iw-pad32.dll:651dca9856eddcf42cd52c16632782f27a18da41e3e0f4f39989f40dda9c91d0 \
+    iw-pad32.dll:ed28901115448e0ca4f40fab9db79b9b7f52a8bf690cce81d9c2a15f99ae4a13 \
+    iw-pad32.dll:8500420ed95139912cbc28c93c5da6e4089fb04558d1665a17c82b68fb894782 \
+    iw-pad32.dll:d6bcc2de031afa25c8ae16110b072eaf5045ecf6bfe8d596afa59d80d58a004d \
+    iw-pad32.dll:69af8d7925dc5ae1232c775d97316d0bbc8af0867d3edf057cb1880e14fdfcea \
+    iw-pad.dll:ac897241fde42a083df2116c28bc81dd6018738dec7d73ba24b18d6f96690868 \
+    iw-pad.dll:540c816edef51e0026be9b0a8b077fff76c4def73b08bd64e6f12ebcdcfe1b8a \
+    iw-pad.dll:74c45cb09d695d995a01272a1479d0073c5106f81c09f65cc5b5851503ab9aaa \
+    iw-pad.dll:361bd2b6154c133b725528618d69deb54ba31795c8928969875f7eab49ffb8ac \
+    iw-pad.dll:bc63b559dce36d4e99dab79fbbf27a967ff861e74f2a42abf2ad23a4f4b2f483 \
+    iw-pad.dll:390a6c87922822adaafadbc0d4a3b25583d17172f35d1f97d32dc17926138ea6 \
+    iw-pad.dll:30d07aea88764e0475297a88a56c30ea9de50a13ff719218ba57c9abcde68648 \
+    iw-pad.exe:1c605941bfb82e89448951d1acf604fac4634686a45e03e6ff9e729162c4c503 \
+    iw-pad.exe:a7fe70f84f5989b18059fcc0671e7c91676513552cf342662632be2e275e44fb \
+    iw-pad.exe:a646b4b0000ac2b0786ee7a82975c51327ee6d70511c7542298d5400fc17a5e2; do
+    [ "$path:$sha" = "$known" ] && return 0
+  done
+  return 1
+}
+
 # Extract 4-part PE VS_FIXEDFILEINFO FileVersion ("a.b.c.d") using built-in Perl
 # (no Xcode Command Line Tools prompt).
 steam_mod_pe_ver() {   # <pe file>
@@ -306,34 +390,41 @@ steam_waw_iwpad_status() {  # <log> [pre-launch inode]
   ' "$1"
 }
 
-# Check whether $dir/$s_exe is supported by IW-Pad v0.1.3 (known TimeDateStamp +
-# SizeOfImage, or any 32-bit PE32 MW3 build via iw-pad32-auto.dll's runtime
-# signature scanner). On AlterWare host exes (iw5-mod.exe / iw4x-sp.exe),
-# iw-pad.exe launches that host exe instead of iw5sp/iw4sp.exe.
+# Check whether $dir/$s_exe is supported by IW-Pad (known TimeDateStamp +
+# SizeOfImage, any valid 32-bit WaW SP PE32, or any valid PE32/PE32+ MW2/MW3 SP
+# executable so runtime match_known_game_by_code / AOB scanners + 20s unpack
+# retry are reachable for SteamStub-repacked or LAA-patched builds, falling back
+# cleanly to pad-mapper.exe on confirmed unsupported builds). On AlterWare host
+# exes (iw5-mod.exe / iw4x-sp.exe), iw-pad.exe launches that host exe instead.
 steam_mod_iwpad_check() {   # <game folder>
-  local dir=$1 f o magic ts sz hex_ts hex_sz match
+  local dir=$1 f o arch ts sz hex_ts hex_sz match
   m_iwpad_warn=
   m_iwpad_auto=0
   m_iwpad_auto64=0
-  if [ "$s_id" = mw3 ]; then
-    match=$(find "$dir" -maxdepth 1 -iname 'iw5-mod.exe' -print -quit 2>/dev/null || true)
+  local host_exe=
+  case "$s_id" in
+    mw3) host_exe=iw5-mod.exe ;;
+    mw2) host_exe=iw4x-sp.exe ;;
+  esac
+  if [ -n "$host_exe" ]; then
+    match=$(find "$dir" -maxdepth 1 -iname "$host_exe" -print -quit 2>/dev/null || true)
     if [ -n "$match" ]; then
-      s_exe=${match##*/}
-      [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] && m_iwpad_auto=1
-      return 0
-    fi
-  elif [ "$s_id" = mw2 ]; then
-    match=$(find "$dir" -maxdepth 1 -iname 'iw4x-sp.exe' -print -quit 2>/dev/null || true)
-    if [ -n "$match" ]; then
-      s_exe=${match##*/}
-      [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] && m_iwpad_auto=1
-      return 0
+      arch=$(steam_mod_pe_exe_arch "$match" || true)
+      if [ "$arch" = 64 ]; then
+        s_exe=${match##*/}
+        [ -f "$kit/payload/steam/iw-pad64-auto.dll" ] && m_iwpad_auto64=1
+        return 0
+      elif [ "$arch" = 32 ]; then
+        s_exe=${match##*/}
+        [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] && m_iwpad_auto=1
+        return 0
+      fi
     fi
   fi
   f="$dir/$s_exe"
   if [ ! -f "$f" ]; then
     match=$(find "$dir" -maxdepth 1 -iname "$s_exe" -print -quit 2>/dev/null || true)
-    [ -n "$match" ] && f=$match
+    [ -n "$match" ] && { f=$match; s_exe=${match##*/}; }
   fi
   if [ "$s_id" = waw ] || [ "$s_id" = cod1 ]; then
     # Validate an actual x86 PE image before selecting the bundled adapter.
@@ -345,21 +436,21 @@ steam_mod_iwpad_check() {   # <game folder>
       m_iwpad_warn="IW-Pad cannot load this $s_exe build. Using Siliconium's controller mapper."
     fi
     [ "$s_part" = sp ] && [ "${s_own:-0}" = 0 ] &&
-      [ -s "$kit/payload/steam/iw-pad32-auto.dll" ] &&
-      [ "$(steam_mod_le "$f" 2 0)" = 23117 ] || return 1
-    o=$(steam_mod_le "$f" 4 60)
-    [ "${o:-0}" -ge 64 ] && [ "$(steam_mod_le "$f" 4 "$o")" = 17744 ] &&
-      [ "$(steam_mod_le "$f" 2 $((o + 4)))" = 332 ] &&
-      [ "$(steam_mod_le "$f" 2 $((o + 24)))" = 267 ] &&
-      [ "$(steam_mod_le "$f" 4 $((o + 80)))" -gt 0 ] 2>/dev/null || return 1
+      [ -s "$kit/payload/steam/iw-pad32-auto.dll" ] || return 1
+    [ "$(steam_mod_pe_exe_arch "$f" || true)" = 32 ] || return 1
     m_iwpad_warn=
     if [ "$s_id" = waw ]; then m_iwpad_auto=1; return 0; fi
     # CoD1 also needs an exact match below.
   fi
-  [ -f "$f" ] && [ "$(head -c 2 "$f" 2> /dev/null)" = MZ ] || return 0
+  arch=$(steam_mod_pe_exe_arch "$f" || true)
+  if [ -z "$arch" ]; then
+    if [ -f "$f" ] && [ "$(head -c 2 "$f" 2> /dev/null)" = MZ ] && { [ "$s_id" = mw2 ] || [ "$s_id" = mw3 ]; }; then
+      m_iwpad_warn="IW-Pad cannot load this $s_exe build. Using Siliconium's controller mapper."
+      return 1
+    fi
+    return 0
+  fi
   o=$(steam_mod_le "$f" 4 60)
-  [ -n "$o" ] || return 0
-  magic=$(steam_mod_le "$f" 2 $((o + 24)))
   ts=$(steam_mod_le "$f" 4 $((o + 8)))
   sz=$(steam_mod_le "$f" 4 $((o + 24 + 56)))
   [ -n "$ts" ] && [ -n "$sz" ] || return 0
@@ -375,25 +466,24 @@ steam_mod_iwpad_check() {   # <game folder>
     cod2:442ca3f7:18cc000|cod2:442ca3f7:18ca000|cod2:00564544:18c4a46)
       [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] && m_iwpad_auto=1
       return 0 ;;
-    mw3:6a743a58:44be000)
+    mw3:6a743a58:44be000|mw2:6aaaa257:4942000)
       [ -f "$kit/payload/steam/iw-pad64-auto.dll" ] && m_iwpad_auto64=1
       return 0 ;;
-    mw3:50b8e96c:2444000)
-      [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] && m_iwpad_auto=1
-      return 0 ;;
-    mw2:6aaaa257:4942000)
-      [ -f "$kit/payload/steam/iw-pad64-auto.dll" ] && m_iwpad_auto64=1
-      return 0 ;;
-    mw2:4b7215e1:2150000|mw2:4af4bdcc:2153000)
+    mw3:50b8e96c:2444000|mw2:4b7215e1:2150000|mw2:4af4bdcc:2153000)
       [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] && m_iwpad_auto=1
       return 0 ;;
   esac
-  # Any other 32-bit PE32 MW3 SP build (1.4.382, 1.5.387, 1.9.433, 1.9.446,
-  # cracked/unpacked 1.9.461, retail DVD, etc.): use iw-pad32-auto.dll which
-  # dynamically resolves all engine addresses via runtime AOB/string signatures.
-  if [ "$s_id" = mw3 ] && [ "${magic:-0}" = 267 ] && [ -f "$kit/payload/steam/iw-pad32-auto.dll" ]; then
-    m_iwpad_auto=1
-    return 0
+  # Any other valid PE32/PE32+ MW2 or MW3 SP executable: reach runtime
+  # match_known_game_by_code / 20s SteamStub unpack retry (and MW3 x86 AOB
+  # scanner), with confirmed runtime fallback to pad-mapper.exe on unknown builds.
+  if [ "$s_id" = mw2 ] || [ "$s_id" = mw3 ]; then
+    if [ "$arch" = 64 ] && [ -f "$kit/payload/steam/iw-pad64-auto.dll" ]; then
+      m_iwpad_auto64=1
+      return 0
+    elif [ "$arch" = 32 ] && [ -f "$kit/payload/steam/iw-pad32-auto.dll" ]; then
+      m_iwpad_auto=1
+      return 0
+    fi
   fi
   m_iwpad_warn="IW-Pad v0.1.3 does not support this $s_exe build (PE timestamp 0x$hex_ts, imageSize 0x$hex_sz); falling back to Siliconium's controller mapper."
   return 1
@@ -486,46 +576,54 @@ steam_mod_prepare() {   # <game folder>
         m_mod=none
         return 1
       fi
-      m_start=$md_start
-      [ "$md_pad" = native ] && s_pad=native
+    else
+      # Build unsupported by IW-Pad: fall back to MW2 Enhanced alone.
+      m_mod=mw2enhanced
+      if ! sil_mw2enhanced_prepare "$dir" 0; then
+        m_error=$m2e_error
+        m_mod=none
+        return 1
+      fi
+      s_pad=native
       return 0
     fi
-    # Build unsupported by IW-Pad: fall back to MW2 Enhanced alone.
-    m_mod=mw2enhanced
-    if ! sil_mw2enhanced_prepare "$dir" 0; then
-      m_error=$m2e_error
-      m_mod=none
-      return 1
+  else
+    if [ "$m_mod" = iwpad ]; then
+      if ! steam_mod_iwpad_check "$dir"; then
+        m_mod=none
+        return 0
+      fi
     fi
-    s_pad=native
-    return 0
-  fi
-  if [ "$m_mod" = iwpad ]; then
-    if ! steam_mod_iwpad_check "$dir"; then
-      m_mod=none
-      return 0
+    steam_mod_fetch "$m_mod" || return 1
+    steam_mod_install "$dir" || return 1
+    # Let Steam run BO3's pending first-time setup (including DirectX) before
+    # creating the game process, even when T7 or Clean Ops is selected on a
+    # fresh install (honoring STEAM_APPLAUNCH=0 as an explicit direct-launch
+    # opt-out for Clean Ops; Mod Tools map tests stay unchanged).
+    [ "$m_mod" != t7patch ] || s_own=1
+    if [ "$m_mod" = cleanops ] && [ -z "${m_tools:-}" ] && [ "${STEAM_APPLAUNCH:-}" != 0 ]; then
+      s_own=1
     fi
-  fi
-  steam_mod_fetch "$m_mod" || return 1
-  steam_mod_install "$dir" || return 1
-  # Let Steam run BO3's pending first-time setup (including DirectX) before
-  # creating the game process, even when T7 or Clean Ops is selected on a
-  # fresh install (honoring STEAM_APPLAUNCH=0 as an explicit direct-launch
-  # opt-out for Clean Ops; Mod Tools map tests stay unchanged).
-  [ "$m_mod" != t7patch ] || s_own=1
-  if [ "$m_mod" = cleanops ] && [ -z "${m_tools:-}" ] && [ "${STEAM_APPLAUNCH:-}" != 0 ]; then
-    s_own=1
   fi
   [ -n "$md_exe" ] && s_exe=$md_exe
   m_start=$md_start
   [ "$md_pad" = native ] && s_pad=native
   # a fix that starts a 32-bit game its own way: the x87 sidecar's list names
-  # it. Never add 64-bit games (d3d9x64 / d3d11x64, e.g. Steam MW2/MW3 with
-  # IW-Pad): x87sidecar is for 32-bit x87 games only and wrapping 64-bit
-  # iw5sp.exe interfered with IW-Pad's injection.
-  case "${s_api:-}" in
-    gl|d3d9|d3d11) [ -n "$md_exe$md_start" ] && steam_x87_programs="$steam_x87_programs:$s_exe" ;;
-  esac
+  # it. Never add 64-bit games (PE32+ / d3d9x64 / d3d11x64, e.g. 64-bit MW2/MW3
+  # with IW-Pad): x87sidecar is for 32-bit x87 games only and wrapping 64-bit
+  # iw5sp.exe interfered with IW-Pad's injection. Check actual PE bitness when
+  # available so 32-bit MW2/MW3 (iw4x-sp.exe / iw5-mod.exe / retail PE32,
+  # including mw2enhanced_iwpad) still register before s_api is downgraded.
+  if [ -n "$md_exe$md_start" ]; then
+    local steam_pe_magic
+    if steam_mod_pe_magic "$dir/$s_exe"; then
+      [ "$steam_pe_magic" = 267 ] && steam_x87_programs="$steam_x87_programs:$s_exe"
+    else
+      case "${s_api:-}" in
+        gl|d3d9|d3d11) steam_x87_programs="$steam_x87_programs:$s_exe" ;;
+      esac
+    fi
+  fi
   return 0
 }
 
@@ -626,6 +724,16 @@ steam_mod_fetch() {   # <mod>
     return 0
   fi
   [ -f "$list" ] || { m_error="Siliconium has no file list for $mod: reinstall Siliconium."; return 1; }
+  if [ "$mod" = iwpad ]; then
+    case "${s_id:-}" in
+      waw|mw2|mw3)
+        if [ -f "$kit/payload/steam/iw-pad32-auto.dll" ] &&
+           [ -f "$kit/payload/steam/iw-pad64-auto.dll" ] &&
+           [ -f "$kit/payload/steam/iw-pad-auto.exe" ]; then
+          return 0
+        fi ;;
+    esac
+  fi
   if [ ${#md_zip[@]} -gt 0 ]; then steam_mod_fetch_zip "$mod" "$list"; return; fi
   total=$(grep -cvE '^[[:space:]]*(#|$)' "$list" 2>/dev/null || echo 0)
   while read -r sum size path; do
@@ -815,7 +923,13 @@ steam_cleanops_restarting() {
     cur_sha=$(shasum -a 256 "$dir/d3d11.dll" 2>/dev/null | cut -d' ' -f1)
   fi
   for f in "$dir"/d3d11.dll.*; do
-    [ -e "$f" ] && { swap_found=1; break; }
+    [ -e "$f" ] || continue
+    local bn="${f#"$dir/"}"
+    if [ -f "${m_record:-}" ] && LC_ALL=C grep -Fqx "k $bn" "$m_record" 2>/dev/null; then
+      continue
+    fi
+    swap_found=1
+    break
   done
   if [ -n "${cleanops_dll_sha:-}" ] && [ "$cur_sha" = "$cleanops_dll_sha" ] && [ "$swap_found" = 0 ]; then
     return 1
@@ -858,11 +972,13 @@ steam_t7patch_config() {
 # Into the game's folder: only names the game does not have (or ours, the same
 # bytes); each file and each folder made is written down for steam_mod_remove
 steam_mod_install() {   # <game folder> [file_mod]
-  local dir=$1 fmod=${2:-$m_mod} sum size path src dst sub d kind n self_rc
+  local dir=$1 fmod=${2:-$m_mod} sum size path src dst sub d kind n self_rc bundled upgraded tmp
   local list="$kit/payload/steam/mods/$fmod.files"
   [ "$fmod" != t7patch ] || list="$m_store/t7patch/files/t7patch.files"
+  local dir_canon
+  dir_canon=$(cd -P -- "$dir" 2>/dev/null && pwd -P) || dir_canon=$dir
   [ -s "$list" ] && mkdir -p "$(dirname "$m_record")" &&
-    printf 'mod %s\n' "$m_mod" > "$m_record" || { m_error="Could not prepare the file list for $m_mod."; return 1; }
+    printf 'mod %s\ndir %s\n' "$m_mod" "$dir_canon" > "$m_record" || { m_error="Could not prepare the file list for $m_mod."; return 1; }
   [ "$fmod" != "$m_mod" ] && printf 'fmod %s\n' "$fmod" >> "$m_record"
   # the names starting like a file the fix updates itself that the folder
   # has already: steam_mod_remove leaves them
@@ -876,15 +992,12 @@ steam_mod_install() {   # <game folder> [file_mod]
     # own data subfolder below (Main/, uo/, main/), never into a classic/ dir.
     case "$fmod:$path" in iwpad:classic/*) continue ;; esac
     src="$m_store/$fmod/files/$path" dst="$dir/$path" kind=f
-    # Use Siliconium's bundled GPL adapters (universal XInput/WinMM polling,
-    # MW3/WaW scanning and binding verification, CoD1 input).
-    if [ "${m_iwpad_auto:-0}" = 1 ] && [ "$fmod" = iwpad ] && [ "$path" = iw-pad32.dll ] &&
-       [ -f "$kit/payload/steam/iw-pad32-auto.dll" ]; then
-      src="$kit/payload/steam/iw-pad32-auto.dll"
-      kind=x
-    elif [ "${m_iwpad_auto64:-0}" = 1 ] && [ "$fmod" = iwpad ] && [ "$path" = iw-pad.dll ] &&
-         [ -f "$kit/payload/steam/iw-pad64-auto.dll" ]; then
-      src="$kit/payload/steam/iw-pad64-auto.dll"
+    # Always substitute Siliconium's bundled universal GPL-3.0 IW-Pad payloads
+    # when present (iw-pad32-auto.dll, iw-pad64-auto.dll, iw-pad-auto.exe) so
+    # unpatched upstream binaries are never deployed. Keep upstream cache fallback
+    # only if a bundled payload is absent in a synthetic test stub.
+    if [ "$fmod" = iwpad ] && bundled=$(steam_mod_iwpad_bundled_src "$path"); then
+      src=$bundled
       kind=x
     fi
     # a settings file: the player's own copy once there is one
@@ -904,10 +1017,20 @@ steam_mod_install() {   # <game folder> [file_mod]
           rm -f "$m_store/$fmod/self/$path"
         fi ;;
     esac
-    if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
+    upgraded=0
+    if [ -L "$dst" ]; then
       steam_mod_remove "$dir"
-      m_error="The game's folder already has a $path that is not this fix's: Siliconium leaves the game's files alone (choose None)."
+      m_error="The game's folder has a symbolic link at $path: Siliconium leaves symbolic links alone (choose None)."
       return 1
+    fi
+    if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
+      if [ "$fmod" = iwpad ] && [ ! -L "$dst" ] && [ -f "$dst" ] && steam_mod_iwpad_known_sha "$path" "$dst"; then
+        upgraded=1
+      else
+        steam_mod_remove "$dir"
+        m_error="The game's folder already has a $path that is not this fix's: Siliconium leaves the game's files alone (choose None)."
+        return 1
+      fi
     fi
     # the folders it needs, outermost first
     sub=${path%/*} d=
@@ -918,8 +1041,25 @@ steam_mod_install() {   # <game folder> [file_mod]
       [ "$sub" = "${sub#*/}" ] && break
       sub=${sub#*/}
     done
-    [ "$fmod" != iwpad ] || [ ! -e "$dst" ] || continue
-    [ -e "$dst" ] || cp "$src" "$dst" || { steam_mod_remove "$dir"; m_error="Could not copy $path into the game's folder."; return 1; }
+    if [ "$upgraded" = 1 ] || [ ! -e "$dst" ]; then
+      tmp=$(mktemp "$dir/.sil-${path##*/}.XXXXXX") || {
+        steam_mod_remove "$dir"
+        m_error="Could not create temporary file for $path in the game's folder."
+        return 1
+      }
+      if ! cp "$src" "$tmp" || ! mv -f "$tmp" "$dst"; then
+        rm -f "$tmp"
+        steam_mod_remove "$dir"
+        m_error="Could not copy $path into the game's folder."
+        return 1
+      fi
+    elif [ "$kind" = u ]; then
+      # An identical pre-existing manual copy of a self-updating DLL (e.g. Clean Ops d3d11.dll)
+      # was already in the game folder: preserve it on exit instead of claiming & deleting it.
+      continue
+    elif [ "$fmod" = iwpad ] && [ "$kind" != x ]; then
+      continue
+    fi
     printf '%s %s\n' "$kind" "$path" >> "$m_record"
   done < "$list"
   # Install IW-Pad's classic UI + button-glyph archive into the matching
@@ -990,25 +1130,38 @@ steam_mod_install() {   # <game folder> [file_mod]
 # What steam_mod_install put into the game's folder goes: files still the
 # fix's (same bytes as Siliconium's copy), then the folders it made, if empty
 steam_mod_remove() {   # <game folder>
-  local dir=$1 kind path mod= fmod= e_arch=x64 has_m2e=0 dirs=() keep=() selfs=() i n k x id
+  local dir=$1 kind path mod= fmod= rec_dir= dir_canon= e_arch=x64 has_m2e=0 dirs=() keep=() selfs=() i n k x id
   [ -f "$m_record" ] || return 0
   # A launcher interruption must leave the running game's files in place.
   if [ -n "${bo3_lock:-}" ] && steam_bo3_pids >/dev/null; then return 0; fi
+  dir_canon=$(cd -P -- "$dir" 2>/dev/null && pwd -P) || dir_canon=$dir
+  while read -r kind path; do
+    if [ "$kind" = dir ]; then rec_dir=$path; break; fi
+  done < "$m_record"
+  if [ -n "$rec_dir" ] && [ "$rec_dir" != "$dir_canon" ]; then
+    # Stale install record belongs to a different game directory; never touch $dir.
+    return 0
+  fi
   while read -r kind path; do
     case "$kind" in
+      dir) ;;
       mod) mod=$path; [ -n "$fmod" ] || fmod=$path ;;
       fmod) fmod=$path ;;
-      f) [ -n "$fmod" ] && [ -f "$dir/$path" ] && cmp -s "$m_store/$fmod/files/$path" "$dir/$path" && rm -f "$dir/$path" ;;
+      f) [ -n "$fmod" ] && [ ! -L "$dir/$path" ] && [ -f "$dir/$path" ] && cmp -s "$m_store/$fmod/files/$path" "$dir/$path" && rm -f "$dir/$path" ;;
       # a settings file the fix may have changed: kept in Siliconium's folder
-      c) [ -n "$fmod" ] && [ -f "$dir/$path" ] && cp "$dir/$path" "$m_store/$fmod/${path##*/}" && rm -f "$dir/$path" ;;
+      c) [ -n "$fmod" ] && [ ! -L "$dir/$path" ] && [ -f "$dir/$path" ] && cp "$dir/$path" "$m_store/$fmod/${path##*/}" && rm -f "$dir/$path" ;;
       e_arch) e_arch=$path ;;
       e_dll|e_dir) has_m2e=1 ;;
       d) dirs+=("$path") ;;
-      x) if [ "$path" = iw-pad.log ] && [ -s "$dir/$path" ]; then
+      x) if [ "$path" = iw-pad.log ] && [ ! -L "$dir/$path" ] && [ -s "$dir/$path" ]; then
            mkdir -p "$home/logs" 2>/dev/null || true
            cp -f "$dir/$path" "$home/logs/iw-pad-${s_id:-game}.log" 2>/dev/null || true
          fi
-         rm -f "$dir/$path" ;;   # made because of the fix (the folder had none)
+         if [ "$fmod" = iwpad ] && steam_mod_iwpad_bundled_src "$path" >/dev/null 2>&1; then
+           [ ! -L "$dir/$path" ] && [ -f "$dir/$path" ] && steam_mod_iwpad_known_sha "$path" "$dir/$path" && rm -f "$dir/$path"
+         elif [ ! -L "$dir/$path" ]; then
+           rm -f "$dir/$path"
+         fi ;;   # made because of the fix (the folder had none)
       # a file the fix updates itself: out, whatever it holds (the folder had
       # none); a copy its updater changed is kept for the next start
       u) if [ -n "$mod" ] && [ -f "$dir/$path" ]; then

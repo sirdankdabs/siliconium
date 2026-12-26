@@ -1,6 +1,6 @@
 #!/bin/bash
 # Verify a local source archive and patch only affected files, without building
-# or installing Wine. Check the opt-in experiment in a separate second step.
+# or installing Wine.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 archive=${1:?supply crossover-sources-26.3.0.tar.gz}
@@ -8,7 +8,7 @@ sha=$(sed -n 's/^cx_src_sha=//p' "$root/engine/build-engine.sh")
 [ "$(shasum -a 256 < "$archive" | cut -d' ' -f1)" = "$sha" ] || exit 1
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-awk '/^--- a\// {sub(/^a\//,"",$2); print "sources/wine/" $2}' "$root"/kit/patches/wine-*.patch "$root"/kit/patches/battlenet/wine-*.patch "$root"/engine/experimental/wine-winemac-steam-minimize.patch |
+awk '/^--- a\// {sub(/^a\//,"",$2); print "sources/wine/" $2}' "$root"/kit/patches/wine-*.patch "$root"/kit/patches/battlenet/wine-*.patch |
   sort -u > "$tmp/files"
 tar -xzf "$archive" -C "$tmp" -T "$tmp/files"
 src="$tmp/sources/wine"
@@ -31,8 +31,13 @@ grep -Fq SIL_WINEMAC_PRESERVE_HIDE_FOCUS "$src/dlls/winemac.drv/cocoa_app.m"
 grep -Fq 'sil_is_console_helper_process' "$src/dlls/winemac.drv/cocoa_app.m"
 grep -Fq 'sil_restore_target_focus_if_hijacked' "$src/dlls/winemac.drv/cocoa_app.m"
 grep -Fq '_SLPSSetFrontProcessWithOptions' "$src/dlls/winemac.drv/cocoa_app.m"
+grep -Fq 'steamSurfaceSuppressed' "$src/dlls/winemac.drv/cocoa_window.h"
+grep -Fq 'restoreFromSuppressedSteamMinimize' "$src/dlls/winemac.drv/cocoa_app.m"
 driver="$src/dlls/winemac.drv/cocoa_window.m"
-if grep -q SIL_STEAM_MINIMIZE_FIX "$driver"; then exit 1; fi
-(cd "$src" && patch -f -F 0 -p1 < "$root/engine/experimental/wine-winemac-steam-minimize.patch")
-grep -q SIL_STEAM_MINIMIZE_FIX "$driver"
-echo "PASS base Wine patch order and separate macdrv trial"
+grep -Fq SIL_STEAM_MINIMIZE_FIX "$driver"
+grep -Fq 'sil_steam_minimize_fix_enabled' "$driver"
+grep -Fq 'checkSteamMiniatureWithRetry:' "$driver"
+grep -Fq 'suppressStaleSteamSurface' "$driver"
+grep -Fq 'restoreSteamSurface' "$driver"
+grep -Fq 'setWineAlphaValue:' "$driver"
+echo "PASS base Wine patch order (including winemac-steam-minimize)"

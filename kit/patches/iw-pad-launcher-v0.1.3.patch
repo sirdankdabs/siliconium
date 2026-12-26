@@ -1,0 +1,197 @@
+--- a/src/iw-pad-launcher.cpp
++++ b/src/iw-pad-launcher.cpp
+@@ -10,15 +10,59 @@
+ // IWPAD_EXE is optional and names the game exe to start from this folder, e.g. CoDSP.exe when CoDUOSP.exe is there too.
+ #include <windows.h>
+ #include <psapi.h>
++#include <cstdint>
++#include <cstdio>
+ #include <cstring>
+ #include <string>
+ 
++static bool suppress_msgbox() {
++  if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
++    if (GetProcAddress(ntdll, "wine_get_version")) return true;
++  }
++  for (const wchar_t* env : {L"IWPAD_NO_MSGBOX", L"IWPAD_EXE", L"SIL_HOME", L"WINEPREFIX"}) {
++    if (GetEnvironmentVariableW(env, nullptr, 0) > 0) return true;
++  }
++  return false;
++}
++
++static void report_error(const wchar_t* msg) {
++  fwprintf(stderr, L"IW-Pad: %ls\n", msg);
++  fflush(stderr);
++  OutputDebugStringW(msg);
++  if (!suppress_msgbox()) MessageBoxW(nullptr, msg, L"IW-Pad", MB_ICONERROR);
++}
++
+ static void fail(const wchar_t* what) {
+   wchar_t msg[256];
+-  wsprintfW(msg, L"%s failed (error %lu)", what, GetLastError());
+-  MessageBoxW(nullptr, msg, L"IW-Pad", MB_ICONERROR);
++  wsprintfW(msg, L"%ls failed (error %lu)", what, GetLastError());
++  report_error(msg);
+ }
+ 
++static bool is_pe32_binary(const std::wstring& path) {
++  DWORD type = SCS_64BIT_BINARY;
++  if (GetBinaryTypeW(path.c_str(), &type)) return type == SCS_32BIT_BINARY;
++  HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                         nullptr, OPEN_EXISTING, 0, nullptr);
++  if (f == INVALID_HANDLE_VALUE) return false;
++  IMAGE_DOS_HEADER dos{};
++  DWORD rd = 0;
++  bool x86 = false;
++  if (ReadFile(f, &dos, sizeof dos, &rd, nullptr) && rd == sizeof dos && dos.e_magic == IMAGE_DOS_SIGNATURE) {
++    if (SetFilePointer(f, dos.e_lfanew, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER) {
++      DWORD sig = 0;
++      IMAGE_FILE_HEADER fh{};
++      WORD magic = 0;
++      if (ReadFile(f, &sig, sizeof sig, &rd, nullptr) && sig == IMAGE_NT_SIGNATURE &&
++          ReadFile(f, &fh, sizeof fh, &rd, nullptr) && rd == sizeof fh &&
++          ReadFile(f, &magic, sizeof magic, &rd, nullptr) && rd == sizeof magic) {
++        x86 = (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC);
++      }
++    }
++  }
++  CloseHandle(f);
++  return x86;
++}
++
+ // LoadLibraryW inside a 32-bit (WoW64) game. Ours is in the 64-bit kernel32, so read the export table of the game's
+ // own 32-bit kernelbase / kernel32 (whichever exports it as code, not as a forwarder).
+ static uintptr_t loadlibrary32(HANDLE proc) {
+@@ -61,18 +105,16 @@
+   dir.resize(dir.find_last_of(L"\\/") + 1);
+   auto exists = [&](const wchar_t* name) { return GetFileAttributesW((dir + name).c_str()) != INVALID_FILE_ATTRIBUTES; };
+   std::wstring exe = dir + L"iw4sp.exe", dll = dir + L"iw-pad.dll", mode;
+-  // 32-bit installs: prefer AlterWare's client (iw4x-sp / iw5-mod), which hosts the game exe in its own process.
+-  // They pick the game mode from the command line (iw5-mod otherwise shows its launcher or starts MP).
+-  // Both are 32-bit (iw-pad32.dll).
+-  if (exists(L"iw4x-sp.exe")) {
++  // IWPAD_EXE always takes precedence when it names a plain executable in this folder,
++  // so launchers can explicitly select iw4sp.exe, iw5sp.exe, CoDWaW.exe, CoDSP.exe, etc.
++  // even when AlterWare hosts (iw4x-sp.exe / iw5-mod.exe) also live in the directory.
++  if (wchar_t pick[128] = {}; GetEnvironmentVariableW(L"IWPAD_EXE", pick, 128) - 1u < 127u &&
++      !wcspbrk(pick, L"\\/:") && !wcsstr(pick, L"..") && exists(pick)) {
++    exe = dir + pick;
++  } else if (exists(L"iw4x-sp.exe")) {
+     exe = dir + L"iw4x-sp.exe";
+-    mode = L" -singleplayer";
+   } else if (exists(L"iw5-mod.exe")) {
+     exe = dir + L"iw5-mod.exe";
+-    mode = L" -singleplayer";
+-  } else if (wchar_t pick[64] = {}; GetEnvironmentVariableW(L"IWPAD_EXE", pick, 64) - 1u < 63u && !wcspbrk(pick, L"\\/:") &&
+-             !wcsstr(pick, L"..") && exists(pick)) {
+-    exe = dir + pick;  // a plain file name in this folder; anything else falls through to the checks below
+   } else if (wchar_t app[16] = {}; exists(L"CoDSP.exe") && GetEnvironmentVariableW(L"SteamAppId", app, 16) && !wcscmp(app, L"2620")) {
+     exe = dir + L"CoDSP.exe";  // Steam installs CoD1 (2620) and UO (2640) in one folder: Steam's app id picks the game
+   } else if (exists(L"CoDUOSP.exe")) {
+@@ -82,34 +124,48 @@
+     exe = dir + L"CoDSP.exe";  // CoD1 SP (never CoDMP.exe)
+   } else if (exists(L"CoD2SP_s.exe")) {
+     exe = dir + L"CoD2SP_s.exe";  // singleplayer only: never CoD2MP_s.exe (CoD2x / PunkBuster live there)
+-  } else {
+-    if (!exists(L"iw4sp.exe")) exe = dir + L"iw5sp.exe";
+-    // iw4sp.exe and iw5sp.exe delete steam_appid.txt at startup and only rewrite it (10180 / 42680) when this file
+-    // exists. Without steam_appid.txt, a game started outside Steam (Windows: iw-pad.exe run directly) is restarted
+-    // through Steam: the process we loaded iw-pad.dll into exits and the restarted game runs without it.
+-    std::wstring flag = dir + L"noship_create_steam_appid.txt";
+-    CloseHandle(CreateFileW(flag.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr));
++  } else if (exists(L"CoDWaW.exe")) {
++    exe = dir + L"CoDWaW.exe";
++  } else if (!exists(L"iw4sp.exe") && exists(L"iw5sp.exe")) {
++    exe = dir + L"iw5sp.exe";
+   }
+ 
++  std::wstring lower = exe;
++  CharLowerW(lower.data());  // IWPAD_EXE may be spelled in any case
++  const size_t slash = lower.find_last_of(L"\\/");
++  const std::wstring baseName = slash == std::wstring::npos ? lower : lower.substr(slash + 1);
++
+   // keep everything after our own argv[0]
+   const wchar_t* args = GetCommandLineW();
+   bool quoted = *args == L'"';
+   for (args += quoted; *args && (quoted ? *args != L'"' : *args != L' '); args++) {}
+   if (*args == L'"') args++;
++  if (baseName == L"iw4x-sp.exe" || baseName == L"iw5-mod.exe") {
++    std::wstring lowerArgs(args);
++    CharLowerW(lowerArgs.data());
++    if (lowerArgs.find(L"-singleplayer") == std::wstring::npos) mode = L" -singleplayer";
++  }
++  if (baseName == L"iw4sp.exe" || baseName == L"iw5sp.exe") {
++    // iw4sp.exe and iw5sp.exe delete steam_appid.txt at startup and only rewrite it (10180 / 42680) when this file
++    // exists. Create it even when IWPAD_EXE explicitly picks iw4sp.exe / iw5sp.exe so Steam does not restart them.
++    std::wstring flag = dir + L"noship_create_steam_appid.txt";
++    HANDLE hFlag = CreateFileW(flag.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
++    if (hFlag != INVALID_HANDLE_VALUE) CloseHandle(hFlag);
++  }
+   std::wstring cmd = L"\"" + exe + L"\"" + args + mode;
+ 
+-  DWORD type = SCS_64BIT_BINARY;
+-  bool x86 = GetBinaryTypeW(exe.c_str(), &type) && type == SCS_32BIT_BINARY;
+-  if (x86) dll = dir + L"iw-pad32.dll";
++  bool x86 = is_pe32_binary(exe);
++  if (x86) {
++    dll = dir + (exists(L"iw-pad32.dll") ? L"iw-pad32.dll" : L"iw-pad32-auto.dll");
++  } else {
++    dll = dir + (exists(L"iw-pad.dll") ? L"iw-pad.dll" : L"iw-pad64-auto.dll");
++  }
+ 
+-
+   STARTUPINFOW si{sizeof si};
+   PROCESS_INFORMATION pi{};
+   // r_vidModes: UO 0x57b4a8, CoD1 1.1 0x563a28, CoD1 1.5 0x564a28 (same 13 modes). Each candidate is checked against
+   // the stock entries before writing, so only the one matching this build gets patched.
+-  std::wstring lower = exe;
+-  CharLowerW(lower.data());  // IWPAD_EXE may be spelled in any case
+-  const bool uo = lower.ends_with(L"coduosp.exe"), cod1 = !uo && lower.ends_with(L"codsp.exe");
++  const bool uo = baseName == L"coduosp.exe", cod1 = !uo && baseName == L"codsp.exe";
+   if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, uo || cod1 ? CREATE_SUSPENDED : 0, nullptr, dir.c_str(), &si, &pi)) {
+     fail(L"Starting the game");
+     return 1;
+@@ -159,24 +215,36 @@
+   WaitForInputIdle(pi.hProcess, 15000);
+   size_t bytes = (dll.size() + 1) * sizeof(wchar_t);
+   void* mem = VirtualAllocEx(pi.hProcess, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+-  auto load = reinterpret_cast<LPTHREAD_START_ROUTINE>(
+-      x86 ? loadlibrary32(pi.hProcess) : reinterpret_cast<uintptr_t>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW")));
+-  HANDLE th = load && mem && WriteProcessMemory(pi.hProcess, mem, dll.c_str(), bytes, nullptr)
+-    ? CreateRemoteThread(pi.hProcess, nullptr, 0, load, mem, 0, nullptr) : nullptr;
++  LPTHREAD_START_ROUTINE load = nullptr;
++  for (int attempt = 0; attempt < 100 && !load && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT; ++attempt) {
++    load = reinterpret_cast<LPTHREAD_START_ROUTINE>(
++        x86 ? loadlibrary32(pi.hProcess)
++            : reinterpret_cast<uintptr_t>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW")));
++    if (!load) Sleep(50);
++  }
++  HANDLE th = nullptr;
++  if (load && mem && WriteProcessMemory(pi.hProcess, mem, dll.c_str(), bytes, nullptr)) {
++    for (int attempt = 0; attempt < 10 && !th && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT; ++attempt) {
++      th = CreateRemoteThread(pi.hProcess, nullptr, 0, load, mem, 0, nullptr);
++      if (!th) Sleep(100);
++    }
++  }
+   if (!th && WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+     // e.g. steam_api restarting the game through Steam (no steam_appid.txt)
+-    MessageBoxW(nullptr, L"The game exited before iw-pad.dll could load. Is noship_create_steam_appid.txt next to the game exe?",
+-                L"IW-Pad", MB_ICONERROR);
++    report_error(L"The game exited before iw-pad.dll could load. Is noship_create_steam_appid.txt next to the game exe?");
+   } else if (!th) {
+     fail(x86 ? L"Loading iw-pad32.dll" : L"Loading iw-pad.dll");
+   } else {
+-    WaitForSingleObject(th, 15000);
++    DWORD waitRes = WaitForSingleObject(th, 15000);
+     CloseHandle(th);
++    if (waitRes == WAIT_OBJECT_0 && mem) VirtualFreeEx(pi.hProcess, mem, 0, MEM_RELEASE);
+   }
+ 
+   // stay alive so Steam keeps tracking the game session
+   WaitForSingleObject(pi.hProcess, INFINITE);
+   DWORD code = 0;
+   GetExitCodeProcess(pi.hProcess, &code);
++  CloseHandle(pi.hThread);
++  CloseHandle(pi.hProcess);
+   return int(code);
+ }

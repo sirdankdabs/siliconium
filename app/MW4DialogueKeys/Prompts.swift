@@ -35,7 +35,9 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         log("stream ended: \(error.localizedDescription)")
         Task { @MainActor in
-            if stream === Prompts.stream { Prompts.detach() }
+            if stream === Prompts.stream {
+                Prompts.recordFailure(reason: error.localizedDescription)
+            }
         }
     }
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -64,6 +66,10 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate {
     static var area: CGRect = .zero
     static var checking = false
     static var lastScan: TimeInterval = -10
+    static var consecutiveFailures = 0
+    static let maxConsecutiveFailures = 5
+    static var retryNotBefore: TimeInterval = 0
+    static var firstFrameAt: TimeInterval = 0
     static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     static var active: Bool {
         guard let app = NSWorkspace.shared.frontmostApplication else { return false }
@@ -75,6 +81,11 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate {
         log(yes ? "three tiles matched" : "hidden")
     }
     static func receive(_ mask: Int) {
+        if firstFrameAt == 0 {
+            firstFrameAt = now
+        } else if now - firstFrameAt >= 5.0 {
+            consecutiveFailures = 0
+        }
         let visible = dialogue.observe(active ? mask : 0, at: now)
         (panel?.contentView as? Keycaps)?.mask = visible
         lastMatch = visible != 0 ? now : 0
@@ -95,11 +106,23 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate {
     static func detach() {
         dialogue = DialogueState()
         lastMatch = 0
+        firstFrameAt = 0
         present(false)
         panel = nil
         guard let previous = stream else { return }
         stream = nil
         Task { try? await previous.stopCapture() }
+    }
+    static func recordFailure(reason: String) {
+        detach()
+        consecutiveFailures += 1
+        if consecutiveFailures >= maxConsecutiveFailures || !CGPreflightScreenCaptureAccess() {
+            log("capture unavailable after \(consecutiveFailures) attempts: \(reason)")
+            exit(1)
+        }
+        let delay = min(8.0, 0.5 * Double(1 << (consecutiveFailures - 1)))
+        retryNotBefore = max(retryNotBefore, now + delay)
+        log("capture failed (attempt \(consecutiveFailures)/\(maxConsecutiveFailures)), retrying in \(String(format: "%.1f", delay))s: \(reason)")
     }
     static func begin() async {
         defer { checking = false }
@@ -157,10 +180,11 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate {
             try sc.addStreamOutput(frames, type: .screen, sampleHandlerQueue: .main)
             try await sc.startCapture()
             guard active, validWindow() else { detach(); return }
+            firstFrameAt = 0
+            retryNotBefore = 0
             log("watching window \(target), 32x128 at 4 Hz")
         } catch {
-            log(error.localizedDescription)
-            exit(1)
+            recordFailure(reason: error.localizedDescription)
         }
     }
     static func tick() {
@@ -171,7 +195,7 @@ final class Frames: NSObject, SCStreamOutput, SCStreamDelegate {
             lastScan = now
             guard CGPreflightScreenCaptureAccess() else { exit(0) }
             if stream != nil && !checking && !validWindow() { detach() }
-            if stream == nil && !checking && active {
+            if stream == nil && !checking && active && now >= retryNotBefore {
                 checking = true
                 Task { await begin() }
             }

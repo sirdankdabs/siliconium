@@ -403,9 +403,70 @@ assert os.path.isfile(os.path.join(stage_h2b_mix, mod.MERGE_JOURNAL_FILE)), \
 dest_h2b_tmp = os.path.join(tmp_dir, "h2b-stray-json-tmp")
 stage_h2b_tmp = build_owned_stage_fixture(dest_h2b_tmp)
 open(os.path.join(stage_h2b_tmp, ".sil-mw3-json-interrupted"), "wb").write(b"{partial")
+open(os.path.join(stage_h2b_tmp, ".sil-mw3-state-interrupted"), "wb").write(b"{partial")
 ok_stray, _, stray_err = mod.ensure_owned_stage_dir(dest_h2b_tmp)
-assert ok_stray, f"H2-B: stray .sil-mw3-json-* temp file must be cleaned on admission: {stray_err}"
+assert ok_stray, f"H2-B: stray .sil-mw3-json-*/.sil-mw3-state-* temp files must be cleaned on admission: {stray_err}"
 assert not os.path.lexists(os.path.join(stage_h2b_tmp, ".sil-mw3-json-interrupted"))
+assert not os.path.lexists(os.path.join(stage_h2b_tmp, ".sil-mw3-state-interrupted"))
+
+# H2-C: macOS AppleDouble (._* on exFAT/FAT32/SMB) and .DS_Store sidecars in staging
+# must NOT block admission/verification/merge or get copied to <dest> or credited as
+# reusable game bytes; spoofed non-AppleDouble ._* and symlinks MUST still be rejected!
+appledouble_hdr = b"\x00\x05\x16\x07" + b"\x00\x02\x00\x00" + b"\x00" * 4088
+dest_ad = os.path.join(tmp_dir, "h2c-appledouble")
+stage_ad = build_owned_stage_fixture(dest_ad)
+ad_paths = [
+    os.path.join(stage_ad, "._.siliconium-mw3-owner"),
+    os.path.join(stage_ad, "._.siliconium-iw5-depots.json"),
+    os.path.join(stage_ad, ".DS_Store"),
+    os.path.join(stage_ad, "main", "._iw_00.iwd"),
+    os.path.join(stage_ad, "zone", "english", "._so_survival_mp_dome.ff"),
+    os.path.join(stage_ad, ".DepotDownloader", "._42682_2661317971072643596.manifest"),
+]
+base_alloc_ad = mod.scan_allocated_bytes(stage_ad)
+for ap in ad_paths:
+    open(ap, "wb").write(b"\x00\x00\x00\x01Bud1" + b"\x00" * 4088 if ap.endswith(".DS_Store") else appledouble_hdr)
+assert mod.scan_allocated_bytes(stage_ad) == base_alloc_ad, \
+    "H2-C: AppleDouble / .DS_Store files must not be counted as staged game bytes"
+ok_ad_adm, _, ad_adm_err = mod.ensure_owned_stage_dir(dest_ad)
+assert ok_ad_adm, f"H2-C: genuine AppleDouble/.DS_Store sidecars must pass ensure_owned_stage_dir: {ad_adm_err}"
+ok_ad_ent, ad_ent_err = mod.validate_stage_entries(stage_ad, require_all_manifests=True)
+assert ok_ad_ent, f"H2-C: genuine AppleDouble/.DS_Store sidecars must pass validate_stage_entries: {ad_ent_err}"
+
+# Spoofed ._* without AppleDouble magic MUST be rejected!
+spoof_ad = os.path.join(stage_ad, "._not-appledouble.txt")
+open(spoof_ad, "wb").write(b"NOT-APPLEDOUBLE-PAYLOAD")
+ok_spoof, spoof_err = mod.validate_stage_entries(stage_ad, require_all_manifests=True)
+assert not ok_spoof and "._not-appledouble.txt" in spoof_err, \
+    f"H2-C: non-AppleDouble ._* file must still be rejected, got ({ok_spoof}, {spoof_err})"
+os.unlink(spoof_ad)
+
+# Symlink disguised as ._.siliconium-mw3-owner MUST be rejected!
+os.unlink(os.path.join(stage_ad, "._.siliconium-mw3-owner"))
+os.symlink("/etc/hosts", os.path.join(stage_ad, "._.siliconium-mw3-owner"))
+ok_sym_ad, _ = mod.validate_stage_entries(stage_ad, require_all_manifests=True)
+assert not ok_sym_ad, "H2-C: symlink named ._.siliconium-mw3-owner must be rejected"
+os.unlink(os.path.join(stage_ad, "._.siliconium-mw3-owner"))
+open(os.path.join(stage_ad, "._.siliconium-mw3-owner"), "wb").write(appledouble_hdr)
+
+# .rollback/ containing ONLY .DS_Store / AppleDouble without a journal must not fail recovery
+rb_ad = os.path.join(stage_ad, mod.ROLLBACK_DIR_NAME)
+os.makedirs(rb_ad, exist_ok=True)
+open(os.path.join(rb_ad, ".DS_Store"), "wb").write(b"\x00\x00\x00\x01Bud1")
+open(os.path.join(rb_ad, "._000000.bak"), "wb").write(appledouble_hdr)
+ok_rb_ad, rb_ad_err = mod.rollback_merge(stage_ad, dest_ad)
+assert ok_rb_ad, f"H2-C: rollback dir with only macOS metadata must recover cleanly: {rb_ad_err}"
+
+# Full merge with genuine AppleDouble sidecars succeeds and NEVER copies them to <dest>
+ok_merge_ad, merge_ad_err = mod.merge_stage_to_install(stage_ad, dest_ad)
+assert ok_merge_ad, f"H2-C: merge_stage_to_install must succeed with AppleDouble sidecars: {merge_ad_err}"
+assert os.path.isfile(os.path.join(dest_ad, "mss32.dll")), "H2-C: manifest files must merge to destination"
+assert not os.path.exists(os.path.join(dest_ad, "._.siliconium-mw3-owner")), \
+    "H2-C: AppleDouble sidecar must never be merged into destination"
+assert not os.path.exists(os.path.join(dest_ad, "main", "._iw_00.iwd")), \
+    "H2-C: nested AppleDouble sidecar must never be merged into destination"
+assert not os.path.exists(os.path.join(dest_ad, ".DS_Store")), \
+    "H2-C: .DS_Store must never be merged into destination"
 
 # M14-A: PE32 section starting inside SizeOfHeaders (after section table) must be rejected!
 pe_overlap = bytearray(make_pe(total_size=8192))

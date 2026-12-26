@@ -111,25 +111,53 @@ kit=$(cd -- "$(dirname -- "$0")" && pwd)
 home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
 . "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/tools/migrate.sh"   # an install of the previous name
 if [ -f "$home/settings.conf" ]; then
-  while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+  while IFS= read -r _set_line || [ -n "${_set_line:-}" ]; do
+    _set_line=${_set_line%$'\r'}
+    case "$_set_line" in *=*) ;; *) continue ;; esac
+    k=${_set_line%%=*}
+    v=${_set_line#*=}
     case "$k" in ''|\#*) continue ;; esac
     k=${k//[[:space:]]/}
-    # Folder values are taken as written: a "#" or a trailing space can be
-    # part of a Mac folder's name.
-    case "$k" in *_DIR) ;; *) v=${v%%#*}; v=${v%"${v##*[![:space:]]}"} ;; esac
+    # Folder and CoreAudio device values are taken as written: a "#", trailing
+    # space, or trailing "=" can be part of a Mac folder name or CoreAudio UID.
+    case "$k" in
+      *_DIR) ;;
+      *_AUDIO_DEVICE|*_AUDIO_DEVICE_NAME) v=${v//$'\r'/} ;;
+      *) v=${v%%#*}; v=${v%"${v##*[![:space:]]}"} ;;
+    esac
     [[ "$k" =~ ^[A-Z_][A-Z0-9_]*$ ]] && [ -z "${!k+x}" ] && export "$k=$v"
   done < "$home/settings.conf"
 fi
+if [ -f "$kit/tools/rosetta-hot-pages.sh" ]; then
+  . "$kit/tools/rosetta-hot-pages.sh"
+  sil_rosetta_hot_pages_capture_user
+fi
 case "${1:-}:${2:-}" in
   own:coldwar-play) exec /bin/bash "$kit/coldwar.sh" ;;
+  steam:coldwar-play|steam:coldwar-sp) exec /bin/bash "$kit/coldwar.sh" --steam ;;
+  t9mod:steam-play) exec /bin/bash "$kit/coldwar.sh" --steam --t9 ;;
+  t9mod:play) exec /bin/bash "$kit/coldwar.sh" --t9 ;;
   stop:coldwar) exec /bin/bash "$kit/coldwar.sh" stop ;;
-  own:bo6-sp|own:bo6-play|bo6:*) exec /bin/bash "$kit/bo6.sh" launch ;;
+  own:bo6-sp|own:bo6-play) exec /bin/bash "$kit/bo6.sh" launch --own ;;
+  steam:bo6-play|steam:bo6-t10) exec /bin/bash "$kit/bo6.sh" launch --steam ;;
+  t10mod:play|bo6:t10) exec /bin/bash "$kit/bo6.sh" launch --t10 ;;
+  bo6:*) exec /bin/bash "$kit/bo6.sh" launch ;;
   stop:bo6) exec /bin/bash "$kit/bo6.sh" stop ;;
   bo7:*|steam:bo7-kronos) exec /bin/bash "$kit/bo7-kronos.sh" launch ;;
   stop:bo7) exec /bin/bash "$kit/bo7-kronos.sh" stop ;;
   mw19:*|own:mw19-play|own:mw19-sp) exec /bin/bash "$kit/mw19.sh" launch ;;
   steam:mw19-play|steam:mw19-sp) exec /bin/bash "$kit/mw19.sh" launch --steam ;;
   stop:mw19) exec /bin/bash "$kit/mw19.sh" stop ;;
+  mwii:sp|own:mwii-sp) exec /bin/bash "$kit/iw-dx12.sh" mwii launch --mode sp ;;
+  mwii:mp|own:mwii-mp) exec /bin/bash "$kit/iw-dx12.sh" mwii launch --mode mp ;;
+  mwii:*|own:mwii-play) exec /bin/bash "$kit/iw-dx12.sh" mwii launch ;;
+  stop:mwii) exec /bin/bash "$kit/iw-dx12.sh" mwii stop ;;
+  mwiii:sp|own:mwiii-sp) exec /bin/bash "$kit/iw-dx12.sh" mwiii launch --mode sp ;;
+  mwiii:mp|own:mwiii-mp) exec /bin/bash "$kit/iw-dx12.sh" mwiii launch --mode mp ;;
+  mwiii:*|own:mwiii-play) exec /bin/bash "$kit/iw-dx12.sh" mwiii launch ;;
+  stop:mwiii) exec /bin/bash "$kit/iw-dx12.sh" mwiii stop ;;
+  vanguard:*|own:vanguard-play|own:vanguard-sp) exec /bin/bash "$kit/iw-dx12.sh" vanguard launch ;;
+  stop:vanguard) exec /bin/bash "$kit/iw-dx12.sh" vanguard stop ;;
   mw4:*|own:mw4-sp|own:mw4-play) exec /bin/bash "$kit/mw4.sh" launch ;;
   stop:mw4) exec /bin/bash "$kit/mw4.sh" stop ;;
   iw8mod:warzone|iw8mod:play)
@@ -380,16 +408,16 @@ game=${1:-}; mode=${2:-}
   stop_all
   # Rosetta prefixes only (Wine 12 CrossArch prefixes are stopped with their own
   # Wine 12 servers or delegated DX12 stop handlers below).
-  for pfx in "$home/prefix-bo2c" "$home/prefix-steam" "$home/prefix-battlenet" "$home/prefix-iw6" "$home/prefix-bo7-native" "$home/prefix-mw19-native" "$home/prefix-mw19-steam-native"; do
+  for pfx in "$home/prefix-bo2c" "$home/prefix-steam" "$home/prefix-battlenet" "$home/prefix-iw6" "$home/prefix-bo7-native" "$home/prefix-mw19-native" "$home/prefix-mw19-steam-native" "$home/prefix-mwii-native" "$home/prefix-mwiii-native" "$home/prefix-vanguard-native"; do
     [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
     WINEPREFIX="$pfx" "$WINESERVER" -k 2>/dev/null || true
     reap_orphan_winedevices "$pfx"
   done
   # Delegate DX12 stop handlers when present (display already restored above).
-  if [ -f "$kit/coldwar.sh" ] && { [ -d "$home/prefix-coldwar-crossarch" ] || [ -d "$home/prefix-coldwar-native" ]; }; then
+  if [ -f "$kit/coldwar.sh" ] && { [ -d "$home/prefix-coldwar-crossarch" ] || [ -d "$home/prefix-coldwar-steam-crossarch" ] || [ -d "$home/prefix-coldwar-native" ]; }; then
     SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/coldwar.sh" stop || true
   fi
-  if [ -f "$kit/bo6.sh" ] && { [ -d "$home/prefix-bo6-crossarch" ] || [ -f "$home/cache/bo6-crossarch/launch.pid" ]; }; then
+  if [ -f "$kit/bo6.sh" ] && { [ -d "$home/prefix-bo6-crossarch" ] || [ -d "$home/prefix-bo6-steam-crossarch" ] || [ -f "$home/cache/bo6-crossarch/launch.pid" ]; }; then
     SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/bo6.sh" stop || true
   fi
   if [ -f "$kit/bo7-kronos.sh" ] && { [ -d "$home/prefix-bo7-crossarch" ] || [ -d "$home/prefix-bo7-native" ]; }; then
@@ -398,17 +426,26 @@ game=${1:-}; mode=${2:-}
   if [ -f "$kit/mw19.sh" ] && { [ -d "$home/prefix-mw19-crossarch" ] || [ -d "$home/prefix-mw19-native" ] || [ -d "$home/prefix-mw19-steam-crossarch" ] || [ -d "$home/prefix-mw19-steam-native" ]; }; then
     SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/mw19.sh" stop || true
   fi
+  if [ -f "$kit/iw-dx12.sh" ]; then
+    for iw_id in mwii mwiii vanguard; do
+      if [ -d "$home/prefix-${iw_id}-crossarch" ] || [ -d "$home/prefix-${iw_id}-native" ] || [ -f "$home/cache/${iw_id}-crossarch/launch.pid" ]; then
+        SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/iw-dx12.sh" "$iw_id" stop || true
+      fi
+    done
+  fi
   if [ -f "$kit/mw4.sh" ] && { [ -d "$home/prefix-mw4-crossarch" ] || [ -f "$home/cache/mw4-crossarch/launch.pid" ]; }; then
     SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/mw4.sh" stop || true
   fi
   # Use the matching Wine 12 ARM64 server for every CrossArch prefix (covers
   # prefixes whose dedicated script was not present or already skipped).
-  for pfx in "$home/prefix-bo7-crossarch" "$home/prefix-mw4-crossarch" "$home/prefix-mw19-crossarch" "$home/prefix-mw19-steam-crossarch" "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144" "$home/prefix-iw8-crossarch-138"; do
+  for pfx in "$home/prefix-bo6-crossarch" "$home/prefix-bo6-steam-crossarch" "$home/prefix-bo7-crossarch" "$home/prefix-mw4-crossarch" "$home/prefix-mw19-crossarch" "$home/prefix-mw19-steam-crossarch" "$home/prefix-coldwar-crossarch" "$home/prefix-coldwar-steam-crossarch" "$home/prefix-mwii-crossarch" "$home/prefix-mwiii-crossarch" "$home/prefix-vanguard-crossarch" "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144" "$home/prefix-iw8-crossarch-138"; do
     [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
     ca_name=${pfx##*/prefix-}
     ca_name=${ca_name%-144}
     ca_name=${ca_name%-138}
     [ "$ca_name" = "mw19-steam-crossarch" ] && ca_name="mw19-crossarch"
+    [ "$ca_name" = "coldwar-steam-crossarch" ] && ca_name="coldwar-crossarch"
+    [ "$ca_name" = "bo6-steam-crossarch" ] && ca_name="bo6-crossarch"
     ca_engine="$home/cache/${ca_name}-engine"
     if [ ! -L "$home/cache" ] && [ ! -L "$ca_engine" ] && [ ! -L "$ca_engine/bin" ] &&
        [ ! -L "$ca_engine/bin/wineserver" ] && [ -x "$ca_engine/bin/wineserver" ]; then
@@ -433,6 +470,14 @@ if [ "$game" = prewarm ]; then
   # Only pre-warm when idle (no game running and no wineserver already up).
   sil_wine_running 't4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|iw7_ship\.exe|iw7-mod\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|h2-mod\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|hmw launcher\.exe|cb-launcher\.exe|codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp_s\.exe|cod2mp_s\.exe|codwaw\.exe|codwawmp\.exe|blackops\.exe|blackopsmp\.exe|modlauncher\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe' && exit 0
   pgrep -f "$WINESERVER" >/dev/null 2>&1 && exit 0
+  if ! prefix_wineserver_alive "$WINEPREFIX"; then
+    reap_orphan_winedevices "$WINEPREFIX"
+  fi
+  declare -F sil_rosetta_hot_pages_resolve >/dev/null 2>&1 && sil_rosetta_hot_pages_resolve other
+  declare -F configure_ds4_env >/dev/null 2>&1 && configure_ds4_env
+  if declare -F configure_ds4_cx_env >/dev/null 2>&1; then
+    configure_ds4_cx_env "$WINEPREFIX" || true
+  fi
   "$WINESERVER" -p 120 >/dev/null 2>&1 </dev/null || exit 0
   env -u WINELOADER "$plain_wine" cmd /c exit 0 >/dev/null 2>&1 </dev/null || true
   [ "$mode" != steam ] && : > "$home/cache/.sil-prewarmed"
@@ -599,6 +644,7 @@ case "$game:$mode" in
     pl_root="$WINEPREFIX/drive_c/users/crossover/AppData/Local/Plutonium"
     pl_bin="$pl_root/bin"
     [ -f "$pl_bin/plutonium-launcher-win32.exe" ] || die "Plutonium is not installed in the prefix. Run Install first."
+    declare -F sil_rosetta_hot_pages_resolve >/dev/null 2>&1 && sil_rosetta_hot_pages_resolve plutonium
     sil_plutonium_auto_update
     # This route exits before regular game setup. Upgrade existing engines too.
     install_own_winemetal ||
@@ -609,11 +655,23 @@ case "$game:$mode" in
     if ! pgrep -f "$engine/bin/wineserver" >/dev/null 2>&1; then
       sync_own_engine_module_from_allowlist ntdll.so ||
         printf '%s\n' 'Warning: could not install the ntdll update.' >&2
+      sync_own_engine_module_from_allowlist winebus.so ||
+        printf '%s\n' 'Warning: could not install the SDL controller update.' >&2
       sync_own_engine_module_from_allowlist winecoreaudio.so ||
         printf '%s\n' 'Warning: could not install the audio driver update.' >&2
       sync_own_engine_module_from_allowlist winemac.so ||
         printf '%s\n' 'Warning: could not install the Mac window driver update (mouse, cursor, Cmd-Tab).' >&2
-      configure_ds4_xinput || printf '%s\n' 'Warning: could not set up PlayStation controller XInput mapping.' >&2
+    fi
+    declare -F configure_ds4_env >/dev/null 2>&1 && configure_ds4_env
+    if ! sil_wine_running 'plutonium-(launcher|bootstrapper)-win32\.exe'; then
+      configure_ds4_xinput "$WINEPREFIX" "$wine" ||
+        printf '%s\n' 'Warning: could not set up PlayStation controller XInput mapping.' >&2
+    fi
+    _pl_ds4_warm=0
+    if prefix_wineserver_alive "$WINEPREFIX"; then
+      _pl_ds4_warm=1
+    elif declare -F configure_ds4_cx_env >/dev/null 2>&1; then
+      configure_ds4_cx_env "$WINEPREFIX" || true
     fi
     # Refresh saved game paths with short Windows drive letters before opening
     # the launcher so previously linked long Steam Library paths (issue #3) work
@@ -642,8 +700,7 @@ case "$game:$mode" in
       "$wine" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR /f > /dev/null 2>&1 || true
     fi
     for _pl_env in SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED SIL_WINEMAC_REGULAR_CONHOST SIL_WINEMAC_PRESERVE_HIDE_FOCUS \
-                   SIL_ROSETTA_HOT_PAGES X87_JIT_HOT_PAGES \
-                   SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH; do
+                   SIL_ROSETTA_HOT_PAGES X87_JIT_HOT_PAGES; do
       if [ -n "${!_pl_env:-}" ]; then
         export "$_pl_env=${!_pl_env}"
         "$wine" reg add 'HKCU\Environment' /v "__CX_UNIX_${_pl_env}" /d "${!_pl_env}" /f > /dev/null 2>&1 || true
@@ -651,6 +708,19 @@ case "$game:$mode" in
         "$wine" reg delete 'HKCU\Environment' /v "__CX_UNIX_${_pl_env}" /f > /dev/null 2>&1 || true
       fi
     done
+    # Never leak a BO3-pinned CoreAudio output device from shared prefix into Plutonium.
+    unset SIL_AUDIO_OUTPUT_UID SIL_AUDIO_FOLLOW_DEFAULT __CX_UNIX_SIL_AUDIO_OUTPUT_UID __CX_UNIX_SIL_AUDIO_FOLLOW_DEFAULT
+    "$wine" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_AUDIO_OUTPUT_UID /f > /dev/null 2>&1 || true
+    "$wine" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_AUDIO_FOLLOW_DEFAULT /f > /dev/null 2>&1 || true
+    if [ "$_pl_ds4_warm" = 1 ]; then
+      for _pl_env in ${CONFIGURE_DS4_CX_VARS:-}; do
+        if [ -n "${!_pl_env:-}" ]; then
+          "$wine" reg add 'HKCU\Environment' /v "__CX_UNIX_${_pl_env}" /d "${!_pl_env}" /f > /dev/null 2>&1 || true
+        else
+          "$wine" reg delete 'HKCU\Environment' /v "__CX_UNIX_${_pl_env}" /f > /dev/null 2>&1 || true
+        fi
+      done
+    fi
     export WINE_MAC_MOUSELOOK="${WINE_MAC_MOUSELOOK:-2}"
     export CX_GRAPHICS_BACKEND=dxmt
     case "${KEEP_HIDPI:-1}" in 0) pl_keep=0 ;; 2) pl_keep=2 ;; *) pl_keep=3 ;; esac
@@ -880,9 +950,6 @@ case "$game:$mode" in
       [ -f "$dir/$s_exe" ] ||
         die "$s_exe was not found in the chosen $s_name folder"
     fi
-    if [ "$s_api" = d3d9x64 ] && file -b "$dir/$s_exe" 2>/dev/null | grep -qiE 'PE32 executable|Intel 80386'; then
-      s_api=d3d9
-    fi
     s_own=0 s_client=own t=steam ;;
   # The Battle.net section (battlenet.sh, tools/battlenet-games.sh): Battle.net's
   # own files, started by Battle.net (bnet_play, below)
@@ -893,6 +960,16 @@ case "$game:$mode" in
     [ -n "$dir" ] || die "$b_name is not installed in Battle.net yet: press Install in the Battle.net section, then Play" ;;
   *) die "usage: launch.sh waw|bo1|bo2|iw5 online|zombies|campaign|mp [name], launch.sh iw4 play|launcher|bots, launch.sh iw6 play, launch.sh boiii play|launcher, launch.sh steam <game>-<sp|mp|zm>, launch.sh own <cod1|uo|cod2|cod4|waw|mw2|mw3|bo2|ghosts|aw|mwr|wwii|mw2r>-<sp|mp|zm>, launch.sh cod4x play|bots, launch.sh iw7mod play, launch.sh horizonmw play|launcher|update, launch.sh iw8mod warzone, launch.sh battlenet <game>, or launch.sh stop" ;;
 esac
+# Scope ntdll.so Rosetta 2 hot-pages runtime patching strictly to Plutonium on
+# macOS 26+ by default (off on macOS < 26 and all non-Plutonium titles such as
+# BO3, Steam BO2, BOIII/EZZ, Own Files, IW4X, CoD4X, and Battle.net unless
+# explicitly overridden via SIL_ROSETTA_HOT_PAGES or X87_JIT_HOT_PAGES).
+if declare -F sil_rosetta_hot_pages_resolve >/dev/null 2>&1; then
+  case "${t:-}" in
+    t4|t5|t6|iw5) sil_rosetta_hot_pages_resolve plutonium ;;
+    *)            sil_rosetta_hot_pages_resolve other ;;
+  esac
+fi
 # Per-game Steam Library / Offline / Battle.net overrides (STEAM_<ID>_<KEY> in
 # settings.conf): lets each title toggle patches or cap FPS independently while
 # inheriting global settings when unset. Standalone client tabs (horizonmw,
@@ -930,6 +1007,20 @@ if [ "$t" = steam ]; then
     steam_mod_prepare "$dir" || die "$m_error"
     [ "$m_mod" = none ] || printf '==> Preparing %s…\n' "$s_name"
     [ -n "${m_dir:-}" ] && dir=$m_dir
+    # Downgrade d3d9x64 -> d3d9 for 32-bit PE32 executables across BOTH Steam
+    # Library and Own Files after steam_mod_prepare (which may switch s_exe to
+    # iw4x-sp.exe / iw5-mod.exe or find a retail 32-bit binary), enabling x87
+    # sidecar, mtld3d, and 32-bit DXVK parity.
+    if [ "${s_api:-}" = d3d9x64 ]; then
+      _d3d9_exe="$dir/$s_exe"
+      if [ ! -f "$_d3d9_exe" ]; then
+        _d3d9_match=$(find "$dir" -maxdepth 1 -iname "$s_exe" -print -quit 2>/dev/null || true)
+        [ -n "$_d3d9_match" ] && _d3d9_exe=$_d3d9_match
+      fi
+      if steam_mod_is_pe32 "$_d3d9_exe" || file -b "$_d3d9_exe" 2>/dev/null | grep -qiE 'PE32 executable|Intel 80386'; then
+        s_api=d3d9
+      fi
+    fi
     # Cover early startup/preflight errors (including BO2 preflight die) until
     # the full steam_cleanup trap takes over. steam_mod_remove is idempotent.
     if [ "$m_mod" != none ] || [ -n "${bo3_lock:-}" ]; then
@@ -1035,6 +1126,10 @@ if [ -f "$home/cache/.sil-prewarmed" ] && [ "$mode" != online ] &&
     fi
     [ ! -f "$kit/payload/lib64/libMoltenVK.dylib" ] || [ ! -f "$engine/lib64/libMoltenVK.real.dylib" ] ||
       cmp -s "$engine/lib64/libMoltenVK.dylib" "$kit/payload/lib64/libMoltenVK.dylib" || mods_match=0
+    if [ "${SDL_STICKS:-${SWITCH_STICKS:-1}}" = 0 ] ||
+       { { [ "$t" = t5 ] || { [ "$t" = steam ] && [ "${s_id:-}" = bo1 ]; }; } && [ "${BO1_SWITCH_STICKS:-1}" = 0 ]; }; then
+      mods_match=0
+    fi
     if [ "$mods_match" = 1 ]; then
       need_stop=0
       prewarm_active=1
@@ -1113,9 +1208,8 @@ install_own_moltenvk \
   70afe20d589926bfa0cb25ddb9d48908e4669a320168fc1e0281231002d8b53a ||
   printf '%s\n' 'Warning: could not install the shader cache update (MoltenVK).' >&2
 # ntdll.so with the renamed SIL_ variables (the 0.9.x builds read the old ones),
-# 64-bit PE32+ x87sidecar exclusion (keeps x87sidecar strictly i386-only),
-# opt-in BO_QOS (restoring v1.6.0 scheduling for v1.6.1..v1.6.5 engines), and
-# Rosetta 2 hot-pages fix for Plutonium r5417+ Themida VM stalls (v1.6.8)
+# 64-bit PE32+ x87sidecar exclusion (keeps x87sidecar strictly i386-only), and
+# opt-in BO_QOS (restoring v1.6.0 scheduling for v1.6.1..v1.6.5 engines)
 install_own_engine_module ntdll.so \
   d3cbebc31c425a6edeb275f1fa1dc43af6db66af452febafb799e42a534bad6f \
   ecd38a1b1eb54e8626b02916dc0c8ad670f9c73d01b2c349d251469297e0d720 \
@@ -1124,7 +1218,8 @@ install_own_engine_module ntdll.so \
   8062ae779b0fa10f5913d0cff992ef69bd16243ae1f1c6789bc562147d713ca8 \
   2068ba701d0c64ec4a9a4304103380582487beaa8f6df4f98bee997c75623dfc ||
   printf '%s\n' 'Warning: could not install the ntdll update.' >&2
-unset SIL_BATCH_SDL_STICKS SIL_BO1_BATCH_SWITCH_STICKS
+export SIL_BATCH_SDL_STICKS=0
+unset SIL_BO1_BATCH_SWITCH_STICKS
 if [ "${SDL_STICKS:-${SWITCH_STICKS:-1}}" != 0 ] && { { [ "$t" != t5 ] && { [ "$t" != steam ] || [ "${s_id:-}" != bo1 ]; }; } || [ "${BO1_SWITCH_STICKS:-1}" != 0 ]; }; then
   # Wine can fall behind when a 1 kHz receiver generates one SDL event per
   # changed axis. Batch closely spaced stick events for SDL gamepads.
@@ -1138,13 +1233,15 @@ if [ "${SDL_STICKS:-${SWITCH_STICKS:-1}}" != 0 ] && { { [ "$t" != t5 ] && { [ "$
     2491ada4fb6774e48089e027725bf89bf0230a454ac71e58149bd23ff035dc5c ||
     printf '%s\n' 'Warning: could not install the SDL controller update.' >&2
 fi
+declare -F configure_ds4_env >/dev/null 2>&1 && configure_ds4_env
 # CoreAudio render period matching the output device's HAL block (prevents
 # crackling/fluttering on 44.1 kHz / Bluetooth / 512-frame devices for every game).
 install_own_engine_module winecoreaudio.so \
   570a756b9f72d4e26769431ea419719cebfbd14c9f1c52ddcd8abd2b61510883 \
   fb6c9d52aefb1180e4c716c52f873929f91e6e0290a6955f23fe69cf7ab85c8d \
   ac720fac925251b1d22065cca7c7f7c73e16d4610edc4ec6c393e3d16f7f4744 \
-  e718898df611dc623e33eb1858994a4647506e3a97db881273e942a1593411f9 ||
+  e718898df611dc623e33eb1858994a4647506e3a97db881273e942a1593411f9 \
+  01261c3e94eb9e0de78aaeca4b1704e7f31e4887a9201c550fcb523f3ce1f2e0 ||
   printf '%s\n' 'Warning: could not install the audio driver update.' >&2
 install_own_winemetal ||
   printf '%s\n' 'Warning: could not install the unified DXMT translator update.' >&2
@@ -1238,7 +1335,8 @@ install_own_engine_module winemac.so \
   b5d7d9df4d61caf1c1c1f04b22a26b765c6fb4b5ba529f813bb4a1caa087960d \
   08e935394e5fa2007ae9be5f44d9c5adeb4ea0a57298f2684cfa33f7bda689dd \
   a966a2aa05ce3560242febe51dab9ca931d5e1f0cb11228ea18231fbdb693bc5 \
-  24312ae4de1846aa71d7d6f0df0ecd02d3f4d1c48bd6bae6e2dfc081f14e93ac ||
+  24312ae4de1846aa71d7d6f0df0ecd02d3f4d1c48bd6bae6e2dfc081f14e93ac \
+  61605201fb844ee08a49201a5576acbada102db678eac8fefbf77b8e6a93932f ||
   printf '%s\n' 'Warning: could not install the Mac window driver update (mouse, cursor, Cmd-Tab).' >&2
 # (exported here for the games started from this script, Ghosts included; the
 # prefix's copy for programs that a launcher starts is set further down)
@@ -1248,7 +1346,11 @@ if [ "${HIDE_ON_CMDTAB:-1}" != 0 ]; then
   [ "${CMDTAB_DESKTOP_MODE:-0}" = 1 ] && export SIL_DISPLAYMODE_RECORD="$home/cache/displaymode-desktop"
 fi
 
-configure_ds4_xinput || printf '%s\n' 'Warning: could not set up PlayStation controller XInput mapping.' >&2
+configure_ds4_xinput "$WINEPREFIX" "$wine" || printf '%s\n' 'Warning: could not set up PlayStation controller XInput mapping.' >&2
+if [ "${prewarm_active:-0}" = 1 ] && ! prefix_wineserver_alive "$WINEPREFIX"; then
+  prewarm_active=0
+  reg_disk_synced=1
+fi
 
 # Fullscreen (1) or fullscreen window (2): a 1x display mode of the game's
 # resolution while it runs, so a HiDPI-scaled desktop does not make macOS
@@ -1941,6 +2043,21 @@ clear_env() {
   unset "$1"
   reg delete 'HKCU\Environment' /v "$1" /f
 }
+sync_ds4_cx_env() {
+  declare -F configure_ds4_env >/dev/null 2>&1 && configure_ds4_env
+  if [ "${prewarm_active:-0}" = 1 ] || prefix_wineserver_alive "$WINEPREFIX"; then
+    local v
+    for v in ${CONFIGURE_DS4_CX_VARS:-}; do
+      if [ -n "${!v:-}" ]; then
+        set_env "__CX_UNIX_${v}" "${!v}"
+      else
+        clear_env "__CX_UNIX_${v}"
+      fi
+    done
+  elif declare -F configure_ds4_cx_env >/dev/null 2>&1; then
+    configure_ds4_cx_env "$WINEPREFIX" || true
+  fi
+}
 # Fast mtime+size stamp wrapper around statecache-merge.py: avoids spawning
 # Python and SHA-1 hashing 20k+ entries on every launch when nothing changed.
 merge_statecache() {   # merge_statecache <target> <source>...
@@ -2091,15 +2208,12 @@ if [ "$t" = iw6 ]; then
   elif grep -q '^"__CX_UNIX_SIL_DXMT_OCCLUSION_GUARD"=' "$WINEPREFIX/user.reg" 2>/dev/null; then
     clear_env __CX_UNIX_SIL_DXMT_OCCLUSION_GUARD
   fi
+  unset SIL_AUDIO_OUTPUT_UID SIL_AUDIO_FOLLOW_DEFAULT
+  clear_env __CX_UNIX_SIL_AUDIO_OUTPUT_UID
+  clear_env __CX_UNIX_SIL_AUDIO_FOLLOW_DEFAULT
   if [ "${SIL_BO2_TRANSPARENT_CURSOR:-1}" = 0 ]; then unset SIL_BO2_TRANSPARENT_CURSOR
   else export SIL_BO2_TRANSPARENT_CURSOR=1; fi
-  for _iw6_sdl in SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH; do
-    if [ -n "${!_iw6_sdl:-}" ]; then
-      set_env "__CX_UNIX_${_iw6_sdl}" "${!_iw6_sdl}"
-    elif grep -q "^\"__CX_UNIX_${_iw6_sdl}\"=" "$WINEPREFIX/user.reg" 2>/dev/null; then
-      clear_env "__CX_UNIX_${_iw6_sdl}"
-    fi
-  done
+  sync_ds4_cx_env
   log="$home/logs/iw6-play.log"
   : > "$log"
   declare -F sil_log_controller_preflight >/dev/null 2>&1 && sil_log_controller_preflight "$log" native none
@@ -2247,7 +2361,7 @@ set_env __CX_UNIX_WINE_MAC_MOUSELOOK "$ml_mode"
 # SIL_WINEMAC_REGULAR_CONHOST=1, SIL_WINEMAC_PRESERVE_HIDE_FOCUS=0,
 # SDL_JOYSTICK_* HIDAPI/background-event settings for winedevice.exe,
 # SIL_MTLD3D_VBLANK_GUARD=0, SIL_MTLD3D_BG_PREWARM=0).
-for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_WMGL_OCCLUSION_GUARD SIL_FOCUS_LATENCY_CRITICAL SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED SIL_WINEMAC_REGULAR_CONHOST SIL_WINEMAC_PRESERVE_HIDE_FOCUS SIL_ROSETTA_HOT_PAGES X87_JIT_HOT_PAGES SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM SIL_CLASSIC_QOS SIL_CLASSIC_THREAD_QOS SIL_ROSETTA_EXCSRV_QOS SIL_CLASSIC_QOS_LOG; do
+for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_WMGL_OCCLUSION_GUARD SIL_FOCUS_LATENCY_CRITICAL SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED SIL_WINEMAC_REGULAR_CONHOST SIL_WINEMAC_PRESERVE_HIDE_FOCUS SIL_ROSETTA_HOT_PAGES X87_JIT_HOT_PAGES SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM SIL_CLASSIC_QOS SIL_CLASSIC_THREAD_QOS SIL_ROSETTA_EXCSRV_QOS SIL_CLASSIC_QOS_LOG; do
   _occ_cx="__CX_UNIX_${_occ_v}"
   if [ -n "${!_occ_v:-}" ]; then
     export "$_occ_v=${!_occ_v}"
@@ -2256,6 +2370,35 @@ for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_WMGL_OCCLUSION_GUARD SIL_FOCUS_LATENC
     clear_env "$_occ_cx"
   fi
 done
+# Black Ops III (Steam and EZZ/BOIII): route CoreAudio output to the player's
+# chosen macOS output device (BO3_AUDIO_DEVICE) or live macOS Default Output
+# (Automatic), mirrored via __CX_UNIX_* for Steam/launcher child processes,
+# and clear stale winecfg DefaultOutput/DefaultVoiceOutput pins. Non-BO3 titles
+# clear BO3 audio env vars so a BO3-pinned interface never leaks across games.
+if [ "$t" = t7 ] || { [ "$t" = steam ] && [ "${s_id:-}" = bo3 ]; }; then
+  _bo3_audio_uid=${BO3_AUDIO_DEVICE:-}
+  _bo3_audio_uid=${_bo3_audio_uid//$'\r'/}
+  _bo3_audio_uid=${_bo3_audio_uid//$'\n'/}
+  _bo3_audio_low=$(printf '%s' "$_bo3_audio_uid" | tr '[:upper:]' '[:lower:]')
+  if [ -n "$_bo3_audio_uid" ] && [ "$_bo3_audio_low" != auto ] && [ "$_bo3_audio_low" != default ]; then
+    export SIL_AUDIO_OUTPUT_UID="$_bo3_audio_uid"
+    unset SIL_AUDIO_FOLLOW_DEFAULT
+    set_env __CX_UNIX_SIL_AUDIO_OUTPUT_UID "$_bo3_audio_uid"
+    clear_env __CX_UNIX_SIL_AUDIO_FOLLOW_DEFAULT
+  else
+    unset SIL_AUDIO_OUTPUT_UID
+    export SIL_AUDIO_FOLLOW_DEFAULT=1
+    clear_env __CX_UNIX_SIL_AUDIO_OUTPUT_UID
+    set_env __CX_UNIX_SIL_AUDIO_FOLLOW_DEFAULT 1
+  fi
+  reg delete 'HKCU\Software\Wine\Drivers\winecoreaudio.drv' /v DefaultOutput /f
+  reg delete 'HKCU\Software\Wine\Drivers\winecoreaudio.drv' /v DefaultVoiceOutput /f
+else
+  unset SIL_AUDIO_OUTPUT_UID SIL_AUDIO_FOLLOW_DEFAULT
+  clear_env __CX_UNIX_SIL_AUDIO_OUTPUT_UID
+  clear_env __CX_UNIX_SIL_AUDIO_FOLLOW_DEFAULT
+fi
+sync_ds4_cx_env
 
 # Return 0 iff <file> is a 64-bit Windows PE binary (PE32+ x86-64 or ARM64).
 pe_is_64bit() {
@@ -3586,6 +3729,7 @@ if [ "$t" = steam ]; then
   # when launching IW7-Mod so the shared wineserver named pipe stays connected.
   if [ "${s_client:-}" != iw7mod ]; then
     "$WINESERVER" -k 2>/dev/null; "$WINESERVER" -w 2>/dev/null
+    declare -F configure_ds4_cx_env >/dev/null 2>&1 && configure_ds4_cx_env "$WINEPREFIX" || true
   fi
   console=/nonexistent cseen=0
   # Steam for Windows starts the Steam Library's games; the community clients
@@ -3892,6 +4036,15 @@ PY
     # MW2/MW3 (already tracked in md_extra and removed cleanly on exit).
     if [ "${m_start:-}" = iw-pad.exe ] && [ -n "${s_exe:-}" ]; then
       steam_env+=(IWPAD_EXE="$s_exe")
+      _iwpad_icons=${IWPAD_ICONS:-${WAW_IWPAD_ICONS:-}}
+      [ -n "$_iwpad_icons" ] && steam_env+=(IWPAD_ICONS="$_iwpad_icons")
+      for _iwpad_var in IWPAD_SENSITIVITY IWPAD_DEADZONE IWPAD_INVERT IWPAD_RUMBLE IWPAD_BUTTON_LAYOUT IWPAD_STICK_LAYOUT; do
+        _iwpad_val=${!_iwpad_var:-}
+        case "$_iwpad_val" in
+          ''|auto|AUTO) ;;
+          *) steam_env+=("$_iwpad_var=$_iwpad_val") ;;
+        esac
+      done
       if [ "$s_id" = mw2 ] || [ "$s_id" = mw3 ]; then
         [ -e "$dir/noship_create_steam_appid.txt" ] || : > "$dir/noship_create_steam_appid.txt" 2>/dev/null || true
       fi
@@ -4147,6 +4300,10 @@ PY
     sleep "$iwpad_poll_sec"
   done
   mtld3d_save_cache
+  if [ "$s_id" = bo3 ]; then
+    clear_env __CX_UNIX_SIL_AUDIO_OUTPUT_UID
+    clear_env __CX_UNIX_SIL_AUDIO_FOLLOW_DEFAULT
+  fi
   if [ -z "${s_client:-}" ] || [ "${s_client:-}" = own ]; then steam_mod_remove "$dir"; fi
   [ -n "$focus_pid" ] && kill "$focus_pid" 2>/dev/null
   # Only remove ephemeral dev clones (AW_DXMT_DIR / SIL_DXMT_SO); the standard

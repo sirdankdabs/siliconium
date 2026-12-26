@@ -28,6 +28,8 @@ for pat in \
   '\[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Wow64\\amd64\]' \
   '@="libcrossarchitecture\.dll"' \
   '"CurrentBuild"="19045"' \
+  '\[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\]' \
+  '"EnableLUA"=dword:00000000' \
   '"HwSchMode"=dword:00000002' \
   '"TdrDelay"=dword:0000001e' \
   '"AllowSetGamma"=dword:00000000' \
@@ -48,7 +50,7 @@ pass "bo6-arm64.reg contains all required CrossArch/MacDriver/DllOverrides/wineb
 kit="$tmp/kit"
 mkdir -p "$kit/tools" "$kit/payload/bo6" "$kit/payload/bo7" "$kit/payload/mw4" "$kit/payload/dx12"
 cp "$orig_kit/bo6.sh" "$kit/bo6.sh"
-cp "$orig_kit/tools/bo6-crossarch.sh" "$orig_kit/tools/bo6-profile.sh" "$orig_kit/tools/bo6-arm64.reg" "$orig_kit/tools/crossarch-prefix.sh" "$orig_kit/tools/dx12-common.sh" "$kit/tools/"
+cp "$orig_kit/tools/bo6-crossarch.sh" "$orig_kit/tools/bo6-profile.sh" "$orig_kit/tools/bo6-detect.sh" "$orig_kit/tools/bo6-arm64.reg" "$orig_kit/tools/crossarch-prefix.sh" "$orig_kit/tools/dx12-common.sh" "$kit/tools/"
 [ -f "$orig_kit/tools/bo6-crossarch-abi.sh" ] && cp "$orig_kit/tools/bo6-crossarch-abi.sh" "$kit/tools/"
 [ -f "$orig_kit/payload/bo6/libbo6-crossarch-arm64.dylib" ] && cp "$orig_kit/payload/bo6/libbo6-crossarch-arm64.dylib" "$kit/payload/bo6/"
 chmod +x "$kit/bo6.sh"

@@ -34,6 +34,11 @@ kit=$(cd -- "$(dirname -- "$0")" && pwd)
 home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
 . "$kit/tools/migrate.sh"   # an install of the previous name
 . "$kit/tools/external-drives.sh"
+if [ -f "$kit/tools/rosetta-hot-pages.sh" ]; then
+  . "$kit/tools/rosetta-hot-pages.sh"
+  sil_rosetta_hot_pages_load_settings "$home/settings.conf"
+  sil_rosetta_hot_pages_resolve other
+fi
 engine="$home/engine"
 export WINEPREFIX="$home/prefix-battlenet" WINEMSYNC=1 WINEDEBUG=${WINEDEBUG:--all} CX_ROOT="$engine"
 # Battle.net stays open in the background: its Wine server runs through a link
@@ -196,7 +201,7 @@ download)
   bnet_installed || die "Battle.net is not installed: press Install Battle.net first"
   code=$(bnet_field "${2:-}" 3); [ -n "$code" ] || die "unknown game: ${2:-}"
   sil_ext_sync_prefix "$WINEPREFIX" "$wine"
-  bnet_ensure_running
+  bnet_ensure_running || die "Battle.net did not finish signing in: sign in in Battle.net's window and try again"
   bnet_cmd --game="$(bnet_field "$2" 2)"
   ;;
 start)

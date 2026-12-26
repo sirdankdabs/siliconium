@@ -33,6 +33,8 @@ coldwar_t9_list() {
 coldwar_exit_reason() {
   if [ "$1" = 29 ] && grep -qi 'Unhandled illegal instruction' "$2"; then
     echo "Cold War stopped with an illegal instruction (0xC000001D) in Wine ARM64. See logs/coldwar/latest.log."
+  elif [ "$1" = 67 ]; then
+    echo "Steam did not start BlackOpsColdWar.exe. Open Steam in Steam Library to make sure Cold War is updated and ready, then try again. See logs/coldwar/latest.log."
   elif grep -qi 'could not start CrossArchitecture' "$2"; then
     echo "Apple CrossArchitecture could not start. Check the GPTK 4 import in Cold War settings."
   else

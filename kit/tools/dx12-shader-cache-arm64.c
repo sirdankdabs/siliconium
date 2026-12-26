@@ -156,6 +156,7 @@ static int is_target_game_process(void)
         if (!argv[i]) continue;
         const char *leaf = path_leaf(argv[i]);
         if (strcasestr(leaf, "CrashHandler") ||
+            strcasestr(leaf, "CrashLogsGenerator") ||
             strcasestr(leaf, "ReportCodBug") ||
             strcasestr(leaf, "bootstrapper") ||
             strcasestr(leaf, "MW4DialogueKeys") ||
@@ -192,6 +193,10 @@ static int is_target_game_process(void)
         if (strcasecmp(leaf, "sp26-cod.exe") == 0 ||
             strcasecmp(leaf, "sp24-cod.exe") == 0 ||
             strcasecmp(leaf, "cod25-cod.exe") == 0 ||
+            strcasecmp(leaf, "sp22-cod.exe") == 0 ||
+            strcasecmp(leaf, "cod22-cod.exe") == 0 ||
+            strcasecmp(leaf, "sp23-cod.exe") == 0 ||
+            strcasecmp(leaf, "cod23-cod.exe") == 0 ||
             strcasecmp(leaf, "BlackOpsColdWar.exe") == 0 ||
             strcasecmp(leaf, "ModernWarfare.exe") == 0 ||
             strcasecmp(leaf, "dx12-shader-cache-test") == 0 ||

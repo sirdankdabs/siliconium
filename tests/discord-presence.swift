@@ -204,7 +204,7 @@ struct DiscordPresenceTests {
         // Keep SIGPIPE at SIG_DFL so SO_NOSIGPIPE is genuinely exercised.
         _ = signal(SIGPIPE, SIG_DFL)
 
-        // 1. Official Application ID, wire header framing, and all 22 game title mappings
+        // 1. Official Application ID, wire header framing, and all game title mappings
         precondition(DiscordPresence.clientID == "1583631795755294763")
         let samplePayload = Data(#"{"v":1}"#.utf8)
         let encoded = DiscordPresence.encodeFrame(opcode: .handshake, payload: samplePayload)
@@ -214,16 +214,17 @@ struct DiscordPresenceTests {
         precondition(Array(encoded.prefix(8)) == [0, 0, 0, 0, 7, 0, 0, 0])
 
         let allIDs = [
-            "cod1", "uo", "cod2", "cod4", "cod4x", "waw", "mw2", "iw4", "bo1",
+            "cod1", "uo", "cod2", "cod3", "cod4", "cod4x", "waw", "mw2", "iw4", "bo1",
             "mw3", "iw5", "bo2", "ghosts", "aw", "bo3", "boiii", "iw", "iw7mod",
             "mwr", "horizonmw", "wwii", "bo4", "mw19", "iw8mod", "mw2r",
-            "coldwar", "t9mod", "bo6", "bo7", "mw4",
+            "coldwar", "t9mod", "vanguard", "mwii", "mwiii",
+            "bo6", "t10mod", "bo7", "kronos", "mw4",
         ]
         for id in allIDs {
             let name = DiscordPresence.gameName(forID: id)
             precondition(name != nil && name!.hasPrefix("Call of Duty"), "Missing clean name for \(id)")
         }
-        print("PASS Application ID, LE frame header, and all 22 title names")
+        print("PASS Application ID, LE frame header, and all title names")
 
         // 2. Silent no-op when no Discord socket exists
         let emptyDir = "/tmp/sil-drpc-empty-\(getpid())"

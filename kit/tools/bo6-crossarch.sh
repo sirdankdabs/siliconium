@@ -622,7 +622,9 @@ bo6_ensure_crossarch_engine() (
      cmp -s "$eng/lib/wine/aarch64-windows/d3d12.dll" "$gdir/wine/aarch64-windows/d3d12.dll" &&
      { [ ! -f "$gdir/wine/aarch64-windows/nvapi64.dll" ] || cmp -s "$eng/lib/wine/aarch64-windows/nvapi64.dll" "$gdir/wine/aarch64-windows/nvapi64.dll"; } &&
      { [ ! -f "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll" ] || cmp -s "$eng/lib/wine/aarch64-windows/nvngx-on-metalfx.dll" "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll"; } &&
-     { [ ! -f "$eng/lib/wine/aarch64-unix/winebus.so" ] || sil_ca_winebus_has_sdl "$eng"; }; then
+     { [ ! -f "$eng/lib/wine/aarch64-unix/winebus.so" ] || sil_ca_winebus_has_sdl "$eng"; } &&
+     { ! declare -F sil_ca_engine_layout_ok >/dev/null 2>&1 ||
+       sil_ca_engine_layout_ok "$eng" "$home" "$bo6_ca_wine_version" "$bo6_ca_wine_sha256" "$ov"; }; then
     return 0
   fi
 
@@ -630,24 +632,35 @@ bo6_ensure_crossarch_engine() (
   stage=$(mktemp -d "$eng.tmp.XXXXXX") || die "Could not create CrossArchitecture staging folder."
   trap 'if [[ -n "${stage:-}" && "$stage" == "$eng".tmp.?????? ]]; then /bin/rm -rf "$stage"; fi' EXIT
 
-  tar_file=$(sil_ca_ensure_wine_archive "$dl_cache/$archive" "$cdir/$archive" \
-    "$bo6_ca_wine_url" "$bo6_ca_wine_sha256" "Downloading Native ARM64 Wine Runtime" "$stage") ||
-    die "Failed to download or verify signed ARM64 Wine runtime."
+  if declare -F sil_ca_stage_shared_engine >/dev/null 2>&1; then
+    if declare -F step >/dev/null 2>&1; then
+      step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for Black Ops 6"
+    fi
+    top=$(sil_ca_stage_shared_engine "$home" "$dl_cache/$archive" "$cdir/$archive" \
+      "$bo6_ca_wine_url" "$bo6_ca_wine_version" "$bo6_ca_wine_sha256" "$ov" "$stage" \
+      "Downloading Native ARM64 Wine Runtime") ||
+      die "Failed to download or stage shared ARM64 Wine runtime for Black Ops 6."
+    unix="$top/lib/wine/aarch64-unix"
+  else
+    tar_file=$(sil_ca_ensure_wine_archive "$dl_cache/$archive" "$cdir/$archive" \
+      "$bo6_ca_wine_url" "$bo6_ca_wine_sha256" "Downloading Native ARM64 Wine Runtime" "$stage") ||
+      die "Failed to download or verify signed ARM64 Wine runtime."
 
-  if declare -F step >/dev/null 2>&1; then
-    step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for Black Ops 6"
+    if declare -F step >/dev/null 2>&1; then
+      step "Staging Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 engine for Black Ops 6"
+    fi
+    /usr/bin/tar -xJf "$tar_file" -C "$stage" || die "Failed to extract ARM64 Wine runtime."
+    top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d -print -quit)
+    [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
+
+    unix="$top/lib/wine/aarch64-unix"
+
+    # Apply Siliconium's Wine 12 CrossArchitecture overlay, preserving stock SDL2 winebus.so
+    # when the overlay's winebus.so lacks SDL2 support (required for controller XInput routing).
+    cp -f "$unix/winebus.so" "$stage/winebus.so.stock" 2>/dev/null || true
+    /bin/bash "$kit/tools/crossarch-overlay.sh" "$ov" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
+    sil_ca_restore_sdl_winebus "$top" "$stage/winebus.so.stock"
   fi
-  /usr/bin/tar -xJf "$tar_file" -C "$stage" || die "Failed to extract ARM64 Wine runtime."
-  top=$(find "$stage" -mindepth 1 -maxdepth 1 -type d -print -quit)
-  [ -n "$top" ] && [ -d "$top/lib/wine/aarch64-unix/wine.app" ] || die "Extracted ARM64 Wine archive is missing wine.app."
-
-  unix="$top/lib/wine/aarch64-unix"
-
-  # Apply Siliconium's Wine 12 CrossArchitecture overlay, preserving stock SDL2 winebus.so
-  # when the overlay's winebus.so lacks SDL2 support (required for controller XInput routing).
-  cp -f "$unix/winebus.so" "$stage/winebus.so.stock" 2>/dev/null || true
-  /bin/bash "$kit/tools/crossarch-overlay.sh" "$ov" "$top" || die "Failed to apply Siliconium CrossArchitecture overlay."
-  sil_ca_restore_sdl_winebus "$top" "$stage/winebus.so.stock"
 
   sil_ca_link_gptk4_runtime "$top" "$gdir" || die "Could not stage GPTK 4 modules for Black Ops 6."
   [ -x "$top/bin/wine" ] && [ -x "$top/bin/wineserver" ] && [ -s "$unix/d3d12.so" ] ||
@@ -772,6 +785,10 @@ bo6_sync_prefix_modules() {
       bo6_sync_module "$gdir/wine/aarch64-windows/nvngx-on-metalfx.dll" "$sys32/$bn" ||
         die "Could not synchronize $bn in Black Ops 6's ARM64 prefix."
     done
+  fi
+  if [ -n "${kit:-}" ] && [ -f "$kit/payload/bo6/tar.exe" ]; then
+    bo6_sync_module "$kit/payload/bo6/tar.exe" "$sys32/tar.exe" ||
+      die "Could not synchronize tar.exe in Black Ops 6's ARM64 prefix."
   fi
 }
 

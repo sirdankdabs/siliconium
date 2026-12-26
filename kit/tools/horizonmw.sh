@@ -29,7 +29,18 @@ hmw_launcher_dir=
 hmw_launcher_exe="HMW Launcher.exe"
 hmw_error=
 
-sil_hmw_is_steam() { case "$1/" in */steamapps/common/*) return 0 ;; esac; return 1; }
+sil_hmw_is_steam() {
+  local p canon low
+  canon=$1
+  if [ -d "$1" ]; then
+    canon=$(cd -P -- "$1" 2>/dev/null && pwd -P) || canon=$1
+  fi
+  for p in "$1" "$canon"; do
+    low=$(printf '%s/' "$p" | tr '[:upper:]' '[:lower:]')
+    case "$low" in */steamapps/common/*) return 0 ;; esac
+  done
+  return 1
+}
 
 . "$kit/tools/steam-copy.sh"
 sil_hmw_clone() {   # <Steam's folder> <copy>
@@ -74,8 +85,8 @@ sil_hmw_prepare() {   # <game folder>
 }
 
 # Query api.horizonmw.org/downloads/latest for the newest official HMW Launcher
-# zip (2.x Avalonia build). Prints "<version> <size> <url>" or falls back to
-# the pinned 2.0.0 build if offline/unavailable.
+# zip (2.x Avalonia build). Prints "<version> <size> <url>" on success, or
+# empty output when offline/unavailable so callers can preserve a newer cached build.
 sil_hmw_latest_meta() {
   local meta
   meta=$(curl -fsSL --proto '=https' --connect-timeout 8 --max-time 15 "$hmw_api_url" 2>/dev/null |
@@ -91,28 +102,39 @@ try:
         print(ver, sz, url)
 except Exception:
     pass' 2>/dev/null || true)
-  if [ -n "$meta" ]; then
-    printf '%s\n' "$meta"
-  else
-    printf '%s %s %s\n' "$hmw_fallback_ver" 0 "$hmw_fallback_url"
-  fi
+  [ -n "$meta" ] && printf '%s\n' "$meta"
+  return 0
 }
 
 sil_hmw_launcher_fetch() {   # [force=1]
   local force=${1:-0}
   local ldir="$hmw_store/launcher" zip="$hmw_store/HMW_Launcher.zip"
-  local cur_ver="" want_ver="" want_sz=0 want_url="" got_sz=0 got_sha=""
+  local cur_ver="" want_ver="" want_sz=0 want_url="" got_sz=0 got_sha="" have_cached=0
   mkdir -p "$hmw_store" || { hmw_error="Could not create $hmw_store."; return 1; }
+  if [ -f "$ldir/$hmw_launcher_exe" ] && [ -s "$ldir/$hmw_launcher_exe" ] &&
+     [ -f "$ldir/libSkiaSharp.dll" ] && [ -s "$ldir/libSkiaSharp.dll" ]; then
+    have_cached=1
+  fi
   if [ -f "$ldir/version.txt" ]; then
     # Strip UTF-8 BOM and whitespace from version.txt
     cur_ver=$(LC_ALL=C tr -d '\357\273\277\r\n ' < "$ldir/version.txt" 2>/dev/null || true)
   fi
   # Always check api.horizonmw.org/downloads/latest so outdated launchers update
   # automatically (or when the user clicks Update HMW Launcher).
-  read -r want_ver want_sz want_url < <(sil_hmw_latest_meta)
-  [ -n "$want_url" ] || { want_ver=$hmw_fallback_ver; want_sz=0; want_url=$hmw_fallback_url; }
+  read -r want_ver want_sz want_url < <(sil_hmw_latest_meta) || true
+  if [ -z "$want_url" ]; then
+    # Metadata lookup failed: keep a complete working cached launcher rather than
+    # auto-downgrading a newer 2.x build back to pinned 2.0.0.
+    if [ "$force" != 1 ] && [ "$have_cached" = 1 ]; then
+      hmw_launcher_dir=$ldir
+      return 0
+    fi
+    want_ver=$hmw_fallback_ver
+    want_sz=0
+    want_url=$hmw_fallback_url
+  fi
 
-  if [ "$force" != 1 ] && [ -f "$ldir/$hmw_launcher_exe" ] && [ -f "$ldir/libSkiaSharp.dll" ] && [ -n "$cur_ver" ] && [ "$cur_ver" = "$want_ver" ]; then
+  if [ "$force" != 1 ] && [ "$have_cached" = 1 ] && [ -n "$cur_ver" ] && [ "$cur_ver" = "$want_ver" ]; then
     hmw_launcher_dir=$ldir
     return 0
   fi
@@ -160,13 +182,24 @@ sil_hmw_launcher_fetch() {   # [force=1]
       mv "$sub" "$ldir.flat" && rm -rf "$ldir.new" && mv "$ldir.flat" "$ldir.new"
     fi
   fi
-  if [ ! -f "$ldir.new/$hmw_launcher_exe" ]; then
+  if [ ! -f "$ldir.new/$hmw_launcher_exe" ] || [ ! -s "$ldir.new/$hmw_launcher_exe" ] ||
+     [ ! -f "$ldir.new/libSkiaSharp.dll" ] || [ ! -s "$ldir.new/libSkiaSharp.dll" ]; then
     rm -rf "$ldir.new"
-    hmw_error="HMW Launcher.exe was not found inside the downloaded archive."
+    hmw_error="HMW Launcher archive was incomplete (missing $hmw_launcher_exe or libSkiaSharp.dll)."
     return 1
   fi
   [ -f "$ldir.new/version.txt" ] || printf '%s\n' "$want_ver" > "$ldir.new/version.txt"
-  rm -rf "$ldir" && mv "$ldir.new" "$ldir"
+  rm -rf "$ldir.old"
+  if [ -d "$ldir" ]; then
+    mv "$ldir" "$ldir.old" || { rm -rf "$ldir.new"; hmw_error="Could not stage HMW Launcher update."; return 1; }
+  fi
+  if ! mv "$ldir.new" "$ldir"; then
+    [ -d "$ldir.old" ] && mv "$ldir.old" "$ldir" || true
+    rm -rf "$ldir.new"
+    hmw_error="Could not install HMW Launcher update."
+    return 1
+  fi
+  rm -rf "$ldir.old"
   rm -f "$zip"
   hmw_launcher_dir=$ldir
   return 0

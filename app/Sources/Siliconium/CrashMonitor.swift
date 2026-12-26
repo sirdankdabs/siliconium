@@ -33,7 +33,7 @@ final class CrashMonitor {
         child.executableURL = tool
         child.arguments = [String(getpid()), Paths.logs.path, Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "development"]
         let rawImages = SteamTitle.catalog.flatMap { $0.modes.map(\.exe) }
-            + OwnGameTitle.catalog.map { $0.mode.exe } + BattleNetTitle.catalog.map(\.exe)
+            + ["COD3", "SiliconiumCOD3"] + OwnGameTitle.catalog.map { $0.id == "cod3" ? "PCSX2" : $0.mode.exe } + BattleNetTitle.catalog.map(\.exe)
         let images = rawImages.compactMap {
             $0.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
         }

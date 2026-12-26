@@ -50,6 +50,11 @@ home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
 . "$kit/tools/external-drives.sh"
 engine="$home/engine"
 . "$kit/tools/configure-ds4.sh"
+if [ -f "$kit/tools/rosetta-hot-pages.sh" ]; then
+  . "$kit/tools/rosetta-hot-pages.sh"
+  sil_rosetta_hot_pages_load_settings "$home/settings.conf"
+  sil_rosetta_hot_pages_resolve other
+fi
 export WINEPREFIX="$home/prefix-steam" WINEMSYNC=1 WINEDEBUG=${WINEDEBUG:--all} CX_ROOT="$engine"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml,winemenubuilder.exe=}"
 # Steam stays open in the background: its Wine server runs through a link
@@ -289,6 +294,7 @@ iw 292730:Game
 mwr 393080:Campaign 393100:Multiplayer
 wwii 476600:Campaign 476620:Multiplayer
 mw19 2000950:Game
+coldwar 1985810:Game
 EOF
 }
 # a game's Steam apps (numbers only), the main one first
@@ -704,9 +710,27 @@ refresh_packageinfo_if_stale() {
     rm -f "$steamdir/appcache/packageinfo.vdf"
   fi
 }
+clear_bo3_audio_env_for_standalone_steam() {
+  # Clear BO3-only CoreAudio output pins when opening Steam standalone so a
+  # previous BO3 session never leaks its pinned audio interface into other games.
+  if [ -z "${SIL_AUDIO_OUTPUT_UID:-}" ] && [ -z "${SIL_AUDIO_FOLLOW_DEFAULT:-}" ]; then
+    "$wine" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_AUDIO_OUTPUT_UID /f > /dev/null 2>&1 || true
+    "$wine" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_AUDIO_FOLLOW_DEFAULT /f > /dev/null 2>&1 || true
+  fi
+  for _st_rhp in SIL_ROSETTA_HOT_PAGES X87_JIT_HOT_PAGES; do
+    if [ -n "${!_st_rhp:-}" ]; then
+      "$wine" reg add 'HKCU\Environment' /v "__CX_UNIX_${_st_rhp}" /d "${!_st_rhp}" /f > /dev/null 2>&1 || true
+    else
+      "$wine" reg delete 'HKCU\Environment' /v "__CX_UNIX_${_st_rhp}" /f > /dev/null 2>&1 || true
+    fi
+  done
+}
 start_steam() {
   sil_ext_sync_prefix "$WINEPREFIX" "$wine"
-  configure_ds4_xinput || printf '%s\n' 'Warning: could not set up PlayStation controller XInput mapping.' >&2
+  configure_ds4_env
+  configure_ds4_xinput "$WINEPREFIX" "$wine" || printf '%s\n' 'Warning: could not set up PlayStation controller XInput mapping.' >&2
+  configure_ds4_cx_env "$WINEPREFIX" || true
+  clear_bo3_audio_env_for_standalone_steam
   restore_overlay_dlls
   relay_setup
   refresh_packageinfo_if_stale
@@ -717,7 +741,10 @@ start_steam() {
 start_steam_checked() {
   local pid rc=0 i tries=${SIL_STEAM_START_CHECK_TRIES:-6} step_s=${SIL_STEAM_START_CHECK_STEP:-0.1}
   sil_ext_sync_prefix "$WINEPREFIX" "$wine"
-  configure_ds4_xinput || printf '%s\n' 'Warning: could not set up PlayStation controller XInput mapping.' >&2
+  configure_ds4_env
+  configure_ds4_xinput "$WINEPREFIX" "$wine" || printf '%s\n' 'Warning: could not set up PlayStation controller XInput mapping.' >&2
+  configure_ds4_cx_env "$WINEPREFIX" || true
+  clear_bo3_audio_env_for_standalone_steam
   restore_overlay_dlls
   relay_setup
   refresh_packageinfo_if_stale
@@ -1559,13 +1586,51 @@ load_owned() {
     fi
   done < <(/usr/bin/python3 -I "$kit/tools/steam-owned.py" "$steamdir" $all_apps 2>/dev/null)
 }
+# Sync allowlisted core Wine Unix modules (winemac.so, ntdll.so) into $engine
+# so Open Steam receives updated window/webhelper fixes without requiring a
+# separate classic game launch first (mirrors kit/battlenet.sh).
+steam_sync_own_engine_module() {   # <module_name>
+  local mod=$1
+  local driver="$engine/lib/wine/x86_64-unix/$mod"
+  local patched="$kit/payload/x86_64-unix/$mod" allow digest staged
+  [ -f "$kit/launch.sh" ] && [ -f "$patched" ] && [ -f "$driver" ] &&
+    grep -Fxq 'base=own 0.2.3' "$engine/siliconium.version" 2>/dev/null || return 0
+  cmp -s "$driver" "$patched" && return 0
+  allow=$(awk -v m="$mod" '
+    $1 == "install_own_engine_module" && $2 == m { in_blk = 1 }
+    in_blk {
+      for (i = 1; i <= NF; i++) {
+        if (length($i) == 64 && $i ~ /^[0-9a-f]+$/) printf "%s ", $i
+      }
+      if ($0 ~ /\|\|/) exit
+    }
+  ' "$kit/launch.sh" 2>/dev/null)
+  [ -n "$allow" ] || return 0
+  digest=$(/usr/bin/shasum -a 256 < "$driver" 2>/dev/null) || return 1
+  case " $allow " in
+    *" ${digest%% *} "*) ;;
+    *) return 0 ;;
+  esac
+  staged=$(mktemp "$driver.XXXXXX") || return 1
+  if ! cp -p "$patched" "$staged" ||
+     { ! codesign -v "$staged" 2>/dev/null && ! codesign -fs - "$staged" 2>/dev/null; } ||
+     { [ ! -e "$driver.sil-original" ] && ! ln "$driver" "$driver.sil-original"; } ||
+     ! mv -f "$staged" "$driver"; then
+    rm -f "$staged"
+    return 1
+  fi
+}
 case "${1:-}" in
   library|lookup|state|gamedir|detect) prepare_scan "$1" ;;
   setup|open|open-console|console|quit|logout|add-library|remove-library|download|cancel-download|download-all|download-tool|store|workshop|sync-ownership|start|ready|launch)
     acquire_steam_lifecycle_lock "$1"
     case "$1" in
       quit|logout) ;;
-      *) [ -f "$kit/tools/sync-dxmt.sh" ] && . "$kit/tools/sync-dxmt.sh" && install_own_winemetal || true ;;
+      *)
+        [ -f "$kit/tools/sync-dxmt.sh" ] && . "$kit/tools/sync-dxmt.sh" && install_own_winemetal || true
+        steam_sync_own_engine_module winemac.so || true
+        steam_sync_own_engine_module ntdll.so || true
+        ;;
     esac
     ;;
 esac
@@ -1780,13 +1845,19 @@ logout)
       ;;
   esac
 
-  # Also clear any synced Steam auto-login keys in MW2019's isolated Steam prefixes.
-  for mw19_steam_pfx in "$home/prefix-mw19-steam-native" "$home/prefix-mw19-steam-crossarch"; do
-    if [ -f "$mw19_steam_pfx/user.reg" ] && [ ! -L "$mw19_steam_pfx/user.reg" ]; then
-      if ! reset_steam_user_reg_offline "$mw19_steam_pfx/user.reg"; then
-        logout_errors+=("could not reset Steam registry keys in $(basename -- "$mw19_steam_pfx")/user.reg")
+  # Also clear any synced Steam auto-login keys and registry signatures in isolated Steam DX12 prefixes.
+  for steam_bridge_pfx in "$home/prefix-mw19-steam-native" "$home/prefix-mw19-steam-crossarch" "$home/prefix-coldwar-steam-crossarch"; do
+    [ ! -L "$steam_bridge_pfx" ] || { logout_errors+=("refused symlinked bridge prefix $(basename -- "$steam_bridge_pfx")"); continue; }
+    if [ -f "$steam_bridge_pfx/user.reg" ] && [ ! -L "$steam_bridge_pfx/user.reg" ]; then
+      if ! reset_steam_user_reg_offline "$steam_bridge_pfx/user.reg"; then
+        logout_errors+=("could not reset Steam registry keys in $(basename -- "$steam_bridge_pfx")/user.reg")
       fi
     fi
+    for _reg_sig in "$steam_bridge_pfx/.sil-mw19-steam-reg-sig" "$steam_bridge_pfx/.sil-coldwar-steam-reg-sig"; do
+      if [ -f "$_reg_sig" ] && [ ! -L "$_reg_sig" ]; then
+        rm -f "$_reg_sig" || logout_errors+=("could not clear $(basename -- "$_reg_sig") in $(basename -- "$steam_bridge_pfx")")
+      fi
+    done
   done
 
   # Post-verification (H3): confirm absent auth files, clean config.vdf, and flushed user.reg values.
@@ -2012,13 +2083,39 @@ cancel-download)
   ;;
 download-all)
   need_steam
+  shift || true
+  approved_games=""
+  allow_protected=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --games) approved_games="${2:-}"; shift 2 || break ;;
+      --allow-protected) allow_protected="${2:-}"; shift 2 || break ;;
+      *) shift ;;
+    esac
+  done
   if running; then sil_ext_sync_prefix "$WINEPREFIX" "$wine"; fi
   ensure_running
   prepare_scan
   load_owned
   # Steam queues the downloads; its install dialogs come one after another
-  # (skip games the account does not own when ownership is known)
+  # (skip games the account does not own when ownership is known).
+  # Anti-cheat ban-risk titles (mw19, coldwar) require explicit per-invocation
+  # authorization via --allow-protected so ownership/state races never bypass
+  # the mandatory confirmation sheet.
   while read -r id parts; do
+    if [ -n "$approved_games" ]; then
+      case ",$approved_games," in
+        *",$id,"*) ;;
+        *) continue ;;
+      esac
+    fi
+    case "$id" in
+      mw19|coldwar)
+        case ",$allow_protected," in
+          *",$id,"*) ;;
+          *) continue ;;
+        esac ;;
+    esac
     if [ "$owned_known" = 1 ]; then
       owned=no
       for p in $parts; do
@@ -2052,6 +2149,8 @@ store)
   need_steam
   if [ "${2:-}" = "bo7" ]; then
     main=1938090
+  elif [ "${2:-}" = "bo6" ]; then
+    main=4384550
   else
     read -r main _ <<< "$(apps_of "${2:-}")"; [ -n "${main:-}" ] || die "unknown game: ${2:-}"
   fi

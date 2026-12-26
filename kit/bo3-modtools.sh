@@ -33,6 +33,11 @@ kit=$(cd -- "$(dirname -- "$0")" && pwd)
 home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
 . "$kit/tools/migrate.sh"
 . "$kit/tools/configure-ds4.sh"
+if [ -f "$kit/tools/rosetta-hot-pages.sh" ]; then
+  . "$kit/tools/rosetta-hot-pages.sh"
+  sil_rosetta_hot_pages_load_settings "$home/settings.conf"
+  sil_rosetta_hot_pages_resolve other
+fi
 engine="$home/engine"
 export WINEPREFIX="$home/prefix-steam" WINEMSYNC=1 WINEDEBUG=${WINEDEBUG:--all} CX_ROOT="$engine"
 # the same Wine server link as Steam's (steam.sh): one server for the prefix
@@ -153,7 +158,8 @@ start)
     570a756b9f72d4e26769431ea419719cebfbd14c9f1c52ddcd8abd2b61510883 \
     fb6c9d52aefb1180e4c716c52f873929f91e6e0290a6955f23fe69cf7ab85c8d \
     ac720fac925251b1d22065cca7c7f7c73e16d4610edc4ec6c393e3d16f7f4744 \
-    e718898df611dc623e33eb1858994a4647506e3a97db881273e942a1593411f9 || true
+    e718898df611dc623e33eb1858994a4647506e3a97db881273e942a1593411f9 \
+    01261c3e94eb9e0de78aaeca4b1704e7f31e4887a9201c550fcb523f3ce1f2e0 || true
   mt_sync_module winemac.so \
     9e1546c897a168aec2387f771a058a9afae0eea0c392a98339137e6fc464bf9f \
     db3332fdf57b72dda60dfdaf59ef978fdd55a7a7e0596455195b7edbdd4e350a \
@@ -183,7 +189,8 @@ start)
     b5d7d9df4d61caf1c1c1f04b22a26b765c6fb4b5ba529f813bb4a1caa087960d \
     08e935394e5fa2007ae9be5f44d9c5adeb4ea0a57298f2684cfa33f7bda689dd \
     a966a2aa05ce3560242febe51dab9ca931d5e1f0cb11228ea18231fbdb693bc5 \
-    24312ae4de1846aa71d7d6f0df0ecd02d3f4d1c48bd6bae6e2dfc081f14e93ac || true
+    24312ae4de1846aa71d7d6f0df0ecd02d3f4d1c48bd6bae6e2dfc081f14e93ac \
+    61605201fb844ee08a49201a5576acbada102db678eac8fefbf77b8e6a93932f || true
   [ -n "$game" ] && [ -f "$game/BlackOps3.exe" ] || die "Black Ops III is not downloaded in Steam: the Mod Tools need the game"
   [ "$state" = installed ] && [ -n "$tools" ] || die "the Mod Tools are not downloaded yet: press Mod Tools in the Steam Library"
   launcher=bin/modlauncher.exe
@@ -256,6 +263,25 @@ start)
       printf -v "$_mt_pk" '%s' "$_mt_val"
     fi
   done
+  # Read BO3_AUDIO_DEVICE verbatim (preserving spaces, ":", "#", ",", quotes,
+  # trailing "=", and backslashes that appear in real macOS CoreAudio DeviceUIDs).
+  if [ -z "${BO3_AUDIO_DEVICE+x}" ] && [ -f "$home/settings.conf" ]; then
+    _mt_aud_found=0
+    _mt_aud_val=
+    while IFS= read -r _mt_line || [ -n "${_mt_line:-}" ]; do
+      _mt_line=${_mt_line%$'\r'}
+      case "$_mt_line" in *=*) ;; *) continue ;; esac
+      _mt_ak=${_mt_line%%=*}
+      _mt_av=${_mt_line#*=}
+      case "$_mt_ak" in ''|\#*) continue ;; esac
+      _mt_ak=${_mt_ak//[[:space:]]/}
+      if [ "$_mt_ak" = BO3_AUDIO_DEVICE ]; then
+        _mt_aud_val=${_mt_av//$'\r'/}
+        _mt_aud_found=1
+      fi
+    done < "$home/settings.conf"
+    [ "$_mt_aud_found" = 1 ] && BO3_AUDIO_DEVICE=$_mt_aud_val
+  fi
   if [ "${DISPLAY_MODE:-1}" != 0 ] && [ -n "${dw:-}" ] && [ -n "${dh:-}" ]; then
     case "${KEEP_HIDPI:-1}" in 0) mt_keep=0 ;; 2) mt_keep=2 ;; *) mt_keep=1 ;; esac
     read -r _ _ plan_hz _ < <(SIL_KEEP_UNSCALED=$mt_keep "$kit/tools/displaymode" plan "$dw" "$dh" 2> /dev/null || true)
@@ -502,6 +528,29 @@ start)
     export SIL_DXMT_OCCLUSION_GUARD
     mt_occ_env=("__CX_UNIX_SIL_DXMT_OCCLUSION_GUARD=$SIL_DXMT_OCCLUSION_GUARD")
   fi
+  mt_rhp_env=()
+  if [ -n "${SIL_ROSETTA_HOT_PAGES:-}" ]; then
+    mt_rhp_env+=("__CX_UNIX_SIL_ROSETTA_HOT_PAGES=$SIL_ROSETTA_HOT_PAGES")
+  else
+    mt_rhp_env+=(-__CX_UNIX_SIL_ROSETTA_HOT_PAGES)
+  fi
+  if [ -n "${X87_JIT_HOT_PAGES:-}" ]; then
+    mt_rhp_env+=("__CX_UNIX_X87_JIT_HOT_PAGES=$X87_JIT_HOT_PAGES")
+  else
+    mt_rhp_env+=(-__CX_UNIX_X87_JIT_HOT_PAGES)
+  fi
+  unset SIL_AUDIO_OUTPUT_UID SIL_AUDIO_FOLLOW_DEFAULT __CX_UNIX_SIL_AUDIO_OUTPUT_UID __CX_UNIX_SIL_AUDIO_FOLLOW_DEFAULT
+  _mt_audio_uid=${BO3_AUDIO_DEVICE:-}
+  _mt_audio_uid=${_mt_audio_uid//$'\r'/}
+  _mt_audio_uid=${_mt_audio_uid//$'\n'/}
+  _mt_audio_low=$(printf '%s' "$_mt_audio_uid" | tr '[:upper:]' '[:lower:]')
+  if [ -n "$_mt_audio_uid" ] && [ "$_mt_audio_low" != auto ] && [ "$_mt_audio_low" != default ]; then
+    export SIL_AUDIO_OUTPUT_UID="$_mt_audio_uid"
+    mt_audio_env=("__CX_UNIX_SIL_AUDIO_OUTPUT_UID=$_mt_audio_uid" -__CX_UNIX_SIL_AUDIO_FOLLOW_DEFAULT)
+  else
+    export SIL_AUDIO_FOLLOW_DEFAULT=1
+    mt_audio_env=(-__CX_UNIX_SIL_AUDIO_OUTPUT_UID __CX_UNIX_SIL_AUDIO_FOLLOW_DEFAULT=1)
+  fi
   mt_ml_mode="${WINE_MAC_MOUSELOOK:-2}"
   export WINE_MAC_MOUSELOOK="$mt_ml_mode"
   ov='HKEY_CURRENT_USER\Software\Wine\AppDefaults'
@@ -511,8 +560,9 @@ start)
              "TA_GAME_PATH=$root" "TA_TOOLS_PATH=$root" "TA_LOCAL_ASSET_CACHE=${root}share\\assetconvert\\" \
              CX_GRAPHICS_BACKEND=dxmt "DXMT_CONFIG=$dxmt" -__CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR \
              -DXMT_SHADER_CACHE_PATH -DXMT_METALFX_SPATIAL_SWAPCHAIN \
-             "__CX_UNIX_WINE_MAC_MOUSELOOK=$mt_ml_mode" "${mt_occ_env[@]}" \
-             "${hide_env[@]}" \
+             "__CX_UNIX_WINE_MAC_MOUSELOOK=$mt_ml_mode" "${mt_occ_env[@]}" "${mt_rhp_env[@]}" \
+             "${hide_env[@]}" "${mt_audio_env[@]}" \
+             '[HKEY_CURRENT_USER\Software\Wine\Drivers\winecoreaudio.drv]' -DefaultOutput -DefaultVoiceOutput \
              "[$ov\\Radiant_modtools.exe\\DllOverrides]" msvcr110=native,builtin msvcp110=native,builtin \
                windowscodecs=native,builtin dbghelp=native,builtin "d3d11=$mt_radiant_d3d11" \
              "[$ov\\asseteditor_modtools.exe\\DllOverrides]" msvcr110=native,builtin msvcp110=native,builtin \

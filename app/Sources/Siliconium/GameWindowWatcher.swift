@@ -11,9 +11,11 @@ struct GameWindowTarget {
     var isIW8 = false
     var isBO7Kronos = false
     var isMW19Native = false
+    var isIWDX12 = false
     var isMW4CrossArch = false
     var isBO6CrossArch = false
     var isColdWarCrossArch = false
+    var isCOD3 = false
     var acceptsFullscreenWindows = false
     /// Call of Duty / United Offensive / Call of Duty 2 / WWII (Steam, campaign and multiplayer): their
     /// fullscreen window sits at a raised level (21; CoD2 captured: shielding
@@ -39,7 +41,7 @@ struct GameWindowTarget {
         case .iw7mod: .init(executable: "iw7-mod.exe", acceptsFullscreenWindows: true)
         case .horizonmw: .init(executable: "hmw-mod.exe", acceptsFullscreenWindows: true)
         case .iw8mod: .init(executable: "ModernWarfare.exe", isIW8: true, acceptsFullscreenWindows: true, acceptsRaisedWindows: true)
-        case .plutonium, .ownFiles, .t9mod, .alterware: .init(executable: "")
+        case .plutonium, .ownFiles, .t9mod, .t10mod, .kronos, .alterware: .init(executable: "")
         }
     }
 
@@ -75,7 +77,7 @@ struct GameWindowTarget {
         return consoles
     }
 
-    func visiblePID(excludingConsoles existingConsoles: Set<CGWindowID>) async -> Int32? {
+    func visiblePID(excludingConsoles existingConsoles: Set<CGWindowID>, launchPID: Int32? = nil) async -> Int32? {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         let visibleWindows = windows.filter { window in
@@ -84,6 +86,14 @@ struct GameWindowTarget {
                   (acceptsRaisedWindows && layer > 0),
                   let bounds = window[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
             return (bounds["Width"] ?? 0) >= 300 && (bounds["Height"] ?? 0) >= 170
+        }
+        // cod3.sh execs either runtime in place. Ignore unrelated game,
+        // compiler and emulator windows throughout setup and play.
+        if isCOD3 {
+            guard let launchPID, launchPID > 1, visibleWindows.contains(where: {
+                ($0[kCGWindowOwnerPID as String] as? Int32) == launchPID
+            }) else { return nil }
+            return launchPID
         }
         // The URI can open Plutonium's console before the game renderer.
         if let plutoniumMode {
@@ -163,7 +173,9 @@ struct GameWindowTarget {
                     let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
                     guard parts.count == 2, let pid = Int32(parts[0]),
                           let name = parts[1].lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { continue }
-                    if name == "sp24-cod.exe" { return pid }
+                    if ["sp24-cod.exe", "t10-mod.exe", "cod-cod24.exe", "cod24-cod.exe", "mp24-cod.exe", "cod.exe"].contains(String(name)) {
+                        return pid
+                    }
                 }
             }
             return nil
@@ -184,6 +196,26 @@ struct GameWindowTarget {
                     guard parts.count == 2, let pid = Int32(parts[0]),
                           let name = parts[1].lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { continue }
                     if name == "blackopscoldwar.exe" { return pid }
+                }
+            }
+            return nil
+        }
+        if isIWDX12 {
+            let largeOwners = Set(visibleWindows.compactMap { window -> Int32? in
+                guard let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                      (bounds["Width"] ?? 0) >= 1000,
+                      (bounds["Height"] ?? 0) >= 600 else { return nil }
+                return window[kCGWindowOwnerPID as String] as? Int32
+            })
+            if !largeOwners.isEmpty {
+                let ids = largeOwners.map(String.init).joined(separator: ",")
+                for line in Self.ps(["-ww", "-p", ids, "-o", "pid=,comm="]).split(separator: "\n") {
+                    let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                    guard parts.count == 2, let pid = Int32(parts[0]),
+                          let name = parts[1].lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { continue }
+                    if ["sp22-cod.exe", "cod22-cod.exe", "sp23-cod.exe", "cod23-cod.exe", "vanguard.exe", "cod.exe"].contains(String(name)) {
+                        return pid
+                    }
                 }
             }
             return nil
@@ -234,11 +266,13 @@ struct GameWindowTarget {
             guard let pid = Self.bootstrapperPID(mode) else { return nil }
             return (pid, "plutonium-bootstrapper-win32.exe")
         }
-        if isBO7Kronos || isBOIII || isIW8 {
+        if isCOD3 || isBO7Kronos || isBOIII || isIW8 {
             let command = Self.ps(["-ww", "-p", String(windowPID), "-o", "comm="])
-            guard let name = command.trimmingCharacters(in: .whitespacesAndNewlines)
-                .split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { return nil }
-            return (windowPID, String(name))
+            if let name = command.trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(whereSeparator: { $0 == "/" || $0 == "\\" }).last, !name.isEmpty {
+                return (windowPID, String(name))
+            }
+            return isCOD3 ? (windowPID, executable) : nil
         }
         return (windowPID, executable)
     }
@@ -479,6 +513,10 @@ struct Settings: Equatable, Sendable {
     /// so a fallback in-memory Settings never overwrites unrelated disk settings.
     var preserveDiskOnSave = false
 
+    static func preservesRawWhitespace(forKey key: String) -> Bool {
+        key.hasSuffix("_DIR") || key.hasSuffix("_AUDIO_DEVICE") || key.hasSuffix("_AUDIO_DEVICE_NAME")
+    }
+
     static func load(from url: URL = Paths.settings) throws -> Settings {
         var st = stat()
         if lstat(url.path, &st) != 0 {
@@ -502,13 +540,18 @@ struct Settings: Equatable, Sendable {
             throw SettingsLoadError.invalidUTF8
         }
         var s = Settings()
-        for line in text.split(separator: "\n") {
-            // Only leading blanks go: a folder's name can end in a space ("CoD ").
+        for rawLine in text.unicodeScalars.split(separator: "\n") {
+            var lineScalars = rawLine
+            while lineScalars.last == "\r" {
+                lineScalars = lineScalars.dropLast()
+            }
+            let line = Substring(lineScalars)
+            // Only leading blanks go: a folder's name or CoreAudio UID can end in a space.
             let l = line.drop { $0 == " " || $0 == "\t" }
             guard !l.hasPrefix("#"), let eq = l.firstIndex(of: "=") else { continue }
             let key = l[..<eq].trimmingCharacters(in: .whitespaces)
             var value = String(l[l.index(after: eq)...])
-            if !key.hasSuffix("_DIR") { value = value.trimmingCharacters(in: .whitespaces) }
+            if !Self.preservesRawWhitespace(forKey: key) { value = value.trimmingCharacters(in: .whitespaces) }
             s.values[key] = value
         }
         return s
@@ -523,7 +566,7 @@ struct Settings: Equatable, Sendable {
         while start <= data.endIndex {
             let end = data[start...].firstIndex(of: 0x0A) ?? data.endIndex
             var lineEnd = end
-            if lineEnd > start && data[data.index(before: lineEnd)] == 0x0D {
+            while lineEnd > start && data[data.index(before: lineEnd)] == 0x0D {
                 lineEnd = data.index(before: lineEnd)
             }
             if lineEnd > start, let line = String(data: data[start..<lineEnd], encoding: .utf8) {
@@ -532,7 +575,7 @@ struct Settings: Equatable, Sendable {
                     let key = l[..<eq].trimmingCharacters(in: .whitespaces)
                     if key == targetKey {
                         var value = String(l[l.index(after: eq)...])
-                        if !key.hasSuffix("_DIR") { value = value.trimmingCharacters(in: .whitespaces) }
+                        if !Self.preservesRawWhitespace(forKey: key) { value = value.trimmingCharacters(in: .whitespaces) }
                         found = value
                     }
                 }
@@ -546,7 +589,12 @@ struct Settings: Equatable, Sendable {
     func save(to url: URL = Paths.settings) {
         guard !preserveDiskOnSave else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let body = values.keys.sorted().map { "\($0)=\(values[$0]!)" }.joined(separator: "\n")
+        let body = values.keys.sorted().map { key in
+            let safe = values[key]!
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+            return "\(key)=\(safe)"
+        }.joined(separator: "\n")
         try? ("# Siliconium settings (written by the app)\n" + body + "\n")
             .write(to: url, atomically: true, encoding: .utf8)
     }

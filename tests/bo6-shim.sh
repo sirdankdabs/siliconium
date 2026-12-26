@@ -11,6 +11,10 @@ src_c="$kit/tools/bo6-crossarch-nop.c"
 src_s="$kit/tools/bo6-crossarch-tramp.S"
 src_reflex_c="$kit/tools/dx12-reflex-sleep.c"
 src_reflex_m="$kit/tools/dx12-reflex-metal4-arm64.m"
+src_oodle_dir="$kit/tools/oodle-arm64"
+src_oodle_c="$src_oodle_dir/kraken_arm64.c"
+src_oodle_huff_s="$src_oodle_dir/kraken_huff6_arm64.S"
+src_oodle_tramp_s="$src_oodle_dir/oodle_arm64_tramp.S"
 abi_sh="$kit/tools/bo6-crossarch-abi.sh"
 dylib="$kit/payload/bo6/libbo6-crossarch-arm64.dylib"
 dylib_dx12_reflex="$kit/payload/dx12/libdx12-reflex-sleep-arm64.dylib"
@@ -22,7 +26,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "PASS: $*"; }
 
 # 1. Presence & shell syntax
-for f in "$src_c" "$src_s" "$src_reflex_c" "$src_reflex_m" "$abi_sh" "$dylib"; do
+for f in "$src_c" "$src_s" "$src_reflex_c" "$src_reflex_m" "$src_oodle_c" "$src_oodle_huff_s" "$src_oodle_tramp_s" "$abi_sh" "$dylib"; do
   [ -f "$f" ] || fail "missing artifact: $f"
 done
 /bin/bash -n "$abi_sh" || fail "bash -n failed on $abi_sh"
@@ -65,34 +69,42 @@ if strings -a "$dylib" | grep -E "$bad_path_re"; then
 fi
 pass "dylib binary gates (arm64, minos 15.0, @rpath install_name, weak Metal, zero hard MTL4/MAP_JIT, Inv #13 exports, zero foreign exes/paths, strict codesign)"
 
-# 3. Clean recompile verification with exact build-app.sh flags + Reflex static W^X object gate
+# 3. Clean recompile verification with exact build-app.sh flags + Reflex & Oodle static W^X object gate
 rebuilt="$tmp/libbo6-crossarch-arm64.dylib"
 clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 \
   -mmacosx-version-min=15.0 \
   -DSIL_BO6_EMBEDDED_REFLEX=1 \
+  -DSIL_BO6_EMBEDDED_OODLE=1 \
+  -I"$src_oodle_dir" \
   -fmacro-prefix-map="$root=." \
   -fdebug-prefix-map="$root=." \
   -install_name "@rpath/libbo6-crossarch-arm64.dylib" \
   -weak_framework Metal -framework Foundation \
-  -o "$rebuilt" "$src_c" "$src_s" "$src_reflex_c" "$src_reflex_m"
+  -o "$rebuilt" "$src_c" "$src_s" "$src_reflex_c" "$src_reflex_m" \
+  "$src_oodle_c" "$src_oodle_huff_s" "$src_oodle_tramp_s"
 codesign -fs - "$rebuilt" >/dev/null 2>&1
 lipo -verify_arch arm64 "$rebuilt" || fail "rebuilt dylib not arm64"
 codesign --verify --strict "$rebuilt" || fail "rebuilt dylib codesign failed"
 if strings -a "$rebuilt" | grep -E "$bad_path_re"; then
   fail "rebuilt dylib leaked host path string"
 fi
-# Verify Reflex JIT v2 translation units + static trampolines are 100% pure static W^X (zero mmap/mprotect/MAP_JIT/hard MTL4)
+# Verify Reflex JIT v2 + Oodle ARM64 translation units + static trampolines are 100% pure static W^X (zero mmap/mprotect/MAP_JIT/hard MTL4)
 clang -O2 -Wall -Wextra -Werror -c -arch arm64 -mmacosx-version-min=15.0 -DSIL_BO6_EMBEDDED_REFLEX=1 \
   -o "$tmp/bo6_reflex.o" "$src_reflex_c"
 clang -O2 -Wall -Wextra -Werror -c -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 -DSIL_BO6_EMBEDDED_REFLEX=1 \
   -o "$tmp/bo6_reflex_m4.o" "$src_reflex_m"
 clang -c -arch arm64 -mmacosx-version-min=15.0 -o "$tmp/bo6_tramp.o" "$src_s"
-for obj in "$tmp/bo6_reflex.o" "$tmp/bo6_reflex_m4.o" "$tmp/bo6_tramp.o"; do
+clang -O2 -Wall -Wextra -Werror -c -arch arm64 -mmacosx-version-min=15.0 -I"$src_oodle_dir" \
+  -o "$tmp/bo6_oodle_kraken.o" "$src_oodle_c"
+clang -c -arch arm64 -mmacosx-version-min=15.0 -o "$tmp/bo6_oodle_huff6.o" "$src_oodle_huff_s"
+clang -c -arch arm64 -mmacosx-version-min=15.0 -o "$tmp/bo6_oodle_tramp.o" "$src_oodle_tramp_s"
+for obj in "$tmp/bo6_reflex.o" "$tmp/bo6_reflex_m4.o" "$tmp/bo6_tramp.o" \
+           "$tmp/bo6_oodle_kraken.o" "$tmp/bo6_oodle_huff6.o" "$tmp/bo6_oodle_tramp.o"; do
   if nm -u "$obj" | grep -qE '(^|[[:space:]])_(mmap|mprotect|munmap|pthread_jit_write_protect)($|[[:space:]])|MAP_JIT|OBJC_CLASS_\$_MTL4'; then
-    fail "Reflex object $(basename "$obj") contains forbidden dynamic-JIT/mmap/mprotect/MTL4 import"
+    fail "Static W^X object $(basename "$obj") contains forbidden dynamic-JIT/mmap/mprotect/MTL4 import"
   fi
 done
-pass "source compiles cleanly with -Wall -Wextra -Werror (exact build-app.sh flags) and pure static W^X Reflex units"
+pass "source compiles cleanly with -Wall -Wextra -Werror (exact build-app.sh flags) and pure static W^X Reflex+Oodle units"
 
 # 4. Static source code audit
 # 4a. Strictly scoped to sp24-cod.exe and no Cold War / MW4 exe targets
@@ -128,16 +140,27 @@ for sym in \
   'BO6_CA_UNWIND_FIX' \
   'BO6_REFLEX_SLEEP' \
   'SIL_BO6_CA_ABI' \
+  'SIL_CROSSARCH_ABI' \
+  'SIL_CROSSARCH_EXE' \
   'gptk4b4' \
   'BO6_CA_SP_ALIGN' \
   'BO6_CA_FS_PROMOTE' \
   'BO6_CA_SINGLE_STEP' \
+  'SIL_CROSSARCH_DRV_HOST' \
+  'SIL_CROSSARCH_RWX_ELIDE' \
+  'SIL_CROSSARCH_ALIGN_FAST' \
+  'SIL_CROSSARCH_ALIGN_JIT' \
+  'BO6_CA_DR_EMUL' \
+  'BO6_CA_RING0_EMUL' \
+  'g_tls_x86_dr' \
+  'g_rwx_pages' \
+  'bo6_nt_protect_vm_c' \
   'BO6_SKIP_TESS'; do
   grep -q "$sym" "$src_c" || fail "missing required control/gate '$sym' in $src_c"
 done
 
 # 4d. Helper/non-target process exclusions & Reflex JIT v2 kill-switches
-for reject_proc in codCrashHandler bootstrapper winedevice wineboot services regedit sc.exe conhost WerFault; do
+for reject_proc in codCrashHandler CrashLogsGenerator bootstrapper winedevice wineboot services regedit sc.exe conhost WerFault; do
   grep -qi "$reject_proc" "$src_c" || fail "expected explicit process exclusion or strict sp24-cod.exe check for $reject_proc"
 done
 for rfx_ctl in \
@@ -294,6 +317,7 @@ int main(int argc, char **argv) {
         rv = fn();
     }
     int ss_hook = -1;
+    int drv_host = -1;
     const char *cafw = getenv("FAKE_CAFW_PATH");
     if (cafw) {
         void *h = dlopen(cafw, RTLD_NOW);
@@ -301,8 +325,11 @@ int main(int argc, char **argv) {
         void **sym = (void **)dlsym(RTLD_DEFAULT, "g_bo6_orig_x86_resume");
         if (!sym) { fprintf(stderr, "dlsym g_bo6_orig_x86_resume failed\n"); return 5; }
         ss_hook = (*sym != NULL) ? 1 : 0;
+        int *dh = (int *)dlsym(RTLD_DEFAULT, "g_bo6_is_drv_host");
+        if (dh) drv_host = *dh;
     }
-    printf("PROBE_OK argc=%d hull=0x%llx ss_hook=%d\n", argc, (unsigned long long)rv, ss_hook);
+    printf("PROBE_OK argc=%d hull=0x%llx ss_hook=%d drv_host=%d\n",
+           argc, (unsigned long long)rv, ss_hook, drv_host);
     return 0;
 }
 EOF
@@ -395,7 +422,62 @@ out=$(FAKE_CAFW_PATH="$tmp/CrossArchitecture.framework" DYLD_INSERT_LIBRARIES="$
   "$tmp/probe" 'C:\bo6\sp24\sp24-cod.exe' 2>&1)
 echo "$out" | grep -q 'PROBE_OK .* ss_hook=0' || fail "kill switch BO6_CROSSARCH_NOP=0 did not disable single-step: $out"
 
-pass "dynamic injection smoke tests (CompileHull, strict basename scoping, single-step default-ON under gptk4b4 + =0 opt-out + non-gptk4b4 OFF)"
+# 5e-ext. SIL_CROSSARCH_EXE env opt-in (strictly opt-in; default remains sp24-cod.exe only;
+#         helper/crash-handler exclusions always override SIL_CROSSARCH_EXE)
+for ext_exe in 'C:\mwiii\sp23\sp23-cod.exe' 'C:\mwiii\cod23-cod.exe'; do
+  out=$(FAKE_D3DM_PATH="$tmp/D3DMetal.framework" FAKE_CAFW_PATH="$tmp/CrossArchitecture.framework" \
+    DYLD_INSERT_LIBRARIES="$dylib" BO6_CROSSARCH_NOP=1 BO6_SKIP_TESS=1 SIL_BO6_CA_ABI="gptk4b4" \
+    "$tmp/probe" "$ext_exe" 2>&1)
+  echo "$out" | grep -q 'PROBE_OK .* hull=0x1234 ss_hook=0' || \
+    fail "foreign exe '$ext_exe' activated without SIL_CROSSARCH_EXE: $out"
+
+  out=$(FAKE_D3DM_PATH="$tmp/D3DMetal.framework" FAKE_CAFW_PATH="$tmp/CrossArchitecture.framework" \
+    DYLD_INSERT_LIBRARIES="$dylib" BO6_CROSSARCH_NOP=1 BO6_SKIP_TESS=1 \
+    SIL_CROSSARCH_EXE="sp23-cod.exe, cod23-cod.exe" SIL_CROSSARCH_ABI="gptk4b4" \
+    "$tmp/probe" "$ext_exe" 2>&1)
+  echo "$out" | grep -q 'PROBE_OK .* hull=0x0 ss_hook=1' || \
+    fail "SIL_CROSSARCH_EXE failed to activate on '$ext_exe': $out"
+done
+for blocked in 'C:\mwiii\CrashLogsGenerator.exe' 'C:\mwiii\codCrashHandler.exe' 'C:\mwiii\bootstrapper.exe' 'C:\bo6\sp24\sp24-cod.exe' 'C:\windows\system32\winedevice-ec.exe'; do
+  out=$(FAKE_D3DM_PATH="$tmp/D3DMetal.framework" FAKE_CAFW_PATH="$tmp/CrossArchitecture.framework" \
+    DYLD_INSERT_LIBRARIES="$dylib" BO6_CROSSARCH_NOP=1 BO6_SKIP_TESS=1 \
+    SIL_CROSSARCH_EXE="sp23-cod.exe,cod23-cod.exe,CrashLogsGenerator.exe,codCrashHandler.exe,winedevice-ec.exe" SIL_CROSSARCH_ABI="gptk4b4" \
+    "$tmp/probe" "$blocked" 2>&1)
+  echo "$out" | grep -q 'PROBE_OK .* hull=0x1234 ss_hook=0 drv_host=0' || \
+    fail "SIL_CROSSARCH_EXE falsely activated on excluded/unlisted '$blocked': $out"
+done
+
+# 5e-drv. SIL_CROSSARCH_DRV_HOST=1 opt-in for winedevice-ec.exe / winedevice.exe:
+#         activates driver-host mode (drv_host=1, ss_hook=1 under gptk4b4) while keeping
+#         D3DMetal/CompileHull untouched (hull=0x1234) and rejecting sc.exe/services.exe/cmd.exe
+for drv_exe in 'C:\windows\system32\winedevice-ec.exe' 'C:\windows\system32\winedevice.exe'; do
+  out=$(FAKE_D3DM_PATH="$tmp/D3DMetal.framework" FAKE_CAFW_PATH="$tmp/CrossArchitecture.framework" \
+    DYLD_INSERT_LIBRARIES="$dylib" BO6_CROSSARCH_NOP=1 BO6_SKIP_TESS=1 \
+    SIL_CROSSARCH_DRV_HOST=1 SIL_CROSSARCH_ABI="gptk4b4" \
+    "$tmp/probe" "$drv_exe" 'atvi-geirdriful' 2>&1)
+  echo "$out" | grep -q 'PROBE_OK .* hull=0x1234 ss_hook=1 drv_host=1' || \
+    fail "SIL_CROSSARCH_DRV_HOST=1 failed on '$drv_exe': $out"
+done
+for non_drv in \
+  'C:\windows\system32\sc.exe' \
+  'C:\windows\system32\services.exe' \
+  'C:\windows\system32\not-winedevice.exe' \
+  'C:\windows\system32\winedevice-ec.exe.bak'; do
+  out=$(FAKE_D3DM_PATH="$tmp/D3DMetal.framework" FAKE_CAFW_PATH="$tmp/CrossArchitecture.framework" \
+    DYLD_INSERT_LIBRARIES="$dylib" BO6_CROSSARCH_NOP=1 BO6_SKIP_TESS=1 \
+    SIL_CROSSARCH_DRV_HOST=1 SIL_CROSSARCH_ABI="gptk4b4" \
+    "$tmp/probe" "$non_drv" 2>&1)
+  echo "$out" | grep -q 'PROBE_OK .* hull=0x1234 ss_hook=0 drv_host=0' || \
+    fail "SIL_CROSSARCH_DRV_HOST=1 falsely activated on '$non_drv': $out"
+done
+out=$(FAKE_D3DM_PATH="$tmp/D3DMetal.framework" FAKE_CAFW_PATH="$tmp/CrossArchitecture.framework" \
+  DYLD_INSERT_LIBRARIES="$dylib" BO6_CROSSARCH_NOP=1 BO6_SKIP_TESS=1 \
+  SIL_CROSSARCH_DRV_HOST=1 SIL_CROSSARCH_ABI="gptk4b4" \
+  "$tmp/probe" 'C:\windows\system32\cmd.exe' '/c' 'winedevice-ec.exe' 2>&1)
+echo "$out" | grep -q 'PROBE_OK .* hull=0x1234 ss_hook=0 drv_host=0' || \
+  fail "SIL_CROSSARCH_DRV_HOST=1 falsely activated on cmd.exe wrapper: $out"
+
+pass "dynamic injection smoke tests (CompileHull, strict basename scoping, SIL_CROSSARCH_EXE opt-in, single-step default-ON under gptk4b4 + =0 opt-out + non-gptk4b4 OFF)"
 
 # 5f. Synthetic D3DMetal.framework NvAPI Reflex sleep pacing + Present1 tail fallback tests (Tier A)
 mkdir -p "$tmp/reflex_stub" "$tmp/reflex_nonstub" "$tmp/reflex_pres1_mismatch"
@@ -715,10 +797,20 @@ static int32_t call_present1_with_x18(present1_fn fn, void *sc, uint32_t sync,
 
 static int check_get_status(get_status_fn fn_get, uint64_t sentinel, uint8_t want_ll) {
     NvGetSleepStatusParamsV1 st;
-    memset(&st, 0xaa, sizeof(st));
-    st.version = 0x10088U;
     uint64_t x18_got = 0;
-    if (call_get_with_x18(fn_get, NULL, &st, sentinel, &x18_got) != 0 || x18_got != sentinel) {
+    int32_t rc = -1;
+    /* Plain macOS test processes lack Wine's THREAD_STATE_X18 flag, so XNU can zero x18
+     * on a single timer preemption; retry once only if x18_got == 0 (a real clobber fails
+     * deterministically on both attempts or writes a non-zero value). */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        memset(&st, 0xaa, sizeof(st));
+        st.version = 0x10088U;
+        x18_got = 0;
+        rc = call_get_with_x18(fn_get, NULL, &st, sentinel, &x18_got);
+        if (rc == 0 && x18_got == sentinel) break;
+        if (rc != 0 || x18_got != 0ULL) break;
+    }
+    if (rc != 0 || x18_got != sentinel) {
         fprintf(stderr, "GetSleepStatus rc/x18 failed (x18=0x%llx)\n", (unsigned long long)x18_got);
         return 0;
     }
@@ -785,6 +877,8 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(mode, "pres1_mismatch") == 0) {
+        /* Fault in fn_get trampoline page before x18 sentinel check */
+        if (fn_get(NULL, NULL) != -1) return 26;
         p.bLowLatencyMode = 1;
         p.minimumIntervalUs = 25000U;
         if (fn_set(NULL, &p) != 0) return 26;
@@ -2187,5 +2281,1188 @@ codesign -fs - "$tmp/bo6_m11_unit" >/dev/null 2>&1
 m11_out=$(BO6_CROSSARCH_NOP=0 "$tmp/bo6_m11_unit" 2>&1) || fail "BO6 M11 unit test failed: $m11_out"
 echo "$m11_out" | grep -q 'BO6_M11_UNIT_OK' || fail "BO6 M11 unit missing OK: $m11_out"
 pass "BO6 patch_bytes_with_ops() M11 atomic rollback & RX restore unit tests verified"
+
+# 8. Vanguard/MWIII CrossArch unit tests:
+#    - MOV DR0..DR7 (0F 21/0F 23 incl. REX.B R8..R15, per-thread TLS isolation, CPL=3 user-mode gate)
+#      + ring-0 CR0/CR3/CR4/CR8 & CLI/STI action=4 fast-path
+#    - 16 KB false-sharing page promotion stability (0x1810a4000 Themida alternating code/data queries,
+#      single stderr log, continuous bo6_perm_mprotect_c elision, >64B spread demotion)
+#    - Lock-free ~8 ns ARM64EC NtProtectVirtualMemory 4 KB RWX storm elision + $hybpatch_thunk unwrap
+#      + Windows TEB (x18) preservation + _permission_tracker_query coherence + downgrade invalidation
+cat > "$tmp/bo6_vg_ca_unit.c" <<'EOF'
+#include "kit/tools/bo6-crossarch-nop.c"
+#include <assert.h>
+
+static uint8_t  g_mock_x86_ctx[0x480];
+static int      g_mock_to_arm_calls = 0;
+static uint32_t g_mock_perm_prot = 7U;
+static uint32_t g_mock_perm_valid = 1U;
+static int      g_mock_mprot_calls = 0;
+static int      g_mock_orig_pvm_calls = 0;
+static uint64_t g_mock_orig_pvm_seen_x18 = 0;
+
+typedef struct {
+    uint8_t  pad[0x200];
+    uint32_t free_mask;
+    uint32_t emitted[32];
+    int      count;
+} MockCaAsmBuf;
+
+static void mock_ca_emit_u32(void *buf_v, uint32_t insn)
+{
+    MockCaAsmBuf *b = (MockCaAsmBuf *)buf_v;
+    assert(b->count < 32);
+    b->emitted[b->count++] = insn;
+}
+
+static int mock_orig_det(uint32_t t, void *c, void *e)
+{
+    (void)t; (void)c; (void)e;
+    return 1; /* DeliverGuestException */
+}
+
+static void mock_to_x86(uint32_t t, void *c, void *e, void *x)
+{
+    (void)t; (void)c; (void)e;
+    memcpy(x, g_mock_x86_ctx, sizeof(g_mock_x86_ctx));
+}
+
+static void mock_to_arm(uint32_t t, void *c, void *x, void *e)
+{
+    (void)t; (void)c; (void)e;
+    memcpy(g_mock_x86_ctx, x, sizeof(g_mock_x86_ctx));
+    g_mock_to_arm_calls++;
+}
+
+static void mock_perm_mprotect(uint64_t a, uint64_t l, int p)
+{
+    (void)a; (void)l; (void)p;
+    g_mock_mprot_calls++;
+}
+
+/* Matches C++ sret ABI invoked via bo6_call_orig_perm_query (result pointer in x8) */
+__attribute__((noinline))
+static void mock_perm_query_sret(uint64_t addr, uint32_t check_host)
+{
+    PermResult *out_x8 = NULL;
+    __asm__ volatile("mov %0, x8" : "=r"(out_x8));
+    (void)check_host;
+    out_x8->valid = g_mock_perm_valid;
+    out_x8->prot  = g_mock_perm_prot;
+    out_x8->start = addr & ~0xFFFULL;
+    out_x8->end   = (addr & ~0xFFFULL) + 0x1000ULL;
+}
+
+static uint32_t mock_orig_nt_protect_vm(void *proc, void **addr_p, size_t *sz_p,
+                                        uint32_t new_prot, uint32_t *old_p)
+{
+    uint64_t cur_x18 = 0;
+    __asm__ volatile("mov %0, x18" : "=r"(cur_x18));
+    g_mock_orig_pvm_seen_x18 = cur_x18;
+    g_mock_orig_pvm_calls++;
+    (void)proc;
+    uint64_t a = (uint64_t)(uintptr_t)*addr_p;
+    uint64_t s = (uint64_t)*sz_p;
+    uint64_t b4 = a & ~0xFFFULL;
+    uint64_t e4 = (a + s + 0xFFFULL) & ~0xFFFULL;
+    *addr_p = (void *)(uintptr_t)b4;
+    *sz_p   = (size_t)(e4 - b4);
+    *old_p  = (new_prot == 0x40U) ? 0x20U : 0x40U;
+    g_mock_perm_valid = 1U;
+    g_mock_perm_prot  = (new_prot == 0x40U) ? 7U : 5U;
+    return 0U;
+}
+
+static uint32_t call_pvm_tramp_with_x18(void *proc, void **addr_p, size_t *sz_p,
+                                        uint32_t new_prot, uint32_t *old_p,
+                                        uint64_t sent_x18, uint64_t *after_x18)
+{
+    register uint64_t r0 __asm__("x0") = (uint64_t)(uintptr_t)proc;
+    register uint64_t r1 __asm__("x1") = (uint64_t)(uintptr_t)addr_p;
+    register uint64_t r2 __asm__("x2") = (uint64_t)(uintptr_t)sz_p;
+    register uint64_t r3 __asm__("x3") = (uint64_t)new_prot;
+    register uint64_t r4 __asm__("x4") = (uint64_t)(uintptr_t)old_p;
+    void *fn = (void *)&bo6_nt_protect_vm_tramp;
+    uint64_t sv = 0, gt = 0;
+    __asm__ volatile(
+        "mov %[sv], x18\n"
+        "mov x18, %[sn]\n"
+        "blr %[fn]\n"
+        "mov %[gt], x18\n"
+        "mov x18, %[sv]\n"
+        : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), [sv]"=&r"(sv), [gt]"=&r"(gt)
+        : [fn]"r"(fn), [sn]"r"(sent_x18)
+        : "x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","x30","memory","cc"
+    );
+    *after_x18 = gt;
+    return (uint32_t)r0;
+}
+
+static void *dr_tls_worker(void *arg)
+{
+    (void)arg;
+    uint8_t ctx[0x480];
+    memset(ctx, 0, sizeof(ctx));
+    const uint8_t rd_dr1[3] = { 0x0F, 0x21, 0xC8 }; /* mov rax, dr1 */
+    const uint8_t rd_dr7[3] = { 0x0F, 0x21, 0xF8 }; /* mov rax, dr7 */
+    int is_r0 = -1;
+    uint64_t v = 0xdeadbeefULL;
+    memcpy(ctx + 0x18, &v, 8);
+    assert(emulate_dr_or_ring0_insn(rd_dr1, 3, ctx, 1, 1, &is_r0) == 3 && is_r0 == 0);
+    memcpy(&v, ctx + 0x18, 8);
+    assert(v == 0ULL); /* Thread A's DR1 must NOT leak into Thread B */
+    assert(emulate_dr_or_ring0_insn(rd_dr7, 3, ctx, 1, 1, &is_r0) == 3 && is_r0 == 0);
+    memcpy(&v, ctx + 0x18, 8);
+    assert(v == 0x400ULL && (v & 0xAAULL) == 0ULL);
+    return (void *)1;
+}
+
+int main(void)
+{
+    /* --- Test A: MOV DR0..DR7 + REX.B R8..R15 + Ring-0 CRn/CLI/STI via my_determine_action --- */
+    g_orig_determine_action = mock_orig_det;
+    g_orig_convert_to_x86   = mock_to_x86;
+    g_orig_convert_to_arm   = mock_to_arm;
+
+    uint8_t code_buf[64] __attribute__((aligned(16))) = {
+        0x0F, 0x21, 0xF8,       /* +0:  mov rax, dr7 (expect default 0x400, al & 0xaa == 0) */
+        0x0F, 0x23, 0xC1,       /* +3:  mov dr0, rcx */
+        0x48, 0x0F, 0x23, 0xC8, /* +6:  mov dr1, rax */
+        0x41, 0x0F, 0x23, 0xD4, /* +10: mov dr2, r12 */
+        0x41, 0x0F, 0x21, 0xCF, /* +14: mov r15, dr1 */
+        0x41, 0x0F, 0x21, 0xD5, /* +18: mov r13, dr2 */
+        0x0F, 0x21, 0xC2,       /* +22: mov rdx, dr0 */
+        0x44, 0x0F, 0x21, 0xC0, /* +25: invalid REX.R DR8 -> must NOT emulate (action=1) */
+        0xFA,                   /* +29: cli */
+        0xFB,                   /* +30: sti */
+        0x0F, 0x20, 0xC0,       /* +31: mov rax, cr0 */
+        0x0F, 0x20, 0xE1,       /* +34: mov rcx, cr4 */
+        0x44, 0x0F, 0x22, 0xC0  /* +37: mov cr8, rax */
+    };
+    uint32_t exc_info[12];
+    memset(exc_info, 0, sizeof(exc_info));
+    exc_info[0] = 6U; /* SIGTRAP / JIT BRK */
+
+    /* 1. In CPL=3 user-mode default (g_dr_emul_enabled=0), 0F 21 F8 MUST pass through (action=1) */
+    g_dr_emul_enabled = 0;
+    g_ring0_emul_enabled = 0;
+    memset(g_mock_x86_ctx, 0, sizeof(g_mock_x86_ctx));
+    uint64_t rip = (uint64_t)(uintptr_t)&code_buf[0];
+    uint32_t x86_exc = 1U;
+    memcpy(g_mock_x86_ctx + 0x00, &x86_exc, 4);
+    memcpy(g_mock_x86_ctx + 0x98, &rip, 8);
+    assert(my_determine_action(1, (void *)0x1, exc_info) == 1);
+
+    /* 2. In CPL=0 driver-host mode (g_dr_emul_enabled=1, g_ring0_emul_enabled=1): */
+    g_dr_emul_enabled = 1;
+    g_ring0_emul_enabled = 1;
+    uint64_t v_rcx = 0x1122334455667788ULL;
+    uint64_t v_r12 = 0xCAFEBABEDEADBEEFULL;
+    memcpy(g_mock_x86_ctx + 0x28, &v_rcx, 8); /* RCX */
+    memcpy(g_mock_x86_ctx + 0x78, &v_r12, 8); /* R12 */
+
+    /* +0: mov rax, dr7 -> RAX = 0x400 */
+    assert(my_determine_action(1, (void *)0x1, exc_info) == 4);
+    uint64_t got_rax = 0, got_rip = 0;
+    memcpy(&got_rax, g_mock_x86_ctx + 0x18, 8);
+    memcpy(&got_rip, g_mock_x86_ctx + 0x98, 8);
+    assert(got_rax == 0x400ULL && (got_rax & 0xAAULL) == 0ULL);
+    assert(got_rip == (uint64_t)(uintptr_t)&code_buf[3]);
+
+    /* Set RAX = 0xDDC1904C00000001 for Arxan CFF key -> +3 mov dr0,rcx; +6 mov dr1,rax; +10 mov dr2,r12; +14 mov r15,dr1; +18 mov r13,dr2; +22 mov rdx,dr0 */
+    uint64_t cff_key = 0xDDC1904C00000001ULL;
+    memcpy(g_mock_x86_ctx + 0x18, &cff_key, 8);
+    for (int step = 0; step < 6; step++) {
+        assert(my_determine_action(1, (void *)0x1, exc_info) == 4);
+    }
+    uint64_t got_r15 = 0, got_r13 = 0, got_rdx = 0;
+    memcpy(&got_r15, g_mock_x86_ctx + 0x90, 8);
+    memcpy(&got_r13, g_mock_x86_ctx + 0x80, 8);
+    memcpy(&got_rdx, g_mock_x86_ctx + 0x30, 8);
+    memcpy(&got_rip, g_mock_x86_ctx + 0x98, 8);
+    assert(got_r15 == cff_key);
+    assert(got_r13 == v_r12);
+    assert(got_rdx == v_rcx);
+    assert(got_rip == (uint64_t)(uintptr_t)&code_buf[25]);
+
+    /* +25: REX.R DR8 must return action=1 (#UD) */
+    assert(my_determine_action(1, (void *)0x1, exc_info) == 1);
+
+    /* +29..+37: CLI, STI, MOV RAX,CR0, MOV RCX,CR4, MOV CR8,RAX */
+    rip = (uint64_t)(uintptr_t)&code_buf[29];
+    memcpy(g_mock_x86_ctx + 0x98, &rip, 8);
+    for (int step = 0; step < 5; step++) {
+        assert(my_determine_action(1, (void *)0x1, exc_info) == 4);
+    }
+    memcpy(&got_rax, g_mock_x86_ctx + 0x18, 8);
+    memcpy(&v_rcx,   g_mock_x86_ctx + 0x28, 8);
+    memcpy(&got_rip, g_mock_x86_ctx + 0x98, 8);
+    assert(got_rax == 0x80050033ULL);
+    assert(v_rcx   == 0x001506F8ULL);
+    assert(got_rip == (uint64_t)(uintptr_t)&code_buf[41]);
+    assert(atomic_load(&g_bo6_dr_emul_hits) == 7ULL);
+    assert(atomic_load(&g_bo6_ring0_emul_hits) == 5ULL);
+
+    /* Verify per-thread TLS isolation */
+    pthread_t th;
+    void *tres = NULL;
+    assert(pthread_create(&th, NULL, dr_tls_worker, NULL) == 0);
+    assert(pthread_join(th, &tres) == 0 && tres == (void *)1);
+
+    /* --- Test B: 16 KB False-Sharing Promotion Stability (0x1810a4000 Themida VM page) --- */
+    g_fs_promote_enabled = 1;
+    g_shadow_ff25_enabled = 0;
+    g_orig_perm_query = (void *)&mock_perm_query_sret;
+    g_orig_perm_mprotect = mock_perm_mprotect;
+    g_mock_perm_valid = 1U;
+    g_mock_perm_prot  = 7U; /* RWX */
+
+    const uint64_t pg16k = 0x1810a4000ULL;
+    const uint64_t data_lo = 0x1810a5abdULL;
+    const uint64_t data_hi = 0x1810a5af2ULL;
+    const uint64_t code_pc = 0x1810a5ba1ULL;
+    for (int h = 0; h < 130; h++) {
+        fs_record_write_fault((h & 1) ? data_hi : data_lo);
+    }
+
+    int pfd[2];
+    assert(pipe(pfd) == 0);
+    int saved_err = dup(STDERR_FILENO);
+    assert(saved_err >= 0);
+    assert(dup2(pfd[1], STDERR_FILENO) == STDERR_FILENO);
+
+    for (int iter = 0; iter < 300; iter++) {
+        PermResult pr_code = {0, 0, 0, 0};
+        bo6_perm_query_c(code_pc, &pr_code);
+        assert(pr_code.valid == 1U && pr_code.prot == 5U); /* PROT_WRITE stripped on code */
+
+        PermResult pr_data = {0, 0, 0, 0};
+        bo6_perm_query_c(data_lo + 4ULL, &pr_data);
+        assert(pr_data.valid == 1U && pr_data.prot == 7U); /* PROT_WRITE preserved on data */
+
+        /* Even immediately after a data query, sl->promoted MUST stay 1 so mprotect is elided! */
+        bo6_perm_mprotect_c(pg16k, 0x4000ULL, 5);
+    }
+    assert(g_mock_mprot_calls == 0);
+
+    /* Spreading writes > 64 B must demote sl->promoted -> 0 */
+    fs_record_write_fault(data_lo + 256ULL);
+    PermResult pr_demoted = {0, 0, 0, 0};
+    bo6_perm_query_c(code_pc, &pr_demoted);
+    assert(pr_demoted.prot == 7U);
+    bo6_perm_mprotect_c(pg16k, 0x4000ULL, 5);
+    assert(g_mock_mprot_calls == 1);
+
+    fflush(stderr);
+    assert(dup2(saved_err, STDERR_FILENO) == STDERR_FILENO);
+    close(saved_err);
+    close(pfd[1]);
+    char log_buf[1024];
+    memset(log_buf, 0, sizeof(log_buf));
+    ssize_t nlog = read(pfd[0], log_buf, sizeof(log_buf) - 1);
+    close(pfd[0]);
+    assert(nlog > 0);
+    int log_lines = 0;
+    for (ssize_t k = 0; k < nlog; k++) {
+        if (log_buf[k] == '\n') log_lines++;
+    }
+    assert(log_lines == 1); /* Logged EXACTLY ONCE across 300 alternating code/data queries! */
+
+    /* --- Test C: $hybpatch_thunk unwrap + Lock-Free 4 KB RWX NtProtectVirtualMemory Elision --- */
+    /* 1. Verify resolve_arm64ec_target unwraps exact Wine 12 $hybpatch_thunk -> $hp_target */
+    uint8_t fake_pe[0x30000] __attribute__((aligned(4096)));
+    memset(fake_pe, 0, sizeof(fake_pe));
+    uint64_t fbase = (uint64_t)(uintptr_t)fake_pe;
+    /* Place target at fbase + 0x4e34 and hybpatch_thunk at fbase + 0x1de54 */
+    uint64_t hp_tgt_va = fbase + 0x4e34ULL;
+    uint64_t thunk_va  = fbase + 0x1de54ULL;
+    int64_t  page_diff = (int64_t)((hp_tgt_va & ~0xFFFULL) - ((thunk_va + 0x1cULL) & ~0xFFFULL)) >> 12;
+    uint32_t uimm = (uint32_t)page_diff & 0x1FFFFFU;
+    uint32_t adrp_x9 = 0x90000009U | ((uimm & 3U) << 29) | ((uimm >> 2) << 5);
+    uint32_t add_x9  = 0x91000129U | ((uint32_t)(hp_tgt_va & 0xFFFULL) << 10);
+    uint32_t thunk_words[10] = {
+        0xf81f0ffeU, 0x90000008U, 0x9000000bU, 0x9100016bU, 0xf9405508U,
+        0x9000000aU, 0x9100014aU, adrp_x9, add_x9, 0xd63f0100U
+    };
+    memcpy((void *)(uintptr_t)thunk_va, thunk_words, sizeof(thunk_words));
+    assert(resolve_arm64ec_target(fbase, 0x1de54U, 0, 0) == hp_tgt_va);
+
+    /* 2. Verify NtProtectVirtualMemory 4 KB RWX elision, x18 preservation, and coherence */
+    g_rwx_elide_enabled = 1;
+    g_bo6_nt_protect_vm_orig = (void *)&mock_orig_nt_protect_vm;
+    g_orig_perm_query = (void *)&mock_perm_query_sret;
+    g_mock_orig_pvm_calls = 0;
+    atomic_store(&g_bo6_rwx_elided_total, 0ULL);
+    atomic_store(&g_bo6_rwx_pass_total, 0ULL);
+
+    const uint64_t sent_x18 = 0x1122334455667788ULL;
+    uint64_t got_x18 = 0;
+    void *addr = (void *)(uintptr_t)0x200005123ULL;
+    size_t sz  = 0x200ULL;
+    uint32_t old_prot = 0;
+
+    /* First 4 KB RWX call -> calls orig once, populates cache, preserves x18 inside orig & on return */
+    assert(call_pvm_tramp_with_x18((void *)(intptr_t)-1, &addr, &sz, 0x40U, &old_prot, sent_x18, &got_x18) == 0U);
+    assert(got_x18 == sent_x18 && g_mock_orig_pvm_seen_x18 == sent_x18);
+    assert(g_mock_orig_pvm_calls == 1);
+    assert(addr == (void *)(uintptr_t)0x200005000ULL && sz == 0x1000ULL && old_prot == 0x20U);
+
+    /* Next 500 redundant 4 KB RWX calls -> 100% elided (0 orig calls!), x18 preserved, *old_prot=0x40 */
+    for (int i = 0; i < 500; i++) {
+        addr = (void *)(uintptr_t)(0x200005000ULL + (uint64_t)(i & 0x3FF));
+        sz = 0x400ULL;
+        old_prot = 0;
+        assert(call_pvm_tramp_with_x18((void *)(intptr_t)-1, &addr, &sz, 0x40U, &old_prot, sent_x18, &got_x18) == 0U);
+        assert(got_x18 == sent_x18);
+        assert(addr == (void *)(uintptr_t)0x200005000ULL && sz == 0x1000ULL && old_prot == 0x40U);
+    }
+    assert(g_mock_orig_pvm_calls == 1);
+    assert(atomic_load(&g_bo6_rwx_elided_total) == 500ULL);
+
+    /* Straddling two 4 KB pages (0x200005800 + 0x1000 -> 2 pages): first call misses uncached
+     * 0x200006000 and caches both; second call elides the full 8 KB RWX span! */
+    addr = (void *)(uintptr_t)0x200005800ULL;
+    sz = 0x1000ULL;
+    assert(call_pvm_tramp_with_x18((void *)(intptr_t)-1, &addr, &sz, 0x40U, &old_prot, sent_x18, &got_x18) == 0U);
+    assert(g_mock_orig_pvm_calls == 2 && sz == 0x2000ULL);
+    addr = (void *)(uintptr_t)0x200005800ULL;
+    sz = 0x1000ULL;
+    assert(call_pvm_tramp_with_x18((void *)(intptr_t)-1, &addr, &sz, 0x40U, &old_prot, sent_x18, &got_x18) == 0U);
+    assert(g_mock_orig_pvm_calls == 2 && addr == (void *)(uintptr_t)0x200005000ULL && sz == 0x2000ULL);
+    assert(atomic_load(&g_bo6_rwx_elided_total) == 501ULL);
+
+    /* Simulated VirtualFree / permission_tracker_remove (perm.prot != 7) -> must NOT elide stale entry */
+    g_mock_perm_prot = 0U;
+    g_mock_perm_valid = 0U;
+    addr = (void *)(uintptr_t)0x200005000ULL;
+    sz = 0x1000ULL;
+    assert(call_pvm_tramp_with_x18((void *)(intptr_t)-1, &addr, &sz, 0x40U, &old_prot, sent_x18, &got_x18) == 0U);
+    assert(g_mock_orig_pvm_calls == 3);
+
+    /* Downgrade to PAGE_EXECUTE_READ (0x20) -> invalidates cache so next RWX call invokes orig */
+    addr = (void *)(uintptr_t)0x200005000ULL;
+    sz = 0x1000ULL;
+    assert(call_pvm_tramp_with_x18((void *)(intptr_t)-1, &addr, &sz, 0x20U, &old_prot, sent_x18, &got_x18) == 0U);
+    assert(g_mock_orig_pvm_calls == 4);
+    assert(call_pvm_tramp_with_x18((void *)(intptr_t)-1, &addr, &sz, 0x40U, &old_prot, sent_x18, &got_x18) == 0U);
+    assert(g_mock_orig_pvm_calls == 5);
+    assert(call_pvm_tramp_with_x18((void *)(intptr_t)-1, &addr, &sz, 0x40U, &old_prot, sent_x18, &got_x18) == 0U);
+    assert(g_mock_orig_pvm_calls == 5); /* Re-cached and elided again! */
+    assert(atomic_load(&g_bo6_rwx_elided_total) == 502ULL);
+
+    /* 4. Direct unit tests for bo6_emit_lse_atomic_impl(): invoke the REAL emitter, execute
+     *    its emitted instructions on ALL 16 alignment offsets (0..15) for 16/32/64-bit,
+     *    rs==rt & rs!=rt, zero SIGBUS, NZCV preserved, X29 FP excluded, and passthroughs. */
+    {
+        g_cafw_base = 0x100000000ULL;
+        g_ca_emit_u32 = mock_ca_emit_u32;
+        uint64_t want_ret = g_cafw_base + CAFW_OFF_XCHG_SWP_RET;
+        MockCaAsmBuf mbuf;
+
+        /* Passthrough checks: wrong caller_ret, rn == 31, rn collision, is_swp == 0, opc != 0, X29-only free_mask */
+        memset(&mbuf, 0, sizeof(mbuf));
+        mbuf.free_mask = 0x1fc00000U;
+        bo6_emit_lse_atomic_impl(&mbuf, 3U, 8U, 1U, 0U, 4U, 8U, want_ret + 4ULL);
+        assert(mbuf.count == 1); /* caller mismatch -> single SWPAL */
+
+        memset(&mbuf, 0, sizeof(mbuf));
+        mbuf.free_mask = 0x1fc00000U;
+        bo6_emit_lse_atomic_impl(&mbuf, 3U, 8U, 1U, 0U, 31U, 8U, want_ret);
+        assert(mbuf.count == 1); /* rn == 31 (SP) -> single SWPAL */
+
+        memset(&mbuf, 0, sizeof(mbuf));
+        mbuf.free_mask = (1U << 22); /* ONLY X22 free, and rn == 22 -> MUST NOT collide with rn! */
+        bo6_emit_lse_atomic_impl(&mbuf, 3U, 8U, 1U, 0U, 22U, 8U, want_ret);
+        assert(mbuf.count == 1);
+
+        memset(&mbuf, 0, sizeof(mbuf));
+        mbuf.free_mask = 0x1fc00000U;
+        bo6_emit_lse_atomic_impl(&mbuf, 3U, 8U, 0U, 0U, 4U, 8U, want_ret);
+        assert(mbuf.count == 1); /* is_swp == 0 (LDADD) -> single insn */
+
+        memset(&mbuf, 0, sizeof(mbuf));
+        mbuf.free_mask = 0x20000000U; /* ONLY X29 (FP) free -> MUST NOT allocate X29! */
+        bo6_emit_lse_atomic_impl(&mbuf, 3U, 8U, 1U, 0U, 4U, 8U, want_ret);
+        assert(mbuf.count == 1);
+
+        /* Execute REAL emitted 10-insn sequence across size=1/2/3, both rs==rt and rs!=rt */
+        const uint32_t pairs[2][2] = { {8U, 8U}, {8U, 10U} };
+        for (int p = 0; p < 2; p++) {
+            uint32_t rs = pairs[p][0], rt = pairs[p][1];
+            for (uint32_t size = 1U; size <= 3U; size++) {
+                memset(&mbuf, 0, sizeof(mbuf));
+                mbuf.free_mask = 0x00400000U; /* X22 free */
+                bo6_emit_lse_atomic_impl(&mbuf, size, rs, 1U, 0U, 4U, rt, want_ret);
+                assert(mbuf.count == 10);
+
+                void *pg = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                assert(pg != MAP_FAILED);
+                uint32_t *code = (uint32_t *)pg;
+                int n = 0;
+                code[n++] = 0xf81f0ff6U; /* str x22, [sp, #-16]! */
+                code[n++] = 0xaa0003e4U; /* mov x4, x0 (addr)    */
+                code[n++] = 0xaa0103e8U; /* mov x8, x1 (rs val)  */
+                code[n++] = 0xd280000aU; /* mov x10, #0          */
+                code[n++] = 0xd51b4202U; /* msr nzcv, x2         */
+                for (int k = 0; k < mbuf.count; k++) code[n++] = mbuf.emitted[k];
+                code[n++] = 0xd53b4209U; /* mrs x9, nzcv         */
+                code[n++] = 0xf9000069U; /* str x9, [x3]         */
+                code[n++] = 0xaa0003e0U | (rt << 16); /* mov x0, Xrt */
+                code[n++] = 0xf84107f6U; /* ldr x22, [sp], #16   */
+                code[n++] = 0xd65f03c0U; /* ret                  */
+                assert(mprotect(pg, 0x4000, PROT_READ | PROT_EXEC) == 0);
+                sys_icache_invalidate(pg, 0x4000);
+
+                typedef uint64_t (*swp_test_fn)(void *addr, uint64_t val, uint64_t nzcv_in, uint64_t *nzcv_out);
+                swp_test_fn fn = (swp_test_fn)pg;
+                uint8_t buf[64] __attribute__((aligned(64)));
+                uint64_t mask = (size == 1U) ? 0xFFFFULL : ((size == 2U) ? 0xFFFFFFFFULL : ~0ULL);
+                uint64_t nzcv_pattern = 0xA0000000ULL; /* N=1, Z=0, C=1, V=0 */
+                for (int off = 0; off < 16; off++) {
+                    memset(buf, 0xCC, sizeof(buf));
+                    uint64_t init_v = (0x1122334455667788ULL + (uint64_t)off) & mask;
+                    uint64_t new_v  = (0x99AABBCCDDEEFF01ULL ^ (uint64_t)off) & mask;
+                    memcpy(buf + 16 + off, &init_v, 1U << size);
+                    uint64_t nzcv_out = 0;
+                    uint64_t got_old = fn(buf + 16 + off, new_v, nzcv_pattern, &nzcv_out);
+                    uint64_t got_mem = 0;
+                    memcpy(&got_mem, buf + 16 + off, 1U << size);
+                    assert(got_old == init_v);
+                    assert(got_mem == new_v);
+                    assert(nzcv_out == nzcv_pattern);
+                    assert(buf[16 + off - 1] == 0xCC);
+                    assert(buf[16 + off + (1 << size)] == 0xCC);
+                }
+                munmap(pg, 0x4000);
+            }
+        }
+
+        /* Execute REAL emitted 13-insn stack-bounded sequence for Rn=X22 (MWIII XCHG [RSP+disp], reg)
+         * across size=1/2/3 and ALL 16 alignment offsets [X4+0..15]: zero SIGBUS, NZCV preserved! */
+        for (uint32_t size = 1U; size <= 3U; size++) {
+            memset(&mbuf, 0, sizeof(mbuf));
+            mbuf.free_mask = 0x1fc00000U; /* X22..X28 free; X22 is Rn -> must pick X23! */
+            bo6_emit_lse_atomic_impl(&mbuf, size, 6U, 1U, 0U, 22U, 6U, want_ret);
+            assert(mbuf.count == 13);
+
+            void *pg = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            assert(pg != MAP_FAILED);
+            uint32_t *code = (uint32_t *)pg;
+            int n = 0;
+            code[n++] = 0xa9bf5ff6U; /* stp x22, x23, [sp, #-16]! */
+            code[n++] = 0xaa0003e4U; /* mov x4,  x0 (guest RSP base) */
+            code[n++] = 0xaa0103f6U; /* mov x22, x1 (effective addr = X4 + off) */
+            code[n++] = 0xaa0203e6U; /* mov x6,  x2 (new_val) */
+            code[n++] = 0xd51b4203U; /* msr nzcv, x3 */
+            for (int k = 0; k < mbuf.count; k++) code[n++] = mbuf.emitted[k];
+            code[n++] = 0xd53b4209U; /* mrs x9, nzcv */
+            code[n++] = 0xf90000a9U; /* str x9, [x5] (nzcv_out) */
+            code[n++] = 0xaa0603e0U; /* mov x0, x6 (returned old_val) */
+            code[n++] = 0xa8c15ff6U; /* ldp x22, x23, [sp], #16 */
+            code[n++] = 0xd65f03c0U; /* ret */
+            assert(mprotect(pg, 0x4000, PROT_READ | PROT_EXEC) == 0);
+            sys_icache_invalidate(pg, (size_t)n * 4);
+            typedef uint64_t (*swp22_fn_t)(void *rsp_base, void *addr, uint64_t nv, uint64_t nzcv_in, uint64_t dummy4, uint64_t *nzcv_out);
+            swp22_fn_t fn = (swp22_fn_t)pg;
+
+            uint8_t buf[128] __attribute__((aligned(16)));
+            const uint64_t mask = (size == 3U) ? ~0ULL : ((1ULL << ((1U << size) * 8U)) - 1ULL);
+            const uint64_t nzcv_pattern = 0xA0000000ULL;
+            for (int off = 0; off < 16; off++) {
+                memset(buf, 0xCC, sizeof(buf));
+                uint64_t init_v = (0xCAFEBABE12345678ULL ^ (uint64_t)off) & mask;
+                uint64_t new_v  = (0xDEADBEEF87654321ULL + (uint64_t)off) & mask;
+                memcpy(buf + 16 + off, &init_v, 1U << size);
+                uint64_t nzcv_out = 0;
+                uint64_t got_old = fn(buf + 16, buf + 16 + off, new_v, nzcv_pattern, 0ULL, &nzcv_out) & mask;
+                uint64_t got_mem = 0;
+                memcpy(&got_mem, buf + 16 + off, 1U << size);
+                assert(got_old == init_v);
+                assert(got_mem == new_v);
+                assert(nzcv_out == nzcv_pattern);
+                assert(buf[16 + off - 1] == 0xCC);
+                assert(buf[16 + off + (1 << size)] == 0xCC);
+            }
+            munmap(pg, 0x4000);
+        }
+        g_ca_emit_u32 = NULL;
+    }
+
+    /* 5. Direct unit tests for bo6_try_fast_unaligned_atomic():
+     *    - All 5 classes: CAS (16/32/64), CASP (8B & 16B — no UB shift!), LDOP (LDADD/SWP/LDSMAX),
+     *      LDAR/LDAPR, STLR on 16-byte-straddling addresses
+     *    - Negative crash-safety: PROT_READ, PROT_NONE, PROT_READ|PROT_EXEC, and munmap() after
+     *      prior RW access MUST all return 0 cleanly (zero stale-cache SIGSEGV!). */
+    {
+        g_orig_perm_query = NULL;
+        g_libca_unaligned_lock = NULL;
+        void *rw_pg = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        assert(rw_pg != MAP_FAILED);
+        uint8_t *mem = (uint8_t *)rw_pg;
+        uint32_t insn_slot = 0;
+        uint64_t ss[33];
+        const uint32_t align_esr = 0x90000021U;
+
+        /* 5a. CASAL 64-bit at +14 (straddles 16B boundary): match then mismatch */
+        uint64_t cas_addr = (uint64_t)(uintptr_t)(mem + 14);
+        uint64_t init64 = 0x0123456789ABCDEFULL, repl64 = 0xFEDCBA9876543210ULL;
+        memcpy(mem + 14, &init64, 8);
+        insn_slot = 0xc8e1fc62U; /* casal x1, x2, [x3] */
+        memset(ss, 0, sizeof(ss));
+        ss[1] = init64; ss[2] = repl64; ss[3] = cas_addr; ss[32] = (uint64_t)(uintptr_t)&insn_slot;
+        assert(bo6_try_fast_unaligned_atomic(ss, cas_addr, align_esr) == 1);
+        assert(ss[1] == init64 && ss[32] == (uint64_t)(uintptr_t)&insn_slot + 4ULL);
+        uint64_t mem64 = 0; memcpy(&mem64, mem + 14, 8); assert(mem64 == repl64);
+        /* Mismatch: leaves memory unchanged, writes current mem into x1 */
+        ss[1] = 0x42ULL; ss[2] = 0x99ULL; ss[32] = (uint64_t)(uintptr_t)&insn_slot;
+        assert(bo6_try_fast_unaligned_atomic(ss, cas_addr, align_esr) == 1);
+        assert(ss[1] == repl64);
+        memcpy(&mem64, mem + 14, 8); assert(mem64 == repl64);
+
+        /* 5b. CASPAL 16-byte (2x64) at +12 (size=16 -> verifies no 1ULL<<128 UB!) */
+        uint64_t casp_addr = (uint64_t)(uintptr_t)(mem + 64 + 12);
+        uint64_t p_init[2] = { 0x1111222233334444ULL, 0x5555666677778888ULL };
+        uint64_t p_new[2]  = { 0xAAAABBBBCCCCDDDDULL, 0xEEEEFFFF00001111ULL };
+        memcpy((void *)(uintptr_t)casp_addr, p_init, 16);
+        insn_slot = 0x4862fcc4U; /* caspal x2, x3, x4, x5, [x6] */
+        memset(ss, 0, sizeof(ss));
+        ss[2] = p_init[0]; ss[3] = p_init[1]; ss[4] = p_new[0]; ss[5] = p_new[1];
+        ss[6] = casp_addr; ss[32] = (uint64_t)(uintptr_t)&insn_slot;
+        assert(bo6_try_fast_unaligned_atomic(ss, casp_addr, align_esr) == 1);
+        assert(ss[2] == p_init[0] && ss[3] == p_init[1]);
+        uint64_t p_got[2] = {0, 0}; memcpy(p_got, (void *)(uintptr_t)casp_addr, 16);
+        assert(p_got[0] == p_new[0] && p_got[1] == p_new[1]);
+
+        /* 5c. LDADDAL 32-bit, SWPALH 16-bit, LDAPR 64-bit, STLR 32-bit at +15 */
+        uint64_t op_addr = (uint64_t)(uintptr_t)(mem + 128 + 15);
+        uint32_t v32 = 100U; memcpy((void *)(uintptr_t)op_addr, &v32, 4);
+        insn_slot = 0xb8e10062U; /* ldaddal w1, w2, [x3] */
+        memset(ss, 0, sizeof(ss));
+        ss[1] = 23U; ss[3] = op_addr; ss[32] = (uint64_t)(uintptr_t)&insn_slot;
+        assert(bo6_try_fast_unaligned_atomic(ss, op_addr, align_esr) == 1);
+        assert(ss[2] == 100U);
+        memcpy(&v32, (void *)(uintptr_t)op_addr, 4); assert(v32 == 123U);
+
+        insn_slot = 0x78e18062U; /* swpalh w1, w2, [x3] */
+        ss[1] = 0xBEEFULL; ss[2] = 0; ss[32] = (uint64_t)(uintptr_t)&insn_slot;
+        assert(bo6_try_fast_unaligned_atomic(ss, op_addr, align_esr) == 1);
+        assert(ss[2] == 123U);
+        uint16_t v16 = 0; memcpy(&v16, (void *)(uintptr_t)op_addr, 2); assert(v16 == 0xBEEFU);
+
+        insn_slot = 0x889ffc61U; /* stlr w1, [x3] */
+        ss[1] = 0xCAFEBABEU; ss[32] = (uint64_t)(uintptr_t)&insn_slot;
+        assert(bo6_try_fast_unaligned_atomic(ss, op_addr, align_esr) == 1);
+
+        insn_slot = 0xb8bfc061U; /* ldapr w1, [x3] */
+        ss[1] = 0; ss[32] = (uint64_t)(uintptr_t)&insn_slot;
+        assert(bo6_try_fast_unaligned_atomic(ss, op_addr, align_esr) == 1);
+        assert(ss[1] == 0xCAFEBABEU);
+
+        /* 5d. Negative crash-safety AFTER prior RW access on the same page:
+         *     downgrade to PROT_READ -> write atomic MUST return 0, read LDAPR still returns 1! */
+        assert(mprotect(rw_pg, 0x4000, PROT_READ) == 0);
+        insn_slot = 0x889ffc61U; /* stlr w1, [x3] -> needs write -> MUST reject (0)! */
+        ss[1] = 0x11111111U; ss[32] = (uint64_t)(uintptr_t)&insn_slot;
+        assert(bo6_try_fast_unaligned_atomic(ss, op_addr, align_esr) == 0);
+        insn_slot = 0xb8bfc061U; /* ldapr w1, [x3] -> read-only -> allowed (1) */
+        ss[1] = 0; ss[32] = (uint64_t)(uintptr_t)&insn_slot;
+        assert(bo6_try_fast_unaligned_atomic(ss, op_addr, align_esr) == 1 && ss[1] == 0xCAFEBABEU);
+
+        /* Downgrade to PROT_READ|PROT_EXEC -> W^X page MUST reject even reads (0)! */
+        assert(mprotect(rw_pg, 0x4000, PROT_READ | PROT_EXEC) == 0);
+        ss[32] = (uint64_t)(uintptr_t)&insn_slot;
+        assert(bo6_try_fast_unaligned_atomic(ss, op_addr, align_esr) == 0);
+
+        /* Downgrade to PROT_NONE -> MUST reject (0) with zero SIGSEGV! */
+        assert(mprotect(rw_pg, 0x4000, PROT_NONE) == 0);
+        ss[32] = (uint64_t)(uintptr_t)&insn_slot;
+        assert(bo6_try_fast_unaligned_atomic(ss, op_addr, align_esr) == 0);
+
+        /* Unmap page completely -> MUST reject (0) with zero SIGSEGV! */
+        munmap(rw_pg, 0x4000);
+        ss[32] = (uint64_t)(uintptr_t)&insn_slot;
+        assert(bo6_try_fast_unaligned_atomic(ss, op_addr, align_esr) == 0);
+    }
+
+    /* 6. Verify bl_targets_func() & is_addr_in_writable_macho_data() lock-discovery guards */
+    {
+        uint64_t lock_va = (uint64_t)(uintptr_t)&os_unfair_lock_lock;
+        uint64_t got_slot = lock_va;
+        uint8_t stub_mem[0x4000] __attribute__((aligned(4096)));
+        memset(stub_mem, 0, sizeof(stub_mem));
+        uint64_t stub_pc = (uint64_t)(uintptr_t)(stub_mem + 0x100);
+        uint64_t got_pc  = (uint64_t)(uintptr_t)&got_slot;
+        /* Construct a synthetic __stubs trampoline pointing at stub_mem + 0x1000 (local GOT slot) */
+        uint64_t local_got_va = (uint64_t)(uintptr_t)(stub_mem + 0x1000);
+        memcpy((void *)(uintptr_t)local_got_va, &lock_va, 8);
+        int64_t pg_diff = (int64_t)((local_got_va & ~0xFFFULL) - (stub_pc & ~0xFFFULL)) >> 12;
+        uint32_t uimm = (uint32_t)pg_diff & 0x1FFFFFU;
+        uint32_t st[3] = {
+            0x90000010U | ((uimm & 3U) << 29) | ((uimm >> 2) << 5), /* adrp x16, pg */
+            0xF9400210U | ((uint32_t)((local_got_va & 0xFFFULL) >> 3) << 10), /* ldr x16, [x16, #off] */
+            0xD61F0200U /* br x16 */
+        };
+        memcpy((void *)(uintptr_t)stub_pc, st, sizeof(st));
+        /* Call site at stub_mem + 0x80: bl +0x80 (-> stub_pc) */
+        uint64_t call_pc = (uint64_t)(uintptr_t)(stub_mem + 0x80);
+        uint32_t bl_good = 0x94000000U | (uint32_t)(((int64_t)(stub_pc - call_pc) / 4) & 0x03FFFFFF);
+        assert(bl_targets_func(call_pc, bl_good, lock_va) == 1);
+        /* Wrong function in GOT slot MUST be rejected! */
+        uint64_t wrong_va = (uint64_t)(uintptr_t)&os_unfair_lock_unlock;
+        memcpy((void *)(uintptr_t)local_got_va, &wrong_va, 8);
+        assert(bl_targets_func(call_pc, bl_good, lock_va) == 0);
+        (void)got_pc;
+    }
+
+    printf("BO6_VG_CA_UNIT_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -Wno-unused-function -fobjc-arc -arch arm64 \
+  -mmacosx-version-min=15.0 -DSIL_BO6_EMBEDDED_REFLEX=1 -I"$root" \
+  -weak_framework Metal -framework Foundation \
+  -o "$tmp/bo6_vg_ca_unit" "$tmp/bo6_vg_ca_unit.c" "$src_s" "$src_reflex_c" "$src_reflex_m"
+codesign -fs - "$tmp/bo6_vg_ca_unit" >/dev/null 2>&1
+vg_out=$(BO6_CROSSARCH_NOP=0 "$tmp/bo6_vg_ca_unit" 2>&1) || fail "BO6 Vanguard/MWIII CrossArch unit test failed: $vg_out"
+echo "$vg_out" | grep -q 'BO6_VG_CA_UNIT_OK' || fail "BO6 Vanguard/MWIII CrossArch unit missing OK: $vg_out"
+pass "BO6 Vanguard/MWIII CrossArch unit tests (MOV DR0..DR7/REX.B/TLS/ring-0, 16KB false-sharing, 4KB RWX elision, direct JIT LSE2 emitter + unaligned atomic fast-path + crash-safety + lock verifier)"
+
+# --- Test: SIL_TEB_16K ntdll.so _virtual_alloc_first_teb 0x3000 -> 0x4000 alignment ---
+cat > "$tmp/mock_ntdll.c" <<'EOF'
+#include <stdint.h>
+__attribute__((noinline, used))
+uint64_t virtual_alloc_first_teb(int is_64bit)
+{
+    uint64_t out;
+    __asm__ volatile(
+        "cmp %w[is64], #0\n"
+        "mov w8, #0x4000\n"
+        "mov w9, #0x3000\n"
+        "csel x8, x9, x8, ne\n"
+        "mov %[out], x8\n"
+        : [out] "=r"(out)
+        : [is64] "r"(is_64bit)
+        : "x8", "x9", "cc"
+    );
+    return out;
+}
+EOF
+clang -O2 -dynamiclib -arch arm64 -mmacosx-version-min=15.0 -o "$tmp/ntdll.so" "$tmp/mock_ntdll.c"
+codesign -fs - "$tmp/ntdll.so" >/dev/null 2>&1
+
+cat > "$tmp/teb16k_host.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef uint64_t (*vaf_fn)(int);
+int main(int argc, char **argv)
+{
+    (void)argc;
+    const char *so_path = getenv("MOCK_NTDLL_SO");
+    if (!so_path) return 2;
+    void *h = dlopen(so_path, RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 3; }
+    vaf_fn fn = (vaf_fn)dlsym(h, "virtual_alloc_first_teb");
+    if (!fn) { fprintf(stderr, "dlsym failed\n"); return 4; }
+    uint64_t s64 = fn(1);
+    uint64_t s32 = fn(0);
+    printf("TEB_STRIDE s64=0x%llx s32=0x%llx argv1=%s\n",
+           (unsigned long long)s64, (unsigned long long)s32, argc > 1 ? argv[1] : "");
+    return 0;
+}
+EOF
+clang -O2 -arch arm64 -mmacosx-version-min=15.0 -o "$tmp/teb16k_host" "$tmp/teb16k_host.c"
+codesign -fs - "$tmp/teb16k_host" >/dev/null 2>&1
+
+# 1. sp22-cod.exe default ON -> patches 0x3000 -> 0x4000
+t16_sp22=$(MOCK_NTDLL_SO="$tmp/ntdll.so" BO6_CROSSARCH_NOP=1 SIL_CROSSARCH_EXE="sp22-cod.exe" \
+  BO6_REFLEX_SLEEP=0 SIL_MIC_CAPTURE=0 \
+  DYLD_INSERT_LIBRARIES="$dylib" "$tmp/teb16k_host" 'C:\mwii\sp22\sp22-cod.exe' 2>&1) \
+  || fail "teb16k sp22 default run failed: $t16_sp22"
+echo "$t16_sp22" | grep -Fq "TEB_STRIDE s64=0x4000 s32=0x4000" || fail "sp22-cod.exe did not align TEB stride to 0x4000: $t16_sp22"
+echo "$t16_sp22" | grep -Fq "[bo6-ca] aligned ntdll.so _virtual_alloc_first_teb TEB/PEB stride 0x3000->0x4000" || fail "sp22-cod.exe missing TEB 16K log: $t16_sp22"
+
+# 2. sp22-cod.exe explicit opt-out SIL_TEB_16K=0 -> keeps 0x3000
+t16_off=$(MOCK_NTDLL_SO="$tmp/ntdll.so" BO6_CROSSARCH_NOP=1 SIL_CROSSARCH_EXE="sp22-cod.exe" \
+  SIL_TEB_16K=0 BO6_REFLEX_SLEEP=0 SIL_MIC_CAPTURE=0 \
+  DYLD_INSERT_LIBRARIES="$dylib" "$tmp/teb16k_host" 'C:\mwii\sp22\sp22-cod.exe' 2>&1) \
+  || fail "teb16k sp22 opt-out run failed: $t16_off"
+echo "$t16_off" | grep -Fq "TEB_STRIDE s64=0x3000 s32=0x4000" || fail "SIL_TEB_16K=0 did not disable TEB 16K patch: $t16_off"
+
+# 3. Non-sp22 (sp24-cod.exe) default OFF -> keeps 0x3000
+t16_bo6=$(MOCK_NTDLL_SO="$tmp/ntdll.so" BO6_CROSSARCH_NOP=1 \
+  BO6_REFLEX_SLEEP=0 SIL_MIC_CAPTURE=0 \
+  DYLD_INSERT_LIBRARIES="$dylib" "$tmp/teb16k_host" 'C:\bo6\sp24\sp24-cod.exe' 2>&1) \
+  || fail "teb16k sp24 default run failed: $t16_bo6"
+echo "$t16_bo6" | grep -Fq "TEB_STRIDE s64=0x3000 s32=0x4000" || fail "sp24-cod.exe should keep default 0x3000 TEB stride: $t16_bo6"
+
+# 4. Non-sp22 explicit opt-in SIL_TEB_16K=1 -> patches 0x3000 -> 0x4000
+t16_optin=$(MOCK_NTDLL_SO="$tmp/ntdll.so" BO6_CROSSARCH_NOP=1 SIL_TEB_16K=1 \
+  BO6_REFLEX_SLEEP=0 SIL_MIC_CAPTURE=0 \
+  DYLD_INSERT_LIBRARIES="$dylib" "$tmp/teb16k_host" 'C:\bo6\sp24\sp24-cod.exe' 2>&1) \
+  || fail "teb16k sp24 opt-in run failed: $t16_optin"
+echo "$t16_optin" | grep -Fq "TEB_STRIDE s64=0x4000 s32=0x4000" || fail "SIL_TEB_16K=1 opt-in did not align TEB stride: $t16_optin"
+pass "SIL_TEB_16K ntdll.so _virtual_alloc_first_teb 16KB stride alignment (sp22 default ON, SIL_TEB_16K=0 opt-out, non-sp22 default OFF, SIL_TEB_16K=1 opt-in)"
+
+# --- Test: Zero-guest-write Bink2 JIT decode_insn hook (SIL_BINK_JIT=1) ---
+cat > "$tmp/bo6_bink_jit_unit.c" <<'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define bo6_orig_decode_insn_tramp mock_orig_decode_insn
+static uint8_t  g_captured_bytes[16];
+static uint32_t g_captured_len = 0;
+
+static uint32_t mock_orig_decode_insn(void *dec, uint32_t off, void *out)
+{
+    uint8_t *d = (uint8_t *)dec;
+    uint64_t base = *(uint64_t *)(d + 0x08);
+    uint64_t end  = *(uint64_t *)(d + 0x10);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)(base + (uint64_t)off);
+    assert((uintptr_t)p < (uintptr_t)end);
+    uint32_t take = (uint32_t)(end - (uint64_t)(uintptr_t)p);
+    if (take > sizeof(g_captured_bytes)) take = sizeof(g_captured_bytes);
+    memcpy(g_captured_bytes, p, take);
+    g_captured_len = take;
+    if (out) *(uint8_t *)out = p[0];
+    return 1;
+}
+
+#include "kit/tools/bo6-crossarch-nop.c"
+
+int main(void)
+{
+    uint8_t guest_dll[0x10000];
+    uint8_t guest_orig[0x10000];
+    memset(guest_dll, 0xCC, sizeof(guest_dll));
+    memcpy(guest_orig, guest_dll, sizeof(guest_dll));
+
+    uint64_t base = (uint64_t)(uintptr_t)guest_dll;
+    g_bink_va_doframe    = base + 0x7200ULL;
+    g_bink_va_asyncmulti = base + 0xAEC0ULL;
+    g_bink_va_skip       = base + 0x38B0ULL;
+    g_bink_async_rel32   = (int32_t)((int64_t)g_bink_va_doframe - (int64_t)(g_bink_va_asyncmulti + 9ULL));
+    g_bo6_bink_jit_size  = sizeof(guest_dll);
+    atomic_store_explicit(&g_bo6_bink_jit_base, base, memory_order_release);
+
+    uint8_t dec[0x30];
+    memset(dec, 0, sizeof(dec));
+    *(uint64_t *)(dec + 0x08) = base;
+    *(uint64_t *)(dec + 0x10) = base + sizeof(guest_dll);
+    uint8_t out_b = 0;
+
+    /* 1. BinkDoFrameAsyncMulti -> sub rsp, 0x28; call BinkDoFrame; add rsp, 0x28; mov eax, 1; ret */
+    assert(bo6_decode_insn_slow_c(dec, 0xAEC0U, &out_b) == 1);
+    assert(g_captured_bytes[0] == 0x48 && g_captured_bytes[1] == 0x83 && g_captured_bytes[2] == 0xEC && g_captured_bytes[3] == 0x28);
+    assert(*(uint64_t *)(dec + 0x08) == base && *(uint64_t *)(dec + 0x10) == base + sizeof(guest_dll));
+
+    assert(bo6_decode_insn_slow_c(dec, 0xAEC4U, &out_b) == 1);
+    assert(g_captured_bytes[0] == 0xE8);
+    int32_t got_rel = 0;
+    memcpy(&got_rel, g_captured_bytes + 1, 4);
+    assert(got_rel == (int32_t)(0x7200 - 0xAEC9));
+
+    assert(bo6_decode_insn_slow_c(dec, 0xAEC9U, &out_b) == 1);
+    assert(g_captured_bytes[0] == 0x48 && g_captured_bytes[1] == 0x83 && g_captured_bytes[2] == 0xC4 && g_captured_bytes[3] == 0x28);
+
+    assert(bo6_decode_insn_slow_c(dec, 0xAECDU, &out_b) == 1);
+    assert(g_captured_bytes[0] == 0xB8 && g_captured_bytes[1] == 0x01 && g_captured_bytes[2] == 0x00 && g_captured_bytes[3] == 0x00 && g_captured_bytes[4] == 0x00);
+
+    assert(bo6_decode_insn_slow_c(dec, 0xAED2U, &out_b) == 1);
+    assert(g_captured_bytes[0] == 0xC3);
+
+    /* 2. BinkShouldSkip -> xor eax, eax; ret */
+    assert(bo6_decode_insn_slow_c(dec, 0x38B0U, &out_b) == 1);
+    assert(g_captured_bytes[0] == 0x31 && g_captured_bytes[1] == 0xC0);
+    assert(bo6_decode_insn_slow_c(dec, 0x38B2U, &out_b) == 1);
+    assert(g_captured_bytes[0] == 0xC3);
+
+    /* 3. Unrelated offset passes through untouched */
+    assert(bo6_decode_insn_slow_c(dec, 0x1000U, &out_b) == 1);
+    assert(g_captured_bytes[0] == 0xCC);
+
+    /* 4. Guest memory stayed 100% untouched (zero guest writes!) */
+    assert(memcmp(guest_dll, guest_orig, sizeof(guest_dll)) == 0);
+    printf("BO6_BINK_JIT_UNIT_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -Wno-unused-function -fobjc-arc -arch arm64 \
+  -mmacosx-version-min=15.0 -DSIL_BO6_EMBEDDED_REFLEX=1 -I"$root" \
+  -weak_framework Metal -framework Foundation \
+  -o "$tmp/bo6_bink_jit_unit" "$tmp/bo6_bink_jit_unit.c" "$src_s" "$src_reflex_c" "$src_reflex_m"
+codesign -fs - "$tmp/bo6_bink_jit_unit" >/dev/null 2>&1
+bj_out=$(BO6_CROSSARCH_NOP=0 "$tmp/bo6_bink_jit_unit" 2>&1) || fail "Bink2 JIT unit test failed: $bj_out"
+echo "$bj_out" | grep -q 'BO6_BINK_JIT_UNIT_OK' || fail "Bink2 JIT unit test missing OK: $bj_out"
+# Verify host CrossArchitecture.framework +0x5af8 prologue matches when host GPTK 4 is installed
+host_cafw="$HOME/Library/Application Support/Siliconium/cache/gptk4/CrossArchitecture.framework/Versions/A/CrossArchitecture"
+[ -f "$host_cafw" ] || host_cafw="$HOME/Library/Application Support/Siliconium/cache/gptk4/CrossArchitecture.framework/CrossArchitecture"
+if [ -f "$host_cafw" ]; then
+  /usr/bin/python3 -I - "$host_cafw" <<'PY' || fail "CrossArchitecture.framework +0x5af8 decode_insn prologue mismatch"
+import struct, sys
+b = open(sys.argv[1], 'rb').read()
+got = struct.unpack_from('<4I', b, 0x5af8)
+want = (0xd503237f, 0xd10243ff, 0xa9036ffc, 0xa90467fa)
+assert got == want, f"got {[hex(x) for x in got]} != {[hex(x) for x in want]}"
+PY
+fi
+pass "SIL_BINK_JIT zero-guest-write Bink2 decode_insn JIT unit & host CrossArchitecture.framework +0x5af8 prologue verified"
+
+# --- Test: Missing Wine IPHLPAPI.DLL connectivity-hint import shims (SIL_IPHLPAPI_STUB_FIX=1) ---
+cat > "$tmp/bo6_iphlpapi_unit.c" <<'EOF'
+#include "kit/tools/bo6-crossarch-nop.c"
+#include <assert.h>
+
+static uint64_t g_mock_perm_added_base = 0;
+static uint64_t g_mock_perm_added_size = 0;
+static uint32_t g_mock_perm_added_prot = 0;
+static int      g_mock_inval_calls = 0;
+static int      g_mock_alloc_calls = 0;
+static int      g_mock_prot_calls = 0;
+
+static void mock_perm_add(uint64_t addr, uint64_t size, uint32_t win_prot)
+{
+    g_mock_perm_added_base = addr;
+    g_mock_perm_added_size = size;
+    g_mock_perm_added_prot = win_prot;
+}
+
+static void mock_inval_region(uint32_t th, uint64_t addr, uint64_t size)
+{
+    (void)th;
+    assert((addr & 0xFFFULL) == 0ULL);
+    assert(size > 0ULL && (size & 0xFFFULL) == 0ULL);
+    g_mock_inval_calls++;
+}
+
+static uint32_t mock_nt_alloc(void *proc, void **base, uintptr_t zb, size_t *sz,
+                              uint32_t atype, uint32_t prot)
+{
+    (void)proc; (void)zb; (void)atype; (void)prot;
+    g_mock_alloc_calls++;
+    void *m = mmap(NULL, *sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) return 0xC0000017U;
+    *base = m;
+    return 0U;
+}
+
+static uint32_t mock_nt_free(void *proc, void **base, size_t *sz, uint32_t ftype)
+{
+    (void)proc; (void)base; (void)sz; (void)ftype;
+    return 0U;
+}
+
+static uint32_t mock_nt_protect(void *proc, void **base, size_t *sz,
+                                uint32_t new_prot, uint32_t *old_prot)
+{
+    (void)proc;
+    g_mock_prot_calls++;
+    if (old_prot) *old_prot = WIN_PAGE_READWRITE;
+    if (base && *base && sz && *sz && new_prot == WIN_PAGE_EXECUTE_READ) {
+        if (mprotect(*base, *sz, PROT_READ | PROT_EXEC) != 0) return 0xC0000001U;
+    }
+    return 0U;
+}
+
+static void write_wine_stub(uint8_t *slot, const char *dll, const char *fn, uint64_t entry_va)
+{
+    uint64_t d = (uint64_t)(uintptr_t)dll;
+    uint64_t f = (uint64_t)(uintptr_t)fn;
+    slot[0] = 0x48; slot[1] = 0xB9; memcpy(slot + 2, &d, 8);
+    slot[10] = 0x48; slot[11] = 0xBA; memcpy(slot + 12, &f, 8);
+    slot[20] = 0x4C; slot[21] = 0x8B; slot[22] = 0x04; slot[23] = 0x24;
+    slot[24] = 0x48; slot[25] = 0xB8; memcpy(slot + 26, &entry_va, 8);
+    slot[34] = 0xFF; slot[35] = 0xE0;
+}
+
+static void test_rwx_set(uint64_t pg4k, uint64_t tag, uint64_t gen)
+{
+    uint32_t sl = (uint32_t)((pg4k >> 12) & (RWX_CACHE_SLOTS - 1U));
+    atomic_store_explicit(&g_rwx_page_gen[sl], gen, memory_order_release);
+    atomic_store_explicit(&g_rwx_pages[sl], (pg4k & ~0xFFFULL) | (tag & 7ULL), memory_order_release);
+}
+
+static uint64_t test_rwx_get(uint64_t pg4k, uint64_t gen)
+{
+    uint32_t sl = (uint32_t)((pg4k >> 12) & (RWX_CACHE_SLOTS - 1U));
+    uint64_t cur = atomic_load_explicit(&g_rwx_pages[sl], memory_order_acquire);
+    if ((cur & ~0xFFFULL) != (pg4k & ~0xFFFULL)) return 0ULL;
+    if (atomic_load_explicit(&g_rwx_page_gen[sl], memory_order_acquire) != gen) return 0ULL;
+    return cur & 7ULL;
+}
+
+int main(void)
+{
+    g_iphlpapi_stub_fix_enabled = 1;
+    g_perm_tracker_add = mock_perm_add;
+    g_orig_invalidate_region = mock_inval_region;
+    g_bo6_orig_nt_alloc_vm = (void *)mock_nt_alloc;
+    g_orig_nt_protect_vm_unix = mock_nt_protect;
+
+    uint8_t mock_ntdll[0x2000];
+    memset(mock_ntdll, 0, sizeof(mock_ntdll));
+    g_ntdll_pe_base = (uint64_t)(uintptr_t)mock_ntdll;
+    g_ntdll_pe_size = (uint32_t)sizeof(mock_ntdll);
+    uint64_t stub_entry = g_ntdll_pe_base + 0x5DCULL;
+
+    /* 1. Non-stub 64 KB RWX page must retire cleanly on first scan AND preserve global VM gen */
+    typedef uint32_t (*alloc_fn)(void *, void **, uintptr_t, size_t *, uint32_t, uint32_t);
+    typedef uint32_t (*free_fn)(void *, void **, size_t *, uint32_t);
+    typedef uint32_t (*prot_fn)(void *, void **, size_t *, uint32_t, uint32_t *);
+    alloc_fn wrap_alloc = (alloc_fn)(uintptr_t)&bo6_vm_wrap_alloc;
+    free_fn  wrap_free  = (free_fn)(uintptr_t)&bo6_vm_wrap_free;
+    prot_fn  wrap_prot  = (prot_fn)(uintptr_t)&bo6_vm_wrap_protect;
+
+    /* Seed an unrelated cached RWX page + promoted FsSlot that must SURVIVE <=16 MB VM alloc/free */
+    g_rwx_elide_enabled = 1;
+    g_fs_promote_enabled = 1;
+    uint64_t unrelated_pg = 0x140020000ULL;
+    uint64_t gen_before = atomic_load(&g_bo6_rwx_vm_gen);
+    uint64_t mut_before = atomic_load(&g_rwx_mut_gen);
+    test_rwx_set(unrelated_pg, 3ULL, gen_before);
+    FsSlot *unrel_fs = fs_find_or_alloc(unrelated_pg, gen_before, 1U);
+    assert(unrel_fs != NULL);
+    atomic_store(&unrel_fs->promoted, 1U);
+
+    void *junk_pg = NULL;
+    size_t junk_sz = 0x10000;
+    assert(wrap_alloc((void *)(intptr_t)-1, &junk_pg, 0, &junk_sz, 0x1000U, 0x40U) == 0U);
+    assert(atomic_load(&g_bo6_rwx_vm_gen) == gen_before);
+    assert(atomic_load(&g_rwx_mut_gen) >= mut_before + 2ULL);
+    assert(test_rwx_get(unrelated_pg, gen_before) == 3ULL);
+    assert(fs_find(unrelated_pg) == unrel_fs && atomic_load(&unrel_fs->promoted) == 1U);
+    assert(atomic_load(&g_wine_stub_active_cnt) == 1U);
+    memset(junk_pg, 0x90, 64);
+    uint32_t oldp = 0;
+    void *dummy_p = junk_pg;
+    size_t dummy_sz = 0x1000;
+    assert(wrap_prot((void *)(intptr_t)-1, &dummy_p, &dummy_sz, WIN_PAGE_READWRITE, &oldp) == 0U);
+    assert(atomic_load(&g_wine_stub_active_cnt) == 0U);
+
+    /* Range-scoped <=16 MB free clears affected RWX/FsSlot pages while preserving unrelated pages */
+    uint64_t junk_va = (uint64_t)(uintptr_t)junk_pg;
+    g_bo6_orig_nt_free_vm = (void *)(uintptr_t)mock_nt_free;
+    test_rwx_set(junk_va, 3ULL, gen_before);
+    FsSlot *junk_fs = fs_find_or_alloc(junk_va & ~0x3FFFULL, gen_before, 0U);
+    assert(junk_fs != NULL);
+    atomic_store(&junk_fs->promoted, 1U);
+    void *free_p = junk_pg;
+    size_t free_sz = 0x10000;
+    assert(wrap_free((void *)(intptr_t)-1, &free_p, &free_sz, 0x4000U) == 0U);
+    assert(atomic_load(&g_bo6_rwx_vm_gen) == gen_before);
+    assert(test_rwx_get(junk_va, gen_before) == 0ULL);
+    assert(fs_find(junk_va & ~0x3FFFULL) == NULL);
+    assert(test_rwx_get(unrelated_pg, gen_before) == 3ULL);
+    assert(fs_find(unrelated_pg) == unrel_fs && atomic_load(&unrel_fs->promoted) == 1U);
+
+    /* MEM_RELEASE with *size == 0 must bump global g_bo6_rwx_vm_gen */
+    free_p = junk_pg;
+    free_sz = 0;
+    assert(wrap_free((void *)(intptr_t)-1, &free_p, &free_sz, 0x8000U) == 0U);
+    assert(atomic_load(&g_bo6_rwx_vm_gen) >= gen_before + 1ULL);
+    munmap(junk_pg, junk_sz);
+
+    /* 2. Authentic Wine allocate_stub 64 KB RWX page with 4 slots:
+     *    slot 0: IPHLPAPI.DLL!NotifyNetworkConnectivityHintChange -> shimmed
+     *    slot 1: IPHLPAPI.DLL!GetNetworkConnectivityHint          -> shimmed
+     *    slot 2: IPHLPAPI.DLL!SomeOtherMissingApi                 -> untouched
+     *    slot 3: OTHER.DLL!NotifyNetworkConnectivityHintChange    -> untouched */
+    void *stub_pg = NULL;
+    size_t stub_sz = 0x10000;
+    assert(wrap_alloc((void *)(intptr_t)-1, &stub_pg, 0, &stub_sz, 0x1000U, 0x40U) == 0U);
+    assert(atomic_load(&g_wine_stub_active_cnt) == 1U);
+
+    uint8_t *sb = (uint8_t *)stub_pg;
+    write_wine_stub(sb + 0 * 36, "IPHLPAPI.DLL", "NotifyNetworkConnectivityHintChange", stub_entry);
+    write_wine_stub(sb + 1 * 36, "IPHLPAPI.DLL", "GetNetworkConnectivityHint", stub_entry);
+    write_wine_stub(sb + 2 * 36, "IPHLPAPI.DLL", "SomeOtherMissingApi", stub_entry);
+    write_wine_stub(sb + 3 * 36, "OTHER.DLL", "NotifyNetworkConnectivityHintChange", stub_entry);
+    uint8_t orig_s2[36], orig_s3[36];
+    memcpy(orig_s2, sb + 2 * 36, 36);
+    memcpy(orig_s3, sb + 3 * 36, 36);
+
+    dummy_p = stub_pg;
+    dummy_sz = 0x1000;
+    assert(wrap_prot((void *)(intptr_t)-1, &dummy_p, &dummy_sz, WIN_PAGE_READWRITE, &oldp) == 0U);
+
+    assert(g_iphlpapi_shim_page != 0ULL);
+    assert(g_mock_perm_added_base == g_iphlpapi_shim_page);
+    assert(g_mock_perm_added_size == 0x4000ULL);
+    assert(g_mock_perm_added_prot == WIN_PAGE_EXECUTE_READ);
+    assert(g_mock_inval_calls == 2);
+
+    /* Verify slot 0 redirects to g_iphlpapi_notify_va */
+    assert(sb[0] == 0x48 && sb[1] == 0xB8 && sb[10] == 0xFF && sb[11] == 0xE0);
+    uint64_t tgt0 = 0;
+    memcpy(&tgt0, sb + 2, 8);
+    assert(tgt0 == g_iphlpapi_notify_va);
+    assert(memcmp((void *)(uintptr_t)tgt0, k_x64_notify_net_hint_change, sizeof(k_x64_notify_net_hint_change)) == 0);
+
+    /* Verify slot 1 redirects to g_iphlpapi_get_hint_va */
+    assert(sb[36] == 0x48 && sb[37] == 0xB8 && sb[46] == 0xFF && sb[47] == 0xE0);
+    uint64_t tgt1 = 0;
+    memcpy(&tgt1, sb + 38, 8);
+    assert(tgt1 == g_iphlpapi_get_hint_va);
+    assert(memcmp((void *)(uintptr_t)tgt1, k_x64_get_net_hint, sizeof(k_x64_get_net_hint)) == 0);
+
+    /* Verify slots 2 and 3 remain byte-for-byte untouched */
+    assert(memcmp(sb + 2 * 36, orig_s2, 36) == 0);
+    assert(memcmp(sb + 3 * 36, orig_s3, 36) == 0);
+
+    /* 3. Forged stub pointing outside ntdll.dll must be rejected */
+    void *forged_pg = NULL;
+    size_t forged_sz = 0x10000;
+    assert(wrap_alloc((void *)(intptr_t)-1, &forged_pg, 0, &forged_sz, 0x1000U, 0x40U) == 0U);
+    write_wine_stub((uint8_t *)forged_pg, "IPHLPAPI.DLL", "GetNetworkConnectivityHint",
+                    g_ntdll_pe_base + g_ntdll_pe_size + 0x1000ULL);
+    uint8_t forged_orig[36];
+    memcpy(forged_orig, forged_pg, 36);
+    assert(wrap_prot((void *)(intptr_t)-1, &dummy_p, &dummy_sz, WIN_PAGE_READWRITE, &oldp) == 0U);
+    assert(memcmp(forged_pg, forged_orig, 36) == 0);
+
+    munmap(forged_pg, forged_sz);
+    munmap(stub_pg, stub_sz);
+    printf("BO6_IPHLPAPI_UNIT_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -Wno-unused-function -fobjc-arc -arch arm64 \
+  -mmacosx-version-min=15.0 -DSIL_BO6_EMBEDDED_REFLEX=1 -I"$root" \
+  -weak_framework Metal -framework Foundation \
+  -o "$tmp/bo6_iphlpapi_unit" "$tmp/bo6_iphlpapi_unit.c" "$src_s" "$src_reflex_c" "$src_reflex_m"
+codesign -fs - "$tmp/bo6_iphlpapi_unit" >/dev/null 2>&1
+iph_out=$(BO6_CROSSARCH_NOP=0 "$tmp/bo6_iphlpapi_unit" 2>&1) || fail "IPHLPAPI stub unit test failed: $iph_out"
+echo "$iph_out" | grep -q 'BO6_IPHLPAPI_UNIT_OK' || fail "IPHLPAPI stub unit test missing OK: $iph_out"
+pass "SIL_IPHLPAPI_STUB_FIX missing Wine IPHLPAPI connectivity-hint import shim & range-scoped VM alloc/free RWX/FsSlot unit tests verified"
+
+# --- Test: Zero-guest-write Native ARM64 Oodle Kraken JIT (SIL_OODLE_JIT=1) ---
+cat > "$tmp/bo6_oodle_jit_unit.c" <<'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define bo6_orig_decode_insn_tramp mock_orig_decode_insn
+static uint8_t  g_captured_bytes[16];
+static uint32_t g_captured_len = 0;
+
+static uint32_t mock_orig_decode_insn(void *dec, uint32_t off, void *out)
+{
+    uint8_t *d = (uint8_t *)dec;
+    uint64_t base = *(uint64_t *)(d + 0x08);
+    uint64_t end  = *(uint64_t *)(d + 0x10);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)(base + (uint64_t)off);
+    assert((uintptr_t)p < (uintptr_t)end);
+    uint32_t take = (uint32_t)(end - (uint64_t)(uintptr_t)p);
+    if (take > sizeof(g_captured_bytes)) take = sizeof(g_captured_bytes);
+    memcpy(g_captured_bytes, p, take);
+    g_captured_len = take;
+    if (out) *(uint8_t *)out = p[0];
+    return 1;
+}
+
+#include "kit/tools/bo6-crossarch-nop.c"
+
+int main(void)
+{
+    /* 1. decode_insn zero-guest-write redirect for OodleLZ_Decompress (+0 and +10) */
+    uint8_t guest_dll[0x10000];
+    uint8_t guest_orig[0x10000];
+    memset(guest_dll, 0xCC, sizeof(guest_dll));
+    memcpy(guest_orig, guest_dll, sizeof(guest_dll));
+
+    uint64_t base = (uint64_t)(uintptr_t)guest_dll;
+    g_oodle_va_decomp    = base + 0x5300ULL;
+    g_oodle_stub_va      = 0x0000123456780000ULL;
+    g_bo6_oodle_jit_size = sizeof(guest_dll);
+    atomic_store_explicit(&g_bo6_oodle_jit_base, base, memory_order_release);
+
+    uint8_t dec[0x30];
+    memset(dec, 0, sizeof(dec));
+    *(uint64_t *)(dec + 0x08) = base;
+    *(uint64_t *)(dec + 0x10) = base + sizeof(guest_dll);
+    uint8_t out_b = 0;
+
+    assert(bo6_decode_insn_slow_c(dec, 0x5300U, &out_b) == 1);
+    assert(g_captured_bytes[0] == 0x48 && g_captured_bytes[1] == 0xB8);
+    uint64_t got_va = 0;
+    memcpy(&got_va, g_captured_bytes + 2, 8);
+    assert(got_va == g_oodle_stub_va);
+
+    assert(bo6_decode_insn_slow_c(dec, 0x530AU, &out_b) == 1);
+    assert(g_captured_bytes[0] == 0xFF && g_captured_bytes[1] == 0xE0);
+
+    /* Unrelated offset passes through untouched */
+    assert(bo6_decode_insn_slow_c(dec, 0x1000U, &out_b) == 1);
+    assert(g_captured_bytes[0] == 0xCC);
+    assert(memcmp(guest_dll, guest_orig, sizeof(guest_dll)) == 0);
+
+    /* 2. sil_oodle_arm64_dispatch safety gates + real Kraken decodes */
+    uint64_t fake_rsp[24];
+    memset(fake_rsp, 0, sizeof(fake_rsp));
+    fake_rsp[19] = 3; /* threadPhase = OodleLZ_Decode_Unthreaded */
+
+    uint8_t raw_payload[32];
+    for (int i = 0; i < 32; i++) raw_payload[i] = (uint8_t)(0x41 + i);
+    uint8_t out_raw[32];
+
+    /* 2a. Uncompressed whole Kraken block (0xCC 0x06 + raw bytes) */
+    uint8_t comp_uncomp[2 + 32];
+    comp_uncomp[0] = 0xCC;
+    comp_uncomp[1] = 0x06;
+    memcpy(comp_uncomp + 2, raw_payload, 32);
+    memset(out_raw, 0, sizeof(out_raw));
+    assert(sil_oodle_arm64_dispatch(comp_uncomp, (int64_t)sizeof(comp_uncomp), out_raw, 32, fake_rsp) == 32);
+    assert(memcmp(out_raw, raw_payload, 32) == 0);
+
+    /* 2b. Raw Kraken quantum (0x8C 0x06 + 3B BE (len-1) + raw bytes) */
+    uint8_t comp_raw[2 + 3 + 32];
+    comp_raw[0] = 0x8C;
+    comp_raw[1] = 0x06;
+    comp_raw[2] = 0x00; comp_raw[3] = 0x00; comp_raw[4] = 31;
+    memcpy(comp_raw + 5, raw_payload, 32);
+    memset(out_raw, 0, sizeof(out_raw));
+    assert(sil_oodle_arm64_dispatch(comp_raw, (int64_t)sizeof(comp_raw), out_raw, 32, fake_rsp) == 32);
+    assert(memcmp(out_raw, raw_payload, 32) == 0);
+
+    /* 2c. Memset Kraken quantum (0x8C 0x06 + 0x07 0xFF 0xFF + fill byte) */
+    uint8_t comp_memset[6] = { 0x8C, 0x06, 0x07, 0xFF, 0xFF, 0xAB };
+    memset(out_raw, 0, sizeof(out_raw));
+    assert(sil_oodle_arm64_dispatch(comp_memset, (int64_t)sizeof(comp_memset), out_raw, 32, fake_rsp) == 32);
+    for (int i = 0; i < 32; i++) assert(out_raw[i] == 0xAB);
+    assert(atomic_load(&g_oodle_stat_native_hits) == 3ULL);
+
+    /* 2d. checkCRC != 0 must cleanly fall back (-1) without touching output */
+    memset(out_raw, 0x5A, sizeof(out_raw));
+    fake_rsp[11] = 1;
+    assert(sil_oodle_arm64_dispatch(comp_raw, (int64_t)sizeof(comp_raw), out_raw, 32, fake_rsp) == -1);
+    assert(out_raw[0] == 0x5A);
+    fake_rsp[11] = 0;
+
+    /* 2e. Overlapping src/dst buffers must cleanly fall back (-1) */
+    assert(sil_oodle_arm64_dispatch(comp_raw, (int64_t)sizeof(comp_raw), comp_raw + 2, 16, fake_rsp) == -1);
+
+    /* 2f. Non-Kraken codec (e.g. Leviathan 0x8C 0x0C) must cleanly fall back (-1) */
+    uint8_t levi[8] = { 0x8C, 0x0C, 0, 0, 0, 0, 0, 0 };
+    assert(sil_oodle_arm64_dispatch(levi, sizeof(levi), out_raw, 16, fake_rsp) == -1);
+    assert(atomic_load(&g_oodle_stat_fb_header) == 1ULL);
+
+    printf("BO6_OODLE_JIT_UNIT_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -Wno-unused-function -fobjc-arc -arch arm64 \
+  -mmacosx-version-min=15.0 -DSIL_BO6_EMBEDDED_REFLEX=1 -DSIL_BO6_EMBEDDED_OODLE=1 \
+  -I"$root" -I"$src_oodle_dir" \
+  -weak_framework Metal -framework Foundation \
+  -o "$tmp/bo6_oodle_jit_unit" "$tmp/bo6_oodle_jit_unit.c" "$src_s" "$src_reflex_c" "$src_reflex_m" \
+  "$src_oodle_c" "$src_oodle_huff_s" "$src_oodle_tramp_s"
+codesign -fs - "$tmp/bo6_oodle_jit_unit" >/dev/null 2>&1
+oj_out=$(BO6_CROSSARCH_NOP=0 "$tmp/bo6_oodle_jit_unit" 2>&1) || fail "Oodle JIT unit test failed: $oj_out"
+echo "$oj_out" | grep -q 'BO6_OODLE_JIT_UNIT_OK' || fail "Oodle JIT unit test missing OK: $oj_out"
+pass "SIL_OODLE_JIT zero-guest-write OodleLZ_Decompress decode_insn JIT & Native ARM64 Kraken dispatch unit tests verified"
 
 echo "ALL BO6 SHIM VERIFICATION CHECKS PASSED"

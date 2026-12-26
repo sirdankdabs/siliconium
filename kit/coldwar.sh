@@ -10,14 +10,23 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 if [ "${1:-}" = stop ]; then
   prefix="$home/prefix-coldwar-crossarch"
+  steam_prefix="$home/prefix-coldwar-steam-crossarch"
   ca="$home/cache/coldwar-crossarch-engine"
-  for path in "$prefix" "$home/cache" "$ca" "$ca/bin" "$ca/bin/wineserver"; do
+  for path in "$prefix" "$steam_prefix" "$home/cache" "$ca" "$ca/bin" "$ca/bin/wineserver"; do
     [ ! -L "$path" ] || exit 1
   done
   if sil_dx12_display_should_restore_on_stop "$home"; then
     sil_dx12_display_restore "${SIL_DISPLAYMODE_BIN:-$kit/tools/displaymode}" \
       "${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}" \
       "$home" "$kit" "" 1 1
+  fi
+  if [ -d "$steam_prefix" ] && [ -x "$ca/bin/wineserver" ]; then
+    . "$kit/tools/coldwar-crossarch.sh"
+    if [ -f "$kit/tools/coldwar-steam.sh" ] && [ -x "$ca/bin/wine" ]; then
+      . "$kit/tools/coldwar-steam.sh"
+      coldwar_steam_shutdown "$ca/bin/wine" "$steam_prefix" || true
+    fi
+    WINEPREFIX="$steam_prefix" coldwar_stop_wineserver "$ca/bin/wineserver"
   fi
   if [ -d "$prefix" ] && [ -x "$ca/bin/wineserver" ]; then
     . "$kit/tools/coldwar-crossarch.sh"
@@ -26,33 +35,83 @@ if [ "${1:-}" = stop ]; then
   exit 0
 fi
 
-dir=${OWN_COLDWAR_DIR:-}
-[ -d "$dir" ] || die "Choose the extracted Black Ops: Cold War folder first."
-dir=$(cd -P -- "$dir" && pwd -P) || die "Cannot open the Cold War folder."
-case "$dir/" in */.MacPacker-*/*) die "Wait for extraction to finish and select the final Cold War folder." ;; esac
-exe=$(find "$dir" -maxdepth 1 -type f -iname 'BlackOpsColdWar.exe' -print -quit)
-[ -s "$exe" ] || die "BlackOpsColdWar.exe is missing or empty."
-[ -s "$dir/Data/data/data.000" ] || die "Cold War game data is incomplete (Data/data/data.000)."
-# QuickSFV size comments are optional. Compare only numbered CASC files,
-# never interpret a manifest path as a command or follow it outside Data.
-if [ -f "$dir/files.md5" ]; then
-  (cd "$dir/Data/data" && stat -f '%N %z' data.[0-9][0-9][0-9]) |
-    LC_ALL=C awk 'NR==FNR { size[$1]=$2; next }
-      $1==";" && $2 ~ /^[0-9]+$/ {
-        sub(/\r$/, "", $5)
-        if ($5 ~ /^Data\\data\\data\.[0-9][0-9][0-9]$/) {
-          key=substr($5,11)
-          if (!(key in size) || size[key]!=$2) exit 1
-        }
-      }' - "$dir/files.md5" || die "Cold War data is missing or truncated. Finish extraction and verify the files."
+cw_steam_mode=0
+cw_t9_flag=0
+if [ "${1:-}" = launch ]; then shift; fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --steam) cw_steam_mode=1 ;;
+    --t9) cw_t9_flag=1 ;;
+    *) die "usage: coldwar.sh [launch] [--steam] [--t9] | stop" ;;
+  esac
+  shift
+done
+
+cw_host_user="${USER:-}"
+cw_steam_user=""
+if [ "$cw_steam_mode" = 1 ]; then
+  . "$kit/tools/coldwar-steam.sh"
+  if [ "$cw_t9_flag" = 1 ]; then
+    COLDWAR_T9=1
+  else
+    COLDWAR_T9=0
+  fi
+  if [ -n "${COLDWAR_STEAM_DIR:-}" ]; then
+    dir="$COLDWAR_STEAM_DIR"
+  elif [ "$cw_t9_flag" = 1 ] && [ -n "${T9MOD_DIR:-}" ]; then
+    dir="$T9MOD_DIR"
+  else
+    dir=$(coldwar_run_steam_sh gamedir 1985810 2>/dev/null || true)
+  fi
+  [ -n "$dir" ] && [ -d "$dir" ] || die "Call of Duty: Black Ops Cold War is not downloaded in Steam yet."
+  dir=$(cd -P -- "$dir" && pwd -P) || die "Cannot open the Cold War folder."
+  exe=$(find "$dir" -maxdepth 1 -type f -iname 'BlackOpsColdWar.exe' -print -quit)
+  [ -s "$exe" ] || die "BlackOpsColdWar.exe is missing or empty."
+  file -b "$exe" | grep -q 'PE32+.*x86-64' || die "Expected a 64-bit Windows Cold War executable."
+else
+  if [ "$cw_t9_flag" = 1 ]; then
+    COLDWAR_T9=1
+    dir=${T9MOD_DIR:-${OWN_COLDWAR_DIR:-}}
+  else
+    dir=${OWN_COLDWAR_DIR:-}
+  fi
+  [ -d "$dir" ] || die "Choose the extracted Black Ops: Cold War folder first."
+  dir=$(cd -P -- "$dir" && pwd -P) || die "Cannot open the Cold War folder."
+  case "$dir/" in */.MacPacker-*/*) die "Wait for extraction to finish and select the final Cold War folder." ;; esac
+  exe=$(find "$dir" -maxdepth 1 -type f -iname 'BlackOpsColdWar.exe' -print -quit)
+  [ -s "$exe" ] || die "BlackOpsColdWar.exe is missing or empty."
+  [ -s "$dir/Data/data/data.000" ] || die "Cold War game data is incomplete (Data/data/data.000)."
+  # QuickSFV size comments are optional. Compare only numbered CASC files,
+  # never interpret a manifest path as a command or follow it outside Data.
+  if [ -f "$dir/files.md5" ]; then
+    (cd "$dir/Data/data" && stat -f '%N %z' data.[0-9][0-9][0-9]) |
+      LC_ALL=C awk 'NR==FNR { size[$1]=$2; next }
+        $1==";" && $2 ~ /^[0-9]+$/ {
+          sub(/\r$/, "", $5)
+          if ($5 ~ /^Data\\data\\data\.[0-9][0-9][0-9]$/) {
+            key=substr($5,11)
+            if (!(key in size) || size[key]!=$2) exit 1
+          }
+        }' - "$dir/files.md5" || die "Cold War data is missing or truncated. Finish extraction and verify the files."
+  fi
+  file -b "$exe" | grep -q 'PE32+.*x86-64' || die "Expected a 64-bit Windows Cold War executable."
 fi
-file -b "$exe" | grep -q 'PE32+.*x86-64' || die "Expected a 64-bit Windows Cold War executable."
 os=${COLDWAR_OS_VERSION:-$(SYSTEM_VERSION_COMPAT=0 sw_vers -productVersion)}
 engine="$home/cache/coldwar-crossarch-engine"
 cache="$home/cache/coldwar-crossarch"
 gptk="$home/cache/gptk4"
 overlay="$kit/payload/bo7/crossarch-overlay.tar.xz"
-export WINEPREFIX="$home/prefix-coldwar-crossarch"
+if [ "$cw_steam_mode" = 1 ]; then
+  export WINEPREFIX="$home/prefix-coldwar-steam-crossarch"
+  cw_steam_user=$(coldwar_steam_detect_user 2>/dev/null || true)
+  if [[ "$cw_steam_user" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$cw_steam_user" != "." ] && [ "$cw_steam_user" != ".." ]; then
+    export USER="$cw_steam_user"
+  else
+    cw_steam_user=""
+  fi
+else
+  export WINEPREFIX="$home/prefix-coldwar-crossarch"
+fi
 . "$kit/tools/digest.sh"
 . "$kit/tools/coldwar-start.sh"
 . "$kit/tools/coldwar-crossarch.sh"
@@ -60,7 +119,7 @@ export WINEPREFIX="$home/prefix-coldwar-crossarch"
 . "$kit/tools/coldwar-profile.sh"
 coldwar_check_kit
 for path in "$home/cache" "$cache" "$engine" "$engine.old" "$WINEPREFIX" "$home/logs" "$home/logs/coldwar" \
-            "$home/logs/coldwar/"{latest,previous,t9}.log "$home/logs/displaymode.log"; do
+            "$home/logs/coldwar/"{latest,previous,t9,steam}.log "$home/logs/displaymode.log"; do
   [ ! -L "$path" ] || die "Cold War needs its own runtime folders."
 done
 mkdir -p "$cache" "$home/logs/coldwar"
@@ -74,6 +133,10 @@ game_started=0
 t9_open=0
 cw_server_started=0
 cw_stop_server_on_exit=0
+cw_steam_started=0
+cw_has_drv=0
+cw_drv_name=""
+cw_win_drv=""
 _cw_cleaned=0
 
 cleanup_coldwar() {
@@ -85,6 +148,15 @@ cleanup_coldwar() {
     coldwar_keep_settings "$dir" >/dev/null 2>&1 || true
   fi
   sil_dx12_display_restore "$dm_bin" "$gpctl" "${home:-}" "${kit:-}" "${dm_pid:-}" "$dm_switched" 1
+  if [ "${cw_has_drv:-0}" = 1 ] && [ -n "${cw_drv_name:-}" ] && [ -n "${wine:-}" ] && [ -x "${wine:-}" ]; then
+    WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
+      "$wine" sc stop "$cw_drv_name" </dev/null >/dev/null 2>&1 || true
+    sleep 0.2
+  fi
+  if [ "${cw_steam_mode:-0}" = 1 ] && [ "${cw_steam_started:-0}" = 1 ] &&
+     declare -F coldwar_steam_shutdown >/dev/null 2>&1 && [ -n "${wine:-}" ] && [ -x "${wine:-}" ]; then
+    coldwar_steam_shutdown "$wine" "${WINEPREFIX:-}" || true
+  fi
   if [ "${cw_stop_server_on_exit:-0}" = 1 ] && [ "${COLDWAR_T9:-1}" != 1 ] &&
      [ "${t9_open:-0}" = 0 ] && [ "${cw_server_started:-0}" = 1 ] &&
      [ -n "${WINESERVER:-}" ] && [ -x "$WINESERVER" ]; then
@@ -110,7 +182,11 @@ wine="$engine/bin/wine"
 export PATH="$engine/bin:$PATH" WINESERVER="$engine/bin/wineserver" WINEDLLPATH="$engine/lib/wine"
 export WINEARCH=win64 WINEESYNC=1 WINEMSYNC=1 WINE_MAC_MOUSELOOK="${WINE_MAC_MOUSELOOK:-2}"
 export GST_REGISTRY_1_0="$cache/gstreamer-registry.bin" WINEDEBUG="${WINEDEBUG:--all}"
-export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
+if [ "$cw_steam_mode" = 1 ]; then
+  export WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n;discord_game_sdk=n,b;steam_api64=n,b;ucrtbase=b;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
+else
+  export WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
+fi
 export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal CX_APPLEGPTK_LIBD3DSHARED_PATH="$engine/lib/external/libd3dshared.dylib"
 coldwar_graphics
 coldwar_controllers
@@ -133,8 +209,10 @@ if [ "${COLDWAR_CROSSARCH_NOP:-1}" != 0 ] && [ -f "$kit/payload/coldwar/libcoldw
 fi
 log="$home/logs/coldwar/latest.log"
 if [ -s "$log" ]; then cp -f "$log" "$home/logs/coldwar/previous.log" || true; fi
-printf 'Cold War | macOS %s | Wine ARM64 | GPTK 4 CrossArchitecture | MTL4=%s | drawables=%s | MetalFX=%s | FPS=%s\n' \
-  "$os" "$D3DM_MTL4" "$WINE_METAL_MAX_DRAWABLES" "$D3DM_ENABLE_METALFX" "$fps" > "$log"
+cw_mode_label=""
+[ "$cw_steam_mode" = 1 ] && cw_mode_label=" [Steam]"
+printf 'Cold War%s | macOS %s | Wine ARM64 | GPTK 4 CrossArchitecture | MTL4=%s | drawables=%s | MetalFX=%s | FPS=%s\n' \
+  "$cw_mode_label" "$os" "$D3DM_MTL4" "$WINE_METAL_MAX_DRAWABLES" "$D3DM_ENABLE_METALFX" "$fps" > "$log"
 printf 'Runtime %s | %s | T9=%s | ABI=%s | res=%s | hw=M%s/%sGB/%sgpu(T%s)/%sp | w=%s | vram=%s | fastIR=%s | bounds=%s | sbm=%s | rgb32=%s | m4opt=%s | rm=%s | vram_cap=%s | nan=%s,%s | pi=%s | mic=%s | ov=%s | %s | cache=%s\n' \
   "$("$wine" --version)" "${gptk4_ver:-GPTK 4}" "${COLDWAR_T9:-1}" \
   "${ca_abi:-standard}" "$target_res" "$chip_gen" "$mem_gb" "$gpu_cores" "$gpu_tier" "$pcores" \
@@ -154,10 +232,15 @@ if [ "${COLDWAR_T9:-1}" != 1 ] && [ ! -d "$home/t9mod" ]; then
   cw_stop_server_on_exit=1
 fi
 coldwar_prefix
+if [ "$cw_steam_mode" = 1 ]; then
+  coldwar_steam_handoff
+  coldwar_steam_prepare_prefix "$WINEPREFIX" "$wine" "$WINESERVER" "$log"
+fi
 coldwar_tune_prefix "$WINEPREFIX"
 
 t9_open=0
-if [ -d "$home/t9mod" ] || [ "${COLDWAR_T9:-1}" = 1 ]; then
+if { [ "$cw_steam_mode" != 1 ] || [ "${COLDWAR_T9:-1}" = 1 ] || [ -L "$WINEPREFIX/drive_c/T9Mod" ]; } &&
+   { [ -d "$home/t9mod" ] || [ "${COLDWAR_T9:-1}" = 1 ]; }; then
   # Ensure the msync-guarded wineserver (with SDL_JOYSTICK_* env) is running before tasklist
   # so tasklist never spawns an unguarded wineserver after regedit restart or -p5 timeout.
   coldwar_server
@@ -170,6 +253,9 @@ if [ "${COLDWAR_T9:-1}" != 1 ] && [ "$t9_open" = 1 ]; then
 fi
 if [ "${COLDWAR_T9:-1}" != 1 ] && [ "$t9_open" = 0 ]; then
   cw_stop_server_on_exit=1
+  if [ "$cw_steam_mode" = 1 ] && [ -L "$WINEPREFIX/drive_c/T9Mod" ]; then
+    rm -f "$WINEPREFIX/drive_c/T9Mod"
+  fi
 fi
 link="$WINEPREFIX/drive_c/coldwar"
 [ ! -e "$link" ] || [ -L "$link" ] || die "The Cold War drive mapping is occupied."
@@ -190,21 +276,30 @@ if [ "$target_res" != "none" ] && [ -x "$dm_bin" ]; then
   sil_dx12_display_hold "$dm_bin" "$cfg_w" "$cfg_h" "$home/logs/displaymode.log" "Cold War" "$$" wh
 fi
 
+coldwar_start_t9_manager() {
+  [ "${COLDWAR_T9:-1}" = 1 ] || return 0
+  echo "==> Opening T9-Mod Manager"
+  coldwar_server
+  (cd "$manager" && exec env -u DIRHELPER_USER_DIR_SUFFIX -u SIL_BC_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB "$wine" 'C:\T9Mod\T9ModManager.exe') </dev/null >"$home/logs/coldwar/t9.log" 2>&1 &
+  manager_pid=$!
+  sleep 3
+  kill -0 "$manager_pid" 2>/dev/null || die "T9-Mod Manager closed. See logs/coldwar/t9.log or choose Play without T9-Mod."
+}
+
 if [ "${COLDWAR_T9:-1}" = 1 ]; then
   if [ "$t9_open" = 0 ]; then
-    echo "==> Opening T9 Mod Manager"
-    coldwar_server
-    (cd "$manager" && exec env -u DIRHELPER_USER_DIR_SUFFIX -u SIL_BC_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB "$wine" 'C:\T9Mod\T9ModManager.exe') </dev/null >"$home/logs/coldwar/t9.log" 2>&1 &
-    manager_pid=$!
-    sleep 3
-    kill -0 "$manager_pid" 2>/dev/null || die "T9 Mod Manager closed. See logs/coldwar/t9.log or choose Play without T9 Mod."
+    coldwar_start_t9_manager
   else
-    echo "==> Reusing T9 Mod Manager"
+    echo "==> Reusing T9-Mod Manager"
   fi
 fi
 coldwar_keep_settings "$dir"
 export MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-${COLDWAR_HUD:-0}}"
-export WINEDLLOVERRIDES="${WINEDLLOVERRIDES};C:\coldwar\vcruntime140,C:\coldwar\msvcp140,C:\coldwar\concrt140=n,b"
+if [ "$cw_steam_mode" = 1 ]; then
+  export WINEDLLOVERRIDES="${WINEDLLOVERRIDES};vcruntime140,msvcp140,concrt140=n,b"
+else
+  export WINEDLLOVERRIDES="${WINEDLLOVERRIDES};C:\coldwar\vcruntime140,C:\coldwar\msvcp140,C:\coldwar\concrt140=n,b"
+fi
 sil_dx12_gamemode on "$gpctl"
 
 launch_args=()
@@ -217,11 +312,6 @@ coldwar_pre_metal_ca_abort() {   # <log> <start_line>
   sil_dx12_pre_metal_ca_abort "$1" "${2:-0}"
 }
 
-echo "==> Starting Black Ops: Cold War (Wine ARM64 + GPTK 4)"
-coldwar_server
-cd "$link"
-game_started=1
-rc=0
 ca_nop_dylib="$kit/payload/coldwar/libcoldwar-crossarch-arm64.dylib"
 reflex_dylib="$kit/payload/dx12/libdx12-reflex-sleep-arm64.dylib"
 ds_dylib="$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib"
@@ -244,12 +334,55 @@ fi
 if [ "${COLDWAR_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] && [ -f "$m4_opt_dylib" ]; then
   cw_dyld="${cw_dyld:+${cw_dyld}:}$m4_opt_dylib"
 fi
+cw_steam_game_dyld="$cw_dyld"
+cw_steam_pid=""
+
+if [ "$cw_steam_mode" = 1 ]; then
+  echo "==> Steam Library: let shaders finish compiling on the menu; choose No if asked for optimal settings."
+fi
+echo "==> Starting Black Ops: Cold War (Wine ARM64 + GPTK 4)"
+coldwar_server
+if [ "$cw_steam_mode" = 1 ]; then
+  cw_drv_path=$(coldwar_steam_select_driver "$dir")
+  if [ -n "$cw_drv_path" ] && [ -f "$cw_drv_path" ]; then
+    cw_has_drv=1
+    cw_drv_name=$(coldwar_steam_detect_driver_name "$dir" "${cw_drv_path##*/}")
+    cw_win_drv="C:\\coldwar\\${cw_drv_path##*/}"
+    coldwar_steam_service_ready "$wine" "$log" "$cw_drv_name" "$cw_win_drv" ||
+      die "Could not confirm the Cold War game service is running under Wine ARM64. See logs/coldwar/latest.log."
+  fi
+  export SIL_CW_CA_ABI="$ca_abi" \
+         SIL_REFLEX_EXE="BlackOpsColdWar.exe" \
+         SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" \
+         COLDWAR_BINK_FIX="${COLDWAR_BINK_FIX:-0}" \
+         COLDWAR_DISCORD_VEH="${COLDWAR_DISCORD_VEH:-1}" \
+         COLDWAR_SKIP_TESS="${COLDWAR_SKIP_TESS:-0}" \
+         COLDWAR_MIC_CAPTURE="${COLDWAR_MIC_CAPTURE:-0}"
+  if [ "${COLDWAR_STEAM_OVERLAY_DISABLE_DX12:-1}" != 0 ]; then
+    export SteamOverlayDisableDX12=1
+  else
+    unset SteamOverlayDisableDX12
+  fi
+  if [ "${COLDWAR_STEAM_CLIENT:-1}" != 0 ] && [ "${COLDWAR_STEAM_APPLAUNCH:-1}" != 0 ]; then
+    coldwar_steam_start "$wine" "$home/logs/coldwar/steam.log" "$log"
+  else
+    coldwar_steam_start "$wine" "$home/logs/coldwar/steam.log"
+    export SteamAppId=1985810 SteamGameId=1985810
+  fi
+else
+  unset SteamAppId SteamGameId SteamOverlayDisableDX12
+fi
+cd "$link"
+game_started=1
+rc=0
 cw_attempt=1
 while :; do
   rc=0
   cw_log_start=$(wc -l < "$log" 2>/dev/null | tr -dc '0-9' || true)
   : "${cw_log_start:=0}"
-  if [ -n "$cw_dyld" ]; then
+  if [ "$cw_steam_mode" = 1 ] && [ "${COLDWAR_STEAM_CLIENT:-1}" != 0 ] && [ "${COLDWAR_STEAM_APPLAUNCH:-1}" != 0 ]; then
+    coldwar_steam_applaunch "$wine" "$home/logs/coldwar/steam.log" "$log" "$cw_log_start" ${launch_args[@]+"${launch_args[@]}"} || rc=$?
+  elif [ -n "$cw_dyld" ]; then
     SIL_CW_CA_ABI="$ca_abi" \
     SIL_REFLEX_EXE="BlackOpsColdWar.exe" \
     SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" \
@@ -267,7 +400,14 @@ while :; do
     printf 'Cold War pre-Metal CrossArchitecture abort (exit 134); retrying once\n' >>"$log"
     cw_attempt=2
     sleep 1
-    coldwar_server
+    if [ "$cw_steam_mode" = 1 ]; then
+      coldwar_steam_retry_reset "$wine" "$WINESERVER" "$WINEPREFIX" "$log" "$home/logs/coldwar/steam.log"
+      if [ "${COLDWAR_T9:-1}" = 1 ]; then
+        coldwar_start_t9_manager
+      fi
+    else
+      coldwar_server
+    fi
     continue
   fi
   break

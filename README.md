@@ -8,8 +8,8 @@
 <h1 align="center">Siliconium</h1>
 
 <p align="center">
-  <b>Play 22 Call of Duty titles on Apple silicon.</b><br>
-  From the original Call of Duty to Modern Warfare 4, all in one Mac app.
+  <b>Play every mainline Call of Duty title on Apple silicon.</b><br>
+  All 26 games, from the original Call of Duty to Modern Warfare 4, in one Mac app.
 </p>
 
 <p align="center">
@@ -20,7 +20,8 @@
   <a href="#screenshots">Screenshots</a> ·
   <a href="#faq">FAQ</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="https://discord.gg/4hpEXFqvNR">Discord</a>
+  <a href="https://discord.gg/4hpEXFqvNR">Discord</a> ·
+  <a href="#support">Support</a>
 </p>
 
 <p align="center">
@@ -45,7 +46,7 @@
 
 **Controllers.** Connect an Xbox, DualShock 4, DualSense, DualSense Edge, Switch Pro, Joy-Con or 8BitDo controller over USB or Bluetooth. Older PC games can use button mapping or IW-Pad, with aim assist in supported titles.
 
-**Discord Activity.** Optionally show which of the 22 titles you are playing in your native macOS Discord status, with no Windows Discord needed inside Wine (toggle under **Settings → Discord**).
+**Discord Activity.** Optionally show which of the 26 titles you are playing in your native macOS Discord status, with no Windows Discord needed inside Wine (toggle under **Settings → Discord**).
 
 <details>
 <summary><b>Engine, community fixes and macOS integration</b></summary>
@@ -75,6 +76,12 @@ You’ll need an **Apple silicon Mac** (M1 or newer), **macOS 15 or later**, Ros
 
 **Plutonium.** Sign in with a free [Plutonium account](https://plutonium.pw), then choose folders for World at War, Black Ops, Black Ops II or Modern Warfare 3.
 
+**Call of Duty 3 (PS2, experimental).** Open **Your Own Game Files → Call of Duty 3 (PS2)**. Siliconium looks in Downloads for your complete retail v1.01 disc image. Use **Choose ISO** if needed, then **Play**. On the verified US NTSC disc (`SLUS-21426`), Siliconium verifies the ISO in ~0.01 s and launches its built-in zero-dependency **`SiliconiumCOD3`** ARM64 Metal engine immediately—no Xcode Command Line Tools, external downloads, or local compilation needed. Keep the ISO in place.
+
+On the US disc, **Balanced · 2×** (`896p`, `8×` anisotropic filtering) is selected by default, with presets up to **`6× (4K · 2160p)`**, `16:9` / `21:9` / `32:9` / display-matched ultrawide, and Fill Screen. PC-grade direct raw-mouse aiming and Apple `CoreHaptics` controller rumble are built in. **Unlock frame rate** runs at true `1.00×` real-time speed with normal `48 kHz` audio targeting your display’s refresh rate, a fixed limit, or uncapped. **Show performance statistics** logs counters every 120 VBlanks under **Siliconium → Show Logs**.
+
+Press **Return** to start, **Space** to accept, **F1** to pause and open the dark HUD menu (10 save-state slots, Keyboard/Mouse & Controller keybinds, Controller Sensitivity slider, and Modern FPS `LT/RT` Aim/Fire default), **F11** to toggle fullscreen, and **Esc** or **⌘Tab** to pause and release the cursor. European PAL discs (`SLES-54166/7/8`), **Start at Saint-Lô** practice mode, and the optional PCSX2 runtime each keep separate memory cards. See [disc compatibility and performance](COMPATIBILITY.md#call-of-duty-3-ps2).
+
 **Offline.** Select **Your Own Game Files** and choose an installed Windows game folder. Some fixes require a connection during first setup. For MW2 Campaign Remastered, run H2-Mod once online and then choose **Check offline files**.
 
 </details>
@@ -92,50 +99,57 @@ Choose the full installation folder. Use these files to identify it.
 | Call of Duty 4 (CoD4X) | `iw3mp.exe`, `main/`, `zone/` |
 | Infinite Warfare (IW7-Mod) | `iw7_ship.exe`, `common.ff`, `main/` |
 | Modern Warfare Remastered (Horizon MW) | `h1_mp64_ship.exe`, `main/` or `zone/` *(HMW Launcher 2.x built in)* |
-| Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe`, plus `_StartGame.bat` if required by your build. Siliconium installs missing copies of `version.dll`, `Bots.gsc`, and the in-game Bot Manager pause-menu addon when you play. Requires macOS 27+ and a full local GPTK 4 import (with CrossArchitecture). |
+| Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe`, plus `_StartGame.bat` if required by your build. Obtain `version.dll` from the Nebula Discord server and place it next to `ModernWarfare.exe` (or in `~/Library/Application Support/Siliconium/iw8mod/version.dll`). More info in the [Siliconium Discord](https://discord.gg/4hpEXFqvNR). Siliconium installs missing copies of `Bots.gsc` and the in-game Bot Manager pause-menu addon (`LUIRoot.lua`) when you play. Requires macOS 27+ and a full local GPTK 4 import (with CrossArchitecture). |
 | Black Ops III (BOIII / Ezz) | `BlackOps3.exe`, `zone/` *(use Ezz’s launcher)* |
 | Call of Duty, United Offensive, CoD 2 | `CoDSP.exe`, `CoDUOSP.exe`, `CoD2SP_s.exe` or `CoD2SP.exe` |
+| Call of Duty 3 (PS2) | A full USA or European retail v1.01 `.iso` image |
 | CoD 4, World at War, MW2, MW3 | `iw3sp.exe`, `CoDWaW.exe`, `iw4sp.exe`, `iw5sp.exe` |
 | Black Ops II, Ghosts, Advanced Warfare | `t6sp.exe`, `iw6sp64_ship.exe`, `s1_sp64_ship.exe` |
 | Modern Warfare Remastered, WWII | `h1_sp64_ship.exe`, `s2_sp64_ship.exe` |
 | Modern Warfare (2019) Offline | `ModernWarfare.exe` |
 | MW2 Campaign Remastered | `MW2CR.exe` or `h2_sp64_bnet_ship.exe` |
 | Black Ops: Cold War | `BlackOpsColdWar.exe` |
-| Black Ops 6 | `sp24/sp24-cod.exe` (or the folder containing `cod.exe` and `sp24/`) |
+| Vanguard | `Vanguard.exe` (`Call of Duty/Vanguard.exe`, `_retail_/Vanguard.exe`, or outer wrapper / `CODV/` folder; never `Vanguard Launcher.exe`) |
+| Modern Warfare II | `sp22/sp22-cod.exe` (Campaign; outer wrapper folder is auto-detected) |
+| Modern Warfare III | `sp23/sp23-cod.exe` (Campaign) and/or `cod23-cod.exe` (MP / Zombies); selecting the outer wrapper folder is auto-detected |
+| Black Ops 6 | `sp24/sp24-cod.exe` (`< 60 GB` offline Campaign), or full Nebula Own Files build (`1.0.1`–`1.22.0`) with user-supplied `t10-mod.exe` from the Nebula Discord server placed in the game folder (or `~/Library/Application Support/Siliconium/t10mod/t10-mod.exe`) |
+| Black Ops 7 (Kronos) | Downloaded via Depot Downloader in Steam Library + user-supplied `KronosLauncher.exe` from the Kronos Discord server placed in the Black Ops 7 folder (or `~/Library/Application Support/Siliconium/kronos/KronosLauncher.exe`) |
 | Modern Warfare 4 | `sp26/sp26-cod.exe` or the `sp26` folder containing `sp26-cod.exe` |
 
 </details>
 
 ## macOS compatibility
 
-**Warzone (IW8-Mod), Black Ops: Cold War, Black Ops 6 and Modern Warfare 4 require macOS 27 or later.** On macOS 15 and 26, Modern Warfare (2019) and Black Ops 7 can use Rosetta 2 with [Game Porting Toolkit 4](https://developer.apple.com/games/game-porting-toolkit/) (GPTK 4).
+**All 9 Direct3D 12 Call of Duty titles require macOS 27 or later** and run exclusively on **Wine 12 ARM64 CrossArchitecture** with Apple’s [Game Porting Toolkit 4](https://developer.apple.com/games/game-porting-toolkit/) (GPTK 4). Classic Direct3D 9 / OpenGL / Direct3D 11 titles (Call of Duty 1 through MW2 Campaign Remastered) run on **macOS 15+** via Rosetta 2, and Call of Duty 3 (PS2) runs natively on ARM64 on **macOS 15+**.
 
 | Game | macOS 15 and 26 | macOS 27+ |
 |:---|:---|:---|
-| Modern Warfare (2019) | Rosetta 2 | **CrossArch** (Steam) · **Rosetta 2** or CrossArch (Offline) |
-| Warzone · Verdansk 1.44 (IW8-Mod) | Unavailable | **CrossArch** only |
-| Warzone · Caldera 1.64 (IW8-Mod) | Unavailable | **CrossArch** only |
-| Black Ops: Cold War | Unavailable | **CrossArch** only |
-| Black Ops 6 | Unavailable | **CrossArch** only |
-| Black Ops 7 | Rosetta 2 | **CrossArch** or Rosetta 2 |
+| Classic & D3D11 titles (CoD 1 – MW2CR) | **Rosetta 2** (Wine) | **Rosetta 2** (Wine) |
+| Call of Duty 3 (PS2) | **Native ARM64** (`SiliconiumCOD3`) | **Native ARM64** (`SiliconiumCOD3`) |
+| Modern Warfare (2019) (Steam & Offline) | Unavailable | **CrossArch** only |
+| Warzone · Verdansk 1.44 & Caldera 1.64 (IW8-Mod) | Unavailable | **CrossArch** only |
+| Black Ops: Cold War (Steam, Offline & T9-Mod) | Unavailable | **CrossArch** only |
+| Vanguard | Unavailable | **CrossArch** only |
+| Modern Warfare II (Campaign) | Unavailable | **CrossArch** only |
+| Modern Warfare III (Campaign & MP/Zombies) | Unavailable | **CrossArch** only |
+| Black Ops 6 (Offline Campaign & T10-Mod) | Unavailable | **CrossArch** only |
+| Black Ops 7 (Kronos) | Unavailable | **CrossArch** only |
 | Modern Warfare 4 | Unavailable | **CrossArch** only |
 
-To enable CrossArch on macOS 27+, import the full GPTK 4 disk image once in any supported game’s settings. **Automatic** then selects the engine in **bold**.
+To enable CrossArch on macOS 27+, import the full GPTK 4 disk image once in any supported DX12 game’s settings.
 
-**Why macOS 27+ is required for Warzone (IW8-Mod), Cold War, Black Ops 6 and Modern Warfare 4:** Apple’s `CrossArchitecture.framework` requires macOS 27+ (`minos 27.0`), and these titles rely on Wine 12 ARM64EC kernel support (`Randgrid.sys` / `brynhildr.sys`), Metal Direct scanout, and/or CrossArch JIT single-step and instruction-rewrite hooks that Rosetta 2 does not expose.  
-**Why MW2019 and Black Ops 7 also run on macOS 15–26:** Apple’s `D3DMetal.framework` supports macOS 14+ (`minos 14.0`), so those titles can run under Rosetta 2 with Wine 11 x86_64 and Metal 3 on macOS 15–26, and use CrossArch on macOS 27+.
-
-CrossArch is experimental for MW2019 Offline (1.67); Steam MW2019 and Warzone (IW8-Mod) use CrossArch with Metal Direct scanout by default on macOS 27+. [Engine setup](docs/SETUP.md#graphics-and-engines)
+**Why macOS 27+ is required for Direct3D 12 titles:** Apple’s `CrossArchitecture.framework` requires macOS 27+ (`minos 27.0`), and Siliconium’s unified DX12 runtime relies on Wine 12 ARM64EC kernel support (`Randgrid.sys` / `brynhildr.sys` / `geirdriful.sys`), Metal 4 / Metal Direct scanout, and CrossArch JIT single-step and instruction-rewrite hooks that Rosetta 2 does not expose. [Engine setup](docs/SETUP.md#graphics-and-engines)
 
 ## Games and performance
 
-**22 titles** across Steam, Battle.net, Plutonium, community clients and offline play. Tests used a MacBook Pro with M1 Pro at 1440p and 160 Hz unless marked otherwise. Results vary by mode, map and settings.
+**All 26 mainline titles** across Steam, Battle.net, Plutonium, community clients and offline play. Tests used a MacBook Pro with M1 Pro at 1440p and 160 Hz unless marked otherwise. Results vary by mode, map and settings.
 
 | Game | Sources and clients | M1 Pro FPS | Modes and options |
 |:---|:---|---:|:---|
 | **Call of Duty** (2003) | Steam · Offline | **159–160** | GLDirect, COD1Plus and IW-Pad |
 | **United Offensive** (2004) | Steam · Offline | **Up to 160** | Expansion in the original game folder |
 | **Call of Duty 2** (2005) | Steam · Offline | **160** | Controller mapping, up to 307 FPS uncapped |
+| **Call of Duty 3** (2006) | Offline PS2 ISO | **[96–131](COMPATIBILITY.md#call-of-duty-3-ps2)** | Built-in `SiliconiumCOD3` ARM64 · 4K MetalGS (US) · Optional PCSX2 |
 | **Call of Duty 4** (2007) | CoD4X · Steam · Offline | **144–160** | IW3SP-MOD and Bot Warfare |
 | **World at War** (2008) | Plutonium T4 · Steam · Offline | **143–160** | T4Me on Steam, IW-Pad offline |
 | **Modern Warfare 2** (2009) | IW4X · Steam · Offline | **155–160** | MW2 Enhanced, IW-Pad and Bot Warfare |
@@ -151,8 +165,11 @@ CrossArch is experimental for MW2019 Offline (1.67); Steam MW2019 and Warzone (I
 | **Black Ops 4** (2018) | Battle.net · Shield | **≈62** | 1080p scale. Offline Zombies, Multiplayer and Blackout |
 | **Modern Warfare** (2019) | Steam · Offline · IW8-Mod | **68.6**&nbsp;/&nbsp;**72.0** | 1080p campaign / local bots. Warzone below |
 | **MW2 Campaign Remastered** (2020) | Battle.net · H2-Mod · Offline | **≈100** | Campaign and offline file check |
-| **Black Ops: Cold War** (2020) | Offline · T9 Mod | **79–84** | 1080p with CrossArch, MetalFX and T9 Mod Manager |
-| **Black Ops 6** (2024) | Offline | **50** | 1080p campaign with CrossArch and MetalFX |
+| **Black Ops: Cold War** (2020) | Steam · Offline · T9-Mod | **79–84** | 1080p with CrossArch, MetalFX and T9-Mod (Steam online play unverified) |
+| **Vanguard** (2021) | Offline | **72.9–92.8** | 1080p Campaign (`92.8`) and Zombies (`72.9`) on CrossArch + Metal 4 |
+| **Modern Warfare II** (2022) | Offline (Campaign) | **90–118** | 1080p Campaign on CrossArch + Metal 4, clean cutscenes and native ARM64 Oodle |
+| **Modern Warfare III** (2023) | Offline | **50–60** | 1080p Campaign (`50–51.5`) and 6v6 MP w/ Bots (`57.5–60`) on CrossArch + Metal 4 |
+| **Black Ops 6** (2024) | Offline · T10-Mod | **50** | 1080p offline campaign verified; Nebula full builds (`1.0.1`–`1.22.0`) + user-supplied `t10-mod.exe` |
 | **Black Ops 7** (2025) | Kronos in Steam Library | **36.0** | 1080p Zombies sample. Select packs and languages |
 | **Modern Warfare 4** (2026) | Offline | **34.5–37.3** | 1080p campaign with CrossArch and MetalFX |
 
@@ -167,15 +184,19 @@ CrossArch is experimental for MW2019 Offline (1.67); Steam MW2019 and Warzone (I
 
 **Modern Warfare Remastered.** The player reported 150–160 FPS. Resolution and graphics settings were not recorded.
 
-**Modern Warfare (2019) and Warzone.** Each average covers about two minutes at 1080p on a 16 GB M1 Pro. MW2019 Offline ran Fog of War and Hackney Yard with three bots on Rosetta 2; CrossArch ran Verdansk 1.44 at Karst Bridge (the earlier Caldera 1.64 sample at Industrial Docks predates IW8-Mod moving exclusively to macOS 27+ CrossArch). Stutters can occur. Caldera can lose the 3D scene while the HUD stays visible. Warzone gameplay on 1.67 is unverified.
+**Modern Warfare (2019) and Warzone.** Each average covers about two minutes at 1080p on a 16 GB M1 Pro. The earlier MW2019 Offline figures (`68.6` / `72.0` FPS) came from historical Rosetta 2 runs on Fog of War and Hackney Yard; both MW2019 and Warzone (IW8-Mod) now run exclusively on macOS 27+ CrossArch. CrossArch ran Verdansk 1.44 at Karst Bridge (the earlier Caldera 1.64 sample at Industrial Docks predates IW8-Mod moving exclusively to macOS 27+ CrossArch). Stutters can occur. Caldera can lose the 3D scene while the HUD stays visible. Warzone gameplay on 1.67 is unverified.
 
-**Black Ops: Cold War.** The Die Maschine figures come from 1080p Zombies play on a 16 GB M1 Pro with CrossArch, Metal 4 and MetalFX Temporal (Quality), standalone or alongside T9 Mod Manager. Menus pace at 60 FPS and inactive windows drop to 15 FPS via Siliconium’s Reflex sleep hook.
+**Black Ops: Cold War.** The Die Maschine figures come from 1080p Zombies play on a 16 GB M1 Pro with CrossArch, Metal 4 and MetalFX Temporal (Quality), standalone or alongside T9-Mod. Menus pace at 60 FPS and inactive windows drop to 15 FPS via Siliconium’s Reflex sleep hook. Steam Library (AppID `1985810`) requires confirming the ban-risk warning before downloading or launching; live Steam online play is unverified.
 
-**Black Ops 6.** The Most Wanted figures come from 1080p campaign play on a 16 GB M1 Pro with CrossArch, Metal 4 and MetalFX Temporal. The offline campaign requires CrossArch. Menus pace at 60 FPS and unfocused windows drop to 5 FPS via Siliconium’s Reflex sleep hook.
+**Black Ops 6.** The Most Wanted figures come from 1080p campaign play on a 16 GB M1 Pro with CrossArch, Metal 4 and MetalFX Temporal. Offline Campaign (`< 60 GB`) and Nebula full builds (`1.0.1`–`1.22.0` via user-supplied `t10-mod.exe`) run on CrossArch. Menus pace at 60 FPS and unfocused windows drop to 5 FPS via Siliconium’s Reflex sleep hook.
 
-**Black Ops 7.** The Astra Malorum sample used a warm shader cache with frame generation off. Kronos supports individual packs and languages. The [graphics settings](docs/assets/settings-bo7.png) include MetalFX Temporal and Bridgeplay 2x frame generation. Automatic uses Wine 12 ARM64 and Metal 4 on compatible Macs, with Rosetta 2 as a fallback. Warzone in Black Ops 7 can still crash.
+**Black Ops 7.** The Astra Malorum sample used a warm shader cache with frame generation off. Kronos supports individual packs and languages and requires user-supplied `KronosLauncher.exe`. The [graphics settings](docs/assets/settings-bo7.png) include MetalFX Temporal and native Metal 4 DLSS Frame Generation on macOS 27+ CrossArch. Warzone in Black Ops 7 can still crash.
 
-**Modern Warfare 4.** The MAYHEM figures come from a short warm-cache run. The offline campaign requires CrossArch. [Runtime options](docs/assets/settings-mw4.png) include MetalFX Temporal, reflection updates and optional keyboard labels for dialogue choices.
+**Call of Duty 3 (PS2).** Verified on a 16 GB M1 Pro (macOS 27.3) with Siliconium's bundled zero-dependency `SiliconiumCOD3` ARM64 engine (`8×` AF): **96.77–106.90 FPS** headless at Native 4K (`3840×2160`), and live foreground `160 Hz` gameplay reached **~90–95 live 4K GS FPS** (`6×`), **130.1 live QHD GS FPS** (`3×`), and **131.2 live 21:9 Hor+ GS FPS** (`3×`) with live 48 kHz audio.
+
+**Vanguard, Modern Warfare II and Modern Warfare III.** Live-verified at 1080p on a 16 GB M1 Pro (macOS 27.3, GPTK 4.0b4, 100% Native ARM64 CrossArch + Metal 4). **Vanguard** averages **92.82 live FPS** in Campaign Phoenix and **72.88 live FPS** in Zombies Der Anfang. **Modern Warfare II** runs at **89.9–117.8 FPS** in Campaign Strike with Direct scanout, spotless Bink2 cutscenes and native ARM64 Oodle decompression. **Modern Warfare III** averages **50–51.5 live steady-state FPS** in Campaign Operation 627 and **57.5–60.0 live FPS** in Multiplayer Invasion w/ bots with native ARM64 Oodle decompression.
+
+**Modern Warfare 4.** The MAYHEM figures come from a short warm-cache run. The offline campaign requires CrossArch. [Runtime options](docs/assets/settings-mw4.png) include MetalFX Temporal, optional **High-Res Textures** on-demand streaming/local caching/mirrors, reflection updates, Apple7/M1+ NaN/±Inf sampler guards (`.nan11.`), and optional keyboard labels for dialogue choices.
 
 </details>
 
@@ -267,7 +288,7 @@ Right-click Call of Duty 4 in Steam and choose **Manage → CD Keys**. Enter you
 </details>
 
 <details>
-<summary><b>Which settings should I use for Warzone, MW2019, Cold War, Black Ops 6, Black Ops 7 or MW4?</b></summary>
+<summary><b>Which settings should I use for Direct3D 12 games (MW2019, Warzone, Cold War, Vanguard, MWII, MWIII, BO6, BO7 or MW4)?</b></summary>
 
 Start with Automatic. See the [engine guide](docs/SETUP.md#graphics-and-engines) for Black Ops 7 and MW4, or the [MW2019 and Warzone guide](docs/SETUP.md#modern-warfare-and-warzone) for version requirements, engines and private matches.
 
@@ -276,7 +297,7 @@ Start with Automatic. See the [engine guide](docs/SETUP.md#graphics-and-engines)
 <details>
 <summary><b>Where are settings, saves and logs stored?</b></summary>
 
-The engine, Wine environments, shader caches and logs are under `~/Library/Application Support/Siliconium`. Choose **Siliconium → Show Logs** to open the log folder. Use **Restore Defaults** for game settings. Resetting an entire runtime can move profiles and saves to the Trash.
+The engine, Wine environments, shader caches and logs are under `~/Library/Application Support/Siliconium`. Open **Siliconium → Storage & Shaders…** (or **Settings → Storage & Shaders**) to inspect disk usage across shader caches, orphaned caches, recreatable runtime engines, Wine prefixes and saves, build caches and logs, configure automatic cleanup policies, and reclaim space without touching your games or saves. Choose **Siliconium → Show Logs** to open the log folder. Use **Restore Defaults** for game settings. Resetting an entire runtime can move profiles and saves to the Trash.
 
 </details>
 
@@ -284,7 +305,7 @@ The engine, Wine environments, shader caches and logs are under `~/Library/Appli
 
 ## Building from source
 
-Install Xcode Command Line Tools with the macOS 14 SDK or newer. From the repository root, run
+Install Xcode Command Line Tools with the macOS 15 SDK or newer. From the repository root, run
 
 ```bash
 ./build-app.sh
@@ -299,7 +320,7 @@ The build creates `dist/Siliconium.app`. Xcode 26 or later builds the [layered i
 
 **Clients and tools**
 
-**Plutonium**, **IW4X** (GPL-3.0), **CoD4X** ([cod4x.ovh](https://cod4x.ovh)), **Ezz / BOIII** ([boiii-free](https://github.com/Ezz-lol/boiii-free), built on momo5502's BOIII), **CBServers** ([IW7-Mod](https://github.com/CBServers/iw7-mod) & **CB Launcher**, fork of AuroraMod's IW7-Mod, GPL-3.0), **Horizon MW** ([horizonmw.org](https://horizonmw.org)), **H2-Mod** ([alicealys/h2-mod](https://github.com/alicealys/h2-mod), GPL-3.0), **IW8-Mod** (Nebula), **Kronos** (Kronos Launcher for Black Ops 7), **SteamRE** ([DepotDownloader](https://github.com/SteamRE/DepotDownloader)).
+**Plutonium**, **IW4X** (GPL-3.0), **CoD4X** ([cod4x.ovh](https://cod4x.ovh)), **Ezz / BOIII** ([boiii-free](https://github.com/Ezz-lol/boiii-free), built on momo5502's BOIII), **CBServers** ([IW7-Mod](https://github.com/CBServers/iw7-mod) & **CB Launcher**, fork of AuroraMod's IW7-Mod, GPL-3.0), **Horizon MW** ([horizonmw.org](https://horizonmw.org)), **H2-Mod** ([alicealys/h2-mod](https://github.com/alicealys/h2-mod), GPL-3.0), **IW8-Mod** & **T10-Mod** (Nebula), **T9-Mod** ([T9ModManager](https://github.com/FanaticSoftware/T9ModManager)), **Kronos** (Kronos Launcher for Black Ops 7), **SteamRE** ([DepotDownloader](https://github.com/SteamRE/DepotDownloader)).
 
 **Optional fixes**
 
@@ -314,6 +335,10 @@ The build creates `dist/Siliconium.app`. Xcode 26 or later builds the [layered i
 **Emma / InvoxiPlayGames** and **Anthony / serious** (BO3MacFix), **T7Patch** authors, **kopyl**, **cothromachd**, and **Andytizer**.
 
 </details>
+
+## Support
+
+Siliconium is free and open-source. If it has been helpful and you’d like to support ongoing maintenance, optional contributions are welcome through [GitHub Sponsors](https://github.com/sponsors/sirdankdabs) or [Buy Me a Coffee](https://buymeacoffee.com/sirdankdabs).
 
 ## License
 

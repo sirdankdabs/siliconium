@@ -971,6 +971,73 @@ run_probe SIL_METAL4_OPT_EXE=CustomGame.exe SIL_MTLFX_REACTIVE_MODE=0
 echo "$LAST_OUT" | grep -Fq "STAT bc=1 rmp=1 rm_ret=0 rm_cfg=0 wm=1 rc=1 wm_en=1 sig_en=1 mask=0x100"
 echo "PASS  BO6 & Cold War Hooks 1-2 active with Hooks 3-4 auto-disabled (zero load-order conflict) + SIL_METAL4_OPT_EXE"
 
+# 8b. MWII (sp22-cod.exe / cod22-cod.exe / cod.exe) first-class target, cod.exe mwii-vs-mwiii non-collision,
+#     and single-owner Hook 3/4 auto-disable when co-loaded with libbo6-crossarch-arm64.dylib in BOTH load orders
+for mwii_exe in 'C:\mwii\sp22\sp22-cod.exe' 'C:\mwii\cod22-cod.exe'; do
+  PROBE_ARGS=("$mwii_exe")
+  run_probe TEST_MODE=full SIL_MTLFX_REACTIVE_MODE=0
+  echo "$LAST_OUT" | grep -Fq "STAT bc=1 rmp=1 rm_ret=0 rm_cfg=0 wm=1 rc=1 wm_en=1 sig_en=1 mask=0x100" || {
+    echo "FAIL: standalone $mwii_exe should enable all 4 hooks: $LAST_OUT" >&2; exit 1
+  }
+  run_probe MWII_METAL4_OPT=0 SIL_MTLFX_REACTIVE_MODE=0
+  echo "$LAST_OUT" | grep -Fq "STAT bc=0 rmp=0 rm_ret=2 rm_cfg=-1 wm=0 rc=0" || {
+    echo "FAIL: $mwii_exe MWII_METAL4_OPT=0 failed: $LAST_OUT" >&2; exit 1
+  }
+  run_probe TEST_MODE=vram MWII_STAGE_BC=0 MWII_VRAM_BUDGET_MB=6144
+  echo "$LAST_OUT" | grep -Fq "STAT bc=0 rmp=0 rm_ret=2 rm_cfg=-1 wm=1 rc=1 wm_en=1 sig_en=1 mask=0x100" || {
+    echo "FAIL: $mwii_exe MWII_STAGE_BC=0 failed: $LAST_OUT" >&2; exit 1
+  }
+  echo "$LAST_OUT" | grep -Fq "vram_b=6144 vram_s=2048 vc=1 nv=1" || {
+    echo "FAIL: $mwii_exe MWII_VRAM_BUDGET_MB=6144 failed: $LAST_OUT" >&2; exit 1
+  }
+  run_probe MWII_BC_STAGE_MASK=0x104
+  echo "$LAST_OUT" | grep -Fq "mask=0x104" || {
+    echo "FAIL: $mwii_exe MWII_BC_STAGE_MASK=0x104 failed: $LAST_OUT" >&2; exit 1
+  }
+done
+
+# cod.exe non-collision: SIL_REFLEX_APP=mwii must honor MWII_* & ignore MWIII_*; mwiii must honor MWIII_* & ignore MWII_*
+PROBE_ARGS=('C:\mwii\cod.exe')
+run_probe SIL_METAL4_OPT_EXE=cod.exe SIL_REFLEX_APP=mwii MWII_METAL4_OPT=0
+echo "$LAST_OUT" | grep -Fq "STAT bc=0 rmp=0 rm_ret=2 rm_cfg=-1 wm=0 rc=0"
+run_probe SIL_METAL4_OPT_EXE=cod.exe SIL_REFLEX_APP=mwii MWIII_METAL4_OPT=0 MWII_BC_STAGE_MASK=0x104
+echo "$LAST_OUT" | grep -Fq "STAT bc=1 rmp=0 rm_ret=2 rm_cfg=-1 wm=1 rc=1 wm_en=1 sig_en=1 mask=0x104"
+run_probe SIL_METAL4_OPT_EXE=cod.exe SIL_REFLEX_APP=mwiii MWIII_METAL4_OPT=0
+echo "$LAST_OUT" | grep -Fq "STAT bc=0 rmp=0 rm_ret=2 rm_cfg=-1 wm=0 rc=0"
+run_probe SIL_METAL4_OPT_EXE=cod.exe SIL_REFLEX_APP=mwiii MWII_METAL4_OPT=0 MWIII_BC_STAGE_MASK=0x102
+echo "$LAST_OUT" | grep -Fq "STAT bc=1 rmp=0 rm_ret=2 rm_cfg=-1 wm=1 rc=1 wm_en=1 sig_en=1 mask=0x102"
+
+# Single-owner Hook 3/4 isolation when co-loaded with libbo6-crossarch-arm64.dylib in BOTH DYLD load orders
+bo6_ca_dylib="$root/kit/payload/bo6/libbo6-crossarch-arm64.dylib"
+if [ -f "$bo6_ca_dylib" ]; then
+  PROBE_ARGS=('C:\mwii\cod22-cod.exe')
+  for order in "$dylib:$bo6_ca_dylib" "$bo6_ca_dylib:$dylib"; do
+    out_co=$(DYLD_INSERT_LIBRARIES="$order" \
+      SIL_CROSSARCH_EXE=cod22-cod.exe \
+      TEST_IR_PATH="$tmp/good/libmetalirconverter.dylib" \
+      TEST_D3DM_PATH="$tmp/good/D3DMetal.framework/D3DMetal" \
+      TEST_WM_PATH="$tmp/good/winemac.so" \
+      TEST_NT_PATH="$tmp/good/ntdll.so" \
+      TEST_CA_PATH="$tmp/good/libcrossarchitecture.so" \
+      "$tmp/m4opt_probe" "${PROBE_ARGS[@]}" 2>/dev/null)
+    echo "$out_co" | grep -Fq "STAT bc=1 rmp=0 rm_ret=2 rm_cfg=-1 wm=0 rc=0 wm_en=0 sig_en=0 mask=0x100" || {
+      echo "FAIL: MWII co-loaded single-owner Hook 3/4 auto-disable failed ($order): $out_co" >&2; exit 1
+    }
+  done
+  out_ovr=$(DYLD_INSERT_LIBRARIES="$bo6_ca_dylib:$dylib" \
+    SIL_CROSSARCH_EXE=cod22-cod.exe SIL_SURFACE_FLUSH_GUARD=1 SIL_SIGUSR1_GUARD=1 \
+    TEST_IR_PATH="$tmp/good/libmetalirconverter.dylib" \
+    TEST_D3DM_PATH="$tmp/good/D3DMetal.framework/D3DMetal" \
+    TEST_WM_PATH="$tmp/good/winemac.so" \
+    TEST_NT_PATH="$tmp/good/ntdll.so" \
+    TEST_CA_PATH="$tmp/good/libcrossarchitecture.so" \
+    "$tmp/m4opt_probe" "${PROBE_ARGS[@]}" 2>/dev/null)
+  echo "$out_ovr" | grep -Fq "wm_en=1 sig_en=1" || {
+    echo "FAIL: MWII explicit SIL_SURFACE_FLUSH_GUARD=1/SIL_SIGUSR1_GUARD=1 override failed: $out_ovr" >&2; exit 1
+  }
+fi
+echo "PASS  MWII (sp22-cod.exe/cod22-cod.exe/cod.exe) first-class target, mwii/mwiii non-collision, and single-owner Hook 3/4 isolation in both load orders"
+
 # 9. Fail-closed opcode mismatch tests (mismatched libmetalirconverter & mismatched D3DMetal)
 PROBE_ARGS=('C:\bo7\cod25\cod25-cod.exe')
 out_bad_ir=$(DYLD_INSERT_LIBRARIES="$dylib" \
@@ -1289,13 +1356,14 @@ run_mw4_a2() {
   '
 }
 test "$(run_mw4_a2 MW4_OS_BUILD=26C62)" = \
-  "<unset>/<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.g40b4.os26C62"
+  "<unset>/<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.g40b4.os26C62"
 test "$(run_mw4_a2 MW4_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
-  "0/0/0/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62"
+  "0/0/0/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62"
 test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_IR_FLUSH_FRAG_NAN=0)" = \
-  "<unset>/<unset>/<unset>/0/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.ffn0.g40b4.os26C62"
+  "<unset>/<unset>/<unset>/0/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.ffn0.g40b4.os26C62"
 test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_FLUSH_FRAG_NAN=0)" = \
-  "0/<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan00.pi0.rgb0.mlc0.g40b4.os26C62"
+  "0/<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.mlc0.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_D3DM_FORCE_RTZ_TEXWRITE=1)" = "<unset>/<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.rtz1.g40b4.os26C62"
 
 echo "PASS  Wave A2 reverted to Apple defaults on BO7+MW4, BO7 FFN=1 default (.ffn1), opt-in overrides, and universal DX12 cache-tag isolation (BO7/MW4/CW/BO6/MW19/IW8-Mod)"
 

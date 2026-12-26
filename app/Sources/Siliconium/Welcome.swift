@@ -207,6 +207,7 @@ struct WelcomeView: View {
         switch game {
         case .boiii: "BOIII / Ezz"
         case .iw7mod: "IW7-Mod"
+        case .kronos: "Kronos Launcher"
         default: game.tileClient
         }
     }
@@ -216,7 +217,7 @@ struct WelcomeView: View {
         case .steam: "Install or play games from your Steam account"
         case .battlenet: "Black Ops 4 and MW2 Campaign Remastered"
         case .plutonium: "World at War, Black Ops, Black Ops II and MW3"
-        case .ownFiles: "Play offline from a Windows game folder"
+        case .ownFiles: "Play from a Windows game folder or a Call of Duty 3 PS2 disc image"
         default: game.subtitle
         }
     }

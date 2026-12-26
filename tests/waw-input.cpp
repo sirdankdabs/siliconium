@@ -54,6 +54,28 @@ static void test_xinput_selector() {
     return true;
   }, noopLog, out));
   assert(sel2.slot == 2 && out.buttons == kStart);
+
+  // Drift-resistant XInput selection: worn stick on slot 0 (~9500 static drift)
+  // must NOT block switching to active slot 1, and worn stick on slot 2 (~10000)
+  // must NOT steal control from idle slot 1.
+  XInputSelector selDrift;
+  bool pD[4] = {true, true, true, false};
+  PadSnapshot sD[4]{};
+  sD[0].lx = 9500;
+  sD[2].rx = -10000;
+  auto pollD = [&](int i, PadSnapshot& d) { if (!pD[i]) return false; d = sD[i]; return true; };
+  assert(selDrift.poll(2000, pollD, noopLog, out));
+  assert(selDrift.slot == 0);
+  // Steady-state 100 ms rescan: slot 2 static drift stays ignored, slot 1 button press wins.
+  assert(selDrift.poll(2260, pollD, noopLog, out));
+  assert(selDrift.slot == 0);  // slot 2 static drift rejected!
+  sD[1].buttons = kBtnX;
+  assert(selDrift.poll(2360, pollD, noopLog, out));
+  assert(selDrift.slot == 1 && out.buttons == kBtnX);
+  // Slot 1 goes idle; slot 0 and slot 2 static drift still cannot hijack slot 1.
+  sD[1].buttons = 0;
+  assert(selDrift.poll(2500, pollD, noopLog, out));
+  assert(selDrift.slot == 1);
 }
 
 static void test_dual_pad_arbitrator() {
@@ -110,6 +132,32 @@ static void test_dual_pad_arbitrator() {
   wSnap.ry = 15000;
   assert(arb.poll(860, pollX, pollW, out));
   assert(out.ry == 15000);
+
+  // Fast 32 ms WinMM probe catches a short ~50 ms button tap while XInput is idle,
+  // and static drift on XInput slot 0 cannot reclaim control from active WinMM pad.
+  DualPadArbitrator arbFast;
+  PadSnapshot xDrift{}, wPad{};
+  xDrift.lx = 9000;  // worn XInput stick resting off-center
+  auto pollXD = [&](PadSnapshot& d) { d = xDrift; return true; };
+  auto pollWP = [&](PadSnapshot& d) { d = wPad; return true; };
+  assert(arbFast.poll(100, pollXD, pollWP, out));  // records baselines
+  assert(!arbFast.preferWinmm);
+  wPad.buttons = kBtnA;  // quick tap at t=132 ms (32 ms later)
+  assert(arbFast.poll(132, pollXD, pollWP, out));
+  assert(arbFast.preferWinmm && out.buttons == kBtnA);
+  wPad.buttons = 0;      // released at t=164 ms; XInput still has static drift lx=9000
+  assert(arbFast.poll(164, pollXD, pollWP, out));
+  assert(arbFast.preferWinmm);  // static drift did NOT reclaim!
+  // Genuine new XInput press reclaims immediately.
+  xDrift.buttons = kStart;
+  assert(arbFast.poll(180, pollXD, pollWP, out));
+  assert(!arbFast.preferWinmm && out.buttons == kStart);
+
+  // WinMM stick movement (>11000 delta from baseline) switches from idle XInput to WinMM.
+  xDrift.buttons = 0;
+  wPad.rx = 18000;
+  assert(arbFast.poll(220, pollXD, pollWP, out));
+  assert(arbFast.preferWinmm && out.rx == 18000);
 }
 
 static void test_winmm_controllers() {
@@ -267,6 +315,135 @@ static void test_winmm_controllers() {
   assert(s.lt == 255 && s.rt == 255);
   assert((s.buttons & (kLThumb | kRThumb)) == (kLThumb | kRThumb));
   assert((s.buttons & (kBack | kStart)) == 0);
+
+  // 9. Sony DualShock 3 raw HID (054c:0268) button order + digital L2/R2 + PlayStation detection
+  WinmmCaps ds3{};
+  ds3.vendor = 0x054Cu;
+  ds3.product = 0x0268u;
+  ds3.caps = kCapHasZ | kCapHasR | kCapHasU | kCapHasV;
+  ds3.numAxes = 6;
+  ds3.numButtons = 17;
+  ds3.name = L"Wine joystick driver";
+  assert(classify_winmm(ds3) == WinmmFamily::sonyDs3);
+  assert(is_playstation_caps(ds3));
+  WinmmRaw rDs3{};
+  rDs3.buttons = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 8) | (1u << 9) |
+                 (1u << 10) | (1u << 14) | (1u << 15);  // Select, Start, Up, L2, R2, L1, Cross, Square
+  s = translate_winmm(ds3, rDs3);
+  assert((s.buttons & (kBack | kStart | kDpadUp | kLShoulder | kBtnA | kBtnX)) ==
+         (kBack | kStart | kDpadUp | kLShoulder | kBtnA | kBtnX));
+  assert(s.lt == 255 && s.rt == 255);
+
+  // 10. Expanded third-party PS4/PS5 HID vendors under Wine WinMM + Touchpad click (bit 13 -> Back)
+  for (uint16_t vid : { uint16_t(0x044Fu), uint16_t(0x1532u), uint16_t(0x2563u),
+                        uint16_t(0x2C22u), uint16_t(0x2E95u), uint16_t(0x3285u), uint16_t(0x9886u) }) {
+    WinmmCaps tp{};
+    tp.vendor = vid;
+    tp.product = vid == 0x1532u ? 0x1000u : 0x0001u;
+    tp.caps = kCapHasZ | kCapHasR | kCapHasU | kCapHasV;
+    tp.numAxes = 6;
+    tp.numButtons = 14;
+    tp.name = L"Wine joystick driver";
+    assert(classify_winmm(tp) == WinmmFamily::sony);
+    assert(is_playstation_caps(tp));
+    WinmmRaw rTp{};
+    rTp.buttons = (1u << 13);  // Touchpad click -> Back
+    s = translate_winmm(tp, rTp);
+    assert((s.buttons & kBack) == kBack);
+  }
+
+  // 11. Xbox Series / Elite / 8BitDo 5-axis 11-16 button pad stays on Xbox 10-button layout
+  WinmmCaps xbSeries{};
+  xbSeries.vendor = 0x045Eu;
+  xbSeries.product = 0x0B12u;
+  xbSeries.caps = kCapHasZ | kCapHasR | kCapHasU;  // 5 axes, no V
+  xbSeries.numAxes = 5;
+  xbSeries.numButtons = 12;
+  xbSeries.name = L"Wine joystick driver";
+  assert(is_xinput_winmm_layout(xbSeries));
+  assert(classify_winmm(xbSeries) == WinmmFamily::xboxGeneric);
+  assert(!is_playstation_caps(xbSeries));
+  WinmmRaw rXbs{};
+  rXbs.buttons = (1u << 6) | (1u << 7);  // Back, Start (must NOT become LT/RT!)
+  s = translate_winmm(xbSeries, rXbs);
+  assert((s.buttons & (kBack | kStart)) == (kBack | kStart));
+  assert(s.lt == 0 && s.rt == 0);
+
+  // 12. Google Stadia (18d1:9400) -> xboxGeneric
+  WinmmCaps stadia{};
+  stadia.vendor = 0x18D1u;
+  stadia.product = 0x9400u;
+  stadia.caps = kCapHasZ | kCapHasR | kCapHasU | kCapHasV;
+  stadia.numAxes = 6;
+  stadia.numButtons = 15;
+  stadia.name = L"Wine joystick driver";
+  assert(classify_winmm(stadia) == WinmmFamily::xboxGeneric);
+
+  // 13. Wine 6-axis WinmmBaseline: hid_device_add_gamepad (Z=LT, R=RT, V=RX, U=RY)
+  WinmmCaps wine6x{};
+  wine6x.vendor = 0x2DC8u;  // 8BitDo generic 6-axis HID
+  wine6x.caps = kCapHasZ | kCapHasR | kCapHasU | kCapHasV;
+  wine6x.numAxes = 6;
+  wine6x.numButtons = 12;
+  wine6x.name = L"Wine joystick driver";
+  WinmmBaseline base6x{};
+  WinmmRaw rest6x{};
+  rest6x.x = 32768; rest6x.y = 32768;
+  rest6x.z = 0; rest6x.r = 0; rest6x.u = 32768; rest6x.v = 32768;
+  s = translate_winmm(wine6x, rest6x, &base6x);
+  assert(base6x.valid && base6x.sixAxis == WinmmBaseline::SixAxisMode::xinputZLT_RRT_VRS_URS);
+  assert(s.lt == 0 && s.rt == 0 && std::abs(s.rx) < 100 && std::abs(s.ry) < 100);
+  WinmmRaw pull6x = rest6x;
+  pull6x.z = 65535; pull6x.r = 32768; pull6x.v = 65535; pull6x.u = 0;
+  s = translate_winmm(wine6x, pull6x, &base6x);
+  assert(s.lt == 255 && s.rt >= 126 && s.rt <= 129 && s.rx > 32000 && s.ry > 32000);
+
+  // 14. WineBus SDL unmapped 6-axis (Z=RX, V=RY, U=LT, R=RT)
+  WinmmBaseline baseSdl{};
+  WinmmRaw restSdl{};
+  restSdl.x = 32768; restSdl.y = 32768;
+  restSdl.z = 32768; restSdl.v = 32768; restSdl.u = 0; restSdl.r = 0;
+  s = translate_winmm(wine6x, restSdl, &baseSdl);
+  assert(baseSdl.valid && baseSdl.sixAxis == WinmmBaseline::SixAxisMode::sdlZRX_RRT_ULT_VRY);
+  WinmmRaw pullSdl = restSdl;
+  pullSdl.z = 0; pullSdl.v = 0; pullSdl.u = 65535; pullSdl.r = 65535;
+  s = translate_winmm(wine6x, pullSdl, &baseSdl);
+  assert(s.rx < -32000 && s.ry > 32000 && s.lt == 255 && s.rt == 255);
+
+  // 15. Trigger baseline normalization: mid-resting (0x8000) and inverted max-resting (0xFFFF)
+  WinmmBaseline baseMid{};
+  WinmmRaw restMid{};
+  restMid.z = 32768; restMid.r = 32768; restMid.v = 32768; restMid.u = 32768;
+  s = translate_winmm(ds5, restMid, &baseMid);
+  assert(s.lt == 0 && s.rt == 0);
+  WinmmRaw pullMid = restMid;
+  pullMid.v = 65535; pullMid.u = 0;
+  s = translate_winmm(ds5, pullMid, &baseMid);
+  assert(s.lt == 255 && s.rt == 255);
+
+  WinmmBaseline baseInv{};
+  WinmmRaw restInv{};
+  restInv.z = 32768; restInv.r = 32768; restInv.v = 65535; restInv.u = 65535;
+  s = translate_winmm(ds5, restInv, &baseInv);
+  assert(s.lt == 0 && s.rt == 0);
+  WinmmRaw pullInv = restInv;
+  pullInv.v = 0; pullInv.u = 32768;
+  s = translate_winmm(ds5, pullInv, &baseInv);
+  assert(s.lt == 255 && s.rt >= 126 && s.rt <= 129);
+
+  // 16. 5-axis Wine HID variant (hasZ|hasU|hasV, !hasR): V=RX, U=RY, Z=shared triggers
+  WinmmCaps wine5uv{};
+  wine5uv.vendor = 0x045Eu;
+  wine5uv.product = 0x028Eu;
+  wine5uv.caps = kCapHasZ | kCapHasU | kCapHasV;
+  wine5uv.numAxes = 5;
+  wine5uv.numButtons = 10;
+  wine5uv.name = L"Wine joystick driver";
+  WinmmRaw r5uv{};
+  r5uv.v = 65535; r5uv.u = 0;  // right stick right + up
+  r5uv.z = 0;                  // shared Z -> RT full
+  s = translate_winmm(wine5uv, r5uv);
+  assert(s.rx > 32000 && s.ry > 32000 && s.rt == 255 && s.lt == 0);
 }
 
 static void test_stick_and_menu_helpers() {

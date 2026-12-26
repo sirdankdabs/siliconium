@@ -140,6 +140,19 @@ struct LaunchTarget: Equatable, Sendable {
                     availableFixes: []
                 )
             }
+            if gameId == "bo6" {
+                return Presentation(
+                    gameTitle: gameTitle,
+                    modeTitle: "T10-Mod",
+                    year: year,
+                    badge: badge,
+                    iconSublabel: "T10-MOD",
+                    colors: colors,
+                    defaultAppName: "Black Ops 6 (T10-Mod)",
+                    activeFixTitle: nil,
+                    availableFixes: []
+                )
+            }
             if gameId == "bo7" {
                 return Presentation(
                     gameTitle: gameTitle,
@@ -210,8 +223,11 @@ struct LaunchTarget: Equatable, Sendable {
             let year = title?.year ?? ""
             let badge = title?.badge ?? "Own"
             let colors = title?.colors ?? Game.ownFiles.colors
-            let modeTitle = title?.additionalModes.first { $0.id == modeId }?.title ?? title?.mode.title ?? "Campaign"
-            let fixes = (title?.mods ?? []).filter { Self.fixApplies($0, toMode: modeId, titleId: gameId) }
+            let modeTitle: String = {
+                if gameId == "mwiii" && modeId == "play" { return "Play" }
+                return title?.additionalModes.first { $0.id == modeId }?.title ?? title?.mode.title ?? "Campaign"
+            }()
+            let fixes = (title?.mods ?? []).filter { !$0.opensLinked && Self.fixApplies($0, toMode: modeId, titleId: gameId) }
             let effectiveFix: SteamTitle.Mod? = {
                 if let ov = fixOverride {
                     return ov == "none" ? nil : fixes.first { $0.id == ov }
@@ -219,7 +235,7 @@ struct LaunchTarget: Equatable, Sendable {
                 guard let t = title, let chosen = state.ownMod(t) else { return nil }
                 return fixes.contains(where: { $0.id == chosen.id }) ? chosen : nil
             }()
-            let shortMode = modeId == "mp" ? "MP" : (modeId == "play" ? "OFFLINE" : "CAMPAIGN")
+            let shortMode = modeId == "mp" ? (gameId == "mwiii" ? "MP / ZM" : "MP") : (modeId == "play" ? "OFFLINE" : "CAMPAIGN")
             let sublabel = effectiveFix.map { Self.shortFixLabel($0.id) } ?? shortMode
             let fixSuffix = effectiveFix.map { " (\($0.title))" } ?? ""
             return Presentation(
@@ -250,6 +266,18 @@ struct LaunchTarget: Equatable, Sendable {
                 modeTitle = "CB Launcher"
                 sublabel = "LAUNCHER"
                 defaultName = "CB Launcher"
+            } else if game == .t9mod {
+                modeTitle = "T9-Mod"
+                sublabel = "T9-MOD"
+                defaultName = "Black Ops: Cold War (T9-Mod)"
+            } else if game == .t10mod {
+                modeTitle = "T10-Mod"
+                sublabel = "T10-MOD"
+                defaultName = "Black Ops 6 (T10-Mod)"
+            } else if game == .kronos {
+                modeTitle = "Kronos Launcher"
+                sublabel = "KRONOS"
+                defaultName = "Black Ops 7 (Kronos)"
             } else {
                 modeTitle = game.modes.first(where: { $0.id == modeId })?.title ?? game.client
                 sublabel = game == .iw8mod ? "WARZONE" : game.tileClient.uppercased()
@@ -297,6 +325,7 @@ struct LaunchTarget: Equatable, Sendable {
         case "iw7mod": return "IW7-MOD"
         case "shield": return "SHIELD"
         case "h2mod": return "H2-MOD"
+        case "t10mod": return "T10-MOD"
         default: return fixId.uppercased()
         }
     }
@@ -308,6 +337,7 @@ struct LaunchTarget: Equatable, Sendable {
         case "cod1plus_iwpad": return modeId == "sp" || modeId == "mp"
         case "iw3spmod", "t6spmod", "t4me", "iwpad", "mw2enhanced", "mw2enhanced_iwpad": return modeId == "sp"
         case "cleanops", "iw7mod", "shield", "h2mod": return true
+        case "t10mod": return titleId == "bo6"
         default: return true
         }
     }
@@ -461,7 +491,12 @@ enum LaunchCommandParser {
             let game = normalizeCatalogId(rawGame)
             guard let title = OwnGameTitle.catalog.first(where: { $0.id == game }) else { return nil }
             let requested = normalizeSteamMode(t2, game: game)
-            let mode = title.additionalModes.first { $0.id == requested }?.id ?? title.mode.id
+            let mode: String
+            if game == "mwiii" {
+                mode = (requested == "sp" || requested == "mp") ? requested : "play"
+            } else {
+                mode = title.additionalModes.first { $0.id == requested }?.id ?? title.mode.id
+            }
             return .play(LaunchTarget(source: .own, gameId: game, modeId: mode, fixOverride: fixOverride, stayOpen: stayOpen))
 
         case "iw4x", "iw4":
@@ -486,6 +521,12 @@ enum LaunchCommandParser {
         case "iw8mod", "iw8", "warzone":
             return .play(LaunchTarget(source: .client, gameId: "iw8mod", modeId: "warzone", stayOpen: stayOpen))
 
+        case "t10mod", "t10":
+            return .play(LaunchTarget(source: .client, gameId: "t10mod", modeId: "play", stayOpen: stayOpen))
+
+        case "kronos", "bo7kronos":
+            return .play(LaunchTarget(source: .steam, gameId: "bo7", modeId: "kronos", stayOpen: stayOpen))
+
         case "bo3mac":
             let mode = t1 == "steam" ? "steam" : "servers"
             return .play(LaunchTarget(source: .bo3mac, gameId: "bo3", modeId: mode, stayOpen: stayOpen))
@@ -503,7 +544,7 @@ enum LaunchCommandParser {
         case "plutonium", "waw", "bo1", "bo2", "iw5", "t4", "t5", "t6": return .plutonium
         case "steam": return .steam
         case "battlenet", "bnet", "bo4": return .battlenet
-        case "offline", "own", "ownfiles": return .ownFiles
+        case "offline", "own", "ownfiles", "cod3": return .ownFiles
         case "iw4", "iw4x": return .iw4
         case "cod4x": return .cod4x
         case "boiii", "ezz": return .boiii
@@ -511,6 +552,9 @@ enum LaunchCommandParser {
         case "iw7mod", "iw7": return .iw7mod
         case "horizonmw", "hmw": return .horizonmw
         case "iw8mod", "iw8": return .iw8mod
+        case "t9mod", "t9", "coldwar": return .t9mod
+        case "t10mod", "t10": return .t10mod
+        case "kronos", "bo7kronos": return .kronos
         case "alterware": return .alterware
         default: return Game.sidebarTarget(for: s)
         }
@@ -531,7 +575,10 @@ enum LaunchCommandParser {
         case "t8": return "bo4"
         case "h2", "mw2cr": return "mw2r"
         case "t9", "bocw", "bo5": return "coldwar"
-        case "t10", "cod24", "sp24": return "bo6"
+        case "vg", "s4", "cod21": return "vanguard"
+        case "mw22", "mw2022", "cod22", "sp22", "iw9": return "mwii"
+        case "mw23", "mw2023", "cod23", "sp23", "jup": return "mwiii"
+        case "t10", "t10mod", "cod24", "sp24": return "bo6"
         case "mw2019": return "mw19"
         case "cod26", "sp26", "mw2026": return "mw4"
         case "cod25", "kronos": return "bo7"
@@ -559,7 +606,14 @@ enum LaunchCommandParser {
 
     private static func normalizeSteamMode(_ raw: String?, game: String) -> String {
         if game == "bo7" { return "kronos" }
-        if game == "mw19" { return "play" }
+        if game == "mw19" || game == "coldwar" || game == "bo6" || game == "vanguard" { return "play" }
+        if game == "mwiii" {
+            switch raw?.lowercased() {
+            case "mp", "multiplayer", "zm", "zombies", "coop", "co-op", "specops", "dmz": return "mp"
+            case "sp", "campaign": return "sp"
+            default: return "play"
+            }
+        }
         switch raw?.lowercased() {
         case "mp", "multiplayer": return "mp"
         case "zm", "zombies": return "zm"
@@ -1024,20 +1078,36 @@ enum ShortcutCreator {
         let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         try plistData.write(to: sContents.appendingPathComponent("Info.plist"))
 
-        // Best-effort ad-hoc sign so macOS treats the local shortcut bundle cleanly
+        // Ad-hoc sign so macOS treats the local shortcut bundle cleanly; fail rather
+        // than installing a broken Mach-O bundle if signing fails.
         let sign = Process()
+        let signErr = Pipe()
         sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
         sign.arguments = ["-fs", "-", staged.path]
         sign.standardOutput = FileHandle.nullDevice
-        sign.standardError = FileHandle.nullDevice
-        try? sign.run()
+        sign.standardError = signErr
+        try sign.run()
         sign.waitUntilExit()
-
-        // Replace existing bundle if user confirmed overwrite in NSSavePanel
-        if fm.fileExists(atPath: bundleURL.path) {
-            try fm.removeItem(at: bundleURL)
+        if sign.terminationStatus != 0 {
+            let errText = String(data: signErr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw NSError(
+                domain: "io.github.siliconium.shortcut",
+                code: Int(sign.terminationStatus),
+                userInfo: [
+                    NSLocalizedDescriptionKey: errText.isEmpty
+                        ? "Failed to sign shortcut bundle (codesign exited \(sign.terminationStatus))."
+                        : "Failed to sign shortcut bundle: \(errText)"
+                ]
+            )
         }
-        try fm.moveItem(at: staged, to: bundleURL)
+
+        // Replace existing bundle atomically if user confirmed overwrite in NSSavePanel
+        if fm.fileExists(atPath: bundleURL.path) {
+            _ = try fm.replaceItemAt(bundleURL, withItemAt: staged, backupItemName: nil, options: [])
+        } else {
+            try fm.moveItem(at: staged, to: bundleURL)
+        }
         // Touch the bundle root and notify LaunchServices so Finder/Spotlight show the custom icon immediately
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: bundleURL.path)
         _ = LSRegisterURL(bundleURL as CFURL, true)
@@ -1205,14 +1275,16 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Dedicated clients ready
-        let clients: [Game] = [.cod4x, .iw4, .boiii, .iw7mod, .horizonmw, .iw8mod].filter { state.isReady($0) }
+        let clients: [Game] = [.cod4x, .iw4, .boiii, .iw7mod, .horizonmw, .iw8mod, .t9mod].filter { state.isReady($0) }
         if !clients.isEmpty {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             let header = NSMenuItem(title: "Clients", action: nil, keyEquivalent: "")
             header.isEnabled = false
             menu.addItem(header)
             for g in clients {
-                if let first = g.modes.first {
+                if g == .t9mod {
+                    addItem("\(g.title) (\(g.client))", target: LaunchTarget(source: .client, gameId: g.rawValue, modeId: "play"))
+                } else if let first = g.modes.first {
                     addItem("\(g.title) (\(g.client))", target: LaunchTarget(source: .client, gameId: g.rawValue, modeId: first.id))
                 }
                 if (g == .cod4x || g == .iw4), state.bwInstalled(for: g) != nil {
@@ -1225,7 +1297,11 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
         let steamReady = SteamTitle.catalog.filter {
             if $0.isBO7Kronos { return state.bo7Status.installed }
             guard state.steamLibrary[$0.id]?.state == "installed" else { return false }
-            return $0.id != "mw19" || state.iw8RuntimeReady(warzone: false, steamMW19: true)
+            if $0.id == "mw19" { return state.iw8RuntimeReady(warzone: false, steamMW19: true) }
+            if $0.id == "coldwar" {
+                return ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 && state.snapshot.coldWarCrossArchKit
+            }
+            return true
         }
         if !steamReady.isEmpty {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
@@ -1253,8 +1329,11 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
 
         // Offline ("Your Own Game Files") ready games
         let ownReady = OwnGameTitle.catalog.filter {
-            (["coldwar", "bo6", "mw4"].contains($0.id) || state.engineInstalled) && state.ownFolder(for: $0) != nil
+            if $0.id == "cod3" { return state.snapshot.cod3Ready }
+            let isIWDX12 = IWDX12Preferences.titleIds.contains($0.id)
+            return (["coldwar", "bo6", "mw4", "mw19"].contains($0.id) || isIWDX12 || state.engineInstalled) && state.ownFolder(for: $0) != nil
                 && ($0.id != "mw19" || state.iw8RuntimeReady(warzone: false))
+                && (!isIWDX12 || state.iwDX12RuntimeReady(for: $0.id))
                 && ($0.id != "coldwar" || state.snapshot.coldWarCrossArchKit)
                 && ($0.id != "bo6" || state.snapshot.coldWarCrossArchKit)
                 && ($0.id != "mw4" || state.snapshot.coldWarCrossArchKit)
@@ -1264,7 +1343,13 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             let sub = NSMenu(title: "Offline Campaigns")
             for title in ownReady {
-                addItem("\(title.title) — \(title.mode.title)", target: LaunchTarget(source: .own, gameId: title.id, modeId: title.mode.id), to: sub)
+                if title.id == "mwiii", let folder = state.ownFolder(for: title) {
+                    for mode in state.ownAvailableModes(for: title, in: folder) {
+                        addItem("\(title.title) — \(mode.title)", target: LaunchTarget(source: .own, gameId: title.id, modeId: mode.id), to: sub)
+                    }
+                } else {
+                    addItem("\(title.title) — \(title.mode.title)", target: LaunchTarget(source: .own, gameId: title.id, modeId: title.mode.id), to: sub)
+                }
             }
             let item = NSMenuItem(title: "Offline Campaigns", action: nil, keyEquivalent: "")
             item.submenu = sub

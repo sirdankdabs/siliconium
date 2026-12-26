@@ -1,0 +1,843 @@
+diff --git a/host/main.cpp b/host/main.cpp
+index ce8f72e..8370506 100644
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -703,7 +703,15 @@ static void log_start_lines(int argc, char **argv) {
+ // same names (a picture that cannot be shown, such as one while the display is off, is skipped).
+ static int run_threads_headless(const std::function<int()> &emulate) {
+     ps2::init_graphics();
+-    ps2::g_options.on_vblank = [] { ps2::post_present(); };
++    ps2::g_options.on_vblank = [] {
++        if (!ps2::cod3_flip_paced()) ps2::post_present();
++    };
++    ps2::g_options.on_flip = []() -> double {
++        ps2::post_present();
++        if (ps2::os::env("SIL_COD3_PACE_HEADLESS") == "1") return 1.0;
++        if (!ps2::os::env("SIL_COD3_VIRTUAL_HZ").empty()) return -1.0;
++        return 0.0;
++    };
+     const std::string pictures = ps2::g_options.frames_dir;
+     ps2::g_options.frames_dir.clear();  // the emulation thread must not read the picture back itself
+     ps2::g_options.sync_pictures = true;
+diff --git a/host/window.cpp b/host/window.cpp
+index 69b42d0..38f86ce 100644
+--- a/host/window.cpp
++++ b/host/window.cpp
+@@ -528,14 +528,15 @@ void play_pad_script() {
+ // --- the key file and the key card ---
+ 
+ void apply_mouse_mode() {
+-    // a mouse that pushes a stick needs the pointer locked in the window, else it runs into the window's edge
+-    const bool want = g_window && g_keys.mouse_stick != 0 && !g_menu.is_open() && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS);
++    // a mouse that pushes a stick or drives COD3 camera directly needs the pointer locked in the window
++    const bool want = g_window && (g_keys.mouse_stick != 0 || ps2::cod3_direct_mouse()) && !g_menu.is_open() && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS);
+     if ((SDL_GetRelativeMouseMode() == SDL_TRUE) != want) SDL_SetRelativeMouseMode(want ? SDL_TRUE : SDL_FALSE);
+     const bool focused = g_window && !g_menu.is_open() && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS);
+     SDL_ShowCursor(focused ? SDL_DISABLE : SDL_ENABLE);
+     g_mouse_sum_x = g_mouse_sum_y = 0;
+     g_mouse_vx = g_mouse_vy = 0.0;
+     g_mouse_sample = SDL_GetTicks();
++    ps2::cod3_clear_mouse();
+ }
+ 
+ void remember_keys_time() {
+@@ -813,7 +814,7 @@ void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, s
+         const bool walking = ldx || ldy;
+         push_stick(walking ? ldx : g_last_dx, walking ? ldy : g_last_dy, rx, ry);
+     }
+-    if (g_keys.mouse_stick) {
++    if (g_keys.mouse_stick && !ps2::cod3_direct_mouse()) {
+         std::uint8_t mx = 0x80, my = 0x80;
+         mouse_stick_value(mx, my);
+         std::uint8_t &sx = g_keys.mouse_stick == 1 ? lx : rx, &sy = g_keys.mouse_stick == 1 ? ly : ry;
+@@ -1119,6 +1120,7 @@ void close_menu(const char *why) {
+     apply_mouse_mode();
+     std::fprintf(stderr, "[menu] the quick menu closes (%s) after %.1f s; the game goes on\n", why, (SDL_GetTicks() - g_menu_opened_ticks) / 1000.0);
+     g_menu_hold.store(false, std::memory_order_release);
++    g_menu_hold.notify_all();
+ }
+ 
+ void close_menu_if_open(const char *why) { close_menu(why); }
+@@ -1536,9 +1538,13 @@ void poll() {
+             }
+             apply_mouse_mode();
+         }
+-        if (e.type == SDL_MOUSEMOTION && g_keys.mouse_stick && SDL_GetRelativeMouseMode()) {
+-            g_mouse_sum_x += e.motion.xrel;
+-            g_mouse_sum_y += e.motion.yrel;
++        if (e.type == SDL_MOUSEMOTION && SDL_GetRelativeMouseMode()) {
++            if (ps2::cod3_direct_mouse()) {
++                ps2::cod3_add_mouse(e.motion.xrel, e.motion.yrel);
++            } else if (g_keys.mouse_stick) {
++                g_mouse_sum_x += e.motion.xrel;
++                g_mouse_sum_y += e.motion.yrel;
++            }
+         }
+         if (e.type == SDL_MOUSEWHEEL) {
+             // a turn of the wheel is a press of about a tenth of a second, which the game sees for a few frames
+@@ -1622,16 +1628,13 @@ bool audio_paced() {
+ 
+ constexpr double kSteerMs = 90.0;  // the sound the clock-paced game keeps waiting for the device: enough that a device taking large blocks does not dip it under the stretcher's gap guard (~45 ms with a 20 ms frame), which would stretch the sound for no reason
+ 
+-// Waits until the performance counter reaches `target`: sleeps while more than 2 ms are left, then spins, for a frame edge within
+-// a few microseconds (SDL_Delay alone wakes up to a millisecond late, which is the unevenness this is meant to remove).
++// SDL's counter frequency is platform-specific. Keep sub-millisecond precision
++// while sleeping through the deadline, including the last fraction of a frame.
+ void wait_until(std::uint64_t target) {
+-    const std::uint64_t frequency = SDL_GetPerformanceFrequency();
+-    for (;;) {
+-        const std::uint64_t now = SDL_GetPerformanceCounter();
+-        if (now >= target) return;
+-        const double left_ms = static_cast<double>(target - now) * 1000.0 / static_cast<double>(frequency);
+-        if (left_ms > 2.0) SDL_Delay(static_cast<Uint32>(left_ms - 1.5));
+-        else std::this_thread::yield();
++    const std::uint64_t now = SDL_GetPerformanceCounter();
++    if (now < target) {
++        const auto seconds = static_cast<double>(target - now) / static_cast<double>(SDL_GetPerformanceFrequency());
++        std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+     }
+ }
+ 
+@@ -1680,9 +1683,9 @@ void pace() {
+     const std::uint64_t frequency = SDL_GetPerformanceFrequency();
+     const std::uint64_t period = ps2::g_options.pal ? frequency / 50 : frequency * 1001 / 60000;  // NTSC fields are 59.94 a second (system.cpp, frame_cycles)
+     const std::uint64_t now = SDL_GetPerformanceCounter();
+-    if (g_last && now - g_last < period) {
+-        SDL_Delay(static_cast<Uint32>((period - (now - g_last)) * 1000 / frequency));
++    if (g_last && now < g_last + 2 * period) {
+         g_last += period;
++        wait_until(g_last);
+     } else {
+         g_last = now;
+     }
+@@ -1816,7 +1819,74 @@ FrameLog &frame_log() {  // made on first use, so switches.txt can set PS2_FRAME
+     return log;
+ }
+ 
++void cod3_log_audio() {
++    static const bool on = !ps2::os::env("SIL_COD3_FLIP_LOG").empty();
++    if (!on || !g_audio || !g_pipe) return;
++    static double last_t = 0.0;
++    static std::uint64_t last_pushed = 0, last_dry = 0, last_silence = 0;
++    const double now = audio_seconds();
++    const ps2sound::PipeStats s = g_pipe->stats();
++    if (last_t == 0.0) {
++        last_t = now;
++        last_pushed = s.pushed;
++        last_dry = s.dry;
++        last_silence = s.silence;
++        return;
++    }
++    const double dt = now - last_t;
++    if (dt < 2.0) return;
++    const double rate = static_cast<double>(s.pushed - last_pushed) / (dt * 48000.0);
++    std::fprintf(stderr, "[cod3-audio] spu2 %.4fx (%.0f Hz), queued %.1f ms, tempo %.3f, dry +%llu (total %llu), silence +%.1f ms\n",
++                 rate, rate * 48000.0, g_pipe->queued_ms(), g_pipe->tempo(),
++                 static_cast<unsigned long long>(s.dry - last_dry), static_cast<unsigned long long>(s.dry),
++                 static_cast<double>(s.silence - last_silence) / 48.0);
++    last_t = now;
++    last_pushed = s.pushed;
++    last_dry = s.dry;
++    last_silence = s.silence;
++}
++
++// Audio bookkeeping and rate steering for COD3 flip-paced frames (returns <= 0 for unlimited).
++double cod3_audio_flip_rate() {
++    if (!g_audio || !g_pipe) return no_limit() ? 0.0 : 1.0;
++    g_pipe->frame(audio_seconds());
++    static bool stuck = false;
++    double rate = 1.0;
++    if (no_limit()) {
++        rate = 0.0;
++    } else if (!stuck) {
++        const double steer = std::clamp((g_pipe->queued_ms() - kSteerMs) / kSteerMs * 0.02, -0.01, 0.01);
++        rate = 1.0 / (1.0 + steer);
++        const double hold = audio_seconds();
++        while (g_pipe->queued_ms() > 3.0 * kSteerMs && audio_seconds() - hold < 1.0) SDL_Delay(1);
++        const double held = audio_seconds() - hold;
++        if (held > 0.0) g_pipe->note_wait(held);
++        if (held >= 1.0) {
++            std::fprintf(stderr, "[audio] the sound device took no sound for a second (unplugged?); the clock paces the game until it does\n");
++            stuck = true;
++        }
++    } else if (g_pipe->queued_ms() < kSteerMs) {
++        stuck = false;
++    }
++    note_audio();
++    cod3_log_audio();
++    return rate;
++}
++
+ void on_vblank() {
++    if (ps2::cod3_flip_paced()) {
++        g_last = 0;
++        if (g_menu.is_open()) {
++            const double since = audio_seconds();
++            while (g_menu.is_open()) {
++                poll();
++                SDL_Delay(10);
++            }
++            if (g_pipe) g_pipe->note_wait(audio_seconds() - since);
++            ps2::cod3_reset_flip_clock();
++        }
++        return;
++    }
+     show_speed();
+     poll();
+     present();
+@@ -1830,6 +1900,7 @@ void on_vblank() {
+         }
+         if (g_pipe) g_pipe->note_wait(audio_seconds() - since);  // the wait is no slowness of the game: no stretched sound after it
+         g_last = 0;
++        ps2::cod3_reset_flip_clock();
+     }
+ }
+ 
+@@ -1837,9 +1908,10 @@ void on_vblank() {
+ void hold_for_menu() {
+     if (!g_menu_hold.load(std::memory_order_acquire)) return;
+     const double since = audio_seconds();
+-    while (g_menu_hold.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
++    g_menu_hold.wait(true, std::memory_order_acquire);
+     if (g_pipe) g_pipe->note_wait(audio_seconds() - since);  // the wait is no slowness of the game: no stretched sound after it
+     g_last = 0;
++    ps2::cod3_reset_flip_clock();
+ }
+ 
+ // PS2_AUDIO_DUMP=<file.wav>: the sound exactly as the stretcher hands it to the sound device (no silence where it ran short),
+@@ -2329,6 +2401,26 @@ int run_window(const std::function<int()> &emulate) {
+     const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
+     if (!threads) {
+         ps2::g_options.on_vblank = on_vblank;
++        ps2::g_options.on_flip = []() -> double {
++            show_speed();
++            poll();
++            present();
++            if (g_menu.is_open()) {
++                const double since = audio_seconds();
++                while (g_menu.is_open()) {
++                    poll();
++                    SDL_Delay(10);
++                }
++                if (g_pipe) g_pipe->note_wait(audio_seconds() - since);
++                g_last = 0;
++                ps2::cod3_reset_flip_clock();
++            }
++            if (frame_log().file) frame_log().frame(0.0, 0.0, queued_ms());
++            return cod3_audio_flip_rate();
++        };
++        ps2::g_options.on_flip_wait = [](double waited) {
++            if (g_audio && g_pipe) g_pipe->note_wait(waited);
++        };
+         // The game runs on this thread, so while it waits for a live translation (15 to 35 s) it must still take the window's messages, or
+         // Windows marks the window "not responding" and ends the program when it is clicked (ee_live.cpp, while_pumping).
+         ps2::g_options.keep_alive = [] { poll(); };
+@@ -2340,7 +2432,30 @@ int run_window(const std::function<int()> &emulate) {
+ #endif
+         return result;
+     }
++    ps2::g_options.on_flip = []() -> double {
++        const auto t0 = WaitLog::Clock::now();
++        ps2::post_present();
++        const auto t1 = WaitLog::Clock::now();
++        hold_for_menu();
++        const double rate = cod3_audio_flip_rate();
++        if (frame_log().file)
++            frame_log().frame(std::chrono::duration<double, std::milli>(t1 - t0).count(), WaitLog::ms(t1), queued_ms());
++        if (waits().on) {
++            waits().post += std::chrono::duration<double, std::milli>(t1 - t0).count();
++            waits().sound += WaitLog::ms(t1);
++            waits().emulation_frame();
++        }
++        return rate;
++    };
++    ps2::g_options.on_flip_wait = [](double waited) {
++        if (g_audio && g_pipe) g_pipe->note_wait(waited);
++    };
+     ps2::g_options.on_vblank = [] {
++        if (ps2::cod3_flip_paced()) {
++            g_last = 0;
++            hold_for_menu();
++            return;
++        }
+         const auto t0 = WaitLog::Clock::now();
+         ps2::post_present();
+         const auto t1 = WaitLog::Clock::now();
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index 19d9f5b..5aac3da 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -69,6 +69,11 @@ struct Options {
+     // right in either mode. set_widescreen() switches the picture's 16:9 stretch and these words together, at a frame boundary.
+     std::vector<Patch> wide_patches;
+     std::function<void()> on_vblank;
++    // Siliconium COD3 decoupled frame rate: called by the emulation thread when the game swaps the shown frame buffer (DISPFB1/2) while
++    // flip pacing is on (cod3_flip_paced). It posts the picture and returns the guest-clock rate to steer to (1.0 = wall clock; the
++    // window's sound queue nudges it by up to 1 %, as pace() does per vblank). Empty: flips are not paced (vblanks pace as before).
++    std::function<double()> on_flip;
++    std::function<void(double)> on_flip_wait;  // reports wall wait seconds inside pace_flip before guest clock advances (audio pipe)
+     // Called about every 20 ms by the game's own thread while it waits for something long (a live translation, ee_live.cpp). Set by a window run
+     // that has the game on the window thread (--frames-dir, PS2_ONE_THREAD): that thread must go on taking window messages, or Windows marks the
+     // window "not responding" after 5 s and ends the program when the player closes it (no crash line: nothing crashed). Empty when the window has a thread of its own.
+@@ -196,6 +201,15 @@ bool widescreen_wanted();
+ double gpu_busy_ms();
+ void browser_yield();
+ std::uint64_t frames_run();
++// Siliconium COD3 (SLUS-21426_5E843024 only, gated by SIL_COD3_UNLOCK / SIL_COD3_DIRECT_MOUSE): the game's buffer swap (gs.cpp), whether
++// flips currently pace the run instead of vblanks, and raw relative mouse counts for the direct camera (window thread, any time).
++void cod3_display_flipped();
++bool cod3_flip_paced();
++bool cod3_fast_gif();
++void cod3_reset_flip_clock();
++bool cod3_direct_mouse();
++void cod3_add_mouse(int dx, int dy);
++void cod3_clear_mouse();
+ std::uint64_t primitives_drawn();
+ // pad 0 is the first controller port, pad 1 the second, which starts unplugged. With PS2_MULTITAP=1, pad_count() is 4 and the
+ // pads fill the first port's four multitap slots; pad 1 also answers the second port's first slot.
+diff --git a/runtime/src/gs/gif.cpp b/runtime/src/gs/gif.cpp
+index a7c0ea9..89635c2 100644
+--- a/runtime/src/gs/gif.cpp
++++ b/runtime/src/gs/gif.cpp
+@@ -503,7 +503,7 @@ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
+         end_runaway_kick(qwc);
+         return;
+     }
+-    if ((path & 3) == 3 && qwc > 0 && gs::queue::role() != gs::queue::Role::Vu) {
++    if ((path & 3) == 3 && qwc > 0 && gs::queue::role() != gs::queue::Role::Vu && !ps2::cod3_fast_gif()) {
+         const std::uint64_t t = now();
+         const std::uint64_t start = std::max(g_path3_busy_until, t);
+         g_path3_busy_until = std::max(start + std::uint64_t{2} * qwc, t + kPath3MinBusyCycles);
+diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
+index 8c8f5b2..3c5cc17 100644
+--- a/runtime/src/gs/gs.cpp
++++ b/runtime/src/gs/gs.cpp
+@@ -2108,6 +2108,8 @@ void write_privileged(std::uint32_t address, std::uint64_t value) {
+         if (value != g_dispfb[0]) {
+             if (trace_display()) std::fprintf(stderr, "[gs] dispfb1 0x%llX f%llu\n", static_cast<unsigned long long>(value), static_cast<unsigned long long>(frame_count()));
+             kernel::pace_picture();  // a new picture shown (the end-of-run count; the hold of a game with a picture pace)
++            g_dispfb[0] = value;
++            cod3_display_flipped();  // Siliconium COD3: present and pace at the game's swap (system.cpp, off unless SIL_COD3_UNLOCK)
+         }
+         g_dispfb[0] = value;
+         break;
+@@ -2119,6 +2121,8 @@ void write_privileged(std::uint32_t address, std::uint64_t value) {
+         if (value != g_dispfb[1]) {
+             if (trace_display()) std::fprintf(stderr, "[gs] dispfb2 0x%llX f%llu\n", static_cast<unsigned long long>(value), static_cast<unsigned long long>(frame_count()));
+             kernel::pace_picture();  // a new picture shown (the end-of-run count; the hold of a game with a picture pace)
++            g_dispfb[1] = value;
++            cod3_display_flipped();
+         }
+         g_dispfb[1] = value;
+         break;
+diff --git a/runtime/src/gs/queue.cpp b/runtime/src/gs/queue.cpp
+index d3070d7..5933847 100644
+--- a/runtime/src/gs/queue.cpp
++++ b/runtime/src/gs/queue.cpp
+@@ -29,6 +29,10 @@
+ #else
+ #include <chrono>
+ #include <thread>
++#if defined(__APPLE__) && __has_include(<os/os_sync_wait_on_address.h>)
++#include <os/os_sync_wait_on_address.h>
++#define PS2_DARWIN_WAIT 1
++#endif
+ #endif
+ 
+ namespace ps2::gs::queue {
+@@ -101,6 +105,33 @@ void futex_wait(std::atomic<std::uint32_t> &word, std::uint32_t seen, int timeou
+ }
+ 
+ void futex_wake(std::atomic<std::uint32_t> &word) { WakeByAddressAll(&word); }
++#elif defined(PS2_DARWIN_WAIT)
++// Wait on the same generation that publish() or pop() advances. A signal
++// racing the transition to sleep leaves the generation unequal. Callers
++// recheck the queue or fence on timeout, interruption and spurious wake.
++static_assert(sizeof(std::atomic<std::uint32_t>) == 4 && alignof(std::atomic<std::uint32_t>) >= 4);
++void futex_wait(std::atomic<std::uint32_t> &word, std::uint32_t seen, int timeout_ms) {
++    if (__builtin_available(macOS 14.4, *)) {
++        if (timeout_ms < 0) {
++            os_sync_wait_on_address(&word, seen, sizeof word, OS_SYNC_WAIT_ON_ADDRESS_NONE);
++        } else if (timeout_ms > 0) {
++            os_sync_wait_on_address_with_timeout(&word, seen, sizeof word, OS_SYNC_WAIT_ON_ADDRESS_NONE,
++                                                 OS_CLOCK_MACH_ABSOLUTE_TIME, 1000000ull * timeout_ms);
++        }
++    } else if (timeout_ms < 0) {
++        word.wait(seen);
++    } else if (timeout_ms > 0) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++}
++
++void futex_wake(std::atomic<std::uint32_t> &word) {
++    if (__builtin_available(macOS 14.4, *)) {
++        os_sync_wake_by_address_all(&word, sizeof word, OS_SYNC_WAKE_BY_ADDRESS_NONE);
++    } else {
++        word.notify_all();
++    }
++}
+ #endif
+ 
+ }
+@@ -121,7 +152,7 @@ void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen, Wait why) {
+     const std::uint64_t t0 = wait_stats() ? now_ns() : 0;
+ #ifdef __EMSCRIPTEN__
+     emscripten_futex_wait(&value, seen, INFINITY);
+-#elif defined(__linux__) || defined(_WIN32)
++#elif defined(__linux__) || defined(_WIN32) || defined(PS2_DARWIN_WAIT)
+     futex_wait(value, seen, -1);
+ #else
+     value.wait(seen);
+@@ -132,7 +163,7 @@ void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen, Wait why) {
+ void notify(std::atomic<std::uint32_t> &value) {
+ #ifdef __EMSCRIPTEN__
+     emscripten_futex_wake(&value, INT_MAX);
+-#elif defined(__linux__) || defined(_WIN32)
++#elif defined(__linux__) || defined(_WIN32) || defined(PS2_DARWIN_WAIT)
+     futex_wake(value);
+ #else
+     value.notify_all();
+@@ -317,7 +348,7 @@ void Ring::wait_for_space(std::uint64_t until_tail) {
+         if (tail_seen_ >= until_tail) break;
+ #if defined(__EMSCRIPTEN__)
+         emscripten_futex_wait(&freed_, seen, 1.0);
+-#elif defined(__linux__) || defined(_WIN32)
++#elif defined(__linux__) || defined(_WIN32) || defined(PS2_DARWIN_WAIT)
+         futex_wait(freed_, seen, 1);
+ #else
+         (void)seen;
+@@ -403,6 +434,7 @@ void Ring::wake() {
+     if (asleep) notify(posted_);
+ }
+ 
++#if (defined(__linux__) || defined(_WIN32)) && !defined(__EMSCRIPTEN__)
+ // Looking for new work for a few microseconds before going to sleep: a sleep and the wake-up of the other thread are two system calls
+ // (several microseconds each, 6000 to 15000 times a second between the vector-unit thread and the window thread in a fight), and the
+ // next message is usually less than 20 microseconds away. PS2_SPIN_US=<n> sets how long. Measured on the laptop (docs/speed.md, lane cpu):
+@@ -414,6 +446,7 @@ static int spin_us() {
+     }();
+     return us;
+ }
++#endif
+ 
+ void Ring::wait_for_work(int timeout_ms) {
+ #if (defined(__linux__) || defined(_WIN32)) && !defined(__EMSCRIPTEN__)
+@@ -442,7 +475,7 @@ void Ring::wait_for_work(int timeout_ms) {
+ #ifdef __EMSCRIPTEN__
+     if (emscripten_is_main_browser_thread()) ps2_wait_async(&posted_, seen, timeout_ms);
+     else emscripten_futex_wait(&posted_, seen, timeout_ms);
+-#elif defined(__linux__) || defined(_WIN32)
++#elif defined(__linux__) || defined(_WIN32) || defined(PS2_DARWIN_WAIT)
+     if (qs_on()) {
+         QStats &q = g_qs[this == &g_render ? 0 : 1];
+         const std::uint64_t t0 = now_us();
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 8b6b28b..5e0bdaf 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -39,6 +39,8 @@
+ #include <pthread.h>
+ #endif
+ #include <atomic>
++#include <bit>
++#include <thread>
+ #include <cctype>
+ #include <chrono>
+ #include <cstdio>
+@@ -283,6 +285,276 @@ void time_frames() {
+ bool g_other_program = false;
+ void program_after_load();
+ 
++// ---- Siliconium: Call of Duty 3 (SLUS-21426, ELF CRC 5E843024) decoupled frame rate and direct camera ----
++// The game's own time is CP0 Count (Sys_Milliseconds 0x241E54, Com_Frame 0x1475B0, variable msec), so it needs no fixed tick:
++// what limits it is NGL's frame lock (nglSetFrameLock 0x35B7EC; divisor 0x53CF04: 0 none, 1 = 60 Hz, 2 = 30 Hz) and presenting
++// only at vblanks.
++namespace cod3 {
++constexpr const char *kRevision = "SLUS-21426_5E843024";
++constexpr std::uint32_t kBootLock = 0x0050DA84;      // read once at 0x2BDC7C: 1 -> nglSetFrameLock(2), 0 -> nglSetFrameLock(0)
++constexpr std::uint32_t kDivisor = 0x0053CF04;
++constexpr std::uint32_t kLevelTime = 0x0047A06C;     // level.time, ms (game vmMain case 10, 0x1119F4)
++constexpr std::uint32_t kClsState = 0x00495068;      // 2 = active
++constexpr std::uint32_t kPaused = 0x004A5CD0;        // cl_paused for client 0 (0x170B68)
++constexpr std::uint32_t kActiveClient = 0x0048E5EC;
++constexpr std::uint32_t kClients = 0x0048E600, kClientStride = 0x1C70;
++
++bool env_is_revision(const char *name) { return os::env(name) == kRevision; }
++bool unlock_wanted() { static const bool on = env_is_revision("SIL_COD3_UNLOCK"); return on; }
++bool mouse_wanted() { static const bool on = env_is_revision("SIL_COD3_DIRECT_MOUSE"); return on; }
++// The code words these addresses are read and written by, as in this revision: never write anything into another program.
++bool code_matches() {
++    return !g_other_program && ld32(0x0035B7F4) == 0x8CC3CF04u && ld32(0x002BDC7C) == 0x8C42DA84u && ld32(0x001746B0) == 0x8C425314u &&
++           ld32(0x00174770) == 0xE4401668u;
++}
++double env_number(const char *name, double fallback, double lo, double hi) {
++    const std::string v = os::env(name);
++    if (v.empty()) return fallback;
++    const char *s = v.c_str();
++    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') ++s;
++    bool neg = false;
++    if (*s == '-' || *s == '+') neg = (*s++ == '-');
++    double d = 0.0;
++    bool any = false;
++    while (*s >= '0' && *s <= '9') { d = d * 10.0 + (*s++ - '0'); any = true; }
++    if (*s == '.') {
++        ++s;
++        double sc = 0.1;
++        while (*s >= '0' && *s <= '9') { d += (*s++ - '0') * sc; sc *= 0.1; any = true; }
++    }
++    if (!any) return fallback;
++    if (*s == 'e' || *s == 'E') {
++        ++s;
++        bool eneg = false;
++        if (*s == '-' || *s == '+') eneg = (*s++ == '-');
++        int exp = 0;
++        bool eany = false;
++        while (*s >= '0' && *s <= '9') { if (exp < 1000) exp = exp * 10 + (*s - '0'); ++s; eany = true; }
++        if (!eany) return fallback;
++        d *= std::pow(10.0, eneg ? -exp : exp);
++    }
++    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') ++s;
++    if (*s) return fallback;
++    if (neg) d = -d;
++    return std::isfinite(d) && d >= lo && d <= hi ? d : fallback;
++}
++float ldf(std::uint32_t a) { return std::bit_cast<float>(ld32(a)); }
++void stf(std::uint32_t a, float f) { st32(a, std::bit_cast<std::uint32_t>(f)); }
++
++// Boot (before 0x2BDC7C runs) or after a state load: the gameplay lock off. Films and loads call nglSetFrameLock(2) themselves and
++// put back what was there (0x1B013C/0x1B0294, 0x16D538/0x16D574), so they keep their 30 Hz.
++void unlock(bool boot) {
++    if (!unlock_wanted() || !code_matches()) return;
++    static const bool pmove_fixed = os::env("SIL_COD3_PMOVE_FIXED") == "1";
++    if (!boot && pmove_fixed && ld32(0x004C3E54) == 0) {
++        st32(0x004C3E54, 1);  // pmove_fixed->integer = 1 (pmove_msec @ 0x4C3EE4 = 8)
++        std::fprintf(stderr, "[cod3] pmove_fixed enabled (pmove_msec=%u)\n", ld32(0x004C3EE4));
++    }
++    if (ld32(kBootLock) != 1) return;
++    st32(kBootLock, 0);
++    if (!boot && ld32(kDivisor) == 2 && ld32(kDivisor + 4) == 0) st32(kDivisor, 0);
++    std::fprintf(stderr, "[cod3] frame lock off (%s)\n", boot ? "boot" : "state");
++}
++
++std::atomic<int> g_mouse_dx{0}, g_mouse_dy{0};
++std::uint64_t g_last_flip_vblank = 0;
++std::uint64_t g_last_flip_cycle = 0;
++bool g_flipped = false;
++bool g_in_flip = false;
++bool g_clock_have = false;
++std::chrono::steady_clock::time_point g_clock_last_wall{};
++std::chrono::steady_clock::time_point g_flip_target{};
++std::uint64_t g_clock_last_guest = 0;
++
++void reset_clock() {
++    g_clock_have = false;
++    g_flipped = false;
++    g_last_flip_cycle = 0;
++    g_flip_target = {};
++}
++
++// Raw mouse counts straight into the active client's view angles (clientActive_t: +0x1664 pitch, +0x1668 yaw, degrees). CL_MouseMove
++// (0x1740B4) does the same with the right stick after a dead zone, a turn ramp (+0x164C) and a 290 deg/s cap; the mouse gets none of
++// those, only cgame's sensitivity (+0x1640: ADS, scopes, turrets) and, while cgame sets them (shell shock, turrets), its own caps.
++void inject_mouse() {
++    if (!mouse_wanted()) return;
++    int dx = g_mouse_dx.exchange(0, std::memory_order_relaxed), dy = g_mouse_dy.exchange(0, std::memory_order_relaxed);
++    using Clock = std::chrono::steady_clock;
++    static Clock::time_point last = Clock::now();
++    const Clock::time_point t = Clock::now();
++    const double seconds = std::min(0.1, std::chrono::duration<double>(t - last).count());
++    last = t;
++    if ((!dx && !dy) || !code_matches() || ld32(kClsState) != 2 || ld32(kPaused) != 0) return;
++    const std::uint32_t client = ld32(kActiveClient);
++    if (client > 3) return;
++    const std::uint32_t c = kClients + client * kClientStride;
++    if (ld32(c + 0x518) == 5) return;                                                  // camera input off (0x174118)
++    if ((ld32(c + 0x4C) & 0x4000u) && !(ld32(c + 0xF0) & 0x106000u)) return;           // input locked, not on a vehicle/turret
++    static const float degrees = static_cast<float>(env_number("SIL_COD3_MOUSE_DEG", 0.022 * 1.6, 0.001, 1.0));
++    static const float invert = os::env("SIL_COD3_MOUSE_INVERT") == "1" ? -1.0f : 1.0f;
++    float sens = ldf(c + 0x1640);
++    if (!(sens > 0.01f && sens < 8.0f)) sens = 1.0f;
++    float yaw = static_cast<float>(dx) * degrees * sens, pitch = static_cast<float>(dy) * degrees * sens * invert;
++    const float cap_pitch = ldf(c + 0x1644), cap_yaw = ldf(c + 0x1648);
++    if (std::isfinite(cap_yaw) && cap_yaw > 0.0f) yaw = std::clamp(yaw, -cap_yaw * static_cast<float>(seconds), cap_yaw * static_cast<float>(seconds));
++    if (std::isfinite(cap_pitch) && cap_pitch > 0.0f) pitch = std::clamp(pitch, -cap_pitch * static_cast<float>(seconds), cap_pitch * static_cast<float>(seconds));
++    pitch = std::clamp(pitch, -85.0f, 85.0f);
++    const float cur_yaw = ldf(c + 0x1668), cur_pitch = ldf(c + 0x1664);
++    if (!std::isfinite(cur_yaw) || !std::isfinite(cur_pitch) || !std::isfinite(yaw) || !std::isfinite(pitch)) return;
++    stf(c + 0x1668, cur_yaw - yaw);
++    const float next_pitch = std::fabs(cur_pitch) <= 89.0f ? std::clamp(cur_pitch + pitch, -89.0f, 89.0f) : cur_pitch + pitch;
++    stf(c + 0x1664, next_pitch);
++}
++
++// Advance guest clock to `target`, stepping through every due event (59.94 Hz vblanks, HBlanks, IOP/SPU2 ticks, alarms) at its
++// exact scheduled cycle instead of skipping intermediate vblanks on a large catch-up jump.
++void advance_guest_clock(std::uint64_t target) {
++    g_base = now();
++    g_given = 0;
++    g_cpu.budget = 0;
++    while (g_base < target && !g_halted) {
++        const std::uint64_t next = next_event_time();
++        g_base = (next != UINT64_MAX && next < target) ? std::max(g_base, next) : target;
++        run_due_events();
++    }
++    set_budget(g_cpu, 64);  // end slice promptly so pending VBlank INTC / kernel reschedule runs right after the swap
++}
++
++// The flip clock: at each buffer swap, hold the guest clock to the wall clock. Ahead (the game took more guest time than real time
++// passed): wait. Behind (with PS2_EE_SPEED raised, a frame takes little guest time): advance guest time via advance_guest_clock(),
++// capped at max_jump_ms, so Count, Sys_Milliseconds, level.time, vblanks, IOP and SPU2 all keep 1.00x wall-clock rate. A longer stall
++// (live translation, menu, hitch) is not made up: that wall time is lost instead of jumping the game past timeouts.
++struct FlipStats {
++    std::uint64_t flips = 0, vblanks_start = 0, jumps = 0, capped = 0;
++    double jump_ms = 0, max_jump_ms = 0, wait_ms = 0, lost_ms = 0;
++    std::uint32_t msec_min = 0xFFFFFFFFu, msec_max = 0;
++    std::uint64_t msec_sum = 0;
++    std::chrono::steady_clock::time_point since{};
++    std::uint32_t level_time = 0;
++};
++FlipStats g_fs;
++
++void log_pmove_sample() {
++    static const bool on = !os::env("SIL_COD3_PMOVE_LOG").empty();
++    if (!on || ld32(kClsState) != 2) return;
++    // Client predicted playerState_t @ 0x4B8030 + 0xB00: origin (+0x00..+0x08), velocity (+0x10..+0x18), commandTime (+0x20).
++    const std::uint32_t ps = 0x004B8B30u;
++    const float px = ldf(ps + 0x00u), py = ldf(ps + 0x04u), pz = ldf(ps + 0x08u);
++    const float vx = ldf(ps + 0x10u), vy = ldf(ps + 0x14u), vz = ldf(ps + 0x18u);
++    const std::uint32_t cmd_time = ld32(ps + 0x20u);
++    const float pitch = ldf(kClients + 0x1664u), yaw = ldf(kClients + 0x1668u);
++    std::fprintf(stderr, "[cod3-pmove] lt=%u ct=%u msec=%u dt=%.4f pos=(%.3f,%.3f,%.3f) vel=(%.3f,%.3f,%.3f) ang=(%.3f,%.3f)\n",
++                 ld32(kLevelTime), cmd_time, ld32(0x00486D7Cu), ldf(0x00486D84u), px, py, pz, vx, vy, vz, pitch, yaw);
++}
++
++// Preserve absolute phase through normal wake-up jitter. Rebase after a
++// hitch to keep a delayed swap from causing a burst of back-to-back flips.
++// A faster EE must still wait for the guest clock to catch up.
++std::chrono::steady_clock::time_point flip_deadline(std::chrono::steady_clock::time_point previous,
++                                                 std::chrono::steady_clock::time_point current,
++                                                 std::chrono::steady_clock::time_point guest_until,
++                                                 std::chrono::steady_clock::duration period) {
++    if (period <= std::chrono::steady_clock::duration::zero()) return guest_until;
++    const auto next = previous + period;
++    return std::max(guest_until, current > next + period / 2 ? current : next);
++}
++
++void pace_flip(double rate) {
++    using namespace std::chrono;
++    using Clock = steady_clock;
++    static const double hz = env_number("SIL_COD3_TARGET_HZ", 160.0, 0.0, 1000.0);
++    static const double virtual_hz = env_number("SIL_COD3_VIRTUAL_HZ", 0.0, 0.0, 1000.0);
++    static const double max_jump_ms = env_number("SIL_COD3_MAX_JUMP_MS", 50.0, 1.0, 100.0);
++    static const bool log = !os::env("SIL_COD3_FLIP_LOG").empty();
++    Clock::time_point t = Clock::now();
++    const std::uint64_t guest = now();
++    const bool virtual_mode = (rate < -0.5) && virtual_hz > 0.0;
++    if (!g_clock_have || (!virtual_mode && t - g_clock_last_wall > milliseconds(250)) || guest < g_clock_last_guest) {
++        g_clock_have = true;
++        g_clock_last_wall = t;
++        g_flip_target = t;
++        g_clock_last_guest = guest;
++        g_fs = FlipStats{};
++        g_fs.since = t;
++        g_fs.level_time = ld32(kLevelTime);
++        g_fs.vblanks_start = g_frames;
++        return;
++    }
++    if (virtual_mode) {
++        // Deterministic offline mode (no wall sleep): advance guest clock to at least 1/virtual_hz per flip so headless tests
++        // can compare exact 30 / 60 / 160 FPS guest-time physics without GPU or real-time wall waits.
++        const auto target_cycles = static_cast<std::int64_t>(static_cast<double>(kEeClock) / virtual_hz);
++        const auto delta = static_cast<std::int64_t>(guest - g_clock_last_guest);
++        if (target_cycles > delta) {
++            const auto cap = static_cast<std::int64_t>(max_jump_ms * static_cast<double>(kEeClock) / 1000.0);
++            const std::int64_t jump = std::min(target_cycles - delta, cap);
++            advance_guest_clock(now() + static_cast<std::uint64_t>(jump));
++            const double ms = static_cast<double>(jump) * 1000.0 / static_cast<double>(kEeClock);
++            ++g_fs.jumps;
++            g_fs.jump_ms += ms;
++            g_fs.max_jump_ms = std::max(g_fs.max_jump_ms, ms);
++        }
++    } else if (rate > 0.0) {
++        rate = std::clamp(rate, 0.98, 1.02);
++        const double guest_s = static_cast<double>(guest - g_clock_last_guest) / static_cast<double>(kEeClock) / rate;
++        const double period = hz > 0.0 ? 1.0 / hz : 0.0;
++        const auto period_dur = duration_cast<Clock::duration>(duration<double>(period));
++        const auto guest_until = g_clock_last_wall + duration_cast<Clock::duration>(duration<double>(guest_s));
++        const auto until = flip_deadline(g_flip_target, t, guest_until, period_dur);
++        g_flip_target = until;
++        if (until > t) {
++            // Block through the deadline. The next flip still uses the absolute schedule.
++            std::this_thread::sleep_until(until);
++            const Clock::time_point after = Clock::now();
++            const double waited_s = duration<double>(after - t).count();
++            g_fs.wait_ms += waited_s * 1000.0;
++            if (g_options.on_flip_wait) g_options.on_flip_wait(waited_s);
++            t = after;
++        }
++        const double wall_s = duration<double>(t - g_clock_last_wall).count();
++        const auto lag = static_cast<std::int64_t>(wall_s * rate * static_cast<double>(kEeClock)) - static_cast<std::int64_t>(guest - g_clock_last_guest);
++        if (lag > 0) {
++            const auto cap = static_cast<std::int64_t>(max_jump_ms * static_cast<double>(kEeClock) / 1000.0);
++            const std::int64_t jump = std::min(lag, cap);
++            if (lag > cap) {
++                ++g_fs.capped;
++                g_fs.lost_ms += static_cast<double>(lag - cap) * 1000.0 / static_cast<double>(kEeClock);
++            }
++            advance_guest_clock(now() + static_cast<std::uint64_t>(jump));
++            const double ms = static_cast<double>(jump) * 1000.0 / static_cast<double>(kEeClock);
++            ++g_fs.jumps;
++            g_fs.jump_ms += ms;
++            g_fs.max_jump_ms = std::max(g_fs.max_jump_ms, ms);
++        }
++    }
++    g_clock_last_wall = t;
++    g_clock_last_guest = now();
++    ++g_fs.flips;
++    const std::uint32_t m = ld32(0x00486D7Cu);
++    if (m < g_fs.msec_min) g_fs.msec_min = m;
++    if (m > g_fs.msec_max) g_fs.msec_max = m;
++    g_fs.msec_sum += m;
++    log_pmove_sample();
++    const double span = duration<double>(t - g_fs.since).count();
++    if (span >= 2.0) {
++        const std::uint32_t lt = ld32(kLevelTime);
++        const std::uint64_t vb = g_frames - g_fs.vblanks_start;
++        if (log)
++            std::fprintf(stderr, "[cod3-flip] %.1f flips/s, %.1f vblanks/s; msec min/avg/max=%u/%.2f/%u; jumps %llu (avg %.2f ms, max %.2f ms, capped %llu, lost %.0f ms); waited %.2f ms/flip; level.time %.4fx wall; divisor %u\n",
++                         static_cast<double>(g_fs.flips) / span, static_cast<double>(vb) / span,
++                         g_fs.msec_min, static_cast<double>(g_fs.msec_sum) / static_cast<double>(g_fs.flips), g_fs.msec_max,
++                         static_cast<unsigned long long>(g_fs.jumps), g_fs.jumps ? g_fs.jump_ms / static_cast<double>(g_fs.jumps) : 0.0,
++                         g_fs.max_jump_ms, static_cast<unsigned long long>(g_fs.capped), g_fs.lost_ms, g_fs.wait_ms / static_cast<double>(g_fs.flips),
++                         static_cast<double>(lt - g_fs.level_time) / (span * 1000.0), ld32(kDivisor));
++        g_fs = FlipStats{};
++        g_fs.since = t;
++        g_fs.level_time = lt;
++        g_fs.vblanks_start = g_frames;
++    }
++}
++
++}  // namespace cod3
++
+ void write_patch_word(std::uint32_t address, std::uint8_t bytes, std::uint64_t value) {
+     switch (bytes) {
+     case 1: st8(address, static_cast<std::uint8_t>(value)); break;
+@@ -312,7 +584,8 @@ void apply_patches(bool boot) {
+         g_options.widescreen = wide != 0;
+         std::fprintf(stderr, "[wide] frame %llu: widescreen %s\n", static_cast<unsigned long long>(g_frames), wide ? "on" : "off");
+     }
+-    if (!boot && !g_other_program) {
++    cod3::unlock(boot);
++    if (!boot && !g_other_program && !cod3::unlock_wanted()) {
+         static const auto timing = os::env("SIL_COD3_TIMING");
+         if (timing == "SLUS-21426_5E843024") {
+             st32(0x0053CF04, ld16(0x00543176) == 1 ? 2 : 1);
+@@ -544,6 +817,53 @@ std::int64_t slice_used() { return g_given - g_cpu.budget; }
+ std::uint64_t slice_number() { return g_slices; }
+ std::uint64_t now_at(std::int64_t used) { return g_base + static_cast<std::uint64_t>(used * 100 / g_ee_speed); }
+ 
++// Siliconium COD3: see namespace cod3 above.
++bool cod3_flip_paced() {
++    // Flips pace the run while unlocked gameplay (divisor == 0) shows new pictures; during Bink movies or loads (divisor != 0) or
++    // six vblanks without a flip, vblanks pace as before until unlocked swaps resume.
++    return cod3::unlock_wanted() && g_options.on_flip && cod3::g_flipped && cod3::code_matches() &&
++           ld32(cod3::kDivisor) == 0 && g_frames - cod3::g_last_flip_vblank <= 6;
++}
++
++bool cod3_fast_gif() { return cod3::unlock_wanted() && cod3::code_matches(); }
++
++void cod3_reset_flip_clock() { cod3::reset_clock(); }
++
++bool cod3_direct_mouse() { return cod3::mouse_wanted(); }
++
++void cod3_add_mouse(int dx, int dy) {
++    cod3::g_mouse_dx.fetch_add(dx, std::memory_order_relaxed);
++    cod3::g_mouse_dy.fetch_add(dy, std::memory_order_relaxed);
++}
++
++void cod3_clear_mouse() {
++    cod3::g_mouse_dx.store(0, std::memory_order_relaxed);
++    cod3::g_mouse_dy.store(0, std::memory_order_relaxed);
++}
++
++void cod3_display_flipped() {
++    if (g_other_program || cod3::g_in_flip || (!cod3::unlock_wanted() && !cod3::mouse_wanted())) return;
++    // nglDoFlip (0x35C624) writes DISPFB1 and DISPFB2 a few instructions apart: one swap, one call
++    if (const std::uint64_t t = now(); cod3::g_last_flip_cycle && t >= cod3::g_last_flip_cycle && t - cod3::g_last_flip_cycle < 20000) return;
++    static const bool headless_pace = os::env("SIL_COD3_PACE_HEADLESS") == "1";
++    static const bool headless_virtual = !os::env("SIL_COD3_VIRTUAL_HZ").empty();
++    if (cod3::unlock_wanted() && cod3::code_matches() && (g_options.on_flip || headless_pace || headless_virtual)) {
++        if (ld32(cod3::kDivisor) != 0) {
++            // Bink movie or loading lock (nglSetFrameLock(2)): nglDoFlip ran inside the VBlank ISR; leave pacing to vblanks.
++            cod3::reset_clock();
++        } else {
++            cod3::g_in_flip = true;
++            cod3::g_flipped = true;
++            cod3::g_last_flip_vblank = g_frames;
++            const double rate = g_options.on_flip ? g_options.on_flip() : (headless_pace ? 1.0 : -1.0);
++            cod3::pace_flip(rate);
++            cod3::g_in_flip = false;
++        }
++    }
++    cod3::inject_mouse();  // freshest counts right before the next frame's CL_CreateCmd
++    cod3::g_last_flip_cycle = now();
++}
++
+ std::uint64_t rtc_seconds() {
+     if (g_options.rtc_epoch) return g_options.rtc_epoch + now() / kEeClock;
+     return static_cast<std::uint64_t>(std::time(nullptr));
+@@ -738,6 +1058,7 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
+         state::Reader r(data, size);
+         machine_state(r);
+         program_after_load();
++        cod3::reset_clock();
+         // The state's memory may come from a build with other patches (a cave's data words, a table): put the patches that hold
+         // every frame back now, before the first frame runs, not at its end.
+         apply_patches(false);
+@@ -917,8 +1238,8 @@ static void setup_ee_speed() {
+     if (setting.empty()) return;
+     char *end = nullptr;
+     const long v = std::strtol(setting.c_str(), &end, 10);
+-    if (!end || *end || v < 100 || v > 400) {
+-        std::fprintf(stderr, "[ee] PS2_EE_SPEED=%s is not a percent from 100 to 400: ignored\n", setting.c_str());
++    if (!end || *end || v < 100 || v > 1000) {
++        std::fprintf(stderr, "[ee] PS2_EE_SPEED=%s is not a percent from 100 to 1000: ignored\n", setting.c_str());
+         return;
+     }
+     g_ee_speed = v;
+@@ -1334,6 +1655,9 @@ int run() {
+             std::fclose(f);
+         }
+     }
++    // Enqueue a fence through VU1 and the renderer before reading their
++    // counters or stopping the drawing thread. Include the last GPU picture.
++    if (gs::queue::active()) gs::flush_and_wait();
+     gs::stats();
+     kernel::pace_report();
+     unmapped_report();
+@@ -1380,8 +1704,6 @@ void run_vu_thread() {
+     gs::queue::Ring &in = gs::queue::vu();
+     crash::enter_thread(crash::Thread::VectorUnit);
+     thread_tune(Who::Vu);
+-    // PS2_VU_SPIN=<microseconds>: look for new work this long before going to sleep (a sleep and a wake-up cost a system call each)
+-    static const long spin_us = std::atol(os::env("PS2_VU_SPIN").c_str());
+     // What this thread hands to the drawing thread goes in batches: the packets of the vector programs and of
+     // PATH2/3 are published together when the batch reaches Ring::kBatchBytes or this thread runs out of work, every other message
+     // (present, download, state, reset, ...) at once with what came before it. The order of the messages stays as it was.
+@@ -1426,16 +1748,7 @@ void run_vu_thread() {
+         }
+         out.flush();
+         const auto start = std::chrono::steady_clock::now();
+-        bool found = false;
+-        if (spin_us > 0) {
+-            const auto until = start + std::chrono::microseconds(spin_us);
+-            while (!(found = in.peek(h, payload)) && std::chrono::steady_clock::now() < until) {
+-#if defined(__x86_64__) || defined(_M_X64)
+-                __builtin_ia32_pause();
+-#endif
+-            }
+-        }
+-        if (!found) in.wait_for_work(50);
++        in.wait_for_work(50);
+         g_vu_idle_ms.store(g_vu_idle_ms.load() + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+     }
+ }

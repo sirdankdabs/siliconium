@@ -1,4 +1,11 @@
-"""Install Warzone defaults in the selected game folder, outside Wine's prefixes."""
+"""Install Warzone defaults in the selected game folder, outside Wine's prefixes.
+
+The IW8-Mod client (version.dll) is never bundled in Siliconium: players
+download version.dll themselves and place it next to ModernWarfare.exe or in
+$SIL_HOME/iw8mod/version.dll (from where Siliconium stages a standalone copy
+into the game folder on launch). Siliconium continues to install/upgrade
+Bots.gsc and LUIRoot.lua when missing or unmodified stock copies.
+"""
 from contextlib import contextmanager
 import errno
 import hashlib
@@ -9,7 +16,12 @@ import sys
 
 
 PAYLOAD = Path(__file__).parent.parent / "payload" / "iw8mod"
-CLIENT_SHA256 = "d136413bb6f1ecaec8aba9427ff39612232f8cc769e99bbfad4d560626b6950c"
+MISSING_CLIENT_MSG = (
+    "IW8-Mod client (version.dll) is not installed yet. Download version.dll "
+    "from the Nebula Discord server and place it next to ModernWarfare.exe (or in "
+    "~/Library/Application Support/Siliconium/iw8mod/version.dll), then try again. "
+    "More information is available in the Siliconium Discord: https://discord.gg/4hpEXFqvNR"
+)
 # Unmodified previous Siliconium stock copies that may be upgraded in place.
 # Any file with a different digest is treated as a player customization and kept.
 UPGRADEABLE_SHA256 = {
@@ -83,32 +95,8 @@ def write_new(folder, name, data):
         raise
 
 
-def install_default(folder, resource, *, payload_rel=None, repair_empty=False):
-    name = local_name(folder, resource)
-    replace_in_place = False
-    try:
-        info = os.stat(name, dir_fd=folder, follow_symlinks=False)
-    except FileNotFoundError:
-        info = None
-    else:
-        if not stat.S_ISREG(info.st_mode):
-            sys.exit(f"Check {name} in the Warzone folder. It must be a regular file.")
-        if info.st_size:
-            legacy = UPGRADEABLE_SHA256.get(resource)
-            if not legacy or read_regular_sha256(folder, name) not in legacy:
-                return  # Keep the player's client and script customizations.
-            replace_in_place = True
-        elif not repair_empty:
-            sys.exit(f"{name} is empty. Move it aside and launch again to install the bundled client.")
-        else:
-            replace_in_place = True
-
-    source = PAYLOAD / (payload_rel or resource)
-    data = source.read_bytes()
-    if not data or (resource == "version.dll" and hashlib.sha256(data).hexdigest() != CLIENT_SHA256):
-        sys.exit(f"The bundled {resource} is damaged. Reinstall Siliconium.")
-
-    # Publish a complete file without replacing a client that appeared during
+def publish_atomic(folder, name, data, *, resource, replace_in_place=False):
+    # Publish a complete file without replacing a file that appeared during
     # the copy. The temporary file and its destination share a filesystem.
     tmp = f".sil-{resource}-{os.getpid()}.tmp"
     write_new(folder, tmp, data)
@@ -130,6 +118,95 @@ def install_default(folder, resource, *, payload_rel=None, repair_empty=False):
         os.unlink(tmp, dir_fd=folder)
 
 
+def read_shared_user_client(sil_home):
+    if not sil_home:
+        return None
+    dropin_dir = Path(sil_home) / "iw8mod"
+    try:
+        dfd = os.open(str(dropin_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            sys.exit(
+                "Check ~/Library/Application Support/Siliconium/iw8mod. "
+                "It must be a regular directory."
+            )
+        raise
+    try:
+        drop_name = local_name(dfd, "version.dll")
+        try:
+            info = os.stat(drop_name, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+            sys.exit(
+                "Check version.dll in ~/Library/Application Support/Siliconium/iw8mod. "
+                "It must be a nonempty regular file."
+            )
+        fd = os.open(drop_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+        with os.fdopen(fd, "rb") as src:
+            data = src.read()
+        if not data:
+            sys.exit(
+                "Check version.dll in ~/Library/Application Support/Siliconium/iw8mod. "
+                "It must be a nonempty regular file."
+            )
+        return data
+    finally:
+        os.close(dfd)
+
+
+def ensure_user_client(folder, sil_home=""):
+    name = local_name(folder, "version.dll")
+    try:
+        info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        info = None
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            sys.exit(f"Check {name} in the Warzone folder. It must be a regular file.")
+        if info.st_size == 0:
+            sys.exit(
+                f"{name} is empty. Replace it with a valid IW8-Mod client "
+                "(version.dll) downloaded from IW8-Mod and try again."
+            )
+        return  # Keep the player's version.dll untouched.
+
+    data = read_shared_user_client(sil_home)
+    if not data:
+        sys.exit(MISSING_CLIENT_MSG)
+    publish_atomic(folder, name, data, resource="version.dll", replace_in_place=False)
+
+
+def install_default(folder, resource, *, payload_rel=None, repair_empty=False):
+    name = local_name(folder, resource)
+    replace_in_place = False
+    try:
+        info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        info = None
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            sys.exit(f"Check {name} in the Warzone folder. It must be a regular file.")
+        if info.st_size:
+            legacy = UPGRADEABLE_SHA256.get(resource)
+            if not legacy or read_regular_sha256(folder, name) not in legacy:
+                return  # Keep the player's script customizations.
+            replace_in_place = True
+        elif not repair_empty:
+            sys.exit(f"{name} is empty. Move it aside and launch again to restore the default file.")
+        else:
+            replace_in_place = True
+
+    source = PAYLOAD / (payload_rel or resource)
+    data = source.read_bytes()
+    if not data:
+        sys.exit(f"The bundled {resource} is damaged. Reinstall Siliconium.")
+
+    publish_atomic(folder, name, data, resource=resource, replace_in_place=replace_in_place)
+
+
 def remove_obsolete(folder, resource):
     legacy = OBSOLETE_LUA_SHA256.get(resource)
     if not legacy:
@@ -145,12 +222,13 @@ def remove_obsolete(folder, resource):
 
 if __name__ == "__main__":
     try:
+        sil_home = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("SIL_HOME", "")
         with directory(sys.argv[1]) as game:
             # Recheck the selected folder through the same descriptor used for writes.
             exe = local_name(game, "ModernWarfare.exe")
             if not stat.S_ISREG(os.stat(exe, dir_fd=game, follow_symlinks=False).st_mode):
                 sys.exit("Select a Warzone folder containing a regular ModernWarfare.exe.")
-            install_default(game, "version.dll")
+            ensure_user_client(game, sil_home)
             with directory(".iw8-mod", game) as mod:
                 with directory("custom_scripts", mod) as scripts:
                     install_default(scripts, "Bots.gsc", repair_empty=True)

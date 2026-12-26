@@ -77,6 +77,9 @@ steam_title() {
     # Call of Duty: Modern Warfare (2019) (IW8, Direct3D 12 via Apple GPTK 4;
     # launched via kit/mw19.sh launch --steam with Ricochet driver hosting)
     mw19:play) s_exe=ModernWarfare.exe s_app=2000950 s_api=d3d12 s_own=0 s_kind=iw8 s_pad=native s_name="Modern Warfare" ;;
+    # Call of Duty: Black Ops Cold War (T9, Direct3D 12 via Wine 12 ARM64 CrossArch +
+    # Apple GPTK 4; launched via kit/coldwar.sh --steam with Own Files Cold War patches)
+    coldwar:play) s_exe=BlackOpsColdWar.exe s_app=1985810 s_api=d3d12 s_own=0 s_kind=t9 s_pad=native s_name="Black Ops: Cold War" ;;
     # Call of Duty 4: Modern Warfare Remastered (Raven/Sledgehammer h1 engine):
     # Campaign (h1_sp64_ship.exe) and Multiplayer / Horizon MW (h1_mp64_ship.exe / hmw-mod.exe)
     mwr:sp)   s_exe=h1_sp64_ship.exe  s_app=393080 s_api=d3d11x64 s_own=0 s_kind=h1 s_pad=native s_name="Modern Warfare Remastered" ;;

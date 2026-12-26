@@ -78,6 +78,7 @@
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <netdb.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -86,6 +87,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #if !defined(__aarch64__)
@@ -1484,3 +1486,122 @@ static void mw4_runtime_init(void)
     }
     _dyld_register_func_for_add_image(on_image_added);
 }
+
+/* =========================================================================
+ * Hook 6: Opt-in CDN Sentinel DNS Interposer (DYLD_INTERPOSE getaddrinfo)
+ * =========================================================================
+ * Strictly gated on MW4_CDN_PROXY_PORT=1..65535 (instant pass-through when
+ * unset). Redirects ONLY cod-assets.cdn.callofduty.com and
+ * cod-assets.cdn.blizzard.com to loopback sentinel 127.0.26.1 (or
+ * ::ffff:127.0.26.1 for AF_INET6) via libc's own numeric getaddrinfo() so
+ * freeaddrinfo() remains 100% libc-owned.
+ */
+
+#define MW4_RT_DYLD_INTERPOSE(_replacement, _replacee) \
+    __attribute__((used)) static struct { \
+        const void *replacement; \
+        const void *replacee; \
+    } _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
+        (const void *)(unsigned long)&_replacement, \
+        (const void *)(unsigned long)&_replacee \
+    };
+
+static pthread_once_t g_mw4_rt_cdn_once   = PTHREAD_ONCE_INIT;
+static int            g_mw4_rt_cdn_active = 0;
+
+static void mw4_rt_init_cdn_proxy_once(void)
+{
+    const char *s = getenv("MW4_CDN_PROXY_PORT");
+    if (!s || s[0] < '1' || s[0] > '9') {
+        return;
+    }
+    unsigned long val = 0;
+    for (const char *p = s; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') {
+            return;
+        }
+        val = val * 10UL + (unsigned long)(*p - '0');
+        if (val > 65535UL) {
+            return;
+        }
+    }
+    if (val >= 1UL && val <= 65535UL) {
+        g_mw4_rt_cdn_active = 1;
+    }
+}
+
+static int mw4_rt_is_cdn_host(const char *node)
+{
+    if (!node || !node[0]) return 0;
+    size_t len = strlen(node);
+    if (len > 0 && node[len - 1] == '.') {
+        len--;
+    }
+    static const char kHostCoD[] = "cod-assets.cdn.callofduty.com";
+    static const char kHostBnet[] = "cod-assets.cdn.blizzard.com";
+    if (len == sizeof(kHostCoD) - 1 && strncasecmp(node, kHostCoD, sizeof(kHostCoD) - 1) == 0) {
+        return 1;
+    }
+    if (len == sizeof(kHostBnet) - 1 && strncasecmp(node, kHostBnet, sizeof(kHostBnet) - 1) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static int mw4_rt_is_http_or_unspecified_service(const char *service)
+{
+    if (service == NULL || service[0] == '\0') {
+        return 1;
+    }
+    if (strcmp(service, "80") == 0 || strcasecmp(service, "http") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static int mw4_rt_getaddrinfo(const char *node,
+                              const char *service,
+                              const struct addrinfo *hints,
+                              struct addrinfo **res)
+{
+    pthread_once(&g_mw4_rt_cdn_once, mw4_rt_init_cdn_proxy_once);
+
+    if (!g_mw4_rt_cdn_active || node == NULL || !mw4_rt_is_cdn_host(node) ||
+        !mw4_rt_is_http_or_unspecified_service(service)) {
+        return getaddrinfo(node, service, hints, res);
+    }
+
+    struct addrinfo local_hints;
+    if (hints != NULL) {
+        local_hints = *hints;
+    } else {
+        memset(&local_hints, 0, sizeof(local_hints));
+        local_hints.ai_family = AF_INET;
+    }
+
+    int strip_flags = AI_CANONNAME;
+#ifdef AI_V4MAPPED
+    strip_flags |= AI_V4MAPPED;
+#endif
+#ifdef AI_ALL
+    strip_flags |= AI_ALL;
+#endif
+#ifdef AI_ADDRCONFIG
+    strip_flags |= AI_ADDRCONFIG;
+#endif
+#ifdef AI_V4MAPPED_CFG
+    strip_flags |= AI_V4MAPPED_CFG;
+#endif
+    local_hints.ai_flags = (local_hints.ai_flags & ~strip_flags) | AI_NUMERICHOST;
+
+    if (hints != NULL && hints->ai_family == AF_INET6) {
+        return getaddrinfo("::ffff:127.0.26.1", service, &local_hints, res);
+    }
+
+    if (local_hints.ai_family == AF_UNSPEC) {
+        local_hints.ai_family = AF_INET;
+    }
+    return getaddrinfo("127.0.26.1", service, &local_hints, res);
+}
+
+MW4_RT_DYLD_INTERPOSE(mw4_rt_getaddrinfo, getaddrinfo)

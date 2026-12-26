@@ -1,5 +1,94 @@
 # Changelog
 
+## 1.7.0
+
+Siliconium now supports **every mainline Call of Duty title** (all 26 games, from Call of Duty 2003 to Modern Warfare 4) on Apple silicon, adding 4 new games, Black Ops: Cold War on Steam, Black Ops 6 T10-Mod, Modern Warfare 4 High-Res Textures streaming and caching, a built-in native ARM64 Oodle decompressor, a Storage & Shaders manager, shared DX12 engines (~8.9 GB saved), a universal controller and audio overhaul, a Steam minimize fix, and broad stability improvements.
+
+### New Games
+
+- **Added Call of Duty 3 (PS2)** *(Your Own Game Files)*: Powered by Siliconium's built-in native Apple silicon engine (`SiliconiumCOD3`), bundled directly in the app.
+  - Instant launch for the US v1.01 disc image (verifies the ISO in ~0.01s with no Xcode Command Line Tools, no extra downloads, and no first-time compile).
+  - Supports up to native **4K (6x)**, **60-160+ Hz** high refresh at true 1.00x speed with normal 48 kHz audio, and **16:9 / 21:9 / 32:9** ultrawide and Fill Screen in borderless fullscreen on your primary display.
+  - Includes direct raw-mouse aiming, Apple CoreHaptics controller rumble, **Modern FPS (`LT`/`RT`) Aim & Fire** by default, extended draw distance (no pop-in), and fixes for stretched polygons, wide-FOV coordinate glitches, and slow-motion physics on high-refresh displays.
+  - Built-in **`F1` in-game menu** with **10 save-state slots** (plus `F5`/`F9` quick save and load with safe rollback), live **Camera FOV** slider, Keyboard/Mouse and Controller keybind remapping, controller sensitivity slider, `F11` fullscreen, clean `Cmd+Tab` pause, optional performance stats in Logs, and an `F1` menu hint directly on the launcher row.
+  - Keeps European PAL disc support, the **Start at Saint-Lo** practice checkpoint, and optional PCSX2 (each with separate memory cards).
+- **Added Call of Duty: Vanguard** *(Your Own Game Files)*: Campaign and Zombies running natively on Wine 12 ARM64 CrossArch + Metal 4 (zero Rosetta 2) with MetalFX upscaling (DLSS), Direct scanout, 60 FPS menu / 5 FPS background caps, Tessellation off, primary-monitor auto-sync, and outer-folder detection. Eliminated alignment faults and driver stalls (~93 FPS Campaign, ~73 FPS Zombies at 1080p on M1 Pro 16 GB).
+- **Added Call of Duty: Modern Warfare III (2023)** *(Your Own Game Files)*: Campaign and Multiplayer with bots on native Wine 12 ARM64 CrossArch + Metal 4 (~50-51 FPS Campaign, ~58-60 FPS 6v6 MP with bots at 1080p on M1 Pro 16 GB).
+  - Automatically defaults Campaign to English (fixing repacks that launch in Japanese), enables MetalFX (DLSS) in both Campaign and MP, adds a **Frame Generation (`Automatic / On / Off`)** picker in Settings, caps menus at 60 FPS with sharp briefings, and auto-syncs your primary monitor.
+  - Major CPU, streaming, and memory optimization pass: runs Siliconium's native ARM64 Oodle Kraken decompressor by default, eliminates ~60k/s wineserver IPC stalls and a runaway Discord SDK hotkey thread, adds 16 GB unified-memory safety guards, upgrades Metal 4 shader defaults, disables DX12 Steam overlay hooks cleanly, skips unused Vulkan/XeSS startup loads, enables faster ARM64 CRT libraries, prunes stale shader caches, and cleans up orphaned classic `winedevice.exe` processes during prewarm.
+- **Added Call of Duty: Modern Warfare II (2022) Campaign** *(Your Own Game Files)*: Runs natively on Wine 12 ARM64 CrossArch + Metal 4 with MetalFX upscaling and Direct scanout (**90-118 FPS** in *Strike* at 1080p on M1 Pro 16 GB).
+  - Fixed all 5 startup and shader-preloading crashes, cut cold startup time by ~6 seconds, added auto-retry for rare startup hangs, enabled native ARM64 Oodle Kraken decompression by default, and fixed pixelated/stuttering Bink2 cutscenes so cinematics play cleanly without triggering anti-tamper exits.
+  - Auto-detects outer wrapper folders and repairs missing or repack Japanese language files while keeping existing user languages. Locked to Campaign in the UI because common offline repacks ship a mismatched Multiplayer DLL.
+
+### New Features
+
+- **Added Black Ops: Cold War to Steam Library**: Download and play Cold War through Steam (`AppID 1985810`) on Wine 12 ARM64 CrossArch + Metal 4 with Steam-specific CrossArch stability fixes, clearer Steam launch error messages, and automatic **T9-Mod** linking and switching between Steam and Own Files copies.
+- **Added Black Ops 6 T10-Mod (Multiplayer) & Updated Client Tabs**:
+  - New **T10-Mod** sidebar tab under **Clients** with Smart Build Detection for supported Nebula full builds (Beta through Season 6) using your own `t10-mod.exe`, while leaving offline `< 60 GB` Campaign builds untouched.
+  - Added a dedicated **Kronos Launcher** tab for Black Ops 7 under **Clients**, redesigned to match the Black Ops 6 tab layout with direct `Import KronosLauncher.exe…`, Discord info card, and content-pack overview. Renamed **T9 Mod** to **T9-Mod**.
+- **Added Modern Warfare 4 High-Res Textures Manager & Graphics Options**:
+  - New **High-Res Textures...** sheet in MW4 Settings with 4 modes: **Off**, **Local pack / mirror only**, **Stream on demand**, and **Stream + Cache locally** (powered by the new `MW4Textures` helper with dual-stack IPv4/IPv6 routing).
+  - Choose an internal or external SSD cache folder (with live free-space readout), set a cache limit (8-128 GB, keeping a 10 GB free-space floor), use validated read-only local mirrors, or clear the cache in one click without touching your game folder or saves. All config and symlink changes revert cleanly on disable or uninstall while keeping custom user edits.
+  - Added **Upscaling quality (MetalFX / DLSS)** and **Texture quality** pickers in MW4 Settings.
+  - Fixed black compute-tile shader artifacts on Apple M1 (and all M1-M5+ Macs), added automatic primary-monitor sync, added non-intrusive controller config diagnostics, and added bounded retries for optional dialogue key hints.
+- **Added Storage & Shaders Manager**:
+  - Open **Storage & Shaders...** from the menu, footer, or any game's Settings to inspect and reclaim space across Metal, D3DMetal, MoltenVK, DXMT, `mtld3d`, and COD3 shader caches, orphaned caches, recreatable **Runtime Engines** (strictly separated from save-bearing **Wine Prefixes & Saves**, PS2 memory cards, and BO6/BO7 Steam QR sign-ins), build caches, and logs.
+  - Supports **Shaders Only** cleanup, per-game granular selection, **Move to Trash**, active-game safety guards, automatic per-game shader sweeps on uninstall or reset, and an optional startup auto-cleanup policy with 4/8/16 GB caps and stale-age limits.
+
+### Performance & Runtime
+
+- **Built-in Native ARM64 Oodle Kraken Decompressor**: Intercepts `OodleLZ_Decompress` with zero writes to game memory and runs native Apple silicon ARM64 decompression by default in Modern Warfare II and Modern Warfare III for faster asset streaming and lower CPU overhead.
+- **Black Ops 6 Hardware-Decoupled Graphics & Profile Overhaul**: Decoupled Apple silicon GPU tiers (M1 through M6+) from unified-memory budgets (8-64+ GB) so stronger GPUs are not held back while 8-16 GB Macs stay protected with an always-on VRAM ceiling. Added smart P-core worker caps, 1x display-mode validation, first-boot default snapshotting (preserving custom edits while fixing blurry stock render scale on first tune), mandatory Metal and audio stability guards, Metal 4 compute-only bounds checks, skipped unused Vulkan/XeSS loads, and clean `SteamOverlayDisableDX12=1`.
+- **Shared CrossArch Engine Base (~8.9 GB saved)**: Deduplicated the ~1.5 GB Wine 12 ARM64 base once across all DX12 titles, shrinking each per-game engine to ~14-17 MB (~99% smaller) and cutting second-title setup from ~18s to ~1s, with automatic migration and lock-safe staging.
+- **Fixed DX12 hidden-cursor FPS drops**: Stopped macOS from dropping frame rates during center-warp mouselook when the cursor is hidden across DX12 games.
+- **Cleaner shader caches & Direct scanout stability**: Automatically prunes stale shader caches after macOS or GPTK updates and prevents off-main-thread AppKit menu bar crashes in Direct scanout.
+
+### Controllers & Audio
+
+- **Universal Controller Overhaul (`IW-Pad v2`, `pad-mapper`, WineBus v3)**:
+  - Fixed World at War and MW2 right-stick camera yaw stalls and 5-axis Wine controller bugs.
+  - Fixed garbled or missing weapon pickup button prompts in World at War and MW2.
+  - Added smooth async **controller vibration (rumble)** across IW-Pad titles (CoD 1, UO, CoD 2, WaW, MW2, MW3) without frame-time hitches.
+  - Added **6 button layouts** (including **Bumper Jumper Tactical**) and **4 stick layouts**, configurable both in-game and in Siliconium Settings alongside Sensitivity, Deadzone, Invert Look, and Rumble.
+  - Improved gradual analog trigger switching, added PlayStation button-icon detection for 14 third-party PlayStation controllers, added self-healing updates for older IW-Pad binaries, and improved automatic fallback to `pad-mapper` on unsupported builds.
+  - Upgraded `pad-mapper.exe` with 4-slot XInput, armed trigger switching, and 5-axis HID fallback.
+  - Unified WineBus/SDL2 HIDAPI support across classic, Steam, Battle.net, Plutonium, and DX12 games (PS3, PS4, PS5, DualSense Edge, Switch Pro, Joy-Con, GameCube, Xbox, Stadia, Luna), using natural Xbox/PlayStation button positions on Nintendo controllers, keeping PS4/PS5 Bluetooth rumble off by default to prevent disconnects, suppressing conflicting `GameInput` on DX12, and fixing duplicate physical device entries and Input Monitoring checks in Controller Diagnostics.
+- **External Audio Interfaces & Live Output Switching for Black Ops III**:
+  - Fixed audio on USB/Thunderbolt audio interfaces, DACs, multi-channel (>2/>8 ch), and high-sample-rate (>48 kHz) setups in Black Ops III (Steam, EZZ/BOIII, and Mod Tools).
+  - Added an **Audio** output menu in Black Ops III and **Settings -> Audio**: **Automatic** follows macOS Default Output live (including hot-plugging), or pin a specific interface with clean fallback if unplugged. Added a live `Audio:` status line in Logs, cleaned stale registry pins, preserved exact CoreAudio UIDs, and kept BO3 audio isolated from all other games.
+
+### Game & Client Fixes
+
+- **Fixed Steam for Windows minimizing on macOS**: Fixed Steam's borderless window failing to minimize cleanly to the Dock or leaving frozen ghost windows on screen, with clean opacity, shadow, mouse, and redraw restoration on reopen. Opening Steam now upgrades `winemac.so` automatically.
+- **Black Ops 6 T10-Mod runtime fixes**: Added a zero-game-write shim for missing Wine `IPHLPAPI.DLL` network connectivity-hint imports required by Season 6 / T10-Mod builds, fixed the UAC crash right after "Unpacking", bundled a zero-dependency Windows `tar.exe` ZIP extractor for T10-Mod script bundles, improved child/self-update waiting and driver teardown, surfaced `[ERROR]` diagnostics directly, respected mic-off privacy precedence, and fixed a Play button race during build detection.
+- **Plutonium updater hardening**: Added redirect domain allowlisting and atomic staging with rollback so interrupted Plutonium updates never leave mixed revisions.
+- **Black Ops III Clean Ops & Mod Tools safety**: Preserves DXMT across Clean Ops 3.0.0 self-updates, keeps pre-existing user backups on uninstall, lets Steam finish first-time setup, and protects BO3 Mod Tools author-created files and edited Steam sample files during workspace refreshes and releases.
+- **Horizon MW**: Preserves a working cached HMW Launcher 2.x if the update API is down instead of downgrading, uses safe rollback during updates, and detects Steam folders case-insensitively.
+- **CoD4X**: Fixed case-insensitive and symlinked Steam and Own Files folder detection.
+- **MW2 Enhanced**: Automatically disables conflicting SDL pad handling when paired with IW-Pad.
+- **Classic 32-bit MW2 & MW3**: Fixed 32-bit executable routing so classic 32-bit installs get full `mtld3d` and `x87` acceleration.
+- **Battle.net**: Verifies current-session sign-in before downloads and shows a clearer error if Battle.net has not finished signing in.
+- **Warzone (IW8-Mod)**: Updated build labels to cover 1.38 (MP + Warzone), 1.44, 1.64, and 1.67, and surfaced `config.cfg` graphics-stamp save errors clearly.
+- **Black Ops 7**: Fixed download cancel and restart race conditions.
+
+### Important Changes
+
+- **All 9 Direct3D 12 games now require macOS 27+ (100% Native ARM64 CrossArch + GPTK 4)**: MW2019 (Steam & Offline), Warzone (IW8-Mod), Cold War (Steam, Offline & T9-Mod), Vanguard, MWII, MWIII, BO6, MW4, and BO7 now run exclusively on Wine 12 ARM64 CrossArch + Apple GPTK 4. Removed DX12 Rosetta 2 defaults, silent fallbacks, and Rosetta UI pickers. Classic titles (CoD 1 through MW2CR) and Call of Duty 3 (PS2) still run on macOS 15+.
+- **Third-party client binaries are now user-supplied**: Siliconium no longer bundles `version.dll` (Warzone IW8-Mod), `t10-mod.exe` (Black Ops 6), or `KronosLauncher.exe` (Black Ops 7). Clicking Play without the file opens a guided popup explaining where to download it (Nebula / Kronos Discord + Siliconium Discord link) with one-click **Open Game Folder** and **Import...** buttons (plus shared drop-in folders in `~/Library/Application Support/Siliconium/{iw8mod,t10mod,kronos}/`). Siliconium still installs `Bots.gsc` and the in-game Bot Manager pause menu (`LUIRoot.lua`) for Warzone.
+- **Black Ops 6 removed from Steam Library**: Steam's current standalone BO6 build is newer than what `t10-mod` supports. Use **Your Own Game Files** or the **T10-Mod** tab with a supported Nebula build instead (existing Steam BO6 cache/prefix cleanup remains available in **Storage & Shaders...**).
+- **Mandatory Steam ban-risk confirmation (MW2019 & Cold War)**: Every Steam Play, Download (including Download All), Dock Quick Play, and shortcut launch for MW2019 or Cold War now requires typing `Yes` to acknowledge Activision's anti-cheat risk on macOS.
+
+### App, UI & Stability
+
+- **Discord Activity**: Expanded to all 26 supported titles, adding Call of Duty 3, Vanguard, Modern Warfare II, Modern Warfare III, T10-Mod, and Kronos.
+- **Crash Monitor & Log Viewer**: Added crash and retry-log coverage for CoD 3, Vanguard, MWII, and MWIII; upgraded LogView with faster bounded 256 KiB async tail reading, cached redaction, and recent-log fallback after dismissing alerts.
+- **App Shortcuts & Launch Links**: Added shortcuts and `siliconium://` links for CoD 3, Vanguard, MWII, MWIII, T10-Mod, and Kronos; fixed `bo6` and `t9mod` links; hardened shortcut creation with atomic replacement, codesign checks, and 10s launch-timeout alerts; filtered unavailable offline MW2019 entries from Dock Quick Play.
+- **Search, Welcome & Reliability**: Added search shortcuts (`cod3`, `vg`, `mw22`, `mw23`, `t10`, `slus21426`), updated the Welcome screen for PS2 ISOs, moved MW3 stage checks off the main thread, hardened MW3 depot cleanup and validation, preserved trailing spaces in CoreAudio UIDs and folder paths in `settings.conf`, added external-drive Volume UUID checks, protected shared folders (such as CoD 1 + United Offensive) and legacy save prefixes during cleanup/uninstall, and hardened `install-engine.sh` archive, Game Mode plist, and codesign checks.
+
+### Support Siliconium
+
+Siliconium is free, open-source, and has no locked features or subscriptions. If this update has been useful and you would like to support ongoing development, optional donations are welcome via [GitHub Sponsors](https://github.com/sponsors/sirdankdabs), [Buy Me a Coffee](https://buymeacoffee.com/sirdankdabs), or **Help -> Support Siliconium...** inside the app.
+
 ## 1.6.8
 
 ### Plutonium

@@ -233,31 +233,133 @@ sil_copy_source() {  # <client> <copy>
   return 1
 }
 
+# Record baseline (size, mtime) for Steam-supplied files so edited samples or
+# author-created files are never discarded on refresh or delayed release.
+sil_copy_record_meta() {   # <copy_dir> <steam_list> <out_meta>
+  PERL5LIB= PERL5OPT= /usr/bin/perl - "$1" "$2" "$3" <<'PERL'
+use strict;
+use warnings;
+my ($root, $list, $out) = @ARGV;
+open my $in, '<:raw', $list or exit 1;
+open my $fh, '>:raw', $out  or exit 1;
+while (my $line = <$in>) {
+  chomp $line;
+  next unless $line =~ s/^f //;
+  my @st = lstat("$root/$line");
+  next unless @st;
+  my $kind = -l _ ? 'l' : 'f';
+  print {$fh} "$kind\t$st[7]\t$st[9]\t$line\n" or exit 1;
+}
+close $fh or exit 1;
+PERL
+}
+
+# Print relative paths of Steam-listed files whose baseline (kind, size, mtime)
+# changed on disk — or that are missing from baseline metadata — so edited
+# samples and uncertain creator files are never discarded on refresh.
+sil_copy_modified_steam_files() {   # <copy_dir> <meta_file> <steam_list>
+  local root=$1 meta=$2 steam_list=$3
+  [ -f "$meta" ] && [ ! -L "$meta" ] || return 1
+  PERL5LIB= PERL5OPT= /usr/bin/perl - "$root" "$meta" "$steam_list" <<'PERL'
+use strict;
+use warnings;
+my ($root, $meta, $steam_list) = @ARGV;
+sub safe_rel {
+  my ($p) = @_;
+  return 0 unless defined $p && length $p;
+  return 0 if $p =~ m{\0} || $p =~ m{^/} || $p =~ m{(?:^|/)\.\.?(?:/|$)} || $p =~ m{//};
+  return 1;
+}
+exit 1 if -l $meta;
+open my $in, '<:raw', $meta or exit 1;
+my %base;
+while (my $line = <$in>) {
+  chomp $line;
+  my ($kind, $sz, $mt, $rel) = split /\t/, $line, 4;
+  exit 1 unless defined $kind && defined $sz && defined $mt && safe_rel($rel);
+  $base{$rel} = [$kind, $sz, $mt];
+}
+close $in or exit 1;
+open my $sl, '<:raw', $steam_list or exit 1;
+while (my $rel = <$sl>) {
+  chomp $rel;
+  next unless length $rel;
+  exit 1 unless safe_rel($rel);
+  my @st = lstat("$root/$rel");
+  next unless @st;
+  my $b = $base{$rel};
+  if (!$b) {
+    # Missing baseline row for an existing file: preserve as uncertain rather than discarding.
+    print "$rel\n";
+    next;
+  }
+  my $cur_kind = -l _ ? 'l' : 'f';
+  if ($cur_kind ne $b->[0] || $st[7] != $b->[1] || $st[9] != $b->[2]) {
+    print "$rel\n";
+  }
+}
+close $sl or exit 1;
+PERL
+}
+
 # The client's files from the previous copy into the new one: its own files,
-# and the files that neither were Steam's then nor are in Steam's folder now
-# (a file of Steam's in both is Steam's current one, as before)
+# author-created files (even if a later Steam depot update introduces the same
+# path), and Steam-supplied sample files the creator modified on disk.
 sil_copy_carry() {   # <client> <previous copy> <new copy>
   local client=$1 old=$2 new=$3 t rel d
   t=$(mktemp -d "${TMPDIR:-/tmp}/siliconium-copy.XXXXXX") || return 1
-  sil_copy_files "$old" > "$t/old"
-  sil_copy_files "$new" > "$t/new"
-  if [ -f "$old/.siliconium-steam-files" ]; then
-    sed -n 's/^f //p' "$old/.siliconium-steam-files" | LC_ALL=C sort > "$t/steam"
-  else
-    cp "$t/new" "$t/steam"
+  if ! sil_copy_files "$old" > "$t/old" || ! sil_copy_files "$new" > "$t/new"; then
+    rm -rf "$t"; return 1
   fi
-  { sil_copy_no_own "$client" || while IFS= read -r rel; do sil_copy_own "$client" "$rel" && printf '%s\n' "$rel"; done < "$t/old"
-    LC_ALL=C comm -23 "$t/old" "$t/steam" | LC_ALL=C comm -23 - "$t/new"; } | LC_ALL=C sort -u > "$t/carry"
+  if [ -f "$old/.siliconium-steam-files" ]; then
+    sed -n 's/^f //p' "$old/.siliconium-steam-files" | LC_ALL=C sort > "$t/steam" || { rm -rf "$t"; return 1; }
+  else
+    cp "$t/new" "$t/steam" || { rm -rf "$t"; return 1; }
+  fi
+  if sil_copy_no_own "$client"; then
+    # Author-created files (not in old Steam manifest) are ALWAYS preserved even if
+    # a newer Steam depot update adds a file at the same path; modified Steam samples
+    # (detected via baseline .siliconium-steam-meta) are also preserved.
+    # If Steam files are still present in $old yet baseline metadata is missing or
+    # unreadable, abort refresh instead of risking silent loss of creator edits.
+    if [ -s "$t/steam" ] && { [ ! -f "$old/.siliconium-steam-meta" ] || [ -L "$old/.siliconium-steam-meta" ]; }; then
+      sil_copy_error="Missing baseline metadata in $old; refusing to refresh over potential creator edits."
+      rm -rf "$t"
+      return 1
+    fi
+    {
+      LC_ALL=C comm -23 "$t/old" "$t/steam" || exit 1
+      if [ -s "$t/steam" ]; then
+        sil_copy_modified_steam_files "$old" "$old/.siliconium-steam-meta" "$t/steam" || exit 1
+      fi
+    } | LC_ALL=C sort -u > "$t/carry" || { rm -rf "$t"; return 1; }
+  else
+    {
+      while IFS= read -r rel; do sil_copy_own "$client" "$rel" && printf '%s\n' "$rel"; done < "$t/old"
+      LC_ALL=C comm -23 "$t/old" "$t/steam" | LC_ALL=C comm -23 - "$t/new"
+    } | LC_ALL=C sort -u > "$t/carry" || { rm -rf "$t"; return 1; }
+  fi
   # (the Mod Tools' workspace: thousands of the player's files, converted
   # textures among them; one Python process clones them, as sil_copy_merge)
-  if sil_copy_no_own "$client" && [ -s "$t/carry" ] && xcode-select -p > /dev/null 2>&1 &&
-     /usr/bin/python3 -I - "$old" "$new" "$t/carry" 2> /dev/null <<'PY'; then
-import ctypes, os, sys
+  if sil_copy_no_own "$client" && [ -s "$t/carry" ] && xcode-select -p > /dev/null 2>&1; then
+    local py_rc=0
+    /usr/bin/python3 -I - "$old" "$new" "$t/carry" 2> /dev/null <<'PY' || py_rc=$?
+import ctypes, errno, os, sys
 libc = ctypes.CDLL(None, use_errno=True)
 old, new, listing = sys.argv[1:4]
 for rel in open(listing, encoding='utf-8', errors='surrogateescape').read().split('\n'):
     if not rel:
         continue
+    if rel.startswith('/') or '\x00' in rel:
+        sys.exit(1)
+    parts = rel.split('/')
+    if any(p in ('', '.', '..') for p in parts):
+        sys.exit(1)
+    cur = new
+    for seg in parts[:-1]:
+        cur = os.path.join(cur, seg)
+        if os.path.islink(cur):
+            sys.exit(1)
     s, d = os.path.join(old, rel), os.path.join(new, rel)
     os.makedirs(os.path.dirname(d), exist_ok=True)
     if os.path.lexists(d):
@@ -265,11 +367,32 @@ for rel in open(listing, encoding='utf-8', errors='surrogateescape').read().spli
     if os.path.islink(s):
         os.symlink(os.readlink(s), d)
     elif libc.clonefile(s.encode('utf-8', 'surrogateescape'), d.encode('utf-8', 'surrogateescape'), 1) != 0:
-        raise OSError(ctypes.get_errno(), d)
+        err = ctypes.get_errno()
+        if err in (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+            sys.exit(2)  # fallback to shell copy
+        sys.exit(1)
 PY
-    : > "$t/carry"
+    if [ "$py_rc" -eq 0 ]; then
+      : > "$t/carry"
+    elif [ "$py_rc" -ne 2 ]; then
+      rm -rf "$t"; return 1
+    fi
   fi
   while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    case "$rel" in /*) rm -rf "$t"; return 1 ;; esac
+    case "/$rel/" in */../*|*/./*|//* ) rm -rf "$t"; return 1 ;; esac
+    # Refuse symlink ancestors inside destination before creating or replacing files
+    local sub_anc=${rel%/*} anc_cur="$new" seg
+    if [ "$sub_anc" != "$rel" ]; then
+      while [ -n "$sub_anc" ]; do
+        seg=${sub_anc%%/*}
+        anc_cur="$anc_cur/$seg"
+        [ ! -L "$anc_cur" ] || { rm -rf "$t"; return 1; }
+        [ "$sub_anc" = "${sub_anc#*/}" ] && break
+        sub_anc=${sub_anc#*/}
+      done
+    fi
     d=$(dirname -- "$new/$rel")
     mkdir -p "$d" && rm -f "$new/$rel" || { rm -rf "$t"; return 1; }
     if [ -L "$old/$rel" ]; then
@@ -279,8 +402,21 @@ PY
     fi || { rm -rf "$t"; return 1; }
   done < "$t/carry"
   # (empty folders the client made)
-  (cd "$old" && find . -mindepth 1 -type d -empty -print) | sed 's|^\./||' |
-    while IFS= read -r rel; do mkdir -p "$new/$rel"; done
+  while IFS= read -r -d '' rel; do
+    rel=${rel#./}
+    [ -n "$rel" ] || continue
+    case "$rel" in /*) rm -rf "$t"; return 1 ;; esac
+    case "/$rel/" in */../*|*/./*|//* ) rm -rf "$t"; return 1 ;; esac
+    local dir_rem="$rel" anc_cur="$new" seg
+    while [ -n "$dir_rem" ]; do
+      seg=${dir_rem%%/*}
+      anc_cur="$anc_cur/$seg"
+      [ ! -L "$anc_cur" ] || { rm -rf "$t"; return 1; }
+      [ "$dir_rem" = "${dir_rem#*/}" ] && break
+      dir_rem=${dir_rem#*/}
+    done
+    mkdir -p "$new/$rel" || { rm -rf "$t"; return 1; }
+  done < <(cd "$old" && find . -mindepth 1 -type d -empty -print0)
   rm -rf "$t"
   return 0
 }
@@ -471,6 +607,7 @@ sil_copy_make() {
     esac
   fi
   sil_copy_list "$client" "$part" > "$part/.siliconium-steam-files" &&
+    { ! sil_copy_no_own "$client" || sil_copy_record_meta "$part" "$part/.siliconium-steam-files" "$part/.siliconium-steam-meta"; } &&
     { if [ ! -L "$dst" ] && [ -d "$dst" ]; then sil_copy_carry "$client" "$dst" "$part"
       elif [ -n "$legacy_dst" ]; then sil_copy_carry "$client" "$legacy_dst" "$part"; fi; } || {
     sil_copy_rm "$part" || true; sil_copy_unlock "$dst"; return 1; }
@@ -497,12 +634,14 @@ sil_copy_make() {
 # (a full copy only when the game is no longer in Steam). Nothing happens
 # while it is in use, or when it was made again since <generation>.
 sil_copy_release() {
-  local client=$1 dst=$2 gen=${3:-} list="$2/.siliconium-steam-files" src d
+  local client=$1 dst=$2 gen=${3:-} list="$2/.siliconium-steam-files" src d tmp_list
   [ ! -L "$dst" ] && [ -d "$dst" ] || return 0
+  [ ! -L "$list" ] || return 1
   # (between games already: only the client's files)
   [ -f "$list" ] && [ ! -s "$list" ] && [ ! -e "$dst/.siliconium-in-use" ] && [ ! -e "$dst.part" ] && [ ! -e "$dst.old" ] && return 0
   sil_copy_lock "$dst" || return 1
   sil_copy_recover "$dst"
+  if [ -L "$list" ]; then sil_copy_unlock "$dst"; return 1; fi
   if [ -n "$gen" ] && [ "$(stat -f %i "$list" 2> /dev/null)" != "$gen" ]; then sil_copy_unlock "$dst"; return 1; fi
   if sil_copy_busy "$client" "$dst"; then sil_copy_unlock "$dst"; return 1; fi
   if [ -f "$dst/.siliconium-full-copy" ]; then
@@ -513,12 +652,115 @@ sil_copy_release() {
   elif [ ! -f "$list" ]; then
     # an older Siliconium's copy: Steam's files are those in Steam's folder now
     src=$(sil_copy_source "$client" "$dst") || { sil_copy_unlock "$dst"; return 1; }
-    sil_copy_list "$client" "$src" > "$list" || { rm -f "$list"; sil_copy_unlock "$dst"; return 1; }
+    tmp_list=$(mktemp "$dst/.siliconium-steam-files.XXXXXX") || { sil_copy_unlock "$dst"; return 1; }
+    if ! sil_copy_list "$client" "$src" > "$tmp_list" || ! mv -f "$tmp_list" "$list"; then
+      rm -f "$tmp_list"
+      sil_copy_unlock "$dst"
+      return 1
+    fi
   fi
-  (cd "$dst" && sed -n 's/^f //p' "$list" | tr '\n' '\0' | xargs -0 rm -f --) &&
-    (cd "$dst" && sed -n 's/^d //p' "$list" | LC_ALL=C sort -r | tr '\n' '\0' | xargs -0 rmdir 2> /dev/null; true) || {
-    sil_copy_unlock "$dst"; return 1; }
-  : > "$list"
+  if [ -L "$list" ]; then sil_copy_unlock "$dst"; return 1; fi
+  local meta_arg=""
+  if [ -e "$dst/.siliconium-steam-meta" ]; then
+    [ -f "$dst/.siliconium-steam-meta" ] && [ ! -L "$dst/.siliconium-steam-meta" ] || { sil_copy_unlock "$dst"; return 1; }
+    meta_arg="$dst/.siliconium-steam-meta"
+  elif sil_copy_no_own "$client" && [ -s "$list" ]; then
+    # Refuse releasing a non-empty BO3 Mod Tools workspace if its baseline metadata is missing.
+    sil_copy_unlock "$dst"; return 1
+  fi
+  PERL5LIB= PERL5OPT= /usr/bin/perl - "$dst" "$list" "$meta_arg" <<'PERL' || { sil_copy_unlock "$dst"; return 1; }
+use strict;
+use warnings;
+use POSIX qw(ENOENT ENOTEMPTY EEXIST);
+my ($root, $list_path, $meta_path) = @ARGV;
+exit 1 if -l $list_path;
+sub safe_rel {
+  my ($p) = @_;
+  return 0 unless defined $p && length $p;
+  return 0 if $p =~ m{\0} || $p =~ m{^/} || $p =~ m{(?:^|/)\.\.?(?:/|$)} || $p =~ m{//};
+  return 1;
+}
+sub has_symlink_ancestor {
+  my ($base, $rel) = @_;
+  my @parts = split m{/}, $rel;
+  pop @parts;
+  my $cur = $base;
+  for my $seg (@parts) {
+    $cur .= "/$seg";
+    my @st = lstat($cur);
+    return 1 if @st && (-l _ || !-d _);
+  }
+  return 0;
+}
+my $has_meta = (defined $meta_path && length $meta_path) ? 1 : 0;
+my %base;
+if ($has_meta) {
+  exit 1 if -l $meta_path;
+  open my $mf, '<:raw', $meta_path or exit 1;
+  while (my $line = <$mf>) {
+    chomp $line;
+    my ($kind, $sz, $mt, $rel) = split /\t/, $line, 4;
+    exit 1 unless defined $kind && defined $sz && defined $mt && safe_rel($rel);
+    $base{$rel} = [$kind, $sz, $mt];
+  }
+  close $mf or exit 1;
+}
+open my $lf, '<:raw', $list_path or exit 1;
+my (@files, @dirs);
+while (my $line = <$lf>) {
+  chomp $line;
+  if ($line =~ s/^f //) {
+    exit 1 unless safe_rel($line);
+    push @files, $line;
+  } elsif ($line =~ s/^d //) {
+    exit 1 unless safe_rel($line);
+    push @dirs, $line;
+  }
+}
+close $lf or exit 1;
+my $failed = 0;
+for my $rel (@files) {
+  if (has_symlink_ancestor($root, $rel)) {
+    $failed = 1;
+    next;
+  }
+  my $full = "$root/$rel";
+  my @st = lstat($full);
+  next unless @st;
+  if ($has_meta) {
+    my $b = $base{$rel};
+    next unless $b; # Preserve file if missing from baseline metadata
+    my $cur_kind = -l _ ? 'l' : 'f';
+    if ($cur_kind ne $b->[0] || $st[7] != $b->[1] || $st[9] != $b->[2]) {
+      next; # Creator edited this Steam-supplied file: keep it!
+    }
+  }
+  if (!unlink($full) && $! != ENOENT) {
+    $failed = 1;
+  }
+}
+for my $rel (sort { $b cmp $a } @dirs) {
+  if (has_symlink_ancestor($root, $rel)) {
+    $failed = 1;
+    next;
+  }
+  my $full = "$root/$rel";
+  my @st = lstat($full);
+  next unless @st && !-l _ && -d _;
+  if (!rmdir($full) && $! != ENOENT && $! != ENOTEMPTY && $! != EEXIST) {
+    $failed = 1;
+  }
+}
+exit($failed ? 1 : 0);
+PERL
+  local tmp_list
+  tmp_list=$(mktemp "$dst/.siliconium-steam-files.XXXXXX") || { sil_copy_unlock "$dst"; return 1; }
+  if ! mv -f "$tmp_list" "$list"; then
+    rm -f "$tmp_list"
+    sil_copy_unlock "$dst"
+    return 1
+  fi
+  rm -f "$dst/.siliconium-steam-meta"
   for d in $(sil_copy_keep_dirs "$client"); do mkdir -p "$dst/$d"; done
   rm -f "$dst/.siliconium-in-use" "$dst/.siliconium-full-copy"
   xattr -d com.apple.metadata:com_apple_backup_excludeItem "$dst" 2> /dev/null

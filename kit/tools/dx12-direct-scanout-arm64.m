@@ -8,6 +8,7 @@
  *   - Black Ops: Cold War    (BlackOpsColdWar.exe)
  *   - Modern Warfare (2019)  (ModernWarfare.exe)
  *   - IW8-Mod / Warzone      (ModernWarfare.exe)
+ *   - Modern Warfare III     (cod23-cod.exe, sp23-cod.exe, cod.exe via opt-in)
  *   - Modern Warfare 4       (sp26-cod.exe - yields cleanly when
  *                             libmw4-runtime-arm64.dylib already armed it)
  *
@@ -35,11 +36,12 @@
  * Opt-outs:
  *   SIL_DIRECT_SCANOUT=0           Master kill switch (0-byte stderr no-op)
  *   <TITLE>_DIRECT_SCANOUT=0       Per-title kill switch (BO6, BO7, COLDWAR,
- *                                  MW19, IW8MOD, MW4)
+ *                                  MW19, IW8MOD, MWIII, MW4)
  *   SIL_DIRECT_SCANOUT_BGRA8=0     Disable SDR 10-bit -> BGRA8 promotion
  *   <TITLE>_DIRECT_SCANOUT_BGRA8=0 Per-title SDR promotion opt-out
  *   SIL_DX12_FG_FOCUS_RECOVERY=0   Disable MetalFX focus-return history reset
  *   SIL_DIRECT_SCANOUT_LOG=1       Verbose [dx12-ds] diagnostic logging
+ *   MWIII_DIRECT_SCANOUT_DEBUG=1   MWIII verbose [dx12-ds] diagnostic logging
  *   SIL_DIRECT_SCANOUT_EXE=<csv>   Optional custom exe leaf allowlist (testing)
  */
 
@@ -61,6 +63,7 @@
 #import <string.h>
 #import <strings.h>
 #import <time.h>
+#import <unistd.h>
 
 #import "dx12-winemac-cmdtab-arm64.h"
 
@@ -174,6 +177,8 @@ static int is_disallowed_helper(const char *arg)
         "WerFault.exe",
         "WerFault",
         "codCrashHandler.exe",
+        "sp22-codCrashHandler.exe",
+        "CrashLogsGenerator.exe",
         "bootstrapper.exe",
         "bootstrapperCrashHandler.exe",
         "CrashHandler.exe",
@@ -234,6 +239,10 @@ static const char *find_matched_leaf(void)
         } else {
             if (strcasecmp(leaf, "sp24-cod.exe") == 0 ||
                 strcasecmp(leaf, "cod25-cod.exe") == 0 ||
+                strcasecmp(leaf, "cod22-cod.exe") == 0 ||
+                strcasecmp(leaf, "sp22-cod.exe") == 0 ||
+                strcasecmp(leaf, "cod23-cod.exe") == 0 ||
+                strcasecmp(leaf, "sp23-cod.exe") == 0 ||
                 strcasecmp(leaf, "BlackOpsColdWar.exe") == 0 ||
                 strcasecmp(leaf, "ModernWarfare.exe") == 0 ||
                 strcasecmp(leaf, "sp26-cod.exe") == 0) {
@@ -257,12 +266,49 @@ static int is_iw8mod_app(void)
     return 0;
 }
 
+static int is_mwii_leaf(const char *leaf)
+{
+    if (!leaf) return 0;
+    if (strcasecmp(leaf, "cod22-cod.exe") == 0 ||
+        strcasecmp(leaf, "sp22-cod.exe") == 0) {
+        return 1;
+    }
+    if (strcasecmp(leaf, "cod.exe") == 0) {
+        const char *app = getenv("SIL_REFLEX_APP");
+        if (app && app[0] && strncasecmp(app, "mwiii", 5) != 0 &&
+            (strcasecmp(app, "mwii") == 0 ||
+             strncasecmp(app, "mwii-", 5) == 0 ||
+             strncasecmp(app, "mwii_", 5) == 0)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int is_mwiii_leaf(const char *leaf)
+{
+    if (!leaf) return 0;
+    if (strcasecmp(leaf, "cod23-cod.exe") == 0 ||
+        strcasecmp(leaf, "sp23-cod.exe") == 0) {
+        return 1;
+    }
+    if (strcasecmp(leaf, "cod.exe") == 0) {
+        const char *app = getenv("SIL_REFLEX_APP");
+        if (!app || !app[0] || strncasecmp(app, "mwiii", 5) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int is_title_opted_out(const char *leaf, int is_iw8)
 {
     if (!leaf) return 1;
     if (strcasecmp(leaf, "sp24-cod.exe") == 0) return env_is_zero("BO6_DIRECT_SCANOUT");
     if (strcasecmp(leaf, "cod25-cod.exe") == 0) return env_is_zero("BO7_DIRECT_SCANOUT");
     if (strcasecmp(leaf, "BlackOpsColdWar.exe") == 0) return env_is_zero("COLDWAR_DIRECT_SCANOUT");
+    if (is_mwii_leaf(leaf)) return env_is_zero("MWII_DIRECT_SCANOUT");
+    if (is_mwiii_leaf(leaf)) return env_is_zero("MWIII_DIRECT_SCANOUT");
     if (strcasecmp(leaf, "sp26-cod.exe") == 0) {
         return env_is_zero("MW4_DIRECT_SCANOUT") || env_is_zero("MW4_RUNTIME_GUARD");
     }
@@ -282,6 +328,8 @@ static int is_bgra8_opted_out(const char *leaf, int is_iw8)
     if (strcasecmp(leaf, "sp24-cod.exe") == 0) return env_is_zero("BO6_DIRECT_SCANOUT_BGRA8");
     if (strcasecmp(leaf, "cod25-cod.exe") == 0) return env_is_zero("BO7_DIRECT_SCANOUT_BGRA8");
     if (strcasecmp(leaf, "BlackOpsColdWar.exe") == 0) return env_is_zero("COLDWAR_DIRECT_SCANOUT_BGRA8");
+    if (is_mwii_leaf(leaf)) return env_is_zero("MWII_DIRECT_SCANOUT_BGRA8");
+    if (is_mwiii_leaf(leaf)) return env_is_zero("MWIII_DIRECT_SCANOUT_BGRA8");
     if (strcasecmp(leaf, "sp26-cod.exe") == 0) return env_is_zero("MW4_DIRECT_SCANOUT_BGRA8");
     if (strcasecmp(leaf, "ModernWarfare.exe") == 0) {
         if (is_iw8) {
@@ -1060,12 +1108,25 @@ static void dx12_ds_menu_push_items(id self, SEL _cmd)
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             @autoreleasepool {
-                ((void (*)(id, SEL))orig)(self, _cmd);
+                /* Under Wine, thread 0 does not run CFRunLoop/dispatch_main so
+                 * dispatch_get_main_queue() can drain on a GCD worker pthread
+                 * where [NSThread isMainThread] is still NO. Calling orig there
+                 * throws NSInternalInconsistencyException from -[NSMenu itemArray]. */
+                if (![NSThread isMainThread]) return;
+                @try {
+                    ((void (*)(id, SEL))orig)(self, _cmd);
+                } @catch (NSException *ex) {
+                    (void)ex;
+                }
             }
         });
         return;
     }
-    ((void (*)(id, SEL))orig)(self, _cmd);
+    @try {
+        ((void (*)(id, SEL))orig)(self, _cmd);
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
 }
 
 static void dx12_ds_menubar_did_layout(id self, SEL _cmd)
@@ -1079,12 +1140,21 @@ static void dx12_ds_menubar_did_layout(id self, SEL _cmd)
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             @autoreleasepool {
-                ((void (*)(id, SEL))orig)(self, _cmd);
+                if (![NSThread isMainThread]) return;
+                @try {
+                    ((void (*)(id, SEL))orig)(self, _cmd);
+                } @catch (NSException *ex) {
+                    (void)ex;
+                }
             }
         });
         return;
     }
-    ((void (*)(id, SEL))orig)(self, _cmd);
+    @try {
+        ((void (*)(id, SEL))orig)(self, _cmd);
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
 }
 
 static void swizzle_void_noarg_if_present(const char *clsName, const char *selName,
@@ -1112,12 +1182,20 @@ static void install_menubar_main_thread_guard(void)
 __attribute__((constructor))
 static void dx12_direct_scanout_init(void)
 {
+    static atomic_int g_ds_init_once = 0;
+    if (atomic_exchange_explicit(&g_ds_init_once, 1, memory_order_acq_rel) != 0) return;
+
     if (env_is_zero("SIL_DIRECT_SCANOUT")) return;
 
     if (sil_wm_is_console_helper_process()) {
         sil_winemac_cmdtab_install_console_accessory(
             "dx12-ds",
-            env_is_truthy("SIL_DIRECT_SCANOUT_LOG") || env_is_truthy("MW4_DIRECT_SCANOUT_LOG"));
+            env_is_truthy("SIL_DIRECT_SCANOUT_LOG") ||
+            env_is_truthy("MW4_DIRECT_SCANOUT_LOG") ||
+            env_is_truthy("MWII_DIRECT_SCANOUT_DEBUG") ||
+            env_is_truthy("MWII_DIRECT_SCANOUT_LOG") ||
+            env_is_truthy("MWIII_DIRECT_SCANOUT_DEBUG") ||
+            env_is_truthy("MWIII_DIRECT_SCANOUT_LOG"));
         return;
     }
 
@@ -1134,7 +1212,12 @@ static void dx12_direct_scanout_init(void)
 
     g_ds_bgra8_enabled = !is_bgra8_opted_out(matched_leaf, is_iw8);
     g_ds_fg_recovery_enabled = !env_is_zero("SIL_DX12_FG_FOCUS_RECOVERY");
-    g_ds_log_enabled = env_is_truthy("SIL_DIRECT_SCANOUT_LOG") || env_is_truthy("MW4_DIRECT_SCANOUT_LOG");
+    g_ds_log_enabled = env_is_truthy("SIL_DIRECT_SCANOUT_LOG") ||
+                       env_is_truthy("MW4_DIRECT_SCANOUT_LOG") ||
+                       env_is_truthy("MWII_DIRECT_SCANOUT_DEBUG") ||
+                       env_is_truthy("MWII_DIRECT_SCANOUT_LOG") ||
+                       env_is_truthy("MWIII_DIRECT_SCANOUT_DEBUG") ||
+                       env_is_truthy("MWIII_DIRECT_SCANOUT_LOG");
 
     Class metalCls = [CAMetalLayer class];
     swizzle_instance_method(metalCls, @selector(setPixelFormat:),
@@ -1147,6 +1230,7 @@ static void dx12_direct_scanout_init(void)
                             (IMP)dx12_ds_nextDrawable, &g_ds_orig_nextDrawable);
     install_menubar_main_thread_guard();
     sil_winemac_cmdtab_install_displays_dedup("dx12-ds", g_ds_log_enabled);
+    sil_winemac_install_cursor_guard("dx12-ds", g_ds_log_enabled);
 
     if (g_ds_fg_recovery_enabled) {
         _dyld_register_func_for_add_image(on_dyld_image_added_ds);
@@ -1254,7 +1338,14 @@ static void dx12_direct_scanout_init(void)
     }];
 
     sil_dx12_direct_scanout_active = 1;
-    fprintf(stderr, "[dx12-ds] armed Direct Scanout guard for %s (SDR 10bit->BGRA8=%d, backing clear, HideDock|HideMenuBar)\n",
-            matched_leaf, g_ds_bgra8_enabled);
-    fflush(stderr);
+    char pid_buf[32];
+    snprintf(pid_buf, sizeof(pid_buf), "%ld", (long)getpid());
+    const char *prev_pid = getenv("SIL_DS_ARMED_PID");
+    int already_logged_pid = (prev_pid && strcmp(prev_pid, pid_buf) == 0);
+    setenv("SIL_DS_ARMED_PID", pid_buf, 1);
+    if (!already_logged_pid) {
+        fprintf(stderr, "[dx12-ds] armed Direct Scanout guard for %s (SDR 10bit->BGRA8=%d, backing clear, HideDock|HideMenuBar)\n",
+                matched_leaf, g_ds_bgra8_enabled);
+        fflush(stderr);
+    }
 }

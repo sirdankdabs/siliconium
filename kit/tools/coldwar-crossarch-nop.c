@@ -28,11 +28,13 @@
  *        stack-aliasing ContextRecord guard.
  *      - Genuine x86-64 RFLAGS.TF single-step exception delivery.
  *      - NEON-safe JIT decoder rewrites without modifying BlackOpsColdWar.exe .text:
- *        * Unaligned 64-bit reader-lock acquire (RVA 0x095d3780/78e/7b1 -> 32-bit
- *          atomics) to prevent main-menu spin deadlock on Apple Silicon.
- *        * Bink prefetch StreamClose (RVA 0x0c5d0bda..be8 -> blocking
- *          WaitForPrefetchSlot 0x0c5d0f90) so in-flight async I/O slots are
- *          never zeroed while the I/O completion thread still holds them.
+ *        * Unaligned 64-bit reader-lock acquire (Own Files RVA 0x095d3780/78e/7b1
+ *          and Steam RVA 0x0959f090/09e/0c1 -> 32-bit atomics) to prevent
+ *          main-menu spin deadlock on Apple Silicon.
+ *        * Bink prefetch StreamClose (Own Files RVA 0x0c5d0bda..be8 -> 0x0c5d0f90
+ *          and Steam RVA 0x0c58abaa..bb8 -> 0x0c58af60 blocking WaitForPrefetchSlot)
+ *          so in-flight async I/O slots are never zeroed while the I/O completion
+ *          thread still holds them.
  *      - ntdll.so _restore_context SIGUSR1 guest-stack guard: prevents
  *        clobbering 0x390 bytes below guest RSP when libcrossarchitecture.so
  *        parks an x86-64 thread for SIGUSR1.
@@ -239,23 +241,35 @@ uint32_t cw_decode_insn_slow_c(void *dec, uint32_t off, void *out)
     uint64_t pc   = base + (uint64_t)off;
     uint32_t pgo  = (uint32_t)(pc & 0xfffULL);
 
-    if ((pgo == 0x780U || pgo == 0x78eU || pgo == 0x7b1U) &&
+    /* Unaligned 64-bit reader-lock acquire ([rsi+0x2c4c]):
+       - Own Files (Battle.net): RVA 0x095d3780 (pgo 0x780 / 0x78e / 0x7b1)
+       - Steam (cod_SteamShip):  RVA 0x0959f090 (pgo 0x090 / 0x09e / 0x0c1) */
+    if ((pgo == 0x780U || pgo == 0x78eU || pgo == 0x7b1U ||
+         pgo == 0x090U || pgo == 0x09eU || pgo == 0x0c1U) &&
         pc >= 0x140000000ULL && pc < 0x7fff00000000ULL && end > pc) {
-        static const uint8_t sig[57] = {
+        static const uint8_t sig_bnet[57] = {
             0x48, 0x8b, 0xbe, 0x4c, 0x2c, 0x00, 0x00, 0xff, 0xc5, 0x8b, 0xdf, 0xc1, 0xeb, 0x1f, 0x4c, 0x8d,
             0x77, 0x01, 0x83, 0xfd, 0x01, 0x7e, 0x13, 0x48, 0x8d, 0x15, 0x96, 0x48, 0x19, 0x04, 0x33, 0xc9,
             0xe8, 0x2b, 0x48, 0xb6, 0x02, 0xe8, 0x46, 0x45, 0xb6, 0x02, 0x84, 0xdb, 0x75, 0xd2, 0x48, 0x8b,
             0xc7, 0xf0, 0x4c, 0x0f, 0xb1, 0xb6, 0x4c, 0x2c, 0x00
         };
-        uint64_t fn = (pc & ~0xfffULL) + 0x780ULL;
+        static const uint8_t sig_steam[57] = {
+            0x48, 0x8b, 0xbe, 0x4c, 0x2c, 0x00, 0x00, 0xff, 0xc5, 0x8b, 0xdf, 0xc1, 0xeb, 0x1f, 0x4c, 0x8d,
+            0x77, 0x01, 0x83, 0xfd, 0x01, 0x7e, 0x13, 0x48, 0x8d, 0x15, 0x97, 0x52, 0xe5, 0x03, 0x33, 0xc9,
+            0xe8, 0xab, 0x27, 0xb5, 0x02, 0xe8, 0xc6, 0x24, 0xb5, 0x02, 0x84, 0xdb, 0x75, 0xd2, 0x48, 0x8b,
+            0xc7, 0xf0, 0x4c, 0x0f, 0xb1, 0xb6, 0x4c, 0x2c, 0x00
+        };
+        int is_steam_pgo = (pgo == 0x090U || pgo == 0x09eU || pgo == 0x0c1U);
+        uint64_t fn = (pc & ~0xfffULL) + (is_steam_pgo ? 0x090ULL : 0x780ULL);
+        const uint8_t *sig = is_steam_pgo ? sig_steam : sig_bnet;
         uint8_t cur[57];
-        if (safe_read(fn, cur, sizeof(cur)) && memcmp(cur, sig, sizeof(sig)) == 0) {
+        if (safe_read(fn, cur, sizeof(cur)) && memcmp(cur, sig, sizeof(cur)) == 0) {
             uint8_t fake[32];
             memset(fake, 0x90, sizeof(fake));
-            if (pgo == 0x780U) {
+            if (pgo == 0x780U || pgo == 0x090U) {
                 static const uint8_t p[7] = { 0x40, 0x8b, 0xbe, 0x4c, 0x2c, 0x00, 0x00 };
                 memcpy(fake, p, sizeof(p));
-            } else if (pgo == 0x78eU) {
+            } else if (pgo == 0x78eU || pgo == 0x09eU) {
                 static const uint8_t p[4] = { 0x44, 0x8d, 0x77, 0x01 };
                 memcpy(fake, p, sizeof(p));
             } else {
@@ -276,34 +290,42 @@ uint32_t cw_decode_insn_slow_c(void *dec, uint32_t off, void *out)
         }
     }
 
-    if ((pgo == 0xbdaU || pgo == 0xbdeU || pgo == 0xbe4U || pgo == 0xbe8U) &&
+    if ((pgo == 0xbdaU || pgo == 0xbdeU || pgo == 0xbe4U || pgo == 0xbe8U ||
+         pgo == 0xbaaU || pgo == 0xbaeU || pgo == 0xbb4U || pgo == 0xbb8U) &&
         pc >= 0x140000000ULL && pc < 0x7fff00000000ULL && end > pc) {
-        /* BlackOpsColdWar.exe Bink prefetch StreamClose (RVA 0x0c5d0bd5..0x0c5d0bee):
-           calls non-blocking FileStream_CheckBatch (0x0c83d320) and then immediately
-           memset()s the 16-slot request table while tid=0x15c/0x18c still hold slots,
-           causing a NULL deref in FileStream_ReadCallback (0x0c83bde0).
-           Rewrite the 4-insn call site (exact same byte lengths) to invoke Cold War's
-           blocking WaitForPrefetchSlot(slot+0x30, blocking=1) at 0x0c5d0f90. */
-        static const uint8_t sc_sig[26] = {
+        /* BlackOpsColdWar.exe Bink prefetch StreamClose:
+           - Own Files: RVA 0x0c5d0bd5..0x0c5d0bee -> WaitForPrefetchSlot 0x0c5d0f90 (+0x3a3)
+           - Steam:     RVA 0x0c58aba5..0x0c58abbe -> WaitForPrefetchSlot 0x0c58af60 (+0x3a3)
+           Calls non-blocking FileStream_CheckBatch and immediately memset()s the
+           16-slot request table while I/O threads still hold slots, causing a NULL
+           deref in FileStream_ReadCallback. Rewrite the 4-insn call site (exact
+           same byte lengths) to invoke blocking WaitForPrefetchSlot(slot+0x30, 1). */
+        static const uint8_t sc_sig_bnet[26] = {
             0x80, 0x3b, 0x00, 0x74, 0x1a, 0x48, 0x8d, 0x53, 0xa0, 0x41, 0xb8, 0x01, 0x00,
             0x00, 0x00, 0x48, 0x8d, 0x4a, 0x48, 0xe8, 0x33, 0xc7, 0x26, 0x00, 0x84, 0xc0
         };
-        uint64_t site = (pc & ~0xfffULL) + 0xbd5ULL;
+        static const uint8_t sc_sig_steam[26] = {
+            0x80, 0x3b, 0x00, 0x74, 0x1a, 0x48, 0x8d, 0x53, 0xa0, 0x41, 0xb8, 0x01, 0x00,
+            0x00, 0x00, 0x48, 0x8d, 0x4a, 0x48, 0xe8, 0xd3, 0xcd, 0x26, 0x00, 0x84, 0xc0
+        };
+        int is_steam_sc = (pgo == 0xbaaU || pgo == 0xbaeU || pgo == 0xbb4U || pgo == 0xbb8U);
+        uint64_t site = (pc & ~0xfffULL) + (is_steam_sc ? 0xba5ULL : 0xbd5ULL);
+        const uint8_t *sc_sig = is_steam_sc ? sc_sig_steam : sc_sig_bnet;
         uint8_t cur[26];
-        if (safe_read(site, cur, sizeof(cur)) && memcmp(cur, sc_sig, sizeof(sc_sig)) == 0) {
+        if (safe_read(site, cur, sizeof(cur)) && memcmp(cur, sc_sig, sizeof(cur)) == 0) {
             uint8_t fake[32];
             memset(fake, 0x90, sizeof(fake));
-            if (pgo == 0xbdaU) {
+            if (pgo == 0xbdaU || pgo == 0xbaaU) {
                 static const uint8_t p[4] = { 0x48, 0x8d, 0x4b, 0x98 }; /* lea rcx, [rbx-0x68] */
                 memcpy(fake, p, sizeof(p));
-            } else if (pgo == 0xbdeU) {
+            } else if (pgo == 0xbdeU || pgo == 0xbaeU) {
                 static const uint8_t p[6] = { 0x40, 0xba, 0x01, 0x00, 0x00, 0x00 }; /* rex mov edx, 1 */
                 memcpy(fake, p, sizeof(p));
-            } else if (pgo == 0xbe4U) {
+            } else if (pgo == 0xbe4U || pgo == 0xbb4U) {
                 static const uint8_t p[4] = { 0x48, 0x8d, 0x49, 0x00 }; /* lea rcx, [rcx+0] */
                 memcpy(fake, p, sizeof(p));
             } else {
-                static const uint8_t p[5] = { 0xe8, 0xa3, 0x03, 0x00, 0x00 }; /* call 0x0c5d0f90 */
+                static const uint8_t p[5] = { 0xe8, 0xa3, 0x03, 0x00, 0x00 }; /* call WaitForPrefetchSlot (+0x3a3) */
                 memcpy(fake, p, sizeof(p));
             }
             *(uint64_t *)(d + 0x08) = (uint64_t)(uintptr_t)fake - (uint64_t)off;
@@ -1933,11 +1955,16 @@ static void try_patch_discord_veh_bridge(uint64_t base)
 
     uint8_t cur_site[34], cur_ntc1[5], cur_ntc2[5];
     if (!safe_read(base + 0x4b75ULL, cur_site, sizeof(cur_site)) ||
-        memcmp(cur_site, expected_hook_site, sizeof(expected_hook_site)) != 0 ||
         !safe_read(base + 0x4596ULL, cur_ntc1, sizeof(cur_ntc1)) ||
+        !safe_read(base + 0x45b9ULL, cur_ntc2, sizeof(cur_ntc2))) {
+        return;
+    }
+    if (memcmp(cur_site, expected_hook_site, sizeof(expected_hook_site)) != 0 ||
         memcmp(cur_ntc1, expected_ntc1, sizeof(expected_ntc1)) != 0 ||
-        !safe_read(base + 0x45b9ULL, cur_ntc2, sizeof(cur_ntc2)) ||
         memcmp(cur_ntc2, expected_ntc2, sizeof(expected_ntc2)) != 0) {
+        /* Official Steam/Battle.net discord_game_sdk.dll does not carry the
+         * offline RtlDispatchException hook; stop rescanning all VM regions. */
+        g_discord_done = 1;
         return;
     }
 

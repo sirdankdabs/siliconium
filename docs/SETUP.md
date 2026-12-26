@@ -34,7 +34,7 @@ Choose the complete game folder. These files help identify the right one.
 | Call of Duty 4 (CoD4X) | `iw3mp.exe`, `main/`, `zone/` |
 | Infinite Warfare (IW7-Mod) | `iw7_ship.exe`, `common.ff`, `main/` |
 | Modern Warfare Remastered (Horizon MW) | `h1_mp64_ship.exe`, `main/` or `zone/` *(HMW Launcher 2.x built in)* |
-| Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe`, plus `_StartGame.bat` if required by your build. Siliconium installs missing copies of `version.dll`, `Bots.gsc`, and the in-game Bot Manager pause-menu addon when you play. Requires macOS 27+ and a full local GPTK 4 import (with CrossArchitecture). |
+| Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe`, plus `_StartGame.bat` if required by your build. Place your own user-supplied `version.dll` from the Nebula Discord server next to `ModernWarfare.exe` (or in `~/Library/Application Support/Siliconium/iw8mod/version.dll`); Siliconium installs `Bots.gsc` and the in-game Bot Manager pause-menu addon when you play. Requires macOS 27+ and a full local GPTK 4 import (with CrossArchitecture). |
 | Black Ops III (BOIII / Ezz) | `BlackOps3.exe`, `zone/` *(use Ezz’s launcher)* |
 | Call of Duty, United Offensive, CoD 2 | `CoDSP.exe`, `CoDUOSP.exe`, `CoD2SP_s.exe` or `CoD2SP.exe` |
 | CoD 4, World at War, MW2, MW3 | `iw3sp.exe`, `CoDWaW.exe`, `iw4sp.exe`, `iw5sp.exe` |
@@ -52,9 +52,9 @@ Siliconium chooses rendering settings for your Mac. Classic Direct3D 9 titles us
 
 For newer games, download [Game Porting Toolkit 4 from Apple](https://developer.apple.com/games/game-porting-toolkit/). Open the game's settings and choose **Import .dmg…**. The toolkit is shared between games and comes separately from Siliconium. Import the complete disk image on macOS 27 or later to enable **CrossArch**, which runs Wine 12 ARM64 with Apple CrossArchitecture.
 
-**Black Ops 7.** In Steam Library, use the Kronos downloader to select game modes, languages and an installation folder. The launcher links the downloaded files. Graphics options include MetalFX Temporal and Bridgeplay 2x frame generation. With the full toolkit on a compatible Mac, Automatic uses CrossArch and Metal 4. Rosetta 2 with Wine 11 remains available. The two engines have separate profiles. Existing player preferences carry over when you first switch to CrossArch. [Black Ops 7 settings](assets/settings-bo7.png)
+**Black Ops 7.** In Steam Library, use the Kronos downloader to select game modes, languages and an installation folder, and place your user-supplied `KronosLauncher.exe` in the game folder (or `~/Library/Application Support/Siliconium/kronos/KronosLauncher.exe`). Black Ops 7 runs exclusively on macOS 27+ with Wine 12 ARM64 CrossArch, MetalFX Temporal and native Metal 4 DLSS Frame Generation. [Black Ops 7 settings](assets/settings-bo7.png)
 
-**Modern Warfare 4.** Select the campaign folder in Your Own Game Files. Allow a minute or two for the first launch. The game uses CrossArch, MetalFX Temporal and optional Metal 4 frame generation. [MW4 settings](assets/settings-mw4.png)
+**Modern Warfare 4.** Select the campaign folder in Your Own Game Files. Allow a minute or two for the first launch. The game uses CrossArch, MetalFX Temporal, optional Metal 4 frame generation, and optional **High-Res Textures** streaming, local caching, or local mirror packs. [MW4 settings](assets/settings-mw4.png)
 
 **MW4 dialogue keys.** If all three buttons in Dunn’s MAYHEM dialogue look like coloured static, open **Modern Warfare 4 Runtime** and enable **Show keyboard labels over corrupted dialogue icons**. Allow Screen Recording for Siliconium if prompted, then relaunch MW4. This optional overlay shows the default keys **3**, **4** and **5** in fullscreen on a 16:9 main display. Leave it off with a controller or remapped keys. While MW4 is active, the helper checks a narrow strip of the game window four times a second. It saves no images and captures no audio.
 
@@ -64,15 +64,13 @@ For newer games, download [Game Porting Toolkit 4 from Apple](https://developer.
 
 ## Modern Warfare and Warzone
 
-**Modern Warfare (2019) Offline 1.67.** Start with **Automatic (Rosetta 2)** for campaign and local games with bots. In Local Games, create a match before opening Weapons. The option **Reduce Rosetta stalls in MW2019 Offline** works in memory and leaves game files unchanged. [Engine and graphics settings](assets/settings-mw19.png)
-
-**Experimental CrossArch.** The experimental **CrossArch** option ran both Fog of War and Hackney Yard with three local bots on the tested Steam 1.67 build. The [Wine ARM64EC fix](../kit/patches/wine-arm64ec-guest-context.patch) lets the game service start. Siliconium logs its status in `logs/mw19.log`. If a `discord_game_sdk.dll` warning prevents startup, select **Automatic (Rosetta 2)** and relaunch.
+**Modern Warfare (2019) Steam & Offline 1.67.** Modern Warfare (2019) runs exclusively on **macOS 27+ Wine 12 ARM64 CrossArch** with Apple GPTK 4 (Metal 3 default and Metal Direct scanout). In Local Games, create a match before opening Weapons. Steam Library launches require confirming the mandatory ban-risk warning (`Yes` → **Accept**). Siliconium logs session status under `logs/mw19/`. [Engine and graphics settings](assets/settings-mw19.png)
 
 On the 16 GB M1 Pro, **Frame buffering → 2 buffers** reduced long frames during camera turns in Hackney Yard. In one comparison, 6 frames took over 100 ms with two buffers compared with 22 with three. Campaign testing showed no similar benefit. Leave frame buffering on **Automatic** for campaign. Changes apply on the next launch.
 
 **Warzone with IW8-Mod.** Open **MW2019 Warzone** in the sidebar and select your Warzone folder containing `ModernWarfare.exe`. Siliconium remembers this folder for Play and shortcuts. Use a separate folder for MW2019 Offline. For Verdansk 1.44, you can also select the parent folder if it contains exactly one installation. Siliconium reads the active version in `.build.info` and keeps the Verdansk and Caldera profiles and shader caches separate.
 
-**IW8-Mod client.** When you play, Siliconium copies the bundled [IW8-Mod client](https://docs.iw8.dev/installation/manual/) to `version.dll` next to `ModernWarfare.exe` only if the file is missing. It preserves existing clients. If an empty file, folder or symbolic link occupies that name, move it aside and click **Check again**.
+**IW8-Mod client.** Siliconium never bundles `version.dll`. Download `version.dll` from the Nebula Discord server (see the Siliconium Discord for more information) and place it next to `ModernWarfare.exe` (or in `~/Library/Application Support/Siliconium/iw8mod/version.dll`, or import it directly from Siliconium’s Missing Client prompt). If an empty file, folder, invalid binary, or symbolic link occupies that name, replace it and click **Check again**.
 
 **Engine and graphics for Warzone (IW8-Mod).** IW8-Mod requires **macOS 27 or later** and a full **Apple GPTK 4** import (with CrossArchitecture), running exclusively on **Wine 12 ARM64 CrossArch** with **Metal Direct scanout** enabled by default (microphone capture is suppressed by default to avoid macOS's orange mic indicator; enable **Allow microphone input** in IW8-Mod Settings if you need voice chat). Verdansk `1.44.0.10435696` and `v1.38` default to Metal 3 with GPTK 4.0b4+ Tier-B compatibility hooks, Reflex Sleep pacing, MetalFX Temporal, hardened Bink 2 cutscene decoding, fullscreen resolution and frame-buffering controls, and the built-in **IW8-Mod Graphics Config** editor (`config.cfg` with automatic backups).
 

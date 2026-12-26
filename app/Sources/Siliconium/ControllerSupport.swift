@@ -60,6 +60,29 @@ enum BluetoothControllerAccess {
         return IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []
     }
 
+    /// Non-reversible local-only FNV-1a 64-bit hash so identical physical controllers
+    /// stay distinct during HID deduplication without retaining raw MACs or serials.
+    private static func hashedPhysicalID(for device: IOHIDDevice) -> String? {
+        let rawKey: String?
+        if let unique = (IOHIDDeviceGetProperty(device, kIOHIDPhysicalDeviceUniqueIDKey as CFString) as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !unique.isEmpty {
+            rawKey = "u:\(unique)"
+        } else if let loc = (IOHIDDeviceGetProperty(device, kIOHIDLocationIDKey as CFString) as? NSNumber)?.int64Value,
+                  loc != 0 {
+            rawKey = "l:\(loc)"
+        } else {
+            rawKey = nil
+        }
+        guard let rawKey else { return nil }
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in rawKey.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return String(format: "%016llx", hash)
+    }
+
     /// All currently connected game controllers (both USB and Bluetooth),
     /// deduplicated across HID interfaces.
     static func connectedAll() -> [ConnectedController] {
@@ -69,12 +92,14 @@ enum BluetoothControllerAccess {
             let pid = (IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? NSNumber)?.intValue ?? 0
             let transport = (IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String) ?? ""
             let reqTCC = (IOHIDDeviceGetProperty(device, "RequiresTCCAuthorization" as CFString) as? NSNumber)?.boolValue
+            let physID = hashedPhysicalID(for: device)
             return ConnectedController(
                 name: name,
                 vendorID: vid,
                 productID: pid,
                 transport: transport,
-                requiresTCCProperty: reqTCC
+                requiresTCCProperty: reqTCC,
+                physicalID: physID
             )
         }
         return ControllerDiagnostics.deduplicated(raw)
@@ -86,18 +111,88 @@ enum BluetoothControllerAccess {
         connectedAll().filter(\.requiresInputMonitoring)
     }
 
-    /// Wine exposes both families through XInput. Use the Mac's device
-    /// identity at launch, before that distinction is lost. For mixed or
-    /// unknown setups leave IW-Pad's existing gpad_ps_glyphs setting alone.
-    static func wawButtonIcons(preference: String?) -> String? {
-        if preference == "xbox" || preference == "playstation" { return preference }
-        let vendors = Set(controllers().compactMap {
-            (IOHIDDeviceGetProperty($0, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue
-        }.filter { $0 != 0 })
-        if vendors.isEmpty { return nil }
-        if vendors == [0x054c] { return "playstation" }
-        if !vendors.contains(0x054c) { return "xbox" }
+    /// Known third-party USB/Bluetooth controller vendors that ship licensed
+    /// PlayStation-layout gamepads (HORI, Nacon/BigBen, Razer, PDP/Victrix,
+    /// PowerA, Brook/Zeroplus, Mad Catz, Gioteck, Snakebyte, Qanba, Scuf/Corsair,
+    /// Thrustmaster, Astro/Logitech). These vendors also ship Xbox/Switch pads,
+    /// so PlayStation glyph classification checks product-name hints as well.
+    private static let thirdPartyPlayStationVendors: Set<Int> = [
+        0x0f0d, // HORI
+        0x146b, // BigBen / Nacon
+        0x3285, // Nacon
+        0x1532, // Razer
+        0x0e6f, // PDP / Victrix
+        0x20d6, // PowerA
+        0x0c12, // Zeroplus / Brook
+        0x0738, // Mad Catz
+        0x25f0, // Gioteck
+        0x20bc, // Snakebyte
+        0x2c22, // Qanba
+        0x2e95, // Scuf / Corsair
+        0x044f, // Thrustmaster
+        0x9886, // Astro Gaming (C40 TR)
+    ]
+
+    /// True when `name` contains `token` separated by non-alphanumeric boundaries
+    /// (prevents false matches like "fps4" matching "ps4").
+    private static func containsWord(_ token: String, in lowercasedName: String) -> Bool {
+        let parts = lowercasedName.split { !$0.isLetter && !$0.isNumber }
+        return parts.contains { $0 == token }
+    }
+
+    /// Classify a connected controller's button glyph style (`"playstation"` or
+    /// `"xbox"`) from its macOS HID identity before Wine maps it onto XInput.
+    static func buttonIconStyle(for controller: ConnectedController) -> String? {
+        if controller.vendorID == 0x054c || controller.family == .playstation {
+            return "playstation"
+        }
+        let lower = controller.name.lowercased()
+        let hasPSWord = lower.contains("dualshock")
+            || lower.contains("dualsense")
+            || lower.contains("playstation")
+            || containsWord("ps4", in: lower)
+            || containsWord("ps5", in: lower)
+            || containsWord("ps3", in: lower)
+        if hasPSWord {
+            return "playstation"
+        }
+        if thirdPartyPlayStationVendors.contains(controller.vendorID) {
+            let thirdPartyPSModels = [
+                "raiju", "revolution", "onyx", "horipad fps", "fighting commander",
+                "scuf impact", "scuf infinity", "scuf reflex", "victrix pro bfg",
+                "c40 tr", "wolverine v2 pro", "tac pro",
+            ]
+            if thirdPartyPSModels.contains(where: { lower.contains($0) }) {
+                return "playstation"
+            }
+        }
+        if controller.vendorID != 0 || !lower.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "xbox"
+        }
         return nil
+    }
+
+    /// Wine exposes PlayStation, Xbox, Nintendo, and generic controllers through
+    /// XInput. Use the Mac's HID identity at launch before that distinction is
+    /// lost. For mixed or unknown setups leave IW-Pad's `gpad_ps_glyphs` alone.
+    static func iwPadButtonIcons(preference: String?, controllers: [ConnectedController]) -> String? {
+        if let pref = preference?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           pref == "xbox" || pref == "playstation" {
+            return pref
+        }
+        let styles = Set(controllers.compactMap(buttonIconStyle(for:)))
+        if styles.isEmpty { return nil }
+        if styles == ["playstation"] { return "playstation" }
+        if styles == ["xbox"] { return "xbox" }
+        return nil
+    }
+
+    static func iwPadButtonIcons(preference: String?) -> String? {
+        iwPadButtonIcons(preference: preference, controllers: connectedAll())
+    }
+
+    static func wawButtonIcons(preference: String?) -> String? {
+        iwPadButtonIcons(preference: preference)
     }
 
     /// Display names of currently connected controllers that require Input Monitoring.

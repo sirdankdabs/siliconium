@@ -8,10 +8,40 @@ struct CatalogTests {
         let rows = GameTab.allCases.flatMap(\.games)
         precondition(rows.count == Set(rows).count)
         precondition(GameTab.libraries.games == [.steam, .battlenet, .plutonium, .ownFiles])
-        precondition(GameTab.clients.sidebarGames(showBO3ForMac: true).last == .t9mod)
+        precondition(Array(GameTab.clients.sidebarGames(showBO3ForMac: true).suffix(3)) == [.t9mod, .t10mod, .kronos])
         let keepSettings = SteamTitlePatch.forTitle("coldwar", isOffline: true).filter { $0.key == "COLDWAR_KEEP_SETTINGS" }
         precondition(keepSettings.count == 1 && keepSettings[0].defaultOn && keepSettings[0].offValue == "0")
-        precondition(Game.t9mod.client == "T9 Mod" && Game.t9mod.year == "2020")
+        precondition(Game.t9mod.client == "T9-Mod" && Game.t9mod.year == "2020" && Game.t9mod.folderKey == "T9MOD_DIR")
+        precondition(SteamTitle.t9mod.id == "t9mod" && SteamTitle.t9mod.opensLinked)
+        let ownColdWar = OwnGameTitle.catalog.first { $0.id == "coldwar" }!
+        precondition(ownColdWar.mods.map(\.id) == ["t9mod"] && ownColdWar.mods[0].opensLinked)
+        precondition(Game.iw8mod.subtitle.contains("1.38 (MP + Warzone)")
+                     && Game.iw8mod.subtitle.contains("1.44 (Warzone)")
+                     && Game.iw8mod.subtitle.contains("1.64 / 1.67 (Warzone)"))
+        precondition(IW8Preferences.versions.contains("1.38 (MP + Warzone)")
+                     && IW8Preferences.versions.contains("1.44 (Warzone)")
+                     && IW8Preferences.versions.contains("1.64 / 1.67 (Warzone)"))
+        precondition(Game.t10mod.title == "Black Ops 6" && Game.t10mod.client == "T10-Mod" && Game.t10mod.year == "2024")
+        precondition(Game.t10mod.subtitle == "T10-Mod · Multiplayer")
+        precondition(!Game.t10mod.subtitle.contains("Zombies") && !Game.t10mod.subtitle.contains("Campaign"))
+        precondition(SteamTitle.t10mod.parts == "Multiplayer")
+        precondition(Game.kronos.title == "Black Ops 7" && Game.kronos.client == "Kronos Launcher" && Game.kronos.year == "2025")
+        precondition(MW19BanWarning.isConfirmed("Yes"))
+        precondition(MW19BanWarning.isConfirmed("  Yes \n"))
+        for rejected in ["", "yes", "YES", "y", "No", "Yes!", "Yes please"] {
+            precondition(!MW19BanWarning.isConfirmed(rejected))
+        }
+        precondition(MW19BanWarning.steamProtectedIds == ["mw19", "coldwar"])
+        precondition(MW19BanWarning.requiresWarning(steamTitleId: "mw19"))
+        precondition(MW19BanWarning.requiresWarning(steamTitleId: "coldwar"))
+        precondition(!MW19BanWarning.requiresWarning(steamTitleId: "bo3"))
+        precondition(MW19BanWarning.displayName(for: ["mw19"]) == "Call of Duty: Modern Warfare (2019)")
+        precondition(MW19BanWarning.displayName(for: ["coldwar"]) == "Call of Duty: Black Ops Cold War")
+        precondition(MW19BanWarning.displayName(for: ["coldwar", "mw19"]) == "Call of Duty: Modern Warfare (2019) & Black Ops Cold War")
+        precondition(MW19BanWarning.Action.play.actionLabel == "Play")
+        precondition(MW19BanWarning.Action.download.actionLabel == "Download")
+        precondition(MW19BanWarning.Action.play.reminderLine.contains("click Play"))
+        precondition(MW19BanWarning.Action.download.reminderLine.contains("click Download"))
         precondition(OwnGameTitle.catalog.filter { $0.folderKey == "OWN_COLDWAR_DIR" }.map(\.id) == ["coldwar"])
         let otherTitles = ["MW19_CA_DRAWABLES": "3", "MW19_ENGINE": "rosetta", "MW19_D3DM_MTL4": "1",
                            "IW8MOD_METALFX": "0", "BO7_ENGINE": "auto", "MW4_METALFX": "1"]
@@ -27,6 +57,70 @@ struct CatalogTests {
         precondition(own == otherTitles)
         precondition(ColdWarGraphics(["COLDWAR_CA_DRAWABLES": "9", "COLDWAR_METALFX": "bad"]) == ColdWarGraphics())
         precondition(OwnGameTitle.catalog.filter { $0.folderKey == "OWN_BO6_DIR" }.map(\.id) == ["bo6"])
+        let ownBO6 = OwnGameTitle.catalog.first { $0.id == "bo6" }!
+        precondition(ownBO6.mode.id == "play" && ownBO6.mode.title == "Play")
+        precondition(ownBO6.mods.map(\.id) == ["t10mod"] && ownBO6.defaultModId == nil)
+        precondition(ownBO6.altExes.contains("cod24-cod.exe") && ownBO6.altExes.contains("mp24-cod.exe"))
+        precondition(!SteamTitle.catalog.contains { $0.id == "bo6" })
+        precondition(OwnGameTitle.catalog.filter { $0.folderKey == "OWN_VANGUARD_DIR" }.map(\.id) == ["vanguard"])
+        let ownVanguard = OwnGameTitle.catalog.first { $0.id == "vanguard" }!
+        precondition(ownVanguard.mode.id == "play" && ownVanguard.mode.title == "Play" && ownVanguard.mode.exe == "Vanguard.exe")
+        precondition(ownVanguard.altExes.contains("Call of Duty/Vanguard.exe") && ownVanguard.altExes.contains("_retail_/Vanguard.exe"))
+        precondition(OwnGameTitle.vanguardWrapperFolderNames.contains("CODV"))
+        precondition(OwnGameTitle.catalog.filter { $0.folderKey == "OWN_MWII_DIR" }.map(\.id) == ["mwii"])
+        precondition(OwnGameTitle.catalog.filter { $0.folderKey == "OWN_MWIII_DIR" }.map(\.id) == ["mwiii"])
+        let ownMWII = OwnGameTitle.catalog.first { $0.id == "mwii" }!
+        precondition(ownMWII.mode.id == "sp" && ownMWII.mode.title == "Campaign" && ownMWII.mode.exe == "sp22/sp22-cod.exe")
+        precondition(ownMWII.additionalModes.isEmpty)
+        precondition(ownMWII.candidateExes(forMode: "sp") == OwnGameTitle.mwiiCampaignExes)
+        precondition(OwnGameTitle.mwiiWrapperFolderNames.contains("Call of Duty - Modern Warfare II"))
+        let mwiiPatches = SteamTitlePatch.forTitle("mwii", isOffline: true)
+        precondition(mwiiPatches.contains { $0.key == "MWII_D3DM_FAST_IR" && !$0.defaultOn })
+        precondition(mwiiPatches.contains { $0.key == "MWII_PERF_TUNE" && $0.defaultOn })
+        precondition(mwiiPatches.contains { $0.key == "MWII_DISMISS_OPTIMAL" && $0.defaultOn })
+        precondition(!mwiiPatches.contains { $0.key == "MWII_DLSS_FG" })
+        precondition(!mwiiPatches.contains { $0.key == "MWII_METALFX" })
+        let ownMWIII = OwnGameTitle.catalog.first { $0.id == "mwiii" }!
+        precondition(ownMWIII.mode.id == "sp" && ownMWIII.mode.title == "Campaign" && ownMWIII.mode.exe == "sp23/sp23-cod.exe")
+        precondition(ownMWIII.additionalModes.map(\.id) == ["mp"]
+                     && ownMWIII.additionalModes[0].title == "MP / Zombies"
+                     && ownMWIII.additionalModes[0].exe == "cod23-cod.exe")
+        precondition(ownMWIII.candidateExes(forMode: "sp") == OwnGameTitle.mwiiiCampaignExes)
+        precondition(ownMWIII.candidateExes(forMode: "mp") == OwnGameTitle.mwiiiMPZombiesExes)
+        precondition(OwnGameTitle.mwiiiWrapperFolderNames.contains("Call of Duty - Modern Warfare III"))
+        for id in ["vanguard", "mwii", "mwiii"] {
+            let p = id.uppercased()
+            let patches = SteamTitlePatch.forTitle(id, isOffline: true)
+            precondition(patches.contains { $0.key == "\(p)_REFLEX_SLEEP" && $0.defaultOn })
+            precondition(patches.contains { $0.key == "\(p)_DIRECT_SCANOUT" && $0.defaultOn })
+            precondition(patches.contains { $0.key == "\(p)_MIC_CAPTURE" && !$0.defaultOn })
+            var settings = ["BO7_ENGINE": "auto"]
+            var prefs = IWDX12Preferences(settings, prefix: id)
+            precondition(prefs == IWDX12Preferences() && prefs.engine == .crossarch)
+            prefs.buffering = .double
+            prefs.metal = "1"
+            prefs.metalFX = "0"
+            prefs.resolution = "1920 1080"
+            settings["\(p)_ENGINE"] = "rosetta"
+            prefs.save(to: &settings, prefix: id)
+            precondition(IWDX12Preferences(settings, prefix: id) == prefs
+                         && settings["\(p)_ENGINE"] == nil
+                         && settings["\(p)_CA_DRAWABLES"] == "2"
+                         && settings["\(p)_RES"] == "1920 1080")
+            IWDX12Preferences().save(to: &settings, prefix: id)
+            precondition(settings == ["BO7_ENGINE": "auto"])
+            precondition(IWDX12Runtime.resolve([:], prefix: id, nativeKit: true, crossArchKit: true, macOSMajor: 27) == .crossarch)
+            precondition(IWDX12Runtime.resolve(["\(p)_ENGINE": "rosetta"], prefix: id, nativeKit: true, crossArchKit: true, macOSMajor: 27) == .crossarch)
+            precondition(IWDX12Runtime.resolve([:], prefix: id, nativeKit: true, crossArchKit: false, macOSMajor: 27) == .needsGPTK4)
+            precondition(IWDX12Runtime.resolve([:], prefix: id, nativeKit: true, crossArchKit: true, macOSMajor: 26) == .needsMacOS27)
+            precondition(IWDX12Runtime.resolve([:], prefix: id, nativeKit: false, crossArchKit: false, macOSMajor: 27) == .needsGPTK4)
+        }
+        precondition(!IWDX12Runtime.crossarch.needsRosetta && !IWDX12Runtime.needsGPTK4.needsRosetta && !IWDX12Runtime.needsMacOS27.needsRosetta)
+        precondition(IWDX12Runtime.crossarch.automaticMetal(macOS: 27, memoryGB: 16) == 4)
+        precondition(IWDX12Runtime.crossarch.description(IWDX12Preferences(), macOS: 27, memoryGB: 16)
+                     == "CrossArch · Wine 12 · GPTK 4 · Metal 4 · MetalFX · Direct")
+        precondition(IWDX12Runtime.needsGPTK4.description(IWDX12Preferences(), macOS: 27, memoryGB: 16) == "GPTK 4 CrossArch required")
+        precondition(IWDX12Runtime.needsMacOS27.description(IWDX12Preferences(), macOS: 26, memoryGB: 16) == "macOS 27 required")
         let bo6Dismiss = SteamTitlePatch.forTitle("bo6", isOffline: true).filter { $0.key == "BO6_DISMISS_OPTIMAL" }
         precondition(bo6Dismiss.count == 1 && bo6Dismiss[0].defaultOn && bo6Dismiss[0].offValue == "0")
         let bo6Mic = SteamTitlePatch.forTitle("bo6", isOffline: true).filter { $0.key == "BO6_MIC_CAPTURE" }
@@ -122,6 +216,12 @@ struct CatalogTests {
             }.map(\.id)
         }
         precondition(results("   ").count == OwnGameTitle.catalog.count)
+        for query in ["CoD3", "PS2", "PlayStation 2", "2006", "Call of Duty 3", "CoD3 PAL", "NTSC",
+                      "SLUS-21426", "SLES-54166", "SLES_541.67", "SLES-54168"] {
+            precondition(results(query) == ["cod3"])
+        }
+        precondition(OwnGameTitle.catalog.filter { $0.folderKey == "OWN_COD3_ISO" }.map(\.id) == ["cod3"])
+        precondition(!SteamTitle.catalog.contains { $0.id == "cod3" })
         precondition(results("MW 2019") == ["mw19"])
         precondition(results("modern warfare 2019") == ["mw19"])
         for query in ["Modern Warfare 2", "MW2"] {
@@ -137,6 +237,26 @@ struct CatalogTests {
         precondition(steamMW19.map(\.id) == ["mw19"])
         precondition(steamMW19[0].modes.map(\.id) == ["play"])
         precondition(steamMW19[0].modes.map(\.exe) == ["ModernWarfare.exe"])
+        let mw19Idx = SteamTitle.catalog.firstIndex { $0.id == "mw19" }!
+        let coldWarIdx = SteamTitle.catalog.firstIndex { $0.id == "coldwar" }!
+        precondition(coldWarIdx == mw19Idx + 1)
+        let steamColdWar = SteamTitle.catalog[coldWarIdx]
+        precondition(steamColdWar.linked == .t9mod && steamColdWar.mods.map(\.id) == ["t9mod"] && steamColdWar.mods[0].opensLinked)
+        precondition(steamColdWar.modes.map(\.id) == ["play"])
+        precondition(steamColdWar.modes.map(\.exe) == ["BlackOpsColdWar.exe"])
+        precondition(steamColdWar.avoid != nil)
+        for query in ["Cold War", "Black Ops Cold War", "T9", "BOCW", "BO5"] {
+            let hits = SteamTitle.catalog.filter {
+                LibrarySearch.matches(query, title: $0.title, id: $0.id, badge: $0.badge, year: $0.year)
+            }.map(\.id)
+            precondition(hits == ["coldwar"])
+        }
+        let steamColdWarPatches = SteamTitlePatch.forTitle("coldwar", isOffline: false)
+        precondition(steamColdWarPatches.contains { $0.key == "COLDWAR_PERF_TUNE" && $0.defaultOn })
+        precondition(steamColdWarPatches.contains { $0.key == "COLDWAR_KEEP_SETTINGS" && $0.defaultOn })
+        precondition(steamColdWarPatches.contains { $0.key == "COLDWAR_REFLEX_SLEEP" && $0.defaultOn })
+        precondition(steamColdWarPatches.contains { $0.key == "COLDWAR_MIC_CAPTURE" && !$0.defaultOn })
+        precondition(steamColdWarPatches.contains { $0.key == "COLDWAR_BINK_FIX" && !$0.defaultOn })
         let steamMW19Patches = SteamTitlePatch.forTitle("mw19", isOffline: false)
         let ownMW19Patches = SteamTitlePatch.forTitle("mw19", isOffline: true)
         precondition(!steamMW19Patches.contains { $0.key == "MW19_HOT_NOP" })
@@ -145,13 +265,25 @@ struct CatalogTests {
         precondition(steamBink.count == 1 && !steamBink[0].defaultOn)
         let steamMic = steamMW19Patches.filter { $0.key == "MW19_MIC_CAPTURE" }
         precondition(steamMic.count == 1 && !steamMic[0].defaultOn)
-        precondition(ownMW19Patches.contains { $0.key == "MW19_HOT_NOP" && $0.defaultOn })
+        precondition(!ownMW19Patches.contains { $0.key == "MW19_HOT_NOP" })
         precondition(ownMW19Patches.contains { $0.key == "MW19_BINK_FIX" && $0.defaultOn })
         for query in ["Cold War", "Black Ops Cold War", "T9", "BOCW", "BO5"] {
             precondition(results(query) == ["coldwar"])
         }
         for query in ["Black Ops 6", "BO6", "cod24", "sp24", "t10", "2024"] {
             precondition(results(query) == ["bo6"])
+        }
+        for query in ["Vanguard", "vg", "cod21", "s4", "2021"] {
+            precondition(results(query) == ["vanguard"])
+        }
+        for query in ["Modern Warfare II", "MWII"] {
+            precondition(results(query) == ["mwii", "mwiii"])
+        }
+        for query in ["mw22", "mw2022", "cod22", "sp22", "iw9", "2022"] {
+            precondition(results(query) == ["mwii"])
+        }
+        for query in ["Modern Warfare III", "MWIII", "mw23", "mw2023", "cod23", "sp23", "jup", "2023"] {
+            precondition(results(query) == ["mwiii"])
         }
         precondition(results("mw-4") == ["mw4"])
         precondition(results("2009") == ["mw2"])
@@ -194,38 +326,49 @@ struct CatalogTests {
         precondition(!IW8Folder.isVerdansk(in: child) && IW8Folder.selectedRoot(root) == nil)
         try manifest.write(to: child.appendingPathComponent(".build.info"), atomically: true, encoding: .utf8)
         precondition(IW8Folder.selectedRoot(root)?.resolvingSymlinksInPath().path == child.resolvingSymlinksInPath().path)
-        // Selection only validates the client. The launcher installs it when missing.
+        // Selection validates the user-supplied IW8-Mod client (version.dll) next to ModernWarfare.exe
+        // or in the shared user drop-in folder (~Library/Application Support/Siliconium/iw8mod/version.dll).
         let client = child.appendingPathComponent("VERSION.Dll")
-        let bundled = root.appendingPathComponent("version.dll")
-        func installation() -> IW8Folder { IW8Folder(child, bundledClient: bundled) }
+        let shared = root.appendingPathComponent("version.dll")
+        func installation() -> IW8Folder { IW8Folder(child, sharedClient: shared) }
         let problem = installation().clientProblem
         precondition(problem?.contains("IW8-Mod") == true && problem?.contains("version.dll") == true)
-        try Data().write(to: bundled)
+        precondition(problem?.contains("Download version.dll") == true && problem?.contains("Reinstall Siliconium") == false)
+        let validDLL: Data = {
+            var d = Data(repeating: 0, count: 128)
+            d[0] = 0x4D; d[1] = 0x5A // MZ
+            d[0x3C] = 0x40           // e_lfanew = 0x40
+            d[0x40] = 0x50; d[0x41] = 0x45 // PE\0\0
+            d[0x56] = 0x02; d[0x57] = 0x20 // IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL
+            return d
+        }()
+        try Data().write(to: shared)
         precondition(installation().clientProblem == problem)
-        try Data([1]).write(to: bundled)
+        try validDLL.write(to: shared)
         precondition(installation().clientProblem == nil && !fm.fileExists(atPath: client.path))
         try fm.createDirectory(at: client, withIntermediateDirectories: false)
         let conflict = installation().clientProblem
         precondition(conflict?.contains("version.dll") == true && conflict != problem)
+        precondition(conflict?.contains("Siliconium can install") == false)
         try fm.removeItem(at: client)
         try Data().write(to: client)
         precondition(installation().clientProblem == conflict)
         try fm.removeItem(at: client)
-        try fm.createSymbolicLink(at: client, withDestinationURL: bundled)
+        try fm.createSymbolicLink(at: client, withDestinationURL: shared)
         precondition(installation().clientProblem == conflict)
-        try fm.removeItem(at: bundled)
+        try fm.removeItem(at: shared)
         precondition(installation().clientProblem == conflict) // Dangling link.
         try fm.removeItem(at: client)
-        try Data([1]).write(to: client)
-        precondition(installation().clientProblem == nil) // No bundled client or batch file required.
+        try validDLL.write(to: client)
+        precondition(installation().clientProblem == nil) // No shared client or batch file required.
         let alternate = child.appendingPathComponent("version.dll")
         if !fm.fileExists(atPath: alternate.path) { // Case-sensitive volume.
-            try Data([2]).write(to: alternate)
+            try validDLL.write(to: alternate)
             precondition(installation().clientProblem != nil)
             try fm.removeItem(at: alternate)
         }
         try fm.removeItem(at: client)
-        try Data([1]).write(to: bundled)
+        try validDLL.write(to: shared)
         for version in ["1.64", "1.67"] {
             try (header + "retail|1||" + version).write(to: child.appendingPathComponent(".build.info"),
                                                         atomically: true, encoding: .utf8)
@@ -234,7 +377,7 @@ struct CatalogTests {
             precondition(installation().clientProblem == conflict)
             try fm.removeItem(at: client)
         }
-        try fm.removeItem(at: bundled)
+        try fm.removeItem(at: shared)
         try manifest.write(to: child.appendingPathComponent(".build.info"), atomically: true, encoding: .utf8)
         try Data().write(to: child.appendingPathComponent("Randgrid.sys"))
         let incomplete = installation()
@@ -276,7 +419,6 @@ struct CatalogTests {
         precondition(!IW8Runtime.crossarch.needsRosetta)
         precondition(!IW8Runtime.needsMacOS27.needsRosetta)
         precondition(!IW8Runtime.needsGPTK4.needsRosetta)
-        precondition(IW8Runtime.rosetta.needsRosetta)
 
         // Warzone CrossArch descriptions: non-experimental, Direct scanout, Metal 3 on 1.44/1.38, Metal 4 on 1.64/1.67.
         let wz144Desc = IW8Runtime.crossarch.description(IW8Preferences(), macOS: 27, warzone: true, isVerdansk: true)
@@ -337,32 +479,27 @@ struct CatalogTests {
         fastIRPatch.apply(true, to: &legacyFastIR)
         precondition(legacyFastIR == ["BO7_ENGINE": "crossarch", "IW8MOD_D3DM_FAST_IR": "1"])
 
-        // MW2019 (Own Files & Steam Library): 100% preserved Rosetta 2 + CrossArch resolution.
-        precondition(engine([:], warzone: false) == .rosetta)
-        precondition(engine([:], warzone: false, native: false) == .needsGPTK4)
-        precondition(engine(["MW19_ENGINE": "crossarch"], warzone: false, native: false) == .crossarch)
-        precondition(engine(["MW19_ENGINE": "arm64"], warzone: false, crossArch: false) == .rosetta)
-        precondition(engine(["MW19_ENGINE": "crossarch"], warzone: false, native: false, crossArch: false) == .needsGPTK4)
-        precondition(engine([:], warzone: false, driver: false, native: false) == .needsGPTK4)
+        // MW2019 (Own Files & Steam Library): Wine 12 ARM64 CrossArch-only (macOS 27+, zero Rosetta 2 fallback).
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, macOSMajor: 27) == .crossarch)
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: false, crossArchKit: true, macOSMajor: 27) == .crossarch)
+        precondition(IW8Runtime.resolve(["MW19_ENGINE": "rosetta"], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, macOSMajor: 27) == .crossarch)
+        precondition(IW8Runtime.resolve(["MW19_ENGINE": "arm64"], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: false, macOSMajor: 27) == .needsGPTK4)
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, macOSMajor: 26) == .needsMacOS27)
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: false, nativeKit: true, crossArchKit: false, macOSMajor: 27) == .needsGPTK4)
 
-        var mwSettings = ["BO7_ENGINE": "crossarch", "OWN_MW4_DIR": "example"]
-        let mwOriginal = mwSettings
+        var mwSettings = ["BO7_ENGINE": "crossarch", "OWN_MW4_DIR": "example", "MW19_ENGINE": "rosetta"]
+        let mwOriginal = ["BO7_ENGINE": "crossarch", "OWN_MW4_DIR": "example"]
         var mwPrefs = IW8Preferences(mwSettings, warzone: false)
-        // Rosetta MW2019: Metal 3 on macOS < 27 and on <= 16 GB Macs (OOM safety); Metal 4 on > 16 GB (18/24 GB+) macOS 27+.
-        precondition(IW8Runtime.rosetta.automaticMetal(macOS: 26, warzone: false, isVerdansk: false, memoryGB: 16) == 3)
-        precondition(IW8Runtime.rosetta.automaticMetal(macOS: 26, warzone: false, isVerdansk: false, memoryGB: 24) == 3)
-        precondition(IW8Runtime.rosetta.automaticMetal(macOS: 27, warzone: false, isVerdansk: false, memoryGB: 16) == 3)
-        precondition(IW8Runtime.rosetta.automaticMetal(macOS: 27, warzone: false, isVerdansk: false, memoryGB: 18) == 4)
-        precondition(IW8Runtime.rosetta.automaticMetal(macOS: 27, warzone: false, isVerdansk: false, memoryGB: 24) == 4)
-        precondition(IW8Runtime.rosetta.description(mwPrefs, macOS: 26, warzone: false, isVerdansk: false, memoryGB: 24).contains("Metal 3"))
-        precondition(IW8Runtime.rosetta.description(mwPrefs, macOS: 27, warzone: false, isVerdansk: false, memoryGB: 16).contains("Metal 3"))
-        precondition(IW8Runtime.rosetta.description(mwPrefs, macOS: 27, warzone: false, isVerdansk: false, memoryGB: 18).contains("Metal 4"))
-        precondition(IW8Runtime.rosetta.description(mwPrefs, macOS: 27, warzone: false, isVerdansk: false, memoryGB: 24).contains("Metal 4"))
+        precondition(mwPrefs.engine == .crossarch)
+        let ownMW19Desc = IW8Runtime.crossarch.description(mwPrefs, macOS: 27, warzone: false, isVerdansk: false, memoryGB: 24)
+        precondition(ownMW19Desc.contains("CrossArch · Wine 12") && ownMW19Desc.contains("Metal 3")
+                     && ownMW19Desc.contains("Direct") && !ownMW19Desc.contains("experimental") && !ownMW19Desc.contains("Rosetta"))
         var mwMetal4Override = mwPrefs
         mwMetal4Override.metal = "1"
-        precondition(IW8Runtime.rosetta.description(mwMetal4Override, macOS: 27, warzone: false, isVerdansk: false, memoryGB: 16).contains("Metal 4"))
-        mwPrefs.engine = .crossarch
-        precondition(IW8Runtime.crossarch.description(mwPrefs, macOS: 27, warzone: false, isVerdansk: false, memoryGB: 24).contains("Metal 3"))
+        precondition(IW8Runtime.crossarch.description(mwMetal4Override, macOS: 27, warzone: false, isVerdansk: false, memoryGB: 16).contains("Metal 4"))
+        precondition(IW8Runtime.needsGPTK4.description(mwPrefs, macOS: 27, warzone: false, isVerdansk: false) == "GPTK 4 CrossArch required")
+        precondition(IW8Runtime.needsMacOS27.description(mwPrefs, macOS: 26, warzone: false, isVerdansk: false) == "macOS 27 required")
+        precondition(!SteamTitlePatch.forTitle("mw19", isOffline: true).contains(where: { $0.key == "MW19_HOT_NOP" }))
         // BO2_XAUDIO copy covers Campaign, Zombies and Multiplayer.
         let bo2SteamXAudio = SteamTitlePatch.forTitle("bo2", isOffline: true).first(where: { $0.key == "BO2_XAUDIO" })
         precondition(bo2SteamXAudio != nil && bo2SteamXAudio!.title.contains("Campaign"))
@@ -389,7 +526,7 @@ struct CatalogTests {
         mwPrefs.metal = "0"
         mwPrefs.metalFX = "0"
         mwPrefs.save(to: &mwSettings, warzone: false)
-        precondition(mwSettings["MW19_ENGINE"] == "crossarch" && mwSettings["MW19_D3DM_MTL4"] == "0" && mwSettings["MW19_METALFX"] == "0")
+        precondition(mwSettings["MW19_ENGINE"] == nil && mwSettings["MW19_D3DM_MTL4"] == "0" && mwSettings["MW19_METALFX"] == "0")
         precondition(IW8Preferences(mwSettings, warzone: false) == mwPrefs)
         IW8Preferences().save(to: &mwSettings, warzone: false)
         precondition(mwSettings == mwOriginal)
@@ -409,14 +546,13 @@ struct CatalogTests {
         precondition(buffers == originalBuffers)
         precondition(IW8Preferences(["MW19_CA_DRAWABLES": "9"], warzone: false).buffering == .automatic)
 
-        // Steam Library MW 2019: Automatic defaults to CrossArch + Wine 12 + Direct scanout
-        // on macOS 27+ when CrossArch kit is present, falling back to Rosetta 2 otherwise,
-        // while Own Files MW 2019 Automatic remains on Rosetta 2.
-        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, steamMW19: true) == .crossarch)
-        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: false, crossArchKit: true, steamMW19: true) == .crossarch)
-        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: false, steamMW19: true) == .rosetta)
-        precondition(IW8Runtime.resolve(["MW19_ENGINE": "rosetta"], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, steamMW19: true) == .rosetta)
-        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, steamMW19: false) == .rosetta)
+        // Steam Library & Own Files MW 2019: both require macOS 27+ and CrossArch kit (zero Rosetta 2 fallback).
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, steamMW19: true, macOSMajor: 27) == .crossarch)
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: false, crossArchKit: true, steamMW19: true, macOSMajor: 27) == .crossarch)
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: false, steamMW19: true, macOSMajor: 27) == .needsGPTK4)
+        precondition(IW8Runtime.resolve(["MW19_ENGINE": "rosetta"], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, steamMW19: true, macOSMajor: 27) == .crossarch)
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, steamMW19: false, macOSMajor: 27) == .crossarch)
+        precondition(IW8Runtime.resolve([:], warzone: false, hasDriver: true, nativeKit: true, crossArchKit: true, steamMW19: true, macOSMajor: 26) == .needsMacOS27)
         let steamDesc = IW8Runtime.crossarch.description(IW8Preferences(), macOS: 27, warzone: false, isVerdansk: false, steamMW19: true)
         precondition(steamDesc.contains("CrossArch · Wine 12") && steamDesc.contains("Metal 3") && steamDesc.contains("Direct") && !steamDesc.contains("experimental"))
     }
@@ -463,9 +599,14 @@ struct CatalogTests {
         var repairFailed = false
         do { try IW8Folder.repairBuildInfo(in: child) } catch { repairFailed = true }
         precondition(repairFailed)
-        let bundled = root.appendingPathComponent("version.dll")
-        try Data([1]).write(to: bundled)
-        precondition(IW8Folder(child, bundledClient: bundled).blockingProblem?.contains("different contents") == true)
+        let shared = root.appendingPathComponent("version.dll")
+        var validDLL = Data(repeating: 0, count: 128)
+        validDLL[0] = 0x4D; validDLL[1] = 0x5A
+        validDLL[0x3C] = 0x40
+        validDLL[0x40] = 0x50; validDLL[0x41] = 0x45
+        validDLL[0x56] = 0x02; validDLL[0x57] = 0x20
+        try validDLL.write(to: shared)
+        precondition(IW8Folder(child, sharedClient: shared).blockingProblem?.contains("different contents") == true)
 
         // Symlinked manifest must be rejected without following.
         try fm.removeItem(at: child.appendingPathComponent(".build.info"))
@@ -575,6 +716,241 @@ struct CatalogTests {
         precondition(model.contains("resolveEntryCaseInsensitive(\"iw4x-sp.exe\", in: folder)"))
         precondition(model.contains(#"iw4x(-sp|-launcher)?\.exe"#))
         precondition(model.contains(#"iw5-mod\.exe"#))
+
+        let views = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/Views.swift"), encoding: .utf8)
+        precondition(views.contains("struct MW19BanWarningSheet"))
+        precondition(views.contains("MW19BanWarningSheet(gameTitle: MW19BanWarning.displayName(for: protected), action: .download)"))
+        precondition(views.contains("state.downloadAllSteamGames(games: targets, allowProtected: protected)"))
+        precondition(views.contains("MW19BanWarningSheet(gameTitle: MW19BanWarning.displayName(for: [title.id]), action: pending.warningAction)"))
+        precondition(views.contains("MW19BanWarningSheet(gameTitle: MW19BanWarning.displayName(for: [req.title.id]))"))
+        precondition(views.contains("private func downloadSteamTitle()"))
+        precondition(views.contains("pendingMW19Action = .download"))
+        precondition(views.contains("Button(\"Download\") { downloadSteamTitle() }"))
+        precondition(views.contains("Button(\"Download the rest\") { downloadSteamTitle() }"))
+        precondition(views.contains("Button(\"Try Download anyway\") { downloadSteamTitle() }"))
+        precondition(views.contains("pendingDownloadAllProtectedIds = protected"))
+        precondition(model.contains("\"--allow-protected\""))
+        precondition(model.contains("\"--games\""))
+        precondition(views.contains("if MW19BanWarning.requiresWarning(steamTitleId: title.id) {\n            pendingMW19Action = .download"))
+        precondition(views.contains("else if MW19BanWarning.requiresWarning(steamTitleId: title.id) {\n            pendingMW19Action = .play(mode)"))
+        precondition(model.contains("self.runScript(\"launch.sh\", [\"steam\", \"coldwar-play\"]"))
+        precondition(model.contains("// Never bypass the Steam Cold War ban warning on Dock/shortcut launches."))
+        precondition(model.contains("\"1985810\": .t9mod"))
+        precondition(model.contains("(\"coldwar\", .t9mod)"))
+        precondition(model.contains("func playT9Mod()"))
+        precondition(model.contains("func t9ModUsesSteam("))
+        precondition(model.contains("[\"t9mod\", \"steam-play\"]"))
+        precondition(model.contains("[\"t9mod\", \"play\"]"))
+        precondition(model.contains("mods.first { $0.id == chosenId && !$0.opensLinked }"))
+        precondition(views.contains("if req.withT9 {"))
+        precondition(views.contains("state.playT9Mod()"))
+        precondition(ownViews.contains("case \"coldwar\": .t9mod"))
+        precondition(ownViews.contains("applicableMods.filter(\\.opensLinked)"))
+        precondition(ownViews.contains("state.openInLinkedGame(game, folder.path)"))
+        precondition(ownViews.contains("MW19BanWarningSheet(gameTitle: MW19BanWarning.displayName(for: [\"coldwar\"]), action: .play)"))
+        precondition(ownViews.contains("state.playT9Mod()"))
+        precondition(!views.contains("BO6DownloadSheet"))
+        precondition(!views.contains("state.playBO6Steam"))
+        precondition(!views.contains("PlutoniumStartupNoticeBanner"))
+
+        let plutView = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/PlutoniumLauncherView.swift"), encoding: .utf8)
+        precondition(!plutView.contains("PlutoniumStartupNoticeBanner"))
+        precondition(!plutView.contains("r5417"))
+
+        let bo6Views = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/BO6T10Views.swift"), encoding: .utf8)
+        precondition(!bo6Views.contains("struct BO6DownloadSheet"))
+        precondition(bo6Views.contains("struct BO6T10ModTabView"))
+        precondition(bo6Views.contains("state.chooseOwnFolder(for: own)"))
+        precondition(bo6Views.contains("state.playBO6T10(source: \"own\")"))
+        precondition(!bo6Views.contains("Zombies") && !bo6Views.contains("Campaign"))
+        precondition(bo6Views.contains("Multiplayer"))
+        precondition(bo6Views.contains("Nebula"))
+        precondition(bo6Views.contains("UserClientRequirement.siliconiumDiscordURL"))
+        for ver in ["1.0.1.19637111", "1.01.0.20175420", "1.02.0.20309444", "1.09.0.20921104",
+                    "1.12.0.21239815", "1.13.0.21445694", "1.15.0.21884735", "1.16.0.22235401",
+                    "1.22.0.24145749"] {
+            precondition(bo6Views.contains(ver), "BO6T10Views missing supported build \(ver)")
+        }
+
+        let bo7Views = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/BO7KronosViews.swift"), encoding: .utf8)
+        precondition(bo7Views.contains("struct BO7KronosShortcutView"))
+        precondition(!bo7Views.contains("GPTK 4 ready"))
+        precondition(!views.contains("GPTK 4 ready"))
+        precondition(!views.contains("CrossArch ready"))
+        precondition(views.contains("Not downloaded · Uses Kronos Launcher and downloads through Depot Downloader"))
+        precondition(!views.contains("Not downloaded · Uses T10-Mod"))
+
+        precondition(ownViews.contains("T10-Mod (Auto)"))
+        precondition(!ownViews.contains("T9 Mod"))
+        precondition(ownViews.contains("state.runningBO6"))
+        precondition(ownViews.contains("state.t10ModPath(for: folder)"))
+        precondition(bo6Views.contains("state.t10ModPath(for: ownFolder)"))
+        precondition(model.contains("bo6StatusNeedsRefresh"))
+        precondition(model.contains("func t10ModPath(for gameFolder: URL?)"))
+        precondition(model.contains("pendingMW19SteamLaunch"))
+        precondition(model.contains("func openStorageCleanup(gameID: String? = nil)"))
+        precondition(model.contains(#"cod24-cod\.exe|mp24-cod\.exe"#))
+        precondition(!model.contains("if bo6Status.ownBuildKind == .full { return true }"))
+
+        let watcher = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/GameWindowWatcher.swift"), encoding: .utf8)
+        precondition(watcher.contains("\"cod24-cod.exe\"") && watcher.contains("\"mp24-cod.exe\""))
+        precondition(views.contains("$state.pendingMW19SteamLaunch"))
+        precondition(views.contains("$state.missingClientPrompt"))
+        precondition(views.contains("MissingClientSheet(prompt: prompt)"))
+        precondition(model.contains("Paths.home.appendingPathComponent(\"iw8mod/version.dll\")"))
+        precondition(model.contains("Paths.home.appendingPathComponent(\"kronos/KronosLauncher.exe\")"))
+        precondition(model.contains("func kronosLauncherPath(for gameFolder: URL?)"))
+        precondition(model.contains("folderProblems[.iw8mod] = installation.manifestProblem"))
+        precondition(!model.contains("payload/iw8mod/version.dll"))
+        precondition(!model.contains("Paths.kit.appendingPathComponent(\"payload/bo6/t10-mod.exe\")"))
+        precondition(!model.contains("payload/bo7/KronosLauncher.exe"))
+        precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("kit/payload/bo7/KronosLauncher.exe").path))
+        precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("kit/payload/iw8mod/version.dll").path))
+        precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("kit/payload/bo6/t10-mod.exe").path))
+        let iw8Views = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/IW8ModViews.swift"), encoding: .utf8)
+        precondition(views.contains("else if game == .iw8mod { IW8ModTabView() }"))
+        precondition(iw8Views.contains("struct IW8ModTabView"))
+        precondition(!views.contains("installs `version.dll`"))
+        precondition(!iw8Views.contains("installs `version.dll`"))
+        precondition(views.contains("Download KronosLauncher.exe"))
+        precondition(iw8Views.contains("version.dll not detected yet"))
+        precondition(iw8Views.contains("UserClientRequirement.siliconiumDiscordURL"))
+        precondition(iw8Views.contains("state.openDiscord()"))
+        precondition(iw8Views.contains("state.promptImportUserClient(for: .iw8Mod"))
+        precondition(iw8Views.contains("IW8GraphicsConfigSheet()"))
+        for expected in ["1.38", "MP + Warzone", "1.44", "1.64 / 1.67", "Warzone"] {
+            precondition(iw8Views.contains(expected), "IW8ModViews missing supported build string: \(expected)")
+        }
+        precondition(bo6Views.contains("Download t10-mod.exe"))
+        precondition(bo7Views.contains("Download KronosLauncher.exe"))
+        precondition(bo7Views.contains("Open Game Folder"))
+        precondition(ownViews.contains("download t10-mod.exe"))
+        let missingSheet = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/MissingClientSheet.swift"), encoding: .utf8)
+        precondition(missingSheet.contains("Open Game Folder"))
+        precondition(missingSheet.contains("UserClientRequirement.siliconiumDiscordURL"))
+        precondition(missingSheet.contains("state.openDiscord()"))
+        precondition(missingSheet.contains("state.promptImportUserClient("))
+        precondition(views.contains("StorageCleanupSheet("))
+        precondition(views.contains("StorageCleanupFooterButton"))
+        precondition(views.contains("StorageCleanupService.runStartupAutoMaintenanceIfEnabled(state: state)"))
+
+        let shortcuts = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/LaunchShortcuts.swift"), encoding: .utf8)
+        let crashMonitor = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/CrashMonitor.swift"), encoding: .utf8)
+        precondition(model.contains("func resolveOwnFolder("))
+        precondition(model.contains("vanguardWrapperFolderNames"))
+        precondition(model.contains("lowName == \"call of duty\""))
+        precondition(model.contains("func ownAvailableModes("))
+        precondition(model.contains("action = \"mwiii-\\(modeTag)\""))
+        precondition(model.contains("action = \"mwii-sp\""))
+        precondition(model.contains("mwiiWrapperFolderNames"))
+        precondition(model.contains("COD3Files.bundledNativeEngine(kitRoot: Paths.kit)"))
+        precondition(model.contains("COD3Files.nativeResolutionScales"))
+        precondition(model.contains("\"SiliconiumCOD3\""))
+        precondition(model.contains("resolvedProcessExecutableURL(pid:"))
+        precondition(model.contains("allowBundledEngine: settings[\"COD3_SAINT_LO\"] != \"1\""))
+        precondition(model.contains("snapshot.cod3Disc?.isPAL != true"))
+        precondition(ownViews.contains("case .bundledReady, .ready:"))
+        precondition(ownViews.contains("COD3Files.formatNativeScale(scale)"))
+        precondition(ownViews.contains("4K · 6× with filtering"))
+        precondition(!ownViews.contains("in the window title and log"))
+        precondition(ownViews.contains("Pause, save states & controls"))
+        precondition(ownViews.contains("Toggle mouse capture"))
+        precondition(ownViews.contains("binding(\"F5\", \"Quick save\", \"F9\", \"Quick load\")"))
+        precondition(ownViews.contains("Defaults to Modern FPS (LT Aim, RT Fire, LB Smoke/Flash, RB Frag)"))
+        precondition(watcher.contains("if isCOD3 || isBO7Kronos"))
+        precondition(crashMonitor.contains("\"SiliconiumCOD3\""))
+        precondition(!shortcuts.contains("isBO6Depot"))
+        precondition(shortcuts.contains("state.iwDX12RuntimeReady(for: $0.id)"))
+        precondition(shortcuts.contains("if game == \"mwiii\""))
+
+        let settingsViews = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/SettingsViews.swift"), encoding: .utf8)
+        precondition(settingsViews.contains("StorageCleanupSettingsSection("))
+        if let iwRange = settingsViews.range(of: "private struct IWDX12RuntimeControls:"),
+           let nextRange = settingsViews.range(of: "private struct IW8RuntimeControls:") {
+            let block = String(settingsViews[iwRange.lowerBound..<nextRange.lowerBound])
+            precondition(block.contains("coldWarCrossArchKit") && !block.contains("iw8CrossArchKit"))
+            precondition(!block.contains("isVanguard"))
+        } else {
+            preconditionFailure("Expected IWDX12RuntimeControls in SettingsViews.swift")
+        }
+    }
+
+    static func checkUserClientRequirements() throws {
+        precondition(UserClientRequirement.siliconiumDiscordURLString == "https://discord.gg/4hpEXFqvNR")
+        precondition(UserClientRequirement.siliconiumDiscordURL.absoluteString == "https://discord.gg/4hpEXFqvNR")
+        precondition(UserClientRequirement.t10Mod.filename == "t10-mod.exe")
+        precondition(UserClientRequirement.t10Mod.sharedRelativePath == "t10mod/t10-mod.exe")
+        precondition(UserClientRequirement.t10Mod.instructionsText.contains("Nebula Discord server"))
+        precondition(UserClientRequirement.iw8Mod.filename == "version.dll")
+        precondition(UserClientRequirement.iw8Mod.sharedRelativePath == "iw8mod/version.dll")
+        precondition(UserClientRequirement.iw8Mod.instructionsText.contains("Nebula Discord server"))
+        precondition(UserClientRequirement.kronos.filename == "KronosLauncher.exe")
+        precondition(UserClientRequirement.kronos.sharedRelativePath == "kronos/KronosLauncher.exe")
+        precondition(UserClientRequirement.kronos.instructionsText.contains("Kronos Discord server"))
+        for req in UserClientRequirement.allCases {
+            precondition(req.discordInfoText.contains("Siliconium Discord"))
+            precondition(req.sharedFolderNote.contains(req.sharedRelativePath))
+        }
+
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        // Missing file -> no local conflict, not valid.
+        precondition(UserClientRequirement.t10Mod.localEntryConflict(in: dir) == nil)
+        precondition(UserClientRequirement.kronos.localEntryConflict(in: dir) == nil)
+
+        // Empty file -> conflict detected & invalid.
+        let t10 = dir.appendingPathComponent("T10-MOD.EXE")
+        try Data().write(to: t10)
+        precondition(!UserClientRequirement.isValidRegularFile(t10, requirePE: false))
+        precondition(UserClientRequirement.t10Mod.localEntryConflict(in: dir)?.contains("empty") == true)
+
+        // Non-PE text file -> rejected when requirePE=true (t10-mod.exe).
+        try Data("not a pe".utf8).write(to: t10)
+        precondition(UserClientRequirement.isValidRegularFile(t10, requirePE: false))
+        precondition(!UserClientRequirement.isValidRegularFile(t10, requirePE: true))
+        precondition(UserClientRequirement.t10Mod.localEntryConflict(in: dir)?.contains("valid Windows executable") == true)
+
+        // Truncated/corrupted MZ + zeroes (no PE signature) -> rejected!
+        var fakePE = Data(repeating: 0, count: 128)
+        fakePE[0] = 0x4D; fakePE[1] = 0x5A
+        try fakePE.write(to: t10)
+        precondition(!UserClientRequirement.isValidRegularFile(t10, requirePE: true, expectedDLL: false))
+        precondition(UserClientRequirement.t10Mod.localEntryConflict(in: dir)?.contains("valid Windows executable") == true)
+
+        // Valid PE EXE header -> accepted for EXE, rejected when DLL is expected.
+        var peExe = Data(repeating: 0, count: 128)
+        peExe[0] = 0x4D; peExe[1] = 0x5A // MZ
+        peExe[0x3C] = 0x40               // e_lfanew = 0x40
+        peExe[0x40] = 0x50; peExe[0x41] = 0x45 // PE\0\0
+        peExe[0x56] = 0x02; peExe[0x57] = 0x00 // IMAGE_FILE_EXECUTABLE_IMAGE
+        try peExe.write(to: t10)
+        precondition(UserClientRequirement.isValidRegularFile(t10, requirePE: true, expectedDLL: false))
+        precondition(!UserClientRequirement.isValidRegularFile(t10, requirePE: true, expectedDLL: true))
+        precondition(UserClientRequirement.t10Mod.localEntryConflict(in: dir) == nil)
+
+        // Valid PE DLL header -> accepted for version.dll, rejected for EXE.
+        var peDll = peExe
+        peDll[0x57] = 0x20 // IMAGE_FILE_DLL
+        let verDll = dir.appendingPathComponent("version.dll")
+        try peDll.write(to: verDll)
+        precondition(UserClientRequirement.isValidRegularFile(verDll, requirePE: true, expectedDLL: true))
+        precondition(!UserClientRequirement.isValidRegularFile(verDll, requirePE: true, expectedDLL: false))
+        precondition(UserClientRequirement.iw8Mod.localEntryConflict(in: dir) == nil)
+
+        // Symlinked KronosLauncher.exe -> rejected as conflict.
+        let external = dir.appendingPathComponent("external.exe")
+        try peExe.write(to: external)
+        let kronos = dir.appendingPathComponent("KronosLauncher.exe")
+        try fm.createSymbolicLink(at: kronos, withDestinationURL: external)
+        precondition(!UserClientRequirement.isValidRegularFile(kronos, requirePE: false))
+        precondition(UserClientRequirement.kronos.localEntryConflict(in: dir)?.contains("symbolic link") == true)
+        try fm.removeItem(at: kronos)
+        try peExe.write(to: kronos)
+        precondition(UserClientRequirement.isValidRegularFile(kronos, requirePE: true, expectedDLL: false))
+        precondition(UserClientRequirement.kronos.localEntryConflict(in: dir) == nil)
     }
 
     static func main() throws {
@@ -582,6 +958,7 @@ struct CatalogTests {
         try checkVerdansk()
         checkIW8Runtimes()
         try checkIW8v138AndGraphicsConfig()
+        try checkUserClientRequirements()
         try checkOwnFilesBannerAndWatcher()
         for (fix, sp, mp) in [("none", "none", "none"), ("iwpad", "iwpad", "blocked"),
                               ("cod1plus", "blocked", "cod1plus"), ("cod1plus_iwpad", "iwpad", "cod1plus")] {
@@ -621,9 +998,9 @@ struct CatalogTests {
             }
             // The app's offline buttons and shortcuts follow the 1.5.4 catalog.
             // A game's Steam modes must not leak into Your Own Game Files.
-            precondition(title.mode.id == (["mw19", "coldwar"].contains(title.id) ? "play" : "sp"))
-            precondition(title.mode.title == (["mw19", "coldwar"].contains(title.id) ? "Play" : "Campaign"))
-            precondition(title.additionalModes.map(\.id) == (title.id == "cod1" ? ["mp"] : []))
+            precondition(title.mode.id == (["mw19", "coldwar", "vanguard", "bo6"].contains(title.id) ? "play" : "sp"))
+            precondition(title.mode.title == (["mw19", "coldwar", "vanguard", "bo6"].contains(title.id) ? "Play" : "Campaign"))
+            precondition(title.additionalModes.map(\.id) == (["cod1", "mwiii"].contains(title.id) ? ["mp"] : []))
             for mode in [title.mode] + title.additionalModes {
                 row("Own", title.id, mode.id, mode.exe, title.mods.map(\.id))
             }

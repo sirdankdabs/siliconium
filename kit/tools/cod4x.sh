@@ -50,12 +50,31 @@ c4_error=
 
 # A Steam library's game folder (Steam would put its own files back, and its
 # Call of Duty 4 must stay as Steam installed it)
-sil_cod4x_is_steam() { case "$1/" in */steamapps/common/*) return 0 ;; esac; return 1; }
+sil_cod4x_canon_path() {
+  local p=$1
+  [ -n "$p" ] || return 1
+  if [ -d "$p" ]; then
+    (cd -P -- "$p" 2>/dev/null && pwd -P) || printf '%s\n' "$p"
+  else
+    printf '%s\n' "$p"
+  fi
+}
+sil_cod4x_is_steam() {
+  local p low
+  for p in "$1" "$(sil_cod4x_canon_path "$1" 2>/dev/null || printf '%s' "$1")"; do
+    low=$(printf '%s/' "$p" | tr '[:upper:]' '[:lower:]')
+    case "$low" in */steamapps/common/*) return 0 ;; esac
+  done
+  return 1
+}
 # Also play from an APFS clone when sharing Your Own Game Files' CoD 4 folder,
 # so CoD4X's mss32.dll loader never alters the offline campaign's files.
 sil_cod4x_uses_copy() {
   sil_cod4x_is_steam "$1" && return 0
-  [ -n "${OWN_COD4_DIR:-}" ] && [ "$1" = "$OWN_COD4_DIR" ] && return 0
+  if [ -n "${OWN_COD4_DIR:-}" ]; then
+    [ "$1" = "$OWN_COD4_DIR" ] && return 0
+    [ "$(sil_cod4x_canon_path "$1")" = "$(sil_cod4x_canon_path "$OWN_COD4_DIR")" ] && return 0
+  fi
   return 1
 }
 

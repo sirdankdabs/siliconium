@@ -29,7 +29,7 @@ mkdir -p "$tmp/engine/bin" "$tmp/tools" "$tmp/bin"
 cp "$kit/launch.sh" "$tmp/"
 cp "$kit/tools/configure-ds4.sh" "$kit/tools/sync-dxmt.sh" "$tmp/tools/"
 mkdir -p "$tmp/prefix"
-echo 2 > "$tmp/prefix/.sil-ds4-xinput"
+echo 3 > "$tmp/prefix/.sil-ds4-xinput"
 for script in migrate dx-redist dl-progress winpath; do touch "$tmp/tools/$script.sh"; done
 echo 'use_wine() { :; }' > "$tmp/tools/game-bundle.sh"
 printf '#!/bin/bash\nexit 1\n' > "$tmp/bin/pgrep"

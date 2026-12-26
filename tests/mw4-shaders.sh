@@ -1027,3 +1027,50 @@ grep -q 'winebus\.sys winehid\.sys hidclass\.sys hidparse\.sys' "$kit/mw4.sh"
 grep -q 'Devices\\054c/05c5' "$kit/mw4.sh"
 grep -q 'Devices\\054c/0268' "$kit/mw4.sh"
 echo 'PASS MW4 crash-handler reaping, MetalFX fallback, engine shlock/swap, launch lock, Sony Hidraw PIDs, and CurrentBuild wired'
+
+# 5. Regression guard for Apple7/M1 black compute-tile artifact fix:
+#    - M1..M5+ all default to nan=1,1 (D3DM_SAMPLE_NAN_TO_ZERO=1, D3DM_FLUSH_POS_INF_TO_NAN=1)
+#      while M1 keeps pi=0 and M2+ keeps pi=1;
+#    - MW4_D3DM_FAST_IR=1 and explicit MW4_D3DM_SAMPLE_NAN_TO_ZERO / MW4_D3DM_FLUSH_POS_INF_TO_NAN /
+#      MW4_SAMPLE_NAN_STAGE_MASK overrides work cleanly and isolate DIRHELPER_USER_DIR_SUFFIX;
+#    - Opt-in MW4_D3DM_FORCE_RTZ_TEXWRITE / D3DM_FORCE_RTZ_TEXWRITE stays unset by default and
+#      isolates .rtz0 / .rtz1 cache tags without colliding with default unset cache suffix.
+sed -n '/^  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal$/,/^  export DIRHELPER_USER_DIR_SUFFIX=/p' "$kit/mw4.sh" > "$tmp/mw4-nan-rtz-env.sh"
+test -s "$tmp/mw4-nan-rtz-env.sh"
+mkdir -p "$tmp/nan-kit/payload/mw4"
+: > "$tmp/nan-kit/payload/mw4/libmw4-runtime-arm64.dylib"
+run_mw4_shader_env() {
+  local chip=$1
+  shift
+  PATH="$tmp/noclt:/usr/bin:/bin" env -i PATH="$tmp/noclt:/usr/bin:/bin" "$@" /bin/bash -eu -c '
+    . "'"$kit"'/tools/dx12-common.sh"
+    chip_gen='"$chip"' mem_gb=16 gpu_tier=1 gptk4_ver=D3DMetal-4.0b4 mw4_ca_engine=/tmp/eng
+    kit="'"$tmp/nan-kit"'" ca_mtl4=1 ca_mfx=1 ca_dlss_fg=auto
+    f() {
+      . "'"$tmp/mw4-nan-rtz-env.sh"'"
+      printf "nan=%s,%s pi=%s rtz=%s snm=%s cache=%s\n" \
+        "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" "$D3DM_POSITION_INVARIANCE" \
+        "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}" "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}" \
+        "$DIRHELPER_USER_DIR_SUFFIX"
+    }
+    f
+  '
+}
+m1_def=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62)
+m2_def=$(run_mw4_shader_env 2 MW4_OS_BUILD=26C62)
+m5_def=$(run_mw4_shader_env 5 MW4_OS_BUILD=26C62)
+m1_fast=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_D3DM_FAST_IR=1)
+m1_rtz1=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_D3DM_FORCE_RTZ_TEXWRITE=1)
+m1_rtz0=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_D3DM_FORCE_RTZ_TEXWRITE=0)
+m1_rtz_off=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_D3DM_FORCE_RTZ_TEXWRITE=off D3DM_FORCE_RTZ_TEXWRITE=1)
+m1_snm=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_SAMPLE_NAN_STAGE_MASK=0x104)
+test "$m1_def" = "nan=1,1 pi=0 rtz=<unset> snm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.g40b4.os26C62"
+test "$m2_def" = "nan=1,1 pi=1 rtz=<unset> snm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi1.rgb0.g40b4.os26C62"
+test "$m5_def" = "$m2_def"
+test "$m1_fast" = "nan=0,0 pi=0 rtz=<unset> snm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc0.nan00.pi0.rgb0.g40b4.os26C62"
+test "$m1_rtz1" = "nan=1,1 pi=0 rtz=1 snm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.rtz1.g40b4.os26C62"
+test "$m1_rtz0" = "nan=1,1 pi=0 rtz=0 snm=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.rtz0.g40b4.os26C62"
+test "$m1_rtz_off" = "$m1_def"
+test "$m1_snm" = "nan=1,1 pi=0 rtz=<unset> snm=0x104 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm104.pi0.rgb0.g40b4.os26C62"
+test "$(printf '%s\n' "$m1_def" "$m2_def" "$m1_fast" "$m1_rtz1" "$m1_rtz0" "$m1_snm" | awk -F'cache=' '{print $2}' | sort -u | wc -l | tr -d ' ')" -eq 6
+echo 'PASS MW4 Apple7/M1..M5+ NaN/Inf compute-tile sanitizer default (nan=1,1), MW4_SAMPLE_NAN_STAGE_MASK, and opt-in .rtz0/.rtz1 cache isolation verified'
