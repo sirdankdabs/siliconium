@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.8
+
+### Plutonium
+
+- **Fast Plutonium launches:** Fixed the long loading times and freezes on the latest Plutonium updates (r5417+). Existing engines update automatically on next launch.
+- **Cleaner Plutonium updates:** Improved the built-in Plutonium updater to remove obsolete files automatically while keeping your configs, shaders, mods, and saves untouched.
+
 ## 1.6.7
 
 ### Plutonium Auto-Update

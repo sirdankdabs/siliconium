@@ -138,7 +138,7 @@ steam_mod_def() {
     # ("Exiting: Could not establish a secure connection", 2026-11-23).
     cleanops) md_game=bo3 md_parts=sp md_load=d3d11 md_self=d3d11.dll md_selfid=cleanopsT7 md_tools=1
               md_state="cleanops imgui.ini" md_appid=311210
-              md_base=https://raw.githubusercontent.com/notnightwolf/cleanopsT7/a6e4a42778e95559301296347328255faccfb132/ ;;
+              md_base=https://raw.githubusercontent.com/notnightwolf/cleanopsT7/c111b24be990/ ;;
     # IW3SP-MOD (JerryALT, GPL-3.0; gitea.com/JerryALT/iw3sp_mod): Call of
     # Duty 4's campaign with its own controller support (console aim assist),
     # no frame cap, raw mouse. Its executable (iw3sp_mod.exe + game.dll) has
@@ -232,6 +232,47 @@ steam_mod_self_ok() {   # <copy> <the fix's internal name>
   [ "$(LC_ALL=C tr -d '\000' < "$f" | LC_ALL=C grep -c -a -F "InternalName$2")" -gt 0 ]
 }
 steam_mod_le() { od -An -t "u$2" -j "$3" -N "$2" "$1" 2> /dev/null | tr -d ' \n'; }   # <file> <bytes> <offset>
+
+# Extract 4-part PE VS_FIXEDFILEINFO FileVersion ("a.b.c.d") using built-in Perl
+# (no Xcode Command Line Tools prompt).
+steam_mod_pe_ver() {   # <pe file>
+  [ -f "$1" ] || return 1
+  /usr/bin/perl -e '
+    open my $fh, "<:raw", $ARGV[0] or exit 1;
+    local $/; my $d = <$fh>;
+    my $i = index($d, "\xbd\x04\xef\xfe");
+    exit 1 if $i < 0 || $i + 24 > length($d);
+    my ($sig, $sv, $fms, $fls) = unpack("V4", substr($d, $i, 16));
+    printf "%u.%u.%u.%u\n", ($fms >> 16) & 0xffff, $fms & 0xffff, ($fls >> 16) & 0xffff, $fls & 0xffff;
+  ' "$1" 2>/dev/null
+}
+
+# Return 0 when self_file is valid AND newer than base_file (prefer self_file),
+# return 2 when self_file is valid but strictly older than base_file (stale,
+# safe to prune so a newer pinned release is never downgraded), else return 1.
+steam_mod_self_newer() {   # <self file> <base file> <self id>
+  local sf=$1 bf=$2 id=$3 sv bv cmp_rc
+  steam_mod_self_ok "$sf" "$id" || return 1
+  [ -f "$bf" ] || return 0
+  if sv=$(steam_mod_pe_ver "$sf") && bv=$(steam_mod_pe_ver "$bf"); then
+    cmp_rc=$(LC_ALL=C awk -v a="$sv" -v b="$bv" 'BEGIN {
+      na = split(a, xa, "."); nb = split(b, xb, ".");
+      for (i = 1; i <= 4; i++) {
+        va = (i <= na) ? xa[i] + 0 : 0;
+        vb = (i <= nb) ? xb[i] + 0 : 0;
+        if (va > vb) { print 1; exit }
+        if (va < vb) { print -1; exit }
+      }
+      print 0
+    }')
+    case "$cmp_rc" in
+      1)  return 0 ;;
+      -1) return 2 ;;
+      0)  ! cmp -s "$sf" "$bf" && [ "$sf" -nt "$bf" ] && return 0 || return 1 ;;
+    esac
+  fi
+  ! cmp -s "$sf" "$bf" && [ "$sf" -nt "$bf" ]
+}
 
 # Steam and retail use the same T4 executable names. The SP binary also
 # hosts Zombies. MP must never receive the SP scanner.
@@ -468,8 +509,13 @@ steam_mod_prepare() {   # <game folder>
   steam_mod_fetch "$m_mod" || return 1
   steam_mod_install "$dir" || return 1
   # Let Steam run BO3's pending first-time setup (including DirectX) before
-  # creating the game process, even when T7 is selected on a fresh install.
+  # creating the game process, even when T7 or Clean Ops is selected on a
+  # fresh install (honoring STEAM_APPLAUNCH=0 as an explicit direct-launch
+  # opt-out for Clean Ops; Mod Tools map tests stay unchanged).
   [ "$m_mod" != t7patch ] || s_own=1
+  if [ "$m_mod" = cleanops ] && [ -z "${m_tools:-}" ] && [ "${STEAM_APPLAUNCH:-}" != 0 ]; then
+    s_own=1
+  fi
   [ -n "$md_exe" ] && s_exe=$md_exe
   m_start=$md_start
   [ "$md_pad" = native ] && s_pad=native
@@ -758,6 +804,41 @@ steam_t7patch_retry() {
   return 1
 }
 
+# Clean Ops updates d3d11.dll in place at startup, exits BlackOps3.exe, and
+# relaunches the game via Steam. If d3d11.dll changed (or a swap file exists
+# beside it), keep Clean Ops files in place briefly while the restarted game
+# comes back so steam_cleanup does not remove d3d11.dll mid-restart.
+steam_cleanops_restarting() {
+  [ "${m_mod:-}" = cleanops ] && [ "${cleanops_restart_waited:-0}" = 0 ] || return 1
+  local cur_sha="" swap_found=0 f n ticks=${SIL_CLEANOPS_RESTART_TICKS:-100}
+  if [ -f "$dir/d3d11.dll" ]; then
+    cur_sha=$(shasum -a 256 "$dir/d3d11.dll" 2>/dev/null | cut -d' ' -f1)
+  fi
+  for f in "$dir"/d3d11.dll.*; do
+    [ -e "$f" ] && { swap_found=1; break; }
+  done
+  if [ -n "${cleanops_dll_sha:-}" ] && [ "$cur_sha" = "$cleanops_dll_sha" ] && [ "$swap_found" = 0 ]; then
+    return 1
+  fi
+  if [ -z "${cleanops_dll_sha:-}" ] && [ "$swap_found" = 0 ]; then
+    return 1
+  fi
+  cleanops_restart_waited=1
+  printf 'Siliconium: Clean Ops updated d3d11.dll; waiting for Black Ops III to restart.\n' >> "${log:-/dev/null}"
+  printf '==> %s\n' 'Clean Ops updated; waiting for Black Ops III to restart…'
+  for ((n=0; n<ticks; n++)); do
+    if game_pids "$s_exe" >/dev/null; then
+      if [ -f "$dir/d3d11.dll" ]; then
+        cleanops_dll_sha=$(shasum -a 256 "$dir/d3d11.dll" 2>/dev/null | cut -d' ' -f1)
+      fi
+      focus_helper "$s_exe" 0
+      return 0
+    fi
+    sleep "${SIL_CLEANOPS_RESTART_SLEEP:-0.25}"
+  done
+  return 1
+}
+
 # T7 Patch reads and rewrites this file in the working directory. A manual
 # config belongs to the player and is never claimed by our cleanup record.
 steam_t7patch_config() {
@@ -777,7 +858,7 @@ steam_t7patch_config() {
 # Into the game's folder: only names the game does not have (or ours, the same
 # bytes); each file and each folder made is written down for steam_mod_remove
 steam_mod_install() {   # <game folder> [file_mod]
-  local dir=$1 fmod=${2:-$m_mod} sum size path src dst sub d kind n
+  local dir=$1 fmod=${2:-$m_mod} sum size path src dst sub d kind n self_rc
   local list="$kit/payload/steam/mods/$fmod.files"
   [ "$fmod" != t7patch ] || list="$m_store/t7patch/files/t7patch.files"
   [ -s "$list" ] && mkdir -p "$(dirname "$m_record")" &&
@@ -810,9 +891,18 @@ steam_mod_install() {   # <game folder> [file_mod]
     case " $md_conf " in
       *" $path "*) kind=c; [ -f "$m_store/$fmod/${path##*/}" ] && src="$m_store/$fmod/${path##*/}" ;;
     esac
-    # a file the fix updates itself: its newest copy once there is one
+    # a file the fix updates itself: its newest copy once there is one (never
+    # downgrade a newly pinned release with a stale self-updated older build)
     case " $md_self " in
-      *" $path "*) kind=u; steam_mod_self_ok "$m_store/$fmod/self/$path" "$md_selfid" && src="$m_store/$fmod/self/$path" ;;
+      *" $path "*)
+        kind=u
+        self_rc=0
+        steam_mod_self_newer "$m_store/$fmod/self/$path" "$m_store/$fmod/files/$path" "$md_selfid" || self_rc=$?
+        if [ "$self_rc" = 0 ]; then
+          src="$m_store/$fmod/self/$path"
+        elif [ "$self_rc" = 2 ]; then
+          rm -f "$m_store/$fmod/self/$path"
+        fi ;;
     esac
     if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
       steam_mod_remove "$dir"

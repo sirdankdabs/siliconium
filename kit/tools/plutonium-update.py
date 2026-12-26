@@ -6,18 +6,22 @@ Usage:
   plutonium-update.py update <plutonium_dir> [--timeout SEC] [--best-effort]
                                               [--verify] [--check-only]
 
-Official manifest flow (same as plutonium.exe):
+Official manifest flow (same as plutonium.exe / Plutonium.Updater.Core.dll):
   1. https://cdn.plutonium.pw/updater/prod.json
-  2. manifests[0] (e.g. https://cdn.plutoniummod.com/updater/prod/info.json)
-  3. baseUrl + file["hash"] (verified against file["size"] and SHA-1 file["hash"])
+  2. Every manifest URL in prod["manifests"] (e.g. info.json), summing revisions
+  3. Per-manifest info["baseUrl"] (falling back to prod["baseUrl"]) + file["hash"]
+     (verified against file["size"] and SHA-1 file["hash"])
+  4. prod["yeet"] cleanup of stale non-manifest files (e.g. old bin/* DLLs,
+     launcher/* assets) with strict root containment and symlink-escape rejection
 
 Progress lines use Siliconium's "==> " convention; fatal errors use "ERROR: ".
 Never deletes or overwrites user/Siliconium files outside the manifest
-(config.json, dxvk.conf, mtld3d_shaders.bin*, .sil-mtld3d-owner, players/,
-mods/, games/, crashdumps/, console.log).
+(config.json, info.json, dxvk.conf, mtld3d_shaders.bin*, .sil-mtld3d-owner,
+console.log, crashdumps/, storage/*/{players,mods,demos,screenshots}/).
 """
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -28,7 +32,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 PROD_MANIFEST_URL = "https://cdn.plutonium.pw/updater/prod.json"
 ALLOWED_HOSTS = ("plutonium.pw", "plutoniummod.com")
@@ -42,7 +46,12 @@ PROTECTED_NAMES = {
     "mtld3d_shaders.bin",
     "mtld3d_shaders.bin.lock",
 }
-PROTECTED_PREFIXES = ("crashdumps/", "games/")
+PROTECTED_NAMES_LOWER = frozenset(name.lower() for name in PROTECTED_NAMES)
+PROTECTED_NAME_PREFIXES = ("mtld3d_shaders.bin",)
+PROTECTED_PREFIXES = ("crashdumps/",)
+PROTECTED_STORAGE_SUBDIRS = frozenset({"players", "mods", "demos", "screenshots"})
+GLOB_CHARS = frozenset("*?[]")
+HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 
 def step(msg: str) -> None:
@@ -67,20 +76,203 @@ def is_allowed_url(url: str, allow_loopback_http: bool = False) -> bool:
     return any(host == d or host.endswith("." + d) for d in ALLOWED_HOSTS)
 
 
+def is_protected_relpath(norm: str) -> bool:
+    norm_lower = norm.lower()
+    base_lower = posixpath.basename(norm_lower)
+    if base_lower in PROTECTED_NAMES_LOWER:
+        return True
+    for name_prefix in PROTECTED_NAME_PREFIXES:
+        if base_lower.startswith(name_prefix):
+            return True
+    for prefix in PROTECTED_PREFIXES:
+        if norm_lower == prefix.rstrip("/") or norm_lower.startswith(prefix):
+            return True
+    parts = norm_lower.split("/")
+    if len(parts) >= 3 and parts[0] == "storage" and parts[2] in PROTECTED_STORAGE_SUBDIRS:
+        return True
+    return False
+
+
+def is_within_root(path_real: str, root_real: str, allow_equal: bool = False) -> bool:
+    try:
+        common = os.path.commonpath([root_real, path_real])
+    except ValueError:
+        return False
+    if common != root_real:
+        return False
+    if not allow_equal and path_real == root_real:
+        return False
+    return True
+
+
+def has_symlink_component(pl_dir: str, parts: List[str]) -> bool:
+    cur = pl_dir
+    for part in parts:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+        if not os.path.exists(cur):
+            break
+    return False
+
+
 def validate_relpath(rel: str) -> Optional[str]:
     if not isinstance(rel, str) or not rel or "\x00" in rel or "\\" in rel:
         return None
     if rel.startswith("/") or rel.startswith("~"):
         return None
+    if ".." in rel.split("/"):
+        return None
     norm = posixpath.normpath(rel)
     if norm in ("", ".", "..") or norm.startswith("../") or "/../" in norm:
         return None
-    if norm in PROTECTED_NAMES or os.path.basename(norm) in PROTECTED_NAMES:
+    if is_protected_relpath(norm):
         return None
-    for prefix in PROTECTED_PREFIXES:
-        if norm.startswith(prefix):
-            return None
     return norm
+
+
+def validate_yeet_pattern(pattern: str) -> Optional[str]:
+    if not isinstance(pattern, str) or not pattern or "\x00" in pattern or "\\" in pattern:
+        return None
+    if pattern.startswith("/") or pattern.startswith("~"):
+        return None
+    if ".." in pattern.split("/"):
+        return None
+    norm = posixpath.normpath(pattern)
+    if norm in ("", ".", "..") or norm.startswith("../") or "/../" in norm:
+        return None
+    if is_protected_relpath(norm):
+        return None
+    parts = norm.split("/")
+    if any(ch in parts[0] for ch in GLOB_CHARS):
+        return None
+    return norm
+
+
+def matches_yeet_pattern(rel: str, pattern: str) -> bool:
+    rel_l = rel.lower()
+    pat_l = pattern.lower()
+    if pat_l.endswith("/*"):
+        prefix = pat_l[:-1]
+        if not any(ch in prefix for ch in GLOB_CHARS):
+            return rel_l.startswith(prefix)
+    if any(ch in pat_l for ch in GLOB_CHARS):
+        return fnmatch.fnmatchcase(rel_l, pat_l)
+    return rel_l == pat_l
+
+
+def yeet_obsolete_files(
+    pl_dir: str,
+    yeet_patterns: Iterable[str],
+    manifest_paths_lower: Set[str],
+) -> int:
+    pl_root_real = os.path.realpath(pl_dir)
+    valid_patterns: List[str] = []
+    seen_patterns: Set[str] = set()
+    for raw_pat in yeet_patterns:
+        pat = validate_yeet_pattern(raw_pat)
+        if pat is not None and pat.lower() not in seen_patterns:
+            seen_patterns.add(pat.lower())
+            valid_patterns.append(pat)
+
+    if not valid_patterns:
+        return 0
+
+    candidates: Dict[str, str] = {}
+    for pat in valid_patterns:
+        parts = pat.split("/")
+        first_glob = next(
+            (idx for idx, part in enumerate(parts) if any(ch in part for ch in GLOB_CHARS)),
+            None,
+        )
+        if first_glob is None:
+            if pat.lower() in manifest_paths_lower or is_protected_relpath(pat):
+                continue
+            if has_symlink_component(pl_dir, parts):
+                continue
+            full = os.path.join(pl_dir, *parts)
+            if not os.path.isfile(full) or os.path.islink(full):
+                continue
+            if not is_within_root(os.path.realpath(full), pl_root_real, allow_equal=False):
+                continue
+            candidates[pat.lower()] = full
+            continue
+
+        static_parts = parts[:first_glob]
+        if has_symlink_component(pl_dir, static_parts):
+            continue
+        walk_root = os.path.join(pl_dir, *static_parts)
+        if not os.path.isdir(walk_root) or os.path.islink(walk_root):
+            continue
+        if not is_within_root(os.path.realpath(walk_root), pl_root_real, allow_equal=False):
+            continue
+
+        for dirpath, dirnames, filenames in os.walk(walk_root, topdown=True, followlinks=False):
+            dir_real = os.path.realpath(dirpath)
+            if not is_within_root(dir_real, pl_root_real, allow_equal=False):
+                dirnames[:] = []
+                continue
+            rel_dir_os = os.path.relpath(dirpath, pl_dir)
+            rel_dir = "" if rel_dir_os == "." else rel_dir_os.replace(os.sep, "/")
+
+            kept_dirs: List[str] = []
+            for dname in dirnames:
+                sub_full = os.path.join(dirpath, dname)
+                if os.path.islink(sub_full):
+                    continue
+                sub_rel = posixpath.join(rel_dir, dname) if rel_dir else dname
+                if is_protected_relpath(sub_rel):
+                    continue
+                if not is_within_root(os.path.realpath(sub_full), pl_root_real, allow_equal=False):
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in filenames:
+                full = os.path.join(dirpath, fname)
+                if os.path.islink(full):
+                    continue
+                rel = posixpath.join(rel_dir, fname) if rel_dir else fname
+                if not matches_yeet_pattern(rel, pat):
+                    continue
+                if rel.lower() in manifest_paths_lower or is_protected_relpath(rel):
+                    continue
+                if not is_within_root(os.path.realpath(full), pl_root_real, allow_equal=False):
+                    continue
+                candidates[rel.lower()] = full
+
+    removed = 0
+    touched_dirs: Set[str] = set()
+    for full in candidates.values():
+        try:
+            if os.path.islink(full):
+                continue
+            if not is_within_root(os.path.realpath(full), pl_root_real, allow_equal=False):
+                continue
+            os.unlink(full)
+            removed += 1
+            touched_dirs.add(os.path.dirname(full))
+        except OSError:
+            pass
+
+    for start_dir in sorted(touched_dirs, key=lambda p: len(p.split(os.sep)), reverse=True):
+        cur = start_dir
+        while True:
+            if os.path.islink(cur):
+                break
+            cur_real = os.path.realpath(cur)
+            if not is_within_root(cur_real, pl_root_real, allow_equal=False):
+                break
+            rel_cur = os.path.relpath(cur, pl_dir).replace(os.sep, "/")
+            if is_protected_relpath(rel_cur):
+                break
+            try:
+                os.rmdir(cur)
+            except OSError:
+                break
+            cur = os.path.dirname(cur)
+
+    return removed
 
 
 def fetch_json(url: str, timeout: float, allow_loopback_http: bool = False) -> Dict:
@@ -101,7 +293,7 @@ def read_local_info(pl_dir: str) -> Tuple[Optional[int], str]:
         with open(info_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         rev = data.get("revision")
-        if not isinstance(rev, int):
+        if not isinstance(rev, int) or isinstance(rev, bool):
             rev = None
         target = data.get("launchTarget")
         if not isinstance(target, str) or not target:
@@ -151,28 +343,80 @@ def binaries_present(pl_dir: str) -> bool:
     )
 
 
-def fetch_manifests(manifest_url: str, timeout: float, allow_loopback_http: bool) -> Tuple[int, str, str, List[Dict]]:
+def fetch_manifests(
+    manifest_url: str, timeout: float, allow_loopback_http: bool
+) -> Tuple[int, str, List[Tuple[str, int, str, str]], List[str]]:
     prod = fetch_json(manifest_url, timeout=timeout, allow_loopback_http=allow_loopback_http)
     manifests = prod.get("manifests")
-    base_url = prod.get("baseUrl")
+    top_base_url = prod.get("baseUrl")
     launch_target = prod.get("launchTarget") or "bin/plutonium-launcher-win32.exe"
-    if not isinstance(manifests, list) or not manifests or not isinstance(manifests[0], str):
-        raise ValueError("Plutonium prod.json did not include a valid manifest URL")
-    if not isinstance(base_url, str) or not base_url:
-        raise ValueError("Plutonium prod.json did not include a valid baseUrl")
-    if not base_url.endswith("/"):
-        base_url += "/"
-    if not is_allowed_url(base_url, allow_loopback_http=allow_loopback_http):
-        raise ValueError(f"Refusing untrusted Plutonium baseUrl: {base_url}")
+    if not isinstance(manifests, list) or not manifests or not all(isinstance(u, str) and u for u in manifests):
+        raise ValueError("Plutonium prod.json did not include valid manifest URLs")
 
-    info = fetch_json(manifests[0], timeout=timeout, allow_loopback_http=allow_loopback_http)
-    remote_rev = info.get("revision")
-    files = info.get("files")
-    if not isinstance(remote_rev, int) or remote_rev <= 0:
-        raise ValueError("Plutonium info.json did not include a valid revision")
-    if not isinstance(files, list) or not files:
-        raise ValueError("Plutonium info.json did not include a file list")
-    return remote_rev, launch_target, base_url, files
+    normalized_top_base: Optional[str] = None
+    if top_base_url is not None and top_base_url != "":
+        if not isinstance(top_base_url, str):
+            raise ValueError("Plutonium prod.json included an invalid baseUrl")
+        normalized_top_base = top_base_url if top_base_url.endswith("/") else top_base_url + "/"
+        if not is_allowed_url(normalized_top_base, allow_loopback_http=allow_loopback_http):
+            raise ValueError(f"Refusing untrusted Plutonium baseUrl: {normalized_top_base}")
+
+    yeet_patterns: List[str] = []
+    raw_prod_yeet = prod.get("yeet")
+    if isinstance(raw_prod_yeet, list):
+        yeet_patterns.extend(p for p in raw_prod_yeet if isinstance(p, str))
+
+    total_rev = 0
+    merged_by_key: Dict[str, Tuple[str, int, str, str]] = {}
+    for m_url in manifests:
+        info = fetch_json(m_url, timeout=timeout, allow_loopback_http=allow_loopback_http)
+        m_rev = info.get("revision")
+        if not isinstance(m_rev, int) or isinstance(m_rev, bool) or m_rev <= 0:
+            raise ValueError(f"Plutonium manifest {m_url} did not include a valid revision")
+        total_rev += m_rev
+
+        m_base = info.get("baseUrl")
+        if isinstance(m_base, str) and m_base:
+            eff_base = m_base if m_base.endswith("/") else m_base + "/"
+        elif normalized_top_base:
+            eff_base = normalized_top_base
+        else:
+            raise ValueError(f"Plutonium manifest {m_url} did not include a valid baseUrl")
+        if not is_allowed_url(eff_base, allow_loopback_http=allow_loopback_http):
+            raise ValueError(f"Refusing untrusted Plutonium baseUrl: {eff_base}")
+
+        raw_info_yeet = info.get("yeet")
+        if isinstance(raw_info_yeet, list):
+            yeet_patterns.extend(p for p in raw_info_yeet if isinstance(p, str))
+
+        m_files = info.get("files")
+        if not isinstance(m_files, list):
+            raise ValueError(f"Plutonium manifest {m_url} did not include a file list")
+
+        for entry in m_files:
+            if not isinstance(entry, dict):
+                continue
+            raw_name = entry.get("name")
+            size = entry.get("size")
+            digest = entry.get("hash")
+            rel = validate_relpath(raw_name)
+            if (
+                rel is None
+                or not isinstance(size, int)
+                or isinstance(size, bool)
+                or size < 0
+                or not isinstance(digest, str)
+                or len(digest) != 40
+                or not all(ch in HEX_CHARS for ch in digest)
+            ):
+                continue
+            digest_lower = digest.lower()
+            merged_by_key[rel.lower()] = (rel, size, digest_lower, eff_base + digest_lower)
+
+    merged_files = list(merged_by_key.values())
+    if not merged_files:
+        raise ValueError("Plutonium manifests did not include any valid files")
+    return total_rev, launch_target, merged_files, yeet_patterns
 
 
 def download_and_replace(
@@ -182,11 +426,21 @@ def download_and_replace(
     expected_sha1: str,
     timeout: float,
     allow_loopback_http: bool,
+    pl_dir: Optional[str] = None,
 ) -> None:
     if not is_allowed_url(url, allow_loopback_http=allow_loopback_http):
         raise ValueError(f"Refusing untrusted file URL: {url}")
     parent = os.path.dirname(dest_path)
-    os.makedirs(parent, exist_ok=True)
+    if pl_dir is not None:
+        pl_root_real = os.path.realpath(pl_dir)
+        rel_parts = os.path.relpath(dest_path, pl_dir).split(os.sep)
+        if has_symlink_component(pl_dir, rel_parts):
+            raise ValueError(f"Refusing symlink path in Plutonium directory: {dest_path}")
+        os.makedirs(parent, exist_ok=True)
+        if not is_within_root(os.path.realpath(parent), pl_root_real, allow_equal=True):
+            raise ValueError(f"Refusing destination outside Plutonium directory: {dest_path}")
+    else:
+        os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".plutonium-update.", dir=parent)
     try:
         h = hashlib.sha1()
@@ -272,7 +526,7 @@ def cmd_update(args: argparse.Namespace) -> int:
     local_rev, _ = read_local_info(pl_dir)
 
     try:
-        remote_rev, launch_target, base_url, files = fetch_manifests(
+        remote_rev, launch_target, files, yeet_patterns = fetch_manifests(
             manifest_url, args.timeout, allow_loopback
         )
     except Exception as exc:
@@ -283,10 +537,7 @@ def cmd_update(args: argparse.Namespace) -> int:
         err(msg)
         return 1
 
-    if not args.verify and local_rev == remote_rev and binaries_present(pl_dir):
-        if not args.quiet_up_to_date:
-            step(f"Plutonium is up to date (r{remote_rev})")
-        return 0
+    manifest_paths_lower = {rel.lower() for rel, _, _, _ in files}
 
     if args.check_only:
         if local_rev is None:
@@ -297,35 +548,36 @@ def cmd_update(args: argparse.Namespace) -> int:
             step(f"Plutonium is up to date (r{remote_rev})")
         return 0
 
+    if not args.verify and local_rev == remote_rev and binaries_present(pl_dir):
+        removed = yeet_obsolete_files(pl_dir, yeet_patterns, manifest_paths_lower)
+        if removed > 0:
+            step(f"Cleaned {removed} obsolete Plutonium file(s)")
+        if not args.quiet_up_to_date:
+            step(f"Plutonium is up to date (r{remote_rev})")
+        return 0
+
     pending: List[Tuple[str, int, str, str]] = []
-    for entry in files:
-        if not isinstance(entry, dict):
-            continue
-        raw_name = entry.get("name")
-        size = entry.get("size")
-        digest = entry.get("hash")
-        rel = validate_relpath(raw_name)
-        if rel is None or not isinstance(size, int) or size < 0 or not isinstance(digest, str) or len(digest) != 40:
-            if rel is None:
-                continue
-            continue
+    for rel, size, digest, url in files:
         dest = os.path.join(pl_dir, *rel.split("/"))
         needs = False
-        if not os.path.isfile(dest):
+        if not os.path.isfile(dest) or os.path.islink(dest):
             needs = True
         else:
             try:
                 if os.path.getsize(dest) != size:
                     needs = True
-                elif sha1_file(dest).lower() != digest.lower():
+                elif sha1_file(dest).lower() != digest:
                     needs = True
             except OSError:
                 needs = True
         if needs:
-            pending.append((rel, size, digest, base_url + digest.lower()))
+            pending.append((rel, size, digest, url))
 
     if not pending:
+        removed = yeet_obsolete_files(pl_dir, yeet_patterns, manifest_paths_lower)
         write_local_info(pl_dir, remote_rev, launch_target)
+        if removed > 0:
+            step(f"Cleaned {removed} obsolete Plutonium file(s)")
         if not args.quiet_up_to_date:
             step(f"Plutonium is up to date (r{remote_rev})")
         return 0
@@ -349,6 +601,7 @@ def cmd_update(args: argparse.Namespace) -> int:
                 expected_sha1=digest,
                 timeout=max(args.timeout, 30.0),
                 allow_loopback_http=allow_loopback,
+                pl_dir=pl_dir,
             )
         except Exception as exc:
             msg = f"Failed to update {rel} ({exc})"
@@ -359,7 +612,10 @@ def cmd_update(args: argparse.Namespace) -> int:
             return 1
         done_bytes += size
 
+    removed = yeet_obsolete_files(pl_dir, yeet_patterns, manifest_paths_lower)
     write_local_info(pl_dir, remote_rev, launch_target)
+    if removed > 0:
+        step(f"Cleaned {removed} obsolete Plutonium file(s)")
     step(f"Plutonium updated to r{remote_rev} ({done_bytes / (1024 * 1024):.1f} MB)")
     return 0
 

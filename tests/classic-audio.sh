@@ -556,11 +556,15 @@ LAUNCH_ARGS=(waw zombies Player --lan)
 run_sb DSOUND_SSE=0 WAW_XAUDIO=1
 [ "$(cat "$sb_home/engine/lib/wine/i386-windows/dsound.dll")" = "STOCK-DSOUND-BACKUP" ]
 grep -Fq 'c3bd733e6956709dfe8f6ebefd014a42ae862391e7292016de814dd9165258da' "$kit/launch.sh"
-# Verify v1.6.1..v1.6.5 ntdll.so and winemac.so digests are allowlisted for automatic engine upgrade
+# Verify v1.6.1..v1.6.7 ntdll.so and winemac.so digests are allowlisted for automatic engine upgrade
 awk '/^install_own_engine_module ntdll\.so/,/Warning: could not install the ntdll update/' "$kit/launch.sh" |
   grep -Fq '8062ae779b0fa10f5913d0cff992ef69bd16243ae1f1c6789bc562147d713ca8'
+awk '/^install_own_engine_module ntdll\.so/,/Warning: could not install the ntdll update/' "$kit/launch.sh" |
+  grep -Fq '2068ba701d0c64ec4a9a4304103380582487beaa8f6df4f98bee997c75623dfc'
 awk '/^[[:space:]]*mt_sync_module ntdll\.so/,/\|\| true/' "$kit/bo3-modtools.sh" |
   grep -Fq '8062ae779b0fa10f5913d0cff992ef69bd16243ae1f1c6789bc562147d713ca8'
+awk '/^[[:space:]]*mt_sync_module ntdll\.so/,/\|\| true/' "$kit/bo3-modtools.sh" |
+  grep -Fq '2068ba701d0c64ec4a9a4304103380582487beaa8f6df4f98bee997c75623dfc'
 awk '/^install_own_engine_module winemac\.so/,/Warning: could not install the Mac window driver update/' "$kit/launch.sh" |
   grep -Fq 'b5d7d9df4d61caf1c1c1f04b22a26b765c6fb4b5ba529f813bb4a1caa087960d'
 awk '/^install_own_engine_module winemac\.so/,/Warning: could not install the Mac window driver update/' "$kit/launch.sh" |

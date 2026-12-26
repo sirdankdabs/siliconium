@@ -176,8 +176,12 @@ if not re.search(r"\$0x14c\b", x87_asm):
 PY
 
   check_no_pipe2 "$ntdll_rel" "$ntdll"
-  for needle in BO_QOS BO_EXEC_ON_DEMAND X87_SIDECAR_PATH SIL_STEAMWEBHELPER_FIX; do
+  for needle in BO_QOS BO_EXEC_ON_DEMAND X87_SIDECAR_PATH SIL_STEAMWEBHELPER_FIX X87_JIT_HOT_PAGES SIL_ROSETTA_HOT_PAGES iterate_fragments_in_x86_interval_holding_lock; do
     LC_ALL=C grep -aFq "$needle" "$ntdll" || fail "$ntdll_rel missing expected string '$needle'"
+  done
+  nm "$ntdll" > "$tmp/ntdll-nm.out" || fail "$ntdll_rel nm failed"
+  for sym in _rosetta_init_hot_pages _rosetta_clear_hot_pages; do
+    grep -Fq " $sym" "$tmp/ntdll-nm.out" || fail "$ntdll_rel missing required Rosetta hot-pages symbol $sym"
   done
 done
 
@@ -199,7 +203,13 @@ if [ -f "$root/kit/patches/wine-ntdll.patch" ]; then
   grep -Fq 'if (machine != X87_MACHINE_I386)' "$root/kit/patches/wine-ntdll.patch" || \
     fail "kit/patches/wine-ntdll.patch missing X87_MACHINE_I386 guard"
 fi
-echo "PASS  ntdll.so & battlenet/ntdll.so disassembly invariants (BO_QOS strictly opt-in in _macos_set_thread_qos & _start_thread, x87 0x14c guard, no _pipe2, Battle.net overlays)"
+if [ -f "$root/kit/patches/wine-ntdll-rosetta-hot-pages.patch" ]; then
+  for pneedle in rosetta_init_hot_pages rosetta_clear_hot_pages X87_JIT_HOT_PAGES SIL_ROSETTA_HOT_PAGES iterate_fragments_in_x86_interval_holding_lock; do
+    grep -Fq "$pneedle" "$root/kit/patches/wine-ntdll-rosetta-hot-pages.patch" || \
+      fail "kit/patches/wine-ntdll-rosetta-hot-pages.patch missing $pneedle"
+  done
+fi
+echo "PASS  ntdll.so & battlenet/ntdll.so disassembly invariants (BO_QOS strictly opt-in in _macos_set_thread_qos & _start_thread, x87 0x14c guard, Rosetta hot-pages + VA-clear, no _pipe2, Battle.net overlays)"
 
 # 3. Verify compiled-in feature strings on winecoreaudio.so, winebus.so, winemac.so
 LC_ALL=C grep -aFq 'SIL_COREAUDIO_HAL_PERIOD' "$kit/payload/x86_64-unix/winecoreaudio.so" || \
@@ -477,6 +487,7 @@ expected_baselines = {
     "ntdll.so": [
         "d3cbebc31c425a6edeb275f1fa1dc43af6db66af452febafb799e42a534bad6f",
         "d72f4350b1a9533fa772482e6734da57b4b5f611711d57994756a71fa0778715",
+        "2068ba701d0c64ec4a9a4304103380582487beaa8f6df4f98bee997c75623dfc",
     ],
     "winebus.so": [
         "b6790857a870c4fb717b048f9524e9754548c21ccd89a30c1b04a8c4d68b64da",

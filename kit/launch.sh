@@ -642,6 +642,7 @@ case "$game:$mode" in
       "$wine" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR /f > /dev/null 2>&1 || true
     fi
     for _pl_env in SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED SIL_WINEMAC_REGULAR_CONHOST SIL_WINEMAC_PRESERVE_HIDE_FOCUS \
+                   SIL_ROSETTA_HOT_PAGES X87_JIT_HOT_PAGES \
                    SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH; do
       if [ -n "${!_pl_env:-}" ]; then
         export "$_pl_env=${!_pl_env}"
@@ -743,9 +744,10 @@ case "$game:$mode" in
     [ -n "$dir" ] && [ -f "$dir/$s_exe" ] ||
       die "$s_name is not downloaded in Steam yet: press Download in the Steam Library, then Play"
     # A saved shortcut may run while Steam is still staging or updating BO3.
-    if [ "$s_id" = bo3 ] && [ "${STEAM_MOD_BO3:-}" = t7patch ]; then
+    if [ "$s_id" = bo3 ] && { [ "${STEAM_MOD_BO3:-}" = t7patch ] || [ "${STEAM_MOD_BO3:-}" = cleanops ]; }; then
+      bo3_mod_label="T7 Patch"; [ "${STEAM_MOD_BO3:-}" = cleanops ] && bo3_mod_label="Clean Ops"
       [ "$(bash "$kit/steam.sh" state "$s_app")" = installed ] ||
-        die "Wait for Steam to finish installing Black Ops III before starting T7 Patch."
+        die "Wait for Steam to finish installing Black Ops III before starting $bo3_mod_label."
     fi
     # Infinite Warfare with IW7-Mod chosen in its Fixes menu (STEAM_MOD_IW=iw7mod):
     # this Steam download through IW7-Mod, exactly as the IW7-Mod tab plays it
@@ -1111,14 +1113,16 @@ install_own_moltenvk \
   70afe20d589926bfa0cb25ddb9d48908e4669a320168fc1e0281231002d8b53a ||
   printf '%s\n' 'Warning: could not install the shader cache update (MoltenVK).' >&2
 # ntdll.so with the renamed SIL_ variables (the 0.9.x builds read the old ones),
-# 64-bit PE32+ x87sidecar exclusion (keeps x87sidecar strictly i386-only), and
-# opt-in BO_QOS (restoring v1.6.0 scheduling for v1.6.1..v1.6.5 engines)
+# 64-bit PE32+ x87sidecar exclusion (keeps x87sidecar strictly i386-only),
+# opt-in BO_QOS (restoring v1.6.0 scheduling for v1.6.1..v1.6.5 engines), and
+# Rosetta 2 hot-pages fix for Plutonium r5417+ Themida VM stalls (v1.6.8)
 install_own_engine_module ntdll.so \
   d3cbebc31c425a6edeb275f1fa1dc43af6db66af452febafb799e42a534bad6f \
   ecd38a1b1eb54e8626b02916dc0c8ad670f9c73d01b2c349d251469297e0d720 \
   d72f4350b1a9533fa772482e6734da57b4b5f611711d57994756a71fa0778715 \
   7d48fea8725d61f3fad9068e5693ee69f61680c961eafe6acf80b60501516531 \
-  8062ae779b0fa10f5913d0cff992ef69bd16243ae1f1c6789bc562147d713ca8 ||
+  8062ae779b0fa10f5913d0cff992ef69bd16243ae1f1c6789bc562147d713ca8 \
+  2068ba701d0c64ec4a9a4304103380582487beaa8f6df4f98bee997c75623dfc ||
   printf '%s\n' 'Warning: could not install the ntdll update.' >&2
 unset SIL_BATCH_SDL_STICKS SIL_BO1_BATCH_SWITCH_STICKS
 if [ "${SDL_STICKS:-${SWITCH_STICKS:-1}}" != 0 ] && { { [ "$t" != t5 ] && { [ "$t" != steam ] || [ "${s_id:-}" != bo1 ]; }; } || [ "${BO1_SWITCH_STICKS:-1}" != 0 ]; }; then
@@ -2243,7 +2247,7 @@ set_env __CX_UNIX_WINE_MAC_MOUSELOOK "$ml_mode"
 # SIL_WINEMAC_REGULAR_CONHOST=1, SIL_WINEMAC_PRESERVE_HIDE_FOCUS=0,
 # SDL_JOYSTICK_* HIDAPI/background-event settings for winedevice.exe,
 # SIL_MTLD3D_VBLANK_GUARD=0, SIL_MTLD3D_BG_PREWARM=0).
-for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_WMGL_OCCLUSION_GUARD SIL_FOCUS_LATENCY_CRITICAL SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED SIL_WINEMAC_REGULAR_CONHOST SIL_WINEMAC_PRESERVE_HIDE_FOCUS SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM SIL_CLASSIC_QOS SIL_CLASSIC_THREAD_QOS SIL_ROSETTA_EXCSRV_QOS SIL_CLASSIC_QOS_LOG; do
+for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_WMGL_OCCLUSION_GUARD SIL_FOCUS_LATENCY_CRITICAL SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED SIL_WINEMAC_REGULAR_CONHOST SIL_WINEMAC_PRESERVE_HIDE_FOCUS SIL_ROSETTA_HOT_PAGES X87_JIT_HOT_PAGES SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_SWITCH SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM SIL_CLASSIC_QOS SIL_CLASSIC_THREAD_QOS SIL_ROSETTA_EXCSRV_QOS SIL_CLASSIC_QOS_LOG; do
   _occ_cx="__CX_UNIX_${_occ_v}"
   if [ -n "${!_occ_v:-}" ]; then
     export "$_occ_v=${!_occ_v}"
@@ -3615,6 +3619,8 @@ if [ "$t" = steam ]; then
   [ -n "${c1p_ver:-}" ] && printf '%s\n' "Siliconium: COD1Plus $c1p_ver active (APFS clone: $dir)" >> "$log"
   if [ "${m_mod:-}" = t7patch ]; then
     printf 'Siliconium: T7 Patch %s prepared for %s\n' "$(awk 'NR==1 {print $2}' "$m_store/t7patch/files/t7patch.files")" "$s_exe" >> "$log"
+  elif [ "${m_mod:-}" = cleanops ] && [ -f "$dir/d3d11.dll" ]; then
+    printf 'Siliconium: Clean Ops %s prepared for %s (s_own=%s)\n' "$(steam_mod_pe_ver "$dir/d3d11.dll" 2>/dev/null || echo unknown)" "$s_exe" "${s_own:-0}" >> "$log"
   fi
   [ -n "${m2e_ver:-}" ] && printf '%s\n' "Siliconium: MW2 Enhanced $m2e_ver active${m_start:+ (combined with IW-Pad)}" >> "$log"
   [ -n "${m_iwpad_warn:-}" ] && { printf '%s\n' "Siliconium: $m_iwpad_warn" >> "$log"; printf '==> %s\n' "$m_iwpad_warn"; }
@@ -3848,9 +3854,12 @@ PY
   fi
   t7_failed=0 t7_attempt=1
   t7_check_until=
+  cleanops_dll_sha= cleanops_restart_waited=0
   if [ "${m_mod:-}" = t7patch ]; then
     t7_process_log="$steamdir/logs/gameprocess_log.txt"
     steam_t7patch_begin
+  elif [ "${m_mod:-}" = cleanops ] && [ -f "$dir/d3d11.dll" ]; then
+    cleanops_dll_sha=$(shasum -a 256 "$dir/d3d11.dll" 2>/dev/null | cut -d' ' -f1)
   fi
   if [ "${s_client:-}" = iw7mod ]; then
     printf '%s\n' 'Siliconium: Infinite Warfare via CB Launcher' >> "$log"
@@ -3965,7 +3974,7 @@ PY
   # the first time, at a low CPU load: up to 20 minutes)
   start_wait=720; [ "${s_client:-}" = iw7mod ] && start_wait=4800
   # Steam may need to finish installing the shared redistributables first.
-  [ "${m_mod:-}" != t7patch ] || start_wait=2400
+  if [ "${m_mod:-}" = t7patch ] || [ "${m_mod:-}" = cleanops ]; then start_wait=2400; fi
   i7_t0= i7_kb0=0 i7_last_kb=0 i7_last_msg=""
   if [ "${s_client:-}" = iw7mod ] && [ -d "$dir/iw7-mod" ]; then
     i7_kb0=$(du -sk "$dir/iw7-mod" 2>/dev/null | awk '{print $1}')
@@ -3981,6 +3990,9 @@ PY
       if [ "${m_mod:-}" = t7patch ]; then
         game_pid=$pid
         steam_t7patch_started
+        break 2
+      elif [ "${m_mod:-}" = cleanops ]; then
+        game_pid=$pid
         break 2
       fi
       cpu=$(ps -o %cpu= -p "$pid" 2>/dev/null | tr -d ' '); cpu=${cpu%%.*}
@@ -4072,7 +4084,7 @@ PY
   # copy iw-pad.log for diagnostics and fall back cleanly to pad-mapper.exe.
   iwpad_limit=${SIL_IWPAD_CHECK_LIMIT:-15}
   iwpad_poll_sec=${SIL_IWPAD_POLL_SEC:-2}
-  while [ -n "$(game_pids "$s_exe")" ] || steam_t7patch_retry; do
+  while [ -n "$(game_pids "$s_exe")" ] || steam_t7patch_retry || steam_cleanops_restarting; do
     if [ -n "$t7_check_until" ] && [ "$SECONDS" -le "$t7_check_until" ]; then
       steam_t7patch_check_crash
     fi

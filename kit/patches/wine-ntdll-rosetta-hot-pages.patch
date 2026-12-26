@@ -1,0 +1,718 @@
+ntdll: Leave hot Rosetta 2 mixed code+data pages writable (ROSilicon PR #43)
+
+On Apple Silicon macOS, Rosetta 2 write-protects every 4 KB page once it has
+translated code from it and drops all translations on any write to that page.
+Protected binaries (such as Themida VM handlers in Plutonium r5417) keep
+mutable VM context in the same 4 KB page as VM handler code, turning every
+VM state write into a ~24 us hardware fault + full page retranslation storm.
+
+Adapted from victormlourenco/ROSilicon PR #43
+(Packaging/WineRuntime/patches/0012-ntdll-leave-hot-rosetta-pages-writable.patch,
+LGPL-2.1-or-later) with two Siliconium additions:
+  1. rosetta_clear_hot_pages() called from virtual.c (unmap_area / decommit_pages)
+     to zero hot/count (preserving linear-probe keys) on VA release/decommit so
+     reused VAs start write-protected for genuine SMC detection.
+  2. SIL_ROSETTA_HOT_PAGES=0 opt-out alongside upstream X87_JIT_HOT_PAGES=0/<N>.
+
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -55,6 +55,7 @@
+ 	unix/loadorder.c \
+ 	unix/process.c \
+ 	unix/registry.c \
++	unix/rosetta.c \
+ 	unix/security.c \
+ 	unix/serial.c \
+ 	unix/server.c \
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2626,6 +2626,10 @@
+     if (!getenv( "WINELOADERNOEXEC" ) || argc <= 1) check_command_line( argc, argv );
+     unsetenv( "WINELOADERNOEXEC" );
+ 
++#if defined(__APPLE__) && defined(__x86_64__)
++    rosetta_init_hot_pages();
++#endif
++
+ #ifdef RLIMIT_NOFILE
+     set_max_limit( RLIMIT_NOFILE );
+ #endif
+--- /dev/null
++++ b/dlls/ntdll/unix/rosetta.c
+@@ -0,0 +1,609 @@
++/*
++ * Keep Rosetta from retranslating pages that mix code and data
++ *
++ * Adapted from victormlourenco/ROSilicon PR #43
++ * (Packaging/WineRuntime/patches/0012-ntdll-leave-hot-rosetta-pages-writable.patch),
++ * with Siliconium VA-unmap clearing (rosetta_clear_hot_pages) and SIL_ROSETTA_HOT_PAGES
++ * opt-out support.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Rosetta write-protects a page once it has translated code from it, and on a
++ * write drops every translation of the page, whether or not the bytes written
++ * were code. Some protected programs keep the registers of a virtual machine
++ * in the page of its own handlers, so nearly every instruction of it costs a
++ * fault and a retranslation, and the program looks hung.
++ *
++ * So the Rosetta runtime mapped in this process is patched, unless
++ * X87_JIT_HOT_PAGES=0 or SIL_ROSETTA_HOT_PAGES=0. Its write-fault path then
++ * counts, per page, the faults that touched no translated code, and past the
++ * threshold the page is left writable. A write that did reach translated code
++ * starts the count of its page over. Code rewritten in a page already left
++ * writable keeps running its old translation until unmapped or flushed.
++ *
++ * X87_JIT_HOT_PAGES set to a number above 1 replaces the threshold. The name is
++ * that of the x87sidecar option this started as; when a sidecar that has it has
++ * already installed it, nothing is done here.
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#if defined(__APPLE__) && defined(__x86_64__)
++
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/sysctl.h>
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++#include <mach-o/loader.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "unix_private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(rosetta);
++
++#ifndef MAP_TRANSLATED_ALLOW_EXECUTE
++#define MAP_TRANSLATED_ALLOW_EXECUTE 0x20000
++#endif
++
++#define DEFAULT_THRESHOLD 4096
++#define TABLE_ENTRIES     16384  /* hard-coded in the blob */
++#define PATCH_PAGE        0x1000
++
++static const char runtime_path[] = "/usr/libexec/rosetta/runtime";
++
++/* one per page of the program, filled in by the blob */
++struct hot_page
++{
++    uint64_t page;
++    uint32_t count, hot, resets, faults, last_address, last_fragment;
++};
++static struct hot_page hot_pages[TABLE_ENTRIES];
++static BOOL hot_pages_installed;
++
++/* start of the blob, filled in with what was located */
++struct blob_header
++{
++    uint64_t table, threshold, mprotect, iterate, tree;
++    uint32_t fragment_base, fragment_size;
++};
++
++/* arm64 code, assembled from ROSilicon's tools/wine-runtime/hot-pages/hot_pages.s */
++#define FAULT_HOOK   0x7c
++#define PROTECT_HOOK 0x17c
++static const uint32_t blob_code[] =
++{
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x58FFFE8C, 0xD34C6669, 0xD288000A, 0x8B09158B,
++    0xF940016E, 0xEB1301DF, 0x54000140, 0xB40000EE, 0x91000529, 0x92403529, 0xF100054A, 0x54FFFF01,
++    0xD280000B, 0xD65F03C0, 0x3400006D, 0xF9000173, 0xD65F03C0, 0xD280000B, 0xD65F03C0, 0xAA1B03E1,
++    0xA9BC7BFD, 0xA90157F3, 0xF9001BE1, 0x9274CC33, 0x5280002D, 0x97FFFFE7, 0xB40003AB, 0xAA0B03F5,
++    0xB9400EAC, 0x3500034C, 0xB94016AC, 0x1100058C, 0xB90016AC, 0xA9027FE1, 0x52800003, 0x94000019,
++    0x52800023, 0x94000017, 0xF94017EC, 0xB500014C, 0xB9400AAC, 0x1100058C, 0xB9000AAC, 0x58FFF96D,
++    0xEB0D019F, 0x54000143, 0x5280002C, 0xB9000EAC, 0x14000007, 0xB9000ABF, 0xB94012AD, 0x110005AD,
++    0xB90012AD, 0xB94033ED, 0x290332AD, 0xF9401BE1, 0x9274CC21, 0xA94157F3, 0xA8C47BFD, 0xD65F03C0,
++    0x58FFF800, 0xAA1303E1, 0x91400662, 0x10000084, 0x910083E5, 0x58FFF730, 0xD61F0200, 0xF9400002,
++    0x18FFF746, 0xF8666823, 0x18FFF726, 0xB8666824, 0x8B040064, 0x91008045, 0xEB05007F, 0x540000C2,
++    0xEB04005F, 0x54000082, 0xF9000403, 0x52800000, 0xD65F03C0, 0x52800020, 0xD65F03C0, 0xA9BE7BFD,
++    0xA90153F3, 0xAA0003F3, 0x8B010014, 0xEB14027F, 0x540001E2, 0x5280000D, 0x97FFFFA6, 0xB400008B,
++    0xB9400D6C, 0x7100059F, 0x540000E0, 0xAA1303E0, 0xD2820001, 0x528000A2, 0x58FFF2D0, 0xD63F0200,
++    0x350000A1, 0x91400673, 0x17FFFFF1, 0xD2800000, 0xD2800001, 0xA94153F3, 0xA8C27BFD, 0xD65F03C0,
++};
++
++/* file offsets in the runtime, which are also offsets from its live base */
++struct sites
++{
++    uint64_t mprotect;        /* the svc wrapper, error flag in w1 */
++    uint64_t iterate;         /* iterate_fragments_in_x86_interval_holding_lock */
++    uint64_t tree;            /* the tree the fault path hands it */
++    uint32_t fragment_base;   /* offset of a fragment's x86 address */
++    uint32_t fragment_size;   /* offset of its x86 size */
++    uint64_t fault;           /* "and x1, xN, #~0xfff" in the write-fault path */
++    uint32_t fault_reg;       /* that xN: the address written to */
++    uint64_t protects[4];     /* "bl mprotect" making a page r-x */
++    unsigned int nb_protects;
++    uint64_t cave;            /* zero padding at the end of __TEXT */
++};
++
++struct image
++{
++    const uint8_t *data;
++    uint64_t size;
++    uint64_t text, text_end;        /* __TEXT,__text */
++    uint64_t strings, strings_end;  /* __TEXT,__cstring */
++    uint64_t padding, padding_end;  /* last __TEXT section .. __TEXT end */
++};
++
++#define INSN_RET         0xd65f03c0
++#define INSN_MOVZ_W(r,v) (0x52800000u | ((v) << 5) | (r))
++#define IS_BL(insn)      (((insn) & 0xfc000000) == 0x94000000)
++
++static uint32_t insn_at( const struct image *img, uint64_t off )
++{
++    uint32_t ret = 0;
++    if (off >= img->text && off + 4 <= img->text_end) memcpy( &ret, img->data + off, sizeof(ret) );
++    return ret;
++}
++
++/* target of the bl at off, or 0 */
++static uint64_t call_at( const struct image *img, uint64_t off )
++{
++    uint32_t insn = insn_at( img, off );
++
++    if (!IS_BL( insn )) return 0;
++    return off + (int64_t)((int32_t)(insn << 6) >> 6) * 4;
++}
++
++static int64_t adr_imm( uint32_t insn )
++{
++    uint32_t raw = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 3);
++    return (int32_t)(raw << 11) >> 11;
++}
++
++/* address the instruction at off finishes putting in a register: an adr, or an
++ * add whose adrp is right before it; 0 for anything else */
++static uint64_t address_at( const struct image *img, uint64_t off )
++{
++    uint32_t insn = insn_at( img, off ), page = insn_at( img, off - 4 );
++
++    if ((insn & 0x9f000000) == 0x10000000) return off + adr_imm( insn );
++    if ((insn & 0xffc00000) != 0x91000000 || (page & 0x9f000000) != 0x90000000 ||
++        (page & 31) != ((insn >> 5) & 31))
++        return 0;
++    return ((off - 4) & ~0xfffull) + adr_imm( page ) * 4096 + ((insn >> 10) & 0xfff);
++}
++
++/* target of the next call after off if it is made with w3 = half, or 0 */
++static uint64_t call_with_half( const struct image *img, uint64_t off, uint32_t half, uint64_t *at )
++{
++    BOOL set = FALSE;
++    uint64_t o;
++
++    for (o = off + 4; o <= off + 6 * 4; o += 4)
++    {
++        uint32_t insn = insn_at( img, o );
++        if (insn == INSN_MOVZ_W( 3, half )) set = TRUE;
++        if (IS_BL( insn ))
++        {
++            *at = o;
++            return set ? call_at( img, o ) : 0;
++        }
++    }
++    return 0;
++}
++
++/* Find the sites by structure, never by offset. Every step has to match, and
++ * match once. Returns NULL on success, or the step that failed. */
++static const char *locate_sites( const struct image *img, struct sites *s )
++{
++    static const char name[] = "\0iterate_fragments_in_x86_interval_holding_lock";
++    uint64_t o, p, i, at, at2, name_pos, reference = 0, invalidate = 0, walk = 0;
++    BOOL picks_half = FALSE, calls_back = FALSE, restores = FALSE;
++    const uint8_t *hit;
++
++    memset( s, 0, sizeof(*s) );
++
++    /* mov x16, #74; svc #0x80; cset x1, hs; ret */
++    for (o = img->text; o + 16 <= img->text_end; o += 4)
++    {
++        if (insn_at( img, o ) != 0xd2800950 || insn_at( img, o + 4 ) != 0xd4001001 ||
++            insn_at( img, o + 8 ) != 0x9a9f37e1 || insn_at( img, o + 12 ) != INSN_RET)
++            continue;
++        if (s->mprotect) return "mprotect wrapper, more than one";
++        s->mprotect = o;
++    }
++    if (!s->mprotect) return "mprotect wrapper";
++
++    /* The walk names itself in its assert. Its start is the closest address
++     * before that reference which something calls. */
++    if (!(hit = memmem( img->data + img->strings, img->strings_end - img->strings, name, sizeof(name) )))
++        return "fragment walk, name";
++    name_pos = hit - img->data + 1;
++    for (o = img->text + 4; o < img->text_end && !reference; o += 4)
++        if (address_at( img, o ) == name_pos) reference = o;
++    for (o = img->text; o < img->text_end; o += 4)
++    {
++        uint64_t target = call_at( img, o );
++        if (target >= img->text && target < reference && target > s->iterate) s->iterate = target;
++    }
++    if (!reference || !s->iterate || reference - s->iterate > 0x400) return "fragment walk";
++
++    /* In it: w3 picks the tree half (cmp w3, #0), a fragment's end is computed
++     * as ldr xB, [xF, #base]; ldr wE, [xF, #size]; add xE, xB, xE (always with
++     * the same offsets), and the callback's w0 says whether to go on. */
++    for (o = s->iterate; o < reference; o += 4)
++    {
++        uint32_t a = insn_at( img, o ), b = insn_at( img, o + 4 ), c = insn_at( img, o + 8 );
++        uint32_t base, size;
++
++        if (a == 0x7100007f) picks_half = TRUE;
++        if ((a & 0xfffffc1f) == 0xd63f0000)  /* blr */
++            for (i = 4; i <= 12; i += 4)     /* tb(n)z w0, #0 */
++                if ((insn_at( img, o + i ) & 0xfef8001f) == 0x36000000) calls_back = TRUE;
++        if ((a & 0xffc00000) != 0xf9400000 || (b & 0xffc00000) != 0xb9400000 ||
++            ((a >> 5) & 31) != ((b >> 5) & 31) ||
++            (c & 0xfffffc00) != (0x8b000000 | ((b & 31) << 16)) || ((c >> 5) & 31) != (a & 31))
++            continue;
++        base = ((a >> 10) & 0xfff) * 8;
++        size = ((b >> 10) & 0xfff) * 4;
++        if (s->fragment_size && (base != s->fragment_base || size != s->fragment_size))
++            return "fragment layout, ambiguous";
++        s->fragment_base = base;
++        s->fragment_size = size;
++    }
++    if (!picks_half || !calls_back) return "fragment walk, calling convention";
++    if (!s->fragment_base || !s->fragment_size) return "fragment layout";
++
++    /* The write-fault path: and x1, xN, #~0xfff, then the same function called
++     * with w3 = 0 and, after another "and x1, xN", with w3 = 1. */
++    for (o = img->text; o < img->text_end; o += 4)
++    {
++        uint32_t insn = insn_at( img, o ), reg = (insn >> 5) & 31;
++        uint64_t first;
++
++        if ((insn & 0xfffffc1f) != 0x9274cc01) continue;
++        if (reg < 19 || reg > 28) continue;  /* must survive the calls */
++        if (!(first = call_with_half( img, o, 0, &at ))) continue;
++        for (p = at + 4; p <= at + 4 * 4; p += 4)
++        {
++            if (insn_at( img, p ) != insn || call_with_half( img, p, 1, &at2 ) != first) continue;
++            if (s->fault) return "write-fault path, more than one";
++            s->fault = o;
++            s->fault_reg = reg;
++            invalidate = first;
++        }
++    }
++    if (!s->fault) return "write-fault path";
++
++    /* It ends by making the page writable again. */
++    for (o = s->fault; o < s->fault + 0x200; o += 4)
++        if (call_at( img, o ) == s->mprotect && insn_at( img, o - 4 ) == INSN_MOVZ_W( 2, 7 ))
++            restores = TRUE;
++    if (!restores) return "write-fault path, mprotect";
++
++    /* The function it calls hands the walk the tree in x0, and w3 untouched. */
++    for (o = invalidate; o < invalidate + 0x100 && !walk; o += 4)
++    {
++        uint32_t insn = insn_at( img, o );
++
++        if (call_at( img, o )) walk = o;
++        else if (insn == INSN_RET || insn == INSN_MOVZ_W( 3, 0 ) || insn == INSN_MOVZ_W( 3, 1 ) ||
++                 (insn & 0xffe0ffff) == 0x2a0003e3)  /* mov w3, wM */
++            break;
++        else if (!(insn & 31) && address_at( img, o )) s->tree = address_at( img, o );
++    }
++    if (!walk || call_at( img, walk ) != s->iterate || s->tree < img->padding_end ||
++        s->tree >= img->padding_end + 0x400000 || (s->tree & 7))
++        return "fragment tree";
++
++    /* Pages are made r-x only on their way to being translated: one function,
++     * each call with a constant w2 = 5 and its failure branched on. The other
++     * callers restore a page (w2 = 7) or pass on what the guest asked for (mov
++     * w2 or x2, xM). A call that is none of these may be one more way to protect
++     * a page, so it is not passed over. */
++    for (o = img->text + 4; o < img->text_end; o += 4)
++    {
++        uint32_t protection = 0;
++
++        if (call_at( img, o ) != s->mprotect) continue;
++        for (i = 4; i <= 12 && !protection; i += 4)
++        {
++            uint32_t insn = insn_at( img, o - i );
++            if (insn == INSN_MOVZ_W( 2, 5 ) || insn == INSN_MOVZ_W( 2, 7 ) ||
++                (insn & 0x7fe0ffff) == 0x2a0003e2)
++                protection = insn;
++        }
++        if (!protection) return "page protection, unknown caller";
++        if (protection != INSN_MOVZ_W( 2, 5 )) continue;
++        if ((insn_at( img, o + 4 ) & 0xfef8001f) != 0x36000001)  /* tb(n)z w1, #0 */
++            return "page protection, result";
++        if (s->nb_protects == ARRAY_SIZE( s->protects )) return "page protection, too many";
++        s->protects[s->nb_protects++] = o;
++    }
++    if (!s->nb_protects || s->protects[s->nb_protects - 1] - s->protects[0] > 0x400)
++        return "page protection";
++
++    /* Room for the hooks: the last whole page of padding, all zero. */
++    if (sizeof(blob_code) > img->padding_end - img->padding) return "free space";
++    s->cave = (img->padding_end - sizeof(blob_code)) & ~0xfffull;
++    if (s->cave < img->padding) return "free space";
++    for (i = 0; i < sizeof(blob_code); i++) if (img->data[s->cave + i]) return "free space";
++    return NULL;
++}
++
++/* fill in the ranges from the Mach-O header */
++static BOOL parse_image( struct image *img )
++{
++    const struct mach_header_64 *hdr = (const void *)img->data;
++    const struct load_command *cmd = (const void *)(hdr + 1);
++    const uint8_t *end;
++    uint32_t i, j;
++
++    if (img->size < sizeof(*hdr) || hdr->magic != MH_MAGIC_64 || hdr->cputype != CPU_TYPE_ARM64) return FALSE;
++    if (hdr->sizeofcmds > img->size - sizeof(*hdr)) return FALSE;
++    end = (const uint8_t *)cmd + hdr->sizeofcmds;
++
++    for (i = 0; i < hdr->ncmds; i++, cmd = (const void *)((const uint8_t *)cmd + cmd->cmdsize))
++    {
++        const struct segment_command_64 *seg = (const void *)cmd;
++        const struct section_64 *sec = (const void *)(seg + 1);
++
++        if ((size_t)(end - (const uint8_t *)cmd) < sizeof(*cmd) || cmd->cmdsize < sizeof(*cmd) ||
++            cmd->cmdsize > (size_t)(end - (const uint8_t *)cmd))
++            return FALSE;
++        if (cmd->cmd != LC_SEGMENT_64) continue;
++        if (cmd->cmdsize < sizeof(*seg) || seg->nsects > (cmd->cmdsize - sizeof(*seg)) / sizeof(*sec)) return FALSE;
++        if (strncmp( seg->segname, "__TEXT", 16 )) continue;
++        if (seg->vmaddr || seg->fileoff || seg->filesize != seg->vmsize || seg->filesize > img->size) return FALSE;
++
++        img->padding_end = seg->vmsize;
++        for (j = 0; j < seg->nsects; j++)
++        {
++            if (sec[j].offset != sec[j].addr || sec[j].addr > seg->vmsize ||
++                sec[j].size > seg->vmsize - sec[j].addr)
++                return FALSE;
++            img->padding = max( img->padding, sec[j].addr + sec[j].size );
++            if (!strncmp( sec[j].sectname, "__text", 16 ))
++            {
++                img->text = sec[j].addr;
++                img->text_end = sec[j].addr + sec[j].size;
++            }
++            else if (!strncmp( sec[j].sectname, "__cstring", 16 ))
++            {
++                img->strings = sec[j].addr;
++                img->strings_end = sec[j].addr + sec[j].size;
++            }
++        }
++        return img->text < img->text_end && img->strings < img->strings_end;
++    }
++    return FALSE;
++}
++
++static BOOL read_live( uint64_t addr, void *buffer, size_t size )
++{
++    mach_vm_size_t got = 0;
++    return !mach_vm_read_overwrite( mach_task_self(), addr, size, (mach_vm_address_t)buffer, &got ) && got == size;
++}
++
++static BOOL live_matches( const struct image *img, uint64_t base, uint64_t off, size_t size )
++{
++    uint8_t buffer[PATCH_PAGE];
++    return read_live( base + off, buffer, size ) && !memcmp( buffer, img->data + off, size );
++}
++
++/* the executable mapping that starts with the same header as the file; img
++ * itself is mapped too, but only for reading. Its size says nothing: an x87
++ * hook that patched the runtime has split the mapping. */
++static uint64_t find_live_runtime( const struct image *img )
++{
++    mach_vm_address_t addr = 0;
++    mach_vm_size_t size = 0;
++
++    for (;; addr += size)
++    {
++        vm_region_basic_info_data_64_t info;
++        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++        mach_port_t object = MACH_PORT_NULL;
++
++        if (mach_vm_region( mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
++                            (vm_region_info_t)&info, &count, &object ))
++            return 0;
++        if ((info.protection & VM_PROT_EXECUTE) && size >= 0x400 && live_matches( img, addr, 0, 0x400 ))
++            return addr;
++    }
++}
++
++/* Replace part of one page of the runtime. This process is running on that very
++ * code, so the page can never be without execute permission, or be half written:
++ * a patched copy is prepared elsewhere, then mapped over it in a single step.
++ * Without MAP_TRANSLATED_ALLOW_EXECUTE the kernel would not let a translated
++ * process run arm64 code from it. */
++static kern_return_t patch_runtime( uint64_t addr, const void *data, size_t size )
++{
++    mach_vm_address_t target = addr & ~(uint64_t)(PATCH_PAGE - 1);
++    vm_machine_attribute_val_t flush = MATTR_VAL_ICACHE_FLUSH;
++    vm_prot_t cur, max;
++    kern_return_t kr;
++    char *ptr;
++    mach_vm_address_t copy;
++
++    ptr = mmap( NULL, PATCH_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_TRANSLATED_ALLOW_EXECUTE, -1, 0 );
++    if (ptr == MAP_FAILED) return KERN_NO_SPACE;
++    copy = (uintptr_t)ptr;
++    if (!read_live( target, ptr, PATCH_PAGE )) kr = KERN_INVALID_ADDRESS;
++    else
++    {
++        memcpy( ptr + (addr - target), data, size );
++        kr = mach_vm_protect( mach_task_self(), copy, PATCH_PAGE, FALSE, VM_PROT_READ | VM_PROT_EXECUTE );
++        if (!kr) mach_vm_machine_attribute( mach_task_self(), copy, PATCH_PAGE, MATTR_CACHE, &flush );
++        if (!kr) kr = mach_vm_remap( mach_task_self(), &target, PATCH_PAGE, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
++                                     mach_task_self(), copy, FALSE, &cur, &max, VM_INHERIT_COPY );
++        flush = MATTR_VAL_ICACHE_FLUSH;
++        if (!kr) mach_vm_machine_attribute( mach_task_self(), target, PATCH_PAGE, MATTR_CACHE, &flush );
++    }
++    munmap( ptr, PATCH_PAGE );
++    return kr;
++}
++
++static kern_return_t patch_call( uint64_t base, uint64_t site, uint64_t target )
++{
++    uint32_t insn = 0x94000000 | ((uint32_t)((int64_t)(target - site) >> 2) & 0x03ffffff);
++    return patch_runtime( base + site, &insn, sizeof(insn) );
++}
++
++static void install( const struct image *img, uint64_t threshold )
++{
++    uint32_t blob[ARRAY_SIZE( blob_code )], insn;
++    struct blob_header header;
++    struct sites s;
++    const char *failed;
++    kern_return_t kr;
++    uint64_t base;
++    unsigned int i;
++    BOOL expected;
++
++    if ((failed = locate_sites( img, &s )))
++    {
++        ERR( "hot pages: not recognized in this Rosetta (%s), left off\n", failed );
++        return;
++    }
++    if (!(base = find_live_runtime( img )))
++    {
++        ERR( "hot pages: Rosetta runtime not found, left off\n" );
++        return;
++    }
++    if (read_live( base + s.fault, &insn, sizeof(insn) ) && IS_BL( insn ))
++    {
++        TRACE( "already installed\n" );
++        return;
++    }
++    /* what was found on disk has to be what is running */
++    expected = live_matches( img, base, s.cave, sizeof(blob) ) &&
++               live_matches( img, base, s.mprotect, 16 ) &&
++               live_matches( img, base, s.iterate, 0x100 ) &&
++               live_matches( img, base, s.fault, 0x80 );
++    for (i = 0; i < s.nb_protects; i++) expected = expected && live_matches( img, base, s.protects[i] - 12, 20 );
++    if (!expected || (uintptr_t)hot_pages >> 32 == 0)
++    {
++        ERR( "hot pages: unexpected code in the Rosetta runtime, left off\n" );
++        return;
++    }
++
++    header.table         = (uintptr_t)hot_pages;
++    header.threshold     = threshold;
++    header.mprotect      = base + s.mprotect;
++    header.iterate       = base + s.iterate;
++    header.tree          = base + s.tree;
++    header.fragment_base = s.fragment_base;
++    header.fragment_size = s.fragment_size;
++    memcpy( blob, blob_code, sizeof(blob) );
++    memcpy( blob, &header, sizeof(header) );
++    /* mov x1, xN: the register this build keeps the faulting address in */
++    blob[FAULT_HOOK / 4] = 0xaa0003e1 | (s.fault_reg << 16);
++
++    kr = patch_runtime( base + s.cave, blob, sizeof(blob) );
++    for (i = 0; !kr && i < s.nb_protects; i++) kr = patch_call( base, s.protects[i], s.cave + PROTECT_HOOK );
++    /* last: it is what marks pages, so the others are in place by then */
++    if (!kr) kr = patch_call( base, s.fault, s.cave + FAULT_HOOK );
++    if (kr) ERR( "hot pages: failed to patch the Rosetta runtime, error %#x\n", kr );
++    else
++    {
++        hot_pages_installed = TRUE;
++        TRACE( "installed, threshold %llu, table %p\n", (unsigned long long)threshold, hot_pages );
++    }
++}
++
++/***********************************************************************
++ *           rosetta_clear_hot_pages
++ *
++ * Clear hot/count state for 4 KB pages in [base, base + size) after
++ * Wine unmaps or decommits a VA range, so a future mapping that reuses
++ * the same VA starts write-protected for genuine SMC detection.
++ * Keeps entry->page intact so open-addressed probe chains never break.
++ * Caller holds virtual_mutex (range is already unmapped / PROT_NONE).
++ */
++void rosetta_clear_hot_pages( const void *base, size_t size )
++{
++    uint64_t lo, hi, p;
++    unsigned int i;
++
++    if (!hot_pages_installed || !size) return;
++
++    lo = (uintptr_t)base & ~(uint64_t)(PATCH_PAGE - 1);
++    hi = ((uintptr_t)base + size + PATCH_PAGE - 1) & ~(uint64_t)(PATCH_PAGE - 1);
++    if (hi <= lo) return;
++
++    if ((hi - lo) <= (uint64_t)512 * PATCH_PAGE)
++    {
++        for (p = lo; p < hi; p += PATCH_PAGE)
++        {
++            unsigned int idx = (unsigned int)((p >> 12) & (TABLE_ENTRIES - 1));
++            for (i = 0; i < TABLE_ENTRIES; i++)
++            {
++                uint64_t slot_page = __atomic_load_n( &hot_pages[idx].page, __ATOMIC_ACQUIRE );
++                if (!slot_page) break;
++                if (slot_page == p)
++                {
++                    __atomic_store_n( &hot_pages[idx].hot, 0, __ATOMIC_RELEASE );
++                    __atomic_store_n( &hot_pages[idx].count, 0, __ATOMIC_RELEASE );
++                    break;
++                }
++                idx = (idx + 1) & (TABLE_ENTRIES - 1);
++            }
++        }
++        return;
++    }
++
++    for (i = 0; i < TABLE_ENTRIES; i++)
++    {
++        uint64_t slot_page = __atomic_load_n( &hot_pages[i].page, __ATOMIC_ACQUIRE );
++        if (slot_page >= lo && slot_page < hi)
++        {
++            __atomic_store_n( &hot_pages[i].hot, 0, __ATOMIC_RELEASE );
++            __atomic_store_n( &hot_pages[i].count, 0, __ATOMIC_RELEASE );
++        }
++    }
++}
++
++/***********************************************************************
++ *           rosetta_init_hot_pages
++ *
++ * Has to be called while the process has a single thread.
++ */
++void rosetta_init_hot_pages(void)
++{
++    const char *env = getenv( "X87_JIT_HOT_PAGES" );
++    const char *sil = getenv( "SIL_ROSETTA_HOT_PAGES" );
++    struct image img = { 0 };
++    int fd, translated = 0;
++    size_t len = sizeof(translated);
++    uint64_t threshold = 0;
++    struct stat st;
++    void *data;
++
++    if ((env && !strcmp( env, "0" )) || (sil && !strcmp( sil, "0" ))) return;
++    if (sysctlbyname( "sysctl.proc_translated", &translated, &len, NULL, 0 ) || !translated) return;
++    if (env) threshold = strtoull( env, NULL, 10 );
++    if (threshold <= 1) threshold = DEFAULT_THRESHOLD;
++
++    if ((fd = open( runtime_path, O_RDONLY | O_CLOEXEC )) == -1)
++    {
++        ERR( "hot pages: cannot open %s, left off\n", runtime_path );
++        return;
++    }
++    if (!fstat( fd, &st ) && (data = mmap( NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0 )) != MAP_FAILED)
++    {
++        img.data = data;
++        img.size = st.st_size;
++        if (parse_image( &img )) install( &img, threshold );
++        else ERR( "hot pages: unexpected layout of %s, left off\n", runtime_path );
++        munmap( data, st.st_size );
++    }
++    close( fd );
++}
++
++#endif  /* __APPLE__ && __x86_64__ */
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -218,6 +218,10 @@
+ extern void x87_sidecar_exec( char **argv, unsigned short machine, const char *image_path );
+ extern void x87_sidecar_handshake(void);
+ extern void macos_set_thread_qos(void);
++#ifdef __x86_64__
++extern void rosetta_init_hot_pages(void);
++extern void rosetta_clear_hot_pages( const void *base, size_t size );
++#endif
+ #endif
+ extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info, const char *image_path );
+ extern NTSTATUS load_builtin( const struct pe_image_info *image_info, UNICODE_STRING *nt_name,
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1702,12 +1702,20 @@
+ static void unmap_area( void *start, size_t size )
+ {
+     struct reserved_area *area;
+-    void *end;
++    void *orig_start = start, *end;
++    size_t orig_size;
+ 
+     assert( !((UINT_PTR)start & host_page_mask) );
+     size = ROUND_SIZE( 0, size, host_page_mask );
++    orig_size = size;
+ 
+-    if (!(size = unmap_area_above_user_limit( start, size ))) return;
++    if (!(size = unmap_area_above_user_limit( start, size )))
++    {
++#if defined(__APPLE__) && defined(__x86_64__)
++        rosetta_clear_hot_pages( orig_start, orig_size );
++#endif
++        return;
++    }
+ 
+     end = (char *)start + size;
+ 
+@@ -1726,12 +1734,18 @@
+         if (area_end >= end)
+         {
+             anon_mmap_fixed( start, (char *)end - (char *)start, PROT_NONE, MAP_NORESERVE );
++#if defined(__APPLE__) && defined(__x86_64__)
++            rosetta_clear_hot_pages( orig_start, orig_size );
++#endif
+             return;
+         }
+         anon_mmap_fixed( start, (char *)area_end - (char *)start, PROT_NONE, MAP_NORESERVE );
+         start = area_end;
+     }
+     munmap( start, (char *)end - (char *)start );
++#if defined(__APPLE__) && defined(__x86_64__)
++    rosetta_clear_hot_pages( orig_start, orig_size );
++#endif
+ }
+ 
+ 
+@@ -2477,6 +2491,9 @@
+     else host_end = ROUND_ADDR( base + size, host_page_mask );
+ 
+     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
++#if defined(__APPLE__) && defined(__x86_64__)
++    rosetta_clear_hot_pages( base, size );
++#endif
+     set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
+     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
+     return STATUS_SUCCESS;

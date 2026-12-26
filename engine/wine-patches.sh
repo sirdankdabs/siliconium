@@ -7,7 +7,7 @@ series=(
   coreaudio-bo1-period coreaudio-bo1-steam coreaudio-all-period
   coreaudio-bo7-capture-ring
   dsound-sse2-mixer
-  ntdll ntdll-hide-wine-exports ntdll-steamwebhelper ntdll-pipe2
+  ntdll ntdll-hide-wine-exports ntdll-steamwebhelper ntdll-pipe2 ntdll-rosetta-hot-pages
   battlenet/wine-win32u-memory-size
   windowscodecs-64bpprgba winebus-sdl-sticks winebus-vibration winegstreamer-nv12
   winemac-mouselook winemac-transparent-cursor winemac-game-presentation
