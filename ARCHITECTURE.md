@@ -1,6 +1,6 @@
 # Siliconium - architecture
 
-State: `main` = `1.7.0` (`app/VERSION` `1.7.0`, `kit/VERSION` `0.9.3`, across all 26 supported Call of Duty titles: Plutonium, IW4X, CoD4X, BOIII/Ezz, Steam Library, Battle.net, Your Own Game Files, Call of Duty 3 PS2, and Direct3D 12 GPTK 4 / Wine 12 ARM64 CrossArchitecture titles).
+State: `main` = `1.7.1` (`app/VERSION` `1.7.1`, `kit/VERSION` `0.9.3`, across all 26 supported Call of Duty titles: Plutonium, IW4X, CoD4X, BOIII/Ezz, Steam Library, Battle.net, Your Own Game Files, Call of Duty 3 PS2, and Direct3D 12 GPTK 4 / Wine 12 ARM64 CrossArchitecture titles).
 
 ## 1. Pieces
 

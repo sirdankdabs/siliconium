@@ -38,4 +38,10 @@ coldwar_exit_reason 29 "$dir/latest.log" | grep -q '0xC000001D'
 coldwar_exit_reason 99 "$dir/latest.log" | grep -q 'code 99'
 echo "could not start CrossArchitecture" > "$dir/latest.log"
 coldwar_exit_reason 1 "$dir/latest.log" | grep -q 'GPTK 4 import'
+echo "2026-12-26T21:19:42 Cold War Steam applaunch timed out waiting for BlackOpsColdWar.exe" > "$dir/latest.log"
+coldwar_exit_reason 67 "$dir/latest.log" | grep -q 'Steam did not start BlackOpsColdWar.exe'
+echo "2026-12-26T21:19:42 Cold War Steam applaunch timed out waiting for user confirmation in Steam (EULA/ShowInterstitials)" > "$dir/latest.log"
+coldwar_exit_reason 67 "$dir/latest.log" | grep -q 'EULA'
+echo "2026-12-26T21:19:42 Cold War Steam applaunch failed: LaunchApp failed with AppError_29" > "$dir/latest.log"
+coldwar_exit_reason 67 "$dir/latest.log" | grep -q 'free disk space'
 echo "Cold War recovery and process checks passed."

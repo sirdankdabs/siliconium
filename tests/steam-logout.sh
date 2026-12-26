@@ -35,12 +35,24 @@ cat > "$fakebin/ps" <<'EOF'
 if [ -e "$SIL_HOME/fail-ps" ]; then
   exit 1
 fi
+if [ "${1:-}" = "-p" ] && [ "${3:-}" = "-o" ] && [ "${4:-}" = "stat=" ]; then
+  pid=${2:-}
+  if [ "$pid" = "4322" ] && [ -e "$SIL_HOME/helper-zombie" ]; then
+    echo "Z+"
+    exit 0
+  fi
+  if [ "$pid" = "4322" ] && [ -e "$SIL_HOME/helper-exiting" ]; then
+    echo "SE"
+    exit 0
+  fi
+  exit 0
+fi
 if [ -f "$SIL_HOME/helper-polls" ]; then
   n=$(cat "$SIL_HOME/helper-polls")
   n=$((n + 1))
   printf '%s\n' "$n" > "$SIL_HOME/helper-polls"
   if [ -f "$SIL_HOME/helper-exit-on-poll" ] && [ "$n" -ge "$(cat "$SIL_HOME/helper-exit-on-poll")" ]; then
-    rm -f "$SIL_HOME/helper-running"
+    rm -f "$SIL_HOME/helper-running" "$SIL_HOME/helper-exiting"
   fi
 fi
 if [ -e "$SIL_HOME/steam-running" ]; then
@@ -67,6 +79,13 @@ while [ "$#" -gt 0 ]; do
   if [ "$1" = "-p" ]; then pid=$2; shift 2; continue; fi
   shift
 done
+if [ "$pid" = "4322" ] && [ -e "$SIL_HOME/fail-lsof-once" ]; then
+  rm -f "$SIL_HOME/fail-lsof-once"
+  exit 1
+fi
+if [ "$pid" = "4322" ] && { [ -e "$SIL_HOME/helper-zombie" ] || [ -e "$SIL_HOME/helper-exiting" ]; }; then
+  exit 1
+fi
 case "$pid" in
   4321) printf 'n%s\n' "$SIL_HOME/prefix-steam/drive_c/Program Files (x86)/Steam" ;;
   4322) printf 'n%s\n' "$SIL_HOME/prefix-steam/drive_c/Program Files (x86)/Steam/bin/cef" ;;
@@ -198,6 +217,7 @@ populate_fixture() {
   chmod 700 "$wineserver_bin" "$wine_bin" 2>/dev/null || true
   rm -rf "$prefix" "$home/cache" "$home/wine-calls.log" "$home/wineserver.log" "$home/ws-calls" \
          "$home/steam-running" "$home/helper-running" "$home/other-helper-running" \
+         "$home/helper-zombie" "$home/helper-exiting" "$home/fail-lsof-once" \
          "$home/helper-polls" "$home/helper-exit-on-poll" "$home/large-ps" \
          "$home/refuse-quit" "$home/fail-ps" "$home/fail-lsof" "$home/fail-reg" "$home/noop-reg" \
          "$home/hang-wineserver" "$home/hang-wineserver-ignore-term" "$home/hang-wineserver-second" \
@@ -497,6 +517,30 @@ touch "$home/other-helper-running"
 out=$(run_steam logout 2>&1)
 printf '%s\n' "$out" | grep -Fq "==> Logged out of Steam"
 [ ! -e "$steamdir/config/loginusers.vdf" ]
+
+# 4e2. Dead zombie (Z) helper whose lsof fails is treated as already exited.
+populate_fixture
+touch "$home/steam-running" "$home/helper-running" "$home/helper-zombie"
+out=$(run_steam quit 2>&1)
+[ ! -e "$home/steam-running" ]
+
+# 4e3. Mid-exit (E / P_WEXIT) helper whose lsof fails during teardown waits cleanly instead of failing inspection.
+populate_fixture
+touch "$home/steam-running" "$home/helper-running" "$home/helper-exiting"
+printf '0\n' > "$home/helper-polls"
+printf '4\n' > "$home/helper-exit-on-poll"
+out=$(run_steam quit 2>&1)
+[ ! -e "$home/steam-running" ]
+[ ! -e "$home/helper-running" ]
+
+# 4e4. Transient single-poll lsof failure during shutdown retries cleanly instead of aborting handoff.
+populate_fixture
+touch "$home/steam-running" "$home/helper-running" "$home/fail-lsof-once"
+printf '0\n' > "$home/helper-polls"
+printf '3\n' > "$home/helper-exit-on-poll"
+out=$(run_steam quit 2>&1)
+[ ! -e "$home/steam-running" ]
+[ ! -e "$home/helper-running" ]
 
 # Helper: assert 100% of auth fixtures remain untouched when pre-mutation quiescence fails (H4).
 assert_auth_fixtures_untouched() {

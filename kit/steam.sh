@@ -944,6 +944,7 @@ wait_wineserver_bounded() {
 # exited before returning 0, failing safely if process inspection fails.
 shutdown_steam() {
   local keep_mark=0 i tries=${SIL_STEAM_SHUTDOWN_TRIES:-30} step_s=${SIL_STEAM_SHUTDOWN_STEP:-0.5} st=0
+  local probe_errs=0 max_probe_errs=${SIL_STEAM_SHUTDOWN_PROBE_ERRS:-4}
   [ "${1:-}" = "--keep-mark" ] && keep_mark=1
   steam_prefix_processes_state || st=$?
   if [ "$st" -eq 2 ]; then
@@ -960,8 +961,14 @@ shutdown_steam() {
     st=0
     steam_prefix_processes_state || st=$?
     if [ "$st" -eq 2 ]; then
-      die "Could not verify Steam shutdown (process inspection failed). Close Steam manually and try again."
+      probe_errs=$((probe_errs + 1))
+      if [ "$probe_errs" -ge "$max_probe_errs" ]; then
+        die "Could not verify Steam shutdown (process inspection failed). Close Steam manually and try again."
+      fi
+      sleep "$step_s"
+      continue
     fi
+    probe_errs=0
     if [ "$st" -eq 1 ]; then
       [ "$keep_mark" -eq 1 ] || steam_clear_session_mark
       return 0

@@ -601,6 +601,193 @@ coldwar_steam_service_ready() {   # <wine> <log_file> <service> <driver_path>
   return 1
 }
 
+coldwar_steam_log_mark() {
+  stat -f '%i:%z' "$1" 2>/dev/null || printf '0:0\n'
+}
+
+coldwar_steam_log_since() {   # <path> <mark>
+  local path=$1 from=${2:-0:0} now offset=0
+  [ -f "$path" ] || return 1
+  if [ "$from" != "0:0" ]; then
+    now=$(coldwar_steam_log_mark "$path")
+    if [ "${from%:*}" = "${now%:*}" ] && [ "${now#*:}" -ge "${from#*:}" ]; then
+      offset=${from#*:}
+    fi
+  fi
+  LC_ALL=C tail -c "+$((offset + 1))" "$path" 2>/dev/null
+}
+
+coldwar_steam_wait_ui_ready() {   # <steamdir> <ui_mark> <console_mark>
+  local sdir=$1 ui_mark=$2 con_mark=$3
+  local ui_log="$sdir/logs/steamui_login.txt"
+  local con_log="$sdir/logs/console_log.txt"
+  local grace="${COLDWAR_STEAM_IPC_GRACE:-1}"
+  local tries="${COLDWAR_STEAM_READY_TRIES:-50}"
+  local poll="${COLDWAR_STEAM_READY_POLL_SEC:-0.5}"
+  local settle="${COLDWAR_STEAM_READY_SETTLE_SEC:-0.5}"
+  [ "$grace" != 0 ] || return 0
+
+  # On a fresh CrossArch prefix or fast Apple Silicon (e.g. M5), Steam writes
+  # [Logged On,] to connection_log.txt up to 12+ seconds BEFORE SteamUI leaves
+  # WaitingForLibraryReady (SetLoginState: Success) and finishes System startup
+  # time. Sending -applaunch before that point causes Steam to silently drop it.
+  local i ui_delta con_delta saw_startup_log=0
+  for ((i = 0; i < tries; i++)); do
+    if [ -n "${cw_steam_pid:-}" ] && ! kill -0 "$cw_steam_pid" 2>/dev/null; then
+      if ! declare -F steam_client_running >/dev/null 2>&1 || ! steam_client_running; then
+        return 0
+      fi
+    fi
+    ui_delta=$(coldwar_steam_log_since "$ui_log" "$ui_mark" || true)
+    con_delta=$(coldwar_steam_log_since "$con_log" "$con_mark" || true)
+    if [ -n "$ui_delta" ] || [ -n "$con_delta" ]; then
+      saw_startup_log=1
+    fi
+    case "$ui_delta" in
+      *"SetLoginState: Success"*)
+        [ "$settle" = 0 ] || sleep "$settle"
+        return 0
+        ;;
+    esac
+    case "$con_delta" in
+      *"System startup time:"*)
+        [ "$settle" = 0 ] || sleep "$settle"
+        return 0
+        ;;
+    esac
+    # In minimal/mocked environments without steamui_login/console_log output,
+    # avoid stalling for the full 25 s wait.
+    if [ "$saw_startup_log" = 0 ] && [ "$i" -ge 2 ]; then
+      break
+    fi
+    sleep "$poll"
+  done
+  if [ "$saw_startup_log" = 0 ]; then
+    sleep "$grace"
+  fi
+  return 0
+}
+
+coldwar_steam_activate_window() {
+  local pids=() p="" wh_pids=""
+  case "${cw_steam_pid:-}" in ''|*[!0-9]*) ;; *) pids+=("$cw_steam_pid") ;; esac
+  if declare -F steam_client_running >/dev/null 2>&1; then
+    steam_client_running || true
+    case "${STEAM_CLIENT_PID:-}" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ "$STEAM_CLIENT_PID" != "${cw_steam_pid:-}" ]; then
+          pids+=("$STEAM_CLIENT_PID")
+        fi
+        ;;
+    esac
+  fi
+  # Steam EULA / interstitial popups are hosted by steamwebhelper.exe, which is
+  # a separate Wine Cocoa process on macOS. Activate scoped helpers too.
+  wh_pids=$(ps -axww -o pid=,args= 2>/dev/null | LC_ALL=C awk '
+    tolower($0) ~ /(^|[[:space:]\\\/])steamwebhelper[.]exe([[:space:]]|$)/ &&
+    tolower($0) !~ /--type=(renderer|gpu-process|utility)/ {
+      print $1
+    }' || true)
+  for p in $wh_pids; do
+    case "$p" in ''|*[!0-9]*) continue ;; esac
+    pids+=("$p")
+  done
+  [ "${#pids[@]}" -gt 0 ] || return 0
+  /usr/bin/python3 -I - "${pids[@]}" <<'PY' >/dev/null 2>&1 || true
+import ctypes, sys
+
+ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+objc.objc_getClass.restype = ctypes.c_void_p
+objc.objc_getClass.argtypes = [ctypes.c_char_p]
+objc.sel_registerName.restype = ctypes.c_void_p
+objc.sel_registerName.argtypes = [ctypes.c_char_p]
+msg_addr = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+cls = objc.objc_getClass(b"NSRunningApplication")
+if not cls:
+    sys.exit(0)
+sel_pid = objc.sel_registerName(b"runningApplicationWithProcessIdentifier:")
+sel_act = objc.sel_registerName(b"activateWithOptions:")
+f_pid = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)(msg_addr)
+f_act = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(msg_addr)
+for raw in sys.argv[1:]:
+    try:
+        pid = int(raw)
+    except ValueError:
+        continue
+    app = f_pid(cls, sel_pid, pid)
+    if app:
+        f_act(app, sel_act, 3)
+PY
+}
+
+coldwar_steam_send_cmd() {   # <wine_bin> <target_steam> <steam_log> <args...>
+  local wbin=$1 target_steam=$2 steam_log=$3
+  shift 3
+  (
+    cd "$target_steam" || exit 1
+    unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE CX_ROOT \
+          SteamAppId SteamGameId
+    export WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=;d3d11=b;dxgi=b"
+    export WINEDEBUG="-all"
+    "$wbin" Steam.exe "$@"
+  ) < /dev/null >> "$steam_log" 2>&1 || true
+}
+
+coldwar_steam_inspect_applaunch() {   # reads console_log delta on stdin -> "<has_action>|<waiting_prompt>|<setup_busy>|<failed_line>"
+  LC_ALL=C awk '
+    { sub(/\r$/, "") }
+    /GameAction \[AppID 1985810|Game process added : AppID 1985810/ { has_action = 1 }
+    /GameAction \[AppID 1985810,/ {
+      if ($0 ~ /LaunchApp waiting for user response to / && $0 !~ /LaunchApp waiting for user response to CreatingProcess([^A-Za-z0-9_]|$)/) {
+        waiting_prompt = 1
+      } else if ($0 ~ /LaunchApp continues with user response|LaunchApp changed task to (CreatingProcess|WaitingGameWindow|Completed)/) {
+        waiting_prompt = 0
+        setup_busy = 0
+      } else if ($0 ~ /LaunchApp changed task to (RunningInstallScript|SynchronizingCloud|UpdatingAppInfo|Downloading|Validating|Preallocating)/) {
+        setup_busy = 1
+      } else if ($0 ~ /LaunchApp (failed|canceled)/) {
+        waiting_prompt = 0
+        setup_busy = 0
+        failed_line = $0
+      }
+    }
+    END {
+      gsub(/\|/, "/", failed_line)
+      printf "%d|%d|%d|%s\n", has_action + 0, waiting_prompt + 0, setup_busy + 0, failed_line
+    }'
+}
+
+coldwar_steam_log_diagnostics() {   # <steamdir> <game_log> <con_mark> <ct_mark> <ui_mark>
+  local sdir=$1 game_log=$2 con_mark=$3 ct_mark=$4 ui_mark=$5
+  local con_snip="" ct_snip="" ui_last=""
+  if [ -f "$sdir/logs/console_log.txt" ]; then
+    con_snip=$(coldwar_steam_log_since "$sdir/logs/console_log.txt" "$con_mark" |
+      LC_ALL=C tr -d '\r' |
+      grep -E '1985810|ExecCommandLine|System startup time|LaunchApp|AppError|Failed|Canceled' |
+      tail -n 25 || true)
+  fi
+  if [ -f "$sdir/logs/content_log.txt" ]; then
+    ct_snip=$(coldwar_steam_log_since "$sdir/logs/content_log.txt" "$ct_mark" |
+      LC_ALL=C tr -d '\r' |
+      grep -F '1985810' | tail -n 10 || true)
+  fi
+  if [ -f "$sdir/logs/steamui_login.txt" ]; then
+    ui_last=$(coldwar_steam_log_since "$sdir/logs/steamui_login.txt" "$ui_mark" |
+      LC_ALL=C tr -d '\r' |
+      grep -F 'SetLoginState:' | tail -n 3 || true)
+  fi
+  if [ -n "$ui_last" ] || [ -n "$con_snip" ] || [ -n "$ct_snip" ]; then
+    {
+      printf '%s Cold War Steam diagnostics:\n' "$(date +%FT%T)"
+      [ -n "$ui_last" ] && printf '%s\n' "$ui_last"
+      [ -n "$con_snip" ] && printf '%s\n' "$con_snip"
+      [ -n "$ct_snip" ] && printf '%s\n' "$ct_snip"
+    } >> "$game_log" 2>/dev/null || true
+  fi
+}
+
 coldwar_steam_start() {   # <wine_bin> <steam_log> [game_log]
   [ "${COLDWAR_STEAM_CLIENT:-1}" != 0 ] || return 0
   local wbin=$1 steam_log=$2 game_log=${3:-}
@@ -615,6 +802,8 @@ coldwar_steam_start() {   # <wine_bin> <steam_log> [game_log]
     out_log="$game_log"
   fi
   mark=$(steam_connection_mark)
+  cw_steam_ui_mark=$(coldwar_steam_log_mark "$steamdir/logs/steamui_login.txt")
+  cw_steam_console_mark=$(coldwar_steam_log_mark "$steamdir/logs/console_log.txt")
   steam_record_session_mark
   echo "==> Signing in to Steam for Call of Duty: Black Ops Cold War…"
   if [ "$inherit_game_env" = 1 ]; then
@@ -659,13 +848,12 @@ coldwar_steam_start() {   # <wine_bin> <steam_log> [game_log]
     ) < /dev/null > "$out_log" 2>&1 &
   fi
   cw_steam_pid=$!
+  disown "$cw_steam_pid" 2>/dev/null || true
   cw_steam_started=1
   if ! steam_wait_login "$mark" "${COLDWAR_STEAM_LOGIN_TRIES:-240}"; then
     die "Steam did not finish signing in for Call of Duty: Black Ops Cold War. Open Steam in Steam Library, sign in with Remember me enabled, and try again. See logs/coldwar/$(basename -- "$out_log")."
   fi
-  if [ "${COLDWAR_STEAM_IPC_GRACE:-1}" != 0 ]; then
-    sleep "${COLDWAR_STEAM_IPC_GRACE:-1}"
-  fi
+  coldwar_steam_wait_ui_ready "$steamdir" "$cw_steam_ui_mark" "$cw_steam_console_mark"
 }
 
 coldwar_steam_game_running() {
@@ -678,19 +866,25 @@ coldwar_steam_applaunch() {   # <wine_bin> <steam_log> <game_log> <log_start> [g
   local steamdir="$home/prefix-steam/drive_c/Program Files (x86)/Steam"
   local target_steam="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
   [ -f "$target_steam/Steam.exe" ] || return 67
-  (
-    cd "$target_steam" || exit 1
-    unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE CX_ROOT \
-          SteamAppId SteamGameId
-    export WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=;d3d11=b;dxgi=b"
-    export WINEDEBUG="-all"
-    "$wbin" Steam.exe -applaunch 1985810 "$@"
-  ) < /dev/null >> "$steam_log" 2>&1 || true
+
+  local cmark ct_mark ui_mark
+  cmark=$(coldwar_steam_log_mark "$steamdir/logs/console_log.txt")
+  ct_mark=$(coldwar_steam_log_mark "$steamdir/logs/content_log.txt")
+  ui_mark="${cw_steam_ui_mark:-0:0}"
+
+  echo "==> Launching Call of Duty: Black Ops Cold War via Steam…"
+  coldwar_steam_send_cmd "$wbin" "$target_steam" "$steam_log" -applaunch 1985810 "$@"
 
   local i tries="${COLDWAR_STEAM_LAUNCH_TRIES:-180}"
   local poll="${COLDWAR_STEAM_POLL_SEC:-0.5}"
   local wait_sec="${COLDWAR_STEAM_WAIT_SEC:-1}"
-  local seen=0
+  local inspect_every="${COLDWAR_STEAM_INSPECT_EVERY:-4}"
+  local relaunch_t1="${COLDWAR_STEAM_RELAUNCH_T1:-12}"
+  local relaunch_t2="${COLDWAR_STEAM_RELAUNCH_T2:-28}"
+  local prompt_extend="${COLDWAR_STEAM_PROMPT_EXTEND:-180}"
+  local seen=0 relaunch_count=0 prompt_ticks=0 prompt_surfaced=0 prompt_extended=0 setup_notified=0
+  local con_delta="" inspect_out="" has_action=0 waiting_prompt=0 setup_busy=0 failed_line="" launch_fail_line=""
+
   for ((i = 0; i < tries; i++)); do
     if coldwar_steam_game_running; then
       seen=1
@@ -705,6 +899,59 @@ coldwar_steam_applaunch() {   # <wine_bin> <steam_log> <game_log> <log_start> [g
         break
       fi
     fi
+    if [ "$inspect_every" -gt 0 ] && [ $((i % inspect_every)) -eq 0 ] && [ "$i" -gt 0 ] &&
+       [ -f "$steamdir/logs/console_log.txt" ]; then
+      con_delta=$(coldwar_steam_log_since "$steamdir/logs/console_log.txt" "$cmark" || true)
+      inspect_out=$(printf '%s\n' "$con_delta" | coldwar_steam_inspect_applaunch)
+      IFS='|' read -r has_action waiting_prompt setup_busy failed_line <<< "$inspect_out" || true
+      if [ -n "$failed_line" ]; then
+        sleep "$poll"
+        if coldwar_steam_game_running; then
+          seen=1
+          break
+        fi
+        launch_fail_line="$failed_line"
+        break
+      fi
+      if [ "${has_action:-0}" = 0 ]; then
+        if [ "$relaunch_count" = 0 ] && [ "$i" -ge "$relaunch_t1" ]; then
+          relaunch_count=1
+          printf '%s Cold War Steam: no LaunchApp activity after applaunch; retrying -applaunch 1985810\n' \
+            "$(date +%FT%T)" >> "$game_log" 2>/dev/null || true
+          coldwar_steam_send_cmd "$wbin" "$target_steam" "$steam_log" -applaunch 1985810 "$@"
+        elif [ "$relaunch_count" = 1 ] && [ "$i" -ge "$relaunch_t2" ]; then
+          relaunch_count=2
+          printf '%s Cold War Steam: still no LaunchApp activity; retrying launch via Steam\n' \
+            "$(date +%FT%T)" >> "$game_log" 2>/dev/null || true
+          if [ "$#" -eq 0 ]; then
+            coldwar_steam_send_cmd "$wbin" "$target_steam" "$steam_log" "steam://rungameid/1985810"
+          else
+            coldwar_steam_send_cmd "$wbin" "$target_steam" "$steam_log" -applaunch 1985810 "$@"
+          fi
+        fi
+      fi
+      if [ "${waiting_prompt:-0}" = 1 ]; then
+        prompt_ticks=$((prompt_ticks + 1))
+        if [ "$prompt_ticks" -ge 2 ] && [ "$prompt_surfaced" = 0 ]; then
+          prompt_surfaced=1
+          echo "==> Steam is waiting for confirmation — check Steam's window to accept the Cold War EULA or prompt."
+          printf '%s Cold War Steam: LaunchApp waiting for user response (EULA/ShowInterstitials); surfacing Steam window\n' \
+            "$(date +%FT%T)" >> "$game_log" 2>/dev/null || true
+          coldwar_steam_send_cmd "$wbin" "$target_steam" "$steam_log" "steam://open/main"
+          coldwar_steam_activate_window
+          if [ "$prompt_extended" = 0 ] && [ "$prompt_extend" -gt 0 ]; then
+            prompt_extended=1
+            tries=$((tries + prompt_extend))
+          fi
+        fi
+      else
+        prompt_ticks=0
+      fi
+      if [ "${setup_busy:-0}" = 1 ] && [ "$setup_notified" = 0 ] && [ "$i" -ge "$relaunch_t1" ]; then
+        setup_notified=1
+        echo "==> Steam is finishing first-time setup or updates for Cold War…"
+      fi
+    fi
     sleep "$poll"
   done
   if [ "$seen" != 1 ]; then
@@ -712,8 +959,17 @@ coldwar_steam_applaunch() {   # <wine_bin> <steam_log> <game_log> <log_start> [g
        coldwar_pre_metal_ca_abort "$game_log" "$log_start"; then
       return 134
     fi
-    printf '%s Cold War Steam applaunch timed out waiting for BlackOpsColdWar.exe\n' \
-      "$(date +%FT%T)" >> "$game_log" 2>/dev/null || true
+    coldwar_steam_log_diagnostics "$steamdir" "$game_log" "${cw_steam_console_mark:-$cmark}" "$ct_mark" "$ui_mark"
+    if [ -n "$launch_fail_line" ]; then
+      printf '%s Cold War Steam applaunch failed: %s\n' \
+        "$(date +%FT%T)" "$launch_fail_line" >> "$game_log" 2>/dev/null || true
+    elif [ "$prompt_surfaced" = 1 ]; then
+      printf '%s Cold War Steam applaunch timed out waiting for user confirmation in Steam (EULA/ShowInterstitials)\n' \
+        "$(date +%FT%T)" >> "$game_log" 2>/dev/null || true
+    else
+      printf '%s Cold War Steam applaunch timed out waiting for BlackOpsColdWar.exe\n' \
+        "$(date +%FT%T)" >> "$game_log" 2>/dev/null || true
+    fi
     return 67
   fi
   while coldwar_steam_game_running; do

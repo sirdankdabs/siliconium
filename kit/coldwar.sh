@@ -282,6 +282,7 @@ coldwar_start_t9_manager() {
   coldwar_server
   (cd "$manager" && exec env -u DIRHELPER_USER_DIR_SUFFIX -u SIL_BC_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB "$wine" 'C:\T9Mod\T9ModManager.exe') </dev/null >"$home/logs/coldwar/t9.log" 2>&1 &
   manager_pid=$!
+  disown "$manager_pid" 2>/dev/null || true
   sleep 3
   kill -0 "$manager_pid" 2>/dev/null || die "T9-Mod Manager closed. See logs/coldwar/t9.log or choose Play without T9-Mod."
 }

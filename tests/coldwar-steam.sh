@@ -552,3 +552,136 @@ PY
   test ! -e "$home/e2e-steam-alive"
 )
 echo "PASS Cold War Steam end-to-end launch parity (isolated prefix, Own Files Cold War patches, Steam -applaunch 1985810, optional driver, graceful stop)"
+
+# 4. Regression tests for SteamUI readiness wait, dropped -applaunch retry,
+#    EULA/ShowInterstitials prompt surfacing, and explicit LaunchApp failure fast-fail.
+(
+  home="$tmp/applaunch-home"
+  src_pfx="$home/prefix-steam"
+  src_steam="$src_pfx/drive_c/Program Files (x86)/Steam"
+  dst_pfx="$home/prefix-coldwar-steam-crossarch"
+  fakebin="$tmp/applaunch-bin"
+  fakekit="$tmp/applaunch-kit"
+  mkdir -p "$home/logs/coldwar" "$home/cache" \
+    "$src_steam/config" "$src_steam/logs" \
+    "$dst_pfx/drive_c/Program Files (x86)" \
+    "$fakebin" "$fakekit/tools"
+  cp "$kit/tools/steam-session.sh" "$kit/tools/coldwar-steam.sh" "$kit/tools/coldwar-start.sh" "$fakekit/tools/"
+  ln -s "$src_steam" "$dst_pfx/drive_c/Program Files (x86)/Steam"
+  printf 'steam-exe\n' > "$src_steam/Steam.exe"
+
+  cat > "$fakebin/ps" <<'EOF'
+#!/bin/bash
+if [ "$1" = "-axo" ] && [ "$2" = "comm=" ]; then
+  if [ -e "$SIL_HOME/cw-running" ]; then
+    echo 'C:\Program Files (x86)\Steam\steamapps\common\Call of Duty Black Ops Cold War\BlackOpsColdWar.exe'
+  fi
+  exit 0
+fi
+if [ -e "$SIL_HOME/steam-alive" ]; then
+  echo "  8899 00:05 C:\\Program Files (x86)\\Steam\\Steam.exe"
+fi
+EOF
+  cat > "$fakebin/lsof" <<'EOF'
+#!/bin/bash
+printf 'n%s\n' "$SIL_HOME/prefix-steam/drive_c/Program Files (x86)/Steam"
+EOF
+  chmod +x "$fakebin/ps" "$fakebin/lsof"
+
+  fake_wine="$tmp/applaunch-wine"
+  cat > "$fake_wine" <<'EOF'
+#!/bin/bash
+printf 'wine:%s\n' "$*" >> "$SIL_HOME/calls.log"
+logs="$SIL_HOME/prefix-steam/drive_c/Program Files (x86)/Steam/logs"
+case "$*" in
+  *"-silent"*)
+    touch "$SIL_HOME/steam-alive"
+    printf '[2026-12-26 21:17:55] [Logged On, 4, 3] [U:1:12345]\n' >> "$logs/connection_log.txt"
+    printf '[2026-12-26 21:17:55] [ WaitingForServerResponse ] SetLoginState: WaitingForLibraryReady - OK\n' >> "$logs/steamui_login.txt"
+    ( sleep 0.15; printf '[2026-12-26 21:17:58] [ WaitingForLibraryReady ] SetLoginState: Success - OK\n' >> "$logs/steamui_login.txt" ) &
+    ;;
+  *"-applaunch 1985810"*)
+    cnt=0
+    [ -f "$SIL_HOME/applaunch-count" ] && cnt=$(cat "$SIL_HOME/applaunch-count")
+    cnt=$((cnt + 1))
+    printf '%s\n' "$cnt" > "$SIL_HOME/applaunch-count"
+    case "${SIL_TEST_SCENARIO:-}" in
+      retry)
+        if [ "$cnt" -ge 2 ]; then
+          printf '[2026-12-26 21:18:06] GameAction [AppID 1985810, ActionID 1] : LaunchApp changed task to CreatingProcess with ""\n' >> "$logs/console_log.txt"
+          touch "$SIL_HOME/cw-running"
+          ( sleep 0.15; rm -f "$SIL_HOME/cw-running" ) &
+        fi
+        ;;
+      eula)
+        printf '[2026-12-26 21:18:01] GameAction [AppID 1985810, ActionID 1] : LaunchApp changed task to ShowInterstitials with ""\n' >> "$logs/console_log.txt"
+        printf '[2026-12-26 21:18:01] GameAction [AppID 1985810, ActionID 1] : LaunchApp waiting for user response to ShowInterstitials ""\n' >> "$logs/console_log.txt"
+        ;;
+      fail)
+        printf '[2026-12-26 21:18:01] GameAction [AppID 1985810, ActionID 1] : LaunchApp failed with AppError_29\n' >> "$logs/console_log.txt"
+        ;;
+    esac
+    ;;
+  *"steam://open/main"*)
+    touch "$SIL_HOME/opened-main"
+    ;;
+  *"-shutdown"*)
+    rm -f "$SIL_HOME/steam-alive" "$SIL_HOME/cw-running"
+    ;;
+esac
+exit 0
+EOF
+  chmod +x "$fake_wine"
+
+  die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+  export PATH="$fakebin:$PATH"
+  export SIL_HOME="$home"
+  export WINEPREFIX="$dst_pfx"
+  kit="$fakekit"
+  . "$kit/tools/coldwar-start.sh"
+  . "$kit/tools/coldwar-steam.sh"
+
+  # 4a. coldwar_steam_start waits for SteamUI SetLoginState: Success (not just connection_log Logged On).
+  : > "$src_steam/logs/console_log.txt"
+  COLDWAR_STEAM_LOGIN_TRIES=20 COLDWAR_STEAM_IPC_GRACE=1 \
+    COLDWAR_STEAM_READY_TRIES=30 COLDWAR_STEAM_READY_POLL_SEC=0.05 COLDWAR_STEAM_READY_SETTLE_SEC=0 \
+    coldwar_steam_start "$fake_wine" "$home/logs/coldwar/steam.log" "$home/logs/coldwar/latest.log"
+  grep -Fq 'SetLoginState: Success' "$src_steam/logs/steamui_login.txt"
+
+  # 4b. Dropped initial -applaunch 1985810 is automatically retried when console_log shows no LaunchApp activity.
+  rm -f "$home/applaunch-count" "$home/cw-running"
+  : > "$home/logs/coldwar/latest.log"
+  SIL_TEST_SCENARIO=retry COLDWAR_PS_BIN="$fakebin/ps" \
+    COLDWAR_STEAM_LAUNCH_TRIES=20 COLDWAR_STEAM_POLL_SEC=0.02 COLDWAR_STEAM_WAIT_SEC=0.02 \
+    COLDWAR_STEAM_INSPECT_EVERY=2 COLDWAR_STEAM_RELAUNCH_T1=4 COLDWAR_STEAM_RELAUNCH_T2=10 \
+    coldwar_steam_applaunch "$fake_wine" "$home/logs/coldwar/steam.log" "$home/logs/coldwar/latest.log" 0
+  test "$(cat "$home/applaunch-count")" -eq 2
+  grep -Fq 'retrying -applaunch 1985810' "$home/logs/coldwar/latest.log"
+
+  # 4c. Pending EULA/ShowInterstitials surfaces Steam via steam://open/main and reports clear prompt guidance.
+  rm -f "$home/applaunch-count" "$home/cw-running" "$home/opened-main"
+  : > "$home/logs/coldwar/latest.log"
+  eula_rc=0
+  eula_out=$(SIL_TEST_SCENARIO=eula COLDWAR_PS_BIN="$fakebin/ps" \
+    COLDWAR_STEAM_LAUNCH_TRIES=10 COLDWAR_STEAM_POLL_SEC=0.02 COLDWAR_STEAM_WAIT_SEC=0.02 \
+    COLDWAR_STEAM_INSPECT_EVERY=2 COLDWAR_STEAM_PROMPT_EXTEND=0 \
+    coldwar_steam_applaunch "$fake_wine" "$home/logs/coldwar/steam.log" "$home/logs/coldwar/latest.log" 0 2>&1) || eula_rc=$?
+  test "$eula_rc" -eq 67
+  test -f "$home/opened-main"
+  printf '%s\n' "$eula_out" | grep -Fq 'accept the Cold War EULA or prompt'
+  grep -Fq 'waiting for user confirmation in Steam' "$home/logs/coldwar/latest.log"
+  coldwar_exit_reason 67 "$home/logs/coldwar/latest.log" | grep -Fq 'EULA'
+
+  # 4d. Explicit LaunchApp failure fast-fails with diagnostics written into latest.log.
+  rm -f "$home/applaunch-count" "$home/cw-running"
+  : > "$home/logs/coldwar/latest.log"
+  fail_rc=0
+  SIL_TEST_SCENARIO=fail COLDWAR_PS_BIN="$fakebin/ps" \
+    COLDWAR_STEAM_LAUNCH_TRIES=40 COLDWAR_STEAM_POLL_SEC=0.02 COLDWAR_STEAM_WAIT_SEC=0.02 \
+    COLDWAR_STEAM_INSPECT_EVERY=2 \
+    coldwar_steam_applaunch "$fake_wine" "$home/logs/coldwar/steam.log" "$home/logs/coldwar/latest.log" 0 >/dev/null || fail_rc=$?
+  test "$fail_rc" -eq 67
+  grep -Fq 'LaunchApp failed with AppError_29' "$home/logs/coldwar/latest.log"
+  coldwar_exit_reason 67 "$home/logs/coldwar/latest.log" | grep -Fq 'free disk space'
+)
+echo "PASS Cold War SteamUI readiness wait, dropped-applaunch retry, EULA prompt surfacing, and LaunchApp failure diagnostics"

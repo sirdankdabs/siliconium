@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.1
+
+### Black Ops: Cold War (Steam)
+
+- **Fixed Cold War failing to start from Steam:** Waits for Steam to finish initializing before launching `BlackOpsColdWar.exe`, retries automatically if Steam drops the first launch command, and surfaces Steam when a first-run EULA or prompt needs approval.
+- **Fixed false Steam handoff errors:** Resolved a macOS shutdown check race that could fail with *"Could not verify Steam shutdown"* when handing off Steam to Cold War or other Steam DX12 titles.
+- **Cleaner stops & logs:** Removed raw shell termination output when stopping Cold War or T9-Mod, and included Steam launch details in `logs/coldwar/latest.log` if a launch fails.
+
 ## 1.7.0
 
 Siliconium now supports **every mainline Call of Duty title** (all 26 games, from Call of Duty 2003 to Modern Warfare 4) on Apple silicon, adding 4 new games, Black Ops: Cold War on Steam, Black Ops 6 T10-Mod, Modern Warfare 4 High-Res Textures streaming and caching, a built-in native ARM64 Oodle decompressor, a Storage & Shaders manager, shared DX12 engines (~8.9 GB saved), a universal controller and audio overhaul, a Steam minimize fix, and broad stability improvements.

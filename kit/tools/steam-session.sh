@@ -47,6 +47,28 @@ steam_ps_has_pid() {
   return 2
 }
 
+# Inspect a single PID's macOS BSD process state via `ps -p <pid> -o stat=`.
+# Prints "zombie" (first char Z: dead/reaped-pending), "exiting" (contains E:
+# P_WEXIT kernel teardown where cwd/FDs are already closed), or "other" (live
+# process or non-stat mock ps output).
+steam_ps_pid_state() {
+  local target=${1:-} st_out=""
+  case "$target" in ''|*[!0-9]*) printf 'other\n'; return 0 ;; esac
+  st_out=$(ps -p "$target" -o stat= 2>/dev/null) || { printf 'other\n'; return 0; }
+  printf '%s\n' "$st_out" | LC_ALL=C awk '
+    { lines++; line = $0 }
+    END {
+      if (lines == 1) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+        if (line ~ /^[A-Za-z][A-Za-z0-9+<>=]*$/) {
+          if (substr(line, 1, 1) == "Z") { print "zombie"; exit 0 }
+          if (index(line, "E") > 0) { print "exiting"; exit 0 }
+        }
+      }
+      print "other"
+    }'
+}
+
 # Positive, prefix-scoped check for Steam.exe AND all Steam helper processes
 # inside this prefix ($steamdir / $WINEPREFIX).
 # Returns:
@@ -54,7 +76,7 @@ steam_ps_has_pid() {
 #   1 = positively confirmed zero prefix-scoped Steam processes remain
 #   2 = probe error (ps or lsof failed on a live candidate); callers MUST fail safely
 steam_prefix_processes_state() {
-  local ps_out candidates pid etime proc_name lsof_out lsof_rc cwd alive_rc
+  local ps_out candidates pid etime proc_name lsof_out lsof_rc cwd alive_rc pstate
   local steam_real="" prefix_real="" found_pid="" found_name="" found_client_pid="" found_client_etime=""
   STEAM_PREFIX_PROC_PID=
   STEAM_PREFIX_PROC_NAME=
@@ -90,10 +112,64 @@ steam_prefix_processes_state() {
     if [ "$lsof_rc" -ne 0 ] || [ -z "$cwd" ]; then
       alive_rc=0
       steam_ps_has_pid "$pid" || alive_rc=$?
-      if [ "$alive_rc" -ne 1 ]; then
+      if [ "$alive_rc" -eq 1 ]; then
+        continue
+      fi
+      if [ "$alive_rc" -ne 0 ]; then
         return 2
       fi
-      continue
+      # Dead zombies (Z) have already exited; mid-exit processes (E / P_WEXIT)
+      # have closed their cwd vnode in the kernel and should wait another poll
+      # instead of triggering a false process-inspection failure.
+      pstate=$(steam_ps_pid_state "$pid")
+      if [ "$pstate" = "zombie" ]; then
+        continue
+      fi
+      if [ "$pstate" = "exiting" ]; then
+        if [ -z "$found_pid" ]; then
+          found_pid=$pid
+          found_name=$proc_name
+        fi
+        if [ "$proc_name" = "steam.exe" ] && [ -z "$found_client_pid" ]; then
+          found_client_pid=$pid
+          found_client_etime=$etime
+        fi
+        continue
+      fi
+      # Brief retry catches a helper exiting in the race window between ps and lsof.
+      if [ "${SIL_STEAM_LSOF_RETRY:-1}" != 0 ]; then
+        sleep 0.05
+        lsof_rc=0
+        lsof_out=$(lsof -nP -a -p "$pid" -d cwd -Fn 2>/dev/null) || lsof_rc=$?
+        cwd=$(printf '%s\n' "$lsof_out" | LC_ALL=C awk '/^n/ && !seen { print substr($0, 2); seen = 1 }')
+        if [ "$lsof_rc" -ne 0 ] || [ -z "$cwd" ]; then
+          alive_rc=0
+          steam_ps_has_pid "$pid" || alive_rc=$?
+          if [ "$alive_rc" -eq 1 ]; then
+            continue
+          fi
+          if [ "$alive_rc" -eq 0 ]; then
+            pstate=$(steam_ps_pid_state "$pid")
+            if [ "$pstate" = "zombie" ]; then
+              continue
+            fi
+            if [ "$pstate" = "exiting" ]; then
+              if [ -z "$found_pid" ]; then
+                found_pid=$pid
+                found_name=$proc_name
+              fi
+              if [ "$proc_name" = "steam.exe" ] && [ -z "$found_client_pid" ]; then
+                found_client_pid=$pid
+                found_client_etime=$etime
+              fi
+              continue
+            fi
+          fi
+          return 2
+        fi
+      else
+        return 2
+      fi
     fi
     if steam_path_in_scope "$cwd" "$steam_real" "$prefix_real"; then
       if [ -z "$found_pid" ]; then
