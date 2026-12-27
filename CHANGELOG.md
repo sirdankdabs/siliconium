@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.7.3
+
+### Live Server Browser
+
+- Double-click any server (or click Play) to launch and join it directly.
+- Added a search bar to filter servers by name, map, mode, country, IP, or player name.
+- Shows all servers, keeping active servers at the top with a toggle for empty servers.
+- Added live ping (ms) and server country flags.
+- Added an automatic fallback to GameServe.rs if Plutonium's server list is unavailable.
+
+### App
+
+- Added a Release Notes history viewer so you can browse changes from previous versions.
+- Fixed sidebar player counts wrapping game labels onto two lines.
+
+### Controllers & World at War
+
+- Restored controller rumble on Bluetooth PS4/PS5 and Nintendo Switch controllers (USB and Bluetooth) in classic games.
+- Fixed overlapping text spacing on weapon pickup prompts in World at War.
+- Fixed World at War melee and firing rumble reliability.
+
 ## 1.7.2
 
 ### Live Online Players

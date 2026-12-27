@@ -94,12 +94,19 @@ for dll in iw-pad32-auto.dll iw-pad64-auto.dll; do
     'IWPAD_BUTTON_LAYOUT' \
     'IWPAD_STICK_LAYOUT' \
     'IWPAD_RUMBLE' \
+    'rumble: slot %d ffb=%d' \
     'look-diag: yaw stalled'; do
     LC_ALL=C grep -aFq "$s" "$kit/payload/steam/$dll" || {
       echo "Missing expected string '$s' in $dll" >&2
       exit 1
     }
   done
+done
+for s in 'WaW: R_TextWidth hooked at' 'WaW: R_TextWidth scan missed'; do
+  LC_ALL=C grep -aFq "$s" "$kit/payload/steam/iw-pad32-auto.dll" || {
+    echo "Missing expected WaW x86 string '$s' in iw-pad32-auto.dll" >&2
+    exit 1
+  }
 done
 echo "2. Universal x86 + x64 IW-Pad string invariants passed"
 
@@ -124,7 +131,14 @@ echo "3. All 4 C++20 host unit test suites compiled (-Wall -Wextra -Werror) and 
   pfx="$tmp/ds4-pfx"
   mkdir -p "$pfx" "$tmp/mock-eng/bin"
   printf 'WINE REGISTRY Version 2\n' > "$pfx/system.reg"
-  printf 'WINE REGISTRY Version 2\n\n[Environment] 1000\n"KEEP_ME"="yes"\n' > "$pfx/user.reg"
+  cat > "$pfx/user.reg" <<'REG'
+WINE REGISTRY Version 2
+
+[Environment] 1000
+"KEEP_ME"="yes"
+"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"="0"
+"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS5_RUMBLE"="0"
+REG
   reg_state="$tmp/reg_state.txt"
   : > "$reg_state"
   mock_wine="$tmp/mock-eng/bin/wine"
@@ -163,12 +177,10 @@ SH
 
   export MOCK_REG_STATE="$reg_state" WINESERVER="$mock_ws"
   . "$kit/tools/configure-ds4.sh"
-  [ "$SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:$SDL_JOYSTICK_HIDAPI_PS5_RUMBLE" = 0:0 ]
-  SIL_PS4_BT_RUMBLE=1 configure_ds4_env
-  [ "$SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:$SDL_JOYSTICK_HIDAPI_PS5_RUMBLE" = 1:0 ]
-  unset SIL_PS4_BT_RUMBLE
-  configure_ds4_env
-  [ "$SDL_JOYSTICK_HIDAPI_PS4_RUMBLE" = 0 ]
+  # Classic Wine defaults leave PS4/PS5 rumble hints unset so sdl2-compat -> SDL3
+  # keeps SDL_JOYSTICK_ENHANCED_REPORTS=1 and prunes stale ="0" user.reg keys.
+  [ -z "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE+x}" ]
+  [ -z "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE+x}" ]
 
   # Preserve explicit user override while populating all remaining v3 keys
   "$mock_wine" reg add 'HKLM\System\CurrentControlSet\Services\WineBus\Devices\054c/05c4' /v Hidraw /t REG_DWORD /d 1 /f
@@ -185,13 +197,43 @@ SH
 
   configure_ds4_cx_env "$pfx"
   for v in $CONFIGURE_DS4_CX_VARS; do
-    grep -Fq "\"__CX_UNIX_${v}\"=" "$pfx/user.reg" || { echo "Missing __CX_UNIX_${v}" >&2; exit 1; }
+    case "$v" in
+      SDL_JOYSTICK_HIDAPI_PS4_RUMBLE|SDL_JOYSTICK_HIDAPI_PS5_RUMBLE)
+        ! grep -Fq "\"__CX_UNIX_${v}\"=" "$pfx/user.reg" || { echo "Stale __CX_UNIX_${v} was not pruned" >&2; exit 1; } ;;
+      *)
+        grep -Fq "\"__CX_UNIX_${v}\"=" "$pfx/user.reg" || { echo "Missing __CX_UNIX_${v}" >&2; exit 1; } ;;
+    esac
   done
-  grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"="0"' "$pfx/user.reg"
-  grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS5_RUMBLE"="0"' "$pfx/user.reg"
   grep -Fq '"KEEP_ME"="yes"' "$pfx/user.reg"
+
+  # Explicit SIL_PS{4,5}_BT_RUMBLE=0|1 overrides write exact values and prune when unset again
+  SIL_PS4_BT_RUMBLE=0 SIL_PS5_BT_RUMBLE=1 configure_ds4_env
+  [ "$SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:$SDL_JOYSTICK_HIDAPI_PS5_RUMBLE" = 0:1 ]
+  configure_ds4_cx_env "$pfx"
+  grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"="0"' "$pfx/user.reg"
+  grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS5_RUMBLE"="1"' "$pfx/user.reg"
+  SIL_PS4_BT_RUMBLE=1 SIL_PS5_BT_RUMBLE=0 configure_ds4_env
+  [ "$SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:$SDL_JOYSTICK_HIDAPI_PS5_RUMBLE" = 1:0 ]
+  configure_ds4_cx_env "$pfx"
+  grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"="1"' "$pfx/user.reg"
+  grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS5_RUMBLE"="0"' "$pfx/user.reg"
+  unset SIL_PS4_BT_RUMBLE SIL_PS5_BT_RUMBLE
+  configure_ds4_env
+  [ -z "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE+x}" ]
+  [ -z "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE+x}" ]
+  configure_ds4_cx_env "$pfx"
+  ! grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"=' "$pfx/user.reg"
+  ! grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS5_RUMBLE"=' "$pfx/user.reg"
+  grep -Fq '"KEEP_ME"="yes"' "$pfx/user.reg"
+
+  # Explicit caller SDL_JOYSTICK_HIDAPI_PS{4,5}_RUMBLE override is preserved
+  (
+    SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=0 configure_ds4_env
+    [ "$SDL_JOYSTICK_HIDAPI_PS4_RUMBLE" = 0 ]
+    [ -z "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE+x}" ]
+  )
 )
-echo "4. configure-ds4.sh WineBus v3, BT rumble guard, and 16-var user.reg checks passed"
+echo "4. configure-ds4.sh WineBus v3, SDL3 rumble defaults/pruning, and user.reg checks passed"
 
 # 5. Offline IW-Pad fetch/install, 3-file substitution, historical self-healing, refusal & mw2enhanced ini
 (
@@ -237,27 +279,34 @@ echo "4. configure-ds4.sh WineBus v3, BT rumble guard, and 16-var user.reg check
     done
   fi
   # Verify steam_mod_iwpad_known_sha accepts current payloads on disk and self-heals
-  # prior shipped digests (ed289011... & 361bd2b6...) while rejecting unknown files.
+  # prior shipped digests (v1.6.x ed289011/361bd2b6 and v1.7.0-v1.7.2 69af8d79/30d07aea)
+  # while rejecting unknown files.
   steam_mod_iwpad_known_sha iw-pad32.dll "$kit/payload/steam/iw-pad32-auto.dll"
   steam_mod_iwpad_known_sha iw-pad.dll "$kit/payload/steam/iw-pad64-auto.dll"
   steam_mod_iwpad_known_sha iw-pad.exe "$kit/payload/steam/iw-pad-auto.exe"
-  (
-    printf 'prior-v1-32' > "$game/iw-pad32.dll"
-    printf 'prior-v1-64' > "$game/iw-pad.dll"
-    shasum() {
-      case "${3:-}" in
-        "$game/iw-pad32.dll") printf '%s  %s\n' ed28901115448e0ca4f40fab9db79b9b7f52a8bf690cce81d9c2a15f99ae4a13 "$3" ;;
-        "$game/iw-pad.dll")   printf '%s  %s\n' 361bd2b6154c133b725528618d69deb54ba31795c8928969875f7eab49ffb8ac "$3" ;;
-        *) command shasum "$@" ;;
-      esac
-    }
-    steam_mod_install "$game" iwpad
-    cmp -s "$kit/payload/steam/iw-pad32-auto.dll" "$game/iw-pad32.dll"
-    cmp -s "$kit/payload/steam/iw-pad64-auto.dll" "$game/iw-pad.dll"
-    cmp -s "$kit/payload/steam/iw-pad-auto.exe"  "$game/iw-pad.exe"
-    steam_mod_remove "$game"
-    [ ! -e "$game/iw-pad32.dll" ] && [ ! -e "$game/iw-pad.dll" ] && [ ! -e "$game/iw-pad.exe" ]
-  )
+  for pair in \
+    "ed28901115448e0ca4f40fab9db79b9b7f52a8bf690cce81d9c2a15f99ae4a13:361bd2b6154c133b725528618d69deb54ba31795c8928969875f7eab49ffb8ac" \
+    "69af8d7925dc5ae1232c775d97316d0bbc8af0867d3edf057cb1880e14fdfcea:30d07aea88764e0475297a88a56c30ea9de50a13ff719218ba57c9abcde68648"; do
+    old32=${pair%%:*}
+    old64=${pair#*:}
+    (
+      printf 'prior-32' > "$game/iw-pad32.dll"
+      printf 'prior-64' > "$game/iw-pad.dll"
+      shasum() {
+        case "${3:-}" in
+          "$game/iw-pad32.dll") printf '%s  %s\n' "$old32" "$3" ;;
+          "$game/iw-pad.dll")   printf '%s  %s\n' "$old64" "$3" ;;
+          *) command shasum "$@" ;;
+        esac
+      }
+      steam_mod_install "$game" iwpad
+      cmp -s "$kit/payload/steam/iw-pad32-auto.dll" "$game/iw-pad32.dll"
+      cmp -s "$kit/payload/steam/iw-pad64-auto.dll" "$game/iw-pad.dll"
+      cmp -s "$kit/payload/steam/iw-pad-auto.exe"  "$game/iw-pad.exe"
+      steam_mod_remove "$game"
+      [ ! -e "$game/iw-pad32.dll" ] && [ ! -e "$game/iw-pad.dll" ] && [ ! -e "$game/iw-pad.exe" ]
+    )
+  done
   # Unknown file or symlink must still be rejected cleanly
   printf 'custom' > "$game/iw-pad.dll"
   if steam_mod_iwpad_known_sha iw-pad.dll "$game/iw-pad.dll"; then exit 1; fi
@@ -400,12 +449,20 @@ SH
   chmod +x "$sb/kit/tools/"*.sh "$sb/kit/tools/displaymode" "$sb/kit/tools/statecache-merge.py" \
            "$sb/home/engine/bin/wineserver" "$sb/home/engine/lib/wine/x86_64-unix/wine" "$sb/bin/"*
 
-  # Verify launch.sh prewarm mirrors universal SDL2 + SIL_BATCH_SDL_STICKS before wineserver starts
+  # Verify launch.sh prewarm mirrors universal SDL2 + SIL_BATCH_SDL_STICKS and prunes stale PS4/PS5 rumble=0 keys before wineserver starts
   printf 'WINE REGISTRY Version 2\n' > "$sb/home/prefix/system.reg"
-  printf 'WINE REGISTRY Version 2\n\n[Environment]\n' > "$sb/home/prefix/user.reg"
+  cat > "$sb/home/prefix/user.reg" <<'REG'
+WINE REGISTRY Version 2
+
+[Environment]
+"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"="0"
+"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS5_RUMBLE"="0"
+REG
   env -i PATH="$sb/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$sb" TMPDIR="$sb/tmp" SIL_HOME="$sb/home" \
     MOCK_WINE_LOG="$sb/prewarm.log" /bin/bash "$sb/kit/launch.sh" prewarm classic
-  grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"="0"' "$sb/home/prefix/user.reg"
+  ! grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"=' "$sb/home/prefix/user.reg"
+  ! grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS5_RUMBLE"=' "$sb/home/prefix/user.reg"
+  grep -Fq '"__CX_UNIX_SDL_GAMECONTROLLER_USE_BUTTON_LABELS"="0"' "$sb/home/prefix/user.reg"
   grep -Fq '"__CX_UNIX_SIL_BATCH_SDL_STICKS"="1"' "$sb/home/prefix/user.reg"
 
   mw2_64="$sb/games/mw2-64" mw2_32="$sb/games/mw2-32" mw3_rep="$sb/games/mw3-repacked"
@@ -470,8 +527,14 @@ SH
   done
 
   # End-to-end sandboxed launch.sh routing verification (32-bit iw4x-sp.exe gets X87_SIDECAR_PROGRAMS + d3d9; 64-bit iw4sp.exe stays d3d9x64)
-  # plus 6-var IWPAD_* forwarding via settings.conf and omission when unset/auto/AUTO.
-  printf 'WINE REGISTRY Version 2\n\n[Environment]\n' > "$sb/home/prefix-steam/user.reg"
+  # plus 6-var IWPAD_* forwarding via settings.conf, omission when unset/auto/AUTO, and stale PS4/PS5 rumble=0 key pruning.
+  cat > "$sb/home/prefix-steam/user.reg" <<'REG'
+WINE REGISTRY Version 2
+
+[Environment]
+"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"="0"
+"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS5_RUMBLE"="0"
+REG
   printf 'WINE REGISTRY Version 2\n' > "$sb/home/prefix-steam/system.reg"
   echo 3 > "$sb/home/prefix-steam/.sil-ds4-xinput"
   cat > "$sb/home/settings.conf" <<'CONF'
@@ -491,7 +554,9 @@ CONF
     OWN_MW2_DIR="$mw2_32" OWN_MOD_MW2=iwpad SIL_IWPAD_POLL_SEC=0 SIL_TEST_PS=iw4x-sp.exe \
     /bin/bash "$sb/kit/launch.sh" own mw2-sp >/dev/null 2>&1
   grep -Fq 'iw4x-sp.exe' "$sb/home/prefix-steam/user.reg"
-  grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"="0"' "$sb/home/prefix-steam/user.reg"
+  ! grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"=' "$sb/home/prefix-steam/user.reg"
+  ! grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS5_RUMBLE"=' "$sb/home/prefix-steam/user.reg"
+  grep -Fq '"__CX_UNIX_SIL_BATCH_SDL_STICKS"="1"' "$sb/home/prefix-steam/user.reg"
   for _kv in IWPAD_SENSITIVITY=2.2 IWPAD_DEADZONE=0.15 IWPAD_INVERT=1 IWPAD_RUMBLE=0 IWPAD_BUTTON_LAYOUT=tactical IWPAD_STICK_LAYOUT=southpaw; do
     grep -Fxq "$_kv" "$sb/iwpad_env.log" || { echo "Missing forwarded $_kv" >&2; exit 1; }
   done
@@ -508,7 +573,9 @@ CONF
     OWN_MW2_DIR="$mw2_64" OWN_MOD_MW2=iwpad SIL_IWPAD_POLL_SEC=0 SIL_TEST_PS=iw4sp.exe \
     /bin/bash "$sb/kit/launch.sh" own mw2-sp >/dev/null 2>&1
   ! grep -Fq 'iw4sp.exe' "$sb/home/prefix-steam/user.reg"
-  grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"="0"' "$sb/home/prefix-steam/user.reg"
+  ! grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS4_RUMBLE"=' "$sb/home/prefix-steam/user.reg"
+  ! grep -Fq '"__CX_UNIX_SDL_JOYSTICK_HIDAPI_PS5_RUMBLE"=' "$sb/home/prefix-steam/user.reg"
+  grep -Fq '"__CX_UNIX_SIL_BATCH_SDL_STICKS"="1"' "$sb/home/prefix-steam/user.reg"
   [ ! -s "$sb/iwpad_env_unset.log" ] || { echo "Unexpected IWPAD_* env forwarded when unset:" >&2; cat "$sb/iwpad_env_unset.log" >&2; exit 1; }
 
   # Directly verify kit/launch.sh's IWPAD_* steam_env loop omits empty, auto, and AUTO values

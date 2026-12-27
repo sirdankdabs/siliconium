@@ -488,9 +488,47 @@ static void test_stick_and_menu_helpers() {
 
   // T4 weapon state mapping
   assert(map_waw_weapon_state(0) == 0);
+  assert(map_waw_weapon_state(5) == 5);  // WEAPON_FIRING
   for (int ws = 7; ws <= 11; ++ws) assert(map_waw_weapon_state(ws) == 8);
+  assert(map_waw_weapon_state(12) == 13);  // WEAPON_MELEE_INIT must not alias MW2 reload end (12)
+  assert(map_waw_weapon_state(13) == 13);
   for (int ws = 26; ws <= 28; ++ws) assert(map_waw_weapon_state(ws) == 0);
   assert(map_waw_weapon_state(15) == 15);
+
+  // XInput rumble slot stays live across transient WinMM probes on the same device
+  // and drops immediately to -1 when disconnected or when XInput has no attached slot.
+  assert(active_xinput_slot(0, true) == 0);
+  assert(active_xinput_slot(3, true) == 3);
+  assert(active_xinput_slot(-1, true) == -1);
+  assert(active_xinput_slot(4, true) == -1);
+  assert(active_xinput_slot(0, false) == -1);
+  {
+    XInputSelector xsel;
+    DualPadArbitrator arb;
+    bool hasX = true;
+    PadSnapshot xState{}, wState{}, out{};
+    auto pollX = [&](PadSnapshot& dst) {
+      return xsel.poll(100, [&](int idx, PadSnapshot& s) {
+        if (!hasX || idx != 0) return false;
+        s = xState;
+        return true;
+      }, [](const char*, int) {}, dst);
+    };
+    auto pollW = [&](PadSnapshot& dst) { dst = wState; return true; };
+    bool conn = arb.poll(100, pollX, pollW, out);
+    assert(conn && xsel.slot == 0 && !arb.preferWinmm);
+    assert(active_xinput_slot(xsel.slot, conn) == 0);
+    // Transient WinMM button probe flips preferWinmm=true while XInput slot 0 stays attached.
+    wState.buttons = kBtnA;
+    conn = arb.poll(140, pollX, pollW, out);
+    assert(conn && arb.preferWinmm && xsel.slot == 0);
+    assert(active_xinput_slot(xsel.slot, conn) == 0);
+    // Once XInput actually disconnects, xsel.slot becomes -1 and rumble slot clears.
+    hasX = false;
+    conn = arb.poll(180, pollX, pollW, out);
+    assert(conn && xsel.slot == -1);
+    assert(active_xinput_slot(xsel.slot, conn) == -1);
+  }
 }
 
 int main() {

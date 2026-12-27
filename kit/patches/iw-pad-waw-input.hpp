@@ -699,11 +699,19 @@ struct MenuCursorGuard {
   }
 };
 
+// Returns the live XInput slot for rumble whenever XInput has an attached pad,
+// preserving rumble across transient WinMM probes on the same WineBus device.
+inline int active_xinput_slot(int xinputSlot, bool connected) {
+  return (connected && xinputSlot >= 0 && xinputSlot < 4) ? xinputSlot : -1;
+}
+
 // Maps T4 weaponstate_t into IW-Pad's MW2 weaponState conventions:
-// T4 reload states are 7..11 (IW-Pad checks 8..12) and bipod states are 26..28
-// (IW-Pad treats 26..28 as stunned and disables aim assist).
+// T4 reload states are 7..11 (IW-Pad checks 8..12), T4 WEAPON_MELEE_INIT is 12
+// (must not alias MW2 WEAPON_RELOAD_END = 12 and suppress melee/fire rumble),
+// and T4 bipod states are 26..28 (IW-Pad treats 26..28 as stunned).
 inline int map_waw_weapon_state(int ws) {
   if (ws >= 7 && ws <= 11) return 8;
+  if (ws == 12) return 13;
   if (ws >= 26 && ws <= 28) return 0;
   return ws;
 }

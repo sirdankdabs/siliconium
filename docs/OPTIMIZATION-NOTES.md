@@ -309,3 +309,18 @@ not see this.
   - `kit/payload/steam/pad-mapper.exe` (PE32, 40,448 B): `8be079f1…` (unchanged)
   - All 16 prior upstream + Siliconium digests (including `ed289011…`/`361bd2b6…` and `8500420e…`/`bc63b559…`) remain in `steam_mod_iwpad_known_sha()` alongside the 2 current digests (18 total) so existing installs self-heal cleanly.
 
+### Universal IW-Pad v2.1 Addendum: Classic SDL3 Rumble & WaW R_TextWidth Trampoline (2026-12-27)
+- **Classic Wine SDL3 rumble fix (`kit/tools/configure-ds4.sh`):**
+  - Classic Wine ships `sdl2-compat` (2.32.64) wrapping `libSDL3.0.dylib` (SDL 3.4.8), which aliases BOTH `SDL_JOYSTICK_HIDAPI_PS4_RUMBLE` and `SDL_JOYSTICK_HIDAPI_PS5_RUMBLE` onto SDL3's single global hint `SDL_JOYSTICK_ENHANCED_REPORTS`. Forcing either hint to `0` caused `winebus.so` to skip HID haptics on Bluetooth DS4, Bluetooth DualSense/Edge, and Nintendo Switch Pro/Joy-Con (both USB and Bluetooth).
+  - Because Classic Wine already ships 3-layer async rumble (`wine-xinput-async-vibration.patch` `rumble_thread_proc` + `wine-winebus-vibration.patch` `write_cs` + SDL3 async rumble thread), `configure_ds4_env()` now leaves `SDL_JOYSTICK_HIDAPI_PS4_RUMBLE` and `SDL_JOYSTICK_HIDAPI_PS5_RUMBLE` unset by default on Classic Wine (while still honoring explicit `SIL_PS4_BT_RUMBLE=0|1`, `SIL_PS5_BT_RUMBLE=0|1`, and caller overrides), and `configure_ds4_cx_env()` prunes stale `="0"` entries from existing `<prefix>/user.reg` files so enhanced reports and rumble are restored automatically.
+  - CrossArch (`kit/tools/crossarch-controllers.sh`, real SDL 2.32.10 + synchronous `xinput1_4.dll`) remains opt-in and untouched.
+- **WaW weapon pickup hint spacing & rumble resilience (`kit/patches/iw-pad-look.hpp`, `iw-pad-rumble.hpp`, `iw-pad-waw-input.hpp`, `iw-pad-universal-v0.1.3.patch`):**
+  - Replaced WaW's `R_TextWidth` auto-scan and hook with a fail-closed x86-32 stolen-prologue trampoline (`iwpad_look::waw_text_width_with_icons`, 3-arg cdecl caller gate, and x86-32 prologue relocator with backward-branch safety) that calls the original `R_TextWidth` for plain text chunks and sums exact T4 inline icon pixel widths (zero `SEH_ReadCharFromString` ABI or `Font_s::glyphs` coupling), with explicit `WaW: R_TextWidth hooked at ...` / `WaW: R_TextWidth scan missed ...` diagnostics.
+  - Fixed `map_waw_weapon_state(12) -> 13` so T4 `WEAPON_MELEE_INIT=12` does not alias reload and suppress melee/fire rumble or aim assist; kept `g_activeXInputSlot` bound via `active_xinput_slot()` across transient WinMM probes on the same WineBus pad; added `XInputGetCapabilities` FFB logging (`rumble: slot %d ffb=%d`) and lock-free first-error capture for `XInputSetState`.
+- **Updated deterministic payload digests & 22-SHA self-healing allowlist (`steam_mod_iwpad_known_sha()` in `kit/tools/steam-mods.sh`):**
+  - `kit/payload/steam/iw-pad32-auto.dll` (PE32, 550,912 B): `10325e4c...`
+  - `kit/payload/steam/iw-pad64-auto.dll` (PE32+, 351,744 B): `541812d2...`
+  - `kit/payload/steam/iw-pad-auto.exe` (PE32+, 263,168 B): `a646b4b0...` (unchanged)
+  - `kit/payload/steam/pad-mapper.exe` (PE32, 40,960 B): `8e13d63c...` (unchanged)
+  - All 20 prior upstream + Siliconium digests (including v1.7.0-v1.7.2 `69af8d79...`/`30d07aea...`) remain in `steam_mod_iwpad_known_sha()` alongside the 2 new digests (22 total) so existing installs self-heal cleanly.
+

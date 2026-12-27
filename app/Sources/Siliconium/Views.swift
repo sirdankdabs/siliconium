@@ -41,10 +41,12 @@ struct SiliconiumApp: App {
                 Button("Permissions…") { AppState.shared.openPermissions() }
                 Button("Storage & Shaders…") { AppState.shared.openStorageCleanup() }
                 Button("Check for Updates…") { AppState.shared.checkForAppUpdate(manual: true) }
+                Button("Release Notes…") { AppState.shared.openReleaseNotes() }
                 Button("Show Logs") { Paths.showLogs() }
             }
             CommandGroup(replacing: .help) {
                 Button("Welcome to Siliconium…") { AppState.shared.openWelcomeFromHelp() }
+                Button("Release Notes…") { AppState.shared.openReleaseNotes() }
                 Button("Permissions…") { AppState.shared.openPermissions() }
                 Divider()
                 Button("Support Siliconium…") { AppState.shared.openSupport() }
@@ -328,7 +330,7 @@ struct ContentView: View {
                 selection = g.usesPlutonium ? .plutonium : g
                 state.goTo = nil
             }
-            .navigationSplitViewColumnWidth(min: 240, ideal: 250, max: 320)
+            .navigationSplitViewColumnWidth(min: 246, ideal: 262, max: 320)
         } detail: {
             // During minimum-size measurement the split view proposes zero
             // width. Keep wrapped setup instructions from expanding the entire
@@ -516,11 +518,12 @@ struct GameRow: View {
                     Circle().fill(dot).frame(width: 6, height: 6)
                     Text(status(label)).font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.72))
-                        .lineLimit(2)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.86)
+                    Spacer(minLength: 4)
+                    LiveSidebarCountPill(game: game, monitor: state.livePlayers)
                 }
             }
-            Spacer(minLength: 4)
-            LiveSidebarCountPill(game: game, monitor: state.livePlayers)
         }
         .padding(.vertical, 3)
         .accessibilityElement(children: .combine)
@@ -3131,13 +3134,90 @@ struct WhatsNewView: View {
     let notes: String
     let close: () -> Void
 
+    @State private var selectedVersion: String
+    private let allEntries: [AppState.ReleaseNoteEntry]
+
+    init(version: String, notes: String, close: @escaping () -> Void) {
+        self.version = version
+        self.notes = notes
+        self.close = close
+        let parsed = AppState.allReleaseNotes()
+        self.allEntries = parsed
+        let initial = parsed.contains(where: { $0.version == version })
+            ? version
+            : (parsed.first?.version ?? version)
+        _selectedVersion = State(initialValue: initial)
+    }
+
+    private var showingAll: Bool { selectedVersion == "__all__" }
+
+    private var displayedNotes: String {
+        allEntries.first(where: { $0.version == selectedVersion })?.notes ?? notes
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("What's new in Siliconium \(version)").font(.system(size: 20, weight: .bold))
+            HStack(alignment: .center, spacing: 12) {
+                Text(showingAll
+                     ? "Siliconium Release History"
+                     : "What's new in Siliconium \(selectedVersion)")
+                    .font(.system(size: 20, weight: .bold))
+                Spacer()
+                if allEntries.count > 1 {
+                    Picker("Version", selection: $selectedVersion) {
+                        ForEach(allEntries) { entry in
+                            Text(entry.version == version
+                                 ? "\(entry.version) (Current)"
+                                 : entry.version)
+                                .tag(entry.version)
+                        }
+                        Divider()
+                        Text("All versions").tag("__all__")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 150)
+                    .help("Browse release notes from earlier versions")
+                }
+            }
             ScrollView {
-                ReleaseNotesView(notes: notes, bodySize: 13)
+                if showingAll {
+                    VStack(alignment: .leading, spacing: 18) {
+                        ForEach(allEntries) { entry in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Text("Siliconium \(entry.version)")
+                                        .font(.system(size: 16, weight: .bold))
+                                    if entry.version == version {
+                                        Text("Current")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(.white.opacity(0.14), in: Capsule())
+                                    }
+                                }
+                                ReleaseNotesView(notes: entry.notes, bodySize: 13)
+                            }
+                            if entry.id != allEntries.last?.id {
+                                Divider().opacity(0.25)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ReleaseNotesView(notes: displayedNotes, bodySize: 13)
+                }
             }
             HStack {
+                if allEntries.count > 1 && !showingAll {
+                    Button("See all versions") { selectedVersion = "__all__" }
+                        .buttonStyle(.link)
+                        .font(.system(size: 12))
+                } else if showingAll {
+                    Button("Back to \(version)") { selectedVersion = version }
+                        .buttonStyle(.link)
+                        .font(.system(size: 12))
+                }
                 Spacer()
                 Button("Continue") { close() }.keyboardShortcut(.defaultAction)
             }
@@ -3443,8 +3523,14 @@ struct EngineFooter: View {
         VStack(alignment: .leading, spacing: 6) {
             Divider()
             HStack(spacing: 4) {
-                Text("Siliconium \(state.appVersion)")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                Button {
+                    state.openReleaseNotes()
+                } label: {
+                    Text("Siliconium \(state.appVersion)")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("View release notes for this and previous versions")
                 if let release = state.availableAppUpdate, !state.isInstallingAppUpdate {
                     Button("Update to \(release.version)") { state.openAppUpdatePrompt() }
                         .font(.system(size: 10)).buttonStyle(.link)

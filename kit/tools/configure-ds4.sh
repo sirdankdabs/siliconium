@@ -10,10 +10,11 @@ CONFIGURE_DS4_CX_VARS="SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI 
 # WineBus loads SDL inside background winedevice.exe (sometimes at prefix prewarm).
 # Keep background joystick events active across Steam/game focus transitions,
 # enable SDL's built-in HIDAPI drivers across PlayStation/Nintendo/Xbox/Stadia/
-# Luna/GameCube controllers, explicitly default PS4/PS5 Bluetooth rumble off to
-# override CrossOver winebus.so's CW HACK 19629 (opt-in via SIL_PS4_BT_RUMBLE=1
-# / SIL_PS5_BT_RUMBLE=1), keep positional ABXY on Nintendo controllers, and
-# enable 1 kHz stick batching — while honoring explicit caller or global opt-outs.
+# Luna/GameCube controllers, leave PS4/PS5 rumble hints unset by default on Classic
+# Wine (where sdl2-compat aliases both to SDL3's global SDL_JOYSTICK_ENHANCED_REPORTS
+# and 3-layer async rumble is active, while honoring explicit SIL_PS4_BT_RUMBLE=0|1
+# / SIL_PS5_BT_RUMBLE=0|1 overrides), keep positional ABXY on Nintendo controllers,
+# and enable 1 kHz stick batching, while honoring explicit caller or global opt-outs.
 configure_ds4_env() {
   local v val
   if [ -z "${SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS+x}" ]; then
@@ -52,16 +53,30 @@ configure_ds4_env() {
     done
   fi
 
-  # CrossOver's classic winebus.so forces SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1 and
-  # SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1 via SDL_SetHint (CW HACK 19629) when unset.
-  # Explicitly exporting 0 prevents DS4 BT report 0x11 and DualSense BT report
-  # 0x31 drops/stalls on macOS; wired USB rumble still works normally.
+  # Classic Wine ships sdl2-compat (2.32.64) -> libSDL3.0.dylib (SDL 3.4.8),
+  # which aliases BOTH SDL_JOYSTICK_HIDAPI_PS4_RUMBLE and
+  # SDL_JOYSTICK_HIDAPI_PS5_RUMBLE onto SDL3's single global hint
+  # SDL_JOYSTICK_ENHANCED_REPORTS. Forcing either to 0 kills rumble on
+  # Bluetooth DS4, Bluetooth DualSense/Edge, AND Nintendo Switch Pro/Joy-Con
+  # (both USB and BT). Because Classic Wine already ships 3-layer async rumble
+  # (xinput rumble_thread_proc + winebus.sys write_cs + SDL3 rumble thread),
+  # leave both unset by default so configure_ds4_cx_env prunes any stale ="0"
+  # entries from user.reg and CrossOver winebus.so enables enhanced reports.
+  # Explicit opt-out/opt-in (SIL_PS4_BT_RUMBLE=0|1, SIL_PS5_BT_RUMBLE=0|1) and
+  # caller SDL_JOYSTICK_HIDAPI_PS{4,5}_RUMBLE overrides are still honored.
   if [ -z "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE+x}" ] ||
      { [ "${_sil_ds4_def_ps4_rumble:-0}" = 1 ] && [ "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE:-}" = "${_sil_ds4_val_ps4_rumble:-}" ]; }; then
-    val="${SIL_PS4_BT_RUMBLE:-0}"
-    export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE="$val"
-    _sil_ds4_def_ps4_rumble=1
-    _sil_ds4_val_ps4_rumble=$val
+    case "${SIL_PS4_BT_RUMBLE:-}" in
+      0|1)
+        val=$SIL_PS4_BT_RUMBLE
+        export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE="$val"
+        _sil_ds4_def_ps4_rumble=1
+        _sil_ds4_val_ps4_rumble=$val ;;
+      *)
+        unset SDL_JOYSTICK_HIDAPI_PS4_RUMBLE
+        _sil_ds4_def_ps4_rumble=0
+        _sil_ds4_val_ps4_rumble= ;;
+    esac
   else
     export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE
     _sil_ds4_def_ps4_rumble=0
@@ -69,10 +84,17 @@ configure_ds4_env() {
 
   if [ -z "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE+x}" ] ||
      { [ "${_sil_ds4_def_ps5_rumble:-0}" = 1 ] && [ "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE:-}" = "${_sil_ds4_val_ps5_rumble:-}" ]; }; then
-    val="${SIL_PS5_BT_RUMBLE:-0}"
-    export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE="$val"
-    _sil_ds4_def_ps5_rumble=1
-    _sil_ds4_val_ps5_rumble=$val
+    case "${SIL_PS5_BT_RUMBLE:-}" in
+      0|1)
+        val=$SIL_PS5_BT_RUMBLE
+        export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE="$val"
+        _sil_ds4_def_ps5_rumble=1
+        _sil_ds4_val_ps5_rumble=$val ;;
+      *)
+        unset SDL_JOYSTICK_HIDAPI_PS5_RUMBLE
+        _sil_ds4_def_ps5_rumble=0
+        _sil_ds4_val_ps5_rumble= ;;
+    esac
   else
     export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE
     _sil_ds4_def_ps5_rumble=0

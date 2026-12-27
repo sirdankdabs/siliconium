@@ -16,6 +16,10 @@ struct LiveServerInfo: Identifiable, Sendable, Equatable {
     let isZombies: Bool
     let countryCode: String?
     let playerNames: [String]
+
+    var ipString: String {
+        address.split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
+    }
 }
 
 struct LiveGameActivity: Sendable, Equatable {
@@ -232,42 +236,37 @@ enum LivePlayersParser {
             var bucket = buckets[target] ?? Bucket()
             bucket.serverCount += 1
             if isZM { bucket.zmPlayers += humans } else { bucket.mpPlayers += humans }
+            if humans > 0 { bucket.activeServerCount += 1 }
 
-            if humans > 0 {
-                bucket.activeServerCount += 1
-                let ip = dto.ip ?? ""
-                let port = dto.port ?? 0
-                let addr = "\(ip):\(port)"
-                let cleanName = stripColorCodes(dto.hostname ?? "")
-                let names = humanList.compactMap { p -> String? in
-                    let n = stripColorCodes(p.username ?? "")
-                    return n.isEmpty ? nil : n
-                }
-                let server = LiveServerInfo(
-                    id: "pluto:\(rawGame):\(addr)",
-                    name: cleanName.isEmpty ? "Plutonium Server" : cleanName,
-                    address: addr,
-                    map: prettyMapName(dto.map ?? ""),
-                    mode: prettyModeName(dto.gametype ?? "", isZombies: isZM),
-                    players: humans,
-                    maxPlayers: maxP,
-                    bots: bots,
-                    isZombies: isZM,
-                    countryCode: nil,
-                    playerNames: names
-                )
-                bucket.servers.append(server)
+            let ip = dto.ip ?? ""
+            let port = dto.port ?? 0
+            let addr = "\(ip):\(port)"
+            let cleanName = stripColorCodes(dto.hostname ?? "")
+            let names = humanList.compactMap { p -> String? in
+                let n = stripColorCodes(p.username ?? "")
+                return n.isEmpty ? nil : n
             }
+            let server = LiveServerInfo(
+                id: "pluto:\(rawGame):\(addr)",
+                name: cleanName.isEmpty ? "Plutonium Server" : cleanName,
+                address: addr,
+                map: prettyMapName(dto.map ?? ""),
+                mode: prettyModeName(dto.gametype ?? "", isZombies: isZM),
+                players: humans,
+                maxPlayers: maxP,
+                bots: bots,
+                isZombies: isZM,
+                countryCode: nil,
+                playerNames: names
+            )
+            bucket.servers.append(server)
             buckets[target] = bucket
         }
 
         var result: [Game: LiveGameActivity] = [:]
         for game in Game.plutoniumGames {
             let b = buckets[game] ?? Bucket()
-            let sorted = b.servers.sorted {
-                if $0.players != $1.players { return $0.players > $1.players }
-                return $0.maxPlayers > $1.maxPlayers
-            }
+            let sorted = sortServers(b.servers)
             let splitsZM = game != .iw5
             result[game] = LiveGameActivity(
                 totalPlayers: b.mpPlayers + b.zmPlayers,
@@ -275,12 +274,78 @@ enum LivePlayersParser {
                 zmPlayers: splitsZM ? b.zmPlayers : nil,
                 serverCount: b.serverCount,
                 activeServerCount: b.activeServerCount,
-                topServers: Array(sorted.prefix(30)),
+                topServers: sorted,
                 sourceLabel: "Plutonium",
                 updatedAt: now
             )
         }
         return result
+    }
+
+    /// Sort servers with populated human lobbies strictly first, then bots, max players, and name.
+    nonisolated static func sortServers(_ servers: [LiveServerInfo]) -> [LiveServerInfo] {
+        servers.sorted {
+            if $0.players != $1.players { return $0.players > $1.players }
+            if $0.bots != $1.bots { return $0.bots > $1.bots }
+            if $0.maxPlayers != $1.maxPlayers { return $0.maxPlayers > $1.maxPlayers }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    /// Filter servers by search query (matching name, map, mode, country code/name, address, or player names).
+    nonisolated static func filterServers(_ servers: [LiveServerInfo], query: String, includeEmpty: Bool) -> [LiveServerInfo] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let searching = !q.isEmpty
+        return servers.filter { server in
+            if !searching && !includeEmpty && server.players == 0 { return false }
+            if !searching { return true }
+            if server.name.lowercased().contains(q) { return true }
+            if server.map.lowercased().contains(q) { return true }
+            if server.mode.lowercased().contains(q) { return true }
+            if server.address.lowercased().contains(q) { return true }
+            if let cc = server.countryCode {
+                if cc.lowercased() == q { return true }
+                if let regionName = countryDisplayName(cc)?.lowercased(), regionName.contains(q) { return true }
+            }
+            if server.playerNames.contains(where: { $0.lowercased().contains(q) }) { return true }
+            return false
+        }
+    }
+
+    /// Extract an `[ip: COUNTRY_CODE]` lookup dictionary from a GameServe.rs `/api/v1/servers` payload.
+    nonisolated static func parseGameServersCountryMap(_ data: Data) -> (countries: [String: String], hasMore: Bool, count: Int)? {
+        guard let decoded = try? JSONDecoder().decode(GSServersResponse.self, from: data),
+              decoded.success == true,
+              let list = decoded.data?.servers else { return nil }
+        var map: [String: String] = [:]
+        for dto in list {
+            guard let rawCC = dto.location?.countryCode?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                  rawCC.count == 2 else { continue }
+            let ip: String
+            if let direct = dto.ip, !direct.isEmpty {
+                ip = direct
+            } else if let addr = dto.address, let host = addr.split(separator: ":", maxSplits: 1).first {
+                ip = String(host)
+            } else {
+                continue
+            }
+            map[ip] = rawCC
+        }
+        return (map, decoded.data?.pagination?.hasMore ?? false, list.count)
+    }
+
+    /// Fill missing `countryCode` values on servers using a known `[ip: COUNTRY_CODE]` map without altering existing values.
+    nonisolated static func applyCountryCodes(_ servers: [LiveServerInfo], countryMap: [String: String]) -> [LiveServerInfo] {
+        guard !countryMap.isEmpty else { return servers }
+        return servers.map { s in
+            if let existing = s.countryCode, !existing.isEmpty { return s }
+            guard let cc = countryMap[s.ipString] else { return s }
+            return LiveServerInfo(
+                id: s.id, name: s.name, address: s.address, map: s.map, mode: s.mode,
+                players: s.players, maxPlayers: s.maxPlayers, bots: s.bots,
+                isZombies: s.isZombies, countryCode: cc, playerNames: s.playerNames
+            )
+        }
     }
 
     // MARK: - GameServe.rs Stats & Server List Parsers (CoD4X, IW4X, Plutonium Fallback)
@@ -361,6 +426,7 @@ enum LivePlayersParser {
     }
     private struct GSPagination: Decodable {
         let total: Int?
+        let hasMore: Bool?
     }
     private struct GSServerDTO: Decodable {
         let id: String?
@@ -371,13 +437,22 @@ enum LivePlayersParser {
         let players: GSPlayersDTO?
         let map: GSNamedField?
         let mode: GSNamedField?
+        let game: GSGameRefDTO?
         let location: GSLocationDTO?
         let isZombies: Bool?
+    }
+    private struct GSGameRefDTO: Decodable {
+        let id: String?
+    }
+    private struct GSPlayerEntryDTO: Decodable {
+        let username: String?
+        let name: String?
     }
     private struct GSPlayersDTO: Decodable {
         let current: Int?
         let max: Int?
         let bots: Int?
+        let list: [GSPlayerEntryDTO]?
     }
     private struct GSNamedField: Decodable {
         let raw: String?
@@ -387,45 +462,121 @@ enum LivePlayersParser {
         let countryCode: String?
     }
 
-    nonisolated static func parseGameServersList(_ data: Data) -> (servers: [LiveServerInfo], activeTotal: Int)? {
+    private nonisolated static func convertGSServer(_ dto: GSServerDTO, forceZombies: Bool? = nil) -> LiveServerInfo {
+        let current = max(0, dto.players?.current ?? 0)
+        let maxP = max(current, dto.players?.max ?? 0)
+        let bots = max(0, dto.players?.bots ?? 0)
+        let isZM = forceZombies ?? (dto.isZombies ?? false)
+        let addr: String
+        if let a = dto.address, !a.isEmpty {
+            addr = a
+        } else if let ip = dto.ip, let port = dto.port {
+            addr = "\(ip):\(port)"
+        } else {
+            addr = ""
+        }
+        let name = stripColorCodes(dto.name ?? "")
+        let mapName = (dto.map?.display?.isEmpty == false ? dto.map?.display : nil)
+            ?? prettyMapName(dto.map?.raw ?? "")
+        let modeName = (dto.mode?.display?.isEmpty == false ? dto.mode?.display : nil)
+            ?? prettyModeName(dto.mode?.raw ?? "", isZombies: isZM)
+        let names = (dto.players?.list ?? []).compactMap { p -> String? in
+            let n = stripColorCodes(p.username ?? p.name ?? "")
+            return n.isEmpty ? nil : n
+        }
+        return LiveServerInfo(
+            id: dto.id ?? "gs:\(addr)",
+            name: name.isEmpty ? "Community Server" : name,
+            address: addr,
+            map: mapName,
+            mode: modeName,
+            players: current,
+            maxPlayers: maxP,
+            bots: bots,
+            isZombies: isZM,
+            countryCode: dto.location?.countryCode?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+            playerNames: names
+        )
+    }
+
+    nonisolated static func parseGameServersList(_ data: Data) -> (servers: [LiveServerInfo], total: Int, hasMore: Bool)? {
         guard let decoded = try? JSONDecoder().decode(GSServersResponse.self, from: data),
               decoded.success == true,
               let list = decoded.data?.servers else { return nil }
 
-        let servers: [LiveServerInfo] = list.compactMap { dto in
-            let current = max(0, dto.players?.current ?? 0)
-            guard current > 0 else { return nil }
-            let maxP = max(current, dto.players?.max ?? 0)
-            let bots = max(0, dto.players?.bots ?? 0)
-            let addr: String
-            if let a = dto.address, !a.isEmpty {
-                addr = a
-            } else if let ip = dto.ip, let port = dto.port {
-                addr = "\(ip):\(port)"
-            } else {
-                addr = ""
+        let servers: [LiveServerInfo] = list.map { convertGSServer($0) }
+        let total = max(servers.count, decoded.data?.pagination?.total ?? servers.count)
+        let hasMore = decoded.data?.pagination?.hasMore ?? false
+        return (servers, total, hasMore)
+    }
+
+    /// Parses one or more GameServe.rs `platform=plutonium` pages into full per-game Plutonium
+    /// activities (including server lists, player usernames, and country codes) as a seamless
+    /// fallback whenever `plutonium.pw/api/servers` is unavailable or rate-limited.
+    nonisolated static func parseGameServersPlutoniumPages(_ pages: [Data], now: Date = Date()) -> (activities: [Game: LiveGameActivity], countries: [String: String])? {
+        struct Bucket {
+            var mpPlayers = 0
+            var zmPlayers = 0
+            var serverCount = 0
+            var activeServerCount = 0
+            var servers: [LiveServerInfo] = []
+        }
+        var buckets: [Game: Bucket] = [
+            .waw: Bucket(), .bo1: Bucket(), .bo2: Bucket(), .iw5: Bucket()
+        ]
+        var countries: [String: String] = [:]
+        var seen = Set<String>()
+        var parsedAny = false
+
+        for data in pages {
+            guard let decoded = try? JSONDecoder().decode(GSServersResponse.self, from: data),
+                  decoded.success == true,
+                  let list = decoded.data?.servers else { continue }
+            parsedAny = true
+            for dto in list {
+                guard let gid = dto.game?.id?.uppercased() else { continue }
+                let target: Game
+                let isZM: Bool
+                switch gid {
+                case "T4": target = .waw; isZM = dto.isZombies ?? false
+                case "T4ZM": target = .waw; isZM = true
+                case "T5": target = .bo1; isZM = dto.isZombies ?? false
+                case "T5ZM": target = .bo1; isZM = true
+                case "T6": target = .bo2; isZM = dto.isZombies ?? false
+                case "T6ZM": target = .bo2; isZM = true
+                case "IW5": target = .iw5; isZM = false
+                default: continue
+                }
+                let server = convertGSServer(dto, forceZombies: isZM)
+                guard seen.insert(server.id).inserted else { continue }
+                if let cc = server.countryCode, cc.count == 2, !server.ipString.isEmpty {
+                    countries[server.ipString] = cc
+                }
+                var b = buckets[target] ?? Bucket()
+                b.serverCount += 1
+                if isZM { b.zmPlayers += server.players } else { b.mpPlayers += server.players }
+                if server.players > 0 { b.activeServerCount += 1 }
+                b.servers.append(server)
+                buckets[target] = b
             }
-            let name = stripColorCodes(dto.name ?? "")
-            let mapName = (dto.map?.display?.isEmpty == false ? dto.map?.display : nil)
-                ?? prettyMapName(dto.map?.raw ?? "")
-            let modeName = (dto.mode?.display?.isEmpty == false ? dto.mode?.display : nil)
-                ?? prettyModeName(dto.mode?.raw ?? "", isZombies: dto.isZombies ?? false)
-            return LiveServerInfo(
-                id: dto.id ?? "gs:\(addr)",
-                name: name.isEmpty ? "Community Server" : name,
-                address: addr,
-                map: mapName,
-                mode: modeName,
-                players: current,
-                maxPlayers: maxP,
-                bots: bots,
-                isZombies: dto.isZombies ?? false,
-                countryCode: dto.location?.countryCode?.uppercased(),
-                playerNames: []
+        }
+        guard parsedAny else { return nil }
+        var result: [Game: LiveGameActivity] = [:]
+        for game in Game.plutoniumGames {
+            let b = buckets[game] ?? Bucket()
+            let splitsZM = game != .iw5
+            result[game] = LiveGameActivity(
+                totalPlayers: b.mpPlayers + b.zmPlayers,
+                mpPlayers: splitsZM ? b.mpPlayers : nil,
+                zmPlayers: splitsZM ? b.zmPlayers : nil,
+                serverCount: b.serverCount,
+                activeServerCount: b.activeServerCount,
+                topServers: sortServers(b.servers),
+                sourceLabel: "GameServe.rs",
+                updatedAt: now
             )
         }
-        let activeTotal = max(servers.count, decoded.data?.pagination?.total ?? servers.count)
-        return (servers, activeTotal)
+        return (result, countries)
     }
 
     // MARK: - Ezz BOIII Binary UDP Protocol Parsers
@@ -552,16 +703,276 @@ private enum LivePlayersClient {
     }
 
     nonisolated static func fetchGameServersList(tag: String) async -> (servers: [LiveServerInfo], activeTotal: Int)? {
-        guard let data = await fetchURL("https://gameserve.rs/api/v1/servers?game=\(tag)&min_players=1&limit=25") else { return nil }
-        return LivePlayersParser.parseGameServersList(data)
+        var all: [LiveServerInfo] = []
+        var seen = Set<String>()
+        var offset = 0
+        for _ in 0..<3 {
+            guard let data = await fetchURL("https://gameserve.rs/api/v1/servers?game=\(tag)&limit=500&offset=\(offset)"),
+                  let page = LivePlayersParser.parseGameServersList(data) else {
+                break
+            }
+            for s in page.servers where seen.insert(s.id).inserted {
+                all.append(s)
+            }
+            if !page.hasMore || page.servers.isEmpty { break }
+            offset += page.servers.count
+        }
+        guard !all.isEmpty else { return nil }
+        let sorted = LivePlayersParser.sortServers(all)
+        let activeCount = sorted.reduce(0) { $0 + ($1.players > 0 ? 1 : 0) }
+        return (sorted, activeCount)
+    }
+
+    /// Full GameServe.rs Plutonium server list fallback (all pages of `platform=plutonium`),
+    /// returning both complete per-game server lists (with player names and country codes) and
+    /// the `[ip: countryCode]` enrichment dictionary.
+    nonisolated static func fetchGameServersPlutonium() async -> (activities: [Game: LiveGameActivity], countries: [String: String])? {
+        var pages: [Data] = []
+        var offset = 0
+        for _ in 0..<4 {
+            guard let data = await fetchURL("https://gameserve.rs/api/v1/servers?platform=plutonium&limit=500&offset=\(offset)"),
+                  let pageMeta = LivePlayersParser.parseGameServersCountryMap(data) else { break }
+            pages.append(data)
+            if !pageMeta.hasMore || pageMeta.count == 0 { break }
+            offset += pageMeta.count
+        }
+        guard !pages.isEmpty else { return nil }
+        return LivePlayersParser.parseGameServersPlutoniumPages(pages)
+    }
+
+    /// Fetches GeoIP country codes for Plutonium and BOIII (T7) server IPs from GameServe.rs.
+    /// Plutonium's own `/api/servers` API omits country metadata; this enriches 100% of Plutonium IPs
+    /// in ~64 KB gzipped and is cached by LivePlayerMonitor for 10 minutes.
+    nonisolated static func fetchSupplementalCountryMap() async -> [String: String] {
+        async let plutoMap = fetchCountryPages(query: "platform=plutonium", maxPages: 4)
+        async let t7Map = fetchCountryPages(query: "game=T7", maxPages: 1)
+        let (p, t) = await (plutoMap, t7Map)
+        var merged = t
+        for (ip, cc) in p { merged[ip] = cc }
+        return merged
+    }
+
+    private nonisolated static func fetchCountryPages(query: String, maxPages: Int) async -> [String: String] {
+        var map: [String: String] = [:]
+        var offset = 0
+        for _ in 0..<maxPages {
+            guard let data = await fetchURL("https://gameserve.rs/api/v1/servers?\(query)&limit=500&offset=\(offset)"),
+                  let page = LivePlayersParser.parseGameServersCountryMap(data) else { break }
+            for (ip, cc) in page.countries { map[ip] = cc }
+            if !page.hasMore || page.count == 0 { break }
+            offset += page.count
+        }
+        return map
     }
 
     /// Queries Ezz BOIII's official master servers (`master.ezz.lol:20810`, fallback `m.ezz.lol:20810`)
     /// directly via UDP and runs a bounded single-socket `getinfo` fan-out to get genuine human counts.
-    nonisolated static func fetchEzzBOIII() async -> LiveGameActivity? {
+    nonisolated static func fetchEzzBOIII() async -> (activity: LiveGameActivity, pings: [String: Int])? {
         await Task.detached(priority: .utility) {
             queryEzzBOIIISync()
         }.value
+    }
+
+    private struct PingTarget: Sendable {
+        let ipStr: String
+        let ip: UInt32
+        let ports: [UInt16]
+    }
+
+    /// Measures real RTT latency (ms) for a batch of server endpoints using macOS unprivileged
+    /// ICMP datagram sockets (SOCK_DGRAM + IPPROTO_ICMP), with UDP `getinfo` + `getchallenge`
+    /// fallback for hosts that filter ICMP (e.g. OVH Game / Path.net / Hetzner DDoS filters).
+    /// Deduplicates by IPv4 address (up to 60 unique IPs per batch).
+    nonisolated static func measurePings(
+        for servers: [LiveServerInfo],
+        fallbackPortsByIP: [String: [UInt16]] = [:]
+    ) async -> [String: Int] {
+        var targets: [PingTarget] = []
+        var seenIPs = Set<UInt32>()
+        for s in servers {
+            guard let ep = parseIPv4Endpoint(s.address), seenIPs.insert(ep.ip).inserted else { continue }
+            var ports: [UInt16] = [ep.port]
+            if let extras = fallbackPortsByIP[ep.ipString] {
+                for p in extras where !ports.contains(p) {
+                    ports.append(p)
+                    if ports.count >= 3 { break }
+                }
+            }
+            targets.append(PingTarget(ipStr: ep.ipString, ip: ep.ip, ports: ports))
+            if targets.count >= 60 { break }
+        }
+        guard !targets.isEmpty else { return [:] }
+        return await Task.detached(priority: .utility) {
+            measurePingsSync(targets)
+        }.value
+    }
+
+    private nonisolated static func parseIPv4Endpoint(_ address: String) -> LivePlayersParser.IPv4Endpoint? {
+        guard let valid = LivePlayersParser.validatedConnectAddress(address) else { return nil }
+        let parts = valid.split(separator: ":")
+        guard parts.count == 2, let port = UInt16(parts[1]) else { return nil }
+        let octets = parts[0].split(separator: ".").compactMap { UInt32($0) }
+        guard octets.count == 4 else { return nil }
+        let ip = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
+        return LivePlayersParser.IPv4Endpoint(ip: ip, port: port)
+    }
+
+    private nonisolated static func icmpChecksum(_ bytes: [UInt8]) -> UInt16 {
+        var sum: UInt32 = 0
+        var i = 0
+        while i + 1 < bytes.count {
+            sum += (UInt32(bytes[i]) << 8) | UInt32(bytes[i + 1])
+            i += 2
+        }
+        if i < bytes.count {
+            sum += UInt32(bytes[i]) << 8
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16)
+        }
+        return ~UInt16(sum & 0xFFFF)
+    }
+
+    private nonisolated static func measurePingsSync(_ targets: [PingTarget]) -> [String: Int] {
+        var results: [String: Int] = [:]
+        var ipToStr: [UInt32: String] = [:]
+        for t in targets { ipToStr[t.ip] = t.ipStr }
+
+        // Pass 1: unprivileged ICMP Echo Request (SOCK_DGRAM, IPPROTO_ICMP works without root on macOS)
+        let icmpFd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
+        if icmpFd >= 0 {
+            defer { Darwin.close(icmpFd) }
+            let fl = fcntl(icmpFd, F_GETFL, 0)
+            if fl >= 0 { _ = fcntl(icmpFd, F_SETFL, fl | O_NONBLOCK) }
+            var sentAt: [UInt32: CFAbsoluteTime] = [:]
+            for (idx, t) in targets.enumerated() {
+                let seq = UInt16((idx + 1) & 0xFFFF)
+                var pkt: [UInt8] = [
+                    8, 0, 0, 0, // type=8 (Echo Request), code=0, checksum=0
+                    0, 0, UInt8(seq >> 8), UInt8(seq & 0xFF),
+                    0x53, 0x49, 0x4C, 0x50, 0x49, 0x4E, 0x47, 0x31 // "SILPING1"
+                ]
+                let cksum = icmpChecksum(pkt)
+                pkt[2] = UInt8(cksum >> 8)
+                pkt[3] = UInt8(cksum & 0xFF)
+                var dst = sockaddr_in()
+                dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                dst.sin_family = sa_family_t(AF_INET)
+                dst.sin_port = 0
+                dst.sin_addr = in_addr(s_addr: t.ip.bigEndian)
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let sent = pkt.withUnsafeBytes { buf -> ssize_t in
+                    withUnsafePointer(to: &dst) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            sendto(icmpFd, buf.baseAddress, buf.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    }
+                }
+                if sent > 0 { sentAt[t.ip] = t0 }
+            }
+
+            let deadline = CFAbsoluteTimeGetCurrent() + 0.65
+            var recvBuf = [UInt8](repeating: 0, count: 1024)
+            while results.count < sentAt.count {
+                let remMs = Int32((deadline - CFAbsoluteTimeGetCurrent()) * 1000)
+                if remMs <= 0 { break }
+                var pfd = pollfd(fd: icmpFd, events: Int16(POLLIN), revents: 0)
+                if Darwin.poll(&pfd, 1, min(remMs, 150)) <= 0 { continue }
+                while true {
+                    var from = sockaddr_in()
+                    var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let n = withUnsafeMutablePointer(to: &from) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            recvfrom(icmpFd, &recvBuf, recvBuf.count, 0, sa, &fromLen)
+                        }
+                    }
+                    if n <= 0 { break }
+                    let now = CFAbsoluteTimeGetCurrent()
+                    let ip = UInt32(bigEndian: from.sin_addr.s_addr)
+                    guard let t0 = sentAt[ip], let ipStr = ipToStr[ip], results[ipStr] == nil else { continue }
+                    // macOS SOCK_DGRAM IPPROTO_ICMP includes the IPv4 header
+                    if n >= 28 {
+                        let ihl = Int(recvBuf[0] & 0x0F) * 4
+                        if ihl >= 20 && n >= ihl + 8 && recvBuf[ihl] != 0 { continue }
+                    }
+                    let ms = max(1, min(999, Int(((now - t0) * 1000.0).rounded())))
+                    results[ipStr] = ms
+                }
+            }
+        }
+
+        // Pass 2: UDP `getinfo` + `getchallenge 0` fallback for hosts that filter ICMP Echo.
+        // Plutonium T4ZM/T5ZM/T6MP/T6ZM disable `getinfo` for anti-amplification but reply immediately to `getchallenge 0`.
+        let remaining = targets.filter { results[$0.ipStr] == nil }
+        if !remaining.isEmpty {
+            let udpFd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            if udpFd >= 0 {
+                defer { Darwin.close(udpFd) }
+                let fl = fcntl(udpFd, F_GETFL, 0)
+                if fl >= 0 { _ = fcntl(udpFd, F_SETFL, fl | O_NONBLOCK) }
+                let probes = [
+                    Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("getinfo sil".utf8),
+                    Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("getchallenge 0".utf8)
+                ]
+                var sentAt: [UInt64: CFAbsoluteTime] = [:]
+                var expectedIPs = Set<UInt32>()
+                for t in remaining {
+                    for port in t.ports {
+                        var dst = sockaddr_in()
+                        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                        dst.sin_family = sa_family_t(AF_INET)
+                        dst.sin_port = port.bigEndian
+                        dst.sin_addr = in_addr(s_addr: t.ip.bigEndian)
+                        let key = (UInt64(t.ip) << 16) | UInt64(port)
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        var sentAny = false
+                        for pkt in probes {
+                            let sent = pkt.withUnsafeBytes { buf -> ssize_t in
+                                withUnsafePointer(to: &dst) { ptr in
+                                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                                        sendto(udpFd, buf.baseAddress, buf.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                                    }
+                                }
+                            }
+                            if sent > 0 { sentAny = true }
+                        }
+                        if sentAny {
+                            sentAt[key] = t0
+                            expectedIPs.insert(t.ip)
+                        }
+                    }
+                }
+                let deadline = CFAbsoluteTimeGetCurrent() + 0.75
+                var recvBuf = [UInt8](repeating: 0, count: 4096)
+                var udpGot = 0
+                while udpGot < expectedIPs.count {
+                    let remMs = Int32((deadline - CFAbsoluteTimeGetCurrent()) * 1000)
+                    if remMs <= 0 { break }
+                    var pfd = pollfd(fd: udpFd, events: Int16(POLLIN), revents: 0)
+                    if Darwin.poll(&pfd, 1, min(remMs, 150)) <= 0 { continue }
+                    while true {
+                        var from = sockaddr_in()
+                        var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                        let n = withUnsafeMutablePointer(to: &from) { ptr in
+                            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                                recvfrom(udpFd, &recvBuf, recvBuf.count, 0, sa, &fromLen)
+                            }
+                        }
+                        if n <= 0 { break }
+                        let now = CFAbsoluteTimeGetCurrent()
+                        let ip = UInt32(bigEndian: from.sin_addr.s_addr)
+                        let port = UInt16(bigEndian: from.sin_port)
+                        guard let ipStr = ipToStr[ip], results[ipStr] == nil else { continue }
+                        let key = (UInt64(ip) << 16) | UInt64(port)
+                        guard let t0 = sentAt[key] else { continue }
+                        let ms = max(1, min(999, Int(((now - t0) * 1000.0).rounded())))
+                        results[ipStr] = ms
+                        udpGot += 1
+                    }
+                }
+            }
+        }
+        return results
     }
 
     private nonisolated static func resolveIPv4(_ host: String, port: UInt16) -> sockaddr_in? {
@@ -576,7 +987,7 @@ private enum LivePlayersClient {
         return addrPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
     }
 
-    private nonisolated static func queryEzzBOIIISync() -> LiveGameActivity? {
+    private nonisolated static func queryEzzBOIIISync() -> (activity: LiveGameActivity, pings: [String: Int])? {
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
@@ -626,14 +1037,16 @@ private enum LivePlayersClient {
 
         guard !endpoints.isEmpty else { return nil }
 
-        // Single-socket getinfo fan-out to all discovered Ezz BOIII servers
+        // Single-socket getinfo fan-out to all discovered Ezz BOIII servers (recording exact send times for RTT ping)
         let infoPacket = Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("getinfo sil".utf8)
+        var sentTimes: [LivePlayersParser.IPv4Endpoint: CFAbsoluteTime] = [:]
         for ep in endpoints {
             var dst = sockaddr_in()
             dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             dst.sin_family = sa_family_t(AF_INET)
             dst.sin_port = ep.port.bigEndian
             dst.sin_addr = in_addr(s_addr: ep.ip.bigEndian)
+            sentTimes[ep] = CFAbsoluteTimeGetCurrent()
             _ = infoPacket.withUnsafeBytes { buf -> ssize_t in
                 withUnsafePointer(to: &dst) { ptr in
                     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
@@ -644,6 +1057,7 @@ private enum LivePlayersClient {
         }
 
         var responded: [LivePlayersParser.IPv4Endpoint: LiveServerInfo] = [:]
+        var ezzPings: [String: Int] = [:]
         let infoDeadline = CFAbsoluteTimeGetCurrent() + 1.25
         var recvBuf = [UInt8](repeating: 0, count: 8192)
         while responded.count < endpoints.count {
@@ -661,6 +1075,7 @@ private enum LivePlayersClient {
                     }
                 }
                 if n <= 0 { break }
+                let now = CFAbsoluteTimeGetCurrent()
                 let ep = LivePlayersParser.IPv4Endpoint(
                     ip: UInt32(bigEndian: from.sin_addr.s_addr),
                     port: UInt16(bigEndian: from.sin_port)
@@ -668,6 +1083,10 @@ private enum LivePlayersClient {
                 guard seenEndpoints.contains(ep), responded[ep] == nil else { continue }
                 if let server = LivePlayersParser.parseEzzInfoResponse(Data(recvBuf[0..<n]), endpoint: ep) {
                     responded[ep] = server
+                    if let t0 = sentTimes[ep] {
+                        let ms = max(1, min(999, Int(((now - t0) * 1000.0).rounded())))
+                        ezzPings[ep.ipString] = min(ezzPings[ep.ipString] ?? ms, ms)
+                    }
                 }
             }
         }
@@ -675,26 +1094,24 @@ private enum LivePlayersClient {
         guard !responded.isEmpty else { return nil }
         var mpPlayers = 0
         var zmPlayers = 0
-        var active: [LiveServerInfo] = []
+        var activeCount = 0
         for server in responded.values {
             if server.isZombies { zmPlayers += server.players } else { mpPlayers += server.players }
-            if server.players > 0 { active.append(server) }
+            if server.players > 0 { activeCount += 1 }
         }
-        active.sort {
-            if $0.players != $1.players { return $0.players > $1.players }
-            return $0.maxPlayers > $1.maxPlayers
-        }
+        let allSorted = LivePlayersParser.sortServers(Array(responded.values))
 
-        return LiveGameActivity(
+        let act = LiveGameActivity(
             totalPlayers: mpPlayers + zmPlayers,
             mpPlayers: mpPlayers,
             zmPlayers: zmPlayers,
             serverCount: responded.count,
-            activeServerCount: active.count,
-            topServers: Array(active.prefix(30)),
+            activeServerCount: activeCount,
+            topServers: allSorted,
             sourceLabel: "Ezz Master",
             updatedAt: Date()
         )
+        return (act, ezzPings)
     }
 }
 
@@ -703,6 +1120,7 @@ private enum LivePlayersClient {
 @MainActor
 final class LivePlayerMonitor: ObservableObject {
     @Published private(set) var activities: [Game: LiveGameActivity] = [:]
+    @Published private(set) var pings: [String: Int] = [:]
     @Published private(set) var isRefreshing = false
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var lastAttemptFailed = false
@@ -712,6 +1130,12 @@ final class LivePlayerMonitor: ObservableObject {
 
     private var pollTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
+    private var scrollPingTask: Task<Void, Never>?
+    private var pendingScrollServers: [LiveServerInfo] = []
+    private var ipCountries: [String: String] = [:]
+    private var countryMapFetchedAt: Date?
+    private var pingTimestamps: [String: Date] = [:]
+    private var inFlightPingIPs = Set<String>()
     private var isAppActive = true
     private var started = false
     private let pollIntervalSeconds: UInt64 = 30
@@ -742,6 +1166,14 @@ final class LivePlayerMonitor: ObservableObject {
     func refresh(force: Bool = true) {
         guard refreshTask == nil else { return }
         if !force, let last = lastUpdated, Date().timeIntervalSince(last) < 5 { return }
+        if force {
+            // Allow manual refresh to immediately re-try any IPs whose prior ping timed out.
+            for ip in Array(pingTimestamps.keys) where pings[ip] == nil {
+                pingTimestamps.removeValue(forKey: ip)
+            }
+        }
+        let needsCountryMap = ipCountries.isEmpty
+            || countryMapFetchedAt.map({ Date().timeIntervalSince($0) >= 600 }) ?? true
         isRefreshing = true
         refreshTask = Task { [weak self] in
             defer {
@@ -754,16 +1186,39 @@ final class LivePlayerMonitor: ObservableObject {
             async let iw4ListReq = LivePlayersClient.fetchGameServersList(tag: "IW4")
             async let hmwListReq = LivePlayersClient.fetchGameServersList(tag: "HMW")
             async let ezzReq = LivePlayersClient.fetchEzzBOIII()
+            async let countryReq: [String: String]? = needsCountryMap
+                ? LivePlayersClient.fetchSupplementalCountryMap()
+                : nil
 
-            let (pluto, stats, iw3List, iw4List, hmwList, ezz) = await (plutoReq, statsReq, iw3ListReq, iw4ListReq, hmwListReq, ezzReq)
+            let (pluto, stats, iw3List, iw4List, hmwList, ezz, fetchedCountries) = await (
+                plutoReq, statsReq, iw3ListReq, iw4ListReq, hmwListReq, ezzReq, countryReq
+            )
             guard !Task.isCancelled, let self else { return }
+
+            if let fetchedCountries, !fetchedCountries.isEmpty {
+                for (ip, cc) in fetchedCountries { self.ipCountries[ip] = cc }
+                self.countryMapFetchedAt = Date()
+            }
+            for list in [iw3List?.servers, iw4List?.servers, hmwList?.servers] {
+                for s in list ?? [] {
+                    if let cc = s.countryCode, !cc.isEmpty, !s.ipString.isEmpty {
+                        self.ipCountries[s.ipString] = cc
+                    }
+                }
+            }
+            let countryMap = self.ipCountries
 
             var merged = self.activities
             var updatedAny = false
 
-            // 1. Plutonium (official API primary, GameServe.rs fallback)
+            // 1. Plutonium (official API primary, full GameServe.rs `platform=plutonium` list fallback, then stats fallback)
             if let pluto {
                 for (g, act) in pluto { merged[g] = act }
+                updatedAny = true
+            } else if let gsPluto = await LivePlayersClient.fetchGameServersPlutonium() {
+                for (g, act) in gsPluto.activities { merged[g] = act }
+                for (ip, cc) in gsPluto.countries { self.ipCountries[ip] = cc }
+                if !gsPluto.countries.isEmpty { self.countryMapFetchedAt = Date() }
                 updatedAny = true
             } else if let stats {
                 for g in Game.plutoniumGames {
@@ -859,13 +1314,33 @@ final class LivePlayerMonitor: ObservableObject {
                 updatedAny = true
             }
 
-            // 5. BOIII / Ezz (direct official Ezz master UDP)
+            // 5. BOIII / Ezz (direct official Ezz master UDP, includes live RTT ping)
             if let ezz {
-                merged[.boiii] = ezz
+                merged[.boiii] = ezz.activity
+                let now = Date()
+                for (ip, ms) in ezz.pings {
+                    self.pings[ip] = ms
+                    self.pingTimestamps[ip] = now
+                }
                 updatedAny = true
             }
 
             if updatedAny {
+                if !countryMap.isEmpty {
+                    for (g, act) in merged {
+                        let enriched = LivePlayersParser.applyCountryCodes(act.topServers, countryMap: countryMap)
+                        merged[g] = LiveGameActivity(
+                            totalPlayers: act.totalPlayers,
+                            mpPlayers: act.mpPlayers,
+                            zmPlayers: act.zmPlayers,
+                            serverCount: act.serverCount,
+                            activeServerCount: act.activeServerCount,
+                            topServers: enriched,
+                            sourceLabel: act.sourceLabel,
+                            updatedAt: act.updatedAt
+                        )
+                    }
+                }
                 self.activities = merged
                 self.lastUpdated = Date()
                 self.lastAttemptFailed = false
@@ -891,6 +1366,77 @@ final class LivePlayerMonitor: ObservableObject {
         }
         return activities[game]
     }
+
+    func ping(for server: LiveServerInfo) -> Int? {
+        pings[server.ipString]
+    }
+
+    /// Measures real RTT ping on demand for visible servers whose IP is uncached or older than 60 s.
+    func pingServers(_ servers: [LiveServerInfo]) {
+        guard !isPausedForGame() else { return }
+        let now = Date()
+        var pending: [LiveServerInfo] = []
+        var queuedIPs = Set<String>()
+        for s in servers {
+            let ip = s.ipString
+            guard !ip.isEmpty, !inFlightPingIPs.contains(ip), queuedIPs.insert(ip).inserted else { continue }
+            if let ts = pingTimestamps[ip], now.timeIntervalSince(ts) < 60 { continue }
+            pending.append(s)
+            if pending.count >= 60 { break }
+        }
+        guard !pending.isEmpty else { return }
+        let batchIPs = Set(pending.map(\.ipString))
+        let fallbackPorts = knownPortsByIP(for: batchIPs)
+        inFlightPingIPs.formUnion(batchIPs)
+        Task { [weak self] in
+            let measured = await LivePlayersClient.measurePings(for: pending, fallbackPortsByIP: fallbackPorts)
+            guard let self else { return }
+            let finishedAt = Date()
+            self.inFlightPingIPs.subtract(batchIPs)
+            for ip in batchIPs { self.pingTimestamps[ip] = finishedAt }
+            if !measured.isEmpty {
+                for (ip, ms) in measured { self.pings[ip] = ms }
+            }
+        }
+    }
+
+    /// Coalesces `.onAppear` ping requests as the user scrolls past the initial batch of servers.
+    func pingServerIfNeeded(_ server: LiveServerInfo) {
+        guard !isPausedForGame() else { return }
+        let ip = server.ipString
+        guard !ip.isEmpty, !inFlightPingIPs.contains(ip) else { return }
+        if let ts = pingTimestamps[ip], Date().timeIntervalSince(ts) < 60 { return }
+        pendingScrollServers.append(server)
+        guard scrollPingTask == nil else { return }
+        scrollPingTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self else { return }
+            let batch = self.pendingScrollServers
+            self.pendingScrollServers.removeAll(keepingCapacity: true)
+            self.scrollPingTask = nil
+            if !batch.isEmpty { self.pingServers(batch) }
+        }
+    }
+
+    /// Collects up to 3 known UDP game ports per IP across fetched server lists so multi-game hosts
+    /// (e.g. a box running BO1 MP alongside BO2/WaW) can answer UDP ping when ICMP is filtered.
+    private func knownPortsByIP(for ips: Set<String>) -> [String: [UInt16]] {
+        var map: [String: [UInt16]] = [:]
+        for act in activities.values {
+            for s in act.topServers {
+                let ip = s.ipString
+                guard ips.contains(ip) else { continue }
+                let parts = s.address.split(separator: ":", maxSplits: 1)
+                guard parts.count == 2, let port = UInt16(parts[1]), port > 0 else { continue }
+                var arr = map[ip] ?? []
+                if arr.count < 3 && !arr.contains(port) {
+                    arr.append(port)
+                    map[ip] = arr
+                }
+            }
+        }
+        return map
+    }
 }
 
 // MARK: - Shared Formatting Helpers
@@ -910,6 +1456,59 @@ private func liveDotColor(for count: Int) -> Color {
     count > 0 ? Color(red: 0.30, green: 0.82, blue: 0.48) : .white.opacity(0.35)
 }
 
+private func pingColor(for ms: Int) -> Color {
+    if ms < 60 { return Color(red: 0.42, green: 0.90, blue: 0.58) }
+    if ms < 120 { return Color(red: 0.98, green: 0.80, blue: 0.34) }
+    return Color(red: 1.0, green: 0.54, blue: 0.42)
+}
+
+nonisolated func countryFlagEmoji(_ code: String?) -> String? {
+    guard let code, code.count == 2 else { return nil }
+    let upper = code.uppercased()
+    var scalars = String.UnicodeScalarView()
+    for s in upper.unicodeScalars {
+        guard s.value >= 0x41 && s.value <= 0x5A,
+              let flagScalar = UnicodeScalar(0x1F1E6 + (s.value - 0x41)) else { return nil }
+        scalars.append(flagScalar)
+    }
+    return String(scalars)
+}
+
+nonisolated func countryDisplayName(_ code: String?) -> String? {
+    guard let code, code.count == 2 else { return nil }
+    return Locale(identifier: "en_US_POSIX").localizedString(forRegionCode: code.uppercased())
+}
+
+private struct LiveServerSearchField: View {
+    @Binding var query: String
+    let placeholder: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.5))
+            TextField(placeholder, text: $query)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white)
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                .buttonStyle(.plain)
+                .help("Clear search")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.12), lineWidth: 0.6))
+    }
+}
+
 // MARK: - Sidebar Live Player Count Pill
 
 struct LiveSidebarCountPill: View {
@@ -919,16 +1518,16 @@ struct LiveSidebarCountPill: View {
     var body: some View {
         if LivePlayersParser.supportedGames.contains(game),
            let activity = monitor.activity(for: game) {
-            HStack(spacing: 4) {
+            HStack(spacing: 3.5) {
                 Circle()
                     .fill(liveDotColor(for: activity.totalPlayers))
-                    .frame(width: 5, height: 5)
+                    .frame(width: 4.5, height: 4.5)
                 Text(formattedCount(activity.totalPlayers))
-                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.white.opacity(activity.totalPlayers > 0 ? 0.9 : 0.55))
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
             .background(.white.opacity(0.08), in: Capsule())
             .overlay(Capsule().strokeBorder(.white.opacity(0.10), lineWidth: 0.5))
             .fixedSize()
@@ -1083,6 +1682,8 @@ struct LiveServersCard: View {
     @ObservedObject var monitor: LivePlayerMonitor
     @EnvironmentObject var state: AppState
     @State private var modeFilter: ModeFilter = .all
+    @State private var searchQuery = ""
+    @State private var includeEmpty = false
     @State private var showAll = false
 
     private enum ModeFilter: String, CaseIterable {
@@ -1093,7 +1694,7 @@ struct LiveServersCard: View {
 
     private var activity: LiveGameActivity? { monitor.activity(for: game) }
 
-    private var filteredServers: [LiveServerInfo] {
+    private var modeScopedServers: [LiveServerInfo] {
         guard let servers = activity?.topServers else { return [] }
         switch modeFilter {
         case .all: return servers
@@ -1102,40 +1703,115 @@ struct LiveServersCard: View {
         }
     }
 
+    private var filteredServers: [LiveServerInfo] {
+        LivePlayersParser.filterServers(modeScopedServers, query: searchQuery, includeEmpty: includeEmpty)
+    }
+
+    private var isSearching: Bool {
+        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var emptyServerCount: Int {
+        modeScopedServers.reduce(0) { $0 + ($1.players == 0 ? 1 : 0) }
+    }
+
     var body: some View {
         if [.cod4x, .iw4, .boiii, .horizonmw].contains(game) {
             VStack(alignment: .leading, spacing: 10) {
                 headerRow
                 if let activity {
+                    HStack(spacing: 8) {
+                        LiveServerSearchField(query: $searchQuery, placeholder: "Search servers, maps, modes…")
+                        if emptyServerCount > 0 {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    includeEmpty.toggle()
+                                    if includeEmpty { showAll = true }
+                                }
+                            } label: {
+                                Text(includeEmpty ? "Hide empty" : "Show empty (\(emptyServerCount))")
+                                    .font(.system(size: 10.5, weight: includeEmpty ? .semibold : .medium).monospacedDigit())
+                                    .foregroundStyle(.white.opacity(includeEmpty ? 0.95 : 0.7))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(.white.opacity(includeEmpty ? 0.16 : 0.07), in: RoundedRectangle(cornerRadius: 7))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.12), lineWidth: 0.6))
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                            .help("Include servers with 0 players (active servers always stay on top)")
+                        }
+                    }
                     if activity.mpPlayers != nil && activity.zmPlayers != nil {
                         modeFilterBar(activity)
                     }
                     let servers = filteredServers
+                    let displayed = (showAll || isSearching) ? servers : Array(servers.prefix(5))
                     if servers.isEmpty {
-                        Text(activity.totalPlayers == 0
-                             ? "No players online right now across \(formattedCount(activity.serverCount)) servers."
-                             : "No active servers match this filter right now.")
+                        Text(isSearching
+                             ? "No servers match \"\(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))\"."
+                             : (activity.totalPlayers == 0
+                                ? "No players online right now across \(formattedCount(activity.serverCount)) servers. Click Show empty to browse all servers."
+                                : "No active servers match this filter right now."))
                             .font(.system(size: 11.5))
                             .foregroundStyle(.white.opacity(0.65))
                             .padding(.vertical, 4)
                     } else {
-                        let visible = showAll ? Array(servers.prefix(20)) : Array(servers.prefix(5))
-                        VStack(spacing: 4) {
-                            ForEach(visible) { server in
-                                LiveServerRowView(server: server) { copyConnect(server) }
+                        let canJoin = state.canJoinServer(for: game)
+                        if showAll || isSearching {
+                            ScrollView {
+                                LazyVStack(spacing: 4) {
+                                    ForEach(displayed) { server in
+                                        LiveServerRowView(
+                                            server: server,
+                                            pingMs: monitor.ping(for: server),
+                                            canJoin: canJoin,
+                                            onJoin: { state.joinServer(server, for: game) },
+                                            onCopyConnect: { copyConnect(server) }
+                                        )
+                                        .onAppear { monitor.pingServerIfNeeded(server) }
+                                    }
+                                }
+                            }
+                            .frame(maxHeight: 360)
+                        } else {
+                            VStack(spacing: 4) {
+                                ForEach(displayed) { server in
+                                    LiveServerRowView(
+                                        server: server,
+                                        pingMs: monitor.ping(for: server),
+                                        canJoin: canJoin,
+                                        onJoin: { state.joinServer(server, for: game) },
+                                        onCopyConnect: { copyConnect(server) }
+                                    )
+                                }
                             }
                         }
-                        if servers.count > 5 {
-                            Button {
-                                withAnimation(.easeOut(duration: 0.15)) { showAll.toggle() }
-                            } label: {
-                                Text(showAll ? "Show fewer servers" : "Show all \(min(servers.count, 20)) active servers")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.78))
+                        HStack {
+                            if !isSearching && servers.count > 5 {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.15)) { showAll.toggle() }
+                                } label: {
+                                    Text(showAll
+                                         ? "Show fewer servers"
+                                         : (includeEmpty
+                                            ? "Show all \(servers.count) servers"
+                                            : "Show all \(servers.count) active servers"))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.78))
+                                }
+                                .buttonStyle(.plain)
+                            } else if isSearching {
+                                Text("\(servers.count) matching servers")
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.6))
                             }
-                            .buttonStyle(.plain)
-                            .padding(.top, 2)
+                            Spacer()
+                            Text("Double-click a server to join")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.45))
                         }
+                        .padding(.top, 2)
                     }
                 } else if monitor.isRefreshing {
                     HStack(spacing: 8) {
@@ -1159,6 +1835,10 @@ struct LiveServersCard: View {
             .frame(maxWidth: 620, alignment: .leading)
             .background(.black.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.08), lineWidth: 0.75))
+            .task(id: "\(game.rawValue)|\(activity?.updatedAt.timeIntervalSince1970 ?? 0)|\(showAll)|\(includeEmpty)|\(searchQuery)|\(modeFilter.rawValue)") {
+                let target = filteredServers
+                if !target.isEmpty { monitor.pingServers(target) }
+            }
         }
     }
 
@@ -1248,18 +1928,33 @@ struct LiveServersPopover: View {
     let game: Game
     @ObservedObject var monitor: LivePlayerMonitor
     @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
     @State private var modeFilter: Int = 0 // 0=All, 1=MP, 2=ZM
+    @State private var searchQuery = ""
+    @State private var includeEmpty = false
     @State private var expandedServerID: String?
 
     private var activity: LiveGameActivity? { monitor.activity(for: game) }
 
-    private var filteredServers: [LiveServerInfo] {
+    private var modeScopedServers: [LiveServerInfo] {
         guard let servers = activity?.topServers else { return [] }
         switch modeFilter {
         case 1: return servers.filter { !$0.isZombies }
         case 2: return servers.filter { $0.isZombies }
         default: return servers
         }
+    }
+
+    private var filteredServers: [LiveServerInfo] {
+        LivePlayersParser.filterServers(modeScopedServers, query: searchQuery, includeEmpty: includeEmpty)
+    }
+
+    private var isSearching: Bool {
+        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var emptyServerCount: Int {
+        modeScopedServers.reduce(0) { $0 + ($1.players == 0 ? 1 : 0) }
     }
 
     var body: some View {
@@ -1293,6 +1988,27 @@ struct LiveServersPopover: View {
                 .help("Refresh now")
             }
 
+            HStack(spacing: 6) {
+                LiveServerSearchField(
+                    query: $searchQuery,
+                    placeholder: game.usesPlutonium ? "Search servers, maps, players…" : "Search servers, maps, modes…"
+                )
+                if emptyServerCount > 0 {
+                    Button { includeEmpty.toggle() } label: {
+                        Text(includeEmpty ? "Hide empty" : "Empty (\(emptyServerCount))")
+                            .font(.system(size: 10, weight: includeEmpty ? .semibold : .medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(includeEmpty ? 0.95 : 0.7))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 5)
+                            .background(.white.opacity(includeEmpty ? 0.18 : 0.07), in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.12), lineWidth: 0.6))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("Show empty servers (active servers always stay on top)")
+                }
+            }
+
             if let activity, activity.mpPlayers != nil, activity.zmPlayers != nil {
                 HStack(spacing: 6) {
                     popoverFilter(0, "All (\(activity.totalPlayers))")
@@ -1305,24 +2021,33 @@ struct LiveServersPopover: View {
 
             let servers = filteredServers
             if servers.isEmpty {
-                Text("No populated servers right now.")
+                Text(isSearching
+                     ? "No servers match \"\(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))\"."
+                     : "No populated servers right now. Click Empty to view all servers.")
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.65))
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 20)
             } else {
+                let canJoin = state.canJoinServer(for: game)
                 ScrollView {
-                    VStack(spacing: 5) {
+                    LazyVStack(spacing: 5) {
                         ForEach(servers) { server in
                             VStack(alignment: .leading, spacing: 4) {
                                 LiveServerRowView(
                                     server: server,
+                                    pingMs: monitor.ping(for: server),
                                     isExpandable: !server.playerNames.isEmpty,
                                     isExpanded: expandedServerID == server.id,
+                                    canJoin: canJoin,
                                     onToggleExpand: {
                                         withAnimation(.easeOut(duration: 0.14)) {
                                             expandedServerID = expandedServerID == server.id ? nil : server.id
                                         }
+                                    },
+                                    onJoin: {
+                                        if canJoin { dismiss() }
+                                        state.joinServer(server, for: game)
                                     },
                                     onCopyConnect: { copyConnect(server) }
                                 )
@@ -1335,15 +2060,26 @@ struct LiveServersPopover: View {
                                         .padding(.bottom, 6)
                                 }
                             }
+                            .onAppear { monitor.pingServerIfNeeded(server) }
                         }
                     }
                 }
-                .frame(maxHeight: 320)
+                .frame(maxHeight: 360)
+                HStack {
+                    Text("\(servers.count) \(includeEmpty || isSearching ? "servers" : "active servers") · Double-click to join, click row for players")
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.48))
+                    Spacer()
+                }
             }
         }
         .padding(14)
-        .frame(width: 440)
+        .frame(width: 500)
         .preferredColorScheme(.dark)
+        .task(id: "\(game.rawValue)|\(activity?.updatedAt.timeIntervalSince1970 ?? 0)|\(modeFilter)|\(includeEmpty)|\(searchQuery)") {
+            let target = filteredServers
+            if !target.isEmpty { monitor.pingServers(target) }
+        }
     }
 
     private func popoverFilter(_ tag: Int, _ label: String) -> some View {
@@ -1372,9 +2108,12 @@ struct LiveServersPopover: View {
 
 private struct LiveServerRowView: View {
     let server: LiveServerInfo
+    var pingMs: Int? = nil
     var isExpandable: Bool = false
     var isExpanded: Bool = false
+    var canJoin: Bool = false
     var onToggleExpand: (() -> Void)? = nil
+    var onJoin: (() -> Void)? = nil
     let onCopyConnect: () -> Void
     @State private var hovering = false
 
@@ -1383,25 +2122,27 @@ private struct LiveServerRowView: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             VStack(alignment: .leading, spacing: 2) {
+                Text(server.name)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(server.players > 0 ? 0.95 : 0.72))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(server.name)
                 HStack(spacing: 5) {
-                    Text(server.name)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.95))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(server.name)
                     if let cc = server.countryCode, !cc.isEmpty {
-                        Text(cc)
+                        let flag = countryFlagEmoji(cc)
+                        let tooltip = countryDisplayName(cc).map { "\($0) (\(cc))" } ?? cc
+                        Text(flag != nil ? "\(flag!) \(cc)" : cc)
                             .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.6))
+                            .foregroundStyle(.white.opacity(0.76))
                             .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                            .padding(.vertical, 0.5)
+                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 3.5))
+                            .fixedSize()
+                            .help(tooltip)
                     }
-                }
-                HStack(spacing: 5) {
                     Text("\(server.map) · \(server.mode)")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.white.opacity(0.62))
@@ -1411,33 +2152,63 @@ private struct LiveServerRowView: View {
                         Text("· +\(server.bots) bots")
                             .font(.system(size: 10).monospacedDigit())
                             .foregroundStyle(.white.opacity(0.45))
+                            .fixedSize()
                     }
                     if isExpandable {
                         Text(isExpanded ? "· Hide players" : "· View players")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(Color(red: 0.45, green: 0.78, blue: 1.0).opacity(0.85))
+                            .fixedSize()
                     }
                 }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if isExpandable { onToggleExpand?() }
             }
 
             Spacer(minLength: 4)
 
+            if let pingMs {
+                Text("\(pingMs) ms")
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(pingColor(for: pingMs))
+                    .fixedSize()
+                    .help("Measured latency from your Mac: \(pingMs) ms")
+            }
+
             Text(server.maxPlayers > 0 ? "\(server.players)/\(server.maxPlayers)" : "\(server.players)")
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Color(red: 0.42, green: 0.90, blue: 0.58))
+                .foregroundStyle(server.players > 0
+                                 ? Color(red: 0.42, green: 0.90, blue: 0.58)
+                                 : .white.opacity(0.5))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2.5)
-                .background(Color(red: 0.30, green: 0.82, blue: 0.48).opacity(0.14), in: Capsule())
+                .background(server.players > 0
+                            ? Color(red: 0.30, green: 0.82, blue: 0.48).opacity(0.14)
+                            : .white.opacity(0.06),
+                            in: Capsule())
                 .fixedSize()
                 .help(server.bots > 0
                       ? "\(server.players) human players (\(server.bots) bots)"
                       : "\(server.players) human players")
 
             if canConnect {
+                if let onJoin {
+                    Button(action: onJoin) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(canJoin
+                                             ? Color(red: 0.42, green: 0.90, blue: 0.58)
+                                             : .white.opacity(0.4))
+                            .frame(width: 22, height: 22)
+                            .background(canJoin
+                                        ? Color(red: 0.30, green: 0.82, blue: 0.48).opacity(hovering ? 0.28 : 0.16)
+                                        : .white.opacity(0.05),
+                                        in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .help(canJoin
+                          ? "Join \(server.name) directly (or double-click)"
+                          : "Copy /connect \(server.address) (set up game or finish current session to join directly)")
+                    .accessibilityLabel("Join \(server.name)")
+                }
                 Button(action: onCopyConnect) {
                     Image(systemName: "doc.on.doc")
                         .font(.system(size: 10.5))
@@ -1453,6 +2224,13 @@ private struct LiveServerRowView: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
         .background(.white.opacity(hovering ? 0.08 : 0.04), in: RoundedRectangle(cornerRadius: 8))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            if canConnect { onJoin?() }
+        }
+        .onTapGesture(count: 1) {
+            if isExpandable { onToggleExpand?() }
+        }
         .onHover { hovering = $0 }
     }
 }

@@ -300,4 +300,450 @@ inline int compute_inline_icon_px(int iconWidthByte, int fontPixelHeight) {
   return (w + ((w >> 31) & 31)) >> 5;
 }
 
+// Measures a T4 (World at War) string using the engine's original R_TextWidth
+// for plain/colored segments and T4's exact DrawText pixel width formula for
+// inline "^\x01<w><h><ptr4>" / "^\x02<w><h><ptr4>" controller button glyphs.
+// Fast-paths strings without inline icon markers directly to measurePlain.
+template <class MeasureFn>
+inline int waw_text_width_with_icons(const char* text, int maxChars, int fontPixelHeight,
+                                     MeasureFn&& measurePlain) {
+  if (!text || !*text) return 0;
+  bool hasIcon = false;
+  for (const char* p = text; *p; ++p) {
+    if (p[0] == '^' && (p[1] == 1 || p[1] == 2)) {
+      hasIcon = true;
+      break;
+    }
+  }
+  if (!hasIcon) return measurePlain(text, maxChars);
+
+  const int limit = (maxChars > 0) ? maxChars : 0x7fffffff;
+  int lineW = 0, maxW = 0, usedChars = 0;
+  char chunk[256];
+  int chunkLen = 0;
+
+  auto flush = [&]() {
+    if (chunkLen <= 0) return;
+    chunk[chunkLen] = '\0';
+    lineW += measurePlain(chunk, 0);
+    if (lineW > maxW) maxW = lineW;
+    chunkLen = 0;
+  };
+
+  const char* p = text;
+  while (*p && usedChars < limit) {
+    if (*p == '\r' || *p == '\n') {
+      flush();
+      lineW = 0;
+      ++p;
+      continue;
+    }
+    if (*p == '^' && (p[1] == 1 || p[1] == 2)) {
+      int skip = 0, iconW = 0;
+      if (!safe_inline_icon_skip(p + 1, /*iw5=*/false, /*ptrSize=*/4, skip, iconW)) {
+        flush();
+        break;
+      }
+      flush();
+      if (fontPixelHeight > 0) {
+        const int px = compute_inline_icon_px(iconW, fontPixelHeight);
+        if (px > 0) lineW += px;
+      }
+      if (lineW > maxW) maxW = lineW;
+      p += 1 + skip;
+      continue;
+    }
+    if (*p == '^' && p[1] >= '0' && p[1] <= '9') {
+      if (chunkLen + 2 >= int(sizeof(chunk))) flush();
+      chunk[chunkLen++] = p[0];
+      chunk[chunkLen++] = p[1];
+      p += 2;
+      continue;
+    }
+    const unsigned char ch = static_cast<unsigned char>(*p);
+    if (chunkLen >= 254 || (chunkLen >= 240 && ch < 0x80u)) flush();
+    chunk[chunkLen++] = *p++;
+    ++usedChars;
+  }
+  flush();
+  return maxW;
+}
+
+// --- Minimal fail-closed x86-32 prologue decoder and R_TextWidth scanner helpers
+
+struct X86Insn {
+  size_t len = 0;
+  int stackDelta = 0;
+  bool setsEbpFrame = false;
+  bool dynamicStack = false;
+  bool relocatable = false;
+  bool isControlFlow = false;
+  bool isShortBranch = false;
+  int8_t shortRel = 0;
+};
+
+inline size_t x86_32_modrm_len(const uint8_t* p, size_t maxLen) {
+  if (!p || maxLen < 1) return 0;
+  const uint8_t mod = (p[0] >> 6) & 3u;
+  const uint8_t rm = p[0] & 7u;
+  size_t extra = 1;
+  if (mod != 3u && rm == 4u) {
+    if (maxLen < 2) return 0;
+    const uint8_t sibBase = p[1] & 7u;
+    extra += 1;
+    if (mod == 0u && sibBase == 5u) extra += 4;
+  }
+  if (mod == 0u && rm == 5u) extra += 4;
+  else if (mod == 1u) extra += 1;
+  else if (mod == 2u) extra += 4;
+  return (extra <= maxLen) ? extra : 0;
+}
+
+// Decodes common MSVC x86-32 prologue/body instructions. Returns len == 0 on
+// any unknown or truncated opcode so callers always fail closed.
+inline X86Insn decode_x86_32_insn(const uint8_t* code, size_t maxLen) {
+  X86Insn out{};
+  if (!code || maxLen == 0) return out;
+  const uint8_t op = code[0];
+
+  if (op >= 0x50 && op <= 0x57) {
+    out.len = 1; out.stackDelta = 4; out.relocatable = true; return out;
+  }
+  if (op >= 0x58 && op <= 0x5F) {
+    out.len = 1; out.stackDelta = -4; out.relocatable = true; return out;
+  }
+  if (op == 0x90 || (op >= 0x40 && op <= 0x4F)) {
+    out.len = 1; out.relocatable = true; return out;
+  }
+  if (op == 0x66 && maxLen >= 2 && code[1] == 0x90) {
+    out.len = 2; out.relocatable = true; return out;
+  }
+  if (op == 0x6A) {
+    if (maxLen < 2) return out;
+    out.len = 2; out.stackDelta = 4; out.relocatable = true; return out;
+  }
+  if (op == 0x68) {
+    if (maxLen < 5) return out;
+    out.len = 5; out.stackDelta = 4; out.relocatable = true; return out;
+  }
+  if ((op >= 0xB0 && op <= 0xB7) || op == 0x3C || op == 0x24 || op == 0x0C || op == 0xA8) {
+    if (maxLen < 2) return out;
+    out.len = 2; out.relocatable = true; return out;
+  }
+  if ((op >= 0xB8 && op <= 0xBF) || op == 0x3D || op == 0x25 || op == 0x0D ||
+      op == 0xA9 || op == 0xA1 || op == 0xA3) {
+    if (maxLen < 5) return out;
+    out.len = 5; out.relocatable = true; return out;
+  }
+
+  auto with_modrm = [&](size_t prefixLen, size_t immLen, bool reloc) -> X86Insn {
+    X86Insn r{};
+    if (maxLen <= prefixLen) return r;
+    const size_t ml = x86_32_modrm_len(code + prefixLen, maxLen - prefixLen);
+    if (!ml || prefixLen + ml + immLen > maxLen) return r;
+    r.len = prefixLen + ml + immLen;
+    r.relocatable = reloc;
+    return r;
+  };
+
+  if (op == 0x83) {
+    out = with_modrm(1, 1, true);
+    if (!out.len) return out;
+    const int imm = int(static_cast<int8_t>(code[out.len - 1]));
+    if (code[1] == 0xEC) out.stackDelta = imm;
+    else if (code[1] == 0xC4) out.stackDelta = -imm;
+    else if (code[1] == 0xE4) out.dynamicStack = true;
+    return out;
+  }
+  if (op == 0x81) {
+    out = with_modrm(1, 4, true);
+    if (!out.len) return out;
+    int32_t imm = 0;
+    for (int i = 0; i < 4; ++i) imm |= int32_t(code[out.len - 4 + i]) << (i * 8);
+    if (code[1] == 0xEC) out.stackDelta = imm;
+    else if (code[1] == 0xC4) out.stackDelta = -imm;
+    else if (code[1] == 0xE4) out.dynamicStack = true;
+    return out;
+  }
+  if (op == 0x80 || op == 0xC6 || op == 0x6B || op == 0xC0 || op == 0xC1) {
+    return with_modrm(1, 1, true);
+  }
+  if (op == 0xC7 || op == 0x69) {
+    return with_modrm(1, 4, true);
+  }
+  if (op == 0xF6 || op == 0xF7) {
+    if (maxLen < 2) return out;
+    const uint8_t reg = (code[1] >> 3) & 7u;
+    const size_t immLen = (reg <= 1u) ? (op == 0xF6 ? 1u : 4u) : 0u;
+    return with_modrm(1, immLen, true);
+  }
+  if ((op <= 0x3B && (op & 7u) <= 3u) ||
+      op == 0x84 || op == 0x85 || op == 0x88 || op == 0x89 ||
+      op == 0x8A || op == 0x8B || op == 0x8D) {
+    out = with_modrm(1, 0, true);
+    if (out.len == 2 && ((op == 0x8B && code[1] == 0xEC) || (op == 0x89 && code[1] == 0xE5))) {
+      out.setsEbpFrame = true;
+    }
+    return out;
+  }
+  if (op == 0x0F && maxLen >= 2) {
+    const uint8_t op2 = code[1];
+    if (op2 >= 0x80 && op2 <= 0x8F) {
+      if (maxLen < 6) return out;
+      out.len = 6; out.isControlFlow = true; return out;
+    }
+    if (op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF ||
+        op2 == 0xAF || op2 == 0x1F ||
+        (op2 >= 0x40 && op2 <= 0x4F) || (op2 >= 0x90 && op2 <= 0x9F)) {
+      return with_modrm(2, 0, true);
+    }
+    return out;
+  }
+  if ((op >= 0x70 && op <= 0x7F) || op == 0xEB) {
+    if (maxLen < 2) return out;
+    out.len = 2;
+    out.isControlFlow = true;
+    out.isShortBranch = true;
+    out.shortRel = static_cast<int8_t>(code[1]);
+    return out;
+  }
+  if (op == 0xE8 || op == 0xE9) {
+    if (maxLen < 5) return out;
+    out.len = 5; out.isControlFlow = true; return out;
+  }
+  if (op == 0xC3) {
+    out.len = 1; out.isControlFlow = true; return out;
+  }
+  if (op == 0xC2) {
+    if (maxLen < 3) return out;
+    out.len = 3; out.isControlFlow = true; return out;
+  }
+  return out;
+}
+
+// Returns the stolen prologue byte length (5..14) if the x86-32 function entry
+// starts with position-independent non-control-flow instructions and no nearby
+// branch jumps back into [0, stolenLen). Returns 0 (fail-closed) otherwise.
+inline size_t compute_stolen_prologue_len(const uint8_t* entry, size_t maxBytes) {
+  if (!entry || maxBytes < 5) return 0;
+  size_t stolen = 0;
+  while (stolen < 5) {
+    const X86Insn insn = decode_x86_32_insn(entry + stolen, maxBytes - stolen);
+    if (insn.len == 0 || !insn.relocatable || insn.isControlFlow) return 0;
+    stolen += insn.len;
+    if (stolen > 14) return 0;
+  }
+  // Guard against any nearby backward branch landing inside the overwritten prologue.
+  const size_t scanLimit = std::min(maxBytes, size_t(0x38));
+  size_t pos = stolen;
+  while (pos < scanLimit) {
+    const X86Insn insn = decode_x86_32_insn(entry + pos, scanLimit - pos);
+    if (insn.len == 0) break;
+    if (insn.isShortBranch) {
+      const int target = int(pos) + 2 + int(insn.shortRel);
+      if (target >= 0 && target < int(stolen)) return 0;
+    } else if (insn.len == 6 && entry[pos] == 0x0F && (entry[pos + 1] & 0xF0u) == 0x80u) {
+      int32_t rel = 0;
+      for (int i = 0; i < 4; ++i) rel |= int32_t(entry[pos + 2 + i]) << (i * 8);
+      const int target = int(pos) + 6 + int(rel);
+      if (target >= 0 && target < int(stolen)) return 0;
+    }
+    pos += insn.len;
+  }
+  return stolen;
+}
+
+enum class MaxCharsClampKind { None, StackEsp, StackEbp, RegImm };
+
+// Classifies an occurrence of 0x7FFFFFFF (FF FF FF 7F) at `immOff` inside `code`.
+inline MaxCharsClampKind classify_max_chars_clamp(const uint8_t* code, size_t codeLen,
+                                                  size_t immOff, size_t& outSiteOff,
+                                                  uint8_t& outDisp) {
+  outSiteOff = 0;
+  outDisp = 0;
+  if (!code || immOff + 4 > codeLen) return MaxCharsClampKind::None;
+  if (code[immOff] != 0xFF || code[immOff + 1] != 0xFF ||
+      code[immOff + 2] != 0xFF || code[immOff + 3] != 0x7F) {
+    return MaxCharsClampKind::None;
+  }
+  // `mov dword ptr [esp+disp8], 0x7FFFFFFF` (C7 44 24 disp8 FF FF FF 7F)
+  if (immOff >= 4 && code[immOff - 4] == 0xC7 && code[immOff - 3] == 0x44 && code[immOff - 2] == 0x24) {
+    outSiteOff = immOff - 4;
+    outDisp = code[immOff - 1];
+    return MaxCharsClampKind::StackEsp;
+  }
+  // `mov dword ptr [ebp+disp8], 0x7FFFFFFF` (C7 45 disp8 FF FF FF 7F)
+  if (immOff >= 3 && code[immOff - 3] == 0xC7 && code[immOff - 2] == 0x45) {
+    outSiteOff = immOff - 3;
+    outDisp = code[immOff - 1];
+    return MaxCharsClampKind::StackEbp;
+  }
+  // `mov reg32, 0x7FFFFFFF` (B8..BF FF FF FF 7F)
+  if (immOff >= 1 && code[immOff - 1] >= 0xB8 && code[immOff - 1] <= 0xBF) {
+    outSiteOff = immOff - 1;
+    outDisp = 0;
+    return MaxCharsClampKind::RegImm;
+  }
+  return MaxCharsClampKind::None;
+}
+
+// Backtracks from a 0x7FFFFFFF clamp site to a valid cdecl 3-arg R_TextWidth
+// function entry using exact x86-32 instruction decoding and stack-delta tracking.
+inline bool find_x86_text_width_entry(const uint8_t* code, size_t codeLen,
+                                      size_t siteOff, MaxCharsClampKind kind,
+                                      uint8_t disp, size_t& outEntryOff) {
+  outEntryOff = 0;
+  if (!code || kind == MaxCharsClampKind::None || siteOff >= codeLen) return false;
+  if (kind == MaxCharsClampKind::StackEsp && (disp < 0x08 || disp > 0x40 || (disp & 3u) != 0u))
+    return false;
+  if (kind == MaxCharsClampKind::StackEbp && disp != 0x0C)
+    return false;
+
+  const size_t maxBack = std::min(siteOff, size_t(0x34));
+  for (size_t back = 4; back <= maxBack; ++back) {
+    const size_t entryOff = siteOff - back;
+    if (entryOff >= 1) {
+      const uint8_t prev = code[entryOff - 1];
+      const bool retImmPrev = entryOff >= 3 && code[entryOff - 3] == 0xC2 && code[entryOff - 1] == 0x00;
+      if (prev != 0xCC && prev != 0x90 && prev != 0xC3 && !retImmPrev) continue;
+    }
+
+    size_t pos = 0;
+    int stackDelta = 0;
+    bool usesEbp = false;
+    bool bad = false;
+    bool lastWasForwardJcc = false;
+    int lastJccRel = 0;
+
+    while (pos < back) {
+      const X86Insn insn = decode_x86_32_insn(code + entryOff + pos, back - pos);
+      if (insn.len == 0 || insn.dynamicStack) { bad = true; break; }
+      const uint8_t op = code[entryOff + pos];
+      if (op == 0xC3 || op == 0xC2 || op == 0xE8 || op == 0xE9 || op == 0xEB) {
+        bad = true; break;
+      }
+      if (insn.isShortBranch) {
+        if (insn.shortRel <= 0) { bad = true; break; }
+        lastWasForwardJcc = (op == 0x7F || op == 0x7D || op == 0x77);  // jg / jge / ja
+        lastJccRel = int(insn.shortRel);
+      } else {
+        lastWasForwardJcc = false;
+        lastJccRel = 0;
+      }
+      stackDelta += insn.stackDelta;
+      if (stackDelta < 0 || stackDelta > 0x80) { bad = true; break; }
+      if (insn.setsEbpFrame) usesEbp = true;
+      pos += insn.len;
+    }
+    if (bad || pos != back) continue;
+
+    bool layoutOk = false;
+    if (kind == MaxCharsClampKind::StackEsp) {
+      layoutOk = (int(disp) == stackDelta + 8);
+    } else if (kind == MaxCharsClampKind::StackEbp) {
+      layoutOk = usesEbp && (disp == 0x0C);
+    } else if (kind == MaxCharsClampKind::RegImm) {
+      bool hasCmov = false;
+      const size_t afterEnd = std::min(codeLen, siteOff + 15);
+      for (size_t k = siteOff + 5; k + 2 <= afterEnd; ++k) {
+        if (code[k] == 0x0F && (code[k + 1] == 0x4C || code[k + 1] == 0x4D ||
+                                code[k + 1] == 0x4E || code[k + 1] == 0x4F)) {
+          hasCmov = true;
+          break;
+        }
+      }
+      layoutOk = (lastWasForwardJcc && lastJccRel >= 5 && lastJccRel <= 16) || hasCmov;
+    }
+    if (!layoutOk) continue;
+
+    if (compute_stolen_prologue_len(code + entryOff, codeLen - entryOff) < 5) continue;
+    outEntryOff = entryOff;
+    return true;
+  }
+  return false;
+}
+
+// Register-agnostic x86-32 immediate byte comparison (`cmp r8/r32, imm8`).
+inline bool has_x86_cmp_imm8(const uint8_t* buf, size_t len, uint8_t imm) {
+  if (!buf || len < 2) return false;
+  for (size_t i = 0; i < len; ++i) {
+    const uint8_t b = buf[i];
+    if (b == 0x3C && i + 1 < len && buf[i + 1] == imm) return true;
+    if ((b == 0x83 || b == 0x80) && i + 2 < len && buf[i + 1] >= 0xF8 && buf[i + 2] == imm)
+      return true;
+    if (b == 0x3D && i + 4 < len && buf[i + 1] == imm &&
+        buf[i + 2] == 0 && buf[i + 3] == 0 && buf[i + 4] == 0)
+      return true;
+    if (b == 0x81 && i + 5 < len && buf[i + 1] >= 0xF8 && buf[i + 2] == imm &&
+        buf[i + 3] == 0 && buf[i + 4] == 0 && buf[i + 5] == 0)
+      return true;
+  }
+  return false;
+}
+
+// Detects an inline icon width calculation `(w - 16) * font->pixelHeight`
+// (`sub r32, 0x10` followed shortly by `imul` 0F AF) without falsely rejecting
+// unrelated `sub reg, 16` arithmetic.
+inline bool has_x86_icon_width_calc(const uint8_t* buf, size_t len) {
+  if (!buf || len < 6) return false;
+  for (size_t i = 0; i + 3 <= len; ++i) {
+    if (buf[i] == 0x83 && buf[i + 1] >= 0xE8 && buf[i + 1] <= 0xEF && buf[i + 2] == 0x10) {
+      const size_t end = std::min(len, i + 18);
+      for (size_t j = i + 3; j + 2 <= end; ++j) {
+        if (buf[j] == 0x0F && buf[j + 1] == 0xAF) return true;
+      }
+    }
+  }
+  return false;
+}
+
+struct CdeclCallerStats {
+  size_t total = 0;
+  size_t clean12 = 0;
+  size_t clean16 = 0;
+  size_t cleanSmall = 0;
+  size_t cleanLarge = 0;
+};
+
+// Scans up to 28 bytes after an x86-32 `call rel32` for its `add esp, imm8`
+// stack cleanup (handling MSVC-scheduled mov/fild/cvtsi2ss/mulss before pop),
+// stopping before any subsequent call/jmp/ret.
+// Returns the cleanup byte count (4..64) or 0 if not observed.
+template <class IsCallFn>
+inline uint8_t find_cdecl_call_cleanup(const uint8_t* afterCall, size_t maxLen, IsCallFn&& isCallAt) {
+  if (!afterCall || maxLen < 3) return 0;
+  const size_t lim = std::min(maxLen, size_t(28));
+  for (size_t k = 0; k + 3 <= lim; ++k) {
+    const uint8_t b = afterCall[k];
+    if (b == 0x83 && afterCall[k + 1] == 0xC4) {
+      const uint8_t imm = afterCall[k + 2];
+      if (imm >= 4 && imm <= 64 && (imm & 3u) == 0u) return imm;
+    }
+    if (b == 0xC3 || b == 0xC2 || b == 0xE9) break;
+    if (b == 0xE8 && isCallAt(k)) break;
+  }
+  return 0;
+}
+
+inline uint8_t find_cdecl_call_cleanup(const uint8_t* afterCall, size_t maxLen) {
+  return find_cdecl_call_cleanup(afterCall, maxLen, [](size_t) { return true; });
+}
+
+inline void record_cdecl_cleanup(CdeclCallerStats& st, uint8_t imm) {
+  ++st.total;
+  if (imm == 0x0C) ++st.clean12;
+  else if (imm == 0x10) ++st.clean16;
+  else if (imm == 0x04 || imm == 0x08) ++st.cleanSmall;
+  else if (imm >= 0x14) ++st.cleanLarge;
+}
+
+// Fail-closed 3-arg cdecl caller gate: proves R_TextWidth(text, maxChars, font)
+// and rejects R_ConsoleTextWidth (5-6 args), 4-arg T5 variants, and usercall.
+inline bool is_verified_cdecl3_callers(const CdeclCallerStats& st) {
+  if (st.cleanSmall > 0) return false;
+  if (st.clean12 >= 2 && st.clean12 > st.clean16) return true;
+  if (st.clean12 >= 1 && st.clean16 == 0 && st.cleanLarge == 0) return true;
+  return false;
+}
+
 }  // namespace iwpad_look

@@ -302,6 +302,7 @@ steam_mod_iwpad_known_sha() {   # <relative mod file path> <existing file>
     iw-pad32.dll:8500420ed95139912cbc28c93c5da6e4089fb04558d1665a17c82b68fb894782 \
     iw-pad32.dll:d6bcc2de031afa25c8ae16110b072eaf5045ecf6bfe8d596afa59d80d58a004d \
     iw-pad32.dll:69af8d7925dc5ae1232c775d97316d0bbc8af0867d3edf057cb1880e14fdfcea \
+    iw-pad32.dll:10325e4c3eb0784735dfbaf835657b8117dff6c44734b84b9f9c20d667ec027f \
     iw-pad.dll:ac897241fde42a083df2116c28bc81dd6018738dec7d73ba24b18d6f96690868 \
     iw-pad.dll:540c816edef51e0026be9b0a8b077fff76c4def73b08bd64e6f12ebcdcfe1b8a \
     iw-pad.dll:74c45cb09d695d995a01272a1479d0073c5106f81c09f65cc5b5851503ab9aaa \
@@ -309,6 +310,7 @@ steam_mod_iwpad_known_sha() {   # <relative mod file path> <existing file>
     iw-pad.dll:bc63b559dce36d4e99dab79fbbf27a967ff861e74f2a42abf2ad23a4f4b2f483 \
     iw-pad.dll:390a6c87922822adaafadbc0d4a3b25583d17172f35d1f97d32dc17926138ea6 \
     iw-pad.dll:30d07aea88764e0475297a88a56c30ea9de50a13ff719218ba57c9abcde68648 \
+    iw-pad.dll:541812d2be2affda10c9238a63f2c45a7f009901e6e7e12d13a8a871cea996d3 \
     iw-pad.exe:1c605941bfb82e89448951d1acf604fac4634686a45e03e6ff9e729162c4c503 \
     iw-pad.exe:a7fe70f84f5989b18059fcc0671e7c91676513552cf342662632be2e275e44fb \
     iw-pad.exe:a646b4b0000ac2b0786ee7a82975c51327ee6d70511c7542298d5400fc17a5e2; do

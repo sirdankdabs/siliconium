@@ -173,6 +173,30 @@ case "${1:-}:${2:-}" in
     ;;
 esac
 engine="$home/engine"
+# Validate optional direct-connect target (IPv4:port) from live server double-click.
+sil_valid_connect_server() {
+  local v=${1:-} ip port o
+  case "$v" in
+    *:*:*) return 1 ;;
+    *:*) ip=${v%:*}; port=${v#*:} ;;
+    *) return 1 ;;
+  esac
+  case "$port" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+  local IFS=.
+  # shellcheck disable=SC2086
+  set -- $ip
+  [ "$#" -eq 4 ] || return 1
+  for o in "$1" "$2" "$3" "$4"; do
+    case "$o" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$o" -ge 0 ] && [ "$o" -le 255 ] || return 1
+  done
+  return 0
+}
+sil_connect_server=""
+if [ -n "${SIL_CONNECT_SERVER:-}" ] && sil_valid_connect_server "$SIL_CONNECT_SERVER"; then
+  sil_connect_server=$SIL_CONNECT_SERVER
+fi
 export WINEPREFIX="$home/prefix" CX_ROOT="$engine" WINESERVER="$engine/bin/wineserver"
 # Black Ops II's offline campaign had its own prefix (removed in 1.2.1;
 # `bo2c` only stops with a message now)
@@ -3690,6 +3714,10 @@ if [ "$t" = steam ]; then
   # Horizon MW without Steam and H2-Mod offline Campaign.
   [ "${s_client:-}" = horizonmw ] && s_argv+=(-multiplayer -nosteam)
   [ "$s_exe" = h2-mod.exe ] && s_argv+=(-singleplayer)
+  if [ -n "${sil_connect_server:-}" ] && { [ "${s_client:-}" = cod4x ] || [ "${s_client:-}" = horizonmw ]; } \
+     && [ "${cod4x_bots:-0}" != 1 ] && [ "${hmw_open_launcher:-0}" != 1 ]; then
+    s_argv+=(+connect "$sil_connect_server")
+  fi
   # Frame statistics (MVKCACHE_FPS) for the OpenGL games, which do not go
   # through MoltenVK: Wine's own frame-rate trace (every few seconds)
   [ -n "${MVKCACHE_FPS:-}" ] && [ "$s_api" = gl ] && [ "$WINEDEBUG" = -all ] && export WINEDEBUG=-all,+fps
@@ -4626,6 +4654,14 @@ PY
     boiii_exe=versions/boiii-beta.exe
     case " ${GAME_ARGS:-} " in *" -noupdate "*) ;; *) GAME_ARGS="${GAME_ARGS:+$GAME_ARGS }-noupdate" ;; esac
   fi
+  if [ -n "${sil_connect_server:-}" ]; then
+    if [ "$mode" = play ] && [ ! -d "${bdir%/user}/data" ]; then
+      GAME_ARGS=" ${GAME_ARGS:-} "
+      GAME_ARGS=${GAME_ARGS// -launch / }
+      GAME_ARGS=${GAME_ARGS# }; GAME_ARGS=${GAME_ARGS% }
+    fi
+    GAME_ARGS="${GAME_ARGS:+$GAME_ARGS }+connect $sil_connect_server"
+  fi
   # shellcheck disable=SC2086
   : > "$log"
   declare -F sil_log_controller_preflight >/dev/null 2>&1 && sil_log_controller_preflight "$log" native none
@@ -5324,6 +5360,9 @@ if [ "$t" = iw4 ]; then
   # GAME_ARGS (e.g. "+devmap mp_rust") are handed to the game too
   # shellcheck disable=SC2206
   for a in ${GAME_ARGS:-}; do iw4_args+=(--game-args "$a"); done
+  if [ -n "${sil_connect_server:-}" ] && [ "${iw4_bots:-0}" != 1 ]; then
+    iw4_args+=(--game-args +connect --game-args "$sil_connect_server")
+  fi
   # IW4X's launcher verifies and updates all client/rawfiles/DLC components,
   # then starts the 32-bit client (--arch x86: our patched D3D9 and x87 paths).
   # Only fall back to launching iw4x.exe directly when offline; when online,
@@ -5368,6 +5407,7 @@ if [ "$t" = iw4 ]; then
     # shellcheck disable=SC2086
     iw4_offline_bots=()
     [ "${iw4_bots:-0}" = 1 ] && iw4_offline_bots=(+set fs_game mods/mp_bots)
+    [ -n "${sil_connect_server:-}" ] && [ "${iw4_bots:-0}" != 1 ] && iw4_offline_bots+=(+connect "$sil_connect_server")
     if [ -n "$mtld3d_cache_file" ] || [ -n "$held_1x" ] || [ -n "$focus_pid" ] || [ "${prewarm_active:-0}" = 1 ]; then
       ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" iw4x.exe -stdout -nointro ${iw4_offline_bots[@]+"${iw4_offline_bots[@]}"} ${GAME_ARGS:-} >> "$log" 2>&1
     else
@@ -5412,6 +5452,13 @@ if [ "${4:-}" != --lan ] && [ "$mode" != declassified ]; then
   fi
   /usr/bin/python3 -I "$kit/tools/plutonium-config.py" link "$plutonium_cfg" "$t" "$winpath" ||
     die "Could not load your Plutonium setup. Open Plutonium to sign in again, or run Install."
+  pl_restore_connect() {
+    /usr/bin/python3 -I "$kit/tools/plutonium-config.py" restore-connect "$plutonium_cfg" >/dev/null 2>&1 || true
+  }
+  if [ -n "${sil_connect_server:-}" ]; then
+    /usr/bin/python3 -I "$kit/tools/plutonium-config.py" set-connect "$plutonium_cfg" "$pmode" "$sil_connect_server" || true
+    add_exit_hook pl_restore_connect
+  fi
   # The launcher's URI skips game selection and hands an online session to
   # the bootstrapper. Keep the Wine configuration and patches set above.
   # Stream download speed & ETA if Plutonium downloads first-time game assets
@@ -5456,14 +5503,17 @@ if [ "${4:-}" != --lan ] && [ "$mode" != declassified ]; then
   pl_watch_pid=$!
   ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" "$launcher" "plutonium://play/$pmode" >> "$log" 2>&1 || {
     pl_stop_watch
+    pl_restore_connect
     die "Plutonium could not start $pmode (see logs/$game-$mode.log). Open Plutonium to check your session."
   }
   pl_stop_watch
+  pl_restore_connect
   wait_wine_exit 'plutonium-bootstrapper-win32\.exe|plutonium-launcher-win32\.exe' 1
   exit
 fi
 extra=${GAME_ARGS:-}
 [ "$t" = t6 ] && extra="${BO2_MODS:-} $extra"
+[ -n "${sil_connect_server:-}" ] && extra="$extra +connect $sil_connect_server"
 cd "$plutonium" || exit 1
 sil_prepare_classic_qos_env
 # shellcheck disable=SC2086

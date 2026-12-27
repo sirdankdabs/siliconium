@@ -246,6 +246,9 @@ struct RumbleWorker {
   HMODULE pinnedModule = nullptr;
   std::atomic<bool> stopFlag{false};
   std::atomic<bool> workerAlive{false};
+  std::atomic<uint32_t> firstErrCode{0};
+  std::atomic<int> firstErrSlot{-1};
+  std::atomic<bool> loggedErr{false};
   // Packed target: bits 0..15 left, 16..31 right, 32..39 slot (0xFF = none), 40..63 seq
   std::atomic<uint64_t> desired{uint64_t(0xFFu) << 32};
   uint32_t seq = 0;
@@ -267,7 +270,11 @@ struct RumbleWorker {
     auto apply = [&](int slot, uint16_t l, uint16_t r) {
       if (!self->setState || slot < 0 || slot >= 4) return;
       XINPUT_VIBRATION vib{l, r};
-      self->setState(DWORD(slot), &vib);
+      DWORD err = self->setState(DWORD(slot), &vib);
+      if (err != ERROR_SUCCESS && !self->loggedErr.exchange(true, std::memory_order_acq_rel)) {
+        self->firstErrSlot.store(slot, std::memory_order_release);
+        self->firstErrCode.store(uint32_t(err), std::memory_order_release);
+      }
     };
 
     while (!self->stopFlag.load(std::memory_order_acquire)) {
@@ -316,6 +323,9 @@ struct RumbleWorker {
     if (!fn || thread || workerAlive.load(std::memory_order_acquire)) return;
     setState = fn;
     stopFlag.store(false, std::memory_order_release);
+    firstErrCode.store(0, std::memory_order_release);
+    firstErrSlot.store(-1, std::memory_order_release);
+    loggedErr.store(false, std::memory_order_release);
     wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!wakeEvent) return;
     // Duplicate wakeEvent so main thread and worker thread each own an independent
@@ -352,6 +362,14 @@ struct RumbleWorker {
     ++seq;
     desired.store(pack(xinputSlot, left, right, seq), std::memory_order_release);
     SetEvent(wakeEvent);
+  }
+
+  bool take_first_error(int& outSlot, uint32_t& outErr) {
+    uint32_t err = firstErrCode.exchange(0, std::memory_order_acq_rel);
+    if (!err) return false;
+    outSlot = firstErrSlot.load(std::memory_order_acquire);
+    outErr = err;
+    return true;
   }
 
   void shutdown(bool processExiting = false) {

@@ -6247,24 +6247,107 @@ final class AppState: ObservableObject {
 
     // MARK: Release notes
 
-    nonisolated static func releaseNotes(for version: String) -> String? {
-        guard let url = Bundle.main.url(forResource: "CHANGELOG", withExtension: "md"),
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        var lines: [String] = [], inside = false
-        for line in text.components(separatedBy: "\n") {
-            if line.hasPrefix("## ") {
-                if inside { break }
-                let heading = String(line.dropFirst(3))
-                inside = heading == version || heading.hasPrefix(version + " ")
-                continue
-            }
-            if inside {
-                if line.hasPrefix("**Details**") { break }
-                lines.append(line)
+    struct ReleaseNoteEntry: Identifiable, Sendable, Equatable {
+        var id: String { version }
+        let version: String
+        let notes: String
+    }
+
+    nonisolated static func parseReleaseNotes(_ text: String) -> [ReleaseNoteEntry] {
+        var entries: [ReleaseNoteEntry] = []
+        var currentVersion: String? = nil
+        var currentLines: [String] = []
+        var skippingDetails = false
+
+        func flush() {
+            guard let v = currentVersion else { return }
+            let body = currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !body.isEmpty {
+                entries.append(ReleaseNoteEntry(version: v, notes: body))
             }
         }
-        let notes = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return notes.isEmpty ? nil : notes
+
+        for line in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+            if line.hasPrefix("## ") {
+                flush()
+                let heading = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                let versionToken = heading.split(separator: " ").first.map(String.init) ?? heading
+                if versionToken.caseInsensitiveCompare("Unreleased") == .orderedSame {
+                    currentVersion = nil
+                } else {
+                    currentVersion = versionToken
+                }
+                currentLines = []
+                skippingDetails = false
+                continue
+            }
+            guard currentVersion != nil else { continue }
+            if line.hasPrefix("**Details**") {
+                skippingDetails = true
+                continue
+            }
+            if !skippingDetails {
+                currentLines.append(line)
+            }
+        }
+        flush()
+        return entries
+    }
+
+    nonisolated static func allReleaseNotes() -> [ReleaseNoteEntry] {
+        guard let url = Bundle.main.url(forResource: "CHANGELOG", withExtension: "md"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return parseReleaseNotes(text)
+    }
+
+    nonisolated static func releaseNotes(for version: String) -> String? {
+        allReleaseNotes().first(where: { $0.version == version })?.notes
+    }
+
+    func openReleaseNotes() {
+        showMainWindow()
+        if let notes = Self.releaseNotes(for: appVersion) ?? Self.allReleaseNotes().first?.notes {
+            whatsNew = notes
+        }
+    }
+
+    func canJoinServer(for game: Game) -> Bool {
+        guard progress == nil, running == nil, !loggingOutSteam else { return false }
+        if game.usesPlutonium {
+            return engineInstalled && prefixReady && plutoniumSignedIn
+                && folder(for: game) != nil && folderProblem(for: game) == nil
+                && !(game == .iw5 && (mw3Download != nil || mw3DownloadCancelling))
+        }
+        if game == .horizonmw { return isReady(.horizonmw) && hmwInstalled }
+        return isReady(game)
+    }
+
+    func joinServer(_ server: LiveServerInfo, for game: Game) {
+        guard let addr = LivePlayersParser.validatedConnectAddress(server.address) else { return }
+        let cmd = "/connect \(addr)"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+
+        if running != nil {
+            showToast("Game is already running. Copied \(cmd) (press ~ to paste)")
+            return
+        }
+        guard canJoinServer(for: game) else {
+            showToast("Set up \(game.title) first. Copied \(cmd)")
+            return
+        }
+        let mode: PlayMode
+        if game == .boiii {
+            mode = PlayMode(id: "play", title: "Play BOIII", symbol: "play.fill")
+        } else if game.usesPlutonium {
+            let targetId = server.isZombies ? "zombies" : "mp"
+            mode = game.modes.first(where: { $0.id == targetId }) ?? game.modes[0]
+        } else {
+            guard let first = game.modes.first else { return }
+            mode = first
+        }
+        showToast("Joining \(server.name)…")
+        play(game, mode: mode, envOverrides: ["SIL_CONNECT_SERVER": addr])
     }
     var kitVersion: String? { snapshot.kitVersion }
 

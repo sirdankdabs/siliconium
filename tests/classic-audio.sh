@@ -623,10 +623,9 @@ for _jk in __cx_unix_sdl_joystick_allow_background_events __cx_unix_sdl_joystick
            __cx_unix_sil_batch_sdl_sticks; do
   hive_has_kv "$sb_home/prefix-steam/user.reg" 'environment' "$_jk" '"1"'
 done
-for _jk0 in __cx_unix_sdl_joystick_hidapi_ps4_rumble __cx_unix_sdl_joystick_hidapi_ps5_rumble \
-            __cx_unix_sdl_gamecontroller_use_button_labels; do
-  hive_has_kv "$sb_home/prefix-steam/user.reg" 'environment' "$_jk0" '"0"'
-done
+hive_has_kv "$sb_home/prefix-steam/user.reg" 'environment' '__cx_unix_sdl_gamecontroller_use_button_labels' '"0"'
+assert_false grep -Fqi '__cx_unix_sdl_joystick_hidapi_ps4_rumble' "$sb_home/prefix-steam/user.reg"
+assert_false grep -Fqi '__cx_unix_sdl_joystick_hidapi_ps5_rumble' "$sb_home/prefix-steam/user.reg"
 
 # 7b. Own Files MW3 SP (64-bit Steam build 6a743a58:44be000) + IW-Pad
 reset_hives
@@ -788,10 +787,18 @@ for _jk in __cx_unix_sdl_joystick_allow_background_events __cx_unix_sdl_joystick
            __cx_unix_sil_batch_sdl_sticks; do
   hive_has_kv "$sb_home/prefix/user.reg" 'environment' "$_jk" '"1"'
 done
-for _jk0 in __cx_unix_sdl_joystick_hidapi_ps4_rumble __cx_unix_sdl_joystick_hidapi_ps5_rumble \
-            __cx_unix_sdl_gamecontroller_use_button_labels; do
-  hive_has_kv "$sb_home/prefix/user.reg" 'environment' "$_jk0" '"0"'
-done
+hive_has_kv "$sb_home/prefix/user.reg" 'environment' '__cx_unix_sdl_gamecontroller_use_button_labels' '"0"'
+assert_false grep -Fqi '__cx_unix_sdl_joystick_hidapi_ps4_rumble' "$sb_home/prefix/user.reg"
+assert_false grep -Fqi '__cx_unix_sdl_joystick_hidapi_ps5_rumble' "$sb_home/prefix/user.reg"
+# Explicit SIL_PS4_BT_RUMBLE=0 / SIL_PS5_BT_RUMBLE=1 write __CX_UNIX_* keys, and subsequent default run prunes them
+LAUNCH_ARGS=(plutonium online)
+run_sb SIL_PS4_BT_RUMBLE=0 SIL_PS5_BT_RUMBLE=1
+hive_has_kv "$sb_home/prefix/user.reg" 'environment' '__cx_unix_sdl_joystick_hidapi_ps4_rumble' '"0"'
+hive_has_kv "$sb_home/prefix/user.reg" 'environment' '__cx_unix_sdl_joystick_hidapi_ps5_rumble' '"1"'
+LAUNCH_ARGS=(plutonium online)
+run_sb
+assert_false grep -Fqi '__cx_unix_sdl_joystick_hidapi_ps4_rumble' "$sb_home/prefix/user.reg"
+assert_false grep -Fqi '__cx_unix_sdl_joystick_hidapi_ps5_rumble' "$sb_home/prefix/user.reg"
 # Explicit SDL_JOYSTICK_HIDAPI=0 removes per-device HIDAPI __CX_UNIX_* keys cleanly
 reset_hives
 LAUNCH_ARGS=(plutonium online)

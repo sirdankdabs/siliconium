@@ -379,6 +379,235 @@ static void test_glyph_pointer_and_text_width_safety() {
   assert(!safe_inline_icon_skip(trunc, false, 8, skip, iconW));
 }
 
+static void test_waw_text_width_with_icons() {
+  using namespace iwpad_look;
+  // Mock native R_TextWidth: skips ^0..^9 color codes, treats each visible char as 10 px,
+  // handles \r/\n multiline max, and honors maxChars (<= 0 means unlimited).
+  int calls = 0;
+  std::vector<std::string> seenChunks;
+  auto mockNative = [&](const char* s, int maxChars) -> int {
+    ++calls;
+    seenChunks.emplace_back(s ? s : "");
+    if (!s) return 0;
+    const int lim = (maxChars > 0) ? maxChars : 0x7fffffff;
+    int lineW = 0, maxW = 0, n = 0;
+    for (const char* p = s; *p && n < lim;) {
+      if (*p == '\r' || *p == '\n') { lineW = 0; ++p; continue; }
+      if (*p == '^' && p[1] >= '0' && p[1] <= '9') { p += 2; continue; }
+      lineW += 10;
+      if (lineW > maxW) maxW = lineW;
+      ++n;
+      ++p;
+    }
+    return maxW;
+  };
+
+  // 1. Plain string fast-path: passed directly to native R_TextWidth in 1 call.
+  calls = 0; seenChunks.clear();
+  assert(waw_text_width_with_icons("Press ^3F^7 to use", 0, 48, mockNative) == 140);
+  assert(calls == 1 && seenChunks[0] == "Press ^3F^7 to use");
+
+  // 2. Realistic WaW weapon pickup hint with inline X button icon (w=0x33, pixelHeight=48 -> 53 px).
+  calls = 0; seenChunks.clear();
+  const char* pickup = "Hold ^7^\x01\x33\x33P2AA to swap for M1 Garand";
+  const int wFixed = waw_text_width_with_icons(pickup, 0, 48, mockNative);
+  for (const auto& ch : seenChunks) {
+    assert(ch.find("^\x01") == std::string::npos);
+    assert(ch.find("P2AA") == std::string::npos);
+  }
+  const int wStock = mockNative(pickup, 0);  // unpatched: counts ^\x0133P2AA as 8 chars (80 px)
+  // "Hold " (50) + icon (53) + " to swap for M1 Garand" (220) = 323 px
+  assert(wFixed == 50 + 53 + 220);
+  assert(wStock == 50 + 80 + 220);  // stock over-measures by 27 px here (more on wider fonts)
+  assert(wFixed < wStock);
+
+  // 3. Multiple icons (^\x01 and ^\x02) + color codes + multiline max.
+  const char* multi = "Short\n^3Hold ^7^\x01\x33\x33P2AA^7 + ^7^\x02\x38\x2eP4AA^7!\r\nEnd";
+  // Line 1: 50; Line 2: "Hold "(50) + 53 + " + "(30) + compute(0x38,48)=60 + "!"(10) = 203; Line 3: 30
+  assert(compute_inline_icon_px(0x38, 48) == 60);
+  assert(waw_text_width_with_icons(multi, 0, 48, mockNative) == 203);
+
+  // 4. Truncated inline icon must fail-safe without over-reading past NUL.
+  assert(waw_text_width_with_icons("Hold ^7^\x01\x33\x33P2", 0, 48, mockNative) == 50);
+
+  // 5. maxChars truncation: 5 stops before icon; 8 includes icon + 3 visible chars (" to").
+  assert(waw_text_width_with_icons(pickup, 5, 48, mockNative) == 50);
+  assert(waw_text_width_with_icons(pickup, 8, 48, mockNative) == 50 + 53 + 30);
+}
+
+static void test_x86_prologue_and_waw_text_width_scanner() {
+  using namespace iwpad_look;
+
+  // 1. Standard 3-arg cdecl stack-clamp (iw5sp 0x5b9900 layout).
+  {
+    const uint8_t fn[] = {
+      0xCC,
+      0x51, 0x53, 0x55,                    // push ecx; push ebx; push ebp (delta=12)
+      0x33, 0xED, 0x33, 0xDB,              // xor ebp, ebp; xor ebx, ebx
+      0x39, 0x6C, 0x24, 0x14,              // cmp [esp+0x14], ebp
+      0x7F, 0x08,                          // jg +8
+      0xC7, 0x44, 0x24, 0x14, 0xFF, 0xFF, 0xFF, 0x7F,  // mov [esp+0x14], 0x7FFFFFFF (imm at 18)
+      0x83, 0xF8, 0x0D, 0x74, 0x05,        // cmp eax, 0x0d; je +5
+      0x83, 0xF8, 0x0A, 0x74, 0x05,        // cmp eax, 0x0a; je +5
+      0x83, 0xF8, 0x5E, 0x75, 0x05,        // cmp eax, 0x5e; jne +5
+      0x80, 0xF9, 0x30, 0xC3               // cmp cl, '0'; ret
+    };
+    size_t site = 0, entry = 0;
+    uint8_t disp = 0;
+    auto kind = classify_max_chars_clamp(fn, sizeof(fn), 18, site, disp);
+    assert(kind == MaxCharsClampKind::StackEsp && site == 14 && disp == 0x14);
+    assert(find_x86_text_width_entry(fn, sizeof(fn), site, kind, disp, entry) && entry == 1);
+    assert(compute_stolen_prologue_len(fn + entry, sizeof(fn) - entry) == 5);
+    assert(has_x86_cmp_imm8(fn + site, sizeof(fn) - site, 0x0D));
+    assert(has_x86_cmp_imm8(fn + site, sizeof(fn) - site, 0x0A));
+    assert(has_x86_cmp_imm8(fn + site, sizeof(fn) - site, 0x5E));
+    assert(has_x86_cmp_imm8(fn + site, sizeof(fn) - site, 0x30));
+    assert(!has_x86_icon_width_calc(fn + site, sizeof(fn) - site));
+  }
+
+  // 2. Interleaved-push stack-clamp (iw5sp 0x5b99b0 layout: mov/xor/cmp BEFORE push esi; push edi).
+  {
+    const uint8_t fn[] = {
+      0xCC,
+      0x83, 0xEC, 0x08,                    // sub esp, 8 (delta=8)
+      0x53, 0x55,                          // push ebx; push ebp (delta=16)
+      0x8B, 0x6C, 0x24, 0x14,              // mov ebp, [esp+0x14]
+      0x33, 0xDB,                          // xor ebx, ebx
+      0x39, 0x5C, 0x24, 0x18,              // cmp [esp+0x18], ebx
+      0x56, 0x57,                          // push esi; push edi (delta=24)
+      0x89, 0x5C, 0x24, 0x1C,              // mov [esp+0x1c], ebx
+      0x7F, 0x08,                          // jg +8
+      0xC7, 0x44, 0x24, 0x20, 0xFF, 0xFF, 0xFF, 0x7F,  // mov [esp+0x20], 0x7FFFFFFF (imm at 28)
+      0x83, 0xFF, 0x0D, 0xC3               // cmp edi, 0x0d; ret
+    };
+    size_t site = 0, entry = 0;
+    uint8_t disp = 0;
+    auto kind = classify_max_chars_clamp(fn, sizeof(fn), 28, site, disp);
+    assert(kind == MaxCharsClampKind::StackEsp && site == 24 && disp == 0x20);
+    assert(find_x86_text_width_entry(fn, sizeof(fn), site, kind, disp, entry) && entry == 1);
+    assert(compute_stolen_prologue_len(fn + entry, sizeof(fn) - entry) == 5);
+    assert(has_x86_cmp_imm8(fn + site, sizeof(fn) - site, 0x0D));  // register-agnostic cmp edi, 0x0d
+  }
+
+  // 3. EBP-frame 3-arg cdecl stack-clamp (`push ebp; mov ebp, esp; ... mov [ebp+0x0c], 0x7FFFFFFF`).
+  {
+    const uint8_t fn[] = {
+      0x90,
+      0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08,  // push ebp; mov ebp, esp; sub esp, 8 (stolen=6)
+      0x53, 0x56,                          // push ebx; push esi
+      0x83, 0x7D, 0x0C, 0x00,              // cmp dword [ebp+0x0c], 0
+      0x7F, 0x07,                          // jg +7
+      0xC7, 0x45, 0x0C, 0xFF, 0xFF, 0xFF, 0x7F,  // mov [ebp+0x0c], 0x7FFFFFFF (imm at 18)
+      0xC3
+    };
+    size_t site = 0, entry = 0;
+    uint8_t disp = 0;
+    auto kind = classify_max_chars_clamp(fn, sizeof(fn), 18, site, disp);
+    assert(kind == MaxCharsClampKind::StackEbp && site == 15 && disp == 0x0C);
+    assert(find_x86_text_width_entry(fn, sizeof(fn), site, kind, disp, entry) && entry == 1);
+    assert(compute_stolen_prologue_len(fn + entry, sizeof(fn) - entry) == 6);
+  }
+
+  // 4. Register-held maxChars (`mov esi, 0x7FFFFFFF` after `jg +5` and with `cmovle`).
+  {
+    const uint8_t fnJg[] = {
+      0xCC,
+      0x53, 0x56, 0x57,                    // push ebx; push esi; push edi
+      0x8B, 0x74, 0x24, 0x14,              // mov esi, [esp+0x14] (stolen=7)
+      0x85, 0xF6,                          // test esi, esi
+      0x7F, 0x05,                          // jg +5
+      0xBE, 0xFF, 0xFF, 0xFF, 0x7F,        // mov esi, 0x7FFFFFFF (imm at 13)
+      0xC3
+    };
+    size_t site = 0, entry = 0;
+    uint8_t disp = 0;
+    auto kind = classify_max_chars_clamp(fnJg, sizeof(fnJg), 13, site, disp);
+    assert(kind == MaxCharsClampKind::RegImm && site == 12);
+    assert(find_x86_text_width_entry(fnJg, sizeof(fnJg), site, kind, disp, entry) && entry == 1);
+    assert(compute_stolen_prologue_len(fnJg + entry, sizeof(fnJg) - entry) == 7);
+
+    const uint8_t fnCmov[] = {
+      0xC3,
+      0x53, 0x56,                          // push ebx; push esi
+      0x8B, 0x74, 0x24, 0x10,              // mov esi, [esp+0x10] (stolen=6)
+      0x85, 0xF6,                          // test esi, esi
+      0xB8, 0xFF, 0xFF, 0xFF, 0x7F,        // mov eax, 0x7FFFFFFF (imm at 10)
+      0x0F, 0x4E, 0xF0,                    // cmovle esi, eax
+      0xC3
+    };
+    kind = classify_max_chars_clamp(fnCmov, sizeof(fnCmov), 10, site, disp);
+    assert(kind == MaxCharsClampKind::RegImm && site == 9);
+    assert(find_x86_text_width_entry(fnCmov, sizeof(fnCmov), site, kind, disp, entry) && entry == 1);
+    assert(compute_stolen_prologue_len(fnCmov + entry, sizeof(fnCmov) - entry) == 6);
+  }
+
+  // 5. 4-arg BlackOps R_TextWidth (0x6b9a10 verbatim) MUST be rejected by 3-arg disp check!
+  {
+    const uint8_t bo1[] = {
+      0xCC,
+      0x83, 0xEC, 0x0C, 0x55, 0x57,        // sub esp, 0xc; push ebp; push edi (delta=20)
+      0x33, 0xED, 0x33, 0xFF,
+      0x39, 0x6C, 0x24, 0x20,              // arg2 at delta+12 (0x20), NOT delta+8 (0x1c)!
+      0x7F, 0x08,
+      0xC7, 0x44, 0x24, 0x20, 0xFF, 0xFF, 0xFF, 0x7F,  // imm at 20
+      0xC3
+    };
+    size_t site = 0, entry = 0;
+    uint8_t disp = 0;
+    auto kind = classify_max_chars_clamp(bo1, sizeof(bo1), 20, site, disp);
+    assert(kind == MaxCharsClampKind::StackEsp && disp == 0x20);
+    assert(!find_x86_text_width_entry(bo1, sizeof(bo1), site, kind, disp, entry));
+  }
+
+  // 6. Fail-closed trampoline safety: reject branches inside stolen bytes, backward jumps into
+  //    stolen bytes, and unknown opcodes.
+  {
+    const uint8_t branchInStolen[] = { 0x85, 0xC0, 0x74, 0x05, 0x53, 0x56, 0x57, 0xC3 };
+    assert(compute_stolen_prologue_len(branchInStolen, sizeof(branchInStolen)) == 0);
+    const uint8_t backJumpIntoStolen[] = { 0x83, 0xEC, 0x08, 0x53, 0x55, 0x85, 0xC0, 0xEB, 0xF7 };
+    assert(compute_stolen_prologue_len(backJumpIntoStolen, sizeof(backJumpIntoStolen)) == 0);
+    const uint8_t unknownOp[] = { 0x0F, 0x0B, 0x53, 0x55, 0x56, 0x57 };
+    assert(compute_stolen_prologue_len(unknownOp, sizeof(unknownOp)) == 0);
+  }
+
+  // 7. Inline icon math detector & 3-arg cdecl caller gate.
+  {
+    const uint8_t t4DrawIcon[] = { 0x8B, 0x48, 0x04, 0x0F, 0xBE, 0x46, 0x01, 0x83, 0xE8, 0x10, 0x0F, 0xAF, 0xC1 };
+    assert(has_x86_icon_width_calc(t4DrawIcon, sizeof(t4DrawIcon)));
+    const uint8_t unrelatedSub16[] = { 0x83, 0xE8, 0x10, 0x03, 0xC2, 0x89, 0x44, 0x24, 0x08 };
+    assert(!has_x86_icon_width_calc(unrelatedSub16, sizeof(unrelatedSub16)));
+
+    // iw5sp-style scheduled mov + fild before `add esp, 0x0c`
+    const uint8_t afterCall12[] = { 0x89, 0x44, 0x24, 0x24, 0xDB, 0x44, 0x24, 0x24, 0x83, 0xC4, 0x0C };
+    assert(find_cdecl_call_cleanup(afterCall12, sizeof(afterCall12)) == 0x0C);
+    // Subsequent `call` before `add esp, 0x0c` must stop cleanly and return 0!
+    const uint8_t afterCallOther[] = { 0x50, 0xE8, 0x10, 0x00, 0x00, 0x00, 0x83, 0xC4, 0x0C };
+    assert(find_cdecl_call_cleanup(afterCallOther, sizeof(afterCallOther)) == 0);
+
+    CdeclCallerStats c3{};
+    record_cdecl_cleanup(c3, 0x0C);
+    record_cdecl_cleanup(c3, 0x0C);
+    record_cdecl_cleanup(c3, 0x18);  // batched caller ok alongside >=2 clean12
+    assert(is_verified_cdecl3_callers(c3));
+
+    CdeclCallerStats cConsole{};
+    record_cdecl_cleanup(cConsole, 0x18);
+    record_cdecl_cleanup(cConsole, 0x18);
+    assert(!is_verified_cdecl3_callers(cConsole));
+
+    CdeclCallerStats c4{};
+    record_cdecl_cleanup(c4, 0x10);
+    record_cdecl_cleanup(c4, 0x10);
+    assert(!is_verified_cdecl3_callers(c4));
+
+    CdeclCallerStats cUsercall{};
+    record_cdecl_cleanup(cUsercall, 0x0C);
+    record_cdecl_cleanup(cUsercall, 0x0C);
+    record_cdecl_cleanup(cUsercall, 0x04);
+    assert(!is_verified_cdecl3_callers(cUsercall));
+  }
+}
+
 static void test_rumble_engine() {
   using namespace iwpad_rumble;
   RumbleEngine eng;
@@ -451,6 +680,8 @@ int main() {
   test_layouts_and_env_parsers();
   test_look_math_and_yaw_guards();
   test_glyph_pointer_and_text_width_safety();
+  test_waw_text_width_with_icons();
+  test_x86_prologue_and_waw_text_width_scanner();
   test_rumble_engine();
   puts("IW-Pad universal bind guard, layouts, env parsers, look/yaw guards, glyph safety, and rumble tests passed");
   return 0;

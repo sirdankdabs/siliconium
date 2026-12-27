@@ -8,7 +8,7 @@
 +#include "iw-pad-layouts.hpp"
 +#include "iw-pad-look.hpp"
 +#include "iw-pad-rumble.hpp"
- 
+
  #ifndef _WIN64
  // x86 is MSVC usercall in two places, with different registers per game:
 @@ -769,6 +773,16 @@
@@ -30,7 +30,7 @@
    if (g->cvarGet) return at<Cvar_Get_t>(g->cvarGet)(name, v ? "1" : "0", flags);
 @@ -786,7 +800,59 @@
  }
- 
+
  uint8_t *gpad_console_hud, *gpad_hud_safe_area, *gpad_ps_glyphs, *gpad_in_use, *gpad_reset, *gpad_enabled, *gpad_sensitivity, *gpad_invert, *gpad_deadzone, *gpad_aim_assist, *gpad_aim_strength, *gpad_aim_range, *gpad_autoaim_range;
 +uint8_t *gpad_rumble, *gpad_rumble_scale, *gpad_button_layout, *gpad_stick_layout;
  [[maybe_unused]] uint8_t* gpad_quick_grenade;  // CoD1 / UO only (x86)
@@ -85,7 +85,7 @@
 +    }
 +  }
 +}
- 
+
  void register_dvars() {
    auto rb = reg_bool;
 @@ -799,6 +865,12 @@
@@ -107,15 +107,20 @@
        "Aim assist strength: scales auto aim snap, lock on and slowdown (1 = console)");
 +  apply_env_overrides();
    if (g->aimDvarSlots) return;
- 
+
    // MW3: the engine no longer registers these. Defaults are MW2's console values.
-@@ -832,56 +905,200 @@
- 
+@@ -832,56 +905,205 @@
+
  // --- XInput
  using XInputGetState_t = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 +using XInputSetState_t = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
++using XInputGetCapabilities_t = DWORD(WINAPI*)(DWORD, DWORD, XINPUT_CAPABILITIES*);
  XInputGetState_t xinput_get_state;
 +XInputSetState_t xinput_set_state;
++XInputGetCapabilities_t xinput_get_caps;
++#ifndef XINPUT_CAPS_FFB_SUPPORTED
++#define XINPUT_CAPS_FFB_SUPPORTED 0x0001
++#endif
 +iwpad_rumble::RumbleEngine g_rumbleEngine;
 +iwpad_rumble::RumbleWorker g_rumbleWorker;
 +int g_activeXInputSlot = -1;
@@ -132,7 +137,7 @@
 +  int health = -1;
 +} g_rumbleSnap;
  struct Pad { bool connected; WORD buttons; float lx, ly, rx, ry, lt, rt; } pad;
- 
+
  void stick(SHORT sx, SHORT sy, float dz, float& ox, float& oy) {
 +  dz = std::clamp(std::isfinite(dz) ? dz : 0.2f, 0.0f, 0.95f);
    float x = sx / 32767.0f, y = sy / 32767.0f, len = std::sqrt(x * x + y * y);
@@ -140,7 +145,7 @@
    float scaled = std::fmin(1.0f, (len - dz) / (1.0f - dz)) / len;
    ox = x * scaled; oy = y * scaled;
  }
- 
+
 -// Universal WinMM fallback for controllers not exposed through XInput (PlayStation,
 -// Nintendo, Logitech D-mode, 8BitDo, GameSir, generic DirectInput/HID pads).
 +// Dynamic WinMM loader: load System32/SysWOW64 winmm.dll first so game-local
@@ -335,7 +340,7 @@
          out = snap;
          logmsg("switched to WinMM joystick %u: %ls (vid %04x pid %04x, %u axes, %u buttons)",
                 i, cachedName, caps.wMid, caps.wPid, caps.wNumAxes, caps.wNumButtons);
-@@ -891,25 +1108,35 @@
+@@ -891,25 +1113,35 @@
      return true;
    }
    bool immediate = joy >= 0;
@@ -353,19 +358,21 @@
      JOYINFOEX candJi{sizeof candJi, JOY_RETURNALL | JOY_RETURNPOVCTS};
 -    if (joyGetDevCapsW(i, &caps, sizeof caps) != JOYERR_NOERROR || caps.wNumAxes < 4 ||
 -        joyGetPosEx(i, &candJi) != JOYERR_NOERROR) continue;
+-    wchar_t tmpName[MAXPNAMELEN]{};
+-    auto wc = to_caps(caps, tmpName);
+-    auto snap = waw_input::translate_winmm(wc, to_raw(candJi));
+-    if (first < 0) { first = int(i); firstCaps = caps; firstSnap = snap; }
+-    if (waw_input::has_activity(snap)) {
 +    if (winmmApi.joyGetDevCapsW(i, &caps, sizeof caps) != JOYERR_NOERROR || caps.wNumAxes < 4 ||
 +        winmmApi.joyGetPosEx(i, &candJi) != JOYERR_NOERROR) {
 +      baselines[i].reset();
 +      altHasBase[i] = false;
 +      continue;
 +    }
-     wchar_t tmpName[MAXPNAMELEN]{};
--    auto wc = to_caps(caps, tmpName);
--    auto snap = waw_input::translate_winmm(wc, to_raw(candJi));
++    wchar_t tmpName[MAXPNAMELEN]{};
 +    auto wc = to_winmm_caps(caps, tmpName);
 +    auto snap = waw_input::translate_winmm(wc, to_raw(candJi), &baselines[i]);
-     if (first < 0) { first = int(i); firstCaps = caps; firstSnap = snap; }
--    if (waw_input::has_activity(snap)) {
++    if (first < 0) { first = int(i); firstCaps = caps; firstSnap = snap; }
 +    const bool candActive = waw_input::has_delta_activity(snap, altBase[i], altHasBase[i]);
 +    if (!altHasBase[i]) { altBase[i] = snap; altHasBase[i] = true; }
 +    if (candActive) {
@@ -378,7 +385,7 @@
        out = snap;
        logmsg("joystick %u via WinMM: %ls (vid %04x pid %04x, %u axes, %u buttons)",
               i, cachedName, caps.wMid, caps.wPid, caps.wNumAxes, caps.wNumButtons);
-@@ -918,7 +1145,10 @@
+@@ -918,7 +1150,10 @@
    }
    if (first < 0) return false;
    joy = first;
@@ -390,22 +397,24 @@
    out = firstSnap;
    logmsg("joystick %d via WinMM: %ls (vid %04x pid %04x, %u axes, %u buttons)",
           first, cachedName, firstCaps.wMid, firstCaps.wPid, firstCaps.wNumAxes, firstCaps.wNumButtons);
-@@ -928,6 +1158,10 @@
+@@ -928,6 +1163,11 @@
  void poll_pad() {
    static waw_input::XInputSelector xsel;
    static waw_input::DualPadArbitrator arb;
 +  static bool wasConnected = false;
 +  static int lastBackend = 0;
 +  static int lastXSlot = -1;
++  static int lastCapsSlot = -1;
 +  static DWORD nextPsProbe = 0;
    DWORD now = GetTickCount();
    waw_input::PadSnapshot snap{};
    pad.connected = arb.poll(
-@@ -948,15 +1182,29 @@
+@@ -948,15 +1188,45 @@
    if (!pad.connected) {
      static bool told;
      if (!told) { told = true; logmsg("no XInput pad in any slot or WinMM joystick"); }
 +    wasConnected = false;
++    lastCapsSlot = -1;
 +    g_activeBackend = 0;
 +    g_activeXInputSlot = -1;
      pad = {};
@@ -414,7 +423,22 @@
 -  static int lastBackend = 0;
    int backend = (arb.preferWinmm || xsel.slot < 0) ? 2 : 1;
 +  g_activeBackend = backend;
-+  g_activeXInputSlot = (backend == 1) ? xsel.slot : -1;
++  g_activeXInputSlot = waw_input::active_xinput_slot(xsel.slot, pad.connected);
++  if (g_activeXInputSlot < 0) {
++    lastCapsSlot = -1;
++  } else if (g_activeXInputSlot != lastCapsSlot) {
++    lastCapsSlot = g_activeXInputSlot;
++    if (xinput_get_caps) {
++      XINPUT_CAPABILITIES caps{};
++      DWORD cr = xinput_get_caps(DWORD(g_activeXInputSlot), XINPUT_FLAG_GAMEPAD, &caps);
++      if (cr == ERROR_SUCCESS) {
++        const int ffb = (caps.Flags & XINPUT_CAPS_FFB_SUPPORTED) ? 1 : 0;
++        logmsg("rumble: slot %d ffb=%d (flags=0x%x)", g_activeXInputSlot, ffb, unsigned(caps.Flags));
++      } else {
++        logmsg("rumble: slot %d caps query failed (err=%lu)", g_activeXInputSlot, (unsigned long)cr);
++      }
++    }
++  }
 +  bool changed = !wasConnected || backend != lastBackend || (backend == 1 && xsel.slot != lastXSlot);
 +  if (changed) g_padReconnected = true;
 +  wasConnected = true;
@@ -432,8 +456,8 @@
    float dz = ownf(gpad_deadzone, 0.2f);
    pad.buttons = snap.buttons;
    stick(snap.lx, snap.ly, dz, pad.lx, pad.ly);
-@@ -1028,7 +1276,7 @@
- 
+@@ -1028,7 +1298,7 @@
+
  int now_ms() {
  #ifndef _WIN64
 -  if (g->waw && g->wawTimeBase) return int(timeGetTime() - *at<uint32_t*>(g->wawTimeBase));
@@ -441,7 +465,7 @@
  #endif
    return at<Sys_Milliseconds_t>(g->sysMilliseconds)();
  }
-@@ -1253,7 +1501,8 @@
+@@ -1259,7 +1529,8 @@
    static bool held[BTN_COUNT];
    static const char* const kHold[][4] = {  // bind, tap, hold start, hold end
      {"togglecrouch", "togglecrouch\n", "goprone\n", ""}, {"+reload", "+reload\n-reload\n", "+activate\n", "-activate\n"}};
@@ -451,7 +475,7 @@
    auto& h = kHold[b == X];
    auto bind = binding_of(pad_key(b));
    if (!bind || strcmp(bind, h[0])) return false;
-@@ -1313,24 +1562,29 @@
+@@ -1319,24 +1590,29 @@
  int clickPromptMs = -100000;  // when a "Click to ..." prompt was last drawn (pad_prompt)
  void update_buttons() {
    static waw_buttons::Buttons wawButtons;
@@ -486,7 +510,7 @@
      if (!menu && !s.sentKey && (q3_quick_grenade(b, down, now) || q3_hold_button(b, down, now))) continue;
      int want = down ? (menu ? menu_key(b) : game_key(b)) : 0;
      // a "Click to ..." screen (CoD2 pregame: one full-screen button) takes a click anywhere
-@@ -1349,8 +1603,12 @@
+@@ -1355,8 +1631,12 @@
      }
  #endif
      if (s.sentKey && s.sentKey != want) {
@@ -501,7 +525,7 @@
        s.sentKey = 0;
      }
      if (!want) continue;
-@@ -1358,12 +1616,21 @@
+@@ -1364,12 +1644,21 @@
        // CoD1 / UO console feel: sprint from crouch / prone stands up first (pm_flags 1 prone, 2 crouched)
        if (!menu && g->q3 && b < START && (field<int>(at<uint8_t*>(g->q3->ps), 0xc) & 3))
          if (auto bind = binding_of(want); bind && !strcmp(bind, "+sprint")) cbuf("+gostand\n-gostand\n");
@@ -526,10 +550,10 @@
      } else if (menu && (want == K_UP || want == K_DOWN || want == K_LEFT || want == K_RIGHT) && now >= s.nextRepeat) {
        send_key(want, false); send_key(want, true); s.nextRepeat = now + 120;
        q3_cursor_to_focus();
-@@ -1401,70 +1668,51 @@
+@@ -1407,70 +1696,51 @@
    return g->keyBindStr ? *at<const char**>(g->keyBindStr + k * g->keyStride) : nullptr;
  }
- 
+
 -// Bind the pad keys once if the player has none bound (config.cfg starts with unbindall).
 -// The game then saves them to config.cfg, so player rebinds stick. Binds from older versions (AUX keys)
 -// no longer parse and are dropped.
@@ -579,7 +603,7 @@
 +      [defaults](int b, const char* cur) { return iwpad_layouts::is_managed_bind(defaults, b, cur); },
 +      iwpad_layouts::streq_ci);
  }
- 
+
 -// MW3 can execute players2/config.cfg (which starts with unbindall) after IW-Pad's
 -// first Com_EventLoop tick, wiping one-shot binds. Re-check periodically while no
 -// controller buttons are bound, without overwriting custom player bindings.
@@ -634,7 +658,7 @@
    if (v[0] == 0 && v[1] == 0) { yaw = 0; pitch = v[2] > 0 ? 270.0f : 90.0f; return; }
    yaw = angle_norm360(std::atan2(v[1], v[0]) * 57.29578f);
    pitch = angle_norm360(-std::atan2(v[2], std::sqrt(v[0] * v[0] + v[1] * v[1])) * 57.29578f);
-@@ -1478,14 +1726,16 @@
+@@ -1484,14 +1754,16 @@
    auto knots = reinterpret_cast<float(*)[2]>(gr + 0x40);
    int n = *reinterpret_cast<uint16_t*>(gr + 0x140);
    float scale = *reinterpret_cast<float*>(gr + 0x144);
@@ -652,12 +676,12 @@
 +  float r = knots[n - 1][1] * scale;
 +  return std::isfinite(r) ? r : 1.0f;
  }
- 
+
  bool in_center_box(const AimScreenTarget& t, float w, float h) {
-@@ -1540,93 +1790,135 @@
- 
+@@ -1546,93 +1818,135 @@
+
  struct { int ent = AIM_TARGET_INVALID; bool pressed, active; float pitch, yaw; } autoaim;
- 
+
 -void apply_look(const Aim& aa, int buttons, float dt, float& pitch, float& yaw) {
 -  float px = pad.ry, yx = pad.rx;
 +void apply_look(const Aim& aa, int buttons, float dt, float& pitch, float& yaw,
@@ -681,7 +705,7 @@
 -    float ap = std::fabs(px), ay = std::fabs(yx);
 -    if (ap <= ay) px *= 1.0f - (ay - ap); else yx *= 1.0f - (ap - ay);
 -  }
- 
+
    bool assist = assist_allowed(aa);
 -  float slowP = 1, slowY = 1;
 +  const float adsLerp = iwpad_look::sanitize_clamped(aa.adsLerp(), 0.0f, 1.0f, 0.0f);
@@ -700,11 +724,35 @@
 +    slowP = using_offhand(aa) ? 1.0f : 1.0f - k * (1.0f - sP);
    }
 -  if (aa.autoMeleeState() == 2) px = yx = 0;  // auto melee is steering
- 
+
 -  float fov = aa.initialized() ? aa.fovTurnRateScale() : 1.0f, sens = ownf(gpad_sensitivity, 1.0f);
 -  float rateP = lerp(dvf(RATE_PITCH, 90), dvf(RATE_PITCH_ADS, 55), aa.adsLerp()) * fov * sens * slowP;
 -  float rateY = lerp(dvf(RATE_YAW, 260), dvf(RATE_YAW_ADS, 90), aa.adsLerp()) * fov * sens * slowY;
 -  float dP = std::fabs(px) * rateP, dY = std::fabs(yx) * rateY;
+-  float& pd = aa.pitchDelta();
+-  float& yd = aa.yawDelta();
+-  if (!cod1_sp() && dvb(ACCEL_ENABLED, true)) {
+-    float accel = dvf(ACCEL_LERP, 1200) * sens;
+-    pd = dP <= pd ? dP : linear_track(dP, pd, accel, dt);
+-    yd = dY <= yd ? dY : linear_track(dY, yd, accel, dt);
+-  } else {
+-    pd = dP; yd = dY;
+-  }
+-  float invert = ownb(gpad_invert, false) ? -1.0f : 1.0f;
+-  pitch -= pd * dt * (px >= 0 ? 1.0f : -1.0f) * invert;  // stick up looks up (pitch decreases)
+-  yaw -= yd * dt * (yx >= 0 ? 1.0f : -1.0f);              // stick right turns right (yaw decreases)
+-
+-  if (!assist) return;
+-
+-  // auto aim: snap toward a target when ADS starts (single player console behaviour)
+-  bool reloading = aa.weaponState() >= 8 && aa.weaponState() <= 0xc;
+-  if (dvb(AUTO_ENABLED, true) && (g->q3 || (buttons & CMD_BUTTON_ADS)) && aa.adsLerp() > 0 && !reloading) {
+-    if (!autoaim.pressed) {
+-      if (auto t = best_target(aa, auto_aim_range(aa), aa.autoW(), aa.autoH())) {
+-        autoaim.ent = t->entIndex; autoaim.active = true;
+-        autoaim.pitch = aa.viewAngles()[0]; autoaim.yaw = aa.viewAngles()[1];
+-      }
+-      autoaim.pressed = true;
 +  iwpad_look::LookStepParams lp{};
 +  lp.stickX = stickX;
 +  lp.stickY = stickY;
@@ -724,34 +772,16 @@
 +  lp.rateYawAds = dvf(RATE_YAW_ADS, 90.0f);
 +  lp.accelLerp = dvf(ACCEL_LERP, 1200.0f);
 +
-   float& pd = aa.pitchDelta();
-   float& yd = aa.yawDelta();
--  if (!cod1_sp() && dvb(ACCEL_ENABLED, true)) {
--    float accel = dvf(ACCEL_LERP, 1200) * sens;
--    pd = dP <= pd ? dP : linear_track(dP, pd, accel, dt);
--    yd = dY <= yd ? dY : linear_track(dY, yd, accel, dt);
--  } else {
--    pd = dP; yd = dY;
++  float& pd = aa.pitchDelta();
++  float& yd = aa.yawDelta();
 +  const auto step = iwpad_look::compute_look_step(lp, pd, yd, pitch, yaw);
 +  static bool loggedRecovery = false;
 +  if (step.recoveredState && !loggedRecovery) {
 +    loggedRecovery = true;
 +    logmsg("look-diag: recovered non-finite look state (yaw=%.3f yd=%.3f pitch=%.3f pd=%.3f)",
 +           yaw, yd, pitch, pd);
-   }
--  float invert = ownb(gpad_invert, false) ? -1.0f : 1.0f;
--  pitch -= pd * dt * (px >= 0 ? 1.0f : -1.0f) * invert;  // stick up looks up (pitch decreases)
--  yaw -= yd * dt * (yx >= 0 ? 1.0f : -1.0f);              // stick right turns right (yaw decreases)
- 
--  if (!assist) return;
--
--  // auto aim: snap toward a target when ADS starts (single player console behaviour)
--  bool reloading = aa.weaponState() >= 8 && aa.weaponState() <= 0xc;
--  if (dvb(AUTO_ENABLED, true) && (g->q3 || (buttons & CMD_BUTTON_ADS)) && aa.adsLerp() > 0 && !reloading) {
--    if (!autoaim.pressed) {
--      if (auto t = best_target(aa, auto_aim_range(aa), aa.autoW(), aa.autoH())) {
--        autoaim.ent = t->entIndex; autoaim.active = true;
--        autoaim.pitch = aa.viewAngles()[0]; autoaim.yaw = aa.viewAngles()[1];
++  }
++
 +  if (assist) {
 +    // auto aim: snap toward a target when ADS starts (single player console behaviour)
 +    bool reloading = aa.weaponState() >= 8 && aa.weaponState() <= 0xc;
@@ -765,8 +795,7 @@
 +          }
 +        }
 +        autoaim.pressed = true;
-       }
--      autoaim.pressed = true;
++      }
 +      if (autoaim.active) {
 +        if (auto t = target_by_ent(aa, autoaim.ent)) {
 +          auto o = aa.viewOrigin();
@@ -830,7 +859,7 @@
 -  } else {
 -    autoaim.active = autoaim.pressed = false; autoaim.ent = AIM_TARGET_INVALID;
    }
- 
+
 -  // lock on: follow a target's movement while the player is steering
 -  int prev = aa.lockOnTarget();
 -  aa.lockOnTarget() = AIM_TARGET_INVALID;
@@ -856,12 +885,12 @@
 +           lookX, lookY, yd, step.effRateYaw, yaw, dt, lp.fovScale, adsLerp, int(aa.initialized()), g_activeBackend);
 +  }
  }
- 
+
  // --- glyphs
-@@ -1680,14 +1972,55 @@
+@@ -1686,14 +2000,55 @@
    }
  }
- 
+
 -bool in_d3d9(void* obj) {  // obj's vtable lies in d3d9.dll (DXVK's included), i.e. it's a live D3D object
 -  HMODULE m; wchar_t path[MAX_PATH];
 +bool in_d3d9(void* obj) {  // obj's vtable lies in d3d9.dll or dxvk (DXVK's included), i.e. it's a live D3D object
@@ -874,7 +903,7 @@
 +  _wcslwr(path);
 +  return wcsstr(path, L"d3d9") || wcsstr(path, L"dxvk");
  }
- 
+
 +// Universal glyph set selection across all titles (x86 & x64):
 +// 1) Explicit launch env override: IWPAD_ICONS (fallback WAW_IWPAD_ICONS)
 +// 2) In-game archived/toggled gpad_ps_glyphs
@@ -916,9 +945,9 @@
 +}
 +
  void* near_jump(uintptr_t addr, void* target);
- 
+
  // x64: `mov rcx,[r8+3]. cvtdq2ps xmm6,xmm6` (7 bytes) -> jmp to a stub that does the same, but zero-extends the
-@@ -1702,7 +2035,9 @@
+@@ -1708,7 +2063,9 @@
    if (!stub) return false;
    static const uint8_t kStub[] = {
      0x49, 0x8B, 0x48, 0x03,                          // mov rcx, [r8+3]
@@ -929,7 +958,7 @@
      0x75, 0x02,                                      // jne +2
      0x89, 0xC9,                                      // mov ecx, ecx
      0x0F, 0x5B, 0xF6,                                // cvtdq2ps xmm6, xmm6
-@@ -1727,6 +2062,7 @@
+@@ -1733,6 +2090,7 @@
  // named: "^" 1|2 w h len name[len].
  using ReadChar_t = unsigned (*)(const char** text, int, int);  // MW2's takes 2 arguments. The 3rd is ignored there
  int text_width(const char* text, int maxChars, uint8_t* font, int readArg) {
@@ -937,7 +966,7 @@
    auto readChar = at<ReadChar_t>(g->readChar);
    const char lastColor = g->iw5 ? ';' : '9';
    // Font_s {name, pixelHeight, glyphCount, material, glowMaterial, glyphs}
-@@ -1739,9 +2075,10 @@
+@@ -1745,9 +2103,10 @@
      if (c == '\r' || c == '\n') { lineW = 0; continue; }
      if (c == '^' && *text >= '0' && *text <= lastColor) { text++; continue; }
      if (c == '^' && (*text == 1 || *text == 2)) {  // icon: same size as the draw, then skip marker, w, h, pointer/name
@@ -951,38 +980,98 @@
      } else {
        uint8_t* glyph = glyphs + 0x150;
        if (c - 0x20 < 0x60) glyph = glyphs + (c - 0x20) * 0x18;
-@@ -1763,6 +2100,7 @@
+@@ -1769,6 +2128,7 @@
  int text_width3(const char* text, int maxChars, uint8_t* font) { return text_width(text, maxChars, font, 0); }
- 
+
  bool replace_text_width() {
 +  static bool patched[2]{};
    // entries as in the exes: MW2 x64 0x140009b30, MW3 x64 0x1401b80f0, 0x1401b8020
    static const uint8_t kEntries[][9] = {
      { 0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x56, 0x41, 0x54 },
-@@ -1772,9 +2110,9 @@
+@@ -1778,7 +2138,7 @@
      { 0x51, 0x53, 0x55, 0x33, 0xED, 0x33, 0xDB, 0x39, 0x6C },  // MW2 x86 AlterWare 0x508960
    };
    for (int k = 0; k < 2; k++) {
 -    if (!g->textWidth[k]) continue;
 +    if (!g->textWidth[k] || patched[k]) continue;
      auto p = at<uint8_t*>(g->textWidth[k]);
--    bool known = false;
-+    bool known = g->waw && g->readChar != 0;  // WaW R_TextWidth verified by resolve_waw_x86()
+     bool known = false;
      for (auto& e : kEntries) known |= !memcmp(p, e, sizeof e);
-     if (!known) { logmsg("glyphs: text width %llx does not match", (unsigned long long)g->textWidth[k]); return false; }
-     void* fn = k == 0 ? reinterpret_cast<void*>(text_width4) : reinterpret_cast<void*>(text_width3);
-@@ -1787,6 +2125,7 @@
+@@ -1793,9 +2153,70 @@
      memcpy(p, jmp, 5);
      VirtualProtect(p, 5, old, &old);
      FlushInstructionCache(GetCurrentProcess(), p, 5);
 +    patched[k] = true;
++  }
++  return true;
++}
++
++#ifndef _WIN64
++// World at War (T4 SP x86) trampoline hook for 3-arg cdecl R_TextWidth(text, maxChars, font).
++// Fast-paths plain text straight to the original engine function and measures inline button
++// icons ("^\x01<w><h><ptr4>") using T4's exact DrawText pixel formula without depending on
++// SEH_ReadCharFromString ABI or Font_s::glyphs offsets.
++using WawTextWidth_t = int (*)(const char* text, int maxChars, uint8_t* font);
++WawTextWidth_t g_wawOrigTextWidth = nullptr;
++
++int hk_waw_text_width(const char* text, int maxChars, uint8_t* font) {
++  if (!g_wawOrigTextWidth) return 0;
++  if (!text || !font) return g_wawOrigTextWidth(text, maxChars, font);
++  const int pixelHeight = field<int>(font, 4);
++  return iwpad_look::waw_text_width_with_icons(
++      text, maxChars, pixelHeight,
++      [font](const char* s, int n) { return g_wawOrigTextWidth(s, n, font); });
++}
++
++bool install_waw_text_width_hook() {
++  static bool attempted = false, installed = false;
++  if (attempted) return installed;
++  attempted = true;
++  if (!g->waw || !g->textWidth[1]) return false;
++  auto* entry = at<uint8_t*>(g->textWidth[1]);
++  const size_t stolen = iwpad_look::compute_stolen_prologue_len(entry, 0x40);
++  if (stolen < 5 || stolen > 14) {
++    logmsg("WaW: R_TextWidth prologue at %x not safely relocatable (stolen=%u)",
++           unsigned(g->textWidth[1]), unsigned(stolen));
++    return false;
++  }
++  auto* tramp = static_cast<uint8_t*>(
++      VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
++  if (!tramp) return false;
++  memcpy(tramp, entry, stolen);
++  tramp[stolen] = 0xE9;
++  *reinterpret_cast<int32_t*>(tramp + stolen + 1) =
++      int32_t((entry + stolen) - (tramp + stolen + 5));
++  FlushInstructionCache(GetCurrentProcess(), tramp, stolen + 5);
++  g_wawOrigTextWidth = reinterpret_cast<WawTextWidth_t>(tramp);
++
++  uint8_t patchBytes[14];
++  patchBytes[0] = 0xE9;
++  *reinterpret_cast<int32_t*>(patchBytes + 1) =
++      int32_t(reinterpret_cast<uint8_t*>(&hk_waw_text_width) - (entry + 5));
++  for (size_t i = 5; i < stolen; ++i) patchBytes[i] = 0x90;
++
++  DWORD old = 0;
++  if (!VirtualProtect(entry, stolen, PAGE_EXECUTE_READWRITE, &old)) {
++    g_wawOrigTextWidth = nullptr;
++    VirtualFree(tramp, 0, MEM_RELEASE);
++    return false;
    }
++  memcpy(entry, patchBytes, stolen);
++  VirtualProtect(entry, stolen, old, &old);
++  FlushInstructionCache(GetCurrentProcess(), entry, stolen);
++  installed = true;
++  logmsg("WaW: R_TextWidth hooked at %x (stolen=%u)", unsigned(g->textWidth[1]), unsigned(stolen));
    return true;
  }
-@@ -1841,9 +2180,13 @@
++#endif
+
+ // IW5 text draw: Material_RegisterHandle(name) for an icon. Our names "iwpad00".."iwpad31" are glyphs[0..31].
+ char glyphNames[kGlyphSets * kGlyphCount][8];
+@@ -1847,9 +2268,13 @@
    dev->GetCreationParameters(&cp);
    logmsg("glyphs: device flags 0x%lx", cp.BehaviorFlags);
- 
+
 +  // Allocate at an address whose high two bytes are pure ASCII alphanumeric ('A'..'W',
 +  // fallback '1'..'9') so embedded Material* pointers contain zero control/format/escape bytes.
    uint8_t* mem = nullptr;
@@ -994,10 +1083,10 @@
    if (!mem) { logmsg("glyphs: no zero-free address, keeping button names"); dev->Release(); return; }
    if (P == 8 && !g->iw5 && uintptr_t(mem) >> 32) { logmsg("glyphs: memory above 4 GB, keeping button names"); dev->Release(); return; }
    bool drawOk = g->iw5 ? patch_icon_lookup() : patch_icon_read();
-@@ -1867,8 +2210,9 @@
+@@ -1873,8 +2298,9 @@
      for (int y = 0; y < th; y++) memcpy(static_cast<uint8_t*>(lr.pBits) + y * lr.Pitch, bgra + y * tw * 4, tw * 4);
      tex->UnlockRect(0);
- 
+
 -    // one 0x100 slot per glyph at +0x1010: material, texture def, image. Address bytes 10, 10+i, base, base
 -    uint8_t* m = mem + 0x1010 + i * 0x100;
 +    // One 16-byte-aligned 0x100 slot per glyph at a pure [0-9A-Z] pointer address
@@ -1006,7 +1095,7 @@
      uint8_t *def = m + 0xA0, *img = m + 0xB0;
      memcpy(m, white, ml.size);
      memcpy(def, texDef, kTexDefSize);
-@@ -1905,7 +2249,7 @@
+@@ -1911,7 +2337,7 @@
      }
      uint32_t lo = uint32_t(uintptr_t(gl.material));
      memcpy(s + 6, &lo, 4);
@@ -1015,8 +1104,8 @@
      s[6 + P] = 0;
    }
  }
-@@ -1997,8 +2341,9 @@
- 
+@@ -2003,8 +2429,9 @@
+
  int pad_keys_for(const char* cmd, int* keys) {
    int n = 0;
 +  const auto layout = active_button_layout();
@@ -1026,7 +1115,7 @@
      if (bind && !_stricmp(bind, cmd)) keys[n++] = pad_key(i);
    }
    return n;
-@@ -2284,7 +2629,7 @@
+@@ -2290,7 +2717,7 @@
    for (int i = 0; i < set * kGlyphCount + b; i++) p += 4 + p[2] * p[3] * 4;
    tw = p[2]; th = p[3];
  }
@@ -1035,9 +1124,9 @@
  float icon_width(int b, float lineH) {  // in the units of lineH
    int tw, th; glyph_size(icon_set(), b, tw, th);
    return lineH * kIconLines * tw / th + lineH * kIconGap;
-@@ -2659,6 +3004,55 @@
+@@ -2665,6 +3092,60 @@
  #endif
- 
+
  // --- hooks
 +void record_rumble_sample(const Aim& aa, int playerHealth = -1) {
 +  g_rumbleSnap.sampleMs = GetTickCount();
@@ -1063,6 +1152,11 @@
 +
 +void update_rumble(DWORD now) {
 +  if (!xinput_set_state) return;
++  int errSlot = -1;
++  uint32_t errCode = 0;
++  if (g_rumbleWorker.take_first_error(errSlot, errCode)) {
++    logmsg("rumble: XInputSetState(slot %d) failed (err=%lu)", errSlot, (unsigned long)errCode);
++  }
 +  const int catchers = *at<int*>(g->keyCatchers);
 +  const bool uiOrConsole = (catchers & (g->keyCatchUi | KEYCATCH_CONSOLE)) != 0;
 +  const bool recentGameplay = g_rumbleSnap.active && (now - g_rumbleSnap.sampleMs) <= 250u;
@@ -1091,10 +1185,10 @@
  void hk_CL_MouseMove(uint8_t* cmd, float frametime) {
    // mouse/gyro look + engine aim assist bookkeeping
  #ifdef _WIN64
-@@ -2669,9 +3063,13 @@
+@@ -2675,9 +3156,13 @@
    if (!pad.connected || !ownb(gpad_enabled, true) || (*at<int*>(g->keyCatchers) & (g->keyCatchUi | KEYCATCH_CONSOLE)))
      return;
- 
+
 +  float moveX = 0.0f, moveY = 0.0f, lookX = 0.0f, lookY = 0.0f;
 +  iwpad_layouts::apply_stick_layout(active_stick_layout(), pad.lx, pad.ly, pad.rx, pad.ry,
 +                                    moveX, moveY, lookX, lookY);
@@ -1106,8 +1200,8 @@
    // Quake 3 family vehicles (CoD1 gamex86 0x2003b030, same code in UO) read only the sign of forwardmove/rightmove,
    // so any sideways drift on a forward push turns the tank at full rate. Snap the stick to an axis within ~20 degrees.
    if (g->q3) {
-@@ -2684,11 +3082,11 @@
- 
+@@ -2690,11 +3175,11 @@
+
    // MW3 vehicles steered by script (Hunter Killer DPV) read getnormalizedcameramovement: usercmd bytes cmdForward + 4
    // (pitch, + = down) and + 5 (yaw, + = right). CL_MouseMove fills them from the mouse while snapFlags+4 has 0x40000
 -  // or 0x10000. Mirror that with the right stick.
@@ -1119,9 +1213,9 @@
 -    fwd[5] = int8_t(clamp_move(fwd[5] + int(std::lround(pad.rx * 127))));
 +    fwd[5] = int8_t(clamp_move(fwd[5] + int(std::lround(lookX * 127))));
    }
- 
+
    // CL_MouseMove skips look on these conditions too
-@@ -2705,11 +3103,18 @@
+@@ -2711,11 +3196,18 @@
      const int engineMs = *at<int*>(g->frameMsec);
      frametime = cod1_sp() ? cod1_frame_seconds(engineMs) : engineMs * 0.001f;
      if (cod1_sp() && frametime <= 0) return;
@@ -1140,12 +1234,12 @@
 +  record_rumble_sample(aa);
 +  apply_look(aa, *reinterpret_cast<int*>(cmd + 4), frametime, pitch, yaw, lookX, lookY, moveX);
  }
- 
+
  #ifndef _WIN64
-@@ -2770,16 +3175,20 @@
+@@ -2776,16 +3268,20 @@
        (*at<int*>(g->keyCatchers) & (g->keyCatchUi | KEYCATCH_CONSOLE)))
      return;
- 
+
 +  float moveX = 0.0f, moveY = 0.0f, lookX = 0.0f, lookY = 0.0f;
 +  iwpad_layouts::apply_stick_layout(active_stick_layout(), pad.lx, pad.ly, pad.rx, pad.ry,
 +                                    moveX, moveY, lookX, lookY);
@@ -1163,10 +1257,10 @@
    fwd[3] = int8_t(clamp_move(fwd[3] + int(std::lround(pitchAxis * 127.0f))));
 -  fwd[4] = int8_t(clamp_move(fwd[4] + int(std::lround(-pad.rx * 127.0f))));
 +  fwd[4] = int8_t(clamp_move(fwd[4] + int(std::lround(-lookX * 127.0f))));
- 
+
    int fm = *at<int*>(g->frameMsec);
    if (fm <= 0 || (*at<unsigned*>(g->snapFlags) & g->noLookMask)) return;
-@@ -2788,7 +3197,9 @@
+@@ -2794,7 +3290,9 @@
    if (frametime > 0.1f) frametime = 0.1f;
    float& pitch = *at<float*>(g->viewPitch);
    float& yaw = *at<float*>(g->viewYaw);
@@ -1175,9 +1269,9 @@
 +  record_rumble_sample(aa);
 +  apply_look(aa, *reinterpret_cast<int*>(cmd + 4), frametime, pitch, yaw, lookX, lookY, moveX);
  }
- 
+
  // Replaces IN_GamePadsMove -> GPad_UpdateAll on WaW 1.2-1.7 so native single-slot
-@@ -2883,7 +3294,7 @@
+@@ -2889,7 +3387,7 @@
  // the step number
  struct MenuRow {
    const char* label; const char* key; const char* dvar; float min, max, def, step; uint8_t** var; float shown; const char* unit;
@@ -1186,7 +1280,7 @@
  };
  // The console Look Sensitivity list, 1-10 (Medium = 2 is the default): view sensitivity values, which scale the turn
  // rates like gpad_sensitivity. MW3's own table (x64 0x1403f75b0, profile_menuDvarsSetup. profileMenuOption_sensitivity
-@@ -2894,6 +3305,11 @@
+@@ -2900,6 +3398,11 @@
    // a tiny step so that in MW3 too a press only nudges it and show_slider_values moves it a whole step
    {"Controller Sensitivity", nullptr, "gpad_sensitivity", 0.6f, 4.0f, 1.0f, 0.01f, &gpad_sensitivity, 0, "",
     kConsoleSensitivity, int(std::size(kConsoleSensitivity))},
@@ -1198,7 +1292,7 @@
    {"Invert Look", nullptr, "gpad_invert"},
    {"Aim Assist", "@MENU_AIM_ASSIST", "gpad_aim_assist"},
    // percent of console aim assist (100% = console) and of stick travel (console: 20%)
-@@ -2930,11 +3346,11 @@
+@@ -2936,11 +3439,11 @@
  // Look are separate menus that both stay loaded, so each gets its own items array. The copies only point into that
  // menu's zone.
  struct LookPatch {
@@ -1214,8 +1308,8 @@
 +  uint8_t *values[8], *valueSliders[8]; const MenuRow* valueRows[8]; char valueText[8][32]; float last[8]; int nValues;  // slider values
  };
  LookPatch lookPatches[4];  // frontend and in-game Look (MW3: pc_options_look_ingame), plus reloads
- 
-@@ -2955,9 +3371,7 @@
+
+@@ -2961,9 +3464,7 @@
  // {x, y, w, h}.
  // index of the step closest to v
  int nearest_step(const MenuRow& r, float v) {
@@ -1224,9 +1318,9 @@
 -  return n;
 +  return iwpad_layouts::nearest_step_index(r.steps, r.nSteps, v);
  }
- 
+
  void show_slider_values(LookPatch& p) {
-@@ -2966,14 +3380,7 @@
+@@ -2972,14 +3473,7 @@
      auto& r = *p.valueRows[k];
      float v = ownf(*r.var, r.def);
      if (r.steps && *r.var && v != p.last[k]) {
@@ -1242,7 +1336,7 @@
        *reinterpret_cast<float*>(*r.var + g->dvarValue) = v;
        p.last[k] = v;
      } else if (!L.editStep && *r.var && v != p.last[k]) {
-@@ -2986,8 +3393,14 @@
+@@ -2992,8 +3486,14 @@
        *reinterpret_cast<float*>(*r.var + g->dvarValue) = v;
        p.last[k] = v;
      }
@@ -1259,7 +1353,7 @@
      field<const char*>(p.values[k], L.text) = p.valueText[k];
      // right of the bar: MW2 (Item_Paint slider case) draws it SLIDER_WIDTH 96 wide at rect x + textalignx (0x18 before
      // text. The Look sliders are left aligned) inside a row-wide rect. MW3's rect is the bar, set by its rect
-@@ -2995,9 +3408,10 @@
+@@ -3001,9 +3501,10 @@
      auto s = p.valueSliders[k];
      float x = field<float>(s, L.rectY - 4) + 8 +
                (L.editStep ? field<float>(s, L.rectY + 4) : field<float>(s, L.text - 0x18) + 96);
@@ -1271,7 +1365,7 @@
      }
    }
  }
-@@ -3048,8 +3462,8 @@
+@@ -3054,8 +3555,8 @@
    for (int k = 0; rowName && k < yesNoRowN; k++)
      if (yesNoRow[k] != yesNo && text_is(yesNoRow[k], 0, rowName) && field<uint8_t*>(yesNoRow[k], L.visibleExp))
        shadow = yesNoRow[k];
@@ -1282,7 +1376,7 @@
      failed = look;
      logmsg("menu patch: pc_options_look items not found");
      return;
-@@ -3057,7 +3471,7 @@
+@@ -3063,7 +3564,7 @@
    // the rows go right after Look's last row in the item list, which is also the d-pad order
    int at = 0;
    for (int j = 0; j < count; j++) if (std::fabs(field<float>(src[j], L.rectY) - lastRow) < 5) at = j + 1;
@@ -1291,7 +1385,7 @@
    int c = 0, nAdded = 0, nBefore = 0, s = 0;
    p->nBars = p->nValues = 0;
    auto copy = [&](uint8_t* from, float dy) {  // copy of from, moved down by dy
-@@ -3085,7 +3499,9 @@
+@@ -3091,7 +3592,9 @@
      p->bars[p->nBars] = highlight(beforeSlider, nBefore, field<const char*>(slider, L.dvar), field<float>(sliderLabel, L.rectY));
      p->barSliders[p->nBars++] = slider;
    }
@@ -1302,7 +1396,7 @@
    added[nAdded++] = copy(divider, y - field<float>(yesNoLabel, L.rectY));
    for (auto& r : kControllerRows) {
      bool isSlider = r.max > 0;
-@@ -3126,7 +3542,7 @@
+@@ -3132,7 +3635,7 @@
          p->valueRows[p->nValues++] = &r;
        }
      }
@@ -1311,7 +1405,7 @@
    }
    int n = 0;  // decorations are drawn in list order, so the slider highlights go before their slider
    for (int j = 0; j < count; j++) {
-@@ -3388,35 +3804,25 @@
+@@ -3394,35 +3897,25 @@
    uint8_t padding[0x50];
  };
  static_assert(sizeof(Slot) == 0x100);
@@ -1321,7 +1415,7 @@
  uint8_t* lastWhite;
  void* lastTexture;
  char labels[sizeof buttonText];
- 
+
  // A per-launch override leaves the archived in-game preference intact.
 -int selectedSet() {
 -  static int overrideSet = -2;
@@ -1337,7 +1431,7 @@
 -  return overrideSet < 0 ? int(ownb(gpad_ps_glyphs, false)) : overrideSet;
 -}
 +[[maybe_unused]] int selectedSet() { return select_glyph_set(); }
- 
+
  bool create(uint8_t* white, uint8_t* def, uint8_t* image, IDirect3DDevice9* device) {
 -  // The material address travels through a C string. All four bytes must
 -  // survive T4's localization and color parsing without escapes or NULs.
@@ -1355,30 +1449,27 @@
 +    slotBase = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(b),
 +             0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
 +  if (!slotBase) return false;
- 
+
    const unsigned char* px = kGlyphPixels;
    for (int i = 0; i < count; ++i) {
-@@ -3433,7 +3839,7 @@
+@@ -3439,7 +3932,7 @@
        memcpy(static_cast<uint8_t*>(lock.pBits) + y * lock.Pitch, px + 4 + y * w * 4, w * 4);
      if (FAILED(texture->UnlockRect(0))) return false;
- 
+
 -    auto& s = slots[i];
 +    auto& s = *reinterpret_cast<Slot*>(slotBase + iwpad_look::safe_glyph_slot_offset(i));
      memcpy(s.material, white, sizeof s.material);
      memcpy(s.definition, def, sizeof s.definition);
      memcpy(s.image, image, sizeof s.image);
-@@ -3500,6 +3906,10 @@
+@@ -3506,6 +3999,7 @@
      logmsg("WaW: could not create button icons, keeping button names");
      return;
    }
-+  if (g->textWidth[1] && g->readChar && replace_text_width()) {
-+    static bool loggedTw = false;
-+    if (!loggedTw) { loggedTw = true; logmsg("WaW: R_TextWidth hooked for inline button icons"); }
-+  }
++  if (g->textWidth[1]) install_waw_text_width_hook();
    show_glyph_set(set);
    logmsg("WaW: controller button icons ready (%s)", set ? "PlayStation" : "Xbox");
  }
-@@ -3522,12 +3932,37 @@
+@@ -3528,12 +4022,37 @@
  #endif
    poll_pad();
    update_in_use();
@@ -1420,7 +1511,7 @@
    // Console-style use: with the pad in use, +usereload has to be held to pick up/use (a tap reloads).
    // PC default g_useholdtime is 0, so a press uses at once. Keyboard/mouse keep that (like IW4x).
    // Written directly (it's a server dvar, and MW3 has no messages to confirm a "set" went through).
-@@ -3539,6 +3974,7 @@
+@@ -3545,6 +4064,7 @@
        logmsg("g_useholdtime %d", want);
      }
    update_buttons();
@@ -1428,7 +1519,7 @@
  #ifndef _WIN64
    if (g->q3) q3_hide_cursor(), q3_hint_keys();
    if (g->q3 && g->q3->videoFillJle) q3_video_fill();
-@@ -3548,14 +3984,16 @@
+@@ -3554,14 +4074,16 @@
    if (ownb(gpad_reset, false)) {
      set_bool(gpad_reset, false);
      cbuf("set gpad_enabled 1; set gpad_invert 0; set gpad_aim_assist 1; "
@@ -1447,7 +1538,7 @@
  #ifndef _WIN64
    if (g->waw) {
      static bool wasPadMenu = false;
-@@ -3567,11 +4005,14 @@
+@@ -3573,11 +4095,14 @@
          wawCursorGuard.anchor(field<float>(dc, 0x10), field<float>(dc, 0x14));
      }
      wasPadMenu = padMenu;
@@ -1463,17 +1554,17 @@
 +  }
    if (!cod1_sp()) at<Com_EventLoop_t>(g->eventLoop)();
  }
- 
-@@ -4238,7 +4679,7 @@
+
+@@ -4244,7 +4769,7 @@
  Game gAutoWaw;
  uintptr_t gWawAimDvarSlots[AIM_DVAR_COUNT];
- 
+
 -bool resolve_waw_x86(uint8_t* exe, IMAGE_NT_HEADERS* nt, Game& out) {
 +bool resolve_waw_x86(uint8_t* exe, IMAGE_NT_HEADERS* nt, Game& out, bool logFail = true) {
    if (!nt || nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
      return false;
    const uintptr_t imgBase = uintptr_t(exe);
-@@ -4423,40 +4864,53 @@
+@@ -4429,40 +4954,53 @@
    uintptr_t viewPitch = 0, viewYaw = 0, wawPs = 0, aimUpdateMouse = 0;
    int dvarValueOff = 0xC;
    if (mFilterSlot) {
@@ -1555,7 +1646,7 @@
      }
      if (mouseMove) {
        uintptr_t mmCalls[4];
-@@ -4563,14 +5017,14 @@
+@@ -4569,14 +5107,14 @@
    {
      uintptr_t svas[2], refs[2];
      if (find_cstr("unbindall\n", svas, 2) == 1 && find_push(svas[0], refs, 2) == 1 && code_range(refs[0], 0x40)) {
@@ -1576,7 +1667,7 @@
        if (kwb && code_range(kwb, 0x70)) {
          const uint8_t* wb = reinterpret_cast<const uint8_t*>(kwb);
          static constexpr int16_t kPk[] = { 0x69, 0xC0, 0x28, 0x11, 0x00, 0x00 };
-@@ -4667,12 +5121,14 @@
+@@ -4673,12 +5211,14 @@
    if (!callMouseMove || !mouseMove || !callEventLoop[0] || !callEventLoop[1] || !eventLoop || !keyEvent ||
        !cbuf || !wawTimeBase || !keynumToString || !dvarBool || !dvarFloat || !keyCatchers ||
        !viewPitch || !viewYaw || !frameMsec || !snapFlags || !keyBindStr || !localizedKeyNames) {
@@ -1596,8 +1687,8 @@
 +    }
      return false;
    }
- 
-@@ -4694,11 +5150,14 @@
+
+@@ -4700,11 +5240,14 @@
      uintptr_t hits[8];
      size_t nh = aob_code(cmpPat, std::size(cmpPat), hits, std::size(hits));
      for (size_t i = 0; i < nh && !wawGpadUpdateCall; i++) {
@@ -1616,7 +1707,7 @@
            if (uintptr_t fn = call_target(p + 2)) {
              wawGpadUpdateCall = p + 2;
              wawGpadUpdateFn = fn;
-@@ -4708,8 +5167,10 @@
+@@ -4714,8 +5257,10 @@
        }
      }
      if (!wawGpadUpdateCall) {
@@ -1629,93 +1720,108 @@
        return false;
      }
    }
-@@ -4912,6 +5373,82 @@
+@@ -4918,6 +5463,96 @@
      }
    }
    if (!out.wawWhite) logmsg("WaW: inline icons unavailable, keeping button names");
-+  // Fail-closed auto-scan for WaW cdecl R_TextWidth(text, maxChars, font) + SEH_ReadCharFromString.
++  // Fail-closed auto-scan for WaW 3-arg cdecl R_TextWidth(text, maxChars, font).
 +  // Fixes weapon pickup hint text/icon misalignment caused by unpatched R_TextWidth counting
-+  // inline "^\x01<w><h><ptr>" glyphs as 8 printable characters.
++  // inline "^\x01<w><h><ptr4>" glyphs as 8 printable characters, without depending on
++  // SEH_ReadCharFromString ABI or Font_s::glyphs offsets.
 +  if (out.wawWhite) {
-+    static constexpr int16_t kMaxInt[] = { 0xC7, 0x44, 0x24, W, 0xFF, 0xFF, 0xFF, 0x7F };
-+    static constexpr int16_t kCr[] = { 0x83, 0xF8, 0x0D };
-+    static constexpr int16_t kLf[] = { 0x83, 0xF8, 0x0A };
-+    static constexpr int16_t kCaret[] = { 0x83, 0xF8, 0x5E };
-+    static constexpr int16_t kIconSub[] = { 0x83, 0xE8, 0x10 };
-+    uintptr_t hits[64];
-+    size_t nh = aob_code(kMaxInt, std::size(kMaxInt), hits, std::size(hits));
-+    uintptr_t twFound = 0, rcFound = 0;
-+    size_t twMatches = 0;
-+    for (size_t i = 0; i < nh; i++) {
-+      const uintptr_t site = hits[i];
-+      if (!code_range(site, 0x100) || site < 0x28) continue;
-+      const uint8_t* w = reinterpret_cast<const uint8_t*>(site);
-+      const uint8_t disp = w[3];
-+      if (disp < 0x08 || disp > 0x28 || (disp & 3) != 0) continue;
-+      uintptr_t tmp[2];
-+      static constexpr int16_t kCrAl[] = { 0x3C, 0x0D };
-+      static constexpr int16_t kLfAl[] = { 0x3C, 0x0A };
-+      static constexpr int16_t kCaretAl[] = { 0x3C, 0x5E };
-+      static constexpr int16_t kCaretCl[] = { 0x80, 0xF9, 0x5E };
-+      const bool hasCr = aob_range(w, 0x90, kCr, std::size(kCr), tmp, 2) != 0 ||
-+                         aob_range(w, 0x90, kCrAl, std::size(kCrAl), tmp, 2) != 0;
-+      const bool hasLf = aob_range(w, 0x90, kLf, std::size(kLf), tmp, 2) != 0 ||
-+                         aob_range(w, 0x90, kLfAl, std::size(kLfAl), tmp, 2) != 0;
-+      const bool hasCaret = aob_range(w, 0x90, kCaret, std::size(kCaret), tmp, 2) != 0 ||
-+                            aob_range(w, 0x90, kCaretAl, std::size(kCaretAl), tmp, 2) != 0 ||
-+                            aob_range(w, 0x90, kCaretCl, std::size(kCaretCl), tmp, 2) != 0;
-+      if (!hasCr || !hasLf || !hasCaret) continue;
-+      if (aob_range(w, 0x100, kIconSub, std::size(kIconSub), tmp, 2) != 0) continue;  // already handles icons
-+      // Find cdecl call to SEH_ReadCharFromString(&text, 0):
-+      //   `push 0; [lea reg, [esp+disp];] push reg; call fn; add esp, 8|12`
-+      uintptr_t rcFn = 0;
-+      for (size_t j = 8; j + 11 <= 0x60; j++) {
-+        if (w[j] != 0x6A || w[j + 1] != 0x00) continue;
-+        size_t pOff = j + 2;
-+        if (pOff + 4 <= 0x60 && w[pOff] == 0x8D && (w[pOff + 1] & 0xC7) == 0x44 && w[pOff + 2] == 0x24)
-+          pOff += 4;
-+        if (pOff + 9 <= 0x60 && w[pOff] >= 0x50 && w[pOff] <= 0x57 &&
-+            w[pOff + 1] == 0xE8 && w[pOff + 6] == 0x83 && w[pOff + 7] == 0xC4 &&
-+            (w[pOff + 8] == 0x08 || w[pOff + 8] == 0x0C)) {
-+          if (uintptr_t t = call_target(site + pOff + 1)) { rcFn = t; break; }
++    uintptr_t seenEntries[16]{};
++    size_t nSeen = 0;
++    uintptr_t twFound = 0;
++    size_t twMatches = 0, twStolen = 0, twClean12 = 0, twTotalCalls = 0;
++    size_t raw7f = 0, maxSeenC12 = 0, maxSeenC16 = 0;
++
++    for (size_t si = 0; si < nCode; ++si) {
++      const uint8_t* sp = codeSpans[si].ptr;
++      const size_t slen = codeSpans[si].len;
++      const uintptr_t spanBase = uintptr_t(sp);
++      for (size_t off = 0; off < slen;) {
++        auto* q = static_cast<const uint8_t*>(memchr(sp + off, 0x7F, slen - off));
++        if (!q) break;
++        const size_t qOff = size_t(q - sp);
++        off = qOff + 1;
++        if (qOff < 3 || sp[qOff - 3] != 0xFF || sp[qOff - 2] != 0xFF || sp[qOff - 1] != 0xFF)
++          continue;
++        const size_t immOff = qOff - 3;
++        ++raw7f;
++        size_t siteOff = 0;
++        uint8_t disp = 0;
++        const auto kind = iwpad_look::classify_max_chars_clamp(sp, slen, immOff, siteOff, disp);
++        if (kind == iwpad_look::MaxCharsClampKind::None) continue;
++        if (siteOff + 0x100 > slen) continue;
++
++        const uint8_t* w = sp + siteOff;
++        const size_t bodyWin = std::min<size_t>(slen - siteOff, 0xE0);
++        const size_t colorWin = std::min<size_t>(slen - siteOff, 0x120);
++        const bool hasCr = iwpad_look::has_x86_cmp_imm8(w, bodyWin, 0x0D);
++        const bool hasLf = iwpad_look::has_x86_cmp_imm8(w, bodyWin, 0x0A);
++        const bool hasCaret = iwpad_look::has_x86_cmp_imm8(w, bodyWin, 0x5E);
++        const bool hasColor = iwpad_look::has_x86_cmp_imm8(w, colorWin, 0x30) ||
++                              iwpad_look::has_x86_cmp_imm8(w, colorWin, 0x09);
++        if (!hasCr || !hasLf || !hasCaret || !hasColor) continue;
++        if (iwpad_look::has_x86_icon_width_calc(w, colorWin)) continue;
++
++        size_t entryOff = 0;
++        if (!iwpad_look::find_x86_text_width_entry(sp, slen, siteOff, kind, disp, entryOff))
++          continue;
++        const uintptr_t entry = spanBase + entryOff;
++        bool dup = false;
++        for (size_t s = 0; s < nSeen; ++s) if (seenEntries[s] == entry) { dup = true; break; }
++        if (dup) continue;
++        if (nSeen < std::size(seenEntries)) seenEntries[nSeen++] = entry;
++
++        const size_t stolen = iwpad_look::compute_stolen_prologue_len(sp + entryOff, slen - entryOff);
++        if (stolen < 5 || stolen > 14) continue;
++
++        // Fail-closed 3-arg cdecl caller gate: proves R_TextWidth(text, maxChars, font)
++        // and distinguishes cleanly from R_ConsoleTextWidth (5-6 args) or usercall helpers.
++        uintptr_t calls[64];
++        const size_t nc = find_calls_to(entry, calls, std::size(calls));
++        iwpad_look::CdeclCallerStats cstats{};
++        for (size_t ci = 0; ci < nc; ++ci) {
++          const uintptr_t afterVa = calls[ci] + 5;
++          if (!code_range(afterVa, 3)) continue;
++          size_t avail = 28;
++          while (avail > 3 && !code_range(afterVa, avail)) --avail;
++          const uint8_t imm = iwpad_look::find_cdecl_call_cleanup(
++              reinterpret_cast<const uint8_t*>(afterVa), avail,
++              [&](size_t k) { return call_target(afterVa + k) != 0; });
++          iwpad_look::record_cdecl_cleanup(cstats, imm);
 +        }
-+      }
-+      if (!rcFn) continue;
-+      // Backtrack to exact cdecl function entry and verify `disp == stackDelta + 8` (arg2 = maxChars).
-+      uintptr_t entry = 0;
-+      for (size_t back = 6; back <= 0x24; back++) {
-+        const uintptr_t p = site - back;
-+        if (!code_range(p - 1, back + 1)) continue;
-+        const uint8_t prev = *reinterpret_cast<const uint8_t*>(p - 1);
-+        if (prev != 0xCC && prev != 0x90 && prev != 0xC3) continue;
-+        const uint8_t* pb = reinterpret_cast<const uint8_t*>(p);
-+        size_t pos = 0, stackDelta = 0;
-+        while (pos < back) {
-+          if (pb[pos] >= 0x50 && pb[pos] <= 0x57) { stackDelta += 4; pos += 1; }
-+          else if (pos + 3 <= back && pb[pos] == 0x83 && pb[pos + 1] == 0xEC) { stackDelta += pb[pos + 2]; pos += 3; }
-+          else break;
-+        }
-+        if (stackDelta > 0 && disp == stackDelta + 8) { entry = p; break; }
-+      }
-+      if (entry) {
++        if (cstats.clean12 > maxSeenC12) maxSeenC12 = cstats.clean12;
++        if (cstats.clean16 > maxSeenC16) maxSeenC16 = cstats.clean16;
++        if (!iwpad_look::is_verified_cdecl3_callers(cstats)) continue;
++
 +        twFound = entry;
-+        rcFound = rcFn;
++        twStolen = stolen;
++        twClean12 = cstats.clean12;
++        twTotalCalls = cstats.total;
 +        twMatches++;
 +      }
 +    }
-+    if (twMatches == 1 && twFound && rcFound) {
++    if (twMatches == 1 && twFound) {
 +      out.textWidth[1] = to_game(twFound);
-+      out.readChar = to_game(rcFound);
-+      logmsg("WaW: R_TextWidth auto-detected (%x, readChar=%x)", unsigned(out.textWidth[1]), unsigned(out.readChar));
++      logmsg("WaW: R_TextWidth auto-detected (%x, stolen=%u, callers=%u/%u)",
++             unsigned(out.textWidth[1]), unsigned(twStolen),
++             unsigned(twClean12), unsigned(twTotalCalls));
++    } else {
++      logmsg("WaW: R_TextWidth scan missed (matches=%u, raw7f=%u, c12=%u, c16=%u)",
++             unsigned(twMatches), unsigned(raw7f),
++             unsigned(maxSeenC12), unsigned(maxSeenC16));
 +    }
 +  }
    out.aaGlob = to_game(aaGlob);
    out.aaGraphs = to_game(aaGraphs);
    if (aimDvarsFound >= 15) out.aimDvarSlots = gWawAimDvarSlots;
-@@ -4948,43 +5485,132 @@
+@@ -4953,44 +5588,133 @@
+   return true;
  }
  #endif
- 
++
 +bool has_packed_section(IMAGE_NT_HEADERS* nt) {
 +  if (!nt || nt->Signature != IMAGE_NT_SIGNATURE) return false;
 +  auto* sec = IMAGE_FIRST_SECTION(nt);
@@ -1729,7 +1835,7 @@
 +  }
 +  return false;
 +}
-+
+
 +// Fail-closed verified-template matcher for both x86 and x64 builds whose PE
 +// TimeDateStamp or SizeOfImage changed (SteamStub repack, LAA patch, etc.)
 +// while all code/data RVAs match a known kGames[] profile.
@@ -1859,7 +1965,7 @@
        uint8_t* tried = nullptr;
        for (auto cand : { reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr)), reinterpret_cast<uint8_t*>(kBase) }) {
          if (cand == tried) continue;
-@@ -4993,7 +5619,20 @@
+@@ -4999,7 +5723,20 @@
          if (!VirtualQuery(cand, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || *reinterpret_cast<WORD*>(cand) != IMAGE_DOS_SIGNATURE)
            continue;
          auto* candNt = reinterpret_cast<IMAGE_NT_HEADERS*>(cand + reinterpret_cast<IMAGE_DOS_HEADER*>(cand)->e_lfanew);
@@ -1881,7 +1987,7 @@
            exe = cand;
            nt = candNt;
            g = &gAutoWaw;
-@@ -5001,18 +5640,18 @@
+@@ -5007,18 +5744,18 @@
            break;
          }
          if ((attempt == 0 || isMw3Host) && !isWawHost &&
@@ -1902,7 +2008,7 @@
    if (!g) {
      if (!nt) { logmsg("no game image found; controller support disabled"); return 0; }
      logmsg("unsupported game build (timestamp %08lx, size %lx); controller support disabled",
-@@ -5021,6 +5660,31 @@
+@@ -5027,6 +5764,31 @@
    }
    slide = uintptr_t(exe) - kBase;
    logmsg("game: %s", g->name);
@@ -1934,21 +2040,22 @@
  #ifndef _WIN64
    hide_watermark(exe);
  #endif
-@@ -5028,7 +5692,12 @@
+@@ -5034,7 +5796,13 @@
    for (auto name : { L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll" })
      if (auto m = LoadLibraryW(name)) {
        xinput_get_state = reinterpret_cast<XInputGetState_t>(GetProcAddress(m, "XInputGetState"));
 -      if (xinput_get_state) { logmsg("using %ls", name); break; }
 +      if (xinput_get_state) {
 +        xinput_set_state = reinterpret_cast<XInputSetState_t>(GetProcAddress(m, "XInputSetState"));
++        xinput_get_caps = reinterpret_cast<XInputGetCapabilities_t>(GetProcAddress(m, "XInputGetCapabilities"));
 +        if (xinput_set_state) g_rumbleWorker.start(xinput_set_state);
 +        logmsg("using %ls%s", name, xinput_set_state ? " (rumble ready)" : "");
 +        break;
 +      }
      }
- 
+
  #ifdef _WIN64
-@@ -5132,6 +5801,8 @@
+@@ -5138,6 +5906,8 @@
      AddVectoredExceptionHandler(0, log_crash);
      logmsg("IW-Pad loaded");
      if (HANDLE t = CreateThread(nullptr, 0, init, nullptr, 0, nullptr)) CloseHandle(t);
