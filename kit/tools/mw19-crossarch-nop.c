@@ -43,8 +43,12 @@
  *      JIT invalidations from data sharing a host page with translated code.
  *      Keep Wine's ARM64EC ucrtbase for correct exception handling.
  *
- *   5. MW 1.67 only. Preserve guest RFLAGS.TF across context switches and
- *      deliver single-step exceptions from the translator to Wine.
+ *   5. MW 1.67 only. Preserve guest RFLAGS.TF across context switches, deliver
+ *      single-step exceptions from the translator to Wine, rewrite
+ *      GfeSDK!NVGSDK_Create -> -1022 in CrossArch decode_insn with zero guest
+ *      memory writes (MW19_GFESDK_JIT), and resolve a NULL ReleaseDC slot
+ *      (+0xb25df60) dynamically from live user32.dll on the periodic GDI
+ *      screenshot INT3 check (MW19_CA_RELEASEDC_FIX).
  *
  *   6. Verified Verdansk 1.44 (wz144) only (disable with MW19_CA_HAVOK_GUARD=0
  *      or MW19_CA_MEMPAGED_GUARD=0):
@@ -159,6 +163,9 @@ static int g_mic_forced_off = 0;
 static int g_ca_mic_patched = 0;
 static wine_unix_call_fn g_orig_ca_get_endpoint_ids = NULL;
 static int g_debug_enabled = 0;
+static int g_mw167_releasedc_fix = 0;
+static atomic_uint g_releasedc_fix_hits = 0;
+static _Atomic uint64_t g_cached_user32_releasedc = 0;
 static set_gpr_state_fn       g_orig_set_gpr_state    = NULL;
 static init_ss_cache_fn       g_init_ss_cache         = NULL;
 static translate_or_lookup_fn g_translate_or_lookup   = NULL;
@@ -173,8 +180,23 @@ static volatile int           g_ss_got_hooked         = 0;
 static atomic_uint            g_ss_hits               = 0;
 
 extern void my_x86_resume_tramp(void);
+extern uint32_t mw19_decode_insn_tramp(void *dec, uint32_t off, void *out);
+extern uint32_t mw19_orig_decode_insn_tramp(void *dec, uint32_t off, void *out);
+uint32_t mw19_decode_insn_slow_c(void *dec, uint32_t off, void *out);
 
-/* GPTK 4.0b4 CrossArchitecture.framework verified single-step offsets */
+uint64_t            g_mw19_decode_insn_resume = 0;
+_Atomic uint64_t    g_mw19_gfesdk_jit_base    = 0;
+uint64_t            g_mw19_gfesdk_jit_size    = 0;
+static _Atomic uint64_t g_gfesdk_va_create    = 0;
+static atomic_uint  g_gfesdk_jit_hits         = 0;
+static atomic_int   g_decode_insn_patched     = 0;
+static atomic_int   g_framework_init_done     = 0;
+static int          g_gfesdk_enabled          = 1;
+static int          g_gfesdk_jit_enabled      = 0;
+static int          g_gfesdk_jit_forced       = 0;
+
+/* GPTK 4.0b4 CrossArchitecture.framework verified decode_insn & single-step offsets */
+#define CAFW_OFF_DECODE_INSN        0x05af8ULL
 #define CAFW_OFF_TOGGLE_SS          0x60370ULL
 #define CAFW_OFF_INIT_SS_CACHE      0x0bbc8ULL
 #define CAFW_OFF_TRANSLATE_LOOKUP   0x0c3f0ULL
@@ -466,8 +488,24 @@ static void log_fastfail_diag(uint32_t kind, uint32_t x86_exc, const uint8_t *x8
                 log_hex64(buf + n, dc[7]); n += 16;
                 s = " ctx=0x"; while (*s) buf[n++] = *s++;
                 log_hex64(buf + n, dc[5]); n += 16;
+                if (dc[1] >= 0x10000ULL && dc[0] >= dc[1] && dc[0] - dc[1] < 0x40000000ULL) {
+                    s = " ctrl_rva=0x"; while (*s) buf[n++] = *s++;
+                    log_hex64(buf + n, dc[0] - dc[1]); n += 16;
+                }
                 buf[n++] = '\n';
                 (void)write(STDERR_FILENO, buf, (size_t)n);
+
+                uint8_t ctrl_cb[48];
+                if (dc[0] >= 0x10018ULL && safe_read(dc[0] - 24ULL, ctrl_cb, sizeof(ctrl_cb))) {
+                    n = 0;
+                    s = "[mw19-ca] fastfail ctrl_code[-24..+24]="; while (*s) buf[n++] = *s++;
+                    for (int i = 0; i < 48; i++) {
+                        buf[n++] = hx[ctrl_cb[i] >> 4];
+                        buf[n++] = hx[ctrl_cb[i] & 0xF];
+                    }
+                    buf[n++] = '\n';
+                    (void)write(STDERR_FILENO, buf, (size_t)n);
+                }
 
                 uint64_t orig_rec_va = dc_va + 0x8a8ULL;
                 uint64_t orig_ctx_va = dc_va + 0x3b8ULL;
@@ -485,6 +523,10 @@ static void log_fastfail_diag(uint32_t kind, uint32_t x86_exc, const uint8_t *x8
                          (ocode & 0xC0000000U) == 0x80000000U) &&
                         onp <= 15U) {
                         uint64_t orip = 0, orsp = 0, orbp = 0, orax = 0, orbx = 0, orcx = 0;
+                        uint64_t ordx = 0, orsi = 0, ordi = 0;
+                        uint64_t or8 = 0, or9 = 0, or10 = 0, or11 = 0, or12 = 0, or13 = 0, or14 = 0, or15 = 0;
+                        uint64_t odr0 = 0, odr6 = 0, odr7 = 0;
+                        uint32_t oeflags = 0;
                         int have_octx = 0;
                         uint8_t octx[0x100];
                         if (safe_read(orig_ctx_va, octx, sizeof(octx))) {
@@ -494,12 +536,27 @@ static void log_fastfail_diag(uint32_t kind, uint32_t x86_exc, const uint8_t *x8
                             memcpy(&trsp,   octx + 0x98, 8);
                             if ((cflags & 0x00100000U) != 0U &&
                                 trsp > orig_rec_va && trsp < orig_rec_va + 0x40000ULL) {
-                                memcpy(&orax, octx + 0x78, 8);
-                                memcpy(&orcx, octx + 0x80, 8);
-                                memcpy(&orbx, octx + 0x90, 8);
-                                memcpy(&orsp, octx + 0x98, 8);
-                                memcpy(&orbp, octx + 0xa0, 8);
-                                memcpy(&orip, octx + 0xf8, 8);
+                                memcpy(&oeflags, octx + 0x44, 4);
+                                memcpy(&odr0,    octx + 0x48, 8);
+                                memcpy(&odr6,    octx + 0x68, 8);
+                                memcpy(&odr7,    octx + 0x70, 8);
+                                memcpy(&orax,    octx + 0x78, 8);
+                                memcpy(&orcx,    octx + 0x80, 8);
+                                memcpy(&ordx,    octx + 0x88, 8);
+                                memcpy(&orbx,    octx + 0x90, 8);
+                                memcpy(&orsp,    octx + 0x98, 8);
+                                memcpy(&orbp,    octx + 0xa0, 8);
+                                memcpy(&orsi,    octx + 0xa8, 8);
+                                memcpy(&ordi,    octx + 0xb0, 8);
+                                memcpy(&or8,     octx + 0xb8, 8);
+                                memcpy(&or9,     octx + 0xc0, 8);
+                                memcpy(&or10,    octx + 0xc8, 8);
+                                memcpy(&or11,    octx + 0xd0, 8);
+                                memcpy(&or12,    octx + 0xd8, 8);
+                                memcpy(&or13,    octx + 0xe0, 8);
+                                memcpy(&or14,    octx + 0xe8, 8);
+                                memcpy(&or15,    octx + 0xf0, 8);
+                                memcpy(&orip,    octx + 0xf8, 8);
                                 have_octx = 1;
                             }
                         }
@@ -532,7 +589,17 @@ static void log_fastfail_diag(uint32_t kind, uint32_t x86_exc, const uint8_t *x8
                         uint64_t ope_base = 0;
                         uint32_t ope_sz = 0;
                         char ope_nm[48];
-                        if (find_enclosing_pe_info(orig_pc, &ope_base, &ope_sz, ope_nm, sizeof(ope_nm))) {
+                        ope_nm[0] = '\0';
+                        if (pe_base && orig_pc >= pe_base && orig_pc < pe_base + (uint64_t)pe_img_sz) {
+                            ope_base = pe_base;
+                            ope_sz = pe_img_sz;
+                            memcpy(ope_nm, pe_nm, sizeof(ope_nm));
+                        } else if (dc[1] >= 0x10000ULL && orig_pc >= dc[1] && orig_pc - dc[1] < 0x40000000ULL) {
+                            ope_base = dc[1];
+                        } else {
+                            (void)find_enclosing_pe_info(orig_pc, &ope_base, &ope_sz, ope_nm, sizeof(ope_nm));
+                        }
+                        if (ope_base) {
                             s = " base=0x"; while (*s) buf[n++] = *s++;
                             log_hex64(buf + n, ope_base); n += 16;
                             s = " rva=0x"; while (*s) buf[n++] = *s++;
@@ -546,6 +613,124 @@ static void log_fastfail_diag(uint32_t kind, uint32_t x86_exc, const uint8_t *x8
                         }
                         buf[n++] = '\n';
                         (void)write(STDERR_FILENO, buf, (size_t)n);
+
+                        if (have_octx) {
+                            n = 0;
+                            s = "[mw19-ca] fastfail orig_regs1 rdx=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, ordx); n += 16;
+                            s = " rsi=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, orsi); n += 16;
+                            s = " rdi=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, ordi); n += 16;
+                            s = " r8=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, or8); n += 16;
+                            s = " r9=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, or9); n += 16;
+                            s = " r10=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, or10); n += 16;
+                            s = " r11=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, or11); n += 16;
+                            s = " eflags=0x"; while (*s) buf[n++] = *s++;
+                            for (int i = 7; i >= 0; i--) buf[n++] = hx[(oeflags >> (i * 4)) & 0xF];
+                            buf[n++] = '\n';
+                            (void)write(STDERR_FILENO, buf, (size_t)n);
+
+                            n = 0;
+                            s = "[mw19-ca] fastfail orig_regs2 r12=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, or12); n += 16;
+                            s = " r13=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, or13); n += 16;
+                            s = " r14=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, or14); n += 16;
+                            s = " r15=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, or15); n += 16;
+                            s = " dr0=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, odr0); n += 16;
+                            s = " dr6=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, odr6); n += 16;
+                            s = " dr7=0x"; while (*s) buf[n++] = *s++;
+                            log_hex64(buf + n, odr7); n += 16;
+                            buf[n++] = '\n';
+                            (void)write(STDERR_FILENO, buf, (size_t)n);
+                        }
+
+                        uint8_t ocode_buf[64];
+                        if (orig_pc >= 0x10020ULL && safe_read(orig_pc - 32ULL, ocode_buf, sizeof(ocode_buf))) {
+                            n = 0;
+                            s = "[mw19-ca] fastfail orig_code[-32..+32]="; while (*s) buf[n++] = *s++;
+                            for (int i = 0; i < 64; i++) {
+                                buf[n++] = hx[ocode_buf[i] >> 4];
+                                buf[n++] = hx[ocode_buf[i] & 0xF];
+                            }
+                            buf[n++] = '\n';
+                            (void)write(STDERR_FILENO, buf, (size_t)n);
+                        } else if (orig_pc >= 0x10000ULL && safe_read(orig_pc, ocode_buf, 32)) {
+                            n = 0;
+                            s = "[mw19-ca] fastfail orig_code[0..+32]="; while (*s) buf[n++] = *s++;
+                            for (int i = 0; i < 32; i++) {
+                                buf[n++] = hx[ocode_buf[i] >> 4];
+                                buf[n++] = hx[ocode_buf[i] & 0xF];
+                            }
+                            buf[n++] = '\n';
+                            (void)write(STDERR_FILENO, buf, (size_t)n);
+                        }
+
+                        if (have_octx && orsp >= 0x10000ULL && orsp < 0x7fffffffffffULL - 0xc0ULL) {
+                            uint64_t ostk[24];
+                            if (safe_read(orsp, ostk, sizeof(ostk))) {
+                                for (int row = 0; row < 3; row++) {
+                                    n = 0;
+                                    s = "[mw19-ca] fastfail orig_stk+0x"; while (*s) buf[n++] = *s++;
+                                    uint32_t off = (uint32_t)(row * 64);
+                                    buf[n++] = hx[(off >> 4) & 0xF];
+                                    buf[n++] = hx[off & 0xF];
+                                    buf[n++] = '=';
+                                    for (int i = 0; i < 8; i++) {
+                                        if (i) buf[n++] = ',';
+                                        log_hex64(buf + n, ostk[row * 8 + i]); n += 16;
+                                    }
+                                    buf[n++] = '\n';
+                                    (void)write(STDERR_FILENO, buf, (size_t)n);
+                                }
+                                int ofound = 0;
+                                for (int i = 0; i < 24 && ofound < 2; i++) {
+                                    uint64_t v = ostk[i];
+                                    if (pe_base && v >= pe_base + 0x1000ULL && v < pe_base + (uint64_t)pe_img_sz) {
+                                        uint8_t ocb[48];
+                                        if (v >= 32 && safe_read(v - 32ULL, ocb, sizeof(ocb))) {
+                                            n = 0;
+                                            s = "[mw19-ca] fastfail orig_frame["; while (*s) buf[n++] = *s++;
+                                            buf[n++] = hx[(i >> 4) & 0xF];
+                                            buf[n++] = hx[i & 0xF];
+                                            s = "] rva=0x"; while (*s) buf[n++] = *s++;
+                                            log_hex64(buf + n, v - pe_base); n += 16;
+                                            s = " code="; while (*s) buf[n++] = *s++;
+                                            for (int j = 0; j < 48; j++) {
+                                                buf[n++] = hx[ocb[j] >> 4];
+                                                buf[n++] = hx[ocb[j] & 0xF];
+                                            }
+                                            buf[n++] = '\n';
+                                            (void)write(STDERR_FILENO, buf, (size_t)n);
+                                            ofound++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (have_octx && orbp >= 0x10020ULL && orbp < 0x7fffffffffffULL - 0x40ULL) {
+                            uint64_t rbp_q[8];
+                            if (safe_read(orbp - 0x20ULL, rbp_q, sizeof(rbp_q))) {
+                                n = 0;
+                                s = "[mw19-ca] fastfail orig_rbp-0x20="; while (*s) buf[n++] = *s++;
+                                for (int i = 0; i < 8; i++) {
+                                    if (i) buf[n++] = ',';
+                                    log_hex64(buf + n, rbp_q[i]); n += 16;
+                                }
+                                buf[n++] = '\n';
+                                (void)write(STDERR_FILENO, buf, (size_t)n);
+                            }
+                        }
                     }
                 }
             }
@@ -1572,6 +1757,54 @@ static void my_set_gpr_state(void *ca_ctx, const void *gpr_state)
     }
 }
 
+/* Zero-guest-write JIT rewriting for GfeSDK!NVGSDK_Create -> -1022 inside
+ * CrossArchitecture.framework decode_insn (+0x05af8). Avoids any writes or
+ * mach_vm_protect calls on GfeSDK.dll guest memory (same proven pattern as
+ * bo6-crossarch-nop.c SIL_BINK_JIT). */
+uint32_t mw19_decode_insn_slow_c(void *dec, uint32_t off, void *out)
+{
+    uint8_t *d = (uint8_t *)dec;
+    uint64_t base = *(uint64_t *)(d + 0x08);
+    uint64_t end  = *(uint64_t *)(d + 0x10);
+    uint64_t pc   = base + (uint64_t)off;
+    if (end <= pc) {
+        return mw19_orig_decode_insn_tramp(dec, off, out);
+    }
+
+    uint64_t va = atomic_load_explicit(&g_gfesdk_va_create, memory_order_acquire);
+    if (va != 0ULL && (pc == va || pc == va + 5ULL)) {
+        uint8_t fake[32];
+        memset(fake, 0x90, sizeof(fake));
+        int is_entry = 0;
+        if (pc == va) {
+            /* mov eax, -1022 (0xfffffc02) */
+            static const uint8_t mov_err[5] = { 0xB8, 0x02, 0xFC, 0xFF, 0xFF };
+            memcpy(fake, mov_err, sizeof(mov_err));
+            is_entry = 1;
+        } else {
+            /* ret */
+            fake[0] = 0xC3;
+        }
+        *(uint64_t *)(d + 0x08) = (uint64_t)(uintptr_t)fake - (uint64_t)off;
+        *(uint64_t *)(d + 0x10) = (uint64_t)(uintptr_t)fake + sizeof(fake);
+        uint32_t ret = mw19_orig_decode_insn_tramp(dec, off, out);
+        *(uint64_t *)(d + 0x08) = base;
+        *(uint64_t *)(d + 0x10) = end;
+        if (is_entry && atomic_fetch_add(&g_gfesdk_jit_hits, 1) < 4) {
+            char lbuf[128];
+            int ln = 0;
+            const char *p1 = "[mw19-ca] JIT-rewrote GfeSDK!NVGSDK_Create -> -1022 at 0x";
+            while (*p1) lbuf[ln++] = *p1++;
+            log_hex64(lbuf + ln, pc); ln += 16;
+            const char *p2 = " (zero guest writes)\n";
+            while (*p2) lbuf[ln++] = *p2++;
+            (void)write(STDERR_FILENO, lbuf, (size_t)ln);
+        }
+        return ret;
+    }
+    return mw19_orig_decode_insn_tramp(dec, off, out);
+}
+
 static int my_framework_init(uint32_t mach_thread, void *params)
 {
     /* Tier A (ABI-independent): Wine ARM64EC ntdll.dll is already mapped
@@ -1579,7 +1812,9 @@ static int my_framework_init(uint32_t mach_thread, void *params)
     try_patch_ntdll_null_ctx();
 
     if (!g_is_verified_abi || !params) {
-        return g_orig_framework_init(mach_thread, params);
+        int rc = g_orig_framework_init(mach_thread, params);
+        atomic_store_explicit(&g_framework_init_done, 1, memory_order_release);
+        return rc;
     }
 
     /* Tier B (strictly gated on verified SIL_IW8_CA_ABI) */
@@ -1601,6 +1836,28 @@ static int my_framework_init(uint32_t mach_thread, void *params)
             fprintf(stderr, "[mw19-ca] enabled universal ARM64EC SP-alignment boundary (pad=%p, fs_promote=%d)\n",
                     g_sp_pad_page, g_fs_promote_enabled);
             fflush(stderr);
+        }
+    }
+    if (g_gfesdk_jit_enabled && g_cafw_base && !atomic_load_explicit(&g_decode_insn_patched, memory_order_relaxed)) {
+        uint32_t dec_orig[4] = {0};
+        if (safe_read(g_cafw_base + CAFW_OFF_DECODE_INSN, dec_orig, sizeof(dec_orig)) &&
+            dec_orig[0] == 0xd503237fU && dec_orig[1] == 0xd10243ffU &&
+            dec_orig[2] == 0xa9036ffcU && dec_orig[3] == 0xa90467faU) {
+            g_mw19_decode_insn_resume = g_cafw_base + CAFW_OFF_DECODE_INSN + 16ULL;
+            atomic_thread_fence(memory_order_release);
+            uint32_t detour[4];
+            detour[0] = 0x58000050U; /* ldr x16, .+8 */
+            detour[1] = 0xD61F0200U; /* br x16 */
+            uint64_t hook_va = (uint64_t)(uintptr_t)&mw19_decode_insn_tramp;
+            memcpy(&detour[2], &hook_va, 8);
+            if (patch_bytes(g_cafw_base + CAFW_OFF_DECODE_INSN,
+                            (const uint8_t *)detour, sizeof(detour), 1)) {
+                atomic_store_explicit(&g_decode_insn_patched, 1, memory_order_release);
+                fprintf(stderr, "[mw19-ca] hooked CrossArch decode_insn for zero-write JIT (GfeSDK)\n");
+                fflush(stderr);
+            } else {
+                g_mw19_decode_insn_resume = 0;
+            }
         }
     }
     int ss_patched = 0;
@@ -1656,6 +1913,7 @@ static int my_framework_init(uint32_t mach_thread, void *params)
                 (unsigned long long)g_cafw_base, (int)g_ss_got_hooked, ss_patched);
         fflush(stderr);
     }
+    atomic_store_explicit(&g_framework_init_done, 1, memory_order_release);
     return rc;
 }
 
@@ -1730,6 +1988,205 @@ static int try_guard_wz144_havok_shape(uint32_t kind, uint8_t *x86_ctx)
     return 0;
 }
 
+static uint64_t find_real_wine_export(const char *want_dll, const char *want_fn)
+{
+    mach_vm_address_t addr = 0x600000000000ULL;
+    while (addr < 0x700000000000ULL) {
+        mach_vm_size_t sz = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &addr, &sz,
+                           VM_REGION_BASIC_INFO_64,
+                           (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) {
+            break;
+        }
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (sz == 0) break;
+        if ((info.protection & VM_PROT_READ) && sz >= 0x1000) {
+            uint64_t cur = (addr + 0xFFFFULL) & ~0xFFFFULL;
+            uint64_t end = addr + sz;
+            if (end - cur > 0x8000000ULL) end = cur + 0x8000000ULL;
+            while (cur + 0x1000ULL <= end) {
+                uint8_t mz[2];
+                uint32_t img_sz = 0;
+                char dnm[64];
+                if (safe_read(cur, mz, 2) && mz[0] == 'M' && mz[1] == 'Z' &&
+                    read_pe_export_name_and_size(cur, dnm, sizeof(dnm), &img_sz)) {
+                    if (strcasecmp(dnm, want_dll) == 0) {
+                        uint8_t hdr[0x400];
+                        if (safe_read(cur, hdr, sizeof(hdr))) {
+                            uint32_t pe = 0;
+                            memcpy(&pe, hdr + 0x3c, 4);
+                            if (pe <= 0x200 && hdr[pe] == 'P' && hdr[pe + 1] == 'E') {
+                                uint32_t exp_rva = 0, exp_sz = 0;
+                                memcpy(&exp_rva, hdr + pe + 24 + 112, 4);
+                                memcpy(&exp_sz,  hdr + pe + 24 + 116, 4);
+                                if (exp_rva && exp_sz >= 40 && exp_rva + 40 < img_sz) {
+                                    uint32_t ed[10];
+                                    if (safe_read(cur + exp_rva, ed, sizeof(ed))) {
+                                        uint32_t nnames = ed[6], f_rva = ed[7], n_rva = ed[8], o_rva = ed[9];
+                                        if (nnames > 0 && nnames <= 4096) {
+                                            for (uint32_t i = 0; i < nnames; i++) {
+                                                uint32_t nrva = 0;
+                                                if (!safe_read(cur + n_rva + (uint64_t)i * 4ULL, &nrva, 4)) continue;
+                                                char fn[64];
+                                                memset(fn, 0, sizeof(fn));
+                                                if (safe_read(cur + nrva, fn, sizeof(fn) - 1) &&
+                                                    strcmp(fn, want_fn) == 0) {
+                                                    uint16_t oi = 0;
+                                                    uint32_t frva = 0;
+                                                    if (safe_read(cur + o_rva + (uint64_t)i * 2ULL, &oi, 2) &&
+                                                        safe_read(cur + f_rva + (uint64_t)oi * 4ULL, &frva, 4) &&
+                                                        frva != 0 && frva < img_sz &&
+                                                        !(frva >= exp_rva && frva < exp_rva + exp_sz)) {
+                                                        return cur + (uint64_t)frva;
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return 0;
+                    }
+                    if (img_sz >= 0x10000U) {
+                        uint64_t step = ((uint64_t)img_sz + 0xFFFFULL) & ~0xFFFFULL;
+                        if (cur > UINT64_MAX - step) break;
+                        cur += step;
+                        continue;
+                    }
+                }
+                if (cur > UINT64_MAX - 0x10000ULL) break;
+                cur += 0x10000ULL;
+            }
+        }
+        if (addr > UINT64_MAX - sz) break;
+        addr += sz;
+    }
+    return 0;
+}
+
+/* Verified MW 1.67 (mw167) ReleaseDC NULL-slot guard (disable with MW19_CA_RELEASEDC_FIX=0).
+ * In ModernWarfare.exe (Steam 1.67) under Wine 12 ARM64EC, the periodic GDI screenshot
+ * cleanup path resolves 10/11 GDI/User32 pointers into +0xb25df28..+0xb25df88 but leaves
+ * +0xb25df60 (ReleaseDC(NULL, hdc)) as NULL, then immediately executes an INT3 check:
+ *   rip-7: 48 8B 0D <disp32>          mov   rcx, qword ptr [ModernWarfare.exe + 0xb25df60]
+ *   rip+0: 0F B6 09                   movzx ecx, byte ptr [rcx]      ; 0xC0000005 NULL read
+ *   rip+3: 83 F1 3D                   xor   ecx, 0x3d
+ *   rip+6: 3B C1                      cmp   eax, ecx                 ; eax == 0xf1 (0xCC^0x3d)
+ * Unwinding that NULL read from .text#2 hits MSVC __GSHandlerCheck -> __fastfail(2) (exit=9)
+ * after ~5-6 minutes online. Lazily populating the writable .bss slot +0xb25df60 with live
+ * user32.dll!ReleaseDC and updating x86 RCX retries movzx cleanly with zero code-page writes. */
+static int try_fix_mw167_releasedc_null(uint8_t *x86_ctx)
+{
+    static const uint8_t sig_cc[8] = {
+        0x0F, 0xB6, 0x09,
+        0x83, 0xF1, 0x3D,
+        0x3B, 0xC1
+    };
+
+    uint64_t rip = 0, rcx = 0;
+    memcpy(&rip, x86_ctx + 0x98, 8);
+    memcpy(&rcx, x86_ctx + 0x28, 8);
+    if (rcx != 0ULL || rip < 0x10007ULL || rip >= 0x7fffffffffffULL - 16ULL) {
+        return 0;
+    }
+
+    uint8_t win[15];
+    if (!safe_read(rip - 7ULL, win, sizeof(win))) return 0;
+    if (win[0] != 0x48 || win[1] != 0x8B || win[2] != 0x0D) return 0;
+    if (memcmp(win + 7, sig_cc, sizeof(sig_cc)) != 0) return 0;
+
+    int32_t disp = 0;
+    memcpy(&disp, win + 3, 4);
+    int64_t slot_s = (int64_t)rip + (int64_t)disp;
+    if (slot_s < (int64_t)(0x10000ULL + 0x0b25df60ULL) || slot_s >= (int64_t)0x7fffffffffffULL) {
+        return 0;
+    }
+    uint64_t slot_va = (uint64_t)slot_s;
+    if ((slot_va & 7ULL) != 0ULL) return 0;
+
+    /* Verify exact mw167 image header at slot_va - 0x0b25df60 in O(1) */
+    uint64_t pe_base = slot_va - 0x0b25df60ULL;
+    if ((pe_base & 0xFFFFULL) != 0ULL) return 0;
+    uint8_t hdr[0x100];
+    if (!safe_read(pe_base, hdr, sizeof(hdr)) || hdr[0] != 'M' || hdr[1] != 'Z') return 0;
+    uint32_t pe = 0;
+    memcpy(&pe, hdr + 0x3c, 4);
+    if (pe > 0x400U) return 0;
+    uint8_t sig[0x60];
+    if (!safe_read(pe_base + pe, sig, sizeof(sig)) ||
+        sig[0] != 'P' || sig[1] != 'E' || sig[2] != 0 || sig[3] != 0) {
+        return 0;
+    }
+    uint16_t magic = 0;
+    uint32_t img_sz = 0;
+    memcpy(&magic, sig + 24, 2);
+    memcpy(&img_sz, sig + 24 + 56, 4);
+    if (magic != 0x20b || img_sz < 0x20000000U || rip < pe_base + 0x1000ULL ||
+        rip >= pe_base + (uint64_t)img_sz) {
+        return 0;
+    }
+
+    uint64_t cur_val = 0;
+    if (!safe_read(slot_va, &cur_val, sizeof(cur_val))) return 0;
+
+    uint64_t fn_va = cur_val;
+    if (fn_va == 0ULL) {
+        fn_va = atomic_load_explicit(&g_cached_user32_releasedc, memory_order_acquire);
+        if (!fn_va) {
+            fn_va = find_real_wine_export("user32.dll", "ReleaseDC");
+            if (fn_va) {
+                uint8_t b0 = 0xCC;
+                if (safe_read(fn_va, &b0, 1) && b0 != 0xCC) {
+                    atomic_store_explicit(&g_cached_user32_releasedc, fn_va, memory_order_release);
+                } else {
+                    fn_va = 0ULL;
+                }
+            }
+        }
+        if (!fn_va) return 0;
+
+        /* Confirm slot_va sits in writable .bss memory before storing */
+        mach_vm_address_t raddr = slot_va;
+        mach_vm_size_t rsz = 0;
+        vm_region_basic_info_data_64_t rinfo;
+        mach_msg_type_number_t rcnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t robj = MACH_PORT_NULL;
+        kern_return_t rkr = mach_vm_region(mach_task_self(), &raddr, &rsz,
+                                           VM_REGION_BASIC_INFO_64,
+                                           (vm_region_info_t)&rinfo, &rcnt, &robj);
+        if (robj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), robj);
+        if (rkr != KERN_SUCCESS || raddr > slot_va || slot_va + 8ULL > raddr + rsz ||
+            (rinfo.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) {
+            return 0;
+        }
+        uint64_t expected = 0ULL;
+        _Atomic uint64_t *slot_ptr = (_Atomic uint64_t *)(uintptr_t)slot_va;
+        if (!atomic_compare_exchange_strong_explicit(slot_ptr, &expected, fn_va,
+                                                     memory_order_acq_rel, memory_order_acquire) &&
+            expected != 0ULL) {
+            fn_va = expected;
+        }
+    }
+
+    memcpy(x86_ctx + 0x28, &fn_va, 8);
+    if (atomic_fetch_add(&g_releasedc_fix_hits, 1) < 4U) {
+        char buf[160];
+        int n = 0;
+        const char *p1 = "[mw19-ca] resolved NULL ReleaseDC slot (+0xb25df60) -> user32.dll!ReleaseDC (0x";
+        while (*p1) buf[n++] = *p1++;
+        log_hex64(buf + n, fn_va); n += 16;
+        buf[n++] = ')';
+        buf[n++] = '\n';
+        (void)write(STDERR_FILENO, buf, (size_t)n);
+    }
+    return 1;
+}
+
 static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_info)
 {
     uint32_t pre_kind = exc_info ? *(const uint32_t *)exc_info : 0;
@@ -1767,7 +2224,8 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
     /* CrossArchExceptionInfo.kind: 1 = SIGSEGV, 2 = SIGILL, 3 = SIGFPE, 6 = SIGTRAP (BRK from JIT) */
     uint32_t kind = *(const uint32_t *)exc_info;
     if (kind != 2 && kind != 3 && kind != 6 &&
-        !((g_wz144_havok_guard || g_wz144_mempaged_guard || g_shadow_ff25_enabled) && kind == 1)) {
+        !((g_wz144_havok_guard || g_wz144_mempaged_guard ||
+           g_shadow_ff25_enabled || g_mw167_releasedc_fix) && kind == 1)) {
         return action;
     }
     if (g_ss_ready && kind == 6) {
@@ -1783,6 +2241,7 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
      * so we never invoke convert_to_x86_context on normal startup/Arxan/guard
      * page faults. In CrossArch JIT, ss[0]=RAX, ss[4]=RSP, ss[7]=RDI, ss[14]=R14. */
     int maybe_shadow_segv = 0;
+    int maybe_releasedc = 0;
     if (kind == 1) {
         uint64_t *ss = *(uint64_t * const *)((const uint8_t *)exc_info + 0x18);
         if (!ss) {
@@ -1849,6 +2308,9 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
             (pre_far < 0x10000ULL || shadow_pe_range_contains(ss[7]))) {
             maybe_shadow_segv = 1;
         }
+        if (g_mw167_releasedc_fix && pre_acc == 1 && pre_far == 0ULL) {
+            maybe_releasedc = 1;
+        }
         int maybe_havok = 0;
         if (g_wz144_havok_guard && (pre_acc == 1 || pre_acc == 4)) {
             if (pre_acc == 1 && (pre_far == ss[14] || pre_far == ss[0] + 0xb8ULL)) {
@@ -1869,7 +2331,7 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
                 }
             }
         }
-        if (!maybe_havok && !maybe_shadow_segv) {
+        if (!maybe_havok && !maybe_shadow_segv && !maybe_releasedc) {
             return action;
         }
     }
@@ -1888,6 +2350,10 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
         return 4;
     }
     if (kind == 1) {
+        if (maybe_releasedc && try_fix_mw167_releasedc_null(x86_ctx)) {
+            g_orig_convert_to_arm(mach_thread, ca_ctx, x86_ctx, exc_info);
+            return 4;
+        }
         if (maybe_shadow_segv) {
             uint64_t rip1 = 0, rdi1 = 0;
             memcpy(&rip1, x86_ctx + 0x98, 8);
@@ -2129,7 +2595,7 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
         try_guard_coreaudio_capture((const struct mach_header_64 *)mh, slide);
     }
 
-    /* 0c. ntdll.so _restore_context SIGUSR1 guest-stack clobber guard */
+    /* 0c. ntdll.so _restore_context SIGUSR1 guard */
     if (!g_ntdll_mh && strcasestr(dli.dli_fname, "ntdll.so")) {
         g_ntdll_mh = (const struct mach_header_64 *)mh;
         g_ntdll_slide = slide;
@@ -2340,7 +2806,7 @@ static void try_patch_guest_dll_at(uint64_t base, int want_bink, int sync_only, 
      *    internal C++ exception whose STATUS_UNWIND_CONSOLIDATE misaligns RSP
      *    on ARM64EC (kernelbase+0xF0BFC 0xC0000005). Returning NVGSDK_ERR_LOAD_LIBRARY
      *    (-1022) directly matches GfeSDK's normal failure return without throwing. */
-    if (!g_gfesdk_done && strncasecmp(dll_name, "GfeSDK", 6) == 0) {
+    if (!g_gfesdk_done && g_gfesdk_enabled && strncasecmp(dll_name, "GfeSDK", 6) == 0) {
         for (uint32_t i = 0; i < nnames; i++) {
             uint32_t nrva = 0;
             if (!safe_read(base + names_rva + i * 4, &nrva, 4)) continue;
@@ -2353,7 +2819,34 @@ static void try_patch_guest_dll_at(uint64_t base, int want_bink, int sync_only, 
                 if (safe_read(base + ords_rva + i * 2, &ord, 2) &&
                     safe_read(base + funcs_rva + (uint32_t)ord * 4, &frva, 4)) {
                     uint64_t va = base + frva;
-                    /* mov eax, -1022 (0xfffffc02); ret */
+                    if (g_gfesdk_jit_enabled) {
+                        if (!atomic_load_explicit(&g_decode_insn_patched, memory_order_acquire)) {
+                            if (!atomic_load_explicit(&g_framework_init_done, memory_order_acquire)) {
+                                /* Wait for framework_init to hook decode_insn before arming JIT. */
+                                return;
+                            }
+                            if (g_gfesdk_jit_forced) {
+                                fprintf(stderr, "[mw19-ca] GfeSDK zero-write JIT unavailable (decode_insn unhooked); skipping guest write\n");
+                                fflush(stderr);
+                                g_gfesdk_done = 1;
+                                return;
+                            }
+                            /* Non-forced auto mode on unverified GPTK falls through to legacy stub. */
+                        } else if (img_sz >= 0x1000U && img_sz <= 0x20000000U && frva < img_sz) {
+                            atomic_store_explicit(&g_gfesdk_va_create, va, memory_order_release);
+                            g_mw19_gfesdk_jit_size = (uint64_t)img_sz;
+                            atomic_thread_fence(memory_order_release);
+                            atomic_store_explicit(&g_mw19_gfesdk_jit_base, base, memory_order_release);
+                            int inval_ok = invalidate_guest_code(va, 6);
+                            fprintf(stderr, "[mw19-ca] armed zero-write JIT GfeSDK!NVGSDK_Create -> -1022 (base=0x%llx size=0x%x va=0x%llx inval=%s)\n",
+                                    (unsigned long long)base, img_sz, (unsigned long long)va,
+                                    inval_ok ? "ok" : "deferred");
+                            fflush(stderr);
+                            g_gfesdk_done = 1;
+                            return;
+                        }
+                    }
+                    /* Fallback / MW19_GFESDK_JIT=0: mov eax, -1022 (0xfffffc02); ret */
                     static const uint8_t ret_err[6] = { 0xB8, 0x02, 0xFC, 0xFF, 0xFF, 0xC3 };
                     if (patch_bytes(va, ret_err, sizeof(ret_err), 1)) {
                         int inval_ok = invalidate_guest_code(va, sizeof(ret_err));
@@ -2449,6 +2942,7 @@ static void *bink_patch_thread(void *arg)
     int want_bink = (!env || env[0] != '0');
     const char *sync_env = getenv("MW19_BINK_SYNC_ONLY");
     int sync_only = (sync_env && sync_env[0] == '1') ? 1 : 0;
+    if (g_gfesdk_done && (!want_bink || g_bink_done)) return NULL;
     /* Fast 50 ms burst for the first 3 s to catch statically-loaded bink2w64.dll
      * before BinkOpen/BinkGetGPUDataBuffersInfo runs, then 250 ms bounded polling
      * up to ~60 s for delay-loaded GfeSDK.dll. Scans from 0x10000 (including 64 KiB-
@@ -3011,6 +3505,8 @@ static void mw19_ca_init(void)
      * A process-wide environment override must never enable this on IW8-Mod. */
     const char *sse = getenv("MW19_CA_SINGLE_STEP");
     g_ss_enabled = abi && !strcmp(abi, "mw167") && !(sse && sse[0] == '0');
+    const char *rdc = getenv("MW19_CA_RELEASEDC_FIX");
+    g_mw167_releasedc_fix = abi && !strcmp(abi, "mw167") && !(rdc && rdc[0] == '0');
     const char *hkg = getenv("MW19_CA_HAVOK_GUARD");
     g_wz144_havok_guard = abi && !strcmp(abi, "wz144") && !(hkg && hkg[0] == '0');
     const char *mpg = getenv("MW19_CA_MEMPAGED_GUARD");
@@ -3019,8 +3515,25 @@ static void mw19_ca_init(void)
     if (fsp && fsp[0] == '0') g_fs_promote_enabled = 0;
     const char *spa = getenv("MW19_CA_SP_ALIGN");
     if (spa && spa[0] == '0') g_sp_align_enabled = 0;
+    const char *gfef = getenv("MW19_GFESDK_FIX");
+    if (gfef && gfef[0] == '0' && gfef[1] == '\0') {
+        g_gfesdk_enabled = 0;
+        g_gfesdk_done = 1;
+    }
+    const char *gfej = getenv("MW19_GFESDK_JIT");
+    if (g_gfesdk_enabled) {
+        if (gfej && gfej[0] == '0' && gfej[1] == '\0') {
+            g_gfesdk_jit_enabled = 0;
+        } else if (gfej && gfej[0] == '1' && gfej[1] == '\0') {
+            g_gfesdk_jit_enabled = 1;
+            g_gfesdk_jit_forced = 1;
+        } else {
+            g_gfesdk_jit_enabled = g_is_verified_abi ? 1 : 0;
+        }
+    }
     if (!g_ntctx_guard_enabled && !g_unwind_fix_enabled &&
-        !g_sp_align_enabled && !g_fs_promote_enabled && !g_ss_enabled) {
+        !g_sp_align_enabled && !g_fs_promote_enabled && !g_ss_enabled &&
+        !g_gfesdk_jit_enabled) {
         g_fi_hooked = 1;
     }
     const char *sff = getenv("MW19_CA_SHADOW_FF25");

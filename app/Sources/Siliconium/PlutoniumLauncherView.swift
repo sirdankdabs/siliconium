@@ -154,6 +154,8 @@ struct PlutoniumGameRow: View {
                         .help(folder.path)
                 }
             }
+            LiveGameRowPill(game: game, monitor: state.livePlayers)
+                .padding(.top, 2)
             if game == .iw5, let dl = state.mw3Download {
                 let pct = dl.displayOverallPercent
                 VStack(alignment: .leading, spacing: 3) {

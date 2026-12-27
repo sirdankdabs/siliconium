@@ -190,6 +190,7 @@ struct RootView: View {
                         state.checkForAppUpdate(manual: false)
                         state.refreshInputHelp()
                         state.confirmBluetoothPermissionAfterRelaunch()
+                        state.livePlayers.start()
                         StorageCleanupService.runStartupAutoMaintenanceIfEnabled(state: state)
                     }
                 }
@@ -210,6 +211,10 @@ struct RootView: View {
                 state.refreshInputHelp()
                 state.refreshStatusSnapshot()
                 state.audioOutputs.refresh()
+                state.livePlayers.handleAppActiveChanged(true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                state.livePlayers.handleAppActiveChanged(false)
             }
             .onReceive(Timer.publish(every: 8, on: .main, in: .common).autoconnect()) { _ in
                 state.refreshInputHelp()
@@ -514,6 +519,8 @@ struct GameRow: View {
                         .lineLimit(2)
                 }
             }
+            Spacer(minLength: 4)
+            LiveSidebarCountPill(game: game, monitor: state.livePlayers)
         }
         .padding(.vertical, 3)
         .accessibilityElement(children: .combine)
@@ -703,6 +710,9 @@ struct GameDetail: View {
             if game == .steam || game == .ownFiles {
                 Spacer(minLength: 0)
                 LibrarySearchField(query: $search)
+            } else if LivePlayersParser.supportedGames.contains(game) {
+                Spacer(minLength: 12)
+                LiveHeaderPill(game: game, monitor: state.livePlayers)
             }
         }
     }
@@ -741,6 +751,9 @@ struct PlutoniumGameView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             content
+            if game == .cod4x || game == .iw4 || game == .boiii || game == .horizonmw {
+                LiveServersCard(game: game, monitor: state.livePlayers)
+            }
             if game == .bo2 && state.isReady(game) { DeclassifiedCard() }
             if (game == .cod4x || game == .iw4) && state.isReady(game) { BotWarfareCard(game: game) }
             if state.folder(for: game) != nil || state.engineInstalled {

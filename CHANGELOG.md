@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.7.2
+
+### Live Online Players
+
+- **Added a real-time player count and server list** for **Plutonium** (WaW, BO1, BO2, MW3), **CoD4X**, **IW4X**, **BOIII / Ezz**, and **Horizon MW** (bots excluded). Click the copy button on any server to copy its `/connect` command, then once you're in the game press tilde (`~`, the key to the left of `1`) to open the console and paste it to join.
+
+### Modern Warfare (2019) (Steam)
+
+- **Fixed the 5-6 minute online crash (exit 9):** Fixed a Wine 12 CrossArch issue that caused Modern Warfare (2019) on Steam to close after a few minutes in lobbies or matches. Thanks to [@jonstuartcharles-a11y](https://github.com/jonstuartcharles-a11y) for reporting and testing this fix.
+
 ## 1.7.1
 
 ### Black Ops: Cold War (Steam)

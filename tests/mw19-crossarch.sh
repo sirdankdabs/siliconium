@@ -1052,3 +1052,245 @@ echo "$wb_out" | grep -Fq '[mw19-ca] fastfail orig_exc code=0xc0000005 flags=0x0
 echo "$wb_out" | grep -Fq 'p0=0x0000000000000000 p1=0x0000000000000002'
 echo "$wb_out" | grep -Fq 'rva=0x0000000000010100 mod=gdi32.dll'
 echo 'PASS mw19-crossarch-nop shadow-PE VA reuse, kind=1 SIGSEGV safety net, and passive fastfail SEH decode'
+
+# White-box regression tests for MW 1.67 ReleaseDC NULL-slot guard and zero-guest-write GfeSDK JIT
+cat >"$tmp/test_mw167_releasedc_and_gfesdk.S" <<'EOF'
+.text
+.p2align 14
+.globl _fake_decode_insn
+_fake_decode_insn:
+    .long 0xd503237f            // pacibsp
+    sub  sp, sp, #0x90
+    stp  x28, x27, [sp, #0x30]
+    stp  x26, x25, [sp, #0x40]
+    ldr  x9,  [x0, #0x08]
+    add  x9,  x9, w1, uxtw
+    ldrb w10, [x9, #0]
+    ldrb w11, [x9, #1]
+    ldrb w12, [x9, #2]
+    ldrb w13, [x9, #3]
+    ldrb w14, [x9, #4]
+    strb w10, [x2, #0]
+    strb w11, [x2, #1]
+    strb w12, [x2, #2]
+    strb w13, [x2, #3]
+    strb w14, [x2, #4]
+    mov  w0,  #5
+    ldp  x26, x25, [sp, #0x40]
+    ldp  x28, x27, [sp, #0x30]
+    add  sp, sp, #0x90
+    .long 0xd50323ff            // autibsp
+    ret
+.p2align 14
+EOF
+cat >"$tmp/test_mw167_releasedc_and_gfesdk.c" <<'EOF'
+#include <assert.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#define mw19_ca_init mw19_ca_init_disabled
+#include "mw19-crossarch-nop.c"
+#undef mw19_ca_init
+
+extern uint32_t fake_decode_insn(void *dec, uint32_t off, void *out);
+
+static uint8_t g_wb_x86[0x480];
+static int g_wb_x86_calls = 0;
+static int g_wb_arm_calls = 0;
+
+static int wb_determine_action(uint32_t t, void *c, void *e) { (void)t; (void)c; (void)e; return 1; }
+static void wb_convert_to_x86(uint32_t t, void *c, void *e, void *out)
+{
+    (void)t; (void)c; (void)e;
+    g_wb_x86_calls++;
+    memcpy(out, g_wb_x86, sizeof(g_wb_x86));
+}
+static void wb_convert_to_arm(uint32_t t, void *c, void *in, void *e)
+{
+    (void)t; (void)c; (void)e;
+    g_wb_arm_calls++;
+    memcpy(g_wb_x86, in, sizeof(g_wb_x86));
+}
+
+static void build_min_export_dll(uint8_t *base, uint32_t img_sz, const char *dll_name,
+                                 const char *fn_name, uint32_t fn_rva, uint8_t first_byte)
+{
+    memset(base, 0, img_sz);
+    base[0] = 'M'; base[1] = 'Z';
+    uint32_t pe = 0x80;
+    memcpy(base + 0x3c, &pe, 4);
+    base[pe] = 'P'; base[pe + 1] = 'E';
+    uint16_t magic = 0x20b;
+    uint32_t exp_rva = 0x2000, exp_sz = 0x400;
+    memcpy(base + pe + 24, &magic, 2);
+    memcpy(base + pe + 24 + 56, &img_sz, 4);
+    memcpy(base + pe + 24 + 112, &exp_rva, 4);
+    memcpy(base + pe + 24 + 116, &exp_sz, 4);
+
+    uint32_t ed[10] = { 0, 0, 0, 0x2100, 1, 1, 1, 0x2040, 0x2050, 0x2060 };
+    memcpy(base + exp_rva, ed, sizeof(ed));
+    strcpy((char *)(base + 0x2100), dll_name);
+    strcpy((char *)(base + 0x2140), fn_name);
+    uint32_t name_rva = 0x2140;
+    uint16_t ord = 0;
+    memcpy(base + 0x2040, &fn_rva, 4);
+    memcpy(base + 0x2050, &name_rva, 4);
+    memcpy(base + 0x2060, &ord, 2);
+    base[fn_rva] = first_byte;
+    base[fn_rva + 1] = 0x25;
+}
+
+int main(void)
+{
+    /* 1. MW 1.67 ReleaseDC NULL-slot guard */
+    mach_vm_address_t u32_addr = 0x600200000000ULL;
+    uint32_t u32_sz = 0x20000U;
+    assert(mach_vm_allocate(mach_task_self(), &u32_addr, u32_sz, VM_FLAGS_FIXED) == KERN_SUCCESS);
+    build_min_export_dll((uint8_t *)(uintptr_t)u32_addr, u32_sz, "user32.dll", "ReleaseDC", 0x10200U, 0xFF);
+    uint64_t want_rel = (uint64_t)u32_addr + 0x10200ULL;
+
+    uint32_t mw_sz = 0x21679200U;
+    void *mw_mem = mmap(NULL, mw_sz + 0x10000U, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(mw_mem != MAP_FAILED);
+    uint64_t mw_base = ((uint64_t)(uintptr_t)mw_mem + 0xFFFFULL) & ~0xFFFFULL;
+    uint64_t bss_pg  = (mw_base + 0x0b25df60ULL) & ~0x3FFFULL;
+    uint64_t c1_pg   = (mw_base + 0x1ce8198fULL) & ~0x3FFFULL;
+    uint64_t c2_pg   = (mw_base + 0x1ac395aaULL) & ~0x3FFFULL;
+    assert(mprotect((void *)(uintptr_t)mw_base, 0x4000, PROT_READ | PROT_WRITE) == 0);
+    assert(mprotect((void *)(uintptr_t)bss_pg,  0x4000, PROT_READ | PROT_WRITE) == 0);
+    assert(mprotect((void *)(uintptr_t)c1_pg,   0x4000, PROT_READ | PROT_WRITE) == 0);
+    assert(mprotect((void *)(uintptr_t)c2_pg,   0x4000, PROT_READ | PROT_WRITE) == 0);
+
+    uint8_t *hdr = (uint8_t *)(uintptr_t)mw_base;
+    hdr[0] = 'M'; hdr[1] = 'Z';
+    uint32_t pe_off = 0x100;
+    uint16_t magic = 0x20b;
+    memcpy(hdr + 0x3c, &pe_off, 4);
+    hdr[pe_off] = 'P'; hdr[pe_off + 1] = 'E';
+    memcpy(hdr + pe_off + 24, &magic, 2);
+    memcpy(hdr + pe_off + 24 + 56, &mw_sz, 4);
+
+    static const uint8_t site1[15] = {
+        0x48, 0x8B, 0x0D, 0xCA, 0xC5, 0x3D, 0xEE,
+        0x0F, 0xB6, 0x09, 0x83, 0xF1, 0x3D, 0x3B, 0xC1
+    };
+    static const uint8_t site2[15] = {
+        0x48, 0x8B, 0x0D, 0xAF, 0x49, 0x62, 0xF0,
+        0x0F, 0xB6, 0x09, 0x83, 0xF1, 0x3D, 0x3B, 0xC1
+    };
+    memcpy((void *)(uintptr_t)(mw_base + 0x1ce8198fULL), site1, sizeof(site1));
+    memcpy((void *)(uintptr_t)(mw_base + 0x1ac395aaULL), site2, sizeof(site2));
+
+    uint64_t *slot = (uint64_t *)(uintptr_t)(mw_base + 0x0b25df60ULL);
+    *slot = 0ULL;
+
+    g_orig_determine_action = wb_determine_action;
+    g_orig_convert_to_x86   = wb_convert_to_x86;
+    g_orig_convert_to_arm   = wb_convert_to_arm;
+    g_shadow_ff25_enabled   = 0;
+    g_wz144_havok_guard     = 0;
+    g_wz144_mempaged_guard  = 0;
+    g_mw167_releasedc_fix   = 1;
+
+    uint64_t ss[34];
+    memset(ss, 0, sizeof(ss));
+    struct { uint32_t kind; uint32_t pad; uint64_t acc; uint64_t far; uint64_t *ss; } exc;
+    exc.kind = 1; exc.pad = 0; exc.acc = 1; exc.far = 0ULL; exc.ss = ss;
+
+    /* 1a. Reject 0xCC first byte on target export */
+    ((uint8_t *)(uintptr_t)want_rel)[0] = 0xCC;
+    memset(g_wb_x86, 0, sizeof(g_wb_x86));
+    uint64_t rip1 = mw_base + 0x1ce81996ULL;
+    memcpy(g_wb_x86 + 0x98, &rip1, 8);
+    assert(my_determine_action(1, (void *)1, &exc) == 1 && *slot == 0ULL);
+    ((uint8_t *)(uintptr_t)want_rel)[0] = 0xFF;
+
+    /* 1b. Reject read-only .bss page */
+    assert(mprotect((void *)(uintptr_t)bss_pg, 0x4000, PROT_READ) == 0);
+    assert(my_determine_action(1, (void *)1, &exc) == 1 && *slot == 0ULL);
+    assert(mprotect((void *)(uintptr_t)bss_pg, 0x4000, PROT_READ | PROT_WRITE) == 0);
+
+    /* 1c. Resolve +0x1ce81996 cleanly and populate +0xb25df60 */
+    assert(my_determine_action(1, (void *)1, &exc) == 4);
+    uint64_t got_rcx = 0, got_rip = 0;
+    memcpy(&got_rcx, g_wb_x86 + 0x28, 8);
+    memcpy(&got_rip, g_wb_x86 + 0x98, 8);
+    assert(got_rcx == want_rel && got_rip == rip1 && *slot == want_rel);
+
+    /* 1d. Second site +0x1ac395b1 hits cached user32!ReleaseDC */
+    *slot = 0ULL;
+    uint64_t rip2 = mw_base + 0x1ac395b1ULL;
+    memset(g_wb_x86, 0, sizeof(g_wb_x86));
+    memcpy(g_wb_x86 + 0x98, &rip2, 8);
+    assert(my_determine_action(1, (void *)1, &exc) == 4);
+    memcpy(&got_rcx, g_wb_x86 + 0x28, 8);
+    assert(got_rcx == want_rel && *slot == want_rel);
+
+    /* 1e. Negative filters: non-NULL, write fault, wrong xor key, opt-out */
+    int before_x86 = g_wb_x86_calls;
+    exc.far = 0x20ULL;
+    assert(my_determine_action(1, (void *)1, &exc) == 1 && g_wb_x86_calls == before_x86);
+    exc.far = 0ULL; exc.acc = 2;
+    assert(my_determine_action(1, (void *)1, &exc) == 1 && g_wb_x86_calls == before_x86);
+    exc.acc = 1; *slot = 0ULL;
+    ((uint8_t *)(uintptr_t)(mw_base + 0x1ce81996ULL))[5] = 0x3E;
+    memset(g_wb_x86, 0, sizeof(g_wb_x86));
+    memcpy(g_wb_x86 + 0x98, &rip1, 8);
+    assert(my_determine_action(1, (void *)1, &exc) == 1 && *slot == 0ULL);
+    ((uint8_t *)(uintptr_t)(mw_base + 0x1ce81996ULL))[5] = 0x3D;
+    g_mw167_releasedc_fix = 0;
+    before_x86 = g_wb_x86_calls;
+    assert(my_determine_action(1, (void *)1, &exc) == 1 && g_wb_x86_calls == before_x86);
+
+    /* 2. Zero-guest-write GfeSDK!NVGSDK_Create -> -1022 via CrossArch decode_insn trampoline */
+    uint8_t *gfe = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(gfe != MAP_FAILED);
+    build_min_export_dll(gfe, 0x10000U, "GfeSDK.dll", "NVGSDK_Create", 0x4000U, 0x55);
+    gfe[0x4001] = 0x48; gfe[0x4002] = 0x89; gfe[0x4003] = 0xE5; gfe[0x4004] = 0x90; gfe[0x4005] = 0x90;
+    assert(mprotect(gfe, 0x10000, PROT_READ) == 0);
+
+    /* 2a. Forced JIT skips guest writes if decode_insn is not hooked */
+    g_gfesdk_done = 0; g_gfesdk_enabled = 1; g_gfesdk_jit_enabled = 1; g_gfesdk_jit_forced = 1;
+    atomic_store(&g_decode_insn_patched, 0);
+    atomic_store(&g_framework_init_done, 1);
+    try_patch_guest_dll_at((uint64_t)(uintptr_t)gfe, 0, 0, NULL);
+    assert(g_gfesdk_done == 1 && gfe[0x4000] == 0x55);
+
+    /* 2b. Armed JIT rewrites entry (+0) to mov eax, -1022 and (+5) to ret with zero guest writes */
+    g_gfesdk_done = 0;
+    g_mw19_decode_insn_resume = (uint64_t)(uintptr_t)&fake_decode_insn + 16ULL;
+    atomic_store(&g_decode_insn_patched, 1);
+    try_patch_guest_dll_at((uint64_t)(uintptr_t)gfe, 0, 0, NULL);
+    assert(g_gfesdk_done == 1 && atomic_load(&g_mw19_gfesdk_jit_base) == (uint64_t)(uintptr_t)gfe);
+
+    struct { uint64_t pad; uint64_t base; uint64_t end; } dec;
+    dec.pad = 0; dec.base = (uint64_t)(uintptr_t)gfe; dec.end = dec.base + 0x10000ULL;
+    uint8_t out[8] = {0};
+    assert(mw19_decode_insn_tramp(&dec, 0x4000U, out) == 5U);
+    assert(out[0] == 0xB8 && out[1] == 0x02 && out[2] == 0xFC && out[3] == 0xFF && out[4] == 0xFF);
+    memset(out, 0, sizeof(out));
+    assert(mw19_decode_insn_tramp(&dec, 0x4005U, out) == 5U);
+    assert(out[0] == 0xC3);
+    assert(gfe[0x4000] == 0x55 && gfe[0x4005] == 0x90); /* guest page untouched */
+
+    munmap(gfe, 0x10000);
+    munmap(mw_mem, mw_sz + 0x10000U);
+    mach_vm_deallocate(mach_task_self(), u32_addr, u32_sz);
+    printf("RELEASEDC_AND_GFESDK_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=15.0 \
+  -I"$kit/tools" -o "$tmp/test_mw167_releasedc_and_gfesdk" \
+  "$tmp/test_mw167_releasedc_and_gfesdk.c" "$tmp/test_mw167_releasedc_and_gfesdk.S" "$kit/tools/mw19-crossarch-tramp.S"
+codesign -fs - "$tmp/test_mw167_releasedc_and_gfesdk" >/dev/null 2>&1
+rg_out=$("$tmp/test_mw167_releasedc_and_gfesdk" 2>&1)
+echo "$rg_out" | grep -Fxq 'RELEASEDC_AND_GFESDK_OK'
+echo "$rg_out" | grep -Fq '[mw19-ca] resolved NULL ReleaseDC slot (+0xb25df60) -> user32.dll!ReleaseDC'
+echo "$rg_out" | grep -Fq '[mw19-ca] JIT-rewrote GfeSDK!NVGSDK_Create -> -1022'
+echo 'PASS mw19-crossarch-nop MW 1.67 ReleaseDC NULL-slot guard and zero-guest-write GfeSDK JIT'

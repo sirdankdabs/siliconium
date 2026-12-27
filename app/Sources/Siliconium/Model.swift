@@ -263,6 +263,7 @@ final class AppState: ObservableObject {
     @Published private(set) var snapshot: StatusSnapshot
     let logStore = LogStore()
     let audioOutputs = AudioOutputMonitor()
+    let livePlayers = LivePlayerMonitor()
     @Published var progress: String?          // a running setup step
     @Published var cod3Progress: COD3Files.PipelineProgress? = nil
     @Published private(set) var runningColdWar = false
@@ -375,6 +376,11 @@ final class AppState: ObservableObject {
         self.settings = loaded
         self.snapshot = StatusSnapshot.computeFast(settings: loaded)
         DiscordPresence.shared.setEnabled(loaded["DISCORD_PRESENCE"] != "0")
+        livePlayers.isPausedForGame = { [weak self] in
+            guard let self else { return true }
+            return self.running != nil || self.runningColdWar || self.runningMW19
+                || self.runningBO6 || self.runningBO7 || self.runningMW4 || self.runningIWDX12 != nil
+        }
         // A game left running from an earlier session of the app
         if let game = Self.activeCOD3Game {
             resumedCOD3 = game
