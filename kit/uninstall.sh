@@ -10,6 +10,10 @@
 #   uninstall.sh iw4    forget the Modern Warfare 2 (IW4X) folder
 #   uninstall.sh cod4x  forget the Call of Duty 4 (CoD4X) folder; CoD4X's copy of
 #                       a Steam download goes to the Trash
+#   uninstall.sh iw6x   forget the Ghosts (IW6X) folder and its switches
+#                       (the chosen folder and its players2/ stay untouched)
+#   uninstall.sh s1x    forget the Advanced Warfare (S1X Client) folder and
+#                       its switches (the chosen folder and players2/ stay untouched)
 #   uninstall.sh iw7mod forget the Infinite Warfare (IW7-Mod) folder and its
 #                       switches; IW7-Mod's copy of a Steam download goes to
 #                       the Trash (its profile and saves are kept)
@@ -471,6 +475,20 @@ cod4x)
   sweep_game_shaders cod4x
   step "CoD4X can be set up again"
   ;;
+iw6x)
+  stop_games
+  step "Removing the IW6X setup"
+  forget IW6X_DIR IW6X_TUNE IW6X_GPU_ID IW6X_SCREEN IW6X_DISPLAY_MODE IW6X_ASYNC IW6X_FRAME_PACING IW6X_MAXFPS IW6X_HWBP64
+  sweep_game_shaders iw6x
+  step "IW6X can be set up again"
+  ;;
+s1x)
+  stop_games
+  step "Removing the S1X Client setup"
+  forget S1X_DIR S1X_DXMT_FIX S1X_NETSTATE S1X_SCREEN S1X_DISPLAY_MODE S1X_ASYNC S1X_FRAME_PACING S1X_PRELOAD S1X_MP_MAXFPS S1X_HWBP64
+  sweep_game_shaders s1x
+  step "S1X Client can be set up again"
+  ;;
 iw7mod)
   stop_games
   step "Removing the IW7-Mod setup"
@@ -857,6 +875,6 @@ bo3)
   step "BO3 Mac Client removed"
   ;;
 *)
-  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw7mod | horizonmw | iw8mod | bo7 | mw19 | mwii | mwiii | vanguard | coldwar | bo6 | mw4 | iw6 | bo2s | bo2c | boiii | all | bo3"
+  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw6x | s1x | iw7mod | horizonmw | iw8mod | bo7 | mw19 | mwii | mwiii | vanguard | coldwar | bo6 | mw4 | iw6 | bo2s | bo2c | boiii | all | bo3"
   ;;
 esac

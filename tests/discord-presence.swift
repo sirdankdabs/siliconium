@@ -215,7 +215,7 @@ struct DiscordPresenceTests {
 
         let allIDs = [
             "cod1", "uo", "cod2", "cod3", "cod4", "cod4x", "waw", "mw2", "iw4", "bo1",
-            "mw3", "iw5", "bo2", "ghosts", "aw", "bo3", "boiii", "iw", "iw7mod",
+            "mw3", "iw5", "bo2", "ghosts", "iw6x", "aw", "s1x", "bo3", "boiii", "iw", "iw7mod",
             "mwr", "horizonmw", "wwii", "bo4", "mw19", "iw8mod", "mw2r",
             "coldwar", "t9mod", "vanguard", "mwii", "mwiii",
             "bo6", "t10mod", "bo7", "kronos", "mw4",
@@ -224,6 +224,8 @@ struct DiscordPresenceTests {
             let name = DiscordPresence.gameName(forID: id)
             precondition(name != nil && name!.hasPrefix("Call of Duty"), "Missing clean name for \(id)")
         }
+        precondition(DiscordPresence.gameName(forID: "iw6x") == "Call of Duty: Ghosts")
+        precondition(DiscordPresence.gameName(forID: "s1x") == "Call of Duty: Advanced Warfare")
         print("PASS Application ID, LE frame header, and all title names")
 
         // 2. Silent no-op when no Discord socket exists

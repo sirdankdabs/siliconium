@@ -178,6 +178,12 @@ struct StatusSnapshot: Equatable, Sendable {
                 hasMarker = IW8Folder.hasFile(in: url, named: ["ModernWarfare.exe"])
             } else if game == .t9mod {
                 hasMarker = AppState.resolveEntryCaseInsensitive("BlackOpsColdWar.exe", in: url) != nil
+            } else if game == .iw6x {
+                hasMarker = AppState.resolveEntryCaseInsensitive("iw6mp64_ship.exe", in: url) != nil
+                    || AppState.resolveEntryCaseInsensitive("iw6sp64_ship.exe", in: url) != nil
+            } else if game == .s1x {
+                hasMarker = AppState.resolveEntryCaseInsensitive("s1_mp64_ship.exe", in: url) != nil
+                    || AppState.resolveEntryCaseInsensitive("s1_sp64_ship.exe", in: url) != nil
             } else {
                 let marker = game == .iw7mod ? "iw7_ship.exe" : game == .horizonmw ? "h1_mp64_ship.exe" : "zone"
                 hasMarker = fm.fileExists(atPath: url.appendingPathComponent(marker).path)
@@ -462,7 +468,7 @@ final class AppState: ObservableObject {
     /// when the last-played game used `prefix-steam`, otherwise `prefix`).
     func prewarmWine(delay: Duration = .zero) {
         let lastGame = settings["LAST_GAME"] ?? ""
-        let useSteamPrefix = (lastGame == "ownFiles" || lastGame == "cod4x" || lastGame == "iw7mod" || lastGame == "horizonmw") && snapshot.steamPrefixReady
+        let useSteamPrefix = (lastGame == "ownFiles" || lastGame == "cod4x" || lastGame == "iw6x" || lastGame == "s1x" || lastGame == "iw7mod" || lastGame == "horizonmw") && snapshot.steamPrefixReady
         guard engineInstalled, (useSteamPrefix ? snapshot.steamPrefixReady : prefixReady) else { return }
         Task.detached(priority: .utility) {
             if delay > .zero { try? await Task.sleep(for: delay) }
@@ -574,6 +580,28 @@ final class AppState: ObservableObject {
     nonisolated static func checkGameFolderProblem(_ game: Game, _ url: URL) -> String? {
         let fm = FileManager.default
         func has(_ path: String) -> Bool { fm.fileExists(atPath: url.appendingPathComponent(path).path) }
+        if game == .iw6x {
+            let paths = [url.standardizedFileURL.path.lowercased(), url.resolvingSymlinksInPath().path.lowercased()]
+            if paths.contains(where: { $0.contains("/steamapps/common/") || $0.hasSuffix("/steamapps/common") }) {
+                return "IW6X cannot use a Steam Library folder. Download Ghosts in CB Launcher (or use your own standalone Ghosts folder) and select it here."
+            }
+            guard resolveEntryCaseInsensitive("iw6mp64_ship.exe", in: url) != nil
+                || resolveEntryCaseInsensitive("iw6sp64_ship.exe", in: url) != nil else {
+                return "That is not a Windows Ghosts folder: choose the one with iw6mp64_ship.exe or iw6sp64_ship.exe."
+            }
+            return nil
+        }
+        if game == .s1x {
+            let paths = [url.standardizedFileURL.path.lowercased(), url.resolvingSymlinksInPath().path.lowercased()]
+            if paths.contains(where: { $0.contains("/steamapps/common/") || $0.hasSuffix("/steamapps/common") }) {
+                return "S1X Client cannot use a Steam Library folder. Download Advanced Warfare in CB Launcher (or use your own standalone Advanced Warfare folder) and select it here."
+            }
+            guard resolveEntryCaseInsensitive("s1_mp64_ship.exe", in: url) != nil
+                || resolveEntryCaseInsensitive("s1_sp64_ship.exe", in: url) != nil else {
+                return "That is not a Windows Advanced Warfare folder: choose the one with s1_mp64_ship.exe or s1_sp64_ship.exe."
+            }
+            return nil
+        }
         if game == .iw7mod {
             guard has("iw7_ship.exe"), has("common.ff"), has("main") else {
                 return "That is not a Windows Infinite Warfare folder: choose the one with iw7_ship.exe, common.ff and main/."
@@ -651,7 +679,7 @@ final class AppState: ObservableObject {
             guard has("iw3mp.exe"), has("main"), has("zone") else {
                 return "That is not a Windows Call of Duty 4 folder: choose the one with iw3mp.exe, main/ and zone/."
             }
-        case .plutonium, .iw7mod, .horizonmw, .iw8mod, .ownFiles, .bo3, .steam, .battlenet, .t9mod, .t10mod, .kronos, .alterware:
+        case .plutonium, .iw6x, .s1x, .iw7mod, .horizonmw, .iw8mod, .ownFiles, .bo3, .steam, .battlenet, .t9mod, .t10mod, .kronos, .alterware:
             return nil
         }
         return nil
@@ -970,6 +998,8 @@ final class AppState: ObservableObject {
         case .iw4: "Choose the Modern Warfare 2 folder (Windows game files, with main/ and zone/). Siliconium downloads the IW4X launcher, which keeps IW4X up to date. The first launch downloads IW4X's client and DLC maps (~3 GB) and may take a few minutes."
         case .boiii: "The Windows game's folder, with BlackOps3.exe and zone/ inside."
         case .cod4x: "Choose the Call of Duty 4 folder (Windows game files, with iw3mp.exe, main/ and zone/). Siliconium installs CoD4X, which then keeps itself up to date. Steam's own download is never changed: CoD4X plays from its own copy of it."
+        case .iw6x: "Download Ghosts through CB Launcher first, then click Choose to link its folder in Siliconium (the folder with iw6mp64_ship.exe or iw6sp64_ship.exe, not a Steam Library folder)."
+        case .s1x: "Download Advanced Warfare through CB Launcher first, then click Choose to link its folder in Siliconium (the folder with s1_mp64_ship.exe or s1_sp64_ship.exe, not a Steam Library folder)."
         case .iw7mod: "Choose the Windows folder containing iw7_ship.exe, common.ff and main/. Play starts IW7-Mod through CB Launcher. Steam downloads run from a separate copy."
         case .horizonmw: "Choose your Modern Warfare Remastered Multiplayer folder (Windows game files, with h1_mp64_ship.exe; if Horizon MW is already installed with hmw-mod.exe it launches right away, otherwise open HMW Launcher from this tab to install or verify it)."
         case .iw8mod: "Choose your Modern Warfare (2019) folder containing ModernWarfare.exe (supported builds: 1.38 MP + Warzone, 1.44 Warzone, and 1.64 / 1.67 Warzone; Campaign files are not required). Requires version.dll from the Nebula Discord server placed next to ModernWarfare.exe."
@@ -3960,7 +3990,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: CB Servers Launcher (IW7-Mod)
+    // MARK: CB Servers Launcher (IW6X, S1X Client, IW7-Mod)
 
     enum CBLauncherUpdateState: Equatable {
         case idle
@@ -3978,6 +4008,7 @@ final class AppState: ObservableObject {
     @Published var cbLauncherUpdateState: CBLauncherUpdateState = .idle
     @Published var cbLauncherStatusNote: String? = nil
     private var cbLauncherWatcherTask: Task<Void, Never>?
+    private var cbLauncherFocusTask: Task<Void, Never>?
 
     nonisolated private static func runCBScript(_ script: String, _ args: [String], onProgress: (@Sendable (String) -> Void)? = nil) -> (status: Int32, output: String, error: String) {
         let p = Process()
@@ -4084,9 +4115,128 @@ final class AppState: ObservableObject {
         }
     }
 
+    nonisolated private static func isCBLauncherProcess(_ pid: pid_t) -> Bool {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return false }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else { return false }
+        let argc = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+        guard argc > 0 else { return false }
+        var idx = MemoryLayout<Int32>.size
+        // Skip exec_path and trailing NUL padding before argv[0].
+        while idx < size && buffer[idx] != 0 { idx += 1 }
+        while idx < size && buffer[idx] == 0 { idx += 1 }
+        var args: [String] = []
+        let limit = min(Int(argc), 8)
+        for _ in 0..<limit {
+            guard idx < size else { break }
+            let start = idx
+            while idx < size && buffer[idx] != 0 { idx += 1 }
+            if idx > start, let arg = String(bytes: buffer[start..<idx], encoding: .utf8) {
+                args.append(arg)
+            }
+            while idx < size && buffer[idx] == 0 { idx += 1 }
+        }
+        guard !args.isEmpty else { return false }
+        // Ignore Chromium/CEF subprocesses (renderer, gpu-process, utility).
+        if args.contains(where: { $0.lowercased().hasPrefix("--type=") }) { return false }
+        return args.prefix(2).contains { arg in
+            arg.lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }).last == "cb-launcher.exe"
+        }
+    }
+
+    nonisolated private static func cbLauncherWindowPID() -> pid_t? {
+        let selfPID = getpid()
+        let optionSets: [CGWindowListOption] = [
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            [.excludeDesktopElements],
+        ]
+        for options in optionSets {
+            guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+                continue
+            }
+            for window in windows {
+                guard let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
+                      let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                      (bounds["Width"] ?? 0) >= 200, (bounds["Height"] ?? 0) >= 150,
+                      let pid = window[kCGWindowOwnerPID as String] as? Int32,
+                      pid > 1, pid != selfPID else { continue }
+                let owner = (window[kCGWindowOwnerName as String] as? String)?.lowercased() ?? ""
+                if owner == "cb-launcher.exe" || isCBLauncherProcess(pid) {
+                    return pid
+                }
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    private func raiseCBLauncherApp(pid: pid_t) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return false }
+        if app.isHidden { _ = app.unhide() }
+        if NSApp.isActive {
+            NSApp.yieldActivation(to: app)
+            _ = app.activate(from: NSRunningApplication.current, options: [.activateAllWindows])
+        } else if let front = NSWorkspace.shared.frontmostApplication, front != app {
+            _ = app.activate(from: front, options: [.activateAllWindows])
+        }
+        if !app.isActive {
+            _ = app.activate(options: [.activateAllWindows])
+        }
+        return app.isActive
+    }
+
+    /// Raises the CB Launcher window above Siliconium immediately if running, or
+    /// waits briefly while it starts and raises it once its window appears.
+    func activateCBLauncherWindow(forPlay game: Game? = nil) {
+        cbLauncherFocusTask?.cancel()
+        cbLauncherFocusTask = Task { @MainActor [weak self] in
+            defer { if !Task.isCancelled { self?.cbLauncherFocusTask = nil } }
+            var raisedAtTick: Int? = nil
+            var postRaiseChecks = 0
+            let maxTicks = 240
+            for tick in 0..<maxTicks {
+                guard !Task.isCancelled, let self else { return }
+                if let game {
+                    guard self.running == game, self.gameWindowTask != nil, self.progress != nil else { return }
+                } else if tick > 8 && !self.cbLauncherBusy && raisedAtTick == nil {
+                    return
+                }
+                let pid = await Task.detached(priority: .userInitiated) {
+                    Self.cbLauncherWindowPID()
+                }.value
+                guard !Task.isCancelled else { return }
+                if let game {
+                    guard self.running == game, self.gameWindowTask != nil, self.progress != nil else { return }
+                }
+                if let pid, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
+                    if app.isActive {
+                        if raisedAtTick == nil { raisedAtTick = tick }
+                        postRaiseChecks += 1
+                        if postRaiseChecks >= 3 { return }
+                    } else {
+                        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                        let shouldYield = NSApp.isActive || self.isDirectLaunchSession
+                            || (raisedAtTick == nil && frontBundle == "com.apple.finder")
+                        if shouldYield {
+                            _ = self.raiseCBLauncherApp(pid: pid)
+                            if raisedAtTick == nil { raisedAtTick = tick }
+                            postRaiseChecks += 1
+                            if postRaiseChecks >= 6 { return }
+                        } else if raisedAtTick != nil {
+                            return
+                        }
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+    }
+
     /// Open CB Launcher independently (or bring its existing window to the front).
-    /// Safe to invoke before, during, or without launching Infinite Warfare.
-    func openCBLauncher() {
+    /// Safe to invoke before, during, or without launching a CBServers client.
+    func openCBLauncher(for game: Game = .iw7mod) {
         guard !cbLauncherBusy else {
             if isDirectLaunchSession {
                 dismissDirectLaunchHUD()
@@ -4099,8 +4249,10 @@ final class AppState: ObservableObject {
         cbLauncherStatusNote = initialNote
         directLaunchHUDModel?.status = initialNote
         if case .error = cbLauncherUpdateState { cbLauncherUpdateState = .idle }
+        let targetGame = game.usesCBLauncher ? game : .iw7mod
+        activateCBLauncherWindow(forPlay: nil)
         Task.detached {
-            let res = Self.runCBScript("launch.sh", ["iw7mod", "launcher"]) { msg in
+            let res = Self.runCBScript("launch.sh", [targetGame.rawValue, "launcher"]) { msg in
                 Task { @MainActor in
                     self.cbLauncherStatusNote = msg
                     self.directLaunchHUDModel?.status = msg
@@ -4119,17 +4271,24 @@ final class AppState: ObservableObject {
                     if self.cbLauncherUpdateState == .notInstalled {
                         self.cbLauncherUpdateState = .upToDate
                     }
-                    if running { self.startCBLauncherWatcher() }
+                    if running {
+                        self.startCBLauncherWatcher()
+                        if self.cbLauncherFocusTask == nil && (NSApp.isActive || self.isDirectLaunchSession) {
+                            self.activateCBLauncherWindow(forPlay: nil)
+                        }
+                    }
                     if self.isDirectLaunchSession {
                         self.dismissDirectLaunchHUD()
                         self.finishDirectLaunchIfNeeded()
                     }
                 } else {
+                    self.cbLauncherFocusTask?.cancel()
+                    self.cbLauncherFocusTask = nil
                     let msg = Self.extractCBError(res.error, fallback: "Could not open CB Launcher.")
                     self.cbLauncherUpdateState = .error(msg)
                     self.cbLauncherStatusNote = msg
                     if self.isDirectLaunchSession {
-                        self.failDirectLaunch(msg, goTo: .iw7mod)
+                        self.failDirectLaunch(msg, goTo: targetGame)
                     }
                 }
             }
@@ -4178,14 +4337,15 @@ final class AppState: ObservableObject {
 
     /// Safely download, SHA-1 verify, and atomically update CB Launcher while
     /// preserving user accounts, friends, identity keys, and settings.
-    func updateCBLauncher() {
-        guard !cbLauncherBusy, running != .iw7mod else { return }
+    func updateCBLauncher(for game: Game = .iw7mod) {
+        guard !cbLauncherBusy, running?.usesCBLauncher != true else { return }
         let wasRunning = cbLauncherRunning
         cbLauncherBusy = true
         cbLauncherUpdateState = .updating
         cbLauncherStatusNote = "Downloading and verifying CB Launcher update…"
+        let targetGame = game.usesCBLauncher ? game : .iw7mod
         Task.detached {
-            let res = Self.runCBScript("launch.sh", ["iw7mod", "launcher-update"]) { msg in
+            let res = Self.runCBScript("launch.sh", [targetGame.rawValue, "launcher-update"]) { msg in
                 Task { @MainActor in self.cbLauncherStatusNote = msg }
             }
             let statusRes = Self.runCBScript("tools/cblauncher.sh", ["status"])
@@ -4199,7 +4359,7 @@ final class AppState: ObservableObject {
                 if res.status == 0 {
                     self.cbLauncherUpdateState = .upToDate
                     self.cbLauncherStatusNote = "CB Launcher updated. Accounts, friends, and settings were preserved."
-                    if wasRunning { self.openCBLauncher() }
+                    if wasRunning { self.openCBLauncher(for: targetGame) }
                 } else {
                     let msg = Self.extractCBError(res.error, fallback: "CB Launcher update failed. Your existing installation was kept.")
                     self.cbLauncherUpdateState = .error(msg)
@@ -5531,6 +5691,8 @@ final class AppState: ObservableObject {
         case .iw4: engineInstalled && prefixReady && folderUsable(for: .iw4)
         case .boiii: engineInstalled && prefixReady && folderUsable(for: .boiii)
         case .cod4x: engineInstalled && folderUsable(for: .cod4x)
+        case .iw6x: engineInstalled && folderUsable(for: .iw6x)
+        case .s1x: engineInstalled && folderUsable(for: .s1x)
         case .iw7mod: engineInstalled && folderUsable(for: .iw7mod)
         case .horizonmw: engineInstalled && folderUsable(for: .horizonmw)
         case .iw8mod: folderUsable(for: .iw8mod) && iw8RuntimeReady(warzone: true)
@@ -5581,6 +5743,8 @@ final class AppState: ObservableObject {
         case .iw4: panel.message = "Choose the Modern Warfare 2 folder with main/ and zone/ (Siliconium downloads the IW4X launcher)."
         case .boiii: panel.message = "Choose the Windows Black Ops III folder: BlackOps3.exe and zone/."
         case .cod4x: panel.message = "Choose the Call of Duty 4 folder with iw3mp.exe, main/ and zone/ (Siliconium installs CoD4X)."
+        case .iw6x: panel.message = "Select the Ghosts folder you downloaded with CB Launcher (containing iw6mp64_ship.exe or iw6sp64_ship.exe, not a Steam Library folder) to link it in Siliconium."
+        case .s1x: panel.message = "Select the Advanced Warfare folder you downloaded with CB Launcher (containing s1_mp64_ship.exe or s1_sp64_ship.exe, not a Steam Library folder) to link it in Siliconium."
         case .iw7mod: panel.message = "Choose the Infinite Warfare folder with iw7_ship.exe, common.ff and main/. Siliconium sends this folder to CB Launcher when you press Play."
         case .horizonmw: panel.message = "Choose your Modern Warfare Remastered Multiplayer folder (with h1_mp64_ship.exe; Steam downloads stay untouched)."
         case .iw8mod: panel.message = expectedFolderDetail(game)
@@ -5751,7 +5915,8 @@ final class AppState: ObservableObject {
     func removeSetup(_ what: String) {
         let titles = ["waw": "Removing the World at War setup", "bo1": "Removing the Black Ops setup", "bo2": "Removing the Black Ops II setup",
                       "iw5": "Removing the Modern Warfare 3 setup", "iw4": "Removing the Modern Warfare 2 setup",
-                      "cod4x": "Removing the CoD4X setup", "iw7mod": "Removing the IW7-Mod setup",
+                      "cod4x": "Removing the CoD4X setup", "iw6x": "Removing the Ghosts (IW6X) setup",
+                      "s1x": "Removing the Advanced Warfare (S1X Client) setup", "iw7mod": "Removing the IW7-Mod setup",
                       "horizonmw": "Removing the Horizon MW setup",
                       "iw8mod": "Removing the IW8-Mod setup",
                       "coldwar": "Removing the Black Ops: Cold War setup",
@@ -6031,8 +6196,11 @@ final class AppState: ObservableObject {
             let name = self.settings["PLAYER_NAME"] ?? "Player"
             let args = [game.rawValue, mode.id, name] + (lan ? ["--lan"] : [])
             self.runScript("launch.sh", args, title: "Loading…", env: envOverrides, gameWindow: .game(game, mode: mode.id)) { [weak self] in
-                if game == .iw7mod { self?.refreshCBLauncherStatus() }
+                if game.usesCBLauncher { self?.refreshCBLauncherStatus() }
                 self?.watchUntilStopped()
+            }
+            if game.usesCBLauncher, self.running == game {
+                self.activateCBLauncherWindow(forPlay: game)
             }
         }
         let explicitMic = ControllerDiagnostics.hasExplicitTitleMicOptIn(
@@ -6110,6 +6278,8 @@ final class AppState: ObservableObject {
         let stoppingMW4 = runningMW4
         gameWindowTask?.cancel()
         gameWindowTask = nil
+        cbLauncherFocusTask?.cancel()
+        cbLauncherFocusTask = nil
         progress = nil
         runningColdWar = false
         runningMW19 = false
@@ -6134,8 +6304,8 @@ final class AppState: ObservableObject {
             runScript("launch.sh", ["stop", iwId], title: nil)
         } else if stoppingMW4 {
             runScript("launch.sh", ["stop", "mw4"], title: nil)
-        } else if stoppingGame == .iw7mod {
-            runScript("launch.sh", ["stop", "iw7mod"], title: nil)
+        } else if let stoppingGame, stoppingGame.usesCBLauncher {
+            runScript("launch.sh", ["stop", stoppingGame.rawValue], title: nil)
         } else if stoppingGame == .iw8mod {
             runScript("launch.sh", ["stop", "iw8mod"], title: nil)
         } else {
@@ -6146,7 +6316,7 @@ final class AppState: ObservableObject {
     nonisolated static var engineRunning: Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-if", #"codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp(_s)?\.exe|cod2mp_s\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|cod4x18_dedrun\.exe|codwaw\.exe|codwawmp\.exe|t4mp\.exe|t4sp\.exe|iw4sp\.exe|iw4mp\.exe|iw4x(-sp|-launcher)?\.exe|blackops\.exe|blackopsmp\.exe|t5mp\.exe|t5sp\.exe|iw5sp\.exe|iw5-mod\.exe|iw5mp\.exe|t6sp\.exe|t6sp-mod\.exe|t6mp\.exe|t6zm\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|modlauncher\.exe|iw7_ship\.exe|iw7-mod\.exe|cb-launcher\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|blackops4\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|h2-mod\.exe|modernwarfare\.exe([[:space:]]|$)|blackopscoldwar\.exe|t9modmanager\.exe|vanguard\.exe|sp22-cod\.exe|cod22-cod\.exe|sp23-cod\.exe|cod23-cod\.exe|sp24-cod\.exe|cod-cod24\.exe|cod24-cod\.exe|mp24-cod\.exe|t10-mod\.exe|kronoslauncher\.exe|cod25-cod\.exe|metalsharp-apps/kronos-bo7|sp26-cod\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe"#]
+        p.arguments = ["-if", #"codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp(_s)?\.exe|cod2mp_s\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|cod4x18_dedrun\.exe|codwaw\.exe|codwawmp\.exe|t4mp\.exe|t4sp\.exe|iw4sp\.exe|iw4mp\.exe|iw4x(-sp|-launcher)?\.exe|blackops\.exe|blackopsmp\.exe|t5mp\.exe|t5sp\.exe|iw5sp\.exe|iw5-mod\.exe|iw5mp\.exe|t6sp\.exe|t6sp-mod\.exe|t6mp\.exe|t6zm\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|iw6x\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|s1x\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|modlauncher\.exe|iw7_ship\.exe|iw7-mod\.exe|cb-launcher\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|blackops4\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|h2-mod\.exe|modernwarfare\.exe([[:space:]]|$)|blackopscoldwar\.exe|t9modmanager\.exe|vanguard\.exe|sp22-cod\.exe|cod22-cod\.exe|sp23-cod\.exe|cod23-cod\.exe|sp24-cod\.exe|cod-cod24\.exe|cod24-cod\.exe|mp24-cod\.exe|t10-mod\.exe|kronoslauncher\.exe|cod25-cod\.exe|metalsharp-apps/kronos-bo7|sp26-cod\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe"#]
         p.standardOutput = FileHandle.nullDevice
         guard ProcessOutput.runAndWait(p) else { return false }
         return p.terminationStatus == 0
@@ -6312,6 +6482,7 @@ final class AppState: ObservableObject {
     }
 
     func canJoinServer(for game: Game) -> Bool {
+        if game == .iw6x || game == .s1x { return false }
         guard progress == nil, running == nil, !loggingOutSteam else { return false }
         if game.usesPlutonium {
             return engineInstalled && prefixReady && plutoniumSignedIn
@@ -6327,6 +6498,11 @@ final class AppState: ObservableObject {
         let cmd = "/connect \(addr)"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
+
+        if game == .iw6x || game == .s1x {
+            showToast("Copied \(cmd) (paste in the in-game console ~)")
+            return
+        }
 
         if running != nil {
             showToast("Game is already running. Copied \(cmd) (press ~ to paste)")
@@ -7436,8 +7612,8 @@ final class AppState: ObservableObject {
                 openHMWLauncher()
                 return
             }
-            if game == .iw7mod && target.modeId == "launcher" {
-                openCBLauncher()
+            if game.usesCBLauncher && target.modeId == "launcher" {
+                openCBLauncher(for: game)
                 return
             }
             if target.modeId == "bots" && (game == .cod4x || game == .iw4) {
@@ -7551,6 +7727,8 @@ final class AppState: ObservableObject {
                         self?.cod3Progress = nil
                         self?.beginDiscordActivity(forID: "cod3")
                     }
+                    self?.cbLauncherFocusTask?.cancel()
+                    self?.cbLauncherFocusTask = nil
                     CrashMonitor.shared.watch(pid, target: target)
                     self?.progress = nil
                     self?.dismissDirectLaunchHUD()
@@ -7856,6 +8034,8 @@ final class AppState: ObservableObject {
                 if gameWindow != nil && !waitingForExternalGame, self?.task === process {
                     self?.gameWindowTask?.cancel()
                     self?.gameWindowTask = nil
+                    self?.cbLauncherFocusTask?.cancel()
+                    self?.cbLauncherFocusTask = nil
                 }
                 if self?.bo2Session === process { self?.bo2Session = nil }
                 if self?.cod3Session === process {

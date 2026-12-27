@@ -15,7 +15,7 @@ enum GameTab: String, CaseIterable, Identifiable {
     var games: [Game] {
         switch self {
         case .libraries: [.steam, .battlenet, .plutonium, .ownFiles]
-        case .clients: [.cod4x, .iw4, .boiii, .bo3, .iw7mod, .horizonmw, .iw8mod, .t9mod, .t10mod, .kronos, .alterware]
+        case .clients: [.cod4x, .iw4, .iw6x, .s1x, .boiii, .bo3, .iw7mod, .horizonmw, .iw8mod, .t9mod, .t10mod, .kronos, .alterware]
         }
     }
 
@@ -60,8 +60,11 @@ enum LibrarySearch {
 }
 
 enum Game: String, CaseIterable, Identifiable {
-    case plutonium, waw, bo1, bo2, iw5, iw4, ownFiles, bo3, boiii, steam, battlenet, cod4x, iw7mod, horizonmw, iw8mod, t9mod, t10mod, kronos, alterware
+    case plutonium, waw, bo1, bo2, iw5, iw4, ownFiles, bo3, boiii, steam, battlenet, cod4x, iw6x, s1x, iw7mod, horizonmw, iw8mod, t9mod, t10mod, kronos, alterware
     var id: String { rawValue }
+
+    /// Whether this client tab launches through CB Servers Launcher.
+    var usesCBLauncher: Bool { self == .iw7mod || self == .iw6x || self == .s1x }
 
     /// The four games managed inside the unified Plutonium Launcher section.
     static let plutoniumGames: [Game] = [.waw, .bo1, .bo2, .iw5]
@@ -92,6 +95,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .steam: "Steam Library"
         case .battlenet: "Battle.net"
         case .cod4x: "Call of Duty 4"
+        case .iw6x: "Ghosts"
+        case .s1x: "Advanced Warfare"
         case .iw7mod: "Infinite Warfare"
         case .horizonmw: "Modern Warfare Remastered"
         case .t9mod: "Black Ops: Cold War"
@@ -106,6 +111,7 @@ enum Game: String, CaseIterable, Identifiable {
         switch self {
         case .bo2: "Turn off Depth of Field in the game to prevent slowdowns on Mac."
         case .iw5: "Requires the 32-bit version (not Steam's 64-bit update)."
+        case .iw6x: "Keep Ambient Occlusion (SSAO) and Tessellation off in the game's options: on a Mac they freeze the GPU within minutes. Siliconium turns them off at every start."
         default: nil
         }
     }
@@ -124,6 +130,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .steam: "\(SteamTitle.catalog.count)"
         case .battlenet: "\(BattleNetTitle.catalog.count)"
         case .cod4x: "2007"
+        case .iw6x: "2013"
+        case .s1x: "2014"
         case .iw7mod: "2016"
         case .horizonmw: "2016"
         case .t9mod: "2020"
@@ -143,6 +151,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .steam: "Steam"
         case .battlenet: "Battle.net"
         case .cod4x: "CoD4X"
+        case .iw6x: "IW6X"
+        case .s1x: "S1X Client"
         case .iw7mod: "IW7-Mod (CBServers)"
         case .horizonmw: "Horizon MW"
         case .t9mod: "T9-Mod"
@@ -156,6 +166,8 @@ enum Game: String, CaseIterable, Identifiable {
     /// "IW7-MOD (CBSERVERS)" was cut off)
     var tileClient: String {
         switch self {
+        case .iw6x: "IW6X"
+        case .s1x: "S1X"
         case .iw7mod: "CBServers"
         case .iw8mod: "IW8-Mod"
         case .kronos: "Kronos"
@@ -176,6 +188,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .steam: "Install and play games through Steam for Windows"
         case .battlenet: "Battle.net for Windows · Black Ops 4, MW2 Remastered"
         case .cod4x: "CoD4X · Multiplayer"
+        case .iw6x: "IW6X · Campaign, Multiplayer, Extinction"
+        case .s1x: "S1X Client · Campaign, Multiplayer, Exo Zombies, Exo Survival"
         case .iw7mod: "IW7-Mod (CBServers) · Campaign, Multiplayer, Zombies, custom maps"
         case .horizonmw: "Horizon MW · Multiplayer"
         case .t9mod: "T9-Mod · Zombies"
@@ -199,6 +213,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .steam: "cart.fill"
         case .battlenet: "bolt.horizontal.fill"
         case .cod4x: "scope"
+        case .iw6x: "eye.fill"
+        case .s1x: "bolt.fill"
         case .iw7mod: "sparkles"
         case .horizonmw: "globe"
         case .t9mod: "puzzlepiece.extension.fill"
@@ -223,6 +239,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .steam: "St"
         case .battlenet: "Bn"
         case .cod4x: "IW3"
+        case .iw6x: "IW6"
+        case .s1x: "S1"
         case .iw7mod: "IW7"
         case .horizonmw: "H1"
         case .t9mod: "T9"
@@ -244,6 +262,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .steam: [Color(red: 0.16, green: 0.47, blue: 0.80), Color(red: 0.05, green: 0.10, blue: 0.20)]
         case .battlenet: [Color(red: 0.00, green: 0.56, blue: 0.94), Color(red: 0.02, green: 0.09, blue: 0.22)]
         case .cod4x: [Color(red: 0.36, green: 0.50, blue: 0.30), Color(red: 0.08, green: 0.13, blue: 0.07)]
+        case .iw6x: SteamTitle.ghostsColors
+        case .s1x: [Color(red: 0.85, green: 0.70, blue: 0.25), Color(red: 0.22, green: 0.16, blue: 0.04)]
         case .iw7mod: [Color(red: 0.32, green: 0.46, blue: 0.62), Color(red: 0.06, green: 0.09, blue: 0.15)]
         case .horizonmw: [Color(red: 0.22, green: 0.58, blue: 0.44), Color(red: 0.05, green: 0.15, blue: 0.11)]
         case .t9mod: [Color(red: 0.78, green: 0.22, blue: 0.13), Color(red: 0.08, green: 0.18, blue: 0.25)]
@@ -273,6 +293,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw4: "IW4_DIR"
         case .boiii: "BOIII_DIR"
         case .cod4x: "COD4X_DIR"
+        case .iw6x: "IW6X_DIR"
+        case .s1x: "S1X_DIR"
         case .iw7mod: "IW7MOD_DIR"
         case .horizonmw: "HMW_DIR"
         case .iw8mod: "IW8MOD_DIR"
@@ -302,6 +324,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw5: [PlayMode(id: "mp", title: "Multiplayer", symbol: "person.3.fill")]
         case .iw4: [PlayMode(id: "play", title: "Play IW4X", symbol: "play.fill")]
         case .cod4x: [PlayMode(id: "play", title: "Play CoD4X", symbol: "play.fill")]
+        case .iw6x: [PlayMode(id: "play", title: "Play via CB Launcher", symbol: "play.fill")]
+        case .s1x: [PlayMode(id: "play", title: "Play via CB Launcher", symbol: "play.fill")]
         case .iw7mod: [PlayMode(id: "play", title: "Play via CB Launcher", symbol: "play.fill")]
         case .horizonmw: [PlayMode(id: "play", title: "Multiplayer", symbol: "person.3.fill")]
         case .iw8mod: [PlayMode(id: "warzone", title: "Warzone", symbol: "play.fill")]
@@ -493,7 +517,6 @@ struct SteamTitle: Identifiable {
               modes: [.init(id: "sp", title: "Campaign", exe: "iw6sp64_ship.exe"), .init(id: "mp", title: "Multiplayer", exe: "iw6mp64_ship.exe")]),
         .init(id: "aw", title: "Advanced Warfare", year: "2014", badge: "S1",
               colors: [Color(red: 0.85, green: 0.70, blue: 0.25), Color(red: 0.22, green: 0.16, blue: 0.04)],
-              note: "Multiplayer and Exo Zombies do not work: they stay at \"Connecting to online services\", and AlterWare's s1-mod, the community client that played them, was discontinued and does not accept Steam's current version of the game.",
               known: "Entering a mission takes a while: after its intro video the game preloads its shaders (about 1-2 minutes). The first time is longer while Siliconium builds its shader cache; later loads are faster.",
               modes: [.init(id: "sp", title: "Campaign", exe: "s1_sp64_ship.exe"), .init(id: "mp", title: "Multiplayer", exe: "s1_mp64_ship.exe")]),
         .init(id: "bo3", title: "Black Ops III", year: "2015", badge: "T7",
@@ -2296,7 +2319,7 @@ extension Patch {
               games: [.waw, .bo1, .bo2, .iw5, .iw4, .cod4x, .ownFiles, .boiii]),
         Patch(key: "HIDE_ON_CMDTAB", title: "Hide fullscreen game on Cmd+Tab",
               info: "Automatically hides fullscreen games when you switch to another app so your desktop stays clean. Turn off if you want to capture or stream the game window directly in Discord's Applications tab or OBS.",
-              games: [.waw, .bo1, .bo2, .iw5, .iw4, .cod4x, .iw7mod, .horizonmw, .ownFiles, .boiii]),
+              games: [.waw, .bo1, .bo2, .iw5, .iw4, .cod4x, .iw6x, .s1x, .iw7mod, .horizonmw, .ownFiles, .boiii]),
         Patch(key: "D3D9_MTLD3D", title: "Direct Metal renderer (mtld3d)",
               info: "Translates Direct3D 9 straight to Apple Metal instead of Vulkan/MoltenVK (patched mtld3d v0.15.5, macOS 15+). Uses up to 45% less memory, loads shader caches in under a second, keeps HiDPI sharp on scaled displays, and reduces GPU frame times. Turn off to fall back to DXVK + MoltenVK.",
               games: [.waw, .bo1, .iw5, .iw4, .cod4x, .ownFiles]),
@@ -2411,6 +2434,50 @@ extension Patch {
         Patch(key: "COD4X_STEAM", title: "Steam for servers that require it",
               info: "Some CoD4X servers only let you in while Steam is running (\"Steam is not installed\" or \"Steam is not running\"). When Steam for Windows is set up in the Steam section and signs in by itself, Play CoD4X starts it in the background first. Without it, CoD4X plays on every server that does not require Steam.",
               games: [.cod4x]),
+        // IW6X (Ghosts via CB Launcher)
+        Patch(key: "IW6X_HWBP64", title: "Online sign-in fix (Rosetta HW breakpoints)",
+              info: "Emulates 64-bit hardware execution breakpoints under Rosetta 2 so Ghosts Online Play finishes connecting instead of hanging.",
+              games: [.iw6x]),
+        Patch(key: "IW6X_TUNE", title: "Apple GPU tuning",
+              info: "Disables NVIDIA-only HBAO+, TXAA, and APEX libraries plus SSAO, tessellation, and subdivision (which page-fault Apple GPUs under DXMT), and starts with motion blur off in players2/config.cfg and players2/config_mp.cfg.",
+              games: [.iw6x]),
+        Patch(key: "IW6X_GPU_ID", title: "AMD GPU ID compatibility",
+              info: "Reports a standard AMD GPU device ID to Ghosts so IW6X enables full-detail graphics presets cleanly instead of locking textures to low resolution.",
+              games: [.iw6x]),
+        Patch(key: "IW6X_SCREEN", title: "Fit the display",
+              info: "Every start: runs Ghosts in borderless fullscreen at your display's size and held refresh rate (players2/config.cfg and players2/config_mp.cfg), preserving framed windowed mode if chosen in-game. Off: the game keeps what it saved.",
+              games: [.iw6x]),
+        Patch(key: "IW6X_DISPLAY_MODE", title: "Native display mode in fullscreen",
+              info: "While Ghosts runs, the display uses a 1x mode of your desktop's size at its best refresh rate (a scaled HiDPI desktop is otherwise slower and capped lower); your desktop's mode comes back when the game ends.",
+              games: [.iw6x]),
+        Patch(key: "IW6X_ASYNC", title: "Background shader compilation",
+              info: "New shaders are compiled in the background instead of stopping the frame (fewer hitches the first time an effect or map loads).",
+              games: [.iw6x]),
+        Patch(key: "IW6X_FRAME_PACING", title: "Frame pacing",
+              info: "DXMT spaces frames evenly at the frame-rate cap (your display's refresh rate by default).",
+              games: [.iw6x]),
+        // S1X Client (Advanced Warfare via CB Launcher)
+        Patch(key: "S1X_HWBP64", title: "Online sign-in fix (Rosetta HW breakpoints)",
+              info: "Emulates 64-bit hardware execution breakpoints under Rosetta 2 so Advanced Warfare Online Play finishes connecting instead of hanging.",
+              games: [.s1x]),
+        Patch(key: "S1X_DXMT_FIX", title: "Advanced Warfare's DXMT fixes",
+              info: "Advanced Warfare creates depth-only tessellation pipelines that abort stock DXMT. Siliconium's unified DXMT carries the tessellation translator fix, and this switch adds the mesh-pipeline Direct3D 11 DLL fix for S1X. Turn off only for testing.",
+              games: [.s1x]),
+        Patch(key: "S1X_NETSTATE", title: "Cached network state fix (MP/Zombies)",
+              info: "Caches Wine's InternetGetConnectedState calls instead of enumerating all Mac network adapters every frame, eliminating periodic stalls in Multiplayer, Exo Zombies, and Exo Survival.",
+              games: [.s1x]),
+        Patch(key: "S1X_SCREEN", title: "Fit the display",
+              info: "Every start: sets Advanced Warfare to fullscreen at your display's size and held refresh rate in players2/config.cfg and players2/config_mp.cfg. Off: the game keeps what it saved.",
+              games: [.s1x]),
+        Patch(key: "S1X_DISPLAY_MODE", title: "Native display mode in fullscreen",
+              info: "While Advanced Warfare runs, the display uses a 1x mode of your desktop's size at its best refresh rate (a scaled HiDPI desktop is otherwise slower and capped lower); your desktop's mode comes back when the game ends.",
+              games: [.s1x]),
+        Patch(key: "S1X_ASYNC", title: "Background shader compilation",
+              info: "New shaders are compiled in the background instead of stopping the frame (fewer hitches the first time an effect or map loads).",
+              games: [.s1x]),
+        Patch(key: "S1X_FRAME_PACING", title: "Frame pacing",
+              info: "DXMT spaces frames evenly at the frame-rate cap (your display's refresh rate by default).",
+              games: [.s1x]),
         // IW7-Mod
         Patch(key: "IW7MOD_DXMT_FIX", title: "Infinite Warfare's DXMT fixes",
               info: "Infinite Warfare creates depth-only tessellation pipelines that aborted stock DXMT during shader preload. Siliconium's unified DXMT already carries the tessellation translator fix, and this switch adds the mesh-pipeline Direct3D 11 DLL fix for Infinite Warfare. Turn off only for testing.",

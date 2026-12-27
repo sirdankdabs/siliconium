@@ -36,8 +36,10 @@ struct GameWindowTarget {
         case .steam: .init(executable: "steam.exe", startsOutsideScript: true)
         case .battlenet: .init(executable: "Battle.net.exe", startsOutsideScript: true)
         case .cod4x: .init(executable: "iw3mp.exe")
-        // IW7-Mod maps the game into its own process (iw7-mod.exe), which
-        // opens the game's exclusive-fullscreen window (as Steam's iw7_ship.exe)
+        // CBServers clients map the game into their own 64-bit process, which
+        // opens the game's fullscreen window directly under DXMT
+        case .iw6x: .init(executable: "iw6x.exe", acceptsFullscreenWindows: true)
+        case .s1x: .init(executable: "s1x.exe", acceptsFullscreenWindows: true)
         case .iw7mod: .init(executable: "iw7-mod.exe", acceptsFullscreenWindows: true)
         case .horizonmw: .init(executable: "hmw-mod.exe", acceptsFullscreenWindows: true)
         case .iw8mod: .init(executable: "ModernWarfare.exe", isIW8: true, acceptsFullscreenWindows: true, acceptsRaisedWindows: true)

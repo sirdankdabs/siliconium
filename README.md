@@ -53,7 +53,7 @@
 
 **Classic games.** Call of Duty and United Offensive use GLDirect with mtld3d. The engine accelerates x87 instructions on ARM through [x87sidecar](https://github.com/athei/x87sidecar), uses SIMD audio mixing for 32-bit games and caches shaders. Earlier engine tests measured 7.1× faster mixing under a 24-voice load and about four seconds saved by starting Wine early.
 
-**Community clients.** Link a Steam installation to CoD4X, IW4X, BOIII, IW7-Mod or Horizon MW. CoD4X, COD1Plus, IW7-Mod and Horizon MW can use APFS clones on the same volume to keep changes separate from Steam’s files. Options vary by game and include Bot Warfare, Clean Ops, T7 Patch, Shield and H2-Mod.
+**Community clients.** Link a Steam installation to CoD4X, IW4X, BOIII, IW7-Mod or Horizon MW, or download Ghosts (IW6X) and Advanced Warfare (S1X Client) through CB Launcher and link their standalone game folders. CoD4X, COD1Plus, IW7-Mod and Horizon MW can use APFS clones on the same volume to keep changes separate from Steam’s files. Options vary by game and include Bot Warfare, Clean Ops, T7 Patch, Shield and H2-Mod.
 
 **Shortcuts.** In a game’s menu, choose **Create App Shortcut…** for the Dock or Spotlight, or **Copy Launch Link** for Apple Shortcuts. For example, `siliconium://play/plutonium/bo2/zombies` opens Black Ops II Zombies. Use **⇧⌘3**, **⇧⌘4** or **⇧⌘5** for screenshots and recording.
 
@@ -97,6 +97,8 @@ Choose the full installation folder. Use these files to identify it.
 | Modern Warfare 3 (Plutonium IW5) | **32-bit** copy with `main/` (`iw_00.iwd`…), `zone/`, `mss32.dll` |
 | Modern Warfare 2 (IW4X) | `main/`, `zone/` *(Siliconium fetches `iw4x-launcher.exe`)* |
 | Call of Duty 4 (CoD4X) | `iw3mp.exe`, `main/`, `zone/` |
+| Ghosts (IW6X) | Standalone folder downloaded via CB Launcher (`iw6mp64_ship.exe` or `iw6sp64_ship.exe`, not a Steam Library folder) |
+| Advanced Warfare (S1X Client) | Standalone folder downloaded via CB Launcher (`s1_mp64_ship.exe` or `s1_sp64_ship.exe`, not a Steam Library folder) |
 | Infinite Warfare (IW7-Mod) | `iw7_ship.exe`, `common.ff`, `main/` |
 | Modern Warfare Remastered (Horizon MW) | `h1_mp64_ship.exe`, `main/` or `zone/` *(HMW Launcher 2.x built in)* |
 | Modern Warfare 2019 (IW8-Mod) | `ModernWarfare.exe`, plus `_StartGame.bat` if required by your build. Obtain `version.dll` from the Nebula Discord server and place it next to `ModernWarfare.exe` (or in `~/Library/Application Support/Siliconium/iw8mod/version.dll`). More info in the [Siliconium Discord](https://discord.gg/4hpEXFqvNR). Siliconium installs missing copies of `Bots.gsc` and the in-game Bot Manager pause-menu addon (`LUIRoot.lua`) when you play. Requires macOS 27+ and a full local GPTK 4 import (with CrossArchitecture). |
@@ -156,8 +158,8 @@ To enable CrossArch on macOS 27+, import the full GPTK 4 disk image once in any 
 | **Black Ops** (2010) | Plutonium T5 · Steam | **145–160** | Steam Multiplayer caps at about 91 FPS |
 | **Modern Warfare 3** (2011) | Plutonium IW5 · Steam · Offline | **148–160** | IW-Pad. Plutonium needs 32-bit files |
 | **Black Ops II** (2012) | Plutonium T6 · Steam · Offline | **158–160** | T6SP-Mod and Zombies Declassified |
-| **Ghosts** (2013) | Steam · Offline | **150–154** | Campaign only |
-| **Advanced Warfare** (2014) | Steam · Offline | **108** avg | Campaign only |
+| **Ghosts** (2013) | IW6X · Steam · Offline | **150–154** | Campaign, Multiplayer, Extinction and CB Launcher |
+| **Advanced Warfare** (2014) | S1X Client · Steam · Offline | **108** avg | Campaign, Multiplayer, Exo Zombies, Exo Survival and CB Launcher |
 | **Black Ops III** (2015) | BOIII / Ezz · Steam | **71–81** | 80% scale. Clean Ops, T7 Patch and Mod Tools |
 | **Infinite Warfare** (2016) | IW7-Mod · Steam | **55–70** | Zombies, CB Launcher and custom maps |
 | **Modern Warfare Remastered** (2016) | Horizon MW · Steam · Offline | **150–160** | Campaign, Multiplayer and HMW Launcher 2.x |
@@ -320,7 +322,7 @@ The build creates `dist/Siliconium.app`. Xcode 26 or later builds the [layered i
 
 **Clients and tools**
 
-**Plutonium**, **IW4X** (GPL-3.0), **CoD4X** ([cod4x.ovh](https://cod4x.ovh)), **Ezz / BOIII** ([boiii-free](https://github.com/Ezz-lol/boiii-free), built on momo5502's BOIII), **CBServers** ([IW7-Mod](https://github.com/CBServers/iw7-mod) & **CB Launcher**, fork of AuroraMod's IW7-Mod, GPL-3.0), **Horizon MW** ([horizonmw.org](https://horizonmw.org)), **H2-Mod** ([alicealys/h2-mod](https://github.com/alicealys/h2-mod), GPL-3.0), **IW8-Mod** & **T10-Mod** (Nebula), **T9-Mod** ([T9ModManager](https://github.com/FanaticSoftware/T9ModManager)), **Kronos** (Kronos Launcher for Black Ops 7), **SteamRE** ([DepotDownloader](https://github.com/SteamRE/DepotDownloader)).
+**Plutonium**, **IW4X** (GPL-3.0), **CoD4X** ([cod4x.ovh](https://cod4x.ovh)), **Ezz / BOIII** ([boiii-free](https://github.com/Ezz-lol/boiii-free), built on momo5502's BOIII), **CBServers** (**CB Launcher**, **IW6X**, **S1X Client**, and [IW7-Mod](https://github.com/CBServers/iw7-mod), fork of AuroraMod's IW7-Mod, GPL-3.0), **Horizon MW** ([horizonmw.org](https://horizonmw.org)), **H2-Mod** ([alicealys/h2-mod](https://github.com/alicealys/h2-mod), GPL-3.0), **IW8-Mod** & **T10-Mod** (Nebula), **T9-Mod** ([T9ModManager](https://github.com/FanaticSoftware/T9ModManager)), **Kronos** (Kronos Launcher for Black Ops 7), **SteamRE** ([DepotDownloader](https://github.com/SteamRE/DepotDownloader)).
 
 **Optional fixes**
 

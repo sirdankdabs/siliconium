@@ -46,12 +46,29 @@ struct LivePlayersTestRunner {
         check(LivePlayersParser.validatedConnectAddress("evil.example.com:27016") == nil,
               "non-IPv4 host rejected")
 
-        // 3. Map & mode formatting
+        // 3. Map & mode formatting (including Ghosts IW6X & Advanced Warfare S1X + horde disambiguation)
+        check(LivePlayersParser.supportedGames.contains(.iw6x) && LivePlayersParser.supportedGames.contains(.s1x),
+              "supportedGames includes .iw6x and .s1x")
         check(LivePlayersParser.prettyMapName("zm_zod") == "Shadows of Evil", "BO3 zm_zod map name")
         check(LivePlayersParser.prettyMapName("mp_nuketown_2020") == "Nuketown 2025", "BO2 nuketown map name")
+        check(LivePlayersParser.prettyMapName("mp_ca_rumble") == "Bayview", "Ghosts Bayview map name")
+        check(LivePlayersParser.prettyMapName("mp_dome_ns") == "Unearthed", "Ghosts Unearthed map name")
+        check(LivePlayersParser.prettyMapName("mp_favela_iw6") == "Favela", "Ghosts Favela map name")
+        check(LivePlayersParser.prettyMapName("mp_alien_dlc3") == "Awakening", "Ghosts Extinction Awakening map name")
+        check(LivePlayersParser.prettyMapName("mp_lab2") == "Bio Lab", "AW Bio Lab map name")
+        check(LivePlayersParser.prettyMapName("mp_highrise2") == "Skyrise", "AW Skyrise map name")
+        check(LivePlayersParser.prettyMapName("mp_prison_z") == "Riot (Exo Survival)", "AW Riot Exo Survival map name")
+        check(LivePlayersParser.prettyMapName("mp_zombie_lab") == "Outbreak", "AW Exo Zombies Outbreak map name")
         check(LivePlayersParser.prettyMapName("mp_custom_arena") == "Custom Arena", "fallback map name")
         check(LivePlayersParser.prettyModeName("war") == "Team Deathmatch", "war mode name")
         check(LivePlayersParser.prettyModeName("zclassic", isZombies: true) == "Zombies", "zclassic mode name")
+        check(LivePlayersParser.prettyModeName("horde", game: .iw6x) == "Safeguard", "Ghosts horde -> Safeguard")
+        check(LivePlayersParser.prettyModeName("horde", game: .s1x) == "Exo Survival", "AW horde -> Exo Survival")
+        check(LivePlayersParser.prettyModeName("aliens", isZombies: true, game: .iw6x) == "Extinction", "Ghosts aliens -> Extinction")
+        check(LivePlayersParser.prettyModeName("zombies", isZombies: true, game: .s1x) == "Exo Zombies", "AW zombies -> Exo Zombies")
+        check(LivePlayersParser.prettyModeName("sr") == "Search & Rescue", "Ghosts sr mode name")
+        check(LivePlayersParser.prettyModeName("twar") == "Momentum", "AW twar mode name")
+        check(LivePlayersParser.prettyModeName("hp") == "Hardpoint", "AW hp mode name")
 
         // 4. Plutonium official /api/servers parser (humans only, bots separate, MP vs ZM split, usernames)
         let plutoJSON = """
@@ -159,6 +176,8 @@ struct LivePlayersTestRunner {
               "byGame": {
                 "IW3": {"players": 160, "servers": 528},
                 "IW4": {"players": 54, "servers": 202},
+                "IW6": {"players": 18, "servers": 26},
+                "S1": {"players": 12, "servers": 17},
                 "HMW": {"players": 2, "servers": 32},
                 "T6": {"players": 101, "servers": 261},
                 "T6ZM": {"players": 114, "servers": 530}
@@ -173,6 +192,8 @@ struct LivePlayersTestRunner {
         }
         check(gsStats[.cod4x]?.totalPlayers == 160 && gsStats[.cod4x]?.serverCount == 528, "CoD4X stats")
         check(gsStats[.iw4]?.totalPlayers == 54 && gsStats[.iw4]?.serverCount == 202, "IW4X stats")
+        check(gsStats[.iw6x]?.totalPlayers == 18 && gsStats[.iw6x]?.serverCount == 26, "IW6X stats")
+        check(gsStats[.s1x]?.totalPlayers == 12 && gsStats[.s1x]?.serverCount == 17, "S1X stats")
         check(gsStats[.horizonmw]?.totalPlayers == 2 && gsStats[.horizonmw]?.serverCount == 32, "Horizon MW stats")
         check(gsStats[.bo2]?.totalPlayers == 215 && gsStats[.bo2]?.mpPlayers == 101 && gsStats[.bo2]?.zmPlayers == 114, "BO2 fallback stats")
 
@@ -202,6 +223,227 @@ struct LivePlayersTestRunner {
         }
         check(gsList.total == 12 && !gsList.hasMore && gsList.servers.count == 1, "GS list count")
         check(gsList.servers[0].name == "ARN - BEST MAPS - TDM" && gsList.servers[0].countryCode == "FR", "GS server fields")
+
+        // 5b. GameServe.rs IW6 & S1 known-map/mode priority over ugly display strings + custom map display fallback
+        let iw6GSListJSON = """
+        {
+          "success": true,
+          "data": {
+            "servers": [
+              {
+                "id": "iw6:1",
+                "name": "^2CB ^7Ghosts Safeguard",
+                "address": "198.51.100.10:27016",
+                "players": {"current": 6, "max": 12, "bots": 0},
+                "map": {"raw": "mp_ca_rumble", "display": "Ca Rumble"},
+                "mode": {"raw": "horde", "display": "HORDE"},
+                "game": {"id": "IW6"},
+                "location": {"countryCode": "us"},
+                "isZombies": false
+              },
+              {
+                "id": "iw6:2",
+                "name": "Extinction Squad",
+                "address": "198.51.100.11:27017",
+                "players": {"current": 4, "max": 4, "bots": 0},
+                "map": {"raw": "mp_alien_dlc3", "display": "Alien Dlc3"},
+                "mode": {"raw": "aliens", "display": "ALIENS"},
+                "game": {"id": "IW6"},
+                "location": {"countryCode": "de"},
+                "isZombies": false
+              },
+              {
+                "id": "iw6:3",
+                "name": "Custom Arena",
+                "address": "198.51.100.12:27018",
+                "players": {"current": 2, "max": 18, "bots": 0},
+                "map": {"raw": "mp_custom_unknown", "display": "Custom Map Display"},
+                "mode": {"raw": "war", "display": "TDM"},
+                "game": {"id": "IW6"},
+                "location": {"countryCode": "gb"},
+                "isZombies": false
+              }
+            ],
+            "pagination": {"total": 3, "hasMore": false}
+          }
+        }
+        """.data(using: .utf8)!
+        guard let iw6GSList = LivePlayersParser.parseGameServersList(iw6GSListJSON, game: .iw6x) else {
+            check(false, "parseGameServersList IW6 returned nil")
+            return
+        }
+        check(iw6GSList.servers[0].map == "Bayview" && iw6GSList.servers[0].mode == "Safeguard" && !iw6GSList.servers[0].isZombies,
+              "IW6 known map overrides ugly display + horde -> Safeguard")
+        check(iw6GSList.servers[1].map == "Awakening" && iw6GSList.servers[1].mode == "Extinction" && iw6GSList.servers[1].isZombies,
+              "IW6 Extinction map + mode + isZombies")
+        check(iw6GSList.servers[2].map == "Custom Map Display" && iw6GSList.servers[2].mode == "Team Deathmatch",
+              "IW6 preserves custom map display while normalizing known mode")
+
+        let s1GSListJSON = """
+        {
+          "success": true,
+          "data": {
+            "servers": [
+              {
+                "id": "s1:1",
+                "name": "^3CB ^7Exo Survival",
+                "address": "203.0.113.20:27016",
+                "players": {"current": 4, "max": 4, "bots": 0},
+                "map": {"raw": "mp_highrise2", "display": "Highrise2"},
+                "mode": {"raw": "horde", "display": "HORDE"},
+                "game": {"id": "S1"},
+                "location": {"countryCode": "us"},
+                "isZombies": false
+              },
+              {
+                "id": "s1:2",
+                "name": "Exo Zombies",
+                "address": "203.0.113.21:27017",
+                "players": {"current": 3, "max": 4, "bots": 0},
+                "map": {"raw": "mp_zombie_lab", "display": "Zombie Lab"},
+                "mode": {"raw": "zombies", "display": "ZOMBIES"},
+                "game": {"id": "S1"},
+                "location": {"countryCode": "fr"},
+                "isZombies": false
+              }
+            ],
+            "pagination": {"total": 2, "hasMore": false}
+          }
+        }
+        """.data(using: .utf8)!
+        guard let s1GSList = LivePlayersParser.parseGameServersList(s1GSListJSON, game: .s1x) else {
+            check(false, "parseGameServersList S1 returned nil")
+            return
+        }
+        check(s1GSList.servers[0].map == "Skyrise" && s1GSList.servers[0].mode == "Exo Survival",
+              "S1 known map overrides ugly display + horde -> Exo Survival")
+        check(s1GSList.servers[1].map == "Outbreak" && s1GSList.servers[1].mode == "Exo Zombies" && s1GSList.servers[1].isZombies,
+              "S1 Exo Zombies map + mode + isZombies")
+
+        // 5c. CBServers API fallback parsers (player-counts + servers for iw6x and s1x)
+        let cbCountsJSON = """
+        {
+          "games": {
+            "iw6x": {"players": 14, "servers": 25},
+            "s1x": {"players": 9, "servers": 16},
+            "iw7-mod": {"players": 5, "servers": 8}
+          },
+          "fetchedAt": "2026-12-27T00:00:00Z"
+        }
+        """.data(using: .utf8)!
+        guard let cbCounts = LivePlayersParser.parseCBServersCounts(cbCountsJSON) else {
+            check(false, "parseCBServersCounts returned nil")
+            return
+        }
+        check(cbCounts[.iw6x]?.totalPlayers == 14 && cbCounts[.iw6x]?.serverCount == 25 && cbCounts[.iw6x]?.sourceLabel == "CBServers",
+              "CBServers iw6x counts")
+        check(cbCounts[.s1x]?.totalPlayers == 9 && cbCounts[.s1x]?.serverCount == 16 && cbCounts[.s1x]?.sourceLabel == "CBServers",
+              "CBServers s1x counts")
+
+        let cbIW6ServersJSON = """
+        {
+          "servers": [
+            {
+              "id": "198.51.100.30:27016",
+              "name": "^5CB ^7Empty Server",
+              "map": "Dome Ns",
+              "mode": "mp",
+              "gametype": "horde",
+              "players": 0,
+              "maxPlayers": 12,
+              "bots": 0,
+              "country": "us"
+            },
+            {
+              "id": "198.51.100.31:27017",
+              "name": "^1CB ^7Extinction",
+              "map": "Alien Dlc3",
+              "mode": "mp",
+              "gametype": "aliens",
+              "players": 4,
+              "maxPlayers": 4,
+              "bots": 0,
+              "country": "nl"
+            },
+            {
+              "id": "198.51.100.32:27018",
+              "name": "^2CB ^7Bayview TDM",
+              "map": "Ca Rumble",
+              "mode": "mp",
+              "gametype": "war",
+              "players": 2,
+              "maxPlayers": 12,
+              "bots": 0,
+              "country": "de"
+            }
+          ],
+          "fetchedAt": "2026-12-27T00:00:00Z"
+        }
+        """.data(using: .utf8)!
+        guard let cbIW6List = LivePlayersParser.parseCBServersList(cbIW6ServersJSON, game: .iw6x) else {
+            check(false, "parseCBServersList IW6X returned nil")
+            return
+        }
+        check(cbIW6List.count == 3 && cbIW6List[0].players == 4 && cbIW6List[0].map == "Awakening"
+              && cbIW6List[0].mode == "Extinction" && cbIW6List[0].isZombies && cbIW6List[0].countryCode == "NL",
+              "CBServers IW6X live Alien Dlc3 -> Awakening + Extinction + isZombies")
+        check(cbIW6List[1].map == "Bayview" && cbIW6List[1].mode == "Team Deathmatch" && cbIW6List[1].countryCode == "DE",
+              "CBServers IW6X live Ca Rumble -> Bayview")
+        check(cbIW6List[2].address == "198.51.100.30:27016" && cbIW6List[2].map == "Unearthed"
+              && cbIW6List[2].mode == "Safeguard" && cbIW6List[2].countryCode == "US",
+              "CBServers IW6X live Dome Ns -> Unearthed + Safeguard")
+
+        let cbS1ServersJSON = """
+        {
+          "servers": [
+            {
+              "id": "203.0.113.40:27016",
+              "name": "^3CB ^7AW Survival",
+              "map": "Lab2",
+              "mode": "mp",
+              "gametype": "horde",
+              "players": 3,
+              "maxPlayers": 4,
+              "bots": 0,
+              "country": "ca"
+            },
+            {
+              "id": "203.0.113.41:27017",
+              "name": "^3CB ^7AW Defender",
+              "map": "Laser2",
+              "mode": "mp",
+              "gametype": "war",
+              "players": 2,
+              "maxPlayers": 12,
+              "bots": 0,
+              "country": "us"
+            },
+            {
+              "id": "203.0.113.42:27018",
+              "name": "^3CB ^7Exo Zombies",
+              "map": "Zombie Brg",
+              "mode": "mp",
+              "gametype": "zombies",
+              "players": 1,
+              "maxPlayers": 4,
+              "bots": 0,
+              "country": "gb"
+            }
+          ],
+          "fetchedAt": "2026-12-27T00:00:00Z"
+        }
+        """.data(using: .utf8)!
+        guard let cbS1List = LivePlayersParser.parseCBServersList(cbS1ServersJSON, game: .s1x) else {
+            check(false, "parseCBServersList S1X returned nil")
+            return
+        }
+        check(cbS1List.count == 3 && cbS1List[0].map == "Bio Lab" && cbS1List[0].mode == "Exo Survival"
+              && cbS1List[0].countryCode == "CA",
+              "CBServers S1X live Lab2 -> Bio Lab + Exo Survival")
+        check(cbS1List[1].map == "Defender" && cbS1List[1].mode == "Team Deathmatch",
+              "CBServers S1X live Laser2 -> Defender")
+        check(cbS1List[2].map == "Infection" && cbS1List[2].mode == "Exo Zombies" && cbS1List[2].isZombies,
+              "CBServers S1X live Zombie Brg -> Infection + isZombies")
 
         let gsPlutoJSON = """
         {

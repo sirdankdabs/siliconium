@@ -881,4 +881,90 @@ chmod 755 "$base_dir/lib/wine/aarch64-windows"
 chmod 644 "$base_dir/lib/wine/aarch64-windows/shell32.dll"
 ok "Engine vs Prefix separation, symlinked CrossArch base non-double-counting, and crossarch-base protection pass"
 
+echo "==> 13. IW6X (Ghosts) & S1X Client (Advanced Warfare) classification, active-game guard, and shared CB Launcher cache"
+t13_home="$tmp/t13-user"
+t13_sil="$t13_home/Library/Application Support/Siliconium"
+t13_cache="$tmp/t13-darwin-C"
+t13_temp="$tmp/t13-darwin-T"
+t13_games="$tmp/t13-games"
+mkdir -p "$t13_home/.Trash" "$t13_sil/cache" "$t13_sil/logs" "$t13_cache" "$t13_temp" \
+         "$t13_games/Ghosts" "$t13_games/AW"
+: > "$t13_games/Ghosts/iw6mp64_ship.exe"
+: > "$t13_games/AW/s1_mp64_ship.exe"
+cat > "$t13_sil/settings.conf" <<EOF
+IW6X_DIR=$t13_games/Ghosts
+IW6X_TUNE=1
+S1X_DIR=$t13_games/AW
+S1X_DXMT_FIX=1
+EOF
+make_blob "$t13_cache/dxmt/iw6x.exe/shaders_320.db" 40
+make_blob "$t13_cache/dxmt/s1x.exe/airconv-aw5/shaders_320.db" 48
+make_blob "$t13_cache/dxmt/cb-launcher.exe/shaders_320.db" 32
+make_blob "$t13_sil/logs/iw6x.log" 16
+make_blob "$t13_sil/logs/s1x.log" 16
+
+run_t13() {
+  env HOME="$t13_home" SIL_HOME="$t13_sil" \
+      SIL_DARWIN_CACHE_DIR="$t13_cache" SIL_DARWIN_TEMP_DIR="$t13_temp" \
+      SIL_TEST_MODE=1 SIL_STORAGE_TEST_OS_BUILD="26C62" \
+      SIL_STORAGE_TEST_ACTIVE_GAMES="${TEST_ACTIVE_GAMES:-none}" \
+      bash "$kit/storage-cleanup.sh" "$@"
+}
+
+t13_scan=$(run_t13 --scan --json)
+/usr/bin/python3 - "$t13_scan" "$kit/tools/storage-cleanup.py" <<'PY'
+import importlib.util, json, sys
+rep = json.loads(sys.argv[1])
+spec = importlib.util.spec_from_file_location("sc", sys.argv[2])
+sc = importlib.util.module_from_spec(spec)
+sys.modules["sc"] = sc
+spec.loader.exec_module(sc)
+
+assert sc.canonical_game_id("iw6x") == "ghosts"
+assert sc.canonical_game_id("s1x") == "aw"
+assert sc.ACTIVE_GAME_EXE_RE.search("C:\\ghosts\\iw6x.exe -multiplayer")
+assert sc.ACTIVE_GAME_EXE_RE.search("C:\\aw\\s1x.exe -zombies")
+
+games = {g["id"]: g for g in rep["games"]}
+items = {i["name"]: i for i in rep["items"]}
+assert games["ghosts"]["configured"] is True
+assert games["aw"]["configured"] is True
+assert items["dxmt/iw6x.exe"]["game_id"] == "ghosts"
+assert items["dxmt/iw6x.exe"]["is_orphan"] is False
+assert items["dxmt/s1x.exe"]["game_id"] == "aw"
+assert items["dxmt/s1x.exe"]["is_orphan"] is False
+# Shared CB Launcher cache stays non-orphan when Ghosts/AW are configured without IW7-Mod
+assert items["dxmt/cb-launcher.exe"]["game_id"] is None
+assert items["dxmt/cb-launcher.exe"]["is_orphan"] is False
+assert items["logs/iw6x.log"]["game_id"] == "ghosts"
+assert items["logs/s1x.log"]["game_id"] == "aw"
+PY
+
+# Active-game guard blocks clean when iw6x.exe or s1x.exe is running
+for active_exe in iw6x.exe s1x.exe; do
+  set +e
+  t13_blk=$(TEST_ACTIVE_GAMES="$active_exe" run_t13 --clean --scope shaders --json)
+  t13_rc=$?
+  set -e
+  [ "$t13_rc" -eq 2 ] || fail "Expected exit 2 when $active_exe is running, got $t13_rc"
+  /usr/bin/python3 - "$t13_blk" "$active_exe" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["blocked"] is True and sys.argv[2] in res["active_games"]
+PY
+done
+
+# Per-game --from-uninstall alias sweeps remove only the target client's DXMT cache
+run_t13 --clean --scope shaders --game iw6x --from-uninstall --json >/dev/null
+assert_gone "$t13_cache/dxmt/iw6x.exe"
+assert_exists "$t13_cache/dxmt/s1x.exe/airconv-aw5/shaders_320.db"
+assert_exists "$t13_cache/dxmt/cb-launcher.exe/shaders_320.db"
+assert_exists "$t13_games/Ghosts/iw6mp64_ship.exe"
+
+run_t13 --clean --scope shaders --game s1x --from-uninstall --json >/dev/null
+assert_gone "$t13_cache/dxmt/s1x.exe"
+assert_exists "$t13_cache/dxmt/cb-launcher.exe/shaders_320.db"
+assert_exists "$t13_games/AW/s1_mp64_ship.exe"
+ok "IW6X/S1X canonical aliases, DXMT caches, shared CB Launcher cache, logs, and active-game guard pass"
+
 echo "ALL $pass_count STORAGE CLEANUP TESTS PASSED"

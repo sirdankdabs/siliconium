@@ -20,6 +20,9 @@ if grep -Fq "*e != '0'" "$src/dlls/ntdll/unix/thread.c"; then
   exit 1
 fi
 grep -Fq 'if (machine != X87_MACHINE_I386)' "$src/dlls/ntdll/unix/x87sidecar.c"
+grep -Fq 'SIL_HWBP64' "$src/dlls/ntdll/unix/hwbp64.c"
+grep -Fq "sil_hwbp64_en = (e && *e == '1') ? 1 : 0;" "$src/dlls/ntdll/unix/hwbp64.c"
+grep -Fq 'sil_hwbp64_handle_segv' "$src/dlls/ntdll/unix/signal_x86_64.c"
 grep -Fq SIL_BATCH_SDL_STICKS "$src/dlls/winebus.sys/bus_sdl.c"
 grep -Fq SIL_COREAUDIO_HAL_PERIOD "$src/dlls/winecoreaudio.drv/coreaudio.c"
 grep -Fq SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED "$src/dlls/winemac.drv/cocoa_app.m"

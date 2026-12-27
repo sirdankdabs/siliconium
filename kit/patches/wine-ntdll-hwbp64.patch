@@ -1,0 +1,1626 @@
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -55,6 +55,7 @@
+ 	unix/loadorder.c \
+ 	unix/process.c \
+ 	unix/registry.c \
++	unix/hwbp64.c \
+ 	unix/rosetta.c \
+ 	unix/security.c \
+ 	unix/serial.c \
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -221,8 +221,23 @@
+ #ifdef __x86_64__
+ extern void rosetta_init_hot_pages(void);
+ extern void rosetta_clear_hot_pages( const void *base, size_t size );
++#ifdef __x86_64__
++extern BOOL sil_hwbp64_enabled(void);
++extern BOOL sil_hwbp64_has_armed_pages(void);
++extern void sil_hwbp64_mprotect_post( const void *base, size_t size, int unix_prot );
++extern void sil_hwbp64_clear_range( const void *base, size_t size );
++extern void sil_hwbp64_note_resume( const CONTEXT *ctx, DWORD flags );
++extern BOOL sil_hwbp64_set_context( HANDLE handle, const CONTEXT *ctx, DWORD flags );
++extern BOOL sil_hwbp64_get_context( HANDLE handle, CONTEXT *ctx );
++extern void sil_hwbp64_fill_self_dr( CONTEXT *ctx );
++extern void sil_hwbp64_thread_exit(void);
++extern int  sil_hwbp64_handle_segv( ULONG64 *rip_ptr, ULONG64 fault_addr, ULONG64 *eflags,
++                                    BOOL is_pageflt, BOOL is_64bit, ULONG64 dr_out[6] );
++extern BOOL sil_hwbp64_handle_trap( ULONG64 *eflags, ULONG64 rsp, BOOL is_trctrap );
++extern int  virtual_get_page_unix_prot( void *addr );
+ #endif
+ #endif
++#endif
+ extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info, const char *image_path );
+ extern NTSTATUS load_builtin( const struct pe_image_info *image_info, UNICODE_STRING *nt_name,
+                               ANSI_STRING *exp_name, USHORT machine, SECTION_IMAGE_INFORMATION *info,
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1713,6 +1713,7 @@
+     {
+ #if defined(__APPLE__) && defined(__x86_64__)
+         rosetta_clear_hot_pages( orig_start, orig_size );
++        sil_hwbp64_clear_range( orig_start, orig_size );
+ #endif
+         return;
+     }
+@@ -1745,6 +1746,7 @@
+     munmap( start, (char *)end - (char *)start );
+ #if defined(__APPLE__) && defined(__x86_64__)
+     rosetta_clear_hot_pages( orig_start, orig_size );
++    sil_hwbp64_clear_range( orig_start, orig_size );
+ #endif
+ }
+ 
+@@ -1946,18 +1948,42 @@
+  */
+ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
+ {
++    int ret;
+     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
+     {
+         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
+-        if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
++        if (!mprotect( base, size, unix_prot | PROT_EXEC ))
++        {
++#if defined(__APPLE__) && defined(__x86_64__)
++            sil_hwbp64_mprotect_post( base, size, unix_prot | PROT_EXEC );
++#endif
++            return 0;
++        }
+         /* exec + write may legitimately fail, in that case fall back to write only */
+         if (!(unix_prot & PROT_WRITE)) return -1;
+     }
+ 
+-    return mprotect( base, size, unix_prot );
++    ret = mprotect( base, size, unix_prot );
++#if defined(__APPLE__) && defined(__x86_64__)
++    if (!ret) sil_hwbp64_mprotect_post( base, size, unix_prot );
++#endif
++    return ret;
+ }
+ 
++#if defined(__APPLE__) && defined(__x86_64__)
++int virtual_get_page_unix_prot( void *addr )
++{
++    sigset_t sigset;
++    BYTE vprot;
+ 
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    vprot = get_host_page_vprot( ROUND_ADDR( addr, host_page_mask ));
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return get_unix_prot( vprot );
++}
++#endif
++
++
+ /***********************************************************************
+  *           mprotect_range
+  *
+@@ -2493,6 +2519,7 @@
+     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
+ #if defined(__APPLE__) && defined(__x86_64__)
+     rosetta_clear_hot_pages( base, size );
++    sil_hwbp64_clear_range( base, size );
+ #endif
+     set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
+     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1539,6 +1539,10 @@
+     TEB *teb;
+ 
+     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
++
++#if defined(__APPLE__) && defined(__x86_64__)
++    sil_hwbp64_thread_exit();
++#endif
+ 
+     if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );
+ 
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -994,6 +994,9 @@
+     context->Dr3    = amd64_thread_data()->dr3;
+     context->Dr6    = amd64_thread_data()->dr6;
+     context->Dr7    = amd64_thread_data()->dr7;
++#ifdef __APPLE__
++    sil_hwbp64_fill_self_dr( context );
++#endif
+     if (FPU_sig(sigcontext))
+     {
+         XSAVE_AREA_HEADER *xs;
+@@ -1133,6 +1136,34 @@
+     }
+     else flags &= ~CONTEXT_XSTATE;
+ 
++#ifdef __APPLE__
++    if (self) sil_hwbp64_note_resume( context, flags );
++    if (sil_hwbp64_set_context( handle, context, flags ))
++    {
++        if (handle == GetCurrentThread())
++        {
++            amd64_thread_data()->dr0 = context->Dr0;
++            amd64_thread_data()->dr1 = context->Dr1;
++            amd64_thread_data()->dr2 = context->Dr2;
++            amd64_thread_data()->dr3 = context->Dr3;
++            amd64_thread_data()->dr6 = context->Dr6;
++            amd64_thread_data()->dr7 = context->Dr7;
++        }
++        flags &= ~CONTEXT_DEBUG_REGISTERS;
++        if (!self)
++        {
++            if (!flags) return STATUS_SUCCESS;
++            {
++                CONTEXT copy = *context;
++                copy.ContextFlags &= ~CONTEXT_DEBUG_REGISTERS;
++                ret = set_thread_context( handle, &copy, &self, IMAGE_FILE_MACHINE_AMD64 );
++                if (ret || !self) return ret;
++            }
++        }
++    }
++    else
++#endif
++    {
+     /* debug registers require a server call */
+     if (self && (flags & CONTEXT_DEBUG_REGISTERS))
+         self = (amd64_thread_data()->dr0 == context->Dr0 &&
+@@ -1164,6 +1195,7 @@
+             amd64_thread_data()->dr7 = context->Dr7;
+         }
+     }
++    }
+ 
+     if (flags & CONTEXT_INTEGER)
+     {
+@@ -1221,12 +1253,33 @@
+     DWORD needed_flags = context->ContextFlags & ~CONTEXT_AMD64;
+     BOOL self = (handle == GetCurrentThread());
+ 
++#ifdef __APPLE__
++    BOOL hwbp64_got_dr = FALSE;
++    if ((needed_flags & CONTEXT_DEBUG_REGISTERS) && sil_hwbp64_get_context( handle, context ))
++    {
++        hwbp64_got_dr = TRUE;
++        needed_flags &= ~CONTEXT_DEBUG_REGISTERS;
++        if (!needed_flags)
++        {
++            set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
++            return STATUS_SUCCESS;
++        }
++    }
++#endif
++
+     /* debug registers require a server call */
+     if (needed_flags & CONTEXT_DEBUG_REGISTERS) self = FALSE;
+ 
+     if (!self)
+     {
+-        NTSTATUS ret = get_thread_context( handle, context, &self, IMAGE_FILE_MACHINE_AMD64 );
++        NTSTATUS ret;
++#ifdef __APPLE__
++        if (hwbp64_got_dr) context->ContextFlags &= ~CONTEXT_DEBUG_REGISTERS;
++#endif
++        ret = get_thread_context( handle, context, &self, IMAGE_FILE_MACHINE_AMD64 );
++#ifdef __APPLE__
++        if (!ret && hwbp64_got_dr) sil_hwbp64_get_context( handle, context );
++#endif
+         if (ret || !self) return ret;
+     }
+ 
+@@ -2575,6 +2628,38 @@
+     EXCEPTION_RECORD rec = { 0 };
+     struct xcontext context;
+ 
++#ifdef __APPLE__
++    {
++        ULONG64 dr_hit[6];
++        ULONG64 rip_val = RIP_sig(ucontext);
++        ULONG64 efl = EFL_sig(ucontext);
++        int hwbp_rc = sil_hwbp64_handle_segv( &rip_val, (ULONG64)siginfo->si_addr, &efl,
++                                              TRAP_sig(ucontext) == TRAP_x86_PAGEFLT,
++                                              CS_sig(ucontext) == cs64_sel, dr_hit );
++        RIP_sig(ucontext) = rip_val;
++        EFL_sig(ucontext) = efl;
++        if (hwbp_rc == 1)
++        {
++            leave_handler( ucontext );
++            return;
++        }
++        if (hwbp_rc == 2)
++        {
++            amd64_thread_data()->dr0 = dr_hit[0];
++            amd64_thread_data()->dr1 = dr_hit[1];
++            amd64_thread_data()->dr2 = dr_hit[2];
++            amd64_thread_data()->dr3 = dr_hit[3];
++            amd64_thread_data()->dr6 = dr_hit[4];
++            amd64_thread_data()->dr7 = dr_hit[5];
++            rec.ExceptionCode = EXCEPTION_SINGLE_STEP;
++            rec.ExceptionAddress = (void *)RIP_sig(ucontext);
++            save_context( &context, ucontext );
++            setup_raise_exception( ucontext, &rec, &context );
++            return;
++        }
++    }
++#endif
++
+     rec.ExceptionAddress = (void *)RIP_sig(ucontext);
+     save_context( &context, ucontext );
+ 
+@@ -3107,6 +3192,18 @@
+     struct xcontext context;
+ 
+     if (handle_syscall_trap( ucontext, siginfo )) return;
++#ifdef __APPLE__
++    {
++        ULONG64 efl = EFL_sig(ucontext);
++        if (sil_hwbp64_handle_trap( &efl, RSP_sig(ucontext), TRAP_sig(ucontext) == TRAP_x86_TRCTRAP ))
++        {
++            EFL_sig(ucontext) = efl;
++            leave_handler( ucontext );
++            return;
++        }
++        EFL_sig(ucontext) = efl;
++    }
++#endif
+     if (TRAP_sig(ucontext) == TRAP_x86_BPTFLT && bo_bp_trap( ucontext )) return;
+ 
+     rec.ExceptionAddress = (void *)RIP_sig(ucontext);
+--- /dev/null
++++ b/dlls/ntdll/unix/hwbp64.c
+@@ -0,0 +1,1355 @@
++/*
++ * 64-bit hardware execution breakpoint emulation (DR0-DR3) under Rosetta 2
++ *
++ * Rosetta 2 does not implement x86-64 hardware debug registers (DR0-DR7);
++ * Wine's CW HACK 22131 returns STATUS_SUCCESS without persisting the values
++ * or raising EXCEPTION_SINGLE_STEP. Arxan-protected 64-bit Call of Duty
++ * multiplayer binaries (Ghosts, Advanced Warfare) rely on DR0-DR3 execution
++ * breakpoints during Demonware online authentication while continuously
++ * checksumming their .text pages (so writing 0xCC into guest code fails).
++ *
++ * Opt-in via SIL_HWBP64=1 (OFF by default). Emulates per-thread DR0-DR3
++ * execution breakpoints (both self and cross-thread NtSetContextThread /
++ * NtGetContextThread) with ZERO writes to guest memory by stripping only
++ * PROT_EXEC from the host 4 KB page via mprotect() while leaving PROT_READ
++ * intact (so Arxan .text integrity reads succeed without faulting) and Wine's
++ * internal vprot unchanged (so VirtualQuery still sees PAGE_EXECUTE_READ).
++ *
++ * Non-breakpoint neighbor instructions sharing an armed 4 KB page are
++ * accelerated via a conservative per-page shadow basic-block trampoline cache
++ * (allocated within +/-1.8 GB so RIP-relative operands and intra-page loops
++ * run at full native Rosetta speed with zero mprotect toggling and zero guest
++ * memory writes), falling back seamlessly to exact RFLAGS.TF single-stepping
++ * for any non-whitelisted opcode or breakpoint RF resume.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#if defined(__APPLE__) && defined(__x86_64__)
++
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "unix_private.h"
++#include "wine/debug.h"
++
++WINE_DECLARE_DEBUG_CHANNEL(seh);
++
++#define SIL_HWBP64_MAX_THREADS 512
++#define SIL_HWBP64_MAX_PAGES   64
++#define SIL_HWBP64_PAGE_MASK   0xfffULL
++#define SIL_HWBP64_PAGE_SIZE   0x1000UL
++#define SIL_HWBP64_EFLAGS_TF   0x100ULL
++#define SIL_HWBP64_EFLAGS_RF   0x10000ULL
++#define SIL_HWBP64_SLAB_SIZE   (64 * 1024UL)
++#define SIL_HWBP64_MAX_INSNS   64
++
++struct sil_hwbp64_thread
++{
++    DWORD   tid;      /* 0 = free */
++    ULONG64 dr[4];
++    ULONG64 dr6;
++    ULONG64 dr7;
++};
++
++struct sil_hwbp64_page
++{
++    ULONG64  page;       /* page-aligned VA, 0 = free */
++    LONG     refs;       /* total enabled (thread, slot) exec BPs on this page */
++    LONG     step_count; /* threads currently single-stepping through this page */
++    int      orig_prot;  /* host unix prot without our PROT_EXEC strip */
++    BYTE    *slab;       /* executable shadow trampoline slab near this page */
++    size_t   slab_used;
++    ULONG64 *bb_map;     /* 4096 entries: guest page offset -> shadow VA (0 = none) */
++};
++
++static volatile int              sil_hwbp64_spin;
++static volatile LONG             sil_hwbp64_armed_pages;
++static struct sil_hwbp64_thread  sil_hwbp64_threads[SIL_HWBP64_MAX_THREADS];
++static struct sil_hwbp64_page    sil_hwbp64_pages[SIL_HWBP64_MAX_PAGES];
++
++static __thread ULONG64 tls_skip_rip;
++static __thread ULONG64 tls_step_page;
++static __thread int     tls_was_tf;
++static __thread int     tls_step_pushf;
++static __thread int     tls_step_popf;
++
++static int sil_hwbp64_en = -1;
++static int sil_hwbp64_lg = -1;
++static int sil_hwbp64_shadow_en = -1;
++static volatile LONG sil_hwbp64_log_sets;
++static volatile LONG sil_hwbp64_log_hits;
++static volatile LONG sil_hwbp64_log_steps;
++static volatile LONG sil_hwbp64_log_shadow;
++
++BOOL sil_hwbp64_enabled(void)
++{
++    if (sil_hwbp64_en < 0)
++    {
++        const char *e = getenv( "SIL_HWBP64" );
++        sil_hwbp64_en = (e && *e == '1') ? 1 : 0;
++    }
++    return sil_hwbp64_en != 0;
++}
++
++static BOOL sil_hwbp64_log_on(void)
++{
++    if (sil_hwbp64_lg < 0)
++    {
++        const char *e = getenv( "SIL_HWBP64_LOG" );
++        sil_hwbp64_lg = (e && *e == '1') ? 1 : 0;
++    }
++    return sil_hwbp64_lg != 0;
++}
++
++static BOOL sil_hwbp64_shadow_on(void)
++{
++    if (sil_hwbp64_shadow_en < 0)
++    {
++        const char *e = getenv( "SIL_HWBP64_SHADOW" );
++        sil_hwbp64_shadow_en = (!e || *e != '0') ? 1 : 0;
++    }
++    return sil_hwbp64_shadow_en != 0;
++}
++
++static inline void sil_hwbp64_lock(void)
++{
++    while (__atomic_exchange_n( &sil_hwbp64_spin, 1, __ATOMIC_ACQUIRE ))
++        __asm__ volatile( "pause" ::: "memory" );
++}
++
++static inline void sil_hwbp64_unlock(void)
++{
++    __atomic_store_n( &sil_hwbp64_spin, 0, __ATOMIC_RELEASE );
++}
++
++static ULONG64 exec_bp_addr( ULONG64 dr7, ULONG64 addr, int i, int *is_data )
++{
++    if (is_data) *is_data = 0;
++    if (!addr || !(dr7 & (3ULL << (2 * i)))) return 0;
++    if ((dr7 >> (16 + 4 * i)) & 3ULL)
++    {
++        if (is_data) *is_data = 1;
++        return 0;
++    }
++    return addr;
++}
++
++static struct sil_hwbp64_thread *find_thread_locked( DWORD tid, BOOL create )
++{
++    struct sil_hwbp64_thread *free_slot = NULL;
++    int i;
++
++    if (!tid) return NULL;
++    for (i = 0; i < SIL_HWBP64_MAX_THREADS; i++)
++    {
++        if (sil_hwbp64_threads[i].tid == tid) return &sil_hwbp64_threads[i];
++        if (!free_slot && !sil_hwbp64_threads[i].tid) free_slot = &sil_hwbp64_threads[i];
++    }
++    if (create && free_slot)
++    {
++        memset( free_slot, 0, sizeof(*free_slot) );
++        free_slot->tid = tid;
++        return free_slot;
++    }
++    return NULL;
++}
++
++static BOOL is_rel32_reachable( ULONG64 from_next, ULONG64 target );
++
++static struct sil_hwbp64_page *find_page_locked( ULONG64 page, BOOL create )
++{
++    struct sil_hwbp64_page *free_slot = NULL;
++    int i;
++
++    if (!page) return NULL;
++    for (i = 0; i < SIL_HWBP64_MAX_PAGES; i++)
++    {
++        if (sil_hwbp64_pages[i].page == page) return &sil_hwbp64_pages[i];
++        if (!free_slot && !sil_hwbp64_pages[i].page) free_slot = &sil_hwbp64_pages[i];
++    }
++    if (create && free_slot)
++    {
++        BYTE *saved_slab = free_slot->slab;
++        memset( free_slot, 0, sizeof(*free_slot) );
++        free_slot->page = page;
++        if (saved_slab && is_rel32_reachable( (ULONG64)(uintptr_t)saved_slab, page ))
++            free_slot->slab = saved_slab;
++        return free_slot;
++    }
++    return NULL;
++}
++
++static void invalidate_page_shadow_locked( struct sil_hwbp64_page *p )
++{
++    /* Clear offset lookup only; never rewind slab_used while another thread
++     * could still be executing inside an earlier shadow block on this page. */
++    if (p->bb_map) memset( p->bb_map, 0, SIL_HWBP64_PAGE_SIZE * sizeof(ULONG64) );
++}
++
++static BOOL is_rel32_reachable( ULONG64 from_next, ULONG64 target )
++{
++    int64_t diff = (int64_t)(target - from_next);
++    return diff >= -0x70000000LL && diff <= 0x70000000LL;
++}
++
++static BYTE *alloc_near_slab_syscall( ULONG64 page )
++{
++    static const int64_t offsets[] = {
++        0x10000000LL, 0x18000000LL, 0x20000000LL, 0x28000000LL,
++        0x30000000LL, 0x38000000LL, 0x40000000LL, 0x48000000LL,
++        0x50000000LL, 0x58000000LL, 0x60000000LL,
++       -0x10000000LL,-0x18000000LL,-0x20000000LL,-0x28000000LL,
++       -0x30000000LL,-0x38000000LL,-0x40000000LL
++    };
++    size_t i;
++
++    for (i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++)
++    {
++        ULONG64 hint = (ULONG64)((int64_t)page + offsets[i]);
++        void *mem;
++        SIZE_T sz = SIL_HWBP64_SLAB_SIZE;
++        if (hint < 0x10000000ULL) continue;
++        mem = (void *)(uintptr_t)(hint & ~0xffffULL);
++        if (!NtAllocateVirtualMemory( GetCurrentProcess(), &mem, 0, &sz,
++                                      MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE ))
++        {
++            if (is_rel32_reachable( (ULONG64)(uintptr_t)mem, page ))
++                return (BYTE *)mem;
++            sz = 0;
++            NtFreeVirtualMemory( GetCurrentProcess(), &mem, &sz, MEM_RELEASE );
++        }
++    }
++    return NULL;
++}
++
++static void free_page_shadow_locked( struct sil_hwbp64_page *p )
++{
++    if (p->bb_map)
++    {
++        munmap( p->bb_map, SIL_HWBP64_PAGE_SIZE * sizeof(ULONG64) );
++        p->bb_map = NULL;
++    }
++    /* Keep p->slab allocated across disarm/re-arm reuse or release via munmap only if non-Wine;
++     * leaving a 64 KB near slab cached on p or resetting slab_used avoids NtFreeVirtualMemory
++     * under sil_hwbp64_lock. */
++    p->slab_used = 0;
++}
++
++static BYTE *alloc_near_slab( ULONG64 page )
++{
++    static const int64_t offsets[] = {
++        0x30000000LL, 0x38000000LL, 0x40000000LL, 0x48000000LL,
++        0x50000000LL, 0x58000000LL, 0x60000000LL, 0x20000000LL,
++        0x28000000LL, 0x18000000LL, 0x10000000LL,
++       -0x10000000LL,-0x18000000LL,-0x20000000LL,-0x28000000LL,
++       -0x30000000LL,-0x38000000LL,-0x40000000LL
++    };
++    size_t i;
++
++    for (i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++)
++    {
++        mach_vm_address_t addr = (mach_vm_address_t)((int64_t)page + offsets[i]);
++        if (addr < 0x10000000ULL) continue;
++        addr &= ~0xffffULL;
++        if (mach_vm_allocate( mach_task_self(), &addr, SIL_HWBP64_SLAB_SIZE, VM_FLAGS_FIXED ) == KERN_SUCCESS)
++        {
++            if (mprotect( (void *)(uintptr_t)addr, SIL_HWBP64_SLAB_SIZE,
++                          PROT_READ | PROT_WRITE | PROT_EXEC ) == 0)
++                return (BYTE *)(uintptr_t)addr;
++            mach_vm_deallocate( mach_task_self(), addr, SIL_HWBP64_SLAB_SIZE );
++        }
++    }
++    /* Fallback: anywhere (handles all non-RIP-relative blocks via 64-bit jumps). */
++    {
++        void *mem = mmap( NULL, SIL_HWBP64_SLAB_SIZE,
++                          PROT_READ | PROT_WRITE | PROT_EXEC,
++                          MAP_PRIVATE | MAP_ANON, -1, 0 );
++        if (mem != MAP_FAILED) return (BYTE *)mem;
++    }
++    return NULL;
++}
++
++/* Conservative x86-64 instruction classifier for shadow basic-block execution.
++ * Returns instruction length (1..15) or 0 for any non-whitelisted opcode. */
++enum
++{
++    INSN_NORMAL = 0,
++    INSN_JMP,
++    INSN_JCC,
++    INSN_CALL,
++    INSN_RET,
++};
++
++struct decoded_insn
++{
++    int     len;
++    int     kind;
++    int     is_rip_rel;
++    int     rip_disp_off; /* byte offset of disp32 within instruction */
++    BYTE    jcc_cond;
++    ULONG64 branch_target;
++};
++
++static int decode_modrm64( const BYTE *p, int *is_rip_rel, int *disp_off )
++{
++    BYTE mod = p[0] >> 6;
++    BYTE rm  = p[0] & 7;
++    int len  = 1;
++
++    *is_rip_rel = 0;
++    *disp_off   = 0;
++    if (mod == 3) return 1;
++    if (mod == 0 && rm == 5)
++    {
++        *is_rip_rel = 1;
++        *disp_off   = 1;
++        return 5;
++    }
++    if (rm == 4)
++    {
++        BYTE sib = p[1];
++        len++;
++        if (mod == 0 && (sib & 7) == 5) len += 4;
++    }
++    if (mod == 1) len += 1;
++    else if (mod == 2) len += 4;
++    return len;
++}
++
++static int decode_x64_insn( ULONG64 addr, ULONG64 page_end, struct decoded_insn *out )
++{
++    const BYTE *p = (const BYTE *)(uintptr_t)addr;
++    int max_len = (int)(page_end - addr);
++    int i = 0, has66 = 0, rex = 0, rex_w = 0;
++    int mlen, rip_rel = 0, disp_off = 0;
++    BYTE op;
++
++    memset( out, 0, sizeof(*out) );
++    if (max_len <= 0) return 0;
++    if (max_len > 15) max_len = 15;
++
++    while (i < max_len && i < 4)
++    {
++        BYTE b = p[i];
++        if (b == 0x66) { has66 = 1; i++; }
++        else if (b == 0xf2 || b == 0xf3 || b == 0x65) { i++; }
++        else break;
++    }
++    if (i < max_len && (p[i] & 0xf0) == 0x40)
++    {
++        rex = p[i++];
++        rex_w = (rex & 8) != 0;
++    }
++    if (i >= max_len) return 0;
++
++    op = p[i++];
++    if (op == 0x0f)
++    {
++        BYTE op2;
++        if (i >= max_len) return 0;
++        op2 = p[i++];
++        if (op2 >= 0x80 && op2 <= 0x8f)
++        {
++            if (has66 || i + 4 > max_len) return 0;
++            out->len = i + 4;
++            out->kind = INSN_JCC;
++            out->jcc_cond = op2 & 0xf;
++            out->branch_target = addr + out->len + (int64_t)(*(const int32_t *)(p + i));
++            return out->len;
++        }
++        if (op2 >= 0xc8 && op2 <= 0xcf) /* bswap */
++        {
++            out->len = i;
++            return out->len;
++        }
++        if (op2 == 0x1f || (op2 >= 0x40 && op2 <= 0x4f) || (op2 >= 0x90 && op2 <= 0x9f) ||
++            (op2 >= 0x10 && op2 <= 0x17) || (op2 >= 0x28 && op2 <= 0x2f) ||
++            (op2 >= 0x51 && op2 <= 0x5f) ||
++            op2 == 0xa3 || op2 == 0xab || op2 == 0xaf || op2 == 0xb3 ||
++            op2 == 0xb6 || op2 == 0xb7 || op2 == 0xbb || op2 == 0xbc ||
++            op2 == 0xbd || op2 == 0xbe || op2 == 0xbf)
++        {
++            if (i + 1 > max_len) return 0;
++            mlen = decode_modrm64( p + i, &rip_rel, &disp_off );
++            if (i + mlen > max_len) return 0;
++            out->len = i + mlen;
++            out->is_rip_rel = rip_rel;
++            out->rip_disp_off = i + disp_off;
++            return out->len;
++        }
++        if (op2 == 0xa4 || op2 == 0xac || op2 == 0xba || op2 == 0xc2 || op2 == 0xc6)
++        {
++            if (i + 1 > max_len) return 0;
++            mlen = decode_modrm64( p + i, &rip_rel, &disp_off );
++            if (i + mlen + 1 > max_len) return 0;
++            out->len = i + mlen + 1;
++            out->is_rip_rel = rip_rel;
++            out->rip_disp_off = i + disp_off;
++            return out->len;
++        }
++        return 0;
++    }
++
++    if (op < 0x40)
++    {
++        int sub = op & 7;
++        if (sub <= 3)
++        {
++            if (i + 1 > max_len) return 0;
++            mlen = decode_modrm64( p + i, &rip_rel, &disp_off );
++            if (i + mlen > max_len) return 0;
++            out->len = i + mlen;
++            out->is_rip_rel = rip_rel;
++            out->rip_disp_off = i + disp_off;
++            return out->len;
++        }
++        if (sub == 4)
++        {
++            if (i + 1 > max_len) return 0;
++            out->len = i + 1;
++            return out->len;
++        }
++        if (sub == 5)
++        {
++            int imm = (has66 && !rex_w) ? 2 : 4;
++            if (i + imm > max_len) return 0;
++            out->len = i + imm;
++            return out->len;
++        }
++        return 0;
++    }
++
++    if (op >= 0x50 && op <= 0x5f) { out->len = i; return out->len; }
++    if (op >= 0x70 && op <= 0x7f)
++    {
++        if (i + 1 > max_len) return 0;
++        out->len = i + 1;
++        out->kind = INSN_JCC;
++        out->jcc_cond = op & 0xf;
++        out->branch_target = addr + out->len + (int64_t)(int8_t)p[i];
++        return out->len;
++    }
++    if (op >= 0xb0 && op <= 0xb7)
++    {
++        if (i + 1 > max_len) return 0;
++        out->len = i + 1;
++        return out->len;
++    }
++    if (op >= 0xb8 && op <= 0xbf)
++    {
++        int imm = rex_w ? 8 : (has66 ? 2 : 4);
++        if (i + imm > max_len) return 0;
++        out->len = i + imm;
++        return out->len;
++    }
++
++    switch (op)
++    {
++    case 0x90: case 0x98: case 0x99: case 0xc9:
++        out->len = i;
++        return out->len;
++    case 0xc3:
++        out->len = i;
++        out->kind = INSN_RET;
++        return out->len;
++    case 0xc2:
++        if (i + 2 > max_len) return 0;
++        out->len = i + 2;
++        out->kind = INSN_RET;
++        return out->len;
++    case 0x6a: case 0xa8:
++        if (i + 1 > max_len) return 0;
++        out->len = i + 1;
++        return out->len;
++    case 0x68:
++        if (has66 || i + 4 > max_len) return 0;
++        out->len = i + 4;
++        return out->len;
++    case 0xa9:
++    {
++        int imm = (has66 && !rex_w) ? 2 : 4;
++        if (i + imm > max_len) return 0;
++        out->len = i + imm;
++        return out->len;
++    }
++    case 0x63: case 0x84: case 0x85: case 0x86: case 0x87:
++    case 0x88: case 0x89: case 0x8a: case 0x8b: case 0x8d:
++    case 0xd0: case 0xd1: case 0xd2: case 0xd3:
++        if (i + 1 > max_len) return 0;
++        mlen = decode_modrm64( p + i, &rip_rel, &disp_off );
++        if (i + mlen > max_len) return 0;
++        out->len = i + mlen;
++        out->is_rip_rel = rip_rel;
++        out->rip_disp_off = i + disp_off;
++        return out->len;
++    case 0x6b: case 0x80: case 0x83: case 0xc0: case 0xc1:
++        if (i + 1 > max_len) return 0;
++        mlen = decode_modrm64( p + i, &rip_rel, &disp_off );
++        if (i + mlen + 1 > max_len) return 0;
++        out->len = i + mlen + 1;
++        out->is_rip_rel = rip_rel;
++        out->rip_disp_off = i + disp_off;
++        return out->len;
++    case 0x69: case 0x81:
++    {
++        int imm = (has66 && !rex_w) ? 2 : 4;
++        if (i + 1 > max_len) return 0;
++        mlen = decode_modrm64( p + i, &rip_rel, &disp_off );
++        if (i + mlen + imm > max_len) return 0;
++        out->len = i + mlen + imm;
++        out->is_rip_rel = rip_rel;
++        out->rip_disp_off = i + disp_off;
++        return out->len;
++    }
++    case 0xc6:
++        if (i + 1 > max_len || ((p[i] >> 3) & 7) != 0) return 0;
++        mlen = decode_modrm64( p + i, &rip_rel, &disp_off );
++        if (i + mlen + 1 > max_len) return 0;
++        out->len = i + mlen + 1;
++        out->is_rip_rel = rip_rel;
++        out->rip_disp_off = i + disp_off;
++        return out->len;
++    case 0xc7:
++    {
++        int imm = (has66 && !rex_w) ? 2 : 4;
++        if (i + 1 > max_len || ((p[i] >> 3) & 7) != 0) return 0;
++        mlen = decode_modrm64( p + i, &rip_rel, &disp_off );
++        if (i + mlen + imm > max_len) return 0;
++        out->len = i + mlen + imm;
++        out->is_rip_rel = rip_rel;
++        out->rip_disp_off = i + disp_off;
++        return out->len;
++    }
++    case 0xf6: case 0xf7:
++    {
++        int reg, imm = 0;
++        if (i + 1 > max_len) return 0;
++        reg = (p[i] >> 3) & 7;
++        if (reg <= 1) imm = (op == 0xf6) ? 1 : ((has66 && !rex_w) ? 2 : 4);
++        mlen = decode_modrm64( p + i, &rip_rel, &disp_off );
++        if (i + mlen + imm > max_len) return 0;
++        out->len = i + mlen + imm;
++        out->is_rip_rel = rip_rel;
++        out->rip_disp_off = i + disp_off;
++        return out->len;
++    }
++    case 0xfe:
++        if (i + 1 > max_len || ((p[i] >> 3) & 7) > 1) return 0;
++        mlen = decode_modrm64( p + i, &rip_rel, &disp_off );
++        if (i + mlen > max_len) return 0;
++        out->len = i + mlen;
++        out->is_rip_rel = rip_rel;
++        out->rip_disp_off = i + disp_off;
++        return out->len;
++    case 0xff:
++    {
++        int reg;
++        if (i + 1 > max_len) return 0;
++        reg = (p[i] >> 3) & 7;
++        if (reg != 0 && reg != 1 && reg != 6) return 0;
++        mlen = decode_modrm64( p + i, &rip_rel, &disp_off );
++        if (i + mlen > max_len) return 0;
++        out->len = i + mlen;
++        out->is_rip_rel = rip_rel;
++        out->rip_disp_off = i + disp_off;
++        return out->len;
++    }
++    case 0xe8:
++        if (has66 || i + 4 > max_len) return 0;
++        out->len = i + 4;
++        out->kind = INSN_CALL;
++        out->branch_target = addr + out->len + (int64_t)(*(const int32_t *)(p + i));
++        return out->len;
++    case 0xe9:
++        if (has66 || i + 4 > max_len) return 0;
++        out->len = i + 4;
++        out->kind = INSN_JMP;
++        out->branch_target = addr + out->len + (int64_t)(*(const int32_t *)(p + i));
++        return out->len;
++    case 0xeb:
++        if (i + 1 > max_len) return 0;
++        out->len = i + 1;
++        out->kind = INSN_JMP;
++        out->branch_target = addr + out->len + (int64_t)(int8_t)p[i];
++        return out->len;
++    default:
++        return 0;
++    }
++}
++
++static BOOL is_any_bp_at_locked( ULONG64 addr )
++{
++    int i, s;
++
++    for (i = 0; i < SIL_HWBP64_MAX_THREADS; i++)
++    {
++        const struct sil_hwbp64_thread *t = &sil_hwbp64_threads[i];
++        if (!t->tid || !(t->dr7 & 0xffULL)) continue;
++        for (s = 0; s < 4; s++)
++            if (exec_bp_addr( t->dr7, t->dr[s], s, NULL ) == addr) return TRUE;
++    }
++    return FALSE;
++}
++
++static BYTE *emit_rel32_jmp( BYTE *dst, ULONG64 target )
++{
++    ULONG64 next_rip = (ULONG64)(uintptr_t)(dst + 5);
++    if (is_rel32_reachable( next_rip, target ))
++    {
++        dst[0] = 0xe9;
++        *(int32_t *)(dst + 1) = (int32_t)(target - next_rip);
++        return dst + 5;
++    }
++    /* Absolute 64-bit RIP-relative jump: jmp qword ptr [rip+0]; .quad target */
++    dst[0] = 0xff; dst[1] = 0x25;
++    *(uint32_t *)(dst + 2) = 0;
++    *(uint64_t *)(dst + 6) = target;
++    return dst + 14;
++}
++
++/* Compile (or fetch cached) shadow trace for a non-BP instruction on armed page p.
++ * Returns executable shadow VA, or 0 to fall back to RFLAGS.TF single-step. */
++static ULONG64 get_or_build_shadow_locked( struct sil_hwbp64_page *p, ULONG64 rip )
++{
++    ULONG64 page = p->page;
++    ULONG64 page_end = page + SIL_HWBP64_PAGE_SIZE;
++    ULONG64 off = rip & SIL_HWBP64_PAGE_MASK;
++    ULONG64 guest_ips[SIL_HWBP64_MAX_INSNS];
++    ULONG64 shadow_ips[SIL_HWBP64_MAX_INSNS];
++    BYTE *start, *dst, *slab_end;
++    ULONG64 cur;
++    int count = 0;
++
++    if (!sil_hwbp64_shadow_on()) return 0;
++    if (p->bb_map && p->bb_map[off]) return p->bb_map[off];
++
++    if (!p->slab)
++    {
++        p->slab = alloc_near_slab( page );
++        if (!p->slab) return 0;
++        p->slab_used = 0;
++    }
++    if (!p->bb_map)
++    {
++        void *m = mmap( NULL, SIL_HWBP64_PAGE_SIZE * sizeof(ULONG64),
++                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
++        if (m == MAP_FAILED) return 0;
++        p->bb_map = (ULONG64 *)m;
++    }
++
++    if (p->slab_used + 2048 > SIL_HWBP64_SLAB_SIZE) return 0;
++    start = dst = p->slab + p->slab_used;
++    slab_end = p->slab + SIL_HWBP64_SLAB_SIZE - 32;
++    cur = rip;
++
++    while (count < SIL_HWBP64_MAX_INSNS && cur < page_end && dst < slab_end)
++    {
++        struct decoded_insn ins;
++        ULONG64 next_guest;
++        BYTE *next_dst;
++
++        if (is_any_bp_at_locked( cur )) break;
++        if (count > 0 && p->bb_map[cur & SIL_HWBP64_PAGE_MASK])
++        {
++            next_dst = emit_rel32_jmp( dst, p->bb_map[cur & SIL_HWBP64_PAGE_MASK] );
++            if (!next_dst) return 0;
++            dst = next_dst;
++            cur = 0; /* terminated cleanly */
++            break;
++        }
++        if (!decode_x64_insn( cur, page_end, &ins )) break;
++
++        guest_ips[count] = cur;
++        shadow_ips[count] = (ULONG64)(uintptr_t)dst;
++        next_guest = cur + (ULONG64)ins.len;
++
++        if (ins.kind == INSN_NORMAL)
++        {
++            memcpy( dst, (const void *)(uintptr_t)cur, (size_t)ins.len );
++            if (ins.is_rip_rel)
++            {
++                int32_t old_disp = *(const int32_t *)(const void *)(uintptr_t)(cur + (ULONG64)ins.rip_disp_off);
++                ULONG64 target = next_guest + (int64_t)old_disp;
++                ULONG64 new_next = (ULONG64)(uintptr_t)(dst + ins.len);
++                if (!is_rel32_reachable( new_next, target )) break;
++                *(int32_t *)(dst + ins.rip_disp_off) = (int32_t)(target - new_next);
++            }
++            dst += ins.len;
++            cur = next_guest;
++            count++;
++        }
++        else if (ins.kind == INSN_RET)
++        {
++            memcpy( dst, (const void *)(uintptr_t)cur, (size_t)ins.len );
++            dst += ins.len;
++            count++;
++            cur = 0; /* terminated */
++            break;
++        }
++        else if (ins.kind == INSN_JMP || ins.kind == INSN_JCC)
++        {
++            ULONG64 tgt = ins.branch_target;
++            ULONG64 resolved = tgt;
++            int k;
++
++            if (tgt >= page && tgt < page_end && !is_any_bp_at_locked( tgt ))
++            {
++                ULONG64 cached = p->bb_map[tgt & SIL_HWBP64_PAGE_MASK];
++                if (cached) resolved = cached;
++                else
++                {
++                    for (k = 0; k < count; k++)
++                        if (guest_ips[k] == tgt) { resolved = shadow_ips[k]; break; }
++                }
++            }
++
++            if (ins.kind == INSN_JMP)
++            {
++                next_dst = emit_rel32_jmp( dst, resolved );
++                if (!next_dst) break;
++                dst = next_dst;
++                count++;
++                cur = 0; /* terminated */
++                break;
++            }
++            else
++            {
++                ULONG64 next_s = (ULONG64)(uintptr_t)(dst + 6);
++                if (is_rel32_reachable( next_s, resolved ))
++                {
++                    dst[0] = 0x0f;
++                    dst[1] = 0x80 + ins.jcc_cond;
++                    *(int32_t *)(dst + 2) = (int32_t)(resolved - next_s);
++                    dst += 6;
++                }
++                else
++                {
++                    /* j!cc +14; jmp qword ptr [rip+0]; .quad resolved */
++                    dst[0] = 0x70 + (ins.jcc_cond ^ 1);
++                    dst[1] = 14;
++                    dst[2] = 0xff; dst[3] = 0x25;
++                    *(uint32_t *)(dst + 4) = 0;
++                    *(uint64_t *)(dst + 8) = resolved;
++                    dst += 16;
++                }
++                cur = next_guest;
++                count++;
++            }
++        }
++        else if (ins.kind == INSN_CALL)
++        {
++            /* Flag-preserving call: lea rsp,[rsp-8]; mov [rsp],lo32; mov [rsp+4],hi32; jmp target */
++            ULONG64 tgt = ins.branch_target;
++            ULONG64 resolved = tgt;
++            if (tgt >= page && tgt < page_end && !is_any_bp_at_locked( tgt ) &&
++                p->bb_map[tgt & SIL_HWBP64_PAGE_MASK])
++                resolved = p->bb_map[tgt & SIL_HWBP64_PAGE_MASK];
++            dst[0] = 0x48; dst[1] = 0x8d; dst[2] = 0x64; dst[3] = 0x24; dst[4] = 0xf8; /* lea rsp, [rsp-8] */
++            dst[5] = 0xc7; dst[6] = 0x04; dst[7] = 0x24;
++            *(uint32_t *)(dst + 8) = (uint32_t)(next_guest & 0xffffffffULL);
++            dst[12] = 0xc7; dst[13] = 0x44; dst[14] = 0x24; dst[15] = 0x04;
++            *(uint32_t *)(dst + 16) = (uint32_t)(next_guest >> 32);
++            next_dst = emit_rel32_jmp( dst + 20, resolved );
++            if (!next_dst) break;
++            dst = next_dst;
++            count++;
++            cur = 0; /* terminated */
++            break;
++        }
++        else
++        {
++            break;
++        }
++    }
++
++    if (count == 0) return 0;
++
++    if (cur != 0)
++    {
++        BYTE *next_dst = emit_rel32_jmp( dst, cur );
++        if (!next_dst) return 0;
++        dst = next_dst;
++    }
++
++    p->slab_used = (size_t)(dst - p->slab);
++    p->slab_used = (p->slab_used + 15UL) & ~15UL;
++    for (int k = 0; k < count; k++)
++    {
++        ULONG64 goff = guest_ips[k] & SIL_HWBP64_PAGE_MASK;
++        if (!p->bb_map[goff]) p->bb_map[goff] = shadow_ips[k];
++    }
++
++    if (sil_hwbp64_log_on())
++    {
++        LONG n = __atomic_add_fetch( &sil_hwbp64_log_shadow, 1, __ATOMIC_RELAXED );
++        if (n <= 30 || (n % 100) == 0)
++            fprintf( stderr, "[hwbp64] shadow #%ld page=%016llx rip=%016llx -> %p (%d insns, %zu B)\n",
++                     (long)n, (unsigned long long)page, (unsigned long long)rip,
++                     start, count, (size_t)(dst - start) );
++    }
++    return (ULONG64)(uintptr_t)start;
++}
++
++static void arm_page_locked( ULONG64 page, int orig_prot, BYTE *prealloc_slab )
++{
++    struct sil_hwbp64_page *p = find_page_locked( page, TRUE );
++
++    if (!p)
++    {
++        ERR_(seh)( "sil_hwbp64: page table full, cannot arm %016llx\n", (unsigned long long)page );
++        return;
++    }
++    if (prealloc_slab && !p->slab)
++    {
++        p->slab = prealloc_slab;
++        p->slab_used = 0;
++    }
++    if (p->refs == 0)
++    {
++        p->orig_prot = orig_prot ? orig_prot : (PROT_READ | PROT_EXEC);
++        if (p->step_count == 0 && (p->orig_prot & PROT_EXEC))
++        {
++            if (mprotect( (void *)(uintptr_t)page, SIL_HWBP64_PAGE_SIZE, p->orig_prot & ~PROT_EXEC ) != 0)
++                ERR_(seh)( "sil_hwbp64: mprotect arm %016llx failed\n", (unsigned long long)page );
++        }
++        __atomic_add_fetch( &sil_hwbp64_armed_pages, 1, __ATOMIC_RELEASE );
++        if (sil_hwbp64_log_on())
++            fprintf( stderr, "[hwbp64] arm page=%016llx orig_prot=%d\n",
++                     (unsigned long long)page, p->orig_prot );
++    }
++    else
++    {
++        /* A new BP address may now live on this page; drop cached shadow traces. */
++        invalidate_page_shadow_locked( p );
++    }
++    p->refs++;
++}
++
++static void disarm_page_locked( ULONG64 page )
++{
++    struct sil_hwbp64_page *p = find_page_locked( page, FALSE );
++
++    if (!p || p->refs <= 0) return;
++    if (--p->refs == 0)
++    {
++        int prot = p->orig_prot;
++        if (p->step_count == 0)
++        {
++            mprotect( (void *)(uintptr_t)page, SIL_HWBP64_PAGE_SIZE, prot );
++            free_page_shadow_locked( p );
++            p->page = 0;
++        }
++        else
++        {
++            invalidate_page_shadow_locked( p );
++        }
++        __atomic_sub_fetch( &sil_hwbp64_armed_pages, 1, __ATOMIC_RELEASE );
++        if (sil_hwbp64_log_on())
++            fprintf( stderr, "[hwbp64] disarm page=%016llx prot=%d\n",
++                     (unsigned long long)page, prot );
++    }
++    else
++    {
++        invalidate_page_shadow_locked( p );
++    }
++}
++
++static BOOL resolve_same_process_tid( HANDLE handle, DWORD *tid_out )
++{
++    THREAD_BASIC_INFORMATION tbi;
++
++    if (handle == GetCurrentThread())
++    {
++        *tid_out = GetCurrentThreadId();
++        return TRUE;
++    }
++    if (NtQueryInformationThread( handle, ThreadBasicInformation, &tbi, sizeof(tbi), NULL ))
++        return FALSE;
++    if (HandleToULong( tbi.ClientId.UniqueProcess ) != GetCurrentProcessId())
++        return FALSE;
++    *tid_out = HandleToULong( tbi.ClientId.UniqueThread );
++    return *tid_out != 0;
++}
++
++BOOL sil_hwbp64_has_armed_pages(void)
++{
++    return __atomic_load_n( &sil_hwbp64_armed_pages, __ATOMIC_ACQUIRE ) > 0;
++}
++
++void sil_hwbp64_mprotect_post( const void *base, size_t size, int unix_prot )
++{
++    ULONG64 start, end;
++    int i;
++
++    if (!sil_hwbp64_has_armed_pages()) return;
++    start = (ULONG64)(uintptr_t)base & ~SIL_HWBP64_PAGE_MASK;
++    end   = ((ULONG64)(uintptr_t)base + size + SIL_HWBP64_PAGE_MASK) & ~SIL_HWBP64_PAGE_MASK;
++
++    sil_hwbp64_lock();
++    for (i = 0; i < SIL_HWBP64_MAX_PAGES; i++)
++    {
++        struct sil_hwbp64_page *p = &sil_hwbp64_pages[i];
++        if (!p->page || p->page < start || p->page >= end) continue;
++        p->orig_prot = unix_prot;
++        if (p->refs > 0 && p->step_count == 0 && (unix_prot & PROT_EXEC))
++            mprotect( (void *)(uintptr_t)p->page, SIL_HWBP64_PAGE_SIZE, unix_prot & ~PROT_EXEC );
++    }
++    sil_hwbp64_unlock();
++}
++
++void sil_hwbp64_clear_range( const void *base, size_t size )
++{
++    ULONG64 start, end;
++    int i;
++
++    if (!sil_hwbp64_has_armed_pages()) return;
++    start = (ULONG64)(uintptr_t)base & ~SIL_HWBP64_PAGE_MASK;
++    end   = ((ULONG64)(uintptr_t)base + size + SIL_HWBP64_PAGE_MASK) & ~SIL_HWBP64_PAGE_MASK;
++
++    sil_hwbp64_lock();
++    for (i = 0; i < SIL_HWBP64_MAX_PAGES; i++)
++    {
++        struct sil_hwbp64_page *p = &sil_hwbp64_pages[i];
++        if (!p->page || p->page < start || p->page >= end) continue;
++        if (p->refs > 0)
++            __atomic_sub_fetch( &sil_hwbp64_armed_pages, 1, __ATOMIC_RELEASE );
++        free_page_shadow_locked( p );
++        memset( p, 0, sizeof(*p) );
++    }
++    sil_hwbp64_unlock();
++}
++
++void sil_hwbp64_note_resume( const CONTEXT *ctx, DWORD flags )
++{
++    DWORD tid;
++    struct sil_hwbp64_thread *t;
++    int i;
++
++    if (!sil_hwbp64_enabled()) return;
++    if (!(flags & CONTEXT_CONTROL) || !(ctx->EFlags & SIL_HWBP64_EFLAGS_RF)) return;
++    if (!sil_hwbp64_has_armed_pages()) return;
++
++    tid = GetCurrentThreadId();
++    sil_hwbp64_lock();
++    if ((t = find_thread_locked( tid, FALSE )))
++    {
++        for (i = 0; i < 4; i++)
++        {
++            if (exec_bp_addr( t->dr7, t->dr[i], i, NULL ) == ctx->Rip)
++            {
++                tls_skip_rip = ctx->Rip;
++                break;
++            }
++        }
++    }
++    sil_hwbp64_unlock();
++}
++
++BOOL sil_hwbp64_set_context( HANDLE handle, const CONTEXT *ctx, DWORD flags )
++{
++    DWORD tid;
++    ULONG64 new_dr[4];
++    int prots[4] = { 0, 0, 0, 0 };
++    BYTE *slabs[4] = { NULL, NULL, NULL, NULL };
++    struct sil_hwbp64_thread *t;
++    BOOL same_exec;
++    int i;
++    static int warned_data;
++
++    if (!sil_hwbp64_enabled()) return FALSE;
++    if (!(flags & CONTEXT_DEBUG_REGISTERS)) return FALSE;
++    if (!resolve_same_process_tid( handle, &tid )) return FALSE;
++
++    new_dr[0] = ctx->Dr0;
++    new_dr[1] = ctx->Dr1;
++    new_dr[2] = ctx->Dr2;
++    new_dr[3] = ctx->Dr3;
++
++    /* Fast path: check if exec BPs are unchanged before touching virtual_mutex or allocating slabs. */
++    sil_hwbp64_lock();
++    t = find_thread_locked( tid, FALSE );
++    if (t && t->dr7 == ctx->Dr7 &&
++        t->dr[0] == new_dr[0] && t->dr[1] == new_dr[1] &&
++        t->dr[2] == new_dr[2] && t->dr[3] == new_dr[3])
++    {
++        t->dr6 = ctx->Dr6;
++        if (!t->dr7 && !t->dr[0] && !t->dr[1] && !t->dr[2] && !t->dr[3] && !t->dr6)
++            t->tid = 0;
++        sil_hwbp64_unlock();
++        if (sil_hwbp64_log_on())
++        {
++            LONG n = __atomic_add_fetch( &sil_hwbp64_log_sets, 1, __ATOMIC_RELAXED );
++            if (n <= 40 || (n % 200) == 0)
++                fprintf( stderr, "[hwbp64] set #%ld caller=%04x target=%04x dr0=%016llx dr1=%016llx dr2=%016llx dr3=%016llx dr6=%016llx dr7=%016llx\n",
++                         (long)n, (unsigned)GetCurrentThreadId(), (unsigned)tid,
++                         (unsigned long long)new_dr[0], (unsigned long long)new_dr[1],
++                         (unsigned long long)new_dr[2], (unsigned long long)new_dr[3],
++                         (unsigned long long)ctx->Dr6, (unsigned long long)ctx->Dr7 );
++        }
++        return TRUE;
++    }
++    sil_hwbp64_unlock();
++
++    for (i = 0; i < 4; i++)
++    {
++        int is_data = 0;
++        ULONG64 addr = exec_bp_addr( ctx->Dr7, new_dr[i], i, &is_data );
++        if (is_data && !warned_data++)
++            fprintf( stderr, "[hwbp64] WARNING: data watchpoint requested dr%d=%016llx dr7=%016llx\n",
++                     i, (unsigned long long)new_dr[i], (unsigned long long)ctx->Dr7 );
++        if (addr)
++        {
++            ULONG64 pg = addr & ~SIL_HWBP64_PAGE_MASK;
++            prots[i] = virtual_get_page_unix_prot( (void *)(uintptr_t)pg );
++            if (sil_hwbp64_shadow_on())
++            {
++                BOOL need_slab = TRUE;
++                sil_hwbp64_lock();
++                {
++                    struct sil_hwbp64_page *ep = find_page_locked( pg, FALSE );
++                    if (ep && ep->slab) need_slab = FALSE;
++                }
++                sil_hwbp64_unlock();
++                if (need_slab) slabs[i] = alloc_near_slab_syscall( pg );
++            }
++        }
++    }
++
++    if (sil_hwbp64_log_on())
++    {
++        LONG n = __atomic_add_fetch( &sil_hwbp64_log_sets, 1, __ATOMIC_RELAXED );
++        if (n <= 40 || (n % 200) == 0)
++            fprintf( stderr, "[hwbp64] set #%ld caller=%04x target=%04x dr0=%016llx dr1=%016llx dr2=%016llx dr3=%016llx dr6=%016llx dr7=%016llx\n",
++                     (long)n, (unsigned)GetCurrentThreadId(), (unsigned)tid,
++                     (unsigned long long)new_dr[0], (unsigned long long)new_dr[1],
++                     (unsigned long long)new_dr[2], (unsigned long long)new_dr[3],
++                     (unsigned long long)ctx->Dr6, (unsigned long long)ctx->Dr7 );
++    }
++
++    sil_hwbp64_lock();
++    t = find_thread_locked( tid, (ctx->Dr7 & 0xffULL) || new_dr[0] || new_dr[1] || new_dr[2] || new_dr[3] || ctx->Dr6 );
++    if (t)
++    {
++        same_exec = (t->dr7 == ctx->Dr7 &&
++                     t->dr[0] == new_dr[0] && t->dr[1] == new_dr[1] &&
++                     t->dr[2] == new_dr[2] && t->dr[3] == new_dr[3]);
++        if (!same_exec)
++        {
++            ULONG64 old_dr[4] = { t->dr[0], t->dr[1], t->dr[2], t->dr[3] };
++            ULONG64 old_dr7 = t->dr7;
++
++            for (i = 0; i < 4; i++)
++            {
++                ULONG64 na = exec_bp_addr( ctx->Dr7, new_dr[i], i, NULL );
++                if (na)
++                {
++                    struct sil_hwbp64_page *ep = find_page_locked( na & ~SIL_HWBP64_PAGE_MASK, FALSE );
++                    BYTE *give = (ep && ep->slab) ? NULL : slabs[i];
++                    if (give) slabs[i] = NULL;
++                    arm_page_locked( na & ~SIL_HWBP64_PAGE_MASK, prots[i], give );
++                }
++            }
++            for (i = 0; i < 4; i++)
++            {
++                ULONG64 oa = exec_bp_addr( old_dr7, old_dr[i], i, NULL );
++                if (oa) disarm_page_locked( oa & ~SIL_HWBP64_PAGE_MASK );
++            }
++            t->dr[0] = new_dr[0];
++            t->dr[1] = new_dr[1];
++            t->dr[2] = new_dr[2];
++            t->dr[3] = new_dr[3];
++            t->dr7   = ctx->Dr7;
++        }
++        t->dr6 = ctx->Dr6;
++        if (!t->dr7 && !t->dr[0] && !t->dr[1] && !t->dr[2] && !t->dr[3] && !t->dr6)
++            t->tid = 0;
++    }
++    sil_hwbp64_unlock();
++
++    for (i = 0; i < 4; i++)
++    {
++        if (slabs[i])
++        {
++            void *mem = slabs[i];
++            SIZE_T sz = 0;
++            NtFreeVirtualMemory( GetCurrentProcess(), &mem, &sz, MEM_RELEASE );
++        }
++    }
++    return TRUE;
++}
++
++BOOL sil_hwbp64_get_context( HANDLE handle, CONTEXT *ctx )
++{
++    DWORD tid;
++    struct sil_hwbp64_thread *t;
++
++    if (!sil_hwbp64_enabled()) return FALSE;
++    if (!resolve_same_process_tid( handle, &tid )) return FALSE;
++
++    sil_hwbp64_lock();
++    t = find_thread_locked( tid, FALSE );
++    if (t)
++    {
++        ctx->Dr0 = t->dr[0];
++        ctx->Dr1 = t->dr[1];
++        ctx->Dr2 = t->dr[2];
++        ctx->Dr3 = t->dr[3];
++        ctx->Dr6 = t->dr6;
++        ctx->Dr7 = t->dr7;
++    }
++    else
++    {
++        ctx->Dr0 = ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = ctx->Dr6 = ctx->Dr7 = 0;
++    }
++    sil_hwbp64_unlock();
++    ctx->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
++    return TRUE;
++}
++
++void sil_hwbp64_fill_self_dr( CONTEXT *ctx )
++{
++    struct sil_hwbp64_thread *t;
++
++    if (!sil_hwbp64_enabled()) return;
++    sil_hwbp64_lock();
++    if ((t = find_thread_locked( GetCurrentThreadId(), FALSE )))
++    {
++        ctx->Dr0 = t->dr[0];
++        ctx->Dr1 = t->dr[1];
++        ctx->Dr2 = t->dr[2];
++        ctx->Dr3 = t->dr[3];
++        ctx->Dr6 = t->dr6;
++        ctx->Dr7 = t->dr7;
++    }
++    sil_hwbp64_unlock();
++}
++
++void sil_hwbp64_thread_exit(void)
++{
++    struct sil_hwbp64_thread *t;
++    int i;
++
++    if (!sil_hwbp64_enabled()) return;
++    sil_hwbp64_lock();
++    if ((t = find_thread_locked( GetCurrentThreadId(), FALSE )))
++    {
++        for (i = 0; i < 4; i++)
++        {
++            ULONG64 oa = exec_bp_addr( t->dr7, t->dr[i], i, NULL );
++            if (oa) disarm_page_locked( oa & ~SIL_HWBP64_PAGE_MASK );
++        }
++        memset( t, 0, sizeof(*t) );
++    }
++    sil_hwbp64_unlock();
++}
++
++static void finish_step_locked( ULONG64 page )
++{
++    struct sil_hwbp64_page *p = find_page_locked( page, FALSE );
++
++    if (!p) return;
++    if (p->step_count > 0) p->step_count--;
++    if (p->step_count == 0)
++    {
++        if (p->refs > 0)
++        {
++            if (p->orig_prot & PROT_EXEC)
++                mprotect( (void *)(uintptr_t)page, SIL_HWBP64_PAGE_SIZE, p->orig_prot & ~PROT_EXEC );
++        }
++        else
++        {
++            mprotect( (void *)(uintptr_t)page, SIL_HWBP64_PAGE_SIZE, p->orig_prot );
++            free_page_shadow_locked( p );
++            p->page = 0;
++        }
++    }
++}
++
++static void detect_pushf_popf( ULONG64 rip, int *is_pushf, int *is_popf )
++{
++    const BYTE *code = (const BYTE *)(uintptr_t)rip;
++    int i = 0;
++
++    *is_pushf = 0;
++    *is_popf  = 0;
++    while (i < 4 && (code[i] == 0x66 || (code[i] >= 0x40 && code[i] <= 0x4f))) i++;
++    if (code[i] == 0x9c) *is_pushf = 1;
++    else if (code[i] == 0x9d) *is_popf = 1;
++}
++
++/* Return values:
++ *   0 = not handled by sil_hwbp64 (continue normal segv_handler)
++ *   1 = handled (shadow redirect or single-step armed); caller leaves handler
++ *   2 = hardware breakpoint hit; dr_out[0..5] populated, caller raises EXCEPTION_SINGLE_STEP
++ */
++int sil_hwbp64_handle_segv( ULONG64 *rip_ptr, ULONG64 fault_addr, ULONG64 *eflags,
++                            BOOL is_pageflt, BOOL is_64bit, ULONG64 dr_out[6] )
++{
++    ULONG64 rip = *rip_ptr;
++    ULONG64 fault_page;
++    struct sil_hwbp64_page *p;
++    struct sil_hwbp64_thread *t;
++    int hit_slot = -1;
++    BOOL skip;
++    int i;
++
++    if (tls_step_page)
++    {
++        sil_hwbp64_lock();
++        finish_step_locked( tls_step_page );
++        sil_hwbp64_unlock();
++        if (!tls_was_tf && !tls_step_popf) *eflags &= ~SIL_HWBP64_EFLAGS_TF;
++        tls_step_page = 0;
++        tls_was_tf = 0;
++        tls_step_pushf = 0;
++        tls_step_popf = 0;
++        return 0;
++    }
++
++    if (!is_64bit || !is_pageflt || !sil_hwbp64_has_armed_pages()) return 0;
++    if (fault_addr - rip >= 16ULL) return 0;
++
++    fault_page = fault_addr & ~SIL_HWBP64_PAGE_MASK;
++
++    sil_hwbp64_lock();
++    p = find_page_locked( fault_page, FALSE );
++    if (!p || p->refs <= 0)
++    {
++        sil_hwbp64_unlock();
++        return 0;
++    }
++
++    t = find_thread_locked( GetCurrentThreadId(), FALSE );
++    if (t)
++    {
++        for (i = 0; i < 4; i++)
++        {
++            if (exec_bp_addr( t->dr7, t->dr[i], i, NULL ) == rip)
++            {
++                hit_slot = i;
++                break;
++            }
++        }
++    }
++
++    skip = ((*eflags & SIL_HWBP64_EFLAGS_RF) != 0) || (tls_skip_rip == rip);
++    *eflags &= ~SIL_HWBP64_EFLAGS_RF;
++    if (tls_skip_rip == rip) tls_skip_rip = 0;
++
++    if (hit_slot >= 0 && !skip)
++    {
++        t->dr6 = 0xffff0ff0ULL | (1ULL << hit_slot);
++        dr_out[0] = t->dr[0];
++        dr_out[1] = t->dr[1];
++        dr_out[2] = t->dr[2];
++        dr_out[3] = t->dr[3];
++        dr_out[4] = t->dr6;
++        dr_out[5] = t->dr7;
++        sil_hwbp64_unlock();
++
++        if (sil_hwbp64_log_on())
++        {
++            LONG n = __atomic_add_fetch( &sil_hwbp64_log_hits, 1, __ATOMIC_RELAXED );
++            if (n <= 60 || (n % 200) == 0)
++                fprintf( stderr, "[hwbp64] HIT #%ld tid=%04x dr%d rip=%016llx dr7=%016llx\n",
++                         (long)n, (unsigned)GetCurrentThreadId(), hit_slot,
++                         (unsigned long long)rip, (unsigned long long)dr_out[5] );
++        }
++        return 2;
++    }
++
++    /* Fast path: non-BP instruction on this armed page -> run from shadow trace
++     * with ZERO mprotect calls and ZERO SIGTRAP overhead. */
++    if (hit_slot < 0 && !skip && (rip & ~SIL_HWBP64_PAGE_MASK) == fault_page &&
++        !(*eflags & SIL_HWBP64_EFLAGS_TF))
++    {
++        ULONG64 shadow = get_or_build_shadow_locked( p, rip );
++        if (shadow)
++        {
++            sil_hwbp64_unlock();
++            *rip_ptr = shadow;
++            return 1;
++        }
++    }
++
++    /* Exact fallback: single-step 1 instruction via mprotect + RFLAGS.TF. */
++    if (p->step_count == 0)
++        mprotect( (void *)(uintptr_t)fault_page, SIL_HWBP64_PAGE_SIZE, p->orig_prot );
++    p->step_count++;
++    sil_hwbp64_unlock();
++
++    tls_step_page = fault_page;
++    tls_was_tf = (*eflags & SIL_HWBP64_EFLAGS_TF) != 0;
++    detect_pushf_popf( rip, &tls_step_pushf, &tls_step_popf );
++    *eflags |= SIL_HWBP64_EFLAGS_TF;
++
++    if (sil_hwbp64_log_on())
++    {
++        LONG n = __atomic_add_fetch( &sil_hwbp64_log_steps, 1, __ATOMIC_RELAXED );
++        if (n <= 20 || (n % 5000) == 0)
++            fprintf( stderr, "[hwbp64] step #%ld tid=%04x rip=%016llx page=%016llx skip=%d\n",
++                     (long)n, (unsigned)GetCurrentThreadId(),
++                     (unsigned long long)rip, (unsigned long long)fault_page, (int)skip );
++    }
++    return 1;
++}
++
++BOOL sil_hwbp64_handle_trap( ULONG64 *eflags, ULONG64 rsp, BOOL is_trctrap )
++{
++    int was_tf, was_pushf, was_popf;
++
++    if (!tls_step_page) return FALSE;
++
++    sil_hwbp64_lock();
++    finish_step_locked( tls_step_page );
++    sil_hwbp64_unlock();
++
++    was_tf = tls_was_tf;
++    was_pushf = tls_step_pushf;
++    was_popf = tls_step_popf;
++    tls_step_page = 0;
++    tls_was_tf = 0;
++    tls_step_pushf = 0;
++    tls_step_popf = 0;
++
++    if (is_trctrap)
++    {
++        if (was_pushf && !was_tf && rsp)
++            *(ULONG64 *)(uintptr_t)rsp &= ~SIL_HWBP64_EFLAGS_TF;
++        if (!was_tf && !was_popf)
++            *eflags &= ~SIL_HWBP64_EFLAGS_TF;
++        return !was_tf;
++    }
++
++    if (!was_tf && !was_popf)
++        *eflags &= ~SIL_HWBP64_EFLAGS_TF;
++    return FALSE;
++}
++
++#endif /* __APPLE__ && __x86_64__ */

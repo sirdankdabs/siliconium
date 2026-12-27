@@ -17,7 +17,7 @@ t7 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(t7)
 
 
-def release(tag, content=b"build", missing=None):
+def release(tag, content=b"build", missing=None, asset_name=None):
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as z:
         for name in t7.DLLS:
@@ -30,7 +30,7 @@ def release(tag, content=b"build", missing=None):
         z.writestr("Manual/linux/t7patch.conf", "upstream default")
         z.writestr("../escape", "unexpected")
     data = archive.getvalue()
-    name = f"{t7.MANUAL}.{tag}.zip"
+    name = asset_name or f"{t7.MANUAL}.{tag}.zip"
     asset = dict(name=name, digest="sha256:" + hashlib.sha256(data).hexdigest(), state="uploaded",
                  browser_download_url=f"https://github.com/Scroptss/T7Patch/releases/download/{tag}/{name}")
     info = dict(tag_name=tag, draft=False, prerelease=False, assets=[{"name": "Windows.Only.zip"}, asset])
@@ -64,6 +64,22 @@ class T7Tests(unittest.TestCase):
         self.assertEqual(t7.cached(self.current)[0], "v3.13")
         self.assertTrue((self.current / "t7patch.dll").read_bytes().endswith(b"new"))
         self.assertEqual((self.store / "t7patch.conf").read_text(), "player settings")
+
+    def test_tag_variants(self):
+        dotted = release("v.3.13", b"dotted", asset_name=f"{t7.MANUAL}.v3.13.zip")
+        self.assertEqual(self.download(*dotted), 2)
+        self.assertEqual(t7.cached(self.current)[0], "v3.13")
+        self.assertTrue((self.current / "t7patch.dll").read_bytes().endswith(b"dotted"))
+        self.assertEqual(self.download(*dotted), 1)
+        bare = release("3.14", b"bare")
+        self.assertEqual(self.download(*bare), 2)
+        self.assertEqual(t7.cached(self.current)[0], "v3.14")
+        self.assertTrue((self.current / "t7patch.dll").read_bytes().endswith(b"bare"))
+        installed = t7.cached(self.current)
+        for bad_tag in (".3.13", "v3.13-beta"):
+            bad_info, bad_data = release(bad_tag, b"bad")
+            self.assertEqual(self.download(bad_info, bad_data), 1)
+            self.assertEqual(t7.cached(self.current), installed)
 
     def test_invalid_updates_and_repair(self):
         first = release("v3.12")

@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.7.4
+
+### New Game Clients
+
+- Added Ghosts (IW6X) and Advanced Warfare (S1X Client) tabs under Game Clients.
+
+### Ghosts & Advanced Warfare Online
+
+- Fixed Ghosts and Advanced Warfare Multiplayer and Exo Zombies getting stuck on "Connecting to online services" on Apple silicon (Steam, IW6X, and S1X Client).
+
+### Black Ops III
+
+- Fixed "Could not verify T7 Patch" errors caused by the v.3.13 release tag format on GitHub.
+
+### CB Launcher
+
+- Clicking Play now brings the CB Launcher window to the front above Siliconium.
+- Updated Ghosts and Advanced Warfare setup notes to guide downloading through CB Launcher and linking your game folder.
+
 ## 1.7.3
 
 ### Live Server Browser

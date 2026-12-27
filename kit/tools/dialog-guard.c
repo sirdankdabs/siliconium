@@ -64,7 +64,7 @@ static int is_cod_game_window(HWND window)
         wcsstr(exe, L"blizzard") || wcsstr(exe, L"explorer")) return 0;
     static const wchar_t *const prefixes[] = {
         L"cod", L"iw3", L"iw4", L"iw5", L"iw6", L"iw7",
-        L"t4", L"t5", L"t6", L"blackops", L"s1_", L"s2_",
+        L"t4", L"t5", L"t6", L"blackops", L"s1_", L"s1x", L"s2_",
         L"plutonium", L"boiii"
     };
     for (unsigned i = 0; i < sizeof prefixes / sizeof *prefixes; i++)

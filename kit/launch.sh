@@ -89,6 +89,10 @@
 #   AW_PRELOAD=1       Advanced Warfare's campaign preloads a mission's shaders (as WWII's)
 #   AW_MP_MAXFPS=0     AW multiplayer keeps the frame cap saved in its profile
 #   AW_NETSTATE=0      AW multiplayer / Exo Zombies get Wine's own network-state answer
+#   AW_HWBP64=0        disable 64-bit Rosetta hardware-breakpoint emulation for AW MP / S1X
+#   IW6_HWBP64=0       disable 64-bit Rosetta hardware-breakpoint emulation for Ghosts MP / IW6X
+#   S1X_HWBP64=0       disable 64-bit Rosetta hardware-breakpoint emulation for S1X Client
+#   IW6X_HWBP64=0      disable 64-bit Rosetta hardware-breakpoint emulation for IW6X
 #   IW6_TUNE=0         Ghosts keeps its own tessellation/motion blur and may
 #                      load NVIDIA's HBAO+/TXAA/APEX libraries
 #   CURSOR_FIX=0       on macOS 26+, keep the transparent-cursor fix (a fast
@@ -200,11 +204,11 @@ fi
 export WINEPREFIX="$home/prefix" CX_ROOT="$engine" WINESERVER="$engine/bin/wineserver"
 # Black Ops II's offline campaign had its own prefix (removed in 1.2.1;
 # `bo2c` only stops with a message now)
-if [ "${1:-}" = bo2c ] || [ "${1:-}" = bo2s ] || [ "${1:-}" = steam ] || [ "${1:-}" = cod4x ] || [ "${1:-}" = iw7mod ] || [ "${1:-}" = horizonmw ] || [ "${1:-}" = own ]; then
+if [ "${1:-}" = bo2c ] || [ "${1:-}" = bo2s ] || [ "${1:-}" = steam ] || [ "${1:-}" = cod4x ] || [ "${1:-}" = iw7mod ] || [ "${1:-}" = iw6x ] || [ "${1:-}" = s1x ] || [ "${1:-}" = horizonmw ] || [ "${1:-}" = own ]; then
   # bo2s and the Steam Library (steam): Steam for Windows in its own prefix
   # (steam.sh), which starts the game. CoD4X (cod4x), IW7-Mod (iw7mod),
-  # Horizon MW (horizonmw) and Your Own Game Files (own): the same prefix and
-  # Steam's game setup, without Steam
+  # IW6X (iw6x), S1X Client (s1x), Horizon MW (horizonmw) and Your Own Game
+  # Files (own): the same prefix and Steam's game setup, without Steam
   if [ "${1:-}" = bo2c ]; then export WINEPREFIX="$home/prefix-bo2c"; else export WINEPREFIX="$home/prefix-steam"; fi
   # its Wine server runs through a link outside the engine folder, so the app
   # doesn't count the campaign's prefix as a game running
@@ -411,6 +415,28 @@ game=${1:-}; mode=${2:-}
     pkill -KILL -if 'iw7-mod\.exe|iw7_ship\.exe' 2>/dev/null || true
   fi
   exit 0; }
+[ "$game:$mode" = stop:iw6x ] && {
+  if is_default_home; then
+    pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+  fi
+  restore_display
+  if is_default_home; then
+    pkill -TERM -if 'iw6x\.exe' 2>/dev/null || true
+    for _i in $(seq 1 15); do pgrep -if 'iw6x\.exe' >/dev/null 2>&1 || break; sleep 0.2; done
+    pkill -KILL -if 'iw6x\.exe' 2>/dev/null || true
+  fi
+  exit 0; }
+[ "$game:$mode" = stop:s1x ] && {
+  if is_default_home; then
+    pkill -TERM -f '/tools/displaymode [0-9]' 2>/dev/null || true
+  fi
+  restore_display
+  if is_default_home; then
+    pkill -TERM -if 's1x\.exe' 2>/dev/null || true
+    for _i in $(seq 1 15); do pgrep -if 's1x\.exe' >/dev/null 2>&1 || break; sleep 0.2; done
+    pkill -KILL -if 's1x\.exe' 2>/dev/null || true
+  fi
+  exit 0; }
 [ "$game" = stop ] && {
   rm -f "$home/cache/.sil-prewarmed"
   # Restore display mode & gamma BEFORE stopping wineservers so macOS never
@@ -492,7 +518,7 @@ if [ "$game" = prewarm ]; then
   fi
   [ -x "$plain_wine" ] && [ -x "$WINESERVER" ] && [ -d "$WINEPREFIX/drive_c" ] || exit 0
   # Only pre-warm when idle (no game running and no wineserver already up).
-  sil_wine_running 't4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|iw7_ship\.exe|iw7-mod\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|h2-mod\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|hmw launcher\.exe|cb-launcher\.exe|codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp_s\.exe|cod2mp_s\.exe|codwaw\.exe|codwawmp\.exe|blackops\.exe|blackopsmp\.exe|modlauncher\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe' && exit 0
+  sil_wine_running 't4mp\.exe|t4sp\.exe|t5mp\.exe|t5sp\.exe|t6mp\.exe|t6zm\.exe|t6sp\.exe|t6sp-mod\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|iw4sp\.exe|iw4mp\.exe|iw5mp\.exe|iw5sp\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|blackops4\.exe|iw4x(-launcher)?\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|iw6x\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|s1x\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|iw7_ship\.exe|iw7-mod\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|h2-mod\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|hmw launcher\.exe|cb-launcher\.exe|codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp_s\.exe|cod2mp_s\.exe|codwaw\.exe|codwawmp\.exe|blackops\.exe|blackopsmp\.exe|modlauncher\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe' && exit 0
   pgrep -f "$WINESERVER" >/dev/null 2>&1 && exit 0
   if ! prefix_wineserver_alive "$WINEPREFIX"; then
     reap_orphan_winedevices "$WINEPREFIX"
@@ -533,10 +559,12 @@ wait_wine_exit() {   # wait_wine_exit <eregex> [wait_for_spawn:0|1]
 [ -x "$wine" ] || die "the engine is not installed"
 # CoD4X, IW7-Mod or Your Own Game Files without the Steam Library set up yet:
 # Steam's prefix, without Steam (Steam for Windows can be added to it later)
-if { [ "$game" = cod4x ] || [ "$game" = iw7mod ] || [ "$game" = horizonmw ] || [ "$game" = own ]; } && [ ! -f "$WINEPREFIX/system.reg" ]; then
+if { [ "$game" = cod4x ] || [ "$game" = iw7mod ] || [ "$game" = iw6x ] || [ "$game" = s1x ] || [ "$game" = horizonmw ] || [ "$game" = own ]; } && [ ! -f "$WINEPREFIX/system.reg" ]; then
   case "$game" in
     cod4x)     own_init_label="CoD4X" ;;
     iw7mod)    own_init_label="IW7-Mod" ;;
+    iw6x)      own_init_label="IW6X" ;;
+    s1x)       own_init_label="S1X Client" ;;
     horizonmw) own_init_label="Horizon MW" ;;
     *)         own_init_label="offline games" ;;
   esac
@@ -850,7 +878,7 @@ case "$game:$mode" in
       . "$kit/tools/iw7mod.sh"
       sil_iw7mod_use "$dir" || die "$i7_error"
       . "$kit/tools/cblauncher.sh"
-      dir=$i7_dir
+      dir=$i7_dir cbl_game_key=iw cbl_play_mode=
     fi ;;
   # CoD4X (tools/cod4x.sh): Call of Duty 4 multiplayer with the Steam Library's
   # setup for it (steam cod4-mp) from CoD4X's own folder (a copy of Steam's
@@ -899,17 +927,70 @@ case "$game:$mode" in
     . "$kit/tools/iw7mod.sh"
     sil_iw7mod_use "${IW7MOD_DIR:-}" || die "$i7_error"
     . "$kit/tools/cblauncher.sh"
-    dir=$i7_dir t=steam ;;
+    dir=$i7_dir t=steam cbl_game_key=iw cbl_play_mode= ;;
   iw7mod:launcher)
     . "$kit/tools/cblauncher.sh"
+    sync_own_engine_module_from_allowlist ntdll.so ||
+      printf '%s\n' 'Warning: could not install the ntdll update.' >&2
     iw7_qos_dyld=$(sil_classic_qos_dyld)
-    SIL_CLASSIC_QOS_DYLD="$iw7_qos_dyld" sil_cbl_open "${IW7MOD_DIR:-}" || die "$cbl_error"
+    SIL_CLASSIC_QOS_DYLD="$iw7_qos_dyld" sil_cbl_open iw "${IW7MOD_DIR:-}" || die "$cbl_error"
     exit 0 ;;
   iw7mod:launcher-update)
     . "$kit/tools/cblauncher.sh"
     sil_cbl_fetch 1 || die "$cbl_error"
     exit 0 ;;
   iw7mod:launcher-stop)
+    . "$kit/tools/cblauncher.sh"
+    sil_cbl_stop
+    exit 0 ;;
+  # IW6X (tools/iw6x.sh): Call of Duty: Ghosts through CB Launcher from a
+  # standalone Ghosts folder (never Steam Library), sharing prefix-steam's CB
+  # Launcher account/pipe with all Ghosts patches adapted via IW6X_* switches.
+  iw6x:play|iw6x:sp|iw6x:mp)
+    . "$kit/tools/steam-games.sh"
+    . "$kit/tools/iw6x.sh"
+    sil_iw6x_use "${IW6X_DIR:-}" || die "$iw6x_error"
+    . "$kit/tools/cblauncher.sh"
+    dir=$iw6x_dir t=steam cbl_game_key=ghosts cbl_play_mode=
+    [ "$mode" != play ] && cbl_play_mode=$mode ;;
+  iw6x:launcher)
+    . "$kit/tools/cblauncher.sh"
+    sync_own_engine_module_from_allowlist ntdll.so ||
+      printf '%s\n' 'Warning: could not install the ntdll update.' >&2
+    iw6x_qos_dyld=$(sil_classic_qos_dyld)
+    SIL_CLASSIC_QOS_DYLD="$iw6x_qos_dyld" sil_cbl_open ghosts "${IW6X_DIR:-}" || die "$cbl_error"
+    exit 0 ;;
+  iw6x:launcher-update)
+    . "$kit/tools/cblauncher.sh"
+    sil_cbl_fetch 1 || die "$cbl_error"
+    exit 0 ;;
+  iw6x:launcher-stop)
+    . "$kit/tools/cblauncher.sh"
+    sil_cbl_stop
+    exit 0 ;;
+  # S1X Client (tools/s1x.sh): Call of Duty: Advanced Warfare through CB
+  # Launcher from a standalone AW folder (never Steam Library), sharing
+  # prefix-steam's CB Launcher account/pipe with all AW patches adapted via
+  # S1X_* switches.
+  s1x:play|s1x:sp|s1x:mp|s1x:zm|s1x:sv)
+    . "$kit/tools/steam-games.sh"
+    . "$kit/tools/s1x.sh"
+    sil_s1x_use "${S1X_DIR:-}" || die "$s1x_error"
+    . "$kit/tools/cblauncher.sh"
+    dir=$s1x_dir t=steam cbl_game_key=aw cbl_play_mode=
+    [ "$mode" != play ] && cbl_play_mode=$mode ;;
+  s1x:launcher)
+    . "$kit/tools/cblauncher.sh"
+    sync_own_engine_module_from_allowlist ntdll.so ||
+      printf '%s\n' 'Warning: could not install the ntdll update.' >&2
+    s1x_qos_dyld=$(sil_classic_qos_dyld)
+    SIL_CLASSIC_QOS_DYLD="$s1x_qos_dyld" sil_cbl_open aw "${S1X_DIR:-}" || die "$cbl_error"
+    exit 0 ;;
+  s1x:launcher-update)
+    . "$kit/tools/cblauncher.sh"
+    sil_cbl_fetch 1 || die "$cbl_error"
+    exit 0 ;;
+  s1x:launcher-stop)
     . "$kit/tools/cblauncher.sh"
     sil_cbl_stop
     exit 0 ;;
@@ -982,7 +1063,7 @@ case "$game:$mode" in
     bnet_title "$mode" || die "unknown Battle.net game: $mode"
     dir=$(bnet_gamedir "$b_id") t=bnet
     [ -n "$dir" ] || die "$b_name is not installed in Battle.net yet: press Install in the Battle.net section, then Play" ;;
-  *) die "usage: launch.sh waw|bo1|bo2|iw5 online|zombies|campaign|mp [name], launch.sh iw4 play|launcher|bots, launch.sh iw6 play, launch.sh boiii play|launcher, launch.sh steam <game>-<sp|mp|zm>, launch.sh own <cod1|uo|cod2|cod4|waw|mw2|mw3|bo2|ghosts|aw|mwr|wwii|mw2r>-<sp|mp|zm>, launch.sh cod4x play|bots, launch.sh iw7mod play, launch.sh horizonmw play|launcher|update, launch.sh iw8mod warzone, launch.sh battlenet <game>, or launch.sh stop" ;;
+  *) die "usage: launch.sh waw|bo1|bo2|iw5 online|zombies|campaign|mp [name], launch.sh iw4 play|launcher|bots, launch.sh iw6 play, launch.sh boiii play|launcher, launch.sh steam <game>-<sp|mp|zm>, launch.sh own <cod1|uo|cod2|cod4|waw|mw2|mw3|bo2|ghosts|aw|mwr|wwii|mw2r>-<sp|mp|zm>, launch.sh cod4x play|bots, launch.sh iw6x play|launcher, launch.sh s1x play|launcher, launch.sh iw7mod play|launcher, launch.sh horizonmw play|launcher|update, launch.sh iw8mod warzone, launch.sh battlenet <game>, or launch.sh stop" ;;
 esac
 # Scope ntdll.so Rosetta 2 hot-pages runtime patching strictly to Plutonium on
 # macOS 26+ by default (off on macOS < 26 and all non-Plutonium titles such as
@@ -1118,7 +1199,7 @@ prewarm_active=0
 need_stop=1
 # The first server reset used to close CB Launcher before Play could hand
 # the request to it. Keep the same account and Wine session throughout.
-[ "${s_client:-}" = iw7mod ] && need_stop=0
+case "${s_client:-}" in iw7mod|iw6x|s1x) need_stop=0 ;; esac
 if [ -f "$home/cache/.sil-prewarmed" ] && [ "$mode" != online ] &&
    case "$t" in t4|t5|t6|iw5|iw4) true ;; *) false ;; esac; then
   if pgrep -f "$engine/bin/wineserver" >/dev/null 2>&1 &&
@@ -1240,7 +1321,8 @@ install_own_engine_module ntdll.so \
   d72f4350b1a9533fa772482e6734da57b4b5f611711d57994756a71fa0778715 \
   7d48fea8725d61f3fad9068e5693ee69f61680c961eafe6acf80b60501516531 \
   8062ae779b0fa10f5913d0cff992ef69bd16243ae1f1c6789bc562147d713ca8 \
-  2068ba701d0c64ec4a9a4304103380582487beaa8f6df4f98bee997c75623dfc ||
+  2068ba701d0c64ec4a9a4304103380582487beaa8f6df4f98bee997c75623dfc \
+  cf6619544a4201c18b4b337f6cbc15dc6a3a2cf489ab4d3aedbadcc167d64ae4 ||
   printf '%s\n' 'Warning: could not install the ntdll update.' >&2
 export SIL_BATCH_SDL_STICKS=0
 unset SIL_BO1_BATCH_SWITCH_STICKS
@@ -1324,7 +1406,7 @@ esac
 # CB Launcher's Chromium sign-in UI and HMW Launcher's Avalonia UI run in
 # prefix-steam: keep the macOS pointer visible so opening either launcher
 # never writes __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR=1 into user.reg.
-[ "${s_client:-}" = iw7mod ] && cursor_fix=0
+case "${s_client:-}" in iw7mod|iw6x|s1x) cursor_fix=0 ;; esac
 [ "${hmw_open_launcher:-0}" = 1 ] && cursor_fix=0
 # Our winemac.so carries the mouse-look input fix (ADS+shoot jumping & 1000 Hz
 # coalescing), cursor fix, and Cmd-Tab hide for every game; optional changes
@@ -2422,6 +2504,31 @@ else
   clear_env __CX_UNIX_SIL_AUDIO_OUTPUT_UID
   clear_env __CX_UNIX_SIL_AUDIO_FOLLOW_DEFAULT
 fi
+# 64-bit Rosetta hardware execution breakpoint emulation (ntdll.so SIL_HWBP64=1,
+# zero guest memory writes via PROT_READ NX + near-slab shadow basic blocks):
+# required by Arxan's DR0-DR3 Demonware sign-in path in Advanced Warfare MP
+# (Steam s1_mp64_ship.exe and S1X Client s1x.exe) and Ghosts MP (Steam
+# iw6mp64_ship.exe and IW6X iw6x.exe). Promote via __CX_UNIX_SIL_HWBP64 in
+# HKCU\Environment so launcher-spawned children (CB Launcher -> s1x.exe /
+# iw6x.exe) inherit it, and clear on non-HWBP games or explicit opt-outs.
+sil_hwbp64_active=0
+if [ "${SIL_HWBP64:-1}" != 0 ]; then
+  case "$t:${s_id:-}:${s_part:-}" in
+    steam:aw:mp)     [ "${AW_HWBP64:-1}" != 0 ]  && sil_hwbp64_active=1 ;;
+    steam:ghosts:mp) [ "${IW6_HWBP64:-1}" != 0 ] && sil_hwbp64_active=1 ;;
+  esac
+fi
+if [ "$sil_hwbp64_active" = 1 ]; then
+  set_env SIL_HWBP64 1
+  set_env __CX_UNIX_SIL_HWBP64 1
+else
+  if [ "${SIL_HWBP64:-}" = 1 ]; then unset SIL_HWBP64; fi
+  if [ -n "${__CX_UNIX_SIL_HWBP64:-}" ] ||
+     grep -qE '^"(__CX_UNIX_)?SIL_HWBP64"=' "$WINEPREFIX/user.reg" 2>/dev/null; then
+    clear_env __CX_UNIX_SIL_HWBP64
+    reg delete 'HKCU\Environment' /v SIL_HWBP64 /f
+  fi
+fi
 sync_ds4_cx_env
 
 # Return 0 iff <file> is a 64-bit Windows PE binary (PE32+ x86-64 or ARM64).
@@ -2697,7 +2804,9 @@ fi
 set_env DXMT_CONFIG "$(dxmt_config BO2 "$maxfps")"
 if [ "$t" = steam ] && [ "$s_kind" = iw6 ]; then
   steam_ids=; on IW6_GPU_ID && steam_ids="dxgi.customVendorId=1002;dxgi.customDeviceId=67df;"
-  set_env DXMT_CONFIG "$steam_ids$(dxmt_config IW6 "${IW6_MAXFPS:-$maxfps}")"
+  iw6_dxmt_cap=${IW6_MAXFPS:-$maxfps}
+  [ "${s_client:-}" = iw6x ] && iw6_dxmt_cap=${IW6X_MAXFPS:-$maxfps}
+  set_env DXMT_CONFIG "$steam_ids$(dxmt_config IW6 "$iw6_dxmt_cap")"
 fi
 # Advanced Warfare: DXMT's defaults (async pipelines, pacing at the refresh
 # rate) without Ghosts' AMD GPU id; AW_ASYNC / AW_FRAME_PACING=0 turn them off
@@ -3243,6 +3352,7 @@ if [ "$t" = steam ]; then
   # changes nothing. AW_NETSTATE=0: Wine's own.
   netstate_switch=
   case "$s_id:$s_part" in wwii:mp|wwii:zm) netstate_switch=WW2_NETSTATE ;; aw:mp) netstate_switch=AW_NETSTATE ;; esac
+  [ "${s_client:-}" = s1x ] && netstate_switch=AW_NETSTATE
   if [ -n "$netstate_switch" ]; then
     s32="$WINEPREFIX/drive_c/windows/system32" wn="$engine/lib/wine/x86_64-windows/wininet.dll"
     if on "$netstate_switch" && [ -f "$kit/payload/steam/wwii-wininet.dll" ] && [ -f "$wn" ] &&
@@ -3541,9 +3651,11 @@ if [ "$t" = steam ]; then
   # is not running, so they are stale here
   rm -f -- "$dir/__${s_exe%.exe}"
   case "${s_kind:-}" in
-    t6) rm -f -- "$dir/__t6sp" "$dir/__T6SP-Mod" ;;
-    h1) rm -f -- "$dir/__h1Exe" "$dir/__h1_sp64_ship" "$dir/__h1_mp64_ship" ;;
-    h2) rm -f -- "$dir/__h2Exe" "$dir/__MW2CR" ;;
+    t6)  rm -f -- "$dir/__t6sp" "$dir/__T6SP-Mod" ;;
+    iw6) rm -f -- "$dir/__iw6sp64_ship" "$dir/__iw6mp64_ship" ;;
+    s1)  rm -f -- "$dir/__s1Exe" "$dir/__s1_sp64_ship" "$dir/__s1_mp64_ship" ;;
+    h1)  rm -f -- "$dir/__h1Exe" "$dir/__h1_sp64_ship" "$dir/__h1_mp64_ship" ;;
+    h2)  rm -f -- "$dir/__h2Exe" "$dir/__MW2CR" ;;
   esac
   # Call of Duty (OpenGL), COD1_GLDIRECT (on by default; 0 = Apple's OpenGL): GLDirect 5
   # (github.com/MrRendroc/gldirect, MIT: Mesa's OpenGL on Direct3D 9) as its
@@ -3699,6 +3811,10 @@ if [ "$t" = steam ]; then
     # filesystem.cpp) and writes the dvars without a readable name as the game
     # does (setcl <checksum>): the same two values, in its profile
     steam_config "$dir/iw7-mod" "${dw:-}" "${dh:-}" "${hz:-}" "$home/cache/steam-$s_id/$s_client-home"
+  elif [ "${s_client:-}" = iw6x ] || [ "${s_client:-}" = s1x ]; then
+    # IW6X and S1X Client keep their profiles directly in <game>/players2/
+    # (no subfolder redirect), writing both config.cfg and config_mp.cfg.
+    steam_config "$dir" "${dw:-}" "${dh:-}" "${hz:-}" "$home/cache/steam-$s_id/$s_client-home"
   elif [ -n "${dir:-}" ]; then
     steam_config "$dir" "${dw:-}" "${dh:-}" "${hz:-}" "$home/cache/$steam_cache_tag"
   fi
@@ -3754,11 +3870,14 @@ if [ "$t" = steam ]; then
   reg_flush
   # A Steam opened meanwhile (the app's Open Steam) would not have this
   # environment: close it, Steam starts again below. Keep CB Launcher alive
-  # when launching IW7-Mod so the shared wineserver named pipe stays connected.
-  if [ "${s_client:-}" != iw7mod ]; then
-    "$WINESERVER" -k 2>/dev/null; "$WINESERVER" -w 2>/dev/null
-    declare -F configure_ds4_cx_env >/dev/null 2>&1 && configure_ds4_cx_env "$WINEPREFIX" || true
-  fi
+  # when launching IW7-Mod, IW6X, or S1X Client so the shared wineserver
+  # named pipe stays connected.
+  case "${s_client:-}" in
+    iw7mod|iw6x|s1x) ;;
+    *)
+      "$WINESERVER" -k 2>/dev/null; "$WINESERVER" -w 2>/dev/null
+      declare -F configure_ds4_cx_env >/dev/null 2>&1 && configure_ds4_cx_env "$WINEPREFIX" || true ;;
+  esac
   console=/nonexistent cseen=0
   # Steam for Windows starts the Steam Library's games; the community clients
   # (s_client) start their own executable without it. CoD4X too, but a CoD4X
@@ -4033,10 +4152,10 @@ PY
   elif [ "${m_mod:-}" = cleanops ] && [ -f "$dir/d3d11.dll" ]; then
     cleanops_dll_sha=$(shasum -a 256 "$dir/d3d11.dll" 2>/dev/null | cut -d' ' -f1)
   fi
-  if [ "${s_client:-}" = iw7mod ]; then
-    printf '%s\n' 'Siliconium: Infinite Warfare via CB Launcher' >> "$log"
-    iw7_qos_dyld=$(sil_classic_qos_dyld)
-    SIL_CLASSIC_QOS_DYLD="$iw7_qos_dyld" sil_cbl_play_iw7 "$dir" "$plain_wine" || die "$cbl_error"
+  if [ "${s_client:-}" = iw7mod ] || [ "${s_client:-}" = iw6x ] || [ "${s_client:-}" = s1x ]; then
+    printf 'Siliconium: %s via CB Launcher\n' "$s_name" >> "$log"
+    cbl_qos_dyld=$(sil_classic_qos_dyld)
+    SIL_CLASSIC_QOS_DYLD="$cbl_qos_dyld" sil_cbl_play_game "${cbl_game_key:-iw}" "$dir" "$plain_wine" "${cbl_play_mode:-}" || die "$cbl_error"
   elif [ "$s_own" = 1 ]; then
     steam_miles_audio env -u WINELOADER "$engine/lib/wine/x86_64-unix/wine"
     # BO3 uses one executable for every mode and has no in-game switch relay.
@@ -4057,6 +4176,11 @@ PY
     steam_env=()
     [ "${s_client:-}" != own ] && steam_env=(SteamAppId="$s_app" SteamGameId="$s_app")
     [ "$s_kind" = q3 ] && steam_env+=(WINEPATH='C:\Program Files (x86)\Steam')
+    # 64-bit Rosetta hardware execution breakpoint emulation (ntdll.so SIL_HWBP64=1,
+    # zero guest memory writes via PROT_READ NX + near-slab shadow basic blocks):
+    # required by Arxan's DR0-DR3 (DR7=0x155) Demonware sign-in path in Steam
+    # Advanced Warfare MP/Exo Zombies (s1_mp64_ship.exe) and Ghosts MP (iw6mp64_ship.exe).
+    [ "${sil_hwbp64_active:-0}" = 1 ] && steam_env+=(SIL_HWBP64=1)
     # Always pass IWPAD_EXE="$s_exe" when launching via iw-pad.exe (CoD1, UO,
     # CoD2, WaW, MW2, MW3) so case-mismatched or multi-exe folders launch the
     # exact target executable. Because iw-pad.exe skips creating
@@ -4151,21 +4275,37 @@ PY
     ps -axo pid=,args= | awk -v name="$1" 'BEGIN { n = tolower(name) } { l = tolower($0) } index(l, n) && l !~ /iw6-focus|iw6-restore\.exe|launch\.sh|awk/ { print $1 }'
   }
   game_pid=
-  # (IW7-Mod's updater fetches its data files, ~376 MB, before the game opens
-  # the first time, at a low CPU load: up to 20 minutes)
-  start_wait=720; [ "${s_client:-}" = iw7mod ] && start_wait=4800
+  # CB Launcher clients (IW7-Mod, IW6X, S1X) may fetch client data files or
+  # run game repairs before launching, at a low CPU load: wait up to 20 minutes.
+  cbl_is_client=0
+  cbl_dl_dir= cbl_dl_est_kb=0 cbl_dl_est_mb=0 cbl_dl_label= cbl_game_title=
+  case "${s_client:-}" in
+    iw7mod)
+      cbl_is_client=1
+      cbl_dl_dir="$dir/iw7-mod" cbl_dl_est_kb=385024 cbl_dl_est_mb=376
+      cbl_dl_label="IW7-Mod" cbl_game_title="Infinite Warfare" ;;
+    iw6x)
+      cbl_is_client=1
+      cbl_dl_dir="$dir/data" cbl_dl_est_kb=23552 cbl_dl_est_mb=23
+      cbl_dl_label="IW6X" cbl_game_title="Ghosts" ;;
+    s1x)
+      cbl_is_client=1
+      cbl_dl_dir="$dir/data" cbl_dl_est_kb=8397 cbl_dl_est_mb=8
+      cbl_dl_label="S1X Client" cbl_game_title="Advanced Warfare" ;;
+  esac
+  start_wait=720; [ "$cbl_is_client" = 1 ] && start_wait=4800
   # Steam may need to finish installing the shared redistributables first.
   if [ "${m_mod:-}" = t7patch ] || [ "${m_mod:-}" = cleanops ]; then start_wait=2400; fi
   i7_t0= i7_kb0=0 i7_last_kb=0 i7_last_msg=""
-  if [ "${s_client:-}" = iw7mod ] && [ -d "$dir/iw7-mod" ]; then
-    i7_kb0=$(du -sk "$dir/iw7-mod" 2>/dev/null | awk '{print $1}')
+  if [ "$cbl_is_client" = 1 ] && [ -n "$cbl_dl_dir" ] && [ -d "$cbl_dl_dir" ]; then
+    i7_kb0=$(du -sk "$cbl_dl_dir" 2>/dev/null | awk '{print $1}')
     i7_kb0=${i7_kb0:-0}; i7_last_kb=$i7_kb0
   fi
   for _w in $(seq 1 "$start_wait"); do
     candidates=$(game_pids "$s_exe")
-    if [ "${s_client:-}" = iw7mod ] && [ -z "$candidates" ] && [ "$_w" -ge 40 ] &&
+    if [ "$cbl_is_client" = 1 ] && [ -z "$candidates" ] && [ "$_w" -ge 40 ] &&
        [ $((_w % 8)) = 0 ] && ! sil_cbl_is_running; then
-      die "CB Launcher closed before Infinite Warfare started. Check logs/cb-launcher.log."
+      die "CB Launcher closed before $cbl_game_title started. Check logs/cb-launcher.log."
     fi
     for pid in $candidates; do
       if [ "${m_mod:-}" = t7patch ]; then
@@ -4179,8 +4319,8 @@ PY
       cpu=$(ps -o %cpu= -p "$pid" 2>/dev/null | tr -d ' '); cpu=${cpu%%.*}
       [ "${cpu:-0}" -gt 20 ] && { game_pid=$pid; break 2; }
     done
-    if [ "${s_client:-}" = iw7mod ] && [ $((_w % 8)) = 0 ] && [ -d "$dir/iw7-mod" ]; then
-      i7_kb=$(du -sk "$dir/iw7-mod" 2>/dev/null | awk '{print $1}'); i7_kb=${i7_kb:-0}
+    if [ "$cbl_is_client" = 1 ] && [ $((_w % 8)) = 0 ] && [ -n "$cbl_dl_dir" ] && [ -d "$cbl_dl_dir" ]; then
+      i7_kb=$(du -sk "$cbl_dl_dir" 2>/dev/null | awk '{print $1}'); i7_kb=${i7_kb:-0}
       if [ "$i7_kb" -gt "$i7_last_kb" ]; then
         i7_now=$(date +%s)
         [ -z "$i7_t0" ] && { i7_t0=$i7_now; i7_kb0=$i7_kb; }
@@ -4190,7 +4330,7 @@ PY
         i7_extra=""
         if [ "$i7_dt" -ge 2 ] && [ "$i7_dkb" -gt 256 ]; then
           i7_spd=$(awk -v d="$i7_dkb" -v t="$i7_dt" 'BEGIN { printf "%.1f MB/s", (d / 1024.0) / t }')
-          i7_rem_kb=$((385024 - i7_kb))
+          i7_rem_kb=$((cbl_dl_est_kb - i7_kb))
           if [ "$i7_rem_kb" -gt 0 ]; then
             i7_rem=$((i7_rem_kb * i7_dt / i7_dkb))
             i7_eta=$(sil_fmt_eta "$i7_rem")
@@ -4199,7 +4339,7 @@ PY
             i7_extra=" · $i7_spd"
           fi
         fi
-        i7_msg="Downloading IW7-Mod data: ${i7_mb} / ~376 MB${i7_extra}"
+        i7_msg="Downloading $cbl_dl_label data: ${i7_mb} / ~${cbl_dl_est_mb} MB${i7_extra}"
         if [ "$i7_msg" != "$i7_last_msg" ]; then
           printf '==> %s\n' "$i7_msg"
           i7_last_msg=$i7_msg
@@ -4214,8 +4354,8 @@ PY
     esac
     sleep 0.25
   done
-  if [ -z "$game_pid" ] && [ "${s_client:-}" = iw7mod ]; then
-    die "Infinite Warfare did not start. Check CB Launcher for sign-in or update messages."
+  if [ -z "$game_pid" ] && [ "$cbl_is_client" = 1 ]; then
+    die "$cbl_game_title did not start. Check CB Launcher for sign-in or update messages."
   elif [ -z "$game_pid" ] && [ -n "${s_client:-}" ]; then
     if [ "$s_client" = own ] && [ "$s_id" = bo2 ] &&
        printf '%s' "$dir" | grep -iq '/steamapps/common/' &&

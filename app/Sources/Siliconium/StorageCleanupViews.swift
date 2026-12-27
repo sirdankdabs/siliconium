@@ -402,7 +402,8 @@ enum StorageCleanupService {
         switch raw.lowercased() {
         case "iw4", "iw4x": return "mw2"
         case "iw5": return "mw3"
-        case "iw6": return "ghosts"
+        case "iw6", "iw6x": return "ghosts"
+        case "s1x": return "aw"
         case "cod4x": return "cod4"
         case "iw7mod": return "iw"
         case "horizonmw", "hmw": return "mwr"

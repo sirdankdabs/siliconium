@@ -608,34 +608,50 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       # the GPU under DXMT) or subdivision every start; motion blur, fur, vsync
       # and automatic texture sizing off the first time only. The multiplayer
       # (iw6mp64_ship.exe: same renderer and setting names) keeps its own in
-      # players2/config_mp.cfg (its strings: players2, config_mp.cfg)
+      # players2/config_mp.cfg (its strings: players2, config_mp.cfg). IW6X
+      # plays SP and MP from the same tab via CB Launcher, so write both configs
+      # and include r_subdiv / r_adaptiveSubdiv directly in config*.cfg.
       sub=$(steam_subdir "$dir" players2)
-      case "$s_part" in sp) f="$sub/config.cfg" ;; mp) f="$sub/config_mp.cfg" ;; *) return 0 ;; esac
-      mkdir -p "$sub" "$marks" && { [ -f "$f" ] || : > "$f"; } || return 0
-      local ghosts_pairs=()
-      if [ "${STEAM_SCREEN:-1}" != 0 ] && ! grep -Eiq '^[[:space:]]*seta[[:space:]]+r_displayMode[[:space:]]+"windowed( \(no border\))?"' "$f"; then
-        ghosts_pairs+=(com_recommendedSet=1 "r_displayMode=windowed (no border)" r_monitor=0 vid_xpos=0 vid_ypos=0)
-        [ -n "$w" ] && [ -n "$h" ] && ghosts_pairs+=("r_mode=${w}x$h")
-        [ -n "$hz" ] && ghosts_pairs+=("r_displayRefresh=$hz Hz")
-      elif steam_cfg_borderless_primary "$f"; then
-        ghosts_pairs+=(vid_xpos=0 vid_ypos=0)
-        [ "${STEAM_SCREEN:-1}" != 0 ] && [ -n "$hz" ] && ghosts_pairs+=("r_displayRefresh=$hz Hz")
+      local g_mark="" g_first=0 g_screen=1
+      if [ "${s_client:-}" = iw6x ]; then
+        files=("$sub/config.cfg" "$sub/config_mp.cfg")
+        g_mark="$marks/.defaults-iw6x"
+        [ "${IW6_SCREEN:-${STEAM_SCREEN:-1}}" != 0 ] || g_screen=0
+      else
+        case "$s_part" in sp) files=("$sub/config.cfg") ;; mp) files=("$sub/config_mp.cfg") ;; *) return 0 ;; esac
+        g_mark="$marks/.defaults-ghosts-$s_part"
+        [ "${STEAM_SCREEN:-1}" != 0 ] || g_screen=0
       fi
-      if on IW6_TUNE; then
-        # SSAO and tessellation every start: both page-faulted the GPU on Steam's
-        # Ghosts (2026-11-20: SSAO High after ~3.5 min, tessellation Near after
-        # ~45 s; with both, Apple's shader compiler crashed), even when the
-        # player turned them on in the game's options
-        ghosts_pairs+=(cl_loadHBAODLL=0 cl_loadTXAADLL=0 r_apex_turbulence=0 r_ssao=0_Off r_tessellation=0_Off r_subdivLimit=0)
-        if [ ! -f "$marks/.defaults-ghosts-$s_part" ]; then
-          local g_picmip=0
-          [ "${SIL_RAM_GB:-16}" -le 8 ] && g_picmip=1
-          ghosts_pairs+=(r_vsync=0 r_mbEnable=0 r_mbEnableA=0 r_fur_shader=0 r_picmip_manual=1
-                         "r_picmip=$g_picmip" "r_picmip_bump=$g_picmip" "r_picmip_spec=$g_picmip" r_picmip_water=0)
-          : > "$marks/.defaults-ghosts-$s_part"
+      mkdir -p "$sub" "$marks" || return 0
+      if on IW6_TUNE && [ ! -f "$g_mark" ]; then g_first=1; fi
+      for f in "${files[@]}"; do
+        [ -f "$f" ] || : > "$f" || continue
+        local ghosts_pairs=()
+        if [ "$g_screen" = 1 ] && ! grep -Eiq '^[[:space:]]*seta[[:space:]]+r_displayMode[[:space:]]+"windowed( \(no border\))?"' "$f"; then
+          ghosts_pairs+=(com_recommendedSet=1 "r_displayMode=windowed (no border)" r_monitor=0 vid_xpos=0 vid_ypos=0)
+          [ -n "$w" ] && [ -n "$h" ] && ghosts_pairs+=("r_mode=${w}x$h")
+          [ -n "$hz" ] && ghosts_pairs+=("r_displayRefresh=$hz Hz")
+        elif steam_cfg_borderless_primary "$f"; then
+          ghosts_pairs+=(vid_xpos=0 vid_ypos=0)
+          [ "$g_screen" = 1 ] && [ -n "$hz" ] && ghosts_pairs+=("r_displayRefresh=$hz Hz")
         fi
-      fi
-      steam_cfg_batch "$f" "${ghosts_pairs[@]}"
+        if on IW6_TUNE; then
+          # SSAO and tessellation every start: both page-faulted the GPU on Steam's
+          # Ghosts (2026-11-20: SSAO High after ~3.5 min, tessellation Near after
+          # ~45 s; with both, Apple's shader compiler crashed), even when the
+          # player turned them on in the game's options
+          ghosts_pairs+=(cl_loadHBAODLL=0 cl_loadTXAADLL=0 r_apex_turbulence=0 r_ssao=0_Off r_tessellation=0_Off r_subdivLimit=0)
+          [ "${s_client:-}" = iw6x ] && ghosts_pairs+=(r_subdiv=0 r_adaptiveSubdiv=0)
+          if [ "$g_first" = 1 ]; then
+            local g_picmip=0
+            [ "${SIL_RAM_GB:-16}" -le 8 ] && g_picmip=1
+            ghosts_pairs+=(r_vsync=0 r_mbEnable=0 r_mbEnableA=0 r_fur_shader=0 r_picmip_manual=1
+                           "r_picmip=$g_picmip" "r_picmip_bump=$g_picmip" "r_picmip_spec=$g_picmip" r_picmip_water=0)
+          fi
+        fi
+        [ "${#ghosts_pairs[@]}" -gt 0 ] && steam_cfg_batch "$f" "${ghosts_pairs[@]}"
+      done
+      [ "$g_first" = 1 ] && : > "$g_mark"
       return 0 ;;
     aw)
       # Advanced Warfare (Sledgehammer s1 engine): left alone it chose exclusive
@@ -643,34 +659,52 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
       # desktop's size and held rate; once: fullscreen, 16x anisotropy, VSync off,
       # Apple-tuned AO/SSS/motion-blur defaults (same Sledgehammer family verified
       # on WWII), and safe video-memory budget to avoid swap thrashing on 8-16 GB Macs.
+      # S1X Client launches SP, MP, Zombies, and Survival from one tab via CB
+      # Launcher, so write both config.cfg and config_mp.cfg.
       sub=$(steam_subdir "$dir" players2)
-      case "$s_part" in sp) f="$sub/config.cfg" ;; mp) f="$sub/config_mp.cfg" ;; *) return 0 ;; esac
-      mkdir -p "$sub" "$marks" && { [ -f "$f" ] || : > "$f"; } || return 0
-      local aw_pairs=()
-      if [ "${STEAM_SCREEN:-1}" != 0 ]; then   # fullscreen at desktop size every start (STEAM_SCREEN=0 preserves player's mode)
-        [ -n "$w" ] && [ -n "$h" ] && aw_pairs+=("r_mode=${w}x$h")
-        [ -n "$hz" ] && aw_pairs+=("r_refreshRate=$hz.00 Hz")
-        aw_pairs+=(r_fullscreen=1 r_fullscreenWindow=0)
+      local aw_mark="" aw_first=0
+      if [ "${s_client:-}" = s1x ]; then
+        files=("$sub/config.cfg" "$sub/config_mp.cfg")
+        aw_mark="$marks/.defaults-s1x"
+      else
+        case "$s_part" in sp) files=("$sub/config.cfg") ;; mp) files=("$sub/config_mp.cfg") ;; *) return 0 ;; esac
+        aw_mark="$marks/.defaults-aw-$s_part"
       fi
-      if [ ! -f "$marks/.defaults-aw-$s_part" ]; then
-        local aw_vmem=0.85
-        [ "${SIL_RAM_GB:-16}" -le 8 ] && aw_vmem=0.75
-        aw_pairs+=(r_texFilterAnisoMax=16
-                   r_vsync=0 r_ssaoLimit=1 r_mdaoLimit=0 r_sssLimit=0 r_mbLimit=0
-                   "r_videoMemoryScale=$aw_vmem")
-        : > "$marks/.defaults-aw-$s_part"
-      fi
-      # WWII's two engine fixes (Sledgehammer's next engine, s2):
-      # - campaign shader preload off by default (AW_PRELOAD=1 leaves it on)
-      # - multiplayer frame cap in profile (AW_MP_MAXFPS=0 leaves it alone)
-      if [ "$s_part" = sp ]; then
-        if [ "${AW_PRELOAD:-0}" = 1 ]; then aw_pairs+=(r_preloadShaders=1); else aw_pairs+=(r_preloadShaders=0); fi
-      elif [ "${AW_MP_MAXFPS:-1}" != 0 ] && [ -n "$hz" ]; then
-        local aw_cap=$hz
-        [[ ${maxfps:-} =~ ^[1-9][0-9]*$ ]] && aw_cap=$maxfps
-        aw_pairs+=("com_maxfps=$aw_cap")
-      fi
-      steam_cfg_batch "$f" "${aw_pairs[@]}"
+      mkdir -p "$sub" "$marks" || return 0
+      [ -f "$aw_mark" ] || aw_first=1
+      for f in "${files[@]}"; do
+        [ -f "$f" ] || : > "$f" || continue
+        local aw_pairs=() aw_is_sp=0
+        if [ "${s_client:-}" = s1x ]; then
+          [ "$(basename "$f")" = config.cfg ] && aw_is_sp=1
+        elif [ "$s_part" = sp ]; then
+          aw_is_sp=1
+        fi
+        if [ "${STEAM_SCREEN:-1}" != 0 ]; then   # fullscreen at desktop size every start (STEAM_SCREEN=0 preserves player's mode)
+          [ -n "$w" ] && [ -n "$h" ] && aw_pairs+=("r_mode=${w}x$h")
+          [ -n "$hz" ] && aw_pairs+=("r_refreshRate=$hz.00 Hz")
+          aw_pairs+=(r_fullscreen=1 r_fullscreenWindow=0)
+        fi
+        if [ "$aw_first" = 1 ]; then
+          local aw_vmem=0.85
+          [ "${SIL_RAM_GB:-16}" -le 8 ] && aw_vmem=0.75
+          aw_pairs+=(r_texFilterAnisoMax=16
+                     r_vsync=0 r_ssaoLimit=1 r_mdaoLimit=0 r_sssLimit=0 r_mbLimit=0
+                     "r_videoMemoryScale=$aw_vmem")
+        fi
+        # WWII's two engine fixes (Sledgehammer's next engine, s2):
+        # - campaign shader preload off by default (AW_PRELOAD=1 leaves it on)
+        # - multiplayer frame cap in profile (AW_MP_MAXFPS=0 leaves it alone)
+        if [ "$aw_is_sp" = 1 ]; then
+          if [ "${AW_PRELOAD:-0}" = 1 ]; then aw_pairs+=(r_preloadShaders=1); else aw_pairs+=(r_preloadShaders=0); fi
+        elif [ "${AW_MP_MAXFPS:-1}" != 0 ] && [ -n "$hz" ]; then
+          local aw_cap=$hz
+          [[ ${maxfps:-} =~ ^[1-9][0-9]*$ ]] && aw_cap=$maxfps
+          aw_pairs+=("com_maxfps=$aw_cap")
+        fi
+        [ "${#aw_pairs[@]}" -gt 0 ] && steam_cfg_batch "$f" "${aw_pairs[@]}"
+      done
+      [ "$aw_first" = 1 ] && : > "$aw_mark"
       return 0 ;;
     bo3)
       # Black Ops III: what Siliconium writes for BOIII (Ezz's client, launch.sh

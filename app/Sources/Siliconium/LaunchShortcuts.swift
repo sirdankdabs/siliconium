@@ -262,7 +262,7 @@ struct LaunchTarget: Equatable, Sendable {
                 modeTitle = "HMW Launcher"
                 sublabel = "LAUNCHER"
                 defaultName = "Horizon MW Launcher"
-            } else if game == .iw7mod && modeId == "launcher" {
+            } else if game.usesCBLauncher && modeId == "launcher" {
                 modeTitle = "CB Launcher"
                 sublabel = "LAUNCHER"
                 defaultName = "CB Launcher"
@@ -510,6 +510,14 @@ enum LaunchCommandParser {
         case "boiii", "ezz":
             return .play(LaunchTarget(source: .client, gameId: "boiii", modeId: "launcher", stayOpen: stayOpen))
 
+        case "iw6x":
+            let mode = t1 == "launcher" ? "launcher" : "play"
+            return .play(LaunchTarget(source: .client, gameId: "iw6x", modeId: mode, stayOpen: stayOpen))
+
+        case "s1x", "s1xclients":
+            let mode = t1 == "launcher" ? "launcher" : "play"
+            return .play(LaunchTarget(source: .client, gameId: "s1x", modeId: mode, stayOpen: stayOpen))
+
         case "iw7mod", "iw7":
             let mode = t1 == "launcher" ? "launcher" : "play"
             return .play(LaunchTarget(source: .client, gameId: "iw7mod", modeId: mode, stayOpen: stayOpen))
@@ -547,6 +555,8 @@ enum LaunchCommandParser {
         case "offline", "own", "ownfiles", "cod3": return .ownFiles
         case "iw4", "iw4x": return .iw4
         case "cod4x": return .cod4x
+        case "iw6x": return .iw6x
+        case "s1x", "s1xclients": return .s1x
         case "boiii", "ezz": return .boiii
         case "bo3", "bo3mac": return .bo3
         case "iw7mod", "iw7": return .iw7mod
@@ -1275,7 +1285,7 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Dedicated clients ready
-        let clients: [Game] = [.cod4x, .iw4, .boiii, .iw7mod, .horizonmw, .iw8mod, .t9mod].filter { state.isReady($0) }
+        let clients: [Game] = [.cod4x, .iw4, .iw6x, .s1x, .boiii, .iw7mod, .horizonmw, .iw8mod, .t9mod].filter { state.isReady($0) }
         if !clients.isEmpty {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             let header = NSMenuItem(title: "Clients", action: nil, keyEquivalent: "")

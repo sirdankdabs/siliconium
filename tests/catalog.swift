@@ -8,6 +8,42 @@ struct CatalogTests {
         let rows = GameTab.allCases.flatMap(\.games)
         precondition(rows.count == Set(rows).count)
         precondition(GameTab.libraries.games == [.steam, .battlenet, .plutonium, .ownFiles])
+        let clients = GameTab.clients.games
+        let iw6xIdx = clients.firstIndex(of: .iw6x)!
+        let s1xIdx = clients.firstIndex(of: .s1x)!
+        let boiiiIdx = clients.firstIndex(of: .boiii)!
+        precondition(iw6xIdx + 1 == s1xIdx && s1xIdx + 1 == boiiiIdx, "Ghosts (IW6X) above AW (S1X Client), both before BOIII")
+        for showMac in [false, true] {
+            let visibleClients = GameTab.clients.sidebarGames(showBO3ForMac: showMac)
+            precondition(visibleClients.contains(.iw6x) && visibleClients.contains(.s1x))
+        }
+        precondition(Game.iw6x.title == "Ghosts" && Game.iw6x.year == "2013"
+                     && Game.iw6x.client == "IW6X" && Game.iw6x.tileClient == "IW6X"
+                     && Game.iw6x.subtitle == "IW6X · Campaign, Multiplayer, Extinction"
+                     && Game.iw6x.badge == "IW6" && Game.iw6x.folderKey == "IW6X_DIR"
+                     && Game.iw6x.usesCBLauncher && Game.iw6x.avoid != nil
+                     && Game.iw6x.modes.map(\.id) == ["play"])
+        precondition(Game.s1x.title == "Advanced Warfare" && Game.s1x.year == "2014"
+                     && Game.s1x.client == "S1X Client" && Game.s1x.tileClient == "S1X"
+                     && Game.s1x.subtitle == "S1X Client · Campaign, Multiplayer, Exo Zombies, Exo Survival"
+                     && Game.s1x.badge == "S1" && Game.s1x.folderKey == "S1X_DIR"
+                     && Game.s1x.usesCBLauncher && Game.s1x.modes.map(\.id) == ["play"])
+        precondition(Game.iw7mod.client == "IW7-Mod (CBServers)"
+                     && Game.iw7mod.subtitle.hasPrefix("IW7-Mod (CBServers) ·"))
+        precondition(Game.iw7mod.usesCBLauncher && !Game.horizonmw.usesCBLauncher)
+        precondition(Game.sidebarTarget(for: "iw6") == .ownFiles)
+        precondition(Game.sidebarTarget(for: "iw6x") == .iw6x && Game.sidebarTarget(for: "s1x") == .s1x)
+        let iw6xPatchKeys = Set(Patch.for(.iw6x).map(\.key))
+        precondition(iw6xPatchKeys == ["HIDE_ON_CMDTAB", "IW6X_HWBP64", "IW6X_TUNE", "IW6X_GPU_ID", "IW6X_SCREEN", "IW6X_DISPLAY_MODE", "IW6X_ASYNC", "IW6X_FRAME_PACING"])
+        precondition(Patch.for(.iw6x).allSatisfy(\.defaultOn))
+        let s1xPatchKeys = Set(Patch.for(.s1x).map(\.key))
+        precondition(s1xPatchKeys == ["HIDE_ON_CMDTAB", "S1X_HWBP64", "S1X_DXMT_FIX", "S1X_NETSTATE", "S1X_SCREEN", "S1X_DISPLAY_MODE", "S1X_ASYNC", "S1X_FRAME_PACING"])
+        precondition(Patch.for(.s1x).allSatisfy(\.defaultOn))
+        // Steam Library Ghosts and AW must remain unlinked from IW6X / S1X Client.
+        let steamGhosts = SteamTitle.catalog.first { $0.id == "ghosts" }!
+        let steamAW = SteamTitle.catalog.first { $0.id == "aw" }!
+        precondition(steamGhosts.linked == nil && steamGhosts.mods.isEmpty)
+        precondition(steamAW.linked == nil && steamAW.mods.isEmpty)
         precondition(Array(GameTab.clients.sidebarGames(showBO3ForMac: true).suffix(3)) == [.t9mod, .t10mod, .kronos])
         let keepSettings = SteamTitlePatch.forTitle("coldwar", isOffline: true).filter { $0.key == "COLDWAR_KEEP_SETTINGS" }
         precondition(keepSettings.count == 1 && keepSettings[0].defaultOn && keepSettings[0].offValue == "0")
@@ -865,6 +901,22 @@ struct CatalogTests {
 
         let settingsViews = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/SettingsViews.swift"), encoding: .utf8)
         precondition(settingsViews.contains("StorageCleanupSettingsSection("))
+        // Ghosts (IW6X) and Advanced Warfare (S1X Client) UI/Model wiring assertions.
+        precondition(views.contains("case .iw6x: return \"IW6X · \\(label)\""))
+        precondition(views.contains("case .s1x: return \"S1X Client · \\(label)\""))
+        precondition(views.contains("game == .iw6x || game == .s1x"))
+        precondition(views.contains("if game.usesCBLauncher {"))
+        precondition(views.contains("if game.usesCBLauncher && state.engineInstalled {"))
+        precondition(!views.contains("folderIsSteamLibrary(.iw6x)") && !views.contains("folderIsSteamLibrary(.s1x)"))
+        precondition(model.contains("IW6X cannot use a Steam Library folder"))
+        precondition(model.contains("S1X Client cannot use a Steam Library folder"))
+        precondition(!model.contains("\"209170\": .iw6x") && !model.contains("\"209660\": .s1x"))
+        precondition(model.contains("if game == .iw6x || game == .s1x { return false }"))
+        precondition(model.contains("iw6x\\.exe") && model.contains("s1x\\.exe"))
+        precondition(watcher.contains("case .iw6x: .init(executable: \"iw6x.exe\", acceptsFullscreenWindows: true)"))
+        precondition(watcher.contains("case .s1x: .init(executable: \"s1x.exe\", acceptsFullscreenWindows: true)"))
+        precondition(shortcuts.contains("case \"iw6x\":") && shortcuts.contains("case \"s1x\", \"s1xclients\":"))
+        precondition(ownViews.contains("case \"ghosts\": .iw6x") && ownViews.contains("case \"aw\": .s1x"))
         if let iwRange = settingsViews.range(of: "private struct IWDX12RuntimeControls:"),
            let nextRange = settingsViews.range(of: "private struct IW8RuntimeControls:") {
             let block = String(settingsViews[iwRange.lowerBound..<nextRange.lowerBound])

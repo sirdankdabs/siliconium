@@ -534,6 +534,8 @@ struct GameRow: View {
     private func status(_ label: String) -> String {
         switch game {
         case .steam, .battlenet, .plutonium: return label
+        case .iw6x: return "IW6X · \(label)"
+        case .s1x: return "S1X Client · \(label)"
         case .boiii: return "BOIII / Ezz · \(label)"
         case .iw7mod: return "IW7-Mod · \(label)"
         case .kronos: return "Kronos Launcher · \(label)"
@@ -754,7 +756,7 @@ struct PlutoniumGameView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             content
-            if game == .cod4x || game == .iw4 || game == .boiii || game == .horizonmw {
+            if game == .cod4x || game == .iw4 || game == .iw6x || game == .s1x || game == .boiii || game == .horizonmw {
                 LiveServersCard(game: game, monitor: state.livePlayers)
             }
             if game == .bo2 && state.isReady(game) { DeclassifiedCard() }
@@ -781,6 +783,10 @@ struct PlutoniumGameView: View {
                  ? "Black Ops III (Windows) setup: forgets the game folder. The game, boiii.exe and your stats in it are not touched.\n\nEverything: also moves the engine and the Wine prefix (Plutonium, its login and BOIII's identity keys: back up your stats first) to the Trash."
                  : game == .iw5
                  ? "Modern Warfare 3 setup: forgets the 32-bit game folder. Your game files are not touched.\n\nEverything: also moves the engine and the Wine prefix (Plutonium and its login) to the Trash, so every Plutonium game is set up again from the start."
+                 : game == .iw6x
+                 ? "Ghosts (IW6X) setup: forgets the game folder and its IW6X switches, and clears IW6X's shader caches. Your Ghosts folder, client files, and players2 saves are not touched.\n\nEverything: also moves the engine and the shared Wine prefix to the Trash."
+                 : game == .s1x
+                 ? "Advanced Warfare (S1X Client) setup: forgets the game folder and its S1X switches, and clears S1X's shader caches. Your Advanced Warfare folder, client files, and players2 saves are not touched.\n\nEverything: also moves the engine and the shared Wine prefix to the Trash."
                  : game == .iw7mod
                  ? "Infinite Warfare (IW7-Mod) setup: forgets the game folder and its IW7-Mod switches, and moves IW7-Mod's download and its copy of a Steam download to the Trash (Play makes it again). Steam's Infinite Warfare and IW7-Mod's profile and saves are kept; a Steam download is found again by itself.\n\nEverything: also moves the engine and the Plutonium prefix to the Trash."
                  : game == .horizonmw
@@ -822,10 +828,20 @@ struct PlutoniumGameView: View {
                     }
                     BigButton(title: "Settings", symbol: "slider.horizontal.3", outlined: true) { state.settingsGame = game }
                         .help("Settings and patches")
-                    if game == .iw7mod {
+                    if game.usesCBLauncher {
+                        let cbHelp: String = {
+                            switch game {
+                            case .iw6x:
+                                return "Open CB Launcher to download Ghosts, manage updates, or launch IW6X."
+                            case .s1x:
+                                return "Open CB Launcher to download Advanced Warfare, manage updates, or launch S1X Client."
+                            default:
+                                return "Open CB Servers Launcher independently to manage your account, friends, invites, downloads, and updates. Keep it running during gameplay for live friends and invites."
+                            }
+                        }()
                         BigButton(title: state.cbLauncherRunning ? "Show CB Launcher" : "Open CB Launcher",
-                                  symbol: "person.2.fill", outlined: true) { state.openCBLauncher() }
-                            .help("Open CB Servers Launcher independently to manage your account, friends, invites, and updates. Keep it running during gameplay for live friends and invites.")
+                                  symbol: "person.2.fill", outlined: true) { state.openCBLauncher(for: game) }
+                            .help(cbHelp)
                             .disabled(state.cbLauncherBusy || state.progress != nil)
                     }
                     if game.usesPlutonium {
@@ -863,14 +879,15 @@ struct PlutoniumGameView: View {
                                     Button("Multiplayer") { ShortcutCreator.copyLink(for: baseTarget, state: state) }
                                     Button("HMW Launcher") { ShortcutCreator.copyLink(for: launcherTarget, state: state) }
                                 }
-                            } else if game == .iw7mod {
-                                let launcherTarget = LaunchTarget(source: .client, gameId: "iw7mod", modeId: "launcher")
+                            } else if game.usesCBLauncher {
+                                let launcherTarget = LaunchTarget(source: .client, gameId: game.rawValue, modeId: "launcher")
+                                let playLabel = game == .iw7mod ? "Play IW7-Mod" : game == .iw6x ? "Play IW6X" : "Play S1X Client"
                                 Menu("Create App Shortcut…") {
-                                    Button("Play IW7-Mod") { ShortcutCreator.promptCreateApp(for: baseTarget, state: state) }
+                                    Button(playLabel) { ShortcutCreator.promptCreateApp(for: baseTarget, state: state) }
                                     Button("CB Launcher") { ShortcutCreator.promptCreateApp(for: launcherTarget, state: state) }
                                 }
                                 Menu("Copy Launch Link") {
-                                    Button("Play IW7-Mod") { ShortcutCreator.copyLink(for: baseTarget, state: state) }
+                                    Button(playLabel) { ShortcutCreator.copyLink(for: baseTarget, state: state) }
                                     Button("CB Launcher") { ShortcutCreator.copyLink(for: launcherTarget, state: state) }
                                 }
                             } else {
@@ -937,11 +954,28 @@ struct PlutoniumGameView: View {
                         .labelStyle(AlignedNoteStyle())
                         .frame(maxWidth: 580, alignment: .leading)
                 }
-                if game == .iw7mod {
-                    // updater.cpp (CBServers): files.json + data/ from github.com/CBServers/updater (~400 MB, 88 files, 2026-11-21);
-                    // filesystem.cpp: players2 -> iw7-mod/players2
-                    Label("Sign in to CB Launcher for friends and invites. The first launch downloads the client files and may take a few minutes. Your campaign saves stay in iw7-mod/players2.",
-                          systemImage: "info.circle")
+                if game.usesCBLauncher {
+                    let cbNote: String = {
+                        switch game {
+                        case .iw6x:
+                            return "Use CB Launcher to download Ghosts, then link its folder in Siliconium to play. The first launch downloads the IW6X client files and may take a few minutes. Your saves, configs, and stats stay in players2/."
+                        case .s1x:
+                            return "Use CB Launcher to download Advanced Warfare, then link its folder in Siliconium to play. The first launch downloads the S1X client files and may take a few minutes. Your saves, configs, and stats stay in players2/."
+                        default:
+                            return "Sign in to CB Launcher for friends and invites. The first launch downloads the client files and may take a few minutes. Your campaign saves stay in iw7-mod/players2."
+                        }
+                    }()
+                    let cbInfo: String = {
+                        switch game {
+                        case .iw6x:
+                            return "Download Ghosts in CB Launcher, then select its folder in Siliconium so Play can pass it to CB Launcher automatically. You can also find Mac Home, Downloads, and Ghosts in the launcher's Desktop sidebar."
+                        case .s1x:
+                            return "Download Advanced Warfare in CB Launcher, then select its folder in Siliconium so Play can pass it to CB Launcher automatically. You can also find Mac Home, Downloads, and Advanced Warfare in the launcher's Desktop sidebar."
+                        default:
+                            return "Use Choose to select your game in macOS. Play sends that folder to CB Launcher automatically. You can also find Mac Home, Downloads and Infinite Warfare in the launcher's Desktop sidebar. Keep CB Launcher open for invites."
+                        }
+                    }()
+                    Label(cbNote, systemImage: "info.circle")
                         .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
                         .labelStyle(AlignedNoteStyle())
                         .frame(maxWidth: 580, alignment: .leading)
@@ -953,11 +987,11 @@ struct PlutoniumGameView: View {
                                     .foregroundStyle(Color(red: 0.45, green: 0.92, blue: 0.58))
                             }
                             if state.cbLauncherUpdateState == .updateAvailable {
-                                Button { state.updateCBLauncher() } label: {
+                                Button { state.updateCBLauncher(for: game) } label: {
                                     Label("Update CB Launcher", systemImage: "arrow.down.circle.fill")
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(state.cbLauncherBusy || state.running == .iw7mod)
+                                .disabled(state.cbLauncherBusy || state.running?.usesCBLauncher == true)
                             } else {
                                 Button { state.checkCBLauncherUpdates(manual: true) } label: {
                                     Label(state.cbLauncherUpdateState == .checking ? "Checking…" : "Check for Updates",
@@ -966,7 +1000,7 @@ struct PlutoniumGameView: View {
                                 .buttonStyle(.bordered).tint(.white)
                                 .disabled(state.cbLauncherBusy || state.cbLauncherUpdateState == .checking)
                             }
-                            InfoButton(text: "Use Choose to select your game in macOS. Play sends that folder to CB Launcher automatically. You can also find Mac Home, Downloads and Infinite Warfare in the launcher's Desktop sidebar. Keep CB Launcher open for invites.")
+                            InfoButton(text: cbInfo)
                         }
                         if let note = state.cbLauncherStatusNote {
                             let isErr: Bool = { if case .error = state.cbLauncherUpdateState { return true }; return false }()
@@ -1285,25 +1319,44 @@ struct SetupChecklist: View {
                     Button("Create") { state.createEmptyPrefix() }
                         .disabled(!state.engineInstalled || state.progress != nil)
                 }
-            } else if game == .cod4x || game == .iw7mod || game == .horizonmw {
+            } else if game == .cod4x || game == .iw7mod || game == .iw6x || game == .s1x || game == .horizonmw {
                 // Steam's prefix is made by Play when missing (launch.sh), without Steam
                 Check(done: state.folderUsable(for: game), title: "\(game.title) game folder",
                       detail: state.folderDetail(for: game)) {
                     Button("Choose…") { state.chooseFolder(for: game) }
                 }
-                if game == .iw7mod && state.engineInstalled {
+                if game.usesCBLauncher && state.engineInstalled {
+                    let cbSetupHelp: String = {
+                        switch game {
+                        case .iw6x:
+                            return "Open CB Launcher to download Ghosts, then click Choose above to link its folder in Siliconium."
+                        case .s1x:
+                            return "Open CB Launcher to download Advanced Warfare, then click Choose above to link its folder in Siliconium."
+                        default:
+                            return "Open CB Servers Launcher independently to manage your account, friends, invites, downloads, and updates."
+                        }
+                    }()
                     HStack(spacing: 10) {
-                        Button { state.openCBLauncher() } label: {
+                        Button { state.openCBLauncher(for: game) } label: {
                             Label(state.cbLauncherRunning ? "Show CB Launcher" : "Open CB Launcher", systemImage: "person.2.fill")
                         }
                         .buttonStyle(.bordered).tint(.white)
+                        .help(cbSetupHelp)
                         .disabled(state.cbLauncherBusy || state.progress != nil)
-                        Button { state.checkCBLauncherUpdates(manual: true) } label: {
-                            Label(state.cbLauncherUpdateState == .checking ? "Checking…" : "Check for Updates",
-                                  systemImage: "arrow.triangle.2.circlepath")
+                        if state.cbLauncherUpdateState == .updateAvailable {
+                            Button { state.updateCBLauncher(for: game) } label: {
+                                Label("Update CB Launcher", systemImage: "arrow.down.circle.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(state.cbLauncherBusy || state.running?.usesCBLauncher == true)
+                        } else {
+                            Button { state.checkCBLauncherUpdates(manual: true) } label: {
+                                Label(state.cbLauncherUpdateState == .checking ? "Checking…" : "Check for Updates",
+                                      systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            .buttonStyle(.bordered).tint(.white)
+                            .disabled(state.cbLauncherBusy || state.cbLauncherUpdateState == .checking)
                         }
-                        .buttonStyle(.bordered).tint(.white)
-                        .disabled(state.cbLauncherBusy || state.cbLauncherUpdateState == .checking)
                     }
                     .padding(.top, 4)
                     .onAppear { state.refreshCBLauncherStatus(autoCheckUpdates: true) }

@@ -37,7 +37,7 @@ struct LiveGameActivity: Sendable, Equatable {
 
 enum LivePlayersParser {
     /// Games that display live community player counts and server browsers.
-    static let supportedGames: Set<Game> = [.plutonium, .waw, .bo1, .bo2, .iw5, .cod4x, .iw4, .boiii, .horizonmw]
+    static let supportedGames: Set<Game> = [.plutonium, .waw, .bo1, .bo2, .iw5, .cod4x, .iw4, .iw6x, .s1x, .boiii, .horizonmw]
 
     /// Strip CoD / Quake color codes (^0-^9, ^:, ^;) and control characters from server or player names.
     nonisolated static func stripColorCodes(_ raw: String) -> String {
@@ -102,10 +102,19 @@ enum LivePlayersParser {
         return joined.isEmpty ? raw : joined
     }
 
-    nonisolated static func prettyModeName(_ raw: String, isZombies: Bool = false) -> String {
+    nonisolated static func prettyModeName(_ raw: String, isZombies: Bool = false, game: Game? = nil) -> String {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if key == "horde" {
+            if game == .iw6x { return "Safeguard" }
+            if game == .s1x { return "Exo Survival" }
+            return "Survival"
+        }
         if let mapped = knownModes[key] { return mapped }
-        if isZombies { return "Zombies" }
+        if isZombies {
+            if game == .iw6x { return "Extinction" }
+            if game == .s1x { return "Exo Zombies" }
+            return "Zombies"
+        }
         if key.isEmpty { return "Multiplayer" }
         return key.uppercased()
     }
@@ -164,6 +173,34 @@ enum LivePlayersParser {
         "mp_sector": "Combine", "mp_spire": "Breach", "mp_stronghold": "Stronghold",
         "mp_veiled": "Fringe", "mp_banzai": "Verge", "mp_skyjacked": "Skyjacked",
         "mp_waterpark": "Splash",
+        // Ghosts (IW6X) - 36 maps
+        "mp_prisonbreak": "Prison Break", "mp_dart": "Octane", "mp_lonestar": "Tremor",
+        "mp_frag": "Freight", "mp_snow": "Whiteout", "mp_fahrenheit": "Stormfront",
+        "mp_hashima": "Siege", "mp_warhawk": "Warhawk", "mp_sovereign": "Sovereign",
+        "mp_zebra": "Overlord", "mp_skeleton": "Stonehaven", "mp_chasm": "Chasm",
+        "mp_flooded": "Flooded", "mp_strikezone": "Strikezone", "mp_descent_new": "Free Fall",
+        "mp_swamp": "Fog", "mp_ca_red_river": "Containment", "mp_ca_rumble": "Bayview",
+        "mp_boneyard_ns": "Ignition", "mp_battery3": "Ruins", "mp_ca_behemoth": "Behemoth",
+        "mp_ca_impact": "Collision", "mp_dome_ns": "Unearthed", "mp_dig": "Pharaoh",
+        "mp_favela_iw6": "Favela", "mp_pirate": "Mutiny", "mp_zulu": "Departed",
+        "mp_conflict": "Dynasty", "mp_mine": "Goldrush", "mp_shipment_ns": "Showtime",
+        "mp_zerosub": "Subzero",
+        "mp_alien_town": "Point of Contact", "mp_alien_armory": "Nightfall",
+        "mp_alien_beacon": "Mayday", "mp_alien_dlc3": "Awakening", "mp_alien_last": "Exodus",
+        // Advanced Warfare (S1X) - 35 maps
+        "mp_refraction": "Ascend", "mp_lab2": "Bio Lab", "mp_comeback": "Comeback",
+        "mp_laser2": "Defender", "mp_detroit": "Detroit", "mp_greenband": "Greenband",
+        "mp_levity": "Horizon", "mp_instinct": "Instinct", "mp_recovery": "Recovery",
+        "mp_venus": "Retreat", "mp_prison": "Riot", "mp_prison_z": "Riot (Exo Survival)",
+        "mp_solar": "Solar", "mp_terrace": "Terrace", "mp_dam": "Atlas Gorge",
+        "mp_lost": "Core", "mp_torqued": "Drift", "mp_clowntown3": "Sideshow",
+        "mp_urban": "Urban", "mp_climate_3": "Climate", "mp_spark": "Chop Shop",
+        "mp_perplex_1": "Perplex", "mp_blackbox": "Site 244", "mp_sector17": "Compound",
+        "mp_kremlin": "Kremlin", "mp_bigben2": "Parliament", "mp_highrise2": "Skyrise",
+        "mp_fracture": "Fracture", "mp_lair": "Overload", "mp_liberty": "Quarantine",
+        "mp_seoul2": "Swarm",
+        "mp_zombie_lab": "Outbreak", "mp_zombie_brg": "Infection",
+        "mp_zombie_ark": "Carrier", "mp_zombie_h2o": "Descent",
     ]
 
     private static let knownModes: [String: String] = [
@@ -177,6 +214,12 @@ enum LivePlayersParser {
         "tdef": "Team Defender", "ball": "Uplink", "escort": "Safeguard",
         "zclassic": "Zombies", "zstandard": "Zombies", "zcleansed": "Turned",
         "zgrief": "Grief", "zom": "Zombies", "cmp": "Zombies",
+        // Ghosts (IW6X) & Advanced Warfare (S1X)
+        "aliens": "Extinction", "blitz": "Blitz", "cranked": "Cranked",
+        "grind": "Grind", "grnd": "Drop Zone", "infect": "Infected",
+        "siege": "Reinforce", "sotf": "Hunted", "sotf_ffa": "Hunted FFA",
+        "sr": "Search & Rescue", "hp": "Hardpoint", "twar": "Momentum",
+        "uplink": "Uplink", "zombies": "Exo Zombies", "oneshot": "One Shot",
     ]
 
     // MARK: - Plutonium Official JSON Parser
@@ -386,6 +429,20 @@ enum LivePlayersParser {
                 topServers: [], sourceLabel: "GameServe.rs", updatedAt: now
             )
         }
+        if let iw6 = byGame["IW6"] {
+            result[.iw6x] = LiveGameActivity(
+                totalPlayers: max(0, iw6.players), mpPlayers: nil, zmPlayers: nil,
+                serverCount: max(0, iw6.servers), activeServerCount: 0,
+                topServers: [], sourceLabel: "GameServe.rs", updatedAt: now
+            )
+        }
+        if let s1 = byGame["S1"] {
+            result[.s1x] = LiveGameActivity(
+                totalPlayers: max(0, s1.players), mpPlayers: nil, zmPlayers: nil,
+                serverCount: max(0, s1.servers), activeServerCount: 0,
+                topServers: [], sourceLabel: "GameServe.rs", updatedAt: now
+            )
+        }
         if let hmw = byGame["HMW"] {
             result[.horizonmw] = LiveGameActivity(
                 totalPlayers: max(0, hmw.players), mpPlayers: nil, zmPlayers: nil,
@@ -462,11 +519,25 @@ enum LivePlayersParser {
         let countryCode: String?
     }
 
-    private nonisolated static func convertGSServer(_ dto: GSServerDTO, forceZombies: Bool? = nil) -> LiveServerInfo {
+    private nonisolated static func convertGSServer(_ dto: GSServerDTO, forceZombies: Bool? = nil, game: Game? = nil) -> LiveServerInfo {
         let current = max(0, dto.players?.current ?? 0)
         let maxP = max(current, dto.players?.max ?? 0)
         let bots = max(0, dto.players?.bots ?? 0)
-        let isZM = forceZombies ?? (dto.isZombies ?? false)
+        let inferredGame: Game? = game ?? {
+            switch dto.game?.id?.uppercased() {
+            case "IW6": return .iw6x
+            case "S1": return .s1x
+            case "IW3": return .cod4x
+            case "IW4": return .iw4
+            case "HMW": return .horizonmw
+            default: return nil
+            }
+        }()
+        let rawMapKey = dto.map?.raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let rawModeKey = dto.mode?.raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let isSpecialCoop = rawMapKey.hasPrefix("mp_alien_") || rawMapKey.hasPrefix("mp_zombie_")
+            || rawModeKey == "aliens" || rawModeKey == "zombies"
+        let isZM = forceZombies ?? ((dto.isZombies ?? false) || isSpecialCoop)
         let addr: String
         if let a = dto.address, !a.isEmpty {
             addr = a
@@ -476,10 +547,23 @@ enum LivePlayersParser {
             addr = ""
         }
         let name = stripColorCodes(dto.name ?? "")
-        let mapName = (dto.map?.display?.isEmpty == false ? dto.map?.display : nil)
-            ?? prettyMapName(dto.map?.raw ?? "")
-        let modeName = (dto.mode?.display?.isEmpty == false ? dto.mode?.display : nil)
-            ?? prettyModeName(dto.mode?.raw ?? "", isZombies: isZM)
+        let mapName: String = {
+            if !rawMapKey.isEmpty, let known = knownMaps[rawMapKey] { return known }
+            if let display = dto.map?.display?.trimmingCharacters(in: .whitespacesAndNewlines), !display.isEmpty {
+                return display
+            }
+            return prettyMapName(rawMapKey)
+        }()
+        let modeName: String = {
+            if rawModeKey == "horde" {
+                return prettyModeName(rawModeKey, isZombies: isZM, game: inferredGame)
+            }
+            if !rawModeKey.isEmpty, let known = knownModes[rawModeKey] { return known }
+            if let display = dto.mode?.display?.trimmingCharacters(in: .whitespacesAndNewlines), !display.isEmpty {
+                return display
+            }
+            return prettyModeName(rawModeKey, isZombies: isZM, game: inferredGame)
+        }()
         let names = (dto.players?.list ?? []).compactMap { p -> String? in
             let n = stripColorCodes(p.username ?? p.name ?? "")
             return n.isEmpty ? nil : n
@@ -499,15 +583,107 @@ enum LivePlayersParser {
         )
     }
 
-    nonisolated static func parseGameServersList(_ data: Data) -> (servers: [LiveServerInfo], total: Int, hasMore: Bool)? {
+    nonisolated static func parseGameServersList(_ data: Data, game: Game? = nil) -> (servers: [LiveServerInfo], total: Int, hasMore: Bool)? {
         guard let decoded = try? JSONDecoder().decode(GSServersResponse.self, from: data),
               decoded.success == true,
               let list = decoded.data?.servers else { return nil }
 
-        let servers: [LiveServerInfo] = list.map { convertGSServer($0) }
+        let servers: [LiveServerInfo] = list.map { convertGSServer($0, game: game) }
         let total = max(servers.count, decoded.data?.pagination?.total ?? servers.count)
         let hasMore = decoded.data?.pagination?.hasMore ?? false
         return (servers, total, hasMore)
+    }
+
+    // MARK: - CBServers API Fallback Parsers (IW6X & S1X Client)
+
+    private struct CBCountsResponse: Decodable {
+        let games: [String: CBGameCount]?
+    }
+    private struct CBGameCount: Decodable {
+        let players: Int?
+        let servers: Int?
+    }
+    private struct CBServersResponse: Decodable {
+        let servers: [CBServerDTO]?
+    }
+    private struct CBServerDTO: Decodable {
+        let id: String?
+        let name: String?
+        let map: String?
+        let mode: String?
+        let gametype: String?
+        let players: Int?
+        let maxPlayers: Int?
+        let bots: Int?
+        let country: String?
+    }
+
+    nonisolated static func parseCBServersCounts(_ data: Data, now: Date = Date()) -> [Game: LiveGameActivity]? {
+        guard let decoded = try? JSONDecoder().decode(CBCountsResponse.self, from: data),
+              let games = decoded.games else { return nil }
+        var result: [Game: LiveGameActivity] = [:]
+        if let iw6x = games["iw6x"] {
+            result[.iw6x] = LiveGameActivity(
+                totalPlayers: max(0, iw6x.players ?? 0), mpPlayers: nil, zmPlayers: nil,
+                serverCount: max(0, iw6x.servers ?? 0), activeServerCount: 0,
+                topServers: [], sourceLabel: "CBServers", updatedAt: now
+            )
+        }
+        if let s1x = games["s1x"] {
+            result[.s1x] = LiveGameActivity(
+                totalPlayers: max(0, s1x.players ?? 0), mpPlayers: nil, zmPlayers: nil,
+                serverCount: max(0, s1x.servers ?? 0), activeServerCount: 0,
+                topServers: [], sourceLabel: "CBServers", updatedAt: now
+            )
+        }
+        return result.isEmpty ? nil : result
+    }
+
+    nonisolated static func parseCBServersList(_ data: Data, game: Game) -> [LiveServerInfo]? {
+        guard let decoded = try? JSONDecoder().decode(CBServersResponse.self, from: data),
+              let list = decoded.servers else { return nil }
+        let servers: [LiveServerInfo] = list.map { dto in
+            let addr = dto.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let name = stripColorCodes(dto.name ?? "")
+            let rawMap = dto.map?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawMapKey = rawMap.lowercased()
+            let underscored = rawMapKey
+                .split(whereSeparator: { $0 == " " || $0 == "_" })
+                .joined(separator: "_")
+            let mpNormalized = underscored.hasPrefix("mp_") ? underscored : "mp_\(underscored)"
+            let mapName: String = {
+                if let known = knownMaps[rawMapKey] { return known }
+                if !underscored.isEmpty, let known = knownMaps[mpNormalized] { return known }
+                if rawMapKey.hasPrefix("mp_") || rawMapKey.hasPrefix("zm_") { return prettyMapName(rawMap) }
+                return rawMap.isEmpty ? "Unknown map" : rawMap
+            }()
+            let rawGametype = dto.gametype?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let isZM = (dto.mode?.lowercased() == "zm")
+                || mpNormalized.hasPrefix("mp_alien_")
+                || mpNormalized.hasPrefix("mp_zombie_")
+                || rawGametype == "aliens"
+                || rawGametype == "zombies"
+            let modeName = prettyModeName(rawGametype, isZombies: isZM, game: game)
+            let current = max(0, dto.players ?? 0)
+            let maxP = max(current, dto.maxPlayers ?? 0)
+            let bots = max(0, dto.bots ?? 0)
+            let cc = dto.country?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let validCC = (cc?.count == 2) ? cc : nil
+            return LiveServerInfo(
+                id: "cb:\(game.rawValue):\(addr)",
+                name: name.isEmpty ? "Community Server" : name,
+                address: addr,
+                map: mapName,
+                mode: modeName,
+                players: current,
+                maxPlayers: maxP,
+                bots: bots,
+                isZombies: isZM,
+                countryCode: validCC,
+                playerNames: []
+            )
+        }
+        return sortServers(servers)
     }
 
     /// Parses one or more GameServe.rs `platform=plutonium` pages into full per-game Plutonium
@@ -702,13 +878,13 @@ private enum LivePlayersClient {
         return LivePlayersParser.parseGameServersStats(data)
     }
 
-    nonisolated static func fetchGameServersList(tag: String) async -> (servers: [LiveServerInfo], activeTotal: Int)? {
+    nonisolated static func fetchGameServersList(tag: String, game: Game? = nil) async -> (servers: [LiveServerInfo], activeTotal: Int)? {
         var all: [LiveServerInfo] = []
         var seen = Set<String>()
         var offset = 0
         for _ in 0..<3 {
             guard let data = await fetchURL("https://gameserve.rs/api/v1/servers?game=\(tag)&limit=500&offset=\(offset)"),
-                  let page = LivePlayersParser.parseGameServersList(data) else {
+                  let page = LivePlayersParser.parseGameServersList(data, game: game) else {
                 break
             }
             for s in page.servers where seen.insert(s.id).inserted {
@@ -721,6 +897,35 @@ private enum LivePlayersClient {
         let sorted = LivePlayersParser.sortServers(all)
         let activeCount = sorted.reduce(0) { $0 + ($1.players > 0 ? 1 : 0) }
         return (sorted, activeCount)
+    }
+
+    private static let cbServersHosts = ["https://servers.cbservers.dev", "https://servers.cbservers.xyz"]
+
+    nonisolated static func fetchCBServersCounts() async -> [Game: LiveGameActivity]? {
+        for host in cbServersHosts {
+            if let data = await fetchURL("\(host)/v1/player-counts"),
+               let parsed = LivePlayersParser.parseCBServersCounts(data) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func fetchCBServersList(game: Game) async -> (servers: [LiveServerInfo], activeTotal: Int)? {
+        let slug: String
+        switch game {
+        case .iw6x: slug = "iw6x"
+        case .s1x: slug = "s1x"
+        default: return nil
+        }
+        for host in cbServersHosts {
+            if let data = await fetchURL("\(host)/v1/servers?game=\(slug)"),
+               let servers = LivePlayersParser.parseCBServersList(data, game: game) {
+                let activeCount = servers.reduce(0) { $0 + ($1.players > 0 ? 1 : 0) }
+                return (servers, activeCount)
+            }
+        }
+        return nil
     }
 
     /// Full GameServe.rs Plutonium server list fallback (all pages of `platform=plutonium`),
@@ -1182,16 +1387,18 @@ final class LivePlayerMonitor: ObservableObject {
             }
             async let plutoReq = LivePlayersClient.fetchPlutonium()
             async let statsReq = LivePlayersClient.fetchGameServersStats()
-            async let iw3ListReq = LivePlayersClient.fetchGameServersList(tag: "IW3")
-            async let iw4ListReq = LivePlayersClient.fetchGameServersList(tag: "IW4")
-            async let hmwListReq = LivePlayersClient.fetchGameServersList(tag: "HMW")
+            async let iw3ListReq = LivePlayersClient.fetchGameServersList(tag: "IW3", game: .cod4x)
+            async let iw4ListReq = LivePlayersClient.fetchGameServersList(tag: "IW4", game: .iw4)
+            async let iw6ListReq = LivePlayersClient.fetchGameServersList(tag: "IW6", game: .iw6x)
+            async let s1ListReq = LivePlayersClient.fetchGameServersList(tag: "S1", game: .s1x)
+            async let hmwListReq = LivePlayersClient.fetchGameServersList(tag: "HMW", game: .horizonmw)
             async let ezzReq = LivePlayersClient.fetchEzzBOIII()
             async let countryReq: [String: String]? = needsCountryMap
                 ? LivePlayersClient.fetchSupplementalCountryMap()
                 : nil
 
-            let (pluto, stats, iw3List, iw4List, hmwList, ezz, fetchedCountries) = await (
-                plutoReq, statsReq, iw3ListReq, iw4ListReq, hmwListReq, ezzReq, countryReq
+            let (pluto, stats, iw3List, iw4List, iw6List, s1List, hmwList, ezz, fetchedCountries) = await (
+                plutoReq, statsReq, iw3ListReq, iw4ListReq, iw6ListReq, s1ListReq, hmwListReq, ezzReq, countryReq
             )
             guard !Task.isCancelled, let self else { return }
 
@@ -1199,14 +1406,13 @@ final class LivePlayerMonitor: ObservableObject {
                 for (ip, cc) in fetchedCountries { self.ipCountries[ip] = cc }
                 self.countryMapFetchedAt = Date()
             }
-            for list in [iw3List?.servers, iw4List?.servers, hmwList?.servers] {
+            for list in [iw3List?.servers, iw4List?.servers, iw6List?.servers, s1List?.servers, hmwList?.servers] {
                 for s in list ?? [] {
                     if let cc = s.countryCode, !cc.isEmpty, !s.ipString.isEmpty {
                         self.ipCountries[s.ipString] = cc
                     }
                 }
             }
-            let countryMap = self.ipCountries
 
             var merged = self.activities
             var updatedAny = false
@@ -1289,7 +1495,75 @@ final class LivePlayerMonitor: ObservableObject {
                 updatedAny = true
             }
 
-            // 4. Horizon MW (GameServe.rs HMW stats + top servers)
+            // 4. Ghosts (IW6X) and Advanced Warfare (S1X Client): GameServe.rs primary, CBServers API fallback
+            let needsCBCounts = stats?[.iw6x] == nil || stats?[.s1x] == nil
+            async let cbCountsReq: [Game: LiveGameActivity]? = needsCBCounts
+                ? LivePlayersClient.fetchCBServersCounts()
+                : nil
+            async let cbIW6ListReq: (servers: [LiveServerInfo], activeTotal: Int)? = (iw6List == nil)
+                ? LivePlayersClient.fetchCBServersList(game: .iw6x)
+                : nil
+            async let cbS1ListReq: (servers: [LiveServerInfo], activeTotal: Int)? = (s1List == nil)
+                ? LivePlayersClient.fetchCBServersList(game: .s1x)
+                : nil
+            let (cbCounts, cbIW6List, cbS1List) = await (cbCountsReq, cbIW6ListReq, cbS1ListReq)
+            guard !Task.isCancelled else { return }
+
+            for list in [cbIW6List?.servers, cbS1List?.servers] {
+                for s in list ?? [] {
+                    if let cc = s.countryCode, !cc.isEmpty, !s.ipString.isEmpty {
+                        self.ipCountries[s.ipString] = cc
+                    }
+                }
+            }
+
+            let cbClientTargets: [(Game, (servers: [LiveServerInfo], activeTotal: Int)?, (servers: [LiveServerInfo], activeTotal: Int)?)] = [
+                (.iw6x, iw6List, cbIW6List),
+                (.s1x, s1List, cbS1List),
+            ]
+            for (cbGame, gsList, cbList) in cbClientTargets {
+                let effectiveList = gsList ?? cbList
+                let listSource = gsList != nil ? "GameServe.rs" : "CBServers"
+                if let gsStats = stats?[cbGame] {
+                    let list = effectiveList?.servers ?? merged[cbGame]?.topServers ?? []
+                    let activeCount = effectiveList?.activeTotal ?? merged[cbGame]?.activeServerCount ?? list.count
+                    merged[cbGame] = LiveGameActivity(
+                        totalPlayers: gsStats.totalPlayers,
+                        mpPlayers: nil,
+                        zmPlayers: nil,
+                        serverCount: gsStats.serverCount,
+                        activeServerCount: activeCount,
+                        topServers: list,
+                        sourceLabel: gsStats.sourceLabel,
+                        updatedAt: gsStats.updatedAt
+                    )
+                    updatedAny = true
+                } else if let fallbackStats = cbCounts?[cbGame] {
+                    let list = effectiveList?.servers ?? merged[cbGame]?.topServers ?? []
+                    let activeCount = effectiveList?.activeTotal ?? merged[cbGame]?.activeServerCount ?? list.count
+                    merged[cbGame] = LiveGameActivity(
+                        totalPlayers: fallbackStats.totalPlayers,
+                        mpPlayers: nil,
+                        zmPlayers: nil,
+                        serverCount: max(fallbackStats.serverCount, list.count),
+                        activeServerCount: activeCount,
+                        topServers: list,
+                        sourceLabel: fallbackStats.sourceLabel,
+                        updatedAt: fallbackStats.updatedAt
+                    )
+                    updatedAny = true
+                } else if let effectiveList {
+                    let sum = effectiveList.servers.reduce(0) { $0 + $1.players }
+                    merged[cbGame] = LiveGameActivity(
+                        totalPlayers: sum, mpPlayers: nil, zmPlayers: nil,
+                        serverCount: effectiveList.servers.count, activeServerCount: effectiveList.activeTotal,
+                        topServers: effectiveList.servers, sourceLabel: listSource, updatedAt: Date()
+                    )
+                    updatedAny = true
+                }
+            }
+
+            // 5. Horizon MW (GameServe.rs HMW stats + top servers)
             if let hmwStats = stats?[.horizonmw] {
                 let list = hmwList?.servers ?? merged[.horizonmw]?.topServers ?? []
                 let activeCount = hmwList?.activeTotal ?? merged[.horizonmw]?.activeServerCount ?? list.count
@@ -1326,9 +1600,10 @@ final class LivePlayerMonitor: ObservableObject {
             }
 
             if updatedAny {
-                if !countryMap.isEmpty {
+                let latestCountryMap = self.ipCountries
+                if !latestCountryMap.isEmpty {
                     for (g, act) in merged {
-                        let enriched = LivePlayersParser.applyCountryCodes(act.topServers, countryMap: countryMap)
+                        let enriched = LivePlayersParser.applyCountryCodes(act.topServers, countryMap: latestCountryMap)
                         merged[g] = LiveGameActivity(
                             totalPlayers: act.totalPlayers,
                             mpPlayers: act.mpPlayers,
@@ -1716,7 +1991,7 @@ struct LiveServersCard: View {
     }
 
     var body: some View {
-        if [.cod4x, .iw4, .boiii, .horizonmw].contains(game) {
+        if [.cod4x, .iw4, .iw6x, .s1x, .boiii, .horizonmw].contains(game) {
             VStack(alignment: .leading, spacing: 10) {
                 headerRow
                 if let activity {
@@ -1757,7 +2032,8 @@ struct LiveServersCard: View {
                             .foregroundStyle(.white.opacity(0.65))
                             .padding(.vertical, 4)
                     } else {
-                        let canJoin = state.canJoinServer(for: game)
+                        let supportsDirectJoin = !game.usesCBLauncher
+                        let canJoin = supportsDirectJoin && state.canJoinServer(for: game)
                         if showAll || isSearching {
                             ScrollView {
                                 LazyVStack(spacing: 4) {
@@ -1766,7 +2042,7 @@ struct LiveServersCard: View {
                                             server: server,
                                             pingMs: monitor.ping(for: server),
                                             canJoin: canJoin,
-                                            onJoin: { state.joinServer(server, for: game) },
+                                            onJoin: supportsDirectJoin ? { state.joinServer(server, for: game) } : nil,
                                             onCopyConnect: { copyConnect(server) }
                                         )
                                         .onAppear { monitor.pingServerIfNeeded(server) }
@@ -1781,7 +2057,7 @@ struct LiveServersCard: View {
                                         server: server,
                                         pingMs: monitor.ping(for: server),
                                         canJoin: canJoin,
-                                        onJoin: { state.joinServer(server, for: game) },
+                                        onJoin: supportsDirectJoin ? { state.joinServer(server, for: game) } : nil,
                                         onCopyConnect: { copyConnect(server) }
                                     )
                                 }
@@ -1807,7 +2083,7 @@ struct LiveServersCard: View {
                                     .foregroundStyle(.white.opacity(0.6))
                             }
                             Spacer()
-                            Text("Double-click a server to join")
+                            Text(supportsDirectJoin ? "Double-click a server to join" : "Click a server to copy /connect")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.white.opacity(0.45))
                         }
@@ -1918,7 +2194,7 @@ struct LiveServersCard: View {
         let cmd = "/connect \(addr)"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
-        state.showToast("Copied \(cmd)")
+        state.showToast(game.usesCBLauncher ? "Copied \(cmd) (paste in console ~)" : "Copied \(cmd)")
     }
 }
 
@@ -2029,7 +2305,8 @@ struct LiveServersPopover: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 20)
             } else {
-                let canJoin = state.canJoinServer(for: game)
+                let supportsDirectJoin = !game.usesCBLauncher
+                let canJoin = supportsDirectJoin && state.canJoinServer(for: game)
                 ScrollView {
                     LazyVStack(spacing: 5) {
                         ForEach(servers) { server in
@@ -2045,10 +2322,10 @@ struct LiveServersPopover: View {
                                             expandedServerID = expandedServerID == server.id ? nil : server.id
                                         }
                                     },
-                                    onJoin: {
+                                    onJoin: supportsDirectJoin ? {
                                         if canJoin { dismiss() }
                                         state.joinServer(server, for: game)
-                                    },
+                                    } : nil,
                                     onCopyConnect: { copyConnect(server) }
                                 )
                                 if expandedServerID == server.id && !server.playerNames.isEmpty {
@@ -2066,7 +2343,10 @@ struct LiveServersPopover: View {
                 }
                 .frame(maxHeight: 360)
                 HStack {
-                    Text("\(servers.count) \(includeEmpty || isSearching ? "servers" : "active servers") · Double-click to join, click row for players")
+                    let hint = supportsDirectJoin
+                        ? "Double-click to join, click row for players"
+                        : "Double-click to copy /connect, click row for players"
+                    Text("\(servers.count) \(includeEmpty || isSearching ? "servers" : "active servers") · \(hint)")
                         .font(.system(size: 10).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.48))
                     Spacer()
@@ -2100,7 +2380,7 @@ struct LiveServersPopover: View {
         let cmd = "/connect \(addr)"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
-        state.showToast("Copied \(cmd)")
+        state.showToast(game.usesCBLauncher ? "Copied \(cmd) (paste in console ~)" : "Copied \(cmd)")
     }
 }
 
@@ -2226,10 +2506,16 @@ private struct LiveServerRowView: View {
         .background(.white.opacity(hovering ? 0.08 : 0.04), in: RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
-            if canConnect { onJoin?() }
+            if canConnect {
+                if let onJoin { onJoin() } else { onCopyConnect() }
+            }
         }
         .onTapGesture(count: 1) {
-            if isExpandable { onToggleExpand?() }
+            if isExpandable {
+                onToggleExpand?()
+            } else if onJoin == nil && canConnect {
+                onCopyConnect()
+            }
         }
         .onHover { hovering = $0 }
     }

@@ -636,22 +636,42 @@ done
 echo "PASS 5: symlink guards and non-default SIL_HOME process/cache isolation verified"
 
 # ==============================================================================
-# TEST 6: Remaining targets (bo2, boiii, bo2s, cod4x, iw7mod, horizonmw, usage)
+# TEST 6: Remaining targets (bo2, boiii, bo2s, cod4x, iw6x, s1x, iw7mod, horizonmw, usage)
 # ==============================================================================
 t6_user="$tmp/t6-user"
 t6_home="$t6_user/Library/Application Support/Siliconium"
 mkdir -p "$t6_home/logs" "$t6_home/prefix-steam/drive_c" \
          "$t6_home/cod4x/Call of Duty 4" \
          "$t6_home/mods/iw7mod" "$t6_home/iw7mod/IW/iw7-mod" \
-         "$t6_home/mods/horizonmw" "$t6_home/horizonmw/MWR/players2"
+         "$t6_home/mods/horizonmw" "$t6_home/horizonmw/MWR/players2" \
+         "$tmp/games/iw6x/players2" "$tmp/games/s1x/players2"
 install_fake_engine "$t6_home/engine"
 printf 'iw7-save\n' > "$t6_home/iw7mod/IW/iw7-mod/profile.dat"
 printf 'hmw-cfg\n' > "$t6_home/horizonmw/MWR/players2/config_mp.cfg"
+printf 'iw6x-cfg\n' > "$tmp/games/iw6x/players2/config_mp.cfg"
+printf 's1x-cfg\n' > "$tmp/games/s1x/players2/config_mp.cfg"
 cat > "$t6_home/settings.conf" <<EOF
 BO2_DIR=$tmp/games/bo2
 BO2_MODS=1
 BOIII_DIR=$tmp/games/boiii
 COD4X_DIR=$tmp/games/cod4x
+IW6_DIR=$tmp/games/legacy-iw6
+IW6X_DIR=$tmp/games/iw6x
+IW6X_TUNE=0
+IW6X_GPU_ID=0
+IW6X_SCREEN=0
+IW6X_DISPLAY_MODE=0
+IW6X_ASYNC=0
+IW6X_FRAME_PACING=0
+S1X_DIR=$tmp/games/s1x
+S1X_DXMT_FIX=0
+S1X_NETSTATE=0
+S1X_SCREEN=0
+S1X_DISPLAY_MODE=0
+S1X_ASYNC=0
+S1X_FRAME_PACING=0
+S1X_PRELOAD=1
+S1X_MP_MAXFPS=0
 IW7MOD_DIR=$tmp/games/iw7
 STEAM_MOD_IW=iw7mod
 HMW_DIR=$tmp/games/hmw
@@ -672,6 +692,19 @@ assert_gone "$t6_home/prefix-steam"
 run_uninstall "$t6_user" "$t6_home" cod4x
 ! grep -q '^COD4X_DIR=' "$t6_home/settings.conf"
 assert_gone "$t6_home/cod4x"
+
+run_uninstall "$t6_user" "$t6_home" iw6x
+for k in IW6X_DIR IW6X_TUNE IW6X_GPU_ID IW6X_SCREEN IW6X_DISPLAY_MODE IW6X_ASYNC IW6X_FRAME_PACING; do
+  ! grep -q "^$k=" "$t6_home/settings.conf"
+done
+grep -Fxq "IW6_DIR=$tmp/games/legacy-iw6" "$t6_home/settings.conf"
+[ "$(cat "$tmp/games/iw6x/players2/config_mp.cfg")" = "iw6x-cfg" ]
+
+run_uninstall "$t6_user" "$t6_home" s1x
+for k in S1X_DIR S1X_DXMT_FIX S1X_NETSTATE S1X_SCREEN S1X_DISPLAY_MODE S1X_ASYNC S1X_FRAME_PACING S1X_PRELOAD S1X_MP_MAXFPS; do
+  ! grep -q "^$k=" "$t6_home/settings.conf"
+done
+[ "$(cat "$tmp/games/s1x/players2/config_mp.cfg")" = "s1x-cfg" ]
 
 run_uninstall "$t6_user" "$t6_home" iw7mod
 ! grep -q '^IW7MOD_DIR=' "$t6_home/settings.conf"
@@ -696,7 +729,7 @@ if env -i PATH="$bin:/usr/bin:/bin" HOME="$t6_user" SIL_HOME="$t6_home" \
   exit 1
 fi
 grep -Fq 'usage: uninstall.sh' "$tmp/usage.err"
-echo "PASS 6: bo2, boiii, bo2s, cod4x, iw7mod/horizonmw kept-profile preservation and usage error verified"
+echo "PASS 6: bo2, boiii, bo2s, cod4x, iw6x, s1x, iw7mod/horizonmw kept-profile preservation and usage error verified"
 
 # ==============================================================================
 # TEST 7: STORAGE_AUTO_CLEAN_UNINSTALL hook (default ON sweeps DXMT/D3DM/Metal;
@@ -740,6 +773,31 @@ assert_exists "$t7_metal/dxmt/iw6sp64_ship.exe/cache.bin"
 run_uninstall "$t7_user" "$t7_home" iw6
 assert_gone "$t7_home/prefix-iw6"
 assert_gone "$t7_metal/dxmt/iw6sp64_ship.exe"
+
+# 7C: IW6X and S1X uninstall sweep their DXMT shader caches and respect STORAGE_AUTO_CLEAN_UNINSTALL
+mkdir -p "$t7_metal/dxmt/iw6x.exe" "$t7_metal/dxmt/s1x.exe/airconv-aw5" "$t7_metal/dxmt/cb-launcher.exe"
+printf 'dxmt-iw6x\n' > "$t7_metal/dxmt/iw6x.exe/shaders.db"
+printf 'dxmt-s1x\n' > "$t7_metal/dxmt/s1x.exe/airconv-aw5/shaders.db"
+printf 'dxmt-cbl\n' > "$t7_metal/dxmt/cb-launcher.exe/shaders.db"
+cat > "$t7_home/settings.conf" <<EOF
+STORAGE_AUTO_CLEAN_UNINSTALL=0
+IW6X_DIR=$tmp/games/iw6x
+S1X_DIR=$tmp/games/s1x
+EOF
+run_uninstall "$t7_user" "$t7_home" iw6x
+assert_exists "$t7_metal/dxmt/iw6x.exe/shaders.db"
+cat > "$t7_home/settings.conf" <<EOF
+STORAGE_AUTO_CLEAN_UNINSTALL=1
+IW6X_DIR=$tmp/games/iw6x
+S1X_DIR=$tmp/games/s1x
+EOF
+run_uninstall "$t7_user" "$t7_home" iw6x
+assert_gone "$t7_metal/dxmt/iw6x.exe"
+assert_exists "$t7_metal/dxmt/s1x.exe/airconv-aw5/shaders.db"
+assert_exists "$t7_metal/dxmt/cb-launcher.exe/shaders.db"
+run_uninstall "$t7_user" "$t7_home" s1x
+assert_gone "$t7_metal/dxmt/s1x.exe"
+assert_exists "$t7_metal/dxmt/cb-launcher.exe/shaders.db"
 echo "PASS 7: STORAGE_AUTO_CLEAN_UNINSTALL=0 preserves shaders and default=1 sweeps per-game Metal/D3DM/DXMT shaders via storage-cleanup.sh"
 
 echo "All uninstall-matrix tests passed"

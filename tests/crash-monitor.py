@@ -136,7 +136,8 @@ def test_catalog(root):
     routes = {f'steam-{game}-{part}': exe for game, part, exe in modes}
     routes.update({
         'battlenet-bo4': 'BlackOps4.exe', 'battlenet-mw2r': 'MW2CR.exe',
-        'boiii-play': 'boiii-beta.exe', 'iw7mod': 'iw7-mod.exe', 'iw4-play': 'iw4x.exe',
+        'boiii-play': 'boiii-beta.exe', 'iw6x': 'iw6x.exe', 's1x': 's1x.exe',
+        'iw7mod': 'iw7-mod.exe', 'iw4-play': 'iw4x.exe',
         'bo2-zombies': 'plutonium-bootstrapper-win32.exe', 'horizonmw': 'hmw-mod.exe',
         'own-wwii-zm': 's2_mp64_ship.exe', 'mw19/20261213T132446-123': 'ModernWarfare.exe',
         'bo7-kronos/20261213T132446-native-123': 'cod25-cod.exe',

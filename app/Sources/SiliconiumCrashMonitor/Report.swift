@@ -8,7 +8,7 @@ enum Games {
         let clients = """
         plutonium-bootstrapper-win32.exe t4mp.exe t4sp.exe t5mp.exe t5sp.exe
         iw4x.exe iw4x-sp.exe iw5-mod.exe iw3sp_mod.exe t6sp-mod.exe cod2sp.exe
-        boiii.exe boiii-beta.exe iw7-mod.exe hmw-mod.exe h2-mod.exe codblkops3_exe
+        boiii.exe boiii-beta.exe iw6x.exe s1x.exe iw7-mod.exe hmw-mod.exe h2-mod.exe codblkops3_exe
         """
         return Set((catalog + " " + clients).lowercased().split(whereSeparator: \.isWhitespace).map(String.init))
     }()
@@ -20,7 +20,7 @@ enum Games {
     }
 
     static let routes = try! NSRegularExpression(pattern:
-        #"^(?:(steam|own)-(?:cod[124]|uo|waw|mw[234]|bo[1236]|ghosts|aw|iw|mwr|wwii|mw2r)-(sp|mp|zm)|battlenet-(?:bo4|mw2r)|(?:plutonium|waw|bo[12]|iw5)-(?:mp|zombies|campaign|online|declassified)|iw4-(?:play|launcher|bots)|iw6-play|bo2-steam-campaign|boiii-play|cod4x|horizonmw|iw7mod|iw8mod|mw19|coldwar|vanguard|mwii|mwiii|bo6|mw4|bo7-kronos|bo3-modtools|steam|battlenet)\.log$"#)
+        #"^(?:(steam|own)-(?:cod[124]|uo|waw|mw[234]|bo[1236]|ghosts|aw|iw|mwr|wwii|mw2r)-(sp|mp|zm)|battlenet-(?:bo4|mw2r)|(?:plutonium|waw|bo[12]|iw5)-(?:mp|zombies|campaign|online|declassified)|iw4-(?:play|launcher|bots)|iw6-play|bo2-steam-campaign|boiii-play|cod4x|horizonmw|iw6x|s1x|iw7mod|iw8mod|mw19|coldwar|vanguard|mwii|mwiii|bo6|mw4|bo7-kronos|bo3-modtools|steam|battlenet)\.log$"#)
     static let folders: Set<String> = ["bo7-kronos", "mw19", "coldwar", "vanguard", "mwii", "mwiii", "bo6", "mw4", "iw8-gptk4"]
 
     private static let crossArchRouteImages: [String: String] = [

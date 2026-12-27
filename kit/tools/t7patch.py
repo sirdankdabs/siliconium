@@ -15,7 +15,7 @@ REPO = "Scroptss/T7Patch"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
 MANUAL = "Linux.Steamdeck.and.Manual.Windows.Install"
 DLLS = ("dsound.dll", "t7patch.dll", "t7patchloader.dll")
-TAG = r"v[0-9]+(?:\.[0-9]+)+"
+TAG = r"(?:v\.?)?[0-9]+(?:\.[0-9]+)+"
 SHA = r"[0-9a-f]{64}"
 
 
@@ -32,8 +32,10 @@ def latest():
     tag = release["tag_name"]
     if release["draft"] or release["prerelease"] or not re.fullmatch(TAG, tag):
         raise ValueError("unexpected release tag")
-    # Older releases omitted the tag in the asset name. Never select the Windows launcher.
-    names = (f"{MANUAL}.{tag}.zip", f"{MANUAL}.zip")
+    # Older releases omitted the version in the asset name, and upstream tags may
+    # include an extra dot (e.g. v.3.13 with a v3.13 asset). Never select the Windows launcher.
+    ver = re.sub(r"^v\.?", "", tag)
+    names = {f"{MANUAL}.{tag}.zip", f"{MANUAL}.v{ver}.zip", f"{MANUAL}.{ver}.zip", f"{MANUAL}.zip"}
     assets = [a for a in release["assets"] if a["name"] in names and a["state"] == "uploaded"]
     if len(assets) != 1:
         raise ValueError("could not identify the manual package")
@@ -41,7 +43,7 @@ def latest():
     url = f"https://github.com/{REPO}/releases/download/{tag}/{asset['name']}"
     if asset["browser_download_url"] != url or not re.fullmatch("sha256:" + SHA, asset["digest"]):
         raise ValueError("missing or invalid GitHub asset URL or SHA-256")
-    return tag, asset["digest"][7:], url
+    return f"v{ver}", asset["digest"][7:], url
 
 
 def unpack(data, digest):

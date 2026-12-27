@@ -73,8 +73,8 @@ ACTIVE_GAME_EXE_RE = re.compile(
     r"blackops\.exe|blackopsmp\.exe|t5mp\.exe|t5sp\.exe|"
     r"iw5sp\.exe|iw5-mod\.exe|iw5mp\.exe|"
     r"t6sp\.exe|t6sp-mod\.exe|t6mp\.exe|t6zm\.exe|"
-    r"iw6sp64_ship\.exe|iw6mp64_ship\.exe|"
-    r"s1_sp64_ship\.exe|s1_mp64_ship\.exe|"
+    r"iw6sp64_ship\.exe|iw6mp64_ship\.exe|iw6x\.exe|"
+    r"s1_sp64_ship\.exe|s1_mp64_ship\.exe|s1x\.exe|"
     r"boiii(-[A-Za-z0-9._-]+)?\.exe|blackops3\.exe|modlauncher\.exe|radiant_modtools\.exe|"
     r"iw7_ship\.exe|iw7-mod\.exe|cb-launcher\.exe|"
     r"h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|"
@@ -239,24 +239,24 @@ GAME_SPECS: Tuple[GameSpec, ...] = (
     GameSpec(
         id="ghosts",
         title="Call of Duty: Ghosts",
-        folder_keys=("IW6_DIR", "OWN_GHOSTS_DIR"),
-        config_prefixes=("IW6_", "STEAM_GHOSTS_", "OWN_GHOSTS_", "GHOSTS_"),
+        folder_keys=("IW6_DIR", "IW6X_DIR", "OWN_GHOSTS_DIR"),
+        config_prefixes=("IW6_", "IW6X_", "STEAM_GHOSTS_", "OWN_GHOSTS_", "GHOSTS_"),
         steam_app_ids=(209160, 209170),
-        dxmt_exes=("iw6sp64_ship.exe", "iw6mp64_ship.exe"),
+        dxmt_exes=("iw6sp64_ship.exe", "iw6mp64_ship.exe", "iw6x.exe"),
         sil_shader_caches=("cache/own-ghosts", "cache/steam-ghosts", "cache/iw6"),
         sil_prefixes=("prefix-iw6",),
-        log_prefixes=("iw6", "ghosts", "steam-ghosts", "own-ghosts"),
+        log_prefixes=("iw6", "iw6x", "ghosts", "steam-ghosts", "own-ghosts"),
     ),
     GameSpec(
         id="aw",
         title="Advanced Warfare",
-        folder_keys=("OWN_AW_DIR",),
-        config_prefixes=("AW_", "STEAM_AW_", "OWN_AW_"),
+        folder_keys=("S1X_DIR", "OWN_AW_DIR"),
+        config_prefixes=("AW_", "S1X_", "STEAM_AW_", "OWN_AW_"),
         steam_app_ids=(209650, 209660),
-        dxmt_exes=("s1_sp64_ship.exe", "s1_mp64_ship.exe"),
+        dxmt_exes=("s1_sp64_ship.exe", "s1_mp64_ship.exe", "s1x.exe"),
         sil_shader_caches=("cache/own-aw", "cache/steam-aw"),
         sil_engines=("cache/aw-engine",),
-        log_prefixes=("aw", "steam-aw", "own-aw"),
+        log_prefixes=("aw", "s1x", "steam-aw", "own-aw"),
     ),
     GameSpec(
         id="bo3",
@@ -275,7 +275,7 @@ GAME_SPECS: Tuple[GameSpec, ...] = (
         folder_keys=("IW7MOD_DIR", "OWN_IW_DIR"),
         config_prefixes=("IW7MOD_", "STEAM_IW_", "OWN_IW_", "STEAM_MOD_IW"),
         steam_app_ids=(292730,),
-        dxmt_exes=("iw7_ship.exe", "iw7-mod.exe", "cb-launcher.exe"),
+        dxmt_exes=("iw7_ship.exe", "iw7-mod.exe"),
         sil_shader_caches=("cache/steam-iw", "cache/own-iw"),
         sil_extra_runtime=("mods/iw7mod", "iw7mod"),
         log_prefixes=("iw7", "steam-iw", "own-iw"),
@@ -467,6 +467,8 @@ GAME_ALIASES: Dict[str, str] = {
     "iw4x": "mw2",
     "iw5": "mw3",
     "iw6": "ghosts",
+    "iw6x": "ghosts",
+    "s1x": "aw",
     "cod4x": "cod4",
     "iw7mod": "iw",
     "horizonmw": "mwr",
@@ -499,6 +501,8 @@ for _g in GAME_SPECS:
 DXMT_SHARED_STEAM_EXES = {"steam.exe", "steamsysinfo.exe", "steamwebhelper.exe"}
 DXMT_PLUTONIUM_SHARED_EXES = {"plutonium-launcher-win32.exe"}
 PLUTONIUM_GAME_IDS = {"waw", "bo1", "bo2", "mw3"}
+DXMT_CBLAUNCHER_SHARED_EXES = {"cb-launcher.exe"}
+CB_LAUNCHER_GAME_IDS = {"iw", "ghosts", "aw"}
 DXMT_ORPHAN_TEST_EXES = {"bo2-draws.exe", "d3d11.exe"}
 D3DM_SHARED_STEAM_EXES = {"steam.exe", "steamsysinfo.exe", "steamwebhelper.exe"}
 D3DM_ORPHAN_TEST_EXES = {"smoke.exe", "texture-arm64ec.exe", "texture-x86_64.exe"}
@@ -1988,6 +1992,40 @@ def _scan_exe_cache_subdir(
                         "No Plutonium titles currently configured"
                         if not has_any_plut
                         else "Shared Plutonium launcher DXMT shader cache"
+                    ),
+                )
+            )
+        elif shader_engine == "dxmt" and low in DXMT_CBLAUNCHER_SHARED_EXES:
+            sz, fc, mt, is_lnk = measure_path_no_symlinks(sub.path)
+            if is_lnk:
+                continue
+            age = max(0.0, (now - mt) / 86400.0) if mt > 0 else 0.0
+            has_any_cbl = bool(configured_games & CB_LAUNCHER_GAME_IDS)
+            is_stale_age = bool(stale_days > 0 and age >= float(stale_days))
+            is_orphan = (not has_any_cbl) or is_stale_age
+            add_item(
+                StorageItem(
+                    id=_make_item_id(location, rel),
+                    path=sub.path,
+                    name=rel,
+                    category="orphans" if is_orphan else "shaders",
+                    part="orphan" if is_orphan else "shaders",
+                    location=location,
+                    auth_root=auth_root,
+                    bytes=sz,
+                    file_count=fc,
+                    last_modified=mt,
+                    age_days=age,
+                    game_id=None,
+                    shader_engine=shader_engine,
+                    is_shader=True,
+                    is_orphan=is_orphan,
+                    is_stale_age=is_stale_age,
+                    is_orphaned_game=not has_any_cbl,
+                    reason=(
+                        "No CB Launcher titles currently configured"
+                        if not has_any_cbl
+                        else "Shared CB Launcher DXMT shader cache"
                     ),
                 )
             )

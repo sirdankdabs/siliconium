@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# Siliconium: CB Servers Launcher (cb-launcher.exe) integration for IW7-Mod.
+# Siliconium: CB Servers Launcher (cb-launcher.exe) integration for IW7-Mod,
+# IW6X (Ghosts), and S1X Client (Advanced Warfare).
 #
 # Runs cb-launcher.exe independently in Steam's Wine prefix ($home/prefix-steam)
 # so it shares the exact Wine server (named pipe \\.\pipe\cbservers-launcher)
 # and %LOCALAPPDATA%\cbservers (user accounts, Discord/CB friends, identity
-# keys, settings) with iw7-mod.exe.
+# keys, settings) with iw7-mod.exe, iw6x.exe, and s1x.exe.
 #
 # Can be sourced by launch.sh or invoked directly:
-#   cblauncher.sh status   Print installed/running/local_sha1 key=value lines
-#   cblauncher.sh check    Check official cb-launcher.json for updates
-#   cblauncher.sh update   Download/verify/atomically install latest cb-launcher.exe
-#   cblauncher.sh open     Ensure installed, sync IW7 path, focus or launch detached
-#   cblauncher.sh stop     Cleanly stop cb-launcher.exe without touching iw7-mod.exe
+#   cblauncher.sh status             Print installed/running/local_sha1 key=value lines
+#   cblauncher.sh check              Check official cb-launcher.json for updates
+#   cblauncher.sh update             Download/verify/atomically install latest cb-launcher.exe
+#   cblauncher.sh open [dir] [game]  Ensure installed, sync game paths, focus or launch detached
+#   cblauncher.sh stop               Cleanly stop cb-launcher.exe without touching game processes
+#   cblauncher.sh sync [dir] [game]  Sync game path(s) into properties.json
 
 cbl_init_env() {
   if [ -z "${home:-}" ]; then
@@ -165,47 +167,116 @@ sil_cbl_fetch() {   # [force_update:0|1]
   return 1
 }
 
-# Sync only the two IW properties. A standalone Open must not create an
-# empty Steam copy or point the launcher at the original Steam installation.
-sil_cbl_sync_iw7_path() {   # [iw7mod_dir] [required]
-  local target=${1:-${IW7MOD_DIR:-}} required=${2:-0} win_path missing=""
+# Resolve CB Launcher metadata for a game key or client ID.
+sil_cbl_game_meta() {   # <iw|iw7mod|ghosts|iw6x|aw|s1x>
+  cbl_gkey= cbl_gclient= cbl_gvar= cbl_gtitle= cbl_glabel= cbl_gdesk= cbl_glink=
+  case "${1:-}" in
+    iw|iw7mod)
+      cbl_gkey=iw cbl_gclient=iw7mod cbl_gvar=IW7MOD_DIR
+      cbl_gtitle="Infinite Warfare" cbl_glabel="IW7-Mod"
+      cbl_gdesk="Infinite Warfare" cbl_glink=".sil-iw7" ;;
+    ghosts|iw6x)
+      cbl_gkey=ghosts cbl_gclient=iw6x cbl_gvar=IW6X_DIR
+      cbl_gtitle="Ghosts" cbl_glabel="IW6X"
+      cbl_gdesk="Ghosts" cbl_glink=".sil-iw6x" ;;
+    aw|s1x)
+      cbl_gkey=aw cbl_gclient=s1x cbl_gvar=S1X_DIR
+      cbl_gtitle="Advanced Warfare" cbl_glabel="S1X Client"
+      cbl_gdesk="Advanced Warfare" cbl_glink=".sil-s1x" ;;
+    *) return 1 ;;
+  esac
+}
+
+# True if a path (or its physical target) is inside a Steam Library folder.
+sil_cbl_is_steam_path() {
+  local raw=${1:-} p canon low
+  [ -n "$raw" ] || return 1
+  canon=$raw
+  if [ -d "$raw" ]; then
+    canon=$(cd -P -- "$raw" 2>/dev/null && pwd -P) || canon=$raw
+  fi
+  for p in "$raw" "$canon"; do
+    low=$(printf '%s/' "$p" | tr '[:upper:]' '[:lower:]')
+    case "$low" in */steamapps/common/*) return 0 ;; esac
+  done
+  return 1
+}
+
+# Sync only the two properties for <game_key>. A standalone Open must not
+# create an empty Steam copy or point the launcher at a Steam installation.
+# Ghosts (IW6X) and Advanced Warfare (S1X Client) never use Steam Library
+# folders and reject steamapps/common/ paths explicitly.
+sil_cbl_sync_game_path() {   # <game_key> [dir] [required]
+  local raw_key=${1:-} target=${2:-} required=${3:-0} win_path missing="" valid=0
   local desk="$cbl_prefix/drive_c/users/crossover/Desktop"
+  sil_cbl_game_meta "$raw_key" || { cbl_error="Unknown CB Launcher game: ${raw_key:-<empty>}"; return 1; }
+  if [ -z "$target" ]; then
+    target=${!cbl_gvar:-}
+  fi
   if [ "$target" != "/" ]; then target=${target%/}; fi
   . "$kit/tools/wine-folders.sh"
   sil_picker_folders "$cbl_prefix"
-  # Never rewrite a path that is already a prepared Siliconium IW7-Mod copy
-  # (guards against double-mapping if an ancestor contains steamapps/common).
-  case "$target/" in
-    "$home/iw7mod/"*|*/.siliconium/iw7mod/*) ;;
-    */[Ss][Tt][Ee][Aa][Mm][Aa][Pp][Pp][Ss]/[Cc][Oo][Mm][Mm][Oo][Nn]/*)
-      target=$( . "$kit/tools/steam-copy.sh"; sil_copy_target_dir iw7mod "$target" ) || return 1 ;;
-  esac
-  if [ -z "$target" ] || [ ! -f "$target/iw7_ship.exe" ] || [ ! -f "$target/common.ff" ] || [ ! -d "$target/main" ]; then
-    [ "$required" != 1 ] && return 0
-    if [ -n "$target" ] && [ -d "$target" ]; then
+  if [ "$cbl_gkey" = iw ]; then
+    # Never rewrite a path that is already a prepared Siliconium IW7-Mod copy
+    # (guards against double-mapping if an ancestor contains steamapps/common).
+    case "$target/" in
+      "$home/iw7mod/"*|*/.siliconium/iw7mod/*) ;;
+      */[Ss][Tt][Ee][Aa][Mm][Aa][Pp][Pp][Ss]/[Cc][Oo][Mm][Mm][Oo][Nn]/*)
+        target=$( . "$kit/tools/steam-copy.sh"; sil_copy_target_dir iw7mod "$target" ) || return 1 ;;
+    esac
+    if [ -n "$target" ] && [ -f "$target/iw7_ship.exe" ] && [ -f "$target/common.ff" ] && [ -d "$target/main" ]; then
+      valid=1
+    elif [ -n "$target" ] && [ -d "$target" ]; then
       [ -f "$target/iw7_ship.exe" ] || missing="${missing:+$missing, }iw7_ship.exe"
       [ -f "$target/common.ff" ]    || missing="${missing:+$missing, }common.ff"
       [ -d "$target/main" ]         || missing="${missing:+$missing, }main/"
     fi
+  else
+    if [ -n "$target" ] && sil_cbl_is_steam_path "$target"; then
+      [ "$required" != 1 ] && return 0
+      if mkdir -p "$home/logs" 2>/dev/null; then
+        printf '%s\n' "--- $(date) CB Launcher sync failed: game=$cbl_gkey target=$target rejected=steamapps" >> "$cbl_log"
+      fi
+      cbl_error="$cbl_glabel requires its own $cbl_gtitle game files (for example downloaded via CB Launcher), not a Steam Library folder. Choose a standalone $cbl_gtitle folder instead."
+      return 1
+    fi
+    if [ "$cbl_gkey" = ghosts ]; then
+      if [ -n "$target" ] && { [ -f "$target/iw6mp64_ship.exe" ] || [ -f "$target/iw6sp64_ship.exe" ]; }; then
+        valid=1
+      elif [ -n "$target" ] && [ -d "$target" ]; then
+        missing="iw6mp64_ship.exe or iw6sp64_ship.exe"
+      fi
+    elif [ "$cbl_gkey" = aw ]; then
+      if [ -n "$target" ] && { [ -f "$target/s1_mp64_ship.exe" ] || [ -f "$target/s1_sp64_ship.exe" ]; }; then
+        valid=1
+      elif [ -n "$target" ] && [ -d "$target" ]; then
+        missing="s1_mp64_ship.exe or s1_sp64_ship.exe"
+      fi
+    fi
+  fi
+  if [ "$valid" != 1 ]; then
+    [ "$required" != 1 ] && return 0
     if mkdir -p "$home/logs" 2>/dev/null; then
-      printf '%s\n' "--- $(date) CB Launcher sync failed: target=${target:-<empty>} exists=$([ -d "${target:-/nonexistent}" ] && echo 1 || echo 0) missing=${missing:-folder}" >> "$cbl_log"
+      printf '%s\n' "--- $(date) CB Launcher sync failed: game=$cbl_gkey target=${target:-<empty>} exists=$([ -d "${target:-/nonexistent}" ] && echo 1 || echo 0) missing=${missing:-folder}" >> "$cbl_log"
     fi
     if [ -n "$missing" ]; then
-      cbl_error="The Infinite Warfare game folder is incomplete (missing $missing). Choose the folder again."
+      cbl_error="The $cbl_gtitle game folder is incomplete (missing $missing). Choose the folder again."
     else
-      cbl_error="The Infinite Warfare game folder is unavailable. Choose the folder again."
+      cbl_error="The $cbl_gtitle game folder is unavailable. Choose the folder again."
     fi
     return 1
   fi
   win_path=$( . "$kit/tools/winpath.sh"; WINEPREFIX="$cbl_prefix" sil_winpath "$target" ) || win_path=
   if [ -z "$win_path" ] || ! mkdir -p "$(dirname "$cbl_props")"; then
-    cbl_error="Could not prepare the Infinite Warfare folder for CB Launcher."
+    cbl_error="Could not prepare the $cbl_gtitle folder for CB Launcher."
     return 1
   fi
-  /usr/bin/python3 -I - "$cbl_props" "$win_path" <<'PY' || {
+  /usr/bin/python3 -I - "$cbl_props" "$win_path" "$cbl_gkey" <<'PY' || {
 import json, os, sys, tempfile
 from pathlib import Path
-props, win = Path(sys.argv[1]), sys.argv[2]
+props, win, gkey = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+install_key = f"{gkey}-install"
+installed_key = f"{gkey}-is-installed"
 def read():
     if props.is_symlink():
         sys.exit("CB Launcher settings are a symbolic link.")
@@ -214,10 +285,10 @@ raw = read()
 data = json.loads(raw.decode('utf-8-sig')) if raw is not None else {}
 if not isinstance(data, dict):
     sys.exit("Unexpected CB Launcher settings format.")
-if data.get("iw-install") == win and data.get("iw-is-installed") == "true":
+if data.get(install_key) == win and data.get(installed_key) == "true":
     sys.exit(0)
-data.update({"iw-install": win, "iw-is-installed": "true"})
-fd, tmp = tempfile.mkstemp(dir=props.parent, prefix=".sil-iw7-")
+data.update({install_key: win, installed_key: "true"})
+fd, tmp = tempfile.mkstemp(dir=props.parent, prefix=f".sil-{gkey}-")
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4, ensure_ascii=True)
@@ -232,9 +303,39 @@ PY
     return 1
   }
   # Keep a stable shortcut even when the player chooses a different folder.
-  local link="$cbl_prefix/drive_c/users/crossover/.sil-iw7"
+  local link="$cbl_prefix/drive_c/users/crossover/$cbl_glink"
   if [ -d "$desk" ] && [ ! -L "$desk" ] && { [ ! -e "$link" ] || [ -L "$link" ]; }; then
-    ln -sfn "$target" "$link" && sil_picker_link "$desk/Infinite Warfare" "$link" ""
+    ln -sfn "$target" "$link" && sil_picker_link "$desk/$cbl_gdesk" "$link" ""
+  fi
+  return 0
+}
+
+# Backward-compatible IW7-Mod path sync wrapper.
+sil_cbl_sync_iw7_path() {   # [iw7mod_dir] [required]
+  sil_cbl_sync_game_path iw "${1:-${IW7MOD_DIR:-}}" "${2:-0}"
+}
+
+# Sync any configured valid IW7MOD_DIR, IW6X_DIR, and S1X_DIR into
+# properties.json without erasing existing CB Launcher keys when unset.
+sil_cbl_sync_all_paths() {   # [preferred_game_key] [preferred_dir]
+  local pref_key="" pref_dir=${2:-} g d synced_any=0
+  if [ -n "${1:-}" ] && sil_cbl_game_meta "$1"; then
+    pref_key=$cbl_gkey
+  fi
+  for g in iw ghosts aw; do
+    sil_cbl_game_meta "$g" || continue
+    d=${!cbl_gvar:-}
+    if [ "$g" = "$pref_key" ] && [ -n "$pref_dir" ]; then
+      d=$pref_dir
+    fi
+    if [ -n "$d" ]; then
+      sil_cbl_sync_game_path "$g" "$d" 0 || return 1
+      synced_any=1
+    fi
+  done
+  if [ "$synced_any" = 0 ]; then
+    . "$kit/tools/wine-folders.sh"
+    sil_picker_folders "$cbl_prefix"
   fi
   return 0
 }
@@ -245,6 +346,61 @@ sil_cbl_clear_cursor_reg() {   # <wine_bin>
   local wine_bin=$1
   grep -q '^"__CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR"=' "$cbl_prefix/user.reg" 2>/dev/null || return 0
   env -u WINELOADER WINEPREFIX="$cbl_prefix" "$wine_bin" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR /f >/dev/null 2>&1 || true
+}
+
+# Return 0 if CB Launcher should enable 64-bit Rosetta hardware execution
+# breakpoint emulation (ntdll.so SIL_HWBP64=1) for <game_key|open>.
+# hwbp64.c is a zero-overhead no-op unless a process arms DR0-DR3, so enabling
+# it on standalone open ensures a resident cb-launcher.exe propagates
+# SIL_HWBP64=1 to iw6x.exe and s1x.exe child processes.
+sil_cbl_want_hwbp64() {   # <ghosts|aw|iw|open>
+  [ "${SIL_HWBP64:-1}" != 0 ] || return 1
+  case "${1:-}" in
+    ghosts|iw6x) [ "${IW6X_HWBP64:-${IW6_HWBP64:-1}}" != 0 ] ;;
+    aw|s1x)      [ "${S1X_HWBP64:-${AW_HWBP64:-1}}" != 0 ] ;;
+    open)        return 0 ;;
+    *)           return 1 ;;
+  esac
+}
+
+# Keep HKCU\Environment __CX_UNIX_SIL_HWBP64 aligned when launching CB Launcher
+# directly (outside launch.sh's Play reg_flush) so child clients inherit it.
+sil_cbl_sync_hwbp64_reg() {   # <wine_bin> <0|1>
+  local wine_bin=$1 want=${2:-1}
+  [ -f "$cbl_prefix/user.reg" ] || return 0
+  if [ "$want" = 1 ]; then
+    grep -q '^"__CX_UNIX_SIL_HWBP64"="1"' "$cbl_prefix/user.reg" 2>/dev/null && return 0
+    env -u WINELOADER WINEPREFIX="$cbl_prefix" "$wine_bin" reg add 'HKCU\Environment' /v __CX_UNIX_SIL_HWBP64 /d 1 /f >/dev/null 2>&1 || true
+  else
+    grep -qE '^"(__CX_UNIX_)?SIL_HWBP64"=' "$cbl_prefix/user.reg" 2>/dev/null || return 0
+    env -u WINELOADER WINEPREFIX="$cbl_prefix" "$wine_bin" reg delete 'HKCU\Environment' /v __CX_UNIX_SIL_HWBP64 /f >/dev/null 2>&1 || true
+    env -u WINELOADER WINEPREFIX="$cbl_prefix" "$wine_bin" reg delete 'HKCU\Environment' /v SIL_HWBP64 /f >/dev/null 2>&1 || true
+  fi
+}
+
+# Return 0 iff a live cb-launcher.exe belonging to this exact WINEPREFIX
+# disagrees with <want:0|1> for SIL_HWBP64 (so its spawned game child would
+# inherit the wrong setting) and no CB game process is active right now.
+sil_cbl_running_hwbp64_mismatch() {   # <want:0|1>
+  local want=${1:-0} found=0 has_on=0 p env_line
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    env_line=$(ps eww -p "$p" -o command= 2>/dev/null || true)
+    case " $env_line " in
+      *" WINEPREFIX=$cbl_prefix "*)
+        found=1
+        case " $env_line " in
+          *" SIL_HWBP64=1 "*) has_on=1 ;;
+        esac
+        ;;
+    esac
+  done < <(pgrep -if 'cb-launcher\.exe' 2>/dev/null || true)
+  [ "$found" = 1 ] || return 1
+  [ "$has_on" != "$want" ] || return 1
+  if pgrep -if 'iw7-mod\.exe|iw6x\.exe|s1x\.exe' >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
 }
 
 # Resolve classic QoS DYLD_INSERT_LIBRARIES for CB Launcher (both cold start
@@ -272,51 +428,256 @@ sil_cbl_qos_dyld() {
 }
 
 # A running CB Launcher only forwards protocol URLs to the first instance.
-# Use the same prefix and account for both routes. Never launch IW7 directly.
-sil_cbl_play_iw7() {   # prepared game folder, stable Wine binary
-  local target=$1 wine_bin=$2 args qos_dyld="" qos_kv=()
+# Use the same prefix and account for both routes.
+sil_cbl_play_game() {   # <game_key> <game_dir> <wine_bin> [mode]
+  local raw_key=${1:-} target=${2:-} wine_bin=${3:-} mode=${4:-} args qos_dyld="" qos_kv=()
+  local want_hwbp64=0 hwbp_kv=() warm=0
   cbl_error=
+  sil_cbl_game_meta "$raw_key" || { cbl_error="Unknown CB Launcher game: ${raw_key:-<empty>}"; return 1; }
+  local gkey=$cbl_gkey gtitle=$cbl_gtitle
   [ -x "$wine_bin" ] || { cbl_error="Install the Siliconium engine first."; return 1; }
   if [ ! -f "$cbl_exe" ]; then sil_cbl_fetch 0 || return 1; fi
-  sil_cbl_sync_iw7_path "$target" 1 || return 1
+  sil_cbl_sync_game_path "$gkey" "$target" 1 || return 1
   mkdir -p "$home/logs" || { cbl_error="Could not create the CB Launcher log folder."; return 1; }
   sil_cbl_clear_cursor_reg "$wine_bin"
+  if sil_cbl_want_hwbp64 "$gkey"; then
+    want_hwbp64=1
+    hwbp_kv=(SIL_HWBP64=1 __CX_UNIX_SIL_HWBP64=1)
+  fi
   if sil_cbl_is_running; then
-    args=(cbservers://play/iw)
-    printf '==> %s\n' "Opening Infinite Warfare in the running CB Launcher…"
+    if { [ "$gkey" = ghosts ] || [ "$gkey" = aw ]; } && sil_cbl_running_hwbp64_mismatch "$want_hwbp64"; then
+      printf '%s\n' "--- $(date) Restarting CB Launcher to apply SIL_HWBP64=$want_hwbp64 for $gkey" >> "$cbl_log"
+      sil_cbl_stop || true
+    fi
+  fi
+  if sil_cbl_is_running; then
+    warm=1
+    if [ -n "$mode" ]; then
+      args=("cbservers://play/$gkey/$mode")
+    else
+      args=("cbservers://play/$gkey")
+    fi
+    printf '==> %s\n' "Opening $gtitle in the running CB Launcher..."
   else
-    args=(-launch iw)
-    printf '==> %s\n' "Starting Infinite Warfare through CB Launcher. Sign in if prompted."
+    args=(-launch "$gkey")
+    [ -n "$mode" ] && args+=(-mode "$mode")
+    printf '==> %s\n' "Starting $gtitle through CB Launcher. Sign in if prompted."
   fi
   qos_dyld=$(sil_cbl_qos_dyld)
   [ -n "$qos_dyld" ] && qos_kv=("DYLD_INSERT_LIBRARIES=$qos_dyld")
   (
     cd "$cbl_store" || exit 1
     nohup env -u WINELOADER -u SIL_BO2_TRANSPARENT_CURSOR -u __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR \
-      -u SIL_CLASSIC_QOS_DYLD WINEPREFIX="$cbl_prefix" ${qos_kv[@]+"${qos_kv[@]}"} \
+      -u SIL_CLASSIC_QOS_DYLD -u SIL_HWBP64 -u __CX_UNIX_SIL_HWBP64 \
+      WINEPREFIX="$cbl_prefix" ${qos_kv[@]+"${qos_kv[@]}"} ${hwbp_kv[@]+"${hwbp_kv[@]}"} \
       "$wine_bin" "./cb-launcher.exe" "${args[@]}" >> "$cbl_log" 2>&1 </dev/null &
   ) || { cbl_error="Could not start CB Launcher."; return 1; }
+  sil_cbl_focus_after_play "$warm"
 }
 
-# Bring an already-running CB Launcher window to the foreground on macOS.
+# Backward-compatible IW7-Mod play wrapper.
+sil_cbl_play_iw7() {   # prepared game folder, stable Wine binary
+  sil_cbl_play_game iw "${1:-}" "${2:-}" ""
+}
+
+# Bring an already-running CB Launcher window to the foreground on macOS
+# without requiring Accessibility or System Events permissions.
+# Usage: sil_cbl_focus [--on-screen-only]
+# Returns 0 if a window was raised (or focus is suppressed via SIL_CBL_NO_FOCUS=1),
+# 2 if cb-launcher.exe is running with no visible window yet (--on-screen-only),
+# or 1 if cb-launcher.exe is not running.
 sil_cbl_focus() {
-  local pid
-  pid=$(pgrep -if 'cb-launcher\.exe' | head -n 1 || true)
-  [ -n "$pid" ] || return 1
-  /usr/bin/osascript -e '
-    tell application "System Events"
-      set procs to every process whose name is "cb-launcher.exe" or name is "wine"
-      repeat with p in procs
-        try
-          if (count of windows of p) > 0 then
-            set frontmost of p to true
-            return
-          end if
-        end try
-      end repeat
-    end tell
-  ' >/dev/null 2>&1 || true
+  [ "${SIL_CBL_NO_FOCUS:-0}" = 1 ] && return 0
+  local on_screen_only=0 p rc=0
+  local pids=()
+  [ "${1:-}" = "--on-screen-only" ] && on_screen_only=1
+  while IFS= read -r p; do
+    [ -n "$p" ] && pids+=("$p")
+  done < <(pgrep -if 'cb-launcher\.exe' 2>/dev/null || true)
+  [ "${#pids[@]}" -gt 0 ] || return 1
+  /usr/bin/python3 -I - "$on_screen_only" "${pids[@]}" <<'PY' >/dev/null 2>&1 || rc=$?
+import ctypes, sys
+
+on_screen_only = sys.argv[1] == "1"
+pids = []
+for arg in sys.argv[2:]:
+    try:
+        v = int(arg)
+        if v > 0:
+            pids.append(v)
+    except ValueError:
+        pass
+if not pids:
+    sys.exit(1)
+pid_set = set(pids)
+
+cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+appsvc = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+try:
+    sky = ctypes.CDLL("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight")
+except OSError:
+    sky = None
+objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+
+cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+cf.CFArrayGetCount.restype = ctypes.c_long
+cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+cf.CFNumberGetValue.restype = ctypes.c_bool
+cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+def cfstr(s):
+    return cf.CFStringCreateWithCString(None, s.encode("utf-8"), 0x08000100)
+
+def get_i64(d, k, default=0):
+    v = cf.CFDictionaryGetValue(d, k)
+    if not v:
+        return default
+    out = ctypes.c_int64(0)
+    return out.value if cf.CFNumberGetValue(v, 4, ctypes.byref(out)) else default
+
+def get_f64(d, k, default=0.0):
+    v = cf.CFDictionaryGetValue(d, k)
+    if not v:
+        return default
+    out = ctypes.c_double(0.0)
+    return out.value if cf.CFNumberGetValue(v, 13, ctypes.byref(out)) else default
+
+k_pid = cfstr("kCGWindowOwnerPID")
+k_layer = cfstr("kCGWindowLayer")
+k_num = cfstr("kCGWindowNumber")
+k_bounds = cfstr("kCGWindowBounds")
+k_w = cfstr("Width")
+k_h = cfstr("Height")
+
+def find_window(opts):
+    arr = cg.CGWindowListCopyWindowInfo(opts, 0)
+    if not arr:
+        return (0, 0)
+    try:
+        n = cf.CFArrayGetCount(arr)
+        fallback = (0, 0)
+        for i in range(n):
+            d = cf.CFArrayGetValueAtIndex(arr, i)
+            owner = get_i64(d, k_pid)
+            if owner not in pid_set:
+                continue
+            layer = get_i64(d, k_layer, -1)
+            if layer != 0:
+                continue
+            wid = get_i64(d, k_num)
+            if wid <= 0:
+                continue
+            b = cf.CFDictionaryGetValue(d, k_bounds)
+            w = get_f64(b, k_w) if b else 0.0
+            h = get_f64(b, k_h) if b else 0.0
+            if w >= 50.0 and h >= 50.0:
+                return (owner, wid)
+            if fallback[0] == 0:
+                fallback = (owner, wid)
+        return fallback
+    finally:
+        cf.CFRelease(arr)
+
+# kCGWindowListOptionOnScreenOnly (1) | kCGWindowListExcludeDesktopElements (16)
+target_pid, target_wid = find_window(1 | 16)
+if on_screen_only and target_wid == 0:
+    sys.exit(2)
+if target_pid == 0:
+    target_pid, target_wid = find_window(16)
+if target_pid == 0:
+    target_pid = pids[0]
+
+objc.objc_getClass.argtypes = [ctypes.c_char_p]
+objc.objc_getClass.restype = ctypes.c_void_p
+objc.sel_registerName.argtypes = [ctypes.c_char_p]
+objc.sel_registerName.restype = ctypes.c_void_p
+cls_nsra = objc.objc_getClass(b"NSRunningApplication")
+if cls_nsra:
+    msg_pid = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32)(("objc_msgSend", objc))
+    app = msg_pid(cls_nsra, objc.sel_registerName(b"runningApplicationWithProcessIdentifier:"), target_pid)
+    if app:
+        msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        msg_bool(app, objc.sel_registerName(b"unhide"))
+        msg_act = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64)(("objc_msgSend", objc))
+        # NSApplicationActivateAllWindows (1) | NSApplicationActivateIgnoringOtherApps (2)
+        msg_act(app, objc.sel_registerName(b"activateWithOptions:"), 3)
+
+if sky is not None and hasattr(appsvc, "GetProcessForPID") and hasattr(sky, "_SLPSSetFrontProcessWithOptions"):
+    appsvc.GetProcessForPID.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_uint32)]
+    appsvc.GetProcessForPID.restype = ctypes.c_int32
+    sky._SLPSSetFrontProcessWithOptions.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.c_uint32]
+    sky._SLPSSetFrontProcessWithOptions.restype = ctypes.c_int32
+    psn = (ctypes.c_uint32 * 2)(0, 0)
+    if appsvc.GetProcessForPID(target_pid, psn) == 0:
+        sky._SLPSSetFrontProcessWithOptions(psn, ctypes.c_uint32(target_wid), ctypes.c_uint32(0x200))
+
+sys.exit(0)
+PY
+  if [ "$rc" = 0 ] || [ "$rc" = 2 ]; then
+    return "$rc"
+  fi
+  [ "$on_screen_only" = 1 ] && return 2
+  /usr/bin/osascript - "${pids[0]}" <<'OSA' >/dev/null 2>&1 || true
+on run argv
+  set targetPid to (item 1 of argv) as integer
+  tell application "System Events"
+    set procs to every process whose unix id is targetPid
+    repeat with p in procs
+      try
+        set frontmost of p to true
+        return
+      end try
+    end repeat
+  end tell
+end run
+OSA
   return 0
+}
+
+# Raise CB Launcher above Siliconium after Play (warm handoff or cold start),
+# stopping immediately if a CB game executable has already started so we never
+# pull CB Launcher in front of the game window.
+sil_cbl_focus_after_play() {   # <warm:0|1>
+  [ "${SIL_CBL_NO_FOCUS:-0}" = 1 ] && return 0
+  local warm=${1:-0}
+  if [ "$warm" = 1 ]; then
+    sil_cbl_focus || true
+    (
+      sleep 0.4
+      pgrep -if 'iw7-mod\.exe|iw6x\.exe|s1x\.exe' >/dev/null 2>&1 && exit 0
+      sil_cbl_focus >/dev/null 2>&1 || true
+    ) >/dev/null 2>&1 </dev/null &
+  else
+    (
+      local i=0 rc
+      while [ "$i" -lt 60 ]; do
+        sleep 0.35
+        i=$((i + 1))
+        pgrep -if 'iw7-mod\.exe|iw6x\.exe|s1x\.exe' >/dev/null 2>&1 && exit 0
+        rc=0
+        sil_cbl_focus --on-screen-only >/dev/null 2>&1 || rc=$?
+        if [ "$rc" = 0 ]; then
+          sleep 0.5
+          pgrep -if 'iw7-mod\.exe|iw6x\.exe|s1x\.exe' >/dev/null 2>&1 && exit 0
+          sil_cbl_focus --on-screen-only >/dev/null 2>&1 || true
+          exit 0
+        fi
+        if [ "$i" -ge 10 ] && ! sil_cbl_is_running; then
+          exit 0
+        fi
+      done
+    ) >/dev/null 2>&1 </dev/null &
+  fi
 }
 
 # Cleanly terminate cb-launcher.exe (and its CEF subprocesses) without affecting
@@ -335,9 +696,18 @@ sil_cbl_stop() {
 }
 
 # Launch CB Launcher detached in prefix-steam so it shares the Wine server and
-# %LOCALAPPDATA%\cbservers with iw7-mod.exe, while running independently.
-sil_cbl_open() {   # [iw7mod_dir]
-  local iw7_dir=${1:-${IW7MOD_DIR:-}}
+# %LOCALAPPDATA%\cbservers with iw7-mod.exe, iw6x.exe, and s1x.exe, while
+# running independently. Accepts either [game_key] [dir] or [dir] [game_key].
+sil_cbl_open() {   # [game_key|dir] [dir|game_key]
+  local req_key="" req_dir=""
+  if [ $# -ge 1 ]; then
+    case "${1:-}" in
+      iw|iw7mod|ghosts|iw6x|aw|s1x)
+        req_key=$1; req_dir=${2:-} ;;
+      *)
+        req_dir=$1; req_key=${2:-iw} ;;
+    esac
+  fi
   cbl_error=
 
   if [ ! -x "$engine/lib/wine/x86_64-unix/wine" ]; then
@@ -347,9 +717,9 @@ sil_cbl_open() {   # [iw7mod_dir]
 
   # Single-instance: if already running, bring the existing window forward.
   if sil_cbl_is_running; then
-    sil_cbl_sync_iw7_path "$iw7_dir" || return 1
-    printf '==> %s\n' "CB Launcher is already running — bringing window to front."
-    sil_cbl_focus
+    sil_cbl_sync_all_paths "$req_key" "$req_dir" || return 1
+    printf '==> %s\n' "CB Launcher is already running: bringing window to front."
+    sil_cbl_focus || true
     return 0
   fi
 
@@ -378,7 +748,7 @@ sil_cbl_open() {   # [iw7mod_dir]
   fi
 
   # Make the selected game and Mac folders available before the UI opens.
-  sil_cbl_sync_iw7_path "$iw7_dir" || return 1
+  sil_cbl_sync_all_paths "$req_key" "$req_dir" || return 1
 
   # Cap log size if needed.
   if [ -f "$cbl_log" ] && [ "$(stat -f %z "$cbl_log" 2>/dev/null || echo 0)" -gt 2097152 ]; then
@@ -396,6 +766,12 @@ sil_cbl_open() {   # [iw7mod_dir]
   fi
 
   sil_cbl_clear_cursor_reg "$wine_bin"
+  local open_hwbp64=0 hwbp_kv=()
+  if sil_cbl_want_hwbp64 open; then
+    open_hwbp64=1
+    hwbp_kv=(SIL_HWBP64=1 __CX_UNIX_SIL_HWBP64=1)
+  fi
+  sil_cbl_sync_hwbp64_reg "$wine_bin" "$open_hwbp64"
   local qos_dyld="" qos_kv=()
   qos_dyld=$(sil_cbl_qos_dyld)
   [ -n "$qos_dyld" ] && qos_kv=("DYLD_INSERT_LIBRARIES=$qos_dyld")
@@ -404,7 +780,8 @@ sil_cbl_open() {   # [iw7mod_dir]
   (
     cd "$cbl_store" || exit 1
     nohup env -u WINELOADER -u SIL_BO2_TRANSPARENT_CURSOR -u __CX_UNIX_SIL_BO2_TRANSPARENT_CURSOR \
-      -u SIL_CLASSIC_QOS_DYLD ${qos_kv[@]+"${qos_kv[@]}"} \
+      -u SIL_CLASSIC_QOS_DYLD -u SIL_HWBP64 -u __CX_UNIX_SIL_HWBP64 \
+      ${qos_kv[@]+"${qos_kv[@]}"} ${hwbp_kv[@]+"${hwbp_kv[@]}"} \
       "$wine_bin" "./cb-launcher.exe" >> "$cbl_log" 2>&1 </dev/null &
   )
 
@@ -420,7 +797,7 @@ sil_cbl_open() {   # [iw7mod_dir]
       if [ -f "$cbl_appdata/data/cef/release/libcef.dll" ] && sil_cbl_is_running; then
         # Give CEF a moment to create its window after updater finishes
         sleep 2
-        sil_cbl_focus
+        sil_cbl_focus || true
         return 0
       fi
       if [ $((w % 4)) = 0 ] && [ -d "$cbl_appdata/data" ]; then
@@ -437,14 +814,15 @@ sil_cbl_open() {   # [iw7mod_dir]
       fi
     else
       if sil_cbl_is_running && [ "$w" -ge 4 ]; then
-        sil_cbl_focus
-        return 0
+        if sil_cbl_focus --on-screen-only; then
+          return 0
+        fi
       fi
     fi
   done
 
   if sil_cbl_is_running; then
-    sil_cbl_focus
+    sil_cbl_focus || true
     return 0
   fi
   cbl_error="CB Launcher did not start (see logs/cb-launcher.log)."
@@ -484,14 +862,14 @@ sil_cbl_check() {
 
 # Direct CLI entrypoint when executed (not sourced).
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-  # Load settings.conf for IW7MOD_DIR if not already in env.
+  # Load settings.conf for IW7MOD_DIR, IW6X_DIR, and S1X_DIR if not already in env.
   if [ -f "$home/settings.conf" ]; then
     while IFS='=' read -r _k _v; do
       case "$_k" in ''|\#*) continue ;; esac
       _k=${_k//[[:space:]]/}
       case "$_k" in *_DIR) ;; *) _v=${_v%%#*}; _v=${_v%"${_v##*[![:space:]]}"} ;; esac
       case "$_k" in
-        IW7MOD_DIR|SIL_CLASSIC_QOS|SIL_CLASSIC_THREAD_QOS|SIL_ROSETTA_EXCSRV_QOS|SIL_CLASSIC_QOS_LOG)
+        IW7MOD_DIR|IW6X_DIR|S1X_DIR|SIL_HWBP64|IW6X_HWBP64|S1X_HWBP64|IW6_HWBP64|AW_HWBP64|SIL_CLASSIC_QOS|SIL_CLASSIC_THREAD_QOS|SIL_ROSETTA_EXCSRV_QOS|SIL_CLASSIC_QOS_LOG)
           [ -z "${!_k+x}" ] && export "$_k=$_v"
           ;;
       esac
@@ -501,9 +879,17 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     status) sil_cbl_status ;;
     check)  sil_cbl_check ;;
     update) sil_cbl_fetch 1 || { printf 'ERROR: %s\n' "$cbl_error" >&2; exit 1; } ;;
-    open)   sil_cbl_open "${2:-${IW7MOD_DIR:-}}" || { printf 'ERROR: %s\n' "$cbl_error" >&2; exit 1; } ;;
+    open)   sil_cbl_open "${2:-}" "${3:-}" || { printf 'ERROR: %s\n' "$cbl_error" >&2; exit 1; } ;;
     stop)   sil_cbl_stop ;;
-    sync)   sil_cbl_sync_iw7_path "${2:-${IW7MOD_DIR:-}}" ;;
+    sync)
+      case "${2:-}" in
+        iw|iw7mod|ghosts|iw6x|aw|s1x)
+          sil_cbl_sync_game_path "$2" "${3:-}" 0 || { printf 'ERROR: %s\n' "$cbl_error" >&2; exit 1; } ;;
+        "")
+          sil_cbl_sync_all_paths || { printf 'ERROR: %s\n' "$cbl_error" >&2; exit 1; } ;;
+        *)
+          sil_cbl_sync_game_path "${3:-iw}" "$2" 0 || { printf 'ERROR: %s\n' "$cbl_error" >&2; exit 1; } ;;
+      esac ;;
     *)      printf 'usage: cblauncher.sh status|check|update|open|stop|sync\n' >&2; exit 1 ;;
   esac
 fi

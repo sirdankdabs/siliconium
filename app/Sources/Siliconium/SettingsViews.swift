@@ -804,7 +804,7 @@ struct SettingsView: View {
     private var form: some View {
         Form {
             if let folder = state.folder(for: game) {
-                let canChange = game.usesPlutonium || [Game.iw4, .cod4x, .iw7mod, .horizonmw, .iw8mod, .boiii].contains(game)
+                let canChange = game.usesPlutonium || [Game.iw4, .cod4x, .iw6x, .s1x, .iw7mod, .horizonmw, .iw8mod, .boiii].contains(game)
                 GameFolderSection(folder: folder, change: canChange ? {
                     state.chooseFolder(for: game)
                     if state.folder(for: game) != folder { close() }
@@ -814,7 +814,7 @@ struct SettingsView: View {
                 IW8WarzoneRuntimeControls(preferences: $iw8)
             }
             Section("Play") {
-                if !game.usesPlutonium && game != .cod4x && game != .iw7mod && game != .horizonmw && game != .iw8mod && game != .ownFiles {
+                if !game.usesPlutonium && game != .cod4x && !game.usesCBLauncher && game != .horizonmw && game != .iw8mod && game != .ownFiles {
                     TextField("Player name (offline)", text: $name)
                 }
                 Picker("Frame-rate cap", selection: $fps) {
@@ -900,7 +900,7 @@ struct SettingsView: View {
                 } else if game == .iw4 {
                     Text("Modern Warfare 2 keeps its controller settings in the game (Options → Controls).")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
-                } else if game == .iw7mod {
+                } else if game.usesCBLauncher {
                     Text("Connect your controller and accept the in-game prompt to switch to gamepad. Adjust it in Options → Controls.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else if game == .horizonmw {

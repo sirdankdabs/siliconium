@@ -187,7 +187,7 @@ struct WelcomeView: View {
                         Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 14)
-                    .frame(height: games.count > 6 ? 43 : 50)
+                    .frame(height: games.count > 8 ? 38 : (games.count > 6 ? 43 : 50))
                     .background(.white.opacity(hovered == game.id ? 0.075 : 0))
                     .contentShape(Rectangle())
                     .onHover { active in
@@ -205,6 +205,8 @@ struct WelcomeView: View {
 
     private func clientName(for game: Game) -> String {
         switch game {
+        case .iw6x: "IW6X"
+        case .s1x: "S1X Client"
         case .boiii: "BOIII / Ezz"
         case .iw7mod: "IW7-Mod"
         case .kronos: "Kronos Launcher"

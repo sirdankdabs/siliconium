@@ -297,6 +297,8 @@ struct OwnGameRow: View {
         case "cod4": .cod4x
         case "bo2": .bo2
         case "mw3": .iw5
+        case "ghosts": .iw6x
+        case "aw": .s1x
         case "mwr": .horizonmw
         case "coldwar": .t9mod
         default: nil

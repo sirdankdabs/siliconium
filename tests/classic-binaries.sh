@@ -185,6 +185,24 @@ PY
   done
 done
 
+# Verify 64-bit Rosetta HWBP emulation (opt-in SIL_HWBP64=1) in x86_64-unix/ntdll.so
+main_ntdll="$kit/payload/x86_64-unix/ntdll.so"
+LC_ALL=C grep -aFq 'SIL_HWBP64' "$main_ntdll" || fail "x86_64-unix/ntdll.so missing SIL_HWBP64"
+nm "$main_ntdll" > "$tmp/main-ntdll-nm.out" || fail "x86_64-unix/ntdll.so nm failed"
+for sym in _sil_hwbp64_enabled _sil_hwbp64_set_context _sil_hwbp64_handle_segv _sil_hwbp64_handle_trap; do
+  grep -Fq " $sym" "$tmp/main-ntdll-nm.out" || fail "x86_64-unix/ntdll.so missing required symbol $sym"
+done
+/usr/bin/python3 -I - "$main_ntdll" <<'PY'
+import re, subprocess, sys
+asm = subprocess.check_output(["objdump", "-d", "--disassemble-symbols=_sil_hwbp64_enabled", sys.argv[1]], text=True)
+if not re.search(r"cmpb\s+\$0x31,\s*\(%r[a-z0-9]+\)", asm):
+    sys.exit(f"FAIL: _sil_hwbp64_enabled must be strictly opt-in (*e == '1'):\n{asm}")
+PY
+if [ -f "$root/kit/patches/wine-ntdll-hwbp64.patch" ]; then
+  grep -Fq "sil_hwbp64_en = (e && *e == '1') ? 1 : 0;" "$root/kit/patches/wine-ntdll-hwbp64.patch" || \
+    fail "kit/patches/wine-ntdll-hwbp64.patch SIL_HWBP64 must be opt-in"
+fi
+
 # Verify Battle.net overlay-specific patches in kit/payload/battlenet/ntdll.so
 bnet_ntdll="$kit/payload/battlenet/ntdll.so"
 LC_ALL=C grep -aFq 'SIL_GAME_EXES' "$bnet_ntdll" || fail "battlenet/ntdll.so missing SIL_GAME_EXES (game-bundle patch)"
@@ -515,6 +533,7 @@ expected_baselines = {
         "d3cbebc31c425a6edeb275f1fa1dc43af6db66af452febafb799e42a534bad6f",
         "d72f4350b1a9533fa772482e6734da57b4b5f611711d57994756a71fa0778715",
         "2068ba701d0c64ec4a9a4304103380582487beaa8f6df4f98bee997c75623dfc",
+        "cf6619544a4201c18b4b337f6cbc15dc6a3a2cf489ab4d3aedbadcc167d64ae4",
     ],
     "winebus.so": [
         "b6790857a870c4fb717b048f9524e9754548c21ccd89a30c1b04a8c4d68b64da",
