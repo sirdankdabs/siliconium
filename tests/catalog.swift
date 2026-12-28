@@ -904,6 +904,20 @@ struct CatalogTests {
 
         let settingsViews = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/SettingsViews.swift"), encoding: .utf8)
         precondition(settingsViews.contains("StorageCleanupSettingsSection("))
+        // MW2 Enhanced DirectX 12 & MetalFX UI, Settings toggle, GPTK 4 link, and amber notice assertions.
+        precondition(model.contains("var mw2EnhancedDX12Kit = false"))
+        precondition(model.contains("var mw2EnhancedMetalFXKit = false"))
+        precondition(model.contains("@Published var showMW2GPTK4Sheet = false"))
+        precondition(settingsViews.contains("MW2 Enhanced (DirectX 12 & Upscaling)"))
+        precondition(settingsViews.contains("STEAM_MW2_DX12"))
+        precondition(settingsViews.contains("MW2E_D3DM_MTL4"))
+        precondition(settingsViews.contains("BO7GPTK4Card(compact: true, gameLabel: \"MW2 Enhanced\", requiresCrossArch: false)"))
+        precondition(views.contains("showMW2GPTK4Sheet"))
+        precondition(views.contains("To use Upscaling (MetalFX / DLSS) and DirectX 12 in MW2 Enhanced"))
+        precondition(views.contains("Open MW2 Settings…"))
+        precondition(views.contains("Import GPTK 4…"))
+        precondition(bo7Views.contains("var requiresCrossArch: Bool = true"))
+        precondition(bo7Views.contains("D3DMetal 4 and Apple MetalFX upscaling are available"))
         // Ghosts (IW6X) and Advanced Warfare (S1X Client) UI/Model wiring assertions.
         precondition(views.contains("case .iw6x: return \"IW6X · \\(label)\""))
         precondition(views.contains("case .s1x: return \"S1X Client · \\(label)\""))

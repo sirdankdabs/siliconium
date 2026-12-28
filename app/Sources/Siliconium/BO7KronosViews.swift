@@ -824,6 +824,7 @@ struct BO7GPTK4Card: View {
     private var isBO7: Bool { gameLabel == "Black Ops 7" }
     private var isMW19: Bool { gameLabel == "Call of Duty: Modern Warfare" }
     private var installed: Bool {
+        if !requiresCrossArch { return state.snapshot.mw2EnhancedDX12Kit || state.bo7Status.gptk4Installed }
         if isBO7 { return state.bo7Status.gptk4Installed || state.snapshot.coldWarCrossArchKit }
         if isMW19 { return state.bo7Status.gptk4Installed || state.snapshot.iw8CrossArchKit }
         return state.bo7Status.gptk4Installed || state.snapshot.coldWarCrossArchKit
@@ -832,12 +833,22 @@ struct BO7GPTK4Card: View {
         state.bo7Status.gptk4Version.isEmpty ? "D3DMetal 4" : state.bo7Status.gptk4Version
     }
     private var hasRequiredCrossArch: Bool {
+        if !requiresCrossArch { return state.snapshot.mw2EnhancedDX12Kit }
         if isBO7 { return state.bo7Status.crossArchInstalled || state.snapshot.coldWarCrossArchKit }
         if isMW19 { return state.snapshot.iw8CrossArchKit }
         return state.snapshot.coldWarCrossArchKit
     }
     private var missingCrossArchForOwn: Bool { installed && !hasRequiredCrossArch }
     private var installedDescription: String {
+        if !requiresCrossArch {
+            if !state.snapshot.mw2EnhancedDX12Kit {
+                return "\(gameLabel) requires the full GPTK 4 disk image (with D3DMetal 4 and Wine DirectX 12 DLLs)."
+            }
+            if !state.snapshot.mw2EnhancedMetalFXKit {
+                return "D3DMetal 4 is ready for \(gameLabel), but Apple MetalFX upscaling requires GPTK 4.0b4 or later."
+            }
+            return "D3DMetal 4 and Apple MetalFX upscaling are available for \(gameLabel) (macOS 15 or later)."
+        }
         if missingCrossArchForOwn {
             return "\(gameLabel) requires CrossArchitecture. Import the full GPTK 4 disk image on macOS 27 or later."
         }
@@ -892,7 +903,9 @@ struct BO7GPTK4Card: View {
                         .foregroundStyle(missingCrossArchForOwn ? .orange : .green)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text(missingCrossArchForOwn ? "CrossArchitecture missing" : "GPTK 4 is ready")
+                            Text(missingCrossArchForOwn
+                                 ? (requiresCrossArch ? "CrossArchitecture missing" : "Wine DX12 DLLs missing")
+                                 : "GPTK 4 is ready")
                                 .font(.system(size: 12.5, weight: .semibold))
                             Text(versionText)
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -963,7 +976,9 @@ struct BO7GPTK4Card: View {
                             .foregroundStyle(isDropTargeted ? Color.accentColor : .orange)
                         Text(isDropTargeted ? "Drop to import GPTK 4" : "Drop the GPTK 4 disk image here")
                             .font(.system(size: 12, weight: .semibold))
-                        Text("\(gameLabel) requires the full .dmg with CrossArchitecture and macOS 27 or later.")
+                        Text(requiresCrossArch
+                             ? "\(gameLabel) requires the full .dmg with CrossArchitecture and macOS 27 or later."
+                             : "\(gameLabel) uses Apple GPTK 4 (D3DMetal 4 + MetalFX) on macOS 15 or later.")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -1049,8 +1064,11 @@ struct BO7GPTK4SetupSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     var ownTitle: OwnGameTitle? = nil
+    var steamTitle: SteamTitle? = nil
+    var requiresCrossArch: Bool = true
 
     private var gameTitle: SteamTitle {
+        if let steamTitle { return steamTitle }
         if let ownTitle {
             return SteamTitle(id: ownTitle.id, title: ownTitle.title, year: ownTitle.year,
                               badge: ownTitle.badge, colors: ownTitle.colors, mods: [])
@@ -1059,6 +1077,11 @@ struct BO7GPTK4SetupSheet: View {
     }
 
     private var subtitle: String {
+        if !requiresCrossArch {
+            let short = (steamTitle?.title ?? ownTitle?.title ?? "Modern Warfare 2")
+                .replacingOccurrences(of: "Call of Duty: ", with: "")
+            return "\(short) · D3DMetal 4 and Apple MetalFX"
+        }
         if let ownTitle {
             let short = ownTitle.title.replacingOccurrences(of: "Call of Duty: ", with: "")
             return "\(short) · D3DMetal 4 and CrossArchitecture"
@@ -1081,7 +1104,8 @@ struct BO7GPTK4SetupSheet: View {
                 Spacer(minLength: 0)
             }
 
-            let card = BO7GPTK4Card(gameLabel: ownTitle?.title ?? "Black Ops 7", requiresCrossArch: true)
+            let card = BO7GPTK4Card(gameLabel: steamTitle?.title ?? ownTitle?.title ?? "Black Ops 7",
+                                    requiresCrossArch: requiresCrossArch)
             if state.bo7GPTK4Error != nil {
                 // Import errors can include multiple lines of tool output.
                 ScrollView { card }
@@ -1095,7 +1119,7 @@ struct BO7GPTK4SetupSheet: View {
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                if ownTitle == nil && state.bo7Status.installed
+                if ownTitle == nil && steamTitle == nil && requiresCrossArch && state.bo7Status.installed
                     && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
                     && (state.bo7Status.crossArchInstalled || state.snapshot.coldWarCrossArchKit) {
                     Button {

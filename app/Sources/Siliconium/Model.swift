@@ -80,6 +80,8 @@ struct StatusSnapshot: Equatable, Sendable {
     var iw8CrossArchKit = false
     var coldWarCrossArchKit = false
     var bo6CrossArchKit: Bool { coldWarCrossArchKit }
+    var mw2EnhancedDX12Kit = false
+    var mw2EnhancedMetalFXKit = false
     var ownFolders: [String: URL] = [:]
     var cod3BIOS: URL?
     var cod3Disc: COD3Files.Disc?
@@ -157,6 +159,13 @@ struct StatusSnapshot: Equatable, Sendable {
             && has("external/libd3dshared.dylib")
         snap.iw8NativeKit = shared && has("wine/x86_64-windows/d3d12.dll")
             && has("payload/bo7/native-wine/x86_64-unix/ntdll.so", in: Paths.kit)
+        let nativeNtdllPath = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+            ? "payload/bo7/native-wine/x86_64-unix/ntdll.so"
+            : "payload/bo7/native-wine/pre27/ntdll.so"
+        snap.mw2EnhancedDX12Kit = shared && has("wine/x86_64-windows/d3d12.dll")
+            && has(nativeNtdllPath, in: Paths.kit)
+        snap.mw2EnhancedMetalFXKit = snap.mw2EnhancedDX12Kit
+            && has("wine/x86_64-windows/nvngx-on-metalfx.dll")
         snap.iw8CrossArchKit = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 && shared
             && has("CrossArchitecture.framework", directory: true)
             && has("wine/aarch64-unix/libcrossarchitecture.so")
@@ -1575,6 +1584,7 @@ final class AppState: ObservableObject {
     @Published var bo7DownloadError: String? = nil
     @Published var showBO7DownloadSheet = false
     @Published var showBO7GPTK4Sheet = false
+    @Published var showMW2GPTK4Sheet = false
     @Published var ownGPTK4SheetTitle: OwnGameTitle? = nil
     @Published var bo7GPTK4Importing = false
     @Published var bo7GPTK4Error: String? = nil

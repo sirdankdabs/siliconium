@@ -776,6 +776,9 @@ struct SettingsView: View {
     @State private var discordPresence = true
     @State private var bo3AudioUID = ""
     @State private var bo3AudioName = ""
+    @State private var mw2EnhancedDX12 = false
+    @State private var mw2EnhancedMetal = "auto"
+    @State private var showMW2GPTK4Sheet = false
 
     var body: some View {
         SettingsPanel(title: game.title, tall: game == .iw8mod,
@@ -798,6 +801,8 @@ struct SettingsView: View {
         name = "Player"
         bo3AudioUID = ""
         bo3AudioName = ""
+        mw2EnhancedDX12 = false
+        mw2EnhancedMetal = "auto"
         for p in Patch.for(.boiii) { patches[p.key] = p.defaultOn }
     }
 
@@ -1070,6 +1075,9 @@ struct SteamTitleSettingsView: View {
     @State private var discordPresence = true
     @State private var bo3AudioUID = ""
     @State private var bo3AudioName = ""
+    @State private var mw2EnhancedDX12 = false
+    @State private var mw2EnhancedMetal = "auto"
+    @State private var showMW2GPTK4Sheet = false
 
     private var titlePatches: [SteamTitlePatch] {
         SteamTitlePatch.forTitle(target.id, isOffline: target.isOffline)
@@ -1113,6 +1121,7 @@ struct SteamTitleSettingsView: View {
 
     var body: some View {
         let tall = ["bo7", "mw19", "coldwar", "bo6", "mw4", "mwii", "mwiii", "vanguard"].contains(target.id)
+            || (target.id == "mw2" && !target.isOffline)
         SettingsPanel(title: target.title, tall: tall, canSave: q3Res != "custom" || customResolution != nil,
                       restoreDefaults: restoreDefaults, close: close, save: save, content: form)
             .onAppear {
@@ -1121,6 +1130,10 @@ struct SteamTitleSettingsView: View {
             }
             .sheet(isPresented: $showMW4TexturesSheet) {
                 MW4TexturesSheet().environmentObject(state)
+            }
+            .sheet(isPresented: $showMW2GPTK4Sheet) {
+                BO7GPTK4SetupSheet(steamTitle: SteamTitle.catalog.first { $0.id == "mw2" }, requiresCrossArch: false)
+                    .environmentObject(state)
             }
             .onChange(of: showMW4TexturesSheet) { _, isPresented in
                 if !isPresented && target.id == "mw4" {
@@ -1142,6 +1155,8 @@ struct SteamTitleSettingsView: View {
         mw4DialogueKeys = false
         bo3AudioUID = ""
         bo3AudioName = ""
+        mw2EnhancedDX12 = false
+        mw2EnhancedMetal = "auto"
         if target.id == "mw19" { iw8 = IW8Preferences() }
         if isIWDX12 { iwDX12 = IWDX12Preferences() }
         if target.id == "coldwar" { coldWarGraphics = ColdWarGraphics() }
@@ -1172,6 +1187,8 @@ struct SteamTitleSettingsView: View {
             } else if target.id == "mw4" {
                 mw4PlaySettings
                 MW4RuntimeControls(graphics: $mw4Graphics)
+            } else if target.id == "mw2" && !target.isOffline {
+                mw2EnhancedDX12Section
             }
             Section("Play") {
                 Picker("Frame-rate cap", selection: $fps) {
@@ -1386,6 +1403,51 @@ struct SteamTitleSettingsView: View {
         .scrollContentBackground(.hidden)
     }
 
+    private var mw2EnhancedDX12Section: some View {
+        Section("MW2 Enhanced (DirectX 12 & Upscaling)") {
+            Toggle("DirectX 12 & MetalFX upscaling", isOn: $mw2EnhancedDX12)
+            Text("Runs MW2 Enhanced's native DirectX 12 renderer with Apple MetalFX Temporal upscaling (via DLSS or FSR 3 in Settings > Enhanced), Direct Scanout, persistent shader caching, and automatic Apple Silicon GPU tuning using Apple GPTK 4. Off by default; while off, Siliconium safely resets in-game DirectX 12 and upscaling options to prevent startup crashes.")
+                .font(.caption).foregroundStyle(.secondary)
+            if mw2EnhancedDX12 {
+                if !state.snapshot.mw2EnhancedDX12Kit {
+                    Label("Import Apple GPTK 4 below before playing. Without GPTK 4, Siliconium safely falls back to Direct3D 9 (mtld3d).", systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                }
+                let supportsMetal4 = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+                Picker("GPTK 4 renderer", selection: $mw2EnhancedMetal) {
+                    Text("Automatic (Recommended)").tag("auto")
+                    Text("Metal 3").tag("0")
+                    Text("Metal 4 · macOS 27+").tag("1").disabled(!supportsMetal4)
+                }
+                Text("Automatic uses Metal 3 on M1/M2 and 16 GB Macs for optimal frame pacing, and Metal 4 on M3 (24 GB+) and M4+ Macs on macOS 27+.")
+                    .font(.caption).foregroundStyle(.secondary)
+                BO7GPTK4Card(compact: true, gameLabel: "MW2 Enhanced", requiresCrossArch: false)
+            } else {
+                HStack(spacing: 8) {
+                    if state.snapshot.mw2EnhancedDX12Kit {
+                        Label(state.snapshot.mw2EnhancedMetalFXKit
+                              ? "Apple GPTK 4 imported (D3DMetal 4 + MetalFX ready)"
+                              : "Apple GPTK 4 imported (D3DMetal 4 ready)",
+                              systemImage: "checkmark.seal.fill")
+                            .font(.callout)
+                            .foregroundStyle(.green)
+                    } else {
+                        Label("Requires Apple GPTK 4 (macOS 15 or later)", systemImage: "shippingbox")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Button("Import GPTK 4…") {
+                            state.refreshBO7Status()
+                            showMW2GPTK4Sheet = true
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+    }
+
     private var bo6PlaySettings: some View {
         Section("Display") {
             Picker("Fullscreen resolution", selection: $bo6Graphics.resolution) {
@@ -1528,6 +1590,11 @@ struct SteamTitleSettingsView: View {
             mw4Graphics = MW4Graphics(s.values)
             mw4DialogueKeys = s["MW4_DIALOGUE_KEYS"] == "1"
         }
+        if target.id == "mw2" && !target.isOffline {
+            mw2EnhancedDX12 = s["STEAM_MW2_DX12"] == "1"
+            let mtl = s["MW2E_D3DM_MTL4"] ?? "auto"
+            mw2EnhancedMetal = (mtl == "1" || mtl == "0") ? mtl : "auto"
+        }
         if let v = s[maxFpsKey] ?? legacyMaxFpsKey.flatMap({ s[$0] }) {
             fps = (v == "auto" && globalMaxFps == nil) ? "global" : v
         } else {
@@ -1596,6 +1663,10 @@ struct SteamTitleSettingsView: View {
             if mw4DialogueKeys != (s["MW4_DIALOGUE_KEYS"] == "1") {
                 state.settings["MW4_DIALOGUE_KEYS"] = mw4DialogueKeys ? "1" : "0"
             }
+        }
+        if target.id == "mw2" && !target.isOffline {
+            state.settings["STEAM_MW2_DX12"] = mw2EnhancedDX12 ? "1" : nil
+            state.settings["MW2E_D3DM_MTL4"] = mw2EnhancedMetal == "auto" ? nil : mw2EnhancedMetal
         }
         if fps == "global" {
             state.settings[maxFpsKey] = nil

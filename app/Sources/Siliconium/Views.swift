@@ -1767,6 +1767,10 @@ struct SteamLibraryView: View {
             BO7GPTK4SetupSheet()
                 .environmentObject(state)
         }
+        .sheet(isPresented: $state.showMW2GPTK4Sheet) {
+            BO7GPTK4SetupSheet(steamTitle: SteamTitle.catalog.first { $0.id == "mw2" }, requiresCrossArch: false)
+                .environmentObject(state)
+        }
         .sheet(item: $state.ownGPTK4SheetTitle) { title in
             BO7GPTK4SetupSheet(ownTitle: title)
                 .environmentObject(state)
@@ -1938,6 +1942,13 @@ struct SteamTitleRow: View {
         }
     }
 
+    private var isMW2EnhancedSelected: Bool {
+        guard title.id == "mw2", let id = state.steamMod(title)?.id else { return false }
+        return id == "mw2enhanced" || id == "mw2enhanced_iwpad"
+    }
+    private var mw2DX12Enabled: Bool { state.settings["STEAM_MW2_DX12"] == "1" }
+    private var mw2GPTK4Ready: Bool { state.snapshot.mw2EnhancedDX12Kit }
+
     private var details: some View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -1990,6 +2001,9 @@ struct SteamTitleRow: View {
                         Image(systemName: "gamecontroller.fill").font(.system(size: 10)).opacity(0.7)
                             .accessibilityLabel(IW8Preferences.controllers)
                             .help(IW8Preferences.controllers)
+                    } else if isMW2EnhancedSelected, gameState == "installed", mw2DX12Enabled, mw2GPTK4Ready {
+                        Text(state.snapshot.mw2EnhancedMetalFXKit ? "· DX12 · MetalFX" : "· DX12")
+                            .font(.system(size: 10)).opacity(0.75)
                     }
                     if gameState == "installed",
                        !resolvedFolder.isEmpty,
@@ -2119,6 +2133,42 @@ struct SteamTitleRow: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                if gameState == "installed", isMW2EnhancedSelected, (!mw2DX12Enabled || !mw2GPTK4Ready) {
+                    let mw2Notice: String = {
+                        if !mw2DX12Enabled && !mw2GPTK4Ready {
+                            return "To use Upscaling (MetalFX / DLSS) and DirectX 12 in MW2 Enhanced, enable it in Settings and import Apple GPTK 4."
+                        }
+                        if !mw2DX12Enabled {
+                            return "To use Upscaling (MetalFX / DLSS) and DirectX 12 in MW2 Enhanced, enable it in Settings (Apple GPTK 4 is ready)."
+                        }
+                        return "DirectX 12 & Upscaling is enabled for MW2 Enhanced, but Apple GPTK 4 is not imported yet."
+                    }()
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(mw2Notice, systemImage: "exclamationmark.triangle.fill")
+                            .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(red: 1.0, green: 0.82, blue: 0.28))
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            Button("Open MW2 Settings…") {
+                                state.steamSettingsTarget = SteamSettingsTarget(id: title.id, title: title.title, isOffline: false, folderPath: resolvedFolder)
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color(red: 1.0, green: 0.86, blue: 0.42))
+                            if !mw2GPTK4Ready {
+                                Button("Import GPTK 4…") {
+                                    state.refreshBO7Status()
+                                    state.showMW2GPTK4Sheet = true
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Color(red: 1.0, green: 0.86, blue: 0.42))
+                            }
+                        }
+                        .padding(.leading, 22)
+                    }
                 }
                 if gameState == "installed", let known = title.known {
                     Label(known, systemImage: "info.circle")

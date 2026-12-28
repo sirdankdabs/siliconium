@@ -205,6 +205,23 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 -mmacosx-vers
   -o "$build/$dx12_direct_scanout_arm64" "$root/kit/tools/dx12-direct-scanout-arm64.m"
 codesign -fs "$sign_id" "$build/$dx12_direct_scanout_arm64"
 
+echo "==> Compiling shared DX12 Direct Scanout Rosetta (x86_64) interposer"
+dx12_direct_scanout_x86_64=libdx12-direct-scanout-x86_64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch x86_64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$dx12_direct_scanout_x86_64" \
+  -framework AppKit -framework QuartzCore -framework Metal \
+  -o "$build/${dx12_direct_scanout_x86_64}.x86_64" "$root/kit/tools/dx12-direct-scanout-x86_64.m"
+clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$dx12_direct_scanout_x86_64" \
+  -o "$build/${dx12_direct_scanout_x86_64}.arm64" "$root/kit/tools/dx12-direct-scanout-x86_64.m"
+lipo -create -output "$build/$dx12_direct_scanout_x86_64" \
+  "$build/${dx12_direct_scanout_x86_64}.x86_64" "$build/${dx12_direct_scanout_x86_64}.arm64"
+rm -f "$build/${dx12_direct_scanout_x86_64}.x86_64" "$build/${dx12_direct_scanout_x86_64}.arm64"
+strip -x "$build/$dx12_direct_scanout_x86_64"
+codesign -fs "$sign_id" "$build/$dx12_direct_scanout_x86_64"
+
 echo "==> Compiling shared DX12 Metal Shader Cache ARM64 interposer"
 dx12_shader_cache_arm64=libdx12-shader-cache-arm64.dylib
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
@@ -383,7 +400,7 @@ cp "$build/libmw19-rosetta-nop-x86_64.dylib" "$build/$mw19_arm64" "$app/Contents
 cp "$build/$coldwar_arm64" "$app/Contents/Resources/kit/payload/coldwar/"
 cp "$build/$bo6_arm64" "$app/Contents/Resources/kit/payload/bo6/"
 cp "$build/$mw4_msync" "$build/$mw4_ws_net" "$build/$mw4_runtime" "$app/Contents/Resources/kit/payload/mw4/"
-cp "$build/$dx12_reflex_arm64" "$build/$dx12_reflex_x86_64" "$build/$dx12_rosetta_nop_x86_64" "$build/$dx12_direct_scanout_arm64" "$build/$dx12_shader_cache_arm64" "$build/$dx12_metal4_opt_arm64" "$app/Contents/Resources/kit/payload/dx12/"
+cp "$build/$dx12_reflex_arm64" "$build/$dx12_reflex_x86_64" "$build/$dx12_rosetta_nop_x86_64" "$build/$dx12_direct_scanout_arm64" "$build/$dx12_direct_scanout_x86_64" "$build/$dx12_shader_cache_arm64" "$build/$dx12_metal4_opt_arm64" "$app/Contents/Resources/kit/payload/dx12/"
 cp "$build/$classic_qos_x86_64" "$app/Contents/Resources/kit/payload/lib64/"
 bo3_hosts="$app/Contents/Resources/kit/payload/bo3/1 - Install/BO3MacFix"
 bash "$root/bo3/BO3MacFix/scripts/host-tools.sh" "$bo3_hosts"
@@ -479,6 +496,10 @@ codesign --verify --strict "$native_kit/payload/dx12/$dx12_rosetta_nop_x86_64"
 cmp "$build/$dx12_direct_scanout_arm64" "$native_kit/payload/dx12/$dx12_direct_scanout_arm64"
 lipo -verify_arch arm64 "$native_kit/payload/dx12/$dx12_direct_scanout_arm64"
 codesign --verify --strict "$native_kit/payload/dx12/$dx12_direct_scanout_arm64"
+cmp "$build/$dx12_direct_scanout_x86_64" "$native_kit/payload/dx12/$dx12_direct_scanout_x86_64"
+lipo -verify_arch x86_64 "$native_kit/payload/dx12/$dx12_direct_scanout_x86_64"
+lipo -verify_arch arm64 "$native_kit/payload/dx12/$dx12_direct_scanout_x86_64"
+codesign --verify --strict "$native_kit/payload/dx12/$dx12_direct_scanout_x86_64"
 cmp "$build/$dx12_shader_cache_arm64" "$native_kit/payload/dx12/$dx12_shader_cache_arm64"
 lipo -verify_arch arm64 "$native_kit/payload/dx12/$dx12_shader_cache_arm64"
 codesign --verify --strict "$native_kit/payload/dx12/$dx12_shader_cache_arm64"

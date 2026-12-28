@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.7.7
+
+### Modern Warfare 2 Enhanced (Steam)
+
+- Fixed startup crash and soft-lock after enabling upscaling or DirectX 12 without Apple GPTK 4 ([#11](https://github.com/sirdankdabs/siliconium/issues/11), reported by [@Wintermute21](https://github.com/Wintermute21)).
+- Added optional DirectX 12 and Apple MetalFX upscaling (DLSS / FSR 3) in MW2 Settings using user-imported Apple GPTK 4 (macOS 15+, no NVIDIA binaries, no Steam restart).
+- Added x86_64 Direct Scanout guard (`libdx12-direct-scanout-x86_64.dylib`), automatic 1x display switching, and per-chip Apple Silicon tuning (Metal 3/4, drawables, and initial upscaling presets).
+- Persisted `mw2coop/shadercache/` between sessions for much faster repeat level shader loading.
+
+### Black Ops III (Clean Ops)
+
+- Updated Clean Ops fallback to 3.0.1 and added an automatic pre-launch updater (`cleanops.py`) with ETag hotfix checks, PE32+ verification, and offline fallback.
+- Enabled Rosetta 2 hot-pages patching (`X87_JIT_HOT_PAGES=16`) automatically for Clean Ops 3.0+ (Steam and Mod Tools) to prevent Themida stalls.
+- Fixed duplicate focus helper instances when Clean Ops restarts Black Ops III after an update.
+
 ## 1.7.6
 
 ### Modern Warfare 2 (Steam)

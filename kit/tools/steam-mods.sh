@@ -139,7 +139,7 @@ steam_mod_def() {
     # ("Exiting: Could not establish a secure connection", 2026-11-23).
     cleanops) md_game=bo3 md_parts=sp md_load=d3d11 md_self=d3d11.dll md_selfid=cleanopsT7 md_tools=1
               md_state="cleanops imgui.ini" md_appid=311210
-              md_base=https://raw.githubusercontent.com/notnightwolf/cleanopsT7/c111b24be990/ ;;
+              md_base=https://raw.githubusercontent.com/notnightwolf/cleanopsT7/5f57da63a38d517f93d027baf428c83170cb7a81/ ;;
     # IW3SP-MOD (JerryALT, GPL-3.0; gitea.com/JerryALT/iw3sp_mod): Call of
     # Duty 4's campaign with its own controller support (console aim assist),
     # no frame cap, raw mouse. Its executable (iw3sp_mod.exe + game.dll) has
@@ -726,6 +726,13 @@ steam_mod_fetch() {   # <mod>
     fi
     return 0
   fi
+  if [ "$mod" = cleanops ] && [ "${CLEANOPS_AUTO_UPDATE:-1}" != 0 ] && [ -f "$kit/tools/cleanops.py" ]; then
+    if ! /usr/bin/python3 -I "$kit/tools/cleanops.py" "$m_store/cleanops" "$list" "$md_base"; then
+      m_error="Could not verify Clean Ops from cleanops.dev. Check your internet connection and try again, or choose None."
+      return 1
+    fi
+    return 0
+  fi
   [ -f "$list" ] || { m_error="Siliconium has no file list for $mod: reinstall Siliconium."; return 1; }
   if [ "$mod" = iwpad ]; then
     case "${s_id:-}" in
@@ -978,6 +985,9 @@ steam_mod_install() {   # <game folder> [file_mod]
   local dir=$1 fmod=${2:-$m_mod} sum size path src dst sub d kind n self_rc bundled upgraded tmp
   local list="$kit/payload/steam/mods/$fmod.files"
   [ "$fmod" != t7patch ] || list="$m_store/t7patch/files/t7patch.files"
+  if [ "$fmod" = cleanops ] && [ -s "$m_store/cleanops/files/cleanops.files" ]; then
+    list="$m_store/cleanops/files/cleanops.files"
+  fi
   local dir_canon
   dir_canon=$(cd -P -- "$dir" 2>/dev/null && pwd -P) || dir_canon=$dir
   [ -s "$list" ] && mkdir -p "$(dirname "$m_record")" &&
@@ -1133,7 +1143,7 @@ steam_mod_install() {   # <game folder> [file_mod]
 # What steam_mod_install put into the game's folder goes: files still the
 # fix's (same bytes as Siliconium's copy), then the folders it made, if empty
 steam_mod_remove() {   # <game folder>
-  local dir=$1 kind path mod= fmod= rec_dir= dir_canon= e_arch=x64 e_sha= has_m2e=0 dirs=() keep=() selfs=() i n k x id
+  local dir=$1 kind path mod= fmod= rec_dir= dir_canon= e_arch=x64 e_sha= e_d3dc_sha= has_m2e=0 dirs=() keep=() selfs=() i n k x id
   [ -f "$m_record" ] || return 0
   # A launcher interruption must leave the running game's files in place.
   if [ -n "${bo3_lock:-}" ] && steam_bo3_pids >/dev/null; then return 0; fi
@@ -1155,7 +1165,8 @@ steam_mod_remove() {   # <game folder>
       c) [ -n "$fmod" ] && [ ! -L "$dir/$path" ] && [ -f "$dir/$path" ] && cp "$dir/$path" "$m_store/$fmod/${path##*/}" && rm -f "$dir/$path" ;;
       e_arch) e_arch=$path ;;
       e_sha) e_sha=$path ;;
-      e_dll|e_dir) has_m2e=1 ;;
+      e_d3dc_sha) e_d3dc_sha=$path ;;
+      e_dll|e_dir|e_d3dc) has_m2e=1 ;;
       d) dirs+=("$path") ;;
       x) if [ "$path" = iw-pad.log ] && [ ! -L "$dir/$path" ] && [ -s "$dir/$path" ]; then
            mkdir -p "$home/logs" 2>/dev/null || true
@@ -1199,7 +1210,7 @@ steam_mod_remove() {   # <game folder>
   for (( i=${#dirs[@]}-1; i>=0; i-- )); do rmdir "$dir/${dirs[$i]}" 2>/dev/null; done
   if [ "$has_m2e" = 1 ] && [ -f "$kit/tools/mw2enhanced.sh" ]; then
     . "$kit/tools/mw2enhanced.sh"
-    sil_mw2enhanced_remove "$dir" "$e_arch" "$e_sha"
+    sil_mw2enhanced_remove "$dir" "$e_arch" "$e_sha" "$e_d3dc_sha"
   fi
   rm -f "$m_record"
   return 0

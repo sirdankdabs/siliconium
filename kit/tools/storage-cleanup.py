@@ -193,9 +193,10 @@ GAME_SPECS: Tuple[GameSpec, ...] = (
         id="mw2",
         title="Modern Warfare 2 (IW4X)",
         folder_keys=("IW4_DIR", "OWN_MW2_DIR"),
-        config_prefixes=("IW4_", "IW4X_", "STEAM_MW2_", "OWN_MW2_", "MW2_"),
+        config_prefixes=("IW4_", "IW4X_", "STEAM_MW2_", "OWN_MW2_", "MW2_", "MW2E_"),
         steam_app_ids=(10180, 10190),
-        sil_shader_caches=("cache/iw4", "cache/iw4x.dxvk-cache", "cache/own-mw2", "cache/steam-mw2"),
+        sil_shader_caches=("cache/iw4", "cache/iw4x.dxvk-cache", "cache/own-mw2", "cache/steam-mw2", "mods/mw2enhanced/state/shadercache"),
+        sil_engines=("cache/mw2e-dx12-engine",),
         log_prefixes=("iw4", "mw2", "steam-mw2", "own-mw2"),
     ),
     GameSpec(

@@ -2,14 +2,17 @@
 # Siliconium: scope & macOS-version policy for ntdll.so's Rosetta 2 hot-pages
 # runtime patcher (kit/patches/wine-ntdll-rosetta-hot-pages.patch).
 #
-# In-process patching of /usr/libexec/rosetta/runtime is only needed for
-# Plutonium r5417+'s Themida VM write-fault stalls, and has only been verified
-# on macOS 26+ Rosetta runtimes. Leave it OFF (SIL_ROSETTA_HOT_PAGES=0) by
-# default on macOS < 26 (e.g. Sequoia 15.x) and for all non-Plutonium classic
-# launches (BO3 Steam/EZZ/Mod Tools, Steam BO2, Steam Library, Own Files,
-# Battle.net, IW4X, CoD4X, IW7-Mod, prewarm, prefix init), while always
-# honoring an explicit SIL_ROSETTA_HOT_PAGES or X87_JIT_HOT_PAGES override
-# from the environment or settings.conf.
+# In-process patching of /usr/libexec/rosetta/runtime is needed for:
+# - Plutonium r5417+'s Themida VM write-fault stalls (macOS 26+ by default)
+# - Black Ops III Clean Ops 3.0+'s Themida-packed d3d11.dll write-fault stalls
+#   (scope "cleanops", threshold X87_JIT_HOT_PAGES=16; rosetta.c fails closed
+#   if a Rosetta runtime build is not recognized).
+# Leave it OFF (SIL_ROSETTA_HOT_PAGES=0) by default on macOS < 26 for Plutonium
+# and for all other classic launches (vanilla BO3, T7 Patch, BO3 Mod Tools
+# without Clean Ops, Steam BO2, Steam Library, Own Files, Battle.net, IW4X,
+# CoD4X, IW7-Mod, prewarm, prefix init), while always honoring an explicit
+# SIL_ROSETTA_HOT_PAGES or X87_JIT_HOT_PAGES override from the environment or
+# settings.conf.
 
 _SIL_RHP_USER_CAPTURED=0
 _SIL_RHP_USER_SIL=0
@@ -65,16 +68,22 @@ sil_rosetta_hot_pages_load_settings() {
   sil_rosetta_hot_pages_capture_user
 }
 
-# sil_rosetta_hot_pages_resolve <plutonium|other>
+# sil_rosetta_hot_pages_resolve <plutonium|cleanops|other>
 # Exports SIL_ROSETTA_HOT_PAGES (0 when disabled by policy, 1 when enabled by
-# policy, or verbatim when explicitly overridden) so both the current Wine
-# process and any child processes (via __CX_UNIX_SIL_ROSETTA_HOT_PAGES) get the
-# exact intended mode.
+# policy, or verbatim when explicitly overridden) and, for Clean Ops, a lower
+# hot-page threshold (X87_JIT_HOT_PAGES=16 unless explicitly overridden) so
+# both the current Wine process and any child processes (via __CX_UNIX_*) get
+# the exact intended mode.
 sil_rosetta_hot_pages_resolve() {
   local scope=${1:-other} major
   [ "${_SIL_RHP_USER_CAPTURED:-0}" = 1 ] || sil_rosetta_hot_pages_capture_user
   if [ "${_SIL_RHP_USER_SIL:-0}" = 1 ] && [ -n "${SIL_ROSETTA_HOT_PAGES:-}" ]; then
     export SIL_ROSETTA_HOT_PAGES
+    if [ "${_SIL_RHP_USER_X87:-0}" = 1 ] && [ -n "${X87_JIT_HOT_PAGES:-}" ]; then
+      export X87_JIT_HOT_PAGES
+    elif [ "$scope" = cleanops ] && [ "$SIL_ROSETTA_HOT_PAGES" != 0 ]; then
+      export X87_JIT_HOT_PAGES=16
+    fi
     return 0
   fi
   if [ "${_SIL_RHP_USER_X87:-0}" = 1 ] && [ -n "${X87_JIT_HOT_PAGES:-}" ]; then
@@ -82,6 +91,12 @@ sil_rosetta_hot_pages_resolve() {
     unset SIL_ROSETTA_HOT_PAGES
     return 0
   fi
+  if [ "$scope" = cleanops ]; then
+    export SIL_ROSETTA_HOT_PAGES=1
+    export X87_JIT_HOT_PAGES=16
+    return 0
+  fi
+  unset X87_JIT_HOT_PAGES
   major=$(sil_rosetta_hot_pages_macos_major)
   if [ "$scope" = plutonium ] && [ "$major" -ge 26 ] 2>/dev/null; then
     export SIL_ROSETTA_HOT_PAGES=1

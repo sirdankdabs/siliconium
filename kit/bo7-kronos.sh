@@ -2770,7 +2770,7 @@ gptk-import)
   ;;
 
 gptk-remove)
-  rm -rf "$bo7_gptk4_dir"
+  rm -rf "$bo7_gptk4_dir" "$home/cache/mw2e-dx12-engine"
   step "Removed locally imported Apple GPTK 4 framework"
   ;;
 

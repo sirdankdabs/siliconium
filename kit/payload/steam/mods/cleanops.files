@@ -1,5 +1,5 @@
-# Clean Ops 3.0.0 (nxghtwolf, cleanops.dev; closed source, no licence: downloaded, never shipped)
-# https://raw.githubusercontent.com/notnightwolf/cleanopsT7/c111b24be990/d3d11.dll
-# (github.com/notnightwolf/cleanopsT7, commit "release 3.0.0" of 2026-12-25): the same file
-# https://cleanops.dev/download/ served on 2026-12-25 (same SHA-256); version information 3.0.0.0
-df778425daf1e5bff025ac21d7ec06f0986fa6fa655834a33141e720cc526783 10170896 d3d11.dll
+# Clean Ops 3.0.1 (nxghtwolf, cleanops.dev; closed source, no licence: downloaded, never shipped)
+# https://raw.githubusercontent.com/notnightwolf/cleanopsT7/5f57da63a38d517f93d027baf428c83170cb7a81/d3d11.dll
+# (github.com/notnightwolf/cleanopsT7, commit "release 3.0.1" of 2026-12-27): the same file
+# https://cleanops.dev/download/ served on 2026-12-28 (same SHA-256); version information 3.0.1.0
+d38c5d27888b3a4e3b2a14c43879c9e4f2489b9fb70a0cda7f996f5fc28fce5f 10071568 d3d11.dll

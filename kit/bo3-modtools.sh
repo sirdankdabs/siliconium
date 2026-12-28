@@ -478,6 +478,9 @@ start)
   . "$kit/tools/steam-mods.sh"
   m_record="$home/bo3-modtools/mod-installed.list"
   steam_mod_prepare "$ws" || die "$m_error"
+  if [ "$m_mod" = cleanops ] && declare -F sil_rosetta_hot_pages_resolve >/dev/null 2>&1; then
+    sil_rosetta_hot_pages_resolve cleanops
+  fi
   steam_mod_args "$ws"
   [ "$m_mod" = none ] || printf '%s\n' "Community fix for map tests: $m_mod" >> "$log"
   # A map test runs as the launcher's Steam app: the launcher starts

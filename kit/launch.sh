@@ -345,6 +345,7 @@ stop_focus_helper() {
   fi
 }
 focus_helper() {
+  stop_focus_helper
   [ -x "$kit/payload/iw6/iw6-focus" ] && [ -f "$kit/payload/iw6/iw6-restore.exe" ] || return 1
   local hide_on_deactivate=1
   [ "${HIDE_ON_CMDTAB:-1}" = 0 ] && hide_on_deactivate=0
@@ -1110,6 +1111,9 @@ if [ "$t" = steam ]; then
       add_exit_hook '[ -n "${bo3_lock:-}" ] && rm -f "$bo3_lock"'
     fi
     steam_mod_prepare "$dir" || die "$m_error"
+    if [ "$m_mod" = cleanops ] && declare -F sil_rosetta_hot_pages_resolve >/dev/null 2>&1; then
+      sil_rosetta_hot_pages_resolve cleanops
+    fi
     [ "$m_mod" = none ] || printf '==> Preparing %s…\n' "$s_name"
     [ -n "${m_dir:-}" ] && dir=$m_dir
     # Downgrade d3d9x64 -> d3d9 for 32-bit PE32 executables across BOTH Steam
@@ -1654,8 +1658,11 @@ if [ "$wmgl_active" = 0 ] && on D3D9_MTLD3D && [ "${macos_major:-15}" -ge 15 ] 2
       # patched mtld3d v0.15.5 D3D9 -> Metal path (bg shader pre-warming,
       # VBlank guard, Cmd+Tab occlusion fix, DXSO float clamp, Smart HiDPI,
       # r_preloadShaders). D3D9_MTLD3D=0 / STEAM_MW{2,3}_D3D9_MTLD3D=0 falls
-      # back to DXVK64.
-      if [ "${s_api:-}" = d3d9 ] ||
+      # back to DXVK64. When MW2 Enhanced DirectX 12 + MetalFX (Apple GPTK 4)
+      # is active, DirectX 12 replaces Direct3D 9 completely.
+      if [ "$s_id" = mw2 ] && [ "${m2e_dx12_active:-0}" = 1 ]; then
+        :
+      elif [ "${s_api:-}" = d3d9 ] ||
          { [ "${s_api:-}" = d3d9x64 ] && [ -f "$kit/payload/mtld3d/x86_64-windows/d3d9.dll" ] &&
            [ -f "$kit/payload/mtld3d/x86_64-windows/mtld3d.dll" ]; }; then
         mtld3d_active=1
@@ -1677,7 +1684,12 @@ keep_hidpi() {
       # calls/frame (2x-3x CoD4/BO1): use mode 1 so unscaled HiDPI stays sharp
       # while scaled 5K displays switch to 1x Direct scanout (eliminating
       # WindowServer 5K compositing overhead) and restore cleanly on exit.
-      if [ "$t" = t4 ] || { [ "$t" = steam ] && [ "${s_id:-}" = waw ]; }; then
+      # MW2 Enhanced DirectX 12 + MetalFX (Apple GPTK 4): switch HiDPI displays
+      # to 1x so D3DMetal presents straight to Direct Scanout without WindowServer
+      # 4K/5K compositing overhead, restoring HiDPI cleanly on exit.
+      if [ "$t" = steam ] && [ "${s_id:-}" = mw2 ] && [ "${m2e_dx12_active:-0}" = 1 ]; then
+        echo 0
+      elif [ "$t" = t4 ] || { [ "$t" = steam ] && [ "${s_id:-}" = waw ]; }; then
         echo 1
       elif [ "$wmgl_active" = 1 ] || [ "$mtld3d_active" = 1 ] || [ "$t" = t6 ] || [ "$t" = t6s ] ||
            { [ "$t" = steam ] && [ "${s_kind:-}" = t6 ]; }; then
@@ -3202,6 +3214,19 @@ if [ "$t" = steam ]; then
       fi
     fi
   fi
+  mw2e_dx12_engine=
+  if [ "${m2e_dx12_active:-0}" = 1 ] && [ "$s_id" = mw2 ] && [ "${s_part:-}" = sp ]; then
+    . "$kit/tools/native-wine.sh"
+    if sil_native_prepare "$engine" "$kit/payload/bo7/native-wine" "$home/cache/gptk4" \
+         "$home/cache/mw2e-dx12-engine" ".sil-mw2e-dx12-sig" "MW2 Enhanced DirectX 12"; then
+      mw2e_dx12_engine="$home/cache/mw2e-dx12-engine"
+      sil_mw2enhanced_apply_dx12_tuning "$dir" "${dw:-0}" "${dh:-0}" "${hz:-60}"
+    else
+      m2e_dx12_active=0
+      mw2e_dx12_engine=
+      sil_m2e_sanitize_dx12_ini "$dir/mw2coop/settings.ini"
+    fi
+  fi
   if [ "$mtld3d_active" = 1 ]; then
     if ! prepare_mtld3d_engine; then
       mtld3d_active=0
@@ -3226,7 +3251,7 @@ if [ "$t" = steam ]; then
   esac
   reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Mac Driver" /v CaptureDisplaysForFullscreen /d "$capture" /f
   if [ "$s_api" = d3d9x64 ]; then
-    if [ "$mtld3d_active" = 1 ]; then
+    if [ "$mtld3d_active" = 1 ] || [ -n "${mw2e_dx12_engine:-}" ]; then
       reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v d3d9 /d builtin /f
     else
       steam_dxvk64 "$WINEPREFIX" "$kit" ||
@@ -3934,9 +3959,20 @@ if [ "$t" = steam ]; then
   if [ "${m_mod:-}" = t7patch ]; then
     printf 'Siliconium: T7 Patch %s prepared for %s\n' "$(awk 'NR==1 {print $2}' "$m_store/t7patch/files/t7patch.files")" "$s_exe" >> "$log"
   elif [ "${m_mod:-}" = cleanops ] && [ -f "$dir/d3d11.dll" ]; then
-    printf 'Siliconium: Clean Ops %s prepared for %s (s_own=%s)\n' "$(steam_mod_pe_ver "$dir/d3d11.dll" 2>/dev/null || echo unknown)" "$s_exe" "${s_own:-0}" >> "$log"
+    printf 'Siliconium: Clean Ops %s prepared for %s (s_own=%s, hot_pages=%s/%s)\n' \
+      "$(steam_mod_pe_ver "$dir/d3d11.dll" 2>/dev/null || echo unknown)" "$s_exe" "${s_own:-0}" \
+      "${SIL_ROSETTA_HOT_PAGES:-auto}" "${X87_JIT_HOT_PAGES:-default}" >> "$log"
   fi
   [ -n "${m2e_ver:-}" ] && printf '%s\n' "Siliconium: MW2 Enhanced $m2e_ver active${m_start:+ (combined with IW-Pad)}" >> "$log"
+  if [ -n "${mw2e_dx12_engine:-}" ]; then
+    printf 'Siliconium: MW2 Enhanced DirectX 12 active (%s, metalfx=%s, d3dcompiler_47=%s%s)\n' \
+      "${m2e_dx12_chip_summary:-Apple Silicon}" "${m2e_dx12_metalfx:-0}" "${m2e_dx12_d3dc:-0}" \
+      "$([ "${m2e_dx12_fsr3_mapped:-0}" = 1 ] && printf ', fsr3->metalfx=1' || true)" >> "$log"
+  elif [ "${m2e_dx12_missing_gptk4:-0}" = 1 ]; then
+    printf '%s\n' "Siliconium: MW2 Enhanced DirectX 12 requires Apple GPTK 4; disabled in-game DX12/upscaling and fell back to Direct3D 9." >> "$log"
+  elif [ "${m2e_dx12_sanitized:-0}" = 1 ]; then
+    printf '%s\n' "Siliconium: Reset MW2 Enhanced in-game DX12/upscaling settings (directx12/d3d9on12/fsr3/dlss=0) because DirectX 12 is off in MW2 Settings." >> "$log"
+  fi
   [ -n "${m_iwpad_warn:-}" ] && { printf '%s\n' "Siliconium: $m_iwpad_warn" >> "$log"; printf '==> %s\n' "$m_iwpad_warn"; }
   [ "${m_iwpad_auto:-0}" = 1 ] && printf '%s\n' "Siliconium: using bundled IW-Pad controller adapter (iw-pad32-auto.dll)" >> "$log"
   [ "${m_iwpad_auto64:-0}" = 1 ] && printf '%s\n' "Siliconium: using bundled IW-Pad controller adapter (iw-pad64-auto.dll)" >> "$log"
@@ -4282,13 +4318,55 @@ PY
       if [ -n "${WINELOADER:-}" ] && gb=$(game_bundle "$game_wine"); then
         game_wine=$gb; steam_env+=(WINELOADER="$gb")
       else game_unset=1; fi
+    elif [ -n "${mw2e_dx12_engine:-}" ]; then
+      # CrossOver's GPTK-compatible native-wine ntdll.so resolves x86_64-windows
+      # builtins relative to WINELOADER ($mw2e_dx12_engine/lib/wine/x86_64-unix/wine)
+      # and WINEDLLPATH ($mw2e_dx12_engine/lib/wine). Wrapping in game_bundle
+      # (Siliconium Game.app/Contents/MacOS/wine, 3 dirs deeper) or setting CX_ROOT
+      # causes ntdll.so to miss GPTK 4 dxgi.dll/d3d12.dll and load prefix-steam's
+      # DXMT dxgi.dll instead (E_NOINTERFACE -> nat_destroy NULL fence crash).
+      game_wine="$mw2e_dx12_engine/lib/wine/x86_64-unix/wine"
+      mw2e_dlss_win=$(steam_mod_dospath "$dir/mw2coop/dlss" 2>/dev/null || sil_winpath "$dir/mw2coop/dlss" 2>/dev/null || true)
+      declare -F sil_dx12_os_build >/dev/null 2>&1 || . "$kit/tools/dx12-common.sh"
+      mw2e_os_build=$(sil_dx12_os_build)
+      mw2e_cache_suffix="com.siliconium.mw2e-dx12-m${m2e_dx12_mtl4:-0}-${mw2e_os_build:-macos}"
+      steam_env+=(WINELOADER="$game_wine"
+                  WINEDLLPATH="$mw2e_dx12_engine/lib/wine"
+                  WINEDLLOVERRIDES="${WINEDLLOVERRIDES};winmm=n,b;d3dcompiler_47=n,b;nvapi64,nvngx,_nvngx=b;d3d12,d3d12core,d3d11,d3d10,dxgi=b"
+                  CX_GRAPHICS_BACKEND=d3dmetal
+                  CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
+                  CX_APPLEGPTK_LIBD3DSHARED_PATH="$home/cache/gptk4/external/libd3dshared.dylib"
+                  D3DM_MTL4="${m2e_dx12_mtl4:-0}"
+                  D3DM_ENABLE_METALFX="${MW2E_METALFX:-1}"
+                  D3DM_FAST_IR="${MW2E_D3DM_FAST_IR:-1}"
+                  D3DM_BOUNDS_CHECK="${MW2E_D3DM_BOUNDS_CHECK:-0}"
+                  D3DM_SAMPLE_NAN_TO_ZERO="${MW2E_D3DM_SAMPLE_NAN_TO_ZERO:-0}"
+                  D3DM_FLUSH_POS_INF_TO_NAN="${MW2E_D3DM_FLUSH_POS_INF_TO_NAN:-0}"
+                  WINE_METAL_MAX_DRAWABLES="${m2e_dx12_drawables:-3}"
+                  DIRHELPER_USER_DIR_SUFFIX="$mw2e_cache_suffix")
+      if [ "${m2e_dx12_metalfx:-0}" = 1 ] && [ -n "${mw2e_dlss_win:-}" ]; then
+        steam_env+=(D3DM_NVNGX_PATH="$mw2e_dlss_win")
+      fi
+      if [ "${MAXFPS:-}" != 0 ] && mw2e_maxfps=$(sil_dx12_parse_maxfps "${maxfps:-}"); then
+        steam_env+=(D3DM_MAX_FPS="$mw2e_maxfps")
+      fi
     fi
-    steam_miles_audio env ${game_unset:+-u WINELOADER} ${steam_env[@]+"${steam_env[@]}"} "$game_wine"
+    steam_miles_audio env ${game_unset:+-u WINELOADER} ${mw2e_dx12_engine:+-u CX_ROOT -u DXMT_CONFIG} ${steam_env[@]+"${steam_env[@]}"} "$game_wine"
     sil_prepare_classic_qos_env
-    if [ "${#sil_classic_qos_env_kv[@]}" -gt 0 ]; then
+    if [ -n "${mw2e_dx12_engine:-}" ] && [ "${SIL_DIRECT_SCANOUT:-1}" != 0 ] && [ "${MW2E_DIRECT_SCANOUT:-1}" != 0 ] &&
+       [ -f "$kit/payload/dx12/libdx12-direct-scanout-x86_64.dylib" ]; then
+      mw2e_ds_lib="$kit/payload/dx12/libdx12-direct-scanout-x86_64.dylib"
+      mw2e_dyld=$(sil_classic_qos_dyld)
+      case ":$mw2e_dyld:" in
+        *":$mw2e_ds_lib:"*) ;;
+        "::") mw2e_dyld="$mw2e_ds_lib" ;;
+        *)    mw2e_dyld="$mw2e_dyld:$mw2e_ds_lib" ;;
+      esac
+      steam_env+=("DYLD_INSERT_LIBRARIES=$mw2e_dyld")
+    elif [ "${#sil_classic_qos_env_kv[@]}" -gt 0 ]; then
       steam_env+=("${sil_classic_qos_env_kv[@]}")
     fi
-    (cd -P -- "$dir" && env ${game_unset:+-u WINELOADER} ${steam_env[@]+"${steam_env[@]}"} "$game_wine" "./${m_start:-$s_exe}" ${s_argv[@]+"${s_argv[@]}"} >> "$log" 2>&1 &)
+    (cd -P -- "$dir" && env ${game_unset:+-u WINELOADER} ${mw2e_dx12_engine:+-u CX_ROOT -u DXMT_CONFIG} ${steam_env[@]+"${steam_env[@]}"} "$game_wine" "./${m_start:-$s_exe}" ${s_argv[@]+"${s_argv[@]}"} >> "$log" 2>&1 &)
   fi
   # The game is running when its executable works the CPU; Steam says right
   # away when it will not start it. Match only actual game processes, never our

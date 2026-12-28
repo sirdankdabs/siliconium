@@ -384,4 +384,502 @@ echo "4. CLI startup auto-update (no-op gate, downloading trigger, stale lock re
   grep -Fq 'xa_key=xaudio2_7_x64 xa_dir=system32' "$kit/launch.sh"
 )
 echo "5. Native 64-bit XAudio2_7 helper and launch.sh wiring passed"
+
+# Helper: build a synthetic mw2coop-dlss-<ver>.zip archive
+make_dlss_archive() {   # <zip out> <ver> <tag>
+  local zout=$1 ver=$2 tag=$3 d
+  d="$tmp/dlss-pkg-$ver-$RANDOM"
+  mkdir -p "$d/mw2coop/dlss"
+  make_pe "$d/mw2coop/dlss/mw2coop_dlss.dll" 64 "$tag" dll
+  printf 'NOTICE %s\n' "$ver" > "$d/NOTICE-DLSS.txt"
+  (cd "$d" && /usr/bin/bsdtar -a -cf "$zout" mw2coop NOTICE-DLSS.txt)
+  rm -rf "$d"
+}
+
+zdlss190="$tmp/mw2coop-dlss-v1.9.0.zip"
+make_dlss_archive "$zdlss190" v1.9.0 "M2E-DLSS-190"
+sha_dlss190=$(shasum -a 256 "$zdlss190" | cut -d' ' -f1)
+
+# 6. Issue #11 crash/soft-lock guard (default & missing-GPTK4 sanitization) + shadercache persistence
+(
+  home="$tmp/h6" game="$tmp/g6"
+  mkdir -p "$home/cache" "$home/logs" "$game"
+  make_pe "$game/iw4sp.exe" 64 "GAME-IW4SP-64" exe
+  m_store="$home/mods" m_record="$home/cache/steam-mw2/mod-installed.list"
+  s_id=mw2 s_part=sp s_exe=iw4sp.exe s_api=d3d9x64
+  . "$kit/tools/steam-mods.sh"
+  reg() { :; }
+  mkdir -p "$home/mods/mw2enhanced/files/x64" "$home/mods/mw2enhanced/state"
+  /usr/bin/bsdtar -xf "$z190_64" -C "$home/mods/mw2enhanced/files/x64"
+  printf 'v1.9.0\n' > "$home/mods/mw2enhanced/version-x64.txt"
+  curl() {
+    case " $* " in
+      *"api.github.com"*) printf '{"tag_name":"v1.9.0","assets":[]}\n' ;;
+      *) return 99 ;;
+    esac
+  }
+
+  # 6a. Pre-seed soft-locked settings.ini (exact Issue #11 repro: directx12=1, fsr3=1, dlss=1, d3d9on12=1)
+  printf '[display]\r\nwide_aspect=1\r\nborderless=1\r\nd3d9on12=1\r\ndirectx12=1\r\nfsr3=1\r\ndlss=1\r\n' \
+    > "$home/mods/mw2enhanced/state/settings.ini"
+  STEAM_MOD_MW2=mw2enhanced
+  unset STEAM_MW2_DX12 MW2E_DX12 || true
+  steam_mod_prepare "$game"
+  [ "$m2e_dx12_active" = 0 ]
+  [ "$m2e_dx12_sanitized" = 1 ]
+  [ "$m2e_dx12_missing_gptk4" = 0 ]
+  grep -Fxq 'directx12=0' "$game/mw2coop/settings.ini"
+  grep -Fxq 'd3d9on12=0' "$game/mw2coop/settings.ini"
+  grep -Fxq 'fsr3=0' "$game/mw2coop/settings.ini"
+  grep -Fxq 'dlss=0' "$game/mw2coop/settings.ini"
+  grep -Fq 'wide_aspect=1' "$game/mw2coop/settings.ini"
+  [ ! -e "$game/d3dcompiler_47.dll" ]
+
+  # 6b. Populate shadercache during session and verify persistence across remove + next prepare
+  mkdir -p "$game/mw2coop/shadercache"
+  printf 'VARIANTS-BIN' > "$game/mw2coop/shadercache/variants.bin"
+  printf 'CSO-SHADER-1' > "$game/mw2coop/shadercache/00001234.cso"
+  steam_mod_remove "$game"
+  [ ! -e "$game/mw2coop" ]
+  [ -f "$home/mods/mw2enhanced/state/shadercache/variants.bin" ]
+  [ -f "$home/mods/mw2enhanced/state/shadercache/00001234.cso" ]
+
+  # 6c. Requesting STEAM_MW2_DX12=1 without Apple GPTK 4 must STILL sanitize & never activate DX12
+  printf '[display]\ndirectx12=1\nfsr3=1\ndlss=1\n' > "$home/mods/mw2enhanced/state/settings.ini"
+  STEAM_MW2_DX12=1 steam_mod_prepare "$game"
+  [ "$m2e_dx12_active" = 0 ]
+  [ "$m2e_dx12_missing_gptk4" = 1 ]
+  [ "$m2e_dx12_sanitized" = 1 ]
+  grep -Fxq 'directx12=0' "$game/mw2coop/settings.ini"
+  grep -Fxq 'fsr3=0' "$game/mw2coop/settings.ini"
+  grep -Fxq 'dlss=0' "$game/mw2coop/settings.ini"
+  # shadercache was restored cleanly into the game folder
+  [ -f "$game/mw2coop/shadercache/variants.bin" ]
+  [ -f "$game/mw2coop/shadercache/00001234.cso" ]
+
+  # 6d. Crash recovery without $m_record rescues shadercache cleanly
+  printf 'CSO-SHADER-2' > "$game/mw2coop/shadercache/00005678.cso"
+  rm -f "$m_record"
+  unset STEAM_MW2_DX12
+  steam_mod_prepare "$game"
+  [ -f "$game/mw2coop/shadercache/00005678.cso" ]
+  steam_mod_remove "$game"
+  [ -f "$home/mods/mw2enhanced/state/shadercache/00005678.cso" ]
+)
+echo "6. Issue #11 crash/soft-lock guard (default & missing-GPTK4) and shadercache persistence passed"
+
+# 7. DX12 + Apple MetalFX (DLSS) staging, FSR 3 auto-mapping, native d3dcompiler_47.dll & zero GPTK4 state leak
+(
+  home="$tmp/h7" game="$tmp/g7"
+  mkdir -p "$home/cache/gptk4/D3DMetal.framework/Versions/A" \
+           "$home/cache/gptk4/external" \
+           "$home/cache/gptk4/wine/x86_64-windows" \
+           "$home/prefix-steam/drive_c/Program Files (x86)/Steam/bin/cef/cef.win64" \
+           "$home/logs" "$game"
+  make_pe "$game/iw4sp.exe" 64 "GAME-IW4SP-64" exe
+  printf 'D3DMetal-4-stub' > "$home/cache/gptk4/D3DMetal.framework/Versions/A/D3DMetal"
+  printf 'libd3dshared' > "$home/cache/gptk4/external/libd3dshared.dylib"
+  make_pe "$home/cache/gptk4/wine/x86_64-windows/d3d12.dll" 64 "GPTK4-D3D12" dll
+  make_pe "$home/cache/gptk4/wine/x86_64-windows/nvngx-on-metalfx.dll" 64 "GPTK4-METALFX" dll
+  # Plant a fake Wine builtin d3dcompiler_47.dll in cef.win7x64 and verify real native one in cef.win64 is picked
+  mkdir -p "$home/prefix-steam/drive_c/Program Files (x86)/Steam/bin/cef/cef.win7x64"
+  make_pe "$home/prefix-steam/drive_c/Program Files (x86)/Steam/bin/cef/cef.win7x64/d3dcompiler_47.dll" 64 "WINE-STUB" dll
+  printf 'Wine builtin DLL' | dd of="$home/prefix-steam/drive_c/Program Files (x86)/Steam/bin/cef/cef.win7x64/d3dcompiler_47.dll" bs=1 seek=64 conv=notrunc 2>/dev/null
+  make_pe "$home/prefix-steam/drive_c/Program Files (x86)/Steam/bin/cef/cef.win64/d3dcompiler_47.dll" 64 "MS-NATIVE-D3DC47" dll
+
+  m_store="$home/mods" m_record="$home/cache/steam-mw2/mod-installed.list"
+  s_id=mw2 s_part=sp s_exe=iw4sp.exe s_api=d3d9x64
+  WINEPREFIX="$home/prefix-steam"
+  . "$kit/tools/steam-mods.sh"
+  reg() { :; }
+  mkdir -p "$home/mods/mw2enhanced/files/x64" "$home/mods/mw2enhanced/state/dlss"
+  /usr/bin/bsdtar -xf "$z190_64" -C "$home/mods/mw2enhanced/files/x64"
+  printf 'v1.9.0\n' > "$home/mods/mw2enhanced/version-x64.txt"
+  printf 'user-custom-note\n' > "$home/mods/mw2enhanced/state/dlss/user_custom.txt"
+  printf '[display]\ndirectx12=1\nfsr3=1\ndlss=0\n' > "$home/mods/mw2enhanced/state/settings.ini"
+
+  curl() {
+    local out= url=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -o) out=$2; shift 2 ;;
+        https://*) url=$1; shift ;;
+        *) shift ;;
+      esac
+    done
+    case "$url" in
+      "https://api.github.com/repos/stxlvn/mw2_enhanced/releases/latest")
+        printf '{"tag_name":"v1.9.0","assets":[]}\n' ;;
+      "https://api.github.com/repos/stxlvn/mw2_enhanced/releases/tags/v1.9.0")
+        printf '{"tag_name":"v1.9.0","assets":[{"name":"mw2coop-dlss-v1.9.0.zip","digest":"sha256:%s"}]}\n' "$sha_dlss190" ;;
+      "https://github.com/stxlvn/mw2_enhanced/releases/download/v1.9.0/mw2coop-dlss-v1.9.0.zip")
+        cp "$zdlss190" "$out" ;;
+      *) echo "Unexpected URL: $url" >&2; return 99 ;;
+    esac
+  }
+
+  # 7a. DX12 + MetalFX active: downloads mw2coop_dlss.dll, stages nvngx* + native d3dcompiler_47.dll, maps fsr3=1 -> dlss=1
+  STEAM_MOD_MW2=mw2enhanced STEAM_MW2_DX12=1 SIL_M2E_QUIET=1 steam_mod_prepare "$game"
+  [ "$m2e_dx12_active" = 1 ]
+  [ "$m2e_dx12_metalfx" = 1 ]
+  [ "$m2e_dx12_d3dc" = 1 ]
+  [ "$m2e_dx12_fsr3_mapped" = 1 ]
+  grep -Fxq 'directx12=1' "$game/mw2coop/settings.ini"
+  grep -Fxq 'd3d9on12=0' "$game/mw2coop/settings.ini"
+  grep -Fxq 'borderless=1' "$game/mw2coop/settings.ini"
+  grep -Fxq 'fsr3=0' "$game/mw2coop/settings.ini"
+  grep -Fxq 'dlss=1' "$game/mw2coop/settings.ini"
+  LC_ALL=C grep -aFq 'M2E-DLSS-190' "$game/mw2coop/dlss/mw2coop_dlss.dll"
+  LC_ALL=C grep -aFq 'GPTK4-METALFX' "$game/mw2coop/dlss/nvngx_dlss.dll"
+  LC_ALL=C grep -aFq 'GPTK4-METALFX' "$game/mw2coop/dlss/_nvngx.dll"
+  LC_ALL=C grep -aFq 'GPTK4-METALFX' "$game/mw2coop/dlss/nvngx.dll"
+  LC_ALL=C grep -aFq 'MS-NATIVE-D3DC47' "$game/d3dcompiler_47.dll"
+  grep -Fq 'e_d3dc d3dcompiler_47.dll' "$m_record"
+  grep -Eq '^e_d3dc_sha [0-9a-f]{64}$' "$m_record"
+
+  # On exit: winmm.dll, d3dcompiler_47.dll, and mw2coop/ are removed; GPTK4 nvngx* DLLs NEVER persist into state/dlss; user_custom.txt DOES persist
+  steam_mod_remove "$game"
+  [ ! -e "$game/winmm.dll" ]
+  [ ! -e "$game/d3dcompiler_47.dll" ]
+  [ ! -e "$game/mw2coop" ]
+  [ ! -e "$home/mods/mw2enhanced/state/dlss/nvngx_dlss.dll" ]
+  [ ! -e "$home/mods/mw2enhanced/state/dlss/_nvngx.dll" ]
+  [ ! -e "$home/mods/mw2enhanced/state/dlss/nvngx.dll" ]
+  [ ! -e "$home/mods/mw2enhanced/state/dlss/mw2coop_dlss.dll" ]
+  [ -f "$home/mods/mw2enhanced/state/dlss/user_custom.txt" ]
+
+  # 7b. Wine builtin d3dcompiler_47.dll alone (removing real MS one) must NOT be staged
+  rm -f "$home/prefix-steam/drive_c/Program Files (x86)/Steam/bin/cef/cef.win64/d3dcompiler_47.dll"
+  ! sil_m2e_find_d3dcompiler47 >/dev/null
+
+  # 7c. User-supplied AMD FidelityFX DLLs preserve fsr3=1 without remapping; pre-existing user d3dcompiler_47.dll is untouched
+  mkdir -p "$home/mods/mw2enhanced/state/fsr3"
+  printf 'amd-loader' > "$home/mods/mw2enhanced/state/fsr3/amd_fidelityfx_loader_dx12.dll"
+  printf 'amd-upscaler' > "$home/mods/mw2enhanced/state/fsr3/amd_fidelityfx_upscaler_dx12.dll"
+  printf '[display]\ndirectx12=1\nfsr3=1\ndlss=0\n' > "$home/mods/mw2enhanced/state/settings.ini"
+  printf 'USER-OWN-D3DC47' > "$game/d3dcompiler_47.dll"
+  STEAM_MOD_MW2=mw2enhanced STEAM_MW2_DX12=1 SIL_M2E_QUIET=1 steam_mod_prepare "$game"
+  [ "$m2e_dx12_fsr3_mapped" = 0 ]
+  grep -Fxq 'fsr3=1' "$game/mw2coop/settings.ini"
+  grep -Fxq 'dlss=0' "$game/mw2coop/settings.ini"
+  steam_mod_remove "$game"
+  [ "$(cat "$game/d3dcompiler_47.dll")" = "USER-OWN-D3DC47" ]
+  rm -f "$game/d3dcompiler_47.dll"
+)
+echo "7. DX12 + MetalFX staging, FSR3->MetalFX mapping, native d3dcompiler_47.dll & zero GPTK4 leak passed"
+
+# 8. Per-Apple-Silicon-chip DX12 tuning (M1 Base, M2 Base 4K, M1 Pro 160Hz, M3 Pro 36GB, M4 Max 64GB, macOS 15 gate, user-edit preservation)
+(
+  home="$tmp/h8" game="$tmp/g8"
+  mkdir -p "$home/mods/mw2enhanced/state" "$game/mw2coop"
+  . "$kit/tools/mw2enhanced.sh"
+  . "$kit/tools/dx12-common.sh"
+
+  check_chip() {
+    local brand=$1 cores=$2 mem_gb_in=$3 os_ver=$4 dw=$5 dh=$6 hz=$7 want_tier=$8 want_mtl4=$9 want_draw=${10} want_q=${11} want_ssao=${12}
+    rm -f "$home/mods/mw2enhanced/state/.sil-dx12-tuned"
+    printf '[display]\ndirectx12=1\n' > "$game/mw2coop/settings.ini"
+    m2e_dx12_metalfx=1
+    sysctl() {
+      case "$2" in
+        hw.memsize) echo $((mem_gb_in * 1073741824)) ;;
+        hw.perflevel0.physicalcpu|hw.physicalcpu) echo 8 ;;
+        hw.nperflevels) echo 2 ;;
+        machdep.cpu.brand_string) echo "$brand" ;;
+      esac
+    }
+    ioreg() { printf '  "gpu-core-count" = %s\n' "$cores"; }
+    sw_vers() { echo "$os_ver"; }
+    unset MW2E_D3DM_MTL4 MW2E_MAX_DRAWABLES || true
+    sil_mw2enhanced_apply_dx12_tuning "$game" "$dw" "$dh" "$hz"
+    [ "$m2e_dx12_tier" = "$want_tier" ] || { echo "tier got=$m2e_dx12_tier want=$want_tier ($brand)" >&2; exit 1; }
+    [ "$m2e_dx12_mtl4" = "$want_mtl4" ] || { echo "mtl4 got=$m2e_dx12_mtl4 want=$want_mtl4 ($brand $os_ver)" >&2; exit 1; }
+    [ "$m2e_dx12_drawables" = "$want_draw" ] || { echo "draw got=$m2e_dx12_drawables want=$want_draw ($hz Hz)" >&2; exit 1; }
+    [ "$m2e_dx12_upscale_quality" = "$want_q" ] || { echo "preset got=$m2e_dx12_upscale_quality want=$want_q ($brand ${dw}x${dh})" >&2; exit 1; }
+    grep -Fxq "upscale_quality=$want_q" "$game/mw2coop/settings.ini"
+    grep -Fxq "ssao=$want_ssao" "$game/mw2coop/settings.ini"
+    grep -Fxq 'dx12thread=1' "$game/mw2coop/settings.ini"
+    grep -Fxq 'lowlatency=0' "$game/mw2coop/settings.ini"
+    grep -Fxq 'dlss=1' "$game/mw2coop/settings.ini"
+  }
+
+  check_chip "Apple M1"      8  8  27.3 1920 1080  60 base 0 2 balanced    0
+  check_chip "Apple M2"      8 16  27.3 3840 2160  60 base 0 2 performance 0
+  check_chip "Apple M1 Pro" 16 16  27.3 2304 1296 160 pro  0 3 quality     0
+  check_chip "Apple M3 Pro" 18 36  27.3 2560 1440 120 pro  1 3 quality     0
+  check_chip "Apple M4 Max" 40 64  27.3 3840 2160 120 max  1 3 quality     1
+  check_chip "Apple M4 Max" 40 64  15.8 3840 2160 120 max  0 3 quality     1
+
+  # Explicit MW2E_D3DM_MTL4 override + second-launch user edit preservation
+  sysctl() {
+    case "$2" in
+      hw.memsize) echo $((16 * 1073741824)) ;;
+      hw.perflevel0.physicalcpu|hw.physicalcpu) echo 8 ;;
+      hw.nperflevels) echo 2 ;;
+      machdep.cpu.brand_string) echo "Apple M1 Pro" ;;
+    esac
+  }
+  ioreg() { printf '  "gpu-core-count" = 16\n'; }
+  sw_vers() { echo "27.3"; }
+  printf '[display]\ndirectx12=1\ndlss=0\nupscale_quality=dlaa\nssao=1\n' > "$game/mw2coop/settings.ini"
+  MW2E_D3DM_MTL4=1 sil_mw2enhanced_apply_dx12_tuning "$game" 2304 1296 160
+  [ "$m2e_dx12_mtl4" = 1 ]
+  grep -Fxq 'upscale_quality=dlaa' "$game/mw2coop/settings.ini"
+  grep -Fxq 'ssao=1' "$game/mw2coop/settings.ini"
+  grep -Fxq 'dlss=0' "$game/mw2coop/settings.ini"
+)
+echo "8. Per-Apple-Silicon-chip DX12 tuning (Base/Pro/Max, 4K, Metal 3/4, user-edit preservation) passed"
+
+# 9. x86_64 Direct Scanout guard (libdx12-direct-scanout-x86_64.dylib): binary gates + Rosetta runtime probe
+(
+  ds_lib="$kit/payload/dx12/libdx12-direct-scanout-x86_64.dylib"
+  [ -f "$ds_lib" ] || { echo "Missing $ds_lib" >&2; exit 1; }
+  lipo -verify_arch x86_64 "$ds_lib"
+  lipo -verify_arch arm64 "$ds_lib"
+  [ "$(otool -D "$ds_lib" | tail -n 1)" = "@rpath/libdx12-direct-scanout-x86_64.dylib" ]
+  otool -arch all -l "$ds_lib" | grep -q 'minos 15.0'
+  codesign --verify --strict "$ds_lib" 2>/dev/null
+  ! strings -a "$ds_lib" | grep -q '/Users/'
+  nm -arch x86_64 -gU "$ds_lib" | grep -q ' _sil_dx12_direct_scanout_x64_active$'
+
+  cat > "$tmp/probe_x64_ds.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
+#import <stdio.h>
+
+int main(void) {
+    @autoreleasepool {
+        int *active_ptr = (int *)dlsym(RTLD_DEFAULT, "sil_dx12_direct_scanout_x64_active");
+        int active = active_ptr ? *active_ptr : -1;
+
+        CAMetalLayer *sdr90 = [CAMetalLayer layer];
+        sdr90.wantsExtendedDynamicRangeContent = NO;
+        sdr90.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+        MTLPixelFormat got_sdr90 = sdr90.pixelFormat;
+        sdr90.wantsExtendedDynamicRangeContent = YES;
+        MTLPixelFormat got_hdr90r = sdr90.pixelFormat;
+        sdr90.wantsExtendedDynamicRangeContent = NO;
+        MTLPixelFormat got_sdr90a = sdr90.pixelFormat;
+
+        CAMetalLayer *sdr81 = [CAMetalLayer layer];
+        sdr81.wantsExtendedDynamicRangeContent = NO;
+        sdr81.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        MTLPixelFormat got_sdr81 = sdr81.pixelFormat;
+
+        CAMetalLayer *f16 = [CAMetalLayer layer];
+        f16.pixelFormat = MTLPixelFormatRGBA16Float;
+        MTLPixelFormat got_f16 = f16.pixelFormat;
+
+        printf("DS64 active=%d sdr90=%lu hdr90r=%lu sdr90a=%lu sdr81=%lu f16=%lu\n",
+               active, (unsigned long)got_sdr90, (unsigned long)got_hdr90r,
+               (unsigned long)got_sdr90a, (unsigned long)got_sdr81, (unsigned long)got_f16);
+    }
+    return 0;
+}
+EOF
+  clang -O2 -Wall -Wextra -Werror -fobjc-arc -arch x86_64 -mmacosx-version-min=15.0 \
+    -framework AppKit -framework QuartzCore -framework Metal \
+    -o "$tmp/probe_x64_ds" "$tmp/probe_x64_ds.m"
+  codesign -fs - "$tmp/probe_x64_ds" >/dev/null 2>&1
+
+  # 9a. Arms on iw4sp.exe and promotes SDR 10-bit -> BGRA8 while preserving HDR restore, sRGB81, and F16
+  out=$(DYLD_INSERT_LIBRARIES="$ds_lib" "$tmp/probe_x64_ds" "C:\\mw2\\iw4sp.exe" 2>"$tmp/ds_arm.err")
+  [ "$out" = "DS64 active=1 sdr90=80 hdr90r=90 sdr90a=80 sdr81=81 f16=115" ] || { echo "Unexpected probe out: $out" >&2; exit 1; }
+  grep -Fq '[dx12-ds-x64] armed Direct Scanout guard for iw4sp.exe' "$tmp/ds_arm.err"
+
+  # 9b. Silent no-op on iw-pad.exe, Steam.exe, and when SIL_DIRECT_SCANOUT=0 or MW2E_DIRECT_SCANOUT=0
+  out=$(DYLD_INSERT_LIBRARIES="$ds_lib" "$tmp/probe_x64_ds" "iw-pad.exe" 2>"$tmp/ds_noop1.err")
+  [ "$out" = "DS64 active=0 sdr90=90 hdr90r=90 sdr90a=90 sdr81=81 f16=115" ]
+  [ ! -s "$tmp/ds_noop1.err" ]
+
+  out=$(SIL_DIRECT_SCANOUT=0 DYLD_INSERT_LIBRARIES="$ds_lib" "$tmp/probe_x64_ds" "iw4sp.exe" 2>"$tmp/ds_noop2.err")
+  [ "$out" = "DS64 active=0 sdr90=90 hdr90r=90 sdr90a=90 sdr81=81 f16=115" ]
+  [ ! -s "$tmp/ds_noop2.err" ]
+
+  out=$(MW2E_DIRECT_SCANOUT=0 DYLD_INSERT_LIBRARIES="$ds_lib" "$tmp/probe_x64_ds" "iw4sp.exe" 2>"$tmp/ds_noop3.err")
+  [ "$out" = "DS64 active=0 sdr90=90 hdr90r=90 sdr90a=90 sdr81=81 f16=115" ]
+  [ ! -s "$tmp/ds_noop3.err" ]
+)
+echo "9. x86_64 Direct Scanout guard binary gates & live Rosetta runtime probe passed"
+
+# 10. End-to-end sandboxed launch.sh execution for Steam MW2 Enhanced DX12 + MetalFX + Direct Scanout + mouse fix
+(
+  sb="$tmp/launch-sb"
+  sb_home="$sb/home"
+  sb_kit="$sb/kit"
+  sb_bin="$sb/bin"
+  sb_game="$sb/game-mw2"
+  mkdir -p "$sb_home/prefix-steam/drive_c/windows/system32" \
+           "$sb_home/prefix-steam/drive_c/Program Files (x86)/Steam/bin/cef/cef.win64" \
+           "$sb_home/prefix-steam/drive_c/Program Files (x86)/Steam/logs" \
+           "$sb_home/prefix-steam/dosdevices" \
+           "$sb_home/cache/gptk4/D3DMetal.framework/Versions/A" \
+           "$sb_home/cache/gptk4/external" \
+           "$sb_home/cache/gptk4/wine/x86_64-windows" \
+           "$sb_home/engine/bin" \
+           "$sb_home/engine/lib/wine/x86_64-unix" \
+           "$sb_home/engine/lib/wine/x86_64-windows" \
+           "$sb_home/engine/lib/wine/i386-windows" \
+           "$sb_home/engine/lib64" \
+           "$sb_home/mods/mw2enhanced/files/x64" \
+           "$sb_home/mods/mw2enhanced/files/dlss" \
+           "$sb_home/mods/mw2enhanced/state" \
+           "$sb_home/logs" "$sb_bin" "$sb_game/players"
+  ditto "$kit" "$sb_kit"
+  ln -sfn "$sb_home/prefix-steam/drive_c" "$sb_home/prefix-steam/dosdevices/c:"
+  ln -sfn "/" "$sb_home/prefix-steam/dosdevices/z:"
+  printf 'WINE REGISTRY Version 2\n' > "$sb_home/prefix-steam/system.reg"
+  printf 'WINE REGISTRY Version 2\n' > "$sb_home/prefix-steam/user.reg"
+  printf '1.7.6\n' > "$sb_home/engine/siliconium.version"
+  touch "$sb_home/engine/lib/wine/x86_64-unix/"{winemac.so,winecoreaudio.so,ntdll.so,winebus.so,winemetal.so} \
+        "$sb_home/engine/lib/wine/x86_64-windows/"{d3d11.dll,winemetal.dll,d3d9.dll} \
+        "$sb_home/engine/lib/wine/i386-windows/"{d3d9.dll,xinput1_3.dll,dsound.dll}
+  cat > "$sb_home/engine/bin/wineserver" <<'SH'
+#!/bin/bash
+exit 0
+SH
+  cat > "$sb_home/engine/lib/wine/x86_64-unix/wine" <<'SH'
+#!/bin/bash
+case "${1:-}" in
+  regedit|wineboot|cmd|reg) exit 0 ;;
+esac
+if [ "${1:-}" = "./iw4sp.exe" ]; then
+  {
+    printf 'WINELOADER=%s\n' "${WINELOADER:-}"
+    printf 'WINEDLLPATH=%s\n' "${WINEDLLPATH:-}"
+    printf 'CX_ROOT=%s\n' "${CX_ROOT:-}"
+    printf 'DXMT_CONFIG=%s\n' "${DXMT_CONFIG:-}"
+    printf 'CX_GRAPHICS_BACKEND=%s\n' "${CX_GRAPHICS_BACKEND:-}"
+    printf 'CX_ACTIVE_GRAPHICS_BACKEND=%s\n' "${CX_ACTIVE_GRAPHICS_BACKEND:-}"
+    printf 'CX_APPLEGPTK_LIBD3DSHARED_PATH=%s\n' "${CX_APPLEGPTK_LIBD3DSHARED_PATH:-}"
+    printf 'D3DM_MTL4=%s\n' "${D3DM_MTL4:-}"
+    printf 'D3DM_ENABLE_METALFX=%s\n' "${D3DM_ENABLE_METALFX:-}"
+    printf 'D3DM_NVNGX_PATH=%s\n' "${D3DM_NVNGX_PATH:-}"
+    printf 'D3DM_FAST_IR=%s\n' "${D3DM_FAST_IR:-}"
+    printf 'D3DM_BOUNDS_CHECK=%s\n' "${D3DM_BOUNDS_CHECK:-}"
+    printf 'D3DM_MAX_FPS=%s\n' "${D3DM_MAX_FPS:-}"
+    printf 'WINE_METAL_MAX_DRAWABLES=%s\n' "${WINE_METAL_MAX_DRAWABLES:-}"
+    printf 'WINE_MAC_MOUSELOOK=%s\n' "${WINE_MAC_MOUSELOOK:-}"
+    printf 'SIL_BO2_TRANSPARENT_CURSOR=%s\n' "${SIL_BO2_TRANSPARENT_CURSOR:-}"
+    printf 'DYLD_INSERT_LIBRARIES=%s\n' "${DYLD_INSERT_LIBRARIES:-}"
+    printf 'WINEDLLOVERRIDES=%s\n' "${WINEDLLOVERRIDES:-}"
+    printf 'MTLD3D_CONFIG=%s\n' "${MTLD3D_CONFIG:-}"
+    printf 'DIRHELPER_USER_DIR_SUFFIX=%s\n' "${DIRHELPER_USER_DIR_SUFFIX:-}"
+  } > "$SIL_HOME/mw2e-launch.env"
+  mkdir -p "$PWD/mw2coop/shadercache"
+  printf 'CSO-RUN' > "$PWD/mw2coop/shadercache/live.cso"
+fi
+exit 0
+SH
+  chmod 755 "$sb_home/engine/bin/wineserver" "$sb_home/engine/lib/wine/x86_64-unix/wine"
+
+  make_pe "$sb_game/iw4sp.exe" 64 "GAME-IW4SP-64" exe
+  printf 'seta r_fullscreen "1"\nseta r_mode "1920x1080"\n' > "$sb_game/players/config.cfg"
+  /usr/bin/bsdtar -xf "$z190_64" -C "$sb_home/mods/mw2enhanced/files/x64"
+  printf 'v1.9.0\n' > "$sb_home/mods/mw2enhanced/version-x64.txt"
+  make_pe "$sb_home/mods/mw2enhanced/files/dlss/mw2coop_dlss.dll" 64 "M2E-DLSS-190" dll
+  printf 'v1.9.0\n' > "$sb_home/mods/mw2enhanced/version-dlss.txt"
+
+  printf 'D3DMetal-4' > "$sb_home/cache/gptk4/D3DMetal.framework/Versions/A/D3DMetal"
+  printf 'D3DMetal-4.0b4\n' > "$sb_home/cache/gptk4/VERSION"
+  printf 'libd3dshared' > "$sb_home/cache/gptk4/external/libd3dshared.dylib"
+  make_pe "$sb_home/cache/gptk4/wine/x86_64-windows/d3d12.dll" 64 "GPTK4-D3D12" dll
+  make_pe "$sb_home/cache/gptk4/wine/x86_64-windows/nvngx-on-metalfx.dll" 64 "GPTK4-METALFX" dll
+  make_pe "$sb_home/prefix-steam/drive_c/Program Files (x86)/Steam/bin/cef/cef.win64/d3dcompiler_47.dll" 64 "MS-NATIVE-D3DC47" dll
+
+  cat > "$sb_kit/steam.sh" <<SH
+#!/bin/bash
+case "\${1:-}:\${2:-}" in
+  gamedir:10180|gamedir:10190) printf '%s\n' "$sb_game" ;;
+  *) exit 0 ;;
+esac
+SH
+  chmod 755 "$sb_kit/steam.sh"
+  printf '\nsteam_ready() { return 0; }\n' >> "$sb_kit/tools/steam-session.sh"
+  cat > "$sb_kit/tools/displaymode" <<'SH'
+#!/bin/bash
+case "${1:-}" in
+  restore|restore-gamma) exit 0 ;;
+  current) printf '2304 1296 160\n' ;;
+  name) printf 'Stub Display\n' ;;
+  plan-full)
+    printf 'KEEP=%s\n' "${SIL_KEEP_UNSCALED:-}" > "$SIL_HOME/displaymode-keep.txt"
+    printf '2304 1296 160 2304 1296 160 1x\n' ;;
+  *) printf 'displaymode: 2304x1296 at 1x, 160 Hz, until pid %s ends\n' "${3:-0}" ;;
+esac
+SH
+  chmod 755 "$sb_kit/tools/displaymode"
+  # Stub ps so launch.sh sees iw4sp.exe start once and exit on the next poll
+  cat > "$sb_bin/ps" <<'SH'
+#!/bin/bash
+if [ "${1:-}" = "-axo" ]; then
+  f="$SIL_HOME/.ps-seen"
+  if [ ! -f "$f" ]; then
+    : > "$f"
+    printf '99991 ./iw4sp.exe\n'
+  fi
+  exit 0
+fi
+if [ "${1:-}" = "-o" ] && [ "${2:-}" = "%cpu=" ]; then
+  printf '85.0\n'
+  exit 0
+fi
+if [ "${1:-}" = "-o" ] && [ "${2:-}" = "comm=" ]; then
+  printf 'iw4sp.exe\n'
+  exit 0
+fi
+exec /bin/ps "$@"
+SH
+  cat > "$sb_bin/curl" <<'SH'
+#!/bin/bash
+exit 22
+SH
+  chmod 755 "$sb_bin/ps" "$sb_bin/curl"
+
+  printf 'STEAM_MOD_MW2=mw2enhanced\nSTEAM_MW2_DX12=1\nGAME_MODE=1\n' > "$sb_home/settings.conf"
+  PATH="$sb_bin:/usr/bin:/bin:/usr/sbin:/sbin" SIL_HOME="$sb_home" MW2_XAUDIO=0 CX_ROOT=/stale DXMT_CONFIG=stale \
+    /bin/bash "$sb_kit/launch.sh" steam mw2-sp >/dev/null 2>&1
+
+  envf="$sb_home/mw2e-launch.env"
+  [ -f "$envf" ] || { echo "launch.sh did not invoke stub iw4sp.exe" >&2; cat "$sb_home/logs/steam-mw2-sp.log" >&2 || true; exit 1; }
+  env_get() { awk -F= -v k="$1" '$1 == k { print substr($0, index($0, "=") + 1); exit }' "$envf"; }
+
+  [[ "$(env_get WINELOADER)" = *"/cache/mw2e-dx12-engine/lib/wine/x86_64-unix/wine" ]]
+  [[ "$(env_get WINEDLLPATH)" = *"/cache/mw2e-dx12-engine/lib/wine" ]]
+  [ -z "$(env_get CX_ROOT)" ]
+  [ -z "$(env_get DXMT_CONFIG)" ]
+  [ "$(env_get CX_GRAPHICS_BACKEND)" = "d3dmetal" ]
+  [ "$(env_get CX_ACTIVE_GRAPHICS_BACKEND)" = "d3dmetal" ]
+  [[ "$(env_get CX_APPLEGPTK_LIBD3DSHARED_PATH)" = *"/cache/gptk4/external/libd3dshared.dylib" ]]
+  [ "$(env_get D3DM_ENABLE_METALFX)" = "1" ]
+  [[ "$(env_get D3DM_NVNGX_PATH)" = *'\mw2coop\dlss' ]]
+  [ "$(env_get D3DM_FAST_IR)" = "1" ]
+  [ "$(env_get D3DM_BOUNDS_CHECK)" = "0" ]
+  [ "$(env_get D3DM_MAX_FPS)" = "160" ]
+  [ "$(env_get WINE_METAL_MAX_DRAWABLES)" = "3" ]
+  [ "$(env_get WINE_MAC_MOUSELOOK)" = "2" ]
+  [ "$(env_get SIL_BO2_TRANSPARENT_CURSOR)" = "1" ]
+  [ -z "$(env_get MTLD3D_CONFIG)" ]
+  [[ "$(env_get DYLD_INSERT_LIBRARIES)" = *"libdx12-direct-scanout-x86_64.dylib"* ]]
+  [[ "$(env_get DYLD_INSERT_LIBRARIES)" = *"libsil-classic-qos-x86_64.dylib"* ]]
+  [[ "$(env_get WINEDLLOVERRIDES)" = *"d3dcompiler_47=n,b"* ]]
+  [[ "$(env_get WINEDLLOVERRIDES)" = *"d3d12,d3d12core,d3d11,d3d10,dxgi=b"* ]]
+  grep -Fxq 'KEEP=0' "$sb_home/displaymode-keep.txt"
+  # Clean exit: game folder has zero staged files, shadercache persisted, GPTK4 nvngx not leaked into state
+  [ ! -e "$sb_game/winmm.dll" ]
+  [ ! -e "$sb_game/d3dcompiler_47.dll" ]
+  [ ! -e "$sb_game/mw2coop" ]
+  [ -f "$sb_home/mods/mw2enhanced/state/shadercache/live.cso" ]
+  [ ! -e "$sb_home/mods/mw2enhanced/state/dlss/nvngx_dlss.dll" ]
+  grep -Fq 'Siliconium: MW2 Enhanced DirectX 12 active' "$sb_home/logs/steam-mw2-sp.log"
+
+  # Re-run with MAXFPS=0 ("No cap"): D3DM_MAX_FPS must be omitted
+  rm -f "$sb_home/.ps-seen" "$envf"
+  PATH="$sb_bin:/usr/bin:/bin:/usr/sbin:/sbin" SIL_HOME="$sb_home" MW2_XAUDIO=0 MAXFPS=0 \
+    /bin/bash "$sb_kit/launch.sh" steam mw2-sp >/dev/null 2>&1
+  [ -z "$(env_get D3DM_MAX_FPS)" ]
+)
+echo "10. End-to-end sandboxed launch.sh Steam MW2 Enhanced DX12 + MetalFX + Direct Scanout + mouse fix passed"
 echo "ALL MW2 ENHANCED CHECKS PASSED"
