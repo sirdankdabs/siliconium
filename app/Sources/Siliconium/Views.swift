@@ -238,10 +238,22 @@ private struct DarkWindowAppearance: NSViewRepresentable {
 
     private func apply(to view: NSView) {
         DispatchQueue.main.async {
-            view.window?.appearance = NSAppearance(named: .darkAqua)
+            guard let window = view.window else { return }
+            window.appearance = NSAppearance(named: .darkAqua)
             if AppState.shared.isDirectLaunchSession {
-                view.window?.orderOut(nil)
+                window.orderOut(nil)
             }
+            Self.disableSidebarTypeSelect(in: window.contentView)
+        }
+    }
+
+    private static func disableSidebarTypeSelect(in view: NSView?) {
+        guard let view else { return }
+        if let table = view as? NSTableView, table.allowsTypeSelect {
+            table.allowsTypeSelect = false
+        }
+        for subview in view.subviews {
+            disableSidebarTypeSelect(in: subview)
         }
     }
 }
@@ -321,13 +333,16 @@ struct ContentView: View {
             }
             .onAppear {
                 if !showBO3ForMac && selection == .bo3 { selection = .boiii }
+                state.currentSidebarSelection = selection
                 // the sidebar's Steam Library and Battle.net rows say Ready / Set up from the start
                 state.refreshSteamLibrary()
                 state.refreshBattleNet()
             }
             .onChange(of: state.goTo) {
                 guard let g = state.goTo else { return }
-                selection = g.usesPlutonium ? .plutonium : g
+                let target = g.usesPlutonium ? .plutonium : g
+                selection = target
+                state.currentSidebarSelection = target
                 state.goTo = nil
             }
             .navigationSplitViewColumnWidth(min: 246, ideal: 262, max: 320)
@@ -336,8 +351,9 @@ struct ContentView: View {
             // width. Keep wrapped setup instructions from expanding the entire
             // window to the height of a single column of letters.
             GeometryReader { pane in
+                let keepScrollIdentity = [.steam, .ownFiles, .battlenet, .plutonium].contains(selection)
                 GameDetail(game: selection, search: $librarySearch)
-                    .id("\(selection.rawValue)-\(state.refreshToken)")
+                    .id(keepScrollIdentity ? selection.rawValue : "\(selection.rawValue)-\(state.refreshToken)")
                     .frame(width: pane.size.width, height: pane.size.height)
             }
         }
@@ -391,6 +407,13 @@ struct ContentView: View {
         }
         .animation(.easeOut(duration: 0.2), value: state.toast)
         .onChange(of: selection) {
+            if let pinned = state.preLaunchSidebarSelection,
+               selection != pinned,
+               (state.running != nil && !NSApp.isActive) {
+                selection = pinned
+                return
+            }
+            state.currentSidebarSelection = selection
             librarySearch = ""
             if !Paths.isCustomHome { UserDefaults.standard.set(selection.rawValue, forKey: "lastSelectedGame") }
             dismissSettings()

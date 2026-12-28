@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.7.5
+
+### Modern Warfare 2 Enhanced (Steam)
+
+- Fixed Modern Warfare 2 crashing right after the intro when launching with MW2 Enhanced on Apple silicon (thanks to [@Wintermute21](https://github.com/Wintermute21) for reporting [#10](https://github.com/sirdankdabs/siliconium/issues/10)).
+- MW2 Enhanced now updates automatically in the background from `stxlvn/mw2_enhanced` when Siliconium opens (with GitHub rate-limit fallback and SHA-256 verification).
+- Fixed controller input, rumble, and button prompt conflicts when pairing MW2 Enhanced v1.8.6+ with IW-Pad, while preserving MW2 Enhanced's native controller support in standalone and Split Screen mode.
+- Added automatic native 64-bit XAudio2 support for MW2 Enhanced reverb and equalizer effects, plus full state persistence and clean recovery across updates.
+
+### App
+
+- Returning to Siliconium after closing a game now stays on the tab and scroll position you launched from instead of jumping to another sidebar tab.
+
 ## 1.7.4
 
 ### New Game Clients

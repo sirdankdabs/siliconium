@@ -321,6 +321,9 @@ final class AppState: ObservableObject {
     @Published var mw4TexturesError: String?
     @Published var mw4WritableExternalDrives: [ExternalDriveInfo] = []
     @Published var x87Latest: String?
+    @Published var mw2EnhancedVersion: String?
+    private var checkingMW2Enhanced = false
+    private var pendingForceMW2Enhanced = false
     @Published var refreshToken = 0           // bumped to re-read statuses
     @Published var toast: String?             // brief confirmation banner (copied link, created shortcut)
     /// The Bluetooth/Input Monitoring explanation was shown in this run.
@@ -1109,6 +1112,11 @@ final class AppState: ObservableObject {
     @Published var steamCampaign: [String: String] = [:]
     /// A game the sidebar should switch to.
     @Published var goTo: Game?
+    /// Tracks the sidebar tab shown in ContentView and anchors it across game
+    /// hide/unhide cycles so returning from a game never jumps tabs.
+    var currentSidebarSelection: Game?
+    var preLaunchSidebarSelection: Game?
+    private var preLaunchRestoreGen: UInt64 = 0
 
     func refreshSteamCampaign() {
         Task.detached {
@@ -5946,6 +5954,9 @@ final class AppState: ObservableObject {
     func setSteamMod(_ title: SteamTitle, _ mod: SteamTitle.Mod?) {
         settings["STEAM_MOD_\(title.id.uppercased())"] = mod?.id
         settings.save()
+        if title.id == "mw2", let id = mod?.id, id == "mw2enhanced" || id == "mw2enhanced_iwpad" {
+            refreshMW2Enhanced(force: true)
+        }
     }
 
     func bnetMod(_ title: BattleNetTitle) -> SteamTitle.Mod? {
@@ -6756,9 +6767,75 @@ final class AppState: ObservableObject {
     func checkUpdates() {
         refreshBO3()
         refreshZD()
+        refreshMW2Enhanced()
         Task.detached {
             let x87 = await Self.latestX87()
             await MainActor.run { self.x87Latest = x87 }
+        }
+    }
+
+    nonisolated static func cachedMW2EnhancedVersion() -> String? {
+        let base = Paths.home.appendingPathComponent("mods/mw2enhanced")
+        for name in ["version-x64.txt", "version-x86.txt"] {
+            let url = base.appendingPathComponent(name)
+            if let text = try? String(contentsOf: url, encoding: .utf8) {
+                let ver = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !ver.isEmpty { return ver }
+            }
+        }
+        return nil
+    }
+
+    /// Quietly checks github.com/stxlvn/mw2_enhanced when Siliconium opens (or
+    /// when the player selects MW2 Enhanced) and keeps the cached verified copy
+    /// up to date in the background without blocking app startup.
+    func refreshMW2Enhanced(force: Bool = false) {
+        if mw2EnhancedVersion == nil {
+            mw2EnhancedVersion = Self.cachedMW2EnhancedVersion()
+        }
+        if checkingMW2Enhanced {
+            if force { pendingForceMW2Enhanced = true }
+            return
+        }
+        guard running == nil else { return }
+        if !force && isDirectLaunchSession { return }
+        let script = Paths.kit.appendingPathComponent("tools/mw2enhanced.sh")
+        guard FileManager.default.fileExists(atPath: script.path) else { return }
+        checkingMW2Enhanced = true
+        let baseEnv = Paths.processEnvironment()
+        Task.detached(priority: .utility) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/bash")
+            p.arguments = [script.path, "update", "auto"]
+            var env = baseEnv
+            if force { env["SIL_M2E_FORCE"] = "1" }
+            p.environment = env
+            let out = ProcessOutput.capture(p).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !out.isEmpty {
+                let logDir = Paths.home.appendingPathComponent("logs")
+                try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+                let logFile = logDir.appendingPathComponent("mw2-enhanced-update.log")
+                let stamp = ISO8601DateFormatter().string(from: Date())
+                let entry = "[\(stamp)] \(out)\n"
+                if let data = entry.data(using: .utf8) {
+                    if let h = try? FileHandle(forWritingTo: logFile) {
+                        _ = try? h.seekToEnd()
+                        try? h.write(contentsOf: data)
+                        try? h.close()
+                    } else {
+                        try? data.write(to: logFile, options: .atomic)
+                    }
+                }
+            }
+            let updatedVer = Self.cachedMW2EnhancedVersion()
+            await MainActor.run {
+                self.mw2EnhancedVersion = updatedVer
+                self.checkingMW2Enhanced = false
+                if self.pendingForceMW2Enhanced {
+                    self.pendingForceMW2Enhanced = false
+                    self.refreshMW2Enhanced(force: true)
+                }
+            }
         }
     }
 
@@ -7652,12 +7729,33 @@ final class AppState: ObservableObject {
 
     private func showMainWindow() {
         dismissSetupNote()
+        NSApp.unhide(nil)
+        let restoreSelection = preLaunchSidebarSelection
         if let win = mainWindow() {
             win.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async {
+                win.makeFirstResponder(nil)
+            }
         } else {
             openMainWindowAction?()
         }
         NSApp.activate(ignoringOtherApps: true)
+        if let restoreSelection {
+            if currentSidebarSelection != restoreSelection {
+                goTo = restoreSelection
+            }
+            preLaunchRestoreGen &+= 1
+            let gen = preLaunchRestoreGen
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self, self.preLaunchRestoreGen == gen else { return }
+                if let expected = self.preLaunchSidebarSelection, self.currentSidebarSelection != expected {
+                    self.goTo = expected
+                }
+                if self.running == nil {
+                    self.preLaunchSidebarSelection = nil
+                }
+            }
+        }
     }
 
     /// SDL can publish a fullscreen window before AppKit registers the app.
@@ -7940,6 +8038,10 @@ final class AppState: ObservableObject {
                    trackSteamKey: String? = nil,
                    done: (() -> Void)? = nil) {
         let launchesGame = gameWindow != nil || script == "launch.sh"
+        if gameWindow != nil, !isDirectLaunchSession, let current = currentSidebarSelection {
+            preLaunchSidebarSelection = current
+            preLaunchRestoreGen &+= 1
+        }
         // Synchronously confirm Input Monitoring before spawning a game when a
         // Bluetooth controller is connected so the game never launches into a
         // dead controller state (including Direct Launch / .app shortcuts).

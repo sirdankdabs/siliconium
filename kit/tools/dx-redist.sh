@@ -1,11 +1,12 @@
-# Siliconium: verified Microsoft DirectX June 2010 x86 runtime DLL helper.
+# Siliconium: verified Microsoft DirectX June 2010 runtime DLL helper (x86 & x64).
 # Sourced by launch.sh (expects $home to be set).
 #
-# Provides four exact Microsoft x86 DLLs needed by older Call of Duty titles:
+# Provides exact Microsoft DirectX DLLs needed by Call of Duty titles:
 #   d3dx9_43        GLDirect 5 HLSL effects (Call of Duty 2003, United Offensive)
 #   d3dcompiler_43  GLDirect 5 fx_2_0 shader compiler (Wine builtin vkd3d fails fx_2_0)
-#   xaudio2_7       Black Ops / Black Ops II gunfire & weapon audio
-#   xaudio2_0       World at War music & 2D sound
+#   xaudio2_7       Black Ops / Black Ops II gunfire & weapon audio (x86)
+#   xaudio2_7_x64   Modern Warfare 2 Enhanced sndfx reverb/EQ compatibility (x64)
+#   xaudio2_0       World at War music & 2D sound (x86)
 #
 # Lookup order (never ships or redistributes Microsoft binaries):
 #   1. Shared verified cache: $home/cache/dx-redist/<name>.dll
@@ -34,6 +35,10 @@ sil_dx_meta() {
       sil_dx_cab="Jun2010_XAudio_x86.cab"
       sil_dx_member="XAudio2_7.dll"
       sil_dx_sha="d1690b602cb317f7f1e1e13e3fc5819ad8b5b38a92d812078afb1b408ccc4b69" ;;
+    xaudio2_7_x64)
+      sil_dx_cab="Jun2010_XAudio_x64.cab"
+      sil_dx_member="XAudio2_7.dll"
+      sil_dx_sha="f8636ccc37bbfc84107992b60e4226eb7237417112267ed64b08f72983ac4314" ;;
     xaudio2_0)
       sil_dx_cab="Mar2008_XAudio_x86.cab"
       sil_dx_member="XAudio2_0.dll"
@@ -74,8 +79,9 @@ sil_dx_fetch_microsoft() {
       Jun2010_d3dx9_43_x86.cab \
       Jun2010_D3DCompiler_43_x86.cab \
       Jun2010_XAudio_x86.cab \
+      Jun2010_XAudio_x64.cab \
       Mar2008_XAudio_x86.cab 2>/dev/null || true
-    for key in d3dx9_43 d3dcompiler_43 xaudio2_7 xaudio2_0; do
+    for key in d3dx9_43 d3dcompiler_43 xaudio2_7 xaudio2_7_x64 xaudio2_0; do
       sil_dx_meta "$key" || continue
       [ -f "$cache/$key.dll" ] && continue
       sil_dx_extract_cab "$tmp/cabs/$sil_dx_cab" "$sil_dx_member" "$cache/$key.dll" "$sil_dx_sha" || true
@@ -106,12 +112,13 @@ sil_dx_ensure() {
   mkdir -p "$cache" 2>/dev/null || return 1
 
   # 2. Reuse verified native copies already present in Siliconium's prefixes
-  local cand
+  local cand dll_base=${key%_x64} win_dir=syswow64
+  [ "$dll_base" != "$key" ] && win_dir=system32
   for cand in \
     "$home/prefix/$key.native.dll" \
     "$home/prefix-steam/$key.native.dll" \
-    "$home/prefix-steam/drive_c/windows/syswow64/$key.dll" \
-    "$home/prefix/drive_c/windows/syswow64/$key.dll"; do
+    "$home/prefix-steam/drive_c/windows/$win_dir/$dll_base.dll" \
+    "$home/prefix/drive_c/windows/$win_dir/$dll_base.dll"; do
     if sil_dx_sha_ok "$cand" "$sil_dx_sha"; then
       cp -f "$cand" "$dest.tmp" && mv -f "$dest.tmp" "$dest" && { SIL_DX_DLL="$dest"; return 0; }
     fi
@@ -124,6 +131,8 @@ sil_dx_ensure() {
   for d in \
     "${BO1_DIR:-}" "${BO2_DIR:-}" "${WAW_DIR:-}" \
     "${OWN_BO1_DIR:-}" "${OWN_BO2_DIR:-}" "${OWN_WAW_DIR:-}" \
+    "$steam_common/Steamworks Shared" \
+    "$steam_common/Call of Duty Modern Warfare 2" \
     "$steam_common/Call of Duty Black Ops" \
     "$steam_common/Call of Duty Black Ops II" \
     "$steam_common/Call of Duty World at War"; do

@@ -3436,7 +3436,7 @@ if [ "$t" = steam ]; then
   # R_Init; World at War's music broke under Wine's xaudio2_0. Black Ops also
   # reads its video memory through DirectDraw (no3d reports 128 MB and caps the
   # textures to it). Per executable.
-  xa_dll= xa_cab= xa_on= bo2_xa_mode=builtin waw_xa_status=builtin/disabled
+  xa_dll= xa_key= xa_dir=syswow64 xa_cab= xa_on= bo2_xa_mode=builtin waw_xa_status=builtin/disabled
   case "$s_id:$s_part" in
     bo2:sp|bo2:zm|bo2:mp) xa_dll=XAudio2_7 xa_cab=Jun2010_XAudio_x86.cab xa_on=BO2_XAUDIO ;;
     bo1:*)
@@ -3445,17 +3445,30 @@ if [ "$t" = steam ]; then
       if on BO1_VIDMEM; then reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v VideoMemorySize /d 4096 /f
       else reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\Direct3D" /v VideoMemorySize /f; fi ;;
     waw:*) xa_dll=XAudio2_0 xa_cab=Mar2008_XAudio_x86.cab xa_on=WAW_XAUDIO ;;
+    mw2:sp)
+      # 64-bit MW2 Enhanced (v1.8.x src/sndfx.c) wraps IXAudio2MasteringVoice's
+      # vtable, which causes Wine's builtin FAudio xaudio2_7.dll
+      # (wrap_voice_sends +0x2028d) to reject the voice and crash on the first
+      # sound right after the intro. Microsoft's native 64-bit XAudio2_7.dll
+      # works natively with sndfx.c (enabling EAX reverb + EQ without crashing).
+      if [ "${s_api:-}" = d3d9x64 ] && { [ "${m_mod:-}" = mw2enhanced ] || [ "${m_mod:-}" = mw2enhanced_iwpad ]; }; then
+        xa_dll=XAudio2_7 xa_key=xaudio2_7_x64 xa_dir=system32 xa_cab=Jun2010_XAudio_x64.cab xa_on=MW2_XAUDIO
+      else
+        reg delete "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v xaudio2_7 /f
+      fi ;;
   esac
   if [ -n "$xa_dll" ]; then
     xa_lc=$(printf '%s' "$xa_dll" | tr '[:upper:]' '[:lower:]')
+    [ -n "$xa_key" ] || xa_key=$xa_lc
     xa_installed=0
-    if on "$xa_on" && declare -F sil_dx_ensure >/dev/null 2>&1 && sil_dx_ensure "$xa_lc" "$dir"; then
-      mkdir -p "$WINEPREFIX/drive_c/windows/syswow64"
-      if cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/$xa_lc.dll" ||
-         cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/syswow64/$xa_lc.dll"; then
+    if on "$xa_on" && declare -F sil_dx_ensure >/dev/null 2>&1 && sil_dx_ensure "$xa_key" "$dir"; then
+      mkdir -p "$WINEPREFIX/drive_c/windows/$xa_dir"
+      if cmp -s "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/$xa_dir/$xa_lc.dll" ||
+         cp "$SIL_DX_DLL" "$WINEPREFIX/drive_c/windows/$xa_dir/$xa_lc.dll"; then
         reg add "HKCU\\Software\\Wine\\AppDefaults\\$s_exe\\DllOverrides" /v "$xa_lc" /d native /f
         xa_installed=1
         [ "$s_id" = bo2 ] && bo2_xa_mode=native
+        [ "$s_id" = mw2 ] && printf 'Siliconium: MW2 Enhanced native 64-bit XAudio2_7 active (%s)\n' "$xa_dir/$xa_lc.dll" >> "$log"
         if [ "$s_id" = waw ]; then
           waw_xa_status=native/verified
           if declare -F sil_dx_meta >/dev/null 2>&1 && declare -F sil_dx_sha_ok >/dev/null 2>&1 &&

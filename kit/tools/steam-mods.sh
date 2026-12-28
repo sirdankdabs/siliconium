@@ -95,8 +95,9 @@ steam_mod_def() {
     # so split-screen gamepads never collide with keyboard input.
     mw2enhanced) md_game=mw2 md_parts=sp md_dlls=winmm md_pad=native ;;
     # Modern Warfare 2 Enhanced + IW-Pad combined: loads MW2 Enhanced
-    # (winmm.dll + mw2coop/, with [native] padwidth=0 so IW-Pad's R_TextWidth
-    # hook succeeds cleanly) alongside IW-Pad v0.1.3 (iw-pad.exe -> iw-pad.dll)
+    # (winmm.dll + mw2coop/, with [native] padwidth=0 and solopad=0 so IW-Pad's
+    # controller input, aim assist, rumble, glyphs and R_TextWidth hook run
+    # cleanly without double input) alongside IW-Pad v0.1.3 (iw-pad.exe -> iw-pad.dll)
     # for native analog controller support, console aim assist and Xbox/PS
     # button prompts in Solo Campaign and Online Co-op.
     mw2enhanced_iwpad) md_game=mw2 md_parts=sp md_dlls=winmm md_start=iw-pad.exe md_pad=native
@@ -1132,7 +1133,7 @@ steam_mod_install() {   # <game folder> [file_mod]
 # What steam_mod_install put into the game's folder goes: files still the
 # fix's (same bytes as Siliconium's copy), then the folders it made, if empty
 steam_mod_remove() {   # <game folder>
-  local dir=$1 kind path mod= fmod= rec_dir= dir_canon= e_arch=x64 has_m2e=0 dirs=() keep=() selfs=() i n k x id
+  local dir=$1 kind path mod= fmod= rec_dir= dir_canon= e_arch=x64 e_sha= has_m2e=0 dirs=() keep=() selfs=() i n k x id
   [ -f "$m_record" ] || return 0
   # A launcher interruption must leave the running game's files in place.
   if [ -n "${bo3_lock:-}" ] && steam_bo3_pids >/dev/null; then return 0; fi
@@ -1153,6 +1154,7 @@ steam_mod_remove() {   # <game folder>
       # a settings file the fix may have changed: kept in Siliconium's folder
       c) [ -n "$fmod" ] && [ ! -L "$dir/$path" ] && [ -f "$dir/$path" ] && cp "$dir/$path" "$m_store/$fmod/${path##*/}" && rm -f "$dir/$path" ;;
       e_arch) e_arch=$path ;;
+      e_sha) e_sha=$path ;;
       e_dll|e_dir) has_m2e=1 ;;
       d) dirs+=("$path") ;;
       x) if [ "$path" = iw-pad.log ] && [ ! -L "$dir/$path" ] && [ -s "$dir/$path" ]; then
@@ -1197,7 +1199,7 @@ steam_mod_remove() {   # <game folder>
   for (( i=${#dirs[@]}-1; i>=0; i-- )); do rmdir "$dir/${dirs[$i]}" 2>/dev/null; done
   if [ "$has_m2e" = 1 ] && [ -f "$kit/tools/mw2enhanced.sh" ]; then
     . "$kit/tools/mw2enhanced.sh"
-    sil_mw2enhanced_remove "$dir" "$e_arch"
+    sil_mw2enhanced_remove "$dir" "$e_arch" "$e_sha"
   fi
   rm -f "$m_record"
   return 0

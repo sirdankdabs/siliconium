@@ -750,6 +750,9 @@ struct CatalogTests {
         precondition(model.contains("resolveEntryCaseInsensitive(\"iw5-mod.exe\", in: folder)"))
         precondition(model.contains("case (\"mw2\", \"sp\", \"iwpad\"), (\"mw2\", \"sp\", \"mw2enhanced_iwpad\"):"))
         precondition(model.contains("resolveEntryCaseInsensitive(\"iw4x-sp.exe\", in: folder)"))
+        precondition(model.contains("func refreshMW2Enhanced(force: Bool = false)"))
+        precondition(model.contains("refreshMW2Enhanced()"))
+        precondition(model.contains("refreshMW2Enhanced(force: true)"))
         precondition(model.contains(#"iw4x(-sp|-launcher)?\.exe"#))
         precondition(model.contains(#"iw5-mod\.exe"#))
 

@@ -314,7 +314,7 @@ echo "4. configure-ds4.sh WineBus v3, SDL3 rumble defaults/pruning, and user.reg
   [ "$(cat "$game/iw-pad.dll")" = custom ]
   rm -f "$game/iw-pad.dll"
 
-  # Existing mw2coop/settings.ini enforces sdlpads=0 + check=0 + padwidth=0 while preserving custom keys
+  # Existing mw2coop/settings.ini enforces sdlpads=0 + check=0 + crashdump=0 + padwidth=0 + solopad=0 while preserving custom keys
   m2e_cache="$home/mods/mw2enhanced/files/x86"
   mkdir -p "$m2e_cache/mw2coop/scripts/maps"
   cp "$kit/payload/steam/iw-pad32-auto.dll" "$m2e_cache/winmm.dll"
@@ -328,8 +328,12 @@ check=1
 sdlpads=1
 rawinput=1
 
+[log]
+crashdump=1
+
 [native]
 padwidth=1
+solopad=1
 INI
   m2edir="$tmp/mw2-m2e"
   mkdir -p "$m2edir"
@@ -346,8 +350,10 @@ PY
   case ":$steam_x87_programs:" in *:iw4x-sp.exe:*) ;; *) echo "x87 missing iw4x-sp.exe" >&2; exit 1 ;; esac
   grep -Fxq 'check=0' "$m2edir/mw2coop/settings.ini"
   grep -Fxq 'sdlpads=0' "$m2edir/mw2coop/settings.ini"
+  grep -Fxq 'crashdump=0' "$m2edir/mw2coop/settings.ini"
   grep -Fxq 'rawinput=1' "$m2edir/mw2coop/settings.ini"
   grep -Fxq 'padwidth=0' "$m2edir/mw2coop/settings.ini"
+  grep -Fxq 'solopad=0' "$m2edir/mw2coop/settings.ini"
   steam_mod_remove "$m2edir"
 )
 echo "5. Self-healing IW-Pad, refusal, and MW2 Enhanced settings.ini parity passed"
