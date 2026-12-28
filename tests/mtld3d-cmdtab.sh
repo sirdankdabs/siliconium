@@ -323,24 +323,28 @@ PY
     done
   done
 
-  # IW4x keeps Smart HiDPI (3), maxFrameLatency=2 at >90 Hz or uncapped (0), maxFrameLatency=1 at <=90 Hz,
+  # IW4x, Steam MW2, and Steam MW3 keep Smart HiDPI (3), maxFrameLatency=2 at >90 Hz or uncapped (0), maxFrameLatency=1 at <=90 Hz,
   # and NO query.flushImmediate by default (MTLD3D_QUERY_FLUSH_IMM=1 opts in).
+  for spec in "iw4::" "steam:mw2:" "steam:mw2:own" "steam:mw3:" "steam:mw3:own"; do
+    IFS=: read -r t s_id s_client <<< "$spec"
+    m_mod=none
+    [ "$(keep_hidpi)" = "3" ]
+    for fps in 160 120 91 0; do
+      maxfps=$fps
+      mtld3d_init_config
+      [[ "$mtld3d_cfg" = *"present.maxFps=$fps"* ]]
+      [[ "$mtld3d_cfg" = *"present.maxFrameLatency=2"* ]]
+      [[ "$mtld3d_cfg" != *"query.flushImmediate=true"* ]]
+    done
+    for fps in 60 75 90; do
+      maxfps=$fps
+      mtld3d_init_config
+      [[ "$mtld3d_cfg" = *"present.maxFps=$fps"* ]]
+      [[ "$mtld3d_cfg" = *"present.maxFrameLatency=1"* ]]
+      [[ "$mtld3d_cfg" != *"query.flushImmediate=true"* ]]
+    done
+  done
   t=iw4 s_id= s_client= m_mod=none
-  [ "$(keep_hidpi)" = "3" ]
-  for fps in 160 120 91 0; do
-    maxfps=$fps
-    mtld3d_init_config
-    [[ "$mtld3d_cfg" = *"present.maxFps=$fps"* ]]
-    [[ "$mtld3d_cfg" = *"present.maxFrameLatency=2"* ]]
-    [[ "$mtld3d_cfg" != *"query.flushImmediate=true"* ]]
-  done
-  for fps in 60 75 90; do
-    maxfps=$fps
-    mtld3d_init_config
-    [[ "$mtld3d_cfg" = *"present.maxFps=$fps"* ]]
-    [[ "$mtld3d_cfg" = *"present.maxFrameLatency=1"* ]]
-    [[ "$mtld3d_cfg" != *"query.flushImmediate=true"* ]]
-  done
   # Explicit overrides win for both MTLD3D_MAX_LATENCY and MTLD3D_QUERY_FLUSH_IMM.
   maxfps=160 MTLD3D_MAX_LATENCY=1 MTLD3D_QUERY_FLUSH_IMM=1 mtld3d_init_config
   [[ "$mtld3d_cfg" = *"present.maxFrameLatency=1"* ]]
@@ -384,6 +388,7 @@ mkdir -p "$sb_kit/payload/mtld3d/x86_64-unix" \
          "$sb_kit/payload/mtld3d/x86_64-windows" \
          "$sb_kit/payload/mtld3d/prefix-markers/syswow64" \
          "$sb_kit/payload/mtld3d/prefix-markers/system32" \
+         "$sb_kit/payload/dxvk64" \
          "$sb_kit/payload/dxmt/x86_64-unix" \
          "$sb_kit/payload/dxmt/x86_64-windows" \
          "$sb_kit/payload/dxmt/i386-windows" \
@@ -398,6 +403,7 @@ printf 'd3d9-64'    > "$sb_kit/payload/mtld3d/x86_64-windows/d3d9.dll"
 printf 'mtld3d-64'  > "$sb_kit/payload/mtld3d/x86_64-windows/mtld3d.dll"
 printf 'marker-32'  > "$sb_kit/payload/mtld3d/prefix-markers/syswow64/mtld3d.dll"
 printf 'marker-64'  > "$sb_kit/payload/mtld3d/prefix-markers/system32/mtld3d.dll"
+printf 'dxvk64-d3d' > "$sb_kit/payload/dxvk64/d3d9.dll"
 printf 'wm-so'      > "$sb_kit/payload/dxmt/x86_64-unix/winemetal.so"
 printf 'wm-64'      > "$sb_kit/payload/dxmt/x86_64-windows/winemetal.dll"
 printf 'd11-64'     > "$sb_kit/payload/dxmt/x86_64-windows/d3d11.dll"
@@ -540,21 +546,27 @@ touch "$SIL_HOME/prefix/drive_c/users/crossover/AppData/Local/Plutonium/bin/plut
       "$SIL_HOME/prefix/drive_c/users/crossover/AppData/Local/Plutonium/bin/plutonium-launcher-win32.exe"
 printf '{"token":"fixture"}\n' > "$SIL_HOME/prefix/drive_c/users/crossover/AppData/Local/Plutonium/config.json"
 
-for g in bo1 waw iw5 iw4 bo2 steam-bo1 own-mw2 own-cod1; do
-  mkdir -p "$sb/games/$g/main" "$sb/games/$g/zone" "$sb/games/$g/players"
+for g in bo1 waw iw5 iw4 bo2 steam-bo1 steam-mw2 steam-mw3 own-mw2 own-cod1; do
+  mkdir -p "$sb/games/$g/main" "$sb/games/$g/zone" "$sb/games/$g/players" "$sb/games/$g/players2"
 done
 touch "$sb/games/bo1/zone/common.ff" "$sb/games/waw/zone/common.ff" \
       "$sb/games/iw5/main/iw_00.iwd" "$sb/games/iw5/mss32.dll" "$sb/games/iw4/iw4x.exe" \
       "$sb/games/bo2/zone/common.ff" "$sb/games/steam-bo1/BlackOps.exe" \
       "$sb/games/own-cod1/CoDSP.exe"
-/usr/bin/python3 -I - "$sb/games/own-mw2/iw4sp.exe" <<'PY'
+/usr/bin/python3 -I - "$sb/games/own-mw2/iw4sp.exe" "$sb/games/steam-mw2/iw4sp.exe" "$sb/games/steam-mw2/iw4mp.exe" "$sb/games/steam-mw3/iw5sp.exe" "$sb/games/steam-mw3/iw5mp.exe" <<'PY'
 import struct, sys
-b = bytearray(256)
-b[0:2] = b"MZ"
-struct.pack_into("<I", b, 60, 128)
-struct.pack_into("<IHH", b, 128, 0x4550, 0x014C, 1)
-struct.pack_into("<H", b, 152, 0x010B)
-open(sys.argv[1], "wb").write(b)
+def write_pe(path, machine, opt_magic):
+    b = bytearray(256)
+    b[0:2] = b"MZ"
+    struct.pack_into("<I", b, 60, 128)
+    struct.pack_into("<IHH", b, 128, 0x4550, machine, 1)
+    struct.pack_into("<H", b, 152, opt_magic)
+    open(path, "wb").write(b)
+write_pe(sys.argv[1], 0x014C, 0x010B)
+write_pe(sys.argv[2], 0x8664, 0x020B)
+write_pe(sys.argv[3], 0x8664, 0x020B)
+write_pe(sys.argv[4], 0x8664, 0x020B)
+write_pe(sys.argv[5], 0x8664, 0x020B)
 PY
 
 reg_has() { LC_ALL=C grep -Fq "$2" "$1/user.reg"; }
@@ -714,28 +726,126 @@ grep -q '^seta r_gpuSync "off"$' "$sb/games/iw4/players/iw4x_config.cfg"
 grep -q '^seta r_gpuSync2 "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
 grep -q '^seta r_preloadShaders "0"$' "$sb/games/iw4/players/iw4x_config.cfg"
 
-# --- 3E. Steam/Own pipeline: Own MW2 windowed + Steam BO1 HIDE_ON_CMDTAB=0 preserve present.maxFps=160 + com_maxfps 0 ---
+# --- 3E. Steam/Own pipeline: Own MW2 windowed, 64-bit Steam MW2 mtld3d parity + cross-seed + fallback, and Steam BO1 ---
 printf 'seta r_fullscreen "1"\r\nseta r_displayMode "windowed"\r\nseta r_mode "2560x1440"\r\nseta r_vsync "1"\r\n' > "$sb/games/own-mw2/players/config.cfg"
 STUB_STEAM_EXE=iw4sp.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch own mw2-sp
 [[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
 reg_has "$SIL_HOME/prefix-steam" 'present.maxFps=160'
-[[ "$(env_val ARGV)" = *"+set com_maxfps 0"* && "$(env_val ARGV)" = *"+set r_vsync 0"* ]]
+[[ "$(env_val ARGV)" = *"+set com_maxfps 0"* ]]
+[[ "$(env_val ARGV)" = *"+set r_vsync 0"* ]]
 
 cat > "$sb_kit/steam.sh" <<STUB
 #!/bin/bash
-case "\${1:-}" in
-  gamedir) printf '%s\n' "$sb/games/steam-bo1" ;;
+case "\${1:-}:\${2:-}" in
+  gamedir:10180|gamedir:10190) printf '%s\n' "$sb/games/steam-mw2" ;;
+  gamedir:42680|gamedir:42690) printf '%s\n' "$sb/games/steam-mw3" ;;
+  gamedir:*) printf '%s\n' "$sb/games/steam-bo1" ;;
   *) exit 0 ;;
 esac
 STUB
 chmod 700 "$sb_kit/steam.sh"
 printf '\nsteam_ready() { return 0; }\n' >> "$sb_kit/tools/steam-session.sh"
+
+# 64-bit Steam MW2 (iw4sp.exe / iw4mp.exe) gets IW4X's mtld3d v0.15.5 path by default
+# without attaching 32-bit x87sidecar, cross-seeds mtld3d_shaders.bin across IW4X / SP / MP,
+# writes mtld3d engine/preload/quality cvars, and cleanly falls back to DXVK64 on STEAM_MW2_D3D9_MTLD3D=0.
+mkdir -p "$SIL_HOME/cache/iw4"
+printf 'iw4-seed-shaders' > "$SIL_HOME/cache/iw4/mtld3d_shaders.bin"
+rm -rf "$SIL_HOME/cache/steam-mw2"
+printf 'seta r_fullscreen "1"\r\nseta r_mode "1024x768"\r\nseta r_vsync "1"\r\nseta r_multiGpu "0"\r\nseta in_gpuSync "1"\r\nseta r_gpuSync2 "1"\r\nseta r_preloadShaders "0"\r\n' > "$sb/games/steam-mw2/players/config.cfg"
+X87=1 STUB_STEAM_EXE=iw4sp.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch steam mw2-sp
+[[ "$(env_val CX_ROOT)" = *"/cache/mtld3d-engine" ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFrameLatency=2"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" != *"query.flushImmediate=true"* ]]
+[[ "$(env_val ARGV)" = *"+set com_maxfps 0"* ]]
+[[ "$(env_val ARGV)" = *"+set r_vsync 0"* ]]
+[[ "$(env_val ARGV)" = *"+set r_multiGpu 1"* ]]
+[[ "$(env_val ARGV)" = *"+set in_gpuSync 0"* ]]
+[[ "$(env_val ARGV)" = *"+set r_gpuSync off"* ]]
+[[ "$(env_val ARGV)" = *"+set r_gpuSync2 0"* ]]
+[[ "$(env_val ARGV)" = *"+set r_preloadShaders 1"* ]]
+[[ "$(env_val ARGV)" = *"+set r_aspectRatio auto"* ]]
+reg_has "$SIL_HOME/prefix-steam" 'present.maxFps=160'
+reg_has "$SIL_HOME/prefix-steam" '[Software\\Wine\\AppDefaults\\iw4sp.exe\\DllOverrides]'
+reg_has "$SIL_HOME/prefix-steam" '"d3d9"="builtin"'
+! grep -Fq 'iw4sp.exe' <(grep '^"X87_SIDECAR_PROGRAMS"=' "$SIL_HOME/prefix-steam/user.reg")
+tr -d '\r' < "$sb/games/steam-mw2/players/config.cfg" | grep -Fxq 'seta r_multiGpu "1"'
+tr -d '\r' < "$sb/games/steam-mw2/players/config.cfg" | grep -Fxq 'seta in_gpuSync "0"'
+tr -d '\r' < "$sb/games/steam-mw2/players/config.cfg" | grep -Fxq 'seta r_gpuSync "off"'
+tr -d '\r' < "$sb/games/steam-mw2/players/config.cfg" | grep -Fxq 'seta r_gpuSync2 "0"'
+tr -d '\r' < "$sb/games/steam-mw2/players/config.cfg" | grep -Fxq 'seta r_preloadShaders "1"'
+tr -d '\r' < "$sb/games/steam-mw2/players/config.cfg" | grep -Fxq 'seta r_vsync "0"'
+tr -d '\r' < "$sb/games/steam-mw2/players/config.cfg" | grep -Fxq 'seta r_aspectRatio "auto"'
+tr -d '\r' < "$sb/games/steam-mw2/players/config.cfg" | grep -Fxq 'seta r_aaSamples "4"'
+tr -d '\r' < "$sb/games/steam-mw2/players/config.cfg" | grep -Fxq 'seta r_picmip_manual "0"'
+tr -d '\r' < "$sb/games/steam-mw2/players/config.cfg" | grep -Fxq 'seta r_texFilterAnisoMax "16"'
+[ "$(cat "$SIL_HOME/cache/steam-mw2/sp-mtld3d_shaders.bin")" = "iw4-seed-shaders" ]
+[ ! -e "$sb/games/steam-mw2/mtld3d_shaders.bin" ]
+
+# Steam MW2 MP cross-seeds from Steam MW2 SP's mtld3d_shaders.bin when IW4X cache is absent
+rm -f "$SIL_HOME/cache/iw4/mtld3d_shaders.bin"
+printf 'sp-seed-shaders' > "$SIL_HOME/cache/steam-mw2/sp-mtld3d_shaders.bin"
+STUB_STEAM_EXE=iw4mp.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch steam mw2-mp
+[[ "$(env_val CX_ROOT)" = *"/cache/mtld3d-engine" ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
+[ "$(cat "$SIL_HOME/cache/steam-mw2/mp-mtld3d_shaders.bin")" = "sp-seed-shaders" ]
+
+# STEAM_MW2_D3D9_MTLD3D=0 cleanly falls back to 64-bit DXVK (d3d9=native, no MTLD3D_CONFIG)
+printf 'STEAM_MW2_D3D9_MTLD3D=0\n' >> "$SIL_HOME/settings.conf"
+STUB_STEAM_EXE=iw4sp.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch steam mw2-sp
+[ -z "$(env_val MTLD3D_CONFIG)" ]
+! reg_has "$SIL_HOME/prefix-steam" '"MTLD3D_CONFIG"='
+reg_has "$SIL_HOME/prefix-steam" '"d3d9"="native"'
+sed -i '' '/^STEAM_MW2_D3D9_MTLD3D=/d' "$SIL_HOME/settings.conf"
+
+# 64-bit Steam MW3 (iw5sp.exe / iw5mp.exe) gets Plutonium IW5's mtld3d v0.15.5 path by default,
+# excludes 64-bit iw5sp.exe from X87_SIDECAR_PROGRAMS, cross-seeds across IW5 / SP / MP,
+# writes mtld3d preload/VSync/quality cvars, and falls back to DXVK64 on STEAM_MW3_D3D9_MTLD3D=0.
+mkdir -p "$SIL_HOME/cache/iw5"
+printf 'iw5-seed-shaders' > "$SIL_HOME/cache/iw5/mtld3d_shaders.bin"
+rm -rf "$SIL_HOME/cache/steam-mw3"
+printf 'seta r_fullscreen "1"\r\nseta r_mode "1024x768"\r\nseta r_vsync "1"\r\nseta r_preloadShaders "0"\r\n' > "$sb/games/steam-mw3/players2/config.cfg"
+X87=1 STUB_STEAM_EXE=iw5sp.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch steam mw3-sp
+[[ "$(env_val CX_ROOT)" = *"/cache/mtld3d-engine" ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFrameLatency=2"* ]]
+[[ "$(env_val MTLD3D_CONFIG)" != *"query.flushImmediate=true"* ]]
+[[ "$(env_val ARGV)" = *"+set com_maxfps 0"* ]]
+[[ "$(env_val ARGV)" = *"+set r_vsync 0"* ]]
+[[ "$(env_val ARGV)" = *"+set r_preloadShaders 1"* ]]
+[[ "$(env_val ARGV)" = *"+set r_aspectRatio auto"* ]]
+reg_has "$SIL_HOME/prefix-steam" '[Software\\Wine\\AppDefaults\\iw5sp.exe\\DllOverrides]'
+! grep -Fq 'iw5sp.exe' <(grep '^"X87_SIDECAR_PROGRAMS"=' "$SIL_HOME/prefix-steam/user.reg")
+tr -d '\r' < "$sb/games/steam-mw3/players2/config.cfg" | grep -Fxq 'seta r_preloadShaders "1"'
+tr -d '\r' < "$sb/games/steam-mw3/players2/config.cfg" | grep -Fxq 'seta r_vsync "0"'
+tr -d '\r' < "$sb/games/steam-mw3/players2/config.cfg" | grep -Fxq 'seta r_aspectRatio "auto"'
+tr -d '\r' < "$sb/games/steam-mw3/players2/config.cfg" | grep -Fxq 'seta r_aaSamples "2"'
+tr -d '\r' < "$sb/games/steam-mw3/players2/config.cfg" | grep -Fxq 'seta r_picmip_manual "0"'
+tr -d '\r' < "$sb/games/steam-mw3/players2/config.cfg" | grep -Fxq 'seta r_texFilterAnisoMax "16"'
+[ "$(cat "$SIL_HOME/cache/steam-mw3/sp-mtld3d_shaders.bin")" = "iw5-seed-shaders" ]
+[ ! -e "$sb/games/steam-mw3/mtld3d_shaders.bin" ]
+
+rm -f "$SIL_HOME/cache/iw5/mtld3d_shaders.bin"
+printf 'mw3-sp-seed-shaders' > "$SIL_HOME/cache/steam-mw3/sp-mtld3d_shaders.bin"
+STUB_STEAM_EXE=iw5mp.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch steam mw3-mp
+[[ "$(env_val CX_ROOT)" = *"/cache/mtld3d-engine" ]]
+[[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
+[ "$(cat "$SIL_HOME/cache/steam-mw3/mp-mtld3d_shaders.bin")" = "mw3-sp-seed-shaders" ]
+
+printf 'STEAM_MW3_D3D9_MTLD3D=0\n' >> "$SIL_HOME/settings.conf"
+STUB_STEAM_EXE=iw5sp.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch steam mw3-sp
+[ -z "$(env_val MTLD3D_CONFIG)" ]
+! reg_has "$SIL_HOME/prefix-steam" '"MTLD3D_CONFIG"='
+sed -i '' '/^STEAM_MW3_D3D9_MTLD3D=/d' "$SIL_HOME/settings.conf"
+
 printf 'STEAM_BO1_HIDE_ON_CMDTAB=0\n' >> "$SIL_HOME/settings.conf"
 printf 'seta r_fullscreen "1"\r\nseta r_mode "2560x1440"\r\nseta r_vsync "1"\r\n' > "$sb/games/steam-bo1/players/config.cfg"
 STUB_STEAM_EXE=BlackOps.exe STUB_DW=2560 STUB_DH=1440 STUB_HZ=160 run_launch steam bo1-sp
 [[ "$(env_val MTLD3D_CONFIG)" = *"present.maxFps=160"* ]]
 reg_has "$SIL_HOME/prefix-steam" 'present.maxFps=160'
-[[ "$(env_val ARGV)" = *"+set com_maxfps 0"* && "$(env_val ARGV)" = *"+set r_vsync 0"* ]]
+[[ "$(env_val ARGV)" = *"+set com_maxfps 0"* ]]
+[[ "$(env_val ARGV)" = *"+set r_vsync 0"* ]]
 
 # --- 3F. Negative end-to-end isolation: DXMT (BO2), DXVK (D3D9_MTLD3D=0), WineMetalGL, CoD1 GLDirect+mtld3d & Apple GL ---
 mkdir -p "$plut/t6/players"

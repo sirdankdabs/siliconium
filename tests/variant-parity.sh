@@ -246,15 +246,34 @@ echo "Part 4 (Ghosts framed-windowed CLI safety & t=iw6 parity) passed"
   . "$kit/tools/steam-games.sh"
   . "$kit/tools/steam-mods.sh"
 
-  # 5A. 32-bit Own MW2 under mtld3d writes r_gpuSync=off & clamps MSAA 8 -> 4
-  mw2_dir="$tmp/mw2"
-  mkdir -p "$mw2_dir/players"
-  printf 'seta r_aaSamples "8"\r\n' > "$mw2_dir/players/config.cfg"
-  s_id=mw2 s_kind=iw s_api=d3d9 s_part=sp s_exe=iw4sp.exe mtld3d_active=1 maxfps=160
-  steam_config "$mw2_dir" 2560 1440 160 "$tmp/mw2-marks"
-  tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_gpuSync "off"'
-  tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_gpuSync2 "0"'
-  tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_aaSamples "4"'
+  # 5A. 32-bit & 64-bit MW2 under mtld3d write IW4X-parity cvars, clamp MSAA 8 -> 4,
+  #     apply first-start quality defaults once (without overwriting existing player AA),
+  #     and honor IW_PRELOAD=0 and IW4_VSYNC=1.
+  for mw2_api in d3d9 d3d9x64; do
+    mw2_dir="$tmp/mw2-$mw2_api"
+    mw2_marks="$tmp/mw2-marks-$mw2_api"
+    mkdir -p "$mw2_dir/players"
+    printf 'seta r_aaSamples "8"\r\n' > "$mw2_dir/players/config.cfg"
+    s_id=mw2 s_kind=iw s_api=$mw2_api s_part=sp s_exe=iw4sp.exe mtld3d_active=1 maxfps=160
+    unset IW_PRELOAD IW4_VSYNC STEAM_SCREEN
+    steam_config "$mw2_dir" 2560 1440 160 "$mw2_marks"
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_multiGpu "1"'
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta in_gpuSync "0"'
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_gpuSync "off"'
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_gpuSync2 "0"'
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_preloadShaders "1"'
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_vsync "0"'
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_aspectRatio "auto"'
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_aaSamples "4"'
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_picmip_manual "0"'
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_texFilterAnisoMax "16"'
+    # Subsequent launch preserves player's chosen AA (2x), honors IW_PRELOAD=0 and IW4_VSYNC=1
+    printf 'seta r_aaSamples "2"\r\nseta r_vsync "1"\r\n' > "$mw2_dir/players/config.cfg"
+    IW_PRELOAD=0 IW4_VSYNC=1 steam_config "$mw2_dir" 2560 1440 160 "$mw2_marks"
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_aaSamples "2"'
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_preloadShaders "0"'
+    tr -d '\r' < "$mw2_dir/players/config.cfg" | grep -Fxq 'seta r_vsync "1"'
+  done
 
   # 5B. CoD2 primary borderless zeroes vid_xpos/vid_ypos
   cod2_dir="$tmp/cod2"
@@ -266,7 +285,7 @@ echo "Part 4 (Ghosts framed-windowed CLI safety & t=iw6 parity) passed"
   tr -d '\r' < "$cod2_dir/main/players/P1/config.cfg" | grep -Fxq 'seta vid_xpos "0"'
   tr -d '\r' < "$cod2_dir/main/players/P1/config.cfg" | grep -Fxq 'seta vid_ypos "0"'
 
-  # 5C. WaW DXVK fallback writes r_shaderWarming=1 (and 0 when WAW_WARM=0)
+  # 5C. WaW DXVK fallback writes r_shaderWarming=1 (and 0 when WAW_WARM=0), and steam_args passes +set r_shaderWarming on first launch
   waw_pfx="$tmp/waw-pfx"
   waw_prof="$waw_pfx/drive_c/users/crossover/AppData/Local/Activision/CoDWaW/players/profiles"
   mkdir -p "$waw_prof/Player"
@@ -274,19 +293,50 @@ echo "Part 4 (Ghosts framed-windowed CLI safety & t=iw6 parity) passed"
   printf 'seta r_shaderWarming "0"\r\n' > "$waw_prof/Player/config.cfg"
   WINEPREFIX="$waw_pfx" s_id=waw s_kind=iw s_api=d3d9 s_part=sp s_exe=CoDWaW.exe mtld3d_active=0 maxfps=160
   unset WAW_WARM STEAM_SCREEN
+  steam_args 2560 1440 160 1
+  [[ " ${s_argv[*]} " == *" +set r_shaderWarming 1 "* ]]
+  WAW_WARM=0 steam_args 2560 1440 160 1
+  [[ " ${s_argv[*]} " == *" +set r_shaderWarming 0 "* ]]
   steam_config "$tmp/waw-game" 2560 1440 160 "$tmp/waw-marks"
   tr -d '\r' < "$waw_prof/Player/config.cfg" | grep -Fxq 'seta r_shaderWarming "1"'
   WAW_WARM=0 steam_config "$tmp/waw-game" 2560 1440 160 "$tmp/waw-marks"
   tr -d '\r' < "$waw_prof/Player/config.cfg" | grep -Fxq 'seta r_shaderWarming "0"'
 
-  # 5D. BO1 honors BO1_VSYNC=1 and clamps r_aaSamples 16 -> 4
+  # 5D. BO1 honors BO1_VSYNC=1, clamps r_aaSamples 16 -> 4, and writes r_shaderWarming=0 when BO1_WARM=0 under DXVK
   bo1_dir="$tmp/bo1"
   mkdir -p "$bo1_dir/players"
-  printf 'seta r_vsync "1"\r\nseta r_aaSamples "16"\r\n' > "$bo1_dir/players/config.cfg"
+  printf 'seta r_vsync "1"\r\nseta r_aaSamples "16"\r\nseta r_shaderWarming "1"\r\n' > "$bo1_dir/players/config.cfg"
   s_id=bo1 s_kind=iw s_api=d3d9 s_part=sp s_exe=BlackOps.exe mtld3d_active=1 maxfps=160
   BO1_VSYNC=1 steam_config "$bo1_dir" 2560 1440 160 "$tmp/bo1-marks"
   tr -d '\r' < "$bo1_dir/players/config.cfg" | grep -Fxq 'seta r_vsync "1"'
   tr -d '\r' < "$bo1_dir/players/config.cfg" | grep -Fxq 'seta r_aaSamples "4"'
+  tr -d '\r' < "$bo1_dir/players/config.cfg" | grep -Fxq 'seta r_shaderWarming "0"'
+  printf 'seta r_shaderWarming "1"\r\n' > "$bo1_dir/players/config.cfg"
+  mtld3d_active=0 BO1_WARM=0 steam_config "$bo1_dir" 2560 1440 160 "$tmp/bo1-marks"
+  tr -d '\r' < "$bo1_dir/players/config.cfg" | grep -Fxq 'seta r_shaderWarming "0"'
+
+  # 5D2. 64-bit Steam MW3 under mtld3d writes Plutonium IW5 parity cvars & first-start defaults without clobbering existing AA, and clamps MSAA 8 -> 4
+  mw3_dir="$tmp/mw3"
+  mw3_marks="$tmp/mw3-marks"
+  mkdir -p "$mw3_dir/players2"
+  printf 'seta r_preloadShaders "0"\r\n' > "$mw3_dir/players2/config.cfg"
+  s_id=mw3 s_kind=iw s_api=d3d9x64 s_part=sp s_exe=iw5sp.exe mtld3d_active=1 maxfps=160
+  unset IW_PRELOAD IW5_VSYNC STEAM_SCREEN
+  steam_config "$mw3_dir" 2560 1440 160 "$mw3_marks"
+  tr -d '\r' < "$mw3_dir/players2/config.cfg" | grep -Fxq 'seta r_preloadShaders "1"'
+  tr -d '\r' < "$mw3_dir/players2/config.cfg" | grep -Fxq 'seta r_vsync "0"'
+  tr -d '\r' < "$mw3_dir/players2/config.cfg" | grep -Fxq 'seta r_aspectRatio "auto"'
+  tr -d '\r' < "$mw3_dir/players2/config.cfg" | grep -Fxq 'seta r_aaSamples "2"'
+  tr -d '\r' < "$mw3_dir/players2/config.cfg" | grep -Fxq 'seta r_picmip_manual "0"'
+  tr -d '\r' < "$mw3_dir/players2/config.cfg" | grep -Fxq 'seta r_texFilterAnisoMax "16"'
+  printf 'seta r_aaSamples "4"\r\nseta r_vsync "1"\r\n' > "$mw3_dir/players2/config.cfg"
+  IW_PRELOAD=0 IW5_VSYNC=1 steam_config "$mw3_dir" 2560 1440 160 "$mw3_marks"
+  tr -d '\r' < "$mw3_dir/players2/config.cfg" | grep -Fxq 'seta r_aaSamples "4"'
+  tr -d '\r' < "$mw3_dir/players2/config.cfg" | grep -Fxq 'seta r_preloadShaders "0"'
+  tr -d '\r' < "$mw3_dir/players2/config.cfg" | grep -Fxq 'seta r_vsync "1"'
+  printf 'seta r_aaSamples "8"\r\n' > "$mw3_dir/players2/config.cfg"
+  steam_config "$mw3_dir" 2560 1440 160 "$mw3_marks"
+  tr -d '\r' < "$mw3_dir/players2/config.cfg" | grep -Fxq 'seta r_aaSamples "4"'
 
   # 5E. iw3spmod: case-insensitive Players/, DXVK com_maxfps=0, IW_PRELOAD=0, SKIP_INTRO=0, MSAA_FIX, borderless (0,0)
   iw3_dir="$tmp/cod4"

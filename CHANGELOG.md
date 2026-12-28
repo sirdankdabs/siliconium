@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.7.6
+
+### Modern Warfare 2 (Steam)
+
+- Switched 64-bit Steam MW2 to `mtld3d v0.15.5` by default, matching IW4X (background shader pre-warming, VBlank guard, Cmd+Tab occlusion fix, DXSO float clamp, Smart HiDPI).
+- Fixed maps appearing dark and loading surfaces progressively on first entry by enabling `r_preloadShaders` under `mtld3d`.
+- Enabled `r_multiGpu 1`, `in_gpuSync 0`, `r_gpuSync off`, `r_gpuSync2 0`, `r_vsync 0`, and `r_aspectRatio auto` in both config and command-line arguments (honoring `IW_PRELOAD=0` and `IW4_VSYNC=1`).
+- Added first-start graphics defaults (`r_aaSamples 4`, `r_picmip_manual 0`, `r_texFilterAnisoMax 16`) without overwriting existing profiles.
+- Fixed `mtld3d_shaders.bin` cross-seeding between Campaign, Multiplayer, Own Files, and IW4X.
+- Added the Direct Metal renderer (`mtld3d`) toggle (`STEAM_MW2_D3D9_MTLD3D`) in per-game Settings for DXVK64 fallback.
+
+### Modern Warfare 3 (Steam)
+
+- Switched 64-bit Steam MW3 to `mtld3d v0.15.5` by default, matching Plutonium IW5.
+- Enabled `r_preloadShaders`, `r_vsync 0`, and `r_aspectRatio auto` in both config and command-line arguments (honoring `IW_PRELOAD=0` and `IW5_VSYNC=1`).
+- Added first-start graphics defaults (`r_aaSamples 2`, `r_picmip_manual 0`, `r_texFilterAnisoMax 16`) without overwriting existing profiles.
+- Fixed `mtld3d_shaders.bin` cross-seeding between Campaign, Multiplayer, Own Files, and Plutonium IW5.
+- Added the Direct Metal renderer (`mtld3d`) toggle (`STEAM_MW3_D3D9_MTLD3D`) in per-game Settings for DXVK64 fallback.
+
+### Black Ops (Steam)
+
+- Fixed `BO1_WARM=0` not writing `r_shaderWarming 0` under DXVK fallback.
+- Added `+set r_vsync 0` on the command line when frame-capped (honoring `BO1_VSYNC=1`).
+
+### World at War (Steam)
+
+- Added `+set r_shaderWarming` on the command line so the first launch warms shaders before the profile is created (honoring `WAW_WARM=0`).
+
 ## 1.7.5
 
 ### Modern Warfare 2 Enhanced (Steam)

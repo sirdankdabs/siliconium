@@ -1025,6 +1025,15 @@ struct CatalogTests {
                 precondition(SteamTitle.launchFix("mw2", mode, fix: fix) == fix)
             }
         }
+        for id in ["mw2", "mw3"] {
+            let pfx = "STEAM_\(id.uppercased())_"
+            let steamPatches = SteamTitlePatch.forTitle(id, isOffline: false)
+            let ownPatches = SteamTitlePatch.forTitle(id, isOffline: true)
+            precondition(steamPatches.contains(where: { $0.key == "\(pfx)D3D9_MTLD3D" && $0.fallbackKey == "D3D9_MTLD3D" && $0.defaultOn }))
+            precondition(!steamPatches.contains(where: { $0.key == "\(pfx)X87" }))
+            precondition(ownPatches.contains(where: { $0.key == "\(pfx)D3D9_MTLD3D" && $0.fallbackKey == "D3D9_MTLD3D" && $0.defaultOn }))
+            precondition(ownPatches.contains(where: { $0.key == "\(pfx)X87" }))
+        }
         var keys = Set<String>()
         func row(_ source: String, _ title: String, _ mode: String, _ exe: String,
                  _ options: [String] = []) {

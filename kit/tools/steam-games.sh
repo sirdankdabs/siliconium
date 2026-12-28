@@ -309,12 +309,43 @@ steam_args() {   # <width> <height> <hz> <first run: 1|0>
       fi
       case "$s_exe" in iw4sp.exe|iw4mp.exe|iw5sp.exe|iw5mp.exe)
         if [ "${SKIP_INTRO:-1}" != 0 ]; then s_argv+=(+set intro 0); else s_argv+=(+set intro 1); fi ;; esac
+      # Modern Warfare 2 (Steam & "Your Own Game Files"): match IW4X's mtld3d
+      # graphics, sync, shader preload, aspect ratio, and first-start defaults
+      # on the command line too (in addition to steam_config).
+      if [ "$s_id" = mw2 ]; then
+        [ "${STEAM_SCREEN:-1}" != 0 ] && s_argv+=(+set r_aspectRatio auto)
+        [ "${IW4_VSYNC:-0}" != 1 ] && s_argv+=(+set r_vsync 0)
+        if [ "${mtld3d_active:-0}" = 1 ]; then
+          s_argv+=(+set r_multiGpu 1 +set in_gpuSync 0 +set r_gpuSync off +set r_gpuSync2 0)
+          if [ "${IW_PRELOAD:-1}" != 0 ]; then s_argv+=(+set r_preloadShaders 1); else s_argv+=(+set r_preloadShaders 0); fi
+        fi
+        if [ "$first" = 1 ]; then
+          s_argv+=(+set r_aaSamples 4 +set r_picmip_manual 0 +set r_texFilterAnisoMax 16)
+        fi
+      fi
+      # Modern Warfare 3 (Steam & "Your Own Game Files"): match Plutonium IW5's
+      # mtld3d graphics, preload, VSync, aspect ratio, and first-start defaults
+      # on the command line too (in addition to steam_config).
+      if [ "$s_id" = mw3 ]; then
+        [ "${STEAM_SCREEN:-1}" != 0 ] && s_argv+=(+set r_aspectRatio auto)
+        [ "${IW5_VSYNC:-0}" != 1 ] && s_argv+=(+set r_vsync 0)
+        if [ "${mtld3d_active:-0}" = 1 ]; then
+          if [ "${IW_PRELOAD:-1}" != 0 ]; then s_argv+=(+set r_preloadShaders 1); else s_argv+=(+set r_preloadShaders 0); fi
+        fi
+        if [ "$first" = 1 ]; then
+          s_argv+=(+set r_aaSamples 2 +set r_picmip_manual 0 +set r_texFilterAnisoMax 16)
+        fi
+      fi
+      if [ "$s_id" = bo1 ]; then
+        [ "${maxfps:-0}" != 0 ] && [ "${BO1_VSYNC:-0}" != 1 ] && s_argv+=(+set r_vsync 0)
+      fi
       # World at War (Steam & "Your Own Game Files"): apply verified Apple
       # Silicon mtld3d/mouse/quality defaults on the command line too so even
       # the very first launch (before an AppData profile exists) gets smooth
       # frame pacing, raw-like mouse input, and crisp textures.
       if [ "$s_id" = waw ]; then
         s_argv+=(+set r_aspectRatio auto +set m_filter 0 +set cl_mouseAccel 0)
+        if [ "${WAW_WARM:-1}" != 0 ]; then s_argv+=(+set r_shaderWarming 1); else s_argv+=(+set r_shaderWarming 0); fi
         if [ "${WAW_PERF_TUNE:-1}" != 0 ]; then
           s_argv+=(+set snd_losOcclusion 0)
         fi
@@ -1014,6 +1045,11 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
     if [ ! -f "$m" ]; then
       iw_pairs+=(com_recommendedSet=1)
       [ "${STEAM_SCREEN:-1}" != 0 ] && [ -n "$w" ] && [ -n "$h" ] && iw_pairs+=("r_mode=${w}x$h")
+      if [ "$s_id" = mw2 ]; then
+        iw_pairs+=(r_aaSamples=4 r_picmip_manual=0 r_texFilterAnisoMax=16)
+      elif [ "$s_id" = mw3 ]; then
+        iw_pairs+=(r_aaSamples=2 r_picmip_manual=0 r_texFilterAnisoMax=16)
+      fi
       : > "$m"
     fi
     if [ "$s_id" = bo1 ]; then
@@ -1054,8 +1090,12 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
     # Modern Warfare 2 and 3 (and CoD4 under mtld3d): no vsync, let the
     # frame cap / mtld3d present.maxFps pace frames cleanly without FIFO stalls.
     case "$s_id" in
-      mw2) iw_pairs+=(r_vsync=0) ;;
-      mw3) [ "${IW5_VSYNC:-0}" != 1 ] && iw_pairs+=(r_vsync=0) ;;
+      mw2)
+        [ "${IW4_VSYNC:-0}" != 1 ] && iw_pairs+=(r_vsync=0)
+        [ "${STEAM_SCREEN:-1}" != 0 ] && iw_pairs+=(r_aspectRatio=auto) ;;
+      mw3)
+        [ "${IW5_VSYNC:-0}" != 1 ] && iw_pairs+=(r_vsync=0)
+        [ "${STEAM_SCREEN:-1}" != 0 ] && iw_pairs+=(r_aspectRatio=auto) ;;
       cod4) [ "${mtld3d_active:-0}" = 1 ] && [ "${maxfps:-0}" != 0 ] && iw_pairs+=(r_vsync=0) ;;
     esac
     if [ "$s_id" = waw ]; then
@@ -1133,6 +1173,8 @@ steam_config() {   # <game folder> <width> <height> <hz> <marker dir>
         iw_pairs+=(r_shaderWarming=0)
       elif [ "${BO1_WARM:-1}" != 0 ]; then
         iw_pairs+=(r_shaderWarming=1)
+      else
+        iw_pairs+=(r_shaderWarming=0)
       fi
     fi
     # Borderless Fullscreen on primary monitor (r_monitor unset or 0): zero

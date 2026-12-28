@@ -2640,9 +2640,8 @@ struct SteamTitlePatch: Identifiable {
             list.append(contentsOf: [rumbleFix, cursorFix, asyncShaders, shaderCache])
             return list
         case "mw2", "mw3":
-            var list: [SteamTitlePatch] = []
+            var list: [SteamTitlePatch] = [mtld3d]
             if isOffline {
-                list.append(mtld3d)
                 list.append(x87)
             }
             list.append(contentsOf: [screen, displayMode, hideCmdTab, skipIntro, cursorFix, controllerMap, rumbleFix, asyncShaders, shaderCache])

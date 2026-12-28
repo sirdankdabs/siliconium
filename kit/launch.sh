@@ -1013,8 +1013,8 @@ case "$game:$mode" in
   # chosen by the player, started directly without Steam with the same
   # Siliconium patches as Plutonium and the Steam Library). Auto-detects 32-bit
   # vs 64-bit PE binaries for retail MW2/MW3 so 32-bit copies automatically use
-  # mtld3d (D3D9 -> Metal) + Smart HiDPI + x87sidecar, while 64-bit copies keep
-  # 64-bit DXVK.
+  # mtld3d (D3D9 -> Metal) + Smart HiDPI + x87sidecar, while 64-bit MW2 & MW3
+  # also use mtld3d + Smart HiDPI by default (without 32-bit x87sidecar).
   own:*)
     . "$kit/tools/steam-games.sh"
     s_id=${mode%-*} s_part=${mode#*-}
@@ -1650,9 +1650,16 @@ if [ "$wmgl_active" = 0 ] && on D3D9_MTLD3D && [ "${macos_major:-15}" -ge 15 ] 2
       # with *_GLDIRECT=0).
       steam_gldirect && mtld3d_active=1 ;;
     steam:mw2|steam:mw3)
-      # 32-bit retail/offline MW2 & MW3 use the verified IW4/IW5 mtld3d D3D9 path;
-      # 64-bit Steam copies keep verified DXVK64 defaults unless D3D9_MTLD3D=2.
-      if [ "${s_api:-}" = d3d9 ] || [ "${D3D9_MTLD3D:-1}" = 2 ]; then mtld3d_active=1; fi ;;
+      # Both 64-bit Steam and 32-bit retail/offline MW2 & MW3 use IW4X/IW5's
+      # patched mtld3d v0.15.5 D3D9 -> Metal path (bg shader pre-warming,
+      # VBlank guard, Cmd+Tab occlusion fix, DXSO float clamp, Smart HiDPI,
+      # r_preloadShaders). D3D9_MTLD3D=0 / STEAM_MW{2,3}_D3D9_MTLD3D=0 falls
+      # back to DXVK64.
+      if [ "${s_api:-}" = d3d9 ] ||
+         { [ "${s_api:-}" = d3d9x64 ] && [ -f "$kit/payload/mtld3d/x86_64-windows/d3d9.dll" ] &&
+           [ -f "$kit/payload/mtld3d/x86_64-windows/mtld3d.dll" ]; }; then
+        mtld3d_active=1
+      fi ;;
   esac
 fi
 # displaymode's SIL_KEEP_UNSCALED for KEEP_HIDPI (0, 1 = Smart HiDPI default, 2):
@@ -3069,6 +3076,8 @@ prepare_mtld3d_engine() {
     "$src/x86_64-windows/mtld3d.dll" 2>/dev/null | tr '\n' ';')
   if [ -x "$persist/lib/wine/x86_64-unix/wine" ] &&
      [ -f "$persist/lib/wine/x86_64-unix/mtld3d.so" ] &&
+     [ -f "$persist/lib/wine/x86_64-windows/d3d9.dll" ] &&
+     [ -f "$persist/lib/wine/x86_64-windows/mtld3d.dll" ] &&
      [ "$(cat "$persist/.sil-stamp" 2>/dev/null)" = "$sig" ]; then
     mtld3d_engine=$persist
     return 0
@@ -3920,6 +3929,7 @@ if [ "$t" = steam ]; then
   [ "$ctl_pad_mode" = map ] && ! on CONTROLLER_MAP && ctl_pad_mode=map-off
   declare -F sil_log_controller_preflight >/dev/null 2>&1 && sil_log_controller_preflight "$log" "$ctl_pad_mode" "${m_mod:-none}"
   [ "$wmgl_active" = 1 ] && printf '%s\n' "Siliconium: WineMetalGL 4.9.1 active (direct OpenGL -> Metal${wmgl_gamma_file:+, GPU gamma LUT})" >> "$log"
+  [ "$mtld3d_active" = 1 ] && [ -n "${mtld3d_engine:-}" ] && printf '%s\n' "Siliconium: mtld3d v0.15.5 active (direct Direct3D 9 -> Metal, api=$s_api)" >> "$log"
   [ -n "${c1p_ver:-}" ] && printf '%s\n' "Siliconium: COD1Plus $c1p_ver active (APFS clone: $dir)" >> "$log"
   if [ "${m_mod:-}" = t7patch ]; then
     printf 'Siliconium: T7 Patch %s prepared for %s\n' "$(awk 'NR==1 {print $2}' "$m_store/t7patch/files/t7patch.files")" "$s_exe" >> "$log"
@@ -4259,8 +4269,8 @@ PY
           cod4) mtld3d_seeds=("$home/cache/steam-cod4/sp-mtld3d_shaders.bin" "$home/cache/steam-cod4/mp-mtld3d_shaders.bin" "$home/cache/steam-cod4/cod4x-mtld3d_shaders.bin" "$home/cache/own-cod4/"{sp,mp}-mtld3d_shaders.bin) ;;
           waw)  mtld3d_seeds=("$home/cache/t4/mtld3d_shaders.bin" "$home/cache/steam-waw/sp-mtld3d_shaders.bin" "$home/cache/steam-waw/mp-mtld3d_shaders.bin" "$home/cache/own-waw/"{sp,mp}-mtld3d_shaders.bin) ;;
           bo1)  mtld3d_seeds=("$home/cache/bo1/mtld3d_shaders.bin" "$home/cache/bo1-mp/mtld3d_shaders.bin" "$home/cache/steam-bo1/sp-mtld3d_shaders.bin" "$home/cache/steam-bo1/mp-mtld3d_shaders.bin") ;;
-          mw2)  mtld3d_seeds=("$home/cache/iw4/mtld3d_shaders.bin" "$home/cache/steam-mw2/$s_part-mtld3d_shaders.bin" "$home/cache/own-mw2/"{sp,mp}-mtld3d_shaders.bin) ;;
-          mw3)  mtld3d_seeds=("$home/cache/iw5/mtld3d_shaders.bin" "$home/cache/steam-mw3/$s_part-mtld3d_shaders.bin" "$home/cache/own-mw3/"{sp,mp}-mtld3d_shaders.bin) ;;
+          mw2)  mtld3d_seeds=("$home/cache/iw4/mtld3d_shaders.bin" "$home/cache/steam-mw2/"{sp,mp}-mtld3d_shaders.bin "$home/cache/own-mw2/"{sp,mp}-mtld3d_shaders.bin) ;;
+          mw3)  mtld3d_seeds=("$home/cache/iw5/mtld3d_shaders.bin" "$home/cache/steam-mw3/"{sp,mp}-mtld3d_shaders.bin "$home/cache/own-mw3/"{sp,mp}-mtld3d_shaders.bin) ;;
         esac
         for mtld3d_seed in ${mtld3d_seeds[@]+"${mtld3d_seeds[@]}"}; do
           if [ "$mtld3d_seed" != "$mtld3d_target" ] && [ -s "$mtld3d_seed" ]; then
@@ -5485,7 +5495,7 @@ if [ -n "$mtld3d_engine" ]; then
       case "$t" in
         t4)  plut_mtld3d_seeds=("$home/cache/steam-waw/sp-mtld3d_shaders.bin" "$home/cache/steam-waw/mp-mtld3d_shaders.bin" "$home/cache/own-waw/"{sp,mp}-mtld3d_shaders.bin) ;;
         t5)  plut_mtld3d_seeds=("$home/cache/bo1/mtld3d_shaders.bin" "$home/cache/steam-bo1/sp-mtld3d_shaders.bin" "$home/cache/steam-bo1/mp-mtld3d_shaders.bin") ;;
-        iw5) plut_mtld3d_seeds=("$home/cache/own-mw3/"{sp,mp}-mtld3d_shaders.bin "$home/cache/steam-mw3/mp-mtld3d_shaders.bin") ;;
+        iw5) plut_mtld3d_seeds=("$home/cache/own-mw3/"{sp,mp}-mtld3d_shaders.bin "$home/cache/steam-mw3/"{sp,mp}-mtld3d_shaders.bin) ;;
       esac
       for plut_seed in "${plut_mtld3d_seeds[@]}"; do
         if [ "$plut_seed" != "$dxvk_cache/mtld3d_shaders.bin" ] && [ -s "$plut_seed" ]; then
