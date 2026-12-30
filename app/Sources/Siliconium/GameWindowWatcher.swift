@@ -467,6 +467,13 @@ enum Paths {
     static var plutonium: URL {
         prefix.appendingPathComponent("drive_c/users/crossover/AppData/Local/Plutonium")
     }
+    static func plutoniumModsFolder(for game: Game) -> URL? {
+        guard let plutoID = game.plutoniumID else { return nil }
+        return plutonium
+            .appendingPathComponent("storage", isDirectory: true)
+            .appendingPathComponent(plutoID, isDirectory: true)
+            .appendingPathComponent("mods", isDirectory: true)
+    }
     /// The Mac path a Windows path of the main prefix stands for. Folders whose
     /// names Windows cannot use (a trailing space, as in "CoD ") are given a
     /// drive letter by kit/tools/winpath.sh, so this follows dosdevices.

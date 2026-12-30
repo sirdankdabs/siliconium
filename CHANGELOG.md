@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.7.10
+
+### Plutonium Mods
+
+- Added a built-in Mods browser for World at War, Black Ops, Black Ops II, and Modern Warfare 3 to download, install, and remove mods directly from Siliconium.
+- Added popular community mods (BO2 and BO1 Reimagined, T6 Quality of Life, WaW Zombies Remastered, Any-Player Easter Eggs, Grief Promod, Bot Warfare, and Ashes of the Damned).
+- Moved Zombies Declassified into the Black Ops II Mods browser with live progress and cancel support.
+- Added a Mods Folder button for every Plutonium game to open its mods folder in Finder.
+- Added Import ZIP to install downloaded mods and custom maps automatically.
+
 ## 1.7.9
 
 ### Modern Warfare 4 (2026)

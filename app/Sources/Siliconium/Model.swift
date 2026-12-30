@@ -323,6 +323,18 @@ final class AppState: ObservableObject {
     @Published var zd: [String: String] = [:]    // zombies-declassified.sh status: installed, latest
     @Published var bw: [Game: [String: String]] = [:] // bot-warfare.sh status per game (.cod4x, .iw4)
     @Published var settingsGame: Game?           // the settings panel shown over the window
+    @Published var plutoniumModsGame: Game?      // the Plutonium Mod Browser sheet shown over the window
+    @Published var plutoniumModProgress: PlutoniumModInstallProgress?
+    @Published var plutoniumModError: String?
+    @Published var installedPlutoniumMods: [String: [InstalledPlutoniumMod]] = [:]
+    @Published var plutoniumModCatalog: [PlutoniumModEntry] = PlutoniumModCatalog.loadCachedOrBuiltIn()
+    @Published var plutoniumCatalogRefreshing = false
+    @Published var zdProgress: String?
+    private var plutoniumModTask: Task<Void, Never>?
+    private var plutoniumCatalogLastFetch: Date?
+    private var zdProcess: Process?
+    private var zdUserCancelled = false
+    private var zdLastError: String?
     @Published var steamSettingsTarget: SteamSettingsTarget?  // per-game settings panel for Steam / Offline titles
     @Published var showMW4TexturesSheet = false
     @Published var mw4TexturesInspection: MW4TexturesInspection?
@@ -5926,9 +5938,100 @@ final class AppState: ObservableObject {
     var zdInstalled: String? { (zd["installed"] ?? "").isEmpty ? nil : zd["installed"] }
     var zdLatest: String? { (zd["latest"] ?? "").isEmpty ? nil : zd["latest"] }
     func zombiesDeclassified(_ action: String) {
-        let titles = ["install": "Installing Zombies Declassified", "verify": "Checking Zombies Declassified",
-                      "remove": "Removing Zombies Declassified"]
-        runScript("zombies-declassified.sh", [action], title: titles[action]) { [weak self] in self?.refreshZD() }
+        guard zdProcess == nil, plutoniumModTask == nil else { return }
+        guard running != .bo2 else {
+            plutoniumModError = "Close Black Ops II before modifying Zombies Declassified."
+            return
+        }
+        let titles = ["install": "Installing Zombies Declassified…", "verify": "Checking Zombies Declassified…",
+                      "remove": "Removing Zombies Declassified…"]
+        let doneToasts = ["install": "Zombies Declassified installed.", "verify": "All Zombies Declassified files verified.",
+                          "remove": "Removed Zombies Declassified."]
+        let title = titles[action] ?? "Working on Zombies Declassified…"
+        plutoniumModError = nil
+        zdUserCancelled = false
+        zdLastError = nil
+        zdProgress = title
+        logStore.append("— \(title)")
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = [Paths.kit.appendingPathComponent("zombies-declassified.sh").path, action]
+        p.environment = Paths.processEnvironment()
+        p.qualityOfService = .userInitiated
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        zdProcess = p
+
+        let lineBuf = LineStreamBuffer()
+        let handleChunk: @Sendable ([String]) -> Void = { [weak self] lines in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for line in lines {
+                    self.logStore.append(line)
+                    if line.hasPrefix("==> ") {
+                        self.zdProgress = String(line.dropFirst(4))
+                    } else if line.hasPrefix("ERROR: ") {
+                        self.zdLastError = String(line.dropFirst(7))
+                    }
+                }
+            }
+        }
+        pipe.fileHandleForReading.readabilityHandler = { h in
+            let data = h.availableData
+            if data.isEmpty { h.readabilityHandler = nil; return }
+            let lines = lineBuf.append(data)
+            if !lines.isEmpty { handleChunk(lines) }
+        }
+        p.terminationHandler = { [weak self] proc in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            let tail = lineBuf.finish()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for line in tail {
+                    self.logStore.append(line)
+                    if line.hasPrefix("ERROR: ") {
+                        self.zdLastError = String(line.dropFirst(7))
+                    }
+                }
+                let cancelled = self.zdUserCancelled
+                let errMsg = self.zdLastError
+                self.zdProcess = nil
+                self.zdProgress = nil
+                self.zdUserCancelled = false
+                self.zdLastError = nil
+                self.refreshZD()
+                if cancelled {
+                    self.showToast("Cancelled Zombies Declassified.")
+                } else if proc.terminationStatus == 0 {
+                    self.showToast(doneToasts[action] ?? "Zombies Declassified updated.")
+                } else {
+                    self.plutoniumModError = errMsg ?? "Zombies Declassified failed (exit \(proc.terminationStatus))."
+                }
+            }
+        }
+        do {
+            try p.run()
+        } catch {
+            zdProcess = nil
+            zdProgress = nil
+            plutoniumModError = "Could not start Zombies Declassified installer: \(error.localizedDescription)"
+        }
+    }
+
+    func cancelZombiesDeclassified() {
+        guard let proc = zdProcess else { return }
+        zdUserCancelled = true
+        if proc.isRunning {
+            let pid = proc.processIdentifier
+            let pkill = Process()
+            pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            pkill.arguments = ["-TERM", "-P", "\(pid)"]
+            try? pkill.run()
+            pkill.waitUntilExit()
+            proc.terminate()
+        }
     }
     func refreshZD() {
         Task.detached {
@@ -6135,6 +6238,188 @@ final class AppState: ObservableObject {
     /// Check Plutonium's official CDN manifest and install any updated client files.
     func updatePlutonium() {
         runScript("setup-prefix.sh", ["update-plutonium"], title: "Checking Plutonium for updates")
+    }
+
+    /// Open a Plutonium game's mods folder in Finder, creating it inside the shared prefix if needed.
+    func openPlutoniumModsFolder(for game: Game) {
+        guard prefixReady, let modsURL = Paths.plutoniumModsFolder(for: game) else { return }
+        do {
+            try FileManager.default.createDirectory(at: modsURL, withIntermediateDirectories: true)
+        } catch {
+            showToast("Could not open \(game.title) mods folder: \(error.localizedDescription)")
+            return
+        }
+        if !NSWorkspace.shared.open(modsURL) {
+            showToast("Could not open \(game.title) mods folder.")
+        }
+    }
+
+    func openPlutoniumMods(for game: Game) {
+        guard game.usesPlutonium else { return }
+        plutoniumModError = nil
+        refreshPlutoniumMods(for: game)
+        plutoniumModsGame = game
+        refreshRemotePlutoniumCatalog(force: false)
+    }
+
+    func refreshRemotePlutoniumCatalog(force: Bool = true) {
+        if !force, let last = plutoniumCatalogLastFetch, Date().timeIntervalSince(last) < 300 {
+            return
+        }
+        guard !plutoniumCatalogRefreshing else { return }
+        plutoniumCatalogRefreshing = true
+        Task { @MainActor [weak self] in
+            defer { self?.plutoniumCatalogRefreshing = false }
+            do {
+                let fetched = try await PlutoniumModCatalog.fetchRemote()
+                self?.plutoniumModCatalog = fetched
+                self?.plutoniumCatalogLastFetch = Date()
+                if force {
+                    self?.showToast("Mod catalog updated (\(fetched.count) mods).")
+                }
+            } catch {
+                // Silent fallback to cached/built-in catalog on automatic background refresh.
+                if force {
+                    self?.showToast("Using built-in mod catalog (could not reach GitHub).")
+                }
+            }
+        }
+    }
+
+    func refreshPlutoniumMods(for game: Game) {
+        guard let pid = game.plutoniumID else { return }
+        let manifest = PlutoniumModInstaller.loadManifest(for: game)
+        installedPlutoniumMods[pid] = manifest.mods
+    }
+
+    func installedMods(for game: Game) -> [InstalledPlutoniumMod] {
+        guard let pid = game.plutoniumID else { return [] }
+        return installedPlutoniumMods[pid] ?? []
+    }
+
+    func installPlutoniumMod(_ entry: PlutoniumModEntry, for game: Game) {
+        guard prefixReady, let storageRoot = PlutoniumModInstaller.storageRoot(for: game) else {
+            plutoniumModError = "Set up Plutonium first before installing mods."
+            return
+        }
+        guard running != game else {
+            plutoniumModError = "Close \(game.title) before installing mods."
+            return
+        }
+        guard plutoniumModTask == nil, zdProcess == nil else { return }
+        plutoniumModError = nil
+        plutoniumModProgress = PlutoniumModInstallProgress(
+            modID: entry.id, modName: entry.name, stage: "Starting download…", bytesDownloaded: 0, bytesTotal: 0
+        )
+
+        plutoniumModTask = Task { @MainActor [weak self] in
+            defer {
+                self?.plutoniumModTask = nil
+                self?.plutoniumModProgress = nil
+            }
+            do {
+                let installed = try await PlutoniumModInstaller.downloadAndInstall(
+                    entry: entry,
+                    storageRoot: storageRoot
+                ) { [weak self] prog in
+                    Task { @MainActor in
+                        self?.plutoniumModProgress = prog
+                    }
+                }
+                self?.refreshPlutoniumMods(for: game)
+                self?.showToast("Installed \(installed.name).")
+            } catch is CancellationError {
+                self?.showToast("Cancelled \(entry.name) download.")
+            } catch {
+                self?.plutoniumModError = error.localizedDescription
+            }
+        }
+    }
+
+    func cancelPlutoniumModInstall() {
+        plutoniumModTask?.cancel()
+        plutoniumModTask = nil
+        plutoniumModProgress = nil
+    }
+
+    /// Cancel a running non-game script task (e.g. Zombies Declassified install/verify) without killing any running game.
+    func cancelActiveSetupTask() {
+        guard running == nil, progress != nil else { return }
+        progress = nil
+        userStoppedTask = task
+        if let proc = task, proc.isRunning {
+            let pid = proc.processIdentifier
+            // Also terminate child processes (e.g. python3 running zdinstall.py) so downloads stop immediately.
+            let pkill = Process()
+            pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            pkill.arguments = ["-TERM", "-P", "\(pid)"]
+            try? pkill.run()
+            pkill.waitUntilExit()
+            proc.terminate()
+        }
+    }
+
+    func uninstallPlutoniumMod(_ mod: InstalledPlutoniumMod, for game: Game) {
+        guard let storageRoot = PlutoniumModInstaller.storageRoot(for: game) else { return }
+        guard running != game else {
+            plutoniumModError = "Close \(game.title) before removing mods."
+            return
+        }
+        guard plutoniumModTask == nil, zdProcess == nil else { return }
+        plutoniumModError = nil
+        do {
+            try PlutoniumModInstaller.uninstall(modID: mod.id, storageRoot: storageRoot)
+            refreshPlutoniumMods(for: game)
+            showToast("Removed \(mod.name).")
+        } catch {
+            plutoniumModError = "Could not remove \(mod.name): \(error.localizedDescription)"
+        }
+    }
+
+    func importPlutoniumModZip(for game: Game) {
+        guard prefixReady, let storageRoot = PlutoniumModInstaller.storageRoot(for: game) else {
+            plutoniumModError = "Set up Plutonium first before importing mods."
+            return
+        }
+        guard running != game else {
+            plutoniumModError = "Close \(game.title) before importing mods."
+            return
+        }
+        guard plutoniumModTask == nil, zdProcess == nil else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Import \(game.title) Mod ZIP"
+        panel.message = "Choose a downloaded mod .zip (e.g. Ashes of the Damned, UGX-Mods, or Plutonium Forum)."
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.zip]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard plutoniumModTask == nil, zdProcess == nil, running != game else { return }
+
+        plutoniumModError = nil
+        plutoniumModProgress = PlutoniumModInstallProgress(
+            modID: "local-import",
+            modName: url.deletingPathExtension().lastPathComponent,
+            stage: "Extracting & verifying ZIP…",
+            bytesDownloaded: 0,
+            bytesTotal: 0
+        )
+
+        plutoniumModTask = Task { @MainActor [weak self] in
+            defer {
+                self?.plutoniumModTask = nil
+                self?.plutoniumModProgress = nil
+            }
+            do {
+                let installed = try await Task.detached(priority: .userInitiated) {
+                    try PlutoniumModInstaller.importLocalZip(archiveURL: url, game: game, storageRoot: storageRoot)
+                }.value
+                self?.refreshPlutoniumMods(for: game)
+                self?.showToast("Imported \(installed.name).")
+            } catch {
+                self?.plutoniumModError = error.localizedDescription
+            }
+        }
     }
 
     nonisolated static let sponsorURL = URL(string: "https://github.com/sponsors/sirdankdabs")!

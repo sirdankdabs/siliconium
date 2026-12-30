@@ -97,9 +97,6 @@ struct PlutoniumLauncherView: View {
                 VStack(spacing: 8) {
                     ForEach(Game.plutoniumGames) { game in
                         PlutoniumGameRow(game: game, plutoniumReady: plutoniumReady)
-                        if game == .bo2 && state.isReady(.bo2) {
-                            DeclassifiedCard(fullWidth: true)
-                        }
                     }
                 }
                 .padding(.bottom, 32)
@@ -107,6 +104,10 @@ struct PlutoniumLauncherView: View {
         }
         .sheet(isPresented: $state.showMW3DownloadSheet) {
             MW3DownloadSheet()
+                .environmentObject(state)
+        }
+        .sheet(item: $state.plutoniumModsGame) { game in
+            PlutoniumModsView(game: game)
                 .environmentObject(state)
         }
         .confirmationDialog("Remove Plutonium setup?", isPresented: $confirmRemoveAll) {
@@ -260,6 +261,20 @@ struct PlutoniumGameRow: View {
                     .disabled(!canPlay)
                 }
             }
+            Button { state.openPlutoniumMods(for: game) } label: {
+                Label("Mods", systemImage: "shippingbox")
+            }
+            .buttonStyle(.bordered)
+            .disabled(!state.prefixReady)
+            .accessibilityLabel("Browse and install mods for \(game.title)")
+            .help("Browse, install, or import \(game.title) mods for Plutonium.")
+            Button { state.openPlutoniumModsFolder(for: game) } label: {
+                Label("Mods Folder", systemImage: "folder")
+            }
+            .buttonStyle(.bordered)
+            .disabled(!state.prefixReady)
+            .accessibilityLabel("Open \(game.title) mods folder")
+            .help("Open \(game.title)'s Plutonium mods folder in Finder.")
             Button { state.settingsGame = game } label: {
                 Image(systemName: "slider.horizontal.3")
             }

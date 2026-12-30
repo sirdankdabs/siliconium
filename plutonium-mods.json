@@ -1,0 +1,221 @@
+{
+  "schemaVersion": 1,
+  "mods": [
+    {
+      "id": "t6-bo2-reimagined",
+      "gameID": "t6",
+      "name": "BO2 Zombies Reimagined",
+      "author": "Jbleezy",
+      "version": "v1.3.4",
+      "category": "Overhaul",
+      "summary": "The flagship Black Ops II Zombies gameplay overhaul: rebalanced weapons and perks, improved solo/co-op flow, custom HUD icons, and map-wide mechanics refinements.",
+      "howToPlay": "Launch Black Ops II (Zombies) → Mods → BO2 Zombies Reimagined.",
+      "sizeText": "360 KB",
+      "featured": true,
+      "downloadURL": "https://github.com/Jbleezy/BO2-Reimagined/releases/download/v1.3.4/BO2-Reimagined.zip",
+      "sourceURL": "https://github.com/Jbleezy/BO2-Reimagined",
+      "installRule": {
+        "type": "wrapIntoModFolder",
+        "targetFolderName": "bo2_reimagined",
+        "displayName": "BO2 Zombies Reimagined"
+      },
+      "tags": ["Zombies", "Overhaul", "Solo", "Co-op"]
+    },
+    {
+      "id": "t6-qol-overhaul",
+      "gameID": "t6",
+      "name": "T6 Zombies Quality of Life + HD Textures",
+      "author": "DavidHiFi",
+      "version": "v2.20.1",
+      "category": "QoL & Fixes",
+      "summary": "Major BO2 Zombies overhaul with Wunderfizz on classic maps, customizable perk limits, extra wonder weapons, persistent bug fixes, and bundled HD textures.",
+      "howToPlay": "Launch Black Ops II (Zombies) → Mods → Quality Of Life.",
+      "sizeText": "546 MB",
+      "featured": true,
+      "downloadURL": "https://github.com/DavidHiFi/T6-QoL/releases/download/v2.20.1/Quality.Of.Life.Mod.T6.ZM.2.20.1.zip",
+      "sourceURL": "https://github.com/DavidHiFi/T6-QoL",
+      "installRule": {
+        "type": "modSubfolder",
+        "sourceMatch": "zm_qol",
+        "targetFolderName": "zm_qol"
+      },
+      "tags": ["Zombies", "QoL", "HD Textures", "Wunderfizz"]
+    },
+    {
+      "id": "t6-any-player-ee",
+      "gameID": "t6",
+      "name": "Any-Player Easter Eggs",
+      "author": "Hadi77KSA",
+      "version": "v2.6.2",
+      "category": "QoL & Fixes",
+      "summary": "Complete the TranZit, Die Rise, and Buried main Easter Eggs solo or with 2–3 players, built to speedrunning community standards with optional Nav Table auto-build.",
+      "howToPlay": "Launch Black Ops II (Zombies) → Mods → Any Player Easter Egg.",
+      "sizeText": "11 KB",
+      "featured": false,
+      "downloadURL": "https://github.com/Hadi77KSA/Plutonium-T6-Any-Player-EE-Scripts/releases/download/v2.6.2/release.zip",
+      "sourceURL": "https://github.com/Hadi77KSA/Plutonium-T6-Any-Player-EE-Scripts",
+      "installRule": {
+        "type": "modSubfolder",
+        "sourceMatch": "zm_any_player_ee",
+        "targetFolderName": "zm_any_player_ee"
+      },
+      "tags": ["Zombies", "Solo EE", "TranZit", "Die Rise", "Buried"]
+    },
+    {
+      "id": "t6-grief-promod",
+      "gameID": "t6",
+      "name": "Grief Promod",
+      "author": "JezuzLizard",
+      "version": "v2.0",
+      "category": "Gamemode",
+      "summary": "Competitive Zombies Grief overhaul with balanced spawn rules, custom weapon restrictions, and expanded map support across Mob of the Dead, Buried, and TranZit.",
+      "howToPlay": "Launch Black Ops II (Zombies) → Mods → Grief Promod.",
+      "sizeText": "103 KB",
+      "featured": false,
+      "downloadURL": "https://github.com/JezuzLizard/T6-Plutonium-Grief-Promod/releases/download/2.0/scripts.zip",
+      "sourceURL": "https://github.com/JezuzLizard/T6-Plutonium-Grief-Promod",
+      "installRule": {
+        "type": "wrapIntoModFolder",
+        "targetFolderName": "grief_promod",
+        "displayName": "Grief Promod"
+      },
+      "tags": ["Zombies", "Grief", "Competitive"]
+    },
+    {
+      "id": "t6-ashes-of-the-damned",
+      "gameID": "t6",
+      "name": "Ashes of the Damned (TranZit Overhaul)",
+      "author": "ModWithAI / Community",
+      "version": "Community Release",
+      "category": "Zombies",
+      "summary": "Viral TranZit Zombies reimagining (~1.2 GB) featuring reworked fog/atmosphere, expanded areas, and new mechanics. Distributed exclusively through the creators' Discord — download their ZIP, then use Import ZIP to install it automatically.",
+      "howToPlay": "1. Click Get Download to open modwith.ai/aotd (Discord). 2. Download the ZIP. 3. Click Import ZIP… to install it cleanly into Plutonium T6.",
+      "sizeText": "~1.2 GB (Discord)",
+      "featured": true,
+      "downloadURL": null,
+      "sourceURL": "https://modwith.ai/aotd",
+      "installRule": {
+        "type": "externalDownload"
+      },
+      "tags": ["Zombies", "TranZit", "Featured", "Discord Download"]
+    },
+    {
+      "id": "t5-bo1-reimagined",
+      "gameID": "t5",
+      "name": "BO1 Zombies Reimagined",
+      "author": "Jbleezy",
+      "version": "v1.4.1",
+      "category": "Overhaul",
+      "summary": "The most popular Black Ops Zombies overhaul: reworked solo revive & health regen, smoother melee and movement, rebalanced weapons, and classic map QoL improvements.",
+      "howToPlay": "Launch Black Ops (Campaign/Zombies) → Mods → Reimagined.",
+      "sizeText": "95 MB",
+      "featured": true,
+      "downloadURL": "https://github.com/Jbleezy/BO1-Reimagined/releases/download/v1.4.1/BO1-Reimagined.zip",
+      "sourceURL": "https://github.com/Jbleezy/BO1-Reimagined",
+      "installRule": {
+        "type": "modSubfolder",
+        "sourceMatch": "Reimagined",
+        "targetFolderName": "Reimagined"
+      },
+      "tags": ["Zombies", "Overhaul", "Solo", "Classic"]
+    },
+    {
+      "id": "t5-bo1-reimagined-expanded",
+      "gameID": "t5",
+      "name": "BO1 Reimagined Expanded",
+      "author": "jhw2167",
+      "version": "v2.0.2",
+      "category": "Zombies",
+      "summary": "Massive expansion on top of BO1 Reimagined: adds Double Pack-a-Punch elemental ammo (Hellfire, Sheercold, Electrify), Electric Cherry, Vulture Aid, Widow's Wine, new power-ups, and Apocalypse Mode.",
+      "howToPlay": "Launch Black Ops (Campaign/Zombies) → Mods → Reimagined-Expanded.",
+      "sizeText": "494 MB",
+      "featured": true,
+      "downloadURL": "https://github.com/jhw2167/BO1-Reimagined-expanded/releases/download/v2.0.2/Reimagined-Expanded-2.0.2.zip",
+      "sourceURL": "https://github.com/jhw2167/BO1-Reimagined-expanded",
+      "installRule": {
+        "type": "modSubfolder",
+        "sourceMatch": "Reimagined-Expanded",
+        "targetFolderName": "Reimagined-Expanded"
+      },
+      "tags": ["Zombies", "Double PaP", "New Perks", "Apocalypse Mode"]
+    },
+    {
+      "id": "t5-bot-warfare",
+      "gameID": "t5",
+      "name": "Bot Warfare (BO1)",
+      "author": "ineedbots",
+      "version": "v1.1.1",
+      "category": "Bots",
+      "summary": "Smart multiplayer AI bots for Black Ops Multiplayer with full waypoint navigation, killstreaks, objective play, and customizable difficulty.",
+      "howToPlay": "Launch Black Ops (Multiplayer) → Mods → mp_bots.",
+      "sizeText": "1.3 MB",
+      "featured": false,
+      "downloadURL": "https://github.com/ineedbots/t5_bot_warfare/releases/download/v1.1.1/bo1bw111.zip",
+      "sourceURL": "https://github.com/ineedbots/t5_bot_warfare",
+      "installRule": {
+        "type": "modSubfolder",
+        "sourceMatch": "mp_bots",
+        "targetFolderName": "mp_bots"
+      },
+      "tags": ["Multiplayer", "Offline", "AI Bots"]
+    },
+    {
+      "id": "t4-cod5-remastered",
+      "gameID": "t4",
+      "name": "WaW Zombies Remastered (All 4 Maps)",
+      "author": "JBShady",
+      "version": "v1.0",
+      "category": "Overhaul",
+      "summary": "Complete Zombies remaster package for all four stock World at War maps (Nacht der Untoten, Verrückt, Shi No Numa, and Der Riese) with modern gameplay tweaks and bug fixes. Siliconium skips the Windows-only T4M DLL automatically.",
+      "howToPlay": "Launch World at War (Campaign/Zombies) → Mods → choose any nazi_zombie_remastered* entry.",
+      "sizeText": "290 MB",
+      "featured": true,
+      "downloadURL": "https://github.com/JBShady/COD5-Remastered/releases/download/v1.0/COD5-remastered-mods.zip",
+      "sourceURL": "https://github.com/JBShady/COD5-Remastered",
+      "installRule": {
+        "type": "modFoldersWithPrefix",
+        "prefix": "nazi_zombie_remastered"
+      },
+      "tags": ["Zombies", "Remaster", "Nacht", "Der Riese"]
+    },
+    {
+      "id": "t4-bot-warfare",
+      "gameID": "t4",
+      "name": "Bot Warfare (WaW)",
+      "author": "ineedbots",
+      "version": "v2.3.0",
+      "category": "Bots",
+      "summary": "Full-featured AI bots for World at War Multiplayer with objective support, customizable bot counts, and difficulty presets.",
+      "howToPlay": "Launch World at War (Multiplayer) → Mods → mp_bots.",
+      "sizeText": "497 KB",
+      "featured": true,
+      "downloadURL": "https://github.com/ineedbots/t4_bot_warfare/releases/download/v2.3.0/t4bw230.zip",
+      "sourceURL": "https://github.com/ineedbots/t4_bot_warfare",
+      "installRule": {
+        "type": "modSubfolder",
+        "sourceMatch": "mp_bots",
+        "targetFolderName": "mp_bots"
+      },
+      "tags": ["Multiplayer", "Offline", "AI Bots"]
+    },
+    {
+      "id": "iw5-bot-warfare",
+      "gameID": "iw5",
+      "name": "Bot Warfare (MW3)",
+      "author": "ineedbots",
+      "version": "v2.3.0",
+      "category": "Bots",
+      "summary": "The essential Modern Warfare 3 bot mod: smart AI bots with killstreaks, custom classes, and full map waypoints for Private Match and LAN play.",
+      "howToPlay": "Launch Modern Warfare 3 → Private Match (loads automatically via z_svr_bots.iwd; open the Bot Warfare menu with Action Slot 1 / 5).",
+      "sizeText": "476 KB",
+      "featured": true,
+      "downloadURL": "https://github.com/ineedbots/iw5_bot_warfare/releases/download/v2.3.0/iw5bw230.zip",
+      "sourceURL": "https://github.com/ineedbots/iw5_bot_warfare",
+      "installRule": {
+        "type": "storageRootFiles",
+        "extensions": ["iwd"]
+      },
+      "tags": ["Multiplayer", "Private Match", "AI Bots"]
+    }
+  ]
+}
