@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.7.8
+
+### Modern Warfare 4 (2026)
+
+- Improved FPS, frame pacing, and RAM usage on Apple silicon.
+- Fixed High-Resolution Texture streaming.
+- Added 4K, Native Retina / HiDPI, and effective MetalFX resolution readout to MW4 Settings.
+- Improved Metal 4 shader stability across M1-M5+ (native MetalFX reactive mask, RTZ/RGB32/NaN guards, and accurate D3D12 capability reporting).
+- Improved DualSense and DualShock 4 controller setup over USB and Bluetooth.
+
+### MWII (2022), MWIII (2023), Black Ops 6, Black Ops 7 & Cold War
+
+- Enabled Metal 4 / GPTK 4 shader stability guards and safer water/SSR/DoF defaults across M1-M5+ to reduce flickering and black surface artifacts.
+- Added automatic shader cache sync for Black Ops 6 and Black Ops 7.
+
+### Call of Duty 4 & General
+
+- Hardened display mode switching on external monitors and Mac mini setups.
+- Fixed background Wine processes staying stuck at high CPU after closing a game.
+
 ## 1.7.7
 
 ### Modern Warfare 2 Enhanced (Steam)

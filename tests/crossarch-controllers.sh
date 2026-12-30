@@ -49,9 +49,9 @@ printf '%s\n' "$out" | grep -Fxq 'use_labels=0' || fail "1a use_labels != 0: $ou
 printf '%s\n' "$out" | grep -Fxq 'hidapi=<unset>' || fail "1a hidapi forced: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps3=1' || fail "1a ps3 != 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps4=1' || fail "1a ps4 != 1: $out"
-printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=<unset>' || fail "1a ps4_rumble should default unset: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=1' || fail "1a ps4_rumble should default 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps5=1' || fail "1a ps5 != 1: $out"
-printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=<unset>' || fail "1a ps5_rumble should default unset: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=1' || fail "1a ps5_rumble should default 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'switch=1' || fail "1a switch != 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'joy_cons=1' || fail "1a joy_cons != 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'combine_jc=1' || fail "1a combine_jc != 1: $out"
@@ -68,8 +68,8 @@ printf '%s\n' "$out" | grep -Fxq 'im=1' || fail "1b im != 1: $out"
 printf '%s\n' "$out" | grep -Fxq 'use_labels=0' || fail "1b use_labels != 0: $out"
 printf '%s\n' "$out" | grep -Fxq 'hidapi=<unset>' || fail "1b hidapi forced: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps4=1' || fail "1b ps4 != 1: $out"
-printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=<unset>' || fail "1b ps4_rumble should default unset: $out"
-printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=<unset>' || fail "1b ps5_rumble should default unset: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=1' || fail "1b ps4_rumble should default 1: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=1' || fail "1b ps5_rumble should default 1: $out"
 
 # 1c. SIL_INPUT_MONITORING unset and xcode-select failing (no CLT installed) -> im=unknown, HIDAPI still enabled
 out=$(run_ctrl_env SIL_XCODE_SELECT_BIN=/nonexistent SIL_PYTHON3_BIN=/nonexistent)
@@ -77,13 +77,19 @@ printf '%s\n' "$out" | grep -Fxq 'im=unknown' || fail "1c im != unknown: $out"
 printf '%s\n' "$out" | grep -Fxq 'hidapi=<unset>' || fail "1c hidapi forced without CLT: $out"
 printf '%s\n' "$out" | grep -Fxq 'ps4=1' || fail "1c ps4 != 1 without CLT: $out"
 
-# 1d. Opt-in SIL_PS4_BT_RUMBLE=1 and SIL_PS5_BT_RUMBLE=1 (and explicit =0 stays unset)
+# 1d. Default PS4/PS5 BT rumble = 1; opt-out via SIL_PS_BT_RUMBLE=0, SIL_PS4_BT_RUMBLE=0, SIL_PS5_BT_RUMBLE=0
 out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_PS4_BT_RUMBLE=1 SIL_PS5_BT_RUMBLE=1)
-printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=1' || fail "1d ps4_rumble opt-in failed: $out"
-printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=1' || fail "1d ps5_rumble opt-in failed: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=1' || fail "1d ps4_rumble=1 failed: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=1' || fail "1d ps5_rumble=1 failed: $out"
 out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_PS4_BT_RUMBLE=0 SIL_PS5_BT_RUMBLE=0)
-printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=<unset>' || fail "1d ps4_rumble=0 should stay unset: $out"
-printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=<unset>' || fail "1d ps5_rumble=0 should stay unset: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=<unset>' || fail "1d SIL_PS4_BT_RUMBLE=0 should unset: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=<unset>' || fail "1d SIL_PS5_BT_RUMBLE=0 should unset: $out"
+out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_PS_BT_RUMBLE=0)
+printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=<unset>' || fail "1d SIL_PS_BT_RUMBLE=0 should unset ps4_rumble: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=<unset>' || fail "1d SIL_PS_BT_RUMBLE=0 should unset ps5_rumble: $out"
+out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_PS_BT_RUMBLE=0 SIL_PS5_BT_RUMBLE=1)
+printf '%s\n' "$out" | grep -Fxq 'ps4_rumble=<unset>' || fail "1d SIL_PS_BT_RUMBLE=0 should still unset ps4_rumble: $out"
+printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=1' || fail "1d per-pad SIL_PS5_BT_RUMBLE=1 should override SIL_PS_BT_RUMBLE=0: $out"
 
 # 1e. Explicit caller overrides SDL_JOYSTICK_HIDAPI_PS4/PS5_RUMBLE, SDL_JOYSTICK_HIDAPI=0 master opt-out,
 #     per-driver opt-outs, and SIL_NINTENDO_BUTTON_LABELS / SDL_GAMECONTROLLER_USE_BUTTON_LABELS precedence
@@ -95,7 +101,7 @@ printf '%s\n' "$out" | grep -Fxq 'ps5_rumble=0' || fail "1e explicit ps5_rumble=
 out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SDL_JOYSTICK_HIDAPI=0)
 printf '%s\n' "$out" | grep -Fxq 'hidapi=0' || fail "1e explicit SDL_JOYSTICK_HIDAPI=0 override lost: $out"
 printf '%s\n' "$out" | grep -Fxq 'use_labels=0' || fail "1e use_labels should still default 0 under SDL_JOYSTICK_HIDAPI=0: $out"
-for k in ps3 ps4 ps5 switch joy_cons combine_jc gamecube stadia luna xbox; do
+for k in ps3 ps4 ps4_rumble ps5 ps5_rumble switch joy_cons combine_jc gamecube stadia luna xbox; do
   printf '%s\n' "$out" | grep -Fxq "${k}=<unset>" || fail "1e ${k} forced despite SDL_JOYSTICK_HIDAPI=0: $out"
 done
 out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SDL_JOYSTICK_HIDAPI_XBOX=0 SDL_JOYSTICK_HIDAPI_PS3=0)
@@ -107,7 +113,7 @@ out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_NINTENDO_BUTTON_LABELS=1 SDL_GAMEC
 printf '%s\n' "$out" | grep -Fxq 'use_labels=0' || fail "1e explicit SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0 lost: $out"
 out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_NINTENDO_BUTTON_LABELS=0 SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1)
 printf '%s\n' "$out" | grep -Fxq 'use_labels=1' || fail "1e explicit SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1 lost: $out"
-echo "PASS sil_ca_setup_controller_env (SIL_INPUT_MONITORING 0/1/unknown, no-CLT safe, expanded HIDAPI, button labels, PS4/PS5 rumble opt-in)"
+echo "PASS sil_ca_setup_controller_env (SIL_INPUT_MONITORING 0/1/unknown, no-CLT safe, expanded HIDAPI, button labels, PS4/PS5 BT rumble default ON + opt-out)"
 
 # 2. Unit tests for sil_ca_winebus_has_sdl and sil_ca_controller_log_summary (including SIGPIPE safety under pipefail)
 (
@@ -134,13 +140,13 @@ PY
   s_nosdl=$(SIL_CONTROLLERS="" sil_ca_controller_log_summary "$eng_nosdl")
   s_sdl=$(SIL_CONTROLLERS="" sil_ca_controller_log_summary "$eng_sdl")
   s_ros=$(SIL_CONTROLLERS="" sil_ca_controller_log_summary "$eng_ros")
-  [ "$s_miss" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 ps5_rumble=0 winebus_sdl=missing" ] || fail "bad summary miss: $s_miss"
-  [ "$s_nosdl" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 ps5_rumble=0 winebus_sdl=0" ] || fail "bad summary nosdl: $s_nosdl"
-  [ "$s_sdl" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 ps5_rumble=0 winebus_sdl=1" ] || fail "bad summary sdl: $s_sdl"
-  [ "$s_ros" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 ps5_rumble=0 winebus_sdl=1" ] || fail "bad summary ros: $s_ros"
+  [ "$s_miss" = "input_mon=1 sdl_hidapi=auto ps4_rumble=1 ps5_rumble=1 winebus_sdl=missing" ] || fail "bad summary miss: $s_miss"
+  [ "$s_nosdl" = "input_mon=1 sdl_hidapi=auto ps4_rumble=1 ps5_rumble=1 winebus_sdl=0" ] || fail "bad summary nosdl: $s_nosdl"
+  [ "$s_sdl" = "input_mon=1 sdl_hidapi=auto ps4_rumble=1 ps5_rumble=1 winebus_sdl=1" ] || fail "bad summary sdl: $s_sdl"
+  [ "$s_ros" = "input_mon=1 sdl_hidapi=auto ps4_rumble=1 ps5_rumble=1 winebus_sdl=1" ] || fail "bad summary ros: $s_ros"
 
   # Verify ps5_rumble=1 and sanitized SIL_CONTROLLERS forwarding (newlines/CR/tabs stripped in pure Bash 3.2)
-  s_ctrl=$(SIL_CONTROLLERS=$'DualSense(054c:0ce6,BT,tcc=1)\nline2\tcol' SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1 sil_ca_controller_log_summary "$eng_sdl")
+  s_ctrl=$(SIL_CONTROLLERS=$'DualSense(054c:0ce6,BT,tcc=1)\nline2\tcol' SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=0 SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1 sil_ca_controller_log_summary "$eng_sdl")
   [ "$s_ctrl" = "input_mon=1 sdl_hidapi=auto ps4_rumble=0 ps5_rumble=1 winebus_sdl=1 controllers=DualSense(054c:0ce6,BT,tcc=1)_line2_col" ] || fail "bad summary with SIL_CONTROLLERS: $s_ctrl"
 )
 echo "PASS sil_ca_winebus_has_sdl & sil_ca_controller_log_summary (incl. >256 KB pipefail SIGPIPE safety & SIL_CONTROLLERS)"
@@ -271,7 +277,7 @@ echo "PASS coldwar_server degrades cleanly when COLDWAR_MSYNC_FIX=0 or msync dyl
 sed -n '/^# MW4_TUNE_PERL_BEGIN$/,/^# MW4_TUNE_PERL_END$/p' "$kit/mw4.sh" > "$tmp/mw4-tune.pl"
 [ -s "$tmp/mw4-tune.pl" ] || fail "could not extract MW4_TUNE_PERL_BEGIN..MW4_TUNE_PERL_END from kit/mw4.sh"
 
-for spec in "12:1:0.450000:1" "16:1:0.550000:1" "16:1:0.850000:0" "24:2:0.850000:1"; do
+for spec in "12:1:0.550000:1" "16:1:0.650000:1" "18:2:0.680000:1" "16:1:0.850000:0" "24:2:0.850000:1"; do
   IFS=: read -r ram tier want tune <<< "$spec"
   pfx="$tmp/mw4-clamp-$ram-$tune"
   players="$pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
@@ -287,39 +293,38 @@ for spec in "12:1:0.450000:1" "16:1:0.550000:1" "16:1:0.850000:0" "24:2:0.850000
     fail "MW4 clamp ram=$ram tune=$tune expected $want, got: $(cat "$live")"
 done
 
-# 6b. Behavioral test: MW4_AIM_INPUT + SIL_CONTROLLER_CONNECTED on */g.cod26.1.0.l.txt
-#     (per-profile $profile_dir/.sil-mw4-aim-auto-v1 tracking: preserves deliberate existing
-#     Mouse & Keyboard preferences on upgrade, stamps ALL pre-existing profile dirs during
-#     baseline discovery even when g.cod26.1.0.l.txt or EnableGamepad@0 is missing/unreadable,
-#     auto-enables brand-new post-baseline profiles once when a controller is connected,
+# 6b. Behavioral test: MW4_AIM_INPUT + SIL_CONTROLLER_CONNECTED with user-intent-aware .sil-mw4-aim-state-v2
+#     (replaces permanent .sil-mw4-aim-auto-v1 preserved/0 lockout: auto-enables when controller connected
+#     unless user manually flipped true->false in-game [user_mouse], upgrades cleanly from stale v1
+#     preserved/0 lockouts, honors legacy v1=1 + false as user_mouse, never locks out when unplugged,
 #     tracks multiple profiles independently, and stays decoupled from MW4_PERF_TUNE=0).
 aim_pfx="$tmp/mw4-aim"
 aim_players="$aim_pfx/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
 aim_sub="$aim_players/76561198000000001"
 mkdir -p "$aim_players"
 aim_file="$aim_sub/g.cod26.1.0.l.txt"
-# Case 1: Fresh prefix Launch #1 (no profile dirs exist yet, even if s.1.0.cod26.txt stamps .sil-mw4-preset-v7)
-#         establishes .sil-mw4-aim-per-profile-v1; a newly created post-baseline profile dir without
-#         g.cod26.1.0.l.txt yet must NOT burn $aim_sub/.sil-mw4-aim-auto-v1 before the config exists.
+# Case 1: Fresh prefix Launch #1 -> empty profile dir does NOT burn state; once g.cod26.1.0.l.txt appears
+#         with controller connected -> enables EnableGamepad@0 = true and writes auto_enabled.
 printf '1\n\nShaderQuality@0;19450;7764 = Low\nShadingQuality@0;14472;11445 = Low\n' > "$aim_players/s.1.0.cod26.txt"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
-[ -f "$aim_pfx/.sil-mw4-preset-v7" ] || fail "MW4 Launch #1 did not stamp graphics preset"
-[ -f "$aim_pfx/.sil-mw4-aim-per-profile-v1" ] || fail "MW4 Launch #1 did not write per-profile baseline marker"
+[ -f "$aim_pfx/.sil-mw4-preset-v9" ] || fail "MW4 Launch #1 did not stamp graphics preset v9"
 mkdir -p "$aim_sub"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
-[ ! -e "$aim_sub/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim burned per-profile stamp before g.cod26.1.0.l.txt existed"
-# Next launch once g.cod26.1.0.l.txt appears -> seeds EnableGamepad@0 = true and writes $aim_sub/.sil-mw4-aim-auto-v1
+[ ! -e "$aim_sub/.sil-mw4-aim-state-v2" ] || fail "MW4 auto aim burned state before g.cod26.1.0.l.txt existed"
 printf '1\n\nEnableGamepad@0;57752;48403 = false\nEnableGamepadHandheld@0;57752;20945 = true\nAudioMixPreset@0;5555;35888 = headphones\n' > "$aim_file"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
-grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_file" || fail "MW4 auto aim seed did not enable gamepad: $(cat "$aim_file")"
+grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_file" || fail "MW4 auto aim did not enable gamepad: $(cat "$aim_file")"
 grep -Fq 'EnableGamepadHandheld@0;57752;20945 = true' "$aim_file" || fail "MW4 auto aim touched EnableGamepadHandheld"
-[ -f "$aim_sub/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim did not write per-profile .sil-mw4-aim-auto-v1"
-[ ! -e "$aim_pfx/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim should track per-profile, not prefix-wide .sil-mw4-aim-auto-v1"
-# Subsequent run in auto mode must NOT clobber player switching back to false
+[ "$(cat "$aim_sub/.sil-mw4-aim-state-v2")" = "auto_enabled" ] || fail "MW4 auto aim did not write auto_enabled state"
+# User manually switches EnableGamepad@0 back to false in-game while controller is connected -> records user_mouse and preserves false!
 printf '1\n\nEnableGamepad@0;57752;48403 = false\nEnableGamepadHandheld@0;57752;20945 = true\n' > "$aim_file"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
-grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_file" || fail "MW4 auto aim clobbered player choice on repeat launch"
-# Second profile created later in the same prefix gets independent auto-init while Profile 1 stays false!
+grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_file" || fail "MW4 auto aim clobbered deliberate in-game M&K switch"
+[ "$(cat "$aim_sub/.sil-mw4-aim-state-v2")" = "user_mouse" ] || fail "MW4 auto aim did not record user_mouse"
+# Repeat launch still respects user_mouse
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_file" || fail "MW4 auto aim clobbered user_mouse on repeat launch"
+# Second profile created later gets independent auto-enable while Profile 1 stays user_mouse!
 aim_sub2="$aim_players/76561198000000099"
 mkdir -p "$aim_sub2"
 aim_file2="$aim_sub2/g.cod26.1.0.l.txt"
@@ -327,133 +332,60 @@ printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_file2"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
 grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_file" || fail "MW4 auto aim clobbered Profile 1 when initializing Profile 2"
 grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_file2" || fail "MW4 auto aim did not auto-enable brand-new Profile 2: $(cat "$aim_file2")"
-[ -f "$aim_sub2/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim did not stamp Profile 2 .sil-mw4-aim-auto-v1"
-# Explicit MW4_AIM_INPUT=controller enforces true; explicit MW4_AIM_INPUT=mouse enforces false
+[ "$(cat "$aim_sub2/.sil-mw4-aim-state-v2")" = "auto_enabled" ] || fail "MW4 auto aim missing Profile 2 auto_enabled state"
+# Explicit MW4_AIM_INPUT=controller enforces true (and clears user_mouse); explicit mouse enforces false
 SIL_CONTROLLER_CONNECTED=0 MW4_AIM_INPUT=controller /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
 grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_file" || fail "MW4_AIM_INPUT=controller did not enforce true"
+[ "$(cat "$aim_sub/.sil-mw4-aim-state-v2")" = "auto_enabled" ] || fail "MW4_AIM_INPUT=controller did not clear user_mouse"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=mouse /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
 grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_file" || fail "MW4_AIM_INPUT=mouse did not enforce false"
 
-# Case 2: Existing prefix upgrading from an earlier release (already has .sil-mw4-profile-preset-v1
-#         and/or .sil-mw4-preset-v1 and an existing g.cod26.1.0.l.txt with EnableGamepad@0 = false):
-#         MUST preserve deliberate Mouse & Keyboard preference (do NOT flip false -> true!),
-#         stamp $profile_dir/.sil-mw4-aim-auto-v1, AND still auto-enable a newly added second profile!
-aim_exist="$tmp/mw4-aim-existing"
-aim_exist_players="$aim_exist/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
-aim_exist_sub="$aim_exist_players/76561198000000002"
-mkdir -p "$aim_exist_sub"
-printf 'mw4-v1:M1:16g:16g:t1:8p\n' > "$aim_exist/.sil-mw4-preset-v1"
-printf 'mw4-profile-v1:M1:16g:16g:t1:8p\n' > "$aim_exist/.sil-mw4-profile-preset-v1"
-printf '1\n\nEnableGamepad@0;57752;48403 = false\nEnableGamepadHandheld@0;57752;20945 = true\n' > "$aim_exist_sub/g.cod26.1.0.l.txt"
-SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_exist" 1920 1080 16 16 8 1 1 1 1 auto 1 160
-grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_exist_sub/g.cod26.1.0.l.txt" ||
-  fail "MW4 upgrade unexpectedly overwrote existing Mouse & Keyboard preference: $(cat "$aim_exist_sub/g.cod26.1.0.l.txt")"
-[ -f "$aim_exist_sub/.sil-mw4-aim-auto-v1" ] || fail "MW4 upgrade did not stamp per-profile .sil-mw4-aim-auto-v1 on existing profile"
-# Adding a brand-new second profile after upgrade still auto-enables gamepad while Profile 1 stays false
-aim_exist_sub2="$aim_exist_players/76561198000000004"
-mkdir -p "$aim_exist_sub2"
-printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_exist_sub2/g.cod26.1.0.l.txt"
-SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_exist" 1920 1080 16 16 8 1 1 1 1 auto 1 160
-grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_exist_sub/g.cod26.1.0.l.txt" ||
-  fail "MW4 second-profile launch clobbered existing upgraded profile"
-grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_exist_sub2/g.cod26.1.0.l.txt" ||
-  fail "MW4 brand-new second profile on upgraded prefix did not auto-enable gamepad: $(cat "$aim_exist_sub2/g.cod26.1.0.l.txt")"
-[ -f "$aim_exist_sub2/.sil-mw4-aim-auto-v1" ] || fail "MW4 second profile missing per-profile .sil-mw4-aim-auto-v1"
-# Explicit MW4_AIM_INPUT=controller still works on the upgraded prefix when the player requests it
-SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=controller /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_exist" 1920 1080 16 16 8 1 1 1 1 auto 1 160
-grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_exist_sub/g.cod26.1.0.l.txt" ||
-  fail "MW4_AIM_INPUT=controller did not override upgraded profile"
+# Case 2: Upgrade from stale legacy .sil-mw4-aim-auto-v1 = preserved or 0 MUST unblock auto-enable
+#         when controller is connected; legacy v1 = 1 with current EnableGamepad@0 = false MUST record user_mouse!
+aim_upg="$tmp/mw4-aim-upgrade"
+aim_upg_players="$aim_upg/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
+mkdir -p "$aim_upg_players/p_preserved" "$aim_upg_players/p_zero" "$aim_upg_players/p_user_switched"
+printf 'preserved\n' > "$aim_upg_players/p_preserved/.sil-mw4-aim-auto-v1"
+printf '0\n'         > "$aim_upg_players/p_zero/.sil-mw4-aim-auto-v1"
+printf '1\n'         > "$aim_upg_players/p_user_switched/.sil-mw4-aim-auto-v1"
+for d in p_preserved p_zero p_user_switched; do
+  printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_upg_players/$d/g.cod26.1.0.l.txt"
+done
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_upg" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_upg_players/p_preserved/g.cod26.1.0.l.txt" || fail "stale v1=preserved lockout was not unblocked"
+grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_upg_players/p_zero/g.cod26.1.0.l.txt" || fail "stale v1=0 lockout was not unblocked"
+grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_upg_players/p_user_switched/g.cod26.1.0.l.txt" || fail "legacy v1=1 user M&K switch was clobbered"
+[ "$(cat "$aim_upg_players/p_user_switched/.sil-mw4-aim-state-v2")" = "user_mouse" ] || fail "legacy v1=1 user switch did not record user_mouse"
 
-# Case 2b (MW4-1 unstamped MW4_PERF_TUNE=0 upgrade): existing prefix with ZERO .sil-mw4-* stamps
-#          and an existing g.cod26.1.0.l.txt with EnableGamepad@0 = false MUST preserve M&K
-#          on upgrade even with SIL_CONTROLLER_CONNECTED=1, while still auto-enabling any
-#          newly created profile afterwards!
-aim_unstamped="$tmp/mw4-aim-unstamped-upgrade"
-aim_unstamped_players="$aim_unstamped/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
-aim_unstamped_sub="$aim_unstamped_players/76561198000000011"
-mkdir -p "$aim_unstamped_sub"
-printf '1\n\nEnableGamepad@0;57752;48403 = false\nEnableGamepadHandheld@0;57752;20945 = true\n' > "$aim_unstamped_sub/g.cod26.1.0.l.txt"
-SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_unstamped" 1920 1080 16 16 8 1 1 1 1 auto 0 160
-grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_unstamped_sub/g.cod26.1.0.l.txt" ||
-  fail "MW4 unstamped MW4_PERF_TUNE=0 upgrade overwrote existing M&K preference: $(cat "$aim_unstamped_sub/g.cod26.1.0.l.txt")"
-[ -f "$aim_unstamped_sub/.sil-mw4-aim-auto-v1" ] || fail "MW4 unstamped upgrade missing per-profile stamp"
-[ -f "$aim_unstamped/.sil-mw4-aim-per-profile-v1" ] || fail "MW4 unstamped upgrade missing per-profile baseline marker"
-aim_unstamped_sub2="$aim_unstamped_players/76561198000000012"
-mkdir -p "$aim_unstamped_sub2"
-printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_unstamped_sub2/g.cod26.1.0.l.txt"
-SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_unstamped" 1920 1080 16 16 8 1 1 1 1 auto 0 160
-grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_unstamped_sub/g.cod26.1.0.l.txt" ||
-  fail "MW4 unstamped upgrade clobbered Profile 1 on Profile 2 creation"
-grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_unstamped_sub2/g.cod26.1.0.l.txt" ||
-  fail "MW4 newly created Profile 2 on unstamped MW4_PERF_TUNE=0 prefix did not auto-enable gamepad"
+# Case 3: Plug-in-later workflow (Launches 1-2 with NO controller -> NEVER stamps permanent lockout;
+#         Launch 3 WITH controller immediately enables EnableGamepad@0 = true!).
+aim_later="$tmp/mw4-aim-later"
+aim_later_sub="$aim_later/drive_c/users/player/AppData/Local/Activision/Call of Duty/players/76561198000000005"
+mkdir -p "$aim_later_sub"
+printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_later_sub/g.cod26.1.0.l.txt"
+SIL_CONTROLLER_CONNECTED=0 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_later" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_later_sub/g.cod26.1.0.l.txt" || fail "MW4 auto aim flipped without controller"
+[ ! -e "$aim_later_sub/.sil-mw4-aim-state-v2" ] || fail "MW4 auto aim stamped lockout when controller was disconnected"
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_later" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_later_sub/g.cod26.1.0.l.txt" || fail "MW4 auto aim failed to enable when controller plugged in later"
+# Unplugging controller and playing M&K clears auto_enabled so re-plugging controller auto-enables again!
+printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_later_sub/g.cod26.1.0.l.txt"
+SIL_CONTROLLER_CONNECTED=0 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_later" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+[ ! -e "$aim_later_sub/.sil-mw4-aim-state-v2" ] || fail "MW4 auto aim did not clear auto_enabled when unplugged M&K"
+SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_later" 1920 1080 16 16 8 1 1 1 1 auto 1 160
+grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_later_sub/g.cod26.1.0.l.txt" || fail "MW4 auto aim failed to re-enable when controller reconnected"
 
-# Case 2c (MW4-1 baseline discovery completeness): pre-existing profile directories present
-#          at baseline migration whose g.cod26.1.0.l.txt is missing, lacks EnableGamepad@0,
-#          or is temporarily unreadable MUST ALL be stamped preserved during baseline discovery,
-#          so when their configs are later restored with EnableGamepad@0 = false they are NEVER
-#          auto-converted, while a brand-new profile dir created afterwards still auto-enables!
-aim_bl="$tmp/mw4-aim-baseline-dirs"
-aim_bl_players="$aim_bl/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
-aim_bl_empty="$aim_bl_players/76561198000000021"
-aim_bl_nokey="$aim_bl_players/76561198000000022"
-aim_bl_unreadable="$aim_bl_players/76561198000000023"
-mkdir -p "$aim_bl_empty" "$aim_bl_nokey" "$aim_bl_unreadable"
-printf '1\n\nAudioMixPreset@0;5555;35888 = headphones\n' > "$aim_bl_nokey/g.cod26.1.0.l.txt"
-printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_bl_unreadable/g.cod26.1.0.l.txt"
-chmod 000 "$aim_bl_unreadable/g.cod26.1.0.l.txt"
-SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_bl" 1920 1080 16 16 8 1 1 1 1 auto 0 160
-chmod 600 "$aim_bl_unreadable/g.cod26.1.0.l.txt"
-[ -f "$aim_bl/.sil-mw4-aim-per-profile-v1" ] || fail "MW4-1 baseline missing prefix marker"
-[ -f "$aim_bl_empty/.sil-mw4-aim-auto-v1" ] || fail "MW4-1 baseline missed empty existing profile dir"
-[ -f "$aim_bl_nokey/.sil-mw4-aim-auto-v1" ] || fail "MW4-1 baseline missed existing profile dir lacking EnableGamepad@0"
-[ -f "$aim_bl_unreadable/.sil-mw4-aim-auto-v1" ] || fail "MW4-1 baseline missed existing profile dir with unreadable config"
-# Now restore deliberate M&K configs in all 3 pre-existing dirs AND add a brand-new 4th profile dir
-printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_bl_empty/g.cod26.1.0.l.txt"
-printf '1\n\nEnableGamepad@0;57752;48403 = false\nAudioMixPreset@0;5555;35888 = headphones\n' > "$aim_bl_nokey/g.cod26.1.0.l.txt"
-aim_bl_new="$aim_bl_players/76561198000000024"
-mkdir -p "$aim_bl_new"
-printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_bl_new/g.cod26.1.0.l.txt"
-SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_bl" 1920 1080 16 16 8 1 1 1 1 auto 0 160
-grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_bl_empty/g.cod26.1.0.l.txt" ||
-  fail "MW4-1 auto-converted previously empty existing profile dir after config restore"
-grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_bl_nokey/g.cod26.1.0.l.txt" ||
-  fail "MW4-1 auto-converted existing profile dir that lacked EnableGamepad@0 at baseline"
-grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_bl_unreadable/g.cod26.1.0.l.txt" ||
-  fail "MW4-1 auto-converted existing profile dir whose config was unreadable at baseline"
-grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_bl_new/g.cod26.1.0.l.txt" ||
-  fail "MW4-1 failed to auto-enable brand-new profile dir created after baseline"
-
-# Case 3: Fresh profile initialized without a controller connected stays false even if a controller is plugged in later
-aim_mk="$tmp/mw4-aim-mk"
-aim_mk_players="$aim_mk/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
-aim_mk_sub="$aim_mk_players/76561198000000005"
-mkdir -p "$aim_mk_players"
-# Launch #1 establishes per-profile tracking before the profile directory is created by the game
-SIL_CONTROLLER_CONNECTED=0 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_mk" 1920 1080 16 16 8 1 1 1 1 auto 1 160
-[ -f "$aim_mk/.sil-mw4-aim-per-profile-v1" ] || fail "MW4 Launch #1 missing per-profile marker"
-mkdir -p "$aim_mk_sub"
-printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_mk_sub/g.cod26.1.0.l.txt"
-SIL_CONTROLLER_CONNECTED=0 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_mk" 1920 1080 16 16 8 1 1 1 1 auto 1 160
-grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_mk_sub/g.cod26.1.0.l.txt" || fail "MW4 auto aim flipped without controller"
-[ -f "$aim_mk_sub/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim did not stamp M&K profile after initial setup"
-SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_mk" 1920 1080 16 16 8 1 1 1 1 auto 1 160
-grep -Fq 'EnableGamepad@0;57752;48403 = false' "$aim_mk_sub/g.cod26.1.0.l.txt" || fail "MW4 auto aim clobbered established M&K profile when controller connected later"
-
-# Case 4: Fresh MW4_PERF_TUNE=0 (perf_tune=0) prefix Launch #1 -> Launch #2 auto-enables once when controller connected
+# Case 4: Works identically with MW4_PERF_TUNE=0 (does NOT stamp preset-v9).
 aim_notune="$tmp/mw4-aim-notune"
-aim_notune_players="$aim_notune/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
-aim_notune_sub="$aim_notune_players/76561198000000003"
-mkdir -p "$aim_notune_players"
-SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_notune" 1920 1080 16 16 8 1 1 1 1 auto 0 160
-[ -f "$aim_notune/.sil-mw4-aim-per-profile-v1" ] || fail "MW4 perf_tune=0 Launch #1 missing per-profile marker"
-[ ! -e "$aim_notune/.sil-mw4-preset-v7" ] || fail "MW4 perf_tune=0 unexpectedly stamped preset-v7"
+aim_notune_sub="$aim_notune/drive_c/users/player/AppData/Local/Activision/Call of Duty/players/76561198000000003"
 mkdir -p "$aim_notune_sub"
 printf '1\n\nEnableGamepad@0;57752;48403 = false\n' > "$aim_notune_sub/g.cod26.1.0.l.txt"
 SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=auto /usr/bin/perl "$tmp/mw4-tune.pl" "$aim_notune" 1920 1080 16 16 8 1 1 1 1 auto 0 160
+[ ! -e "$aim_notune/.sil-mw4-preset-v9" ] || fail "MW4 perf_tune=0 unexpectedly stamped preset-v9"
 grep -Fq 'EnableGamepad@0;57752;48403 = true' "$aim_notune_sub/g.cod26.1.0.l.txt" ||
   fail "MW4 auto aim failed with MW4_PERF_TUNE=0: $(cat "$aim_notune_sub/g.cod26.1.0.l.txt")"
-[ -f "$aim_notune_sub/.sil-mw4-aim-auto-v1" ] || fail "MW4 auto aim missing per-profile .sil-mw4-aim-auto-v1 with MW4_PERF_TUNE=0"
-echo "PASS MW4_AIM_INPUT + SIL_CONTROLLER_CONNECTED (per-profile stamps, baseline discovery of empty/no-key/unreadable dirs, stamped & unstamped upgrade M&K preservation, Launch #1->#2 defer, multi-profile, MW4_PERF_TUNE=0, explicit controller/mouse)"
+[ "$(cat "$aim_notune_sub/.sil-mw4-aim-state-v2")" = "auto_enabled" ] || fail "MW4 auto aim missing auto_enabled state with MW4_PERF_TUNE=0"
+echo "PASS MW4_AIM_INPUT + SIL_CONTROLLER_CONNECTED (.sil-mw4-aim-state-v2 intent tracking, stale v1 preserved/0 unblock, legacy v1=1 user_mouse preservation, plug-in-later, multi-profile, MW4_PERF_TUNE=0, explicit controller/mouse)"
 
 # 6c. Behavioral test: MW4 GameInputRedist.dll default disablement + MW4_DISABLE_GAMEINPUT=0 opt-out,
 #     incoming WINEDLLOVERRIDES preservation with deterministic precedence (MW4-2), and full
@@ -568,11 +500,13 @@ run_mw4_reg_step() {
     '
 }
 : > "$gi_reg_log"
-# Step 1: default (MW4_DISABLE_GAMEINPUT=1) imports DisableGameInput=1 and writes stamp
+# Step 1: default (MW4_DISABLE_GAMEINPUT=1) imports DisableGameInput=1 for sp26-cod.exe & cod.exe, RetinaMode="n", and writes stamp
 run_mw4_reg_step
 [ "$(wc -l < "$gi_reg_log" | tr -d ' ')" -eq 1 ] || fail "expected 1 regedit import on initial default run"
-grep -Fq '[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\GameInputRedist\Exe\sp26-cod.exe]' "$gi_reg_dump" || fail "missing GameInputRedist key"
+grep -Fq '[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\GameInputRedist\Exe\sp26-cod.exe]' "$gi_reg_dump" || fail "missing GameInputRedist sp26-cod.exe key"
+grep -Fq '[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\GameInputRedist\Exe\cod.exe]' "$gi_reg_dump" || fail "missing GameInputRedist cod.exe key"
 grep -Fq '"DisableGameInput"=dword:00000001' "$gi_reg_dump" || fail "missing DisableGameInput=1"
+grep -Fq '"RetinaMode"="n"' "$gi_reg_dump" || fail "expected default RetinaMode=n"
 sig_1=$(cat "$gi_pfx/.sil-mw4-ca-reg-sig")
 [ -n "$sig_1" ] || fail "missing .sil-mw4-ca-reg-sig after step 1"
 # Step 2: repeat default run hits cached signature (0 additional regedit calls)
@@ -595,7 +529,13 @@ run_mw4_reg_step MW4_DISABLE_GAMEINPUT=1
 [ "$(wc -l < "$gi_reg_log" | tr -d ' ')" -eq 6 ] || fail "toggle back to 1 did not trigger regedit import"
 grep -Fq '"DisableGameInput"=dword:00000001' "$gi_reg_dump" || fail "missing DisableGameInput=1 on toggle back"
 [ "$(cat "$gi_pfx/.sil-mw4-ca-reg-sig")" = "$sig_1" ] || fail "signature did not return to sig_1 on 1 -> 0 -> 1 toggle"
-echo "PASS MW4 GameInputRedist disablement, incoming WINEDLLOVERRIDES merge (MW4-2), and full 1 -> 0 -> fail -> 1 registry signature lifecycle"
+# Step 6: MW4_RES=native / MW4_RETINA_MODE=1 invalidates signature and writes RetinaMode="y"!
+run_mw4_reg_step MW4_RES=native
+[ "$(wc -l < "$gi_reg_log" | tr -d ' ')" -eq 7 ] || fail "MW4_RES=native did not trigger regedit import"
+grep -Fq '"RetinaMode"="y"' "$gi_reg_dump" || fail "missing RetinaMode=y under MW4_RES=native"
+run_mw4_reg_step MW4_RETINA_MODE=1
+[ "$(wc -l < "$gi_reg_log" | tr -d ' ')" -eq 7 ] || fail "MW4_RETINA_MODE=1 should match cached RetinaMode=y signature"
+echo "PASS MW4 GameInputRedist (sp26-cod.exe + cod.exe) disablement, RetinaMode=y/n toggle, incoming WINEDLLOVERRIDES merge (MW4-2), and full signature lifecycle"
 
 (
   . "$kit/tools/bo6-profile.sh"
@@ -685,10 +625,12 @@ REG
 # 7b: MW4 057e/0337 GameCube adapter Hidraw=0 + winexinput.sys / xinput*.dll sync
 grep -Fq 'Services\winebus\Devices\057e/0337]' "$kit/mw4.sh" || fail "mw4.sh missing 057e/0337 GameCube Hidraw=0 key"
 grep -Fq 'Services\winebus\Devices\057e/0337]' "$gi_reg_dump" || fail "MW4 generated setup.reg missing 057e/0337 key"
-for mod in xinput1_4.dll xinput9_1_0.dll xinput1_3.dll; do
+for mod in xinput1_4.dll xinput9_1_0.dll xinput1_3.dll hid.dll dinput8.dll setupapi.dll; do
   awk -v m="$mod" '/for mod_name in ci\.dll / && index($0, m) { ok=1 } END { exit !ok }' "$kit/mw4.sh" ||
     fail "mw4.sh system32 sync missing $mod"
 done
+grep -Fq 'MW4_CONTROLLER_DEBUG' "$kit/mw4.sh" || fail "mw4.sh missing MW4_CONTROLLER_DEBUG wiring"
+grep -Fq ',+hid,+xinput' "$kit/mw4.sh" || fail "mw4.sh missing +hid,+xinput debug wiring"
 awk '/for mod_name in winebus\.sys / && /winexinput\.sys/ { ok=1 } END { exit !ok }' "$kit/mw4.sh" ||
   fail "mw4.sh drivers sync missing winexinput.sys"
 
@@ -723,16 +665,20 @@ sed -n '/^mw4_inspect_aim_cfg() {/,/^}$/p; /^mw4_log_controller_diagnostics() {/
     mw4_log_controller_diagnostics "$dpfx" "$dlog" "input_mon=1 winebus_sdl=1")
   printf '%s\n' "$dout" | grep -Fq 'EnableGamepad@0=false' || fail "7c missing preserved-M&K notice: $dout"
   grep -Fq 'aim_mode=auto aim_cfg=false ctrl_connected=1' "$dlog" || fail "7c missing aim_cfg=false in log: $(cat "$dlog")"
+  [ "$(grep 'controller diagnostics:' "$dlog" | grep -Eo 'input_mon=[^ ]+' | wc -l | tr -d ' ')" -eq 1 ] ||
+    fail "7c duplicate or missing input_mon= when summary already contains input_mon: $(cat "$dlog")"
   grep -Fq 'EnableGamepad@0;57752;48403 = false' "$dplayers/76561198000000100/g.cod26.1.0.l.txt" || fail "7c diagnostics modified user config"
   if printf '%s\n' "$dout" | grep -Fq 'Input Monitoring'; then
     fail "7c unexpectedly emitted BT TCC warning when input_mon=1"
   fi
 
-  # Deliberate mouse mode or no controller -> stays quiet on stdout
+  # Deliberate mouse mode or no controller -> stays quiet on stdout; empty summary emits input_mon= once
   dlog_mk="$tmp/mw4-diag-mk.log"
   dout_mk=$(SIL_CONTROLLER_CONNECTED=1 MW4_AIM_INPUT=mouse SIL_INPUT_MONITORING=1 SIL_CONTROLLERS='DualSense(054c:0ce6,USB,tcc=0)' \
     mw4_log_controller_diagnostics "$dpfx" "$dlog_mk" "")
   [ -z "$dout_mk" ] || fail "7c unexpected stdout notice in explicit mouse mode: $dout_mk"
+  [ "$(grep 'controller diagnostics:' "$dlog_mk" | grep -Eo 'input_mon=[^ ]+' | wc -l | tr -d ' ')" -eq 1 ] ||
+    fail "7c expected single input_mon= when summary is empty: $(cat "$dlog_mk")"
 
   # BT controller + SIL_INPUT_MONITORING=0 -> emits Input Monitoring warning; USB + SIL_INPUT_MONITORING=0 stays quiet
   dlog_bt="$tmp/mw4-diag-bt.log"

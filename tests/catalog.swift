@@ -216,7 +216,7 @@ struct CatalogTests {
         mw4.metalFX = "1"
         mw4.dlssFg = "0"
         mw4.resolution = "1920 1080"
-        mw4.reflectionStages = "2"
+        mw4.reflectionStages = "4"
         mw4.aimInput = "controller"
         mw4.save(to: &mw4Own)
         precondition(MW4Graphics(mw4Own) == mw4
@@ -225,7 +225,7 @@ struct CatalogTests {
                      && mw4Own["MW4_METALFX"] == "1"
                      && mw4Own["MW4_DLSS_FG"] == "0"
                      && mw4Own["MW4_RES"] == "1920 1080"
-                     && mw4Own["MW4_REFLECTION_STAGES"] == "2"
+                     && mw4Own["MW4_REFLECTION_STAGES"] == "4"
                      && mw4Own["MW4_AIM_INPUT"] == "controller")
         MW4Graphics().save(to: &mw4Own)
         precondition(mw4Own == mw4OtherTitles)
@@ -233,6 +233,23 @@ struct CatalogTests {
             "MW4_CA_DRAWABLES": "9", "MW4_D3DM_MTL4": "auto", "MW4_METALFX": "bad",
             "MW4_DLSS_FG": "2", "MW4_REFLECTION_STAGES": "9", "MW4_AIM_INPUT": "touch"
         ]) == MW4Graphics())
+        precondition(MW4Graphics(["MW4_REFLECTION_STAGES": "1"]).reflectionStages == "1")
+        precondition(MW4Graphics(["MW4_REFLECTION_STAGES": "2"]).reflectionStages == "2")
+        precondition(MW4Graphics(["MW4_REFLECTION_STAGES": "4"]).reflectionStages == "4")
+        let uwRes = MW4EffectiveResolution.compute(
+            resolutionSetting: "", metalFX: "auto", upscalingQuality: .auto,
+            desktopPointWidth: 3440, desktopPointHeight: 1440,
+            desktopPixelWidth: 3440, desktopPixelHeight: 1440,
+            hardware: MW4HardwareProfile(memoryGB: 16, gpuCores: 16, chipGen: 1)
+        )
+        precondition(uwRes.outputWidth == 1920 && uwRes.outputHeight == 804)
+        let mbp14Res = MW4EffectiveResolution.compute(
+            resolutionSetting: "", metalFX: "auto", upscalingQuality: .auto,
+            desktopPointWidth: 1512, desktopPointHeight: 982,
+            desktopPixelWidth: 3024, desktopPixelHeight: 1964,
+            hardware: MW4HardwareProfile(memoryGB: 16, gpuCores: 16, chipGen: 1)
+        )
+        precondition(mbp14Res.outputWidth == 1920 && mbp14Res.outputHeight == 1246)
         precondition(Game.plutonium.title == "Plutonium")
         for showMac in [false, true] {
             let visible = GameTab.allCases.flatMap { $0.sidebarGames(showBO3ForMac: showMac) }

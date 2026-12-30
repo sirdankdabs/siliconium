@@ -12,12 +12,13 @@
  * MAP_JIT, TEB x18 preserved). Every hook is independently fail-closed with
  * exact Mach-O symbol + ARM64 instruction self-verification:
  *
- *   1. Per-stage D3DM_BOUNDS_CHECK (D3DMetal D3DMStageCache::CompileAndLinkStage,
- *      opt-out MW4_STAGE_BC=0):
- *        Controls *(uint8_t*)(IRCompiler + 0x64) per IRShaderStage via
- *        SIL_BC_STAGE_MASK (default 0x100 = Compute-only bc=1, all Graphics
- *        stages VS/FS/HS/DS/MS/AS/GS bc=0 — eliminates IW9 Compute OOB UI
- *        keycap corruption while recovering full Graphics GPU throughput).
+ *   1. Per-stage D3DM_BOUNDS_CHECK and IRCompiler overrides
+ *      (D3DMetal D3DMStageCache::CompileAndLinkStage):
+ *        When SIL_BC_STAGE_MASK (or MW4_BC_STAGE_MASK / MW4_STAGE_BC=1) is
+ *        explicitly set (and not opted out via SIL_STAGE_BC=0 / MW4_STAGE_BC=0
+ *        / D3DM_BOUNDS_CHECK=0), controls *(uint8_t*)(IRCompiler + 0x64) per
+ *        IRShaderStage. When unset, leaves bounds checking completely untouched
+ *        across all stages (full D3DM_BOUNDS_CHECK=1).
  *        Double fail-closed opcode verification checks both
  *        libmetalirconverter.dylib _IRCompilerSetCompatibilityFlags (+0x64)
  *        and D3DMetal D3DMStageCache::CompileAndLinkStage (4-word prologue).
@@ -25,48 +26,81 @@
  *        also control *(uint8_t*)(IRCompiler + 0x66) per stage once the full
  *        12-word _IRCompilerSetCompatibilityFlags shift sequence is verified.
  *        Optional opt-in IR A/B experiment knobs (all unset/untouched by default;
- *        each independently fail-closed against its 2-word ARM64 setter in
+ *        each independently fail-closed against its verified ARM64 setter in
  *        libmetalirconverter.dylib):
  *          - SIL_IR_UNALIGNED_TYPED=0|1 -> *(uint8_t*)(IRCompiler + 0x9e)
  *          - SIL_IR_REDUCE_SINCOS=0|1   -> *(uint8_t*)(IRCompiler + 0x9c)
  *          - SIL_IR_FLOAT_TO_UNORM=0|1  -> *(uint8_t*)(IRCompiler + 0xa1)
  *          - SIL_IR_FLUSH_FRAG_NAN=0|1  -> IRCompilerFlushFragmentColorNanToZero(ir, bool)
+ *          - SIL_IR_ENABLE_YIELD=0|1    -> IRCompilerEnableYield(ir, bool, mode, arg3, arg4)
+ *                                          (identical on Apple9/M3/M4 and Apple10/M5+)
+ *          - SIL_IR_SAMPLE_NAN=0|1      -> *(uint8_t*)(IRCompiler + 0x66) across all stages
+ *                                          (overrides Apple10/M5 auto-zeroing of D3DM_SAMPLE_NAN_TO_ZERO;
+ *                                           SIL_SAMPLE_NAN_STAGE_MASK takes precedence when set)
+ *          - SIL_IR_LOD_BIAS=0|1        -> *(uint8_t*)(IRCompiler + 0x68) across all stages
+ *                                          (overrides Apple10/M5 auto-zeroing of D3DM_LOD_BIAS)
  *          - SIL_IR_COHERENT_MASK=<m>   -> *(uint8_t*)(IRCompiler + 0x9d) per stage
  *          - SIL_IR_COMPAT_CLEAR_MASK=<hex> (+ optional SIL_IR_COMPAT_STAGE_MASK=<m>) ->
  *            clears selected CompatibilityFlags bits 7..10 (0x080=+0x6a, 0x100=+0x6b,
  *            0x200=+0x6c [restores nnan|ninf fast-math], 0x400=+0x6d [Apple7/8 compute
  *            barriers]) per stage once all 11 tail words of
  *            _IRCompilerSetCompatibilityFlags (+0x30..+0x58) are verified.
+ *          - SIL_IR_COMPAT_SET_MASK=<hex> (+ optional SIL_IR_COMPAT_STAGE_MASK=<m>) ->
+ *            force-sets selected CompatibilityFlags bits (0x008=+0x68 LOD_BIAS,
+ *            0x020=+0x66 SAMPLE_NAN, 0x080..0x400=+0x6a..+0x6d including Apple10/M5
+ *            auto-zeroed bit 8=0x100) per stage.
  *        Optional opt-in MetalFX reactive-mask override (unset/untouched by
  *        default; fail-closed against D3DMetal ngx::reactiveMaskMode()):
  *          - SIL_MTLFX_REACTIVE_MODE=0|1|2 -> overrides ngx::reactiveMaskMode()
  *            return (0=off, 1=TransparencyMask, 2=BiasCurrentColorMask).
  *
  *   2. winemac.so macdrv_surface_flush AB-BA deadlock guard
- *      (opt-out MW4_SURFACE_FLUSH_GUARD=0):
+ *      (opt-out MW4_SURFACE_FLUSH_GUARD=0; Inv #13 delegated when
+ *      libbo6-crossarch-arm64.dylib is co-loaded):
  *        Uses recursive pthread_mutex_trylock(win_data_mutex) to break the
  *        win32u user_lock <-> winemac win_data_mutex AB-BA deadlock on
  *        Cmd+Tab / resize / window-state transitions.
  *
  *   3. ntdll.so _restore_context SIGUSR1 guest-stack clobber guard
- *      (opt-out MW4_SIGUSR1_GUARD=0):
+ *      (opt-out MW4_SIGUSR1_GUARD=0; Inv #13 delegated when
+ *      libbo6-crossarch-arm64.dylib is co-loaded):
  *        Async-signal-safe guard preventing _restore_context from overwriting
  *        0x390 bytes below guest RSP when libcrossarchitecture.so parks an
  *        x86-64 thread on SIGUSR1.
  *
  *   4. win32u.so _NtUserShowWindow #32770 Safe Mode / Optimal Settings dialog
  *      auto-dismiss + sp26-cod.exe main-window auto-focus
- *      (opt-out MW4_DIALOG_GUARD=0 / MW4_PERF_TUNE=0 / MW4_AUTO_FOCUS=0):
+ *      (opt-out MW4_DIALOG_GUARD=0 / MW4_PERF_TUNE=0 / MW4_AUTO_FOCUS=0;
+ *      Inv #13 delegated when libbo6-crossarch-arm64.dylib is co-loaded):
  *        Pure static W^X post-call hook; auto-declines #32770 "Run in Safe
  *        Mode?" / "Set Optimal Settings?" dialogs (IDNO) and activates MW4's
- *        main game window (skipping rex_sp's ConsoleWindowClass).
+ *        main game window via macOS 14-27.3 Cooperative Activation ([NSApp
+ *        activate], skipping rex_sp's ConsoleWindowClass).
  *
- *   5. Metal 4 Direct-to-Display scanout guard (mw4-direct-scanout-arm64.m,
+ *   5. Dynamic DXGI/NVAPI VRAM budget cap (opt-in via SIL_VRAM_BUDGET_MB /
+ *      MW4_VRAM_BUDGET_MB; completely unarmed/untouched when unset or 0):
+ *        Caps DXGIAdapter DedicatedVideoMemory / SharedSystemMemory (via C1/C2
+ *        constructor post-clamp), DXGIAdapter::QueryVideoMemoryInfo (with 500 ms
+ *        cached macOS kern.memorystatus_vm_pressure_level adaptive -15% WARN /
+ *        -25% CRIT trimming), and nvapi::NvAPI_D3D12_QueryCpuVisibleVidmem
+ *        without touching MTLDevice.recommendedMaxWorkingSetSize.
+ *
+ *   6. Metal 4 Direct-to-Display scanout guard (mw4-direct-scanout-arm64.m,
  *      opt-out MW4_DIRECT_SCANOUT=0 / MW4_DIRECT_SCANOUT_BGRA8=0):
  *        Promotes non-HDR 10-bit CAMetalLayer formats (90/94) to BGRA8Unorm (80)
  *        while preserving _sRGB formats (81), clears full-display borderless backing
  *        superlayers, and applies HideDock|HideMenuBar while active (restoring cleanly
  *        on resign-active, miniaturize, close, and terminate).
+ *
+ *   7. D3DMetal D3D12Device::CheckFeatureSupport Apple7-Apple9 capability guard
+ *      (opt-out MW4_CAP_FIX=0 or SIL_CAP_FIX=0; default enabled when runtime guard
+ *      is active):
+ *        Double fail-closed verification of CheckFeatureSupport prologue (6 words)
+ *        and Feature 18 (OPTIONS2, +0xb0, 4 words). Queries MTLDevice once for
+ *        supportsDepthBoundsTesting and supportsAtomicUlongVoidMinMax (fail-closed
+ *        supported if selector missing) and clears D3D12_OPTIONS2 DepthBoundsTestSupported
+ *        and D3D12_OPTIONS9 AtomicInt64OnTypedResourceSupported /
+ *        AtomicInt64OnGroupSharedSupported when hardware lacks support.
  */
 
 #include <crt_externs.h>
@@ -88,6 +122,8 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #if !defined(__aarch64__)
@@ -95,16 +131,22 @@
 #endif
 
 #define IR_COMPILER_BOUNDS_CHECK_OFFSET    0x64ULL
-#define IR_COMPILER_SAMPLE_NAN_OFFSET      0x66ULL
+#define IR_COMPILER_SAMPLE_NAN_OFFSET      0x66ULL /* bit 5  (0x020, D3DM_SAMPLE_NAN_TO_ZERO; Apple10/M5 auto-OFF) */
+#define IR_COMPILER_LOD_BIAS_OFFSET        0x68ULL /* bit 3  (0x008, D3DM_LOD_BIAS; Apple10/M5 auto-OFF) */
 #define IR_COMPILER_COMPAT_BIT7_OFFSET     0x6aULL /* bit 7  (0x080) */
-#define IR_COMPILER_COMPAT_BIT8_OFFSET     0x6bULL /* bit 8  (0x100, M4/M5 auto-OFF) */
+#define IR_COMPILER_COMPAT_BIT8_OFFSET     0x6bULL /* bit 8  (0x100, Apple10/M5 auto-OFF; active on Apple9/M4) */
 #define IR_COMPILER_COMPAT_BIT9_OFFSET     0x6cULL /* bit 9  (0x200, strips nnan|ninf + setFast) */
 #define IR_COMPILER_COMPAT_BIT10_OFFSET    0x6dULL /* bit 10 (0x400, Apple7/8 Compute barriers) */
+#define IR_COMPILER_ENABLE_YIELD_OFFSET    0x6fULL /* bool enable (+0x70 mode, +0x72/+0x74 u16 thresholds) */
+#define IR_COMPILER_YIELD_MODE_OFFSET      0x70ULL
+#define IR_COMPILER_YIELD_ARG3_OFFSET      0x72ULL
+#define IR_COMPILER_YIELD_ARG4_OFFSET      0x74ULL
 #define IR_COMPILER_REDUCE_SINCOS_OFFSET   0x9cULL
 #define IR_COMPILER_COHERENT_OFFSET        0x9dULL
 #define IR_COMPILER_UNALIGNED_TYPED_OFFSET 0x9eULL
 #define IR_COMPILER_FLOAT_TO_UNORM_OFFSET  0xa1ULL
 #define SIL_IR_COMPAT_CLEAR_SUPPORTED      0x780U  /* bits 7..10 */
+#define SIL_IR_COMPAT_SET_SUPPORTED        0x7A8U  /* bits 3, 5, 7..10 */
 #define SIL_BC_STAGE_MASK_ALL              0x1FEU /* bits 1..8 */
 #define SIL_BC_STAGE_MASK_GRAPHICS         0x0FEU /* bits 1..7 */
 #define SIL_BC_STAGE_MASK_COMPUTE_ONLY     0x100U /* bit 8 (Compute) */
@@ -184,6 +226,14 @@ static const uint32_t kExpectedIRFloatToUnorm[2] = {
     0xd65f03c0U  /* ret */
 };
 
+static const uint32_t kExpectedIREnableYield[5] = {
+    0x3901bc01U, /* strb w1, [x0, #0x6f] */
+    0x3901c002U, /* strb w2, [x0, #0x70] */
+    0x7900e403U, /* strh w3, [x0, #0x72] */
+    0x7900e804U, /* strh w4, [x0, #0x74] */
+    0xd65f03c0U  /* ret */
+};
+
 static const uint32_t kExpectedShowWindowPrologue[4] = {
     0xa9bc5ff8U, /* stp x24, x23, [sp, #-0x40]! */
     0xa90157f6U, /* stp x22, x21, [sp, #0x10] */
@@ -195,15 +245,35 @@ static const uint32_t kExpectedShowWindowPrologue[4] = {
 extern void mw4_rt_stage_bc_tramp(void);
 extern void mw4_rt_restore_context_check_tramp(void);
 extern void mw4_rt_show_window_tramp(void);
+extern void mw4_rt_dxgi_ctor_c1_tramp(void);
+extern void mw4_rt_dxgi_ctor_c2_tramp(void);
+extern void mw4_rt_dxgi_query_vram_tramp(void);
+extern void mw4_rt_nvapi_vidmem_tramp(void);
+extern void mw4_rt_cfs_tramp(void);
 
 /* Direct-to-Display scanout guard (mw4-direct-scanout-arm64.m) */
 extern void mw4_direct_scanout_install(void);
 
-typedef void (*mw4_ir_set_bool_fn)(void *, bool);
+typedef struct {
+    uint64_t budget;
+    uint64_t current_usage;
+    uint64_t available_for_reservation;
+    uint64_t current_reservation;
+} mw4_dxgi_vram_info_t;
 
-/* C helpers called from mw4-runtime-arm64.S */
+typedef void (*mw4_ir_set_bool_fn)(void *, bool);
+typedef void (*mw4_ir_enable_yield_fn)(void *, bool, uint8_t, uint16_t, uint16_t);
+
+/* C helpers called from mw4-runtime-arm64.S (and exported for offline verification) */
 void mw4_rt_stage_bc_apply_c(void *ir_compiler, uint32_t stage);
 void mw4_rt_post_show_window_c(void *hwnd, int cmd);
+__attribute__((visibility("default"))) void *mw4_rt_clamp_dxgi_adapter(void *adapter);
+__attribute__((visibility("default"))) int32_t mw4_rt_post_query_vram(
+    void *adapter, uint32_t group, mw4_dxgi_vram_info_t *info, int32_t hr);
+__attribute__((visibility("default"))) int32_t mw4_rt_post_nvapi_vidmem(
+    uint64_t *p_total, uint64_t *p_free, int32_t rc);
+__attribute__((visibility("default"))) int32_t mw4_rt_post_check_feature_support(
+    void *dev, uint32_t feat, void *data, uint32_t sz, int32_t hr);
 
 /* Shared globals referenced by mw4-runtime-arm64.S and offline verification harness */
 __attribute__((visibility("default"))) uint64_t   g_mw4_rt_orig_compile_resume = 0;
@@ -214,6 +284,19 @@ __attribute__((visibility("default"))) uint64_t   g_mw4_rt_restore_ctx_direct  =
 __attribute__((visibility("default"))) uint64_t   g_mw4_rt_restore_ctx_emul    = 0;
 __attribute__((visibility("default"))) uint32_t   g_mw4_rt_usr1_stack_fix_hits = 0;
 __attribute__((visibility("default"))) uint64_t   g_mw4_rt_orig_show_win_resume = 0;
+__attribute__((visibility("default"))) uint64_t   g_mw4_rt_dxgi_c1_resume      = 0;
+__attribute__((visibility("default"))) uint64_t   g_mw4_rt_dxgi_c2_resume      = 0;
+__attribute__((visibility("default"))) uint64_t   g_mw4_rt_dxgi_qvmi_resume    = 0;
+__attribute__((visibility("default"))) uint64_t   g_mw4_rt_nvapi_vidmem_resume = 0;
+__attribute__((visibility("default"))) uint64_t   g_mw4_rt_cfs_resume          = 0;
+__attribute__((visibility("default"))) uint64_t   g_mw4_rt_vram_budget_bytes   = 0;
+__attribute__((visibility("default"))) uint64_t   g_mw4_rt_vram_shared_bytes   = 0;
+__attribute__((visibility("default"))) atomic_int g_mw4_rt_vram_cap_patched    = 0;
+__attribute__((visibility("default"))) atomic_int g_mw4_rt_nvapi_vidmem_patched = 0;
+__attribute__((visibility("default"))) atomic_int g_mw4_rt_vram_pressure_override = -1;
+__attribute__((visibility("default"))) atomic_int g_mw4_rt_cfs_patched         = 0;
+__attribute__((visibility("default"))) atomic_int g_mw4_rt_cap_depth_bounds_override = -1;
+__attribute__((visibility("default"))) atomic_int g_mw4_rt_cap_atomic64_override     = -1;
 
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_ir_verified           = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_ir_nan_verified       = 0;
@@ -223,33 +306,39 @@ __attribute__((visibility("default"))) atomic_int g_mw4_rt_ir_sincos_verified   
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_ir_ftu_verified       = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_ir_coherent_verified  = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_ir_ffn_verified       = 0;
+__attribute__((visibility("default"))) atomic_int g_mw4_rt_ir_yield_verified     = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_reactive_patched      = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_stage_bc_patched      = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_wm_flush_patched      = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_ntdll_rc_patched      = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_show_win_patched      = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_direct_scanout_armed  = 0;
+__attribute__((visibility("default"))) atomic_int g_mw4_rt_bo6_coload_delegated  = 0;
 
-__attribute__((visibility("default"))) uint32_t   g_mw4_rt_stage_bc_mask         = SIL_BC_STAGE_MASK_COMPUTE_ONLY;
+__attribute__((visibility("default"))) uint32_t   g_mw4_rt_stage_bc_mask         = SIL_BC_STAGE_MASK_ALL;
 __attribute__((visibility("default"))) int        g_mw4_rt_sample_nan_active     = 0;
 __attribute__((visibility("default"))) uint32_t   g_mw4_rt_sample_nan_mask       = SIL_BC_STAGE_MASK_ALL;
+__attribute__((visibility("default"))) int        g_mw4_rt_ir_lod_bias           = -1;
 __attribute__((visibility("default"))) uint32_t   g_mw4_rt_compat_clear_mask     = 0U;
+__attribute__((visibility("default"))) uint32_t   g_mw4_rt_compat_set_mask       = 0U;
 __attribute__((visibility("default"))) uint32_t   g_mw4_rt_compat_stage_mask     = SIL_BC_STAGE_MASK_ALL;
 __attribute__((visibility("default"))) int        g_mw4_rt_ir_unaligned_typed    = -1;
 __attribute__((visibility("default"))) int        g_mw4_rt_ir_reduce_sincos      = -1;
 __attribute__((visibility("default"))) int        g_mw4_rt_ir_float_to_unorm     = -1;
 __attribute__((visibility("default"))) int        g_mw4_rt_ir_flush_frag_nan     = -1;
+__attribute__((visibility("default"))) int        g_mw4_rt_ir_enable_yield       = -1;
 __attribute__((visibility("default"))) int        g_mw4_rt_ir_coherent_active    = 0;
 __attribute__((visibility("default"))) uint32_t   g_mw4_rt_ir_coherent_mask      = SIL_BC_STAGE_MASK_ALL;
 __attribute__((visibility("default"))) int        g_mw4_rt_reactive_mode         = -1;
 
 /* Per-hook enable flags */
-static int g_bc_mask_enabled      = 1;
-static int g_stage_bc_enabled     = 1;
+static int g_bc_mask_enabled      = 0;
+static int g_stage_bc_enabled     = 0;
 static int g_wm_flush_enabled     = 1;
 static int g_sigusr1_enabled      = 1;
 static int g_dialog_guard_enabled = 1;
 static int g_auto_focus_enabled   = 1;
+static int g_cap_fix_enabled      = 1;
 static int g_verbose              = 0;
 
 /* Stage BC telemetry */
@@ -258,7 +347,8 @@ static atomic_uint_least64_t g_stage_bc0[SIL_BC_MAX_STAGES];
 static atomic_uint_least64_t g_stage_first_logged = 0;
 
 /* Pending image headers for cross-image load-order independence */
-static _Atomic(mw4_ir_set_bool_fn)  g_mw4_rt_ir_ffn_fn   = NULL;
+static _Atomic(mw4_ir_set_bool_fn)     g_mw4_rt_ir_ffn_fn   = NULL;
+static _Atomic(mw4_ir_enable_yield_fn) g_mw4_rt_ir_yield_fn = NULL;
 static const struct mach_header_64 *g_pending_d3dm_mh    = NULL;
 static intptr_t                     g_pending_d3dm_slide = 0;
 static const struct mach_header_64 *g_ntdll_mh           = NULL;
@@ -314,8 +404,8 @@ static int parse_opt_reactive_mode_env(const char *name)
     return -1;
 }
 
-/* Returns 0 if unset/empty/invalid; masks to supported bits 7..10 (0x780). */
-static uint32_t parse_opt_compat_clear_env(const char *name)
+/* Returns 0 if unset/empty/invalid; masks to supported_bits. */
+static uint32_t parse_opt_compat_mask_env(const char *name, uint32_t supported_bits)
 {
     const char *v = getenv(name);
     if (!v || !v[0]) return 0U;
@@ -323,7 +413,7 @@ static uint32_t parse_opt_compat_clear_env(const char *name)
     char *end = NULL;
     unsigned long num = strtoul(v, &end, 0);
     if (end == v || !end || *end != '\0') return 0U;
-    return (uint32_t)(num & (unsigned long)SIL_IR_COMPAT_CLEAR_SUPPORTED);
+    return (uint32_t)(num & (unsigned long)supported_bits);
 }
 
 static const char *path_leaf(const char *s)
@@ -333,6 +423,77 @@ static const char *path_leaf(const char *s)
         if (*p == '/' || *p == '\\') leaf = p + 1;
     }
     return leaf;
+}
+
+static int leaf_matches_csv(const char *leaf, const char *csv)
+{
+    if (!leaf || !leaf[0] || !csv || !csv[0]) return 0;
+    size_t leaf_len = strlen(leaf);
+    const char *p = csv;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        size_t tok_len = (size_t)(end - start);
+        if (tok_len > 0 && tok_len == leaf_len) {
+            int has_sep = 0;
+            for (size_t k = 0; k < tok_len; k++) {
+                if (start[k] == '/' || start[k] == '\\') { has_sep = 1; break; }
+            }
+            if (!has_sep && strncasecmp(leaf, start, tok_len) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int bo6_exe_matches_process(void)
+{
+    const char *csv = getenv("SIL_CROSSARCH_EXE");
+    if (!csv || !csv[0]) return 0;
+    int *argcp = _NSGetArgc();
+    char ***argvp = _NSGetArgv();
+    if (!argcp || !argvp || !*argvp) return 0;
+    int argc = *argcp;
+    char **argv = *argvp;
+    for (int i = 0; i < argc && i < 16; i++) {
+        if (!argv[i]) continue;
+        if (leaf_matches_csv(path_leaf(argv[i]), csv)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int is_bo6_ca_image_loaded(void)
+{
+    if (dlsym(RTLD_DEFAULT, "g_bo6_ca_active") != NULL) return 1;
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strcasestr(name, "libbo6-crossarch-arm64.dylib") != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Invariant #13 single-owner detection: when libbo6-crossarch-arm64.dylib is
+ * co-loaded and enabled for this process, it owns winemac.so macdrv_surface_flush,
+ * ntdll.so _restore_context, and win32u.so _NtUserShowWindow while mw4-runtime
+ * retains D3DMetal/IRCompiler/MetalFX/VRAM/Direct Scanout/CDN DNS hooks. */
+static int bo6_ca_owns_overlapping_hooks(void)
+{
+    if (env_is_zero("BO6_CROSSARCH_NOP")) return 0;
+    if (env_is_one("SIL_BO6_CA_ACTIVE")) return 1;
+    atomic_int *active = (atomic_int *)dlsym(RTLD_DEFAULT, "g_bo6_ca_active");
+    if (active && atomic_load_explicit(active, memory_order_acquire) != 0) return 1;
+    if (is_bo6_ca_image_loaded() && bo6_exe_matches_process()) return 1;
+    return 0;
 }
 
 static int is_target_process(void)
@@ -478,6 +639,18 @@ int mw4_rt_verify_words2(const uint32_t got[2], const uint32_t expected[2])
     return (memcmp(got, expected, 8) == 0) ? 1 : 0;
 }
 
+__attribute__((visibility("default")))
+int mw4_rt_verify_words5(const uint32_t got[5], const uint32_t expected[5])
+{
+    return (memcmp(got, expected, 20) == 0) ? 1 : 0;
+}
+
+__attribute__((visibility("default")))
+int mw4_rt_verify_words6(const uint32_t got[6], const uint32_t expected[6])
+{
+    return (memcmp(got, expected, 24) == 0) ? 1 : 0;
+}
+
 /* Verify _IRCompilerSetCompatibilityFlags 11-word tail (+0x30..+0x58, fail-closed). */
 __attribute__((visibility("default")))
 int mw4_rt_verify_compat_tail(const uint32_t got[11])
@@ -593,6 +766,27 @@ void mw4_rt_stage_bc_apply_c(void *ir_compiler, uint32_t stage)
                 fn_ffn(ir_compiler, g_mw4_rt_ir_flush_frag_nan != 0);
             }
         }
+        if (g_mw4_rt_ir_enable_yield >= 0 &&
+            atomic_load_explicit(&g_mw4_rt_ir_yield_verified, memory_order_relaxed)) {
+            mw4_ir_enable_yield_fn fn_yld =
+                atomic_load_explicit(&g_mw4_rt_ir_yield_fn, memory_order_acquire);
+            if (fn_yld != NULL) {
+                if (g_mw4_rt_ir_enable_yield == 0) {
+                    fn_yld(ir_compiler, false, 0U, 0U, 0U);
+                } else {
+                    uint8_t cur_mode = *((uint8_t *)ir_compiler + IR_COMPILER_YIELD_MODE_OFFSET);
+                    if (cur_mode != 0U) {
+                        uint16_t cur_arg3 = 0U, cur_arg4 = 0U;
+                        memcpy(&cur_arg3, (uint8_t *)ir_compiler + IR_COMPILER_YIELD_ARG3_OFFSET, sizeof(cur_arg3));
+                        memcpy(&cur_arg4, (uint8_t *)ir_compiler + IR_COMPILER_YIELD_ARG4_OFFSET, sizeof(cur_arg4));
+                        fn_yld(ir_compiler, true, cur_mode, cur_arg3, cur_arg4);
+                    } else {
+                        /* Apple D3DMetal default yield tuple for Apple9/Apple10: (true, mode=3, 0x80, 0x800) */
+                        fn_yld(ir_compiler, true, 3U, 0x80U, 0x800U);
+                    }
+                }
+            }
+        }
         if (g_mw4_rt_sample_nan_active &&
             atomic_load_explicit(&g_mw4_rt_ir_nan_verified, memory_order_relaxed)) {
             uint8_t want_nan = 1U;
@@ -602,6 +796,14 @@ void mw4_rt_stage_bc_apply_c(void *ir_compiler, uint32_t stage)
             uint8_t *nan_byte = (uint8_t *)ir_compiler + IR_COMPILER_SAMPLE_NAN_OFFSET;
             if (*nan_byte != want_nan) {
                 *nan_byte = want_nan;
+            }
+        }
+        if (g_mw4_rt_ir_lod_bias >= 0 &&
+            atomic_load_explicit(&g_mw4_rt_ir_nan_verified, memory_order_relaxed)) {
+            uint8_t want_lb = (uint8_t)g_mw4_rt_ir_lod_bias;
+            uint8_t *lb_byte = (uint8_t *)ir_compiler + IR_COMPILER_LOD_BIAS_OFFSET;
+            if (*lb_byte != want_lb) {
+                *lb_byte = want_lb;
             }
         }
         if (g_mw4_rt_ir_unaligned_typed >= 0 &&
@@ -654,6 +856,32 @@ void mw4_rt_stage_bc_apply_c(void *ir_compiler, uint32_t stage)
             }
             if (g_mw4_rt_compat_clear_mask & 0x400U) {
                 *((uint8_t *)ir_compiler + IR_COMPILER_COMPAT_BIT10_OFFSET) = 0U;
+            }
+        }
+        if (g_mw4_rt_compat_set_mask != 0U &&
+            stage >= 1U && stage <= 8U &&
+            ((g_mw4_rt_compat_stage_mask & (1U << stage)) != 0U)) {
+            if (atomic_load_explicit(&g_mw4_rt_ir_nan_verified, memory_order_relaxed)) {
+                if (g_mw4_rt_compat_set_mask & 0x008U) {
+                    *((uint8_t *)ir_compiler + IR_COMPILER_LOD_BIAS_OFFSET) = 1U;
+                }
+                if (g_mw4_rt_compat_set_mask & 0x020U) {
+                    *((uint8_t *)ir_compiler + IR_COMPILER_SAMPLE_NAN_OFFSET) = 1U;
+                }
+            }
+            if (atomic_load_explicit(&g_mw4_rt_ir_compat_tail_verified, memory_order_relaxed)) {
+                if (g_mw4_rt_compat_set_mask & 0x080U) {
+                    *((uint8_t *)ir_compiler + IR_COMPILER_COMPAT_BIT7_OFFSET) = 1U;
+                }
+                if (g_mw4_rt_compat_set_mask & 0x100U) {
+                    *((uint8_t *)ir_compiler + IR_COMPILER_COMPAT_BIT8_OFFSET) = 1U;
+                }
+                if (g_mw4_rt_compat_set_mask & 0x200U) {
+                    *((uint8_t *)ir_compiler + IR_COMPILER_COMPAT_BIT9_OFFSET) = 1U;
+                }
+                if (g_mw4_rt_compat_set_mask & 0x400U) {
+                    *((uint8_t *)ir_compiler + IR_COMPILER_COMPAT_BIT10_OFFSET) = 1U;
+                }
             }
         }
     }
@@ -713,6 +941,10 @@ static int ir_hook_ready(void)
         atomic_load_explicit(&g_mw4_rt_ir_ffn_verified, memory_order_acquire)) {
         return 1;
     }
+    if (g_mw4_rt_ir_enable_yield >= 0 &&
+        atomic_load_explicit(&g_mw4_rt_ir_yield_verified, memory_order_acquire)) {
+        return 1;
+    }
     return 0;
 }
 
@@ -728,6 +960,27 @@ static void verify_metalirconverter(const struct mach_header_64 *mh, intptr_t sl
             atomic_store_explicit(&g_mw4_rt_ir_ffn_verified, 1, memory_order_release);
         } else if (g_mw4_rt_ir_flush_frag_nan >= 0) {
             fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter IRCompilerFlushFragmentColorNanToZero missing\n");
+            fflush(stderr);
+        }
+    }
+
+    if (!atomic_load_explicit(&g_mw4_rt_ir_yield_verified, memory_order_acquire)) {
+        uint64_t p_yld = find_macho_sym(mh, slide,
+                "__Z21IRCompilerEnableYieldP10IRCompilerb17DXIL2AIRYieldModett");
+        if (p_yld) {
+            uint32_t yld_got[5] = {0};
+            if (safe_read(p_yld, yld_got, sizeof(yld_got)) &&
+                mw4_rt_verify_words5(yld_got, kExpectedIREnableYield)) {
+                atomic_store_explicit(&g_mw4_rt_ir_yield_fn,
+                                      (mw4_ir_enable_yield_fn)(uintptr_t)p_yld,
+                                      memory_order_release);
+                atomic_store_explicit(&g_mw4_rt_ir_yield_verified, 1, memory_order_release);
+            } else if (g_mw4_rt_ir_enable_yield >= 0) {
+                fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter IRCompilerEnableYield mismatch\n");
+                fflush(stderr);
+            }
+        } else if (g_mw4_rt_ir_enable_yield >= 0) {
+            fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter IRCompilerEnableYield missing\n");
             fflush(stderr);
         }
     }
@@ -831,12 +1084,18 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
     }
 
     atomic_store_explicit(&g_mw4_rt_stage_bc_patched, 1, memory_order_release);
-    char extra[224];
+    char extra[256];
     size_t pos = 0;
     extra[0] = '\0';
     if (g_mw4_rt_sample_nan_active &&
         atomic_load_explicit(&g_mw4_rt_ir_nan_verified, memory_order_relaxed)) {
         pos += (size_t)snprintf(extra + pos, sizeof(extra) - pos, " +snm=0x%03x", g_mw4_rt_sample_nan_mask);
+    }
+    if (g_mw4_rt_ir_lod_bias >= 0 &&
+        atomic_load_explicit(&g_mw4_rt_ir_nan_verified, memory_order_relaxed) &&
+        pos < sizeof(extra)) {
+        int n = snprintf(extra + pos, sizeof(extra) - pos, " +lb=%d", g_mw4_rt_ir_lod_bias);
+        if (n > 0) pos += (size_t)n < (sizeof(extra) - pos) ? (size_t)n : (sizeof(extra) - pos - 1);
     }
     if (g_mw4_rt_ir_unaligned_typed >= 0 &&
         atomic_load_explicit(&g_mw4_rt_ir_unaligned_verified, memory_order_relaxed)) {
@@ -858,6 +1117,12 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
         int n = snprintf(extra + pos, sizeof(extra) - pos, " +ffn=%d", g_mw4_rt_ir_flush_frag_nan);
         if (n > 0) pos += (size_t)n < (sizeof(extra) - pos) ? (size_t)n : (sizeof(extra) - pos - 1);
     }
+    if (g_mw4_rt_ir_enable_yield >= 0 &&
+        atomic_load_explicit(&g_mw4_rt_ir_yield_verified, memory_order_relaxed) &&
+        pos < sizeof(extra)) {
+        int n = snprintf(extra + pos, sizeof(extra) - pos, " +yld=%d", g_mw4_rt_ir_enable_yield);
+        if (n > 0) pos += (size_t)n < (sizeof(extra) - pos) ? (size_t)n : (sizeof(extra) - pos - 1);
+    }
     if (g_mw4_rt_ir_coherent_active &&
         atomic_load_explicit(&g_mw4_rt_ir_coherent_verified, memory_order_relaxed) &&
         pos < sizeof(extra)) {
@@ -867,11 +1132,24 @@ static void try_hook_d3dmetal(const struct mach_header_64 *mh, intptr_t slide)
     if (g_mw4_rt_compat_clear_mask != 0U &&
         atomic_load_explicit(&g_mw4_rt_ir_compat_tail_verified, memory_order_relaxed) &&
         pos < sizeof(extra)) {
+        int n;
         if (g_mw4_rt_compat_stage_mask != SIL_BC_STAGE_MASK_ALL) {
-            (void)snprintf(extra + pos, sizeof(extra) - pos, " +cm=0x%x@0x%03x",
-                           g_mw4_rt_compat_clear_mask, g_mw4_rt_compat_stage_mask);
+            n = snprintf(extra + pos, sizeof(extra) - pos, " +cm=0x%x@0x%03x",
+                         g_mw4_rt_compat_clear_mask, g_mw4_rt_compat_stage_mask);
         } else {
-            (void)snprintf(extra + pos, sizeof(extra) - pos, " +cm=0x%x", g_mw4_rt_compat_clear_mask);
+            n = snprintf(extra + pos, sizeof(extra) - pos, " +cm=0x%x", g_mw4_rt_compat_clear_mask);
+        }
+        if (n > 0) pos += (size_t)n < (sizeof(extra) - pos) ? (size_t)n : (sizeof(extra) - pos - 1);
+    }
+    if (g_mw4_rt_compat_set_mask != 0U &&
+        (atomic_load_explicit(&g_mw4_rt_ir_nan_verified, memory_order_relaxed) ||
+         atomic_load_explicit(&g_mw4_rt_ir_compat_tail_verified, memory_order_relaxed)) &&
+        pos < sizeof(extra)) {
+        if (g_mw4_rt_compat_stage_mask != SIL_BC_STAGE_MASK_ALL) {
+            (void)snprintf(extra + pos, sizeof(extra) - pos, " +cms=0x%x@0x%03x",
+                           g_mw4_rt_compat_set_mask, g_mw4_rt_compat_stage_mask);
+        } else {
+            (void)snprintf(extra + pos, sizeof(extra) - pos, " +cms=0x%x", g_mw4_rt_compat_set_mask);
         }
     }
     if (g_bc_mask_enabled &&
@@ -1008,6 +1286,7 @@ static uint64_t find_winemac_flush_site(const struct mach_header_64 *mh, intptr_
 static void try_patch_winemac_deadlock(const struct mach_header_64 *mh, intptr_t slide)
 {
     if (!g_wm_flush_enabled || atomic_load_explicit(&g_mw4_rt_wm_flush_patched, memory_order_acquire)) return;
+    if (bo6_ca_owns_overlapping_hooks()) return;
     uint64_t p_get = find_macho_sym(mh, slide, "_get_win_data");
     uint64_t p_rel = find_macho_sym(mh, slide, "_release_win_data");
     uint64_t p_hid = find_macho_sym(mh, slide, "_macdrv_set_view_hidden");
@@ -1091,6 +1370,7 @@ static void try_patch_ntdll_restore_context(void)
         !g_ntdll_mh || !g_libca_mh) {
         return;
     }
+    if (bo6_ca_owns_overlapping_hooks()) return;
 
     uint64_t p_usr1 = find_macho_sym(g_ntdll_mh, g_ntdll_slide, "_usr1_handler");
     uint64_t p_rc   = find_macho_sym(g_ntdll_mh, g_ntdll_slide, "_restore_context");
@@ -1165,14 +1445,34 @@ static void activate_cocoa_app_main(void *ctx)
     void *(*fn_sel)(const char *)       = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "sel_registerName");
     void *fn_msg                        = dlsym(RTLD_DEFAULT, "objc_msgSend");
     if (!fn_get_class || !fn_sel || !fn_msg) return;
+
+    void *(*msg0)(void *, void *)                    = (void *(*)(void *, void *))fn_msg;
+    void (*msg_void)(void *, void *)                 = (void (*)(void *, void *))fn_msg;
+    void (*msg_bool)(void *, void *, signed char)    = (void (*)(void *, void *, signed char))fn_msg;
+    void (*msg_ulong)(void *, void *, unsigned long) = (void (*)(void *, void *, unsigned long))fn_msg;
+    signed char (*msg_resp)(void *, void *, void *)  = (signed char (*)(void *, void *, void *))fn_msg;
+
+    void *nsapp_cls = fn_get_class("NSApplication");
+    if (nsapp_cls) {
+        void *nsapp = msg0(nsapp_cls, fn_sel("sharedApplication"));
+        if (nsapp) {
+            void *sel_act = fn_sel("activate");
+            if (msg_resp(nsapp, fn_sel("respondsToSelector:"), sel_act)) {
+                /* macOS 14-27.3 Cooperative Activation ([NSApp activate]) */
+                msg_void(nsapp, sel_act);
+                return;
+            }
+            msg_bool(nsapp, fn_sel("activateIgnoringOtherApps:"), (signed char)1);
+        }
+    }
+
+    /* Fallback for pre-macOS 14 when [NSApp activate] is unavailable */
     void *cls = fn_get_class("NSRunningApplication");
     if (!cls) return;
-    void *(*msg0)(void *, void *) = (void *(*)(void *, void *))fn_msg;
     void *app = msg0(cls, fn_sel("currentApplication"));
     if (!app) return;
-    void (*msg1)(void *, void *, unsigned long) = (void (*)(void *, void *, unsigned long))fn_msg;
     /* NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps = 3 */
-    msg1(app, fn_sel("activateWithOptions:"), 3UL);
+    msg_ulong(app, fn_sel("activateWithOptions:"), 3UL);
 }
 
 static int utf16_stripped_contains(const uint16_t *u16, int len, const char *needle)
@@ -1297,6 +1597,7 @@ static void try_hook_win32u_show_window(const struct mach_header_64 *mh, intptr_
         atomic_load_explicit(&g_mw4_rt_show_win_patched, memory_order_acquire)) {
         return;
     }
+    if (bo6_ca_owns_overlapping_hooks()) return;
 
     uint64_t p_sw  = find_macho_sym(mh, slide, "_NtUserShowWindow");
     uint64_t p_txt = find_macho_sym(mh, slide, "_NtUserInternalGetWindowText");
@@ -1334,6 +1635,452 @@ static void try_hook_win32u_show_window(const struct mach_header_64 *mh, intptr_
 }
 
 /* =========================================================================
+ * Hook 5: Dynamic DXGI / NVAPI VRAM Budget Cap (Pressure-Adaptive)
+ * ========================================================================= */
+
+#define MW4_DXGI_ADAPTER_DEDICATED_OFF   0x1c0ULL
+#define MW4_DXGI_ADAPTER_SHARED_OFF      0x1d0ULL
+#define MW4_VRAM_BUDGET_MIN_MB           2048ULL
+#define MW4_VRAM_BUDGET_MAX_MB           131072ULL
+#define MW4_VRAM_SHARED_MIN_MB           512ULL
+#define MW4_VRAM_SHARED_MAX_MB           65536ULL
+#define MW4_VRAM_PRESSURE_CACHE_NS       500000000ULL /* 500 ms */
+
+static const char *kDxgiQueryVramSym =
+    "__ZN11DXGIAdapter20QueryVideoMemoryInfoEj25DXGI_MEMORY_SEGMENT_GROUPP28DXGI_QUERY_VIDEO_MEMORY_INFO";
+static const char *kDxgiCtorC1Sym =
+    "__ZN11DXGIAdapterC1EP11DXGIFactoryPU19objcproto9MTLDevice11objc_object";
+static const char *kDxgiCtorC2Sym =
+    "__ZN11DXGIAdapterC2EP11DXGIFactoryPU19objcproto9MTLDevice11objc_object";
+static const char *kNvapiVidmemSym =
+    "__ZN5nvapi33NvAPI_D3D12_QueryCpuVisibleVidmemEP12ID3D12DevicePyS2_";
+
+static const uint32_t kExpectedDxgiQvmiPrologue[6] = {
+    0xf81c0ff2U, /* str x18, [sp, #-0x40]! */
+    0xa90157f6U, /* stp x22, x21, [sp, #0x10] */
+    0xa9024ff4U, /* stp x20, x19, [sp, #0x20] */
+    0xa9037bfdU, /* stp x29, x30, [sp, #0x30] */
+    0xaa0003f5U, /* mov x21, x0 */
+    0x52800ae0U  /* mov w0, #0x57 */
+};
+
+/* Verifies DXGIAdapter DedicatedVideoMemory (+0x1c0) & SharedSystemMemory (+0x1d0) offsets */
+static const uint32_t kExpectedDxgiQvmiLayout[5] = {
+    0x7100005fU, /* cmp  w2, #0x0 */
+    0x52803a08U, /* mov  w8, #0x1d0 */
+    0x52803809U, /* mov  w9, #0x1c0 */
+    0x9a880128U, /* csel x8, x9, x8, eq */
+    0xf8686ab6U  /* ldr  x22, [x21, x8] */
+};
+
+static const uint32_t kExpectedDxgiCtorC1Prologue[6] = {
+    0xd10203ffU, /* sub sp, sp, #0x80 */
+    0xa9026ffcU, /* stp x28, x27, [sp, #0x20] */
+    0xa90367faU, /* stp x26, x25, [sp, #0x30] */
+    0xa9045ff8U, /* stp x24, x23, [sp, #0x40] */
+    0xa90557f6U, /* stp x22, x21, [sp, #0x50] */
+    0xa9064ff4U  /* stp x20, x19, [sp, #0x60] */
+};
+
+static const uint32_t kExpectedDxgiCtorC2Prologue[6] = {
+    0xd101c3ffU, /* sub sp, sp, #0x70 */
+    0xa90267faU, /* stp x26, x25, [sp, #0x20] */
+    0xa9035ff8U, /* stp x24, x23, [sp, #0x30] */
+    0xa90457f6U, /* stp x22, x21, [sp, #0x40] */
+    0xa9054ff4U, /* stp x20, x19, [sp, #0x50] */
+    0xa9067bfdU  /* stp x29, x30, [sp, #0x60] */
+};
+
+static const uint32_t kExpectedNvapiVidmemPrologue[6] = {
+    0xd10143ffU, /* sub sp, sp, #0x50 */
+    0xf9000bf2U, /* str x18, [sp, #0x10] */
+    0xa90257f6U, /* stp x22, x21, [sp, #0x20] */
+    0xa9034ff4U, /* stp x20, x19, [sp, #0x30] */
+    0xa9047bfdU, /* stp x29, x30, [sp, #0x40] */
+    0xb4000260U  /* cbz x0, +0x4c */
+};
+
+static atomic_uint_fast64_t g_vram_pressure_last_ns = 0;
+static atomic_int           g_vram_pressure_cached  = 1; /* 1=NORMAL, 2=WARN, 4=CRITICAL */
+
+static uint64_t parse_u64_range_str(const char *s, uint64_t min_val, uint64_t max_val)
+{
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s < '0' || *s > '9') return 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (!end || end == s) return 0;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end != '\0') return 0;
+    if ((uint64_t)v < min_val || (uint64_t)v > max_val) return 0;
+    return (uint64_t)v;
+}
+
+static int mw4_rt_vm_pressure_level(void)
+{
+    int ov = atomic_load_explicit(&g_mw4_rt_vram_pressure_override, memory_order_relaxed);
+    if (ov >= 0) return ov;
+
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    uint64_t last = atomic_load_explicit(&g_vram_pressure_last_ns, memory_order_relaxed);
+    if (last != 0 && now >= last && (now - last) < MW4_VRAM_PRESSURE_CACHE_NS) {
+        return atomic_load_explicit(&g_vram_pressure_cached, memory_order_relaxed);
+    }
+
+    int level = 1;
+    size_t sz = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &sz, NULL, 0) != 0) {
+        level = 1;
+    }
+    atomic_store_explicit(&g_vram_pressure_cached, level, memory_order_relaxed);
+    atomic_store_explicit(&g_vram_pressure_last_ns, now, memory_order_relaxed);
+    return level;
+}
+
+static uint64_t mw4_rt_effective_vram_cap_bytes(void)
+{
+    uint64_t base = g_mw4_rt_vram_budget_bytes;
+    if (base == 0) return 0;
+
+    int lvl = mw4_rt_vm_pressure_level();
+    uint64_t eff = base;
+    if (lvl >= 4) {
+        eff = (base * 3ULL) / 4ULL;   /* CRITICAL: -25% */
+    } else if (lvl >= 2) {
+        eff = (base * 17ULL) / 20ULL; /* WARN: -15% */
+    }
+
+    uint64_t floor_bytes = (base * 3ULL) / 5ULL; /* >= 60% of base cap */
+    if (floor_bytes < (1024ULL << 20)) floor_bytes = (1024ULL << 20);
+    if (eff < floor_bytes) eff = floor_bytes;
+    return eff;
+}
+
+__attribute__((visibility("default")))
+void *mw4_rt_clamp_dxgi_adapter(void *adapter)
+{
+    if (!adapter || g_mw4_rt_vram_budget_bytes == 0) return adapter;
+
+    uint64_t *p_ded = (uint64_t *)((uint8_t *)adapter + MW4_DXGI_ADAPTER_DEDICATED_OFF);
+    uint64_t *p_shr = (uint64_t *)((uint8_t *)adapter + MW4_DXGI_ADAPTER_SHARED_OFF);
+    uint64_t ded = *p_ded;
+    uint64_t shr = *p_shr;
+
+    /* Sanity bounds (256 MiB .. 4 TiB) ensure we never clobber shifted layouts */
+    if (ded >= (256ULL << 20) && ded <= (4096ULL << 30)) {
+        if (ded > g_mw4_rt_vram_budget_bytes) {
+            *p_ded = g_mw4_rt_vram_budget_bytes;
+        }
+    }
+    if (g_mw4_rt_vram_shared_bytes > 0 &&
+        shr >= (256ULL << 20) && shr <= (4096ULL << 30)) {
+        if (shr > g_mw4_rt_vram_shared_bytes) {
+            *p_shr = g_mw4_rt_vram_shared_bytes;
+        }
+    }
+    return adapter;
+}
+
+__attribute__((visibility("default")))
+int32_t mw4_rt_post_query_vram(void *adapter, uint32_t group, mw4_dxgi_vram_info_t *info, int32_t hr)
+{
+    (void)adapter;
+    if (hr != 0 || !info || g_mw4_rt_vram_budget_bytes == 0) return hr;
+
+    if (group == 0U) { /* DXGI_MEMORY_SEGMENT_GROUP_LOCAL */
+        uint64_t cap = mw4_rt_effective_vram_cap_bytes();
+        if (cap > 0 && info->budget > cap) {
+            info->budget = cap;
+        }
+        uint64_t half = info->budget >> 1;
+        if (info->available_for_reservation > half) {
+            info->available_for_reservation = half;
+        }
+    } else if (group == 1U) { /* DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL */
+        uint64_t scap = g_mw4_rt_vram_shared_bytes;
+        if (scap > 0 && info->budget > scap) {
+            info->budget = scap;
+        }
+        uint64_t half = info->budget >> 1;
+        if (info->available_for_reservation > half) {
+            info->available_for_reservation = half;
+        }
+    }
+    return hr;
+}
+
+__attribute__((visibility("default")))
+int32_t mw4_rt_post_nvapi_vidmem(uint64_t *p_total, uint64_t *p_free, int32_t rc)
+{
+    if (rc != 0 || g_mw4_rt_vram_budget_bytes == 0) return rc;
+
+    uint64_t cap = mw4_rt_effective_vram_cap_bytes();
+    if (cap == 0) return rc;
+
+    uint64_t orig_total = p_total ? *p_total : 0;
+    uint64_t orig_free  = p_free  ? *p_free  : 0;
+    uint64_t used = (p_total && p_free && orig_total >= orig_free) ? (orig_total - orig_free) : 0;
+
+    if (p_total && *p_total > cap) {
+        *p_total = cap;
+    }
+    if (p_free) {
+        if (p_total) {
+            uint64_t new_total = *p_total;
+            *p_free = (new_total > used) ? (new_total - used) : 0;
+        } else if (*p_free > cap) {
+            *p_free = cap;
+        }
+    }
+    return rc;
+}
+
+static int install_static_detour6(uint64_t p_fn, const uint32_t expected[6],
+                                  void (*tramp)(void), uint64_t *out_resume)
+{
+    uint32_t got[6] = {0};
+    if (!p_fn || !safe_read(p_fn, got, sizeof(got))) return 0;
+    if (memcmp(got, expected, sizeof(got)) != 0) return 0;
+
+    *out_resume = p_fn + 16ULL;
+    atomic_thread_fence(memory_order_release);
+
+    uint32_t detour[4];
+    uint64_t target = (uint64_t)(uintptr_t)tramp;
+    detour[0] = 0x58000050U; /* ldr x16, .+8 */
+    detour[1] = 0xD61F0200U; /* br  x16 */
+    memcpy(&detour[2], &target, sizeof(target));
+
+    if (!patch_exec_bytes(p_fn, (const uint8_t *)detour, sizeof(detour))) {
+        *out_resume = 0;
+        return 0;
+    }
+    return 1;
+}
+
+static void try_hook_d3dmetal_vram_budget(const struct mach_header_64 *mh, intptr_t slide)
+{
+    if (g_mw4_rt_vram_budget_bytes == 0 ||
+        atomic_load_explicit(&g_mw4_rt_vram_cap_patched, memory_order_acquire)) {
+        return;
+    }
+
+    uint64_t p_qvmi = find_macho_sym(mh, slide, kDxgiQueryVramSym);
+    if (!p_qvmi) return;
+
+    /* Self-verify both QueryVideoMemoryInfo prologue AND +0x1c0/+0x1d0 layout
+       before touching QueryVideoMemoryInfo or DXGIAdapter constructors. */
+    uint32_t layout[5] = {0};
+    if (!safe_read(p_qvmi + 0x44ULL, layout, sizeof(layout)) ||
+        memcmp(layout, kExpectedDxgiQvmiLayout, sizeof(layout)) != 0) {
+        if (g_verbose) {
+            fprintf(stderr, "[mw4-rt] fail-closed: DXGIAdapter QueryVideoMemoryInfo layout mismatch\n");
+            fflush(stderr);
+        }
+        return;
+    }
+
+    if (!install_static_detour6(p_qvmi, kExpectedDxgiQvmiPrologue,
+                                mw4_rt_dxgi_query_vram_tramp,
+                                &g_mw4_rt_dxgi_qvmi_resume)) {
+        if (g_verbose) {
+            fprintf(stderr, "[mw4-rt] fail-closed: DXGIAdapter QueryVideoMemoryInfo prologue mismatch\n");
+            fflush(stderr);
+        }
+        return;
+    }
+
+    /* Patch DXGIAdapter C1/C2 constructors so GetDesc/1/2/3 & unpackers report
+       the exact same capped DedicatedVideoMemory / SharedSystemMemory. */
+    uint64_t p_c1 = find_macho_sym(mh, slide, kDxgiCtorC1Sym);
+    uint64_t p_c2 = find_macho_sym(mh, slide, kDxgiCtorC2Sym);
+    int c1_ok = install_static_detour6(p_c1, kExpectedDxgiCtorC1Prologue,
+                                       mw4_rt_dxgi_ctor_c1_tramp,
+                                       &g_mw4_rt_dxgi_c1_resume);
+    int c2_ok = install_static_detour6(p_c2, kExpectedDxgiCtorC2Prologue,
+                                       mw4_rt_dxgi_ctor_c2_tramp,
+                                       &g_mw4_rt_dxgi_c2_resume);
+
+    /* Optional fail-closed NVAPI parity hook */
+    uint64_t p_nvapi = find_macho_sym(mh, slide, kNvapiVidmemSym);
+    int nvapi_ok = install_static_detour6(p_nvapi, kExpectedNvapiVidmemPrologue,
+                                          mw4_rt_nvapi_vidmem_tramp,
+                                          &g_mw4_rt_nvapi_vidmem_resume);
+    if (nvapi_ok) {
+        atomic_store_explicit(&g_mw4_rt_nvapi_vidmem_patched, 1, memory_order_release);
+    }
+
+    atomic_store_explicit(&g_mw4_rt_vram_cap_patched, 1, memory_order_release);
+    fprintf(stderr,
+            "[mw4-rt] capped DXGI VRAM budget -> %llu MiB dedicated / %llu MiB shared (pressure-adaptive%s%s)\n",
+            (unsigned long long)(g_mw4_rt_vram_budget_bytes >> 20),
+            (unsigned long long)(g_mw4_rt_vram_shared_bytes >> 20),
+            (c1_ok || c2_ok) ? ", desc" : "",
+            nvapi_ok ? ", nvapi" : "");
+    fflush(stderr);
+}
+
+/* =========================================================================
+ * Hook 7: D3DMetal D3D12Device::CheckFeatureSupport Apple7-Apple9 Guard
+ * ========================================================================= */
+
+static const char *kCfsSym =
+    "__ZN11D3D12Device19CheckFeatureSupportE13D3D12_FEATUREPvj";
+
+static const uint32_t kExpectedCfsPrologue[6] = {
+    0xaa0003e8U, /* mov  x8, x0 */
+    0x52800ae0U, /* mov  w0, #0x57 */
+    0x72b000e0U, /* movk w0, #0x8007, lsl #16 (E_INVALIDARG) */
+    0xb4003402U, /* cbz  x2, 0x57f9c */
+    0xd10183ffU, /* sub  sp, sp, #0x60 */
+    0xf9001bf2U  /* str  x18, [sp, #0x30] */
+};
+
+/* Feature 18 (D3D12_FEATURE_D3D12_OPTIONS2) site at +0xb0 (0x579c0..0x579cc) */
+static const uint32_t kExpectedCfsFeat18[4] = {
+    0x7100207fU, /* cmp     w3, #0x8 */
+    0x54002e41U, /* b.ne    0x57f8c */
+    0x52800000U, /* mov     w0, #0x0 */
+    0x0f000420U  /* movi.2s v0, #0x1 */
+};
+
+static pthread_once_t g_cfs_caps_once       = PTHREAD_ONCE_INIT;
+static int            g_cfs_hw_depth_bounds = 1; /* fail-closed: treat as supported if unknown */
+static int            g_cfs_hw_atomic64     = 1; /* fail-closed: treat as supported if unknown */
+
+static void mw4_rt_cfs_probe_metal_once(void)
+{
+    typedef void *(*fn_mtl_default_dev)(void);
+    typedef void *(*fn_sel_reg)(const char *);
+    typedef uint8_t (*fn_msg_bool0)(void *, void *);
+    typedef uint8_t (*fn_msg_resp)(void *, void *, void *);
+    typedef void (*fn_msg_void0)(void *, void *);
+    typedef void *(*fn_pool_push)(void);
+    typedef void (*fn_pool_pop)(void *);
+
+    fn_mtl_default_dev fn_create =
+        (fn_mtl_default_dev)dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+    fn_sel_reg fn_sel =
+        (fn_sel_reg)dlsym(RTLD_DEFAULT, "sel_registerName");
+    void *fn_msg = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!fn_create || !fn_sel || !fn_msg) {
+        return;
+    }
+
+    fn_pool_push pool_push = (fn_pool_push)dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPush");
+    fn_pool_pop  pool_pop  = (fn_pool_pop)dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPop");
+    void *pool = pool_push ? pool_push() : NULL;
+
+    void *dev = fn_create();
+    if (dev) {
+        fn_msg_resp  msg_resp  = (fn_msg_resp)fn_msg;
+        fn_msg_bool0 msg_bool0 = (fn_msg_bool0)fn_msg;
+        fn_msg_void0 msg_void0 = (fn_msg_void0)fn_msg;
+
+        void *sel_resp = fn_sel("respondsToSelector:");
+        void *sel_db   = fn_sel("supportsDepthBoundsTesting");
+        void *sel_a64  = fn_sel("supportsAtomicUlongVoidMinMax");
+        if (sel_resp) {
+            if (sel_db && msg_resp(dev, sel_resp, sel_db)) {
+                g_cfs_hw_depth_bounds = msg_bool0(dev, sel_db) ? 1 : 0;
+            }
+            if (sel_a64 && msg_resp(dev, sel_resp, sel_a64)) {
+                g_cfs_hw_atomic64 = msg_bool0(dev, sel_a64) ? 1 : 0;
+            }
+        }
+
+        void *sel_rel = fn_sel("release");
+        if (sel_rel) {
+            msg_void0(dev, sel_rel);
+        }
+    }
+
+    if (pool_pop && pool) {
+        pool_pop(pool);
+    }
+}
+
+static void mw4_rt_cfs_get_caps(int *out_depth_bounds, int *out_atomic64)
+{
+    int ov_db  = atomic_load_explicit(&g_mw4_rt_cap_depth_bounds_override, memory_order_relaxed);
+    int ov_a64 = atomic_load_explicit(&g_mw4_rt_cap_atomic64_override, memory_order_relaxed);
+    if (ov_db < 0 || ov_a64 < 0) {
+        pthread_once(&g_cfs_caps_once, mw4_rt_cfs_probe_metal_once);
+    }
+    *out_depth_bounds = (ov_db >= 0) ? (ov_db != 0 ? 1 : 0) : g_cfs_hw_depth_bounds;
+    *out_atomic64     = (ov_a64 >= 0) ? (ov_a64 != 0 ? 1 : 0) : g_cfs_hw_atomic64;
+}
+
+__attribute__((visibility("default")))
+int32_t mw4_rt_post_check_feature_support(void *dev, uint32_t feat, void *data,
+                                          uint32_t sz, int32_t hr)
+{
+    (void)dev;
+    if (hr != 0 || data == NULL) {
+        return hr;
+    }
+    if (feat != 18U && feat != 37U) {
+        return hr;
+    }
+
+    int has_depth_bounds = 1;
+    int has_atomic64 = 1;
+    mw4_rt_cfs_get_caps(&has_depth_bounds, &has_atomic64);
+
+    if (feat == 18U && sz >= 8U && !has_depth_bounds) {
+        uint32_t zero = 0U;
+        memcpy((uint8_t *)data, &zero, sizeof(zero));
+    } else if (feat == 37U && sz >= 16U && !has_atomic64) {
+        uint32_t zeros[2] = { 0U, 0U };
+        memcpy((uint8_t *)data + 8U, zeros, sizeof(zeros));
+    }
+    return hr;
+}
+
+static void try_hook_d3dmetal_cfs(const struct mach_header_64 *mh, intptr_t slide)
+{
+    if (!g_cap_fix_enabled ||
+        atomic_load_explicit(&g_mw4_rt_cfs_patched, memory_order_acquire)) {
+        return;
+    }
+
+    uint64_t p_fn = find_macho_sym(mh, slide, kCfsSym);
+    if (!p_fn) return;
+
+    uint32_t f18[4] = {0};
+    if (!safe_read(p_fn + 0xb0ULL, f18, sizeof(f18)) ||
+        !mw4_rt_verify_words4(f18, kExpectedCfsFeat18)) {
+        fprintf(stderr, "[mw4-rt] fail-closed: D3DMetal CheckFeatureSupport Feature 18 mismatch\n");
+        fflush(stderr);
+        return;
+    }
+
+    if (!install_static_detour6(p_fn, kExpectedCfsPrologue,
+                                mw4_rt_cfs_tramp,
+                                &g_mw4_rt_cfs_resume)) {
+        fprintf(stderr, "[mw4-rt] fail-closed: D3DMetal CheckFeatureSupport prologue mismatch\n");
+        fflush(stderr);
+        return;
+    }
+
+    atomic_store_explicit(&g_mw4_rt_cfs_patched, 1, memory_order_release);
+
+    int has_db = 1, has_a64 = 1;
+    mw4_rt_cfs_get_caps(&has_db, &has_a64);
+    const char *cap_desc = "native";
+    if (!has_db && !has_a64) {
+        cap_desc = "depthBounds=0 atomic64=0";
+    } else if (!has_db) {
+        cap_desc = "depthBounds=0";
+    } else if (!has_a64) {
+        cap_desc = "atomic64=0";
+    }
+    fprintf(stderr, "[mw4-rt] guarded D3D12Device::CheckFeatureSupport (%s)\n", cap_desc);
+    fflush(stderr);
+}
+
+/* =========================================================================
  * dyld Image Callback & Constructor
  * ========================================================================= */
 
@@ -1349,7 +2096,8 @@ static void on_image_added(const struct mach_header *mh, intptr_t slide)
     /* Hook 1: libmetalirconverter.dylib + D3DMetal.framework/D3DMetal */
     if (g_stage_bc_enabled && !atomic_load_explicit(&g_mw4_rt_stage_bc_patched, memory_order_acquire)) {
         if ((!atomic_load_explicit(&g_mw4_rt_ir_verified, memory_order_acquire) ||
-             !atomic_load_explicit(&g_mw4_rt_ir_ffn_verified, memory_order_acquire)) &&
+             !atomic_load_explicit(&g_mw4_rt_ir_ffn_verified, memory_order_acquire) ||
+             !atomic_load_explicit(&g_mw4_rt_ir_yield_verified, memory_order_acquire)) &&
             strcasestr(fname, "libmetalirconverter.dylib")) {
             verify_metalirconverter(mh64, slide);
             if (ir_hook_ready() && g_pending_d3dm_mh) {
@@ -1374,6 +2122,28 @@ static void on_image_added(const struct mach_header *mh, intptr_t slide)
         !strcasestr(fname, "libdxilconv") &&
         !strcasestr(fname, "libdxccontainer")) {
         try_hook_d3dmetal_reactive_mode(mh64, slide);
+    }
+
+    /* Hook 5: opt-in D3DMetal dynamic DXGI/NVAPI VRAM budget cap */
+    if (g_mw4_rt_vram_budget_bytes > 0 &&
+        !atomic_load_explicit(&g_mw4_rt_vram_cap_patched, memory_order_acquire) &&
+        strcasestr(fname, "D3DMetal.framework") &&
+        !strcasestr(fname, "libmetalirconverter") &&
+        !strcasestr(fname, "libdxcompiler") &&
+        !strcasestr(fname, "libdxilconv") &&
+        !strcasestr(fname, "libdxccontainer")) {
+        try_hook_d3dmetal_vram_budget(mh64, slide);
+    }
+
+    /* Hook 7: D3DMetal D3D12Device::CheckFeatureSupport Apple7-Apple9 capability guard */
+    if (g_cap_fix_enabled &&
+        !atomic_load_explicit(&g_mw4_rt_cfs_patched, memory_order_acquire) &&
+        strcasestr(fname, "D3DMetal.framework") &&
+        !strcasestr(fname, "libmetalirconverter") &&
+        !strcasestr(fname, "libdxcompiler") &&
+        !strcasestr(fname, "libdxilconv") &&
+        !strcasestr(fname, "libdxccontainer")) {
+        try_hook_d3dmetal_cfs(mh64, slide);
     }
 
     /* Hook 2: winemac.so */
@@ -1412,12 +2182,41 @@ static void mw4_runtime_init(void)
     if (env_is_zero("MW4_RUNTIME_GUARD") || env_is_zero("MW4_RUNTIME_ARM64")) return;
     if (!is_target_process()) return;
 
-    g_bc_mask_enabled      = !env_is_zero("SIL_STAGE_BC") && !env_is_zero("MW4_STAGE_BC") && !env_is_zero("D3DM_BOUNDS_CHECK");
-    g_wm_flush_enabled     = !env_is_zero("MW4_SURFACE_FLUSH_GUARD");
-    g_sigusr1_enabled      = !env_is_zero("MW4_SIGUSR1_GUARD");
-    g_dialog_guard_enabled = !env_is_zero("MW4_DIALOG_GUARD") && !env_is_zero("MW4_PERF_TUNE");
-    g_auto_focus_enabled   = !env_is_zero("MW4_AUTO_FOCUS");
+    /* Per-stage D3DM_BOUNDS_CHECK override is a complete no-op unless explicitly
+     * requested via SIL_BC_STAGE_MASK / MW4_BC_STAGE_MASK or MW4_STAGE_BC=1 /
+     * SIL_STAGE_BC=1 (allowing full bounds checks across all stages by default). */
+    const char *bc_env = getenv("SIL_BC_STAGE_MASK");
+    if (!bc_env || !bc_env[0]) bc_env = getenv("MW4_BC_STAGE_MASK");
+    int has_bc_mask_env = (bc_env && bc_env[0]) ? 1 : 0;
+    int bc_explicit_on  = env_is_one("SIL_STAGE_BC") || env_is_one("MW4_STAGE_BC");
+    g_bc_mask_enabled   = (has_bc_mask_env || bc_explicit_on) &&
+                          !env_is_zero("SIL_STAGE_BC") &&
+                          !env_is_zero("MW4_STAGE_BC") &&
+                          !env_is_zero("D3DM_BOUNDS_CHECK");
+
+    /* Invariant #13 single-owner hook isolation with libbo6-crossarch-arm64.dylib:
+     * disable ONLY the overlapping Wine guards (winemac.so macdrv_surface_flush,
+     * ntdll.so _restore_context, win32u.so _NtUserShowWindow) when bo6-crossarch
+     * is co-loaded, keeping all MW4-unique D3DMetal/IR/VRAM/scanout hooks active. */
+    int bo6_coload = bo6_ca_owns_overlapping_hooks();
+    if (bo6_coload) {
+        g_wm_flush_enabled     = 0;
+        g_sigusr1_enabled      = 0;
+        g_dialog_guard_enabled = 0;
+        g_auto_focus_enabled   = 0;
+        atomic_store_explicit(&g_mw4_rt_bo6_coload_delegated, 1, memory_order_release);
+        fprintf(stderr,
+                "[mw4-rt] Inv #13 co-load delegation active (libbo6-crossarch-arm64 owns winemac/ntdll/win32u hooks; keeping D3DMetal/IR/VRAM/scanout hooks)\n");
+        fflush(stderr);
+    } else {
+        g_wm_flush_enabled     = !env_is_zero("MW4_SURFACE_FLUSH_GUARD");
+        g_sigusr1_enabled      = !env_is_zero("MW4_SIGUSR1_GUARD");
+        g_dialog_guard_enabled = !env_is_zero("MW4_DIALOG_GUARD") && !env_is_zero("MW4_PERF_TUNE");
+        g_auto_focus_enabled   = !env_is_zero("MW4_AUTO_FOCUS");
+    }
+
     int ds_enabled         = !env_is_zero("MW4_DIRECT_SCANOUT");
+    g_cap_fix_enabled      = !env_is_zero("MW4_CAP_FIX") && !env_is_zero("SIL_CAP_FIX");
     g_verbose              = env_is_one("MW4_RUNTIME_VERBOSE") || env_is_one("SIL_BC_STAGE_VERBOSE");
 
     const char *nan_env = getenv("SIL_SAMPLE_NAN_STAGE_MASK");
@@ -1426,12 +2225,20 @@ static void mw4_runtime_init(void)
                                                     SIL_BC_STAGE_MASK_ALL,
                                                     SIL_BC_STAGE_MASK_ALL);
         g_mw4_rt_sample_nan_active = 1;
+    } else {
+        int sn_bool = parse_opt_bool_env("SIL_IR_SAMPLE_NAN");
+        if (sn_bool >= 0) {
+            g_mw4_rt_sample_nan_mask = sn_bool ? SIL_BC_STAGE_MASK_ALL : 0U;
+            g_mw4_rt_sample_nan_active = 1;
+        }
     }
 
+    g_mw4_rt_ir_lod_bias        = parse_opt_bool_env("SIL_IR_LOD_BIAS");
     g_mw4_rt_ir_unaligned_typed = parse_opt_bool_env("SIL_IR_UNALIGNED_TYPED");
     g_mw4_rt_ir_reduce_sincos   = parse_opt_bool_env("SIL_IR_REDUCE_SINCOS");
     g_mw4_rt_ir_float_to_unorm  = parse_opt_bool_env("SIL_IR_FLOAT_TO_UNORM");
     g_mw4_rt_ir_flush_frag_nan  = parse_opt_bool_env("SIL_IR_FLUSH_FRAG_NAN");
+    g_mw4_rt_ir_enable_yield    = parse_opt_bool_env("SIL_IR_ENABLE_YIELD");
     const char *coh_env = getenv("SIL_IR_COHERENT_MASK");
     if (coh_env && coh_env[0]) {
         g_mw4_rt_ir_coherent_mask = parse_stage_mask(coh_env,
@@ -1440,8 +2247,11 @@ static void mw4_runtime_init(void)
         g_mw4_rt_ir_coherent_active = 1;
     }
 
-    g_mw4_rt_compat_clear_mask = parse_opt_compat_clear_env("SIL_IR_COMPAT_CLEAR_MASK");
-    if (g_mw4_rt_compat_clear_mask != 0U) {
+    g_mw4_rt_compat_clear_mask = parse_opt_compat_mask_env("SIL_IR_COMPAT_CLEAR_MASK",
+                                                           SIL_IR_COMPAT_CLEAR_SUPPORTED);
+    g_mw4_rt_compat_set_mask   = parse_opt_compat_mask_env("SIL_IR_COMPAT_SET_MASK",
+                                                           SIL_IR_COMPAT_SET_SUPPORTED);
+    if (g_mw4_rt_compat_clear_mask != 0U || g_mw4_rt_compat_set_mask != 0U) {
         const char *cms_env = getenv("SIL_IR_COMPAT_STAGE_MASK");
         g_mw4_rt_compat_stage_mask = parse_stage_mask(cms_env,
                                                       SIL_BC_STAGE_MASK_ALL,
@@ -1450,16 +2260,40 @@ static void mw4_runtime_init(void)
 
     g_mw4_rt_reactive_mode = parse_opt_reactive_mode_env("SIL_MTLFX_REACTIVE_MODE");
 
+    /* Hook 5: Dynamic DXGI/NVAPI VRAM budget cap (opt-in via SIL_VRAM_BUDGET_MB /
+       MW4_VRAM_BUDGET_MB; unset or 0 leaves Hook 5 completely unarmed). */
+    const char *vram_env = getenv("SIL_VRAM_BUDGET_MB");
+    if (!vram_env) vram_env = getenv("MW4_VRAM_BUDGET_MB");
+    uint64_t vram_mb = parse_u64_range_str(vram_env, MW4_VRAM_BUDGET_MIN_MB, MW4_VRAM_BUDGET_MAX_MB);
+    if (vram_mb > 0) {
+        g_mw4_rt_vram_budget_bytes = vram_mb << 20;
+        const char *shr_env = getenv("SIL_VRAM_SHARED_MB");
+        if (!shr_env) shr_env = getenv("MW4_VRAM_SHARED_MB");
+        uint64_t shared_mb = parse_u64_range_str(shr_env,
+                                                 MW4_VRAM_SHARED_MIN_MB, MW4_VRAM_SHARED_MAX_MB);
+        if (shared_mb == 0) {
+            shared_mb = vram_mb / 3ULL;
+            if (shared_mb < 1024ULL) shared_mb = 1024ULL;
+            if (shared_mb > 2048ULL) shared_mb = 2048ULL;
+        }
+        if (shared_mb > vram_mb) shared_mb = vram_mb;
+        g_mw4_rt_vram_shared_bytes = shared_mb << 20;
+    }
+
     int any_extra_ir = g_mw4_rt_sample_nan_active ||
+                       (g_mw4_rt_ir_lod_bias >= 0) ||
                        (g_mw4_rt_ir_unaligned_typed >= 0) ||
                        (g_mw4_rt_ir_reduce_sincos >= 0) ||
                        (g_mw4_rt_ir_float_to_unorm >= 0) ||
                        (g_mw4_rt_ir_flush_frag_nan >= 0) ||
+                       (g_mw4_rt_ir_enable_yield >= 0) ||
                        g_mw4_rt_ir_coherent_active ||
-                       (g_mw4_rt_compat_clear_mask != 0U);
+                       (g_mw4_rt_compat_clear_mask != 0U) ||
+                       (g_mw4_rt_compat_set_mask != 0U);
     g_stage_bc_enabled = g_bc_mask_enabled || any_extra_ir;
 
     int any_c_hook = g_stage_bc_enabled || (g_mw4_rt_reactive_mode >= 0) ||
+                     (g_mw4_rt_vram_budget_bytes > 0) || g_cap_fix_enabled ||
                      g_wm_flush_enabled || g_sigusr1_enabled ||
                      g_dialog_guard_enabled || g_auto_focus_enabled;
     if (!any_c_hook && !ds_enabled) {
@@ -1475,11 +2309,13 @@ static void mw4_runtime_init(void)
         return;
     }
 
-    const char *bc_env = getenv("SIL_BC_STAGE_MASK");
-    if (!bc_env || !bc_env[0]) bc_env = getenv("MW4_BC_STAGE_MASK");
-    g_mw4_rt_stage_bc_mask = parse_stage_mask(bc_env,
-                                              SIL_BC_STAGE_MASK_COMPUTE_ONLY,
-                                              SIL_BC_STAGE_MASK_ALL);
+    if (g_bc_mask_enabled) {
+        g_mw4_rt_stage_bc_mask = parse_stage_mask(bc_env,
+                                                  SIL_BC_STAGE_MASK_COMPUTE_ONLY,
+                                                  SIL_BC_STAGE_MASK_ALL);
+    } else {
+        g_mw4_rt_stage_bc_mask = SIL_BC_STAGE_MASK_ALL;
+    }
 
     if (g_stage_bc_enabled) {
         atexit(log_stage_summary_atexit);

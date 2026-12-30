@@ -3341,9 +3341,15 @@ pass "SIL_IPHLPAPI_STUB_FIX missing Wine IPHLPAPI connectivity-hint import shim 
 # --- Test: Zero-guest-write Native ARM64 Oodle Kraken JIT (SIL_OODLE_JIT=1) ---
 cat > "$tmp/bo6_oodle_jit_unit.c" <<'EOF'
 #include <assert.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #define bo6_orig_decode_insn_tramp mock_orig_decode_insn
 static uint8_t  g_captured_bytes[16];
@@ -3366,9 +3372,240 @@ static uint32_t mock_orig_decode_insn(void *dec, uint32_t off, void *out)
 
 #include "kit/tools/bo6-crossarch-nop.c"
 
+static uint64_t g_mock_inv_addr = 0;
+static uint64_t g_mock_inv_size = 0;
+static void mock_invalidate_region(uint32_t mach_thread, uint64_t addr, uint64_t size)
+{
+    (void)mach_thread;
+    g_mock_inv_addr = addr;
+    g_mock_inv_size = size;
+}
+
+static void reset_oodle_test_state(void)
+{
+    atomic_store(&g_oodle_done, 0);
+    atomic_store(&g_bo6_oodle_jit_base, 0ULL);
+    g_bo6_oodle_jit_size = 0ULL;
+    g_oodle_va_decomp = 0ULL;
+    g_oodle_stub_va = 0ULL;
+    os_unfair_lock_lock(&g_oodle_checked_lock);
+    g_oodle_checked_exe_cnt = 0U;
+    memset(g_oodle_checked_exes, 0, sizeof(g_oodle_checked_exes));
+    os_unfair_lock_unlock(&g_oodle_checked_lock);
+    g_mock_inv_addr = 0ULL;
+    g_mock_inv_size = 0ULL;
+}
+
+static void write_u16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
+static void write_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+
+static void emit_valid_oodle_body(uint8_t *img, uint32_t fn_rva, uint32_t sub_rsp,
+                                  uint32_t str_rva, uint32_t err_rva,
+                                  uint32_t decbuf_delta_tweak)
+{
+    uint8_t *fn = img + fn_rva;
+    memset(fn, 0x90, 0x200);
+    memcpy(fn, kBo6OodleProloguePrefix, 16);
+    write_u32(fn + 16, sub_rsp);
+    memcpy(fn + 20, kBo6OodleSetRbp, 5);
+
+    uint32_t d = 0x48U + sub_rsp - 0x60U;
+    /* mov rax, [rbp + d + 0x38] (decBufBase) */
+    fn[0x48] = 0x48; fn[0x49] = 0x8b; fn[0x4a] = 0x85;
+    write_u32(fn + 0x4b, d + 0x38U + decbuf_delta_tweak);
+    /* mov rdx, [rbp + d + 0x48] (fpCallback) */
+    fn[0x53] = 0x48; fn[0x54] = 0x8b; fn[0x55] = 0x95;
+    write_u32(fn + 0x56, d + 0x48U);
+    /* mov r12, [rbp + d + 0x60] (decoderMemorySize) */
+    fn[0x74] = 0x4c; fn[0x75] = 0x8b; fn[0x76] = 0xa5;
+    write_u32(fn + 0x77, d + 0x60U);
+
+    /* lea rcx, [rip + disp32] -> str_rva at +0x89 */
+    fn[0x89] = 0x48; fn[0x8a] = 0x8d; fn[0x8b] = 0x0d;
+    write_u32(fn + 0x8c, str_rva - (fn_rva + 0x89U + 7U));
+
+    /* lea r9, [rip + disp32] -> err_rva at +0x149 */
+    fn[0x149] = 0x4c; fn[0x14a] = 0x8d; fn[0x14b] = 0x0d;
+    write_u32(fn + 0x14c, err_rva - (fn_rva + 0x149U + 7U));
+}
+
+static void emit_valid_unwind(uint8_t *dst, int use_alloc_large)
+{
+    memset(dst, 0, 64);
+    dst[0] = 0x19; /* ver=1, flags=3 */
+    dst[1] = 0x32; /* prolog_sz */
+    dst[2] = use_alloc_large ? 11 : 10;
+    dst[3] = 0x65; /* RBP + 0x60 */
+    uint8_t *c = dst + 4;
+    c[0] = 0x19; c[1] = 0x63; /* UWOP_SET_FPREG */
+    int idx = 2;
+    if (use_alloc_large) {
+        c[idx++] = 0x14; c[idx++] = 0x01; /* UWOP_ALLOC_LARGE info=0 */
+        c[idx++] = 0x1f; c[idx++] = 0x00; /* 0x1f * 8 = 0xf8 */
+    } else {
+        c[idx++] = 0x14; c[idx++] = 0xc2; /* UWOP_ALLOC_SMALL */
+    }
+    static const uint8_t regs[8] = { 15, 14, 13, 12, 7, 6, 3, 5 };
+    for (int r = 0; r < 8; r++) {
+        c[idx++] = (uint8_t)(0x0d - r);
+        c[idx++] = (uint8_t)(regs[r] << 4); /* UWOP_PUSH_NONVOL */
+    }
+}
+
+static void build_synth_static_exe(uint8_t *img, size_t img_sz,
+                                   int include_strings, int put_in_rx,
+                                   int duplicate_rx, uint32_t decbuf_tweak)
+{
+    memset(img, 0, img_sz);
+    img[0] = 'M'; img[1] = 'Z';
+    const uint32_t pe = 0x80U;
+    write_u32(img + 0x3c, pe);
+    img[pe] = 'P'; img[pe + 1] = 'E';
+    write_u16(img + pe + 4, 0x8664U);
+    write_u16(img + pe + 6, 4U);      /* nsec: .text(RX), .rdata(R), .pdata(R), .text(RWX) */
+    write_u16(img + pe + 20, 0xf0U);  /* opt_sz */
+    write_u16(img + pe + 22, 0x0022U);/* EXE (IMAGE_FILE_DLL clear) */
+    write_u16(img + pe + 24, 0x020bU);/* PE32+ */
+    write_u32(img + pe + 24 + 56, (uint32_t)img_sz);
+    write_u32(img + pe + 24 + 108, 16U);
+    /* Export dir at 0x11000 ("game_steam_ship.exe") */
+    write_u32(img + pe + 24 + 112, 0x11000U);
+    write_u32(img + pe + 24 + 116, 64U);
+    /* Exception dir (.pdata) at 0x20000 */
+    write_u32(img + pe + 24 + 136, 0x20000U);
+    write_u32(img + pe + 24 + 140, 12U * 5U);
+
+    uint8_t *sec = img + pe + 24 + 0xf0;
+    /* sec[0]: .text RX [0x1000..0x10000) */
+    memcpy(sec + 0, ".text\0\0\0", 8);
+    write_u32(sec + 8,  0xf000U); write_u32(sec + 12, 0x1000U);
+    write_u32(sec + 16, 0xf000U); write_u32(sec + 36, 0x60000020U);
+    /* sec[1]: .rdata R [0x10000..0x20000) */
+    sec += 40;
+    memcpy(sec + 0, ".rdata\0\0", 8);
+    write_u32(sec + 8,  0x10000U); write_u32(sec + 12, 0x10000U);
+    write_u32(sec + 16, 0x10000U); write_u32(sec + 36, 0x40000040U);
+    /* sec[2]: .pdata R [0x20000..0x21000) */
+    sec += 40;
+    memcpy(sec + 0, ".pdata\0\0", 8);
+    write_u32(sec + 8,  0x1000U); write_u32(sec + 12, 0x20000U);
+    write_u32(sec + 16, 0x1000U); write_u32(sec + 36, 0x40000040U);
+    /* sec[3]: .text RWX [0x21000..0x25000) (Arxan-style RWX decoy) */
+    sec += 40;
+    memcpy(sec + 0, ".text\0\0\0", 8);
+    write_u32(sec + 8,  0x4000U); write_u32(sec + 12, 0x21000U);
+    write_u32(sec + 16, 0x4000U); write_u32(sec + 36, 0xe0000020U);
+
+    /* Export directory naming game_steam_ship.exe */
+    write_u32(img + 0x11000U + 12U, 0x11040U);
+    memcpy(img + 0x11040U, "game_steam_ship.exe", 20);
+
+    const uint32_t str_rva = 0x12000U;
+    const uint32_t err_rva = 0x12080U;
+    if (include_strings) {
+        memcpy(img + str_rva, "oo2::OodleLZ_Decompress", 24);
+        memcpy(img + err_rva,
+               "OODLE ERROR : OodleLZ_Decompress: asked for invalid decompressed size (<=0)\n", 77);
+    }
+
+    const uint32_t uw_good  = 0x13000U;
+    const uint32_t uw_small = 0x13080U;
+    emit_valid_unwind(img + uw_good, 1);
+    emit_valid_unwind(img + uw_small, 0);
+
+    /* Distractor 1: RX function with UWOP_ALLOC_SMALL (must be skipped) */
+    emit_valid_oodle_body(img, 0x2000U, 0xf8U, str_rva, err_rva, 0U);
+    /* Real target in RX .text at 0x4be0 */
+    if (put_in_rx) {
+        emit_valid_oodle_body(img, 0x4be0U, 0xf8U, str_rva, err_rva, decbuf_tweak);
+    }
+    /* Optional duplicate in RX .text at 0x6be0 */
+    if (duplicate_rx) {
+        emit_valid_oodle_body(img, 0x6be0U, 0xf8U, str_rva, err_rva, 0U);
+    }
+    /* Decoy identical function in RWX sec[3] at 0x22000 (MUST be ignored!) */
+    emit_valid_oodle_body(img, 0x22000U, 0xf8U, str_rva, err_rva, 0U);
+
+    /* Populate .pdata */
+    uint8_t *pd = img + 0x20000U;
+    int pe_idx = 0;
+    write_u32(pd + pe_idx * 12 + 0, 0x2000U);
+    write_u32(pd + pe_idx * 12 + 4, 0x270bU);
+    write_u32(pd + pe_idx * 12 + 8, uw_small);
+    pe_idx++;
+    if (put_in_rx) {
+        write_u32(pd + pe_idx * 12 + 0, 0x4be0U);
+        write_u32(pd + pe_idx * 12 + 4, 0x52ebU);
+        write_u32(pd + pe_idx * 12 + 8, uw_good);
+        pe_idx++;
+    }
+    if (duplicate_rx) {
+        write_u32(pd + pe_idx * 12 + 0, 0x6be0U);
+        write_u32(pd + pe_idx * 12 + 4, 0x72ebU);
+        write_u32(pd + pe_idx * 12 + 8, uw_good);
+        pe_idx++;
+    }
+    write_u32(pd + pe_idx * 12 + 0, 0x22000U);
+    write_u32(pd + pe_idx * 12 + 4, 0x2270bU);
+    write_u32(pd + pe_idx * 12 + 8, uw_good);
+}
+
+static void build_synth_oo2_dll(uint8_t *img, size_t img_sz, uint32_t sub_rsp)
+{
+    memset(img, 0, img_sz);
+    img[0] = 'M'; img[1] = 'Z';
+    const uint32_t pe = 0x80U;
+    write_u32(img + 0x3c, pe);
+    img[pe] = 'P'; img[pe + 1] = 'E';
+    write_u16(img + pe + 4, 0x8664U);
+    write_u16(img + pe + 6, 2U);
+    write_u16(img + pe + 20, 0xf0U);
+    write_u16(img + pe + 22, 0x2022U); /* IMAGE_FILE_DLL set */
+    write_u16(img + pe + 24, 0x020bU);
+    write_u32(img + pe + 24 + 56, (uint32_t)img_sz);
+    write_u32(img + pe + 24 + 108, 16U);
+    write_u32(img + pe + 24 + 112, 0x2000U);
+    write_u32(img + pe + 24 + 116, 0x200U);
+
+    /* Export dir at 0x2000 */
+    write_u32(img + 0x2000U + 12U, 0x2040U); /* Name */
+    write_u32(img + 0x2000U + 20U, 1U);      /* NumberOfFunctions */
+    write_u32(img + 0x2000U + 24U, 1U);      /* NumberOfNames */
+    write_u32(img + 0x2000U + 28U, 0x2080U); /* AddressOfFunctions */
+    write_u32(img + 0x2000U + 32U, 0x2090U); /* AddressOfNames */
+    write_u32(img + 0x2000U + 36U, 0x20a0U); /* AddressOfNameOrdinals */
+    memcpy(img + 0x2040U, "oo2core_8_win64.dll", 20);
+    write_u32(img + 0x2080U, 0x5300U);
+    write_u32(img + 0x2090U, 0x20b0U);
+    write_u16(img + 0x20a0U, 0U);
+    memcpy(img + 0x20b0U, "OodleLZ_Decompress", 19);
+
+    uint8_t *fn = img + 0x5300U;
+    memcpy(fn, kBo6OodleProloguePrefix, 16);
+    write_u32(fn + 16, sub_rsp);
+    memcpy(fn + 20, kBo6OodleSetRbp, 5);
+}
+
+static void verify_stub_bytes(uint64_t stub_va, uint64_t va_decomp, const uint8_t want_pro[20])
+{
+    const uint8_t *st = (const uint8_t *)(uintptr_t)stub_va;
+    /* save_regs (26) + ec_entry (8) + call_and_check (32) = offset 66 */
+    assert(memcmp(st + 66, want_pro, 20) == 0);
+    assert(st[86] == 0x48 && st[87] == 0xb8);
+    uint64_t resume = 0;
+    memcpy(&resume, st + 88, 8);
+    assert(resume == va_decomp + 20ULL);
+    assert(st[96] == 0xff && st[97] == 0xe0);
+}
+
 int main(void)
 {
-    /* 1. decode_insn zero-guest-write redirect for OodleLZ_Decompress (+0 and +10) */
+    uint64_t dummy_ret_target = 0x1122334455667788ULL;
+    g_sil_arm64x_dispatch_ret_slot = &dummy_ret_target;
+    g_orig_invalidate_region = mock_invalidate_region;
+
+    /* 1. decode_insn zero-guest-write redirect for OodleLZ_Decompress (+0 and +10)
+     *    and narrow [va_decomp, va_decomp + 16) fast-path range verification */
     uint8_t guest_dll[0x10000];
     uint8_t guest_orig[0x10000];
     memset(guest_dll, 0xCC, sizeof(guest_dll));
@@ -3377,8 +3614,18 @@ int main(void)
     uint64_t base = (uint64_t)(uintptr_t)guest_dll;
     g_oodle_va_decomp    = base + 0x5300ULL;
     g_oodle_stub_va      = 0x0000123456780000ULL;
-    g_bo6_oodle_jit_size = sizeof(guest_dll);
-    atomic_store_explicit(&g_bo6_oodle_jit_base, base, memory_order_release);
+    g_bo6_oodle_jit_size = 16ULL;
+    atomic_store_explicit(&g_bo6_oodle_jit_base, g_oodle_va_decomp, memory_order_release);
+
+    /* Exact unsigned range check matching bo6_decode_insn_tramp (bo6-crossarch-tramp.S:746-750) */
+    uint64_t jbase = atomic_load_explicit(&g_bo6_oodle_jit_base, memory_order_acquire);
+    uint64_t jsize = g_bo6_oodle_jit_size;
+    assert((uint64_t)((g_oodle_va_decomp - 1ULL) - jbase) >= jsize);
+    assert((uint64_t)((g_oodle_va_decomp + 0ULL) - jbase) <  jsize);
+    assert((uint64_t)((g_oodle_va_decomp + 10ULL) - jbase) < jsize);
+    assert((uint64_t)((g_oodle_va_decomp + 16ULL) - jbase) >= jsize);
+    assert((uint64_t)((g_oodle_va_decomp + 20ULL) - jbase) >= jsize); /* orig_resume stays on fast path */
+    assert((uint64_t)((base + 0x1000ULL) - jbase) >= jsize);
 
     uint8_t dec[0x30];
     memset(dec, 0, sizeof(dec));
@@ -3395,7 +3642,9 @@ int main(void)
     assert(bo6_decode_insn_slow_c(dec, 0x530AU, &out_b) == 1);
     assert(g_captured_bytes[0] == 0xFF && g_captured_bytes[1] == 0xE0);
 
-    /* Unrelated offset passes through untouched */
+    /* Unrelated offset and orig_resume (+20) pass through untouched */
+    assert(bo6_decode_insn_slow_c(dec, 0x5314U, &out_b) == 1);
+    assert(g_captured_bytes[0] == 0xCC);
     assert(bo6_decode_insn_slow_c(dec, 0x1000U, &out_b) == 1);
     assert(g_captured_bytes[0] == 0xCC);
     assert(memcmp(guest_dll, guest_orig, sizeof(guest_dll)) == 0);
@@ -3450,6 +3699,182 @@ int main(void)
     assert(sil_oodle_arm64_dispatch(levi, sizeof(levi), out_raw, 16, fake_rsp) == -1);
     assert(atomic_load(&g_oodle_stat_fb_header) == 1ULL);
 
+    /* 3. Synthetic Static-EXE discovery (fail-closed + narrow range + live prologue replay) */
+    const size_t exe_sz = 0x26000U;
+    uint8_t *exe_img = (uint8_t *)mmap(NULL, exe_sz, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANON, -1, 0);
+    uint8_t *exe_ref = (uint8_t *)malloc(exe_sz);
+    assert(exe_img != MAP_FAILED && exe_ref != NULL);
+    uint64_t exe_base = (uint64_t)(uintptr_t)exe_img;
+
+    /* 3a. Valid static EXE (MW4-style: RX .text, RWX decoy, sub rsp 0xf8) */
+    reset_oodle_test_state();
+    build_synth_static_exe(exe_img, exe_sz, 1, 1, 0, 0U);
+    memcpy(exe_ref, exe_img, exe_sz);
+    assert(try_arm_oodle_jit_at(exe_base) == 1);
+    assert(atomic_load(&g_oodle_done) == 1);
+    assert(g_oodle_va_decomp == exe_base + 0x4be0ULL);
+    assert(atomic_load(&g_bo6_oodle_jit_base) == exe_base + 0x4be0ULL);
+    assert(g_bo6_oodle_jit_size == 16ULL);
+    assert(g_mock_inv_addr == ((exe_base + 0x4be0ULL) & ~0xfffULL));
+    verify_stub_bytes(g_oodle_stub_va, exe_base + 0x4be0ULL, exe_img + 0x4be0U);
+    assert(memcmp(exe_img, exe_ref, exe_sz) == 0); /* zero guest writes */
+    munmap((void *)(uintptr_t)g_oodle_stub_va, 0x1000);
+
+    /* 3b. Negative: Non-Oodle EXE (missing strings) fails closed & memoizes base */
+    reset_oodle_test_state();
+    build_synth_static_exe(exe_img, exe_sz, 0, 1, 0, 0U);
+    assert(try_arm_oodle_jit_at(exe_base) == 0);
+    assert(atomic_load(&g_oodle_done) == 0);
+    assert(oodle_exe_was_checked(exe_base) == 1);
+
+    /* 3c. Negative: RWX-only candidate (no RX candidate) fails closed */
+    reset_oodle_test_state();
+    build_synth_static_exe(exe_img, exe_sz, 1, 0, 0, 0U);
+    assert(try_arm_oodle_jit_at(exe_base) == 0);
+    assert(atomic_load(&g_oodle_done) == 0);
+
+    /* 3d. Negative: Corrupted ABI stack offset fails closed */
+    reset_oodle_test_state();
+    build_synth_static_exe(exe_img, exe_sz, 1, 1, 0, 8U);
+    assert(try_arm_oodle_jit_at(exe_base) == 0);
+    assert(atomic_load(&g_oodle_done) == 0);
+
+    /* 3e. Negative: Ambiguous duplicate candidates in RX .text fail closed */
+    reset_oodle_test_state();
+    build_synth_static_exe(exe_img, exe_sz, 1, 1, 1, 0U);
+    assert(try_arm_oodle_jit_at(exe_base) == 0);
+    assert(atomic_load(&g_oodle_done) == 0);
+
+    /* 4. DLL oo2core_8_win64.dll fast-path preserves 0xc8 and generalizes to 0xf8 + narrow 16B range */
+    uint8_t *dll_img = (uint8_t *)mmap(NULL, 0x10000U, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(dll_img != MAP_FAILED);
+    uint64_t dll_base = (uint64_t)(uintptr_t)dll_img;
+
+    reset_oodle_test_state();
+    build_synth_oo2_dll(dll_img, 0x10000U, 0xc8U);
+    assert(try_arm_oodle_jit_at(dll_base) == 1);
+    assert(g_oodle_va_decomp == dll_base + 0x5300ULL);
+    assert(atomic_load(&g_bo6_oodle_jit_base) == dll_base + 0x5300ULL);
+    assert(g_bo6_oodle_jit_size == 16ULL);
+    verify_stub_bytes(g_oodle_stub_va, dll_base + 0x5300ULL, dll_img + 0x5300U);
+    munmap((void *)(uintptr_t)g_oodle_stub_va, 0x1000);
+
+    reset_oodle_test_state();
+    build_synth_oo2_dll(dll_img, 0x10000U, 0xf8U);
+    assert(try_arm_oodle_jit_at(dll_base) == 1);
+    assert(atomic_load(&g_bo6_oodle_jit_base) == dll_base + 0x5300ULL);
+    assert(g_bo6_oodle_jit_size == 16ULL);
+    verify_stub_bytes(g_oodle_stub_va, dll_base + 0x5300ULL, dll_img + 0x5300U);
+    munmap((void *)(uintptr_t)g_oodle_stub_va, 0x1000);
+
+    munmap(dll_img, 0x10000U);
+    munmap(exe_img, exe_sz);
+    free(exe_ref);
+
+    /* 5. asynckey_ssn atomic seq_cst handshake verification */
+    atomic_store_explicit(&g_syscall_fast_armed, 1, memory_order_seq_cst);
+    atomic_store_explicit(&g_w32_asynckey_ssn, 0x13d0U, memory_order_seq_cst);
+    if (atomic_load_explicit(&g_syscall_fast_armed, memory_order_seq_cst)) {
+        __atomic_store_n(&g_bo6_fast_ssn_asynckey,
+                         atomic_load_explicit(&g_w32_asynckey_ssn, memory_order_seq_cst),
+                         __ATOMIC_RELEASE);
+    }
+    assert(__atomic_load_n(&g_bo6_fast_ssn_asynckey, __ATOMIC_ACQUIRE) == 0x13d0U);
+
+    /* 6. Optional real-binary read-only static-EXE verification when SIL_TEST_SP26_EXE is set */
+    const char *real_exe = getenv("SIL_TEST_SP26_EXE");
+    if (real_exe && real_exe[0]) {
+        int fd = open(real_exe, O_RDONLY);
+        assert(fd >= 0);
+        struct stat st;
+        assert(fstat(fd, &st) == 0 && st.st_size > 0x1000);
+        uint8_t fh[0x400];
+        assert(pread(fd, fh, sizeof(fh), 0) == (ssize_t)sizeof(fh));
+        assert(fh[0] == 'M' && fh[1] == 'Z');
+        uint32_t pe = 0;
+        memcpy(&pe, fh + 0x3c, 4);
+        assert(pe >= 0x40U && pe <= 0x200U);
+        uint16_t nsec = 0, opt_sz = 0;
+        uint32_t img_sz = 0;
+        memcpy(&nsec,   fh + pe + 6, 2);
+        memcpy(&opt_sz, fh + pe + 20, 2);
+        memcpy(&img_sz, fh + pe + 24 + 56, 4);
+        assert(nsec >= 4U && nsec <= 64U && img_sz > 0x1000000U);
+
+        /* Reserve virtual PE layout (read-only copy of headers, .rdata, .pdata,
+         * and .text tail; 16 KB page-aligned for Apple Silicon mprotect). */
+        size_t map_sz = ((size_t)img_sz + 0x3fffU) & ~(size_t)0x3fffU;
+        uint8_t *vmap = (uint8_t *)mmap(NULL, map_sz, PROT_NONE,
+                                        MAP_PRIVATE | MAP_ANON, -1, 0);
+        assert(vmap != MAP_FAILED);
+        assert(mprotect(vmap, 0x4000, PROT_READ | PROT_WRITE) == 0);
+        assert(pread(fd, vmap, 0x400, 0) == 0x400);
+        for (uint16_t i = 0; i < nsec; i++) {
+            const uint8_t *s = fh + pe + 24U + opt_sz + (size_t)i * 40U;
+            uint32_t vsz = 0, va = 0, rsz = 0, roff = 0;
+            memcpy(&vsz,  s + 8,  4);
+            memcpy(&va,   s + 12, 4);
+            memcpy(&rsz,  s + 16, 4);
+            memcpy(&roff, s + 20, 4);
+            if (rsz == 0U || va + rsz > img_sz) continue;
+            if (memcmp(s, ".rdata\0", 7) == 0 || memcmp(s, ".pdata\0", 7) == 0) {
+                size_t p0 = (size_t)va & ~(size_t)0x3fffU;
+                size_t p1 = (((size_t)va + (size_t)rsz) + 0x3fffU) & ~(size_t)0x3fffU;
+                assert(mprotect(vmap + p0, p1 - p0, PROT_READ | PROT_WRITE) == 0);
+                ssize_t got = pread(fd, vmap + va, rsz, (off_t)roff);
+                assert(got == (ssize_t)rsz);
+            } else if (memcmp(s, ".text\0", 6) == 0 && va == 0x1000U) {
+                uint32_t tail_off = rsz > 0x400000U ? (rsz - 0x400000U) : 0U;
+                uint32_t tail_len = rsz - tail_off;
+                size_t p0 = ((size_t)va + (size_t)tail_off) & ~(size_t)0x3fffU;
+                size_t p1 = (((size_t)va + (size_t)rsz) + 0x3fffU) & ~(size_t)0x3fffU;
+                assert(mprotect(vmap + p0, p1 - p0, PROT_READ | PROT_WRITE) == 0);
+                ssize_t got = pread(fd, vmap + va + tail_off, tail_len, (off_t)(roff + tail_off));
+                assert(got == (ssize_t)tail_len);
+            }
+        }
+        close(fd);
+        assert(mprotect(vmap, 0x4000, PROT_READ) == 0);
+        for (uint16_t i = 0; i < nsec; i++) {
+            const uint8_t *s = fh + pe + 24U + opt_sz + (size_t)i * 40U;
+            uint32_t va = 0, rsz = 0;
+            memcpy(&va,  s + 12, 4);
+            memcpy(&rsz, s + 16, 4);
+            if (rsz == 0U || va + rsz > img_sz) continue;
+            if (memcmp(s, ".rdata\0", 7) == 0 || memcmp(s, ".pdata\0", 7) == 0) {
+                size_t p0 = (size_t)va & ~(size_t)0x3fffU;
+                size_t p1 = (((size_t)va + (size_t)rsz) + 0x3fffU) & ~(size_t)0x3fffU;
+                assert(mprotect(vmap + p0, p1 - p0, PROT_READ) == 0);
+            } else if (memcmp(s, ".text\0", 6) == 0 && va == 0x1000U) {
+                uint32_t tail_off = rsz > 0x400000U ? (rsz - 0x400000U) : 0U;
+                size_t p0 = ((size_t)va + (size_t)tail_off) & ~(size_t)0x3fffU;
+                size_t p1 = (((size_t)va + (size_t)rsz) + 0x3fffU) & ~(size_t)0x3fffU;
+                assert(mprotect(vmap + p0, p1 - p0, PROT_READ) == 0);
+            }
+        }
+
+        reset_oodle_test_state();
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        int ok = try_arm_oodle_jit_at((uint64_t)(uintptr_t)vmap);
+        uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        double elapsed_ms = (double)(t1 - t0) / 1e6;
+        assert(ok == 1);
+        uint64_t found_rva = g_oodle_va_decomp - (uint64_t)(uintptr_t)vmap;
+        assert(found_rva == 0x0c940be0ULL);
+        assert(atomic_load(&g_bo6_oodle_jit_base) == g_oodle_va_decomp);
+        assert(g_bo6_oodle_jit_size == 16ULL);
+        verify_stub_bytes(g_oodle_stub_va, g_oodle_va_decomp, vmap + 0x0c940be0U);
+        uint32_t found_sub = 0;
+        memcpy(&found_sub, vmap + 0x0c940be0U + 16U, 4);
+        assert(found_sub == 0xf8U);
+        printf("REAL_SP26_OODLE_OK rva=0x%llx sub_rsp=0x%x elapsed_ms=%.2f\n",
+               (unsigned long long)found_rva, found_sub, elapsed_ms);
+        munmap((void *)(uintptr_t)g_oodle_stub_va, 0x1000);
+        munmap(vmap, map_sz);
+    }
+
     printf("BO6_OODLE_JIT_UNIT_OK\n");
     return 0;
 }
@@ -3463,6 +3888,6 @@ clang -O2 -Wall -Wextra -Werror -Wno-unused-function -fobjc-arc -arch arm64 \
 codesign -fs - "$tmp/bo6_oodle_jit_unit" >/dev/null 2>&1
 oj_out=$(BO6_CROSSARCH_NOP=0 "$tmp/bo6_oodle_jit_unit" 2>&1) || fail "Oodle JIT unit test failed: $oj_out"
 echo "$oj_out" | grep -q 'BO6_OODLE_JIT_UNIT_OK' || fail "Oodle JIT unit test missing OK: $oj_out"
-pass "SIL_OODLE_JIT zero-guest-write OodleLZ_Decompress decode_insn JIT & Native ARM64 Kraken dispatch unit tests verified"
+pass "SIL_OODLE_JIT zero-guest-write OodleLZ_Decompress decode_insn JIT (DLL + static EXE + narrow 16B range) & Native ARM64 Kraken dispatch unit tests verified"
 
 echo "ALL BO6 SHIM VERIFICATION CHECKS PASSED"

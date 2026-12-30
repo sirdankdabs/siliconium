@@ -326,6 +326,7 @@ final class AppState: ObservableObject {
     @Published var steamSettingsTarget: SteamSettingsTarget?  // per-game settings panel for Steam / Offline titles
     @Published var showMW4TexturesSheet = false
     @Published var mw4TexturesInspection: MW4TexturesInspection?
+    @Published var mw4ProfileDiagnostics: MW4ProfileTextureDiagnostics?
     @Published var mw4TexturesBusy = false
     @Published var mw4TexturesError: String?
     @Published var mw4WritableExternalDrives: [ExternalDriveInfo] = []
@@ -339,6 +340,7 @@ final class AppState: ObservableObject {
     var didOfferBluetoothAccess = false
     @Published var inputHelpTitle: String?
     @Published var showControllerHelpSheet = false
+    @Published var pendingBluetoothLaunchPrompt: BluetoothPreLaunchPrompt?
     @Published var showPermissionsSheet = false
     @Published var showSupportSheet = false
     @Published var awaitingInputMonitoringRelaunch = false
@@ -2018,10 +2020,17 @@ final class AppState: ObservableObject {
             }
         }
         let explicitMic = ControllerDiagnostics.hasExplicitTitleMicOptIn(titleID: "bo6", settings: settings.values)
-        if requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+        let afterBluetooth: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            if self.requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+                return
+            }
+            launch()
+        }
+        if requestBluetoothAccessBeforeCrossArchLaunchIfNeeded(gameTitle: "Call of Duty: Black Ops 6", continueLaunch: afterBluetooth) {
             return
         }
-        launch()
+        afterBluetooth()
     }
 
     nonisolated private static func parseBO7StatusOutput(_ raw: String) -> BO7Status {
@@ -2866,6 +2875,32 @@ final class AppState: ObservableObject {
         return true
     }
 
+    /// Non-blocking pre-launch Bluetooth Input Monitoring TCC prompt for
+    /// CrossArch games (MW4, BO6, BO7, Cold War, MW19, MWII, MWIII, Vanguard).
+    /// Returns true when a prompt sheet is presented and launch should wait for
+    /// the user's choice. Returns false (no prompt) when permission is already
+    /// granted, no Bluetooth/TCC controller is connected, or running non-interactively.
+    func requestBluetoothAccessBeforeCrossArchLaunchIfNeeded(
+        gameTitle: String,
+        continueLaunch: @escaping @MainActor () -> Void
+    ) -> Bool {
+        guard !BluetoothControllerAccess.isGranted,
+              !didContinueWithoutBluetoothAccess,
+              !isDirectLaunchSession,
+              userSawMainWindow else {
+            return false
+        }
+        let tccControllers = BluetoothControllerAccess.connectedRequiringTCC()
+        guard !tccControllers.isEmpty else { return false }
+        pendingBluetoothLaunchPrompt = BluetoothPreLaunchPrompt(
+            gameTitle: gameTitle,
+            controllers: tccControllers,
+            diagnosis: BluetoothControllerAccess.diagnosis,
+            continueLaunch: continueLaunch
+        )
+        return true
+    }
+
     func playBO7Kronos() {
         guard progress == nil, running == nil, bo7Download == nil else { return }
         if ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27 {
@@ -2908,10 +2943,17 @@ final class AppState: ObservableObject {
             }
         }
         let explicitMic = ControllerDiagnostics.hasExplicitTitleMicOptIn(titleID: "bo7", settings: settings.values)
-        if requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+        let afterBluetooth: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            if self.requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+                return
+            }
+            launch()
+        }
+        if requestBluetoothAccessBeforeCrossArchLaunchIfNeeded(gameTitle: "Call of Duty: Black Ops 7", continueLaunch: afterBluetooth) {
             return
         }
-        launch()
+        afterBluetooth()
     }
 
     private func confirmRuntimeReset(_ game: String, details: String) -> Bool {
@@ -3255,22 +3297,29 @@ final class AppState: ObservableObject {
         mw4TexturesBusy = true
         mw4TexturesError = nil
         refreshSteamStorage()
+        let mw4PrefixDir = Paths.home.appendingPathComponent("prefix-mw4-crossarch")
         mw4TexturesInspectTask = Task.detached(priority: .userInitiated) { [weak self] in
             let external = Self.discoverWritableExternalVolumes()
             let result = Self.runMW4TexturesHelper(arguments: args)
+            let xpakPayloadBytes = MW4TexturesInspection.measureRealXpakDataPayloadBytes(inGameDir: gamePath)
+            let profileDiag = MW4ProfileTextureDiagnostics.inspectProfile(prefixDir: mw4PrefixDir)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, !Task.isCancelled, self.mw4TexturesSelectionGen == gen else { return }
                 if self.mw4WritableExternalDrives != external {
                     self.mw4WritableExternalDrives = external
                 }
+                self.mw4ProfileDiagnostics = profileDiag
                 self.mw4TexturesBusy = false
                 guard let result else {
                     self.mw4TexturesInspection = nil
                     self.mw4TexturesError = "The MW4 Textures helper is not bundled in this build. Rebuild with ./build-app.sh to inspect game files and manage the local texture cache."
                     return
                 }
-                if let decoded = try? JSONDecoder().decode(MW4TexturesInspection.self, from: result.stdout) {
+                if var decoded = try? JSONDecoder().decode(MW4TexturesInspection.self, from: result.stdout) {
+                    if decoded.gameDirExists && !gamePath.isEmpty {
+                        decoded.xpakDataPayloadBytes = xpakPayloadBytes
+                    }
                     self.mw4TexturesInspection = decoded
                     self.mw4TexturesError = nil
                 } else {
@@ -3795,10 +3844,18 @@ final class AppState: ObservableObject {
             }
         }
         let explicitMic = ControllerDiagnostics.hasExplicitTitleMicOptIn(titleID: title.id, settings: settings.values)
-        if requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+        let afterBluetooth: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            if self.requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+                return
+            }
+            launch()
+        }
+        if ["mw19", "coldwar", "bo6"].contains(title.id),
+           requestBluetoothAccessBeforeCrossArchLaunchIfNeeded(gameTitle: title.title, continueLaunch: afterBluetooth) {
             return
         }
-        launch()
+        afterBluetooth()
     }
     func downloadAllSteamGames(games: [String]? = nil, allowProtected: [String] = []) {
         guard !loggingOutSteam, progress == nil else { return }
@@ -5438,10 +5495,17 @@ final class AppState: ObservableObject {
             }
         }
         let explicitMic = ControllerDiagnostics.hasExplicitTitleMicOptIn(titleID: "coldwar", settings: settings.values)
-        if requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+        let afterBluetooth: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            if self.requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+                return
+            }
+            launch()
+        }
+        if requestBluetoothAccessBeforeCrossArchLaunchIfNeeded(gameTitle: "Call of Duty: Black Ops Cold War", continueLaunch: afterBluetooth) {
             return
         }
-        launch()
+        afterBluetooth()
     }
 
     func playOwn(_ title: OwnGameTitle, mode overrideMode: SteamTitle.Mode? = nil, modOverride: String? = nil, withT9: Bool = false, bo6StatusVerified: Bool = false) {
@@ -5691,10 +5755,20 @@ final class AppState: ObservableObject {
             }
         }
         let explicitMic = ControllerDiagnostics.hasExplicitTitleMicOptIn(titleID: title.id, settings: settings.values)
-        if requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+        let isCrossArchTitle = ["mw4", "bo6", "coldwar", "mw19"].contains(title.id)
+            || IWDX12Preferences.titleIds.contains(title.id)
+        let afterBluetooth: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            if self.requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+                return
+            }
+            launch()
+        }
+        if isCrossArchTitle,
+           requestBluetoothAccessBeforeCrossArchLaunchIfNeeded(gameTitle: title.title, continueLaunch: afterBluetooth) {
             return
         }
-        launch()
+        afterBluetooth()
     }
 
     func createEmptyPrefix() { runScript("setup-prefix.sh", ["init"], title: "Creating the Wine prefix") }
@@ -6227,10 +6301,18 @@ final class AppState: ObservableObject {
         let explicitMic = ControllerDiagnostics.hasExplicitTitleMicOptIn(
             titleID: game.rawValue, settings: settings.values, envOverrides: envOverrides
         )
-        if requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+        let afterBluetooth: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            if self.requestMicrophoneBeforeLaunchIfNeeded(explicitMicOptIn: explicitMic, continueLaunch: launch) {
+                return
+            }
+            launch()
+        }
+        if game == .iw8mod,
+           requestBluetoothAccessBeforeCrossArchLaunchIfNeeded(gameTitle: game.title, continueLaunch: afterBluetooth) {
             return
         }
-        launch()
+        afterBluetooth()
     }
 
     /// Resolve a live process's real kernel vnode executable path via `proc_pidpath`

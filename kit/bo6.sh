@@ -1493,10 +1493,11 @@ bo6_launch() {
       mode_tag="Own Files · T10-Mod · "
     fi
   fi
-  printf '%s\n' "--- $(date) ${bo6_title} [${mode_tag}Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$bo6_dir exe=${exe_rel} pfx=${bo6_active_prefix##*/} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p w=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} shim=${use_ca_nop} reflex=${use_reflex} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} rm=${bo6_eff_rm:-off} vram_cap=${bo6_eff_vram_cap:-off} bink=${eff_bink_fix} bink_jit=${eff_bink_jit} rwx=${eff_rwx_elide} abi=${ca_abi:-standard} single_step=${BO6_CA_SINGLE_STEP:-1} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$bo6_log"
+  printf '%s\n' "--- $(date) ${bo6_title} [${mode_tag}Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$bo6_dir exe=${exe_rel} pfx=${bo6_active_prefix##*/} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p w=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} rtz=${D3DM_FORCE_RTZ_TEXWRITE:-def} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} snm=${SIL_SAMPLE_NAN_STAGE_MASK:-off} ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} shim=${use_ca_nop} reflex=${use_reflex} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} rm=${bo6_eff_rm:-off} vram_cap=${bo6_eff_vram_cap:-off} bink=${eff_bink_fix} bink_jit=${eff_bink_jit} rwx=${eff_rwx_elide} abi=${ca_abi:-standard} single_step=${BO6_CA_SINGLE_STEP:-1} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$bo6_log"
   printf 'session log: %s\n' "$session_log" >> "$bo6_log"
   [ "$bo6_use_t10" = 1 ] && printf 't10-mod log: %s/t10-mod.log\n' "$bo6_dir" >> "$bo6_log"
   bo6_warn_gptk4_compat "$gptk4_ver" "$ca_abi" "$bo6_log" "" "$use_ca_nop" || true
+  bo6_sync_shadercache "$bo6_log"
 
   step "Launching ${bo6_title} (Native ARM64 CrossArchitecture + Apple GPTK 4 Metal ${mtl_ver})…"
 

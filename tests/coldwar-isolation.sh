@@ -56,62 +56,70 @@ sysctl() {
 }
 ioreg() { printf '"gpu-core-count" = %s\n' "$coresForTest"; }
 unset COLDWAR_D3DM_MTL4 COLDWAR_METALFX COLDWAR_CA_DRAWABLES COLDWAR_D3DM_BOUNDS_CHECK \
-      COLDWAR_D3DM_POSITION_INVARIANCE COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN \
+      COLDWAR_D3DM_POSITION_INVARIANCE COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO CW_D3DM_SAMPLE_NAN_TO_ZERO \
+      COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN CW_D3DM_FLUSH_POS_INF_TO_NAN \
       COLDWAR_D3DM_EXE_OVERRIDE COLDWAR_FLUSH_FRAG_NAN COLDWAR_SKIP_TESS COLDWAR_D3DM_FAST_IR \
-      COLDWAR_D3DM_RGB32_TYPED_BUFFERS D3DM_SUPPORT_RGB32_TYPED_BUFFERS \
+      COLDWAR_D3DM_RGB32_TYPED_BUFFERS CW_D3DM_RGB32_TYPED_BUFFERS D3DM_SUPPORT_RGB32_TYPED_BUFFERS \
+      COLDWAR_D3DM_FORCE_RTZ_TEXWRITE CW_D3DM_FORCE_RTZ_TEXWRITE D3DM_FORCE_RTZ_TEXWRITE \
+      COLDWAR_SAMPLE_NAN_STAGE_MASK CW_SAMPLE_NAN_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK \
       COLDWAR_METAL4_OPT SIL_METAL4_OPT COLDWAR_STAGE_BC SIL_STAGE_BC \
       COLDWAR_BC_STAGE_MASK SIL_BC_STAGE_MASK COLDWAR_MTLFX_REACTIVE_MODE SIL_MTLFX_REACTIVE_MODE \
-      COLDWAR_VRAM_BUDGET_MB CW_VRAM_BUDGET_MB SIL_VRAM_BUDGET_MB
+      COLDWAR_VRAM_BUDGET_MB CW_VRAM_BUDGET_MB SIL_VRAM_BUDGET_MB SIL_IR_COHERENT_MASK
 cw_sbm=""
-[ -f "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" ] && cw_sbm=".sbm100"
+cw_snm=""
+if [ -f "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" ]; then
+  cw_sbm=".sbm100"
+fi
 export MW19_D3DM_MTL4=0 MW19_CA_DRAWABLES=2 MW19_METALFX=0 MW19_D3DM_FAST_IR=1
 coresForTest=16
 coldwar_graphics
-test "$D3DM_MTL4/$D3DM_ENABLE_METALFX/$WINE_METAL_MAX_DRAWABLES/$D3DM_BOUNDS_CHECK/$D3DM_POSITION_INVARIANCE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS" = '1/1/3/1/0/0'
-test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.rgb0"
+test "$D3DM_MTL4/$D3DM_ENABLE_METALFX/$WINE_METAL_MAX_DRAWABLES/$D3DM_BOUNDS_CHECK/$D3DM_POSITION_INVARIANCE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$D3DM_FORCE_RTZ_TEXWRITE" = '1/1/3/1/0/1/1'
+test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_EXE_OVERRIDE/${SIL_IR_COHERENT_MASK-<unset>}" = '1/1/gotg.exe/<unset>'
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb1.rtz1${cw_snm}"
 coresForTest=14
 coldwar_graphics
 test "$WINE_METAL_MAX_DRAWABLES" = 2
 export COLDWAR_D3DM_MTL4=0 COLDWAR_CA_DRAWABLES=3 COLDWAR_METALFX=0
 coldwar_graphics
 test "$D3DM_MTL4/$D3DM_ENABLE_METALFX/$WINE_METAL_MAX_DRAWABLES" = '0/0/3'
-test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl0${cw_sbm}.rgb0"
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl0${cw_sbm}.snan1.fnan1.rgb1.rtz1${cw_snm}"
 export COLDWAR_D3DM_MTL4=bad COLDWAR_CA_DRAWABLES=4 COLDWAR_METALFX=bad
 coldwar_graphics
 test "$D3DM_MTL4/$D3DM_ENABLE_METALFX/$WINE_METAL_MAX_DRAWABLES" = '1/1/2'
 test "$MW19_D3DM_MTL4/$MW19_CA_DRAWABLES/$MW19_METALFX/$MW19_D3DM_FAST_IR" = '0/2/0/1'
 # Verify IR / override / tessellation toggles isolate Metal shader caches
 unset COLDWAR_D3DM_MTL4 COLDWAR_CA_DRAWABLES COLDWAR_METALFX
-COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=1 COLDWAR_D3DM_POSITION_INVARIANCE=1 COLDWAR_FLUSH_FRAG_NAN=0 COLDWAR_SKIP_TESS=1 coldwar_graphics
-test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.pi1.ov1.nt1.rgb0"
+COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=1 COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN=0 COLDWAR_D3DM_POSITION_INVARIANCE=1 COLDWAR_FLUSH_FRAG_NAN=0 COLDWAR_SKIP_TESS=1 coldwar_graphics
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.pi1.ov1.nt1.rgb1.rtz1${cw_snm}"
 COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=0 COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN=1 coldwar_graphics
-test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.fnan1.rgb0"
+test "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.fnan1.rgb1.rtz1"
 COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=1 COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN=1 coldwar_graphics
-test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb0"
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb1.rtz1${cw_snm}"
 COLDWAR_AGX3_HOIST=1 coldwar_graphics
-test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.hoist1.rgb0"
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.hoist1.rgb1.rtz1${cw_snm}"
 COLDWAR_METALFE_REASSOCIATE=1 coldwar_graphics
-test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.reassoc1.rgb0"
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.reassoc1.rgb1.rtz1${cw_snm}"
 COLDWAR_D3DM_FAST_IR=1 coldwar_graphics
+test "${D3DM_BOUNDS_CHECK}/${D3DM_SAMPLE_NAN_TO_ZERO}/${D3DM_FLUSH_POS_INF_TO_NAN}/${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}" = "0/0/0/0/<unset>/<unset>"
 test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.fast.rgb0
 coldwar_graphics
-test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.rgb0"
-# Verify default RGB32=0 + Metal 4 optimizer stage-BC/reactive toggles + opt-outs + fail-closed without dylib
+test "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb1.rtz1${cw_snm}"
+# Verify Safety Triad defaults (RGB32=1, RTZ=1, full-stage nan=1,1 with snm=<unset>) + Metal 4 opt stage-BC/reactive/VRAM + opt-in/opt-out + fail-closed without dylib
 cw_m4_kit="$tmp/cw-m4-kit"
 mkdir -p "$cw_m4_kit/payload/dx12"
 : > "$cw_m4_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
 (
   kit="$cw_m4_kit"
   coldwar_graphics
-  test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/${SIL_BC_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}/${SIL_VRAM_BUDGET_MB-<unset>}" = "0/0x100/0/6144"
-  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0
+  test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/${D3DM_FORCE_RTZ_TEXWRITE:-}/${D3DM_SAMPLE_NAN_TO_ZERO:-}/${D3DM_FLUSH_POS_INF_TO_NAN:-}/${SIL_BC_STAGE_MASK:-}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE:-}/${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_COHERENT_MASK-<unset>}/${D3DM_EXE_OVERRIDE:-}" = "1/1/1/1/0x100/<unset>/0/6144/<unset>/gotg.exe"
+  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1
   # Universal Hook 5 RAM scaling (8..64 GB) + repeated-call 16->32 GB non-bleed + overrides/precedence
   GB=1073741824
   for spec in "8:3584" "12:3584" "16:6144" "18:8192" "20:8192" "24:<unset>" "32:<unset>" "64:<unset>"; do
     IFS=: read -r ram want <<< "$spec"
     MOCK_MEM=$((ram*GB)) coldwar_graphics
     test "${SIL_VRAM_BUDGET_MB-<unset>}" = "$want"
-    test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0
+    test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1
   done
   MOCK_MEM=$((16*GB)) COLDWAR_VRAM_BUDGET_MB=0 coldwar_graphics
   test "${SIL_VRAM_BUDGET_MB-<unset>}" = "<unset>"
@@ -130,36 +138,136 @@ mkdir -p "$cw_m4_kit/payload/dx12"
   MOCK_MEM=$((16*GB)) SIL_VRAM_BUDGET_MB=4608 coldwar_graphics
   test "${SIL_VRAM_BUDGET_MB-<unset>}" = "4608"
   unset SIL_VRAM_BUDGET_MB
+  # RTZ override precedence (COLDWAR_* > CW_* > D3DM_*) and off/unset/invalid handling
+  (
+    export COLDWAR_D3DM_FORCE_RTZ_TEXWRITE=0
+    coldwar_graphics
+    test "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz0"
+  )
+  (
+    export CW_D3DM_FORCE_RTZ_TEXWRITE=0 D3DM_FORCE_RTZ_TEXWRITE=1
+    coldwar_graphics
+    test "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz0"
+  )
+  (
+    export COLDWAR_D3DM_FORCE_RTZ_TEXWRITE=1 CW_D3DM_FORCE_RTZ_TEXWRITE=0
+    coldwar_graphics
+    test "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1"
+  )
+  (
+    export D3DM_FORCE_RTZ_TEXWRITE=0
+    coldwar_graphics
+    test "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz0"
+  )
+  (
+    export COLDWAR_D3DM_FORCE_RTZ_TEXWRITE=off D3DM_FORCE_RTZ_TEXWRITE=1
+    coldwar_graphics
+    test "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1"
+  )
+  (
+    export CW_D3DM_FORCE_RTZ_TEXWRITE=unset D3DM_FORCE_RTZ_TEXWRITE=1
+    coldwar_graphics
+    test "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1"
+  )
+  (
+    export COLDWAR_D3DM_FORCE_RTZ_TEXWRITE=bogus
+    coldwar_graphics
+    test "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1"
+  )
+  # RGB32 override precedence (COLDWAR_* > CW_* > D3DM_*) and invalid fallback
+  (
+    export COLDWAR_D3DM_RGB32_TYPED_BUFFERS=0
+    coldwar_graphics
+    test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb0.rtz1"
+  )
+  (
+    export CW_D3DM_RGB32_TYPED_BUFFERS=0 D3DM_SUPPORT_RGB32_TYPED_BUFFERS=1
+    coldwar_graphics
+    test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb0.rtz1"
+  )
+  (
+    export COLDWAR_D3DM_RGB32_TYPED_BUFFERS=1 CW_D3DM_RGB32_TYPED_BUFFERS=0
+    coldwar_graphics
+    test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/$DIRHELPER_USER_DIR_SUFFIX" = "1/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1"
+  )
+  (
+    export D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0
+    coldwar_graphics
+    test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb0.rtz1"
+  )
+  (
+    export COLDWAR_D3DM_RGB32_TYPED_BUFFERS=bogus
+    coldwar_graphics
+    test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/$DIRHELPER_USER_DIR_SUFFIX" = "1/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1"
+  )
+  # Sample NaN stage mask overrides and clean opt-out (COLDWAR_* > CW_* > SIL_*)
+  (
+    export COLDWAR_SAMPLE_NAN_STAGE_MASK=compute,fragment
+    coldwar_graphics
+    test "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "compute,fragment/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1.snm104"
+  )
+  (
+    export CW_SAMPLE_NAN_STAGE_MASK=0x004 SIL_SAMPLE_NAN_STAGE_MASK=0x100
+    coldwar_graphics
+    test "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0x004/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1.snm004"
+  )
+  (
+    export COLDWAR_SAMPLE_NAN_STAGE_MASK=off SIL_SAMPLE_NAN_STAGE_MASK=0x100
+    coldwar_graphics
+    test "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1"
+  )
+  (
+    export CW_SAMPLE_NAN_STAGE_MASK=unset SIL_SAMPLE_NAN_STAGE_MASK=0x100
+    coldwar_graphics
+    test "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1"
+  )
+  # Stage-BC opt-out preserves explicit opt-in sample NaN mask independently (and leaves it unset by default)
+  (
+    export COLDWAR_STAGE_BC=0
+    coldwar_graphics
+    test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.snan1.fnan1.rgb1.rtz1"
+  )
+  (
+    export COLDWAR_STAGE_BC=0 COLDWAR_SAMPLE_NAN_STAGE_MASK=0x100
+    coldwar_graphics
+    test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/0x100/io.siliconium.coldwar.crossarch.mtl1.snan1.fnan1.rgb1.rtz1.snm100"
+  )
   MOCK_MEM=$((16*GB)) COLDWAR_BC_STAGE_MASK="cs,fs" COLDWAR_MTLFX_REACTIVE_MODE=1 coldwar_graphics
   test "${SIL_BC_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}" = "cs,fs/1"
-  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbm104.rgb0
-  COLDWAR_STAGE_BC=0 COLDWAR_MTLFX_REACTIVE_MODE=off COLDWAR_D3DM_RGB32_TYPED_BUFFERS=1 coldwar_graphics
-  test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}" = "1/<unset>/<unset>"
-  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.rgb1
-  unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS SIL_IR_FLUSH_FRAG_NAN
+  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbm104.snan1.fnan1.rgb1.rtz1
+  COLDWAR_STAGE_BC=0 COLDWAR_MTLFX_REACTIVE_MODE=off COLDWAR_D3DM_RGB32_TYPED_BUFFERS=0 COLDWAR_D3DM_FORCE_RTZ_TEXWRITE=0 COLDWAR_SAMPLE_NAN_STAGE_MASK=off coldwar_graphics
+  test "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}/${D3DM_FORCE_RTZ_TEXWRITE:-}/${SIL_BC_STAGE_MASK-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}" = "0/0/<unset>/<unset>/<unset>"
+  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.snan1.fnan1.rgb0.rtz0
+  unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS D3DM_FORCE_RTZ_TEXWRITE SIL_IR_FLUSH_FRAG_NAN
   SIL_IR_FLUSH_FRAG_NAN=0 coldwar_graphics
-  test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.ffn0"
+  test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1.ffn0"
   unset SIL_IR_FLUSH_FRAG_NAN
   COLDWAR_IR_FLUSH_FRAG_NAN=1 SIL_IR_FLUSH_FRAG_NAN=0 coldwar_graphics
-  test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.ffn1"
+  test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1.ffn1"
   unset SIL_IR_FLUSH_FRAG_NAN
   COLDWAR_IR_FLUSH_FRAG_NAN=off SIL_IR_FLUSH_FRAG_NAN=1 coldwar_graphics
-  test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0"
-  unset SIL_IR_FLUSH_FRAG_NAN
-  COLDWAR_METAL4_OPT=0 SIL_IR_FLUSH_FRAG_NAN=1 coldwar_graphics
-  test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>/<unset>/<unset>/<unset>"
-  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.rgb0
-  unset SIL_IR_FLUSH_FRAG_NAN
-  kit="$tmp/empty-cw-kit"
-  SIL_IR_FLUSH_FRAG_NAN=1 coldwar_graphics
-  test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>/<unset>/<unset>/<unset>"
-  test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.rgb0
+  test "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1"
+  (
+    export COLDWAR_METAL4_OPT=0 SIL_IR_FLUSH_FRAG_NAN=1 SIL_SAMPLE_NAN_STAGE_MASK=0x104
+    coldwar_graphics
+    test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>/<unset>/<unset>/<unset>/<unset>"
+    test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.snan1.fnan1.rgb1.rtz1
+  )
+  (
+    kit="$tmp/empty-cw-kit"
+    export SIL_IR_FLUSH_FRAG_NAN=1 SIL_SAMPLE_NAN_STAGE_MASK=0x104
+    coldwar_graphics
+    test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>/<unset>/<unset>/<unset>/<unset>"
+    test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.snan1.fnan1.rgb1.rtz1
+  )
 )
 # Verify kit/coldwar.sh wires libdx12-metal4-opt-arm64.dylib strictly on game launch and isolates T9ModManager.exe
 grep -Fq 'libdx12-metal4-opt-arm64.dylib' "$kit/coldwar.sh"
 grep -Fq 'COLDWAR_METAL4_OPT' "$kit/coldwar.sh"
-grep -Fq 'env -u DIRHELPER_USER_DIR_SUFFIX -u SIL_BC_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB "$wine" '\''C:\T9Mod\T9ModManager.exe'\''' "$kit/coldwar.sh"
-echo "PASS Cold War ARM64 graphics defaults, Metal 4 opt .sbm100.rgb0 + Hook 5 VRAM scaling (8..64GB), T9ModManager isolation, and opt-outs"
+grep -Fq 'env -u DIRHELPER_USER_DIR_SUFFIX -u D3DM_FORCE_RTZ_TEXWRITE -u SIL_BC_STAGE_MASK -u SIL_SAMPLE_NAN_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB "$wine" '\''C:\T9Mod\T9ModManager.exe'\''' "$kit/coldwar.sh"
+grep -Fq 'rtz=%s' "$kit/coldwar.sh"
+grep -Fq 'snm=%s' "$kit/coldwar.sh"
+echo "PASS Cold War ARM64 graphics defaults, Metal 4 Safety Triad (.sbm100.snan1.fnan1.rgb1.rtz1, full-stage nan=1,1 with opt-in snm) + Hook 5 VRAM scaling (8..64GB), T9ModManager isolation, and opt-outs"
 
 for title in coldwar mw19 bo7 mw4; do
   bin="$home/cache/$title-crossarch-engine/bin"
@@ -183,7 +291,7 @@ rm -f "$WINEPREFIX"
 mv "$WINEPREFIX.real" "$WINEPREFIX"
 echo "PASS only the Cold War server receives Stop"
 
-# Verify M2+ (Apple8+) NaN/Inf guards, M1 preservation, overrides, and sanitized .os<build> suffix
+# Verify universal M1-M6+ Safety Triad (full-stage nan=1,1 with snm unset by default + opt-in override, RTZ=1, RGB32=1), overrides, and sanitized .os<build> suffix
 sysctl() {
   case "$2" in
     machdep.cpu.brand_string) echo "${MOCK_CPU:-Apple M1 Pro}" ;;
@@ -195,19 +303,38 @@ sysctl() {
 }
 unset COLDWAR_OS_BUILD COLDWAR_D3DM_MTL4 COLDWAR_METALFX COLDWAR_CA_DRAWABLES \
       COLDWAR_D3DM_BOUNDS_CHECK COLDWAR_D3DM_POSITION_INVARIANCE \
-      COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN \
+      COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO CW_D3DM_SAMPLE_NAN_TO_ZERO \
+      COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN CW_D3DM_FLUSH_POS_INF_TO_NAN \
+      COLDWAR_D3DM_FORCE_RTZ_TEXWRITE CW_D3DM_FORCE_RTZ_TEXWRITE D3DM_FORCE_RTZ_TEXWRITE \
+      COLDWAR_D3DM_RGB32_TYPED_BUFFERS CW_D3DM_RGB32_TYPED_BUFFERS D3DM_SUPPORT_RGB32_TYPED_BUFFERS \
+      COLDWAR_SAMPLE_NAN_STAGE_MASK CW_SAMPLE_NAN_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK \
       COLDWAR_D3DM_EXE_OVERRIDE COLDWAR_FLUSH_FRAG_NAN COLDWAR_SKIP_TESS COLDWAR_D3DM_FAST_IR
+cw_optin_snm="<unset>"
+cw_optin_tag=""
+if [ -n "$cw_sbm" ]; then
+  cw_optin_snm="0x100"
+  cw_optin_tag=".snm100"
+fi
 MOCK_CPU="Apple M1 Pro" MOCK_OSBUILD="26C62" coldwar_graphics
-test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.rgb0.os26C62"
+test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$D3DM_FORCE_RTZ_TEXWRITE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/<unset>/1/1/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb1.rtz1.os26C62"
 MOCK_CPU="Apple M2 Pro" MOCK_OSBUILD="26C62" coldwar_graphics
-test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb0.os26C62"
+test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$D3DM_FORCE_RTZ_TEXWRITE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/<unset>/1/1/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb1.rtz1.os26C62"
 MOCK_CPU="Apple M3 Max" COLDWAR_OS_BUILD="26C62-beta/1!" coldwar_graphics
-test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb0.os26C62beta1"
+test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$D3DM_FORCE_RTZ_TEXWRITE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/<unset>/1/1/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb1.rtz1.os26C62beta1"
+MOCK_CPU="Apple M4 Max" MOCK_OSBUILD="26C62" coldwar_graphics
+test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$D3DM_FORCE_RTZ_TEXWRITE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/<unset>/1/1/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb1.rtz1.os26C62"
+MOCK_CPU="Apple M5 Max" MOCK_OSBUILD="26C62" coldwar_graphics
+test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$D3DM_FORCE_RTZ_TEXWRITE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/<unset>/1/1/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb1.rtz1.os26C62"
+MOCK_CPU="Apple M6 Ultra" MOCK_OSBUILD="26C62" coldwar_graphics
+test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$D3DM_FORCE_RTZ_TEXWRITE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/<unset>/1/1/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb1.rtz1.os26C62"
+MOCK_CPU="Apple M5 Max" COLDWAR_SAMPLE_NAN_STAGE_MASK=0x100 MOCK_OSBUILD="26C62" coldwar_graphics
+test "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "${cw_optin_snm}/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.snan1.fnan1.rgb1.rtz1${cw_optin_tag}.os26C62"
+unset SIL_SAMPLE_NAN_STAGE_MASK
 MOCK_CPU="Apple M2 Pro" COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO=0 COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN=0 MOCK_OSBUILD="26C62" coldwar_graphics
-test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.rgb0.os26C62"
+test "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$D3DM_FORCE_RTZ_TEXWRITE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/<unset>/1/1/io.siliconium.coldwar.crossarch.mtl1${cw_sbm}.rgb1.rtz1.os26C62"
 MOCK_CPU="Apple M2 Pro" COLDWAR_D3DM_FAST_IR=1 MOCK_OSBUILD="26C62" coldwar_graphics
-test "$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/0/io.siliconium.coldwar.crossarch.mtl1.fast.rgb0.os26C62"
-echo "PASS Cold War M2+ NaN/Inf guards, M1 preservation, overrides, and .os<build> cache suffix"
+test "$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/0/<unset>/<unset>/0/io.siliconium.coldwar.crossarch.mtl1.fast.rgb0.os26C62"
+echo "PASS Cold War universal M1-M6+ Safety Triad (full-stage nan=1,1 with opt-in snm, RTZ=1, RGB32=1), overrides, and .os<build> cache suffix"
 
 # Verify MetalFX graceful degradation, GPTK 4 version/ABI warnings, engine sig, and *.so staging check
 gptk="$home/cache/gptk4"
@@ -566,13 +693,14 @@ test ! -s "$cw_ws_log" || die "coldwar_server leaked wineserver stderr into log 
 grep -Fq 'msync: warn: node memory pool exhausted' "$cw_ws_log" || die "COLDWAR_MSYNC_LOG=1 did not log wineserver stderr"
 echo "PASS Cold War wineserver stderr silence by default (prevents multi-GB msync log spam), COLDWAR_MSYNC_LOG=1 opt-in, and WINEDEBUG=-all default"
 
-# Fix B: Prefix-scoped orphan winedevice(-ec).exe / plugplay.exe reaping in
-# crossarch-engine.sh (sil_ca_reap_orphan_winedevices / sil_ca_stop_wineserver)
-# and launch.sh (prefix_wineserver_alive / reap_orphan_winedevices).
+# Fix B: Prefix-scoped orphan Wine daemon reaping (winedevice(-ec).exe, plugplay.exe,
+# explorer.exe, services.exe, svchost.exe, rpcss.exe, conhost.exe) in
+# crossarch-engine.sh (sil_ca_reap_orphan_winedevices / sil_ca_stop_wineserver),
+# launch.sh (prefix_wineserver_alive / reap_orphan_winedevices), and battlenet.sh stop.
 . "$kit/tools/crossarch-engine.sh"
 reap_a="$tmp/reap-ca-a"
 reap_b="$tmp/reap-ca-b"
-mkdir -p "$reap_a/drive_c/windows" "$reap_b/drive_c/windows"
+mkdir -p "$reap_a/drive_c/windows/system32" "$reap_b/drive_c/windows/system32"
 ln -s "$reap_b" "$tmp/reap-ca-link"
 
 # Test 1: sil_ca_stop_wineserver + sil_ca_reap_orphan_winedevices
@@ -580,8 +708,20 @@ ln -s "$reap_b" "$tmp/reap-ca-link"
 ca_wd_a=$!; decoy_pids+=("$ca_wd_a")
 (cd "$reap_a/drive_c/windows" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\plugplay.exe') &
 ca_pp_a=$!; decoy_pids+=("$ca_pp_a")
+(cd "$reap_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\explorer.exe' '/desktop') &
+ca_exp_a=$!; decoy_pids+=("$ca_exp_a")
+(cd "$reap_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\services.exe') &
+ca_svc_a=$!; decoy_pids+=("$ca_svc_a")
+(cd "$reap_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\svchost.exe') &
+ca_svh_a=$!; decoy_pids+=("$ca_svh_a")
+(cd "$reap_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\rpcss.exe') &
+ca_rpc_a=$!; decoy_pids+=("$ca_rpc_a")
+(cd "$reap_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\conhost.exe') &
+ca_con_a=$!; decoy_pids+=("$ca_con_a")
 (cd "$reap_b/drive_c" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\winedevice-ec.exe') &
 ca_wd_b=$!; decoy_pids+=("$ca_wd_b")
+(cd "$reap_b/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\explorer.exe' '/desktop') &
+ca_exp_b=$!; decoy_pids+=("$ca_exp_b")
 sleep 0.25
 
 fake_noop_ws() { return 0; }
@@ -592,7 +732,13 @@ sil_ca_reap_orphan_winedevices "/"
 sleep 0.15
 if kill -0 "$ca_wd_a" 2>/dev/null; then die "sil_ca_stop_wineserver failed to reap target winedevice.exe"; fi
 if kill -0 "$ca_pp_a" 2>/dev/null; then die "sil_ca_stop_wineserver failed to reap target plugplay.exe"; fi
+if kill -0 "$ca_exp_a" 2>/dev/null; then die "sil_ca_stop_wineserver failed to reap target explorer.exe /desktop"; fi
+if kill -0 "$ca_svc_a" 2>/dev/null; then die "sil_ca_stop_wineserver failed to reap target services.exe"; fi
+if kill -0 "$ca_svh_a" 2>/dev/null; then die "sil_ca_stop_wineserver failed to reap target svchost.exe"; fi
+if kill -0 "$ca_rpc_a" 2>/dev/null; then die "sil_ca_stop_wineserver failed to reap target rpcss.exe"; fi
+if kill -0 "$ca_con_a" 2>/dev/null; then die "sil_ca_stop_wineserver failed to reap target conhost.exe"; fi
 kill -0 "$ca_wd_b" 2>/dev/null || die "sil_ca_reap_orphan_winedevices killed sibling prefix winedevice-ec.exe!"
+kill -0 "$ca_exp_b" 2>/dev/null || die "sil_ca_reap_orphan_winedevices killed sibling prefix explorer.exe /desktop!"
 
 # Test 2: launch.sh prefix_wineserver_alive + reap_orphan_winedevices
 eval "$(sed -n '/^prefix_wineserver_alive() {/,/^}/p' "$kit/launch.sh")"
@@ -601,16 +747,42 @@ if prefix_wineserver_alive "$reap_b"; then die "prefix_wineserver_alive reported
 if prefix_wineserver_alive "$tmp/reap-ca-link"; then die "prefix_wineserver_alive accepted symlinked prefix"; fi
 (cd "$reap_a/drive_c" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\winedevice.exe') &
 ln_wd_a=$!; decoy_pids+=("$ln_wd_a")
+(cd "$reap_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\explorer.exe' '/desktop') &
+ln_exp_a=$!; decoy_pids+=("$ln_exp_a")
 sleep 0.25
 reap_orphan_winedevices "$reap_a"
 reap_orphan_winedevices "$tmp/reap-ca-link"
 reap_orphan_winedevices "/"
 sleep 0.15
 if kill -0 "$ln_wd_a" 2>/dev/null; then die "launch.sh reap_orphan_winedevices failed to reap target winedevice.exe"; fi
+if kill -0 "$ln_exp_a" 2>/dev/null; then die "launch.sh reap_orphan_winedevices failed to reap target explorer.exe /desktop"; fi
 kill -0 "$ca_wd_b" 2>/dev/null || die "launch.sh reap_orphan_winedevices killed sibling prefix winedevice-ec.exe!"
-kill -KILL "$ca_wd_b" 2>/dev/null || true
-wait "$ca_wd_a" "$ca_pp_a" "$ca_wd_b" "$ln_wd_a" 2>/dev/null || true
-echo "PASS Fix B prefix-scoped orphan winedevice.exe/plugplay.exe reaping (crossarch-engine.sh + launch.sh, sibling/symlink/root safe)"
+kill -0 "$ca_exp_b" 2>/dev/null || die "launch.sh reap_orphan_winedevices killed sibling prefix explorer.exe /desktop!"
+
+# Test 3: battlenet.sh stop reaps target prefix explorer.exe /desktop and rejects symlinks
+bnet_home="$tmp/bnet-reap-home"
+mkdir -p "$bnet_home/engine/bin" "$bnet_home/prefix-battlenet/drive_c/windows/system32"
+printf '#!/bin/sh\nexit 0\n' > "$bnet_home/engine/bin/wineserver"
+chmod +x "$bnet_home/engine/bin/wineserver"
+(cd "$bnet_home/prefix-battlenet/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\explorer.exe' '/desktop') &
+bn_exp_a=$!; decoy_pids+=("$bn_exp_a")
+sleep 0.25
+SIL_HOME="$bnet_home" /bin/bash "$kit/battlenet.sh" stop
+sleep 0.15
+if kill -0 "$bn_exp_a" 2>/dev/null; then die "battlenet.sh stop failed to reap target prefix explorer.exe /desktop"; fi
+kill -0 "$ca_wd_b" 2>/dev/null || die "battlenet.sh stop killed sibling prefix winedevice-ec.exe!"
+kill -0 "$ca_exp_b" 2>/dev/null || die "battlenet.sh stop killed sibling prefix explorer.exe /desktop!"
+bnet_link_home="$tmp/bnet-link-home"
+mkdir -p "$bnet_link_home/engine/bin"
+cp "$bnet_home/engine/bin/wineserver" "$bnet_link_home/engine/bin/wineserver"
+ln -s "$reap_b" "$bnet_link_home/prefix-battlenet"
+SIL_HOME="$bnet_link_home" /bin/bash "$kit/battlenet.sh" stop
+sleep 0.15
+kill -0 "$ca_exp_b" 2>/dev/null || die "battlenet.sh stop followed symlinked prefix-battlenet and killed sibling explorer.exe!"
+
+kill -KILL "$ca_wd_b" "$ca_exp_b" 2>/dev/null || true
+wait "$ca_wd_a" "$ca_pp_a" "$ca_exp_a" "$ca_svc_a" "$ca_svh_a" "$ca_rpc_a" "$ca_con_a" "$ca_wd_b" "$ca_exp_b" "$ln_wd_a" "$ln_exp_a" "$bn_exp_a" 2>/dev/null || true
+echo "PASS Fix B prefix-scoped orphan Wine daemon reaping (crossarch-engine.sh + launch.sh + battlenet.sh, explorer.exe/services/svchost/rpcss/conhost, sibling/symlink/root safe)"
 
 # Permanent ABI allowlist guard: coldwar-crossarch-abi.sh must recognize the real
 # aarch64-windows/ntdll.dll shipped inside kit/payload/bo7/crossarch-overlay.tar.xz.

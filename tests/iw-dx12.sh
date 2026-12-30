@@ -160,7 +160,7 @@ if [ "${1:-}" = "regedit" ] && [ -n "${2:-}" ]; then
   reg_rel="${reg_rel//\\//}"
   [ -f "$WINEPREFIX/drive_c/$reg_rel" ] && cp "$WINEPREFIX/drive_c/$reg_rel" "$WINEPREFIX/drive_c/last-reg.snap" 2>/dev/null || true
 fi
-printf 'WINE|pfx=%s|cwd=%s|dyld=%s|ca_exe=%s|ca_abi=%s|drv_host=%s|rwx_elide=%s|ntqit=%s|sysfast=%s|keyguard=%s|fsprom=%s|sfg=%s|sig1=%s|tap=%s|bink=%s|stess=%s|dopt=%s|ov_nodx12=%s|mvk_log=%s|exe_ov=%s|ffn=%s|uat=%s|rsc=%s|snm=%s|srm=%s|ros_nop_exe=%s|winedebug=%s|msync=%s|esync=%s|drawables=%s|vram=%s|fake_vram=%s|mtl_cache=%s|jit_depth=%s|reflex_jit=%s|coh=%s|rgb32=%s|dllov=%s|reflex_app=%s|reflex_exe=%s|ds_exe=%s|sc_exe=%s|m4opt_exe=%s|iw8_abi=%s|avx=%s|teb16k=%s|oodle=%s|cache=%s|args=%s\n' \
+printf 'WINE|pfx=%s|cwd=%s|dyld=%s|ca_exe=%s|ca_abi=%s|drv_host=%s|rwx_elide=%s|ntqit=%s|sysfast=%s|keyguard=%s|fsprom=%s|sfg=%s|sig1=%s|tap=%s|bink=%s|stess=%s|dopt=%s|ov_nodx12=%s|mvk_log=%s|exe_ov=%s|nan=%s,%s|ffn=%s|uat=%s|rsc=%s|snm=%s|srm=%s|ros_nop_exe=%s|winedebug=%s|msync=%s|esync=%s|drawables=%s|vram=%s|fake_vram=%s|mtl_cache=%s|jit_depth=%s|reflex_jit=%s|coh=%s|rgb32=%s|rtz=%s|dllov=%s|reflex_app=%s|reflex_exe=%s|ds_exe=%s|sc_exe=%s|m4opt_exe=%s|iw8_abi=%s|avx=%s|teb16k=%s|oodle=%s|cache=%s|args=%s\n' \
   "${WINEPREFIX:-}" "$cwd" "${STUB_DYLD_SEEN:-}" "${SIL_CROSSARCH_EXE-<unset>}" \
   "${SIL_CROSSARCH_ABI-<unset>}" "${SIL_CROSSARCH_DRV_HOST-<unset>}" \
   "${SIL_CROSSARCH_RWX_ELIDE-<unset>}" "${SIL_NTQIT_FAST-<unset>}" \
@@ -170,6 +170,7 @@ printf 'WINE|pfx=%s|cwd=%s|dyld=%s|ca_exe=%s|ca_abi=%s|drv_host=%s|rwx_elide=%s|
   "${SIL_REFLEX_METAL_TAP-<unset>}" "${BO6_BINK_FIX-<unset>}" \
   "${BO6_SKIP_TESS-<unset>}" "${BO6_DISMISS_OPTIMAL-<unset>}" \
   "${SteamOverlayDisableDX12-<unset>}" "${MVK_CONFIG_LOG_LEVEL-<unset>}" "${D3DM_EXE_OVERRIDE-<unset>}" \
+  "${D3DM_SAMPLE_NAN_TO_ZERO-<unset>}" "${D3DM_FLUSH_POS_INF_TO_NAN-<unset>}" \
   "${SIL_IR_FLUSH_FRAG_NAN-<unset>}" "${SIL_IR_UNALIGNED_TYPED-<unset>}" \
   "${SIL_IR_REDUCE_SINCOS-<unset>}" "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}" \
   "${SIL_MTLFX_REACTIVE_MODE-<unset>}" \
@@ -179,6 +180,7 @@ printf 'WINE|pfx=%s|cwd=%s|dyld=%s|ca_exe=%s|ca_abi=%s|drv_host=%s|rwx_elide=%s|
   "${DX12_FAKE_VRAM_MB-<unset>}" "${MTL_SHADER_CACHE_SIZE-<unset>}" \
   "${SIL_REFLEX_JIT_DEPTH-<unset>}" "${SIL_REFLEX_JIT-<unset>}" \
   "${SIL_IR_COHERENT_MASK-<unset>}" "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS-<unset>}" \
+  "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}" \
   "${WINEDLLOVERRIDES-<unset>}" \
   "${SIL_REFLEX_APP-<unset>}" "${SIL_REFLEX_EXE-<unset>}" \
   "${SIL_DIRECT_SCANOUT_EXE-<unset>}" "${SIL_MTL_CACHE_EXE-<unset>}" \
@@ -308,14 +310,37 @@ make_pe64 "$vg_dir/_retail_/Vanguard.exe"
 printf 'driver' > "$vg_dir/_retail_/brynhildr.sys"
 
 # 3. MWII E2E CrossArch launch (sp22/ parent step-up, shadowed python3, pre-Metal rc=134 retry,
-#    MWII-native-opt Metal 4 IR parity, ARM64 CrossArch fast-paths, SteamOverlayDisableDX12=1,
-#    vulkan-1=/libxess=/ARM64X CRT overrides, dual Documents/Call of Duty MWII + Call of Duty
-#    Launch-1 preseed, .sil-mwii-tune-v4 safety-guard tuner, SteamRIP outer-wrapper dual SP/MP
-#    modes, atvi-hrist_sr_offline Ricochet service, language defense-in-depth, crash summarizer)
+#    MWII-native-opt Metal 4 IR/RTZ/RGB32/CS-SNM safety triad, ARM64 CrossArch fast-paths,
+#    SteamOverlayDisableDX12=1, vulkan-1=/libxess=/ARM64X CRT overrides, dual Documents/Call of Duty MWII
+#    + Call of Duty Launch-1 preseed, .sil-mwii-tune-v6 water/SSR/weather/DoF + safety-guard tuner,
+#    SteamRIP outer-wrapper dual SP/MP modes, atvi-hrist_sr_offline Ricochet service, language
+#    defense-in-depth, crash summarizer)
 nopy="$tmp/nopy"
-mkdir -p "$nopy"
+mock_m1="$tmp/mock-m1"
+mock_m5="$tmp/mock-m5"
+mkdir -p "$nopy" "$mock_m1" "$mock_m5"
 printf '#!/bin/sh\necho "FAIL: python3 invoked" >&2\nexit 99\n' > "$nopy/python3"
 chmod +x "$nopy/python3"
+cat > "$mock_m1/sysctl" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-n" ] && [ "${2:-}" = "machdep.cpu.brand_string" ]; then
+  echo "Apple M1 Pro"
+  exit 0
+fi
+exec /usr/sbin/sysctl "$@"
+EOF
+cat > "$mock_m5/sysctl" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-n" ] && [ "${2:-}" = "machdep.cpu.brand_string" ]; then
+  echo "Apple M5"
+  exit 0
+fi
+exec /usr/sbin/sysctl "$@"
+EOF
+chmod +x "$mock_m1/sysctl" "$mock_m5/sysctl"
+
+host_snm_tag=""
+host_snm_val="<unset>"
 
 mwii_ov_hash=$(printf '%s' "MWII-native-opt" | /usr/bin/shasum -a 256 | awk '{print substr($1, 1, 6)}')
 fake_mwii_cache="$SIL_HOME/darwin-cache-mwii"
@@ -344,9 +369,13 @@ echo "$mwii_line" | grep -Fq "tap=0|" || fail "MWII should disable SIL_REFLEX_ME
 echo "$mwii_line" | grep -Fq "bink=1|stess=0|dopt=1|" || fail "MWII wrong bink/stess/dopt defaults (bink should default 1): $mwii_line"
 echo "$mwii_line" | grep -Fq "ov_nodx12=1|" || fail "MWII missing SteamOverlayDisableDX12=1: $mwii_line"
 echo "$mwii_line" | grep -Fq "exe_ov=MWII-native-opt|" || fail "MWII should default D3DM_EXE_OVERRIDE=MWII-native-opt: $mwii_line"
+echo "$mwii_line" | grep -Fq "nan=1,1|" || fail "MWII should default nan=1,1 across all M1-M5+: $mwii_line"
 echo "$mwii_line" | grep -Fq "ffn=1|" || fail "MWII default METAL4_OPT=1 missing SIL_IR_FLUSH_FRAG_NAN=1: $mwii_line"
+echo "$mwii_line" | grep -Fq "snm=${host_snm_val}|" || fail "MWII default SIL_SAMPLE_NAN_STAGE_MASK mismatch (expected ${host_snm_val}): $mwii_line"
+echo "$mwii_line" | grep -Fq "srm=0|" || fail "MWII should keep SIL_MTLFX_REACTIVE_MODE=0: $mwii_line"
 echo "$mwii_line" | grep -Fq "coh=0x100|" || fail "MWII default METAL4_OPT=1 missing SIL_IR_COHERENT_MASK=0x100: $mwii_line"
-echo "$mwii_line" | grep -Fq "rgb32=0|" || fail "MWII missing default D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0: $mwii_line"
+echo "$mwii_line" | grep -Fq "rgb32=1|" || fail "MWII missing default D3DM_SUPPORT_RGB32_TYPED_BUFFERS=1: $mwii_line"
+echo "$mwii_line" | grep -Fq "rtz=1|" || fail "MWII missing default D3DM_FORCE_RTZ_TEXWRITE=1: $mwii_line"
 echo "$mwii_line" | grep -Fq "winedebug=-all|" || fail "MWII normal launch should keep WINEDEBUG=-all: $mwii_line"
 echo "$mwii_line" | grep -Fq ';C:\mwii\sp22\vcruntime140,C:\mwii\sp22\vcruntime140_1,C:\mwii\sp22\msvcp140,C:\mwii\sp22\concrt140=n,b' || \
   fail "MWII default crt_def=0 missing native MSVC CRT bundle override: $mwii_line"
@@ -375,10 +404,8 @@ echo "$mwii_line" | grep -Fq "m4opt_exe=sp22-cod.exe,cod22-cod.exe,cod.exe|" || 
 echo "$mwii_line" | grep -Fq "iw8_abi=<unset>|" || fail "MW2019-specific SIL_IW8_CA_ABI leaked to MWII: $mwii_line"
 echo "$mwii_line" | grep -Fq "teb16k=1|" || fail "MWII missing default SIL_TEB_16K=1: $mwii_line"
 echo "$mwii_line" | grep -Fq "oodle=1|" || fail "MWII missing default SIL_OODLE_JIT=1: $mwii_line"
-echo "$mwii_line" | grep -Fq "cache=io.siliconium.mwii.crossarch.mtl1.bc1.nan" || \
-  fail "MWII default cache suffix missing mtl1.bc1.nan: $mwii_line"
-echo "$mwii_line" | grep -Fq ".sbm100.coh100.rgb320.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62|" || \
-  fail "MWII default cache suffix wrong (expected .sbm100.coh100.rgb320.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62): $mwii_line"
+echo "$mwii_line" | grep -Fq "cache=io.siliconium.mwii.crossarch.mtl1.bc1.nan11.sbm100${host_snm_tag}.coh100.rgb1.rtz1.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62|" || \
+  fail "MWII default cache suffix wrong (expected .nan11.sbm100${host_snm_tag}.coh100.rgb1.rtz1.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62): $mwii_line"
 [ ! -d "$fake_mwii_cache/io.siliconium.mwii.crossarch.mtl1.bc1.nan11.g40b4.os25A1" ] || fail "MWII stale older-OS Metal cache not pruned"
 [ ! -d "$fake_mwii_cache/io.siliconium.mwii.crossarch.mtl1.bc1.nan00.g30b1.os26C62" ] || fail "MWII stale older-GPTK Metal cache not pruned"
 [ -d "$fake_mwii_cache/io.siliconium.mwii.crossarch.mtl1.bc1.nan11.g40b4.os26C62" ] || fail "MWII same-OS/GPTK sibling cache wrongly pruned"
@@ -423,24 +450,29 @@ for pdir in "$mwii_players_sa" "$mwii_players_hq"; do
   grep -Fq 'DLSSSharpness:0.0 = "0.000000"' "$pdir/options.3.cod22.cst" || fail "MWII preseed missed DLSSSharpness:0.0=0.000000 in $pdir"
   grep -Fq 'NvidiaReflex:0.0 = "Enabled + boost"' "$pdir/options.3.cod22.cst" || fail "MWII preseed missed NvidiaReflex in $pdir"
   grep -Fq 'ShaderQuality:0.0 = "Low"' "$pdir/options.3.cod22.cst" || fail "MWII preseed missed ShaderQuality=Low in $pdir"
+  grep -Fq 'SSRMode:0.0 = "Off"' "$pdir/options.3.cod22.cst" || fail "MWII preseed missed SSRMode=Off in $pdir"
+  grep -Fq 'WaterCausticsMode:0.0 = "Off"' "$pdir/options.3.cod22.cst" || fail "MWII preseed missed WaterCausticsMode=Off in $pdir"
+  grep -Fq 'WeatherGridVolumesQuality:0.0 = "Off"' "$pdir/options.3.cod22.cst" || fail "MWII preseed missed WeatherGridVolumesQuality=Off in $pdir"
+  grep -Fq 'ScreenSpaceShadowQuality:0.0 = "Off"' "$pdir/options.3.cod22.cst" || fail "MWII preseed missed ScreenSpaceShadowQuality=Off in $pdir"
+  grep -Fq 'DepthOfField:0.0 = "false"' "$pdir/options.3.cod22.cst" || fail "MWII preseed missed DepthOfField=false in $pdir"
   if grep -Eq '^(VideoMemoryScale:1\.0|RendererWorkerCount:1\.0|VSync:0\.1|VSyncInMenu:1\.1|AATechniquePreferred:0\.2|DLSSSharpness:2\.0|VirtualTexturingMemoryMode:0\.1)' "$pdir/options.3.cod22.cst"; then
     fail "MWII preseed emitted wrong non-:0.0 version tags in $pdir"
   fi
   if grep -q 'DLSSFrameGeneration:' "$pdir/options.3.cod22.cst"; then
     fail "MWII preseed should not emit DLSSFrameGeneration (no Streamline sl.*.dll): $pdir"
   fi
-  [ ! -f "$pdir/.sil-mwii-tune-v5" ] || fail "MWII Launch-1 preseed prematurely wrote .sil-mwii-tune-v5 before Version: expansion"
+  [ ! -f "$pdir/.sil-mwii-tune-v6" ] || fail "MWII Launch-1 preseed prematurely wrote .sil-mwii-tune-v6 before Version: expansion"
 done
 
 # Verify MWII_CROSSARCH_NOP=0 opt-out restores standalone Reflex dylib cleanly AND Launch-2 before
-# sp22 expands options.3.cod22.cst (no Version: line yet) still withholds .sil-mwii-tune-v5 stamp
+# sp22 expands options.3.cod22.cst (no Version: line yet) still withholds .sil-mwii-tune-v6 stamp
 : > "$events"
 PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_SC_POLL_DELAY=0.01 \
   MWII_CROSSARCH_NOP=0 /bin/bash "$kit/launch.sh" own mwii-play > "$tmp/mwii_nonop.out" 2>&1 || {
     cat "$tmp/mwii_nonop.out"; fail "MWII_CROSSARCH_NOP=0 launch failed"
   }
-[ ! -f "$mwii_players_sa/.sil-mwii-tune-v5" ] || \
-  fail "MWII wrote .sil-mwii-tune-v5 prematurely on unexpanded preseed without Version: line!"
+[ ! -f "$mwii_players_sa/.sil-mwii-tune-v6" ] || \
+  fail "MWII wrote .sil-mwii-tune-v6 prematurely on unexpanded preseed without Version: line!"
 mwii_nonop_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1 || true)
 echo "$mwii_nonop_line" | grep -Fq "libdx12-reflex-sleep-arm64.dylib" || fail "MWII_CROSSARCH_NOP=0 missing standalone Reflex: $mwii_nonop_line"
 echo "$mwii_nonop_line" | grep -Fq "reflex_exe=sp22-cod.exe,cod22-cod.exe,cod.exe|" || fail "MWII_CROSSARCH_NOP=0 wrong SIL_REFLEX_EXE: $mwii_nonop_line"
@@ -455,14 +487,15 @@ fi
 grep -Fq "Multiplayer / Spec Ops (cod22-cod.exe) was not found" "$tmp/mwii_nomp.out" || \
   fail "wrong error for missing MWII MP exe:\n$(cat "$tmp/mwii_nomp.out")"
 
-# 3a. MWII .sil-mwii-tune-v5 safety-guard config tuner across BOTH Call of Duty MWII (options.3.cod22.cst)
-#     and Call of Duty (options.4.cod22.cst), stale :1.0/:0.1/:1.1/:0.2/:2.0 deduplication,
-#     firstboot backup, hw_sig migration & ~crash cleanup in both dirs
+# 3a. MWII .sil-mwii-tune-v6 water/SSR/weather/DoF + safety-guard config tuner across BOTH
+#     Call of Duty MWII (options.3.cod22.cst) and Call of Duty (options.4.cod22.cst), stale
+#     :1.0/:0.1/:1.1/:0.2/:2.0 deduplication, firstboot backup, v5->v6 non-destructive migration,
+#     hw_sig migration & ~crash cleanup in both dirs
 mwii_cfg="$mwii_players_sa/options.3.cod22.cst"
 mwii_cfg4="$mwii_players_hq/options.4.cod22.cst"
 rm -f "$mwii_players_hq/options.3.cod22.cst" \
-      "$mwii_players_sa/.sil-mwii-tune-v4" "$mwii_players_sa/.sil-mwii-tune-v5" "$mwii_players_sa/.sil-mwii-preseeded" "$mwii_players_sa/.sil-mwii-firstboot.bak" \
-      "$mwii_players_hq/.sil-mwii-tune-v4" "$mwii_players_hq/.sil-mwii-tune-v5" "$mwii_players_hq/.sil-mwii-preseeded" "$mwii_players_hq/.sil-mwii-firstboot.bak"
+      "$mwii_players_sa/.sil-mwii-tune-v4" "$mwii_players_sa/.sil-mwii-tune-v5" "$mwii_players_sa/.sil-mwii-tune-v6" "$mwii_players_sa/.sil-mwii-preseeded" "$mwii_players_sa/.sil-mwii-firstboot.bak" \
+      "$mwii_players_hq/.sil-mwii-tune-v4" "$mwii_players_hq/.sil-mwii-tune-v5" "$mwii_players_hq/.sil-mwii-tune-v6" "$mwii_players_hq/.sil-mwii-preseeded" "$mwii_players_hq/.sil-mwii-firstboot.bak"
 printf 'stale-v4\n' > "$mwii_players_sa/.sil-mwii-tune-v4"
 cat > "$mwii_cfg" <<'MWIICFG'
 0
@@ -471,6 +504,7 @@ cat > "$mwii_cfg" <<'MWIICFG'
 Version:0.0 = "1"
 
 AsyncCompute:0.0 = "true"
+DepthOfField:0.0 = "true"
 DisplayMode:0.0 = "Fullscreen" // one of [Windowed, Fullscreen, Fullscreen borderless window]
 PreferredDisplayMode:0.0 = "Fullscreen" // one of [Fullscreen, Fullscreen borderless window]
 Monitor:0.0 = "Built-in Retina Display"
@@ -483,11 +517,15 @@ DLSSPerfMode:0.0 = "Maximum Quality" // one of [Ultra Performance, Maximum Perfo
 DLSSSharpness:0.0 = "0.650000" // -1.000000 to 1.000000
 ResolutionMultiplier:0.0 = "59" // 0 to 200
 VideoMemoryScale:0.0 = "0.850000" // 0.000000 to 2.000000
+SSRMode:0.0 = "Deferred HQ" // one of [Off, Deferred LQ, Deferred HQ]
+ScreenSpaceShadowQuality:0.0 = "High" // one of [Off, Low, High]
 ShaderQuality:0.0 = "Default" // one of [Default, Medium, Low]
 Tessellation:0.0 = "2_All" // one of [0_Off, 1_Near, 2_All]
 SubdivisionLevel:0.0 = "4" // 0 to 8
 DxrMode:0.0 = "On" // one of [Off, On]
 VRS:0.0 = "true"
+WaterCausticsMode:0.0 = "High Quality" // one of [Off, Low Quality, High Quality]
+WeatherGridVolumesQuality:0.0 = "Ultra" // one of [Ultra, High, Medium, Low, Off]
 WindowsSonicEnable:0.0 = "true"
 GPUUploadHeaps:0.0 = "true"
 VirtualTexturingLargeMemory:0.0 = "true"
@@ -530,15 +568,18 @@ PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_SC_POLL_
 grep -Fq 'DisplayMode:0.0 = "Fullscreen"' "$mwii_cfg" || fail "MWII_PERF_TUNE=0 SAFETY_GUARDS=0 mutated DisplayMode"
 grep -Fq 'GPUUploadHeaps:0.0 = "true"' "$mwii_cfg" || fail "MWII_PERF_TUNE=0 SAFETY_GUARDS=0 mutated GPUUploadHeaps"
 grep -Fq 'AsyncCompute:0.0 = "true"' "$mwii_cfg" || fail "MWII_PERF_TUNE=0 SAFETY_GUARDS=0 mutated AsyncCompute"
-[ ! -f "$mwii_players_sa/.sil-mwii-tune-v5" ] || fail "MWII_PERF_TUNE=0 created tune stamp"
+grep -Fq 'SSRMode:0.0 = "Deferred HQ"' "$mwii_cfg" || fail "MWII_PERF_TUNE=0 SAFETY_GUARDS=0 mutated SSRMode"
+[ ! -f "$mwii_players_sa/.sil-mwii-tune-v6" ] || fail "MWII_PERF_TUNE=0 created tune stamp"
 
-# MWII_PERF_TUNE=0 (default MWII_SAFETY_GUARDS=1) preserves user DisplayMode/ResolutionMultiplier while enforcing safety guards
+# MWII_PERF_TUNE=0 (default MWII_SAFETY_GUARDS=1) preserves user DisplayMode/ResolutionMultiplier/SSRMode/DoF while enforcing safety guards
 PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_SC_POLL_DELAY=0.01 \
   MWII_PERF_TUNE=0 /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_notune.out" 2>&1 || {
     cat "$tmp/mwii_notune.out"; fail "MWII_PERF_TUNE=0 launch failed"
   }
 grep -Fq 'DisplayMode:0.0 = "Fullscreen"' "$mwii_cfg" || fail "MWII_PERF_TUNE=0 mutated DisplayMode"
 grep -Fq 'ResolutionMultiplier:0.0 = "59"' "$mwii_cfg" || fail "MWII_PERF_TUNE=0 mutated ResolutionMultiplier"
+grep -Fq 'SSRMode:0.0 = "Deferred HQ"' "$mwii_cfg" || fail "MWII_PERF_TUNE=0 mutated SSRMode"
+grep -Fq 'DepthOfField:0.0 = "true"' "$mwii_cfg" || fail "MWII_PERF_TUNE=0 mutated DepthOfField"
 grep -Fq 'AsyncCompute:0.0 = "false"' "$mwii_cfg" || fail "MWII safety guard missed AsyncCompute=false"
 grep -Fq 'MaxFpsOutOfFocus:0.0 = "60"' "$mwii_cfg" || fail "MWII safety guard did not rescue MaxFpsOutOfFocus=5 to 60"
 grep -Fq 'ShaderQuality:0.0 = "Low"' "$mwii_cfg" || fail "MWII safety guard missed ShaderQuality=Low"
@@ -549,7 +590,7 @@ grep -Fq 'VRS:0.0 = "false"' "$mwii_cfg" || fail "MWII safety guard missed VRS=f
 grep -Fq 'HDR:0.0 = "Off"' "$mwii_cfg" || fail "MWII safety guard missed HDR=Off"
 grep -Fq 'GPUUploadHeaps:0.0 = "false"' "$mwii_cfg" || fail "MWII safety guard missed GPUUploadHeaps=false"
 grep -Fq 'WindowsSonicEnable:0.0 = "false"' "$mwii_cfg" || fail "MWII safety guard missed WindowsSonicEnable=false"
-[ ! -f "$mwii_players_sa/.sil-mwii-tune-v5" ] || fail "MWII_PERF_TUNE=0 created tune stamp"
+[ ! -f "$mwii_players_sa/.sil-mwii-tune-v6" ] || fail "MWII_PERF_TUNE=0 created tune stamp"
 
 # Default MWII_PERF_TUNE=1 snapshots .sil-mwii-firstboot.bak, strips stale duplicate non-:0.0 keys,
 # and tunes BOTH Call of Duty MWII/options.3 & Call of Duty/options.4
@@ -569,7 +610,7 @@ PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_SC_POLL_
 for cfile in "$mwii_cfg" "$mwii_cfg4"; do
   pdir="${cfile%/*}"
   [ -f "$pdir/.sil-mwii-firstboot.bak" ] || fail "MWII tuner missing .sil-mwii-firstboot.bak in $pdir"
-  [ -f "$pdir/.sil-mwii-tune-v5" ] || fail "MWII tuner missing .sil-mwii-tune-v5 stamp in $pdir"
+  [ -f "$pdir/.sil-mwii-tune-v6" ] || fail "MWII tuner missing .sil-mwii-tune-v6 stamp in $pdir"
   grep -Fq 'Monitor:0.0 = "XB273K V6"' "$cfile" || fail "MWII Monitor not synced in $cfile"
   grep -Fq 'AsyncCompute:0.0 = "false"' "$cfile" || fail "MWII tune missed AsyncCompute:0.0=false in $cfile"
   grep -Fq 'DisplayMode:0.0 = "Fullscreen borderless window"' "$cfile" || fail "MWII tune missed DisplayMode in $cfile"
@@ -586,6 +627,11 @@ for cfile in "$mwii_cfg" "$mwii_cfg4"; do
   grep -Fq 'MaxFpsInMenu:1.0 = "60"' "$cfile" || fail "MWII tune missed MaxFpsInMenu=60 in $cfile"
   grep -Fq 'MaxFpsOutOfFocus:0.0 = "60"' "$cfile" || fail "MWII tune missed MaxFpsOutOfFocus=60 in $cfile"
   grep -Fq 'SustainabilityMenuSceneResolution:0.0 = "full"' "$cfile" || fail "MWII tune missed SustainabilityMenuSceneResolution=full in $cfile"
+  grep -Fq 'SSRMode:0.0 = "Off" // one of [Off, Deferred LQ, Deferred HQ]' "$cfile" || fail "MWII tune missed SSRMode=Off in $cfile"
+  grep -Fq 'WaterCausticsMode:0.0 = "Off" // one of [Off, Low Quality, High Quality]' "$cfile" || fail "MWII tune missed WaterCausticsMode=Off in $cfile"
+  grep -Fq 'WeatherGridVolumesQuality:0.0 = "Off" // one of [Ultra, High, Medium, Low, Off]' "$cfile" || fail "MWII tune missed WeatherGridVolumesQuality=Off in $cfile"
+  grep -Fq 'ScreenSpaceShadowQuality:0.0 = "Off" // one of [Off, Low, High]' "$cfile" || fail "MWII tune missed ScreenSpaceShadowQuality=Off in $cfile"
+  grep -Fq 'DepthOfField:0.0 = "false"' "$cfile" || fail "MWII tune missed DepthOfField=false in $cfile"
   grep -Fq 'GPUUploadHeaps:0.0 = "false"' "$cfile" || fail "MWII tune missed GPUUploadHeaps=false in $cfile"
   grep -Fq 'DisableHWChangeDetection:0.0 = "true"' "$cfile" || fail "MWII tune missed DisableHWChangeDetection=true in $cfile"
   grep -Fq 'HDR:0.0 = "Off"' "$cfile" || fail "MWII tune missed HDR=Off in $cfile"
@@ -598,28 +644,107 @@ for cfile in "$mwii_cfg" "$mwii_cfg4"; do
     fail "MWII tune failed to strip stale duplicate non-:0.0 lines in $cfile"
   fi
 done
-# User edit preserved while hw_sig matches, yet safety guard still re-clamps unsafe Tessellation; hw_sig change re-tunes
-sed -i '' 's/ResolutionMultiplier:0.0 = "100"/ResolutionMultiplier:0.0 = "88"/; s/Tessellation:0.0 = "0_Off"/Tessellation:0.0 = "2_All"/' "$mwii_cfg"
+# User edits (including SSRMode & DepthOfField) preserved while hw_sig matches, yet safety guard still re-clamps unsafe Tessellation
+sed -i '' 's/ResolutionMultiplier:0.0 = "100"/ResolutionMultiplier:0.0 = "88"/; s/SSRMode:0.0 = "Off"/SSRMode:0.0 = "Deferred LQ"/; s/DepthOfField:0.0 = "false"/DepthOfField:0.0 = "true"/; s/Tessellation:0.0 = "0_Off"/Tessellation:0.0 = "2_All"/' "$mwii_cfg"
 PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_SC_POLL_DELAY=0.01 \
   MWII_RENDERER_WORKERS=4 /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_idem.out" 2>&1 || {
     cat "$tmp/mwii_idem.out"; fail "MWII idempotency launch failed"
   }
-grep -Fq 'ResolutionMultiplier:0.0 = "88"' "$mwii_cfg" || fail "MWII tune overwrote subsequent user edit!"
+grep -Fq 'ResolutionMultiplier:0.0 = "88"' "$mwii_cfg" || fail "MWII tune overwrote subsequent user ResolutionMultiplier edit!"
+grep -Fq 'SSRMode:0.0 = "Deferred LQ"' "$mwii_cfg" || fail "MWII tune clobbered subsequent user SSRMode edit!"
+grep -Fq 'DepthOfField:0.0 = "true"' "$mwii_cfg" || fail "MWII tune clobbered subsequent user DepthOfField edit!"
 grep -Fq 'Tessellation:0.0 = "0_Off"' "$mwii_cfg" || fail "MWII safety guard did not re-clamp Tessellation!"
+# Non-destructive .sil-mwii-tune-v5 -> .sil-mwii-tune-v6 upgrade protects water/SSR/weather/DoF ONCE without clobbering existing user edits
+sed 's/^v8:/v7:/' "$mwii_players_sa/.sil-mwii-tune-v6" > "$mwii_players_sa/.sil-mwii-tune-v5"
+rm -f "$mwii_players_sa/.sil-mwii-tune-v6"
+sed -i '' 's/ResolutionMultiplier:0.0 = "88"/ResolutionMultiplier:0.0 = "77"/; s/WaterCausticsMode:0.0 = "Off"/WaterCausticsMode:0.0 = "High Quality"/; s/WeatherGridVolumesQuality:0.0 = "Off"/WeatherGridVolumesQuality:0.0 = "Ultra"/; s/ScreenSpaceShadowQuality:0.0 = "Off"/ScreenSpaceShadowQuality:0.0 = "High"/' "$mwii_cfg"
+PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_SC_POLL_DELAY=0.01 \
+  MWII_RENDERER_WORKERS=4 /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_v5_v6.out" 2>&1 || {
+    cat "$tmp/mwii_v5_v6.out"; fail "MWII v5->v6 migration launch failed"
+  }
+[ ! -e "$mwii_players_sa/.sil-mwii-tune-v5" ] || fail "MWII v5->v6 migration did not remove .sil-mwii-tune-v5"
+[ -f "$mwii_players_sa/.sil-mwii-tune-v6" ] || fail "MWII v5->v6 migration did not write .sil-mwii-tune-v6"
+grep -Fq 'ResolutionMultiplier:0.0 = "77"' "$mwii_cfg" || fail "MWII v5->v6 migration clobbered existing user ResolutionMultiplier!"
+grep -Fq 'SSRMode:0.0 = "Off"' "$mwii_cfg" || fail "MWII v5->v6 migration missed SSRMode=Off!"
+grep -Fq 'WaterCausticsMode:0.0 = "Off"' "$mwii_cfg" || fail "MWII v5->v6 migration missed WaterCausticsMode=Off!"
+grep -Fq 'WeatherGridVolumesQuality:0.0 = "Off"' "$mwii_cfg" || fail "MWII v5->v6 migration missed WeatherGridVolumesQuality=Off!"
+grep -Fq 'ScreenSpaceShadowQuality:0.0 = "Off"' "$mwii_cfg" || fail "MWII v5->v6 migration missed ScreenSpaceShadowQuality=Off!"
+grep -Fq 'DepthOfField:0.0 = "false"' "$mwii_cfg" || fail "MWII v5->v6 migration missed DepthOfField=false!"
+# hw_sig change re-tunes RendererWorkerCount
 PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_SC_POLL_DELAY=0.01 \
   MWII_RENDERER_WORKERS=5 /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_hwsig.out" 2>&1 || {
     cat "$tmp/mwii_hwsig.out"; fail "MWII hw_sig migration launch failed"
   }
 grep -Fq 'RendererWorkerCount:0.0 = "5"' "$mwii_cfg" || fail "MWII hw_sig change did not update RendererWorkerCount:0.0 to 5!"
 
-# Verify custom MWII_BC_STAGE_MASK=0x40 isolates cache suffix AND MWII_METAL4_OPT=0 opt-out falls closed to gotg.exe + nan=1,1
+# Verify M1 (chip_gen=1) vs M5 (chip_gen=5) full-stage NaN Guard + RTZ + RGB32 defaults & explicit opt-in/opt-out on MWII
+: > "$events"
+PATH="$mock_m1:$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_OS_BUILD="26C62" MWII_SC_POLL_DELAY=0.01 \
+  /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_m1.out" 2>&1 || {
+    cat "$tmp/mwii_m1.out"; fail "MWII mocked M1 launch failed"
+  }
+mwii_m1_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1 || true)
+echo "$mwii_m1_line" | grep -Fq "nan=1,1|" || fail "MWII M1 must default nan=1,1: $mwii_m1_line"
+echo "$mwii_m1_line" | grep -Fq "snm=<unset>|" || fail "MWII M1 must leave SIL_SAMPLE_NAN_STAGE_MASK unset (full-stage Apple guard): $mwii_m1_line"
+echo "$mwii_m1_line" | grep -Fq "rgb32=1|rtz=1|" || fail "MWII M1 must default rgb32=1 rtz=1: $mwii_m1_line"
+echo "$mwii_m1_line" | grep -Fq "cache=io.siliconium.mwii.crossarch.mtl1.bc1.nan11.sbm100.coh100.rgb1.rtz1.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62|" || \
+  fail "MWII M1 cache suffix wrong: $mwii_m1_line"
+
+: > "$events"
+PATH="$mock_m1:$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_OS_BUILD="26C62" MWII_SC_POLL_DELAY=0.01 \
+  MWII_SAMPLE_NAN_STAGE_MASK=0x100 /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_m1_snm.out" 2>&1 || {
+    cat "$tmp/mwii_m1_snm.out"; fail "MWII mocked M1 opt-in snm launch failed"
+  }
+mwii_m1_snm_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1 || true)
+echo "$mwii_m1_snm_line" | grep -Fq "snm=0x100|" || fail "MWII explicit MWII_SAMPLE_NAN_STAGE_MASK=0x100 failed: $mwii_m1_snm_line"
+echo "$mwii_m1_snm_line" | grep -Fq "cache=io.siliconium.mwii.crossarch.mtl1.bc1.nan11.sbm100.snm100.coh100.rgb1.rtz1.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62|" || \
+  fail "MWII opt-in snm=0x100 cache suffix wrong: $mwii_m1_snm_line"
+
+: > "$events"
+PATH="$mock_m5:$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_OS_BUILD="26C62" MWII_SC_POLL_DELAY=0.01 \
+  /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_m5.out" 2>&1 || {
+    cat "$tmp/mwii_m5.out"; fail "MWII mocked M5 launch failed"
+  }
+mwii_m5_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1 || true)
+echo "$mwii_m5_line" | grep -Fq "nan=1,1|" || fail "MWII M5 must default nan=1,1: $mwii_m5_line"
+echo "$mwii_m5_line" | grep -Fq "snm=<unset>|" || fail "MWII M5 must leave SIL_SAMPLE_NAN_STAGE_MASK unset: $mwii_m5_line"
+echo "$mwii_m5_line" | grep -Fq "rgb32=1|rtz=1|" || fail "MWII M5 must default rgb32=1 rtz=1: $mwii_m5_line"
+echo "$mwii_m5_line" | grep -Fq "cache=io.siliconium.mwii.crossarch.mtl1.bc1.nan11.sbm100.coh100.rgb1.rtz1.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62|" || \
+  fail "MWII M5 cache suffix wrong (must omit .snm): $mwii_m5_line"
+
+: > "$events"
+PATH="$mock_m1:$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_OS_BUILD="26C62" MWII_SC_POLL_DELAY=0.01 \
+  MWII_D3DM_FORCE_RTZ_TEXWRITE=0 MWII_D3DM_RGB32_TYPED_BUFFERS=0 MWII_SAMPLE_NAN_STAGE_MASK=off SIL_SAMPLE_NAN_STAGE_MASK=0x100 \
+  /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_optout.out" 2>&1 || {
+    cat "$tmp/mwii_optout.out"; fail "MWII RTZ/RGB32/SNM opt-out launch failed"
+  }
+mwii_optout_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1 || true)
+echo "$mwii_optout_line" | grep -Fq "snm=<unset>|" || fail "MWII_SAMPLE_NAN_STAGE_MASK=off did not unset snm: $mwii_optout_line"
+echo "$mwii_optout_line" | grep -Fq "rgb32=0|rtz=0|" || fail "MWII RTZ/RGB32 opt-out failed: $mwii_optout_line"
+echo "$mwii_optout_line" | grep -Fq "cache=io.siliconium.mwii.crossarch.mtl1.bc1.nan11.sbm100.coh100.rgb0.rtz0.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62|" || \
+  fail "MWII RTZ/RGB32/SNM opt-out cache suffix wrong: $mwii_optout_line"
+
+: > "$events"
+PATH="$mock_m1:$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_OS_BUILD="26C62" MWII_SC_POLL_DELAY=0.01 \
+  D3DM_FORCE_RTZ_TEXWRITE=0 MWII_D3DM_SAMPLE_NAN_TO_ZERO=0 \
+  /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_glob_rtz.out" 2>&1 || {
+    cat "$tmp/mwii_glob_rtz.out"; fail "MWII global D3DM_FORCE_RTZ_TEXWRITE=0 launch failed"
+  }
+mwii_glob_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1 || true)
+echo "$mwii_glob_line" | grep -Fq "nan=0,1|" || fail "MWII_D3DM_SAMPLE_NAN_TO_ZERO=0 did not set nan=0,1: $mwii_glob_line"
+echo "$mwii_glob_line" | grep -Fq "snm=<unset>|" || fail "MWII_D3DM_SAMPLE_NAN_TO_ZERO=0 must unset auto snm: $mwii_glob_line"
+echo "$mwii_glob_line" | grep -Fq "rgb32=1|rtz=0|" || fail "Global D3DM_FORCE_RTZ_TEXWRITE=0 opt-out failed on MWII: $mwii_glob_line"
+echo "$mwii_glob_line" | grep -Fq ".nan01.sbm100.coh100.rgb1.rtz0.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62|" || \
+  fail "MWII global RTZ=0 / nan01 cache suffix wrong: $mwii_glob_line"
+
+# Verify custom MWII_BC_STAGE_MASK=0x40 isolates cache suffix AND MWII_METAL4_OPT=0 opt-out falls closed to gotg.exe + nan=1,1 + rgb1 + rtz1
 : > "$events"
 PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_OS_BUILD="26C62" MWII_SC_POLL_DELAY=0.01 \
   MWII_BC_STAGE_MASK=0x40 /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_sbm.out" 2>&1 || {
     cat "$tmp/mwii_sbm.out"; fail "MWII custom stage mask launch failed"
   }
 mwii_sbm_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1 || true)
-echo "$mwii_sbm_line" | grep -Fq ".sbm40.coh100.rgb320.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62|" || \
+echo "$mwii_sbm_line" | grep -Fq ".sbm40${host_snm_tag}.coh100.rgb1.rtz1.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62|" || \
   fail "MWII_BC_STAGE_MASK=0x40 did not isolate cache suffix (.sbm40): $mwii_sbm_line"
 : > "$events"
 PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_OS_BUILD="26C62" MWII_SC_POLL_DELAY=0.01 \
@@ -630,10 +755,12 @@ mwii_nom4_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1
 if echo "$mwii_nom4_line" | grep -q 'libdx12-metal4-opt-arm64\.dylib'; then
   fail "MWII_METAL4_OPT=0 opt-out still loaded libdx12-metal4-opt-arm64.dylib: $mwii_nom4_line"
 fi
-echo "$mwii_nom4_line" | grep -Fq "exe_ov=gotg.exe|" || fail "MWII_METAL4_OPT=0 did not fail closed to gotg.exe: $mwii_nom4_line"
+echo "$mwii_nom4_line" | grep -Fq "exe_ov=gotg.exe|nan=1,1|ffn=<unset>|uat=<unset>|rsc=<unset>|snm=<unset>|srm=<unset>|" || \
+  fail "MWII_METAL4_OPT=0 did not fail closed cleanly: $mwii_nom4_line"
+echo "$mwii_nom4_line" | grep -Fq "rgb32=1|rtz=1|" || fail "MWII_METAL4_OPT=0 did not preserve rgb32=1 rtz=1: $mwii_nom4_line"
 echo "$mwii_nom4_line" | grep -Fq "vram=<unset>|fake_vram=<unset>|" || fail "MWII_METAL4_OPT=0 did not unset VRAM cap: $mwii_nom4_line"
-echo "$mwii_nom4_line" | grep -Fq "cache=io.siliconium.mwii.crossarch.mtl1.bc1.nan11.rgb320.g40b4.os26C62|" || \
-  fail "MWII_METAL4_OPT=0 did not isolate gotg.exe + nan11 cache suffix: $mwii_nom4_line"
+echo "$mwii_nom4_line" | grep -Fq "cache=io.siliconium.mwii.crossarch.mtl1.bc1.nan11.rgb1.rtz1.g40b4.os26C62|" || \
+  fail "MWII_METAL4_OPT=0 did not isolate gotg.exe + nan11 + rgb1 + rtz1 cache suffix: $mwii_nom4_line"
 if echo "$mwii_line" | grep -q 'libmw19-'; then
   fail "MW2019-specific dylib leaked into MWII: $mwii_line"
 fi
@@ -697,8 +824,10 @@ mwii_rip_mp_line=$(grep 'args=C:\\mwii\\cod22-cod\.exe hdeyguxs3zaumvlgvybm2vyc$
 echo "$mwii_rip_mp_line" | grep -Fq "ntqit=1|sysfast=0|keyguard=1|fsprom=0|" || fail "MWII_SYSCALL_FAST=0 / MWII_CA_FS_PROMOTE=0 opt-outs did not propagate: $mwii_rip_mp_line"
 echo "$mwii_rip_mp_line" | grep -Fq "bink=0|stess=0|dopt=1|" || fail "MWII_BINK_FIX=0 opt-out did not propagate: $mwii_rip_mp_line"
 echo "$mwii_rip_mp_line" | grep -Fq "oodle=0|" || fail "MWII_OODLE_ARM64=0 opt-out did not propagate: $mwii_rip_mp_line"
-echo "$mwii_rip_mp_line" | grep -Fq "exe_ov=MWII-native-opt|" || fail "MWII own mwii-mp should default exe_ov=MWII-native-opt with METAL4_OPT=1: $mwii_rip_mp_line"
-echo "$mwii_rip_mp_line" | grep -Fq ".bc0.nan00.coh100.rgb320.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62|" || \
+echo "$mwii_rip_mp_line" | grep -Fq "exe_ov=MWII-native-opt|nan=0,0|" || fail "MWII own mwii-mp FAST_IR should keep MWII-native-opt with nan=0,0: $mwii_rip_mp_line"
+echo "$mwii_rip_mp_line" | grep -Fq "snm=<unset>|" || fail "MWII_D3DM_FAST_IR=1 must unset snm: $mwii_rip_mp_line"
+echo "$mwii_rip_mp_line" | grep -Fq "rgb32=0|rtz=0|" || fail "MWII_D3DM_FAST_IR=1 must set rgb32=0 rtz=0: $mwii_rip_mp_line"
+echo "$mwii_rip_mp_line" | grep -Fq ".bc0.nan00.coh100.rgb0.rtz0.ffn1.ovMWIInativeopt_${mwii_ov_hash}.g40b4.os26C62|" || \
   fail "MWII_D3DM_FAST_IR=1 cache suffix wrong: $mwii_rip_mp_line"
 tr -d '\r' < "$mwii_inner/steam_settings/configs.user.ini" | grep -Fxq 'language=french' || \
   fail "explicit MWII_LANGUAGE=french did not update configs.user.ini"
@@ -720,9 +849,9 @@ if grep -Fq "mismatched May 2025 Themida DLL" "$tmp/mwii_nobat.out"; then
   fail "genuine .r4v3n discord_game_sdk.dll wrongly triggered Themida mismatch warning!"
 fi
 mwii_nom4_line=$(grep 'args=C:\\mwii\\cod22-cod\.exe hdeyguxs3zaumvlgvybm2vyc$' "$events" | tail -n 1 || true)
-echo "$mwii_nom4_line" | grep -Fq "exe_ov=gotg.exe|ffn=<unset>|" || fail "MWII_METAL4_OPT=0 did not fail closed to gotg.exe: $mwii_nom4_line"
+echo "$mwii_nom4_line" | grep -Fq "exe_ov=gotg.exe|nan=1,1|ffn=<unset>|" || fail "MWII_METAL4_OPT=0 did not fail closed to gotg.exe: $mwii_nom4_line"
 echo "$mwii_nom4_line" | grep -Fq "vram=<unset>|fake_vram=<unset>|" || fail "MWII_METAL4_OPT=0 still exported SIL_VRAM_BUDGET_MB: $mwii_nom4_line"
-echo "$mwii_nom4_line" | grep -Fq ".bc1.nan11.rgb320.g40b4.os26C62|" || fail "MWII_METAL4_OPT=0 cache suffix wrong: $mwii_nom4_line"
+echo "$mwii_nom4_line" | grep -Fq ".bc1.nan11.rgb1.rtz1.g40b4.os26C62|" || fail "MWII_METAL4_OPT=0 cache suffix wrong: $mwii_nom4_line"
 grep -q 'args=sc stop atvi-hrist_sr_offline' "$events" || fail "MWII bootstrap.data.bin fallback missed atvi-hrist_sr_offline"
 rm -f "$mwii_inner/bootstrap.data.bin" "$mwii_inner/sp22/bootstrap.data.bin"
 : > "$events"
@@ -744,7 +873,7 @@ fi
 grep -Fq "sys_error=0x887A0005" "$tmp/mwii_crash.out" || \
   fail "iw_summarize_crash did not read AppData/Local/Temp/Activision/Call of Duty MWII crash report:\n$(cat "$tmp/mwii_crash.out")"
 rm -rf "$mwii_crash_dir"
-pass "MWII CrossArch E2E (dual SP/MP + outer wrapper, MWII-native-opt Metal 4 IR, ARM64 fast-paths, atvi-hrist_sr_offline, dual Call of Duty MWII/Call of Duty .sil-mwii-tune-v4 + Launch-1 preseed, language safety, crash summary)"
+pass "MWII CrossArch E2E (dual SP/MP + outer wrapper, MWII-native-opt Metal 4 IR/RTZ/RGB32/CS-SNM safety triad, M1 vs M5 snm, opt-outs, ARM64 fast-paths, atvi-hrist_sr_offline, dual Call of Duty MWII/Call of Duty .sil-mwii-tune-v6 water/SSR/weather/DoF + Launch-1 preseed, language safety, crash summary)"
 
 # 4. MWIII CrossArch launch (_retail_/sp23/sp23-cod.exe, VMProtect CrossArch shim + Inv #13, dual SP/MP modes,
 #    atvi-sigrun_sr_offline, BO7/BO6/IW8 Metal 4 IR parity, ARM64 fast-paths, SteamOverlayDisableDX12=1,
@@ -770,9 +899,12 @@ echo "$mwiii_line" | grep -Fq "tap=0|" || fail "MWIII should disable SIL_REFLEX_
 echo "$mwiii_line" | grep -Fq "bink=1|stess=0|dopt=1|" || fail "MWIII wrong bink/stess/dopt defaults: $mwiii_line"
 echo "$mwiii_line" | grep -Fq "ov_nodx12=1|" || fail "MWIII missing SteamOverlayDisableDX12=1: $mwiii_line"
 echo "$mwiii_line" | grep -Fq "exe_ov=MWIII-native-opt|" || fail "MWIII should use UnknownApp D3DM_EXE_OVERRIDE=MWIII-native-opt: $mwiii_line"
+echo "$mwiii_line" | grep -Fq "nan=1,1|" || fail "MWIII should default nan=1,1 across all M1-M5+: $mwiii_line"
 echo "$mwiii_line" | grep -Fq "ffn=1|" || fail "MWIII missing SIL_IR_FLUSH_FRAG_NAN=1: $mwiii_line"
+echo "$mwiii_line" | grep -Fq "snm=${host_snm_val}|" || fail "MWIII default SIL_SAMPLE_NAN_STAGE_MASK mismatch (expected ${host_snm_val}): $mwiii_line"
+echo "$mwiii_line" | grep -Fq "srm=0|" || fail "MWIII should keep SIL_MTLFX_REACTIVE_MODE=0: $mwiii_line"
 echo "$mwiii_line" | grep -Fq "coh=0x100|" || fail "MWIII missing default SIL_IR_COHERENT_MASK=0x100: $mwiii_line"
-echo "$mwiii_line" | grep -Fq "rgb32=0|" || fail "MWIII missing default D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0: $mwiii_line"
+echo "$mwiii_line" | grep -Fq "rgb32=1|rtz=1|" || fail "MWIII missing default rgb32=1 rtz=1: $mwiii_line"
 echo "$mwiii_line" | grep -Fq "winedebug=-all|" || fail "MWIII normal launch should keep WINEDEBUG=-all: $mwiii_line"
 echo "$mwiii_line" | grep -Fq ";vcruntime140,msvcp140,dbghelp=b,n;" || fail "MWIII missing ARM64X CRT builtin override: $mwiii_line"
 echo "$mwiii_line" | grep -Fq ";vulkan-1=;winevulkan=" || fail "MWIII missing vulkan-1=/winevulkan= MoltenVK suppression: $mwiii_line"
@@ -789,7 +921,7 @@ if echo "$mwiii_line" | grep -q 'libdx12-reflex-sleep-arm64\.dylib'; then
 fi
 echo "$mwiii_line" | grep -Fq "ds_exe=sp23-cod.exe,cod23-cod.exe,cod.exe|" || fail "wrong MWIII SIL_DIRECT_SCANOUT_EXE"
 echo "$mwiii_line" | grep -Fq "sc_exe=sp23-cod.exe,cod23-cod.exe,cod.exe|" || fail "wrong MWIII SIL_MTL_CACHE_EXE"
-echo "$mwiii_line" | grep -Fq ".sbm100.coh100.rgb320.ffn1.ovMWIIInativeopt_123ece.g40b4.os26C62|" || fail "MWIII cache suffix missing full IR/ov/GPTK/OS isolation: $mwiii_line"
+echo "$mwiii_line" | grep -Fq ".nan11.sbm100${host_snm_tag}.coh100.rgb1.rtz1.ffn1.ovMWIIInativeopt_123ece.g40b4.os26C62|" || fail "MWIII cache suffix missing full IR/RTZ/RGB32/SNM/ov/GPTK/OS isolation: $mwiii_line"
 # Stale Metal shader cache pruning: older OS build & older GPTK tag pruned; same OS + GPTK sibling preserved
 [ ! -d "$fake_darwin_cache/io.siliconium.mwiii.crossarch.mtl1.bc1.nan11.g40b4.os25A1" ] || fail "stale older-OS Metal cache not pruned"
 [ ! -d "$fake_darwin_cache/io.siliconium.mwiii.crossarch.mtl1.bc1.nan00.g30b1.os26C62" ] || fail "stale older-GPTK Metal cache not pruned"
@@ -810,14 +942,21 @@ mwiii_cfg="$mwiii_players/options.4.cod23.cst"
 grep -Fq 'Monitor:0.0 = "XB273K V6"' "$mwiii_cfg" || fail "MWIII Launch-1 preseed missed Monitor sync"
 grep -Fq 'NvidiaReflex:0.0 = "Enabled + boost"' "$mwiii_cfg" || fail "MWIII Launch-1 preseed missed NvidiaReflex"
 grep -Fq 'ShaderQuality:0.0 = "Low"' "$mwiii_cfg" || fail "MWIII Launch-1 preseed missed ShaderQuality"
+grep -Fq 'SSRMode:0.0 = "Off"' "$mwiii_cfg" || fail "MWIII Launch-1 preseed missed SSRMode=Off"
+grep -Fq 'WaterCausticsMode:0.0 = "Off"' "$mwiii_cfg" || fail "MWIII Launch-1 preseed missed WaterCausticsMode=Off"
+grep -Fq 'WeatherGridVolumesQuality:0.0 = "Off"' "$mwiii_cfg" || fail "MWIII Launch-1 preseed missed WeatherGridVolumesQuality=Off"
+grep -Fq 'ScreenSpaceShadowQuality:0.0 = "Off"' "$mwiii_cfg" || fail "MWIII Launch-1 preseed missed ScreenSpaceShadowQuality=Off"
+grep -Fq 'DepthOfField:0.0 = "false"' "$mwiii_cfg" || fail "MWIII Launch-1 preseed missed DepthOfField=false"
 grep -q 'args=sc stop atvi-sigrun_sr_offline' "$events" || fail "MWIII default driver should be atvi-sigrun_sr_offline:\n$(cat "$events")"
 if echo "$mwiii_line" | grep -q 'libmw19-'; then fail "libmw19 leaked into MWIII!"; fi
 echo "$mwiii_line" | grep -Fq "teb16k=0|" || fail "MWIII should default SIL_TEB_16K=0: $mwiii_line"
 echo "$mwiii_line" | grep -Fq "oodle=1|" || fail "MWIII missing default SIL_OODLE_JIT=1: $mwiii_line"
 
-# 4a. MWIII BO6/MW4 safety-guard config tuner (.sil-mwiii-tune-v7 + first-boot backup + hw_sig migration
-#     + always-enforced safety guards + VirtualTexturingMemoryMode=Small on <=16 GB + A/B env hooks)
+# 4a. MWIII BO6/MW4 safety-guard config tuner (.sil-mwiii-tune-v8 + first-boot backup + v7->v8
+#     non-destructive water/SSR/weather/DoF migration + hw_sig migration + always-enforced safety
+#     guards + VirtualTexturingMemoryMode=Small on <=16 GB + A/B env hooks)
 cat > "$mwiii_cfg" <<'CFG'
+DepthOfField:0.0 = "true"
 DisplayMode:0.0 = "Fullscreen" // one of [Windowed, Fullscreen, Fullscreen borderless window, Fullscreen borderless extended window]
 PreferredDisplayMode:0.0 = "Fullscreen" // one of [Fullscreen, Fullscreen borderless window, Fullscreen borderless extended window]
 Monitor:0.0 = "Built-in Retina Display"
@@ -833,11 +972,15 @@ DLSSSharpness:2.0 = "0.500000" // 0.000000 to 1.000000
 DLSSFrameGeneration:0.0 = "true"
 ResolutionMultiplier:0.0 = "59" // 0 to 200
 VideoMemoryScale:1.0 = "0.850000" // 0.000000 to 2.000000
+SSRMode:0.0 = "Deferred HQ" // one of [Off, Deferred LQ, Deferred HQ]
+ScreenSpaceShadowQuality:0.0 = "High" // one of [Off, Low, High]
 ShaderQuality:0.0 = "Default" // one of [Default, Medium, Low]
 Tessellation:0.0 = "2_All" // one of [0_Off, 1_Near, 2_All]
 SubdivisionLevel:0.0 = "4" // 0 to 8
 DxrMode:0.0 = "On" // one of [Off, On]
 VRS:0.0 = "true"
+WaterCausticsMode:0.0 = "High Quality" // one of [Off, Low Quality, High Quality]
+WeatherGridVolumesQuality:0.0 = "Ultra" // one of [Ultra, High, Medium, Low, Off]
 WindowsSonicEnable:0.0 = "true"
 HDR:0.0 = "Automatic" // one of [Off, On, Automatic]
 ReflectionProbeHalfResolution:0.0 = "false"
@@ -856,7 +999,7 @@ SustainabilityMenuSceneResolution:0.0 = "min" // one of [off, min, full]
 AATechniquePreferred:0.2 = "Filmic SMAA T2x" // one of [Filmic SMAA T2x, DLSS, XeSS, FSR2]
 AATechniquePreferred:0.2 = "Filmic SMAA T2x" // one of [Filmic SMAA T2x, DLSS, XeSS, FSR2]
 CFG
-rm -f "$mwiii_players/.sil-mwiii-tune-v6" "$mwiii_players/.sil-mwiii-tune-v7" \
+rm -f "$mwiii_players/.sil-mwiii-tune-v6" "$mwiii_players/.sil-mwiii-tune-v7" "$mwiii_players/.sil-mwiii-tune-v8" \
       "$mwiii_players/.sil-mwiii-preseeded" "$mwiii_players/.sil-mwiii-firstboot.bak"
 # Opt-out MWIII_PERF_TUNE=0 + MWIII_SAFETY_GUARDS=0 leaves config 100% untouched
 PATH="$nopy:$PATH" OWN_MWIII_DIR="$mwiii_dir" MWIII_OS_VERSION="27.3" MWIII_SC_POLL_DELAY=0.01 \
@@ -865,14 +1008,17 @@ PATH="$nopy:$PATH" OWN_MWIII_DIR="$mwiii_dir" MWIII_OS_VERSION="27.3" MWIII_SC_P
   }
 grep -Fq 'DisplayMode:0.0 = "Fullscreen"' "$mwiii_cfg" || fail "MWIII_PERF_TUNE=0 SAFETY_GUARDS=0 mutated DisplayMode"
 grep -Fq 'GPUUploadHeaps:0.0 = "true"' "$mwiii_cfg" || fail "MWIII_PERF_TUNE=0 SAFETY_GUARDS=0 mutated GPUUploadHeaps"
-[ ! -f "$mwiii_players/.sil-mwiii-tune-v7" ] || fail "MWIII_PERF_TUNE=0 created tune stamp"
-# Opt-out MWIII_PERF_TUNE=0 preserves user DisplayMode/ResolutionMultiplier while enforcing crash/OOM safety guards
+grep -Fq 'SSRMode:0.0 = "Deferred HQ"' "$mwiii_cfg" || fail "MWIII_PERF_TUNE=0 SAFETY_GUARDS=0 mutated SSRMode"
+[ ! -f "$mwiii_players/.sil-mwiii-tune-v8" ] || fail "MWIII_PERF_TUNE=0 created tune stamp"
+# Opt-out MWIII_PERF_TUNE=0 preserves user DisplayMode/ResolutionMultiplier/SSRMode/DoF while enforcing crash/OOM safety guards
 PATH="$nopy:$PATH" OWN_MWIII_DIR="$mwiii_dir" MWIII_OS_VERSION="27.3" MWIII_SC_POLL_DELAY=0.01 \
   MWIII_PERF_TUNE=0 /bin/bash "$kit/launch.sh" own mwiii-play > "$tmp/mwiii_notune.out" 2>&1 || {
     cat "$tmp/mwiii_notune.out"; fail "MWIII_PERF_TUNE=0 launch failed"
   }
 grep -Fq 'DisplayMode:0.0 = "Fullscreen"' "$mwiii_cfg" || fail "MWIII_PERF_TUNE=0 mutated DisplayMode"
 grep -Fq 'ResolutionMultiplier:0.0 = "59"' "$mwiii_cfg" || fail "MWIII_PERF_TUNE=0 mutated ResolutionMultiplier"
+grep -Fq 'SSRMode:0.0 = "Deferred HQ"' "$mwiii_cfg" || fail "MWIII_PERF_TUNE=0 mutated SSRMode"
+grep -Fq 'DepthOfField:0.0 = "true"' "$mwiii_cfg" || fail "MWIII_PERF_TUNE=0 mutated DepthOfField"
 grep -Fq 'ShaderQuality:0.0 = "Low"' "$mwiii_cfg" || fail "MWIII safety guard missed ShaderQuality=Low"
 grep -Fq 'Tessellation:0.0 = "0_Off"' "$mwiii_cfg" || fail "MWIII safety guard missed Tessellation=0_Off"
 grep -Fq 'DxrMode:0.0 = "Off"' "$mwiii_cfg" || fail "MWIII safety guard missed DxrMode=Off"
@@ -880,7 +1026,7 @@ grep -Fq 'VRS:0.0 = "false"' "$mwiii_cfg" || fail "MWIII safety guard missed VRS
 grep -Fq 'HDR:0.0 = "Off"' "$mwiii_cfg" || fail "MWIII safety guard missed HDR=Off"
 grep -Fq 'GPUUploadHeaps:0.0 = "false"' "$mwiii_cfg" || fail "MWIII safety guard missed GPUUploadHeaps=false"
 grep -Fq 'WindowsSonicEnable:0.0 = "false"' "$mwiii_cfg" || fail "MWIII safety guard missed WindowsSonicEnable=false"
-[ ! -f "$mwiii_players/.sil-mwiii-tune-v7" ] || fail "MWIII_PERF_TUNE=0 created tune stamp"
+[ ! -f "$mwiii_players/.sil-mwiii-tune-v8" ] || fail "MWIII_PERF_TUNE=0 created tune stamp"
 
 # Default tuning snapshots .sil-mwiii-firstboot.bak, applies full tuning + hw_sig stamp, and exercises A/B env overrides
 : > "$events"
@@ -902,7 +1048,7 @@ echo "$mwiii_ab_line" | grep -Fq "ov_nodx12=<unset>|" || fail "MWIII_STEAM_OVERL
 echo "$mwiii_ab_line" | grep -Fq "uat=1|rsc=1|snm=0x104|" || fail "MWIII Wave A2 IR overrides did not propagate: $mwiii_ab_line"
 echo "$mwiii_ab_line" | grep -Fq "winedebug=-all,err+virtual,err+seh|" || fail "MWIII_DEBUG=1 did not enable virtual/seh debug channels: $mwiii_ab_line"
 echo "$mwiii_ab_line" | grep -Fq "jit_depth=1|" || fail "MWIII_REFLEX_JIT_DEPTH=1 did not propagate: $mwiii_ab_line"
-echo "$mwiii_ab_line" | grep -Fq ".snm104.coh100.rgb320.ffn1.ut1.rs1.stess1.ovMWIIInativeopt_123ece.g40b4.os26C62|" || fail "MWIII opt-in IR/stess/ov cache isolation tags wrong: $mwiii_ab_line"
+echo "$mwiii_ab_line" | grep -Fq ".snm104.coh100.rgb1.rtz1.ffn1.ut1.rs1.stess1.ovMWIIInativeopt_123ece.g40b4.os26C62|" || fail "MWIII opt-in IR/stess/ov cache isolation tags wrong: $mwiii_ab_line"
 echo "$mwiii_ab_line" | grep -Fq ";GameOverlayRenderer64=|" || fail "MWIII_DISABLE_OVERLAY=1 did not append GameOverlayRenderer64= override: $mwiii_ab_line"
 if echo "$mwiii_ab_line" | grep -Eq ";(vulkan-1|winevulkan)="; then fail "MWIII_SKIP_VULKAN=0 still suppressed vulkan-1/winevulkan: $mwiii_ab_line"; fi
 echo "$mwiii_ab_line" | grep -Fq "mvk_log=<unset>|" || fail "MWIII_SKIP_VULKAN=0 still exported MVK_CONFIG_LOG_LEVEL: $mwiii_ab_line"
@@ -924,6 +1070,11 @@ grep -Fq 'CapFps:0.0 = "true"' "$mwiii_cfg" || fail "MWIII tune missed CapFps=tr
 grep -Fq 'MaxFpsInMenu:1.0 = "60"' "$mwiii_cfg" || fail "MWIII tune missed MaxFpsInMenu=60"
 grep -Fq 'MaxFpsOutOfFocus:0.0 = "5"' "$mwiii_cfg" || fail "MWIII tune missed MaxFpsOutOfFocus=5"
 grep -Fq 'SustainabilityMenuSceneResolution:0.0 = "full"' "$mwiii_cfg" || fail "MWIII tune missed SustainabilityMenuSceneResolution=full"
+grep -Fq 'SSRMode:0.0 = "Off" // one of [Off, Deferred LQ, Deferred HQ]' "$mwiii_cfg" || fail "MWIII tune missed SSRMode=Off"
+grep -Fq 'WaterCausticsMode:0.0 = "Off" // one of [Off, Low Quality, High Quality]' "$mwiii_cfg" || fail "MWIII tune missed WaterCausticsMode=Off"
+grep -Fq 'WeatherGridVolumesQuality:0.0 = "Off" // one of [Ultra, High, Medium, Low, Off]' "$mwiii_cfg" || fail "MWIII tune missed WeatherGridVolumesQuality=Off"
+grep -Fq 'ScreenSpaceShadowQuality:0.0 = "Off" // one of [Off, Low, High]' "$mwiii_cfg" || fail "MWIII tune missed ScreenSpaceShadowQuality=Off"
+grep -Fq 'DepthOfField:0.0 = "false"' "$mwiii_cfg" || fail "MWIII tune missed DepthOfField=false"
 grep -Fq 'ResolutionMultiplier:0.0 = "100"' "$mwiii_cfg" || fail "MWIII tune missed ResolutionMultiplier 100"
 grep -Fq 'GPUUploadHeaps:0.0 = "false"' "$mwiii_cfg" || fail "MWIII tune missed GPUUploadHeaps=false"
 grep -Fq 'DisableHWChangeDetection:0.0 = "true"' "$mwiii_cfg" || fail "MWIII tune missed DisableHWChangeDetection=true"
@@ -931,15 +1082,33 @@ grep -Fq 'HDR:0.0 = "Off"' "$mwiii_cfg" || fail "MWIII tune missed HDR=Off"
 grep -Fq 'VSyncInMenu:1.1 = "disabled"' "$mwiii_cfg" || fail "MWIII tune missed VSyncInMenu:1.1=disabled"
 grep -Fq 'VSyncInMenu:0.0 = "false"' "$mwiii_cfg" || fail "MWIII tune missed VSyncInMenu:0.0=false"
 grep -Fq 'SkipIntro:0.0 = "true"' "$mwiii_cfg" || fail "MWIII tune missed SkipIntro"
-[ -f "$mwiii_players/.sil-mwiii-tune-v7" ] || fail "MWIII tune did not write .sil-mwiii-tune-v7 hw_sig stamp"
-# Subsequent user edit is preserved while hw_sig matches, yet safety guards still re-clamp unsafe Tessellation
-sed -i '' 's/ResolutionMultiplier:0.0 = "100"/ResolutionMultiplier:0.0 = "90"/; s/Tessellation:0.0 = "0_Off"/Tessellation:0.0 = "2_All"/' "$mwiii_cfg"
+[ -f "$mwiii_players/.sil-mwiii-tune-v8" ] || fail "MWIII tune did not write .sil-mwiii-tune-v8 hw_sig stamp"
+# Subsequent user edits (including SSRMode & DepthOfField) preserved while hw_sig matches, yet safety guards still re-clamp unsafe Tessellation
+sed -i '' 's/ResolutionMultiplier:0.0 = "100"/ResolutionMultiplier:0.0 = "90"/; s/SSRMode:0.0 = "Off"/SSRMode:0.0 = "Deferred LQ"/; s/DepthOfField:0.0 = "false"/DepthOfField:0.0 = "true"/; s/Tessellation:0.0 = "0_Off"/Tessellation:0.0 = "2_All"/' "$mwiii_cfg"
 PATH="$nopy:$PATH" OWN_MWIII_DIR="$mwiii_dir" MWIII_OS_VERSION="27.3" MWIII_SC_POLL_DELAY=0.01 \
   MWIII_RENDERER_WORKERS=4 /bin/bash "$kit/launch.sh" own mwiii-play > "$tmp/mwiii_idem.out" 2>&1 || {
     cat "$tmp/mwiii_idem.out"; fail "MWIII stamped idempotency launch failed"
   }
 grep -Fq 'ResolutionMultiplier:0.0 = "90"' "$mwiii_cfg" || fail "MWIII tune overwrote subsequent user edit despite matching hw_sig!"
+grep -Fq 'SSRMode:0.0 = "Deferred LQ"' "$mwiii_cfg" || fail "MWIII tune clobbered subsequent user SSRMode edit!"
+grep -Fq 'DepthOfField:0.0 = "true"' "$mwiii_cfg" || fail "MWIII tune clobbered subsequent user DepthOfField edit!"
 grep -Fq 'Tessellation:0.0 = "0_Off"' "$mwiii_cfg" || fail "MWIII always-on safety guard did not re-clamp Tessellation!"
+# Non-destructive .sil-mwiii-tune-v7 -> .sil-mwiii-tune-v8 upgrade protects water/SSR/weather/DoF ONCE without clobbering existing user edits
+sed 's/^v8:/v7:/' "$mwiii_players/.sil-mwiii-tune-v8" > "$mwiii_players/.sil-mwiii-tune-v7"
+rm -f "$mwiii_players/.sil-mwiii-tune-v8"
+sed -i '' 's/ResolutionMultiplier:0.0 = "90"/ResolutionMultiplier:0.0 = "77"/; s/WaterCausticsMode:0.0 = "Off"/WaterCausticsMode:0.0 = "High Quality"/; s/WeatherGridVolumesQuality:0.0 = "Off"/WeatherGridVolumesQuality:0.0 = "Ultra"/; s/ScreenSpaceShadowQuality:0.0 = "Off"/ScreenSpaceShadowQuality:0.0 = "High"/' "$mwiii_cfg"
+PATH="$nopy:$PATH" OWN_MWIII_DIR="$mwiii_dir" MWIII_OS_VERSION="27.3" MWIII_SC_POLL_DELAY=0.01 \
+  MWIII_RENDERER_WORKERS=4 /bin/bash "$kit/launch.sh" own mwiii-play > "$tmp/mwiii_v7_v8.out" 2>&1 || {
+    cat "$tmp/mwiii_v7_v8.out"; fail "MWIII v7->v8 migration launch failed"
+  }
+[ ! -e "$mwiii_players/.sil-mwiii-tune-v7" ] || fail "MWIII v7->v8 migration did not remove .sil-mwiii-tune-v7"
+[ -f "$mwiii_players/.sil-mwiii-tune-v8" ] || fail "MWIII v7->v8 migration did not write .sil-mwiii-tune-v8"
+grep -Fq 'ResolutionMultiplier:0.0 = "77"' "$mwiii_cfg" || fail "MWIII v7->v8 migration clobbered existing user ResolutionMultiplier!"
+grep -Fq 'SSRMode:0.0 = "Off"' "$mwiii_cfg" || fail "MWIII v7->v8 migration missed SSRMode=Off!"
+grep -Fq 'WaterCausticsMode:0.0 = "Off"' "$mwiii_cfg" || fail "MWIII v7->v8 migration missed WaterCausticsMode=Off!"
+grep -Fq 'WeatherGridVolumesQuality:0.0 = "Off"' "$mwiii_cfg" || fail "MWIII v7->v8 migration missed WeatherGridVolumesQuality=Off!"
+grep -Fq 'ScreenSpaceShadowQuality:0.0 = "Off"' "$mwiii_cfg" || fail "MWIII v7->v8 migration missed ScreenSpaceShadowQuality=Off!"
+grep -Fq 'DepthOfField:0.0 = "false"' "$mwiii_cfg" || fail "MWIII v7->v8 migration missed DepthOfField=false!"
 # hw_sig migration: changing MWIII_RENDERER_WORKERS triggers clean re-tune
 PATH="$nopy:$PATH" OWN_MWIII_DIR="$mwiii_dir" MWIII_OS_VERSION="27.3" MWIII_SC_POLL_DELAY=0.01 \
   MWIII_RENDERER_WORKERS=5 /bin/bash "$kit/launch.sh" own mwiii-play > "$tmp/mwiii_hwsig.out" 2>&1 || {
@@ -1078,24 +1247,65 @@ if echo "$mwiii_nonop_line" | grep -q 'libbo6-crossarch-arm64\.dylib'; then
   fail "MWIII_CROSSARCH_NOP=0 still loaded libbo6-crossarch-arm64: $mwiii_nonop_line"
 fi
 
-# Verify MWIII_D3DM_FAST_IR=1 isolates .bc0.nan00 cache and MWIII_METAL4_OPT=0 fails closed to gotg.exe + nan11
+# Verify M1 (chip_gen=1) vs M5 (chip_gen=5) full-stage NaN Guard + RTZ + RGB32 defaults & explicit opt-outs on MWIII
+: > "$events"
+PATH="$mock_m1:$nopy:$PATH" OWN_MWIII_DIR="$mwiii_inner" MWIII_OS_VERSION="27.3" MWIII_OS_BUILD="26C62" MWIII_SC_POLL_DELAY=0.01 \
+  /bin/bash "$kit/launch.sh" own mwiii-mp > "$tmp/mwiii_m1.out" 2>&1 || {
+    cat "$tmp/mwiii_m1.out"; fail "MWIII mocked M1 launch failed"
+  }
+mwiii_m1_line=$(grep 'args=C:\\mwiii\\cod23-cod\.exe hdeyguxs3zaumvlgvybm2vyc$' "$events" | tail -n 1 || true)
+echo "$mwiii_m1_line" | grep -Fq "nan=1,1|" || fail "MWIII M1 must default nan=1,1: $mwiii_m1_line"
+echo "$mwiii_m1_line" | grep -Fq "snm=<unset>|" || fail "MWIII M1 must leave SIL_SAMPLE_NAN_STAGE_MASK unset (full-stage Apple guard): $mwiii_m1_line"
+echo "$mwiii_m1_line" | grep -Fq "rgb32=1|rtz=1|" || fail "MWIII M1 must default rgb32=1 rtz=1: $mwiii_m1_line"
+echo "$mwiii_m1_line" | grep -Fq "cache=io.siliconium.mwiii.crossarch.mtl1.bc1.nan11.sbm100.coh100.rgb1.rtz1.ffn1.ovMWIIInativeopt_123ece.g40b4.os26C62|" || \
+  fail "MWIII M1 cache suffix wrong: $mwiii_m1_line"
+
+: > "$events"
+PATH="$mock_m5:$nopy:$PATH" OWN_MWIII_DIR="$mwiii_inner" MWIII_OS_VERSION="27.3" MWIII_OS_BUILD="26C62" MWIII_SC_POLL_DELAY=0.01 \
+  /bin/bash "$kit/launch.sh" own mwiii-mp > "$tmp/mwiii_m5.out" 2>&1 || {
+    cat "$tmp/mwiii_m5.out"; fail "MWIII mocked M5 launch failed"
+  }
+mwiii_m5_line=$(grep 'args=C:\\mwiii\\cod23-cod\.exe hdeyguxs3zaumvlgvybm2vyc$' "$events" | tail -n 1 || true)
+echo "$mwiii_m5_line" | grep -Fq "nan=1,1|" || fail "MWIII M5 must default nan=1,1: $mwiii_m5_line"
+echo "$mwiii_m5_line" | grep -Fq "snm=<unset>|" || fail "MWIII M5 must leave SIL_SAMPLE_NAN_STAGE_MASK unset: $mwiii_m5_line"
+echo "$mwiii_m5_line" | grep -Fq "rgb32=1|rtz=1|" || fail "MWIII M5 must default rgb32=1 rtz=1: $mwiii_m5_line"
+echo "$mwiii_m5_line" | grep -Fq "cache=io.siliconium.mwiii.crossarch.mtl1.bc1.nan11.sbm100.coh100.rgb1.rtz1.ffn1.ovMWIIInativeopt_123ece.g40b4.os26C62|" || \
+  fail "MWIII M5 cache suffix wrong (must omit .snm): $mwiii_m5_line"
+
+: > "$events"
+PATH="$mock_m1:$nopy:$PATH" OWN_MWIII_DIR="$mwiii_inner" MWIII_OS_VERSION="27.3" MWIII_OS_BUILD="26C62" MWIII_SC_POLL_DELAY=0.01 \
+  MWIII_D3DM_FORCE_RTZ_TEXWRITE=0 MWIII_D3DM_RGB32_TYPED_BUFFERS=0 MWIII_SAMPLE_NAN_STAGE_MASK=off SIL_SAMPLE_NAN_STAGE_MASK=0x100 \
+  /bin/bash "$kit/launch.sh" own mwiii-mp > "$tmp/mwiii_optout.out" 2>&1 || {
+    cat "$tmp/mwiii_optout.out"; fail "MWIII RTZ/RGB32/SNM opt-out launch failed"
+  }
+mwiii_optout_line=$(grep 'args=C:\\mwiii\\cod23-cod\.exe hdeyguxs3zaumvlgvybm2vyc$' "$events" | tail -n 1 || true)
+echo "$mwiii_optout_line" | grep -Fq "snm=<unset>|" || fail "MWIII_SAMPLE_NAN_STAGE_MASK=off did not unset snm: $mwiii_optout_line"
+echo "$mwiii_optout_line" | grep -Fq "rgb32=0|rtz=0|" || fail "MWIII RTZ/RGB32 opt-out failed: $mwiii_optout_line"
+echo "$mwiii_optout_line" | grep -Fq "cache=io.siliconium.mwiii.crossarch.mtl1.bc1.nan11.sbm100.coh100.rgb0.rtz0.ffn1.ovMWIIInativeopt_123ece.g40b4.os26C62|" || \
+  fail "MWIII RTZ/RGB32/SNM opt-out cache suffix wrong: $mwiii_optout_line"
+
+# Verify MWIII_D3DM_FAST_IR=1 isolates .bc0.nan00.coh100.rgb0.rtz0 cache and MWIII_METAL4_OPT=0 fails closed to gotg.exe + nan11 + rgb1 + rtz1
 : > "$events"
 PATH="$nopy:$PATH" OWN_MWIII_DIR="$mwiii_inner" MWIII_OS_VERSION="27.3" MWIII_OS_BUILD="26C62" MWIII_SC_POLL_DELAY=0.01 \
   MWIII_D3DM_FAST_IR=1 /bin/bash "$kit/launch.sh" own mwiii-mp > "$tmp/mwiii_fastir.out" 2>&1 || {
     cat "$tmp/mwiii_fastir.out"; fail "MWIII_D3DM_FAST_IR=1 launch failed"
   }
 mwiii_fastir_line=$(grep 'args=C:\\mwiii\\cod23-cod\.exe hdeyguxs3zaumvlgvybm2vyc$' "$events" | tail -n 1 || true)
-echo "$mwiii_fastir_line" | grep -Fq ".bc0.nan00.coh100.rgb320.ffn1.ovMWIIInativeopt_123ece.g40b4.os26C62|" || fail "MWIII_D3DM_FAST_IR=1 cache suffix wrong: $mwiii_fastir_line"
+echo "$mwiii_fastir_line" | grep -Fq "nan=0,0|" || fail "MWIII_D3DM_FAST_IR=1 must set nan=0,0: $mwiii_fastir_line"
+echo "$mwiii_fastir_line" | grep -Fq "snm=<unset>|" || fail "MWIII_D3DM_FAST_IR=1 must unset snm: $mwiii_fastir_line"
+echo "$mwiii_fastir_line" | grep -Fq "rgb32=0|rtz=0|" || fail "MWIII_D3DM_FAST_IR=1 must set rgb32=0 rtz=0: $mwiii_fastir_line"
+echo "$mwiii_fastir_line" | grep -Fq ".bc0.nan00.coh100.rgb0.rtz0.ffn1.ovMWIIInativeopt_123ece.g40b4.os26C62|" || fail "MWIII_D3DM_FAST_IR=1 cache suffix wrong: $mwiii_fastir_line"
 : > "$events"
 PATH="$nopy:$PATH" OWN_MWIII_DIR="$mwiii_inner" MWIII_OS_VERSION="27.3" MWIII_OS_BUILD="26C62" MWIII_SC_POLL_DELAY=0.01 \
   MWIII_METAL4_OPT=0 /bin/bash "$kit/launch.sh" own mwiii-mp > "$tmp/mwiii_nom4.out" 2>&1 || {
     cat "$tmp/mwiii_nom4.out"; fail "MWIII_METAL4_OPT=0 launch failed"
   }
 mwiii_nom4_line=$(grep 'args=C:\\mwiii\\cod23-cod\.exe hdeyguxs3zaumvlgvybm2vyc$' "$events" | tail -n 1 || true)
-echo "$mwiii_nom4_line" | grep -Fq "exe_ov=gotg.exe|ffn=<unset>|" || fail "MWIII_METAL4_OPT=0 did not fail closed to gotg.exe: $mwiii_nom4_line"
-echo "$mwiii_nom4_line" | grep -Fq ".bc1.nan11.rgb320.g40b4.os26C62|" || fail "MWIII_METAL4_OPT=0 did not fail closed to .nan11 without .ov/.ffn/.coh: $mwiii_nom4_line"
+echo "$mwiii_nom4_line" | grep -Fq "exe_ov=gotg.exe|nan=1,1|ffn=<unset>|uat=<unset>|rsc=<unset>|snm=<unset>|srm=<unset>|" || fail "MWIII_METAL4_OPT=0 did not fail closed to gotg.exe: $mwiii_nom4_line"
+echo "$mwiii_nom4_line" | grep -Fq "rgb32=1|rtz=1|" || fail "MWIII_METAL4_OPT=0 did not preserve rgb32=1 rtz=1: $mwiii_nom4_line"
+echo "$mwiii_nom4_line" | grep -Fq ".bc1.nan11.rgb1.rtz1.g40b4.os26C62|" || fail "MWIII_METAL4_OPT=0 did not fail closed to .nan11.rgb1.rtz1 without .ov/.ffn/.coh/.snm: $mwiii_nom4_line"
 
-# Regression #1: missing libdx12-metal4-opt-arm64.dylib fails closed to gotg.exe + nan11 with zero poisoned m4opt cache tags
+# Regression #1: missing libdx12-metal4-opt-arm64.dylib fails closed to gotg.exe + nan11 + rgb1 + rtz1 with zero poisoned m4opt cache tags
 mv "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib.bak"
 : > "$events"
 PATH="$nopy:$PATH" OWN_MWIII_DIR="$mwiii_inner" MWIII_OS_VERSION="27.3" MWIII_OS_BUILD="26C62" MWIII_SC_POLL_DELAY=0.01 \
@@ -1105,18 +1315,20 @@ PATH="$nopy:$PATH" OWN_MWIII_DIR="$mwiii_inner" MWIII_OS_VERSION="27.3" MWIII_OS
   }
 mv "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib.bak" "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
 mwiii_missing_m4_line=$(grep 'args=C:\\mwiii\\cod23-cod\.exe hdeyguxs3zaumvlgvybm2vyc$' "$events" | tail -n 1 || true)
-echo "$mwiii_missing_m4_line" | grep -Fq "exe_ov=gotg.exe|ffn=<unset>|uat=<unset>|rsc=<unset>|snm=<unset>|srm=<unset>|" || \
+echo "$mwiii_missing_m4_line" | grep -Fq "exe_ov=gotg.exe|nan=1,1|ffn=<unset>|uat=<unset>|rsc=<unset>|snm=<unset>|srm=<unset>|" || \
   fail "missing m4opt dylib did not fail closed to gotg.exe + unset SIL_* vars: $mwiii_missing_m4_line"
+echo "$mwiii_missing_m4_line" | grep -Fq "rgb32=1|rtz=1|" || \
+  fail "missing m4opt dylib did not keep rgb32=1 rtz=1: $mwiii_missing_m4_line"
 echo "$mwiii_missing_m4_line" | grep -Fq "vram=<unset>|fake_vram=<unset>|" || \
   fail "missing m4opt dylib still exported SIL_VRAM_BUDGET_MB: $mwiii_missing_m4_line"
-echo "$mwiii_missing_m4_line" | grep -Fq "cache=io.siliconium.mwiii.crossarch.mtl1.bc1.nan11.rgb320.g40b4.os26C62|" || \
-  fail "missing m4opt dylib poisoned cache suffix or omitted nan11 fallback: $mwiii_missing_m4_line"
+echo "$mwiii_missing_m4_line" | grep -Fq "cache=io.siliconium.mwiii.crossarch.mtl1.bc1.nan11.rgb1.rtz1.g40b4.os26C62|" || \
+  fail "missing m4opt dylib poisoned cache suffix or omitted nan11/rgb1/rtz1 fallback: $mwiii_missing_m4_line"
 
 # Regression #2: MWIII-native-opt with all m4opt IR flags disabled NEVER collides cache suffix with MWIII_METAL4_OPT=0 (gotg.exe)
 : > "$events"
 PATH="$nopy:$PATH" OWN_MWIII_DIR="$mwiii_inner" MWIII_OS_VERSION="27.3" MWIII_OS_BUILD="26C62" MWIII_SC_POLL_DELAY=0.01 \
   MWIII_METAL4_OPT=1 MWIII_STAGE_BC=0 MWIII_IR_COHERENT_MASK=off MWIII_IR_FLUSH_FRAG_NAN=off \
-  MWIII_D3DM_SAMPLE_NAN_TO_ZERO=1 MWIII_D3DM_FLUSH_POS_INF_TO_NAN=1 \
+  MWIII_SAMPLE_NAN_STAGE_MASK=off MWIII_D3DM_SAMPLE_NAN_TO_ZERO=1 MWIII_D3DM_FLUSH_POS_INF_TO_NAN=1 \
   /bin/bash "$kit/launch.sh" own mwiii-mp > "$tmp/mwiii_ov_nocollide.out" 2>&1 || {
     cat "$tmp/mwiii_ov_nocollide.out"; fail "MWIII ov non-collision launch failed"
   }
@@ -1263,8 +1475,9 @@ printf '@echo off\r\nsc.exe create atvi-geirdriful type= kernel binPath= "%%~dp0
 printf '@echo off\r\ncd /d "%%~dp0Call of Duty"\r\nstart "" bootstrapper.exe Vanguard.exe\r\n' > "$vg_codv/StartGame.bat"
 
 # 5a. Default Vanguard (auto on macOS 27.3) routes 100% to CrossArch + driver-host DR0..DR7 + RelayInclude + Inv #13
+#     and keeps Vanguard's default flags & Metal shader cache suffix 100% UNCHANGED!
 : > "$events"
-PATH="$nopy:$PATH" OWN_VANGUARD_DIR="$vg_dir" VANGUARD_OS_VERSION="27.3" VANGUARD_SC_POLL_DELAY=0.01 \
+PATH="$mock_m1:$nopy:$PATH" OWN_VANGUARD_DIR="$vg_dir" VANGUARD_OS_VERSION="27.3" VANGUARD_OS_BUILD="26C62" VANGUARD_SC_POLL_DELAY=0.01 \
   /bin/bash "$kit/launch.sh" own vanguard-play > "$tmp/vg_ca.out" 2>&1 || {
     cat "$tmp/vg_ca.out"; fail "Vanguard default CrossArch launch failed"
   }
@@ -1273,6 +1486,12 @@ vg_line=$(grep 'args=C:\\vanguard\\_retail_\\Vanguard\.exe hdeyguxs3zaumvlgvybm2
 echo "$vg_line" | grep -Fq "pfx=$SIL_HOME/prefix-vanguard-crossarch|" || fail "Vanguard auto should default to prefix-vanguard-crossarch: $vg_line"
 echo "$vg_line" | grep -Fq "ca_exe=Vanguard.exe|" || fail "wrong Vanguard SIL_CROSSARCH_EXE: $vg_line"
 echo "$vg_line" | grep -Fq "rwx_elide=1|" || fail "Vanguard CrossArch missing SIL_CROSSARCH_RWX_ELIDE=1: $vg_line"
+echo "$vg_line" | grep -Fq "exe_ov=gotg.exe|nan=1,1|ffn=<unset>|uat=<unset>|rsc=<unset>|snm=<unset>|srm=0|" || \
+  fail "Vanguard default IR/NaN/SNM/FFN/SRM flags changed unexpectedly: $vg_line"
+echo "$vg_line" | grep -Fq "coh=<unset>|rgb32=<unset>|rtz=<unset>|" || \
+  fail "Vanguard default coh/rgb32/rtz flags changed unexpectedly: $vg_line"
+echo "$vg_line" | grep -Fq "cache=io.siliconium.vanguard.crossarch.mtl1.bc1.nan11.sbm100.g40b4.os26C62|" || \
+  fail "Vanguard default cache suffix changed unexpectedly: $vg_line"
 echo "$vg_line" | grep -Fq "winedebug=-all,err+virtual,err+seh|" || fail "Vanguard CrossArch missing lean WINEDEBUG=-all,err+virtual,err+seh: $vg_line"
 echo "$vg_line" | grep -Fq "msync=1|esync=1|" || fail "Vanguard CrossArch missing default msync=1/esync=1: $vg_line"
 echo "$vg_line" | grep -Fq "mtl_cache=4294967296|" || fail "Vanguard CrossArch missing MTL_SHADER_CACHE_SIZE=4294967296: $vg_line"
@@ -1531,11 +1750,27 @@ out3=$(iw_sync_shadercache "$troot/mwii.log")
 [ -z "$out3" ] || { echo "Case 3 unexpectedly synced warm cache: $out3" >&2; exit 1; }
 grep -Fxq "ppso-warm" "$iw_exe_dir/shadercache/ppsod.dat" || { echo "Case 3 mutated warm ppsod.dat" >&2; exit 1; }
 
-# Case 4: DIRHELPER_USER_DIR_SUFFIX changed -> stashed!
-export DIRHELPER_USER_DIR_SUFFIX="io.siliconium.mwii.crossarch.mtl1.test2"
+# Case 4: DIRHELPER_USER_DIR_SUFFIX changed (e.g. old .rgb320 -> new .nan11.sbm100.snm100.coh100.rgb1.rtz1.ffn1) -> stashed!
+export DIRHELPER_USER_DIR_SUFFIX="io.siliconium.mwii.crossarch.mtl1.bc1.nan11.sbm100.snm100.coh100.rgb1.rtz1.ffn1.ovMWIInativeopt_test.g40b4.os26C62"
 out4=$(iw_sync_shadercache "$troot/mwii.log")
 [ ! -f "$iw_exe_dir/shadercache/ppsod.dat" ] || { echo "Case 4 did not reset on suffix change" >&2; exit 1; }
 echo "$out4" | grep -Fq "Metal cache profile changed" || { echo "Case 4 wrong reason: $out4" >&2; exit 1; }
+grep -Fxq "$DIRHELPER_USER_DIR_SUFFIX" "$iw_exe_dir/shadercache/.sil-metal-cache-suffix" || { echo "Case 4 did not record updated MWII suffix" >&2; exit 1; }
+
+# Case 4b: MWIII suffix upgrade from legacy .rgb320 to new .snm100.coh100.rgb1.rtz1.ffn1 -> stashed cleanly
+game_id=mwiii; cfg_prefix=MWIII; short_title="Modern Warfare III"
+iw_exe_dir="$troot/sp23"; iw_exe_name="sp23-cod.exe"
+mkdir -p "$iw_exe_dir/shadercache"
+printf 'ppso-mwiii' > "$iw_exe_dir/shadercache/ppsod.dat"
+printf 'io.siliconium.mwiii.crossarch.mtl1.bc1.nan00.sbm100.coh100.rgb320.ffn1.ovMWIIInativeopt_123ece.g40b4.os26C62\n' > "$iw_exe_dir/shadercache/.sil-metal-cache-suffix"
+export DIRHELPER_USER_DIR_SUFFIX="io.siliconium.mwiii.crossarch.mtl1.bc1.nan11.sbm100.snm100.coh100.rgb1.rtz1.ffn1.ovMWIIInativeopt_123ece.g40b4.os26C62"
+out4b=$(iw_sync_shadercache "$troot/mwiii.log")
+[ ! -f "$iw_exe_dir/shadercache/ppsod.dat" ] || { echo "Case 4b did not reset MWIII ppsod.dat on suffix upgrade" >&2; exit 1; }
+[ -f "$iw_exe_dir/shadercache.sil-prev/ppsod.dat" ] || { echo "Case 4b did not stash MWIII shadercache.sil-prev" >&2; exit 1; }
+echo "$out4b" | grep -Fq "Metal cache profile changed" || { echo "Case 4b wrong reason: $out4b" >&2; exit 1; }
+grep -Fxq "$DIRHELPER_USER_DIR_SUFFIX" "$iw_exe_dir/shadercache/.sil-metal-cache-suffix" || { echo "Case 4b did not record updated MWIII suffix" >&2; exit 1; }
+game_id=mwii; cfg_prefix=MWII; short_title="Modern Warfare II"
+iw_exe_dir="$troot/sp22"; iw_exe_name="sp22-cod.exe"
 
 # Case 5: MWII_SYNC_SHADERCACHE=0 opt-out preserves stale ppsod.dat
 printf 'ppso-keep' > "$iw_exe_dir/shadercache/ppsod.dat"

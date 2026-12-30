@@ -69,6 +69,9 @@ ioreg() { printf '"gpu-core-count" = %s\n' "${MOCK_GPU:-16}"; }
 unset DISPLAY_MODE STEAM_BO6_DISPLAY_MODE BO6_DISPLAY_MODE BO6_RES BO6_WORKERS BO6_VRAM_SCALE \
       BO6_D3DM_MTL4 BO6_METALFX BO6_DLSS_FG BO6_CA_DRAWABLES BO6_MAX_DRAWABLES \
       BO6_D3DM_FAST_IR BO6_D3DM_BOUNDS_CHECK BO6_D3DM_SAMPLE_NAN_TO_ZERO BO6_D3DM_FLUSH_POS_INF_TO_NAN \
+      BO6_D3DM_RGB32_TYPED_BUFFERS D3DM_SUPPORT_RGB32_TYPED_BUFFERS \
+      BO6_D3DM_FORCE_RTZ_TEXWRITE D3DM_FORCE_RTZ_TEXWRITE \
+      BO6_SAMPLE_NAN_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK \
       BO6_D3DM_POSITION_INVARIANCE BO6_D3DM_EXE_OVERRIDE BO6_FLUSH_FRAG_NAN BO6_SKIP_TESS \
       BO6_AIR_DISCARD_NORETURN BO6_METALFE_REASSOCIATE BO6_AGX3_HOIST BO6_CACHE_SUFFIX \
       BO6_PERF_TUNE BO6_REFLECTION_STAGES MOCK_CUR_RES MOCK_PLAN_NONE MOCK_MACOS
@@ -80,67 +83,77 @@ GB=1073741824
 # 1a. M1 8GB (8GPU, 4P): low-RAM cap keeps 0.45 VRAM + Small VT + Medium Quality + aniso 8x + Maximum Performance
 MOCK_CPU="Apple M1" MOCK_MEM=$((8*GB)) MOCK_PCORES=4 MOCK_GPU=8 bo6_plan_display
 MOCK_CPU="Apple M1" bo6_graphics
-[ "$gpu_tier/$gpu_score/$workers/$gpu_upload_heaps/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$target_res" = "1/80/3/false/0.450000/Small/2/Medium Quality/Very_Low/Maximum Performance/aniso 8x/1920 1080" ] || \
-  fail "M1 8GB mismatch: $gpu_tier/$gpu_score/$workers/$gpu_upload_heaps/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$target_res"
-[ "$WINE_METAL_MAX_DRAWABLES/$D3DM_MTL4/$D3DM_ENABLE_METALFX/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN" = "3/1/1/1/0/0" ] || \
-  fail "M1 8GB graphics mismatch"
+[ "$gpu_tier/$gpu_score/$workers/$gpu_upload_heaps/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$target_res" = "1/80/3/false/0.450000/Small/2/Medium Quality/Very_Low/Maximum Performance/aniso 8x/Off/1920 1080" ] || \
+  fail "M1 8GB mismatch: $gpu_tier/$gpu_score/$workers/$gpu_upload_heaps/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$target_res"
+[ "$WINE_METAL_MAX_DRAWABLES/$D3DM_MTL4/$D3DM_ENABLE_METALFX/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}" = "3/1/1/1/1/1/1/1" ] || \
+  fail "M1 8GB graphics mismatch: $WINE_METAL_MAX_DRAWABLES/$D3DM_MTL4/$D3DM_ENABLE_METALFX/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}"
 
 # 1a2. M1 16GB (8GPU, 4P, gpu_score=80 < 140 -> Maximum Performance + Very_Low shadows, 0.48 VRAM + Medium VT + High Quality + aniso 16x)
 MOCK_CPU="Apple M1" MOCK_MEM=$((16*GB)) MOCK_PCORES=4 MOCK_GPU=8 bo6_plan_display
-[ "$gpu_tier/$gpu_score/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter" = "1/80/0.480000/Medium/1/High Quality/Very_Low/Maximum Performance/aniso 16x" ] || \
-  fail "M1 16GB mismatch: $gpu_tier/$gpu_score/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter"
+[ "$gpu_tier/$gpu_score/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q" = "1/80/0.480000/Medium/1/High Quality/Very_Low/Maximum Performance/aniso 16x/Off" ] || \
+  fail "M1 16GB mismatch: $gpu_tier/$gpu_score/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q"
 
 # 1b. M1 Pro 16GB (16GPU, 8P, gpu_score=160 >= 140 -> 0.48 VRAM + Medium VT + Balanced + High Quality + Low shadows + aniso 16x)
 MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) MOCK_PCORES=8 MOCK_GPU=16 bo6_plan_display
 MOCK_CPU="Apple M1 Pro" bo6_graphics
-[ "$gpu_tier/$gpu_score/$workers/$gpu_upload_heaps/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$target_res" = "1/160/6/false/0.480000/Medium/1/High Quality/Low/Balanced/aniso 16x/1920 1080" ] || \
-  fail "M1 Pro 16GB mismatch: $gpu_tier/$gpu_score/$workers/$gpu_upload_heaps/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$target_res"
-[ "$WINE_METAL_MAX_DRAWABLES/$D3DM_MTL4/$D3DM_ENABLE_METALFX/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_EXE_OVERRIDE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS" = "3/1/1/1/0/0/gotg.exe/0" ] || \
+[ "$gpu_tier/$gpu_score/$workers/$gpu_upload_heaps/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$target_res" = "1/160/6/false/0.480000/Medium/1/High Quality/Low/Balanced/aniso 16x/Off/1920 1080" ] || \
+  fail "M1 Pro 16GB mismatch: $gpu_tier/$gpu_score/$workers/$gpu_upload_heaps/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$target_res"
+[ "$WINE_METAL_MAX_DRAWABLES/$D3DM_MTL4/$D3DM_ENABLE_METALFX/$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_EXE_OVERRIDE/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}" = "3/1/1/1/1/1/gotg.exe/1/1" ] || \
   fail "M1 Pro 16GB graphics mismatch"
 sbm_part=""
-[ -f "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" ] && sbm_part=".sbm100"
-[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.rgb0" ] || \
+snm_part=""
+if [ -f "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" ]; then
+  sbm_part=".sbm100"
+  [ "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}" = "<unset>" ] || fail "M1 Pro must leave SIL_SAMPLE_NAN_STAGE_MASK unset (full-stage Apple guard)"
+fi
+[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.snan1.fnan1.rgb1.rtz1${snm_part}" ] || \
   fail "M1 Pro 16GB cache suffix mismatch: $DIRHELPER_USER_DIR_SUFFIX"
 [ -z "${AIR_DISCARD_FRAGMENT_NORETURN:-}${METALFE_EARLY_REASSOCIATE:-}${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-}" ] || \
   fail "LLVM/AIR experimental vars should be unset by default"
 
-# 1c. M2 Pro 16GB (19GPU, 8P, gpu_score=228 >= 140 -> 0.48 VRAM + Medium VT + Balanced + Low shadows + aniso 16x) — M2+ (Apple8+) enables nan=1
+# 1c. M2 Pro 16GB (19GPU, 8P, gpu_score=228 >= 140 -> 0.48 VRAM + Medium VT + Balanced + Low shadows + aniso 16x)
 MOCK_CPU="Apple M2 Pro" MOCK_MEM=$((16*GB)) MOCK_PCORES=8 MOCK_GPU=19 bo6_plan_display
 MOCK_CPU="Apple M2 Pro" bo6_graphics
-[ "$gpu_tier/$workers/$vram_scale/$vt_mem_mode/$model_q/$shadow_q/$dlss_mode/$tex_filter/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN" = "1/6/0.480000/Medium/High Quality/Low/Balanced/aniso 16x/1/1" ] || \
+[ "$gpu_tier/$workers/$vram_scale/$vt_mem_mode/$model_q/$shadow_q/$dlss_mode/$tex_filter/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$D3DM_FORCE_RTZ_TEXWRITE" = "1/6/0.480000/Medium/High Quality/Low/Balanced/aniso 16x/1/1/1/1" ] || \
   fail "M2 Pro 16GB mismatch"
 
-# 1d. M3 Pro 16GB (18GPU, 6P) — decoupled: Tier 2 GPU (1440p, Maximum Quality, Medium shadows, aniso 16x) + 16GB zero-swap cap + M3 nan=1
+# 1d. M3 Pro 16GB (18GPU, 6P) - decoupled: Tier 2 GPU (1440p, Maximum Quality, Medium shadows, aniso 16x) + 16GB zero-swap cap + M3 nan=1,1 + rtz=1 + rgb32=1
 MOCK_CPU="Apple M3 Pro" MOCK_MEM=$((16*GB)) MOCK_PCORES=6 MOCK_GPU=18 bo6_plan_display
 MOCK_CPU="Apple M3 Pro" bo6_graphics
 [ "$gpu_tier/$workers/$vram_scale/$vt_mem_mode/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$vol_q/$target_res" = "2/4/0.480000/Medium/High Quality/Medium/Maximum Quality/aniso 16x/Off/QUALITY_LOW/2560 1440" ] || \
   fail "M3 Pro 16GB decoupled mismatch: $gpu_tier/$workers/$vram_scale/$vt_mem_mode/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$vol_q/$target_res"
-[ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.snan1.fnan1.rgb0" ] || \
+[ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.snan1.fnan1.rgb1.rtz1${snm_part}" ] || \
   fail "M3 Pro nan/cache mismatch: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX"
 
-# 1d2. M4 Pro 24GB (20GPU, 10P) — 24GB unlocks Large VT + TextureQuality=0 + 0.60 VRAM
+# 1d2. M4 Pro 24GB (20GPU, 10P) - 24GB unlocks Large VT + TextureQuality=0 + 0.60 VRAM
 MOCK_CPU="Apple M4 Pro" MOCK_MEM=$((24*GB)) MOCK_PCORES=10 MOCK_GPU=20 bo6_plan_display
-[ "$gpu_tier/$workers/$vram_scale/$vt_mem_mode/$tex_qual/$dlss_mode/$target_res" = "2/7/0.600000/Large/0/Maximum Quality/2560 1440" ] || \
-  fail "M4 Pro 24GB mismatch: $gpu_tier/$workers/$vram_scale/$vt_mem_mode/$tex_qual/$dlss_mode/$target_res"
+[ "$gpu_tier/$workers/$vram_scale/$vt_mem_mode/$tex_qual/$dlss_mode/$ssr_q/$target_res" = "2/7/0.600000/Large/0/Maximum Quality/Off/2560 1440" ] || \
+  fail "M4 Pro 24GB mismatch: $gpu_tier/$workers/$vram_scale/$vt_mem_mode/$tex_qual/$dlss_mode/$ssr_q/$target_res"
 
-# 1e. M1 Pro 32GB (16GPU, 8P) — decoupled: extra RAM raises VRAM/VT/Tex0 while T1 GPU keeps 1080p, Balanced & nan=0
+# 1e. M1 Pro 32GB (16GPU, 8P) - decoupled: extra RAM raises VRAM/VT/Tex0 while T1 GPU keeps 1080p, Balanced, and universal M1 nan=1,1 + rtz=1 + rgb32=1
 MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((32*GB)) MOCK_PCORES=8 MOCK_GPU=16 bo6_plan_display
 MOCK_CPU="Apple M1 Pro" bo6_graphics
-[ "$gpu_tier/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$target_res/$D3DM_SAMPLE_NAN_TO_ZERO" = "1/0.680000/Large/0/High Quality/Low/Balanced/aniso 16x/1920 1080/0" ] || \
+[ "$gpu_tier/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$target_res/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN" = "1/0.680000/Large/0/High Quality/Low/Balanced/aniso 16x/Off/1920 1080/1/1" ] || \
   fail "M1 Pro 32GB decoupled mismatch"
 
-# 1f. M3 Max 32GB (30GPU, 10P) — Tier 3 + High/Ultra textures + Medium shadows + Maximum Quality + aniso 16x + M3 nan=1
+# 1f. M3 Max 32GB (30GPU, 10P) - Tier 3 + High/Ultra textures + Medium shadows + SSR Off + Maximum Quality + aniso 16x
 MOCK_CPU="Apple M3 Max" MOCK_MEM=$((32*GB)) MOCK_PCORES=10 MOCK_GPU=30 bo6_plan_display
 MOCK_CPU="Apple M3 Max" bo6_graphics
-[ "$gpu_tier/$workers/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$target_res/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN" = "3/7/0.680000/Large/0/High Quality/Medium/Maximum Quality/aniso 16x/2560 1440/1/1" ] || \
+[ "$gpu_tier/$workers/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$target_res/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN" = "3/7/0.680000/Large/0/High Quality/Medium/Maximum Quality/aniso 16x/Off/2560 1440/1/1" ] || \
   fail "M3 Max 32GB mismatch"
 
-# 1g. M4 Max 64GB (40GPU, 12P) on 4K display — Tier 4 4K 1x + High shadows + Maximum Quality + aniso 16x + M4 nan=1
+# 1g. M4 Max 64GB (40GPU, 12P) on 4K display - Tier 4 4K 1x + High shadows + SSR Off + Maximum Quality + aniso 16x
 MOCK_CUR_RES="3840 2160 120" MOCK_CPU="Apple M4 Max" MOCK_MEM=$((64*GB)) MOCK_PCORES=12 MOCK_GPU=40 bo6_plan_display
 MOCK_CPU="Apple M4 Max" bo6_graphics
-[ "$gpu_tier/$workers/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$target_res/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN" = "4/8/0.800000/Large/0/High Quality/High/Maximum Quality/aniso 16x/3840 2160/1/1" ] || \
+[ "$gpu_tier/$workers/$vram_scale/$vt_mem_mode/$tex_qual/$model_q/$shadow_q/$dlss_mode/$tex_filter/$ssr_q/$target_res/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN" = "4/8/0.800000/Large/0/High Quality/High/Maximum Quality/aniso 16x/Off/3840 2160/1/1" ] || \
   fail "M4 Max 64GB mismatch"
-pass "hardware-decoupled RAM + GPU tiering across 8/16/32/64 GB and M1/M2/M3/M4"
+
+# 1h. M5 Max 64GB (40GPU, 12P) - Apple10+ keeps nan=1,1 + rtz=1 + rgb32=1 + SSR Off while leaving SIL_SAMPLE_NAN_STAGE_MASK unset
+MOCK_CUR_RES="3840 2160 120" MOCK_CPU="Apple M5 Max" MOCK_MEM=$((64*GB)) MOCK_PCORES=12 MOCK_GPU=40 bo6_plan_display
+MOCK_CPU="Apple M5 Max" bo6_graphics
+[ "$gpu_tier/$ssr_q/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$D3DM_FORCE_RTZ_TEXWRITE/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "4/Off/1/1/1/1/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.snan1.fnan1.rgb1.rtz1" ] || \
+  fail "M5 Max 64GB mismatch: $gpu_tier/$ssr_q/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$D3DM_FORCE_RTZ_TEXWRITE/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+pass "hardware-decoupled RAM + GPU tiering across 8/16/32/64 GB and M1/M2/M3/M4/M5 (SSR=Off all tiers, M1-M5 full-stage nan=1,1 with snm unset)"
 
 # 2. Graphics env toggles, drawables precedence, fast-IR, macOS <27, cache isolation
 MOCK_CPU="Apple M1 Pro" BO6_CA_DRAWABLES=2 bo6_graphics
@@ -150,48 +163,52 @@ MOCK_CPU="Apple M1 Pro" BO6_MAX_DRAWABLES=2 bo6_graphics
 MOCK_CPU="Apple M1 Pro" BO6_CA_DRAWABLES=3 BO6_MAX_DRAWABLES=2 bo6_graphics
 [ "$WINE_METAL_MAX_DRAWABLES" = "3" ] || fail "BO6_CA_DRAWABLES should take precedence over BO6_MAX_DRAWABLES"
 MOCK_CPU="Apple M3 Max" BO6_D3DM_FAST_IR=1 bo6_graphics
-[ "$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.bo6.crossarch.mtl1.bc0.rgb0" ] || \
-  fail "BO6_D3DM_FAST_IR=1 mismatch: $D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$DIRHELPER_USER_DIR_SUFFIX"
+[ "$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/0/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc0.rgb0" ] || \
+  fail "BO6_D3DM_FAST_IR=1 mismatch: $D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
 MOCK_CPU="Apple M1 Pro" MOCK_MACOS="26.5" bo6_graphics
-[ "$D3DM_MTL4/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.bo6.crossarch.mtl0.bc1${sbm_part}.rgb0" ] || \
-  fail "macOS <27 did not force D3DM_MTL4=0"
+[ "$D3DM_MTL4/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.bo6.crossarch.mtl0.bc1${sbm_part}.snan1.fnan1.rgb1.rtz1${snm_part}" ] || \
+  fail "macOS <27 did not force D3DM_MTL4=0: $D3DM_MTL4/$DIRHELPER_USER_DIR_SUFFIX"
 MOCK_CPU="Apple M1 Pro" BO6_AIR_DISCARD_NORETURN=1 BO6_SKIP_TESS=1 BO6_FLUSH_FRAG_NAN=0 bo6_graphics
-[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.ov1.nt1.air1.rgb0" ] || \
+[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.snan1.fnan1.ov1.nt1.air1.rgb1.rtz1${snm_part}" ] || \
   fail "cache suffix flags mismatch: $DIRHELPER_USER_DIR_SUFFIX"
 MOCK_CPU="Apple M1 Pro" BO6_METALFE_REASSOCIATE=1 bo6_graphics
-[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.reassoc1.rgb0" ] || \
+[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.snan1.fnan1.reassoc1.rgb1.rtz1${snm_part}" ] || \
   fail "BO6 MetalFE reassociate cache suffix mismatch: $DIRHELPER_USER_DIR_SUFFIX"
 MOCK_CPU="Apple M1 Pro" BO6_AGX3_HOIST=1 bo6_graphics
-[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.hoist1.rgb0" ] || \
+[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.snan1.fnan1.hoist1.rgb1.rtz1${snm_part}" ] || \
   fail "BO6 AGX3 hoist cache suffix mismatch: $DIRHELPER_USER_DIR_SUFFIX"
 MOCK_CPU="Apple M1 Pro" BO6_D3DM_SAMPLE_NAN_TO_ZERO=1 BO6_D3DM_FLUSH_POS_INF_TO_NAN=0 bo6_graphics
-[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.snan1.rgb0" ] || \
+[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.snan1.rgb1.rtz1${snm_part}" ] || \
   fail "BO6 sample-NaN-only cache suffix mismatch: $DIRHELPER_USER_DIR_SUFFIX"
 MOCK_CPU="Apple M1 Pro" BO6_D3DM_SAMPLE_NAN_TO_ZERO=0 BO6_D3DM_FLUSH_POS_INF_TO_NAN=1 bo6_graphics
-[ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.fnan1.rgb0" ] || \
-  fail "BO6 flush-Inf-only cache suffix mismatch: $DIRHELPER_USER_DIR_SUFFIX"
-# Explicit Metal 4 optimizer interposer presence / opt-out / sanitization / RGB32=1 checks
+[ "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.bo6.crossarch.mtl1.bc1${sbm_part}.fnan1.rgb1.rtz1" ] || \
+  fail "BO6 flush-Inf-only cache suffix mismatch: ${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+# Explicit Metal 4 optimizer interposer presence / opt-out / sanitization / RTZ / SNM / RGB32 checks
 bo6_m4_kit="$tmp/bo6-m4-kit"
 mkdir -p "$bo6_m4_kit/payload/dx12"
 : > "$bo6_m4_kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
 (
   kit="$bo6_m4_kit"
   MOCK_CPU="Apple M1 Pro" bo6_graphics
-  [ "$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${SIL_BC_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}/$DIRHELPER_USER_DIR_SUFFIX" = "0/0x100/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0" ] || \
-    fail "BO6 m4opt default mismatch: $DIRHELPER_USER_DIR_SUFFIX"
-  MOCK_CPU="Apple M1 Pro" BO6_BC_STAGE_MASK="cs,fs" BO6_MTLFX_REACTIVE_MODE=1 bo6_graphics
-  [ "${SIL_BC_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}/$DIRHELPER_USER_DIR_SUFFIX" = "cs,fs/1/io.siliconium.bo6.crossarch.mtl1.bc1.sbm104.rgb0" ] || \
+  [ "$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE:-}/${SIL_BC_STAGE_MASK:-}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE:-}/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/0x100/<unset>/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1" ] || \
+    fail "BO6 m4opt M1 default mismatch: ${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+  MOCK_CPU="Apple M5 Pro" bo6_graphics
+  [ "$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE:-}/${SIL_BC_STAGE_MASK:-}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE:-}/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/0x100/<unset>/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1" ] || \
+    fail "BO6 m4opt M5 default mismatch: ${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+  MOCK_CPU="Apple M1 Pro" BO6_BC_STAGE_MASK="cs,fs" BO6_SAMPLE_NAN_STAGE_MASK="cs,fs" BO6_MTLFX_REACTIVE_MODE=1 bo6_graphics
+  [ "${SIL_BC_STAGE_MASK:-}/${SIL_SAMPLE_NAN_STAGE_MASK:-}/${SIL_MTLFX_REACTIVE_MODE:-}/$DIRHELPER_USER_DIR_SUFFIX" = "cs,fs/cs,fs/1/io.siliconium.bo6.crossarch.mtl1.bc1.sbm104.snan1.fnan1.rgb1.rtz1.snm104" ] || \
     fail "BO6 custom stage mask mismatch: $DIRHELPER_USER_DIR_SUFFIX"
-  MOCK_CPU="Apple M1 Pro" BO6_STAGE_BC=0 BO6_MTLFX_REACTIVE_MODE=off BO6_D3DM_RGB32_TYPED_BUFFERS=1 bo6_graphics
-  [ "$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.rgb1" ] || \
+  unset SIL_BC_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK
+  MOCK_CPU="Apple M1 Pro" BO6_STAGE_BC=0 BO6_SAMPLE_NAN_STAGE_MASK=off SIL_SAMPLE_NAN_STAGE_MASK=0x100 BO6_MTLFX_REACTIVE_MODE=off BO6_D3DM_RGB32_TYPED_BUFFERS=0 BO6_D3DM_FORCE_RTZ_TEXWRITE=0 bo6_graphics
+  [ "$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE:-}/${SIL_BC_STAGE_MASK-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/<unset>/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.snan1.fnan1.rgb0.rtz0" ] || \
     fail "BO6 m4opt opt-outs mismatch: $DIRHELPER_USER_DIR_SUFFIX"
-  unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS
+  unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS D3DM_FORCE_RTZ_TEXWRITE
   kit="$tmp/empty-kit"
   MOCK_CPU="Apple M1 Pro" bo6_graphics
-  [ "${SIL_BC_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.rgb0" ] || \
+  [ "${SIL_BC_STAGE_MASK-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.snan1.fnan1.rgb1.rtz1" ] || \
     fail "BO6 fail-closed without dylib mismatch: $DIRHELPER_USER_DIR_SUFFIX"
 )
-pass "bo6_graphics toggles, Metal 4 opt stage-BC/reactive/RGB32 cache isolation, BO6_CA_DRAWABLES precedence, fast-IR, macOS<27, and cache suffixes"
+pass "bo6_graphics toggles, Metal 4 opt stage-BC/SNM/RTZ/reactive/RGB32 cache isolation, BO6_CA_DRAWABLES precedence, fast-IR, macOS<27, and cache suffixes"
 
 # 3. Display planning & BO6_RES validation
 MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) MOCK_PCORES=8 MOCK_GPU=16 STEAM_BO6_DISPLAY_MODE=0 bo6_plan_display
@@ -257,6 +274,8 @@ appdata_gfx = "\r\n".join([
     "VirtualTexturingMemoryMode@0;992;58629 = Large // one of Extra Small, Small, Medium, Large, Extra Large",
     "ReflectionProbeRelighting@0;42543;9045 = 1 // 1 to 4",
     "EnableVelocityBasedBlur@0;57752;20945 = true",
+    "DepthOfField@0;57752;20945 = true",
+    "WaterCausticsMode@0;41499;11445 = High Quality // one of Off, Low Quality, High Quality",
     "PersistentDamageLayer@0;57752;20945 = true",
     "CorpseLimit@0;18638;7094 = 28 // 0 to 28",
     "RendererWorkerCount@0;51989 = 8 // 2 to 16",
@@ -371,6 +390,8 @@ assert "VideoMemoryScale@0;59710 = 0.480000 // 0.000000 to 2.000000" in t1, t1
 assert "VirtualTexturingMemoryMode@0;992;58629 = Medium // one of Extra Small, Small, Medium, Large, Extra Large" in t1, t1
 assert "ReflectionProbeRelighting@0;42543;9045 = 2 // 1 to 4" in t1, t1
 assert "EnableVelocityBasedBlur@0;57752;20945 = false\r\n" in t1, t1
+assert "DepthOfField@0;57752;20945 = false\r\n" in t1, t1
+assert "WaterCausticsMode@0;41499;11445 = Off // one of Off, Low Quality, High Quality" in t1, t1
 assert "PersistentDamageLayer@0;57752;20945 = false\r\n" in t1, t1
 assert "CorpseLimit@0;18638;7094 = 8 // 0 to 28" in t1, t1
 assert "RendererWorkerCount@0;51989 = 6 // 2 to 16" in t1, t1
@@ -435,12 +456,13 @@ assert "Fov@1 = 90.000000 // 60.000000 to 120.000000" in t7, t7
 PY
 pass "enum-validated parsing, BOM/CRLF/comment preservation across AppData+Documents, split gfx, and g.1.0.l.txt*/g.cod24.1.0.l.txt"
 
-# 4b. Tier-differentiated config writes (M1 8GB vs M1 Pro 16GB vs Tier 2 M3 Pro 16GB vs Tier 3 M3 Max 32GB)
+# 4b. Tier-differentiated config writes (M1 8GB vs M1 Pro 16GB vs Tier 2 M3 Pro 16GB vs Tier 3 M3 Max 32GB vs Tier 4 M4 Max 64GB)
 for case_spec in \
   "m1_8g:Apple M1:8:4:8:0.450000:Small:Maximum Performance:aniso 8x:Medium Quality:Very_Low:false:8:1024:false" \
   "m1pro_16g:Apple M1 Pro:16:8:16:0.480000:Medium:Balanced:aniso 16x:High Quality:Low:false:8:2048:false" \
   "m3pro_16g:Apple M3 Pro:16:6:18:0.480000:Medium:Maximum Quality:aniso 16x:High Quality:Medium:true:28:2048:true" \
-  "m3max_32g:Apple M3 Max:32:10:30:0.680000:Large:Maximum Quality:aniso 16x:High Quality:Medium:true:28:4096:true"; do
+  "m3max_32g:Apple M3 Max:32:10:30:0.680000:Large:Maximum Quality:aniso 16x:High Quality:Medium:true:28:4096:true" \
+  "m4max_64g:Apple M4 Max:64:12:40:0.800000:Large:Maximum Quality:aniso 16x:High Quality:High:true:28:4096:true"; do
   IFS=: read -r cname ccpu cmem cpc cgpu want_vram want_vt want_dlss want_tf want_mq want_sq want_pdl want_corpse want_http want_fg <<< "$case_spec"
   MOCK_CPU="$ccpu" MOCK_MEM=$((cmem*GB)) MOCK_PCORES=$cpc MOCK_GPU=$cgpu bo6_plan_display
   MOCK_CPU="$ccpu" bo6_graphics
@@ -453,6 +475,9 @@ VirtualTexturingMemoryMode@0;992;58629 = Large // one of Extra Small, Small, Med
 TextureFilter@0;63279;8284 = aniso 2x // one of aniso 2x, aniso 4x, aniso 8x, aniso 16x
 ModelQuality@0;15002;43096 = Low Quality // one of Low Quality, Medium Quality, High Quality
 ShadowQuality@0;3981;58629 = High // one of Very_Low, Low, Medium, High, Very_High
+SSRQuality@0;58437;11445 = High // one of Off, Low, High
+WaterCausticsMode@0;41499;11445 = High Quality // one of Off, Low Quality, High Quality
+DepthOfField@0;57752;20945 = true
 PersistentDamageLayer@0;57752;20945 = true
 CorpseLimit@0;18638;7094 = 28 // 0 to 28
 DLSSPerfMode@0;27441;8284 = Ultra Performance // one of Ultra Performance, Maximum Performance, Balanced, Maximum Quality
@@ -468,6 +493,9 @@ TXT
   grep -Fq "TextureFilter@0;63279;8284 = $want_tf " "$cdir/s.1.0.cod24.txt" || fail "$cname TextureFilter != $want_tf"
   grep -Fq "ModelQuality@0;15002;43096 = $want_mq " "$cdir/s.1.0.cod24.txt" || fail "$cname ModelQuality != $want_mq"
   grep -Fq "ShadowQuality@0;3981;58629 = $want_sq " "$cdir/s.1.0.cod24.txt" || fail "$cname ShadowQuality != $want_sq"
+  grep -Fq "SSRQuality@0;58437;11445 = Off " "$cdir/s.1.0.cod24.txt" || fail "$cname SSRQuality != Off"
+  grep -Fq "WaterCausticsMode@0;41499;11445 = Off " "$cdir/s.1.0.cod24.txt" || fail "$cname WaterCausticsMode != Off"
+  grep -Fxq "DepthOfField@0;57752;20945 = false" "$cdir/s.1.0.cod24.txt" || fail "$cname DepthOfField != false"
   grep -Fq "PersistentDamageLayer@0;57752;20945 = $want_pdl" "$cdir/s.1.0.cod24.txt" || fail "$cname PersistentDamageLayer != $want_pdl"
   grep -Fq "CorpseLimit@0;18638;7094 = $want_corpse " "$cdir/s.1.0.cod24.txt" || fail "$cname CorpseLimit != $want_corpse"
   grep -Fq "DLSSPerfMode@0;27441;8284 = $want_dlss " "$cdir/s.1.0.cod24.txt" || fail "$cname DLSSPerfMode != $want_dlss"
@@ -477,7 +505,7 @@ done
 # Restore M1 Pro 16GB context for sections 5..8
 MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) MOCK_PCORES=8 MOCK_GPU=16 bo6_plan_display
 MOCK_CPU="Apple M1 Pro" bo6_graphics
-pass "tier-differentiated VRAM, VirtualTexturing, TextureFilter, ModelQuality, ShadowQuality, CorpseLimit, DLSSPerfMode, FG, and g.1.0.l.txt"
+pass "tier-differentiated VRAM, VirtualTexturing, TextureFilter, ModelQuality, ShadowQuality, SSR=Off/WaterCaustics=Off/DepthOfField=false across T1-T4, CorpseLimit, DLSSPerfMode, FG, and g.1.0.l.txt"
 
 # 5. User-edit preservation on re-launch + mandatory Metal/audio stability enforcement + no redundant writes
 /usr/bin/python3 -I - "$appdata_players/s.1.0.cod24.txt" "$appdata_players/123456/g.cod24.1.0.l.txt" "$docs_players/789012/g.1.0.l.txt" <<'PY'
@@ -683,14 +711,14 @@ grep -Fq 'TextureQuality@0;61129;7764 = 0 ' "$sp_v1/s.1.0.cod24.txt" || fail "v1
 grep -Fq 'ModelQuality@0;15002;43096 = Medium Quality ' "$sp_v1/s.1.0.cod24.txt" || fail "v1->v2 clobbered user ModelQuality edit"
 grep -Fq 'MaxFpsInMenu@0;13305;27917 = 90 ' "$sp_v1/s.1.0.cod24.txt" || fail "v1->v2 clobbered user MaxFpsInMenu edit"
 grep -Fq 'DisplayMode@0;22564;11445 = Fullscreen borderless window ' "$sp_v1/s.1.0.cod24.txt" || fail "v1->v2 altered DisplayMode"
-[ -f "$pfx_v1/.sil-bo6-preset-v3" ] && grep -qx 'bo6-v3:M1:16g:16g:s160:t1:8p:w6:v0.480000' "$pfx_v1/.sil-bo6-preset-v3" || \
-  fail "v1->v3 did not stamp .sil-bo6-preset-v3"
-[ ! -e "$pfx_v1/.sil-bo6-preset-v1" ] || fail "v1->v3 did not remove legacy .sil-bo6-preset-v1"
-# Ensure bo6_snapshot_fresh_defaults respects .sil-bo6-preset-v3 and does not create a fresh snapshot
+[ -f "$pfx_v1/.sil-bo6-preset-v4" ] && grep -qx 'bo6-v4:M1:16g:16g:s160:t1:8p:w6:v0.480000' "$pfx_v1/.sil-bo6-preset-v4" || \
+  fail "v1->v4 did not stamp .sil-bo6-preset-v4"
+[ ! -e "$pfx_v1/.sil-bo6-preset-v1" ] || fail "v1->v4 did not remove legacy .sil-bo6-preset-v1"
+# Ensure bo6_snapshot_fresh_defaults respects .sil-bo6-preset-v4 and does not create a fresh snapshot
 bo6_snapshot_fresh_defaults "$pfx_v1" 1
-[ ! -e "$pfx_v1/.sil-bo6-initial-v1.json" ] || fail "bo6_snapshot_fresh_defaults ignored .sil-bo6-preset-v3"
+[ ! -e "$pfx_v1/.sil-bo6-initial-v1.json" ] || fail "bo6_snapshot_fresh_defaults ignored .sil-bo6-preset-v4"
 
-# 7b. Non-destructive .sil-bo6-preset-v2 -> .sil-bo6-preset-v3 migration:
+# 7b. Non-destructive .sil-bo6-preset-v2 -> .sil-bo6-preset-v4 migration:
 #     exact old DLSSSharpness 0.800000 -> 0.000000 while custom user sharpness (0.350000) survives untouched!
 pfx_v2a="$tmp/prefix-v2-default"
 sp_v2a="$pfx_v2a/drive_c/users/player/Documents/Call of Duty/players"
@@ -702,9 +730,9 @@ DLSSSharpness@0;14317;40397 = 0.800000 // 0.000000 to 1.000000
 TextureQuality@0;61129;7764 = 0 // 0 to 3
 TXT
 bo6_tune_prefix "$pfx_v2a"
-grep -Fq 'DLSSSharpness@0;14317;40397 = 0.000000 ' "$sp_v2a/s.1.0.cod24.txt" || fail "v2->v3 did not migrate untouched DLSSSharpness 0.800000 -> 0.000000"
-grep -Fq 'TextureQuality@0;61129;7764 = 0 ' "$sp_v2a/s.1.0.cod24.txt" || fail "v2->v3 clobbered user TextureQuality=0"
-[ -f "$pfx_v2a/.sil-bo6-preset-v3" ] && [ ! -e "$pfx_v2a/.sil-bo6-preset-v2" ] || fail "v2->v3 stamp transition failed"
+grep -Fq 'DLSSSharpness@0;14317;40397 = 0.000000 ' "$sp_v2a/s.1.0.cod24.txt" || fail "v2->v4 did not migrate untouched DLSSSharpness 0.800000 -> 0.000000"
+grep -Fq 'TextureQuality@0;61129;7764 = 0 ' "$sp_v2a/s.1.0.cod24.txt" || fail "v2->v4 clobbered user TextureQuality=0"
+[ -f "$pfx_v2a/.sil-bo6-preset-v4" ] && [ ! -e "$pfx_v2a/.sil-bo6-preset-v2" ] || fail "v2->v4 stamp transition failed"
 
 pfx_v2b="$tmp/prefix-v2-custom"
 sp_v2b="$pfx_v2b/drive_c/users/player/Documents/Call of Duty/players"
@@ -715,9 +743,82 @@ ShaderQuality@0;19450 = Low // one of [Default, Medium, Low]
 DLSSSharpness@0;14317;40397 = 0.350000 // 0.000000 to 1.000000
 TXT
 bo6_tune_prefix "$pfx_v2b"
-grep -Fq 'DLSSSharpness@0;14317;40397 = 0.350000 ' "$sp_v2b/s.1.0.cod24.txt" || fail "v2->v3 clobbered custom DLSSSharpness=0.350000"
-[ -f "$pfx_v2b/.sil-bo6-preset-v3" ] && [ ! -e "$pfx_v2b/.sil-bo6-preset-v2" ] || fail "v2->v3 custom stamp transition failed"
-pass "non-destructive bo6-v1/v2 -> bo6-v3 migration (incl. exact DLSSSharpness 0.8->0.0 while preserving custom edits)"
+grep -Fq 'DLSSSharpness@0;14317;40397 = 0.350000 ' "$sp_v2b/s.1.0.cod24.txt" || fail "v2->v4 clobbered custom DLSSSharpness=0.350000"
+[ -f "$pfx_v2b/.sil-bo6-preset-v4" ] && [ ! -e "$pfx_v2b/.sil-bo6-preset-v2" ] || fail "v2->v4 custom stamp transition failed"
+
+# 7c. Non-destructive .sil-bo6-preset-v3 -> .sil-bo6-preset-v4 migration:
+#     hardens untouched T3/T4 (>16 GB) SSRQuality (Low/Normal/High -> Off), WaterCausticsMode -> Off,
+#     and DepthOfField -> false/Off ONCE while preserving custom user edits (both pre-existing and post-v4).
+MOCK_CPU="Apple M3 Max" MOCK_MEM=$((32*GB)) MOCK_PCORES=10 MOCK_GPU=30 bo6_plan_display
+MOCK_CPU="Apple M3 Max" bo6_graphics
+pfx_v3_t3="$tmp/prefix-v3-t3"
+sp_v3_t3="$pfx_v3_t3/drive_c/users/player/Documents/Call of Duty/players"
+mkdir -p "$sp_v3_t3"
+printf 'bo6-v3:M3:32g:30g:s420:t3:10p:w7:v0.680000\n' > "$pfx_v3_t3/.sil-bo6-preset-v3"
+cat > "$sp_v3_t3/s.1.0.cod24.txt" <<'TXT'
+ShaderQuality@0;19450 = Low // one of Default, Medium, Low
+SSRQuality@0;58437;11445 = Low // one of Off, Low, High
+WaterCausticsMode@0;41499;11445 = High Quality // one of Off, Low Quality, High Quality
+DepthOfField@0;57752;20945 = true
+TextureQuality@0;61129;7764 = 2 // 0 to 3
+TXT
+bo6_tune_prefix "$pfx_v3_t3"
+grep -Fq 'SSRQuality@0;58437;11445 = Off ' "$sp_v3_t3/s.1.0.cod24.txt" || fail "v3->v4 T3 did not harden SSRQuality Low -> Off"
+grep -Fq 'WaterCausticsMode@0;41499;11445 = Off ' "$sp_v3_t3/s.1.0.cod24.txt" || fail "v3->v4 T3 did not harden WaterCausticsMode -> Off"
+grep -Fxq 'DepthOfField@0;57752;20945 = false' "$sp_v3_t3/s.1.0.cod24.txt" || fail "v3->v4 T3 did not harden DepthOfField -> false"
+grep -Fq 'TextureQuality@0;61129;7764 = 2 ' "$sp_v3_t3/s.1.0.cod24.txt" || fail "v3->v4 T3 clobbered custom TextureQuality=2"
+[ -f "$pfx_v3_t3/.sil-bo6-preset-v4" ] && [ ! -e "$pfx_v3_t3/.sil-bo6-preset-v3" ] || fail "v3->v4 T3 stamp transition failed"
+
+# Post-v4 user edits to SSRQuality, WaterCausticsMode, and DepthOfField survive subsequent launches!
+sed -i '' 's/SSRQuality@0;58437;11445 = Off /SSRQuality@0;58437;11445 = Low /' "$sp_v3_t3/s.1.0.cod24.txt"
+sed -i '' 's/WaterCausticsMode@0;41499;11445 = Off /WaterCausticsMode@0;41499;11445 = Low Quality /' "$sp_v3_t3/s.1.0.cod24.txt"
+sed -i '' 's/DepthOfField@0;57752;20945 = false/DepthOfField@0;57752;20945 = true/' "$sp_v3_t3/s.1.0.cod24.txt"
+bo6_tune_prefix "$pfx_v3_t3"
+grep -Fq 'SSRQuality@0;58437;11445 = Low ' "$sp_v3_t3/s.1.0.cod24.txt" || fail "post-v4 user SSRQuality edit clobbered"
+grep -Fq 'WaterCausticsMode@0;41499;11445 = Low Quality ' "$sp_v3_t3/s.1.0.cod24.txt" || fail "post-v4 user WaterCausticsMode edit clobbered"
+grep -Fxq 'DepthOfField@0;57752;20945 = true' "$sp_v3_t3/s.1.0.cod24.txt" || fail "post-v4 user DepthOfField edit clobbered"
+
+# Tier 4 (M4 Max 64GB) v3 -> v4 hardens untouched SSRQuality High (real cod24 enum Off, Low, High) & Low Quality caustics & @1 DoF enum
+MOCK_CUR_RES="3840 2160 120" MOCK_CPU="Apple M4 Max" MOCK_MEM=$((64*GB)) MOCK_PCORES=12 MOCK_GPU=40 bo6_plan_display
+MOCK_CPU="Apple M4 Max" bo6_graphics
+pfx_v3_t4="$tmp/prefix-v3-t4"
+sp_v3_t4="$pfx_v3_t4/drive_c/users/player/Documents/Call of Duty/players"
+mkdir -p "$sp_v3_t4"
+printf 'bo6-v3:M4:64g:40g:s640:t4:12p:w8:v0.800000\n' > "$pfx_v3_t4/.sil-bo6-preset-v3"
+cat > "$sp_v3_t4/s.1.0.cod24.txt" <<'TXT'
+ShaderQuality@0;19450 = Low // one of Default, Medium, Low
+SSRQuality@0;58437;11445 = High // one of Off, Low, High
+WaterCausticsMode@0;41499;11445 = Low Quality // one of Off, Low Quality, High Quality
+DepthOfField@1;57752;20945 = On // one of [Off, On]
+TXT
+bo6_tune_prefix "$pfx_v3_t4"
+grep -Fq 'SSRQuality@0;58437;11445 = Off ' "$sp_v3_t4/s.1.0.cod24.txt" || fail "v3->v4 T4 did not harden SSRQuality High -> Off"
+grep -Fq 'WaterCausticsMode@0;41499;11445 = Off ' "$sp_v3_t4/s.1.0.cod24.txt" || fail "v3->v4 T4 did not harden WaterCausticsMode Low Quality -> Off"
+grep -Fq 'DepthOfField@1;57752;20945 = Off ' "$sp_v3_t4/s.1.0.cod24.txt" || fail "v3->v4 T4 did not harden DepthOfField@1 On -> Off"
+[ -f "$pfx_v3_t4/.sil-bo6-preset-v4" ] && [ ! -e "$pfx_v3_t4/.sil-bo6-preset-v3" ] || fail "v3->v4 T4 stamp transition failed"
+
+# Custom SSRQuality=High on T3 v3 prefix (diverged from v3 default Low) survives v3->v4 untouched!
+MOCK_CUR_RES="2560 1440 120" MOCK_CPU="Apple M3 Max" MOCK_MEM=$((32*GB)) MOCK_PCORES=10 MOCK_GPU=30 bo6_plan_display
+MOCK_CPU="Apple M3 Max" bo6_graphics
+pfx_v3_custom="$tmp/prefix-v3-custom-ssr"
+sp_v3_custom="$pfx_v3_custom/drive_c/users/player/Documents/Call of Duty/players"
+mkdir -p "$sp_v3_custom"
+printf 'bo6-v3:M3:32g:30g:s420:t3:10p:w7:v0.680000\n' > "$pfx_v3_custom/.sil-bo6-preset-v3"
+cat > "$sp_v3_custom/s.1.0.cod24.txt" <<'TXT'
+ShaderQuality@0;19450 = Low // one of Default, Medium, Low
+SSRQuality@0;58437;11445 = High // one of Off, Low, High
+WaterCausticsMode@0;41499;11445 = High Quality // one of Off, Low Quality, High Quality
+DepthOfField@0;57752;20945 = true
+TXT
+bo6_tune_prefix "$pfx_v3_custom"
+grep -Fq 'SSRQuality@0;58437;11445 = High ' "$sp_v3_custom/s.1.0.cod24.txt" || fail "v3->v4 clobbered custom T3 SSRQuality=High"
+grep -Fq 'WaterCausticsMode@0;41499;11445 = Off ' "$sp_v3_custom/s.1.0.cod24.txt" || fail "v3->v4 did not harden WaterCausticsMode on custom SSR prefix"
+grep -Fxq 'DepthOfField@0;57752;20945 = false' "$sp_v3_custom/s.1.0.cod24.txt" || fail "v3->v4 did not harden DepthOfField on custom SSR prefix"
+
+# Restore M1 Pro 16GB context for sections 8..9
+MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) MOCK_PCORES=8 MOCK_GPU=16 bo6_plan_display
+MOCK_CPU="Apple M1 Pro" bo6_graphics
+pass "non-destructive bo6-v1/v2/v3 -> bo6-v4 migration (incl. T3/T4 SSR=Off, WaterCaustics=Off, DepthOfField=false, DLSSSharpness 0.8->0.0, preserving custom edits)"
 
 # 8. Symlink safety: never modify symlinked config, Documents, or prefix
 outside="$tmp/outside.txt"

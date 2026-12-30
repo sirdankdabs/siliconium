@@ -788,6 +788,105 @@ bo7_sync_shadercache_dir() {   # <cod25_root> <gfx_backend>
   fi
 }
 
+# Keep cod25/shadercache/ppsod.dat synchronized with the active Metal 4
+# shaders.cache directory so OS/GPTK/IR-flag updates or cache clears never leave
+# a stale ppsod.dat that skips Main Menu shader preloading and causes cold
+# mid-match shader compile hitches.
+# CRITICAL: NEVER deletes or moves shipped cod25/shadercache/*.psolib files;
+# rotates ONLY ppsod.dat -> ppsod.dat.sil-prev.
+bo7_sync_shadercache() {   # <cod25_root> [log_file]
+  [ "${BO7_SYNC_SHADERCACHE:-${SIL_SYNC_SHADERCACHE:-1}}" != "0" ] || return 0
+  local croot=${1:-${cod25_root:-}} log_file=${2:-}
+  local sc_dir="" ppsod="" prev_ppsod="" marker="" prev_suffix=""
+  local cache_root="" mtl_sc="" d stage_bin="" ver_bin="" stage_sz=0 ver_mt=0 ppsod_mt=0 reason=""
+  [ -n "$croot" ] && [ -d "$croot" ] && [ ! -L "$croot" ] || return 0
+  [ -n "${DIRHELPER_USER_DIR_SUFFIX:-}" ] || return 0
+
+  sc_dir="$croot/shadercache"
+  ppsod="$sc_dir/ppsod.dat"
+  prev_ppsod="$sc_dir/ppsod.dat.sil-prev"
+  marker="$sc_dir/.sil-metal-cache-suffix"
+
+  [ ! -L "$sc_dir" ] && [ ! -L "$ppsod" ] && [ ! -L "$prev_ppsod" ] && [ ! -L "$marker" ] || return 0
+  [ -d "$sc_dir" ] || return 0
+
+  if [ ! -f "$ppsod" ]; then
+    if [ -w "$sc_dir" ]; then
+      printf '%s\n' "$DIRHELPER_USER_DIR_SUFFIX" > "$marker" 2>/dev/null || true
+    fi
+    return 0
+  fi
+
+  if [ -n "${SIL_DARWIN_CACHE_DIR:-}" ]; then
+    cache_root="$SIL_DARWIN_CACHE_DIR"
+  else
+    cache_root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
+  fi
+  cache_root=${cache_root%/}
+  [[ "$cache_root" = /* ]] && [ ! -L "$cache_root" ] && [ -d "$cache_root" ] || return 0
+
+  if [ -f "$marker" ]; then
+    prev_suffix=$(tr -d '\r\n' < "$marker" 2>/dev/null || true)
+  fi
+
+  if [ "${D3DM_MTL4:-1}" = "1" ]; then
+    mtl_sc="$cache_root/$DIRHELPER_USER_DIR_SUFFIX/d3dm/cod25-cod.exe/shaders.cache"
+    if [ -d "$mtl_sc" ] && [ ! -L "$mtl_sc" ]; then
+      for d in "$mtl_sc"/MTLGPUFamily* "$mtl_sc"; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        if [ -z "$stage_bin" ] && [ -f "$d/stage_cache.bin" ] && [ ! -L "$d/stage_cache.bin" ]; then
+          stage_bin="$d/stage_cache.bin"
+        fi
+        if [ -z "$ver_bin" ] && [ -f "$d/version.bin" ] && [ ! -L "$d/version.bin" ]; then
+          ver_bin="$d/version.bin"
+        fi
+      done
+    fi
+  fi
+
+  if [ -n "$prev_suffix" ] && [ "$prev_suffix" != "$DIRHELPER_USER_DIR_SUFFIX" ]; then
+    reason="Metal cache profile changed"
+  elif [ "${D3DM_MTL4:-1}" = "1" ]; then
+    if [ -z "$stage_bin" ]; then
+      reason="Metal 4 shader cache is empty"
+    else
+      stage_sz=$(/usr/bin/stat -f '%z' "$stage_bin" 2>/dev/null || echo 0)
+      case "$stage_sz" in ''|*[!0-9]*) stage_sz=0 ;; esac
+      if [ "$stage_sz" -lt 1048576 ]; then
+        reason="Metal 4 shader cache is incomplete"
+      elif [ -n "$ver_bin" ]; then
+        ver_mt=$(/usr/bin/stat -f '%m' "$ver_bin" 2>/dev/null || echo 0)
+        ppsod_mt=$(/usr/bin/stat -f '%m' "$ppsod" 2>/dev/null || echo 0)
+        case "$ver_mt" in ''|*[!0-9]*) ver_mt=0 ;; esac
+        case "$ppsod_mt" in ''|*[!0-9]*) ppsod_mt=0 ;; esac
+        if [ "$ver_mt" -gt "$ppsod_mt" ] && [ "$ppsod_mt" -gt 0 ]; then
+          reason="Metal 4 shader cache was recreated after ppsod.dat"
+        fi
+      fi
+    fi
+  fi
+
+  if [ -z "$reason" ]; then
+    if [ -w "$sc_dir" ] && [ "$prev_suffix" != "$DIRHELPER_USER_DIR_SUFFIX" ]; then
+      printf '%s\n' "$DIRHELPER_USER_DIR_SUFFIX" > "$marker" 2>/dev/null || true
+    fi
+    return 0
+  fi
+
+  [ -w "$sc_dir" ] || return 0
+  if [ -e "$prev_ppsod" ] && [ ! -f "$prev_ppsod" ]; then
+    return 0
+  fi
+  if /bin/mv -f "$ppsod" "$prev_ppsod" 2>/dev/null; then
+    printf '%s\n' "$DIRHELPER_USER_DIR_SUFFIX" > "$marker" 2>/dev/null || true
+    step "Synced Black Ops 7 shader cache (${reason}) - allow Main Menu shader preloading to reach 100% for smooth match transitions."
+    if [ -n "$log_file" ] && [ ! -L "$log_file" ]; then
+      printf '%s NOTE: Synced BO7 shadercache (%s -> %s); stashed stale ppsod.dat in ppsod.dat.sil-prev (preserved *.psolib)\n' \
+        "$(date +%FT%T)" "$reason" "$DIRHELPER_USER_DIR_SUFFIX" >> "$log_file" 2>/dev/null || true
+    fi
+  fi
+}
+
 # Apply each engine's initial preset once. On a different Mac, update only
 # hardware-dependent values that still match the previous Mac's defaults.
 bo7_tune_profiles() {
@@ -2227,14 +2326,23 @@ REG
 
   # 8. Export Apple GPTK 4 (Metal 4 + MetalFX Temporal) + D3DMetal IR safety defaults
   #    + persistent per-config Metal shader cache + macOS Game Mode.
-  #    - D3DM_BOUNDS_CHECK=1 avoids OOB GPU corruption/faults across all Apple Silicon GPUs.
-  #    - On M2+ (Apple8+, matching D3DMCompiler's 0x3f0 IRCompilerEnableShaderDetection=1
-  #      threshold), keep Apple's NaN/Inf guards on by default to prevent black-character
-  #      lighting artifacts and shader faults; M1 (Apple7) keeps spill defaults (0).
+  #    - D3DM_BOUNDS_CHECK=1 (CS-only SIL_BC_STAGE_MASK=0x100) avoids OOB Compute GPU
+  #      corruption/faults while avoiding Graphics stage bounds-check overhead.
+  #    - Universal M1-M5+ HDR/water/fire NaN safety triad:
+  #      * D3DM_FORCE_RTZ_TEXWRITE=1 (HW RTZ on Apple7/8 M1-M2, SW F16 clamp on
+  #        Apple9/10 M3-M5+; stops FP16/R11G11B10F +Inf -> NaN bloom/water/fire
+  #        explosions; override via BO7_D3DM_FORCE_RTZ_TEXWRITE=0|1|off or
+  #        D3DM_FORCE_RTZ_TEXWRITE=0|1 with .rtz0/.rtz1 cache isolation).
+  #      * D3DM_SAMPLE_NAN_TO_ZERO=1 + D3DM_FLUSH_POS_INF_TO_NAN=1 on ALL M1-M5+,
+  #        preserving Apple's mandatory full-stage sample-NaN zeroing on M1-M4
+  #        and M5+ HW guard (SIL_SAMPLE_NAN_STAGE_MASK unset by default; opt-in
+  #        override via BO7_SAMPLE_NAN_STAGE_MASK / SIL_SAMPLE_NAN_STAGE_MASK
+  #        with .snm<hex> cache isolation).
+  #      * D3DM_SUPPORT_RGB32_TYPED_BUFFERS=1 (prevents 1/3-stride typed-buffer
+  #        corruption; override via BO7_D3DM_RGB32_TYPED_BUFFERS=0|1 with
+  #        .rgb0/.rgb1 cache isolation).
   #    - Keep the three experimental LLVM/AIR overrides unset by default (opt-in via BO7_*=1)
   #      because AGX3 hoisting/reassociation can miscompile lighting shaders on newer GPUs.
-  local nan_default="0"
-  [ "$chip_gen" -ge 2 ] && nan_default="1"
   export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal
   export CX_APPLEGPTK_LIBD3DSHARED_PATH="$bo7_crossarch_engine/lib/external/libd3dshared.dylib"
   export D3DM_EXE_OVERRIDE="${BO7_D3DM_EXE_OVERRIDE:-KronosBO7-native-poc}"
@@ -2243,13 +2351,26 @@ REG
   export D3DM_ENABLE_METALFX="$ca_mfx"
   export D3DM_NVNGX_PATH="C:\\windows\\system32"
   export D3DM_BOUNDS_CHECK="${BO7_D3DM_BOUNDS_CHECK:-1}"
-  export D3DM_SAMPLE_NAN_TO_ZERO="${BO7_D3DM_SAMPLE_NAN_TO_ZERO:-$nan_default}"
-  export D3DM_FLUSH_POS_INF_TO_NAN="${BO7_D3DM_FLUSH_POS_INF_TO_NAN:-$nan_default}"
+  local nan_default="1"
+  case "${BO7_D3DM_SAMPLE_NAN_TO_ZERO:-}" in
+    0|1) export D3DM_SAMPLE_NAN_TO_ZERO="$BO7_D3DM_SAMPLE_NAN_TO_ZERO" ;;
+    *)   export D3DM_SAMPLE_NAN_TO_ZERO="$nan_default" ;;
+  esac
+  case "${BO7_D3DM_FLUSH_POS_INF_TO_NAN:-}" in
+    0|1) export D3DM_FLUSH_POS_INF_TO_NAN="$BO7_D3DM_FLUSH_POS_INF_TO_NAN" ;;
+    *)   export D3DM_FLUSH_POS_INF_TO_NAN="$nan_default" ;;
+  esac
   export D3DM_POSITION_INVARIANCE="${BO7_D3DM_POSITION_INVARIANCE:-0}"
-  local bo7_rgb32="${BO7_D3DM_RGB32_TYPED_BUFFERS:-${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-0}}"
+  local bo7_rgb32="${BO7_D3DM_RGB32_TYPED_BUFFERS:-${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-1}}"
   case "$bo7_rgb32" in
     0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$bo7_rgb32" ;;
-    *)   export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="0" ;;
+    *)   export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="1" ;;
+  esac
+  local bo7_rtz="${BO7_D3DM_FORCE_RTZ_TEXWRITE:-${D3DM_FORCE_RTZ_TEXWRITE:-1}}"
+  case "$bo7_rtz" in
+    0|1) export D3DM_FORCE_RTZ_TEXWRITE="$bo7_rtz" ;;
+    off|OFF|unset|UNSET) unset D3DM_FORCE_RTZ_TEXWRITE ;;
+    *)   export D3DM_FORCE_RTZ_TEXWRITE="1" ;;
   esac
   # Keep Apple IR defaults (MIN_LOD_CLAMP=1, UNALIGNED_TYPED=1, REDUCE_SINCOS=1) unset by
   # default to avoid unclamped mip-0 water/SSR/caustics sampling and typed-buffer/trig corruption;
@@ -2260,7 +2381,7 @@ REG
     *)   unset D3DM_MIN_LOD_CLAMP ;;
   esac
   local m4_opt_dylib="${kit:+${kit}/payload/dx12/libdx12-metal4-opt-arm64.dylib}"
-  local eff_m4_opt=0 eff_stage_bc=0 eff_sbm_tag="" eff_rm="" eff_vram_cap=""
+  local eff_m4_opt=0 eff_stage_bc=0 eff_sbm_tag="" eff_snm_tag="" eff_rm="" eff_vram_cap=""
   if [ "${BO7_METAL4_OPT:-1}" != "0" ] && [ "${SIL_METAL4_OPT:-1}" != "0" ] &&
      [ -n "$m4_opt_dylib" ] && [ -f "$m4_opt_dylib" ]; then
     eff_m4_opt=1
@@ -2296,6 +2417,20 @@ REG
     else
       unset SIL_BC_STAGE_MASK
     fi
+    local raw_snm="${BO7_SAMPLE_NAN_STAGE_MASK:-${SIL_SAMPLE_NAN_STAGE_MASK:-}}"
+    case "$raw_snm" in
+      ""|off|OFF|unset|UNSET|auto|AUTO|disabled|DISABLED)
+        unset SIL_SAMPLE_NAN_STAGE_MASK
+        ;;
+      *)
+        export SIL_SAMPLE_NAN_STAGE_MASK="$raw_snm"
+        if declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
+          eff_snm_tag=$(sil_dx12_norm_mask "$SIL_SAMPLE_NAN_STAGE_MASK" stage3)
+        else
+          eff_snm_tag=$(printf '%s' "${SIL_SAMPLE_NAN_STAGE_MASK#0[xX]}" | LC_ALL=C /usr/bin/tr 'A-Z,+| ' 'a-z____' | LC_ALL=C /usr/bin/tr -cd 'a-z0-9_' | /usr/bin/cut -c1-16)
+        fi
+        ;;
+    esac
     if [ "$D3DM_ENABLE_METALFX" = "1" ]; then
       local raw_rm="${BO7_MTLFX_REACTIVE_MODE:-${SIL_MTLFX_REACTIVE_MODE:-0}}"
       case "$raw_rm" in
@@ -2343,7 +2478,7 @@ REG
         ;;
     esac
   else
-    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS SIL_IR_FLUSH_FRAG_NAN
+    unset SIL_BC_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS SIL_IR_FLUSH_FRAG_NAN
   fi
   if [ "${BO7_AIR_DISCARD_NORETURN:-0}" != 0 ]; then export AIR_DISCARD_FRAGMENT_NORETURN="$BO7_AIR_DISCARD_NORETURN"; else unset AIR_DISCARD_FRAGMENT_NORETURN; fi
   if [ "${BO7_METALFE_REASSOCIATE:-0}" != 0 ]; then export METALFE_EARLY_REASSOCIATE="$BO7_METALFE_REASSOCIATE"; else unset METALFE_EARLY_REASSOCIATE; fi
@@ -2357,6 +2492,9 @@ REG
   fi
   if [ "$D3DM_FLUSH_POS_INF_TO_NAN" != "0" ]; then
     ca_cache_tag="${ca_cache_tag}.fnan1"
+  fi
+  if [ -n "$eff_snm_tag" ]; then
+    ca_cache_tag="${ca_cache_tag}.snm${eff_snm_tag}"
   fi
   if [ "$D3DM_POSITION_INVARIANCE" != "0" ]; then
     ca_cache_tag="${ca_cache_tag}.pi1"
@@ -2373,16 +2511,10 @@ REG
   if [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
     ca_cache_tag="${ca_cache_tag}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
   fi
+  case "${D3DM_FORCE_RTZ_TEXWRITE:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.rtz${D3DM_FORCE_RTZ_TEXWRITE}" ;; esac
   case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
   case "${D3DM_LOD_BIAS:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.ldb${D3DM_LOD_BIAS}" ;; esac
   if [ "$eff_m4_opt" = "1" ]; then
-    if [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}" ]; then
-      local eff_snm_tag=""
-      if declare -F sil_dx12_norm_mask >/dev/null 2>&1; then
-        eff_snm_tag=$(sil_dx12_norm_mask "$SIL_SAMPLE_NAN_STAGE_MASK" stage3)
-      fi
-      [ -n "$eff_snm_tag" ] && ca_cache_tag="${ca_cache_tag}.snm${eff_snm_tag}"
-    fi
     case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
     case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac
     case "${SIL_IR_FLOAT_TO_UNORM:-}" in 0|1) ca_cache_tag="${ca_cache_tag}.ftu${SIL_IR_FLOAT_TO_UNORM}" ;; esac
@@ -2503,13 +2635,14 @@ REG
   fi
   local mtl_ver=3
   [ "$D3DM_MTL4" = 1 ] && mtl_ver=4
-  printf '%s\n' "--- $(date) Black Ops 7 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} + DLSS_FG=${ca_dlss_fg} + Bridgeplay=${fg_label}] dir=$bo7_dir cod25=$cod25_root res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} ffn=${SIL_IR_FLUSH_FRAG_NAN:-def} ov=${D3DM_EXE_OVERRIDE} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} drawables=${WINE_METAL_MAX_DRAWABLES} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} rm=${eff_rm:-off} vram_cap=${eff_vram_cap:-off}${ctrl_summary:+ ${ctrl_summary}} cache=${DIRHELPER_USER_DIR_SUFFIX} launcher=${use_launcher}" >> "$bo7_log"
+  printf '%s\n' "--- $(date) Black Ops 7 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} + DLSS_FG=${ca_dlss_fg} + Bridgeplay=${fg_label}] dir=$bo7_dir cod25=$cod25_root res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} snm=${SIL_SAMPLE_NAN_STAGE_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-1} rtz=${D3DM_FORCE_RTZ_TEXWRITE:-def} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} ffn=${SIL_IR_FLUSH_FRAG_NAN:-def} ov=${D3DM_EXE_OVERRIDE} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} drawables=${WINE_METAL_MAX_DRAWABLES} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} rm=${eff_rm:-off} vram_cap=${eff_vram_cap:-off}${ctrl_summary:+ ${ctrl_summary}} cache=${DIRHELPER_USER_DIR_SUFFIX} launcher=${use_launcher}" >> "$bo7_log"
   printf 'session log: %s\n' "$session_log" >> "$bo7_log"
   case "${BO7_ENGINE:-auto}" in
     auto|crossarch|arm64|'') ;;
     *) printf '%s NOTE: Ignoring deprecated BO7_ENGINE=%s (Black Ops 7 is CrossArchitecture-only on macOS 27+).\n' "$(date +%FT%T)" "$BO7_ENGINE" >> "$bo7_log" ;;
   esac
 
+  bo7_sync_shadercache "$cod25_root" "$bo7_log"
   bo7_snapshot_fresh_defaults "$bo7_crossarch_prefix" "$$" &
   local rc=0 bo7_attempt=1
   : > "$session_log"

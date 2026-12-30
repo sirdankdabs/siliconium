@@ -224,10 +224,16 @@ launch)
 stop)
   "$WINESERVER" -k 2> /dev/null
   "$WINESERVER" -w 2> /dev/null
-  for _pid in $(pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe' 2>/dev/null || true); do
-    _cwd=$(lsof -a -p "$_pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
-    case "$_cwd/" in "$WINEPREFIX/"*) kill -KILL "$_pid" 2>/dev/null || true ;; esac
-  done
+  if [ -n "${WINEPREFIX:-}" ] && [ -d "$WINEPREFIX" ] && [ ! -L "$WINEPREFIX" ]; then
+    _pfx_real=$(cd -P -- "$WINEPREFIX" 2>/dev/null && pwd -P) || _pfx_real="$WINEPREFIX"
+    _pfx_real=${_pfx_real%/}
+    if [ -n "$_pfx_real" ] && [ "$_pfx_real" != "/" ]; then
+      for _pid in $(/usr/bin/pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe|explorer\.exe|services\.exe|svchost\.exe|rpcss\.exe|conhost\.exe' 2>/dev/null || true); do
+        _cwd=$(/usr/sbin/lsof -a -p "$_pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1 || true)
+        case "$_cwd/" in "$_pfx_real/"*) kill -KILL "$_pid" 2>/dev/null || true ;; esac
+      done
+    fi
+  fi
   true
   ;;
 *)

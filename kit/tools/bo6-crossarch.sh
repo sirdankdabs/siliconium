@@ -291,18 +291,26 @@ bo6_norm_mask() {   # <raw_val> [mode: stage|stage3|sbm|compat]
 }
 
 bo6_graphics() {
-  local os_major cpu_brand gen fast_ir=0 bc_def=1 nan_def=0 drawables=3 cache_tag os_build=""
-  local rgb32="" m4_opt_dylib="" eff_stage_bc=0 eff_sbm_tag="" raw_rm="" raw_ffn=""
-  local mem_bytes="" gfx_mem_gb="" raw_vram_mb="" vram_is_auto=0
+  local os_major cpu_brand gen fast_ir=0 bc_def=1 nan_def=1 rgb32_def=1 rtz_def=1 drawables=3 cache_tag os_build=""
+  local rgb32="" rtz="" m4_opt_dylib="" eff_stage_bc=0 eff_sbm_tag="" raw_rm="" raw_ffn="" raw_snm=""
+  local mem_bytes="" gfx_mem_gb="" raw_vram_mb="" vram_is_auto=0 rgb32_is_auto=0
   local eng="${bo6_ca_engine:-${engine:-${home:-}/cache/bo6-crossarch-engine}}"
   local gdir="${bo6_gptk4_dir:-${gptk:-${home:-}/cache/gptk4}}"
   if [ -n "${bo6_auto_vram_mb:-}" ] && [ "${SIL_VRAM_BUDGET_MB:-}" = "$bo6_auto_vram_mb" ]; then
     unset SIL_VRAM_BUDGET_MB
   fi
+  if [ -n "${bo6_auto_rgb32:-}" ] && [ "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" = "$bo6_auto_rgb32" ]; then
+    unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS
+  fi
+  if [ -n "${bo6_auto_rtz:-}" ] && [ "${D3DM_FORCE_RTZ_TEXWRITE:-}" = "$bo6_auto_rtz" ]; then
+    unset D3DM_FORCE_RTZ_TEXWRITE
+  fi
   bo6_eff_m4opt=0
   bo6_eff_rm=""
   bo6_eff_vram_cap=""
   bo6_auto_vram_mb=""
+  bo6_auto_rgb32=""
+  bo6_auto_rtz=""
 
   os_major=$(bo6_macos_major)
   if [ "$os_major" -lt 27 ]; then
@@ -340,13 +348,13 @@ bo6_graphics() {
     fast_ir=1
     bc_def=0
     nan_def=0
+    rgb32_def=0
+    rtz_def=0
   else
     bc_def=1
-    if [ "$gen" -ge 2 ]; then
-      nan_def=1
-    else
-      nan_def=0
-    fi
+    nan_def=1
+    rgb32_def=1
+    rtz_def=1
   fi
 
   case "${BO6_D3DM_BOUNDS_CHECK:-}" in
@@ -365,17 +373,60 @@ bo6_graphics() {
     0|1) export D3DM_POSITION_INVARIANCE="$BO6_D3DM_POSITION_INVARIANCE" ;;
     *)   export D3DM_POSITION_INVARIANCE=0 ;;
   esac
-  # Default D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0 (eliminates Metal RGB32 typed-buffer
-  # swizzle overhead on Metal 4; opt back in via BO6_D3DM_RGB32_TYPED_BUFFERS=1).
-  rgb32="${BO6_D3DM_RGB32_TYPED_BUFFERS:-${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-0}}"
+  # Default D3DM_SUPPORT_RGB32_TYPED_BUFFERS=1 across M1-M5+ (avoids silent
+  # 1/3-stride RGB32 typed-buffer corruption; override via BO6_D3DM_RGB32_TYPED_BUFFERS=0|1).
+  if [ -n "${BO6_D3DM_RGB32_TYPED_BUFFERS:-}" ]; then
+    rgb32="$BO6_D3DM_RGB32_TYPED_BUFFERS"
+  elif [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
+    rgb32="$D3DM_SUPPORT_RGB32_TYPED_BUFFERS"
+  else
+    rgb32="$rgb32_def"
+    rgb32_is_auto=1
+  fi
   case "$rgb32" in
-    0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$rgb32" ;;
-    *)   export D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0 ;;
+    0|1)
+      export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$rgb32"
+      [ "$rgb32_is_auto" = "1" ] && bo6_auto_rgb32="$rgb32"
+      ;;
+    *)
+      export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$rgb32_def"
+      bo6_auto_rgb32="$rgb32_def"
+      ;;
+  esac
+  # Default D3DM_FORCE_RTZ_TEXWRITE=1 across all Apple Silicon chips (M1-M5+;
+  # HW RTZ on Apple7/8 M1-M2, SW F16 clamp on Apple9/10 M3-M5) to stop HDR
+  # FP16/R11G11B10F +Inf -> NaN bloom/water/fire explosions; opt-out via
+  # BO6_D3DM_FORCE_RTZ_TEXWRITE=0|off (or BO6_D3DM_FAST_IR=1) with .rtz0/.rtz1 cache isolation.
+  if [ -n "${BO6_D3DM_FORCE_RTZ_TEXWRITE:-}" ]; then
+    rtz="$BO6_D3DM_FORCE_RTZ_TEXWRITE"
+  elif [ -n "${D3DM_FORCE_RTZ_TEXWRITE:-}" ]; then
+    rtz="$D3DM_FORCE_RTZ_TEXWRITE"
+  else
+    rtz=""
+  fi
+  case "$rtz" in
+    0|1)
+      export D3DM_FORCE_RTZ_TEXWRITE="$rtz"
+      ;;
+    off|OFF|unset|UNSET)
+      unset D3DM_FORCE_RTZ_TEXWRITE
+      ;;
+    *)
+      if [ "$rtz_def" = "1" ]; then
+        export D3DM_FORCE_RTZ_TEXWRITE=1
+        bo6_auto_rtz=1
+      else
+        unset D3DM_FORCE_RTZ_TEXWRITE
+      fi
+      ;;
   esac
 
   # Shared Metal 4 optimizer interposer (libdx12-metal4-opt-arm64.dylib):
   #   - Per-stage D3DM_BOUNDS_CHECK (SIL_BC_STAGE_MASK=0x100 = Compute-only bc=1,
   #     Graphics bc=0; opt-out BO6_STAGE_BC=0 / SIL_STAGE_BC=0 / BO6_METAL4_OPT=0).
+  #   - Per-stage D3DM_SAMPLE_NAN_TO_ZERO override (SIL_SAMPLE_NAN_STAGE_MASK unset by default
+  #     to preserve Apple full-stage sample-NaN zeroing on M1-M4 and M5+ HW guard; opt-in via
+  #     BO6_SAMPLE_NAN_STAGE_MASK=<mask> with .snm<hex> cache isolation).
   #   - MetalFX reactiveMaskMode=0 (opt-out BO6_MTLFX_REACTIVE_MODE=2|off).
   m4_opt_dylib="${kit:+${kit}/payload/dx12/libdx12-metal4-opt-arm64.dylib}"
   if [ "${BO6_METAL4_OPT:-1}" != "0" ] && [ "${SIL_METAL4_OPT:-1}" != "0" ] &&
@@ -394,6 +445,15 @@ bo6_graphics() {
     else
       unset SIL_BC_STAGE_MASK
     fi
+    raw_snm="${BO6_SAMPLE_NAN_STAGE_MASK:-${SIL_SAMPLE_NAN_STAGE_MASK:-}}"
+    case "$raw_snm" in
+      ""|off|OFF|unset|UNSET|auto|AUTO|disabled|DISABLED)
+        unset SIL_SAMPLE_NAN_STAGE_MASK
+        ;;
+      *)
+        export SIL_SAMPLE_NAN_STAGE_MASK="$raw_snm"
+        ;;
+    esac
     if [ "$D3DM_ENABLE_METALFX" = "1" ]; then
       raw_rm="${BO6_MTLFX_REACTIVE_MODE:-${SIL_MTLFX_REACTIVE_MODE:-0}}"
       case "$raw_rm" in
@@ -447,7 +507,7 @@ bo6_graphics() {
         ;;
     esac
   else
-    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB SIL_IR_FLUSH_FRAG_NAN
+    unset SIL_BC_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB SIL_IR_FLUSH_FRAG_NAN
   fi
 
   if [ -n "${BO6_D3DM_EXE_OVERRIDE:-}" ]; then
@@ -516,6 +576,7 @@ bo6_graphics() {
   if [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
     cache_tag="${cache_tag}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
   fi
+  case "${D3DM_FORCE_RTZ_TEXWRITE:-}" in 0|1) cache_tag="${cache_tag}.rtz${D3DM_FORCE_RTZ_TEXWRITE}" ;; esac
   case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) cache_tag="${cache_tag}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
   case "${D3DM_LOD_BIAS:-}" in 0|1) cache_tag="${cache_tag}.ldb${D3DM_LOD_BIAS}" ;; esac
   if [ "$bo6_eff_m4opt" = "1" ]; then
@@ -554,6 +615,136 @@ bo6_graphics() {
     cache_tag="${cache_tag}.os${os_build}"
   fi
   export DIRHELPER_USER_DIR_SUFFIX="${BO6_CACHE_SUFFIX:-io.siliconium.bo6.crossarch.${cache_tag}}"
+}
+
+# Keep IW9 game-side shadercache/ppsod.dat synchronized with the active Metal 4
+# shaders.cache directory so OS/GPTK/IR-flag updates or cache clears never leave
+# a stale ppsod.dat that makes BO6 skip Main Menu shader preloading and suffer
+# on-the-fly cold shader compilation stutters. Never deletes or moves shipped
+# *.psolib files: rotates ONLY ppsod.dat -> ppsod.dat.sil-prev.
+bo6_sync_shadercache() {   # [log_file]
+  [ "${BO6_SYNC_SHADERCACHE:-${SIL_SYNC_SHADERCACHE:-1}}" != "0" ] || return 0
+  local log_file=${1:-} cache_root="" mtl_sc="" d="" exe="" stage_bin="" ver_bin=""
+  local best_sz=-1 cur_sz=0 ver_mt=0 ppsod_mt=0 reason=""
+  local cand_root="" sc_dir="" ppsod="" prev_ppsod="" marker="" prev_suffix=""
+  local seen_dirs="|" dir_real="" t10_sub1="" t10_sub2="" extra_exe=""
+
+  [ -n "${DIRHELPER_USER_DIR_SUFFIX:-}" ] || return 0
+
+  if [ "${bo6_use_t10:-0}" = "1" ] && [ -n "${bo6_dir:-}" ] && [ -d "$bo6_dir" ] && [ ! -L "$bo6_dir" ]; then
+    t10_sub1="$bo6_dir/cod24"
+    t10_sub2="$bo6_dir/mp24"
+  fi
+
+  if [ -n "${SIL_DARWIN_CACHE_DIR:-}" ]; then
+    cache_root="$SIL_DARWIN_CACHE_DIR"
+  else
+    cache_root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
+  fi
+  cache_root=${cache_root%/}
+  [[ "$cache_root" = /* ]] && [ ! -L "$cache_root" ] && [ -d "$cache_root" ] || return 0
+
+  if [ "${D3DM_MTL4:-1}" = "1" ]; then
+    if [ "${bo6_use_t10:-0}" != "1" ] && [ -n "${bo6_exe_path:-}" ] && [ "${bo6_exe_path##*/}" != "sp24-cod.exe" ]; then
+      extra_exe="${bo6_exe_path##*/}"
+    fi
+    for exe in \
+      "$extra_exe" \
+      "sp24-cod.exe" \
+      $([ "${bo6_use_t10:-0}" = "1" ] && printf '%s\n' cod.exe cod-cod24.exe cod24-cod.exe mp24-cod.exe); do
+      [ -n "$exe" ] || continue
+      mtl_sc="$cache_root/$DIRHELPER_USER_DIR_SUFFIX/d3dm/$exe/shaders.cache"
+      [ -d "$mtl_sc" ] && [ ! -L "$mtl_sc" ] || continue
+      for d in "$mtl_sc"/MTLGPUFamily* "$mtl_sc"; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        if [ -f "$d/stage_cache.bin" ] && [ ! -L "$d/stage_cache.bin" ]; then
+          cur_sz=$(/usr/bin/stat -f '%z' "$d/stage_cache.bin" 2>/dev/null || echo 0)
+          case "$cur_sz" in ''|*[!0-9]*) cur_sz=0 ;; esac
+          if [ "$cur_sz" -gt "$best_sz" ]; then
+            best_sz="$cur_sz"
+            stage_bin="$d/stage_cache.bin"
+            if [ -f "$d/version.bin" ] && [ ! -L "$d/version.bin" ]; then
+              ver_bin="$d/version.bin"
+            else
+              ver_bin=""
+            fi
+          fi
+        elif [ -z "$ver_bin" ] && [ -f "$d/version.bin" ] && [ ! -L "$d/version.bin" ]; then
+          ver_bin="$d/version.bin"
+        fi
+      done
+    done
+  fi
+
+  for cand_root in "${sp24_dir:-}" "${bo6_dir:-}" "$t10_sub1" "$t10_sub2"; do
+    [ -n "$cand_root" ] && [ -d "$cand_root" ] && [ ! -L "$cand_root" ] || continue
+    sc_dir="$cand_root/shadercache"
+    [ -d "$sc_dir" ] && [ ! -L "$sc_dir" ] || continue
+    dir_real=$(cd -P -- "$sc_dir" 2>/dev/null && pwd -P) || continue
+    case "$seen_dirs" in
+      *"|${dir_real}|"*) continue ;;
+    esac
+    seen_dirs="${seen_dirs}${dir_real}|"
+
+    ppsod="$sc_dir/ppsod.dat"
+    prev_ppsod="$sc_dir/ppsod.dat.sil-prev"
+    marker="$sc_dir/.sil-metal-cache-suffix"
+
+    [ ! -L "$ppsod" ] && [ ! -L "$prev_ppsod" ] && [ ! -L "$marker" ] || continue
+
+    if [ ! -f "$ppsod" ]; then
+      if [ -w "$sc_dir" ]; then
+        printf '%s\n' "$DIRHELPER_USER_DIR_SUFFIX" > "$marker" 2>/dev/null || true
+      fi
+      continue
+    fi
+
+    prev_suffix=""
+    if [ -f "$marker" ]; then
+      prev_suffix=$(tr -d '\r\n' < "$marker" 2>/dev/null || true)
+    fi
+
+    reason=""
+    if [ -n "$prev_suffix" ] && [ "$prev_suffix" != "$DIRHELPER_USER_DIR_SUFFIX" ]; then
+      reason="Metal cache profile changed"
+    elif [ "${D3DM_MTL4:-1}" = "1" ]; then
+      if [ -z "$stage_bin" ]; then
+        reason="Metal 4 shader cache is empty"
+      elif [ "$best_sz" -lt 1048576 ]; then
+        reason="Metal 4 shader cache is incomplete"
+      elif [ -n "$ver_bin" ]; then
+        ver_mt=$(/usr/bin/stat -f '%m' "$ver_bin" 2>/dev/null || echo 0)
+        ppsod_mt=$(/usr/bin/stat -f '%m' "$ppsod" 2>/dev/null || echo 0)
+        case "$ver_mt" in ''|*[!0-9]*) ver_mt=0 ;; esac
+        case "$ppsod_mt" in ''|*[!0-9]*) ppsod_mt=0 ;; esac
+        if [ "$ver_mt" -gt "$ppsod_mt" ] && [ "$ppsod_mt" -gt 0 ]; then
+          reason="Metal 4 shader cache was recreated after ppsod.dat"
+        fi
+      fi
+    fi
+
+    if [ -z "$reason" ]; then
+      if [ -w "$sc_dir" ] && [ "$prev_suffix" != "$DIRHELPER_USER_DIR_SUFFIX" ]; then
+        printf '%s\n' "$DIRHELPER_USER_DIR_SUFFIX" > "$marker" 2>/dev/null || true
+      fi
+      continue
+    fi
+
+    [ -w "$sc_dir" ] || continue
+    if [ -e "$prev_ppsod" ] && [ ! -f "$prev_ppsod" ]; then
+      continue
+    fi
+    if /bin/mv -f "$ppsod" "$prev_ppsod" 2>/dev/null; then
+      printf '%s\n' "$DIRHELPER_USER_DIR_SUFFIX" > "$marker" 2>/dev/null || true
+      if declare -F step >/dev/null 2>&1; then
+        step "Synced Black Ops 6 shader cache (${reason}) - allow Main Menu shader preloading to reach 100% for smooth transitions."
+      fi
+      if [ -n "$log_file" ] && [ ! -L "$log_file" ]; then
+        printf '%s NOTE: Synced Black Ops 6 shadercache (%s -> %s); stashed stale ppsod.dat in ppsod.dat.sil-prev (preserved *.psolib)\n' \
+          "$(date +%FT%T)" "$reason" "$DIRHELPER_USER_DIR_SUFFIX" >> "$log_file" 2>/dev/null || true
+      fi
+    fi
+  done
 }
 
 bo6_controllers() {
@@ -714,8 +905,8 @@ bo6_stop_wineserver() {
     pfx_real=$(cd -P -- "$pfx" 2>/dev/null && pwd -P) || pfx_real="$pfx"
     pfx_real=${pfx_real%/}
     if [ -n "$pfx_real" ] && [ "$pfx_real" != "/" ]; then
-      for pid in $(/usr/bin/pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe' 2>/dev/null || true); do
-        cwd=$(/usr/sbin/lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+      for pid in $(/usr/bin/pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe|explorer\.exe|services\.exe|svchost\.exe|rpcss\.exe|conhost\.exe' 2>/dev/null || true); do
+        cwd=$(/usr/sbin/lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1 || true)
         case "$cwd/" in "$pfx_real/"*) kill -KILL "$pid" 2>/dev/null || true ;; esac
       done
     fi

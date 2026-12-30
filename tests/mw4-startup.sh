@@ -294,12 +294,14 @@ mw4_launch() {
   local target_res="1920 1080" chip_gen=1 mem_gb=16 gpu_cores=16 gpu_score=160 gpu_tier=1 pcores=8
   local drv_name="atvi-randgrid_sr_offline" win_rg='C:\mw4\Randgrid.sys' has_randgrid=1
   local D3DM_ENABLE_METALFX=1 D3DM_MTL4=1 D3DM_BOUNDS_CHECK=1 D3DM_SAMPLE_NAN_TO_ZERO=1 D3DM_FLUSH_POS_INF_TO_NAN=1
-  local D3DM_POSITION_INVARIANCE=1 D3DM_EXE_OVERRIDE=gotg.exe ca_dlss_fg=auto
+  local D3DM_POSITION_INVARIANCE=0 D3DM_EXE_OVERRIDE=MW4-native-opt ca_dlss_fg=auto
   local eff_reflex=1 eff_mic=0 WINE_METAL_MAX_DRAWABLES=3 mw4_psolib_count=18
   local ctrl_summary="ctrl=ok" DIRHELPER_USER_DIR_SUFFIX="io.siliconium.mw4.test"
   local launch_args=("tok") mw4_dyld="" game_debug="-all" exe_rel='sp26\sp26-cod.exe'
   local wine_bin="/usr/bin/true" WINESERVER="/usr/bin/true" prompts_bin="/nonexistent"
   local mw4_ca_prefix="$TMPDIR_TEST/pfx"
+  local chip_family="Apple7" mw4_retina_mode=0 use_bo6_ca=0 mw4_ca_abi="" eff_oodle=1 eff_bink_jit=1 eff_vram_cap=6144
+  local eff_reflex_jit=0 eff_reflex_metal_tap=0 mw4_sc_drv_host=0
   mw4_cancelled=0 wine_pid="" prompts_pid=""
 HDR
   sed -n '/^  local attempt=1 rc=0 launch_epoch=0 session_log=""$/,/^}$/p' "$kit/mw4.sh"
@@ -383,3 +385,99 @@ mw4_wait_for_game "$child" "$log" 4 > "$tmp/progress" || rc=$?
 child=""
 test "$rc" = 134
 echo 'PASS MW4 sticky blank-line fault and pre-Metal CrossArch rc=134 retry'
+
+# Verify mw4_stop_wineserver + sil_ca_reap_orphan_winedevices reap orphaned
+# C:\windows\system32\explorer.exe /desktop (plus services/svchost/rpcss/conhost)
+# strictly scoped to the target prefix (including the no-wineserver fast-path),
+# while preserving identical sibling-prefix processes and rejecting symlinks and "/".
+(
+  unset -f sleep ps wait 2>/dev/null || true
+  mw4_reap_pids=()
+  cleanup_mw4_reap() {
+    local p
+    for p in ${mw4_reap_pids[@]+"${mw4_reap_pids[@]}"}; do
+      kill -KILL "$p" 2>/dev/null || true
+    done
+  }
+  trap cleanup_mw4_reap EXIT
+  . "$kit/tools/crossarch-engine.sh"
+  sed -n '/^mw4_stop_wineserver() {/,/^}$/p' "$kit/mw4.sh" > "$tmp/mw4-stop-ws.sh"
+  test -s "$tmp/mw4-stop-ws.sh"
+  . "$tmp/mw4-stop-ws.sh"
+
+  pfx_a="$tmp/mw4-reap-a"
+  pfx_b="$tmp/mw4-reap-b"
+  ws_eng="$tmp/mw4-eng/bin"
+  ws_log="$tmp/mw4-ws-calls.log"
+  mkdir -p "$pfx_a/drive_c/windows/system32" "$pfx_b/drive_c/windows/system32" "$ws_eng"
+  ln -s "$pfx_b" "$tmp/mw4-reap-link"
+  cat > "$ws_eng/wineserver" <<'WS'
+#!/bin/bash
+printf '%s\n' "$*" >> "$MW4_TEST_WS_LOG"
+exit 0
+WS
+  chmod +x "$ws_eng/wineserver"
+  : > "$ws_log"
+  export MW4_TEST_WS_LOG="$ws_log"
+
+  (cd "$pfx_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\explorer.exe' '/desktop') &
+  mw4_exp_a=$!; mw4_reap_pids+=("$mw4_exp_a")
+  (cd "$pfx_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\services.exe') &
+  mw4_svc_a=$!; mw4_reap_pids+=("$mw4_svc_a")
+  (cd "$pfx_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\svchost.exe') &
+  mw4_svh_a=$!; mw4_reap_pids+=("$mw4_svh_a")
+  (cd "$pfx_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\rpcss.exe') &
+  mw4_rpc_a=$!; mw4_reap_pids+=("$mw4_rpc_a")
+  (cd "$pfx_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\conhost.exe') &
+  mw4_con_a=$!; mw4_reap_pids+=("$mw4_con_a")
+  (cd "$pfx_b/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\explorer.exe' '/desktop') &
+  mw4_exp_b=$!; mw4_reap_pids+=("$mw4_exp_b")
+  sleep 0.25
+
+  # Case 1: Deterministic no-wineserver fast-path (immune to any unrelated host wineserver):
+  # reaps target prefix explorer.exe /desktop and Wine daemons directly without spawning
+  # wineserver -k/-w, while sparing sibling prefix, symlink, and "/".
+  (
+    sed "s#/usr/bin/pgrep -ix 'wineserver'#false#g" "$tmp/mw4-stop-ws.sh" > "$tmp/mw4-stop-ws-nows.sh"
+    grep -Fq 'if ! false >/dev/null 2>&1; then' "$tmp/mw4-stop-ws-nows.sh"
+    . "$tmp/mw4-stop-ws-nows.sh"
+    WINEPREFIX="$pfx_a" mw4_stop_wineserver "$ws_eng/wineserver"
+    WINEPREFIX="$tmp/mw4-reap-link" mw4_stop_wineserver "$ws_eng/wineserver"
+    WINEPREFIX="/" mw4_stop_wineserver "$ws_eng/wineserver"
+  )
+  sleep 0.15
+  for p in "$mw4_exp_a" "$mw4_svc_a" "$mw4_svh_a" "$mw4_rpc_a" "$mw4_con_a"; do
+    if kill -0 "$p" 2>/dev/null; then die "mw4_stop_wineserver no-wineserver fast-path failed to reap target orphan pid=$p"; fi
+  done
+  kill -0 "$mw4_exp_b" 2>/dev/null || die "mw4_stop_wineserver killed sibling prefix explorer.exe /desktop!"
+  test ! -s "$ws_log" || die "mw4_stop_wineserver unnecessarily invoked wineserver when none was running: $(cat "$ws_log")"
+
+  # Case 2: Cold-start fast-path when neither wineserver nor any Wine daemon exists:
+  # skips both wineserver and sil_ca_reap_orphan_winedevices.
+  (
+    sed "s#/usr/bin/pgrep -ix 'wineserver'#false#g; s#/usr/bin/pgrep -if '[^']*'#false#g" "$tmp/mw4-stop-ws.sh" > "$tmp/mw4-stop-ws-cold.sh"
+    grep -Fq 'if ! false >/dev/null 2>&1; then' "$tmp/mw4-stop-ws-cold.sh"
+    grep -Fq 'if false >/dev/null 2>&1; then' "$tmp/mw4-stop-ws-cold.sh"
+    . "$tmp/mw4-stop-ws-cold.sh"
+    reap_called=0
+    sil_ca_reap_orphan_winedevices() { reap_called=1; }
+    WINEPREFIX="$pfx_a" mw4_stop_wineserver "$ws_eng/wineserver"
+    test "$reap_called" -eq 0
+  )
+  test ! -s "$ws_log"
+
+  # Case 3: Unmodified real mw4_stop_wineserver end-to-end against real pgrep + lsof.
+  (cd "$pfx_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\explorer.exe' '/desktop') &
+  mw4_exp_a2=$!; mw4_reap_pids+=("$mw4_exp_a2")
+  sleep 0.25
+  WINEPREFIX="$pfx_a" mw4_stop_wineserver "$ws_eng/wineserver"
+  WINEPREFIX="$tmp/mw4-reap-link" mw4_stop_wineserver "$ws_eng/wineserver"
+  WINEPREFIX="/" mw4_stop_wineserver "$ws_eng/wineserver"
+  sleep 0.15
+  if kill -0 "$mw4_exp_a2" 2>/dev/null; then die "mw4_stop_wineserver failed to reap target explorer.exe /desktop"; fi
+  kill -0 "$mw4_exp_b" 2>/dev/null || die "mw4_stop_wineserver killed sibling prefix explorer.exe /desktop!"
+
+  kill -KILL "$mw4_exp_b" 2>/dev/null || true
+  wait "$mw4_exp_a" "$mw4_svc_a" "$mw4_svh_a" "$mw4_rpc_a" "$mw4_con_a" "$mw4_exp_a2" "$mw4_exp_b" 2>/dev/null || true
+)
+echo 'PASS MW4 mw4_stop_wineserver reaps orphaned explorer.exe /desktop and Wine daemons (including no-wineserver fast-path) strictly scoped to target prefix'

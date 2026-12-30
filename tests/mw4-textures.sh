@@ -264,6 +264,8 @@ my $good_md5  = md5_hex($good_body);
 my $bad_body  = 'BADPAYLOAD123456';
 my $side_body = 'SILICONIUM_SIDE_FILE_DATA';
 my $side_md5  = md5_hex($side_body);
+my $prefixed_side_body = 'PREFIXED_TR_SIDE_PAYLOAD';
+my $prefixed_side_md5  = md5_hex($prefixed_side_body);
 
 $SIG{TERM} = sub { exit 0 };
 $SIG{INT}  = sub { exit 0 };
@@ -297,6 +299,14 @@ while (my $cli = $srv->accept()) {
               . "Connection: close\r\n\r\n";
       print {$cli} $hdr;
       print {$cli} $side_body if $method eq 'GET';
+    } elsif ($path eq '/pc/iw9_3/23/tr/0123456789abcdef0123456789abcdef/00000000000000ab_00000010_1') {
+      my $hdr = "HTTP/1.1 200 OK\r\n"
+              . "Content-Length: " . length($prefixed_side_body) . "\r\n"
+              . "ETag: \"$prefixed_side_md5\"\r\n"
+              . "x-amz-meta-cod-key: feedfacecafebeef\r\n"
+              . "Connection: close\r\n\r\n";
+      print {$cli} $hdr;
+      print {$cli} $prefixed_side_body if $method eq 'GET';
     } elsif ($path eq '/pc/iw9_3/23/cd/00000000000000cd_00000010_0') {
       # Intentionally wrong MD5 ETag to verify proxy rejects & NEVER caches corrupt payloads
       my $hdr = "HTTP/1.1 200 OK\r\n"
@@ -414,6 +424,7 @@ sub assert_eq {
 my $good_body = '0123456789ABCDEF';
 my $good_md5  = md5_hex($good_body);
 my $side_body = 'SILICONIUM_SIDE_FILE_DATA';
+my $prefixed_side_body = 'PREFIXED_TR_SIDE_PAYLOAD';
 my $mirror_body = 'MIRRORCHUNK12345';
 my $mirror_md5  = md5_hex($mirror_body);
 
@@ -452,14 +463,24 @@ if ($phase eq 'online') {
   ($c, $h, $b) = req('GET', '/pc/iw9_3/23/ab/00000000000000ab_00000010_0', { Range => 'bytes=100-200' });
   assert_eq($c, '416', 'Invalid Range 416');
 
-  # Side file GET -> 200 + cached
+  # Side file GET -> 200 + cached (both root /tr/ and sp26-cod.exe /pc/iw9_3/23/tr/ forms)
   ($c, $h, $b) = req('GET', '/tr/0123456789abcdef0123456789abcdef/test.bin');
   assert_eq($c, '200', 'GET side file status');
   assert_eq($b, $side_body, 'GET side file body');
   assert_eq($h->{'x-amz-meta-custom'}, 'sideval', 'GET side file meta');
 
+  ($c, $h, $b) = req('GET', '/pc/iw9_3/23/tr/0123456789abcdef0123456789abcdef/00000000000000ab_00000010_1');
+  assert_eq($c, '200', 'GET prefixed /pc/iw9_3/23/tr/ side file status');
+  assert_eq($b, $prefixed_side_body, 'GET prefixed /pc/iw9_3/23/tr/ side file body');
+  assert_eq($h->{'x-amz-meta-cod-key'}, 'feedfacecafebeef', 'GET prefixed /pc/iw9_3/23/tr/ cod-key');
+
   # (e) Path traversal -> 404
-  for my $bad_path ('/pc/iw9_3/../../etc/passwd', '/tr/0123456789abcdef0123456789abcdef/../../etc/passwd', '/etc/passwd') {
+  for my $bad_path (
+    '/pc/iw9_3/../../etc/passwd',
+    '/tr/0123456789abcdef0123456789abcdef/../../etc/passwd',
+    '/pc/iw9_3/23/tr/0123456789abcdef0123456789abcdef/../../etc/passwd',
+    '/etc/passwd'
+  ) {
     ($c, $h, $b) = req('GET', $bad_path);
     assert_eq($c, '404', "path traversal rejected ($bad_path)");
   }
@@ -478,6 +499,48 @@ if ($phase eq 'online') {
   ($c, $h, $b) = req('GET', '/tr/0123456789abcdef0123456789abcdef/test.bin');
   assert_eq($c, '200', 'offline replay side status');
   assert_eq($b, $side_body, 'offline replay side body');
+
+  ($c, $h, $b) = req('GET', '/pc/iw9_3/23/tr/0123456789abcdef0123456789abcdef/00000000000000ab_00000010_1');
+  assert_eq($c, '200', 'offline replay prefixed /pc/iw9_3/23/tr/ status');
+  assert_eq($b, $prefixed_side_body, 'offline replay prefixed /pc/iw9_3/23/tr/ body');
+  assert_eq($h->{'x-amz-meta-cod-key'}, 'feedfacecafebeef', 'offline replay prefixed /pc/iw9_3/23/tr/ cod-key');
+
+  # Verify keep-alive supports > 128 requests (1024) on a single persistent TCP socket
+  # and emits Connection: close on the final (1024th) response before closing the socket.
+  {
+    my $ks = IO::Socket::INET->new(
+      PeerAddr => '127.0.0.1',
+      PeerPort => $port,
+      Proto    => 'tcp',
+      Timeout  => 10,
+    ) or die "keep-alive connect failed: $!";
+    binmode($ks, ':raw');
+    my $ka_max = 1024;
+    for my $i (1 .. $ka_max) {
+      print {$ks} "HEAD /pc/iw9_3/23/ab/00000000000000ab_00000010_0 HTTP/1.1\r\n"
+                . "Host: cod-assets.cdn.callofduty.com\r\n"
+                . "Connection: keep-alive\r\n\r\n"
+        or die "keep-alive write failed at req #$i: $!";
+      my $hraw = '';
+      while (my $line = <$ks>) {
+        $hraw .= $line;
+        last if $line eq "\r\n";
+      }
+      die "keep-alive empty/EOF response at req #$i" unless $hraw =~ /^HTTP\/1\.1 200 /;
+      my ($conn) = ($hraw =~ /^Connection:\s*(\S+)/mi);
+      $conn = lc($conn // '');
+      if ($i < $ka_max) {
+        assert_eq($conn, 'keep-alive', "keep-alive header at req #$i");
+      } else {
+        assert_eq($conn, 'close', "final keep-alive req #$i must emit Connection: close");
+      }
+    }
+    my $eof_buf = '';
+    my $n = sysread($ks, $eof_buf, 16);
+    die "expected clean EOF after final Connection: close response (got n=" . ($n // 'undef') . ")"
+      if defined($n) && $n > 0;
+    close $ks;
+  }
 
   # Corrupt chunk must still fail (never cached!)
   ($c, $h, $b) = req('GET', '/pc/iw9_3/23/cd/00000000000000cd_00000010_0');
@@ -506,9 +569,11 @@ wait "$mock_pid" 2>/dev/null || true
 
 /usr/bin/perl "$tmp/http-check.pl" offline "$proxy_port"
 
-# Confirm upstream was hit only ONCE for the cached chunk (deduplicated across HEAD, Range, and offline replay!)
+# Confirm upstream was hit only ONCE for the cached chunk and ONCE for the prefixed /pc/iw9_3/23/tr/ side file
 ab_hits=$(grep -c '/pc/iw9_3/23/ab/00000000000000ab_00000010_0' "$mock_hits_log" || true)
 [ "$ab_hits" -eq 1 ] || fail "expected exactly 1 upstream fetch for cached chunk (got $ab_hits)"
+tr_hits=$(grep -c '/pc/iw9_3/23/tr/0123456789abcdef0123456789abcdef/00000000000000ab_00000010_1' "$mock_hits_log" || true)
+[ "$tr_hits" -eq 1 ] || fail "expected exactly 1 upstream fetch for prefixed /pc/iw9_3/23/tr/ side file (got $tr_hits)"
 
 # Stop proxy cleanly with SIGTERM
 kill -TERM "$proxy_pid" 2>/dev/null || true
@@ -896,8 +961,8 @@ sub assert_eq {
   die "ASSERT FAILED ($m): got=[$g] want=[$w]\n" unless defined($g) && $g eq $w;
 }
 
-# 1. Default MW4_HD_TEXTURES=off keeps HTTPStreamUsageLimit=true + 1024/2048/4096 and exact v7 defaults
-for my $case ([8, '1024', '2', 'Maximum Performance'], [16, '2048', '1', 'Maximum Performance'], [36, '4096', '0', 'Maximum Quality']) {
+# 1. Default MW4_HD_TEXTURES=off keeps HTTPStreamUsageLimit=true + 1024/2048/4096 and exact v9 defaults
+for my $case ([8, '1024', '2', 'Maximum Performance'], [16, '2048', '1', 'Balanced'], [36, '4096', '0', 'Maximum Quality']) {
   my ($ram, $exp_mb, $exp_tex, $exp_dlss) = @$case;
   my $tier = $ram >= 36 ? 3 : 1;
   my $score = $ram >= 36 ? 560 : ($ram >= 16 ? 160 : 80);
@@ -954,8 +1019,8 @@ for my $case ([8, '1024', '2', 'Maximum Performance'], [16, '2048', '1', 'Maximu
   run_tune({ MW4_UPSCALING_QUALITY => 'Native Resolution', MW4_TEXTURE_QUALITY => 'auto' },
            $pfx2, 1920, 1080, 16, 16, 8, 1, 1, 1, 0, 'auto', 1, 160);
   my $kv2 = parse_kv(read_file("$pfx2/drive_c/users/player/AppData/Local/Activision/Call of Duty/players/s.1.0.cod26.txt"));
-  assert_eq($kv2->{'DLSSPerfModeMP@0'}, 'Maximum Performance', 'MetalFX=0 preserves default DLSSPerfModeMP');
-  assert_eq($kv2->{'TextureQuality@0'}, '1', 'auto preserves 16 GB v7 TextureQuality=1');
+  assert_eq($kv2->{'DLSSPerfModeMP@0'}, 'Balanced', 'MetalFX=0 preserves default T1b DLSSPerfModeMP');
+  assert_eq($kv2->{'TextureQuality@0'}, '1', 'auto preserves 16 GB v9 TextureQuality=1');
 }
 
 # 4. MW4_RES Auto re-sync: explicit 2560 1440 -> revert to "" re-syncs back to planned 1920x1080
@@ -1152,5 +1217,199 @@ test -f "$un_sil/cache/mw4-hd-textures/objects/ab/chunk.bin" || fail "uninstall.
 grep -qx "OWN_MW4_DIR=$un_game" "$un_sil/settings.conf" || fail "uninstall.sh mw4 forgot OWN_MW4_DIR"
 ! grep -q '^MW4_HD_TEXTURES=' "$un_sil/settings.conf" || fail "uninstall.sh mw4 did not reset MW4_HD_TEXTURES"
 echo "PASS uninstall.sh mw4 cleans tracked xpak_cache symlink, restores Goldberg backup, resets MW4_* settings, and preserves OWN_MW4_DIR + cache/mw4-hd-textures"
+
+# ==============================================================================
+# LAYER 4: Swift Model & Diagnostics (SteamRIP empty xpak_cache, MW4_RES native/4K,
+#          MW4EffectiveResolution, MW4ProfileTextureDiagnostics)
+# ==============================================================================
+echo "==> Layer 4: Swift MW4TexturesInspection, MW4Graphics (native/4K), MW4EffectiveResolution & Profile Diagnostics"
+
+steamrip_game="$tmp/steamrip-empty-xpak"
+mkdir -p "$steamrip_game/xpak_cache" "$steamrip_game/sp26"
+# Simulate SteamRIP's 32 empty KAPI header stubs (557056 B each) + 0-byte cache_0_2.xpakdata + xpak_settings.bin
+for idx in 0 1 2 3; do
+  dd if=/dev/zero of="$steamrip_game/xpak_cache/cache_${idx}_2.xpak" bs=1024 count=544 >/dev/null 2>&1
+done
+: > "$steamrip_game/xpak_cache/cache_0_2.xpakdata"
+dd if=/dev/zero of="$steamrip_game/xpak_cache/xpak_settings.bin" bs=1024 count=32 >/dev/null 2>&1
+steamrip_inspect_json=$("$helper_bin" inspect --game-dir "$steamrip_game" --cache-dir "$syn_cache")
+
+real_xpak_game="$tmp/real-populated-xpak"
+mkdir -p "$real_xpak_game/xpak_cache" "$real_xpak_game/sp26"
+dd if=/dev/zero of="$real_xpak_game/xpak_cache/cache_0_2.xpak" bs=1024 count=16 >/dev/null 2>&1
+dd if=/dev/zero of="$real_xpak_game/xpak_cache/cache_0_2.xpakdata" bs=1024 count=4 >/dev/null 2>&1
+real_inspect_json=$("$helper_bin" inspect --game-dir "$real_xpak_game" --cache-dir "$syn_cache")
+
+diag_prefix="$tmp/mw4-profile-prefix"
+diag_players="$diag_prefix/drive_c/users/player/AppData/Local/Activision/Call of Duty/players"
+mkdir -p "$diag_players/76561198000000001"
+cat > "$diag_players/s.1.0.cod26.txt" <<'TXT'
+TextureQuality@0;61129;7764 = 3 // 0 to 3
+TextureFilter@0;63279;8284 = aniso 4x
+WorldStreamingQuality@0;6770;11445 = Low
+TXT
+cat > "$diag_players/76561198000000001/g.cod26.1.0.l.txt" <<'TXT'
+HTTPStreamLimitMBytes@0;29045;7764 = 2048
+HTTPStreamUsageLimit@0;57752;48403 = true
+TXT
+
+cat > "$tmp/mw4-swift-check.swift" <<'SWIFT'
+import Foundation
+
+@main
+struct MW4SwiftCheck {
+    static func main() throws {
+        let args = CommandLine.arguments
+        precondition(args.count == 6, "expected 5 arguments")
+        let steamripDir = args[1]
+        let steamripJSON = Data(args[2].utf8)
+        let realDir = args[3]
+        let realJSON = Data(args[4].utf8)
+        let diagPrefix = URL(fileURLWithPath: args[5])
+
+        // 1. SteamRIP empty 0-byte .xpakdata + KAPI headers MUST NOT trigger hasRealNonEmptyXpakCache
+        let steamripInsp = try JSONDecoder().decode(MW4TexturesInspection.self, from: steamripJSON)
+            .withMeasuredXpakPayload(inGameDir: steamripDir)
+        precondition(steamripInsp.xpakCacheExists, "expected xpakCacheExists=true")
+        precondition(steamripInsp.xpakCacheBytes > 0, "expected non-zero header stub bytes")
+        precondition(steamripInsp.xpakDataPayloadBytes == 0, "expected 0 payload bytes for SteamRIP empty stubs")
+        precondition(!steamripInsp.hasRealNonEmptyXpakCache, "SteamRIP empty stubs must NOT block xpak_cache linking")
+
+        // 2. Real populated .xpakdata (>0 bytes) MUST trigger hasRealNonEmptyXpakCache
+        let realInsp = try JSONDecoder().decode(MW4TexturesInspection.self, from: realJSON)
+            .withMeasuredXpakPayload(inGameDir: realDir)
+        precondition(realInsp.xpakDataPayloadBytes == 4096, "expected 4096 payload bytes")
+        precondition(realInsp.hasRealNonEmptyXpakCache, "real populated xpak_cache must remain protected")
+
+        // 3. MW4_RES=native and MW4_RES="3840 2160" Swift settings/model support
+        precondition(MW4Graphics.presetResolutionValues.contains("3840 2160"), "missing 4K preset")
+        precondition(MW4Graphics.presetResolutionValues.contains("native"), "missing native Retina preset")
+        var settings: [String: String] = ["MW4_RES": "native"]
+        var g = MW4Graphics(settings)
+        precondition(g.resolution == "native", "MW4_RES=native did not load")
+        var outNative: [String: String] = [:]
+        g.save(to: &outNative)
+        precondition(outNative["MW4_RES"] == "native", "MW4_RES=native did not save")
+
+        settings["MW4_RES"] = "3840 2160"
+        g = MW4Graphics(settings)
+        precondition(g.resolution == "3840 2160", "MW4_RES=3840 2160 did not load")
+        var out4K: [String: String] = [:]
+        g.save(to: &out4K)
+        precondition(out4K["MW4_RES"] == "3840 2160", "MW4_RES=3840 2160 did not save")
+
+        // 4. MW4EffectiveResolution math (M4 Pro 20c Tier 2 + 4K HiDPI + 14" Retina + Native SMAA)
+        let m4Pro = MW4HardwareProfile(memoryGB: 48, gpuCores: 20, chipGen: 4)
+        precondition(m4Pro.gpuScore == 320 && m4Pro.gpuTier == 2, "M4 Pro 20c tier mismatch")
+
+        let auto4K = MW4EffectiveResolution.compute(
+            resolutionSetting: "",
+            metalFX: "auto",
+            upscalingQuality: .auto,
+            desktopPointWidth: 1920,
+            desktopPointHeight: 1080,
+            desktopPixelWidth: 3840,
+            desktopPixelHeight: 2160,
+            hardware: m4Pro
+        )
+        precondition(auto4K.outputWidth == 2560 && auto4K.outputHeight == 1440, "Auto 4K HiDPI output mismatch")
+        precondition(auto4K.internalWidth == 1707 && auto4K.internalHeight == 960, "Auto 4K HiDPI internal mismatch")
+        precondition(auto4K.scalePercent == 67, "Auto M4 Pro should default to 67% MetalFX Quality")
+        precondition(auto4K.summaryLine == "Output: 2560 x 1440 -> Internal render: 1707 x 960 (67% MetalFX Quality)",
+                     "unexpected summaryLine: \(auto4K.summaryLine)")
+
+        let retinaNative = MW4EffectiveResolution.compute(
+            resolutionSetting: "native",
+            metalFX: "1",
+            upscalingQuality: .nativeResolution,
+            desktopPointWidth: 1512,
+            desktopPointHeight: 982,
+            desktopPixelWidth: 3024,
+            desktopPixelHeight: 1964,
+            hardware: m4Pro
+        )
+        precondition(retinaNative.outputWidth == 3024 && retinaNative.outputHeight == 1964, "Retina native output mismatch")
+        precondition(retinaNative.internalWidth == 3024 && retinaNative.internalHeight == 1964, "Retina native internal mismatch")
+        precondition(retinaNative.summaryLine == "Output: 3024 x 1964 (Retina) -> Internal render: 3024 x 1964 (100% Native)",
+                     "unexpected Retina summaryLine: \(retinaNative.summaryLine)")
+
+        let smaa4K = MW4EffectiveResolution.compute(
+            resolutionSetting: "3840 2160",
+            metalFX: "0",
+            upscalingQuality: .auto,
+            desktopPointWidth: 1920,
+            desktopPointHeight: 1080,
+            desktopPixelWidth: 3840,
+            desktopPixelHeight: 2160,
+            hardware: m4Pro
+        )
+        precondition(smaa4K.outputWidth == 3840 && smaa4K.outputHeight == 2160, "4K SMAA output mismatch")
+        precondition(smaa4K.internalWidth == 3840 && smaa4K.internalHeight == 2160 && smaa4K.scalePercent == 100,
+                     "4K SMAA must be 100% internal scale")
+
+        // M1 Pro 16GB T1b -> Balanced + 14" Retina MBP Automatic 1920x1246 (aspect-preserving); M4 Pro T2 -> 2560x1662; M5 Pro 20c -> T2 Maximum Quality
+        let m1Pro = MW4HardwareProfile(memoryGB: 16, gpuCores: 16, chipGen: 1)
+        precondition(m1Pro.gpuScore == 160 && m1Pro.gpuTier == 1, "M1 Pro 16c tier mismatch")
+        let autoM1Retina = MW4EffectiveResolution.compute(
+            resolutionSetting: "",
+            metalFX: "auto",
+            upscalingQuality: .auto,
+            desktopPointWidth: 1512,
+            desktopPointHeight: 982,
+            desktopPixelWidth: 3024,
+            desktopPixelHeight: 1964,
+            hardware: m1Pro
+        )
+        precondition(autoM1Retina.outputWidth == 1920 && autoM1Retina.outputHeight == 1246, "M1 Pro 14\" Retina Auto output mismatch")
+        precondition(autoM1Retina.scalePercent == 58 && autoM1Retina.modeLabel == "MetalFX Balanced", "M1 Pro 16GB should default to Balanced")
+
+        let autoM4Retina = MW4EffectiveResolution.compute(
+            resolutionSetting: "",
+            metalFX: "auto",
+            upscalingQuality: .auto,
+            desktopPointWidth: 1512,
+            desktopPointHeight: 982,
+            desktopPixelWidth: 3024,
+            desktopPixelHeight: 1964,
+            hardware: m4Pro
+        )
+        precondition(autoM4Retina.outputWidth == 2560 && autoM4Retina.outputHeight == 1662, "M4 Pro 14\" Retina Auto output mismatch")
+        precondition(autoM4Retina.scalePercent == 67 && autoM4Retina.modeLabel == "MetalFX Quality", "M4 Pro should default to Maximum Quality")
+
+        let m5Pro = MW4HardwareProfile(memoryGB: 24, gpuCores: 20, chipGen: MW4HardwareProfile.parseChipGen(from: "Apple M5 Pro"))
+        precondition(m5Pro.chipGen == 5 && m5Pro.gpuWeight == 19 && m5Pro.gpuScore == 380 && m5Pro.gpuTier == 2, "M5 Pro 20c scoring mismatch")
+        let autoM5Pro = MW4EffectiveResolution.compute(
+            resolutionSetting: "NATIVE",
+            metalFX: "auto",
+            upscalingQuality: .auto,
+            desktopPointWidth: 1920,
+            desktopPointHeight: 1080,
+            desktopPixelWidth: 3840,
+            desktopPixelHeight: 2160,
+            hardware: m5Pro
+        )
+        precondition(autoM5Pro.outputWidth == 3840 && autoM5Pro.outputHeight == 2160 && autoM5Pro.outputTag == "Retina", "case-insensitive NATIVE mismatch")
+        precondition(autoM5Pro.scalePercent == 67 && autoM5Pro.modeLabel == "MetalFX Quality", "M5 Pro should default to Maximum Quality")
+
+        // 5. MW4ProfileTextureDiagnostics reads TextureQuality & HTTPStreamUsageLimit safely
+        let prof = MW4ProfileTextureDiagnostics.inspectProfile(prefixDir: diagPrefix)
+        precondition(prof.graphicsConfigFound && prof.textureQualityRaw == 3 && prof.isLowTextureQuality,
+                     "expected TextureQuality=3 detection")
+        precondition(prof.audioConfigFound && prof.httpStreamUsageLimit == true && prof.httpStreamLimitMB == 2048,
+                     "expected HTTPStreamUsageLimit=true (2048 MB) detection")
+    }
+}
+SWIFT
+
+swiftc -O -target arm64-apple-macosx15.0 \
+  "$root/app/Sources/Siliconium/GameCatalog.swift" \
+  "$root/app/Sources/Siliconium/IW8GraphicsConfig.swift" \
+  "$tmp/mw4-swift-check.swift" \
+  -o "$tmp/mw4-swift-check"
+"$tmp/mw4-swift-check" \
+  "$steamrip_game" "$steamrip_inspect_json" \
+  "$real_xpak_game" "$real_inspect_json" \
+  "$diag_prefix"
+echo "PASS Swift MW4TexturesInspection (SteamRIP empty xpak_cache guard), MW4_RES native/4K round-trip, MW4EffectiveResolution & MW4ProfileTextureDiagnostics"
 
 echo "ALL MW4 HIGH-RES TEXTURES TESTS PASSED"

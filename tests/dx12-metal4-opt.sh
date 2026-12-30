@@ -1189,9 +1189,10 @@ echo "27.3"
 EOF
 chmod +x "$a2_bin/sysctl" "$a2_bin/ioreg" "$a2_bin/sw_vers"
 
-# BO7 CrossArch: Wave A2 reverted to Apple defaults (<unset>) + SIL_IR_FLUSH_FRAG_NAN=1 default (.ffn1); opt-in overrides isolated
-sed -n '/^  local nan_default="0"$/,/^  if \[ "\$fg_mode" != "0" \]/p' "$kit/bo7-kronos.sh" |
-  awk '/^  local nan_default="0"$/ { seen++ } seen == 2' | sed '$d' > "$tmp/bo7-a2-env.sh"
+# BO7 CrossArch: Metal 4 safety triad (rtz=1, rgb=1, full-stage nan=1,1, snm=<unset>) + SIL_IR_FLUSH_FRAG_NAN=1 default (.ffn1); opt-in overrides isolated
+sed -n '/^bo7_launch_crossarch() {/,/^}/p' "$kit/bo7-kronos.sh" |
+  sed -n '/^  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal$/,/^  if \[ "\$fg_mode" != "0" \]/p' |
+  sed '$d' > "$tmp/bo7-a2-env.sh"
 test -s "$tmp/bo7-a2-env.sh"
 
 run_bo7_a2() {
@@ -1208,15 +1209,15 @@ run_bo7_a2() {
   '
 }
 test "$(run_bo7_a2 BO7_OS_BUILD=26C62)" = \
-  "<unset>/<unset>/<unset>/1/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ffn1.os26C62"
+  "<unset>/<unset>/<unset>/1/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.ffn1.os26C62"
 test "$(run_bo7_a2 BO7_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
-  "0/0/0/1/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.ffn1.os26C62"
+  "0/0/0/1/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.mlc0.uat0.rsc0.ffn1.os26C62"
 test "$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_IR_FLUSH_FRAG_NAN=0 D3DM_LOD_BIAS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)" = \
-  "<unset>/<unset>/<unset>/0/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.ldb0.ftu0.ffn0.cm200.os26C62"
+  "<unset>/<unset>/<unset>/0/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.ldb0.ftu0.ffn0.cm200.os26C62"
 test "$(run_bo7_a2 BO7_OS_BUILD=26C62 BO7_IR_FLUSH_FRAG_NAN=off)" = \
-  "<unset>/<unset>/<unset>/<unset>/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.rgb0.os26C62"
+  "<unset>/<unset>/<unset>/<unset>/io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62"
 
-# Cold War: default untouched (no mlc/uat/rsc), isolated when env-overridden, SIL_IR_* gated on COLDWAR_METAL4_OPT!=0
+# Cold War: default untouched (no mlc/uat/rsc/snm), isolated when env-overridden, SIL_IR_* gated on COLDWAR_METAL4_OPT!=0
 run_cw_a2() {
   env -i PATH="$a2_bin:/usr/bin:/bin" "$@" /bin/bash -eu -c '
     kit="'"$a2_kit"'" home="'"$tmp"'" gptk="'"$tmp/no-gptk"'"
@@ -1226,19 +1227,19 @@ run_cw_a2() {
       "${SIL_IR_REDUCE_SINCOS-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
   '
 }
-test "$(run_cw_a2)" = "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.os26C62"
+test "$(run_cw_a2)" = "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62"
 test "$(run_cw_a2 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
-  "0/0/0/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
+  "0/0/0/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1.mlc0.uat0.rsc0.os26C62"
 test "$(run_cw_a2 D3DM_LOD_BIAS=0 SIL_IR_FLOAT_TO_UNORM=0 SIL_IR_COMPAT_CLEAR_MASK=0x200)" = \
-  "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.ldb0.ftu0.cm200.os26C62"
+  "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1.ldb0.ftu0.cm200.os26C62"
 test "$(run_cw_a2 SIL_IR_FLUSH_FRAG_NAN=0)" = \
-  "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.ffn0.os26C62"
+  "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1.ffn0.os26C62"
 test "$(run_cw_a2 SIL_IR_FLOAT_TO_UNORM=0 COLDWAR_IR_FLUSH_FRAG_NAN=1)" = \
-  "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.rgb0.ftu0.ffn1.os26C62"
+  "<unset>/<unset>/<unset>/io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1.ftu0.ffn1.os26C62"
 test "$(run_cw_a2 COLDWAR_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_FLUSH_FRAG_NAN=1)" = \
-  "0/0/<unset>/io.siliconium.coldwar.crossarch.mtl1.rgb0.mlc0.os26C62"
+  "0/0/<unset>/io.siliconium.coldwar.crossarch.mtl1.snan1.fnan1.rgb1.rtz1.mlc0.os26C62"
 
-# BO6: default untouched, isolated when env-overridden
+# BO6: default untouched (no mlc/uat/rsc/snm), isolated when env-overridden
 run_bo6_a2() {
   env -i PATH="$a2_bin:/usr/bin:/bin" "$@" /bin/bash -eu -c '
     kit="'"$a2_kit"'" home="'"$tmp"'" bo6_gptk4_dir="'"$tmp/no-gptk"'"
@@ -1248,15 +1249,15 @@ run_bo6_a2() {
       "${SIL_IR_REDUCE_SINCOS-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
   '
 }
-test "$(run_bo6_a2)" = "<unset>/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.os26C62"
+test "$(run_bo6_a2)" = "<unset>/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62"
 test "$(run_bo6_a2 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
-  "0/0/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.mlc0.uat0.rsc0.os26C62"
+  "0/0/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.mlc0.uat0.rsc0.os26C62"
 test "$(run_bo6_a2 SIL_IR_FLUSH_FRAG_NAN=0)" = \
-  "<unset>/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.ffn0.os26C62"
+  "<unset>/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.ffn0.os26C62"
 test "$(run_bo6_a2 SIL_IR_FLOAT_TO_UNORM=0 BO6_IR_FLUSH_FRAG_NAN=1)" = \
-  "<unset>/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.ftu0.ffn1.os26C62"
+  "<unset>/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.ftu0.ffn1.os26C62"
 test "$(run_bo6_a2 BO6_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_FLUSH_FRAG_NAN=1)" = \
-  "0/0/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.rgb0.mlc0.os26C62"
+  "0/0/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.snan1.fnan1.rgb1.rtz1.mlc0.os26C62"
 
 # MW19 & IW8-Mod CrossArch: MW19 defaults sbm=0x100 + VRAM cap + rm=0 (Wave A2 IR knobs opt-in)
 sed -n '/^mw19_crossarch_metal() {/,/^}/p' "$kit/mw19.sh" > "$tmp/mw19-a2.sh"
@@ -1337,7 +1338,9 @@ test "$(iw8_vram_check mem_gb=16 IW8MOD_VRAM_BUDGET_MB=0)" = "sbc=1 vram=<unset>
 test "$(iw8_vram_check mem_gb=16 IW8MOD_STAGE_BC=0 IW8MOD_IR_COHERENT_MASK=off IW8MOD_MTLFX_REACTIVE_MODE=off)" = "sbc=0 vram=6144 mask=<unset> coh=<unset> rm=<unset>"
 test "$(iw8_vram_check mem_gb=16 IW8MOD_METAL4_OPT=0)" = "sbc=<unset> vram=<unset> mask=<unset> coh=<unset> rm=<unset>"
 
-# MW4 CrossArch: Wave A2 reverted to Apple defaults (<unset>) + opt-in overrides (.mlc/.uat/.rsc/.ffn) & MW4_METAL4_OPT=0
+# MW4 CrossArch: M1 (chip_gen=1) defaults to SIL_SAMPLE_NAN_STAGE_MASK=0x100 (.snm100) while M2-M5+
+# leave snm unset (full-stage nan=1,1 on M2-M4, Apple native HW off on M5+), with CS-only sbm100,
+# opt-in coh unset, rgb1, rtz1, ffn1, MW4-native-opt, MW4_CAP_FIX forwarding, and MW4_METAL4_OPT=0 fail-closed to gotg.exe
 sed -n '/^  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal$/,/^  export DIRHELPER_USER_DIR_SUFFIX=/p' "$kit/mw4.sh" > "$tmp/mw4-a2-env.sh"
 test -s "$tmp/mw4-a2-env.sh"
 mkdir -p "$a2_kit/payload/mw4"
@@ -1345,27 +1348,49 @@ mkdir -p "$a2_kit/payload/mw4"
 run_mw4_a2() {
   env -i PATH="$a2_bin:/usr/bin:/bin" "$@" /bin/bash -eu -c '
     . "'"$kit/tools/dx12-common.sh"'"
-    chip_gen=1 mem_gb=16 gpu_tier=1 ca_mtl4=1 ca_mfx=1 ca_dlss_fg=auto gptk4_ver=D3DMetal-4.0b4
+    chip_gen="${TEST_CHIP_GEN:-1}" mem_gb=16 gpu_tier=1 ca_mtl4=1 ca_mfx=1 ca_dlss_fg=auto gptk4_ver=D3DMetal-4.0b4
     mw4_ca_engine=/tmp/eng kit="'"$a2_kit"'"
     f() {
       . "'"$tmp/mw4-a2-env.sh"'"
-      printf "%s/%s/%s/%s/%s\n" "${D3DM_MIN_LOD_CLAMP-<unset>}" "${SIL_IR_UNALIGNED_TYPED-<unset>}" \
-        "${SIL_IR_REDUCE_SINCOS-<unset>}" "${SIL_IR_FLUSH_FRAG_NAN-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
+      printf "%s/%s/%s/%s/%s/%s/%s\n" "${D3DM_MIN_LOD_CLAMP-<unset>}" "${SIL_IR_UNALIGNED_TYPED-<unset>}" \
+        "${SIL_IR_REDUCE_SINCOS-<unset>}" "${SIL_IR_FLUSH_FRAG_NAN-<unset>}" \
+        "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}" "${SIL_CAP_FIX-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
     }
     f
   '
 }
 test "$(run_mw4_a2 MW4_OS_BUILD=26C62)" = \
-  "<unset>/<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.g40b4.os26C62"
+  "<unset>/<unset>/<unset>/1/0x100/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
+for m_gen in 2 3 4 5; do
+  test "$(run_mw4_a2 TEST_CHIP_GEN="$m_gen" MW4_OS_BUILD=26C62)" = \
+    "<unset>/<unset>/<unset>/1/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
+done
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_SAMPLE_NAN_STAGE_MASK=off)" = \
+  "<unset>/<unset>/<unset>/1/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_SAMPLE_NAN_STAGE_MASK=auto)" = \
+  "<unset>/<unset>/<unset>/1/0x100/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
+test "$(run_mw4_a2 TEST_CHIP_GEN=2 MW4_OS_BUILD=26C62 MW4_SAMPLE_NAN_STAGE_MASK=auto)" = \
+  "<unset>/<unset>/<unset>/1/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_CAP_FIX=0)" = \
+  "<unset>/<unset>/<unset>/1/0x100/0/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_CAP_FIX=1)" = \
+  "<unset>/<unset>/<unset>/1/0x100/1/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_RUNTIME_GUARD=0 MW4_CAP_FIX=0 SIL_CAP_FIX=0)" = \
+  "<unset>/<unset>/<unset>/<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.nan11.pi0.rgb1.rtz1.g40b4.os26C62"
 test "$(run_mw4_a2 MW4_OS_BUILD=26C62 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_REDUCE_SINCOS=0)" = \
-  "0/0/0/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.mlc0.uat0.rsc0.g40b4.os26C62"
+  "0/0/0/1/0x100/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.mlc0.uat0.rsc0.ffn1.ovMW4nativeopt.g40b4.os26C62"
 test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_IR_FLUSH_FRAG_NAN=0)" = \
-  "<unset>/<unset>/<unset>/0/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.ffn0.g40b4.os26C62"
+  "<unset>/<unset>/<unset>/0/0x100/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn0.ovMW4nativeopt.g40b4.os26C62"
 test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_METAL4_OPT=0 D3DM_MIN_LOD_CLAMP=0 SIL_IR_UNALIGNED_TYPED=0 SIL_IR_FLUSH_FRAG_NAN=0)" = \
-  "0/<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.mlc0.g40b4.os26C62"
-test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_D3DM_FORCE_RTZ_TEXWRITE=1)" = "<unset>/<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb0.rtz1.g40b4.os26C62"
+  "0/<unset>/<unset>/<unset>/<unset>/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.nan11.pi0.rgb1.rtz1.mlc0.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_D3DM_FORCE_RTZ_TEXWRITE=0)" = \
+  "<unset>/<unset>/<unset>/1/0x100/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz0.ffn1.ovMW4nativeopt.g40b4.os26C62"
+test "$(run_mw4_a2 MW4_OS_BUILD=26C62 MW4_IR_COMPAT_SET_MASK=0x100 SIL_IR_COMPAT_STAGE_MASK=fs)" = \
+  "<unset>/<unset>/<unset>/1/0x100/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.csm100.cms004.ovMW4nativeopt.g40b4.os26C62"
+test "$(run_mw4_a2 TEST_CHIP_GEN=2 MW4_OS_BUILD=26C62 MW4_IR_COHERENT_MASK=0x100 MW4_SAMPLE_NAN_STAGE_MASK=0x100)" = \
+  "<unset>/<unset>/<unset>/1/0x100/<unset>/io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.coh100.ovMW4nativeopt.g40b4.os26C62"
 
-echo "PASS  Wave A2 reverted to Apple defaults on BO7+MW4, BO7 FFN=1 default (.ffn1), opt-in overrides, and universal DX12 cache-tag isolation (BO7/MW4/CW/BO6/MW19/IW8-Mod)"
+echo "PASS  Wave A2 defaults on BO7+MW4, BO7/MW4 FFN=1 defaults (.ffn1), MW4 M1 snm=0x100 / M2-M5+ full-stage nan11 / MW4_CAP_FIX / sbm100/rtz1/rgb1/MW4-native-opt, opt-in overrides, and universal DX12 cache-tag isolation (BO7/MW4/CW/BO6/MW19/IW8-Mod)"
 
 # 12. M10 differential verification: compile the ACTUAL native C parse_stage_mask() and
 #     parse_opt_compat_clear_env() directly from dx12-metal4-opt-arm64.c and assert
@@ -1412,11 +1437,14 @@ EOF
 clang -O2 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=15.0 -o "$tmp/m10_diff" "$tmp/m10_diff.c"
 codesign -fs - "$tmp/m10_diff" >/dev/null 2>&1
 
-# Confirm mw4-runtime-arm64.c uses the exact same parse_stage_mask & parse_opt_compat_clear_env logic
+# Confirm mw4-runtime-arm64.c uses the exact same parse_stage_mask & compat-mask parsing logic
 mw4_c="$root/kit/tools/mw4-runtime-arm64.c"
 diff -u \
-  <(sed -n '/^static uint32_t parse_opt_compat_clear_env/,/^}/p; /^static uint32_t parse_stage_mask/,/^}/p' "$src_c" | sed 's/\[dx12-m4opt\]/[LOG]/') \
-  <(sed -n '/^static uint32_t parse_opt_compat_clear_env/,/^}/p; /^static uint32_t parse_stage_mask/,/^}/p' "$mw4_c" | sed 's/\[mw4-rt\]/[LOG]/')
+  <(sed -n '/^static uint32_t parse_stage_mask/,/^}/p' "$src_c" | sed 's/\[dx12-m4opt\]/[LOG]/') \
+  <(sed -n '/^static uint32_t parse_stage_mask/,/^}/p' "$mw4_c" | sed 's/\[mw4-rt\]/[LOG]/')
+diff -u \
+  <(sed -n '/^static uint32_t parse_opt_compat_clear_env/,/^}/p' "$src_c" | sed -e 's/parse_opt_compat_clear_env(const char \*name)/parse_opt_compat_mask_env(const char *name, uint32_t supported_bits)/' -e 's/SIL_IR_COMPAT_CLEAR_SUPPORTED/supported_bits/') \
+  <(sed -n '/^static uint32_t parse_opt_compat_mask_env/,/^}/p' "$mw4_c")
 
 (
   . "$kit/tools/dx12-common.sh"

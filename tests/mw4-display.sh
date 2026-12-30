@@ -25,6 +25,42 @@ if [ "$1" = plan ]; then
     unsupported) echo '1920 1080 60 none 3840 2160' ;;
     notched_none) echo '1512 982 120 none 3024 1964' ;;
     notched_1x) echo '1512 982 120 1x 1512 982' ;;
+    mbp16_hidpi)
+      case "$2x$3" in
+        1920x1200|2560x1600|3456x2234) echo "$2 $3 120 1x $2 $3" ;;
+        *) echo '1728 1117 120 none 3456 2234' ;;
+      esac
+      ;;
+    mbp16_t1_1728)
+      case "$2x$3" in
+        1728x1117|1496x967|3456x2234) echo "$2 $3 120 1x $2 $3" ;;
+        *) echo '1496 967 120 none 2992 1934' ;;
+      esac
+      ;;
+    mbp14_hidpi)
+      case "$2x$3" in
+        1800x1169|2048x1330|3024x1964) echo "$2 $3 120 1x $2 $3" ;;
+        *) echo '1512 982 120 none 3024 1964' ;;
+      esac
+      ;;
+    mbp14_stock)
+      case "$2x$3" in
+        1800x1169|1512x982|3024x1964) echo "$2 $3 120 1x $2 $3" ;;
+        *) echo '1512 982 120 none 3024 1964' ;;
+      esac
+      ;;
+    studio5k_no4k)
+      case "$2x$3" in
+        2560x1440) echo "$2 $3 60 1x $2 $3" ;;
+        *) echo '2560 1440 60 none 5120 2880' ;;
+      esac
+      ;;
+    ultrawide21_9)
+      case "$2x$3" in
+        1920x804|1920x1200|2560x1072|2560x1600|3440x1440) echo "$2 $3 120 1x $2 $3" ;;
+        *) echo '3440 1440 120 none 3440 1440' ;;
+      esac
+      ;;
     failed) echo '1920 1080 60 none 3840 2160'; exit 1 ;;
     *) echo "$2 $3 60 1x $2 $3" ;;
   esac
@@ -52,6 +88,12 @@ case "$scenario:$n" in
   custom:*) w=1600 h=900 ;;
   tier2:*) w=2560 h=1440 ;;
   tier4:*) w=3840 h=2160 ;;
+  mbp16_hidpi:*) w="${TEST_EXPECT_W:-2560}" h="${TEST_EXPECT_H:-1600}" ;;
+  mbp16_t1_1728:*) w="${TEST_EXPECT_W:-1728}" h="${TEST_EXPECT_H:-1117}" ;;
+  mbp14_hidpi:*) w="${TEST_EXPECT_W:-2048}" h="${TEST_EXPECT_H:-1330}" ;;
+  mbp14_stock:*) w="${TEST_EXPECT_W:-1800}" h="${TEST_EXPECT_H:-1169}" ;;
+  studio5k_no4k:*) w="${TEST_EXPECT_W:-2560}" h="${TEST_EXPECT_H:-1440}" ;;
+  ultrawide21_9:*) w="${TEST_EXPECT_W:-1920}" h="${TEST_EXPECT_H:-804}" ;;
   notched_1x:*) w=1512 h=982 ;;
   unavailable:*) w=19200 ;;
   exited:*) sleep 0.1 ;;
@@ -64,11 +106,12 @@ chmod +x "$dm_bin"
 sleep() { command sleep 0.01; }
 launch() {
   local cur_w="${TEST_CUR_W:-2560}" cur_h="${TEST_CUR_H:-1440}" cur_hz="${TEST_CUR_HZ:-60}"
+  local cur_pix_w="${TEST_CUR_PIX_W:-$cur_w}" cur_pix_h="${TEST_CUR_PIX_H:-$cur_h}" cur_kind="${TEST_CUR_KIND:-1x}"
   local gpu_tier="${TEST_GPU_TIER:-1}" dm_pid="" dm_switched=0
   local saved_res="${MW4_RES:-}"
   export scenario="$1"
-  if [ "$scenario" = unsupported ]; then cur_w=1920; cur_h=1080; fi
-  if [ "$scenario" = notched_none ] || [ "$scenario" = notched_1x ]; then cur_w=1512; cur_h=982; cur_hz=120; fi
+  if [ "$scenario" = unsupported ]; then cur_w=1920; cur_h=1080; cur_pix_w=1920; cur_pix_h=1080; fi
+  if [ "$scenario" = notched_none ] || [ "$scenario" = notched_1x ]; then cur_w=1512; cur_h=982; cur_pix_w=3024; cur_pix_h=1964; cur_kind=hidpi; cur_hz=120; fi
   echo 0 > "$home/count"
   rm -f "$home/requested" "$home/done" "$home/planned"
   : > "$log"
@@ -83,8 +126,9 @@ launch() {
   else
     test "$(<"$home/count")" -eq "$3"
   fi
-  if [ "$scenario" = disabled ]; then
+  if [ "$scenario" = disabled ] || [ "$scenario" = native ]; then
     test "$dm_switched" = 0
+    test "$target_res" = none
     test ! -f "$home/requested"
     test ! -f "$home/planned"
     test ! -s "$log"
@@ -132,12 +176,48 @@ MW4_RES=bad DISPLAY_MODE=0 launch disabled '2560 1440' 0
 MW4_RES=1600x900 DISPLAY_MODE=0 launch custom '1600 900' 1
 echo 'PASS MW4 normalizes custom sizes, honors MW4_DISPLAY_MODE, and treats invalid overrides as Automatic'
 
-# 4-tier GPU resolution caps on a 5K desktop (T1->1080p, T2/T3->1440p, T4->4K 3840x2160).
+# 4-tier GPU resolution caps on a 5K desktop (T1->1080p, T2->1440p, T3/T4->4K 3840x2160).
 TEST_CUR_W=5120 TEST_CUR_H=2880 TEST_GPU_TIER=1 launch automatic '1920 1080' 1
 TEST_CUR_W=5120 TEST_CUR_H=2880 TEST_GPU_TIER=2 launch tier2 '2560 1440' 1
-TEST_CUR_W=5120 TEST_CUR_H=2880 TEST_GPU_TIER=3 launch tier2 '2560 1440' 1
+TEST_CUR_W=5120 TEST_CUR_H=2880 TEST_GPU_TIER=3 launch tier4 '3840 2160' 1
 TEST_CUR_W=5120 TEST_CUR_H=2880 TEST_GPU_TIER=4 launch tier4 '3840 2160' 1
-echo 'PASS MW4 4-tier automatic resolution caps (T1 1080p, T2/T3 1440p, T4 4K)'
+echo 'PASS MW4 4-tier automatic resolution caps (T1 1080p, T2 1440p, T3/T4 4K)'
+
+# HiDPI physical-pixel planning: 4K monitor at "Looks like 1080p" (cur=1920x1080, pix=3840x2160, hidpi)
+# must NOT collapse Tier 2 (M4/M5 Pro) to 1080p or Tier 3-4 (Max/Ultra) to 1080p!
+TEST_CUR_W=1920 TEST_CUR_H=1080 TEST_CUR_PIX_W=3840 TEST_CUR_PIX_H=2160 TEST_CUR_KIND=hidpi TEST_GPU_TIER=1 launch automatic '1920 1080' 1
+TEST_CUR_W=1920 TEST_CUR_H=1080 TEST_CUR_PIX_W=3840 TEST_CUR_PIX_H=2160 TEST_CUR_KIND=hidpi TEST_GPU_TIER=2 launch tier2 '2560 1440' 1
+TEST_CUR_W=1920 TEST_CUR_H=1080 TEST_CUR_PIX_W=3840 TEST_CUR_PIX_H=2160 TEST_CUR_KIND=hidpi TEST_GPU_TIER=3 launch tier4 '3840 2160' 1
+TEST_CUR_W=1920 TEST_CUR_H=1080 TEST_CUR_PIX_W=3840 TEST_CUR_PIX_H=2160 TEST_CUR_KIND=hidpi TEST_GPU_TIER=4 launch tier4 '3840 2160' 1
+# 16" Retina MBP (cur=1728x1117, pix=3456x2234, hidpi): T1->1920x1200, T2->2560x1600, T3->3456x2234.
+TEST_CUR_W=1728 TEST_CUR_H=1117 TEST_CUR_PIX_W=3456 TEST_CUR_PIX_H=2234 TEST_CUR_KIND=hidpi TEST_GPU_TIER=1 TEST_EXPECT_W=1920 TEST_EXPECT_H=1200 launch mbp16_hidpi '1920 1200' 1
+TEST_CUR_W=1728 TEST_CUR_H=1117 TEST_CUR_PIX_W=3456 TEST_CUR_PIX_H=2234 TEST_CUR_KIND=hidpi TEST_GPU_TIER=2 TEST_EXPECT_W=2560 TEST_EXPECT_H=1600 launch mbp16_hidpi '2560 1600' 1
+TEST_CUR_W=1728 TEST_CUR_H=1117 TEST_CUR_PIX_W=3456 TEST_CUR_PIX_H=2234 TEST_CUR_KIND=hidpi TEST_GPU_TIER=3 TEST_EXPECT_W=3456 TEST_EXPECT_H=2234 launch mbp16_hidpi '3456 2234' 1
+# 14" Retina MBP (cur=1512x982, pix=3024x1964, hidpi): T2 probes crisp 2048x1330 instead of collapsing to 1x 1512x982!
+TEST_CUR_W=1512 TEST_CUR_H=982 TEST_CUR_PIX_W=3024 TEST_CUR_PIX_H=1964 TEST_CUR_KIND=hidpi TEST_GPU_TIER=2 TEST_EXPECT_W=2048 TEST_EXPECT_H=1330 launch mbp14_hidpi '2048 1330' 1
+# Explicit MW4_RES="3840 2160" is NEVER clamped even on Tier 1 or Tier 2.
+MW4_RES="3840 2160" TEST_CUR_W=1920 TEST_CUR_H=1080 TEST_CUR_PIX_W=3840 TEST_CUR_PIX_H=2160 TEST_CUR_KIND=hidpi TEST_GPU_TIER=1 launch tier4 '3840 2160' 1
+MW4_RES="3840 2160" TEST_CUR_W=1920 TEST_CUR_H=1080 TEST_CUR_PIX_W=3840 TEST_CUR_PIX_H=2160 TEST_CUR_KIND=hidpi TEST_GPU_TIER=2 launch tier4 '3840 2160' 1
+# Native Retina / HiDPI (MW4_RES=native and MW4_RETINA_MODE=1): skips 1x downswitch and uses full physical pixels.
+MW4_RES=native TEST_CUR_W=1512 TEST_CUR_H=982 TEST_CUR_PIX_W=3024 TEST_CUR_PIX_H=1964 TEST_CUR_KIND=hidpi TEST_GPU_TIER=2 launch native '3024 1964' 0
+MW4_RETINA_MODE=1 TEST_CUR_W=1920 TEST_CUR_H=1080 TEST_CUR_PIX_W=3840 TEST_CUR_PIX_H=2160 TEST_CUR_KIND=hidpi TEST_GPU_TIER=2 launch native '3840 2160' 0
+# Wave 2 MW4_RES=auto & native edge cases:
+# 1) 21:9 ultrawide (3440x1440): exact aspect ${cap_w}x${scaled_h} tried BEFORE 1920x1200 / 2560x1600 (zero distortion).
+TEST_CUR_W=3440 TEST_CUR_H=1440 TEST_CUR_PIX_W=3440 TEST_CUR_PIX_H=1440 TEST_CUR_KIND=1x TEST_GPU_TIER=1 TEST_EXPECT_W=1920 TEST_EXPECT_H=804 launch ultrawide21_9 '1920 804' 1
+TEST_CUR_W=3440 TEST_CUR_H=1440 TEST_CUR_PIX_W=3440 TEST_CUR_PIX_H=1440 TEST_CUR_KIND=1x TEST_GPU_TIER=2 TEST_EXPECT_W=2560 TEST_EXPECT_H=1072 launch ultrawide21_9 '2560 1072' 1
+# 2) Stock 14" Retina MBP on Tier 2 without 2048..2560 1x modes: selects 1800x1169 instead of overshooting to 3024x1964.
+TEST_CUR_W=1512 TEST_CUR_H=982 TEST_CUR_PIX_W=3024 TEST_CUR_PIX_H=1964 TEST_CUR_KIND=hidpi TEST_GPU_TIER=2 TEST_EXPECT_W=1800 TEST_EXPECT_H=1169 launch mbp14_stock '1800 1169' 1
+# 3) 16" Retina MBP scaled 1496x967 (2992x1934) on Tier 1: hits native half-res 1728x1117 instead of dropping to 1496x967.
+TEST_CUR_W=1496 TEST_CUR_H=967 TEST_CUR_PIX_W=2992 TEST_CUR_PIX_H=1934 TEST_CUR_KIND=hidpi-scaled TEST_GPU_TIER=1 TEST_EXPECT_W=1728 TEST_EXPECT_H=1117 launch mbp16_t1_1728 '1728 1117' 1
+# 4) 5K Studio Display (5120x2880) lacking 1x 3840x2160 on Tier 3: falls back to 1x 2560x1440 instead of stalling in 5K HiDPI.
+TEST_CUR_W=2560 TEST_CUR_H=1440 TEST_CUR_PIX_W=5120 TEST_CUR_PIX_H=2880 TEST_CUR_KIND=hidpi TEST_GPU_TIER=3 TEST_EXPECT_W=2560 TEST_EXPECT_H=1440 launch studio5k_no4k '2560 1440' 1
+# 5) Scaled HiDPI desktops where base_w <= cap_w: populate real 1x fallbacks instead of failing plan on virtual backing size.
+TEST_CUR_W=1496 TEST_CUR_H=967 TEST_CUR_PIX_W=2992 TEST_CUR_PIX_H=1934 TEST_CUR_KIND=hidpi-scaled TEST_GPU_TIER=3 TEST_EXPECT_W=3456 TEST_EXPECT_H=2234 launch mbp16_t1_1728 '3456 2234' 1
+TEST_CUR_W=1147 TEST_CUR_H=745 TEST_CUR_PIX_W=2294 TEST_CUR_PIX_H=1490 TEST_CUR_KIND=hidpi-scaled TEST_GPU_TIER=2 TEST_EXPECT_W=1800 TEST_EXPECT_H=1169 launch mbp14_stock '1800 1169' 1
+# 6) MW4_RES=native on hidpi-scaled desktop exceeding 4K (4608x2592 -> 3840x2160 cap; true 2x 5K hidpi stays 5120x2880).
+MW4_RES=native TEST_CUR_W=2304 TEST_CUR_H=1296 TEST_CUR_PIX_W=4608 TEST_CUR_PIX_H=2592 TEST_CUR_KIND=hidpi-scaled TEST_GPU_TIER=3 launch native '3840 2160' 0
+MW4_RES=native TEST_CUR_W=2560 TEST_CUR_H=1440 TEST_CUR_PIX_W=5120 TEST_CUR_PIX_H=2880 TEST_CUR_KIND=hidpi TEST_GPU_TIER=4 launch native '5120 2880' 0
+echo 'PASS MW4 HiDPI physical-pixel planning (4K/5K/21:9/14"/16" MBP, scaled base_w<=cap_w fallbacks), unclamped explicit 4K, and MW4_RES=native / MW4_RETINA_MODE=1'
 
 # Notched Retina MacBook Pro displaymode plan adoption (1x adopted vs none keeps native desktop).
 MW4_RES=1920x1080 launch notched_1x '1512 982' 1
@@ -186,7 +266,16 @@ test ! -e "$pfx/.sil-mw4-res-v1"
 sed -i '' 's/^Resolution@0;56178;35888 = 1920x1080$/Resolution@0;56178;35888 = 1600x900/' "$cfg"
 MW4_RES="" /usr/bin/perl "$home/tune.pl" "$pfx" 1920 1080 16 16 8 1 1 1 1 auto 1 160
 grep -q '^Resolution@0;56178;35888 = 1600x900$' "$cfg"
-echo 'PASS MW4_RES Automatic re-sync restores planned resolution once on revert and preserves later in-game edits'
+# Switching to MW4_RES=native syncs physical Retina dimensions and stamps native:WxH; reverting restores Automatic.
+MW4_RES=native /usr/bin/perl "$home/tune.pl" "$pfx" 3024 1964 24 20 10 2 4 1 1 auto 1 320
+grep -q '^Resolution@0;56178;35888 = 3024x1964$' "$cfg"
+grep -q '^WindowWidth@0;64387;12850 = 3024$' "$cfg"
+grep -q '^WindowHeight@0;64387;17138 = 1964$' "$cfg"
+grep -qx 'native:3024x1964' "$pfx/.sil-mw4-res-v1"
+MW4_RES="" /usr/bin/perl "$home/tune.pl" "$pfx" 2560 1600 24 20 10 2 4 1 1 auto 1 320
+grep -q '^Resolution@0;56178;35888 = 2560x1600$' "$cfg"
+test ! -e "$pfx/.sil-mw4-res-v1"
+echo 'PASS MW4_RES Automatic/native re-sync restores planned resolution once on revert and preserves later in-game edits'
 
 sed -n '/^mw4_sync_primary_monitor() {/,/^}$/p' "$kit/mw4.sh" > "$home/mon.sh"
 test -s "$home/mon.sh"

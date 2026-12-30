@@ -637,30 +637,12 @@ private struct MW4RuntimeControls: View {
                 Text("Metal 4 · macOS 27+").tag("1").disabled(!supportsMetal4)
                 Text("Metal 3").tag("0")
             }
-            Picker("MetalFX", selection: $graphics.metalFX) {
-                Text("Automatic (on)").tag("auto")
-                Text("On").tag("1")
-                Text("Off").tag("0")
-            }
-            Picker("Upscaling quality (MetalFX / DLSS)", selection: $graphics.upscalingQuality) {
-                ForEach(MW4UpscalingQuality.allCases) { quality in
-                    Text(quality.title).tag(quality)
-                }
-            }
-            .disabled(!usesMetalFX)
-            if !usesMetalFX {
-                Text("Enable MetalFX above to choose an upscaling quality preset.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                Text("Balanced or Maximum Quality produces noticeably sharper textures than Maximum Performance. Automatic follows Siliconium’s hardware-matched preset.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
             Picker("Texture quality", selection: $graphics.textureQuality) {
                 ForEach(MW4TextureQuality.allCases) { quality in
                     Text(quality.title).tag(quality)
                 }
             }
-            Text("Automatic picks a safe level for your Mac’s memory. Higher texture quality uses more unified memory — on 8–16 GB Macs, Normal or Low helps prevent stutter or memory pressure.")
+            Text("Automatic picks a safe level for your Mac's memory. Higher texture quality uses more unified memory (on 8 to 16 GB Macs, Normal or Low helps prevent stutter or memory pressure).")
                 .font(.caption).foregroundStyle(.secondary)
             Picker("Frame generation (DLSS)", selection: $graphics.dlssFg) {
                 Text("Automatic").tag("auto")
@@ -669,25 +651,26 @@ private struct MW4RuntimeControls: View {
             }
             .disabled(!usesMetal4 || !usesMetalFX)
             if !usesMetal4 || !usesMetalFX {
-                Text("Enable Metal 4 and MetalFX to use native Metal 4 frame generation.")
+                Text("Enable Metal 4 and MetalFX above to use native Metal 4 frame generation.")
                     .font(.callout).foregroundStyle(.secondary)
             } else {
-                Text("Automatic keeps Frame Generation off on Tier 1–2 Macs for crisp native frames and low latency, and enables it on high-FPS Tier 3–4 (≥24 GB) Metal 4 Macs. Choose On to opt in manually.")
+                Text("Automatic keeps Frame Generation off on Tier 1-2 Macs for crisp native frames and low latency, and enables it on high-FPS Tier 3-4 (>=24 GB) Metal 4 Macs. Choose On to opt in manually.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             Picker("Reflection updates", selection: $graphics.reflectionStages) {
-                Text("Automatic (Two stages)").tag("keep")
+                Text("Automatic (Four stages)").tag("keep")
                 Text("One stage (original)").tag("1")
                 Text("Two stages").tag("2")
+                Text("Four stages").tag("4")
             }
-            Text("Siliconium defaults to Two stages for higher FPS without changing resolution. Choose One stage for faster reflection updates.")
+            Text("Siliconium defaults to Four stages for higher FPS without changing resolution. Choose One or Two stages for faster reflection updates.")
                 .font(.caption).foregroundStyle(.secondary)
             Picker("Aiming input device", selection: $graphics.aimInput) {
                 Text("Automatic").tag("auto")
                 Text("Controller").tag("controller")
                 Text("Mouse & Keyboard").tag("mouse")
             }
-            Text("Automatic enables Controller on first profile setup when a USB or Bluetooth gamepad is connected, without overwriting changes you make in-game. First launch or profiles already saved in Mouse & Keyboard mode stay preserved unless you choose Controller here or in MW4's in-game Controller settings.")
+            Text("Automatic enables Controller whenever a USB or Bluetooth gamepad is connected, without permanently locking out future launches. If you switch back to Mouse & Keyboard in-game, Siliconium respects that choice until you switch again or select Controller here.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         Section("Apple Game Porting Toolkit 4") {
@@ -774,6 +757,7 @@ struct SettingsView: View {
     @State private var name = "Player"
     @State private var mods = ""
     @State private var discordPresence = true
+    @State private var psBluetoothRumble = true
     @State private var bo3AudioUID = ""
     @State private var bo3AudioName = ""
     @State private var mw2EnhancedDX12 = false
@@ -792,6 +776,7 @@ struct SettingsView: View {
 
     private func restoreIW8Defaults() {
         iw8 = IW8Preferences()
+        psBluetoothRumble = true
         fps = state.settings["MAXFPS"] == nil ? "monitor" : "global"
         for p in Patch.for(.iw8mod) { patches[p.key] = p.defaultOn }
     }
@@ -944,6 +929,11 @@ struct SettingsView: View {
                         }
                     }
                 }
+                if [.iw8mod, .t9mod, .t10mod, .kronos, .ownFiles, .steam].contains(game) {
+                    Toggle("PlayStation Bluetooth rumble (DualSense / DualShock 4)", isOn: $psBluetoothRumble)
+                    Text("Enabled by default so Bluetooth DualSense, DualSense Edge, and DualShock 4 controllers stay connected with vibration active. Turn off only if a third-party DualShock 4 clone disconnects over Bluetooth.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 ControllerCheckView()
             }
             if game == .steam || game == .ownFiles {
@@ -1008,6 +998,7 @@ struct SettingsView: View {
         name = s["PLAYER_NAME"] ?? "Player"
         mods = s["BO2_MODS"] ?? ""
         discordPresence = state.discordPresenceEnabled
+        psBluetoothRumble = s["SIL_PS_BT_RUMBLE"] != "0"
         if game == .steam || game == .ownFiles {
             iwpad = IWPadPreferences(s.values)
         }
@@ -1042,6 +1033,9 @@ struct SettingsView: View {
         if game == .boiii {
             state.setBO3AudioDevice(uid: bo3AudioUID, name: bo3AudioName, save: false)
         }
+        if [.iw8mod, .t9mod, .t10mod, .kronos, .ownFiles, .steam].contains(game) {
+            state.settings["SIL_PS_BT_RUMBLE"] = psBluetoothRumble ? nil : "0"
+        }
         state.setDiscordPresenceEnabled(discordPresence)
         state.refreshStatusSnapshot()
     }
@@ -1073,11 +1067,58 @@ struct SteamTitleSettingsView: View {
     @State private var showMW4TexturesSheet = false
     @State private var patches: [String: Bool] = [:]
     @State private var discordPresence = true
+    @State private var psBluetoothRumble = true
     @State private var bo3AudioUID = ""
     @State private var bo3AudioName = ""
     @State private var mw2EnhancedDX12 = false
     @State private var mw2EnhancedMetal = "auto"
     @State private var showMW2GPTK4Sheet = false
+
+    private var isCrossArchControllerTitle: Bool {
+        ["mw4", "bo6", "bo7", "coldwar", "mw19", "mwii", "mwiii", "vanguard"].contains(target.id)
+    }
+
+    private var mw4UpscalingSelection: Binding<String> {
+        Binding(
+            get: {
+                if mw4Graphics.metalFX == "0" { return "off" }
+                if mw4Graphics.upscalingQuality == .auto { return "auto" }
+                return mw4Graphics.upscalingQuality.rawValue
+            },
+            set: { newValue in
+                if newValue == "off" {
+                    mw4Graphics.metalFX = "0"
+                    mw4Graphics.upscalingQuality = .auto
+                } else if newValue == "auto" {
+                    mw4Graphics.metalFX = "auto"
+                    mw4Graphics.upscalingQuality = .auto
+                } else if let q = MW4UpscalingQuality(rawValue: newValue) {
+                    mw4Graphics.metalFX = "1"
+                    mw4Graphics.upscalingQuality = q
+                }
+            }
+        )
+    }
+
+    private var mw4EffectiveResolution: MW4EffectiveResolution {
+        let screen = NSScreen.screens.first ?? NSScreen.main
+        let ptW = max(640, Int((screen?.frame.width ?? 1920).rounded()))
+        let ptH = max(360, Int((screen?.frame.height ?? 1080).rounded()))
+        let scale = max(1.0, screen?.backingScaleFactor ?? 1.0)
+        let pxW = max(ptW, Int((Double(ptW) * scale).rounded()))
+        let pxH = max(ptH, Int((Double(ptH) * scale).rounded()))
+        let hardware = MW4HardwareProfile.hostProfile(gpuCores: MW4HardwareProfile.hostGPUCores)
+        return MW4EffectiveResolution.compute(
+            resolutionSetting: mw4Graphics.resolution,
+            metalFX: mw4Graphics.metalFX,
+            upscalingQuality: mw4Graphics.upscalingQuality,
+            desktopPointWidth: ptW,
+            desktopPointHeight: ptH,
+            desktopPixelWidth: pxW,
+            desktopPixelHeight: pxH,
+            hardware: hardware
+        )
+    }
 
     private var titlePatches: [SteamTitlePatch] {
         SteamTitlePatch.forTitle(target.id, isOffline: target.isOffline)
@@ -1162,6 +1203,7 @@ struct SteamTitleSettingsView: View {
         if target.id == "coldwar" { coldWarGraphics = ColdWarGraphics() }
         if target.id == "bo6" { bo6Graphics = BO6Graphics() }
         if target.id == "mw4" { mw4Graphics = MW4Graphics() }
+        if isCrossArchControllerTitle { psBluetoothRumble = true }
         for p in titlePatches { patches[p.key] = fallbackState(for: p, in: state.settings) }
     }
 
@@ -1271,6 +1313,11 @@ struct SteamTitleSettingsView: View {
                         Text("Xbox").tag("xbox")
                         Text("PlayStation").tag("playstation")
                     }
+                }
+                if isCrossArchControllerTitle {
+                    Toggle("PlayStation Bluetooth rumble (DualSense / DualShock 4)", isOn: $psBluetoothRumble)
+                    Text("Enabled by default so Bluetooth DualSense, DualSense Edge, and DualShock 4 controllers stay connected with vibration active. Turn off only if a third-party DualShock 4 clone disconnects over Bluetooth.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Text(controllerNote)
                     .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -1467,64 +1514,83 @@ struct SteamTitleSettingsView: View {
     private var mw4HDTexturesSummary: String {
         switch mw4Graphics.hdTexturesMode {
         case .off:
-            return "Off — base game textures only. Open to enable on-demand high-res streaming, local caching, or an existing local pack."
+            return "Off: base game textures only. Open to enable on-demand high-res streaming, local caching, or an existing local pack."
         case .cache:
-            return "Stream + Local Cache (up to \(mw4Graphics.hdCacheLimitGB) GB) — downloads textures once as you play and keeps cached areas playable offline."
+            return "Stream + Local Cache (up to \(mw4Graphics.hdCacheLimitGB) GB): downloads textures once as you play and keeps cached areas playable offline."
         case .live:
-            return "Stream On-Demand Only — streams textures live into MW4 without Siliconium’s extra cache."
+            return "Stream On-Demand Only: streams textures live into MW4 without Siliconium's extra cache."
         case .mirror:
             let folderLabel = mw4Graphics.hdMirrorDir.isEmpty
                 ? "selected local folder"
                 : URL(fileURLWithPath: mw4Graphics.hdMirrorDir).lastPathComponent
-            return "Existing Local Pack / Cache — serves read-only from \(folderLabel)."
+            return "Existing Local Pack / Cache: serves read-only from \(folderLabel)."
         }
     }
 
     private var mw4PlaySettings: some View {
-        Section("Campaign") {
-            Picker("Fullscreen resolution", selection: $mw4Graphics.resolution) {
-                Text("Automatic").tag("")
-                Text("1920 × 1080").tag("1920 1080")
-                Text("2560 × 1440").tag("2560 1440")
-                Text("Keep desktop resolution").tag("none")
-                if let saved = state.settings["MW4_RES"], !["", "none", "1920 1080", "2560 1440"].contains(saved) {
-                    Text("Custom (\(saved))").tag(saved)
-                }
-            }
-            Text("Automatic follows Smart display mode. Choose 1080p for smoother play or 1440p for more detail. Your desktop resolution returns when you quit.")
-                .font(.caption).foregroundStyle(.secondary)
-            LabeledContent("High-Res Textures") {
-                HStack(spacing: 8) {
-                    Text(mw4Graphics.hdTexturesMode.shortTitle)
-                        .font(.callout)
-                        .foregroundStyle(mw4Graphics.hdTexturesMode.isEnabled ? Color.accentColor : .secondary)
-                    Button("High-Res Textures…") {
-                        showMW4TexturesSheet = true
+        Group {
+            Section("Display & Upscaling") {
+                Picker("Display resolution", selection: $mw4Graphics.resolution) {
+                    Text("Automatic (Smart)").tag("")
+                    Text("1920 x 1080").tag("1920 1080")
+                    Text("2560 x 1440").tag("2560 1440")
+                    Text("3840 x 2160 (4K)").tag("3840 2160")
+                    Text("Native Retina / HiDPI").tag("native")
+                    Text("Keep desktop resolution").tag("none")
+                    if let saved = state.settings["MW4_RES"], !MW4Graphics.presetResolutionValues.contains(saved) {
+                        Text("Custom (\(saved))").tag(saved)
                     }
-                    .disabled(state.running != nil || state.progress != nil)
                 }
-            }
-            Text(mw4HDTexturesSummary)
-                .font(.caption).foregroundStyle(.secondary)
-            Toggle("Show MAYHEM dialogue keys in game", isOn: $mw4DialogueKeys)
-                .onChange(of: mw4DialogueKeys, initial: true) { _, enabled in
-                    mw4ScreenAccess = enabled && CGPreflightScreenCaptureAccess()
+                Picker("MetalFX / Upscaling", selection: mw4UpscalingSelection) {
+                    Text("Automatic (Hardware preset)").tag("auto")
+                    Text("Native Resolution (100% MetalFX AA)").tag(MW4UpscalingQuality.nativeResolution.rawValue)
+                    Text("Maximum Quality (67%)").tag(MW4UpscalingQuality.maximumQuality.rawValue)
+                    Text("Balanced (58%)").tag(MW4UpscalingQuality.balanced.rawValue)
+                    Text("Maximum Performance (50%)").tag(MW4UpscalingQuality.maximumPerformance.rawValue)
+                    Text("Ultra Performance (33%)").tag(MW4UpscalingQuality.ultraPerformance.rawValue)
+                    Text("Off (Native Filmic SMAA)").tag("off")
                 }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    if mw4DialogueKeys { mw4ScreenAccess = CGPreflightScreenCaptureAccess() }
-                }
-            Text("Native key icons are enabled by default. Turn this on only if you still want extra 3, 4 and 5 labels in 16:9 fullscreen on your main display.")
-                .font(.caption).foregroundStyle(.secondary)
-            if mw4DialogueKeys {
-                Text("Screen Recording access lets Siliconium check a narrow strip of MW4 for these icons. No images or audio are saved.")
+                Text(mw4EffectiveResolution.summaryLine)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Automatic uses your display's physical pixel resolution matched to your Mac's GPU tier. Choose Native Retina / HiDPI or 3840 x 2160 (4K) for full-pixel sharpness. Your desktop resolution returns when you quit.")
                     .font(.caption).foregroundStyle(.secondary)
-                if !mw4ScreenAccess {
-                    Button("Allow screen access for dialogue labels…") {
-                        mw4ScreenAccess = CGRequestScreenCaptureAccess()
+            }
+            Section("Campaign") {
+                LabeledContent("High-Res Textures") {
+                    HStack(spacing: 8) {
+                        Text(mw4Graphics.hdTexturesMode.shortTitle)
+                            .font(.callout)
+                            .foregroundStyle(mw4Graphics.hdTexturesMode.isEnabled ? Color.accentColor : .secondary)
+                        Button("High-Res Textures…") {
+                            showMW4TexturesSheet = true
+                        }
+                        .disabled(state.running != nil || state.progress != nil)
                     }
-                    Button("Open Screen Recording in Privacy & Security…") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                            NSWorkspace.shared.open(url)
+                }
+                Text(mw4HDTexturesSummary)
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Show MAYHEM dialogue keys in game", isOn: $mw4DialogueKeys)
+                    .onChange(of: mw4DialogueKeys, initial: true) { _, enabled in
+                        mw4ScreenAccess = enabled && CGPreflightScreenCaptureAccess()
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                        if mw4DialogueKeys { mw4ScreenAccess = CGPreflightScreenCaptureAccess() }
+                    }
+                Text("Native key icons are enabled by default. Turn this on only if you still want extra 3, 4 and 5 labels in 16:9 fullscreen on your main display.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if mw4DialogueKeys {
+                    Text("Screen Recording access lets Siliconium check a narrow strip of MW4 for these icons. No images or audio are saved.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !mw4ScreenAccess {
+                        Button("Allow screen access for dialogue labels…") {
+                            mw4ScreenAccess = CGRequestScreenCaptureAccess()
+                        }
+                        Button("Open Screen Recording in Privacy & Security…") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                                NSWorkspace.shared.open(url)
+                            }
                         }
                     }
                 }
@@ -1633,6 +1699,7 @@ struct SteamTitleSettingsView: View {
             bo3AudioName = state.bo3AudioDeviceName ?? ""
         }
         discordPresence = state.discordPresenceEnabled
+        psBluetoothRumble = s["SIL_PS_BT_RUMBLE"] != "0"
     }
 
     private func save() {
@@ -1709,6 +1776,9 @@ struct SteamTitleSettingsView: View {
         }
         if target.id == "bo3" {
             state.setBO3AudioDevice(uid: bo3AudioUID, name: bo3AudioName, save: false)
+        }
+        if isCrossArchControllerTitle {
+            state.settings["SIL_PS_BT_RUMBLE"] = psBluetoothRumble ? nil : "0"
         }
         state.setDiscordPresenceEnabled(discordPresence)
         state.refreshStatusSnapshot()

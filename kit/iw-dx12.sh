@@ -977,6 +977,10 @@ iw_clear_locks() {
 #     (ShaderQuality=Low, Tessellation=0_Off, SubdivisionLevel=0, DxrMode=Off, VRS=false,
 #     HDR=Off, GPUUploadHeaps=false, WindowsSonicEnable=false, <=16 GB VRAM ceiling) even when
 #     hw_sig matches or MWIII_PERF_TUNE=0 (override only via MWIII_SAFETY_GUARDS=0)
+#   - MWII/MWIII one-time IW9 water/SSR/weather/DoF safety guards (SSRMode=Off,
+#     WaterCausticsMode=Off, WeatherGridVolumesQuality=Off, ScreenSpaceShadowQuality=Off,
+#     DepthOfField=false) applied on preseed and v5->v6 / v7->v8 upgrade without clobbering
+#     subsequent user edits
 #   - MWIII 16 GB UMA memory relief: VirtualTexturingMemoryMode=Small (256 slots vs 529 Medium),
 #     NvidiaReflex="Enabled + boost", DLSSSharpness=0.000000, VSync=disabled,
 #     ConfigCloudStorageEnabled=false, SkipSeasonIntroVideo=true, env-overridable
@@ -1060,10 +1064,10 @@ iw_compute_iw9_hw_profile() {
 
   iw9_dlss_fg_bool="false"
   [ "${iw_eff_dlss_fg:-0}" = "1" ] && iw9_dlss_fg_bool="true"
-  iw9_hw_sig="v7:t${gpu_tier:-1}:m${mem_gb:-16}:p${pcores:-8}:w${iw9_workers}:v${iw9_vmem_scale}:vt${iw9_vt_mode:-auto}:fg${iw9_dlss_fg_bool}"
+  iw9_hw_sig="v8:t${gpu_tier:-1}:m${mem_gb:-16}:p${pcores:-8}:w${iw9_workers}:v${iw9_vmem_scale}:vt${iw9_vt_mode:-auto}:fg${iw9_dlss_fg_bool}"
 }
 
-iw_tune_iw9_cst_file() {   # <cfg_file> [full|safety]
+iw_tune_iw9_cst_file() {   # <cfg_file> [full|water|safety]
   local cfg=$1 mode=${2:-full} tmp_cfg awk_rc=0 is_mwiii=0 is_mwii=0
   [ -f "$cfg" ] && [ ! -L "$cfg" ] || return 1
   if [ "$game_id" = "mwii" ] || [ "$game_id" = "mwiii" ]; then
@@ -1160,8 +1164,18 @@ iw_tune_iw9_cst_file() {   # <cfg_file> [full|safety]
         print set_val($0, "Off")
       } else if ($0 ~ /^GPUUploadHeaps:/ && (is_mwiii == "1" || mode == "full")) {
         print set_val($0, "false")
-      } else if (mode == "safety") {
-        if (is_mwiii == "1" && vceil != "" && $0 ~ /^VideoMemoryScale:/) {
+      } else if (mode == "safety" || mode == "water") {
+        if (mode == "water" && is_mwiii == "1" && $0 ~ /^SSRMode:/) {
+          print set_val($0, "Off")
+        } else if (mode == "water" && is_mwiii == "1" && $0 ~ /^WaterCausticsMode:/) {
+          print set_val($0, "Off")
+        } else if (mode == "water" && is_mwiii == "1" && $0 ~ /^WeatherGridVolumesQuality:/) {
+          print set_val($0, "Off")
+        } else if (mode == "water" && is_mwiii == "1" && $0 ~ /^ScreenSpaceShadowQuality:/) {
+          print set_val($0, "Off")
+        } else if (mode == "water" && is_mwiii == "1" && $0 ~ /^DepthOfField:/) {
+          print set_val($0, "false")
+        } else if (is_mwiii == "1" && vceil != "" && $0 ~ /^VideoMemoryScale:/) {
           cur_v = extract_val($0)
           if (cur_v ~ /^[0-9]+(\.[0-9]+)?$/ && (cur_v + 0) > (vceil + 0) + 1e-6) {
             print set_val($0, vceil)
@@ -1245,6 +1259,16 @@ iw_tune_iw9_cst_file() {   # <cfg_file> [full|safety]
         }
       } else if ($0 ~ /^SustainabilityMenuSceneResolution:/) {
         print set_val($0, "full")
+      } else if (is_mwiii == "1" && $0 ~ /^SSRMode:/) {
+        print set_val($0, "Off")
+      } else if (is_mwiii == "1" && $0 ~ /^WaterCausticsMode:/) {
+        print set_val($0, "Off")
+      } else if (is_mwiii == "1" && $0 ~ /^WeatherGridVolumesQuality:/) {
+        print set_val($0, "Off")
+      } else if (is_mwiii == "1" && $0 ~ /^ScreenSpaceShadowQuality:/) {
+        print set_val($0, "Off")
+      } else if (is_mwiii == "1" && $0 ~ /^DepthOfField:/) {
+        print set_val($0, "false")
       } else if ($0 ~ /^EnableVelocityBasedBlur:/) {
         print set_val($0, "false")
       } else if ($0 ~ /^SkipIntro:/) {
@@ -1313,6 +1337,11 @@ iw_preseed_mwiii_config() {   # <cfg_file>
     printf 'VRS:0.0 = "false"\n'
     printf 'HDR:0.0 = "Off"\n'
     printf 'GPUUploadHeaps:0.0 = "false"\n'
+    printf 'SSRMode:0.0 = "Off"\n'
+    printf 'WaterCausticsMode:0.0 = "Off"\n'
+    printf 'WeatherGridVolumesQuality:0.0 = "Off"\n'
+    printf 'ScreenSpaceShadowQuality:0.0 = "Off"\n'
+    printf 'DepthOfField:0.0 = "false"\n'
     printf 'EnableVelocityBasedBlur:0.0 = "false"\n'
     printf 'SustainabilityMenuSceneResolution:0.0 = "full"\n'
     printf 'SkipIntro:0.0 = "true"\n'
@@ -1373,6 +1402,11 @@ iw_preseed_mwii_config() {   # <cfg_file>
     printf 'VRS:0.0 = "false"\n'
     printf 'HDR:0.0 = "Off"\n'
     printf 'GPUUploadHeaps:0.0 = "false"\n'
+    printf 'SSRMode:0.0 = "Off"\n'
+    printf 'WaterCausticsMode:0.0 = "Off"\n'
+    printf 'WeatherGridVolumesQuality:0.0 = "Off"\n'
+    printf 'ScreenSpaceShadowQuality:0.0 = "Off"\n'
+    printf 'DepthOfField:0.0 = "false"\n'
     printf 'EnableVelocityBasedBlur:0.0 = "false"\n'
     printf 'SustainabilityMenuSceneResolution:0.0 = "full"\n'
     printf 'SkipIntro:0.0 = "true"\n'
@@ -1390,15 +1424,17 @@ iw_preseed_mwii_config() {   # <cfg_file>
 # standalone July 2025 Documents/Call of Duty MWII/players and legacy Documents/Call of Duty/players:
 #   - Launch-1 pre-seed of options.3.cod22.cst when neither options.{3,4}.cod22.cst exists (MWII_PERF_TUNE=1)
 #   - First-boot backup snapshot (.sil-mwii-firstboot.bak) before first mutation of an expanded file
-#   - Hardware-signature migration (.sil-mwii-tune-v5): only written once Version: exists in the .cst
-#     (so tuning re-applies cleanly after sp22 expands our preseed); preserves subsequent user edits
+#   - Hardware-signature migration (.sil-mwii-tune-v6): only written once Version: exists in the .cst
+#     (so tuning re-applies cleanly after sp22 expands our preseed); upgrades from .sil-mwii-tune-v5 on
+#     the same hardware non-destructively (applying only the IW9 water/SSR/weather/DoF guards + safety
+#     guards while preserving existing user edits), and preserves subsequent user edits
 #   - Always-enforced stability guards (AsyncCompute=false, ShaderQuality=Low, Tessellation=0_Off,
 #     SubdivisionLevel=0, DxrMode=Off, VRS=false, HDR=Off, GPUUploadHeaps=false, WindowsSonicEnable=false,
 #     MaxFpsOutOfFocus>=30, <=16 GB VideoMemoryScale ceiling) on every launch even when MWII_PERF_TUNE=0
 #     (opt-out only via MWII_SAFETY_GUARDS=0)
 iw_tune_mwii_config() {   # <prefix>
   [ "$game_id" = "mwii" ] || return 0
-  local perf_tune safety_guards pfx=$1 user df players cfg_name cfg stamp old_stamp preseed_mark bak has_existing tuned all_expanded
+  local perf_tune safety_guards pfx=$1 user df players cfg_name cfg stamp old_stamp preseed_mark bak has_existing tuned all_expanded prev_sig tune_mode
   perf_tune=$(iw_cfg "PERF_TUNE" "1")
   safety_guards=$(iw_cfg "SAFETY_GUARDS" "1")
   [ -n "$pfx" ] && [ -d "$pfx/drive_c/users" ] && [ ! -L "$pfx/drive_c/users" ] || return 0
@@ -1411,8 +1447,8 @@ iw_tune_mwii_config() {   # <prefix>
       [ ! -L "$user/Documents/$df" ] && [ ! -L "$user/Documents/$df/players" ] || continue
       players="$user/Documents/$df/players"
       [ -d "$players" ] || continue
-      stamp="$players/.sil-mwii-tune-v5"
-      old_stamp="$players/.sil-mwii-tune-v4"
+      stamp="$players/.sil-mwii-tune-v6"
+      old_stamp="$players/.sil-mwii-tune-v5"
       preseed_mark="$players/.sil-mwii-preseeded"
       bak="$players/.sil-mwii-firstboot.bak"
 
@@ -1444,6 +1480,13 @@ iw_tune_mwii_config() {   # <prefix>
       fi
 
       if [ "$(cat "$stamp" 2>/dev/null || true)" != "$iw9_hw_sig" ]; then
+        tune_mode="full"
+        if [ -f "$old_stamp" ] && [ ! -L "$old_stamp" ]; then
+          prev_sig=$(cat "$old_stamp" 2>/dev/null || true)
+          if [ -n "$prev_sig" ] && [ "${prev_sig#v*:}" = "${iw9_hw_sig#v*:}" ]; then
+            tune_mode="water"
+          fi
+        fi
         tuned=0
         all_expanded=1
         for cfg_name in options.4.cod22.cst options.3.cod22.cst; do
@@ -1454,12 +1497,12 @@ iw_tune_mwii_config() {   # <prefix>
           elif [ ! -e "$bak" ] && [ ! -L "$bak" ] && [ ! -f "$preseed_mark" ]; then
             cp -p "$cfg" "$bak" 2>/dev/null || true
           fi
-          if iw_tune_iw9_cst_file "$cfg" full; then
+          if iw_tune_iw9_cst_file "$cfg" "$tune_mode"; then
             tuned=1
           fi
         done
         if [ "$tuned" = 1 ] && [ "$all_expanded" = 1 ]; then
-          rm -f "$preseed_mark" "$old_stamp" 2>/dev/null || true
+          rm -f "$preseed_mark" "$old_stamp" "$players/.sil-mwii-tune-v4" 2>/dev/null || true
           printf '%s\n' "$iw9_hw_sig" > "$stamp" 2>/dev/null || true
         fi
       elif [ "$safety_guards" != "0" ]; then
@@ -1476,15 +1519,17 @@ iw_tune_mwii_config() {   # <prefix>
 # BO6/MW4 safety-guard architecture for MWIII's options.4.cod23.cst (pure awk, zero python3):
 #   - Launch-1 pre-seed when options.4.cod23.cst does not yet exist (MWIII_PERF_TUNE=1)
 #   - First-boot backup snapshot (.sil-mwiii-firstboot.bak) before first mutation of an existing file
-#   - Hardware-signature migration (.sil-mwiii-tune-v7): re-tunes only when hw_sig changes;
-#     preserves subsequent user edits while hw_sig matches
+#   - Hardware-signature migration (.sil-mwiii-tune-v8): upgrades from .sil-mwiii-tune-v7 on the same
+#     hardware non-destructively (applying only the IW9 water/SSR/weather/DoF guards + safety guards
+#     while preserving existing user edits), re-tunes fully only when hw_sig changes, and preserves
+#     subsequent user edits while hw_sig matches
 #   - Always-enforced stability guards (ShaderQuality=Low, Tessellation=0_Off, SubdivisionLevel=0,
 #     DxrMode=Off, VRS=false, HDR=Off, GPUUploadHeaps=false, WindowsSonicEnable=false, <=16 GB
 #     VideoMemoryScale ceiling) on every launch even when MWIII_PERF_TUNE=0 (opt-out only via
 #     MWIII_SAFETY_GUARDS=0)
 iw_tune_mwiii_config() {   # <prefix>
   [ "$game_id" = "mwiii" ] || return 0
-  local perf_tune safety_guards pfx=$1 user players cfg stamp preseed_mark bak
+  local perf_tune safety_guards pfx=$1 user players cfg stamp old_stamp preseed_mark bak prev_sig tune_mode
   perf_tune=$(iw_cfg "PERF_TUNE" "1")
   safety_guards=$(iw_cfg "SAFETY_GUARDS" "1")
   [ -n "$pfx" ] && [ -d "$pfx/drive_c/users" ] && [ ! -L "$pfx/drive_c/users" ] || return 0
@@ -1496,7 +1541,8 @@ iw_tune_mwiii_config() {   # <prefix>
     players="$user/Documents/$doc_folder/players"
     [ -d "$players" ] || continue
     cfg="$players/options.4.cod23.cst"
-    stamp="$players/.sil-mwiii-tune-v7"
+    stamp="$players/.sil-mwiii-tune-v8"
+    old_stamp="$players/.sil-mwiii-tune-v7"
     preseed_mark="$players/.sil-mwiii-preseeded"
     bak="$players/.sil-mwiii-firstboot.bak"
 
@@ -1518,11 +1564,18 @@ iw_tune_mwiii_config() {   # <prefix>
     fi
 
     if [ "$(cat "$stamp" 2>/dev/null || true)" != "$iw9_hw_sig" ]; then
+      tune_mode="full"
+      if [ -f "$old_stamp" ] && [ ! -L "$old_stamp" ]; then
+        prev_sig=$(cat "$old_stamp" 2>/dev/null || true)
+        if [ -n "$prev_sig" ] && [ "${prev_sig#v*:}" = "${iw9_hw_sig#v*:}" ]; then
+          tune_mode="water"
+        fi
+      fi
       if [ ! -e "$bak" ] && [ ! -L "$bak" ] && [ ! -f "$preseed_mark" ]; then
         cp -p "$cfg" "$bak" 2>/dev/null || true
       fi
-      if iw_tune_iw9_cst_file "$cfg" full; then
-        rm -f "$preseed_mark" 2>/dev/null || true
+      if iw_tune_iw9_cst_file "$cfg" "$tune_mode"; then
+        rm -f "$preseed_mark" "$old_stamp" "$players/.sil-mwiii-tune-v6" 2>/dev/null || true
         printf '%s\n' "$iw9_hw_sig" > "$stamp" 2>/dev/null || true
       fi
     elif [ "$safety_guards" != "0" ]; then
@@ -2244,7 +2297,7 @@ iw_plan_display() {
 
 iw_crossarch_metal() {
   local fast_ir m4opt_def=1 bounds_def=1 nan_def=0 drawables=3 raw_m4opt has_m4opt=0 raw_stage_bc raw_rm raw_vram_mb="" os_build
-  local gptk_ver="" gptk_tag="" default_exe_ov="gotg.exe" ffn_def="" coh_def="" rgb32_def=""
+  local gptk_ver="" gptk_tag="" default_exe_ov="gotg.exe" ffn_def="" coh_def="" rgb32_def="" rtz_def=""
   local raw_fg="" m4_opt_dylib="$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
   fast_ir=$(iw_cfg "D3DM_FAST_IR" "0")
   if [ "$fast_ir" != "0" ]; then
@@ -2286,25 +2339,32 @@ iw_crossarch_metal() {
   esac
 
   if [ "$game_id" = "mwii" ] || [ "$game_id" = "mwiii" ]; then
-    # BO7/BO6/IW8 parity on Apple Silicon for IW9 (MWII & MWIII):
-    # - When libdx12-metal4-opt-arm64.dylib is active (has_m4opt=1): Apple7 (M1) defaults
-    #   nan=0,0 protected by SIL_IR_FLUSH_FRAG_NAN=1 (restoring D3DMDevice::EnableWriteBufferImmediate=1
-    #   by replacing D3DM_EXE_OVERRIDE=gotg.exe with UnknownApp ${P}-native-opt); Apple8+ (M2-M5+)
-    #   defaults nan=1,1 unless FAST_IR=1.
-    # - When has_m4opt=0 (opt-out or dylib absent): fail closed to gotg.exe + nan=1,1 (unless FAST_IR=1)
-    #   so Apple7 never loses fragment NaN protection.
-    rgb32_def="0"
+    # Universal M1-M5+ IW9 HDR/water/compute safety triad on MWII & MWIII:
+    # - D3DM_FORCE_RTZ_TEXWRITE=1 (stops Wetwork FP16/R11G11B10F +Inf -> NaN bloom/water explosions;
+    #   <0.5 ms HW RTZ on Apple7/8 M1-M2, SW F16 clamp on Apple9/10 M3-M5+; .rtz0/.rtz1 cache isolated).
+    # - D3DM_SAMPLE_NAN_TO_ZERO=1 + D3DM_FLUSH_POS_INF_TO_NAN=1 across ALL M1-M5+ (never nan=0,0 on M1),
+    #   preserving Apple's mandatory full-stage sample-NaN zeroing on M1-M4 (Apple7/8/9) and M5+ HW guard
+    #   (SIL_SAMPLE_NAN_STAGE_MASK unset by default; explicit opt-in via <P>_SAMPLE_NAN_STAGE_MASK=<mask>
+    #   with .snm<hex> cache isolation).
+    # - D3DM_SUPPORT_RGB32_TYPED_BUFFERS=1 (prevents silent 1/3-stride R32G32B32 corruption;
+    #   .rgb0/.rgb1 cache isolated).
+    # - When has_m4opt=1: UnknownApp ${P}-native-opt + SIL_IR_FLUSH_FRAG_NAN=1 + CS-only
+    #   SIL_IR_COHERENT_MASK=0x100 + CS-only SIL_BC_STAGE_MASK=0x100.
+    # - When has_m4opt=0 (opt-out or dylib absent): fail closed to gotg.exe + full-stage bc=1/nan=1,1
+    #   + rgb32=1 + rtz=1 (unless FAST_IR=1), cleanly unsetting all SIL_* m4opt vars.
+    if [ "$fast_ir" = "0" ]; then
+      nan_def=1
+      rgb32_def="1"
+      rtz_def="1"
+    else
+      nan_def=0
+      rgb32_def="0"
+      rtz_def="0"
+    fi
     if [ "$has_m4opt" = "1" ]; then
       default_exe_ov="${P}-native-opt"
       ffn_def="1"
       coh_def="0x100"
-      if [ "$fast_ir" = "0" ] && [ "${chip_gen:-1}" -ge 2 ]; then
-        nan_def=1
-      else
-        nan_def=0
-      fi
-    elif [ "$fast_ir" = "0" ]; then
-      nan_def=1
     fi
   else
     if [ "$fast_ir" = "0" ]; then
@@ -2316,11 +2376,16 @@ iw_crossarch_metal() {
   export D3DM_SAMPLE_NAN_TO_ZERO="$(iw_cfg "D3DM_SAMPLE_NAN_TO_ZERO" "$nan_def")"
   export D3DM_FLUSH_POS_INF_TO_NAN="$(iw_cfg "D3DM_FLUSH_POS_INF_TO_NAN" "$nan_def")"
   export D3DM_POSITION_INVARIANCE="$(iw_cfg "D3DM_POSITION_INVARIANCE" "0")"
-  local raw_rgb32
-  raw_rgb32=$(iw_cfg "D3DM_RGB32_TYPED_BUFFERS" "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-$rgb32_def}")
+  local raw_rgb32 raw_rtz
+  raw_rgb32=$(iw_cfg "D3DM_RGB32_TYPED_BUFFERS" "$(iw_cfg "D3DM_SUPPORT_RGB32_TYPED_BUFFERS" "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-$rgb32_def}")")
   case "$raw_rgb32" in
     0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$raw_rgb32" ;;
     *)   unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS ;;
+  esac
+  raw_rtz=$(iw_cfg "D3DM_FORCE_RTZ_TEXWRITE" "${D3DM_FORCE_RTZ_TEXWRITE:-$rtz_def}")
+  case "$raw_rtz" in
+    0|1) export D3DM_FORCE_RTZ_TEXWRITE="$raw_rtz" ;;
+    *)   unset D3DM_FORCE_RTZ_TEXWRITE ;;
   esac
   export D3DM_EXE_OVERRIDE="$(iw_cfg "D3DM_EXE_OVERRIDE" "$default_exe_ov")"
   export WINE_METAL_MAX_DRAWABLES="$drawables"
@@ -2367,7 +2432,7 @@ iw_crossarch_metal() {
     esac
     raw_snm=$(iw_cfg "SAMPLE_NAN_STAGE_MASK" "${SIL_SAMPLE_NAN_STAGE_MASK:-}")
     case "$raw_snm" in
-      ''|off|OFF|unset|UNSET|auto|AUTO)
+      ''|off|OFF|unset|UNSET|auto|AUTO|disabled|DISABLED)
         unset SIL_SAMPLE_NAN_STAGE_MASK
         ;;
       *)
@@ -2438,7 +2503,10 @@ iw_crossarch_metal() {
     [ -n "$eff_coh_tag" ] && cache_suffix="${cache_suffix}.coh${eff_coh_tag}"
   fi
   case "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" in
-    0|1) cache_suffix="${cache_suffix}.rgb32${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}" ;;
+    0|1) cache_suffix="${cache_suffix}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}" ;;
+  esac
+  case "${D3DM_FORCE_RTZ_TEXWRITE:-}" in
+    0|1) cache_suffix="${cache_suffix}.rtz${D3DM_FORCE_RTZ_TEXWRITE}" ;;
   esac
   case "${SIL_IR_FLUSH_FRAG_NAN:-}" in
     0|1) cache_suffix="${cache_suffix}.ffn${SIL_IR_FLUSH_FRAG_NAN}" ;;
@@ -3151,7 +3219,7 @@ iw_launch_crossarch() {
   local gptk4_ver mtl_ver=3
   gptk4_ver=$(iw_gptk4_version)
   [ "$D3DM_MTL4" = "1" ] && mtl_ver=4
-  printf '%s\n' "--- $(date) ${game_title} [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] mode=${iw_mode} dir=$iw_dir exe=${iw_exe_rel} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p driver=${drv_name:-none} msync=${WINEMSYNC} esync=${WINEESYNC} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} stage_bc=${iw_eff_stage_bc} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} ffn=${SIL_IR_FLUSH_FRAG_NAN:-off} coh=${SIL_IR_COHERENT_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-def} ov=${D3DM_EXE_OVERRIDE} vram_cap=${iw_eff_vram_cap:-off} rm=${iw_eff_rm:-off} fg=${iw_eff_dlss_fg:-0} drawables=${WINE_METAL_MAX_DRAWABLES} ca_nop=${use_ca_nop} ca_abi=${ca_abi:-none} drv_host=${iw_sc_drv_host} rwx_elide=${eff_rwx_elide} ntqit=${eff_ntqit_fast} sysfast=${eff_syscall_fast} keyguard=${eff_async_key_guard} fsprom=${eff_fs_promote} crt=${eff_arm64_crt} novk=${eff_skip_vulkan} noxess=${eff_skip_xess} ov_nodx12=${eff_overlay_nodx12} ov_off=${eff_disable_overlay} bink=${eff_bink} oodle=${eff_oodle} stess=${eff_skip_tess} reflex=${use_reflex} tap=${eff_reflex_metal_tap:-def} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} mic=${eff_mic} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$iw_log"
+  printf '%s\n' "--- $(date) ${game_title} [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] mode=${iw_mode} dir=$iw_dir exe=${iw_exe_rel} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p driver=${drv_name:-none} msync=${WINEMSYNC} esync=${WINEESYNC} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} stage_bc=${iw_eff_stage_bc} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} snm=${SIL_SAMPLE_NAN_STAGE_MASK:-off} ffn=${SIL_IR_FLUSH_FRAG_NAN:-off} coh=${SIL_IR_COHERENT_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-def} rtz=${D3DM_FORCE_RTZ_TEXWRITE:-def} ov=${D3DM_EXE_OVERRIDE} vram_cap=${iw_eff_vram_cap:-off} rm=${iw_eff_rm:-off} fg=${iw_eff_dlss_fg:-0} drawables=${WINE_METAL_MAX_DRAWABLES} ca_nop=${use_ca_nop} ca_abi=${ca_abi:-none} drv_host=${iw_sc_drv_host} rwx_elide=${eff_rwx_elide} ntqit=${eff_ntqit_fast} sysfast=${eff_syscall_fast} keyguard=${eff_async_key_guard} fsprom=${eff_fs_promote} crt=${eff_arm64_crt} novk=${eff_skip_vulkan} noxess=${eff_skip_xess} ov_nodx12=${eff_overlay_nodx12} ov_off=${eff_disable_overlay} bink=${eff_bink} oodle=${eff_oodle} stess=${eff_skip_tess} reflex=${use_reflex} tap=${eff_reflex_metal_tap:-def} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} mic=${eff_mic} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$iw_log"
   printf 'session log: %s\n' "$session_log" >> "$iw_log"
   local req_eng
   req_eng=$(iw_cfg "ENGINE" "auto")

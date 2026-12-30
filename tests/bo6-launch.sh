@@ -206,14 +206,17 @@ cp "$tmp/stub_wrap" "$eng/bin/wine"
 cat > "$eng/bin/wine.sh" <<'WINE'
 #!/bin/bash
 cwd=$(pwd -P)
-printf 'WINE|cwd=%s|dyld=%s|overrides=%s|abi=%s|ss=%s|dismiss=%s|perf=%s|mic=%s|mtl4=%s|mfx=%s|bc=%s|sbm=%s|rm=%s|vram=%s|rgb32=%s|cache=%s|draw=%s|maxfps=%s|hud=%s|args=%s\n' \
+printf 'WINE|cwd=%s|dyld=%s|overrides=%s|abi=%s|ss=%s|dismiss=%s|perf=%s|mic=%s|mtl4=%s|mfx=%s|bc=%s|sbm=%s|rm=%s|vram=%s|rgb32=%s|rtz=%s|nan=%s,%s|snm=%s|cache=%s|draw=%s|maxfps=%s|hud=%s|args=%s\n' \
   "$cwd" "${STUB_DYLD_SEEN:-}" "${WINEDLLOVERRIDES:-}" "${SIL_BO6_CA_ABI:-}" \
   "${BO6_CA_SINGLE_STEP-<unset>}" \
   "${BO6_DISMISS_OPTIMAL-<unset>}" "${BO6_PERF_TUNE-<unset>}" "${BO6_MIC_CAPTURE-<unset>}" \
   "${D3DM_MTL4:-}" "${D3DM_ENABLE_METALFX:-}" "${D3DM_BOUNDS_CHECK:-}" \
   "${SIL_BC_STAGE_MASK-<unset>}" "${SIL_MTLFX_REACTIVE_MODE-<unset>}" \
   "${SIL_VRAM_BUDGET_MB-<unset>}" \
-  "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS-<unset>}" "${DIRHELPER_USER_DIR_SUFFIX:-}" \
+  "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS-<unset>}" \
+  "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}" \
+  "${D3DM_SAMPLE_NAN_TO_ZERO-<unset>}" "${D3DM_FLUSH_POS_INF_TO_NAN-<unset>}" \
+  "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}" "${DIRHELPER_USER_DIR_SUFFIX:-}" \
   "${WINE_METAL_MAX_DRAWABLES:-}" \
   "${D3DM_MAX_FPS:-}" "${MTL_HUD_ENABLED:-}" "$*" >> "$TEST_EVENTS"
 
@@ -485,10 +488,12 @@ elif [ "$host_mem_gb" -le 16 ]; then host_vram_want="6144"
 elif [ "$host_mem_gb" -le 20 ]; then host_vram_want="8192"
 else host_vram_want="<unset>"
 fi
-echo "$game_line" | grep -Fq "sbm=0x100|rm=0|vram=${host_vram_want}|rgb32=0|" || \
+host_snm_want="<unset>"
+host_snm_tag=""
+echo "$game_line" | grep -Fq "sbm=0x100|rm=0|vram=${host_vram_want}|rgb32=1|rtz=1|nan=1,1|snm=${host_snm_want}|" || \
   fail "BO6 default Metal 4 opt env mismatch (host_mem_gb=$host_mem_gb): $game_line"
-echo "$game_line" | grep -Eq 'cache=[^|]+\.sbm100\.[^|]*rgb0' || \
-  fail "BO6 default cache tag missing .sbm100/.rgb0: $game_line"
+echo "$game_line" | grep -Eq "cache=[^|]+\\.sbm100\\.snan1\\.fnan1\\.rgb1\\.rtz1(\\.os[^|]+)?\\|" || \
+  fail "BO6 default cache tag missing .sbm100/.snan1/.fnan1/.rgb1/.rtz1: $game_line"
 if grep -v 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" | grep -qE 'libbo6-crossarch-arm64\.dylib|libdx12-direct-scanout-arm64\.dylib|libdx12-shader-cache-arm64\.dylib|libdx12-metal4-opt-arm64\.dylib'; then
   fail "game shim, Direct Scanout, Shader Cache, or Metal4-Opt dylib leaked to non-game process!"
 fi
@@ -529,21 +534,21 @@ OWN_BO6_DIR="$game" BO6_CA_SINGLE_STEP=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/
 game_line_ss0=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
 echo "$game_line_ss0" | grep -Fq 'ss=0|' || fail "BO6_CA_SINGLE_STEP=0 override not honored: $game_line_ss0"
 echo "$game_line_ss0" | grep -Fq "dyld=$kit/payload/bo6/libbo6-crossarch-arm64.dylib:$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib:$kit/payload/dx12/libdx12-shader-cache-arm64.dylib:$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib|" || fail "BO6_CA_SINGLE_STEP=0 should still inject all 4 dylibs: $game_line_ss0"
-echo "$game_line_ss0" | grep -Fq "sbm=0x100|rm=0|vram=${host_vram_want}|rgb32=0|" || fail "default BO6 launch should export sbm=0x100, rm=0, vram=$host_vram_want, rgb32=0: $game_line_ss0"
+echo "$game_line_ss0" | grep -Fq "sbm=0x100|rm=0|vram=${host_vram_want}|rgb32=1|rtz=1|nan=1,1|snm=${host_snm_want}|" || fail "default BO6 launch should export sbm=0x100, rm=0, vram=$host_vram_want, rgb32=1, rtz=1, nan=1,1, snm=$host_snm_want: $game_line_ss0"
 : > "$events"
-OWN_BO6_DIR="$game" BO6_STAGE_BC=0 BO6_MTLFX_REACTIVE_MODE=off BO6_VRAM_BUDGET_MB=0 BO6_D3DM_RGB32_TYPED_BUFFERS=1 /bin/bash "$kit/bo6.sh" launch > "$tmp/rgb1.out" 2>&1 || fail "launch with BO6 opt-outs failed"
-game_line_rgb1=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
-echo "$game_line_rgb1" | grep -Fq 'sbm=<unset>|rm=<unset>|vram=<unset>|rgb32=1|' || fail "BO6 stage-bc/reactive/vram/rgb32 opt-outs not honored: $game_line_rgb1"
-echo "$game_line_rgb1" | grep -Eq 'cache=[^|]+\.rgb1(\.os[^|]+)?\|' || fail "BO6_D3DM_RGB32_TYPED_BUFFERS=1 did not isolate cache suffix: $game_line_rgb1"
-if echo "$game_line_rgb1" | grep -Fq '.sbm'; then
-  fail "BO6_STAGE_BC=0 unexpectedly tagged .sbm in cache suffix: $game_line_rgb1"
+OWN_BO6_DIR="$game" BO6_STAGE_BC=0 BO6_SAMPLE_NAN_STAGE_MASK=off SIL_SAMPLE_NAN_STAGE_MASK=0x100 BO6_MTLFX_REACTIVE_MODE=off BO6_VRAM_BUDGET_MB=0 BO6_D3DM_RGB32_TYPED_BUFFERS=0 BO6_D3DM_FORCE_RTZ_TEXWRITE=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/rgb0_rtz0.out" 2>&1 || fail "launch with BO6 opt-outs failed"
+game_line_rgb0=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
+echo "$game_line_rgb0" | grep -Fq 'sbm=<unset>|rm=<unset>|vram=<unset>|rgb32=0|rtz=0|nan=1,1|snm=<unset>|' || fail "BO6 stage-bc/snm/reactive/vram/rgb32/rtz opt-outs not honored: $game_line_rgb0"
+echo "$game_line_rgb0" | grep -Eq 'cache=[^|]+\.snan1\.fnan1\.rgb0\.rtz0(\.os[^|]+)?\|' || fail "BO6 rgb32=0 rtz=0 did not isolate cache suffix: $game_line_rgb0"
+if echo "$game_line_rgb0" | grep -Eq '\.(sbm|snm)'; then
+  fail "BO6_STAGE_BC=0 / BO6_SAMPLE_NAN_STAGE_MASK=off unexpectedly tagged .sbm/.snm in cache suffix: $game_line_rgb0"
 fi
 : > "$events"
 OWN_BO6_DIR="$game" BO6_VRAM_BUDGET_MB=5120 /bin/bash "$kit/bo6.sh" launch > "$tmp/vram5120.out" 2>&1 || fail "launch with BO6_VRAM_BUDGET_MB=5120 failed"
 game_line_vram=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
-echo "$game_line_vram" | grep -Fq 'sbm=0x100|rm=0|vram=5120|rgb32=0|' || fail "BO6_VRAM_BUDGET_MB=5120 override not honored: $game_line_vram"
-echo "$game_line_vram" | grep -Eq 'cache=[^|]+\.sbm100\.[^|]*rgb0' || fail "BO6_VRAM_BUDGET_MB=5120 unexpectedly changed shader cache tag: $game_line_vram"
-pass "BO6_CROSSARCH_NOP=0, BO6_DIRECT_SCANOUT=0, BO6_METAL4_OPT=0, BO6_STAGE_BC=0, BO6_MTLFX_REACTIVE_MODE=off, BO6_VRAM_BUDGET_MB, BO6_CA_SINGLE_STEP=0, and BO6_D3DM_RGB32_TYPED_BUFFERS honored"
+echo "$game_line_vram" | grep -Fq "sbm=0x100|rm=0|vram=5120|rgb32=1|rtz=1|nan=1,1|snm=${host_snm_want}|" || fail "BO6_VRAM_BUDGET_MB=5120 override not honored: $game_line_vram"
+echo "$game_line_vram" | grep -Eq "cache=[^|]+\\.sbm100\\.snan1\\.fnan1\\.rgb1\\.rtz1${host_snm_tag}(\\.os[^|]+)?\\|" || fail "BO6_VRAM_BUDGET_MB=5120 unexpectedly changed shader cache tag: $game_line_vram"
+pass "BO6_CROSSARCH_NOP=0, BO6_DIRECT_SCANOUT=0, BO6_METAL4_OPT=0, BO6_STAGE_BC=0, BO6_SAMPLE_NAN_STAGE_MASK=off, BO6_MTLFX_REACTIVE_MODE=off, BO6_VRAM_BUDGET_MB, BO6_CA_SINGLE_STEP=0, BO6_D3DM_RGB32_TYPED_BUFFERS, and BO6_D3DM_FORCE_RTZ_TEXWRITE honored"
 
 # 7. Verify lockfile safety (ignore symlinks and non-4-byte files) & symlinked r4v3n_steam_files safety
 keep_4b="$tmp/keep-4b"
@@ -669,13 +674,21 @@ pass "pre-Metal CrossArch rc=134 auto-retries once while post-Metal rc=134 never
   }
   unset BO6_OS_BUILD BO6_D3DM_MTL4 BO6_METALFX BO6_D3DM_FAST_IR BO6_D3DM_BOUNDS_CHECK \
         BO6_D3DM_SAMPLE_NAN_TO_ZERO BO6_D3DM_FLUSH_POS_INF_TO_NAN BO6_D3DM_POSITION_INVARIANCE \
+        BO6_D3DM_RGB32_TYPED_BUFFERS D3DM_SUPPORT_RGB32_TYPED_BUFFERS \
+        BO6_D3DM_FORCE_RTZ_TEXWRITE D3DM_FORCE_RTZ_TEXWRITE \
+        BO6_SAMPLE_NAN_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK \
         BO6_D3DM_EXE_OVERRIDE BO6_FLUSH_FRAG_NAN BO6_SKIP_TESS BO6_CACHE_SUFFIX \
         BO6_AIR_DISCARD_NORETURN BO6_METALFE_REASSOCIATE BO6_AGX3_HOIST \
         BO6_VRAM_BUDGET_MB SIL_VRAM_BUDGET_MB BO6_IR_FLUSH_FRAG_NAN SIL_IR_FLUSH_FRAG_NAN
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_OSBUILD="26C62" bo6_graphics
-  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.os26C62" ] || \
-    fail "M1 .os<build> mismatch: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX"
+  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$D3DM_EXE_OVERRIDE/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_IR_COHERENT_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/1/1/<unset>/gotg.exe/0/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62" ] || \
+    fail "M1 safety triad/.os<build> mismatch: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$D3DM_EXE_OVERRIDE/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_IR_COHERENT_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+
+  # M5+ (Apple10+) keeps nan=1,1 + rtz=1 + rgb32=1 while leaving SIL_SAMPLE_NAN_STAGE_MASK unset
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M5 Pro" MOCK_OSBUILD="26C62" bo6_graphics
+  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/1/1/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62" ] || \
+    fail "M5 Pro safety triad mismatch: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
 
   # Hook 5 universal RAM scaling across 8..64 GB (incl. 16->32 GB repeated-call non-bleed via bo6_auto_vram_mb)
   GB=1073741824
@@ -684,7 +697,7 @@ pass "pre-Metal CrossArch rc=134 auto-retries once while post-Metal rc=134 never
     BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((ram*GB)) MOCK_OSBUILD="26C62" bo6_graphics
     [ "${SIL_VRAM_BUDGET_MB-<unset>}" = "$want" ] || \
       fail "bo6_graphics RAM=${ram}GB SIL_VRAM_BUDGET_MB expected $want, got ${SIL_VRAM_BUDGET_MB-<unset>}"
-    [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.os26C62" ] || \
+    [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62" ] || \
       fail "bo6_graphics VRAM budget changed cache suffix: $DIRHELPER_USER_DIR_SUFFIX"
   done
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) BO6_VRAM_BUDGET_MB=0 MOCK_OSBUILD="26C62" bo6_graphics
@@ -695,47 +708,65 @@ pass "pre-Metal CrossArch rc=134 auto-retries once while post-Metal rc=134 never
   [ "${SIL_VRAM_BUDGET_MB-<unset>}" = "5120" ] || fail "BO6_VRAM_BUDGET_MB=5120 override failed on 32GB"
   unset SIL_VRAM_BUDGET_MB
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) BO6_METAL4_OPT=0 SIL_IR_FLUSH_FRAG_NAN=1 MOCK_OSBUILD="26C62" bo6_graphics
-  [ "${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>/<unset>" ] || \
-    fail "BO6_METAL4_OPT=0 did not unset SIL_VRAM_BUDGET_MB/SIL_IR_FLUSH_FRAG_NAN"
-  [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.rgb0.os26C62" ] || \
-    fail "BO6_METAL4_OPT=0 leaked .ffn tag: $DIRHELPER_USER_DIR_SUFFIX"
+  [ "${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}" = "<unset>/<unset>/<unset>" ] || \
+    fail "BO6_METAL4_OPT=0 did not unset SIL_VRAM_BUDGET_MB/SIL_IR_FLUSH_FRAG_NAN/SIL_SAMPLE_NAN_STAGE_MASK"
+  [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.snan1.fnan1.rgb1.rtz1.os26C62" ] || \
+    fail "BO6_METAL4_OPT=0 leaked .sbm/.snm/.ffn tag: $DIRHELPER_USER_DIR_SUFFIX"
   unset SIL_IR_FLUSH_FRAG_NAN
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) SIL_IR_FLUSH_FRAG_NAN=0 MOCK_OSBUILD="26C62" bo6_graphics
-  [ "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.ffn0.os26C62" ] || \
+  [ "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.ffn0.os26C62" ] || \
     fail "BO6 SIL_IR_FLUSH_FRAG_NAN=0 cache isolation mismatch: ${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
   unset SIL_IR_FLUSH_FRAG_NAN
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) BO6_IR_FLUSH_FRAG_NAN=1 SIL_IR_FLUSH_FRAG_NAN=0 MOCK_OSBUILD="26C62" bo6_graphics
-  [ "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.ffn1.os26C62" ] || \
+  [ "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.ffn1.os26C62" ] || \
     fail "BO6 BO6_IR_FLUSH_FRAG_NAN=1 precedence/tag mismatch: ${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
   unset SIL_IR_FLUSH_FRAG_NAN
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) BO6_IR_FLUSH_FRAG_NAN=off SIL_IR_FLUSH_FRAG_NAN=1 MOCK_OSBUILD="26C62" bo6_graphics
-  [ "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.os26C62" ] || \
+  [ "${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62" ] || \
     fail "BO6 BO6_IR_FLUSH_FRAG_NAN=off did not unset/omit .ffn: ${SIL_IR_FLUSH_FRAG_NAN-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
   unset SIL_IR_FLUSH_FRAG_NAN
   (
     kit="$tmp/no-m4-bo6-kit"
     BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" MOCK_MEM=$((16*GB)) SIL_IR_FLUSH_FRAG_NAN=1 MOCK_OSBUILD="26C62" bo6_graphics
-    [ "${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>/<unset>" ] || \
-      fail "missing dylib did not unset SIL_VRAM_BUDGET_MB/SIL_IR_FLUSH_FRAG_NAN"
-    [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.rgb0.os26C62" ] || \
-      fail "missing dylib leaked .ffn tag: $DIRHELPER_USER_DIR_SUFFIX"
+    [ "${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}" = "<unset>/<unset>/<unset>" ] || \
+      fail "missing dylib did not unset SIL_VRAM_BUDGET_MB/SIL_IR_FLUSH_FRAG_NAN/SIL_SAMPLE_NAN_STAGE_MASK"
+    [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.snan1.fnan1.rgb1.rtz1.os26C62" ] || \
+      fail "missing dylib leaked .sbm/.snm/.ffn tag: $DIRHELPER_USER_DIR_SUFFIX"
   )
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M2 Pro" MOCK_OSBUILD="26C62" bo6_graphics
-  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb0.os26C62" ] || \
-    fail "M2 Pro NaN/.os<build> mismatch: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX"
+  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$D3DM_FORCE_RTZ_TEXWRITE/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "1/1/1/1/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62" ] || \
+    fail "M2 Pro NaN/RTZ/RGB32/.os<build> mismatch: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/$D3DM_FORCE_RTZ_TEXWRITE/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M2 Max" BO6_OS_BUILD="26C62-beta/1!" bo6_graphics
-  [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb0.os26C62beta1" ] || \
+  [ "$DIRHELPER_USER_DIR_SUFFIX" = "io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62beta1" ] || \
     fail "BO6_OS_BUILD sanitization mismatch: $DIRHELPER_USER_DIR_SUFFIX"
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M2 Pro" BO6_D3DM_SAMPLE_NAN_TO_ZERO=0 BO6_D3DM_FLUSH_POS_INF_TO_NAN=0 BO6_OS_BUILD="26C62" bo6_graphics
-  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb0.os26C62" ] || \
-    fail "M2 explicit NaN=0 override failed: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX"
+  [ "$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.rgb1.rtz1.os26C62" ] || \
+    fail "M2 explicit NaN=0 override failed: $D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" BO6_D3DM_FORCE_RTZ_TEXWRITE=0 BO6_OS_BUILD="26C62" bo6_graphics
+  [ "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz0.os26C62" ] || \
+    fail "BO6_D3DM_FORCE_RTZ_TEXWRITE=0 override failed: ${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+  unset D3DM_FORCE_RTZ_TEXWRITE
+
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" BO6_D3DM_FORCE_RTZ_TEXWRITE=off D3DM_FORCE_RTZ_TEXWRITE=1 BO6_OS_BUILD="26C62" bo6_graphics
+  [ "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.os26C62" ] || \
+    fail "BO6_D3DM_FORCE_RTZ_TEXWRITE=off override failed: ${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M1 Pro" BO6_SAMPLE_NAN_STAGE_MASK=off SIL_SAMPLE_NAN_STAGE_MASK=0x100 BO6_OS_BUILD="26C62" bo6_graphics
+  [ "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62" ] || \
+    fail "BO6_SAMPLE_NAN_STAGE_MASK=off override failed: ${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+
+  BO6_OS_VERSION="27.3" MOCK_CPU="Apple M5 Max" BO6_SAMPLE_NAN_STAGE_MASK=0x104 BO6_OS_BUILD="26C62" bo6_graphics
+  [ "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0x104/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.snm104.os26C62" ] || \
+    fail "M5 explicit BO6_SAMPLE_NAN_STAGE_MASK=0x104 override failed: ${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
+  unset SIL_SAMPLE_NAN_STAGE_MASK
 
   BO6_OS_VERSION="27.3" MOCK_CPU="Apple M2 Pro" BO6_D3DM_FAST_IR=1 BO6_OS_BUILD="26C62" bo6_graphics
-  [ "$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/0/io.siliconium.bo6.crossarch.mtl1.bc0.rgb0.os26C62" ] || \
-    fail "M2 FAST_IR=1 override failed: $D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX"
+  [ "$D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/0/0/<unset>/<unset>/io.siliconium.bo6.crossarch.mtl1.bc0.rgb0.os26C62" ] || \
+    fail "M2 FAST_IR=1 override failed: $D3DM_BOUNDS_CHECK/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$D3DM_SUPPORT_RGB32_TYPED_BUFFERS/${D3DM_FORCE_RTZ_TEXWRITE-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX"
 
   # 12b. CrossArchitecture binary pre-flight check & engine signature invalidation on DLL/CA changes
   BO6_OS_VERSION="27.3" bo6_has_gptk4_crossarch || fail "bo6_has_gptk4_crossarch should succeed with valid stub GPTK4"
@@ -914,11 +945,12 @@ echo "$nopy_game_line" | grep -Fq 'args=C:\bo6\sp24\sp24-cod.exe custom_tok spac
   fail "bo6_clean_r4v3n_files failed under shadowed python3"
 pass "bo6.sh launch, !start_sp24.bat parser (quotes/redirs/chains), and r4v3n cleanup work with zero python3"
 
-# 15. Fix B: bo6_stop_wineserver fallback reaps orphaned winedevice.exe / plugplay.exe strictly
-#     within target WINEPREFIX while sparing sibling prefixes and rejecting symlinked prefixes.
+# 15. Fix B: bo6_stop_wineserver fallback reaps orphaned Wine daemons (winedevice.exe,
+#     plugplay.exe, explorer.exe /desktop, services.exe, svchost.exe, rpcss.exe, conhost.exe)
+#     strictly within target WINEPREFIX while sparing sibling prefixes and rejecting symlinks and "/".
 pfx_a="$tmp/reap-pfx-a"
 pfx_b="$tmp/reap-pfx-b"
-mkdir -p "$pfx_a/drive_c/windows" "$pfx_b/drive_c/windows"
+mkdir -p "$pfx_a/drive_c/windows/system32" "$pfx_b/drive_c/windows/system32"
 ln -s "$pfx_b" "$tmp/reap-pfx-link"
 (cd "$pfx_a/drive_c" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\winedevice.exe') &
 wd_a=$!
@@ -926,24 +958,135 @@ decoy_pids+=("$wd_a")
 (cd "$pfx_a/drive_c/windows" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\plugplay.exe') &
 pp_a=$!
 decoy_pids+=("$pp_a")
+(cd "$pfx_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\explorer.exe' '/desktop') &
+exp_a=$!
+decoy_pids+=("$exp_a")
+(cd "$pfx_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\services.exe') &
+svc_a=$!
+decoy_pids+=("$svc_a")
+(cd "$pfx_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\svchost.exe') &
+svh_a=$!
+decoy_pids+=("$svh_a")
+(cd "$pfx_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\rpcss.exe') &
+rpc_a=$!
+decoy_pids+=("$rpc_a")
+(cd "$pfx_a/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\conhost.exe') &
+con_a=$!
+decoy_pids+=("$con_a")
 (cd "$pfx_b/drive_c" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\winedevice-ec.exe') &
 wd_b=$!
 decoy_pids+=("$wd_b")
+(cd "$pfx_b/drive_c/windows/system32" && exec /usr/bin/python3 -I -c 'import time; time.sleep(30)' 'C:\windows\system32\explorer.exe' '/desktop') &
+exp_b=$!
+decoy_pids+=("$exp_b")
 sleep 0.25
 (
   home="$SIL_HOME"
   . "$kit/tools/bo6-crossarch.sh"
   unset -f sil_ca_stop_wineserver 2>/dev/null || true
   WINEPREFIX="$pfx_a" bo6_stop_wineserver "$eng/bin/wineserver"
-  # Symlinked prefix pointing to pfx_b MUST be ignored
+  # Symlinked prefix pointing to pfx_b and "/" MUST be ignored
   WINEPREFIX="$tmp/reap-pfx-link" bo6_stop_wineserver "$eng/bin/wineserver"
+  WINEPREFIX="/" bo6_stop_wineserver "$eng/bin/wineserver"
 )
 sleep 0.15
 if kill -0 "$wd_a" 2>/dev/null; then fail "bo6_stop_wineserver failed to reap target prefix winedevice.exe"; fi
 if kill -0 "$pp_a" 2>/dev/null; then fail "bo6_stop_wineserver failed to reap target prefix plugplay.exe"; fi
+if kill -0 "$exp_a" 2>/dev/null; then fail "bo6_stop_wineserver failed to reap target prefix explorer.exe /desktop"; fi
+if kill -0 "$svc_a" 2>/dev/null; then fail "bo6_stop_wineserver failed to reap target prefix services.exe"; fi
+if kill -0 "$svh_a" 2>/dev/null; then fail "bo6_stop_wineserver failed to reap target prefix svchost.exe"; fi
+if kill -0 "$rpc_a" 2>/dev/null; then fail "bo6_stop_wineserver failed to reap target prefix rpcss.exe"; fi
+if kill -0 "$con_a" 2>/dev/null; then fail "bo6_stop_wineserver failed to reap target prefix conhost.exe"; fi
 kill -0 "$wd_b" 2>/dev/null || fail "bo6_stop_wineserver killed sibling prefix winedevice-ec.exe!"
-kill -KILL "$wd_b" 2>/dev/null || true
-wait "$wd_a" "$pp_a" "$wd_b" 2>/dev/null || true
-pass "bo6_stop_wineserver reaps orphan winedevice.exe/plugplay.exe strictly scoped to target prefix"
+kill -0 "$exp_b" 2>/dev/null || fail "bo6_stop_wineserver killed sibling prefix explorer.exe /desktop!"
+kill -KILL "$wd_b" "$exp_b" 2>/dev/null || true
+wait "$wd_a" "$pp_a" "$exp_a" "$svc_a" "$svh_a" "$rpc_a" "$con_a" "$wd_b" "$exp_b" 2>/dev/null || true
+pass "bo6_stop_wineserver reaps orphan Wine daemons (including explorer.exe /desktop) strictly scoped to target prefix"
+
+# 16. Non-destructive ppsod.dat shader cache sync (bo6_sync_shadercache):
+#     rotates ONLY stale ppsod.dat -> ppsod.dat.sil-prev, NEVER touches *.psolib,
+#     preserves warm matching caches, honors BO6_SYNC_SHADERCACHE=0, and rejects symlinks.
+(
+  home="$SIL_HOME"
+  . "$kit/tools/bo6-crossarch.sh"
+  sc_cache_root="$tmp/darwin-cache"
+  sc_game="$tmp/bo6-sc-game"
+  sc_log="$tmp/bo6-sc.log"
+  mkdir -p "$sc_cache_root" "$sc_game/sp24/shadercache" "$sc_game/cod24/shadercache"
+  export SIL_DARWIN_CACHE_DIR="$sc_cache_root"
+  export D3DM_MTL4=1
+  export DIRHELPER_USER_DIR_SUFFIX="io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.snm100.os26C62"
+  bo6_dir="$sc_game"
+  sp24_dir="$sc_game/sp24"
+  bo6_use_t10=0
+
+  # 16a. Empty Metal 4 shader cache -> rotates ppsod.dat to ppsod.dat.sil-prev while preserving *.psolib
+  printf 'stale-ppsod' > "$sp24_dir/shadercache/ppsod.dat"
+  printf 'shipped-psolib' > "$sp24_dir/shadercache/sp24.psolib"
+  bo6_sync_shadercache "$sc_log"
+  [ ! -e "$sp24_dir/shadercache/ppsod.dat" ] || fail "bo6_sync_shadercache did not rotate stale ppsod.dat on empty Metal 4 cache"
+  [ "$(cat "$sp24_dir/shadercache/ppsod.dat.sil-prev")" = "stale-ppsod" ] || fail "ppsod.dat.sil-prev contents mismatch"
+  [ "$(cat "$sp24_dir/shadercache/sp24.psolib")" = "shipped-psolib" ] || fail "bo6_sync_shadercache touched *.psolib!"
+  [ "$(cat "$sp24_dir/shadercache/.sil-metal-cache-suffix")" = "$DIRHELPER_USER_DIR_SUFFIX" ] || fail "marker suffix mismatch"
+  grep -Fq "Metal 4 shader cache is empty" "$sc_log" || fail "missing empty-cache note in log"
+
+  # 16b. Warm Metal 4 cache (>=1 MiB stage_cache.bin, older version.bin) -> preserves ppsod.dat untouched
+  mtl_dir="$sc_cache_root/$DIRHELPER_USER_DIR_SUFFIX/d3dm/sp24-cod.exe/shaders.cache/MTLGPUFamilyApple7"
+  mkdir -p "$mtl_dir"
+  dd if=/dev/zero of="$mtl_dir/stage_cache.bin" bs=1024 count=1025 >/dev/null 2>&1
+  printf 'ver1' > "$mtl_dir/version.bin"
+  touch -t 202601010000 "$mtl_dir/version.bin"
+  printf 'fresh-ppsod' > "$sp24_dir/shadercache/ppsod.dat"
+  touch -t 202601020000 "$sp24_dir/shadercache/ppsod.dat"
+  rm -f "$sp24_dir/shadercache/ppsod.dat.sil-prev"
+  bo6_sync_shadercache "$sc_log"
+  [ "$(cat "$sp24_dir/shadercache/ppsod.dat")" = "fresh-ppsod" ] || fail "warm matching cache rotated fresh ppsod.dat!"
+  [ ! -e "$sp24_dir/shadercache/ppsod.dat.sil-prev" ] || fail "unexpected rotation on warm matching cache"
+
+  # 16c. Newer version.bin (mtime > ppsod.dat) -> rotates ppsod.dat
+  touch -t 202601030000 "$mtl_dir/version.bin"
+  bo6_sync_shadercache "$sc_log"
+  [ ! -e "$sp24_dir/shadercache/ppsod.dat" ] && [ "$(cat "$sp24_dir/shadercache/ppsod.dat.sil-prev")" = "fresh-ppsod" ] || \
+    fail "newer version.bin did not rotate stale ppsod.dat"
+  [ "$(cat "$sp24_dir/shadercache/sp24.psolib")" = "shipped-psolib" ] || fail "*.psolib altered after version.bin rotation"
+
+  # 16d. Metal cache suffix change -> rotates ppsod.dat even when new Metal cache is warm
+  printf 'v1-ppsod' > "$sp24_dir/shadercache/ppsod.dat"
+  export DIRHELPER_USER_DIR_SUFFIX="io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz0.snm100.os26C62"
+  mtl_dir2="$sc_cache_root/$DIRHELPER_USER_DIR_SUFFIX/d3dm/sp24-cod.exe/shaders.cache/MTLGPUFamilyApple7"
+  mkdir -p "$mtl_dir2"
+  dd if=/dev/zero of="$mtl_dir2/stage_cache.bin" bs=1024 count=1025 >/dev/null 2>&1
+  bo6_sync_shadercache "$sc_log"
+  [ ! -e "$sp24_dir/shadercache/ppsod.dat" ] && [ "$(cat "$sp24_dir/shadercache/ppsod.dat.sil-prev")" = "v1-ppsod" ] || \
+    fail "cache suffix change did not rotate ppsod.dat"
+  [ "$(cat "$sp24_dir/shadercache/.sil-metal-cache-suffix")" = "$DIRHELPER_USER_DIR_SUFFIX" ] || fail "marker not updated after suffix change"
+
+  # 16e. Opt-out BO6_SYNC_SHADERCACHE=0 leaves ppsod.dat untouched
+  printf 'keep-optout' > "$sp24_dir/shadercache/ppsod.dat"
+  printf 'other-suffix\n' > "$sp24_dir/shadercache/.sil-metal-cache-suffix"
+  BO6_SYNC_SHADERCACHE=0 bo6_sync_shadercache "$sc_log"
+  [ "$(cat "$sp24_dir/shadercache/ppsod.dat")" = "keep-optout" ] || fail "BO6_SYNC_SHADERCACHE=0 still rotated ppsod.dat"
+
+  # 16f. T10-Mod mode rotates cod24/shadercache/ppsod.dat while preserving *.psolib
+  bo6_use_t10=1
+  printf 'cod24-ppsod' > "$sc_game/cod24/shadercache/ppsod.dat"
+  printf 'cod24-psolib' > "$sc_game/cod24/shadercache/cod24.psolib"
+  printf 'old-suffix\n' > "$sc_game/cod24/shadercache/.sil-metal-cache-suffix"
+  bo6_sync_shadercache "$sc_log"
+  [ ! -e "$sc_game/cod24/shadercache/ppsod.dat" ] && [ "$(cat "$sc_game/cod24/shadercache/ppsod.dat.sil-prev")" = "cod24-ppsod" ] || \
+    fail "T10-Mod cod24/shadercache/ppsod.dat not rotated"
+  [ "$(cat "$sc_game/cod24/shadercache/cod24.psolib")" = "cod24-psolib" ] || fail "T10-Mod cod24.psolib touched!"
+
+  # 16g. Symlink safety: symlinked ppsod.dat or shadercache is ignored
+  outside_ppsod="$tmp/outside-ppsod.dat"
+  printf 'precious-ppsod' > "$outside_ppsod"
+  rm -f "$sp24_dir/shadercache/ppsod.dat" "$sp24_dir/shadercache/ppsod.dat.sil-prev"
+  ln -s "$outside_ppsod" "$sp24_dir/shadercache/ppsod.dat"
+  printf 'old-suffix\n' > "$sp24_dir/shadercache/.sil-metal-cache-suffix"
+  bo6_sync_shadercache "$sc_log"
+  [ -L "$sp24_dir/shadercache/ppsod.dat" ] && [ "$(cat "$outside_ppsod")" = "precious-ppsod" ] || \
+    fail "symlinked ppsod.dat was followed or moved!"
+)
+pass "bo6_sync_shadercache rotates stale ppsod.dat -> ppsod.dat.sil-prev, preserves *.psolib, honors opt-out, and rejects symlinks"
 
 echo "ALL BO6 LAUNCHER & ISOLATION CHECKS PASSED"

@@ -92,18 +92,27 @@ coldwar_norm_mask() {   # <raw_val> [mode: stage|stage3|sbm|compat]
 
 coldwar_graphics() {
   # Mirror MW2019's ARM64 defaults without reading or saving its preferences.
-  local drawables=2 cores fast_ir=0 cpu_brand="" gen="" nan_def=0 os_build="" suffix
+  local drawables=2 cores fast_ir=0 cpu_brand="" gen="" nan_def=1 rgb32_def=1 rtz_def=1 os_build="" suffix
   local gdir="${gptk:-${home:-}/cache/gptk4}"
-  local m4_opt_dylib="" eff_stage_bc=0 eff_sbm_tag="" raw_rm="" raw_ffn=""
+  local m4_opt_dylib="" eff_stage_bc=0 eff_sbm_tag="" eff_snm_tag="" raw_rm="" raw_ffn="" raw_snm=""
+  local raw_rgb32="" raw_rtz=""
   local mem_bytes="" gfx_mem_gb="" raw_vram_mb="" vram_is_auto=0
   if [ -n "${coldwar_auto_vram_mb:-}" ] && [ "${SIL_VRAM_BUDGET_MB:-}" = "$coldwar_auto_vram_mb" ]; then
     unset SIL_VRAM_BUDGET_MB
+  fi
+  if [ -n "${coldwar_auto_rtz:-}" ] && [ "${D3DM_FORCE_RTZ_TEXWRITE:-}" = "$coldwar_auto_rtz" ]; then
+    unset D3DM_FORCE_RTZ_TEXWRITE
+  fi
+  if [ -n "${coldwar_auto_rgb32:-}" ] && [ "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" = "$coldwar_auto_rgb32" ]; then
+    unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS
   fi
   coldwar_metalfx_degraded=0
   coldwar_eff_m4opt=0
   coldwar_eff_rm=""
   coldwar_eff_vram_cap=""
   coldwar_auto_vram_mb=""
+  coldwar_auto_rtz=""
+  coldwar_auto_rgb32=""
   cpu_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)
   if [ "$cpu_brand" = "Apple M1 Pro" ] &&
      [ "$(sysctl -n hw.memsize 2>/dev/null || true)" = 17179869184 ] &&
@@ -129,33 +138,65 @@ coldwar_graphics() {
   gen=$(printf '%s\n' "$cpu_brand" | sed -nE 's/.*Apple M([0-9]+).*/\1/p')
   case "$gen" in ''|*[!0-9]*) gen="${chip_gen:-1}" ;; esac
   case "$gen" in ''|*[!0-9]*) gen=1 ;; esac
-  if [ "$gen" -ge 2 ]; then nan_def=1; else nan_def=0; fi
-  if [ "${COLDWAR_D3DM_FAST_IR:-0}" = 1 ]; then fast_ir=1; fi
+  if [ "${COLDWAR_D3DM_FAST_IR:-0}" = 1 ]; then
+    fast_ir=1
+    nan_def=0
+    rgb32_def=0
+    rtz_def=0
+  fi
   if [ "$fast_ir" = 1 ]; then
     export D3DM_BOUNDS_CHECK="${COLDWAR_D3DM_BOUNDS_CHECK:-0}"
-    export D3DM_SAMPLE_NAN_TO_ZERO="${COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO:-0}"
-    export D3DM_FLUSH_POS_INF_TO_NAN="${COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN:-0}"
+    export D3DM_SAMPLE_NAN_TO_ZERO="${COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO:-${CW_D3DM_SAMPLE_NAN_TO_ZERO:-0}}"
+    export D3DM_FLUSH_POS_INF_TO_NAN="${COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN:-${CW_D3DM_FLUSH_POS_INF_TO_NAN:-0}}"
     export D3DM_POSITION_INVARIANCE="${COLDWAR_D3DM_POSITION_INVARIANCE:-0}"
   else
-    # Balanced fast + visually clean D3DMetal 4 IR for Cold War (matching MW4/BO6/BO7):
-    # - Keep bounds checking ON for Metal heap safety (>5 GB allocations).
-    # - Enable per-sample NaN/Inf guards on Apple M2+ (Apple8+, matching D3DMCompiler's
-    #   0x3f0 threshold) while keeping M1 at 0 for lower AGX variant footprint.
-    # - Use D3DMetal's built-in gotg.exe profile for low-cost fragment-output
-    #   NaN-to-zero flushing.
+    # Safe Metal 4 HDR/Water Safety Triad for Cold War across all Apple Silicon M1-M5+:
+    # - Keep bounds checking ON for Metal heap safety (CS-only via SIL_BC_STAGE_MASK=0x100).
+    # - Enable D3DM_SAMPLE_NAN_TO_ZERO=1 and D3DM_FLUSH_POS_INF_TO_NAN=1 on ALL M1-M5+,
+    #   preserving Apple full-stage sample-NaN zeroing on M1-M4 and M5+ HW guard
+    #   (SIL_SAMPLE_NAN_STAGE_MASK unset by default; opt-in via COLDWAR_SAMPLE_NAN_STAGE_MASK).
+    # - Enable D3DM_FORCE_RTZ_TEXWRITE=1 across M1-M5+ to stop FP16/R11G11B10F +Inf -> NaN
+    #   bloom/water/fire explosions (HW RTZ on Apple7/8).
+    # - Enable D3DM_SUPPORT_RGB32_TYPED_BUFFERS=1 across M1-M5+.
+    # - Keep D3DMetal's built-in gotg.exe profile for low-cost fragment-output NaN flushing.
     export D3DM_BOUNDS_CHECK="${COLDWAR_D3DM_BOUNDS_CHECK:-1}"
-    export D3DM_SAMPLE_NAN_TO_ZERO="${COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO:-$nan_def}"
-    export D3DM_FLUSH_POS_INF_TO_NAN="${COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN:-$nan_def}"
+    export D3DM_SAMPLE_NAN_TO_ZERO="${COLDWAR_D3DM_SAMPLE_NAN_TO_ZERO:-${CW_D3DM_SAMPLE_NAN_TO_ZERO:-$nan_def}}"
+    export D3DM_FLUSH_POS_INF_TO_NAN="${COLDWAR_D3DM_FLUSH_POS_INF_TO_NAN:-${CW_D3DM_FLUSH_POS_INF_TO_NAN:-$nan_def}}"
     export D3DM_POSITION_INVARIANCE="${COLDWAR_D3DM_POSITION_INVARIANCE:-0}"
   fi
-  local rgb32="${COLDWAR_D3DM_RGB32_TYPED_BUFFERS:-${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-0}}"
-  case "$rgb32" in
-    0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$rgb32" ;;
-    *)   export D3DM_SUPPORT_RGB32_TYPED_BUFFERS=0 ;;
+  raw_rgb32="${COLDWAR_D3DM_RGB32_TYPED_BUFFERS:-${CW_D3DM_RGB32_TYPED_BUFFERS:-${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}}}"
+  case "$raw_rgb32" in
+    0|1)
+      export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$raw_rgb32"
+      ;;
+    *)
+      export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$rgb32_def"
+      coldwar_auto_rgb32="$rgb32_def"
+      ;;
+  esac
+  raw_rtz="${COLDWAR_D3DM_FORCE_RTZ_TEXWRITE:-${CW_D3DM_FORCE_RTZ_TEXWRITE:-${D3DM_FORCE_RTZ_TEXWRITE:-}}}"
+  case "$raw_rtz" in
+    0|1)
+      export D3DM_FORCE_RTZ_TEXWRITE="$raw_rtz"
+      ;;
+    off|OFF|unset|UNSET)
+      unset D3DM_FORCE_RTZ_TEXWRITE
+      ;;
+    *)
+      if [ "$rtz_def" = 1 ]; then
+        export D3DM_FORCE_RTZ_TEXWRITE=1
+        coldwar_auto_rtz=1
+      else
+        unset D3DM_FORCE_RTZ_TEXWRITE
+      fi
+      ;;
   esac
   # Shared Metal 4 optimizer interposer (libdx12-metal4-opt-arm64.dylib):
   #   - Per-stage D3DM_BOUNDS_CHECK (SIL_BC_STAGE_MASK=0x100 = Compute-only bc=1,
   #     Graphics bc=0; opt-out COLDWAR_STAGE_BC=0 / SIL_STAGE_BC=0 / COLDWAR_METAL4_OPT=0).
+  #   - Per-stage sample NaN override (SIL_SAMPLE_NAN_STAGE_MASK unset by default to preserve
+  #     Apple full-stage sample-NaN zeroing on M1-M4 and M5+ HW guard; opt-in via
+  #     COLDWAR_SAMPLE_NAN_STAGE_MASK=<mask> / CW_SAMPLE_NAN_STAGE_MASK=<mask>).
   #   - MetalFX reactiveMaskMode=0 (opt-out COLDWAR_MTLFX_REACTIVE_MODE=2|off).
   m4_opt_dylib="${kit:+${kit}/payload/dx12/libdx12-metal4-opt-arm64.dylib}"
   if [ "${COLDWAR_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] &&
@@ -174,6 +215,16 @@ coldwar_graphics() {
     else
       unset SIL_BC_STAGE_MASK
     fi
+    raw_snm="${COLDWAR_SAMPLE_NAN_STAGE_MASK:-${CW_SAMPLE_NAN_STAGE_MASK:-${SIL_SAMPLE_NAN_STAGE_MASK:-}}}"
+    case "$raw_snm" in
+      ""|off|OFF|unset|UNSET|auto|AUTO|disabled|DISABLED)
+        unset SIL_SAMPLE_NAN_STAGE_MASK
+        ;;
+      *)
+        export SIL_SAMPLE_NAN_STAGE_MASK="$raw_snm"
+        eff_snm_tag=$(coldwar_norm_mask "$SIL_SAMPLE_NAN_STAGE_MASK" stage3)
+        ;;
+    esac
     if [ "${D3DM_ENABLE_METALFX:-0}" = 1 ]; then
       raw_rm="${COLDWAR_MTLFX_REACTIVE_MODE:-${SIL_MTLFX_REACTIVE_MODE:-0}}"
       case "$raw_rm" in
@@ -229,7 +280,7 @@ coldwar_graphics() {
         ;;
     esac
   else
-    unset SIL_BC_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB SIL_IR_FLUSH_FRAG_NAN
+    unset SIL_BC_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB SIL_IR_FLUSH_FRAG_NAN
   fi
   if [ -n "${COLDWAR_D3DM_EXE_OVERRIDE:-}" ]; then
     export D3DM_EXE_OVERRIDE="$COLDWAR_D3DM_EXE_OVERRIDE"
@@ -269,13 +320,12 @@ coldwar_graphics() {
   if [ -n "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" ]; then
     suffix="${suffix}.rgb${D3DM_SUPPORT_RGB32_TYPED_BUFFERS}"
   fi
+  case "${D3DM_FORCE_RTZ_TEXWRITE:-}" in 0|1) suffix="${suffix}.rtz${D3DM_FORCE_RTZ_TEXWRITE}" ;; esac
   case "${D3DM_MIN_LOD_CLAMP:-}" in 0|1) suffix="${suffix}.mlc${D3DM_MIN_LOD_CLAMP}" ;; esac
   case "${D3DM_LOD_BIAS:-}" in 0|1) suffix="${suffix}.ldb${D3DM_LOD_BIAS}" ;; esac
   if [ "$coldwar_eff_m4opt" = 1 ]; then
-    if [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}" ]; then
-      local eff_snm_tag=""
-      eff_snm_tag=$(coldwar_norm_mask "$SIL_SAMPLE_NAN_STAGE_MASK" stage3)
-      [ -n "$eff_snm_tag" ] && suffix="${suffix}.snm${eff_snm_tag}"
+    if [ -n "$eff_snm_tag" ]; then
+      suffix="${suffix}.snm${eff_snm_tag}"
     fi
     case "${SIL_IR_UNALIGNED_TYPED:-}" in 0|1) suffix="${suffix}.uat${SIL_IR_UNALIGNED_TYPED}" ;; esac
     case "${SIL_IR_REDUCE_SINCOS:-}" in 0|1) suffix="${suffix}.rsc${SIL_IR_REDUCE_SINCOS}" ;; esac

@@ -11,10 +11,12 @@
 #     without blocking wired USB controllers. Forcing SDL_JOYSTICK_HIDAPI=0
 #     needlessly breaks wired USB PS4/PS5/Switch controllers too.
 #   - PS4 Bluetooth rumble (report 0x11) and PS5 DualSense / Edge Bluetooth
-#     rumble (enhanced report 0x31) are opt-in (SIL_PS4_BT_RUMBLE=1 /
-#     SIL_PS5_BT_RUMBLE=1) to prevent Bluetooth disconnects, third-party clone
-#     stalls, and blocking CrossArch winebus write hitches while keeping wired
-#     USB rumble working.
+#     enhanced mode & rumble (report 0x31) default ON (1) to prevent SDL
+#     2.32.10's 500 ms BT DualSense idle disconnect bug, fix the USB >16 ms
+#     cold-open race, and restore Bluetooth rumble via SDL's async
+#     _SDL_HIDAPI_RumbleThread. Opt out via SIL_PS_BT_RUMBLE=0,
+#     SIL_PS4_BT_RUMBLE=0, SIL_PS5_BT_RUMBLE=0, or explicit
+#     SDL_JOYSTICK_HIDAPI_PS{4,5}_RUMBLE=0 (for third-party DS4 clones).
 
 sil_ca_probe_input_monitoring() {
   case "${SIL_INPUT_MONITORING:-}" in
@@ -69,22 +71,30 @@ sil_ca_setup_controller_env() {
     export SDL_JOYSTICK_HIDAPI_LUNA="${SDL_JOYSTICK_HIDAPI_LUNA:-1}"
     export SDL_JOYSTICK_HIDAPI_XBOX="${SDL_JOYSTICK_HIDAPI_XBOX:-1}"
 
-    # PS4 BT rumble is opt-in (SIL_PS4_BT_RUMBLE=1 or explicit SDL override)
-    # for Bluetooth stability and third-party DS4 clone safety.
-    # Leave unset by default: Wine 12 CrossArch winebus.so does not override it,
-    # and SDL 2.32.10 defaults unset to 0.
+    # PS4 BT rumble (report 0x11) defaults ON (1) to restore DS4 Bluetooth
+    # haptics via SDL 2.32.10's async _SDL_HIDAPI_RumbleThread. Opt out via
+    # SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=0, SIL_PS4_BT_RUMBLE=0, or
+    # SIL_PS_BT_RUMBLE=0 (for third-party DS4 clones that reject 0x11 reports).
+    local ps4_bt="${SIL_PS4_BT_RUMBLE:-${SIL_PS_BT_RUMBLE:-1}}"
     if [ -n "${SDL_JOYSTICK_HIDAPI_PS4_RUMBLE+x}" ]; then
       export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE
-    elif [ "${SIL_PS4_BT_RUMBLE:-0}" = "1" ]; then
+    elif [ "$ps4_bt" = "0" ]; then
+      unset SDL_JOYSTICK_HIDAPI_PS4_RUMBLE
+    else
       export SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1
     fi
 
-    # PS5 BT rumble (enhanced report 0x31) is opt-in (SIL_PS5_BT_RUMBLE=1 or
-    # explicit SDL override) to avoid blocking CrossArch winebus write stalls
-    # and Bluetooth drops on DualSense / DualSense Edge; wired USB rumble works.
+    # PS5 DualSense / Edge BT enhanced mode & rumble (report 0x31) defaults ON (1):
+    # fixes SDL 2.32.10's 500 ms BT idle disconnect bug (HIDAPI_DriverPS5_UpdateDevice),
+    # fixes the wired USB >16 ms first-packet misclassification race, and enables BT
+    # rumble via async _SDL_HIDAPI_RumbleThread. Opt out via
+    # SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=0, SIL_PS5_BT_RUMBLE=0, or SIL_PS_BT_RUMBLE=0.
+    local ps5_bt="${SIL_PS5_BT_RUMBLE:-${SIL_PS_BT_RUMBLE:-1}}"
     if [ -n "${SDL_JOYSTICK_HIDAPI_PS5_RUMBLE+x}" ]; then
       export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE
-    elif [ "${SIL_PS5_BT_RUMBLE:-0}" = "1" ]; then
+    elif [ "$ps5_bt" = "0" ]; then
+      unset SDL_JOYSTICK_HIDAPI_PS5_RUMBLE
+    else
       export SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=1
     fi
   fi

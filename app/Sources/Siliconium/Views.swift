@@ -158,6 +158,10 @@ struct RootView: View {
                 MissingClientSheet(prompt: prompt)
                     .environmentObject(state)
             }
+            .sheet(item: $state.pendingBluetoothLaunchPrompt) { prompt in
+                BluetoothPreLaunchSheet(prompt: prompt)
+                    .environmentObject(state)
+            }
             // Resolution, refresh rate, HiDPI or a display connected: read it
             // again once the change has settled (macOS sends several of these)
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)

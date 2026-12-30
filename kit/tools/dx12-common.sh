@@ -40,8 +40,8 @@ sil_dx12_load_settings() {   # <settings_file>
 #   $1 = tier4_threshold (default 640; pass 0 for 3-tier BO7/MW4, 650 for MW19/IW8-Mod)
 #   $2 = fallback_mode   (default "standard"; pass "strict" for IW8-Mod Verdansk gating)
 # Populates caller-scoped:
-#   mem_gb, ram_gb, gpu_cores, pcores, cpu_brand, chip_gen, gpu_weight,
-#   gpu_score, gpu_tier, hw_detected
+#   mem_gb, ram_gb, gpu_cores, pcores, cpu_brand, chip_gen, chip_family,
+#   has_dynamic_caching, gpu_weight, gpu_score, gpu_tier, hw_detected
 sil_dx12_detect_hw() {   # [tier4_threshold] [fallback_mode]
   local t4_min=${1:-640} mode=${2:-standard}
   local mem_bytes="" raw_gpu="" raw_pcores="" raw_gen=""
@@ -124,20 +124,33 @@ sil_dx12_detect_hw() {   # [tier4_threshold] [fallback_mode]
     hw_detected=0
   fi
 
-  # Generation-weighted per-core GPU throughput factor (x10):
-  # M1=10, M2=12, M3=14 (Dynamic Caching), M4=16, M5=19, M6+=22
+  # Generation-weighted per-core GPU throughput factor (x10), Metal GPU family,
+  # and Dynamic Caching capability (M3/Apple9+):
+  # M1=10 (Apple7), M2=12 (Apple8), M3=14 (Apple9), M4=16 (Apple9), M5=19 (Apple10), M6+=22 (Apple11)
   if [ "$chip_gen" -ge 6 ]; then
     gpu_weight=22
+    chip_family="Apple11"
+    has_dynamic_caching=1
   elif [ "$chip_gen" -eq 5 ]; then
     gpu_weight=19
+    chip_family="Apple10"
+    has_dynamic_caching=1
   elif [ "$chip_gen" -eq 4 ]; then
     gpu_weight=16
+    chip_family="Apple9"
+    has_dynamic_caching=1
   elif [ "$chip_gen" -eq 3 ]; then
     gpu_weight=14
+    chip_family="Apple9"
+    has_dynamic_caching=1
   elif [ "$chip_gen" -eq 2 ]; then
     gpu_weight=12
+    chip_family="Apple8"
+    has_dynamic_caching=0
   else
     gpu_weight=10
+    chip_family="Apple7"
+    has_dynamic_caching=0
   fi
   gpu_score=$((gpu_cores * gpu_weight))
 
@@ -266,11 +279,12 @@ sil_dx12_pre_metal_ca_abort() {   # <log_file> [start_line]
 #   - Full symbolic stage grammar (all/none/graphics and space/,/|/+ delimited
 #     stage tokens -> canonical lowercase hex bitmask, never truncated strings).
 # Modes ($2, default "stage"):
-#   stage  : parse_stage_mask (& 0x1fe) -> lowercase hex
-#   stage3 : parse_stage_mask (& 0x1fe) -> 3-digit lowercase hex (e.g. 0x0fe -> 0fe, 100 -> 064)
-#   sbm    : same canonical hex bitmask as stage (default fallback 100 handled by caller when empty)
-#   compat : parse_opt_compat_clear_env (& 0x780, rejecting leading +/-) -> lowercase hex (invalid -> 0)
-sil_dx12_norm_mask() {   # <raw_val> [mode: stage|stage3|sbm|compat]
+#   stage      : parse_stage_mask (& 0x1fe) -> lowercase hex
+#   stage3     : parse_stage_mask (& 0x1fe) -> 3-digit lowercase hex (e.g. 0x0fe -> 0fe, 100 -> 064)
+#   sbm        : same canonical hex bitmask as stage (default fallback 100 handled by caller when empty)
+#   compat     : parse_opt_compat_clear_env (& 0x780, rejecting leading +/-) -> lowercase hex (invalid -> 0)
+#   compat_set : parse_opt_compat_set_env (& 0x7a8, rejecting leading +/-) -> lowercase hex (invalid -> 0)
+sil_dx12_norm_mask() {   # <raw_val> [mode: stage|stage3|sbm|compat|compat_set]
   local raw=${1:-} mode=${2:-stage}
   local ws=$' \t\n\v\f\r'
   local num_s="" neg=0 digits="" overflow=0 val=0 bitmask=510 fmt='%x\n'
@@ -283,6 +297,11 @@ sil_dx12_norm_mask() {   # <raw_val> [mode: stage|stage3|sbm|compat]
   [ -n "$raw" ] || return 0
   if [ "$mode" = "compat" ]; then
     bitmask=1920
+    case "$raw" in
+      -*|+*) printf '0\n'; return 0 ;;
+    esac
+  elif [ "$mode" = "compat_set" ]; then
+    bitmask=1960
     case "$raw" in
       -*|+*) printf '0\n'; return 0 ;;
     esac
@@ -358,7 +377,7 @@ sil_dx12_norm_mask() {   # <raw_val> [mode: stage|stage3|sbm|compat]
     return 0
   fi
 
-  if [ "$mode" = "compat" ]; then
+  if [ "$mode" = "compat" ] || [ "$mode" = "compat_set" ]; then
     printf '0\n'
     return 0
   fi

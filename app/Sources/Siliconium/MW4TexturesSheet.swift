@@ -96,7 +96,8 @@ struct MW4TexturesSheet: View {
             return "Unavailable because your Modern Warfare 4 folder is on \(insp.formattedFSType), which does not support macOS symbolic links."
         }
         if insp.hasRealNonEmptyXpakCache {
-            let sizeText = Self.formatBytes(insp.xpakCacheBytes)
+            let payloadBytes = insp.xpakDataPayloadBytes ?? insp.xpakCacheBytes
+            let sizeText = Self.formatBytes(payloadBytes)
             let shards = insp.xpakShardCount > 0 ? ", \(insp.xpakShardCount) shard\(insp.xpakShardCount == 1 ? "" : "s")" : ""
             return "Disabled to protect your existing xpak_cache folder (\(sizeText)\(shards)). Siliconium never overwrites or deletes a real xpak_cache directory."
         }
@@ -524,7 +525,7 @@ struct MW4TexturesSheet: View {
                 .frame(width: 150)
             }
 
-            Text("Least-recently-used chunks are removed automatically when the limit is reached, and at least 10 GB is always kept free on the drive.")
+            Text("Least-recently-used chunks are removed automatically when the limit is reached, and at least 10 GB is always kept free on the drive. This limit controls Siliconium's local CDN proxy cache; MW4's internal xpak_cache has a separate engine cap of 32 GB.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -603,6 +604,19 @@ struct MW4TexturesSheet: View {
                         .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
                     }
 
+                    if draft.hdTexturesMode != .off, let prof = state.mw4ProfileDiagnostics, prof.isLowTextureQuality {
+                        let warningText: String = {
+                            if draft.textureQuality == .auto {
+                                return "Your MW4 profile currently has TextureQuality set to \(prof.textureQualityLabel), which caps streamed texture resolution. Because Texture quality is set to Automatic in MW4 Settings, Siliconium will upgrade it automatically on your next launch."
+                            } else if draft.textureQuality == .low || draft.textureQuality == .veryLow {
+                                return "Your MW4 profile currently has TextureQuality set to \(prof.textureQualityLabel), and MW4 Settings is set to \(draft.textureQuality.title). Raise Texture quality to High or Normal in MW4 Settings so streamed high-res textures actually render."
+                            } else {
+                                return "Your MW4 profile currently has TextureQuality set to \(prof.textureQualityLabel). Siliconium will apply your selected \(draft.textureQuality.title) setting on the next launch so streamed high-res textures render properly."
+                            }
+                        }()
+                        noticeBanner(warningText, isWarning: true)
+                    }
+
                     VStack(alignment: .leading, spacing: 6) {
                         diagnosticRow(
                             label: "Streaming catalogs",
@@ -627,6 +641,18 @@ struct MW4TexturesSheet: View {
                             label: "Siliconium local cache",
                             value: "\(Self.formatBytes(insp.managedCacheBytes)) (\(Self.formatCount(insp.managedCacheChunks)) chunks) · \(Self.formatBytes(insp.managedCacheFreeBytes)) free"
                         )
+                        if let prof = state.mw4ProfileDiagnostics {
+                            diagnosticRow(
+                                label: "Profile TextureQuality",
+                                value: prof.textureQualityLabel,
+                                highlightOrange: draft.hdTexturesMode != .off && prof.isLowTextureQuality
+                            )
+                            diagnosticRow(
+                                label: "Profile HTTP stream limit",
+                                value: prof.httpStreamLimitLabel,
+                                highlightOrange: draft.hdTexturesMode != .off && prof.httpStreamUsageLimit == true
+                            )
+                        }
                     }
 
                     if insp.totalChunks > 0 {
@@ -698,8 +724,12 @@ struct MW4TexturesSheet: View {
             return "xpak_cache linked → \(URL(fileURLWithPath: target).lastPathComponent)"
         }
         if insp.xpakCacheExists || insp.sp26XpakCacheExists {
+            if let payloadBytes = insp.xpakDataPayloadBytes, payloadBytes == 0 {
+                return "Empty stubs (0 B cached data)"
+            }
+            let displayBytes = insp.xpakDataPayloadBytes ?? insp.xpakCacheBytes
             let shards = insp.xpakShardCount > 0 ? " (\(insp.xpakShardCount) shard\(insp.xpakShardCount == 1 ? "" : "s"))" : ""
-            return "\(Self.formatBytes(insp.xpakCacheBytes))\(shards)"
+            return "\(Self.formatBytes(displayBytes))\(shards)"
         }
         return "None present"
     }

@@ -372,8 +372,8 @@ reap_orphan_winedevices() {   # <prefix>
   pfx_real=$(cd -P -- "$pfx" 2>/dev/null && pwd -P) || pfx_real="$pfx"
   pfx_real=${pfx_real%/}
   [ -n "$pfx_real" ] && [ "$pfx_real" != "/" ] || return 0
-  for pid in $(/usr/bin/pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe' 2>/dev/null || true); do
-    cwd=$(/usr/sbin/lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | awk '/^n/ && !seen { print substr($0, 2); seen=1 }')
+  for pid in $(/usr/bin/pgrep -if 'winedevice(-ec)?\.exe|plugplay\.exe|explorer\.exe|services\.exe|svchost\.exe|rpcss\.exe|conhost\.exe' 2>/dev/null || true); do
+    cwd=$(/usr/sbin/lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | awk '/^n/ && !seen { print substr($0, 2); seen=1 }' || true)
     case "$cwd/" in "$pfx_real/"*) kill -KILL "$pid" 2>/dev/null || true ;; esac
   done
 }
@@ -1701,7 +1701,7 @@ keep_hidpi() {
 }
 hold_1x_size() { # "<width> <height>"
   [ -z "$held_1x" ] && [ "${DISPLAY_MODE:-1}" != 0 ] && [ -n "$1" ] || return 0
-  local res=$1 log="$home/logs/displaymode.log" size i launch_pid=$$ keep=0 watcher
+  local res=$1 log="$home/logs/displaymode.log" size i launch_pid=$$ keep=0 watcher dm_logged=0 last_line
   # A HiDPI desktop that is not scaled (its pixels are the panel's own, e.g.
   # "looks like 1920x1080" on a 4K panel) stays as it is when no 1x mode of
   # its size has a higher refresh rate (displaymode SIL_KEEP_UNSCALED=1): no
@@ -1729,22 +1729,88 @@ hold_1x_size() { # "<width> <height>"
   held_1x_dm=$!
   held_1x=1
   declare -F add_exit_hook >/dev/null 2>&1 && add_exit_hook release_displaymode
-  for i in $(seq 50); do   # wait (up to 5 s) for the switch
+  for i in $(seq 80); do   # wait (up to 8 s) while displaymode finishes its bounded switch
     if [ "$(stat -f %z "$log" 2>/dev/null || echo 0)" != "$size" ]; then
-      local last_line
-      last_line=$(tail -n 1 "$log")
-      case "$last_line" in
-        "displaymode: no 1x "*|"displaymode: could not switch mode"*)
-          display_1x_unavailable=1 ;;
-        "displaymode: already "*|"displaymode: "[0-9]*"x"[0-9]*" at 1x,"*)
-          if [[ $res =~ ^([1-9][0-9]*)[[:space:]]+([1-9][0-9]*)$ ]]; then
-            held_1x_res="${BASH_REMATCH[1]}x${BASH_REMATCH[2]}"
-          fi ;;
-      esac
+      dm_logged=1
       break
     fi
+    kill -0 "$held_1x_dm" 2>/dev/null || break
     sleep 0.1
   done
+  if [ "$dm_logged" = 0 ] && [ "$(stat -f %z "$log" 2>/dev/null || echo 0)" != "$size" ]; then
+    dm_logged=1
+  fi
+  if [ "$dm_logged" = 1 ]; then
+    last_line=$(tail -n 1 "$log")
+    case "$last_line" in
+      "displaymode: no 1x "*|"displaymode: could not switch mode"*)
+        display_1x_unavailable=1 ;;
+      "displaymode: already "*|"displaymode: "[0-9]*"x"[0-9]*" at 1x,"*)
+        if [[ $res =~ ^([1-9][0-9]*)[[:space:]]+([1-9][0-9]*)$ ]]; then
+          held_1x_res="${BASH_REMATCH[1]}x${BASH_REMATCH[2]}"
+        fi ;;
+    esac
+  fi
+  if [ "$display_1x_unavailable" = 1 ] && [[ ${cur_hz:-} =~ ^[1-9][0-9]*$ ]]; then
+    hz=$cur_hz
+    maxfps=${MAXFPS:-${hz:-0}}
+  fi
+}
+# Return 0 only when STEAM_SCREEN=0 and the active Steam/Own profile config
+# clearly configures a framed window (never skipping for fullscreen, borderless
+# fullscreen, missing/unset configs, or default STEAM_SCREEN=1).
+steam_cfg_is_windowed() {
+  [ "${STEAM_SCREEN:-1}" = 0 ] || return 1
+  local cfg= sub p cfg_name=config.cfg base=${dir:-}
+  [ "${s_part:-sp}" = mp ] && cfg_name=config_mp.cfg
+  case "${s_id:-}" in
+    cod4)
+      [ "${s_client:-}" = cod4x ] && base=${c4_home:-}
+      [ -n "$base" ] || return 1
+      sub=$(steam_subdir "$base" players)
+      [ -f "$sub/profiles/active.txt" ] || return 1
+      p=$(tr -d '\r\n' < "$sub/profiles/active.txt" 2>/dev/null || true)
+      case "$p" in ''|.|..|*/*) return 1 ;; esac
+      cfg="$sub/profiles/$p/$cfg_name" ;;
+    waw)
+      cfg=$(steam_waw_profile) ;;
+    mw2|bo1)
+      [ -n "$base" ] || return 1
+      sub=$(steam_subdir "$base" players)
+      cfg="$sub/$cfg_name" ;;
+    mw3)
+      [ -n "$base" ] || return 1
+      sub=$(steam_subdir "$base" players2)
+      cfg="$sub/$cfg_name" ;;
+    cod2)
+      [ -n "$base" ] || return 1
+      sub=$(steam_subdir "$base" main)
+      sub=$(steam_subdir "$sub" players)
+      [ -f "$sub/active.txt" ] || return 1
+      p=$(tr -d '\r\n' < "$sub/active.txt" 2>/dev/null || true)
+      case "$p" in ''|.|..|*/*) return 1 ;; esac
+      cfg="$sub/$p/$cfg_name" ;;
+    cod1)
+      [ -n "$base" ] || return 1
+      cfg=$(steam_cod1_profile "$base") ;;
+    uo)
+      [ -n "$base" ] || return 1
+      sub=$(steam_subdir "$base" uo)
+      cfg_name=uoconfig.cfg; [ "${s_part:-sp}" = mp ] && cfg_name=uoconfig_mp.cfg
+      cfg="$sub/$cfg_name" ;;
+    *) return 1 ;;
+  esac
+  [ -n "$cfg" ] && [ -f "$cfg" ] || return 1
+  local dm fs nb
+  dm=$(cfg_get_cvar "$cfg" r_displayMode | tr '[:upper:]' '[:lower:]')
+  fs=$(cfg_get_cvar "$cfg" r_fullscreen)
+  nb=$(cfg_get_cvar "$cfg" r_noborder)
+  case "$dm" in
+    "windowed (no border)") return 1 ;;
+    windowed) return 0 ;;
+    fullscreen) return 1 ;;
+  esac
+  [ "$fs" = 0 ] && [ "$nb" != 1 ]
 }
 # Controller aim as on the consoles: turn acceleration, the console turn
 # rates (260/90 degrees/s left-right/up-down, 90/55 aiming down sights) and
@@ -1793,6 +1859,7 @@ restore_display
 desktop_rate=0
 # Single displaymode call replaces separate current + plan invocations.
 read -r dw dh hz _ _ plan_hz plan_kind < <(SIL_KEEP_UNSCALED=$(keep_hidpi) "$kit/tools/displaymode" plan-full 2>/dev/null || true)
+cur_hz=${hz:-}
 SIL_MAIN_MONITOR=
 if { [ "$t" = steam ] && { [ "${s_kind:-}" = iw7 ] || [ "${s_kind:-}" = s2 ] || [ "${s_kind:-}" = h1 ] || [ "${s_kind:-}" = h2 ]; }; } ||
    { [ "$t" = bnet ] && [ "${b_id:-}" = mw2r ]; }; then
@@ -1865,7 +1932,17 @@ case "$t:$mode" in
         if [ "${hmw_open_launcher:-0}" != 1 ] && [ -n "${dw:-}" ] && [ -n "${dh:-}" ]; then
           hold_1x_size "$dw $dh"
         fi ;;
-      gl:*|d3d9:*|d3d9x64:*|d3d11:t6|d3d11x64:s1|d3d11x64:t7|d3d11x64:iw7|d3d11x64:s2) [ -n "${dw:-}" ] && [ -n "${dh:-}" ] && hold_1x_size "$dw $dh" ;;
+      gl:*|d3d9:*|d3d9x64:*|d3d11:t6|d3d11x64:s1|d3d11x64:t7|d3d11x64:iw7|d3d11x64:s2)
+        if [ -n "${dw:-}" ] && [ -n "${dh:-}" ]; then
+          if steam_cfg_is_windowed; then
+            if [[ ${cur_hz:-} =~ ^[1-9][0-9]*$ ]]; then
+              hz=$cur_hz
+              maxfps=${MAXFPS:-${hz:-0}}
+            fi
+          else
+            hold_1x_size "$dw $dh"
+          fi
+        fi ;;
     esac ;;
   # Black Ops (t5) is held further down (hold_1x "$gamecfg"), as Black Ops II
   # is: after common_cvars has fitted its profile's r_mode to the desktop.
@@ -2484,9 +2561,10 @@ set_env __CX_UNIX_WINE_MAC_MOUSELOOK "$ml_mode"
 # SIL_DXMT_OCCLUSION_GUARD=0, SIL_WMGL_OCCLUSION_GUARD=0,
 # SIL_FOCUS_LATENCY_CRITICAL=0, SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED=1,
 # SIL_WINEMAC_REGULAR_CONHOST=1, SIL_WINEMAC_PRESERVE_HIDE_FOCUS=0,
+# SIL_BORDERLESS_DIRECT=0,
 # SDL_JOYSTICK_* HIDAPI/background-event settings for winedevice.exe,
 # SIL_MTLD3D_VBLANK_GUARD=0, SIL_MTLD3D_BG_PREWARM=0).
-for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_WMGL_OCCLUSION_GUARD SIL_FOCUS_LATENCY_CRITICAL SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED SIL_WINEMAC_REGULAR_CONHOST SIL_WINEMAC_PRESERVE_HIDE_FOCUS SIL_ROSETTA_HOT_PAGES X87_JIT_HOT_PAGES SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM SIL_CLASSIC_QOS SIL_CLASSIC_THREAD_QOS SIL_ROSETTA_EXCSRV_QOS SIL_CLASSIC_QOS_LOG; do
+for _occ_v in SIL_DXMT_OCCLUSION_GUARD SIL_WMGL_OCCLUSION_GUARD SIL_FOCUS_LATENCY_CRITICAL SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED SIL_WINEMAC_REGULAR_CONHOST SIL_WINEMAC_PRESERVE_HIDE_FOCUS SIL_BORDERLESS_DIRECT SIL_ROSETTA_HOT_PAGES X87_JIT_HOT_PAGES SIL_MTLD3D_OCCLUSION_FIX SIL_MTLD3D_VBLANK_GUARD SIL_MTLD3D_BG_PREWARM SIL_CLASSIC_QOS SIL_CLASSIC_THREAD_QOS SIL_ROSETTA_EXCSRV_QOS SIL_CLASSIC_QOS_LOG; do
   _occ_cx="__CX_UNIX_${_occ_v}"
   if [ -n "${!_occ_v:-}" ]; then
     export "$_occ_v=${!_occ_v}"
@@ -5508,6 +5586,24 @@ if [ "$t" = iw5 ]; then
   fi
 else
   hold_1x "$gamecfg"
+fi
+if [ "$display_1x_unavailable" = 1 ] && [[ ${cur_hz:-} =~ ^[1-9][0-9]*$ ]] && [ "${hz:-}" = "$cur_hz" ] && [ "${plan_hz:-}" != "$cur_hz" ]; then
+  [ "$mtld3d_active" = 1 ] && mtld3d_init_config
+  case "$t" in
+    t5|iw4|iw5) [ -f "${gamecfg:-}" ] && set_or_add "$gamecfg" r_displayRefresh "$hz Hz" ;;
+  esac
+  if [ "$t" = iw4 ] || [ "$t" = iw5 ]; then
+    if [ -n "${dxvk_config:-}" ] && [ -f "$dxvk_config" ]; then
+      {
+        printf '%s\n' 'd3d9.numBackBuffers = 2' 'd3d9.maxFrameLatency = 1' "dxvk.numCompilerThreads = $dxvk_threads" "dxvk.numAsyncThreads = $dxvk_threads"
+        if [ "$maxfps" != 0 ]; then printf 'd3d9.maxFrameRate = %s\n' "$maxfps"; fi
+      } > "$dxvk_config"
+    fi
+  elif [ "$t" = t5 ]; then
+    dxvk="d3d9.numBackBuffers = 2"$'\n'"d3d9.maxFrameLatency = 1"$'\n'"dxvk.numCompilerThreads = $dxvk_threads"$'\n'"dxvk.numAsyncThreads = $dxvk_threads"$'\n'
+    [ "$maxfps" != 0 ] && dxvk+="d3d9.maxFrameRate = $maxfps"$'\n'
+    for d in "$dir" "$plutonium" "$plutonium/bin"; do [ -d "$d" ] && printf '%s' "$dxvk" > "$d/dxvk.conf"; done
+  fi
 fi
 if [ "$t" = iw4 ] && [ "$display_1x_unavailable" = 1 ]; then
   # Wine's fullscreen swap chain can stay black when the requested 1x mode

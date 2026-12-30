@@ -1692,29 +1692,414 @@ enum MW4UpscalingQuality: String, CaseIterable, Identifiable, Equatable, Sendabl
     var title: String {
         switch self {
         case .auto: "Automatic"
-        case .nativeResolution: "Native Resolution"
-        case .maximumQuality: "Maximum Quality"
-        case .balanced: "Balanced"
-        case .maximumPerformance: "Maximum Performance"
-        case .ultraPerformance: "Ultra Performance"
+        case .nativeResolution: "Native Resolution (100% MetalFX AA)"
+        case .maximumQuality: "Maximum Quality (67%)"
+        case .balanced: "Balanced (58%)"
+        case .maximumPerformance: "Maximum Performance (50%)"
+        case .ultraPerformance: "Ultra Performance (33%)"
+        }
+    }
+
+    var shortQualityName: String {
+        switch self {
+        case .auto: "Automatic"
+        case .nativeResolution: "Native"
+        case .maximumQuality: "MetalFX Quality"
+        case .balanced: "MetalFX Balanced"
+        case .maximumPerformance: "MetalFX Performance"
+        case .ultraPerformance: "MetalFX Ultra Performance"
+        }
+    }
+
+    /// Exact D3DMetal `ngx::GetOptimalSettings` scale divisor per axis.
+    var scaleDivisor: Double {
+        switch self {
+        case .auto: 1.5
+        case .nativeResolution: 1.0
+        case .maximumQuality: 1.5
+        case .balanced: 1.724
+        case .maximumPerformance: 2.0
+        case .ultraPerformance: 3.0
+        }
+    }
+
+    var scalePercent: Int {
+        switch self {
+        case .auto: 67
+        case .nativeResolution: 100
+        case .maximumQuality: 67
+        case .balanced: 58
+        case .maximumPerformance: 50
+        case .ultraPerformance: 33
         }
     }
 
     var summary: String {
         switch self {
         case .auto:
-            "Follows Siliconium’s hardware-matched preset for your Mac."
+            "Follows Siliconium's hardware-matched preset for your Mac."
         case .nativeResolution:
             "Renders at full resolution with MetalFX anti-aliasing (sharpest image, highest GPU load)."
         case .maximumQuality:
-            "High internal resolution for noticeably sharper textures and cleaner edges."
+            "High internal resolution (67% per axis) for sharp textures and cleaner edges."
         case .balanced:
-            "Strong balance of crisp textures and smooth frame rates."
+            "Balanced internal resolution (58% per axis) for crisp textures and smooth frame rates."
         case .maximumPerformance:
-            "Higher frame rates with softer distant textures."
+            "Higher frame rates (50% per axis) with softer distant textures."
         case .ultraPerformance:
-            "Maximum frame rate for lower-power GPUs or very high display resolutions."
+            "Maximum frame rate (33% per axis) for lower-power GPUs or very high display resolutions."
         }
+    }
+}
+
+/// Apple Silicon hardware classification matching `kit/tools/dx12-common.sh`.
+struct MW4HardwareProfile: Equatable, Sendable {
+    let memoryGB: Int
+    let gpuCores: Int
+    let chipGen: Int
+
+    var gpuWeight: Int {
+        if chipGen >= 6 { return 22 }
+        switch chipGen {
+        case 5: return 19
+        case 4: return 16
+        case 3: return 14
+        case 2: return 12
+        default: return 10
+        }
+    }
+
+    var gpuScore: Int { gpuCores * gpuWeight }
+
+    var gpuTier: Int {
+        if gpuScore >= 640 { return 4 }
+        if gpuScore >= 420 { return 3 }
+        if gpuScore >= 240 { return 2 }
+        return 1
+    }
+
+    /// Parses generation number from `machdep.cpu.brand_string` (e.g. "Apple M4 Pro" -> 4).
+    static func parseChipGen(from brand: String) -> Int {
+        guard let range = brand.range(of: #"Apple M([0-9]+)"#, options: .regularExpression) else {
+            return 1
+        }
+        let match = brand[range]
+        let digits = match.drop(while: { !$0.isNumber })
+        return Int(digits).flatMap { $0 > 0 ? $0 : nil } ?? 1
+    }
+
+    static func hostProfile(gpuCores: Int) -> MW4HardwareProfile {
+        let memGB = max(1, Int(ProcessInfo.processInfo.physicalMemory / 1_073_741_824))
+        var size: size_t = 0
+        sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
+        let brand: String
+        if size > 1 {
+            var buf = [CChar](repeating: 0, count: size)
+            sysctlbyname("machdep.cpu.brand_string", &buf, &size, nil, 0)
+            brand = String(cString: buf)
+        } else {
+            brand = "Apple M1"
+        }
+        return MW4HardwareProfile(
+            memoryGB: memGB,
+            gpuCores: max(1, gpuCores),
+            chipGen: parseChipGen(from: brand)
+        )
+    }
+}
+
+/// Pure effective output and internal render resolution calculator for MW4 pre-launch UI.
+struct MW4EffectiveResolution: Equatable, Sendable {
+    let outputWidth: Int
+    let outputHeight: Int
+    let outputTag: String?
+    let internalWidth: Int
+    let internalHeight: Int
+    let scalePercent: Int
+    let modeLabel: String
+
+    var summaryLine: String {
+        let outSuffix = outputTag.map { " (\($0))" } ?? ""
+        return "Output: \(outputWidth) x \(outputHeight)\(outSuffix) -> Internal render: \(internalWidth) x \(internalHeight) (\(scalePercent)% \(modeLabel))"
+    }
+
+    static func parseExplicitResolution(_ raw: String) -> (Int, Int)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let seps = CharacterSet(charactersIn: " \txX×")
+        let parts = trimmed.components(separatedBy: seps).filter { !$0.isEmpty }
+        guard parts.count == 2,
+              let w = Int(parts[0]), let h = Int(parts[1]),
+              (1...32767).contains(w), (1...32767).contains(h) else {
+            return nil
+        }
+        return (w, h)
+    }
+
+    static func compute(
+        resolutionSetting: String,
+        metalFX: String,
+        upscalingQuality: MW4UpscalingQuality,
+        desktopPointWidth: Int,
+        desktopPointHeight: Int,
+        desktopPixelWidth: Int,
+        desktopPixelHeight: Int,
+        hardware: MW4HardwareProfile
+    ) -> MW4EffectiveResolution {
+        let ptW = max(640, desktopPointWidth)
+        let ptH = max(360, desktopPointHeight)
+        let pxW = max(ptW, desktopPixelWidth)
+        let pxH = max(ptH, desktopPixelHeight)
+        let isHiDPI = pxW > ptW && pxH > ptH
+
+        let outW: Int
+        let outH: Int
+        let outTag: String?
+        let trimmedRes = resolutionSetting.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmedRes.lowercased() == "native" {
+            outW = pxW
+            outH = pxH
+            outTag = isHiDPI ? "Retina" : "Native"
+        } else if trimmedRes == "none" {
+            outW = ptW
+            outH = ptH
+            outTag = "Desktop"
+        } else if let (ew, eh) = parseExplicitResolution(trimmedRes) {
+            outW = ew
+            outH = eh
+            outTag = (ew == 3840 && eh == 2160) ? "4K" : nil
+        } else {
+            // Automatic (Smart): match kit/mw4.sh physical-pixel HiDPI planning per GPU tier
+            let srcW = isHiDPI ? pxW : ptW
+            let srcH = isHiDPI ? pxH : ptH
+            let capW: Int
+            let capH: Int
+            if hardware.gpuTier <= 1 {
+                capW = 1920
+                capH = 1080
+            } else if hardware.gpuTier == 2 {
+                capW = 2560
+                capH = 1440
+            } else {
+                capW = 3840
+                capH = 2160
+            }
+            let arDiff = abs(srcW * 9 - srcH * 16)
+            let is16By9 = (arDiff * 50) <= (srcW * 9)
+            if srcW > capW {
+                if is16By9 {
+                    outW = capW
+                    outH = capH
+                } else {
+                    let scaledH = (capW * srcH + srcW / 2) / srcW
+                    let evenH = (scaledH / 2) * 2
+                    outW = capW
+                    outH = evenH >= 2 ? evenH : capH
+                }
+            } else {
+                outW = srcW
+                outH = srcH
+            }
+            outTag = nil
+        }
+
+        if metalFX == "0" {
+            return MW4EffectiveResolution(
+                outputWidth: outW,
+                outputHeight: outH,
+                outputTag: outTag,
+                internalWidth: outW,
+                internalHeight: outH,
+                scalePercent: 100,
+                modeLabel: "Native Filmic SMAA"
+            )
+        }
+
+        let effectiveQuality: MW4UpscalingQuality
+        if upscalingQuality != .auto {
+            effectiveQuality = upscalingQuality
+        } else if hardware.memoryGB <= 12 {
+            effectiveQuality = .maximumPerformance
+        } else if hardware.gpuTier >= 2 {
+            effectiveQuality = .maximumQuality
+        } else if hardware.gpuScore >= 140 {
+            effectiveQuality = .balanced
+        } else {
+            effectiveQuality = .maximumPerformance
+        }
+
+        let divisor = effectiveQuality.scaleDivisor
+        let inW = divisor == 1.0 ? outW : max(2, Int((Double(outW) / divisor).rounded()))
+        let inH = divisor == 1.0 ? outH : max(2, Int((Double(outH) / divisor).rounded()))
+        return MW4EffectiveResolution(
+            outputWidth: outW,
+            outputHeight: outH,
+            outputTag: outTag,
+            internalWidth: inW,
+            internalHeight: inH,
+            scalePercent: effectiveQuality.scalePercent,
+            modeLabel: effectiveQuality.shortQualityName
+        )
+    }
+}
+
+/// Read-only diagnostics parsed from MW4's active Wine profile configs
+/// (`s.1.0.cod26.txt` and `*/g.cod26.1.0.l.txt`).
+struct MW4ProfileTextureDiagnostics: Equatable, Sendable {
+    var graphicsConfigFound: Bool = false
+    var textureQualityRaw: Int? = nil
+    var textureFilter: String? = nil
+    var worldStreamingQuality: String? = nil
+    var audioConfigFound: Bool = false
+    var httpStreamUsageLimit: Bool? = nil
+    var httpStreamLimitMB: Int? = nil
+
+    var isLowTextureQuality: Bool {
+        textureQualityRaw == 2 || textureQualityRaw == 3
+    }
+
+    var textureQualityLabel: String {
+        switch textureQualityRaw {
+        case 0: "High (0)"
+        case 1: "Normal (1)"
+        case 2: "Low (2)"
+        case 3: "Very Low (3)"
+        case .some(let other): "Custom (\(other))"
+        case .none: graphicsConfigFound ? "Default" : "Not created yet (first launch)"
+        }
+    }
+
+    var httpStreamLimitLabel: String {
+        guard audioConfigFound else { return "Not created yet (first launch)" }
+        switch httpStreamUsageLimit {
+        case false:
+            return "Off (unlimited streaming)"
+        case true:
+            if let mb = httpStreamLimitMB, mb > 0 {
+                return "On (\(mb) MB cap)"
+            }
+            return "On (capped)"
+        case .none:
+            return "Default"
+        }
+    }
+
+    /// Reads `s.1.0.cod26.txt` and `*/g.cod26.1.0.l.txt` inside `prefixDir` without
+    /// following any symlinks or reading more than 512 KiB per file.
+    static func inspectProfile(prefixDir: URL) -> MW4ProfileTextureDiagnostics {
+        var diag = MW4ProfileTextureDiagnostics()
+        let fm = FileManager.default
+
+        func isRealDirectory(_ path: String) -> Bool {
+            var st = stat()
+            return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+        }
+
+        func readSafeRegularFile(_ path: String, maxBytes: Int = 512 * 1024) -> String? {
+            let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            var st = stat()
+            guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+            let want = min(Int(st.st_size), maxBytes)
+            guard want > 0 else { return "" }
+            var buf = [UInt8](repeating: 0, count: want)
+            var total = 0
+            while total < want {
+                let n = read(fd, &buf[total], want - total)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return nil
+                }
+                if n == 0 { break }
+                total += n
+            }
+            return String(decoding: buf[0..<total], as: UTF8.self)
+        }
+
+        func parseCodKV(_ text: String) -> [String: String] {
+            var out: [String: String] = [:]
+            for rawLine in text.split(whereSeparator: \.isNewline) {
+                var line = String(rawLine)
+                if line.hasPrefix("\u{FEFF}") { line.removeFirst() }
+                if let commentRange = line.range(of: "//") {
+                    line = String(line[..<commentRange.lowerBound])
+                }
+                guard let eq = line.firstIndex(of: "=") else { continue }
+                let lhs = line[..<eq].trimmingCharacters(in: .whitespaces)
+                let val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+                guard !lhs.isEmpty else { continue }
+                let keyPart = lhs.split(separator: ";", maxSplits: 1).first.map(String.init) ?? lhs
+                guard let at = keyPart.firstIndex(of: "@") else { continue }
+                let name = String(keyPart[..<at])
+                out[keyPart] = val
+                if out[name] == nil { out[name] = val }
+            }
+            return out
+        }
+
+        guard isRealDirectory(prefixDir.path) else { return diag }
+        let usersDir = prefixDir.appendingPathComponent("drive_c/users").path
+        guard isRealDirectory(usersDir),
+              let users = try? fm.contentsOfDirectory(atPath: usersDir).sorted() else {
+            return diag
+        }
+
+        let relCandidates = [
+            ["AppData", "Local", "Activision", "Call of Duty", "players"],
+            ["Documents", "Call of Duty", "players"]
+        ]
+        var playerDirs: [String] = []
+        for user in users {
+            guard user != "." && user != ".." else { continue }
+            let userPath = (usersDir as NSString).appendingPathComponent(user)
+            guard isRealDirectory(userPath) else { continue }
+            for segs in relCandidates {
+                var cur = userPath
+                var ok = true
+                for seg in segs {
+                    cur = (cur as NSString).appendingPathComponent(seg)
+                    if !isRealDirectory(cur) { ok = false; break }
+                }
+                if ok { playerDirs.append(cur) }
+            }
+        }
+
+        for pdir in playerDirs {
+            guard let entries = try? fm.contentsOfDirectory(atPath: pdir).sorted() else { continue }
+            for entry in entries {
+                let full = (pdir as NSString).appendingPathComponent(entry)
+                if entry == "s.1.0.cod26.txt" || entry.hasPrefix("s.1.0.cod26.txt") {
+                    guard !diag.graphicsConfigFound, let text = readSafeRegularFile(full) else { continue }
+                    diag.graphicsConfigFound = true
+                    let kv = parseCodKV(text)
+                    if let raw = kv["TextureQuality@0"] ?? kv["TextureQuality"], let n = Int(raw) {
+                        diag.textureQualityRaw = n
+                    }
+                    diag.textureFilter = kv["TextureFilter@0"] ?? kv["TextureFilter"]
+                    diag.worldStreamingQuality = kv["WorldStreamingQuality@0"] ?? kv["WorldStreamingQuality"]
+                } else if isRealDirectory(full),
+                          let subEntries = try? fm.contentsOfDirectory(atPath: full).sorted() {
+                    for sub in subEntries where sub == "g.cod26.1.0.l.txt" || sub.hasPrefix("g.cod26.1.0.l.txt") {
+                        guard !diag.audioConfigFound else { break }
+                        let subFull = (full as NSString).appendingPathComponent(sub)
+                        guard let text = readSafeRegularFile(subFull) else { continue }
+                        diag.audioConfigFound = true
+                        let kv = parseCodKV(text)
+                        if let raw = (kv["HTTPStreamUsageLimit@0"] ?? kv["HTTPStreamUsageLimit"])?.lowercased() {
+                            if raw == "true" || raw == "1" { diag.httpStreamUsageLimit = true }
+                            else if raw == "false" || raw == "0" { diag.httpStreamUsageLimit = false }
+                        }
+                        if let rawMB = kv["HTTPStreamLimitMBytes@0"] ?? kv["HTTPStreamLimitMBytes"],
+                           let mb = Int(rawMB) {
+                            diag.httpStreamLimitMB = mb
+                        }
+                    }
+                }
+            }
+        }
+        return diag
     }
 }
 
@@ -1818,6 +2203,7 @@ struct MW4TexturesInspection: Codable, Equatable, Sendable {
     var xpakCacheExists: Bool = false
     var xpakCacheBytes: Int64 = 0
     var xpakShardCount: Int = 0
+    var xpakDataPayloadBytes: Int64? = nil
     var xpakCacheIsSymlink: Bool = false
     var xpakCacheSymlinkTarget: String? = nil
     var sp26XpakCacheExists: Bool = false
@@ -1855,6 +2241,7 @@ struct MW4TexturesInspection: Codable, Equatable, Sendable {
         xpakCacheExists = try c.decodeIfPresent(Bool.self, forKey: .xpakCacheExists) ?? false
         xpakCacheBytes = try c.decodeIfPresent(Int64.self, forKey: .xpakCacheBytes) ?? 0
         xpakShardCount = try c.decodeIfPresent(Int.self, forKey: .xpakShardCount) ?? 0
+        xpakDataPayloadBytes = try c.decodeIfPresent(Int64.self, forKey: .xpakDataPayloadBytes)
         xpakCacheIsSymlink = try c.decodeIfPresent(Bool.self, forKey: .xpakCacheIsSymlink) ?? false
         let rawRootTarget = try c.decodeIfPresent(String.self, forKey: .xpakCacheSymlinkTarget)
         xpakCacheSymlinkTarget = (rawRootTarget?.isEmpty == false) ? rawRootTarget : nil
@@ -1887,11 +2274,60 @@ struct MW4TexturesInspection: Codable, Equatable, Sendable {
         }
     }
 
-    /// True when a real (non-symlink) non-empty `xpak_cache` directory already exists in the game folder.
+    /// Symlink-safe sum of regular `*.xpakdata` payload bytes inside real (non-symlink)
+    /// `<gameDir>/xpak_cache` and `<gameDir>/sp26/xpak_cache` folders.
+    /// SteamRIP ships 32 empty KAPI header stubs (`cache_*_2.xpak`) plus a 0-byte
+    /// `cache_0_2.xpakdata`, which yields 0 payload bytes and must not block linking.
+    static func measureRealXpakDataPayloadBytes(inGameDir gameDir: String) -> Int64 {
+        guard !gameDir.isEmpty else { return 0 }
+        let fm = FileManager.default
+        struct DirIdentity: Hashable {
+            let dev: dev_t
+            let ino: ino_t
+        }
+        var seenDirs = Set<DirIdentity>()
+        var payloadBytes: Int64 = 0
+        let candidates = [
+            (gameDir as NSString).appendingPathComponent("xpak_cache"),
+            (gameDir as NSString).appendingPathComponent("sp26/xpak_cache")
+        ]
+        for dirPath in candidates {
+            var dsb = stat()
+            guard lstat(dirPath, &dsb) == 0, (dsb.st_mode & S_IFMT) == S_IFDIR else { continue }
+            guard seenDirs.insert(DirIdentity(dev: dsb.st_dev, ino: dsb.st_ino)).inserted else { continue }
+            guard let names = try? fm.contentsOfDirectory(atPath: dirPath) else { continue }
+            for name in names where name.lowercased().hasSuffix(".xpakdata") {
+                let full = (dirPath as NSString).appendingPathComponent(name)
+                var fsb = stat()
+                if lstat(full, &fsb) == 0, (fsb.st_mode & S_IFMT) == S_IFREG, fsb.st_size > 0 {
+                    payloadBytes += Int64(fsb.st_size)
+                }
+            }
+        }
+        return payloadBytes
+    }
+
+    func withMeasuredXpakPayload(inGameDir gameDir: String) -> MW4TexturesInspection {
+        var copy = self
+        if copy.gameDirExists && !gameDir.isEmpty {
+            copy.xpakDataPayloadBytes = Self.measureRealXpakDataPayloadBytes(inGameDir: gameDir)
+        }
+        return copy
+    }
+
+    /// True when a real (non-symlink) `xpak_cache` directory contains actual non-zero
+    /// `.xpakdata` texture payload data (not merely SteamRIP's 0-byte `.xpakdata` or
+    /// empty `cache_*_2.xpak` KAPI header stubs).
     var hasRealNonEmptyXpakCache: Bool {
-        let rootRealNonEmpty = xpakCacheExists && !xpakCacheIsSymlink && (xpakCacheBytes > 0 || xpakShardCount > 0)
-        let sp26RealNonEmpty = sp26XpakCacheExists && !sp26XpakCacheIsSymlink && (xpakCacheBytes > 0 || xpakShardCount > 0 || !xpakCacheExists)
-        return rootRealNonEmpty || sp26RealNonEmpty
+        let hasRealDir = (xpakCacheExists && !xpakCacheIsSymlink)
+            || (sp26XpakCacheExists && !sp26XpakCacheIsSymlink)
+        guard hasRealDir else { return false }
+        if let payloadBytes = xpakDataPayloadBytes {
+            return payloadBytes > 0
+        }
+        // When payload bytes were not measured separately, require at least one
+        // paired `.xpak` + `.xpakdata` shard and non-zero bytes.
+        return xpakShardCount > 0 && xpakCacheBytes > 0
     }
 
     /// True when Goldberg `configs.main.ini` is present with `offline=1`, or a Siliconium backup exists.
@@ -1956,6 +2392,7 @@ struct MW4CacheClearResult: Codable, Equatable, Sendable {
 struct MW4Graphics: Equatable, Sendable {
     static let defaultHDCacheLimitGB = 24
     static let hdCacheLimitOptionsGB = [16, 24, 32, 48, 64]
+    static let presetResolutionValues: [String] = ["", "1920 1080", "2560 1440", "3840 2160", "native", "none"]
 
     var buffering: IW8Preferences.Buffering = .automatic
     var metal = "auto"
@@ -1979,7 +2416,7 @@ struct MW4Graphics: Equatable, Sendable {
         if let v = settings["MW4_METALFX"], ["0", "1"].contains(v) { metalFX = v }
         if let v = settings["MW4_DLSS_FG"], ["0", "1"].contains(v) { dlssFg = v }
         resolution = settings["MW4_RES"] ?? ""
-        if let v = settings["MW4_REFLECTION_STAGES"], ["1", "2"].contains(v) { reflectionStages = v }
+        if let v = settings["MW4_REFLECTION_STAGES"], ["1", "2", "4"].contains(v) { reflectionStages = v }
         if let v = settings["MW4_AIM_INPUT"], ["controller", "mouse"].contains(v) { aimInput = v }
         if let v = settings["MW4_UPSCALING_QUALITY"], let q = MW4UpscalingQuality(rawValue: v) {
             upscalingQuality = q
@@ -2897,7 +3334,7 @@ struct SteamTitlePatch: Identifiable {
                 SteamTitlePatch(key: "MW4_D3DM_FAST_IR", defaultOn: false, title: "Experimental fast D3DMetal IR (may corrupt icons)",
                     info: "Disables D3DMetal shader bounds, position-invariance, and NaN/Inf clamping passes using a separate shader cache. Turning bounds checks off can corrupt in-game button prompt icons and material colors; leave off (recommended)."),
                 SteamTitlePatch(key: "MW4_PERF_TUNE", defaultOn: true, title: "Hardware-adaptive Apple Silicon preset",
-                    info: "Sets graphics and audio defaults for your Mac on first setup while preserving your in-game atmosphere and reflection tweaks. To prevent lighting glitches on faces and eyes, Siliconium keeps Shader Quality, Shading Quality, and core stability guards safely configured at every launch, even with this preset off. Metal and audio compatibility fixes also stay active."),
+                    info: "Sets graphics and audio defaults for your Mac on first setup while preserving your in-game shader, atmosphere, and reflection tweaks. Core ray tracing, VRS, HDR, and audio stability guards stay safely configured at every launch, even with this preset off."),
                 SteamTitlePatch(key: "MW4_MIC_CAPTURE", defaultOn: false, title: "Allow microphone input (disables Direct scanout)",
                     info: "Modern Warfare 4 Campaign is offline, so Siliconium suppresses CoreAudio microphone enumeration by default to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on only if you need microphone input."),
                 SteamTitlePatch(key: "MW4_REFLEX_SLEEP", defaultOn: true, title: "Reflex Sleep FPS pacing (GPTK 4)",

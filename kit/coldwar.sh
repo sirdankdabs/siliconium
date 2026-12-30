@@ -5,6 +5,9 @@ kit=$(cd -- "$(dirname -- "$0")" && pwd)
 home=${SIL_HOME:-"$HOME/Library/Application Support/Siliconium"}
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 . "$kit/tools/dx12-common.sh"
+if declare -F sil_dx12_load_settings >/dev/null 2>&1; then
+  sil_dx12_load_settings "$home/settings.conf"
+fi
 . "$kit/tools/dx12-display.sh"
 . "$kit/tools/crossarch-engine.sh"
 
@@ -213,13 +216,15 @@ cw_mode_label=""
 [ "$cw_steam_mode" = 1 ] && cw_mode_label=" [Steam]"
 printf 'Cold War%s | macOS %s | Wine ARM64 | GPTK 4 CrossArchitecture | MTL4=%s | drawables=%s | MetalFX=%s | FPS=%s\n' \
   "$cw_mode_label" "$os" "$D3DM_MTL4" "$WINE_METAL_MAX_DRAWABLES" "$D3DM_ENABLE_METALFX" "$fps" > "$log"
-printf 'Runtime %s | %s | T9=%s | ABI=%s | res=%s | hw=M%s/%sGB/%sgpu(T%s)/%sp | w=%s | vram=%s | fastIR=%s | bounds=%s | sbm=%s | rgb32=%s | m4opt=%s | rm=%s | vram_cap=%s | nan=%s,%s | pi=%s | mic=%s | ov=%s | %s | cache=%s\n' \
+printf 'Runtime %s | %s | T9=%s | ABI=%s | res=%s | hw=M%s/%sGB/%sgpu(T%s)/%sp | w=%s | vram=%s | fastIR=%s | bounds=%s | sbm=%s | rgb32=%s | rtz=%s | m4opt=%s | rm=%s | vram_cap=%s | nan=%s,%s | snm=%s | pi=%s | mic=%s | ov=%s | %s | cache=%s\n' \
   "$("$wine" --version)" "${gptk4_ver:-GPTK 4}" "${COLDWAR_T9:-1}" \
   "${ca_abi:-standard}" "$target_res" "$chip_gen" "$mem_gb" "$gpu_cores" "$gpu_tier" "$pcores" \
   "$workers" "$vram_scale" "${COLDWAR_D3DM_FAST_IR:-0}" "$D3DM_BOUNDS_CHECK" \
   "${SIL_BC_STAGE_MASK:-off}" "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default}" \
+  "${D3DM_FORCE_RTZ_TEXWRITE:-def}" \
   "${coldwar_eff_m4opt:-0}" "${coldwar_eff_rm:-off}" "${coldwar_eff_vram_cap:-off}" \
-  "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" "$D3DM_POSITION_INVARIANCE" \
+  "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" "${SIL_SAMPLE_NAN_STAGE_MASK:-off}" \
+  "$D3DM_POSITION_INVARIANCE" \
   "${COLDWAR_MIC_CAPTURE:-0}" "${D3DM_EXE_OVERRIDE:-none}" \
   "$(sil_ca_controller_log_summary "$engine")" "${DIRHELPER_USER_DIR_SUFFIX:-}" >> "$log"
 if [ "${coldwar_metalfx_degraded:-0}" = 1 ]; then
@@ -280,7 +285,7 @@ coldwar_start_t9_manager() {
   [ "${COLDWAR_T9:-1}" = 1 ] || return 0
   echo "==> Opening T9-Mod Manager"
   coldwar_server
-  (cd "$manager" && exec env -u DIRHELPER_USER_DIR_SUFFIX -u SIL_BC_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB "$wine" 'C:\T9Mod\T9ModManager.exe') </dev/null >"$home/logs/coldwar/t9.log" 2>&1 &
+  (cd "$manager" && exec env -u DIRHELPER_USER_DIR_SUFFIX -u D3DM_FORCE_RTZ_TEXWRITE -u SIL_BC_STAGE_MASK -u SIL_SAMPLE_NAN_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB "$wine" 'C:\T9Mod\T9ModManager.exe') </dev/null >"$home/logs/coldwar/t9.log" 2>&1 &
   manager_pid=$!
   disown "$manager_pid" 2>/dev/null || true
   sleep 3

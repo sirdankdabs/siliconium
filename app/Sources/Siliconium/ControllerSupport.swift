@@ -411,10 +411,10 @@ extension AppState {
             alert.informativeText = """
                 Siliconium is currently running from \(source). macOS cannot save Input Monitoring permissions for apps outside /Applications, so \(padName) over Bluetooth will not respond in-game.
 
-                Drag Siliconium.app into /Applications, open it from there, and allow Input Monitoring — or connect \(padName) with a USB cable to play right away.
+                Drag Siliconium.app into /Applications, open it from there, and allow Input Monitoring, or connect \(padName) with a USB cable to play right away.
                 """
             alert.addButton(withTitle: "Open Applications Folder")
-            alert.addButton(withTitle: "Continue Anyway")
+            alert.addButton(withTitle: "Continue Anyway (USB / Keyboard)")
             alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
 
             switch alert.runModal() {
@@ -441,8 +441,8 @@ extension AppState {
                     If you just turned on Siliconium in System Settings → Privacy & Security → Input Monitoring, choose Quit & Reopen Siliconium so macOS applies the permission to this session.
                     """
                 alert.addButton(withTitle: "Quit & Reopen Siliconium")
-                alert.addButton(withTitle: "Open Input Monitoring")
-                alert.addButton(withTitle: "Continue Anyway")
+                alert.addButton(withTitle: "Open Input Monitoring Settings")
+                alert.addButton(withTitle: "Continue Anyway (USB / Keyboard)")
                 alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
                 switch alert.runModal() {
                 case .alertFirstButtonReturn:
@@ -463,15 +463,15 @@ extension AppState {
             }
             alert.messageText = "\(padName) needs Input Monitoring (not Accessibility)"
             let extra = accessState == .denied
-                ? "If Siliconium is already listed in Input Monitoring after an app update, select it, click “−” to remove it, then click “+” to add /Applications/Siliconium.app back."
-                : "macOS labels Input Monitoring as “Keystroke Receiving” in its prompt — Siliconium only uses it for Bluetooth controllers and direct mouse input."
+                ? "If Siliconium is already listed in Input Monitoring after an app update, select it, click \"-\" to remove it, then click \"+\" to add /Applications/Siliconium.app back."
+                : "macOS labels Input Monitoring as \"Keystroke Receiving\" in its prompt. Siliconium only uses it for Bluetooth controllers and direct mouse input."
             alert.informativeText = """
-                Accessibility is turned on for Siliconium, but macOS requires Privacy & Security → Input Monitoring so games can read Bluetooth PlayStation, Xbox and Switch controllers.
+                Accessibility is turned on for Siliconium, but macOS requires Privacy & Security > Input Monitoring so games can read Bluetooth PlayStation, Xbox and Switch controllers.
 
                 \(extra) After turning it on, quit and reopen Siliconium. Wired USB controllers work without this permission.
                 """
-            alert.addButton(withTitle: "Open Input Monitoring")
-            alert.addButton(withTitle: "Continue Anyway")
+            alert.addButton(withTitle: "Open Input Monitoring Settings")
+            alert.addButton(withTitle: "Continue Anyway (USB / Keyboard)")
             alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
             switch alert.runModal() {
             case .alertFirstButtonReturn:
@@ -498,8 +498,8 @@ extension AppState {
                     If you already enabled Siliconium there (after an update: remove with “−” and re-add /Applications/Siliconium.app with “+”), choose Quit & Reopen Siliconium.
                     """
                 alert.addButton(withTitle: "Quit & Reopen Siliconium")
-                alert.addButton(withTitle: "Open Input Monitoring")
-                alert.addButton(withTitle: "Continue Anyway")
+                alert.addButton(withTitle: "Open Input Monitoring Settings")
+                alert.addButton(withTitle: "Continue Anyway (USB / Keyboard)")
                 alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
                 switch alert.runModal() {
                 case .alertFirstButtonReturn:
@@ -524,19 +524,19 @@ extension AppState {
                 alert.informativeText = """
                     macOS Input Monitoring is off or outdated for this build of Siliconium (after an app update, Siliconium may still appear turned on even though macOS revoked it). Without it, \(padName) over Bluetooth will not respond in-game.
 
-                    Choose Open Input Monitoring, select Siliconium, click “−” to remove it, click “+” to add /Applications/Siliconium.app back, turn it on, then quit and reopen Siliconium. Wired USB controllers work without this permission.
+                    Choose Open Input Monitoring Settings, select Siliconium, click "-" to remove it, click "+" to add /Applications/Siliconium.app back, turn it on, then quit and reopen Siliconium. Wired USB controllers work without this permission.
                     """
-                alert.addButton(withTitle: "Open Input Monitoring")
+                alert.addButton(withTitle: "Open Input Monitoring Settings")
             } else {
                 alert.messageText = "Allow Input Monitoring for \(padName)?"
                 alert.informativeText = """
-                    macOS requires Privacy & Security → Input Monitoring (labeled “Keystroke Receiving” in Apple's prompt) so games started by Siliconium can read Bluetooth PlayStation, Xbox and Switch controllers.
+                    macOS requires Privacy & Security > Input Monitoring (labeled "Keystroke Receiving" in Apple's prompt) so games started by Siliconium can read Bluetooth PlayStation, Xbox and Switch controllers.
 
-                    Choose Allow Input Monitoring, enable Siliconium if System Settings opens, then reopen Siliconium — or plug \(padName) in over USB to play without this permission.
+                    Choose Open Input Monitoring Settings, enable Siliconium, then reopen Siliconium, or plug \(padName) in over USB to play without this permission.
                     """
-                alert.addButton(withTitle: "Allow Input Monitoring")
+                alert.addButton(withTitle: "Open Input Monitoring Settings")
             }
-            alert.addButton(withTitle: "Continue Anyway")
+            alert.addButton(withTitle: "Continue Anyway (USB / Keyboard)")
             alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
 
             switch alert.runModal() {
@@ -1041,10 +1041,261 @@ struct ControllerHelpSheet: View {
             ]
         case .needsInputMonitoring:
             return [
-                "Click Allow Input Monitoring (macOS calls this “Keystroke Receiving” — Siliconium never logs keystrokes; it only reads Bluetooth gamepads and direct mouse input).",
-                "If System Settings opens, turn on the switch next to Siliconium in Privacy & Security → Input Monitoring.",
+                "Click Allow Input Monitoring (macOS calls this \"Keystroke Receiving\"; Siliconium never logs keystrokes and only reads Bluetooth gamepads and direct mouse input).",
+                "If System Settings opens, turn on the switch next to Siliconium in Privacy & Security > Input Monitoring.",
                 "Click Quit & Reopen Siliconium if macOS does not reopen it automatically, then start your game."
             ]
         }
     }
+}
+
+/// Non-blocking pre-launch prompt payload when a Bluetooth controller requiring
+/// macOS Input Monitoring (TCC) is connected before launching a CrossArch game.
+struct BluetoothPreLaunchPrompt: Identifiable {
+    let id = UUID()
+    let gameTitle: String
+    let controllers: [ConnectedController]
+    let diagnosis: ControllerAccessDiagnosis
+    let continueLaunch: @MainActor () -> Void
+}
+
+/// Clean non-blocking pre-launch sheet guiding players through macOS Input
+/// Monitoring for Bluetooth PS4/PS5 and other Bluetooth controllers before
+/// CrossArch Wine spawns.
+struct BluetoothPreLaunchSheet: View {
+    @EnvironmentObject var state: AppState
+    let prompt: BluetoothPreLaunchPrompt
+    @State private var controllers: [ConnectedController] = []
+    @State private var diagnosis: ControllerAccessDiagnosis = .needsInputMonitoring
+
+    private var primaryPadName: String {
+        controllers.first?.displayName ?? prompt.controllers.first?.displayName ?? "Bluetooth controller"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: diagnosis == .ready ? "checkmark.circle.fill" : "gamecontroller.fill")
+                    .font(.system(size: 28))
+                    .foregroundStyle(diagnosis == .ready ? .green : .orange)
+                    .frame(width: 34)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(headerTitle)
+                        .font(.system(size: 16, weight: .bold))
+                    Text(headerSubtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Detected Bluetooth controller")
+                    .font(.system(size: 12, weight: .semibold))
+                ForEach(controllers.isEmpty ? prompt.controllers : controllers) { pad in
+                    HStack(spacing: 8) {
+                        Image(systemName: "gamecontroller.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Text(pad.displayName)
+                            .font(.system(size: 12, weight: .medium))
+                        Text(pad.connectionLabel)
+                            .font(.system(size: 10.5))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(.secondary.opacity(0.16), in: Capsule())
+                        Spacer()
+                        if diagnosis == .ready {
+                            Label("Ready", systemImage: "checkmark.circle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.green)
+                        } else {
+                            Label("Needs Input Monitoring", systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(guidanceSteps.enumerated()), id: \.offset) { idx, step in
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("\(idx + 1).")
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16, alignment: .trailing)
+                        Text(step)
+                            .font(.system(size: 12))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            if state.awaitingInputMonitoringRelaunch && diagnosis != .ready && !BluetoothControllerAccess.appLocation.needsMoveToApplications {
+                Label("After enabling Siliconium in Input Monitoring, choose Quit & Reopen Siliconium so macOS applies the permission to this session.", systemImage: "arrow.clockwise.circle.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                if diagnosis == .ready {
+                    Button("Launch \(prompt.gameTitle)") {
+                        state.pendingBluetoothLaunchPrompt = nil
+                        prompt.continueLaunch()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    Spacer()
+                    Button("Cancel") {
+                        state.pendingBluetoothLaunchPrompt = nil
+                    }
+                    .keyboardShortcut(.cancelAction)
+                } else {
+                    if case .moveAppToApplications = diagnosis {
+                        Button("Open Applications Folder") {
+                            BluetoothControllerAccess.openApplicationsFolder()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("Open Input Monitoring Settings") {
+                            state.didOfferBluetoothAccess = true
+                            state.inputHelpTitle = nil
+                            state.openInputMonitoringSettingsFromUI()
+                            refresh()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+
+                    if state.awaitingInputMonitoringRelaunch && !BluetoothControllerAccess.appLocation.needsMoveToApplications {
+                        Button("Quit & Reopen Siliconium") {
+                            state.pendingBluetoothLaunchPrompt = nil
+                            state.relaunchForBluetoothController()
+                        }
+                    }
+
+                    Button("Continue Anyway (USB / Keyboard)") {
+                        state.didContinueWithoutBluetoothAccess = true
+                        state.didOfferBluetoothAccess = true
+                        state.inputHelpTitle = nil
+                        state.logStore.append("Input Monitoring is off; continuing \(prompt.gameTitle) launch without Bluetooth controller HID access.")
+                        state.pendingBluetoothLaunchPrompt = nil
+                        prompt.continueLaunch()
+                    }
+
+                    Spacer()
+
+                    Button("Cancel") {
+                        state.pendingBluetoothLaunchPrompt = nil
+                    }
+                    .keyboardShortcut(.cancelAction)
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 580)
+        .onAppear {
+            controllers = prompt.controllers
+            diagnosis = prompt.diagnosis
+            refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refresh()
+            if BluetoothControllerAccess.isGranted, state.didRequestBluetoothAccess, !state.didRelaunchForBluetooth {
+                state.pendingBluetoothLaunchPrompt = nil
+                state.relaunchForBluetoothController()
+            }
+        }
+        .onExitCommand { state.pendingBluetoothLaunchPrompt = nil }
+    }
+
+    private func refresh() {
+        let live = BluetoothControllerAccess.connectedRequiringTCC()
+        if !live.isEmpty { controllers = live }
+        diagnosis = BluetoothControllerAccess.diagnosis
+    }
+
+    private var headerTitle: String {
+        switch diagnosis {
+        case .ready:
+            return "Bluetooth controller is ready"
+        case .moveAppToApplications:
+            return "Move Siliconium to /Applications for \(primaryPadName)"
+        case .accessibilityInsteadOfInputMonitoring:
+            return "Input Monitoring required (not Accessibility)"
+        case .needsInputMonitoringReadd:
+            return "Re-enable Input Monitoring for \(primaryPadName)"
+        case .needsInputMonitoring:
+            return "Input Monitoring required for \(primaryPadName)"
+        }
+    }
+
+    private var headerSubtitle: String {
+        switch diagnosis {
+        case .ready:
+            return "macOS Input Monitoring is active. You can launch \(prompt.gameTitle) now."
+        case .moveAppToApplications(let location):
+            let source = location == .mountedDiskImage ? "a mounted disk image (.dmg)" : "a temporary translocated folder"
+            return "Siliconium is running from \(source). macOS cannot save Input Monitoring permissions outside /Applications, so Bluetooth PS4/PS5 controllers will not respond in \(prompt.gameTitle)."
+        case .accessibilityInsteadOfInputMonitoring:
+            return "Accessibility is turned on for Siliconium, but macOS requires Privacy & Security > Input Monitoring for Bluetooth PS4/PS5 and other Bluetooth controllers in \(prompt.gameTitle)."
+        case .needsInputMonitoringReadd:
+            return "macOS Input Monitoring is off or outdated after an app update (Siliconium may still appear turned on even though macOS revoked it). Without it, \(primaryPadName) over Bluetooth will not respond in \(prompt.gameTitle)."
+        case .needsInputMonitoring:
+            return "macOS requires Privacy & Security > Input Monitoring so \(prompt.gameTitle) can read Bluetooth PS4/PS5 and other Bluetooth controllers. Wired USB controllers and keyboard/mouse work without this permission."
+        }
+    }
+
+    private var guidanceSteps: [String] {
+        switch diagnosis {
+        case .ready:
+            return ["Your Bluetooth controller has macOS Input Monitoring access."]
+        case .moveAppToApplications:
+            return [
+                "Click Open Applications Folder and drag Siliconium.app into /Applications.",
+                "Eject the disk image (if mounted), quit this copy, and open /Applications/Siliconium.app.",
+                "Allow Input Monitoring there, or connect \(primaryPadName) with a USB cable to play right away."
+            ]
+        case .accessibilityInsteadOfInputMonitoring:
+            return [
+                "Click Open Input Monitoring Settings (Privacy & Security > Input Monitoring, not Accessibility).",
+                "If Siliconium is already listed after an app update, select it, click \"-\" to remove it, click \"+\" to add /Applications/Siliconium.app back, and turn it on.",
+                "Quit and reopen Siliconium so macOS applies the permission, or connect over USB to play right away."
+            ]
+        case .needsInputMonitoringReadd:
+            return [
+                "Click Open Input Monitoring Settings (Privacy & Security > Input Monitoring).",
+                "Select Siliconium, click \"-\" to remove the stale entry from an earlier build, then click \"+\" to add /Applications/Siliconium.app back and turn it on.",
+                "Quit and reopen Siliconium so macOS applies the fresh permission, or plug \(primaryPadName) in over USB."
+            ]
+        case .needsInputMonitoring:
+            return [
+                "Click Open Input Monitoring Settings and turn on Siliconium in Privacy & Security > Input Monitoring.",
+                "Quit and reopen Siliconium so macOS passes Input Monitoring access to Wine and \(prompt.gameTitle).",
+                "Or choose Continue Anyway (USB / Keyboard) and connect \(primaryPadName) with a USB cable."
+            ]
+        }
+    }
+}
+
+extension MW4HardwareProfile {
+    /// Cached Apple Silicon GPU core count read directly from IOKit `AGXAccelerator`
+    /// without spawning any external process.
+    static let hostGPUCores: Int = {
+        guard let matching = IOServiceMatching("AGXAccelerator") else { return 16 }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return 16 }
+        defer { IOObjectRelease(service) }
+        if let prop = IORegistryEntryCreateCFProperty(service, "gpu-core-count" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber {
+            let val = prop.intValue
+            if (1...256).contains(val) { return val }
+        }
+        return 16
+    }()
 }

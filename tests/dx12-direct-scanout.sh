@@ -1018,8 +1018,9 @@ EOF
 chmod +x "$m10_bin/sysctl" "$m10_bin/ioreg" "$m10_bin/sw_vers"
 
 # Extract BO7, MW4, MW19, IW8-Mod cache blocks and source BO6 & Cold War directly
-sed -n '/^  local nan_default="0"$/,/^  if \[ "\$fg_mode" != "0" \]/p' "$kit/bo7-kronos.sh" |
-  awk '/^  local nan_default="0"$/ { seen++ } seen == 2' | sed '$d' > "$tmp/m10-bo7.sh"
+sed -n '/^bo7_launch_crossarch() {/,/^}/p' "$kit/bo7-kronos.sh" |
+  sed -n '/^  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal$/,/^  if \[ "\$fg_mode" != "0" \]/p' |
+  sed '$d' > "$tmp/m10-bo7.sh"
 sed -n '/^  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal$/,/^  export DIRHELPER_USER_DIR_SUFFIX=/p' "$kit/mw4.sh" > "$tmp/m10-mw4.sh"
 sed -n '/^mw19_crossarch_metal() {/,/^}/p' "$kit/mw19.sh" > "$tmp/m10-mw19.sh"
 sed -n '/^sil_iw8_os_build() {/,/^}/p; /^sil_iw8_crossarch_metal() {/,/^}/p' "$kit/tools/iw8mod.sh" > "$tmp/m10-iw8.sh"
@@ -1333,5 +1334,202 @@ if [ -n "${mw4_rt:-}" ] && [ -f "$mw4_rt" ]; then
   [ ! -s "$tmp/coc.err" ] || fail "mw4+dx12 coexistence conhost emitted stderr: $(cat "$tmp/coc.err")"
 fi
 pass "CrossArch winemac.so DISPLAYS_CHANGED dedup (noop/latent/opt-out) + conhost/wineconsole/cmd Accessory swizzle + mw4 coexistence verified"
+
+# ----------------------------------------------------------------------------
+# 13. MW4 Direct Scanout two-window boot race re-arming + diagnostic logging
+#     (splash layerA/winA -> main game layerB/winB via nextDrawable without closing
+#     winA re-arms {250, 1500, 5000} ms settle timers; tiny aux layer ignored;
+#     MW4_DIRECT_SCANOUT_LOG=1 emits pixelFormat/colorspace/EDR/presentationOptions)
+# ----------------------------------------------------------------------------
+if [ -n "${mw4_rt:-}" ] && [ -f "$mw4_rt" ]; then
+  cat > "$tmp/probe_mw4_two_window_boot.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <stdio.h>
+
+static BOOL g_sim_active = YES;
+static NSApplicationPresentationOptions g_sim_pres = NSApplicationPresentationDefault;
+static NSArray *g_sim_windows = nil;
+
+static BOOL sim_isActive(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return g_sim_active;
+}
+static NSApplicationPresentationOptions sim_presOptions(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return g_sim_pres;
+}
+static void sim_setPresOptions(id self, SEL _cmd, NSApplicationPresentationOptions opts) {
+    (void)self; (void)_cmd;
+    g_sim_pres = opts;
+}
+static NSArray *sim_windows(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return g_sim_windows ?: @[];
+}
+
+@interface SimBootWindow : NSWindow {
+    NSRect _simFrame;
+}
+- (instancetype)initWithScreenFrame:(NSRect)sf;
+@end
+
+@implementation SimBootWindow
+- (instancetype)initWithScreenFrame:(NSRect)sf {
+    self = [super initWithContentRect:sf
+                            styleMask:NSWindowStyleMaskBorderless
+                              backing:NSBackingStoreBuffered
+                                defer:NO];
+    if (self) {
+        _simFrame = sf;
+        self.releasedWhenClosed = NO;
+    }
+    return self;
+}
+- (BOOL)isVisible { return YES; }
+- (BOOL)isMiniaturized { return NO; }
+- (BOOL)isOnActiveSpace { return YES; }
+- (NSRect)frame { return _simFrame; }
+- (NSScreen *)screen { return [NSScreen mainScreen]; }
+@end
+
+static void dirty_win(NSWindow *win, CALayer *cl, CALayer *fl, CAMetalLayer *ml, id surf) {
+    [win setBackgroundColor:[NSColor windowBackgroundColor]];
+    ml.opaque = NO;
+    cl.contents = surf;
+    cl.backgroundColor = CGColorGetConstantColor(kCGColorWhite);
+    cl.masksToBounds = YES;
+    fl.contents = surf;
+    fl.backgroundColor = CGColorGetConstantColor(kCGColorWhite);
+    fl.masksToBounds = YES;
+}
+
+static BOOL is_win_clean(NSWindow *win, CALayer *cl, CALayer *fl, CAMetalLayer *ml) {
+    BOOL bgClear = (win.backgroundColor && [win.backgroundColor isEqual:[NSColor clearColor]]);
+    return bgClear && ml.opaque &&
+           cl.contents == nil && cl.backgroundColor == NULL && !cl.masksToBounds &&
+           fl.contents == nil && fl.backgroundColor == NULL && !fl.masksToBounds;
+}
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        NSScreen *scr = [NSScreen mainScreen];
+        if (!scr) {
+            printf("TWOWIN_SKIP_NO_SCREEN\n");
+            return 0;
+        }
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(isActive)),
+                                 (IMP)sim_isActive);
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(presentationOptions)),
+                                 (IMP)sim_presOptions);
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(setPresentationOptions:)),
+                                 (IMP)sim_setPresOptions);
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(windows)),
+                                 (IMP)sim_windows);
+
+        /* Window A (splash/first window) with CAMetalLayer mlA */
+        SimBootWindow *winA = [[SimBootWindow alloc] initWithScreenFrame:scr.frame];
+        NSView *cvA = winA.contentView;
+        cvA.wantsLayer = YES;
+        NSView *fvA = cvA.superview;
+        fvA.wantsLayer = YES;
+        NSView *mvA = [[NSView alloc] initWithFrame:cvA.bounds];
+        CAMetalLayer *mlA = [CAMetalLayer layer];
+        mlA.frame = mvA.bounds;
+        mlA.bounds = mvA.bounds;
+        mlA.drawableSize = scr.frame.size;
+        mlA.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+        mvA.layer = mlA;
+        mvA.wantsLayer = YES;
+        [cvA addSubview:mvA];
+        g_sim_windows = @[winA];
+        [winA layoutIfNeeded];
+
+        /* First nextDrawable on splash layerA arms initial settle timers */
+        (void)[mlA nextDrawable];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.35]];
+
+        /* Window B (main game window) opens WITHOUT closing Window A */
+        SimBootWindow *winB = [[SimBootWindow alloc] initWithScreenFrame:scr.frame];
+        NSView *cvB = winB.contentView;
+        cvB.wantsLayer = YES;
+        NSView *fvB = cvB.superview;
+        fvB.wantsLayer = YES;
+        NSView *mvB = [[NSView alloc] initWithFrame:cvB.bounds];
+        CAMetalLayer *mlB = [CAMetalLayer layer];
+        mlB.frame = mvB.bounds;
+        mlB.bounds = mvB.bounds;
+        mlB.drawableSize = scr.frame.size;
+        mlB.pixelFormat = MTLPixelFormatRGB10A2Unorm;
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (srgb) {
+            mlB.colorspace = srgb;
+            CGColorSpaceRelease(srgb);
+        }
+        mvB.layer = mlB;
+        mvB.wantsLayer = YES;
+        [cvB addSubview:mvB];
+        g_sim_windows = @[winA, winB];
+        [winB layoutIfNeeded];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+
+        id surfB = [[NSObject alloc] init];
+        g_sim_pres = NSApplicationPresentationDefault;
+        dirty_win(winB, cvB.layer, fvB.layer, mlB, surfB);
+
+        /* nextDrawable on new main-window layerB MUST re-arm {0, 250, 1500, 5000} ms timers */
+        (void)[mlB nextDrawable];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        BOOL clean_t0 = is_win_clean(winB, cvB.layer, fvB.layer, mlB);
+
+        /* Simulate winemac.so re-dirtying winB at +80ms and a tiny aux layer calling nextDrawable.
+         * The re-armed +250ms timer MUST re-clear winB backing and restore HideDock|HideMenuBar. */
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.04]];
+        dirty_win(winB, cvB.layer, fvB.layer, mlB, surfB);
+        g_sim_pres = NSApplicationPresentationDefault;
+
+        CAMetalLayer *mlSmall = [CAMetalLayer layer];
+        mlSmall.drawableSize = CGSizeMake(320, 200);
+        (void)[mlSmall nextDrawable];
+
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.30]];
+        BOOL clean_t250 = is_win_clean(winB, cvB.layer, fvB.layer, mlB);
+        BOOL pres_ok = ((g_sim_pres & (NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar)) ==
+                        (NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar));
+
+        printf("TWOWIN t0=%d t250=%d pres=%d pf=%lu\n",
+               clean_t0, clean_t250, pres_ok, (unsigned long)mlB.pixelFormat);
+    }
+    return 0;
+}
+EOF
+  clang -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+    -framework AppKit -framework QuartzCore -framework Metal \
+    -o "$tmp/probe_mw4_two_window_boot" "$tmp/probe_mw4_two_window_boot.m"
+  codesign -fs - "$tmp/probe_mw4_two_window_boot" >/dev/null 2>&1
+
+  tw_out=$(DYLD_INSERT_LIBRARIES="$mw4_rt" MW4_DIRECT_SCANOUT_LOG=1 "$tmp/probe_mw4_two_window_boot" 'C:\mw4\sp26\sp26-cod.exe' 2>"$tmp/tw.err")
+  if printf '%s\n' "$tw_out" | grep -Fq 'TWOWIN_SKIP_NO_SCREEN'; then
+    pass "MW4 two-window boot race test skipped (no NSScreen available)"
+  else
+    printf '%s\n' "$tw_out" | grep -Fq 'TWOWIN t0=1 t250=1 pres=1 pf=80' \
+      || fail "MW4 two-window boot race re-arm failed: stdout='$tw_out' stderr='$(cat "$tmp/tw.err")'"
+    grep -Fq '[mw4-rt][ds] arming settle timers (layer-changed' "$tmp/tw.err" \
+      || fail "MW4 two-window boot missing layer-changed re-arm log: $(cat "$tmp/tw.err")"
+    grep -Fq '[mw4-rt][ds] arming settle timers (window-changed' "$tmp/tw.err" \
+      || fail "MW4 two-window boot missing window-changed re-arm log: $(cat "$tmp/tw.err")"
+    grep -Fq '[mw4-rt][ds] window transitioned ' "$tmp/tw.err" \
+      || fail "MW4 two-window boot missing window transition log: $(cat "$tmp/tw.err")"
+    tw_250_count=$(grep -Ec '^\[mw4-rt\]\[ds\] settle re-enforce \+250ms \((layer-changed|window-changed)\)$' "$tmp/tw.err" || true)
+    [ "$tw_250_count" -eq 1 ] \
+      || fail "MW4 two-window boot expected exactly 1 superseded +250ms settle log (got $tw_250_count): $(cat "$tmp/tw.err")"
+    grep -Eq '\[mw4-rt\]\[ds\] state:.*pixelFormat=80 colorspace=kCGColorSpaceSRGB wantsExtendedDynamicRangeContent=0 presentationOptions=0x' "$tmp/tw.err" \
+      || fail "MW4 Direct Scanout state diagnostic log missing expected fields: $(cat "$tmp/tw.err")"
+    pass "MW4 two-window boot race re-arm (layerA->layerB +250ms recovery, small aux ignored) and Direct Scanout diagnostic logging verified"
+  fi
+fi
 
 echo "ALL DX12 DIRECT SCANOUT TESTS PASSED"

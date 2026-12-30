@@ -130,14 +130,15 @@ bo6_plan_display() {
   fi
 
   # 2. GPU-compute-bound quality preset (decoupled from RAM).
+  #    Harden SSRQuality=Off across ALL tiers to prevent IW9 water/SSR NaN artifacts.
   if [ "$gpu_tier" -ge 4 ]; then
     dlss_mode="Maximum Quality"; model_q="High Quality"; shadow_q="High"
     sunshadow_res="1024"; vol_q="QUALITY_HIGH"; ao_q="Medium"
-    ssr_q="Normal"; refl_half="false"; tex_filter="aniso 16x"
+    ssr_q="Off"; refl_half="false"; tex_filter="aniso 16x"
   elif [ "$gpu_tier" -eq 3 ]; then
     dlss_mode="Maximum Quality"; model_q="High Quality"; shadow_q="Medium"
     sunshadow_res="1024"; vol_q="QUALITY_MEDIUM"; ao_q="Low"
-    ssr_q="Low"; refl_half="false"; tex_filter="aniso 16x"
+    ssr_q="Off"; refl_half="false"; tex_filter="aniso 16x"
   elif [ "$gpu_tier" -eq 2 ]; then
     dlss_mode="Maximum Quality"; model_q="High Quality"; shadow_q="Medium"
     sunshadow_res="1024"; vol_q="QUALITY_LOW"; ao_q="Off"
@@ -173,7 +174,7 @@ bo6_snapshot_fresh_defaults() {   # <prefix> [perf_tune] [game_pid]
   local pfx=$1 tune=${2:-1} gpid=${3:-}
   [ "$tune" != "0" ] || return 0
   [ -d "$pfx" ] && [ ! -L "$pfx" ] || return 0
-  [ ! -e "$pfx/.sil-bo6-preset-v3" ] && [ ! -e "$pfx/.sil-bo6-preset-v2" ] && [ ! -e "$pfx/.sil-bo6-preset-v1" ] && [ ! -e "$pfx/.sil-bo6-initial-v1.json" ] || return 0
+  [ ! -e "$pfx/.sil-bo6-preset-v4" ] && [ ! -e "$pfx/.sil-bo6-preset-v3" ] && [ ! -e "$pfx/.sil-bo6-preset-v2" ] && [ ! -e "$pfx/.sil-bo6-preset-v1" ] && [ ! -e "$pfx/.sil-bo6-initial-v1.json" ] || return 0
   /usr/bin/perl - "$pfx" "$gpid" <<'PERL' 2>/dev/null || true
 use strict;
 use warnings;
@@ -349,7 +350,8 @@ exit 0 unless defined $prefix && -d $prefix;
 my $native_dlss_fg_avail = ($ca_mtl4 eq "1" && $ca_mfx eq "1") ? 1 : 0;
 my $profile_sig = "bo6-profile-v1:M${chip_gen}:${mem_gb}g:${gpu_cores}g:t${gpu_tier}:${pcores}p";
 
-my $preset_stamp = "$prefix/.sil-bo6-preset-v3";
+my $preset_stamp = "$prefix/.sil-bo6-preset-v4";
+my $legacy_v3    = "$prefix/.sil-bo6-preset-v3";
 my $legacy_v2    = "$prefix/.sil-bo6-preset-v2";
 my $legacy_stamp = "$prefix/.sil-bo6-preset-v1";
 my $profile_stamp = "$prefix/.sil-bo6-profile-preset-v1";
@@ -384,8 +386,9 @@ sub lexists {
     return (-e $path || -l $path) ? 1 : 0;
 }
 
-my $has_any_stamp = (-e $preset_stamp || -e $legacy_v2 || -e $legacy_stamp) ? 1 : 0;
+my $has_any_stamp = (-e $preset_stamp || -e $legacy_v3 || -e $legacy_v2 || -e $legacy_stamp) ? 1 : 0;
 my $prev_stamp = (-e $preset_stamp) ? $preset_stamp
+               : (-e $legacy_v3)    ? $legacy_v3
                : (-e $legacy_v2)    ? $legacy_v2
                :                      $legacy_stamp;
 my $cur_sig = read_trimmed_text($prev_stamp);
@@ -453,7 +456,7 @@ sub compute_hw_specs {
     }
     $wk = $ov_workers if $ov_workers ne "";
 
-    # GPU-compute-bound quality presets
+    # GPU-compute-bound quality presets (SSRQuality=Off across ALL tiers to stop IW9 water/SSR NaN artifacts)
     my ($dlss_pm, $model_q, $shadow_q, $sunshadow, $vol_q, $ao_q, $ssr_q, $refl_half, $tfilt);
     if ($g_tier >= 4) {
         $dlss_pm   = ["Maximum Quality", "Quality", "Balanced"];
@@ -462,7 +465,7 @@ sub compute_hw_specs {
         $sunshadow = ["1024", "High", "Medium", "Normal"];
         $vol_q     = ["QUALITY_HIGH", "High", "QUALITY_MEDIUM", "Medium"];
         $ao_q      = ["Medium", "Both", "Low", "High", "Off"];
-        $ssr_q     = ["Normal", "Medium", "High", "Low"];
+        $ssr_q     = ["Off", "Disabled", "None"];
         $refl_half = "false";
         $tfilt     = ["aniso 16x", "aniso 8x", "aniso 4x", "linear"];
     } elsif ($g_tier == 3) {
@@ -472,7 +475,7 @@ sub compute_hw_specs {
         $sunshadow = ["1024", "High", "Medium", "Normal"];
         $vol_q     = ["QUALITY_MEDIUM", "Medium", "Normal", "QUALITY_LOW", "Low"];
         $ao_q      = ["Low", "Static Objects", "Medium", "Off"];
-        $ssr_q     = ["Low", "Normal", "Off"];
+        $ssr_q     = ["Off", "Disabled", "None"];
         $refl_half = "false";
         $tfilt     = ["aniso 16x", "aniso 8x", "aniso 4x", "linear"];
     } elsif ($g_tier == 2) {
@@ -591,7 +594,7 @@ my $cur_hw = compute_hw_specs($mem_gb, $gpu_tier, $gpu_score, $pcores, $explicit
 # Omit monitor dimensions from hw_sig so plugging/unplugging an external
 # display never resets customized in-game graphics preferences.
 my $hw_sig =
-    "bo6-v3:M${chip_gen}:${mem_gb}g:${gpu_cores}g:s${gpu_score}:" .
+    "bo6-v4:M${chip_gen}:${mem_gb}g:${gpu_cores}g:s${gpu_score}:" .
     "t${gpu_tier}:${pcores}p:w$cur_hw->{RendererWorkerCount}[0]:v$cur_hw->{VideoMemoryScale}[0]";
 my $apply_preset = ($perf_tune ne "0" && $cur_sig ne $hw_sig) ? 1 : 0;
 
@@ -622,6 +625,8 @@ my %preset_base = (
     FSRFrameInterpolation             => $BOOL_FALSE,
     ReflectionProbeRelighting         => [$eff_refl_stages],
     EnableVelocityBasedBlur           => $BOOL_FALSE,
+    DepthOfField                      => $BOOL_FALSE,
+    WaterCausticsMode                 => ["Off", "Disabled", "None"],
     ScreenSpaceShadowQuality          => ["Off", "Disabled", "None", "Low"],
     WeatherGridVolumesQuality         => ["Off", "Disabled", "None", "Low"],
     "SkipIntro\@1"                    => $BOOL_TRUE,
@@ -680,7 +685,7 @@ if (!-l $initial_snap && -f $initial_snap) {
 my (%initial_map, %old_exact, %old_specs, %new_specs);
 # Keys that must always apply on the one-time first-boot -> tuned transition
 # (e.g. resetting BO6's blurry first-run/pre-DLSS render scale to 100%) while
-# preserving any subsequent user edits once .sil-bo6-preset-v3 is stamped.
+# preserving any subsequent user edits once .sil-bo6-preset-v4 is stamped.
 my %first_tune_force_keys = (ResolutionMultiplier => 1);
 
 if ($apply_preset) {
@@ -699,7 +704,7 @@ if ($apply_preset) {
         } else {
             %initial_map = %first_preset;
         }
-    } elsif ($cur_sig =~ /^bo6-v([123]):M(\d+):(\d+)g:(\d+)g(?::s(\d+))?:t(\d+):(\d+)p:w(\d+):v([0-9.]+)$/) {
+    } elsif ($cur_sig =~ /^bo6-v([1234]):M(\d+):(\d+)g:(\d+)g(?::s(\d+))?:t(\d+):(\d+)p:w(\d+):v([0-9.]+)$/) {
         my ($o_ver, $o_gen, $o_mem, $o_gpu, $o_score_s, $o_tier, $o_pcores, $o_w, $o_vram) =
             (int($1), int($2), int($3), int($4), $5, int($6), int($7), $8, $9);
         my $o_score;
@@ -727,6 +732,21 @@ if ($apply_preset) {
         if ($o_ver <= 2) {
             $old_specs{DLSSSharpness} = ["0.800000"];
             $new_specs{DLSSSharpness} = ["0.000000"];
+        }
+        if ($o_ver <= 3) {
+            # Restore bo6-v1..v3 tier-dependent SSRQuality prior defaults so untouched
+            # T3/T4 (>16 GB) prefixes migrate cleanly to Off while preserving custom edits.
+            if ($o_mem > 16 && $o_tier >= 4) {
+                $old_specs{SSRQuality} = ["Normal", "Medium", "High", "Low"];
+            } elsif ($o_mem > 16 && $o_tier == 3) {
+                $old_specs{SSRQuality} = ["Low", "Normal", "Off"];
+            } else {
+                $old_specs{SSRQuality} = ["Off", "Disabled", "None"];
+            }
+            # One-time non-destructive water caustics & DoF hardening for bo6-v1..v3 upgrades;
+            # subsequent user edits survive once .sil-bo6-preset-v4 is stamped.
+            $initial_map{WaterCausticsMode} = ["Off", "Disabled", "None"];
+            $initial_map{DepthOfField}      = $BOOL_FALSE;
         }
     }
 }
@@ -1132,7 +1152,7 @@ my $gfx_touched = update_files(
 );
 if ($gfx_touched && $apply_preset && !-l $preset_stamp) {
     atomic_write($preset_stamp, "$hw_sig\n");
-    for my $old_stamp ($legacy_v2, $legacy_stamp) {
+    for my $old_stamp ($legacy_v3, $legacy_v2, $legacy_stamp) {
         if (!-l $old_stamp && -f $old_stamp) {
             unlink($old_stamp);
         }

@@ -80,12 +80,31 @@ enum ValidatedCDNPath {
             )
         }
 
-        // 2. Side file: /tr/<32-hex>/<safe-segments...>
-        if parts[1] == "tr" && parts.count >= 4 && parts.count <= 10 {
-            let hashHex = parts[2]
+        // 2. Side file:
+        //    - /tr/<32-hex>/<safe-segments...>
+        //    - /pc/iw9_3/<digits>/tr/<32-hex>/<safe-segments...> (sp26-cod.exe "%str/%s/" prefix)
+        let isRootSide = parts[1] == "tr" && parts.count >= 4 && parts.count <= 10
+        let isPrefixedSide = parts.count >= 7 && parts.count <= 13
+            && parts[1] == "pc" && parts[2] == "iw9_3" && parts[4] == "tr"
+        if isRootSide || isPrefixedSide {
+            let prefixVer: String?
+            let hashHex: String
+            let subComps: [String]
+            if isPrefixedSide {
+                let ver = parts[3]
+                guard !ver.isEmpty && ver.count <= 6 && ver.allSatisfy({ $0 >= "0" && $0 <= "9" }) else {
+                    return nil
+                }
+                prefixVer = ver
+                hashHex = parts[5]
+                subComps = Array(parts[6...])
+            } else {
+                prefixVer = nil
+                hashHex = parts[2]
+                subComps = Array(parts[3...])
+            }
             let hashBytes = Array(hashHex.utf8)
             guard hashBytes.count == 32 && hashBytes.allSatisfy({ MW4Inspector.isASCIIHex($0) }) else { return nil }
-            let subComps = Array(parts[3...])
             for seg in subComps {
                 guard !seg.isEmpty && seg.count <= 128 && seg != "." && seg != ".." && !seg.hasPrefix(".") else {
                     return nil
@@ -99,6 +118,14 @@ enum ValidatedCDNPath {
                 if !ok { return nil }
             }
             let lowerHash = hashHex.lowercased()
+            if let ver = prefixVer {
+                let key = "/pc/iw9_3/\(ver)/tr/\(lowerHash)/" + subComps.joined(separator: "/")
+                return .sideFile(
+                    hashHex: lowerHash,
+                    subComponents: ["pc", "iw9_3", ver, lowerHash] + subComps,
+                    canonicalKey: key
+                )
+            }
             let key = "/tr/\(lowerHash)/" + subComps.joined(separator: "/")
             return .sideFile(hashHex: lowerHash, subComponents: [lowerHash] + subComps, canonicalKey: key)
         }
@@ -745,13 +772,15 @@ final class MW4ProxyServer {
         }
     }
 
+    private static let maxKeepAliveRequests = 1024
+
     private func handleConnection(fd: Int32) {
         setSocketTimeouts(fd: fd, recvSec: 30, sendSec: 30)
         var pending = Data()
         var scratch = [UInt8](repeating: 0, count: 8192)
         let headerSep = Data([0x0D, 0x0A, 0x0D, 0x0A])
 
-        for _ in 0..<128 {
+        for reqIndex in 0..<Self.maxKeepAliveRequests {
             if isStopping() { break }
 
             var sepRange = pending.range(of: headerSep)
@@ -819,8 +848,9 @@ final class MW4ProxyServer {
             }
 
             let connHdr = headers["connection"]?.lowercased() ?? ""
+            let isFinalRequest = (reqIndex == Self.maxKeepAliveRequests - 1)
             let keepAlive: Bool
-            if isStopping() {
+            if isStopping() || isFinalRequest {
                 keepAlive = false
             } else if version == "HTTP/1.1" {
                 keepAlive = !connHdr.contains("close")
@@ -931,9 +961,18 @@ final class MW4ProxyServer {
                 }) {
                     return sent
                 }
-            case .sideFile(_, let subComps, let key):
+            case .sideFile(let hashHex, let subComps, let key):
                 if let sent = serveFromStorage(fetchMetaAndBody: { h, r in
-                    mirror.fetchSideFile(key: key, sideComponents: subComps, headOnly: h, range: r)
+                    if let hit = mirror.fetchSideFile(key: key, sideComponents: subComps, headOnly: h, range: r) {
+                        return hit
+                    }
+                    // Also check unprefixed mirror layout side/<32-hex>/... for /pc/iw9_3/<ver>/tr/... requests
+                    if subComps.count > 4 && subComps[0] == "pc" && subComps[1] == "iw9_3" {
+                        let tail = Array(subComps.dropFirst(4))
+                        let legacyKey = "/tr/\(hashHex)/" + tail.joined(separator: "/")
+                        return mirror.fetchSideFile(key: legacyKey, sideComponents: [hashHex] + tail, headOnly: h, range: r)
+                    }
+                    return nil
                 }) {
                     return sent
                 }

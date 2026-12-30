@@ -271,10 +271,10 @@ static int          g_ntqit_patched = 0;
 static uint32_t     g_ntqit_unix_ssn = UINT32_MAX;
 static uint32_t     g_ntqit_pe_ssn = UINT32_MAX;
 static int          g_ntqit_pe_ssn_verified = 0;
-static int          g_syscall_fast_armed = 0;
-static int          g_w32_show_patched = 0;
-static int          g_w32_asynckey_patched = 0;
-static uint32_t     g_w32_asynckey_ssn = 0;
+static atomic_int      g_syscall_fast_armed = 0;
+static int             g_w32_show_patched = 0;
+static int             g_w32_asynckey_patched = 0;
+static _Atomic uint32_t g_w32_asynckey_ssn = 0;
 static int          g_ca_mic_patched = 0;
 static int          g_bink_done = 0;
 static int          g_bink_jit_enabled = 0;
@@ -1347,12 +1347,15 @@ static void try_hook_win32u_async_key(const struct mach_header_64 *mh, intptr_t 
     uint64_t repl = (uint64_t)(uintptr_t)&my_ntuser_get_async_key_state;
     if (patch_data_slot(p_tbl + (uint64_t)found_idx * 8ULL, repl) == BO6_PATCH_OK) {
         g_w32_asynckey_patched = 1;
-        g_w32_asynckey_ssn = 0x1000U + found_idx;
-        if (g_syscall_fast_armed) {
-            __atomic_store_n(&g_bo6_fast_ssn_asynckey, g_w32_asynckey_ssn, __ATOMIC_RELEASE);
+        uint32_t ak_ssn = 0x1000U + found_idx;
+        atomic_store_explicit(&g_w32_asynckey_ssn, ak_ssn, memory_order_seq_cst);
+        int fast_wired = 0;
+        if (atomic_load_explicit(&g_syscall_fast_armed, memory_order_seq_cst)) {
+            __atomic_store_n(&g_bo6_fast_ssn_asynckey, ak_ssn, __ATOMIC_RELEASE);
+            fast_wired = 1;
         }
-        fprintf(stderr, "[bo6-ca] armed win32u.so NtUserGetAsyncKeyState runaway-poller guard (ssn=0x%x)\n",
-                g_w32_asynckey_ssn);
+        fprintf(stderr, "[bo6-ca] armed win32u.so NtUserGetAsyncKeyState runaway-poller guard (ssn=0x%x%s)\n",
+                ak_ssn, fast_wired ? ", fast-path wired" : "");
         fflush(stderr);
     } else {
         g_orig_ntuser_get_async_key = NULL;
@@ -2070,7 +2073,7 @@ static void try_hook_ntdll_ntqit(const struct mach_header_64 *mh, intptr_t slide
     g_ntqit_patched = 1;
     if (g_ntqit_pe_ssn != UINT32_MAX && g_ntqit_pe_ssn == ssn_qit) {
         g_ntqit_pe_ssn_verified = 1;
-        if (g_syscall_fast_armed) {
+        if (atomic_load_explicit(&g_syscall_fast_armed, memory_order_seq_cst)) {
             __atomic_store_n(&g_bo6_fast_ssn_ntqit, ssn_qit, __ATOMIC_RELEASE);
         }
     }
@@ -4120,7 +4123,7 @@ static void try_patch_ntdll_null_ctx(void)
             g_ntqit_pe_ssn = pe_ssn;
             if (g_ntqit_patched && pe_ssn == g_ntqit_unix_ssn) {
                 g_ntqit_pe_ssn_verified = 1;
-                if (g_syscall_fast_armed && g_ntqit_fast_enabled) {
+                if (atomic_load_explicit(&g_syscall_fast_armed, memory_order_seq_cst) && g_ntqit_fast_enabled) {
                     __atomic_store_n(&g_bo6_fast_ssn_ntqit, g_ntqit_unix_ssn, __ATOMIC_RELEASE);
                 }
             }
@@ -4490,8 +4493,8 @@ static int my_framework_init(uint32_t mach_thread, void *params)
      *   0xf94bc657: ldr x23, [x18, #0x1788]
      *   0xf94026f1: ldr x17, [x23, #0x48]
      *   0x3dc00220: ldr q0,  [x17] */
-    if (g_syscall_fast_enabled && !g_syscall_fast_armed && slots[1] != NULL &&
-        g_bo6_syscall_x86_resume != NULL &&
+    if (g_syscall_fast_enabled && !atomic_load_explicit(&g_syscall_fast_armed, memory_order_acquire) &&
+        slots[1] != NULL && g_bo6_syscall_x86_resume != NULL &&
         ((g_ntqit_fast_enabled && g_ntqit_pe_ssn_verified) || g_async_key_guard_enabled)) {
         uint32_t sh_pro[4] = {0, 0, 0, 0};
         if (safe_read((uint64_t)(uintptr_t)slots[1], sh_pro, sizeof(sh_pro)) &&
@@ -4499,12 +4502,20 @@ static int my_framework_init(uint32_t mach_thread, void *params)
             sh_pro[2] == 0xf94026f1U && sh_pro[3] == 0x3dc00220U) {
             g_bo6_orig_syscall_handler = slots[1];
             uint32_t qit_ssn = (g_ntqit_fast_enabled && g_ntqit_pe_ssn_verified) ? g_ntqit_unix_ssn : 0U;
-            uint32_t ak_ssn  = g_async_key_guard_enabled ? g_w32_asynckey_ssn : 0U;
+            uint32_t ak_ssn  = g_async_key_guard_enabled
+                ? atomic_load_explicit(&g_w32_asynckey_ssn, memory_order_seq_cst) : 0U;
             __atomic_store_n(&g_bo6_fast_ssn_ntqit, qit_ssn, __ATOMIC_RELEASE);
             __atomic_store_n(&g_bo6_fast_ssn_asynckey, ak_ssn, __ATOMIC_RELEASE);
             atomic_thread_fence(memory_order_release);
             slots[1] = (void *)&bo6_syscall_handler_tramp;
-            g_syscall_fast_armed = 1;
+            atomic_store_explicit(&g_syscall_fast_armed, 1, memory_order_seq_cst);
+            if (g_async_key_guard_enabled) {
+                uint32_t ak_late = atomic_load_explicit(&g_w32_asynckey_ssn, memory_order_seq_cst);
+                if (ak_late != 0U && ak_late != ak_ssn) {
+                    ak_ssn = ak_late;
+                    __atomic_store_n(&g_bo6_fast_ssn_asynckey, ak_ssn, __ATOMIC_RELEASE);
+                }
+            }
             fprintf(stderr, "[bo6-ca] enabled CrossArch direct syscall fast-path (ntqit_ssn=0x%x, asynckey_ssn=0x%x)\n",
                     qit_ssn, ak_ssn);
             fflush(stderr);
@@ -5554,7 +5565,7 @@ uint32_t bo6_decode_insn_slow_c(void *dec, uint32_t off, void *out)
 }
 
 #ifdef SIL_BO6_EMBEDDED_OODLE
-static const uint8_t kBo6OodleDecompressPrologue[20] = {
+static const uint8_t kBo6OodleProloguePrefix[16] = {
     0x40, 0x55,                         /* push rbp          */
     0x53,                               /* push rbx          */
     0x56,                               /* push rsi          */
@@ -5563,8 +5574,55 @@ static const uint8_t kBo6OodleDecompressPrologue[20] = {
     0x41, 0x55,                         /* push r13          */
     0x41, 0x56,                         /* push r14          */
     0x41, 0x57,                         /* push r15          */
-    0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00 /* sub rsp, 0xc8 */
+    0x48, 0x81, 0xec                    /* sub rsp, imm32    */
 };
+static const uint8_t kBo6OodleSetRbp[5] = {
+    0x48, 0x8d, 0x6c, 0x24, 0x60        /* lea rbp, [rsp+0x60] */
+};
+
+static os_unfair_lock g_oodle_checked_lock = OS_UNFAIR_LOCK_INIT;
+static uint64_t       g_oodle_checked_exes[8] = {0};
+static uint32_t       g_oodle_checked_exe_cnt = 0;
+
+static int oodle_exe_was_checked(uint64_t base)
+{
+    int found = 0;
+    os_unfair_lock_lock(&g_oodle_checked_lock);
+    for (uint32_t i = 0; i < g_oodle_checked_exe_cnt; i++) {
+        if (g_oodle_checked_exes[i] == base) {
+            found = 1;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_oodle_checked_lock);
+    return found;
+}
+
+static void oodle_mark_exe_checked(uint64_t base)
+{
+    os_unfair_lock_lock(&g_oodle_checked_lock);
+    for (uint32_t i = 0; i < g_oodle_checked_exe_cnt; i++) {
+        if (g_oodle_checked_exes[i] == base) {
+            os_unfair_lock_unlock(&g_oodle_checked_lock);
+            return;
+        }
+    }
+    if (g_oodle_checked_exe_cnt < 8U) {
+        g_oodle_checked_exes[g_oodle_checked_exe_cnt++] = base;
+    }
+    os_unfair_lock_unlock(&g_oodle_checked_lock);
+}
+
+static int oodle_verify_prologue_25(const uint8_t pro[25], uint32_t *out_sub_rsp)
+{
+    if (memcmp(pro, kBo6OodleProloguePrefix, sizeof(kBo6OodleProloguePrefix)) != 0) return 0;
+    uint32_t sub_rsp = 0;
+    memcpy(&sub_rsp, pro + 16, 4);
+    if (sub_rsp < 0x80U || sub_rsp > 0x400U || (sub_rsp & 0xfU) != 8U) return 0;
+    if (memcmp(pro + 20, kBo6OodleSetRbp, sizeof(kBo6OodleSetRbp)) != 0) return 0;
+    if (out_sub_rsp) *out_sub_rsp = sub_rsp;
+    return 1;
+}
 
 int64_t sil_oodle_arm64_dispatch(const uint8_t *compBuf, int64_t compBufSize,
                                  uint8_t *rawBuf, int64_t rawLen,
@@ -5666,63 +5724,365 @@ static int oodle_arm_ec_entry_page(void)
     return 1;
 }
 
-static int try_arm_oodle_jit_at(uint64_t base)
+static int oodle_find_rdata_strings(uint64_t base, uint32_t rdata_rva, uint32_t rdata_sz,
+                                    uint32_t *out_str_rva, uint32_t *out_err_rva)
 {
-    if (atomic_load_explicit(&g_oodle_done, memory_order_acquire)) return 1;
-    uint8_t hdr[0x400];
-    if (!safe_read(base, hdr, sizeof(hdr))) return 0;
-    if (hdr[0] != 'M' || hdr[1] != 'Z') return 0;
-    uint32_t pe = 0;
-    memcpy(&pe, hdr + 0x3c, 4);
-    if (pe > 0x200) return 0;
-    if (hdr[pe] != 'P' || hdr[pe + 1] != 'E' || hdr[pe + 2] != 0 || hdr[pe + 3] != 0) return 0;
-    uint16_t magic = 0;
-    memcpy(&magic, hdr + pe + 24, 2);
-    if (magic != 0x20b) return 0;
+    static const char kOodleName[] = "oo2::OodleLZ_Decompress";
+    static const char kOodleErr[]  = "OODLE ERROR : OodleLZ_Decompress: asked for invalid decompressed size (<=0)";
+    const size_t name_len = sizeof(kOodleName);     /* includes NUL */
+    const size_t err_len  = sizeof(kOodleErr) - 1U; /* allow trailing "\n\0" or "\0" */
 
-    uint32_t img_sz = 0;
-    memcpy(&img_sz, hdr + pe + 24 + 56, 4);
-    if (img_sz < 0x10000U || img_sz > 0x20000000U) img_sz = 0x200000U;
+    if (rdata_sz < err_len + 2U || rdata_sz > 0x04000000U) return 0;
 
-    uint32_t exp_rva = 0, exp_sz = 0;
-    memcpy(&exp_rva, hdr + pe + 24 + 112, 4);
-    memcpy(&exp_sz,  hdr + pe + 24 + 116, 4);
-    if (!exp_rva || exp_sz < 40) return 0;
+    uint8_t buf[0x10000U + 128U];
+    uint32_t found_str = 0, found_err = 0;
 
-    uint32_t exp_dir[10];
-    if (!safe_read(base + exp_rva, exp_dir, sizeof(exp_dir))) return 0;
-    char dll_name[64];
-    memset(dll_name, 0, sizeof(dll_name));
-    if (!safe_read(base + exp_dir[3], dll_name, sizeof(dll_name) - 1)) return 0;
-    if (strncasecmp(dll_name, "oo2core_8_win64", 15) != 0) return 0;
-
-    uint32_t nnames = exp_dir[6];
-    uint32_t funcs_rva = exp_dir[7], names_rva = exp_dir[8], ords_rva = exp_dir[9];
-    if (nnames == 0 || nnames > 1024) return 0;
-
-    uint64_t va_decomp = 0;
-    for (uint32_t i = 0; i < nnames; i++) {
-        uint32_t nrva = 0;
-        if (!safe_read(base + names_rva + i * 4, &nrva, 4)) continue;
-        char fname[64];
-        memset(fname, 0, sizeof(fname));
-        if (!safe_read(base + nrva, fname, sizeof(fname) - 1)) continue;
-        if (strcmp(fname, "OodleLZ_Decompress") == 0) {
-            uint16_t ord = 0;
-            uint32_t frva = 0;
-            if (safe_read(base + ords_rva + i * 2, &ord, 2) &&
-                safe_read(base + funcs_rva + (uint32_t)ord * 4, &frva, 4)) {
-                va_decomp = base + frva;
+    /* Pass 1: single-needle scan for "oo2::OodleLZ_Decompress\0" (checks kOodleErr
+     * immediately in the same 64 KB window once found, avoiding 2x memmem traffic). */
+    for (uint32_t off = 0; off < rdata_sz; ) {
+        uint32_t rem = rdata_sz - off;
+        uint32_t want = rem < sizeof(buf) ? rem : (uint32_t)sizeof(buf);
+        if (!safe_read(base + (uint64_t)rdata_rva + (uint64_t)off, buf, want)) {
+            if (rem <= 0x1000U) break;
+            off += 0x1000U;
+            continue;
+        }
+        if (want >= name_len) {
+            size_t pos = 0;
+            while (pos + name_len <= want) {
+                const uint8_t *m = (const uint8_t *)memmem(buf + pos, want - pos, kOodleName, name_len);
+                if (!m) break;
+                size_t idx = (size_t)(m - buf);
+                if (idx == 0 || buf[idx - 1] == '\0') {
+                    found_str = rdata_rva + off + (uint32_t)idx;
+                    break;
+                }
+                pos = idx + 1;
+            }
+        }
+        if (found_str) {
+            if (want >= err_len + 1U) {
+                size_t pos = 0;
+                while (pos + err_len + 1U <= want) {
+                    const uint8_t *m = (const uint8_t *)memmem(buf + pos, want - pos, kOodleErr, err_len);
+                    if (!m) break;
+                    size_t idx = (size_t)(m - buf);
+                    size_t end_i = idx + err_len;
+                    int term_ok = (end_i < want && buf[end_i] == '\0') ||
+                                  (end_i + 1U < want && buf[end_i] == '\n' && buf[end_i + 1U] == '\0');
+                    if ((idx == 0 || buf[idx - 1] == '\0') && term_ok) {
+                        found_err = rdata_rva + off + (uint32_t)idx;
+                        break;
+                    }
+                    pos = idx + 1;
+                }
             }
             break;
         }
+        if (rem <= 0x10000U) break;
+        off += 0x10000U;
     }
-    if (!va_decomp) return 0;
 
-    uint8_t pro[20];
-    if (!safe_read(va_decomp, pro, sizeof(pro))) return 0;
-    if (memcmp(pro, kBo6OodleDecompressPrologue, sizeof(pro)) != 0) return 0;
+    if (!found_str) return 0;
 
+    /* Fallback pass only if kOodleErr was not in the same 64 KB chunk as kOodleName. */
+    if (!found_err) {
+        for (uint32_t off = 0; off < rdata_sz; ) {
+            uint32_t rem = rdata_sz - off;
+            uint32_t want = rem < sizeof(buf) ? rem : (uint32_t)sizeof(buf);
+            if (!safe_read(base + (uint64_t)rdata_rva + (uint64_t)off, buf, want)) {
+                if (rem <= 0x1000U) break;
+                off += 0x1000U;
+                continue;
+            }
+            if (want >= err_len + 1U) {
+                size_t pos = 0;
+                while (pos + err_len + 1U <= want) {
+                    const uint8_t *m = (const uint8_t *)memmem(buf + pos, want - pos, kOodleErr, err_len);
+                    if (!m) break;
+                    size_t idx = (size_t)(m - buf);
+                    size_t end_i = idx + err_len;
+                    int term_ok = (end_i < want && buf[end_i] == '\0') ||
+                                  (end_i + 1U < want && buf[end_i] == '\n' && buf[end_i + 1U] == '\0');
+                    if ((idx == 0 || buf[idx - 1] == '\0') && term_ok) {
+                        found_err = rdata_rva + off + (uint32_t)idx;
+                        break;
+                    }
+                    pos = idx + 1;
+                }
+            }
+            if (found_err) break;
+            if (rem <= 0x10000U) break;
+            off += 0x10000U;
+        }
+    }
+
+    if (!found_err) return 0;
+    *out_str_rva = found_str;
+    *out_err_rva = found_err;
+    return 1;
+}
+
+static int oodle_verify_unwind_info(const uint8_t uw[64])
+{
+    uint8_t ver = uw[0] & 7U;
+    uint8_t ncodes = uw[2];
+    uint8_t freg = uw[3];
+    if ((ver != 1U && ver != 2U) || ncodes < 10U || ncodes > 24U || freg != 0x65U) {
+        return 0;
+    }
+    uint32_t pushed = 0;
+    int has_alloc_large = 0;
+    int has_set_fpreg = 0;
+    uint32_t j = 0;
+    while (j < (uint32_t)ncodes) {
+        uint8_t oi = uw[4U + j * 2U + 1U];
+        uint8_t op = oi & 0xfU;
+        uint8_t info = oi >> 4;
+        if (op == 0U) { /* UWOP_PUSH_NONVOL */
+            pushed |= (1U << info);
+            j += 1U;
+        } else if (op == 1U) { /* UWOP_ALLOC_LARGE */
+            has_alloc_large = 1;
+            j += (info == 1U) ? 3U : 2U;
+        } else if (op == 2U) { /* UWOP_ALLOC_SMALL */
+            j += 1U;
+        } else if (op == 3U) { /* UWOP_SET_FPREG */
+            has_set_fpreg = 1;
+            j += 1U;
+        } else if (op == 4U || op == 8U) {
+            j += 2U;
+        } else if (op == 5U || op == 9U) {
+            j += 3U;
+        } else {
+            j += 1U;
+        }
+    }
+    /* Require all 8 Win64 callee-saved GPRs: rbx(3), rbp(5), rsi(6), rdi(7), r12..r15(12..15). */
+    return ((pushed & 0xf0e8U) == 0xf0e8U) && has_alloc_large && has_set_fpreg;
+}
+
+static int oodle_verify_static_candidate(uint64_t base, uint32_t begin_rva,
+                                         uint32_t str_rva, uint32_t err_rva,
+                                         uint8_t out_pro[20])
+{
+    uint8_t code[0x200];
+    if (!safe_read(base + (uint64_t)begin_rva, code, sizeof(code))) return 0;
+
+    uint32_t sub_rsp = 0;
+    if (!oodle_verify_prologue_25(code, &sub_rsp)) return 0;
+
+    /* Verify lea rcx, [rip+disp32] -> "oo2::OodleLZ_Decompress" in [+0x40..+0xd0]. */
+    int has_str_xref = 0;
+    for (uint32_t i = 0x40U; i + 7U <= 0xd8U; i++) {
+        if (code[i] == 0x48U && code[i + 1] == 0x8dU && code[i + 2] == 0x0dU) {
+            int32_t disp = 0;
+            memcpy(&disp, code + i + 3, 4);
+            if ((uint32_t)(begin_rva + i + 7U + (uint32_t)disp) == str_rva) {
+                has_str_xref = 1;
+                break;
+            }
+        }
+    }
+    if (!has_str_xref) return 0;
+
+    /* Verify lea r9, [rip+disp32] -> invalid decompressed size error in [+0x100..+0x200). */
+    int has_err_xref = 0;
+    for (uint32_t i = 0x100U; i + 7U <= (uint32_t)sizeof(code); i++) {
+        if (code[i] == 0x4cU && code[i + 1] == 0x8dU && code[i + 2] == 0x0dU) {
+            int32_t disp = 0;
+            memcpy(&disp, code + i + 3, 4);
+            if ((uint32_t)(begin_rva + i + 7U + (uint32_t)disp) == err_rva) {
+                has_err_xref = 1;
+                break;
+            }
+        }
+    }
+    if (!has_err_xref) return 0;
+
+    /* Verify Win64 14-arg ABI stack loads (decBufBase, fpCallback, decoderMemorySize)
+     * relative to rbp = rsp_caller - (0x48 + sub_rsp - 0x60) in [+0x20..+0x80]. */
+    uint32_t rbp_delta    = 0x48U + sub_rsp - 0x60U;
+    uint32_t want_decbuf  = rbp_delta + 0x38U;
+    uint32_t want_fp      = rbp_delta + 0x48U;
+    uint32_t want_decmems = rbp_delta + 0x60U;
+    int has_decbuf = 0, has_fp = 0, has_decmems = 0;
+    for (uint32_t i = 0x20U; i + 7U <= 0x90U; i++) {
+        if ((code[i] == 0x48U || code[i] == 0x4cU) &&
+            code[i + 1] == 0x8bU && (code[i + 2] & 0xc7U) == 0x85U) {
+            uint32_t disp = 0;
+            memcpy(&disp, code + i + 3, 4);
+            if (disp == want_decbuf)  has_decbuf  = 1;
+            if (disp == want_fp)      has_fp      = 1;
+            if (disp == want_decmems) has_decmems = 1;
+        }
+    }
+    if (!has_decbuf || !has_fp || !has_decmems) return 0;
+
+    memcpy(out_pro, code, 20);
+    return 1;
+}
+
+typedef struct {
+    uint32_t rva;
+    uint32_t size;
+} OodleRxRange;
+
+static int oodle_rva_in_rx(uint32_t begin_rva, uint32_t end_rva,
+                           const OodleRxRange *rx, uint32_t rx_cnt)
+{
+    for (uint32_t i = 0; i < rx_cnt; i++) {
+        uint32_t lo = rx[i].rva;
+        uint32_t hi = lo + rx[i].size;
+        if (hi > lo && begin_rva >= lo && end_rva <= hi) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int oodle_find_static_exe_decomp(uint64_t base, const uint8_t hdr[0x400], uint32_t pe,
+                                        uint64_t *out_va_decomp, uint8_t out_pro[20])
+{
+    uint16_t nsec = 0, opt_sz = 0, coff_chars = 0;
+    memcpy(&nsec,       hdr + pe + 6,  2);
+    memcpy(&opt_sz,     hdr + pe + 20, 2);
+    memcpy(&coff_chars, hdr + pe + 22, 2);
+    if ((coff_chars & 0x2000U) != 0U) return 0; /* IMAGE_FILE_DLL: skip static-EXE scan */
+    if (nsec < 2U || nsec > 64U || opt_sz < 0xf0U || opt_sz > 0x200U) return 0;
+
+    uint32_t num_rva = 0, exc_rva = 0, exc_sz = 0;
+    memcpy(&num_rva, hdr + pe + 24 + 108, 4);
+    if (num_rva < 4U) return 0;
+    memcpy(&exc_rva, hdr + pe + 24 + 112 + 3 * 8, 4);
+    memcpy(&exc_sz,  hdr + pe + 24 + 112 + 3 * 8 + 4, 4);
+    if (!exc_rva || exc_sz < 12U || exc_sz > 0x02000000U) return 0;
+
+    uint8_t secs[64 * 40];
+    uint32_t sec_off = pe + 24U + (uint32_t)opt_sz;
+    if (!safe_read(base + (uint64_t)sec_off, secs, (size_t)nsec * 40U)) return 0;
+
+    OodleRxRange rx[8];
+    uint32_t rx_cnt = 0;
+    uint32_t rdata_rva = 0, rdata_vsz = 0, rdata_scan_sz = 0;
+    for (uint16_t i = 0; i < nsec; i++) {
+        const uint8_t *s = secs + (size_t)i * 40U;
+        uint32_t vsz = 0, va = 0, rsz = 0, ch = 0;
+        memcpy(&vsz, s + 8,  4);
+        memcpy(&va,  s + 12, 4);
+        memcpy(&rsz, s + 16, 4);
+        memcpy(&ch,  s + 36, 4);
+        uint32_t span = (rsz > 0U && rsz < vsz) ? rsz : vsz;
+        if (span == 0U) continue;
+        /* Clean RX-only executable sections strictly excluding RWX sections. */
+        if ((ch & 0xA0000000U) == 0x20000000U) {
+            if (rx_cnt < 8U) {
+                rx[rx_cnt].rva  = va;
+                rx[rx_cnt].size = span;
+                rx_cnt++;
+            }
+        }
+        if (!rdata_rva && memcmp(s, ".rdata\0", 7) == 0 &&
+            (ch & 0x40000000U) != 0U && (ch & 0x80000000U) == 0U) {
+            rdata_rva = va;
+            rdata_vsz = vsz > rsz ? vsz : rsz;
+            rdata_scan_sz = span;
+        }
+    }
+    if (rx_cnt == 0U || !rdata_rva || rdata_scan_sz < 128U) return 0;
+
+    uint32_t str_rva = 0, err_rva = 0;
+    if (!oodle_find_rdata_strings(base, rdata_rva, rdata_scan_sz, &str_rva, &err_rva)) {
+        return 0;
+    }
+
+    uint32_t rdata_end = rdata_rva + rdata_vsz;
+    if (rdata_end <= rdata_rva) return 0;
+
+    uint8_t pbuf[32760]; /* 2730 * 12B RUNTIME_FUNCTION entries per read */
+    /* 4-way direct-mapped 16 KB page cache (native Apple Silicon page size) +
+     * 128-slot negative unwind-RVA cache to absorb MSVC COMDAT-folded UNWIND_INFO
+     * jumps with minimal Mach traps and zero cold .text faults. */
+    uint8_t  uw_pg[4][0x4000U];
+    uint32_t uw_tag[4];
+    uint32_t bad_uw[128];
+    memset(uw_tag, 0, sizeof(uw_tag));
+    memset(bad_uw, 0, sizeof(bad_uw));
+
+    uint64_t match_va = 0;
+    uint8_t  match_pro[20];
+    uint32_t match_cnt = 0;
+    int done_pdata = 0;
+
+    for (uint32_t off = 0; off + 12U <= exc_sz && !done_pdata; ) {
+        uint32_t rem = exc_sz - off;
+        uint32_t want = rem < (uint32_t)sizeof(pbuf) ? rem : (uint32_t)sizeof(pbuf);
+        want -= (want % 12U);
+        if (want < 12U) break;
+        if (!safe_read(base + (uint64_t)exc_rva + (uint64_t)off, pbuf, want)) break;
+
+        for (uint32_t k = 0; k + 12U <= want; k += 12U) {
+            uint32_t begin_rva = 0, end_rva = 0, unwind_rva = 0;
+            memcpy(&begin_rva,  pbuf + k,     4);
+            memcpy(&end_rva,    pbuf + k + 4, 4);
+            memcpy(&unwind_rva, pbuf + k + 8, 4);
+            if (begin_rva == 0U && end_rva == 0U) {
+                done_pdata = 1;
+                break;
+            }
+            if (end_rva <= begin_rva) continue;
+            uint32_t fn_sz = end_rva - begin_rva;
+            if (fn_sz < 0x380U || fn_sz > 0x1200U) continue;
+            if (!oodle_rva_in_rx(begin_rva, end_rva, rx, rx_cnt)) continue;
+            if (unwind_rva < rdata_rva || unwind_rva + 64U > rdata_end) continue;
+
+            uint32_t bslot = (unwind_rva >> 2) & 127U;
+            if (bad_uw[bslot] == unwind_rva) continue;
+
+            uint8_t uw_tmp[64];
+            const uint8_t *uw_ptr = NULL;
+            uint32_t pg_rva = unwind_rva & ~0x3fffU;
+            uint32_t pg_off = unwind_rva & 0x3fffU;
+            if (pg_off + 64U <= 0x4000U && pg_rva >= rdata_rva && pg_rva + 0x4000U <= rdata_end) {
+                uint32_t slot = (pg_rva >> 14) & 3U;
+                if (uw_tag[slot] != pg_rva) {
+                    if (!safe_read(base + (uint64_t)pg_rva, uw_pg[slot], 0x4000U)) continue;
+                    uw_tag[slot] = pg_rva;
+                }
+                uw_ptr = uw_pg[slot] + pg_off;
+            } else {
+                if (!safe_read(base + (uint64_t)unwind_rva, uw_tmp, sizeof(uw_tmp))) continue;
+                uw_ptr = uw_tmp;
+            }
+
+            if (!oodle_verify_unwind_info(uw_ptr)) {
+                bad_uw[bslot] = unwind_rva;
+                continue;
+            }
+
+            uint8_t cand_pro[20];
+            if (oodle_verify_static_candidate(base, begin_rva, str_rva, err_rva, cand_pro)) {
+                match_cnt++;
+                if (match_cnt == 1U) {
+                    match_va = base + (uint64_t)begin_rva;
+                    memcpy(match_pro, cand_pro, sizeof(match_pro));
+                } else {
+                    return 0; /* Ambiguous: fail closed */
+                }
+            }
+        }
+        off += want;
+    }
+
+    if (match_cnt != 1U) return 0;
+    *out_va_decomp = match_va;
+    memcpy(out_pro, match_pro, 20);
+    return 1;
+}
+
+static int oodle_arm_verified_target(uint64_t base, uint32_t img_sz, uint64_t va_decomp,
+                                     const uint8_t pro[20], int is_static_exe)
+{
     if (!g_sil_arm64x_dispatch_ret_slot || !*g_sil_arm64x_dispatch_ret_slot) return 0;
 
     /* Allocate 4 KB read-only x86-64 wrapper stub page (never executed as ARM64;
@@ -5756,7 +6116,7 @@ static int try_arm_oodle_jit_at(uint64_t base)
         0x4c, 0x8b, 0x4c, 0x24, 0x20
     };
     memcpy(stub + p, call_and_check, sizeof(call_and_check)); p += sizeof(call_and_check);
-    memcpy(stub + p, kBo6OodleDecompressPrologue, 20); p += 20;
+    memcpy(stub + p, pro, 20); p += 20;
     stub[p++] = 0x48; stub[p++] = 0xb8;
     memcpy(stub + p, &orig_resume, 8); p += 8;
     stub[p++] = 0xff; stub[p++] = 0xe0;
@@ -5766,17 +6126,99 @@ static int try_arm_oodle_jit_at(uint64_t base)
         g_perm_tracker_add((uint64_t)(uintptr_t)stub, 0x1000ULL, 0x20U);
     }
 
-    g_oodle_va_decomp = va_decomp;
-    g_oodle_stub_va   = (uint64_t)(uintptr_t)stub;
-    g_bo6_oodle_jit_size = (uint64_t)img_sz;
+    /* Narrow decode_insn fast-path window to [va_decomp, va_decomp + 16) covering
+     * both rewrite sites (+0 and +10) with zero NEON-spill overhead on orig_resume
+     * (+20) or any surrounding code in a 212 MB executable or DLL. */
+    g_oodle_va_decomp    = va_decomp;
+    g_oodle_stub_va      = (uint64_t)(uintptr_t)stub;
+    g_bo6_oodle_jit_size = 16ULL;
     atomic_thread_fence(memory_order_release);
-    atomic_store_explicit(&g_bo6_oodle_jit_base, base, memory_order_release);
+    atomic_store_explicit(&g_bo6_oodle_jit_base, va_decomp, memory_order_release);
     invalidate_guest_code(va_decomp, 20);
     atomic_store_explicit(&g_oodle_done, 1, memory_order_release);
-    fprintf(stderr, "[bo6-ca] armed zero-write JIT Native ARM64 Oodle Kraken (base=0x%llx, size=0x%x, decomp=0x%llx)\n",
-            (unsigned long long)base, img_sz, (unsigned long long)va_decomp);
+    if (is_static_exe) {
+        fprintf(stderr, "[bo6-ca] armed zero-write JIT Native ARM64 Oodle Kraken (static exe, base=0x%llx, decomp=0x%llx)\n",
+                (unsigned long long)base, (unsigned long long)va_decomp);
+    } else {
+        fprintf(stderr, "[bo6-ca] armed zero-write JIT Native ARM64 Oodle Kraken (base=0x%llx, size=0x%x, decomp=0x%llx)\n",
+                (unsigned long long)base, img_sz, (unsigned long long)va_decomp);
+    }
     fflush(stderr);
     return 1;
+}
+
+static int try_arm_oodle_jit_at(uint64_t base)
+{
+    if (atomic_load_explicit(&g_oodle_done, memory_order_acquire)) return 1;
+    uint8_t hdr[0x400];
+    if (!safe_read(base, hdr, sizeof(hdr))) return 0;
+    if (hdr[0] != 'M' || hdr[1] != 'Z') return 0;
+    uint32_t pe = 0;
+    memcpy(&pe, hdr + 0x3c, 4);
+    if (pe < 0x40U || pe > 0x200U) return 0;
+    if (hdr[pe] != 'P' || hdr[pe + 1] != 'E' || hdr[pe + 2] != 0 || hdr[pe + 3] != 0) return 0;
+    uint16_t magic = 0;
+    memcpy(&magic, hdr + pe + 24, 2);
+    if (magic != 0x20b) return 0;
+
+    uint32_t img_sz = 0;
+    memcpy(&img_sz, hdr + pe + 24 + 56, 4);
+    if (img_sz < 0x10000U || img_sz > 0x20000000U) img_sz = 0x200000U;
+
+    uint32_t exp_rva = 0, exp_sz = 0;
+    memcpy(&exp_rva, hdr + pe + 24 + 112, 4);
+    memcpy(&exp_sz,  hdr + pe + 24 + 116, 4);
+    if (exp_rva && exp_sz >= 40) {
+        uint32_t exp_dir[10];
+        if (safe_read(base + exp_rva, exp_dir, sizeof(exp_dir))) {
+            char dll_name[64];
+            memset(dll_name, 0, sizeof(dll_name));
+            if (safe_read(base + exp_dir[3], dll_name, sizeof(dll_name) - 1) &&
+                strncasecmp(dll_name, "oo2core_8_win64", 15) == 0) {
+                uint32_t nnames = exp_dir[6];
+                uint32_t funcs_rva = exp_dir[7], names_rva = exp_dir[8], ords_rva = exp_dir[9];
+                if (nnames == 0 || nnames > 1024) return 0;
+
+                uint64_t va_decomp = 0;
+                for (uint32_t i = 0; i < nnames; i++) {
+                    uint32_t nrva = 0;
+                    if (!safe_read(base + names_rva + i * 4, &nrva, 4)) continue;
+                    char fname[64];
+                    memset(fname, 0, sizeof(fname));
+                    if (!safe_read(base + nrva, fname, sizeof(fname) - 1)) continue;
+                    if (strcmp(fname, "OodleLZ_Decompress") == 0) {
+                        uint16_t ord = 0;
+                        uint32_t frva = 0;
+                        if (safe_read(base + ords_rva + i * 2, &ord, 2) &&
+                            safe_read(base + funcs_rva + (uint32_t)ord * 4, &frva, 4)) {
+                            va_decomp = base + frva;
+                        }
+                        break;
+                    }
+                }
+                if (!va_decomp) return 0;
+
+                uint8_t pro[25];
+                if (!safe_read(va_decomp, pro, sizeof(pro))) return 0;
+                if (!oodle_verify_prologue_25(pro, NULL)) return 0;
+                return oodle_arm_verified_target(base, img_sz, va_decomp, pro, 0);
+            }
+        }
+    }
+
+    /* Static-EXE fail-closed discovery for titles linking Oodle statically (e.g. sp26-cod.exe). */
+    uint16_t coff_chars = 0;
+    memcpy(&coff_chars, hdr + pe + 22, 2);
+    if ((coff_chars & 0x2000U) == 0U && !oodle_exe_was_checked(base)) {
+        if (!g_sil_arm64x_dispatch_ret_slot || !*g_sil_arm64x_dispatch_ret_slot) return 0;
+        uint64_t va_decomp = 0;
+        uint8_t pro[20];
+        if (oodle_find_static_exe_decomp(base, hdr, pe, &va_decomp, pro)) {
+            return oodle_arm_verified_target(base, img_sz, va_decomp, pro, 1);
+        }
+        oodle_mark_exe_checked(base);
+    }
+    return 0;
 }
 
 static void oodle_scan_guest_vm(void)

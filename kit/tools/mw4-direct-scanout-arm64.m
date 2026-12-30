@@ -58,8 +58,11 @@ static int g_ds_log_enabled = 0;
 static BOOL g_ds_presentation_applied = NO;
 static atomic_int g_ds_enforce_queued = 0;
 static atomic_int g_ds_initial_scheduled = 0;
+static atomic_uintptr_t g_ds_last_drawable_layer_ptr = 0;
+static atomic_uint_least64_t g_ds_boot_retry_epoch = 0;
 static atomic_uint_least64_t g_ds_focus_retry_epoch = 0;
 static uint64_t g_ds_focus_retry_last_ns = 0;
+static uintptr_t g_ds_armed_window_ptr = 0;
 
 static os_unfair_lock g_ds_track_lock = OS_UNFAIR_LOCK_INIT;
 static __weak CAMetalLayer *g_ds_tracked_layer = nil;
@@ -338,7 +341,12 @@ static BOOL handle_window_will_close(NSWindow *closing)
     }
     os_unfair_lock_unlock(&g_ds_track_lock);
     if (matchedWindow || clearLayer) {
-        atomic_store(&g_ds_initial_scheduled, 0);
+        atomic_store_explicit(&g_ds_initial_scheduled, 0, memory_order_release);
+        atomic_store_explicit(&g_ds_last_drawable_layer_ptr, 0, memory_order_release);
+        atomic_fetch_add_explicit(&g_ds_boot_retry_epoch, 1ULL, memory_order_acq_rel);
+        if (g_ds_armed_window_ptr == ptr || clearLayer) {
+            g_ds_armed_window_ptr = 0;
+        }
     }
     /* Clear closing sentinel after current close/dealloc turn so heap address
      * reuse by a future NSWindow is never suppressed. */
@@ -450,6 +458,75 @@ static void snap_borderless_origin_if_needed(NSWindow *win)
     }
 }
 
+static void cancel_boot_settle_retries(void)
+{
+    atomic_fetch_add_explicit(&g_ds_boot_retry_epoch, 1ULL, memory_order_acq_rel);
+}
+
+static void enforce_direct_scanout_on_main(CAMetalLayer *layer);
+
+static void schedule_boot_settle_retries(CAMetalLayer *layer, const char *reason, BOOL include_immediate)
+{
+    uint64_t epoch = atomic_fetch_add_explicit(&g_ds_boot_retry_epoch, 1ULL,
+                                               memory_order_acq_rel) + 1ULL;
+    if (g_ds_log_enabled) {
+        fprintf(stderr, "[mw4-rt][ds] arming settle timers (%s, layer=%p, epoch=%llu)\n",
+                reason ? reason : "boot", (__bridge void *)layer, (unsigned long long)epoch);
+        fflush(stderr);
+    }
+    if (include_immediate) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (atomic_load_explicit(&g_ds_boot_retry_epoch, memory_order_acquire) != epoch) {
+                return;
+            }
+            enforce_direct_scanout_on_main(load_tracked_layer());
+        });
+    }
+    static const int64_t kBootDelaysMs[3] = { 250, 1500, 5000 };
+    for (size_t i = 0; i < sizeof(kBootDelaysMs) / sizeof(kBootDelaysMs[0]); i++) {
+        int64_t delay_ms = kBootDelaysMs[i];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ms * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            if (atomic_load_explicit(&g_ds_boot_retry_epoch, memory_order_acquire) != epoch) {
+                return;
+            }
+            if (g_ds_log_enabled) {
+                fprintf(stderr, "[mw4-rt][ds] settle re-enforce +%lldms (%s)\n",
+                        (long long)delay_ms, reason ? reason : "boot");
+                fflush(stderr);
+            }
+            enforce_direct_scanout_on_main(load_tracked_layer());
+        });
+    }
+}
+
+static void log_direct_scanout_state_on_main(CAMetalLayer *layer, NSWindow *win)
+{
+    if (!g_ds_log_enabled) return;
+    unsigned long pf = layer ? (unsigned long)layer.pixelFormat : 0UL;
+    int edr = (layer && layer.wantsExtendedDynamicRangeContent) ? 1 : 0;
+    unsigned long pres = NSApp ? (unsigned long)NSApp.presentationOptions : 0UL;
+    char csBuf[128];
+    const char *csStr = "null";
+    if (layer && layer.colorspace) {
+        CFStringRef csName = CGColorSpaceCopyName(layer.colorspace);
+        if (csName) {
+            if (CFStringGetCString(csName, csBuf, (CFIndex)sizeof(csBuf), kCFStringEncodingUTF8)) {
+                csStr = csBuf;
+            } else {
+                csStr = "named";
+            }
+            CFRelease(csName);
+        } else {
+            csStr = "custom";
+        }
+    }
+    fprintf(stderr,
+            "[mw4-rt][ds] state: layer=%p win=%p pixelFormat=%lu colorspace=%s wantsExtendedDynamicRangeContent=%d presentationOptions=0x%lx\n",
+            (__bridge void *)layer, (__bridge void *)win, pf, csStr, edr, pres);
+    fflush(stderr);
+}
+
 static void enforce_direct_scanout_on_main(CAMetalLayer *layer)
 {
     if (!layer) layer = load_tracked_layer();
@@ -457,6 +534,22 @@ static void enforce_direct_scanout_on_main(CAMetalLayer *layer)
     if (confirmedWin) {
         store_tracked_window(confirmedWin);
         store_tracked_layer_owner(layer, confirmedWin);
+        uintptr_t winPtr = (uintptr_t)(__bridge void *)confirmedWin;
+        if (winPtr != 0 && winPtr != g_ds_armed_window_ptr) {
+            uintptr_t prevWinPtr = g_ds_armed_window_ptr;
+            g_ds_armed_window_ptr = winPtr;
+            if (prevWinPtr != 0) {
+                /* Two-window boot transition (e.g. splash window -> main game window
+                 * without closing the first window): re-arm {250, 1500, 5000} ms
+                 * backing-clear + HideDock|HideMenuBar refresh for the new window. */
+                if (g_ds_log_enabled) {
+                    fprintf(stderr, "[mw4-rt][ds] window transitioned 0x%lx -> 0x%lx\n",
+                            (unsigned long)prevWinPtr, (unsigned long)winPtr);
+                    fflush(stderr);
+                }
+                schedule_boot_settle_retries(layer, "window-changed", NO);
+            }
+        }
     }
 
     if (layer && g_ds_bgra8_enabled &&
@@ -512,6 +605,7 @@ static void enforce_direct_scanout_on_main(CAMetalLayer *layer)
     }
 
     update_presentation_on_main(confirmedWin ?: load_tracked_window());
+    log_direct_scanout_state_on_main(layer, confirmedWin ?: load_tracked_window());
 }
 
 static void schedule_enforce_on_main(CAMetalLayer *layer)
@@ -663,15 +757,25 @@ static id mw4_ds_nextDrawable(id self, SEL _cmd)
     if (![self isKindOfClass:[CAMetalLayer class]]) {
         return ((id (*)(id, SEL))g_ds_orig_nextDrawable)(self, _cmd);
     }
-    if (!atomic_exchange(&g_ds_initial_scheduled, 1)) {
-        CAMetalLayer *layer = (CAMetalLayer *)self;
-        track_metal_layer(layer, YES);
-        const int64_t delays_ms[3] = { 250, 1500, 5000 };
-        for (int i = 0; i < 3; i++) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delays_ms[i] * NSEC_PER_MSEC),
-                           dispatch_get_main_queue(), ^{
-                enforce_direct_scanout_on_main(load_tracked_layer());
-            });
+    CAMetalLayer *layer = (CAMetalLayer *)self;
+    uintptr_t layerPtr = (uintptr_t)(__bridge void *)layer;
+    uintptr_t prevLayerPtr = atomic_load_explicit(&g_ds_last_drawable_layer_ptr, memory_order_acquire);
+    int initialArmed = atomic_load_explicit(&g_ds_initial_scheduled, memory_order_acquire);
+    if (layerPtr != prevLayerPtr || !initialArmed) {
+        /* Avoid letting tiny auxiliary/splash layers clobber an already tracked
+         * full-size game swapchain layer. When a new full-size layer appears
+         * (e.g. splash hwnd -> main game hwnd), re-arm the {250, 1500, 5000} ms
+         * backing-clear + HideDock|HideMenuBar schedule cleanly. */
+        CAMetalLayer *tracked = load_tracked_layer();
+        BOOL skipSmallAux = (layer_is_nonzero_small(layer) && tracked != nil &&
+                             layer_is_large_size(tracked));
+        if (!skipSmallAux) {
+            atomic_store_explicit(&g_ds_last_drawable_layer_ptr, layerPtr, memory_order_release);
+            atomic_store_explicit(&g_ds_initial_scheduled, 1, memory_order_release);
+            track_metal_layer(layer, YES);
+            schedule_boot_settle_retries(layer,
+                                         (!initialArmed || prevLayerPtr == 0) ? "initial-drawable" : "layer-changed",
+                                         (prevLayerPtr != 0));
         }
     }
     return ((id (*)(id, SEL))g_ds_orig_nextDrawable)(self, _cmd);
@@ -822,18 +926,21 @@ void mw4_direct_scanout_install(void)
         [nc addObserverForName:NSApplicationWillResignActiveNotification
                         object:nil queue:mainQ
                     usingBlock:^(__unused NSNotification *note) {
+            cancel_boot_settle_retries();
             cancel_focus_return_retries_on_main();
             restore_presentation_on_main("will-resign-active");
         }];
         [nc addObserverForName:NSApplicationDidResignActiveNotification
                         object:nil queue:mainQ
                     usingBlock:^(__unused NSNotification *note) {
+            cancel_boot_settle_retries();
             cancel_focus_return_retries_on_main();
             restore_presentation_on_main("did-resign-active");
         }];
         [nc addObserverForName:NSApplicationWillTerminateNotification
                         object:nil queue:mainQ
                     usingBlock:^(__unused NSNotification *note) {
+            cancel_boot_settle_retries();
             cancel_focus_return_retries_on_main();
             restore_presentation_on_main("will-terminate");
         }];
@@ -854,6 +961,7 @@ void mw4_direct_scanout_install(void)
                     usingBlock:^(NSNotification *note) {
             NSWindow *mini = [note.object isKindOfClass:[NSWindow class]] ? (NSWindow *)note.object : nil;
             if (mini && (uintptr_t)(__bridge void *)mini == load_tracked_window_ptr()) {
+                cancel_boot_settle_retries();
                 cancel_focus_return_retries_on_main();
                 restore_presentation_on_main("window-will-miniaturize");
             }
