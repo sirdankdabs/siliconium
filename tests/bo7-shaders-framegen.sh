@@ -1071,3 +1071,96 @@ st_k_local=$(PATH="$no_py_bin:$PATH" SIL_HOME="$k_home" BO7_DIR="$k_game" /bin/b
 printf '%s\n' "$st_k_local" | grep -qx 'kronos_launcher=installed'
 printf '%s\n' "$st_k_local" | grep -qx "kronos_launcher_path=$k_game/KronosLauncher.exe"
 echo "PASS BO7 requires user-supplied KronosLauncher.exe (zero bundled payload, Discord guidance, symlink guard, shared drop-in)"
+
+# 8. Hook 7 (SIL_CAP_FIX) + Fix A (SIL_EFT_W3D_FIX + .eft1) & arm64 LC_UUID preflight + DYLD injection
+sed -n '/^bo7_launch_crossarch() {/,/^}/p' "$kit/bo7-kronos.sh" |
+  sed -n '/^  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal$/,/^  unset DYLD_INSERT_LIBRARIES$/p' |
+  sed '$d' > "$tmp/bo7-ca-dyld-env.sh"
+test -s "$tmp/bo7-ca-dyld-env.sh"
+
+/usr/bin/perl -e '
+  use File::Path qw(make_path);
+  sub mkfat {
+    my ($p, $x86, $arm, $aoff, $asz) = @_;
+    $aoff //= 128; $asz //= 56;
+    (my $d = $p) =~ s{/[^/]+$}{};
+    make_path($d);
+    open my $fh, ">", $p or die $!;
+    binmode $fh;
+    print $fh pack("NN", 0xCAFEBABE, 2);
+    print $fh pack("NNNNN", 0x01000007, 3, 64, 56, 3);
+    print $fh pack("NNNNN", 0x0100000C, 0, $aoff, $asz, 3);
+    print $fh ("\0" x 16);
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x01000007, 3, 6, 1, 24, 0, 0, 0x1B, 24, $x86);
+    print $fh ("\0" x 8);
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, 0, 0, 0x1B, 24, $arm);
+    close $fh;
+  }
+  sub mkthin {
+    my ($p, $arm) = @_;
+    (my $d = $p) =~ s{/[^/]+$}{};
+    make_path($d);
+    open my $fh, ">", $p or die $!;
+    binmode $fh;
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, 0, 0, 0x1B, 24, $arm);
+    close $fh;
+  }
+  mkfat("$ARGV[0]/bo7-eng-ok/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib",
+        "FB83BFE5000000000000000000000000", "2C8A7377716C33F79B43A553F437692A");
+  mkthin("$ARGV[0]/bo7-eng-thin/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib",
+         "2C8A7377716C33F79B43A553F437692A");
+  mkfat("$ARGV[0]/bo7-eng-bad/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib",
+        "2C8A7377716C33F79B43A553F437692A", "DEADBEEF000040008000000000000001");
+  mkfat("$ARGV[0]/bo7-eng-oob/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib",
+        "FB83BFE5000000000000000000000000", "2C8A7377716C33F79B43A553F437692A", 128, 9999);
+' "$tmp"
+
+run_bo7_hooks() {
+  env -i PATH=/usr/bin:/bin "$@" /bin/bash -eu -c '
+    chip_gen=1 mem_gb=16 gpu_tier=1 ca_mtl4=1 ca_mfx=1 ca_dlss_fg=auto
+    bo7_crossarch_engine="${TEST_ENG:-'"$tmp/bo7-eng-ok"'}"
+    win_cod25="Z:\\bo7" WINEDLLOVERRIDES="ci=n" gpctl=/nonexistent
+    kit="${TEST_KIT_DIR:-'"$mock_m4_kit"'}"
+    sil_dx12_apply_maxfps() { :; }
+    f() {
+      . "'"$tmp/bo7-ca-dyld-env.sh"'"
+      local has_m4=0
+      case ":${bo7_ca_dyld}:" in *":${m4_opt_dylib}:"*) has_m4=1 ;; esac
+      printf "cap=%s eft=%s m4=%s rtz=%s nan=%s,%s snm=%s ffn=%s cache=%s\n" \
+        "${SIL_CAP_FIX-<unset>}" "${SIL_EFT_W3D_FIX-<unset>}" "$has_m4" \
+        "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}" "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" \
+        "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}" "${SIL_IR_FLUSH_FRAG_NAN-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
+    }
+    f
+  '
+}
+# Matching FAT32 & thin arm64 UUID -> cap=1, eft=1, .eft1, m4_opt_dylib injected, RTZ/NaN/FFN untouched
+for good_e in "$tmp/bo7-eng-ok" "$tmp/bo7-eng-thin"; do
+  out=$(run_bo7_hooks BO7_OS_BUILD=26C62 TEST_ENG="$good_e")
+  test "$out" = "cap=1 eft=1 m4=1 rtz=1 nan=1,1 snm=<unset> ffn=1 cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.ffn1.eft1.os26C62"
+done
+# BO7_METAL4_OPT=0 and SIL_METAL4_OPT=0 keep cap=1, eft=1, .eft1, and inject libdx12-metal4-opt-arm64.dylib
+for opt0 in BO7_METAL4_OPT=0 SIL_METAL4_OPT=0; do
+  out=$(run_bo7_hooks BO7_OS_BUILD=26C62 "$opt0")
+  test "$out" = "cap=1 eft=1 m4=1 rtz=1 nan=1,1 snm=<unset> ffn=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.rgb1.rtz1.eft1.os26C62"
+done
+# Disabling M4 opt + CAP_FIX + EFT_W3D_FIX omits libdx12-metal4-opt-arm64.dylib completely
+out=$(run_bo7_hooks BO7_OS_BUILD=26C62 BO7_METAL4_OPT=0 BO7_CAP_FIX=0 BO7_EFT_W3D_FIX=0)
+test "$out" = "cap=0 eft=0 m4=0 rtz=1 nan=1,1 snm=<unset> ffn=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.rgb1.rtz1.os26C62"
+# Mismatched / malformed / missing UUID fails closed to eft=0, NO .eft1 (even with BO7_EFT_W3D_FIX=1)
+for bad_e in "$tmp/bo7-eng-bad" "$tmp/bo7-eng-oob" "$tmp/bo7-eng-missing"; do
+  out=$(run_bo7_hooks BO7_OS_BUILD=26C62 TEST_ENG="$bad_e" BO7_EFT_W3D_FIX=1 SIL_EFT_W3D_FIX=1)
+  test "$out" = "cap=1 eft=0 m4=1 rtz=1 nan=1,1 snm=<unset> ffn=1 cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.ffn1.os26C62"
+done
+# Missing dylib fails closed to cap=0, eft=0, m4=0, NO .eft1
+out=$(run_bo7_hooks BO7_OS_BUILD=26C62 TEST_KIT_DIR="$tmp/no-m4-kit")
+test "$out" = "cap=0 eft=0 m4=0 rtz=1 nan=1,1 snm=<unset> ffn=<unset> cache=io.siliconium.bo7.crossarch.mtl1.bc1.snan1.fnan1.rgb1.rtz1.os26C62"
+# Real host GPTK 4.0b4 libmetalirconverter.dylib check if present
+host_gptk_fw="$HOME/Library/Application Support/Siliconium/cache/gptk4/D3DMetal.framework"
+if [ -f "$host_gptk_fw/Versions/A/Resources/libmetalirconverter.dylib" ]; then
+  mkdir -p "$tmp/bo7-eng-host/lib/external"
+  ln -s "$host_gptk_fw" "$tmp/bo7-eng-host/lib/external/D3DMetal.framework"
+  out=$(run_bo7_hooks BO7_OS_BUILD=26C62 TEST_ENG="$tmp/bo7-eng-host")
+  test "$out" = "cap=1 eft=1 m4=1 rtz=1 nan=1,1 snm=<unset> ffn=1 cache=io.siliconium.bo7.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.ffn1.eft1.os26C62"
+fi
+echo "PASS BO7 Hook 7 (SIL_CAP_FIX) + Fix A (SIL_EFT_W3D_FIX + .eft1) & arm64 LC_UUID preflight verified"

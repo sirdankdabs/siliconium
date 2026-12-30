@@ -113,7 +113,41 @@ out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_NINTENDO_BUTTON_LABELS=1 SDL_GAMEC
 printf '%s\n' "$out" | grep -Fxq 'use_labels=0' || fail "1e explicit SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0 lost: $out"
 out=$(run_ctrl_env SIL_INPUT_MONITORING=1 SIL_NINTENDO_BUTTON_LABELS=0 SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1)
 printf '%s\n' "$out" | grep -Fxq 'use_labels=1' || fail "1e explicit SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1 lost: $out"
-echo "PASS sil_ca_setup_controller_env (SIL_INPUT_MONITORING 0/1/unknown, no-CLT safe, expanded HIDAPI, button labels, PS4/PS5 BT rumble default ON + opt-out)"
+
+# 1f. Universal SDL GameController mapping DB (Issue #13: Switch 2 / switch2mac + user overrides)
+(
+  unset SDL_GAMECONTROLLERCONFIG_FILE SDL_GAMECONTROLLERCONFIG
+  home="$tmp/gcdb-home"
+  mkdir -p "$home"
+  . "$kit/tools/crossarch-controllers.sh"
+  SIL_INPUT_MONITORING=1 sil_ca_setup_controller_env
+  [ "$SDL_GAMECONTROLLERCONFIG_FILE" = "$kit/tools/gamecontrollerdb.txt" ] || fail "1f crossarch missing bundled gamecontrollerdb.txt: ${SDL_GAMECONTROLLERCONFIG_FILE:-}"
+  for guid in 03003c347e0500006920000000000000 030035fe7e0500006620000000000000 03001dd67e0500006720000000000000 0300b0527e0500007320000000000000; do
+    grep -Fq "${guid}," "$SDL_GAMECONTROLLERCONFIG_FILE" || fail "1f missing Switch 2 GUID $guid in gamecontrollerdb.txt"
+  done
+  # User override file in $SIL_HOME/gamecontrollerdb.txt merges after bundled DB
+  printf '03000000dead0000beef000000000000,Custom Test Pad,a:b0,platform:Mac OS X,\n' > "$home/gamecontrollerdb.txt"
+  SIL_INPUT_MONITORING=1 sil_ca_setup_controller_env
+  [ "$SDL_GAMECONTROLLERCONFIG_FILE" = "$home/cache/gamecontrollerdb.txt" ] || fail "1f merged user gamecontrollerdb not used: ${SDL_GAMECONTROLLERCONFIG_FILE:-}"
+  grep -Fq '03003c347e0500006920000000000000,' "$SDL_GAMECONTROLLERCONFIG_FILE" || fail "1f merged DB lost bundled Switch 2 entry"
+  grep -Fq '03000000dead0000beef000000000000,' "$SDL_GAMECONTROLLERCONFIG_FILE" || fail "1f merged DB missing user override entry"
+  # Explicit caller SDL_GAMECONTROLLERCONFIG_FILE override is never clobbered
+  SDL_GAMECONTROLLERCONFIG_FILE="/tmp/explicit-user-db.txt"
+  SIL_INPUT_MONITORING=1 sil_ca_setup_controller_env
+  [ "$SDL_GAMECONTROLLERCONFIG_FILE" = "/tmp/explicit-user-db.txt" ] || fail "1f explicit SDL_GAMECONTROLLERCONFIG_FILE overwritten"
+)
+(
+  unset SDL_GAMECONTROLLERCONFIG_FILE SDL_GAMECONTROLLERCONFIG
+  home="$tmp/gcdb-classic-home"
+  mkdir -p "$home"
+  . "$kit/tools/configure-ds4.sh"
+  [ "$SDL_GAMECONTROLLERCONFIG_FILE" = "$kit/tools/gamecontrollerdb.txt" ] || fail "1f classic configure_ds4_env missing gamecontrollerdb.txt"
+  mkdir -p "$tmp/gcdb-pfx"
+  printf 'WINE REGISTRY Version 2\n\n[Environment] 1700000000\n' > "$tmp/gcdb-pfx/user.reg"
+  configure_ds4_cx_env "$tmp/gcdb-pfx"
+  grep -Fq '"__CX_UNIX_SDL_GAMECONTROLLERCONFIG_FILE"="' "$tmp/gcdb-pfx/user.reg" || fail "1f user.reg missing __CX_UNIX_SDL_GAMECONTROLLERCONFIG_FILE"
+)
+echo "PASS sil_ca_setup_controller_env (SIL_INPUT_MONITORING 0/1/unknown, no-CLT safe, expanded HIDAPI, button labels, PS4/PS5 BT rumble default ON + opt-out, universal gamecontrollerdb)"
 
 # 2. Unit tests for sil_ca_winebus_has_sdl and sil_ca_controller_log_summary (including SIGPIPE safety under pipefail)
 (

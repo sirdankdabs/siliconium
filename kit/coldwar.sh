@@ -216,13 +216,13 @@ cw_mode_label=""
 [ "$cw_steam_mode" = 1 ] && cw_mode_label=" [Steam]"
 printf 'Cold War%s | macOS %s | Wine ARM64 | GPTK 4 CrossArchitecture | MTL4=%s | drawables=%s | MetalFX=%s | FPS=%s\n' \
   "$cw_mode_label" "$os" "$D3DM_MTL4" "$WINE_METAL_MAX_DRAWABLES" "$D3DM_ENABLE_METALFX" "$fps" > "$log"
-printf 'Runtime %s | %s | T9=%s | ABI=%s | res=%s | hw=M%s/%sGB/%sgpu(T%s)/%sp | w=%s | vram=%s | fastIR=%s | bounds=%s | sbm=%s | rgb32=%s | rtz=%s | m4opt=%s | rm=%s | vram_cap=%s | nan=%s,%s | snm=%s | pi=%s | mic=%s | ov=%s | %s | cache=%s\n' \
+printf 'Runtime %s | %s | T9=%s | ABI=%s | res=%s | hw=M%s/%sGB/%sgpu(T%s)/%sp | w=%s | vram=%s | fastIR=%s | bounds=%s | sbm=%s | rgb32=%s | rtz=%s | m4opt=%s | cap=%s | rm=%s | vram_cap=%s | nan=%s,%s | snm=%s | pi=%s | mic=%s | ov=%s | %s | cache=%s\n' \
   "$("$wine" --version)" "${gptk4_ver:-GPTK 4}" "${COLDWAR_T9:-1}" \
   "${ca_abi:-standard}" "$target_res" "$chip_gen" "$mem_gb" "$gpu_cores" "$gpu_tier" "$pcores" \
   "$workers" "$vram_scale" "${COLDWAR_D3DM_FAST_IR:-0}" "$D3DM_BOUNDS_CHECK" \
   "${SIL_BC_STAGE_MASK:-off}" "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default}" \
   "${D3DM_FORCE_RTZ_TEXWRITE:-def}" \
-  "${coldwar_eff_m4opt:-0}" "${coldwar_eff_rm:-off}" "${coldwar_eff_vram_cap:-off}" \
+  "${coldwar_eff_m4opt:-0}" "${coldwar_eff_cap_fix:-0}" "${coldwar_eff_rm:-off}" "${coldwar_eff_vram_cap:-off}" \
   "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" "${SIL_SAMPLE_NAN_STAGE_MASK:-off}" \
   "$D3DM_POSITION_INVARIANCE" \
   "${COLDWAR_MIC_CAPTURE:-0}" "${D3DM_EXE_OVERRIDE:-none}" \
@@ -285,7 +285,7 @@ coldwar_start_t9_manager() {
   [ "${COLDWAR_T9:-1}" = 1 ] || return 0
   echo "==> Opening T9-Mod Manager"
   coldwar_server
-  (cd "$manager" && exec env -u DIRHELPER_USER_DIR_SUFFIX -u D3DM_FORCE_RTZ_TEXWRITE -u SIL_BC_STAGE_MASK -u SIL_SAMPLE_NAN_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB "$wine" 'C:\T9Mod\T9ModManager.exe') </dev/null >"$home/logs/coldwar/t9.log" 2>&1 &
+  (cd "$manager" && exec env -u DIRHELPER_USER_DIR_SUFFIX -u D3DM_FORCE_RTZ_TEXWRITE -u SIL_BC_STAGE_MASK -u SIL_SAMPLE_NAN_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB -u SIL_CAP_FIX -u SIL_EFT_W3D_FIX "$wine" 'C:\T9Mod\T9ModManager.exe') </dev/null >"$home/logs/coldwar/t9.log" 2>&1 &
   manager_pid=$!
   disown "$manager_pid" 2>/dev/null || true
   sleep 3
@@ -337,7 +337,10 @@ fi
 if [ "$eff_sc_cap" != 0 ] && [ "${SIL_MTL_CACHE_CAP_GB:-4}" != 0 ] && [ -f "$sc_dylib" ]; then
   cw_dyld="${cw_dyld:+${cw_dyld}:}$sc_dylib"
 fi
-if [ "${COLDWAR_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] && [ -f "$m4_opt_dylib" ]; then
+if [ -f "$m4_opt_dylib" ] && {
+     { [ "${COLDWAR_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; } ||
+     [ "${coldwar_eff_cap_fix:-0}" = 1 ];
+   }; then
   cw_dyld="${cw_dyld:+${cw_dyld}:}$m4_opt_dylib"
 fi
 cw_steam_game_dyld="$cw_dyld"

@@ -516,7 +516,129 @@ struct LivePlayersTestRunner {
         }
         check(ezzZM.isZombies && ezzZM.players == 2 && ezzZM.map == "Shadows of Evil", "Ezz ZM detection")
 
-        print("PASS live-players parser, sanitizer, Plutonium, GameServe.rs, and Ezz BOIII UDP tests")
+        // 7. Plutonium codInfo mod extraction & Favorite servers merge/persistence helpers
+        check(LivePlayersParser.parsePlutoniumCodInfoMod("\\mod\\mods/mp_gunfight\\rounds\\0\\aimassist\\1") == "mods/mp_gunfight",
+              "parsePlutoniumCodInfoMod extracts valid mod")
+        check(LivePlayersParser.parsePlutoniumCodInfoMod("mod\\\\rounds\\1\\aimassist\\1") == nil,
+              "parsePlutoniumCodInfoMod ignores empty mod")
+        check(LivePlayersParser.parsePlutoniumCodInfoMod("\\mod\\../evil\\rounds\\0") == nil,
+              "parsePlutoniumCodInfoMod rejects traversal")
+        check(LivePlayersParser.favoriteKey(game: .iw5, address: "172.93.103.105:5659") == "iw5|172.93.103.105:5659",
+              "favoriteKey builds canonical key")
+        check(LivePlayersParser.favoriteKey(game: .iw5, address: "bad:addr") == nil,
+              "favoriteKey rejects invalid address")
+
+        let favEntries = [
+            FavoriteServerEntry(gameRawValue: "bo2", address: "170.205.28.91:27016", name: "Old Name", isZombies: false, addedAt: Date()),
+            FavoriteServerEntry(gameRawValue: "bo2", address: "198.51.100.77:4976", name: "Offline Private Server", isZombies: true, addedAt: Date()),
+            FavoriteServerEntry(gameRawValue: "iw5", address: "172.93.103.105:5659", name: "MW3 Fav", isZombies: false, addedAt: Date()),
+        ]
+        let mergedFavs = LivePlayersParser.mergeFavoriteServers(favorites: favEntries, liveServers: bo2All, for: .bo2)
+        check(mergedFavs.count == 2, "mergeFavoriteServers scopes to target game")
+        check(mergedFavs[0].address == "170.205.28.91:27016" && mergedFavs[0].name == "[K2] TDM Best Maps" && mergedFavs[0].players == 2,
+              "Live favorite gets fresh players and hostname")
+        check(mergedFavs[1].address == "198.51.100.77:4976" && mergedFavs[1].name == "Offline Private Server" && mergedFavs[1].isZombies,
+              "Offline/manual favorite stays visible and joinable")
+
+        // 13. Persisted server browser tab per game (survives popover close and app relaunch)
+        let suiteName = "siliconium.test.liveTabs.\(UUID().uuidString)"
+        if let testDefaults = UserDefaults(suiteName: suiteName) {
+            defer { testDefaults.removePersistentDomain(forName: suiteName) }
+            MainActor.assumeIsolated {
+                let m1 = LivePlayerMonitor(defaults: testDefaults)
+                check(m1.selectedTab(for: .iw5, supportsModeSplit: false) == .all,
+                      "selectedTab defaults to .all")
+                m1.setSelectedTab(.favorites, for: .iw5)
+                m1.setSelectedTab(.zm, for: .bo2)
+                check(m1.selectedTab(for: .iw5, supportsModeSplit: false) == .favorites,
+                      "selectedTab updates in memory")
+
+                let m2 = LivePlayerMonitor(defaults: testDefaults)
+                check(m2.selectedTab(for: .iw5, supportsModeSplit: false) == .favorites,
+                      "Favorites tab persists across monitor reload")
+                check(m2.selectedTab(for: .bo2, supportsModeSplit: true) == .zm,
+                      "Zombies tab persists for split-mode game")
+                check(m2.selectedTab(for: .bo2, supportsModeSplit: false) == .all,
+                      "Split-mode tab safely falls back to .all when mode split unavailable")
+                check(m2.selectedTab(for: .waw, supportsModeSplit: true) == .all,
+                      "Unset game keeps default .all tab")
+            }
+        } else {
+            check(false, "failed to create isolated UserDefaults suite")
+        }
+
+        // 14. Universal OOB infoResponse mod & custom-map badge parsing across engines
+        let cod4xModPkt = Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("infoResponse\n\\game\\Mods/pakproness_v14\\mod\\1\\mapname\\mp_crash".utf8)
+        check(LivePlayersParser.parseInfoResponseMod(cod4xModPkt, game: .cod4x) == "Mods/pakproness_v14",
+              "CoD4X infoResponse mod parsed")
+        let cod4xVanillaPkt = Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("infoResponse\n\\game\\main\\mod\\0\\mapname\\mp_crossfire".utf8)
+        check(LivePlayersParser.parseInfoResponseMod(cod4xVanillaPkt, game: .cod4x) == nil,
+              "CoD4X vanilla main ignored")
+        let iw4ModPkt = Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("infoResponse\n\\fs_game\\mods/rivals\\mapname\\mp_paris".utf8)
+        check(LivePlayersParser.parseInfoResponseMod(iw4ModPkt, game: .iw4) == "mods/rivals",
+              "IW4X infoResponse mod parsed")
+        let boiiiMapPkt = Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("infoResponse\n\\usermapId\\3834911098\\modName\\usermaps\\mapname\\zm_buried".utf8)
+        check(LivePlayersParser.parseInfoResponseMod(boiiiMapPkt, game: .boiii) == "usermaps/zm_buried",
+              "BOIII custom usermap badge parsed")
+        let boiiiModPkt = Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("infoResponse\n\\modName\\all_around\\mapname\\zm_castle".utf8)
+        check(LivePlayersParser.parseInfoResponseMod(boiiiModPkt, game: .boiii) == "mods/all_around",
+              "BOIII mod badge parsed")
+        let hmwMapPkt = Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("infoResponse\n\\mapname\\mp_rust\\usermap_hash\\1D5F8F4E\\sv_wwwBaseUrl\\http://example.com\\fs_game\\".utf8)
+        check(LivePlayersParser.parseInfoResponseMod(hmwMapPkt, game: .horizonmw) == "hmw-usermaps/mp_rust",
+              "Horizon MW custom usermap badge parsed")
+        let t4BackslashModPkt = Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("infoResponse\n\\fs_game\\mods\\mp_infected\\mapname\\mp_dome".utf8)
+        check(LivePlayersParser.parseInfoResponseMod(t4BackslashModPkt, game: .waw) == "mods/mp_infected",
+              "Plutonium T4 backslash mod normalized")
+        check(LivePlayersParser.parsePlutoniumCodInfoMod("\\mod\\mods\\mp_infected\\rounds\\0") == "mods/mp_infected",
+              "Plutonium codInfo backslash mod normalized")
+
+        // 15. Plutonium moddl_list_r mod badge parsing & strict game-scoped Favorites filtering
+        let t6ModdlPkt = Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("moddl_list_r \"http://198.251.81.213:5015/canary/\" \"mods/zm_weapons\" 12 \"mods/zm_weapons/mod.ff\" 3833775916".utf8)
+        check(LivePlayersParser.parseInfoResponseMod(t6ModdlPkt, game: .bo2) == "mods/zm_weapons",
+              "Plutonium T6ZM moddl_list_r extracts mod badge when getinfo disabled")
+        let t6VanillaModdlPkt = Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("moddl_list_r \"\" \"\" 0 0".utf8)
+        check(LivePlayersParser.parseInfoResponseMod(t6VanillaModdlPkt, game: .bo2) == nil,
+              "Plutonium vanilla moddl_list_r returns nil")
+        let traversalModdlPkt = Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("moddl_list_r \"http://x\" \"../evil\" 1".utf8)
+        check(LivePlayersParser.parseInfoResponseMod(traversalModdlPkt, game: .bo2) == nil,
+              "Plutonium moddl_list_r rejects path traversal")
+
+        let favWithCachedMod = [
+            FavoriteServerEntry(gameRawValue: "bo2", address: "170.205.28.91:27016", name: "Old Name", isZombies: false, addedAt: Date(), modName: "mods/zm_weapons")
+        ]
+        let mergedCachedMod = LivePlayersParser.mergeFavoriteServers(favorites: favWithCachedMod, liveServers: bo2All, for: .bo2)
+        check(mergedCachedMod.first?.modName == "mods/zm_weapons",
+              "mergeFavoriteServers preserves cached modName when live API omits mod")
+
+        let filterSuite = "siliconium.test.plutoFavFilter.\(UUID().uuidString)"
+        if let filterDefaults = UserDefaults(suiteName: filterSuite) {
+            defer { filterDefaults.removePersistentDomain(forName: filterSuite) }
+            MainActor.assumeIsolated {
+                let fm1 = LivePlayerMonitor(defaults: filterDefaults)
+                _ = fm1.toggleFavorite(address: "198.251.81.213:4979", name: "[OX] Origins 2", isZombies: true, modName: "mods/zm_weapons", for: .bo2)
+                _ = fm1.toggleFavorite(address: "34.73.126.25:27016", name: "Ox Survival", isZombies: false, modName: "mods/survival", for: .iw5)
+                check(fm1.plutoniumFavoritesFilter == .all, "Plutonium favorites filter defaults to .all")
+                check(fm1.plutoniumFavorites(for: .all).count == 2, "All filter shows both BO2 and IW5 favorites")
+                check(fm1.groupedPlutoniumFavorites(for: .all).map(\.game) == [.bo2, .iw5],
+                      "All filter groups favorites cleanly by game in canonical order")
+                let iw5Only = fm1.plutoniumFavorites(for: .iw5)
+                check(iw5Only.count == 1 && iw5Only[0].game == .iw5 && iw5Only[0].server.address == "34.73.126.25:27016",
+                      "IW5 filter never leaks BO2/T6 servers")
+                let bo2Only = fm1.plutoniumFavorites(for: .bo2)
+                check(bo2Only.count == 1 && bo2Only[0].game == .bo2 && bo2Only[0].server.address == "198.251.81.213:4979",
+                      "T6 filter only shows BO2 servers")
+                check(fm1.plutoniumFavorites(for: .waw).isEmpty && fm1.groupedPlutoniumFavorites(for: .waw).isEmpty,
+                      "Empty game filter returns empty list")
+                fm1.setPlutoniumFavoritesFilter(.iw5)
+                let fm2 = LivePlayerMonitor(defaults: filterDefaults)
+                check(fm2.plutoniumFavoritesFilter == .iw5,
+                      "Plutonium favorites filter persists across monitor reload")
+            }
+        } else {
+            check(false, "failed to create isolated UserDefaults suite for Plutonium favorites filter")
+        }
+
+        print("PASS live-players parser, sanitizer, favorites, tab persistence, mod badges, Plutonium, GameServe.rs, and Ezz BOIII UDP tests")
     }
 }
 SWIFT

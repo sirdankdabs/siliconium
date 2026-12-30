@@ -28,9 +28,10 @@
  *        stack-aliasing ContextRecord guard.
  *      - Genuine x86-64 RFLAGS.TF single-step exception delivery.
  *      - NEON-safe JIT decoder rewrites without modifying BlackOpsColdWar.exe .text:
- *        * Unaligned 64-bit reader-lock acquire (Own Files RVA 0x095d3780/78e/7b1
- *          and Steam RVA 0x0959f090/09e/0c1 -> 32-bit atomics) to prevent
- *          main-menu spin deadlock on Apple Silicon.
+ *        * Unaligned 64-bit reader-lock acquire (build-agnostic signature across
+ *          Own Files RVA 0x095d3780, Steam RVA 0x0959f090, and alternate Cold War
+ *          builds -> 32-bit atomics) to prevent main-menu spin deadlock on Apple
+ *          Silicon.
  *        * Bink prefetch StreamClose (Own Files RVA 0x0c5d0bda..be8 -> 0x0c5d0f90
  *          and Steam RVA 0x0c58abaa..bb8 -> 0x0c58af60 blocking WaitForPrefetchSlot)
  *          so in-flight async I/O slots are never zeroed while the I/O completion
@@ -93,6 +94,7 @@ typedef void     (*perm_mprotect_fn)(uint64_t addr, uint64_t len, int prot);
 typedef void     (*perm_add_fn)(uint64_t addr, uint64_t size, uint32_t win_prot);
 typedef uint32_t (*decode_insn_fn)(void *dec, uint32_t off, void *out);
 typedef int      (*ntuser_show_window_fn)(void *hwnd, int cmd);
+typedef void    *(*ntdll_current_teb_fn)(void);
 
 typedef struct {
     uint16_t Length;
@@ -119,6 +121,8 @@ extern void cw_decode_insn_tramp(void);
 extern void cw_restore_context_check_tramp(void);
 
 decode_insn_fn g_cw_orig_decode_insn = NULL;
+atomic_ullong  g_cw_main_exe_base    = 0ULL;
+atomic_ullong  g_cw_main_exe_size    = 0ULL;
 uint64_t g_cw_usr1_restore_ret = 0;
 uint64_t g_cw_libca_3558_ret = 0;
 uint64_t g_cw_is_emulated_code = 0;
@@ -152,6 +156,9 @@ static framework_init_fn      g_orig_framework_init   = NULL;
 static void                  *g_orig_perm_query       = NULL;
 static perm_mprotect_fn       g_orig_perm_mprotect    = NULL;
 static perm_add_fn            g_perm_tracker_add      = NULL;
+static ntdll_current_teb_fn   g_ntdll_current_teb     = NULL;
+static atomic_uint            g_cw_main_exe_lock      = 0U;
+static atomic_uint            g_cw_exe_fallback_probed = 0U;
 
 static const struct mach_header_64 *g_libca_mh = NULL;
 static intptr_t g_libca_slide = 0;
@@ -205,6 +212,7 @@ static _Atomic(void *) g_discord_stub_page = NULL;
 static atomic_uint g_hint_nop_hits = 0;
 static atomic_uint g_div_zero_hits = 0;
 static atomic_uint g_diag_hits = 0;
+static atomic_uint g_align_diag_hits = 0;
 static atomic_uint g_shadow_pe_hits = 0;
 static atomic_uint g_ss_hits = 0;
 
@@ -232,67 +240,227 @@ static int is_arm64_relocatable(uint32_t insn);
 static uint64_t redirect_shadow_pe_to_real(uint64_t fault_rip, uint64_t rdi, uint32_t mach_thread);
 static void try_redirect_shadow_pe_prejit(uint64_t pc);
 
+/* --- Main BlackOpsColdWar.exe PE32+ image range discovery --- */
+static int cw_record_main_exe_at(uint64_t cand)
+{
+    if (cand < 0x10000ULL || cand >= 0x7ffffffff000ULL || (cand & 0xFFFFULL) != 0ULL) return 0;
+    if (atomic_load_explicit(&g_cw_main_exe_base, memory_order_acquire) != 0ULL) return 1;
+    uint8_t hdr[0x400];
+    if (!safe_read(cand, hdr, sizeof(hdr))) return 0;
+    if (hdr[0] != 'M' || hdr[1] != 'Z') return 0;
+    uint32_t pe = 0;
+    memcpy(&pe, hdr + 0x3c, 4);
+    if (pe < 0x40U || pe > 0x300U) return 0;
+    if (hdr[pe] != 'P' || hdr[pe + 1] != 'E' || hdr[pe + 2] != 0 || hdr[pe + 3] != 0) return 0;
+    uint16_t nsec = 0, opt_sz = 0, chars = 0, magic = 0;
+    uint32_t img_sz = 0;
+    memcpy(&nsec,   hdr + pe + 6, 2);
+    memcpy(&opt_sz, hdr + pe + 20, 2);
+    memcpy(&chars,  hdr + pe + 22, 2);
+    memcpy(&magic,  hdr + pe + 24, 2);
+    memcpy(&img_sz, hdr + pe + 24 + 56, 4);
+    if (magic != 0x20bU || nsec == 0U || nsec > 96U ||
+        opt_sz < 0x70U || opt_sz > 0x400U ||
+        (chars & 0x2000U) != 0U /* IMAGE_FILE_DLL */ ||
+        img_sz < 0x2000U || img_sz > 0x80000000U) {
+        return 0;
+    }
+    if (cand + (uint64_t)img_sz < cand || cand + (uint64_t)img_sz > 0x7ffffffff000ULL) return 0;
+    /* Reject ARM64EC Wine builtin PEs (which carry .hexpthk). */
+    uint32_t sec_off = pe + 24U + (uint32_t)opt_sz;
+    for (uint16_t i = 0; i < nsec; i++) {
+        uint8_t sec[40];
+        if (!safe_read(cand + (uint64_t)sec_off + (uint64_t)i * 40ULL, sec, sizeof(sec))) return 0;
+        if (memcmp(sec, ".hexpthk", 8) == 0) return 0;
+    }
+    if (atomic_exchange_explicit(&g_cw_main_exe_lock, 1U, memory_order_acquire) == 0U) {
+        if (atomic_load_explicit(&g_cw_main_exe_base, memory_order_relaxed) == 0ULL) {
+            atomic_store_explicit(&g_cw_main_exe_size, (uint64_t)img_sz, memory_order_relaxed);
+            atomic_store_explicit(&g_cw_main_exe_base, cand, memory_order_release);
+        }
+        atomic_store_explicit(&g_cw_main_exe_lock, 0U, memory_order_release);
+        return 1;
+    }
+    return atomic_load_explicit(&g_cw_main_exe_base, memory_order_acquire) != 0ULL;
+}
+
+static int cw_discover_main_exe_from_teb(uint64_t teb)
+{
+    if (teb < 0x10000ULL || teb >= 0x7ffffffff000ULL || (teb & 7ULL) != 0ULL) return 0;
+    uint64_t self_ptr = 0ULL, peb = 0ULL, img_base = 0ULL;
+    if (!safe_read(teb + 0x30ULL, &self_ptr, sizeof(self_ptr)) || self_ptr != teb) return 0;
+    if (!safe_read(teb + 0x60ULL, &peb, sizeof(peb))) return 0;
+    if (peb < 0x10000ULL || peb >= 0x7ffffffff000ULL || (peb & 7ULL) != 0ULL) return 0;
+    if (!safe_read(peb + 0x10ULL, &img_base, sizeof(img_base))) return 0;
+    return cw_record_main_exe_at(img_base);
+}
+
+static void cw_discover_main_exe_range(void)
+{
+    if (atomic_load_explicit(&g_cw_main_exe_base, memory_order_acquire) != 0ULL) return;
+    /* 1. Fast read of Wine ARM64EC TEB (x18) -> PEB (+0x60) -> ImageBaseAddress (+0x10). */
+    uint64_t x18_val = 0ULL;
+    __asm__ volatile("mov %0, x18" : "=r"(x18_val));
+    if (cw_discover_main_exe_from_teb(x18_val)) return;
+    /* 2. Fallback via ntdll.so:_NtCurrentTeb if resolved. */
+    if (g_ntdll_current_teb) {
+        uint64_t teb = (uint64_t)(uintptr_t)g_ntdll_current_teb();
+        if (teb != x18_val && cw_discover_main_exe_from_teb(teb)) return;
+    }
+    /* 3. One-time fallback probe of standard Win64 non-ASLR EXE base 0x140000000. */
+    if (atomic_exchange_explicit(&g_cw_exe_fallback_probed, 1U, memory_order_acq_rel) == 0U) {
+        (void)cw_record_main_exe_at(0x140000000ULL);
+    }
+}
+
 /* --- Bug #2: JIT decoder rewrite for unaligned 64-bit reader-lock acquire --- */
+static int match_unaligned_reader_lock_58(const uint8_t cur[58], uint64_t fn,
+                                          uint64_t exe_base, uint64_t exe_end,
+                                          uint32_t *out_disp)
+{
+    /* +0x00: 48 8b be [disp32]           mov rdi, qword ptr [rsi + disp32] */
+    if (cur[0] != 0x48 || cur[1] != 0x8b || cur[2] != 0xbe) return 0;
+    /* Require a positive 4-byte-aligned, non-8-byte-aligned struct offset (< 1 MiB)
+       matching identically at +0x03 and +0x36. */
+    uint32_t disp = 0;
+    memcpy(&disp, cur + 3, 4);
+    if ((disp & 7U) != 4U || disp >= 0x100000U) return 0;
+    if (memcmp(cur + 3, cur + 0x36, 4) != 0) return 0;
+    /* +0x07..+0x19: inc ebp; mov ebx, edi; shr ebx, 0x1f; lea r14, [rdi+1];
+       cmp ebp, 1; jle +0x13; lea rdx, [rip+disp32] */
+    static const uint8_t mid1[19] = {
+        0xff, 0xc5, 0x8b, 0xdf, 0xc1, 0xeb, 0x1f, 0x4c, 0x8d, 0x77, 0x01,
+        0x83, 0xfd, 0x01, 0x7e, 0x13, 0x48, 0x8d, 0x15
+    };
+    if (memcmp(cur + 0x07, mid1, sizeof(mid1)) != 0) return 0;
+    /* +0x1e..+0x20: xor ecx, ecx; call rel32 ; +0x25: call rel32 */
+    if (cur[0x1e] != 0x33 || cur[0x1f] != 0xc9 || cur[0x20] != 0xe8 || cur[0x25] != 0xe8) {
+        return 0;
+    }
+    /* +0x2a..+0x35: test bl, bl; jne -0x2e; mov rax, rdi; lock cmpxchg [rsi+disp32], r14 */
+    static const uint8_t mid2[12] = {
+        0x84, 0xdb, 0x75, 0xd2, 0x48, 0x8b, 0xc7, 0xf0, 0x4c, 0x0f, 0xb1, 0xb6
+    };
+    if (memcmp(cur + 0x2a, mid2, sizeof(mid2)) != 0) return 0;
+
+    /* Verify all three RIP-relative targets (lea rdx, call fn1, call fn2) resolve
+       strictly inside BlackOpsColdWar.exe and fn1 != fn2. */
+    int32_t rip_rdx = 0, rel_fn1 = 0, rel_fn2 = 0;
+    memcpy(&rip_rdx, cur + 0x1a, 4);
+    memcpy(&rel_fn1, cur + 0x21, 4);
+    memcpy(&rel_fn2, cur + 0x26, 4);
+    uint64_t tgt_rdx = (fn + 0x1eULL) + (uint64_t)(int64_t)rip_rdx;
+    uint64_t tgt_fn1 = (fn + 0x25ULL) + (uint64_t)(int64_t)rel_fn1;
+    uint64_t tgt_fn2 = (fn + 0x2aULL) + (uint64_t)(int64_t)rel_fn2;
+    if (tgt_rdx < exe_base || tgt_rdx >= exe_end ||
+        tgt_fn1 < exe_base || tgt_fn1 >= exe_end ||
+        tgt_fn2 < exe_base || tgt_fn2 >= exe_end ||
+        tgt_fn1 == tgt_fn2) {
+        return 0;
+    }
+
+    if (out_disp) *out_disp = disp;
+    return 1;
+}
+
 uint32_t cw_decode_insn_slow_c(void *dec, uint32_t off, void *out)
 {
     uint8_t *d = (uint8_t *)dec;
-    uint64_t base = *(uint64_t *)(d + 0x08);
-    uint64_t end  = *(uint64_t *)(d + 0x10);
-    uint64_t pc   = base + (uint64_t)off;
-    uint32_t pgo  = (uint32_t)(pc & 0xfffULL);
+    if (d[0] != 0) {
+        return g_cw_orig_decode_insn(dec, off, out);
+    }
+    uint64_t base      = *(uint64_t *)(d + 0x08);
+    uint64_t end       = *(uint64_t *)(d + 0x10);
+    uint64_t cur_start = *(uint64_t *)(d + 0x18);
+    uint64_t cur_ptr   = *(uint64_t *)(d + 0x20);
+    uint64_t pc        = base + (uint64_t)off;
+    if (pc < base || pc < 0x10000ULL || pc >= 0x7fff00000000ULL ||
+        end <= pc || (end - pc) < 4ULL) {
+        return g_cw_orig_decode_insn(dec, off, out);
+    }
 
-    /* Unaligned 64-bit reader-lock acquire ([rsi+0x2c4c]):
-       - Own Files (Battle.net): RVA 0x095d3780 (pgo 0x780 / 0x78e / 0x7b1)
-       - Steam (cod_SteamShip):  RVA 0x0959f090 (pgo 0x090 / 0x09e / 0x0c1) */
-    if ((pgo == 0x780U || pgo == 0x78eU || pgo == 0x7b1U ||
-         pgo == 0x090U || pgo == 0x09eU || pgo == 0x0c1U) &&
-        pc >= 0x140000000ULL && pc < 0x7fff00000000ULL && end > pc) {
-        static const uint8_t sig_bnet[57] = {
-            0x48, 0x8b, 0xbe, 0x4c, 0x2c, 0x00, 0x00, 0xff, 0xc5, 0x8b, 0xdf, 0xc1, 0xeb, 0x1f, 0x4c, 0x8d,
-            0x77, 0x01, 0x83, 0xfd, 0x01, 0x7e, 0x13, 0x48, 0x8d, 0x15, 0x96, 0x48, 0x19, 0x04, 0x33, 0xc9,
-            0xe8, 0x2b, 0x48, 0xb6, 0x02, 0xe8, 0x46, 0x45, 0xb6, 0x02, 0x84, 0xdb, 0x75, 0xd2, 0x48, 0x8b,
-            0xc7, 0xf0, 0x4c, 0x0f, 0xb1, 0xb6, 0x4c, 0x2c, 0x00
-        };
-        static const uint8_t sig_steam[57] = {
-            0x48, 0x8b, 0xbe, 0x4c, 0x2c, 0x00, 0x00, 0xff, 0xc5, 0x8b, 0xdf, 0xc1, 0xeb, 0x1f, 0x4c, 0x8d,
-            0x77, 0x01, 0x83, 0xfd, 0x01, 0x7e, 0x13, 0x48, 0x8d, 0x15, 0x97, 0x52, 0xe5, 0x03, 0x33, 0xc9,
-            0xe8, 0xab, 0x27, 0xb5, 0x02, 0xe8, 0xc6, 0x24, 0xb5, 0x02, 0x84, 0xdb, 0x75, 0xd2, 0x48, 0x8b,
-            0xc7, 0xf0, 0x4c, 0x0f, 0xb1, 0xb6, 0x4c, 0x2c, 0x00
-        };
-        int is_steam_pgo = (pgo == 0x090U || pgo == 0x09eU || pgo == 0x0c1U);
-        uint64_t fn = (pc & ~0xfffULL) + (is_steam_pgo ? 0x090ULL : 0x780ULL);
-        const uint8_t *sig = is_steam_pgo ? sig_steam : sig_bnet;
-        uint8_t cur[57];
-        if (safe_read(fn, cur, sizeof(cur)) && memcmp(cur, sig, sizeof(cur)) == 0) {
-            uint8_t fake[32];
-            memset(fake, 0x90, sizeof(fake));
-            if (pgo == 0x780U || pgo == 0x090U) {
-                static const uint8_t p[7] = { 0x40, 0x8b, 0xbe, 0x4c, 0x2c, 0x00, 0x00 };
-                memcpy(fake, p, sizeof(p));
-            } else if (pgo == 0x78eU || pgo == 0x09eU) {
-                static const uint8_t p[4] = { 0x44, 0x8d, 0x77, 0x01 };
-                memcpy(fake, p, sizeof(p));
-            } else {
-                static const uint8_t p[9] = { 0xf0, 0x44, 0x0f, 0xb1, 0xb6, 0x4c, 0x2c, 0x00, 0x00 };
-                memcpy(fake, p, sizeof(p));
+    /* Strictly scope all Cold War JIT rewrites to the verified main BlackOpsColdWar.exe
+       PE32+ image (never rewrite DLLs, Wine stubs, or dynamic JIT buffers). */
+    uint64_t exe_base = atomic_load_explicit(&g_cw_main_exe_base, memory_order_acquire);
+    if (exe_base == 0ULL) {
+        cw_discover_main_exe_range();
+        exe_base = atomic_load_explicit(&g_cw_main_exe_base, memory_order_acquire);
+    }
+    if (exe_base == 0ULL) {
+        return g_cw_orig_decode_insn(dec, off, out);
+    }
+    uint64_t exe_size = atomic_load_explicit(&g_cw_main_exe_size, memory_order_relaxed);
+    if (exe_size == 0ULL || pc < exe_base || (pc - exe_base) >= exe_size) {
+        return g_cw_orig_decode_insn(dec, off, out);
+    }
+    uint64_t exe_end = exe_base + exe_size;
+    uint32_t pgo     = (uint32_t)(pc & 0xfffULL);
+
+    /* Unaligned 64-bit reader-lock acquire ([rsi+disp32], (disp32 & 7) == 4):
+       Build-agnostic match strictly inside BlackOpsColdWar.exe covering Own Files
+       (RVA 0x095d3780), Steam (RVA 0x0959f090), and alternate Cold War builds/repacks
+       regardless of RVA, 4KB page alignment, or RIP-relative backoff call offsets. */
+    {
+        uint8_t head[4];
+        if (safe_read(pc, head, sizeof(head))) {
+            int which = -1;
+            uint64_t fn = 0;
+            uint64_t insn_len = 0;
+            if (head[0] == 0x48 && head[1] == 0x8b && head[2] == 0xbe && (head[3] & 7U) == 4U) {
+                which = 0;
+                fn = pc;
+                insn_len = 7ULL;
+            } else if (head[0] == 0x4c && head[1] == 0x8d && head[2] == 0x77 && head[3] == 0x01) {
+                if (pc >= exe_base + 0x0eULL) {
+                    which = 1;
+                    fn = pc - 0x0eULL;
+                    insn_len = 4ULL;
+                }
+            } else if (head[0] == 0xf0 && head[1] == 0x4c && head[2] == 0x0f && head[3] == 0xb1) {
+                if (pc >= exe_base + 0x31ULL) {
+                    which = 2;
+                    fn = pc - 0x31ULL;
+                    insn_len = 9ULL;
+                }
             }
-            *(uint64_t *)(d + 0x08) = (uint64_t)(uintptr_t)fake - (uint64_t)off;
-            *(uint64_t *)(d + 0x10) = (uint64_t)(uintptr_t)fake + sizeof(fake);
-            uint32_t ret = g_cw_orig_decode_insn(dec, off, out);
-            *(uint64_t *)(d + 0x08) = base;
-            *(uint64_t *)(d + 0x10) = end;
-            if (atomic_fetch_add(&g_unaligned_fix_hits, 1) < 6) {
-                fprintf(stderr, "[cw-ca] JIT-rewrote unaligned 64b lock insn at 0x%llx (pgo=0x%x -> 32b atomic)\n",
-                        (unsigned long long)pc, pgo);
-                fflush(stderr);
+            if (which >= 0 && (end - pc) >= insn_len &&
+                fn >= exe_base && (exe_end - fn) >= 58ULL) {
+                uint8_t cur[58];
+                uint32_t disp = 0;
+                if (safe_read(fn, cur, sizeof(cur)) &&
+                    match_unaligned_reader_lock_58(cur, fn, exe_base, exe_end, &disp)) {
+                    uint8_t fake[32];
+                    memset(fake, 0x90, sizeof(fake));
+                    if (which == 0) {
+                        memcpy(fake, cur, 7);
+                        fake[0] = 0x40; /* mov edi, dword ptr [rsi + disp32] */
+                    } else if (which == 1) {
+                        memcpy(fake, cur + 0x0e, 4);
+                        fake[0] = 0x44; /* lea r14d, [rdi + 1] */
+                    } else {
+                        memcpy(fake, cur + 0x31, 9);
+                        fake[1] = 0x44; /* lock cmpxchg dword ptr [rsi + disp32], r14d */
+                    }
+                    *(uint64_t *)(d + 0x08) = (uint64_t)(uintptr_t)fake - (uint64_t)off;
+                    *(uint64_t *)(d + 0x10) = (uint64_t)(uintptr_t)fake + sizeof(fake);
+                    uint32_t ret = g_cw_orig_decode_insn(dec, off, out);
+                    *(uint64_t *)(d + 0x08) = base;
+                    *(uint64_t *)(d + 0x10) = end;
+                    *(uint64_t *)(d + 0x18) = cur_start;
+                    *(uint64_t *)(d + 0x20) = cur_ptr;
+                    if (atomic_fetch_add(&g_unaligned_fix_hits, 1) < 6) {
+                        fprintf(stderr, "[cw-ca] JIT-rewrote unaligned 64b lock insn at 0x%llx (rva=0x%llx pgo=0x%x disp=0x%x -> 32b atomic)\n",
+                                (unsigned long long)pc, (unsigned long long)(pc - exe_base), pgo, disp);
+                        fflush(stderr);
+                    }
+                    return ret;
+                }
             }
-            return ret;
         }
     }
 
-    if ((pgo == 0xbdaU || pgo == 0xbdeU || pgo == 0xbe4U || pgo == 0xbe8U ||
-         pgo == 0xbaaU || pgo == 0xbaeU || pgo == 0xbb4U || pgo == 0xbb8U) &&
-        pc >= 0x140000000ULL && pc < 0x7fff00000000ULL && end > pc) {
+    if (pgo == 0xbdaU || pgo == 0xbdeU || pgo == 0xbe4U || pgo == 0xbe8U ||
+        pgo == 0xbaaU || pgo == 0xbaeU || pgo == 0xbb4U || pgo == 0xbb8U) {
         /* BlackOpsColdWar.exe Bink prefetch StreamClose:
            - Own Files: RVA 0x0c5d0bd5..0x0c5d0bee -> WaitForPrefetchSlot 0x0c5d0f90 (+0x3a3)
            - Steam:     RVA 0x0c58aba5..0x0c58abbe -> WaitForPrefetchSlot 0x0c58af60 (+0x3a3)
@@ -311,8 +479,12 @@ uint32_t cw_decode_insn_slow_c(void *dec, uint32_t off, void *out)
         int is_steam_sc = (pgo == 0xbaaU || pgo == 0xbaeU || pgo == 0xbb4U || pgo == 0xbb8U);
         uint64_t site = (pc & ~0xfffULL) + (is_steam_sc ? 0xba5ULL : 0xbd5ULL);
         const uint8_t *sc_sig = is_steam_sc ? sc_sig_steam : sc_sig_bnet;
+        uint64_t sc_len = (pgo == 0xbdeU || pgo == 0xbaeU) ? 6ULL :
+                          (pgo == 0xbe8U || pgo == 0xbb8U) ? 5ULL : 4ULL;
         uint8_t cur[26];
-        if (safe_read(site, cur, sizeof(cur)) && memcmp(cur, sc_sig, sizeof(cur)) == 0) {
+        if ((end - pc) >= sc_len && site >= exe_base && (exe_end - site) >= sizeof(cur) &&
+            safe_read(site, cur, sizeof(cur)) &&
+            memcmp(cur, sc_sig, sizeof(cur)) == 0) {
             uint8_t fake[32];
             memset(fake, 0x90, sizeof(fake));
             if (pgo == 0xbdaU || pgo == 0xbaaU) {
@@ -333,6 +505,8 @@ uint32_t cw_decode_insn_slow_c(void *dec, uint32_t off, void *out)
             uint32_t ret = g_cw_orig_decode_insn(dec, off, out);
             *(uint64_t *)(d + 0x08) = base;
             *(uint64_t *)(d + 0x10) = end;
+            *(uint64_t *)(d + 0x18) = cur_start;
+            *(uint64_t *)(d + 0x20) = cur_ptr;
             if (atomic_fetch_add(&g_stream_close_fix_hits, 1) < 8) {
                 fprintf(stderr, "[cw-ca] JIT-rewrote Bink StreamClose insn at 0x%llx (pgo=0x%x -> blocking wait)\n",
                         (unsigned long long)pc, pgo);
@@ -811,6 +985,55 @@ static void log_hex64(char *dst, uint64_t v)
         dst[i] = hx[v & 0xF];
         v >>= 4;
     }
+}
+
+static void log_align_abort(int action, uint64_t arm_pc, uint32_t insn,
+                            uint64_t far, uint32_t esr, uint64_t x86_rip,
+                            uint64_t x86_rva, const uint8_t *x86_bytes)
+{
+    static const char hx[] = "0123456789abcdef";
+    char buf[256];
+    int n = 0;
+    const char *p1 = "[cw-ca] align-abort action=";
+    while (*p1) buf[n++] = *p1++;
+    buf[n++] = hx[action & 0xF];
+    const char *p2 = " arm_pc=0x";
+    while (*p2) buf[n++] = *p2++;
+    log_hex64(buf + n, arm_pc);
+    n += 16;
+    const char *p3 = " insn=0x";
+    while (*p3) buf[n++] = *p3++;
+    for (int i = 7; i >= 0; i--) buf[n++] = hx[(insn >> (i * 4)) & 0xF];
+    const char *p4 = " far=0x";
+    while (*p4) buf[n++] = *p4++;
+    log_hex64(buf + n, far);
+    n += 16;
+    const char *p5 = " esr=0x";
+    while (*p5) buf[n++] = *p5++;
+    for (int i = 7; i >= 0; i--) buf[n++] = hx[(esr >> (i * 4)) & 0xF];
+    if (x86_rip) {
+        const char *p6 = " rip=0x";
+        while (*p6) buf[n++] = *p6++;
+        log_hex64(buf + n, x86_rip);
+        n += 16;
+        if (x86_rva) {
+            const char *p7 = " rva=0x";
+            while (*p7) buf[n++] = *p7++;
+            log_hex64(buf + n, x86_rva);
+            n += 16;
+        }
+        if (x86_bytes) {
+            const char *p8 = " bytes=";
+            while (*p8) buf[n++] = *p8++;
+            for (int i = 0; i < 16; i++) {
+                buf[n++] = hx[(x86_bytes[i] >> 4) & 0xF];
+                buf[n++] = hx[x86_bytes[i] & 0xF];
+                if (i < 15) buf[n++] = ' ';
+            }
+        }
+    }
+    buf[n++] = '\n';
+    (void)write(STDERR_FILENO, buf, (size_t)n);
 }
 
 static void log_unhandled_exc(uint32_t kind, uint32_t x86_exc, uint64_t rip, uint64_t rsp, const uint8_t *code)
@@ -1491,9 +1714,10 @@ static void my_set_gpr_state(void *ca_ctx, const void *gpr_state)
 
 static int my_framework_init(uint32_t mach_thread, void *params)
 {
-    /* Tier A (ABI-independent): Wine ARM64EC ntdll.dll is already mapped
+    /* Tier A (ABI-independent): Wine ARM64EC ntdll.dll and main EXE are mapped
        before CrossArchitecture framework_init executes. */
     try_patch_ntdll_null_ctx();
+    cw_discover_main_exe_range();
 
     if (!g_is_gptk4b4 || !params) {
         return g_orig_framework_init(mach_thread, params);
@@ -1603,9 +1827,47 @@ static int my_determine_action(uint32_t mach_thread, void *ca_ctx, void *exc_inf
     }
     uint64_t pre_acc = exc_info ? *(const uint64_t *)((const uint8_t *)exc_info + 8) : 0;
     uint64_t pre_far = exc_info ? *(const uint64_t *)((const uint8_t *)exc_info + 16) : 0;
+    uint64_t pre_arm_pc = 0;
+    uint32_t pre_esr = 0;
+    uint32_t pre_insn = 0;
+    int pre_is_align = 0;
+    if (g_debug_enabled && pre_kind == 1 && exc_info) {
+        uint64_t *ss = NULL;
+        pre_arm_pc = get_exc_arm_pc(exc_info, &ss);
+        if (ss && safe_read((uint64_t)(uintptr_t)((const uint8_t *)ss - 0x08), &pre_esr, sizeof(pre_esr)) &&
+            (pre_esr & 0xF800003FU) == 0x90000021U) {
+            pre_is_align = 1;
+            if (pre_arm_pc) (void)safe_read(pre_arm_pc, &pre_insn, sizeof(pre_insn));
+        }
+    }
     int action = g_orig_determine_action(mach_thread, ca_ctx, exc_info);
     if (action == 3 && pre_kind == 1 && pre_acc == 2) {
         fs_record_write_fault(pre_far);
+    }
+    if (pre_is_align && atomic_fetch_add(&g_align_diag_hits, 1) < 16U) {
+        uint64_t x86_rip = 0;
+        uint64_t x86_rva = 0;
+        uint8_t x86_bytes[16];
+        int have_x86_bytes = 0;
+        memset(x86_bytes, 0, sizeof(x86_bytes));
+        if ((action == 1 || action == 3) && ca_ctx && g_orig_convert_to_x86) {
+            uint8_t x86_ctx[0x480] __attribute__((aligned(16)));
+            memset(x86_ctx, 0, sizeof(x86_ctx));
+            g_orig_convert_to_x86(mach_thread, ca_ctx, exc_info, x86_ctx);
+            memcpy(&x86_rip, x86_ctx + 0x98, 8);
+            if (x86_rip >= 0x10000ULL && x86_rip < 0x7fffffffffffULL) {
+                uint64_t eb = atomic_load_explicit(&g_cw_main_exe_base, memory_order_acquire);
+                uint64_t es = atomic_load_explicit(&g_cw_main_exe_size, memory_order_relaxed);
+                if (eb && es && x86_rip >= eb && (x86_rip - eb) < es) {
+                    x86_rva = x86_rip - eb;
+                }
+                if (safe_read(x86_rip, x86_bytes, sizeof(x86_bytes))) {
+                    have_x86_bytes = 1;
+                }
+            }
+        }
+        log_align_abort(action, pre_arm_pc, pre_insn, pre_far, pre_esr,
+                        x86_rip, x86_rva, have_x86_bytes ? x86_bytes : NULL);
     }
     if (action != 1 || !exc_info || !g_orig_convert_to_x86 || !g_orig_convert_to_arm) {
         return action;
@@ -1831,6 +2093,8 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
     if (!g_ntdll_mh && strcasestr(dli.dli_fname, "ntdll.so")) {
         g_ntdll_mh = (const struct mach_header_64 *)mh;
         g_ntdll_slide = slide;
+        uint64_t p_teb = find_macho_sym(g_ntdll_mh, g_ntdll_slide, "_NtCurrentTeb");
+        if (p_teb) g_ntdll_current_teb = (ntdll_current_teb_fn)(uintptr_t)p_teb;
         try_patch_ntdll_restore_context();
     }
 
@@ -2672,7 +2936,8 @@ static void coldwar_ca_init(void)
     const char *spa = getenv("COLDWAR_CA_SP_ALIGN");
     if (spa && spa[0] == '0') g_cw_sp_align_enabled = 0;
     if (!g_ntctx_guard_enabled && !g_unwind_fix_enabled &&
-        !g_cw_sp_align_enabled && !g_fs_promote_enabled && !g_ss_enabled) {
+        !g_cw_sp_align_enabled && !g_fs_promote_enabled && !g_ss_enabled &&
+        !g_lock_fix_enabled) {
         g_fi_hooked = 1;
     }
     const char *sff = getenv("COLDWAR_CA_SHADOW_FF25");

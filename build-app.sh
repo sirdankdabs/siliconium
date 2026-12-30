@@ -416,8 +416,8 @@ LC_ALL=C grep -aFq 'BO2 pipeline profile' "$app/Contents/Resources/kit/payload/d
 native_kit="$app/Contents/Resources/kit"
 /usr/bin/python3 -I "$root/engine/native-wine-compat.py" "$native_kit"
 for resource in "$overlay" bo7-kronos.sh mw4.sh mw19.sh coldwar.sh bo6.sh iw-dx12.sh uninstall.sh \
-                tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,coldwar-crossarch,coldwar-crossarch-abi,coldwar-profile,coldwar-start,coldwar-steam,bo6-crossarch,bo6-crossarch-abi,bo6-profile,crossarch-overlay,crossarch-prefix,crossarch-controllers,crossarch-engine,dx12-common,dx12-display,sync-dxmt,steam-games,steam-mods}.sh \
-                tools/coldwar-arm64.reg tools/bo6-arm64.reg tools/iw8-defaults.py payload/iw8mod/Bots.gsc payload/iw8mod/lua_addon/ui/LUIRoot.lua \
+                tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,coldwar-crossarch,coldwar-crossarch-abi,coldwar-profile,coldwar-start,coldwar-steam,bo6-crossarch,bo6-crossarch-abi,bo6-profile,crossarch-overlay,crossarch-prefix,crossarch-controllers,crossarch-engine,dx12-common,dx12-display,sync-dxmt,steam-games,steam-mods,gamecontrollerdb}.sh \
+                tools/gamecontrollerdb.txt tools/coldwar-arm64.reg tools/bo6-arm64.reg tools/iw8-defaults.py payload/iw8mod/Bots.gsc payload/iw8mod/lua_addon/ui/LUIRoot.lua \
                 payload/steam/iw-pad32-auto.dll payload/steam/iw-pad64-auto.dll \
                 payload/steam/iw-pad-auto.exe payload/steam/pad-mapper.exe \
                 payload/mtld3d/x86_64-unix/mtld3d.so payload/iw6/iw6-focus \
@@ -538,6 +538,10 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Your games use the microphone for voice chat in multiplayer and Zombies. You can play without voice chat.</string>
   <key>NSRemovableVolumesUsageDescription</key><string>Needed so Siliconium, Steam, Battle.net and your games can read and install game libraries on external drives.</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key><true/>
+  </dict>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

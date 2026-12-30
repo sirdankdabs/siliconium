@@ -1257,13 +1257,15 @@ grep -q 'Devices\\054c/05c5' "$kit/mw4.sh"
 grep -q 'Devices\\054c/0268' "$kit/mw4.sh"
 echo 'PASS MW4 crash-handler reaping, MetalFX fallback, engine shlock/swap, launch lock, Sony Hidraw PIDs, and CurrentBuild wired'
 
-# 5. Regression guard for M1-M5+ (Apple7-Apple10+) shader & graphics Wave 2 defaults +
+# 5. Regression guard for M1-M5+ (Apple7-Apple10+) shader & graphics defaults +
 #    sil_dx12_detect_hw chip_family/has_dynamic_caching verification:
-#    - M1 (Apple7, chip_gen=1) defaults to SIL_SAMPLE_NAN_STAGE_MASK=0x100 (.snm100) when
-#      D3DM_SAMPLE_NAN_TO_ZERO=1 and eff_m4_opt=1; M2/M3/M4/M5+ leave snm=<unset>;
-#    - All chips keep coh=<unset>, pi=0, rgb32=1, rtz=1, sbm=0x100, ffn=1, MW4-native-opt;
+#    - M1-M4 (Apple7-Apple9, chip_gen=1..4) default to SIL_SAMPLE_NAN_STAGE_MASK=0x100 (.snm100)
+#      when D3DM_SAMPLE_NAN_TO_ZERO=1 and eff_m4_opt=1; M5+ (chip_gen >= 5) and chip_gen=0 leave snm=<unset>;
+#    - All chips keep HW RTZ rtz=1 (free HW RTZ on all M1-M5 per AGXCompilerCore field_7d8=1);
+#    - Hook 8 SIL_EFT_W3D_FIX=1 (.eft2) + Hook 9 SIL_FOG_SAN_FIX=1 (.fsan1) gated on eff_mw4_rt=1 & LC_UUID;
+#    - All chips keep coh=<unset>, pi=0, rgb32=1, sbm=0x100, ffn=1, MW4-native-opt;
 #    - MW4_CAP_FIX=0 exports SIL_CAP_FIX=0 (unset by default when armed, cleared on runtime opt-out);
-#    - MW4_D3DM_FAST_IR=1 and explicit RTZ/SBM/SNM/COH/YLD overrides isolate DIRHELPER_USER_DIR_SUFFIX cleanly.
+#    - MW4_D3DM_FAST_IR=1 and explicit RTZ/SBM/SNM/COH/YLD/EFT/FSAN overrides isolate DIRHELPER_USER_DIR_SUFFIX cleanly.
 /bin/bash -eu -c '
   . "'"$kit"'/tools/dx12-common.sh"
   for row in "1:Apple M1 Pro:Apple7:0" "2:Apple M2 Max:Apple8:0" "3:Apple M3 Pro:Apple9:1" "4:Apple M4 Pro:Apple9:1" "5:Apple M5 Pro:Apple10:1" "6:Apple M6 Ultra:Apple11:1"; do
@@ -1298,26 +1300,50 @@ echo 'PASS sil_dx12_detect_hw chip_family (Apple7..Apple11), has_dynamic_caching
 
 sed -n '/^  export CX_ACTIVE_GRAPHICS_BACKEND=d3dmetal$/,/^  export DIRHELPER_USER_DIR_SUFFIX=/p' "$kit/mw4.sh" > "$tmp/mw4-nan-rtz-env.sh"
 test -s "$tmp/mw4-nan-rtz-env.sh"
-mkdir -p "$tmp/nan-kit/payload/mw4"
+mkdir -p "$tmp/nan-kit/payload/mw4" \
+  "$tmp/nan-eng-ok/lib/external/D3DMetal.framework/Resources" \
+  "$tmp/nan-eng-bad/lib/external/D3DMetal.framework/Resources"
 : > "$tmp/nan-kit/payload/mw4/libmw4-runtime-arm64.dylib"
+PATH="$tmp/noclt:/usr/bin:/bin" /usr/bin/perl -e '
+  sub mkfat {
+    my ($p, $x86, $arm) = @_;
+    open my $fh, ">", $p or die $!;
+    binmode $fh;
+    print $fh pack("NN", 0xCAFEBABE, 2);
+    print $fh pack("NNNNN", 0x01000007, 3, 64, 56, 3);
+    print $fh pack("NNNNN", 0x0100000C, 0, 128, 56, 3);
+    print $fh ("\0" x 16);
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x01000007, 3, 6, 1, 24, 0, 0, 0x1B, 24, $x86);
+    print $fh ("\0" x 8);
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, 0, 0, 0x1B, 24, $arm);
+    close $fh;
+  }
+  mkfat("$ARGV[0]/nan-eng-ok/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib",
+        "FB83BFE5000000000000000000000000", "2C8A7377716C33F79B43A553F437692A");
+  mkfat("$ARGV[0]/nan-eng-bad/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib",
+        "2C8A7377716C33F79B43A553F437692A", "DEADBEEF000040008000000000000001");
+' "$tmp"
 run_mw4_shader_env() {
   local chip=$1
   shift
   PATH="$tmp/noclt:/usr/bin:/bin" env -i PATH="$tmp/noclt:/usr/bin:/bin" "$@" /bin/bash -eu -c '
     . "'"$kit"'/tools/dx12-common.sh"
-    chip_gen='"$chip"' mem_gb=16 gpu_tier=1 gptk4_ver=D3DMetal-4.0b4 mw4_ca_engine=/tmp/eng
+    chip_gen='"$chip"' mem_gb=16 gpu_tier=1 gptk4_ver=D3DMetal-4.0b4 mw4_ca_engine="${TEST_ENG:-'"$tmp/nan-eng-ok"'}"
     kit="'"$tmp/nan-kit"'" ca_mtl4=1 ca_mfx=1 ca_dlss_fg=auto
     f() {
       . "'"$tmp/mw4-nan-rtz-env.sh"'"
-      printf "nan=%s,%s pi=%s rgb32=%s rtz=%s sbm=%s ffn=%s coh=%s ov=%s snm=%s cap=%s cache=%s\n" \
+      printf "nan=%s,%s pi=%s rgb32=%s rtz=%s sbm=%s ffn=%s coh=%s ov=%s snm=%s cap=%s eft=%s fsan=%s wu=%s cache=%s\n" \
         "$D3DM_SAMPLE_NAN_TO_ZERO" "$D3DM_FLUSH_POS_INF_TO_NAN" "$D3DM_POSITION_INVARIANCE" \
         "$D3DM_SUPPORT_RGB32_TYPED_BUFFERS" "${D3DM_FORCE_RTZ_TEXWRITE-<unset>}" \
         "${SIL_BC_STAGE_MASK-<unset>}" "${SIL_IR_FLUSH_FRAG_NAN-<unset>}" "${SIL_IR_COHERENT_MASK-<unset>}" \
-        "$D3DM_EXE_OVERRIDE" "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}" "${SIL_CAP_FIX-<unset>}" "$DIRHELPER_USER_DIR_SUFFIX"
+        "$D3DM_EXE_OVERRIDE" "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}" "${SIL_CAP_FIX-<unset>}" \
+        "${SIL_EFT_W3D_FIX-<unset>}" "${SIL_FOG_SAN_FIX-<unset>}" "${MW4_WATER_UNALIAS-<unset>}" \
+        "$DIRHELPER_USER_DIR_SUFFIX"
     }
     f
   '
 }
+m0_def=$(run_mw4_shader_env 0 MW4_OS_BUILD=26C62)
 m1_def=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62)
 m2_def=$(run_mw4_shader_env 2 MW4_OS_BUILD=26C62)
 m3_def=$(run_mw4_shader_env 3 MW4_OS_BUILD=26C62)
@@ -1325,40 +1351,51 @@ m4_def=$(run_mw4_shader_env 4 MW4_OS_BUILD=26C62)
 m5_def=$(run_mw4_shader_env 5 MW4_OS_BUILD=26C62)
 m1_snm_auto=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_SAMPLE_NAN_STAGE_MASK=auto)
 m2_snm_auto=$(run_mw4_shader_env 2 MW4_OS_BUILD=26C62 MW4_SAMPLE_NAN_STAGE_MASK=auto)
+m5_snm_auto=$(run_mw4_shader_env 5 MW4_OS_BUILD=26C62 MW4_SAMPLE_NAN_STAGE_MASK=auto)
 m1_fast=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_D3DM_FAST_IR=1)
 m1_rtz0=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_D3DM_FORCE_RTZ_TEXWRITE=0)
 m1_rtz_off=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_D3DM_FORCE_RTZ_TEXWRITE=off D3DM_FORCE_RTZ_TEXWRITE=1)
 m1_snm=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_SAMPLE_NAN_STAGE_MASK=0x104)
-m2_snm_100=$(run_mw4_shader_env 2 MW4_OS_BUILD=26C62 MW4_SAMPLE_NAN_STAGE_MASK=0x100)
+m5_snm_100=$(run_mw4_shader_env 5 MW4_OS_BUILD=26C62 MW4_SAMPLE_NAN_STAGE_MASK=0x100)
 m1_snm_off=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_SAMPLE_NAN_STAGE_MASK=off SIL_SAMPLE_NAN_STAGE_MASK=0x100)
 m1_snm_dis=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_SAMPLE_NAN_STAGE_MASK=disabled)
 m1_sbm0=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_STAGE_BC=0)
 m1_cap0=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_CAP_FIX=0)
 m1_cap1=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_CAP_FIX=1)
 m1_cap_rt0=$(run_mw4_shader_env 1 MW4_OS_BUILD=26C62 MW4_RUNTIME_GUARD=0 MW4_CAP_FIX=0 SIL_CAP_FIX=0)
+m4_fsan0=$(run_mw4_shader_env 4 MW4_OS_BUILD=26C62 MW4_FOG_SAN_FIX=0)
+m4_eft0=$(run_mw4_shader_env 4 MW4_OS_BUILD=26C62 MW4_EFT_W3D_FIX=0)
+m4_bad_uuid=$(run_mw4_shader_env 4 MW4_OS_BUILD=26C62 TEST_ENG="$tmp/nan-eng-bad")
+m4_no_ir=$(run_mw4_shader_env 4 MW4_OS_BUILD=26C62 TEST_ENG="$tmp/nan-eng-missing")
 m4_yld0=$(run_mw4_shader_env 4 MW4_OS_BUILD=26C62 MW4_IR_ENABLE_YIELD=0)
 m5_coh_on=$(run_mw4_shader_env 5 MW4_OS_BUILD=26C62 MW4_IR_COHERENT_MASK=0x100)
 m5_coh_off=$(run_mw4_shader_env 5 MW4_OS_BUILD=26C62 MW4_IR_COHERENT_MASK=off SIL_IR_COHERENT_MASK=0x100)
-test "$m1_def" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
-test "$m2_def" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=<unset> cap=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
-test "$m3_def" = "$m2_def"
-test "$m4_def" = "$m2_def"
-test "$m5_def" = "$m2_def"
+test "$m0_def" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=<unset> cap=<unset> eft=1 fsan=1 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb1.rtz1.ffn1.eft2.fsan1.ovMW4nativeopt.g40b4.os26C62"
+test "$m1_def" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=<unset> eft=1 fsan=1 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.eft2.fsan1.ovMW4nativeopt.g40b4.os26C62"
+test "$m2_def" = "$m1_def"
+test "$m3_def" = "$m1_def"
+test "$m4_def" = "$m1_def"
+test "$m5_def" = "$m0_def"
 test "$m1_snm_auto" = "$m1_def"
-test "$m2_snm_auto" = "$m2_def"
-test "$m1_fast" = "nan=0,0 pi=0 rgb32=0 rtz=<unset> sbm=<unset> ffn=1 coh=<unset> ov=MW4-native-opt snm=<unset> cap=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc0.nan00.pi0.rgb0.ffn1.ovMW4nativeopt.g40b4.os26C62"
-test "$m1_rtz0" = "nan=1,1 pi=0 rgb32=1 rtz=0 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz0.ffn1.ovMW4nativeopt.g40b4.os26C62"
-test "$m1_rtz_off" = "nan=1,1 pi=0 rgb32=1 rtz=<unset> sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.ffn1.ovMW4nativeopt.g40b4.os26C62"
-test "$m1_snm" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x104 cap=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm104.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
-test "$m2_snm_100" = "$m1_def"
-test "$m1_snm_off" = "$m2_def"
-test "$m1_snm_dis" = "$m2_def"
-test "$m1_sbm0" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=<unset> ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan11.snm100.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
-test "$m1_cap0" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=0 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
-test "$m1_cap1" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=1 cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
-test "$m1_cap_rt0" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=<unset> ffn=<unset> coh=<unset> ov=gotg.exe snm=<unset> cap=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan11.pi0.rgb1.rtz1.g40b4.os26C62"
-test "$m4_yld0" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=<unset> cap=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb1.rtz1.ffn1.yld0.ovMW4nativeopt.g40b4.os26C62"
-test "$m5_coh_on" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=0x100 ov=MW4-native-opt snm=<unset> cap=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb1.rtz1.ffn1.coh100.ovMW4nativeopt.g40b4.os26C62"
-test "$m5_coh_off" = "$m2_def"
-test "$(printf '%s\n' "$m1_def" "$m2_def" "$m1_fast" "$m1_rtz0" "$m1_rtz_off" "$m1_snm" "$m1_sbm0" "$m4_yld0" "$m5_coh_on" | awk -F'cache=' '{print $2}' | sort -u | wc -l | tr -d ' ')" -eq 9
-echo 'PASS MW4 M1 snm=0x100 default (.snm100) + M2-M5+ full-stage nan=1,1 + MW4_CAP_FIX forwarding + sbm=0x100/rtz=1/rgb32=1/pi=0/ffn=1/MW4-native-opt and isolated cache tags verified'
+test "$m2_snm_auto" = "$m1_def"
+test "$m5_snm_auto" = "$m5_def"
+test "$m1_fast" = "nan=0,0 pi=0 rgb32=0 rtz=<unset> sbm=<unset> ffn=1 coh=<unset> ov=MW4-native-opt snm=<unset> cap=<unset> eft=1 fsan=1 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc0.nan00.pi0.rgb0.ffn1.eft2.fsan1.ovMW4nativeopt.g40b4.os26C62"
+test "$m1_rtz0" = "nan=1,1 pi=0 rgb32=1 rtz=0 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=<unset> eft=1 fsan=1 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz0.ffn1.eft2.fsan1.ovMW4nativeopt.g40b4.os26C62"
+test "$m1_rtz_off" = "nan=1,1 pi=0 rgb32=1 rtz=<unset> sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=<unset> eft=1 fsan=1 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.ffn1.eft2.fsan1.ovMW4nativeopt.g40b4.os26C62"
+test "$m1_snm" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x104 cap=<unset> eft=1 fsan=1 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm104.pi0.rgb1.rtz1.ffn1.eft2.fsan1.ovMW4nativeopt.g40b4.os26C62"
+test "$m5_snm_100" = "$m1_def"
+test "$m1_snm_off" = "$m0_def"
+test "$m1_snm_dis" = "$m0_def"
+test "$m1_sbm0" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=<unset> ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=<unset> eft=1 fsan=1 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan11.snm100.pi0.rgb1.rtz1.ffn1.eft2.fsan1.ovMW4nativeopt.g40b4.os26C62"
+test "$m1_cap0" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=0 eft=1 fsan=1 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.eft2.fsan1.ovMW4nativeopt.g40b4.os26C62"
+test "$m1_cap1" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=1 eft=1 fsan=1 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.eft2.fsan1.ovMW4nativeopt.g40b4.os26C62"
+test "$m1_cap_rt0" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=<unset> ffn=<unset> coh=<unset> ov=gotg.exe snm=<unset> cap=<unset> eft=<unset> fsan=<unset> wu=<unset> cache=io.siliconium.mw4.crossarch.mtl1.bc1.nan11.pi0.rgb1.rtz1.g40b4.os26C62"
+test "$m4_fsan0" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=<unset> eft=1 fsan=0 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.eft2.ovMW4nativeopt.g40b4.os26C62"
+test "$m4_eft0" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=<unset> eft=0 fsan=1 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.fsan1.ovMW4nativeopt.g40b4.os26C62"
+test "$m4_bad_uuid" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=<unset> eft=0 fsan=0 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.ovMW4nativeopt.g40b4.os26C62"
+test "$m4_no_ir" = "$m4_bad_uuid"
+test "$m4_yld0" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=<unset> ov=MW4-native-opt snm=0x100 cap=<unset> eft=1 fsan=1 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.snm100.pi0.rgb1.rtz1.ffn1.yld0.eft2.fsan1.ovMW4nativeopt.g40b4.os26C62"
+test "$m5_coh_on" = "nan=1,1 pi=0 rgb32=1 rtz=1 sbm=0x100 ffn=1 coh=0x100 ov=MW4-native-opt snm=<unset> cap=<unset> eft=1 fsan=1 wu=msaa cache=io.siliconium.mw4.crossarch.mtl1.bc1.sbm100.nan11.pi0.rgb1.rtz1.ffn1.coh100.eft2.fsan1.ovMW4nativeopt.g40b4.os26C62"
+test "$m5_coh_off" = "$m5_def"
+test "$(printf '%s\n' "$m0_def" "$m1_def" "$m1_rtz0" "$m1_fast" "$m1_rtz_off" "$m1_snm" "$m1_sbm0" "$m4_fsan0" "$m4_eft0" "$m4_bad_uuid" "$m4_yld0" "$m5_coh_on" | awk -F'cache=' '{print $2}' | sort -u | wc -l | tr -d ' ')" -eq 12
+echo 'PASS MW4 M1-M4 snm=0x100 default (.snm100) + M1-M5 HW RTZ=1 + Hook 8/9 eft2/fsan1 (fail-closed on mismatched/missing IR UUID) + MW4_CAP_FIX/MW4_WATER_UNALIAS forwarding + isolated cache tags verified'

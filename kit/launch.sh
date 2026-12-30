@@ -201,6 +201,27 @@ sil_connect_server=""
 if [ -n "${SIL_CONNECT_SERVER:-}" ] && sil_valid_connect_server "$SIL_CONNECT_SERVER"; then
   sil_connect_server=$SIL_CONNECT_SERVER
 fi
+# Validate optional Plutonium fs_game (mods/<name>) for Instant Join pre-mounted mods.
+sil_valid_fs_game() {
+  local v=${1:-} mod
+  case "$v" in
+    mods/*) mod=${v#mods/} ;;
+    *) return 1 ;;
+  esac
+  [ -n "$mod" ] && [ "${#v}" -le 160 ] || return 1
+  case "$mod" in
+    */*|*\\*|.|..|.*|*.|*' '|*$'\t'|' '*|$'\t'*|*+*|*\"*|*\;*|*:*|*\**|*\?*|*\<*|*\>*|*\|*|*'/*'*) return 1 ;;
+  esac
+  case "$v" in
+    *'//'*|*'/*'*) return 1 ;;
+  esac
+  if LC_ALL=C printf '%s' "$v" | grep -q '[[:cntrl:]]'; then return 1; fi
+  return 0
+}
+sil_fs_game=""
+if [ -n "${SIL_FS_GAME:-}" ] && sil_valid_fs_game "$SIL_FS_GAME"; then
+  sil_fs_game=$SIL_FS_GAME
+fi
 export WINEPREFIX="$home/prefix" CX_ROOT="$engine" WINESERVER="$engine/bin/wineserver"
 # Black Ops II's offline campaign had its own prefix (removed in 1.2.1;
 # `bo2c` only stops with a message now)
@@ -3957,6 +3978,7 @@ if [ "$t" = steam ]; then
   [ "$s_exe" = h2-mod.exe ] && s_argv+=(-singleplayer)
   if [ -n "${sil_connect_server:-}" ] && { [ "${s_client:-}" = cod4x ] || [ "${s_client:-}" = horizonmw ]; } \
      && [ "${cod4x_bots:-0}" != 1 ] && [ "${hmw_open_launcher:-0}" != 1 ]; then
+    [ -n "${sil_fs_game:-}" ] && s_argv+=(+set fs_game "$sil_fs_game")
     s_argv+=(+connect "$sil_connect_server")
   fi
   # Frame statistics (MVKCACHE_FPS) for the OpenGL games, which do not go
@@ -5314,6 +5336,15 @@ if [ "$t" = t5 ]; then
     set_or_add "$players/$c" com_maxfps 0
   done
   gamecfg="$players/config.cfg"; [ "$mode" = mp ] && gamecfg="$players/config_mp.cfg"
+  # Also guard an active pre-mounted mod's config (if present) so mtld3d avoids 50 s r_shaderWarming stalls.
+  if [ -n "${sil_fs_game:-}" ] && [ -d "$plutonium/storage/t5/$sil_fs_game" ]; then
+    for mod_cfg in "$plutonium/storage/t5/$sil_fs_game/config.cfg" "$plutonium/storage/t5/$sil_fs_game/config_mp.cfg"; do
+      [ -f "$mod_cfg" ] && [ ! -L "$mod_cfg" ] || continue
+      if [ "$mtld3d_active" = 1 ]; then set_or_add "$mod_cfg" r_shaderWarming 0; fi
+      if [ "$maxfps" != 0 ] && [ "${BO1_VSYNC:-0}" != 1 ]; then set_or_add "$mod_cfg" r_vsync 0; fi
+      set_or_add "$mod_cfg" com_maxfps 0
+    done
+  fi
   # DXVK reads dxvk.conf from the working directory
   dxvk="d3d9.numBackBuffers = 2"$'\n'"d3d9.maxFrameLatency = 1"$'\n'"dxvk.numCompilerThreads = $dxvk_threads"$'\n'"dxvk.numAsyncThreads = $dxvk_threads"$'\n'
   [ "$maxfps" != 0 ] && dxvk+="d3d9.maxFrameRate = $maxfps"$'\n'
@@ -5395,6 +5426,14 @@ elif [ "$t" = t4 ]; then
     if on WAW_WARM; then set_or_add "$f" r_shaderWarming 1; else set_or_add "$f" r_shaderWarming 0; fi
   done
   gamecfg="$players/profiles/\$\$\$/config.cfg"; [ "$mode" = mp ] && gamecfg="$players/profiles/\$\$\$/config_mp.cfg"
+  if [ -n "${sil_fs_game:-}" ] && [ -d "$plutonium/storage/t4/$sil_fs_game" ]; then
+    for mod_cfg in "$plutonium/storage/t4/$sil_fs_game/config.cfg" "$plutonium/storage/t4/$sil_fs_game/config_mp.cfg"; do
+      [ -f "$mod_cfg" ] && [ ! -L "$mod_cfg" ] || continue
+      set_or_add "$mod_cfg" com_maxfps 0
+      if [ "$maxfps" != 0 ] && [ "${WAW_VSYNC:-0}" != 1 ]; then set_or_add "$mod_cfg" r_vsync 0; fi
+      [ "$mtld3d_active" = 1 ] && set_or_add "$mod_cfg" r_multiGpu 1
+    done
+  fi
   dxvk="d3d9.numBackBuffers = 2"$'\n'"d3d9.maxFrameLatency = 1"$'\n'"dxvk.numCompilerThreads = $dxvk_threads"$'\n'"dxvk.numAsyncThreads = $dxvk_threads"$'\n'
   [ "$maxfps" != 0 ] && dxvk+="d3d9.maxFrameRate = $maxfps"$'\n'
   for d in "$dir" "$plutonium" "$plutonium/bin"; do [ -d "$d" ] && printf '%s' "$dxvk" > "$d/dxvk.conf"; done
@@ -5466,6 +5505,17 @@ elif [ "$t" = iw5 ]; then
   # Apple GPUs support 4x MSAA at most
   on MSAA_FIX && sed -i '' -E 's/^seta r_aaSamples "(8|16|32)"/seta r_aaSamples "4"/' "$cfg"
   gamecfg="$cfg"
+  if [ -n "${sil_fs_game:-}" ] && [ -d "$plutonium/storage/iw5/$sil_fs_game" ]; then
+    mod_cfg="$plutonium/storage/iw5/$sil_fs_game/config_mp.cfg"
+    if [ -f "$mod_cfg" ] && [ ! -L "$mod_cfg" ]; then
+      if [ "${IW5_PRELOAD:-0}" = 1 ]; then set_or_add "$mod_cfg" r_preloadShaders 1
+      else set_or_add "$mod_cfg" r_preloadShaders 0; fi
+      set_or_add "$mod_cfg" com_recommendedSet 1
+      set_or_add "$mod_cfg" com_maxfps 0
+      if [ "$maxfps" != 0 ] && [ "${IW5_VSYNC:-0}" != 1 ]; then set_or_add "$mod_cfg" r_vsync 0; fi
+      on MSAA_FIX && sed -i '' -E 's/^seta r_aaSamples "(8|16|32)"/seta r_aaSamples "4"/' "$mod_cfg"
+    fi
+  fi
 elif [ "$t" = iw4 ]; then
   # Modern Warfare 2 (IW4X): Direct3D 9 (DXVK), like Black Ops. Fullscreen at
   # the display's size with sync, 4x anti-aliasing (what Apple GPUs support),
@@ -5698,6 +5748,7 @@ if [ "$t" = iw4 ]; then
   # shellcheck disable=SC2206
   for a in ${GAME_ARGS:-}; do iw4_args+=(--game-args "$a"); done
   if [ -n "${sil_connect_server:-}" ] && [ "${iw4_bots:-0}" != 1 ]; then
+    [ -n "${sil_fs_game:-}" ] && iw4_args+=(--game-args +set --game-args fs_game --game-args "$sil_fs_game")
     iw4_args+=(--game-args +connect --game-args "$sil_connect_server")
   fi
   # IW4X's launcher verifies and updates all client/rawfiles/DLC components,
@@ -5744,7 +5795,10 @@ if [ "$t" = iw4 ]; then
     # shellcheck disable=SC2086
     iw4_offline_bots=()
     [ "${iw4_bots:-0}" = 1 ] && iw4_offline_bots=(+set fs_game mods/mp_bots)
-    [ -n "${sil_connect_server:-}" ] && [ "${iw4_bots:-0}" != 1 ] && iw4_offline_bots+=(+connect "$sil_connect_server")
+    if [ -n "${sil_connect_server:-}" ] && [ "${iw4_bots:-0}" != 1 ]; then
+      [ -n "${sil_fs_game:-}" ] && iw4_offline_bots+=(+set fs_game "$sil_fs_game")
+      iw4_offline_bots+=(+connect "$sil_connect_server")
+    fi
     if [ -n "$mtld3d_cache_file" ] || [ -n "$held_1x" ] || [ -n "$focus_pid" ] || [ "${prewarm_active:-0}" = 1 ]; then
       ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" iw4x.exe -stdout -nointro ${iw4_offline_bots[@]+"${iw4_offline_bots[@]}"} ${GAME_ARGS:-} >> "$log" 2>&1
     else
@@ -5793,7 +5847,11 @@ if [ "${4:-}" != --lan ] && [ "$mode" != declassified ]; then
     /usr/bin/python3 -I "$kit/tools/plutonium-config.py" restore-connect "$plutonium_cfg" >/dev/null 2>&1 || true
   }
   if [ -n "${sil_connect_server:-}" ]; then
-    /usr/bin/python3 -I "$kit/tools/plutonium-config.py" set-connect "$plutonium_cfg" "$pmode" "$sil_connect_server" || true
+    if [ -n "${sil_fs_game:-}" ]; then
+      /usr/bin/python3 -I "$kit/tools/plutonium-config.py" set-connect "$plutonium_cfg" "$pmode" "$sil_connect_server" --fs-game "$sil_fs_game" || true
+    else
+      /usr/bin/python3 -I "$kit/tools/plutonium-config.py" set-connect "$plutonium_cfg" "$pmode" "$sil_connect_server" || true
+    fi
     add_exit_hook pl_restore_connect
   fi
   # The launcher's URI skips game selection and hands an online session to
@@ -5850,23 +5908,25 @@ if [ "${4:-}" != --lan ] && [ "$mode" != declassified ]; then
 fi
 extra=${GAME_ARGS:-}
 [ "$t" = t6 ] && extra="${BO2_MODS:-} $extra"
-[ -n "${sil_connect_server:-}" ] && extra="$extra +connect $sil_connect_server"
+pl_lan_connect_args=()
+[ -n "${sil_fs_game:-}" ] && pl_lan_connect_args+=(+set fs_game "$sil_fs_game")
+[ -n "${sil_connect_server:-}" ] && pl_lan_connect_args+=(+connect "$sil_connect_server")
 cd "$plutonium" || exit 1
 sil_prepare_classic_qos_env
 # shellcheck disable=SC2086
 if [ "$t" = iw5 ]; then
   on SKIP_INTRO && extra="+set intro 0 $extra"
   if [ -n "$mtld3d_cache_file" ] || [ -n "$held_1x" ] || [ -n "$focus_pid" ] || [ "${prewarm_active:-0}" = 1 ]; then
-    ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +set name "${3:-Player}" -lan $extra >> "$log" 2>&1
+    ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +set name "${3:-Player}" -lan $extra ${pl_lan_connect_args[@]+"${pl_lan_connect_args[@]}"} >> "$log" 2>&1
     wait_wine_exit 'plutonium-bootstrapper-win32\.exe' 0
     exit
   fi
-  exec ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +set name "${3:-Player}" -lan $extra >> "$log" 2>&1
+  exec ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +set name "${3:-Player}" -lan $extra ${pl_lan_connect_args[@]+"${pl_lan_connect_args[@]}"} >> "$log" 2>&1
 fi
 # shellcheck disable=SC2086
 if [ -n "$mtld3d_cache_file" ] || [ -n "$held_1x" ] || [ -n "$focus_pid" ] || [ "${prewarm_active:-0}" = 1 ]; then
-  ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +name "${3:-Player}" -lan $extra >> "$log" 2>&1
+  ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +name "${3:-Player}" -lan $extra ${pl_lan_connect_args[@]+"${pl_lan_connect_args[@]}"} >> "$log" 2>&1
   wait_wine_exit 'plutonium-bootstrapper-win32\.exe' 0
   exit
 fi
-exec ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +name "${3:-Player}" -lan $extra >> "$log" 2>&1
+exec ${sil_classic_qos_env_args[@]+"${sil_classic_qos_env_args[@]}"} "$wine" bin/plutonium-bootstrapper-win32.exe "$pmode" "$winpath" +name "${3:-Player}" -lan $extra ${pl_lan_connect_args[@]+"${pl_lan_connect_args[@]}"} >> "$log" 2>&1

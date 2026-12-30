@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.7.9
+
+### Modern Warfare 4 (2026)
+
+- Fixed dark missions and Night Vision rendering pitch-black on M4 and M5 Macs under macOS 27 Metal 4.
+- Fixed black blocks on skies, horizons, fog, and fire on M3-M5 Macs.
+- Fixed water visual glitches.
+- Fixed Metal 4 freezes and crashes when switching windows or changing displays.
+
+### MWII, MWIII, Black Ops 6, Black Ops 7, Vanguard, Cold War & MW2019 / Warzone
+
+- Ported the M4/M5 dark-scene lighting fix and Metal 4 window-switch crash fix across the DX12 games.
+- Improved Metal 4 shader stability for MW2019 / Warzone and Vanguard.
+- Fixed the Black Ops Cold War main-menu freeze across more game builds.
+
+### Live Server Browser & FastDL
+
+- Added Native FastDL and Instant Join for Plutonium, IW4X, BOIII/Ezz, Horizon MW, and CoD4X (downloads missing mods and custom maps before launch and loads mods automatically).
+- Added Favorite Servers, direct Connect by IP:Port, and Mod / Map Mod badges in the server browser.
+
+### Controllers
+
+- Added automatic Nintendo Switch 2 controller support (Pro Controller 2, Joy-Con 2, and NSO GameCube via Finally the Controller Works / `switch2mac`) and universal macOS controller mappings across every game.
+
 ## 1.7.8
 
 ### Modern Warfare 4 (2026)

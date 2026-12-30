@@ -2395,6 +2395,53 @@ iw_crossarch_metal() {
   iw_eff_stage_bc=0
   iw_eff_rm=""
   iw_eff_vram_cap=""
+  if [ -n "${iw_auto_cap_fix:-}" ] && [ "${SIL_CAP_FIX:-}" = "$iw_auto_cap_fix" ]; then
+    unset SIL_CAP_FIX
+  fi
+  if [ -n "${iw_auto_eft_w3d:-}" ] && [ "${SIL_EFT_W3D_FIX:-}" = "$iw_auto_eft_w3d" ]; then
+    unset SIL_EFT_W3D_FIX
+  fi
+  iw_eff_cap_fix=0
+  iw_eff_eft_w3d=0
+  iw_auto_cap_fix=""
+  iw_auto_eft_w3d=""
+  local had_sil_cap=0 had_sil_eft=0
+  [ -n "${SIL_CAP_FIX+x}" ] && had_sil_cap=1
+  [ -n "${SIL_EFT_W3D_FIX+x}" ] && had_sil_eft=1
+  if [ -f "$m4_opt_dylib" ]; then
+    local raw_cap_fix="" raw_eft_w3d="" ir_root="${iw_ca_engine:-}"
+    raw_cap_fix=$(iw_cfg "CAP_FIX" "${SIL_CAP_FIX:-1}")
+    case "$raw_cap_fix" in
+      0|off|OFF|disabled|DISABLED) iw_eff_cap_fix=0 ;;
+      *)                           iw_eff_cap_fix=1 ;;
+    esac
+    export SIL_CAP_FIX="$iw_eff_cap_fix"
+    [ "$had_sil_cap" = "0" ] && iw_auto_cap_fix="$iw_eff_cap_fix"
+
+    if { [ -z "$ir_root" ] || [ ! -e "$ir_root/lib/external/D3DMetal.framework" ]; } &&
+       [ -n "${iw_gptk4_dir:-}" ] && [ -e "${iw_gptk4_dir}/D3DMetal.framework" ]; then
+      ir_root="$iw_gptk4_dir"
+    fi
+    if declare -F sil_dx12_ir_converter_uuid_matches >/dev/null 2>&1 &&
+       sil_dx12_ir_converter_uuid_matches "$ir_root"; then
+      raw_eft_w3d=$(iw_cfg "EFT_W3D_FIX" "${SIL_EFT_W3D_FIX:-1}")
+      case "$raw_eft_w3d" in
+        0|off|OFF|disabled|DISABLED) iw_eff_eft_w3d=0 ;;
+        *)                           iw_eff_eft_w3d=1 ;;
+      esac
+      export SIL_EFT_W3D_FIX="$iw_eff_eft_w3d"
+      [ "$had_sil_eft" = "0" ] && iw_auto_eft_w3d="$iw_eff_eft_w3d"
+    else
+      iw_eff_eft_w3d=0
+      [ "$had_sil_eft" = "0" ] && iw_auto_eft_w3d="0"
+      export SIL_EFT_W3D_FIX=0
+    fi
+  else
+    [ "$had_sil_cap" = "0" ] && iw_auto_cap_fix="0"
+    [ "$had_sil_eft" = "0" ] && iw_auto_eft_w3d="0"
+    export SIL_CAP_FIX=0
+    export SIL_EFT_W3D_FIX=0
+  fi
   if [ "$has_m4opt" = "1" ]; then
     raw_stage_bc=$(iw_cfg "STAGE_BC" "${SIL_STAGE_BC:-1}")
     if [ "$D3DM_BOUNDS_CHECK" != "0" ] && [ "$raw_stage_bc" != "0" ]; then
@@ -2517,6 +2564,9 @@ iw_crossarch_metal() {
   case "${SIL_IR_REDUCE_SINCOS:-}" in
     0|1) cache_suffix="${cache_suffix}.rs${SIL_IR_REDUCE_SINCOS}" ;;
   esac
+  if [ "${iw_eff_eft_w3d:-0}" = "1" ]; then
+    cache_suffix="${cache_suffix}.eft1"
+  fi
   if [ "${iw_eff_skip_tess:-0}" = "1" ]; then
     cache_suffix="${cache_suffix}.stess1"
   fi
@@ -3204,7 +3254,10 @@ iw_launch_crossarch() {
       ;;
   esac
   local m4opt_def=1
-  if [ "$(iw_cfg "METAL4_OPT" "${SIL_METAL4_OPT:-$m4opt_def}")" != "0" ] && [ "${SIL_METAL4_OPT:-1}" != "0" ] && [ -f "$m4_opt_dylib" ]; then
+  if [ -f "$m4_opt_dylib" ] && {
+       { [ "$(iw_cfg "METAL4_OPT" "${SIL_METAL4_OPT:-$m4opt_def}")" != "0" ] && [ "${SIL_METAL4_OPT:-1}" != "0" ]; } ||
+       [ "${iw_eff_cap_fix:-0}" = "1" ] || [ "${iw_eff_eft_w3d:-0}" = "1" ];
+     }; then
     use_m4opt=1
     iw_dyld="${iw_dyld:+${iw_dyld}:}$m4_opt_dylib"
   fi
@@ -3219,7 +3272,7 @@ iw_launch_crossarch() {
   local gptk4_ver mtl_ver=3
   gptk4_ver=$(iw_gptk4_version)
   [ "$D3DM_MTL4" = "1" ] && mtl_ver=4
-  printf '%s\n' "--- $(date) ${game_title} [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] mode=${iw_mode} dir=$iw_dir exe=${iw_exe_rel} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p driver=${drv_name:-none} msync=${WINEMSYNC} esync=${WINEESYNC} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} stage_bc=${iw_eff_stage_bc} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} snm=${SIL_SAMPLE_NAN_STAGE_MASK:-off} ffn=${SIL_IR_FLUSH_FRAG_NAN:-off} coh=${SIL_IR_COHERENT_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-def} rtz=${D3DM_FORCE_RTZ_TEXWRITE:-def} ov=${D3DM_EXE_OVERRIDE} vram_cap=${iw_eff_vram_cap:-off} rm=${iw_eff_rm:-off} fg=${iw_eff_dlss_fg:-0} drawables=${WINE_METAL_MAX_DRAWABLES} ca_nop=${use_ca_nop} ca_abi=${ca_abi:-none} drv_host=${iw_sc_drv_host} rwx_elide=${eff_rwx_elide} ntqit=${eff_ntqit_fast} sysfast=${eff_syscall_fast} keyguard=${eff_async_key_guard} fsprom=${eff_fs_promote} crt=${eff_arm64_crt} novk=${eff_skip_vulkan} noxess=${eff_skip_xess} ov_nodx12=${eff_overlay_nodx12} ov_off=${eff_disable_overlay} bink=${eff_bink} oodle=${eff_oodle} stess=${eff_skip_tess} reflex=${use_reflex} tap=${eff_reflex_metal_tap:-def} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} mic=${eff_mic} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$iw_log"
+  printf '%s\n' "--- $(date) ${game_title} [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] mode=${iw_mode} dir=$iw_dir exe=${iw_exe_rel} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p driver=${drv_name:-none} msync=${WINEMSYNC} esync=${WINEESYNC} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} stage_bc=${iw_eff_stage_bc} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} snm=${SIL_SAMPLE_NAN_STAGE_MASK:-off} ffn=${SIL_IR_FLUSH_FRAG_NAN:-off} coh=${SIL_IR_COHERENT_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-def} rtz=${D3DM_FORCE_RTZ_TEXWRITE:-def} ov=${D3DM_EXE_OVERRIDE} vram_cap=${iw_eff_vram_cap:-off} rm=${iw_eff_rm:-off} fg=${iw_eff_dlss_fg:-0} drawables=${WINE_METAL_MAX_DRAWABLES} ca_nop=${use_ca_nop} ca_abi=${ca_abi:-none} drv_host=${iw_sc_drv_host} rwx_elide=${eff_rwx_elide} ntqit=${eff_ntqit_fast} sysfast=${eff_syscall_fast} keyguard=${eff_async_key_guard} fsprom=${eff_fs_promote} crt=${eff_arm64_crt} novk=${eff_skip_vulkan} noxess=${eff_skip_xess} ov_nodx12=${eff_overlay_nodx12} ov_off=${eff_disable_overlay} bink=${eff_bink} oodle=${eff_oodle} stess=${eff_skip_tess} reflex=${use_reflex} tap=${eff_reflex_metal_tap:-def} ds=${use_ds} sc=${use_sc} m4opt=${use_m4opt} cap=${iw_eff_cap_fix:-0} eft=${iw_eff_eft_w3d:-0} mic=${eff_mic} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$iw_log"
   printf 'session log: %s\n' "$session_log" >> "$iw_log"
   local req_eng
   req_eng=$(iw_cfg "ENGINE" "auto")

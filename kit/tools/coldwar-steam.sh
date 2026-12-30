@@ -11,6 +11,7 @@ coldwar_run_steam_sh() {
       -u WINEARCH -u WINEESYNC -u WINEMSYNC -u DYLD_INSERT_LIBRARIES -u CX_ROOT \
       -u D3DM_MTL4 -u D3DM_EXE_OVERRIDE -u D3DM_ENABLE_METALFX -u DIRHELPER_USER_DIR_SUFFIX \
       -u SIL_BC_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB -u SIL_IR_FLUSH_FRAG_NAN \
+      -u SIL_CAP_FIX -u SIL_EFT_W3D_FIX \
       -u SteamAppId -u SteamGameId -u SteamOverlayDisableDX12 \
       ${host_user:+"USER=$host_user"} \
       /bin/bash "$kit/steam.sh" "$@"
@@ -840,7 +841,7 @@ coldwar_steam_start() {   # <wine_bin> <steam_log> [game_log]
             D3DM_POSITION_INVARIANCE D3DM_SUPPORT_RGB32_TYPED_BUFFERS \
             D3DM_FORCE_RTZ_TEXWRITE DIRHELPER_USER_DIR_SUFFIX SIL_BC_STAGE_MASK \
             SIL_SAMPLE_NAN_STAGE_MASK SIL_MTLFX_REACTIVE_MODE \
-            SIL_VRAM_BUDGET_MB SIL_IR_FLUSH_FRAG_NAN \
+            SIL_VRAM_BUDGET_MB SIL_IR_FLUSH_FRAG_NAN SIL_CAP_FIX SIL_EFT_W3D_FIX \
             SteamAppId SteamGameId SteamOverlayDisableDX12
       export WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=;d3d11=b;dxgi=b"
       export WINEDEBUG="-all,+err"
@@ -1000,7 +1001,7 @@ coldwar_steam_shutdown() {   # <wine_bin> <target_prefix>
           D3DM_MTL4 D3DM_EXE_OVERRIDE D3DM_ENABLE_METALFX D3DM_SUPPORT_DXR \
           D3DM_FORCE_RTZ_TEXWRITE DIRHELPER_USER_DIR_SUFFIX SIL_BC_STAGE_MASK \
           SIL_SAMPLE_NAN_STAGE_MASK SIL_MTLFX_REACTIVE_MODE \
-          SIL_VRAM_BUDGET_MB SIL_IR_FLUSH_FRAG_NAN \
+          SIL_VRAM_BUDGET_MB SIL_IR_FLUSH_FRAG_NAN SIL_CAP_FIX SIL_EFT_W3D_FIX \
           SteamAppId SteamGameId SteamOverlayDisableDX12
     local suser=""
     if declare -F coldwar_steam_detect_user >/dev/null 2>&1; then

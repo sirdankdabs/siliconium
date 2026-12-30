@@ -162,6 +162,10 @@ struct RootView: View {
                 BluetoothPreLaunchSheet(prompt: prompt)
                     .environmentObject(state)
             }
+            .sheet(isPresented: $state.showPlutoniumFastDLSheet) {
+                PlutoniumFastDLSheet()
+                    .environmentObject(state)
+            }
             // Resolution, refresh rate, HiDPI or a display connected: read it
             // again once the change has settled (macOS sends several of these)
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
@@ -725,14 +729,35 @@ struct GameDetail: View {
                         .lineLimit(2).minimumScaleFactor(0.88)
                         .accessibilityAddTraits(.isHeader)
                     if game == .plutonium, let rev = state.plutoniumRevision {
-                        Text(verbatim: "r\(rev)")
-                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.85))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(.white.opacity(0.12), in: Capsule())
-                            .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.5))
-                            .help("Installed Plutonium revision")
+                        let accent = game.tileColors[0]
+                        HStack(spacing: 5.5) {
+                            Circle()
+                                .fill(accent)
+                                .frame(width: 5.5, height: 5.5)
+                            Text(verbatim: "r\(rev)")
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.92))
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(height: 22)
+                        .background(
+                            Capsule()
+                                .fill(.white.opacity(0.08))
+                                .overlay(Capsule().fill(accent.opacity(0.14)))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [accent.opacity(0.45), .white.opacity(0.16)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 0.75
+                                )
+                        )
+                        .offset(y: 2.5)
+                        .help("Installed Plutonium revision (r\(rev))")
                     }
                 }
                 Text(headerSubtitle)

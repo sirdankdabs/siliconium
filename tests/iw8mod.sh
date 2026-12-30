@@ -1113,13 +1113,14 @@ int main(int argc, char **argv) {
     if (f) {
         fprintf(f, "wine:");
         for (int i = 1; i < argc; i++) fprintf(f, "%s%s", i > 1 ? " " : "", argv[i]);
-        fprintf(f, "|dbg=%s|mic=%s|bink=%s|bsync=%s|sbc=%s|sbm=%s|coh=%s|rm=%s|bll=%s|vram=%s|m4exe=%s|draw=%s|ov=%s|dyld=%s\n",
+        fprintf(f, "|dbg=%s|mic=%s|bink=%s|bsync=%s|sbc=%s|sbm=%s|coh=%s|rm=%s|bll=%s|vram=%s|m4exe=%s|draw=%s|ov=%s|cap=%s|eft=%s|dyld=%s\n",
                 ge("WINEDEBUG"), ge("IW8MOD_MIC_CAPTURE"), ge("MW19_BINK_FIX"),
                 ge("MW19_BINK_SYNC_ONLY"), ge("SIL_STAGE_BC"), ge("SIL_BC_STAGE_MASK"),
                 ge("SIL_IR_COHERENT_MASK"), ge("SIL_MTLFX_REACTIVE_MODE"),
                 ge("SIL_REFLEX_BOOST_ON_LL"), ge("SIL_VRAM_BUDGET_MB"),
                 ge("SIL_METAL4_OPT_EXE"), ge("WINE_METAL_MAX_DRAWABLES"),
-                ge("WINEDLLOVERRIDES"), ge("DYLD_INSERT_LIBRARIES"));
+                ge("WINEDLLOVERRIDES"), ge("SIL_CAP_FIX"), ge("SIL_EFT_W3D_FIX"),
+                ge("DYLD_INSERT_LIBRARIES"));
         fclose(f);
     }
     if (argc > 1 && strcmp(argv[1], "wineboot") == 0) {
@@ -1201,5 +1202,73 @@ EOF
   echo "$ffn_line" | grep -Fq 'libdx12-metal4-opt-arm64.dylib'
   grep -Fq 'm4opt=1 ' "$e2e_home/logs/iw8mod.log"
   grep -Fq 'cache=io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.ffn1.os26C62' "$e2e_home/logs/iw8mod.log"
+
+  # Verify Hook 7 (SIL_CAP_FIX) + Fix A (SIL_EFT_W3D_FIX + .eft1) with matching GPTK 4.0b4 UUID,
+  # IW8MOD_METAL4_OPT=0 independence, mismatched UUID fail-closed, and all-off omission of m4opt dylib.
+  /usr/bin/perl -e '
+    use File::Path qw(make_path);
+    my ($p, $x86, $arm) = @ARGV;
+    (my $d = $p) =~ s{/[^/]+$}{};
+    make_path($d);
+    open my $fh, ">", $p or die $!;
+    binmode $fh;
+    print $fh pack("NN", 0xCAFEBABE, 2);
+    print $fh pack("NNNNN", 0x01000007, 3, 64, 56, 3);
+    print $fh pack("NNNNN", 0x0100000C, 0, 128, 56, 3);
+    print $fh ("\0" x 16);
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x01000007, 3, 6, 1, 24, 0, 0, 0x1B, 24, $x86);
+    print $fh ("\0" x 8);
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, 0, 0, 0x1B, 24, $arm);
+    close $fh;
+  ' "$e2e_gptk/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" \
+    "FB83BFE5000000000000000000000000" "2C8A7377716C33F79B43A553F437692A"
+  ln -sfn Versions/A/Resources "$e2e_gptk/D3DMetal.framework/Resources"
+  ln -sfn "$e2e_gptk/D3DMetal.framework" "$e2e_eng/lib/external/D3DMetal.framework"
+  : > "$SIL_E2E_LOG"
+  : > "$e2e_home/logs/iw8mod.log"
+  IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3 IW8MOD_OS_BUILD=26C62 IW8MOD_METAL4_OPT=0 \
+    IW8MOD_DISPLAY_MODE=0 SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
+    sil_iw8_crossarch_play
+  eft_line=$(grep -F 'wine:C:\iw8mod\ModernWarfare.exe ' "$SIL_E2E_LOG" | head -n1)
+  echo "$eft_line" | grep -Fq '|cap=1|eft=1|'
+  echo "$eft_line" | grep -Fq 'libdx12-metal4-opt-arm64.dylib'
+  grep -Fq 'cap=1 eft=1 ' "$e2e_home/logs/iw8mod.log"
+  grep -Fq 'cache=io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.eft1.os26C62' "$e2e_home/logs/iw8mod.log"
+
+  # All-off omits libdx12-metal4-opt-arm64.dylib completely
+  : > "$SIL_E2E_LOG"
+  : > "$e2e_home/logs/iw8mod.log"
+  IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3 IW8MOD_OS_BUILD=26C62 \
+    IW8MOD_METAL4_OPT=0 IW8MOD_CAP_FIX=0 IW8MOD_EFT_W3D_FIX=0 \
+    IW8MOD_DISPLAY_MODE=0 SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
+    sil_iw8_crossarch_play
+  alloff_line=$(grep -F 'wine:C:\iw8mod\ModernWarfare.exe ' "$SIL_E2E_LOG" | head -n1)
+  echo "$alloff_line" | grep -Fq '|cap=0|eft=0|'
+  ! echo "$alloff_line" | grep -Fq 'libdx12-metal4-opt-arm64.dylib'
+  grep -Fq 'cache=io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.os26C62' "$e2e_home/logs/iw8mod.log"
+
+  # Mismatched UUID fails closed to eft=0 and omits .eft1 even with IW8MOD_EFT_W3D_FIX=1
+  /usr/bin/perl -e '
+    my ($p, $x86, $arm) = @ARGV;
+    open my $fh, ">", $p or die $!;
+    binmode $fh;
+    print $fh pack("NN", 0xCAFEBABE, 2);
+    print $fh pack("NNNNN", 0x01000007, 3, 64, 56, 3);
+    print $fh pack("NNNNN", 0x0100000C, 0, 128, 56, 3);
+    print $fh ("\0" x 16);
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x01000007, 3, 6, 1, 24, 0, 0, 0x1B, 24, $x86);
+    print $fh ("\0" x 8);
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, 0, 0, 0x1B, 24, $arm);
+    close $fh;
+  ' "$e2e_gptk/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" \
+    "2C8A7377716C33F79B43A553F437692A" "DEADBEEF000040008000000000000001"
+  : > "$SIL_E2E_LOG"
+  : > "$e2e_home/logs/iw8mod.log"
+  IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3 IW8MOD_OS_BUILD=26C62 IW8MOD_EFT_W3D_FIX=1 \
+    IW8MOD_DISPLAY_MODE=0 SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
+    sil_iw8_crossarch_play
+  bad_line=$(grep -F 'wine:C:\iw8mod\ModernWarfare.exe ' "$SIL_E2E_LOG" | head -n1)
+  echo "$bad_line" | grep -Fq '|cap=1|eft=0|'
+  grep -Fq 'cache=io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.sbm100.coh100.os26C62' "$e2e_home/logs/iw8mod.log"
 )
-echo 'PASS IW8-Mod 1.44 end-to-end CrossArch launch (Direct scanout, mic=0, bink=1, sbm=0x100+coh=0x100+rm=0+bll=1+vram=6144, rc=5 retry, quiet msync, lock cleanup)'
+echo 'PASS IW8-Mod 1.44 end-to-end CrossArch launch (Direct scanout, mic=0, bink=1, sbm=0x100+coh=0x100+rm=0+bll=1+vram=6144, Hook 7 CAP_FIX + Fix A EFT_W3D_FIX/.eft1, rc=5 retry, quiet msync, lock cleanup)'

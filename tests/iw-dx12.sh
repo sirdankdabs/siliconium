@@ -160,7 +160,7 @@ if [ "${1:-}" = "regedit" ] && [ -n "${2:-}" ]; then
   reg_rel="${reg_rel//\\//}"
   [ -f "$WINEPREFIX/drive_c/$reg_rel" ] && cp "$WINEPREFIX/drive_c/$reg_rel" "$WINEPREFIX/drive_c/last-reg.snap" 2>/dev/null || true
 fi
-printf 'WINE|pfx=%s|cwd=%s|dyld=%s|ca_exe=%s|ca_abi=%s|drv_host=%s|rwx_elide=%s|ntqit=%s|sysfast=%s|keyguard=%s|fsprom=%s|sfg=%s|sig1=%s|tap=%s|bink=%s|stess=%s|dopt=%s|ov_nodx12=%s|mvk_log=%s|exe_ov=%s|nan=%s,%s|ffn=%s|uat=%s|rsc=%s|snm=%s|srm=%s|ros_nop_exe=%s|winedebug=%s|msync=%s|esync=%s|drawables=%s|vram=%s|fake_vram=%s|mtl_cache=%s|jit_depth=%s|reflex_jit=%s|coh=%s|rgb32=%s|rtz=%s|dllov=%s|reflex_app=%s|reflex_exe=%s|ds_exe=%s|sc_exe=%s|m4opt_exe=%s|iw8_abi=%s|avx=%s|teb16k=%s|oodle=%s|cache=%s|args=%s\n' \
+printf 'WINE|pfx=%s|cwd=%s|dyld=%s|ca_exe=%s|ca_abi=%s|drv_host=%s|rwx_elide=%s|ntqit=%s|sysfast=%s|keyguard=%s|fsprom=%s|sfg=%s|sig1=%s|tap=%s|bink=%s|stess=%s|dopt=%s|ov_nodx12=%s|mvk_log=%s|exe_ov=%s|nan=%s,%s|ffn=%s|uat=%s|rsc=%s|snm=%s|srm=%s|ros_nop_exe=%s|winedebug=%s|msync=%s|esync=%s|drawables=%s|vram=%s|fake_vram=%s|mtl_cache=%s|jit_depth=%s|reflex_jit=%s|coh=%s|rgb32=%s|rtz=%s|dllov=%s|reflex_app=%s|reflex_exe=%s|ds_exe=%s|sc_exe=%s|m4opt_exe=%s|iw8_abi=%s|avx=%s|teb16k=%s|oodle=%s|cap_fix=%s|eft_fix=%s|cache=%s|args=%s\n' \
   "${WINEPREFIX:-}" "$cwd" "${STUB_DYLD_SEEN:-}" "${SIL_CROSSARCH_EXE-<unset>}" \
   "${SIL_CROSSARCH_ABI-<unset>}" "${SIL_CROSSARCH_DRV_HOST-<unset>}" \
   "${SIL_CROSSARCH_RWX_ELIDE-<unset>}" "${SIL_NTQIT_FAST-<unset>}" \
@@ -187,6 +187,7 @@ printf 'WINE|pfx=%s|cwd=%s|dyld=%s|ca_exe=%s|ca_abi=%s|drv_host=%s|rwx_elide=%s|
   "${SIL_METAL4_OPT_EXE-<unset>}" "${SIL_IW8_CA_ABI-<unset>}" \
   "${ROSETTA_ADVERTISE_AVX-<unset>}" "${SIL_TEB_16K-<unset>}" \
   "${SIL_OODLE_JIT-<unset>}" \
+  "${SIL_CAP_FIX-<unset>}" "${SIL_EFT_W3D_FIX-<unset>}" \
   "${DIRHELPER_USER_DIR_SUFFIX:-}" "$*" >> "$TEST_EVENTS"
 case "${1:-}" in
   wineboot)
@@ -752,15 +753,28 @@ PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_OS_BUILD
     cat "$tmp/mwii_nom4.out"; fail "MWII_METAL4_OPT=0 opt-out launch failed"
   }
 mwii_nom4_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1 || true)
-if echo "$mwii_nom4_line" | grep -q 'libdx12-metal4-opt-arm64\.dylib'; then
-  fail "MWII_METAL4_OPT=0 opt-out still loaded libdx12-metal4-opt-arm64.dylib: $mwii_nom4_line"
-fi
+# MWII_METAL4_OPT=0 disables Hooks 1-5 while keeping SIL_CAP_FIX=1 armed via libdx12-metal4-opt-arm64.dylib
+echo "$mwii_nom4_line" | grep -Fq 'libdx12-metal4-opt-arm64.dylib' || \
+  fail "MWII_METAL4_OPT=0 must still load libdx12-metal4-opt-arm64.dylib for SIL_CAP_FIX=1: $mwii_nom4_line"
+echo "$mwii_nom4_line" | grep -Fq "cap_fix=1|eft_fix=0|" || \
+  fail "MWII_METAL4_OPT=0 without converter UUID should export cap_fix=1 eft_fix=0: $mwii_nom4_line"
 echo "$mwii_nom4_line" | grep -Fq "exe_ov=gotg.exe|nan=1,1|ffn=<unset>|uat=<unset>|rsc=<unset>|snm=<unset>|srm=<unset>|" || \
   fail "MWII_METAL4_OPT=0 did not fail closed cleanly: $mwii_nom4_line"
 echo "$mwii_nom4_line" | grep -Fq "rgb32=1|rtz=1|" || fail "MWII_METAL4_OPT=0 did not preserve rgb32=1 rtz=1: $mwii_nom4_line"
 echo "$mwii_nom4_line" | grep -Fq "vram=<unset>|fake_vram=<unset>|" || fail "MWII_METAL4_OPT=0 did not unset VRAM cap: $mwii_nom4_line"
 echo "$mwii_nom4_line" | grep -Fq "cache=io.siliconium.mwii.crossarch.mtl1.bc1.nan11.rgb1.rtz1.g40b4.os26C62|" || \
   fail "MWII_METAL4_OPT=0 did not isolate gotg.exe + nan11 + rgb1 + rtz1 cache suffix: $mwii_nom4_line"
+: > "$events"
+PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_OS_BUILD="26C62" MWII_SC_POLL_DELAY=0.01 \
+  MWII_METAL4_OPT=0 MWII_CAP_FIX=0 MWII_EFT_W3D_FIX=0 /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_nom4_all0.out" 2>&1 || {
+    cat "$tmp/mwii_nom4_all0.out"; fail "MWII_METAL4_OPT=0 CAP_FIX=0 EFT_W3D_FIX=0 launch failed"
+  }
+mwii_nom4_all0_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1 || true)
+if echo "$mwii_nom4_all0_line" | grep -q 'libdx12-metal4-opt-arm64\.dylib'; then
+  fail "MWII_METAL4_OPT=0 + CAP_FIX=0 + EFT_W3D_FIX=0 still loaded libdx12-metal4-opt-arm64.dylib: $mwii_nom4_all0_line"
+fi
+echo "$mwii_nom4_all0_line" | grep -Fq "cap_fix=0|eft_fix=0|" || \
+  fail "MWII_CAP_FIX=0 MWII_EFT_W3D_FIX=0 did not export 0/0: $mwii_nom4_all0_line"
 if echo "$mwii_line" | grep -q 'libmw19-'; then
   fail "MW2019-specific dylib leaked into MWII: $mwii_line"
 fi
@@ -1788,5 +1802,161 @@ SC_EOF
 } > "$sc_test"
 /bin/bash "$sc_test" "$tmp/sc-unit" || fail "iw_sync_shadercache / 16 GB MWII VRAM unit tests failed"
 pass "negative validations, hung CrossArch abort watcher, iw_sync_shadercache & 16 GB MWII VRAM profile, and launch.sh stop dispatch verified for mwii/mwiii/vanguard"
+
+# 7. Verify Hook 7 (SIL_CAP_FIX) + Fix A (SIL_EFT_W3D_FIX + .eft1) & zero-CLT arm64 LC_UUID preflight
+#    across MWII, MWIII, and Vanguard (matching FAT32/FAT64/thin/host UUID, mismatched/malformed/missing
+#    fail-closed, *_METAL4_OPT=0 independence, opt-outs, and preserved RTZ/NaN/Vanguard defaults).
+make_fake_ir_fat() {   # <dest_path> <x86_uuid_hex32> <arm64_uuid_hex32> [arm64_off] [arm64_size]
+  mkdir -p "$(dirname "$1")"
+  /usr/bin/perl -e '
+    my ($p, $x86, $arm, $aoff, $asz) = @ARGV;
+    $aoff = 128 unless defined $aoff && $aoff ne "";
+    $asz  = 56  unless defined $asz  && $asz  ne "";
+    open my $fh, ">", $p or die $!;
+    binmode $fh;
+    print $fh pack("NN", 0xCAFEBABE, 2);
+    print $fh pack("NNNNN", 0x01000007, 3, 64, 56, 3);
+    print $fh pack("NNNNN", 0x0100000C, 0, $aoff, $asz, 3);
+    print $fh ("\0" x 16);
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x01000007, 3, 6, 1, 24, 0, 0, 0x1B, 24, $x86);
+    print $fh ("\0" x 8);
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, 0, 0, 0x1B, 24, $arm);
+    close $fh;
+  ' "$1" "$2" "$3" "${4:-}" "${5:-}"
+}
+make_fake_ir_fat64() {   # <dest_path> <x86_uuid_hex32> <arm64_uuid_hex32> [arm64_size_hex16]
+  mkdir -p "$(dirname "$1")"
+  /usr/bin/perl -e '
+    my ($p, $x86, $arm, $asz_hex) = @ARGV;
+    $asz_hex = "0000000000000038" unless defined $asz_hex && $asz_hex ne "";
+    open my $fh, ">", $p or die $!;
+    binmode $fh;
+    print $fh pack("NN", 0xCAFEBABF, 2);
+    print $fh pack("NNQ>Q>NN", 0x01000007, 3, 80, 56, 3, 0);
+    print $fh pack("NNQ>H16NN", 0x0100000C, 0, 144, $asz_hex, 3, 0);
+    print $fh ("\0" x 8);
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x01000007, 3, 6, 1, 24, 0, 0, 0x1B, 24, $x86);
+    print $fh ("\0" x 8);
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, 0, 0, 0x1B, 24, $arm);
+    close $fh;
+  ' "$1" "$2" "$3" "${4:-}"
+}
+make_fake_ir_thin() {   # <dest_path> <arm64_uuid_hex32>
+  mkdir -p "$(dirname "$1")"
+  /usr/bin/perl -e '
+    my ($p, $arm) = @ARGV;
+    open my $fh, ">", $p or die $!;
+    binmode $fh;
+    print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, 0, 0, 0x1B, 24, $arm);
+    close $fh;
+  ' "$1" "$2"
+}
+
+# 7a. Direct unit verification of sil_dx12_ir_converter_uuid_matches across FAT32/FAT64/thin/malformed/host
+(
+  . "$kit/tools/dx12-common.sh"
+  u_root="$tmp/uuid-unit"
+  make_fake_ir_fat "$u_root/fat32/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+    "FB83BFE5000000000000000000000000" "2C8A7377716C33F79B43A553F437692A"
+  make_fake_ir_fat64 "$u_root/fat64/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" \
+    "FB83BFE5000000000000000000000000" "2C8A7377716C33F79B43A553F437692A"
+  make_fake_ir_thin "$u_root/thin/Resources/libmetalirconverter.dylib" \
+    "2C8A7377716C33F79B43A553F437692A"
+  make_fake_ir_fat "$u_root/bad/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+    "2C8A7377716C33F79B43A553F437692A" "DEADBEEF000040008000000000000001"
+  make_fake_ir_fat "$u_root/trunc/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+    "FB83BFE5000000000000000000000000" "2C8A7377716C33F79B43A553F437692A" 128 40
+  make_fake_ir_fat "$u_root/oob/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+    "FB83BFE5000000000000000000000000" "2C8A7377716C33F79B43A553F437692A" 128 9999
+  make_fake_ir_fat "$u_root/tiny/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+    "FB83BFE5000000000000000000000000" "2C8A7377716C33F79B43A553F437692A" 128 16
+  make_fake_ir_fat "$u_root/overlap/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+    "FB83BFE5000000000000000000000000" "2C8A7377716C33F79B43A553F437692A" 8 56
+  make_fake_ir_fat64 "$u_root/fat64-oob/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+    "FB83BFE5000000000000000000000000" "2C8A7377716C33F79B43A553F437692A" "FFFFFFFFFFFFFFFF"
+  mkdir -p "$u_root/corrupt/lib/external/D3DMetal.framework/Resources" "$u_root/missing"
+  printf 'not-a-macho' > "$u_root/corrupt/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib"
+
+  sil_dx12_ir_converter_uuid_matches "$u_root/fat32" || exit 1
+  sil_dx12_ir_converter_uuid_matches "$u_root/fat64" || exit 1
+  sil_dx12_ir_converter_uuid_matches "$u_root/thin" || exit 1
+  sil_dx12_ir_converter_uuid_matches "$u_root/thin/Resources/libmetalirconverter.dylib" || exit 1
+  for bad_p in bad trunc oob tiny overlap fat64-oob corrupt missing; do
+    if sil_dx12_ir_converter_uuid_matches "$u_root/$bad_p"; then
+      echo "FAIL: malformed/bad converter $bad_p matched UUID!" >&2; exit 1
+    fi
+  done
+  host_ir="$HOME/Library/Application Support/Siliconium/cache/gptk4/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+  if [ -f "$host_ir" ]; then
+    sil_dx12_ir_converter_uuid_matches "$host_ir" || { echo "FAIL: host GPTK 4.0b4 converter did not match UUID" >&2; exit 1; }
+  fi
+) || fail "sil_dx12_ir_converter_uuid_matches unit checks failed"
+
+# 7b. End-to-end MWII, MWIII, and Vanguard launches with matching GPTK 4.0b4 converter UUID
+gptk_ir="$gptk/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+make_fake_ir_fat "$gptk_ir" "FB83BFE5000000000000000000000000" "2C8A7377716C33F79B43A553F437692A"
+ln -sfn Versions/A/Resources "$gptk/D3DMetal.framework/Resources"
+
+# MWII with matching UUID -> cap_fix=1 eft_fix=1 + .eft1 (and RTZ=1/RGB32=1/NaN=1,1 unchanged)
+: > "$events"
+PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_OS_BUILD="26C62" MWII_SC_POLL_DELAY=0.01 \
+  /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_eft1.out" 2>&1 || { cat "$tmp/mwii_eft1.out"; fail "MWII EFT launch failed"; }
+mwii_eft_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1 || true)
+echo "$mwii_eft_line" | grep -Fq "cap_fix=1|eft_fix=1|" || fail "MWII matching UUID did not export cap_fix=1 eft_fix=1: $mwii_eft_line"
+echo "$mwii_eft_line" | grep -Fq "rgb32=1|rtz=1|" || fail "MWII matching UUID altered rgb32/rtz: $mwii_eft_line"
+echo "$mwii_eft_line" | grep -Fq ".rgb1.rtz1.ffn1.eft1.ovMWIInativeopt_" || fail "MWII matching UUID missing .eft1 cache tag: $mwii_eft_line"
+
+# MWII with MWII_METAL4_OPT=0 + matching UUID -> STILL loads libdx12-metal4-opt-arm64.dylib with cap_fix=1 eft_fix=1 + .eft1, fails closed to gotg.exe
+: > "$events"
+PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_OS_BUILD="26C62" MWII_SC_POLL_DELAY=0.01 \
+  MWII_METAL4_OPT=0 /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_nom4_eft1.out" 2>&1 || { cat "$tmp/mwii_nom4_eft1.out"; fail "MWII_METAL4_OPT=0 EFT launch failed"; }
+mwii_nom4_eft_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1 || true)
+echo "$mwii_nom4_eft_line" | grep -Fq 'libdx12-metal4-opt-arm64.dylib' || fail "MWII_METAL4_OPT=0 + UUID dropped libdx12-metal4-opt-arm64.dylib: $mwii_nom4_eft_line"
+echo "$mwii_nom4_eft_line" | grep -Fq "exe_ov=gotg.exe|nan=1,1|ffn=<unset>|" || fail "MWII_METAL4_OPT=0 + UUID leaked M4 opt hooks: $mwii_nom4_eft_line"
+echo "$mwii_nom4_eft_line" | grep -Fq "cap_fix=1|eft_fix=1|" || fail "MWII_METAL4_OPT=0 + UUID did not keep cap_fix=1 eft_fix=1: $mwii_nom4_eft_line"
+echo "$mwii_nom4_eft_line" | grep -Fq "cache=io.siliconium.mwii.crossarch.mtl1.bc1.nan11.rgb1.rtz1.eft1.g40b4.os26C62|" || \
+  fail "MWII_METAL4_OPT=0 + UUID wrong .eft1 cache suffix: $mwii_nom4_eft_line"
+
+# MWII opt-outs: MWII_EFT_W3D_FIX=0 omits .eft1; MWII_CAP_FIX=0 disables cap_fix without cache change
+: > "$events"
+PATH="$nopy:$PATH" OWN_MWII_DIR="$mwii_dir" MWII_OS_VERSION="27.3" MWII_OS_BUILD="26C62" MWII_SC_POLL_DELAY=0.01 \
+  MWII_CAP_FIX=0 MWII_EFT_W3D_FIX=0 /bin/bash "$kit/launch.sh" own mwii-sp > "$tmp/mwii_optout.out" 2>&1 || { cat "$tmp/mwii_optout.out"; fail "MWII cap/eft opt-out launch failed"; }
+mwii_optout_line=$(grep 'args=C:\\mwii\\sp22\\sp22-cod\.exe' "$events" | tail -n 1 || true)
+echo "$mwii_optout_line" | grep -Fq "cap_fix=0|eft_fix=0|" || fail "MWII CAP/EFT opt-outs not honored: $mwii_optout_line"
+if echo "$mwii_optout_line" | grep -Fq ".eft1"; then fail "MWII_EFT_W3D_FIX=0 leaked .eft1: $mwii_optout_line"; fi
+
+# MWIII with matching UUID -> cap_fix=1 eft_fix=1 + .eft1 (RTZ=1/RGB32=1/NaN=1,1 unchanged)
+: > "$events"
+PATH="$nopy:$PATH" OWN_MWIII_DIR="$mwiii_dir" MWIII_OS_VERSION="27.3" MWIII_OS_BUILD="26C62" MWIII_SC_POLL_DELAY=0.01 \
+  /bin/bash "$kit/launch.sh" own mwiii-sp > "$tmp/mwiii_eft1.out" 2>&1 || { cat "$tmp/mwiii_eft1.out"; fail "MWIII EFT launch failed"; }
+mwiii_eft_line=$(grep 'args=C:\\mwiii\\_retail_\\sp23\\sp23-cod\.exe' "$events" | tail -n 1 || true)
+echo "$mwiii_eft_line" | grep -Fq "cap_fix=1|eft_fix=1|" || fail "MWIII matching UUID did not export cap_fix=1 eft_fix=1: $mwiii_eft_line"
+echo "$mwiii_eft_line" | grep -Fq "rgb32=1|rtz=1|" || fail "MWIII matching UUID altered rgb32/rtz: $mwiii_eft_line"
+echo "$mwiii_eft_line" | grep -Fq ".rgb1.rtz1.ffn1.eft1.ovMWIIInativeopt_" || fail "MWIII matching UUID missing .eft1 cache tag: $mwiii_eft_line"
+
+# Vanguard with matching UUID -> cap_fix=1 eft_fix=1 + .eft1 while preserving Vanguard's exact RTZ/RGB32/NaN defaults
+: > "$events"
+PATH="$nopy:$PATH" OWN_VANGUARD_DIR="$vg_dir" VANGUARD_OS_VERSION="27.3" VANGUARD_OS_BUILD="26C62" VANGUARD_SC_POLL_DELAY=0.01 \
+  /bin/bash "$kit/launch.sh" own vanguard-play > "$tmp/vg_eft1.out" 2>&1 || { cat "$tmp/vg_eft1.out"; fail "Vanguard EFT launch failed"; }
+vg_eft_line=$(grep 'args=C:\\vanguard\\_retail_\\Vanguard\.exe' "$events" | tail -n 1 || true)
+echo "$vg_eft_line" | grep -Fq "cap_fix=1|eft_fix=1|" || fail "Vanguard matching UUID did not export cap_fix=1 eft_fix=1: $vg_eft_line"
+echo "$vg_eft_line" | grep -Fq "exe_ov=gotg.exe|nan=1,1|ffn=<unset>|uat=<unset>|rsc=<unset>|snm=<unset>|srm=0|" || \
+  fail "Vanguard matching UUID altered IR/NaN defaults: $vg_eft_line"
+echo "$vg_eft_line" | grep -Fq "coh=<unset>|rgb32=<unset>|rtz=<unset>|" || \
+  fail "Vanguard matching UUID altered coh/rgb32/rtz defaults: $vg_eft_line"
+echo "$vg_eft_line" | grep -Fq "cache=io.siliconium.vanguard.crossarch.mtl1.bc1.nan11.sbm100.eft1.g40b4.os26C62|" || \
+  fail "Vanguard matching UUID cache suffix mismatch: $vg_eft_line"
+
+# Mismatched arm64 UUID (x86_64 trap) -> fails closed to eft_fix=0 + NO .eft1 even with explicit VANGUARD_EFT_W3D_FIX=1
+make_fake_ir_fat "$gptk_ir" "2C8A7377716C33F79B43A553F437692A" "DEADBEEF000040008000000000000001"
+: > "$events"
+PATH="$nopy:$PATH" OWN_VANGUARD_DIR="$vg_dir" VANGUARD_OS_VERSION="27.3" VANGUARD_OS_BUILD="26C62" VANGUARD_SC_POLL_DELAY=0.01 \
+  VANGUARD_EFT_W3D_FIX=1 SIL_EFT_W3D_FIX=1 /bin/bash "$kit/launch.sh" own vanguard-play > "$tmp/vg_bad_uuid.out" 2>&1 || { cat "$tmp/vg_bad_uuid.out"; fail "Vanguard bad-UUID launch failed"; }
+vg_bad_line=$(grep 'args=C:\\vanguard\\_retail_\\Vanguard\.exe' "$events" | tail -n 1 || true)
+echo "$vg_bad_line" | grep -Fq "cap_fix=1|eft_fix=0|" || fail "Vanguard bad UUID did not fail closed to eft_fix=0: $vg_bad_line"
+echo "$vg_bad_line" | grep -Fq "cache=io.siliconium.vanguard.crossarch.mtl1.bc1.nan11.sbm100.g40b4.os26C62|" || \
+  fail "Vanguard bad UUID leaked .eft1: $vg_bad_line"
+rm -f "$gptk_ir" "$gptk/D3DMetal.framework/Resources"
+pass "Hook 7 (SIL_CAP_FIX) + Fix A (SIL_EFT_W3D_FIX + .eft1) & arm64 LC_UUID preflight verified across MWII, MWIII, and Vanguard"
 
 echo "ALL IW-DX12 (MWII / MWIII / VANGUARD) FOUNDATION CHECKS PASSED"

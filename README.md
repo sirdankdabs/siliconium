@@ -44,7 +44,7 @@
 
 **Mac controls and shortcuts.** Use Game Mode, Smart HiDPI, direct mouse input and ⌘Tab in fullscreen. Launch an installed game from the Dock with Quick Play or create a standalone app shortcut. Siliconium restores your display when you quit.
 
-**Controllers.** Connect an Xbox, DualShock 4, DualSense, DualSense Edge, Switch Pro, Joy-Con or 8BitDo controller over USB or Bluetooth. Older PC games can use button mapping or IW-Pad, with aim assist in supported titles.
+**Controllers.** Connect an Xbox, DualShock 4, DualSense, DualSense Edge, Switch Pro, Joy-Con or 8BitDo controller over USB or Bluetooth. **Nintendo Switch 2** controllers (Pro Controller 2, Joy-Con 2 and NSO GameCube) are also auto-mapped across every game when bridged with [Finally the Controller Works (`switch2mac`)](https://github.com/Peterksharma/switch2mac). Older PC games can use button mapping or IW-Pad, with aim assist in supported titles. See [controller compatibility](COMPATIBILITY.md#controllers).
 
 **Discord Activity.** Optionally show which of the 26 titles you are playing in your native macOS Discord status, with no Windows Discord needed inside Wine (toggle under **Settings → Discord**).
 
@@ -265,6 +265,8 @@ Select a screenshot for the full-size view. These images include frames from Sil
 <summary><b>How do I connect a controller?</b></summary>
 
 Connect it before launching the game. For Bluetooth, allow Siliconium under **System Settings → Privacy & Security → Input Monitoring** and relaunch. Choose **Controller** in newer titles or check the game’s mapping and IW-Pad settings. Reopen the guide from **Help → Welcome to Siliconium…**.
+
+**Nintendo Switch 2 controllers (Pro Controller 2, Joy-Con 2, NSO GameCube):** macOS does not natively expose Switch 2 controllers as standard HID gamepads. Install and run [Finally the Controller Works (`switch2mac`)](https://github.com/Peterksharma/switch2mac) to pair or bridge your controller to macOS, then launch any game in Siliconium. Siliconium automatically applies universal SDL mappings for all four Switch 2 virtual controller models across Classic Wine, CrossArch DX12 titles and Call of Duty 3 with no extra setup. You can also add custom SDL mappings for any other controller in `~/Library/Application Support/Siliconium/gamecontrollerdb.txt`. See [controller compatibility](COMPATIBILITY.md#controllers) for details.
 
 </details>
 

@@ -420,3 +420,86 @@ sil_dx12_norm_mask() {   # <raw_val> [mode: stage|stage3|sbm|compat|compat_set]
   done
   printf "$fmt" "$(( mask & 0x1fe ))"
 }
+
+# Verify GPTK libmetalirconverter.dylib arm64 Mach-O LC_UUID using pure /usr/bin/perl
+# (zero CLT/otool dependency, full FAT32/FAT64 slice and load-command bounds validation).
+# Accepts a direct dylib path, engine dir, GPTK4 dir, or D3DMetal.framework dir.
+# Returns 0 iff the arm64 (non-arm64e) slice LC_UUID matches $2
+# (default: Apple GPTK 4.0b4 2C8A7377-716C-33F7-9B43-A553F437692A).
+sil_dx12_ir_converter_uuid_matches() {   # <framework_or_engine_or_dylib_path> [expected_uuid]
+  local target=${1:-} want=${2:-2C8A7377-716C-33F7-9B43-A553F437692A}
+  local conv="" cand="" got=""
+  [ -n "$target" ] && [ -x /usr/bin/perl ] || return 1
+  if [ -f "$target" ]; then
+    conv="$target"
+  elif [ -d "$target" ]; then
+    for cand in \
+      "$target/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+      "$target/lib/external/D3DMetal.framework/Versions/Current/Resources/libmetalirconverter.dylib" \
+      "$target/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" \
+      "$target/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+      "$target/D3DMetal.framework/Versions/Current/Resources/libmetalirconverter.dylib" \
+      "$target/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" \
+      "$target/Resources/libmetalirconverter.dylib" \
+      "$target/Versions/Current/Resources/libmetalirconverter.dylib" \
+      "$target/Versions/A/Resources/libmetalirconverter.dylib"; do
+      if [ -f "$cand" ]; then
+        conv="$cand"
+        break
+      fi
+    done
+  fi
+  [ -n "$conv" ] || return 1
+  got=$(PERL5LIB= PERL5OPT= /usr/bin/perl -e '
+    use strict; use warnings;
+    my $p = $ARGV[0] // exit 0;
+    open my $fh, "<", $p or exit 0;
+    binmode $fh;
+    my $fsz = (stat($fh))[7];
+    exit 0 unless defined $fsz && $fsz >= 32;
+    my $hdr; read($fh, $hdr, 8) == 8 or exit 0;
+    my ($be_m, $be_n) = unpack("NN", $hdr);
+    my $off = 0;
+    my $slice_sz = $fsz;
+    if ($be_m == 0xCAFEBABE || $be_m == 0xCAFEBABF) {
+      exit 0 if $be_n == 0 || $be_n > 32;
+      my $esz = ($be_m == 0xCAFEBABF) ? 32 : 20;
+      my $hdr_end = 8 + $be_n * $esz;
+      exit 0 if $hdr_end > $fsz;
+      my $found = 0;
+      for (1 .. $be_n) {
+        my $e; read($fh, $e, $esz) == $esz or exit 0;
+        my ($cpu, $sub, $so, $ssz) = ($be_m == 0xCAFEBABF)
+          ? (unpack("NNQ>Q>", $e))[0, 1, 2, 3]
+          : (unpack("NNNN", $e))[0, 1, 2, 3];
+        if ($cpu == 0x0100000C && (($sub & 0x00FFFFFF) != 2)) {
+          exit 0 if $so < $hdr_end || $so > $fsz;
+          exit 0 if $ssz < 32 || $ssz > $fsz - $so;
+          $off = $so;
+          $slice_sz = $ssz;
+          $found = 1;
+          last;
+        }
+      }
+      exit 0 unless $found;
+    }
+    seek($fh, $off, 0) or exit 0;
+    my $mh; read($fh, $mh, 32) == 32 or exit 0;
+    my ($magic, $cpu, $sub, undef, $ncmds, $szcmds) = unpack("VVVVVV", $mh);
+    exit 0 unless $magic == 0xFEEDFACF && $cpu == 0x0100000C && (($sub & 0x00FFFFFF) != 2);
+    exit 0 unless $szcmds > 0 && $szcmds <= 1048576 && $szcmds <= $slice_sz - 32;
+    my $cmds; read($fh, $cmds, $szcmds) == $szcmds or exit 0;
+    my $pos = 0;
+    for (1 .. $ncmds) {
+      last if $pos + 8 > $szcmds;
+      my ($cmd, $csz) = unpack("VV", substr($cmds, $pos, 8));
+      last if $csz < 8 || $pos + $csz > $szcmds;
+      if ($cmd == 0x1B && $csz == 24) {
+        printf "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X\n", unpack("C16", substr($cmds, $pos + 8, 16));
+        exit 0;
+      }
+      $pos += $csz;
+    }
+  ' "$conv" 2>/dev/null || true)
+  [ -n "$got" ] && [ "$got" = "$want" ]
+}

@@ -101,6 +101,30 @@
  *        supported if selector missing) and clears D3D12_OPTIONS2 DepthBoundsTestSupported
  *        and D3D12_OPTIONS9 AtomicInt64OnTypedResourceSupported /
  *        AtomicInt64OnGroupSharedSupported when hardware lacks support.
+ *
+ *   8. libmetalirconverter early_fragment_tests + write_texture_3d guard (Fix A,
+ *      opt-out MW4_EFT_W3D_FIX=0 or SIL_EFT_W3D_FIX=0; default enabled):
+ *        Pure C/ARM64 in-process fix (zero Xcode/Python/air-as, MIT logic adapted
+ *        from sukarnyakhmi-sys/mw4-metal-fix). Tracks DXIL::ResourceKind::Texture3D (4)
+ *        writes in AIRBuilder::patchTextureWriteCore per thread (reset/restored in
+ *        DXIL2AIR::convert) and strips !"early_fragment_tests" from !air.fragment
+ *        in AIRBuilder::convert post-hook ONLY on fragment shaders writing to a 3D
+ *        texture (cures AGXG16/AGXG17 silent 0/3240 tile drops on e059_lightvol).
+ *
+ *   9. libmetalirconverter 5-class Fog/Volumetric/Scatter/Deferred-Effect NaN/Inf
+ *      sanitizer (Fix B, opt-out MW4_FOG_SAN_FIX=0 or SIL_FOG_SAN_FIX=0; default
+ *      enabled):
+ *        Classifies incoming DXBC/DXIL bytecode inside DXIL2AIR::convert via memmem
+ *        (zero overhead on the other ~5,500 shaders) and uses libmetalirconverter's
+ *        resident LLVM IR constructors (ConstantFP::get, CmpInst::Create,
+ *        BinaryOperator::Create, SelectInst::Create) in AIRBuilder::convert post-hook
+ *        to emit strict ordered fcmp oge/ole + and + select finite clamps (zero fast-math
+ *        flags) before WriteAIRBitcodeToFile / DXIL2AIR::assemble.
+ *
+ *  10. Opt-in D3DMetal ICB batching threshold / ForceICB override (default OFF;
+ *      unarmed unless MW4_ICB_THRESHOLD or MW4_FORCE_ICB is explicitly set):
+ *        Strict fail-closed verification of D3D12CommandSignatureMPL::GetMPLSignature
+ *        and its static guard/value globals in D3DMetal.
  */
 
 #include <crt_externs.h>
@@ -116,6 +140,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -250,6 +275,9 @@ extern void mw4_rt_dxgi_ctor_c2_tramp(void);
 extern void mw4_rt_dxgi_query_vram_tramp(void);
 extern void mw4_rt_nvapi_vidmem_tramp(void);
 extern void mw4_rt_cfs_tramp(void);
+extern void mw4_rt_dxil2air_convert_tramp(void);
+extern void mw4_rt_tex_write_core_tramp(void);
+extern void mw4_rt_airbuilder_convert_tramp(void);
 
 /* Direct-to-Display scanout guard (mw4-direct-scanout-arm64.m) */
 extern void mw4_direct_scanout_install(void);
@@ -274,6 +302,11 @@ __attribute__((visibility("default"))) int32_t mw4_rt_post_nvapi_vidmem(
     uint64_t *p_total, uint64_t *p_free, int32_t rc);
 __attribute__((visibility("default"))) int32_t mw4_rt_post_check_feature_support(
     void *dev, uint32_t feat, void *data, uint32_t sz, int32_t hr);
+__attribute__((visibility("default"))) uint64_t mw4_rt_dxil2air_convert_enter(void *dxil2air);
+__attribute__((visibility("default"))) void mw4_rt_dxil2air_convert_exit(uint64_t prev_state);
+__attribute__((visibility("default"))) void mw4_rt_mark_wrote_tex3d_c(void);
+__attribute__((visibility("default"))) void mw4_rt_post_airbuilder_convert_c(void *air_builder, uint32_t ok);
+__attribute__((visibility("default"))) uint32_t mw4_rt_classify_shader_bytes(const uint8_t *buf, size_t len);
 
 /* Shared globals referenced by mw4-runtime-arm64.S and offline verification harness */
 __attribute__((visibility("default"))) uint64_t   g_mw4_rt_orig_compile_resume = 0;
@@ -289,12 +322,21 @@ __attribute__((visibility("default"))) uint64_t   g_mw4_rt_dxgi_c2_resume      =
 __attribute__((visibility("default"))) uint64_t   g_mw4_rt_dxgi_qvmi_resume    = 0;
 __attribute__((visibility("default"))) uint64_t   g_mw4_rt_nvapi_vidmem_resume = 0;
 __attribute__((visibility("default"))) uint64_t   g_mw4_rt_cfs_resume          = 0;
+__attribute__((visibility("default"))) uint64_t   g_mw4_rt_dxil2air_convert_resume   = 0;
+__attribute__((visibility("default"))) uint64_t   g_mw4_rt_tex_write_resume          = 0;
+__attribute__((visibility("default"))) uint64_t   g_mw4_rt_airbuilder_convert_resume = 0;
 __attribute__((visibility("default"))) uint64_t   g_mw4_rt_vram_budget_bytes   = 0;
 __attribute__((visibility("default"))) uint64_t   g_mw4_rt_vram_shared_bytes   = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_vram_cap_patched    = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_nvapi_vidmem_patched = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_vram_pressure_override = -1;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_cfs_patched         = 0;
+__attribute__((visibility("default"))) atomic_int g_mw4_rt_eft_w3d_patched     = 0;
+__attribute__((visibility("default"))) atomic_int g_mw4_rt_fog_san_patched     = 0;
+__attribute__((visibility("default"))) atomic_int g_mw4_rt_icb_patched         = 0;
+__attribute__((visibility("default"))) atomic_uint_least64_t g_mw4_rt_eft_w3d_stripped_cnt = 0;
+__attribute__((visibility("default"))) atomic_uint_least64_t g_mw4_rt_fog_san_shaders      = 0;
+__attribute__((visibility("default"))) atomic_uint_least64_t g_mw4_rt_fog_san_clamps       = 0;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_cap_depth_bounds_override = -1;
 __attribute__((visibility("default"))) atomic_int g_mw4_rt_cap_atomic64_override     = -1;
 
@@ -339,6 +381,10 @@ static int g_sigusr1_enabled      = 1;
 static int g_dialog_guard_enabled = 1;
 static int g_auto_focus_enabled   = 1;
 static int g_cap_fix_enabled      = 1;
+static int g_eft_w3d_enabled      = 1;
+static int g_fog_san_enabled      = 1;
+static int g_icb_threshold        = 0;  /* 0 = unset/untouched */
+static int g_icb_force            = -1; /* -1 = unset/untouched */
 static int g_verbose              = 0;
 
 /* Stage BC telemetry */
@@ -577,13 +623,37 @@ static int patch_exec_bytes(uint64_t addr, const uint8_t *bytes, size_t len)
                              VM_PROT_READ | VM_PROT_WRITE);
         if (kr != KERN_SUCCESS) return 0;
     }
-    if (mach_vm_write(mach_task_self(), (mach_vm_address_t)addr, (vm_offset_t)bytes,
-                      (mach_msg_type_number_t)len) != KERN_SUCCESS) {
-        return 0;
-    }
-    (void)mach_vm_protect(mach_task_self(), pg, pgsz, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+
+    kern_return_t wkr = mach_vm_write(mach_task_self(), (mach_vm_address_t)addr,
+                                      (vm_offset_t)bytes, (mach_msg_type_number_t)len);
+    kern_return_t rkr = mach_vm_protect(mach_task_self(), pg, pgsz, FALSE,
+                                        VM_PROT_READ | VM_PROT_EXECUTE);
     sys_icache_invalidate((void *)(uintptr_t)addr, len);
-    return 1;
+
+    if (rkr != KERN_SUCCESS) {
+        fprintf(stderr,
+                "[mw4-rt] FATAL: failed to restore RX protection at 0x%llx (kr=%d); aborting to prevent non-RX code execution\n",
+                (unsigned long long)addr, (int)rkr);
+        fflush(stderr);
+        abort();
+    }
+    return (wkr == KERN_SUCCESS) ? 1 : 0;
+}
+
+static int macho_uuid_matches(const struct mach_header_64 *mh, const uint8_t expected[16])
+{
+    if (!mh || mh->magic != MH_MAGIC_64 || !expected) return 0;
+    const uint8_t *p = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmdsize < sizeof(*lc)) break;
+        if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+            const struct uuid_command *uc = (const struct uuid_command *)p;
+            return (memcmp(uc->uuid, expected, 16) == 0) ? 1 : 0;
+        }
+        p += lc->cmdsize;
+    }
+    return 0;
 }
 
 static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, const char *target)
@@ -1836,12 +1906,30 @@ int32_t mw4_rt_post_nvapi_vidmem(uint64_t *p_total, uint64_t *p_free, int32_t rc
     return rc;
 }
 
-static int install_static_detour6(uint64_t p_fn, const uint32_t expected[6],
-                                  void (*tramp)(void), uint64_t *out_resume)
+static int preflight_static_detour6(uint64_t p_fn, const uint32_t expected[6])
 {
     uint32_t got[6] = {0};
     if (!p_fn || !safe_read(p_fn, got, sizeof(got))) return 0;
-    if (memcmp(got, expected, sizeof(got)) != 0) return 0;
+    return (memcmp(got, expected, sizeof(got)) == 0) ? 1 : 0;
+}
+
+static int rollback_static_detour6(uint64_t p_fn, const uint32_t original[6], uint64_t *out_resume)
+{
+    int ok = 0;
+    if (p_fn && original) {
+        ok = patch_exec_bytes(p_fn, (const uint8_t *)original, 16);
+    }
+    if (out_resume) {
+        *out_resume = 0;
+        atomic_thread_fence(memory_order_release);
+    }
+    return ok;
+}
+
+static int install_static_detour6(uint64_t p_fn, const uint32_t expected[6],
+                                  void (*tramp)(void), uint64_t *out_resume)
+{
+    if (!preflight_static_detour6(p_fn, expected)) return 0;
 
     *out_resume = p_fn + 16ULL;
     atomic_thread_fence(memory_order_release);
@@ -2081,6 +2169,1259 @@ static void try_hook_d3dmetal_cfs(const struct mach_header_64 *mh, intptr_t slid
 }
 
 /* =========================================================================
+ * Hook 8 (Fix A) & Hook 9 (Fix B): libmetalirconverter In-Process Shader Fixes
+ * =========================================================================
+ * Fix A (MW4_EFT_W3D_FIX / SIL_EFT_W3D_FIX, default 1):
+ *   Strip !"early_fragment_tests" ONLY on fragment shaders that emit a
+ *   Texture3D write (DXIL::ResourceKind::Texture3D == 4, e.g. e059_lightvol).
+ * Fix B (MW4_FOG_SAN_FIX / SIL_FOG_SAN_FIX, default 1):
+ *   In-process 5-class NaN/Inf sanitizer (SAN_FOG_COMP, SAN_VOL_ACCUM,
+ *   SAN_VOL_SCATTER, SAN_SKY_FOG, SAN_DEFERRED_EFFECT) emitting strict ordered
+ *   fcmp oge/ole + and + select clamps via libmetalirconverter's resident LLVM
+ *   IR constructors before WriteAIRBitcodeToFile / DXIL2AIR::assemble.
+ */
+
+#define MW4_SAN_FOG_COMP         (1U << 0)
+#define MW4_SAN_VOL_ACCUM        (1U << 1)
+#define MW4_SAN_VOL_SCATTER      (1U << 2)
+#define MW4_SAN_SKY_FOG          (1U << 3)
+#define MW4_SAN_DEFERRED_EFFECT  (1U << 4)
+
+/* Verified LLVM 13/14 (GPTK 4.0b4 libmetalirconverter.dylib) constants */
+#define MW4_LLVM_VAL_FUNCTION     0x00U
+#define MW4_LLVM_VAL_CONSTANT_FP  0x11U
+#define MW4_LLVM_VAL_ARGUMENT     0x15U
+#define MW4_LLVM_VAL_INST_BASE    0x1cU
+#define MW4_LLVM_OP_RET           0x01U
+#define MW4_LLVM_OP_FADD          0x0eU
+#define MW4_LLVM_OP_FMUL          0x12U
+#define MW4_LLVM_OP_FDIV          0x15U
+#define MW4_LLVM_OP_AND           0x1cU
+#define MW4_LLVM_OP_ALLOCA        0x1fU
+#define MW4_LLVM_OP_LOAD          0x20U
+#define MW4_LLVM_OP_STORE         0x21U
+#define MW4_LLVM_OP_GEP           0x22U
+#define MW4_LLVM_OP_BITCAST       0x31U
+#define MW4_LLVM_OP_FCMP          0x36U
+#define MW4_LLVM_OP_CALL          0x38U
+#define MW4_LLVM_OP_EXTRACTVALUE  0x40U
+#define MW4_LLVM_OP_INSERTVALUE   0x41U
+#define MW4_LLVM_FCMP_OGE         3U
+#define MW4_LLVM_FCMP_OLE         5U
+#define MW4_LLVM_TY_FLOAT         2U
+#define MW4_LLVM_TY_FIXED_VEC     18U
+#define MW4_LLVM_MD_STRING_KIND   0U
+#define MW4_LLVM_MD_TUPLE_KIND    4U
+
+typedef struct {
+    const char *data;
+    size_t      len;
+} mw4_llvm_strref_t;
+
+typedef struct {
+    uint64_t lhs[2];
+    uint64_t rhs[2];
+    uint8_t  lhs_kind;
+    uint8_t  rhs_kind;
+    uint8_t  pad[6];
+} mw4_llvm_twine_t;
+
+_Static_assert(offsetof(mw4_llvm_twine_t, lhs_kind) == 0x20, "LLVM Twine lhs_kind must be at +0x20");
+
+typedef void *(*mw4_llvm_const_fp_get_fn)(void *ty, double val);
+typedef void *(*mw4_llvm_cmp_create_fn)(uint32_t op, uint32_t pred, void *lhs, void *rhs,
+                                        const mw4_llvm_twine_t *name, void *insert_before);
+typedef void *(*mw4_llvm_binop_create_fn)(uint32_t op, void *lhs, void *rhs,
+                                          const mw4_llvm_twine_t *name, void *insert_before);
+typedef void *(*mw4_llvm_select_create_fn)(void *cond, void *tval, void *fval,
+                                           const mw4_llvm_twine_t *name, void *insert_before,
+                                           void *md_from);
+typedef void  (*mw4_llvm_user_set_op_fn)(void *user, uint32_t idx, void *val);
+typedef void  (*mw4_llvm_val_rauw_fn)(void *old_val, void *new_val);
+typedef mw4_llvm_strref_t (*mw4_llvm_val_get_name_fn)(const void *val);
+typedef bool  (*mw4_llvm_gv_is_decl_fn)(const void *gv);
+typedef float (*mw4_llvm_apfloat_to_f32_fn)(const void *apfloat);
+typedef void  (*mw4_llvm_inst_set_fast_fn)(void *inst, bool fast);
+typedef void *(*mw4_llvm_mod_get_named_md_fn)(const void *mod, const mw4_llvm_twine_t *name);
+typedef uint32_t (*mw4_llvm_nmd_num_ops_fn)(const void *nmd);
+typedef void *(*mw4_llvm_nmd_get_op_fn)(const void *nmd, uint32_t idx);
+typedef void  (*mw4_llvm_nmd_set_op_fn)(void *nmd, uint32_t idx, void *mdnode);
+typedef void *(*mw4_llvm_mdtuple_get_impl_fn)(void *ctx, void *const *elems, size_t count,
+                                              uint32_t storage_type, bool should_create);
+typedef mw4_llvm_strref_t (*mw4_llvm_mdstring_get_str_fn)(const void *mdstr);
+
+static struct {
+    mw4_llvm_const_fp_get_fn     const_fp_get;
+    mw4_llvm_cmp_create_fn       cmp_create;
+    mw4_llvm_binop_create_fn     binop_create;
+    mw4_llvm_select_create_fn    select_create;
+    mw4_llvm_user_set_op_fn      user_set_op;
+    mw4_llvm_val_rauw_fn         val_rauw;
+    mw4_llvm_val_get_name_fn     val_get_name;
+    mw4_llvm_gv_is_decl_fn       gv_is_decl;
+    mw4_llvm_apfloat_to_f32_fn   apfloat_to_f32;
+    mw4_llvm_inst_set_fast_fn    inst_set_fast;
+    mw4_llvm_mod_get_named_md_fn mod_get_named_md;
+    mw4_llvm_nmd_num_ops_fn      nmd_num_ops;
+    mw4_llvm_nmd_get_op_fn       nmd_get_op;
+    mw4_llvm_nmd_set_op_fn       nmd_set_op;
+    mw4_llvm_mdtuple_get_impl_fn mdtuple_get_impl;
+    mw4_llvm_mdstring_get_str_fn mdstring_get_str;
+} g_llvm_api;
+
+static atomic_int g_ir_fixes_installed = 0;
+
+/* Per-thread conversion state (zero cross-thread races under concurrent compilation) */
+static _Thread_local uint32_t g_tls_wrote_tex3d = 0;
+static _Thread_local uint32_t g_tls_san_class   = 0;
+
+static const char *kDxil2AirConvertSym =
+    "__ZN8DXIL2AIR7convertERK24DXIL2AIRCompilerSettingsR18IRShaderReflectionP8ABLayoutS6_"
+    "RKNSt3__16vectorINS7_12basic_stringIcNS7_11char_traitsIcEENS7_9allocatorIcEEEENSC_ISE_EEEE"
+    "PNS7_10unique_ptrI7IRErrorNS7_14default_deleteISK_EEEE";
+static const char *kDxil2AirC2Sym =
+    "__ZN8DXIL2AIRC2ERK14ShaderBytecodeRK24DXIL2AIRCompilerSettings";
+static const char *kTexWriteCoreSym =
+    "__ZN10AIRBuilder21patchTextureWriteCoreEPN4llvm6MDNodeERNS0_11InstructionE"
+    "RNSt3__112basic_stringIcNS5_11char_traitsIcEENS5_9allocatorIcEEEER12TexWriteInfo";
+static const char *kAirBuilderConvertSym =
+    "__ZN10AIRBuilder7convertEP8ABLayoutS1_RKNSt3__16vectorINS2_12basic_stringIcNS2_11"
+    "char_traitsIcEENS2_9allocatorIcEEEENS7_IS9_EEEEPNS2_10unique_ptrI7IRErrorNS2_14"
+    "default_deleteISF_EEEE";
+static const char *kDxilAirBuilderC1Sym =
+    "__ZN14DXILAIRBuilderC1ERN4llvm11LLVMContextEPNS0_6ModuleERK18AIRBuilderSettings";
+
+static const uint32_t kExpectedDxil2AirConvertPrologue[6] = {
+    0xa9ba6ffcU, /* stp x28, x27, [sp, #-0x60]! */
+    0xa90167faU, /* stp x26, x25, [sp, #0x10] */
+    0xa9025ff8U, /* stp x24, x23, [sp, #0x20] */
+    0xa90357f6U, /* stp x22, x21, [sp, #0x30] */
+    0xa9044ff4U, /* stp x20, x19, [sp, #0x40] */
+    0xa9057bfdU  /* stp x29, x30, [sp, #0x50] */
+};
+
+static const uint32_t kExpectedTexWriteCorePrologue[6] = {
+    0xd10603ffU, /* sub sp, sp, #0x180 */
+    0xa9126ffcU, /* stp x28, x27, [sp, #0x120] */
+    0xa91367faU, /* stp x26, x25, [sp, #0x130] */
+    0xa9145ff8U, /* stp x24, x23, [sp, #0x140] */
+    0xa91557f6U, /* stp x22, x21, [sp, #0x150] */
+    0xa9164ff4U  /* stp x20, x19, [sp, #0x160] */
+};
+
+static const uint32_t kExpectedAirBuilderConvertPrologue[6] = {
+    0x6db733edU, /* stp d13, d12, [sp, #-0x90]! */
+    0x6d012bebU, /* stp d11, d10, [sp, #0x10] */
+    0x6d0223e9U, /* stp d9,  d8,  [sp, #0x20] */
+    0xa9036ffcU, /* stp x28, x27, [sp, #0x30] */
+    0xa90467faU, /* stp x26, x25, [sp, #0x40] */
+    0xa9055ff8U  /* stp x24, x23, [sp, #0x50] */
+};
+
+static inline mw4_llvm_twine_t mw4_twine_empty(void)
+{
+    mw4_llvm_twine_t t;
+    memset(&t, 0, sizeof(t));
+    t.lhs_kind = 1U;
+    t.rhs_kind = 1U;
+    return t;
+}
+
+static inline mw4_llvm_twine_t mw4_twine_cstr(const char *s)
+{
+    mw4_llvm_twine_t t;
+    memset(&t, 0, sizeof(t));
+    t.lhs[0]   = (uint64_t)(uintptr_t)s;
+    t.lhs_kind = 3U;
+    t.rhs_kind = 1U;
+    return t;
+}
+
+static inline uint8_t mw4_llvm_val_subclass(const void *v)
+{
+    return *(const uint8_t *)((const uint8_t *)v + 0x10);
+}
+
+static inline void *mw4_llvm_val_type(const void *v)
+{
+    return *(void *const *)v;
+}
+
+static inline int mw4_llvm_type_is_f32_or_vec_f32(const void *ty)
+{
+    if (!ty) return 0;
+    uint32_t id = *(const uint32_t *)((const uint8_t *)ty + 0x08) & 0xFFU;
+    if (id == MW4_LLVM_TY_FLOAT) return 1;
+    if (id == MW4_LLVM_TY_FIXED_VEC) {
+        const void *elem = *(const void *const *)((const uint8_t *)ty + 0x18);
+        if (elem) {
+            uint32_t eid = *(const uint32_t *)((const uint8_t *)elem + 0x08) & 0xFFU;
+            if (eid == MW4_LLVM_TY_FLOAT) return 1;
+        }
+    }
+    return 0;
+}
+
+static inline int mw4_llvm_type_is_scalar_f32(const void *ty)
+{
+    if (!ty) return 0;
+    return ((*(const uint32_t *)((const uint8_t *)ty + 0x08) & 0xFFU) == MW4_LLVM_TY_FLOAT) ? 1 : 0;
+}
+
+static inline int mw4_llvm_val_is_runtime(const void *v)
+{
+    if (!v) return 0;
+    uint8_t sc = mw4_llvm_val_subclass(v);
+    return (sc > MW4_LLVM_VAL_INST_BASE || sc == MW4_LLVM_VAL_ARGUMENT) ? 1 : 0;
+}
+
+static inline uint32_t mw4_llvm_user_num_ops(const void *u)
+{
+    return *(const uint32_t *)((const uint8_t *)u + 0x14) & 0x07FFFFFFU;
+}
+
+static inline int mw4_llvm_user_has_descriptor(const void *u)
+{
+    return ((*(const uint32_t *)((const uint8_t *)u + 0x14) & (1U << 31)) != 0U) ? 1 : 0;
+}
+
+static inline void *mw4_llvm_user_get_op(const void *u, uint32_t idx)
+{
+    uint32_t word = *(const uint32_t *)((const uint8_t *)u + 0x14);
+    uint32_t nops = word & 0x07FFFFFFU;
+    if (idx >= nops) return NULL;
+    const uint8_t *base;
+    if (word & (1U << 30)) {
+        base = *(const uint8_t *const *)((const uint8_t *)u - 8ULL);
+    } else {
+        base = (const uint8_t *)u - (size_t)nops * 32ULL;
+    }
+    if (!base) return NULL;
+    return *(void *const *)(base + (size_t)idx * 32ULL);
+}
+
+static inline void *mw4_llvm_call_get_callee(const void *call_inst)
+{
+    if (!call_inst || mw4_llvm_val_subclass(call_inst) != (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_CALL)) {
+        return NULL;
+    }
+    if (mw4_llvm_user_has_descriptor(call_inst)) return NULL;
+    uint32_t nops = mw4_llvm_user_num_ops(call_inst);
+    if (nops == 0U) return NULL;
+    void *callee = mw4_llvm_user_get_op(call_inst, nops - 1U);
+    if (!callee || mw4_llvm_val_subclass(callee) != MW4_LLVM_VAL_FUNCTION) return NULL;
+    return callee;
+}
+
+static inline int mw4_strref_starts_with(mw4_llvm_strref_t sr, const char *pfx)
+{
+    size_t plen = strlen(pfx);
+    return (sr.data != NULL && sr.len >= plen && memcmp(sr.data, pfx, plen) == 0) ? 1 : 0;
+}
+
+static inline int mw4_strref_equals(mw4_llvm_strref_t sr, const char *s)
+{
+    size_t slen = strlen(s);
+    return (sr.data != NULL && sr.len == slen && memcmp(sr.data, s, slen) == 0) ? 1 : 0;
+}
+
+static int mw4_llvm_try_const_f32(const void *v, float *out_val)
+{
+    if (!v || mw4_llvm_val_subclass(v) != MW4_LLVM_VAL_CONSTANT_FP) return 0;
+    if (!mw4_llvm_type_is_scalar_f32(mw4_llvm_val_type(v))) return 0;
+    if (!g_llvm_api.apfloat_to_f32) return 0;
+    *out_val = g_llvm_api.apfloat_to_f32((const uint8_t *)v + 0x18);
+    return 1;
+}
+
+/* Classify incoming DXBC/DXIL bytecode into Fix B sanitizer bitmask (exported for unit tests). */
+__attribute__((visibility("default")))
+uint32_t mw4_rt_classify_shader_bytes(const uint8_t *buf, size_t len)
+{
+    if (!buf || len < 32) return 0U;
+    uint32_t cls = 0U;
+
+    if (memmem(buf, len, "cs_deferred_effect_lighting_", 28) != NULL) {
+        cls |= MW4_SAN_DEFERRED_EFFECT;
+    } else if (memmem(buf, len, "GetFogCircleDistance", 20) != NULL &&
+               memmem(buf, len, "GetFog@@", 8) != NULL) {
+        cls |= MW4_SAN_FOG_COMP;
+    }
+
+    if (memmem(buf, len, "cs_volumetric_forwardplus_accumulate", 36) != NULL) {
+        cls |= MW4_SAN_VOL_ACCUM;
+    }
+    if (memmem(buf, len, "cs_volumetric_forwardplus_scatter", 33) != NULL) {
+        cls |= MW4_SAN_VOL_SCATTER;
+    }
+    if (memmem(buf, len, "cs_fog_raymarching_", 19) != NULL ||
+        memmem(buf, len, "cs_moment_fog_", 14) != NULL ||
+        (len < 16384U && memmem(buf, len, "cs_lowpass", 10) != NULL)) {
+        cls |= MW4_SAN_SKY_FOG;
+    }
+    return cls;
+}
+
+__attribute__((visibility("default")))
+uint64_t mw4_rt_dxil2air_convert_enter(void *dxil2air)
+{
+    uint64_t prev = ((uint64_t)g_tls_wrote_tex3d << 32) | (uint64_t)g_tls_san_class;
+    g_tls_wrote_tex3d = 0U;
+    g_tls_san_class   = 0U;
+
+    if (g_fog_san_enabled && dxil2air != NULL &&
+        atomic_load_explicit(&g_mw4_rt_fog_san_patched, memory_order_relaxed)) {
+        /* Prefer full DXBC container (+0xc0/+0xc8, includes ILDN shader names),
+         * falling back to extracted DXIL bitcode (+0xd0/+0xd8) if absent. */
+        const uint8_t *buf = *(const uint8_t *const *)((const uint8_t *)dxil2air + 0xc0);
+        uint32_t len       = *(const uint32_t *)((const uint8_t *)dxil2air + 0xc8);
+        if (!buf || len < 32U || len > (64U << 20)) {
+            buf = *(const uint8_t *const *)((const uint8_t *)dxil2air + 0xd0);
+            len = *(const uint32_t *)((const uint8_t *)dxil2air + 0xd8);
+        }
+        if (buf && len >= 32U && len <= (64U << 20)) {
+            g_tls_san_class = mw4_rt_classify_shader_bytes(buf, (size_t)len);
+        }
+    }
+    return prev;
+}
+
+__attribute__((visibility("default")))
+void mw4_rt_dxil2air_convert_exit(uint64_t prev_state)
+{
+    g_tls_san_class   = (uint32_t)(prev_state & 0xFFFFFFFFULL);
+    g_tls_wrote_tex3d = (uint32_t)(prev_state >> 32);
+}
+
+__attribute__((visibility("default")))
+void mw4_rt_mark_wrote_tex3d_c(void)
+{
+    g_tls_wrote_tex3d = 1U;
+}
+
+/* Emit strict ordered [lo, hi] -> fb clamp before insert_before (works on scalar f32 and <N x f32>). */
+static void *mw4_emit_clamp_finite(void *val, double lo, double hi, double fb,
+                                   void *insert_before,
+                                   void **out_cmp_lo, void **out_cmp_hi)
+{
+    if (!val || !insert_before) return val;
+    void *ty = mw4_llvm_val_type(val);
+    if (!mw4_llvm_type_is_f32_or_vec_f32(ty)) return val;
+
+    mw4_llvm_twine_t empty = mw4_twine_empty();
+    void *c_lo = g_llvm_api.const_fp_get(ty, lo);
+    void *c_hi = g_llvm_api.const_fp_get(ty, hi);
+    void *c_fb = g_llvm_api.const_fp_get(ty, fb);
+    if (!c_lo || !c_hi || !c_fb) return val;
+
+    void *cmp_lo = g_llvm_api.cmp_create(MW4_LLVM_OP_FCMP, MW4_LLVM_FCMP_OGE,
+                                         val, c_lo, &empty, insert_before);
+    void *cmp_hi = g_llvm_api.cmp_create(MW4_LLVM_OP_FCMP, MW4_LLVM_FCMP_OLE,
+                                         val, c_hi, &empty, insert_before);
+    if (!cmp_lo || !cmp_hi) return val;
+
+    /* Ensure zero fast-math flags so ordered NaN/Inf comparisons are never folded away. */
+    g_llvm_api.inst_set_fast(cmp_lo, false);
+    g_llvm_api.inst_set_fast(cmp_hi, false);
+
+    void *ok = g_llvm_api.binop_create(MW4_LLVM_OP_AND, cmp_lo, cmp_hi, &empty, insert_before);
+    if (!ok) return val;
+
+    void *sel = g_llvm_api.select_create(ok, val, c_fb, &empty, insert_before, NULL);
+    if (!sel) return val;
+    g_llvm_api.inst_set_fast(sel, false);
+
+    if (out_cmp_lo) *out_cmp_lo = cmp_lo;
+    if (out_cmp_hi) *out_cmp_hi = cmp_hi;
+    return sel;
+}
+
+static int mw4_clamp_input_op(void *inst, uint32_t op_idx, double lo, double hi, double fb)
+{
+    void *val = mw4_llvm_user_get_op(inst, op_idx);
+    if (!val || !mw4_llvm_val_is_runtime(val)) return 0;
+    if (!mw4_llvm_type_is_f32_or_vec_f32(mw4_llvm_val_type(val))) return 0;
+    void *clamped = mw4_emit_clamp_finite(val, lo, hi, fb, inst, NULL, NULL);
+    if (clamped == val) return 0;
+    g_llvm_api.user_set_op(inst, op_idx, clamped);
+    return 1;
+}
+
+static int mw4_clamp_inst_output(void *inst, void *next_inst, double lo, double hi, double fb)
+{
+    if (!inst || !next_inst) return 0;
+    if (!mw4_llvm_type_is_f32_or_vec_f32(mw4_llvm_val_type(inst))) return 0;
+
+    void *cmp_lo = NULL;
+    void *cmp_hi = NULL;
+    void *sel = mw4_emit_clamp_finite(inst, lo, hi, fb, next_inst, &cmp_lo, &cmp_hi);
+    if (sel == inst || !cmp_lo || !cmp_hi) return 0;
+
+    g_llvm_api.val_rauw(inst, sel);
+    g_llvm_api.user_set_op(cmp_lo, 0U, inst);
+    g_llvm_api.user_set_op(cmp_hi, 0U, inst);
+    g_llvm_api.user_set_op(sel, 1U, inst);
+    return 1;
+}
+
+static int mw4_is_air_saturate_name(mw4_llvm_strref_t nm)
+{
+    return mw4_strref_starts_with(nm, "air.fast_saturate.") ||
+           mw4_strref_starts_with(nm, "air.saturate.");
+}
+
+static int mw4_is_air_fmax_name(mw4_llvm_strref_t nm)
+{
+    return mw4_strref_starts_with(nm, "air.fast_fmax.") ||
+           mw4_strref_starts_with(nm, "air.fmax.");
+}
+
+static int mw4_is_air_math_clamp_name(mw4_llvm_strref_t nm)
+{
+    return mw4_strref_starts_with(nm, "air.fast_sqrt.") ||
+           mw4_strref_starts_with(nm, "air.sqrt.") ||
+           mw4_strref_starts_with(nm, "air.fast_rsqrt.") ||
+           mw4_strref_starts_with(nm, "air.rsqrt.") ||
+           mw4_strref_starts_with(nm, "air.fast_log") ||
+           mw4_strref_starts_with(nm, "air.log") ||
+           mw4_strref_starts_with(nm, "air.fast_acos.") ||
+           mw4_strref_starts_with(nm, "air.acos.");
+}
+
+static int mw4_is_air_tex_read_or_sample_name(mw4_llvm_strref_t nm)
+{
+    return mw4_strref_starts_with(nm, "air.read_texture_") ||
+           mw4_strref_starts_with(nm, "air.sample_texture_");
+}
+
+static int mw4_is_air_tex_write_name(mw4_llvm_strref_t nm)
+{
+    return mw4_strref_starts_with(nm, "air.write_texture_");
+}
+
+static int mw4_clamp_tex_write_call(void *call_inst, double lo, double hi, double fb)
+{
+    if (mw4_llvm_user_has_descriptor(call_inst)) return 0;
+    uint32_t nops = mw4_llvm_user_num_ops(call_inst);
+    if (nops < 3U) return 0;
+    uint32_t nargs = nops - 1U;
+    /* Find the float / <N x float> pixel value argument (arg 0 is texture ptr;
+     * coords/slice are integer; skips integer UAV writes like .u.v4i32). */
+    for (uint32_t a = 1U; a < nargs; a++) {
+        void *arg = mw4_llvm_user_get_op(call_inst, a);
+        if (arg && mw4_llvm_type_is_f32_or_vec_f32(mw4_llvm_val_type(arg))) {
+            return mw4_clamp_input_op(call_inst, a, lo, hi, fb);
+        }
+    }
+    return 0;
+}
+
+/* Exported for offline dominance regression tests: returns 1 iff every external
+ * input (vt, rt, rs, vs for k=0..2) is non-NULL and strictly outside insts[0..11],
+ * guaranteeing clamps inserted before insts[0] strictly dominate all uses. */
+__attribute__((visibility("default")))
+int mw4_rt_check_fog_merge_dominance(void *const insts[12], void *const inputs[12])
+{
+    if (!insts || !inputs) return 0;
+    for (int m = 0; m < 12; m++) {
+        void *v = inputs[m];
+        if (!v) return 0;
+        for (int j = 0; j < 12; j++) {
+            if (v == insts[j]) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Match exact 12-instruction volumetric+raymarched fog merge block in e078_fog_comp:
+ *   i0..i2: fmul vt[k], rt[k]
+ *   i3..i5: fmul vt[k], rs[k]
+ *   i6..i8: fadd vs[k], i3..i5
+ *   i9..i11: call @air.(fast_)saturate.f32(i0..i2)
+ * Returns number of clamps inserted (0 if pattern does not match at node0).
+ * Sets *out_skip_to_node to node after i11 when matched. */
+static uint32_t mw4_try_patch_fog_merge_block(void *node0, void *bb_sent, void **out_skip_to_node)
+{
+    void *nodes[12];
+    void *insts[12];
+    void *cur = node0;
+    for (int k = 0; k < 12; k++) {
+        if (!cur || cur == bb_sent) return 0U;
+        nodes[k] = cur;
+        insts[k] = (uint8_t *)cur - 0x18;
+        cur = *(void **)((uint8_t *)cur + 0x08);
+    }
+    void *after11 = cur;
+
+    for (int k = 0; k < 6; k++) {
+        if (mw4_llvm_val_subclass(insts[k]) != (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_FMUL)) return 0U;
+    }
+    for (int k = 6; k < 9; k++) {
+        if (mw4_llvm_val_subclass(insts[k]) != (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_FADD)) return 0U;
+    }
+    for (int k = 9; k < 12; k++) {
+        void *callee = mw4_llvm_call_get_callee(insts[k]);
+        if (!callee || !mw4_is_air_saturate_name(g_llvm_api.val_get_name(callee))) return 0U;
+    }
+
+    /* Verify exact SSA wiring AND strict dominance of all external inputs before ANY mutation */
+    void *ext_inputs[12];
+    for (int k = 0; k < 3; k++) {
+        void *vt = mw4_llvm_user_get_op(insts[k], 0U);
+        void *rt = mw4_llvm_user_get_op(insts[k], 1U);
+        void *rs = mw4_llvm_user_get_op(insts[3 + k], 1U);
+        void *vs = mw4_llvm_user_get_op(insts[6 + k], 0U);
+        if (!vt || mw4_llvm_user_get_op(insts[3 + k], 0U) != vt) return 0U;
+        if (mw4_llvm_user_get_op(insts[6 + k], 1U) != insts[3 + k]) return 0U;
+        if (mw4_llvm_user_get_op(insts[9 + k], 0U) != insts[k]) return 0U;
+        ext_inputs[k * 4 + 0] = vt;
+        ext_inputs[k * 4 + 1] = rt;
+        ext_inputs[k * 4 + 2] = rs;
+        ext_inputs[k * 4 + 3] = vs;
+    }
+    if (!mw4_rt_check_fog_merge_dominance(insts, ext_inputs)) {
+        return 0U;
+    }
+
+    uint32_t clamps = 0U;
+    for (int k = 0; k < 3; k++) {
+        void *vt = mw4_llvm_user_get_op(insts[k], 0U);
+        void *rt = mw4_llvm_user_get_op(insts[k], 1U);
+        void *rs = mw4_llvm_user_get_op(insts[3 + k], 1U);
+        void *vs = mw4_llvm_user_get_op(insts[6 + k], 0U);
+
+        if (vt && mw4_llvm_val_is_runtime(vt)) {
+            void *vt_s = mw4_emit_clamp_finite(vt, 0.0, 1.0e6, 1.0, insts[0], NULL, NULL);
+            if (vt_s != vt) {
+                g_llvm_api.user_set_op(insts[k], 0U, vt_s);
+                g_llvm_api.user_set_op(insts[3 + k], 0U, vt_s);
+                clamps++;
+            }
+        }
+        if (rt && mw4_llvm_val_is_runtime(rt)) {
+            void *rt_s = mw4_emit_clamp_finite(rt, 0.0, 1.0e6, 1.0, insts[0], NULL, NULL);
+            if (rt_s != rt) {
+                g_llvm_api.user_set_op(insts[k], 1U, rt_s);
+                clamps++;
+            }
+        }
+        if (rs && mw4_llvm_val_is_runtime(rs)) {
+            void *rs_s = mw4_emit_clamp_finite(rs, 0.0, 65000.0, 0.0, insts[0], NULL, NULL);
+            if (rs_s != rs) {
+                g_llvm_api.user_set_op(insts[3 + k], 1U, rs_s);
+                clamps++;
+            }
+        }
+        if (vs && mw4_llvm_val_is_runtime(vs)) {
+            void *vs_s = mw4_emit_clamp_finite(vs, 0.0, 65000.0, 0.0, insts[0], NULL, NULL);
+            if (vs_s != vs) {
+                g_llvm_api.user_set_op(insts[6 + k], 0U, vs_s);
+                clamps++;
+            }
+        }
+    }
+
+    /* Clamp combined scattering outputs (i6..i8) to [0.0, 65000.0] -> 0.0
+     * and combined transmittance inputs to fast_saturate (i9..i11) to [0.0, 1e6] -> 1.0. */
+    for (int k = 0; k < 3; k++) {
+        void *next_after_add = (k < 2) ? insts[6 + k + 1] : insts[9];
+        clamps += (uint32_t)mw4_clamp_inst_output(insts[6 + k], next_after_add, 0.0, 65000.0, 0.0);
+        clamps += (uint32_t)mw4_clamp_input_op(insts[9 + k], 0U, 0.0, 1.0e6, 1.0);
+    }
+
+    *out_skip_to_node = after11;
+    return clamps;
+}
+
+/* Exported for offline unit testing of Hook 8 EFT strip predicate */
+__attribute__((visibility("default")))
+int mw4_rt_is_air_atomic_global_name(const char *name)
+{
+    if (!name) return 0;
+    return (strncmp(name, "air.atomic.global.", 18) == 0) ? 1 : 0;
+}
+
+__attribute__((visibility("default")))
+int mw4_rt_should_strip_eft(uint32_t wrote3d, uint32_t rt_nops, int has_atomic_global)
+{
+    if (wrote3d != 0U) return 1;
+    return (rt_nops == 0U && has_atomic_global != 0) ? 1 : 0;
+}
+
+static int mw4_module_has_air_atomic_global_decl(void *mod)
+{
+    if (!mod) return 0;
+    void *fn_sent = (uint8_t *)mod + 0x18;
+    void *fn_node = *(void **)((uint8_t *)mod + 0x20);
+    while (fn_node && fn_node != fn_sent) {
+        void *fn = (uint8_t *)fn_node - 0x38;
+        fn_node = *(void **)((uint8_t *)fn_node + 0x08);
+        if (!g_llvm_api.gv_is_decl(fn)) continue;
+        mw4_llvm_strref_t nm = g_llvm_api.val_get_name(fn);
+        if (mw4_strref_starts_with(nm, "air.atomic.global.")) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void mw4_strip_early_fragment_tests(void *mod, void *ctx, uint32_t wrote3d)
+{
+    if (!mod || !ctx) return;
+    mw4_llvm_twine_t nm_frag = mw4_twine_cstr("air.fragment");
+    void *nmd = g_llvm_api.mod_get_named_md(mod, &nm_frag);
+    if (!nmd) return;
+
+    int atomic_global_checked = 0;
+    int has_atomic_global = 0;
+
+    uint32_t n_entries = g_llvm_api.nmd_num_ops(nmd);
+    for (uint32_t ei = 0; ei < n_entries; ei++) {
+        void *md_tuple = g_llvm_api.nmd_get_op(nmd, ei);
+        if (!md_tuple) continue;
+
+        uint32_t nops = *(const uint32_t *)((const uint8_t *)md_tuple + 0x08);
+        if (nops == 0U || nops > 64U) continue;
+        void *const *ops = (void *const *)((const uint8_t *)md_tuple - (size_t)nops * 8ULL);
+
+        void *filtered[64];
+        uint32_t out_n = 0U;
+        int has_eft = 0;
+        for (uint32_t j = 0; j < nops; j++) {
+            void *op = ops[j];
+            if (op && (*(const uint8_t *)op == MW4_LLVM_MD_STRING_KIND)) {
+                mw4_llvm_strref_t sr = g_llvm_api.mdstring_get_str(op);
+                if (mw4_strref_equals(sr, "early_fragment_tests")) {
+                    has_eft = 1;
+                    continue;
+                }
+            }
+            filtered[out_n++] = op;
+        }
+        if (!has_eft) continue;
+
+        uint32_t rt_nops = UINT32_MAX;
+        if (wrote3d == 0U) {
+            if (nops >= 2U) {
+                void *rt_md = ops[1];
+                if (rt_md && (*(const uint8_t *)rt_md == MW4_LLVM_MD_TUPLE_KIND)) {
+                    rt_nops = *(const uint32_t *)((const uint8_t *)rt_md + 0x08);
+                }
+            }
+            if (rt_nops == 0U && !atomic_global_checked) {
+                has_atomic_global = mw4_module_has_air_atomic_global_decl(mod);
+                atomic_global_checked = 1;
+            }
+        }
+
+        if (!mw4_rt_should_strip_eft(wrote3d, rt_nops, has_atomic_global)) {
+            continue;
+        }
+
+        void *new_tuple = g_llvm_api.mdtuple_get_impl(ctx, filtered, (size_t)out_n, 0U, true);
+        if (new_tuple) {
+            g_llvm_api.nmd_set_op(nmd, ei, new_tuple);
+            uint64_t cnt = atomic_fetch_add_explicit(&g_mw4_rt_eft_w3d_stripped_cnt, 1ULL,
+                                                     memory_order_relaxed) + 1ULL;
+            if (g_verbose || cnt <= 8ULL) {
+                fprintf(stderr,
+                        "[mw4-rt] stripped early_fragment_tests from %s fragment shader (#%llu)\n",
+                        wrote3d ? "write_texture_3d" : "0RT+air.atomic.global",
+                        (unsigned long long)cnt);
+                fflush(stderr);
+            }
+        }
+    }
+}
+
+static int mw4_ptr_traces_to(const void *ptr, const void *target)
+{
+    const void *cur = ptr;
+    for (int depth = 0; depth < 6 && cur != NULL; depth++) {
+        if (cur == target) return 1;
+        uint8_t sc = mw4_llvm_val_subclass(cur);
+        if (sc != (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_GEP) &&
+            sc != (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_BITCAST)) {
+            return 0;
+        }
+        if (mw4_llvm_user_num_ops(cur) == 0U) return 0;
+        cur = mw4_llvm_user_get_op(cur, 0U);
+    }
+    return 0;
+}
+
+static void *mw4_find_ret_alloca(void *fn)
+{
+    void *bb_sent = (uint8_t *)fn + 0x48;
+    void *bb_node = *(void **)((uint8_t *)fn + 0x50);
+    while (bb_node && bb_node != bb_sent) {
+        void *bb = (uint8_t *)bb_node - 0x18;
+        bb_node = *(void **)((uint8_t *)bb_node + 0x08);
+        void *inst_sent = (uint8_t *)bb + 0x28;
+        void *inst_node = *(void **)((uint8_t *)bb + 0x30);
+        while (inst_node && inst_node != inst_sent) {
+            void *inst = (uint8_t *)inst_node - 0x18;
+            inst_node = *(void **)((uint8_t *)inst_node + 0x08);
+            if (mw4_llvm_val_subclass(inst) != (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_RET)) continue;
+            if (mw4_llvm_user_num_ops(inst) != 1U) continue;
+            void *rv = mw4_llvm_user_get_op(inst, 0U);
+            if (rv && mw4_llvm_val_subclass(rv) == (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_LOAD) &&
+                mw4_llvm_user_num_ops(rv) >= 1U) {
+                void *src = mw4_llvm_user_get_op(rv, 0U);
+                if (src && mw4_llvm_val_subclass(src) == (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_ALLOCA)) {
+                    return src;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static void mw4_sanitize_air_module(void *mod, uint32_t cls)
+{
+    if (!mod || cls == 0U) return;
+
+    void *fn_sent = (uint8_t *)mod + 0x18;
+    void *fn_node = *(void **)((uint8_t *)mod + 0x20);
+    uint32_t total_clamps = 0U;
+
+    while (fn_node && fn_node != fn_sent) {
+        void *fn = (uint8_t *)fn_node - 0x38;
+        fn_node = *(void **)((uint8_t *)fn_node + 0x08);
+        if (g_llvm_api.gv_is_decl(fn)) continue;
+
+        mw4_llvm_strref_t fn_name = g_llvm_api.val_get_name(fn);
+        int is_compute_fn = mw4_strref_starts_with(fn_name, "cs_");
+        uint32_t eff_cls = cls;
+        if (is_compute_fn) {
+            eff_cls &= ~MW4_SAN_FOG_COMP;
+        }
+        if (eff_cls == 0U) continue;
+
+        void *ret_alloca = ((eff_cls & MW4_SAN_FOG_COMP) != 0U) ? mw4_find_ret_alloca(fn) : NULL;
+
+        void *bb_sent = (uint8_t *)fn + 0x48;
+        void *bb_node = *(void **)((uint8_t *)fn + 0x50);
+        while (bb_node && bb_node != bb_sent) {
+            void *bb = (uint8_t *)bb_node - 0x18;
+            bb_node = *(void **)((uint8_t *)bb_node + 0x08);
+
+            void *inst_sent = (uint8_t *)bb + 0x28;
+            void *inst_node = *(void **)((uint8_t *)bb + 0x30);
+            while (inst_node && inst_node != inst_sent) {
+                /* Save next node BEFORE any IR insertion so newly created
+                 * fcmp/and/select instructions are never re-processed. */
+                void *next_node = *(void **)((uint8_t *)inst_node + 0x08);
+                void *inst      = (uint8_t *)inst_node - 0x18;
+                void *next_inst = (next_node && next_node != inst_sent)
+                                    ? ((uint8_t *)next_node - 0x18) : NULL;
+                uint8_t sc      = mw4_llvm_val_subclass(inst);
+
+                /* 1. SAN_FOG_COMP: exact fog merge block, saturate NaN guard, and RT output guard */
+                if ((eff_cls & MW4_SAN_FOG_COMP) != 0U) {
+                    if (sc == (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_FMUL)) {
+                        void *skip_node = NULL;
+                        uint32_t mc = mw4_try_patch_fog_merge_block(inst_node, inst_sent, &skip_node);
+                        if (mc > 0U && skip_node != NULL) {
+                            total_clamps += mc;
+                            inst_node = skip_node;
+                            continue;
+                        }
+                    } else if (sc == (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_CALL)) {
+                        void *callee = mw4_llvm_call_get_callee(inst);
+                        if (callee && mw4_is_air_saturate_name(g_llvm_api.val_get_name(callee))) {
+                            /* Signed-preserving [-1e6, 1e6] -> 1.0 preserves saturate(-x)==0
+                             * while preventing fast_saturate(NaN/Inf) -> 0.0 black blocks. */
+                            total_clamps += (uint32_t)mw4_clamp_input_op(inst, 0U, -1.0e6, 1.0e6, 1.0);
+                        }
+                    } else if (sc == (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_STORE)) {
+                        if (ret_alloca != NULL && mw4_llvm_user_num_ops(inst) >= 2U) {
+                            void *dst = mw4_llvm_user_get_op(inst, 1U);
+                            if (mw4_ptr_traces_to(dst, ret_alloca)) {
+                                total_clamps += (uint32_t)mw4_clamp_input_op(inst, 0U, 0.0, 65000.0, 0.0);
+                            }
+                        }
+                    } else if (sc == (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_RET)) {
+                        if (mw4_llvm_user_num_ops(inst) == 1U) {
+                            void *rv = mw4_llvm_user_get_op(inst, 0U);
+                            if (rv && mw4_llvm_val_subclass(rv) == (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_INSERTVALUE) &&
+                                mw4_llvm_user_num_ops(rv) == 2U) {
+                                total_clamps += (uint32_t)mw4_clamp_input_op(rv, 1U, 0.0, 65000.0, 0.0);
+                            } else if (rv && mw4_llvm_val_is_runtime(rv) &&
+                                       mw4_llvm_type_is_f32_or_vec_f32(mw4_llvm_val_type(rv))) {
+                                total_clamps += (uint32_t)mw4_clamp_input_op(inst, 0U, 0.0, 65000.0, 0.0);
+                            }
+                        }
+                    }
+                }
+
+                /* 2. SAN_VOL_SCATTER: RGB9E5 fast_fmax input guard + texture write guard */
+                if ((eff_cls & MW4_SAN_VOL_SCATTER) != 0U &&
+                    sc == (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_CALL)) {
+                    void *callee = mw4_llvm_call_get_callee(inst);
+                    if (callee) {
+                        mw4_llvm_strref_t cnm = g_llvm_api.val_get_name(callee);
+                        if (mw4_is_air_fmax_name(cnm) && mw4_llvm_user_num_ops(inst) >= 3U) {
+                            void *op0 = mw4_llvm_user_get_op(inst, 0U);
+                            void *op1 = mw4_llvm_user_get_op(inst, 1U);
+                            float cv = 0.0f;
+                            int has_nonneg_const = 0;
+                            int has_neg_const = 0;
+                            if (mw4_llvm_try_const_f32(op0, &cv)) {
+                                if (cv >= 0.0f) has_nonneg_const = 1;
+                                else has_neg_const = 1;
+                            }
+                            if (mw4_llvm_try_const_f32(op1, &cv)) {
+                                if (cv >= 0.0f) has_nonneg_const = 1;
+                                else has_neg_const = 1;
+                            }
+                            double lo = (has_nonneg_const && !has_neg_const) ? 0.0 : -65000.0;
+                            total_clamps += (uint32_t)mw4_clamp_input_op(inst, 0U, lo, 65408.0, 0.0);
+                            total_clamps += (uint32_t)mw4_clamp_input_op(inst, 1U, lo, 65408.0, 0.0);
+                        } else if (mw4_is_air_tex_write_name(cnm)) {
+                            total_clamps += (uint32_t)mw4_clamp_tex_write_call(inst, -65000.0, 65000.0, 0.0);
+                        }
+                    }
+                }
+
+                /* 3. SAN_VOL_ACCUM | SAN_SKY_FOG: fdiv, sqrt/rsqrt/log/acos, tex reads & writes */
+                if ((eff_cls & (MW4_SAN_VOL_ACCUM | MW4_SAN_SKY_FOG)) != 0U) {
+                    if (sc == (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_FDIV)) {
+                        total_clamps += (uint32_t)mw4_clamp_inst_output(inst, next_inst, -65000.0, 65000.0, 0.0);
+                    } else if (sc == (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_EXTRACTVALUE)) {
+                        void *agg = mw4_llvm_user_get_op(inst, 0U);
+                        void *callee = mw4_llvm_call_get_callee(agg);
+                        if (callee && mw4_is_air_tex_read_or_sample_name(g_llvm_api.val_get_name(callee))) {
+                            total_clamps += (uint32_t)mw4_clamp_inst_output(inst, next_inst, -65000.0, 65000.0, 0.0);
+                        }
+                    } else if (sc == (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_CALL)) {
+                        void *callee = mw4_llvm_call_get_callee(inst);
+                        if (callee) {
+                            mw4_llvm_strref_t cnm = g_llvm_api.val_get_name(callee);
+                            if (mw4_is_air_math_clamp_name(cnm) || mw4_is_air_tex_read_or_sample_name(cnm)) {
+                                total_clamps += (uint32_t)mw4_clamp_inst_output(inst, next_inst, -65000.0, 65000.0, 0.0);
+                            } else if (mw4_is_air_tex_write_name(cnm)) {
+                                total_clamps += (uint32_t)mw4_clamp_tex_write_call(inst, -65000.0, 65000.0, 0.0);
+                            }
+                        }
+                    }
+                }
+
+                /* 4. SAN_DEFERRED_EFFECT: texture writes */
+                if ((eff_cls & MW4_SAN_DEFERRED_EFFECT) != 0U &&
+                    (eff_cls & (MW4_SAN_VOL_ACCUM | MW4_SAN_SKY_FOG | MW4_SAN_VOL_SCATTER)) == 0U &&
+                    sc == (MW4_LLVM_VAL_INST_BASE + MW4_LLVM_OP_CALL)) {
+                    void *callee = mw4_llvm_call_get_callee(inst);
+                    if (callee && mw4_is_air_tex_write_name(g_llvm_api.val_get_name(callee))) {
+                        total_clamps += (uint32_t)mw4_clamp_tex_write_call(inst, -65000.0, 65000.0, 0.0);
+                    }
+                }
+
+                inst_node = next_node;
+            }
+        }
+    }
+
+    if (total_clamps > 0U) {
+        uint64_t scnt = atomic_fetch_add_explicit(&g_mw4_rt_fog_san_shaders, 1ULL, memory_order_relaxed) + 1ULL;
+        atomic_fetch_add_explicit(&g_mw4_rt_fog_san_clamps, (uint64_t)total_clamps, memory_order_relaxed);
+        if (g_verbose) {
+            fprintf(stderr, "[mw4-rt] sanitized shader #%llu (cls=0x%x clamps=%u)\n",
+                    (unsigned long long)scnt, cls, total_clamps);
+            fflush(stderr);
+        }
+    }
+}
+
+__attribute__((visibility("default")))
+void mw4_rt_post_airbuilder_convert_c(void *air_builder, uint32_t ok)
+{
+    if (!air_builder || (ok & 1U) == 0U) return;
+
+    uint32_t wrote3d = g_tls_wrote_tex3d;
+    uint32_t san_cls = g_tls_san_class;
+
+    int run_eft = g_eft_w3d_enabled &&
+                  atomic_load_explicit(&g_mw4_rt_eft_w3d_patched, memory_order_relaxed);
+    int run_san = (san_cls != 0U) && g_fog_san_enabled &&
+                  atomic_load_explicit(&g_mw4_rt_fog_san_patched, memory_order_relaxed);
+    if (!run_eft && !run_san) return;
+
+    void *mod = *(void *const *)((const uint8_t *)air_builder + 0xa8);
+    void *ctx = *(void *const *)((const uint8_t *)air_builder + 0xb0);
+    if (!mod) return;
+
+    if (run_eft) {
+        mw4_strip_early_fragment_tests(mod, ctx, wrote3d);
+    }
+
+    if (run_san) {
+        mw4_sanitize_air_module(mod, san_cls);
+    }
+}
+
+/* Verified GPTK 4.0b4 arm64 Mach-O LC_UUID allowlist (fail-closed on any other build) */
+static const uint8_t kGptk40b4MetalIRConverterUuid[16] = {
+    0x2c, 0x8a, 0x73, 0x77, 0x71, 0x6c, 0x33, 0xf7,
+    0x9b, 0x43, 0xa5, 0x53, 0xf4, 0x37, 0x69, 0x2a
+}; /* 2C8A7377-716C-33F7-9B43-A553F437692A */
+
+static const uint8_t kGptk40b4D3DMetalUuid[16] = {
+    0x12, 0x6a, 0x1e, 0x4c, 0x1c, 0xd2, 0x31, 0x7e,
+    0xbb, 0xca, 0x1c, 0xf1, 0x3d, 0x87, 0x58, 0x7e
+}; /* 126A1E4C-1CD2-317E-BBCA-1CF13D87587E */
+
+static int resolve_llvm_ir_api(const struct mach_header_64 *mh, intptr_t slide,
+                               int *out_eft_api_ok, int *out_san_api_ok)
+{
+    /* Verify LLVM internal struct offsets directly from libmetalirconverter code (fail-closed) */
+    uint64_t p_fn_icnt = find_macho_sym(mh, slide, "__ZNK4llvm8Function19getInstructionCountEv");
+    uint64_t p_bb_nonphi = find_macho_sym(mh, slide, "__ZNK4llvm10BasicBlock29getFirstNonPHIOrDbgOrLifetimeEb");
+    uint64_t p_md_rep = find_macho_sym(mh, slide, "__ZN4llvm6MDNode18replaceOperandWithEjPNS_8MetadataE");
+    uint64_t p_user_set = find_macho_sym(mh, slide, "__ZN4llvm4User10setOperandEjPNS_5ValueE");
+
+    int layout_ok = 0;
+    if (p_fn_icnt && p_bb_nonphi && p_md_rep && p_user_set) {
+        uint32_t w_fn[2] = {0}, w_bb[2] = {0}, w_md[2] = {0}, w_us[6] = {0}, w_us_ho = 0;
+        if (safe_read(p_fn_icnt + 0x30ULL, w_fn, sizeof(w_fn)) &&
+            w_fn[0] == 0x91012017U && /* add x23, x0, #0x48 */
+            w_fn[1] == 0xf9402818U && /* ldr x24, [x0, #0x50] */
+            safe_read(p_bb_nonphi + 0x10ULL, w_bb, sizeof(w_bb)) &&
+            w_bb[0] == 0x9100a015U && /* add x21, x0, #0x28 */
+            w_bb[1] == 0xf9401816U && /* ldr x22, [x0, #0x30] */
+            safe_read(p_md_rep + 0x0cULL, w_md, sizeof(w_md)) &&
+            w_md[0] == 0xb9400808U && /* ldr w8, [x0, #0x8] */
+            w_md[1] == 0xcb080c08U && /* sub x8, x0, x8, lsl #3 */
+            safe_read(p_user_set, w_us, sizeof(w_us)) &&
+            w_us[0] == 0xb9401408U && /* ldr w8, [x0, #0x14] */
+            w_us[1] == 0x37f002a8U && /* tbnz w8, #0x1e, +0x54 (HasHungOffUses bit 30) */
+            w_us[2] == 0x92406908U && /* and x8, x8, #0x7ffffff (27-bit NumOps mask) */
+            w_us[3] == 0xcb081408U && /* sub x8, x0, x8, lsl #5 (32-byte Use stride) */
+            w_us[4] == 0x2a0103e9U && /* mov w9, w1 */
+            w_us[5] == 0x8b091508U && /* add x8, x8, x9, lsl #5 (idx * 32) */
+            safe_read(p_user_set + 0x58ULL, &w_us_ho, 4) &&
+            w_us_ho == 0xf85f8008U) { /* ldur x8, [x0, #-0x8] (hung-off uses ptr) */
+            layout_ok = 1;
+        }
+    }
+    if (!layout_ok) {
+        *out_eft_api_ok = 0;
+        *out_san_api_ok = 0;
+        return 0;
+    }
+
+    g_llvm_api.mod_get_named_md = (mw4_llvm_mod_get_named_md_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm6Module16getNamedMetadataERKNS_5TwineE");
+    g_llvm_api.nmd_num_ops = (mw4_llvm_nmd_num_ops_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm11NamedMDNode14getNumOperandsEv");
+    g_llvm_api.nmd_get_op = (mw4_llvm_nmd_get_op_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm11NamedMDNode10getOperandEj");
+    g_llvm_api.nmd_set_op = (mw4_llvm_nmd_set_op_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZN4llvm11NamedMDNode10setOperandEjPNS_6MDNodeE");
+    g_llvm_api.mdtuple_get_impl = (mw4_llvm_mdtuple_get_impl_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZN4llvm7MDTuple7getImplERNS_11LLVMContextENS_8ArrayRefIPNS_8MetadataEEENS4_11StorageTypeEb");
+    g_llvm_api.mdstring_get_str = (mw4_llvm_mdstring_get_str_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm8MDString9getStringEv");
+
+    g_llvm_api.const_fp_get = (mw4_llvm_const_fp_get_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZN4llvm10ConstantFP3getEPNS_4TypeEd");
+    g_llvm_api.cmp_create = (mw4_llvm_cmp_create_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZN4llvm7CmpInst6CreateENS_11Instruction8OtherOpsENS0_9PredicateEPNS_5ValueES5_RKNS_5TwineEPS1_");
+    g_llvm_api.binop_create = (mw4_llvm_binop_create_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZN4llvm14BinaryOperator6CreateENS_11Instruction9BinaryOpsEPNS_5ValueES4_RKNS_5TwineEPS1_");
+    g_llvm_api.select_create = (mw4_llvm_select_create_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZN4llvm10SelectInst6CreateEPNS_5ValueES2_S2_RKNS_5TwineEPNS_11InstructionES7_");
+    g_llvm_api.user_set_op = (mw4_llvm_user_set_op_fn)(uintptr_t)p_user_set;
+    g_llvm_api.val_rauw = (mw4_llvm_val_rauw_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZN4llvm5Value18replaceAllUsesWithEPS0_");
+    g_llvm_api.val_get_name = (mw4_llvm_val_get_name_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm5Value7getNameEv");
+    g_llvm_api.gv_is_decl = (mw4_llvm_gv_is_decl_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm11GlobalValue13isDeclarationEv");
+    g_llvm_api.apfloat_to_f32 = (mw4_llvm_apfloat_to_f32_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm7APFloat14convertToFloatEv");
+    g_llvm_api.inst_set_fast = (mw4_llvm_inst_set_fast_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZN4llvm11Instruction7setFastEb");
+
+    *out_eft_api_ok = (g_llvm_api.mod_get_named_md && g_llvm_api.nmd_num_ops &&
+                       g_llvm_api.nmd_get_op && g_llvm_api.nmd_set_op &&
+                       g_llvm_api.mdtuple_get_impl && g_llvm_api.mdstring_get_str &&
+                       g_llvm_api.val_get_name && g_llvm_api.gv_is_decl) ? 1 : 0;
+
+    *out_san_api_ok = (g_llvm_api.const_fp_get && g_llvm_api.cmp_create &&
+                       g_llvm_api.binop_create && g_llvm_api.select_create &&
+                       g_llvm_api.user_set_op && g_llvm_api.val_rauw &&
+                       g_llvm_api.val_get_name && g_llvm_api.gv_is_decl &&
+                       g_llvm_api.apfloat_to_f32 && g_llvm_api.inst_set_fast) ? 1 : 0;
+
+    return (*out_eft_api_ok || *out_san_api_ok) ? 1 : 0;
+}
+
+static void mw4_fallback_rtz_on_fog_san_fail(void)
+{
+    if (!g_fog_san_enabled) return;
+    if (atomic_load_explicit(&g_mw4_rt_fog_san_patched, memory_order_relaxed)) return;
+
+    int flipped_rtz = 0;
+    if (!env_is_zero("MW4_D3DM_FORCE_RTZ_TEXWRITE") && !env_is_one("MW4_D3DM_FAST_IR")) {
+        const char *cur = getenv("D3DM_FORCE_RTZ_TEXWRITE");
+        if (cur && strcmp(cur, "0") == 0) {
+            if (setenv("D3DM_FORCE_RTZ_TEXWRITE", "1", 1) == 0) {
+                flipped_rtz = 1;
+                fprintf(stderr,
+                        "[mw4-rt] fail-closed fallback: restored D3DM_FORCE_RTZ_TEXWRITE=1 (Hook 9 inactive)\n");
+            } else {
+                fprintf(stderr,
+                        "[mw4-rt] warning: setenv(D3DM_FORCE_RTZ_TEXWRITE=1) failed during Hook 9 fallback\n");
+            }
+            fflush(stderr);
+        }
+    }
+
+    const char *sfx = getenv("DIRHELPER_USER_DIR_SUFFIX");
+    if (sfx && sfx[0] && (flipped_rtz || strstr(sfx, ".fsan1") != NULL)) {
+        size_t slen = strlen(sfx);
+        const char kTag[] = ".rtz1fb";
+        size_t tlen = sizeof(kTag) - 1;
+        int has_tag = (slen >= tlen && memcmp(sfx + slen - tlen, kTag, tlen) == 0);
+        if (!has_tag) {
+            size_t keep = (slen + tlen < 240) ? slen : 232U;
+            char next_sfx[248];
+            memcpy(next_sfx, sfx, keep);
+            memcpy(next_sfx + keep, kTag, tlen + 1);
+            if (setenv("DIRHELPER_USER_DIR_SUFFIX", next_sfx, 1) != 0) {
+                fprintf(stderr,
+                        "[mw4-rt] warning: setenv(DIRHELPER_USER_DIR_SUFFIX) failed during Hook 9 fallback\n");
+                fflush(stderr);
+            }
+        }
+    }
+}
+
+static void try_hook_metalirconverter_fixes(const struct mach_header_64 *mh, intptr_t slide)
+{
+    if ((!g_eft_w3d_enabled && !g_fog_san_enabled) ||
+        atomic_load_explicit(&g_ir_fixes_installed, memory_order_acquire)) {
+        return;
+    }
+
+    if (!macho_uuid_matches(mh, kGptk40b4MetalIRConverterUuid)) {
+        fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter LC_UUID mismatch (Fix A/B disabled)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    int eft_api_ok = 0, san_api_ok = 0;
+    if (!resolve_llvm_ir_api(mh, slide, &eft_api_ok, &san_api_ok)) {
+        fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter LLVM IR API/layout mismatch (Fix A/B disabled)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    int want_eft = g_eft_w3d_enabled && eft_api_ok;
+    int want_san = g_fog_san_enabled && san_api_ok;
+    if (!want_eft && !want_san) {
+        fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter missing required LLVM symbols (eft=%d san=%d)\n",
+                eft_api_ok, san_api_ok);
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    uint64_t p_d2a_conv = find_macho_sym(mh, slide, kDxil2AirConvertSym);
+    uint64_t p_d2a_c2   = find_macho_sym(mh, slide, kDxil2AirC2Sym);
+    uint64_t p_ab_conv  = find_macho_sym(mh, slide, kAirBuilderConvertSym);
+    uint64_t p_ab_c1    = find_macho_sym(mh, slide, kDxilAirBuilderC1Sym);
+    uint64_t p_twc      = find_macho_sym(mh, slide, kTexWriteCoreSym);
+
+    /* Verify DXIL2AIR::convert (+0x90 DXIL ptr/len) and DXIL2AIR::C2 (+0x74/+0x7c DXBC ptr/len) */
+    uint32_t w_d2a_dxil[2] = {0}, w_c2_ptr = 0, w_c2_len = 0;
+    if (!p_d2a_conv || !p_d2a_c2 || !p_ab_conv || !p_ab_c1 ||
+        !safe_read(p_d2a_conv + 0x90ULL, w_d2a_dxil, sizeof(w_d2a_dxil)) ||
+        w_d2a_dxil[0] != 0xf9406800U || /* ldr x0, [x0, #0xd0] */
+        w_d2a_dxil[1] != 0xb940d901U || /* ldr w1, [x8, #0xd8] */
+        !safe_read(p_d2a_c2 + 0x74ULL, &w_c2_ptr, 4) || w_c2_ptr != 0xf9006008U || /* str x8, [x0, #0xc0] */
+        !safe_read(p_d2a_c2 + 0x7cULL, &w_c2_len, 4) || w_c2_len != 0xb900c802U) { /* str w2, [x0, #0xc8] */
+        fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter DXIL2AIR layout mismatch (Fix A/B disabled)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    /* Verify AIRBuilder::convert Module/FunctionList (+0x60) and DXILAIRBuilder::C1 (+0xa8 Module*, +0xb0 Ctx*) */
+    uint32_t w_ab_mod[3] = {0}, w_ab_ctor = 0;
+    if (!safe_read(p_ab_conv + 0x60ULL, w_ab_mod, sizeof(w_ab_mod)) ||
+        w_ab_mod[0] != 0xf9405408U || /* ldr x8, [x0, #0xa8] */
+        w_ab_mod[1] != 0x91006116U || /* add x22, x8, #0x18 */
+        w_ab_mod[2] != 0xf9401117U || /* ldr x23, [x8, #0x20] */
+        !safe_read(p_ab_c1 + 0xa8ULL, &w_ab_ctor, 4) || w_ab_ctor != 0xa90a8402U) { /* stp x2, x1, [x0, #0xa8] */
+        fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter AIRBuilder layout mismatch (Fix A/B disabled)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    /* Preflight ALL required detour prologues BEFORE writing a single executable byte */
+    if (!preflight_static_detour6(p_d2a_conv, kExpectedDxil2AirConvertPrologue) ||
+        !preflight_static_detour6(p_ab_conv, kExpectedAirBuilderConvertPrologue)) {
+        fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter shared detour prologue mismatch (Fix A/B disabled)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    if (want_eft) {
+        uint32_t w_res = 0, w_kind = 0, w_cmp = 0;
+        if (!p_twc ||
+            !preflight_static_detour6(p_twc, kExpectedTexWriteCorePrologue) ||
+            !safe_read(p_twc + 0x48ULL, &w_res, 4) || w_res != 0xf9402cb9U || /* ldr x25, [x5, #0x58] */
+            !safe_read(p_twc + 0xf0ULL, &w_kind, 4) || w_kind != 0x38464f73U || /* ldrb w19, [x27, #0x64]! */
+            !safe_read(p_twc + 0x110ULL, &w_cmp, 4) || w_cmp != 0x71002a7fU) { /* cmp w19, #0xa */
+            fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter patchTextureWriteCore mismatch (Fix A disabled)\n");
+            fflush(stderr);
+            want_eft = 0;
+        }
+    }
+
+    if (!want_eft && !want_san) {
+        goto fail_closed;
+    }
+
+    /* Atomic multi-detour install with full rollback of detours 0..N-1 on any failure */
+    if (!install_static_detour6(p_d2a_conv, kExpectedDxil2AirConvertPrologue,
+                                mw4_rt_dxil2air_convert_tramp,
+                                &g_mw4_rt_dxil2air_convert_resume)) {
+        fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter DXIL2AIR::convert detour write failed\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+    if (!install_static_detour6(p_ab_conv, kExpectedAirBuilderConvertPrologue,
+                                mw4_rt_airbuilder_convert_tramp,
+                                &g_mw4_rt_airbuilder_convert_resume)) {
+        if (!rollback_static_detour6(p_d2a_conv, kExpectedDxil2AirConvertPrologue,
+                                     &g_mw4_rt_dxil2air_convert_resume)) {
+            fprintf(stderr, "[mw4-rt] FATAL: failed to roll back DXIL2AIR::convert detour; aborting\n");
+            fflush(stderr);
+            abort();
+        }
+        fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter AIRBuilder::convert detour write failed (rolled back)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    if (want_eft) {
+        if (!install_static_detour6(p_twc, kExpectedTexWriteCorePrologue,
+                                    mw4_rt_tex_write_core_tramp,
+                                    &g_mw4_rt_tex_write_resume)) {
+            int rb1 = rollback_static_detour6(p_ab_conv, kExpectedAirBuilderConvertPrologue,
+                                              &g_mw4_rt_airbuilder_convert_resume);
+            int rb2 = rollback_static_detour6(p_d2a_conv, kExpectedDxil2AirConvertPrologue,
+                                              &g_mw4_rt_dxil2air_convert_resume);
+            if (!rb1 || !rb2) {
+                fprintf(stderr, "[mw4-rt] FATAL: failed to roll back libmetalirconverter detours; aborting\n");
+                fflush(stderr);
+                abort();
+            }
+            fprintf(stderr, "[mw4-rt] fail-closed: libmetalirconverter patchTextureWriteCore detour write failed (rolled back)\n");
+            fflush(stderr);
+            goto fail_closed;
+        }
+        atomic_store_explicit(&g_mw4_rt_eft_w3d_patched, 1, memory_order_release);
+        fprintf(stderr, "[mw4-rt] guarded early_fragment_tests+write_texture_3d (libmetalirconverter)\n");
+        fflush(stderr);
+    }
+
+    if (want_san) {
+        atomic_store_explicit(&g_mw4_rt_fog_san_patched, 1, memory_order_release);
+        fprintf(stderr, "[mw4-rt] enabled 5-class fog/volumetric/scatter NaN/Inf sanitizer (libmetalirconverter)\n");
+        fflush(stderr);
+    }
+
+    mw4_fallback_rtz_on_fog_san_fail();
+    atomic_store_explicit(&g_ir_fixes_installed, 1, memory_order_release);
+    return;
+
+fail_closed:
+    mw4_fallback_rtz_on_fog_san_fail();
+    atomic_store_explicit(&g_ir_fixes_installed, 1, memory_order_release);
+}
+
+/* =========================================================================
+ * Hook 10 (Opt-In): D3DMetal ICB Batching Threshold / ForceICB Override
+ * ========================================================================= */
+
+static void try_override_d3dmetal_icb(const struct mach_header_64 *mh, intptr_t slide)
+{
+    if ((g_icb_threshold <= 0 && g_icb_force < 0) ||
+        atomic_load_explicit(&g_mw4_rt_icb_patched, memory_order_acquire)) {
+        return;
+    }
+
+    if (!macho_uuid_matches(mh, kGptk40b4D3DMetalUuid)) {
+        fprintf(stderr, "[mw4-rt] fail-closed: D3DMetal LC_UUID mismatch (ICB override disabled)\n");
+        fflush(stderr);
+        return;
+    }
+
+    uint64_t p_fn = find_macho_sym(mh, slide, "__ZN24D3D12CommandSignatureMPL15GetMPLSignatureEbjbj");
+    uint64_t p_thr = find_macho_sym(mh, slide,
+        "__ZZN24D3D12CommandSignatureMPL15GetMPLSignatureEbjbjE32ICBBatchingCommandCountThreshold");
+    uint64_t p_thr_g = find_macho_sym(mh, slide,
+        "__ZGVZN24D3D12CommandSignatureMPL15GetMPLSignatureEbjbjE32ICBBatchingCommandCountThreshold");
+    uint64_t p_frc = find_macho_sym(mh, slide,
+        "__ZZN24D3D12CommandSignatureMPL15GetMPLSignatureEbjbjE8ForceICB");
+    uint64_t p_frc_g = find_macho_sym(mh, slide,
+        "__ZGVZN24D3D12CommandSignatureMPL15GetMPLSignatureEbjbjE8ForceICB");
+    if (!p_fn || !p_thr || !p_thr_g || !p_frc || !p_frc_g) return;
+
+    /* Verify ALL 18 contiguous words across GetMPLSignature (+0x40..+0x84) plus default at +0x198,
+     * covering ADRP+ADD/LDR global-address calculations, guard checks, branches, load widths
+     * (ldr w8 / ldrb w8), and exact resolved symbol addresses. */
+    uint32_t w_seq[18] = {0}, w_def = 0;
+    uint64_t adrp_page = ((p_fn + 0x40ULL) & ~0xFFFULL) + (823ULL << 12);
+    if (!safe_read(p_fn + 0x40ULL, w_seq, sizeof(w_seq)) ||
+        w_seq[0]  != 0xf00019a8U || /* +0x40: adrp  x8, +823 pages */
+        w_seq[1]  != 0x91194108U || /* +0x44: add   x8, x8, #0x650 (thr guard) */
+        w_seq[2]  != 0x38bfc108U || /* +0x48: ldarb w8, [x8] */
+        w_seq[3]  != 0x360009e8U || /* +0x4c: tbz   w8, #0, init_thr */
+        w_seq[4]  != 0xf00019a8U || /* +0x50: adrp  x8, +823 pages */
+        w_seq[5]  != 0x91198108U || /* +0x54: add   x8, x8, #0x660 (force guard) */
+        w_seq[6]  != 0x38bfc108U || /* +0x58: ldarb w8, [x8] */
+        w_seq[7]  != 0x36000ac8U || /* +0x5c: tbz   w8, #0, init_force */
+        w_seq[8]  != 0x35000075U || /* +0x60: cbnz  w21, +0xc */
+        w_seq[9]  != 0x39421e68U || /* +0x64: ldrb  w8, [x19, #0x87] */
+        w_seq[10] != 0x37000128U || /* +0x68: tbnz  w8, #0, +0x24 */
+        w_seq[11] != 0xf00019a8U || /* +0x6c: adrp  x8, +823 pages */
+        w_seq[12] != 0xb9464908U || /* +0x70: ldr   w8, [x8, #0x648] (32-bit thr) */
+        w_seq[13] != 0x6b0802ffU || /* +0x74: cmp   w23, w8 */
+        w_seq[14] != 0x540000a2U || /* +0x78: b.hs  +0x14 */
+        w_seq[15] != 0xf00019a8U || /* +0x7c: adrp  x8, +823 pages */
+        w_seq[16] != 0x39596108U || /* +0x80: ldrb  w8, [x8, #0x658] (8-bit force) */
+        w_seq[17] != 0x37000048U || /* +0x84: tbnz  w8, #0, use_icb */
+        !safe_read(p_fn + 0x198ULL, &w_def, 4) || w_def != 0x52800328U ||
+        (adrp_page + 0x648ULL) != p_thr ||
+        (adrp_page + 0x650ULL) != p_thr_g ||
+        (adrp_page + 0x658ULL) != p_frc ||
+        (adrp_page + 0x660ULL) != p_frc_g) {
+        fprintf(stderr, "[mw4-rt] fail-closed: D3DMetal GetMPLSignature ICB layout mismatch\n");
+        fflush(stderr);
+        return;
+    }
+
+    if (g_icb_threshold > 0) {
+        *(uint32_t *)(uintptr_t)p_thr = (uint32_t)g_icb_threshold;
+        atomic_thread_fence(memory_order_release);
+        *(uint8_t *)(uintptr_t)p_thr_g = 1U;
+    }
+    if (g_icb_force >= 0) {
+        *(uint8_t *)(uintptr_t)p_frc = (uint8_t)(g_icb_force != 0 ? 1U : 0U);
+        atomic_thread_fence(memory_order_release);
+        *(uint8_t *)(uintptr_t)p_frc_g = 1U;
+    }
+
+    atomic_store_explicit(&g_mw4_rt_icb_patched, 1, memory_order_release);
+    fprintf(stderr, "[mw4-rt] overrode D3DMetal ICB settings (threshold=%d force=%d)\n",
+            g_icb_threshold, g_icb_force);
+    fflush(stderr);
+}
+
+/* =========================================================================
  * dyld Image Callback & Constructor
  * ========================================================================= */
 
@@ -2144,6 +3485,24 @@ static void on_image_added(const struct mach_header *mh, intptr_t slide)
         !strcasestr(fname, "libdxilconv") &&
         !strcasestr(fname, "libdxccontainer")) {
         try_hook_d3dmetal_cfs(mh64, slide);
+    }
+
+    /* Hook 8 & 9: libmetalirconverter.dylib in-process shader fixes (Fix A + Fix B) */
+    if ((g_eft_w3d_enabled || g_fog_san_enabled) &&
+        !atomic_load_explicit(&g_ir_fixes_installed, memory_order_acquire) &&
+        strcasestr(fname, "libmetalirconverter.dylib")) {
+        try_hook_metalirconverter_fixes(mh64, slide);
+    }
+
+    /* Hook 10: opt-in D3DMetal ICB batching threshold / ForceICB override */
+    if ((g_icb_threshold > 0 || g_icb_force >= 0) &&
+        !atomic_load_explicit(&g_mw4_rt_icb_patched, memory_order_acquire) &&
+        strcasestr(fname, "D3DMetal.framework") &&
+        !strcasestr(fname, "libmetalirconverter") &&
+        !strcasestr(fname, "libdxcompiler") &&
+        !strcasestr(fname, "libdxilconv") &&
+        !strcasestr(fname, "libdxccontainer")) {
+        try_override_d3dmetal_icb(mh64, slide);
     }
 
     /* Hook 2: winemac.so */
@@ -2217,6 +3576,10 @@ static void mw4_runtime_init(void)
 
     int ds_enabled         = !env_is_zero("MW4_DIRECT_SCANOUT");
     g_cap_fix_enabled      = !env_is_zero("MW4_CAP_FIX") && !env_is_zero("SIL_CAP_FIX");
+    g_eft_w3d_enabled      = !env_is_zero("MW4_EFT_W3D_FIX") && !env_is_zero("SIL_EFT_W3D_FIX");
+    g_fog_san_enabled      = !env_is_zero("MW4_FOG_SAN_FIX") && !env_is_zero("SIL_FOG_SAN_FIX");
+    g_icb_threshold        = (int)parse_u64_range_str(getenv("MW4_ICB_THRESHOLD"), 1ULL, 65535ULL);
+    g_icb_force            = parse_opt_bool_env("MW4_FORCE_ICB");
     g_verbose              = env_is_one("MW4_RUNTIME_VERBOSE") || env_is_one("SIL_BC_STAGE_VERBOSE");
 
     const char *nan_env = getenv("SIL_SAMPLE_NAN_STAGE_MASK");
@@ -2294,6 +3657,8 @@ static void mw4_runtime_init(void)
 
     int any_c_hook = g_stage_bc_enabled || (g_mw4_rt_reactive_mode >= 0) ||
                      (g_mw4_rt_vram_budget_bytes > 0) || g_cap_fix_enabled ||
+                     g_eft_w3d_enabled || g_fog_san_enabled ||
+                     (g_icb_threshold > 0) || (g_icb_force >= 0) ||
                      g_wm_flush_enabled || g_sigusr1_enabled ||
                      g_dialog_guard_enabled || g_auto_focus_enabled;
     if (!any_c_hook && !ds_enabled) {

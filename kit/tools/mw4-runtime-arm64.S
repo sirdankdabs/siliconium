@@ -13,7 +13,10 @@
 //   _g_mw4_rt_dxgi_c2_resume        (uint64_t)
 //   _g_mw4_rt_dxgi_qvmi_resume      (uint64_t)
 //   _g_mw4_rt_nvapi_vidmem_resume   (uint64_t)
-//   _g_mw4_rt_cfs_resume            (uint64_t)
+//   _g_mw4_rt_cfs_resume                 (uint64_t)
+//   _g_mw4_rt_dxil2air_convert_resume    (uint64_t)
+//   _g_mw4_rt_tex_write_resume           (uint64_t)
+//   _g_mw4_rt_airbuilder_convert_resume  (uint64_t)
 
 // Hook 1: Pure static W^X trampoline for D3DMetal D3DMStageCache::CompileAndLinkStage.
 // Preserves x0..x8, x18 (Windows TEB), x29, x30 across _mw4_rt_stage_bc_apply_c(IRCompiler*, stage),
@@ -307,3 +310,131 @@ Lmw4_cfs_orig:
     br   x16
 Lcap_null_ret:
     ret
+
+// Hook 8/9a: Pure static W^X entry/exit trampoline for libmetalirconverter
+// DXIL2AIR::convert (0x0efed8).
+// Displaced 4 prologue words:
+//   0xa9ba6ffc  stp x28, x27, [sp, #-0x60]!
+//   0xa90167fa  stp x26, x25, [sp, #0x10]
+//   0xa9025ff8  stp x24, x23, [sp, #0x20]
+//   0xa90357f6  stp x22, x21, [sp, #0x30]
+// Resets/saves per-thread shader classification + write_texture_3d tracking on
+// entry and restores cleanly on exit, preserving x0..x8 and x18 (Windows TEB).
+.p2align 4
+.globl _mw4_rt_dxil2air_convert_tramp
+_mw4_rt_dxil2air_convert_tramp:
+    stp  x29, x30, [sp, #-112]!
+    mov  x29, sp
+    stp  x19, x20, [sp, #16]
+    stp  x0,  x1,  [sp, #32]
+    stp  x2,  x3,  [sp, #48]
+    stp  x4,  x5,  [sp, #64]
+    stp  x6,  x7,  [sp, #80]
+    stp  x8,  x18, [sp, #96]
+    bl   _mw4_rt_dxil2air_convert_enter
+    mov  x19, x0
+    ldp  x8,  x18, [sp, #96]
+    ldp  x6,  x7,  [sp, #80]
+    ldp  x4,  x5,  [sp, #64]
+    ldp  x2,  x3,  [sp, #48]
+    ldp  x0,  x1,  [sp, #32]
+    bl   Lmw4_dxil2air_convert_orig
+    mov  x20, x0
+    ldr  x18, [sp, #104]
+    mov  x0,  x19
+    bl   _mw4_rt_dxil2air_convert_exit
+    mov  x0,  x20
+    ldr  x18, [sp, #104]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #112
+    ret
+
+.p2align 4
+Lmw4_dxil2air_convert_orig:
+    stp  x28, x27, [sp, #-0x60]!
+    stp  x26, x25, [sp, #0x10]
+    stp  x24, x23, [sp, #0x20]
+    stp  x22, x21, [sp, #0x30]
+    adrp x16, _g_mw4_rt_dxil2air_convert_resume@PAGE
+    ldr  x16, [x16, _g_mw4_rt_dxil2air_convert_resume@PAGEOFF]
+    br   x16
+
+// Hook 8b: Pure static W^X trampoline for libmetalirconverter
+// AIRBuilder::patchTextureWriteCore (0x0c4ff4).
+// Displaced 4 prologue words:
+//   0xd10603ff  sub sp, sp, #0x180
+//   0xa9126ffc  stp x28, x27, [sp, #0x120]
+//   0xa91367fa  stp x26, x25, [sp, #0x130]
+//   0xa9145ff8  stp x24, x23, [sp, #0x140]
+// Fast-path checks TexWriteInfo (x5) -> Resource* (+0x58) -> ResourceKind (+0x64) == 4
+// (DXIL::ResourceKind::Texture3D) and records TLS flag only for 3D texture writes.
+.p2align 4
+.globl _mw4_rt_tex_write_core_tramp
+_mw4_rt_tex_write_core_tramp:
+    cbz  x5,  Lmw4_twc_orig
+    ldr  x9,  [x5, #0x58]
+    cbz  x9,  Lmw4_twc_orig
+    ldrb w9,  [x9, #0x64]
+    cmp  w9,  #4
+    b.ne Lmw4_twc_orig
+    stp  x29, x30, [sp, #-112]!
+    mov  x29, sp
+    stp  x0,  x1,  [sp, #16]
+    stp  x2,  x3,  [sp, #32]
+    stp  x4,  x5,  [sp, #48]
+    stp  x6,  x7,  [sp, #64]
+    stp  x8,  x18, [sp, #80]
+    bl   _mw4_rt_mark_wrote_tex3d_c
+    ldp  x8,  x18, [sp, #80]
+    ldp  x6,  x7,  [sp, #64]
+    ldp  x4,  x5,  [sp, #48]
+    ldp  x2,  x3,  [sp, #32]
+    ldp  x0,  x1,  [sp, #16]
+    ldp  x29, x30, [sp], #112
+Lmw4_twc_orig:
+    sub  sp,  sp,  #0x180
+    stp  x28, x27, [sp, #0x120]
+    stp  x26, x25, [sp, #0x130]
+    stp  x24, x23, [sp, #0x140]
+    adrp x16, _g_mw4_rt_tex_write_resume@PAGE
+    ldr  x16, [x16, _g_mw4_rt_tex_write_resume@PAGEOFF]
+    br   x16
+
+// Hook 8/9c: Pure static W^X post-call trampoline for libmetalirconverter
+// AIRBuilder::convert (0x02a408).
+// Displaced 4 prologue words:
+//   0x6db733ed  stp d13, d12, [sp, #-0x90]!
+//   0x6d012beb  stp d11, d10, [sp, #0x10]
+//   0x6d0223e9  stp d9,  d8,  [sp, #0x20]
+//   0xa9036ffc  stp x28, x27, [sp, #0x30]
+// Runs original AIRBuilder::convert, then invokes _mw4_rt_post_airbuilder_convert_c
+// on the finalized in-memory AIR llvm::Module before WriteAIRBitcodeToFile/assemble.
+.p2align 4
+.globl _mw4_rt_airbuilder_convert_tramp
+_mw4_rt_airbuilder_convert_tramp:
+    stp  x29, x30, [sp, #-48]!
+    stp  x19, x20, [sp, #16]
+    str  x18, [sp, #32]
+    mov  x29, sp
+    mov  x19, x0
+    bl   Lmw4_airbuilder_convert_orig
+    mov  x20, x0
+    ldr  x18, [sp, #32]
+    mov  x0,  x19
+    mov  w1,  w20
+    bl   _mw4_rt_post_airbuilder_convert_c
+    mov  x0,  x20
+    ldr  x18, [sp, #32]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #48
+    ret
+
+.p2align 4
+Lmw4_airbuilder_convert_orig:
+    stp  d13, d12, [sp, #-0x90]!
+    stp  d11, d10, [sp, #0x10]
+    stp  d9,  d8,  [sp, #0x20]
+    stp  x28, x27, [sp, #0x30]
+    adrp x16, _g_mw4_rt_airbuilder_convert_resume@PAGE
+    ldr  x16, [x16, _g_mw4_rt_airbuilder_convert_resume@PAGEOFF]
+    br   x16

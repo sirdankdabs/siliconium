@@ -112,7 +112,8 @@ unset MW19_D3DM_MTL4 MW19_D3DM_FAST_IR MW19_FAST_IR MW19_D3DM_BOUNDS_CHECK MW19_
   MW19_MAX_DRAWABLES MW19_CA_DRAWABLES MW19_AIR_DISCARD_NORETURN MW19_METALFE_REASSOCIATE MW19_AGX3_HOIST MW19_OS_BUILD \
   MW19_METAL4_OPT SIL_METAL4_OPT MW19_STAGE_BC SIL_STAGE_BC MW19_BC_STAGE_MASK SIL_BC_STAGE_MASK \
   MW19_VRAM_BUDGET_MB SIL_VRAM_BUDGET_MB MW19_MTLFX_REACTIVE_MODE SIL_MTLFX_REACTIVE_MODE \
-  MW19_IR_COHERENT_MASK SIL_IR_COHERENT_MASK MW19_IR_FLUSH_FRAG_NAN SIL_IR_FLUSH_FRAG_NAN D3DM_ENABLE_METALFX
+  MW19_IR_COHERENT_MASK SIL_IR_COHERENT_MASK MW19_IR_FLUSH_FRAG_NAN SIL_IR_FLUSH_FRAG_NAN D3DM_ENABLE_METALFX \
+  MW19_CAP_FIX SIL_CAP_FIX MW19_EFT_W3D_FIX SIL_EFT_W3D_FIX
 check_metal() {
   local want=$1 want_suffix=$2 want_ov=${3:-} want_opt=${4:-}
   (
@@ -189,7 +190,43 @@ check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.s
 MW19_VRAM_BUDGET_MB=5120 check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe 1:1:0x100:5120:0
 mem_gb=16 MW19_VRAM_BUDGET_MB=off check_metal 0:3:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe 1:1:0x100:unset:0
 MW19_CA_DRAWABLES=2 check_metal 0:2:1:1:1:1:1 io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62 gotg.exe
-echo 'PASS MW19 CrossArch Metal 3, M1-M5+ drawables, sbm=0x100, VRAM budget tiers, MetalFX rm=0, .pi/.fnf/.ov/.sbm/.coh/.os isolation'
+# Hook 7 (SIL_CAP_FIX) + Fix A (SIL_EFT_W3D_FIX + .eft1) & arm64 LC_UUID preflight on MW19
+(
+  /usr/bin/perl -e '
+    use File::Path qw(make_path);
+    sub mkfat {
+      my ($p, $x86, $arm, $aoff, $asz) = @_;
+      $aoff //= 128; $asz //= 56;
+      (my $d = $p) =~ s{/[^/]+$}{};
+      make_path($d);
+      open my $fh, ">", $p or die $!;
+      binmode $fh;
+      print $fh pack("NN", 0xCAFEBABE, 2);
+      print $fh pack("NNNNN", 0x01000007, 3, 64, 56, 3);
+      print $fh pack("NNNNN", 0x0100000C, 0, $aoff, $asz, 3);
+      print $fh ("\0" x 16);
+      print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x01000007, 3, 6, 1, 24, 0, 0, 0x1B, 24, $x86);
+      print $fh ("\0" x 8);
+      print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, 0, 0, 0x1B, 24, $arm);
+      close $fh;
+    }
+    mkfat("$ARGV[0]/mw19-ir-ok/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib",
+          "FB83BFE5000000000000000000000000", "2C8A7377716C33F79B43A553F437692A");
+    mkfat("$ARGV[0]/mw19-ir-bad/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib",
+          "2C8A7377716C33F79B43A553F437692A", "DEADBEEF000040008000000000000001");
+  ' "$tmp"
+  . "$kit/tools/dx12-common.sh"
+  mem_gb=16 chip_gen=1
+  mw19_ca_engine="$tmp/mw19-ir-ok" mw19_gptk4_dir="$tmp/no-gptk" mw19_crossarch_metal
+  test "$D3DM_MTL4/$SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX" = "0/1/1/io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.eft1.os26C62"
+  mw19_ca_engine="$tmp/mw19-ir-ok" mw19_gptk4_dir="$tmp/no-gptk" MW19_METAL4_OPT=0 mw19_crossarch_metal
+  test "$D3DM_MTL4/$SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX" = "0/1/1/io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.eft1.os26C62"
+  mw19_ca_engine="$tmp/mw19-ir-bad" mw19_gptk4_dir="$tmp/no-gptk" MW19_EFT_W3D_FIX=1 mw19_crossarch_metal
+  test "$SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX" = "1/0/io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62"
+  mw19_ca_engine="$tmp/mw19-ir-ok" mw19_gptk4_dir="$tmp/no-gptk" MW19_CAP_FIX=0 MW19_EFT_W3D_FIX=0 mw19_crossarch_metal
+  test "$SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX" = "0/0/io.siliconium.mw19.crossarch.mtl0.bc1.nan11.pi1.fnf1.sbm100.os26C62"
+)
+echo 'PASS MW19 CrossArch Metal 3, M1-M5+ drawables, sbm=0x100, VRAM budget tiers, MetalFX rm=0, Hook 7 CAP_FIX + Fix A EFT_W3D_FIX (.eft1), .pi/.fnf/.ov/.sbm/.coh/.os isolation'
 
 check_rosetta() {
   local macos=$1 want=$2 want_suffix=$3
@@ -693,7 +730,7 @@ USRREG
   cat > "$fake_wine" <<WINE
 #!/bin/bash
 printf '%s\n' "\$*" >> "$reg_calls"
-cp "\$WINEPREFIX/drive_c/mw19-steam-sync.reg" "$captured_reg"
+/usr/bin/iconv -f UTF-16 -t UTF-8 "\$WINEPREFIX/drive_c/mw19-steam-sync.reg" > "$captured_reg" 2>/dev/null || cp "\$WINEPREFIX/drive_c/mw19-steam-sync.reg" "$captured_reg"
 exit 0
 WINE
   cat > "$fake_ws" <<'WS'

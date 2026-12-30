@@ -206,7 +206,7 @@ cp "$tmp/stub_wrap" "$eng/bin/wine"
 cat > "$eng/bin/wine.sh" <<'WINE'
 #!/bin/bash
 cwd=$(pwd -P)
-printf 'WINE|cwd=%s|dyld=%s|overrides=%s|abi=%s|ss=%s|dismiss=%s|perf=%s|mic=%s|mtl4=%s|mfx=%s|bc=%s|sbm=%s|rm=%s|vram=%s|rgb32=%s|rtz=%s|nan=%s,%s|snm=%s|cache=%s|draw=%s|maxfps=%s|hud=%s|args=%s\n' \
+printf 'WINE|cwd=%s|dyld=%s|overrides=%s|abi=%s|ss=%s|dismiss=%s|perf=%s|mic=%s|mtl4=%s|mfx=%s|bc=%s|sbm=%s|rm=%s|vram=%s|rgb32=%s|rtz=%s|nan=%s,%s|snm=%s|cache=%s|draw=%s|maxfps=%s|hud=%s|cap=%s|eft=%s|args=%s\n' \
   "$cwd" "${STUB_DYLD_SEEN:-}" "${WINEDLLOVERRIDES:-}" "${SIL_BO6_CA_ABI:-}" \
   "${BO6_CA_SINGLE_STEP-<unset>}" \
   "${BO6_DISMISS_OPTIMAL-<unset>}" "${BO6_PERF_TUNE-<unset>}" "${BO6_MIC_CAPTURE-<unset>}" \
@@ -218,7 +218,8 @@ printf 'WINE|cwd=%s|dyld=%s|overrides=%s|abi=%s|ss=%s|dismiss=%s|perf=%s|mic=%s|
   "${D3DM_SAMPLE_NAN_TO_ZERO-<unset>}" "${D3DM_FLUSH_POS_INF_TO_NAN-<unset>}" \
   "${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}" "${DIRHELPER_USER_DIR_SUFFIX:-}" \
   "${WINE_METAL_MAX_DRAWABLES:-}" \
-  "${D3DM_MAX_FPS:-}" "${MTL_HUD_ENABLED:-}" "$*" >> "$TEST_EVENTS"
+  "${D3DM_MAX_FPS:-}" "${MTL_HUD_ENABLED:-}" \
+  "${SIL_CAP_FIX-<unset>}" "${SIL_EFT_W3D_FIX-<unset>}" "$*" >> "$TEST_EVENTS"
 
 cmd="${1:-}"
 case "$cmd" in
@@ -522,13 +523,21 @@ OWN_BO6_DIR="$game" BO6_CROSSARCH_NOP=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/n
 game_line0=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
 echo "$game_line0" | grep -Fq "dyld=$kit/payload/dx12/libdx12-direct-scanout-arm64.dylib:$kit/payload/dx12/libdx12-shader-cache-arm64.dylib:$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib|" || fail "BO6_CROSSARCH_NOP=0 should keep Direct Scanout + Shader Cache + Metal4-Opt only: $game_line0"
 : > "$events"
-OWN_BO6_DIR="$game" BO6_CROSSARCH_NOP=0 BO6_DIRECT_SCANOUT=0 BO6_MTL_CACHE_CAP_GB=0 BO6_METAL4_OPT=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/nop0_ds0.out" 2>&1 || fail "launch with BO6_CROSSARCH_NOP=0 BO6_DIRECT_SCANOUT=0 BO6_MTL_CACHE_CAP_GB=0 BO6_METAL4_OPT=0 failed"
+# BO6_METAL4_OPT=0 alone disables Hooks 1-5 while STILL injecting libdx12-metal4-opt-arm64.dylib for SIL_CAP_FIX=1
+OWN_BO6_DIR="$game" BO6_CROSSARCH_NOP=0 BO6_DIRECT_SCANOUT=0 BO6_MTL_CACHE_CAP_GB=0 BO6_METAL4_OPT=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/nop0_ds0_cap1.out" 2>&1 || fail "launch with BO6_METAL4_OPT=0 failed"
+game_line0_cap1=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
+echo "$game_line0_cap1" | grep -Fq "dyld=$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib|" || fail "BO6_METAL4_OPT=0 should still inject libdx12-metal4-opt-arm64.dylib for SIL_CAP_FIX=1: $game_line0_cap1"
+echo "$game_line0_cap1" | grep -Fq 'cap=1|eft=0|' || fail "BO6_METAL4_OPT=0 expected cap=1 eft=0 without converter UUID: $game_line0_cap1"
+: > "$events"
+OWN_BO6_DIR="$game" BO6_CROSSARCH_NOP=0 BO6_DIRECT_SCANOUT=0 BO6_MTL_CACHE_CAP_GB=0 BO6_METAL4_OPT=0 BO6_CAP_FIX=0 BO6_EFT_W3D_FIX=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/nop0_ds0.out" 2>&1 || fail "launch with all per-title opt-outs failed"
 game_line0_ds0=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
 echo "$game_line0_ds0" | grep -Fq 'dyld=|' || fail "all per-title opt-outs still injected DYLD_INSERT_LIBRARIES: $game_line0_ds0"
+echo "$game_line0_ds0" | grep -Fq 'cap=0|eft=0|' || fail "BO6_CAP_FIX=0 BO6_EFT_W3D_FIX=0 not exported as 0/0: $game_line0_ds0"
 : > "$events"
-OWN_BO6_DIR="$game" BO6_CROSSARCH_NOP=0 SIL_DIRECT_SCANOUT=0 SIL_MTL_CACHE_CAP_GB=0 SIL_METAL4_OPT=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/nop0_silds0.out" 2>&1 || fail "launch with SIL_*=0 failed"
+OWN_BO6_DIR="$game" BO6_CROSSARCH_NOP=0 SIL_DIRECT_SCANOUT=0 SIL_MTL_CACHE_CAP_GB=0 SIL_METAL4_OPT=0 SIL_CAP_FIX=0 SIL_EFT_W3D_FIX=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/nop0_silds0.out" 2>&1 || fail "launch with SIL_*=0 failed"
 game_line0_silds0=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
 echo "$game_line0_silds0" | grep -Fq 'dyld=|' || fail "all global SIL_*=0 opt-outs still injected DYLD_INSERT_LIBRARIES: $game_line0_silds0"
+echo "$game_line0_silds0" | grep -Fq 'cap=0|eft=0|' || fail "SIL_CAP_FIX=0 SIL_EFT_W3D_FIX=0 not exported as 0/0: $game_line0_silds0"
 : > "$events"
 OWN_BO6_DIR="$game" BO6_CA_SINGLE_STEP=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/ss0.out" 2>&1 || fail "launch with BO6_CA_SINGLE_STEP=0 failed"
 game_line_ss0=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
@@ -1088,5 +1097,115 @@ pass "bo6_stop_wineserver reaps orphan Wine daemons (including explorer.exe /des
     fail "symlinked ppsod.dat was followed or moved!"
 )
 pass "bo6_sync_shadercache rotates stale ppsod.dat -> ppsod.dat.sil-prev, preserves *.psolib, honors opt-out, and rejects symlinks"
+
+# 17. Hook 7 (SIL_CAP_FIX) + Fix A (SIL_EFT_W3D_FIX + .eft1) & arm64 LC_UUID preflight
+(
+  bo6_make_ir_fat() {
+    mkdir -p "$(dirname "$1")"
+    /usr/bin/perl -e '
+      my ($p, $x86, $arm, $aoff, $asz) = @ARGV;
+      $aoff = 128 unless defined $aoff && $aoff ne "";
+      $asz  = 56  unless defined $asz  && $asz  ne "";
+      open my $fh, ">", $p or die $!;
+      binmode $fh;
+      print $fh pack("NN", 0xCAFEBABE, 2);
+      print $fh pack("NNNNN", 0x01000007, 3, 64, 56, 3);
+      print $fh pack("NNNNN", 0x0100000C, 0, $aoff, $asz, 3);
+      print $fh ("\0" x 16);
+      print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x01000007, 3, 6, 1, 24, 0, 0, 0x1B, 24, $x86);
+      print $fh ("\0" x 8);
+      print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, 0, 0, 0x1B, 24, $arm);
+      close $fh;
+    ' "$1" "$2" "$3" "${4:-}" "${5:-}"
+  }
+  bo6_make_ir_thin() {
+    mkdir -p "$(dirname "$1")"
+    /usr/bin/perl -e '
+      my ($p, $arm) = @ARGV;
+      open my $fh, ">", $p or die $!;
+      binmode $fh;
+      print $fh pack("VVVVVVVV VV H32", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, 0, 0, 0x1B, 24, $arm);
+      close $fh;
+    ' "$1" "$2"
+  }
+  . "$kit/tools/bo6-crossarch.sh"
+  unset BO6_METAL4_OPT SIL_METAL4_OPT BO6_CAP_FIX SIL_CAP_FIX BO6_EFT_W3D_FIX SIL_EFT_W3D_FIX \
+        BO6_D3DM_FORCE_RTZ_TEXWRITE D3DM_FORCE_RTZ_TEXWRITE BO6_SAMPLE_NAN_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK
+
+  eng_ok="$tmp/bo6-ir-ok"
+  eng_thin="$tmp/bo6-ir-thin"
+  eng_bad="$tmp/bo6-ir-bad"
+  eng_oob="$tmp/bo6-ir-oob"
+  eng_miss="$tmp/bo6-ir-miss"
+  mkdir -p "$eng_miss"
+  bo6_make_ir_fat "$eng_ok/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+    "FB83BFE5000000000000000000000000" "2C8A7377716C33F79B43A553F437692A"
+  bo6_make_ir_thin "$eng_thin/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" \
+    "2C8A7377716C33F79B43A553F437692A"
+  bo6_make_ir_fat "$eng_bad/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+    "2C8A7377716C33F79B43A553F437692A" "DEADBEEF000040008000000000000001"
+  bo6_make_ir_fat "$eng_oob/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+    "FB83BFE5000000000000000000000000" "2C8A7377716C33F79B43A553F437692A" 128 9999
+
+  # Missing -> fails closed (cap=1, eft=0, no .eft1), then matching -> repeated-call non-bleed activates eft=1 + .eft1!
+  bo6_ca_engine="$eng_miss" bo6_gptk4_dir="$tmp/no-gptk" BO6_OS_VERSION="27.3" BO6_OS_BUILD="26C62" bo6_graphics
+  [ "$SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$D3DM_FORCE_RTZ_TEXWRITE/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/$DIRHELPER_USER_DIR_SUFFIX" = \
+    "1/0/1/1/1/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62" ] || \
+    fail "BO6 missing converter failed: $SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX"
+
+  for good_e in "$eng_ok" "$eng_thin"; do
+    bo6_ca_engine="$good_e" bo6_gptk4_dir="$tmp/no-gptk" BO6_OS_VERSION="27.3" BO6_OS_BUILD="26C62" bo6_graphics
+    [ "$SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$D3DM_FORCE_RTZ_TEXWRITE/$D3DM_SAMPLE_NAN_TO_ZERO/$D3DM_FLUSH_POS_INF_TO_NAN/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/$DIRHELPER_USER_DIR_SUFFIX" = \
+      "1/1/1/1/1/<unset>/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.eft1.os26C62" ] || \
+      fail "BO6 good converter ($good_e) failed: $SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX"
+  done
+
+  # BO6_METAL4_OPT=0 with matching UUID still keeps SIL_CAP_FIX=1 + SIL_EFT_W3D_FIX=1 + .eft1!
+  bo6_ca_engine="$eng_ok" bo6_gptk4_dir="$tmp/no-gptk" BO6_OS_VERSION="27.3" BO6_OS_BUILD="26C62" BO6_METAL4_OPT=0 bo6_graphics
+  [ "$SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX" = \
+    "1/1/io.siliconium.bo6.crossarch.mtl1.bc1.snan1.fnan1.rgb1.rtz1.eft1.os26C62" ] || \
+    fail "BO6_METAL4_OPT=0 with matching UUID failed: $SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX"
+
+  # Bad / OOB converter fails closed even if BO6_EFT_W3D_FIX=1 and even if gdir has a good converter
+  for bad_e in "$eng_bad" "$eng_oob"; do
+    bo6_ca_engine="$bad_e" bo6_gptk4_dir="$eng_ok/lib/external" BO6_OS_VERSION="27.3" BO6_OS_BUILD="26C62" BO6_EFT_W3D_FIX=1 bo6_graphics
+    [ "$SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX" = \
+      "1/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62" ] || \
+      fail "BO6 bad converter ($bad_e) did not fail closed: $SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX"
+  done
+
+  # Opt-outs & precedence (BO6_* > SIL_*)
+  bo6_ca_engine="$eng_ok" bo6_gptk4_dir="$tmp/no-gptk" BO6_OS_VERSION="27.3" BO6_OS_BUILD="26C62" BO6_CAP_FIX=0 BO6_EFT_W3D_FIX=0 bo6_graphics
+  [ "$SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX" = \
+    "0/0/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.os26C62" ] || \
+    fail "BO6 CAP/EFT opt-outs failed: $SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX"
+  bo6_ca_engine="$eng_ok" bo6_gptk4_dir="$tmp/no-gptk" BO6_OS_VERSION="27.3" BO6_OS_BUILD="26C62" BO6_CAP_FIX=1 SIL_CAP_FIX=0 BO6_EFT_W3D_FIX=1 SIL_EFT_W3D_FIX=0 bo6_graphics
+  [ "$SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX" = \
+    "1/1/io.siliconium.bo6.crossarch.mtl1.bc1.sbm100.snan1.fnan1.rgb1.rtz1.eft1.os26C62" ] || \
+    fail "BO6 CAP/EFT precedence failed: $SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX"
+
+  # Missing dylib fails closed to 0/0 without .eft1
+  (
+    kit="$tmp/no-m4-bo6-kit2"
+    bo6_ca_engine="$eng_ok" bo6_gptk4_dir="$tmp/no-gptk" BO6_OS_VERSION="27.3" BO6_OS_BUILD="26C62" bo6_graphics
+    [ "$SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX" = \
+      "0/0/io.siliconium.bo6.crossarch.mtl1.bc1.snan1.fnan1.rgb1.rtz1.os26C62" ] || \
+      fail "BO6 missing dylib failed closed check: $SIL_CAP_FIX/$SIL_EFT_W3D_FIX/$DIRHELPER_USER_DIR_SUFFIX"
+  )
+
+  # E2E launch with matching GPTK 4.0b4 converter UUID in $gptk -> cap=1, eft=1, .eft1 (including BO6_METAL4_OPT=0)
+  bo6_make_ir_fat "$gptk/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" \
+    "FB83BFE5000000000000000000000000" "2C8A7377716C33F79B43A553F437692A"
+  ln -sfn Versions/A/Resources "$gptk/D3DMetal.framework/Resources"
+  : > "$events"
+  OWN_BO6_DIR="$game" BO6_OS_BUILD="26C62" BO6_METAL4_OPT=0 /bin/bash "$kit/bo6.sh" launch > "$tmp/bo6_eft_e2e.out" 2>&1 || fail "BO6 E2E EFT launch failed"
+  e2e_eft_line=$(grep 'args=C:\\bo6\\sp24\\sp24-cod\.exe' "$events" || true)
+  echo "$e2e_eft_line" | grep -Fq "libdx12-metal4-opt-arm64.dylib" || fail "BO6 E2E BO6_METAL4_OPT=0 + UUID dropped m4opt dylib: $e2e_eft_line"
+  echo "$e2e_eft_line" | grep -Fq "cap=1|eft=1|" || fail "BO6 E2E BO6_METAL4_OPT=0 + UUID missing cap=1 eft=1: $e2e_eft_line"
+  echo "$e2e_eft_line" | grep -Fq "cache=io.siliconium.bo6.crossarch.mtl1.bc1.snan1.fnan1.rgb1.rtz1.eft1.os26C62|" || \
+    fail "BO6 E2E BO6_METAL4_OPT=0 + UUID missing .eft1 suffix: $e2e_eft_line"
+  rm -f "$gptk/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" "$gptk/D3DMetal.framework/Resources"
+)
+pass "BO6 Hook 7 (SIL_CAP_FIX) + Fix A (SIL_EFT_W3D_FIX + .eft1) & arm64 LC_UUID preflight verified"
 
 echo "ALL BO6 LAUNCHER & ISOLATION CHECKS PASSED"

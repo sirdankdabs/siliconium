@@ -315,44 +315,126 @@ _cw_x86_resume_tramp:
     br   x23
 
 // NEON-safe fast-path wrapper for CrossArchitecture x86 decoder (gptk4b4 +0x5af8).
-// Rewrites Cold War's unaligned 64-bit reader-lock acquire (Own Files RVA
-// 0x095d3780/78e/7b1 and Steam RVA 0x0959f090/09e/0c1 -> 32-bit atomics) and
-// Bink prefetch StreamClose non-blocking FileStream_CheckBatch race (Own Files
-// RVA 0x0c5d0bda/bde/be4/be8 and Steam RVA 0x0c58abaa/bae/bb4/bb8 -> blocking
-// WaitForPrefetchSlot +0x3a3) at JIT decode time without modifying .text.
+// Strictly scoped to BlackOpsColdWar.exe ([g_cw_main_exe_base, +size)) and 64-bit
+// mode (dec[0] == 0). Rewrites Cold War's unaligned 64-bit reader-lock acquire
+// (build-agnostic across Own Files, Steam, and alternate Cold War builds -> 32-bit
+// atomics) and verified Bink prefetch StreamClose call sites (Own Files RVA
+// 0x0c5d0bda..be8 and Steam RVA 0x0c58abaa..bb8 -> blocking WaitForPrefetchSlot
+// +0x3a3) at JIT decode time without modifying BlackOpsColdWar.exe .text.
 .p2align 4
 .globl _cw_decode_insn_tramp
 _cw_decode_insn_tramp:
-    ldr  x9, [x0, #0x08]
-    add  x10, x9, w1, uxtw
-    and  w11, w10, #0xfff
-    cmp  w11, #0x780
+    ldrb w9,  [x0, #0x00]           // mode: only 64-bit x86-64 (0)
+    cbnz w9,  .Lcw_dec_orig
+    ldr  x9,  [x0, #0x08]           // base
+    add  x10, x9, w1, uxtw          // pc = base + (uint64_t)off
+    cmp  x10, x9
+    b.lo .Lcw_dec_orig
+
+    // Fast reject all non-BlackOpsColdWar.exe modules once main EXE range is known.
+    // Acquire load pairs with release store of _g_cw_main_exe_base after size.
+    adrp x11, _g_cw_main_exe_base@PAGE
+    add  x11, x11, _g_cw_main_exe_base@PAGEOFF
+    ldar x11, [x11]
+    cbz  x11, .Lcw_dec_bounds
+    sub  x15, x10, x11
+    adrp x12, _g_cw_main_exe_size@PAGE
+    ldr  x12, [x12, _g_cw_main_exe_size@PAGEOFF]
+    cmp  x15, x12
+    b.hs .Lcw_dec_orig
+
+.Lcw_dec_bounds:
+    cmp  x10, #0x10000
+    b.lo .Lcw_dec_orig
+    ldr  x13, [x0, #0x10]           // end
+    cmp  x10, x13
+    b.hs .Lcw_dec_orig
+    sub  x12, x13, x10              // avail = end - pc
+    cmp  x12, #4
+    b.lo .Lcw_dec_orig
+    and  w14, w10, #0xfff           // pgo = pc & 0xfff
+    cmp  w14, #0xffc
+    b.hi .Lcw_dec_page_tail         // never 4-byte-load across a 4KB page boundary
+    ldr  w11, [x10]
+
+    // Build-agnostic unaligned 64-bit reader-lock acquire (BlackOpsColdWar.exe):
+    //   +0x00: 48 8b be [disp32] ((disp32 & 7) == 4)
+    //   +0x0e: 4c 8d 77 01
+    //   +0x31: f0 4c 0f b1 b6 [disp32]
+    mov  w12, #0x8d4c
+    movk w12, #0x0177, lsl #16      // 0x01778d4c
+    cmp  w11, w12
     b.eq .Lcw_dec_slow
-    cmp  w11, #0x78e
+    mov  w12, #0x4cf0
+    movk w12, #0xb10f, lsl #16      // 0xb10f4cf0
+    cmp  w11, w12
     b.eq .Lcw_dec_slow
-    cmp  w11, #0x7b1
+    and  w15, w11, #0x07ffffff
+    mov  w12, #0x8b48
+    movk w12, #0x04be, lsl #16      // 0x04be8b48
+    cmp  w15, w12
     b.eq .Lcw_dec_slow
-    cmp  w11, #0x090
+
+    // Verified Bink prefetch StreamClose sites (Own Files 0xbda..be8 & Steam 0xbaa..bb8):
+    // Gate all StreamClose opcode checks on pgo in [0xbaa..0xbe8] so common LEAs
+    // (48 8d 4a 48 / 48 8d 53 a0) outside these 8 page offsets never spill NEON.
+    sub  w15, w14, #0xbaa
+    cmp  w15, #(0xbe8 - 0xbaa)
+    b.hi .Lcw_dec_orig
+    cmp  w14, #0xbda
+    b.eq .Lcw_dec_sc_bda
+    cmp  w14, #0xbaa
+    b.eq .Lcw_dec_sc_bda
+    cmp  w14, #0xbde
+    b.eq .Lcw_dec_sc_bde
+    cmp  w14, #0xbae
+    b.eq .Lcw_dec_sc_bde
+    cmp  w14, #0xbe4
+    b.eq .Lcw_dec_sc_be4
+    cmp  w14, #0xbb4
+    b.eq .Lcw_dec_sc_be4
+    cmp  w14, #0xbe8
+    b.eq .Lcw_dec_sc_be8
+    cmp  w14, #0xbb8
+    b.ne .Lcw_dec_orig
+.Lcw_dec_sc_be8:
+    mov  w12, #0x33e8
+    movk w12, #0x26c7, lsl #16      // 0x26c733e8 (Own Files)
+    cmp  w11, w12
     b.eq .Lcw_dec_slow
-    cmp  w11, #0x09e
+    mov  w12, #0xd3e8
+    movk w12, #0x26cd, lsl #16      // 0x26cdd3e8 (Steam)
+    cmp  w11, w12
     b.eq .Lcw_dec_slow
-    cmp  w11, #0x0c1
+    b    .Lcw_dec_orig
+.Lcw_dec_sc_bda:
+    mov  w12, #0x8d48
+    movk w12, #0xa053, lsl #16      // 0xa0538d48
+    cmp  w11, w12
     b.eq .Lcw_dec_slow
-    cmp  w11, #0xbda
+    b    .Lcw_dec_orig
+.Lcw_dec_sc_bde:
+    mov  w12, #0xb841
+    movk w12, #0x0001, lsl #16      // 0x0001b841
+    cmp  w11, w12
     b.eq .Lcw_dec_slow
-    cmp  w11, #0xbde
+    b    .Lcw_dec_orig
+.Lcw_dec_sc_be4:
+    mov  w12, #0x8d48
+    movk w12, #0x484a, lsl #16      // 0x484a8d48
+    cmp  w11, w12
     b.eq .Lcw_dec_slow
-    cmp  w11, #0xbe4
+    b    .Lcw_dec_orig
+
+.Lcw_dec_page_tail:
+    // Last 3 bytes of a 4KB page (0xffd..0xfff): load only 1 byte on the
+    // current page and route candidate lead opcodes to C safe_read().
+    ldrb w11, [x10]
+    cmp  w11, #0x48
     b.eq .Lcw_dec_slow
-    cmp  w11, #0xbe8
+    cmp  w11, #0x4c
     b.eq .Lcw_dec_slow
-    cmp  w11, #0xbaa
-    b.eq .Lcw_dec_slow
-    cmp  w11, #0xbae
-    b.eq .Lcw_dec_slow
-    cmp  w11, #0xbb4
-    b.eq .Lcw_dec_slow
-    cmp  w11, #0xbb8
+    cmp  w11, #0xf0
     b.eq .Lcw_dec_slow
 .Lcw_dec_orig:
     adrp x16, _g_cw_orig_decode_insn@PAGE

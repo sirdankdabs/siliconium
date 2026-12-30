@@ -44,9 +44,9 @@ sil_copy_tm=62706C69737430305F1011636F6D2E6170706C652E6261636B757064080000000000
 sil_copy_own() {   # <client> <path in the copy>
   case "$2" in .siliconium-*) return 0 ;; esac
   case "$1" in
-    cod4x) case "$2" in iw3mp.exe|mss32.dll|miles32.dll|players/*|__*|*.log|cod4x18_dedrun.exe|mods/mp_bots/*|main/localbotserver.cfg|usermaps/cod4x_patchv2/*) return 0 ;; esac ;;
+    cod4x) case "$2" in iw3mp.exe|mss32.dll|miles32.dll|players/*|__*|*.log|cod4x18_dedrun.exe|mods/*|main/localbotserver.cfg|usermaps/*) return 0 ;; esac ;;
     iw7mod) case "$2" in iw7-mod.exe|iw7-mod.exe.old|iw7-mod/*|players2/*|minidumps/*|*.log) return 0 ;; esac ;;
-    horizonmw) case "$2" in hmw-mod.exe|hmw-mod.exe.old|hmw-mod/*|hmw-usermaps/*|players2/*|minidumps/*|imgui.ini|*.log) return 0 ;; esac ;;
+    horizonmw) case "$2" in hmw-mod.exe|hmw-mod.exe.old|hmw-mod/*|hmw-usermaps/*|mods/*|players2/*|minidumps/*|imgui.ini|*.log) return 0 ;; esac ;;
     cod1plus) case "$2" in mss32.dll|mss32_original.dll|cod1reloaded.ini|cod1reloaded.log|cod1reloaded.gammadesk|rulesets/*|__rPAM*/*|main/zz_cod1x_ui.pk3|Main/zz_cod1x_ui.pk3|main/config_mp.cfg|Main/config_mp.cfg|main/demos/*|Main/demos/*|main/screenshots/*|Main/screenshots/*|__*|*.log) return 0 ;; esac ;;
   esac
   return 1

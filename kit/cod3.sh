@@ -385,6 +385,10 @@ main() {
         cod3_progress launch 100 1 1 0 "Starting Call of Duty 3…"
     fi
     cd "$root"
+    if [ -f "$kit/tools/gamecontrollerdb.sh" ]; then
+        . "$kit/tools/gamecontrollerdb.sh"
+        sil_configure_sdl_gamecontrollerdb
+    fi
     frame_generation "${10:-0}" PCSX2
     exec "$app/Contents/MacOS/PCSX2" "${args[@]}" -- "$iso"
 }

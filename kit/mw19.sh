@@ -758,6 +758,54 @@ mw19_crossarch_metal() {
   mw19_eff_stage_bc=0
   mw19_eff_rm=""
   mw19_eff_vram_cap=""
+  if [ -n "${mw19_auto_cap_fix:-}" ] && [ "${SIL_CAP_FIX:-}" = "$mw19_auto_cap_fix" ]; then
+    unset SIL_CAP_FIX
+  fi
+  if [ -n "${mw19_auto_eft_w3d:-}" ] && [ "${SIL_EFT_W3D_FIX:-}" = "$mw19_auto_eft_w3d" ]; then
+    unset SIL_EFT_W3D_FIX
+  fi
+  mw19_eff_cap_fix=0
+  mw19_eff_eft_w3d=0
+  mw19_auto_cap_fix=""
+  mw19_auto_eft_w3d=""
+  local had_sil_cap=0 had_sil_eft=0
+  [ -n "${SIL_CAP_FIX+x}" ] && had_sil_cap=1
+  [ -n "${SIL_EFT_W3D_FIX+x}" ] && had_sil_eft=1
+  local m4_opt_dylib="${kit:+${kit}/payload/dx12/libdx12-metal4-opt-arm64.dylib}"
+  if [ -z "${kit:-}" ] || [ -f "$m4_opt_dylib" ]; then
+    local raw_cap_fix="${MW19_CAP_FIX:-${SIL_CAP_FIX:-1}}" raw_eft_w3d="" ir_root="${mw19_ca_engine:-}"
+    case "$raw_cap_fix" in
+      0|off|OFF|disabled|DISABLED) mw19_eff_cap_fix=0 ;;
+      *)                           mw19_eff_cap_fix=1 ;;
+    esac
+    export SIL_CAP_FIX="$mw19_eff_cap_fix"
+    [ "$had_sil_cap" = 0 ] && mw19_auto_cap_fix="$mw19_eff_cap_fix"
+
+    declare -F sil_dx12_ir_converter_uuid_matches >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
+    if { [ -z "$ir_root" ] || [ ! -e "$ir_root/lib/external/D3DMetal.framework" ]; } &&
+       [ -n "${mw19_gptk4_dir:-}" ] && [ -e "${mw19_gptk4_dir}/D3DMetal.framework" ]; then
+      ir_root="$mw19_gptk4_dir"
+    fi
+    if declare -F sil_dx12_ir_converter_uuid_matches >/dev/null 2>&1 &&
+       sil_dx12_ir_converter_uuid_matches "$ir_root"; then
+      raw_eft_w3d="${MW19_EFT_W3D_FIX:-${SIL_EFT_W3D_FIX:-1}}"
+      case "$raw_eft_w3d" in
+        0|off|OFF|disabled|DISABLED) mw19_eff_eft_w3d=0 ;;
+        *)                           mw19_eff_eft_w3d=1 ;;
+      esac
+      export SIL_EFT_W3D_FIX="$mw19_eff_eft_w3d"
+      [ "$had_sil_eft" = 0 ] && mw19_auto_eft_w3d="$mw19_eff_eft_w3d"
+    else
+      mw19_eff_eft_w3d=0
+      [ "$had_sil_eft" = 0 ] && mw19_auto_eft_w3d=0
+      export SIL_EFT_W3D_FIX=0
+    fi
+  else
+    [ "$had_sil_cap" = 0 ] && mw19_auto_cap_fix=0
+    [ "$had_sil_eft" = 0 ] && mw19_auto_eft_w3d=0
+    export SIL_CAP_FIX=0
+    export SIL_EFT_W3D_FIX=0
+  fi
   if [ "${MW19_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
     declare -F sil_dx12_norm_mask >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
     raw_uat="${MW19_IR_UNALIGNED_TYPED:-${SIL_IR_UNALIGNED_TYPED:-}}"
@@ -924,6 +972,9 @@ mw19_crossarch_metal() {
       fi
     fi
   fi
+  if [ "${mw19_eff_eft_w3d:-0}" = 1 ]; then
+    cache_suffix="${cache_suffix}.eft1"
+  fi
   os_build="${MW19_OS_BUILD:-}"
   [ -z "${MW19_OS_BUILD+x}" ] && os_build=$(sysctl -n kern.osversion 2>/dev/null || true)
   os_build=${os_build//[^A-Za-z0-9]/}
@@ -1058,6 +1109,7 @@ mw19_run_steam_sh() {
   env -u WINEPREFIX -u WINESERVER -u WINELOADER -u WINEDLLPATH -u WINEDLLOVERRIDES \
       -u WINEARCH -u WINEESYNC -u WINEMSYNC -u DYLD_INSERT_LIBRARIES -u CX_ROOT \
       -u D3DM_MTL4 -u D3DM_EXE_OVERRIDE -u D3DM_ENABLE_METALFX -u DIRHELPER_USER_DIR_SUFFIX \
+      -u SIL_CAP_FIX -u SIL_EFT_W3D_FIX \
       ${host_user:+"USER=$host_user"} \
       /bin/bash "$kit/steam.sh" "$@"
 }
@@ -1517,7 +1569,7 @@ mw19_steam_start() {   # <wine_bin> <steam_log>
           CX_ACTIVE_GRAPHICS_BACKEND CX_APPLEGPTK_LIBD3DSHARED_PATH \
           D3DM_MTL4 D3DM_EXE_OVERRIDE D3DM_ENABLE_METALFX D3DM_SUPPORT_DXR \
           D3DM_BOUNDS_CHECK D3DM_SAMPLE_NAN_TO_ZERO D3DM_FLUSH_POS_INF_TO_NAN \
-          D3DM_POSITION_INVARIANCE DIRHELPER_USER_DIR_SUFFIX
+          D3DM_POSITION_INVARIANCE DIRHELPER_USER_DIR_SUFFIX SIL_CAP_FIX SIL_EFT_W3D_FIX
     export WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=;d3d11=b;dxgi=b"
     export WINEDEBUG="-all,+err"
     trap '' HUP
@@ -1547,7 +1599,7 @@ mw19_steam_shutdown() {   # <wine_bin> <target_prefix>
     unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE CX_ROOT \
           CX_ACTIVE_GRAPHICS_BACKEND CX_APPLEGPTK_LIBD3DSHARED_PATH \
           D3DM_MTL4 D3DM_EXE_OVERRIDE D3DM_ENABLE_METALFX D3DM_SUPPORT_DXR \
-          DIRHELPER_USER_DIR_SUFFIX
+          DIRHELPER_USER_DIR_SUFFIX SIL_CAP_FIX SIL_EFT_W3D_FIX
     local suser=""
     if declare -F mw19_steam_detect_user >/dev/null 2>&1; then
       suser=$(mw19_steam_detect_user 2>/dev/null || true)
@@ -1901,7 +1953,7 @@ REG
     eff_bink_fix="${STEAM_MW19_BINK_FIX:-0}"
   fi
   export MW19_BINK_FIX="$eff_bink_fix"
-  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [${mode_tag}Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} stage_bc=${mw19_eff_stage_bc} bc_mask=${SIL_BC_STAGE_MASK:-all} vram_cap=${mw19_eff_vram_cap:-off} rm=${mw19_eff_rm:-auto} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} binkfix=${eff_bink_fix} mic=${eff_mic} fastir=${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$mw19_log"
+  printf '%s\n' "--- $(date) Call of Duty: Modern Warfare (2019) [${mode_tag}Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$mw19_dir res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} stage_bc=${mw19_eff_stage_bc} bc_mask=${SIL_BC_STAGE_MASK:-all} vram_cap=${mw19_eff_vram_cap:-off} rm=${mw19_eff_rm:-auto} cap=${mw19_eff_cap_fix:-0} eft=${mw19_eff_eft_w3d:-0} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} binkfix=${eff_bink_fix} mic=${eff_mic} fastir=${MW19_D3DM_FAST_IR:-${MW19_FAST_IR:-0}} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$mw19_log"
   printf 'session log: %s\n' "$session_log" >> "$mw19_log"
   case "${MW19_ENGINE:-auto}" in
     auto|crossarch|arm64|'') ;;
@@ -1944,9 +1996,12 @@ REG
     mw19_dyld="${mw19_dyld:+${mw19_dyld}:}$sc_dylib"
   fi
   local m4_opt_dylib="$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib"
-  if [ "${MW19_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] && [ -f "$m4_opt_dylib" ] &&
-     { [ "$mw19_eff_stage_bc" = 1 ] || [ -n "$mw19_eff_rm" ] || [ -n "$mw19_eff_vram_cap" ] ||
-       [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}${SIL_IR_UNALIGNED_TYPED:-}${SIL_IR_REDUCE_SINCOS:-}${SIL_IR_FLOAT_TO_UNORM:-}${SIL_IR_FLUSH_FRAG_NAN:-}${SIL_IR_COHERENT_MASK:-}${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; }; then
+  if [ -f "$m4_opt_dylib" ] && {
+       { [ "${MW19_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] &&
+         { [ "$mw19_eff_stage_bc" = 1 ] || [ -n "$mw19_eff_rm" ] || [ -n "$mw19_eff_vram_cap" ] ||
+           [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}${SIL_IR_UNALIGNED_TYPED:-}${SIL_IR_REDUCE_SINCOS:-}${SIL_IR_FLOAT_TO_UNORM:-}${SIL_IR_FLUSH_FRAG_NAN:-}${SIL_IR_COHERENT_MASK:-}${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; }; } ||
+       [ "${mw19_eff_cap_fix:-0}" = 1 ] || [ "${mw19_eff_eft_w3d:-0}" = 1 ];
+     }; then
     mw19_dyld="${mw19_dyld:+${mw19_dyld}:}$m4_opt_dylib"
     export SIL_METAL4_OPT_EXE="${SIL_METAL4_OPT_EXE:-ModernWarfare.exe}"
   fi

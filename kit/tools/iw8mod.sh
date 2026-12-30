@@ -1056,6 +1056,54 @@ sil_iw8_crossarch_metal() {
   iw8_eff_stage_bc=0
   iw8_eff_rm=""
   iw8_eff_vram_cap=""
+  if [ -n "${iw8_auto_cap_fix:-}" ] && [ "${SIL_CAP_FIX:-}" = "$iw8_auto_cap_fix" ]; then
+    unset SIL_CAP_FIX
+  fi
+  if [ -n "${iw8_auto_eft_w3d:-}" ] && [ "${SIL_EFT_W3D_FIX:-}" = "$iw8_auto_eft_w3d" ]; then
+    unset SIL_EFT_W3D_FIX
+  fi
+  iw8_eff_cap_fix=0
+  iw8_eff_eft_w3d=0
+  iw8_auto_cap_fix=""
+  iw8_auto_eft_w3d=""
+  local had_sil_cap=0 had_sil_eft=0
+  [ -n "${SIL_CAP_FIX+x}" ] && had_sil_cap=1
+  [ -n "${SIL_EFT_W3D_FIX+x}" ] && had_sil_eft=1
+  local m4_opt_dylib="${kit:+${kit}/payload/dx12/libdx12-metal4-opt-arm64.dylib}"
+  if [ -z "${kit:-}" ] || [ -f "$m4_opt_dylib" ]; then
+    local raw_cap_fix="${IW8MOD_CAP_FIX:-${SIL_CAP_FIX:-1}}" raw_eft_w3d="" ir_root="${iw8_ca_engine:-}"
+    case "$raw_cap_fix" in
+      0|off|OFF|disabled|DISABLED) iw8_eff_cap_fix=0 ;;
+      *)                           iw8_eff_cap_fix=1 ;;
+    esac
+    export SIL_CAP_FIX="$iw8_eff_cap_fix"
+    [ "$had_sil_cap" = 0 ] && iw8_auto_cap_fix="$iw8_eff_cap_fix"
+
+    declare -F sil_dx12_ir_converter_uuid_matches >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
+    if { [ -z "$ir_root" ] || [ ! -e "$ir_root/lib/external/D3DMetal.framework" ]; } &&
+       [ -n "${iw8_gptk4_dir:-}" ] && [ -e "${iw8_gptk4_dir}/D3DMetal.framework" ]; then
+      ir_root="$iw8_gptk4_dir"
+    fi
+    if declare -F sil_dx12_ir_converter_uuid_matches >/dev/null 2>&1 &&
+       sil_dx12_ir_converter_uuid_matches "$ir_root"; then
+      raw_eft_w3d="${IW8MOD_EFT_W3D_FIX:-${SIL_EFT_W3D_FIX:-1}}"
+      case "$raw_eft_w3d" in
+        0|off|OFF|disabled|DISABLED) iw8_eff_eft_w3d=0 ;;
+        *)                           iw8_eff_eft_w3d=1 ;;
+      esac
+      export SIL_EFT_W3D_FIX="$iw8_eff_eft_w3d"
+      [ "$had_sil_eft" = 0 ] && iw8_auto_eft_w3d="$iw8_eff_eft_w3d"
+    else
+      iw8_eff_eft_w3d=0
+      [ "$had_sil_eft" = 0 ] && iw8_auto_eft_w3d=0
+      export SIL_EFT_W3D_FIX=0
+    fi
+  else
+    [ "$had_sil_cap" = 0 ] && iw8_auto_cap_fix=0
+    [ "$had_sil_eft" = 0 ] && iw8_auto_eft_w3d=0
+    export SIL_CAP_FIX=0
+    export SIL_EFT_W3D_FIX=0
+  fi
   if [ "${IW8MOD_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
     declare -F sil_dx12_norm_mask >/dev/null 2>&1 || [ ! -f "${kit:-}/tools/dx12-common.sh" ] || . "$kit/tools/dx12-common.sh"
     raw_uat="${IW8MOD_IR_UNALIGNED_TYPED:-${SIL_IR_UNALIGNED_TYPED:-}}"
@@ -1214,6 +1262,9 @@ sil_iw8_crossarch_metal() {
         fi
       fi
     fi
+  fi
+  if [ "${iw8_eff_eft_w3d:-0}" = 1 ]; then
+    cache_suffix="${cache_suffix}.eft1"
   fi
   os_build=$(sil_iw8_os_build)
   [ -n "$os_build" ] && cache_suffix="${cache_suffix}.os${os_build}"
@@ -1640,15 +1691,18 @@ REG
     eff_sc=1
     iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$sc_dylib"
   fi
-  if [ "${IW8MOD_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] && [ -f "$m4_opt_dylib" ] &&
-     { [ "$iw8_eff_stage_bc" = 1 ] || [ -n "$iw8_eff_vram_cap" ] || [ -n "$iw8_eff_rm" ] ||
-       [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}${SIL_IR_UNALIGNED_TYPED:-}${SIL_IR_REDUCE_SINCOS:-}${SIL_IR_FLOAT_TO_UNORM:-}${SIL_IR_FLUSH_FRAG_NAN:-}${SIL_IR_COHERENT_MASK:-}${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; }; then
+  if [ -f "$m4_opt_dylib" ] && {
+       { [ "${IW8MOD_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ] &&
+         { [ "$iw8_eff_stage_bc" = 1 ] || [ -n "$iw8_eff_vram_cap" ] || [ -n "$iw8_eff_rm" ] ||
+           [ -n "${SIL_SAMPLE_NAN_STAGE_MASK:-}${SIL_IR_UNALIGNED_TYPED:-}${SIL_IR_REDUCE_SINCOS:-}${SIL_IR_FLOAT_TO_UNORM:-}${SIL_IR_FLUSH_FRAG_NAN:-}${SIL_IR_COHERENT_MASK:-}${SIL_IR_COMPAT_CLEAR_MASK:-}" ]; }; } ||
+       [ "${iw8_eff_cap_fix:-0}" = 1 ] || [ "${iw8_eff_eft_w3d:-0}" = 1 ];
+     }; then
     eff_m4opt=1
     iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$m4_opt_dylib"
     export SIL_METAL4_OPT_EXE="${SIL_METAL4_OPT_EXE:-ModernWarfare.exe}"
   fi
 
-  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir build=${iw8_build_version:-unknown} manifest=${iw8_manifest_state:-missing} discord_dll=${iw8_discord_state:-absent} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} coh=${SIL_IR_COHERENT_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ds=${eff_ds} sc=${eff_sc} m4opt=${eff_m4opt} rm=${iw8_eff_rm:-off} vram_cap=${iw8_eff_vram_cap:-off} mic=${eff_mic} binkfix=${eff_bink_fix} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${iw8_args[*]:-}" >> "$iw8_log"
+  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir build=${iw8_build_version:-unknown} manifest=${iw8_manifest_state:-missing} discord_dll=${iw8_discord_state:-absent} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} coh=${SIL_IR_COHERENT_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ds=${eff_ds} sc=${eff_sc} m4opt=${eff_m4opt} rm=${iw8_eff_rm:-off} vram_cap=${iw8_eff_vram_cap:-off} mic=${eff_mic} binkfix=${eff_bink_fix} cap=${iw8_eff_cap_fix:-0} eft=${iw8_eff_eft_w3d:-0} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${iw8_args[*]:-}" >> "$iw8_log"
   printf 'session log: %s\n' "$session_log" >> "$iw8_log"
   case "${IW8MOD_ENGINE:-auto}" in
     auto|crossarch|arm64|'') ;;

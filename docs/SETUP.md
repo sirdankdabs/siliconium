@@ -145,7 +145,7 @@ Tests used a 2560 × 1440 display at 160 Hz unless otherwise noted. Performance 
 
 **How do I prepare MW2 Campaign Remastered for offline play?** Finish downloading the campaign and language pack. Start H2-Mod once while connected, then select **Check offline files** from Battle.net or Your Own Game Files.
 
-**Why isn't my controller detected?** Connect the controller before launch. For Bluetooth, allow Siliconium under **System Settings → Privacy & Security → Input Monitoring** and relaunch. In newer games, select **Controller** as the input device. In older titles, check the game's mapping or IW-Pad options.
+**Why isn't my controller detected?** Connect the controller before launch. For Bluetooth, allow Siliconium under **System Settings → Privacy & Security → Input Monitoring** and relaunch. In newer games, select **Controller** as the input device. In older titles, check the game's mapping or IW-Pad options. For **Nintendo Switch 2** controllers (Pro Controller 2, Joy-Con 2, NSO GameCube), run [Finally the Controller Works (`switch2mac`)](https://github.com/Peterksharma/switch2mac) first so macOS sees the controller as a virtual gamepad; Siliconium maps it automatically across every game. For other custom controllers, add SDL mappings to `~/Library/Application Support/Siliconium/gamecontrollerdb.txt` (see [controller compatibility](../COMPATIBILITY.md#controllers)).
 
 **Why does a new map stutter?** The first visit compiles shaders. For Black Ops II in Plutonium, use **Settings → Shaders → Prepare a map**. World at War, Black Ops and IW4X also offer **Prepare all maps**.
 

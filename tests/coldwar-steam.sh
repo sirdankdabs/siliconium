@@ -77,8 +77,8 @@ EOF
   fake_wine="$tmp/fake-wine"
   cat > "$fake_wine" <<'EOF'
 #!/bin/bash
-printf 'wine:%s|dyld=%s|d3dm=%s|sbm=%s|ov=%s\n' \
-  "$*" "${DYLD_INSERT_LIBRARIES:-}" "${D3DM_MTL4:-}" "${SIL_BC_STAGE_MASK:-}" "${WINEDLLOVERRIDES:-}" \
+printf 'wine:%s|dyld=%s|d3dm=%s|sbm=%s|cap=%s|eft=%s|ov=%s\n' \
+  "$*" "${DYLD_INSERT_LIBRARIES:-}" "${D3DM_MTL4:-}" "${SIL_BC_STAGE_MASK:-}" "${SIL_CAP_FIX:-}" "${SIL_EFT_W3D_FIX:-}" "${WINEDLLOVERRIDES:-}" \
   >> "$SIL_HOME/wine.log"
 case "$*" in
   *"-silent"*)
@@ -114,30 +114,30 @@ EOF
 
   # coldwar_steam_start (2-arg / direct mode) launches Steam.exe -silent without DYLD/D3DM/SIL bleed.
   export WINEPREFIX="$dst_pfx"
-  DYLD_INSERT_LIBRARIES="/tmp/should-be-stripped.dylib" D3DM_MTL4=1 SIL_BC_STAGE_MASK=0x100 \
+  DYLD_INSERT_LIBRARIES="/tmp/should-be-stripped.dylib" D3DM_MTL4=1 SIL_BC_STAGE_MASK=0x100 SIL_CAP_FIX=1 SIL_EFT_W3D_FIX=0 \
     COLDWAR_STEAM_LOGIN_TRIES=10 COLDWAR_STEAM_IPC_GRACE=0 \
     coldwar_steam_start "$fake_wine" "$home/logs/coldwar/steam.log"
   test "$cw_steam_started" = 1
   test -e "$home/steam-alive"
-  grep -Fq "wine:Steam.exe -silent -cef-disable-gpu -cef-disable-gpu-compositing -cef-disable-sandbox|dyld=|d3dm=|sbm=|ov=mscoree,mshtml,winemenubuilder.exe=;d3d11=b;dxgi=b" "$home/wine.log"
+  grep -Fq "wine:Steam.exe -silent -cef-disable-gpu -cef-disable-gpu-compositing -cef-disable-sandbox|dyld=|d3dm=|sbm=|cap=|eft=|ov=mscoree,mshtml,winemenubuilder.exe=;d3d11=b;dxgi=b" "$home/wine.log"
 
-  # coldwar_steam_start (3-arg applaunch mode) preserves Cold War D3DM/SIL/DLL override env on Steam.exe
+  # coldwar_steam_start (3-arg applaunch mode) preserves Cold War D3DM/SIL/CAP/DLL override env on Steam.exe
   # (DYLD_INSERT_LIBRARIES preservation is verified via compiled non-SIP stub in Part 3 below).
   : > "$home/wine.log"
   cw_steam_started=0
-  D3DM_MTL4=1 SIL_BC_STAGE_MASK=0x100 WINEDLLOVERRIDES="ci=n;steam_api64=n,b;ucrtbase=b" \
+  D3DM_MTL4=1 SIL_BC_STAGE_MASK=0x100 SIL_CAP_FIX=1 SIL_EFT_W3D_FIX=0 WINEDLLOVERRIDES="ci=n;steam_api64=n,b;ucrtbase=b" \
     COLDWAR_STEAM_LOGIN_TRIES=10 COLDWAR_STEAM_IPC_GRACE=0 \
     coldwar_steam_start "$fake_wine" "$home/logs/coldwar/steam.log" "$home/logs/coldwar/latest.log"
   test "$cw_steam_started" = 1
-  grep -Fq "wine:Steam.exe -silent -cef-disable-gpu -cef-disable-gpu-compositing -cef-disable-sandbox|dyld=|d3dm=1|sbm=0x100|ov=mscoree,mshtml,winemenubuilder.exe=;ci=n;steam_api64=n,b;ucrtbase=b" "$home/wine.log"
+  grep -Fq "wine:Steam.exe -silent -cef-disable-gpu -cef-disable-gpu-compositing -cef-disable-sandbox|dyld=|d3dm=1|sbm=0x100|cap=1|eft=0|ov=mscoree,mshtml,winemenubuilder.exe=;ci=n;steam_api64=n,b;ucrtbase=b" "$home/wine.log"
 
   # coldwar_steam_shutdown sends Steam.exe -shutdown cleanly and clears session mark.
-  DYLD_INSERT_LIBRARIES="/tmp/should-be-stripped.dylib" D3DM_MTL4=1 \
+  DYLD_INSERT_LIBRARIES="/tmp/should-be-stripped.dylib" D3DM_MTL4=1 SIL_CAP_FIX=1 SIL_EFT_W3D_FIX=0 \
     COLDWAR_STEAM_SHUTDOWN_TRIES=5 \
     coldwar_steam_shutdown "$fake_wine" "$dst_pfx"
   test ! -e "$home/steam-alive"
   test ! -e "$home/cache/steam-session.mark"
-  grep -Fq "wine:Steam.exe -shutdown|dyld=|d3dm=|sbm=|ov=mscoree,mshtml,winemenubuilder.exe=;d3d11=b;dxgi=b" "$home/wine.log"
+  grep -Fq "wine:Steam.exe -shutdown|dyld=|d3dm=|sbm=|cap=|eft=|ov=mscoree,mshtml,winemenubuilder.exe=;d3d11=b;dxgi=b" "$home/wine.log"
 
   # COLDWAR_STEAM_CLIENT=0 skips both handoff and Steam.exe launch cleanly.
   : > "$home/wine.log"

@@ -9,7 +9,7 @@
 #   - Isolated engine staging: $home/cache/mw4-crossarch-engine/
 #   - Isolated Wine prefix:    $home/prefix-mw4-crossarch/
 #   - Isolated cache & logs:   $home/cache/mw4-crossarch/, $home/logs/mw4/
-#   - Isolated Metal cache:    DIRHELPER_USER_DIR_SUFFIX=io.siliconium.mw4.crossarch.mtl{0,1}.bc{0,1}[.sbm<mask>].nan{0,1}{0,1}[.snm<mask>].pi{0,1}.rgb{0,1}[.rtz{0,1}][.ffn{0,1}][.yld{0,1}][.coh<hex>][.ov<tag>][.air1][.reassoc1][.hoist1][.g<gptk>][.os<build>]
+#   - Isolated Metal cache:    DIRHELPER_USER_DIR_SUFFIX=io.siliconium.mw4.crossarch.mtl{0,1}.bc{0,1}[.sbm<mask>].nan{0,1}{0,1}[.snm<mask>].pi{0,1}.rgb{0,1}[.rtz{0,1}][.ffn{0,1}][.yld{0,1}][.coh<hex>][.eft2][.fsan1][.ov<tag>][.air1][.reassoc1][.hoist1][.g<gptk>][.os<build>]
 #   - Read-only reuse of kit/payload/bo7/crossarch-overlay.tar.xz, cached ARM64 Wine archive,
 #     and user-imported Apple GPTK 4 ($home/cache/gptk4/{D3DMetal,CrossArchitecture}.framework).
 #   - Launches directly from OWN_MW4_DIR via prefix symlink (C:\mw4) with zero file
@@ -4519,30 +4519,45 @@ REG
   export WINEDLLOVERRIDES="${WINEDLLOVERRIDES};steam_api64=n,b;rex_sp=n,b;${crt_prefix}\\vcruntime140,${crt_prefix}\\vcruntime140_1,${crt_prefix}\\msvcp140,${crt_prefix}\\concrt140=n,b${mw4_extra_ov}"
 
   # 8. Export Apple GPTK 4 (Metal 3/4 + MetalFX Temporal) + D3DMetal IR settings
-  #    + persistent per-backend/bounds/stage-mask/NaN/invariance/rgb32/rtz/ffn/yield/coh/override/GPTK/OS Metal shader cache + Game Mode.
+  #    + persistent per-backend/bounds/stage-mask/NaN/invariance/rgb32/rtz/ffn/yield/coh/eft/fsan/override/GPTK/OS Metal shader cache + Game Mode.
   #    - Universal M1-M5+ (Apple7/8/9/10/11) graphics safety + GPU performance defaults:
-  #      * D3DM_FORCE_RTZ_TEXWRITE=1 (per AGXCompilerCore G13TargetConfig field_7d8=1,
-  #        Apple7/8 M1-M2 execute HW RTZ and Apple9/10 M3-M5 lower SW F16 clamp; stops HDR
-  #        R11G11B10F/RGBA16F RTE overflow to +Inf -> NaN black fire/smoke/horizon artifacts
-  #        across M1-M5+; .rtz0/.rtz1 cache isolated).
+  #      * Runtime correctness hooks (resolved BEFORE D3DM_FORCE_RTZ_TEXWRITE and gated
+  #        under eff_mw4_rt=1, NOT eff_m4_opt=1, so MW4_METAL4_OPT=0 keeps them armed):
+  #        - Hook 7 D3D12Device::CheckFeatureSupport Apple7-Apple9 capability guard
+  #          (MW4_CAP_FIX, default 1, opt-out 0 -> SIL_CAP_FIX=0).
+  #        - Hook 8 early_fragment_tests strip on write_texture_3d (e059_lightvol) and
+  #          0-RT air.atomic.global.* frustum-cluster light-culling fragment shaders
+  #          (MW4_EFT_W3D_FIX, default 1 -> SIL_EFT_W3D_FIX=1, .eft2; fixes Apple9/10
+  #          M4/M5 pitch-black NVG/flashlights/light volumes; preflight-gated on
+  #          allowlisted libmetalirconverter.dylib arm64 Mach-O LC_UUID).
+  #        - Hook 9 5-class fog/volumetric/scatter/deferred-effect NaN/Inf sanitizer
+  #          (MW4_FOG_SAN_FIX, default 1 -> SIL_FOG_SAN_FIX=1, .fsan1; fixes Apple9/10
+  #          jet-black ocean-horizon and fire/smoke NaN/Inf blocks; preflight-gated on
+  #          allowlisted libmetalirconverter.dylib arm64 Mach-O LC_UUID so unsupported
+  #          future GPTK builds fail closed cleanly without .eft2/.fsan1).
+  #        - Runtime MTLHeap water/MSAA unaliasing (MW4_WATER_UNALIAS, default msaa on
+  #          <=16 GB / <24 GB Macs and 1 on >=24 GB Macs, overridable via 0|msaa|1;
+  #          runtime-only, NOT part of DIRHELPER_USER_DIR_SUFFIX).
+  #      * D3DM_FORCE_RTZ_TEXWRITE=1 across ALL Apple Silicon chips (M1-M5+; verified
+  #        in AGXCompilerCore field_7d8=1 across G13/G14/G15/G16/G17 so getTextureWriteRTZMode
+  #        returns mode 1 free HW RTZ with zero SW F16 clamp on all M1-M5; eliminates HDR
+  #        +Inf -> NaN artifacts outside Hook 9's 5 classes; opt-out via
+  #        MW4_D3DM_FORCE_RTZ_TEXWRITE=0|off or MW4_D3DM_FAST_IR=1 with .rtz0/.rtz1).
   #      * D3DM_BOUNDS_CHECK=1 with default CS-only SIL_BC_STAGE_MASK=0x100 (MW4_STAGE_BC=1,
-  #        .sbm100; strips VS/FS bounds checks while RTZ+RGB32+FFN protect outputs; opt-out
-  #        via MW4_STAGE_BC=0 or MW4_BC_STAGE_MASK=off for full VS+FS+CS bounds checking).
+  #        .sbm100; strips VS/FS bounds checks while RTZ+RGB32+FFN+Fix B protect outputs;
+  #        opt-out via MW4_STAGE_BC=0 or MW4_BC_STAGE_MASK=off for full VS+FS+CS bounds).
   #      * D3DM_SUPPORT_RGB32_TYPED_BUFFERS=1 (prevents 1/3-stride corruption on M1-M5).
   #      * Native MetalFX reactive mask (SIL_MTLFX_REACTIVE_MODE unset -> Apple native mode 2
   #        BiasCurrentColorMask; fixes horizon black/white diagonal zebra stripes; explicit 0|1|2 supported).
   #      * D3DM_POSITION_INVARIANCE=0 across ALL Apple Silicon chips (M1-M5+, matching BO6/BO7/MWII/MWIII).
   #      * D3DM_SAMPLE_NAN_TO_ZERO=1 + D3DM_FLUSH_POS_INF_TO_NAN=1 across ALL M1-M5+,
-  #        with Compute-only SIL_SAMPLE_NAN_STAGE_MASK=0x100 (.snm100) by default ONLY on
-  #        M1 (chip_gen == 1, Apple7) when D3DM_SAMPLE_NAN_TO_ZERO=1 and eff_m4_opt=1
-  #        (recovers live-proven +9-13% FPS / -4.6..-7.0 ms GPU on M1 while keeping
-  #        full-stage sample-NaN protection on M2-M4 and Apple's native HW off on M5+;
-  #        opt-out via MW4_SAMPLE_NAN_STAGE_MASK=off|unset|disabled even on M1, explicit
-  #        masks supported on any chip, or opt-out via MW4_D3DM_SAMPLE_NAN_TO_ZERO=0).
+  #        with Compute-only SIL_SAMPLE_NAN_STAGE_MASK=0x100 (.snm100) by default on
+  #        M1-M4 (chip_gen 1..4, Apple7-Apple9) when D3DM_SAMPLE_NAN_TO_ZERO=1 and
+  #        eff_m4_opt=1 (exact M1 VS/FS sample-NaN parity + live-proven +9-13% GPU FPS
+  #        while keeping CS sample-NaN guards ON and leaving M5+ chip_gen >= 5 and
+  #        unknown chip_gen == 0 unset; opt-out via MW4_SAMPLE_NAN_STAGE_MASK=off|unset|disabled).
   #      * Keep D3DM_SUPPORT_UNALIGNED_TYPED_BUFFERS at Apple default 1 (required by
   #        D3DMBuffer::GetView).
-  #      * Hook 7 D3D12Device::CheckFeatureSupport Apple7-Apple9 capability guard armed
-  #        by default in libmw4-runtime-arm64.dylib (opt-out MW4_CAP_FIX=0 -> SIL_CAP_FIX=0).
   #      * D3DM_EXE_OVERRIDE=MW4-native-opt + SIL_IR_FLUSH_FRAG_NAN=1 when
   #        libmw4-runtime-arm64.dylib is active (fails closed to gotg.exe when runtime/opt
   #        is disabled); SIL_IR_COHERENT_MASK stays unset by default (verified no-op on
@@ -4589,30 +4604,84 @@ REG
     0|1) export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$MW4_D3DM_RGB32_TYPED_BUFFERS" ;;
     *)   export D3DM_SUPPORT_RGB32_TYPED_BUFFERS="$rgb32_def" ;;
   esac
-  # Default D3DM_FORCE_RTZ_TEXWRITE=1 across all Apple Silicon chips (M1-M5+; HW RTZ on
-  # Apple7/8 M1-M2 via AGXCompilerCore G13TargetConfig field_7d8=1, SW F16 clamp on
-  # Apple9/10 M3-M5) to stop HDR R11G11B10F/RGBA16F +Inf -> NaN black texture/horizon/fire
-  # artifacts; opt-out via MW4_D3DM_FORCE_RTZ_TEXWRITE=0|off (or MW4_D3DM_FAST_IR=1) with
-  # .rtz0/.rtz1 cache isolation.
-  local mw4_rtz="${MW4_D3DM_FORCE_RTZ_TEXWRITE:-${D3DM_FORCE_RTZ_TEXWRITE:-}}"
-  case "$mw4_rtz" in
-    0|1) export D3DM_FORCE_RTZ_TEXWRITE="$mw4_rtz" ;;
-    off|OFF|unset|UNSET) unset D3DM_FORCE_RTZ_TEXWRITE ;;
-    *)
-      if [ "$rtz_def" = "1" ]; then
-        export D3DM_FORCE_RTZ_TEXWRITE=1
-      else
-        unset D3DM_FORCE_RTZ_TEXWRITE
-      fi
-      ;;
-  esac
   local mw4_mlc="${MW4_D3DM_MIN_LOD_CLAMP:-${D3DM_MIN_LOD_CLAMP:-}}"
   case "$mw4_mlc" in
     0|1) export D3DM_MIN_LOD_CLAMP="$mw4_mlc" ;;
     *)   unset D3DM_MIN_LOD_CLAMP ;;
   esac
+  # Resolve MW4 runtime correctness hooks under eff_mw4_rt=1 (NOT eff_m4_opt=1)
+  # so MW4_METAL4_OPT=0 keeps Fix A/B/C armed on verified GPTK builds while
+  # missing/mismatched libmetalirconverter.dylib arm64 LC_UUID fails closed cleanly.
   local runtime_dylib="${kit:+${kit}/payload/mw4/libmw4-runtime-arm64.dylib}"
-  local eff_mw4_rt=0 eff_m4_opt=0 eff_stage_bc=0 eff_sbm_tag="" eff_snm_tag="" eff_rm="" eff_vram_cap="" eff_cap_fix=0
+  local mw4_ir_conv="" mw4_ir_uuid="" mw4_ir_hooks_ok=0 _ir_cand=""
+  for _ir_cand in \
+    "${mw4_ca_engine:-}/lib/external/D3DMetal.framework/Resources/libmetalirconverter.dylib" \
+    "${mw4_ca_engine:-}/lib/external/D3DMetal.framework/Versions/Current/Resources/libmetalirconverter.dylib" \
+    "${mw4_ca_engine:-}/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"; do
+    if [ -n "${mw4_ca_engine:-}" ] && [ -f "$_ir_cand" ]; then
+      mw4_ir_conv="$_ir_cand"
+      break
+    fi
+  done
+  if [ -n "$mw4_ir_conv" ] && [ -x /usr/bin/perl ]; then
+    mw4_ir_uuid=$(PERL5LIB= PERL5OPT= /usr/bin/perl -e '
+      use strict; use warnings;
+      my $p = $ARGV[0] // exit 0;
+      open my $fh, "<", $p or exit 0;
+      binmode $fh;
+      my $fsz = (stat($fh))[7];
+      exit 0 unless defined $fsz && $fsz >= 32;
+      my $hdr; read($fh, $hdr, 8) == 8 or exit 0;
+      my ($be_m, $be_n) = unpack("NN", $hdr);
+      my $off = 0;
+      my $slice_sz = $fsz;
+      if ($be_m == 0xCAFEBABE || $be_m == 0xCAFEBABF) {
+        exit 0 if $be_n == 0 || $be_n > 32;
+        my $esz = ($be_m == 0xCAFEBABF) ? 32 : 20;
+        my $hdr_end = 8 + $be_n * $esz;
+        exit 0 if $hdr_end > $fsz;
+        my $found = 0;
+        for (1 .. $be_n) {
+          my $e; read($fh, $e, $esz) == $esz or exit 0;
+          my ($cpu, $sub, $so, $ssz) = ($be_m == 0xCAFEBABF)
+            ? (unpack("NNQ>Q>", $e))[0, 1, 2, 3]
+            : (unpack("NNNN", $e))[0, 1, 2, 3];
+          if ($cpu == 0x0100000C && (($sub & 0x00FFFFFF) != 2)) {
+            exit 0 if $so < $hdr_end || $so > $fsz;
+            exit 0 if $ssz < 32 || $ssz > $fsz - $so;
+            $off = $so;
+            $slice_sz = $ssz;
+            $found = 1;
+            last;
+          }
+        }
+        exit 0 unless $found;
+      }
+      seek($fh, $off, 0) or exit 0;
+      my $mh; read($fh, $mh, 32) == 32 or exit 0;
+      my ($magic, $cpu, $sub, undef, $ncmds, $szcmds) = unpack("VVVVVV", $mh);
+      exit 0 unless $magic == 0xFEEDFACF && $cpu == 0x0100000C && (($sub & 0x00FFFFFF) != 2);
+      exit 0 unless $szcmds > 0 && $szcmds <= 1048576 && $szcmds <= $slice_sz - 32;
+      my $cmds; read($fh, $cmds, $szcmds) == $szcmds or exit 0;
+      my $pos = 0;
+      for (1 .. $ncmds) {
+        last if $pos + 8 > $szcmds;
+        my ($cmd, $csz) = unpack("VV", substr($cmds, $pos, 8));
+        last if $csz < 8 || $pos + $csz > $szcmds;
+        if ($cmd == 0x1B && $csz == 24) {
+          printf "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X\n", unpack("C16", substr($cmds, $pos + 8, 16));
+          exit 0;
+        }
+        $pos += $csz;
+      }
+    ' "$mw4_ir_conv" 2>/dev/null || true)
+    case "$mw4_ir_uuid" in
+      # Verified Apple GPTK 4.0b4 libmetalirconverter.dylib arm64 LC_UUID
+      # (must match allowlist in kit/tools/mw4-runtime-arm64.c Hooks 8 & 9).
+      2C8A7377-716C-33F7-9B43-A553F437692A) mw4_ir_hooks_ok=1 ;;
+    esac
+  fi
+  local eff_mw4_rt=0 eff_m4_opt=0 eff_stage_bc=0 eff_sbm_tag="" eff_snm_tag="" eff_rm="" eff_vram_cap="" eff_cap_fix=0 eff_eft_w3d=0 eff_fog_san=0 eff_water_unalias=0
   if [ "${MW4_RUNTIME_GUARD:-1}" != 0 ] && [ "${MW4_RUNTIME_ARM64:-1}" != 0 ] &&
      { [ -z "${kit:-}" ] || [ -f "$runtime_dylib" ]; }; then
     eff_mw4_rt=1
@@ -4631,6 +4700,47 @@ REG
         unset SIL_CAP_FIX
         ;;
     esac
+    if [ "$mw4_ir_hooks_ok" = 1 ]; then
+      local raw_eft_w3d="${MW4_EFT_W3D_FIX:-${SIL_EFT_W3D_FIX:-1}}"
+      case "$raw_eft_w3d" in
+        0|off|OFF|disabled|DISABLED) eff_eft_w3d=0 ;;
+        *)                           eff_eft_w3d=1 ;;
+      esac
+      local raw_fog_san="${MW4_FOG_SAN_FIX:-${SIL_FOG_SAN_FIX:-1}}"
+      case "$raw_fog_san" in
+        0|off|OFF|disabled|DISABLED) eff_fog_san=0 ;;
+        *)                           eff_fog_san=1 ;;
+      esac
+    else
+      eff_eft_w3d=0
+      eff_fog_san=0
+      if [ -n "${mw4_log:-}" ] && [ ! -L "$mw4_log" ]; then
+        printf '%s WARNING: libmetalirconverter.dylib arm64 LC_UUID (%s) did not match verified GPTK 4.0b4 allowlist (2C8A7377-716C-33F7-9B43-A553F437692A); Hook 8 (eft) and Hook 9 (fsan) disabled and .eft2/.fsan1 omitted\n' \
+          "$(date +%FT%T)" "${mw4_ir_uuid:-missing}" >> "$mw4_log" 2>/dev/null || true
+      fi
+    fi
+    export SIL_EFT_W3D_FIX="$eff_eft_w3d"
+    export SIL_FOG_SAN_FIX="$eff_fog_san"
+    local raw_water_unalias="${MW4_WATER_UNALIAS:-${SIL_WATER_UNALIAS:-auto}}"
+    case "$raw_water_unalias" in
+      0|off|OFF|disabled|DISABLED)
+        eff_water_unalias="0"
+        ;;
+      msaa|MSAA)
+        eff_water_unalias="msaa"
+        ;;
+      1|on|ON|all|ALL|full|FULL)
+        eff_water_unalias="1"
+        ;;
+      *)
+        if [ "${mem_gb:-16}" -ge 24 ] 2>/dev/null; then
+          eff_water_unalias="1"
+        else
+          eff_water_unalias="msaa"
+        fi
+        ;;
+    esac
+    export MW4_WATER_UNALIAS="$eff_water_unalias"
     if [ "${MW4_METAL4_OPT:-1}" != 0 ] && [ "${SIL_METAL4_OPT:-1}" != 0 ]; then
       eff_m4_opt=1
       local mw4_uat="${MW4_IR_UNALIGNED_TYPED:-${SIL_IR_UNALIGNED_TYPED:-}}"
@@ -4725,7 +4835,7 @@ REG
           unset SIL_SAMPLE_NAN_STAGE_MASK MW4_SAMPLE_NAN_STAGE_MASK
           ;;
         ""|auto|AUTO)
-          if [ "$D3DM_SAMPLE_NAN_TO_ZERO" = 1 ] && [ "${chip_gen:-0}" = 1 ]; then
+          if [ "$D3DM_SAMPLE_NAN_TO_ZERO" = 1 ] && [ "${chip_gen:-0}" -ge 1 ] 2>/dev/null && [ "${chip_gen:-0}" -le 4 ] 2>/dev/null; then
             export SIL_SAMPLE_NAN_STAGE_MASK="0x100"
             eff_snm_tag=$(sil_dx12_norm_mask "$SIL_SAMPLE_NAN_STAGE_MASK" stage3)
             [ -n "$eff_snm_tag" ] || eff_snm_tag="100"
@@ -4761,8 +4871,28 @@ REG
       unset SIL_MTLFX_REACTIVE_MODE
     fi
   else
-    unset SIL_BC_STAGE_MASK MW4_BC_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK MW4_SAMPLE_NAN_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_CAP_FIX SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS SIL_IR_FLUSH_FRAG_NAN SIL_IR_ENABLE_YIELD SIL_IR_COHERENT_MASK MW4_IR_COHERENT_MASK SIL_IR_SAMPLE_NAN SIL_IR_LOD_BIAS SIL_IR_COMPAT_SET_MASK SIL_VRAM_BUDGET_MB MW4_VRAM_BUDGET_MB
+    eff_eft_w3d=0
+    eff_fog_san=0
+    eff_water_unalias=0
+    unset SIL_BC_STAGE_MASK MW4_BC_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK MW4_SAMPLE_NAN_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_CAP_FIX SIL_EFT_W3D_FIX SIL_FOG_SAN_FIX MW4_WATER_UNALIAS SIL_IR_UNALIGNED_TYPED SIL_IR_REDUCE_SINCOS SIL_IR_FLUSH_FRAG_NAN SIL_IR_ENABLE_YIELD SIL_IR_COHERENT_MASK MW4_IR_COHERENT_MASK SIL_IR_SAMPLE_NAN SIL_IR_LOD_BIAS SIL_IR_COMPAT_SET_MASK SIL_VRAM_BUDGET_MB MW4_VRAM_BUDGET_MB
   fi
+  # Default D3DM_FORCE_RTZ_TEXWRITE=1 across ALL Apple Silicon chips (M1-M5+; verified
+  # in AGXCompilerCore field_7d8=1 across G13/G14/Gen6(G15)/HAL200(G16)/HAL300(G17),
+  # so getTextureWriteRTZMode returns mode 1 free HW RTZ with zero SW F16 clamp on all
+  # M1-M5). Explicit MW4_D3DM_FORCE_RTZ_TEXWRITE=1|0|off (or MW4_D3DM_FAST_IR=1) always
+  # overrides with .rtz0/.rtz1 cache isolation.
+  local mw4_rtz="${MW4_D3DM_FORCE_RTZ_TEXWRITE:-${D3DM_FORCE_RTZ_TEXWRITE:-}}"
+  case "$mw4_rtz" in
+    0|1) export D3DM_FORCE_RTZ_TEXWRITE="$mw4_rtz" ;;
+    off|OFF|unset|UNSET) unset D3DM_FORCE_RTZ_TEXWRITE ;;
+    *)
+      if [ "$rtz_def" = "1" ]; then
+        export D3DM_FORCE_RTZ_TEXWRITE=1
+      else
+        unset D3DM_FORCE_RTZ_TEXWRITE
+      fi
+      ;;
+  esac
   if [ -n "${MW4_D3DM_EXE_OVERRIDE:-}" ]; then
     export D3DM_EXE_OVERRIDE="$MW4_D3DM_EXE_OVERRIDE"
   elif [ "$eff_m4_opt" = 1 ]; then
@@ -4822,6 +4952,12 @@ REG
         ""|1fe) ;;
         *) ca_cache_tag="${ca_cache_tag}.cms${eff_cms_tag}" ;;
       esac
+    fi
+    if [ "$eff_eft_w3d" = 1 ]; then
+      ca_cache_tag="${ca_cache_tag}.eft2"
+    fi
+    if [ "$eff_fog_san" = 1 ]; then
+      ca_cache_tag="${ca_cache_tag}.fsan1"
     fi
   fi
   if [ "${D3DM_EXE_OVERRIDE:-gotg.exe}" != "gotg.exe" ]; then
@@ -4982,7 +5118,7 @@ REG
   local attempt=1 rc=0 launch_epoch=0 session_log=""
   while :; do
     session_log="$mw4_logs/$(date +%Y%m%dT%H%M%S)-crossarch-$$-a${attempt}.log"
-    printf '%s\n' "--- $(date) Call of Duty: Modern Warfare 4 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} attempt=${attempt}] dir=$mw4_dir res=${target_res} retina=${mw4_retina_mode:-0} hw=M${chip_gen}/${chip_family:-Apple7}/${mem_gb}GB/${gpu_cores}gpu(s${gpu_score}/T${gpu_tier})/${pcores}p driver=${drv_name:-none} drv_host=${mw4_sc_drv_host:-0} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} pi=${D3DM_POSITION_INVARIANCE} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-1} rtz=${D3DM_FORCE_RTZ_TEXWRITE:-def} snm=${SIL_SAMPLE_NAN_STAGE_MASK:-off} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} ffn=${SIL_IR_FLUSH_FRAG_NAN:-def} yld=${SIL_IR_ENABLE_YIELD:-def} coh=${SIL_IR_COHERENT_MASK:-off} fastir=${MW4_D3DM_FAST_IR:-0} ov=${D3DM_EXE_OVERRIDE} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} dlss_fg=${ca_dlss_fg} refl=${MW4_REFLECTION_STAGES:-keep} lg=${MW4_LIGHTING_GUARD:-1} aim=${MW4_AIM_INPUT:-auto} ca=${use_bo6_ca:-0} abi=${mw4_ca_abi:-none} oodle=${eff_oodle:-0} bink=${eff_bink_jit:-0} vram_cap=${eff_vram_cap:-off} reflex=${eff_reflex} rjit=${eff_reflex_jit:-0} rtap=${eff_reflex_metal_tap:-def} mic=${eff_mic} rt=${eff_mw4_rt:-0} ds=${eff_ds:-0} rm=${eff_rm:-off} sc=${use_sc:-0} cap=${eff_cap_fix:-0} drawables=${WINE_METAL_MAX_DRAWABLES} psolib=${mw4_psolib_count} hd=${MW4_HD_TEXTURES:-off} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]}" >> "$mw4_log"
+    printf '%s\n' "--- $(date) Call of Duty: Modern Warfare 4 [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver} attempt=${attempt}] dir=$mw4_dir res=${target_res} retina=${mw4_retina_mode:-0} hw=M${chip_gen}/${chip_family:-Apple7}/${mem_gb}GB/${gpu_cores}gpu(s${gpu_score}/T${gpu_tier})/${pcores}p driver=${drv_name:-none} drv_host=${mw4_sc_drv_host:-0} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} nan=${D3DM_SAMPLE_NAN_TO_ZERO},${D3DM_FLUSH_POS_INF_TO_NAN} pi=${D3DM_POSITION_INVARIANCE} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-1} rtz=${D3DM_FORCE_RTZ_TEXWRITE:-def} snm=${SIL_SAMPLE_NAN_STAGE_MASK:-off} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} ffn=${SIL_IR_FLUSH_FRAG_NAN:-def} yld=${SIL_IR_ENABLE_YIELD:-def} coh=${SIL_IR_COHERENT_MASK:-off} fastir=${MW4_D3DM_FAST_IR:-0} ov=${D3DM_EXE_OVERRIDE} llvm=${AIR_DISCARD_FRAGMENT_NORETURN:-0},${METALFE_EARLY_REASSOCIATE:-0},${LLVM_AGX3_HOIST_THEN_ELSE_CODE_TO_IF:-0} dlss_fg=${ca_dlss_fg} refl=${MW4_REFLECTION_STAGES:-keep} lg=${MW4_LIGHTING_GUARD:-1} aim=${MW4_AIM_INPUT:-auto} ca=${use_bo6_ca:-0} abi=${mw4_ca_abi:-none} oodle=${eff_oodle:-0} bink=${eff_bink_jit:-0} vram_cap=${eff_vram_cap:-off} reflex=${eff_reflex} rjit=${eff_reflex_jit:-0} rtap=${eff_reflex_metal_tap:-def} mic=${eff_mic} rt=${eff_mw4_rt:-0} ds=${eff_ds:-0} rm=${eff_rm:-off} sc=${use_sc:-0} cap=${eff_cap_fix:-0} eft=${eff_eft_w3d:-0} fsan=${eff_fog_san:-0} wu=${eff_water_unalias:-0} drawables=${WINE_METAL_MAX_DRAWABLES} psolib=${mw4_psolib_count} hd=${MW4_HD_TEXTURES:-off} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]}" >> "$mw4_log"
     printf 'session log: %s\n' "$session_log" >> "$mw4_log"
 
     if [ "$attempt" = 1 ]; then

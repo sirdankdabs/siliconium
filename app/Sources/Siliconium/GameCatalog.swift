@@ -2820,6 +2820,9 @@ extension Patch {
         Patch(key: "IW5_METAL_PARALLEL", title: "Parallel Metal compilation",
               info: "Lets Metal compile shaders on every CPU core at once instead of a few at a time, so the first map load and new effects compile faster.",
               games: [.iw5]),
+        Patch(key: "PLUTONIUM_NATIVE_FASTDL", title: "Native FastDL & Instant Join",
+              info: "When joining a server from Siliconium's server browser or Connect by IP:Port, checks and downloads missing mod or custom-map files natively on macOS in parallel before launch (Plutonium, IW4X, BOIII/Ezz, Horizon MW) and pre-mounts installed mods via +set fs_game (Plutonium, IW4X, CoD4X, Horizon MW) to avoid in-game vid_restart stalls. Zero changes to game or client binaries.",
+              games: [.waw, .bo1, .bo2, .iw5, .cod4x, .iw4, .boiii, .horizonmw]),
         // Modern Warfare 2 (IW4X)
         Patch(key: "IW4_GRAPHICS", title: "Full-detail first start",
               info: "Uses Direct3D 9Ex under DXVK. On the first start, sets up fullscreen, VSync, 4x anti-aliasing and full-resolution textures.",

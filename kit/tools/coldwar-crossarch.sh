@@ -106,13 +106,18 @@ coldwar_graphics() {
   if [ -n "${coldwar_auto_rgb32:-}" ] && [ "${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-}" = "$coldwar_auto_rgb32" ]; then
     unset D3DM_SUPPORT_RGB32_TYPED_BUFFERS
   fi
+  if [ -n "${coldwar_auto_cap_fix:-}" ] && [ "${SIL_CAP_FIX:-}" = "$coldwar_auto_cap_fix" ]; then
+    unset SIL_CAP_FIX
+  fi
   coldwar_metalfx_degraded=0
   coldwar_eff_m4opt=0
+  coldwar_eff_cap_fix=0
   coldwar_eff_rm=""
   coldwar_eff_vram_cap=""
   coldwar_auto_vram_mb=""
   coldwar_auto_rtz=""
   coldwar_auto_rgb32=""
+  coldwar_auto_cap_fix=""
   cpu_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)
   if [ "$cpu_brand" = "Apple M1 Pro" ] &&
      [ "$(sysctl -n hw.memsize 2>/dev/null || true)" = 17179869184 ] &&
@@ -282,6 +287,25 @@ coldwar_graphics() {
   else
     unset SIL_BC_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB SIL_IR_FLUSH_FRAG_NAN
   fi
+  # Hook 7 (SIL_CAP_FIX=1): real MTLDevice feature caps (independent of COLDWAR_METAL4_OPT;
+  # opt-out COLDWAR_CAP_FIX=0 / CW_CAP_FIX=0 / SIL_CAP_FIX=0; zero cache suffix churn).
+  # Cold War has 0 eft_w3d shaders so SIL_EFT_W3D_FIX stays strictly disabled (0, no .eft1).
+  local had_sil_cap=0
+  [ -n "${SIL_CAP_FIX+x}" ] && had_sil_cap=1
+  if [ -n "$m4_opt_dylib" ] && [ -f "$m4_opt_dylib" ]; then
+    local raw_cap_fix="${COLDWAR_CAP_FIX:-${CW_CAP_FIX:-${SIL_CAP_FIX:-1}}}"
+    case "$raw_cap_fix" in
+      0|off|OFF|disabled|DISABLED) coldwar_eff_cap_fix=0 ;;
+      *)                           coldwar_eff_cap_fix=1 ;;
+    esac
+    export SIL_CAP_FIX="$coldwar_eff_cap_fix"
+    [ "$had_sil_cap" = 0 ] && coldwar_auto_cap_fix="$coldwar_eff_cap_fix"
+  else
+    coldwar_eff_cap_fix=0
+    [ "$had_sil_cap" = 0 ] && coldwar_auto_cap_fix=0
+    export SIL_CAP_FIX=0
+  fi
+  export SIL_EFT_W3D_FIX=0
   if [ -n "${COLDWAR_D3DM_EXE_OVERRIDE:-}" ]; then
     export D3DM_EXE_OVERRIDE="$COLDWAR_D3DM_EXE_OVERRIDE"
   elif [ "${COLDWAR_FLUSH_FRAG_NAN:-1}" != 0 ]; then

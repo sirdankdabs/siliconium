@@ -1,0 +1,22 @@
+# Siliconium universal SDL GameController mappings (macOS)
+#
+# Loaded automatically via SDL_GAMECONTROLLERCONFIG_FILE across Classic Wine
+# (Plutonium, IW4X, CoD4X, BOIII/Ezz, Horizon MW, IW6X, S1X, IW7-Mod, Steam,
+# Battle.net, Your Own Game Files), CrossArch/Rosetta DX12 Wine (MW2019,
+# Cold War, Vanguard, MWII, MWIII, BO6, BO7, MW4), and Call of Duty 3.
+#
+# Users can add or override mappings without modifying the app bundle in:
+#   ~/Library/Application Support/Siliconium/gamecontrollerdb.txt
+# or via the SDL_GAMECONTROLLERCONFIG environment variable (highest precedence).
+#
+# Nintendo Switch 2 controllers bridged via "Finally the Controller Works"
+# (switch2mac, CoreHID virtual gamepad — GitHub issue #13).
+# Exact SDL_CreateJoystickGUID CRC-16 values for all 4 Switch 2 virtual models
+# (VID 0x057e, manufacturer="Finally the Controller Works",
+# product="<Model> (Finally)"). Linked Joy-Con 2 pairs publish as PID 0x2069.
+# Positional ABXY (b0=bottom/A, b1=right/B, b2=left/X, b3=top/Y);
+# triggers on a3/a4 (Rx/Ry); right stick Y on a5 (Rz).
+03003c347e0500006920000000000000,the Controller Works Pro Controller 2 (Finally),a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,misc1:b15,paddle1:b16,paddle2:b17,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a5,lefttrigger:a3,righttrigger:a4,platform:Mac OS X,
+030035fe7e0500006620000000000000,the Controller Works Joy-Con 2 (R) (Finally),a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,misc1:b15,paddle1:b16,paddle2:b17,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a5,lefttrigger:a3,righttrigger:a4,platform:Mac OS X,
+03001dd67e0500006720000000000000,the Controller Works Joy-Con 2 (L) (Finally),a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,misc1:b15,paddle1:b16,paddle2:b17,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a5,lefttrigger:a3,righttrigger:a4,platform:Mac OS X,
+0300b0527e0500007320000000000000,the Controller Works NSO GameCube Controller (Finally),a:b0,b:b1,x:b2,y:b3,back:b4,guide:b5,start:b6,leftstick:b7,rightstick:b8,leftshoulder:b9,rightshoulder:b10,misc1:b15,paddle1:b16,paddle2:b17,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a5,lefttrigger:a3,righttrigger:a4,platform:Mac OS X,

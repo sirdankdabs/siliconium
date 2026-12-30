@@ -16,10 +16,51 @@ struct LiveServerInfo: Identifiable, Sendable, Equatable {
     let isZombies: Bool
     let countryCode: String?
     let playerNames: [String]
+    let modName: String?
+
+    init(
+        id: String,
+        name: String,
+        address: String,
+        map: String,
+        mode: String,
+        players: Int,
+        maxPlayers: Int,
+        bots: Int,
+        isZombies: Bool,
+        countryCode: String?,
+        playerNames: [String],
+        modName: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.address = address
+        self.map = map
+        self.mode = mode
+        self.players = players
+        self.maxPlayers = maxPlayers
+        self.bots = bots
+        self.isZombies = isZombies
+        self.countryCode = countryCode
+        self.playerNames = playerNames
+        self.modName = modName
+    }
 
     var ipString: String {
         address.split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
     }
+}
+
+struct FavoriteServerEntry: Codable, Identifiable, Sendable, Equatable {
+    let gameRawValue: String
+    let address: String
+    var name: String
+    var isZombies: Bool
+    var addedAt: Date
+    var modName: String? = nil
+
+    var id: String { "\(gameRawValue)|\(address)" }
+    var game: Game? { Game(rawValue: gameRawValue) }
 }
 
 struct LiveGameActivity: Sendable, Equatable {
@@ -237,7 +278,143 @@ enum LivePlayersParser {
         let gametype: String?
         let maxplayers: Int?
         let bots: Int?
+        let codInfo: String?
         let players: [PlutoPlayerDTO]?
+    }
+
+    /// Extracts a normalized mod name (e.g. `mods/mp_gunfight`) from Plutonium API `codInfo`.
+    nonisolated static func parsePlutoniumCodInfoMod(_ codInfo: String?) -> String? {
+        guard let codInfo, !codInfo.isEmpty else { return nil }
+        let trimmed = codInfo.hasPrefix("\\") ? String(codInfo.dropFirst()) : codInfo
+        let parts = trimmed.split(separator: "\\", omittingEmptySubsequences: false)
+        var idx = 0
+        while idx + 1 < parts.count {
+            let key = parts[idx].lowercased()
+            if key == "mod" || key == "fs_game" {
+                var rawVal = String(parts[idx + 1])
+                if rawVal.lowercased() == "mods", idx + 2 < parts.count {
+                    rawVal = "mods/\(parts[idx + 2])"
+                }
+                let raw = rawVal
+                    .replacingOccurrences(of: "\\", with: "/")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let segs = raw.split(separator: "/", omittingEmptySubsequences: false)
+                guard segs.count == 2,
+                      segs[0].lowercased() == "mods",
+                      !segs[1].isEmpty,
+                      segs[1] != ".", segs[1] != ".." else { return nil }
+                return "mods/\(segs[1])"
+            }
+            idx += 2
+        }
+        return nil
+    }
+
+    /// Extracts mod or custom-map metadata from a UDP OOB `infoResponse`, `statusResponse`,
+    /// or Plutonium `moddl_list_r` packet across Plutonium, CoD4X, IW4X, BOIII/Ezz, and Horizon MW.
+    nonisolated static func parseInfoResponseMod(_ data: Data, game: Game) -> String? {
+        func cleanMod(_ raw: String?) -> String? {
+            guard let raw else { return nil }
+            let s = raw.replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !s.isEmpty, s.lowercased() != "main", s.lowercased() != "0",
+                  s != ".", !s.contains(".."), !s.contains(":") else { return nil }
+            return s
+        }
+
+        let header = Data([0xFF, 0xFF, 0xFF, 0xFF])
+        guard data.starts(with: header) else { return nil }
+
+        // Plutonium T4ZM/T5ZM/T6MP/T6ZM disable `getinfo` for anti-amplification,
+        // but reply directly to `moddl_list` with: moddl_list_r "<baseURL>" "<fs_game>" <count> ...
+        if data.count > 16,
+           String(decoding: data[4..<16], as: UTF8.self) == "moddl_list_r" {
+            let body = String(decoding: data[16...], as: UTF8.self)
+            var tokens: [String] = []
+            var i = body.startIndex
+            while i < body.endIndex && tokens.count < 2 {
+                while i < body.endIndex && (body[i] == " " || body[i] == "\t" || body[i] == "\r" || body[i] == "\n") {
+                    i = body.index(after: i)
+                }
+                guard i < body.endIndex else { break }
+                if body[i] == "\"" {
+                    i = body.index(after: i)
+                    let start = i
+                    while i < body.endIndex && body[i] != "\"" {
+                        i = body.index(after: i)
+                    }
+                    tokens.append(String(body[start..<i]))
+                    if i < body.endIndex { i = body.index(after: i) }
+                } else {
+                    let start = i
+                    while i < body.endIndex && body[i] != " " && body[i] != "\t" && body[i] != "\r" && body[i] != "\n" && body[i] != "\0" {
+                        i = body.index(after: i)
+                    }
+                    tokens.append(String(body[start..<i]))
+                }
+            }
+            return tokens.count >= 2 ? cleanMod(tokens[1]) : nil
+        }
+
+        guard let newline = data.firstIndex(of: 0x0A) else { return nil }
+        let prefix = String(decoding: data[4..<newline], as: UTF8.self)
+        guard prefix.hasPrefix("infoResponse") || prefix.hasPrefix("statusResponse") else { return nil }
+        var payloadData = data[(newline + 1)...]
+        if let secondNL = payloadData.firstIndex(of: 0x0A) {
+            payloadData = payloadData[..<secondNL]
+        }
+        let payload = String(decoding: payloadData, as: UTF8.self)
+        let trimmed = payload.hasPrefix("\\") ? String(payload.dropFirst()) : payload
+        let parts = trimmed.split(separator: "\\", omittingEmptySubsequences: false)
+        var kv: [String: String] = [:]
+        var idx = 0
+        while idx + 1 < parts.count {
+            let key = parts[idx].lowercased()
+            let val = String(parts[idx + 1])
+            if (key == "fs_game" || key == "game" || key == "mod") && val.lowercased() == "mods",
+               idx + 2 < parts.count {
+                kv[key] = "mods/\(parts[idx + 2])"
+                idx += 3
+                continue
+            }
+            kv[key] = val
+            idx += 2
+        }
+
+        if game == .boiii {
+            let modName = cleanMod(kv["modname"])
+            let modId = cleanMod(kv["modid"])
+            if let m = modName, m.lowercased() != "usermaps" { return "mods/\(m)" }
+            if let m = modId, m.lowercased() != "usermaps" { return "mods/\(m)" }
+            let ws = cleanMod(kv["usermapid"]) ?? cleanMod(kv["workshop_id"])
+            if let ws, !ws.isEmpty {
+                let map = cleanMod(kv["mapname"]) ?? ws
+                return "usermaps/\(map)"
+            }
+            if modName?.lowercased() == "usermaps", let map = cleanMod(kv["mapname"]) {
+                return "usermaps/\(map)"
+            }
+            return nil
+        }
+
+        if game == .horizonmw {
+            if let fs = cleanMod(kv["fs_game"]) { return fs }
+            if let h = kv["usermap_hash"]?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty,
+               let base = kv["sv_wwwbaseurl"]?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty {
+                let map = cleanMod(kv["mapname"]) ?? "custom"
+                return "hmw-usermaps/\(map)"
+            }
+            return nil
+        }
+
+        if let fs = cleanMod(kv["fs_game"]) { return fs }
+        if let g = cleanMod(kv["game"]) { return g }
+        if let m = cleanMod(kv["mod"]) {
+            return m == "1" ? "Mod" : m
+        }
+        return nil
     }
 
     nonisolated static func parsePlutoniumServers(_ data: Data, now: Date = Date()) -> [Game: LiveGameActivity]? {
@@ -300,7 +477,8 @@ enum LivePlayersParser {
                 bots: bots,
                 isZombies: isZM,
                 countryCode: nil,
-                playerNames: names
+                playerNames: names,
+                modName: parsePlutoniumCodInfoMod(dto.codInfo)
             )
             bucket.servers.append(server)
             buckets[target] = bucket
@@ -335,6 +513,62 @@ enum LivePlayersParser {
         }
     }
 
+    /// Canonical lookup key for a favorite server entry (`<game>|<validIPv4:port>`).
+    nonisolated static func favoriteKey(game: Game, address: String) -> String? {
+        guard let valid = validatedConnectAddress(address) else { return nil }
+        return "\(game.rawValue)|\(valid)"
+    }
+
+    /// Combines persisted favorites for a game with live server metadata (players, map, mode,
+    /// country flag, mod badge), preserving offline or direct-IP favorites so they remain joinable.
+    nonisolated static func mergeFavoriteServers(
+        favorites: [FavoriteServerEntry],
+        liveServers: [LiveServerInfo],
+        for game: Game
+    ) -> [LiveServerInfo] {
+        var liveByAddr: [String: LiveServerInfo] = [:]
+        for s in liveServers {
+            if let valid = validatedConnectAddress(s.address), liveByAddr[valid] == nil {
+                liveByAddr[valid] = s
+            }
+        }
+        var merged: [LiveServerInfo] = []
+        var seen = Set<String>()
+        for fav in favorites where fav.gameRawValue == game.rawValue {
+            guard let valid = validatedConnectAddress(fav.address), seen.insert(valid).inserted else { continue }
+            if let live = liveByAddr[valid] {
+                if (live.modName == nil || live.modName?.isEmpty == true),
+                   let cachedMod = fav.modName, !cachedMod.isEmpty {
+                    merged.append(LiveServerInfo(
+                        id: live.id, name: live.name, address: live.address, map: live.map,
+                        mode: live.mode, players: live.players, maxPlayers: live.maxPlayers,
+                        bots: live.bots, isZombies: live.isZombies, countryCode: live.countryCode,
+                        playerNames: live.playerNames, modName: cachedMod
+                    ))
+                } else {
+                    merged.append(live)
+                }
+            } else {
+                let fallbackName = fav.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                merged.append(LiveServerInfo(
+                    id: "fav:\(game.rawValue):\(valid)",
+                    name: fallbackName.isEmpty ? valid : fallbackName,
+                    address: valid,
+                    map: "Direct IP",
+                    mode: fav.isZombies ? "Zombies" : "Multiplayer",
+                    players: 0,
+                    maxPlayers: 0,
+                    bots: 0,
+                    isZombies: fav.isZombies,
+                    countryCode: nil,
+                    playerNames: [],
+                    modName: fav.modName
+                ))
+            }
+        }
+        return sortServers(merged)
+    }
+
     /// Filter servers by search query (matching name, map, mode, country code/name, address, or player names).
     nonisolated static func filterServers(_ servers: [LiveServerInfo], query: String, includeEmpty: Bool) -> [LiveServerInfo] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -346,6 +580,7 @@ enum LivePlayersParser {
             if server.map.lowercased().contains(q) { return true }
             if server.mode.lowercased().contains(q) { return true }
             if server.address.lowercased().contains(q) { return true }
+            if let mod = server.modName, mod.lowercased().contains(q) { return true }
             if let cc = server.countryCode {
                 if cc.lowercased() == q { return true }
                 if let regionName = countryDisplayName(cc)?.lowercased(), regionName.contains(q) { return true }
@@ -386,7 +621,8 @@ enum LivePlayersParser {
             return LiveServerInfo(
                 id: s.id, name: s.name, address: s.address, map: s.map, mode: s.mode,
                 players: s.players, maxPlayers: s.maxPlayers, bots: s.bots,
-                isZombies: s.isZombies, countryCode: cc, playerNames: s.playerNames
+                isZombies: s.isZombies, countryCode: cc, playerNames: s.playerNames,
+                modName: s.modName
             )
         }
     }
@@ -828,6 +1064,8 @@ enum LivePlayersParser {
         let isZombies = rawMap.lowercased().hasPrefix("zm_") || rawMode.lowercased().hasPrefix("z")
         let cleanName = stripColorCodes(kv["hostname"] ?? "")
 
+        let modHint = parseInfoResponseMod(data, game: .boiii)
+
         return LiveServerInfo(
             id: "ezz:\(endpoint.addressString)",
             name: cleanName.isEmpty ? "BOIII Server" : cleanName,
@@ -839,7 +1077,8 @@ enum LivePlayersParser {
             bots: bots,
             isZombies: isZombies,
             countryCode: nil,
-            playerNames: []
+            playerNames: [],
+            modName: modHint
         )
     }
 }
@@ -1010,6 +1249,104 @@ private enum LivePlayersClient {
         return await Task.detached(priority: .utility) {
             measurePingsSync(targets)
         }.value
+    }
+
+    /// Sends a single batched UDP `getinfo sil` burst to up to 60 server endpoints to detect
+    /// active mods and custom maps when HTTP server-list APIs omit `fs_game` / `mod` metadata.
+    nonisolated static func probeServerMods(for servers: [LiveServerInfo], game: Game) async -> [String: String] {
+        var targets: [LivePlayersParser.IPv4Endpoint] = []
+        var seen = Set<LivePlayersParser.IPv4Endpoint>()
+        for s in servers {
+            guard let ep = parseIPv4Endpoint(s.address), seen.insert(ep).inserted else { continue }
+            targets.append(ep)
+            if targets.count >= 60 { break }
+        }
+        guard !targets.isEmpty else { return [:] }
+        return await Task.detached(priority: .utility) {
+            probeServerModsSync(targets, game: game)
+        }.value
+    }
+
+    private nonisolated static func probeServerModsSync(
+        _ targets: [LivePlayersParser.IPv4Endpoint],
+        game: Game
+    ) -> [String: String] {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return [:] }
+        defer { Darwin.close(fd) }
+        let fl = fcntl(fd, F_GETFL, 0)
+        if fl >= 0 { _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK) }
+        var rcvBuf: Int32 = 262_144
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+
+        let infoPkt = Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("getinfo sil".utf8)
+        let moddlPkt: Data? = game.usesPlutonium ? (Data([0xFF, 0xFF, 0xFF, 0xFF]) + Data("moddl_list".utf8)) : nil
+        let moddlPrefix = Data("moddl_list_r".utf8)
+        var addrMap: [UInt64: String] = [:]
+        for ep in targets {
+            var dst = sockaddr_in()
+            dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            dst.sin_family = sa_family_t(AF_INET)
+            dst.sin_port = ep.port.bigEndian
+            dst.sin_addr = in_addr(s_addr: ep.ip.bigEndian)
+            var sentAny = false
+            for pkt in moddlPkt != nil ? [infoPkt, moddlPkt!] : [infoPkt] {
+                let sent = pkt.withUnsafeBytes { buf -> ssize_t in
+                    withUnsafePointer(to: &dst) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            sendto(fd, buf.baseAddress, buf.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    }
+                }
+                if sent > 0 { sentAny = true }
+            }
+            if sentAny {
+                let key = (UInt64(ep.ip) << 16) | UInt64(ep.port)
+                addrMap[key] = ep.addressString
+            }
+        }
+        guard !addrMap.isEmpty else { return [:] }
+
+        var results: [String: String] = [:]
+        var gotInfo = Set<UInt64>()
+        var gotModdl = Set<UInt64>()
+        var doneKeys = Set<UInt64>()
+        var recvBuf = [UInt8](repeating: 0, count: 65_535)
+        let deadline = CFAbsoluteTimeGetCurrent() + 0.75
+        while doneKeys.count < addrMap.count {
+            let remMs = Int32((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0)
+            if remMs <= 0 { break }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            if Darwin.poll(&pfd, 1, min(remMs, 120)) <= 0 { continue }
+            while true {
+                var from = sockaddr_in()
+                var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &from) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        recvfrom(fd, &recvBuf, recvBuf.count, 0, sa, &fromLen)
+                    }
+                }
+                if n <= 0 { break }
+                let ip = UInt32(bigEndian: from.sin_addr.s_addr)
+                let port = UInt16(bigEndian: from.sin_port)
+                let key = (UInt64(ip) << 16) | UInt64(port)
+                guard let addrStr = addrMap[key], !doneKeys.contains(key) else { continue }
+                let pktData = Data(recvBuf[0..<n])
+                let isModdlReply = pktData.count >= 16 && pktData[4..<16] == moddlPrefix
+                if isModdlReply {
+                    gotModdl.insert(key)
+                } else {
+                    gotInfo.insert(key)
+                }
+                if let mod = LivePlayersParser.parseInfoResponseMod(pktData, game: game) {
+                    results[addrStr] = mod
+                    doneKeys.insert(key)
+                } else if moddlPkt == nil || (gotInfo.contains(key) && gotModdl.contains(key)) {
+                    doneKeys.insert(key)
+                }
+            }
+        }
+        return results
     }
 
     private nonisolated static func parseIPv4Endpoint(_ address: String) -> LivePlayersParser.IPv4Endpoint? {
@@ -1322,10 +1659,47 @@ private enum LivePlayersClient {
 
 // MARK: - Live Player Monitor
 
+enum LiveServerFilterTab: String, CaseIterable, Sendable {
+    case all
+    case favorites
+    case mp
+    case zm
+}
+
+enum PlutoniumFavoritesFilter: String, CaseIterable, Sendable {
+    case all
+    case waw
+    case bo1
+    case bo2
+    case iw5
+
+    var game: Game? {
+        switch self {
+        case .all: return nil
+        case .waw: return .waw
+        case .bo1: return .bo1
+        case .bo2: return .bo2
+        case .iw5: return .iw5
+        }
+    }
+
+    var badge: String {
+        game?.badge ?? "All"
+    }
+
+    var displayTitle: String {
+        game?.title ?? "All Plutonium games"
+    }
+}
+
 @MainActor
 final class LivePlayerMonitor: ObservableObject {
     @Published private(set) var activities: [Game: LiveGameActivity] = [:]
     @Published private(set) var pings: [String: Int] = [:]
+    @Published private(set) var probedMods: [String: String] = [:]
+    @Published private(set) var favorites: [FavoriteServerEntry] = []
+    @Published private var selectedTabs: [String: String] = [:]
+    @Published private(set) var plutoniumFavoritesFilter: PlutoniumFavoritesFilter = .all
     @Published private(set) var isRefreshing = false
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var lastAttemptFailed = false
@@ -1333,17 +1707,192 @@ final class LivePlayerMonitor: ObservableObject {
     /// Closure checked before each automatic poll so background polling uses 0 CPU/network during gameplay.
     var isPausedForGame: () -> Bool = { false }
 
+    private static let favoritesDefaultsKey = "siliconium.favoriteServers.v1"
+    private static let selectedTabsDefaultsKey = "siliconium.liveServerTabs.v1"
+    private static let plutoniumFavoritesFilterKey = "siliconium.plutoniumFavoritesFilter.v1"
+    private let defaults: UserDefaults
+    private var favoriteKeySet = Set<String>()
     private var pollTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var scrollPingTask: Task<Void, Never>?
     private var pendingScrollServers: [LiveServerInfo] = []
+    private var scrollModTask: Task<Void, Never>?
+    private var pendingScrollModServers: [(server: LiveServerInfo, game: Game)] = []
     private var ipCountries: [String: String] = [:]
     private var countryMapFetchedAt: Date?
     private var pingTimestamps: [String: Date] = [:]
     private var inFlightPingIPs = Set<String>()
+    private var probedModTimestamps: [String: Date] = [:]
+    private var inFlightModKeys = Set<String>()
     private var isAppActive = true
     private var started = false
     private let pollIntervalSeconds: UInt64 = 30
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        loadFavorites()
+        loadSelectedTabs()
+        loadPlutoniumFavoritesFilter()
+    }
+
+    private func loadFavorites() {
+        guard let data = defaults.data(forKey: Self.favoritesDefaultsKey),
+              let decoded = try? JSONDecoder().decode([FavoriteServerEntry].self, from: data) else {
+            favorites = []
+            favoriteKeySet = []
+            return
+        }
+        var clean: [FavoriteServerEntry] = []
+        var seen = Set<String>()
+        for entry in decoded {
+            guard let game = entry.game,
+                  let valid = LivePlayersParser.validatedConnectAddress(entry.address),
+                  let key = LivePlayersParser.favoriteKey(game: game, address: valid),
+                  seen.insert(key).inserted else { continue }
+            clean.append(FavoriteServerEntry(
+                gameRawValue: game.rawValue,
+                address: valid,
+                name: entry.name.trimmingCharacters(in: .whitespacesAndNewlines),
+                isZombies: entry.isZombies,
+                addedAt: entry.addedAt,
+                modName: entry.modName
+            ))
+        }
+        favorites = clean
+        favoriteKeySet = seen
+    }
+
+    private func saveFavorites() {
+        if let data = try? JSONEncoder().encode(favorites) {
+            defaults.set(data, forKey: Self.favoritesDefaultsKey)
+        }
+    }
+
+    private func loadSelectedTabs() {
+        guard let saved = defaults.dictionary(forKey: Self.selectedTabsDefaultsKey) as? [String: String] else {
+            selectedTabs = [:]
+            return
+        }
+        var clean: [String: String] = [:]
+        for (gameKey, tabRaw) in saved {
+            if Game(rawValue: gameKey) != nil, LiveServerFilterTab(rawValue: tabRaw) != nil {
+                clean[gameKey] = tabRaw
+            }
+        }
+        selectedTabs = clean
+    }
+
+    func selectedTab(for game: Game, supportsModeSplit: Bool = true) -> LiveServerFilterTab {
+        guard let raw = selectedTabs[game.rawValue],
+              let tab = LiveServerFilterTab(rawValue: raw) else {
+            return .all
+        }
+        if !supportsModeSplit && (tab == .mp || tab == .zm) {
+            return .all
+        }
+        return tab
+    }
+
+    private func loadPlutoniumFavoritesFilter() {
+        if let raw = defaults.string(forKey: Self.plutoniumFavoritesFilterKey),
+           let filter = PlutoniumFavoritesFilter(rawValue: raw) {
+            plutoniumFavoritesFilter = filter
+        } else {
+            plutoniumFavoritesFilter = .all
+        }
+    }
+
+    func setPlutoniumFavoritesFilter(_ filter: PlutoniumFavoritesFilter) {
+        guard plutoniumFavoritesFilter != filter else { return }
+        plutoniumFavoritesFilter = filter
+        defaults.set(filter.rawValue, forKey: Self.plutoniumFavoritesFilterKey)
+    }
+
+    func setSelectedTab(_ tab: LiveServerFilterTab, for game: Game) {
+        guard selectedTabs[game.rawValue] != tab.rawValue else { return }
+        selectedTabs[game.rawValue] = tab.rawValue
+        defaults.set(selectedTabs, forKey: Self.selectedTabsDefaultsKey)
+    }
+
+    func isFavorite(_ address: String, for game: Game) -> Bool {
+        guard let key = LivePlayersParser.favoriteKey(game: game, address: address) else { return false }
+        return favoriteKeySet.contains(key)
+    }
+
+    func toggleFavorite(server: LiveServerInfo, for game: Game) {
+        let mod = modName(for: server, game: game)
+        toggleFavorite(address: server.address, name: server.name, isZombies: server.isZombies, modName: mod, for: game)
+    }
+
+    @discardableResult
+    func toggleFavorite(address: String, name: String? = nil, isZombies: Bool = false, modName: String? = nil, for game: Game) -> Bool {
+        guard let valid = LivePlayersParser.validatedConnectAddress(address),
+              let key = LivePlayersParser.favoriteKey(game: game, address: valid) else {
+            return false
+        }
+        if favoriteKeySet.contains(key) {
+            favorites.removeAll { $0.id == key }
+            favoriteKeySet.remove(key)
+            saveFavorites()
+            return false
+        } else {
+            let cleanName = LivePlayersParser.stripColorCodes(name ?? "")
+            let entry = FavoriteServerEntry(
+                gameRawValue: game.rawValue,
+                address: valid,
+                name: cleanName.isEmpty ? valid : cleanName,
+                isZombies: isZombies,
+                addedAt: Date(),
+                modName: modName
+            )
+            favorites.append(entry)
+            favoriteKeySet.insert(key)
+            saveFavorites()
+            return true
+        }
+    }
+
+    func favoriteCount(for game: Game) -> Int {
+        if game == .plutonium {
+            return favorites.reduce(0) { $0 + ($1.game?.usesPlutonium == true ? 1 : 0) }
+        }
+        return favorites.reduce(0) { $0 + ($1.gameRawValue == game.rawValue ? 1 : 0) }
+    }
+
+    func favoriteServers(for game: Game) -> [LiveServerInfo] {
+        LivePlayersParser.mergeFavoriteServers(
+            favorites: favorites,
+            liveServers: activities[game]?.topServers ?? [],
+            for: game
+        )
+    }
+
+    func allPlutoniumFavorites() -> [(game: Game, server: LiveServerInfo)] {
+        plutoniumFavorites(for: .all)
+    }
+
+    func plutoniumFavorites(for filter: PlutoniumFavoritesFilter) -> [(game: Game, server: LiveServerInfo)] {
+        let games: [Game] = filter.game.map { [$0] } ?? Game.plutoniumGames
+        var rows: [(game: Game, server: LiveServerInfo)] = []
+        for g in games {
+            for s in favoriteServers(for: g) {
+                rows.append((g, s))
+            }
+        }
+        return rows.sorted { lhs, rhs in
+            if lhs.server.players != rhs.server.players { return lhs.server.players > rhs.server.players }
+            if lhs.server.bots != rhs.server.bots { return lhs.server.bots > rhs.server.bots }
+            return lhs.server.name.localizedCaseInsensitiveCompare(rhs.server.name) == .orderedAscending
+        }
+    }
+
+    func groupedPlutoniumFavorites(for filter: PlutoniumFavoritesFilter) -> [(game: Game, servers: [LiveServerInfo])] {
+        let games: [Game] = filter.game.map { [$0] } ?? Game.plutoniumGames
+        return games.compactMap { g in
+            let list = favoriteServers(for: g)
+            return list.isEmpty ? nil : (g, list)
+        }
+    }
 
     func start() {
         guard !started else { return }
@@ -1617,6 +2166,7 @@ final class LivePlayerMonitor: ObservableObject {
                     }
                 }
                 self.activities = merged
+                self.refreshFavoriteNames(from: merged)
                 self.lastUpdated = Date()
                 self.lastAttemptFailed = false
             } else if self.activities.isEmpty {
@@ -1640,6 +2190,94 @@ final class LivePlayerMonitor: ObservableObject {
             )
         }
         return activities[game]
+    }
+
+    private func refreshFavoriteNames(from merged: [Game: LiveGameActivity]) {
+        guard !favorites.isEmpty else { return }
+        var changed = false
+        for i in favorites.indices {
+            guard let g = favorites[i].game,
+                  let list = merged[g]?.topServers,
+                  let live = list.first(where: { LivePlayersParser.validatedConnectAddress($0.address) == favorites[i].address }) else {
+                continue
+            }
+            if !live.name.isEmpty && (favorites[i].name != live.name || favorites[i].isZombies != live.isZombies || (live.modName != nil && favorites[i].modName != live.modName)) {
+                favorites[i].name = live.name
+                favorites[i].isZombies = live.isZombies
+                if let m = live.modName, !m.isEmpty {
+                    favorites[i].modName = m
+                }
+                changed = true
+            }
+        }
+        if changed { saveFavorites() }
+    }
+
+    func modName(for server: LiveServerInfo, game: Game) -> String? {
+        if let direct = server.modName, !direct.isEmpty { return direct }
+        return probedMods["\(game.rawValue)|\(server.address)"]
+    }
+
+    /// Probes visible servers via a single batched UDP `getinfo` burst to show live `Mod` / `Map Mod`
+    /// badges even when the HTTP server list API omits `fs_game` or `workshop_id`.
+    func probeServerMods(_ servers: [LiveServerInfo], for game: Game) {
+        guard !isPausedForGame(), !game.usesCBLauncher, game != .plutonium else { return }
+        let now = Date()
+        var pending: [LiveServerInfo] = []
+        var queuedKeys = Set<String>()
+        for s in servers {
+            if let existing = s.modName, !existing.isEmpty { continue }
+            guard let addr = LivePlayersParser.validatedConnectAddress(s.address) else { continue }
+            let key = "\(game.rawValue)|\(addr)"
+            guard !inFlightModKeys.contains(key), queuedKeys.insert(key).inserted else { continue }
+            if let ts = probedModTimestamps[key], now.timeIntervalSince(ts) < 300 { continue }
+            pending.append(s)
+            if pending.count >= 60 { break }
+        }
+        guard !pending.isEmpty else { return }
+        let batchKeys = queuedKeys
+        inFlightModKeys.formUnion(batchKeys)
+        Task { [weak self] in
+            let detected = await LivePlayersClient.probeServerMods(for: pending, game: game)
+            guard let self else { return }
+            let finishedAt = Date()
+            self.inFlightModKeys.subtract(batchKeys)
+            for k in batchKeys { self.probedModTimestamps[k] = finishedAt }
+            if !detected.isEmpty {
+                var favChanged = false
+                for (addr, mod) in detected {
+                    self.probedMods["\(game.rawValue)|\(addr)"] = mod
+                    for idx in self.favorites.indices where self.favorites[idx].gameRawValue == game.rawValue && self.favorites[idx].address == addr {
+                        if self.favorites[idx].modName != mod {
+                            self.favorites[idx].modName = mod
+                            favChanged = true
+                        }
+                    }
+                }
+                if favChanged { self.saveFavorites() }
+            }
+        }
+    }
+
+    func probeServerModIfNeeded(_ server: LiveServerInfo, for game: Game) {
+        guard !isPausedForGame(), !game.usesCBLauncher, game != .plutonium else { return }
+        if let existing = server.modName, !existing.isEmpty { return }
+        guard let addr = LivePlayersParser.validatedConnectAddress(server.address) else { return }
+        let key = "\(game.rawValue)|\(addr)"
+        guard !inFlightModKeys.contains(key) else { return }
+        if let ts = probedModTimestamps[key], Date().timeIntervalSince(ts) < 300 { return }
+        pendingScrollModServers.append((server, game))
+        guard scrollModTask == nil else { return }
+        scrollModTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled, let self else { return }
+            let batch = self.pendingScrollModServers
+            self.pendingScrollModServers.removeAll(keepingCapacity: true)
+            self.scrollModTask = nil
+            var byGame: [Game: [LiveServerInfo]] = [:]
+            for item in batch { byGame[item.game, default: []].append(item.server) }
+            for (g, list) in byGame { self.probeServerMods(list, for: g) }
+        }
     }
 
     func ping(for server: LiveServerInfo) -> Int? {
@@ -1754,6 +2392,52 @@ nonisolated func countryDisplayName(_ code: String?) -> String? {
     return Locale(identifier: "en_US_POSIX").localizedString(forRegionCode: code.uppercased())
 }
 
+/// Pins an `NSPopover`'s hosting `NSWindow` to darkAqua so AppKit text carets,
+/// scrollbars, and disabled controls stay legible even when macOS is in Light Mode.
+private struct DarkPopoverAppearance: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        apply(to: view)
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) { apply(to: view) }
+
+    private func apply(to view: NSView) {
+        DispatchQueue.main.async {
+            view.window?.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
+/// Plain text field with an explicit light-on-dark placeholder so AppKit's
+/// `placeholderTextColor` never renders unreadable dark gray inside popovers.
+private struct DarkPlaceholderTextField: View {
+    let placeholder: String
+    @Binding var text: String
+    var font: Font = .system(size: 11.5)
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            if text.isEmpty {
+                Text(placeholder)
+                    .font(font)
+                    .foregroundStyle(.white.opacity(0.56))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .allowsHitTesting(false)
+            }
+            TextField("", text: $text)
+                .labelsHidden()
+                .textFieldStyle(.plain)
+                .font(font)
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel(placeholder)
+        }
+    }
+}
+
 private struct LiveServerSearchField: View {
     @Binding var query: String
     let placeholder: String
@@ -1762,16 +2446,13 @@ private struct LiveServerSearchField: View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.5))
-            TextField(placeholder, text: $query)
-                .textFieldStyle(.plain)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.white)
+                .foregroundStyle(.white.opacity(0.6))
+            DarkPlaceholderTextField(placeholder: placeholder, text: $query, font: .system(size: 11.5))
             if !query.isEmpty {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .foregroundStyle(.white.opacity(0.6))
                 }
                 .buttonStyle(.plain)
                 .help("Clear search")
@@ -1780,7 +2461,7 @@ private struct LiveServerSearchField: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.12), lineWidth: 0.6))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.14), lineWidth: 0.6))
     }
 }
 
@@ -1956,30 +2637,44 @@ struct LiveServersCard: View {
     let game: Game
     @ObservedObject var monitor: LivePlayerMonitor
     @EnvironmentObject var state: AppState
-    @State private var modeFilter: ModeFilter = .all
     @State private var searchQuery = ""
     @State private var includeEmpty = false
     @State private var showAll = false
+    @State private var manualAddress = ""
 
-    private enum ModeFilter: String, CaseIterable {
-        case all = "All"
-        case mp = "Multiplayer"
-        case zm = "Zombies"
+    private var validatedManualAddress: String? {
+        LivePlayersParser.validatedConnectAddress(manualAddress)
     }
 
     private var activity: LiveGameActivity? { monitor.activity(for: game) }
 
+    private var supportsModeSplit: Bool {
+        activity?.mpPlayers != nil && activity?.zmPlayers != nil
+    }
+
+    private var modeFilter: LiveServerFilterTab {
+        monitor.selectedTab(for: game, supportsModeSplit: supportsModeSplit)
+    }
+
     private var modeScopedServers: [LiveServerInfo] {
+        if modeFilter == .favorites {
+            return monitor.favoriteServers(for: game)
+        }
         guard let servers = activity?.topServers else { return [] }
         switch modeFilter {
         case .all: return servers
+        case .favorites: return monitor.favoriteServers(for: game)
         case .mp: return servers.filter { !$0.isZombies }
         case .zm: return servers.filter { $0.isZombies }
         }
     }
 
     private var filteredServers: [LiveServerInfo] {
-        LivePlayersParser.filterServers(modeScopedServers, query: searchQuery, includeEmpty: includeEmpty)
+        LivePlayersParser.filterServers(
+            modeScopedServers,
+            query: searchQuery,
+            includeEmpty: modeFilter == .favorites ? true : includeEmpty
+        )
     }
 
     private var isSearching: Bool {
@@ -1997,7 +2692,7 @@ struct LiveServersCard: View {
                 if let activity {
                     HStack(spacing: 8) {
                         LiveServerSearchField(query: $searchQuery, placeholder: "Search servers, maps, modes…")
-                        if emptyServerCount > 0 {
+                        if modeFilter != .favorites && emptyServerCount > 0 {
                             Button {
                                 withAnimation(.easeOut(duration: 0.14)) {
                                     includeEmpty.toggle()
@@ -2017,35 +2712,41 @@ struct LiveServersCard: View {
                             .help("Include servers with 0 players (active servers always stay on top)")
                         }
                     }
-                    if activity.mpPlayers != nil && activity.zmPlayers != nil {
-                        modeFilterBar(activity)
-                    }
+                    modeFilterBar(activity)
                     let servers = filteredServers
-                    let displayed = (showAll || isSearching) ? servers : Array(servers.prefix(5))
+                    let displayed = (showAll || isSearching || modeFilter == .favorites) ? servers : Array(servers.prefix(5))
                     if servers.isEmpty {
                         Text(isSearching
                              ? "No servers match \"\(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))\"."
-                             : (activity.totalPlayers == 0
-                                ? "No players online right now across \(formattedCount(activity.serverCount)) servers. Click Show empty to browse all servers."
-                                : "No active servers match this filter right now."))
+                             : (modeFilter == .favorites
+                                ? "No favorite servers yet. Click the star next to any server to save it here."
+                                : (activity.totalPlayers == 0
+                                   ? "No players online right now across \(formattedCount(activity.serverCount)) servers. Click Show empty to browse all servers."
+                                   : "No active servers match this filter right now.")))
                             .font(.system(size: 11.5))
                             .foregroundStyle(.white.opacity(0.65))
                             .padding(.vertical, 4)
                     } else {
                         let supportsDirectJoin = !game.usesCBLauncher
                         let canJoin = supportsDirectJoin && state.canJoinServer(for: game)
-                        if showAll || isSearching {
+                        if showAll || isSearching || modeFilter == .favorites {
                             ScrollView {
                                 LazyVStack(spacing: 4) {
                                     ForEach(displayed) { server in
                                         LiveServerRowView(
                                             server: server,
                                             pingMs: monitor.ping(for: server),
+                                            modBadgeName: monitor.modName(for: server, game: game),
+                                            isFavorite: monitor.isFavorite(server.address, for: game),
                                             canJoin: canJoin,
+                                            onToggleFavorite: { toggleFavorite(server) },
                                             onJoin: supportsDirectJoin ? { state.joinServer(server, for: game) } : nil,
                                             onCopyConnect: { copyConnect(server) }
                                         )
-                                        .onAppear { monitor.pingServerIfNeeded(server) }
+                                        .onAppear {
+                                            monitor.pingServerIfNeeded(server)
+                                            monitor.probeServerModIfNeeded(server, for: game)
+                                        }
                                     }
                                 }
                             }
@@ -2056,7 +2757,10 @@ struct LiveServersCard: View {
                                     LiveServerRowView(
                                         server: server,
                                         pingMs: monitor.ping(for: server),
+                                        modBadgeName: monitor.modName(for: server, game: game),
+                                        isFavorite: monitor.isFavorite(server.address, for: game),
                                         canJoin: canJoin,
+                                        onToggleFavorite: { toggleFavorite(server) },
                                         onJoin: supportsDirectJoin ? { state.joinServer(server, for: game) } : nil,
                                         onCopyConnect: { copyConnect(server) }
                                     )
@@ -2083,11 +2787,15 @@ struct LiveServersCard: View {
                                     .foregroundStyle(.white.opacity(0.6))
                             }
                             Spacer()
-                            Text(supportsDirectJoin ? "Double-click a server to join" : "Click a server to copy /connect")
+                            Text(supportsDirectJoin ? "Double-click for FastDL Instant Join · star to favorite" : "Click a server to copy /connect")
                                 .font(.system(size: 10))
-                                .foregroundStyle(.white.opacity(0.45))
+                                .foregroundStyle(.white.opacity(0.55))
                         }
                         .padding(.top, 2)
+                    }
+                    if !game.usesCBLauncher {
+                        Divider().opacity(0.22)
+                        cardManualConnectBar
                     }
                 } else if monitor.isRefreshing {
                     HStack(spacing: 8) {
@@ -2113,9 +2821,78 @@ struct LiveServersCard: View {
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.08), lineWidth: 0.75))
             .task(id: "\(game.rawValue)|\(activity?.updatedAt.timeIntervalSince1970 ?? 0)|\(showAll)|\(includeEmpty)|\(searchQuery)|\(modeFilter.rawValue)") {
                 let target = filteredServers
-                if !target.isEmpty { monitor.pingServers(target) }
+                if !target.isEmpty {
+                    monitor.pingServers(target)
+                    monitor.probeServerMods(target, for: game)
+                }
             }
         }
+    }
+
+    private var cardManualConnectBar: some View {
+        let canJoin = state.canJoinServer(for: game)
+        let validAddr = validatedManualAddress
+        let isStarred = validAddr.map { monitor.isFavorite($0, for: game) } ?? false
+        return HStack(spacing: 6) {
+            Image(systemName: "network")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.62))
+            DarkPlaceholderTextField(
+                placeholder: "Connect by IP:Port (e.g. 1.2.3.4:28960)",
+                text: $manualAddress,
+                font: .system(size: 11.5).monospacedDigit()
+            )
+            .onSubmit { joinManualCardAddress() }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.14), lineWidth: 0.6))
+
+            Button {
+                guard let validAddr else { return }
+                let added = monitor.toggleFavorite(address: validAddr, name: validAddr, isZombies: false, for: game)
+                state.showToast(added ? "Added \(validAddr) to Favorites" : "Removed \(validAddr) from Favorites")
+            } label: {
+                Image(systemName: isStarred ? "star.fill" : "star")
+                    .font(.system(size: 11))
+                    .foregroundStyle(isStarred ? Color(red: 0.96, green: 0.77, blue: 0.26) : .white.opacity(validAddr != nil ? 0.85 : 0.45))
+                    .frame(width: 26, height: 26)
+                    .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(.plain)
+            .disabled(validAddr == nil)
+            .help(isStarred ? "Remove from Favorites" : "Save IP:Port to Favorites")
+
+            Button {
+                joinManualCardAddress()
+            } label: {
+                Label("Join", systemImage: "bolt.fill")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(validAddr == nil || !canJoin)
+            .help(canJoin ? "Query server, pre-download FastDL files when available, and join directly" : "Set up \(game.title) first or stop the current game")
+        }
+    }
+
+    private func joinManualCardAddress() {
+        guard let validAddr = validatedManualAddress, state.canJoinServer(for: game) else { return }
+        let server = LiveServerInfo(
+            id: "manual:\(game.rawValue):\(validAddr)",
+            name: validAddr,
+            address: validAddr,
+            map: "Direct IP",
+            mode: "Multiplayer",
+            players: 0,
+            maxPlayers: 0,
+            bots: 0,
+            isZombies: false,
+            countryCode: nil,
+            playerNames: [],
+            modName: nil
+        )
+        state.joinServer(server, for: game)
     }
 
     private var headerRow: some View {
@@ -2167,26 +2944,48 @@ struct LiveServersCard: View {
     }
 
     private func modeFilterBar(_ activity: LiveGameActivity) -> some View {
-        HStack(spacing: 6) {
+        let favCount = monitor.favoriteCount(for: game)
+        return HStack(spacing: 6) {
             filterChip(.all, label: "All (\(activity.totalPlayers))")
-            filterChip(.mp, label: "Multiplayer (\(activity.mpPlayers ?? 0))")
-            filterChip(.zm, label: "Zombies (\(activity.zmPlayers ?? 0))")
+            filterChip(.favorites, label: favCount > 0 ? "Favorites (\(favCount))" : "Favorites", icon: "star.fill", iconTint: Color(red: 0.96, green: 0.77, blue: 0.26))
+            if activity.mpPlayers != nil && activity.zmPlayers != nil {
+                filterChip(.mp, label: "Multiplayer (\(activity.mpPlayers ?? 0))")
+                filterChip(.zm, label: "Zombies (\(activity.zmPlayers ?? 0))")
+            }
         }
     }
 
-    private func filterChip(_ filter: ModeFilter, label: String) -> some View {
+    private func filterChip(_ filter: LiveServerFilterTab, label: String, icon: String? = nil, iconTint: Color? = nil) -> some View {
         let selected = modeFilter == filter
         return Button {
-            modeFilter = filter
+            monitor.setSelectedTab(filter, for: game)
         } label: {
-            Text(label)
-                .font(.system(size: 10.5, weight: selected ? .semibold : .medium).monospacedDigit())
-                .foregroundStyle(.white.opacity(selected ? 0.95 : 0.68))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(.white.opacity(selected ? 0.16 : 0.06), in: Capsule())
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 9))
+                        .foregroundStyle(selected ? (iconTint ?? .white) : (iconTint ?? .white).opacity(0.75))
+                }
+                Text(label)
+                    .font(.system(size: 10.5, weight: selected ? .semibold : .medium).monospacedDigit())
+                    .foregroundStyle(.white.opacity(selected ? 0.95 : 0.68))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(.white.opacity(selected ? 0.16 : 0.06), in: Capsule())
         }
         .buttonStyle(.plain)
+    }
+
+    private func toggleFavorite(_ server: LiveServerInfo) {
+        let added = monitor.toggleFavorite(
+            address: server.address,
+            name: server.name,
+            isZombies: server.isZombies,
+            modName: monitor.modName(for: server, game: game),
+            for: game
+        )
+        state.showToast(added ? "Added \(server.name) to Favorites" : "Removed \(server.name) from Favorites")
     }
 
     private func copyConnect(_ server: LiveServerInfo) {
@@ -2205,24 +3004,40 @@ struct LiveServersPopover: View {
     @ObservedObject var monitor: LivePlayerMonitor
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
-    @State private var modeFilter: Int = 0 // 0=All, 1=MP, 2=ZM
     @State private var searchQuery = ""
     @State private var includeEmpty = false
     @State private var expandedServerID: String?
+    @State private var manualAddress = ""
+    @State private var manualIsZombies = false
 
     private var activity: LiveGameActivity? { monitor.activity(for: game) }
 
+    private var supportsModeSplit: Bool {
+        activity?.mpPlayers != nil && activity?.zmPlayers != nil
+    }
+
+    private var modeFilter: LiveServerFilterTab {
+        monitor.selectedTab(for: game, supportsModeSplit: supportsModeSplit)
+    }
+
     private var modeScopedServers: [LiveServerInfo] {
+        if modeFilter == .favorites {
+            return monitor.favoriteServers(for: game)
+        }
         guard let servers = activity?.topServers else { return [] }
         switch modeFilter {
-        case 1: return servers.filter { !$0.isZombies }
-        case 2: return servers.filter { $0.isZombies }
+        case .mp: return servers.filter { !$0.isZombies }
+        case .zm: return servers.filter { $0.isZombies }
         default: return servers
         }
     }
 
     private var filteredServers: [LiveServerInfo] {
-        LivePlayersParser.filterServers(modeScopedServers, query: searchQuery, includeEmpty: includeEmpty)
+        LivePlayersParser.filterServers(
+            modeScopedServers,
+            query: searchQuery,
+            includeEmpty: modeFilter == .favorites ? true : includeEmpty
+        )
     }
 
     private var isSearching: Bool {
@@ -2231,6 +3046,10 @@ struct LiveServersPopover: View {
 
     private var emptyServerCount: Int {
         modeScopedServers.reduce(0) { $0 + ($1.players == 0 ? 1 : 0) }
+    }
+
+    private var validatedManualAddress: String? {
+        LivePlayersParser.validatedConnectAddress(manualAddress)
     }
 
     var body: some View {
@@ -2269,7 +3088,7 @@ struct LiveServersPopover: View {
                     query: $searchQuery,
                     placeholder: game.usesPlutonium ? "Search servers, maps, players…" : "Search servers, maps, modes…"
                 )
-                if emptyServerCount > 0 {
+                if modeFilter != .favorites && emptyServerCount > 0 {
                     Button { includeEmpty.toggle() } label: {
                         Text(includeEmpty ? "Hide empty" : "Empty (\(emptyServerCount))")
                             .font(.system(size: 10, weight: includeEmpty ? .semibold : .medium).monospacedDigit())
@@ -2285,94 +3104,252 @@ struct LiveServersPopover: View {
                 }
             }
 
-            if let activity, activity.mpPlayers != nil, activity.zmPlayers != nil {
-                HStack(spacing: 6) {
-                    popoverFilter(0, "All (\(activity.totalPlayers))")
-                    popoverFilter(1, "MP (\(activity.mpPlayers ?? 0))")
-                    popoverFilter(2, "Zombies (\(activity.zmPlayers ?? 0))")
+            let favCount = monitor.favoriteCount(for: game)
+            HStack(spacing: 6) {
+                if let activity {
+                    popoverFilter(.all, "All (\(activity.totalPlayers))")
+                } else {
+                    popoverFilter(.all, "All")
+                }
+                popoverFilter(
+                    .favorites,
+                    favCount > 0 ? "Favorites (\(favCount))" : "Favorites",
+                    icon: "star.fill",
+                    iconTint: Color(red: 0.96, green: 0.77, blue: 0.26)
+                )
+                if let activity, activity.mpPlayers != nil, activity.zmPlayers != nil {
+                    popoverFilter(.mp, "MP (\(activity.mpPlayers ?? 0))")
+                    popoverFilter(.zm, "Zombies (\(activity.zmPlayers ?? 0))")
                 }
             }
 
             Divider().opacity(0.25)
 
             let servers = filteredServers
-            if servers.isEmpty {
-                Text(isSearching
-                     ? "No servers match \"\(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))\"."
-                     : "No populated servers right now. Click Empty to view all servers.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.65))
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 20)
-            } else {
-                let supportsDirectJoin = !game.usesCBLauncher
-                let canJoin = supportsDirectJoin && state.canJoinServer(for: game)
-                ScrollView {
-                    LazyVStack(spacing: 5) {
-                        ForEach(servers) { server in
-                            VStack(alignment: .leading, spacing: 4) {
-                                LiveServerRowView(
-                                    server: server,
-                                    pingMs: monitor.ping(for: server),
-                                    isExpandable: !server.playerNames.isEmpty,
-                                    isExpanded: expandedServerID == server.id,
-                                    canJoin: canJoin,
-                                    onToggleExpand: {
-                                        withAnimation(.easeOut(duration: 0.14)) {
-                                            expandedServerID = expandedServerID == server.id ? nil : server.id
-                                        }
-                                    },
-                                    onJoin: supportsDirectJoin ? {
-                                        if canJoin { dismiss() }
-                                        state.joinServer(server, for: game)
-                                    } : nil,
-                                    onCopyConnect: { copyConnect(server) }
-                                )
-                                if expandedServerID == server.id && !server.playerNames.isEmpty {
-                                    Text(server.playerNames.joined(separator: ", "))
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(.white.opacity(0.72))
-                                        .fixedSize(horizontal: false, vertical: true)
-                                        .padding(.horizontal, 10)
-                                        .padding(.bottom, 6)
+            let supportsDirectJoin = !game.usesCBLauncher
+            let canJoin = supportsDirectJoin && state.canJoinServer(for: game)
+            Group {
+                if servers.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: modeFilter == .favorites ? "star" : "magnifyingglass")
+                            .font(.system(size: 22))
+                            .foregroundStyle(.white.opacity(0.28))
+                        Text(isSearching
+                             ? "No servers match \"\(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))\"."
+                             : (modeFilter == .favorites
+                                ? "No favorite servers yet.\nClick the star on any server to save it before joining."
+                                : "No populated servers right now.\nClick Empty to view all servers."))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.68))
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 5) {
+                            ForEach(servers) { server in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    LiveServerRowView(
+                                        server: server,
+                                        pingMs: monitor.ping(for: server),
+                                        modBadgeName: monitor.modName(for: server, game: game),
+                                        isExpandable: !server.playerNames.isEmpty,
+                                        isExpanded: expandedServerID == server.id,
+                                        isFavorite: monitor.isFavorite(server.address, for: game),
+                                        canJoin: canJoin,
+                                        onToggleExpand: {
+                                            withAnimation(.easeOut(duration: 0.14)) {
+                                                expandedServerID = expandedServerID == server.id ? nil : server.id
+                                            }
+                                        },
+                                        onToggleFavorite: { toggleFavorite(server) },
+                                        onJoin: supportsDirectJoin ? {
+                                            if canJoin { dismiss() }
+                                            state.joinServer(server, for: game)
+                                        } : nil,
+                                        onCopyConnect: { copyConnect(server) }
+                                    )
+                                    if expandedServerID == server.id && !server.playerNames.isEmpty {
+                                        Text(server.playerNames.joined(separator: ", "))
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.white.opacity(0.72))
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .padding(.horizontal, 10)
+                                            .padding(.bottom, 6)
+                                    }
+                                }
+                                .onAppear {
+                                    monitor.pingServerIfNeeded(server)
+                                    monitor.probeServerModIfNeeded(server, for: game)
                                 }
                             }
-                            .onAppear { monitor.pingServerIfNeeded(server) }
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
-                .frame(maxHeight: 360)
-                HStack {
-                    let hint = supportsDirectJoin
-                        ? "Double-click to join, click row for players"
-                        : "Double-click to copy /connect, click row for players"
-                    Text("\(servers.count) \(includeEmpty || isSearching ? "servers" : "active servers") · \(hint)")
-                        .font(.system(size: 10).monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.48))
-                    Spacer()
-                }
+            }
+            .frame(height: 330)
+
+            HStack {
+                let hint = supportsDirectJoin
+                    ? "Double-click for Native FastDL Instant Join · star to favorite"
+                    : "Double-click to copy /connect · star to favorite"
+                let noun = modeFilter == .favorites
+                    ? (servers.count == 1 ? "favorite" : "favorites")
+                    : (includeEmpty || isSearching
+                       ? (servers.count == 1 ? "server" : "servers")
+                       : (servers.count == 1 ? "active server" : "active servers"))
+                Text("\(servers.count) \(noun) · \(hint)")
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.6))
+                Spacer()
+            }
+
+            if supportsDirectJoin {
+                Divider().opacity(0.22)
+                manualConnectBar
             }
         }
         .padding(14)
-        .frame(width: 500)
+        .frame(width: 530)
         .preferredColorScheme(.dark)
-        .task(id: "\(game.rawValue)|\(activity?.updatedAt.timeIntervalSince1970 ?? 0)|\(modeFilter)|\(includeEmpty)|\(searchQuery)") {
+        .background(DarkPopoverAppearance())
+        .task(id: "\(game.rawValue)|\(activity?.updatedAt.timeIntervalSince1970 ?? 0)|\(modeFilter.rawValue)|\(includeEmpty)|\(searchQuery)") {
             let target = filteredServers
-            if !target.isEmpty { monitor.pingServers(target) }
+            if !target.isEmpty {
+                monitor.pingServers(target)
+                monitor.probeServerMods(target, for: game)
+            }
+        }
+        .onAppear {
+            if game.usesPlutonium && game != .iw5 {
+                if modeFilter == .zm { manualIsZombies = true }
+                else if modeFilter == .mp { manualIsZombies = false }
+            }
+        }
+        .onChange(of: modeFilter) { _, newTab in
+            if game.usesPlutonium && game != .iw5 {
+                if newTab == .zm { manualIsZombies = true }
+                else if newTab == .mp { manualIsZombies = false }
+            }
         }
     }
 
-    private func popoverFilter(_ tag: Int, _ label: String) -> some View {
-        let selected = modeFilter == tag
-        return Button { modeFilter = tag } label: {
-            Text(label)
-                .font(.system(size: 10.5, weight: selected ? .semibold : .medium).monospacedDigit())
-                .foregroundStyle(.white.opacity(selected ? 0.95 : 0.68))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(.white.opacity(selected ? 0.18 : 0.07), in: Capsule())
+    private var manualConnectBar: some View {
+        let canJoin = state.canJoinServer(for: game)
+        let validAddr = validatedManualAddress
+        let isStarred = validAddr.map { monitor.isFavorite($0, for: game) } ?? false
+        let supportsZMToggle = game.usesPlutonium && game != .iw5
+        return HStack(spacing: 6) {
+            Image(systemName: "network")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.62))
+            DarkPlaceholderTextField(
+                placeholder: "Connect by IP:Port (e.g. 1.2.3.4:28960)",
+                text: $manualAddress,
+                font: .system(size: 11.5).monospacedDigit()
+            )
+            .onSubmit { joinManualAddress() }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.14), lineWidth: 0.6))
+
+            if supportsZMToggle {
+                Button {
+                    manualIsZombies.toggle()
+                } label: {
+                    Text(manualIsZombies ? "ZM" : "MP")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5)
+                        .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .help(manualIsZombies ? "Mode: Zombies (click to switch to Multiplayer)" : "Mode: Multiplayer (click to switch to Zombies)")
+            }
+
+            Button {
+                guard let validAddr else { return }
+                let added = monitor.toggleFavorite(address: validAddr, name: validAddr, isZombies: supportsZMToggle && manualIsZombies, for: game)
+                state.showToast(added ? "Added \(validAddr) to Favorites" : "Removed \(validAddr) from Favorites")
+            } label: {
+                Image(systemName: isStarred ? "star.fill" : "star")
+                    .font(.system(size: 11))
+                    .foregroundStyle(isStarred ? Color(red: 0.96, green: 0.77, blue: 0.26) : .white.opacity(validAddr != nil ? 0.85 : 0.45))
+                    .frame(width: 26, height: 26)
+                    .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(.plain)
+            .disabled(validAddr == nil)
+            .help(isStarred ? "Remove from Favorites" : "Save IP:Port to Favorites")
+
+            Button {
+                joinManualAddress()
+            } label: {
+                Label("Join", systemImage: "bolt.fill")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(validAddr == nil || !canJoin)
+            .help(canJoin ? "Query server, pre-download FastDL files natively, and launch directly" : "Set up \(game.title) first or stop the current game")
+        }
+    }
+
+    private func joinManualAddress() {
+        guard let validAddr = validatedManualAddress, state.canJoinServer(for: game) else { return }
+        let isZM = game.usesPlutonium && game != .iw5 && manualIsZombies
+        let server = LiveServerInfo(
+            id: "manual:\(game.rawValue):\(validAddr)",
+            name: validAddr,
+            address: validAddr,
+            map: "Direct IP",
+            mode: isZM ? "Zombies" : "Multiplayer",
+            players: 0,
+            maxPlayers: 0,
+            bots: 0,
+            isZombies: isZM,
+            countryCode: nil,
+            playerNames: [],
+            modName: nil
+        )
+        dismiss()
+        state.joinServer(server, for: game)
+    }
+
+    private func popoverFilter(_ tab: LiveServerFilterTab, _ label: String, icon: String? = nil, iconTint: Color? = nil) -> some View {
+        let selected = modeFilter == tab
+        return Button { monitor.setSelectedTab(tab, for: game) } label: {
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 9))
+                        .foregroundStyle(selected ? (iconTint ?? .white) : (iconTint ?? .white).opacity(0.75))
+                }
+                Text(label)
+                    .font(.system(size: 10.5, weight: selected ? .semibold : .medium).monospacedDigit())
+                    .foregroundStyle(.white.opacity(selected ? 0.95 : 0.68))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(.white.opacity(selected ? 0.18 : 0.07), in: Capsule())
         }
         .buttonStyle(.plain)
+    }
+
+    private func toggleFavorite(_ server: LiveServerInfo) {
+        let added = monitor.toggleFavorite(
+            address: server.address,
+            name: server.name,
+            isZombies: server.isZombies,
+            modName: monitor.modName(for: server, game: game),
+            for: game
+        )
+        state.showToast(added ? "Added \(server.name) to Favorites" : "Removed \(server.name) from Favorites")
     }
 
     private func copyConnect(_ server: LiveServerInfo) {
@@ -2384,18 +3361,329 @@ struct LiveServersPopover: View {
     }
 }
 
+// MARK: - Unified Plutonium Favorite Servers & Direct IP Popover
+
+struct PlutoniumFavoritesPopover: View {
+    @ObservedObject var monitor: LivePlayerMonitor
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var manualGame: Game = .iw5
+    @State private var manualIsZombies = false
+    @State private var manualAddress = ""
+
+    private var filter: PlutoniumFavoritesFilter {
+        monitor.plutoniumFavoritesFilter
+    }
+
+    private var targetManualGame: Game {
+        filter.game ?? manualGame
+    }
+
+    private var validatedManualAddress: String? {
+        LivePlayersParser.validatedConnectAddress(manualAddress)
+    }
+
+    var body: some View {
+        let groups = monitor.groupedPlutoniumFavorites(for: filter)
+        let visibleRows: [(game: Game, server: LiveServerInfo)] = groups.flatMap { group in
+            group.servers.map { (group.game, $0) }
+        }
+        let targetGame = targetManualGame
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color(red: 0.96, green: 0.77, blue: 0.26))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Favorite Servers")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text(filter.game.map { "\($0.title) (\($0.badge)) · Instant Join with Native FastDL" }
+                         ?? "Instant Join with Native FastDL across T4, T5, T6, and IW5")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                Spacer()
+                Button { monitor.refresh(force: true) } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(monitor.isRefreshing ? 0.35 : 0.85))
+                        .frame(width: 24, height: 24)
+                        .background(.white.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(monitor.isRefreshing)
+                .help("Refresh live server status")
+            }
+
+            HStack(spacing: 6) {
+                ForEach(PlutoniumFavoritesFilter.allCases, id: \.rawValue) { tab in
+                    let count = tab.game.map { monitor.favoriteCount(for: $0) }
+                        ?? monitor.favoriteCount(for: .plutonium)
+                    let selected = filter == tab
+                    let label = count > 0 ? "\(tab.badge) (\(count))" : tab.badge
+                    Button {
+                        monitor.setPlutoniumFavoritesFilter(tab)
+                        if let g = tab.game {
+                            manualGame = g
+                            if g == .iw5 { manualIsZombies = false }
+                        }
+                    } label: {
+                        Text(label)
+                            .font(.system(size: 10.5, weight: selected ? .semibold : .medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(selected ? 0.98 : 0.66))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.white.opacity(selected ? 0.20 : 0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(tab.displayTitle)
+                }
+                Spacer()
+            }
+
+            Divider().opacity(0.25)
+
+            Group {
+                if groups.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "star")
+                            .font(.system(size: 22))
+                            .foregroundStyle(.white.opacity(0.28))
+                        Text(filter.game.map { "No favorite \($0.title) (\($0.badge)) servers yet." }
+                             ?? "No favorite Plutonium servers yet.")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.8))
+                        Text(filter.game.map { "Click the star on any \($0.badge) server in the live browser, or save an IP:Port below." }
+                             ?? "Click the star next to any server in the live browser, or save an IP:Port below.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.58))
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 5) {
+                            ForEach(groups, id: \.game.rawValue) { group in
+                                if filter == .all {
+                                    HStack(spacing: 6) {
+                                        Text(group.game.badge)
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(.white.opacity(0.88))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 3.5))
+                                        Text(group.game.title)
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(.white.opacity(0.75))
+                                        Text("(\(group.servers.count))")
+                                            .font(.system(size: 10).monospacedDigit())
+                                            .foregroundStyle(.white.opacity(0.48))
+                                        Spacer()
+                                    }
+                                    .padding(.top, group.game == groups.first?.game ? 0 : 6)
+                                    .padding(.bottom, 1)
+                                }
+                                ForEach(group.servers) { server in
+                                    let canJoin = state.canJoinServer(for: group.game)
+                                    LiveServerRowView(
+                                        server: server,
+                                        pingMs: monitor.ping(for: server),
+                                        gameBadge: group.game.badge,
+                                        modBadgeName: monitor.modName(for: server, game: group.game),
+                                        isFavorite: true,
+                                        canJoin: canJoin,
+                                        onToggleFavorite: {
+                                            monitor.toggleFavorite(server: server, for: group.game)
+                                            state.showToast("Removed \(server.name) from Favorites")
+                                        },
+                                        onJoin: {
+                                            if canJoin { dismiss() }
+                                            state.joinServer(server, for: group.game)
+                                        },
+                                        onCopyConnect: {
+                                            guard let addr = LivePlayersParser.validatedConnectAddress(server.address) else { return }
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString("/connect \(addr)", forType: .string)
+                                            state.showToast("Copied /connect \(addr)")
+                                        }
+                                    )
+                                    .id("\(group.game.rawValue)|\(server.id)")
+                                    .onAppear {
+                                        monitor.pingServerIfNeeded(server)
+                                        monitor.probeServerModIfNeeded(server, for: group.game)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                }
+            }
+            .frame(height: 280)
+
+            Divider().opacity(0.22)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("Connect by IP:Port")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.82))
+                    Spacer()
+                    if let lockedGame = filter.game {
+                        Text("\(lockedGame.badge) · \(lockedGame.title)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(.white.opacity(0.14), in: Capsule())
+                    } else {
+                        ForEach(Game.plutoniumGames) { g in
+                            let sel = manualGame == g
+                            Button {
+                                manualGame = g
+                                if g == .iw5 { manualIsZombies = false }
+                            } label: {
+                                Text(g.badge)
+                                    .font(.system(size: 10, weight: sel ? .bold : .medium))
+                                    .foregroundStyle(.white.opacity(sel ? 0.98 : 0.62))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(.white.opacity(sel ? 0.20 : 0.06), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Target game for IP:Port: \(g.title)")
+                        }
+                    }
+                }
+
+                let validAddr = validatedManualAddress
+                let canJoin = state.canJoinServer(for: targetGame)
+                let isStarred = validAddr.map { monitor.isFavorite($0, for: targetGame) } ?? false
+                HStack(spacing: 6) {
+                    DarkPlaceholderTextField(
+                        placeholder: "IP:Port (e.g. 1.2.3.4:28960)",
+                        text: $manualAddress,
+                        font: .system(size: 11.5).monospacedDigit()
+                    )
+                    .onSubmit { joinManual() }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.14), lineWidth: 0.6))
+
+                    if targetGame != .iw5 {
+                        Button {
+                            manualIsZombies.toggle()
+                        } label: {
+                            Text(manualIsZombies ? "ZM" : "MP")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 5)
+                                .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        .buttonStyle(.plain)
+                        .help(manualIsZombies ? "Mode: Zombies (click to switch to Multiplayer)" : "Mode: Multiplayer (click to switch to Zombies)")
+                    }
+
+                    Button {
+                        guard let validAddr else { return }
+                        let added = monitor.toggleFavorite(
+                            address: validAddr,
+                            name: validAddr,
+                            isZombies: targetGame != .iw5 && manualIsZombies,
+                            for: targetGame
+                        )
+                        state.showToast(added ? "Added \(validAddr) to \(targetGame.badge) Favorites" : "Removed \(validAddr) from Favorites")
+                    } label: {
+                        Image(systemName: isStarred ? "star.fill" : "star")
+                            .font(.system(size: 11))
+                            .foregroundStyle(isStarred ? Color(red: 0.96, green: 0.77, blue: 0.26) : .white.opacity(validAddr != nil ? 0.85 : 0.45))
+                            .frame(width: 26, height: 26)
+                            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(validAddr == nil)
+                    .help(isStarred ? "Remove from Favorites" : "Save IP:Port to \(targetGame.badge) Favorites")
+
+                    Button {
+                        joinManual()
+                    } label: {
+                        Label("Join", systemImage: "bolt.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(validAddr == nil || !canJoin)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 540)
+        .preferredColorScheme(.dark)
+        .background(DarkPopoverAppearance())
+        .onAppear {
+            if let g = filter.game {
+                manualGame = g
+                if g == .iw5 { manualIsZombies = false }
+            }
+        }
+        .task(id: "\(filter.rawValue)|" + visibleRows.map { "\($0.game.rawValue):\($0.server.id)" }.joined(separator: ",")) {
+            let list = visibleRows.map(\.server)
+            if !list.isEmpty { monitor.pingServers(list) }
+            var byGame: [Game: [LiveServerInfo]] = [:]
+            for item in visibleRows { byGame[item.game, default: []].append(item.server) }
+            for (g, list) in byGame { monitor.probeServerMods(list, for: g) }
+        }
+    }
+
+    private func joinManual() {
+        let targetGame = targetManualGame
+        guard let validAddr = validatedManualAddress, state.canJoinServer(for: targetGame) else { return }
+        let isZM = targetGame != .iw5 && manualIsZombies
+        let server = LiveServerInfo(
+            id: "manual:\(targetGame.rawValue):\(validAddr)",
+            name: validAddr,
+            address: validAddr,
+            map: "Direct IP",
+            mode: isZM ? "Zombies" : "Multiplayer",
+            players: 0,
+            maxPlayers: 0,
+            bots: 0,
+            isZombies: isZM,
+            countryCode: nil,
+            playerNames: [],
+            modName: nil
+        )
+        dismiss()
+        state.joinServer(server, for: targetGame)
+    }
+}
+
 // MARK: - Compact Server Row
 
 private struct LiveServerRowView: View {
     let server: LiveServerInfo
     var pingMs: Int? = nil
+    var gameBadge: String? = nil
+    var modBadgeName: String? = nil
     var isExpandable: Bool = false
     var isExpanded: Bool = false
+    var isFavorite: Bool = false
     var canJoin: Bool = false
     var onToggleExpand: (() -> Void)? = nil
+    var onToggleFavorite: (() -> Void)? = nil
     var onJoin: (() -> Void)? = nil
     let onCopyConnect: () -> Void
     @State private var hovering = false
+
+    private var effectiveModName: String? {
+        if let modBadgeName, !modBadgeName.isEmpty { return modBadgeName }
+        if let direct = server.modName, !direct.isEmpty { return direct }
+        return nil
+    }
 
     private var canConnect: Bool {
         LivePlayersParser.validatedConnectAddress(server.address) != nil
@@ -2403,13 +3691,39 @@ private struct LiveServerRowView: View {
 
     var body: some View {
         HStack(spacing: 7) {
+            if let onToggleFavorite, canConnect {
+                Button(action: onToggleFavorite) {
+                    Image(systemName: isFavorite ? "star.fill" : "star")
+                        .font(.system(size: 11))
+                        .foregroundStyle(isFavorite
+                                         ? Color(red: 0.96, green: 0.77, blue: 0.26)
+                                         : .white.opacity(hovering ? 0.65 : 0.28))
+                        .frame(width: 20, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(isFavorite ? "Remove \(server.name) from Favorites" : "Add \(server.name) to Favorites")
+                .accessibilityLabel(isFavorite ? "Remove \(server.name) from Favorites" : "Add \(server.name) to Favorites")
+            }
+
             VStack(alignment: .leading, spacing: 2) {
-                Text(server.name)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(server.players > 0 ? 0.95 : 0.72))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(server.name)
+                HStack(spacing: 5) {
+                    if let gameBadge, !gameBadge.isEmpty {
+                        Text(gameBadge)
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 3.5))
+                            .fixedSize()
+                    }
+                    Text(server.name)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(server.players > 0 ? 0.95 : 0.76))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(server.name)
+                }
                 HStack(spacing: 5) {
                     if let cc = server.countryCode, !cc.isEmpty {
                         let flag = countryFlagEmoji(cc)
@@ -2422,6 +3736,34 @@ private struct LiveServerRowView: View {
                             .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 3.5))
                             .fixedSize()
                             .help(tooltip)
+                    }
+                    if let modName = effectiveModName {
+                        let lower = modName.lowercased()
+                        let isCustomMap = lower.hasPrefix("usermaps/") || lower.hasPrefix("hmw-usermaps/")
+                        HStack(spacing: 3) {
+                            Image(systemName: isCustomMap ? "map.fill" : "puzzlepiece.extension.fill")
+                                .font(.system(size: 8))
+                            Text(isCustomMap ? "Map Mod" : "Mod")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .foregroundStyle(isCustomMap
+                                         ? Color(red: 0.76, green: 0.62, blue: 1.0)
+                                         : Color(red: 0.45, green: 0.82, blue: 1.0))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background((isCustomMap
+                                     ? Color(red: 0.58, green: 0.42, blue: 0.96)
+                                     : Color(red: 0.25, green: 0.58, blue: 0.95)).opacity(0.20),
+                                    in: RoundedRectangle(cornerRadius: 4))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .strokeBorder((isCustomMap
+                                               ? Color(red: 0.76, green: 0.62, blue: 1.0)
+                                               : Color(red: 0.45, green: 0.82, blue: 1.0)).opacity(0.32),
+                                              lineWidth: 0.5)
+                        )
+                        .fixedSize()
+                        .help(isCustomMap ? "Custom map: \(modName)" : "Mod: \(modName)")
                     }
                     Text("\(server.map) · \(server.mode)")
                         .font(.system(size: 10.5))

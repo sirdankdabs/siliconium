@@ -2294,6 +2294,11 @@ final class AppState: ObservableObject {
             proc.terminate()
         }
         mw3CancelKillTask?.cancel()
+        plutoniumFastDLTask?.cancel()
+        plutoniumFastDLTask = nil
+        plutoniumFastDLDownloader?.cancel()
+        plutoniumFastDLDownloader = nil
+        plutoniumFastDL = nil
         mw3CancelKillTask = nil
         let mw3Proc = mw3DownloadProcess
         if let mw3Proc {
@@ -6249,8 +6254,33 @@ final class AppState: ObservableObject {
         }
     }
 
+    @Published var plutoniumFastDL: PlutoniumFastDLSession? = nil
+    @Published var showPlutoniumFastDLSheet = false
+    private var plutoniumFastDLTask: Task<Void, Never>? = nil
+    private var plutoniumFastDLDownloader: (any FastDLCancellable)? = nil
+    private var plutoniumFastDLOpID: UInt64 = 0
+
+    struct PlutoniumFastDLSession {
+        let id: UInt64
+        let game: Game
+        let mode: PlayMode
+        let address: String
+        let serverName: String
+        let apiModHint: String?
+        var resolvedServerName: String?
+        var progress: PlutoniumFastDLProgress
+        var errorMessage: String?
+        var canFallbackLaunch: Bool
+        var isCancelling: Bool
+
+        var displayServerName: String {
+            if let resolved = resolvedServerName, !resolved.isEmpty { return resolved }
+            return serverName
+        }
+    }
+
     func play(_ game: Game, mode: PlayMode, lan: Bool = false, envOverrides: [String: String] = [:]) {
-        guard progress == nil, running == nil, !loggingOutSteam else { return }
+        guard progress == nil, running == nil, !loggingOutSteam, plutoniumFastDL == nil else { return }
         if game == .iw8mod, !iw8RuntimeReady(warzone: true) {
             let msg = iw8Runtime(warzone: true) == .needsMacOS27
                 ? "MW2019 Warzone (IW8-Mod) requires macOS 27 or later."
@@ -6586,7 +6616,7 @@ final class AppState: ObservableObject {
 
     func canJoinServer(for game: Game) -> Bool {
         if game == .iw6x || game == .s1x { return false }
-        guard progress == nil, running == nil, !loggingOutSteam else { return false }
+        guard progress == nil, running == nil, !loggingOutSteam, plutoniumFastDL == nil else { return false }
         if game.usesPlutonium {
             return engineInstalled && prefixReady && plutoniumSignedIn
                 && folder(for: game) != nil && folderProblem(for: game) == nil
@@ -6611,6 +6641,10 @@ final class AppState: ObservableObject {
             showToast("Game is already running. Copied \(cmd) (press ~ to paste)")
             return
         }
+        if plutoniumFastDL != nil {
+            showPlutoniumFastDLSheet = true
+            return
+        }
         guard canJoinServer(for: game) else {
             showToast("Set up \(game.title) first. Copied \(cmd)")
             return
@@ -6625,7 +6659,460 @@ final class AppState: ObservableObject {
             guard let first = game.modes.first else { return }
             mode = first
         }
+        let fastDLEnabled = settings["PLUTONIUM_NATIVE_FASTDL"] != "0"
+        if fastDLEnabled && game.usesPlutonium {
+            startPlutoniumFastDLJoin(
+                game: game,
+                mode: mode,
+                address: addr,
+                serverName: server.name,
+                apiModHint: server.modName ?? livePlayers.modName(for: server, game: game)
+            )
+            return
+        }
+        if fastDLEnabled, let engine = communityFastDLEngine(for: game) {
+            startCommunityFastDLJoin(
+                game: game,
+                engine: engine,
+                mode: mode,
+                address: addr,
+                serverName: server.name,
+                apiModHint: server.modName ?? livePlayers.modName(for: server, game: game)
+            )
+            return
+        }
         showToast("Joining \(server.name)…")
+        play(game, mode: mode, envOverrides: ["SIL_CONNECT_SERVER": addr])
+    }
+
+    private func communityFastDLEngine(for game: Game) -> CommunityFastDLEngine? {
+        switch game {
+        case .iw4: return .iw4x
+        case .boiii: return .boiii
+        case .horizonmw: return .horizonmw
+        case .cod4x: return .cod4x
+        default: return nil
+        }
+    }
+
+    /// Resolves the actual play root used by `launch.sh` for community clients,
+    /// mirroring `kit/tools/steam-copy.sh` (`sil_copy_target_dir`) so Steam's own
+    /// `steamapps/common/` folder is never modified.
+    private func resolvedCommunityPlayRoot(for game: Game) -> (gameRoot: URL, extraModRoots: [URL])? {
+        guard let src = folder(for: game) else { return nil }
+        let fm = FileManager.default
+        let canonPath = src.standardizedFileURL.resolvingSymlinksInPath().path
+        let rawPath = src.standardizedFileURL.path
+        let isSteamFolder = [rawPath, canonPath].contains { p in
+            let low = p.lowercased()
+            return low.contains("/steamapps/common/") || low.hasSuffix("/steamapps/common")
+        }
+
+        func apfsCopyTarget(client: String, source: URL) -> URL {
+            let name = source.lastPathComponent
+            let homeDev = (try? fm.attributesOfFileSystem(forPath: Paths.home.path)[.systemNumber] as? NSNumber)?.intValue
+            let srcDev = (try? fm.attributesOfFileSystem(forPath: source.path)[.systemNumber] as? NSNumber)?.intValue
+            if let homeDev, let srcDev, homeDev != srcDev {
+                let low = source.path.lowercased()
+                let baseDir: URL
+                if let range = low.range(of: "/steamapps/common/") {
+                    let prefix = String(source.path[..<range.lowerBound])
+                    baseDir = URL(fileURLWithPath: prefix, isDirectory: true).appendingPathComponent(".siliconium", isDirectory: true)
+                } else {
+                    baseDir = source.deletingLastPathComponent().appendingPathComponent(".siliconium", isDirectory: true)
+                }
+                let candidate = baseDir.appendingPathComponent(client, isDirectory: true)
+                if (try? fm.createDirectory(at: candidate, withIntermediateDirectories: true)) != nil,
+                   fm.isWritableFile(atPath: candidate.path) {
+                    return candidate.appendingPathComponent(name, isDirectory: true)
+                }
+            }
+            return Paths.home.appendingPathComponent(client, isDirectory: true).appendingPathComponent(name, isDirectory: true)
+        }
+
+        switch game {
+        case .iw4, .boiii:
+            return (src, [])
+        case .horizonmw:
+            let root = isSteamFolder ? apfsCopyTarget(client: "horizonmw", source: src) : src
+            return (root, [])
+        case .cod4x:
+            let ownCod4 = settings["OWN_COD4_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let ownCanon = ownCod4.isEmpty ? "" : URL(fileURLWithPath: ownCod4).standardizedFileURL.resolvingSymlinksInPath().path
+            let usesCopy = isSteamFolder || (!ownCod4.isEmpty && (rawPath == ownCod4 || canonPath == ownCanon))
+            let root = usesCopy ? apfsCopyTarget(client: "cod4x", source: src) : src
+            var extras: [URL] = []
+            let usersDir = Paths.home.appendingPathComponent("prefix-steam/drive_c/users", isDirectory: true)
+            if let users = try? fm.contentsOfDirectory(at: usersDir, includingPropertiesForKeys: nil) {
+                for u in users where u.lastPathComponent != "Public" {
+                    let appData = u.appendingPathComponent("AppData/Local/CallofDuty4MW", isDirectory: true)
+                    if fm.fileExists(atPath: appData.path) {
+                        extras.append(appData)
+                    }
+                }
+            }
+            return (root, extras)
+        default:
+            return nil
+        }
+    }
+
+    func startCommunityFastDLJoin(
+        game: Game,
+        engine: CommunityFastDLEngine,
+        mode: PlayMode,
+        address: String,
+        serverName: String,
+        apiModHint: String?
+    ) {
+        guard let validAddr = LivePlayersParser.validatedConnectAddress(address),
+              let roots = resolvedCommunityPlayRoot(for: game),
+              canJoinServer(for: game) else {
+            showToast("Joining \(serverName)…")
+            play(game, mode: mode, envOverrides: ["SIL_CONNECT_SERVER": address])
+            return
+        }
+
+        plutoniumFastDLOpID &+= 1
+        let opID = plutoniumFastDLOpID
+        let initialProgress = PlutoniumFastDLProgress(
+            phase: .probing,
+            serverName: serverName,
+            address: validAddr,
+            fsGame: apiModHint ?? "",
+            totalManifestFiles: 0,
+            verifiedFiles: 0,
+            skippedFiles: 0,
+            totalDownloadFiles: 0,
+            completedDownloadFiles: 0,
+            downloadedBytes: 0,
+            expectedTotalBytes: 0,
+            bytesPerSecond: 0,
+            currentFile: "",
+            message: "Querying \(engine.label) server…"
+        )
+        plutoniumFastDL = PlutoniumFastDLSession(
+            id: opID,
+            game: game,
+            mode: mode,
+            address: validAddr,
+            serverName: serverName,
+            apiModHint: apiModHint,
+            resolvedServerName: nil,
+            progress: initialProgress,
+            errorMessage: nil,
+            canFallbackLaunch: true,
+            isCancelling: false
+        )
+        showToast("Checking \(serverName)…")
+
+        let revealTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self, self.plutoniumFastDL?.id == opID else { return }
+            self.showPlutoniumFastDLSheet = true
+        }
+
+        let serverIP = String(validAddr.split(separator: ":", maxSplits: 1).first ?? "")
+
+        plutoniumFastDLTask = Task { @MainActor [weak self] in
+            defer { revealTask.cancel() }
+            guard let self else { return }
+
+            let plan = await CommunityFastDLProber.probe(
+                engine: engine,
+                address: validAddr,
+                gameRoot: roots.gameRoot,
+                extraModRoots: roots.extraModRoots
+            )
+            guard !Task.isCancelled, self.plutoniumFastDL?.id == opID else { return }
+
+            if let host = plan.hostname, !host.isEmpty {
+                self.plutoniumFastDL?.resolvedServerName = host
+            }
+            let displayName = plan.hostname ?? serverName
+
+            if plan.files.isEmpty {
+                let toast: String
+                if let fs = plan.fsGame, !fs.isEmpty {
+                    toast = "Mod ready (\(fs)) · Instant Join"
+                } else {
+                    toast = "Joining \(displayName)…"
+                }
+                self.finishFastDLAndLaunch(
+                    opID: opID,
+                    game: game,
+                    mode: mode,
+                    address: validAddr,
+                    fsGame: plan.fsGame,
+                    toast: toast
+                )
+                return
+            }
+
+            let downloader = CommunityFastDLDownloader(
+                serverIP: serverIP,
+                gameRoot: roots.gameRoot,
+                maxSingleFileBytes: plan.maxSingleFileBytes,
+                maxTotalDownloadBytes: plan.maxTotalDownloadBytes,
+                followRedirects: plan.followRedirects,
+                userAgent: plan.userAgent
+            )
+            self.plutoniumFastDLDownloader = downloader
+            do {
+                let result = try await downloader.sync(plan: plan, serverName: displayName) { [weak self] prog in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.plutoniumFastDL?.id == opID else { return }
+                        self.plutoniumFastDL?.progress = prog
+                        if prog.phase == .downloading {
+                            self.showPlutoniumFastDLSheet = true
+                        }
+                    }
+                }
+                guard !Task.isCancelled, self.plutoniumFastDL?.id == opID else { return }
+                self.plutoniumFastDLDownloader = nil
+                let toastMsg: String
+                if result.downloadedCount == 0 && result.skippedCount > 0 {
+                    toastMsg = "FastDL verified (\(result.skippedCount) files) · Instant Join"
+                } else if result.downloadedCount > 0 {
+                    toastMsg = "Downloaded \(result.downloadedCount) file\(result.downloadedCount == 1 ? "" : "s") natively · Instant Join"
+                } else {
+                    toastMsg = "Joining \(displayName)…"
+                }
+                self.finishFastDLAndLaunch(
+                    opID: opID,
+                    game: game,
+                    mode: mode,
+                    address: validAddr,
+                    fsGame: plan.fsGame,
+                    toast: toastMsg
+                )
+            } catch PlutoniumFastDLError.cancelled {
+                self.plutoniumFastDLDownloader = nil
+                if self.plutoniumFastDL?.id == opID {
+                    self.plutoniumFastDL = nil
+                    self.showPlutoniumFastDLSheet = false
+                }
+            } catch {
+                revealTask.cancel()
+                self.plutoniumFastDLDownloader = nil
+                guard self.plutoniumFastDL?.id == opID else { return }
+                self.plutoniumFastDL?.errorMessage = error.localizedDescription
+                self.plutoniumFastDL?.canFallbackLaunch = true
+                self.showPlutoniumFastDLSheet = true
+            }
+        }
+    }
+
+    func startPlutoniumFastDLJoin(
+        game: Game,
+        mode: PlayMode,
+        address: String,
+        serverName: String,
+        apiModHint: String?
+    ) {
+        guard let plutoID = game.plutoniumID,
+              let validAddr = LivePlayersParser.validatedConnectAddress(address),
+              canJoinServer(for: game) else { return }
+
+        plutoniumFastDLOpID &+= 1
+        let opID = plutoniumFastDLOpID
+        let initialProgress = PlutoniumFastDLProgress(
+            phase: .probing,
+            serverName: serverName,
+            address: validAddr,
+            fsGame: apiModHint ?? "",
+            totalManifestFiles: 0,
+            verifiedFiles: 0,
+            skippedFiles: 0,
+            totalDownloadFiles: 0,
+            completedDownloadFiles: 0,
+            downloadedBytes: 0,
+            expectedTotalBytes: 0,
+            bytesPerSecond: 0,
+            currentFile: "",
+            message: "Querying server mod list…"
+        )
+        plutoniumFastDL = PlutoniumFastDLSession(
+            id: opID,
+            game: game,
+            mode: mode,
+            address: validAddr,
+            serverName: serverName,
+            apiModHint: apiModHint,
+            resolvedServerName: nil,
+            progress: initialProgress,
+            errorMessage: nil,
+            canFallbackLaunch: true,
+            isCancelling: false
+        )
+        showToast("Checking \(serverName)…")
+
+        // Show the sheet automatically if probing or downloading takes longer than 350 ms,
+        // keeping fast vanilla or already-cached joins frictionless.
+        let revealTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self, self.plutoniumFastDL?.id == opID else { return }
+            self.showPlutoniumFastDLSheet = true
+        }
+
+        let storageGameRoot = Paths.home
+            .appendingPathComponent("prefix/drive_c/users/crossover/AppData/Local/Plutonium/storage", isDirectory: true)
+            .appendingPathComponent(plutoID, isDirectory: true)
+        let serverIP = String(validAddr.split(separator: ":", maxSplits: 1).first ?? "")
+
+        plutoniumFastDLTask = Task { @MainActor [weak self] in
+            defer { revealTask.cancel() }
+            guard let self else { return }
+
+            let probe = await PlutoniumOOBClient.probeServer(address: validAddr, apiModHint: apiModHint)
+            guard !Task.isCancelled, self.plutoniumFastDL?.id == opID else { return }
+
+            if let host = probe.hostname, !host.isEmpty {
+                self.plutoniumFastDL?.resolvedServerName = host
+            }
+
+            // Refine MP vs Zombies automatically for manual direct-IP joins when the server answered getinfo/getstatus.
+            var launchMode = mode
+            if serverName == validAddr, let zmHint = probe.isZombiesHint, game != .iw5 {
+                let targetId = zmHint ? "zombies" : "mp"
+                if let resolvedMode = game.modes.first(where: { $0.id == targetId }) {
+                    launchMode = resolvedMode
+                }
+            }
+            let displayName = probe.hostname ?? serverName
+
+            switch probe.status {
+            case .vanilla:
+                self.finishFastDLAndLaunch(opID: opID, game: game, mode: launchMode, address: validAddr, fsGame: nil, toast: "Joining \(displayName)…")
+                return
+
+            case .probeUnavailable:
+                self.finishFastDLAndLaunch(opID: opID, game: game, mode: launchMode, address: validAddr, fsGame: nil, toast: "Joining \(displayName) via Plutonium…")
+                return
+
+            case .manifestRejected(let reason):
+                revealTask.cancel()
+                self.plutoniumFastDL?.errorMessage = reason
+                self.plutoniumFastDL?.canFallbackLaunch = true
+                self.showPlutoniumFastDLSheet = true
+                return
+
+            case .modded:
+                guard let manifest = probe.manifest else {
+                    self.finishFastDLAndLaunch(opID: opID, game: game, mode: launchMode, address: validAddr, fsGame: nil, toast: "Joining \(displayName)…")
+                    return
+                }
+                let downloader = PlutoniumFastDLDownloader(serverIP: serverIP, storageGameRoot: storageGameRoot)
+                self.plutoniumFastDLDownloader = downloader
+                do {
+                    let result = try await downloader.sync(
+                        manifest: manifest,
+                        serverName: displayName,
+                        address: validAddr
+                    ) { [weak self] prog in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.plutoniumFastDL?.id == opID else { return }
+                            self.plutoniumFastDL?.progress = prog
+                            if prog.phase == .downloading {
+                                self.showPlutoniumFastDLSheet = true
+                            }
+                        }
+                    }
+                    guard !Task.isCancelled, self.plutoniumFastDL?.id == opID else { return }
+                    self.plutoniumFastDLDownloader = nil
+                    let launchFsGame = manifest.launchableFsGame
+                    let toastMsg: String
+                    if result.downloadedCount == 0 && result.skippedCount > 0 {
+                        toastMsg = "Mod verified (\(result.skippedCount) files) · Instant Join"
+                    } else if result.downloadedCount > 0 {
+                        toastMsg = "Downloaded \(result.downloadedCount) mod file\(result.downloadedCount == 1 ? "" : "s") · Instant Join"
+                    } else {
+                        toastMsg = "Joining \(displayName)…"
+                    }
+                    self.finishFastDLAndLaunch(
+                        opID: opID,
+                        game: game,
+                        mode: launchMode,
+                        address: validAddr,
+                        fsGame: launchFsGame,
+                        toast: toastMsg
+                    )
+                } catch PlutoniumFastDLError.cancelled {
+                    self.plutoniumFastDLDownloader = nil
+                    if self.plutoniumFastDL?.id == opID {
+                        self.plutoniumFastDL = nil
+                        self.showPlutoniumFastDLSheet = false
+                    }
+                } catch {
+                    revealTask.cancel()
+                    self.plutoniumFastDLDownloader = nil
+                    guard self.plutoniumFastDL?.id == opID else { return }
+                    self.plutoniumFastDL?.errorMessage = error.localizedDescription
+                    self.plutoniumFastDL?.canFallbackLaunch = true
+                    self.showPlutoniumFastDLSheet = true
+                }
+            }
+        }
+    }
+
+    private func finishFastDLAndLaunch(
+        opID: UInt64,
+        game: Game,
+        mode: PlayMode,
+        address: String,
+        fsGame: String?,
+        toast: String
+    ) {
+        guard plutoniumFastDL?.id == opID else { return }
+        plutoniumFastDLTask = nil
+        plutoniumFastDLDownloader = nil
+        plutoniumFastDL = nil
+        showPlutoniumFastDLSheet = false
+        showToast(toast)
+        var env: [String: String] = ["SIL_CONNECT_SERVER": address]
+        if let fsGame, !fsGame.isEmpty {
+            env["SIL_FS_GAME"] = fsGame
+        }
+        play(game, mode: mode, envOverrides: env)
+    }
+
+    func cancelPlutoniumFastDL() {
+        guard plutoniumFastDL != nil else { return }
+        plutoniumFastDL?.isCancelling = true
+        plutoniumFastDLTask?.cancel()
+        plutoniumFastDLTask = nil
+        plutoniumFastDLDownloader?.cancel()
+        plutoniumFastDLDownloader = nil
+        plutoniumFastDL = nil
+        showPlutoniumFastDLSheet = false
+        showToast("FastDL download cancelled")
+    }
+
+    func dismissPlutoniumFastDL() {
+        plutoniumFastDLTask?.cancel()
+        plutoniumFastDLTask = nil
+        plutoniumFastDLDownloader?.cancel()
+        plutoniumFastDLDownloader = nil
+        plutoniumFastDL = nil
+        showPlutoniumFastDLSheet = false
+    }
+
+    func retryPlutoniumFastDL() {
+        guard let session = plutoniumFastDL else { return }
+        let (game, mode, addr, name, hint) = (session.game, session.mode, session.address, session.displayServerName, session.apiModHint)
+        dismissPlutoniumFastDL()
+        if game.usesPlutonium {
+            startPlutoniumFastDLJoin(game: game, mode: mode, address: addr, serverName: name, apiModHint: hint)
+        } else if let engine = communityFastDLEngine(for: game) {
+            startCommunityFastDLJoin(game: game, engine: engine, mode: mode, address: addr, serverName: name, apiModHint: hint)
+        }
+    }
+
+    func fallbackLaunchPlutoniumFastDL() {
+        guard let session = plutoniumFastDL else { return }
+        let (game, mode, addr, name) = (session.game, session.mode, session.address, session.displayServerName)
+        dismissPlutoniumFastDL()
+        showToast("Joining \(name) via \(game.client)…")
         play(game, mode: mode, envOverrides: ["SIL_CONNECT_SERVER": addr])
     }
     var kitVersion: String? { snapshot.kitVersion }

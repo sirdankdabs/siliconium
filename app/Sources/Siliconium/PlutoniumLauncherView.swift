@@ -8,6 +8,7 @@ import SwiftUI
 struct PlutoniumLauncherView: View {
     @EnvironmentObject var state: AppState
     @State private var confirmRemoveAll = false
+    @State private var showFavoritesPopover = false
 
     private var plutoniumReady: Bool {
         state.engineInstalled && state.prefixReady && state.plutoniumSignedIn
@@ -51,13 +52,32 @@ struct PlutoniumLauncherView: View {
                     Button { state.openPlutonium() } label: {
                         Label("Open Plutonium", systemImage: "person.crop.circle")
                     }
-                    .disabled(state.progress != nil || state.running != nil)
+                    .disabled(state.progress != nil || state.running != nil || state.plutoniumFastDL != nil)
                     .help("Open Plutonium to manage your account sign-in.")
                     Button { state.updatePlutonium() } label: {
                         Label("Check for Updates", systemImage: "arrow.triangle.2.circlepath")
                     }
-                    .disabled(state.progress != nil || state.running != nil)
+                    .disabled(state.progress != nil || state.running != nil || state.plutoniumFastDL != nil)
                     .help("Check Plutonium's official updater and install the latest revision.")
+                    let favCount = state.livePlayers.favoriteCount(for: .plutonium)
+                    Button { showFavoritesPopover.toggle() } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: favCount > 0 ? "star.fill" : "star")
+                                .foregroundStyle(favCount > 0 ? Color(red: 0.96, green: 0.77, blue: 0.26) : .white.opacity(0.85))
+                            Text(favCount > 0 ? "Favorites (\(favCount))" : "Favorites & IP")
+                        }
+                    }
+                    .help("View your favorite Plutonium servers or connect directly by IP:Port with Native FastDL.")
+                    .popover(isPresented: $showFavoritesPopover, arrowEdge: .bottom) {
+                        PlutoniumFavoritesPopover(monitor: state.livePlayers)
+                            .environmentObject(state)
+                    }
+                    if state.plutoniumFastDL != nil {
+                        Button { state.showPlutoniumFastDLSheet = true } label: {
+                            Label("FastDL Progress", systemImage: "arrow.down.circle.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                     if state.running?.usesPlutonium == true {
                         Button { state.stop() } label: { Label("Stop the game", systemImage: "stop.fill") }
                             .buttonStyle(.bordered).tint(.white)
@@ -69,7 +89,7 @@ struct PlutoniumLauncherView: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(.white.opacity(0.7))
                     .help("Remove the shared engine and Plutonium setup for all games.")
-                    .disabled(state.progress != nil || state.running != nil)
+                    .disabled(state.progress != nil || state.running != nil || state.plutoniumFastDL != nil)
                 }
             }
 
@@ -109,7 +129,7 @@ struct PlutoniumGameRow: View {
     private var folderUsable: Bool { folder != nil && problem == nil }
     private var isPlaying: Bool { state.running == game }
     private var isDownloadingMW3: Bool { game == .iw5 && (state.mw3Download != nil || state.mw3DownloadCancelling) }
-    private var canPlay: Bool { plutoniumReady && folderUsable && state.running == nil && state.progress == nil && !isDownloadingMW3 }
+    private var canPlay: Bool { plutoniumReady && folderUsable && state.running == nil && state.progress == nil && state.plutoniumFastDL == nil && !isDownloadingMW3 }
 
     var body: some View {
         SteamRowLayout(spacing: 14) {

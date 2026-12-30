@@ -21,8 +21,12 @@
  * start.exe, cmd.exe, rundll32.exe, KronosLauncher, T9ModManager, CrashHandler,
  * WerFault, and sp26-cod.exe which is owned by libmw4-runtime-arm64.dylib).
  * Built-in game allowlist: cod25-cod.exe (BO7), sp24-cod.exe (BO6),
- * BlackOpsColdWar.exe (Cold War), plus opt-in SIL_METAL4_OPT_EXE.
- * Master kill switch: SIL_METAL4_OPT=0 exits immediately as a silent no-op.
+ * BlackOpsColdWar.exe (Cold War), cod22-cod.exe / sp22-cod.exe (MWII),
+ * cod23-cod.exe / sp23-cod.exe (MWIII), Vanguard.exe (Vanguard), plus opt-in
+ * SIL_METAL4_OPT_EXE.
+ * SIL_METAL4_OPT=0 disables Hooks 1-5 (Metal 4 perf opts); explicit opt-in
+ * correctness hooks SIL_CAP_FIX=1 and SIL_EFT_W3D_FIX=1 remain independent
+ * (silent 0-byte no-op when neither is explicitly set to 1).
  *
  * Pure static W^X ARM64 trampolines in dx12-metal4-opt-arm64.S (zero mmap,
  * zero mprotect, zero MAP_JIT, TEB x18 preserved). Every hook is independently
@@ -32,7 +36,7 @@
  *      opt-out SIL_STAGE_BC=0 / <TITLE>_STAGE_BC=0 / D3DM_BOUNDS_CHECK=0):
  *        Controls *(uint8_t*)(IRCompiler + 0x64) per IRShaderStage via
  *        SIL_BC_STAGE_MASK (default 0x100 = Compute-only bc=1, all Graphics
- *        stages VS/FS/HS/DS/MS/AS/GS bc=0) — eliminates Compute OOB corruption
+ *        stages VS/FS/HS/DS/MS/AS/GS bc=0) to eliminate Compute OOB corruption
  *        while cutting Graphics bounds-check GPU overhead & AGX variant bloat.
  *        Double fail-closed opcode verification checks both
  *        libmetalirconverter.dylib _IRCompilerSetCompatibilityFlags (+0x64)
@@ -70,6 +74,29 @@
  *        kern.memorystatus_vm_pressure_level adaptive -15% WARN / -25% CRIT
  *        trimming), and nvapi::NvAPI_D3D12_QueryCpuVisibleVidmem without
  *        touching MTLDevice.recommendedMaxWorkingSetSize.
+ *
+ *   6. D3DMetal D3D12Device::CheckFeatureSupport real MTLDevice capability guard
+ *      (opt-in SIL_CAP_FIX=1; opt-out <TITLE>_CAP_FIX=0; default 0 when unset):
+ *        Strict arm64 Mach-O LC_UUID allowlist + 6-word prologue + 4-word
+ *        Feature 18 verification. Queries MTLCreateSystemDefaultDevice() once
+ *        for supportsDepthBoundsTesting and supportsAtomicUlongVoidMinMax
+ *        (fail-closed supported if selector missing) and clears D3D12_OPTIONS2
+ *        DepthBoundsTestSupported and D3D12_OPTIONS9
+ *        AtomicInt64OnTypedResourceSupported / AtomicInt64OnGroupSharedSupported
+ *        when hardware lacks support.
+ *
+ *   7. libmetalirconverter early_fragment_tests + write_texture_3d / 0-RT
+ *      atomic.global guard (Fix A, opt-in SIL_EFT_W3D_FIX=1; opt-out
+ *      <TITLE>_EFT_W3D_FIX=0; default 0 when unset):
+ *        Strict arm64 Mach-O LC_UUID allowlist + LLVM MDNode/FunctionList
+ *        layout + full 3-detour preflight & atomic rollback. Tracks per-thread
+ *        DXIL::ResourceKind::Texture3D (4) writes in
+ *        AIRBuilder::patchTextureWriteCore (scoped by DXIL2AIR::convert) and
+ *        strips !"early_fragment_tests" from !air.fragment in
+ *        AIRBuilder::convert post-hook ONLY when the fragment shader either
+ *        wrote to a 3D texture OR has 0 render targets (!{}) and declares an
+ *        air.atomic.global.* intrinsic (preserving OIT texture atomics,
+ *        0-RT depth-only shaders, and color-RT fragment shaders).
  */
 
 #include <crt_externs.h>
@@ -83,6 +110,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,6 +147,7 @@ typedef enum {
     SIL_TARGET_MW19,
     SIL_TARGET_MWII,
     SIL_TARGET_MWIII,
+    SIL_TARGET_VANGUARD,
     SIL_TARGET_OPTIN,
     SIL_TARGET_TEST
 } sil_target_kind_t;
@@ -196,6 +225,10 @@ extern void sil_m4_dxgi_ctor_c1_tramp(void);
 extern void sil_m4_dxgi_ctor_c2_tramp(void);
 extern void sil_m4_dxgi_query_vram_tramp(void);
 extern void sil_m4_nvapi_vidmem_tramp(void);
+extern void sil_m4_cfs_tramp(void);
+extern void sil_m4_dxil2air_convert_tramp(void);
+extern void sil_m4_tex_write_core_tramp(void);
+extern void sil_m4_airbuilder_convert_tramp(void);
 
 typedef struct {
     uint64_t budget;
@@ -213,6 +246,14 @@ __attribute__((visibility("default"))) int32_t sil_m4_post_query_vram(
     void *adapter, uint32_t group, sil_dxgi_vram_info_t *info, int32_t hr);
 __attribute__((visibility("default"))) int32_t sil_m4_post_nvapi_vidmem(
     uint64_t *p_total, uint64_t *p_free, int32_t rc);
+__attribute__((visibility("default"))) int32_t sil_m4_post_check_feature_support(
+    void *dev, uint32_t feat, void *data, uint32_t sz, int32_t hr);
+__attribute__((visibility("default"))) uint64_t sil_m4_dxil2air_convert_enter(void);
+__attribute__((visibility("default"))) void sil_m4_dxil2air_convert_exit(uint64_t prev_state);
+__attribute__((visibility("default"))) void sil_m4_mark_wrote_tex3d_c(void);
+__attribute__((visibility("default"))) int sil_m4_should_strip_eft(
+    uint32_t wrote3d, int empty_rt_tuple, int has_air_atomic_global_decl);
+__attribute__((visibility("default"))) void sil_m4_post_airbuilder_convert_c(void *air_builder, uint32_t ok);
 
 /* Shared globals referenced by dx12-metal4-opt-arm64.S and offline tests */
 __attribute__((visibility("default"))) uint64_t   g_sil_m4_orig_compile_resume     = 0;
@@ -226,11 +267,20 @@ __attribute__((visibility("default"))) uint64_t   g_sil_m4_dxgi_c1_resume       
 __attribute__((visibility("default"))) uint64_t   g_sil_m4_dxgi_c2_resume          = 0;
 __attribute__((visibility("default"))) uint64_t   g_sil_m4_dxgi_qvmi_resume        = 0;
 __attribute__((visibility("default"))) uint64_t   g_sil_m4_nvapi_vidmem_resume     = 0;
+__attribute__((visibility("default"))) uint64_t   g_sil_m4_cfs_resume              = 0;
+__attribute__((visibility("default"))) uint64_t   g_sil_m4_dxil2air_convert_resume   = 0;
+__attribute__((visibility("default"))) uint64_t   g_sil_m4_tex_write_resume          = 0;
+__attribute__((visibility("default"))) uint64_t   g_sil_m4_airbuilder_convert_resume = 0;
 __attribute__((visibility("default"))) uint64_t   g_sil_m4_vram_budget_bytes       = 0;
 __attribute__((visibility("default"))) uint64_t   g_sil_m4_vram_shared_bytes       = 0;
 __attribute__((visibility("default"))) atomic_int g_sil_m4_vram_cap_patched        = 0;
 __attribute__((visibility("default"))) atomic_int g_sil_m4_nvapi_vidmem_patched    = 0;
 __attribute__((visibility("default"))) atomic_int g_sil_m4_vram_pressure_override  = -1;
+__attribute__((visibility("default"))) atomic_int g_sil_m4_cfs_patched             = 0;
+__attribute__((visibility("default"))) atomic_int g_sil_m4_eft_w3d_patched         = 0;
+__attribute__((visibility("default"))) atomic_uint_least64_t g_sil_m4_eft_w3d_stripped_cnt = 0;
+__attribute__((visibility("default"))) atomic_int g_sil_m4_cap_depth_bounds_override = -1;
+__attribute__((visibility("default"))) atomic_int g_sil_m4_cap_atomic64_override     = -1;
 
 __attribute__((visibility("default"))) atomic_int g_sil_m4_ir_verified             = 0;
 __attribute__((visibility("default"))) atomic_int g_sil_m4_ir_nan_verified         = 0;
@@ -263,6 +313,8 @@ __attribute__((visibility("default"))) int        g_sil_m4_sigusr1_enabled      
 /* Per-hook enable flags */
 static int g_bc_mask_enabled  = 1;
 static int g_stage_bc_enabled = 1;
+static int g_cap_fix_enabled  = 0;
+static int g_eft_w3d_enabled  = 0;
 static int g_verbose          = 0;
 static int g_wm_flush_explicit = 0;
 static int g_sigusr1_explicit  = 0;
@@ -367,8 +419,9 @@ static int is_mwii_reflex_app(const char *app)
             strncasecmp(app, "mwii_", 5) == 0);
 }
 
-static sil_target_kind_t detect_target_process(void)
+static sil_target_kind_t detect_target_process(int *out_mw19_exe_optin)
 {
+    if (out_mw19_exe_optin) *out_mw19_exe_optin = 0;
     int *argcp = _NSGetArgc();
     char ***argvp = _NSGetArgv();
     if (!argcp || !argvp || !*argvp) {
@@ -426,8 +479,12 @@ static sil_target_kind_t detect_target_process(void)
             matched = SIL_TARGET_BO6;
         } else if (strcasecmp(leaf, "BlackOpsColdWar.exe") == 0) {
             matched = SIL_TARGET_COLDWAR;
-        } else if (strcasecmp(leaf, "ModernWarfare.exe") == 0) {
+        } else if (strcasecmp(leaf, "ModernWarfare.exe") == 0 ||
+                   strcasecmp(leaf, "iw8-mod.exe") == 0) {
             if (leaf_matches_exe_list(leaf, extra_exe)) {
+                matched = SIL_TARGET_MW19;
+                if (out_mw19_exe_optin) *out_mw19_exe_optin = 1;
+            } else if (env_is_one("SIL_CAP_FIX") || env_is_one("SIL_EFT_W3D_FIX")) {
                 matched = SIL_TARGET_MW19;
             }
         } else if (strcasecmp(leaf, "cod22-cod.exe") == 0 ||
@@ -436,6 +493,8 @@ static sil_target_kind_t detect_target_process(void)
         } else if (strcasecmp(leaf, "cod23-cod.exe") == 0 ||
                    strcasecmp(leaf, "sp23-cod.exe") == 0) {
             matched = SIL_TARGET_MWIII;
+        } else if (strcasecmp(leaf, "Vanguard.exe") == 0) {
+            matched = SIL_TARGET_VANGUARD;
         } else if (strcasecmp(leaf, "cod.exe") == 0 && leaf_matches_exe_list(leaf, extra_exe)) {
             const char *app = getenv("SIL_REFLEX_APP");
             if (app && strncasecmp(app, "mwiii", 5) == 0) {
@@ -472,7 +531,8 @@ static int bo6_ca_shim_owns_wine_guards(sil_target_kind_t target)
     if (env_is_zero("BO6_CROSSARCH_NOP")) return 0;
     atomic_int *active = (atomic_int *)dlsym(RTLD_DEFAULT, "g_bo6_ca_active");
     if (active && atomic_load_explicit(active, memory_order_acquire) != 0) return 1;
-    if (target == SIL_TARGET_MWIII || target == SIL_TARGET_MWII || target == SIL_TARGET_BO6) {
+    if (target == SIL_TARGET_MWIII || target == SIL_TARGET_MWII ||
+        target == SIL_TARGET_VANGUARD || target == SIL_TARGET_BO6) {
         const char *ins = getenv("DYLD_INSERT_LIBRARIES");
         if (ins && strstr(ins, "libbo6-crossarch-arm64.dylib") != NULL) return 1;
     }
@@ -505,13 +565,40 @@ static int patch_exec_bytes(uint64_t addr, const uint8_t *bytes, size_t len)
                              VM_PROT_READ | VM_PROT_WRITE);
         if (kr != KERN_SUCCESS) return 0;
     }
-    if (mach_vm_write(mach_task_self(), (mach_vm_address_t)addr, (vm_offset_t)bytes,
-                      (mach_msg_type_number_t)len) != KERN_SUCCESS) {
-        return 0;
-    }
-    (void)mach_vm_protect(mach_task_self(), pg, pgsz, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+
+    kern_return_t wkr = mach_vm_write(mach_task_self(), (mach_vm_address_t)addr,
+                                      (vm_offset_t)bytes, (mach_msg_type_number_t)len);
+    kern_return_t rkr = mach_vm_protect(mach_task_self(), pg, pgsz, FALSE,
+                                        VM_PROT_READ | VM_PROT_EXECUTE);
     sys_icache_invalidate((void *)(uintptr_t)addr, len);
-    return 1;
+
+    if (rkr != KERN_SUCCESS) {
+        fprintf(stderr,
+                "[dx12-m4opt] FATAL: failed to restore RX protection at 0x%llx (kr=%d); aborting to prevent non-RX code execution\n",
+                (unsigned long long)addr, (int)rkr);
+        fflush(stderr);
+        abort();
+    }
+    return (wkr == KERN_SUCCESS) ? 1 : 0;
+}
+
+static int macho_uuid_matches(const struct mach_header_64 *mh, const uint8_t expected[16])
+{
+    if (!mh || mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_ARM64 || !expected) return 0;
+    const uint8_t *start = (const uint8_t *)(mh + 1);
+    const uint8_t *end   = start + mh->sizeofcmds;
+    const uint8_t *p     = start;
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if ((size_t)(end - p) < sizeof(struct load_command)) break;
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmdsize < sizeof(*lc) || (size_t)(end - p) < lc->cmdsize) break;
+        if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+            const struct uuid_command *uc = (const struct uuid_command *)p;
+            return (memcmp(uc->uuid, expected, 16) == 0) ? 1 : 0;
+        }
+        p += lc->cmdsize;
+    }
+    return 0;
 }
 
 static uint64_t find_macho_sym(const struct mach_header_64 *mh, intptr_t slide, const char *target)
@@ -565,6 +652,12 @@ __attribute__((visibility("default")))
 int sil_m4_verify_words2(const uint32_t got[2], const uint32_t expected[2])
 {
     return (memcmp(got, expected, 8) == 0) ? 1 : 0;
+}
+
+__attribute__((visibility("default")))
+int sil_m4_verify_words6(const uint32_t got[6], const uint32_t expected[6])
+{
+    return (memcmp(got, expected, 24) == 0) ? 1 : 0;
 }
 
 __attribute__((visibility("default")))
@@ -1434,12 +1527,30 @@ int32_t sil_m4_post_nvapi_vidmem(uint64_t *p_total, uint64_t *p_free, int32_t rc
     return rc;
 }
 
-static int install_static_detour6(uint64_t p_fn, const uint32_t expected[6],
-                                  void (*tramp)(void), uint64_t *out_resume)
+static int preflight_static_detour6(uint64_t p_fn, const uint32_t expected[6])
 {
     uint32_t got[6] = {0};
     if (!p_fn || !safe_read(p_fn, got, sizeof(got))) return 0;
-    if (memcmp(got, expected, sizeof(got)) != 0) return 0;
+    return (memcmp(got, expected, sizeof(got)) == 0) ? 1 : 0;
+}
+
+static int rollback_static_detour6(uint64_t p_fn, const uint32_t original[6], uint64_t *out_resume)
+{
+    int ok = 0;
+    if (p_fn && original) {
+        ok = patch_exec_bytes(p_fn, (const uint8_t *)original, 16);
+    }
+    if (out_resume) {
+        *out_resume = 0;
+        atomic_thread_fence(memory_order_release);
+    }
+    return ok;
+}
+
+static int install_static_detour6(uint64_t p_fn, const uint32_t expected[6],
+                                  void (*tramp)(void), uint64_t *out_resume)
+{
+    if (!preflight_static_detour6(p_fn, expected)) return 0;
 
     *out_resume = p_fn + 16ULL;
     atomic_thread_fence(memory_order_release);
@@ -1520,6 +1631,627 @@ static void try_hook_d3dmetal_vram_budget(const struct mach_header_64 *mh, intpt
 }
 
 /* =========================================================================
+ * Hook 6: D3DMetal D3D12Device::CheckFeatureSupport Real MTLDevice Caps
+ * ========================================================================= */
+
+/* Verified GPTK 4.0b4 arm64 Mach-O LC_UUID allowlist (fail-closed on any other build) */
+static const uint8_t kGptk40b4D3DMetalUuid[16] = {
+    0x12, 0x6a, 0x1e, 0x4c, 0x1c, 0xd2, 0x31, 0x7e,
+    0xbb, 0xca, 0x1c, 0xf1, 0x3d, 0x87, 0x58, 0x7e
+}; /* 126A1E4C-1CD2-317E-BBCA-1CF13D87587E */
+
+static const uint8_t kGptk40b4MetalIRConverterUuid[16] = {
+    0x2c, 0x8a, 0x73, 0x77, 0x71, 0x6c, 0x33, 0xf7,
+    0x9b, 0x43, 0xa5, 0x53, 0xf4, 0x37, 0x69, 0x2a
+}; /* 2C8A7377-716C-33F7-9B43-A553F437692A */
+
+static const char *kCfsSym =
+    "__ZN11D3D12Device19CheckFeatureSupportE13D3D12_FEATUREPvj";
+
+static const uint32_t kExpectedCfsPrologue[6] = {
+    0xaa0003e8U, /* mov  x8, x0 */
+    0x52800ae0U, /* mov  w0, #0x57 */
+    0x72b000e0U, /* movk w0, #0x8007, lsl #16 (E_INVALIDARG) */
+    0xb4003402U, /* cbz  x2, 0x57f9c */
+    0xd10183ffU, /* sub  sp, sp, #0x60 */
+    0xf9001bf2U  /* str  x18, [sp, #0x30] */
+};
+
+/* Feature 18 (D3D12_FEATURE_D3D12_OPTIONS2) site at +0xb0 (0x579c0..0x579cc) */
+static const uint32_t kExpectedCfsFeat18[4] = {
+    0x7100207fU, /* cmp     w3, #0x8 */
+    0x54002e41U, /* b.ne    0x57f8c */
+    0x52800000U, /* mov     w0, #0x0 */
+    0x0f000420U  /* movi.2s v0, #0x1 */
+};
+
+static pthread_once_t g_cfs_caps_once       = PTHREAD_ONCE_INIT;
+static int            g_cfs_hw_depth_bounds = 1; /* fail-closed: treat as supported if unknown */
+static int            g_cfs_hw_atomic64     = 1; /* fail-closed: treat as supported if unknown */
+
+static void sil_m4_cfs_probe_metal_once(void)
+{
+    typedef void *(*fn_mtl_default_dev)(void);
+    typedef void *(*fn_sel_reg)(const char *);
+    typedef uint8_t (*fn_msg_bool0)(void *, void *);
+    typedef uint8_t (*fn_msg_resp)(void *, void *, void *);
+    typedef void (*fn_msg_void0)(void *, void *);
+    typedef void *(*fn_pool_push)(void);
+    typedef void (*fn_pool_pop)(void *);
+
+    fn_mtl_default_dev fn_create =
+        (fn_mtl_default_dev)dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+    if (!fn_create) {
+        void *h_mtl = dlopen("/System/Library/Frameworks/Metal.framework/Metal",
+                             RTLD_LAZY | RTLD_LOCAL);
+        if (h_mtl) {
+            fn_create = (fn_mtl_default_dev)dlsym(h_mtl, "MTLCreateSystemDefaultDevice");
+        }
+    }
+
+    fn_sel_reg fn_sel      = (fn_sel_reg)dlsym(RTLD_DEFAULT, "sel_registerName");
+    void *fn_msg           = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    fn_pool_push pool_push = (fn_pool_push)dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPush");
+    fn_pool_pop  pool_pop  = (fn_pool_pop)dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPop");
+    if (!fn_sel || !fn_msg) {
+        void *h_objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY | RTLD_LOCAL);
+        if (h_objc) {
+            if (!fn_sel)    fn_sel    = (fn_sel_reg)dlsym(h_objc, "sel_registerName");
+            if (!fn_msg)    fn_msg    = dlsym(h_objc, "objc_msgSend");
+            if (!pool_push) pool_push = (fn_pool_push)dlsym(h_objc, "objc_autoreleasePoolPush");
+            if (!pool_pop)  pool_pop  = (fn_pool_pop)dlsym(h_objc, "objc_autoreleasePoolPop");
+        }
+    }
+    if (!fn_create || !fn_sel || !fn_msg) {
+        return;
+    }
+
+    void *pool = pool_push ? pool_push() : NULL;
+    void *dev = fn_create();
+    if (dev) {
+        fn_msg_resp  msg_resp  = (fn_msg_resp)fn_msg;
+        fn_msg_bool0 msg_bool0 = (fn_msg_bool0)fn_msg;
+        fn_msg_void0 msg_void0 = (fn_msg_void0)fn_msg;
+
+        void *sel_resp = fn_sel("respondsToSelector:");
+        void *sel_db   = fn_sel("supportsDepthBoundsTesting");
+        void *sel_a64  = fn_sel("supportsAtomicUlongVoidMinMax");
+        if (sel_resp) {
+            if (sel_db && msg_resp(dev, sel_resp, sel_db)) {
+                g_cfs_hw_depth_bounds = msg_bool0(dev, sel_db) ? 1 : 0;
+            }
+            if (sel_a64 && msg_resp(dev, sel_resp, sel_a64)) {
+                g_cfs_hw_atomic64 = msg_bool0(dev, sel_a64) ? 1 : 0;
+            }
+        }
+
+        void *sel_rel = fn_sel("release");
+        if (sel_rel) {
+            msg_void0(dev, sel_rel);
+        }
+    }
+
+    if (pool_pop && pool) {
+        pool_pop(pool);
+    }
+}
+
+static void sil_m4_cfs_get_caps(int *out_depth_bounds, int *out_atomic64)
+{
+    int ov_db  = atomic_load_explicit(&g_sil_m4_cap_depth_bounds_override, memory_order_relaxed);
+    int ov_a64 = atomic_load_explicit(&g_sil_m4_cap_atomic64_override, memory_order_relaxed);
+    if (ov_db < 0 || ov_a64 < 0) {
+        pthread_once(&g_cfs_caps_once, sil_m4_cfs_probe_metal_once);
+    }
+    *out_depth_bounds = (ov_db >= 0) ? (ov_db != 0 ? 1 : 0) : g_cfs_hw_depth_bounds;
+    *out_atomic64     = (ov_a64 >= 0) ? (ov_a64 != 0 ? 1 : 0) : g_cfs_hw_atomic64;
+}
+
+__attribute__((visibility("default")))
+int32_t sil_m4_post_check_feature_support(void *dev, uint32_t feat, void *data,
+                                          uint32_t sz, int32_t hr)
+{
+    (void)dev;
+    if (hr != 0 || data == NULL) {
+        return hr;
+    }
+    if (feat != 18U && feat != 37U) {
+        return hr;
+    }
+
+    int has_depth_bounds = 1;
+    int has_atomic64 = 1;
+    sil_m4_cfs_get_caps(&has_depth_bounds, &has_atomic64);
+
+    if (feat == 18U && sz >= 8U && !has_depth_bounds) {
+        uint32_t zero = 0U;
+        memcpy((uint8_t *)data, &zero, sizeof(zero));
+    } else if (feat == 37U && sz >= 16U && !has_atomic64) {
+        uint32_t zeros[2] = { 0U, 0U };
+        memcpy((uint8_t *)data + 8U, zeros, sizeof(zeros));
+    }
+    return hr;
+}
+
+static atomic_int g_cfs_install_attempted = 0;
+
+static void try_hook_d3dmetal_cfs(const struct mach_header_64 *mh, intptr_t slide)
+{
+    if (!g_cap_fix_enabled ||
+        atomic_load_explicit(&g_cfs_install_attempted, memory_order_acquire) ||
+        atomic_load_explicit(&g_sil_m4_cfs_patched, memory_order_acquire)) {
+        return;
+    }
+    if (mw4_rt_flag_is_set("g_mw4_rt_cfs_patched")) return;
+
+    if (!macho_uuid_matches(mh, kGptk40b4D3DMetalUuid)) {
+        fprintf(stderr, "[dx12-m4opt] fail-closed: D3DMetal LC_UUID mismatch (CheckFeatureSupport guard disabled)\n");
+        fflush(stderr);
+        atomic_store_explicit(&g_cfs_install_attempted, 1, memory_order_release);
+        return;
+    }
+
+    uint64_t p_fn = find_macho_sym(mh, slide, kCfsSym);
+    if (!p_fn) {
+        fprintf(stderr, "[dx12-m4opt] fail-closed: D3DMetal CheckFeatureSupport symbol missing\n");
+        fflush(stderr);
+        atomic_store_explicit(&g_cfs_install_attempted, 1, memory_order_release);
+        return;
+    }
+
+    uint32_t f18[4] = {0};
+    if (!safe_read(p_fn + 0xb0ULL, f18, sizeof(f18)) ||
+        !sil_m4_verify_words4(f18, kExpectedCfsFeat18)) {
+        fprintf(stderr, "[dx12-m4opt] fail-closed: D3DMetal CheckFeatureSupport Feature 18 mismatch\n");
+        fflush(stderr);
+        atomic_store_explicit(&g_cfs_install_attempted, 1, memory_order_release);
+        return;
+    }
+
+    if (!install_static_detour6(p_fn, kExpectedCfsPrologue,
+                                sil_m4_cfs_tramp,
+                                &g_sil_m4_cfs_resume)) {
+        fprintf(stderr, "[dx12-m4opt] fail-closed: D3DMetal CheckFeatureSupport prologue mismatch\n");
+        fflush(stderr);
+        atomic_store_explicit(&g_cfs_install_attempted, 1, memory_order_release);
+        return;
+    }
+
+    atomic_store_explicit(&g_sil_m4_cfs_patched, 1, memory_order_release);
+    atomic_store_explicit(&g_cfs_install_attempted, 1, memory_order_release);
+
+    int has_db = 1, has_a64 = 1;
+    sil_m4_cfs_get_caps(&has_db, &has_a64);
+    const char *cap_desc = "native";
+    if (!has_db && !has_a64) {
+        cap_desc = "depthBounds=0 atomic64=0";
+    } else if (!has_db) {
+        cap_desc = "depthBounds=0";
+    } else if (!has_a64) {
+        cap_desc = "atomic64=0";
+    }
+    fprintf(stderr, "[dx12-m4opt] guarded D3D12Device::CheckFeatureSupport (%s)\n", cap_desc);
+    fflush(stderr);
+}
+
+/* =========================================================================
+ * Hook 7 (Fix A): libmetalirconverter early_fragment_tests Guard
+ * =========================================================================
+ * Opt-in via SIL_EFT_W3D_FIX=1 (default 0 when unset; launchers preflight
+ * libmetalirconverter.dylib arm64 LC_UUID and append .eft1 to
+ * DIRHELPER_USER_DIR_SUFFIX). Strips !"early_fragment_tests" from !air.fragment
+ * ONLY when wrote3d != 0 (DXIL::ResourceKind::Texture3D == 4) OR when the
+ * fragment entry has 0 render targets (!{}) and the module declares an
+ * air.atomic.global.* intrinsic (preserving OIT texture atomics, 0-RT
+ * depth-only shaders, and color-RT fragment shaders).
+ */
+
+#define SIL_LLVM_MD_STRING_KIND 0U
+#define SIL_LLVM_MD_TUPLE_KIND  4U
+
+typedef struct {
+    const char *data;
+    size_t      len;
+} sil_llvm_strref_t;
+
+typedef struct {
+    uint64_t lhs[2];
+    uint64_t rhs[2];
+    uint8_t  lhs_kind;
+    uint8_t  rhs_kind;
+    uint8_t  pad[6];
+} sil_llvm_twine_t;
+
+_Static_assert(offsetof(sil_llvm_twine_t, lhs_kind) == 0x20, "LLVM Twine lhs_kind must be at +0x20");
+
+typedef void *(*sil_llvm_mod_get_named_md_fn)(const void *mod, const sil_llvm_twine_t *name);
+typedef uint32_t (*sil_llvm_nmd_num_ops_fn)(const void *nmd);
+typedef void *(*sil_llvm_nmd_get_op_fn)(const void *nmd, uint32_t idx);
+typedef void  (*sil_llvm_nmd_set_op_fn)(void *nmd, uint32_t idx, void *mdnode);
+typedef void *(*sil_llvm_mdtuple_get_impl_fn)(void *ctx, void *const *elems, size_t count,
+                                              uint32_t storage_type, bool should_create);
+typedef sil_llvm_strref_t (*sil_llvm_mdstring_get_str_fn)(const void *mdstr);
+typedef sil_llvm_strref_t (*sil_llvm_val_get_name_fn)(const void *val);
+typedef bool (*sil_llvm_gv_is_decl_fn)(const void *gv);
+
+static struct {
+    sil_llvm_mod_get_named_md_fn mod_get_named_md;
+    sil_llvm_nmd_num_ops_fn      nmd_num_ops;
+    sil_llvm_nmd_get_op_fn       nmd_get_op;
+    sil_llvm_nmd_set_op_fn       nmd_set_op;
+    sil_llvm_mdtuple_get_impl_fn mdtuple_get_impl;
+    sil_llvm_mdstring_get_str_fn mdstring_get_str;
+    sil_llvm_val_get_name_fn     val_get_name;
+    sil_llvm_gv_is_decl_fn       gv_is_decl;
+} g_sil_llvm_api;
+
+static atomic_int g_eft_install_attempted = 0;
+
+/* Per-thread write_texture_3d tracking (zero cross-thread races under concurrent compilation) */
+static _Thread_local uint32_t g_tls_wrote_tex3d = 0;
+
+static const char *kDxil2AirConvertSym =
+    "__ZN8DXIL2AIR7convertERK24DXIL2AIRCompilerSettingsR18IRShaderReflectionP8ABLayoutS6_"
+    "RKNSt3__16vectorINS7_12basic_stringIcNS7_11char_traitsIcEENS7_9allocatorIcEEEENSC_ISE_EEEE"
+    "PNS7_10unique_ptrI7IRErrorNS7_14default_deleteISK_EEEE";
+static const char *kTexWriteCoreSym =
+    "__ZN10AIRBuilder21patchTextureWriteCoreEPN4llvm6MDNodeERNS0_11InstructionE"
+    "RNSt3__112basic_stringIcNS5_11char_traitsIcEENS5_9allocatorIcEEEER12TexWriteInfo";
+static const char *kAirBuilderConvertSym =
+    "__ZN10AIRBuilder7convertEP8ABLayoutS1_RKNSt3__16vectorINS2_12basic_stringIcNS2_11"
+    "char_traitsIcEENS2_9allocatorIcEEEENS7_IS9_EEEEPNS2_10unique_ptrI7IRErrorNS2_14"
+    "default_deleteISF_EEEE";
+static const char *kDxilAirBuilderC1Sym =
+    "__ZN14DXILAIRBuilderC1ERN4llvm11LLVMContextEPNS0_6ModuleERK18AIRBuilderSettings";
+
+static const uint32_t kExpectedDxil2AirConvertPrologue[6] = {
+    0xa9ba6ffcU, /* stp x28, x27, [sp, #-0x60]! */
+    0xa90167faU, /* stp x26, x25, [sp, #0x10] */
+    0xa9025ff8U, /* stp x24, x23, [sp, #0x20] */
+    0xa90357f6U, /* stp x22, x21, [sp, #0x30] */
+    0xa9044ff4U, /* stp x20, x19, [sp, #0x40] */
+    0xa9057bfdU  /* stp x29, x30, [sp, #0x50] */
+};
+
+static const uint32_t kExpectedTexWriteCorePrologue[6] = {
+    0xd10603ffU, /* sub sp, sp, #0x180 */
+    0xa9126ffcU, /* stp x28, x27, [sp, #0x120] */
+    0xa91367faU, /* stp x26, x25, [sp, #0x130] */
+    0xa9145ff8U, /* stp x24, x23, [sp, #0x140] */
+    0xa91557f6U, /* stp x22, x21, [sp, #0x150] */
+    0xa9164ff4U  /* stp x20, x19, [sp, #0x160] */
+};
+
+static const uint32_t kExpectedAirBuilderConvertPrologue[6] = {
+    0x6db733edU, /* stp d13, d12, [sp, #-0x90]! */
+    0x6d012bebU, /* stp d11, d10, [sp, #0x10] */
+    0x6d0223e9U, /* stp d9,  d8,  [sp, #0x20] */
+    0xa9036ffcU, /* stp x28, x27, [sp, #0x30] */
+    0xa90467faU, /* stp x26, x25, [sp, #0x40] */
+    0xa9055ff8U  /* stp x24, x23, [sp, #0x50] */
+};
+
+static inline sil_llvm_twine_t sil_twine_cstr(const char *s)
+{
+    sil_llvm_twine_t t;
+    memset(&t, 0, sizeof(t));
+    t.lhs[0]   = (uint64_t)(uintptr_t)s;
+    t.lhs_kind = 3U;
+    t.rhs_kind = 1U;
+    return t;
+}
+
+static inline int sil_strref_equals(sil_llvm_strref_t sr, const char *s)
+{
+    size_t slen = strlen(s);
+    return (sr.data != NULL && sr.len == slen && memcmp(sr.data, s, slen) == 0) ? 1 : 0;
+}
+
+static inline int sil_strref_starts_with(sil_llvm_strref_t sr, const char *pfx)
+{
+    size_t plen = strlen(pfx);
+    return (sr.data != NULL && sr.len >= plen && memcmp(sr.data, pfx, plen) == 0) ? 1 : 0;
+}
+
+__attribute__((visibility("default")))
+int sil_m4_should_strip_eft(uint32_t wrote3d, int empty_rt_tuple, int has_air_atomic_global_decl)
+{
+    return (wrote3d != 0U || (empty_rt_tuple && has_air_atomic_global_decl)) ? 1 : 0;
+}
+
+static int sil_m4_module_has_air_atomic_global_decl(const void *mod)
+{
+    if (!mod || !g_sil_llvm_api.gv_is_decl || !g_sil_llvm_api.val_get_name) return 0;
+    const void *fn_sent = (const uint8_t *)mod + 0x18;
+    const void *fn_node = *(const void *const *)((const uint8_t *)mod + 0x20);
+    uint32_t guard = 0U;
+    while (fn_node && fn_node != fn_sent && guard++ < 65536U) {
+        const void *fn = (const uint8_t *)fn_node - 0x38;
+        fn_node = *(const void *const *)((const uint8_t *)fn_node + 0x08);
+        if (!g_sil_llvm_api.gv_is_decl(fn)) continue;
+        sil_llvm_strref_t nm = g_sil_llvm_api.val_get_name(fn);
+        if (sil_strref_starts_with(nm, "air.atomic.global.")) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+uint64_t sil_m4_dxil2air_convert_enter(void)
+{
+    uint64_t prev = (uint64_t)g_tls_wrote_tex3d;
+    g_tls_wrote_tex3d = 0U;
+    return prev;
+}
+
+__attribute__((visibility("default")))
+void sil_m4_dxil2air_convert_exit(uint64_t prev_state)
+{
+    g_tls_wrote_tex3d = (uint32_t)prev_state;
+}
+
+__attribute__((visibility("default")))
+void sil_m4_mark_wrote_tex3d_c(void)
+{
+    g_tls_wrote_tex3d = 1U;
+}
+
+static void sil_m4_strip_early_fragment_tests(void *mod, void *ctx, uint32_t wrote3d)
+{
+    if (!mod || !ctx) return;
+    sil_llvm_twine_t nm_frag = sil_twine_cstr("air.fragment");
+    void *nmd = g_sil_llvm_api.mod_get_named_md(mod, &nm_frag);
+    if (!nmd) return;
+
+    int has_atomic_global = -1;
+    uint32_t n_entries = g_sil_llvm_api.nmd_num_ops(nmd);
+    for (uint32_t ei = 0; ei < n_entries; ei++) {
+        void *md_tuple = g_sil_llvm_api.nmd_get_op(nmd, ei);
+        if (!md_tuple) continue;
+
+        uint32_t nops = *(const uint32_t *)((const uint8_t *)md_tuple + 0x08);
+        if (nops == 0U || nops > 64U) continue;
+        void *const *ops = (void *const *)((const uint8_t *)md_tuple - (size_t)nops * 8ULL);
+
+        void *filtered[64];
+        uint32_t out_n = 0U;
+        int has_eft = 0;
+        for (uint32_t j = 0; j < nops; j++) {
+            void *op = ops[j];
+            if (op && (*(const uint8_t *)op == SIL_LLVM_MD_STRING_KIND)) {
+                sil_llvm_strref_t sr = g_sil_llvm_api.mdstring_get_str(op);
+                if (sil_strref_equals(sr, "early_fragment_tests")) {
+                    has_eft = 1;
+                    continue;
+                }
+            }
+            filtered[out_n++] = op;
+        }
+        if (!has_eft) continue;
+
+        int empty_rt_tuple = 0;
+        if (nops >= 2U && ops[1] != NULL &&
+            (*(const uint8_t *)ops[1] == SIL_LLVM_MD_TUPLE_KIND)) {
+            uint32_t rt_nops = *(const uint32_t *)((const uint8_t *)ops[1] + 0x08);
+            if (rt_nops == 0U) {
+                empty_rt_tuple = 1;
+            }
+        }
+
+        int has_ag = 0;
+        if (wrote3d == 0U && empty_rt_tuple) {
+            if (has_atomic_global < 0) {
+                has_atomic_global = sil_m4_module_has_air_atomic_global_decl(mod);
+            }
+            has_ag = has_atomic_global;
+        }
+
+        if (!sil_m4_should_strip_eft(wrote3d, empty_rt_tuple, has_ag)) {
+            continue;
+        }
+
+        void *new_tuple = g_sil_llvm_api.mdtuple_get_impl(ctx, filtered, (size_t)out_n, 0U, true);
+        if (new_tuple) {
+            g_sil_llvm_api.nmd_set_op(nmd, ei, new_tuple);
+            uint64_t cnt = atomic_fetch_add_explicit(&g_sil_m4_eft_w3d_stripped_cnt, 1ULL,
+                                                     memory_order_relaxed) + 1ULL;
+            if (g_verbose || cnt <= 4ULL) {
+                fprintf(stderr,
+                        "[dx12-m4opt] stripped early_fragment_tests from %s fragment shader (#%llu)\n",
+                        wrote3d ? "write_texture_3d" : "0RT+atomic.global",
+                        (unsigned long long)cnt);
+                fflush(stderr);
+            }
+        }
+    }
+}
+
+__attribute__((visibility("default")))
+void sil_m4_post_airbuilder_convert_c(void *air_builder, uint32_t ok)
+{
+    if (!air_builder || (ok & 1U) == 0U) return;
+    if (!g_eft_w3d_enabled ||
+        !atomic_load_explicit(&g_sil_m4_eft_w3d_patched, memory_order_relaxed)) {
+        return;
+    }
+
+    void *mod = *(void *const *)((const uint8_t *)air_builder + 0xa8);
+    void *ctx = *(void *const *)((const uint8_t *)air_builder + 0xb0);
+    if (!mod || !ctx) return;
+
+    sil_m4_strip_early_fragment_tests(mod, ctx, g_tls_wrote_tex3d);
+}
+
+static int resolve_llvm_eft_api(const struct mach_header_64 *mh, intptr_t slide)
+{
+    /* Verify LLVM MDTuple internal operand layout directly from MDNode::replaceOperandWith */
+    uint64_t p_md_rep = find_macho_sym(mh, slide, "__ZN4llvm6MDNode18replaceOperandWithEjPNS_8MetadataE");
+    uint32_t w_md[2] = {0};
+    if (!p_md_rep ||
+        !safe_read(p_md_rep + 0x0cULL, w_md, sizeof(w_md)) ||
+        w_md[0] != 0xb9400808U || /* ldr w8, [x0, #0x8] */
+        w_md[1] != 0xcb080c08U) { /* sub x8, x0, x8, lsl #3 */
+        return 0;
+    }
+
+    g_sil_llvm_api.mod_get_named_md = (sil_llvm_mod_get_named_md_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm6Module16getNamedMetadataERKNS_5TwineE");
+    g_sil_llvm_api.nmd_num_ops = (sil_llvm_nmd_num_ops_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm11NamedMDNode14getNumOperandsEv");
+    g_sil_llvm_api.nmd_get_op = (sil_llvm_nmd_get_op_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm11NamedMDNode10getOperandEj");
+    g_sil_llvm_api.nmd_set_op = (sil_llvm_nmd_set_op_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZN4llvm11NamedMDNode10setOperandEjPNS_6MDNodeE");
+    g_sil_llvm_api.mdtuple_get_impl = (sil_llvm_mdtuple_get_impl_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZN4llvm7MDTuple7getImplERNS_11LLVMContextENS_8ArrayRefIPNS_8MetadataEEENS4_11StorageTypeEb");
+    g_sil_llvm_api.mdstring_get_str = (sil_llvm_mdstring_get_str_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm8MDString9getStringEv");
+    g_sil_llvm_api.val_get_name = (sil_llvm_val_get_name_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm5Value7getNameEv");
+    g_sil_llvm_api.gv_is_decl = (sil_llvm_gv_is_decl_fn)(uintptr_t)
+        find_macho_sym(mh, slide, "__ZNK4llvm11GlobalValue13isDeclarationEv");
+
+    return (g_sil_llvm_api.mod_get_named_md && g_sil_llvm_api.nmd_num_ops &&
+            g_sil_llvm_api.nmd_get_op && g_sil_llvm_api.nmd_set_op &&
+            g_sil_llvm_api.mdtuple_get_impl && g_sil_llvm_api.mdstring_get_str &&
+            g_sil_llvm_api.val_get_name && g_sil_llvm_api.gv_is_decl) ? 1 : 0;
+}
+
+static void sil_m4_isolate_eft_fail_closed_suffix(void)
+{
+    const char *sfx = getenv("DIRHELPER_USER_DIR_SUFFIX");
+    if (!sfx || !sfx[0] || strstr(sfx, ".eft1") == NULL) return;
+
+    const char kTag[] = ".eft0fb";
+    const size_t tlen = sizeof(kTag) - 1;
+    size_t slen = strlen(sfx);
+    if (slen >= tlen && memcmp(sfx + slen - tlen, kTag, tlen) == 0) {
+        return;
+    }
+    size_t keep = slen;
+    if (keep + tlen >= 240) {
+        keep = 239 - tlen;
+    }
+    char next_sfx[248];
+    memcpy(next_sfx, sfx, keep);
+    memcpy(next_sfx + keep, kTag, tlen + 1);
+    if (setenv("DIRHELPER_USER_DIR_SUFFIX", next_sfx, 1) != 0) {
+        fprintf(stderr, "[dx12-m4opt] warning: failed to append .eft0fb to DIRHELPER_USER_DIR_SUFFIX\n");
+        fflush(stderr);
+    }
+}
+
+static void try_hook_metalirconverter_eft_w3d(const struct mach_header_64 *mh, intptr_t slide)
+{
+    if (!g_eft_w3d_enabled ||
+        atomic_load_explicit(&g_eft_install_attempted, memory_order_acquire) ||
+        atomic_load_explicit(&g_sil_m4_eft_w3d_patched, memory_order_acquire)) {
+        return;
+    }
+    if (mw4_rt_flag_is_set("g_mw4_rt_eft_w3d_patched")) return;
+
+    if (!macho_uuid_matches(mh, kGptk40b4MetalIRConverterUuid)) {
+        fprintf(stderr, "[dx12-m4opt] fail-closed: libmetalirconverter LC_UUID mismatch (Fix A disabled)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    if (!resolve_llvm_eft_api(mh, slide)) {
+        fprintf(stderr, "[dx12-m4opt] fail-closed: libmetalirconverter LLVM metadata API/layout mismatch (Fix A disabled)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    uint64_t p_d2a_conv = find_macho_sym(mh, slide, kDxil2AirConvertSym);
+    uint64_t p_ab_conv  = find_macho_sym(mh, slide, kAirBuilderConvertSym);
+    uint64_t p_ab_c1    = find_macho_sym(mh, slide, kDxilAirBuilderC1Sym);
+    uint64_t p_twc      = find_macho_sym(mh, slide, kTexWriteCoreSym);
+
+    /* Verify AIRBuilder::convert Module/FunctionList (+0x60..+0x68, +0xb4, +0xc0) and DXILAIRBuilder::C1 (+0xa8/+0xb0) */
+    uint32_t w_ab_mod[3] = {0}, w_ab_next = 0, w_ab_fn = 0, w_ab_ctor = 0;
+    if (!p_d2a_conv || !p_ab_conv || !p_ab_c1 || !p_twc ||
+        !safe_read(p_ab_conv + 0x60ULL, w_ab_mod, sizeof(w_ab_mod)) ||
+        w_ab_mod[0] != 0xf9405408U || /* ldr x8, [x0, #0xa8] */
+        w_ab_mod[1] != 0x91006116U || /* add x22, x8, #0x18 */
+        w_ab_mod[2] != 0xf9401117U || /* ldr x23, [x8, #0x20] */
+        !safe_read(p_ab_conv + 0xb4ULL, &w_ab_next, 4) || w_ab_next != 0xf94006f7U || /* ldr x23, [x23, #0x8] */
+        !safe_read(p_ab_conv + 0xc0ULL, &w_ab_fn, 4) || w_ab_fn != 0xd100e2f5U ||     /* sub x21, x23, #0x38 */
+        !safe_read(p_ab_c1 + 0xa8ULL, &w_ab_ctor, 4) || w_ab_ctor != 0xa90a8402U) {   /* stp x2, x1, [x0, #0xa8] */
+        fprintf(stderr, "[dx12-m4opt] fail-closed: libmetalirconverter AIRBuilder layout mismatch (Fix A disabled)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    /* Verify patchTextureWriteCore TexWriteInfo->Resource (+0x58) and ResourceKind (+0x64) layout */
+    uint32_t w_res = 0, w_kind = 0, w_cmp = 0;
+    if (!safe_read(p_twc + 0x48ULL, &w_res, 4) || w_res != 0xf9402cb9U || /* ldr x25, [x5, #0x58] */
+        !safe_read(p_twc + 0xf0ULL, &w_kind, 4) || w_kind != 0x38464f73U || /* ldrb w19, [x27, #0x64]! */
+        !safe_read(p_twc + 0x110ULL, &w_cmp, 4) || w_cmp != 0x71002a7fU) { /* cmp w19, #0xa */
+        fprintf(stderr, "[dx12-m4opt] fail-closed: libmetalirconverter patchTextureWriteCore layout mismatch (Fix A disabled)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    /* Preflight ALL 3 detour prologues BEFORE writing a single executable byte */
+    if (!preflight_static_detour6(p_d2a_conv, kExpectedDxil2AirConvertPrologue) ||
+        !preflight_static_detour6(p_ab_conv, kExpectedAirBuilderConvertPrologue) ||
+        !preflight_static_detour6(p_twc, kExpectedTexWriteCorePrologue)) {
+        fprintf(stderr, "[dx12-m4opt] fail-closed: libmetalirconverter detour prologue mismatch (Fix A disabled)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    /* Atomic 3-detour install with full rollback of detours 0..N-1 on any partial failure */
+    if (!install_static_detour6(p_d2a_conv, kExpectedDxil2AirConvertPrologue,
+                                sil_m4_dxil2air_convert_tramp,
+                                &g_sil_m4_dxil2air_convert_resume)) {
+        fprintf(stderr, "[dx12-m4opt] fail-closed: libmetalirconverter DXIL2AIR::convert detour write failed\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+    if (!install_static_detour6(p_ab_conv, kExpectedAirBuilderConvertPrologue,
+                                sil_m4_airbuilder_convert_tramp,
+                                &g_sil_m4_airbuilder_convert_resume)) {
+        if (!rollback_static_detour6(p_d2a_conv, kExpectedDxil2AirConvertPrologue,
+                                     &g_sil_m4_dxil2air_convert_resume)) {
+            fprintf(stderr, "[dx12-m4opt] FATAL: failed to roll back DXIL2AIR::convert detour; aborting\n");
+            fflush(stderr);
+            abort();
+        }
+        fprintf(stderr, "[dx12-m4opt] fail-closed: libmetalirconverter AIRBuilder::convert detour write failed (rolled back)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+    if (!install_static_detour6(p_twc, kExpectedTexWriteCorePrologue,
+                                sil_m4_tex_write_core_tramp,
+                                &g_sil_m4_tex_write_resume)) {
+        int rb1 = rollback_static_detour6(p_ab_conv, kExpectedAirBuilderConvertPrologue,
+                                          &g_sil_m4_airbuilder_convert_resume);
+        int rb2 = rollback_static_detour6(p_d2a_conv, kExpectedDxil2AirConvertPrologue,
+                                          &g_sil_m4_dxil2air_convert_resume);
+        if (!rb1 || !rb2) {
+            fprintf(stderr, "[dx12-m4opt] FATAL: failed to roll back libmetalirconverter detours; aborting\n");
+            fflush(stderr);
+            abort();
+        }
+        fprintf(stderr, "[dx12-m4opt] fail-closed: libmetalirconverter patchTextureWriteCore detour write failed (rolled back)\n");
+        fflush(stderr);
+        goto fail_closed;
+    }
+
+    atomic_store_explicit(&g_sil_m4_eft_w3d_patched, 1, memory_order_release);
+    atomic_store_explicit(&g_eft_install_attempted, 1, memory_order_release);
+    fprintf(stderr, "[dx12-m4opt] guarded early_fragment_tests+write_texture_3d (libmetalirconverter)\n");
+    fflush(stderr);
+    return;
+
+fail_closed:
+    sil_m4_isolate_eft_fail_closed_suffix();
+    atomic_store_explicit(&g_eft_install_attempted, 1, memory_order_release);
+}
+
+/* =========================================================================
  * dyld Image Callback & Constructor
  * ========================================================================= */
 
@@ -1573,6 +2305,25 @@ static void on_image_added(const struct mach_header *mh, intptr_t slide)
         try_hook_d3dmetal_vram_budget(mh64, slide);
     }
 
+    /* Hook 6: D3DMetal D3D12Device::CheckFeatureSupport real MTLDevice caps guard */
+    if (g_cap_fix_enabled &&
+        !atomic_load_explicit(&g_cfs_install_attempted, memory_order_acquire) &&
+        !atomic_load_explicit(&g_sil_m4_cfs_patched, memory_order_acquire) &&
+        strcasestr(fname, "D3DMetal.framework") &&
+        !strcasestr(fname, "libmetalirconverter") &&
+        !strcasestr(fname, "libdxcompiler") &&
+        !strcasestr(fname, "libdxilconv") &&
+        !strcasestr(fname, "libdxccontainer")) {
+        try_hook_d3dmetal_cfs(mh64, slide);
+    }
+
+    /* Hook 7: libmetalirconverter early_fragment_tests + write_texture_3d guard (Fix A) */
+    if (g_eft_w3d_enabled &&
+        !atomic_load_explicit(&g_eft_install_attempted, memory_order_acquire) &&
+        strcasestr(fname, "libmetalirconverter.dylib")) {
+        try_hook_metalirconverter_eft_w3d(mh64, slide);
+    }
+
     /* Hook 3: winemac.so */
     if (g_sil_m4_wm_flush_enabled &&
         !atomic_load_explicit(&g_sil_m4_wm_flush_patched, memory_order_acquire) &&
@@ -1599,174 +2350,214 @@ static void on_image_added(const struct mach_header *mh, intptr_t slide)
 __attribute__((constructor))
 static void dx12_metal4_opt_init(void)
 {
-    if (env_is_zero("SIL_METAL4_OPT")) return;
-
-    sil_target_kind_t target = detect_target_process();
+    int mw19_exe_optin = 0;
+    sil_target_kind_t target = detect_target_process(&mw19_exe_optin);
     if (target == SIL_TARGET_NONE) return;
 
-    if (target == SIL_TARGET_BO7 && env_is_zero("BO7_METAL4_OPT")) return;
-    if (target == SIL_TARGET_BO6 && env_is_zero("BO6_METAL4_OPT")) return;
-    if (target == SIL_TARGET_COLDWAR && env_is_zero("COLDWAR_METAL4_OPT")) return;
-    if (target == SIL_TARGET_MWII && env_is_zero("MWII_METAL4_OPT")) return;
-    if (target == SIL_TARGET_MWIII && env_is_zero("MWIII_METAL4_OPT")) return;
-    if (target == SIL_TARGET_MW19) {
-        const char *app = getenv("SIL_REFLEX_APP");
-        if (app && strcasecmp(app, "iw8mod") == 0) {
-            if (env_is_zero("IW8MOD_METAL4_OPT")) return;
-        } else if (app && strcasecmp(app, "mw19") == 0) {
-            if (env_is_zero("MW19_METAL4_OPT")) return;
-        } else {
-            if (env_is_zero("IW8MOD_METAL4_OPT") || env_is_zero("MW19_METAL4_OPT")) return;
-        }
-    }
-
+    int mw19_m4opt_off    = 0;
     int mw19_stage_bc_off = 0;
+    int mw19_cap_fix_off  = 0;
+    int mw19_eft_w3d_off  = 0;
     if (target == SIL_TARGET_MW19) {
         const char *app = getenv("SIL_REFLEX_APP");
         if (app && strcasecmp(app, "iw8mod") == 0) {
+            mw19_m4opt_off    = env_is_zero("IW8MOD_METAL4_OPT") || !mw19_exe_optin;
             mw19_stage_bc_off = env_is_zero("IW8MOD_STAGE_BC");
+            mw19_cap_fix_off  = env_is_zero("IW8MOD_CAP_FIX");
+            mw19_eft_w3d_off  = env_is_zero("IW8MOD_EFT_W3D_FIX");
         } else if (app && strcasecmp(app, "mw19") == 0) {
+            mw19_m4opt_off    = env_is_zero("MW19_METAL4_OPT") || !mw19_exe_optin;
             mw19_stage_bc_off = env_is_zero("MW19_STAGE_BC");
+            mw19_cap_fix_off  = env_is_zero("MW19_CAP_FIX");
+            mw19_eft_w3d_off  = env_is_zero("MW19_EFT_W3D_FIX");
         } else {
+            mw19_m4opt_off    = env_is_zero("IW8MOD_METAL4_OPT") || env_is_zero("MW19_METAL4_OPT") || !mw19_exe_optin;
             mw19_stage_bc_off = env_is_zero("IW8MOD_STAGE_BC") || env_is_zero("MW19_STAGE_BC");
+            mw19_cap_fix_off  = env_is_zero("IW8MOD_CAP_FIX") || env_is_zero("MW19_CAP_FIX");
+            mw19_eft_w3d_off  = env_is_zero("IW8MOD_EFT_W3D_FIX") || env_is_zero("MW19_EFT_W3D_FIX");
         }
     }
-    int title_stage_bc_off =
-        (target == SIL_TARGET_BO7     && env_is_zero("BO7_STAGE_BC")) ||
-        (target == SIL_TARGET_BO6     && env_is_zero("BO6_STAGE_BC")) ||
-        (target == SIL_TARGET_COLDWAR && env_is_zero("COLDWAR_STAGE_BC")) ||
-        (target == SIL_TARGET_MWII    && env_is_zero("MWII_STAGE_BC")) ||
-        (target == SIL_TARGET_MWIII   && env_is_zero("MWIII_STAGE_BC")) ||
-        mw19_stage_bc_off;
 
-    g_bc_mask_enabled = !env_is_zero("SIL_STAGE_BC") &&
-                        !title_stage_bc_off &&
-                        !env_is_zero("D3DM_BOUNDS_CHECK");
+    int title_m4opt_off =
+        (target == SIL_TARGET_BO7      && env_is_zero("BO7_METAL4_OPT")) ||
+        (target == SIL_TARGET_BO6      && env_is_zero("BO6_METAL4_OPT")) ||
+        (target == SIL_TARGET_COLDWAR  && env_is_zero("COLDWAR_METAL4_OPT")) ||
+        (target == SIL_TARGET_MWII     && env_is_zero("MWII_METAL4_OPT")) ||
+        (target == SIL_TARGET_MWIII    && env_is_zero("MWIII_METAL4_OPT")) ||
+        (target == SIL_TARGET_VANGUARD && env_is_zero("VANGUARD_METAL4_OPT")) ||
+        mw19_m4opt_off;
+    int m4opt_off = env_is_zero("SIL_METAL4_OPT") || title_m4opt_off;
 
-    /* Hooks 3 & 4 (winemac.so AB-BA + ntdll.so SIGUSR1) default ON for BO7/MWII/MWIII(standalone)/opt-in/test,
-       and auto-disabled for BO6/Cold War/MW19 or whenever libbo6-crossarch-arm64.dylib is co-loaded
-       (single-owner isolation, preventing load-order conflicts if inserted ahead of that shim). */
-    int bo6_owns = bo6_ca_shim_owns_wine_guards(target);
-    int default_wine_guards = (!bo6_owns &&
-                               (target == SIL_TARGET_BO7 ||
-                                target == SIL_TARGET_MWII ||
-                                target == SIL_TARGET_MWIII ||
-                                target == SIL_TARGET_OPTIN ||
-                                target == SIL_TARGET_TEST)) ? 1 : 0;
-    int ov_wm  = parse_opt_bool_env("SIL_SURFACE_FLUSH_GUARD");
-    int ov_sig = parse_opt_bool_env("SIL_SIGUSR1_GUARD");
-    g_wm_flush_explicit = (ov_wm >= 0) ? 1 : 0;
-    g_sigusr1_explicit  = (ov_sig >= 0) ? 1 : 0;
-    g_sil_m4_wm_flush_enabled = (ov_wm  >= 0) ? ov_wm  : default_wine_guards;
-    g_sil_m4_sigusr1_enabled  = (ov_sig >= 0) ? ov_sig : default_wine_guards;
+    int title_cap_fix_off =
+        (target == SIL_TARGET_BO7      && env_is_zero("BO7_CAP_FIX")) ||
+        (target == SIL_TARGET_BO6      && env_is_zero("BO6_CAP_FIX")) ||
+        (target == SIL_TARGET_COLDWAR  && (env_is_zero("COLDWAR_CAP_FIX") || env_is_zero("CW_CAP_FIX"))) ||
+        (target == SIL_TARGET_MWII     && env_is_zero("MWII_CAP_FIX")) ||
+        (target == SIL_TARGET_MWIII    && env_is_zero("MWIII_CAP_FIX")) ||
+        (target == SIL_TARGET_VANGUARD && env_is_zero("VANGUARD_CAP_FIX")) ||
+        mw19_cap_fix_off;
+
+    int title_eft_w3d_off =
+        (target == SIL_TARGET_BO7      && env_is_zero("BO7_EFT_W3D_FIX")) ||
+        (target == SIL_TARGET_BO6      && env_is_zero("BO6_EFT_W3D_FIX")) ||
+        (target == SIL_TARGET_COLDWAR  && (env_is_zero("COLDWAR_EFT_W3D_FIX") || env_is_zero("CW_EFT_W3D_FIX"))) ||
+        (target == SIL_TARGET_MWII     && env_is_zero("MWII_EFT_W3D_FIX")) ||
+        (target == SIL_TARGET_MWIII    && env_is_zero("MWIII_EFT_W3D_FIX")) ||
+        (target == SIL_TARGET_VANGUARD && env_is_zero("VANGUARD_EFT_W3D_FIX")) ||
+        mw19_eft_w3d_off;
+
+    /* Hook 6 (CheckFeatureSupport real MTLDevice caps) & Hook 7 (early_fragment_tests +
+     * write_texture_3d): both default 0 when unset and activate ONLY when explicitly
+     * set to 1 (and not disabled by per-title opt-out), staying independent of
+     * SIL_METAL4_OPT=0 / <TITLE>_METAL4_OPT=0 (which disable Hooks 1-5 only). */
+    g_cap_fix_enabled = env_is_one("SIL_CAP_FIX") && !title_cap_fix_off;
+    g_eft_w3d_enabled = env_is_one("SIL_EFT_W3D_FIX") && !title_eft_w3d_off;
 
     g_verbose = env_is_one("SIL_METAL4_OPT_VERBOSE") || env_is_one("SIL_BC_STAGE_VERBOSE");
 
-    const char *nan_env = getenv("SIL_SAMPLE_NAN_STAGE_MASK");
-    if (nan_env && nan_env[0]) {
-        g_sil_m4_sample_nan_mask = parse_stage_mask(nan_env,
-                                                    SIL_BC_STAGE_MASK_ALL,
-                                                    SIL_BC_STAGE_MASK_ALL);
-        g_sil_m4_sample_nan_active = 1;
-    }
+    if (!m4opt_off) {
+        int title_stage_bc_off =
+            (target == SIL_TARGET_BO7      && env_is_zero("BO7_STAGE_BC")) ||
+            (target == SIL_TARGET_BO6      && env_is_zero("BO6_STAGE_BC")) ||
+            (target == SIL_TARGET_COLDWAR  && env_is_zero("COLDWAR_STAGE_BC")) ||
+            (target == SIL_TARGET_MWII     && env_is_zero("MWII_STAGE_BC")) ||
+            (target == SIL_TARGET_MWIII    && env_is_zero("MWIII_STAGE_BC")) ||
+            (target == SIL_TARGET_VANGUARD && env_is_zero("VANGUARD_STAGE_BC")) ||
+            mw19_stage_bc_off;
 
-    g_sil_m4_ir_unaligned_typed = parse_opt_bool_env("SIL_IR_UNALIGNED_TYPED");
-    g_sil_m4_ir_reduce_sincos   = parse_opt_bool_env("SIL_IR_REDUCE_SINCOS");
-    g_sil_m4_ir_float_to_unorm  = parse_opt_bool_env("SIL_IR_FLOAT_TO_UNORM");
-    g_sil_m4_ir_flush_frag_nan  = parse_opt_bool_env("SIL_IR_FLUSH_FRAG_NAN");
-    const char *coh_env = getenv("SIL_IR_COHERENT_MASK");
-    if (coh_env && coh_env[0]) {
-        g_sil_m4_ir_coherent_mask = parse_stage_mask(coh_env,
-                                                     SIL_BC_STAGE_MASK_ALL,
-                                                     SIL_BC_STAGE_MASK_ALL);
-        g_sil_m4_ir_coherent_active = 1;
-    }
+        g_bc_mask_enabled = !env_is_zero("SIL_STAGE_BC") &&
+                            !title_stage_bc_off &&
+                            !env_is_zero("D3DM_BOUNDS_CHECK");
 
-    g_sil_m4_compat_clear_mask = parse_opt_compat_clear_env("SIL_IR_COMPAT_CLEAR_MASK");
-    if (g_sil_m4_compat_clear_mask != 0U) {
-        const char *cms_env = getenv("SIL_IR_COMPAT_STAGE_MASK");
-        g_sil_m4_compat_stage_mask = parse_stage_mask(cms_env,
-                                                      SIL_BC_STAGE_MASK_ALL,
-                                                      SIL_BC_STAGE_MASK_ALL);
-    }
+        /* Hooks 3 & 4 (winemac.so AB-BA + ntdll.so SIGUSR1) default ON for BO7/MWII/MWIII/Vanguard(standalone)/opt-in/test,
+           and auto-disabled for BO6/Cold War/MW19 or whenever libbo6-crossarch-arm64.dylib is co-loaded
+           (single-owner isolation, preventing load-order conflicts if inserted ahead of that shim). */
+        int bo6_owns = bo6_ca_shim_owns_wine_guards(target);
+        int default_wine_guards = (!bo6_owns &&
+                                   (target == SIL_TARGET_BO7 ||
+                                    target == SIL_TARGET_MWII ||
+                                    target == SIL_TARGET_MWIII ||
+                                    target == SIL_TARGET_VANGUARD ||
+                                    target == SIL_TARGET_OPTIN ||
+                                    target == SIL_TARGET_TEST)) ? 1 : 0;
+        int ov_wm  = parse_opt_bool_env("SIL_SURFACE_FLUSH_GUARD");
+        int ov_sig = parse_opt_bool_env("SIL_SIGUSR1_GUARD");
+        g_wm_flush_explicit = (ov_wm >= 0) ? 1 : 0;
+        g_sigusr1_explicit  = (ov_sig >= 0) ? 1 : 0;
+        g_sil_m4_wm_flush_enabled = (ov_wm  >= 0) ? ov_wm  : default_wine_guards;
+        g_sil_m4_sigusr1_enabled  = (ov_sig >= 0) ? ov_sig : default_wine_guards;
 
-    g_sil_m4_reactive_mode = parse_opt_reactive_mode_env("SIL_MTLFX_REACTIVE_MODE");
+        const char *nan_env = getenv("SIL_SAMPLE_NAN_STAGE_MASK");
+        if (nan_env && nan_env[0]) {
+            g_sil_m4_sample_nan_mask = parse_stage_mask(nan_env,
+                                                        SIL_BC_STAGE_MASK_ALL,
+                                                        SIL_BC_STAGE_MASK_ALL);
+            g_sil_m4_sample_nan_active = 1;
+        }
 
-    /* Hook 5: Dynamic DXGI/NVAPI VRAM budget cap (opt-in via SIL_VRAM_BUDGET_MB;
-       unset or 0 leaves Hook 5 completely unarmed). */
-    const char *vram_env = getenv("SIL_VRAM_BUDGET_MB");
-    if (!vram_env || !vram_env[0]) {
-        if (target == SIL_TARGET_BO7)          vram_env = getenv("BO7_VRAM_BUDGET_MB");
-        else if (target == SIL_TARGET_BO6)     vram_env = getenv("BO6_VRAM_BUDGET_MB");
-        else if (target == SIL_TARGET_MWII)    vram_env = getenv("MWII_VRAM_BUDGET_MB");
-        else if (target == SIL_TARGET_MWIII)   vram_env = getenv("MWIII_VRAM_BUDGET_MB");
-        else if (target == SIL_TARGET_COLDWAR) {
-            vram_env = getenv("COLDWAR_VRAM_BUDGET_MB");
-            if (!vram_env || !vram_env[0]) vram_env = getenv("CW_VRAM_BUDGET_MB");
-        } else if (target == SIL_TARGET_MW19) {
-            const char *app = getenv("SIL_REFLEX_APP");
-            if (app && strcasecmp(app, "iw8mod") == 0) {
-                vram_env = getenv("IW8MOD_VRAM_BUDGET_MB");
-            } else if (app && strcasecmp(app, "mw19") == 0) {
-                vram_env = getenv("MW19_VRAM_BUDGET_MB");
-            } else {
-                vram_env = getenv("IW8MOD_VRAM_BUDGET_MB");
-                if (!vram_env || !vram_env[0]) vram_env = getenv("MW19_VRAM_BUDGET_MB");
+        g_sil_m4_ir_unaligned_typed = parse_opt_bool_env("SIL_IR_UNALIGNED_TYPED");
+        g_sil_m4_ir_reduce_sincos   = parse_opt_bool_env("SIL_IR_REDUCE_SINCOS");
+        g_sil_m4_ir_float_to_unorm  = parse_opt_bool_env("SIL_IR_FLOAT_TO_UNORM");
+        g_sil_m4_ir_flush_frag_nan  = parse_opt_bool_env("SIL_IR_FLUSH_FRAG_NAN");
+        const char *coh_env = getenv("SIL_IR_COHERENT_MASK");
+        if (coh_env && coh_env[0]) {
+            g_sil_m4_ir_coherent_mask = parse_stage_mask(coh_env,
+                                                         SIL_BC_STAGE_MASK_ALL,
+                                                         SIL_BC_STAGE_MASK_ALL);
+            g_sil_m4_ir_coherent_active = 1;
+        }
+
+        g_sil_m4_compat_clear_mask = parse_opt_compat_clear_env("SIL_IR_COMPAT_CLEAR_MASK");
+        if (g_sil_m4_compat_clear_mask != 0U) {
+            const char *cms_env = getenv("SIL_IR_COMPAT_STAGE_MASK");
+            g_sil_m4_compat_stage_mask = parse_stage_mask(cms_env,
+                                                          SIL_BC_STAGE_MASK_ALL,
+                                                          SIL_BC_STAGE_MASK_ALL);
+        }
+
+        g_sil_m4_reactive_mode = parse_opt_reactive_mode_env("SIL_MTLFX_REACTIVE_MODE");
+
+        /* Hook 5: Dynamic DXGI/NVAPI VRAM budget cap (opt-in via SIL_VRAM_BUDGET_MB;
+           unset or 0 leaves Hook 5 completely unarmed). */
+        const char *vram_env = getenv("SIL_VRAM_BUDGET_MB");
+        if (!vram_env || !vram_env[0]) {
+            if (target == SIL_TARGET_BO7)           vram_env = getenv("BO7_VRAM_BUDGET_MB");
+            else if (target == SIL_TARGET_BO6)      vram_env = getenv("BO6_VRAM_BUDGET_MB");
+            else if (target == SIL_TARGET_MWII)     vram_env = getenv("MWII_VRAM_BUDGET_MB");
+            else if (target == SIL_TARGET_MWIII)    vram_env = getenv("MWIII_VRAM_BUDGET_MB");
+            else if (target == SIL_TARGET_VANGUARD) vram_env = getenv("VANGUARD_VRAM_BUDGET_MB");
+            else if (target == SIL_TARGET_COLDWAR) {
+                vram_env = getenv("COLDWAR_VRAM_BUDGET_MB");
+                if (!vram_env || !vram_env[0]) vram_env = getenv("CW_VRAM_BUDGET_MB");
+            } else if (target == SIL_TARGET_MW19) {
+                const char *app = getenv("SIL_REFLEX_APP");
+                if (app && strcasecmp(app, "iw8mod") == 0) {
+                    vram_env = getenv("IW8MOD_VRAM_BUDGET_MB");
+                } else if (app && strcasecmp(app, "mw19") == 0) {
+                    vram_env = getenv("MW19_VRAM_BUDGET_MB");
+                } else {
+                    vram_env = getenv("IW8MOD_VRAM_BUDGET_MB");
+                    if (!vram_env || !vram_env[0]) vram_env = getenv("MW19_VRAM_BUDGET_MB");
+                }
             }
         }
-    }
-    uint64_t vram_mb = parse_u64_range_str(vram_env, SIL_VRAM_BUDGET_MIN_MB, SIL_VRAM_BUDGET_MAX_MB);
-    if (vram_mb > 0) {
-        g_sil_m4_vram_budget_bytes = vram_mb << 20;
-        uint64_t shared_mb = parse_u64_range_str(getenv("SIL_VRAM_SHARED_MB"),
-                                                 SIL_VRAM_SHARED_MIN_MB, SIL_VRAM_SHARED_MAX_MB);
-        if (shared_mb == 0) {
-            shared_mb = vram_mb / 3ULL;
-            if (shared_mb < 1024ULL) shared_mb = 1024ULL;
-            if (shared_mb > 2048ULL) shared_mb = 2048ULL;
+        uint64_t vram_mb = parse_u64_range_str(vram_env, SIL_VRAM_BUDGET_MIN_MB, SIL_VRAM_BUDGET_MAX_MB);
+        if (vram_mb > 0) {
+            g_sil_m4_vram_budget_bytes = vram_mb << 20;
+            uint64_t shared_mb = parse_u64_range_str(getenv("SIL_VRAM_SHARED_MB"),
+                                                     SIL_VRAM_SHARED_MIN_MB, SIL_VRAM_SHARED_MAX_MB);
+            if (shared_mb == 0) {
+                shared_mb = vram_mb / 3ULL;
+                if (shared_mb < 1024ULL) shared_mb = 1024ULL;
+                if (shared_mb > 2048ULL) shared_mb = 2048ULL;
+            }
+            if (shared_mb > vram_mb) shared_mb = vram_mb;
+            g_sil_m4_vram_shared_bytes = shared_mb << 20;
         }
-        if (shared_mb > vram_mb) shared_mb = vram_mb;
-        g_sil_m4_vram_shared_bytes = shared_mb << 20;
-    }
 
-    int any_extra_ir = g_sil_m4_sample_nan_active ||
-                       (g_sil_m4_ir_unaligned_typed >= 0) ||
-                       (g_sil_m4_ir_reduce_sincos >= 0) ||
-                       (g_sil_m4_ir_float_to_unorm >= 0) ||
-                       (g_sil_m4_ir_flush_frag_nan >= 0) ||
-                       g_sil_m4_ir_coherent_active ||
-                       (g_sil_m4_compat_clear_mask != 0U);
-    g_stage_bc_enabled = g_bc_mask_enabled || any_extra_ir;
+        int any_extra_ir = g_sil_m4_sample_nan_active ||
+                           (g_sil_m4_ir_unaligned_typed >= 0) ||
+                           (g_sil_m4_ir_reduce_sincos >= 0) ||
+                           (g_sil_m4_ir_float_to_unorm >= 0) ||
+                           (g_sil_m4_ir_flush_frag_nan >= 0) ||
+                           g_sil_m4_ir_coherent_active ||
+                           (g_sil_m4_compat_clear_mask != 0U);
+        g_stage_bc_enabled = g_bc_mask_enabled || any_extra_ir;
+    } else {
+        g_bc_mask_enabled  = 0;
+        g_stage_bc_enabled = 0;
+    }
 
     int any_hook = g_stage_bc_enabled || (g_sil_m4_reactive_mode >= 0) ||
                    (g_sil_m4_vram_budget_bytes > 0) ||
-                   g_sil_m4_wm_flush_enabled || g_sil_m4_sigusr1_enabled;
+                   g_sil_m4_wm_flush_enabled || g_sil_m4_sigusr1_enabled ||
+                   g_cap_fix_enabled || g_eft_w3d_enabled;
     if (!any_hook) return;
 
-    const char *bc_env = getenv("SIL_BC_STAGE_MASK");
-    if (!bc_env || !bc_env[0]) {
-        if (target == SIL_TARGET_BO7)          bc_env = getenv("BO7_BC_STAGE_MASK");
-        else if (target == SIL_TARGET_BO6)     bc_env = getenv("BO6_BC_STAGE_MASK");
-        else if (target == SIL_TARGET_MWII)    bc_env = getenv("MWII_BC_STAGE_MASK");
-        else if (target == SIL_TARGET_MWIII)   bc_env = getenv("MWIII_BC_STAGE_MASK");
-        else if (target == SIL_TARGET_COLDWAR) bc_env = getenv("COLDWAR_BC_STAGE_MASK");
-        else if (target == SIL_TARGET_MW19) {
-            const char *app = getenv("SIL_REFLEX_APP");
-            if (app && strcasecmp(app, "iw8mod") == 0) {
-                bc_env = getenv("IW8MOD_BC_STAGE_MASK");
-            } else if (app && strcasecmp(app, "mw19") == 0) {
-                bc_env = getenv("MW19_BC_STAGE_MASK");
-            } else {
-                bc_env = getenv("IW8MOD_BC_STAGE_MASK");
-                if (!bc_env || !bc_env[0]) bc_env = getenv("MW19_BC_STAGE_MASK");
+    if (g_stage_bc_enabled) {
+        const char *bc_env = getenv("SIL_BC_STAGE_MASK");
+        if (!bc_env || !bc_env[0]) {
+            if (target == SIL_TARGET_BO7)           bc_env = getenv("BO7_BC_STAGE_MASK");
+            else if (target == SIL_TARGET_BO6)      bc_env = getenv("BO6_BC_STAGE_MASK");
+            else if (target == SIL_TARGET_MWII)     bc_env = getenv("MWII_BC_STAGE_MASK");
+            else if (target == SIL_TARGET_MWIII)    bc_env = getenv("MWIII_BC_STAGE_MASK");
+            else if (target == SIL_TARGET_VANGUARD) bc_env = getenv("VANGUARD_BC_STAGE_MASK");
+            else if (target == SIL_TARGET_COLDWAR)  bc_env = getenv("COLDWAR_BC_STAGE_MASK");
+            else if (target == SIL_TARGET_MW19) {
+                const char *app = getenv("SIL_REFLEX_APP");
+                if (app && strcasecmp(app, "iw8mod") == 0) {
+                    bc_env = getenv("IW8MOD_BC_STAGE_MASK");
+                } else if (app && strcasecmp(app, "mw19") == 0) {
+                    bc_env = getenv("MW19_BC_STAGE_MASK");
+                } else {
+                    bc_env = getenv("IW8MOD_BC_STAGE_MASK");
+                    if (!bc_env || !bc_env[0]) bc_env = getenv("MW19_BC_STAGE_MASK");
+                }
             }
         }
-    }
-    g_sil_m4_stage_bc_mask = parse_stage_mask(bc_env,
-                                              SIL_BC_STAGE_MASK_COMPUTE_ONLY,
-                                              SIL_BC_STAGE_MASK_ALL);
-
-    if (g_stage_bc_enabled) {
+        g_sil_m4_stage_bc_mask = parse_stage_mask(bc_env,
+                                                  SIL_BC_STAGE_MASK_COMPUTE_ONLY,
+                                                  SIL_BC_STAGE_MASK_ALL);
         atexit(log_stage_summary_atexit);
     }
     _dyld_register_func_for_add_image(on_image_added);

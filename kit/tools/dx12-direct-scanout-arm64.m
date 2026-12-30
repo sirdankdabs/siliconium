@@ -33,6 +33,12 @@
  *      NSApplicationPresentationDefault on resign-active, miniaturize, close,
  *      and terminate.
  *
+ *   4. Metal 4 command queue residency set nil-guard (macOS 26/27):
+ *      Guards IOGPUMetal4CommandQueue (and live concrete MTL4CommandQueue)
+ *      addResidencySet: / addResidencySets:count: (and remove variants)
+ *      against nil residency sets during PresentMTL4 display / Cmd+Tab /
+ *      clamshell transitions. Clean no-op on macOS 15 without Metal 4.
+ *
  * Opt-outs:
  *   SIL_DIRECT_SCANOUT=0           Master kill switch (0-byte stderr no-op)
  *   <TITLE>_DIRECT_SCANOUT=0       Per-title kill switch (BO6, BO7, COLDWAR,
@@ -40,6 +46,7 @@
  *   SIL_DIRECT_SCANOUT_BGRA8=0     Disable SDR 10-bit -> BGRA8 promotion
  *   <TITLE>_DIRECT_SCANOUT_BGRA8=0 Per-title SDR promotion opt-out
  *   SIL_DX12_FG_FOCUS_RECOVERY=0   Disable MetalFX focus-return history reset
+ *   SIL_MTL4_RESIDENCY_NIL_GUARD=0 Disable Metal 4 nil residencySet guard
  *   SIL_DIRECT_SCANOUT_LOG=1       Verbose [dx12-ds] diagnostic logging
  *   MWIII_DIRECT_SCANOUT_DEBUG=1   MWIII verbose [dx12-ds] diagnostic logging
  *   SIL_DIRECT_SCANOUT_EXE=<csv>   Optional custom exe leaf allowlist (testing)
@@ -1179,6 +1186,221 @@ static void install_menubar_main_thread_guard(void)
                                   (IMP)dx12_ds_menubar_did_layout, &g_ds_orig_menubar_did_layout);
 }
 
+/* Metal 4 command queue residency set nil-guard.
+ * Adapted from passs0/bottle-utility commit 1210d9a4 (Sources/ClamshellFix.m,
+ * MIT License): prevents macOS 26/27 Metal 4 NSInvalidArgumentException /
+ * MTLReportFailure aborts when PresentMTL4 display, Cmd+Tab, or clamshell
+ * transitions pass a nil MTLResidencySet to addResidencySet: or
+ * addResidencySets:count: (and removeResidencySet: / removeResidencySets:count:).
+ * Opt-out: SIL_MTL4_RESIDENCY_NIL_GUARD=0. No-op on macOS 15 without Metal 4. */
+typedef id (*dx12_new_mtl4_queue_fn)(id, SEL) NS_RETURNS_RETAINED;
+
+static IMP g_mtl4_orig_iogpu_add_res = NULL;
+static IMP g_mtl4_orig_iogpu_add_res_arr = NULL;
+static IMP g_mtl4_orig_iogpu_rem_res = NULL;
+static IMP g_mtl4_orig_iogpu_rem_res_arr = NULL;
+static IMP g_mtl4_orig_live_add_res = NULL;
+static IMP g_mtl4_orig_live_add_res_arr = NULL;
+static IMP g_mtl4_orig_live_rem_res = NULL;
+static IMP g_mtl4_orig_live_rem_res_arr = NULL;
+static atomic_int g_mtl4_nil_res_logged = 0;
+
+static void dx12_log_mtl4_nil_suppressed(id self, SEL _cmd)
+{
+    if (!atomic_exchange_explicit(&g_mtl4_nil_res_logged, 1, memory_order_acq_rel) ||
+        g_ds_log_enabled) {
+        fprintf(stderr, "[dx12-ds] suppressed nil residencySet in -[%s %s]\n",
+                self ? class_getName(object_getClass(self)) : "MTL4CommandQueue",
+                sel_getName(_cmd));
+        fflush(stderr);
+    }
+}
+
+static void dx12_mtl4_guard_single_res(id self, SEL _cmd, id residencySet, IMP orig)
+{
+    if (residencySet == nil) {
+        dx12_log_mtl4_nil_suppressed(self, _cmd);
+        return;
+    }
+    if (!orig) return;
+    ((void (*)(id, SEL, id))orig)(self, _cmd, residencySet);
+}
+
+static void dx12_mtl4_guard_array_res(id self, SEL _cmd,
+                                      const __unsafe_unretained id *residencySets,
+                                      NSUInteger count, IMP orig)
+{
+    if (!orig || count == 0) return;
+    if (!residencySets) {
+        dx12_log_mtl4_nil_suppressed(self, _cmd);
+        return;
+    }
+    BOOL hasNil = NO;
+    for (NSUInteger i = 0; i < count; i++) {
+        if (residencySets[i] == nil) {
+            hasNil = YES;
+            break;
+        }
+    }
+    if (!hasNil) {
+        ((void (*)(id, SEL, const __unsafe_unretained id *, NSUInteger))orig)(
+            self, _cmd, residencySets, count);
+        return;
+    }
+    dx12_log_mtl4_nil_suppressed(self, _cmd);
+    __unsafe_unretained id stackBuf[64];
+    __unsafe_unretained id *filtered = stackBuf;
+    if (count > 64) {
+        filtered = (__unsafe_unretained id *)malloc(sizeof(id) * (size_t)count);
+        if (!filtered) return;
+    }
+    NSUInteger kept = 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        if (residencySets[i] != nil) {
+            filtered[kept++] = residencySets[i];
+        }
+    }
+    if (kept > 0) {
+        ((void (*)(id, SEL, const __unsafe_unretained id *, NSUInteger))orig)(
+            self, _cmd, filtered, kept);
+    }
+    if (filtered != stackBuf) {
+        free(filtered);
+    }
+}
+
+static void dx12_mtl4_iogpu_add_res(id self, SEL _cmd, id residencySet)
+{
+    dx12_mtl4_guard_single_res(self, _cmd, residencySet, g_mtl4_orig_iogpu_add_res);
+}
+
+static void dx12_mtl4_iogpu_add_res_arr(id self, SEL _cmd,
+                                        const __unsafe_unretained id *residencySets,
+                                        NSUInteger count)
+{
+    dx12_mtl4_guard_array_res(self, _cmd, residencySets, count, g_mtl4_orig_iogpu_add_res_arr);
+}
+
+static void dx12_mtl4_iogpu_rem_res(id self, SEL _cmd, id residencySet)
+{
+    dx12_mtl4_guard_single_res(self, _cmd, residencySet, g_mtl4_orig_iogpu_rem_res);
+}
+
+static void dx12_mtl4_iogpu_rem_res_arr(id self, SEL _cmd,
+                                        const __unsafe_unretained id *residencySets,
+                                        NSUInteger count)
+{
+    dx12_mtl4_guard_array_res(self, _cmd, residencySets, count, g_mtl4_orig_iogpu_rem_res_arr);
+}
+
+static void dx12_mtl4_live_add_res(id self, SEL _cmd, id residencySet)
+{
+    dx12_mtl4_guard_single_res(self, _cmd, residencySet, g_mtl4_orig_live_add_res);
+}
+
+static void dx12_mtl4_live_add_res_arr(id self, SEL _cmd,
+                                       const __unsafe_unretained id *residencySets,
+                                       NSUInteger count)
+{
+    dx12_mtl4_guard_array_res(self, _cmd, residencySets, count, g_mtl4_orig_live_add_res_arr);
+}
+
+static void dx12_mtl4_live_rem_res(id self, SEL _cmd, id residencySet)
+{
+    dx12_mtl4_guard_single_res(self, _cmd, residencySet, g_mtl4_orig_live_rem_res);
+}
+
+static void dx12_mtl4_live_rem_res_arr(id self, SEL _cmd,
+                                       const __unsafe_unretained id *residencySets,
+                                       NSUInteger count)
+{
+    dx12_mtl4_guard_array_res(self, _cmd, residencySets, count, g_mtl4_orig_live_rem_res_arr);
+}
+
+static int swizzle_mtl4_method_if_needed(Class cls, SEL sel, unsigned int expectedArgs,
+                                         IMP replacement, IMP skipIfImp, IMP *origOut)
+{
+    if (!cls || !sel || !replacement || !origOut) return 0;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return 0;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc || enc[0] != 'v' || method_getNumberOfArguments(m) != expectedArgs) return 0;
+    IMP cur = method_getImplementation(m);
+    if (!cur || cur == replacement || (skipIfImp && cur == skipIfImp)) return 0;
+    swizzle_instance_method(cls, sel, replacement, origOut);
+    return (*origOut != NULL) ? 1 : 0;
+}
+
+static int install_mtl4_residency_nil_guard(void)
+{
+    if (env_is_zero("SIL_MTL4_RESIDENCY_NIL_GUARD")) return 0;
+    int armed = 0;
+    @autoreleasepool {
+        /* Calling MTLCreateSystemDefaultDevice() ensures IOGPU.framework and the
+         * AGX Metal bundle are loaded so IOGPUMetal4CommandQueue is realized. */
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        Class iogpuCls = objc_getClass("IOGPUMetal4CommandQueue");
+        Class liveCls = Nil;
+        if (dev) {
+            SEL selNewQ = sel_registerName("newMTL4CommandQueue");
+            if ([dev respondsToSelector:selNewQ]) {
+                id mtl4Q = ((dx12_new_mtl4_queue_fn)objc_msgSend)(dev, selNewQ);
+                if (mtl4Q) {
+                    liveCls = object_getClass(mtl4Q);
+                }
+            }
+        }
+        if (!iogpuCls && !liveCls) return 0;
+
+        SEL selAdd = sel_registerName("addResidencySet:");
+        SEL selAddArr = sel_registerName("addResidencySets:count:");
+        SEL selRem = sel_registerName("removeResidencySet:");
+        SEL selRemArr = sel_registerName("removeResidencySets:count:");
+
+        if (iogpuCls) {
+            armed |= swizzle_mtl4_method_if_needed(iogpuCls, selAdd, 3,
+                                                   (IMP)dx12_mtl4_iogpu_add_res, NULL,
+                                                   &g_mtl4_orig_iogpu_add_res);
+            armed |= swizzle_mtl4_method_if_needed(iogpuCls, selAddArr, 4,
+                                                   (IMP)dx12_mtl4_iogpu_add_res_arr, NULL,
+                                                   &g_mtl4_orig_iogpu_add_res_arr);
+            armed |= swizzle_mtl4_method_if_needed(iogpuCls, selRem, 3,
+                                                   (IMP)dx12_mtl4_iogpu_rem_res, NULL,
+                                                   &g_mtl4_orig_iogpu_rem_res);
+            armed |= swizzle_mtl4_method_if_needed(iogpuCls, selRemArr, 4,
+                                                   (IMP)dx12_mtl4_iogpu_rem_res_arr, NULL,
+                                                   &g_mtl4_orig_iogpu_rem_res_arr);
+        }
+
+        if (liveCls && liveCls != iogpuCls) {
+            armed |= swizzle_mtl4_method_if_needed(liveCls, selAdd, 3,
+                                                   (IMP)dx12_mtl4_live_add_res,
+                                                   (IMP)dx12_mtl4_iogpu_add_res,
+                                                   &g_mtl4_orig_live_add_res);
+            armed |= swizzle_mtl4_method_if_needed(liveCls, selAddArr, 4,
+                                                   (IMP)dx12_mtl4_live_add_res_arr,
+                                                   (IMP)dx12_mtl4_iogpu_add_res_arr,
+                                                   &g_mtl4_orig_live_add_res_arr);
+            armed |= swizzle_mtl4_method_if_needed(liveCls, selRem, 3,
+                                                   (IMP)dx12_mtl4_live_rem_res,
+                                                   (IMP)dx12_mtl4_iogpu_rem_res,
+                                                   &g_mtl4_orig_live_rem_res);
+            armed |= swizzle_mtl4_method_if_needed(liveCls, selRemArr, 4,
+                                                   (IMP)dx12_mtl4_live_rem_res_arr,
+                                                   (IMP)dx12_mtl4_iogpu_rem_res_arr,
+                                                   &g_mtl4_orig_live_rem_res_arr);
+        }
+
+        if (armed && g_ds_log_enabled) {
+            fprintf(stderr, "[dx12-ds] armed Metal 4 residency nil-guard (iogpu=%s live=%s)\n",
+                    iogpuCls ? class_getName(iogpuCls) : "none",
+                    liveCls ? class_getName(liveCls) : "none");
+            fflush(stderr);
+        }
+    }
+    return armed;
+}
+
 __attribute__((constructor))
 static void dx12_direct_scanout_init(void)
 {
@@ -1229,6 +1451,7 @@ static void dx12_direct_scanout_init(void)
     swizzle_instance_method(metalCls, @selector(nextDrawable),
                             (IMP)dx12_ds_nextDrawable, &g_ds_orig_nextDrawable);
     install_menubar_main_thread_guard();
+    int mtl4_nil_armed = install_mtl4_residency_nil_guard();
     sil_winemac_cmdtab_install_displays_dedup("dx12-ds", g_ds_log_enabled);
     sil_winemac_install_cursor_guard("dx12-ds", g_ds_log_enabled);
 
@@ -1344,8 +1567,8 @@ static void dx12_direct_scanout_init(void)
     int already_logged_pid = (prev_pid && strcmp(prev_pid, pid_buf) == 0);
     setenv("SIL_DS_ARMED_PID", pid_buf, 1);
     if (!already_logged_pid) {
-        fprintf(stderr, "[dx12-ds] armed Direct Scanout guard for %s (SDR 10bit->BGRA8=%d, backing clear, HideDock|HideMenuBar)\n",
-                matched_leaf, g_ds_bgra8_enabled);
+        fprintf(stderr, "[dx12-ds] armed Direct Scanout guard for %s (SDR 10bit->BGRA8=%d, backing clear, HideDock|HideMenuBar, mtl4-nil-guard=%d)\n",
+                matched_leaf, g_ds_bgra8_enabled, mtl4_nil_armed);
         fflush(stderr);
     }
 }

@@ -5,7 +5,12 @@
 #   configure_ds4_cx_env [pfx]            - mirror managed vars as __CX_UNIX_* into user.reg
 #   sil_log_controller_preflight <log> <pad> [mod]
 
-CONFIGURE_DS4_CX_VARS="SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_PS3 SDL_JOYSTICK_HIDAPI_SWITCH SDL_JOYSTICK_HIDAPI_JOY_CONS SDL_JOYSTICK_HIDAPI_COMBINE_JOY_CONS SDL_JOYSTICK_HIDAPI_GAMECUBE SDL_JOYSTICK_HIDAPI_STADIA SDL_JOYSTICK_HIDAPI_LUNA SDL_JOYSTICK_HIDAPI_XBOX SDL_JOYSTICK_HIDAPI_PS4_RUMBLE SDL_JOYSTICK_HIDAPI_PS5_RUMBLE SDL_GAMECONTROLLER_USE_BUTTON_LABELS SIL_BATCH_SDL_STICKS"
+CONFIGURE_DS4_CX_VARS="SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS SDL_JOYSTICK_HIDAPI SDL_JOYSTICK_HIDAPI_PS4 SDL_JOYSTICK_HIDAPI_PS5 SDL_JOYSTICK_HIDAPI_PS3 SDL_JOYSTICK_HIDAPI_SWITCH SDL_JOYSTICK_HIDAPI_JOY_CONS SDL_JOYSTICK_HIDAPI_COMBINE_JOY_CONS SDL_JOYSTICK_HIDAPI_GAMECUBE SDL_JOYSTICK_HIDAPI_STADIA SDL_JOYSTICK_HIDAPI_LUNA SDL_JOYSTICK_HIDAPI_XBOX SDL_JOYSTICK_HIDAPI_PS4_RUMBLE SDL_JOYSTICK_HIDAPI_PS5_RUMBLE SDL_GAMECONTROLLER_USE_BUTTON_LABELS SDL_GAMECONTROLLERCONFIG_FILE SIL_BATCH_SDL_STICKS"
+
+_sil_ds4_src="${BASH_SOURCE[0]}"
+if [[ "$_sil_ds4_src" == */* ]]; then _sil_ds4_raw="${_sil_ds4_src%/*}"; else _sil_ds4_raw="."; fi
+_sil_ds4_dir=$(cd "$_sil_ds4_raw" 2>/dev/null && pwd) || _sil_ds4_dir="${kit:-}/tools"
+[ -f "$_sil_ds4_dir/gamecontrollerdb.sh" ] && . "$_sil_ds4_dir/gamecontrollerdb.sh"
 
 # WineBus loads SDL inside background winedevice.exe (sometimes at prefix prewarm).
 # Keep background joystick events active across Steam/game focus transitions,
@@ -113,6 +118,10 @@ configure_ds4_env() {
     _sil_ds4_def_labels=0
   fi
 
+  if declare -F sil_configure_sdl_gamecontrollerdb >/dev/null 2>&1; then
+    sil_configure_sdl_gamecontrollerdb
+  fi
+
   if [ -z "${SIL_BATCH_SDL_STICKS+x}" ] ||
      { [ "${_sil_ds4_def_batch:-0}" = 1 ] && [ "${SIL_BATCH_SDL_STICKS:-}" = "${_sil_ds4_val_batch:-}" ]; }; then
     if [ "${SDL_STICKS:-${SWITCH_STICKS:-1}}" = 0 ]; then
@@ -148,7 +157,8 @@ configure_ds4_cx_env() {   # [prefix]
     SDL_JOYSTICK_HIDAPI_COMBINE_JOY_CONS SDL_JOYSTICK_HIDAPI_GAMECUBE \
     SDL_JOYSTICK_HIDAPI_STADIA SDL_JOYSTICK_HIDAPI_LUNA SDL_JOYSTICK_HIDAPI_XBOX \
     SDL_JOYSTICK_HIDAPI_PS4_RUMBLE SDL_JOYSTICK_HIDAPI_PS5_RUMBLE \
-    SDL_GAMECONTROLLER_USE_BUTTON_LABELS SIL_BATCH_SDL_STICKS <<'PY'
+    SDL_GAMECONTROLLER_USE_BUTTON_LABELS SDL_GAMECONTROLLERCONFIG_FILE \
+    SIL_BATCH_SDL_STICKS <<'PY'
 import os, sys, tempfile, time
 
 reg_path = sys.argv[1]

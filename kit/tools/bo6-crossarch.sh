@@ -305,12 +305,22 @@ bo6_graphics() {
   if [ -n "${bo6_auto_rtz:-}" ] && [ "${D3DM_FORCE_RTZ_TEXWRITE:-}" = "$bo6_auto_rtz" ]; then
     unset D3DM_FORCE_RTZ_TEXWRITE
   fi
+  if [ -n "${bo6_auto_cap_fix:-}" ] && [ "${SIL_CAP_FIX:-}" = "$bo6_auto_cap_fix" ]; then
+    unset SIL_CAP_FIX
+  fi
+  if [ -n "${bo6_auto_eft_w3d:-}" ] && [ "${SIL_EFT_W3D_FIX:-}" = "$bo6_auto_eft_w3d" ]; then
+    unset SIL_EFT_W3D_FIX
+  fi
   bo6_eff_m4opt=0
+  bo6_eff_cap_fix=0
+  bo6_eff_eft_w3d=0
   bo6_eff_rm=""
   bo6_eff_vram_cap=""
   bo6_auto_vram_mb=""
   bo6_auto_rgb32=""
   bo6_auto_rtz=""
+  bo6_auto_cap_fix=""
+  bo6_auto_eft_w3d=""
 
   os_major=$(bo6_macos_major)
   if [ "$os_major" -lt 27 ]; then
@@ -510,6 +520,55 @@ bo6_graphics() {
     unset SIL_BC_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK SIL_MTLFX_REACTIVE_MODE SIL_VRAM_BUDGET_MB SIL_IR_FLUSH_FRAG_NAN
   fi
 
+  # Zero-risk DX12 correctness hooks (independent of BO6_METAL4_OPT):
+  #   - Hook 7 (SIL_CAP_FIX=1): real MTLDevice feature caps (opt-out BO6_CAP_FIX=0 / SIL_CAP_FIX=0, zero cache churn).
+  #   - Fix A (SIL_EFT_W3D_FIX=1 + .eft1): gated on verified GPTK 4.0b4 libmetalirconverter.dylib arm64 LC_UUID.
+  local had_sil_cap=0 had_sil_eft=0
+  [ -n "${SIL_CAP_FIX+x}" ] && had_sil_cap=1
+  [ -n "${SIL_EFT_W3D_FIX+x}" ] && had_sil_eft=1
+  if [ -n "$m4_opt_dylib" ] && [ -f "$m4_opt_dylib" ]; then
+    local raw_cap_fix="${BO6_CAP_FIX:-${SIL_CAP_FIX:-1}}" raw_eft_w3d="" ir_root="$eng"
+    case "$raw_cap_fix" in
+      0|off|OFF|disabled|DISABLED) bo6_eff_cap_fix=0 ;;
+      *)                           bo6_eff_cap_fix=1 ;;
+    esac
+    export SIL_CAP_FIX="$bo6_eff_cap_fix"
+    [ "$had_sil_cap" = "0" ] && bo6_auto_cap_fix="$bo6_eff_cap_fix"
+
+    if ! declare -F sil_dx12_ir_converter_uuid_matches >/dev/null 2>&1; then
+      if [ -f "${kit:-}/tools/dx12-common.sh" ]; then
+        . "$kit/tools/dx12-common.sh"
+      elif [ -f "${BASH_SOURCE[0]%/*}/dx12-common.sh" ]; then
+        . "${BASH_SOURCE[0]%/*}/dx12-common.sh"
+      fi
+    fi
+    if { [ -z "$ir_root" ] || [ ! -e "$ir_root/lib/external/D3DMetal.framework" ]; } &&
+       [ -n "$gdir" ] && [ -e "$gdir/D3DMetal.framework" ]; then
+      ir_root="$gdir"
+    fi
+    if declare -F sil_dx12_ir_converter_uuid_matches >/dev/null 2>&1 &&
+       sil_dx12_ir_converter_uuid_matches "$ir_root"; then
+      raw_eft_w3d="${BO6_EFT_W3D_FIX:-${SIL_EFT_W3D_FIX:-1}}"
+      case "$raw_eft_w3d" in
+        0|off|OFF|disabled|DISABLED) bo6_eff_eft_w3d=0 ;;
+        *)                           bo6_eff_eft_w3d=1 ;;
+      esac
+      export SIL_EFT_W3D_FIX="$bo6_eff_eft_w3d"
+      [ "$had_sil_eft" = "0" ] && bo6_auto_eft_w3d="$bo6_eff_eft_w3d"
+    else
+      bo6_eff_eft_w3d=0
+      [ "$had_sil_eft" = "0" ] && bo6_auto_eft_w3d="0"
+      export SIL_EFT_W3D_FIX=0
+    fi
+  else
+    bo6_eff_cap_fix=0
+    bo6_eff_eft_w3d=0
+    [ "$had_sil_cap" = "0" ] && bo6_auto_cap_fix="0"
+    [ "$had_sil_eft" = "0" ] && bo6_auto_eft_w3d="0"
+    export SIL_CAP_FIX=0
+    export SIL_EFT_W3D_FIX=0
+  fi
+
   if [ -n "${BO6_D3DM_EXE_OVERRIDE:-}" ]; then
     export D3DM_EXE_OVERRIDE="$BO6_D3DM_EXE_OVERRIDE"
   elif [ "${BO6_FLUSH_FRAG_NAN:-1}" = "0" ]; then
@@ -609,6 +668,9 @@ bo6_graphics() {
         fi
       fi
     fi
+  fi
+  if [ "$bo6_eff_eft_w3d" = "1" ]; then
+    cache_tag="${cache_tag}.eft1"
   fi
   os_build=$(bo6_os_build)
   if [ -n "$os_build" ]; then

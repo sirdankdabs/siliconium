@@ -64,7 +64,8 @@ unset COLDWAR_D3DM_MTL4 COLDWAR_METALFX COLDWAR_CA_DRAWABLES COLDWAR_D3DM_BOUNDS
       COLDWAR_SAMPLE_NAN_STAGE_MASK CW_SAMPLE_NAN_STAGE_MASK SIL_SAMPLE_NAN_STAGE_MASK \
       COLDWAR_METAL4_OPT SIL_METAL4_OPT COLDWAR_STAGE_BC SIL_STAGE_BC \
       COLDWAR_BC_STAGE_MASK SIL_BC_STAGE_MASK COLDWAR_MTLFX_REACTIVE_MODE SIL_MTLFX_REACTIVE_MODE \
-      COLDWAR_VRAM_BUDGET_MB CW_VRAM_BUDGET_MB SIL_VRAM_BUDGET_MB SIL_IR_COHERENT_MASK
+      COLDWAR_VRAM_BUDGET_MB CW_VRAM_BUDGET_MB SIL_VRAM_BUDGET_MB SIL_IR_COHERENT_MASK \
+      COLDWAR_CAP_FIX CW_CAP_FIX SIL_CAP_FIX SIL_EFT_W3D_FIX
 cw_sbm=""
 cw_snm=""
 if [ -f "$kit/payload/dx12/libdx12-metal4-opt-arm64.dylib" ]; then
@@ -251,22 +252,42 @@ mkdir -p "$cw_m4_kit/payload/dx12"
     export COLDWAR_METAL4_OPT=0 SIL_IR_FLUSH_FRAG_NAN=1 SIL_SAMPLE_NAN_STAGE_MASK=0x104
     coldwar_graphics
     test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>/<unset>/<unset>/<unset>/<unset>"
+    test "${SIL_CAP_FIX-<unset>}/${SIL_EFT_W3D_FIX-<unset>}" = "1/0"
     test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.snan1.fnan1.rgb1.rtz1
+  )
+  # Cold War Hook 7 (SIL_CAP_FIX=1) with ZERO .eft1 (0 eft_w3d shaders), opt-outs, precedence, and fail-closed without dylib
+  (
+    export SIL_EFT_W3D_FIX=1
+    coldwar_graphics
+    test "${SIL_CAP_FIX-<unset>}/${SIL_EFT_W3D_FIX-<unset>}" = "1/0"
+    test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1
+    COLDWAR_CAP_FIX=0 coldwar_graphics
+    test "${SIL_CAP_FIX-<unset>}/${SIL_EFT_W3D_FIX-<unset>}" = "0/0"
+    CW_CAP_FIX=0 coldwar_graphics
+    test "${SIL_CAP_FIX-<unset>}/${SIL_EFT_W3D_FIX-<unset>}" = "0/0"
+    SIL_CAP_FIX=0 coldwar_graphics
+    test "${SIL_CAP_FIX-<unset>}/${SIL_EFT_W3D_FIX-<unset>}" = "0/0"
+    COLDWAR_CAP_FIX=1 SIL_CAP_FIX=0 coldwar_graphics
+    test "${SIL_CAP_FIX-<unset>}/${SIL_EFT_W3D_FIX-<unset>}" = "1/0"
+    test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.sbm100.snan1.fnan1.rgb1.rtz1
   )
   (
     kit="$tmp/empty-cw-kit"
     export SIL_IR_FLUSH_FRAG_NAN=1 SIL_SAMPLE_NAN_STAGE_MASK=0x104
     coldwar_graphics
     test "${SIL_BC_STAGE_MASK-<unset>}/${SIL_SAMPLE_NAN_STAGE_MASK-<unset>}/${SIL_MTLFX_REACTIVE_MODE-<unset>}/${SIL_VRAM_BUDGET_MB-<unset>}/${SIL_IR_FLUSH_FRAG_NAN-<unset>}" = "<unset>/<unset>/<unset>/<unset>/<unset>"
+    test "${SIL_CAP_FIX-<unset>}/${SIL_EFT_W3D_FIX-<unset>}" = "0/0"
     test "$DIRHELPER_USER_DIR_SUFFIX" = io.siliconium.coldwar.crossarch.mtl1.snan1.fnan1.rgb1.rtz1
   )
 )
-# Verify kit/coldwar.sh wires libdx12-metal4-opt-arm64.dylib strictly on game launch and isolates T9ModManager.exe
+# Verify kit/coldwar.sh wires libdx12-metal4-opt-arm64.dylib strictly on game launch (including SIL_CAP_FIX=1) and isolates T9ModManager.exe
 grep -Fq 'libdx12-metal4-opt-arm64.dylib' "$kit/coldwar.sh"
 grep -Fq 'COLDWAR_METAL4_OPT' "$kit/coldwar.sh"
-grep -Fq 'env -u DIRHELPER_USER_DIR_SUFFIX -u D3DM_FORCE_RTZ_TEXWRITE -u SIL_BC_STAGE_MASK -u SIL_SAMPLE_NAN_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB "$wine" '\''C:\T9Mod\T9ModManager.exe'\''' "$kit/coldwar.sh"
+grep -Fq 'coldwar_eff_cap_fix' "$kit/coldwar.sh"
+grep -Fq 'env -u DIRHELPER_USER_DIR_SUFFIX -u D3DM_FORCE_RTZ_TEXWRITE -u SIL_BC_STAGE_MASK -u SIL_SAMPLE_NAN_STAGE_MASK -u SIL_MTLFX_REACTIVE_MODE -u SIL_VRAM_BUDGET_MB -u SIL_CAP_FIX -u SIL_EFT_W3D_FIX "$wine" '\''C:\T9Mod\T9ModManager.exe'\''' "$kit/coldwar.sh"
 grep -Fq 'rtz=%s' "$kit/coldwar.sh"
 grep -Fq 'snm=%s' "$kit/coldwar.sh"
+grep -Fq 'cap=%s' "$kit/coldwar.sh"
 echo "PASS Cold War ARM64 graphics defaults, Metal 4 Safety Triad (.sbm100.snan1.fnan1.rgb1.rtz1, full-stage nan=1,1 with opt-in snm) + Hook 5 VRAM scaling (8..64GB), T9ModManager isolation, and opt-outs"
 
 for title in coldwar mw19 bo7 mw4; do
@@ -808,3 +829,445 @@ echo "PASS Fix B prefix-scoped orphan Wine daemon reaping (crossarch-engine.sh +
   test -z "$(ntdll_ov=changed sil_coldwar_crossarch_abi "$cw_abi_eng")"
 )
 echo "PASS Cold War ABI allowlist matches bundled CrossArch overlay v3 ntdll.dll (plus v2 compat, fail-closed on unknown)"
+
+# White-box ARM64 unit test for coldwar-crossarch-nop.c + coldwar-crossarch-tramp.S:
+# verifies main-EXE PE32+ scoping (TEB->PEB->ImageBase discovery, zero DLL false
+# positives), build-agnostic unaligned 64-bit reader-lock JIT rewriting (Own Files,
+# Steam, shifted alternate/repack builds, alternate disp32, 4KB page-boundary
+# straddles, PROT_NONE guard-page safety, negative/out-of-EXE/mode32/truncation
+# fail-closed filters, zero fast-path LEA spills, dec pointer restoration),
+# verified Bink StreamClose rewrites (Own Files & Steam only), and pre-mutation
+# alignment-abort debug logging with x86 RIP/RVA/bytes.
+cat > "$tmp/test_cw_decode_jit.c" <<'EOF'
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+static uint32_t g_slow_calls = 0;
+
+#define coldwar_ca_init coldwar_ca_init_disabled
+#define cw_decode_insn_slow_c cw_decode_insn_slow_c_impl
+#include "coldwar-crossarch-nop.c"
+#undef cw_decode_insn_slow_c
+#undef coldwar_ca_init
+
+uint32_t cw_decode_insn_slow_c(void *dec, uint32_t off, void *out)
+{
+    g_slow_calls++;
+    return cw_decode_insn_slow_c_impl(dec, off, out);
+}
+
+typedef struct {
+    uint64_t mode;
+    uint64_t base;
+    uint64_t end;
+    uint64_t cur_start;
+    uint64_t cur_ptr;
+} FakeDec;
+
+typedef struct {
+    uint8_t bytes[16];
+    uint64_t avail;
+} DecOut;
+
+extern uint32_t cw_decode_insn_tramp_call(void *dec, uint32_t off, void *out)
+    __asm__("_cw_decode_insn_tramp");
+
+static uint32_t g_orig_calls = 0;
+
+static uint32_t fake_orig_decode_insn(void *dec, uint32_t off, void *out)
+{
+    g_orig_calls++;
+    FakeDec *d = (FakeDec *)dec;
+    DecOut *o = (DecOut *)out;
+    uint64_t pc = d->base + (uint64_t)off;
+    d->cur_start = pc;
+    d->cur_ptr = pc + 1;
+    memset(o, 0, sizeof(*o));
+    if (d->end > pc) {
+        uint64_t avail = d->end - pc;
+        o->avail = avail;
+        uint64_t n = avail < sizeof(o->bytes) ? avail : sizeof(o->bytes);
+        memcpy(o->bytes, (const void *)(uintptr_t)pc, (size_t)n);
+    }
+    return 0U;
+}
+
+static void write_minimal_pe64(uint8_t *base, uint32_t img_sz, uint16_t chars, const char *sec_name)
+{
+    memset(base, 0, 0x400);
+    base[0] = 'M'; base[1] = 'Z';
+    uint32_t pe = 0x80U;
+    memcpy(base + 0x3c, &pe, 4);
+    base[pe] = 'P'; base[pe + 1] = 'E';
+    uint16_t nsec = 1U, opt_sz = 0xf0U, magic = 0x20bU;
+    memcpy(base + pe + 6,  &nsec,   2);
+    memcpy(base + pe + 20, &opt_sz, 2);
+    memcpy(base + pe + 22, &chars,  2);
+    memcpy(base + pe + 24, &magic,  2);
+    memcpy(base + pe + 24 + 56, &img_sz, 4);
+    memcpy(base + pe + 24 + opt_sz, sec_name, 8);
+}
+
+static void fill_reader_lock(uint8_t dst[58], uint32_t disp, int32_t rip1, int32_t call1, int32_t call2)
+{
+    static const uint8_t tmpl[58] = {
+        0x48, 0x8b, 0xbe, 0x4c, 0x2c, 0x00, 0x00,
+        0xff, 0xc5, 0x8b, 0xdf, 0xc1, 0xeb, 0x1f,
+        0x4c, 0x8d, 0x77, 0x01,
+        0x83, 0xfd, 0x01, 0x7e, 0x13,
+        0x48, 0x8d, 0x15, 0x96, 0x48, 0x19, 0x04,
+        0x33, 0xc9,
+        0xe8, 0x2b, 0x48, 0xb6, 0x02,
+        0xe8, 0x46, 0x45, 0xb6, 0x02,
+        0x84, 0xdb, 0x75, 0xd2,
+        0x48, 0x8b, 0xc7,
+        0xf0, 0x4c, 0x0f, 0xb1, 0xb6, 0x4c, 0x2c, 0x00, 0x00
+    };
+    memcpy(dst, tmpl, sizeof(tmpl));
+    memcpy(dst + 0x03, &disp, 4);
+    memcpy(dst + 0x36, &disp, 4);
+    memcpy(dst + 0x1a, &rip1, 4);
+    memcpy(dst + 0x21, &call1, 4);
+    memcpy(dst + 0x26, &call2, 4);
+}
+
+static void check_reader_lock_rewritten(uint8_t *buf, uint32_t start_off, uint32_t total_len,
+                                        uint32_t disp, int expect_rewrite)
+{
+    FakeDec dec = { 0, (uint64_t)(uintptr_t)buf, (uint64_t)(uintptr_t)(buf + total_len), 0x1111ULL, 0x2222ULL };
+    uint8_t saved[58];
+    memcpy(saved, buf + start_off, sizeof(saved));
+
+    DecOut o0, o1, o2, omid;
+    assert(cw_decode_insn_tramp_call(&dec, start_off + 0x00U, &o0) == 0U);
+    assert(dec.base == (uint64_t)(uintptr_t)buf && dec.end == (uint64_t)(uintptr_t)(buf + total_len));
+    if (expect_rewrite) {
+        assert(dec.cur_start == 0x1111ULL && dec.cur_ptr == 0x2222ULL);
+    }
+    assert(cw_decode_insn_tramp_call(&dec, start_off + 0x0eU, &o1) == 0U);
+    assert(dec.base == (uint64_t)(uintptr_t)buf && dec.end == (uint64_t)(uintptr_t)(buf + total_len));
+    if (expect_rewrite) {
+        assert(dec.cur_start == 0x1111ULL && dec.cur_ptr == 0x2222ULL);
+    }
+    assert(cw_decode_insn_tramp_call(&dec, start_off + 0x31U, &o2) == 0U);
+    assert(dec.base == (uint64_t)(uintptr_t)buf && dec.end == (uint64_t)(uintptr_t)(buf + total_len));
+    if (expect_rewrite) {
+        assert(dec.cur_start == 0x1111ULL && dec.cur_ptr == 0x2222ULL);
+    }
+    assert(cw_decode_insn_tramp_call(&dec, start_off + 0x07U, &omid) == 0U);
+    assert(omid.bytes[0] == 0xff && omid.bytes[1] == 0xc5);
+
+    uint8_t exp0[7] = { (uint8_t)(expect_rewrite ? 0x40 : 0x48), 0x8b, 0xbe, 0, 0, 0, 0 };
+    uint8_t exp1[4] = { (uint8_t)(expect_rewrite ? 0x44 : 0x4c), 0x8d, 0x77, 0x01 };
+    uint8_t exp2[9] = { 0xf0, (uint8_t)(expect_rewrite ? 0x44 : 0x4c), 0x0f, 0xb1, 0xb6, 0, 0, 0, 0 };
+    memcpy(exp0 + 3, &disp, 4);
+    memcpy(exp2 + 5, &disp, 4);
+    assert(memcmp(o0.bytes, exp0, sizeof(exp0)) == 0);
+    assert(memcmp(o1.bytes, exp1, sizeof(exp1)) == 0);
+    assert(memcmp(o2.bytes, exp2, sizeof(exp2)) == 0);
+    /* Guest bytes must remain 100% untouched. */
+    assert(memcmp(buf + start_off, saved, sizeof(saved)) == 0);
+}
+
+static uint32_t fake_orig_decode_1byte(void *dec, uint32_t off, void *out)
+{
+    g_orig_calls++;
+    FakeDec *d = (FakeDec *)dec;
+    DecOut *o = (DecOut *)out;
+    uint64_t pc = d->base + (uint64_t)off;
+    memset(o, 0, sizeof(*o));
+    if (d->end > pc) {
+        o->avail = 1;
+        o->bytes[0] = *(const uint8_t *)(uintptr_t)pc;
+    }
+    return 0U;
+}
+
+static uint64_t g_mock_x86_rip = 0;
+
+static int mock_orig_det_action(uint32_t mach_thread, void *ca_ctx, void *exc_info)
+{
+    (void)mach_thread; (void)ca_ctx;
+    /* Simulate determine_action rewinding/modifying ss[32] after entry. */
+    uint64_t *ss = *(uint64_t **)((uint8_t *)exc_info + 0x18);
+    ss[32] = 0xdeadbeef0000ULL;
+    return 3;
+}
+
+static void mock_convert_to_x86(uint32_t mach_thread, void *ca_ctx, void *exc_info, void *x86_ctx)
+{
+    (void)mach_thread; (void)ca_ctx; (void)exc_info;
+    memcpy((uint8_t *)x86_ctx + 0x98, &g_mock_x86_rip, 8);
+}
+
+int main(void)
+{
+    g_cw_orig_decode_insn = fake_orig_decode_insn;
+
+    const size_t pgsz = (size_t)sysconf(_SC_PAGESIZE);
+    assert(pgsz >= 0x1000 && (pgsz & 0xfff) == 0);
+
+    /* Allocate enough pages to obtain a 64KB-aligned main EXE image (4*pgsz:
+       3 readable code/header pages + 1 PROT_NONE guard) and a separate 64KB-aligned DLL. */
+    const size_t exe_span = pgsz * 4;
+    const size_t raw_span = 0x20000 + exe_span + 0x20000 + pgsz * 2;
+    uint8_t *raw = mmap(NULL, raw_span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(raw != MAP_FAILED);
+    uint64_t exe_va = ((uint64_t)(uintptr_t)raw + 0xFFFFULL) & ~0xFFFFULL;
+    uint8_t *mem = (uint8_t *)(uintptr_t)exe_va;
+    uint64_t dll_va = (exe_va + exe_span + 0xFFFFULL) & ~0xFFFFULL;
+    uint8_t *dll_mem = (uint8_t *)(uintptr_t)dll_va;
+    assert(dll_va + pgsz * 2 <= (uint64_t)(uintptr_t)raw + raw_span);
+
+    memset(mem, 0x90, pgsz * 3);
+    memset(dll_mem, 0x90, pgsz * 2);
+
+    /* Verify cw_record_main_exe_at rejects IMAGE_FILE_DLL and ARM64EC .hexpthk images. */
+    write_minimal_pe64(dll_mem, (uint32_t)(pgsz * 2), 0x2022U /* IMAGE_FILE_DLL */, ".text\0\0\0");
+    assert(cw_record_main_exe_at(dll_va) == 0);
+    write_minimal_pe64(mem, (uint32_t)(pgsz * 3), 0x0022U, ".hexpthk");
+    assert(cw_record_main_exe_at(exe_va) == 0);
+
+    /* Populate valid PE32+ main EXE header and discover via TEB->PEB->ImageBaseAddress. */
+    write_minimal_pe64(mem, (uint32_t)(pgsz * 3), 0x0022U, ".text\0\0\0");
+    uint8_t fake_teb[0x80], fake_peb[0x20];
+    memset(fake_teb, 0, sizeof(fake_teb));
+    memset(fake_peb, 0, sizeof(fake_peb));
+    uint64_t teb_va = (uint64_t)(uintptr_t)fake_teb;
+    uint64_t peb_va = (uint64_t)(uintptr_t)fake_peb;
+    memcpy(fake_teb + 0x30, &teb_va, 8);
+    memcpy(fake_teb + 0x60, &peb_va, 8);
+    memcpy(fake_peb + 0x10, &exe_va, 8);
+    assert(cw_discover_main_exe_from_teb(teb_va) == 1);
+    assert(atomic_load(&g_cw_main_exe_base) == exe_va);
+    assert(atomic_load(&g_cw_main_exe_size) == (uint64_t)(pgsz * 3));
+
+    /* Protect guard page immediately after the 3-page EXE. */
+    assert(mprotect(mem + pgsz * 3, pgsz, PROT_NONE) == 0);
+
+    /* 1. Own Files layout inside EXE (pgo=0x780, disp=0x2c4c, in-EXE RIP targets) */
+    fill_reader_lock(mem + 0x780, 0x2c4cU, 0x0200, 0x0400, 0x0600);
+    /* 2. Steam layout inside EXE (pgo=0x090, disp=0x2c4c, in-EXE RIP targets) */
+    fill_reader_lock(mem + 0x1090, 0x2c4cU, 0x0180, -0x0200, -0x0100);
+    /* 3. Shifted alternate/repack build (pgo=0x345, disp=0x2c54, in-EXE RIP targets) */
+    fill_reader_lock(mem + 0x2345, 0x2c54U, 0x0120, 0x0300, 0x0340);
+    /* 4a. 4KB boundary straddle on +0x00 (starts at 0x0ffe) */
+    fill_reader_lock(mem + 0x0ffe, 0x2c4cU, 0x0240, 0x0320, 0x0360);
+    /* 4b. 4KB boundary straddle on +0x31 (lock cmpxchg starts at 0x1ffd -> fn at 0x1fcc) */
+    fill_reader_lock(mem + 0x1fcc, 0x2c4cU, 0x0100, 0x0200, 0x0240);
+
+    /* 5. Negative cases inside main EXE */
+    /* 5a. 8-byte aligned disp (0x2c48) -> must NOT rewrite */
+    fill_reader_lock(mem + 0x2600, 0x2c48U, 0x0100, 0x0200, 0x0240);
+    /* 5b. Mismatched disp between +0x03 and +0x36 -> must NOT rewrite */
+    fill_reader_lock(mem + 0x2700, 0x2c4cU, 0x0100, 0x0200, 0x0240);
+    mem[0x2700 + 0x36] = 0x54;
+    /* 5c. Single flipped byte in mid1 (+0x12) -> must NOT rewrite */
+    fill_reader_lock(mem + 0x2800, 0x2c4cU, 0x0100, 0x0200, 0x0240);
+    mem[0x2800 + 0x12] ^= 0x01;
+    /* 5d. Negative disp32 (-4 = 0xfffffffc) -> must NOT rewrite */
+    fill_reader_lock(mem + 0x2900, 0xfffffffcU, 0x0100, 0x0200, 0x0240);
+    /* 5e. Out-of-EXE RIP/call target -> must NOT rewrite */
+    fill_reader_lock(mem + 0x2a00, 0x2c4cU, 0x1000000, 0x0200, 0x0240);
+    /* 5f. Identical fn1 == fn2 target -> must NOT rewrite */
+    fill_reader_lock(mem + 0x2b00, 0x2c4cU, 0x0100, 0x0205, 0x0200);
+    /* 5g. Common LEA instructions (48 8d 4a 48 / 48 8d 53 a0) at non-StreamClose pgo */
+    static const uint8_t lea1[4] = { 0x48, 0x8d, 0x4a, 0x48 };
+    static const uint8_t lea2[4] = { 0x48, 0x8d, 0x53, 0xa0 };
+    memcpy(mem + 0x2c00, lea1, 4);
+    memcpy(mem + 0x2c10, lea2, 4);
+
+    /* 5h. Identical valid reader-lock inside a SEPARATE DLL -> must NEVER rewrite (0 slow calls) */
+    fill_reader_lock(dll_mem + 0x780, 0x2c4cU, 0x0100, 0x0200, 0x0240);
+
+    /* 6. Bink StreamClose sites: Own Files (0xbd5), Steam (0xba5), and unverified pgo (0x444) */
+    static const uint8_t sc_bnet[26] = {
+        0x80, 0x3b, 0x00, 0x74, 0x1a, 0x48, 0x8d, 0x53, 0xa0, 0x41, 0xb8, 0x01, 0x00,
+        0x00, 0x00, 0x48, 0x8d, 0x4a, 0x48, 0xe8, 0x33, 0xc7, 0x26, 0x00, 0x84, 0xc0
+    };
+    static const uint8_t sc_steam[26] = {
+        0x80, 0x3b, 0x00, 0x74, 0x1a, 0x48, 0x8d, 0x53, 0xa0, 0x41, 0xb8, 0x01, 0x00,
+        0x00, 0x00, 0x48, 0x8d, 0x4a, 0x48, 0xe8, 0xd3, 0xcd, 0x26, 0x00, 0x84, 0xc0
+    };
+    memcpy(mem + 0x0bd5, sc_bnet, sizeof(sc_bnet));
+    memcpy(mem + 0x1ba5, sc_steam, sizeof(sc_steam));
+    memcpy(mem + 0x2444, sc_bnet, sizeof(sc_bnet));
+
+    /* 7. Guard-page tail safety: candidate lead bytes & 1-byte ret right before PROT_NONE */
+    mem[pgsz * 3 - 1] = 0xc3;
+    mem[pgsz * 3 - 2] = 0x48;
+    mem[pgsz * 3 - 3] = 0xf0;
+
+    /* Make code pages read-only to prove zero guest writes. */
+    assert(mprotect(mem, pgsz * 3, PROT_READ) == 0);
+    assert(mprotect(dll_mem, pgsz * 2, PROT_READ) == 0);
+
+    check_reader_lock_rewritten(mem, 0x0780U, (uint32_t)(pgsz * 3), 0x2c4cU, 1);
+    check_reader_lock_rewritten(mem, 0x1090U, (uint32_t)(pgsz * 3), 0x2c4cU, 1);
+    atomic_store(&g_unaligned_fix_hits, 0U);
+    check_reader_lock_rewritten(mem, 0x2345U, (uint32_t)(pgsz * 3), 0x2c54U, 1);
+    check_reader_lock_rewritten(mem, 0x0ffeU, (uint32_t)(pgsz * 3), 0x2c4cU, 1);
+    check_reader_lock_rewritten(mem, 0x1fccU, (uint32_t)(pgsz * 3), 0x2c4cU, 1);
+
+    /* Negative cases inside EXE */
+    check_reader_lock_rewritten(mem, 0x2600U, (uint32_t)(pgsz * 3), 0x2c48U, 0);
+    {
+        FakeDec dec = { 0, exe_va, exe_va + pgsz * 3, 0, 0 };
+        DecOut o;
+        assert(cw_decode_insn_tramp_call(&dec, 0x2700U, &o) == 0U && o.bytes[0] == 0x48);
+        assert(cw_decode_insn_tramp_call(&dec, 0x270eU, &o) == 0U && o.bytes[0] == 0x4c);
+        assert(cw_decode_insn_tramp_call(&dec, 0x2731U, &o) == 0U && o.bytes[1] == 0x4c);
+    }
+    check_reader_lock_rewritten(mem, 0x2800U, (uint32_t)(pgsz * 3), 0x2c4cU, 0);
+    check_reader_lock_rewritten(mem, 0x2900U, (uint32_t)(pgsz * 3), 0xfffffffcU, 0);
+    check_reader_lock_rewritten(mem, 0x2a00U, (uint32_t)(pgsz * 3), 0x2c4cU, 0);
+    check_reader_lock_rewritten(mem, 0x2b00U, (uint32_t)(pgsz * 3), 0x2c4cU, 0);
+
+    /* 5g: Common LEAs outside StreamClose pgo must NOT enter slow path */
+    {
+        FakeDec dec = { 0, exe_va, exe_va + pgsz * 3, 0, 0 };
+        DecOut o;
+        uint32_t before = g_slow_calls;
+        assert(cw_decode_insn_tramp_call(&dec, 0x2c00U, &o) == 0U && memcmp(o.bytes, lea1, 4) == 0);
+        assert(cw_decode_insn_tramp_call(&dec, 0x2c10U, &o) == 0U && memcmp(o.bytes, lea2, 4) == 0);
+        assert(g_slow_calls == before);
+    }
+
+    /* 5h: Separate DLL with identical 58-byte lock must NOT rewrite and must take fast reject (0 slow calls) */
+    {
+        uint32_t before = g_slow_calls;
+        check_reader_lock_rewritten(dll_mem, 0x0780U, (uint32_t)(pgsz * 2), 0x2c4cU, 0);
+        assert(g_slow_calls == before);
+    }
+
+    /* 5i: 32-bit compatibility mode (dec.mode = 1) must NOT rewrite and must take fast reject */
+    {
+        FakeDec dec32 = { 1, exe_va, exe_va + pgsz * 3, 0, 0 };
+        DecOut o;
+        uint32_t before = g_slow_calls;
+        assert(cw_decode_insn_tramp_call(&dec32, 0x0780U, &o) == 0U && o.bytes[0] == 0x48);
+        assert(cw_decode_insn_tramp_call(&dec32, 0x078eU, &o) == 0U && o.bytes[0] == 0x4c);
+        assert(cw_decode_insn_tramp_call(&dec32, 0x07b1U, &o) == 0U && o.bytes[1] == 0x4c);
+        assert(g_slow_calls == before);
+    }
+
+    /* 5j. Truncated end (end - pc < insn_len) must not rewrite */
+    {
+        FakeDec dec0 = { 0, exe_va, exe_va + 0x2345 + 6, 0, 0 };
+        DecOut o;
+        assert(cw_decode_insn_tramp_call(&dec0, 0x2345U, &o) == 0U && o.bytes[0] == 0x48 && o.avail == 6);
+        FakeDec dec2 = { 0, exe_va, exe_va + 0x2345 + 0x31 + 8, 0, 0 };
+        assert(cw_decode_insn_tramp_call(&dec2, 0x2345U + 0x31U, &o) == 0U && o.bytes[1] == 0x4c && o.avail == 8);
+    }
+
+    /* 5k. Exact real Battle.net (RVA 0x095d3780) & Steam (RVA 0x0959f090) byte fixtures */
+    {
+        uint8_t bnet_58[58], steam_58[58];
+        uint32_t d = 0;
+        fill_reader_lock(bnet_58,  0x2c4cU, 0x04194896, 0x02b6482b, 0x02b64546);
+        fill_reader_lock(steam_58, 0x2c4cU, 0x03e55297, 0x02b527ab, 0x02b524c6);
+        assert(match_unaligned_reader_lock_58(bnet_58,  0x140000000ULL + 0x095d3780ULL, 0x140000000ULL, 0x14e000000ULL, &d) == 1 && d == 0x2c4cU);
+        assert(match_unaligned_reader_lock_58(steam_58, 0x7ff64b6a0000ULL + 0x0959f090ULL, 0x7ff64b6a0000ULL, 0x7ff6596a0000ULL, &d) == 1 && d == 0x2c4cU);
+    }
+
+    /* 6. Verify StreamClose rewrites on Own Files & Steam, and fail-closed on unverified pgo */
+    {
+        FakeDec dec = { 0, exe_va, exe_va + pgsz * 3, 0x3333ULL, 0x4444ULL };
+        DecOut o;
+        static const uint8_t e0[4] = { 0x48, 0x8d, 0x4b, 0x98 };
+        static const uint8_t e1[6] = { 0x40, 0xba, 0x01, 0x00, 0x00, 0x00 };
+        static const uint8_t e2[4] = { 0x48, 0x8d, 0x49, 0x00 };
+        static const uint8_t e3[5] = { 0xe8, 0xa3, 0x03, 0x00, 0x00 };
+
+        uint32_t sc_bases[2] = { 0x0bd5U, 0x1ba5U };
+        for (int k = 0; k < 2; k++) {
+            uint32_t b = sc_bases[k];
+            assert(cw_decode_insn_tramp_call(&dec, b + 0x05U, &o) == 0U && memcmp(o.bytes, e0, 4) == 0);
+            assert(dec.cur_start == 0x3333ULL && dec.cur_ptr == 0x4444ULL);
+            assert(cw_decode_insn_tramp_call(&dec, b + 0x09U, &o) == 0U && memcmp(o.bytes, e1, 6) == 0);
+            assert(cw_decode_insn_tramp_call(&dec, b + 0x0fU, &o) == 0U && memcmp(o.bytes, e2, 4) == 0);
+            assert(cw_decode_insn_tramp_call(&dec, b + 0x13U, &o) == 0U && memcmp(o.bytes, e3, 5) == 0);
+        }
+        /* Unverified pgo (0x444) must NOT rewrite and must NOT enter slow path */
+        uint32_t before = g_slow_calls;
+        assert(cw_decode_insn_tramp_call(&dec, 0x2444U + 0x05U, &o) == 0U && o.bytes[2] == 0x53 && o.bytes[3] == 0xa0);
+        assert(cw_decode_insn_tramp_call(&dec, 0x2444U + 0x13U, &o) == 0U && o.bytes[1] == 0x33 && o.bytes[2] == 0xc7);
+        assert(g_slow_calls == before);
+    }
+
+    /* 7. Guard-page tail safety: over-extended end reaching into PROT_NONE must never fault */
+    {
+        uint32_t orig_seen = g_orig_calls;
+        g_cw_orig_decode_insn = fake_orig_decode_1byte;
+        FakeDec dec_over = { 0, exe_va, exe_va + pgsz * 3 + 0x40, 0, 0 };
+        DecOut o;
+        assert(cw_decode_insn_tramp_call(&dec_over, (uint32_t)(pgsz * 3 - 1), &o) == 0U && o.bytes[0] == 0xc3);
+        assert(cw_decode_insn_tramp_call(&dec_over, (uint32_t)(pgsz * 3 - 2), &o) == 0U && o.bytes[0] == 0x48);
+        assert(cw_decode_insn_tramp_call(&dec_over, (uint32_t)(pgsz * 3 - 3), &o) == 0U && o.bytes[0] == 0xf0);
+        assert(g_orig_calls == orig_seen + 3);
+        g_cw_orig_decode_insn = fake_orig_decode_insn;
+    }
+
+    /* 7b. Verify NEON callee/caller registers survive .Lcw_dec_slow intact */
+    {
+        FakeDec dec = { 0, exe_va, exe_va + pgsz * 3, 0, 0 };
+        DecOut o;
+        uint64_t lo_in = 0x0123456789abcdefULL, hi_in = 0xfedcba9876543210ULL;
+        uint64_t lo_out = 0, hi_out = 0;
+        __asm__ volatile(
+            "fmov d0, %[lo]\n"
+            "ins  v0.d[1], %[hi]\n"
+            "mov  x0, %[dec]\n"
+            "mov  w1, %w[off]\n"
+            "mov  x2, %[out]\n"
+            "bl   _cw_decode_insn_tramp\n"
+            "umov %[lo_o], v0.d[0]\n"
+            "umov %[hi_o], v0.d[1]\n"
+            : [lo_o] "=r"(lo_out), [hi_o] "=r"(hi_out)
+            : [lo] "r"(lo_in), [hi] "r"(hi_in), [dec] "r"(&dec), [off] "r"(0x2345U), [out] "r"(&o)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+              "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "v0", "cc", "memory");
+        assert(lo_out == lo_in && hi_out == hi_in);
+        assert(o.bytes[0] == 0x40 && o.bytes[1] == 0x8b && o.bytes[2] == 0xbe && o.bytes[3] == 0x54);
+    }
+
+    /* 8. Verify passive alignment-abort debug logging captures pre-call arm_pc/insn + x86 rip/rva/bytes */
+    {
+        struct { uint64_t esr_pad; uint32_t esr; uint32_t pad2; uint64_t regs[33]; } ss_box;
+        memset(&ss_box, 0, sizeof(ss_box));
+        ss_box.esr = 0x92000021U; /* alignment data abort */
+        ss_box.regs[32] = exe_va + 0x2345U;
+        struct { uint32_t kind; uint32_t pad; uint64_t acc; uint64_t far; uint64_t *ss; } exc;
+        exc.kind = 1; exc.pad = 0; exc.acc = 2; exc.far = 0x123456782c4cULL; exc.ss = ss_box.regs;
+        int dummy_ctx = 1;
+        g_mock_x86_rip = exe_va + 0x2376U; /* lock cmpxchg at +0x31 */
+        g_orig_determine_action = mock_orig_det_action;
+        g_orig_convert_to_x86 = mock_convert_to_x86;
+        g_fs_promote_enabled = 0;
+        g_debug_enabled = 1;
+        assert(my_determine_action(1, &dummy_ctx, &exc) == 3);
+        assert(atomic_load(&g_align_diag_hits) == 1U);
+    }
+
+    munmap(raw, raw_span);
+    printf("CW_DECODE_JIT_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=15.0 \
+  -I"$kit/tools" -o "$tmp/test_cw_decode_jit" \
+  "$tmp/test_cw_decode_jit.c" "$kit/tools/coldwar-crossarch-tramp.S"
+codesign -fs - "$tmp/test_cw_decode_jit" >/dev/null 2>&1
+cw_jit_out=$("$tmp/test_cw_decode_jit" 2>&1)
+printf '%s\n' "$cw_jit_out" | grep -Fxq 'CW_DECODE_JIT_OK'
+printf '%s\n' "$cw_jit_out" | grep -Fq 'rva=0x2345 pgo=0x345 disp=0x2c54 -> 32b atomic'
+printf '%s\n' "$cw_jit_out" | grep -Fq '[cw-ca] JIT-rewrote Bink StreamClose insn'
+printf '%s\n' "$cw_jit_out" | grep -Fq '[cw-ca] align-abort action=3'
+printf '%s\n' "$cw_jit_out" | grep -Fq 'rva=0x0000000000002376 bytes=f0 4c 0f b1 b6 54 2c 00 00'
+! printf '%s\n' "$cw_jit_out" | grep -Fq 'deadbeef0000'
+echo "PASS Cold War main-EXE-scoped build-agnostic unaligned reader-lock JIT rewrite, DLL isolation, page-tail guard, StreamClose, and debug align-abort unit tests"

@@ -910,6 +910,10 @@ launch_native() {
     export PS2_GS=classic PS2_GS_METAL="$renderer" PS2_SHARP_2D=1 PS2_LOOK=crisp
     export SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0
     export SDL_MOUSE_RELATIVE_SCALING=0 SDL_MOUSE_RELATIVE_SYSTEM_SCALE=0
+    if [ -f "$kit/tools/gamecontrollerdb.sh" ]; then
+        . "$kit/tools/gamecontrollerdb.sh"
+        sil_configure_sdl_gamecontrollerdb
+    fi
     export SIL_COD3_SCREEN="$display" SIL_COD3_REVISION="$revision"
     export SIL_COD3_RUMBLE="$rumble" SIL_COD3_STICK_DEADZONE="$deadzone"
     # Borderless desktop fullscreen avoids the focus loss caused by a

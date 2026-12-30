@@ -8,6 +8,7 @@ import tempfile
 
 _VALID_PMODES = frozenset({"t4mp", "t4sp", "t5mp", "t5sp", "t6mp", "t6zm", "iw5mp"})
 _IPV4_PORT_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$")
+_FORBIDDEN_FS_GAME_CHARS = set(':*?"<>|+\\;')
 
 
 def _valid_connect_address(addr):
@@ -19,6 +20,29 @@ def _valid_connect_address(addr):
     if any(o < 0 or o > 255 for o in octets) or not (1 <= port <= 65535):
         return None
     return f"{octets[0]}.{octets[1]}.{octets[2]}.{octets[3]}:{port}"
+
+
+def _valid_launcher_fs_game(raw):
+    """Validate fs_game against both path safety and plutonium-launcher-win32.exe rules."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or len(s) > 160:
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in s):
+        return None
+    if any(c in _FORBIDDEN_FS_GAME_CHARS for c in s):
+        return None
+    if "//" in s or "/*" in s:
+        return None
+    s = s.strip("/")
+    parts = s.split("/")
+    if len(parts) != 2 or parts[0].lower() != "mods":
+        return None
+    mod = parts[1]
+    if not mod or mod in (".", "..") or mod.startswith(".") or mod.endswith((".", " ", "\t")):
+        return None
+    return f"mods/{mod}"
 
 
 def _atomic_write_json(path, obj):
@@ -96,9 +120,17 @@ def main():
             return 0
 
         if action == "set-connect":
-            if len(args) != 2:
+            if len(args) not in (2, 4):
                 return 1
-            pmode, raw_addr = args
+            pmode, raw_addr = args[0], args[1]
+            fs_game = None
+            if len(args) == 4:
+                if args[2] != "--fs-game":
+                    return 1
+                if args[3]:
+                    fs_game = _valid_launcher_fs_game(args[3])
+                    if not fs_game:
+                        return 1
             addr = _valid_connect_address(raw_addr)
             if pmode not in _VALID_PMODES or not addr:
                 return 1
@@ -116,7 +148,14 @@ def main():
                 "prevValue": prev_val,
             })
             base = prev_val.strip()
-            launch_args[pmode] = f"{base} +connect {addr}" if base else f"+connect {addr}"
+            parts = []
+            if base:
+                parts.append(base)
+            if fs_game:
+                fs_token = f'"{fs_game}"' if any(c.isspace() for c in fs_game) else fs_game
+                parts.append(f"+set fs_game {fs_token}")
+            parts.append(f"+connect {addr}")
+            launch_args[pmode] = " ".join(parts)
             config["launchArgs"] = launch_args
             _atomic_write_json(path, config)
             return 0

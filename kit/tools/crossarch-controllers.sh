@@ -18,6 +18,11 @@
 #     SIL_PS4_BT_RUMBLE=0, SIL_PS5_BT_RUMBLE=0, or explicit
 #     SDL_JOYSTICK_HIDAPI_PS{4,5}_RUMBLE=0 (for third-party DS4 clones).
 
+_sil_ca_src="${BASH_SOURCE[0]}"
+if [[ "$_sil_ca_src" == */* ]]; then _sil_ca_raw="${_sil_ca_src%/*}"; else _sil_ca_raw="."; fi
+_sil_ca_dir=$(cd "$_sil_ca_raw" 2>/dev/null && pwd) || _sil_ca_dir="${kit:-}/tools"
+[ -f "$_sil_ca_dir/gamecontrollerdb.sh" ] && . "$_sil_ca_dir/gamecontrollerdb.sh"
+
 sil_ca_probe_input_monitoring() {
   case "${SIL_INPUT_MONITORING:-}" in
     0|1) printf '%s\n' "$SIL_INPUT_MONITORING"; return 0 ;;
@@ -43,6 +48,9 @@ sil_ca_setup_controller_env() {
   export SIL_INPUT_MONITORING="$im"
 
   export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS="${SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS:-1}"
+  if declare -F sil_configure_sdl_gamecontrollerdb >/dev/null 2>&1; then
+    sil_configure_sdl_gamecontrollerdb
+  fi
 
   # Use physical Xbox/PlayStation button positions on Nintendo Switch / GameCube /
   # 8BitDo Switch-mode pads by default (matches CoD prompts & muscle memory);
