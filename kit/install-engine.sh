@@ -131,6 +131,12 @@ except (ValueError, KeyError, TypeError, StopIteration):
   fi
   mkdir -p "$dest/bin"
   mv -f "$tmp/x87sidecar" "$dest/bin/x87sidecar"
+  if [ -x "$kit/payload/x87/x87-bundle" ]; then
+    cp -p "$kit/payload/x87/x87-bundle" "$tmp/x87-bundle"
+    xattr -d com.apple.quarantine "$tmp/x87-bundle" 2>/dev/null || true
+    chmod 755 "$tmp/x87-bundle" 2>/dev/null || true
+    mv -f "$tmp/x87-bundle" "$dest/bin/x87-bundle"
+  fi
   rm -rf "$tmp"
   x87_tmp=
   echo "$tag" > "$dest/x87sidecar.version.new"

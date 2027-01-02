@@ -564,10 +564,14 @@ awk '/^install_own_engine_module ntdll\.so/,/Warning: could not install the ntdl
   grep -Fq '8062ae779b0fa10f5913d0cff992ef69bd16243ae1f1c6789bc562147d713ca8'
 awk '/^install_own_engine_module ntdll\.so/,/Warning: could not install the ntdll update/' "$kit/launch.sh" |
   grep -Fq '2068ba701d0c64ec4a9a4304103380582487beaa8f6df4f98bee997c75623dfc'
+awk '/^install_own_engine_module ntdll\.so/,/Warning: could not install the ntdll update/' "$kit/launch.sh" |
+  grep -Fq '1de9e9e85c2733340b94d3414e1272b939e6e16b1ccb2a8820c1529604f976d6'
 awk '/^[[:space:]]*mt_sync_module ntdll\.so/,/\|\| true/' "$kit/bo3-modtools.sh" |
   grep -Fq '8062ae779b0fa10f5913d0cff992ef69bd16243ae1f1c6789bc562147d713ca8'
 awk '/^[[:space:]]*mt_sync_module ntdll\.so/,/\|\| true/' "$kit/bo3-modtools.sh" |
   grep -Fq '2068ba701d0c64ec4a9a4304103380582487beaa8f6df4f98bee997c75623dfc'
+awk '/^[[:space:]]*mt_sync_module ntdll\.so/,/\|\| true/' "$kit/bo3-modtools.sh" |
+  grep -Fq '1de9e9e85c2733340b94d3414e1272b939e6e16b1ccb2a8820c1529604f976d6'
 awk '/^install_own_engine_module winemac\.so/,/Warning: could not install the Mac window driver update/' "$kit/launch.sh" |
   grep -Fq 'b5d7d9df4d61caf1c1c1f04b22a26b765c6fb4b5ba529f813bb4a1caa087960d'
 awk '/^install_own_engine_module winemac\.so/,/Warning: could not install the Mac window driver update/' "$kit/launch.sh" |
@@ -1052,6 +1056,19 @@ echo "8. Rosetta DX12 (bo7-kronos.sh, mw19.sh), battlenet.sh, and steam.sh winem
     grep -Fq 'rosetta-hot-pages.sh' "$_rhp_sc"
     grep -Fq 'sil_rosetta_hot_pages_resolve' "$_rhp_sc"
   done
+
+  # 9d. Verify x87-bundle is staged into $engine/bin (never AppTranslocation $kit path in user.reg)
+  mkdir -p "$sb_kit/payload/x87"
+  cp -p "$kit/payload/x87/x87-bundle" "$sb_kit/payload/x87/x87-bundle"
+  printf '#!/bin/sh\nexit 0\n' > "$sb_home/engine/bin/x87sidecar"
+  chmod +x "$sb_home/engine/bin/x87sidecar"
+  rm -f "$sb_home/engine/bin/x87-bundle"
+  LAUNCH_ARGS=(bo2 zombies Player --lan)
+  run_sb SIL_MACOS_MAJOR=27 X87=1 WINELOADER="$sb_home/engine/lib/wine/x86_64-unix/wine"
+  [ -x "$sb_home/engine/bin/x87-bundle" ]
+  cmp -s "$kit/payload/x87/x87-bundle" "$sb_home/engine/bin/x87-bundle"
+  grep -Fq "\"X87_SIDECAR_PATH\"=\"$sb_home/engine/bin/x87-bundle\"" "$sb_home/prefix/user.reg"
+  rm -f "$sb_home/engine/bin/x87sidecar" "$sb_home/engine/bin/x87-bundle"
 )
 echo "9. Rosetta 2 hot-pages macOS version & title scoping tests passed"
 

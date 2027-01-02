@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.7.11
+
+### Plutonium & Classic Games
+
+- Fixed Plutonium games hanging on startup on macOS Tahoe.
+- Fixed x87 acceleration breaking when Siliconium is opened directly from Downloads instead of Applications.
+
 ## 1.7.10
 
 ### Plutonium Mods

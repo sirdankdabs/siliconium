@@ -1347,7 +1347,8 @@ install_own_engine_module ntdll.so \
   7d48fea8725d61f3fad9068e5693ee69f61680c961eafe6acf80b60501516531 \
   8062ae779b0fa10f5913d0cff992ef69bd16243ae1f1c6789bc562147d713ca8 \
   2068ba701d0c64ec4a9a4304103380582487beaa8f6df4f98bee997c75623dfc \
-  cf6619544a4201c18b4b337f6cbc15dc6a3a2cf489ab4d3aedbadcc167d64ae4 ||
+  cf6619544a4201c18b4b337f6cbc15dc6a3a2cf489ab4d3aedbadcc167d64ae4 \
+  1de9e9e85c2733340b94d3414e1272b939e6e16b1ccb2a8820c1529604f976d6 ||
   printf '%s\n' 'Warning: could not install the ntdll update.' >&2
 export SIL_BATCH_SDL_STICKS=0
 unset SIL_BO1_BATCH_SWITCH_STICKS
@@ -2669,7 +2670,21 @@ if [ "${X87:-1}" = 1 ] && [ -x "$engine/bin/x87sidecar" ]; then
   # the active app (the menu bar stayed over the game until a click); the
   # shim hands the sidecar the bundle's copy of the loader instead
   if [ -x "$kit/payload/x87/x87-bundle" ] && [ -n "${WINELOADER:-}" ]; then
-    set_env X87_SIDECAR_PATH "$kit/payload/x87/x87-bundle"
+    # Stage x87-bundle into $engine/bin so user.reg never records a transient
+    # AppTranslocation path if Siliconium.app is opened directly from Downloads.
+    x87_bundle_path="$engine/bin/x87-bundle"
+    if [ ! -x "$x87_bundle_path" ] || ! cmp -s "$kit/payload/x87/x87-bundle" "$x87_bundle_path" 2>/dev/null; then
+      x87_bundle_tmp=$(mktemp "$engine/bin/.x87-bundle.XXXXXX" 2>/dev/null || true)
+      if [ -n "$x87_bundle_tmp" ] && cp -p "$kit/payload/x87/x87-bundle" "$x87_bundle_tmp" 2>/dev/null; then
+        xattr -d com.apple.quarantine "$x87_bundle_tmp" 2>/dev/null || true
+        chmod 755 "$x87_bundle_tmp" 2>/dev/null || true
+        mv -f "$x87_bundle_tmp" "$x87_bundle_path" 2>/dev/null || { rm -f "$x87_bundle_tmp"; x87_bundle_path="$kit/payload/x87/x87-bundle"; }
+      else
+        rm -f "${x87_bundle_tmp:-}" 2>/dev/null || true
+        x87_bundle_path="$kit/payload/x87/x87-bundle"
+      fi
+    fi
+    set_env X87_SIDECAR_PATH "$x87_bundle_path"
     set_env SIL_X87_SIDECAR "$engine/bin/x87sidecar"
   else
     set_env X87_SIDECAR_PATH "$engine/bin/x87sidecar"

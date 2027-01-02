@@ -22,6 +22,12 @@ fi
 grep -Fq 'if (machine != X87_MACHINE_I386)' "$src/dlls/ntdll/unix/x87sidecar.c"
 grep -Fq 'SIL_HWBP64' "$src/dlls/ntdll/unix/hwbp64.c"
 grep -Fq "sil_hwbp64_en = (e && *e == '1') ? 1 : 0;" "$src/dlls/ntdll/unix/hwbp64.c"
+grep -Fq 'sil_hwbp64_signal_active' "$src/dlls/ntdll/unix/hwbp64.c"
+grep -Fq 'sil_hwbp64_signal_active' "$src/dlls/ntdll/unix/signal_x86_64.c"
+if grep -Fq '__thread' "$src/dlls/ntdll/unix/hwbp64.c"; then
+  echo "FAIL: hwbp64.c must not use __thread TLS inside signal handlers" >&2
+  exit 1
+fi
 grep -Fq 'sil_hwbp64_handle_segv' "$src/dlls/ntdll/unix/signal_x86_64.c"
 grep -Fq SIL_BATCH_SDL_STICKS "$src/dlls/winebus.sys/bus_sdl.c"
 grep -Fq SIL_COREAUDIO_HAL_PERIOD "$src/dlls/winecoreaudio.drv/coreaudio.c"

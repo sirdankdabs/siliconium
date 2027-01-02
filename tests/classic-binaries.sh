@@ -189,18 +189,42 @@ done
 main_ntdll="$kit/payload/x86_64-unix/ntdll.so"
 LC_ALL=C grep -aFq 'SIL_HWBP64' "$main_ntdll" || fail "x86_64-unix/ntdll.so missing SIL_HWBP64"
 nm "$main_ntdll" > "$tmp/main-ntdll-nm.out" || fail "x86_64-unix/ntdll.so nm failed"
-for sym in _sil_hwbp64_enabled _sil_hwbp64_set_context _sil_hwbp64_handle_segv _sil_hwbp64_handle_trap; do
+for sym in _sil_hwbp64_enabled _sil_hwbp64_signal_active _sil_hwbp64_set_context _sil_hwbp64_handle_segv _sil_hwbp64_handle_trap; do
   grep -Fq " $sym" "$tmp/main-ntdll-nm.out" || fail "x86_64-unix/ntdll.so missing required symbol $sym"
 done
 /usr/bin/python3 -I - "$main_ntdll" <<'PY'
 import re, subprocess, sys
-asm = subprocess.check_output(["objdump", "-d", "--disassemble-symbols=_sil_hwbp64_enabled", sys.argv[1]], text=True)
+ntdll = sys.argv[1]
+asm = subprocess.check_output(["objdump", "-d", "--disassemble-symbols=_sil_hwbp64_enabled", ntdll], text=True)
 if not re.search(r"cmpb\s+\$0x31,\s*\(%r[a-z0-9]+\)", asm):
     sys.exit(f"FAIL: _sil_hwbp64_enabled must be strictly opt-in (*e == '1'):\n{asm}")
+
+# Async-signal-safety gate: hwbp64 must NEVER use __thread TLS (_tlv_get_addr)
+# inside SIGSEGV/SIGTRAP handlers, and segv_handler/trap_handler must fast-skip
+# via _sil_hwbp64_signal_active when no HWBP pages or steps are armed.
+nm_m = subprocess.check_output(["nm", "-m", ntdll], text=True)
+for forbidden_tlv in ("_tls_step_page", "_tls_skip_rip", "_tls_was_tf", "_tls_step_pushf", "_tls_step_popf"):
+    if forbidden_tlv in nm_m:
+        sys.exit(f"FAIL: x86_64-unix/ntdll.so still defines non-async-signal-safe TLV {forbidden_tlv}")
+
+for fn in ("_sil_hwbp64_handle_segv", "_sil_hwbp64_handle_trap"):
+    fn_asm = subprocess.check_output(["objdump", "-d", f"--disassemble-symbols={fn}", ntdll], text=True)
+    if re.search(r"callq\s+\*\(%rdi\)", fn_asm):
+        sys.exit(f"FAIL: {fn} calls _tlv_get_addr (not async-signal-safe):\n{fn_asm[:800]}")
+
+for fn in ("_segv_handler", "_trap_handler"):
+    fn_asm = subprocess.check_output(["objdump", "-d", f"--disassemble-symbols={fn}", ntdll], text=True)
+    if "<_sil_hwbp64_signal_active>" not in fn_asm:
+        sys.exit(f"FAIL: {fn} must guard hwbp64 dispatch via _sil_hwbp64_signal_active")
 PY
 if [ -f "$root/kit/patches/wine-ntdll-hwbp64.patch" ]; then
   grep -Fq "sil_hwbp64_en = (e && *e == '1') ? 1 : 0;" "$root/kit/patches/wine-ntdll-hwbp64.patch" || \
     fail "kit/patches/wine-ntdll-hwbp64.patch SIL_HWBP64 must be opt-in"
+  grep -Fq "sil_hwbp64_signal_active" "$root/kit/patches/wine-ntdll-hwbp64.patch" || \
+    fail "kit/patches/wine-ntdll-hwbp64.patch missing sil_hwbp64_signal_active fast-skip"
+  if grep -Fq "__thread" "$root/kit/patches/wine-ntdll-hwbp64.patch"; then
+    fail "kit/patches/wine-ntdll-hwbp64.patch must not use __thread TLS inside signal handlers"
+  fi
 fi
 
 # Verify Battle.net overlay-specific patches in kit/payload/battlenet/ntdll.so
@@ -534,6 +558,7 @@ expected_baselines = {
         "d72f4350b1a9533fa772482e6734da57b4b5f611711d57994756a71fa0778715",
         "2068ba701d0c64ec4a9a4304103380582487beaa8f6df4f98bee997c75623dfc",
         "cf6619544a4201c18b4b337f6cbc15dc6a3a2cf489ab4d3aedbadcc167d64ae4",
+        "1de9e9e85c2733340b94d3414e1272b939e6e16b1ccb2a8820c1529604f976d6",
     ],
     "winebus.so": [
         "b6790857a870c4fb717b048f9524e9754548c21ccd89a30c1b04a8c4d68b64da",
