@@ -179,23 +179,76 @@ do {
   check(r.kind == "kept", "0.0 Hz candidate must not falsely trigger faster over 50 Hz original")
 }
 
-// Fixed-Hz upgrades STILL work identically: 157 -> 160 Hz and 60 -> 120 Hz
+// Fixed-Hz policy: preserve desktop wire timing (zero DP retrain blackout) for
+// user-chosen Hz and tiny < 15 Hz jumps unless SIL_BOOST_HZ=1, while still
+// upgrading genuinely capped HiDPI panels (60 Hz HiDPI -> 120 Hz 1x).
 do {
+  // Tiny < 15 Hz jump (157 -> 160 Hz) stays at 157 Hz by default, upgrades with boostHz=true
   let orig157 = mk(id: 40, w: 2304, h: 1296, pw: 4608, ph: 2592, hz: 157.0, flags: fValidSafe | fNative)
   let mode160 = mk(id: 41, w: 2304, h: 1296, hz: 160.0, flags: fValidSafe)
   let mode157 = mk(id: 42, w: 2304, h: 1296, hz: 157.0, flags: fValidSafe)
   for keep in ["1", "3"] {
-    let up = decideMode(original: orig157, allModes: [orig157, mode157, mode160], width: 2304, height: 1296, keepMode: keep, nominalHz: 157.0)
-    check(up.kind == "1x" && up.mode.modeID == 41, "157 Hz HiDPI -> 160 Hz 1x must upgrade (keep=\(keep))")
+    let stay = decideMode(original: orig157, allModes: [orig157, mode157, mode160], width: 2304, height: 1296, keepMode: keep, nominalHz: 157.0)
+    check(stay.kind == "kept" && stay.modeIndex == nil, "157 Hz HiDPI with 157/160 1x must stay kept by default (keep=\(keep)), got \(stay.kind)")
+    let up = decideMode(original: orig157, allModes: [orig157, mode157, mode160], width: 2304, height: 1296, keepMode: keep, nominalHz: 157.0, boostHz: true)
+    check(up.kind == "1x" && up.mode.modeID == 41, "157 Hz HiDPI -> 160 Hz 1x must upgrade with boostHz=true (keep=\(keep))")
   }
+  // Scaled HiDPI at 157 Hz under keep=0/1 picks same-Hz 157 Hz 1x (not 160 Hz) unless boostHz=true
+  let scaled157 = mk(id: 45, w: 2304, h: 1296, pw: 4608, ph: 2592, hz: 157.0, flags: fValidSafe)
+  for keep in ["0", "1"] {
+    let same = decideMode(original: scaled157, allModes: [scaled157, mode157, mode160], width: 2304, height: 1296, keepMode: keep, nominalHz: 157.0)
+    check(same.kind == "1x" && same.mode.modeID == 42, "Scaled 157 Hz HiDPI (keep=\(keep)) must pick 157 Hz 1x by default, got id=\(same.mode.modeID)")
+    let boost = decideMode(original: scaled157, allModes: [scaled157, mode157, mode160], width: 2304, height: 1296, keepMode: keep, nominalHz: 157.0, boostHz: true)
+    check(boost.kind == "1x" && boost.mode.modeID == 41, "Scaled 157 Hz HiDPI (keep=\(keep), boostHz=true) must pick 160 Hz 1x")
+  }
+
+  // User-chosen 144 Hz on a 157 Hz-capable HiDPI display (external 4K display):
+  // stays 144 Hz (kept under keep=3, 144 Hz 1x under keep=0/1, 1920x1080 144 Hz 1x for DX12),
+  // and upgrades to 157 Hz only with boostHz=true (SIL_BOOST_HZ=1).
+  let xbHi157 = mk(id: 90, w: 2048, h: 1152, pw: 4096, ph: 2304, hz: 157.0, flags: fValidSafe)
+  let xb1x157 = mk(id: 91, w: 2048, h: 1152, hz: 157.0, flags: fValidSafe)
+  let xb1x144 = mk(id: 92, w: 2048, h: 1152, hz: 144.0, flags: fValidSafe)
+  let xbHi144 = mk(id: 93, w: 2048, h: 1152, pw: 4096, ph: 2304, hz: 144.0, flags: fValidSafe)
+  let xb1080_157 = mk(id: 82, w: 1920, h: 1080, hz: 157.0, flags: fValidSafe)
+  let xb1080_144 = mk(id: 84, w: 1920, h: 1080, hz: 144.0, flags: fValidSafe)
+  let xbModes = [xbHi157, xb1x157, xb1x144, xbHi144, xb1080_157, xb1080_144]
+
+  let xbSmart = decideMode(original: xbHi144, allModes: xbModes, width: 2048, height: 1152, keepMode: "3", nominalHz: 144.0)
+  check(xbSmart.kind == "kept" && xbSmart.modeIndex == nil && xbSmart.mode.refreshRate == 144.0,
+        "144 Hz desktop on 157 Hz-capable HiDPI display must stay kept under keep=3, got \(xbSmart.kind) \(xbSmart.mode.refreshRate)")
+  for keep in ["0", "1"] {
+    let xbOneX = decideMode(original: xbHi144, allModes: xbModes, width: 2048, height: 1152, keepMode: keep, nominalHz: 144.0)
+    check(xbOneX.kind == "1x" && xbOneX.mode.modeID == 92 && xbOneX.mode.refreshRate == 144.0,
+          "144 Hz desktop under keep=\(keep) must pick 144 Hz 1x (id=92), got id=\(xbOneX.mode.modeID) hz=\(xbOneX.mode.refreshRate)")
+  }
+  let xbDX12 = decideMode(original: xbHi144, allModes: xbModes, width: 1920, height: 1080, keepMode: "0", nominalHz: 144.0)
+  check(xbDX12.kind == "1x" && xbDX12.mode.modeID == 84 && xbDX12.mode.refreshRate == 144.0,
+        "144 Hz desktop -> 1920x1080 1x must pick 144 Hz (id=84), got id=\(xbDX12.mode.modeID) hz=\(xbDX12.mode.refreshRate)")
+
+  // SIL_BOOST_HZ=1 opt-in upgrades 144 Hz -> 157 Hz
+  let xbBoostSmart = decideMode(original: xbHi144, allModes: xbModes, width: 2048, height: 1152, keepMode: "3", nominalHz: 144.0, boostHz: true)
+  check(xbBoostSmart.kind == "1x" && xbBoostSmart.mode.modeID == 91, "SIL_BOOST_HZ=1 under keep=3 must upgrade 144 -> 157 Hz 1x")
+  let xbBoostDX12 = decideMode(original: xbHi144, allModes: xbModes, width: 1920, height: 1080, keepMode: "0", nominalHz: 144.0, boostHz: true)
+  check(xbBoostDX12.kind == "1x" && xbBoostDX12.mode.modeID == 82, "SIL_BOOST_HZ=1 for 1920x1080 must pick 157 Hz 1x")
+
+  // User-chosen 120 Hz on a 157 Hz-capable HiDPI display (> 15 Hz gap, but HiDPI already offers 157 Hz) stays 120 Hz
+  let xbHi120 = mk(id: 94, w: 2048, h: 1152, pw: 4096, ph: 2304, hz: 120.0, flags: fValidSafe)
+  let xb1x120 = mk(id: 95, w: 2048, h: 1152, hz: 120.0, flags: fValidSafe)
+  let xb120Modes = [xbHi157, xb1x157, xbHi120, xb1x120]
+  let xb120Smart = decideMode(original: xbHi120, allModes: xb120Modes, width: 2048, height: 1152, keepMode: "3", nominalHz: 120.0)
+  check(xb120Smart.kind == "kept" && xb120Smart.modeIndex == nil, "User-chosen 120 Hz on 157 Hz-capable HiDPI display must stay kept under keep=3")
+  let xb120OneX = decideMode(original: xbHi120, allModes: xb120Modes, width: 2048, height: 1152, keepMode: "0", nominalHz: 120.0)
+  check(xb120OneX.kind == "1x" && xb120OneX.mode.modeID == 95, "User-chosen 120 Hz on 157 Hz-capable HiDPI display under keep=0 must pick 120 Hz 1x")
+
+  // Genuinely capped 60 Hz HiDPI -> 120 Hz 1x STILL upgrades (even when a 60 Hz 1x mode exists)
   let orig60 = mk(id: 43, pw: 5120, ph: 2880, hz: 60.0, flags: fValidSafe | fNative)
+  let mode60_1x = mk(id: 46, hz: 60.0, flags: fValidSafe)
   let mode120 = mk(id: 44, hz: 120.0, flags: fValidSafe)
   for keep in ["1", "3"] {
-    let up = decideMode(original: orig60, allModes: [orig60, mode120], width: 2560, height: 1440, keepMode: keep, nominalHz: 60.0)
-    check(up.kind == "1x" && up.mode.modeID == 44, "60 Hz HiDPI -> 120 Hz 1x must upgrade (keep=\(keep))")
+    let up = decideMode(original: orig60, allModes: [orig60, mode60_1x, mode120], width: 2560, height: 1440, keepMode: keep, nominalHz: 60.0)
+    check(up.kind == "1x" && up.mode.modeID == 44, "Capped 60 Hz HiDPI -> 120 Hz 1x must still upgrade (keep=\(keep))")
   }
   // Equal-Hz scaled HiDPI still respects keepMode 0/1 -> 1x and 2/3 -> kept
-  let scaled157 = mk(id: 45, w: 2304, h: 1296, pw: 4608, ph: 2592, hz: 157.0, flags: fValidSafe)
   check(decideMode(original: scaled157, allModes: [scaled157, mode157], width: 2304, height: 1296, keepMode: "0", nominalHz: 157.0).kind == "1x", "keep=0 switches scaled HiDPI")
   check(decideMode(original: scaled157, allModes: [scaled157, mode157], width: 2304, height: 1296, keepMode: "1", nominalHz: 157.0).kind == "1x", "keep=1 switches scaled HiDPI")
   check(decideMode(original: scaled157, allModes: [scaled157, mode157], width: 2304, height: 1296, keepMode: "2", nominalHz: 157.0).kind == "kept", "keep=2 keeps scaled HiDPI")

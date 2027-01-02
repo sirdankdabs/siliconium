@@ -78,6 +78,9 @@ struct StatusSnapshot: Equatable, Sendable {
     var iw8IsV138: Bool { iw8BuildInfo.isV138 }
     var iw8NativeKit = false
     var iw8CrossArchKit = false
+    var iw8xInstalled = false
+    var iw8xWebView2Installed = false
+    var iw8xPrefixExists = false
     var coldWarCrossArchKit = false
     var bo6CrossArchKit: Bool { coldWarCrossArchKit }
     var mw2EnhancedDX12Kit = false
@@ -90,13 +93,13 @@ struct StatusSnapshot: Equatable, Sendable {
     var cod3Ready: Bool { cod3Disc != nil }
 
     mutating func updateIW8Folder(_ folder: URL) {
-        let installation = IW8Folder(folder, sharedClient: Paths.home.appendingPathComponent("iw8mod/version.dll"))
+        let installation = IW8Folder(folder, sharedClient: Paths.home.appendingPathComponent("iw8mod/iw8-mod.exe"))
         iw8HasDriver = installation.hasDriver
         iw8BuildInfo = installation.buildInfo
         iw8DiscordDLL = installation.discordDLLState
         iw8ClientProblem = installation.clientProblem
         // Keep the folder selectable so the user gets the Play button immediately; missing or
-        // invalid version.dll is surfaced in-tab and via the MissingClientSheet popup on Play.
+        // invalid iw8-mod.exe is surfaced in-tab and via the MissingClientSheet popup on Play.
         folderProblems[.iw8mod] = installation.manifestProblem
     }
 
@@ -179,12 +182,23 @@ struct StatusSnapshot: Equatable, Sendable {
                 || has("CrossArchitecture.framework/Versions/A/CrossArchitecture"))
             && has("wine/aarch64-windows/dxgi.dll")
             && has("wine/aarch64-windows/d3d12core.dll")
+        let iw8xPrefix = Paths.home.appendingPathComponent("prefix-iw8x-crossarch")
+        snap.iw8xPrefixExists = fm.fileExists(atPath: iw8xPrefix.path)
+        let iw8xExe = iw8xPrefix.appendingPathComponent("drive_c/Program Files/IW8x/IW8x.exe")
+        snap.iw8xInstalled = fm.fileExists(atPath: iw8xExe.path)
+        let wv2AppDir = iw8xPrefix.appendingPathComponent("drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application")
+        if let versions = try? fm.contentsOfDirectory(atPath: wv2AppDir.path) {
+            snap.iw8xWebView2Installed = versions.contains { ver in
+                fm.fileExists(atPath: wv2AppDir.appendingPathComponent(ver)
+                    .appendingPathComponent("EBWebView/x64/EmbeddedBrowserWebView.dll").path)
+            }
+        }
         for game in Game.allCases {
             guard let key = game.folderKey, let path = settings[key], !path.isEmpty else { continue }
             let url = URL(fileURLWithPath: path)
             let hasMarker: Bool
-            if game == .iw8mod {
-                hasMarker = IW8Folder.hasFile(in: url, named: ["ModernWarfare.exe"])
+            if game == .iw8mod || game == .iw8x {
+                hasMarker = IW8Folder.hasFile(in: url, named: IW8Folder.gameExecutables)
             } else if game == .t9mod {
                 hasMarker = AppState.resolveEntryCaseInsensitive("BlackOpsColdWar.exe", in: url) != nil
             } else if game == .iw6x {
@@ -392,6 +406,7 @@ final class AppState: ObservableObject {
     private var bo2Session: Process?
     var bo2SessionActive: Bool { running == .bo2 || bo2Session?.isRunning == true }
     private var gameWindowTask: Task<Void, Never>?
+    private var iw8xGameBootTask: Task<Void, Never>?
     private var bo3MacPresenceTask: Task<Void, Never>?
     private var setupNote: NSPanel?
     private var setupNoteModel: SetupNoteModel?
@@ -456,6 +471,7 @@ final class AppState: ObservableObject {
         refreshStatusSnapshot()
         refreshBO7Status()
         refreshBO6Status()
+        refreshIW8xStatus()
     }
 
     /// Reloads settings.conf from disk, preserving the last known valid Settings
@@ -641,8 +657,14 @@ final class AppState: ObservableObject {
             return nil
         }
         if game == .iw8mod {
-            guard IW8Folder.hasFile(in: url, named: ["ModernWarfare.exe"]) else {
-                return "That is not a Windows Modern Warfare (2019) folder: choose the one with ModernWarfare.exe."
+            guard IW8Folder.hasFile(in: url, named: IW8Folder.gameExecutables) else {
+                return "That is not a Windows Modern Warfare (2019) folder: choose the one with ModernWarfare.exe or game_dx12_ship_replay.exe."
+            }
+            return nil
+        }
+        if game == .iw8x {
+            guard IW8Folder.hasFile(in: url, named: IW8Folder.gameExecutables) else {
+                return "That is not a Windows Modern Warfare (2019) folder: choose the one with game_dx12_ship_replay.exe or ModernWarfare.exe."
             }
             return nil
         }
@@ -705,7 +727,7 @@ final class AppState: ObservableObject {
             guard has("iw3mp.exe"), has("main"), has("zone") else {
                 return "That is not a Windows Call of Duty 4 folder: choose the one with iw3mp.exe, main/ and zone/."
             }
-        case .plutonium, .iw6x, .s1x, .iw7mod, .horizonmw, .iw8mod, .ownFiles, .bo3, .steam, .battlenet, .t9mod, .t10mod, .kronos, .alterware:
+        case .plutonium, .iw6x, .s1x, .iw7mod, .horizonmw, .iw8mod, .iw8x, .ownFiles, .bo3, .steam, .battlenet, .t9mod, .t10mod, .kronos, .alterware:
             return nil
         }
         return nil
@@ -1028,7 +1050,8 @@ final class AppState: ObservableObject {
         case .s1x: "Download Advanced Warfare through CB Launcher first, then click Choose to link its folder in Siliconium (the folder with s1_mp64_ship.exe or s1_sp64_ship.exe, not a Steam Library folder)."
         case .iw7mod: "Choose the Windows folder containing iw7_ship.exe, common.ff and main/. Play starts IW7-Mod through CB Launcher. Steam downloads run from a separate copy."
         case .horizonmw: "Choose your Modern Warfare Remastered Multiplayer folder (Windows game files, with h1_mp64_ship.exe; if Horizon MW is already installed with hmw-mod.exe it launches right away, otherwise open HMW Launcher from this tab to install or verify it)."
-        case .iw8mod: "Choose your Modern Warfare (2019) folder containing ModernWarfare.exe (supported builds: 1.38 MP + Warzone, 1.44 Warzone, and 1.64 / 1.67 Warzone; Campaign files are not required). Requires version.dll from the Nebula Discord server placed next to ModernWarfare.exe."
+        case .iw8mod: "Choose your Modern Warfare (2019) folder containing ModernWarfare.exe or game_dx12_ship_replay.exe (supported builds: 1.38 MP + Warzone, 1.44 Warzone, and 1.64 / 1.67 Warzone; Campaign files are not required). Requires iw8-mod.exe from the Nebula Discord server placed inside the game folder."
+        case .iw8x: "Optionally choose an existing Modern Warfare (2019) folder containing game_dx12_ship_replay.exe or ModernWarfare.exe so Siliconium mounts it at C:\\iw8x-game inside IW8x."
         case .t9mod: "Choose the Windows Black Ops: Cold War folder containing BlackOpsColdWar.exe (from Steam Library or Your Own Game Files)."
         default: ""
         }
@@ -1071,6 +1094,24 @@ final class AppState: ObservableObject {
         case .needsGPTK4, .needsMacOS27: return false
         case .crossarch: return true
         }
+    }
+
+    func iw8xRuntime() -> IW8Runtime {
+        IW8Runtime.resolve(settings.values, warzone: true, hasDriver: false,
+                           nativeKit: snapshot.iw8NativeKit,
+                           crossArchKit: snapshot.coldWarCrossArchKit,
+                           buildFamily: .unknown)
+    }
+
+    func iw8xDescription() -> String {
+        // kit/iw8x.sh defaults to D3DM_MTL4=0 (Metal 3).
+        iw8xRuntime().description(IW8Preferences(iw8x: settings.values),
+                                  macOS: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+                                  warzone: false, isVerdansk: false, isV138: false)
+    }
+
+    var iw8xRuntimeReady: Bool {
+        iw8xRuntime() == .crossarch
     }
 
     func iwDX12Runtime(for titleId: String) -> IWDX12Runtime {
@@ -1568,9 +1609,22 @@ final class AppState: ObservableObject {
     @Published var steamDownloadCancelling: Set<String> = []
     private var steamLibraryRefreshing = false
     private var steamStorageRefreshing = false
+    struct IW8xStatus: Equatable, Sendable {
+        var installed = false
+        var webView2 = false
+        var gptk4 = false
+        var installedGamePath = ""
+        var shadersWarm = false
+    }
+
     private var bo7StatusRefreshing = false
     private var bo6StatusRefreshing = false
     private var bo6StatusNeedsRefresh = false
+    private var iw8xStatusRefreshing = false
+    private var iw8xStatusNeedsRefresh = false
+    @Published var iw8xDetectedGamePath: String = ""
+    @Published var iw8xShadersWarm: Bool = false
+    @Published var iw8xStatusLoaded: Bool = false
     struct PendingMW19SteamLaunch: Identifiable {
         let id = UUID()
         let title: SteamTitle
@@ -1692,6 +1746,55 @@ final class AppState: ObservableObject {
         st.ownSizeGB = Int(kv["own_size_gb"] ?? "0") ?? 0
         st.ownUsesT10 = kv["own_uses_t10"] == "yes"
         return st
+    }
+
+    nonisolated static func parseIW8xStatusOutput(_ raw: String) -> IW8xStatus {
+        var kv: [String: String] = [:]
+        for line in raw.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                kv[String(parts[0]).trimmingCharacters(in: .whitespaces)] =
+                    String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        var st = IW8xStatus()
+        st.installed = kv["installed"] == "1"
+        st.webView2 = kv["webview2"] == "1"
+        st.gptk4 = kv["gptk4"] == "1"
+        st.installedGamePath = kv["installed_game_path"] ?? ""
+        st.shadersWarm = kv["shaders_warm"] == "1"
+        return st
+    }
+
+    func refreshIW8xStatus() {
+        if iw8xStatusRefreshing {
+            iw8xStatusNeedsRefresh = true
+            return
+        }
+        iw8xStatusRefreshing = true
+        iw8xStatusNeedsRefresh = false
+        Task.detached(priority: .utility) {
+            let (raw, ok) = Self.captureChecked("iw8x.sh", ["status"])
+            let status = ok ? Self.parseIW8xStatusOutput(raw) : IW8xStatus()
+            await MainActor.run {
+                self.iw8xStatusRefreshing = false
+                if ok {
+                    if self.iw8xDetectedGamePath != status.installedGamePath {
+                        self.iw8xDetectedGamePath = status.installedGamePath
+                    }
+                    if self.iw8xShadersWarm != status.shadersWarm {
+                        self.iw8xShadersWarm = status.shadersWarm
+                    }
+                    if !self.iw8xStatusLoaded {
+                        self.iw8xStatusLoaded = true
+                    }
+                }
+                if self.iw8xStatusNeedsRefresh {
+                    self.iw8xStatusNeedsRefresh = false
+                    self.refreshIW8xStatus()
+                }
+            }
+        }
     }
 
     func refreshBO6Status() {
@@ -1841,22 +1944,25 @@ final class AppState: ObservableObject {
         return !(hasExe && hasXInput && hasRandgrid)
     }
 
-    /// Live readiness check for any of the three user-supplied third-party clients.
+    /// Live readiness check for any of the user-supplied third-party clients.
     func resolvedUserClientPath(for kind: UserClientRequirement, in gameFolder: URL?) -> String? {
         switch kind {
         case .t10Mod:
             return t10ModPath(for: gameFolder)
         case .iw8Mod:
-            let shared = Paths.home.appendingPathComponent("iw8mod/version.dll")
+            let shared = Paths.home.appendingPathComponent("iw8mod/iw8-mod.exe")
             if let gameFolder {
                 let check = IW8Folder(gameFolder, sharedClient: shared)
                 guard check.clientProblem == nil else { return nil }
-                if let local = Self.resolveEntryCaseInsensitive("version.dll", in: gameFolder) {
+                if let local = Self.resolveEntryCaseInsensitive("iw8-mod.exe", in: gameFolder) {
                     return local.path
                 }
                 return shared.path
             }
-            return UserClientRequirement.isValidRegularFile(shared, requirePE: true, expectedDLL: true) ? shared.path : nil
+            return UserClientRequirement.isValidRegularFile(shared, requirePE: true, expectedDLL: false) ? shared.path : nil
+        case .iw8x:
+            let exe = Paths.home.appendingPathComponent("prefix-iw8x-crossarch/drive_c/Program Files/IW8x/IW8x.exe")
+            return FileManager.default.fileExists(atPath: exe.path) ? exe.path : nil
         case .kronos:
             return kronosLauncherPath(for: gameFolder)
         }
@@ -1868,10 +1974,12 @@ final class AppState: ObservableObject {
         guard let gameFolder else { return nil }
         switch kind {
         case .iw8Mod:
-            let problem = IW8Folder(gameFolder, sharedClient: Paths.home.appendingPathComponent("iw8mod/version.dll")).clientProblem
+            let problem = IW8Folder(gameFolder, sharedClient: Paths.home.appendingPathComponent("iw8mod/iw8-mod.exe")).clientProblem
             if let problem, !problem.contains("is not installed yet") {
                 return problem
             }
+            return nil
+        case .iw8x:
             return nil
         case .t10Mod, .kronos:
             return kind.localEntryConflict(in: gameFolder)
@@ -1896,10 +2004,47 @@ final class AppState: ObservableObject {
         )
     }
 
-    /// Lets the user pick a downloaded client binary (`t10-mod.exe`, `version.dll`, or
+    /// Lets the user pick `IW8x.msi`, validates its OLE/CFB MSI header, and installs
+    /// Microsoft Edge WebView2 Runtime + IW8x into an isolated CrossArch Wine prefix.
+    func promptInstallIW8xMSI() -> Result<URL, IW8FolderError> {
+        guard progress == nil, running == nil else {
+            return .failure(.message("Wait for the current task or game to finish before installing IW8x."))
+        }
+        if !iw8xRuntimeReady {
+            let msg = iw8xRuntime() == .needsMacOS27
+                ? "Modern Warfare (2019) (IW8x) requires macOS 27 or later."
+                : "Import the full Apple Game Porting Toolkit 4 disk image (with CrossArchitecture) in IW8x Settings first."
+            return .failure(.message(msg))
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Install IW8x.msi"
+        panel.message = "Select IW8x.msi to install Microsoft Edge WebView2 Runtime and IW8x into an isolated CrossArch Wine prefix."
+        if let msiType = UTType(filenameExtension: "msi") {
+            panel.allowedContentTypes = [msiType]
+        }
+        guard panel.runModal() == .OK, let picked = panel.url else {
+            return .failure(.message(""))
+        }
+        guard UserClientRequirement.isValidMSIInstaller(picked) else {
+            return .failure(.message("The selected file (\(picked.lastPathComponent)) is not a valid Windows Installer (.msi) package. Download IW8x.msi from the IW8x Discord server and try again."))
+        }
+        runScript("iw8x.sh", ["install", picked.path], title: "Installing IW8x…") { [weak self] in
+            self?.refreshStatusSnapshot()
+            self?.refreshIW8xStatus()
+        }
+        return .success(picked)
+    }
+
+    /// Lets the user pick a downloaded client binary (`t10-mod.exe`, `iw8-mod.exe`, or
     /// `KronosLauncher.exe`) and copies it safely into their game folder (or shared client folder
     /// if no game folder is linked yet).
     func promptImportUserClient(for kind: UserClientRequirement, into gameFolder: URL?) -> Result<URL, IW8FolderError> {
+        if kind == .iw8x {
+            return promptInstallIW8xMSI()
+        }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -1985,6 +2130,9 @@ final class AppState: ObservableObject {
                 snapshot.updateIW8Folder(f)
             }
             refreshStatusSnapshot()
+        case .iw8x:
+            refreshStatusSnapshot()
+            refreshIW8xStatus()
         case .t10Mod:
             refreshBO6Status()
             refreshStatusSnapshot()
@@ -5805,6 +5953,7 @@ final class AppState: ObservableObject {
         case .iw7mod: engineInstalled && folderUsable(for: .iw7mod)
         case .horizonmw: engineInstalled && folderUsable(for: .horizonmw)
         case .iw8mod: folderUsable(for: .iw8mod) && iw8RuntimeReady(warzone: true)
+        case .iw8x: snapshot.iw8xInstalled && iw8xRuntimeReady
         case .t9mod:
             ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
                 && snapshot.coldWarCrossArchKit
@@ -5856,15 +6005,15 @@ final class AppState: ObservableObject {
         case .s1x: panel.message = "Select the Advanced Warfare folder you downloaded with CB Launcher (containing s1_mp64_ship.exe or s1_sp64_ship.exe, not a Steam Library folder) to link it in Siliconium."
         case .iw7mod: panel.message = "Choose the Infinite Warfare folder with iw7_ship.exe, common.ff and main/. Siliconium sends this folder to CB Launcher when you press Play."
         case .horizonmw: panel.message = "Choose your Modern Warfare Remastered Multiplayer folder (with h1_mp64_ship.exe; Steam downloads stay untouched)."
-        case .iw8mod: panel.message = expectedFolderDetail(game)
+        case .iw8mod, .iw8x: panel.message = expectedFolderDetail(game)
         case .t9mod: panel.message = "Choose your Black Ops: Cold War Windows folder containing BlackOpsColdWar.exe."
         default: panel.message = "Choose the \(game.title) game folder."
         }
         guard panel.runModal() == .OK, let selection = panel.url else { return }
         let url: URL
-        if game == .iw8mod {
+        if game == .iw8mod || game == .iw8x {
             guard let root = IW8Folder.selectedRoot(selection) else {
-                error = "Choose a single IW8-Mod game folder containing ModernWarfare.exe."
+                error = "Choose a single Modern Warfare (2019) folder containing ModernWarfare.exe or game_dx12_ship_replay.exe."
                 return
             }
             url = root
@@ -5887,6 +6036,7 @@ final class AppState: ObservableObject {
         if game == .iw8mod { snapshot.updateIW8Folder(url) }
         else { snapshot.folderProblems[game] = nil }
         refreshStatusSnapshot()
+        if game == .iw8x { refreshIW8xStatus() }
         refreshToken += 1
     }
 
@@ -6119,6 +6269,7 @@ final class AppState: ObservableObject {
                       "s1x": "Removing the Advanced Warfare (S1X Client) setup", "iw7mod": "Removing the IW7-Mod setup",
                       "horizonmw": "Removing the Horizon MW setup",
                       "iw8mod": "Removing the IW8-Mod setup",
+                      "iw8x": "Removing the IW8x setup",
                       "coldwar": "Removing the Black Ops: Cold War setup",
                       "bo6": "Removing the Black Ops 6 setup",
                       "all": "Removing the engine and Plutonium", "bo3": "Removing BO3 Mac Client"]
@@ -6134,6 +6285,7 @@ final class AppState: ObservableObject {
             self.reloadSettingsFromDisk()
             DiscordPresence.shared.setEnabled(self.discordPresenceEnabled)
             self.refreshStatusSnapshot()
+            self.refreshIW8xStatus()
             self.refreshBO3()
             self.refreshSteamCampaign()
         }
@@ -6568,10 +6720,25 @@ final class AppState: ObservableObject {
         guard progress == nil, running == nil, !loggingOutSteam, plutoniumFastDL == nil else { return }
         if game == .iw8mod, !iw8RuntimeReady(warzone: true) {
             let msg = iw8Runtime(warzone: true) == .needsMacOS27
-                ? "MW2019 Warzone (IW8-Mod) requires macOS 27 or later."
+                ? "Modern Warfare (2019) (IW8-Mod) requires macOS 27 or later."
                 : "Import the full Apple Game Porting Toolkit 4 disk image (with CrossArchitecture) in IW8-Mod Settings first."
             failDirectLaunch(msg, goTo: .iw8mod)
             return
+        }
+        if game == .iw8x {
+            if !iw8xRuntimeReady {
+                let msg = iw8xRuntime() == .needsMacOS27
+                    ? "Modern Warfare (2019) (IW8x) requires macOS 27 or later."
+                    : "Import the full Apple Game Porting Toolkit 4 disk image (with CrossArchitecture) in IW8x Settings first."
+                failDirectLaunch(msg, goTo: .iw8x)
+                return
+            }
+            if !snapshot.iw8xInstalled && resolvedUserClientPath(for: .iw8x, in: nil) == nil {
+                presentMissingClient(.iw8x, gameFolder: nil, goTo: .iw8x) { [weak self] in
+                    self?.play(game, mode: mode, lan: lan, envOverrides: envOverrides)
+                }
+                return
+            }
         }
         if game == .iw8mod {
             let iw8Folder = folder(for: .iw8mod)
@@ -6603,10 +6770,15 @@ final class AppState: ObservableObject {
             self.beginDiscordActivity(forID: game.rawValue, fallback: game.title)
             self.settings["LAST_GAME"] = game.rawValue
             self.settings.save()
+            if game == .iw8x {
+                try? FileManager.default.removeItem(at: GameWindowTarget.iw8xReadyFile)
+            }
             let name = self.settings["PLAYER_NAME"] ?? "Player"
             let args = [game.rawValue, mode.id, name] + (lan ? ["--lan"] : [])
-            self.runScript("launch.sh", args, title: "Loading…", env: envOverrides, gameWindow: .game(game, mode: mode.id)) { [weak self] in
+            let launchTitle = game == .iw8x ? "Opening IW8x launcher…" : "Loading…"
+            self.runScript("launch.sh", args, title: launchTitle, env: envOverrides, gameWindow: .game(game, mode: mode.id)) { [weak self] in
                 if game.usesCBLauncher { self?.refreshCBLauncherStatus() }
+                if game == .iw8x { self?.refreshIW8xStatus() }
                 self?.watchUntilStopped()
             }
             if game.usesCBLauncher, self.running == game {
@@ -6623,7 +6795,7 @@ final class AppState: ObservableObject {
             }
             launch()
         }
-        if game == .iw8mod,
+        if game == .iw8mod || game == .iw8x,
            requestBluetoothAccessBeforeCrossArchLaunchIfNeeded(gameTitle: game.title, continueLaunch: afterBluetooth) {
             return
         }
@@ -6696,6 +6868,9 @@ final class AppState: ObservableObject {
         let stoppingMW4 = runningMW4
         gameWindowTask?.cancel()
         gameWindowTask = nil
+        iw8xGameBootTask?.cancel()
+        iw8xGameBootTask = nil
+        dismissDirectLaunchHUD()
         cbLauncherFocusTask?.cancel()
         cbLauncherFocusTask = nil
         progress = nil
@@ -6726,6 +6901,8 @@ final class AppState: ObservableObject {
             runScript("launch.sh", ["stop", stoppingGame.rawValue], title: nil)
         } else if stoppingGame == .iw8mod {
             runScript("launch.sh", ["stop", "iw8mod"], title: nil)
+        } else if stoppingGame == .iw8x {
+            runScript("launch.sh", ["stop", "iw8x"], title: nil)
         } else {
             runScript("launch.sh", ["stop"], title: nil)
         }
@@ -6734,7 +6911,7 @@ final class AppState: ObservableObject {
     nonisolated static var engineRunning: Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-if", #"codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp(_s)?\.exe|cod2mp_s\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|cod4x18_dedrun\.exe|codwaw\.exe|codwawmp\.exe|t4mp\.exe|t4sp\.exe|iw4sp\.exe|iw4mp\.exe|iw4x(-sp|-launcher)?\.exe|blackops\.exe|blackopsmp\.exe|t5mp\.exe|t5sp\.exe|iw5sp\.exe|iw5-mod\.exe|iw5mp\.exe|t6sp\.exe|t6sp-mod\.exe|t6mp\.exe|t6zm\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|iw6x\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|s1x\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|modlauncher\.exe|iw7_ship\.exe|iw7-mod\.exe|cb-launcher\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|blackops4\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|h2-mod\.exe|modernwarfare\.exe([[:space:]]|$)|blackopscoldwar\.exe|t9modmanager\.exe|vanguard\.exe|sp22-cod\.exe|cod22-cod\.exe|sp23-cod\.exe|cod23-cod\.exe|sp24-cod\.exe|cod-cod24\.exe|cod24-cod\.exe|mp24-cod\.exe|t10-mod\.exe|kronoslauncher\.exe|cod25-cod\.exe|metalsharp-apps/kronos-bo7|sp26-cod\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe"#]
+        p.arguments = ["-if", #"codsp\.exe|codmp\.exe|coduosp\.exe|coduomp\.exe|cod2sp(_s)?\.exe|cod2mp_s\.exe|iw3sp\.exe|iw3sp_mod\.exe|iw3mp\.exe|cod4x18_dedrun\.exe|codwaw\.exe|codwawmp\.exe|t4mp\.exe|t4sp\.exe|iw4sp\.exe|iw4mp\.exe|iw4x(-sp|-launcher)?\.exe|blackops\.exe|blackopsmp\.exe|t5mp\.exe|t5sp\.exe|iw5sp\.exe|iw5-mod\.exe|iw5mp\.exe|t6sp\.exe|t6sp-mod\.exe|t6mp\.exe|t6zm\.exe|iw6sp64_ship\.exe|iw6mp64_ship\.exe|iw6x\.exe|s1_sp64_ship\.exe|s1_mp64_ship\.exe|s1x\.exe|boiii(-[[:alnum:]._-]+)?\.exe|blackops3\.exe|modlauncher\.exe|iw7_ship\.exe|iw7-mod\.exe|cb-launcher\.exe|h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|s2_sp64_ship\.exe|s2_mp64_ship\.exe|blackops4\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|h2-mod\.exe|modernwarfare\.exe([[:space:]]|$)|game_dx12_ship_replay\.exe|iw8-mod\.exe|iw8x\.exe|blackopscoldwar\.exe|t9modmanager\.exe|vanguard\.exe|sp22-cod\.exe|cod22-cod\.exe|sp23-cod\.exe|cod23-cod\.exe|sp24-cod\.exe|cod-cod24\.exe|cod24-cod\.exe|mp24-cod\.exe|t10-mod\.exe|kronoslauncher\.exe|cod25-cod\.exe|metalsharp-apps/kronos-bo7|sp26-cod\.exe|plutonium-launcher-win32\.exe|plutonium-bootstrapper-win32\.exe"#]
         p.standardOutput = FileHandle.nullDevice
         guard ProcessOutput.runAndWait(p) else { return false }
         return p.terminationStatus == 0
@@ -6771,6 +6948,7 @@ final class AppState: ObservableObject {
         Task.detached {
             while Self.engineRunning { try? await Task.sleep(for: .seconds(2)) }
             await MainActor.run {
+                let endedGame = self.running
                 self.runningColdWar = false
                 self.runningMW19 = false
                 self.runningBO6 = false
@@ -6780,6 +6958,9 @@ final class AppState: ObservableObject {
                 self.runningSteamTitleId = nil
                 self.runningSteamModeId = nil
                 self.running = nil
+                if endedGame == .iw8x {
+                    self.refreshIW8xStatus()
+                }
                 if self.directLaunchAutoClose {
                     self.finishDirectLaunchIfNeeded()
                 } else {
@@ -7754,6 +7935,7 @@ final class AppState: ObservableObject {
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.level = .floating
+        panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -7883,6 +8065,7 @@ final class AppState: ObservableObject {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 74),
                             styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         panel.level = .floating
+        panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -7915,7 +8098,7 @@ final class AppState: ObservableObject {
                 }
             }
         ))
-        if let screen = NSScreen.main {
+        if let screen = NSScreen.screens.first ?? NSScreen.main {
             let f = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: f.midX - 210, y: f.maxY - 74 - 28))
         }
@@ -8541,8 +8724,16 @@ final class AppState: ObservableObject {
                 let message: String
                 if game == .iw8mod && folderUsable(for: .iw8mod) {
                     message = iw8Runtime(warzone: true) == .needsMacOS27
-                        ? "MW2019 Warzone (IW8-Mod) requires macOS 27 or later."
-                        : "MW2019 Warzone (IW8-Mod) requires Apple GPTK 4 with CrossArchitecture. Import the full .dmg in IW8-Mod Settings."
+                        ? "Modern Warfare (2019) (IW8-Mod) requires macOS 27 or later."
+                        : "Modern Warfare (2019) (IW8-Mod) requires Apple GPTK 4 with CrossArchitecture. Import the full .dmg in IW8-Mod Settings."
+                } else if game == .iw8x {
+                    if !iw8xRuntimeReady {
+                        message = iw8xRuntime() == .needsMacOS27
+                            ? "Modern Warfare (2019) (IW8x) requires macOS 27 or later."
+                            : "Modern Warfare (2019) (IW8x) requires Apple GPTK 4 with CrossArchitecture. Import the full .dmg in IW8x Settings."
+                    } else {
+                        message = "IW8x is not installed yet. Select and install IW8x.msi on the IW8x tab first."
+                    }
                 } else {
                     message = folderProblem(for: game) ?? "Finish setting up \(game.title) (\(game.client)) in Siliconium first."
                 }
@@ -8587,6 +8778,159 @@ final class AppState: ObservableObject {
                 playBO3OnSteam()
             } else {
                 openBO3()
+            }
+        }
+    }
+
+    private nonisolated static func iw8xShaderCacheMB() -> Int {
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let len = confstr(_CS_DARWIN_USER_CACHE_DIR, &buf, buf.count)
+        guard len > 0 else { return 0 }
+        let root = URL(fileURLWithPath: String(cString: buf))
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return 0 }
+        var maxBytes: UInt64 = 0
+        for dir in entries where dir.lastPathComponent.hasPrefix("io.siliconium.iw8x.crossarch.") {
+            var dirBytes: UInt64 = 0
+            if let en = fm.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) {
+                for case let file as URL in en {
+                    if let sz = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, sz > 0 {
+                        dirBytes &+= UInt64(sz)
+                    }
+                }
+            }
+            if dirBytes > maxBytes { maxBytes = dirBytes }
+        }
+        return Int(maxBytes / (1024 * 1024))
+    }
+
+    private func iw8xGameLogURL() -> URL? {
+        let fm = FileManager.default
+        let candidates: [String] = [
+            iw8xDetectedGamePath,
+            settings["IW8X_DIR"] ?? "",
+            Paths.home.appendingPathComponent("prefix-iw8x-crossarch/drive_c/Games/production-client").path,
+        ].filter { !$0.isEmpty }
+        for dir in candidates {
+            let log = URL(fileURLWithPath: dir).appendingPathComponent("IW8x.log")
+            if fm.fileExists(atPath: log.path) { return log }
+        }
+        return nil
+    }
+
+    private func startIW8xGameBootHUD(launch process: Process) {
+        iw8xGameBootTask?.cancel()
+        iw8xGameBootTask = Task { @MainActor [weak self] in
+            defer {
+                if !Task.isCancelled {
+                    self?.iw8xGameBootTask = nil
+                }
+            }
+            var activeGamePID: Int32? = nil
+            var gameStartTime: Date = Date()
+            var bootFinishedForPID: Int32? = nil
+            var hudShown = false
+            var initialCacheMB = 0
+
+            while !Task.isCancelled, let self, process.isRunning {
+                let gpid = await Task.detached(priority: .utility) {
+                    GameWindowTarget.iw8xRunningGamePID()
+                }.value
+
+                if let gpid {
+                    if activeGamePID != gpid {
+                        activeGamePID = gpid
+                        gameStartTime = Date()
+                        bootFinishedForPID = nil
+                        initialCacheMB = await Task.detached(priority: .utility) { Self.iw8xShaderCacheMB() }.value
+                    }
+                    if bootFinishedForPID == gpid {
+                        try? await Task.sleep(for: .seconds(2))
+                        continue
+                    }
+
+                    let elapsed = max(0, Int(Date().timeIntervalSince(gameStartTime)))
+                    let mins = elapsed / 60
+                    let secs = elapsed % 60
+                    let timerStr = String(format: "%d:%02d", mins, secs)
+                    let logURL = self.iw8xGameLogURL()
+                    let startCutoff = gameStartTime.addingTimeInterval(-10)
+                    let (phase, reachedMenu, cacheMB) = await Task.detached(priority: .utility) { () -> (String, Bool, Int) in
+                        var logText = ""
+                        if let logURL,
+                           let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path),
+                           let mtime = attrs[.modificationDate] as? Date,
+                           mtime >= startCutoff,
+                           let raw = try? String(contentsOf: logURL, encoding: .utf8) {
+                            logText = raw
+                        }
+                        if logText.contains("group=MainMenu") || logText.contains("group=MPMainMenu") || logText.contains("group=BRMainMenu") {
+                            return ("ready", true, 0)
+                        }
+                        let mb = Self.iw8xShaderCacheMB()
+                        if logText.contains("group=boot fence=frontend state=loaded") {
+                            return ("shaders", false, mb)
+                        }
+                        if logText.contains("[IW8x::DLSS]") || logText.contains("[IW8x::Relay]") {
+                            return ("assets", false, mb)
+                        }
+                        return ("jit", false, mb)
+                    }.value
+
+                    if reachedMenu || elapsed >= 420 {
+                        bootFinishedForPID = gpid
+                        if hudShown {
+                            self.dismissDirectLaunchHUD()
+                            hudShown = false
+                        }
+                        self.refreshIW8xStatus()
+                        continue
+                    }
+
+                    let statusText: String
+                    switch phase {
+                    case "shaders":
+                        if cacheMB > initialCacheMB + 4 || cacheMB < 180 {
+                            statusText = cacheMB > 0
+                                ? "Compiling Metal shaders (\(cacheMB) MB · \(timerStr)) · Please wait, not frozen"
+                                : "Compiling Metal shaders (\(timerStr)) · Please wait, not frozen"
+                        } else {
+                            statusText = "Loading main menu… (\(timerStr))"
+                        }
+                    case "assets":
+                        statusText = "Loading game assets… (\(timerStr)) · Usually 2-4 min"
+                    default:
+                        statusText = "Starting IW8x engine… (\(timerStr)) · Usually 2-4 min"
+                    }
+
+                    if !hudShown {
+                        let colors = Game.iw8x.colors
+                        self.showDirectLaunchHUD(
+                            title: "IW8x",
+                            subtitle: "Modern Warfare (2019)",
+                            badge: "IW8x",
+                            colors: colors,
+                            status: statusText
+                        )
+                        hudShown = true
+                    } else {
+                        self.directLaunchHUDModel?.status = statusText
+                    }
+                } else {
+                    if activeGamePID != nil {
+                        activeGamePID = nil
+                        bootFinishedForPID = nil
+                        if hudShown {
+                            self.dismissDirectLaunchHUD()
+                            hudShown = false
+                        }
+                        self.refreshIW8xStatus()
+                    }
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+            if hudShown, let self {
+                self.dismissDirectLaunchHUD()
             }
         }
     }
@@ -8678,9 +9022,31 @@ final class AppState: ObservableObject {
             let preCalderaRuntime = (preCalderaFamily == .v144 || preCalderaFamily == .v138)
                 ? self?.iw8Runtime(warzone: true) : nil
             var lastElapsedStep: String?
+            var iw8xWindowFirstSeen: ContinuousClock.Instant? = nil
             while !Task.isCancelled && self != nil {
                 guard process.isRunning || (target.startsOutsideScript && process.terminationStatus == 0) else { return }
-                if let pid = await target.visiblePID(excludingConsoles: existingConsoles, launchPID: process.processIdentifier), !Task.isCancelled,
+                let detectedPID: Int32?
+                if target.isIW8x {
+                    switch target.iw8xVisibleWindowState() {
+                    case .ready(let pid):
+                        detectedPID = pid
+                    case .launcherPending(let pid):
+                        if iw8xWindowFirstSeen == nil {
+                            iw8xWindowFirstSeen = .now
+                        }
+                        if let firstSeen = iw8xWindowFirstSeen,
+                           firstSeen.duration(to: .now) >= GameWindowTarget.iw8xReadyTimeout {
+                            detectedPID = pid
+                        } else {
+                            detectedPID = nil
+                        }
+                    case .none:
+                        detectedPID = nil
+                    }
+                } else {
+                    detectedPID = await target.visiblePID(excludingConsoles: existingConsoles, launchPID: process.processIdentifier)
+                }
+                if let pid = detectedPID, !Task.isCancelled,
                    process.isRunning || (target.startsOutsideScript && process.terminationStatus == 0) {
                     // First-launch compilation may take minutes. Report play
                     // only when this session owns a visible game window.
@@ -8704,7 +9070,11 @@ final class AppState: ObservableObject {
                         NSApp.yieldActivation(to: game)
                         game.activate(from: NSRunningApplication.current, options: [])
                     }
-                    NSApp.hide(nil)
+                    if target.isIW8x {
+                        self?.startIW8xGameBootHUD(launch: process)
+                    } else {
+                        NSApp.hide(nil)
+                    }
                     if target.startsOutsideScript {
                         while !Task.isCancelled && kill(pid, 0) == 0 {
                             try? await Task.sleep(for: .seconds(1))
@@ -8743,7 +9113,31 @@ final class AppState: ObservableObject {
                         lastElapsedStep = step
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(target.isCOD3 ? 80 : 350))
+                if target.isIW8x, !Task.isCancelled, process.isRunning, let self,
+                   let current = self.progress,
+                   current == "Opening IW8x launcher…" || current.hasPrefix("Launching IW8x") || current == lastElapsedStep {
+                    let step: String
+                    if let firstSeen = iw8xWindowFirstSeen {
+                        let pendingElapsed = Int(firstSeen.duration(to: .now).components.seconds)
+                        step = pendingElapsed >= 5 ? "Finishing IW8x startup…" : "Starting IW8x interface…"
+                    } else {
+                        let elapsed = Int(started.duration(to: .now).components.seconds)
+                        if elapsed >= 10 {
+                            step = "Finishing IW8x startup…"
+                        } else if elapsed >= 4 {
+                            step = "Starting IW8x interface…"
+                        } else {
+                            step = "Opening IW8x launcher…"
+                        }
+                    }
+                    if step != lastElapsedStep {
+                        self.progress = step
+                        self.directLaunchHUDModel?.status = step
+                        lastElapsedStep = step
+                    }
+                }
+                let pollMs = (target.isCOD3 || iw8xWindowFirstSeen != nil) ? 100 : 350
+                try? await Task.sleep(for: .milliseconds(pollMs))
             }
         }
     }
@@ -9000,6 +9394,9 @@ final class AppState: ObservableObject {
                 if gameWindow != nil && !waitingForExternalGame, self?.task === process {
                     self?.gameWindowTask?.cancel()
                     self?.gameWindowTask = nil
+                    self?.iw8xGameBootTask?.cancel()
+                    self?.iw8xGameBootTask = nil
+                    self?.dismissDirectLaunchHUD()
                     self?.cbLauncherFocusTask?.cancel()
                     self?.cbLauncherFocusTask = nil
                 }

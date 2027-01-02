@@ -192,7 +192,8 @@ start)
     08e935394e5fa2007ae9be5f44d9c5adeb4ea0a57298f2684cfa33f7bda689dd \
     a966a2aa05ce3560242febe51dab9ca931d5e1f0cb11228ea18231fbdb693bc5 \
     24312ae4de1846aa71d7d6f0df0ecd02d3f4d1c48bd6bae6e2dfc081f14e93ac \
-    61605201fb844ee08a49201a5576acbada102db678eac8fefbf77b8e6a93932f || true
+    61605201fb844ee08a49201a5576acbada102db678eac8fefbf77b8e6a93932f \
+    21c6edac00000713fd43dbe09f50e3c47efdc3e4c6ff87b456351ae44ee452b6 || true
   [ -n "$game" ] && [ -f "$game/BlackOps3.exe" ] || die "Black Ops III is not downloaded in Steam: the Mod Tools need the game"
   [ "$state" = installed ] && [ -n "$tools" ] || die "the Mod Tools are not downloaded yet: press Mod Tools in the Steam Library"
   launcher=bin/modlauncher.exe

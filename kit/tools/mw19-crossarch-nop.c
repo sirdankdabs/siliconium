@@ -93,6 +93,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define DYLD_INTERPOSE(_replacement, _replacee) \
@@ -155,9 +156,18 @@ uint64_t g_mw19_restore_ctx_emul   = 0;
 uint32_t g_mw19_usr1_stack_fix_hits = 0;
 
 extern void mw19_restore_context_check_tramp(void);
+extern void mw19_iw8x_revoke_dd_tramp(void);
+uint64_t mw19_iw8x_check_droptarget_c(uint64_t ptr);
+
+uint64_t g_ole32_release_thunk = 0;
+uint64_t g_ole32_revoke_ok     = 0;
+uint64_t g_ole32_revoke_skip   = 0;
+static atomic_uint g_ole32_revoke_guard_hits = 0;
+static atomic_int  g_ole32_revoke_patched    = 0;
 
 static int g_is_mw19 = -1;
 static int g_is_iw8mod = 0;
+static int g_is_iw8x = 0;
 static int g_mic_capture_enabled = 0;
 static int g_mic_forced_off = 0;
 static int g_ca_mic_patched = 0;
@@ -772,6 +782,25 @@ static const char *path_leaf(const char *s)
     return leaf;
 }
 
+static int leaf_matches_csv(const char *leaf, const char *csv)
+{
+    if (!leaf || !leaf[0] || !csv || !csv[0]) return 0;
+    const char *p = csv;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == ':' || *p == ';') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ',' && *p != ':' && *p != ';') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        size_t len = (size_t)(end - start);
+        if (len > 0 && strlen(leaf) == len && strncasecmp(leaf, start, len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int is_mw19_process(void)
 {
     if (g_is_mw19 >= 0) return g_is_mw19;
@@ -783,6 +812,7 @@ static int is_mw19_process(void)
     }
     int argc = *argcp;
     char **argv = *argvp;
+    const char *custom_exe = getenv("SIL_MW19_EXE");
     int matched = 0;
     for (int i = 0; i < argc && i < 16; i++) {
         if (!argv[i]) continue;
@@ -793,11 +823,17 @@ static int is_mw19_process(void)
             strcasestr(leaf, "wineboot") ||
             strcasestr(leaf, "services.exe") ||
             strcasestr(leaf, "regedit") ||
-            strcasestr(leaf, "sc.exe")) {
+            strcasestr(leaf, "sc.exe") ||
+            strcasestr(leaf, "msedgewebview2") ||
+            strcasestr(leaf, "msiexec") ||
+            strcasecmp(leaf, "iw8-mod.exe") == 0 ||
+            strcasecmp(leaf, "iw8x.exe") == 0) {
             g_is_mw19 = 0;
             return 0;
         }
-        if (strcasecmp(leaf, "ModernWarfare.exe") == 0) {
+        if (strcasecmp(leaf, "ModernWarfare.exe") == 0 ||
+            strcasecmp(leaf, "game_dx12_ship_replay.exe") == 0 ||
+            (custom_exe && leaf_matches_csv(leaf, custom_exe))) {
             matched = 1;
         }
     }
@@ -1052,11 +1088,19 @@ static void try_patch_ntdll_restore_context(void)
     }
 }
 
+static int is_iw8x_app(void)
+{
+    const char *app = getenv("SIL_REFLEX_APP");
+    if (app && strcasecmp(app, "iw8x") == 0) return 1;
+    return 0;
+}
+
 static int is_iw8mod_app(void)
 {
     const char *app = getenv("SIL_REFLEX_APP");
     if (app && app[0]) {
         if (strcasecmp(app, "iw8mod") == 0) return 1;
+        if (strcasecmp(app, "iw8x") == 0) return 0;
         if (strcasecmp(app, "mw19") == 0) return 0;
     }
     const char *abi = getenv("SIL_IW8_CA_ABI");
@@ -1115,6 +1159,8 @@ static void try_guard_coreaudio_capture(const struct mach_header_64 *mh, intptr_
         g_ca_mic_patched = 1;
         if (g_mic_forced_off) {
             fprintf(stderr, "[mw19-ca] disabled CoreAudio mic capture (SIL_MIC_CAPTURE=0)\n");
+        } else if (g_is_iw8x) {
+            fprintf(stderr, "[mw19-ca] disabled unused CoreAudio mic capture for IW8x (Direct scanout; set IW8X_MIC_CAPTURE=1 to enable)\n");
         } else if (g_is_iw8mod) {
             fprintf(stderr, "[mw19-ca] disabled unused CoreAudio mic capture for IW8-Mod (Direct scanout; set IW8MOD_MIC_CAPTURE=1 to enable)\n");
         } else {
@@ -2569,6 +2615,447 @@ static void try_hook_libca_got(void)
     }
 }
 
+/* --- Tier A: win32u.so NtUserGetAsyncKeyState runaway-poller guard (SIL_ASYNC_KEY_GUARD=1) --- */
+typedef int16_t (*mw19_ntuser_get_async_key_fn)(int vkey);
+typedef void *  (*mw19_ntdll_current_teb_fn)(void);
+typedef uint32_t (*mw19_ntqit_fn)(void *handle, uint32_t cls, void *info, uint32_t len, uint32_t *ret_len);
+typedef uint32_t (*mw19_ntsit_fn)(void *handle, uint32_t cls, void *info, uint32_t len);
+typedef uint32_t (*mw19_ntclose_fn)(void *handle);
+typedef uint32_t (*mw19_ntterm_fn)(void *handle, uint32_t exit_code);
+
+static int g_async_key_guard_enabled = 0;
+static int g_w32_asynckey_patched = 0;
+static int g_ntqit_fast_enabled = 0;
+static int g_ntqit_patched = 0;
+
+static mw19_ntuser_get_async_key_fn g_orig_ntuser_get_async_key = NULL;
+static mw19_ntdll_current_teb_fn    g_ntdll_current_teb = NULL;
+static mw19_ntqit_fn                g_orig_ntqit = NULL;
+static mw19_ntsit_fn                g_orig_ntsit = NULL;
+static mw19_ntclose_fn              g_orig_ntclose = NULL;
+static mw19_ntterm_fn               g_orig_ntterm = NULL;
+
+typedef struct {
+    uint64_t win_start_ns;
+    uint32_t win_calls;
+    uint32_t throttled_calls;
+    uint8_t  hot_streak;
+    uint8_t  throttled;
+    uint8_t  logged;
+    int8_t   is_main;
+} Mw19AsyncKeyGuardTls;
+static __thread Mw19AsyncKeyGuardTls g_mw19_tls_ak = { 0, 0, 0, 0, 0, 0, -1 };
+
+static int16_t mw19_my_ntuser_get_async_key_state(int vkey)
+{
+    if (g_async_key_guard_enabled) {
+        Mw19AsyncKeyGuardTls *st = &g_mw19_tls_ak;
+        if (st->is_main < 0) st->is_main = pthread_main_np() ? 1 : 0;
+        if (!st->is_main) {
+            uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (st->win_start_ns == 0ULL) {
+                st->win_start_ns = now;
+                st->win_calls = 1U;
+            } else {
+                uint64_t elapsed = (now >= st->win_start_ns) ? (now - st->win_start_ns) : 0ULL;
+                if (st->throttled) {
+                    if (elapsed >= 8000000ULL) {
+                        st->throttled = 0U;
+                        st->hot_streak = 0U;
+                        st->throttled_calls = 0U;
+                        st->win_start_ns = now;
+                        st->win_calls = 1U;
+                    } else if (++st->throttled_calls >= 16U) {
+                        st->throttled_calls = 0U;
+                        struct timespec ts = { 0, 1000000L };
+                        nanosleep(&ts, NULL);
+                        st->win_start_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    }
+                } else if (elapsed < 1000000ULL) {
+                    if (++st->win_calls >= 128U) {
+                        st->hot_streak++;
+                        st->win_calls = 0U;
+                        st->win_start_ns = now;
+                        if (st->hot_streak >= 4U) {
+                            st->throttled = 1U;
+                            st->throttled_calls = 0U;
+                            if (!st->logged) {
+                                st->logged = 1U;
+                                static const char msg[] = "[mw19-ca] throttled runaway NtUserGetAsyncKeyState poller (>128/ms -> 1ms yield)\n";
+                                (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+                            }
+                            struct timespec ts = { 0, 1000000L };
+                            nanosleep(&ts, NULL);
+                            st->win_start_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                        }
+                    }
+                } else {
+                    if (elapsed >= 2000000ULL) st->hot_streak = 0U;
+                    st->win_start_ns = now;
+                    st->win_calls = 1U;
+                }
+            }
+        }
+    }
+    return g_orig_ntuser_get_async_key ? g_orig_ntuser_get_async_key(vkey) : 0;
+}
+
+static void try_hook_win32u_async_key(const struct mach_header_64 *mh, intptr_t slide)
+{
+    if (g_w32_asynckey_patched || !g_async_key_guard_enabled) return;
+    uint64_t p_tbl = find_macho_sym(mh, slide, "_syscalls");
+    uint64_t p_ak  = find_macho_sym(mh, slide, "_NtUserGetAsyncKeyState");
+    if (!p_tbl || !p_ak) return;
+
+    uint64_t want = p_ak & 0x0000FFFFFFFFFFFFULL;
+    uint32_t found_idx = UINT32_MAX;
+    for (uint32_t idx = 0; idx < 2048U; idx++) {
+        uint64_t v = 0;
+        if (!safe_read(p_tbl + (uint64_t)idx * 8ULL, &v, sizeof(v))) break;
+        if ((v & 0x0000FFFFFFFFFFFFULL) == want) {
+            found_idx = idx;
+            break;
+        }
+    }
+    if (found_idx == UINT32_MAX) return;
+
+    g_orig_ntuser_get_async_key = (mw19_ntuser_get_async_key_fn)(uintptr_t)p_ak;
+    atomic_thread_fence(memory_order_release);
+    uint64_t repl = (uint64_t)(uintptr_t)&mw19_my_ntuser_get_async_key_state;
+    if (patch_bytes(p_tbl + (uint64_t)found_idx * 8ULL, (const uint8_t *)&repl, sizeof(repl), 0)) {
+        g_w32_asynckey_patched = 1;
+        fprintf(stderr, "[mw19-ca] armed win32u.so NtUserGetAsyncKeyState runaway-poller guard (ssn=0x%x)\n",
+                0x1000U + found_idx);
+        fflush(stderr);
+    } else {
+        g_orig_ntuser_get_async_key = NULL;
+    }
+}
+
+/* --- Tier A: ntdll.so NtQueryInformationThread lock-free cache (SIL_NTQIT_FAST=1) --- */
+typedef struct {
+    uint32_t ExitStatus;
+    uint32_t pad0;
+    uint64_t TebBaseAddress;
+    uint64_t UniqueProcess;
+    uint64_t UniqueThread;
+    uint64_t AffinityMask;
+    int32_t  Priority;
+    int32_t  BasePriority;
+} Mw19WinThreadBasicInfo;
+_Static_assert(sizeof(Mw19WinThreadBasicInfo) == 48U, "THREAD_BASIC_INFORMATION must be 48 bytes");
+
+#define MW19_WIN_STATUS_PENDING        0x00000103U
+#define MW19_NTQIT_CLASS_BASIC         0U
+#define MW19_NTQIT_CLASS_IS_TERMINATED 20U
+#define MW19_NTQIT_REMOTE_SLOTS        256U
+#define MW19_NTQIT_REMOTE_TTL_NS       2000000ULL
+
+typedef struct {
+    uint64_t gen;
+    uint64_t teb;
+    uint64_t affinity;
+    int32_t  priority;
+    int32_t  base_priority;
+    uint8_t  valid;
+} Mw19NtqitSelfTls;
+static __thread Mw19NtqitSelfTls g_mw19_tls_ntqit = { 0, 0, 0, 0, 0, 0 };
+
+typedef struct {
+    atomic_uint            seq;
+    atomic_uint_least64_t  close_gen;
+    uint64_t               handle;
+    uint64_t               expires_ns;
+    uint64_t               setinfo_gen;
+    Mw19WinThreadBasicInfo tbi;
+    uint8_t                has_tbi;
+    uint8_t                has_term0;
+} Mw19NtqitRemoteSlot;
+
+static Mw19NtqitRemoteSlot   g_mw19_ntqit_remote[MW19_NTQIT_REMOTE_SLOTS];
+static atomic_uint_least64_t g_mw19_ntqit_gen = 1ULL;
+
+static inline uint32_t mw19_ntqit_slot_idx(void *handle)
+{
+    uintptr_t h = (uintptr_t)handle;
+    return (uint32_t)(((h >> 2) ^ (h >> 10)) & (MW19_NTQIT_REMOTE_SLOTS - 1U));
+}
+
+static inline int mw19_ntqit_ptr_ok(const void *ptr, uint32_t len)
+{
+    uintptr_t a = (uintptr_t)ptr;
+    return (a >= 0x10000ULL && a < 0x7ffffffff000ULL &&
+            (uint64_t)len <= 0x7ffffffff000ULL - (uint64_t)a);
+}
+
+static void mw19_ntqit_remote_invalidate(void *handle)
+{
+    if (!handle || (intptr_t)handle < 0) return;
+    Mw19NtqitRemoteSlot *sl = &g_mw19_ntqit_remote[mw19_ntqit_slot_idx(handle)];
+    atomic_fetch_add_explicit(&sl->close_gen, 1ULL, memory_order_acq_rel);
+    for (int spin = 0; spin < 64; spin++) {
+        uint32_t s = atomic_load_explicit(&sl->seq, memory_order_acquire);
+        if (s & 1U) continue;
+        uint64_t sh = sl->handle;
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&sl->seq, memory_order_relaxed) != s) continue;
+        if (sh != (uint64_t)(uintptr_t)handle) return;
+        if (atomic_compare_exchange_weak_explicit(&sl->seq, &s, s + 1U,
+                                                  memory_order_acq_rel, memory_order_relaxed)) {
+            sl->handle = 0ULL;
+            sl->expires_ns = 0ULL;
+            sl->has_tbi = 0U;
+            sl->has_term0 = 0U;
+            atomic_store_explicit(&sl->seq, s + 2U, memory_order_release);
+            return;
+        }
+    }
+    atomic_fetch_add_explicit(&g_mw19_ntqit_gen, 1ULL, memory_order_acq_rel);
+}
+
+static void mw19_ntqit_remote_store(void *handle, uint64_t set_gen, uint64_t close_gen_before,
+                                    const Mw19WinThreadBasicInfo *tbi_or_null, int set_term0)
+{
+    if (!handle || (intptr_t)handle < 0) return;
+    Mw19NtqitRemoteSlot *sl = &g_mw19_ntqit_remote[mw19_ntqit_slot_idx(handle)];
+    if (atomic_load_explicit(&g_mw19_ntqit_gen, memory_order_acquire) != set_gen ||
+        atomic_load_explicit(&sl->close_gen, memory_order_acquire) != close_gen_before) {
+        return;
+    }
+    uint32_t s = atomic_load_explicit(&sl->seq, memory_order_acquire);
+    if (s & 1U) return;
+    if (!atomic_compare_exchange_strong_explicit(&sl->seq, &s, s + 1U,
+                                                 memory_order_acq_rel, memory_order_relaxed)) {
+        return;
+    }
+    if (atomic_load_explicit(&g_mw19_ntqit_gen, memory_order_acquire) == set_gen &&
+        atomic_load_explicit(&sl->close_gen, memory_order_acquire) == close_gen_before) {
+        uint64_t h = (uint64_t)(uintptr_t)handle;
+        if (sl->handle != h) {
+            sl->handle = h;
+            sl->has_tbi = 0U;
+            sl->has_term0 = 0U;
+        }
+        sl->setinfo_gen = set_gen;
+        sl->expires_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + MW19_NTQIT_REMOTE_TTL_NS;
+        if (tbi_or_null) {
+            sl->tbi = *tbi_or_null;
+            sl->has_tbi = 1U;
+        }
+        if (set_term0) sl->has_term0 = 1U;
+    }
+    atomic_store_explicit(&sl->seq, s + 2U, memory_order_release);
+}
+
+static uint32_t mw19_my_ntqit(void *handle, uint32_t cls, void *info,
+                              uint32_t info_len, uint32_t *ret_len)
+{
+    if (!g_ntqit_fast_enabled ||
+        (cls != MW19_NTQIT_CLASS_BASIC && cls != MW19_NTQIT_CLASS_IS_TERMINATED)) {
+        return g_orig_ntqit(handle, cls, info, info_len, ret_len);
+    }
+    if (ret_len != NULL && !mw19_ntqit_ptr_ok(ret_len, 4U)) {
+        return g_orig_ntqit(handle, cls, info, info_len, ret_len);
+    }
+
+    int is_self = ((uintptr_t)handle == ~(uintptr_t)1ULL);
+    uint64_t teb = g_ntdll_current_teb ? (uint64_t)(uintptr_t)g_ntdll_current_teb() : 0ULL;
+    uint64_t cur_gen = atomic_load_explicit(&g_mw19_ntqit_gen, memory_order_acquire);
+
+    if (cls == MW19_NTQIT_CLASS_IS_TERMINATED && info_len == 4U &&
+        info != NULL && mw19_ntqit_ptr_ok(info, 4U)) {
+        if (is_self) {
+            uint32_t zero = 0U;
+            memcpy(info, &zero, 4U);
+            if (ret_len) *ret_len = 4U;
+            return 0U;
+        }
+        if (handle != NULL && (intptr_t)handle > 0) {
+            Mw19NtqitRemoteSlot *sl = &g_mw19_ntqit_remote[mw19_ntqit_slot_idx(handle)];
+            uint32_t s1 = atomic_load_explicit(&sl->seq, memory_order_acquire);
+            if (!(s1 & 1U)) {
+                uint64_t sh = sl->handle, sexp = sl->expires_ns, sgen = sl->setinfo_gen;
+                uint8_t sterm0 = sl->has_term0;
+                atomic_thread_fence(memory_order_acquire);
+                if (atomic_load_explicit(&sl->seq, memory_order_relaxed) == s1 &&
+                    sh == (uint64_t)(uintptr_t)handle && sterm0 && sgen == cur_gen &&
+                    clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < sexp) {
+                    uint32_t zero = 0U;
+                    memcpy(info, &zero, 4U);
+                    if (ret_len) *ret_len = 4U;
+                    return 0U;
+                }
+            }
+            uint64_t cgen = atomic_load_explicit(&sl->close_gen, memory_order_acquire);
+            uint32_t st = g_orig_ntqit(handle, cls, info, info_len, ret_len);
+            if (st == 0U) {
+                uint32_t tv = 1U;
+                memcpy(&tv, info, 4U);
+                if (tv == 0U) mw19_ntqit_remote_store(handle, cur_gen, cgen, NULL, 1);
+                else mw19_ntqit_remote_invalidate(handle);
+            }
+            return st;
+        }
+    }
+
+    if (cls == MW19_NTQIT_CLASS_BASIC && info != NULL) {
+        uint32_t copy_len = (info_len < (uint32_t)sizeof(Mw19WinThreadBasicInfo))
+                            ? info_len : (uint32_t)sizeof(Mw19WinThreadBasicInfo);
+        if (copy_len == 0U || mw19_ntqit_ptr_ok(info, copy_len)) {
+            if (is_self && mw19_ntqit_ptr_ok((const void *)(uintptr_t)teb, 0x50U) &&
+                g_mw19_tls_ntqit.valid && g_mw19_tls_ntqit.gen == cur_gen &&
+                g_mw19_tls_ntqit.teb == teb) {
+                uint64_t self_ptr = *(const uint64_t *)(uintptr_t)(teb + 0x30ULL);
+                uint64_t pid      = *(const uint64_t *)(uintptr_t)(teb + 0x40ULL);
+                uint64_t tid      = *(const uint64_t *)(uintptr_t)(teb + 0x48ULL);
+                if (self_ptr == teb && pid != 0ULL && tid != 0ULL) {
+                    Mw19WinThreadBasicInfo tbi;
+                    tbi.ExitStatus     = MW19_WIN_STATUS_PENDING;
+                    tbi.pad0           = 0U;
+                    tbi.TebBaseAddress = self_ptr;
+                    tbi.UniqueProcess  = pid;
+                    tbi.UniqueThread   = tid;
+                    tbi.AffinityMask   = g_mw19_tls_ntqit.affinity;
+                    tbi.Priority       = g_mw19_tls_ntqit.priority;
+                    tbi.BasePriority   = g_mw19_tls_ntqit.base_priority;
+                    if (copy_len > 0U) memcpy(info, &tbi, copy_len);
+                    if (ret_len) *ret_len = copy_len;
+                    return 0U;
+                }
+            }
+            if (!is_self && handle != NULL && (intptr_t)handle > 0) {
+                Mw19NtqitRemoteSlot *sl = &g_mw19_ntqit_remote[mw19_ntqit_slot_idx(handle)];
+                uint32_t s1 = atomic_load_explicit(&sl->seq, memory_order_acquire);
+                if (!(s1 & 1U)) {
+                    uint64_t sh = sl->handle, sexp = sl->expires_ns, sgen = sl->setinfo_gen;
+                    uint8_t stbi = sl->has_tbi;
+                    Mw19WinThreadBasicInfo tbi = sl->tbi;
+                    atomic_thread_fence(memory_order_acquire);
+                    if (atomic_load_explicit(&sl->seq, memory_order_relaxed) == s1 &&
+                        sh == (uint64_t)(uintptr_t)handle && stbi && sgen == cur_gen &&
+                        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < sexp) {
+                        if (copy_len > 0U) memcpy(info, &tbi, copy_len);
+                        if (ret_len) *ret_len = copy_len;
+                        return 0U;
+                    }
+                }
+            }
+            uint64_t cgen = (!is_self && handle != NULL && (intptr_t)handle > 0)
+                ? atomic_load_explicit(&g_mw19_ntqit_remote[mw19_ntqit_slot_idx(handle)].close_gen,
+                                       memory_order_acquire)
+                : 0ULL;
+            Mw19WinThreadBasicInfo full_tbi;
+            memset(&full_tbi, 0, sizeof(full_tbi));
+            uint32_t full_ret = 0U;
+            uint32_t st = g_orig_ntqit(handle, MW19_NTQIT_CLASS_BASIC, &full_tbi,
+                                       (uint32_t)sizeof(full_tbi), &full_ret);
+            if (st == 0U) {
+                if (copy_len > 0U) memcpy(info, &full_tbi, copy_len);
+                if (ret_len) *ret_len = copy_len;
+                if (is_self) {
+                    if (mw19_ntqit_ptr_ok((const void *)(uintptr_t)teb, 0x50U) &&
+                        full_tbi.TebBaseAddress == teb &&
+                        atomic_load_explicit(&g_mw19_ntqit_gen, memory_order_acquire) == cur_gen) {
+                        g_mw19_tls_ntqit.teb           = teb;
+                        g_mw19_tls_ntqit.gen           = cur_gen;
+                        g_mw19_tls_ntqit.affinity      = full_tbi.AffinityMask;
+                        g_mw19_tls_ntqit.priority      = full_tbi.Priority;
+                        g_mw19_tls_ntqit.base_priority = full_tbi.BasePriority;
+                        g_mw19_tls_ntqit.valid         = 1U;
+                    }
+                } else if (handle != NULL && (intptr_t)handle > 0) {
+                    if (full_tbi.ExitStatus == MW19_WIN_STATUS_PENDING) {
+                        mw19_ntqit_remote_store(handle, cur_gen, cgen, &full_tbi, 0);
+                    } else {
+                        mw19_ntqit_remote_invalidate(handle);
+                    }
+                }
+            }
+            return st;
+        }
+    }
+
+    return g_orig_ntqit(handle, cls, info, info_len, ret_len);
+}
+
+static uint32_t mw19_my_ntsit(void *handle, uint32_t cls, void *info, uint32_t len)
+{
+    atomic_fetch_add_explicit(&g_mw19_ntqit_gen, 1ULL, memory_order_acq_rel);
+    uint32_t st = g_orig_ntsit(handle, cls, info, len);
+    atomic_fetch_add_explicit(&g_mw19_ntqit_gen, 1ULL, memory_order_acq_rel);
+    return st;
+}
+
+static uint32_t mw19_my_ntclose(void *handle)
+{
+    mw19_ntqit_remote_invalidate(handle);
+    uint32_t st = g_orig_ntclose(handle);
+    mw19_ntqit_remote_invalidate(handle);
+    return st;
+}
+
+static uint32_t mw19_my_ntterm(void *handle, uint32_t exit_code)
+{
+    if (!handle || (uintptr_t)handle == ~(uintptr_t)1ULL) g_mw19_tls_ntqit.valid = 0U;
+    else mw19_ntqit_remote_invalidate(handle);
+    atomic_fetch_add_explicit(&g_mw19_ntqit_gen, 1ULL, memory_order_acq_rel);
+    uint32_t st = g_orig_ntterm(handle, exit_code);
+    if (!handle || (uintptr_t)handle == ~(uintptr_t)1ULL) g_mw19_tls_ntqit.valid = 0U;
+    else mw19_ntqit_remote_invalidate(handle);
+    atomic_fetch_add_explicit(&g_mw19_ntqit_gen, 1ULL, memory_order_acq_rel);
+    return st;
+}
+
+static void try_hook_ntdll_ntqit(const struct mach_header_64 *mh, intptr_t slide)
+{
+    if (g_ntqit_patched || !g_ntqit_fast_enabled) return;
+    uint64_t p_teb   = find_macho_sym(mh, slide, "_NtCurrentTeb");
+    uint64_t p_tbl   = find_macho_sym(mh, slide, "_syscalls");
+    uint64_t p_ntqit = find_macho_sym(mh, slide, "_NtQueryInformationThread");
+    uint64_t p_ntsit = find_macho_sym(mh, slide, "_NtSetInformationThread");
+    uint64_t p_close = find_macho_sym(mh, slide, "_NtClose");
+    uint64_t p_term  = find_macho_sym(mh, slide, "_NtTerminateThread");
+    if (!p_teb || !p_tbl || !p_ntqit || !p_ntsit || !p_close || !p_term) return;
+
+    uint64_t w_qit = p_ntqit & 0x0000FFFFFFFFFFFFULL;
+    uint64_t w_sit = p_ntsit & 0x0000FFFFFFFFFFFFULL;
+    uint64_t w_cls = p_close & 0x0000FFFFFFFFFFFFULL;
+    uint64_t w_trm = p_term  & 0x0000FFFFFFFFFFFFULL;
+    uint32_t ssn_qit = UINT32_MAX, ssn_sit = UINT32_MAX;
+    uint32_t ssn_cls = UINT32_MAX, ssn_trm = UINT32_MAX;
+    for (uint32_t idx = 0; idx < 1024U; idx++) {
+        uint64_t v = 0;
+        if (!safe_read(p_tbl + (uint64_t)idx * 8ULL, &v, sizeof(v))) break;
+        uint64_t stripped = v & 0x0000FFFFFFFFFFFFULL;
+        if (stripped == w_qit) ssn_qit = idx;
+        else if (stripped == w_sit) ssn_sit = idx;
+        else if (stripped == w_cls) ssn_cls = idx;
+        else if (stripped == w_trm) ssn_trm = idx;
+    }
+    if (ssn_qit == UINT32_MAX || ssn_sit == UINT32_MAX ||
+        ssn_cls == UINT32_MAX || ssn_trm == UINT32_MAX) return;
+
+    g_ntdll_current_teb = (mw19_ntdll_current_teb_fn)(uintptr_t)p_teb;
+    g_orig_ntqit   = (mw19_ntqit_fn)(uintptr_t)p_ntqit;
+    g_orig_ntsit   = (mw19_ntsit_fn)(uintptr_t)p_ntsit;
+    g_orig_ntclose = (mw19_ntclose_fn)(uintptr_t)p_close;
+    g_orig_ntterm  = (mw19_ntterm_fn)(uintptr_t)p_term;
+    atomic_thread_fence(memory_order_release);
+
+    uint64_t r_sit = (uint64_t)(uintptr_t)&mw19_my_ntsit;
+    uint64_t r_cls = (uint64_t)(uintptr_t)&mw19_my_ntclose;
+    uint64_t r_trm = (uint64_t)(uintptr_t)&mw19_my_ntterm;
+    uint64_t r_qit = (uint64_t)(uintptr_t)&mw19_my_ntqit;
+    if (patch_bytes(p_tbl + (uint64_t)ssn_sit * 8ULL, (const uint8_t *)&r_sit, 8, 0) &&
+        patch_bytes(p_tbl + (uint64_t)ssn_cls * 8ULL, (const uint8_t *)&r_cls, 8, 0) &&
+        patch_bytes(p_tbl + (uint64_t)ssn_trm * 8ULL, (const uint8_t *)&r_trm, 8, 0) &&
+        patch_bytes(p_tbl + (uint64_t)ssn_qit * 8ULL, (const uint8_t *)&r_qit, 8, 0)) {
+        g_ntqit_patched = 1;
+        fprintf(stderr, "[mw19-ca] armed ntdll.so NtQueryInformationThread fast cache (ssn=0x%x)\n", ssn_qit);
+        fflush(stderr);
+    }
+}
+
 /* Forward declaration so CrossArchitecture.framework / libcrossarchitecture.so
  * load callbacks atomically publish _invalidate_region and flush any guest code
  * invalidations queued before it was resolved (serialized under g_inval_lock). */
@@ -2580,6 +3067,8 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
     if (g_ca_hooked && g_fi_hooked && (!g_ss_enabled || g_ss_got_hooked) &&
         g_tess_patched && load_invalidate_region() &&
         g_wm_flush_patched && g_ntdll_rc_patched &&
+        (g_ntqit_patched || !g_ntqit_fast_enabled) &&
+        (g_w32_asynckey_patched || !g_async_key_guard_enabled) &&
         (g_ca_mic_patched || g_mic_capture_enabled)) return;
 
     Dl_info dli;
@@ -2590,16 +3079,22 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
         try_patch_winemac_deadlock((const struct mach_header_64 *)mh, slide);
     }
 
+    /* 0a2. win32u.so NtUserGetAsyncKeyState runaway-poller guard */
+    if (!g_w32_asynckey_patched && g_async_key_guard_enabled && strcasestr(dli.dli_fname, "win32u.so")) {
+        try_hook_win32u_async_key((const struct mach_header_64 *)mh, slide);
+    }
+
     /* 0b. CoreAudio eCapture Direct Scanout guard (MW19 & IW8-Mod default) */
     if (!g_ca_mic_patched && !g_mic_capture_enabled && strcasestr(dli.dli_fname, "winecoreaudio.so")) {
         try_guard_coreaudio_capture((const struct mach_header_64 *)mh, slide);
     }
 
-    /* 0c. ntdll.so _restore_context SIGUSR1 guard */
+    /* 0c. ntdll.so _restore_context SIGUSR1 guard + NtQueryInformationThread cache */
     if (!g_ntdll_mh && strcasestr(dli.dli_fname, "ntdll.so")) {
         g_ntdll_mh = (const struct mach_header_64 *)mh;
         g_ntdll_slide = slide;
         try_patch_ntdll_restore_context();
+        try_hook_ntdll_ntqit((const struct mach_header_64 *)mh, slide);
     }
 
     /* 1. Capture CrossArchitecture.framework symbols even if opened RTLD_LOCAL */
@@ -3481,10 +3976,207 @@ static uint64_t redirect_shadow_pe_to_real(uint64_t fault_rip, uint64_t rdi, uin
     return 0;
 }
 
+static int is_iw8x_launcher_process(void)
+{
+    if (!is_iw8x_app()) return 0;
+    const char *og = getenv("IW8X_OLE32_GUARD");
+    if (og && og[0] == '0' && og[1] == '\0') return 0;
+    int *argcp = _NSGetArgc();
+    char ***argvp = _NSGetArgv();
+    if (!argcp || !argvp || !*argvp) return 0;
+    int argc = *argcp;
+    char **argv = *argvp;
+    int matched = 0;
+    for (int i = 0; i < argc && i < 16; i++) {
+        if (!argv[i]) continue;
+        const char *leaf = path_leaf(argv[i]);
+        if (strcasestr(leaf, "msedgewebview2") ||
+            strcasestr(leaf, "CrashHandler") ||
+            strcasestr(leaf, "winedevice") ||
+            strcasestr(leaf, "wineboot") ||
+            strcasestr(leaf, "services.exe") ||
+            strcasestr(leaf, "regedit") ||
+            strcasestr(leaf, "sc.exe") ||
+            strcasestr(leaf, "msiexec")) {
+            return 0;
+        }
+        if (strcasecmp(leaf, "IW8x.exe") == 0) {
+            matched = 1;
+        }
+    }
+    return matched;
+}
+
+uint64_t mw19_iw8x_check_droptarget_c(uint64_t ptr)
+{
+    if (ptr < 0x10000ULL || ptr >= 0x7fffffffffffULL || (ptr & 7ULL) != 0ULL) {
+        atomic_fetch_add(&g_ole32_revoke_guard_hits, 1);
+        return 0;
+    }
+    uint64_t vtbl = 0;
+    if (!safe_read(ptr, &vtbl, sizeof(vtbl)) ||
+        vtbl < 0x10000ULL || vtbl >= 0x7fffffffffffULL || (vtbl & 7ULL) != 0ULL) {
+        atomic_fetch_add(&g_ole32_revoke_guard_hits, 1);
+        return 0;
+    }
+    uint64_t rel_fn = 0;
+    if (!safe_read(vtbl + 0x10ULL, &rel_fn, sizeof(rel_fn)) ||
+        rel_fn < 0x10000ULL || rel_fn >= 0x7fffffffffffULL) {
+        atomic_fetch_add(&g_ole32_revoke_guard_hits, 1);
+        return 0;
+    }
+    return vtbl;
+}
+
+static int try_patch_ole32_revoke_drag_drop(uint64_t base, uint32_t img_sz)
+{
+    if (atomic_load(&g_ole32_revoke_patched)) return 1;
+    if (img_sz < 0x20000U || img_sz > 0x800000U) return 0;
+
+    uint8_t hdr[0x400];
+    if (!safe_read(base, hdr, sizeof(hdr))) return 0;
+    uint32_t pe = 0;
+    memcpy(&pe, hdr + 0x3c, 4);
+    if (pe + 24 + 0x100 > sizeof(hdr) || memcmp(hdr + pe, "PE\0\0", 4) != 0) return 0;
+    uint16_t nsec = 0, opt_sz = 0;
+    memcpy(&nsec, hdr + pe + 6, 2);
+    memcpy(&opt_sz, hdr + pe + 20, 2);
+    uint32_t sec_off = pe + 24 + opt_sz;
+
+    for (uint16_t s = 0; s < nsec && s < 16; s++) {
+        uint8_t sec[40];
+        if (!safe_read(base + sec_off + (uint64_t)s * 40ULL, sec, sizeof(sec))) break;
+        if (memcmp(sec, ".text", 5) != 0) continue;
+        uint32_t vsz = 0, va = 0;
+        memcpy(&vsz, sec + 8, 4);
+        memcpy(&va, sec + 12, 4);
+        if (va < 0x1000U || vsz < 0x100U || (uint64_t)va + (uint64_t)vsz > (uint64_t)img_sz) continue;
+
+        uint8_t *buf = (uint8_t *)malloc(vsz);
+        if (!buf) return 0;
+        size_t chunk_ok = 1;
+        for (uint32_t off = 0; off < vsz; off += 0x4000U) {
+            uint32_t take = (vsz - off < 0x4000U) ? (vsz - off) : 0x4000U;
+            if (!safe_read(base + va + off, buf + off, take)) {
+                chunk_ok = 0;
+                break;
+            }
+        }
+        if (!chunk_ok) {
+            free(buf);
+            continue;
+        }
+        uint64_t found_site = 0;
+        uint32_t found_w2 = 0, found_w3 = 0;
+        int hits = 0;
+        for (uint32_t off = 0x60U; off + 32U <= vsz; off += 4U) {
+            uint32_t w[8];
+            memcpy(w, buf + off, sizeof(w));
+            if (w[0] == 0xb4000100U &&
+                w[1] == 0xf9400008U &&
+                (w[2] & 0x9F00001FU) == 0x9000000AU &&
+                (w[3] & 0xFFC003FFU) == 0x9100014AU &&
+                w[4] == 0xf940090bU &&
+                w[6] == 0xd63f0100U &&
+                w[7] == 0xd63f0160U) {
+                int has_lo = 0, has_hi = 0;
+                for (uint32_t p = off - 0x60U; p < off; p += 4U) {
+                    uint32_t pw = 0;
+                    memcpy(&pw, buf + p, 4);
+                    if (pw == 0x52802054U) has_lo = 1;
+                    if (pw == 0x72b00094U) has_hi = 1;
+                }
+                if (has_lo && has_hi) {
+                    found_site = base + va + off;
+                    found_w2 = w[2];
+                    found_w3 = w[3];
+                    hits++;
+                }
+            }
+        }
+        free(buf);
+        if (hits == 1 && found_site) {
+            uint32_t immlo = (found_w2 >> 29) & 3U;
+            uint32_t immhi = (found_w2 >> 5) & 0x7FFFFU;
+            int32_t imm21 = (int32_t)((immhi << 2) | immlo);
+            imm21 = (imm21 << 11) >> 11;
+            uint64_t adrp_pc = found_site + 8ULL;
+            uint64_t page = (adrp_pc & ~0xFFFULL) + ((int64_t)imm21 << 12);
+            uint32_t imm12 = (found_w3 >> 10) & 0xFFFU;
+            g_ole32_release_thunk = page + (uint64_t)imm12;
+            g_ole32_revoke_ok = found_site + 0x10ULL;
+            g_ole32_revoke_skip = found_site + 0x20ULL;
+            atomic_thread_fence(memory_order_release);
+
+            uint32_t detour[4];
+            detour[0] = 0x58000050U; /* ldr x16, .+8 */
+            detour[1] = 0xD61F0200U; /* br  x16      */
+            uint64_t tramp_va = (uint64_t)(uintptr_t)&mw19_iw8x_revoke_dd_tramp;
+            memcpy(&detour[2], &tramp_va, 8);
+            if (patch_bytes(found_site, (const uint8_t *)detour, sizeof(detour), 1)) {
+                atomic_store(&g_ole32_revoke_patched, 1);
+                fprintf(stderr, "[mw19-ca] guarded ole32.dll!RevokeDragDrop (base=0x%llx site=0x%llx)\n",
+                        (unsigned long long)base, (unsigned long long)found_site);
+                fflush(stderr);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void *iw8x_ole32_patch_thread(void *arg)
+{
+    (void)arg;
+    for (int iter = 0; iter < 500 && !atomic_load(&g_ole32_revoke_patched); iter++) {
+        mach_vm_address_t addr = 0x10000ULL;
+        mach_vm_size_t size = 0;
+        for (int guard = 0; guard < 16384; guard++) {
+            vm_region_basic_info_data_64_t info;
+            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t obj = MACH_PORT_NULL;
+            kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &size,
+                                              VM_REGION_BASIC_INFO_64,
+                                              (vm_region_info_t)&info, &count, &obj);
+            if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+            if (kr != KERN_SUCCESS || size == 0) break;
+            if ((info.protection & VM_PROT_READ) && size >= 0x10000ULL &&
+                addr < 0x7fffffffffffULL) {
+                uint64_t step_end = addr + size;
+                uint64_t scan_limit = addr + (size > 0x4000000ULL ? 0x4000000ULL : size);
+                uint64_t cand = (addr + 0xFFFFULL) & ~0xFFFFULL;
+                if (addr == (addr & ~0xFFFFULL)) cand = addr;
+                for (; cand + 0x1000ULL <= scan_limit && cand + 0x1000ULL <= step_end; cand += 0x10000ULL) {
+                    char dll_name[64];
+                    uint32_t img_sz = 0;
+                    if (read_pe_export_name_and_size(cand, dll_name, sizeof(dll_name), &img_sz) &&
+                        strcasecmp(dll_name, "ole32.dll") == 0) {
+                        if (try_patch_ole32_revoke_drag_drop(cand, img_sz)) {
+                            return NULL;
+                        }
+                    }
+                }
+            }
+            if (addr > UINT64_MAX - size) break;
+            addr += size;
+        }
+        usleep(20000);
+    }
+    return NULL;
+}
+
 __attribute__((constructor))
 static void mw19_ca_init(void)
 {
-    if (!is_mw19_process()) return;
+    if (!is_mw19_process()) {
+        if (is_iw8x_launcher_process()) {
+            pthread_t th;
+            if (pthread_create(&th, NULL, iw8x_ole32_patch_thread, NULL) == 0) {
+                pthread_detach(th);
+            }
+        }
+        return;
+    }
     const char *ncg = getenv("MW19_CA_NTCTX_GUARD");
     if (ncg && ncg[0] == '0') g_ntctx_guard_enabled = 0;
     const char *uwf = getenv("MW19_CA_UNWIND_FIX");
@@ -3496,11 +4188,16 @@ static void mw19_ca_init(void)
      * Executable-specific guards remain separately gated below.
      * Tier A ntdll.dll guards remain active across ABI updates. */
     const char *abi = getenv("SIL_IW8_CA_ABI");
-    g_is_verified_abi = (abi && (!strcmp(abi, "mw167") || !strcmp(abi, "wz144") || !strcmp(abi, "wz138"))) ? 1 : 0;
+    g_is_verified_abi = (abi && (!strcmp(abi, "mw167") || !strcmp(abi, "wz144") ||
+                                 !strcmp(abi, "wz138") || !strcmp(abi, "iw8x"))) ? 1 : 0;
     if (!g_is_verified_abi) {
         g_sp_align_enabled = 0;
         g_fs_promote_enabled = 0;
     }
+    const char *ntq = getenv("SIL_NTQIT_FAST");
+    g_ntqit_fast_enabled = (ntq && ntq[0] == '1') ? 1 : 0;
+    const char *akg = getenv("SIL_ASYNC_KEY_GUARD");
+    g_async_key_guard_enabled = (akg && akg[0] == '1') ? 1 : 0;
     /* Only the launcher's hash-verified MW 1.67 / GPTK 4.0b4 ABI can opt in.
      * A process-wide environment override must never enable this on IW8-Mod. */
     const char *sse = getenv("MW19_CA_SINGLE_STEP");
@@ -3542,11 +4239,15 @@ static void mw19_ca_init(void)
     if (ssf && ssf[0] == '0') g_ntdll_rc_patched = 1;
     const char *wmf = getenv("MW19_WINEMAC_FIX");
     if (wmf && wmf[0] == '0') g_wm_flush_patched = 1;
+    g_is_iw8x = is_iw8x_app();
     g_is_iw8mod = is_iw8mod_app();
     const char *sil_mc = getenv("SIL_MIC_CAPTURE");
     if (sil_mc && sil_mc[0] == '0' && sil_mc[1] == '\0') {
         g_mic_capture_enabled = 0;
         g_mic_forced_off = 1;
+    } else if (g_is_iw8x) {
+        const char *xmc = getenv("IW8X_MIC_CAPTURE");
+        g_mic_capture_enabled = (xmc && xmc[0] == '1') ? 1 : 0;
     } else if (g_is_iw8mod) {
         const char *imc = getenv("IW8MOD_MIC_CAPTURE");
         g_mic_capture_enabled = (imc && imc[0] == '1') ? 1 : 0;

@@ -14,7 +14,7 @@ series=(
   winemac-mouselook-position winemac-reapply-gamma winemac-hide-on-deactivate
   winemac-mouselook-input winemac-mouselook-hid winemac-borderless-direct-display
   winemac-displays-changed-dedup winemac-cmdtab-focus-preserve
-  winemac-steam-minimize
+  winemac-steam-minimize winemac-no-mode-capture
   xinput-async-vibration
 )
 patch_file() {

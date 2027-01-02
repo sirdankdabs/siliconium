@@ -53,6 +53,7 @@ iw8_ca_wine_sha256="8c201d6b3f7967790c528579186efd4633e526f759dd956a9ab04cc35143
 iw8_ca_overlay="$kit/payload/bo7/crossarch-overlay.tar.xz"
 iw8_dir=
 iw8_exe_name="ModernWarfare.exe"
+iw8_is_replay=0
 iw8_bat=
 iw8_args=()
 iw8_driver_path=
@@ -677,15 +678,21 @@ sil_iw8_use() {   # <game folder>
 }
 
 sil_iw8_select() {
-  local src=$1 exe_path=""
-  iw8_dir= iw8_error= iw8_driver_path= iw8_exe_name="ModernWarfare.exe"
+  local src=$1 exe_path="" replay_path=""
+  iw8_dir= iw8_error= iw8_driver_path= iw8_exe_name="ModernWarfare.exe" iw8_is_replay=0
   iw8_build_family=unknown iw8_build_version= iw8_manifest_state=missing
   iw8_build_key= iw8_build_config_ok=0 iw8_discord_state=absent
   sil_iw8_paths
   exe_path=$(sil_iw8_find_file_ci "$src" "ModernWarfare.exe" 2>/dev/null || true)
   if [ -z "$exe_path" ] || [ ! -f "$exe_path" ]; then
-    iw8_error="Choose your Modern Warfare (2019) / Warzone folder containing ModernWarfare.exe."
-    return 1
+    replay_path=$(sil_iw8_find_file_ci "$src" "game_dx12_ship_replay.exe" 2>/dev/null || true)
+    if [ -n "$replay_path" ] && [ -f "$replay_path" ]; then
+      exe_path="$replay_path"
+      iw8_is_replay=1
+    else
+      iw8_error="Choose your Modern Warfare (2019) / Warzone folder containing ModernWarfare.exe or game_dx12_ship_replay.exe."
+      return 1
+    fi
   fi
   sil_iw8_detect_build "$src" || true
   case "$iw8_manifest_state" in
@@ -708,7 +715,9 @@ sil_iw8_select() {
   fi
   iw8_dir=$src
   iw8_exe_name=${exe_path##*/}
-  sil_iw8_parse_bat "$iw8_dir"
+  iw8_bat=
+  iw8_args=()
+  [ "$iw8_is_replay" = 1 ] && iw8_args=("-replay")
   sil_iw8_inspect_discord_dll "$iw8_dir"
   iw8_driver_path=$(sil_iw8_find_file_ci "$iw8_dir" "brynhildr.sys" ||
                     sil_iw8_find_file_ci "$iw8_dir" "Randgrid.sys" || true)
@@ -831,10 +840,106 @@ sil_iw8_controllers() {
   sil_ca_setup_controller_env
 }
 
+sil_iw8_active_pids() {   # <active_pfx>
+  local pfx=${1:-} pfx_real="" default_home=0
+  [ -n "$pfx" ] && [ -d "$pfx" ] && [ ! -L "$pfx" ] || return 0
+  [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ] && default_home=1
+  pfx_real=$(cd -P -- "$pfx" 2>/dev/null && pwd -P) || pfx_real="$pfx"
+  pfx_real=${pfx_real%/}
+  local pid cmd cwd
+  while IFS= read -r pid; do
+    [ -n "$pid" ] && [ "$pid" != "$$" ] || continue
+    if [ "$default_home" = 1 ]; then
+      cmd=$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)
+      if printf '%s' "$cmd" | grep -iqE '(^|[[:space:]"])C:\\iw8mod\\(iw8-mod|ModernWarfare|game_dx12_ship_replay)\.exe([[:space:]"]|$)'; then
+        printf '%s\n' "$pid"
+        continue
+      fi
+    fi
+    cwd=$(/usr/sbin/lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | awk '/^n/ && !seen { print substr($0, 2); seen=1 }' || true)
+    case "$cwd/" in "$pfx_real/"*) printf '%s\n' "$pid" ;; esac
+  done < <(/bin/ps -axo pid=,command= 2>/dev/null | LC_ALL=C awk '
+    {
+      pid = $1
+      low = tolower($0)
+      if (low ~ /awk|iw8mod\.sh/) next
+      if (low ~ /(^|[[:space:]"\\\/])(iw8-mod|modernwarfare|game_dx12_ship_replay)\.exe([[:space:]"]|$)/) {
+        print pid
+      }
+    }' || true)
+}
+
+sil_iw8_wait_for_game() {   # <wine_pid> <active_pfx>
+  local pid=$1 pfx=${2:-${iw8_ca_prefix:-}} rc=0
+  wait "$pid" || rc=$?
+  # If iw8-mod.exe exited 0 after spawning a replacement (-updated self-update,
+  # runas elevation, or detached cmd.exe /d /c start "" /wait child), keep
+  # waiting until all IW8-Mod launcher/game processes in this prefix finish.
+  if [ "$rc" = 0 ]; then
+    local settle_delay="0.5" poll_delay="1"
+    if [ "${SIL_TEST_MODE:-0}" = "1" ]; then
+      settle_delay="0.05"
+      poll_delay="0.05"
+    fi
+    sleep "$settle_delay"
+    while [ -n "$(sil_iw8_active_pids "$pfx")" ]; do
+      sleep "$poll_delay"
+    done
+  fi
+  return "$rc"
+}
+
+sil_iw8_extract_launcher_error() {   # <session_log> <active_pfx> [min_epoch]
+  local logf=${1:-} pfx=${2:-} min_epoch=${3:-0} err="" u llog lname mt="" txt="" best_mt=-1 best_err="" saw_closed=0
+  if [ -n "$pfx" ] && [ -d "$pfx/drive_c/users" ] && [ ! -L "$pfx/drive_c/users" ]; then
+    for u in "$pfx/drive_c/users/"*; do
+      [ -d "$u" ] && [ ! -L "$u" ] || continue
+      for lname in launcher.log launcher-2.log; do
+        llog="$u/AppData/Local/iw8-mod/$lname"
+        [ -f "$llog" ] && [ ! -L "$llog" ] && [ -s "$llog" ] || continue
+        mt=$(/usr/bin/stat -f '%m' "$llog" 2>/dev/null || echo 0)
+        case "$mt" in ''|*[!0-9]*) mt=0 ;; esac
+        [ "$mt" -ge "$min_epoch" ] || continue
+        txt=$(LC_ALL=C tr -d '\r' < "$llog" 2>/dev/null || true)
+        if printf '%s\n' "$txt" | grep -Fq 'The game closed.'; then
+          saw_closed=1
+          continue
+        fi
+        err=$(printf '%s\n' "$txt" | awk '/\[ERROR\]/ { line = $0 } END { print line }')
+        if [ -n "$err" ] && [ "$mt" -ge "$best_mt" ]; then
+          best_mt=$mt
+          best_err="$err"
+        fi
+      done
+    done
+  fi
+  if [ -n "$best_err" ]; then
+    printf '%s\n' "$best_err"
+    return 0
+  fi
+  [ "$saw_closed" = 1 ] && return 0
+  if [ -n "$logf" ] && [ -f "$logf" ] && [ ! -L "$logf" ]; then
+    # Wine conhost wraps stdout lines at 80 cols; join continuation lines that do not start with '['.
+    err=$(LC_ALL=C tr -d '\r' < "$logf" 2>/dev/null | awk '
+      /^\[/ {
+        if (cur != "" && index(cur, "[ERROR]") > 0) last = cur
+        cur = $0
+        next
+      }
+      cur != "" { cur = cur $0 }
+      END {
+        if (cur != "" && index(cur, "[ERROR]") > 0) last = cur
+        print last
+      }
+    ')
+  fi
+  [ -n "$err" ] && printf '%s\n' "$err"
+}
+
 sil_iw8_crossarch_stop() {
-  local dm_bin gpctl pfx
+  local dm_bin gpctl pfx stop_wine=""
   if [ "${home:-}" = "$HOME/Library/Application Support/Siliconium" ]; then
-    pkill -TERM -if 'C:\\iw8mod\\ModernWarfare\.exe' 2>/dev/null || true
+    pkill -TERM -if 'C:\\iw8mod\\(iw8-mod|ModernWarfare|game_dx12_ship_replay)\.exe' 2>/dev/null || true
   fi
   gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
   dm_bin="${SIL_DISPLAYMODE_BIN:-${kit:-}/tools/displaymode}"
@@ -843,8 +948,17 @@ sil_iw8_crossarch_stop() {
   fi
   if [ ! -L "$home/cache" ] && [ ! -L "$iw8_ca_engine" ] && [ ! -L "$iw8_ca_engine/bin" ] &&
      [ ! -L "$iw8_ca_engine/bin/wineserver" ] && [ -x "$iw8_ca_engine/bin/wineserver" ]; then
+    if [ ! -L "$iw8_ca_engine/bin/wine" ] && [ -x "$iw8_ca_engine/bin/wine" ]; then
+      stop_wine="$iw8_ca_engine/bin/wine"
+    fi
     for pfx in "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144" "$home/prefix-iw8-crossarch-138"; do
       [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
+      if [ -n "$stop_wine" ] && pgrep -qf "$iw8_ca_engine/bin/wineserver" 2>/dev/null; then
+        WINEPREFIX="$pfx" WINESERVER="$iw8_ca_engine/bin/wineserver" \
+          WINEDLLPATH="$iw8_ca_engine/lib/wine" WINEDEBUG=-all \
+          WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
+          "$stop_wine" sc stop zprx-brynhildr </dev/null >/dev/null 2>&1 || true
+      fi
       WINEPREFIX="$pfx" sil_ca_stop_wineserver "$iw8_ca_engine/bin/wineserver"
     done
     if [ -n "${iw8_ca_prefix:-}" ] &&
@@ -852,6 +966,12 @@ sil_iw8_crossarch_stop() {
        [ "$iw8_ca_prefix" != "$home/prefix-iw8-crossarch-144" ] &&
        [ "$iw8_ca_prefix" != "$home/prefix-iw8-crossarch-138" ] &&
        [ ! -L "$iw8_ca_prefix" ] && [ -d "$iw8_ca_prefix" ]; then
+      if [ -n "$stop_wine" ] && pgrep -qf "$iw8_ca_engine/bin/wineserver" 2>/dev/null; then
+        WINEPREFIX="$iw8_ca_prefix" WINESERVER="$iw8_ca_engine/bin/wineserver" \
+          WINEDLLPATH="$iw8_ca_engine/lib/wine" WINEDEBUG=-all \
+          WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
+          "$stop_wine" sc stop zprx-brynhildr </dev/null >/dev/null 2>&1 || true
+      fi
       WINEPREFIX="$iw8_ca_prefix" sil_ca_stop_wineserver "$iw8_ca_engine/bin/wineserver"
     fi
   fi
@@ -1314,7 +1434,7 @@ sil_iw8_crossarch_play() {
 
   # Script-scoped so Bash 3.2 EXIT traps still see them after die() or signals unwind locals.
   iw8_lock_held=0
-  dm_pid="" dm_switched=0 drv_name="" has_drv=0 _iw8_ca_cleaned=0 wine_bin=""
+  dm_pid="" dm_switched=0 drv_name="" has_drv=0 iw8_has_brynhildr=0 _iw8_ca_cleaned=0 wine_bin="" iw8_wine_pid=""
   dm_bin=""
   gpctl="${SIL_GAMEPOLICYCTL_BIN:-/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl}"
 
@@ -1339,12 +1459,24 @@ sil_iw8_crossarch_play() {
     _iw8_ca_cleaned=1
     trap - EXIT INT TERM
     unset DYLD_INSERT_LIBRARIES NOTPROTON_FRAMEGEN NOTPROTON_FRAMEGEN_EXE
+    if [ -n "${iw8_wine_pid:-}" ] && kill -0 "$iw8_wine_pid" 2>/dev/null; then
+      kill -TERM "$iw8_wine_pid" 2>/dev/null || true
+    fi
     # Restore HiDPI desktop & gamma BEFORE stopping driver service / wineserver.
     sil_dx12_display_restore "${dm_bin:-}" "${gpctl:-}" "${home:-}" "$kit" "${dm_pid:-}" "${dm_switched:-0}"
-    if [ "${has_drv:-0}" = 1 ] && [ -n "${drv_name:-}" ] && [ -x "${wine_bin:-}" ]; then
-      WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
-        "$wine_bin" sc stop "$drv_name" </dev/null >/dev/null 2>&1 || true
-      sleep 0.2
+    if [ -x "${wine_bin:-}" ]; then
+      local stopped_drv=0
+      if [ "${has_drv:-0}" = 1 ] && [ -n "${drv_name:-}" ] && [ "$drv_name" != "zprx-brynhildr" ]; then
+        WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
+          "$wine_bin" sc stop "$drv_name" </dev/null >/dev/null 2>&1 || true
+        stopped_drv=1
+      fi
+      if [ "${iw8_has_brynhildr:-0}" = 1 ] || [ "${drv_name:-}" = "zprx-brynhildr" ]; then
+        WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe,dxdiag.exe,winedbg.exe=;ci=n" \
+          "$wine_bin" sc stop zprx-brynhildr </dev/null >/dev/null 2>&1 || true
+        stopped_drv=1
+      fi
+      [ "$stopped_drv" = 1 ] && sleep 0.2
     fi
     if [ -n "${WINESERVER:-}" ] && [ -x "$WINESERVER" ]; then
       sil_iw8_stop_ca_wineserver "$WINESERVER"
@@ -1501,6 +1633,9 @@ Windows Registry Editor Version 5.00
 "CurrentBuild"="19045"
 "CurrentBuildNumber"="19045"
 
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Policies\System]
+"EnableLUA"=dword:00000000
+
 [HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\GraphicsDrivers]
 "HwSchMode"=dword:00000002
 "TdrDelay"=dword:0000001e
@@ -1590,32 +1725,41 @@ REG
   log_cap "$iw8_log" 2>/dev/null || true
   sil_iw8_stop_ca_wineserver "$WINESERVER"
   sil_iw8_start_ca_wineserver "$iw8_log"
-  local drv_path="$iw8_driver_path" win_drv=""
+  local drv_path="$iw8_driver_path" win_drv="" drv_base_lc=""
+  iw8_has_brynhildr=0
   if [ -n "$drv_path" ] && [ -f "$drv_path" ]; then
-    has_drv=1
-    drv_name=$(sil_iw8_detect_driver_name "$iw8_dir" "${drv_path##*/}")
-    win_drv="C:\\iw8mod\\${drv_path##*/}"
-    local sc_state="" sc_try=0
-    sc_state=$(sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" query "$drv_name") || true
-    if [ "$sc_state" = "MISSING" ] || [ "$sc_state" = "UNKNOWN" ]; then
-      sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" create "$drv_name" type= kernel start= demand binPath= "$win_drv" >/dev/null || true
-      sc_state="STOPPED"
-    else
-      sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" config "$drv_name" binPath= "$win_drv" >/dev/null || true
-    fi
-    if [ "$sc_state" != "RUNNING" ]; then
-      if [ "$sc_state" != "START_PENDING" ]; then
-        sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" start "$drv_name" >/dev/null || true
+    drv_base_lc=$(printf '%s' "${drv_path##*/}" | tr '[:upper:]' '[:lower:]')
+    if [ "$drv_base_lc" = "randgrid.sys" ]; then
+      has_drv=1
+      drv_name=$(sil_iw8_detect_driver_name "$iw8_dir" "${drv_path##*/}")
+      win_drv="C:\\iw8mod\\${drv_path##*/}"
+      local sc_state="" sc_try=0
+      sc_state=$(sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" query "$drv_name") || true
+      if [ "$sc_state" = "MISSING" ] || [ "$sc_state" = "UNKNOWN" ]; then
+        sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" create "$drv_name" type= kernel start= demand binPath= "$win_drv" >/dev/null || true
+        sc_state="STOPPED"
+      else
+        sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" config "$drv_name" binPath= "$win_drv" >/dev/null || true
       fi
-      for sc_try in 1 2 3; do
-        sleep 1
-        sc_state=$(sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" query "$drv_name") || true
-        [ "$sc_state" = "RUNNING" ] && break
-      done
       if [ "$sc_state" != "RUNNING" ]; then
-        printf '%s WARNING: IW8-Mod CrossArch driver service %s did not reach RUNNING (state=%s)\n' \
-          "$(date +%FT%T)" "$drv_name" "${sc_state:-UNKNOWN}" >> "$iw8_log"
+        if [ "$sc_state" != "START_PENDING" ]; then
+          sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" start "$drv_name" >/dev/null || true
+        fi
+        for sc_try in 1 2 3; do
+          sleep 1
+          sc_state=$(sil_iw8_crossarch_sc "$wine_bin" "$iw8_log" query "$drv_name") || true
+          [ "$sc_state" = "RUNNING" ] && break
+        done
+        if [ "$sc_state" != "RUNNING" ]; then
+          printf '%s WARNING: IW8-Mod CrossArch driver service %s did not reach RUNNING (state=%s)\n' \
+            "$(date +%FT%T)" "$drv_name" "${sc_state:-UNKNOWN}" >> "$iw8_log"
+        fi
       fi
+    else
+      # iw8-mod.exe registers and starts brynhildr.sys under SCM service
+      # zprx-brynhildr itself; do not pre-register a conflicting atvi-brynhildr service.
+      iw8_has_brynhildr=1
+      drv_name="zprx-brynhildr"
     fi
   fi
 
@@ -1645,9 +1789,15 @@ REG
 
   sil_dx12_apply_maxfps "${IW8MOD_MAX_FPS:-${MAXFPS:-}}"
 
+  local iw8_launcher_path="" iw8_launcher_name="iw8-mod.exe"
+  iw8_launcher_path=$(sil_iw8_find_file_ci "$iw8_dir" "iw8-mod.exe" 2>/dev/null || true)
+  [ -n "$iw8_launcher_path" ] && iw8_launcher_name="${iw8_launcher_path##*/}"
+
+  local launch_args=()
+  [ "${iw8_is_replay:-0}" = 1 ] && launch_args+=("-replay")
   if [ -n "${GAME_ARGS:-}" ]; then
     # shellcheck disable=SC2206
-    iw8_args+=($GAME_ARGS)
+    launch_args+=($GAME_ARGS)
   fi
 
   local rc=0 ca_nop_dylib="$kit/payload/mw19/libmw19-crossarch-arm64.dylib"
@@ -1660,6 +1810,7 @@ REG
   local eff_mic="${IW8MOD_MIC_CAPTURE:-0}"
   local eff_ds=0 eff_sc=0 eff_m4opt=0
   local iw8_dyld="" ca_abi="" want_abi=""
+  local iw8_game_exes="ModernWarfare.exe,game_dx12_ship_replay.exe"
 
   cd "$iw8_ca_prefix/drive_c/iw8mod" || die "Could not enter IW8-Mod game folder."
 
@@ -1699,10 +1850,10 @@ REG
      }; then
     eff_m4opt=1
     iw8_dyld="${iw8_dyld:+${iw8_dyld}:}$m4_opt_dylib"
-    export SIL_METAL4_OPT_EXE="${SIL_METAL4_OPT_EXE:-ModernWarfare.exe}"
+    export SIL_METAL4_OPT_EXE="${SIL_METAL4_OPT_EXE:-$iw8_game_exes}"
   fi
 
-  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir build=${iw8_build_version:-unknown} manifest=${iw8_manifest_state:-missing} discord_dll=${iw8_discord_state:-absent} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} coh=${SIL_IR_COHERENT_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ds=${eff_ds} sc=${eff_sc} m4opt=${eff_m4opt} rm=${iw8_eff_rm:-off} vram_cap=${iw8_eff_vram_cap:-off} mic=${eff_mic} binkfix=${eff_bink_fix} cap=${iw8_eff_cap_fix:-0} eft=${iw8_eff_eft_w3d:-0} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${iw8_args[*]:-}" >> "$iw8_log"
+  printf '%s\n' "--- $(date) IW8-Mod (Warzone) [Native ARM64 CrossArchitecture + Optimized Wine 12 + Apple GPTK 4 (${gptk4_ver}) + Metal ${mtl_ver}] dir=$iw8_dir exe=${iw8_exe_name} launcher=${iw8_launcher_name} build=${iw8_build_version:-unknown} manifest=${iw8_manifest_state:-missing} discord_dll=${iw8_discord_state:-absent} res=${target_res} hw=M${chip_gen}/${mem_gb}GB/${gpu_cores}gpu(T${gpu_tier})/${pcores}p workers=${workers} vram=${vram_scale} driver=${drv_name:-none} metalfx=${D3DM_ENABLE_METALFX} mtl4=${D3DM_MTL4} bounds=${D3DM_BOUNDS_CHECK} sbm=${SIL_BC_STAGE_MASK:-off} coh=${SIL_IR_COHERENT_MASK:-off} rgb32=${D3DM_SUPPORT_RGB32_TYPED_BUFFERS:-default} mlc=${D3DM_MIN_LOD_CLAMP:-def} ir=${SIL_IR_UNALIGNED_TYPED:-def},${SIL_IR_REDUCE_SINCOS:-def} sample_nan=${D3DM_SAMPLE_NAN_TO_ZERO} flush_inf=${D3DM_FLUSH_POS_INF_TO_NAN} fragnan=${flush_frag_nan} exe_ov=${D3DM_EXE_OVERRIDE} drawables=${WINE_METAL_MAX_DRAWABLES} ds=${eff_ds} sc=${eff_sc} m4opt=${eff_m4opt} rm=${iw8_eff_rm:-off} vram_cap=${iw8_eff_vram_cap:-off} mic=${eff_mic} binkfix=${eff_bink_fix} cap=${iw8_eff_cap_fix:-0} eft=${iw8_eff_eft_w3d:-0} ${ctrl_summary} cache=${DIRHELPER_USER_DIR_SUFFIX} args=${launch_args[*]:-}" >> "$iw8_log"
   printf 'session log: %s\n' "$session_log" >> "$iw8_log"
   case "${IW8MOD_ENGINE:-auto}" in
     auto|crossarch|arm64|'') ;;
@@ -1727,29 +1878,38 @@ REG
   elif [ "$iw8_profile_version" = 1.38.3 ]; then
     printf '==> %s\n' "Opening MW2019 1.38 (CrossArch · Metal ${mtl_ver})…"
   else
-    printf '==> %s\n' "Starting MW2019 Warzone (IW8-Mod · Native ARM64 CrossArchitecture + Apple GPTK 4 Metal ${mtl_ver})…"
+    printf '==> %s\n' "Starting Modern Warfare (2019) (IW8-Mod · Native ARM64 CrossArchitecture + Apple GPTK 4 Metal ${mtl_ver})…"
   fi
   sil_iw8_watch_settings iw8mod "$wine_bin" "$iw8_log" "$iw8_profile_version"
 
-  local iw8_attempt=1 game_debug="$WINEDEBUG"
+  local iw8_attempt=1 game_debug="$WINEDEBUG" iw8_launch_epoch=0
+  iw8_wine_pid=""
   if [ "$game_debug" = "-all" ]; then
     game_debug="-all,err+virtual,err+seh"
   fi
   : > "$session_log"
   while :; do
     rc=0
+    iw8_launch_epoch=$(date +%s)
     if [ -n "$iw8_dyld" ]; then
-      WINEDEBUG="$game_debug" SIL_REFLEX_APP=iw8mod SIL_IW8_CA_ABI="$ca_abi" SIL_REFLEX_EXE="ModernWarfare.exe" \
+      WINEDEBUG="$game_debug" SIL_REFLEX_APP=iw8mod SIL_IW8_CA_ABI="$ca_abi" \
+        SIL_METAL4_OPT_EXE="${SIL_METAL4_OPT_EXE:-$iw8_game_exes}" \
+        SIL_DIRECT_SCANOUT_EXE="${SIL_DIRECT_SCANOUT_EXE:-$iw8_game_exes}" \
+        SIL_REFLEX_EXE="${SIL_REFLEX_EXE:-$iw8_game_exes}" \
+        SIL_MTL_CACHE_EXE="${SIL_MTL_CACHE_EXE:-$iw8_game_exes}" \
         SIL_REFLEX_BOOST_ON_LL="${IW8MOD_REFLEX_BOOST_ON_LL:-${SIL_REFLEX_BOOST_ON_LL:-1}}" \
         SIL_MTL_CACHE_CAP_GB="$eff_sc_cap" DYLD_INSERT_LIBRARIES="$iw8_dyld" \
         IW8MOD_MIC_CAPTURE="$eff_mic" \
         MW19_SKIP_TESS="${IW8MOD_SKIP_TESS:-${MW19_SKIP_TESS:-1}}" \
         MW19_BINK_FIX="$eff_bink_fix" \
         MW19_BINK_SYNC_ONLY="${IW8MOD_BINK_SYNC_ONLY:-${MW19_BINK_SYNC_ONLY:-0}}" \
-        "$wine_bin" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} >> "$session_log" 2>&1 || rc=$?
+        "$wine_bin" "C:\\iw8mod\\${iw8_launcher_name}" ${launch_args[@]+"${launch_args[@]}"} </dev/null >> "$session_log" 2>&1 &
     else
-      WINEDEBUG="$game_debug" "$wine_bin" "C:\\iw8mod\\${iw8_exe_name}" ${iw8_args[@]+"${iw8_args[@]}"} >> "$session_log" 2>&1 || rc=$?
+      WINEDEBUG="$game_debug" "$wine_bin" "C:\\iw8mod\\${iw8_launcher_name}" ${launch_args[@]+"${launch_args[@]}"} </dev/null >> "$session_log" 2>&1 &
     fi
+    iw8_wine_pid=$!
+    sil_iw8_wait_for_game "$iw8_wine_pid" "$iw8_ca_prefix" || rc=$?
+    iw8_wine_pid=""
     if [ "$iw8_attempt" = 1 ] && {
          { [ "$rc" = 134 ] && sil_iw8_pre_metal_ca_abort "$session_log"; } ||
          { [ "$rc" = 5 ] && ! grep -qE '\[D3DMetal:|\[sil-mtl-cache\]' "$session_log" 2>/dev/null && grep -q 'Unhandled page fault' "$session_log" 2>/dev/null; };
@@ -1780,11 +1940,21 @@ REG
   done
 
   printf 'exit rc=%s at %s\n' "$rc" "$(date)" >> "$iw8_log"
+  local iw8_launcher_err=""
+  if [ "$rc" -ne 130 ] && [ "$rc" -ne 137 ] && [ "$rc" -ne 143 ]; then
+    iw8_launcher_err=$(sil_iw8_extract_launcher_error "$session_log" "$iw8_ca_prefix" "$iw8_launch_epoch" 2>/dev/null || true)
+    if [ "$rc" -eq 0 ] && [ -n "$iw8_launcher_err" ]; then
+      rc=1
+    fi
+  fi
   cleanup_iw8_crossarch
   trap - EXIT INT TERM
 
-  if [ "$rc" -ne 0 ] && [ "$rc" -ne 137 ] && [ "$rc" -ne 143 ]; then
-    die "IW8-Mod (Warzone) exited unexpectedly (code $rc). See logs/iw8-gptk4/$(basename "$session_log")."
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 130 ] && [ "$rc" -ne 137 ] && [ "$rc" -ne 143 ]; then
+    if [ -n "$iw8_launcher_err" ]; then
+      die "iw8-mod.exe reported an error (code $rc): $iw8_launcher_err. See logs/iw8-gptk4/$(basename "$session_log")."
+    fi
+    die "IW8-Mod exited unexpectedly (code $rc). See logs/iw8-gptk4/$(basename "$session_log")."
   fi
   return 0
 }

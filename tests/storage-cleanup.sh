@@ -967,4 +967,49 @@ assert_exists "$t13_cache/dxmt/cb-launcher.exe/shaders_320.db"
 assert_exists "$t13_games/AW/s1_mp64_ship.exe"
 ok "IW6X/S1X canonical aliases, DXMT caches, shared CB Launcher cache, logs, and active-game guard pass"
 
+echo "==> 14. IW8-Mod title update and IW8x classification, prefix configured detection & active-game guard"
+t14_home="$tmp/t14-user"
+t14_sil="$t14_home/Library/Application Support/Siliconium"
+t14_cache="$tmp/t14-darwin-C"
+t14_temp="$tmp/t14-darwin-T"
+mkdir -p "$t14_home/.Trash" "$t14_sil/cache" "$t14_sil/logs" "$t14_cache" "$t14_temp"
+make_blob "$t14_sil/prefix-iw8x-crossarch/drive_c/Program Files/IW8x/IW8x.exe" 32
+make_blob "$t14_sil/cache/iw8x-crossarch-engine/bin/wine" 48
+make_blob "$t14_sil/cache/iw8x-crossarch/gstreamer-registry.bin" 16
+make_blob "$t14_sil/logs/iw8x.log" 16
+make_blob "$t14_sil/logs/iw8x-install.log" 16
+make_blob "$t14_cache/io.siliconium.iw8x.crossarch.mtl0.os26C62/functions.data" 64
+make_blob "$t14_cache/d3dm/game_dx12_ship_replay.exe/shaders.cache/bin" 32
+
+t14_scan=$(env HOME="$t14_home" SIL_HOME="$t14_sil" SIL_DARWIN_CACHE_DIR="$t14_cache" SIL_DARWIN_TEMP_DIR="$t14_temp" \
+  SIL_TEST_MODE=1 SIL_STORAGE_TEST_OS_BUILD="26C62" SIL_STORAGE_TEST_ACTIVE_GAMES="none" \
+  bash "$kit/storage-cleanup.sh" --scan --json)
+
+/usr/bin/python3 - "$t14_scan" "$kit/tools/storage-cleanup.py" <<'PY'
+import importlib.util, json, sys
+rep = json.loads(sys.argv[1])
+spec = importlib.util.spec_from_file_location("sc", sys.argv[2])
+sc = importlib.util.module_from_spec(spec)
+sys.modules["sc"] = sc
+spec.loader.exec_module(sc)
+
+assert sc.GAME_BY_ID["iw8mod"].title == "Modern Warfare (2019) (IW8-Mod)"
+assert sc.GAME_BY_ID["iw8x"].title == "Modern Warfare (2019) (IW8x)"
+for exe in ("iw8-mod.exe", "IW8x.exe", "game_dx12_ship_replay.exe"):
+    assert sc.ACTIVE_GAME_EXE_RE.search(f"C:\\game\\{exe}")
+
+games = {g["id"]: g for g in rep["games"]}
+items = {i["name"]: i for i in rep["items"]}
+assert games["iw8x"]["configured"] is True
+assert games["iw8x"]["title"] == "Modern Warfare (2019) (IW8x)"
+assert items["prefix-iw8x-crossarch"]["game_id"] == "iw8x"
+assert items["cache/iw8x-crossarch-engine"]["game_id"] == "iw8x"
+assert items["io.siliconium.iw8x.crossarch.mtl0.os26C62"]["game_id"] == "iw8x"
+assert items["io.siliconium.iw8x.crossarch.mtl0.os26C62"]["is_orphan"] is False
+assert items["d3dm/game_dx12_ship_replay.exe"]["game_id"] == "iw8x"
+assert items["logs/iw8x.log"]["game_id"] == "iw8x"
+assert items["logs/iw8x-install.log"]["game_id"] == "iw8x"
+PY
+ok "IW8-Mod title update and IW8x classification, configured detection, and active-game guard pass"
+
 echo "ALL $pass_count STORAGE CLEANUP TESTS PASSED"

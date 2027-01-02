@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.7.12
+
+### IW8x (Modern Warfare 2019 Multiplayer & Warzone Online)
+
+- Added support for IW8x under Game Clients, the first Modern Warfare (2019) client to run Multiplayer and Warzone online (requires macOS 27+, Apple GPTK 4, and user-supplied `IW8x.msi`).
+- Added in-app Graphics Settings editor (resolution, FOV, `config.cfg` presets).
+
+### IW8-Mod (Modern Warfare 2019)
+
+- Updated launch from `version.dll` to user-supplied `iw8-mod.exe` (1.38, 1.44, and 1.64/1.67 builds) with direct import.
+
+### All games
+
+- Fixed external monitors blacking out for 3-5 seconds and built-in Mac displays turning off on launch.
+- Fixed Cmd+Tab cursor trapping and stuck macOS menu bar in fullscreen DX12 games.
+- Added Mac folders and external drives to the CB Launcher file picker.
+
 ## 1.7.11
 
 ### Plutonium & Classic Games

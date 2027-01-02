@@ -1,10 +1,10 @@
 """Install Warzone defaults in the selected game folder, outside Wine's prefixes.
 
-The IW8-Mod client (version.dll) is never bundled in Siliconium: players
-download version.dll themselves and place it next to ModernWarfare.exe or in
-$SIL_HOME/iw8mod/version.dll (from where Siliconium stages a standalone copy
-into the game folder on launch). Siliconium continues to install/upgrade
-Bots.gsc and LUIRoot.lua when missing or unmodified stock copies.
+The IW8-Mod client (iw8-mod.exe) is never bundled in Siliconium: players
+download iw8-mod.exe themselves and place it in their Modern Warfare (2019)
+folder or in $SIL_HOME/iw8mod/iw8-mod.exe (from where Siliconium stages a
+standalone copy into the game folder on launch). Siliconium continues to
+install/upgrade Bots.gsc and LUIRoot.lua when missing or unmodified stock copies.
 """
 from contextlib import contextmanager
 import errno
@@ -12,14 +12,15 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import struct
 import sys
 
 
 PAYLOAD = Path(__file__).parent.parent / "payload" / "iw8mod"
 MISSING_CLIENT_MSG = (
-    "IW8-Mod client (version.dll) is not installed yet. Download version.dll "
-    "from the Nebula Discord server and place it next to ModernWarfare.exe (or in "
-    "~/Library/Application Support/Siliconium/iw8mod/version.dll), then try again. "
+    "IW8-Mod client (iw8-mod.exe) is not installed yet. Download iw8-mod.exe "
+    "from the Nebula Discord server and place it in your Modern Warfare (2019) folder "
+    "(or in ~/Library/Application Support/Siliconium/iw8mod/iw8-mod.exe), then try again. "
     "More information is available in the Siliconium Discord: https://discord.gg/4hpEXFqvNR"
 )
 # Unmodified previous Siliconium stock copies that may be upgraded in place.
@@ -118,6 +119,33 @@ def publish_atomic(folder, name, data, *, resource, replace_in_place=False):
         os.unlink(tmp, dir_fd=folder)
 
 
+def is_valid_pe_exe(data):
+    """Return True iff data is a valid Windows PE executable (not a DLL)."""
+    if len(data) < 64 or data[:2] != b"MZ":
+        return False
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\0\0":
+        return False
+    characteristics = struct.unpack_from("<H", data, pe_off + 22)[0]
+    if characteristics & 0x2000:  # IMAGE_FILE_DLL
+        return False
+    if not (characteristics & 0x0002):  # IMAGE_FILE_EXECUTABLE_IMAGE
+        return False
+    return True
+
+
+def read_pe_header_bytes(folder, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=folder)
+    with os.fdopen(fd, "rb") as src:
+        head = src.read(4096)
+        if len(head) >= 64 and head[:2] == b"MZ":
+            pe_off = struct.unpack_from("<I", head, 0x3C)[0]
+            need = pe_off + 24
+            if need > len(head) and need <= 65536:
+                head += src.read(need - len(head))
+        return head
+
+
 def read_shared_user_client(sil_home):
     if not sil_home:
         return None
@@ -134,23 +162,23 @@ def read_shared_user_client(sil_home):
             )
         raise
     try:
-        drop_name = local_name(dfd, "version.dll")
+        drop_name = local_name(dfd, "iw8-mod.exe")
         try:
             info = os.stat(drop_name, dir_fd=dfd, follow_symlinks=False)
         except FileNotFoundError:
             return None
         if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
             sys.exit(
-                "Check version.dll in ~/Library/Application Support/Siliconium/iw8mod. "
+                "Check iw8-mod.exe in ~/Library/Application Support/Siliconium/iw8mod. "
                 "It must be a nonempty regular file."
             )
         fd = os.open(drop_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
         with os.fdopen(fd, "rb") as src:
             data = src.read()
-        if not data:
+        if not data or not is_valid_pe_exe(data):
             sys.exit(
-                "Check version.dll in ~/Library/Application Support/Siliconium/iw8mod. "
-                "It must be a nonempty regular file."
+                "Check iw8-mod.exe in ~/Library/Application Support/Siliconium/iw8mod. "
+                "It must be a valid Windows executable (.exe), not a DLL or empty file."
             )
         return data
     finally:
@@ -158,25 +186,30 @@ def read_shared_user_client(sil_home):
 
 
 def ensure_user_client(folder, sil_home=""):
-    name = local_name(folder, "version.dll")
+    name = local_name(folder, "iw8-mod.exe")
     try:
         info = os.stat(name, dir_fd=folder, follow_symlinks=False)
     except FileNotFoundError:
         info = None
     else:
         if not stat.S_ISREG(info.st_mode):
-            sys.exit(f"Check {name} in the Warzone folder. It must be a regular file.")
+            sys.exit(f"Check {name} in the Modern Warfare (2019) folder. It must be a regular file.")
         if info.st_size == 0:
             sys.exit(
                 f"{name} is empty. Replace it with a valid IW8-Mod client "
-                "(version.dll) downloaded from IW8-Mod and try again."
+                "(iw8-mod.exe) downloaded from the Nebula Discord server and try again."
             )
-        return  # Keep the player's version.dll untouched.
+        if not is_valid_pe_exe(read_pe_header_bytes(folder, name)):
+            sys.exit(
+                f"Check {name} in the Modern Warfare (2019) folder. It must be a valid "
+                "Windows executable (.exe), not a DLL."
+            )
+        return  # Keep the player's iw8-mod.exe untouched.
 
     data = read_shared_user_client(sil_home)
     if not data:
         sys.exit(MISSING_CLIENT_MSG)
-    publish_atomic(folder, name, data, resource="version.dll", replace_in_place=False)
+    publish_atomic(folder, name, data, resource="iw8-mod.exe", replace_in_place=False)
 
 
 def install_default(folder, resource, *, payload_rel=None, repair_empty=False):
@@ -220,14 +253,28 @@ def remove_obsolete(folder, resource):
         os.unlink(name, dir_fd=folder)
 
 
+def has_supported_game_exe(folder):
+    for candidate in ("ModernWarfare.exe", "game_dx12_ship_replay.exe"):
+        exe = local_name(folder, candidate)
+        try:
+            info = os.stat(exe, dir_fd=folder, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            return True
+    return False
+
+
 if __name__ == "__main__":
     try:
         sil_home = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("SIL_HOME", "")
         with directory(sys.argv[1]) as game:
             # Recheck the selected folder through the same descriptor used for writes.
-            exe = local_name(game, "ModernWarfare.exe")
-            if not stat.S_ISREG(os.stat(exe, dir_fd=game, follow_symlinks=False).st_mode):
-                sys.exit("Select a Warzone folder containing a regular ModernWarfare.exe.")
+            if not has_supported_game_exe(game):
+                sys.exit(
+                    "Select a Modern Warfare (2019) folder containing a regular "
+                    "ModernWarfare.exe or game_dx12_ship_replay.exe."
+                )
             ensure_user_client(game, sil_home)
             with directory(".iw8-mod", game) as mod:
                 with directory("custom_scripts", mod) as scripts:

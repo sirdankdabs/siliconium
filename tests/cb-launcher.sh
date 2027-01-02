@@ -585,4 +585,51 @@ focus_log="$tmp/focus.log"
   grep -Fxq 'focus:--on-screen-only' "$focus_log"
 )
 
-echo 'CB Launcher cold start, handoff, Steam copy, IW6X/S1X standalone, HWBP64, focus & config tests passed'
+# 8i. CB Launcher syncs connected external Mac drives (dosdevices + Desktop/External Drives)
+#     BEFORE sil_picker_folders in sil_cbl_open, sil_cbl_play_game, and sil_cbl_sync_all_paths,
+#     prunes stale external-drive links without touching non-symlinks, and falls back h: -> u:.
+ext_order="$tmp/cbl-ext-order.log"
+cbl_ext_v1="$tmp/MockVolumes/CB_SSD"
+cbl_ext_stale="$tmp/MockVolumes/CB_Old"
+mkdir -p "$cbl_ext_v1" "$desk/External Drives"
+ln -s "$cbl_ext_stale" "$desk/External Drives/CB_Old"
+printf 'user-file\n' > "$desk/External Drives/readme.txt"
+(
+  : > "$ext_order"
+  . "$kit/tools/external-drives.sh"
+  . "$kit/tools/wine-folders.sh"
+  sil_ext_list_mounted_external() { printf '%s\tapfs\n' "$cbl_ext_v1"; }
+  sil_ext_sync_prefix() {
+    printf 'ext:%s:%s\n' "$1" "${2:-none}" >> "$ext_order"
+    ln -sfn "$cbl_ext_v1" "$1/dosdevices/d:"
+    ln -sfn "$cbl_ext_v1" "$1/dosdevices/h:"
+  }
+  sil_cbl_sync_all_paths
+  grep -Fq "ext:$cbl_prefix:none" "$ext_order"
+  [ "$cbl_prefix/dosdevices/d:" -ef "$cbl_ext_v1" ]
+  [ "$cbl_prefix/dosdevices/h:" -ef "$cbl_ext_v1" ]
+  [ "$cbl_prefix/dosdevices/u:" -ef "$tmp/Mac" ]
+  [ "$desk/External Drives/CB_SSD" -ef "$cbl_ext_v1" ]
+  [ ! -L "$desk/External Drives/CB_Old" ]
+  [ -f "$desk/External Drives/readme.txt" ]
+
+  : > "$ext_order"
+  running=1
+  sil_cbl_play_game ghosts "$ghosts_mp" "$tmp/wine" "" >/dev/null
+  grep -Fq "ext:$cbl_prefix:$tmp/wine" "$ext_order"
+
+  : > "$ext_order"
+  open_calls=0
+  sil_cbl_is_running() { open_calls=$((open_calls + 1)); [ "$open_calls" -gt 1 ]; }
+  sleep() { :; }
+  sil_cbl_open aw "$aw_mp" >/dev/null
+  grep -Fq "ext:$cbl_prefix:$engine/lib/wine/x86_64-unix/wine" "$ext_order"
+
+  # Prune when no external volumes are mounted and remove empty External Drives dir
+  rm -f "$desk/External Drives/readme.txt"
+  sil_ext_list_mounted_external() { return 0; }
+  sil_picker_folders "$cbl_prefix"
+  [ ! -e "$desk/External Drives" ]
+)
+
+echo 'CB Launcher cold start, handoff, Steam copy, IW6X/S1X standalone, HWBP64, focus, external drives & config tests passed'

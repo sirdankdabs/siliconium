@@ -30,6 +30,30 @@ done
 reject() {
   if "$@"; then echo "Unexpected success: $*" >&2; exit 1; fi
 }
+write_pe_exe() {
+  /usr/bin/python3 -I - "$1" <<'PY'
+import struct, sys
+buf = bytearray(0x100)
+buf[0:2] = b"MZ"
+struct.pack_into("<I", buf, 0x3C, 0x80)
+buf[0x80:0x84] = b"PE\0\0"
+struct.pack_into("<H", buf, 0x80 + 4, 0x8664)
+struct.pack_into("<H", buf, 0x80 + 22, 0x0022)  # EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+open(sys.argv[1], "wb").write(buf)
+PY
+}
+write_pe_dll() {
+  /usr/bin/python3 -I - "$1" <<'PY'
+import struct, sys
+buf = bytearray(0x100)
+buf[0:2] = b"MZ"
+struct.pack_into("<I", buf, 0x3C, 0x80)
+buf[0x80:0x84] = b"PE\0\0"
+struct.pack_into("<H", buf, 0x80 + 4, 0x8664)
+struct.pack_into("<H", buf, 0x80 + 22, 0x2022)  # IMAGE_FILE_DLL | EXECUTABLE_IMAGE
+open(sys.argv[1], "wb").write(buf)
+PY
+}
 check_paths() {
   test "$iw8_ca_prefix" = "$home/prefix-iw8-crossarch$1"
   test "$iw8_cache_id" = "io.siliconium.iw8mod$2"
@@ -56,52 +80,64 @@ rm "$info"
 mv "$tmp/build" "$info"
 sil_iw8_is_verdansk "$v144"
 
-# Siliconium never bundles version.dll: users download it themselves and place it
-# next to ModernWarfare.exe or in $SIL_HOME/iw8mod/version.dll.
+# Siliconium never bundles iw8-mod.exe or version.dll: users download iw8-mod.exe
+# themselves and place it in the Modern Warfare (2019) folder or in $SIL_HOME/iw8mod/iw8-mod.exe.
 test ! -e "$kit/payload/iw8mod/version.dll"
 test ! -L "$kit/payload/iw8mod/version.dll"
+test ! -e "$kit/payload/iw8mod/iw8-mod.exe"
+test ! -L "$kit/payload/iw8mod/iw8-mod.exe"
 reject sil_iw8_use "$v144"
-[[ "$iw8_error" == *"Download version.dll"* && "$iw8_error" == *"Nebula Discord server"* && "$iw8_error" == *"https://discord.gg/4hpEXFqvNR"* && "$iw8_error" == *"iw8mod/version.dll"* && ! -e "$v144/version.dll" && ! -e "$v144/.iw8-mod" ]]
+[[ "$iw8_error" == *"Download iw8-mod.exe"* && "$iw8_error" == *"Nebula Discord server"* && "$iw8_error" == *"https://discord.gg/4hpEXFqvNR"* && "$iw8_error" == *"iw8mod/iw8-mod.exe"* && ! -e "$v144/iw8-mod.exe" && ! -e "$v144/.iw8-mod" ]]
 
-# Reject invalid shared drop-ins (symlinked dir, symlinked file, empty file) without mutating game dir.
+# Reject invalid shared drop-ins (symlinked dir, symlinked file, empty file, DLL masquerading as .exe) without mutating game dir.
 ln -s "$tmp" "$home/iw8mod"
 reject sil_iw8_use "$v144"
-[[ "$iw8_error" == *iw8mod* && ! -e "$v144/version.dll" && ! -e "$v144/.iw8-mod" ]]
+[[ "$iw8_error" == *iw8mod* && ! -e "$v144/iw8-mod.exe" && ! -e "$v144/.iw8-mod" ]]
 rm "$home/iw8mod"
 mkdir -p "$home/iw8mod"
-touch "$home/iw8mod/version.dll"
+touch "$home/iw8mod/iw8-mod.exe"
 reject sil_iw8_use "$v144"
-[[ "$iw8_error" == *version.dll* && ! -e "$v144/version.dll" && ! -e "$v144/.iw8-mod" ]]
-rm "$home/iw8mod/version.dll"
-printf 'user-dropin-client' > "$tmp/dropin-src"
-ln -s "$tmp/dropin-src" "$home/iw8mod/version.dll"
+[[ "$iw8_error" == *iw8-mod.exe* && ! -e "$v144/iw8-mod.exe" && ! -e "$v144/.iw8-mod" ]]
+rm "$home/iw8mod/iw8-mod.exe"
+write_pe_dll "$home/iw8mod/iw8-mod.exe"
 reject sil_iw8_use "$v144"
-[[ "$iw8_error" == *version.dll* && ! -e "$v144/version.dll" && ! -e "$v144/.iw8-mod" ]]
-rm "$home/iw8mod/version.dll"
+[[ "$iw8_error" == *iw8-mod.exe* && ! -e "$v144/iw8-mod.exe" && ! -e "$v144/.iw8-mod" ]]
+rm "$home/iw8mod/iw8-mod.exe"
+write_pe_exe "$tmp/dropin-src"
+ln -s "$tmp/dropin-src" "$home/iw8mod/iw8-mod.exe"
+reject sil_iw8_use "$v144"
+[[ "$iw8_error" == *iw8-mod.exe* && ! -e "$v144/iw8-mod.exe" && ! -e "$v144/.iw8-mod" ]]
+rm "$home/iw8mod/iw8-mod.exe"
 
-# Valid shared user drop-in in $SIL_HOME/iw8mod/version.dll stages a standalone copy into game dir.
-user_dropin="$home/iw8mod/version.dll"
+# Valid shared user drop-in in $SIL_HOME/iw8mod/iw8-mod.exe stages a standalone copy into game dir.
+user_dropin="$home/iw8mod/iw8-mod.exe"
 mv "$tmp/dropin-src" "$user_dropin"
 for attempt in install restore; do
   sil_iw8_use "$v144"
-  cmp "$user_dropin" "$v144/version.dll"
-  [[ ! -L "$v144/version.dll" && ! "$user_dropin" -ef "$v144/version.dll" ]]
-  rm "$v144/version.dll"
+  cmp "$user_dropin" "$v144/iw8-mod.exe"
+  [[ ! -L "$v144/iw8-mod.exe" && ! "$user_dropin" -ef "$v144/iw8-mod.exe" ]]
+  rm "$v144/iw8-mod.exe"
 done
 rm "$user_dropin"
-echo 'PASS IW8 requires user-supplied version.dll, rejects missing/invalid drop-ins, and stages standalone copies'
+echo 'PASS IW8 requires user-supplied PE exe iw8-mod.exe, rejects missing/invalid/DLL drop-ins, and stages standalone copies'
 
 # Only an absent client may be installed. Reject invalid entries in place,
-# including dangling links, regardless of their capitalization.
-client="$v144/Version.DLL"
+# including dangling links, non-PE files, and DLLs, regardless of capitalization.
+client="$v144/IW8-Mod.EXE"
 touch "$client"
 reject sil_iw8_use "$v144"
 [[ -f "$client" && ! -s "$client" ]]
 rm "$client"
+printf 'not-a-pe' > "$client"
+reject sil_iw8_use "$v144"
+rm "$client"
+write_pe_dll "$client"
+reject sil_iw8_use "$v144"
+rm "$client"
 mkdir "$client"
 reject sil_iw8_use "$v144"
 rmdir "$client"
-printf fixture > "$tmp/client"
+write_pe_exe "$tmp/client"
 for target in "$tmp/client" "$tmp/absent"; do
   ln -s "$target" "$client"
   reject sil_iw8_use "$v144"
@@ -110,20 +146,25 @@ for target in "$tmp/client" "$tmp/absent"; do
 done
 test ! -e "$tmp/absent"
 mv "$tmp/client" "$client"
-echo 'PASS IW8 active manifest, BOM, size limit and invalid client guards'
+echo 'PASS IW8 active manifest, BOM, size limit and invalid iw8-mod.exe guards'
 
-# Driverless 1.44 launches on CrossArch without requiring brynhildr.sys and parses _StartGame.bat.
+# Driverless 1.44 launches on CrossArch via iw8-mod.exe with no Battle.net token args,
+# and replay-only folders accept game_dx12_ship_replay.exe with -replay.
 touch "$v144/bootstrap.data.bin"
-printf '%s\r\n' 'start "" "ModernWarfare.exe" --test %*' > "$v144/_StartGame.bat"
 sil_iw8_use "$v144"
-test "$(find "$v144" -maxdepth 1 -iname version.dll)" = "$client"
-test "$(cat "$client")" = fixture
+test "$(find "$v144" -maxdepth 1 -iname iw8-mod.exe)" = "$client"
 check_paths -144 .144 1.44.0
-[ -z "$iw8_driver_path" ] && [ "${iw8_args[*]}" = --test ] || exit 1
+[ -z "$iw8_driver_path" ] && [ "${#iw8_args[@]}" -eq 0 ] && [ "$iw8_is_replay" = 0 ] || exit 1
+v_replay="$tmp/replay-only"
+mkdir -p "$v_replay"
+touch "$v_replay/game_dx12_ship_replay.exe"
+write_pe_exe "$v_replay/iw8-mod.exe"
+sil_iw8_use "$v_replay"
+[ "$iw8_exe_name" = "game_dx12_ship_replay.exe" ] && [ "$iw8_is_replay" = 1 ] && [ "${iw8_args[*]}" = "-replay" ] || exit 1
 reject sil_iw8_use "$tmp/missing"
 test -z "$iw8_dir"
 check_paths '' '' 1.64.5
-echo 'PASS IW8 1.44 CrossArch launch arguments and missing-folder reset'
+echo 'PASS IW8 1.44 CrossArch iw8-mod.exe selection, game_dx12_ship_replay.exe -replay support, and missing-folder reset'
 
 # Use a real script copy, independent of the kit, the prefix and the tuning
 # toggles. Recreate missing and empty files, auto-upgrade unmodified legacy
@@ -240,7 +281,7 @@ PY
   test "$(cat "$scripts/other.gsc")" = keep
   test "$(find "$scripts" -iname 'bots.gsc' | wc -l)" -eq 1
   test "$(find "$ui_dir" -iname 'luiroot.lua' | wc -l)" -eq 1
-  test "$(cat "$client")" = fixture
+  test -s "$client"
   echo 'PASS IW8 restores/upgrades Bots.gsc and LUIRoot.lua and preserves custom edits and casing'
 
   # Redirections must not let the helper write outside the game folder.
@@ -263,32 +304,32 @@ touch "$v164/brynhildr.sys" "$v167/Brynhildr.sys"
 printf '\0atvi-brynhildr\0' > "$v164/bootstrap.data.bin"
 printf '\0atvi-brynhildr_steam_iw8\0' > "$v167/bootstrap.data.bin"
 # Platform & strict CrossArch GPTK 4 hard gate: reject Intel, macOS < 27, or missing CrossArch DLLs before modifying game folder.
-printf 'shared-user-client' > "$user_dropin"
+write_pe_exe "$user_dropin"
 (
   mv "$iw8_gptk4_dir/wine/aarch64-windows/d3d12core.dll" "$tmp/d3d12core.bak"
   for d in "$v164" "$v167"; do
     reject sil_iw8_use "$d"
     [[ "$iw8_error" == *'CrossArchitecture'* ]]
-    [[ ! -e "$d/.iw8-mod" && ! -e "$d/version.dll" ]]
+    [[ ! -e "$d/.iw8-mod" && ! -e "$d/iw8-mod.exe" ]]
   done
   mv "$tmp/d3d12core.bak" "$iw8_gptk4_dir/wine/aarch64-windows/d3d12core.dll"
   IW8MOD_MACOS_VERSION=26.9 reject sil_iw8_use "$v164"
-  [[ "$iw8_error" == *'macOS 27'* && ! -e "$v164/version.dll" ]]
+  [[ "$iw8_error" == *'macOS 27'* && ! -e "$v164/iw8-mod.exe" ]]
   IW8MOD_ARCH=x86_64 reject sil_iw8_use "$v164"
-  [[ "$iw8_error" == *'Apple Silicon'* && ! -e "$v164/version.dll" ]]
+  [[ "$iw8_error" == *'Apple Silicon'* && ! -e "$v164/iw8-mod.exe" ]]
 )
 # With complete CrossArch GPTK 4 on macOS 27+, stale IW8MOD_ENGINE=rosetta|fex|legacy is ignored cleanly.
 for d in "$v164" "$v167"; do
   IW8MOD_ENGINE=rosetta IW8MOD_FEX=1 IW8MOD_GPTK4=0 sil_iw8_use "$d"
-  cmp "$user_dropin" "$d/version.dll"
+  cmp "$user_dropin" "$d/iw8-mod.exe"
   cmp "$kit/payload/iw8mod/Bots.gsc" "$d/.iw8-mod/custom_scripts/Bots.gsc"
   cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$d/.iw8-mod/assets/lua_addon/ui/LUIRoot.lua"
   check_paths '' '' 1.64.5
   [ -f "$iw8_driver_path" ]
 done
 rm -f "$user_dropin"
-[[ ! "$v164/version.dll" -ef "$v167/version.dll" ]]
-test "$(cat "$client")" = fixture
+[[ ! "$v164/iw8-mod.exe" -ef "$v167/iw8-mod.exe" ]]
+test -s "$client"
 [ "$(sil_iw8_detect_driver_name "$v164" brynhildr.sys)" = atvi-brynhildr ]
 [ "$(sil_iw8_detect_driver_name "$v167" brynhildr.sys)" = atvi-brynhildr_steam_iw8 ]
 rm "$v164/bootstrap.data.bin" "$v167/bootstrap.data.bin"
@@ -953,7 +994,7 @@ echo 'PASS IW8-Mod controllers, MetalFX guard, pre-Metal abort check, driver syn
   )
 
   # Without explicit approval, sil_iw8_use blocks undotted build.info cleanly (zero writes).
-  printf 'v138-user-client' > "$v138/version.dll"
+  write_pe_exe "$v138/iw8-mod.exe"
   reject sil_iw8_use "$v138"
   [[ "$iw8_error" == *6036* && ! -e "$v138/.build.info" ]]
 
@@ -1089,7 +1130,8 @@ echo 'PASS IW8-Mod 1.38.3 discovery, safe .build.info repair, CrossArch Metal 3 
     "$e2e_eng/lib/external/CrossArchitecture.framework/CrossArchitecture"
   printf 'Active|Version\n1|1.44.0.10435696\n' > "$e2e_game/.build.info"
   printf 'exe\n' > "$e2e_game/ModernWarfare.exe"
-  printf 'user-client\n' > "$e2e_game/version.dll"
+  write_pe_exe "$e2e_game/iw8-mod.exe"
+  printf 'drv\n' > "$e2e_game/brynhildr.sys"
 
   cat > "$e2e_eng/bin/wineserver" <<'EOF'
 #!/bin/bash
@@ -1113,12 +1155,14 @@ int main(int argc, char **argv) {
     if (f) {
         fprintf(f, "wine:");
         for (int i = 1; i < argc; i++) fprintf(f, "%s%s", i > 1 ? " " : "", argv[i]);
-        fprintf(f, "|dbg=%s|mic=%s|bink=%s|bsync=%s|sbc=%s|sbm=%s|coh=%s|rm=%s|bll=%s|vram=%s|m4exe=%s|draw=%s|ov=%s|cap=%s|eft=%s|dyld=%s\n",
+        fprintf(f, "|dbg=%s|mic=%s|bink=%s|bsync=%s|sbc=%s|sbm=%s|coh=%s|rm=%s|bll=%s|vram=%s|m4exe=%s|dsexe=%s|rfexe=%s|scexe=%s|draw=%s|ov=%s|cap=%s|eft=%s|dyld=%s\n",
                 ge("WINEDEBUG"), ge("IW8MOD_MIC_CAPTURE"), ge("MW19_BINK_FIX"),
                 ge("MW19_BINK_SYNC_ONLY"), ge("SIL_STAGE_BC"), ge("SIL_BC_STAGE_MASK"),
                 ge("SIL_IR_COHERENT_MASK"), ge("SIL_MTLFX_REACTIVE_MODE"),
                 ge("SIL_REFLEX_BOOST_ON_LL"), ge("SIL_VRAM_BUDGET_MB"),
-                ge("SIL_METAL4_OPT_EXE"), ge("WINE_METAL_MAX_DRAWABLES"),
+                ge("SIL_METAL4_OPT_EXE"), ge("SIL_DIRECT_SCANOUT_EXE"),
+                ge("SIL_REFLEX_EXE"), ge("SIL_MTL_CACHE_EXE"),
+                ge("WINE_METAL_MAX_DRAWABLES"),
                 ge("WINEDLLOVERRIDES"), ge("SIL_CAP_FIX"), ge("SIL_EFT_W3D_FIX"),
                 ge("DYLD_INSERT_LIBRARIES"));
         fclose(f);
@@ -1135,7 +1179,21 @@ int main(int argc, char **argv) {
         FILE *r = fopen(p, "w"); if (r) { fputs("WINE REGISTRY Version 2\n", r); fclose(r); }
         snprintf(p, sizeof(p), "%s/user.reg", pfx);
         r = fopen(p, "w"); if (r) { fputs("WINE REGISTRY Version 2\n", r); fclose(r); }
-    } else if (argc > 1 && strcmp(argv[1], "C:\\iw8mod\\ModernWarfare.exe") == 0) {
+    } else if (argc > 1 && strcmp(argv[1], "regedit") == 0) {
+        const char *pfx = ge("WINEPREFIX");
+        const char *cap = ge("SIL_E2E_REG_CAP");
+        if (cap[0]) {
+            char src[1024];
+            snprintf(src, sizeof(src), "%s/drive_c/iw8-crossarch-setup.reg", pfx);
+            FILE *in = fopen(src, "rb"), *out = fopen(cap, "wb");
+            if (in && out) {
+                char buf[4096]; size_t n;
+                while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
+            }
+            if (in) fclose(in);
+            if (out) fclose(out);
+        }
+    } else if (argc > 1 && strcmp(argv[1], "C:\\iw8mod\\iw8-mod.exe") == 0) {
         const char *flag = ge("SIL_E2E_FIRST_DONE");
         if (access(flag, F_OK) != 0) {
             FILE *ff = fopen(flag, "w"); if (ff) fclose(ff);
@@ -1153,6 +1211,8 @@ EOF
 
   export SIL_E2E_LOG="$e2e_home/e2e.log"
   export SIL_E2E_FIRST_DONE="$e2e_home/first-done"
+  export SIL_E2E_REG_CAP="$e2e_home/captured.reg"
+  export SIL_TEST_MODE=1
   kit="$e2e_kit" home="$e2e_home"
   . "$kit/tools/iw8mod.sh"
   sil_iw8_crossarch_ensure_engine() { return 0; }
@@ -1169,11 +1229,19 @@ EOF
     IW8MOD_DISPLAY_MODE=0 SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
     sil_iw8_crossarch_play
 
-  # Verify pre-Metal rc=5 triggered exactly one retry (2 game invocations total).
-  test "$(grep -Fc 'wine:C:\iw8mod\ModernWarfare.exe ' "$SIL_E2E_LOG")" -eq 2
-  # Verify Direct Scanout + Metal4 Opt (VRAM cap 6144 + sbm=0x100 + coh=0x100 + rm=0) + Reflex boost-on-LL + mic=0 + bink=1 + drawables=3 + WINEDEBUG + ucrtbase=b.
-  game_line=$(grep -F 'wine:C:\iw8mod\ModernWarfare.exe ' "$SIL_E2E_LOG" | head -n1)
-  echo "$game_line" | grep -Fq '|dbg=-all,err+virtual,err+seh|mic=0|bink=1|bsync=0|sbc=1|sbm=0x100|coh=0x100|rm=0|bll=1|vram=6144|m4exe=ModernWarfare.exe|draw=3|'
+  # Verify EnableLUA=0 was written to iw8-crossarch-setup.reg.
+  grep -Fq '[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Policies\System]' "$SIL_E2E_REG_CAP"
+  grep -Fq '"EnableLUA"=dword:00000000' "$SIL_E2E_REG_CAP"
+  # Verify brynhildr.sys did NOT pre-register atvi-brynhildr and stopped zprx-brynhildr on teardown.
+  ! grep -Fq 'sc create atvi-brynhildr' "$SIL_E2E_LOG"
+  ! grep -Fq 'sc start atvi-brynhildr' "$SIL_E2E_LOG"
+  grep -Fq 'wine:sc stop zprx-brynhildr|' "$SIL_E2E_LOG"
+  # Verify pre-Metal rc=5 triggered exactly one retry (2 iw8-mod.exe invocations total, no Battle.net token args).
+  test "$(grep -Fc 'wine:C:\iw8mod\iw8-mod.exe|' "$SIL_E2E_LOG")" -eq 2
+  # Verify Direct Scanout + Metal4 Opt (VRAM cap 6144 + sbm=0x100 + coh=0x100 + rm=0) + Reflex boost-on-LL + mic=0 + bink=1 + drawables=3 + WINEDEBUG + ucrtbase=b + version=n,b + SIL_*_EXE.
+  game_line=$(grep -F 'wine:C:\iw8mod\iw8-mod.exe|' "$SIL_E2E_LOG" | head -n1)
+  echo "$game_line" | grep -Fq '|dbg=-all,err+virtual,err+seh|mic=0|bink=1|bsync=0|sbc=1|sbm=0x100|coh=0x100|rm=0|bll=1|vram=6144|m4exe=ModernWarfare.exe,game_dx12_ship_replay.exe|dsexe=ModernWarfare.exe,game_dx12_ship_replay.exe|rfexe=ModernWarfare.exe,game_dx12_ship_replay.exe|scexe=ModernWarfare.exe,game_dx12_ship_replay.exe|draw=3|'
+  echo "$game_line" | grep -Fq 'version=n,b;'
   echo "$game_line" | grep -Fq 'd3d12,d3d12core,d3d11,d3d10,dxgi,ucrtbase=b'
   echo "$game_line" | grep -Fq 'C:\iw8mod\vcruntime140,C:\iw8mod\msvcp140,C:\iw8mod\concrt140=n,b'
   echo "$game_line" | grep -Fq 'libmw19-crossarch-arm64.dylib'
@@ -1190,6 +1258,22 @@ EOF
   grep -Fq 'pre-Metal CrossArchitecture startup fault (exit 5); retrying once' "$e2e_home/logs/iw8mod.log"
   test ! -e "$e2e_home/cache/iw8-crossarch/launch.pid"
 
+  # Verify launcher.log / launcher-2.log / conhost [ERROR] extraction
+  ll_dir="$e2e_home/prefix-iw8-crossarch-144/drive_c/users/crossover/AppData/Local/iw8-mod"
+  mkdir -p "$ll_dir"
+  now_ep=$(date +%s)
+  printf '[INFO] Starting\r\n[ERROR] Unsupported game version 1.99\r\n' > "$ll_dir/launcher.log"
+  ext_err=$(sil_iw8_extract_launcher_error "$tmp/no-sess.log" "$e2e_home/prefix-iw8-crossarch-144" "$((now_ep - 5))")
+  [[ "$ext_err" == *"[ERROR] Unsupported game version 1.99"* ]]
+  printf '[INFO] The game closed.\r\n' > "$ll_dir/launcher.log"
+  printf '[ERROR] Failed to verify client hash\r\n' > "$ll_dir/launcher-2.log"
+  ext_err2=$(sil_iw8_extract_launcher_error "$tmp/no-sess.log" "$e2e_home/prefix-iw8-crossarch-144" "$((now_ep - 5))")
+  [[ "$ext_err2" == *"[ERROR] Failed to verify client hash"* ]]
+  rm -f "$ll_dir/launcher.log" "$ll_dir/launcher-2.log"
+  printf '[2027-01-01] [ERROR] Wrapped line part 1\r\n part 2\r\n[INFO] done\r\n' > "$tmp/conhost-sess.log"
+  ext_err3=$(sil_iw8_extract_launcher_error "$tmp/conhost-sess.log" "$e2e_home/prefix-iw8-crossarch-144" "$now_ep")
+  [[ "$ext_err3" == *"[ERROR] Wrapped line part 1 part 2"* ]]
+
   # Verify SIL_IR_FLUSH_FRAG_NAN=1 alone attaches libdx12-metal4-opt-arm64.dylib + tags .ffn1 even when sbm/coh/rm/vram are all off
   : > "$SIL_E2E_LOG"
   : > "$e2e_home/logs/iw8mod.log"
@@ -1197,8 +1281,8 @@ EOF
     IW8MOD_MTLFX_REACTIVE_MODE=off IW8MOD_VRAM_BUDGET_MB=0 IW8MOD_IR_FLUSH_FRAG_NAN=1 \
     IW8MOD_DISPLAY_MODE=0 SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
     sil_iw8_crossarch_play
-  ffn_line=$(grep -F 'wine:C:\iw8mod\ModernWarfare.exe ' "$SIL_E2E_LOG" | head -n1)
-  echo "$ffn_line" | grep -Fq '|sbc=0|sbm=|coh=|rm=|bll=1|vram=|m4exe=ModernWarfare.exe|'
+  ffn_line=$(grep -F 'wine:C:\iw8mod\iw8-mod.exe|' "$SIL_E2E_LOG" | head -n1)
+  echo "$ffn_line" | grep -Fq '|sbc=0|sbm=|coh=|rm=|bll=1|vram=|m4exe=ModernWarfare.exe,game_dx12_ship_replay.exe|'
   echo "$ffn_line" | grep -Fq 'libdx12-metal4-opt-arm64.dylib'
   grep -Fq 'm4opt=1 ' "$e2e_home/logs/iw8mod.log"
   grep -Fq 'cache=io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.ffn1.os26C62' "$e2e_home/logs/iw8mod.log"
@@ -1229,7 +1313,7 @@ EOF
   IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3 IW8MOD_OS_BUILD=26C62 IW8MOD_METAL4_OPT=0 \
     IW8MOD_DISPLAY_MODE=0 SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
     sil_iw8_crossarch_play
-  eft_line=$(grep -F 'wine:C:\iw8mod\ModernWarfare.exe ' "$SIL_E2E_LOG" | head -n1)
+  eft_line=$(grep -F 'wine:C:\iw8mod\iw8-mod.exe|' "$SIL_E2E_LOG" | head -n1)
   echo "$eft_line" | grep -Fq '|cap=1|eft=1|'
   echo "$eft_line" | grep -Fq 'libdx12-metal4-opt-arm64.dylib'
   grep -Fq 'cap=1 eft=1 ' "$e2e_home/logs/iw8mod.log"
@@ -1242,7 +1326,7 @@ EOF
     IW8MOD_METAL4_OPT=0 IW8MOD_CAP_FIX=0 IW8MOD_EFT_W3D_FIX=0 \
     IW8MOD_DISPLAY_MODE=0 SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
     sil_iw8_crossarch_play
-  alloff_line=$(grep -F 'wine:C:\iw8mod\ModernWarfare.exe ' "$SIL_E2E_LOG" | head -n1)
+  alloff_line=$(grep -F 'wine:C:\iw8mod\iw8-mod.exe|' "$SIL_E2E_LOG" | head -n1)
   echo "$alloff_line" | grep -Fq '|cap=0|eft=0|'
   ! echo "$alloff_line" | grep -Fq 'libdx12-metal4-opt-arm64.dylib'
   grep -Fq 'cache=io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.os26C62' "$e2e_home/logs/iw8mod.log"
@@ -1267,8 +1351,8 @@ EOF
   IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3 IW8MOD_OS_BUILD=26C62 IW8MOD_EFT_W3D_FIX=1 \
     IW8MOD_DISPLAY_MODE=0 SIL_DISPLAYMODE_BIN=/nonexistent SIL_GAMEPOLICYCTL_BIN=/nonexistent \
     sil_iw8_crossarch_play
-  bad_line=$(grep -F 'wine:C:\iw8mod\ModernWarfare.exe ' "$SIL_E2E_LOG" | head -n1)
+  bad_line=$(grep -F 'wine:C:\iw8mod\iw8-mod.exe|' "$SIL_E2E_LOG" | head -n1)
   echo "$bad_line" | grep -Fq '|cap=1|eft=0|'
   grep -Fq 'cache=io.siliconium.iw8mod.144.crossarch.mtl0.bc1.nan00.pi0.fnf1.sbm100.coh100.os26C62' "$e2e_home/logs/iw8mod.log"
 )
-echo 'PASS IW8-Mod 1.44 end-to-end CrossArch launch (Direct scanout, mic=0, bink=1, sbm=0x100+coh=0x100+rm=0+bll=1+vram=6144, Hook 7 CAP_FIX + Fix A EFT_W3D_FIX/.eft1, rc=5 retry, quiet msync, lock cleanup)'
+echo 'PASS IW8-Mod 1.44 end-to-end CrossArch iw8-mod.exe launch (EnableLUA=0, zprx-brynhildr, launcher.log errors, Direct scanout, SIL_*_EXE, rc=5 retry, lock cleanup)'

@@ -690,6 +690,7 @@ struct GameDetail: View {
                             if game == .t9mod { T9ModView() }
                             else if game == .t10mod { BO6T10ModTabView() }
                             else if game == .iw8mod { IW8ModTabView() }
+                            else if game == .iw8x { IW8xTabView() }
                             else if game == .kronos { BO7KronosShortcutView() }
                             else if game == .alterware { AlterWareInfoView() }
                             else if game == .bo3 { BO3View() }

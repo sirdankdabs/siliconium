@@ -175,6 +175,9 @@ case "${1:-}:${2:-}" in
     sil_iw8_crossarch_stop
     exit 0
     ;;
+  iw8x:play|iw8x:launch) exec /bin/bash "$kit/iw8x.sh" launch ;;
+  iw8x:install) exec /bin/bash "$kit/iw8x.sh" install "${3:-}" ;;
+  stop:iw8x) exec /bin/bash "$kit/iw8x.sh" stop ;;
 esac
 engine="$home/engine"
 # Validate optional direct-connect target (IPv4:port) from live server double-click.
@@ -475,7 +478,8 @@ game=${1:-}; mode=${2:-}
     pkill -TERM -f 'cod25-cod\.exe' 2>/dev/null || true
     pkill -TERM -if '(^|[[:space:]"])C:\\mw4\\(sp26\\)?sp26-cod\.exe([[:space:]"]|$)' 2>/dev/null || true
     pkill -TERM -if 'C:\\mw2019\\ModernWarfare\.exe' 2>/dev/null || true
-    pkill -TERM -if 'C:\\iw8mod\\ModernWarfare\.exe' 2>/dev/null || true
+    pkill -TERM -if 'C:\\iw8mod\\(iw8-mod|ModernWarfare|game_dx12_ship_replay)\.exe' 2>/dev/null || true
+    pkill -TERM -if '(^|[[:space:]"])(C:\\Program Files\\IW8x\\IW8x|[A-Za-z]:\\(.*\\)?(ModernWarfare|game_dx12_ship_replay))\.exe([[:space:]"]|$)' 2>/dev/null || true
   fi
   stop_all
   # Rosetta prefixes only (Wine 12 CrossArch prefixes are stopped with their own
@@ -508,9 +512,12 @@ game=${1:-}; mode=${2:-}
   if [ -f "$kit/mw4.sh" ] && { [ -d "$home/prefix-mw4-crossarch" ] || [ -f "$home/cache/mw4-crossarch/launch.pid" ]; }; then
     SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/mw4.sh" stop || true
   fi
+  if [ -f "$kit/iw8x.sh" ] && { [ -d "$home/prefix-iw8x-crossarch" ] || [ -f "$home/cache/iw8x-crossarch/launch.pid" ]; }; then
+    SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/iw8x.sh" stop || true
+  fi
   # Use the matching Wine 12 ARM64 server for every CrossArch prefix (covers
   # prefixes whose dedicated script was not present or already skipped).
-  for pfx in "$home/prefix-bo6-crossarch" "$home/prefix-bo6-steam-crossarch" "$home/prefix-bo7-crossarch" "$home/prefix-mw4-crossarch" "$home/prefix-mw19-crossarch" "$home/prefix-mw19-steam-crossarch" "$home/prefix-coldwar-crossarch" "$home/prefix-coldwar-steam-crossarch" "$home/prefix-mwii-crossarch" "$home/prefix-mwiii-crossarch" "$home/prefix-vanguard-crossarch" "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144" "$home/prefix-iw8-crossarch-138"; do
+  for pfx in "$home/prefix-bo6-crossarch" "$home/prefix-bo6-steam-crossarch" "$home/prefix-bo7-crossarch" "$home/prefix-mw4-crossarch" "$home/prefix-mw19-crossarch" "$home/prefix-mw19-steam-crossarch" "$home/prefix-coldwar-crossarch" "$home/prefix-coldwar-steam-crossarch" "$home/prefix-mwii-crossarch" "$home/prefix-mwiii-crossarch" "$home/prefix-vanguard-crossarch" "$home/prefix-iw8-crossarch" "$home/prefix-iw8-crossarch-144" "$home/prefix-iw8-crossarch-138" "$home/prefix-iw8x-crossarch"; do
     [ ! -L "$pfx" ] && [ -d "$pfx" ] || continue
     ca_name=${pfx##*/prefix-}
     ca_name=${ca_name%-144}
@@ -853,6 +860,9 @@ case "$game:$mode" in
       fi
     fi
     "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-launcher-win32.exe\Direct3D' /v renderer /d gl /f > /dev/null 2>&1 || true
+    if [ "${CAPTURE_DISPLAY:-0}" != 2 ]; then
+      "$wine" reg add 'HKCU\Software\Wine\Mac Driver' /v CaptureDisplaysForFullscreen /d n /f > /dev/null 2>&1 || true
+    fi
     "$wine" reg add 'HKCU\Software\Wine\AppDefaults\plutonium-bootstrapper-win32.exe\Mac Driver' /v CaptureDisplaysForFullscreen /d n /f > /dev/null 2>&1 || true
     cd "$pl_bin" || exit 1
     sil_prepare_classic_qos_env
@@ -1468,7 +1478,8 @@ install_own_engine_module winemac.so \
   08e935394e5fa2007ae9be5f44d9c5adeb4ea0a57298f2684cfa33f7bda689dd \
   a966a2aa05ce3560242febe51dab9ca931d5e1f0cb11228ea18231fbdb693bc5 \
   24312ae4de1846aa71d7d6f0df0ecd02d3f4d1c48bd6bae6e2dfc081f14e93ac \
-  61605201fb844ee08a49201a5576acbada102db678eac8fefbf77b8e6a93932f ||
+  61605201fb844ee08a49201a5576acbada102db678eac8fefbf77b8e6a93932f \
+  21c6edac00000713fd43dbe09f50e3c47efdc3e4c6ff87b456351ae44ee452b6 ||
   printf '%s\n' 'Warning: could not install the Mac window driver update (mouse, cursor, Cmd-Tab).' >&2
 # (exported here for the games started from this script, Ghosts included; the
 # prefix's copy for programs that a launcher starts is set further down)
@@ -3119,8 +3130,13 @@ else reg delete "$bootstrapper\\Direct3D" /v VideoMemorySize /f; fi
 # and made Cmd-Tab slower. The games still start in real fullscreen (their
 # configs below) at the held mode, through the window compositor.
 # (CAPTURE_DISPLAY=2: capture as before, kept for A/B tests only)
-if [ "${CAPTURE_DISPLAY:-0}" = 2 ]; then reg add "$bootstrapper\\Mac Driver" /v CaptureDisplaysForFullscreen /d y /f
-else reg add "$bootstrapper\\Mac Driver" /v CaptureDisplaysForFullscreen /d n /f; fi
+if [ "${CAPTURE_DISPLAY:-0}" = 2 ]; then
+  reg add 'HKCU\Software\Wine\Mac Driver' /v CaptureDisplaysForFullscreen /d y /f
+  reg add "$bootstrapper\\Mac Driver" /v CaptureDisplaysForFullscreen /d y /f
+else
+  reg add 'HKCU\Software\Wine\Mac Driver' /v CaptureDisplaysForFullscreen /d n /f
+  reg add "$bootstrapper\\Mac Driver" /v CaptureDisplaysForFullscreen /d n /f
+fi
 if [ "$t" = iw5 ]; then
   for exe in iw5mp.exe iw5sp.exe; do
     if [ "${CAPTURE_DISPLAY:-0}" = 2 ]; then reg add "HKCU\\Software\\Wine\\AppDefaults\\$exe\\Mac Driver" /v CaptureDisplaysForFullscreen /d y /f

@@ -82,6 +82,8 @@ static os_unfair_lock g_sil_wm_fp_lock = OS_UNFAIR_LOCK_INIT;
 
 static atomic_int g_sil_wm_dedup_enabled = 0;
 static atomic_int g_sil_wm_dedup_done = 0;
+static atomic_int g_sil_wm_mode_guard_enabled = 0;
+static atomic_int g_sil_wm_mode_guard_done = 0;
 static atomic_int g_sil_wm_console_enabled = 0;
 static atomic_int g_sil_wm_console_done = 0;
 static atomic_int g_sil_wm_cursor_enabled = 0;
@@ -95,6 +97,7 @@ static struct sil_wm_ca_display_fingerprint g_sil_wm_last_fp;
 static _Thread_local int g_sil_wm_force_displays_changed = 0;
 
 static IMP g_sil_wm_orig_sendDisplaysChanged = NULL;
+static IMP g_sil_wm_orig_setModeForDisplay = NULL;
 static IMP g_sil_wm_orig_updateCursor = NULL;
 static IMP g_sil_wm_orig_hideCursor = NULL;
 static IMP g_sil_wm_orig_unhideCursor = NULL;
@@ -196,6 +199,39 @@ static BOOL sil_wm_always_displays_changed(void)
         always = sil_wm_env_is_one("SIL_WINEMAC_ALWAYS_DISPLAYS_CHANGED") ? YES : NO;
     });
     return always;
+}
+
+static BOOL sil_wm_allow_mode_capture(void)
+{
+    static dispatch_once_t once;
+    static BOOL allow = NO;
+
+    dispatch_once(&once, ^{
+        allow = sil_wm_env_is_one("SIL_WINEMAC_ALLOW_MODE_CAPTURE") ? YES : NO;
+    });
+    return allow;
+}
+
+static BOOL sil_wm_allow_inactive_cursor(void)
+{
+    static dispatch_once_t once;
+    static BOOL allow = NO;
+
+    dispatch_once(&once, ^{
+        allow = sil_wm_env_is_one("SIL_WINEMAC_ALLOW_INACTIVE_CURSOR") ? YES : NO;
+    });
+    return allow;
+}
+
+static BOOL sil_wm_suppress_mode_set(void)
+{
+    static dispatch_once_t once;
+    static BOOL suppress = NO;
+
+    dispatch_once(&once, ^{
+        suppress = sil_wm_env_is_one("SIL_WINEMAC_SUPPRESS_MODE_SET") ? YES : NO;
+    });
+    return suppress;
 }
 
 static BOOL sil_wm_capture_display_fingerprint(struct sil_wm_ca_display_fingerprint *out)
@@ -337,6 +373,128 @@ static void sil_wm_swizzled_sendDisplaysChanged(id self, SEL _cmd, BOOL activati
                 g_sil_wm_log_tag, activating ? 1 : 0);
         fflush(stderr);
     }
+}
+
+static BOOL sil_wm_swizzled_setModeForDisplay(id self, SEL _cmd,
+                                              CGDisplayModeRef mode,
+                                              CGDirectDisplayID displayID)
+{
+    if (sil_wm_allow_mode_capture()) {
+        IMP orig = g_sil_wm_orig_setModeForDisplay;
+        return orig ? ((BOOL (*)(id, SEL, CGDisplayModeRef, CGDirectDisplayID))orig)(
+                          self, _cmd, mode, displayID)
+                    : NO;
+    }
+    if (!mode) return NO;
+
+    if (sil_wm_suppress_mode_set()) {
+        if (atomic_load_explicit(&g_sil_wm_log_enabled, memory_order_relaxed)) {
+            fprintf(stderr,
+                    "[%s] suppressed winemac setMode:forDisplay: display=%u (%zux%zu)\n",
+                    g_sil_wm_log_tag, (unsigned)displayID,
+                    CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode));
+            fflush(stderr);
+        }
+        return YES;
+    }
+
+    size_t reqW = CGDisplayModeGetWidth(mode);
+    size_t reqH = CGDisplayModeGetHeight(mode);
+    size_t reqPW = CGDisplayModeGetPixelWidth(mode);
+    size_t reqPH = CGDisplayModeGetPixelHeight(mode);
+
+    CGDisplayModeRef curMode = CGDisplayCopyDisplayMode(displayID);
+    if (!curMode) {
+        return NO;
+    }
+    size_t curW = CGDisplayModeGetWidth(curMode);
+    size_t curH = CGDisplayModeGetHeight(curMode);
+    double curHz = CGDisplayModeGetRefreshRate(curMode);
+    CGDisplayModeRelease(curMode);
+
+    /* Logical point dimensions already match (e.g. 2048x1152 HiDPI @ 144 Hz vs
+     * Wine's 2048x1152 1x @ 157 Hz, or 1920x1080 1x @ 144 Hz vs 157 Hz):
+     * return YES immediately with zero display capture and zero DP retrain. */
+    if (reqW == curW && reqH == curH) {
+        if (atomic_load_explicit(&g_sil_wm_log_enabled, memory_order_relaxed)) {
+            fprintf(stderr,
+                    "[%s] setMode:forDisplay: display=%u already %zux%zu (no capture/modeset)\n",
+                    g_sil_wm_log_tag, (unsigned)displayID, curW, curH);
+            fflush(stderr);
+        }
+        return YES;
+    }
+
+    /* Genuine resolution change: apply WITHOUT CGCaptureAllDisplays(), preferring
+     * a matching refresh rate at the requested logical size so Apple Silicon DCP
+     * switches cleanly without a 3-5 s DisplayPort wire-timing blackout. */
+    CGDisplayModeRef chosen = mode;
+    CFArrayRef allModes = NULL;
+    if (curHz >= 1.0) {
+        NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes : @YES };
+        allModes = CGDisplayCopyAllDisplayModes(displayID, (__bridge CFDictionaryRef)opts);
+        if (allModes) {
+            CFIndex n = CFArrayGetCount(allModes);
+            CGDisplayModeRef fallbackSameHz = NULL;
+            for (CFIndex i = 0; i < n; i++) {
+                CGDisplayModeRef cand = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
+                if (!cand || !CGDisplayModeIsUsableForDesktopGUI(cand)) continue;
+                if (CGDisplayModeGetWidth(cand) != reqW ||
+                    CGDisplayModeGetHeight(cand) != reqH) continue;
+                double candHz = CGDisplayModeGetRefreshRate(cand);
+                if (fabs(candHz - curHz) > 0.5) continue;
+                if (CGDisplayModeGetPixelWidth(cand) == reqPW &&
+                    CGDisplayModeGetPixelHeight(cand) == reqPH) {
+                    chosen = cand;
+                    break;
+                }
+                if (!fallbackSameHz &&
+                    CGDisplayModeGetPixelWidth(cand) == reqW &&
+                    CGDisplayModeGetPixelHeight(cand) == reqH) {
+                    fallbackSameHz = cand;
+                }
+            }
+            if (chosen == mode && fallbackSameHz) {
+                chosen = fallbackSameHz;
+            }
+        }
+    }
+
+    CGDisplayConfigRef cfg = NULL;
+    CGError err = CGBeginDisplayConfiguration(&cfg);
+    if (err == kCGErrorSuccess && cfg) {
+        err = CGConfigureDisplayWithDisplayMode(cfg, displayID, chosen, NULL);
+        if (err == kCGErrorSuccess) {
+            err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForAppOnly);
+        } else {
+            CGCancelDisplayConfiguration(cfg);
+        }
+    }
+    if (err != kCGErrorSuccess) {
+        err = CGDisplaySetDisplayMode(displayID, chosen, NULL);
+    }
+    if (allModes) CFRelease(allModes);
+
+    if (atomic_load_explicit(&g_sil_wm_log_enabled, memory_order_relaxed)) {
+        fprintf(stderr,
+                "[%s] setMode:forDisplay: display=%u %zux%zu -> %zux%zu (no capture, err=%d)\n",
+                g_sil_wm_log_tag, (unsigned)displayID, curW, curH, reqW, reqH, (int)err);
+        fflush(stderr);
+    }
+    return (err == kCGErrorSuccess) ? YES : NO;
+}
+
+static BOOL sil_wm_method_matches_set_mode_for_display(Method m)
+{
+    if (!m || method_getNumberOfArguments(m) != 4) return NO;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc || (enc[0] != 'B' && enc[0] != 'c')) return NO;
+    char arg2[32], arg3[16];
+    memset(arg2, 0, sizeof(arg2));
+    memset(arg3, 0, sizeof(arg3));
+    method_getArgumentType(m, 2, arg2, sizeof(arg2));
+    method_getArgumentType(m, 3, arg3, sizeof(arg3));
+    return (arg2[0] == '^' && (arg3[0] == 'I' || arg3[0] == 'i'));
 }
 
 static void sil_wm_swizzled_transformProcessToForeground(id self, SEL _cmd,
@@ -538,6 +696,12 @@ static void sil_wm_swizzled_unhideCursor(id self, SEL _cmd)
 static BOOL sil_wm_swizzled_startClippingCursor(id self, SEL _cmd, CGRect rect)
 {
     g_sil_wm_cursor_ctrl = self;
+    if (!sil_wm_allow_inactive_cursor() && (!NSApp || ![NSApp isActive])) {
+        g_sil_wm_clipping_active = NO;
+        g_sil_wm_center_warp_hidden = NO;
+        g_sil_wm_center_warp_streak = 0;
+        return NO;
+    }
     IMP orig = g_sil_wm_orig_startClippingCursor;
     BOOL ok = orig ? ((BOOL (*)(id, SEL, CGRect))orig)(self, _cmd, rect) : NO;
     if (ok) {
@@ -574,6 +738,9 @@ static BOOL sil_wm_swizzled_stopClippingCursor(id self, SEL _cmd)
 static BOOL sil_wm_swizzled_setCursorPosition(id self, SEL _cmd, CGPoint pos)
 {
     g_sil_wm_cursor_ctrl = self;
+    if (!sil_wm_allow_inactive_cursor() && (!NSApp || ![NSApp isActive])) {
+        return NO;
+    }
     IMP orig = g_sil_wm_orig_setCursorPosition;
     BOOL ok = orig ? ((BOOL (*)(id, SEL, CGPoint))orig)(self, _cmd, pos) : NO;
     if (ok && NSApp && [NSApp isActive]) {
@@ -607,6 +774,27 @@ static BOOL sil_wm_swizzled_setCursorPosition(id self, SEL _cmd, CGPoint pos)
     return ok;
 }
 
+static void sil_wm_release_cursor_on_resign_on_main(void)
+{
+    g_sil_wm_center_warp_hidden = NO;
+    g_sil_wm_center_warp_streak = 0;
+    if (!sil_wm_allow_inactive_cursor()) {
+        if (g_sil_wm_clipping_active && g_sil_wm_cursor_ctrl && g_sil_wm_orig_stopClippingCursor) {
+            g_sil_wm_clipping_active = NO;
+            ((BOOL (*)(id, SEL))g_sil_wm_orig_stopClippingCursor)(
+                g_sil_wm_cursor_ctrl, sel_registerName("stopClippingCursor"));
+        } else {
+            g_sil_wm_clipping_active = NO;
+        }
+        CGAssociateMouseAndMouseCursorPosition(true);
+    }
+    if (g_sil_wm_cursor_ctrl) {
+        sil_wm_apply_transparent_cursor_state(g_sil_wm_cursor_ctrl, YES);
+    } else {
+        [[NSCursor arrowCursor] set];
+    }
+}
+
 static void sil_wm_arm_cursor_event_monitor_on_main(void)
 {
     if (g_sil_wm_cursor_monitor_armed) return;
@@ -627,13 +815,12 @@ static void sil_wm_arm_cursor_event_monitor_on_main(void)
     [nc addObserverForName:NSApplicationWillResignActiveNotification
                     object:nil queue:[NSOperationQueue mainQueue]
                 usingBlock:^(__unused NSNotification *note) {
-        g_sil_wm_center_warp_hidden = NO;
-        g_sil_wm_center_warp_streak = 0;
-        if (g_sil_wm_cursor_ctrl) {
-            sil_wm_apply_transparent_cursor_state(g_sil_wm_cursor_ctrl, YES);
-        } else {
-            [[NSCursor arrowCursor] set];
-        }
+        sil_wm_release_cursor_on_resign_on_main();
+    }];
+    [nc addObserverForName:NSApplicationDidResignActiveNotification
+                    object:nil queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+        sil_wm_release_cursor_on_resign_on_main();
     }];
     [nc addObserverForName:NSApplicationDidBecomeActiveNotification
                     object:nil queue:[NSOperationQueue mainQueue]
@@ -648,11 +835,13 @@ static void sil_wm_try_arm_winemac_swizzles(void)
 {
     int want_dedup = atomic_load_explicit(&g_sil_wm_dedup_enabled, memory_order_acquire) &&
                      !atomic_load_explicit(&g_sil_wm_dedup_done, memory_order_acquire);
+    int want_mode = atomic_load_explicit(&g_sil_wm_mode_guard_enabled, memory_order_acquire) &&
+                    !atomic_load_explicit(&g_sil_wm_mode_guard_done, memory_order_acquire);
     int want_console = atomic_load_explicit(&g_sil_wm_console_enabled, memory_order_acquire) &&
                        !atomic_load_explicit(&g_sil_wm_console_done, memory_order_acquire);
     int want_cursor = atomic_load_explicit(&g_sil_wm_cursor_enabled, memory_order_acquire) &&
                       !atomic_load_explicit(&g_sil_wm_cursor_done, memory_order_acquire);
-    if (!want_dedup && !want_console && !want_cursor) return;
+    if (!want_dedup && !want_mode && !want_console && !want_cursor) return;
 
     Class cls = objc_getClass("WineApplicationController");
     if (!cls) return;
@@ -695,6 +884,30 @@ static void sil_wm_try_arm_winemac_swizzles(void)
                     atomic_store_explicit(&g_sil_wm_dedup_done, 1, memory_order_release);
                     if (atomic_load_explicit(&g_sil_wm_log_enabled, memory_order_relaxed)) {
                         fprintf(stderr, "[%s] armed CrossArch winemac DISPLAYS_CHANGED dedup\n",
+                                g_sil_wm_log_tag);
+                        fflush(stderr);
+                    }
+                }
+            }
+        }
+    }
+
+    if (atomic_load_explicit(&g_sil_wm_mode_guard_enabled, memory_order_relaxed) &&
+        !atomic_load_explicit(&g_sil_wm_mode_guard_done, memory_order_relaxed)) {
+        const void *modeKey = (const void *)sel_registerName("sil_winemac_no_mode_capture_armed");
+        if (objc_getAssociatedObject(cls, modeKey) != nil) {
+            atomic_store_explicit(&g_sil_wm_mode_guard_done, 1, memory_order_release);
+        } else {
+            SEL selSetMode = sel_registerName("setMode:forDisplay:");
+            Method mSetMode = class_getInstanceMethod(cls, selSetMode);
+            if (sil_wm_method_matches_set_mode_for_display(mSetMode)) {
+                if (sil_wm_install_override(cls, selSetMode, mSetMode,
+                                            (IMP)sil_wm_swizzled_setModeForDisplay,
+                                            &g_sil_wm_orig_setModeForDisplay)) {
+                    objc_setAssociatedObject(cls, modeKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    atomic_store_explicit(&g_sil_wm_mode_guard_done, 1, memory_order_release);
+                    if (atomic_load_explicit(&g_sil_wm_log_enabled, memory_order_relaxed)) {
+                        fprintf(stderr, "[%s] armed CrossArch winemac setMode:forDisplay: no-capture guard\n",
                                 g_sil_wm_log_tag);
                         fflush(stderr);
                     }
@@ -820,6 +1033,8 @@ static void sil_wm_on_dyld_image_added(const struct mach_header *mh, intptr_t sl
     if (!mh) return;
     int need = (atomic_load_explicit(&g_sil_wm_dedup_enabled, memory_order_acquire) &&
                 !atomic_load_explicit(&g_sil_wm_dedup_done, memory_order_acquire)) ||
+               (atomic_load_explicit(&g_sil_wm_mode_guard_enabled, memory_order_acquire) &&
+                !atomic_load_explicit(&g_sil_wm_mode_guard_done, memory_order_acquire)) ||
                (atomic_load_explicit(&g_sil_wm_console_enabled, memory_order_acquire) &&
                 !atomic_load_explicit(&g_sil_wm_console_done, memory_order_acquire)) ||
                (atomic_load_explicit(&g_sil_wm_cursor_enabled, memory_order_acquire) &&
@@ -866,8 +1081,21 @@ static void sil_wm_register_lazy_hooks_once(void)
     _dyld_register_func_for_add_image(sil_wm_on_dyld_image_added);
 }
 
+static void sil_winemac_install_no_mode_capture(const char *log_tag, int verbose_log)
+{
+    if (sil_wm_allow_mode_capture()) return;
+    if (log_tag) g_sil_wm_log_tag = log_tag;
+    if (verbose_log) atomic_store_explicit(&g_sil_wm_log_enabled, 1, memory_order_relaxed);
+    atomic_store_explicit(&g_sil_wm_mode_guard_enabled, 1, memory_order_release);
+    sil_wm_try_arm_winemac_swizzles();
+    if (!atomic_load_explicit(&g_sil_wm_mode_guard_done, memory_order_acquire)) {
+        sil_wm_register_lazy_hooks_once();
+    }
+}
+
 static void sil_winemac_cmdtab_install_displays_dedup(const char *log_tag, int verbose_log)
 {
+    sil_winemac_install_no_mode_capture(log_tag, verbose_log);
     if (sil_wm_always_displays_changed()) return;
     if (log_tag) g_sil_wm_log_tag = log_tag;
     atomic_store_explicit(&g_sil_wm_log_enabled, verbose_log ? 1 : 0, memory_order_relaxed);

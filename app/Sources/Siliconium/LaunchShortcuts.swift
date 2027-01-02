@@ -529,6 +529,9 @@ enum LaunchCommandParser {
         case "iw8mod", "iw8", "warzone":
             return .play(LaunchTarget(source: .client, gameId: "iw8mod", modeId: "warzone", stayOpen: stayOpen))
 
+        case "iw8x":
+            return .play(LaunchTarget(source: .client, gameId: "iw8x", modeId: "play", stayOpen: stayOpen))
+
         case "t10mod", "t10":
             return .play(LaunchTarget(source: .client, gameId: "t10mod", modeId: "play", stayOpen: stayOpen))
 
@@ -562,6 +565,7 @@ enum LaunchCommandParser {
         case "iw7mod", "iw7": return .iw7mod
         case "horizonmw", "hmw": return .horizonmw
         case "iw8mod", "iw8": return .iw8mod
+        case "iw8x": return .iw8x
         case "t9mod", "t9", "coldwar": return .t9mod
         case "t10mod", "t10": return .t10mod
         case "kronos", "bo7kronos": return .kronos
@@ -1285,7 +1289,7 @@ final class SiliconiumAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Dedicated clients ready
-        let clients: [Game] = [.cod4x, .iw4, .iw6x, .s1x, .boiii, .iw7mod, .horizonmw, .iw8mod, .t9mod].filter { state.isReady($0) }
+        let clients: [Game] = [.cod4x, .iw4, .iw6x, .s1x, .boiii, .iw7mod, .horizonmw, .iw8mod, .iw8x, .t9mod].filter { state.isReady($0) }
         if !clients.isEmpty {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             let header = NSMenuItem(title: "Clients", action: nil, keyEquivalent: "")

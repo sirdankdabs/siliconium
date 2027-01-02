@@ -234,6 +234,94 @@ func bestOneXIndex(
   return bestIdx
 }
 
+func bestOneXIndexNear(
+  in candidates: [DisplayModeDescriptor],
+  targetHz: Double,
+  tolerance: Double = 0.5,
+  originalFlags: UInt32,
+  nominalHz: Double
+) -> Int? {
+  var bestIdx: Int? = nil
+  for idx in candidates.indices {
+    let eff = effectiveRefreshRate(candidates[idx].refreshRate, nominalHz: nominalHz)
+    guard abs(eff - targetHz) <= tolerance else { continue }
+    if let cur = bestIdx {
+      if isBetterOneXCandidate(candidates[idx], than: candidates[cur], originalFlags: originalFlags, nominalHz: nominalHz) {
+        bestIdx = idx
+      }
+    } else {
+      bestIdx = idx
+    }
+  }
+  return bestIdx
+}
+
+// Minimum refresh-rate gain (Hz) required to justify a physical DisplayPort/HDMI
+// wire-timing change (IOMobileFramebufferSetDigitalOutMode, 3-5 s blackout) when
+// a safe same-Hz 1x mode is already available and the user did not opt in via
+// SIL_BOOST_HZ=1.
+let minAutoRefreshJumpHz: Double = 15.0
+
+// Highest effective refresh rate of any safe HiDPI mode at original's logical size.
+func maxSafeHiDPIHzAtSize(
+  in allModes: [DisplayModeDescriptor],
+  width w: Int,
+  height h: Int,
+  nominalHz: Double
+) -> Double {
+  var maxHz = 0.0
+  for m in allModes {
+    guard m.width == w && m.height == h
+      && (m.pixelWidth > m.width || m.pixelHeight > m.height)
+      && isSafeDesktopMode(m) else { continue }
+    let eff = effectiveRefreshRate(m.refreshRate, nominalHz: nominalHz)
+    if eff > maxHz { maxHz = eff }
+  }
+  return maxHz
+}
+
+func selectPreferredOneXIndex(
+  in candidates: [DisplayModeDescriptor],
+  original: DisplayModeDescriptor,
+  allModes: [DisplayModeDescriptor],
+  nominalHz: Double,
+  boostHz: Bool = false
+) -> (index: Int, preferredSameHz: Bool)? {
+  guard let maxIdx = bestOneXIndex(
+    in: candidates,
+    originalFlags: original.ioFlags,
+    nominalHz: nominalHz
+  ) else { return nil }
+
+  if !boostHz {
+    let origEffHz = effectiveRefreshRate(original.refreshRate, nominalHz: nominalHz)
+    let bestMaxHz = effectiveRefreshRate(candidates[maxIdx].refreshRate, nominalHz: nominalHz)
+    if let sameIdx = bestOneXIndexNear(
+      in: candidates,
+      targetHz: origEffHz,
+      tolerance: 0.5,
+      originalFlags: original.ioFlags,
+      nominalHz: nominalHz
+    ) {
+      let maxHiDPIHzAtOrig = maxSafeHiDPIHzAtSize(
+        in: allModes,
+        width: original.width,
+        height: original.height,
+        nominalHz: nominalHz
+      )
+      // Preserve the desktop's refresh rate (instant DCP hardware-scaler switch,
+      // zero DP link retrain) when either:
+      //   (a) HiDPI at the desktop's size already supports a higher Hz than the
+      //       user chose (e.g. desktop at 144 Hz on a 157 Hz-capable panel), or
+      //   (b) jumping to the max 1x Hz would gain < 15 Hz (e.g. 157 -> 160 Hz).
+      if maxHiDPIHzAtOrig > origEffHz + 0.5 || (bestMaxHz - origEffHz) < minAutoRefreshJumpHz {
+        return (sameIdx, true)
+      }
+    }
+  }
+  return (maxIdx, false)
+}
+
 func selectSetModeIndex(
   in candidates: [DisplayModeDescriptor],
   targetHz: Double,
@@ -299,21 +387,26 @@ func decideMode(
   width w: Int,
   height h: Int,
   keepMode: String,
-  nominalHz: Double
+  nominalHz: Double,
+  boostHz: Bool = false
 ) -> (mode: DisplayModeDescriptor, modeIndex: Int?, kind: String) {
   let candidatesWithIndex: [(Int, DisplayModeDescriptor)] = allModes.enumerated().filter {
     let m = $0.element
     return m.width == w && m.height == h && m.pixelWidth == w && m.pixelHeight == h
       && isSafeDesktopMode(m)
   }
-  let bestPair: (Int, DisplayModeDescriptor)? = bestOneXIndex(
+  let chosen = selectPreferredOneXIndex(
     in: candidatesWithIndex.map(\.1),
-    originalFlags: original.ioFlags,
-    nominalHz: nominalHz
-  ).map { candidatesWithIndex[$0] }
+    original: original,
+    allModes: allModes,
+    nominalHz: nominalHz,
+    boostHz: boostHz
+  )
+  let bestPair: (Int, DisplayModeDescriptor)? = chosen.map { candidatesWithIndex[$0.index] }
 
   let origEffHz = effectiveRefreshRate(original.refreshRate, nominalHz: nominalHz)
   let faster: Bool = {
+    if chosen?.preferredSameHz == true { return false }
     guard let best = bestPair?.1 else { return false }
     // A candidate reporting < 1 Hz (0.0) has no known fixed rate above original.
     guard best.refreshRate >= 1.0 else { return false }
@@ -640,10 +733,12 @@ func runDisplayModeCLI() -> Never {
   // 0: every HiDPI desktop at 1x.
   func decide(_ w: Int, _ h: Int) -> (mode: CGDisplayMode, kind: String) {
     let keepMode = ProcessInfo.processInfo.environment["SIL_KEEP_UNSCALED"] ?? ""
+    let boostHz = ProcessInfo.processInfo.environment["SIL_BOOST_HZ"] == "1"
     let origDesc = DisplayModeDescriptor(from: original)
     let allDescs = allModes.map(DisplayModeDescriptor.init(from:))
     let needsNominal = origDesc.refreshRate < 1.0 || allDescs.contains(where: {
-      $0.width == w && $0.height == h && $0.pixelWidth == w && $0.pixelHeight == h && $0.refreshRate < 1.0
+      (($0.width == w && $0.height == h && $0.pixelWidth == w && $0.pixelHeight == h)
+       || ($0.width == original.width && $0.height == original.height)) && $0.refreshRate < 1.0
     })
     let nomHz = needsNominal ? Double(nominalDisplayHz(for: display)) : 60.0
     let result = decideMode(
@@ -652,7 +747,8 @@ func runDisplayModeCLI() -> Never {
       width: w,
       height: h,
       keepMode: keepMode,
-      nominalHz: nomHz
+      nominalHz: nomHz,
+      boostHz: boostHz
     )
     if let idx = result.modeIndex {
       return (allModes[idx], result.kind)
@@ -768,12 +864,24 @@ func runDisplayModeCLI() -> Never {
   // mode of that size (what the game gets once the 1x mode is held), e.g. 160
   // on a panel whose HiDPI desktop mode stops at 154 Hz; nothing if none.
   if args.count == 4 && args[1] == "best", let w = Int(args[2]), let h = Int(args[3]) {
+    let boostHz = ProcessInfo.processInfo.environment["SIL_BOOST_HZ"] == "1"
     let safeModes = usableOneX(w, h)
     let safeDescs = safeModes.map(DisplayModeDescriptor.init(from:))
-    let needsNominal = safeDescs.contains(where: { $0.refreshRate < 1.0 })
+    let origDesc = DisplayModeDescriptor(from: original)
+    let allDescs = allModes.map(DisplayModeDescriptor.init(from:))
+    let needsNominal = origDesc.refreshRate < 1.0 || safeDescs.contains(where: { $0.refreshRate < 1.0 })
+      || allDescs.contains(where: {
+        $0.width == original.width && $0.height == original.height && $0.refreshRate < 1.0
+      })
     let nomHz = needsNominal ? Double(nominalDisplayHz(for: display)) : 60.0
-    if let idx = bestOneXIndex(in: safeDescs, originalFlags: original.ioFlags, nominalHz: nomHz) {
-      print(hz(safeModes[idx]))
+    if let chosen = selectPreferredOneXIndex(
+      in: safeDescs,
+      original: origDesc,
+      allModes: allDescs,
+      nominalHz: nomHz,
+      boostHz: boostHz
+    ) {
+      print(hz(safeModes[chosen.index]))
     }
     exit(0)
   }

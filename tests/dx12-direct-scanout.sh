@@ -1532,4 +1532,79 @@ EOF
   fi
 fi
 
+# ----------------------------------------------------------------------------
+# 14. CrossArch winemac.so setMode:forDisplay: no-mode-capture guard
+#     (eliminates CGCaptureAllDisplays() / built-in display blackout) + iw8x opt-outs
+# ----------------------------------------------------------------------------
+run_ds_check 'C:\iw8x\game_dx12_ship_replay.exe' "$WANT_ACTIVE" armed SIL_DIRECT_SCANOUT_EXE="game_dx12_ship_replay.exe,ModernWarfare.exe" SIL_REFLEX_APP=iw8x
+run_ds_check 'C:\iw8x\game_dx12_ship_replay.exe' "$WANT_INACTIVE" silent SIL_DIRECT_SCANOUT_EXE="game_dx12_ship_replay.exe,ModernWarfare.exe" SIL_REFLEX_APP=iw8x IW8X_DIRECT_SCANOUT=0
+run_ds_check 'C:\iw8x\ModernWarfare.exe' "$WANT_INACTIVE" silent SIL_DIRECT_SCANOUT_EXE="game_dx12_ship_replay.exe,ModernWarfare.exe" SIL_REFLEX_APP=iw8x IW8X_DIRECT_SCANOUT=0
+run_ds_check 'C:\iw8x\ModernWarfare.exe' "$WANT_NO_BGRA8" armed SIL_DIRECT_SCANOUT_EXE="game_dx12_ship_replay.exe,ModernWarfare.exe" SIL_REFLEX_APP=iw8x IW8X_DIRECT_SCANOUT_BGRA8=0
+
+cat > "$tmp/probe_setmode_guard.m" <<'EOF'
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <stdio.h>
+
+static int g_orig_setmode_calls = 0;
+
+@interface WineApplicationController : NSObject
+- (BOOL)setMode:(CGDisplayModeRef)mode forDisplay:(CGDirectDisplayID)displayID;
+@end
+
+@implementation WineApplicationController
+- (BOOL)setMode:(CGDisplayModeRef)mode forDisplay:(CGDirectDisplayID)displayID {
+    (void)mode;
+    (void)displayID;
+    g_orig_setmode_calls++;
+    return YES;
+}
+@end
+
+int main(void) {
+    @autoreleasepool {
+        CGDirectDisplayID mainDisp = CGMainDisplayID();
+        CGDisplayModeRef cur = CGDisplayCopyDisplayMode(mainDisp);
+        if (!cur) {
+            printf("SETMODE_SKIP_NO_DISPLAY\n");
+            return 0;
+        }
+        WineApplicationController *ctrl = [[WineApplicationController alloc] init];
+        BOOL ok = [ctrl setMode:cur forDisplay:mainDisp];
+        CGDisplayModeRelease(cur);
+        printf("SETMODE ok=%d orig_calls=%d\n", ok ? 1 : 0, g_orig_setmode_calls);
+    }
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -framework AppKit -framework CoreGraphics \
+  -o "$tmp/probe_setmode_guard" "$tmp/probe_setmode_guard.m"
+codesign -fs - "$tmp/probe_setmode_guard" >/dev/null 2>&1
+
+sm_def=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_DIRECT_SCANOUT_LOG=1 "$tmp/probe_setmode_guard" 'C:\bo7\cod25\cod25-cod.exe' 2>"$tmp/sm_def.err")
+if printf '%s\n' "$sm_def" | grep -Fq 'SETMODE_SKIP_NO_DISPLAY'; then
+  pass "winemac setMode:forDisplay: guard test skipped (no active display)"
+else
+  printf '%s\n' "$sm_def" | grep -Fq 'SETMODE ok=1 orig_calls=0' \
+    || fail "dx12-ds setMode:forDisplay: guard failed (expected orig_calls=0): stdout='$sm_def' stderr='$(cat "$tmp/sm_def.err")'"
+  grep -Fq 'armed CrossArch winemac setMode:forDisplay: no-capture guard' "$tmp/sm_def.err" \
+    || fail "dx12-ds missing setMode:forDisplay: arm log: $(cat "$tmp/sm_def.err")"
+
+  sm_sup=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_WINEMAC_SUPPRESS_MODE_SET=1 "$tmp/probe_setmode_guard" 'C:\bo7\cod25\cod25-cod.exe' 2>/dev/null)
+  printf '%s\n' "$sm_sup" | grep -Fq 'SETMODE ok=1 orig_calls=0' \
+    || fail "SIL_WINEMAC_SUPPRESS_MODE_SET=1 failed: $sm_sup"
+
+  sm_allow=$(DYLD_INSERT_LIBRARIES="$dylib" SIL_WINEMAC_ALLOW_MODE_CAPTURE=1 "$tmp/probe_setmode_guard" 'C:\bo7\cod25\cod25-cod.exe' 2>/dev/null)
+  printf '%s\n' "$sm_allow" | grep -Fq 'SETMODE ok=1 orig_calls=1' \
+    || fail "SIL_WINEMAC_ALLOW_MODE_CAPTURE=1 opt-out failed: $sm_allow"
+
+  if [ -n "${mw4_rt:-}" ] && [ -f "$mw4_rt" ]; then
+    sm_mw4=$(DYLD_INSERT_LIBRARIES="$mw4_rt" MW4_DIRECT_SCANOUT_LOG=1 "$tmp/probe_setmode_guard" 'C:\mw4\sp26\sp26-cod.exe' 2>"$tmp/sm_mw4.err")
+    printf '%s\n' "$sm_mw4" | grep -Fq 'SETMODE ok=1 orig_calls=0' \
+      || fail "mw4-rt setMode:forDisplay: guard failed: stdout='$sm_mw4' stderr='$(cat "$tmp/sm_mw4.err")'"
+  fi
+  pass "CrossArch winemac setMode:forDisplay: no-capture guard (dx12-ds + mw4-rt + suppress + opt-out) and iw8x opt-outs verified"
+fi
+
 echo "ALL DX12 DIRECT SCANOUT TESTS PASSED"

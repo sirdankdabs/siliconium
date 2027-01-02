@@ -111,6 +111,16 @@ clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.
   -o "$build/$mw19_arm64" "$root/kit/tools/mw19-crossarch-nop.c" "$root/kit/tools/mw19-crossarch-tramp.S"
 codesign -fs "$sign_id" "$build/$mw19_arm64"
 
+echo "==> Compiling the IW8x WebView2 CALayerHost ARM64 presenter"
+iw8x_wv2_present_arm64=libiw8x-wv2-present-arm64.dylib
+clang -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+  -fmacro-prefix-map="$root=." -fdebug-prefix-map="$root=." \
+  -install_name "@rpath/$iw8x_wv2_present_arm64" \
+  -framework Foundation -framework QuartzCore -framework IOSurface -framework CoreGraphics \
+  -o "$build/$iw8x_wv2_present_arm64" "$root/kit/tools/iw8x-wv2-present-arm64.m"
+strip -x "$build/$iw8x_wv2_present_arm64"
+codesign -fs "$sign_id" "$build/$iw8x_wv2_present_arm64"
+
 echo "==> Compiling the Black Ops: Cold War ARM64 interposer"
 coldwar_arm64=libcoldwar-crossarch-arm64.dylib
 clang -O2 -Wall -Wextra -Werror -dynamiclib -arch arm64 -mmacosx-version-min=15.0 \
@@ -271,7 +281,7 @@ home = os.environ["HOME"]
 forbidden = {"d3dmetal.framework", "crossarchitecture.framework", "libd3dshared.dylib",
              "d3dmetal", "crossarchitecture", "libcrossarchitecture.so", "libcrossarchitecture.dll",
              "nvngx-on-metalfx.dll", "nvngx-on-metalfx.so"}
-forbidden_clients = {"version.dll", "t10-mod.exe", "kronoslauncher.exe"}
+forbidden_clients = {"version.dll", "t10-mod.exe", "kronoslauncher.exe", "iw8-mod.exe", "iw8x.msi", "iw8x.exe"}
 allowed_wine_builtin = (
     "payload/bo7/crossarch-overlay.tar.xz",
     "lib/wine/aarch64-windows/version.dll",
@@ -394,9 +404,10 @@ chmod 755 "$app/Contents/Resources/ShortcutLauncher"
 cp "$root/CHANGELOG.md" "$app/Contents/Resources/CHANGELOG.md"   # "What's new" after an update
 ditto "$root/kit" "$app/Contents/Resources/kit"
 # Build into scratch space. Packaging must not rewrite the checked-in payloads.
-mkdir -p "$app/Contents/Resources/kit/payload/mw19" "$app/Contents/Resources/kit/payload/mw4" "$app/Contents/Resources/kit/payload/coldwar" "$app/Contents/Resources/kit/payload/bo6" "$app/Contents/Resources/kit/payload/dx12" "$app/Contents/Resources/kit/payload/lib64"
+mkdir -p "$app/Contents/Resources/kit/payload/mw19" "$app/Contents/Resources/kit/payload/iw8x" "$app/Contents/Resources/kit/payload/mw4" "$app/Contents/Resources/kit/payload/coldwar" "$app/Contents/Resources/kit/payload/bo6" "$app/Contents/Resources/kit/payload/dx12" "$app/Contents/Resources/kit/payload/lib64"
 cp "$build"/libbo7-framegen-{x86_64,arm64}.dylib "$build"/libbo7-rosetta-audio-x86_64.dylib "$app/Contents/Resources/kit/payload/bo7/"
 cp "$build/libmw19-rosetta-nop-x86_64.dylib" "$build/$mw19_arm64" "$app/Contents/Resources/kit/payload/mw19/"
+cp "$build/$iw8x_wv2_present_arm64" "$app/Contents/Resources/kit/payload/iw8x/"
 cp "$build/$coldwar_arm64" "$app/Contents/Resources/kit/payload/coldwar/"
 cp "$build/$bo6_arm64" "$app/Contents/Resources/kit/payload/bo6/"
 cp "$build/$mw4_msync" "$build/$mw4_ws_net" "$build/$mw4_runtime" "$app/Contents/Resources/kit/payload/mw4/"
@@ -415,7 +426,7 @@ LC_ALL=C grep -aFq 'BO2 pipeline profile' "$app/Contents/Resources/kit/payload/d
 # Deployment targets alone cannot catch unguarded weak imports in Wine.
 native_kit="$app/Contents/Resources/kit"
 /usr/bin/python3 -I "$root/engine/native-wine-compat.py" "$native_kit"
-for resource in "$overlay" bo7-kronos.sh mw4.sh mw19.sh coldwar.sh bo6.sh iw-dx12.sh uninstall.sh \
+for resource in "$overlay" bo7-kronos.sh mw4.sh mw19.sh coldwar.sh bo6.sh iw-dx12.sh iw8x.sh uninstall.sh \
                 tools/{native-wine,digest,engine-swap,iw8-profile,iw8mod,iw8-crossarch-abi,mw19-import-players,mw19-wine-context,coldwar-crossarch,coldwar-crossarch-abi,coldwar-profile,coldwar-start,coldwar-steam,bo6-crossarch,bo6-crossarch-abi,bo6-profile,crossarch-overlay,crossarch-prefix,crossarch-controllers,crossarch-engine,dx12-common,dx12-display,sync-dxmt,steam-games,steam-mods,gamecontrollerdb}.sh \
                 tools/gamecontrollerdb.txt tools/coldwar-arm64.reg tools/bo6-arm64.reg tools/iw8-defaults.py payload/iw8mod/Bots.gsc payload/iw8mod/lua_addon/ui/LUIRoot.lua \
                 payload/steam/iw-pad32-auto.dll payload/steam/iw-pad64-auto.dll \
@@ -427,13 +438,14 @@ for resource in "$overlay" bo7-kronos.sh mw4.sh mw19.sh coldwar.sh bo6.sh iw-dx1
   [ -s "$native_kit/$resource" ] && cmp -s "$root/kit/$resource" "$native_kit/$resource" ||
     { echo "Missing or mismatched native Wine resource $resource" >&2; exit 1; }
 done
-for forbidden in payload/iw8mod/version.dll payload/bo6/t10-mod.exe payload/bo7/KronosLauncher.exe; do
+for forbidden in payload/iw8mod/version.dll payload/iw8mod/iw8-mod.exe payload/iw8x/IW8x.msi payload/iw8x/IW8x.exe payload/bo6/t10-mod.exe payload/bo7/KronosLauncher.exe; do
   [ ! -e "$native_kit/$forbidden" ] && [ ! -L "$native_kit/$forbidden" ] ||
     { echo "Forbidden third-party binary bundled in app: $forbidden" >&2; exit 1; }
 done
-bad_bundled_clients=$(find "$app" \( -iname 'version.dll' -o -iname 't10-mod.exe' -o -iname 'KronosLauncher.exe' \) -print 2>/dev/null || true)
+bad_bundled_clients=$(find "$app" \( -iname 'version.dll' -o -iname 'iw8-mod.exe' -o -iname 'iw8x.msi' -o -iname 'iw8x.exe' -o -iname 't10-mod.exe' -o -iname 'KronosLauncher.exe' \) -print 2>/dev/null || true)
 [ -z "$bad_bundled_clients" ] ||
   { echo "Forbidden third-party binary found in assembled bundle:" >&2; printf '%s\n' "$bad_bundled_clients" >&2; exit 1; }
+[ -x "$native_kit/iw8x.sh" ] || exit 1
 [ -x "$native_kit/payload/bo7/party-check" ] || exit 1
 [ -x "$native_kit/payload/iw6/iw6-focus" ] || exit 1
 [ -x "$app/Contents/Helpers/MW4DialogueKeys" ] || exit 1
@@ -469,6 +481,12 @@ codesign --verify --strict "$native_kit/payload/mw19/libmw19-rosetta-nop-x86_64.
 cmp "$build/$mw19_arm64" "$native_kit/payload/mw19/$mw19_arm64"
 lipo -verify_arch arm64 "$native_kit/payload/mw19/$mw19_arm64"
 codesign --verify --strict "$native_kit/payload/mw19/$mw19_arm64"
+cmp "$build/$iw8x_wv2_present_arm64" "$native_kit/payload/iw8x/$iw8x_wv2_present_arm64"
+lipo -verify_arch arm64 "$native_kit/payload/iw8x/$iw8x_wv2_present_arm64"
+codesign --verify --strict "$native_kit/payload/iw8x/$iw8x_wv2_present_arm64"
+iw8x_wv2_bad_deps=$(otool -L "$native_kit/payload/iw8x/$iw8x_wv2_present_arm64" | tail -n +3 | awk '{print $1}' |
+  grep -Ev '^(/System/Library/|/usr/lib/)' || true)
+[ -z "$iw8x_wv2_bad_deps" ] || { echo "libiw8x-wv2-present-arm64.dylib links non-system libraries:" >&2; echo "$iw8x_wv2_bad_deps" >&2; exit 1; }
 cmp "$build/$coldwar_arm64" "$native_kit/payload/coldwar/$coldwar_arm64"
 lipo -verify_arch arm64 "$native_kit/payload/coldwar/$coldwar_arm64"
 codesign --verify --strict "$native_kit/payload/coldwar/$coldwar_arm64"

@@ -1,6 +1,6 @@
 /* Answer only the English IW8 hardware-change question in this Wine prefix.
- * Usage: mw19-settings-guard.exe (mw19 | iw8mod | iw8mod144) [seconds, 1..120]
- * Build: x86_64-w64-mingw32-gcc -Os -s -mwindows -Wl,--no-insert-timestamp \
+ * Usage: mw19-settings-guard.exe (mw19 | iw8mod | iw8mod144 | iw8x) [seconds, 1..120]
+ * Build: x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -Os -s -mwindows -Wl,--no-insert-timestamp \
  *        -o mw19-settings-guard.exe mw19-settings-guard.c -luser32
  */
 #define WIN32_LEAN_AND_MEAN
@@ -20,6 +20,7 @@ static const WCHAR body_text[] =
 
 struct watch {
     const WCHAR *image;
+    int match_leaf;
     ULONGLONG deadline;
     HWND rejected;
     int sent;
@@ -118,7 +119,18 @@ static BOOL CALLBACK inspect_window(HWND dialog, LPARAM param)
     if (!process) return TRUE;
     WCHAR image[MAX_PATH];
     DWORD size = ARRAYSIZE(image);
-    if (QueryFullProcessImageNameW(process, 0, image, &size) && size && !_wcsicmp(image, watch->image)) {
+    BOOL img_match = FALSE;
+    if (QueryFullProcessImageNameW(process, 0, image, &size) && size) {
+        if (watch->match_leaf) {
+            const WCHAR *leaf = wcsrchr(image, L'\\');
+            leaf = leaf ? leaf + 1 : image;
+            img_match = (!_wcsicmp(leaf, L"game_dx12_ship_replay.exe") ||
+                         !_wcsicmp(leaf, L"ModernWarfare.exe"));
+        } else {
+            img_match = !_wcsicmp(image, watch->image);
+        }
+    }
+    if (img_match) {
         /* Hold the process handle and re-read the dialog before sending a
          * single synchronous command. Never queue input for a later popup. */
         struct controls check = first;
@@ -154,6 +166,10 @@ int main(int argc, char **argv)
         watch.image = L"C:\\iw8mod\\ModernWarfare.exe";
         /* A cold Verdansk launch can spend several minutes before the first window. */
         if (!strcmp(argv[1], "iw8mod144")) seconds = 900;
+    } else if (!strcmp(argv[1], "iw8x")) {
+        watch.match_leaf = 1;
+        /* Cold IW8x shader prewarm can take several minutes before the main window. */
+        seconds = 900;
     }
     else goto usage;
     if (argc == 3) {
@@ -175,6 +191,6 @@ int main(int argc, char **argv)
     return 0;
 
 usage:
-    LOG("usage: mw19-settings-guard.exe (mw19 | iw8mod | iw8mod144) [seconds, 1..120]\n");
+    LOG("usage: mw19-settings-guard.exe (mw19 | iw8mod | iw8mod144 | iw8x) [seconds, 1..120]\n");
     return 2;
 }

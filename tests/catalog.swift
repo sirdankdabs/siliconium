@@ -44,16 +44,26 @@ struct CatalogTests {
         let steamAW = SteamTitle.catalog.first { $0.id == "aw" }!
         precondition(steamGhosts.linked == nil && steamGhosts.mods.isEmpty)
         precondition(steamAW.linked == nil && steamAW.mods.isEmpty)
-        precondition(Array(GameTab.clients.sidebarGames(showBO3ForMac: true).suffix(3)) == [.t9mod, .t10mod, .kronos])
+        precondition(Array(GameTab.clients.sidebarGames(showBO3ForMac: true).suffix(5)) == [.iw8mod, .iw8x, .t9mod, .t10mod, .kronos])
         let keepSettings = SteamTitlePatch.forTitle("coldwar", isOffline: true).filter { $0.key == "COLDWAR_KEEP_SETTINGS" }
         precondition(keepSettings.count == 1 && keepSettings[0].defaultOn && keepSettings[0].offValue == "0")
         precondition(Game.t9mod.client == "T9-Mod" && Game.t9mod.year == "2020" && Game.t9mod.folderKey == "T9MOD_DIR")
         precondition(SteamTitle.t9mod.id == "t9mod" && SteamTitle.t9mod.opensLinked)
         let ownColdWar = OwnGameTitle.catalog.first { $0.id == "coldwar" }!
         precondition(ownColdWar.mods.map(\.id) == ["t9mod"] && ownColdWar.mods[0].opensLinked)
+        precondition(Game.iw8mod.title == "Modern Warfare (2019)" && Game.iw8mod.client == "IW8-Mod"
+                     && Game.iw8mod.tileClient == "IW8-Mod" && Game.iw8mod.badge == "IW8"
+                     && Game.iw8mod.year == "2019" && Game.iw8mod.folderKey == "IW8MOD_DIR"
+                     && !Game.iw8mod.usesEngine && Game.iw8mod.modes.map(\.id) == ["warzone"])
         precondition(Game.iw8mod.subtitle.contains("1.38 (MP + Warzone)")
                      && Game.iw8mod.subtitle.contains("1.44 (Warzone)")
                      && Game.iw8mod.subtitle.contains("1.64 / 1.67 (Warzone)"))
+        precondition(Game.iw8x.title == "Modern Warfare (2019)" && Game.iw8x.client == "IW8x"
+                     && Game.iw8x.tileClient == "IW8x" && Game.iw8x.badge == "8X"
+                     && Game.iw8x.year == "2019" && Game.iw8x.folderKey == "IW8X_DIR"
+                     && Game.iw8x.subtitle == "IW8x · Online Client"
+                     && !Game.iw8x.usesEngine && Game.iw8x.modes.map(\.id) == ["play"])
+        precondition(Game.sidebarTarget(for: "iw8x") == .iw8x)
         precondition(IW8Preferences.versions.contains("1.38 (MP + Warzone)")
                      && IW8Preferences.versions.contains("1.44 (Warzone)")
                      && IW8Preferences.versions.contains("1.64 / 1.67 (Warzone)"))
@@ -182,6 +192,29 @@ struct CatalogTests {
                            "IW8MOD_HIDE_CONSOLE", "RUMBLE_FIX", "HIDE_ON_CMDTAB", "CURSOR_FIX"] {
             precondition(!iw8Keys.contains(removedKey), "Dead IW8-Mod toggle must be removed: \(removedKey)")
         }
+        let iw8xPatches = Patch.for(.iw8x)
+        let iw8xKeys = Set(iw8xPatches.map(\.key))
+        precondition(iw8xKeys == ["IW8X_BINK_FIX", "IW8X_D3DM_FAST_IR", "IW8X_PERF_TUNE", "IW8X_BORDERLESS",
+                                  "IW8X_MIC_CAPTURE", "IW8X_REFLEX_SLEEP", "IW8X_HUD", "IW8X_DISPLAY_MODE"])
+        precondition(iw8xPatches.first(where: { $0.key == "IW8X_MIC_CAPTURE" })?.defaultOn == false)
+        precondition(iw8xPatches.first(where: { $0.key == "IW8X_HUD" })?.defaultOn == false)
+        precondition(iw8xPatches.first(where: { $0.key == "IW8X_D3DM_FAST_IR" })?.defaultOn == false)
+        precondition(iw8xPatches.first(where: { $0.key == "IW8X_REFLEX_SLEEP" })?.defaultOn == true)
+        var iw8xSettings = ["IW8MOD_RES": "1920 1080"]
+        var iw8xPrefs = IW8Preferences(iw8x: iw8xSettings)
+        precondition(iw8xPrefs == IW8Preferences())
+        iw8xPrefs.buffering = .double
+        iw8xPrefs.metal = "1"
+        iw8xPrefs.metalFX = "0"
+        iw8xPrefs.resolution = "2560 1440"
+        iw8xPrefs.saveIW8x(to: &iw8xSettings)
+        precondition(IW8Preferences(iw8x: iw8xSettings) == iw8xPrefs
+                     && iw8xSettings["IW8X_CA_DRAWABLES"] == "2"
+                     && iw8xSettings["IW8X_D3DM_MTL4"] == "1"
+                     && iw8xSettings["IW8X_METALFX"] == "0"
+                     && iw8xSettings["IW8X_RES"] == "2560 1440")
+        IW8Preferences().saveIW8x(to: &iw8xSettings)
+        precondition(iw8xSettings == ["IW8MOD_RES": "1920 1080"])
         let bo7Display = SteamTitlePatch.forTitle("bo7").filter { $0.key == "BO7_DISPLAY_MODE" }
         precondition(bo7Display.count == 1 && bo7Display[0].fallbackKey == "DISPLAY_MODE" && bo7Display[0].defaultOn)
         var bo6Own = otherTitles.merging(["COLDWAR_CA_DRAWABLES": "2"]) { $1 }
@@ -379,29 +412,29 @@ struct CatalogTests {
         precondition(!IW8Folder.isVerdansk(in: child) && IW8Folder.selectedRoot(root) == nil)
         try manifest.write(to: child.appendingPathComponent(".build.info"), atomically: true, encoding: .utf8)
         precondition(IW8Folder.selectedRoot(root)?.resolvingSymlinksInPath().path == child.resolvingSymlinksInPath().path)
-        // Selection validates the user-supplied IW8-Mod client (version.dll) next to ModernWarfare.exe
-        // or in the shared user drop-in folder (~Library/Application Support/Siliconium/iw8mod/version.dll).
-        let client = child.appendingPathComponent("VERSION.Dll")
-        let shared = root.appendingPathComponent("version.dll")
+        // Selection validates the user-supplied IW8-Mod client (iw8-mod.exe) inside the game folder
+        // or in the shared user drop-in folder (~Library/Application Support/Siliconium/iw8mod/iw8-mod.exe).
+        let client = child.appendingPathComponent("IW8-MOD.Exe")
+        let shared = root.appendingPathComponent("iw8-mod.exe")
         func installation() -> IW8Folder { IW8Folder(child, sharedClient: shared) }
         let problem = installation().clientProblem
-        precondition(problem?.contains("IW8-Mod") == true && problem?.contains("version.dll") == true)
-        precondition(problem?.contains("Download version.dll") == true && problem?.contains("Reinstall Siliconium") == false)
-        let validDLL: Data = {
+        precondition(problem?.contains("IW8-Mod") == true && problem?.contains("iw8-mod.exe") == true)
+        precondition(problem?.contains("Download iw8-mod.exe") == true && problem?.contains("Reinstall Siliconium") == false)
+        let validEXE: Data = {
             var d = Data(repeating: 0, count: 128)
             d[0] = 0x4D; d[1] = 0x5A // MZ
             d[0x3C] = 0x40           // e_lfanew = 0x40
             d[0x40] = 0x50; d[0x41] = 0x45 // PE\0\0
-            d[0x56] = 0x02; d[0x57] = 0x20 // IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL
+            d[0x56] = 0x02; d[0x57] = 0x00 // IMAGE_FILE_EXECUTABLE_IMAGE (non-DLL)
             return d
         }()
         try Data().write(to: shared)
         precondition(installation().clientProblem == problem)
-        try validDLL.write(to: shared)
+        try validEXE.write(to: shared)
         precondition(installation().clientProblem == nil && !fm.fileExists(atPath: client.path))
         try fm.createDirectory(at: client, withIntermediateDirectories: false)
         let conflict = installation().clientProblem
-        precondition(conflict?.contains("version.dll") == true && conflict != problem)
+        precondition(conflict?.contains("iw8-mod.exe") == true && conflict != problem)
         precondition(conflict?.contains("Siliconium can install") == false)
         try fm.removeItem(at: client)
         try Data().write(to: client)
@@ -412,16 +445,16 @@ struct CatalogTests {
         try fm.removeItem(at: shared)
         precondition(installation().clientProblem == conflict) // Dangling link.
         try fm.removeItem(at: client)
-        try validDLL.write(to: client)
+        try validEXE.write(to: client)
         precondition(installation().clientProblem == nil) // No shared client or batch file required.
-        let alternate = child.appendingPathComponent("version.dll")
+        let alternate = child.appendingPathComponent("iw8-mod.exe")
         if !fm.fileExists(atPath: alternate.path) { // Case-sensitive volume.
-            try validDLL.write(to: alternate)
+            try validEXE.write(to: alternate)
             precondition(installation().clientProblem != nil)
             try fm.removeItem(at: alternate)
         }
         try fm.removeItem(at: client)
-        try validDLL.write(to: shared)
+        try validEXE.write(to: shared)
         for version in ["1.64", "1.67"] {
             try (header + "retail|1||" + version).write(to: child.appendingPathComponent(".build.info"),
                                                         atomically: true, encoding: .utf8)
@@ -446,6 +479,11 @@ struct CatalogTests {
         precondition(IW8Folder.selectedRoot(root) == nil)
         try Data().write(to: root.appendingPathComponent("ModernWarfare.exe"))
         precondition(IW8Folder.selectedRoot(root) == root && !IW8Folder.isVerdansk(in: root))
+        // Replay-only folder (IW8x / replay build) is also recognized by selectedRoot.
+        let replayDir = root.appendingPathComponent("ReplayOnly", isDirectory: true)
+        try fm.createDirectory(at: replayDir, withIntermediateDirectories: true)
+        try Data().write(to: replayDir.appendingPathComponent("game_dx12_ship_replay.exe"))
+        precondition(IW8Folder.selectedRoot(replayDir) == replayDir)
     }
 
     /// Exercise shared choices without importing GPTK or touching a game folder.
@@ -652,13 +690,13 @@ struct CatalogTests {
         var repairFailed = false
         do { try IW8Folder.repairBuildInfo(in: child) } catch { repairFailed = true }
         precondition(repairFailed)
-        let shared = root.appendingPathComponent("version.dll")
-        var validDLL = Data(repeating: 0, count: 128)
-        validDLL[0] = 0x4D; validDLL[1] = 0x5A
-        validDLL[0x3C] = 0x40
-        validDLL[0x40] = 0x50; validDLL[0x41] = 0x45
-        validDLL[0x56] = 0x02; validDLL[0x57] = 0x20
-        try validDLL.write(to: shared)
+        let shared = root.appendingPathComponent("iw8-mod.exe")
+        var validEXE = Data(repeating: 0, count: 128)
+        validEXE[0] = 0x4D; validEXE[1] = 0x5A
+        validEXE[0x3C] = 0x40
+        validEXE[0x40] = 0x50; validEXE[0x41] = 0x45
+        validEXE[0x56] = 0x02; validEXE[0x57] = 0x00
+        try validEXE.write(to: shared)
         precondition(IW8Folder(child, sharedClient: shared).blockingProblem?.contains("different contents") == true)
 
         // Symlinked manifest must be rejected without following.
@@ -748,6 +786,51 @@ struct CatalogTests {
         precondition(staleRejected)
         // Duplicate keys rejected cleanly.
         precondition((try? IW8GraphicsConfigStore.transform(origCfg + origCfg)) == nil)
+
+        // IW8xGraphicsConfigStore: plain-text `seta` format, FOV support, sibling config-*.cfg sync, backups, optimistic lock.
+        let playersIW8x = fakeHome.appendingPathComponent("prefix-iw8x-crossarch/drive_c/users/player/Documents/Call of Duty Modern Warfare/players", isDirectory: true)
+        try fm.createDirectory(at: playersIW8x, withIntermediateDirectories: true)
+        let iw8xCfgURL = playersIW8x.appendingPathComponent("config.cfg")
+        let iw8xSiblingURL = playersIW8x.appendingPathComponent("config-780EFDA4-001798884867.cfg")
+        let origIW8xCfg = """
+        // generated by Infinity Ward\r
+        seta r_sceneResolutionMultiplier "66"\r
+        seta r_sceneResolutionMultiplierTarget "66"\r
+        seta r_picmip "0"\r
+        seta r_shadowTileResolution "Extra"\r
+        seta r_postAA "None"\r
+        seta r_texFilter "TEXTURE_FILTER_ANISO2X"\r
+        seta com_targetWidescreenHorzFov "80"\r
+        seta r_fullscreen "Fullscreen borderless window"\r
+        """
+        try Data(origIW8xCfg.utf8).write(to: iw8xCfgURL)
+        try Data(origIW8xCfg.utf8).write(to: iw8xSiblingURL)
+        precondition(IW8xGraphicsConfigStore.locateConfig(home: fakeHome)?.path == iw8xCfgURL.path)
+        let iw8xLoaded = try IW8GraphicsConfigStore.readRegularText(at: iw8xCfgURL)
+        let iw8xParsed = try IW8xGraphicsConfigStore.transform(iw8xLoaded).values
+        precondition(iw8xParsed.graphics.renderResolution == 66
+                     && iw8xParsed.graphics.shadowQuality == "Extra"
+                     && iw8xParsed.fov == 80)
+        let iw8xBdir = IW8xGraphicsConfigStore.backupDirectory(home: fakeHome)
+        let iw8xTarget = IW8xGraphicsValues(graphics: .balanced, fov: 105)
+        try IW8xGraphicsConfigStore.save(configURL: iw8xCfgURL, backupDir: iw8xBdir, expectedOriginal: iw8xLoaded, newValues: iw8xTarget, checkRunning: false)
+        let iw8xAfterText = try IW8GraphicsConfigStore.readRegularText(at: iw8xCfgURL)
+        let iw8xAfter = try IW8xGraphicsConfigStore.transform(iw8xAfterText).values
+        precondition(iw8xAfter == iw8xTarget)
+        precondition(iw8xAfterText.contains("seta r_sceneResolutionMultiplierTarget \"85\""))
+        precondition(iw8xAfterText.contains("seta com_targetWidescreenHorzFov \"105\""))
+        precondition(iw8xAfterText.contains("Fullscreen borderless window"))
+        let siblingAfterText = try IW8GraphicsConfigStore.readRegularText(at: iw8xSiblingURL)
+        let siblingAfter = try IW8xGraphicsConfigStore.transform(siblingAfterText).values
+        precondition(siblingAfter == iw8xTarget)
+        precondition(IW8GraphicsConfigStore.listBackups(in: iw8xBdir).count == 1)
+        precondition(fm.fileExists(atPath: playersIW8x.appendingPathComponent(".sil-iw8-user-graphics").path))
+        var iw8xStaleRejected = false
+        do {
+            try IW8xGraphicsConfigStore.save(configURL: iw8xCfgURL, backupDir: iw8xBdir, expectedOriginal: iw8xLoaded, newValues: .performance, checkRunning: false)
+        } catch { iw8xStaleRejected = true }
+        precondition(iw8xStaleRejected)
+        precondition((try? IW8xGraphicsConfigStore.transform(origIW8xCfg + origIW8xCfg)) == nil)
     }
 
     static func checkOwnFilesBannerAndWatcher() throws {
@@ -850,26 +933,44 @@ struct CatalogTests {
 
         let watcher = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/GameWindowWatcher.swift"), encoding: .utf8)
         precondition(watcher.contains("\"cod24-cod.exe\"") && watcher.contains("\"mp24-cod.exe\""))
+        precondition(watcher.contains("\"game_dx12_ship_replay.exe\"") && watcher.contains("\"iw8x.exe\""))
+        precondition(watcher.contains("cache/iw8x-crossarch/wv2-ready") && watcher.contains("iw8xVisibleWindowState"))
+        precondition(model.contains("func parseIW8xStatusOutput(") && model.contains("installed_game_path") && model.contains("shaders_warm"))
+        precondition(model.contains("Opening IW8x launcher…") && model.contains("Starting IW8x interface…") && model.contains("Finishing IW8x startup…"))
         precondition(views.contains("$state.pendingMW19SteamLaunch"))
         precondition(views.contains("$state.missingClientPrompt"))
         precondition(views.contains("MissingClientSheet(prompt: prompt)"))
-        precondition(model.contains("Paths.home.appendingPathComponent(\"iw8mod/version.dll\")"))
+        precondition(model.contains("Paths.home.appendingPathComponent(\"iw8mod/iw8-mod.exe\")"))
         precondition(model.contains("Paths.home.appendingPathComponent(\"kronos/KronosLauncher.exe\")"))
         precondition(model.contains("func kronosLauncherPath(for gameFolder: URL?)"))
+        precondition(model.contains("func promptInstallIW8xMSI()"))
         precondition(model.contains("folderProblems[.iw8mod] = installation.manifestProblem"))
         precondition(!model.contains("payload/iw8mod/version.dll"))
+        precondition(!model.contains("payload/iw8mod/iw8-mod.exe"))
         precondition(!model.contains("Paths.kit.appendingPathComponent(\"payload/bo6/t10-mod.exe\")"))
         precondition(!model.contains("payload/bo7/KronosLauncher.exe"))
         precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("kit/payload/bo7/KronosLauncher.exe").path))
         precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("kit/payload/iw8mod/version.dll").path))
+        precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("kit/payload/iw8mod/iw8-mod.exe").path))
         precondition(!FileManager.default.fileExists(atPath: root.appendingPathComponent("kit/payload/bo6/t10-mod.exe").path))
         let iw8Views = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/IW8ModViews.swift"), encoding: .utf8)
+        let iw8xViews = try String(contentsOf: root.appendingPathComponent("app/Sources/Siliconium/IW8xViews.swift"), encoding: .utf8)
         precondition(views.contains("else if game == .iw8mod { IW8ModTabView() }"))
+        precondition(views.contains("else if game == .iw8x { IW8xTabView() }"))
         precondition(iw8Views.contains("struct IW8ModTabView"))
+        precondition(iw8xViews.contains("struct IW8xTabView"))
+        precondition(iw8xViews.contains("Select & Install IW8x.msi…"))
+        precondition(iw8xViews.contains("state.promptInstallIW8xMSI()"))
+        precondition(iw8xViews.contains("Show Game Folder"))
+        precondition(iw8xViews.contains("Shaders cached · Ready for fast launch"))
+        precondition(iw8xViews.contains("First game launch compiles Metal shaders"))
+        precondition(iw8xViews.contains("IW8GraphicsConfigSheet(isIW8x: true)"))
+        precondition(iw8xViews.contains("external drives"))
         precondition(!views.contains("installs `version.dll`"))
         precondition(!iw8Views.contains("installs `version.dll`"))
         precondition(views.contains("Download KronosLauncher.exe"))
-        precondition(iw8Views.contains("version.dll not detected yet"))
+        precondition(iw8Views.contains("iw8-mod.exe not detected yet"))
+        precondition(iw8Views.contains("iw8-mod.exe ready"))
         precondition(iw8Views.contains("UserClientRequirement.siliconiumDiscordURL"))
         precondition(iw8Views.contains("state.openDiscord()"))
         precondition(iw8Views.contains("state.promptImportUserClient(for: .iw8Mod"))
@@ -967,9 +1068,17 @@ struct CatalogTests {
         precondition(UserClientRequirement.t10Mod.filename == "t10-mod.exe")
         precondition(UserClientRequirement.t10Mod.sharedRelativePath == "t10mod/t10-mod.exe")
         precondition(UserClientRequirement.t10Mod.instructionsText.contains("Nebula Discord server"))
-        precondition(UserClientRequirement.iw8Mod.filename == "version.dll")
-        precondition(UserClientRequirement.iw8Mod.sharedRelativePath == "iw8mod/version.dll")
+        precondition(UserClientRequirement.iw8Mod.filename == "iw8-mod.exe")
+        precondition(UserClientRequirement.iw8Mod.fileExtension == "exe")
+        precondition(UserClientRequirement.iw8Mod.gameTitle == "Modern Warfare (2019)")
+        precondition(UserClientRequirement.iw8Mod.sharedRelativePath == "iw8mod/iw8-mod.exe")
         precondition(UserClientRequirement.iw8Mod.instructionsText.contains("Nebula Discord server"))
+        precondition(UserClientRequirement.iw8x.filename == "IW8x.msi")
+        precondition(UserClientRequirement.iw8x.fileExtension == "msi")
+        precondition(UserClientRequirement.iw8x.isMSI)
+        precondition(UserClientRequirement.iw8x.gameTitle == "Modern Warfare (2019)")
+        precondition(UserClientRequirement.iw8x.clientTitle == "IW8x")
+        precondition(UserClientRequirement.iw8x.instructionsText.contains("IW8x Discord server"))
         precondition(UserClientRequirement.kronos.filename == "KronosLauncher.exe")
         precondition(UserClientRequirement.kronos.sharedRelativePath == "kronos/KronosLauncher.exe")
         precondition(UserClientRequirement.kronos.instructionsText.contains("Kronos Discord server"))
@@ -1017,14 +1126,26 @@ struct CatalogTests {
         precondition(!UserClientRequirement.isValidRegularFile(t10, requirePE: true, expectedDLL: true))
         precondition(UserClientRequirement.t10Mod.localEntryConflict(in: dir) == nil)
 
-        // Valid PE DLL header -> accepted for version.dll, rejected for EXE.
+        // Valid PE EXE header -> accepted for iw8-mod.exe, rejected when DLL is expected.
+        let iw8Exe = dir.appendingPathComponent("iw8-mod.exe")
+        try peExe.write(to: iw8Exe)
+        precondition(UserClientRequirement.iw8Mod.localEntryConflict(in: dir) == nil)
         var peDll = peExe
         peDll[0x57] = 0x20 // IMAGE_FILE_DLL
         let verDll = dir.appendingPathComponent("version.dll")
         try peDll.write(to: verDll)
         precondition(UserClientRequirement.isValidRegularFile(verDll, requirePE: true, expectedDLL: true))
         precondition(!UserClientRequirement.isValidRegularFile(verDll, requirePE: true, expectedDLL: false))
-        precondition(UserClientRequirement.iw8Mod.localEntryConflict(in: dir) == nil)
+
+        // Valid OLE/CFB MSI header -> accepted for IW8x.msi; PE EXE, empty, and symlinks rejected.
+        let msiURL = dir.appendingPathComponent("IW8x.msi")
+        let validMSI = Data([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0x00, 0x00])
+        try validMSI.write(to: msiURL)
+        precondition(UserClientRequirement.isValidMSIInstaller(msiURL))
+        precondition(!UserClientRequirement.isValidMSIInstaller(iw8Exe))
+        let linkedMSI = dir.appendingPathComponent("linked.msi")
+        try fm.createSymbolicLink(at: linkedMSI, withDestinationURL: msiURL)
+        precondition(!UserClientRequirement.isValidMSIInstaller(linkedMSI))
 
         // Symlinked KronosLauncher.exe -> rejected as conflict.
         let external = dir.appendingPathComponent("external.exe")

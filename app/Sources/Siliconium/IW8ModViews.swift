@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Sidebar Game Client tab for MW2019 Warzone (`IW8-Mod`).
+/// Sidebar Game Client tab for Modern Warfare (2019) (`IW8-Mod`).
 /// Uses the same linked/not-configured card layout as Black Ops: Cold War (`T9ModView`),
 /// paired with the Black Ops 6 (`BO6T10ModTabView`) Discord & Supported Builds section.
 struct IW8ModTabView: View {
@@ -33,7 +33,7 @@ struct IW8ModTabView: View {
         macOS27OrLater && state.snapshot.coldWarCrossArchKit
     }
 
-    private var activeVersionDLLPath: String? {
+    private var activeIW8ModPath: String? {
         state.resolvedUserClientPath(for: .iw8Mod, in: linkedFolder)
     }
 
@@ -80,8 +80,8 @@ struct IW8ModTabView: View {
                 notConfiguredCard
             }
 
-            if let folder = linkedFolder, activeVersionDLLPath == nil {
-                missingVersionDLLBanner(folder: folder)
+            if let folder = linkedFolder, activeIW8ModPath == nil {
+                missingIW8ModBanner(folder: folder)
             }
 
             if let err = importError {
@@ -136,8 +136,8 @@ struct IW8ModTabView: View {
         .sheet(isPresented: $showGraphicsConfig) {
             IW8GraphicsConfigSheet().environmentObject(state)
         }
-        .confirmationDialog("Remove the \(Game.iw8mod.title) setup?", isPresented: $confirmRemove) {
-            Button("Remove the \(Game.iw8mod.title) setup", role: .destructive) { state.removeSetup(Game.iw8mod.rawValue) }
+        .confirmationDialog("Remove the \(Game.iw8mod.title) (\(Game.iw8mod.client)) setup?", isPresented: $confirmRemove) {
+            Button("Remove the \(Game.iw8mod.client) setup", role: .destructive) { state.removeSetup(Game.iw8mod.rawValue) }
             Button("Remove everything (engine and Plutonium)", role: .destructive) { state.removeSetup("all") }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -150,7 +150,7 @@ struct IW8ModTabView: View {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.seal.fill")
                     .foregroundStyle(Color(red: 0.30, green: 0.82, blue: 0.48))
-                Text("Linked MW2019 folder")
+                Text("Linked Modern Warfare (2019) folder")
                     .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
                 if let badge = detectedBuildBadge {
@@ -159,13 +159,13 @@ struct IW8ModTabView: View {
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(.white.opacity(0.12), in: Capsule())
                 }
-                if let dllPath = activeVersionDLLPath {
-                    Label("version.dll ready", systemImage: "checkmark.circle.fill")
+                if let exePath = activeIW8ModPath {
+                    Label("iw8-mod.exe ready", systemImage: "checkmark.circle.fill")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Color(red: 0.30, green: 0.82, blue: 0.48))
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(Color.green.opacity(0.16), in: Capsule())
-                        .help(dllPath)
+                        .help(exePath)
                 }
             }
 
@@ -202,7 +202,7 @@ struct IW8ModTabView: View {
             }
 
             if !macOS27OrLater {
-                Label("MW2019 Warzone (IW8-Mod) requires macOS 27 or later with Apple GPTK 4 (CrossArchitecture).", systemImage: "exclamationmark.triangle.fill")
+                Label("Modern Warfare (2019) (IW8-Mod) requires macOS 27 or later with Apple GPTK 4 (CrossArchitecture).", systemImage: "exclamationmark.triangle.fill")
                     .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
                     .font(.system(size: 12))
                     .foregroundStyle(.orange)
@@ -318,9 +318,9 @@ struct IW8ModTabView: View {
                     .font(.system(size: 22))
                     .foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("MW2019 Warzone is not linked yet")
+                    Text("Modern Warfare (2019) is not linked yet")
                         .font(.system(size: 15, weight: .semibold))
-                    Text("Choose your Modern Warfare (2019) folder containing ModernWarfare.exe (supported builds: 1.38 MP + Warzone, 1.44 Warzone, and 1.64 / 1.67 Warzone; Campaign files are not required) along with version.dll from the Nebula Discord server.")
+                    Text("Choose your Modern Warfare (2019) folder containing ModernWarfare.exe or game_dx12_ship_replay.exe (supported builds: 1.38 MP + Warzone, 1.44 Warzone, and 1.64 / 1.67 Warzone; Campaign files are not required) along with iw8-mod.exe from the Nebula Discord server.")
                         .font(.system(size: 12.5))
                         .foregroundStyle(.white.opacity(0.78))
                         .fixedSize(horizontal: false, vertical: true)
@@ -328,7 +328,7 @@ struct IW8ModTabView: View {
             }
 
             if !macOS27OrLater {
-                Label("MW2019 Warzone (IW8-Mod) requires macOS 27 or later with Apple GPTK 4 (CrossArchitecture).", systemImage: "exclamationmark.triangle.fill")
+                Label("Modern Warfare (2019) (IW8-Mod) requires macOS 27 or later with Apple GPTK 4 (CrossArchitecture).", systemImage: "exclamationmark.triangle.fill")
                     .labelStyle(AlignedNoteStyle(iconWidth: 16, spacing: 6))
                     .font(.system(size: 12))
                     .foregroundStyle(.orange)
@@ -357,17 +357,17 @@ struct IW8ModTabView: View {
         .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
     }
 
-    private func missingVersionDLLBanner(folder: URL) -> some View {
+    private func missingIW8ModBanner(folder: URL) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.orange)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 5) {
-                Text("version.dll not detected yet")
+                Text("iw8-mod.exe not detected yet")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.orange)
-                Text("IW8-Mod supports 1.38 (MP + Warzone), 1.44 (Warzone), and 1.64 / 1.67 (Warzone) builds and requires version.dll from the Nebula Discord server. Place version.dll next to ModernWarfare.exe inside your MW2019 folder (or in ~/Library/Application Support/Siliconium/iw8mod/version.dll) before launching. More information is available in the Siliconium Discord.")
+                Text("IW8-Mod now runs via iw8-mod.exe (supported builds: 1.38 MP + Warzone, 1.44 Warzone, and 1.64 / 1.67 Warzone). Download iw8-mod.exe from the Nebula Discord server and place it inside your Modern Warfare (2019) folder (or in ~/Library/Application Support/Siliconium/iw8mod/iw8-mod.exe) before launching. More information is available in the Siliconium Discord.")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.white.opacity(0.86))
                     .fixedSize(horizontal: false, vertical: true)
@@ -383,7 +383,7 @@ struct IW8ModTabView: View {
                     }
                     .buttonStyle(.bordered).tint(.orange)
                     .controlSize(.small)
-                    Button("Import version.dll…") {
+                    Button("Import iw8-mod.exe…") {
                         importError = nil
                         switch state.promptImportUserClient(for: .iw8Mod, into: folder) {
                         case .success:
@@ -415,7 +415,7 @@ struct IW8ModTabView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Label("About IW8-Mod", systemImage: "scope")
                     .font(.headline)
-                Text("IW8-Mod runs Modern Warfare (2019) builds 1.38 (MP + Warzone), 1.44 (Warzone), and 1.64 / 1.67 (Warzone) with bots using user-supplied version.dll from the Nebula Discord server. Siliconium does not bundle third-party clients — place version.dll next to ModernWarfare.exe (or in ~/Library/Application Support/Siliconium/iw8mod/version.dll).")
+                Text("IW8-Mod runs Modern Warfare (2019) builds 1.38 (MP + Warzone), 1.44 (Warzone), and 1.64 / 1.67 (Warzone) with bots using user-supplied iw8-mod.exe from the Nebula Discord server. Siliconium does not bundle third-party clients — place iw8-mod.exe inside your Modern Warfare (2019) folder (or in ~/Library/Application Support/Siliconium/iw8mod/iw8-mod.exe).")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.white.opacity(0.84))
                     .fixedSize(horizontal: false, vertical: true)

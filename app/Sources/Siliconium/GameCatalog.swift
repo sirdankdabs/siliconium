@@ -15,7 +15,7 @@ enum GameTab: String, CaseIterable, Identifiable {
     var games: [Game] {
         switch self {
         case .libraries: [.steam, .battlenet, .plutonium, .ownFiles]
-        case .clients: [.cod4x, .iw4, .iw6x, .s1x, .boiii, .bo3, .iw7mod, .horizonmw, .iw8mod, .t9mod, .t10mod, .kronos, .alterware]
+        case .clients: [.cod4x, .iw4, .iw6x, .s1x, .boiii, .bo3, .iw7mod, .horizonmw, .iw8mod, .iw8x, .t9mod, .t10mod, .kronos, .alterware]
         }
     }
 
@@ -60,7 +60,7 @@ enum LibrarySearch {
 }
 
 enum Game: String, CaseIterable, Identifiable {
-    case plutonium, waw, bo1, bo2, iw5, iw4, ownFiles, bo3, boiii, steam, battlenet, cod4x, iw6x, s1x, iw7mod, horizonmw, iw8mod, t9mod, t10mod, kronos, alterware
+    case plutonium, waw, bo1, bo2, iw5, iw4, ownFiles, bo3, boiii, steam, battlenet, cod4x, iw6x, s1x, iw7mod, horizonmw, iw8mod, iw8x, t9mod, t10mod, kronos, alterware
     var id: String { rawValue }
 
     /// Whether this client tab launches through CB Servers Launcher.
@@ -102,7 +102,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .t9mod: "Black Ops: Cold War"
         case .t10mod: "Black Ops 6"
         case .kronos: "Black Ops 7"
-        case .iw8mod: "MW2019 Warzone"
+        case .iw8mod: "Modern Warfare (2019)"
+        case .iw8x: "Modern Warfare (2019)"
         case .alterware: "Ghosts, Advanced Warfare"
         }
     }
@@ -137,7 +138,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .t9mod: "2020"
         case .t10mod: "2024"
         case .kronos: "2025"
-        case .iw8mod: "2019"
+        case .iw8mod, .iw8x: "2019"
         }
     }
     /// Who runs it, under the code on the game's tile.
@@ -158,7 +159,8 @@ enum Game: String, CaseIterable, Identifiable {
         case .t9mod: "T9-Mod"
         case .t10mod: "T10-Mod"
         case .kronos: "Kronos Launcher"
-        case .iw8mod: "IW8-Mod (Warzone)"
+        case .iw8mod: "IW8-Mod"
+        case .iw8x: "IW8x"
         case .alterware: "AlterWare"
         }
     }
@@ -170,6 +172,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .s1x: "S1X"
         case .iw7mod: "CBServers"
         case .iw8mod: "IW8-Mod"
+        case .iw8x: "IW8x"
         case .kronos: "Kronos"
         default: client
         }
@@ -196,6 +199,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .t10mod: "T10-Mod · Multiplayer"
         case .kronos: "Kronos Launcher · Campaign, Multiplayer, Zombies, Warzone"
         case .iw8mod: "IW8-Mod · 1.38 (MP + Warzone), 1.44 (Warzone), 1.64 / 1.67 (Warzone)"
+        case .iw8x: "IW8x · Online Client"
         case .alterware: "AlterWare · not available on Apple silicon"
         }
     }
@@ -221,6 +225,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .t10mod: "bolt.shield.fill"
         case .kronos: "play.rectangle.fill"
         case .iw8mod: "scope"
+        case .iw8x: "globe"
         case .alterware: "info.circle"
         }
     }
@@ -247,6 +252,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .t10mod: "T10"
         case .kronos: "BO7"
         case .iw8mod: "IW8"
+        case .iw8x: "8X"
         }
     }
     var colors: [Color] {
@@ -270,6 +276,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .t10mod: [Color(red: 0.90, green: 0.42, blue: 0.10), Color(red: 0.14, green: 0.08, blue: 0.05)]
         case .kronos: [Color(red: 0.96, green: 0.36, blue: 0.08), Color(red: 0.14, green: 0.05, blue: 0.02)]
         case .iw8mod: [Color(red: 0.24, green: 0.44, blue: 0.56), Color(red: 0.05, green: 0.11, blue: 0.17)]
+        case .iw8x: [Color(red: 0.14, green: 0.56, blue: 0.88), Color(red: 0.06, green: 0.12, blue: 0.34)]
         case .alterware: [Color(white: 0.36), Color(white: 0.12)]
         }
     }
@@ -298,11 +305,12 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw7mod: "IW7MOD_DIR"
         case .horizonmw: "HMW_DIR"
         case .iw8mod: "IW8MOD_DIR"
+        case .iw8x: "IW8X_DIR"
         case .t9mod: "T9MOD_DIR"
         default: nil
         }
     }
-    var usesEngine: Bool { self != .bo3 && self != .alterware && self != .t10mod && self != .kronos }
+    var usesEngine: Bool { self != .bo3 && self != .alterware && self != .iw8mod && self != .iw8x && self != .t10mod && self != .kronos }
     var plutoniumID: String? {
         switch self {
         case .waw: "t4"
@@ -329,6 +337,7 @@ enum Game: String, CaseIterable, Identifiable {
         case .iw7mod: [PlayMode(id: "play", title: "Play via CB Launcher", symbol: "play.fill")]
         case .horizonmw: [PlayMode(id: "play", title: "Multiplayer", symbol: "person.3.fill")]
         case .iw8mod: [PlayMode(id: "warzone", title: "Warzone", symbol: "play.fill")]
+        case .iw8x: [PlayMode(id: "play", title: "Open IW8x", symbol: "play.fill")]
         case .boiii: [PlayMode(id: "launcher", title: "Open BOIII", symbol: "play.fill")]
         default: []
         }
@@ -910,10 +919,11 @@ enum IW8FolderError: LocalizedError {
 }
 
 /// Metadata and validation for user-supplied third-party game clients that
-/// Siliconium never bundles (BO6 T10-Mod, MW2019 Warzone IW8-Mod, BO7 Kronos).
+/// Siliconium never bundles (BO6 T10-Mod, MW2019 IW8-Mod, MW2019 IW8x, BO7 Kronos).
 enum UserClientRequirement: String, CaseIterable, Identifiable, Sendable {
     case t10Mod
     case iw8Mod
+    case iw8x
     case kronos
 
     nonisolated static let siliconiumDiscordURLString = "https://discord.gg/4hpEXFqvNR"
@@ -925,6 +935,7 @@ enum UserClientRequirement: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .t10Mod: return .t10mod
         case .iw8Mod: return .iw8mod
+        case .iw8x: return .iw8x
         case .kronos: return .kronos
         }
     }
@@ -932,7 +943,7 @@ enum UserClientRequirement: String, CaseIterable, Identifiable, Sendable {
     var gameTitle: String {
         switch self {
         case .t10Mod: return "Call of Duty: Black Ops 6"
-        case .iw8Mod: return "MW2019 Warzone"
+        case .iw8Mod, .iw8x: return "Modern Warfare (2019)"
         case .kronos: return "Call of Duty: Black Ops 7"
         }
     }
@@ -941,6 +952,7 @@ enum UserClientRequirement: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .t10Mod: return "T10-Mod"
         case .iw8Mod: return "IW8-Mod"
+        case .iw8x: return "IW8x"
         case .kronos: return "Kronos Launcher"
         }
     }
@@ -948,15 +960,16 @@ enum UserClientRequirement: String, CaseIterable, Identifiable, Sendable {
     var filename: String {
         switch self {
         case .t10Mod: return "t10-mod.exe"
-        case .iw8Mod: return "version.dll"
+        case .iw8Mod: return "iw8-mod.exe"
+        case .iw8x: return "IW8x.msi"
         case .kronos: return "KronosLauncher.exe"
         }
     }
 
     var fileExtension: String {
         switch self {
-        case .iw8Mod: return "dll"
-        case .t10Mod, .kronos: return "exe"
+        case .iw8x: return "msi"
+        case .t10Mod, .iw8Mod, .kronos: return "exe"
         }
     }
 
@@ -964,6 +977,7 @@ enum UserClientRequirement: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .t10Mod: return "t10mod"
         case .iw8Mod: return "iw8mod"
+        case .iw8x: return "iw8x"
         case .kronos: return "kronos"
         }
     }
@@ -975,6 +989,7 @@ enum UserClientRequirement: String, CaseIterable, Identifiable, Sendable {
     var sourceServerName: String {
         switch self {
         case .t10Mod, .iw8Mod: return "Nebula Discord server"
+        case .iw8x: return "IW8x Discord server"
         case .kronos: return "Kronos Discord server"
         }
     }
@@ -986,12 +1001,15 @@ enum UserClientRequirement: String, CaseIterable, Identifiable, Sendable {
     var sheetSubtitle: String {
         switch self {
         case .t10Mod: return "\(gameTitle) · \(clientTitle) (Multiplayer)"
-        case .iw8Mod, .kronos: return "\(gameTitle) · \(clientTitle)"
+        case .iw8Mod, .iw8x, .kronos: return "\(gameTitle) · \(clientTitle)"
         }
     }
 
     var missingHeadline: String {
-        "\(filename) is not installed yet."
+        switch self {
+        case .iw8x: return "IW8x is not installed yet."
+        default: return "\(filename) is not installed yet."
+        }
     }
 
     var instructionsText: String {
@@ -999,7 +1017,9 @@ enum UserClientRequirement: String, CaseIterable, Identifiable, Sendable {
         case .t10Mod:
             return "Siliconium does not bundle third-party clients. T10-Mod is Multiplayer only and requires the Nebula Black Ops 6 build along with t10-mod.exe from the Nebula Discord server. Place t10-mod.exe inside your Black Ops 6 game folder."
         case .iw8Mod:
-            return "Siliconium does not bundle third-party clients. Obtain version.dll (IW8-Mod) from the Nebula Discord server and place it next to ModernWarfare.exe inside your MW2019 folder (supported builds: 1.38 MP + Warzone, 1.44 Warzone, and 1.64 / 1.67 Warzone)."
+            return "Siliconium does not bundle third-party clients. IW8-Mod now runs via iw8-mod.exe from the Nebula Discord server. Place iw8-mod.exe inside your Modern Warfare (2019) folder (supported builds: 1.38 MP + Warzone, 1.44 Warzone, and 1.64 / 1.67 Warzone)."
+        case .iw8x:
+            return "Siliconium does not bundle third-party clients. Download IW8x.msi from the IW8x Discord server, then select it below so Siliconium can install Microsoft Edge WebView2 Runtime and IW8x into an isolated CrossArch Wine prefix."
         case .kronos:
             return "Siliconium does not bundle third-party clients. Obtain KronosLauncher.exe from the Kronos Discord server and place it inside your Black Ops 7 game folder."
         }
@@ -1010,11 +1030,33 @@ enum UserClientRequirement: String, CaseIterable, Identifiable, Sendable {
     }
 
     var sharedFolderNote: String {
-        "Optional: Siliconium also checks ~/Library/Application Support/Siliconium/\(sharedRelativePath)."
+        if isMSI {
+            return "Siliconium installs IW8x into ~/Library/Application Support/Siliconium/prefix-iw8x-crossarch (optional drop-in path: \(sharedRelativePath))."
+        }
+        return "Optional: Siliconium also checks ~/Library/Application Support/Siliconium/\(sharedRelativePath)."
     }
 
     var expectsDLL: Bool {
         fileExtension.lowercased() == "dll"
+    }
+
+    var isMSI: Bool {
+        fileExtension.lowercased() == "msi"
+    }
+
+    /// Validates that a file on disk is a non-symlink, nonempty regular Windows Installer (.msi)
+    /// package with the OLE/CFB compound document header (`D0 CF 11 E0 A1 B1 1A E1`).
+    nonisolated static func isValidMSIInstaller(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = attrs[.size] as? Int, size >= 8 else {
+            return false
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 8), header.count == 8 else { return false }
+        return header == Data([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
     }
 
     /// Checks that a file on disk is a non-symlink, nonempty regular file, and optionally
@@ -1069,6 +1111,7 @@ enum UserClientRequirement: String, CaseIterable, Identifiable, Sendable {
 
     /// Inspects a directory for an invalid, empty, duplicate, or symlinked entry matching `filename`.
     nonisolated func localEntryConflict(in folder: URL) -> String? {
+        if isMSI { return nil }
         let fm = FileManager.default
         let lowerTarget = filename.lowercased()
         guard let entries = try? fm.contentsOfDirectory(atPath: folder.path) else { return nil }
@@ -1122,12 +1165,14 @@ struct IW8Folder {
 
     var blockingProblem: String? { clientProblem ?? manifestProblem }
 
+    static let gameExecutables = ["ModernWarfare.exe", "game_dx12_ship_replay.exe"]
+
     private static let maxManifestSize = 1_048_576
     private static let knownThemidaDiscordSHA256 = "11a82098c7e1dc817ebf4992bbf22fbf5a7441fda36124984aeff3e6dd2723f8"
     private static let knownGoodDiscordSHA256 = "527768710ddb0953fce5eb1700c2566b6451135d76f1d0610b63907cd5ba94c5"
 
-    /// Validates the user-supplied IW8-Mod client (`version.dll`) next to ModernWarfare.exe
-    /// or in the shared user drop-in folder (`~/Library/Application Support/Siliconium/iw8mod/version.dll`).
+    /// Validates the user-supplied IW8-Mod client (`iw8-mod.exe`) inside the game folder
+    /// or in the shared user drop-in folder (`~/Library/Application Support/Siliconium/iw8mod/iw8-mod.exe`).
     private static func checkClient(in folder: URL, sharedClient: URL) -> String? {
         let fm = FileManager.default
         func valid(_ file: URL) throws -> Bool {
@@ -1137,23 +1182,23 @@ struct IW8Folder {
                   (attrs[.size] as? Int ?? 0) > 0 else {
                 return false
             }
-            return UserClientRequirement.isValidRegularFile(file, requirePE: true, expectedDLL: true)
+            return UserClientRequirement.isValidRegularFile(file, requirePE: true, expectedDLL: false)
         }
-        let unreadable = "Siliconium couldn’t check version.dll. Check the permissions on your game folder."
-        var name = "version.dll"
+        let unreadable = "Siliconium couldn’t check iw8-mod.exe. Check the permissions on your game folder."
+        var name = "iw8-mod.exe"
         if (try? folder.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?.volumeSupportsCaseSensitiveNames != false {
             guard let entries = try? fm.contentsOfDirectory(atPath: folder.path) else { return unreadable }
             let matches = entries.filter { $0.lowercased() == name }
-            guard matches.count <= 1 else { return "Keep only one copy of version.dll next to ModernWarfare.exe." }
+            guard matches.count <= 1 else { return "Keep only one copy of iw8-mod.exe inside your Modern Warfare (2019) folder." }
             name = matches.first ?? name
         }
         do {
             guard try valid(folder.appendingPathComponent(name)) else {
-                return "The existing version.dll must be a nonempty regular file. Replace it with a valid IW8-Mod version.dll download."
+                return "The existing iw8-mod.exe must be a nonempty regular Windows executable. Replace it with a valid IW8-Mod iw8-mod.exe download."
             }
         } catch CocoaError.fileReadNoSuchFile {
             guard (try? valid(sharedClient)) == true else {
-                return "IW8-Mod client (version.dll) is not installed yet. Download version.dll from the Nebula Discord server (more information is available in the Siliconium Discord: \(UserClientRequirement.siliconiumDiscordURLString)) and place it next to ModernWarfare.exe (or in ~/Library/Application Support/Siliconium/iw8mod/version.dll)."
+                return "IW8-Mod client (iw8-mod.exe) is not installed yet. Download iw8-mod.exe from the Nebula Discord server (more information is available in the Siliconium Discord: \(UserClientRequirement.siliconiumDiscordURLString)) and place it inside your Modern Warfare (2019) folder (or in ~/Library/Application Support/Siliconium/iw8mod/iw8-mod.exe)."
             }
         } catch {
             return unreadable
@@ -1618,7 +1663,7 @@ struct IW8Folder {
     /// Only inspect direct children when the user selects a wrapper folder.
     /// Save the actual game folder so launch scripts and shortcuts see the same files.
     static func selectedRoot(_ selection: URL) -> URL? {
-        if hasFile(in: selection, named: ["ModernWarfare.exe"]) { return selection }
+        if hasFile(in: selection, named: gameExecutables) { return selection }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
         guard let children = try? FileManager.default.contentsOfDirectory(at: selection,
             includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles) else { return nil }
@@ -1626,7 +1671,7 @@ struct IW8Folder {
         for child in children {
             guard let values = try? child.resourceValues(forKeys: keys),
                   values.isDirectory == true, values.isSymbolicLink != true,
-                  hasFile(in: child, named: ["ModernWarfare.exe"]) else { continue }
+                  hasFile(in: child, named: gameExecutables) else { continue }
             guard candidate == nil, inspectBuild(in: child).isKnownBuild else { return nil }
             candidate = child
         }
@@ -2621,6 +2666,23 @@ struct IW8Preferences: Equatable {
         settings["\(prefix)_CA_DRAWABLES"] = buffering == .automatic ? nil : buffering.rawValue
     }
 
+    init(iw8x settings: [String: String]) {
+        engine = .crossarch
+        resolution = settings["IW8X_RES"] ?? ""
+        if let value = settings["IW8X_D3DM_MTL4"], ["0", "1"].contains(value) { metal = value }
+        if let value = settings["IW8X_METALFX"], ["0", "1"].contains(value) { metalFX = value }
+        if let raw = settings["IW8X_CA_DRAWABLES"] {
+            buffering = Buffering(rawValue: raw) ?? .automatic
+        }
+    }
+
+    func saveIW8x(to settings: inout [String: String]) {
+        settings["IW8X_RES"] = resolution.isEmpty ? nil : resolution
+        settings["IW8X_D3DM_MTL4"] = metal == "auto" ? nil : metal
+        settings["IW8X_METALFX"] = metalFX == "auto" ? nil : metalFX
+        settings["IW8X_CA_DRAWABLES"] = buffering == .automatic ? nil : buffering.rawValue
+    }
+
     static let controllerSetup = "Connect your controller before launch, then select Controller as the input device in the game."
     static let supportedControllers = "DualShock 4, DualSense, DualSense Edge, Xbox, Switch Pro, Joy-Con and 8BitDo controllers over USB or Bluetooth."
     static let controllers = controllerSetup + " Supported models include " + supportedControllers
@@ -2954,7 +3016,7 @@ extension Patch {
         Patch(key: "HMW_FRAME_PACING", title: "Frame pacing",
               info: "DXMT spaces frames evenly at the frame-rate cap (your display's refresh rate by default).",
               games: [.horizonmw]),
-        // IW8-Mod (MW2019 Warzone — Wine 12 ARM64 CrossArch + GPTK 4)
+        // IW8-Mod (Modern Warfare 2019 — Wine 12 ARM64 CrossArch + GPTK 4)
         Patch(key: "IW8MOD_BINK_FIX", title: "Reduce colored blocks in cutscenes (Bink 2)",
               info: "Patches bink2w64.dll in memory at runtime (never modifies game files) to use synchronous CPU decoding, eliminating pixelated colored macroblocks in intro and loading videos.",
               games: [.iw8mod]),
@@ -2977,11 +3039,39 @@ extension Patch {
               games: [.iw8mod]),
         Patch(key: "IW8MOD_HUD", defaultOn: false,
               title: "Metal Performance HUD",
-              info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Call of Duty: Warzone.",
+              info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Modern Warfare (2019).",
               games: [.iw8mod]),
         Patch(key: "IW8MOD_DISPLAY_MODE", title: "Smart display mode in fullscreen",
               info: smartDisplayInfo,
               games: [.iw8mod]),
+        // IW8x (Modern Warfare 2019 Online Client — Wine 12 ARM64 CrossArch + GPTK 4)
+        Patch(key: "IW8X_BINK_FIX", title: "Reduce colored blocks in cutscenes (Bink 2)",
+              info: "Patches bink2w64.dll in memory at runtime (never modifies game files) to use synchronous CPU decoding, eliminating pixelated colored macroblocks in intro and loading videos.",
+              games: [.iw8x]),
+        Patch(key: "IW8X_D3DM_FAST_IR", defaultOn: false,
+              title: "Experimental fast D3DMetal IR (may flicker)",
+              info: "Disables D3DMetal shader bounds, position-invariance, and NaN/Inf clamping passes for slightly higher GPU FPS using a separate shader cache. Leave off (recommended) to prevent in-map texture flickering and shiny black/cyan pixel blocks on faces and bright lights.",
+              games: [.iw8x]),
+        Patch(key: "IW8X_PERF_TUNE", title: "Hardware-adaptive Apple Silicon preset",
+              info: "Adapts rendering, textures, shadows, worker threads, and VRAM budget to your Mac.",
+              games: [.iw8x]),
+        Patch(key: "IW8X_BORDERLESS", title: "Borderless fullscreen",
+              info: "Uses borderless fullscreen in the game profile to keep Metal Direct scanout and clean Cmd+Tab active.",
+              games: [.iw8x]),
+        Patch(key: "IW8X_MIC_CAPTURE", defaultOn: false,
+              title: "Allow microphone input (disables Direct scanout)",
+              info: "Siliconium suppresses CoreAudio microphone enumeration by default on CrossArch to remove the macOS microphone indicator and unlock Metal Direct scanout. Turn on if you need voice chat.",
+              games: [.iw8x]),
+        Patch(key: "IW8X_REFLEX_SLEEP", title: "Reflex Sleep FPS pacing (GPTK 4)",
+              info: "Paces frames when the game requests NVIDIA Reflex sleep caps (such as 60 FPS menus and 5 FPS unfocused windows) on GPTK 4. Turn off if troubleshooting frame pacing or a future GPTK update.",
+              games: [.iw8x]),
+        Patch(key: "IW8X_HUD", defaultOn: false,
+              title: "Metal Performance HUD",
+              info: "Shows Apple's live Metal FPS, GPU time, and memory overlay while playing Modern Warfare (2019) via IW8x.",
+              games: [.iw8x]),
+        Patch(key: "IW8X_DISPLAY_MODE", title: "Smart display mode in fullscreen",
+              info: smartDisplayInfo,
+              games: [.iw8x]),
         Patch(key: "BOIII_SAFE_LUA", title: "Ask before unsafe Lua",
               info: "Some Workshop mods and modded servers use \"unsafe\" Lua functions: reading and writing files, running system commands, loading DLLs. boiii asks first (\"Unsafe Lua Function Called\"). If a mod needs them and the question gets in its way, turn this off: boiii then starts with -unsafe-lua and lets them run without asking. The risk: any mod from any server can then use them, and under Wine that reaches your whole Mac (drive Z:). Only turn it off if you trust the servers and mods you play.",
               games: [.boiii]),

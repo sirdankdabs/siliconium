@@ -260,12 +260,18 @@ static const char *find_matched_leaf(void)
     return matched_leaf;
 }
 
+static int is_iw8x_app(void)
+{
+    const char *app = getenv("SIL_REFLEX_APP");
+    return (app && strcasecmp(app, "iw8x") == 0) ? 1 : 0;
+}
+
 static int is_iw8mod_app(void)
 {
     const char *app = getenv("SIL_REFLEX_APP");
     if (app && app[0]) {
         if (strcasecmp(app, "iw8mod") == 0) return 1;
-        if (strcasecmp(app, "mw19") == 0) return 0;
+        if (strcasecmp(app, "mw19") == 0 || strcasecmp(app, "iw8x") == 0) return 0;
     }
     const char *abi = getenv("SIL_IW8_CA_ABI");
     if (abi && (strcasecmp(abi, "wz144") == 0 || strcasecmp(abi, "wz138") == 0)) return 1;
@@ -319,7 +325,13 @@ static int is_title_opted_out(const char *leaf, int is_iw8)
     if (strcasecmp(leaf, "sp26-cod.exe") == 0) {
         return env_is_zero("MW4_DIRECT_SCANOUT") || env_is_zero("MW4_RUNTIME_GUARD");
     }
+    if (strcasecmp(leaf, "game_dx12_ship_replay.exe") == 0) {
+        return env_is_zero("IW8X_DIRECT_SCANOUT");
+    }
     if (strcasecmp(leaf, "ModernWarfare.exe") == 0) {
+        if (is_iw8x_app()) {
+            return env_is_zero("IW8X_DIRECT_SCANOUT");
+        }
         if (is_iw8) {
             return env_is_zero("IW8MOD_DIRECT_SCANOUT") || env_is_zero("MW19_DIRECT_SCANOUT");
         }
@@ -338,7 +350,13 @@ static int is_bgra8_opted_out(const char *leaf, int is_iw8)
     if (is_mwii_leaf(leaf)) return env_is_zero("MWII_DIRECT_SCANOUT_BGRA8");
     if (is_mwiii_leaf(leaf)) return env_is_zero("MWIII_DIRECT_SCANOUT_BGRA8");
     if (strcasecmp(leaf, "sp26-cod.exe") == 0) return env_is_zero("MW4_DIRECT_SCANOUT_BGRA8");
+    if (strcasecmp(leaf, "game_dx12_ship_replay.exe") == 0) {
+        return env_is_zero("IW8X_DIRECT_SCANOUT_BGRA8");
+    }
     if (strcasecmp(leaf, "ModernWarfare.exe") == 0) {
+        if (is_iw8x_app()) {
+            return env_is_zero("IW8X_DIRECT_SCANOUT_BGRA8");
+        }
         if (is_iw8) {
             return env_is_zero("IW8MOD_DIRECT_SCANOUT_BGRA8") || env_is_zero("MW19_DIRECT_SCANOUT_BGRA8");
         }
@@ -1047,6 +1065,45 @@ static void dx12_ds_setDrawableSize(id self, SEL _cmd, CGSize size)
     schedule_enforce_on_main(nil);
 }
 
+static void maybe_activate_on_initial_present_on_main(void)
+{
+    if (!NSApp || [NSApp isActive]) return;
+    if (!(is_iw8x_app() || env_is_truthy("SIL_DS_AUTO_FOCUS"))) return;
+    if (env_is_zero("SIL_DS_AUTO_FOCUS")) return;
+
+    NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    BOOL allowActivate = (front == nil);
+    if (front) {
+        NSString *name = front.localizedName ?: @"";
+        NSString *bid = front.bundleIdentifier ?: @"";
+        if (front.processIdentifier == getpid() ||
+            [name caseInsensitiveCompare:@"Wine"] == NSOrderedSame ||
+            [name rangeOfString:@"Siliconium" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [bid rangeOfString:@"wine" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [bid rangeOfString:@"siliconium" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            allowActivate = YES;
+        }
+    }
+    if (!allowActivate) return;
+
+    NSWindow *win = load_tracked_window();
+    if (!win) {
+        for (NSWindow *candidate in [NSApp windows]) {
+            if (is_borderless_fullscreen_window(candidate)) {
+                win = candidate;
+                break;
+            }
+        }
+    }
+    if (!win) return;
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
+    if (g_ds_log_enabled) {
+        fprintf(stderr, "[dx12-ds] activated game window on initial present for Direct Scanout\n");
+        fflush(stderr);
+    }
+}
+
 static id dx12_ds_nextDrawable(id self, SEL _cmd)
 {
     if (![self isKindOfClass:[CAMetalLayer class]]) {
@@ -1067,6 +1124,7 @@ static id dx12_ds_nextDrawable(id self, SEL _cmd)
         for (int i = 0; i < 3; i++) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delays_ms[i] * NSEC_PER_MSEC),
                            dispatch_get_main_queue(), ^{
+                if (i == 0) maybe_activate_on_initial_present_on_main();
                 enforce_direct_scanout_on_main(load_tracked_layer());
             });
         }

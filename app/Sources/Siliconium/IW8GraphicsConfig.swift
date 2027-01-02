@@ -146,13 +146,13 @@ enum IW8GraphicsConfigStore {
             .appendingPathComponent(lane.backupFolderName, isDirectory: true)
     }
 
-    private static func isRegularNonSymlink(_ url: URL) -> Bool {
+    fileprivate static func isRegularNonSymlink(_ url: URL) -> Bool {
         var st = stat()
         guard lstat(url.path, &st) == 0 else { return false }
         return (st.st_mode & S_IFMT) == S_IFREG
     }
 
-    private static func isDirectoryNonSymlink(_ url: URL) -> Bool {
+    fileprivate static func isDirectoryNonSymlink(_ url: URL) -> Bool {
         var st = stat()
         guard lstat(url.path, &st) == 0 else { return false }
         return (st.st_mode & S_IFMT) == S_IFDIR
@@ -335,7 +335,7 @@ enum IW8GraphicsConfigStore {
         }
     }
 
-    private static func writeAtomic(data: Data, to targetURL: URL) throws {
+    fileprivate static func writeAtomic(data: Data, to targetURL: URL) throws {
         let dir = targetURL.deletingLastPathComponent()
         guard isDirectoryNonSymlink(dir) else {
             throw IW8GraphicsConfigError.message("Target directory is not a regular folder.")
@@ -378,7 +378,7 @@ enum IW8GraphicsConfigStore {
         }
     }
 
-    private static func recordUserGraphicsStamp(for configURL: URL, contents: String) throws {
+    fileprivate static func recordUserGraphicsStamp(for configURL: URL, contents: String) throws {
         let digest = SHA256.hash(data: Data(contents.utf8)).map { String(format: "%02x", $0) }.joined()
         let entry = "\(digest) \(configURL.lastPathComponent)"
         let stampURL = configURL.deletingLastPathComponent().appendingPathComponent(".sil-iw8-user-graphics")
@@ -445,5 +445,250 @@ enum IW8GraphicsConfigStore {
             throw IW8GraphicsConfigError.message("Write verification failed. A backup was saved in Siliconium.")
         }
         try recordUserGraphicsStamp(for: configURL, contents: updated)
+    }
+}
+
+// MARK: - IW8x Graphics Config (`seta` format)
+
+struct IW8xGraphicsValues: Equatable {
+    var graphics: IW8GraphicsValues
+    var fov: Int? // Optional 60...120 (`com_targetWidescreenHorzFov`)
+
+    static let performance = IW8xGraphicsValues(graphics: .performance, fov: nil)
+    static let balanced = IW8xGraphicsValues(graphics: .balanced, fov: nil)
+    static let quality = IW8xGraphicsValues(graphics: .quality, fov: nil)
+}
+
+enum IW8xGraphicsConfigStore {
+    static let aaChoices = ["None", "SMAA 1x", "SMAA T2x", "Filmic SMAA T2x"]
+    static let fovRange = 60...120
+
+    private static let requiredKeys: [(key: String, label: String)] = [
+        ("r_sceneResolutionMultiplier", "Render resolution"),
+        ("r_picmip", "Texture quality"),
+        ("r_shadowTileResolution", "Shadow quality"),
+        ("r_postAA", "Anti-aliasing"),
+        ("r_texFilter", "Anisotropic filtering"),
+    ]
+    private static let mirrorResolutionKey = "r_sceneResolutionMultiplierTarget"
+    private static let fovKey = "com_targetWidescreenHorzFov"
+
+    static func backupDirectory(home: URL) -> URL {
+        home.appendingPathComponent("iw8x-graphics-backups", isDirectory: true)
+            .appendingPathComponent("CrossArch", isDirectory: true)
+    }
+
+    /// Locate active IW8x `config.cfg` (and any sibling `config-*.cfg` files) without traversing symlinks.
+    static func locateConfigs(home: URL) -> [URL] {
+        let prefix = home.appendingPathComponent("prefix-iw8x-crossarch", isDirectory: true)
+        guard IW8GraphicsConfigStore.isDirectoryNonSymlink(prefix) else { return [] }
+        let driveC = prefix.appendingPathComponent("drive_c", isDirectory: true)
+        let users = driveC.appendingPathComponent("users", isDirectory: true)
+        guard IW8GraphicsConfigStore.isDirectoryNonSymlink(driveC),
+              IW8GraphicsConfigStore.isDirectoryNonSymlink(users) else { return [] }
+
+        let fm = FileManager.default
+        guard let userEntries = try? fm.contentsOfDirectory(atPath: users.path) else { return [] }
+        let skipped: Set<String> = ["public", "default", "all users", "default user"]
+
+        for entry in userEntries.sorted() {
+            if entry.hasPrefix(".") || skipped.contains(entry.lowercased()) { continue }
+            let userDir = users.appendingPathComponent(entry, isDirectory: true)
+            let docs = userDir.appendingPathComponent("Documents", isDirectory: true)
+            let gameDocs = docs.appendingPathComponent("Call of Duty Modern Warfare", isDirectory: true)
+            let players = gameDocs.appendingPathComponent("players", isDirectory: true)
+            guard IW8GraphicsConfigStore.isDirectoryNonSymlink(userDir),
+                  IW8GraphicsConfigStore.isDirectoryNonSymlink(docs),
+                  IW8GraphicsConfigStore.isDirectoryNonSymlink(gameDocs),
+                  IW8GraphicsConfigStore.isDirectoryNonSymlink(players) else { continue }
+
+            var found: [URL] = []
+            let primary = players.appendingPathComponent("config.cfg")
+            if IW8GraphicsConfigStore.isRegularNonSymlink(primary),
+               let size = (try? primary.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0 {
+                found.append(primary)
+            }
+            var uuidConfigs: [(url: URL, mtime: Date)] = []
+            if let files = try? fm.contentsOfDirectory(atPath: players.path) {
+                for f in files where f.hasPrefix("config-") && f.hasSuffix(".cfg") {
+                    let candidate = players.appendingPathComponent(f)
+                    guard IW8GraphicsConfigStore.isRegularNonSymlink(candidate),
+                          let rv = try? candidate.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                          (rv.fileSize ?? 0) > 0 else { continue }
+                    uuidConfigs.append((candidate, rv.contentModificationDate ?? .distantPast))
+                }
+            }
+            uuidConfigs.sort { $0.mtime > $1.mtime }
+            found.append(contentsOf: uuidConfigs.map(\.url))
+            if !found.isEmpty { return found }
+        }
+        return []
+    }
+
+    static func locateConfig(home: URL) -> URL? {
+        locateConfigs(home: home).first
+    }
+
+    private static func isValidChoice(_ value: String, index: Int) -> Bool {
+        switch index {
+        case 0:
+            guard let n = Int(value), n >= 50, n <= 100 else { return false }
+            return String(n) == value
+        case 1: return IW8GraphicsValues.textureChoices.contains(value)
+        case 2: return IW8GraphicsValues.shadowChoices.contains(value)
+        case 3: return aaChoices.contains(value)
+        case 4: return IW8GraphicsValues.anisoChoices.contains(value)
+        default: return false
+        }
+    }
+
+    private static func setaMatches(for key: String, in text: String) throws -> [NSTextCheckingResult] {
+        let escaped = NSRegularExpression.escapedPattern(for: key)
+        let pattern = #"(?m)^seta[ \t]+"# + escaped + #"[ \t]+"([^"\r\n]+)""#
+        let regex = try NSRegularExpression(pattern: pattern)
+        return regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+    }
+
+    /// Parse and optionally update IW8x's plain-text `seta` graphics settings without touching other lines.
+    static func transform(_ text: String, applying values: IW8xGraphicsValues? = nil) throws -> (text: String, values: IW8xGraphicsValues) {
+        var out = text
+        var parsed: [String] = []
+        let replacements = values?.graphics.asStrings
+
+        for (index, item) in requiredKeys.enumerated() {
+            let matches = try setaMatches(for: item.key, in: out)
+            guard matches.count == 1, let r = Range(matches[0].range(at: 1), in: out) else {
+                throw IW8GraphicsConfigError.message("Missing or duplicate \(item.label) key (\(item.key)) in config.cfg. No changes were made.")
+            }
+            let raw = String(out[r])
+            if let replacements {
+                let target = replacements[index]
+                guard isValidChoice(target, index: index) else {
+                    throw IW8GraphicsConfigError.message("Unsupported \(item.label) option.")
+                }
+                out.replaceSubrange(r, with: target)
+                if index == 0 {
+                    let mirrorMatches = try setaMatches(for: mirrorResolutionKey, in: out)
+                    if mirrorMatches.count == 1, let mr = Range(mirrorMatches[0].range(at: 1), in: out) {
+                        out.replaceSubrange(mr, with: target)
+                    }
+                }
+            }
+            if index == 0 {
+                guard let n = Int(raw), n >= 25, n <= 200 else {
+                    throw IW8GraphicsConfigError.message("Unrecognized Render resolution value (\(raw)).")
+                }
+                parsed.append(String(min(max(n, 50), 100)))
+            } else {
+                guard isValidChoice(raw, index: index) else {
+                    throw IW8GraphicsConfigError.message("Unrecognized \(item.label) value (\(raw)).")
+                }
+                parsed.append(raw)
+            }
+        }
+
+        var parsedFov: Int? = nil
+        let fovMatches = try setaMatches(for: fovKey, in: out)
+        if fovMatches.count > 1 {
+            throw IW8GraphicsConfigError.message("Duplicate Field of view key (\(fovKey)) in config.cfg. No changes were made.")
+        } else if fovMatches.count == 1, let fr = Range(fovMatches[0].range(at: 1), in: out) {
+            let rawFov = String(out[fr])
+            guard let numeric = Double(rawFov), numeric.isFinite else {
+                throw IW8GraphicsConfigError.message("Unrecognized Field of view value (\(rawFov)).")
+            }
+            let clamped = min(max(Int(numeric.rounded()), fovRange.lowerBound), fovRange.upperBound)
+            parsedFov = clamped
+            if let targetFov = values?.fov {
+                guard fovRange.contains(targetFov) else {
+                    throw IW8GraphicsConfigError.message("Unsupported Field of view option (\(targetFov)).")
+                }
+                out.replaceSubrange(fr, with: String(targetFov))
+                parsedFov = targetFov
+            }
+        }
+
+        let gfx = IW8GraphicsValues(
+            renderResolution: Int(parsed[0]) ?? 85,
+            textureQuality: parsed[1],
+            shadowQuality: parsed[2],
+            antiAliasing: parsed[3],
+            anisotropic: parsed[4]
+        )
+        return (out, IW8xGraphicsValues(graphics: gfx, fov: parsedFov))
+    }
+
+    static func isGameRunning() -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        proc.arguments = ["-if", #"[g]ame_dx12_ship_replay[.]exe|[M]odernWarfare[.]exe|[i]w8x[.]sh launch"#]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    /// Save updated IW8x `seta` graphics values with verified backup, optimistic concurrency check,
+    /// and sync to any sibling `config-*.cfg` profile files in the same players directory.
+    static func save(
+        configURL: URL,
+        backupDir: URL,
+        expectedOriginal: String,
+        newValues: IW8xGraphicsValues,
+        checkRunning: Bool = true
+    ) throws {
+        if checkRunning && isGameRunning() {
+            throw IW8GraphicsConfigError.message("Close IW8x and Modern Warfare before applying graphics settings.")
+        }
+        let currentOnDisk = try IW8GraphicsConfigStore.readRegularText(at: configURL)
+        guard currentOnDisk == expectedOriginal else {
+            throw IW8GraphicsConfigError.message("config.cfg changed on disk. Click Reload before applying.")
+        }
+        let updated = try transform(expectedOriginal, applying: newValues).text
+        let verified = try transform(updated).values
+        guard verified.graphics == newValues.graphics && (newValues.fov == nil || verified.fov == newValues.fov) else {
+            throw IW8GraphicsConfigError.message("Validation failed after applying settings. Original file was kept.")
+        }
+        if updated != expectedOriginal {
+            try FileManager.default.createDirectory(
+                at: backupDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            guard IW8GraphicsConfigStore.isDirectoryNonSymlink(backupDir) else {
+                throw IW8GraphicsConfigError.message("Backup folder is not a regular directory.")
+            }
+            let stamp = String(Int(Date().timeIntervalSince1970 * 1000))
+            let backupURL = backupDir.appendingPathComponent("\(stamp)-\(UUID().uuidString).cfg")
+            try Data(expectedOriginal.utf8).write(to: backupURL, options: .withoutOverwriting)
+            guard try IW8GraphicsConfigStore.readRegularText(at: backupURL) == expectedOriginal,
+                  try IW8GraphicsConfigStore.readRegularText(at: configURL) == expectedOriginal else {
+                throw IW8GraphicsConfigError.message("Backup verification failed. Original file was kept.")
+            }
+            try IW8GraphicsConfigStore.writeAtomic(data: Data(updated.utf8), to: configURL)
+            guard try IW8GraphicsConfigStore.readRegularText(at: configURL) == updated else {
+                throw IW8GraphicsConfigError.message("Write verification failed. A backup was saved in Siliconium.")
+            }
+        }
+        try IW8GraphicsConfigStore.recordUserGraphicsStamp(for: configURL, contents: updated)
+
+        // Sync sibling UUID config-*.cfg files in the same players directory so IW8x loads the updated values.
+        let playersDir = configURL.deletingLastPathComponent()
+        if let siblings = try? FileManager.default.contentsOfDirectory(atPath: playersDir.path) {
+            for name in siblings where name != configURL.lastPathComponent && name.hasPrefix("config-") && name.hasSuffix(".cfg") {
+                let siblingURL = playersDir.appendingPathComponent(name)
+                guard IW8GraphicsConfigStore.isRegularNonSymlink(siblingURL),
+                      let siblingOrig = try? IW8GraphicsConfigStore.readRegularText(at: siblingURL),
+                      let siblingUpdated = try? transform(siblingOrig, applying: newValues).text else { continue }
+                if siblingUpdated != siblingOrig {
+                    try? IW8GraphicsConfigStore.writeAtomic(data: Data(siblingUpdated.utf8), to: siblingURL)
+                }
+                try? IW8GraphicsConfigStore.recordUserGraphicsStamp(for: siblingURL, contents: siblingUpdated)
+            }
+        }
     }
 }

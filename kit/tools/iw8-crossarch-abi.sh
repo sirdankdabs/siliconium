@@ -3,12 +3,13 @@
 # digest.sh is sourced by each CrossArchitecture launcher.
 sil_iw8_mw167_sha256=f2db05ac8b69e6a4042c896a8cabe03b3074e2df72cf610de606b76f6bdd192a
 sil_iw8_mw167_steam_sha256=f9d5ea88b4537e2e5eb4ada4f678362e5689698e7a76bd0ea80c74fe15dd9b8b
-sil_iw8_crossarch_abi() { # <mw167|wz144|wz138> <game exe> <staged Wine engine>
+sil_iw8_iw8x_sha256=68fb1cbcb2924182724004039de55a4c50152bb6561803c4898b7930b38132f0
+sil_iw8_crossarch_abi() { # <mw167|wz144|wz138|iw8x> <game exe> <staged Wine engine>
   local game_sha translator="$3/lib/wine/aarch64-unix/libcrossarchitecture.so"
   local windows="$3/lib/wine/aarch64-windows"
   local framework="$3/lib/external/CrossArchitecture.framework/CrossArchitecture"
   case "$1" in
-    mw167|wz144|wz138) ;;
+    mw167|wz144|wz138|iw8x) ;;
     *) return 0 ;;
   esac
   [ -f "$2" ] && [ -f "$translator" ] && [ -f "$framework" ] || return 0
@@ -32,6 +33,7 @@ sil_iw8_crossarch_abi() { # <mw167|wz144|wz138> <game exe> <staged Wine engine>
       ;;
     wz144) [ "$game_sha" = 742af29b060f94c3ff22b8c638455f927721836aee4c6b80f3525c2e633db997 ] || return 0 ;;
     wz138) [ "$game_sha" = da42a3b63632a3cfb1a111044e800c1c436a581bdac1cc2ca2e2885d4711a3e8 ] || return 0 ;;
+    iw8x)  [ "$game_sha" = "$sil_iw8_iw8x_sha256" ] || return 0 ;;
   esac
   printf '%s\n' "$1"
 }

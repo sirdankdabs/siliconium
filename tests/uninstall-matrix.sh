@@ -247,7 +247,7 @@ printf 'gptk4-user-import\n' > "$t3_home/cache/gptk4/D3DMetal.framework"
 printf 'shared-wine12-archive\n' > "$t3_home/cache/bo7-crossarch-downloads/wine12.tar.xz"
 printf 'shared-base-sig\n' > "$t3_home/cache/crossarch-base/wine-macfixes-test/.sil-base-sig"
 
-for g in bo6 bo7 mw4 mw19 coldwar iw8mod; do
+for g in bo6 bo7 mw4 mw19 coldwar iw8mod iw8x; do
   mkdir -p "$tmp/games/dx12-$g/players"
   printf 'dx12-save-%s\n' "$g" > "$tmp/games/dx12-$g/players/savegame.svg"
 done
@@ -332,6 +332,13 @@ install_fake_engine "$t3_home/cache/iw8-gptk4-engine"
 install_fake_engine "$t3_home/cache/iw8-crossarch-engine"
 touch "$t3_home/logs/iw8mod.log" "$t3_home/logs/iw8mod-wineboot.log" "$t3_home/logs/iw8mod-crossarch-wineboot.log"
 
+# Populate iw8x artifacts
+mkdir -p "$t3_home/prefix-iw8x-crossarch/drive_c" "$t3_home/cache/iw8x-crossarch" \
+         "$t3_home/iw8x" "$t3_home/logs/iw8x" \
+         "$t3_metal/io.siliconium.iw8x.crossarch.mtl0.os27"
+install_fake_engine "$t3_home/cache/iw8x-crossarch-engine"
+touch "$t3_home/logs/iw8x.log" "$t3_home/logs/iw8x-install.log" "$t3_home/logs/iw8x-crossarch-wineboot.log"
+
 cat > "$t3_home/settings.conf" <<EOF
 OWN_BO6_DIR=$tmp/games/dx12-bo6
 BO6_STEAM_DIR=$tmp/games/steam-bo6
@@ -360,6 +367,8 @@ COLDWAR_METALFX=1
 STEAM_COLDWAR_HUD=1
 IW8MOD_DIR=$tmp/games/dx12-iw8mod
 IW8MOD_ENGINE=crossarch
+IW8X_DIR=$tmp/games/dx12-iw8x
+IW8X_HUD=1
 KEEP_GLOBAL=1
 EOF
 
@@ -491,19 +500,34 @@ for p in "$t3_home/prefix-iw8" "$t3_home/prefix-iw8-144" \
   assert_gone "$p"
 done
 ! grep -q '^IW8MOD_' "$t3_home/settings.conf"
+assert_exists "$t3_home/cache/crossarch-base/wine-macfixes-test/.sil-base-sig"
+assert_exists "$t3_home/prefix-iw8x-crossarch"
+assert_exists "$t3_metal/io.siliconium.iw8x.crossarch.mtl0.os27"
+! grep -Fq "|$t3_home/prefix-iw8x-crossarch|-k" "$t3_home/wineserver.log"
+
+# 3G: iw8x
+run_uninstall "$t3_user" "$t3_home" iw8x
+for p in "$t3_home/prefix-iw8x-crossarch" "$t3_home/cache/iw8x-crossarch" \
+         "$t3_home/cache/iw8x-crossarch-engine" "$t3_home/iw8x" \
+         "$t3_home/logs/iw8x" "$t3_home/logs/iw8x.log" "$t3_home/logs/iw8x-install.log" \
+         "$t3_home/logs/iw8x-crossarch-wineboot.log" \
+         "$t3_metal/io.siliconium.iw8x.crossarch.mtl0.os27"; do
+  assert_gone "$p"
+done
+! grep -q '^IW8X_' "$t3_home/settings.conf"
 grep -Fxq 'KEEP_GLOBAL=1' "$t3_home/settings.conf"
 
 # Every user game folder, save file, shared wine12 download cache, and GPTK4 import stayed intact.
-# After the last CrossArch game (iw8mod) is removed, unused cache/crossarch-base is cleaned up.
+# After the last CrossArch game (iw8x) is removed, unused cache/crossarch-base is cleaned up.
 assert_gone "$t3_home/cache/crossarch-base"
 [ "$(cat "$t3_home/cache/bo7-crossarch-downloads/wine12.tar.xz")" = "shared-wine12-archive" ]
 [ "$(cat "$t3_home/cache/gptk4/D3DMetal.framework")" = "gptk4-user-import" ]
 [ -s "$t3_home/pkill.log" ]
 [ -n "$(ls -A "$t3_user/.Trash")" ]
-for g in bo6 bo7 mw4 mw19 coldwar iw8mod; do
+for g in bo6 bo7 mw4 mw19 coldwar iw8mod iw8x; do
   [ "$(cat "$tmp/games/dx12-$g/players/savegame.svg")" = "dx12-save-$g" ]
 done
-echo "PASS 3: DX12 per-game resets (bo6, bo7, mw4, mw19, coldwar, iw8mod) clear expected state and preserve bo7-crossarch-downloads, gptk4 and saves"
+echo "PASS 3: DX12 per-game resets (bo6, bo7, mw4, mw19, coldwar, iw8mod, iw8x) clear expected state and preserve bo7-crossarch-downloads, gptk4 and saves"
 
 # ==============================================================================
 # TEST 4: uninstall.sh all removes prefix-iw6 & battlenet while preserving
@@ -521,6 +545,7 @@ mkdir -p "$t4_home/prefix/drive_c" "$t4_home/prefix-iw6/drive_c" \
          "$t4_home/prefix-mwiii-crossarch/drive_c" "$t4_home/prefix-vanguard-crossarch/drive_c" \
          "$t4_home/prefix-mw4-crossarch/drive_c" "$t4_home/prefix-coldwar-crossarch/drive_c" \
          "$t4_home/prefix-mw19-native/drive_c" "$t4_home/prefix-iw8/drive_c" \
+         "$t4_home/prefix-iw8x-crossarch/drive_c" \
          "$t4_home/t9mod" "$t4_home/logs" "$t4_home/downloads" \
          "$t4_home/cache/gptk4" "$t4_home/cache/bo7-crossarch-downloads" \
          "$t4_home/cache/crossarch-base/wine-macfixes-test" \
@@ -534,7 +559,8 @@ mkdir -p "$t4_home/prefix/drive_c" "$t4_home/prefix-iw6/drive_c" \
          "$t4_metal/io.siliconium.coldwar.crossarch.mtl4" \
          "$t4_metal/io.siliconium.mw19.rosetta.mtl3" \
          "$t4_metal/io.siliconium.iw8mod.crossarch.mtl4" \
-         "$t4_metal/io.siliconium.iw8mod.144.crossarch.mtl4"
+         "$t4_metal/io.siliconium.iw8mod.144.crossarch.mtl4" \
+         "$t4_metal/io.siliconium.iw8x.crossarch.mtl0"
 install_fake_engine "$t4_home/engine"
 mkdir -p "$t4_home/cod3/native/SLUS-21426_5E843024" "$t4_home/cod3/memcards"
 echo native > "$t4_home/cod3/native/SLUS-21426_5E843024/campaign.ps2"
@@ -558,7 +584,7 @@ for p in "$t4_home/engine" "$t4_home/prefix" "$t4_home/prefix-iw6" "$t4_home/bat
          "$t4_home/prefix-mwii-crossarch" "$t4_home/prefix-mwii-native" \
          "$t4_home/prefix-mwiii-crossarch" "$t4_home/prefix-vanguard-crossarch" \
          "$t4_home/prefix-mw4-crossarch" "$t4_home/prefix-coldwar-crossarch" \
-         "$t4_home/prefix-mw19-native" "$t4_home/prefix-iw8" \
+         "$t4_home/prefix-mw19-native" "$t4_home/prefix-iw8" "$t4_home/prefix-iw8x-crossarch" \
          "$t4_home/t9mod" "$t4_home/logs" "$t4_home/downloads" \
          "$t4_home/cache/bo7-crossarch-downloads" "$t4_home/cache/crossarch-base" "$t4_home/cache/t4" \
          "$t4_home/cache/.hidden-cache" \
@@ -571,7 +597,8 @@ for p in "$t4_home/engine" "$t4_home/prefix" "$t4_home/prefix-iw6" "$t4_home/bat
          "$t4_metal/io.siliconium.coldwar.crossarch.mtl4" \
          "$t4_metal/io.siliconium.mw19.rosetta.mtl3" \
          "$t4_metal/io.siliconium.iw8mod.crossarch.mtl4" \
-         "$t4_metal/io.siliconium.iw8mod.144.crossarch.mtl4"; do
+         "$t4_metal/io.siliconium.iw8mod.144.crossarch.mtl4" \
+         "$t4_metal/io.siliconium.iw8x.crossarch.mtl0"; do
   assert_gone "$p"
 done
 
@@ -625,7 +652,7 @@ t5_sym="$tmp/t5-sym-home"
 t5_real_cache="$tmp/t5-real-cache"
 mkdir -p "$t5_sym/logs" "$t5_real_cache"
 ln -s "$t5_real_cache" "$t5_sym/cache"
-for target in bo6 bo7 mw4 mw19 mwii mwiii vanguard coldwar iw8mod; do
+for target in bo6 bo7 mw4 mw19 mwii mwiii vanguard coldwar iw8mod iw8x; do
   if env -i PATH="$bin:/usr/bin:/bin" HOME="$t5_user" SIL_HOME="$t5_sym" \
      /bin/bash "$app/uninstall.sh" "$target" >/dev/null 2>"$tmp/sym.err"; then
     printf 'FAIL: %s accepted symlinked cache\n' "$target" >&2

@@ -2,9 +2,9 @@ import AppKit
 import SwiftUI
 
 /// Guided popup shown when a user clicks Play on Black Ops 6 (T10-Mod),
-/// MW2019 Warzone (IW8-Mod), or Black Ops 7 (Kronos Launcher) without the
-/// required user-supplied client binary (`t10-mod.exe`, `version.dll`, or
-/// `KronosLauncher.exe`). Siliconium never bundles these third-party binaries.
+/// Modern Warfare (2019) (IW8-Mod / IW8x), or Black Ops 7 (Kronos Launcher)
+/// without the required user-supplied client binary (`t10-mod.exe`, `iw8-mod.exe`,
+/// `IW8x.msi`, or `KronosLauncher.exe`). Siliconium never bundles these third-party binaries.
 struct MissingClientSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
@@ -61,7 +61,9 @@ struct MissingClientSheet: View {
             }
 
             if checkedMissingNotice && detectedPath == nil {
-                Label("\(kind.filename) was still not found. Place it in your game folder or choose Import \(kind.filename)… below.",
+                Label(kind.isMSI
+                      ? "IW8x is still not installed. Choose Select & Install IW8x.msi… below to install it."
+                      : "\(kind.filename) was still not found. Place it in your game folder or choose Import \(kind.filename)… below.",
                       systemImage: "info.circle")
                     .font(.system(size: 11))
                     .foregroundStyle(.orange)
@@ -106,7 +108,7 @@ struct MissingClientSheet: View {
                     .foregroundStyle(.green)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("\(kind.filename) detected — ready to play")
+                    Text(kind.isMSI ? "IW8x installed — ready to open" : "\(kind.filename) detected — ready to play")
                         .font(.system(size: 13, weight: .semibold))
                     Text(found)
                         .font(.system(size: 11, design: .monospaced))
@@ -178,9 +180,9 @@ struct MissingClientSheet: View {
 
     private var folderCard: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Place \(kind.filename) in your game folder")
+            Text(kind.isMSI ? "Install \(kind.filename) into Siliconium’s CrossArch prefix" : "Place \(kind.filename) in your game folder")
                 .font(.system(size: 12, weight: .semibold))
-            if let folder = openableFolder {
+            if !kind.isMSI, let folder = openableFolder {
                 HStack(spacing: 8) {
                     Image(systemName: "folder.fill")
                         .font(.system(size: 12))
@@ -216,42 +218,67 @@ struct MissingClientSheet: View {
             Spacer()
 
             if detectedPath == nil {
-                Button {
-                    importError = nil
-                    checkedMissingNotice = false
-                    switch state.promptImportUserClient(for: kind, into: openableFolder) {
-                    case .success:
-                        recheckClient(showNotFoundFeedback: false)
-                    case .failure(let err):
-                        let msg = err.localizedDescription
-                        if !msg.isEmpty { importError = msg }
+                if kind == .iw8x {
+                    Button("Try Again") {
+                        if recheckClient(showNotFoundFeedback: true) {
+                            launchNow()
+                        }
                     }
-                } label: {
-                    Label("Import \(kind.filename)…", systemImage: "square.and.arrow.down")
-                }
-                .help("Copy your downloaded \(kind.filename) directly into the game folder")
+                    .buttonStyle(.bordered)
 
-                Button("Try Again") {
-                    if recheckClient(showNotFoundFeedback: true) {
-                        launchNow()
-                    }
-                }
-                .buttonStyle(.bordered)
-
-                if let folder = openableFolder {
                     Button {
-                        NSWorkspace.shared.open(folder)
+                        importError = nil
+                        checkedMissingNotice = false
+                        switch state.promptInstallIW8xMSI() {
+                        case .success:
+                            dismiss()
+                        case .failure(let err):
+                            let msg = err.localizedDescription
+                            if !msg.isEmpty { importError = msg }
+                        }
                     } label: {
-                        Label("Open Game Folder", systemImage: "folder.fill")
+                        Label("Select & Install IW8x.msi…", systemImage: "square.and.arrow.down")
                     }
                     .buttonStyle(.borderedProminent)
-                    .help("Open your \(kind.gameTitle) folder in Finder")
+                    .help("Select your downloaded IW8x.msi installer to set up WebView2 and IW8x")
+                } else {
+                    Button {
+                        importError = nil
+                        checkedMissingNotice = false
+                        switch state.promptImportUserClient(for: kind, into: openableFolder) {
+                        case .success:
+                            recheckClient(showNotFoundFeedback: false)
+                        case .failure(let err):
+                            let msg = err.localizedDescription
+                            if !msg.isEmpty { importError = msg }
+                        }
+                    } label: {
+                        Label("Import \(kind.filename)…", systemImage: "square.and.arrow.down")
+                    }
+                    .help("Copy your downloaded \(kind.filename) directly into the game folder")
+
+                    Button("Try Again") {
+                        if recheckClient(showNotFoundFeedback: true) {
+                            launchNow()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+
+                    if let folder = openableFolder {
+                        Button {
+                            NSWorkspace.shared.open(folder)
+                        } label: {
+                            Label("Open Game Folder", systemImage: "folder.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .help("Open your \(kind.gameTitle) folder in Finder")
+                    }
                 }
             } else {
                 Button {
                     launchNow()
                 } label: {
-                    Label("Play \(kind.gameTitle)", systemImage: "play.fill")
+                    Label(kind == .iw8x ? "Open IW8x" : "Play \(kind.gameTitle)", systemImage: "play.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)

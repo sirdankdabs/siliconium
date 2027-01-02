@@ -539,8 +539,14 @@ static int is_title_opted_out(const char *leaf)
     if (strcasecmp(leaf, "BlackOpsColdWar.exe") == 0) {
         return env_is_zero("COLDWAR_REFLEX_SLEEP");
     }
+    if (strcasecmp(leaf, "game_dx12_ship_replay.exe") == 0) {
+        return env_is_zero("IW8X_REFLEX_SLEEP");
+    }
     if (strcasecmp(leaf, "ModernWarfare.exe") == 0) {
         const char *app = getenv("SIL_REFLEX_APP");
+        if (app && strcasecmp(app, "iw8x") == 0) {
+            return env_is_zero("IW8X_REFLEX_SLEEP");
+        }
         if (app && strcasecmp(app, "mw19") == 0) {
             return env_is_zero("MW19_REFLEX_SLEEP");
         }

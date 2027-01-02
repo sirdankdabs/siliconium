@@ -80,7 +80,7 @@ ACTIVE_GAME_EXE_RE = re.compile(
     r"h1_sp64_ship\.exe|h1_mp64_ship\.exe|hmw-mod\.exe|hmw launcher\.exe|"
     r"s2_sp64_ship\.exe|s2_mp64_ship\.exe|"
     r"blackops4\.exe|mw2cr\.exe|h2_sp64_bnet_ship\.exe|h2-mod\.exe|"
-    r"modernwarfare\.exe|blackopscoldwar\.exe|t9modmanager\.exe|"
+    r"modernwarfare\.exe|game_dx12_ship_replay\.exe|iw8-mod\.exe|iw8x\.exe|blackopscoldwar\.exe|t9modmanager\.exe|"
     r"vanguard\.exe|sp22-cod\.exe|cod22-cod\.exe|sp23-cod\.exe|cod23-cod\.exe|"
     r"sp24-cod\.exe|cod-cod24\.exe|cod24-cod\.exe|mp24-cod\.exe|t10-mod\.exe|"
     r"kronoslauncher\.exe|cod25-cod\.exe|sp26-cod\.exe|"
@@ -344,7 +344,7 @@ GAME_SPECS: Tuple[GameSpec, ...] = (
     ),
     GameSpec(
         id="iw8mod",
-        title="MW2019 Warzone (IW8-Mod)",
+        title="Modern Warfare (2019) (IW8-Mod)",
         folder_keys=("IW8MOD_DIR",),
         config_prefixes=("IW8MOD_",),
         darwin_sil_prefixes=(
@@ -369,6 +369,19 @@ GAME_SPECS: Tuple[GameSpec, ...] = (
             "cache/warzone-crossarch-engine",
         ),
         log_prefixes=("iw8", "iw8mod", "warzone"),
+    ),
+    GameSpec(
+        id="iw8x",
+        title="Modern Warfare (2019) (IW8x)",
+        folder_keys=("IW8X_DIR",),
+        config_prefixes=("IW8X_",),
+        darwin_sil_prefixes=("io.siliconium.iw8x.",),
+        d3dm_exes=("game_dx12_ship_replay.exe",),
+        sil_shader_caches=("cache/iw8x-crossarch",),
+        sil_prefixes=("prefix-iw8x-crossarch",),
+        sil_engines=("cache/iw8x-crossarch-engine",),
+        sil_extra_runtime=("iw8x",),
+        log_prefixes=("iw8x",),
     ),
     GameSpec(
         id="coldwar",
@@ -1364,6 +1377,13 @@ def _detect_installed_games(sil_home: Optional[str], settings: Dict[str, str]) -
         for spec in GAME_SPECS:
             if spec.battlenet:
                 configured.add(spec.id)
+
+    # 6. IW8x MSI installation inside prefix-iw8x-crossarch marks iw8x configured even without IW8X_DIR
+    iw8x_exe = os.path.join(
+        sil_home, "prefix-iw8x-crossarch", "drive_c", "Program Files", "IW8x", "IW8x.exe"
+    )
+    if os.path.isfile(iw8x_exe) and not os.path.islink(iw8x_exe):
+        configured.add("iw8x")
 
     return configured, install_paths
 

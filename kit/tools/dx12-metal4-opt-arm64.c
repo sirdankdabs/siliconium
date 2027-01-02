@@ -480,7 +480,8 @@ static sil_target_kind_t detect_target_process(int *out_mw19_exe_optin)
         } else if (strcasecmp(leaf, "BlackOpsColdWar.exe") == 0) {
             matched = SIL_TARGET_COLDWAR;
         } else if (strcasecmp(leaf, "ModernWarfare.exe") == 0 ||
-                   strcasecmp(leaf, "iw8-mod.exe") == 0) {
+                   strcasecmp(leaf, "iw8-mod.exe") == 0 ||
+                   strcasecmp(leaf, "game_dx12_ship_replay.exe") == 0) {
             if (leaf_matches_exe_list(leaf, extra_exe)) {
                 matched = SIL_TARGET_MW19;
                 if (out_mw19_exe_optin) *out_mw19_exe_optin = 1;
@@ -2360,7 +2361,12 @@ static void dx12_metal4_opt_init(void)
     int mw19_eft_w3d_off  = 0;
     if (target == SIL_TARGET_MW19) {
         const char *app = getenv("SIL_REFLEX_APP");
-        if (app && strcasecmp(app, "iw8mod") == 0) {
+        if (app && strcasecmp(app, "iw8x") == 0) {
+            mw19_m4opt_off    = env_is_zero("IW8X_METAL4_OPT") || !mw19_exe_optin;
+            mw19_stage_bc_off = env_is_zero("IW8X_STAGE_BC");
+            mw19_cap_fix_off  = env_is_zero("IW8X_CAP_FIX");
+            mw19_eft_w3d_off  = env_is_zero("IW8X_EFT_W3D_FIX");
+        } else if (app && strcasecmp(app, "iw8mod") == 0) {
             mw19_m4opt_off    = env_is_zero("IW8MOD_METAL4_OPT") || !mw19_exe_optin;
             mw19_stage_bc_off = env_is_zero("IW8MOD_STAGE_BC");
             mw19_cap_fix_off  = env_is_zero("IW8MOD_CAP_FIX");
@@ -2491,7 +2497,9 @@ static void dx12_metal4_opt_init(void)
                 if (!vram_env || !vram_env[0]) vram_env = getenv("CW_VRAM_BUDGET_MB");
             } else if (target == SIL_TARGET_MW19) {
                 const char *app = getenv("SIL_REFLEX_APP");
-                if (app && strcasecmp(app, "iw8mod") == 0) {
+                if (app && strcasecmp(app, "iw8x") == 0) {
+                    vram_env = getenv("IW8X_VRAM_BUDGET_MB");
+                } else if (app && strcasecmp(app, "iw8mod") == 0) {
                     vram_env = getenv("IW8MOD_VRAM_BUDGET_MB");
                 } else if (app && strcasecmp(app, "mw19") == 0) {
                     vram_env = getenv("MW19_VRAM_BUDGET_MB");
@@ -2545,7 +2553,9 @@ static void dx12_metal4_opt_init(void)
             else if (target == SIL_TARGET_COLDWAR)  bc_env = getenv("COLDWAR_BC_STAGE_MASK");
             else if (target == SIL_TARGET_MW19) {
                 const char *app = getenv("SIL_REFLEX_APP");
-                if (app && strcasecmp(app, "iw8mod") == 0) {
+                if (app && strcasecmp(app, "iw8x") == 0) {
+                    bc_env = getenv("IW8X_BC_STAGE_MASK");
+                } else if (app && strcasecmp(app, "iw8mod") == 0) {
                     bc_env = getenv("IW8MOD_BC_STAGE_MASK");
                 } else if (app && strcasecmp(app, "mw19") == 0) {
                     bc_env = getenv("MW19_BC_STAGE_MASK");

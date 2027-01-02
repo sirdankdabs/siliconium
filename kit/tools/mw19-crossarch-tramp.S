@@ -456,3 +456,45 @@ _mw19_orig_decode_insn_tramp:
     add  sp, sp, #0x200
     ldp  x29, x30, [sp], #16
     ret
+
+// Guard Wine 12 ARM64EC ole32.dll!RevokeDragDrop against dereferencing a
+// cross-process IDropTarget* (e.g. msedgewebview2.exe's child HWND property
+// read inside IW8x.exe). Strictly installed in IW8x.exe only.
+.p2align 4
+.private_extern _mw19_iw8x_revoke_dd_tramp
+_mw19_iw8x_revoke_dd_tramp:
+    cbz  x0, .Liw8x_dd_skip
+    sub  sp, sp, #0xb0
+    stp  x0,  x1,  [sp, #0x00]
+    stp  x2,  x3,  [sp, #0x10]
+    stp  x4,  x5,  [sp, #0x20]
+    stp  x6,  x7,  [sp, #0x30]
+    stp  x9,  x10, [sp, #0x40]
+    stp  x11, x12, [sp, #0x50]
+    stp  x13, x14, [sp, #0x60]
+    stp  x15, x16, [sp, #0x70]
+    stp  x17, x18, [sp, #0x80]
+    stp  x29, x30, [sp, #0x90]
+    bl   _mw19_iw8x_check_droptarget_c
+    mov  x8, x0
+    ldp  x0,  x1,  [sp, #0x00]
+    ldp  x2,  x3,  [sp, #0x10]
+    ldp  x4,  x5,  [sp, #0x20]
+    ldp  x6,  x7,  [sp, #0x30]
+    ldp  x9,  x10, [sp, #0x40]
+    ldp  x11, x12, [sp, #0x50]
+    ldp  x13, x14, [sp, #0x60]
+    ldp  x15, x16, [sp, #0x70]
+    ldp  x17, x18, [sp, #0x80]
+    ldp  x29, x30, [sp, #0x90]
+    add  sp, sp, #0xb0
+    cbz  x8, .Liw8x_dd_skip
+    adrp x10, _g_ole32_release_thunk@PAGE
+    ldr  x10, [x10, _g_ole32_release_thunk@PAGEOFF]
+    adrp x16, _g_ole32_revoke_ok@PAGE
+    ldr  x16, [x16, _g_ole32_revoke_ok@PAGEOFF]
+    br   x16
+.Liw8x_dd_skip:
+    adrp x16, _g_ole32_revoke_skip@PAGE
+    ldr  x16, [x16, _g_ole32_revoke_skip@PAGEOFF]
+    br   x16

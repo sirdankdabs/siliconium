@@ -69,12 +69,22 @@ mkdir -p "$iw8" "$app/payload/bo7" "$home/cache/gptk4/D3DMetal.framework/Version
   "$home/cache/gptk4/external" "$home/cache/gptk4/wine/aarch64-unix" "$home/cache/gptk4/wine/aarch64-windows"
 cp "$kit/tools/"{iw8mod.sh,iw8-profile.sh,iw8-defaults.py,dx12-common.sh,dx12-display.sh,crossarch-engine.sh} "$app/tools/"
 test ! -e "$kit/payload/iw8mod/version.dll"
+test ! -e "$kit/payload/iw8mod/iw8-mod.exe"
 cp -R "$kit/payload/iw8mod" "$app/payload/"
 printf 'overlay\n' > "$app/payload/bo7/crossarch-overlay.tar.xz"
 touch "$iw8/ModernWarfare.exe"
 printf 'Active|Version\n1|1.44.0\n' > "$iw8/.build.info"
 mkdir -p "$home/iw8mod"
-printf 'user-supplied-iw8-client\n' > "$home/iw8mod/version.dll"
+/usr/bin/python3 -I - "$home/iw8mod/iw8-mod.exe" <<'PY'
+import struct, sys
+buf = bytearray(0x100)
+buf[0:2] = b"MZ"
+struct.pack_into("<I", buf, 0x3C, 0x80)
+buf[0x80:0x84] = b"PE\0\0"
+struct.pack_into("<H", buf, 0x80 + 4, 0x8664)
+struct.pack_into("<H", buf, 0x80 + 22, 0x0022)
+open(sys.argv[1], "wb").write(buf)
+PY
 cat > "$tmp/iw" <<IW
 IW8MOD_DIR=$iw8
 IW8MOD_ENGINE=legacy
@@ -84,10 +94,10 @@ IW8MOD_METALFX=1
 IW8MOD_FEX=1
 IW
 cp "$tmp/iw" "$home/settings.conf"
-# Missing CrossArch GPTK 4 must fail cleanly BEFORE installing version.dll / Bots.gsc.
+# Missing CrossArch GPTK 4 must fail cleanly BEFORE installing iw8-mod.exe / Bots.gsc.
 if IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=27.3 run_fixture launch iw8mod warzone 2>"$tmp/no-ca.err"; then exit 1; fi
 grep -Fq 'CrossArchitecture' "$tmp/no-ca.err"
-test ! -e "$iw8/version.dll"
+test ! -e "$iw8/iw8-mod.exe"
 test ! -e "$bots"
 # Populate strict CrossArch GPTK 4 files; macOS < 27 must still fail cleanly with zero writes.
 printf 'stub\n' > "$home/cache/gptk4/D3DMetal.framework/Versions/A/D3DMetal"
@@ -100,7 +110,7 @@ printf 'stub\n' > "$home/cache/gptk4/wine/aarch64-windows/d3d12core.dll"
 printf 'stub\n' > "$home/cache/gptk4/wine/aarch64-windows/dxgi.dll"
 if IW8MOD_ARCH=arm64 IW8MOD_MACOS_VERSION=26.5 run_fixture launch iw8mod warzone 2>"$tmp/old-os.err"; then exit 1; fi
 grep -Fq 'macOS 27' "$tmp/old-os.err"
-test ! -e "$iw8/version.dll"
+test ! -e "$iw8/iw8-mod.exe"
 test ! -e "$bots"
 # Early dispatch installs defaults and reaches sil_iw8_crossarch_play even when Rosetta $home/engine is absent.
 sed 's|sil_iw8_crossarch_play|echo "CA_LAUNCH:$iw8_ca_prefix" > "$home/ca-launched"|' \
@@ -111,8 +121,8 @@ test ! -L "$bots"
 test ! -L "$bot_ui"
 cmp "$kit/payload/iw8mod/Bots.gsc" "$bots"
 cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
-cmp "$home/iw8mod/version.dll" "$iw8/version.dll"
-echo 'PASS 1.44 CrossArch early dispatch gates macOS 27+ / GPTK 4 and stages user version.dll, Bots.gsc and Bot Manager addon'
+cmp "$home/iw8mod/iw8-mod.exe" "$iw8/iw8-mod.exe"
+echo 'PASS 1.44 CrossArch early dispatch gates macOS 27+ / GPTK 4 and stages user iw8-mod.exe, Bots.gsc and Bot Manager addon'
 
 for g in mw19 iw8; do
   mkdir -p "$home/prefix-$g-crossarch/drive_c" "$cache/$g-crossarch-engine/bin" "$cache/$g-crossarch"
@@ -150,7 +160,7 @@ check_iw8_crossarch_stops
 : > "$home/stops"
 : > "$home/term-patterns"
 run_fixture launch stop
-cmp "$home/iw8mod/version.dll" "$iw8/version.dll"
+cmp "$home/iw8mod/iw8-mod.exe" "$iw8/iw8-mod.exe"
 cmp "$kit/payload/iw8mod/Bots.gsc" "$bots"
 cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
 printf 'restore\nrestore-gamma\n' | cmp - "$home/display"
@@ -200,7 +210,7 @@ test -f "$home/logs/iw8mod.log"
 run_fixture uninstall iw8mod
 cmp "$kit/payload/iw8mod/Bots.gsc" "$bots"
 cmp "$kit/payload/iw8mod/lua_addon/ui/LUIRoot.lua" "$bot_ui"
-cmp "$home/iw8mod/version.dll" "$iw8/version.dll"
+cmp "$home/iw8mod/iw8-mod.exe" "$iw8/iw8-mod.exe"
 cmp "$tmp/keep" "$home/settings.conf"
 test "$(wc -l < "$home/stops")" -eq 6
 check_iw8_uninstall_stops

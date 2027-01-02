@@ -202,6 +202,16 @@ sil_cbl_is_steam_path() {
   return 1
 }
 
+# Sync connected external Mac drives into CB Launcher's Wine prefix before
+# picker folders are refreshed so every mounted disk appears immediately.
+sil_cbl_sync_external_drives() {   # [wine_bin]
+  if [ -f "$kit/tools/external-drives.sh" ]; then
+    declare -F sil_ext_sync_prefix >/dev/null 2>&1 || . "$kit/tools/external-drives.sh"
+    sil_ext_home="$home"
+    sil_ext_sync_prefix "$cbl_prefix" "${1:-}" || true
+  fi
+}
+
 # Sync only the two properties for <game_key>. A standalone Open must not
 # create an empty Steam copy or point the launcher at a Steam installation.
 # Ghosts (IW6X) and Advanced Warfare (S1X Client) never use Steam Library
@@ -214,7 +224,7 @@ sil_cbl_sync_game_path() {   # <game_key> [dir] [required]
     target=${!cbl_gvar:-}
   fi
   if [ "$target" != "/" ]; then target=${target%/}; fi
-  . "$kit/tools/wine-folders.sh"
+  declare -F sil_picker_folders >/dev/null 2>&1 || . "$kit/tools/wine-folders.sh"
   sil_picker_folders "$cbl_prefix"
   if [ "$cbl_gkey" = iw ]; then
     # Never rewrite a path that is already a prepared Siliconium IW7-Mod copy
@@ -322,6 +332,7 @@ sil_cbl_sync_all_paths() {   # [preferred_game_key] [preferred_dir]
   if [ -n "${1:-}" ] && sil_cbl_game_meta "$1"; then
     pref_key=$cbl_gkey
   fi
+  sil_cbl_sync_external_drives "${wine_bin:-}"
   for g in iw ghosts aw; do
     sil_cbl_game_meta "$g" || continue
     d=${!cbl_gvar:-}
@@ -334,7 +345,7 @@ sil_cbl_sync_all_paths() {   # [preferred_game_key] [preferred_dir]
     fi
   done
   if [ "$synced_any" = 0 ]; then
-    . "$kit/tools/wine-folders.sh"
+    declare -F sil_picker_folders >/dev/null 2>&1 || . "$kit/tools/wine-folders.sh"
     sil_picker_folders "$cbl_prefix"
   fi
   return 0
@@ -437,6 +448,7 @@ sil_cbl_play_game() {   # <game_key> <game_dir> <wine_bin> [mode]
   local gkey=$cbl_gkey gtitle=$cbl_gtitle
   [ -x "$wine_bin" ] || { cbl_error="Install the Siliconium engine first."; return 1; }
   if [ ! -f "$cbl_exe" ]; then sil_cbl_fetch 0 || return 1; fi
+  sil_cbl_sync_external_drives "$wine_bin"
   sil_cbl_sync_game_path "$gkey" "$target" 1 || return 1
   mkdir -p "$home/logs" || { cbl_error="Could not create the CB Launcher log folder."; return 1; }
   sil_cbl_clear_cursor_reg "$wine_bin"
@@ -747,7 +759,8 @@ sil_cbl_open() {   # [game_key|dir] [dir|game_key]
     "$WINESERVER" -w 2>/dev/null || true
   fi
 
-  # Make the selected game and Mac folders available before the UI opens.
+  # Make connected external drives, selected games, and Mac folders available before the UI opens.
+  sil_cbl_sync_external_drives "$wine_bin"
   sil_cbl_sync_all_paths "$req_key" "$req_dir" || return 1
 
   # Cap log size if needed.

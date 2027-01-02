@@ -105,25 +105,29 @@ private struct DiscordPresenceSection: View {
 
 private struct IW8WarzoneRuntimeControls: View {
     @EnvironmentObject var state: AppState
+    let game: Game
     @Binding var preferences: IW8Preferences
     @State private var showGraphicsConfig = false
 
+    private var isIW8x: Bool { game == .iw8x }
+    private var resKey: String { isIW8x ? "IW8X_RES" : "IW8MOD_RES" }
     private var macOSMajor: Int { ProcessInfo.processInfo.operatingSystemVersion.majorVersion }
     private var supportsMetal4: Bool { macOSMajor >= 27 }
     private var automaticMetal: Int {
-        IW8Runtime.crossarch.automaticMetal(macOS: macOSMajor, warzone: true,
-                                            isVerdansk: state.snapshot.iw8IsVerdansk,
-                                            isV138: state.snapshot.iw8IsV138)
+        // kit/iw8x.sh defaults to D3DM_MTL4=0 (Metal 3), matching non-Warzone MW19.
+        IW8Runtime.crossarch.automaticMetal(macOS: macOSMajor, warzone: !isIW8x,
+                                            isVerdansk: !isIW8x && state.snapshot.iw8IsVerdansk,
+                                            isV138: !isIW8x && state.snapshot.iw8IsV138)
     }
 
     var body: some View {
-        Section("Warzone") {
+        Section(isIW8x ? "Modern Warfare (2019) · IW8x" : "Modern Warfare (2019) · IW8-Mod") {
             Picker("Fullscreen resolution", selection: $preferences.resolution) {
                 Text("Automatic").tag("")
                 Text("1920 × 1080").tag("1920 1080")
                 Text("2560 × 1440").tag("2560 1440")
                 Text("Keep desktop resolution").tag("none")
-                if let saved = state.settings["IW8MOD_RES"], !["", "none", "1920 1080", "2560 1440"].contains(saved) {
+                if let saved = state.settings[resKey], !["", "none", "1920 1080", "2560 1440"].contains(saved) {
                     Text("Custom (\(saved))").tag(saved)
                 }
             }
@@ -149,8 +153,10 @@ private struct IW8WarzoneRuntimeControls: View {
                 Text("On").tag("1")
                 Text("Off").tag("0")
             }
-            Text(state.snapshot.iw8VersionInfo)
-                .font(.system(size: 11)).foregroundStyle(.secondary)
+            if !isIW8x {
+                Text(state.snapshot.iw8VersionInfo)
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
             Text("Uses Wine 12 ARM64 CrossArch + Apple GPTK 4 with Metal Direct scanout on macOS 27+. Choose DLSS in the game to use MetalFX Temporal where available.")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
         }
@@ -160,20 +166,25 @@ private struct IW8WarzoneRuntimeControls: View {
                     .disabled(state.running != nil)
                 Spacer()
             }
-            Text(state.snapshot.iw8IsV138
-                 ? "Edit render resolution, textures, shadows, anti-aliasing and filtering directly in config.cfg with automatic backups — especially useful on 1.38 (MP + Warzone) where the in-game Graphics menu returns to gameplay."
-                 : "Edit render resolution, textures, shadows, anti-aliasing and filtering directly in config.cfg with automatic backups.")
+            Text(isIW8x
+                 ? "Edit render resolution, textures, shadows, anti-aliasing, filtering and FOV directly in IW8x's config.cfg with automatic backups."
+                 : (state.snapshot.iw8IsV138
+                    ? "Edit render resolution, textures, shadows, anti-aliasing and filtering directly in config.cfg with automatic backups — especially useful on 1.38 (MP + Warzone) where the in-game Graphics menu returns to gameplay."
+                    : "Edit render resolution, textures, shadows, anti-aliasing and filtering directly in config.cfg with automatic backups."))
                 .font(.system(size: 11)).foregroundStyle(.secondary)
         }
         .sheet(isPresented: $showGraphicsConfig) {
-            IW8GraphicsConfigSheet().environmentObject(state)
+            IW8GraphicsConfigSheet(isIW8x: isIW8x).environmentObject(state)
         }
         Section("Apple Game Porting Toolkit 4") {
             if !supportsMetal4 {
-                Label("MW2019 Warzone (IW8-Mod) requires macOS 27 or later.", systemImage: "exclamationmark.triangle")
+                Label(isIW8x
+                      ? "Modern Warfare (2019) (IW8x) requires macOS 27 or later."
+                      : "Modern Warfare (2019) (IW8-Mod) requires macOS 27 or later.",
+                      systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
             } else {
-                BO7GPTK4Card(compact: true, gameLabel: "IW8-Mod", requiresCrossArch: true)
+                BO7GPTK4Card(compact: true, gameLabel: isIW8x ? "IW8x" : "IW8-Mod", requiresCrossArch: true)
             }
         }
     }
@@ -291,12 +302,15 @@ private struct IW8RuntimeControls: View {
 struct IW8GraphicsConfigSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    var isIW8x: Bool = false
 
     @State private var selectedLane: IW8GraphicsLane = .crossarch
     @State private var configURL: URL?
     @State private var originalText = ""
     @State private var savedValues: IW8GraphicsValues = .balanced
     @State private var draftValues: IW8GraphicsValues = .balanced
+    @State private var savedFOV: Int? = nil
+    @State private var draftFOV: Int? = nil
     @State private var backups: [URL] = []
     @State private var statusMessage = ""
     @State private var statusIsError = false
@@ -305,19 +319,47 @@ struct IW8GraphicsConfigSheet: View {
     private var lanes: [IW8GraphicsLane] { IW8GraphicsConfigStore.availableLanes() }
     private var buildLabel: String { IW8GraphicsConfigStore.buildTag(for: buildFamily) }
     private var hasLoadedConfig: Bool { !originalText.isEmpty && configURL != nil }
+    private var aaChoices: [String] { isIW8x ? IW8xGraphicsConfigStore.aaChoices : IW8GraphicsValues.aaChoices }
+    private var hasChanges: Bool { draftValues != savedValues || draftFOV != savedFOV }
 
     private func defaultLane() -> IW8GraphicsLane { .crossarch }
 
     private func backupDir(for lane: IW8GraphicsLane) -> URL {
-        IW8GraphicsConfigStore.backupDirectory(home: Paths.home, family: buildFamily, lane: lane)
+        if isIW8x {
+            return IW8xGraphicsConfigStore.backupDirectory(home: Paths.home)
+        }
+        return IW8GraphicsConfigStore.backupDirectory(home: Paths.home, family: buildFamily, lane: lane)
     }
 
     private func reload() {
         originalText = ""
         configURL = nil
+        savedFOV = nil
+        draftFOV = nil
         statusIsError = false
         let bdir = backupDir(for: selectedLane)
         backups = IW8GraphicsConfigStore.listBackups(in: bdir)
+        if isIW8x {
+            guard let url = IW8xGraphicsConfigStore.locateConfig(home: Paths.home) else {
+                statusMessage = "No IW8x config.cfg found yet. Open IW8x and launch the game once first."
+                return
+            }
+            do {
+                let text = try IW8GraphicsConfigStore.readRegularText(at: url)
+                let parsed = try IW8xGraphicsConfigStore.transform(text).values
+                configURL = url
+                originalText = text
+                savedValues = parsed.graphics
+                draftValues = parsed.graphics
+                savedFOV = parsed.fov
+                draftFOV = parsed.fov
+                statusMessage = "Loaded \(url.lastPathComponent). Close IW8x before applying; changes take effect on next launch."
+            } catch {
+                statusIsError = true
+                statusMessage = error.localizedDescription
+            }
+            return
+        }
         guard let url = IW8GraphicsConfigStore.locateConfig(home: Paths.home, family: buildFamily, lane: selectedLane) else {
             statusMessage = "No config.cfg found for \(selectedLane.title) (v\(buildLabel)) yet. Launch the game once with this engine first."
             return
@@ -339,7 +381,13 @@ struct IW8GraphicsConfigSheet: View {
     private func previewBackup(_ url: URL, label: String) {
         do {
             let text = try IW8GraphicsConfigStore.readRegularText(at: url)
-            draftValues = try IW8GraphicsConfigStore.transform(text).values
+            if isIW8x {
+                let parsed = try IW8xGraphicsConfigStore.transform(text).values
+                draftValues = parsed.graphics
+                if savedFOV != nil { draftFOV = parsed.fov }
+            } else {
+                draftValues = try IW8GraphicsConfigStore.transform(text).values
+            }
             statusIsError = false
             statusMessage = "\(label) backup loaded into preview. Click Apply Settings to save."
         } catch {
@@ -351,15 +399,27 @@ struct IW8GraphicsConfigSheet: View {
     private func applyChanges() {
         guard let url = configURL else { return }
         do {
-            try IW8GraphicsConfigStore.save(
-                configURL: url,
-                backupDir: backupDir(for: selectedLane),
-                expectedOriginal: originalText,
-                newValues: draftValues
-            )
-            reload()
-            statusIsError = false
-            statusMessage = "Saved and verified (backup created). Launch IW8-Mod to use the updated graphics settings."
+            if isIW8x {
+                try IW8xGraphicsConfigStore.save(
+                    configURL: url,
+                    backupDir: backupDir(for: selectedLane),
+                    expectedOriginal: originalText,
+                    newValues: IW8xGraphicsValues(graphics: draftValues, fov: draftFOV)
+                )
+                reload()
+                statusIsError = false
+                statusMessage = "Saved and verified (backup created). Launch IW8x to use the updated graphics settings."
+            } else {
+                try IW8GraphicsConfigStore.save(
+                    configURL: url,
+                    backupDir: backupDir(for: selectedLane),
+                    expectedOriginal: originalText,
+                    newValues: draftValues
+                )
+                reload()
+                statusIsError = false
+                statusMessage = "Saved and verified (backup created). Launch IW8-Mod to use the updated graphics settings."
+            }
         } catch {
             statusIsError = true
             statusMessage = error.localizedDescription
@@ -370,15 +430,17 @@ struct IW8GraphicsConfigSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("IW8-Mod Graphics Config").font(.title3.bold())
-                    Text("\(selectedLane.title) · Build v\(buildLabel) · edits config.cfg directly with automatic backups")
+                    Text(isIW8x ? "IW8x Graphics Config" : "IW8-Mod Graphics Config").font(.title3.bold())
+                    Text(isIW8x
+                         ? "\(selectedLane.title) · edits IW8x config.cfg directly with automatic backups"
+                         : "\(selectedLane.title) · Build v\(buildLabel) · edits config.cfg directly with automatic backups")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Reload") { reload() }
             }
 
-            if lanes.count > 1 {
+            if !isIW8x && lanes.count > 1 {
                 Picker("Engine profile", selection: $selectedLane) {
                     ForEach(lanes) { lane in
                         Text(lane.title).tag(lane)
@@ -447,7 +509,7 @@ struct IW8GraphicsConfigSheet: View {
                 HStack {
                     Text("Anti-aliasing").frame(width: 150, alignment: .leading)
                     Picker("Anti-aliasing", selection: $draftValues.antiAliasing) {
-                        ForEach(IW8GraphicsValues.aaChoices, id: \.self) { v in
+                        ForEach(aaChoices, id: \.self) { v in
                             Text(v).tag(v)
                         }
                     }
@@ -466,6 +528,23 @@ struct IW8GraphicsConfigSheet: View {
                     .labelsHidden()
                     Text(IW8GraphicsValues.anisoLabel(savedValues.anisotropic))
                         .font(.caption).foregroundStyle(.secondary).frame(width: 72, alignment: .trailing)
+                }
+
+                if isIW8x, let currentFOV = draftFOV, let savedFOV {
+                    HStack {
+                        Text("Field of view").frame(width: 150, alignment: .leading)
+                        Slider(
+                            value: Binding(
+                                get: { Double(currentFOV) },
+                                set: { draftFOV = Int($0.rounded()) }
+                            ),
+                            in: Double(IW8xGraphicsConfigStore.fovRange.lowerBound)...Double(IW8xGraphicsConfigStore.fovRange.upperBound),
+                            step: 1
+                        )
+                        Text("\(currentFOV)°").monospacedDigit().frame(width: 42, alignment: .trailing)
+                        Text("\(savedFOV)°")
+                            .font(.caption).foregroundStyle(.secondary).frame(width: 72, alignment: .trailing)
+                    }
                 }
 
                 Text("Right column shows saved values. Presets and backup restores are previews until applied.")
@@ -488,7 +567,7 @@ struct IW8GraphicsConfigSheet: View {
                 Button("Done") { dismiss() }
                 Button("Apply Settings") { applyChanges() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!hasLoadedConfig || draftValues == savedValues || state.running != nil)
+                    .disabled(!hasLoadedConfig || !hasChanges || state.running != nil)
             }
 
             if !statusMessage.isEmpty {
@@ -764,13 +843,22 @@ struct SettingsView: View {
     @State private var mw2EnhancedMetal = "auto"
     @State private var showMW2GPTK4Sheet = false
 
+    private var isIW8CrossArch: Bool { game == .iw8mod || game == .iw8x }
+    private var panelTitle: String {
+        switch game {
+        case .iw8mod: return "Modern Warfare (2019) (IW8-Mod)"
+        case .iw8x: return "Modern Warfare (2019) (IW8x)"
+        default: return game.title
+        }
+    }
+
     var body: some View {
-        SettingsPanel(title: game.title, tall: game == .iw8mod,
-                      restoreDefaults: game == .iw8mod ? restoreIW8Defaults : (game == .boiii ? restoreBOIIIDefaults : nil),
+        SettingsPanel(title: panelTitle, tall: isIW8CrossArch,
+                      restoreDefaults: isIW8CrossArch ? restoreIW8Defaults : (game == .boiii ? restoreBOIIIDefaults : nil),
                       close: close, save: save, content: form)
             .onAppear {
                 load()
-                if game == .iw8mod { state.refreshBO7Status() }
+                if isIW8CrossArch { state.refreshBO7Status() }
             }
     }
 
@@ -778,7 +866,7 @@ struct SettingsView: View {
         iw8 = IW8Preferences()
         psBluetoothRumble = true
         fps = state.settings["MAXFPS"] == nil ? "monitor" : "global"
-        for p in Patch.for(.iw8mod) { patches[p.key] = p.defaultOn }
+        for p in Patch.for(game) { patches[p.key] = p.defaultOn }
     }
 
     private func restoreBOIIIDefaults() {
@@ -794,21 +882,21 @@ struct SettingsView: View {
     private var form: some View {
         Form {
             if let folder = state.folder(for: game) {
-                let canChange = game.usesPlutonium || [Game.iw4, .cod4x, .iw6x, .s1x, .iw7mod, .horizonmw, .iw8mod, .boiii].contains(game)
+                let canChange = game.usesPlutonium || [Game.iw4, .cod4x, .iw6x, .s1x, .iw7mod, .horizonmw, .iw8mod, .iw8x, .boiii].contains(game)
                 GameFolderSection(folder: folder, change: canChange ? {
                     state.chooseFolder(for: game)
                     if state.folder(for: game) != folder { close() }
                 } : nil)
             }
-            if game == .iw8mod {
-                IW8WarzoneRuntimeControls(preferences: $iw8)
+            if isIW8CrossArch {
+                IW8WarzoneRuntimeControls(game: game, preferences: $iw8)
             }
             Section("Play") {
-                if !game.usesPlutonium && game != .cod4x && !game.usesCBLauncher && game != .horizonmw && game != .iw8mod && game != .ownFiles {
+                if !game.usesPlutonium && game != .cod4x && !game.usesCBLauncher && game != .horizonmw && !isIW8CrossArch && game != .ownFiles {
                     TextField("Player name (offline)", text: $name)
                 }
                 Picker("Frame-rate cap", selection: $fps) {
-                    if game == .iw8mod, let global = state.settings["MAXFPS"] {
+                    if isIW8CrossArch, let global = state.settings["MAXFPS"] {
                         Text("Global default (\(global == "0" ? "No cap" : "\(global) FPS"))").tag("global")
                     }
                     Text("Monitor's refresh rate").tag("monitor")
@@ -896,7 +984,7 @@ struct SettingsView: View {
                 } else if game == .horizonmw {
                     Text("Connect an Xbox or PlayStation controller and configure it in Options → Controls.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
-                } else if game == .iw8mod {
+                } else if isIW8CrossArch {
                     Text(IW8Preferences.controllers)
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else if game == .cod4x {
@@ -929,7 +1017,7 @@ struct SettingsView: View {
                         }
                     }
                 }
-                if [.iw8mod, .t9mod, .t10mod, .kronos, .ownFiles, .steam].contains(game) {
+                if [.iw8mod, .iw8x, .t9mod, .t10mod, .kronos, .ownFiles, .steam].contains(game) {
                     Toggle("PlayStation Bluetooth rumble (DualSense / DualShock 4)", isOn: $psBluetoothRumble)
                     Text("Enabled by default so Bluetooth DualSense, DualSense Edge, and DualShock 4 controllers stay connected with vibration active. Turn off only if a third-party DualShock 4 clone disconnects over Bluetooth.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -941,7 +1029,7 @@ struct SettingsView: View {
             }
             DiscordPresenceSection(enabled: $discordPresence)
             if ![Game.steam, .battlenet, .plutonium, .ownFiles, .alterware].contains(game) {
-                StorageCleanupSettingsSection(gameID: game.rawValue, gameTitle: game.title) { id in
+                StorageCleanupSettingsSection(gameID: game.rawValue, gameTitle: panelTitle) { id in
                     close()
                     state.openStorageCleanup(gameID: id)
                 }
@@ -988,6 +1076,10 @@ struct SettingsView: View {
             iw8 = IW8Preferences(s.values, warzone: true)
             let cap = s["IW8MOD_MAX_FPS"] ?? (s["MAXFPS"] == nil ? "monitor" : "global")
             fps = cap == "auto" ? "monitor" : cap
+        } else if game == .iw8x {
+            iw8 = IW8Preferences(iw8x: s.values)
+            let cap = s["IW8X_MAX_FPS"] ?? (s["MAXFPS"] == nil ? "monitor" : "global")
+            fps = cap == "auto" ? "monitor" : cap
         } else {
             fps = s["MAXFPS"] ?? "monitor"
         }
@@ -1013,6 +1105,10 @@ struct SettingsView: View {
             iw8.save(to: &state.settings.values, warzone: true)
             let monitor = state.settings["MAXFPS"] == nil ? nil : "auto"
             state.settings["IW8MOD_MAX_FPS"] = fps == "global" ? nil : (fps == "monitor" ? monitor : fps)
+        } else if game == .iw8x {
+            iw8.saveIW8x(to: &state.settings.values)
+            let monitor = state.settings["MAXFPS"] == nil ? nil : "auto"
+            state.settings["IW8X_MAX_FPS"] = fps == "global" ? nil : (fps == "monitor" ? monitor : fps)
         } else {
             state.settings["MAXFPS"] = fps == "monitor" ? nil : fps
             state.settings["STICK_DEADZONE"] = String(format: "%.2f", deadzone)
@@ -1033,7 +1129,7 @@ struct SettingsView: View {
         if game == .boiii {
             state.setBO3AudioDevice(uid: bo3AudioUID, name: bo3AudioName, save: false)
         }
-        if [.iw8mod, .t9mod, .t10mod, .kronos, .ownFiles, .steam].contains(game) {
+        if [.iw8mod, .iw8x, .t9mod, .t10mod, .kronos, .ownFiles, .steam].contains(game) {
             state.settings["SIL_PS_BT_RUMBLE"] = psBluetoothRumble ? nil : "0"
         }
         state.setDiscordPresenceEnabled(discordPresence)

@@ -22,6 +22,8 @@
 #                       is kept)
 #   uninstall.sh iw8mod forget the IW8-Mod (Modern Warfare 2019) folder and its
 #                       switches, and trash its private runtimes and caches
+#   uninstall.sh iw8x   forget IW8x settings and trash its private prefix,
+#                       engine, logs, and Metal shader caches
 #   uninstall.sh mw19   reset both runtimes and caches, keep the chosen folder
 #   uninstall.sh coldwar reset Cold War's runtime, T9 Mod Manager and caches,
 #                       keep the chosen folder
@@ -131,6 +133,21 @@ sweep_game_shaders() {
   /bin/bash "$kit/storage-cleanup.sh" --clean --scope shaders --game "$1" --from-uninstall >/dev/null 2>&1 || true
 }
 
+allow_darwin_cache_root() {  # <root>
+  local root=$1
+  [ "${SIL_TEST_MODE:-0}" = "1" ] && [[ "$root" != "$home"/* ]] && return 1
+  case "$home" in
+    /tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*)
+      [[ "$root" = "$home"/* || "$home" = "$root/Siliconium" ]] && return 0
+      return 1 ;;
+    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium")
+      return 0 ;;
+    *)
+      [[ "$root" = "$home"/* ]] && return 0
+      return 1 ;;
+  esac
+}
+
 trash_iw8_metal() {  # <mw19|iw8mod|iw8mod.144|iw8mod.138>
   auto_clean_shaders_enabled || return 0
   local root id p
@@ -138,11 +155,7 @@ trash_iw8_metal() {  # <mw19|iw8mod|iw8mod.144|iw8mod.138>
   root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
   root=${root%/}
   [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
-  # Custom SIL_HOME test sandboxes must not trash the normal user's caches.
-  case "$home" in
-    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium") ;;
-    *) [[ "$root" = "$home"/* ]] || return 0 ;;
-  esac
+  allow_darwin_cache_root "$root" || return 0
   # Glob all Metal shader cache variants (legacy .mtl*, .bc*.nan*.opt1.os*, etc.).
   local ids=("$1")
   [ "$1" = iw8mod ] && ids+=(iw8)
@@ -160,11 +173,7 @@ trash_coldwar_metal() {
   root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
   root=${root%/}
   [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
-  # Custom SIL_HOME test sandboxes must not trash the normal user's caches.
-  case "$home" in
-    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium") ;;
-    *) [[ "$root" = "$home"/* ]] || return 0 ;;
-  esac
+  allow_darwin_cache_root "$root" || return 0
   for p in "$root"/io.siliconium.coldwar.*; do
     [ -L "$p" ] || [ -e "$p" ] || continue
     trash "$p"
@@ -177,11 +186,7 @@ trash_bo6_metal() {
   root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
   root=${root%/}
   [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
-  # Custom SIL_HOME test sandboxes must not trash the normal user's caches.
-  case "$home" in
-    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium") ;;
-    *) [[ "$root" = "$home"/* ]] || return 0 ;;
-  esac
+  allow_darwin_cache_root "$root" || return 0
   for p in "$root"/io.siliconium.bo6.*; do
     [ -L "$p" ] || [ -e "$p" ] || continue
     trash "$p"
@@ -194,11 +199,7 @@ trash_bo7_metal() {
   root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
   root=${root%/}
   [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
-  # Custom SIL_HOME test sandboxes must not trash the normal user's caches.
-  case "$home" in
-    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium") ;;
-    *) [[ "$root" = "$home"/* ]] || return 0 ;;
-  esac
+  allow_darwin_cache_root "$root" || return 0
   for p in "$root"/io.siliconium.bo7.*; do
     [ -L "$p" ] || [ -e "$p" ] || continue
     trash "$p"
@@ -211,12 +212,21 @@ trash_mw4_metal() {
   root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
   root=${root%/}
   [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
-  # Custom SIL_HOME test sandboxes must not trash the normal user's caches.
-  case "$home" in
-    "$HOME/Library/Application Support/Siliconium"|"/Users/Shared/Siliconium-$UID"|"$root/Siliconium") ;;
-    *) [[ "$root" = "$home"/* ]] || return 0 ;;
-  esac
+  allow_darwin_cache_root "$root" || return 0
   for p in "$root"/io.siliconium.mw4.*; do
+    [ -L "$p" ] || [ -e "$p" ] || continue
+    trash "$p"
+  done
+}
+
+trash_iw8x_metal() {
+  auto_clean_shaders_enabled || return 0
+  local root p
+  root=$(env -u DIRHELPER_USER_DIR_SUFFIX getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || return 0
+  root=${root%/}
+  [[ "$root" = /* ]] && [ ! -L "$root" ] && [ -d "$root" ] || return 0
+  allow_darwin_cache_root "$root" || return 0
+  for p in "$root"/io.siliconium.iw8x.*; do
     [ -L "$p" ] || [ -e "$p" ] || continue
     trash "$p"
   done
@@ -593,6 +603,33 @@ iw8mod|mw19)
   cleanup_unused_crossarch_base
   step "$title runtime can be set up again (game files were kept)"
   ;;
+iw8x)
+  # Never traverse a redirected cache or logs directory during a reset.
+  for d in "$home" "$home/cache" "$home/logs" "$home/settings.conf" "$HOME/.Trash"; do
+    [ ! -L "$d" ] || die "Cannot reset the IW8x runtime through a symbolic link ($d)."
+  done
+  step "Removing the IW8x runtime setup"
+  if [ -x "$kit/iw8x.sh" ]; then
+    SIL_DISPLAYMODE_BIN=/nonexistent /bin/bash "$kit/iw8x.sh" stop >/dev/null 2>&1 || true
+  fi
+  stop_iw8_server "$home/prefix-iw8x-crossarch" "$home/cache/iw8x-crossarch-engine"
+  if is_default_home; then
+    pkill -TERM -if '(^|[[:space:]"])(C:\\Program Files\\IW8x\\IW8x|C:\\iw8x-game\\(ModernWarfare|game_dx12_ship_replay))\.exe([[:space:]"]|$)' 2>/dev/null || true
+  fi
+  forget '[[:space:]]*IW8X_[A-Z0-9_]*[[:space:]]*'
+  trash "$home/prefix-iw8x-crossarch"
+  trash_iw8_engine "$home/cache/iw8x-crossarch-engine"
+  trash "$home/cache/iw8x-crossarch"
+  trash "$home/iw8x"
+  trash_iw8x_metal
+  trash "$home/logs/iw8x"
+  for log in "$home/logs/iw8x.log" "$home/logs/iw8x-install.log" "$home/logs/iw8x-wineboot.log" "$home/logs/iw8x"-*-wineboot.log; do
+    trash "$log"
+  done
+  sweep_game_shaders iw8x
+  cleanup_unused_crossarch_base
+  step "IW8x runtime can be set up again (game files were kept)"
+  ;;
 coldwar)
   # Never traverse a redirected cache or logs directory during a reset.
   for d in "$home" "$home/cache" "$home/logs" "$home/settings.conf" "$HOME/.Trash"; do
@@ -786,6 +823,7 @@ all)
   stop_iw8_server "$home/prefix-iw8-crossarch" "$home/cache/iw8-crossarch-engine"
   stop_iw8_server "$home/prefix-iw8-crossarch-144" "$home/cache/iw8-crossarch-engine"
   stop_iw8_server "$home/prefix-iw8-crossarch-138" "$home/cache/iw8-crossarch-engine"
+  stop_iw8_server "$home/prefix-iw8x-crossarch" "$home/cache/iw8x-crossarch-engine"
   stop_iw8_server "$home/prefix-coldwar-crossarch" "$home/cache/coldwar-crossarch-engine"
   stop_iw8_server "$home/prefix-coldwar-steam-crossarch" "$home/cache/coldwar-crossarch-engine"
   stop_iw8_server "$home/prefix-coldwar-native" "$home/engine"
@@ -811,6 +849,7 @@ all)
            prefix-vanguard-native prefix-vanguard-crossarch \
            prefix-iw8 prefix-iw8-144 prefix-iw8-138 prefix-iw8-crossarch prefix-iw8-crossarch-144 prefix-iw8-crossarch-138 \
            prefix-iw8-fex prefix-iw8-fex.linuxhost-home prefix-iw8-fex-144 prefix-iw8-fex-144.linuxhost-home prefix-iw8-fex-138 prefix-iw8-fex-138.linuxhost-home \
+           prefix-iw8x-crossarch iw8x \
            prefix-coldwar-crossarch prefix-coldwar-steam-crossarch prefix-coldwar-native \
            prefix-bo6-crossarch prefix-bo6-steam-crossarch \
            prefix-bo7-native prefix-bo7-crossarch prefix-bo7-fex prefix-bo7-fex.linuxhost-home \
@@ -831,6 +870,7 @@ all)
   trash_iw8_metal iw8mod
   trash_iw8_metal iw8mod.144
   trash_iw8_metal iw8mod.138
+  trash_iw8x_metal
   trash_coldwar_metal
   trash_bo6_metal
   trash_bo7_metal
@@ -875,6 +915,6 @@ bo3)
   step "BO3 Mac Client removed"
   ;;
 *)
-  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw6x | s1x | iw7mod | horizonmw | iw8mod | bo7 | mw19 | mwii | mwiii | vanguard | coldwar | bo6 | mw4 | iw6 | bo2s | bo2c | boiii | all | bo3"
+  die "usage: uninstall.sh waw | bo1 | bo2 | iw5 | iw4 | cod4x | iw6x | s1x | iw7mod | horizonmw | iw8mod | iw8x | bo7 | mw19 | mwii | mwiii | vanguard | coldwar | bo6 | mw4 | iw6 | bo2s | bo2c | boiii | all | bo3"
   ;;
 esac

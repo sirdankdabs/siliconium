@@ -9,6 +9,7 @@ struct GameWindowTarget {
     var startsOutsideScript = false
     var isBOIII = false
     var isIW8 = false
+    var isIW8x = false
     var isBO7Kronos = false
     var isMW19Native = false
     var isIWDX12 = false
@@ -43,6 +44,7 @@ struct GameWindowTarget {
         case .iw7mod: .init(executable: "iw7-mod.exe", acceptsFullscreenWindows: true)
         case .horizonmw: .init(executable: "hmw-mod.exe", acceptsFullscreenWindows: true)
         case .iw8mod: .init(executable: "ModernWarfare.exe", isIW8: true, acceptsFullscreenWindows: true, acceptsRaisedWindows: true)
+        case .iw8x: .init(executable: "IW8x.exe", isIW8x: true, acceptsFullscreenWindows: true, acceptsRaisedWindows: true)
         case .plutonium, .ownFiles, .t9mod, .t10mod, .kronos, .alterware: .init(executable: "")
         }
     }
@@ -79,16 +81,81 @@ struct GameWindowTarget {
         return consoles
     }
 
-    func visiblePID(excludingConsoles existingConsoles: Set<CGWindowID>, launchPID: Int32? = nil) async -> Int32? {
+    static var iw8xReadyFile: URL {
+        Paths.home.appendingPathComponent("cache/iw8x-crossarch/wv2-ready")
+    }
+
+    static let iw8xReadyTimeout: Duration = .seconds(15)
+
+    enum IW8xWindowState: Equatable {
+        case none
+        case launcherPending(Int32)
+        case ready(Int32)
+    }
+
+    static func iw8xReadyFileExists() -> Bool {
+        var st = stat()
+        guard lstat(iw8xReadyFile.path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    private func filteredVisibleWindows() -> [[String: Any]] {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
-        let visibleWindows = windows.filter { window in
+        return windows.filter { window in
             guard let layer = window[kCGWindowLayer as String] as? Int,
                   layer == 0 || (acceptsFullscreenWindows && layer >= Int(CGWindowLevelForKey(.mainMenuWindow))) ||
                   (acceptsRaisedWindows && layer > 0),
                   let bounds = window[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
             return (bounds["Width"] ?? 0) >= 300 && (bounds["Height"] ?? 0) >= 170
         }
+    }
+
+    func iw8xVisibleWindowState() -> IW8xWindowState {
+        iw8xVisibleWindowState(in: filteredVisibleWindows())
+    }
+
+    private func iw8xVisibleWindowState(in visibleWindows: [[String: Any]]) -> IW8xWindowState {
+        // Match the launched MW2019 3D renderer immediately; for IW8x.exe, wait for
+        // libiw8x-wv2-present-arm64.dylib's first-frame marker so Siliconium stays
+        // visible while WebView2/SwiftShader renders frame #1.
+        let owners = Set(visibleWindows.compactMap { $0[kCGWindowOwnerPID as String] as? Int32 })
+        guard !owners.isEmpty else { return .none }
+        let ids = owners.map(String.init).joined(separator: ",")
+        var launcherPID: Int32?
+        for line in Self.ps(["-ww", "-p", ids, "-o", "pid=,comm="]).split(separator: "\n") {
+            let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard parts.count == 2, let pid = Int32(parts[0]),
+                  let name = parts[1].lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { continue }
+            if name == "game_dx12_ship_replay.exe" || name == "modernwarfare.exe" {
+                return .ready(pid)
+            }
+            if name == "iw8x.exe" && launcherPID == nil {
+                launcherPID = pid
+            }
+        }
+        guard let launcherPID else { return .none }
+        return Self.iw8xReadyFileExists() ? .ready(launcherPID) : .launcherPending(launcherPID)
+    }
+
+    static func iw8xRunningGamePID() -> Int32? {
+        for line in ps(["-axo", "pid=,command="]).split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let parts = trimmed.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard parts.count == 2, let pid = Int32(parts[0]) else { continue }
+            let low = parts[1].lowercased()
+            if low.contains("iw8x.sh") || low.contains("awk") { continue }
+            if low.contains("game_dx12_ship_replay.exe") {
+                return pid
+            }
+        }
+        return nil
+    }
+
+    func visiblePID(excludingConsoles existingConsoles: Set<CGWindowID>,
+                    launchPID: Int32? = nil,
+                    iw8xLauncherFirstSeen: ContinuousClock.Instant? = nil) async -> Int32? {
+        let visibleWindows = filteredVisibleWindows()
         // cod3.sh execs either runtime in place. Ignore unrelated game,
         // compiler and emulator windows throughout setup and play.
         if isCOD3 {
@@ -110,8 +177,8 @@ struct GameWindowTarget {
             }
         }
         if isIW8 {
-            // Under Wine 12 ARM64 CrossArch + Apple GPTK 4, wait for ModernWarfare.exe's
-            // main 3D window (>= 1000 px wide) so the 853x480 splash is skipped.
+            // Under Wine 12 ARM64 CrossArch + Apple GPTK 4, wait for ModernWarfare.exe or
+            // game_dx12_ship_replay.exe's main 3D window (>= 1000 px wide) so splashes are skipped.
             let largeOwners = Set(visibleWindows.compactMap { window -> Int32? in
                 guard let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
                       (bounds["Width"] ?? 0) >= 1000,
@@ -124,10 +191,24 @@ struct GameWindowTarget {
                     let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
                     guard parts.count == 2, let pid = Int32(parts[0]),
                           let name = parts[1].lowercased().split(whereSeparator: { $0 == "/" || $0 == "\\" }).last else { continue }
-                    if name == "modernwarfare.exe" { return pid }
+                    if name == "modernwarfare.exe" || name == "game_dx12_ship_replay.exe" { return pid }
                 }
             }
             return nil
+        }
+        if isIW8x {
+            switch iw8xVisibleWindowState(in: visibleWindows) {
+            case .ready(let pid):
+                return pid
+            case .launcherPending(let pid):
+                if let firstSeen = iw8xLauncherFirstSeen,
+                   firstSeen.duration(to: .now) >= Self.iw8xReadyTimeout {
+                    return pid
+                }
+                return nil
+            case .none:
+                return nil
+            }
         }
         if isBO7Kronos {
             // Native Rosetta 2 + Apple GPTK 4 runs cod25-cod.exe directly; FEX fallback
@@ -268,7 +349,7 @@ struct GameWindowTarget {
             guard let pid = Self.bootstrapperPID(mode) else { return nil }
             return (pid, "plutonium-bootstrapper-win32.exe")
         }
-        if isCOD3 || isBO7Kronos || isBOIII || isIW8 {
+        if isCOD3 || isBO7Kronos || isBOIII || isIW8 || isIW8x {
             let command = Self.ps(["-ww", "-p", String(windowPID), "-o", "comm="])
             if let name = command.trimmingCharacters(in: .whitespacesAndNewlines)
                 .split(whereSeparator: { $0 == "/" || $0 == "\\" }).last, !name.isEmpty {

@@ -1,0 +1,156 @@
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1821,7 +1821,7 @@
+             if ([originalDisplayModes count] == 1) // If this is the last changed display, do a blanket reset
+             {
+                 CGRestorePermanentDisplayConfiguration();
+-                if (!displaysCapturedForFullscreen)
++                if (capture_displays_for_fullscreen && !displaysCapturedForFullscreen)
+                     CGReleaseAllDisplays();
+                 [originalDisplayModes removeAllObjects];
+                 ret = TRUE;
+@@ -1852,6 +1852,18 @@
+                 return FALSE;
+ 
+             if ([self mode:mode matchesMode:currentMode]) // Already there!
++            {
++                CGDisplayModeRelease(currentMode);
++                return TRUE;
++            }
++
++            /* Siliconium: when CaptureDisplaysForFullscreen is disabled (default),
++             * keep the active display mode whenever logical point dimensions already
++             * match (preserves Smart HiDPI and displaymode-held refresh rate with
++             * zero display capture and zero DisplayPort wire-timing blackout). */
++            if (!capture_displays_for_fullscreen &&
++                CGDisplayModeGetWidth(mode) == CGDisplayModeGetWidth(currentMode) &&
++                CGDisplayModeGetHeight(mode) == CGDisplayModeGetHeight(currentMode))
+             {
+                 CGDisplayModeRelease(currentMode);
+                 return TRUE;
+@@ -1868,28 +1880,75 @@
+ 
+             BOOL active = [NSApp isActive];
+ 
+-            if ([originalDisplayModes count] || displaysCapturedForFullscreen ||
++            if (!capture_displays_for_fullscreen ||
++                [originalDisplayModes count] || displaysCapturedForFullscreen ||
+                 !active || CGCaptureAllDisplays() == CGDisplayNoErr)
+             {
+                 if (active)
+                 {
+-                    // If we get here, we have the displays captured.  If we don't
+-                    // know the original mode of the display, the current mode must
+-                    // be the original.  We should re-query the current mode since
+-                    // another process could have changed it between when we last
+-                    // checked and when we captured the displays.
++                    // If we get here, either displays are captured or capture is disabled.
++                    // If we don't know the original mode of the display, the current mode must
++                    // be the original.  We should re-query the current mode since another
++                    // process could have changed it since we last checked.
+                     if (!originalMode)
+                         originalMode = currentMode = CGDisplayCopyDisplayMode(displayID);
+ 
+                     if (originalMode)
+                     {
+-                        for (id modeObject in modes)
++                        /* Siliconium: when uncaptured and switching resolution, prefer a
++                         * desktop-usable mode at the requested logical size that keeps the
++                         * current refresh rate (within 0.5 Hz) to avoid a 3-5 s DP retrain. */
++                        if (!capture_displays_for_fullscreen)
+                         {
+-                            mode = (CGDisplayModeRef)modeObject;
+-                            if (CGDisplaySetDisplayMode(displayID, mode, NULL) == CGDisplayNoErr)
++                            double curHz = CGDisplayModeGetRefreshRate(originalMode);
++                            if (curHz >= 1.0)
+                             {
+-                                ret = TRUE;
+-                                break;
++                                size_t reqW = CGDisplayModeGetWidth(mode);
++                                size_t reqH = CGDisplayModeGetHeight(mode);
++                                size_t reqPW = CGDisplayModeGetPixelWidth(mode);
++                                size_t reqPH = CGDisplayModeGetPixelHeight(mode);
++                                NSDictionary* options = @{ (NSString*)kCGDisplayShowDuplicateLowResolutionModes: @YES };
++                                NSArray* allModes = [(NSArray*)CGDisplayCopyAllDisplayModes(displayID, (CFDictionaryRef)options) autorelease];
++                                CGDisplayModeRef sameHzExact = NULL;
++                                CGDisplayModeRef sameHzOneX = NULL;
++
++                                for (id candObj in allModes)
++                                {
++                                    CGDisplayModeRef cand = (CGDisplayModeRef)candObj;
++                                    if (!CGDisplayModeIsUsableForDesktopGUI(cand)) continue;
++                                    if (CGDisplayModeGetWidth(cand) != reqW ||
++                                        CGDisplayModeGetHeight(cand) != reqH) continue;
++                                    double candHz = CGDisplayModeGetRefreshRate(cand);
++                                    if (fabs(candHz - curHz) > 0.5) continue;
++                                    if (CGDisplayModeGetPixelWidth(cand) == reqPW &&
++                                        CGDisplayModeGetPixelHeight(cand) == reqPH)
++                                    {
++                                        sameHzExact = cand;
++                                        break;
++                                    }
++                                    if (!sameHzOneX &&
++                                        CGDisplayModeGetPixelWidth(cand) == reqW &&
++                                        CGDisplayModeGetPixelHeight(cand) == reqH)
++                                        sameHzOneX = cand;
++                                }
++                                CGDisplayModeRef preferred = sameHzExact ? sameHzExact : sameHzOneX;
++                                if (preferred && CGDisplaySetDisplayMode(displayID, preferred, NULL) == CGDisplayNoErr)
++                                {
++                                    mode = preferred;
++                                    ret = TRUE;
++                                }
++                            }
++                        }
++                        if (!ret)
++                        {
++                            for (id modeObject in modes)
++                            {
++                                mode = (CGDisplayModeRef)modeObject;
++                                if (CGDisplaySetDisplayMode(displayID, mode, NULL) == CGDisplayNoErr)
++                                {
++                                    ret = TRUE;
++                                    break;
++                                }
+                             }
+                         }
+                     }
+@@ -1898,7 +1957,7 @@
+                     else if (![originalDisplayModes count])
+                     {
+                         CGRestorePermanentDisplayConfiguration();
+-                        if (!displaysCapturedForFullscreen)
++                        if (capture_displays_for_fullscreen && !displaysCapturedForFullscreen)
+                             CGReleaseAllDisplays();
+                     }
+ 
+@@ -1921,7 +1980,8 @@
+ 
+     - (BOOL) areDisplaysCaptured
+     {
+-        return ([originalDisplayModes count] > 0 || displaysCapturedForFullscreen);
++        return (displaysCapturedForFullscreen ||
++                (capture_displays_for_fullscreen && [originalDisplayModes count] > 0));
+     }
+ 
+     - (void) updateCursor:(BOOL)force
+@@ -2128,7 +2188,8 @@
+                 }
+ 
+                 CGRestorePermanentDisplayConfiguration();
+-                CGReleaseAllDisplays();
++                if (capture_displays_for_fullscreen || displaysCapturedForFullscreen)
++                    CGReleaseAllDisplays();
+                 [originalDisplayModes removeAllObjects];
+                 displaysCapturedForFullscreen = FALSE;
+             }
+@@ -3346,7 +3407,8 @@
+                     }
+ 
+                     CGRestorePermanentDisplayConfiguration();
+-                    CGReleaseAllDisplays();
++                    if (capture_displays_for_fullscreen || displaysCapturedForFullscreen)
++                        CGReleaseAllDisplays();
+                     [originalDisplayModes removeAllObjects];
+                     displaysCapturedForFullscreen = FALSE;
+                     displaysTemporarilyUncapturedForDialog = TRUE;

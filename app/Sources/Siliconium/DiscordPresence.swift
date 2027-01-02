@@ -100,7 +100,7 @@ final class DiscordPresence: @unchecked Sendable {
         case "mwr", "horizonmw": return "Call of Duty: Modern Warfare Remastered"
         case "wwii": return "Call of Duty: WWII"
         case "bo4": return "Call of Duty: Black Ops 4"
-        case "mw19": return "Call of Duty: Modern Warfare"
+        case "mw19", "iw8x": return "Call of Duty: Modern Warfare"
         case "iw8mod": return "Call of Duty: Warzone"
         case "mw2r": return "Call of Duty: Modern Warfare 2 Campaign Remastered"
         case "coldwar", "t9mod": return "Call of Duty: Black Ops Cold War"
